@@ -17,7 +17,7 @@ Today a program outside a cluster goes through `kubectl proxy`, which holds the 
 Through `yaml.decode` into private structs, with field keys for hyphenated names (`current-context`, `certificate-authority-data`, `client-certificate-data`, `client-key-data`, `insecure-skip-tls-verify`, `token-file` is `tokenFile`):
 
 - cluster: `server` (https URL, host and port; IPv6 in brackets), `certificate-authority-data` (base64 PEM) or `certificate-authority` (a file relative to the config's directory). With neither, the system's trust.
-- user, in this order of precedence: `client-certificate-data`/`client-key-data` or the file forms (both or neither), `token`, `tokenFile` (relative), `exec`.
+- user: `client-certificate-data`/`client-key-data` or the file forms (both or neither), presented; and a token from, in this order of precedence, `token`, `tokenFile` (relative), `exec`. A user with both a client certificate and a token presents the certificate and sends the token, as kubectl does.
 - context: `cluster`, `user`, `namespace`.
 
 The client holds `net.only(host:port)`, with `trusting(ca)` when a CA is given and `presenting(cert, key)` when a client certificate is.

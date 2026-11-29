@@ -181,8 +181,9 @@ fn data_or_file(fs: Fs, dir: Str, what: Str, key: Str, data: Option[Str], file: 
 // `net` narrowed to the cluster's server with `only`, trusting its
 // certificate authority when the file gives one and presenting the user's
 // client certificate when it gives one; files the kubeconfig names are read
-// relative to its directory. A user's credentials are, in this order, a
-// client certificate and key, a `token`, or a `tokenFile` (read once).
+// relative to its directory. A user's credentials are a client certificate
+// and key, presented, and a token, sent: `token`, else `tokenFile` (read
+// once); a user may have both, as for kubectl.
 pub fn from_config(fs: Fs, path: Str, context: Str, net: Net) -> Result[Client, IoError] {
     load_config(fs, path, context, net)
 }
@@ -255,8 +256,9 @@ fn load_config(fs: Fs, file: Str, context: Str, net: Net) -> Result[Client, IoEr
     Ok(Client { net: n.only(hostport), base: "https://{hostport}{base}", ns, account: None, token, token_ms: 0 })
 }
 
-// The user's credentials: `net` presenting its client certificate, or its
-// token, in that order of precedence.
+// The user's credentials: `net` presenting its client certificate, if it
+// has one, and its token, if it has one: `token`, else `tokenFile`, as
+// kubectl sends both.
 fn credentials(fs: Fs, dir: Str, name: Str, entry: Option[UserEntry], net: Net) -> Result[(Net, Str), IoError] {
     let user = match entry {
         Some(u) => u,
@@ -270,34 +272,32 @@ fn credentials(fs: Fs, dir: Str, name: Str, entry: Option[UserEntry], net: Net) 
     }
     let cert = data_or_file(fs, dir, "{me}'s", "client-certificate", user.cert_data, user.cert_file)?
     let key = data_or_file(fs, dir, "{me}'s", "client-key", user.key_data, user.key_file)?
-    match (cert, key) {
-        (Some(c), Some(k)) => {
-            return Ok((net.presenting(c, k).map_error(|e| failed("{me}'s client certificate", e))?, ""))
-        },
+    let n = match (cert, key) {
+        (Some(c), Some(k)) => net.presenting(c, k).map_error(|e| failed("{me}'s client certificate", e))?,
         (Some(_), None) => {
             return Err(Failed("kube: {me} has a client certificate but no client key"))
         },
         (None, Some(_)) => {
             return Err(Failed("kube: {me} has a client key but no client certificate"))
         },
-        (None, None) => (),
+        (None, None) => net,
     }
     match given(user.token) {
         Some(t) => {
-            return Ok((net, t))
+            return Ok((n, t))
         },
         None => (),
     }
     match given(user.token_file) {
         Some(f) => {
             let p = beside(dir, f)?
-            return Ok((net, (fs.read(p).map_error(|e| failed("{me}'s tokenFile `{f}`", e))?).trim()))
+            return Ok((n, (fs.read(p).map_error(|e| failed("{me}'s tokenFile `{f}`", e))?).trim()))
         },
         None => (),
     }
     match user.exec {
         Some(x) => Err(Failed("kube: {me} gets its token from `{x.command}`; use kube.from_config_exec with an Exec granted for it")),
-        None => Ok((net, "")),
+        None => Ok((n, "")),
     }
 }
 

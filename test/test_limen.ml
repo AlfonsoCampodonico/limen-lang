@@ -7475,16 +7475,21 @@ fn main(root: Root) -> Result[(), IoError] {
     let cert = "client-certificate-data: {b64(fs, "client.pem")?}"
     fs.write("config", kubeconfig(server(root), [ca], [cert, "client-key-data: {b64(fs, "client-key.pem")?}"], "team"))?
     fs.write("wrong-key", kubeconfig(server(root), [ca], [cert, "client-key-data: {b64(fs, "server-key.pem")?}"], ""))?
+    // a certificate and a token: both are used, as kubectl does
+    fs.write("both", kubeconfig(server(root), [ca], [cert, "client-key-data: {b64(fs, "client-key.pem")?}", "token: both"], ""))?
     let l = tls_on(root)?
     let got = group g {
-        g.go(|| fake(l, 1, [route("GET", "/api", 200, "\{\"kind\":\"APIVersions\"}")], none))
+        g.go(|| fake(l, 2, [route("GET", "/api", 200, "\{\"kind\":\"APIVersions\"}")], none))
         g.go(|| {
-            let r = match kube.from_config(fs, "config", "", root.net) {
-                Ok(k) => [k.namespace(), show(k.get("/api"))].join("\n"),
-                Err(e) => "{e}",
+            let mut r: List[Str] = []
+            for name in ["config", "both"] {
+                match kube.from_config(fs, name, "", root.net) {
+                    Ok(k) => r.push("{k.namespace()} {show(k.get("/api"))}"),
+                    Err(e) => r.push("{e}"),
+                }
             }
             l.close()
-            r
+            r.join("\n")
         })
     }
     root.stdout.print(got.join("\n"))
@@ -7493,9 +7498,10 @@ fn main(root: Root) -> Result[(), IoError] {
 }
 |v})
     (sprintf
-       "GET /api auth=- accept=application/json type=- body=\nteam\n200 %s\n\
+       "GET /api auth=- accept=application/json type=- body=\nGET /api auth=Bearer both accept=application/json type=- body=\n\
+        team 200 %s\ndefault 200 %s\n\
         Err(Failed(\"kube: user `u`'s client certificate: tls: the private key does not match the certificate\"))\n"
-       apis);
+       apis apis);
   out "kube-config-files" ~grants:(kube_cluster "config-files")
     (kube_config_src {v|
 fn main(root: Root) -> Result[(), IoError] {
@@ -7785,7 +7791,8 @@ fn main(root: Root) -> Result[(), IoError] {
     let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
     fs.write("cert", kubeconfig(s, [ca], ["client-certificate-data: {b64(fs, "client.pem")?}", "client-key-data: {b64(fs, "client-key.pem")?}"], ""))?
     fs.write("token", kubeconfig(s, [ca], ["token: t"], ""))?
-    for name in ["cert", "token"] {
+    fs.write("both", kubeconfig(s, [ca], ["client-certificate-data: {b64(fs, "client.pem")?}", "client-key-data: {b64(fs, "client-key.pem")?}", "token: t"], ""))?
+    for name in ["cert", "token", "both"] {
         let k = kube.from_config(fs, name, "", root.net)?
         let r = show(k.get("/"))
         if r.starts_with("Failed(\"kube: GET /: the answer (200) is not JSON: ") {
@@ -7799,7 +7806,7 @@ fn main(root: Root) -> Result[(), IoError] {
     Ok(())
 }
 |v})
-         "page\nrefused\n");
+         "page\nrefused\npage\n");
   (* ---------- Rand, Env, args and the Fs additions ---------- *)
   let box = Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-box-%d" (Unix.getpid ())) in
   (try Unix.mkdir box 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
