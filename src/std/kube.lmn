@@ -104,7 +104,8 @@ struct NamedCluster {
 }
 
 struct ClusterEntry {
-    server: Str,
+    // checked only for the chosen cluster
+    server: Option[Str],
     ca_data: Option[Str] as "certificate-authority-data",
     ca_file: Option[Str] as "certificate-authority",
     insecure: Option[Bool] as "insecure-skip-tls-verify",
@@ -161,7 +162,9 @@ fn beside(dir: Str, name: Str) -> Result[Str, IoError] {
 // form first; None when there is neither. `what` is "user `u`'s".
 fn data_or_file(fs: Fs, dir: Str, what: Str, key: Str, data: Option[Str], file: Option[Str]) -> Result[Option[Str], IoError] {
     match given(data) {
-        Some(d) => match base64.decode_str(d) {
+        // wrapped text (a `|` block, or a line broken by hand) reads as
+        // one line, as kubectl reads it
+        Some(d) => match base64.decode_str(d.replace("\r", "").replace("\n", "").replace(" ", "").replace("\t", "")) {
             Ok(text) => Ok(Some(text)),
             Err(e) => Err(Failed("kube: {what} {key}-data: {e}")),
         },
@@ -235,14 +238,18 @@ fn load_config(fs: Fs, file: Str, context: Str, net: Net) -> Result[Client, IoEr
     if cl.insecure ?? false {
         return Err(Failed("kube: {who} sets insecure-skip-tls-verify, which Limen does not do; give its certificate-authority-data instead"))
     }
-    let addr = match url.parse(cl.server.trim()) {
+    let server = given(cl.server) ?? ""
+    if server == "" {
+        return Err(Failed("kube: {who} has no server"))
+    }
+    let addr = match url.parse(server) {
         Ok(u) if u.scheme == "https" && u.host != "" => {
             let port = u.port ?? 443
             let host = u.host.to_lower()
             (if host.contains(":") { "[{host}]:{port}" } else { "{host}:{port}" }, u.path)
         },
         _ => {
-            return Err(Failed("kube: {who}'s server `{cl.server.trim()}` is not an https:// URL"))
+            return Err(Failed("kube: {who}'s server `{server}` is not an https:// URL"))
         },
     }
     let (hostport, prefix) = addr
