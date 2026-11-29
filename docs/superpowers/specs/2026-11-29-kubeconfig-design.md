@@ -9,7 +9,7 @@ Today a program outside a cluster goes through `kubectl proxy`, which holds the 
 ## API
 
 - `kube.from_config(fs: Fs, path: Str, context: Str, net: Net) -> Result[Client, IoError]`: reads the kubeconfig at `path` through `fs` (a grant to its directory, e.g. `--grant fs=~/.kube:ro` and `path` "config"). `context` "" means the file's `current-context`.
-- `kube.from_config_exec(fs: Fs, path: Str, context: Str, net: Net, exec: Exec) -> Result[Client, IoError]`: the same, and a user with an `exec` plugin runs it through `exec` (granted for that program only, e.g. `--grant exec=aws`).
+- `kube.from_config_exec(fs: Fs, path: Str, context: Str, net: Net, exec: Exec, clock: Clock) -> Result[Client, IoError]`: the same, and a user with an `exec` plugin runs it through `exec` (granted for that program only, e.g. `--grant exec=aws`). `clock` tells when the plugin's credential has expired (added in Task 2: `Exec` gives no time).
 - The result is the existing `Client`; `namespace()` is the context's namespace, "default" when it has none.
 
 ## What it reads
@@ -33,7 +33,7 @@ The client holds `net.only(host:port)`, with `trusting(ca)` when a CA is given a
 
 ## Exec plugins
 
-`exec: { command, args, apiVersion }` (client.authentication.k8s.io v1 or v1beta1). The plugin is run with `exec.run(command, args)`; its stdout is an `ExecCredential` whose `status.token` is the bearer token (`status.clientCertificateData`/`clientKeyData` are also accepted and presented). `status.expirationTimestamp`, when present, is kept: the client runs the plugin again before sending once that time is past (within 60 s), and after a 401, once. The `Client` gains what it needs for that (the `Exec`, the command and args, the expiry), alongside the service-account fields it has.
+`exec: { command, args, apiVersion }` (client.authentication.k8s.io v1 or v1beta1). The plugin is run with `exec.run(command, args)`; its stdout is an `ExecCredential` whose `status.token` is the bearer token (`status.clientCertificateData`/`clientKeyData` are also accepted and presented). `status.expirationTimestamp`, when present, is kept: the client runs the plugin again before sending once that time is past (within 60 s), and after a 401, once. The `Client` gains what it needs for that (the `Exec`, the `Clock`, the command and args, the expiry), alongside the service-account fields it has. Like the service account's token, a fresh credential is not kept in the `Client` (a value its methods do not change): once the first has expired each request runs the plugin, until a new client is made.
 
 A non-zero exit, or stdout that isn't an ExecCredential, is `Err(Failed("kube: the exec plugin `aws` ..."))` with its stderr's first line.
 

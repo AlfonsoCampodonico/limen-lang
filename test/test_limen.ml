@@ -6946,7 +6946,7 @@ fn main(root: Root) -> Result[(), IoError] {
   in
   (* the s_server's port, for kube-config-presenting further on *)
   let present_port = ref None in
-  (if List.exists (fun (n, _, _) -> selected n) present_srcs || selected "kube-config-presenting" then
+  (if List.exists (fun (n, _, _) -> selected n) present_srcs || selected "kube-config-presenting" || selected "kube-exec-cert" then
      match openssl_tool with
      | None -> print_endline "skipped net-presenting, net-presenting-keeps-trust: no OpenSSL openssl on PATH"
      | Some exe ->
@@ -7124,8 +7124,8 @@ fn tls_on(root: Root) -> Result[Listener, IoError] {
     { Interp.no_grants with fs = Some (d, false); env = kube_env; listen = [ sprintf "127.0.0.1:%d" p ]; net = [ "127.0.0.1" ] }
   in
   ok "std-manifest-kube"
-    (List.exists (fun (d : Package.dep) -> d.dname = "kube" && d.caps = [ "net"; "fs"; "env" ]) (Lazy.force Package.std_manifest).deps)
-    "kube: net, fs, env (the service account and the API server's address)";
+    (List.exists (fun (d : Package.dep) -> d.dname = "kube" && d.caps = [ "net"; "fs"; "env"; "exec"; "clock" ]) (Lazy.force Package.std_manifest).deps)
+    "kube: net, fs, env (the service account and the API server's address), exec and clock (a kubeconfig's exec plugin)";
   let kube_proxy_grants = { Interp.no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] } in
   let pod = {|{"kind":"Pod","metadata":{"name":"p"}}|} in
   let pods = {|{"kind":"PodList","items":[]}|} in
@@ -7863,6 +7863,369 @@ fn main(root: Root) -> Result[(), IoError] {
 }
 |v})
          "page\nrefused\npage\n");
+  (* kube.from_config_exec: the exec plugin is a shell script each program
+     writes into the test's directory and runs through `sh` (granted), its
+     path from the last argument. Each run appends a line to `runs`, so a
+     test counts them, and the tokens carry the run's number. *)
+  let kube_exec_cluster ?(args = []) tag =
+    let g = kube_cluster tag in
+    let d = match g.Interp.fs with Some (d, _) -> d | None -> "" in
+    { g with exec = [ "sh" ]; args = args @ [ d ] }
+  in
+  let kube_exec_src main =
+    "use time\n"
+    ^ kube_config_src
+        ({v|
+// The exec plugin: a shell script in the grant, run through `sh`. Run N
+// appends a line to `runs`, writes `err` (if there is one) to stderr,
+// prints `outN` (`out` past the last one) with `@N@` replaced by N, and
+// exits with what `code` holds (0 without one).
+fn plugin(fs: Fs, outs: List[Str]) -> Result[(), IoError] {
+    fs.write("plugin.sh", """
+        d=$(dirname "$0")
+        echo run >> "$d/runs"
+        n=$(wc -l < "$d/runs" | tr -d ' ')
+        if [ -f "$d/err" ]; then cat "$d/err" >&2; fi
+        f="$d/out$n"
+        if [ ! -f "$f" ]; then f="$d/out"; fi
+        sed "s/@N@/$n/g" "$f"
+        if [ -f "$d/code" ]; then exit "$(cat "$d/code")"; fi
+        exit 0
+        """)?
+    fs.write("runs", "")?
+    for f in ["err", "code", "out"] {
+        if fs.exists(f) {
+            fs.remove(f)?
+        }
+    }
+    let mut i = 1
+    while fs.exists("out{i}") {
+        fs.remove("out{i}")?
+        i = i + 1
+    }
+    i = 1
+    for o in outs {
+        fs.write("out{i}", o)?
+        i = i + 1
+    }
+    fs.write("out", outs[outs.len() - 1])
+}
+
+fn runs(fs: Fs) -> Int {
+    (fs.read("runs") ?? "").split("\n").filter(|l| l != "").len()
+}
+
+// An ExecCredential of client.authentication.k8s.io/`api` with a token;
+// `expiry` "" for none.
+fn cred(api: Str, token: Str, expiry: Str) -> Str {
+    let e = if expiry == "" { "" } else { ",\"expirationTimestamp\":\"{expiry}\"" }
+    "\{\"apiVersion\":\"client.authentication.k8s.io/{api}\",\"kind\":\"ExecCredential\",\"status\":\{\"token\":\"{token}\"{e}}}"
+}
+
+// One with a client certificate and key (PEM) and no token.
+fn cert_cred(api: Str, cert: Str, key: Str, expiry: Str) -> Str {
+    let e = if expiry == "" { "" } else { ",\"expirationTimestamp\":\"{expiry}\"" }
+    "\{\"apiVersion\":\"client.authentication.k8s.io/{api}\",\"kind\":\"ExecCredential\",\"status\":\{\"clientCertificateData\":{json.encode(cert)},\"clientKeyData\":{json.encode(key)}{e}}}"
+}
+
+// A kubeconfig user whose token comes from the plugin.
+fn exec_user(root: Root, api: Str) -> List[Str] {
+    let a = root.args()
+    ["exec:", "  apiVersion: client.authentication.k8s.io/{api}", "  command: sh", "  args:", "  - {a[a.len() - 1]}/plugin.sh"]
+}
+
+fn exec_client(root: Root, name: Str) -> Result[kube.Client, IoError] {
+    kube.from_config_exec(root.fs, name, "", root.net, root.exec, root.clock)
+}
+
+fn status(r: Result[(Int, json.Value), IoError]) -> Str {
+    match r {
+        Ok((code, _)) => "{code}",
+        Err(e) => "{e}",
+    }
+}
+
+fn served(l: Listener, r: Result[Str, IoError]) -> Str {
+    l.close()
+    match r {
+        Ok(s) => s,
+        Err(e) => "{e}",
+    }
+}
+|v}
+        ^ main)
+  in
+  out "kube-exec-token" ~grants:(kube_exec_cluster "exec-token")
+    (kube_exec_src {v|
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
+    fs.write("config", kubeconfig(server(root), [ca], exec_user(root, "v1beta1"), "ops"))?
+    fs.write("v1", kubeconfig(server(root), [ca], exec_user(root, "v1"), ""))?
+    // a token and an exec plugin: the token is sent and the plugin never
+    // runs, as client-go does
+    fs.write("token-too", kubeconfig(server(root), [ca], ["token: plain"] + exec_user(root, "v1beta1"), ""))?
+    let l = tls_on(root)?
+    let got = group g {
+        g.go(|| fake(l, 4, [route("GET", "/api", 200, "\{\"kind\":\"APIVersions\"}")], none))
+        g.go(|| served(l, cases(root)))
+    }
+    root.stdout.print(got.join("\n"))
+    Ok(())
+}
+
+fn cases(root: Root) -> Result[Str, IoError] {
+    let fs = root.fs
+    let mut r: List[Str] = []
+    plugin(fs, [cred("v1beta1", "tok@N@", "")])?
+    let k = exec_client(root, "config")?
+    r.push("{k.namespace()} {show(k.get("/api"))} {show(k.get("/api"))} runs {runs(fs)}")
+    plugin(fs, [cred("v1", "one@N@", "")])?
+    let k1 = exec_client(root, "v1")?
+    r.push("{show(k1.get("/api"))} runs {runs(fs)}")
+    plugin(fs, [cred("v1beta1", "tok@N@", "")])?
+    let k2 = exec_client(root, "token-too")?
+    r.push("{show(k2.get("/api"))} runs {runs(fs)}")
+    Ok(r.join("\n"))
+}
+|v})
+    (sprintf
+       "GET /api auth=Bearer tok1 accept=application/json type=- body=\n\
+        GET /api auth=Bearer tok1 accept=application/json type=- body=\n\
+        GET /api auth=Bearer one1 accept=application/json type=- body=\n\
+        GET /api auth=Bearer plain accept=application/json type=- body=\n\
+        ops 200 %s 200 %s runs 1\n200 %s runs 1\n200 %s runs 0\n"
+       apis apis apis apis);
+  (* a credential with no expiry: the plugin runs once, and again only
+     after a 401, whose request is sent once more *)
+  out "kube-exec-401" ~grants:(kube_exec_cluster "exec-401")
+    (kube_exec_src {v|
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
+    fs.write("config", kubeconfig(server(root), [ca], exec_user(root, "v1beta1"), ""))?
+    let unauthorized = status_body(401, "Unauthorized", "Unauthorized")
+    let l = tls_on(root)?
+    let got = group g {
+        g.go(|| fake(l, 6, [
+            Route { method: "GET", path: "/once", status: 401, body: unauthorized, uses: 1 },
+            route("GET", "/once", 200, "\{\"kind\":\"Namespace\"}"),
+            route("GET", "/ok", 200, "\{\"kind\":\"APIVersions\"}"),
+            route("GET", "/forbidden", 401, unauthorized),
+        ], none))
+        g.go(|| served(l, cases(root)))
+    }
+    root.stdout.print(got.join("\n"))
+    Ok(())
+}
+
+fn cases(root: Root) -> Result[Str, IoError] {
+    let fs = root.fs
+    let mut r: List[Str] = []
+    plugin(fs, [cred("v1beta1", "tok@N@", "")])?
+    let k = exec_client(root, "config")?
+    r.push("{status(k.get("/ok"))} {status(k.get("/ok"))} runs {runs(fs)}")
+    r.push("{status(k.get("/once"))} runs {runs(fs)}")
+    r.push("{status(k.get("/forbidden"))} runs {runs(fs)}")
+    Ok(r.join("\n"))
+}
+|v})
+    "GET /ok auth=Bearer tok1 accept=application/json type=- body=\n\
+     GET /ok auth=Bearer tok1 accept=application/json type=- body=\n\
+     GET /once auth=Bearer tok1 accept=application/json type=- body=\n\
+     GET /once auth=Bearer tok2 accept=application/json type=- body=\n\
+     GET /forbidden auth=Bearer tok1 accept=application/json type=- body=\n\
+     GET /forbidden auth=Bearer tok3 accept=application/json type=- body=\n\
+     200 200 runs 1\n200 runs 2\n401 runs 3\n";
+  (* status.expirationTimestamp: past, or within 60 s, runs the plugin
+     again before the request; further off, or far off, does not *)
+  out "kube-exec-expiry" ~grants:(kube_exec_cluster "exec-expiry")
+    (kube_exec_src {v|
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
+    fs.write("config", kubeconfig(server(root), [ca], exec_user(root, "v1beta1"), ""))?
+    let l = tls_on(root)?
+    let got = group g {
+        g.go(|| fake(l, 6, [route("GET", "/api", 200, "\{\"kind\":\"APIVersions\"}")], none))
+        g.go(|| served(l, cases(root)))
+    }
+    root.stdout.print(got.join("\n"))
+    Ok(())
+}
+
+fn cases(root: Root) -> Result[Str, IoError] {
+    let fs = root.fs
+    let far = "2999-01-01T00:00:00Z"
+    let mut r: List[Str] = []
+    plugin(fs, [cred("v1beta1", "a@N@", far)])?
+    let a = exec_client(root, "config")?
+    r.push("far: {status(a.get("/api"))} {status(a.get("/api"))} runs {runs(fs)}")
+    plugin(fs, [cred("v1beta1", "b@N@", "2000-01-01T00:00:00Z"), cred("v1beta1", "b@N@", far)])?
+    let b = exec_client(root, "config")?
+    r.push("past: {status(b.get("/api"))} runs {runs(fs)}")
+    // a Client is a value: the fresh credential is not kept in it
+    r.push("past again: {status(b.get("/api"))} runs {runs(fs)}")
+    let soon = time.iso(root.clock.now_ms() + time.seconds(30))
+    plugin(fs, [cred("v1beta1", "c@N@", soon), cred("v1beta1", "c@N@", far)])?
+    let c = exec_client(root, "config")?
+    r.push("in 30 s: {status(c.get("/api"))} runs {runs(fs)}")
+    let later = time.iso(root.clock.now_ms() + time.minutes(10))
+    plugin(fs, [cred("v1beta1", "d@N@", later)])?
+    let d = exec_client(root, "config")?
+    r.push("in 10 min: {status(d.get("/api"))} runs {runs(fs)}")
+    Ok(r.join("\n"))
+}
+|v})
+    "GET /api auth=Bearer a1 accept=application/json type=- body=\n\
+     GET /api auth=Bearer a1 accept=application/json type=- body=\n\
+     GET /api auth=Bearer b2 accept=application/json type=- body=\n\
+     GET /api auth=Bearer b3 accept=application/json type=- body=\n\
+     GET /api auth=Bearer c2 accept=application/json type=- body=\n\
+     GET /api auth=Bearer d1 accept=application/json type=- body=\n\
+     far: 200 200 runs 1\npast: 200 runs 2\npast again: 200 runs 3\nin 30 s: 200 runs 2\nin 10 min: 200 runs 1\n";
+  out "kube-exec-fail" ~grants:(kube_exec_cluster "exec-fail")
+    (kube_exec_src {v|
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let out = root.stdout
+    let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
+    fs.write("config", kubeconfig(server(root), [ca], exec_user(root, "v1beta1"), ""))?
+    plugin(fs, [""])?
+    fs.write("err", "\nerror: no credentials\nsecond line\n")?
+    fs.write("code", "3")?
+    out.print(ns_of(exec_client(root, "config")))
+    plugin(fs, [""])?
+    fs.write("code", "1")?
+    out.print(ns_of(exec_client(root, "config")))
+    // an Exec not granted for the plugin
+    plugin(fs, [cred("v1beta1", "t", "")])?
+    out.print(ns_of(kube.from_config_exec(fs, "config", "", root.net, root.exec.only("aws"), root.clock)))
+    out.print("runs {runs(fs)}")
+    // the plugin fails when run again for a request: the request is not sent
+    plugin(fs, [cred("v1beta1", "t", "2000-01-01T00:00:00Z")])?
+    let k = exec_client(root, "config")?
+    fs.write("err", "error: the session has expired\n")?
+    fs.write("code", "2")?
+    out.print(status(k.get("/api")))
+    out.print("runs {runs(fs)}")
+    Ok(())
+}
+|v})
+    "Err(Failed(\"kube: the exec plugin `sh` exited with 3: error: no credentials\"))\n\
+     Err(Failed(\"kube: the exec plugin `sh` exited with 1\"))\n\
+     Err(Denied(\"kube: the exec plugin `sh`: exec: `sh` is not granted\"))\n\
+     runs 0\n\
+     Failed(\"kube: the exec plugin `sh` exited with 2: error: the session has expired\")\n\
+     runs 2\n";
+  out "kube-exec-bad-json" ~grants:(kube_exec_cluster "exec-bad-json")
+    (kube_exec_src {v|
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let out = root.stdout
+    let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
+    fs.write("config", kubeconfig(server(root), [ca], exec_user(root, "v1beta1"), ""))?
+    let head = "\"apiVersion\":\"client.authentication.k8s.io/v1beta1\",\"kind\":\"ExecCredential\""
+    let cases = [
+        ("not json", "warning: slow\n"),
+        ("\{\"apiVersion\":\"v1\",\"kind\":\"Pod\"}", ""),
+        ("\{\"kind\":\"ExecCredential\"}", ""),
+        (cred("v1alpha1", "t", ""), ""),
+        ("\{{head}}", ""),
+        ("\{{head},\"status\":\{}}", ""),
+        (cred("v1beta1", "t", "tomorrow"), ""),
+        ("\{{head},\"status\":\{\"clientCertificateData\":\"x\"}}", ""),
+        ("\{{head},\"status\":\{\"token\":\"t\",\"clientKeyData\":\"x\"}}", ""),
+    ]
+    for (text, err) in cases {
+        plugin(fs, [text])?
+        if err != "" {
+            fs.write("err", err)?
+        }
+        out.print(ns_of(exec_client(root, "config")))
+    }
+    // a kubeconfig asking for an apiVersion Limen does not read: the plugin
+    // is not run
+    fs.write("old", kubeconfig(server(root), [ca], exec_user(root, "v1alpha1"), ""))?
+    plugin(fs, [cred("v1beta1", "t", "")])?
+    out.print(ns_of(exec_client(root, "old")))
+    out.print("runs {runs(fs)}")
+    Ok(())
+}
+|v})
+    "Err(Failed(\"kube: the exec plugin `sh` printed no ExecCredential (expected a value at byte 0): warning: slow\"))\n\
+     Err(Failed(\"kube: the exec plugin `sh` printed a `Pod`, not an ExecCredential\"))\n\
+     Err(Failed(\"kube: the exec plugin `sh` printed no ExecCredential (`apiVersion` is missing)\"))\n\
+     Err(Failed(\"kube: the exec plugin `sh` printed an ExecCredential of `client.authentication.k8s.io/v1alpha1`, but the kubeconfig asks for `client.authentication.k8s.io/v1beta1`\"))\n\
+     Err(Failed(\"kube: the exec plugin `sh` gave no token\"))\n\
+     Err(Failed(\"kube: the exec plugin `sh` gave no token\"))\n\
+     Err(Failed(\"kube: the exec plugin `sh` gave an expirationTimestamp `tomorrow` that is not RFC 3339: time: expected a four-digit year at byte 0\"))\n\
+     Err(Failed(\"kube: the exec plugin `sh` gave a client certificate but no client key\"))\n\
+     Err(Failed(\"kube: the exec plugin `sh` gave a client key but no client certificate\"))\n\
+     Err(Failed(\"kube: user `u`'s exec plugin asks for `client.authentication.k8s.io/v1alpha1`; Limen reads client.authentication.k8s.io/v1 and v1beta1\"))\n\
+     runs 0\n";
+  out "kube-exec-env-refused" ~grants:(kube_exec_cluster "exec-env")
+    (kube_exec_src {v|
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let out = root.stdout
+    let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
+    let set = ["  env:", "  - name: AWS_PROFILE", "    value: prod", "  - name: AWS_REGION", "    value: eu-west-1"]
+    for (name, env) in [("set", set), ("null", ["  env: null"]), ("empty", ["  env: []"])] {
+        fs.write(name, kubeconfig(server(root), [ca], exec_user(root, "v1beta1") + env, ""))?
+        plugin(fs, [cred("v1beta1", "t", "")])?
+        out.print("{ns_of(exec_client(root, name))} runs {runs(fs)}")
+    }
+    Ok(())
+}
+|v})
+    "Err(Failed(\"kube: user `u`'s exec plugin sets env `AWS_PROFILE`, `AWS_REGION`, which Limen does not pass to it; set them in the environment and grant each with --grant env=NAME instead\")) runs 0\n\
+     Ok(\"default\") runs 1\n\
+     Ok(\"default\") runs 1\n";
+  (* a client certificate from the plugin, end to end against the openssl
+     s_server of the Net.presenting tests, which asks for one signed by the
+     kube CA *)
+  (if selected "kube-exec-cert" then
+     match !present_port with
+     | None -> print_endline "skipped kube-exec-cert: no OpenSSL openssl on PATH"
+     | Some p ->
+       out "kube-exec-cert" ~grants:(kube_exec_cluster ~args:[ p ] "exec-cert")
+         (kube_exec_src {v|
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let out = root.stdout
+    let s = "https://127.0.0.1:{root.args()[0]}"
+    let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
+    fs.write("config", kubeconfig(s, [ca], exec_user(root, "v1"), ""))?
+    let cert = fs.read("client.pem")?
+    let key = fs.read("client-key.pem")?
+    let cases = [
+        [cert_cred("v1", cert, key, "")],
+        [cred("v1", "t", "")],
+        // the first credential has expired and has no certificate: the
+        // second, run before the request, is presented
+        [cred("v1", "t", "2000-01-01T00:00:00Z"), cert_cred("v1", cert, key, "2999-01-01T00:00:00Z")],
+    ]
+    for outs in cases {
+        plugin(fs, outs)?
+        let k = exec_client(root, "config")?
+        let r = show(k.get("/"))
+        let what = if r.starts_with("Failed(\"kube: GET /: the answer (200) is not JSON: ") {
+            "page"
+        } else if r.starts_with("Failed(\"tls: ") {
+            "refused"
+        } else {
+            r
+        }
+        out.print("{what} runs {runs(fs)}")
+    }
+    plugin(fs, [cert_cred("v1", cert, fs.read("server-key.pem")?, "")])?
+    out.print(ns_of(exec_client(root, "config")))
+    Ok(())
+}
+|v})
+         "page runs 1\nrefused runs 1\npage runs 2\n\
+          Err(Failed(\"kube: the exec plugin `sh`'s client certificate: tls: the private key does not match the certificate\"))\n");
   (* ---------- Rand, Env, args and the Fs additions ---------- *)
   let box = Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-box-%d" (Unix.getpid ())) in
   (try Unix.mkdir box 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
