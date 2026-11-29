@@ -293,23 +293,25 @@ let grant_args (grants : Interp.grants) =
 
 (* With [feed], stdin comes from that shell command, and the program runs on
    one worker thread, so a task that blocked its thread would stall the rest.
-   [k] gets Ok (exit status, stdout, stderr) or Error. *)
-let run_native ?(grants = Interp.no_grants) ?modules ?feed name src k =
+   [k] gets Ok (exit status, stdout, stderr) or Error. [asan] adds to
+   ASAN_OPTIONS (colon-separated, as ASan takes them). *)
+let run_native ?(grants = Interp.no_grants) ?modules ?feed ?asan name src k =
   let items, ds, _ = compile ?modules name src in
   if Diag.errors ds <> [] then k (Error "does not compile") else
   let exe = exe_path name in
   let args = grant_args grants @ ("--" :: grants.Interp.args) in
   let o = exe ^ ".out" and e = exe ^ ".err" in
   let cmd = String.concat " " (List.map Filename.quote (exe :: args)) ^ sprintf " >%s 2>%s" (Filename.quote o) (Filename.quote e) in
-  let env = "ASAN_OPTIONS=detect_leaks=0 LIMEN_LEAKCHECK=1 " in
+  let asan_opts = "detect_leaks=0" ^ match asan with Some a -> ":" ^ a | None -> "" in
+  let env = sprintf "ASAN_OPTIONS=%s LIMEN_LEAKCHECK=1 " asan_opts in
   let run_cmd = match feed with None -> env ^ cmd | Some f -> sprintf "(%s) | %sLIMEN_THREADS=1 %s" f env cmd in
   native_job ~flags:sanitize items exe run_cmd (function
     | Error m -> k (Error ("C compile failed:\n" ^ m))
     | Ok code -> k (Ok (code, read_file o, read_file e)))
 
-let check_native name ?grants ?modules ?feed src ~want_out ~want_err_prefix =
+let check_native name ?grants ?modules ?feed ?asan src ~want_out ~want_err_prefix =
   if native_for name then
-    run_native ?grants ?modules ?feed name src (function
+    run_native ?grants ?modules ?feed ?asan name src (function
       | Error m -> ok (name ^ "/native") false m
       | Ok (code, o, e) -> (
         ok (name ^ "/native") (o = want_out) (sprintf "stdout %S, want %S (stderr %S)" o want_out e);
@@ -2743,7 +2745,11 @@ fn main(root: Root) {
 |}
     "328895 {\"Cons\":[199 ]}]}]}]}]}]} | 448894 {\"value\":199 }}}}}}}}}}}} | 220000 {\"kids\":[{\"k ]}]}]}]}]}]} | Err(\"nested deeper than 512 at byte 3840\")\ntrue true true 2099 ns[1]`: no variant `Nope`; expected one of `Cons`, `Nil`\n";
   if selected "deep-json-million" then
-  check_native "deep-json-million"
+  (* Without detect_stack_use_after_return: a million calls deep overflows
+     ASan's fake stack, and past that every call scans all of it, so the run
+     never ends where the option is on by default (Linux's libasan; macOS's
+     has it off). The other native tests keep the check. *)
+  check_native "deep-json-million" ~asan:"detect_stack_use_after_return=0"
     {|use json
 enum L { Cons(Int, L), Nil }
 struct Node { value: Int, next: Option[Node] }
@@ -16192,4 +16198,9 @@ null
 |};
   drain ();
   Printf.printf "%d/%d passed\n" (!total - !failed) !total;
-  if !failed > 0 then exit 1
+  (* The at_exit work (flushing, stopping the s_server, removing temporary
+     directories), then _exit: on GitHub's macos-15 runners the OCaml
+     runtime's own teardown sometimes aborts ("Failed to reset signal stack
+     (err 22)") after every test has passed, failing a run that didn't. *)
+  do_at_exit ();
+  Unix._exit (if !failed > 0 then 1 else 0)
