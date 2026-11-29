@@ -11,7 +11,7 @@
 // Outside a cluster, `kube.from_config` reads a kubeconfig and speaks TLS to
 // the API server it names, with the same narrow `Net`:
 //
-//   // --grant fs=~/.kube:ro --grant net=127.0.0.1:6443
+//   // --grant fs=$HOME/.kube:ro --grant net=127.0.0.1:6443
 //   let mut k = kube.from_config(root.fs.read_only(), "config", "", root.net)?
 //
 // `kube.from_config_exec` does the same for a user whose token comes from an
@@ -20,7 +20,9 @@
 // which holds the `Exec` and a `Clock`, so that `Client` holds neither and
 // code taking a `Client` needs no `exec` or `clock`:
 //
-//   // the grants above and --grant exec=aws
+//   // the grants above and --grant exec=aws; a real plugin also reads
+//   // its environment, so grant that too:
+//   //   --grant 'exec=aws eks get-token' --grant env=HOME --grant env=AWS_PROFILE
 //   let mut k = kube.from_config_exec(root.fs.read_only(), "config", "", root.net, root.exec, root.clock)?
 //
 // `kube.proxy(net, "http://127.0.0.1:8001")` goes through `kubectl proxy`,
@@ -261,7 +263,7 @@ fn data_or_file(fs: Fs, dir: Str, what: Str, key: Str, data: Option[Str], file: 
 }
 
 // The client of a program outside the cluster, from the kubeconfig at
-// `path` in `fs` (a grant to its directory: `--grant fs=~/.kube:ro` and
+// `path` in `fs` (a grant to its directory: `--grant fs=$HOME/.kube:ro` and
 // "config"). `context` "" is the file's current-context. The client holds
 // `net` narrowed to the cluster's server with `only`, trusting its
 // certificate authority when the file gives one and presenting the user's

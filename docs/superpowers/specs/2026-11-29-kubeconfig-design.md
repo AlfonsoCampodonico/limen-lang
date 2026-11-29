@@ -8,7 +8,7 @@ Today a program outside a cluster goes through `kubectl proxy`, which holds the 
 
 ## API
 
-- `kube.from_config(fs: Fs, path: Str, context: Str, net: Net) -> Result[Client, IoError]`: reads the kubeconfig at `path` through `fs` (a grant to its directory, e.g. `--grant fs=~/.kube:ro` and `path` "config"). `context` "" means the file's `current-context`.
+- `kube.from_config(fs: Fs, path: Str, context: Str, net: Net) -> Result[Client, IoError]`: reads the kubeconfig at `path` through `fs` (a grant to its directory, e.g. `--grant fs=$HOME/.kube:ro` and `path` "config"). `context` "" means the file's `current-context`.
 - `kube.from_config_exec(fs: Fs, path: Str, context: Str, net: Net, exec: Exec, clock: Clock) -> Result[ExecClient, IoError]`: the same, and a user with an `exec` plugin runs it through `exec` (granted for that program only, e.g. `--grant exec=aws`). `clock` tells when the plugin's credential has expired (added in Task 2: `Exec` gives no time).
 - `from_config` gives the existing `Client`; `from_config_exec` a `kube.ExecClient` with the same methods, which holds a `Client` and the plugin (ruled in Task 2's review: a `Client` holding `Exec` and `Clock` would make every dependency taking one need `exec` and `clock`). `namespace()` is the context's namespace, "default" when it has none.
 
@@ -39,7 +39,7 @@ A non-zero exit, or stdout that isn't an ExecCredential, is `Err(Failed("kube: t
 
 ## Tests
 
-Unit tests in both backends with kubeconfigs written to a temp grant: inline data; file forms; token; tokenFile; context selection and namespace; each refusal; an exec plugin played by a small script granted through `Exec` that prints an ExecCredential (token, expiry, a second run after expiry, a 401 retry against a local HTTPS test server if the suite has one, otherwise the expiry path only). The kind integration test also runs the operator from outside the cluster through `kind get kubeconfig` (inline data).
+Unit tests in both backends with kubeconfigs written to a temp grant: inline data; file forms; token; tokenFile; context selection and namespace; each refusal; an exec plugin played by a small script granted through `Exec` that prints an ExecCredential (token, expiry, a second run after expiry, a 401 retry against a local HTTPS test server if the suite has one, otherwise the expiry path only). The kind integration test runs examples/kube_list.lmn, not the operator, from outside the cluster through `kind get kubeconfig` (inline data).
 
 ## Left out
 

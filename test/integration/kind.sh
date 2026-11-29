@@ -7,7 +7,7 @@
 # Then, from the host, examples/kube_list.lmn lists the sites with the
 # cluster's kubeconfig (kube.from_config), granted that file's directory
 # and the API server's address alone.
-# Needs Docker and kind. The cluster is deleted at the end.
+# Needs Docker, kind, kubectl and dune (it builds bin/main.exe). The cluster is deleted at the end.
 #   sh test/integration/kind.sh
 set -e
 cd "$(dirname "$0")/../.."
@@ -80,7 +80,7 @@ case $server in
 https://127.0.0.1:*) ;;
 *) fail "the kubeconfig's server is $server, not https://127.0.0.1:PORT" ;;
 esac
-sites=$("$limen" run examples/kube_list.lmn --grant "fs=$tmp:ro" --grant net=127.0.0.1 \
+sites=$("$limen" run examples/kube_list.lmn --grant "fs=$tmp:ro" --grant "net=${server#https://}" \
   -- /apis/limen.dev/v1/staticsites 2>&1) || fail "kube_list failed: $sites"
 echo "--- the sites, from the host through $server"
 printf '%s\n' "$sites"
