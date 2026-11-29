@@ -1,0 +1,35 @@
+// List a Kubernetes collection from outside the cluster, with the
+// credentials in a kubeconfig, and print the objects' names. The grants
+// are the kubeconfig's directory, read-only, and the API server's host:
+//
+//   limen run examples/kube_list.lmn --grant fs=~/.kube:ro --grant net=127.0.0.1 \
+//     -- /api/v1/namespaces/default/configmaps
+//
+// The path is the collection's API path; the names come out one a line,
+// as NAMESPACE/NAME for namespaced objects. A context other than the
+// file's current one is a second argument.
+use json
+use kube
+
+fn main(root: Root) -> Result[(), IoError] {
+    let args = root.args()
+    if args.is_empty() || args.len() > 2 {
+        return Err(Failed("usage: PATH [CONTEXT]"))
+    }
+    let context = if args.len() == 2 { args[1] } else { "" }
+    let mut k = kube.from_config(root.fs.read_only(), "config", context, root.net)?
+    let (status, list) = k.list(args[0])?
+    if status != 200 {
+        return Err(Failed("GET {args[0]}: the API server answered {status}"))
+    }
+    let items = list.get("items") ?? json.Arr([])
+    for item in items.as_list() ?? [] {
+        let meta = item.get("metadata") ?? json.Null
+        let name = (meta.get("name") ?? json.Null).as_str() ?? "?"
+        match (meta.get("namespace") ?? json.Null).as_str() {
+            Some(ns) => root.stdout.print("{ns}/{name}"),
+            None => root.stdout.print(name),
+        }
+    }
+    Ok(())
+}

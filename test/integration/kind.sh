@@ -4,6 +4,9 @@
 # server itself. Creates a kind cluster, builds the image
 # (examples/k8s/Dockerfile) and loads it into the cluster, applies the CRD,
 # the operator and a site, and waits for the site's objects and status.
+# Then, from the host, examples/kube_list.lmn lists the sites with the
+# cluster's kubeconfig (kube.from_config), granted that file's directory
+# and the API server's address alone.
 # Needs Docker and kind. The cluster is deleted at the end.
 #   sh test/integration/kind.sh
 set -e
@@ -12,8 +15,10 @@ cluster=limen-kind
 image=limen-site-operator:dev
 ctx=kind-$cluster
 kc() { kubectl --context "$ctx" "$@"; }
+tmp=$(mktemp -d)
 cleanup() {
   kind delete cluster --name "$cluster" >/dev/null 2>&1 || true
+  rm -rf "$tmp"
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM
@@ -28,6 +33,8 @@ fail() {
   exit 1
 }
 kind delete cluster --name "$cluster" >/dev/null 2>&1 || true
+dune build ./bin/main.exe
+limen=$PWD/_build/default/bin/main.exe
 kind create cluster --name "$cluster" --wait 120s
 docker build -f examples/k8s/Dockerfile -t "$image" .
 kind load docker-image "$image" --name "$cluster"
@@ -65,3 +72,17 @@ printf '%s\n' "$log"
 echo "--- restarts: $restarts"
 echo "--- status: $(kc get staticsite hello -o jsonpath='{.status.message}')"
 echo "kind: the operator reconciled hello without a proxy"
+# outside the cluster: the kubeconfig kind writes, whose server is
+# https://127.0.0.1:PORT, read through a grant to its directory
+kind get kubeconfig --name "$cluster" >"$tmp/config"
+server=$(sed -n 's/^ *server: *//p' "$tmp/config" | head -n 1)
+case $server in
+https://127.0.0.1:*) ;;
+*) fail "the kubeconfig's server is $server, not https://127.0.0.1:PORT" ;;
+esac
+sites=$("$limen" run examples/kube_list.lmn --grant "fs=$tmp:ro" --grant net=127.0.0.1 \
+  -- /apis/limen.dev/v1/staticsites 2>&1) || fail "kube_list failed: $sites"
+echo "--- the sites, from the host through $server"
+printf '%s\n' "$sites"
+printf '%s\n' "$sites" | grep -qx 'default/hello' || fail "kube_list did not list default/hello"
+echo "kind: a client from the kubeconfig listed hello from the host"

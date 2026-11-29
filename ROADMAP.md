@@ -214,9 +214,14 @@ should run in a pod with a grant for the API server and nothing else, and
 - In-cluster authentication (done): the `kube` module reads the pod's
   service-account token and CA certificate through a granted `Fs`, and
   `examples/site_operator.lmn` runs in a kind cluster with no proxy
-  (`test/integration/kind.sh`). The kubeconfig outside a cluster is not
-  done; it can now be read with the `yaml` module into structs, through
-  field keys.
+  (`test/integration/kind.sh`).
+- The kubeconfig outside a cluster (done): `kube.from_config(fs, path,
+  context, net)` reads it through a granted `Fs`, with its certificate
+  authority, client certificate and token, and the kind test lists the
+  sites from the host with it (`examples/kube_list.lmn`). A user whose
+  token comes from an exec plugin needs `kube.from_config_exec`, which
+  takes an `Exec` and a `Clock` and gives a `kube.ExecClient`, its own
+  type, so a dependency handed a `Client` needs no `Exec`.
 - Breaking: kube clients are `mut`. `Client`'s request methods take `mut
   self` (`let mut k = kube.in_cluster(...)?`), so a rotated service-account
   token is kept in the client instead of read again for every request.
