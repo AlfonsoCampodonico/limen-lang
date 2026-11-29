@@ -7141,7 +7141,10 @@ fn main(root: Root) -> Result[(), IoError] {
         ], none))
         g.go(|| {
             let r = match kube.in_cluster(sa, root.env, root.net) {
-                Ok(k) => [k.namespace(), show(k.get("/api/v1/namespaces/{k.namespace()}/pods/p")), show(k.list("/api/v1/namespaces/{k.namespace()}/pods"))].join("\n"),
+                Ok(client) => {
+                    let mut k = client
+                    [k.namespace(), show(k.get("/api/v1/namespaces/{k.namespace()}/pods/p")), show(k.list("/api/v1/namespaces/{k.namespace()}/pods"))].join("\n")
+                },
                 Err(e) => "{e}",
             }
             l.close()
@@ -7200,7 +7203,7 @@ fn main(root: Root) -> Result[(), IoError] {
      (kube_src {v|
 fn main(root: Root) -> Result[(), IoError] {
     let sa = account(root.fs, "t1")?
-    let k = kube.in_cluster(sa, root.env, root.net)?
+    let mut k = kube.in_cluster(sa, root.env, root.net)?
     root.stdout.print(show(k.get("/version")))
     Ok(())
 }
@@ -7210,13 +7213,14 @@ fn main(root: Root) -> Result[(), IoError] {
     (kube_src {v|
 fn main(root: Root) -> Result[(), IoError] {
     let l = root.listen.on("127.0.0.1:0")?
-    let k = kube.proxy(root.net, "http://127.0.0.1:{l.port()}")
+    let mut k = kube.proxy(root.net, "http://127.0.0.1:{l.port()}")
     let got = group g {
         g.go(|| fake(l, 2, [
             route("GET", "/api/v1/namespaces/default/configmaps/x", 200, "\{\"kind\":\"ConfigMap\"}"),
             route("DELETE", "/api/v1/namespaces/default/configmaps/x", 200, "\{\"kind\":\"Status\",\"status\":\"Success\"}"),
         ], none))
         g.go(|| {
+            let mut k = k
             let r = [k.namespace(), show(k.get("/api/v1/namespaces/default/configmaps/x")), show(k.delete("/api/v1/namespaces/default/configmaps/x"))].join("\n")
             l.close()
             r
@@ -7233,11 +7237,12 @@ fn main(root: Root) -> Result[(), IoError] {
     (kube_src {v|
 fn main(root: Root) -> Result[(), IoError] {
     let l = root.listen.on("127.0.0.1:0")?
-    let k = kube.proxy(root.net, "http://127.0.0.1:{l.port()}")
+    let mut k = kube.proxy(root.net, "http://127.0.0.1:{l.port()}")
     let body = value("\{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":\{\"name\":\"x\"},\"data\":\{\"a\":\"1\"}}")
     let got = group g {
         g.go(|| fake(l, 2, [route("PATCH", "/api/v1/namespaces/default/configmaps/x", 200, "\{\"kind\":\"ConfigMap\",\"metadata\":\{\"resourceVersion\":\"5\"}}")], none))
         g.go(|| {
+            let mut k = k
             let r = [
                 show(k.apply("/api/v1/namespaces/default/configmaps/x", "limen-operator", body)),
                 show(k.apply("/api/v1/namespaces/default/configmaps/x?dryRun=All", "my op", json.Obj([]))),
@@ -7258,11 +7263,12 @@ fn main(root: Root) -> Result[(), IoError] {
     (kube_src {v|
 fn main(root: Root) -> Result[(), IoError] {
     let l = root.listen.on("127.0.0.1:0")?
-    let k = kube.proxy(root.net, "http://127.0.0.1:{l.port()}")
+    let mut k = kube.proxy(root.net, "http://127.0.0.1:{l.port()}")
     let path = "/apis/limen.dev/v1/namespaces/default/staticsites/hello"
     let got = group g {
         g.go(|| fake(l, 1, [route("PATCH", path + "/status", 200, "\{\"kind\":\"StaticSite\"}")], none))
         g.go(|| {
+            let mut k = k
             let r = show(k.patch_status(path, value("\{\"status\":\{\"message\":\"ok\"}}")))
             l.close()
             r
@@ -7278,13 +7284,14 @@ fn main(root: Root) -> Result[(), IoError] {
     (kube_src {v|
 fn main(root: Root) -> Result[(), IoError] {
     let l = root.listen.on("127.0.0.1:0")?
-    let k = kube.proxy(root.net, "http://127.0.0.1:{l.port()}")
+    let mut k = kube.proxy(root.net, "http://127.0.0.1:{l.port()}")
     let got = group g {
         g.go(|| fake(l, 3, [
             route("PATCH", "/api/v1/namespaces/default/configmaps/x", 409, status_body(409, "Conflict", "conflict")),
             route("GET", "/broken", 502, "<html>bad gateway</html>"),
         ], none))
         g.go(|| {
+            let mut k = k
             let r = [
                 show(k.get("/api/v1/namespaces/default/configmaps/missing")),
                 show(k.apply("/api/v1/namespaces/default/configmaps/x", "m", json.Obj([]))),
@@ -7309,7 +7316,7 @@ fn event(kind: Str, name: Str) -> Str {
 
 fn main(root: Root) -> Result[(), IoError] {
     let l = root.listen.on("127.0.0.1:0")?
-    let k = kube.proxy(root.net, "http://127.0.0.1:{l.port()}")
+    let mut k = kube.proxy(root.net, "http://127.0.0.1:{l.port()}")
     let lines = [event("ADDED", "a"), event("MODIFIED", "a"), event("ADDED", "b"), event("DELETED", "a"), event("ADDED", "c")]
     let got = group g {
         g.go(|| fake(l, 3, [
@@ -7318,6 +7325,7 @@ fn main(root: Root) -> Result[(), IoError] {
             route("GET", "/api/v1/services?watch=1&allowWatchBookmarks=true", 200, event("ADDED", "s")),
         ], none))
         g.go(|| {
+            let mut k = k
             let seen = shared([])
             let a = k.watch("/apis/limen.dev/v1/staticsites", "41", |line| {
                 let n = seen.update(|xs| xs + [line]).len()
@@ -7368,7 +7376,10 @@ fn main(root: Root) -> Result[(), IoError] {
         }))
         g.go(|| {
             let r = match kube.in_cluster(sa, root.env, root.net) {
-                Ok(k) => [show(k.get(ns)), show(k.get("/forbidden"))].join("\n"),
+                Ok(client) => {
+                    let mut k = client
+                    [show(k.get(ns)), show(k.get("/forbidden"))].join("\n")
+                },
                 Err(e) => "{e}",
             }
             l.close()
@@ -7395,7 +7406,8 @@ fn main(root: Root) -> Result[(), IoError] {
         g.go(|| fake(l, 4, [route("GET", "/api", 200, "\{\"kind\":\"APIVersions\"}")], none))
         g.go(|| {
             let r = match kube.in_cluster(sa, root.env, root.net) {
-                Ok(k) => {
+                Ok(client) => {
+                    let mut k = client
                     let a = show(k.get("/api"))
                     match rotate(fs, root.clock, "t2") {
                         Ok(_) => [a, show(k.get("/api")), show(k.get("/api")), "{rotate(fs, root.clock, "t3")}", show(k.list("/api"))].join("\n"),
@@ -7507,7 +7519,10 @@ fn main(root: Root) -> Result[(), IoError] {
             let mut r: List[Str] = []
             for name in ["config", "both", "wrapped"] {
                 match kube.from_config(fs, name, "", root.net) {
-                    Ok(k) => r.push("{k.namespace()} {show(k.get("/api"))}"),
+                    Ok(client) => {
+                        let mut k = client
+                        r.push("{k.namespace()} {show(k.get("/api"))}")
+                    },
                     Err(e) => r.push("{e}"),
                 }
             }
@@ -7553,7 +7568,10 @@ fn main(root: Root) -> Result[(), IoError] {
             let mut r: List[Str] = []
             for name in ["kc/config", "kc/mixed", "kc/up"] {
                 match kube.from_config(fs, name, "", root.net) {
-                    Ok(k) => r.push("{k.namespace()} {show(k.get("/api"))}"),
+                    Ok(client) => {
+                        let mut k = client
+                        r.push("{k.namespace()} {show(k.get("/api"))}")
+                    },
                     Err(e) => r.push("{e}"),
                 }
             }
@@ -7592,7 +7610,10 @@ fn main(root: Root) -> Result[(), IoError] {
             let mut r: List[Str] = []
             for name in ["config", "prefixed", "exec-too"] {
                 match kube.from_config(fs, name, "", root.net) {
-                    Ok(k) => r.push("{k.namespace()} {show(k.get("/api"))}"),
+                    Ok(client) => {
+                        let mut k = client
+                        r.push("{k.namespace()} {show(k.get("/api"))}")
+                    },
                     Err(e) => r.push("{e}"),
                 }
             }
@@ -7626,7 +7647,10 @@ fn main(root: Root) -> Result[(), IoError] {
         g.go(|| fake(l, 1, [route("GET", "/api", 200, "\{\"kind\":\"APIVersions\"}")], none))
         g.go(|| {
             let r = match kube.from_config(fs, "kc/config", "", root.net) {
-                Ok(k) => show(k.get("/api")),
+                Ok(client) => {
+                    let mut k = client
+                    show(k.get("/api"))
+                },
                 Err(e) => "{e}",
             }
             l.close()
@@ -7685,7 +7709,10 @@ fn main(root: Root) -> Result[(), IoError] {
             let mut r: List[Str] = []
             for c in ["beta", ""] {
                 match kube.from_config(fs, "config", c, root.net) {
-                    Ok(k) => r.push("{k.namespace()} {show(k.get("/api"))}"),
+                    Ok(client) => {
+                        let mut k = client
+                        r.push("{k.namespace()} {show(k.get("/api"))}")
+                    },
                     Err(e) => r.push("{e}"),
                 }
             }
@@ -7714,7 +7741,10 @@ fn main(root: Root) -> Result[(), IoError] {
         g.go(|| fake(l, 1, [route("GET", "/api", 200, "\{\"kind\":\"APIVersions\"}")], none))
         g.go(|| {
             let r = match kube.from_config(fs, "config", "", root.net) {
-                Ok(k) => "{k.namespace()} {show(k.get("/api"))}",
+                Ok(client) => {
+                    let mut k = client
+                    "{k.namespace()} {show(k.get("/api"))}"
+                },
                 Err(e) => "{e}",
             }
             l.close()
@@ -7736,7 +7766,10 @@ fn main(root: Root) -> Result[(), IoError] {
     for s in ["https://[::1]:6443", "https://kube.invalid", "https://Kube.Invalid:8443/", "https://me:pw@kube.invalid:6443", "HTTPS://kube.invalid"] {
         fs.write("config", kubeconfig(s, [ca], ["token: t"], ""))?
         match kube.from_config(fs, "config", "", root.net) {
-            Ok(k) => root.stdout.print(show(k.get("/version"))),
+            Ok(client) => {
+                let mut k = client
+                root.stdout.print(show(k.get("/version")))
+            },
             Err(e) => root.stdout.print("{e}"),
         }
     }
@@ -7758,7 +7791,7 @@ fn main(root: Root) -> Result[(), IoError] {
     let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
     for (s, other) in [(server(root), "127.0.0.1:1"), ("https://[::1]:6443", "[::1]:1")] {
         fs.write("config", kubeconfig(s, [ca], ["token: t"], ""))?
-        let k = kube.from_config(fs, "config", "", root.net)?
+        let mut k = kube.from_config(fs, "config", "", root.net)?
         root.stdout.print(show(k.get("@{other}/x")))
     }
     Ok(())
@@ -7849,7 +7882,7 @@ fn main(root: Root) -> Result[(), IoError] {
     fs.write("token", kubeconfig(s, [ca], ["token: t"], ""))?
     fs.write("both", kubeconfig(s, [ca], ["client-certificate-data: {b64(fs, "client.pem")?}", "client-key-data: {b64(fs, "client-key.pem")?}", "token: t"], ""))?
     for name in ["cert", "token", "both"] {
-        let k = kube.from_config(fs, name, "", root.net)?
+        let mut k = kube.from_config(fs, name, "", root.net)?
         let r = show(k.get("/"))
         if r.starts_with("Failed(\"kube: GET /: the answer (200) is not JSON: ") {
             root.stdout.print("page")
@@ -7978,13 +8011,13 @@ fn cases(root: Root) -> Result[Str, IoError] {
     let fs = root.fs
     let mut r: List[Str] = []
     plugin(fs, [cred("v1beta1", "tok@N@", "")])?
-    let k = exec_client(root, "config")?
+    let mut k = exec_client(root, "config")?
     r.push("{k.namespace()} {show(k.get("/api"))} {show(k.get("/api"))} runs {runs(fs)}")
     plugin(fs, [cred("v1", "one@N@", "")])?
-    let k1 = exec_client(root, "v1")?
+    let mut k1 = exec_client(root, "v1")?
     r.push("{show(k1.get("/api"))} runs {runs(fs)}")
     plugin(fs, [cred("v1beta1", "tok@N@", "")])?
-    let k2 = exec_client(root, "token-too")?
+    let mut k2 = exec_client(root, "token-too")?
     r.push("{show(k2.get("/api"))} runs {runs(fs)}")
     Ok(r.join("\n"))
 }
@@ -7997,7 +8030,8 @@ fn cases(root: Root) -> Result[Str, IoError] {
         ops 200 %s 200 %s runs 1\n200 %s runs 1\n200 %s runs 0\n"
        apis apis apis apis);
   (* a credential with no expiry: the plugin runs once, and again only
-     after a 401, whose request is sent once more *)
+     after a 401, whose request is sent once more; the fresh credential is
+     kept for the requests after it *)
   out "kube-exec-401" ~grants:(kube_exec_cluster "exec-401")
     (kube_exec_src {v|
 fn main(root: Root) -> Result[(), IoError] {
@@ -8007,7 +8041,7 @@ fn main(root: Root) -> Result[(), IoError] {
     let unauthorized = status_body(401, "Unauthorized", "Unauthorized")
     let l = tls_on(root)?
     let got = group g {
-        g.go(|| fake(l, 6, [
+        g.go(|| fake(l, 7, [
             Route { method: "GET", path: "/once", status: 401, body: unauthorized, uses: 1 },
             route("GET", "/once", 200, "\{\"kind\":\"Namespace\"}"),
             route("GET", "/ok", 200, "\{\"kind\":\"APIVersions\"}"),
@@ -8023,10 +8057,11 @@ fn cases(root: Root) -> Result[Str, IoError] {
     let fs = root.fs
     let mut r: List[Str] = []
     plugin(fs, [cred("v1beta1", "tok@N@", "")])?
-    let k = exec_client(root, "config")?
+    let mut k = exec_client(root, "config")?
     r.push("{status(k.get("/ok"))} {status(k.get("/ok"))} runs {runs(fs)}")
     r.push("{status(k.get("/once"))} runs {runs(fs)}")
     r.push("{status(k.get("/forbidden"))} runs {runs(fs)}")
+    r.push("{status(k.get("/ok"))} runs {runs(fs)}")
     Ok(r.join("\n"))
 }
 |v})
@@ -8034,9 +8069,10 @@ fn cases(root: Root) -> Result[Str, IoError] {
      GET /ok auth=Bearer tok1 accept=application/json type=- body=\n\
      GET /once auth=Bearer tok1 accept=application/json type=- body=\n\
      GET /once auth=Bearer tok2 accept=application/json type=- body=\n\
-     GET /forbidden auth=Bearer tok1 accept=application/json type=- body=\n\
+     GET /forbidden auth=Bearer tok2 accept=application/json type=- body=\n\
      GET /forbidden auth=Bearer tok3 accept=application/json type=- body=\n\
-     200 200 runs 1\n200 runs 2\n401 runs 3\n";
+     GET /ok auth=Bearer tok3 accept=application/json type=- body=\n\
+     200 200 runs 1\n200 runs 2\n401 runs 3\n200 runs 3\n";
   (* status.expirationTimestamp: past, or within 60 s, runs the plugin
      again before the request; further off, or far off, does not *)
   out "kube-exec-expiry" ~grants:(kube_exec_cluster "exec-expiry")
@@ -8059,20 +8095,20 @@ fn cases(root: Root) -> Result[Str, IoError] {
     let far = "2999-01-01T00:00:00Z"
     let mut r: List[Str] = []
     plugin(fs, [cred("v1beta1", "a@N@", far)])?
-    let a = exec_client(root, "config")?
+    let mut a = exec_client(root, "config")?
     r.push("far: {status(a.get("/api"))} {status(a.get("/api"))} runs {runs(fs)}")
     plugin(fs, [cred("v1beta1", "b@N@", "2000-01-01T00:00:00Z"), cred("v1beta1", "b@N@", far)])?
-    let b = exec_client(root, "config")?
+    let mut b = exec_client(root, "config")?
     r.push("past: {status(b.get("/api"))} runs {runs(fs)}")
-    // a Client is a value: the fresh credential is not kept in it
+    // the fresh credential is kept in the client
     r.push("past again: {status(b.get("/api"))} runs {runs(fs)}")
     let soon = time.iso(root.clock.now_ms() + time.seconds(30))
     plugin(fs, [cred("v1beta1", "c@N@", soon), cred("v1beta1", "c@N@", far)])?
-    let c = exec_client(root, "config")?
+    let mut c = exec_client(root, "config")?
     r.push("in 30 s: {status(c.get("/api"))} runs {runs(fs)}")
     let later = time.iso(root.clock.now_ms() + time.minutes(10))
     plugin(fs, [cred("v1beta1", "d@N@", later)])?
-    let d = exec_client(root, "config")?
+    let mut d = exec_client(root, "config")?
     r.push("in 10 min: {status(d.get("/api"))} runs {runs(fs)}")
     Ok(r.join("\n"))
 }
@@ -8080,10 +8116,47 @@ fn cases(root: Root) -> Result[Str, IoError] {
     "GET /api auth=Bearer a1 accept=application/json type=- body=\n\
      GET /api auth=Bearer a1 accept=application/json type=- body=\n\
      GET /api auth=Bearer b2 accept=application/json type=- body=\n\
-     GET /api auth=Bearer b3 accept=application/json type=- body=\n\
+     GET /api auth=Bearer b2 accept=application/json type=- body=\n\
      GET /api auth=Bearer c2 accept=application/json type=- body=\n\
      GET /api auth=Bearer d1 accept=application/json type=- body=\n\
-     far: 200 200 runs 1\npast: 200 runs 2\npast again: 200 runs 3\nin 30 s: 200 runs 2\nin 10 min: 200 runs 1\n";
+     far: 200 200 runs 1\npast: 200 runs 2\npast again: 200 runs 2\nin 30 s: 200 runs 2\nin 10 min: 200 runs 1\n";
+  (* the plugin runs once for several requests, until its credential is
+     within 60 s of expiring, then once more, and the fresh one is reused *)
+  out "kube-exec-reuse" ~grants:(kube_exec_cluster "exec-reuse")
+    (kube_exec_src {v|
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
+    fs.write("config", kubeconfig(server(root), [ca], exec_user(root, "v1beta1"), ""))?
+    let l = tls_on(root)?
+    let got = group g {
+        g.go(|| fake(l, 5, [route("GET", "/api", 200, "\{\"kind\":\"APIVersions\"}")], none))
+        g.go(|| served(l, cases(root)))
+    }
+    root.stdout.print(got.join("\n"))
+    Ok(())
+}
+
+fn cases(root: Root) -> Result[Str, IoError] {
+    let fs = root.fs
+    // 62.5 s from now: 2.5 s before the client runs the plugin again
+    let soon = time.iso(root.clock.now_ms() + 62500)
+    plugin(fs, [cred("v1beta1", "r@N@", soon), cred("v1beta1", "r@N@", "2999-01-01T00:00:00Z")])?
+    let mut k = exec_client(root, "config")?
+    let first = [status(k.get("/api")), status(k.get("/api")), status(k.get("/api"))].join(" ")
+    let mut r = ["{first} runs {runs(fs)}"]
+    root.clock.sleep(3000)
+    let then = [status(k.get("/api")), status(k.get("/api"))].join(" ")
+    r.push("{then} runs {runs(fs)}")
+    Ok(r.join("\n"))
+}
+|v})
+    "GET /api auth=Bearer r1 accept=application/json type=- body=\n\
+     GET /api auth=Bearer r1 accept=application/json type=- body=\n\
+     GET /api auth=Bearer r1 accept=application/json type=- body=\n\
+     GET /api auth=Bearer r2 accept=application/json type=- body=\n\
+     GET /api auth=Bearer r2 accept=application/json type=- body=\n\
+     200 200 200 runs 1\n200 200 runs 2\n";
   out "kube-exec-fail" ~grants:(kube_exec_cluster "exec-fail")
     (kube_exec_src {v|
 fn main(root: Root) -> Result[(), IoError] {
@@ -8104,7 +8177,7 @@ fn main(root: Root) -> Result[(), IoError] {
     out.print("runs {runs(fs)}")
     // the plugin fails when run again for a request: the request is not sent
     plugin(fs, [cred("v1beta1", "t", "2000-01-01T00:00:00Z")])?
-    let k = exec_client(root, "config")?
+    let mut k = exec_client(root, "config")?
     fs.write("err", "error: the session has expired\n")?
     fs.write("code", "2")?
     out.print(status(k.get("/api")))
@@ -8208,7 +8281,7 @@ fn main(root: Root) -> Result[(), IoError] {
     ]
     for outs in cases {
         plugin(fs, outs)?
-        let k = exec_client(root, "config")?
+        let mut k = exec_client(root, "config")?
         let r = show(k.get("/"))
         let what = if r.starts_with("Failed(\"kube: GET /: the answer (200) is not JSON: ") {
             "page"

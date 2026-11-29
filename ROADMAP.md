@@ -217,6 +217,11 @@ should run in a pod with a grant for the API server and nothing else, and
   (`test/integration/kind.sh`). The kubeconfig outside a cluster is not
   done; it can now be read with the `yaml` module into structs, through
   field keys.
+- Breaking: kube clients are `mut`. The request methods take `mut self`
+  (`let mut k = kube.in_cluster(...)?`), so a rotated service-account token
+  and a kubeconfig exec plugin's fresh credential are kept in the client and
+  reused until they expire or a 401 comes, instead of fetched again for
+  every request.
 - Typed Kubernetes objects (Deployment, Service, ConfigMap and the rest) as
   a package, generated from the API's OpenAPI description, so manifests are
   checked instead of built as JSON by hand.
