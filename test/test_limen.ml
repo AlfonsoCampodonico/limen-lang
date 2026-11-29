@@ -7967,8 +7967,12 @@ fn exec_user(root: Root, api: Str) -> List[Str] {
     ["exec:", "  apiVersion: client.authentication.k8s.io/{api}", "  command: sh", "  args:", "  - {a[a.len() - 1]}/plugin.sh"]
 }
 
-fn exec_client(root: Root, name: Str) -> Result[kube.Client, IoError] {
+fn exec_client(root: Root, name: Str) -> Result[kube.ExecClient, IoError] {
     kube.from_config_exec(root.fs, name, "", root.net, root.exec, root.clock)
+}
+
+fn exec_ns(r: Result[kube.ExecClient, IoError]) -> Str {
+    "{r.map(|k| k.namespace())}"
 }
 
 fn status(r: Result[(Int, json.Value), IoError]) -> Str {
@@ -8041,8 +8045,10 @@ fn main(root: Root) -> Result[(), IoError] {
     let unauthorized = status_body(401, "Unauthorized", "Unauthorized")
     let l = tls_on(root)?
     let got = group g {
-        g.go(|| fake(l, 7, [
+        g.go(|| fake(l, 9, [
             Route { method: "GET", path: "/once", status: 401, body: unauthorized, uses: 1 },
+            Route { method: "GET", path: "/w?", status: 401, body: unauthorized, uses: 1 },
+            route("GET", "/w?", 200, "\{\"type\":\"ADDED\",\"object\":\{\"kind\":\"Pod\"}}\n"),
             route("GET", "/once", 200, "\{\"kind\":\"Namespace\"}"),
             route("GET", "/ok", 200, "\{\"kind\":\"APIVersions\"}"),
             route("GET", "/forbidden", 401, unauthorized),
@@ -8062,6 +8068,9 @@ fn cases(root: Root) -> Result[Str, IoError] {
     r.push("{status(k.get("/once"))} runs {runs(fs)}")
     r.push("{status(k.get("/forbidden"))} runs {runs(fs)}")
     r.push("{status(k.get("/ok"))} runs {runs(fs)}")
+    // a watch whose first request gets a 401 is started again once
+    let w = k.watch("/w", "", |line| line == "")
+    r.push("watch {w} runs {runs(fs)}")
     Ok(r.join("\n"))
 }
 |v})
@@ -8072,7 +8081,9 @@ fn cases(root: Root) -> Result[Str, IoError] {
      GET /forbidden auth=Bearer tok2 accept=application/json type=- body=\n\
      GET /forbidden auth=Bearer tok3 accept=application/json type=- body=\n\
      GET /ok auth=Bearer tok3 accept=application/json type=- body=\n\
-     200 200 runs 1\n200 runs 2\n401 runs 3\n200 runs 3\n";
+     GET /w?watch=1&allowWatchBookmarks=true auth=Bearer tok3 accept=application/json type=- body=\n\
+     GET /w?watch=1&allowWatchBookmarks=true auth=Bearer tok4 accept=application/json type=- body=\n\
+     200 200 runs 1\n200 runs 2\n401 runs 3\n200 runs 3\nwatch Ok(200) runs 4\n";
   (* status.expirationTimestamp: past, or within 60 s, runs the plugin
      again before the request; further off, or far off, does not *)
   out "kube-exec-expiry" ~grants:(kube_exec_cluster "exec-expiry")
@@ -8120,43 +8131,6 @@ fn cases(root: Root) -> Result[Str, IoError] {
      GET /api auth=Bearer c2 accept=application/json type=- body=\n\
      GET /api auth=Bearer d1 accept=application/json type=- body=\n\
      far: 200 200 runs 1\npast: 200 runs 2\npast again: 200 runs 2\nin 30 s: 200 runs 2\nin 10 min: 200 runs 1\n";
-  (* the plugin runs once for several requests, until its credential is
-     within 60 s of expiring, then once more, and the fresh one is reused *)
-  out "kube-exec-reuse" ~grants:(kube_exec_cluster "exec-reuse")
-    (kube_exec_src {v|
-fn main(root: Root) -> Result[(), IoError] {
-    let fs = root.fs
-    let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
-    fs.write("config", kubeconfig(server(root), [ca], exec_user(root, "v1beta1"), ""))?
-    let l = tls_on(root)?
-    let got = group g {
-        g.go(|| fake(l, 5, [route("GET", "/api", 200, "\{\"kind\":\"APIVersions\"}")], none))
-        g.go(|| served(l, cases(root)))
-    }
-    root.stdout.print(got.join("\n"))
-    Ok(())
-}
-
-fn cases(root: Root) -> Result[Str, IoError] {
-    let fs = root.fs
-    // 62.5 s from now: 2.5 s before the client runs the plugin again
-    let soon = time.iso(root.clock.now_ms() + 62500)
-    plugin(fs, [cred("v1beta1", "r@N@", soon), cred("v1beta1", "r@N@", "2999-01-01T00:00:00Z")])?
-    let mut k = exec_client(root, "config")?
-    let first = [status(k.get("/api")), status(k.get("/api")), status(k.get("/api"))].join(" ")
-    let mut r = ["{first} runs {runs(fs)}"]
-    root.clock.sleep(3000)
-    let then = [status(k.get("/api")), status(k.get("/api"))].join(" ")
-    r.push("{then} runs {runs(fs)}")
-    Ok(r.join("\n"))
-}
-|v})
-    "GET /api auth=Bearer r1 accept=application/json type=- body=\n\
-     GET /api auth=Bearer r1 accept=application/json type=- body=\n\
-     GET /api auth=Bearer r1 accept=application/json type=- body=\n\
-     GET /api auth=Bearer r2 accept=application/json type=- body=\n\
-     GET /api auth=Bearer r2 accept=application/json type=- body=\n\
-     200 200 200 runs 1\n200 200 runs 2\n";
   out "kube-exec-fail" ~grants:(kube_exec_cluster "exec-fail")
     (kube_exec_src {v|
 fn main(root: Root) -> Result[(), IoError] {
@@ -8167,13 +8141,22 @@ fn main(root: Root) -> Result[(), IoError] {
     plugin(fs, [""])?
     fs.write("err", "\nerror: no credentials\nsecond line\n")?
     fs.write("code", "3")?
-    out.print(ns_of(exec_client(root, "config")))
+    out.print(exec_ns(exec_client(root, "config")))
     plugin(fs, [""])?
     fs.write("code", "1")?
-    out.print(ns_of(exec_client(root, "config")))
+    out.print(exec_ns(exec_client(root, "config")))
+    // a long stderr line is cut to 200 bytes
+    plugin(fs, [""])?
+    let mut long = ""
+    while long.len() < 300 {
+        long = long + "x"
+    }
+    fs.write("err", long)?
+    fs.write("code", "4")?
+    out.print(exec_ns(exec_client(root, "config")))
     // an Exec not granted for the plugin
     plugin(fs, [cred("v1beta1", "t", "")])?
-    out.print(ns_of(kube.from_config_exec(fs, "config", "", root.net, root.exec.only("aws"), root.clock)))
+    out.print(exec_ns(kube.from_config_exec(fs, "config", "", root.net, root.exec.only("aws"), root.clock)))
     out.print("runs {runs(fs)}")
     // the plugin fails when run again for a request: the request is not sent
     plugin(fs, [cred("v1beta1", "t", "2000-01-01T00:00:00Z")])?
@@ -8185,12 +8168,15 @@ fn main(root: Root) -> Result[(), IoError] {
     Ok(())
 }
 |v})
-    "Err(Failed(\"kube: the exec plugin `sh` exited with 3: error: no credentials\"))\n\
-     Err(Failed(\"kube: the exec plugin `sh` exited with 1\"))\n\
-     Err(Denied(\"kube: the exec plugin `sh`: exec: `sh` is not granted\"))\n\
-     runs 0\n\
-     Failed(\"kube: the exec plugin `sh` exited with 2: error: the session has expired\")\n\
-     runs 2\n";
+    (sprintf
+       "Err(Failed(\"kube: the exec plugin `sh` exited with 3: error: no credentials\"))\n\
+        Err(Failed(\"kube: the exec plugin `sh` exited with 1\"))\n\
+        Err(Failed(\"kube: the exec plugin `sh` exited with 4: %s...\"))\n\
+        Err(Denied(\"kube: the exec plugin `sh`: exec: `sh` is not granted\"))\n\
+        runs 0\n\
+        Failed(\"kube: the exec plugin `sh` exited with 2: error: the session has expired\")\n\
+        runs 2\n"
+       (String.make 200 'x'));
   out "kube-exec-bad-json" ~grants:(kube_exec_cluster "exec-bad-json")
     (kube_exec_src {v|
 fn main(root: Root) -> Result[(), IoError] {
@@ -8215,13 +8201,13 @@ fn main(root: Root) -> Result[(), IoError] {
         if err != "" {
             fs.write("err", err)?
         }
-        out.print(ns_of(exec_client(root, "config")))
+        out.print(exec_ns(exec_client(root, "config")))
     }
     // a kubeconfig asking for an apiVersion Limen does not read: the plugin
     // is not run
     fs.write("old", kubeconfig(server(root), [ca], exec_user(root, "v1alpha1"), ""))?
     plugin(fs, [cred("v1beta1", "t", "")])?
-    out.print(ns_of(exec_client(root, "old")))
+    out.print(exec_ns(exec_client(root, "old")))
     out.print("runs {runs(fs)}")
     Ok(())
 }
@@ -8247,7 +8233,7 @@ fn main(root: Root) -> Result[(), IoError] {
     for (name, env) in [("set", set), ("null", ["  env: null"]), ("empty", ["  env: []"])] {
         fs.write(name, kubeconfig(server(root), [ca], exec_user(root, "v1beta1") + env, ""))?
         plugin(fs, [cred("v1beta1", "t", "")])?
-        out.print("{ns_of(exec_client(root, name))} runs {runs(fs)}")
+        out.print("{exec_ns(exec_client(root, name))} runs {runs(fs)}")
     }
     Ok(())
 }
@@ -8278,6 +8264,9 @@ fn main(root: Root) -> Result[(), IoError] {
         // the first credential has expired and has no certificate: the
         // second, run before the request, is presented
         [cred("v1", "t", "2000-01-01T00:00:00Z"), cert_cred("v1", cert, key, "2999-01-01T00:00:00Z")],
+        // the other way round: the fresh credential has only a token, and
+        // the expired one's certificate is not kept
+        [cert_cred("v1", cert, key, "2000-01-01T00:00:00Z"), cred("v1", "t", "2999-01-01T00:00:00Z")],
     ]
     for outs in cases {
         plugin(fs, outs)?
@@ -8293,11 +8282,11 @@ fn main(root: Root) -> Result[(), IoError] {
         out.print("{what} runs {runs(fs)}")
     }
     plugin(fs, [cert_cred("v1", cert, fs.read("server-key.pem")?, "")])?
-    out.print(ns_of(exec_client(root, "config")))
+    out.print(exec_ns(exec_client(root, "config")))
     Ok(())
 }
 |v})
-         "page runs 1\nrefused runs 1\npage runs 2\n\
+         "page runs 1\nrefused runs 1\npage runs 2\nrefused runs 2\n\
           Err(Failed(\"kube: the exec plugin `sh`'s client certificate: tls: the private key does not match the certificate\"))\n");
   (* ---------- Rand, Env, args and the Fs additions ---------- *)
   let box = Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-box-%d" (Unix.getpid ())) in
@@ -11772,6 +11761,32 @@ fn main(root: Root) {
   ok "pkg-granted" (pkg_codes "[package]\nname = \"app\"\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"net\", \"fs\"] }  # both\n" = []) "granted";
   ok "pkg-bad-toml" (pkg_codes "[package]\nname = \"app\"\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"disk\"] }\n" = [ "E0321" ]) "bad cap";
   ok "pkg-missing-dir" (pkg_codes "[package]\nname = \"app\"\n[dependencies]\nother = { path = \"../nope\" }\n" = [ "E0401" ]) "fetch not found";
+  (* a dependency taking a kube.Client needs only what the client holds
+     (net, fs), not the exec and clock of a kubeconfig's exec plugin, which
+     only kube.ExecClient holds *)
+  if selected "kube-dep-caps" then begin
+    List.iter (fun d -> try Unix.mkdir (Filename.concat pdir d) 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ())
+      [ "kubeapp"; "kubeops"; "kubeexec" ];
+    put "kubeops/kubeops.lmn"
+      "use kube\n\npub fn ping(mut k: kube.Client) -> Str {\n    match k.get(\"/version\") {\n        Ok((code, _)) => \"{code}\",\n        Err(e) => \"{e}\",\n    }\n}\n";
+    put "kubeexec/kubeexec.lmn"
+      "use kube\n\npub fn ping(mut k: kube.ExecClient) -> Str {\n    match k.get(\"/version\") {\n        Ok((code, _)) => \"{code}\",\n        Err(e) => \"{e}\",\n    }\n}\n";
+    let src = "use kube\nuse kubeops\nuse kubeexec\n\nfn main(root: Root) {\n    let mut k = kube.proxy(root.net, \"http://127.0.0.1:8001\")\n    root.stdout.print(kubeops.ping(mut k))\n    match kube.from_config_exec(root.fs, \"config\", \"\", root.net, root.exec, root.clock) {\n        Ok(e) => {\n            let mut x = e\n            root.stdout.print(kubeexec.ping(mut x))\n        },\n        Err(_) => (),\n    }\n}\n" in
+    put "kubeapp/main.lmn" src;
+    let codes_with toml =
+      put "kubeapp/limen.toml" toml;
+      let _, ds, _ = Modules.load_and_check (Filename.concat pdir "kubeapp/main.lmn") src in
+      List.map (fun (d : Diag.t) -> d.code ^ " " ^ d.message) ds
+    in
+    let deps exec_caps =
+      sprintf "[package]\nname = \"kubeapp\"\n[dependencies]\nkubeops = { path = \"../kubeops\", caps = [\"net\", \"fs\", \"env\"] }\nkubeexec = { path = \"../kubeexec\", caps = [%s] }\n" exec_caps
+    in
+    let narrow = codes_with (deps "\"net\", \"fs\", \"env\"") in
+    ok "kube-dep-caps" (match narrow with [ d ] -> String.starts_with ~prefix:"E0320 dependency `kubeexec`" d | _ -> false)
+      (String.concat "; " narrow);
+    let wide = codes_with (deps "\"net\", \"fs\", \"env\", \"exec\", \"clock\"") in
+    ok "kube-dep-caps/exec" (wide = []) (String.concat "; " wide)
+  end;
   (* a dependency named like a standard library module: the program's `use
      hex` gets the dependency, url gets the standard library's hex, and each
      is checked against its own manifest *)

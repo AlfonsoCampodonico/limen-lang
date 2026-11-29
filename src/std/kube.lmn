@@ -16,7 +16,9 @@
 //
 // `kube.from_config_exec` does the same for a user whose token comes from an
 // exec plugin (EKS's `aws eks get-token`, GKE's `gke-gcloud-auth-plugin`),
-// which it runs through an `Exec` granted for it:
+// which it runs through an `Exec` granted for it. It gives an `ExecClient`,
+// which holds the `Exec` and a `Clock`, so that `Client` holds neither and
+// code taking a `Client` needs no `exec` or `clock`:
 //
 //   // the grants above and --grant exec=aws
 //   let mut k = kube.from_config_exec(root.fs.read_only(), "config", "", root.net, root.exec, root.clock)?
@@ -37,9 +39,9 @@ use url
 use yaml
 
 // A connection to one API server. The fields are the module's own. Its
-// request methods take `mut self` (`let mut k = ...`), so the credentials
-// they fetch again (a rotated token, an exec plugin's fresh one) are kept
-// in it for the next request; a task that uses it holds its own copy.
+// request methods take `mut self` (`let mut k = ...`), so a token they read
+// again (the service account's, rotated) is kept in it for the next
+// request; a task that uses it holds its own copy.
 pub struct Client {
     net: Net,
     base: Str,
@@ -50,10 +52,21 @@ pub struct Client {
     token: Str,
     // the token file's modified time when `token` was read
     token_ms: Int,
-    // the exec plugin that gave `token`, from a kubeconfig; None otherwise
+}
+
+// The client of a kubeconfig whose user gets its credentials from an exec
+// plugin, from `from_config_exec`. It has `Client`'s methods and holds a
+// `Client`, the plugin (with its `Exec` and `Clock`) and when the plugin's
+// credential expires, so a `Client` never holds an `Exec`.
+pub struct ExecClient {
+    client: Client,
+    // None when the user's token came from the kubeconfig after all
     plugin: Option[Plugin],
-    // when the plugin's token expires, in epoch milliseconds; 0 when it
-    // gave no expiry
+    // the client's `Net` before any credential of the plugin's: the
+    // kubeconfig's trust and client certificate, narrowed to the server
+    net: Net,
+    // when the plugin's credential expires, in epoch milliseconds; 0 when
+    // it gave no expiry
     expires_ms: Int,
 }
 
@@ -113,7 +126,7 @@ pub fn in_cluster(fs: Fs, env: Env, net: Net) -> Result[Client, IoError] {
     let trusting = net.trusting(ca).map_error(|e| failed("the service account's ca.crt", e))?
     let ns = (read_account(fs, "namespace")?).trim()
     let addr = if host.contains(":") { "[{host}]:{port}" } else { "{host}:{port}" }
-    Ok(Client { net: trusting.only(addr), base: "https://{addr}", ns, account: Some(fs), token, token_ms, plugin: None, expires_ms: 0 })
+    Ok(Client { net: trusting.only(addr), base: "https://{addr}", ns, account: Some(fs), token, token_ms })
 }
 
 // The client through `kubectl proxy` (or any API server that needs no
@@ -121,7 +134,7 @@ pub fn in_cluster(fs: Fs, env: Env, net: Net) -> Result[Client, IoError] {
 // "default".
 pub fn proxy(net: Net, base: Str) -> Client {
     let b = if base.ends_with("/") { base.slice(0, base.len() - 1) } else { base }
-    Client { net, base: b, ns: "default", account: None, token: "", token_ms: 0, plugin: None, expires_ms: 0 }
+    Client { net, base: b, ns: "default", account: None, token: "", token_ms: 0 }
 }
 
 // A kubeconfig, as much of it as the client reads.
@@ -193,12 +206,11 @@ struct Runner {
 }
 
 // The user's credentials: `net` presenting its client certificate, the
-// token to send, and the exec plugin that gave them, if one did.
+// token to send, and the exec plugin to get one from, if it has one.
 struct Credentials {
     net: Net,
     token: Str,
     plugin: Option[Plugin],
-    expires_ms: Int,
 }
 
 struct NamedContext {
@@ -259,7 +271,7 @@ fn data_or_file(fs: Fs, dir: Str, what: Str, key: Str, data: Option[Str], file: 
 // once); a user may have both, as for kubectl. A user whose token would
 // come from an exec plugin is refused: see `from_config_exec`.
 pub fn from_config(fs: Fs, path: Str, context: Str, net: Net) -> Result[Client, IoError] {
-    load_config(fs, path, context, net, None)
+    Ok((load_config(fs, path, context, net, None)?).0)
 }
 
 // `from_config`, and a user whose token comes from an exec plugin runs it
@@ -270,12 +282,21 @@ pub fn from_config(fs: Fs, path: Str, context: Str, net: Net) -> Result[Client, 
 // plugin again: before a request once that is past or less than 60 s away.
 // After a 401 the plugin runs again and the request is sent once more. The
 // fresh credential is kept in the client (its request methods take `mut
-// self`) and used until it expires or a 401 comes.
-pub fn from_config_exec(fs: Fs, path: Str, context: Str, net: Net, exec: Exec, clock: Clock) -> Result[Client, IoError] {
-    load_config(fs, path, context, net, Some(Runner { exec, clock }))
+// self`) and used until it expires or a 401 comes. The plugin runs first
+// here, when the client is made.
+pub fn from_config_exec(fs: Fs, path: Str, context: Str, net: Net, exec: Exec, clock: Clock) -> Result[ExecClient, IoError] {
+    let (client, plugin) = load_config(fs, path, context, net, Some(Runner { exec, clock }))?
+    let mut k = ExecClient { client, plugin, net: client.net, expires_ms: 0 }
+    match plugin {
+        Some(p) => k.refresh(p)?,
+        None => (),
+    }
+    Ok(k)
 }
 
-fn load_config(fs: Fs, file: Str, context: Str, net: Net, runner: Option[Runner]) -> Result[Client, IoError] {
+// The client, and the exec plugin its token is to come from (with a
+// `runner` only), not yet run.
+fn load_config(fs: Fs, file: Str, context: Str, net: Net, runner: Option[Runner]) -> Result[(Client, Option[Plugin]), IoError] {
     let text = fs.read(file).map_error(|e| failed("the kubeconfig `{file}`", e))?
     let config: KubeConfig = yaml.decode(text).map_error(|e| Failed("kube: the kubeconfig `{file}`: {e}"))?
     let dir = path.dir(file)
@@ -344,17 +365,17 @@ fn load_config(fs: Fs, file: Str, context: Str, net: Net, runner: Option[Runner]
     let c = credentials(fs, dir, user_name, user, trusting, runner)?
     let base = if prefix.ends_with("/") { prefix.slice(0, prefix.len() - 1) } else { prefix }
     let ns = given(ctx.namespace) ?? "default"
-    Ok(Client { net: c.net.only(hostport), base: "https://{hostport}{base}", ns, account: None, token: c.token, token_ms: 0, plugin: c.plugin, expires_ms: c.expires_ms })
+    Ok((Client { net: c.net.only(hostport), base: "https://{hostport}{base}", ns, account: None, token: c.token, token_ms: 0 }, c.plugin))
 }
 
 // The user's credentials: `net` presenting its client certificate, if it
 // has one, and its token, if it has one: `token`, else `tokenFile`, else
-// the exec plugin's (run with `runner`), as kubectl sends both.
+// the exec plugin's (to run with `runner`), as kubectl sends both.
 fn credentials(fs: Fs, dir: Str, name: Str, entry: Option[UserEntry], net: Net, runner: Option[Runner]) -> Result[Credentials, IoError] {
     let user = match entry {
         Some(u) => u,
         None => {
-            return Ok(Credentials { net, token: "", plugin: None, expires_ms: 0 })
+            return Ok(Credentials { net, token: "", plugin: None })
         },
     }
     let me = "user `{name}`"
@@ -375,7 +396,7 @@ fn credentials(fs: Fs, dir: Str, name: Str, entry: Option[UserEntry], net: Net, 
     }
     match given(user.token) {
         Some(t) => {
-            return Ok(Credentials { net: n, token: t, plugin: None, expires_ms: 0 })
+            return Ok(Credentials { net: n, token: t, plugin: None })
         },
         None => (),
     }
@@ -383,14 +404,14 @@ fn credentials(fs: Fs, dir: Str, name: Str, entry: Option[UserEntry], net: Net, 
         Some(f) => {
             let p = beside(dir, f)?
             let t = (fs.read(p).map_error(|e| failed("{me}'s tokenFile `{f}`", e))?).trim()
-            return Ok(Credentials { net: n, token: t, plugin: None, expires_ms: 0 })
+            return Ok(Credentials { net: n, token: t, plugin: None })
         },
         None => (),
     }
     let x = match user.exec {
         Some(x) => x,
         None => {
-            return Ok(Credentials { net: n, token: "", plugin: None, expires_ms: 0 })
+            return Ok(Credentials { net: n, token: "", plugin: None })
         },
     }
     let r = match runner {
@@ -408,19 +429,20 @@ fn credentials(fs: Fs, dir: Str, name: Str, entry: Option[UserEntry], net: Net, 
         return Err(Failed("kube: {me}'s exec plugin asks for `{api}`; Limen reads client.authentication.k8s.io/v1 and v1beta1"))
     }
     let p = Plugin { exec: r.exec, clock: r.clock, command: x.command, args: x.args ?? [], api }
-    let c = run_plugin(p)?
-    Ok(Credentials { net: with_credential(n, p, c)?, token: c.token, plugin: Some(p), expires_ms: c.expires_ms })
+    Ok(Credentials { net: n, token: "", plugin: Some(p) })
 }
 
 fn known_api(api: Str) -> Bool {
     api == "client.authentication.k8s.io/v1" || api == "client.authentication.k8s.io/v1beta1"
 }
 
-// The first line of `text` that is not blank, "" when there is none.
+// The first line of `text` that is not blank, "" when there is none, cut
+// to its first 200 bytes.
 fn first_line(text: Str) -> Str {
     for l in text.split("\n") {
-        if l.trim() != "" {
-            return l.trim()
+        let t = l.trim()
+        if t != "" {
+            return if t.len() > 200 { t.slice(0, 200) + "..." } else { t }
         }
     }
     ""
@@ -510,16 +532,6 @@ fn current_token(mut self: Client) -> Result[Str, IoError] {
     Ok(self.token)
 }
 
-// Run the exec plugin again and keep its fresh credential: the token, the
-// expiry and the `Net` presenting its client certificate, if it gave one.
-fn refresh(mut self: Client, p: Plugin) -> Result[(), IoError] {
-    let c = run_plugin(p)?
-    self.net = with_credential(self.net, p, c)?
-    self.token = c.token
-    self.expires_ms = c.expires_ms
-    Ok(())
-}
-
 fn headers(token: Str, content_type: Str) -> List[http.Header] {
     let mut h = [http.Header { name: "Accept", value: "application/json" }]
     if token != "" {
@@ -531,48 +543,33 @@ fn headers(token: Str, content_type: Str) -> List[http.Header] {
     h
 }
 
-// The token to send a request with now, `self.net` then being the `Net`
-// to send it through: the exec plugin's credential, run again when it has
-// expired or is about to (60 s), or the current token.
-fn auth(mut self: Client) -> Result[Str, IoError] {
-    match self.plugin {
-        Some(p) if self.expires_ms > 0 && p.clock.now_ms() >= self.expires_ms - 60000 => {
-            self.refresh(p)?
-            Ok(self.token)
-        },
-        _ => self.current_token(),
-    }
-}
-
-// After a 401, get the credentials again: the exec plugin's fresh one, or
-// the token read again. False when neither can change.
+// After a 401, read the service account's token again and keep it. False
+// when the token cannot change.
 fn after_401(mut self: Client) -> Result[Bool, IoError] {
-    match self.plugin {
-        Some(p) => {
-            self.refresh(p)?
+    match self.account {
+        Some(fs) => {
+            let (token, ms) = read_token(fs)?
+            self.token = token
+            self.token_ms = ms
             Ok(true)
         },
-        None => match self.account {
-            Some(fs) => {
-                let (token, ms) = read_token(fs)?
-                self.token = token
-                self.token_ms = ms
-                Ok(true)
-            },
-            None => Ok(false),
-        },
+        None => Ok(false),
     }
 }
 
-// Send a request with the current credentials; after a 401, get them again
-// and send it once more. What it got is kept in the client.
-fn send(mut self: Client, method: Str, path: Str, content_type: Str, body: Str) -> Result[(Int, json.Value), IoError] {
-    let token = self.auth()?
-    let mut r = http.request(self.net, method, self.base + path, headers(token, content_type), body)?
+// Send a request with the current token; after a 401, read the token again
+// and send it once more. What it read is kept in the client.
+fn request(mut self: Client, method: Str, path: Str, content_type: Str, body: Str) -> Result[http.Response, IoError] {
+    let token = self.current_token()?
+    let r = http.request(self.net, method, self.base + path, headers(token, content_type), body)?
     if r.status == 401 && self.after_401()? {
-        r = http.request(self.net, method, self.base + path, headers(self.token, content_type), body)?
+        return http.request(self.net, method, self.base + path, headers(self.token, content_type), body)
     }
-    answer(method, path, r)
+    Ok(r)
+}
+
+fn send(mut self: Client, method: Str, path: Str, content_type: Str, body: Str) -> Result[(Int, json.Value), IoError] {
+    answer(method, path, self.request(method, path, content_type, body)?)
 }
 
 fn answer(method: Str, path: Str, r: http.Response) -> Result[(Int, json.Value), IoError] {
@@ -628,10 +625,87 @@ pub fn patch_status(mut self: Client, path: Str, body: json.Value) -> Result[(In
 pub fn watch(mut self: Client, path: Str, resource_version: Str, f: fn(Str) -> Bool) -> Result[Int, IoError] {
     let version = if resource_version == "" { "" } else { "&resourceVersion={url.encode(resource_version)}" }
     let target = self.base + with_query(path, "watch=1{version}&allowWatchBookmarks=true")
-    let token = self.auth()?
+    let token = self.current_token()?
     let mut r = http.request_lines(self.net, "GET", target, headers(token, ""), "", f)?
     if r.status == 401 && self.after_401()? {
         r = http.request_lines(self.net, "GET", target, headers(self.token, ""), "", f)?
     }
     Ok(r.status)
+}
+
+// Run the exec plugin and keep its credential in the client: the token, the
+// expiry, and the `Net` as the kubeconfig made it presenting the
+// credential's client certificate, if it gave one (none kept from before).
+fn refresh(mut self: ExecClient, p: Plugin) -> Result[(), IoError] {
+    let c = run_plugin(p)?
+    self.client.net = with_credential(self.net, p, c)?
+    self.client.token = c.token
+    self.expires_ms = c.expires_ms
+    Ok(())
+}
+
+// Before a request: run the plugin again when its credential has expired
+// or will within 60 s.
+fn fresh(mut self: ExecClient) -> Result[(), IoError] {
+    match self.plugin {
+        Some(p) if self.expires_ms > 0 && p.clock.now_ms() >= self.expires_ms - 60000 => self.refresh(p),
+        _ => Ok(()),
+    }
+}
+
+// After a 401: run the plugin again. False when there is none.
+fn again(mut self: ExecClient) -> Result[Bool, IoError] {
+    match self.plugin {
+        Some(p) => {
+            self.refresh(p)?
+            Ok(true)
+        },
+        None => Ok(false),
+    }
+}
+
+fn send(mut self: ExecClient, method: Str, path: Str, content_type: Str, body: Str) -> Result[(Int, json.Value), IoError] {
+    self.fresh()?
+    let mut r = self.client.request(method, path, content_type, body)?
+    if r.status == 401 && self.again()? {
+        r = self.client.request(method, path, content_type, body)?
+    }
+    answer(method, path, r)
+}
+
+// As for `Client`.
+pub fn namespace(self: ExecClient) -> Str {
+    self.client.ns
+}
+
+pub fn get(mut self: ExecClient, path: Str) -> Result[(Int, json.Value), IoError] {
+    self.send("GET", path, "", "")
+}
+
+pub fn list(mut self: ExecClient, path: Str) -> Result[(Int, json.Value), IoError] {
+    self.send("GET", path, "", "")
+}
+
+pub fn delete(mut self: ExecClient, path: Str) -> Result[(Int, json.Value), IoError] {
+    self.send("DELETE", path, "", "")
+}
+
+pub fn apply(mut self: ExecClient, path: Str, manager: Str, body: json.Value) -> Result[(Int, json.Value), IoError] {
+    let query = "fieldManager={url.encode(manager)}&force=true"
+    self.send("PATCH", with_query(path, query), "application/apply-patch+yaml", json.stringify(body))
+}
+
+pub fn patch_status(mut self: ExecClient, path: Str, body: json.Value) -> Result[(Int, json.Value), IoError] {
+    self.send("PATCH", path + "/status", "application/merge-patch+json", json.stringify(body))
+}
+
+// A 401 sends nothing to `f`, so the watch is started again with the
+// plugin's fresh credential.
+pub fn watch(mut self: ExecClient, path: Str, resource_version: Str, f: fn(Str) -> Bool) -> Result[Int, IoError] {
+    self.fresh()?
+    let code = self.client.watch(path, resource_version, f)?
+    if code == 401 && self.again()? {
+        return self.client.watch(path, resource_version, f)
+    }
+    Ok(code)
 }
