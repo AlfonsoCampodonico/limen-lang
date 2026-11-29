@@ -6944,7 +6944,9 @@ fn main(root: Root) -> Result[(), IoError] {
         let in_chain = "Failed(\"tls: certificate verify failed: self-signed certificate in certificate chain\")" in
         sprintf "page\npage\npage\npage\n%s\n%s\n" in_chain in_chain ) ]
   in
-  (if List.exists (fun (n, _, _) -> selected n) present_srcs then
+  (* the s_server's port, for kube-config-presenting further on *)
+  let present_port = ref None in
+  (if List.exists (fun (n, _, _) -> selected n) present_srcs || selected "kube-config-presenting" then
      match openssl_tool with
      | None -> print_endline "skipped net-presenting, net-presenting-keeps-trust: no OpenSSL openssl on PATH"
      | Some exe ->
@@ -6979,6 +6981,7 @@ fn main(root: Root) -> Result[(), IoError] {
        (match port 200 with
         | Error text -> List.iter (fun (n, _, _) -> if selected n then ok n false ("s_server did not start: " ^ text)) present_srcs
         | Ok p ->
+          present_port := Some p;
           let grants = { tls_grants with args = [ p ] } in
           List.iter (fun (n, src, want) -> out n ~grants src want) present_srcs);
        (* the native builds run later, so the server stays up until the end *)
@@ -7113,7 +7116,8 @@ fn tls_on(root: Root) -> Result[Listener, IoError] {
       (fun (from, to_) ->
         Out_channel.with_open_bin (Filename.concat d to_) (fun oc ->
             output_string oc (read_file (Filename.concat (Filename.concat tls_dir "kube") from))))
-      [ ("ca.pem", "ca.pem"); ("server.pem", "server.pem"); ("server-key.pem", "server-key.pem") ];
+      [ ("ca.pem", "ca.pem"); ("server.pem", "server.pem"); ("server-key.pem", "server-key.pem"); ("client.pem", "client.pem");
+        ("client-key.pem", "client-key.pem") ];
     let p = kube_free_port () in
     Unix.putenv "KUBERNETES_SERVICE_HOST" "127.0.0.1";
     Unix.putenv "KUBERNETES_SERVICE_PORT" (string_of_int p);
@@ -7413,6 +7417,389 @@ fn main(root: Root) -> Result[(), IoError] {
      GET /api auth=Bearer t2 accept=application/json type=- body=\n\
      GET /api auth=Bearer t3 accept=application/json type=- body=\n\
      200 {\"kind\":\"APIVersions\"}\n200 {\"kind\":\"APIVersions\"}\n200 {\"kind\":\"APIVersions\"}\nOk(())\n200 {\"kind\":\"APIVersions\"}\n";
+  (* kube.from_config: each program writes its kubeconfig into the test's
+     directory, beside the kube CA, server and client certificates, and the
+     API server is the fake one over TLS on KUBERNETES_SERVICE_PORT. The
+     kube CA is not in SSL_CERT_FILE, so a request that gets through proves
+     the client trusts the kubeconfig's CA. *)
+  let kube_config_src main =
+    "use base64\n"
+    ^ kube_src
+        ({v|
+fn b64(fs: Fs, name: Str) -> Result[Str, IoError] {
+    Ok(base64.encode_str(fs.read(name)?))
+}
+
+// A kubeconfig with one cluster `k`, one user `u` and one context `c`
+// (the current one), the cluster's and the user's lines given.
+fn kubeconfig(server: Str, cluster: List[Str], user: List[Str], ns: Str) -> Str {
+    let c = cluster.map(|l| "\n    {l}").join("")
+    let u = if user.len() == 0 { " \{}" } else { user.map(|l| "\n    {l}").join("") }
+    let n = if ns == "" { "" } else { "\n    namespace: {ns}" }
+    """
+    apiVersion: v1
+    kind: Config
+    current-context: c
+    clusters:
+    - name: k
+      cluster:
+        server: {server}{c}
+    users:
+    - name: u
+      user:{u}
+    contexts:
+    - name: c
+      context:
+        cluster: k
+        user: u{n}
+    preferences: \{}
+    """
+}
+
+fn server(root: Root) -> Str {
+    "https://127.0.0.1:{port(root.env)}"
+}
+
+fn ns_of(r: Result[kube.Client, IoError]) -> Str {
+    "{r.map(|k| k.namespace())}"
+}
+|v}
+        ^ main)
+  in
+  let apis = {|{"kind":"APIVersions"}|} in
+  out "kube-config-inline" ~grants:(kube_cluster "config-inline")
+    (kube_config_src {v|
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
+    let cert = "client-certificate-data: {b64(fs, "client.pem")?}"
+    fs.write("config", kubeconfig(server(root), [ca], [cert, "client-key-data: {b64(fs, "client-key.pem")?}"], "team"))?
+    fs.write("wrong-key", kubeconfig(server(root), [ca], [cert, "client-key-data: {b64(fs, "server-key.pem")?}"], ""))?
+    let l = tls_on(root)?
+    let got = group g {
+        g.go(|| fake(l, 1, [route("GET", "/api", 200, "\{\"kind\":\"APIVersions\"}")], none))
+        g.go(|| {
+            let r = match kube.from_config(fs, "config", "", root.net) {
+                Ok(k) => [k.namespace(), show(k.get("/api"))].join("\n"),
+                Err(e) => "{e}",
+            }
+            l.close()
+            r
+        })
+    }
+    root.stdout.print(got.join("\n"))
+    root.stdout.print(ns_of(kube.from_config(fs, "wrong-key", "", root.net)))
+    Ok(())
+}
+|v})
+    (sprintf
+       "GET /api auth=- accept=application/json type=- body=\nteam\n200 %s\n\
+        Err(Failed(\"kube: user `u`'s client certificate: tls: the private key does not match the certificate\"))\n"
+       apis);
+  out "kube-config-files" ~grants:(kube_cluster "config-files")
+    (kube_config_src {v|
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    for d in ["kc", "kc/certs"] {
+        if !fs.is_dir(d) {
+            fs.make_dir(d)?
+        }
+    }
+    fs.write("kc/certs/ca.pem", fs.read("ca.pem")?)?
+    fs.write("kc/certs/client.pem", fs.read("client.pem")?)?
+    fs.write("kc/certs/client-key.pem", fs.read("client-key.pem")?)?
+    let ca = "certificate-authority: certs/ca.pem"
+    fs.write("kc/config", kubeconfig(server(root), [ca], ["client-certificate: certs/client.pem", "client-key: ./certs/client-key.pem"], ""))?
+    // the certificate inline and the key in a file
+    fs.write("kc/mixed", kubeconfig(server(root), [ca], ["client-certificate-data: {b64(fs, "client.pem")?}", "client-key: certs/client-key.pem"], ""))?
+    fs.write("kc/missing", kubeconfig(server(root), [ca], ["client-certificate: certs/client.pem", "client-key: certs/nothing.pem"], ""))?
+    let l = tls_on(root)?
+    let got = group g {
+        g.go(|| fake(l, 2, [route("GET", "/api", 200, "\{\"kind\":\"APIVersions\"}")], none))
+        g.go(|| {
+            let mut r: List[Str] = []
+            for name in ["kc/config", "kc/mixed"] {
+                match kube.from_config(fs, name, "", root.net) {
+                    Ok(k) => r.push("{k.namespace()} {show(k.get("/api"))}"),
+                    Err(e) => r.push("{e}"),
+                }
+            }
+            l.close()
+            r.join("\n")
+        })
+    }
+    root.stdout.print(got.join("\n"))
+    root.stdout.print(ns_of(kube.from_config(fs, "kc/missing", "", root.net)))
+    Ok(())
+}
+|v})
+    (sprintf
+       "GET /api auth=- accept=application/json type=- body=\nGET /api auth=- accept=application/json type=- body=\n\
+        default 200 %s\ndefault 200 %s\n\
+        Err(Failed(\"kube: user `u`'s client-key `certs/nothing.pem`: fs: `kc/certs/nothing.pem` does not exist\"))\n"
+       apis apis);
+  out "kube-config-token" ~grants:(kube_cluster "config-token")
+    (kube_config_src {v|
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
+    fs.write("config", kubeconfig(server(root), [ca], ["token: abc"], "web"))?
+    // a server under a path, as some proxies in front of API servers have
+    fs.write("prefixed", kubeconfig(server(root) + "/k8s/clusters/c1/", [ca], ["token: def"], ""))?
+    let l = tls_on(root)?
+    let got = group g {
+        g.go(|| fake(l, 2, [route("GET", "/", 200, "\{\"kind\":\"APIVersions\"}")], none))
+        g.go(|| {
+            let mut r: List[Str] = []
+            for name in ["config", "prefixed"] {
+                match kube.from_config(fs, name, "", root.net) {
+                    Ok(k) => r.push("{k.namespace()} {show(k.get("/api"))}"),
+                    Err(e) => r.push("{e}"),
+                }
+            }
+            l.close()
+            r.join("\n")
+        })
+    }
+    root.stdout.print(got.join("\n"))
+    Ok(())
+}
+|v})
+    (sprintf
+       "GET /api auth=Bearer abc accept=application/json type=- body=\n\
+        GET /k8s/clusters/c1/api auth=Bearer def accept=application/json type=- body=\n\
+        web 200 %s\ndefault 200 %s\n"
+       apis apis);
+  out "kube-config-token-file" ~grants:(kube_cluster "config-token-file")
+    (kube_config_src {v|
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    if !fs.is_dir("kc") {
+        fs.make_dir("kc")?
+    }
+    fs.write("kc/token", "s3cret\n")?
+    let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
+    fs.write("kc/config", kubeconfig(server(root), [ca], ["tokenFile: token"], ""))?
+    fs.write("kc/missing", kubeconfig(server(root), [ca], ["tokenFile: none"], ""))?
+    let l = tls_on(root)?
+    let got = group g {
+        g.go(|| fake(l, 1, [route("GET", "/api", 200, "\{\"kind\":\"APIVersions\"}")], none))
+        g.go(|| {
+            let r = match kube.from_config(fs, "kc/config", "", root.net) {
+                Ok(k) => show(k.get("/api")),
+                Err(e) => "{e}",
+            }
+            l.close()
+            r
+        })
+    }
+    root.stdout.print(got.join("\n"))
+    root.stdout.print(ns_of(kube.from_config(fs, "kc/missing", "", root.net)))
+    Ok(())
+}
+|v})
+    (sprintf
+       "GET /api auth=Bearer s3cret accept=application/json type=- body=\n200 %s\n\
+        Err(Failed(\"kube: user `u`'s tokenFile `none`: fs: `kc/none` does not exist\"))\n"
+       apis);
+  (* two contexts on one cluster with different users: the chosen context's
+     user is the one used *)
+  out "kube-config-context" ~grants:(kube_cluster "config-context")
+    (kube_config_src {v|
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    fs.write("config", """
+        apiVersion: v1
+        kind: Config
+        current-context: alpha
+        clusters:
+        - name: other
+          cluster:
+            server: https://other.invalid
+        - name: k
+          cluster:
+            server: {server(root)}
+            certificate-authority-data: {b64(fs, "ca.pem")?}
+        users:
+        - name: ua
+          user:
+            token: ta
+        - name: ub
+          user:
+            token: tb
+        contexts:
+        - name: alpha
+          context:
+            cluster: k
+            user: ua
+            namespace: alpha-ns
+        - name: beta
+          context:
+            cluster: k
+            user: ub
+        """)?
+    let l = tls_on(root)?
+    let got = group g {
+        g.go(|| fake(l, 2, [route("GET", "/api", 200, "\{\"kind\":\"APIVersions\"}")], none))
+        g.go(|| {
+            let mut r: List[Str] = []
+            for c in ["beta", ""] {
+                match kube.from_config(fs, "config", c, root.net) {
+                    Ok(k) => r.push("{k.namespace()} {show(k.get("/api"))}"),
+                    Err(e) => r.push("{e}"),
+                }
+            }
+            l.close()
+            r.join("\n")
+        })
+    }
+    root.stdout.print(got.join("\n"))
+    Ok(())
+}
+|v})
+    (sprintf
+       "GET /api auth=Bearer tb accept=application/json type=- body=\n\
+        GET /api auth=Bearer ta accept=application/json type=- body=\n\
+        default 200 %s\nalpha-ns 200 %s\n"
+       apis apis);
+  (* a BOM and Windows line ends read the same *)
+  out "kube-config-crlf" ~grants:(kube_cluster "config-crlf")
+    (kube_config_src {v|
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
+    fs.write("config", "\u{FEFF}" + kubeconfig(server(root), [ca], ["token: crlf"], "win").replace("\n", "\r\n"))?
+    let l = tls_on(root)?
+    let got = group g {
+        g.go(|| fake(l, 1, [route("GET", "/api", 200, "\{\"kind\":\"APIVersions\"}")], none))
+        g.go(|| {
+            let r = match kube.from_config(fs, "config", "", root.net) {
+                Ok(k) => "{k.namespace()} {show(k.get("/api"))}",
+                Err(e) => "{e}",
+            }
+            l.close()
+            r
+        })
+    }
+    root.stdout.print(got.join("\n"))
+    Ok(())
+}
+|v})
+    (sprintf "GET /api auth=Bearer crlf accept=application/json type=- body=\nwin 200 %s\n" apis);
+  (* the Net is narrowed to the server's host and port: the grant holds
+     only 127.0.0.1, so the request is refused naming what it would reach *)
+  out "kube-config-reach" ~grants:(kube_cluster "config-reach")
+    (kube_config_src {v|
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
+    for s in ["https://[::1]:6443", "https://kube.invalid", "https://Kube.Invalid:8443/"] {
+        fs.write("config", kubeconfig(s, [ca], ["token: t"], ""))?
+        match kube.from_config(fs, "config", "", root.net) {
+            Ok(k) => root.stdout.print(show(k.get("/version"))),
+            Err(e) => root.stdout.print("{e}"),
+        }
+    }
+    Ok(())
+}
+|v})
+    "Denied(\"net: [::1]:6443 is not granted\")\n\
+     Denied(\"net: kube.invalid:443 is not granted\")\n\
+     Denied(\"net: kube.invalid:8443 is not granted\")\n";
+  out "kube-config-refusals" ~grants:(kube_cluster "config-refusals")
+    (kube_config_src {v|
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let out = root.stdout
+    let s = server(root)
+    let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
+    let cert = "client-certificate-data: {b64(fs, "client.pem")?}"
+    let key = "client-key-data: {b64(fs, "client-key.pem")?}"
+    let cases = [
+        kubeconfig(s, ["certificate-authority: /etc/kubernetes/ca.crt"], ["token: t"], ""),
+        kubeconfig(s, [ca], ["client-certificate: /home/me/.minikube/client.crt", "client-key: k.pem"], ""),
+        kubeconfig(s, ["insecure-skip-tls-verify: true"], ["token: t"], ""),
+        kubeconfig(s, [ca], ["auth-provider:", "  name: gcp"], ""),
+        kubeconfig(s, [ca], ["exec:", "  apiVersion: client.authentication.k8s.io/v1beta1", "  command: aws", "  args: [eks, get-token]"], ""),
+        kubeconfig("http://127.0.0.1:8001", [], [], ""),
+        kubeconfig("127.0.0.1:6443", [], [], ""),
+        kubeconfig("https://", [], [], ""),
+        kubeconfig(s, ["certificate-authority-data: not*base64"], [], ""),
+        kubeconfig(s, ["certificate-authority-data: {base64.encode_str("not a certificate")}"], [], ""),
+        kubeconfig(s, [ca], [cert], ""),
+        kubeconfig(s, [ca], [key], ""),
+        kubeconfig(s, [ca], [], "").replace("cluster: k", "cluster: gone"),
+        kubeconfig(s, [ca], [], "").replace("user: u", "user: gone"),
+        kubeconfig(s, [ca], [], "").replace("current-context: c\n", ""),
+        "clusters: 3\n",
+        "",
+    ]
+    let mut i = 0
+    for text in cases {
+        fs.write("config{i}", text)?
+        out.print(ns_of(kube.from_config(fs, "config{i}", "", root.net)))
+        i = i + 1
+    }
+    fs.write("config", kubeconfig(s, [ca], [], ""))?
+    out.print(ns_of(kube.from_config(fs, "config", "nope", root.net)))
+    out.print(ns_of(kube.from_config(fs, "absent", "", root.net)))
+    // a user with no credentials sends none
+    out.print(ns_of(kube.from_config(fs, "config", "c", root.net)))
+    Ok(())
+}
+|v})
+    "Err(Failed(\"kube: the kubeconfig names an absolute path (`/etc/kubernetes/ca.crt`); write it inline with `kubectl config view --raw --flatten --minify`\"))\n\
+     Err(Failed(\"kube: the kubeconfig names an absolute path (`/home/me/.minikube/client.crt`); write it inline with `kubectl config view --raw --flatten --minify`\"))\n\
+     Err(Failed(\"kube: cluster `k` sets insecure-skip-tls-verify, which Limen does not do; give its certificate-authority-data instead\"))\n\
+     Err(Failed(\"kube: user `u` uses an auth-provider, which Kubernetes has removed; use an exec plugin\"))\n\
+     Err(Failed(\"kube: user `u` gets its token from `aws`; use kube.from_config_exec with an Exec granted for it\"))\n\
+     Err(Failed(\"kube: cluster `k`'s server `http://127.0.0.1:8001` is not an https:// URL\"))\n\
+     Err(Failed(\"kube: cluster `k`'s server `127.0.0.1:6443` is not an https:// URL\"))\n\
+     Err(Failed(\"kube: cluster `k`'s server `https://` is not an https:// URL\"))\n\
+     Err(Failed(\"kube: cluster `k`'s certificate-authority-data: base64: `*` is not a base64 character at byte 3\"))\n\
+     Err(Failed(\"kube: cluster `k`'s certificate authority: tls: no PEM certificate in the CA text\"))\n\
+     Err(Failed(\"kube: user `u` has a client certificate but no client key\"))\n\
+     Err(Failed(\"kube: user `u` has a client key but no client certificate\"))\n\
+     Err(Failed(\"kube: context `c` names cluster `gone`, which the kubeconfig does not have\"))\n\
+     Err(Failed(\"kube: context `c` names user `gone`, which the kubeconfig does not have\"))\n\
+     Err(Failed(\"kube: the kubeconfig `config14` has no current-context; name a context\"))\n\
+     Err(Failed(\"kube: the kubeconfig `config15`: `clusters`: expected a sequence, found an integer\"))\n\
+     Err(Failed(\"kube: the kubeconfig `config16`: expected a mapping, found null\"))\n\
+     Err(Failed(\"kube: the kubeconfig `config` has no context `nope`\"))\n\
+     Err(Failed(\"kube: the kubeconfig `absent`: fs: `absent` does not exist\"))\n\
+     Ok(\"default\")\n";
+  (* end to end with a client certificate: the openssl s_server of the
+     Net.presenting tests asks for one signed by the kube CA and answers
+     with an HTML status page, which kube reports as not JSON; without the
+     certificate the handshake fails *)
+  (if selected "kube-config-presenting" then
+     match !present_port with
+     | None -> print_endline "skipped kube-config-presenting: no OpenSSL openssl on PATH"
+     | Some p ->
+       let grants = { (kube_cluster "config-presenting") with args = [ p ] } in
+       out "kube-config-presenting" ~grants
+         (kube_config_src {v|
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let s = "https://127.0.0.1:{root.args()[0]}"
+    let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
+    fs.write("cert", kubeconfig(s, [ca], ["client-certificate-data: {b64(fs, "client.pem")?}", "client-key-data: {b64(fs, "client-key.pem")?}"], ""))?
+    fs.write("token", kubeconfig(s, [ca], ["token: t"], ""))?
+    for name in ["cert", "token"] {
+        let k = kube.from_config(fs, name, "", root.net)?
+        let r = show(k.get("/"))
+        if r.starts_with("Failed(\"kube: GET /: the answer (200) is not JSON: ") {
+            root.stdout.print("page")
+        } else if r.starts_with("Failed(\"tls: ") {
+            root.stdout.print("refused")
+        } else {
+            root.stdout.print(r)
+        }
+    }
+    Ok(())
+}
+|v})
+         "page\nrefused\n");
   (* ---------- Rand, Env, args and the Fs additions ---------- *)
   let box = Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-box-%d" (Unix.getpid ())) in
   (try Unix.mkdir box 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
