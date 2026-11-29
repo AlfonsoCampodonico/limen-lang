@@ -6862,8 +6862,21 @@ fn main(root: Root) -> Result[(), IoError] {
 }
 |v}
     "500 true\n";
+  (* an OpenSSL 3 or later openssl, for its s_server: on PATH, or Homebrew's
+     openssl@3, which isn't on PATH where an older one is (GitHub's macOS
+     runners have 1.1.1 first). 1.1.1's s_server -www closes the connection
+     without a TLS close_notify, which an HTTP client rightly takes for a
+     truncated answer. *)
   let openssl_tool =
-    let dirs = String.split_on_char ':' (Option.value (Sys.getenv_opt "PATH") ~default:"") in
+    let dirs =
+      String.split_on_char ':' (Option.value (Sys.getenv_opt "PATH") ~default:"")
+      @ [ "/opt/homebrew/opt/openssl@3/bin"; "/usr/local/opt/openssl@3/bin" ]
+    in
+    let three_or_later v =
+      match String.split_on_char ' ' v with
+      | "OpenSSL" :: ver :: _ -> (match int_of_string_opt (List.hd (String.split_on_char '.' ver)) with Some m -> m >= 3 | None -> false)
+      | _ -> false
+    in
     List.find_map
       (fun d ->
         let p = Filename.concat d "openssl" in
@@ -6872,7 +6885,7 @@ fn main(root: Root) -> Result[(), IoError] {
           let ic = Unix.open_process_args_in p [| p; "version" |] in
           let v = try input_line ic with End_of_file -> "" in
           ignore (Unix.close_process_in ic);
-          if String.starts_with ~prefix:"OpenSSL" v then Some p else None)
+          if three_or_later v then Some p else None)
       dirs
   in
   let present_prelude = {v|// GET / from s_server -www: "page" for its status page, else the error.
@@ -6948,7 +6961,7 @@ fn main(root: Root) -> Result[(), IoError] {
   let present_port = ref None in
   (if List.exists (fun (n, _, _) -> selected n) present_srcs || selected "kube-config-presenting" || selected "kube-exec-cert" then
      match openssl_tool with
-     | None -> print_endline "skipped net-presenting, net-presenting-keeps-trust: no OpenSSL openssl on PATH"
+     | None -> print_endline "skipped net-presenting, net-presenting-keeps-trust: no OpenSSL 3 or later openssl"
      | Some exe ->
        let kube f = Filename.concat (Filename.concat tls_dir "kube") f in
        let log = Filename.temp_file "limen-s-server" ".log" in
@@ -7869,7 +7882,7 @@ fn main(root: Root) -> Result[(), IoError] {
      certificate the handshake fails *)
   (if selected "kube-config-presenting" then
      match !present_port with
-     | None -> print_endline "skipped kube-config-presenting: no OpenSSL openssl on PATH"
+     | None -> print_endline "skipped kube-config-presenting: no OpenSSL 3 or later openssl"
      | Some p ->
        let grants = { (kube_cluster "config-presenting") with args = [ p ] } in
        out "kube-config-presenting" ~grants
@@ -8246,7 +8259,7 @@ fn main(root: Root) -> Result[(), IoError] {
      kube CA *)
   (if selected "kube-exec-cert" then
      match !present_port with
-     | None -> print_endline "skipped kube-exec-cert: no OpenSSL openssl on PATH"
+     | None -> print_endline "skipped kube-exec-cert: no OpenSSL 3 or later openssl"
      | Some p ->
        out "kube-exec-cert" ~grants:(kube_exec_cluster ~args:[ p ] "exec-cert")
          (kube_exec_src {v|
@@ -12933,6 +12946,14 @@ fn main(root: Root) {
   let std = List.map (fun n -> Doc.load n) (Doc.std_names ()) in
   let std_md = Doc.markdown std in
   ok "doc-std" (List.length std = List.length !Modules.std_modules && Interp_util.find_sub std_md "pub fn sort_by[T]" 0 <> None) std_md;
+  (* a directory named like a module doesn't hide the module *)
+  (let here = Sys.getcwd () and dir = Filename.temp_dir "limen-doc-" "" in
+   Sys.mkdir (Filename.concat dir "json") 0o755;
+   Sys.chdir dir;
+   let got = try Ok (Doc.load "json") with e -> Error (Printexc.to_string e) in
+   Sys.chdir here;
+   ok "doc-std-beside-a-directory" (match got with Ok md -> Interp_util.find_sub (Doc.markdown [ md ]) "# Module `json`" 0 <> None | Error _ -> false)
+     (match got with Ok _ -> "no module heading" | Error e -> e));
 
   (* comments inside an expression stay where they were written *)
   let fmt_case name src want =

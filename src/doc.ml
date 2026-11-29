@@ -367,9 +367,10 @@ let html ?(title = "Limen documentation") (mods : module_doc list) =
 
 let std_names () = List.map fst !Modules.std_modules
 
-(* A file path, or the name of a standard library module. *)
+(* A file path, or the name of a standard library module. A directory
+   with a module's name (a kube/ next to the program) is not a file. *)
 let load ?all arg =
-  if Sys.file_exists arg then
+  if Sys.file_exists arg && not (Sys.is_directory arg) then
     let text = In_channel.with_open_bin arg In_channel.input_all in
     Source.add arg text;
     load_source ?all (Filename.remove_extension (Filename.basename arg)) arg text
