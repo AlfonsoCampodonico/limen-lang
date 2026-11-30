@@ -119,6 +119,30 @@ static void w_sb_free_progs(char **ps) { if (ps) { for (char **p = ps; *p; p++) 
 /* a directory's real path, or NULL; free() it */
 static char *w_sb_real(const char *p) { return p && p[0] ? realpath(p, NULL) : NULL; }
 
+/* The developer directory the C compiler comes from: DEVELOPER_DIR, else
+   where xcode-select points (/var/db/xcode_select_link), and when it is in
+   an app bundle the whole bundle. Xcode can be installed under any name
+   (Xcode_16.4.app, Xcode-beta.app), and xcrun and clang read their own
+   libraries from it, so it is read and run from as /Applications/Xcode.app
+   is. NULL when there is none. */
+#if defined(__APPLE__)
+static char *w_sb_devdir(void) {
+  const char *d = getenv("DEVELOPER_DIR");
+  char link[PATH_MAX];
+  if (!d || !d[0]) {
+    ssize_t n = readlink("/var/db/xcode_select_link", link, sizeof link - 1);
+    if (n <= 0) return NULL;
+    link[n] = 0;
+    d = link;
+  }
+  char *r = w_sb_real(d);
+  if (!r || strcmp(r, "/") == 0) { free(r); return NULL; }
+  char *app = strstr(r, ".app/");
+  if (app) app[4] = 0;
+  return r;
+}
+#endif
+
 static char *w_sb_tmpdir(void) {
   const char *t = getenv("TMPDIR");
   char *r = w_sb_real(t && t[0] ? t : "/tmp");
@@ -315,6 +339,7 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
   /* OpenSSL's trust store may be named by the environment */
   char *cert_file = w_sb_real(getenv("SSL_CERT_FILE"));
   char *cert_dir = w_sb_real(getenv("SSL_CERT_DIR"));
+  char *dev = w_sb_devdir();
   WSbBuf b = { NULL, 0, 0 };
   w_sb_put(&b, "(version 1)\n(allow default)\n");
   /* writing: the Fs directory (unless read-only), the temp directory with Exec, and devices */
@@ -327,6 +352,7 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
   const char *sys[] = { "/usr", "/System", "/Library", "/bin", "/sbin", "/private/etc", "/private/var/db", "/private/var/select",
                         "/dev", "/opt/homebrew", "/opt/local", "/Applications/Xcode.app", NULL };
   for (int i = 0; sys[i]; i++) w_sb_subpath(&b, sys[i]);
+  w_sb_subpath(&b, dev);
   w_sb_subpath(&b, s->fs_root);
   w_sb_subpath(&b, tmp);
   w_sb_subpath(&b, cert_dir);
@@ -369,6 +395,7 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
       w_sb_put(&b, "(deny process-exec* (require-not (require-any");
       const char *bins[] = { "/usr", "/bin", "/sbin", "/System", "/Library", "/opt/homebrew", "/opt/local", "/Applications/Xcode.app", NULL };
       for (int i = 0; bins[i]; i++) w_sb_subpath(&b, bins[i]);
+      w_sb_subpath(&b, dev);
       for (char **p = progs; *p; p++) { w_sb_put(&b, " (literal "); w_sb_str(&b, *p); w_sb_put(&b, ")"); }
       w_sb_put(&b, ")))\n");
       /* the system locations include ones a user can write to (Homebrew's
@@ -397,7 +424,7 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
     }
     w_sb_free_progs(progs);
   }
-  free(tmp); free(cert_file); free(cert_dir);
+  free(tmp); free(cert_file); free(cert_dir); free(dev);
   char *e = NULL;
   int rc = sandbox_init(b.p, 0, &e);
   free(b.p);

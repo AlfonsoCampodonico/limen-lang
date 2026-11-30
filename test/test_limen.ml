@@ -12659,6 +12659,28 @@ fn main(root: Root) {
   Unix.close lsock;
   Option.iter Unix.close asock;
   (try Sys.remove sock_path with Sys_error _ -> ());
+  (* macOS: the developer directory xcode-select or DEVELOPER_DIR chose is
+     read and run from inside the sandbox, whatever the Xcode is called
+     (Xcode_16.4.app on GitHub's runners). A bundle outside every other
+     allowed place, holding the Command Line Tools' libxcrun, must give
+     xcrun the same answer with the sandbox as without it. *)
+  let libxcrun = "/Library/Developer/CommandLineTools/usr/lib/libxcrun.dylib" in
+  if native_enabled && Sys.file_exists libxcrun then begin
+    let dev = Filename.concat (Sys.getcwd ()) (sprintf "fake-xcode-%d/Xcode_9.app/Contents/Developer" (Unix.getpid ())) in
+    ignore (Sys.command (sprintf "mkdir -p %s && cp %s %s" (Filename.quote (Filename.concat dev "usr/lib")) libxcrun (Filename.quote (Filename.concat dev "usr/lib/"))));
+    put "xcrun.lmn"
+      "fn main(root: Root) {\n    match root.exec.run(\"xcrun\", [\"--find\", \"clang\"]) {\n        Ok(r) => root.stdout.print(\"{r.code} {r.stderr.split(\"\\n\")[0]}\"),\n        Err(e) => root.stdout.print(\"{e}\"),\n    }\n}\n";
+    let probe = Filename.concat pdir "xcrun" in
+    let built, _, be = limen_cli [ "build"; Filename.concat pdir "xcrun.lmn"; "-o"; probe ] in
+    let run extra =
+      let o = Filename.concat pdir "xcrun.out" in
+      ignore (Sys.command (sprintf "DEVELOPER_DIR=%s %s --grant exec=xcrun --grant env=DEVELOPER_DIR %s >%s 2>&1" (Filename.quote dev) (Filename.quote probe) extra (Filename.quote o)));
+      read_file o
+    in
+    let inside = if built = 0 then run "" else be and outside = if built = 0 then run "--no-sandbox" else "" in
+    ok "sandbox-developer-dir" (built = 0 && inside = outside && Interp_util.find_sub inside "sandbox" 0 = None) (sprintf "inside %S, outside %S" inside outside);
+    ignore (Sys.command (sprintf "rm -rf %s" (Filename.quote (Filename.dirname (Filename.dirname (Filename.dirname dev))))))
+  end;
   Sys.remove (Filename.concat pdir "capp/limen.toml");
   let _, o, e = limen_cli [ "run"; Filename.concat pdir "capp/sqlmain.lmn" ] in
   ok "cli-no-foreign-no-warning" (o = "" && String.starts_with ~prefix:"panic: foreign: library `c` is not granted" e) (o ^ e);
