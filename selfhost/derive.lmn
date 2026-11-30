@@ -430,7 +430,7 @@ fn names_of(g: Gen, t: types.Ty) -> (Str, Str) {
         TFloat => (jf(g, "of_float"), jf(g, "from_float")),
         TStr => (jf(g, "of_str"), jf(g, "from_str")),
         TBool => (jf(g, "of_bool"), jf(g, "from_bool")),
-        TNamed(n, []) if n == jf(g, g.vt) => (jf(g, "of_value"), jf(g, "from_value")),
+        TNamed(n, []) if n == jf(g, g.vt) => (jf(g, "of_value"), jf(g, "from_itself")),
         TNamed(n, []) if g.other != "" && n == g.other => (jf(g, "of_jvalue"), jf(g, "from_jvalue")),
         _ => {
             let k = g.names.get(show(g, t)) ?? 0
@@ -945,7 +945,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], items: List
     // program has, before the written functions'
     let mut next = c.state.next_id
     let mut found = false
-    let is_json = |n: Str| json.is_some() && (n == jf(g, "encode") || n == jf(g, "decode"))
+    let is_json = |n: Str| json.is_some() && (n == jf(g, "encode") || n == jf(g, "decode") || n == jf(g, "to_value") || n == jf(g, "from_value"))
     let is_yaml = |n: Str| yaml.is_some() && (n == jf(y, "encode") || n == jf(y, "decode"))
     let row_module = |n: Str| rgs.with_index().find(|p| n == jf(p.1, "decode") || n == jf(p.1, "values")).map(|p| p.0)
     // a table test's case, then the body
@@ -1082,9 +1082,17 @@ fn convert(g0: Gen, m: Str, holds: Str, n: Str, e: ast.Expr, c: typecheck.Checke
     let mut g = g0
     let mut wrappers = wrappers0
     g.sp = e.span
-    let encode = n == jf(g, "encode")
-    let what = m + (if encode { ".encode" } else { ".decode" })
-    let note = if encode { "convert where the type is known, and pass the text" } else { "say the type: `let t: Todo = {m}.decode(s)?`" }
+    // encode and to_value write, decode and from_value read; the `_value`
+    // ones without the text
+    let op = n.slice(g.q.len() + 1, n.len())
+    let encode = op == "encode" || op == "to_value"
+    let text_ = op == "encode" || op == "decode"
+    let what = m + "." + op
+    let note = if encode {
+        "convert where the type is known, and pass the {if text_ { "text" } else { "value" }}"
+    } else {
+        "say the type: `let t: Todo = {m}.{op}({if text_ { "s" } else { "v" }})?`"
+    }
     let t = match known(c, e, what, note) {
         Err(d) => { return Converted { g, wrappers, rewrite: None, diag: Some(d) } },
         Ok(t) => t,
@@ -1097,16 +1105,21 @@ fn convert(g0: Gen, m: Str, holds: Str, n: Str, e: ast.Expr, c: typecheck.Checke
     match coders(g, t) {
         Ok(((to, from), g2)) => {
             g = g2
-            let kind = if encode { "encode" } else { "decode" }
-            let w = jf(g, "{kind}${wrappers.len() + 1}")
+            let w = jf(g, "{op}${wrappers.len() + 1}")
             // the types here have a form in `holds`, so they can be written
             let written_t = written(g, t) ?? te(g, TyUnit)
             let str_t = te(g, TyName("Str", []))
-            let item = if encode {
+            let rt = written(g, TNamed("Result", [t, TStr])) ?? te(g, TyUnit)
+            let value_t = te(g, TyName(jf(g, g.vt), []))
+            let item = if encode && text_ {
                 fn_item(g, w, [param(g, "x", written_t)], str_t, only(g, call(g, jf(g, if plain(g, t) { "stringify" } else { "write" }), [call(g, to, [var(g, "x")])])))
-            } else {
-                let rt = written(g, TNamed("Result", [t, TStr])) ?? te(g, TyUnit)
+            } else if text_ {
                 fn_item(g, w, [param(g, "s", str_t)], rt, only(g, call(g, jf(g, "from_text"), [var(g, "s"), var(g, from)])))
+            } else if encode {
+                let body = if plain(g, t) { call(g, to, [var(g, "x")]) } else { call(g, jf(g, "value_of_parts"), [call(g, to, [var(g, "x")])]) }
+                fn_item(g, w, [param(g, "x", written_t)], value_t, only(g, body))
+            } else {
+                fn_item(g, w, [param(g, "v", value_t)], rt, only(g, call(g, from, [var(g, "v"), text(g, "")])))
             }
             g.out = g.out + [item]
             wrappers[key] = w

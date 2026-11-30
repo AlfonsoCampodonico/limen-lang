@@ -1078,7 +1078,7 @@ fn from_bool(n: Node, at: Str) -> Result[Bool, Str] {
     }
 }
 
-fn from_value(n: Node, at: Str) -> Result[Node, Str] {
+fn from_itself(n: Node, at: Str) -> Result[Node, Str] {
     Ok(n)
 }
 

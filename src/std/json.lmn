@@ -693,6 +693,16 @@ pub fn decode[T](s: Str) -> Result[T, Str] {
     panic("json.decode: the compiler writes this for each type")
 }
 
+// `encode` and `decode` without the text: the value as a `Value`, and a
+// `Value` read back into a type, by the same rules.
+pub fn to_value[T](x: T) -> Value {
+    panic("json.to_value: the compiler writes this for each type")
+}
+
+pub fn from_value[T](v: Value) -> Result[T, Str] {
+    panic("json.from_value: the compiler writes this for each type")
+}
+
 // What the compiler's conversions are made of. An encoder of a type that
 // holds a type that holds itself gives the text of a value in pieces; a
 // piece of a type that holds itself is left for later, so `write` puts the text together with a list rather than by
@@ -1014,6 +1024,12 @@ fn member_k[T, R](v: Value, at: Str, key: Str, f: fn(Value, Str, fn(Result[T, St
     }
 }
 
+// `to_value` of a type that holds itself, whose encoder gives text in
+// pieces: the text read back, which always parses.
+fn value_of_parts(parts: List[Part]) -> Value {
+    parse(write(parts)) ?? Null
+}
+
 fn from_text[T](s: Str, f: fn(Value, Str) -> Result[T, Str]) -> Result[T, Str] {
     let v = parse(s)?
     f(v, "")
@@ -1072,7 +1088,7 @@ fn from_bool(v: Value, at: Str) -> Result[Bool, Str] {
     }
 }
 
-fn from_value(v: Value, at: Str) -> Result[Value, Str] {
+fn from_itself(v: Value, at: Str) -> Result[Value, Str] {
     Ok(v)
 }
 

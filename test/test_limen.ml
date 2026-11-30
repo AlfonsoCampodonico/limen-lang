@@ -5192,6 +5192,62 @@ fn main(root: Root) {
 }
 |v}
     "E0212" "it holds `Stdout`";
+  (* json.to_value and json.from_value: encode and decode without the text *)
+  out "json-to-value"
+    {v|use json
+
+struct Todo {
+    id: Int,
+    title: Str,
+    note: Option[Str],
+}
+
+enum Shape {
+    Point,
+    Circle(Float),
+}
+
+struct Chain {
+    value: Int,
+    next: Option[Chain],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let t = Todo { id: 1, title: "a", note: None }
+    let c = Chain { value: 1, next: Some(Chain { value: 2, next: None }) }
+    let shapes = [Point, Circle(1.5)]
+    out.print("{json.stringify(json.to_value(t)) == json.encode(t)} {json.stringify(json.to_value(c)) == json.encode(c)} {json.stringify(json.to_value(shapes)) == json.encode(shapes)}")
+    out.print(json.stringify(json.to_value(c)))
+    let t2: Result[Todo, Str] = json.from_value(json.to_value(t))
+    let c2: Result[Chain, Str] = json.from_value(json.to_value(c))
+    let s2: Result[List[Shape], Str] = json.from_value(json.to_value(shapes))
+    out.print("{t2 == Ok(t)} {c2 == Ok(c)} {s2 == Ok(shapes)}")
+    let bad: Result[Todo, Str] = json.from_value(json.Arr([]))
+    out.print("{bad}")
+    let missing: Result[Todo, Str] = json.from_value(json.Obj([json.field("id", json.Int(1))]))
+    out.print("{missing}")
+}
+|v}
+    "true true true\n{\"value\":1,\"next\":{\"value\":2}}\ntrue true true\nErr(\"expected an object, found an array\")\nErr(\"`title` is missing\")\n";
+  errs "json-to-value-errors"
+    {v|use json
+struct H { out: Stdout, n: Int }
+fn g[T](x: T) -> json.Value { json.to_value(x) }
+fn main(root: Root) {
+    let v = json.to_value(H { out: root.stdout, n: 1 })
+    let r = json.from_value(json.Null)
+}
+|v}
+    [ "E0212"; "E0212"; "E0212" ];
+  says "json-to-value-says"
+    {v|use json
+struct H { out: Stdout, n: Int }
+fn main(root: Root) {
+    let v = json.to_value(H { out: root.stdout, n: 1 })
+}
+|v}
+    "E0212" "`json.to_value` cannot convert `H`: it holds `Stdout`";
   (* a group's finished () tasks are freed as they end, natively and in the
      interpreter, without changing what the group returns or passes on *)
   out "group-frees-unit-tasks"

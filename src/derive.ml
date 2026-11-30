@@ -204,7 +204,7 @@ let rec coders st t : string * string =
   | TFloat -> (jf st "of_float", jf st "from_float")
   | TStr -> (jf st "of_str", jf st "from_str")
   | TBool -> (jf st "of_bool", jf st "from_bool")
-  | TNamed (n, []) when n = jf st st.vt -> (jf st "of_value", jf st "from_value")
+  | TNamed (n, []) when n = jf st st.vt -> (jf st "of_value", jf st "from_itself")
   | TNamed (n, []) when st.other <> "" && n = st.other ->
     if st.vt = "Node" then (jf st "of_jvalue", jf st "from_jvalue") else raise (Unsupported (sprintf "`%s`" (show t)))
   | t -> (
@@ -614,7 +614,7 @@ let expand ?json ?yaml ?(rows = []) (items : item list) : (item list * Diag.t li
     let rgs = List.map (mk "Value") rows in
     let wrappers = Hashtbl.create 16 in
     let found = ref false in
-    let is_json n = json <> None && (n = jf js "encode" || n = jf js "decode") in
+    let is_json n = json <> None && (n = jf js "encode" || n = jf js "decode" || n = jf js "to_value" || n = jf js "from_value") in
     let is_yaml n = yaml <> None && (n = jf ys "encode" || n = jf ys "decode") in
     let row_module n = List.find_opt (fun st -> n = jf st "decode" || n = jf st "values") rgs in
     let db_module (recv : expr) =
@@ -655,9 +655,12 @@ let expand ?json ?yaml ?(rows = []) (items : item list) : (item list * Diag.t li
     in
     (* a use of `encode` or `decode` of json (or yaml: [m], [holds]) *)
     let convert st m holds n (e : expr) =
-      let encode = n = jf st "encode" in
-      let what = m ^ (if encode then ".encode" else ".decode") in
-      match known st e what (if encode then "convert where the type is known, and pass the text" else sprintf "say the type: `let t: Todo = %s.decode(s)?`" m) with
+      (* encode and to_value write, decode and from_value read; the
+         `_value` ones without the text *)
+      let op = String.sub n (String.length st.q + 1) (String.length n - String.length st.q - 1) in
+      let encode = op = "encode" || op = "to_value" and text = op = "encode" || op = "decode" in
+      let what = m ^ "." ^ op in
+      match known st e what (if encode then sprintf "convert where the type is known, and pass the %s" (if text then "text" else "value") else sprintf "say the type: `let t: Todo = %s.%s(%s)?`" m op (if text then "s" else "v")) with
       | None -> ()
       | Some t -> (
         let key = what ^ " " ^ show t in
@@ -666,11 +669,15 @@ let expand ?json ?yaml ?(rows = []) (items : item list) : (item list * Diag.t li
         | None -> (
           try
             let to_, from = coders st t in
-            let w = jf st (sprintf "%s$%d" (if encode then "encode" else "decode") (Hashtbl.length wrappers + 1)) in
+            let w = jf st (sprintf "%s$%d" op (Hashtbl.length wrappers + 1)) in
             let prm n t = { prm_name = n; prm_span = e.espan; prm_ty = t; prm_default = None; prm_mut = false } in
+            let value = written st (TNamed (jf st st.vt, [])) and result = written st (TNamed ("Result", [ t; TStr ])) in
             let body, params, ret =
-              if encode then (block st [] (call st (jf st (if plain st t then "stringify" else "write")) [ call st to_ [ var st "x" ] ]), [ prm "x" (written st t) ], written st TStr)
-              else (block st [] (call st (jf st "from_text") [ var st "s"; var st from ]), [ prm "s" (written st TStr) ], written st (TNamed ("Result", [ t; TStr ])))
+              match (encode, text) with
+              | true, true -> (block st [] (call st (jf st (if plain st t then "stringify" else "write")) [ call st to_ [ var st "x" ] ]), [ prm "x" (written st t) ], written st TStr)
+              | false, true -> (block st [] (call st (jf st "from_text") [ var st "s"; var st from ]), [ prm "s" (written st TStr) ], result)
+              | true, false -> (block st [] (if plain st t then call st to_ [ var st "x" ] else call st (jf st "value_of_parts") [ call st to_ [ var st "x" ] ]), [ prm "x" (written st t) ], value)
+              | false, false -> (block st [] (call st from [ var st "v"; str st "" ]), [ prm "v" value ], result)
             in
             st.out <- fn_item w e.espan params ret body :: st.out;
             Hashtbl.replace wrappers key w;
