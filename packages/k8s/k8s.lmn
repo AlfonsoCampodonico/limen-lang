@@ -1485,13 +1485,13 @@ pub struct FCVolumeSource {
     // readOnly is Optional: Defaults to false (read/write).
     read_only: Option[Bool] as "readOnly",
     // targetWWNs is Optional: FC target worldwide names (WWNs)
-    target_ww_ns: Option[List[Str]] as "targetWWNs",
+    target_wwns: Option[List[Str]] as "targetWWNs",
     // wwids Optional: FC volume world wide identifiers (wwids) Either wwids or combination of targetWWNs and lun must be set, but not both simultaneously.
     wwids: Option[List[Str]],
 }
 
-pub fn fc_volume_source(fs_type: Option[Str] = None, lun: Option[Int] = None, read_only: Option[Bool] = None, target_ww_ns: Option[List[Str]] = None, wwids: Option[List[Str]] = None) -> FCVolumeSource {
-    FCVolumeSource { fs_type, lun, read_only, target_ww_ns, wwids }
+pub fn fc_volume_source(fs_type: Option[Str] = None, lun: Option[Int] = None, read_only: Option[Bool] = None, target_wwns: Option[List[Str]] = None, wwids: Option[List[Str]] = None) -> FCVolumeSource {
+    FCVolumeSource { fs_type, lun, read_only, target_wwns, wwids }
 }
 
 // FileKeySelector selects a key of the env file.
@@ -2336,7 +2336,7 @@ pub struct NodeSpec {
     // PodCIDR represents the pod IP range assigned to the node.
     pod_cidr: Option[Str] as "podCIDR",
     // podCIDRs represents the IP ranges assigned to the node for usage by Pods on that node.
-    pod_cid_rs: Option[List[Str]] as "podCIDRs",
+    pod_cidrs: Option[List[Str]] as "podCIDRs",
     // ID of the node assigned by the cloud provider in the format: <ProviderName>://<ProviderSpecificNodeID>
     provider_id: Option[Str] as "providerID",
     // If specified, the node's taints.
@@ -2345,8 +2345,8 @@ pub struct NodeSpec {
     unschedulable: Option[Bool],
 }
 
-pub fn node_spec(config_source: Option[NodeConfigSource] = None, external_id: Option[Str] = None, pod_cidr: Option[Str] = None, pod_cid_rs: Option[List[Str]] = None, provider_id: Option[Str] = None, taints: Option[List[Taint]] = None, unschedulable: Option[Bool] = None) -> NodeSpec {
-    NodeSpec { config_source, external_id, pod_cidr, pod_cid_rs, provider_id, taints, unschedulable }
+pub fn node_spec(config_source: Option[NodeConfigSource] = None, external_id: Option[Str] = None, pod_cidr: Option[Str] = None, pod_cidrs: Option[List[Str]] = None, provider_id: Option[Str] = None, taints: Option[List[Taint]] = None, unschedulable: Option[Bool] = None) -> NodeSpec {
+    NodeSpec { config_source, external_id, pod_cidr, pod_cidrs, provider_id, taints, unschedulable }
 }
 
 // NodeStatus is information about the current status of a node.
@@ -3174,7 +3174,7 @@ pub struct PodStatus {
     // hostIP holds the IP address of the host to which the pod is assigned.
     host_ip: Option[Str] as "hostIP",
     // hostIPs holds the IP addresses allocated to the host.
-    host_i_ps: Option[List[HostIP]] as "hostIPs",
+    host_ips: Option[List[HostIP]] as "hostIPs",
     // Statuses of init containers in this pod.
     init_container_statuses: Option[List[ContainerStatus]] as "initContainerStatuses",
     // A human readable message indicating details about why the pod is in this condition.
@@ -3190,7 +3190,7 @@ pub struct PodStatus {
     // podIP address allocated to the pod.
     pod_ip: Option[Str] as "podIP",
     // podIPs holds the IP addresses allocated to the pod.
-    pod_i_ps: Option[List[PodIP]] as "podIPs",
+    pod_ips: Option[List[PodIP]] as "podIPs",
     // The Quality of Service (QOS) classification assigned to the pod based on resource requirements See PodQOSClass type for available QOS classes More info: ...
     qos_class: Option[Str] as "qosClass",
     // A brief CamelCase message indicating details about why the pod is in this state.
@@ -3205,8 +3205,8 @@ pub struct PodStatus {
     start_time: Option[Str] as "startTime",
 }
 
-pub fn pod_status(allocated_resources: Option[Map[Str, Str]] = None, conditions: Option[List[PodCondition]] = None, container_statuses: Option[List[ContainerStatus]] = None, ephemeral_container_statuses: Option[List[ContainerStatus]] = None, extended_resource_claim_status: Option[PodExtendedResourceClaimStatus] = None, host_ip: Option[Str] = None, host_i_ps: Option[List[HostIP]] = None, init_container_statuses: Option[List[ContainerStatus]] = None, message: Option[Str] = None, node_allocatable_resource_claim_statuses: Option[List[NodeAllocatableResourceClaimStatus]] = None, nominated_node_name: Option[Str] = None, observed_generation: Option[Int] = None, phase: Option[Str] = None, pod_ip: Option[Str] = None, pod_i_ps: Option[List[PodIP]] = None, qos_class: Option[Str] = None, reason: Option[Str] = None, resize: Option[Str] = None, resource_claim_statuses: Option[List[PodResourceClaimStatus]] = None, resources: Option[ResourceRequirements] = None, start_time: Option[Str] = None) -> PodStatus {
-    PodStatus { allocated_resources, conditions, container_statuses, ephemeral_container_statuses, extended_resource_claim_status, host_ip, host_i_ps, init_container_statuses, message, node_allocatable_resource_claim_statuses, nominated_node_name, observed_generation, phase, pod_ip, pod_i_ps, qos_class, reason, resize, resource_claim_statuses, resources, start_time }
+pub fn pod_status(allocated_resources: Option[Map[Str, Str]] = None, conditions: Option[List[PodCondition]] = None, container_statuses: Option[List[ContainerStatus]] = None, ephemeral_container_statuses: Option[List[ContainerStatus]] = None, extended_resource_claim_status: Option[PodExtendedResourceClaimStatus] = None, host_ip: Option[Str] = None, host_ips: Option[List[HostIP]] = None, init_container_statuses: Option[List[ContainerStatus]] = None, message: Option[Str] = None, node_allocatable_resource_claim_statuses: Option[List[NodeAllocatableResourceClaimStatus]] = None, nominated_node_name: Option[Str] = None, observed_generation: Option[Int] = None, phase: Option[Str] = None, pod_ip: Option[Str] = None, pod_ips: Option[List[PodIP]] = None, qos_class: Option[Str] = None, reason: Option[Str] = None, resize: Option[Str] = None, resource_claim_statuses: Option[List[PodResourceClaimStatus]] = None, resources: Option[ResourceRequirements] = None, start_time: Option[Str] = None) -> PodStatus {
+    PodStatus { allocated_resources, conditions, container_statuses, ephemeral_container_statuses, extended_resource_claim_status, host_ip, host_ips, init_container_statuses, message, node_allocatable_resource_claim_statuses, nominated_node_name, observed_generation, phase, pod_ip, pod_ips, qos_class, reason, resize, resource_claim_statuses, resources, start_time }
 }
 
 // PodTemplate describes a template for creating copies of a predefined pod.
@@ -4199,9 +4199,9 @@ pub struct ServiceSpec {
     // clusterIP is the IP address of the service and is usually assigned randomly.
     cluster_ip: Option[Str] as "clusterIP",
     // ClusterIPs is a list of IP addresses assigned to this service, and are usually assigned randomly.
-    cluster_i_ps: Option[List[Str]] as "clusterIPs",
+    cluster_ips: Option[List[Str]] as "clusterIPs",
     // externalIPs is a list of IP addresses for which nodes in the cluster will also accept traffic for this service.
-    external_i_ps: Option[List[Str]] as "externalIPs",
+    external_ips: Option[List[Str]] as "externalIPs",
     // externalName is the external reference that discovery mechanisms will return as an alias for this service (e.g. a DNS CNAME record).
     external_name: Option[Str] as "externalName",
     // externalTrafficPolicy describes how nodes distribute service traffic they receive on one of the Service's "externally-facing" addresses (NodePorts, ExternalIPs, and LoadBalancer IPs).
@@ -4236,8 +4236,8 @@ pub struct ServiceSpec {
     type: Option[Str],
 }
 
-pub fn service_spec(allocate_load_balancer_node_ports: Option[Bool] = None, cluster_ip: Option[Str] = None, cluster_i_ps: Option[List[Str]] = None, external_i_ps: Option[List[Str]] = None, external_name: Option[Str] = None, external_traffic_policy: Option[Str] = None, health_check_node_port: Option[Int] = None, internal_traffic_policy: Option[Str] = None, ip_families: Option[List[Str]] = None, ip_family_policy: Option[Str] = None, load_balancer_class: Option[Str] = None, load_balancer_ip: Option[Str] = None, load_balancer_source_ranges: Option[List[Str]] = None, ports: Option[List[ServicePort]] = None, publish_not_ready_addresses: Option[Bool] = None, selector: Option[Map[Str, Str]] = None, session_affinity: Option[Str] = None, session_affinity_config: Option[SessionAffinityConfig] = None, traffic_distribution: Option[Str] = None, type: Option[Str] = None) -> ServiceSpec {
-    ServiceSpec { allocate_load_balancer_node_ports, cluster_ip, cluster_i_ps, external_i_ps, external_name, external_traffic_policy, health_check_node_port, internal_traffic_policy, ip_families, ip_family_policy, load_balancer_class, load_balancer_ip, load_balancer_source_ranges, ports, publish_not_ready_addresses, selector, session_affinity, session_affinity_config, traffic_distribution, type }
+pub fn service_spec(allocate_load_balancer_node_ports: Option[Bool] = None, cluster_ip: Option[Str] = None, cluster_ips: Option[List[Str]] = None, external_ips: Option[List[Str]] = None, external_name: Option[Str] = None, external_traffic_policy: Option[Str] = None, health_check_node_port: Option[Int] = None, internal_traffic_policy: Option[Str] = None, ip_families: Option[List[Str]] = None, ip_family_policy: Option[Str] = None, load_balancer_class: Option[Str] = None, load_balancer_ip: Option[Str] = None, load_balancer_source_ranges: Option[List[Str]] = None, ports: Option[List[ServicePort]] = None, publish_not_ready_addresses: Option[Bool] = None, selector: Option[Map[Str, Str]] = None, session_affinity: Option[Str] = None, session_affinity_config: Option[SessionAffinityConfig] = None, traffic_distribution: Option[Str] = None, type: Option[Str] = None) -> ServiceSpec {
+    ServiceSpec { allocate_load_balancer_node_ports, cluster_ip, cluster_ips, external_ips, external_name, external_traffic_policy, health_check_node_port, internal_traffic_policy, ip_families, ip_family_policy, load_balancer_class, load_balancer_ip, load_balancer_source_ranges, ports, publish_not_ready_addresses, selector, session_affinity, session_affinity_config, traffic_distribution, type }
 }
 
 // ServiceStatus represents the current status of a service.

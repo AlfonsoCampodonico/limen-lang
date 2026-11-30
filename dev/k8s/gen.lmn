@@ -90,14 +90,16 @@ fn is_digit(c: Str) -> Bool {
 // camelCase to snake_case: a break before a capital that follows a small
 // letter or a digit, and before the last capital of a run that a small
 // letter follows (podIP is pod_ip, hostIPC host_ipc, IPFamilies
-// ip_families).
+// ip_families), unless that letter is the s of a plural (podIPs pod_ips).
 fn snake(s: Str) -> Str {
     let cs = s.chars()
     let mut out = ""
     for (i, c) in cs.with_index() {
         if is_upper(c) && i > 0 {
             let prev = cs[i - 1]
-            let next_small = i + 1 < cs.len() && is_lower(cs[i + 1])
+            // a plural acronym (clusterIPs) keeps its s: cluster_ips
+            let plural = i + 1 < cs.len() && cs[i + 1] == "s" && (i + 2 == cs.len() || is_upper(cs[i + 2]))
+            let next_small = i + 1 < cs.len() && is_lower(cs[i + 1]) && !plural
             if is_lower(prev) || is_digit(prev) || (is_upper(prev) && next_small) {
                 out = out + "_"
             }
@@ -484,6 +486,9 @@ test "snake" for (a, b) in [
     ("x509", "x509"),
     ("HTTPGetAction", "http_get_action"),
     ("v1", "v1"),
+    ("clusterIPs", "cluster_ips"),
+    ("podIPs", "pod_ips"),
+    ("IPsFoo", "ips_foo"),
 ] {
     assert_eq(snake(a), b)
 }
