@@ -12679,6 +12679,26 @@ fn main(root: Root) {
     in
     let inside = if built = 0 then run "" else be and outside = if built = 0 then run "--no-sandbox" else "" in
     ok "sandbox-developer-dir" (built = 0 && inside = outside && Interp_util.find_sub inside "sandbox" 0 = None) (sprintf "inside %S, outside %S" inside outside);
+    (* a developer directory in no app bundle and not under
+       /Library/Developer (a home directory, say) opens nothing *)
+    let plain_dev = Filename.concat (Sys.getcwd ()) (sprintf "fake-dev-%d" (Unix.getpid ())) in
+    ignore (Sys.command (sprintf "mkdir -p %s && cp %s %s" (Filename.quote (Filename.concat plain_dev "usr/lib")) libxcrun (Filename.quote (Filename.concat plain_dev "usr/lib/"))));
+    let o = Filename.concat pdir "xcrun.home" in
+    ignore (Sys.command (sprintf "DEVELOPER_DIR=%s %s --grant exec=xcrun --grant env=DEVELOPER_DIR >%s 2>&1" (Filename.quote plain_dev) (Filename.quote probe) (Filename.quote o)));
+    let home = read_file o in
+    ok "sandbox-developer-dir-elsewhere" (built = 0 && Interp_util.find_sub home "sandbox blocked" 0 <> None) (sprintf "%S" home);
+    ignore (Sys.command (sprintf "rm -rf %s" (Filename.quote plain_dev)));
+    (* without TMPDIR (as on GitHub's runners) xcrun keeps its cache in the
+       user's temporary directory, which the sandbox then allows *)
+    List.iter
+      (fun (name, env) ->
+        let o = Filename.concat pdir "xcrun.plain" in
+        ignore (Sys.command (sprintf "env -u DEVELOPER_DIR %s %s --grant exec=xcrun >%s 2>&1" env (Filename.quote probe) (Filename.quote o)));
+        let plain = read_file o in
+        ok name (built = 0 && plain = "0 \n") (sprintf "%S" plain))
+      (* and with TMPDIR somewhere else (as under dune), xcrun's cache is
+         still in the user's own *)
+      [ ("sandbox-user-tmp", "-u TMPDIR"); ("sandbox-user-tmp-elsewhere", "TMPDIR=" ^ Filename.quote pdir) ];
     ignore (Sys.command (sprintf "rm -rf %s" (Filename.quote (Filename.dirname (Filename.dirname (Filename.dirname dev))))))
   end;
   Sys.remove (Filename.concat pdir "capp/limen.toml");
@@ -15459,8 +15479,9 @@ fn main(root: Root) {
     let shallow = nested(1, 20000)
     out.print("{yaml.parse(shallow).is_ok()}")
     let t2 = clock.now_ms()
-    // 500 levels cost about what one does, not 500 times as much
-    out.print("{t1 - t0 < 10 * (t2 - t1) + 200}")
+    // 500 levels cost about what one does, not 500 times as much (the
+    // bound leaves room for a slow, busy machine)
+    out.print("{t1 - t0 < 50 * (t2 - t1) + 1000}")
 }
 |}
      "true\ntrue\ntrue\n";

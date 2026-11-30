@@ -254,7 +254,10 @@ kubeconfig.
 ## 0.9: installing and sharing
 
 - The outside security review of the sandbox and the capability checks,
-  carried over from 0.8.
+  carried over from 0.8. It should look at what the macOS sandbox trusts from the
+  environment: `TMPDIR`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, and the developer
+  directory `DEVELOPER_DIR` or `xcode-select` names (an app bundle or a
+  directory under `/Library/Developer`).
 - A signed apt repository, so `apt upgrade` updates Limen.
 - Homebrew core, and Intel Macs.
 - One release script: build all three, write `SHA256SUMS`, upload, bump the

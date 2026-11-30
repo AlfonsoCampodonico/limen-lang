@@ -4114,8 +4114,14 @@ W_RT WIo Cap_exec_run(WCap *x, WStr *prog_s, L_Str *args) {
     WIo r = { 1, NULL, buf_take(&b), NULL };
     return r;
   }
+  /* the temporary directory the sandbox lets this process write
+     (w_sb_tmpdir): TMPDIR, else on macOS the user's own, else /tmp */
   const char *tmp = getenv("TMPDIR");
-  char tpl[1024];
+#ifdef __APPLE__
+  char user[1024];
+  if ((!tmp || !tmp[0]) && confstr(_CS_DARWIN_USER_TEMP_DIR, user, sizeof user) > 0) tmp = user;
+#endif
+  char tpl[1100];
   snprintf(tpl, sizeof tpl, "%s/limen-exec-XXXXXX", tmp && tmp[0] ? tmp : "/tmp");
   /* Descriptors are close-on-exec from birth where the system allows, so a
      program spawned at the same moment by another worker cannot inherit our

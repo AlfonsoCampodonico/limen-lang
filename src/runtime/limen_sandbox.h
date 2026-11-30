@@ -120,12 +120,14 @@ static void w_sb_free_progs(char **ps) { if (ps) { for (char **p = ps; *p; p++) 
 static char *w_sb_real(const char *p) { return p && p[0] ? realpath(p, NULL) : NULL; }
 
 /* The developer directory the C compiler comes from: DEVELOPER_DIR, else
-   where xcode-select points (/var/db/xcode_select_link), and when it is in
-   an app bundle the whole bundle. Xcode can be installed under any name
-   (Xcode_16.4.app, Xcode-beta.app), and xcrun and clang read their own
-   libraries from it, so it is read and run from as /Applications/Xcode.app
-   is. NULL when there is none. */
+   where xcode-select points (/var/db/xcode_select_link). Xcode can be
+   installed under any name (Xcode_16.4.app, Xcode-beta.app), and xcrun and
+   clang read their own libraries from it, so it is read and run from as
+   /Applications/Xcode.app is: the app bundle it is in, or itself when it
+   is under /Library/Developer (the Command Line Tools). Anywhere else (a
+   home directory, say) adds nothing. NULL when there is none. */
 #if defined(__APPLE__)
+static int w_sb_within(const char *a, const char *dir);
 static char *w_sb_devdir(void) {
   const char *d = getenv("DEVELOPER_DIR");
   char link[PATH_MAX];
@@ -138,13 +140,21 @@ static char *w_sb_devdir(void) {
   char *r = w_sb_real(d);
   if (!r || strcmp(r, "/") == 0) { free(r); return NULL; }
   char *app = strstr(r, ".app/");
-  if (app) app[4] = 0;
-  return r;
+  if (app) { app[4] = 0; return r; }
+  if (w_sb_within(r, "/Library/Developer")) return r;
+  free(r);
+  return NULL;
 }
 #endif
 
 static char *w_sb_tmpdir(void) {
   const char *t = getenv("TMPDIR");
+#if defined(__APPLE__)
+  /* without TMPDIR, macOS's tools (xcrun, clang) use the user's own
+     temporary directory, not /tmp */
+  char user[PATH_MAX];
+  if ((!t || !t[0]) && confstr(_CS_DARWIN_USER_TEMP_DIR, user, sizeof user) > 0) t = user;
+#endif
   char *r = w_sb_real(t && t[0] ? t : "/tmp");
   if (r) {
     size_t n = strlen(r);
@@ -340,12 +350,22 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
   char *cert_file = w_sb_real(getenv("SSL_CERT_FILE"));
   char *cert_dir = w_sb_real(getenv("SSL_CERT_DIR"));
   char *dev = w_sb_devdir();
+  /* the user's own temporary directory, where macOS's tools (xcrun, clang)
+     keep their files whatever TMPDIR says: written and read as the
+     temporary directory is, with Exec, and never started from */
+  char *utmp = NULL;
+  if (s->exec) {
+    char user[PATH_MAX];
+    if (confstr(_CS_DARWIN_USER_TEMP_DIR, user, sizeof user) > 0) utmp = w_sb_real(user);
+    if (utmp && tmp && strcmp(utmp, tmp) == 0) { free(utmp); utmp = NULL; }
+  }
   WSbBuf b = { NULL, 0, 0 };
   w_sb_put(&b, "(version 1)\n(allow default)\n");
   /* writing: the Fs directory (unless read-only), the temp directory with Exec, and devices */
   w_sb_put(&b, "(deny file-write* (require-not (require-any (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\") (regex #\"^/dev/fd/\")");
   if (!s->fs_ro) w_sb_subpath(&b, s->fs_root);
   w_sb_subpath(&b, tmp);
+  w_sb_subpath(&b, utmp);
   w_sb_put(&b, ")))\n");
   /* reading contents: system locations, the Fs directory, the temp directory with Exec */
   w_sb_put(&b, "(deny file-read-data (require-not (require-any (literal \"/\")");
@@ -355,6 +375,7 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
   w_sb_subpath(&b, dev);
   w_sb_subpath(&b, s->fs_root);
   w_sb_subpath(&b, tmp);
+  w_sb_subpath(&b, utmp);
   w_sb_subpath(&b, cert_dir);
   if (cert_file) { w_sb_put(&b, " (literal "); w_sb_str(&b, cert_file); w_sb_put(&b, ")"); }
   if (s->exec) {
@@ -404,10 +425,11 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
          last matching rule winning, except a granted program by name */
       char *rw[2] = { s->fs_ro ? NULL : (char *)s->fs_root, tmp };
       /* (a deny without a path would refuse everything) */
-      if (rw[0] || rw[1]) {
+      if (rw[0] || rw[1] || utmp) {
         w_sb_put(&b, "(deny process-exec* (require-any");
         w_sb_subpath(&b, rw[0]);
         w_sb_subpath(&b, rw[1]);
+        w_sb_subpath(&b, utmp);
         w_sb_put(&b, "))\n");
         /* the system volume's program directories (SIP keeps them even
            from root) and the compilers of the Command Line Tools; not all of
@@ -424,7 +446,7 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
     }
     w_sb_free_progs(progs);
   }
-  free(tmp); free(cert_file); free(cert_dir); free(dev);
+  free(tmp); free(utmp); free(cert_file); free(cert_dir); free(dev);
   char *e = NULL;
   int rc = sandbox_init(b.p, 0, &e);
   free(b.p);
