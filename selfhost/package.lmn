@@ -529,7 +529,46 @@ fn grant(kind: Str, v: Value, span: ast.Span, dir: Str, before: List[(Str, Str)]
             }
         }
     }
+    if kind == "net" || kind == "listen" {
+        for v in values {
+            if !host_grant_ok(v) {
+                return Err(bad("{kind} grant `{v}`: a port is a decimal number from 0 to 65535"))
+            }
+        }
+    }
     Ok(values.map(|v| (kind, v)))
+}
+
+// A grant's port: 1 to 5 decimal digits, at most 65535.
+fn grant_port_ok(p: Str) -> Bool {
+    p != "" && p.len() <= 5 && p.bytes().all(|c| c >= 48 && c <= 57) && (p.parse_int() ?? 65536) <= 65535
+}
+
+// A net or listen grant: `*`, a host, or host:port with a decimal port; a
+// bracketed IPv6 address with or without one, or an unbracketed one whose
+// last group is not all digits (Caps.parse_entry).
+fn host_grant_ok(g: Str) -> Bool {
+    if g == "*" {
+        return true
+    }
+    if g.starts_with("[") {
+        return match g.index_of("]") {
+            Some(k) if k == g.len() - 1 => true,
+            Some(k) => g.slice(k + 1, k + 2) == ":" && grant_port_ok(g.slice(k + 2, g.len())),
+            None => false,
+        }
+    }
+    match g.last_index_of(":") {
+        None => true,
+        Some(k) => {
+            let tail = g.slice(k + 1, g.len())
+            if grant_port_ok(tail) {
+                return true
+            }
+            let hex = tail != "" && tail.len() <= 4 && tail.bytes().all(|c| (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70))
+            hex && !tail.bytes().all(|c| c >= 48 && c <= 57) && g.slice(0, k).contains(":")
+        },
+    }
 }
 
 // An exec grant: a program alone, or a program (not `*`) and argument

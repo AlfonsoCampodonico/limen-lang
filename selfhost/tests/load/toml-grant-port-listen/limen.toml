@@ -1,0 +1,3 @@
+# A listen grant with a hex port, after a good one (E0321).
+[grants]
+listen = ["127.0.0.1:8080", "127.0.0.1:0x1bb"]

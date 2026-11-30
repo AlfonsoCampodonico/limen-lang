@@ -64,7 +64,9 @@ let parse_grants args =
     (fun (g : Interp.grants) a ->
       match String.index_opt a '=' with
       | Some i when String.sub a 0 i = "net" ->
-        { g with net = g.net @ [ String.sub a (i + 1) (String.length a - i - 1) ] }
+        let v = String.sub a (i + 1) (String.length a - i - 1) in
+        Option.iter (fun m -> die_usage ("net grant " ^ m)) (Caps.entry_error v);
+        { g with net = g.net @ [ v ] }
       | Some i when String.sub a 0 i = "fs" ->
         let v = String.sub a (i + 1) (String.length a - i - 1) in
         let dir, ro =
@@ -74,7 +76,9 @@ let parse_grants args =
         if not (Sys.is_directory real) then die_usage ("fs grant: not a directory " ^ dir);
         { g with fs = Some (real, ro) }
       | Some i when String.sub a 0 i = "listen" ->
-        { g with listen = g.listen @ [ String.sub a (i + 1) (String.length a - i - 1) ] }
+        let v = String.sub a (i + 1) (String.length a - i - 1) in
+        Option.iter (fun m -> die_usage ("listen grant " ^ m)) (Caps.entry_error v);
+        { g with listen = g.listen @ [ v ] }
       | Some i when String.sub a 0 i = "env" ->
         { g with env = g.env @ [ String.sub a (i + 1) (String.length a - i - 1) ] }
       | Some i when String.sub a 0 i = "exec" ->

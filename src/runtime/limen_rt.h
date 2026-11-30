@@ -859,7 +859,7 @@ W_RT WIo io_ok(WStr *v);
 W_RT WIo io_ok_ptr(void *p);
 W_RT WIo io_err(int kind, const char *m);
 W_RT void lower_ascii(char *s);
-W_RT void parse_entry(const char *e, char *host, size_t hn, int *port);
+W_RT bool parse_entry(const char *e, char *host, size_t hn, int *port);
 W_RT bool net_permits(WCap *n, const char *host, int port);
 W_RT WCap *Cap_net_only(WCap *n, WStr *req_s);
 W_RT int parse_url(const char *u, char *host, size_t hn, int *port, int *is_https, const char **path, char *err, size_t en);

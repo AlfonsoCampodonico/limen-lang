@@ -2025,6 +2025,17 @@ fn main(root: Root) {
   out "net-port-narrowing" ~grants:{ Interp.no_grants with net = [ "api.example.com:443" ] }
     (main_wrap "    let n = root.net.only(\"api.example.com\")\n    out.print(\"{n.get(\"http://api.example.com:443/\").is_err()}\")")
     "true\n";
+  (* Net.only with a port that is not a decimal number from 0 to 65535
+     grants nothing, in both backends: natively `-1` was any port *)
+  out "net-only-bad-port" ~grants:{ Interp.no_grants with net = [ "*" ] }
+    (main_wrap {|    for a in ["127.0.0.1:-1", "127.0.0.1:0x1", "127.0.0.1: 1", "127.0.0.1:+1", "127.0.0.1:1_0", "127.0.0.1:65536", "127.0.0.1:", "127.0.0.1:1"] {
+        match root.net.only(a).get("http://127.0.0.1:1/") {
+            Ok(_) => out.print("{a}: answered"),
+            Err(Denied(_)) => out.print("{a}: denied"),
+            Err(Failed(_)) => out.print("{a}: granted"),
+        }
+    }|})
+    "127.0.0.1:-1: denied\n127.0.0.1:0x1: denied\n127.0.0.1: 1: denied\n127.0.0.1:+1: denied\n127.0.0.1:1_0: denied\n127.0.0.1:65536: denied\n127.0.0.1:: denied\n127.0.0.1:1: granted\n";
   out "net-file-scheme" ~grants:{ Interp.no_grants with net = [ "*" ] }
     (main_wrap "    out.print(\"{root.net.get(\"file:///etc/passwd\")}\")")
     "Err(Failed(\"scheme `file` is not allowed, only http and https\"))\n";
@@ -12484,6 +12495,52 @@ fn main(root: Root) {
   ok "grants-toml-twice" (grant_err "[grants]\nnet = \"a\"\nnet = \"b\"\n") "listed twice";
   ok "grants-toml-exec-empty-prefix" (grant_err "[grants]\nexec = \"git status||log\"\n") "an empty argument prefix";
   ok "grants-toml-exec-star-prefix" (grant_err "[grants]\nexec = \"* status\"\n") "prefixes for *";
+  ok "grants-toml-net-port" (grant_err "[grants]\nnet = \"example.com:-1\"\n") "a port of -1";
+  ok "grants-toml-listen-port" (grant_err "[grants]\nlisten = [\"127.0.0.1:8080\", \"127.0.0.1:0x1bb\"]\n") "a hex port";
+  (* a grant's port is a decimal number from 0 to 65535, and anything else
+     is refused before the program runs: by the CLI, and by a built program
+     itself (the C runtime), for net and listen alike *)
+  (try Unix.mkdir (Filename.concat pdir "ports") 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
+  put "ports/main.lmn" "fn main(root: Root) {\n    root.stdout.print(\"ran\")\n}\n";
+  let pmain = Filename.concat pdir "ports/main.lmn" in
+  let pbin = Filename.concat pdir "ports/main" in
+  let built = native_enabled && (let code, _, _ = limen_cli [ "build"; pmain; "-o"; pbin ] in code = 0) in
+  let bin_run args =
+    let o = Filename.concat pdir "bin.out" and e = Filename.concat pdir "bin.err" in
+    let code = Sys.command (Filename.quote_command pbin args ~stdout:o ~stderr:e) in
+    (code, read_file o, read_file e)
+  in
+  let refused = [ "-1"; "0x1bb"; "0b1"; "0o7"; "1_000"; " 443"; "+443"; "65536"; "100000"; ""; "443 " ] in
+  let accepted = [ "127.0.0.1:0"; "127.0.0.1:443"; "127.0.0.1:65535"; "127.0.0.1"; "[::1]:443"; "[::1]"; "fd00::abcd"; "*" ] in
+  List.iter
+    (fun kind ->
+      List.iter
+        (fun port ->
+          let g = sprintf "%s=127.0.0.1:%s" kind port in
+          let says e = Interp_util.find_sub e "a decimal number from 0 to 65535" 0 <> None in
+          List.iter
+            (fun (how, extra) ->
+              let code, o, e = limen_cli ([ "run" ] @ extra @ [ pmain; "--grant"; g ]) in
+              ok (sprintf "grant-port-refused-%s-%s %S" how kind port) (code = 2 && o = "" && says e) (sprintf "code %d, out %S, err %S" code o e))
+            ([ ("interp", []) ] @ if native_enabled then [ ("native", [ "--native" ]) ] else []);
+          if built then begin
+            let code, o, e = bin_run [ "--no-sandbox"; "--grant"; g ] in
+            ok (sprintf "grant-port-refused-binary-%s %S" kind port) (code = 2 && o = "" && says e) (sprintf "code %d, out %S, err %S" code o e)
+          end)
+        refused;
+      List.iter
+        (fun entry ->
+          if not (kind = "listen" && entry = "*") then begin
+            let g = kind ^ "=" ^ entry in
+            let code, o, e = limen_cli [ "run"; pmain; "--grant"; g ] in
+            ok (sprintf "grant-port-accepted-%s" g) (code = 0 && o = "ran\n") (sprintf "code %d, out %S, err %S" code o e);
+            if built then begin
+              let code, o, e = bin_run [ "--no-sandbox"; "--grant"; g ] in
+              ok (sprintf "grant-port-accepted-binary-%s" g) (code = 0 && o = "ran\n") (sprintf "code %d, out %S, err %S" code o e)
+            end
+          end)
+        accepted)
+    [ "net"; "listen" ];
   (* exec narrowed to argument prefixes in limen.toml, and shown by limen caps *)
   put "grants/limen.toml" "[package]\nname = \"g\"\n\n[grants]\nexec = [\"echo hi|-n\", \"sh -c\"]\n";
   put "grants/exec.lmn" "fn main(root: Root) {\n    root.stdout.print(\"{root.exec.run(\"echo\", [\"hi\"]).is_ok()} {root.exec.run(\"echo\", [\"bye\"]).is_ok()}\")\n}\n";

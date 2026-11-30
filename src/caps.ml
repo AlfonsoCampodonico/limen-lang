@@ -71,27 +71,62 @@ let parse_url u : (url, string) result =
    follows the last `:`, so `fd00::1:443` is host `fd00::1`, port 443. A
    host with a `:` in it is an IPv6 address, and is kept in brackets, as the
    requests' hosts are: `fd00::1:443` and `[fd00::1]:443` are the same
-   entry. The C runtime's parse_entry does the same. *)
-type entry = Any | Host of string * int option
+   entry, and `[fd00::1]` and `fd00::abcd` have no port. A port is a decimal
+   number from 0 to 65535, digits alone: an entry with anything else there
+   (`-1`, `0x1bb`, `1_000`, ` 443`, nothing) is [Bad], refused as a grant
+   and granting nothing to `only`. The C runtime's parse_entry does the
+   same. *)
+type entry = Any | Host of string * int option | Bad
 
 let bracket h = if String.contains h ':' && h.[0] <> '[' then "[" ^ h ^ "]" else h
+
+let is_digit c = c >= '0' && c <= '9'
+
+(* A grant's port: 1 to 5 decimal digits, at most 65535. *)
+let grant_port p =
+  if p <> "" && String.length p <= 5 && String.for_all is_digit p && int_of_string p <= 65535 then Some (int_of_string p)
+  else None
 
 let parse_entry s =
   if s = "*" then Any
   else
     let host h = bracket (String.lowercase_ascii h) in
-    match String.rindex_opt s ':' with
-    | Some k -> (
-      match int_of_string_opt (String.sub s (k + 1) (String.length s - k - 1)) with
-      | Some p -> Host (host (String.sub s 0 k), Some p)
-      | None -> Host (host s, None))
-    | None -> Host (host s, None)
+    let n = String.length s in
+    if n > 0 && s.[0] = '[' then
+      match String.index_opt s ']' with
+      | Some k when k = n - 1 -> Host (host s, None)
+      | Some k when s.[k + 1] = ':' -> (
+        match grant_port (String.sub s (k + 2) (n - k - 2)) with
+        | Some p -> Host (host (String.sub s 0 (k + 1)), Some p)
+        | None -> Bad)
+      | _ -> Bad
+    else
+      match String.rindex_opt s ':' with
+      | None -> Host (host s, None)
+      | Some k -> (
+        let h = String.sub s 0 k and tail = String.sub s (k + 1) (n - k - 1) in
+        match grant_port tail with
+        | Some p -> Host (host h, Some p)
+        | None ->
+          (* an IPv6 address's last group, not a port *)
+          let hex c = is_digit c || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') in
+          if String.contains h ':' && tail <> "" && String.length tail <= 4 && String.for_all hex tail
+             && not (String.for_all is_digit tail)
+          then Host (host s, None)
+          else Bad)
+
+(* Why [s] is refused as a net or listen grant, if it is. *)
+let entry_error s =
+  match parse_entry s with
+  | Bad -> Some (Printf.sprintf "`%s`: a port is a decimal number from 0 to 65535" s)
+  | _ -> None
 
 let permits allowed ~host ~port =
   List.exists
     (fun s ->
       match parse_entry s with
       | Any -> true
+      | Bad -> false
       | Host (h, p) -> h = host && (match p with None -> true | Some p -> p = port))
     allowed
 
@@ -99,10 +134,11 @@ let attenuate allowed req =
   let covered =
     match parse_entry req with
     | Any -> List.mem "*" allowed
+    | Bad -> false
     | Host (h, Some p) -> permits allowed ~host:h ~port:p
     | Host (h, None) ->
       List.exists
-        (fun s -> match parse_entry s with Any -> true | Host (h', None) -> h' = h | Host _ -> false)
+        (fun s -> match parse_entry s with Any -> true | Host (h', None) -> h' = h | Host _ | Bad -> false)
         allowed
   in
   if covered then [ req ] else []

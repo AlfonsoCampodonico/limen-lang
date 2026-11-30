@@ -195,7 +195,7 @@ back out of a tuple, `let (x, st) = f(st, ...)`, went from 738 to 62 across
 the checker, the lowering, renaming, numbering, ownership, C generation and
 the loader. The parser and lexer keep threading their state by design.
 
-## Kubernetes without a proxy (in progress)
+## Kubernetes without a proxy (done, 0.8.5)
 
 `examples/site_operator.lmn` is a working operator. It reached the API
 server through `kubectl proxy`, which holds the credentials; now it runs in
@@ -223,7 +223,7 @@ shows that it can reach nothing more.
   token comes from an exec plugin needs `kube.from_config_exec`, which
   takes an `Exec` and a `Clock` and gives a `kube.ExecClient`, its own
   type, so a dependency handed a `Client` needs no `Exec`.
-- Breaking: kube clients are `mut`. `Client`'s request methods take `mut
+- Breaking (0.8.5): kube clients are `mut`. `Client`'s request methods take `mut
   self` (`let mut k = kube.in_cluster(...)?`), so a rotated service-account
   token is kept in the client instead of read again for every request.
   `kube.from_config_exec` gives a `kube.ExecClient` with the same `mut`
@@ -231,13 +231,17 @@ shows that it can reach nothing more.
   or a 401 comes; it holds the `Exec` and `Clock`, so a `Client` does not.
 - A kubeconfig's `tokenFile` is read again when its modified time moves
   on and after a 401, as projected tokens rotate (done).
+
+Done: `site_operator.lmn` runs as a Deployment with one grant for the API
+server and no proxy (`test/integration/kind.sh`), and from the host with a
+kubeconfig.
+
+## Kubernetes, next
+
 - Typed Kubernetes objects (Deployment, Service, ConfigMap and the rest) as
   a package, generated from the API's OpenAPI description, so manifests are
   checked instead of built as JSON by hand.
 - gRPC and protobuf, for the APIs that speak them.
-
-Done when `site_operator.lmn` runs as a Deployment, with one grant for the
-API server, and no proxy.
 
 ## 0.9: installing and sharing
 
@@ -298,13 +302,10 @@ book and SPEC.md describe 1.0 exactly.
 
 ## Smaller, whenever
 
-- Grant ports are parsed differently by the two backends. Natively,
-  `--grant net=host:-1` (and `listen=`) reads `-1` as the any-port marker,
-  so it allows every port on the host, where the interpreter allows none;
-  and the interpreter also takes `0x1bb`, `0b...` and `1_000` as ports,
-  which the native runtime refuses, while the native runtime takes leading
-  spaces. Both should accept only a decimal port from 0 to 65535 and refuse
-  anything else, with a test of each form in both backends.
+- Grant ports are parsed differently by the two backends (done: both
+  accept only a decimal port from 0 to 65535 in a `net` or `listen` grant,
+  refuse anything else before the program runs, from the CLI, a built
+  program and `limen.toml`, and grant nothing for it in `only`).
 - The interpreter starts a thread per blocking C call instead of using a
   pool (done: blocking calls share a pool of up to
   `LIMEN_BLOCKING_THREADS` threads, as they do natively).

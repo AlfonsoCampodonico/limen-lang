@@ -782,6 +782,16 @@ W_RT void w_init(int argc, char **argv) {
     if (strcmp(argv[i], "--no-sandbox") == 0) { g_no_sandbox = true; continue; }
     if (strcmp(argv[i], "--grant") != 0 || i + 1 >= argc) w_usage("unknown argument");
     const char *g = argv[++i];
+    if (strncmp(g, "net=", 4) == 0 || strncmp(g, "listen=", 7) == 0) {
+      /* refused as the CLI refuses it (Caps.entry_error) */
+      const char *v = strchr(g, '=') + 1;
+      char h[512]; int p;
+      if (strcmp(v, "*") != 0 && !parse_entry(v, h, sizeof h, &p)) {
+        char m[700];
+        snprintf(m, sizeof m, "limen: %.*s grant `%s`: a port is a decimal number from 0 to 65535", (int)(v - g - 1), g, v);
+        w_usage(m);
+      }
+    }
     if (strncmp(g, "net=", 4) == 0) {
       g_hosts = (char **)w_realloc(g_hosts, sizeof(char *) * (size_t)(g_nhosts + 1));
       g_hosts[g_nhosts++] = w_strdup(g + 4);
@@ -955,28 +965,69 @@ W_RT WIo io_err(int kind, const char *m) { WIo r = { kind, NULL, Str_from(m, (in
 
 W_RT void lower_ascii(char *s) { for (; *s; s++) if (*s >= 'A' && *s <= 'Z') *s = (char)(*s + 32); }
 
-/* Parse "host", "host:port" or "*". port -1 = any. The port is what follows
-   the last `:`; a host with a `:` in it is an IPv6 address and is kept in
-   brackets, as the requests' hosts are, so `fd00::1:443` and
-   `[fd00::1]:443` are the same entry. Mirrors Caps.parse_entry. */
-W_RT void parse_entry(const char *e, char *host, size_t hn, int *port) {
-  const char *c = strrchr(e, ':');
-  char *end;
-  int hl = (int)strlen(e);
-  *port = -1;
-  if (c && c[1]) {
-    long p = strtol(c + 1, &end, 10);
-    if (*end == 0) { hl = (int)(c - e); *port = (int)p; }
+/* A grant's port: 1 to 5 decimal digits, at most 65535; -1 otherwise. */
+static int grant_port(const char *p, size_t n) {
+  if (n == 0 || n > 5) return -1;
+  int v = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (p[i] < '0' || p[i] > '9') return -1;
+    v = v * 10 + (p[i] - '0');
   }
-  if (hl > 0 && e[0] != '[' && memchr(e, ':', (size_t)hl)) snprintf(host, hn, "[%.*s]", hl, e);
-  else snprintf(host, hn, "%.*s", hl, e);
+  return v <= 65535 ? v : -1;
+}
+
+/* Parse "host", "host:port" or "*" into host and port (-1 = any). The port
+   is what follows the last `:`; a host with a `:` in it is an IPv6 address
+   and is kept in brackets, as the requests' hosts are, so `fd00::1:443` and
+   `[fd00::1]:443` are the same entry, and `[fd00::1]` and `fd00::abcd` have
+   no port. A port is a decimal number from 0 to 65535, digits alone; false
+   for an entry with anything else there (`-1`, `0x1bb`, ` 443`, nothing),
+   which grants nothing. Mirrors Caps.parse_entry. */
+W_RT bool parse_entry(const char *e, char *host, size_t hn, int *port) {
+  size_t n = strlen(e);
+  size_t hl = n;
+  *port = -1;
+  host[0] = 0;
+  if (n > 0 && e[0] == '[') {
+    const char *rb = strchr(e, ']');
+    if (!rb) return false;
+    size_t k = (size_t)(rb - e);
+    if (k + 1 < n) {
+      if (e[k + 1] != ':') return false;
+      int p = grant_port(e + k + 2, n - k - 2);
+      if (p < 0) return false;
+      *port = p;
+      hl = k + 1;
+    }
+  } else {
+    const char *c = strrchr(e, ':');
+    if (c) {
+      const char *t = c + 1;
+      size_t tn = strlen(t);
+      int p = grant_port(t, tn);
+      if (p >= 0) { *port = p; hl = (size_t)(c - e); }
+      else {
+        /* an IPv6 address's last group, not a port */
+        bool hex = tn > 0 && tn <= 4, digits = true;
+        for (size_t i = 0; i < tn; i++) {
+          char ch = t[i];
+          if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))) hex = false;
+          if (ch < '0' || ch > '9') digits = false;
+        }
+        if (!(hex && !digits && memchr(e, ':', (size_t)(c - e)))) return false;
+      }
+    }
+  }
+  if (hl > 0 && e[0] != '[' && memchr(e, ':', hl)) snprintf(host, hn, "[%.*s]", (int)hl, e);
+  else snprintf(host, hn, "%.*s", (int)hl, e);
   lower_ascii(host);
+  return true;
 }
 W_RT bool net_permits(WCap *n, const char *host, int port) {
   for (int i = 0; i < n->nhosts; i++) {
     if (strcmp(n->hosts[i], "*") == 0) return true;
     char h[512]; int p;
-    parse_entry(n->hosts[i], h, sizeof h, &p);
+    if (!parse_entry(n->hosts[i], h, sizeof h, &p)) continue;
     if (strcmp(h, host) == 0 && (p < 0 || p == port)) return true;
   }
   return false;
@@ -988,14 +1039,13 @@ W_RT WCap *Cap_net_only(WCap *n, WStr *req_s) {
     for (int i = 0; i < n->nhosts; i++) if (strcmp(n->hosts[i], "*") == 0) covered = true;
   } else {
     char h[512]; int p;
-    parse_entry(req, h, sizeof h, &p);
-    if (p >= 0) covered = net_permits(n, h, p);
+    if (!parse_entry(req, h, sizeof h, &p)) covered = false;
+    else if (p >= 0) covered = net_permits(n, h, p);
     else
       for (int i = 0; i < n->nhosts; i++) {
         char h2[512]; int p2;
         if (strcmp(n->hosts[i], "*") == 0) { covered = true; break; }
-        parse_entry(n->hosts[i], h2, sizeof h2, &p2);
-        if (p2 < 0 && strcmp(h2, h) == 0) { covered = true; break; }
+        if (parse_entry(n->hosts[i], h2, sizeof h2, &p2) && p2 < 0 && strcmp(h2, h) == 0) { covered = true; break; }
       }
   }
   WCap *c = cap_new(CAP_NET);
