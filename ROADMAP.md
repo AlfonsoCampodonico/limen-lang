@@ -228,8 +228,8 @@ should run in a pod with a grant for the API server and nothing else, and
   `kube.from_config_exec` gives a `kube.ExecClient` with the same `mut`
   methods, which keeps the exec plugin's fresh credential until it expires
   or a 401 comes; it holds the `Exec` and `Clock`, so a `Client` does not.
-- Left: a kubeconfig's `tokenFile` is read once; reading it again after a
-  401 (projected tokens rotate) is not done yet.
+- A kubeconfig's `tokenFile` is read again when its modified time moves
+  on and after a 401, as projected tokens rotate (done).
 - Typed Kubernetes objects (Deployment, Service, ConfigMap and the rest) as
   a package, generated from the API's OpenAPI description, so manifests are
   checked instead of built as JSON by hand.

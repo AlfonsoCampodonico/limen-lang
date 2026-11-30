@@ -42,15 +42,15 @@ use yaml
 
 // A connection to one API server. The fields are the module's own. Its
 // request methods take `mut self` (`let mut k = ...`), so a token they read
-// again (the service account's, rotated) is kept in it for the next
-// request; a task that uses it holds its own copy.
+// again (the service account's or a kubeconfig's tokenFile, rotated) is
+// kept in it for the next request; a task that uses it holds its own copy.
 pub struct Client {
     net: Net,
     base: Str,
     ns: Str,
-    // the service account directory, for the token; None through a proxy
-    // or from a kubeconfig, whose token does not change
-    account: Option[Fs],
+    // the file the token is read from, read again when it changes; None
+    // through a proxy, or for a token that does not change
+    token_file: Option[TokenFile],
     token: Str,
     // the token file's modified time when `token` was read
     token_ms: Int,
@@ -82,6 +82,14 @@ struct Plugin {
     api: Str,
 }
 
+// A file a token is read from: the service account's `token`, or a
+// kubeconfig user's `tokenFile`. `what` names it in errors.
+struct TokenFile {
+    fs: Fs,
+    path: Str,
+    what: Str,
+}
+
 // What one run of the plugin gave.
 struct Credential {
     token: Str,
@@ -101,11 +109,16 @@ fn read_account(fs: Fs, name: Str) -> Result[Str, IoError] {
     fs.read(name).map_error(|e| failed("the service account's {name}", e))
 }
 
+// The file's modified time.
+fn modified(f: TokenFile) -> Result[Int, IoError] {
+    Ok((f.fs.info(f.path).map_error(|e| failed(f.what, e))?).modified_ms)
+}
+
 // The token as it is in the file now, and the file's modified time, taken
 // first so that a write in between is seen next time.
-fn read_token(fs: Fs) -> Result[(Str, Int), IoError] {
-    let ms = (fs.info("token").map_error(|e| failed("the service account's token", e))?).modified_ms
-    Ok(((read_account(fs, "token")?).trim(), ms))
+fn read_token(f: TokenFile) -> Result[(Str, Int), IoError] {
+    let ms = modified(f)?
+    Ok(((f.fs.read(f.path).map_error(|e| failed(f.what, e))?).trim(), ms))
 }
 
 fn setting(env: Env, name: Str) -> Result[Str, IoError] {
@@ -123,12 +136,13 @@ fn setting(env: Env, name: Str) -> Result[Str, IoError] {
 pub fn in_cluster(fs: Fs, env: Env, net: Net) -> Result[Client, IoError] {
     let host = setting(env, "KUBERNETES_SERVICE_HOST")?
     let port = setting(env, "KUBERNETES_SERVICE_PORT")?
-    let (token, token_ms) = read_token(fs)?
+    let file = TokenFile { fs, path: "token", what: "the service account's token" }
+    let (token, token_ms) = read_token(file)?
     let ca = read_account(fs, "ca.crt")?
     let trusting = net.trusting(ca).map_error(|e| failed("the service account's ca.crt", e))?
     let ns = (read_account(fs, "namespace")?).trim()
     let addr = if host.contains(":") { "[{host}]:{port}" } else { "{host}:{port}" }
-    Ok(Client { net: trusting.only(addr), base: "https://{addr}", ns, account: Some(fs), token, token_ms })
+    Ok(Client { net: trusting.only(addr), base: "https://{addr}", ns, token_file: Some(file), token, token_ms })
 }
 
 // The client through `kubectl proxy` (or any API server that needs no
@@ -136,7 +150,7 @@ pub fn in_cluster(fs: Fs, env: Env, net: Net) -> Result[Client, IoError] {
 // "default".
 pub fn proxy(net: Net, base: Str) -> Client {
     let b = if base.ends_with("/") { base.slice(0, base.len() - 1) } else { base }
-    Client { net, base: b, ns: "default", account: None, token: "", token_ms: 0 }
+    Client { net, base: b, ns: "default", token_file: None, token: "", token_ms: 0 }
 }
 
 // A kubeconfig, as much of it as the client reads.
@@ -212,6 +226,9 @@ struct Runner {
 struct Credentials {
     net: Net,
     token: Str,
+    // the tokenFile the token came from, and its modified time then
+    token_file: Option[TokenFile],
+    token_ms: Int,
     plugin: Option[Plugin],
 }
 
@@ -270,7 +287,8 @@ fn data_or_file(fs: Fs, dir: Str, what: Str, key: Str, data: Option[Str], file: 
 // client certificate when it gives one; files the kubeconfig names are read
 // relative to its directory. A user's credentials are a client certificate
 // and key, presented, and a token, sent: `token`, else `tokenFile` (read
-// once); a user may have both, as for kubectl. A user whose token would
+// again when its modified time moves on, and after a 401, as a projected
+// token rotates); a user may have both, as for kubectl. A user whose token would
 // come from an exec plugin is refused: see `from_config_exec`.
 pub fn from_config(fs: Fs, path: Str, context: Str, net: Net) -> Result[Client, IoError] {
     Ok((load_config(fs, path, context, net, None)?).0)
@@ -367,7 +385,7 @@ fn load_config(fs: Fs, file: Str, context: Str, net: Net, runner: Option[Runner]
     let c = credentials(fs, dir, user_name, user, trusting, runner)?
     let base = if prefix.ends_with("/") { prefix.slice(0, prefix.len() - 1) } else { prefix }
     let ns = given(ctx.namespace) ?? "default"
-    Ok((Client { net: c.net.only(hostport), base: "https://{hostport}{base}", ns, account: None, token: c.token, token_ms: 0 }, c.plugin))
+    Ok((Client { net: c.net.only(hostport), base: "https://{hostport}{base}", ns, token_file: c.token_file, token: c.token, token_ms: c.token_ms }, c.plugin))
 }
 
 // The user's credentials: `net` presenting its client certificate, if it
@@ -377,7 +395,7 @@ fn credentials(fs: Fs, dir: Str, name: Str, entry: Option[UserEntry], net: Net, 
     let user = match entry {
         Some(u) => u,
         None => {
-            return Ok(Credentials { net, token: "", plugin: None })
+            return Ok(Credentials { net, token: "", token_file: None, token_ms: 0, plugin: None })
         },
     }
     let me = "user `{name}`"
@@ -398,22 +416,22 @@ fn credentials(fs: Fs, dir: Str, name: Str, entry: Option[UserEntry], net: Net, 
     }
     match given(user.token) {
         Some(t) => {
-            return Ok(Credentials { net: n, token: t, plugin: None })
+            return Ok(Credentials { net: n, token: t, token_file: None, token_ms: 0, plugin: None })
         },
         None => (),
     }
     match given(user.token_file) {
         Some(f) => {
-            let p = beside(dir, f)?
-            let t = (fs.read(p).map_error(|e| failed("{me}'s tokenFile `{f}`", e))?).trim()
-            return Ok(Credentials { net: n, token: t, plugin: None })
+            let file = TokenFile { fs, path: beside(dir, f)?, what: "{me}'s tokenFile `{f}`" }
+            let (t, ms) = read_token(file)?
+            return Ok(Credentials { net: n, token: t, token_file: Some(file), token_ms: ms, plugin: None })
         },
         None => (),
     }
     let x = match user.exec {
         Some(x) => x,
         None => {
-            return Ok(Credentials { net: n, token: "", plugin: None })
+            return Ok(Credentials { net: n, token: "", token_file: None, token_ms: 0, plugin: None })
         },
     }
     let r = match runner {
@@ -431,7 +449,7 @@ fn credentials(fs: Fs, dir: Str, name: Str, entry: Option[UserEntry], net: Net, 
         return Err(Failed("kube: {me}'s exec plugin asks for `{api}`; Limen reads client.authentication.k8s.io/v1 and v1beta1"))
     }
     let p = Plugin { exec: r.exec, clock: r.clock, command: x.command, args: x.args ?? [], api }
-    Ok(Credentials { net: n, token: "", plugin: Some(p) })
+    Ok(Credentials { net: n, token: "", token_file: None, token_ms: 0, plugin: Some(p) })
 }
 
 fn known_api(api: Str) -> Bool {
@@ -520,12 +538,11 @@ pub fn namespace(self: Client) -> Str {
 // since (the kubelet rewrites it as it rotates, about hourly); then it is
 // read again and kept.
 fn current_token(mut self: Client) -> Result[Str, IoError] {
-    match self.account {
+    match self.token_file {
         None => (),
-        Some(fs) => {
-            let ms = (fs.info("token").map_error(|e| failed("the service account's token", e))?).modified_ms
-            if ms > self.token_ms {
-                let (token, read_ms) = read_token(fs)?
+        Some(f) => {
+            if modified(f)? > self.token_ms {
+                let (token, read_ms) = read_token(f)?
                 self.token = token
                 self.token_ms = read_ms
             }
@@ -545,12 +562,12 @@ fn headers(token: Str, content_type: Str) -> List[http.Header] {
     h
 }
 
-// After a 401, read the service account's token again and keep it. False
-// when the token cannot change.
+// After a 401, read the token file again and keep it. False when the token
+// cannot change.
 fn after_401(mut self: Client) -> Result[Bool, IoError] {
-    match self.account {
-        Some(fs) => {
-            let (token, ms) = read_token(fs)?
+    match self.token_file {
+        Some(f) => {
+            let (token, ms) = read_token(f)?
             self.token = token
             self.token_ms = ms
             Ok(true)

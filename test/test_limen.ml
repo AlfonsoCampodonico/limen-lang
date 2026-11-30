@@ -7086,11 +7086,15 @@ fn account(fs: Fs, token: Str) -> Result[Fs, IoError] {
 
 // The kubelet rotating the token: write it again until its modified time has moved on.
 fn rotate(fs: Fs, clock: Clock, token: Str) -> Result[(), IoError] {
-    let before = (fs.info("sa/token")?).modified_ms
-    fs.write("sa/token", token + "\n")?
-    while (fs.info("sa/token")?).modified_ms <= before {
+    rotate_at(fs, clock, "sa/token", token)
+}
+
+fn rotate_at(fs: Fs, clock: Clock, file: Str, token: Str) -> Result[(), IoError] {
+    let before = (fs.info(file)?).modified_ms
+    fs.write(file, token + "\n")?
+    while (fs.info(file)?).modified_ms <= before {
         clock.sleep(5)
-        fs.write("sa/token", token + "\n")?
+        fs.write(file, token + "\n")?
     }
     Ok(())
 }
@@ -7685,6 +7689,55 @@ fn main(root: Root) -> Result[(), IoError] {
        "GET /api auth=Bearer s3cret accept=application/json type=- body=\n200 %s\n\
         Err(Failed(\"kube: user `u`'s tokenFile `none`: fs: `kc/none` does not exist\"))\n"
        apis);
+  (* a projected token rotates: after a 401 the tokenFile is read again and
+     the request sent once more, and a file whose modified time has moved on
+     is read again before the next request, as the service account's is *)
+  out "kube-config-token-file-rotates" ~grants:(kube_cluster "config-token-file-rotates")
+    (kube_config_src {v|
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    if !fs.is_dir("kc") {
+        fs.make_dir("kc")?
+    }
+    fs.write("kc/token", "t1\n")?
+    let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
+    fs.write("kc/config", kubeconfig(server(root), [ca], ["tokenFile: token"], ""))?
+    let l = tls_on(root)?
+    let got = group g {
+        g.go(|| fake(l, 3, [
+            Route { method: "GET", path: "/api", status: 401, body: status_body(401, "Unauthorized", "Unauthorized"), uses: 1 },
+            route("GET", "/api", 200, "\{\"kind\":\"APIVersions\"}"),
+        ], |i| {
+            if i == 0 {
+                let _ = rotate_at(fs, root.clock, "kc/token", "t2")
+            }
+        }))
+        g.go(|| {
+            let r = match kube.from_config(fs, "kc/config", "", root.net) {
+                Ok(client) => {
+                    let mut k = client
+                    let a = show(k.get("/api"))
+                    match rotate_at(fs, root.clock, "kc/token", "t3") {
+                        Ok(_) => [a, show(k.get("/api"))].join("\n"),
+                        Err(e) => "{e}",
+                    }
+                },
+                Err(e) => "{e}",
+            }
+            l.close()
+            r
+        })
+    }
+    root.stdout.print(got.join("\n"))
+    Ok(())
+}
+|v})
+    (sprintf
+       "GET /api auth=Bearer t1 accept=application/json type=- body=\n\
+        GET /api auth=Bearer t2 accept=application/json type=- body=\n\
+        GET /api auth=Bearer t3 accept=application/json type=- body=\n\
+        200 %s\n200 %s\n"
+       apis apis);
   (* two contexts on one cluster with different users: the chosen context's
      user is the one used *)
   out "kube-config-context" ~grants:(kube_cluster "config-context")
