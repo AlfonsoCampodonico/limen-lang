@@ -5241,6 +5241,53 @@ fn main(root: Root) {
 }
 |v}
     "true true true\n{\"value\":1,\"next\":{\"value\":2}}\ntrue true true\nErr(\"expected an object, found an array\")\nErr(\"`title` is missing\")\n";
+  (* to_value of a type that holds itself, deeper than parse takes (512) *)
+  out "json-to-value-deep"
+    {v|use json
+
+struct Chain {
+    value: Int,
+    next: Option[Chain],
+}
+
+fn main(root: Root) {
+    let mut c = Chain { value: 0, next: None }
+    for i in 1..<600 {
+        c = Chain { value: i, next: Some(c) }
+    }
+    let v = json.to_value(c)
+    root.stdout.print("{json.stringify(v) == json.encode(c)}")
+    let back: Result[Chain, Str] = json.from_value(v)
+    root.stdout.print("{back.map(|b| b.value)}")
+}
+|v}
+    "true\nOk(599)\n";
+  (* a program with its own `Some` variant still encodes a struct with an
+     Option field: the conversions use the prelude's *)
+  out "json-encode-own-some"
+    {v|use json
+use yaml
+
+enum Maybe {
+    Some(Int),
+    Nothing,
+}
+
+struct T {
+    a: Int,
+    b: Option[Int],
+}
+
+fn main(root: Root) {
+    let t = T { a: 1, b: None }
+    root.stdout.print(json.encode(t))
+    root.stdout.print(json.stringify(json.to_value(t)))
+    root.stdout.print(yaml.encode(t).trim())
+    let m = Some(2)
+    root.stdout.print("{m == Some(2)}")
+}
+|v}
+    "{\"a\":1}\n{\"a\":1}\na: 1\ntrue\n";
   errs "json-to-value-errors"
     {v|use json
 struct H { out: Stdout, n: Int }
@@ -12302,8 +12349,8 @@ fn main(root: Root) {
     [
       ("example-todo-api-tests", "todo_api.lmn", "14 tests, 0 failed", []);
       ("example-todo-api-tests-native", "todo_api.lmn", "14 tests, 0 failed", [ "--native" ]);
-      ("example-site-operator-tests", "site_operator.lmn", "25 tests, 0 failed", []);
-      ("example-site-operator-tests-native", "site_operator.lmn", "25 tests, 0 failed", [ "--native" ]);
+      ("example-site-operator-tests", "site_operator.lmn", "26 tests, 0 failed", []);
+      ("example-site-operator-tests-native", "site_operator.lmn", "26 tests, 0 failed", [ "--native" ]);
     ];
   (* the foreign grant is announced as full access, and `limen check` lists who calls C *)
   put "capp/limen.toml" "[package]\nname = \"capp\"\n\n[dependencies]\ncdep = { path = \"../cdep\" }\n\n[trust]\nforeign = [\"cdep\"]\n\n[grants]\nforeign = \"c\"\n";

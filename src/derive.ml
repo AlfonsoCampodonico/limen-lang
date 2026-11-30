@@ -349,7 +349,7 @@ and bodies st t : block * block * block option =
        builds each field as an Option, `x.f.map(|o| ...)` for an Option
        field and `Some(...)` for the others *)
     let opt_of ft = match repr ft with TNamed ("Option", [ a ]) -> Some a | _ -> None in
-    let some e = call st "Some" [ e ] in
+    let some e = call st (jf st "some") [ e ] in
     let mapped f body = ex st (EMethod (ex st (EField (x, f, st.sp)), "map", st.sp, [ ex st (EClosure ([ ("o", None, st.sp) ], body (var st "o"))) ])) in
     let enc =
       if List.exists (fun (_, ft) -> opt_of ft <> None) fs then

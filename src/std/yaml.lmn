@@ -812,6 +812,12 @@ fn of_fields(fields: List[Pair]) -> Node {
     Map(fields)
 }
 
+// `Some(x)`, for the compiler's conversions: the prelude's, whatever the
+// program calls `Some`.
+fn some[T](x: T) -> Option[T] {
+    Some(x)
+}
+
 // A struct with an Option field: the fields that are there, a None field
 // left out.
 fn of_some_fields(fields: List[Option[Pair]]) -> Node {

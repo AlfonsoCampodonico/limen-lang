@@ -636,12 +636,12 @@ fn bodies(g: Gen, t: types.Ty) -> Result[((ast.Block, ast.Block, Option[ast.Bloc
             let enc = if has_opt && pl {
                 call(g, jf(g, "of_some_fields"), [ex(g, EList(fs.map(|p| match opt_of(p.1) {
                     Some(a) => mapped(p.0, call(g, jf(g, "field"), [key(p.0), enc_of(g, a, var(g, "o"))])),
-                    None => call(g, "Some", [call(g, jf(g, "field"), [key(p.0), enc_of(g, p.1, field_of(p.0))])]),
+                    None => call(g, jf(g, "some"), [call(g, jf(g, "field"), [key(p.0), enc_of(g, p.1, field_of(p.0))])]),
                 })))])
             } else if has_opt {
                 call(g, jf(g, "put_some_fields"), [ex(g, EList(fs.map(|p| key(p.0)))), ex(g, EList(fs.map(|p| match opt_of(p.1) {
                     Some(a) => mapped(p.0, put_of(g, a, var(g, "o"))),
-                    None => call(g, "Some", [put_of(g, p.1, field_of(p.0))]),
+                    None => call(g, jf(g, "some"), [put_of(g, p.1, field_of(p.0))]),
                 })))])
             } else if pl {
                 call(g, jf(g, "of_fields"), [ex(g, EList(fs.map(|p| call(g, jf(g, "field"), [key(p.0), enc_of(g, p.1, ex(g, EField(x, p.0, g.sp)))]))))])
