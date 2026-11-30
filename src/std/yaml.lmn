@@ -44,6 +44,12 @@ pub fn parse_all(s: Str) -> Result[List[Node], Str] {
 // can be, else double-quoted. A key that is not a short scalar is written
 // with `? `. The text ends with a newline. Written with a list of the open
 // collections, as `json.stringify` does, not by recursion.
+//
+// What `parse` makes reads back as it was. A `Tagged` node it never makes
+// is written as near as YAML can say it: one with a null, bool or number
+// in it as the tag and that scalar's text (`!t 3`), which reads back as the
+// tag and a `Str`, and one with another `Tagged` in it with the outer tag
+// alone.
 pub fn stringify(n: Node) -> Str {
     let mut out: List[Str] = []
     // the open ones, outermost first; slots from `depth` on are spare
@@ -65,7 +71,11 @@ pub fn stringify(n: Node) -> Str {
             let here = x
             match here {
                 Tagged(t, inner) => {
-                    tags = if tags == "" { wr_tag(t) } else { tags + " " + wr_tag(t) }
+                    // a node has one tag: of a tag inside a tag, which
+                    // `parse` never makes, the outer one is written
+                    if tags == "" {
+                        tags = wr_tag(t)
+                    }
                     x = inner
                 },
                 _ => {
@@ -357,7 +367,8 @@ fn wr_quote(s: Str) -> Str {
     let q = json.quote(s)
     let bs = q.bytes()
     let n = bs.len()
-    let mut out = ""
+    // the pieces, joined once at the end
+    let mut out: List[Str] = []
     let mut start = 0
     let mut i = 0
     while i < n {
@@ -378,14 +389,16 @@ fn wr_quote(s: Str) -> Str {
             esc = if bs[i + 2] == 190 { "\\ufffe" } else { "\\uffff" }
         }
         if esc != "" {
-            out = out + q.slice(start, i) + esc
+            out.push(q.slice(start, i))
+            out.push(esc)
             start = i + len
             i = i + len
         } else {
             i = i + 1
         }
     }
-    out + q.slice(start, n)
+    out.push(q.slice(start, n))
+    out.join("")
 }
 
 // A tag as written before its node: `!!name` for the core schema's, `!name`
@@ -414,11 +427,12 @@ fn wr_tag(t: Str) -> Str {
     if short {
         return if from == 1 { t } else { "!!" + t.slice(from, bs.len()) }
     }
-    let mut v = "!<"
+    let mut v = ["!<"]
     for b in bs {
-        v = v + if is_uri_char(b) && b != 37 { bytes([b]).to_str() } else { "%" + hex.encode(bytes([b])).to_upper() }
+        v.push(if is_uri_char(b) && b != 37 { bytes([b]).to_str() } else { "%" + hex.encode(bytes([b])).to_upper() })
     }
-    v + ">"
+    v.push(">")
+    v.join("")
 }
 
 // ---------- reading nodes (methods on Node) ----------
@@ -1037,6 +1051,23 @@ fn from_bool(n: Node, at: Str) -> Result[Bool, Str] {
 
 fn from_value(n: Node, at: Str) -> Result[Node, Str] {
     Ok(n)
+}
+
+// A `json.Value` inside a value `encode` writes or `decode` reads is the
+// YAML of the same shape, through `from_json` and `to_json`.
+fn of_jvalue(x: json.Value) -> Node {
+    from_json(x)
+}
+
+fn put_jvalue(x: json.Value) -> List[Part] {
+    [Leaf(from_json(x))]
+}
+
+fn from_jvalue(n: Node, at: Str) -> Result[json.Value, Str] {
+    match to_json(n) {
+        Ok(v) => Ok(v),
+        Err(e) => Err(if at.is_empty() { e } else { "`{at}`: {e}" }),
+    }
 }
 
 fn from_option[T](n: Node, at: Str, f: fn(Node, Str) -> Result[T, Str]) -> Result[Option[T], Str] {
@@ -3130,12 +3161,14 @@ fn node(mut self: Ps, block: Bool, indentless: Bool) -> Result[(), Str] {
 // ---------- composer: events to nodes ----------
 
 // The node an anchor names, with its costs, so an alias is charged for it
-// without walking it.
+// without walking it, and its key id (`intern`) once one is worked out, -1
+// before.
 struct Named {
     node: Node,
     nodes: Int,
     height: Int,
     aliases: Int,
+    id: Int,
 }
 
 // The documents of `s`; with `one`, an error at the start of a second.
@@ -3149,6 +3182,13 @@ struct Named {
 // finished items wait in one list, `kids`, from the collection's `starts`
 // slot to `top` (a mapping's keys and values one after the other), and
 // become the collection's list when it ends.
+//
+// Two keys of a mapping are the same when they are the same node. A node
+// that is a key, or inside one, gets an id that two nodes share exactly
+// when they are equal: a scalar's from its text, a collection's from its
+// items' ids as it ends (`keyish` says which open collections need one,
+// and `kid_ids` holds their items' ids beside `kids`), so a key is never
+// walked again however deep the keys around it go.
 //
 // An alias is the node its anchor names: Limen values are values, so the
 // alias shares it and nothing is copied, but it is charged as the nodes it
@@ -3179,9 +3219,12 @@ fn compose(s: Str, one: Bool) -> Result[List[Node], Str] {
     let mut opening: Map[Str, Bool] = map()
     // nodes the aliases of the stream have stood for, so far
     let mut expanded = 0
-    // the keys of each mapping, by mapping id and key fingerprint
-    let mut seen: Map[(Int, Str), Bool] = map()
+    // the keys of each mapping, by mapping id and key id
+    let mut seen: Map[(Int, Int), Bool] = map()
     let mut last_id = 0
+    let mut keyish: List[Bool] = []
+    let mut kid_ids: List[Int] = []
+    let mut interned: Map[Str, Int] = map()
     for i in 0..<ev.events.len() {
         let line = ev.lines[i]
         let col = ev.cols[i]
@@ -3196,6 +3239,10 @@ fn compose(s: Str, one: Bool) -> Result[List[Node], Str] {
         let mut ncol = col
         let mut start = Event.StreamStart
         let mut opens = false
+        // the node's key id, when it is a key or inside one; -1 otherwise
+        let mut id = -1
+        // whether the node about to be done or opened is a key or inside one
+        let in_key = depth > 0 && (keyish[depth - 1] || (is_map[depth - 1] && (top - starts[depth - 1]) % 2 == 0))
         let e = ev.events[i]
         match e {
             DocStart(_) => {
@@ -3233,12 +3280,25 @@ fn compose(s: Str, one: Bool) -> Result[List[Node], Str] {
                     }
                     Seq(xs)
                 }
+                node = with_tag(tags[d], inner)
+                if keyish[d] {
+                    let mut canon: List[Str] = [if is_map[d] { "m" } else { "q" }]
+                    for j in st..<top {
+                        canon.push(",{kid_ids[j]}")
+                    }
+                    id = intern(mut interned, canon.join(""))
+                    match node {
+                        Tagged(t, _) => {
+                            id = intern(mut interned, "t{t.len()}:{t}#{id}")
+                        },
+                        _ => {},
+                    }
+                }
                 for j in st..<top {
                     kids[j] = Null
                 }
                 top = st
                 depth = d
-                node = with_tag(tags[d], inner)
                 nodes = costs[d] + 1
                 height = heights[d] + 1
                 aliases = depths[d]
@@ -3251,6 +3311,9 @@ fn compose(s: Str, one: Bool) -> Result[List[Node], Str] {
                 node = scalar_node(t, style, x, line, col)?
                 anchor = a
                 done = true
+                if in_key {
+                    id = intern_tree(node, mut interned)
+                }
             },
             Alias(name) => {
                 match named.get(name) {
@@ -3269,6 +3332,14 @@ fn compose(s: Str, one: Bool) -> Result[List[Node], Str] {
                             return Err(err_at(line, col, "nested deeper than {max_depth()}"))
                         }
                         expanded = expanded + a.nodes
+                        if in_key {
+                            // the anchor's node was not a key when it was
+                            // read: work its id out once, for every alias
+                            id = if a.id >= 0 { a.id } else { intern_tree(a.node, mut interned) }
+                            if a.id < 0 {
+                                named[name] = Named { node: a.node, nodes: a.nodes, height: a.height, aliases: a.aliases, id }
+                            }
+                        }
                         node = a.node
                         nodes = a.nodes
                         height = a.height
@@ -3296,6 +3367,7 @@ fn compose(s: Str, one: Bool) -> Result[List[Node], Str] {
             put(mut costs, depth, 0)
             put(mut heights, depth, 0)
             put(mut depths, depth, 0)
+            put(mut keyish, depth, in_key)
             depth = depth + 1
             if a != "" {
                 named.remove(a)
@@ -3304,7 +3376,7 @@ fn compose(s: Str, one: Bool) -> Result[List[Node], Str] {
         }
         if done {
             if anchor != "" {
-                named[anchor] = Named { node, nodes, height, aliases }
+                named[anchor] = Named { node, nodes, height, aliases, id }
                 opening.remove(anchor)
             }
             if depth == 0 {
@@ -3316,13 +3388,14 @@ fn compose(s: Str, one: Bool) -> Result[List[Node], Str] {
                 depths[d] = depths[d].max(aliases)
                 // in a mapping, an even count before it makes this a key
                 if is_map[d] && (top - starts[d]) % 2 == 0 {
-                    let k = (ids[d], fingerprint(node))
+                    let k = (ids[d], id)
                     if seen.contains(k) {
                         return Err(err_at(nline, ncol, "duplicate key" + key_name(node)))
                     }
                     seen[k] = true
                 }
                 put(mut kids, top, node)
+                put(mut kid_ids, top, id)
                 top = top + 1
             }
         }
@@ -3577,84 +3650,104 @@ fn key_name(k: Node) -> Str {
     }
 }
 
-// A text that two keys share exactly when they are the same node: each
-// node's kind, then its content, strings and tags with their lengths so no
-// two nodes run together. A mapping's pairs are taken in order. It is
-// written with a list of the nodes still to write, not by recursion.
-fn fingerprint(n: Node) -> Str {
-    match n {
-        Str(s) => {
-            return "s" + s
+// The id of `text` in `interned`, a new one the first time.
+fn intern(mut interned: Map[Str, Int], text: Str) -> Int {
+    match interned.get(text) {
+        Some(k) => k,
+        None => {
+            let k = interned.len()
+            interned[text] = k
+            k
         },
-        Int(k) => {
-            return "i{k}"
-        },
-        _ => {},
     }
-    let mut out: List[Str] = []
-    // nodes still to write, last first; an item of `marks` that is not ""
-    // is written in place of its node
+}
+
+// A node's key id, which two nodes share exactly when they are the same
+// node: a scalar's kind and text, a sequence's or mapping's items' ids in
+// order, a tag's name and its content's id, each interned in `interned`.
+// The composer works a collection's id out as it ends, from its items'
+// ids; this works one out for a whole node (a scalar, or an alias's node
+// that was not a key when it was read), with a list of the nodes still to
+// do, not by recursion, and agrees with the composer's.
+fn intern_tree(n: Node, mut interned: Map[Str, Int]) -> Int {
+    // nodes still to do, last first; `back` marks a node whose items are
+    // done, their ids the last of `done`
     let mut todo: List[Node] = [n]
-    let mut marks: List[Str] = [""]
+    let mut back: List[Bool] = [false]
+    let mut done: List[Int] = []
     let mut sp = 1
+    let mut dp = 0
     while sp > 0 {
         sp = sp - 1
-        let m = marks[sp]
         let x = todo[sp]
+        let after = back[sp]
         todo[sp] = Null
-        if m != "" {
-            out.push(m)
-            continue
-        }
         let mut more: List[Node] = []
+        let mut text = ""
+        let mut items = 0
         match x {
-            Null => out.push("n;"),
-            Bool(b) => out.push("b{b};"),
-            Int(k) => out.push("i{k};"),
-            Float(f) => out.push("f" + float_text(f) + ";"),
-            Str(s) => out.push("s{s.len()}:{s}"),
+            Null => { text = "n" },
+            Bool(b) => { text = "b{b}" },
+            Int(k) => { text = "i{k}" },
+            Float(f) => { text = "f" + float_text(f) },
+            Str(v) => { text = "s" + v },
             Tagged(t, inner) => {
-                out.push("t{t.len()}:{t}")
-                more = [inner]
+                if after {
+                    dp = dp - 1
+                    text = "t{t.len()}:{t}#{done[dp]}"
+                } else {
+                    more = [inner]
+                }
             },
-            Seq(items) => {
-                out.push("[")
-                more = items
+            Seq(xs) => {
+                if after {
+                    items = xs.len()
+                    text = "q"
+                } else {
+                    more = xs
+                }
             },
             Map(pairs) => {
-                out.push("\{")
-                for p in pairs {
-                    more.push(p.key)
-                    more.push(p.value)
+                if after {
+                    items = 2 * pairs.len()
+                    text = "m"
+                } else {
+                    for p in pairs {
+                        more.push(p.key)
+                        more.push(p.value)
+                    }
                 }
             },
         }
-        let close = match x {
-            Seq(_) => "]",
-            Map(_) => "\}",
-            _ => "",
+        let leaf = match x {
+            Tagged(_, _) | Seq(_) | Map(_) => false,
+            _ => true,
         }
-        let mut items = [(Null, close)]
-        if close == "" {
-            items = []
+        if leaf || after {
+            if items > 0 {
+                let mut canon = [text]
+                for j in dp - items..<dp {
+                    canon.push(",{done[j]}")
+                }
+                dp = dp - items
+                text = canon.join("")
+            }
+            put(mut done, dp, intern(mut interned, text))
+            dp = dp + 1
+            continue
         }
+        // the node again once its items are done, then its items, the
+        // first done first
+        put(mut todo, sp, x)
+        put(mut back, sp, true)
+        sp = sp + 1
         let mut j = more.len()
         while j > 0 {
             j = j - 1
-            items.push((more[j], ""))
-        }
-        // `items` holds the closer first, then the children last to first,
-        // so the first child is written next
-        for it in items {
-            if sp < todo.len() {
-                todo[sp] = it.0
-                marks[sp] = it.1
-            } else {
-                todo.push(it.0)
-                marks.push(it.1)
-            }
+            put(mut todo, sp, more[j])
+            put(mut back, sp, false)
             sp = sp + 1
         }
     }
-    out.join("")
+    done[0]
 }

@@ -15163,7 +15163,7 @@ fn main(root: Root) {
      {|use yaml
 
 fn main(root: Root) {
-    let cases = ["a: 1\na: 2\n", "&k a: 1\n*k : 2\n", "? [1, 2]\n: x\n? [1, 2]\n: y\n", "1: a\n0x1: b\n", "a: 1\n'a': 2\n", "\{a: 1, a: 2\}", "? &m \{x: 1\}\n: 1\n? *m\n: 2\n", "null: 1\n~: 2\n", "true: 1\nTrue: 2\n", "? !x a\n: 1\n? !x a\n: 2\n", "1: a\n'1': b\n", "a: \{a: 1\}\nb: \{a: 1\}\n", "? [1, 2]\n: x\n? [2, 1]\n: y\n", "? !x a\n: 1\n? !y a\n: 2\n", "1: a\n1.0: b\n", "1.0000000000000002: a\n1.0: b\n", "1.0: a\n1e0: b\n"]
+    let cases = ["a: 1\na: 2\n", "&k a: 1\n*k : 2\n", "? [1, 2]\n: x\n? [1, 2]\n: y\n", "1: a\n0x1: b\n", "a: 1\n'a': 2\n", "\{a: 1, a: 2\}", "? &m \{x: 1\}\n: 1\n? *m\n: 2\n", "null: 1\n~: 2\n", "true: 1\nTrue: 2\n", "? !x a\n: 1\n? !x a\n: 2\n", "1: a\n'1': b\n", "a: \{a: 1\}\nb: \{a: 1\}\n", "? [1, 2]\n: x\n? [2, 1]\n: y\n", "? !x a\n: 1\n? !y a\n: 2\n", "1: a\n1.0: b\n", "1.0000000000000002: a\n1.0: b\n", "1.0: a\n1e0: b\n", "? [[1, [2]], \{a: [3]\}]\n: x\n? [[1, [2]], \{a: [3]\}]\n: y\n", "? !t [1]\n: x\n? [1]\n: y\n", "? !t [1]\n: x\n? !t [1]\n: y\n", "? &s [1, \{b: 2\}]\n: x\n? [1, \{b: 2\}]\n: y\n", "a: &s [1, \{b: 2\}]\n? *s\n: y\n? [1, \{b: 2\}]\n: z\n", "a: &s [1, \{b: 2\}]\n? [1, \{b: 2\}]\n: y\n? *s\n: z\n", "? []\n: x\n? \{\}\n: y\n", "? [a]\n: x\n? ['a']\n: y\n", "? [a, b]\n: x\n? [ab]\n: y\n", "? \{\{a: 1\}: 2\}\n: x\n? \{\{a: 1\}: 2\}\n: y\n", "? \{\{a: 1\}: 2\}\n: x\n? \{\{a: 1\}: 3\}\n: y\n", "k: \{[1]: a, [1]: b\}\n"]
     for s in cases {
         let shown = s.replace("\n", "\\n")
         match yaml.parse(s) {
@@ -15190,7 +15190,56 @@ a: {a: 1}\nb: {a: 1}\n => 2 pairs
 1: a\n1.0: b\n => 2 pairs
 1.0000000000000002: a\n1.0: b\n => 2 pairs
 1.0: a\n1e0: b\n error: line 2, column 1: duplicate key `1.0`
+? [[1, [2]], {a: [3]}]\n: x\n? [[1, [2]], {a: [3]}]\n: y\n error: line 3, column 3: duplicate key
+? !t [1]\n: x\n? [1]\n: y\n => 2 pairs
+? !t [1]\n: x\n? !t [1]\n: y\n error: line 3, column 3: duplicate key
+? &s [1, {b: 2}]\n: x\n? [1, {b: 2}]\n: y\n error: line 3, column 3: duplicate key
+a: &s [1, {b: 2}]\n? *s\n: y\n? [1, {b: 2}]\n: z\n error: line 4, column 3: duplicate key
+a: &s [1, {b: 2}]\n? [1, {b: 2}]\n: y\n? *s\n: z\n error: line 4, column 3: duplicate key
+? []\n: x\n? {}\n: y\n => 2 pairs
+? [a]\n: x\n? ['a']\n: y\n error: line 3, column 3: duplicate key
+? [a, b]\n: x\n? [ab]\n: y\n => 2 pairs
+? {{a: 1}: 2}\n: x\n? {{a: 1}: 2}\n: y\n error: line 3, column 3: duplicate key
+? {{a: 1}: 2}\n: x\n? {{a: 1}: 3}\n: y\n => 2 pairs
+k: {[1]: a, [1]: b}\n error: line 1, column 13: duplicate key
 |};
+   (* collection keys inside each other: each key's identity is worked out
+      once, as it closes, so this takes as long as reading it, not the
+      levels times the innermost key's size *)
+   out "yaml-nested-collection-keys"
+     {|use yaml
+
+fn nested(depth: Int, width: Int) -> Str {
+    let mut parts: List[Str] = []
+    for _ in 0..<depth {
+        parts.push("\{")
+    }
+    let mut items: List[Str] = []
+    for i in 0..<width {
+        items.push("{i}")
+    }
+    parts.push("[" + items.join(",") + "]")
+    for _ in 0..<depth {
+        parts.push(": a\}")
+    }
+    parts.join("")
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let clock = root.clock
+    let deep = nested(500, 20000)
+    let t0 = clock.now_ms()
+    out.print("{yaml.parse(deep).is_ok()}")
+    let t1 = clock.now_ms()
+    let shallow = nested(1, 20000)
+    out.print("{yaml.parse(shallow).is_ok()}")
+    let t2 = clock.now_ms()
+    // 500 levels cost about what one does, not 500 times as much
+    out.print("{t1 - t0 < 10 * (t2 - t1) + 200}")
+}
+|}
+     "true\ntrue\ntrue\n";
    out "yaml-accessors"
      {|use json
 use yaml
@@ -15497,6 +15546,64 @@ Err("`spec.resourceVersion`: expected a string, found a sequence")
    (* yaml.encode and yaml.decode: the compiler writes the conversions over
      yaml.Node per type, as for json. The encoded text is checked by
      reading it back, so these lines hold whatever layout stringify picks. *)
+   (* a json.Value inside a type yaml converts is the YAML of the same
+      shape; a yaml.Node inside a type json converts is E0212 *)
+   out "yaml-json-value" {|// A json.Value inside a type yaml converts is the YAML of the same shape,
+// in a flat type and in one that holds itself.
+use json
+use yaml
+struct Item { name: Str, extra: json.Value, more: Option[List[json.Value]] }
+enum T { Leaf(json.Value), Kids(List[T]) }
+fn main(root: Root) {
+    let out = root.stdout
+    let v = json.parse("\{\"a\": [1, 2.5, \"x\", null, true], \"b\": \{\}\}") ?? json.Null
+    let it = Item { name: "n", extra: v, more: Some([json.Int(7)]) }
+    out.write(yaml.encode(it))
+    out.write(yaml.encode(T.Kids([T.Leaf(v), T.Kids([])])))
+    let back: Result[Item, Str] = yaml.decode(yaml.encode(it))
+    out.print("{back.is_ok()}")
+    let t: Result[T, Str] = yaml.decode("Kids:\n- Leaf: \{k: [1]\}\n")
+    out.print("{t.is_ok()}")
+    let bad: Result[Item, Str] = yaml.decode("name: n\nextra: !t x\n")
+    out.print("{bad}")
+}
+|}
+     "name: \"n\"\nextra:\n  a:\n    - 1\n    - 2.5\n    - x\n    - null\n    - true\n  b: {}\nmore:\n  - 7\nKids:\n  - Leaf:\n      a:\n        - 1\n        - 2.5\n        - x\n        - null\n        - true\n      b: {}\n  - Kids: []\ntrue\ntrue\nErr(\"`extra`: a tagged node has no JSON form\")\n";
+   says "json-yaml-node" "use json\nuse yaml\n\nstruct Doc {\n    name: Str,\n    body: yaml.Node,\n}\n\nfn main(root: Root) {\n    root.stdout.print(json.encode(Doc { name: \"n\", body: yaml.Null }))\n}\n" "E0212" "it holds `yaml.Node`, which has no JSON form";
+   (* stringify: a tag inside a tag, and a tag on a number, which parse
+      never makes, still give text that reads; quoting is linear *)
+   out "yaml-stringify-odd-tags"
+     {|use yaml
+
+fn main(root: Root) {
+    let out = root.stdout
+    for n in [yaml.Tagged("!t", yaml.Int(3)), yaml.Tagged("!t", yaml.Tagged("!u", yaml.Str("x"))), yaml.Tagged("!t", yaml.Null), yaml.Seq([yaml.Tagged("!a", yaml.Tagged("!b", yaml.Seq([yaml.Bool(true)])))])] {
+        let text = yaml.stringify(n)
+        out.write(text)
+        match yaml.parse(text) {
+            Ok(back) => out.write("reads back as " + yaml.stringify(back)),
+            Err(e) => out.print("  {e}"),
+        }
+    }
+    let clock = root.clock
+    let mut small: List[Str] = []
+    for _ in 0..<5000 {
+        small.push("\u{7f}")
+    }
+    let mut big: List[Str] = []
+    for _ in 0..<160000 {
+        big.push("\u{7f}")
+    }
+    let t0 = clock.now_ms()
+    let a = yaml.stringify(yaml.Str(small.join("")))
+    let t1 = clock.now_ms()
+    let b = yaml.stringify(yaml.Str(big.join("")))
+    let t2 = clock.now_ms()
+    out.print("{a.len()} {b.len()} {t2 - t1 < 60 * (t1 - t0) + 500}")
+    out.print("{yaml.parse(b) == Ok(yaml.Str(big.join("")))}")
+}
+|}
+     "!t 3\nreads back as !t \"3\"\n!t x\nreads back as !t x\n!t null\nreads back as !t \"null\"\n- !a\n  - true\nreads back as - !a\n  - true\n30003 960003 true\ntrue\n";
    out "yaml-encode-struct"
      {|use json
 use yaml

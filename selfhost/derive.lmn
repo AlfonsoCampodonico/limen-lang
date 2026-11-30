@@ -18,7 +18,10 @@
 // `yaml.encode(x)` and `yaml.decode(s)` are written by the same walk, into
 // the yaml module, over `yaml.Node` in place of `json.Value`: yaml.lmn has
 // helpers of the same names and shapes as json.lmn's, so only the module
-// and its value type differ.
+// and its value type differ. A `json.Value` in a type yaml converts is the
+// YAML of the same shape (yaml's `from_json` and `to_json`); a `yaml.Node`
+// in a type json converts is E0212, since the json module cannot call
+// yaml's.
 //
 // The sql module's work the same way, for structs whose fields are Int,
 // Float, Str, Bool, Bytes or an Option of one: `sql.row$N(row: Row) ->
@@ -39,6 +42,10 @@ struct Gen {
     q: Str,
     // its value type, converted as it is: "Value" for json, "Node" for yaml
     vt: Str,
+    // the other one's, as named here, "" when it is not loaded: yaml
+    // converts a json.Value as the YAML of the same shape, and json, which
+    // cannot call yaml, refuses a yaml.Node
+    other: Str,
     // the use being expanded, for every node written
     sp: ast.Span,
     structs: Map[Str, ast.StructDecl],
@@ -193,7 +200,7 @@ fn fn_gen(g: Gen, name: Str, generics: List[Str], params: List[ast.Param], ret: 
 // its conversion is written).
 fn kids(g: Gen, t: types.Ty) -> List[types.Ty] {
     match t {
-        TNamed(n, []) if n == jf(g, g.vt) => [],
+        TNamed(n, []) if n == jf(g, g.vt) || (g.other != "" && n == g.other) => [],
         TNamed("Option", [a]) => [a],
         TList(a) => [a],
         TMap(_, a) => [a],
@@ -360,6 +367,12 @@ fn coders(g: Gen, t: types.Ty) -> Result[((Str, Str), Gen), Fail] {
     match t {
         TInt | TFloat | TStr | TBool => { return Ok((names_of(g, t), g)) },
         TNamed(n, []) if n == jf(g, g.vt) => { return Ok((names_of(g, t), g)) },
+        TNamed(n, []) if g.other != "" && n == g.other => {
+            if g.vt == "Node" {
+                return Ok((names_of(g, t), g))
+            }
+            return Err(Fail { what: "`{show(g, t)}`", g })
+        },
         _ => {},
     }
     let key = show(g, t)
@@ -418,6 +431,7 @@ fn names_of(g: Gen, t: types.Ty) -> (Str, Str) {
         TStr => (jf(g, "of_str"), jf(g, "from_str")),
         TBool => (jf(g, "of_bool"), jf(g, "from_bool")),
         TNamed(n, []) if n == jf(g, g.vt) => (jf(g, "of_value"), jf(g, "from_value")),
+        TNamed(n, []) if g.other != "" && n == g.other => (jf(g, "of_jvalue"), jf(g, "from_jvalue")),
         _ => {
             let k = g.names.get(show(g, t)) ?? 0
             let kind = if plain(g, t) { "to" } else { "put" }
@@ -471,6 +485,7 @@ fn put_of(g: Gen, a: types.Ty, e: ast.Expr) -> ast.Expr {
         TStr => "put_str",
         TBool => "put_bool",
         TNamed(n, []) if n == jf(g, g.vt) => "put_value",
+        TNamed(n, []) if g.other != "" && n == g.other => "put_jvalue",
         _ => "",
     }
     if simple != "" {
@@ -891,12 +906,16 @@ pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], items: List
         }
     }
     let span0 = ast.Span { file: 0, lo: 0, hi: 0 }
-    let mut g = Gen { q: json ?? "", vt: "Value", sp: span0, structs, enums, names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst }
+    let qualified = |m: Option[Str], t: Str| match m {
+        Some(q) => "{q}.{t}",
+        None => "",
+    }
+    let mut g = Gen { q: json ?? "", vt: "Value", other: qualified(yaml, "Node"), sp: span0, structs, enums, names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst }
     // yaml's conversions are json's, over yaml.Node, in the yaml module
-    let mut y = { g with q: yaml ?? "", vt: "Node" }
+    let mut y = { g with q: yaml ?? "", vt: "Node", other: qualified(json, "Value") }
     // the modules that read rows into structs, each writing its own
     // conversions, and their problems
-    let mut rgs = rows.map(|q| Gen { q, vt: "Value", sp: span0, structs, enums, names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst })
+    let mut rgs = rows.map(|q| Gen { q, vt: "Value", other: "", sp: span0, structs, enums, names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst })
     let mut rdiags: List[List[diag.Diag]] = rows.map(|_| [])
     let mut wrappers: Map[Str, Str] = map()
     let mut diags: List[diag.Diag] = []

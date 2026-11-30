@@ -25,7 +25,10 @@
    `yaml.encode(x)` and `yaml.decode(s)` are written by the same walk, into
    the yaml module, over `yaml.Node` in place of `json.Value`: yaml.lmn has
    helpers of the same names and shapes as json.lmn's, so only the module
-   and its value type differ.
+   and its value type differ. A `json.Value` in a type yaml converts is the
+   YAML of the same shape (yaml's `from_json` and `to_json`); a `yaml.Node`
+   in a type json converts is E0212, since the json module cannot call
+   yaml's.
 
    The sql and postgres modules' work the same way, for structs whose fields are Int,
    Float, Str, Bool, Bytes or an Option of one: `sql.row$N(row: Row) ->
@@ -42,6 +45,10 @@ let sprintf = Printf.sprintf
 type st = {
   q : string; (* the module's name in this program: "json" or "std/json", "yaml", "sql", ... *)
   vt : string; (* its value type, converted as it is: "Value" for json, "Node" for yaml *)
+  other : string;
+      (* the other one's, as named here, "" when it is not loaded: yaml
+         converts a json.Value as the YAML of the same shape, and json, which
+         cannot call yaml, refuses a yaml.Node *)
   mutable sp : span; (* the use being expanded, for every node written *)
   structs : (string, struct_decl) Hashtbl.t;
   enums : (string, enum_decl) Hashtbl.t;
@@ -107,7 +114,7 @@ let value_ty st = TNamed (jf st st.vt, [])
 let kids st t =
   try
     match repr t with
-    | TNamed (n, []) when n = jf st st.vt -> []
+    | TNamed (n, []) when n = jf st st.vt || (st.other <> "" && n = st.other) -> []
     | TNamed ("Option", [ a ]) | TList a | TMap (_, a) -> [ a ]
     | TNamed (n, args) when is_tuple_name n -> args
     | TNamed (n, args) when Hashtbl.mem st.structs n ->
@@ -198,6 +205,8 @@ let rec coders st t : string * string =
   | TStr -> (jf st "of_str", jf st "from_str")
   | TBool -> (jf st "of_bool", jf st "from_bool")
   | TNamed (n, []) when n = jf st st.vt -> (jf st "of_value", jf st "from_value")
+  | TNamed (n, []) when st.other <> "" && n = st.other ->
+    if st.vt = "Node" then (jf st "of_jvalue", jf st "from_jvalue") else raise (Unsupported (sprintf "`%s`" (show t)))
   | t -> (
     let key = show t in
     let enc_name k = jf st (sprintf (if plain st t then "to$%d" else "put$%d") k) in
@@ -250,7 +259,7 @@ and bodies st t : block * block * block option =
      itself *)
   let put_of a e =
     let p, _ = coders st a in
-    let simple = match repr a with TInt -> Some "put_int" | TFloat -> Some "put_float" | TStr -> Some "put_str" | TBool -> Some "put_bool" | TNamed (n, []) when n = jf st st.vt -> Some "put_value" | _ -> None in
+    let simple = match repr a with TInt -> Some "put_int" | TFloat -> Some "put_float" | TStr -> Some "put_str" | TBool -> Some "put_bool" | TNamed (n, []) when n = jf st st.vt -> Some "put_value" | TNamed (n, []) when st.other <> "" && n = st.other -> Some "put_jvalue" | _ -> None in
     match simple with
     | Some h -> call st (jf st h) [ e ]
     | None ->
@@ -567,10 +576,11 @@ let expand ?json ?yaml ?(rows = []) (items : item list) : (item list * Diag.t li
     let structs = Hashtbl.create 16 and enums = Hashtbl.create 16 in
     (* the prelude's types too: Result is an enum like any other *)
     List.iter (function IStruct s -> Hashtbl.replace structs s.st_name s | IEnum e -> Hashtbl.replace enums e.en_name e | _ -> ()) (Prelude.items () @ items);
-    let mk vt q = { q; vt; sp = Span.dummy; structs; enums; names = Hashtbl.create 16; cyc = Hashtbl.create 16; pln = Hashtbl.create 16; count = 0; out = []; diags = [] } in
-    let js = mk "Value" (Option.value ~default:"" json) in
+    let mk ?(other = "") vt q = { q; vt; other; sp = Span.dummy; structs; enums; names = Hashtbl.create 16; cyc = Hashtbl.create 16; pln = Hashtbl.create 16; count = 0; out = []; diags = [] } in
+    let qualified m t = match m with Some q -> q ^ "." ^ t | None -> "" in
+    let js = mk ~other:(qualified yaml "Node") "Value" (Option.value ~default:"" json) in
     (* yaml's conversions are json's, over yaml.Node, in the yaml module *)
-    let ys = mk "Node" (Option.value ~default:"" yaml) in
+    let ys = mk ~other:(qualified json "Value") "Node" (Option.value ~default:"" yaml) in
     (* the modules that read rows into structs, each writing its own conversions *)
     let rgs = List.map (mk "Value") rows in
     let wrappers = Hashtbl.create 16 in

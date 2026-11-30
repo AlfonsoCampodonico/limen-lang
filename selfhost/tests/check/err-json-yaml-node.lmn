@@ -1,0 +1,13 @@
+use json
+use yaml
+
+struct Doc {
+    name: Str,
+    body: yaml.Node,
+}
+
+fn main(root: Root) {
+    root.stdout.print(json.encode(Doc { name: "n", body: yaml.Null }))
+    root.stdout.print(json.encode(yaml.Null))
+    let d: Result[Doc, Str] = json.decode("\{\}")
+}
