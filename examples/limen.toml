@@ -1,0 +1,7 @@
+# The examples, and the k8s package examples/site_operator.lmn builds its
+# objects with. A path dependency until the package index takes packages.
+[package]
+name = "examples"
+
+[dependencies]
+k8s = { path = "../packages/k8s" }

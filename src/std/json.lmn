@@ -348,8 +348,13 @@ struct Text {
 // arrays and objects inside each other; and a number longer than 400
 // characters.
 pub fn parse(s: Str) -> Result[Value, Str] {
+    parse_within(s, 512)
+}
+
+// `parse` with at most `limit` arrays and objects inside each other.
+fn parse_within(s: Str, limit: Int) -> Result[Value, Str] {
     let t = Text { s, bs: s.bytes() }
-    let p = value(t, skip(t, 0))?
+    let p = value(t, skip(t, 0), limit)?
     let end = skip(t, p.pos)
     if end < t.bs.len() {
         return Err(fail("end of input", end))
@@ -389,9 +394,9 @@ struct Open {
 }
 
 // The value starting at byte `i`. Arrays and objects are tracked in a list
-// rather than by recursion, so deep nesting costs no stack; more than 512
-// of them inside each other is an error.
-fn value(t: Text, i: Int) -> Result[Parsed, Str] {
+// rather than by recursion, so deep nesting costs no stack; more than
+// `limit` of them inside each other is an error.
+fn value(t: Text, i: Int, limit: Int) -> Result[Parsed, Str] {
     // the open ones, outermost first; slots from `depth` on are spare
     let mut open: List[Open] = []
     let mut depth = 0
@@ -428,8 +433,8 @@ fn value(t: Text, i: Int) -> Result[Parsed, Str] {
         }
         let b = t.bs[j]
         let mut done = if b == 91 || b == 123 {
-            if depth == 512 {
-                return Err("nested deeper than 512 at byte {j}")
+            if depth == limit {
+                return Err("nested deeper than {limit} at byte {j}")
             }
             let k = skip(t, j + 1)
             if b == 91 && k < t.bs.len() && t.bs[k] == 93 {
@@ -693,6 +698,16 @@ pub fn decode[T](s: Str) -> Result[T, Str] {
     panic("json.decode: the compiler writes this for each type")
 }
 
+// `encode` and `decode` without the text: the value as a `Value`, and a
+// `Value` read back into a type, by the same rules.
+pub fn to_value[T](x: T) -> Value {
+    panic("json.to_value: the compiler writes this for each type")
+}
+
+pub fn from_value[T](v: Value) -> Result[T, Str] {
+    panic("json.from_value: the compiler writes this for each type")
+}
+
 // What the compiler's conversions are made of. An encoder of a type that
 // holds a type that holds itself gives the text of a value in pieces; a
 // piece of a type that holds itself is left for later, so `write` puts the text together with a list rather than by
@@ -744,6 +759,19 @@ fn of_list(items: List[Value]) -> Value {
 
 fn of_fields(fields: List[Field]) -> Value {
     Obj(fields)
+}
+
+// A struct with an Option field: the fields that are there, a None field
+// left out.
+fn of_some_fields(fields: List[Option[Field]]) -> Value {
+    let mut out: List[Field] = []
+    for f in fields {
+        match f {
+            Some(x) => out.push(x),
+            None => (),
+        }
+    }
+    Obj(out)
 }
 
 enum Part {
@@ -860,6 +888,22 @@ fn put_fields(keys: List[Str], values: List[List[Part]]) -> List[Part] {
     }
     out.push(Text(if keys.is_empty() { "\{\}" } else { "\}" }))
     out
+}
+
+// put_fields for a struct with an Option field, a None one left out.
+fn put_some_fields(keys: List[Str], values: List[Option[List[Part]]]) -> List[Part] {
+    let mut ks: List[Str] = []
+    let mut vs: List[List[Part]] = []
+    for (i, k) in keys.with_index() {
+        match values[i] {
+            Some(v) => {
+                ks.push(k)
+                vs.push(v)
+            },
+            None => (),
+        }
+    }
+    put_fields(ks, vs)
 }
 
 fn put_variant(name: Str, payload: List[Part]) -> List[Part] {
@@ -985,6 +1029,22 @@ fn member_k[T, R](v: Value, at: Str, key: Str, f: fn(Value, Str, fn(Result[T, St
     }
 }
 
+// `to_value` of a type that holds itself, whose encoder gives text in
+// pieces: the text read back, at any depth (the 512 of `parse` is for
+// text from outside). `write` gives valid JSON, so it always parses.
+fn value_of_parts(parts: List[Part]) -> Value {
+    match parse_within(write(parts), 9223372036854775807) {
+        Ok(v) => v,
+        Err(e) => panic("json.to_value: {e}"),
+    }
+}
+
+// `Some(x)`, for the compiler's conversions: the prelude's, whatever the
+// program calls `Some`.
+fn some[T](x: T) -> Option[T] {
+    Some(x)
+}
+
 fn from_text[T](s: Str, f: fn(Value, Str) -> Result[T, Str]) -> Result[T, Str] {
     let v = parse(s)?
     f(v, "")
@@ -1043,7 +1103,7 @@ fn from_bool(v: Value, at: Str) -> Result[Bool, Str] {
     }
 }
 
-fn from_value(v: Value, at: Str) -> Result[Value, Str] {
+fn from_itself(v: Value, at: Str) -> Result[Value, Str] {
     Ok(v)
 }
 

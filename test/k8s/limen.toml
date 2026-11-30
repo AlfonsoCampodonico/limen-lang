@@ -1,0 +1,5 @@
+[package]
+name = "k8s-use"
+
+[dependencies]
+k8s = { path = "../../packages/k8s" }

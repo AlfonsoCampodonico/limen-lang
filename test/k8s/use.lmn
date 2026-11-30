@@ -1,0 +1,71 @@
+// The k8s package (packages/k8s) through a path dependency: objects built
+// with the constructors, encoded without their None fields, their paths,
+// and a Deployment as an API server returns it read back.
+use json
+use k8s
+
+fn meta(name: Str) -> k8s.ObjectMeta {
+    k8s.object_meta(name: Some(name))
+}
+
+test "a ConfigMap is encoded with only the fields set" {
+    let mut data = map()
+    data["a"] = "b"
+    let c = k8s.config_map(metadata: Some(meta("x")), data: Some(data))
+    assert_eq(json.encode(c), "\{\"apiVersion\":\"v1\",\"data\":\{\"a\":\"b\"\},\"kind\":\"ConfigMap\",\"metadata\":\{\"name\":\"x\"\}\}")
+    assert_eq(json.stringify(json.to_value(c)), json.encode(c))
+}
+
+test "paths" {
+    let d = k8s.deployment(metadata: Some({ meta("web") with namespace: Some("prod") }))
+    assert_eq(d.path(), "/apis/apps/v1/namespaces/prod/deployments/web")
+    assert_eq(k8s.deployment(metadata: Some(meta("web"))).path(), "/apis/apps/v1/namespaces/default/deployments/web")
+    assert_eq(k8s.namespace(metadata: Some(meta("prod"))).path(), "/api/v1/namespaces/prod")
+    assert_eq(k8s.service().path(), "/api/v1/namespaces/default/services/")
+}
+
+test "an int-or-string field" {
+    let p = k8s.service_port(80, target_port: Some(k8s.port(8080)))
+    assert_eq(json.encode(p), "\{\"port\":80,\"targetPort\":8080\}")
+    let named = k8s.service_port(80, target_port: Some(k8s.port_name("http")))
+    assert_eq(json.encode(named), "\{\"port\":80,\"targetPort\":\"http\"\}")
+}
+
+// as kind's API server returned one, trimmed
+fn served() -> Str {
+    """
+    \{"kind":"Deployment","apiVersion":"apps/v1","metadata":\{"name":"web","namespace":"default","uid":"1f0c","resourceVersion":"812","generation":2,"creationTimestamp":"2026-11-30T10:00:00Z",
+    "managedFields":[\{"manager":"limen","operation":"Apply","apiVersion":"apps/v1","time":"2026-11-30T10:00:00Z","fieldsType":"FieldsV1","fieldsV1":\{"f:spec":\{"f:replicas":\{\}\}\}\}]\},
+    "spec":\{"replicas":2,"selector":\{"matchLabels":\{"app":"web"\}\},"template":\{"metadata":\{"labels":\{"app":"web"\}\},
+    "spec":\{"containers":[\{"name":"nginx","image":"nginx:1.27-alpine","ports":[\{"containerPort":80,"protocol":"TCP"\}],"resources":\{"limits":\{"cpu":"500m","memory":"1Gi"\}\},"terminationMessagePath":"/dev/termination-log","imagePullPolicy":"IfNotPresent"\}],
+    "restartPolicy":"Always","terminationGracePeriodSeconds":30,"dnsPolicy":"ClusterFirst","securityContext":\{\},"schedulerName":"default-scheduler"\}\},
+    "strategy":\{"type":"RollingUpdate","rollingUpdate":\{"maxUnavailable":"25%","maxSurge":"25%"\}\},"revisionHistoryLimit":10,"progressDeadlineSeconds":600\},
+    "status":\{"observedGeneration":2,"replicas":2,"updatedReplicas":2,"readyReplicas":1,"availableReplicas":1,
+    "conditions":[\{"type":"Available","status":"True","lastUpdateTime":"2026-11-30T10:00:05Z","lastTransitionTime":"2026-11-30T10:00:05Z","reason":"MinimumReplicasAvailable","message":"Deployment has minimum availability."\}]\}\}
+    """
+}
+
+test "a Deployment from the server" {
+    let v = json.parse(served()) ?? json.Null
+    let r: Result[k8s.Deployment, Str] = json.from_value(v)
+    let d = match r {
+        Ok(d) => d,
+        Err(e) => {
+            assert_eq(e, "")
+            return
+        },
+    }
+    assert_eq(d.metadata?.generation, Some(2))
+    assert_eq(d.spec?.replicas, Some(2))
+    assert_eq(d.status?.ready_replicas, Some(1))
+    assert_eq(d.spec?.strategy?.rolling_update?.max_surge, Some(json.Str("25%")))
+    let c = d.spec?.template.spec?.containers[0]
+    assert_eq(c?.image, Some("nginx:1.27-alpine"))
+    assert_eq(c?.resources?.limits?.get("cpu"), Some("500m"))
+    assert_eq(d.path(), "/apis/apps/v1/namespaces/default/deployments/web")
+}
+
+test "a required field that is missing is an error" {
+    let r: Result[k8s.Container, Str] = json.from_value(json.Obj([json.field("image", json.Str("x"))]))
+    assert_eq(r, Err("`name` is missing"))
+}
