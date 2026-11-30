@@ -35,19 +35,13 @@ fn files() -> List[Str] {
 
 // Limen's keywords: a field or parameter of one of these names gets a `_`.
 fn keywords() -> List[Str] {
-    [
-        "fn", "let", "mut", "if", "else", "match", "for", "in", "while", "return", "struct", "enum", "true",
-        "false", "group", "break", "continue", "pub", "use", "interface", "dyn", "select", "defer",
-    ]
+    "fn let mut if else match for in while return struct enum true false group break continue pub use interface dyn select defer".split(" ")
 }
 
 // Names a constructor cannot take: the built-in functions, and the
 // package's own helpers.
 fn taken() -> List[Str] {
-    [
-        "panic", "channel", "atomic", "shared", "assert", "assert_eq", "map", "catch", "bytes", "keep", "embed",
-        "embed_bytes", "embed_dir", "port", "port_name", "print", "Some", "None", "Ok", "Err",
-    ]
+    "panic channel atomic shared assert assert_eq map catch bytes keep embed embed_bytes embed_dir port port_name print Some None Ok Err".split(" ")
 }
 
 struct Gvk {

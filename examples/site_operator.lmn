@@ -42,6 +42,7 @@
 //
 //   limen test examples/site_operator.lmn
 use json
+use k8s
 use kube
 use time
 
@@ -129,11 +130,8 @@ fn num(n: Int) -> json.Value {
     json.Int(n)
 }
 
-fn one(v: json.Value) -> json.Value {
-    json.Arr([v])
-}
-
-// An object the operator keeps, and where it lives in the API.
+// An object the operator keeps, and where it lives in the API: built as a
+// typed k8s object, and sent as the JSON it encodes to.
 struct Object {
     kind: Str,
     name: Str,
@@ -141,24 +139,21 @@ struct Object {
     body: json.Value,
 }
 
-fn labels(s: Site) -> json.Value {
-    obj([("app.kubernetes.io/name", str("static-site")), ("limen.dev/site", str(s.name))])
+fn labels(s: Site) -> Map[Str, Str] {
+    let mut m = map()
+    m["app.kubernetes.io/name"] = "static-site"
+    m["limen.dev/site"] = s.name
+    m
 }
 
-fn metadata(s: Site, name: Str) -> json.Value {
-    obj([
-        ("name", str(name)),
-        ("namespace", str(s.namespace)),
-        ("labels", labels(s)),
+fn metadata(s: Site, name: Str) -> k8s.ObjectMeta {
+    k8s.object_meta(
+        name: Some(name),
+        namespace: Some(s.namespace),
+        labels: Some(labels(s)),
         // the site owns it: deleting the site deletes it
-        ("ownerReferences", one(obj([
-            ("apiVersion", str("limen.dev/v1")),
-            ("kind", str("StaticSite")),
-            ("name", str(s.name)),
-            ("uid", str(s.uid)),
-            ("controller", json.Bool(true)),
-        ]))),
-    ])
+        owner_references: Some([k8s.owner_reference("limen.dev/v1", "StaticSite", s.name, s.uid, controller: Some(true))]),
+    )
 }
 
 // A short fingerprint of the page. It goes on the pods, so a new page
@@ -175,81 +170,53 @@ fn page_name(s: Site) -> Str {
     "{s.name}-html"
 }
 
-fn config_map(s: Site) -> Object {
-    let name = page_name(s)
-    Object {
-        kind: "ConfigMap",
-        name,
-        path: "/api/v1/namespaces/{s.namespace}/configmaps/{name}",
-        body: obj([
-            ("apiVersion", str("v1")),
-            ("kind", str("ConfigMap")),
-            ("metadata", metadata(s, name)),
-            ("data", obj([("index.html", str(s.html))])),
-        ]),
-    }
+fn config_map(s: Site) -> k8s.ConfigMap {
+    let mut data = map()
+    data["index.html"] = s.html
+    k8s.config_map(metadata: Some(metadata(s, page_name(s))), data: Some(data))
 }
 
-fn pod(s: Site) -> json.Value {
-    obj([
-        ("metadata", obj([
-            ("labels", labels(s)),
-            ("annotations", obj([("limen.dev/page", str(fingerprint(s.html)))])),
-        ])),
-        ("spec", obj([
-            ("containers", one(obj([
-                ("name", str("nginx")),
-                ("image", str("nginx:1.27-alpine")),
-                ("ports", one(obj([("containerPort", num(80))]))),
-                ("volumeMounts", one(obj([("name", str("page")), ("mountPath", str("/usr/share/nginx/html"))]))),
-            ]))),
-            ("volumes", one(obj([("name", str("page")), ("configMap", obj([("name", str(page_name(s)))]))]))),
-        ])),
-    ])
+fn pod(s: Site) -> k8s.PodTemplateSpec {
+    let mut page = map()
+    page["limen.dev/page"] = fingerprint(s.html)
+    let nginx = k8s.container("nginx", image: Some("nginx:1.27-alpine"), ports: Some([k8s.container_port(80)]), volume_mounts: Some([k8s.volume_mount("/usr/share/nginx/html", "page")]))
+    k8s.pod_template_spec(
+        metadata: Some(k8s.object_meta(labels: Some(labels(s)), annotations: Some(page))),
+        spec: Some(k8s.pod_spec([nginx], volumes: Some([k8s.volume("page", config_map: Some(k8s.config_map_volume_source(name: Some(page_name(s)))))]))),
+    )
 }
 
-fn deployment(s: Site) -> Object {
-    Object {
-        kind: "Deployment",
-        name: s.name,
-        path: "/apis/apps/v1/namespaces/{s.namespace}/deployments/{s.name}",
-        body: obj([
-            ("apiVersion", str("apps/v1")),
-            ("kind", str("Deployment")),
-            ("metadata", metadata(s, s.name)),
-            ("spec", obj([
-                ("replicas", num(s.replicas)),
-                ("selector", obj([("matchLabels", labels(s))])),
-                ("template", pod(s)),
-            ])),
-        ]),
-    }
+fn deployment(s: Site) -> k8s.Deployment {
+    k8s.deployment(
+        metadata: Some(metadata(s, s.name)),
+        spec: Some(k8s.deployment_spec(k8s.label_selector(match_labels: Some(labels(s))), pod(s), replicas: Some(s.replicas))),
+    )
 }
 
-fn service(s: Site) -> Object {
-    Object {
-        kind: "Service",
-        name: s.name,
-        path: "/api/v1/namespaces/{s.namespace}/services/{s.name}",
-        body: obj([
-            ("apiVersion", str("v1")),
-            ("kind", str("Service")),
-            ("metadata", metadata(s, s.name)),
-            ("spec", obj([
-                ("selector", labels(s)),
-                ("ports", one(obj([("port", num(80)), ("targetPort", num(80))]))),
-            ])),
-        ]),
-    }
+fn service(s: Site) -> k8s.Service {
+    k8s.service(
+        metadata: Some(metadata(s, s.name)),
+        spec: Some(k8s.service_spec(
+            selector: Some(labels(s)),
+            ports: Some([k8s.service_port(80, target_port: Some(k8s.port(80)))]),
+        )),
+    )
 }
 
 fn desired(s: Site) -> List[Object] {
-    [config_map(s), deployment(s), service(s)]
+    let c = config_map(s)
+    let d = deployment(s)
+    let v = service(s)
+    [
+        Object { kind: "ConfigMap", name: page_name(s), path: c.path(), body: json.to_value(c) },
+        Object { kind: "Deployment", name: s.name, path: d.path(), body: json.to_value(d) },
+        Object { kind: "Service", name: s.name, path: v.path(), body: json.to_value(v) },
+    ]
 }
 
 // The status a site should show, given its Deployment as the API returned it.
-fn status_for(s: Site, deployment: json.Value) -> Status {
-    let ready = int_at(deployment, ["status", "readyReplicas"]) ?? 0
+fn status_for(s: Site, deployment: k8s.Deployment) -> Status {
+    let ready = deployment.status?.ready_replicas ?? 0
     Status {
         ready,
         url: "http://{s.name}.{s.namespace}.svc.cluster.local",
@@ -272,11 +239,16 @@ fn outcome(code: Int, before: Option[Str], after: Str) -> Option[Str] {
 
 // An object's version: its generation, which changes only when its spec
 // does, or its resourceVersion when it has no generation (a ConfigMap).
-fn version(v: json.Value) -> Str {
-    match int_at(v, ["metadata", "generation"]) {
+fn version(m: k8s.ObjectMeta) -> Str {
+    match m.generation {
         Some(g) => g.to_str(),
-        None => str_at(v, ["metadata", "resourceVersion"]) ?? "",
+        None => m.resource_version ?? "",
     }
+}
+
+// The metadata of an object the API returned.
+fn meta_of(what: Str, v: json.Value) -> Result[k8s.ObjectMeta, Str] {
+    json.from_value(v.get("metadata") ?? json.Null).map_error(|e| "{what}: {e}")
 }
 
 // ---------- talking to the API server ----------
@@ -326,18 +298,18 @@ fn sync(log: Log, mut k: kube.Client, s: Site, seen: Seen) -> Result[Seen, Str] 
     let wanted = match problem(s) {
         Some(why) => Status { ready: 0, url: "", message: "invalid: {why}" },
         None => {
-            let mut dep = json.Null
+            let mut dep = k8s.deployment()
             for o in desired(s) {
                 let (code, got) = apply(mut k, o)?
                 let key = "{o.kind} {s.namespace}/{o.name}"
-                let v = version(got)
+                let v = version(meta_of("{o.kind} {o.name}", got)?)
                 match outcome(code, seen.get(key), v) {
                     Some(what) => log("{site}: {o.kind} {o.name} {what}"),
                     None => (),
                 }
                 now[key] = v
                 if o.kind == "Deployment" {
-                    dep = got
+                    dep = json.from_value(got).map_error(|e| "Deployment {o.name}: {e}")?
                 }
             }
             status_for(s, dep)
@@ -527,11 +499,6 @@ fn site(name: Str, html: Str, replicas: Int) -> Site {
     }
 }
 
-// the first element of the list at a path
-fn first(v: json.Value, keys: List[Str]) -> json.Value {
-    (dig(v, keys) ?? json.Null).at(0) ?? json.Null
-}
-
 test "a site from the API" {
     let item = obj([
         ("metadata", obj([("name", str("hello")), ("namespace", str("web")), ("uid", str("u-7"))])),
@@ -551,27 +518,46 @@ test "a site from the API" {
 }
 
 test "three objects, all owned by the site" {
-    let objects = desired(site("hello", "<h1>hi</h1>", 2))
+    let s = site("hello", "<h1>hi</h1>", 2)
+    let objects = desired(s)
     assert_eq(objects.map(|o| "{o.kind} {o.name}"), ["ConfigMap hello-html", "Deployment hello", "Service hello"])
-    for o in objects {
-        assert_eq(str_at(o.body, ["metadata", "namespace"]), Some("default"))
-        assert_eq(str_at(first(o.body, ["metadata", "ownerReferences"]), ["uid"]), Some("uid-1"))
+    assert_eq(objects.map(|o| o.path), [
+        "/api/v1/namespaces/default/configmaps/hello-html",
+        "/apis/apps/v1/namespaces/default/deployments/hello",
+        "/api/v1/namespaces/default/services/hello",
+    ])
+    for m in [config_map(s).metadata, deployment(s).metadata, service(s).metadata] {
+        assert_eq(m?.namespace, Some("default"))
+        assert_eq(m?.owner_references?.first()?.uid, Some("uid-1"))
     }
 }
 
+test "the bodies are the typed objects as JSON" {
+    let objects = desired(site("hello", "<h1>hi</h1>", 2))
+    assert_eq(objects.map(|o| str_at(o.body, ["apiVersion"]) ?? ""), ["v1", "apps/v1", "v1"])
+    // fields never set are not sent, so server-side apply does not claim them
+    assert_eq(dig(objects[1].body, ["status"]), None)
+    assert_eq(json.stringify(objects[0].body), "\{\"apiVersion\":\"v1\",\"data\":\{\"index.html\":\"<h1>hi</h1>\"\},\"kind\":\"ConfigMap\",\"metadata\":\{\"labels\":\{\"app.kubernetes.io/name\":\"static-site\",\"limen.dev/site\":\"hello\"\},\"name\":\"hello-html\",\"namespace\":\"default\",\"ownerReferences\":[\{\"apiVersion\":\"limen.dev/v1\",\"controller\":true,\"kind\":\"StaticSite\",\"name\":\"hello\",\"uid\":\"uid-1\"\}]\}\}")
+}
+
 test "the deployment serves the page" {
-    let d = deployment(site("hello", "<h1>hi</h1>", 3)).body
-    assert_eq(int_at(d, ["spec", "replicas"]), Some(3))
-    assert_eq(str_at(first(d, ["spec", "template", "spec", "volumes"]), ["configMap", "name"]), Some("hello-html"))
-    assert_eq(str_at(config_map(site("hello", "<h1>hi</h1>", 3)).body, ["data", "index.html"]), Some("<h1>hi</h1>"))
+    let s = site("hello", "<h1>hi</h1>", 3)
+    let d = deployment(s)
+    assert_eq(d.spec?.replicas, Some(3))
+    assert_eq(d.spec?.template.spec?.volumes?.first()?.config_map?.name, Some("hello-html"))
+    assert_eq(d.spec?.template.spec?.containers.first()?.image, Some("nginx:1.27-alpine"))
+    assert_eq(config_map(s).data?.get("index.html"), Some("<h1>hi</h1>"))
+}
+
+fn page_of(d: k8s.Deployment) -> Option[Str] {
+    d.spec?.template.metadata?.annotations?.get("limen.dev/page")
 }
 
 test "a new page rolls the pods" {
-    let before = deployment(site("hello", "<h1>hi</h1>", 1)).body
-    let after = deployment(site("hello", "<h1>bye</h1>", 1)).body
-    let page = ["spec", "template", "metadata", "annotations", "limen.dev/page"]
-    assert(str_at(before, page) != str_at(after, page))
-    assert_eq(str_at(before, page), str_at(deployment(site("hello", "<h1>hi</h1>", 5)).body, page))
+    let before = deployment(site("hello", "<h1>hi</h1>", 1))
+    let after = deployment(site("hello", "<h1>bye</h1>", 1))
+    assert(page_of(before) != page_of(after))
+    assert_eq(page_of(before), page_of(deployment(site("hello", "<h1>hi</h1>", 5))))
 }
 
 test "invalid" for (s, why) in [
@@ -607,16 +593,18 @@ test "outcome" for (code, before, after, said) in [
 
 test "status" {
     let s = site("hello", "x", 2)
-    let dep = obj([("status", obj([("readyReplicas", num(1))]))])
-    assert_eq(status_for(s, dep), Status { ready: 1, url: "http://hello.default.svc.cluster.local", message: "1 of 2 ready" })
-    assert_eq(status_for(s, obj([("status", obj([("readyReplicas", num(2))]))])).message, "ready")
-    assert_eq(status_for(s, json.Null).ready, 0)
+    let ready = |n| k8s.deployment(status: Some(k8s.deployment_status(ready_replicas: Some(n))))
+    assert_eq(status_for(s, ready(1)), Status { ready: 1, url: "http://hello.default.svc.cluster.local", message: "1 of 2 ready" })
+    assert_eq(status_for(s, ready(2)).message, "ready")
+    assert_eq(status_for(s, k8s.deployment()).ready, 0)
 }
 
 test "version prefers the generation" {
-    let meta = |fields| obj([("metadata", obj(fields))])
-    assert_eq(version(meta([("generation", num(4)), ("resourceVersion", str("812"))])), "4")
-    assert_eq(version(meta([("resourceVersion", str("812"))])), "812")
+    assert_eq(version(k8s.object_meta(generation: Some(4), resource_version: Some("812"))), "4")
+    assert_eq(version(k8s.object_meta(resource_version: Some("812"))), "812")
+    let got = obj([("metadata", obj([("generation", num(4))]))])
+    assert_eq(meta_of("Deployment hello", got).map(version), Ok("4"))
+    assert_eq(meta_of("Deployment hello", obj([("metadata", num(1))])), Err("Deployment hello: expected an object, found a number"))
 }
 
 fn event(kind: Str, object: json.Value) -> Str {
