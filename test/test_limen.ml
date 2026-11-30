@@ -2754,7 +2754,7 @@ fn main(root: Root) {
     for line in r { root.stdout.print(line) }
 }
 |}
-    "328895 {\"Cons\":[199 ]}]}]}]}]}]} | 448894 {\"value\":199 }}}}}}}}}}}} | 220000 {\"kids\":[{\"k ]}]}]}]}]}]} | Err(\"nested deeper than 512 at byte 3840\")\ntrue true true 2099 ns[1]`: no variant `Nope`; expected one of `Cons`, `Nil`\n";
+    "328895 {\"Cons\":[199 ]}]}]}]}]}]} | 448882 {\"value\":199 }}}}}}}}}}}} | 220000 {\"kids\":[{\"k ]}]}]}]}]}]} | Err(\"nested deeper than 512 at byte 3840\")\ntrue true true 2099 ns[1]`: no variant `Nope`; expected one of `Cons`, `Nil`\n";
   if selected "deep-json-million" then
   (* Without detect_stack_use_after_return: a million calls deep overflows
      ASan's fake stack, and past that every call scans all of it, so the run
@@ -2814,7 +2814,7 @@ fn main(root: Root) {
     for line in r { root.stdout.print(line) }
 }
 |}
-    ~want_out:"17888895 {\"Cons\":[999 ]}]}]}]}]}]} | 23888894 {\"value\":999 }}}}}}}}}}}} | 11000000 {\"kids\":[{\"k ]}]}]}]}]}]} | Err(\"nested deeper than 512 at byte 4096\")\ntrue true true 2099 ns[1]`: no variant `Nope`; expected one of `Cons`, `Nil`\n" ~want_err_prefix:None;
+    ~want_out:"17888895 {\"Cons\":[999 ]}]}]}]}]}]} | 23888882 {\"value\":999 }}}}}}}}}}}} | 11000000 {\"kids\":[{\"k ]}]}]}]}]}]} | Err(\"nested deeper than 512 at byte 4096\")\ntrue true true 2099 ns[1]`: no variant `Nope`; expected one of `Cons`, `Nil`\n" ~want_err_prefix:None;
   (* A program's own type named R: the step decoders' type parameter is a
      name source cannot write, so it shadows nothing *)
   out "json-type-named-r"
@@ -2837,7 +2837,7 @@ fn main(root: Root) {
     root.stdout.print("{ts} {tb == Ok(t)}")
 }
 |}
-    "{\"v\":1,\"next\":{\"v\":2,\"next\":null}} true\n{\"Cons\":[1,\"Nil\"]} true\n{\"Node\":[{\"Leaf\":{\"v\":1,\"next\":{\"v\":2,\"next\":null}}},{\"Leaf\":{\"v\":3,\"next\":null}}]} true\n";
+    "{\"v\":1,\"next\":{\"v\":2}} true\n{\"Cons\":[1,\"Nil\"]} true\n{\"Node\":[{\"Leaf\":{\"v\":1,\"next\":{\"v\":2}}},{\"Leaf\":{\"v\":3}}]} true\n";
   (* Recursion deeper than a task's stack: natively a message and status 1,
      not a silent crash (the interpreter's stack is larger) *)
   if native_for "stack-overflow" && selected "stack-overflow" then
@@ -5081,7 +5081,95 @@ fn main(root: Root) {
     out.print([1, 2].map(json.encode).join(" "))
 }
 |v}
-    "{\"id\":1,\"title\":\"buy milk\",\"done\":false,\"tags\":[\"home\"],\"note\":null}\n{\"todos\":[{\"id\":1,\"title\":\"buy milk\",\"done\":false,\"tags\":[\"home\"],\"note\":null}],\"shapes\":[\"Point\",{\"Circle\":1.5},{\"Rect\":[2,3]}],\"counts\":{\"a\":1},\"pair\":[7,\"x\"],\"raw\":[null,1],\"both\":{\"first\":1,\"second\":\"Point\"},\"chain\":{\"value\":1,\"next\":{\"value\":2,\"next\":null}},\"result\":{\"Err\":\"no\"}}\nround trip: true\nOk(Todo { id: 3, title: \"x\", done: true, tags: [], note: None })\nErr(\"expected an object, found an array\")\nErr(\"`id`: expected a whole number, found a string\")\nErr(\"`title` is missing\")\nErr(\"`id`: expected a whole number, found a number\")\nErr(\"`tags[0]`: expected a string, found a number\")\nErr(\"expected a string key at byte 9\")\nErr(\"`[2].Rect`: expected an array of 2 items, found an array\")\nErr(\"`[0]`: no variant `Square`; expected one of `Point`, `Circle`, `Rect`\")\n1 2\n";
+    "{\"id\":1,\"title\":\"buy milk\",\"done\":false,\"tags\":[\"home\"]}\n{\"todos\":[{\"id\":1,\"title\":\"buy milk\",\"done\":false,\"tags\":[\"home\"]}],\"shapes\":[\"Point\",{\"Circle\":1.5},{\"Rect\":[2,3]}],\"counts\":{\"a\":1},\"pair\":[7,\"x\"],\"raw\":[null,1],\"both\":{\"first\":1,\"second\":\"Point\"},\"chain\":{\"value\":1,\"next\":{\"value\":2}},\"result\":{\"Err\":\"no\"}}\nround trip: true\nOk(Todo { id: 3, title: \"x\", done: true, tags: [], note: None })\nErr(\"expected an object, found an array\")\nErr(\"`id`: expected a whole number, found a string\")\nErr(\"`title` is missing\")\nErr(\"`id`: expected a whole number, found a number\")\nErr(\"`tags[0]`: expected a string, found a number\")\nErr(\"expected a string key at byte 9\")\nErr(\"`[2].Rect`: expected an array of 2 items, found an array\")\nErr(\"`[0]`: no variant `Square`; expected one of `Point`, `Circle`, `Rect`\")\n1 2\n";
+  (* a struct field that is None is left out by encode; None anywhere else
+     is still null, and decode reads a missing key as None *)
+  out "json-encode-omits-none"
+    {v|use json
+
+struct Todo {
+    id: Int,
+    note: Option[Str],
+}
+
+struct Empty {
+    a: Option[Int],
+    b: Option[List[Str]],
+}
+
+struct Twice {
+    x: Option[Option[Int]],
+}
+
+struct Holds {
+    xs: List[Option[Int]],
+    m: Map[Str, Option[Int]],
+}
+
+struct Chain {
+    value: Int,
+    next: Option[Chain],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let t = Todo { id: 1, note: None }
+    out.print(json.encode(t))
+    out.print(json.encode(Todo { id: 2, note: Some("n") }))
+    let e = Empty { a: None, b: None }
+    out.print(json.encode(e))
+    out.print(json.encode(Twice { x: Some(None) }))
+    out.print(json.encode(Twice { x: None }))
+    let mut m = map()
+    m["a"] = None
+    let h = Holds { xs: [None, Some(1)], m }
+    out.print(json.encode(h))
+    let c = Chain { value: 1, next: Some(Chain { value: 2, next: None }) }
+    out.print(json.encode(c))
+    out.print(json.encode([None, Some(t)]))
+    let t2: Result[Todo, Str] = json.decode(json.encode(t))
+    let e2: Result[Empty, Str] = json.decode(json.encode(e))
+    let c2: Result[Chain, Str] = json.decode(json.encode(c))
+    out.print("{t2 == Ok(t)} {e2 == Ok(e)} {c2 == Ok(c)}")
+}
+|v}
+    "{\"id\":1}\n{\"id\":2,\"note\":\"n\"}\n{}\n{\"x\":null}\n{}\n{\"xs\":[null,1],\"m\":{\"a\":null}}\n{\"value\":1,\"next\":{\"value\":2}}\n[null,{\"id\":1}]\ntrue true true\n";
+  out "yaml-encode-omits-none"
+    {v|use json
+use yaml
+
+struct Todo {
+    id: Int,
+    note: Option[Str],
+}
+
+struct Chain {
+    value: Int,
+    next: Option[Chain],
+}
+
+fn shown(s: Str) -> Str {
+    match yaml.parse(s) {
+        Ok(n) => match yaml.to_json(n) {
+            Ok(v) => json.stringify(v),
+            Err(e) => e,
+        },
+        Err(e) => e,
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let t = Todo { id: 1, note: None }
+    out.print(shown(yaml.encode(t)))
+    let c = Chain { value: 1, next: Some(Chain { value: 2, next: None }) }
+    out.print(shown(yaml.encode(c)))
+    let t2: Result[Todo, Str] = yaml.decode(yaml.encode(t))
+    let c2: Result[Chain, Str] = yaml.decode(yaml.encode(c))
+    out.print("{t2 == Ok(t)} {c2 == Ok(c)}")
+}
+|v}
+    "{\"id\":1}\n{\"value\":1,\"next\":{\"value\":2}}\ntrue true\n";
   (* the type must be known where they are used, and must have a JSON form *)
   errs "json-encode-errors"
     {v|use json
@@ -15371,7 +15459,7 @@ fn main(root: Root) {
 |}
      {|{"resourceVersion":"42","name":"a"}
 Ok(Meta { resource_version: "42", name: "a" })
-{"the-value":1,"nextOne":{"the-value":2,"nextOne":null}}
+{"the-value":1,"nextOne":{"the-value":2}}
 true
 Err("`resourceVersion` is missing")
 |};
@@ -15682,9 +15770,9 @@ fn main(root: Root) {
      {|true true
 {"id":1,"title":"no","done":false}
 true
-{"todos":[{"id":1,"title":"no","done":false},{"id":2,"title":"1e3","done":true},{"id":3,"title":"null","done":true},{"id":4,"title":"~","done":true},{"id":5,"title":"- x","done":true},{"id":6,"title":"a: b","done":true},{"id":7,"title":"","done":true},{"id":8,"title":"two\nlines","done":true},{"id":9,"title":"0o17","done":true},{"id":10,"title":"2024-01-01","done":true}],"shapes":["Point",{"Circle":1.5},{"Rect":[2,3]}],"counts":{"a":1},"pair":[7,"x"],"note":null,"ratio":0.5,"result":{"Err":"no"}}
+{"todos":[{"id":1,"title":"no","done":false},{"id":2,"title":"1e3","done":true},{"id":3,"title":"null","done":true},{"id":4,"title":"~","done":true},{"id":5,"title":"- x","done":true},{"id":6,"title":"a: b","done":true},{"id":7,"title":"","done":true},{"id":8,"title":"two\nlines","done":true},{"id":9,"title":"0o17","done":true},{"id":10,"title":"2024-01-01","done":true}],"shapes":["Point",{"Circle":1.5},{"Rect":[2,3]}],"counts":{"a":1},"pair":[7,"x"],"ratio":0.5,"result":{"Err":"no"}}
 true
-{"value":3,"next":{"value":2,"next":{"value":1,"next":{"value":0,"next":null}}}}
+{"value":3,"next":{"value":2,"next":{"value":1,"next":{"value":0}}}}
 ["1", "2"]
 |};
    out "yaml-decode-errors"

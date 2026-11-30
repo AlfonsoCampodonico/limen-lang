@@ -746,6 +746,19 @@ fn of_fields(fields: List[Field]) -> Value {
     Obj(fields)
 }
 
+// A struct with an Option field: the fields that are there, a None field
+// left out.
+fn of_some_fields(fields: List[Option[Field]]) -> Value {
+    let mut out: List[Field] = []
+    for f in fields {
+        match f {
+            Some(x) => out.push(x),
+            None => (),
+        }
+    }
+    Obj(out)
+}
+
 enum Part {
     Text(Str),
     Later(fn() -> List[Part]),
@@ -860,6 +873,22 @@ fn put_fields(keys: List[Str], values: List[List[Part]]) -> List[Part] {
     }
     out.push(Text(if keys.is_empty() { "\{\}" } else { "\}" }))
     out
+}
+
+// put_fields for a struct with an Option field, a None one left out.
+fn put_some_fields(keys: List[Str], values: List[Option[List[Part]]]) -> List[Part] {
+    let mut ks: List[Str] = []
+    let mut vs: List[List[Part]] = []
+    for (i, k) in keys.with_index() {
+        match values[i] {
+            Some(v) => {
+                ks.push(k)
+                vs.push(v)
+            },
+            None => (),
+        }
+    }
+    put_fields(ks, vs)
 }
 
 fn put_variant(name: Str, payload: List[Part]) -> List[Part] {

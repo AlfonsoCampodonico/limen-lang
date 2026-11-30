@@ -345,8 +345,37 @@ and bodies st t : block * block * block option =
     need (List.map snd fs);
     (* a field is read and written by its key, `as "key"` or its name *)
     let key f = str st (field_key sd f) in
+    (* a field that is None is left out: a struct with an Option field
+       builds each field as an Option, `x.f.map(|o| ...)` for an Option
+       field and `Some(...)` for the others *)
+    let opt_of ft = match repr ft with TNamed ("Option", [ a ]) -> Some a | _ -> None in
+    let some e = call st "Some" [ e ] in
+    let mapped f body = ex st (EMethod (ex st (EField (x, f, st.sp)), "map", st.sp, [ ex st (EClosure ([ ("o", None, st.sp) ], body (var st "o"))) ])) in
     let enc =
-      if pl then fields_obj (List.map (fun (f, ft) -> (field_key sd f, enc_of ft (ex st (EField (x, f, st.sp))))) fs)
+      if List.exists (fun (_, ft) -> opt_of ft <> None) fs then
+        if pl then
+          call st (jf st "of_some_fields")
+            [ ex st
+                (EList
+                   (List.map
+                      (fun (f, ft) ->
+                        let fld e = call st (jf st "field") [ key f; e ] in
+                        match opt_of ft with
+                        | Some a -> mapped f (fun o -> fld (enc_of a o))
+                        | None -> some (fld (enc_of ft (ex st (EField (x, f, st.sp))))))
+                      fs)) ]
+        else
+          call st (jf st "put_some_fields")
+            [ ex st (EList (List.map (fun (f, _) -> key f) fs));
+              ex st
+                (EList
+                   (List.map
+                      (fun (f, ft) ->
+                        match opt_of ft with
+                        | Some a -> mapped f (fun o -> put_of a o)
+                        | None -> some (put_of ft (ex st (EField (x, f, st.sp)))))
+                      fs)) ]
+      else if pl then fields_obj (List.map (fun (f, ft) -> (field_key sd f, enc_of ft (ex st (EField (x, f, st.sp))))) fs)
       else
       call st (jf st "put_fields")
         [ ex st (EList (List.map (fun (f, _) -> key f) fs)); ex st (EList (List.map (fun (f, ft) -> put_of ft (ex st (EField (x, f, st.sp)))) fs)) ]

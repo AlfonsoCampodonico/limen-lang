@@ -622,7 +622,28 @@ fn bodies(g: Gen, t: types.Ty) -> Result[((ast.Block, ast.Block, Option[ast.Bloc
             let g = need(g, fts)?
             // a field is read and written by its key, `as "key"` or its name
             let key = |f: Str| text(g, key_of(sd, f))
-            let enc = if pl {
+            // a field that is None is left out: a struct with an Option field
+            // builds each field as an Option, `x.f.map(|o| ...)` for an Option
+            // field and `Some(...)` for the others
+            let opt_of = |ft: types.Ty| match ft {
+                TNamed("Option", [a]) => Some(a),
+                _ => None,
+            }
+            let o = [ast.ClosureParam { name: "o", ty: None, span: g.sp }]
+            let field_of = |f: Str| ex(g, EField(x, f, g.sp))
+            let mapped = |f: Str, body: ast.Expr| ex(g, EMethod(field_of(f), "map", g.sp, [ex(g, EClosure(o, body))]))
+            let has_opt = fs.any(|p| opt_of(p.1).is_some())
+            let enc = if has_opt && pl {
+                call(g, jf(g, "of_some_fields"), [ex(g, EList(fs.map(|p| match opt_of(p.1) {
+                    Some(a) => mapped(p.0, call(g, jf(g, "field"), [key(p.0), enc_of(g, a, var(g, "o"))])),
+                    None => call(g, "Some", [call(g, jf(g, "field"), [key(p.0), enc_of(g, p.1, field_of(p.0))])]),
+                })))])
+            } else if has_opt {
+                call(g, jf(g, "put_some_fields"), [ex(g, EList(fs.map(|p| key(p.0)))), ex(g, EList(fs.map(|p| match opt_of(p.1) {
+                    Some(a) => mapped(p.0, put_of(g, a, var(g, "o"))),
+                    None => call(g, "Some", [put_of(g, p.1, field_of(p.0))]),
+                })))])
+            } else if pl {
                 call(g, jf(g, "of_fields"), [ex(g, EList(fs.map(|p| call(g, jf(g, "field"), [key(p.0), enc_of(g, p.1, ex(g, EField(x, p.0, g.sp)))]))))])
             } else {
                 call(g, jf(g, "put_fields"), [ex(g, EList(fs.map(|p| key(p.0)))), ex(g, EList(fs.map(|p| put_of(g, p.1, ex(g, EField(x, p.0, g.sp))))))])
