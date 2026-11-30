@@ -4,9 +4,9 @@
 # server itself. Creates a kind cluster, builds the image
 # (examples/k8s/Dockerfile) and loads it into the cluster, applies the CRD,
 # the operator and a site, and waits for the site's objects and status.
-# Then, from the host, examples/kube_list.lmn lists the sites with the
-# cluster's kubeconfig (kube.from_config), granted that file's directory
-# and the API server's address alone.
+# Then, from the host, examples/kube_list.lmn lists the sites and the
+# operator makes one pass with the cluster's kubeconfig (kube.from_config),
+# each granted that file's directory and the API server's address alone.
 # Needs Docker, kind, kubectl and dune (it builds bin/main.exe). The cluster is deleted at the end.
 #   sh test/integration/kind.sh
 set -e
@@ -86,3 +86,9 @@ echo "--- the sites, from the host through $server"
 printf '%s\n' "$sites"
 printf '%s\n' "$sites" | grep -qx 'default/hello' || fail "kube_list did not list default/hello"
 echo "kind: a client from the kubeconfig listed hello from the host"
+# the operator itself, outside the cluster: one pass from the kubeconfig
+pass=$("$limen" run examples/site_operator.lmn --grant "fs=$tmp:ro" --grant "net=${server#https://}" \
+  -- once 2>&1) || fail "the operator's pass from the host failed: $pass"
+echo "--- the operator's pass from the host"
+printf '%s\n' "$pass"
+echo "kind: the operator made a pass from the kubeconfig"

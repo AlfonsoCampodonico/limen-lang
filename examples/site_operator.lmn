@@ -26,14 +26,17 @@
 //   kubectl apply -f examples/k8s/hello-site.yaml
 //
 // (test/integration/kind.sh does that and checks the result.) Outside the
-// cluster, with KUBERNETES_SERVICE_HOST not set, it goes through `kubectl
-// proxy`, which holds the credentials, and that proxy is the only thing it
-// can reach:
+// cluster, with KUBERNETES_SERVICE_HOST not set, it reads the kubeconfig's
+// current context, granted the kubeconfig's directory read-only and the
+// API server's host:port alone (`kubectl config view --minify` shows the
+// server; 127.0.0.1:PORT for kind):
 //
 //   kubectl apply -f examples/k8s/staticsite-crd.yaml
-//   kubectl proxy --port 8001 &
-//   limen run examples/site_operator.lmn --grant net=127.0.0.1:8001
+//   limen run examples/site_operator.lmn --grant fs=$HOME/.kube:ro --grant net=127.0.0.1:PORT
 //   kubectl apply -f examples/k8s/hello-site.yaml       (in another terminal)
+//
+// A kubeconfig whose user gets its token from an exec plugin (EKS, GKE) is
+// refused with what to do; kube.from_config_exec reads those.
 //
 // `-- once` makes one pass and exits. The tests need no cluster:
 //
@@ -476,13 +479,14 @@ fn main(root: Root) -> Result[(), IoError] {
     let clock = root.clock
     let log = |line: Str| out.print("{time.format(clock.now_ms(), "%H:%M:%S")} {line}")
     // in a pod, the service account and the API server's address; outside
-    // one, kubectl proxy. In the pod root.fs is the service account
-    // directory, the one directory examples/k8s/operator.yaml grants
-    // (--grant fs=/var/run/secrets/kubernetes.io/serviceaccount:ro), since
-    // an Fs takes no absolute paths
+    // one, the kubeconfig. root.fs is the one directory granted, since an Fs
+    // takes no absolute paths: in the pod the service account directory
+    // (--grant fs=/var/run/secrets/kubernetes.io/serviceaccount:ro, in
+    // examples/k8s/operator.yaml), outside it the kubeconfig's
+    // (--grant fs=$HOME/.kube:ro)
     let (client, through) = match root.env.get("KUBERNETES_SERVICE_HOST") {
         Some(host) => (kube.in_cluster(root.fs.read_only(), root.env, root.net)?, "the API server at {host}"),
-        None => (kube.proxy(root.net, "http://127.0.0.1:8001"), "kubectl proxy at 127.0.0.1:8001"),
+        None => (kube.from_config(root.fs.read_only(), "config", "", root.net)?, "the kubeconfig's current context"),
     }
     // a kube client keeps the credentials it fetches again, so it is `mut`
     let mut k = client

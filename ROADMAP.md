@@ -197,10 +197,11 @@ the loader. The parser and lexer keep threading their state by design.
 
 ## Kubernetes without a proxy (in progress)
 
-`examples/site_operator.lmn` is a working operator, but it reaches the API
-server through `kubectl proxy`, which holds the credentials. An operator
-should run in a pod with a grant for the API server and nothing else, and
-`limen caps` should show that it can reach nothing more.
+`examples/site_operator.lmn` is a working operator. It reached the API
+server through `kubectl proxy`, which holds the credentials; now it runs in
+a pod with a grant for the API server and nothing else, and outside one from
+a kubeconfig with a grant for its directory and the server, and `limen caps`
+shows that it can reach nothing more.
 
 - A `yaml` module, reading and writing the YAML that manifests are written
   in, with `yaml.encode` and `yaml.decode` written by the compiler as
