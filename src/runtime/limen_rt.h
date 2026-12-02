@@ -1521,6 +1521,19 @@ static inline void w_cpu_relax(void) {
   __asm__ volatile("yield");
 #endif
 }
+/* The runtime's own short locks (run queues, channels, groups, output):
+   held for a few instructions, so a thread that finds one held tries again
+   for a moment before it sleeps on it. Sleeping and being woken costs
+   microseconds on each side, and many threads queueing on one lock (many
+   tasks sending to one channel) would otherwise spend most of their time
+   there. */
+static inline void w_mu_lock(pthread_mutex_t *m) {
+  for (int i = 0; i < 64; i++) {
+    if (pthread_mutex_trylock(m) == 0) return;
+    for (int k = 0; k < 8; k++) w_cpu_relax();
+  }
+  pthread_mutex_lock(m);
+}
 W_RT int64_t w_real_ns(void);
 W_RT void *w_block_new(size_t n, void (*run)(WBlock *));
 W_RT const void *w_block_keep(WBlock *b, WStr *s);
