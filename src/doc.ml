@@ -57,6 +57,9 @@ let doc_above text off =
   let rec go ls acc =
     match prev_line text ls with
     | Some (s, l) when is_comment_line l -> go s (strip_comment l :: acc)
+    (* an attribute on its own line, `@deprecated("...")`, is between the
+       item and its comment *)
+    | Some (s, l) when String.length (String.trim l) > 1 && (String.trim l).[0] = '@' -> go s acc
     | _ -> acc
   in
   String.concat "\n" (go (line_start text off) [])
@@ -104,6 +107,28 @@ let iface_method_sig text (m, _, ps, r) =
   ^ ")"
   ^ match r with Some t -> " -> " ^ slice text t.tspan | None -> ""
 
+(* An item's `@deprecated(...)` as written, on its own line above it. *)
+let attr_line text = function Some (_, sp) -> slice text sp ^ "\n" | None -> ""
+
+(* A field as `limen fmt` writes it: its attributes, `@key` first (a key
+   written `as "k"` shows as `@key("k")`), then `name: Type`; an embedded
+   struct as its type alone. *)
+let field_sig text (s : struct_decl) f (te : ty_expr) =
+  if List.mem f s.st_embeds then slice text te.tspan
+  else
+    let key =
+      match (List.assoc_opt f s.st_key_attrs, List.assoc_opt f s.st_keys) with
+      | Some asp, _ -> slice text asp ^ " "
+      | None, Some (_, ksp) -> "@key(" ^ slice text ksp ^ ") "
+      | None, None -> ""
+    in
+    let dep = match List.assoc_opt f s.st_field_deprecated with Some (_, asp) -> slice text asp ^ " " | None -> "" in
+    key ^ dep ^ f ^ ": " ^ slice text te.tspan
+
+let variant_sig text (e : enum_decl) v (tes : ty_expr list) =
+  (match List.assoc_opt v e.en_var_deprecated with Some (_, asp) -> slice text asp ^ " " | None -> "")
+  ^ if tes = [] then v else v ^ "(" ^ String.concat ", " (List.map (fun (te : ty_expr) -> slice text te.tspan) tes) ^ ")"
+
 let block_sig head lines = if lines = [] then head ^ " {}" else head ^ " {\n" ^ String.concat "" (List.map (fun l -> "    " ^ l ^ ",\n") lines) ^ "}"
 
 (* ---------- building ---------- *)
@@ -120,48 +145,46 @@ let of_file ?(all = false) name text (f : file) =
     (function
       | IFn d when d.fn_test <> None || not (shown d.fn_pub) -> ()
       | IFn d when is_method d ->
-        methods := (self_type d, { m_name = d.fn_name; m_sig = fn_sig text d; m_doc = doc_above text d.fn_span.lo }) :: !methods
+        methods := (self_type d, { m_name = d.fn_name; m_sig = attr_line text d.fn_deprecated ^ fn_sig text d; m_doc = doc_above text d.fn_span.lo }) :: !methods
       | IFn d ->
-        fns := { e_kind = "fn"; e_name = d.fn_name; e_sig = fn_sig text d; e_doc = doc_above text d.fn_span.lo; e_members = []; e_methods = [] } :: !fns
+        fns := { e_kind = "fn"; e_name = d.fn_name; e_sig = attr_line text d.fn_deprecated ^ fn_sig text d; e_doc = doc_above text d.fn_span.lo; e_members = []; e_methods = [] } :: !fns
       | IStruct s when shown s.st_pub ->
         let fields =
           List.map
             (fun (f, (fsp : Span.t), te) ->
               (* an embedded struct is written as its type alone *)
-              let key = match List.assoc_opt f s.st_keys with Some (_, ksp) -> " as " ^ slice text ksp | None -> "" in
-              let sg = if List.mem f s.st_embeds then slice text te.tspan else f ^ ": " ^ slice text te.tspan ^ key in
-              { m_name = f; m_sig = sg; m_doc = doc_above text fsp.lo })
+              { m_name = f; m_sig = field_sig text s f te; m_doc = doc_above text fsp.lo })
             s.st_fields
         in
         types :=
           { e_kind = "struct"; e_name = s.st_name;
-            e_sig = block_sig (Printf.sprintf "%sstruct %s%s" (pub_kw s.st_pub) s.st_name (generics ~text s.st_gen s.st_bounds)) (List.map (fun m -> m.m_sig) fields);
+            e_sig = attr_line text s.st_deprecated ^ block_sig (Printf.sprintf "%sstruct %s%s" (pub_kw s.st_pub) s.st_name (generics ~text s.st_gen s.st_bounds)) (List.map (fun m -> m.m_sig) fields);
             e_doc = doc_above text s.st_span.lo; e_members = List.filter (fun m -> m.m_doc <> "") fields; e_methods = [] }
           :: !types
       | IEnum e when shown e.en_pub ->
         let vs =
           List.map
             (fun (v, (vsp : Span.t), tes) ->
-              { m_name = v; m_sig = (if tes = [] then v else v ^ "(" ^ String.concat ", " (List.map (fun te -> slice text te.tspan) tes) ^ ")");
+              { m_name = v; m_sig = variant_sig text e v tes;
                 m_doc = doc_above text vsp.lo })
             e.en_variants
         in
         types :=
           { e_kind = "enum"; e_name = e.en_name;
-            e_sig = block_sig (Printf.sprintf "%senum %s%s" (pub_kw e.en_pub) e.en_name (generics ~text e.en_gen e.en_bounds)) (List.map (fun m -> m.m_sig) vs);
+            e_sig = attr_line text e.en_deprecated ^ block_sig (Printf.sprintf "%senum %s%s" (pub_kw e.en_pub) e.en_name (generics ~text e.en_gen e.en_bounds)) (List.map (fun m -> m.m_sig) vs);
             e_doc = doc_above text e.en_span.lo; e_members = List.filter (fun m -> m.m_doc <> "") vs; e_methods = [] }
           :: !types
       | IIface i when shown i.if_pub ->
         let ms = List.map (fun ((m, (msp : Span.t), _, _) as x) -> { m_name = m; m_sig = iface_method_sig text x; m_doc = doc_above text msp.lo }) i.if_methods in
         types :=
           { e_kind = "interface"; e_name = i.if_name;
-            e_sig = block_sig (Printf.sprintf "%sinterface %s%s" (pub_kw i.if_pub) i.if_name (generics i.if_gen [])) (List.map (fun m -> m.m_sig) ms);
+            e_sig = attr_line text i.if_deprecated ^ block_sig (Printf.sprintf "%sinterface %s%s" (pub_kw i.if_pub) i.if_name (generics i.if_gen [])) (List.map (fun m -> m.m_sig) ms);
             e_doc = doc_above text i.if_span.lo; e_members = List.filter (fun m -> m.m_doc <> "") ms; e_methods = [] }
           :: !types
       | IType a when shown a.ty_pub ->
         types :=
           { e_kind = "type"; e_name = a.ty_name;
-            e_sig = Printf.sprintf "%stype %s%s = %s" (pub_kw a.ty_pub) a.ty_name (generics a.ty_gen []) (slice text a.ty_body.tspan);
+            e_sig = attr_line text a.ty_deprecated ^ Printf.sprintf "%stype %s%s = %s" (pub_kw a.ty_pub) a.ty_name (generics a.ty_gen []) (slice text a.ty_body.tspan);
             e_doc = doc_above text a.ty_span.lo; e_members = []; e_methods = [] }
           :: !types
       | _ -> ())

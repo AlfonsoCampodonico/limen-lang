@@ -974,6 +974,133 @@ let parse_param ?(defaults = false) ~mut_ok st =
   in
   { prm_name = pn; prm_span = psp; prm_ty = ty; prm_default = default; prm_mut = m }
 
+(* Attributes: `@name("arg", ...)` before an item, a struct field, an enum
+   variant or an interface method, on the same line or the lines above. The
+   set is closed (SPEC 4): each attribute says where it may go and what it
+   takes, and its meaning lands in the declaration's own slots, so there is
+   no attribute list in the tree. *)
+type attr = { a_name : string; a_span : span; a_args : (tok * span) list }
+
+let known_attrs = [ "deprecated"; "key" ]
+
+let attr_usage = function
+  | "key" -> "`@key` takes one string: `@key(\"name\")`"
+  | _ -> "`@deprecated` takes one string: `@deprecated(\"message\")`"
+
+let edit_distance a b =
+  let la = String.length a and lb = String.length b in
+  let d = Array.make_matrix (la + 1) (lb + 1) 0 in
+  for i = 0 to la do d.(i).(0) <- i done;
+  for j = 0 to lb do d.(0).(j) <- j done;
+  for i = 1 to la do
+    for j = 1 to lb do
+      let c = if a.[i - 1] = b.[j - 1] then 0 else 1 in
+      d.(i).(j) <- min (min (d.(i - 1).(j) + 1) (d.(i).(j - 1) + 1)) (d.(i - 1).(j - 1) + c)
+    done
+  done;
+  d.(la).(lb)
+
+let attr_fatal ?(notes = []) ?fix code sp msg = raise (Diag.Fatal (Diag.make ~notes ?fix code sp msg))
+
+(* a multi-line string literal *)
+let is_multiline st (sp : span) = sp.lo + 3 <= String.length st.src && String.sub st.src sp.lo 3 = "\"\"\""
+
+(* The one string an attribute takes, and where it is written. *)
+let attr_string st a =
+  let what = if a.a_name = "key" then "a field's key" else "`@" ^ a.a_name ^ "`'s message" in
+  match a.a_args with
+  | [ (STR _, sp) ] when is_multiline st sp -> attr_fatal "E0128" sp (what ^ " is written on one line")
+  | [ (STR [ Lit s ], sp) ] when s <> "" -> (s, sp)
+  | [ (STR [], sp) ] -> attr_fatal "E0128" sp (what ^ " cannot be empty")
+  | [ (STR _, sp) ] -> attr_fatal "E0128" sp (what ^ " must be a plain string, without interpolation")
+  | _ -> attr_fatal "E0128" a.a_span (attr_usage a.a_name)
+
+(* The attributes at the current token, if any: each a known name, given
+   once, with the arguments it takes. *)
+let parse_attrs st =
+  let rec go acc =
+    if not (is_sym st "@") then List.rev acc
+    else begin
+      let at = advance st in
+      let nt = peek st in
+      let name =
+        match nt.tok with
+        | (IDENT n | KW n) when nt.span.lo = at.span.hi -> n
+        | (IDENT _ | KW _) when not nt.nl ->
+          attr_fatal "E0003" (merge at.span nt.span) "an attribute is `@` and its name, with no space between, as in `@deprecated(\"message\")`"
+        | _ -> attr_fatal "E0003" at.span "an attribute is `@` and its name, as in `@deprecated(\"message\")`"
+      in
+      skip st;
+      if not (List.mem name known_attrs) then begin
+        let near = List.filter (fun k -> edit_distance name k <= 2) known_attrs in
+        let notes = match near with k :: _ -> [ Printf.sprintf "did you mean `%s`?" k ] | [] -> [] in
+        attr_fatal "E0125" (merge at.span nt.span)
+          ~notes:(notes @ [ "the attributes are `@deprecated(\"message\")` and `@key(\"name\")`" ])
+          (Printf.sprintf "unknown attribute `@%s`" name)
+      end;
+      let args, hi =
+        if is_sym st "(" && not (cur_nl st) then begin
+          skip st;
+          let args =
+            comma_list st ")" (fun st ->
+                let t = advance st in
+                match t.tok with
+                | STR _ | INT _ | KW ("true" | "false") -> (t.tok, t.span)
+                | _ ->
+                  attr_fatal "E0128" t.span (attr_usage name)
+                    ~notes:[ "an attribute's arguments are literals: a plain string, an integer, `true` or `false`" ])
+          in
+          (args, (span st.toks (st.pos - 1)).hi)
+        end
+        else ([], nt.span.hi)
+      in
+      let a = { a_name = name; a_span = { at.span with hi }; a_args = args } in
+      ignore (attr_string st a);
+      if List.exists (fun b -> b.a_name = name) acc then
+        attr_fatal "E0127" a.a_span ~notes:[ "an attribute is given at most once on one declaration" ]
+          (Printf.sprintf "`@%s` is given twice" name);
+      go (a :: acc)
+    end
+  in
+  go []
+
+(* What attributes are on, for checking where each may go. *)
+type attr_place = PFn | PTest | PStruct | PEnum | PIface | PAlias | PField | PEmbed of string | PVariant | PIfaceMethod
+
+(* The meaning of [attrs] on [place]: the `@deprecated` message and
+   attribute span, and the `@key` key, its string's span and the attribute's
+   span. *)
+let apply_attrs st place attrs =
+  let not_here = "`@deprecated` goes on a function, a type, a field or a variant" in
+  List.fold_left
+    (fun (dep, key) a ->
+      let s, sp = attr_string st a in
+      match (a.a_name, place) with
+      | "key", PField -> (dep, Some (s, sp, a.a_span))
+      | "key", PEmbed ty ->
+        attr_fatal "E0126" a.a_span
+          ~notes:[ Printf.sprintf "give it a field name to key it, as in `@key(\"key\") %s: %s`" (String.lowercase_ascii ty) ty ]
+          "`@key` goes on a struct field"
+      | "key", _ -> attr_fatal "E0126" a.a_span "`@key` goes on a struct field"
+      | _, (PFn | PStruct | PEnum | PIface | PAlias | PField | PVariant) -> (Some (s, a.a_span), key)
+      | _, PTest -> attr_fatal "E0126" a.a_span ~notes:[ "a test or bench is never called, so there is nothing to warn about" ] not_here
+      | _, PEmbed _ ->
+        attr_fatal "E0126" a.a_span ~notes:[ "an embedded struct is its type; deprecate the type, or give the field a name" ] not_here
+      | _, PIfaceMethod ->
+        attr_fatal "E0126" a.a_span ~notes:[ "an interface method cannot be deprecated yet: deprecate the interface, or the methods of the types that have it" ] not_here)
+    (None, None) attrs
+
+(* [item] with the meaning of the attributes written before it. *)
+let attach st attrs item =
+  if attrs = [] then item
+  else
+    match item with
+    | IFn d -> IFn { d with fn_deprecated = fst (apply_attrs st (if d.fn_test <> None then PTest else PFn) attrs) }
+    | IStruct s -> IStruct { s with st_deprecated = fst (apply_attrs st PStruct attrs) }
+    | IEnum e -> IEnum { e with en_deprecated = fst (apply_attrs st PEnum attrs) }
+    | IIface i -> IIface { i with if_deprecated = fst (apply_attrs st PIface attrs) }
+    | IType a -> IType { a with ty_deprecated = fst (apply_attrs st PAlias attrs) }
+
 let parse_item st =
   let t = peek st in
   match t.tok with
@@ -1030,7 +1157,7 @@ let parse_item st =
     IFn
       { fn_name = Printf.sprintf "%s#%d" kind !test_count; fn_span = s.span; fn_gen = []; fn_params = params; fn_ret = None;
         fn_body = body; fn_test = Some name; fn_bench = kind = "bench"; fn_virtual = !virtual_clock; fn_table = table; fn_pub = false; fn_bounds = [];
-        fn_foreign = None }
+        fn_foreign = None; fn_deprecated = None }
   | KW "fn" ->
     skip st;
     let name, nsp = expect_ident st in
@@ -1039,7 +1166,7 @@ let parse_item st =
     let params = comma_list st ")" (fun st -> parse_param ~defaults:true ~mut_ok:true st) in
     let ret = if accept_sym st "->" then Some (parse_type st) else None in
     let body = parse_block st in
-    IFn { fn_name = name; fn_span = nsp; fn_gen = gen; fn_params = params; fn_ret = ret; fn_body = body; fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_pub = false; fn_bounds = bounds; fn_foreign = None }
+    IFn { fn_name = name; fn_span = nsp; fn_gen = gen; fn_params = params; fn_ret = ret; fn_body = body; fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_pub = false; fn_bounds = bounds; fn_foreign = None; fn_deprecated = None }
   | KW "struct" ->
     skip st;
     let name, nsp = expect_ident st in
@@ -1047,7 +1174,7 @@ let parse_item st =
     need_sym st "{";
     (* a field is `name: Type`, or a bare struct type that is embedded:
        `User`, `auth.User`, `Pair[Int]`, stored as a field named `User` *)
-    let embeds = ref [] and keys = ref [] in
+    let embeds = ref [] and keys = ref [] and key_attrs = ref [] and field_dep = ref [] in
     (* `as "key"` on the field's line: the field's key outside Limen. On
        the next line `as` is a field of that name. *)
     let has_key st = (match cur st with IDENT "as" -> true | _ -> false) && (not (cur_nl st)) && next st <> SYM ":" in
@@ -1070,10 +1197,27 @@ let parse_item st =
       end;
       (f, fsp, te)
     in
+    (* a named field with its attributes: `@key` adds to the keys `as` fills *)
+    let named attrs st =
+      let had_as = List.length !keys in
+      let ((f, _, _) as field) = typed st in
+      let dep, key = apply_attrs st PField attrs in
+      (match key with
+       | Some (k, ksp, asp) ->
+         if List.length !keys > had_as then
+           attr_fatal "E0127" (snd (snd (List.hd !keys))) ~notes:[ "write it once, as `@key(\"key\")`" ]
+             "the field's key is given twice, by `@key` and by `as`";
+         keys := (f, (k, ksp)) :: !keys;
+         key_attrs := (f, asp) :: !key_attrs
+       | None -> ());
+      Option.iter (fun d -> field_dep := (f, d) :: !field_dep) dep;
+      field
+    in
     let fields =
       comma_list st "}" (fun st ->
+          let attrs = parse_attrs st in
           match (cur st, next st) with
-          | IDENT _, SYM ":" -> typed st
+          | IDENT _, SYM ":" -> named attrs st
           | IDENT n, nxt
             when is_upper n
                  || (nxt = SYM "." && match tok_at st (st.pos + 2) with IDENT b -> is_upper b | _ -> false) ->
@@ -1089,25 +1233,31 @@ let parse_item st =
                    (Diag.make "E0003" (peek st).span
                       ~notes:[ Printf.sprintf "give it a field name to key it, as in `%s: %s as \"key\"`" (String.lowercase_ascii f) f ]
                       "an embedded struct has no key: its fields are the outer struct's"));
+            ignore (apply_attrs st (PEmbed f) attrs);
             embeds := f :: !embeds;
             (f, te.tspan, te)
-          | _ -> typed st)
+          | _ -> named attrs st)
     in
     IStruct
       { st_name = name; st_span = nsp; st_gen = gen; st_bounds = bounds; st_fields = fields; st_embeds = List.rev !embeds; st_keys = List.rev !keys;
-        st_pub = false; st_foreign = None }
+        st_key_attrs = List.rev !key_attrs; st_deprecated = None; st_field_deprecated = List.rev !field_dep; st_pub = false; st_foreign = None }
   | KW "enum" ->
     skip st;
     let name, nsp = expect_ident st in
     let gen, bounds = split_generics (parse_bounded_generics st) in
     need_sym st "{";
+    let var_dep = ref [] in
     let variants =
       comma_list st "}" (fun st ->
+          let attrs = parse_attrs st in
           let v, vsp = expect_ident st in
           let payload = if accept_sym st "(" then comma_list st ")" parse_type else [] in
+          Option.iter (fun d -> var_dep := (v, d) :: !var_dep) (fst (apply_attrs st PVariant attrs));
           (v, vsp, payload))
     in
-    IEnum { en_name = name; en_span = nsp; en_gen = gen; en_variants = variants; en_bounds = bounds; en_pub = false }
+    IEnum
+      { en_name = name; en_span = nsp; en_gen = gen; en_variants = variants; en_bounds = bounds; en_pub = false; en_deprecated = None;
+        en_var_deprecated = List.rev !var_dep }
   | KW "interface" ->
     skip st;
     let name, nsp = expect_ident st in
@@ -1115,6 +1265,7 @@ let parse_item st =
     need_sym st "{";
     let methods =
       comma_list st "}" (fun st ->
+          ignore (apply_attrs st PIfaceMethod (parse_attrs st));
           if not (is_kw st "fn") then fail (peek st) "`fn name(self, ...)` in an interface";
           skip st;
           let m, msp = expect_ident st in
@@ -1136,14 +1287,14 @@ let parse_item st =
           let ret = if accept_sym st "->" then Some (parse_type st) else None in
           (m, msp, params, ret))
     in
-    IIface { if_name = name; if_span = nsp; if_gen = gen; if_methods = methods; if_pub = false }
+    IIface { if_name = name; if_span = nsp; if_gen = gen; if_methods = methods; if_pub = false; if_deprecated = None }
   | IDENT "type" when (match next st with IDENT _ -> true | _ -> false) ->
     (* `type` is a word only here, so it stays usable as a name elsewhere *)
     skip st;
     let name, nsp = expect_ident st in
     let gen = parse_generics st in
     need_sym st "=";
-    IType { ty_name = name; ty_span = nsp; ty_gen = gen; ty_body = parse_type st; ty_pub = false }
+    IType { ty_name = name; ty_span = nsp; ty_gen = gen; ty_body = parse_type st; ty_pub = false; ty_deprecated = None }
   | _ -> fail t "an item (`fn`, `struct`, `enum`, `interface` or `type`)"
 
 (* `foreign "lib" { fn name(p: T, ...) -> R  ... }`: C functions from library
@@ -1165,6 +1316,7 @@ let parse_foreign st =
   let items = ref [] in
   while not (is_sym st "}") do
     if cur st = EOF then fail (peek st) "`}` to end the foreign block";
+    let attrs = parse_attrs st in
     let pub = if is_kw st "pub" then (skip st; true) else false in
     (* `blocking fn`: a word only here, not a keyword *)
     let blocking = match (cur st, next st) with IDENT "blocking", KW "fn" -> skip st; true | _ -> false in
@@ -1181,7 +1333,8 @@ let parse_foreign st =
       in
       items :=
         IStruct
-          { st_name = name; st_span = nsp; st_gen = []; st_bounds = []; st_fields = fields; st_embeds = []; st_keys = []; st_pub = pub;
+          { st_name = name; st_span = nsp; st_gen = []; st_bounds = []; st_fields = fields; st_embeds = []; st_keys = []; st_key_attrs = [];
+            st_deprecated = None; st_field_deprecated = []; st_pub = pub;
             st_foreign = Some (lib, List.map (fun (_, _, t) -> t) fields) }
         :: !items
     end
@@ -1228,9 +1381,11 @@ let parse_foreign st =
       items :=
         IFn
           { fn_name = name; fn_span = nsp; fn_gen = []; fn_params = params; fn_ret = ret; fn_body = body; fn_test = None; fn_bench = false; fn_virtual = false;
-            fn_table = None; fn_pub = pub; fn_bounds = []; fn_foreign = Some { flib = lib; fsym = sym; ftrusted = false; fvariadic = !variadic; fblocking = blocking } }
+            fn_table = None; fn_pub = pub; fn_bounds = []; fn_foreign = Some { flib = lib; fsym = sym; ftrusted = false; fvariadic = !variadic; fblocking = blocking };
+            fn_deprecated = None }
         :: !items
     end;
+    (match !items with x :: rest -> items := attach st attrs x :: rest | [] -> ());
     (* one declaration per line (or separated by `;`) *)
     if not (accept_sym st ";" || is_sym st "}" || cur_nl st) then fail (peek st) "a new line after a foreign declaration"
   done;
@@ -1251,6 +1406,15 @@ let parse_file file src : file =
   let st = { toks; pos = 0; file; depth = 0; src } in
   let items = ref [] and uses = ref [] in
   while cur st <> EOF do
+    let attrs = parse_attrs st in
+    (match attrs with
+     | [] -> ()
+     | a :: _ -> (
+       match cur st with
+       | EOF -> fail (peek st) "a declaration after the attribute"
+       | KW "use" -> attr_fatal "E0126" a.a_span "an attribute goes before a declaration, not a `use`"
+       | IDENT "foreign" -> attr_fatal "E0126" a.a_span "an attribute goes before a declaration inside the foreign block, not the block"
+       | _ -> ()));
     if is_kw st "use" then begin
       skip st;
       let m, msp = expect_ident st in
@@ -1259,12 +1423,12 @@ let parse_file file src : file =
     else if is_kw st "pub" then begin
       skip st;
       match cur st with
-      | KW ("fn" | "struct" | "enum" | "interface") | IDENT "type" -> items := set_pub (parse_item st) :: !items
+      | KW ("fn" | "struct" | "enum" | "interface") | IDENT "type" -> items := attach st attrs (set_pub (parse_item st)) :: !items
       | _ -> fail (peek st) "`fn`, `struct`, `enum`, `interface` or `type` after `pub`"
     end
     else if (match cur st with IDENT "foreign" -> (match next st with STR _ -> true | _ -> false) | _ -> false) then
       items := List.rev_append (parse_foreign st) !items
-    else items := parse_item st :: !items
+    else items := attach st attrs (parse_item st) :: !items
   done;
   { uses = List.rev !uses; items = List.rev !items }
 

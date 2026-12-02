@@ -1,0 +1,6 @@
+use json
+use lib
+
+fn main() {
+    let _ = json.encode(lib.S { x: 1, y: 2 })
+}

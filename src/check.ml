@@ -193,6 +193,32 @@ let held t =
 
 let err ctx ?notes ?fix code span msg = ctx.diags <- Diag.make ?notes ?fix code span msg :: ctx.diags
 
+(* W0003. The items written `@deprecated("msg")`, by key: a function's or
+   type's qualified name (`m.load`, `Config`), a method `Type::name`, a field
+   `Struct.field`, a variant `Enum.Variant`; each to its message and the file
+   that declares it. *)
+let deprecated : (string, string * string) Hashtbl.t = Hashtbl.create 8
+
+(* the uses reported, so a use the checker reaches twice warns once *)
+let deprecated_seen : (string * Span.t, unit) Hashtbl.t = Hashtbl.create 8
+
+(* A use of [key] at [sp], named [what]: W0003 when [key] is deprecated and
+   the use is in another file than its declaration. *)
+(* the function being checked ("" for declarations) *)
+let cur_fn = ref ""
+
+let deprecated_use ctx ~what ~key (sp : Span.t) =
+  match Hashtbl.find_opt deprecated key with
+  (* the conversions json, yaml and sql derive (`json.to$N`) are not uses
+     anyone wrote *)
+  | Some (msg, file) when sp.file <> file && not (String.contains !cur_fn '$') && not (Hashtbl.mem deprecated_seen (key, sp)) ->
+    Hashtbl.replace deprecated_seen (key, sp) ();
+    ctx.diags <- Diag.make ~severity:Diag.Warning "W0003" sp (sprintf "`%s` is deprecated: %s" what msg) :: ctx.diags
+  | _ -> ()
+
+(* an item's name without its module: `load` for `m.load` *)
+let short n = match String.rindex_opt n '.' with Some i -> String.sub n (i + 1) (String.length n - i - 1) | None -> n
+
 (* How deep each rule looks into a type (Types.refused). Equality refuses
    shared state, functions and `dyn` values anywhere in the type, and a
    capability written at its top (one held anywhere is [held]'s). Printing
@@ -327,6 +353,7 @@ let rec resolve ctx env (te : ty_expr) : ty =
       ~notes:[ sprintf "use it on a type parameter: `fn f[T: %s](x: T)`" i ];
     TErr
   | TyName ("dyn", [ { tdesc = TyName (i, args); tspan } ]) ->
+    deprecated_use ctx ~what:(short i) ~key:i tspan;
     if Hashtbl.mem ifaces i then (match bound_args ctx env i args tspan with Some a -> TDyn (i, a) | None -> TErr)
     else begin
       did_you_mean ctx "E0102" tspan (sprintf "unknown interface `%s`" i) i (List.of_seq (Hashtbl.to_seq_keys ifaces));
@@ -384,6 +411,7 @@ let rec resolve ctx env (te : ty_expr) : ty =
         in
         match gen with
         | Some g ->
+          deprecated_use ctx ~what:(short n) ~key:n te.tspan;
           if want (List.length g) then begin
             add_type_bounds n args' te.tspan;
             TNamed (n, args')
@@ -417,7 +445,9 @@ and bound_args ctx env i args sp =
 (* A bound on a type parameter: `Shape`, `Ordered`, `Container[Int]`. *)
 and resolve_bound ctx env (b : ty_expr) : bound option =
   match b.tdesc with
-  | TyName (i, args) when Hashtbl.mem ifaces i -> Option.map (fun a -> (i, a)) (bound_args ctx env i args b.tspan)
+  | TyName (i, args) when Hashtbl.mem ifaces i ->
+    deprecated_use ctx ~what:(short i) ~key:i b.tspan;
+    Option.map (fun a -> (i, a)) (bound_args ctx env i args b.tspan)
   | TyName (i, _) ->
     did_you_mean ctx "E0102" b.tspan (sprintf "unknown interface `%s`" i) i (List.of_seq (Hashtbl.to_seq_keys ifaces));
     None
@@ -541,8 +571,8 @@ let compared : (Span.t * ty * string) list ref = ref []
    in the function being checked, the generic functions it uses with their
    type arguments, and, once every body is checked, the parameters each
    function compares itself and through the generic functions it calls. A
-   use whose type argument has no equality is then refused (E0201). *)
-let cur_fn = ref ""
+   use whose type argument has no equality is then refused (E0201).
+   [cur_fn], the function being checked, is declared above, by W0003. *)
 let eq_types : ty list ref = ref []
 let uses_here : (Span.t * string * (string * ty) list) list ref = ref []
 let compares_direct : (string, string list) Hashtbl.t = Hashtbl.create 16
@@ -644,6 +674,14 @@ let source_of (sp : Span.t) =
   match Source.text sp.file with
   | Some src when sp.hi <= String.length src -> String.sub src sp.lo (sp.hi - sp.lo)
   | _ -> ""
+
+(* [k] as a string literal the lexer reads back as [k]. *)
+let quote_key k =
+  let b = Buffer.create (String.length k + 2) in
+  Buffer.add_char b '"';
+  String.iter (fun c -> (match c with '\\' | '"' | '{' -> Buffer.add_char b '\\' | _ -> ()); Buffer.add_char b c) k;
+  Buffer.add_char b '"';
+  Buffer.contents b
 
 (* The fix that takes the `mut` off argument [a], `mut x`. *)
 let remove_mut (a : expr) (x : expr) =
@@ -1388,6 +1426,7 @@ and check_var ctx f e n sp =
         ~notes:[ sprintf "a `mut` argument is a place, which only a direct call can pass: call `%s(...)` by name" n ];
       TErr
     | Some s ->
+      deprecated_use ctx ~what:(short n) ~key:n sp;
       let env, t = instantiate s in
       e.einst <- env;
       add_bounds n env sp;
@@ -1395,6 +1434,7 @@ and check_var ctx f e n sp =
     | None -> (
       match Option.map (fun _ -> variant_scope ctx n sp.file) (Hashtbl.find_opt ctx.owners n) with
       | Some [ en ] ->
+        deprecated_use ctx ~what:n ~key:(en ^ "." ^ n) sp;
         (* name the enum when the variant name alone would be ambiguous to the backends *)
         if List.length (Hashtbl.find ctx.owners n) > 1 then
           e.edesc <- EField ({ edesc = EVar en; espan = sp; ety = TErr; einst = []; ecallee = None }, n, sp);
@@ -1763,7 +1803,7 @@ and check_field ctx f e recv name nsp =
   match recv.edesc with
   | EVar en when not (is_local f en) && Hashtbl.mem ctx.enums en ->
     let vs = Hashtbl.find ctx.variants en in
-    if List.mem_assoc name vs then ctor_ty ctx en name nsp
+    if List.mem_assoc name vs then (deprecated_use ctx ~what:name ~key:(en ^ "." ^ name) nsp; ctor_ty ctx en name nsp)
     else begin
       did_you_mean ctx "E0104" nsp (sprintf "enum `%s` has no variant `%s`" en name) name (List.map fst vs);
       TErr
@@ -1788,7 +1828,7 @@ and field_of ctx f e recv t name nsp =
     | TNamed (n, args) when Hashtbl.mem ctx.sfields n -> (
       let fs = struct_fields ctx n args in
       match List.assoc_opt name fs with
-      | Some ft -> ft
+      | Some ft -> deprecated_use ctx ~what:name ~key:(n ^ "." ^ name) nsp; ft
       | None when mut_method ctx t name nsp.file -> mut_value ctx name nsp
       | None ->
         let notes = if Hashtbl.mem ctx.fns (n ^ "::" ^ name) then [ sprintf "`%s` is a method; call it with parentheses: `.%s()`" name name ] else [] in
@@ -2009,6 +2049,7 @@ and check_method_value ?rt ctx f e recv name nsp args =
     | _ -> check_args ctx f args; TErr)
   | TNamed (n, _) when Hashtbl.mem ctx.fns (n ^ "::" ^ name) && builtin_tname rt = None -> (
     (* a method: `fn name(self: T, ...)`, called with the receiver first *)
+    deprecated_use ctx ~what:name ~key:(n ^ "::" ^ name) nsp;
     let env, t = instantiate (Hashtbl.find ctx.fns (n ^ "::" ^ name)) in
     e.einst <- env;
     add_bounds (n ^ "::" ^ name) env nsp;
@@ -2530,6 +2571,7 @@ and check_struct_lit ctx f name nsp fields sp =
     List.iter (fun (_, _, e) -> ignore (check_expr ctx f e)) fields;
     TErr
   | Some decl_fields ->
+    deprecated_use ctx ~what:(short name) ~key:name nsp;
     let gen = (Hashtbl.find ctx.structs name).st_gen in
     let targs = List.map (fun _ -> fresh ()) gen in
     add_type_bounds name targs nsp;
@@ -2540,7 +2582,7 @@ and check_struct_lit ctx f name nsp fields sp =
         if Hashtbl.mem seen fname then err ctx "E0106" fsp (sprintf "field `%s` is set twice" fname);
         Hashtbl.replace seen fname ();
         match List.assoc_opt fname decl_fields with
-        | Some ft -> expect ctx f e (subst env ft)
+        | Some ft -> deprecated_use ctx ~what:fname ~key:(name ^ "." ^ fname) fsp; expect ctx f e (subst env ft)
         | None ->
           let notes =
             match promote ctx ~fields:true name fname with
@@ -2613,7 +2655,7 @@ and check_with ctx f base fields sp =
         if Hashtbl.mem seen fname then err ctx "E0106" fsp (sprintf "field `%s` is set twice" fname);
         Hashtbl.replace seen fname ();
         match List.assoc_opt fname decl_fields with
-        | Some ft -> expect ctx f x (subst env ft)
+        | Some ft -> deprecated_use ctx ~what:fname ~key:(name ^ "." ^ fname) fsp; expect ctx f x (subst env ft)
         | None ->
           did_you_mean ctx "E0103" fsp (sprintf "struct `%s` has no field `%s`" name fname) fname (List.map fst decl_fields);
           ignore (check_expr ctx f x))
@@ -2753,6 +2795,7 @@ and check_pat ctx f t p =
       else did_you_mean ctx "E0102" nsp (sprintf "unknown struct `%s`" name) name (List.of_seq (Hashtbl.to_seq_keys ctx.sfields));
       skip ()
     | Some decl_fields ->
+      deprecated_use ctx ~what:(short name) ~key:name nsp;
       let gen = (Hashtbl.find ctx.structs name).st_gen in
       let targs = List.map (fun _ -> fresh ()) gen in
       unify_at ctx p.pspan t (TNamed (name, targs));
@@ -2763,7 +2806,7 @@ and check_pat ctx f t p =
           if Hashtbl.mem seen fname then err ctx "E0106" fsp (sprintf "field `%s` is matched twice" fname);
           Hashtbl.replace seen fname ();
           match List.assoc_opt fname decl_fields with
-          | Some ft -> check_pat ctx f (subst env ft) q
+          | Some ft -> deprecated_use ctx ~what:fname ~key:(name ^ "." ^ fname) fsp; check_pat ctx f (subst env ft) q
           | None ->
             did_you_mean ctx "E0103" fsp (sprintf "struct `%s` has no field `%s`" name fname) fname (List.map fst decl_fields);
             check_pat ctx f TErr q)
@@ -2855,6 +2898,7 @@ and check_pat ctx f t p =
           v (List.map fst (Hashtbl.find ctx.variants en));
         skip ()
       | Some payload ->
+        deprecated_use ctx ~what:v ~key:(en ^ "." ^ v) p.pspan;
         let gen = (Hashtbl.find ctx.enums en).en_gen in
         let targs = List.map (fun _ -> fresh ()) gen in
         unify_at ctx p.pspan t (TNamed (en, targs));
@@ -3591,11 +3635,26 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
   Hashtbl.reset fn_kinds;
   Hashtbl.reset iface_gen;
   Hashtbl.reset type_bounds;
+  Hashtbl.reset deprecated;
+  Hashtbl.reset deprecated_seen;
   pending := [];
   (* bound checks of the types in declarations, made once every method is known *)
   let deferred = ref [] in
   let take_pending bounds = deferred := (bounds, !pending) :: !deferred; pending := [] in
   let items = Prelude.items () @ user_items in
+  let deprecate key = Option.iter (fun (msg, (asp : Span.t)) -> Hashtbl.replace deprecated key (msg, asp.file)) in
+  List.iter
+    (function
+      | IFn d -> deprecate d.fn_name d.fn_deprecated
+      | IStruct s ->
+        deprecate s.st_name s.st_deprecated;
+        List.iter (fun (f, d) -> deprecate (s.st_name ^ "." ^ f) (Some d)) s.st_field_deprecated
+      | IEnum e ->
+        deprecate e.en_name e.en_deprecated;
+        List.iter (fun (v, d) -> deprecate (e.en_name ^ "." ^ v) (Some d)) e.en_var_deprecated
+      | IIface i -> deprecate i.if_name i.if_deprecated
+      | IType _ -> () (* expanded when modules load, which reports its uses *))
+    items;
   let type_defined n = Hashtbl.mem ctx.structs n || Hashtbl.mem ctx.enums n || List.mem n builtin_types in
   (* a type of the program's own named like a built-in one: the built-in
      types, the capabilities, and the types of the prelude *)
@@ -3733,6 +3792,25 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
                | Some _ -> ()
                | None -> Hashtbl.replace owners k f)
              s.st_fields);
+        (* W0004: a key written `as "key"`, the old form of `@key("key")` *)
+        List.iter
+          (fun (f, (fsp : Span.t), (te : ty_expr)) ->
+            match List.assoc_opt f s.st_keys with
+            | Some (k, (ksp : Span.t)) when not (List.mem_assoc f s.st_key_attrs) ->
+              let gap = source_of { ksp with lo = te.tspan.hi; hi = ksp.lo } in
+              let spaces = let n = ref 0 in while !n < String.length gap && (gap.[!n] = ' ' || gap.[!n] = '\t') do incr n done; !n in
+              let lit = match source_of ksp with "" -> quote_key k | s -> s in
+              ctx.diags <-
+                Diag.make ~severity:Diag.Warning "W0004" { ksp with lo = te.tspan.hi + spaces }
+                  (sprintf "`as %s` is now written `@key(%s)`" lit lit)
+                  ~fix:
+                    { Diag.fmsg = sprintf "write it `@key(%s)`" lit;
+                      edits =
+                        [ { Diag.at = { fsp with hi = fsp.lo }; replacement = sprintf "@key(%s) " lit };
+                          { Diag.at = { ksp with lo = te.tspan.hi }; replacement = "" } ] }
+                :: ctx.diags
+            | _ -> ())
+          s.st_fields;
         Hashtbl.replace ctx.sfields s.st_name fs;
         take_pending (own_bounds s.st_name)
       | IEnum e ->

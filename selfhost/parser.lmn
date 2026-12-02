@@ -1388,6 +1388,216 @@ fn parse_ret(p: Parser) -> Parsed[Option[ast.TyExpr]] {
 // One item. `number` is what a test or benchmark here would be numbered:
 // they are named `test#1`, `bench#2`, ..., which source cannot write, so
 // they cannot be called.
+// ---------- attributes ----------
+
+// `@name("arg", ...)` before an item, a struct field, an enum variant or an
+// interface method, on the same line or the lines above. The set is closed
+// (SPEC 4): each attribute says where it may go and what it takes, and its
+// meaning lands in the declaration's own fields.
+struct Attr {
+    name: Str,
+    span: ast.Span,
+    // its arguments, each a literal token
+    args: List[lexer.Token],
+}
+
+fn attr_usage(name: Str) -> Str {
+    if name == "key" { "`@key` takes one string: `@key(\"name\")`" } else { "`@deprecated` takes one string: `@deprecated(\"message\")`" }
+}
+
+fn edit_distance(a: Str, b: Str) -> Int {
+    let x = a.bytes()
+    let y = b.bytes()
+    let mut prev: List[Int] = []
+    for j in 0..<y.len() + 1 {
+        prev.push(j)
+    }
+    for i in 1..<x.len() + 1 {
+        let mut row: List[Int] = [i]
+        for j in 1..<y.len() + 1 {
+            let c = if x[i - 1] == y[j - 1] { 0 } else { 1 }
+            row.push((prev[j] + 1).min(row[j - 1] + 1).min(prev[j - 1] + c))
+        }
+        prev = row
+    }
+    prev[y.len()]
+}
+
+// The one string an attribute takes, and where it is written.
+fn attr_string(p: Parser, a: Attr) -> Result[(Str, ast.Span), ParseError] {
+    let what = if a.name == "key" { "a field's key" } else { "`@{a.name}`'s message" }
+    if a.args.len() != 1 {
+        return Err(error("E0128", a.span, attr_usage(a.name)))
+    }
+    let t = a.args[0]
+    let sp = p.span_of(t)
+    let multiline = t.lo + 3 <= p.src.len() && p.src.slice(t.lo, t.lo + 3) == "\"\"\""
+    match t.kind {
+        StrLit(_) if multiline => Err(error("E0128", sp, "{what} is written on one line")),
+        StrLit([Lit(s)]) if s != "" => Ok((s, sp)),
+        StrLit([]) => Err(error("E0128", sp, "{what} cannot be empty")),
+        StrLit(_) => Err(error("E0128", sp, "{what} must be a plain string, without interpolation")),
+        _ => Err(error("E0128", a.span, attr_usage(a.name))),
+    }
+}
+
+// One argument of attribute `name`: a literal.
+fn attr_arg(p: Parser, name: Str) -> Parsed[lexer.Token] {
+    let t = p.tok()
+    match t.kind {
+        StrLit(_) | IntLit(_) | Keyword("true" | "false") => Ok((t, p.skip())),
+        _ => Err(error("E0128", p.span_of(t), attr_usage(name)).note("an attribute's arguments are literals: a plain string, an integer, `true` or `false`")),
+    }
+}
+
+// The arguments after `(`, as comma_list reads a list.
+fn attr_args(p: Parser, name: Str) -> Parsed[List[lexer.Token]] {
+    let mut p = p
+    let mut args: List[lexer.Token] = []
+    while !p.is_sym(")") {
+        let (t, next) = attr_arg(p, name)?
+        args.push(t)
+        p = next
+        if p.is_sym(",") {
+            p = p.skip()
+        } else if !p.is_sym(")") && !p.nl() {
+            return Err(p.expected("`,` or `)`"))
+        }
+    }
+    Ok((args, p.skip()))
+}
+
+// The attributes at the current token, if any: each a known name, given
+// once, with the arguments it takes.
+fn parse_attrs(p: Parser) -> Parsed[List[Attr]] {
+    let mut p = p
+    let mut attrs: List[Attr] = []
+    while p.is_sym("@") {
+        let at = p.tok()
+        let q = p.skip()
+        let nt = q.tok()
+        let both = { p.span_of(at) with hi: nt.hi }
+        let name = match nt.kind {
+            Ident(n) | Keyword(n) if nt.lo == at.hi => n,
+            Ident(_) | Keyword(_) if !nt.nl => {
+                return Err(error("E0003", both, "an attribute is `@` and its name, with no space between, as in `@deprecated(\"message\")`"))
+            },
+            _ => {
+                return Err(error("E0003", p.span_of(at), "an attribute is `@` and its name, as in `@deprecated(\"message\")`"))
+            },
+        }
+        if name != "deprecated" && name != "key" {
+            let near = ["deprecated", "key"].filter(|k| edit_distance(name, k) <= 2)
+            let e = error("E0125", both, "unknown attribute `@{name}`")
+            let e = if near.is_empty() { e } else { e.note("did you mean `{near[0]}`?") }
+            return Err(e.note("the attributes are `@deprecated(\"message\")` and `@key(\"name\")`"))
+        }
+        let q = q.skip()
+        let (args, hi, q) = if q.is_sym("(") && !q.nl() {
+            let (args, after) = attr_args(q.skip(), name)?
+            (args, after.last_span().hi, after)
+        } else {
+            ([], nt.hi, q)
+        }
+        let a = Attr { name, span: { p.span_of(at) with hi }, args }
+        let _ = attr_string(p, a)?
+        if attrs.any(|b| b.name == name) {
+            return Err(error("E0127", a.span, "`@{name}` is given twice").note("an attribute is given at most once on one declaration"))
+        }
+        attrs.push(a)
+        p = q
+    }
+    Ok((attrs, p))
+}
+
+// What attributes are on, for checking where each may go.
+enum Place {
+    AtFn,
+    AtTest,
+    AtStruct,
+    AtEnum,
+    AtIface,
+    AtAlias,
+    AtField,
+    AtEmbed(Str),
+    AtVariant,
+    AtMethod,
+}
+
+// The meaning of some attributes on one declaration: the `@deprecated`
+// message and attribute span, and the `@key` key, its string's span and the
+// attribute's span.
+struct Applied {
+    deprecated: Option[(Str, ast.Span)],
+    key: Option[(Str, ast.Span, ast.Span)],
+}
+
+fn apply_attrs(p: Parser, place: Place, attrs: List[Attr]) -> Result[Applied, ParseError] {
+    let not_here = "`@deprecated` goes on a function, a type, a field or a variant"
+    let mut out = Applied { deprecated: None, key: None }
+    for a in attrs {
+        let (s, sp) = attr_string(p, a)?
+        if a.name == "key" {
+            match place {
+                AtField => {
+                    out = { out with key: Some((s, sp, a.span)) }
+                },
+                AtEmbed(ty) => {
+                    return Err(error("E0126", a.span, "`@key` goes on a struct field").note("give it a field name to key it, as in `@key(\"key\") {ty.to_lower()}: {ty}`"))
+                },
+                _ => {
+                    return Err(error("E0126", a.span, "`@key` goes on a struct field"))
+                },
+            }
+        } else {
+            match place {
+                AtTest => {
+                    return Err(error("E0126", a.span, not_here).note("a test or bench is never called, so there is nothing to warn about"))
+                },
+                AtEmbed(_) => {
+                    return Err(error("E0126", a.span, not_here).note("an embedded struct is its type; deprecate the type, or give the field a name"))
+                },
+                AtMethod => {
+                    return Err(error("E0126", a.span, not_here).note("an interface method cannot be deprecated yet: deprecate the interface, or the methods of the types that have it"))
+                },
+                _ => {
+                    out = { out with deprecated: Some((s, a.span)) }
+                },
+            }
+        }
+    }
+    Ok(out)
+}
+
+// `item` with the meaning of the attributes written before it.
+fn attach(p: Parser, attrs: List[Attr], item: ast.Item) -> Result[ast.Item, ParseError] {
+    if attrs.is_empty() {
+        return Ok(item)
+    }
+    match item {
+        IFn(d) => {
+            let a = apply_attrs(p, if d.test.is_some() { AtTest } else { AtFn }, attrs)?
+            Ok(IFn({ d with deprecated: a.deprecated }))
+        },
+        IStruct(s) => {
+            let a = apply_attrs(p, AtStruct, attrs)?
+            Ok(IStruct({ s with deprecated: a.deprecated }))
+        },
+        IEnum(e) => {
+            let a = apply_attrs(p, AtEnum, attrs)?
+            Ok(IEnum({ e with deprecated: a.deprecated }))
+        },
+        IIface(i) => {
+            let a = apply_attrs(p, AtIface, attrs)?
+            Ok(IIface({ i with deprecated: a.deprecated }))
+        },
+        IType(t) => {
+            let a = apply_attrs(p, AtAlias, attrs)?
+            Ok(IType({ t with deprecated: a.deprecated }))
+        },
+    }
+}
+
 fn parse_item(p: Parser, number: Int) -> Parsed[ast.Item] {
     let t = p.tok()
     match (t.kind, p.next_kind()) {
@@ -1404,7 +1614,7 @@ fn parse_item(p: Parser, number: Int) -> Parsed[ast.Item] {
             let (name, p) = p.skip().expect_ident()?
             let (generics, p) = plain_generics(p)?
             let (body, p) = parse_type(p.need("=")?)?
-            Ok((IType(ast.AliasDecl { name: name.text, span: name.span, generics, body, public: false }), p))
+            Ok((IType(ast.AliasDecl { name: name.text, span: name.span, generics, body, public: false, deprecated: None }), p))
         },
         _ => Err(p.unexpected(t, "an item (`fn`, `struct`, `enum`, `interface` or `type`)")),
     }
@@ -1439,6 +1649,7 @@ fn parse_test(p: Parser, kind: Str, number: Int) -> Parsed[ast.FnDecl] {
         public: false,
         bounds: [],
         foreign: None,
+        deprecated: None,
     }
     Ok((d, p))
 }
@@ -1508,6 +1719,7 @@ fn parse_fn(p: Parser) -> Parsed[ast.Item] {
         public: false,
         bounds: bounds(gs),
         foreign: None,
+        deprecated: None,
     }
     Ok((IFn(d), p))
 }
@@ -1525,6 +1737,7 @@ fn parse_struct(p: Parser) -> Parsed[ast.Item] {
         embeds: fields.filter(|f| f.embedded).map(|f| f.field.name),
         public: false,
         foreign: None,
+        deprecated: None,
     }
     Ok((IStruct(d), p))
 }
@@ -1537,10 +1750,25 @@ struct StructField {
 // A field is `name: Type`, or a bare struct type that is embedded: `User`,
 // `auth.User`, `Pair[Int]`, stored as a field named `User`.
 fn struct_field(p: Parser) -> Parsed[StructField] {
+    let (attrs, p) = parse_attrs(p)?
     if is_symbol(p.next_kind(), ":") || !starts_embedded(p) {
         let (f, p) = typed_field(p)?
         let (f, p) = field_key(f, p)?
-        return Ok((StructField { field: f, embedded: false }, p))
+        let a = apply_attrs(p, AtField, attrs)?
+        // `@key` fills the key `as` does
+        let f = match a.key {
+            Some((k, ksp, asp)) => {
+                match f.key {
+                    Some((_, s)) => {
+                        return Err(error("E0127", s, "the field's key is given twice, by `@key` and by `as`").note("write it once, as `@key(\"key\")`"))
+                    },
+                    None => {},
+                }
+                { f with key: Some((k, ksp)), key_attr: Some(asp) }
+            },
+            None => f,
+        }
+        return Ok((StructField { field: { f with deprecated: a.deprecated }, embedded: false }, p))
     }
     let (ty, p) = parse_type(p)?
     let name = match ty.desc {
@@ -1552,7 +1780,8 @@ fn struct_field(p: Parser) -> Parsed[StructField] {
         let lower = name.to_lower()
         return Err(error("E0003", p.span_of(p.tok()), "an embedded struct has no key: its fields are the outer struct's").note("give it a field name to key it, as in `{lower}: {name} as \"key\"`"))
     }
-    Ok((StructField { field: ast.Field { name, span: ty.span, ty, key: None }, embedded: true }, p))
+    let _ = apply_attrs(p, AtEmbed(name), attrs)?
+    Ok((StructField { field: ast.Field { name, span: ty.span, ty, key: None, key_attr: None, deprecated: None }, embedded: true }, p))
 }
 
 // `as "key"` on the field's line: the field's key outside Limen. On the
@@ -1591,31 +1820,35 @@ fn starts_embedded(p: Parser) -> Bool {
 fn typed_field(p: Parser) -> Parsed[ast.Field] {
     let (f, p) = p.expect_ident()?
     let (ty, p) = parse_type(p.need(":")?)?
-    Ok((ast.Field { name: f.text, span: f.span, ty, key: None }, p))
+    Ok((ast.Field { name: f.text, span: f.span, ty, key: None, key_attr: None, deprecated: None }, p))
 }
 
 fn parse_enum(p: Parser) -> Parsed[ast.Item] {
     let (name, p) = p.skip().expect_ident()?
     let (gs, p) = bounded_generics(p)?
     let (variants, p) = comma_list(p.need("\{")?, "\}", parse_variant)?
-    Ok((IEnum(ast.EnumDecl { name: name.text, span: name.span, generics: names(gs), variants, bounds: bounds(gs), public: false }), p))
+    Ok((IEnum(ast.EnumDecl { name: name.text, span: name.span, generics: names(gs), variants, bounds: bounds(gs), public: false, deprecated: None }), p))
 }
 
 fn parse_variant(p: Parser) -> Parsed[ast.Variant] {
+    let (attrs, p) = parse_attrs(p)?
     let (v, p) = p.expect_ident()?
     let (payload, p) = if p.is_sym("(") { comma_list(p.skip(), ")", parse_type)? } else { ([], p) }
-    Ok((ast.Variant { name: v.text, span: v.span, payload }, p))
+    let a = apply_attrs(p, AtVariant, attrs)?
+    Ok((ast.Variant { name: v.text, span: v.span, payload, deprecated: a.deprecated }, p))
 }
 
 fn parse_interface(p: Parser) -> Parsed[ast.Item] {
     let (name, p) = p.skip().expect_ident()?
     let (generics, p) = plain_generics(p)?
     let (methods, p) = comma_list(p.need("\{")?, "\}", parse_method)?
-    Ok((IIface(ast.IfaceDecl { name: name.text, span: name.span, generics, methods, public: false }), p))
+    Ok((IIface(ast.IfaceDecl { name: name.text, span: name.span, generics, methods, public: false, deprecated: None }), p))
 }
 
 // `fn name(self, x: T) -> R` in an interface.
 fn parse_method(p: Parser) -> Parsed[ast.Method] {
+    let (attrs, p) = parse_attrs(p)?
+    let _ = apply_attrs(p, AtMethod, attrs)?
     if !p.is_kw("fn") {
         return Err(p.expected("`fn name(self, ...)` in an interface"))
     }
@@ -1659,13 +1892,15 @@ fn parse_foreign(p: Parser) -> Parsed[List[ast.Item]] {
         if p.at_end() {
             return Err(p.expected("`\}` to end the foreign block"))
         }
+        let (attrs, after) = parse_attrs(p)?
+        p = after
         let public = p.is_kw("pub")
         let q = if public { p.skip() } else { p }
         // `blocking fn`: a word only here, not a keyword
         let blocking = q.is_word("blocking") && q.skip().is_kw("fn")
         let q = if blocking { q.skip() } else { q }
         let (item, next) = if q.is_kw("struct") { foreign_struct(q, lib, public)? } else { foreign_fn(q, lib, public, blocking)? }
-        items.push(item)
+        items.push(attach(p, attrs, item)?)
         // one declaration per line (or separated by `;`)
         if next.is_sym(";") {
             p = next.skip()
@@ -1684,7 +1919,7 @@ fn foreign_struct(p: Parser, lib: Str, public: Bool) -> Parsed[ast.Item] {
         return Err(error("E0003", p.span(), "a foreign struct cannot have type parameters"))
     }
     let (fields, p) = comma_list(p.need("\{")?, "\}", typed_field)?
-    let d = ast.StructDecl { name: name.text, span: name.span, generics: [], fields, bounds: [], embeds: [], public, foreign: Some(ast.ForeignStruct { lib, types: fields.map(|f| f.ty) }) }
+    let d = ast.StructDecl { name: name.text, span: name.span, generics: [], fields, bounds: [], embeds: [], public, foreign: Some(ast.ForeignStruct { lib, types: fields.map(|f| f.ty) }), deprecated: None }
     Ok((IStruct(d), p))
 }
 
@@ -1736,6 +1971,7 @@ fn foreign_fn(p: Parser, lib: Str, public: Bool, blocking: Bool) -> Parsed[ast.I
         public,
         bounds: [],
         foreign: Some(ast.Foreign { lib, sym, variadic: sig.variadic, trusted: false, blocking }),
+        deprecated: None,
     }
     Ok((IFn(d), p))
 }
@@ -1835,6 +2071,20 @@ fn parse_tokens(src: Str, file: Int) -> Result[ast.File, ParseError] {
     let mut items: List[ast.Item] = []
     let mut tests = 0
     while !p.at_end() {
+        let (attrs, q) = parse_attrs(p)?
+        p = q
+        if !attrs.is_empty() {
+            let a = attrs[0]
+            if p.at_end() {
+                return Err(p.expected("a declaration after the attribute"))
+            }
+            if p.is_kw("use") {
+                return Err(error("E0126", a.span, "an attribute goes before a declaration, not a `use`"))
+            }
+            if p.is_word("foreign") {
+                return Err(error("E0126", a.span, "an attribute goes before a declaration inside the foreign block, not the block"))
+            }
+        }
         if p.is_kw("use") {
             let (m, next) = p.skip().expect_ident()?
             uses.push(m)
@@ -1845,7 +2095,7 @@ fn parse_tokens(src: Str, file: Int) -> Result[ast.File, ParseError] {
                 return Err(q.expected("`fn`, `struct`, `enum`, `interface` or `type` after `pub`"))
             }
             let (item, next) = parse_item(q, tests + 1)?
-            items.push(set_public(item))
+            items.push(attach(p, attrs, set_public(item))?)
             p = next
         } else if starts_foreign(p) {
             let (declared, next) = parse_foreign(p)?
@@ -1855,7 +2105,7 @@ fn parse_tokens(src: Str, file: Int) -> Result[ast.File, ParseError] {
             if is_test(item) {
                 tests = tests + 1
             }
-            items.push(item)
+            items.push(attach(p, attrs, item)?)
             p = next
         }
     }

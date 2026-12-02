@@ -222,7 +222,7 @@ let rec coders st t : string * string =
         IFn
           { fn_name = name; fn_span = st.sp; fn_gen = gen; fn_params = params; fn_ret = Some ret; fn_body = body;
             fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_pub = false; fn_bounds = [];
-            fn_foreign = None }
+            fn_foreign = None; fn_deprecated = None }
       in
       let prm n t = { prm_name = n; prm_span = st.sp; prm_ty = t; prm_default = None; prm_mut = false } in
       let parts = te st (TyName ("List", [ te st (TyName (jf st "Part", [])) ])) in
@@ -517,7 +517,7 @@ let row_coders st t : string * string =
         IFn
           { fn_name = name; fn_span = st.sp; fn_gen = []; fn_params = params; fn_ret = Some ret; fn_body = body;
             fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_pub = false; fn_bounds = [];
-            fn_foreign = None }
+            fn_foreign = None; fn_deprecated = None }
       in
       let prm n t = { prm_name = n; prm_span = st.sp; prm_ty = t; prm_default = None; prm_mut = false } in
       let value_list = TList (TNamed (jf st "Value", [])) in
@@ -624,7 +624,7 @@ let expand ?json ?yaml ?(rows = []) (items : item list) : (item list * Diag.t li
       IFn
         { fn_name = w; fn_span = sp; fn_gen = []; fn_params = params; fn_ret = Some ret; fn_body = body;
           fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_pub = false; fn_bounds = [];
-          fn_foreign = None }
+          fn_foreign = None; fn_deprecated = None }
     in
     (* the type a use converts, or an E0212 when it is not known *)
     let known st (e : expr) what note =

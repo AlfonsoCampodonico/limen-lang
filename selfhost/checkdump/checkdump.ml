@@ -119,7 +119,7 @@ let () =
     let roots = match pkg with Some p -> List.map (fun (r, full, _) -> (r, full)) p.embed_roots | None -> [] in
     match Modules.load ~deps ~root ~roots path src with
     | [], (_ :: _ as ds) -> List.iter load_diag ds
-    | items, _ ->
+    | items, loading ->
       let ds, infos = Check.check_program items in
       (* then the capability checks, as Modules.load_and_check makes them:
          the checker's errors, or else the first of the package checks that
@@ -129,7 +129,7 @@ let () =
       let ds = if ds = [] then Package.enforce ~std:true (Lazy.force Package.std_manifest) !Modules.std_loaded infos else ds in
       let ds = match pkg with Some p when ds = [] -> Package.enforce p !Modules.module_pkg infos | _ -> ds in
       let ds = match pkg with Some p when ds = [] -> Package.check_foreign_lock p (Modules.c_users items) | _ -> ds in
-      List.iter check_diag (ds @ warnings);
+      List.iter check_diag (ds @ loading @ warnings);
       List.iter caps_line infos;
       List.iter
         (fun it ->

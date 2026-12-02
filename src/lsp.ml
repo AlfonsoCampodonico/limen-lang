@@ -79,9 +79,9 @@ let parses = Modules.parse_cache ()
 let load_program path text =
   match Modules.load ~cache:parses path text with
   | [], (_ :: _ as ds) -> ([], ds)
-  | items, _ ->
+  | items, loading ->
     let ds, _ = Check.check_program items in
-    (Embed.user_items items, ds)
+    (Embed.user_items items, loading @ ds)
 
 let analyze path text =
   match load_program path text with
@@ -186,7 +186,7 @@ let hover_items text items =
   List.iter
     (function
       | IFn d ->
-        add d.fn_span (match d.fn_test with Some n -> test_label d n | None -> fn_signature text d);
+        add d.fn_span (match d.fn_test with Some n -> test_label d n | None -> Doc.attr_line text d.fn_deprecated ^ fn_signature text d);
         List.iter (fun p -> add p.prm_span ((if p.prm_mut then "mut " else "") ^ p.prm_name ^ ": " ^ slice text p.prm_ty.tspan)) d.fn_params;
         walk_block
           (fun e ->
@@ -233,14 +233,13 @@ let hover_items text items =
         add s.st_span ("struct " ^ s.st_name);
         List.iter
           (fun (f, sp, te) ->
-            let key = match List.assoc_opt f s.st_keys with Some (_, ksp) -> " as " ^ slice text ksp | None -> "" in
-            add sp (if List.mem f s.st_embeds then "embedded " ^ slice text te.tspan else f ^ ": " ^ slice text te.tspan ^ key))
+            add sp (if List.mem f s.st_embeds then "embedded " ^ slice text te.tspan else Doc.field_sig text s f te))
           s.st_fields
       | IEnum e ->
         add e.en_span ("enum " ^ e.en_name);
         List.iter
           (fun (v, sp, tes) ->
-            add sp (if tes = [] then v else v ^ "(" ^ String.concat ", " (List.map (fun te -> slice text te.tspan) tes) ^ ")"))
+            add sp (Doc.variant_sig text e v tes))
           e.en_variants
       | IType a -> add a.ty_span ("type " ^ a.ty_name ^ " = " ^ slice text a.ty_body.tspan))
     items;

@@ -1,0 +1,2 @@
+@deprecated("a") @deprecated("b")
+fn f() {}

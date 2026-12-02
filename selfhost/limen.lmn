@@ -192,7 +192,7 @@ fn front(fs: Fs, place: disk.Place, file: Str) -> Front {
         _ if (json.is_some() || yaml.is_some() || !rows.is_empty()) && c.diags.all(|d| d.warning) => match derive.expand(json, yaml, rows, p.items, c) {
             None => (p, c),
             Some(x) if !x.diags.is_empty() => {
-                let diags = x.diags + c.diags.filter(|d| d.warning)
+                let diags = x.diags.filter(|d| !d.warning) + p.warnings + x.diags.filter(|d| d.warning) + c.diags.filter(|d| d.warning)
                 let p = { p with items: x.items }
                 return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags }
             },
@@ -203,7 +203,9 @@ fn front(fs: Fs, place: disk.Place, file: Str) -> Front {
         },
         _ => (p, c),
     }
-    let diags = caps.check(fs, place, files, files.len() - 1, p.std_manifest, p.std_modules, p.manifest, p.packages, p.items, c)
+    let found = caps.check(fs, place, files, files.len() - 1, p.std_manifest, p.std_modules, p.manifest, p.packages, p.items, c)
+    // the errors, then the loading warnings, then the checker's
+    let diags = found.filter(|d| !d.warning) + p.warnings + found.filter(|d| d.warning)
     Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags }
 }
 

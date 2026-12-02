@@ -311,18 +311,24 @@ pub struct FnDecl {
     public: Bool,
     bounds: List[Bound],
     foreign: Option[Foreign],
+    // `@deprecated("msg")`: the message, and the attribute's span from `@` to `)`
+    deprecated: Option[(Str, Span)],
 }
 
 pub struct Field {
     name: Str,
     span: Span,
     ty: TyExpr,
-    // `name: T as "key"`: the field's key outside Limen, for the json, yaml
-    // and sql conversions, and where its string is written
+    // `@key("key") name: T` or `name: T as "key"`: the field's key outside
+    // Limen, for the json, yaml and sql conversions, and where its string is
+    // written
     key: Option[(Str, Span)],
+    // the `@key` attribute's span; None for a key written with `as`
+    key_attr: Option[Span],
+    deprecated: Option[(Str, Span)],
 }
 
-// A field's key outside Limen: its `as "key"`, or its name.
+// A field's key outside Limen: its `@key("key")` or `as "key"`, or its name.
 pub fn field_key(f: Field) -> Str {
     match f.key {
         Some((k, _)) => k,
@@ -342,6 +348,7 @@ pub struct StructDecl {
     public: Bool,
     // declared in a `foreign "lib" { ... }` block: a C struct
     foreign: Option[ForeignStruct],
+    deprecated: Option[(Str, Span)],
 }
 
 // A C struct: its library, and its field types as written. The module
@@ -356,6 +363,7 @@ pub struct Variant {
     name: Str,
     span: Span,
     payload: List[TyExpr],
+    deprecated: Option[(Str, Span)],
 }
 
 pub struct EnumDecl {
@@ -365,6 +373,7 @@ pub struct EnumDecl {
     variants: List[Variant],
     bounds: List[Bound],
     public: Bool,
+    deprecated: Option[(Str, Span)],
 }
 
 // `fn area(self) -> Float` in an interface; `self` is left out of `params`
@@ -381,6 +390,7 @@ pub struct IfaceDecl {
     generics: List[Str],
     methods: List[Method],
     public: Bool,
+    deprecated: Option[(Str, Span)],
 }
 
 // `type Seen = Map[Str, Int]`
@@ -390,6 +400,7 @@ pub struct AliasDecl {
     generics: List[Str],
     body: TyExpr,
     public: Bool,
+    deprecated: Option[(Str, Span)],
 }
 
 pub enum Item {

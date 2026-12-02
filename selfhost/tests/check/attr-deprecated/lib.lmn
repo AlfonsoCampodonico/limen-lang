@@ -1,0 +1,40 @@
+@deprecated("use load_all")
+pub fn load() -> Int {
+    load() + 0
+}
+
+pub fn load_all() -> Int {
+    load()
+}
+
+pub struct S {
+    @deprecated("use y") x: Int,
+    y: Int,
+}
+
+@deprecated("use S")
+pub struct Old {
+    a: Int,
+}
+
+pub enum E {
+    @deprecated("use B") A,
+    B,
+}
+
+@deprecated("use twice2")
+pub fn twice(self: S) -> Int {
+    self.y * 2
+}
+
+pub fn twice2(self: S) -> Int {
+    self.twice()
+}
+
+@deprecated("use Int")
+pub type Num = Int
+
+@deprecated("use Shape2")
+pub interface Shape {
+    fn area(self) -> Int
+}

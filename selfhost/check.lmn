@@ -61,7 +61,9 @@ fn main(root: Root) -> Int {
     let c = typecheck.check_program(p.items, p.files, p.next_id, methods, p.forwarders)
     let st = c.state
     let files = st_files(p.files) + [diag.Source { path: "<std>/limen.toml", text: "" }]
-    let diags = caps.check(fs, place, files, files.len() - 1, p.std_manifest, p.std_modules, p.manifest, p.packages, p.items, c)
+    let found = caps.check(fs, place, files, files.len() - 1, p.std_manifest, p.std_modules, p.manifest, p.packages, p.items, c)
+    // the errors, then the loading warnings, then the checker's
+    let diags = found.filter(|d| !d.warning) + p.warnings + found.filter(|d| d.warning)
     for d in diags {
         out.print("{if d.warning { "WARNING" } else { "ERROR" }} {d.code} {diag.path_of(files, d.span.file)} {d.span.lo} {d.span.hi}")
         out.print(d.message)

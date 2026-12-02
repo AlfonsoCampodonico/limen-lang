@@ -26,9 +26,8 @@ isep    ::= ws "," ws | sp "\n" ws
 stsep   ::= sp (";" | "\n") ws
 
 # ---------- items ----------
-top      ::= use | "pub" sp1 (fn | struct | enum | interface | alias) | item | foreign
+top      ::= use | (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias) | test | bench | foreign
 use      ::= "use" sp1 ident
-item     ::= fn | struct | enum | test | bench | interface | alias
 # another name for a type: `type Pair[T] = (T, T)`
 alias    ::= "type" sp1 ident sp generics? sp "=" sp type
 interface ::= "interface" sp1 ident sp generics? sp "{" ws (imethod (isep imethod)* (ws ",")?)? ws "}"
@@ -46,7 +45,7 @@ dvalue   ::= "-"? (float | int) | plainstr | "true" | "false" | "None" | "(" ws 
 # `...` makes a function variadic; `= "name"` names the C function;
 # `blocking fn` runs the call off the task's thread.
 foreign  ::= "foreign" sp1 plainstr sp "{" ws (fitem (stsep fitem)* stsep?)? ws "}"
-fitem    ::= ("pub" sp1)? (("blocking" sp1)? ffn | fstruct)
+fitem    ::= (dep asep)? ("pub" sp1)? (("blocking" sp1)? ffn | fstruct)
 ffn      ::= "fn" sp1 ident sp "(" ws fparams? ws ")" (sp "->" sp type)? (sp "=" sp plainstr)?
 fparams  ::= (param isep)* "..." (isep param)* (ws ",")? | param (isep param)* (ws ",")?
 fstruct  ::= "struct" sp1 ident sp "{" ws (param (isep param)* (ws ",")?)? ws "}"
@@ -60,14 +59,24 @@ struct   ::= "struct" sp1 ident sp bgenerics? sp "{" ws (field (isep field)* (ws
 # `as "key"` on the field's line. The grammar wants a space before `as`; the
 # parser also takes none after a bracket (`List[Int]as "k"`), which this
 # grammar refuses on purpose: it is narrower there, never wider.
-field    ::= ident sp ":" sp type (sp1 "as" sp fkey)? | embed
+field    ::= key sp1 (dep sp1)? pfield | dep sp1 (key sp1 pfield | pfield (sp1 "as" sp fkey)?) | pfield (sp1 "as" sp fkey)? | embed
+pfield   ::= ident sp ":" sp type
 # a field's key outside Limen, for json, yaml and sql: a one-line plain
 # string that is not empty
 fkey     ::= "\"" (strchar | escape)+ "\""
 # an embedded struct: its type alone, starting with a capital (`User`, `auth.User`, `Box[Int]`)
 embed    ::= (ident ".")? upper (sp "[" ws typearg (isep typearg)* (ws ",")? ws "]")?
 enum     ::= "enum" sp1 ident sp bgenerics? sp "{" ws (variant (isep variant)* (ws ",")?)? ws "}"
-variant  ::= ident (sp "(" ws type (isep type)* (ws ",")? ws ")")?
+variant  ::= (dep sp1)? ident (sp "(" ws type (isep type)* (ws ",")? ws ")")?
+
+# ---------- attributes ----------
+# Only the two the compiler knows, each with one plain one-line string:
+# `@deprecated("msg")` before a declaration (on its line or the lines
+# above), a field or a variant; `@key("k")` before a field, with no `as`.
+# Each at most once.
+dep      ::= "@deprecated(" fkey ")"
+key      ::= "@key(" fkey ")"
+asep     ::= sp1 | sp "\n" ws
 
 # ---------- types ----------
 type    ::= "dyn" sp1 bound | ident ("." ident)? (sp "[" ws typearg (isep typearg)* (ws ",")? ws "]")? | "(" ws ")" | "(" ws type (isep type)* (ws ",")? ws ")" | "fn" sp "(" ws (type (isep type)* (ws ",")?)? ws ")" (sp "->" sp type)?

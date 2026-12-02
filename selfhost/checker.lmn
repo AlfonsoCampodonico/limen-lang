@@ -601,6 +601,7 @@ fn check_var(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, n: Str, sp:
             return TErr
         },
         Some(s) => {
+            st.deprecated_use(cx, env.short(n), n, sp)
             let (inst, t) = instantiate(mut st, s)
             st.set_inst(e, inst)
             add_bounds(mut st, cx, n, inst, sp)
@@ -611,6 +612,7 @@ fn check_var(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, n: Str, sp:
     if cx.owners.contains(n) {
         match variant_scope(cx, n, sp.file) {
             [en] => {
+                st.deprecated_use(cx, n, en + "." + n, sp)
                 // name the enum when the variant name alone would be
                 // ambiguous to the backends
                 if (cx.owners.get(n) ?? []).len() > 1 {
@@ -1318,6 +1320,7 @@ fn check_field(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: ast
         EVar(en) if !fx.is_local(en) && cx.enums.contains(en) => {
             let vs = cx.variants.get(en) ?? []
             if vs.any(|v| v.0 == name) {
+                st.deprecated_use(cx, name, en + "." + name, nsp)
                 return ctor_ty(mut st, cx, en, name, nsp)
             }
             st.did_you_mean(diag.error("E0104", nsp, "enum `{en}` has no variant `{name}`"), name, vs.map(|v| v.0))
@@ -1351,7 +1354,10 @@ fn field_of(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: ast.Ex
             }
             let fs = struct_fields(st, cx, n, args)
             match fs.find(|f| f.0 == name) {
-                Some(f) => f.1,
+                Some(f) => {
+                    st.deprecated_use(cx, name, n + "." + name, nsp)
+                    f.1
+                },
                 None => match arity {
                     Some(k) => method_value(mut st, cx, fx, e, recv, t, name, nsp, k),
                     None => {
@@ -1807,6 +1813,7 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
         TNamed(n, _) if cx.fns.contains(n + "::" + name) && builtins.type_name(rt).is_none() => {
             // a method: `fn name(self: T, ...)`, called with the receiver first
             let key = n + "::" + name
+            st.deprecated_use(cx, name, key, nsp)
             let (inst, t) = instantiate(mut st, cx.fns.get(key) ?? env.Sig { gen: [], params: [], ret: TErr })
             st.set_inst(e, inst)
             add_bounds(mut st, cx, key, inst, nsp)
@@ -2945,6 +2952,7 @@ fn check_field_inits(mut st: env.State, cx: env.Cx, fx: env.Fx, name: Str, decl:
         }
         match decl.find(|x| x.0 == f.name) {
             Some((_, ft)) => {
+                st.deprecated_use(cx, f.name, name + "." + f.name, f.span)
                 expect(mut st, cx, fx, f.value, st.subst(inst, ft))
             },
             None => {
@@ -2972,6 +2980,7 @@ fn check_struct_lit(mut st: env.State, cx: env.Cx, fx: env.Fx, name: Str, nsp: a
             return TErr
         },
     }
+    st.deprecated_use(cx, env.short(name), name, nsp)
     let gen = cx.structs.get(name).map(|s| s.generics) ?? []
     let targs = st.fresh_list(gen.len())
     st.add_type_bounds(cx, name, targs, nsp)
@@ -3250,6 +3259,7 @@ fn check_struct_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: a
             return check_pats(mut st, cx, fx, fields.map(|_| TErr), fields.map(|f| f.pat))
         },
     }
+    st.deprecated_use(cx, env.short(name), name, nsp)
     let gen = cx.structs.get(name).map(|s| s.generics) ?? []
     let targs = st.fresh_list(gen.len())
     st.unify_at(p.span, t, TNamed(name, targs))
@@ -3263,7 +3273,10 @@ fn check_struct_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: a
             seen.push(f.name)
         }
         let ft = match decl.find(|x| x.0 == f.name) {
-            Some((_, ft)) => st.subst(inst, ft),
+            Some((_, ft)) => {
+                st.deprecated_use(cx, f.name, name + "." + f.name, f.span)
+                st.subst(inst, ft)
+            },
             None => {
                 st.did_you_mean(diag.error("E0103", f.span, "struct `{name}` has no field `{f.name}`"), f.name, decl.map(|x| x.0))
                 TErr
@@ -3374,6 +3387,7 @@ fn check_variant_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: 
             return all_err(mut st, cx, fx, args)
         },
     }
+    st.deprecated_use(cx, v, en + "." + v, p.span)
     let gen = cx.enums.get(en).map(|e| e.generics) ?? []
     let targs = st.fresh_list(gen.len())
     st.unify_at(p.span, t, TNamed(en, targs))

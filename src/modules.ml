@@ -58,6 +58,10 @@ let own_items (items : item list) =
 let errors : Diag.t list ref = ref []
 let err ?(notes = []) code sp msg = errors := Diag.make ~notes code sp msg :: !errors
 
+(* Warnings found while loading (W0003 for an alias, which loading
+   expands), returned beside the items: they never stop a program. *)
+let load_warnings : Diag.t list ref = ref []
+
 (* ---------- loading ---------- *)
 
 (* Text to use instead of a file on disk, by path: the editor's unsaved
@@ -214,6 +218,11 @@ let rec ty ?(seen = []) env (t : ty_expr) : ty_expr =
 and expand ~seen env (m : modinfo) (al : alias_decl) args (t : ty_expr) : ty_expr =
   let key = qual m al.ty_name in
   alias_uses := (key, t.tspan) :: !alias_uses;
+  (* W0003: an alias is expanded here, so the checker never sees its uses *)
+  (match al.ty_deprecated with
+   | Some (msg, asp) when asp.file <> t.tspan.file && not (List.exists (fun (d : Diag.t) -> d.span = t.tspan) !load_warnings) ->
+     load_warnings := Diag.make ~severity:Diag.Warning "W0003" t.tspan (Printf.sprintf "`%s` is deprecated: %s" al.ty_name msg) :: !load_warnings
+   | _ -> ());
   let bad = { t with tdesc = TyName (key, []) } in
   if List.mem key seen then begin
     if not (Hashtbl.mem cyclic key) then begin
@@ -820,6 +829,7 @@ let check_aliases (m : modinfo) =
    Returns the flat program, or the diagnostics. *)
 let load ?cache:c ?(deps = []) ?root ?roots path src : item list * Diag.t list =
   errors := [];
+  load_warnings := [];
   cache := c;
   (* without one (the editor, the agent server), the limen.toml around the
      file decides, as in a build; finding it fetches nothing *)
@@ -947,7 +957,7 @@ let load ?cache:c ?(deps = []) ?root ?roots path src : item list * Diag.t list =
             (List.rev all)
         in
         (* methods promoted through struct embedding, so interfaces see them *)
-        if !errors <> [] then ([], List.rev !errors) else (items @ Embed.forwarders items, [])
+        if !errors <> [] then ([], List.rev !errors) else (items @ Embed.forwarders items, List.rev !load_warnings)
       end)
 
 (* Who calls C: (dependency, libraries) for each dependency whose modules
@@ -980,7 +990,7 @@ let load_and_check path src : item list * Diag.t list * Check.fn_info list =
     let roots = match pkg with Some p -> List.map (fun (r, full, _) -> (r, full)) p.embed_roots | None -> [] in
     match load ~deps ~root ~roots path src with
     | [], (_ :: _ as ds) -> ([], ds, [])
-    | items, _ ->
+    | items, loading ->
       let ds, infos = Check.check_program items in
       (* `json.encode` and `json.decode`, and yaml's, get their conversions
          written once the types are known, and the program is checked again
@@ -1009,4 +1019,4 @@ let load_and_check path src : item list * Diag.t list * Check.fn_info list =
         | Some p when ds = [] -> Package.check_foreign_lock p (c_users items)
         | _ -> ds
       in
-      (items, ds @ warnings, infos))
+      (items, ds @ loading @ warnings, infos))

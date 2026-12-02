@@ -1,0 +1,3 @@
+@deprecated("x")
+test "t" {}
+fn main() {}

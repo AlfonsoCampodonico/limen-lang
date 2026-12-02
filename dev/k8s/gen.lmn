@@ -54,7 +54,7 @@ fn taken() -> List[Str] {
 }
 
 struct Gvk {
-    group_: Str as "group",
+    @key("group") group_: Str,
     version: Str,
     kind: Str,
 }
@@ -63,10 +63,10 @@ struct Prop {
     description: Option[Str],
     type: Option[Str],
     format: Option[Str],
-    ref: Option[Str] as "$ref",
-    all_of: Option[List[Prop]] as "allOf",
+    @key("$ref") ref: Option[Str],
+    @key("allOf") all_of: Option[List[Prop]],
     items: Option[Prop],
-    additional: Option[Prop] as "additionalProperties",
+    @key("additionalProperties") additional: Option[Prop],
 }
 
 struct Schema {
@@ -75,7 +75,7 @@ struct Schema {
     format: Option[Str],
     properties: Option[Map[Str, Prop]],
     required: Option[List[Str]],
-    gvk: Option[List[Gvk]] as "x-kubernetes-group-version-kind",
+    @key("x-kubernetes-group-version-kind") gvk: Option[List[Gvk]],
 }
 
 fn is_upper(c: Str) -> Bool {
@@ -385,8 +385,8 @@ fn write_struct(mut out: List[Str], name: Str, s: Schema, fields: List[Field], k
         if f.doc != "" {
             out.push("    // {f.doc}")
         }
-        let key = if f.name == f.key { "" } else { " as \"{f.key}\"" }
-        out.push("    {f.name}: {field_type(f)}{key},")
+        let key = if f.name == f.key { "" } else { "@key(\"{f.key}\") " }
+        out.push("    {key}{f.name}: {field_type(f)},")
     }
     out.push("\}")
     out.push("")

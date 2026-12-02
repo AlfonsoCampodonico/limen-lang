@@ -181,6 +181,8 @@ and fn_decl = {
   fn_pub : bool;
   fn_bounds : bounds; (* type parameter -> interfaces it must satisfy *)
   fn_foreign : foreign option; (* declared in a `foreign "lib" { ... }` block; no body *)
+  fn_deprecated : (string * span) option;
+      (* `@deprecated("msg")`: the message, and the attribute's span from `@` to `)` *)
 }
 
 (* A C function: its library, its symbol, and whether it is trusted. Only
@@ -207,6 +209,12 @@ type struct_decl = {
       (* the fields written `name: T as "key"`: each field's key outside
          Limen, for the json, yaml and sql conversions, and where the key's
          string is written; a field not here is its own key *)
+  st_key_attrs : (string * span) list;
+      (* the fields of [st_keys] written `@key("key") name: T`, with the
+         attribute's span; a field in [st_keys] and not here was written
+         with `as "key"` *)
+  st_deprecated : (string * span) option;
+  st_field_deprecated : (string * (string * span)) list; (* field name -> message, attribute span *)
   st_pub : bool;
   st_foreign : (string * ty_expr list) option;
       (* declared in a `foreign "lib" { struct ... }` block: a C struct passed
@@ -221,6 +229,8 @@ type enum_decl = {
   en_variants : (string * span * ty_expr list) list;
   en_bounds : bounds;
   en_pub : bool;
+  en_deprecated : (string * span) option;
+  en_var_deprecated : (string * (string * span)) list; (* variant name -> message, attribute span *)
 }
 
 (* `interface Shape { fn area(self) -> Float }`: the methods a type needs.
@@ -233,14 +243,15 @@ type iface_decl = {
   if_gen : string list;
   if_methods : (string * span * param list * ty_expr option) list; (* `self` is left out of the params *)
   if_pub : bool;
+  if_deprecated : (string * span) option;
 }
 
 (* `type Seen = Map[Str, Int]`, `type Pair[T] = (T, T)`: another name for a
    type, the same type wherever it is written. Expanded when modules load,
    so the checker and both backends never see one. *)
-type alias_decl = { ty_name : string; ty_span : span; ty_gen : string list; ty_body : ty_expr; ty_pub : bool }
+type alias_decl = { ty_name : string; ty_span : span; ty_gen : string list; ty_body : ty_expr; ty_pub : bool; ty_deprecated : (string * span) option }
 
-(* A field's key outside Limen: its `as "key"`, or its name. *)
+(* A field's key outside Limen: its `@key("key")` or `as "key"`, or its name. *)
 let field_key (s : struct_decl) f = match List.assoc_opt f s.st_keys with Some (k, _) -> k | None -> f
 
 type item = IFn of fn_decl | IStruct of struct_decl | IEnum of enum_decl | IIface of iface_decl | IType of alias_decl

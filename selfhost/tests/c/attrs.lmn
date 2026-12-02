@@ -1,0 +1,20 @@
+use json
+use yaml
+
+struct Meta {
+    @key("resourceVersion") resource_version: Str,
+    @key("generate-name") generate_name: Option[Str],
+    name: Str,
+}
+
+fn main(root: Root) {
+    let m = Meta { resource_version: "7", generate_name: Some("web-"), name: "a" }
+    let j = json.encode(m)
+    root.stdout.print(j)
+    let back: Result[Meta, Str] = json.decode(j)
+    root.stdout.print("{back}")
+    let y = yaml.encode(m)
+    root.stdout.print(y)
+    let again: Result[Meta, Str] = yaml.decode(y)
+    root.stdout.print("{again}")
+}

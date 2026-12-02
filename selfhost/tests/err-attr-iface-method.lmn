@@ -1,0 +1,4 @@
+interface I {
+    @deprecated("x") fn g(self)
+}
+fn main() {}

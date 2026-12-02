@@ -57,9 +57,9 @@ let analyze src =
   Modules.overlay := [];
   match Modules.load file src with
   | [], (_ :: _ as ds) -> (None, ds, [])
-  | items, _ ->
+  | items, loading ->
     let ds, infos = Check.check_program items in
-    (Some items, ds, infos)
+    (Some items, loading @ ds, infos)
 
 let truncate s = if String.length s > 65536 then String.sub s 0 65536 ^ "\n[output truncated]" else s
 

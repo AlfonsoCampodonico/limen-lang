@@ -423,9 +423,9 @@ let errs ?modules name src want =
   ok name (codes ds = want) (sprintf "got [%s], want [%s]" (String.concat " " (codes ds)) (String.concat " " want))
 
 (* A problem with [code] whose message or notes say [sub]. *)
-let says name src code sub =
+let says ?modules name src code sub =
   if selected name then
-  let _, ds, _ = compile name src in
+  let _, ds, _ = compile ?modules name src in
   let text (d : Diag.t) = String.concat "\n" (d.message :: d.notes) in
   ok name
     (List.exists (fun (d : Diag.t) -> d.code = code && Interp_util.find_sub (text d) sub 0 <> None) ds)
@@ -3851,6 +3851,7 @@ bench "boom" {
     let pkg = here "packages/k8s/k8s.lmn" and use = if Sys.file_exists "k8s/use.lmn" then "k8s/use.lmn" else "test/k8s/use.lmn" in
     let code, o, e = cli [ "check"; pkg ] in
     ok "k8s-package-checks" (code = 0) (o ^ e);
+    ok "k8s-package-no-w0004" (Interp_util.find_sub (o ^ e) "W0004" 0 = None) (o ^ e);
     let code, o, e = cli [ "test"; use ] in
     ok "k8s-package-use" (code = 0 && String.ends_with ~suffix:"7 tests, 0 failed" (String.concat "" [ untimed (String.trim o) ])) (o ^ e)
   end;
@@ -4123,7 +4124,7 @@ fn bump(mut m: Int) {
   ok "lsp-hover-mut-param" (param_hover = "```limen\nmut n: Int\n```") param_hover;
   (* a field with a key: the hover shows it *)
   let key_uri = "file:///tmp/lsp-field-key.lmn" in
-  let key_doc = "struct Config {\n    current_context: Str as \"current-context\",\n}\n\nfn main(root: Root) {\n    let c = Config { current_context: \"a\" }\n    root.stdout.print(c.current_context)\n}\n" in
+  let key_doc = "struct Config {\n    @key(\"current-context\") current_context: Str,\n}\n\nfn main(root: Root) {\n    let c = Config { current_context: \"a\" }\n    root.stdout.print(c.current_context)\n}\n" in
   ignore (Lsp.handle st (note "textDocument/didOpen" (J.Obj [ ("textDocument", J.Obj [ ("uri", J.String key_uri); ("text", J.String key_doc) ]) ])));
   let kl, kc = at key_doc "current_context: Str" 0 in
   let key_hover =
@@ -4132,7 +4133,21 @@ fn bump(mut m: Int) {
          (result (Lsp.handle st (req "textDocument/hover" (J.Obj [ ("textDocument", J.Obj [ ("uri", J.String key_uri) ]); ("position", J.Obj [ ("line", J.Int kl); ("character", J.Int kc) ]) ]))))
          [ "contents"; "value" ])
   in
-  ok "lsp-hover-field-key" (key_hover = "```limen\ncurrent_context: Str as \"current-context\"\n```") key_hover;
+  ok "lsp-hover-field-key" (key_hover = "```limen\n@key(\"current-context\") current_context: Str\n```") key_hover;
+  let attr_uri = "file:///tmp/lsp-field-attr.lmn" in
+  let attr_doc = "struct Config {\n    @key(\"current-context\") @deprecated(\"use ctx\") current_context: Str,\n}\n\n@deprecated(\"use g\")\nfn f() {}\n\nfn main(root: Root) {\n    let c = Config { current_context: \"a\" }\n    root.stdout.print(c.current_context)\n}\n" in
+  ignore (Lsp.handle st (note "textDocument/didOpen" (J.Obj [ ("textDocument", J.Obj [ ("uri", J.String attr_uri); ("text", J.String attr_doc) ]) ])));
+  let hover_at text sub =
+    let l, c = at text sub 0 in
+    J.to_str
+      (J.path
+         (result (Lsp.handle st (req "textDocument/hover" (J.Obj [ ("textDocument", J.Obj [ ("uri", J.String attr_uri) ]); ("position", J.Obj [ ("line", J.Int l); ("character", J.Int c) ]) ]))))
+         [ "contents"; "value" ])
+  in
+  let h = hover_at attr_doc "current_context: Str" in
+  ok "lsp-hover-field-attr" (h = "```limen\n@key(\"current-context\") @deprecated(\"use ctx\") current_context: Str\n```") h;
+  let h = hover_at attr_doc "f() {}" in
+  ok "lsp-hover-fn-deprecated" (Interp_util.find_sub h "@deprecated(\"use g\")\nfn f" 0 <> None) h;
   (* a check parses again only the files whose text changed; a change to a
      module rechecks the open files that use it and publishes theirs *)
   (let dir = Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-lsp-cache-%d" (Unix.getpid ())) in
@@ -13240,6 +13255,16 @@ fn main(root: Root) {
   let md = Doc.load_source "geom" "geom.lmn" doc_src in
   let mutmd = Doc.markdown [ Doc.load_source "m" "m.lmn" "pub fn bump(mut n: Int) {\n    n = n + 1\n}\n" ] in
   ok "doc-mut" (Interp_util.find_sub mutmd "fn bump(mut n: Int)" 0 <> None) mutmd;
+  let depmd =
+    Doc.markdown
+      [ Doc.load_source "d" "d.lmn"
+          "@deprecated(\"use g\")\npub fn f() {}\n\npub struct S {\n    @key(\"k\") x: Int,\n    y: Int as \"why\",\n}\n\npub enum E {\n    @deprecated(\"use B\") A,\n    B,\n}\n" ]
+  in
+  ok "doc-deprecated" (Interp_util.find_sub depmd "@deprecated(\"use g\")\npub fn f()" 0 <> None) depmd;
+  ok "doc-key-attr" (Interp_util.find_sub depmd "@key(\"k\") x: Int" 0 <> None && Interp_util.find_sub depmd "@key(\"why\") y: Int" 0 <> None) depmd;
+  (let md = Doc.markdown [ Doc.load_source "da" "da.lmn" "// Loads it.\n@deprecated(\"x\")\npub fn h() {}\n" ] in
+   ok "doc-comment-above-attr" (Interp_util.find_sub md "Loads it." 0 <> None) md);
+  ok "doc-variant-deprecated" (Interp_util.find_sub depmd "@deprecated(\"use B\") A" 0 <> None) depmd;
   let mdtext = Doc.markdown [ md ] in
   let has s = Interp_util.find_sub mdtext s 0 <> None in
   ok "doc-markdown"
@@ -13357,6 +13382,16 @@ fn main(root: Root) {
     check_fmt name src ()
   in
   let canonical name src = fmt_case name src src in
+  (* attributes: an item's on its own line above it, a field's or variant's on its line *)
+  fmt_case "fmt-attr-item" "@deprecated(\"x\")  pub fn f() {}\nfn main() {}\n" "@deprecated(\"x\")\npub fn f() {}\n\nfn main() {}\n";
+  fmt_case "fmt-attr-field" "struct S {\n    @key(\"k\")\n    x: Int,\n    @deprecated(\"d\")   @key(\"m\") y: Int,\n}\n" "struct S {\n    @key(\"k\") x: Int,\n    @key(\"m\") @deprecated(\"d\") y: Int,\n}\n";
+  fmt_case "fmt-attr-comments" "// above\n@deprecated(\"x\")\n// between\nfn f() {}\n" "// above\n@deprecated(\"x\")\n// between\nfn f() {}\n";
+  fmt_case "fmt-attr-variant" "enum E {\n    @deprecated(\"x\") A,\n    B,\n}\n" "enum E {\n    @deprecated(\"x\") A,\n    B,\n}\n";
+  canonical "fmt-attr-escapes" "@deprecated(\"say \\\"no\\\" \\u{e9}\")\nstruct S {\n    @key(\"a\\\\b\") x: Int,\n}\n";
+  canonical "fmt-attr-foreign" "foreign \"c\" {\n    @deprecated(\"use g\")\n    pub fn f() -> Int32\n    pub fn g() -> Int32\n}\n";
+  fmt_case "fmt-as-to-key" "struct S {\n    x: Int as \"k\",\n}\n" "struct S {\n    @key(\"k\") x: Int,\n}\n";
+  fmt_case "fmt-as-to-key-comment" "struct S {\n    x: Int as \"k\" // the key\n    y: Int\n}\n" "struct S {\n    @key(\"k\") x: Int,  // the key\n    y: Int,\n}\n";
+  canonical "fmt-attr-blank-before" "fn a() {}\n\n// about b\n@deprecated(\"x\")\nfn b() {}\n";
   canonical "fmt-comment-chain"
     "fn main(root: Root) {\n    let n = [1, 2, 3]\n        // keep the odd ones\n        .filter(|x| x % 2 == 1)  // odd\n        .map(|x| x * 10)\n    root.stdout.print(\"{n}\")\n}\n";
   canonical "fmt-comment-list-end"
@@ -15576,15 +15611,15 @@ Ok(Arr([Num(inf), Num(-0.0), Int(7), Str("x"), Arr([]), Obj([])]))
 Map([yaml.Pair { key: Str("a"), value: Seq([Int(1), Float(2.5), Null, Bool(true), Str("s")]) }, yaml.Pair { key: Str("b"), value: Map([]) }])
 true
 |};
-   (* field keys: `name: T as "key"` names the field's key outside Limen, for
+   (* field keys: `@key("key") name: T` names the field's key outside Limen, for
      json, yaml and sql; inside Limen the field keeps its own name *)
    out "field-key-yaml"
      {|use json
 use yaml
 
 struct Config {
-    current_context: Str as "current-context",
-    ca: Option[Str] as "certificate-authority-data",
+    @key("current-context") current_context: Str,
+    @key("certificate-authority-data") ca: Option[Str],
     name: Str,
 }
 
@@ -15624,13 +15659,13 @@ Ok(Config { current_context: "dev", ca: None, name: "y" })
      {|use json
 
 struct Meta {
-    resource_version: Str as "resourceVersion",
+    @key("resourceVersion") resource_version: Str,
     name: Str,
 }
 
 struct Chain {
-    value: Int as "the-value",
-    next_one: Option[Chain] as "nextOne",
+    @key("the-value") value: Int,
+    @key("nextOne") next_one: Option[Chain],
 }
 
 fn main(root: Root) {
@@ -15660,8 +15695,8 @@ Err("`resourceVersion` is missing")
 
 struct Row {
     id: Int,
-    full_name: Str as "full-name",
-    note: Option[Str] as "Note Text",
+    @key("full-name") full_name: Str,
+    @key("Note Text") note: Option[Str],
 }
 
 fn main(root: Root) -> Result[(), IoError] {
@@ -15699,10 +15734,10 @@ true
 |};
    (* postgres reads rows by the same conversions: this only compiles, no server *)
    errs "field-key-postgres"
-     "use postgres\n\nstruct Row {\n    id: Int,\n    full_name: Str as \"full-name\",\n}\n\nfn copy(pg: postgres.Db) -> Result[Int, IoError] {\n    let rows: List[Row] = pg.all(\"SELECT id, \\\"full-name\\\" FROM t\")?\n    let one: Option[Row] = pg.one(\"SELECT * FROM t WHERE id = $1\", [postgres.Int(1)])?\n    pg.exec(\"INSERT INTO t VALUES ($1, $2)\", postgres.values(Row { id: 2, full_name: \"b\" }))?\n    Ok(rows.len() + (one.map(|r| r.id) ?? 0))\n}\n\nfn main(root: Root) {}\n"
+     "use postgres\n\nstruct Row {\n    id: Int,\n    @key(\"full-name\") full_name: Str,\n}\n\nfn copy(pg: postgres.Db) -> Result[Int, IoError] {\n    let rows: List[Row] = pg.all(\"SELECT id, \\\"full-name\\\" FROM t\")?\n    let one: Option[Row] = pg.one(\"SELECT * FROM t WHERE id = $1\", [postgres.Int(1)])?\n    pg.exec(\"INSERT INTO t VALUES ($1, $2)\", postgres.values(Row { id: 2, full_name: \"b\" }))?\n    Ok(rows.len() + (one.map(|r| r.id) ?? 0))\n}\n\nfn main(root: Root) {}\n"
      [];
    out "field-key-module"
-     ~modules:[ ("kc", "pub struct Config {\n    current_context: Str as \"current-context\",\n    name: Str,\n}\n") ]
+     ~modules:[ ("kc", "pub struct Config {\n    @key(\"current-context\") current_context: Str,\n    name: Str,\n}\n") ]
      {|use json
 use kc
 use yaml
@@ -15723,8 +15758,8 @@ Err("`current-context` is missing")
      {|use json
 
 struct Tagged[T] {
-    the_value: T as "the-value",
-    tag_name: Str as "tag-name",
+    @key("the-value") the_value: T,
+    @key("tag-name") tag_name: Str,
 }
 
 fn main(root: Root) {
@@ -15749,7 +15784,7 @@ Err("`the-value`: expected a whole number, found a string")
 use yaml
 
 struct Meta {
-    resource_version: Str as "resourceVersion",
+    @key("resourceVersion") resource_version: Str,
 }
 
 enum Event {
@@ -15780,11 +15815,11 @@ Err("`[0].Added.resourceVersion` is missing")
 use yaml
 
 struct Config {
-    current_context: Str as "current-context",
+    @key("current-context") current_context: Str,
 }
 
 struct Meta {
-    resource_version: Str as "resourceVersion",
+    @key("resourceVersion") resource_version: Str,
 }
 
 struct Obj {
@@ -15805,10 +15840,10 @@ fn main(root: Root) {
 Err("`spec.resourceVersion`: expected a string, found a number")
 Err("`spec.resourceVersion`: expected a string, found a sequence")
 |};
-   errs "field-key-dup" "struct S {\n    a: Int as \"b\",\n    b: Int,\n}\n\nfn main(root: Root) {}\n" [ "E0124" ];
-   says "field-key-dup-says" "struct S {\n    a: Int as \"b\",\n    b: Int,\n}\n\nfn main(root: Root) {}\n" "E0124" "fields `a` and `b` both have the key `b`";
-   says "field-key-dup-same" "struct S {\n    x: Int as \"k\",\n    y: Str as \"k\",\n}\n\nfn main(root: Root) {}\n" "E0124" "fields `x` and `y` both have the key `k`";
-   errs "field-key-dup-own-name" "struct S {\n    a: Int as \"a\",\n    b: Int as \"c\",\n    c: Int as \"b\",\n}\n\nfn main(root: Root) {}\n" [];
+   errs "field-key-dup" "struct S {\n    @key(\"b\") a: Int,\n    b: Int,\n}\n\nfn main(root: Root) {}\n" [ "E0124" ];
+   says "field-key-dup-says" "struct S {\n    @key(\"b\") a: Int,\n    b: Int,\n}\n\nfn main(root: Root) {}\n" "E0124" "fields `a` and `b` both have the key `b`";
+   says "field-key-dup-same" "struct S {\n    @key(\"k\") x: Int,\n    @key(\"k\") y: Str,\n}\n\nfn main(root: Root) {}\n" "E0124" "fields `x` and `y` both have the key `k`";
+   errs "field-key-dup-own-name" "struct S {\n    @key(\"a\") a: Int,\n    @key(\"c\") b: Int,\n    @key(\"b\") c: Int,\n}\n\nfn main(root: Root) {}\n" [];
    says "field-key-parse-empty" "struct S {\n    x: Int as \"\",\n}\n\nfn main(root: Root) {}\n" "E0003" "a field's key cannot be empty";
    says "field-key-parse-interp" "struct S {\n    x: Int as \"{y}\",\n}\n\nfn main(root: Root) {}\n" "E0003" "a field's key must be a plain string, without interpolation";
    says "field-key-parse-not-string" "struct S {\n    x: Int as y,\n}\n\nfn main(root: Root) {}\n" "E0003" "a field's key is a string, as in `name: Str as \"key\"`";
@@ -15818,11 +15853,70 @@ Err("`spec.resourceVersion`: expected a string, found a sequence")
    (* `as` on the next line is a field named `as` *)
    out "field-key-plain-as-field" "struct S {\n    x: Int\n    as: Int\n}\n\nfn main(root: Root) {\n    let s = S { x: 1, as: 2 }\n    root.stdout.print(\"{s.x} {s.as}\")\n}\n" "1 2\n";
    (let src = "struct S {\n    current_context: Str   as   \"current-context\",\n    b: Int as \"a}b\" // after\n    c: Int as \"q\\\"t\", d: Int }\n" in
-    let want = "struct S {\n    current_context: Str as \"current-context\",\n    b: Int as \"a}b\",  // after\n    c: Int as \"q\\\"t\",\n    d: Int,\n}\n" in
+    let want = "struct S {\n    @key(\"current-context\") current_context: Str,\n    @key(\"a}b\") b: Int,  // after\n    @key(\"q\\\"t\") c: Int,\n    d: Int,\n}\n" in
     let got = try Fmt.format ~file:"field-key-fmt.lmn" src with Diag.Fatal d -> "error: " ^ d.message in
     ok "field-key-fmt" (got = want) (sprintf "got:\n%s\nwant:\n%s" got want);
     ok "field-key-fmt-idempotent" (try Fmt.format ~file:"field-key-fmt2.lmn" got = got with Diag.Fatal _ -> false) "not idempotent";
     check_fmt "field-key-fmt" src ());
+   (* attributes: `@key("k")` and `@deprecated("msg")` *)
+   out "attr-key-json"
+     "use json\n\nstruct M {\n    @key(\"resourceVersion\") resource_version: Str,\n    name: Str,\n}\n\nfn main(root: Root) {\n    root.stdout.print(json.encode(M { resource_version: \"7\", name: \"a\" }))\n}\n"
+     "{\"resourceVersion\":\"7\",\"name\":\"a\"}\n";
+   errs "attr-deprecated-places"
+     "@deprecated(\"a\")\npub fn f() {}\n@deprecated(\"b\") struct S {\n    @deprecated(\"c\") x: Int,\n}\n@deprecated(\"d\")\nenum E {\n    @deprecated(\"e\") A,\n    B,\n}\n@deprecated(\"f\") interface I {\n    fn g(self)\n}\n@deprecated(\"g\") type T = Int\nfn main() {}\n" [];
+   says "attr-unknown" "@depracated(\"x\")\nfn f() {}\nfn main() {}\n" "E0125" "did you mean `deprecated`?";
+   says "attr-misplaced-key" "@key(\"x\")\nfn f() {}\nfn main() {}\n" "E0126" "`@key` goes on a struct field";
+   says "attr-on-test" "@deprecated(\"x\")\ntest \"t\" {}\nfn main() {}\n" "E0126" "";
+   says "attr-on-embedded" "struct U { x: Int }\nstruct A {\n    @key(\"u\") U,\n}\nfn main() {}\n" "E0126" "";
+   says "attr-twice" "@deprecated(\"a\") @deprecated(\"b\")\nfn f() {}\nfn main() {}\n" "E0127" "";
+   says "attr-key-and-as" "struct S {\n    @key(\"a\") x: Int as \"b\",\n}\nfn main() {}\n" "E0127" "";
+   errs "attr-key-dup-key" "struct S {\n    @key(\"k\") a: Int,\n    @key(\"k\") b: Int,\n}\nfn main() {}\n" [ "E0124" ];
+   says "attr-no-args" "@deprecated\nfn f() {}\nfn main() {}\n" "E0128" "`@deprecated(\"message\")`";
+   says "attr-empty-args" "struct S {\n    @key() x: Int,\n}\nfn main() {}\n" "E0128" "";
+   says "attr-two-args" "struct S {\n    @key(\"a\", \"b\") x: Int,\n}\nfn main() {}\n" "E0128" "";
+   says "attr-int-arg" "@deprecated(3)\nfn f() {}\nfn main() {}\n" "E0128" "";
+   says "attr-empty-key" "struct S {\n    @key(\"\") x: Int,\n}\nfn main() {}\n" "E0128" "cannot be empty";
+   says "attr-interp" "@deprecated(\"use {x}\")\nfn f() {}\nfn main() {}\n" "E0128" "plain string";
+   says "attr-bare-at" "@\nfn f() {}\nfn main() {}\n" "E0003" "";
+   says "attr-space" "@ deprecated(\"x\")\nfn f() {}\nfn main() {}\n" "E0003" "";
+   errs "attr-before-pub-and-on-method" "struct P { x: Int }\n@deprecated(\"use y\")\npub fn x2(self: P) -> Int {\n    self.x\n}\nfn main() {}\n" [];
+   (* W0004: `as "key"` is the old way to write `@key("key")` *)
+   errs "as-key-warns" "struct S {\n    x: Int as \"k\",\n}\nfn main() {}\n" [ "W0004" ];
+   says "as-key-says" "struct S {\n    x: Int as \"k\",\n}\nfn main() {}\n" "W0004" "`as \"k\"` is now written `@key(\"k\")`";
+   (let src = "struct S {\n    x: Int as \"k-1\",\n    y: List[Int]   as \"q\\\"t\",\n    z: Int,\n}\nfn main() {}\n" in
+    let _, ds, _ = compile "as-key-fix" src in
+    let fixed = apply_fixes src ds in
+    let _, ds2, _ = compile "as-key-fixed" fixed in
+    ok "as-key-fix"
+      (codes ds2 = [] && Interp_util.find_sub fixed "@key(\"k-1\") x: Int," 0 <> None && Interp_util.find_sub fixed "@key(\"q\\\"t\") y: List[Int]," 0 <> None)
+      fixed);
+   errs "key-attr-no-w0004" "struct S {\n    @key(\"k\") x: Int,\n}\nfn main() {}\n" [];
+   errs ~modules:[] "kube-no-warnings" "use kube\nfn main() {}\n" [];
+   ok "w0004-explained" (List.mem_assoc "W0004" Diag.explanations) "no explanation";
+   ok "attr-explained" (List.for_all (fun c -> List.mem_assoc c Diag.explanations) [ "E0125"; "E0126"; "E0127"; "E0128" ]) "no explanation";
+   (* W0003: a use of a deprecated item from another file *)
+   (let lib = "@deprecated(\"use load_all\")\npub fn load() -> Int {\n    load() + 0\n}\npub fn load_all() -> Int {\n    load()\n}\npub struct S {\n    @deprecated(\"use y\") x: Int,\n    y: Int,\n}\n@deprecated(\"use S\")\npub struct Old { a: Int }\npub enum E {\n    @deprecated(\"use B\") A,\n    B,\n}\n@deprecated(\"use twice2\")\npub fn twice(self: S) -> Int {\n    self.y * 2\n}\npub fn twice2(self: S) -> Int {\n    self.twice()\n}\n@deprecated(\"use Int\")\npub type Num = Int\n@deprecated(\"use Shape2\")\npub interface Shape {\n    fn area(self) -> Int\n}\n" in
+    let modules = [ ("lib", lib) ] in
+    errs ~modules "deprecated-own-file-silent" "use lib\nfn main() {}\n" [];
+    errs ~modules "deprecated-fn" "use lib\nfn main() {\n    let _ = lib.load()\n}\n" [ "W0003" ];
+    says ~modules "deprecated-fn-message" "use lib\nfn main() {\n    let _ = lib.load()\n}\n" "W0003" "`load` is deprecated: use load_all";
+    errs ~modules "deprecated-fn-value" "use lib\nfn main() {\n    let f = lib.load\n    let _ = f()\n}\n" [ "W0003" ];
+    errs ~modules "deprecated-field" "use lib\nfn main() {\n    let s = lib.S { x: 1, y: 2 }\n    let _ = s.x\n}\n" [ "W0003"; "W0003" ];
+    errs ~modules "deprecated-field-with" "use lib\nfn main() {\n    let s = lib.S { x: 1, y: 2 }\n    let _ = { s with x: 3 }\n}\n" [ "W0003"; "W0003" ];
+    errs ~modules "deprecated-not-in-derived" "use json\nuse yaml\nuse lib\nfn main() {\n    let _ = json.encode(lib.S { x: 1, y: 2 })\n    let r: Result[lib.S, Str] = yaml.decode(\"x: 1\\ny: 2\\n\")\n    let _ = r\n}\n" [ "W0003" ];
+    errs ~modules "deprecated-field-pattern" "use lib\nfn f(s: lib.S) -> Int {\n    match s {\n        lib.S { x, .. } => x,\n    }\n}\nfn main() {}\n" [ "W0003" ];
+    errs ~modules "deprecated-type-once" "use lib\nfn f(o: lib.Old) -> lib.Old {\n    o\n}\nfn main() {}\n" [ "W0003"; "W0003" ];
+    errs ~modules "deprecated-type-generic" "use lib\nfn id[T](x: T) -> T {\n    x\n}\nfn f(o: lib.Old) -> Int {\n    let a = id(o)\n    let b = id(o)\n    a.a + b.a\n}\nfn main() {}\n" [ "W0003" ];
+    errs ~modules "deprecated-variant" "use lib\nfn f(e: lib.E) -> Int {\n    match e {\n        lib.A => 1,\n        lib.B => 2,\n    }\n}\nfn main() {\n    let _ = f(lib.A)\n}\n" [ "W0003"; "W0003" ];
+    errs ~modules "deprecated-method" "use lib\nfn main() {\n    let s = lib.S { x: 1, y: 2 }\n    let _ = s.twice()\n}\n" [ "W0003"; "W0003" ];
+    errs ~modules "deprecated-alias" "use lib\nfn f(n: lib.Num) -> Int {\n    n\n}\nfn main() {}\n" [ "W0003" ];
+    errs ~modules "deprecated-iface" "use lib\nfn f[T: lib.Shape](x: T) -> Int {\n    x.area()\n}\nfn g(d: dyn lib.Shape) -> Int {\n    d.area()\n}\nfn main() {}\n" [ "W0003"; "W0003" ];
+    out ~modules:[ ("old", "@deprecated(\"use two\")\npub fn one() -> Int {\n    1\n}\n") ] "deprecated-still-runs"
+      "use old\nfn main(root: Root) {\n    root.stdout.print(\"{old.one()}\")\n}\n" "1\n";
+    out ~modules:[ ("old", "@deprecated(\"use Int\")\npub type Num = Int\n") ] "deprecated-alias-still-runs"
+      "use old\nfn main(root: Root) {\n    let n: old.Num = 4\n    root.stdout.print(\"{n}\")\n}\n" "4\n";
+    errs "deprecated-same-file" "@deprecated(\"no\")\nfn old() -> Int {\n    1\n}\nfn main() {\n    let _ = old()\n}\n" []);
+   ok "w0003-explained" (List.mem_assoc "W0003" Diag.explanations) "no explanation";
    (* yaml.encode and yaml.decode: the compiler writes the conversions over
      yaml.Node per type, as for json. The encoded text is checked by
      reading it back, so these lines hold whatever layout stringify picks. *)

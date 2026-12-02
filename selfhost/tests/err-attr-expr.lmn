@@ -1,0 +1,3 @@
+@deprecated(a.b)
+fn f() {}
+fn main() {}
