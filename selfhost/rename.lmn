@@ -85,6 +85,9 @@ pub struct State {
     // the aliases reported as containing themselves, each reported once
     cyclic: List[Str],
     embedded: List[Embedded],
+    // the warnings found so far, in order: W0003 for a deprecated alias,
+    // which the checker never sees once it is expanded
+    warnings: List[diag.Diag],
 }
 
 fn fail(mut self: State, d: diag.Diag) {
@@ -270,6 +273,12 @@ pub fn ty(mut st: State, cx: Context, seen: List[Str], t: ast.TyExpr) -> ast.TyE
 // its body, resolved in `m`, with the arguments put in for its parameters.
 fn expand(mut st: State, cx: Context, seen: List[Str], m: Module, alias: ast.AliasDecl, args: List[ast.TyExpr], t: ast.TyExpr) -> ast.TyExpr {
     let key = qual(m, alias.name)
+    match alias.deprecated {
+        Some((msg, at)) if at.file != t.span.file && !st.warnings.any(|d| d.span == t.span) => {
+            st.warnings = st.warnings + [diag.warning("W0003", t.span, "`{alias.name}` is deprecated: {msg}")]
+        },
+        _ => {},
+    }
     let bad = { t with desc: TyName(key, []) }
     if seen.contains(key) {
         if st.cyclic.contains(key) {

@@ -1033,12 +1033,8 @@ let parse_attrs st =
       skip st;
       if not (List.mem name known_attrs) then begin
         let near = List.filter (fun k -> edit_distance name k <= 2) known_attrs in
-        let fix, notes =
-          match near with
-          | k :: _ -> (Some { Diag.fmsg = Printf.sprintf "did you mean `%s`?" k; edits = [ { Diag.at = nt.span; replacement = k } ] }, [ Printf.sprintf "did you mean `%s`?" k ])
-          | [] -> (None, [])
-        in
-        attr_fatal "E0125" (merge at.span nt.span) ?fix
+        let notes = match near with k :: _ -> [ Printf.sprintf "did you mean `%s`?" k ] | [] -> [] in
+        attr_fatal "E0125" (merge at.span nt.span)
           ~notes:(notes @ [ "the attributes are `@deprecated(\"message\")` and `@key(\"name\")`" ])
           (Printf.sprintf "unknown attribute `@%s`" name)
       end;

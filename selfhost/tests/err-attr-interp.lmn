@@ -1,0 +1,3 @@
+@deprecated("use {x}")
+fn f() {}
+fn main() {}

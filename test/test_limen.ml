@@ -15886,6 +15886,7 @@ Err("`spec.resourceVersion`: expected a string, found a sequence")
     says ~modules "deprecated-fn-message" "use lib\nfn main() {\n    let _ = lib.load()\n}\n" "W0003" "`load` is deprecated: use load_all";
     errs ~modules "deprecated-fn-value" "use lib\nfn main() {\n    let f = lib.load\n    let _ = f()\n}\n" [ "W0003" ];
     errs ~modules "deprecated-field" "use lib\nfn main() {\n    let s = lib.S { x: 1, y: 2 }\n    let _ = s.x\n}\n" [ "W0003"; "W0003" ];
+    errs ~modules "deprecated-field-with" "use lib\nfn main() {\n    let s = lib.S { x: 1, y: 2 }\n    let _ = { s with x: 3 }\n}\n" [ "W0003"; "W0003" ];
     errs ~modules "deprecated-field-pattern" "use lib\nfn f(s: lib.S) -> Int {\n    match s {\n        lib.S { x, .. } => x,\n    }\n}\nfn main() {}\n" [ "W0003" ];
     errs ~modules "deprecated-type-once" "use lib\nfn f(o: lib.Old) -> lib.Old {\n    o\n}\nfn main() {}\n" [ "W0003"; "W0003" ];
     errs ~modules "deprecated-type-generic" "use lib\nfn id[T](x: T) -> T {\n    x\n}\nfn f(o: lib.Old) -> Int {\n    let a = id(o)\n    let b = id(o)\n    a.a + b.a\n}\nfn main() {}\n" [ "W0003" ];

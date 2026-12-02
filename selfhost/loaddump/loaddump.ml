@@ -103,7 +103,10 @@ and stmt s =
 let param p = sp p.prm_span; ty p.prm_ty
 let bounds bs = List.iter (fun (_, ts) -> List.iter ty ts) bs
 
-let item = function
+(* an item's `@deprecated` attribute, written after the rest of it *)
+let deprecated_sp it = opt (fun (_, dsp) -> sp dsp) (Astdump.deprecated_of it)
+
+let item_parts = function
   | IFn d ->
     sp d.fn_span;
     List.iter param d.fn_params;
@@ -114,16 +117,32 @@ let item = function
   | IStruct s ->
     sp s.st_span;
     bounds s.st_bounds;
-    List.iter (fun (f, fsp, t) -> sp fsp; ty t; match List.assoc_opt f s.st_keys with Some (_, ksp) -> sp ksp | None -> ()) s.st_fields;
+    List.iter
+      (fun (f, fsp, t) ->
+        sp fsp;
+        ty t;
+        (match List.assoc_opt f s.st_keys with Some (_, ksp) -> sp ksp | None -> ());
+        (match List.assoc_opt f s.st_key_attrs with Some asp -> sp asp | None -> ());
+        match List.assoc_opt f s.st_field_deprecated with Some (_, dsp) -> sp dsp | None -> ())
+      s.st_fields;
+    (* a C struct's field types as written come after its attribute *)
+    deprecated_sp (IStruct s);
     opt (fun (_, ts) -> List.iter ty ts) s.st_foreign
   | IEnum e ->
     sp e.en_span;
     bounds e.en_bounds;
-    List.iter (fun (_, vsp, ts) -> sp vsp; List.iter ty ts) e.en_variants
+    List.iter
+      (fun (v, vsp, ts) ->
+        sp vsp;
+        List.iter ty ts;
+        match List.assoc_opt v e.en_var_deprecated with Some (_, dsp) -> sp dsp | None -> ())
+      e.en_variants
   | IIface i ->
     sp i.if_span;
     List.iter (fun (_, msp, ps, r) -> sp msp; List.iter param ps; opt ty r) i.if_methods
   | IType a -> sp a.ty_span; ty a.ty_body
+
+let item it = item_parts it; match it with IStruct _ -> () | _ -> deprecated_sp it
 
 let item_span = function IFn d -> d.fn_span | IStruct s -> s.st_span | IEnum e -> e.en_span | IIface i -> i.if_span | IType a -> a.ty_span
 

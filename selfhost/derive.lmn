@@ -180,7 +180,7 @@ fn is_cap(n: Str) -> Bool {
 }
 
 fn fn_item(g: Gen, name: Str, params: List[ast.Param], ret: ast.TyExpr, body: ast.Block) -> ast.Item {
-    IFn(ast.FnDecl { name, span: g.sp, generics: [], params, ret: Some(ret), body, test: None, bench: false, virtual: false, table: None, public: false, bounds: [], foreign: None })
+    IFn(ast.FnDecl { name, span: g.sp, generics: [], params, ret: Some(ret), body, test: None, bench: false, virtual: false, table: None, public: false, bounds: [], foreign: None, deprecated: None })
 }
 
 fn param(g: Gen, n: Str, t: ast.TyExpr) -> ast.Param {
@@ -192,7 +192,7 @@ fn value_ty(g: Gen) -> types.Ty {
 }
 
 fn fn_gen(g: Gen, name: Str, generics: List[Str], params: List[ast.Param], ret: ast.TyExpr, body: ast.Block) -> ast.Item {
-    IFn(ast.FnDecl { name, span: g.sp, generics, params, ret: Some(ret), body, test: None, bench: false, virtual: false, table: None, public: false, bounds: [], foreign: None })
+    IFn(ast.FnDecl { name, span: g.sp, generics, params, ret: Some(ret), body, test: None, bench: false, virtual: false, table: None, public: false, bounds: [], foreign: None, deprecated: None })
 }
 
 // What a type holds, for `cyclic`: nothing for a type converted by a

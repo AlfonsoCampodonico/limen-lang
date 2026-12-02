@@ -1,0 +1,5 @@
+@deprecated("x")
+foreign "c" {
+    fn abs(n: Int32) -> Int32
+}
+fn main() {}

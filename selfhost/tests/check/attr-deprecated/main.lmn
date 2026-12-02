@@ -1,0 +1,35 @@
+use lib
+
+fn f(o: lib.Old, n: lib.Num) -> lib.Old {
+    o
+}
+
+fn g(e: lib.E) -> Int {
+    match e {
+        lib.A => 1,
+        lib.B => 2,
+    }
+}
+
+fn h(s: lib.S) -> Int {
+    match s {
+        lib.S { x, .. } => x,
+    }
+}
+
+fn k[T: lib.Shape](x: T) -> Int {
+    x.area()
+}
+
+fn d(x: dyn lib.Shape) -> Int {
+    x.area()
+}
+
+fn main() {
+    let a = lib.load()
+    let l = lib.load
+    let s = lib.S { x: 1, y: 2 }
+    let b = s.x + s.twice() + g(lib.A) + l()
+    let t = { s with x: 3 }
+    let _ = a + b + t.y
+}

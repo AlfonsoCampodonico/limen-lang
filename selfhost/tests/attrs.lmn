@@ -1,0 +1,41 @@
+// every place an attribute may go
+@deprecated("use g")
+pub fn f() {}
+
+fn g() {}
+
+@deprecated("use T") struct S {
+    @key("x-key") @deprecated("use y") x: Int,
+    @key("why")
+    y: Int,
+    z: Int as "zed",
+}
+
+@deprecated("use F")
+enum E {
+    @deprecated("use B") A,
+    B(Int),
+}
+
+@deprecated("use J") interface I {
+    fn h(self)
+}
+
+// between
+@deprecated("use Int") type T = Int
+
+struct P {
+    x: Int,
+}
+
+@deprecated("use x")
+pub fn x2(self: P) -> Int {
+    self.x
+}
+
+foreign "c" {
+    @deprecated("use labs")
+    fn abs(n: Int32) -> Int32
+}
+
+fn main() {}

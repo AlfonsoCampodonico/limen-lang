@@ -1,0 +1,4 @@
+struct S {
+    @key("") x: Int,
+}
+fn main() {}

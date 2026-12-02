@@ -25,6 +25,8 @@ pub struct Program {
     items: List[ast.Item],
     // the problems, in the order they were found
     diags: List[diag.Diag],
+    // the warnings found while loading, in order (W0003 for an alias)
+    warnings: List[diag.Diag],
     // the files read, by the number spans give them
     files: List[diag.Source],
     // each module that belongs to a limen.toml dependency, with it
@@ -46,7 +48,7 @@ pub struct Program {
 }
 
 fn failed(files: List[diag.Source], diags: List[diag.Diag]) -> Program {
-    Program { items: [], diags, files, packages: [], std_modules: [], embedded: [], manifest: None, std_manifest: None, next_id: 0, forwarders: [] }
+    Program { items: [], diags, warnings: [], files, packages: [], std_modules: [], embedded: [], manifest: None, std_manifest: None, next_id: 0, forwarders: [] }
 }
 
 // What finding modules needs, the same for the whole load.
@@ -155,7 +157,7 @@ pub fn load(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str) -> Program
     let std_modules = others.filter(rename.is_std).map(|m| (m.name, rename.std_name(m)))
     // the modules last to first by name, then the main file
     let order = others.reverse() + [main]
-    let mut st = rename.State { errors: [], temps: 0, next_id: loading.next_id, cyclic: [], embedded: [] }
+    let mut st = rename.State { errors: [], temps: 0, next_id: loading.next_id, cyclic: [], embedded: [], warnings: [] }
     let mut items: List[ast.Item] = []
     for m in order {
         st = check_aliases(st, m)
@@ -177,7 +179,7 @@ pub fn load(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str) -> Program
     // methods promoted through struct embedding, so interfaces see them
     let (promoted, next_id) = forwarders.forwarders(items, st.next_id)
     let names = promoted.map(rename.item_name)
-    Program { items: items + promoted, diags: [], files: loading.files, packages, std_modules, embedded: st.embedded, manifest, std_manifest, next_id, forwarders: names }
+    Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, std_modules, embedded: st.embedded, manifest, std_manifest, next_id, forwarders: names }
 }
 
 // The modules `m` uses, by the names it uses them by.

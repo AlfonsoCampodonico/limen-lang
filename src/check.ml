@@ -2642,7 +2642,7 @@ and check_with ctx f base fields sp =
         if Hashtbl.mem seen fname then err ctx "E0106" fsp (sprintf "field `%s` is set twice" fname);
         Hashtbl.replace seen fname ();
         match List.assoc_opt fname decl_fields with
-        | Some ft -> expect ctx f x (subst env ft)
+        | Some ft -> deprecated_use ctx ~what:fname ~key:(name ^ "." ^ fname) fsp; expect ctx f x (subst env ft)
         | None ->
           did_you_mean ctx "E0103" fsp (sprintf "struct `%s` has no field `%s`" name fname) fname (List.map fst decl_fields);
           ignore (check_expr ctx f x))

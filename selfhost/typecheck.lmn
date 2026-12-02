@@ -93,6 +93,27 @@ pub fn check_program(items: List[ast.Item], files: List[diag.Source], next_id: I
     for tn in ["Int", "Float", "Bool", "Str", "Bytes", "List", "Map", "Option", "Result", "IoError"] {
         cx.builtin_names[tn] = prelude.method_names(builtin_items, tn)
     }
+    // W0003: the items written `@deprecated("msg")`; an alias is expanded
+    // when modules load, which reports its uses
+    for i in items {
+        match i {
+            IFn(d) => deprecate(mut cx, d.name, d.deprecated),
+            IStruct(s) => {
+                deprecate(mut cx, s.name, s.deprecated)
+                for f in s.fields {
+                    deprecate(mut cx, s.name + "." + f.name, f.deprecated)
+                }
+            },
+            IEnum(e) => {
+                deprecate(mut cx, e.name, e.deprecated)
+                for v in e.variants {
+                    deprecate(mut cx, e.name + "." + v.name, v.deprecated)
+                }
+            },
+            IIface(f) => deprecate(mut cx, f.name, f.deprecated),
+            IType(_) => {},
+        }
+    }
     let mut st = env.start(next_id)
     let extents = items.flat_map(|i| match i {
         IFn(d) => [(d.span.file, d.span.lo, d.span.hi.max(d.body.span.hi))],
@@ -450,6 +471,16 @@ fn builtin_clash(cx: env.Cx, prelude_types: List[Str], span: ast.Span, n: Str, w
     }
     let kind = if builtins.cap_names().contains(n) { "capability" } else { "type" }
     Some(diag.error("E0106", span, "`{n}` is a built-in {kind}; name the {what} something else"))
+}
+
+// `key` is deprecated with `d`'s message, declared in `d`'s file.
+fn deprecate(mut cx: env.Cx, key: Str, d: Option[(Str, ast.Span)]) {
+    match d {
+        Some((msg, at)) => {
+            cx.deprecated[key] = (msg, at.file)
+        },
+        None => {},
+    }
 }
 
 // 1. the names of types and interfaces

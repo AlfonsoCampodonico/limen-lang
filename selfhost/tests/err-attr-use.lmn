@@ -1,0 +1,3 @@
+@deprecated("x")
+use json
+fn main() {}

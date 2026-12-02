@@ -1,0 +1,5 @@
+struct U { x: Int }
+struct A {
+    @key("u") U,
+}
+fn main() {}
