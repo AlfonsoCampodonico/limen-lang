@@ -4132,7 +4132,21 @@ fn bump(mut m: Int) {
          (result (Lsp.handle st (req "textDocument/hover" (J.Obj [ ("textDocument", J.Obj [ ("uri", J.String key_uri) ]); ("position", J.Obj [ ("line", J.Int kl); ("character", J.Int kc) ]) ]))))
          [ "contents"; "value" ])
   in
-  ok "lsp-hover-field-key" (key_hover = "```limen\ncurrent_context: Str as \"current-context\"\n```") key_hover;
+  ok "lsp-hover-field-key" (key_hover = "```limen\n@key(\"current-context\") current_context: Str\n```") key_hover;
+  let attr_uri = "file:///tmp/lsp-field-attr.lmn" in
+  let attr_doc = "struct Config {\n    @key(\"current-context\") @deprecated(\"use ctx\") current_context: Str,\n}\n\n@deprecated(\"use g\")\nfn f() {}\n\nfn main(root: Root) {\n    let c = Config { current_context: \"a\" }\n    root.stdout.print(c.current_context)\n}\n" in
+  ignore (Lsp.handle st (note "textDocument/didOpen" (J.Obj [ ("textDocument", J.Obj [ ("uri", J.String attr_uri); ("text", J.String attr_doc) ]) ])));
+  let hover_at text sub =
+    let l, c = at text sub 0 in
+    J.to_str
+      (J.path
+         (result (Lsp.handle st (req "textDocument/hover" (J.Obj [ ("textDocument", J.Obj [ ("uri", J.String attr_uri) ]); ("position", J.Obj [ ("line", J.Int l); ("character", J.Int c) ]) ]))))
+         [ "contents"; "value" ])
+  in
+  let h = hover_at attr_doc "current_context: Str" in
+  ok "lsp-hover-field-attr" (h = "```limen\n@key(\"current-context\") @deprecated(\"use ctx\") current_context: Str\n```") h;
+  let h = hover_at attr_doc "f() {}" in
+  ok "lsp-hover-fn-deprecated" (Interp_util.find_sub h "@deprecated(\"use g\")\nfn f" 0 <> None) h;
   (* a check parses again only the files whose text changed; a change to a
      module rechecks the open files that use it and publishes theirs *)
   (let dir = Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-lsp-cache-%d" (Unix.getpid ())) in
@@ -13240,6 +13254,14 @@ fn main(root: Root) {
   let md = Doc.load_source "geom" "geom.lmn" doc_src in
   let mutmd = Doc.markdown [ Doc.load_source "m" "m.lmn" "pub fn bump(mut n: Int) {\n    n = n + 1\n}\n" ] in
   ok "doc-mut" (Interp_util.find_sub mutmd "fn bump(mut n: Int)" 0 <> None) mutmd;
+  let depmd =
+    Doc.markdown
+      [ Doc.load_source "d" "d.lmn"
+          "@deprecated(\"use g\")\npub fn f() {}\n\npub struct S {\n    @key(\"k\") x: Int,\n    y: Int as \"why\",\n}\n\npub enum E {\n    @deprecated(\"use B\") A,\n    B,\n}\n" ]
+  in
+  ok "doc-deprecated" (Interp_util.find_sub depmd "@deprecated(\"use g\")\npub fn f()" 0 <> None) depmd;
+  ok "doc-key-attr" (Interp_util.find_sub depmd "@key(\"k\") x: Int" 0 <> None && Interp_util.find_sub depmd "@key(\"why\") y: Int" 0 <> None) depmd;
+  ok "doc-variant-deprecated" (Interp_util.find_sub depmd "@deprecated(\"use B\") A" 0 <> None) depmd;
   let mdtext = Doc.markdown [ md ] in
   let has s = Interp_util.find_sub mdtext s 0 <> None in
   ok "doc-markdown"
@@ -13364,6 +13386,8 @@ fn main(root: Root) {
   fmt_case "fmt-attr-variant" "enum E {\n    @deprecated(\"x\") A,\n    B,\n}\n" "enum E {\n    @deprecated(\"x\") A,\n    B,\n}\n";
   canonical "fmt-attr-escapes" "@deprecated(\"say \\\"no\\\" \\u{e9}\")\nstruct S {\n    @key(\"a\\\\b\") x: Int,\n}\n";
   canonical "fmt-attr-foreign" "foreign \"c\" {\n    @deprecated(\"use g\")\n    pub fn f() -> Int32\n    pub fn g() -> Int32\n}\n";
+  fmt_case "fmt-as-to-key" "struct S {\n    x: Int as \"k\",\n}\n" "struct S {\n    @key(\"k\") x: Int,\n}\n";
+  fmt_case "fmt-as-to-key-comment" "struct S {\n    x: Int as \"k\" // the key\n    y: Int\n}\n" "struct S {\n    @key(\"k\") x: Int,  // the key\n    y: Int,\n}\n";
   canonical "fmt-attr-blank-before" "fn a() {}\n\n// about b\n@deprecated(\"x\")\nfn b() {}\n";
   canonical "fmt-comment-chain"
     "fn main(root: Root) {\n    let n = [1, 2, 3]\n        // keep the odd ones\n        .filter(|x| x % 2 == 1)  // odd\n        .map(|x| x * 10)\n    root.stdout.print(\"{n}\")\n}\n";
@@ -15826,7 +15850,7 @@ Err("`spec.resourceVersion`: expected a string, found a sequence")
    (* `as` on the next line is a field named `as` *)
    out "field-key-plain-as-field" "struct S {\n    x: Int\n    as: Int\n}\n\nfn main(root: Root) {\n    let s = S { x: 1, as: 2 }\n    root.stdout.print(\"{s.x} {s.as}\")\n}\n" "1 2\n";
    (let src = "struct S {\n    current_context: Str   as   \"current-context\",\n    b: Int as \"a}b\" // after\n    c: Int as \"q\\\"t\", d: Int }\n" in
-    let want = "struct S {\n    current_context: Str as \"current-context\",\n    b: Int as \"a}b\",  // after\n    c: Int as \"q\\\"t\",\n    d: Int,\n}\n" in
+    let want = "struct S {\n    @key(\"current-context\") current_context: Str,\n    @key(\"a}b\") b: Int,  // after\n    @key(\"q\\\"t\") c: Int,\n    d: Int,\n}\n" in
     let got = try Fmt.format ~file:"field-key-fmt.lmn" src with Diag.Fatal d -> "error: " ^ d.message in
     ok "field-key-fmt" (got = want) (sprintf "got:\n%s\nwant:\n%s" got want);
     ok "field-key-fmt-idempotent" (try Fmt.format ~file:"field-key-fmt2.lmn" got = got with Diag.Fatal _ -> false) "not idempotent";

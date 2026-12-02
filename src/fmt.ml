@@ -788,17 +788,15 @@ let item c (it : item) =
         ignore (leading c 4 ~prev:!prev fsp.lo);
         new_line c 4;
         (* an embedded struct is written as its type alone; a key as it is written *)
-        let key_attr = List.assoc_opt f s.st_key_attrs in
-        let key =
-          match List.assoc_opt f s.st_keys with
-          | Some (_, (ksp : Span.t)) when key_attr = None -> " as " ^ String.sub c.src ksp.lo (ksp.hi - ksp.lo)
-          | _ -> ""
-        in
+        (* `@key` first; a key written `as "k"` becomes `@key("k")` *)
         let attrs =
-          (match key_attr with Some asp -> slice c asp ^ " " | None -> "")
+          (match (List.assoc_opt f s.st_key_attrs, List.assoc_opt f s.st_keys) with
+           | Some asp, _ -> slice c asp ^ " "
+           | None, Some (_, ksp) -> "@key(" ^ slice c ksp ^ ") "
+           | None, None -> "")
           ^ match List.assoc_opt f s.st_field_deprecated with Some (_, asp) -> slice c asp ^ " " | None -> ""
         in
-        add c (attrs ^ (if List.mem f s.st_embeds then ty t else f ^ ": " ^ ty t ^ key) ^ ",");
+        add c (attrs ^ (if List.mem f s.st_embeds then ty t else f ^ ": " ^ ty t) ^ ",");
         let hi = field_end s f t in
         if not single then trailing c hi;
         prev := hi)
