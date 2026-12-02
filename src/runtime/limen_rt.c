@@ -26,7 +26,7 @@ W_RT void w_free(void *p) {
 }
 __thread WHdr *w_rel_queue;
 __thread int w_rel_busy;
-W_RT void w_release(void *o) {
+W_TLS_FN void w_release(void *o) {
   WHdr *h = (WHdr *)o - 1;
   w_hdr_unlink(h);
   h->next = w_rel_queue;
@@ -107,22 +107,23 @@ static void *w_stack_grow(void *p, int64_t *cap, int64_t need, size_t size) {
   return w_realloc(p, w_bytes(c, size));
 }
 #define W_STACK_KEEP 4096
-__thread int w_sh_busy, w_sh_depth;
+__thread WShTls w_sh_tls;
+W_TLS_FN WShTls *w_sh_here(void) { return &w_sh_tls; }
 static __thread int64_t w_sh_n;
-W_RT void w_share_push(void *o, void (*kids)(void *)) {
+W_TLS_FN void w_share_push(void *o, void (*kids)(void *)) {
   w_sh_st = (WShareItem *)w_stack_grow(w_sh_st, &w_sh_cap, w_sh_n + 1, sizeof(WShareItem));
   w_sh_st[w_sh_n++] = (WShareItem){ kids, o };
 }
-W_RT void w_share_outer(void *o, void (*kids)(void *)) {
+W_TLS_FN void w_share_outer(void *o, void (*kids)(void *)) {
   w_sh_busy = 1; w_sh_depth = 0;
   kids(o);
   while (w_sh_n > 0) { WShareItem it = w_sh_st[--w_sh_n]; it.kids(it.o); }
   if (w_sh_cap > W_STACK_KEEP) { free(w_sh_st); w_sh_st = NULL; w_sh_cap = 0; }
   w_sh_busy = 0;
 }
-__thread int w_eq_busy, w_eq_depth;
-__thread int64_t w_eq_n;
-W_RT void w_eq_push(WEqFn f, void *a, void *b, int64_t i) {
+__thread WEqTls w_eq_tls;
+W_TLS_FN WEqTls *w_eq_here(void) { return &w_eq_tls; }
+W_TLS_FN void w_eq_push(WEqFn f, void *a, void *b, int64_t i) {
   w_eq_st = (WEqItem *)w_stack_grow(w_eq_st, &w_eq_cap, w_eq_n + 1, sizeof(WEqItem));
   w_eq_st[w_eq_n++] = (WEqItem){ f, a, b, i };
 }
@@ -133,7 +134,7 @@ static bool w_eq_step(WEqFn f, void *a, void *b, int64_t i) {
   for (int64_t lo = mark, hi = w_eq_n - 1; lo < hi; lo++, hi--) { WEqItem t = w_eq_st[lo]; w_eq_st[lo] = w_eq_st[hi]; w_eq_st[hi] = t; }
   return ok;
 }
-W_RT bool w_eq_outer(WEqFn f, void *a, void *b, int64_t i) {
+W_TLS_FN bool w_eq_outer(WEqFn f, void *a, void *b, int64_t i) {
   int depth = w_eq_depth;
   int64_t base = w_eq_n;
   w_eq_busy = 1; w_eq_depth = 0;
@@ -144,11 +145,10 @@ W_RT bool w_eq_outer(WEqFn f, void *a, void *b, int64_t i) {
   w_eq_busy = 0; w_eq_depth = depth;
   return ok;
 }
-__thread WBuf *w_show_buf;
-__thread int w_show_depth;
-__thread int64_t w_show_n;
+__thread WShowTls w_show_tls;
+W_TLS_FN WShowTls *w_show_here(void) { return &w_show_tls; }
 static __thread int64_t w_text_n;
-W_RT void w_show_push(WBuf *b, WShowFn f, void *v, int64_t i) {
+W_TLS_FN void w_show_push(WBuf *b, WShowFn f, void *v, int64_t i) {
   w_show_st = (WShowItem *)w_stack_grow(w_show_st, &w_show_cap, w_show_n + 1, sizeof(WShowItem));
   w_show_st[w_show_n++] = (WShowItem){ f, v, i, b->len };
 }
@@ -179,7 +179,7 @@ static void w_show_step(WBuf *b, WShowFn f, void *v, int64_t i) {
   b->len = w_show_tmp[0].pos;
   if (w_show_tmp_cap > W_STACK_KEEP) { free(w_show_tmp); w_show_tmp = NULL; w_show_tmp_cap = 0; }
 }
-W_RT void w_show_outer(WBuf *b, WShowFn f, void *v, int64_t i) {
+W_TLS_FN void w_show_outer(WBuf *b, WShowFn f, void *v, int64_t i) {
   WBuf *buf = w_show_buf;
   int depth = w_show_depth;
   int64_t base = w_show_n;
@@ -196,9 +196,9 @@ W_RT void w_show_outer(WBuf *b, WShowFn f, void *v, int64_t i) {
   }
   w_show_buf = buf; w_show_depth = depth;
 }
-__thread int w_cmp_busy, w_cmp_depth;
-__thread int64_t w_cmp_n, w_cmp_base;
-W_RT void w_cmp_push(WCmpFn f, void *a, void *b, int64_t i) {
+__thread WCmpTls w_cmp_tls;
+W_TLS_FN WCmpTls *w_cmp_here(void) { return &w_cmp_tls; }
+W_TLS_FN void w_cmp_push(WCmpFn f, void *a, void *b, int64_t i) {
   w_cmp_st = (WCmpItem *)w_stack_grow(w_cmp_st, &w_cmp_cap, w_cmp_n + 1, sizeof(WCmpItem));
   w_cmp_st[w_cmp_n++] = (WCmpItem){ f, a, b, i };
 }
@@ -211,7 +211,7 @@ static int w_cmp_step(WCmpItem it) {
   for (int64_t lo = mark, hi = w_cmp_n - 1; lo < hi; lo++, hi--) { WCmpItem t = w_cmp_st[lo]; w_cmp_st[lo] = w_cmp_st[hi]; w_cmp_st[hi] = t; }
   return r;
 }
-W_RT int w_cmp_outer(WCmpFn f, void *a, void *b, int64_t i) {
+W_TLS_FN int w_cmp_outer(WCmpFn f, void *a, void *b, int64_t i) {
   int depth = w_cmp_depth, busy = w_cmp_busy;
   int64_t base = w_cmp_n, sbase = w_cmp_base;
   w_cmp_busy = 1; w_cmp_depth = 0;
@@ -222,14 +222,15 @@ W_RT int w_cmp_outer(WCmpFn f, void *a, void *b, int64_t i) {
   w_cmp_busy = busy; w_cmp_depth = depth;
   return r;
 }
-__thread int w_hash_busy, w_hash_depth, w_hash_susp;
+__thread WHashTls w_hash_tls;
+W_TLS_FN WHashTls *w_hash_here(void) { return &w_hash_tls; }
 static __thread int64_t w_hash_n;
-W_RT void w_hash_push(WHashFn f, void *o) {
+W_TLS_FN void w_hash_push(WHashFn f, void *o) {
   w_hash_st = (WHashItem *)w_stack_grow(w_hash_st, &w_hash_cap, w_hash_n + 1, sizeof(WHashItem));
   w_hash_st[w_hash_n++] = (WHashItem){ f, o, 0, W_HASH_SEED, 0 };
   w_hash_susp = 1;
 }
-W_RT void w_hash_wait(WHashFn f, void *o, int64_t i, uint64_t h) {
+W_TLS_FN void w_hash_wait(WHashFn f, void *o, int64_t i, uint64_t h) {
   w_hash_st = (WHashItem *)w_stack_grow(w_hash_st, &w_hash_cap, w_hash_n + 1, sizeof(WHashItem));
   w_hash_st[w_hash_n++] = (WHashItem){ f, o, i, h, 1 };
 }
@@ -245,7 +246,7 @@ static uint64_t w_hash_step(WHashFn f, void *o, int64_t i, uint64_t h) {
   for (int64_t lo = mark, hi = w_hash_n - 1; lo < hi; lo++, hi--) { WHashItem t = w_hash_st[lo]; w_hash_st[lo] = w_hash_st[hi]; w_hash_st[hi] = t; }
   return 0;
 }
-W_RT uint64_t w_hash_outer(WHashFn f, void *o) {
+W_TLS_FN uint64_t w_hash_outer(WHashFn f, void *o) {
   int depth = w_hash_depth, busy = w_hash_busy, susp = w_hash_susp;
   int64_t base = w_hash_n;
   w_hash_busy = 1; w_hash_depth = 0;
@@ -906,7 +907,7 @@ W_RT void w_os_random(unsigned char *p, int64_t n, const char *where) {
 }
 __thread unsigned char w_rand_buf[W_RAND_BUF];
 __thread int w_rand_left;
-W_RT uint64_t w_rand_u64(const char *where) {
+W_TLS_FN uint64_t w_rand_u64(const char *where) {
   if (g_rand_seeded) return w_rand_next();
   if (w_rand_left < 8) { w_os_random(w_rand_buf, W_RAND_BUF, where); w_rand_left = W_RAND_BUF; }
   uint64_t z;
@@ -1379,13 +1380,15 @@ static int64_t *w_prof_calls, *w_prof_samples;
 static int32_t w_prof_n;
 static int64_t w_prof_t0;
 
-W_RT int32_t w_prof_enter(int32_t id) {
+W_TLS_FN int32_t w_prof_get(void) { return w_prof_cur; }
+W_TLS_FN void w_prof_set(int32_t v) { w_prof_cur = v; }
+W_TLS_FN int32_t w_prof_enter(int32_t id) {
   int32_t prev = w_prof_cur;
   if (w_prof_calls) __atomic_add_fetch(&w_prof_calls[id], 1, __ATOMIC_RELAXED);
   w_prof_cur = id;
   return prev;
 }
-W_RT void w_prof_leave(int32_t *prev) { w_prof_cur = *prev; }
+W_TLS_FN void w_prof_leave(int32_t *prev) { w_prof_cur = *prev; }
 #ifndef LIMEN_WASM /* the profiler's timer, fibers, the scheduler, its threads and stack-overflow handler: the WebAssembly build has its own (end of this file) */
 static void w_prof_tick(int sig) {
   (void)sig;
@@ -1442,7 +1445,7 @@ W_RT void w_switch(WFiber *from, WFiber *to, int from_exiting) {
   /* with --profile, the function each task is in goes with it (w_prof_calls
      is set before any other thread starts, and never again) */
   int prof = w_prof_calls != NULL;
-  if (prof) from->prof = w_prof_cur;
+  if (prof) from->prof = w_prof_get();
 #ifdef W_ASAN
   void *fake = NULL;
   __sanitizer_start_switch_fiber(from_exiting ? NULL : &fake, to->asan_bottom, to->asan_size);
@@ -1453,7 +1456,7 @@ W_RT void w_switch(WFiber *from, WFiber *to, int from_exiting) {
   __tsan_switch_to_fiber(to->tsan, 0);
 #endif
   w_ctx_switch(&from->sp, to->sp);
-  if (prof) w_prof_cur = from->prof;
+  if (prof) w_prof_set(from->prof);   /* this thread's, which may not be the one before the switch */
 #ifdef W_ASAN
   {
     WWorker *w = w_self();
@@ -2158,8 +2161,13 @@ pthread_mutex_t w_out_mu = PTHREAD_MUTEX_INITIALIZER;
 __thread int w_out_locked;
 size_t w_held;
 WGroup *w_live_groups;
-W_RT void w_out_lock(void) { w_mu_lock(&w_out_mu); w_out_locked = 1; }
-W_RT void w_out_unlock(void) { w_out_locked = 0; pthread_mutex_unlock(&w_out_mu); }
+W_TLS_FN void w_out_lock(void) { w_mu_lock(&w_out_mu); w_out_locked = 1; }
+W_TLS_FN int w_out_trylock(void) {
+  if (pthread_mutex_trylock(&w_out_mu) != 0) return 0;
+  w_out_locked = 1;
+  return 1;
+}
+W_TLS_FN void w_out_unlock(void) { w_out_locked = 0; pthread_mutex_unlock(&w_out_mu); }
 W_RT WOut *w_cur_out(void) { WWorker *w = w_self(); return w && w->current ? w->current->out : NULL; }
 W_RT void w_live_remove(WGroup *g) {
   if (!g->live) return;
@@ -2220,7 +2228,7 @@ W_RT void w_out_unlink(WGroup *g, WOut *o) {
 }
 /* The program is ending with a panic or a deadlock: release everything
    still held, innermost groups first, before the message. */
-W_RT void w_out_release_all(void) {
+W_TLS_FN void w_out_release_all(void) {
   int mine = w_out_locked;
   if (!mine) w_out_lock();
   while (w_live_groups) w_out_spill(w_live_groups);
@@ -2384,10 +2392,9 @@ W_RT void w_task_entry(void *p) {
     w_out_lock();
     w_out_advance(g);
     w_out_unlock();
-  } else if (pthread_mutex_trylock(&w_out_mu) == 0) {
+  } else if (w_out_trylock()) {
     /* it printed nothing: take it off the list wherever it is, so it is
        freed now; if the lock is busy, w_spawn or the group's end does */
-    w_out_locked = 1;
     if (t->out.inlist && !t->out.buf) { w_out_unlink(g, &t->out); unlinked = 1; }
     w_out_unlock();
   }

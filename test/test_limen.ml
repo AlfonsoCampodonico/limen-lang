@@ -885,6 +885,41 @@ fn area(s: Shape) -> Float { match s { Dot => 0.0, Box(w, h) => w * h } }
     out.print("{rs.len()} {rs[0]} {rs[1999]}")
     out.print("{item} {big.len()}")|})
     "2000 Item { name: \"165\", tags: [\"3.5\"] } Item { name: \"2164\", tags: [\"item-t1-x\", \"3.5\"] }\nItem { name: \"x\", tags: [\"t1\", \"t2\"] } 10\n";
+  (* tasks that wait on a channel inside a loop resume on whichever thread
+     picks them up; equality, ordering, hashing, showing and sharing in the
+     same loop must use the new thread's state, not the old one's *)
+  par "group-migrate-mid-loop"
+    ({|struct Key { first: Str, last: Str }
+|}
+    ^ main_wrap {|    let c: Chan[List[Str]] = channel(4)
+    let rs = group g {
+        let mut w = 0
+        while w < 8 {
+            let id = w
+            g.go(|| {
+                let mut good = 0
+                let mut seen: Map[Key, Int] = map()
+                let mut i = 0
+                while i < 400 {
+                    let xs = ["b{i % 5}", "a{id}", "c"]
+                    c.send(xs)
+                    match c.recv() {
+                        Some(ys) => {
+                            let zs = ys.sort()
+                            if zs.len() == 3 && zs != ys && "{zs}".len() > 10 { good = good + 1 }
+                            seen[Key { first: zs[0], last: zs[2] }] = i
+                        },
+                        None => (),
+                    }
+                    i = i + 1
+                }
+                good + seen.len() * 0
+            })
+            w = w + 1
+        }
+    }
+    out.print("{rs.fold(0, |a, b| a + b)}")|})
+    "3200\n";
   par "group-nested"
     ({|fn sum_range(lo: Int, hi: Int) -> Int {
     if hi - lo <= 1000 {
