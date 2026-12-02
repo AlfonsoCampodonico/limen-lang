@@ -1356,6 +1356,7 @@ int64_t w_queued;
 pthread_mutex_t w_idle_mu = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t w_idle_cv = PTHREAD_COND_INITIALIZER;
 int64_t w_nidle;
+int64_t w_nspinning;
 int64_t w_io_waiters;
 int64_t w_tm_count;
 int w_main_done;
@@ -1462,18 +1463,49 @@ W_RT void w_switch(WFiber *from, WFiber *to, int from_exiting) {
 #endif
 }
 
+/* A task's stack is mapped when the task first runs, not when it is
+   started: a loop starting a million tasks holds a million small structs,
+   not a million stacks. A worker keeps up to W_POOL_MAX default-size stacks
+   of finished fibers and gives them to the next fibers it runs: an mmap, an
+   mprotect and a munmap per task cost more than a short task does. A kept
+   stack keeps the pages it touched, so the pool is small. The link to the
+   next kept stack is stored at the bottom of the stack's usable part. */
+#define W_POOL_MAX 16
 W_RT WFiber *w_fiber_new(void (*entry)(void *), void *arg, size_t size) {
-  long page = sysconf(_SC_PAGESIZE);
-  size = (size + (size_t)page - 1) / (size_t)page * (size_t)page;
-  size_t guard = (W_GUARD_BYTES + (size_t)page - 1) / (size_t)page * (size_t)page;
-  size_t total = size + guard;          /* guard region at the low end */
-  char *map = (char *)mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-  if (map == MAP_FAILED) { fputs("panic: cannot allocate a task stack\n", stderr); exit(1); }
-  if (mprotect(map, guard, PROT_NONE) != 0) { fputs("panic: cannot protect a task stack\n", stderr); exit(1); }
   WFiber *f = (WFiber *)w_alloc(sizeof(WFiber));
   memset(f, 0, sizeof *f);
-  f->map = map; f->map_size = total; f->entry = entry; f->arg = arg;
+  f->entry = entry; f->arg = arg; f->want = size; f->poolable = size == w_stack_size;
   __atomic_fetch_add(&w_fibers_alive, 1, __ATOMIC_RELAXED);
+  return f;
+}
+
+static size_t w_guard_size(void) {
+  static size_t g;
+  if (!g) { size_t page = (size_t)sysconf(_SC_PAGESIZE); g = (W_GUARD_BYTES + page - 1) / page * page; }
+  return g;
+}
+
+/* Give a fiber that has not run yet its stack, on the worker about to run it. */
+W_RT void w_fiber_stack(WFiber *f) {
+  size_t page = (size_t)sysconf(_SC_PAGESIZE);
+  size_t size = (f->want + page - 1) / page * page;
+  size_t guard = w_guard_size();
+  size_t total = size + guard;          /* guard region at the low end */
+  WWorker *w = w_self();
+  char *map;
+  if (f->poolable && w && w->pool) {
+    map = w->pool;
+#ifdef W_ASAN
+    /* the frames of the fiber that ran here last may have left redzones */
+    ASAN_UNPOISON_MEMORY_REGION(map + guard, size);
+#endif
+    w->pool = *(char **)(map + guard); w->npool--;
+  } else {
+    map = (char *)mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (map == MAP_FAILED) { fputs("panic: cannot allocate a task stack\n", stderr); exit(1); }
+    if (mprotect(map, guard, PROT_NONE) != 0) { fputs("panic: cannot protect a task stack\n", stderr); exit(1); }
+  }
+  f->map = map; f->map_size = total;
   char *top = map + total;
   top = (char *)((uintptr_t)top & ~(uintptr_t)15);
   void **frame = (void **)(top - sizeof(void *) * W_FRAME_WORDS);
@@ -1485,22 +1517,41 @@ W_RT WFiber *w_fiber_new(void (*entry)(void *), void *arg, size_t size) {
 #ifdef W_TSAN
   f->tsan = __tsan_create_fiber(0);
 #endif
-  return f;
 }
 
 W_RT void w_fiber_free(void *p) {
   WFiber *f = (WFiber *)p;
+  if (f->map) {
 #ifdef W_TSAN
-  __tsan_destroy_fiber(f->tsan);
+    __tsan_destroy_fiber(f->tsan);
 #endif
-  munmap(f->map, f->map_size);
+    WWorker *w = w_self();
+    if (f->poolable && w && w->npool < W_POOL_MAX) {
+      *(char **)(f->map + w_guard_size()) = w->pool; w->pool = f->map; w->npool++;
+    } else munmap(f->map, f->map_size);
+  }
   w_free(f);
   __atomic_fetch_sub(&w_fibers_alive, 1, __ATOMIC_RELEASE);
 }
 
 /* ---- run queues ---- */
 
+/* the worker's count for thieves; under w->mu */
+static inline void w_avail_set(WWorker *w) {
+  __atomic_store_n(&w->avail, w->tail - w->head + (w->runnext != NULL), __ATOMIC_RELAXED);
+}
+static void w_push_locked(WWorker *w, WFiber *f) {
+  if (w->tail - w->head == w->cap) {
+    WFiber **q = (WFiber **)w_raw(sizeof(WFiber *) * (size_t)w->cap * 2);
+    for (int64_t i = w->head; i < w->tail; i++) q[i - w->head] = w->q[i % w->cap];
+    free(w->q); w->q = q; w->tail -= w->head; w->head = 0; w->cap *= 2;
+  }
+  w->q[w->tail % w->cap] = f; w->tail++;
+}
+
 W_RT void w_wake_one(void) {
+  /* a spinning worker will find the new work, or wake another when it does */
+  if (__atomic_load_n(&w_nspinning, __ATOMIC_SEQ_CST) > 0) return;
   if (__atomic_load_n(&w_nidle, __ATOMIC_SEQ_CST) > 0) {
     pthread_mutex_lock(&w_idle_mu);
     pthread_cond_signal(&w_idle_cv);
@@ -1509,20 +1560,22 @@ W_RT void w_wake_one(void) {
 }
 
 /* Make a fiber runnable: on the caller's own queue if it is a worker,
-   otherwise on the global queue. */
+   otherwise on the global queue. A worker puts it in its runnext slot,
+   moving what was there to the queue: the fiber a send just woke runs on
+   this thread as soon as the sender waits, instead of another worker being
+   woken to take it. Other workers take runnext only once they have looked
+   for a while (w_spin), so a sender that goes on computing does not hold it
+   up for long. On virtual time tasks keep strict start order: no runnext. */
 W_RT void w_ready(WFiber *f) {
   WWorker *w = w_self();
   f->next = NULL;
   if (w) {
     pthread_mutex_lock(&w->mu);
-    if (w->tail - w->head == w->cap) {
-      WFiber **q = (WFiber **)w_raw(sizeof(WFiber *) * (size_t)w->cap * 2);
-      for (int64_t i = w->head; i < w->tail; i++) q[i - w->head] = w->q[i % w->cap];
-      free(w->q); w->q = q; w->tail -= w->head; w->head = 0; w->cap *= 2;
-    }
-    w->q[w->tail % w->cap] = f; w->tail++;
-    pthread_mutex_unlock(&w->mu);
-  } else {
+    if (!w_virtual) { WFiber *old = w->runnext; w->runnext = f; f = old; }
+  }
+  if (w && f) w_push_locked(w, f);
+  if (w) { w_avail_set(w); pthread_mutex_unlock(&w->mu); }
+  else {
     pthread_mutex_lock(&w_global_mu);
     if (w_global_tail) w_global_tail->next = f; else __atomic_store_n(&w_global_head, f, __ATOMIC_RELEASE);
     w_global_tail = f;
@@ -1532,20 +1585,44 @@ W_RT void w_ready(WFiber *f) {
   w_wake_one();
 }
 
-W_RT WFiber *w_take(WWorker *w, int own) {
+#define W_STEAL_MAX 32
+/* Take a fiber to run from w: the owner takes runnext, then the newest; a
+   thief (own == 0) takes the oldest half of the queue, up to W_STEAL_MAX,
+   runs the first and queues the rest on its own worker, so spreading many
+   new tasks takes few steals. A thief never waits for w's lock, and looks
+   at w's count before taking it: many idle workers looking for work would
+   otherwise queue on the locks of the busy ones. */
+W_RT WFiber *w_take(WWorker *w, int own, int steal_next) {
   WFiber *f = NULL;
-  pthread_mutex_lock(&w->mu);
-  if (w->tail > w->head) {
+  WFiber *got[W_STEAL_MAX]; int ngot = 0;
+  if (own) pthread_mutex_lock(&w->mu);
+  else if (__atomic_load_n(&w->avail, __ATOMIC_RELAXED) == 0 || pthread_mutex_trylock(&w->mu) != 0) return NULL;
+  if (own && w->runnext) { f = w->runnext; w->runnext = NULL; }
+  else if (w->tail > w->head) {
     if (own && !w_virtual) { w->tail--; f = w->q[w->tail % w->cap]; }   /* newest first: good locality for fork/join */
-    else { f = w->q[w->head % w->cap]; w->head++; }       /* thieves take the oldest; on virtual time, everyone */
-  }
+    else if (own || w_virtual) { f = w->q[w->head % w->cap]; w->head++; }   /* on virtual time, everyone takes the oldest */
+    else {
+      int64_t k = (w->tail - w->head + 1) / 2;
+      if (k > W_STEAL_MAX) k = W_STEAL_MAX;
+      for (int64_t i = 0; i < k; i++) { got[ngot++] = w->q[w->head % w->cap]; w->head++; }
+      f = got[0];
+    }
+  } else if (steal_next && w->runnext) { f = w->runnext; w->runnext = NULL; }
+  w_avail_set(w);
   pthread_mutex_unlock(&w->mu);
+  if (ngot > 1) {
+    WWorker *me = w_self();
+    pthread_mutex_lock(&me->mu);
+    for (int i = 1; i < ngot; i++) w_push_locked(me, got[i]);
+    w_avail_set(me);
+    pthread_mutex_unlock(&me->mu);
+  }
   if (f) __atomic_fetch_sub(&w_queued, 1, __ATOMIC_SEQ_CST);
   return f;
 }
 
-W_RT WFiber *w_find_work(WWorker *w) {
-  WFiber *f = w_take(w, 1);
+W_RT WFiber *w_find_work(WWorker *w, int steal_next) {
+  WFiber *f = w_take(w, 1, 1);
   if (f) return f;
   if (__atomic_load_n(&w_global_head, __ATOMIC_RELAXED)) {
     pthread_mutex_lock(&w_global_mu);
@@ -1557,15 +1634,46 @@ W_RT WFiber *w_find_work(WWorker *w) {
   int n = __atomic_load_n(&w_nworkers, __ATOMIC_ACQUIRE);
   for (int k = 1; k < n; k++) {
     WWorker *v = w_workers[(w->id + k) % n];
-    if (v && (f = w_take(v, 0))) return f;
+    if (v && (f = w_take(v, 0, steal_next))) return f;
   }
   return NULL;
+}
+
+/* Nothing to run: look for work for a short while before sleeping, as long
+   as no more than half the workers are already looking. Sleeping on the
+   condition variable and being woken costs microseconds on each side; a
+   task handing a value to another and waiting for the answer would pay it
+   on every message. Another worker's runnext is taken only after
+   W_SPIN_NEXT_NS, so the worker that readied it usually runs it itself. */
+#define W_SPIN_NS 50000
+#define W_SPIN_NEXT_NS 5000
+W_RT WFiber *w_spin(WWorker *w, int is_main) {
+  int n = __atomic_load_n(&w_nworkers, __ATOMIC_ACQUIRE);
+  if (n < 2 || w_virtual) return NULL;
+  if (2 * __atomic_load_n(&w_nspinning, __ATOMIC_SEQ_CST) >= n) return NULL;
+  __atomic_fetch_add(&w_nspinning, 1, __ATOMIC_SEQ_CST);
+  WFiber *f = NULL;
+  int64_t t0 = w_real_ns(), now = t0;
+  unsigned spins = 0;
+  while (now - t0 < W_SPIN_NS) {
+    if (is_main && __atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE)) break;
+    if (__atomic_load_n(&w_queued, __ATOMIC_SEQ_CST) > 0
+        && (f = w_find_work(w, now - t0 >= W_SPIN_NEXT_NS))) break;
+    for (int i = 0; i < 32; i++) w_cpu_relax();
+    if ((++spins & 15) == 0) now = w_real_ns();
+  }
+  __atomic_fetch_sub(&w_nspinning, 1, __ATOMIC_SEQ_CST);
+  /* it found work while others skipped waking anyone: if there is more,
+     wake a worker for it */
+  if (f && __atomic_load_n(&w_queued, __ATOMIC_SEQ_CST) > 0) w_wake_one();
+  return f;
 }
 
 W_RT void w_sched_loop(WWorker *w, int is_main) {
   for (;;) {
     if (is_main && __atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE)) return;
-    WFiber *f = w_find_work(w);
+    WFiber *f = w_find_work(w, 1);
+    if (!f) f = w_spin(w, is_main);
     if (!f) {
       /* nothing to run here: write out what was printed before going idle,
          so output is not held while the program waits */
@@ -1604,6 +1712,7 @@ W_RT void w_sched_loop(WWorker *w, int is_main) {
       pthread_mutex_unlock(&w_idle_mu);
       continue;
     }
+    if (!f->map) w_fiber_stack(f);
     w->current = f;
     w_switch(&w->sched, f, 0);
     w->current = NULL;

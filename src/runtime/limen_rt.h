@@ -933,6 +933,7 @@ W_RT int64_t Cap_now_ms(void);
 #endif
 #ifdef W_ASAN
 #include <sanitizer/common_interface_defs.h>
+#include <sanitizer/asan_interface.h>
 #endif
 #ifdef W_TSAN
 #include <sanitizer/tsan_interface.h>
@@ -950,7 +951,7 @@ typedef struct WOut WOut;
 typedef struct WScope { struct WScope *prev; int *stop; struct WGroup *g; } WScope;
 struct WFiber {
   void *sp;
-  char *map; size_t map_size;          /* mmap'd stack, NULL for a worker's own context */
+  char *map; size_t map_size;          /* mmap'd stack: NULL for a worker's own context, and until the fiber first runs */
   void (*entry)(void *); void *arg;
   WFiber *next;
   int park_state;                       /* W_RUNNING, W_PARKING, W_PARKED or W_NOTIFIED */
@@ -965,6 +966,8 @@ struct WFiber {
   int in_update;                        /* running the function of a Shared's update: it must not wait */
   const char *upd_where;                /* where that update was called */
   WOut *out;                            /* where its output goes (NULL: stdout); see Cap_print */
+  size_t want;                          /* the stack size it asked for: the stack is mapped when it first runs */
+  int poolable;                         /* its stack is the default size: it can go back to a worker's pool */
   struct WCap *cb_foreign;              /* in a foreign call: its Foreign, for callbacks that take one */
 #ifdef W_ASAN
   const void *asan_bottom; size_t asan_size;
@@ -1013,6 +1016,9 @@ typedef struct WWorker {
   void (*after)(void *); void *after_arg;
   pthread_mutex_t mu;                   /* local run queue: owner pops the tail, thieves take the head */
   WFiber **q; int64_t head, tail, cap;
+  WFiber *runnext;                      /* the fiber this worker readied last, run before the queue (under mu) */
+  int64_t avail;                        /* fibers in q and runnext, written under mu: thieves look before they lock */
+  char *pool; int npool;                /* default-size stacks of finished fibers, kept for reuse (owner only) */
 } WWorker;
 
 #define W_MAX_WORKERS 256
@@ -1025,6 +1031,7 @@ extern int64_t w_queued;  /* runnable fibers in all queues */
 extern pthread_mutex_t w_idle_mu;
 extern pthread_cond_t w_idle_cv;
 extern int64_t w_nidle;
+extern int64_t w_nspinning;  /* workers looking for work before they sleep */
 extern int64_t w_io_waiters;  /* fibers parked on sockets */
 extern int64_t w_tm_count;  /* pending timers (sleeps, timeouts, deadlines) */
 extern int w_main_done;
@@ -1036,10 +1043,12 @@ __attribute__((noinline)) W_RT WWorker *w_self(void);
 W_RT void w_switch(WFiber *from, WFiber *to, int from_exiting);
 W_RT WFiber *w_fiber_new(void (*entry)(void *), void *arg, size_t size);
 W_RT void w_fiber_free(void *p);
+W_RT void w_fiber_stack(WFiber *f);
 W_RT void w_wake_one(void);
 W_RT void w_ready(WFiber *f);
-W_RT WFiber *w_take(WWorker *w, int own);
-W_RT WFiber *w_find_work(WWorker *w);
+W_RT WFiber *w_take(WWorker *w, int own, int steal_next);
+W_RT WFiber *w_find_work(WWorker *w, int steal_next);
+W_RT WFiber *w_spin(WWorker *w, int is_main);
 W_RT void w_sched_loop(WWorker *w, int is_main);
 
 /* ---- stack overflow ----
