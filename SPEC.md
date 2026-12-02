@@ -2389,7 +2389,7 @@ Text beyond `chars()`, from Unicode 17.0: case folding for comparing text people
 | `fold(s)` | case-folded, the form to compare in when case does not matter: `fold("Straße") == fold("STRASSE")` |
 | `upper(s)`, `lower(s)` | the full mappings, which can change the length: `upper("ß")` is `"SS"`, where `Str.to_upper` changes ASCII alone. Per code point, so a final sigma lowers to `σ` |
 | `nfd(s)`, `nfc(s)` | taken apart into base characters and combining marks in their canonical order, and put back together into the fewest characters: `nfc("e\u{301}") == "\u{e9}"` |
-| `same_ignoring_case(a, b) -> Bool` | `fold(nfd(a)) == fold(nfd(b))` |
+| `same_ignoring_case(a, b) -> Bool` | `nfd(fold(nfd(a))) == nfd(fold(nfd(b)))` |
 
 There are no compatibility forms (NFKC, NFKD) and no locale rules, such as Turkish dotted and dotless i.
 

@@ -70,9 +70,11 @@ pub fn lower(s: Str) -> Str {
 }
 
 // Whether `a` and `b` are the same text once case and the way accents
-// were typed are set aside.
+// were typed are set aside (Unicode's canonical caseless match: taken
+// apart, folded, and taken apart again, since folding can leave marks
+// out of order).
 pub fn same_ignoring_case(a: Str, b: Str) -> Bool {
-    fold(nfd(a)) == fold(nfd(b))
+    nfd(fold(nfd(a))) == nfd(fold(nfd(b)))
 }
 
 fn map_each(s: Str, which: Int) -> Str {
