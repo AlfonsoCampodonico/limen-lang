@@ -1,9 +1,7 @@
 # Attributes: a closed set, design note
 
-Status: proposal, not decided. ROADMAP puts this under 1.0: "Attributes:
-decide before 1.0, once three needs exist". This note says what the needs
-are, what the smallest system that covers them looks like, and when to
-decide.
+Status: Accepted; `@key` and `@deprecated` built. This note says what the
+needs are and what the smallest system that covers them looks like.
 
 ## Intent
 

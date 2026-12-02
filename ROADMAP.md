@@ -291,8 +291,8 @@ A stability promise: code that builds on 1.0 builds on every 1.x, what
 counts as breaking, and how editions or deprecations work after it. The
 book and SPEC.md describe 1.0 exactly.
 
-- Attributes: decide before 1.0, once three needs exist (field keys are
-  `as "key"` for now).
+- Attributes (done): `@key`, `@deprecated`; remove `as "key"`; `@field(n)`
+  with gRPC.
 
 ## After 1.0
 

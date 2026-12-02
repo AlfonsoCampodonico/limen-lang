@@ -670,6 +670,14 @@ let source_of (sp : Span.t) =
   | Some src when sp.hi <= String.length src -> String.sub src sp.lo (sp.hi - sp.lo)
   | _ -> ""
 
+(* [k] as a string literal the lexer reads back as [k]. *)
+let quote_key k =
+  let b = Buffer.create (String.length k + 2) in
+  Buffer.add_char b '"';
+  String.iter (fun c -> (match c with '\\' | '"' | '{' -> Buffer.add_char b '\\' | _ -> ()); Buffer.add_char b c) k;
+  Buffer.add_char b '"';
+  Buffer.contents b
+
 (* The fix that takes the `mut` off argument [a], `mut x`. *)
 let remove_mut (a : expr) (x : expr) =
   { Diag.fmsg = "remove `mut`"; edits = [ { Diag.at = { a.espan with hi = x.espan.lo }; replacement = "" } ] }
@@ -3779,6 +3787,25 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
                | Some _ -> ()
                | None -> Hashtbl.replace owners k f)
              s.st_fields);
+        (* W0004: a key written `as "key"`, the old form of `@key("key")` *)
+        List.iter
+          (fun (f, (fsp : Span.t), (te : ty_expr)) ->
+            match List.assoc_opt f s.st_keys with
+            | Some (k, (ksp : Span.t)) when not (List.mem_assoc f s.st_key_attrs) ->
+              let gap = source_of { ksp with lo = te.tspan.hi; hi = ksp.lo } in
+              let spaces = let n = ref 0 in while !n < String.length gap && (gap.[!n] = ' ' || gap.[!n] = '\t') do incr n done; !n in
+              let lit = match source_of ksp with "" -> quote_key k | s -> s in
+              ctx.diags <-
+                Diag.make ~severity:Diag.Warning "W0004" { ksp with lo = te.tspan.hi + spaces }
+                  (sprintf "`as %s` is now written `@key(%s)`" lit lit)
+                  ~fix:
+                    { Diag.fmsg = sprintf "write it `@key(%s)`" lit;
+                      edits =
+                        [ { Diag.at = { fsp with hi = fsp.lo }; replacement = sprintf "@key(%s) " lit };
+                          { Diag.at = { ksp with lo = te.tspan.hi }; replacement = "" } ] }
+                :: ctx.diags
+            | _ -> ())
+          s.st_fields;
         Hashtbl.replace ctx.sfields s.st_name fs;
         take_pending (own_bounds s.st_name)
       | IEnum e ->

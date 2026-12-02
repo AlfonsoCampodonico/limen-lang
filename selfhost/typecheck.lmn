@@ -473,6 +473,35 @@ fn builtin_clash(cx: env.Cx, prelude_types: List[Str], span: ast.Span, n: Str, w
     Some(diag.error("E0106", span, "`{n}` is a built-in {kind}; name the {what} something else"))
 }
 
+// W0004 for field `f`, whose key `k` is written `as "k"` at `ksp`: a fix
+// that writes it `@key("k")` before the field's name and takes the `as`
+// clause off.
+fn as_key(cx: env.Cx, f: ast.Field, k: Str, ksp: ast.Span) -> diag.Diag {
+    let src = cx.text_of(ksp.file)
+    let end = f.ty.span.hi
+    let gap = if ksp.lo <= src.len() { src.slice(end, ksp.lo) } else { "" }
+    let mut spaces = 0
+    while spaces < gap.len() && (gap.slice(spaces, spaces + 1) == " " || gap.slice(spaces, spaces + 1) == "\t") {
+        spaces = spaces + 1
+    }
+    let lit = if ksp.hi <= src.len() && ksp.lo < ksp.hi { src.slice(ksp.lo, ksp.hi) } else { quote_key(k) }
+    let d = diag.warning("W0004", { ksp with lo: end + spaces }, "`as {lit}` is now written `@key({lit})`")
+    let edits = [diag.Edit { at: { f.span with hi: f.span.lo }, replacement: "@key({lit}) " }, diag.Edit { at: { ksp with lo: end }, replacement: "" }]
+    { d with fix: Some(diag.Fix { message: "write it `@key({lit})`", edits }) }
+}
+
+// `k` as a string literal the lexer reads back as `k`.
+fn quote_key(k: Str) -> Str {
+    let mut out = "\""
+    for c in k.chars() {
+        if c == "\\" || c == "\"" || c == "\{" {
+            out = out + "\\"
+        }
+        out = out + c
+    }
+    out + "\""
+}
+
 // `key` is deprecated with `d`'s message, declared in `d`'s file.
 fn deprecate(mut cx: env.Cx, key: Str, d: Option[(Str, ast.Span)]) {
     match d {
@@ -708,6 +737,13 @@ fn fields_and_variants(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: 
                                 owners[k] = f.name
                             },
                         }
+                    }
+                }
+                // W0004: a key written `as "key"`, the old form of `@key("key")`
+                for f in s.fields {
+                    match (f.key, f.key_attr) {
+                        (Some((k, ksp)), None) => st.report(as_key(cx, f, k, ksp)),
+                        _ => {},
                     }
                 }
                 cx.sfields[s.name] = fs
