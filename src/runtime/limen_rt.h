@@ -1009,15 +1009,25 @@ W_RT void w_frame_init(void **frame, WFiber *f);
 #error "Limen fibers need arm64 or x86_64"
 #endif
 
+#define W_RQ 256
+#define W_GLOBAL_EVERY 61
+#define W_NEXT_STREAK 64
 typedef struct WWorker {
   int id;
   WFiber sched;                         /* this thread's own context */
   WFiber *current;
   void (*after)(void *); void *after_arg;
-  pthread_mutex_t mu;                   /* local run queue: owner pops the tail, thieves take the head */
-  WFiber **q; int64_t head, tail, cap;
-  WFiber *runnext;                      /* the fiber this worker readied last, run before the queue (under mu) */
-  int64_t avail;                        /* fibers in q and runnext, written under mu: thieves look before they lock */
+  /* local run queue, without locks (as Go's): a ring the owner appends to
+     at tail; the owner and thieves take from head with a compare-and-swap.
+     When it is full, half of it moves to the global queue. */
+  uint32_t rq_head, rq_tail;
+  WFiber *rq[W_RQ];
+  WFiber *runnext;                      /* the fiber this worker readied last, run before the ring (atomic) */
+  int next_streak;                      /* fibers run from runnext in a row (owner only) */
+  WFiber *yielded;                      /* fibers that stepped aside (w_yield), linked by next: only this worker
+                                           resumes them, so a fiber never changes thread by yielding (written
+                                           by the owner only, read by others to see there is work) */
+  uint32_t tick;                        /* fibers run (owner only): every W_GLOBAL_EVERY, the global queue first */
   char *pool; int npool;                /* default-size stacks of finished fibers, kept for reuse (owner only) */
 } WWorker;
 
@@ -1027,7 +1037,7 @@ extern int w_nworkers;
 extern __thread WWorker *w_self_tls;
 extern pthread_mutex_t w_global_mu;  /* global queue, for wakeups from non-workers */
 extern WFiber *w_global_head, *w_global_tail;
-extern int64_t w_queued;  /* runnable fibers in all queues */
+W_RT int w_any_work(void);  /* some queue holds a runnable fiber */
 extern pthread_mutex_t w_idle_mu;
 extern pthread_cond_t w_idle_cv;
 extern int64_t w_nidle;
@@ -1046,10 +1056,15 @@ W_RT void w_fiber_free(void *p);
 W_RT void w_fiber_stack(WFiber *f);
 W_RT void w_wake_one(void);
 W_RT void w_ready(WFiber *f);
-W_RT WFiber *w_take(WWorker *w, int own, int steal_next);
+W_RT WFiber *w_take(WWorker *w);
+W_RT WFiber *w_steal(WWorker *me, WWorker *v, int steal_next);
+W_RT void w_global_push(WFiber *first, WFiber *last, int64_t n);
+W_RT WFiber *w_global_pop(void);
 W_RT WFiber *w_find_work(WWorker *w, int steal_next);
 W_RT WFiber *w_spin(WWorker *w, int is_main);
 W_RT void w_sched_loop(WWorker *w, int is_main);
+W_RT void w_yield(void);
+#define W_SPAWN_YIELD 256
 
 /* ---- stack overflow ----
    Every fiber's stack has a guard region at its low end (w_fiber_new), so
@@ -1184,7 +1199,8 @@ typedef struct WTask WTask;
    before it have finished and the group's body has ended. Under w_out_mu. */
 struct WOut {
   WGroup *g;                            /* the group whose task writes here */
-  WOut *next;                           /* g's next task not released yet, in start order */
+  WOut *next, *prev;                    /* g's next and previous tasks not released yet, in start order */
+  int inlist;                           /* it is in g's list */
   char *buf; size_t len, cap;           /* what it holds */
   int done;                             /* the task has finished */
 };
@@ -1243,6 +1259,7 @@ W_RT void w_out_put(WOut *o, const char *p, size_t n);
 W_RT void w_out_release(WOut *o);
 W_RT void w_out_spill(WGroup *g);
 W_RT void w_out_advance(WGroup *g);
+W_RT void w_out_unlink(WGroup *g, WOut *o);
 W_RT void w_out_release_all(void);
 W_RT void Cap_print(WStr *s, bool nl);
 W_RT void Cap_eprint(WStr *s, bool nl);
@@ -1528,9 +1545,11 @@ static inline void w_cpu_relax(void) {
    tasks sending to one channel) would otherwise spend most of their time
    there. */
 static inline void w_mu_lock(pthread_mutex_t *m) {
-  for (int i = 0; i < 64; i++) {
+  int wait = 4;
+  for (int i = 0; i < 100; i++) {
     if (pthread_mutex_trylock(m) == 0) return;
-    for (int k = 0; k < 8; k++) w_cpu_relax();
+    for (int k = 0; k < wait; k++) w_cpu_relax();
+    if (wait < 256) wait *= 2;
   }
   pthread_mutex_lock(m);
 }
