@@ -266,8 +266,10 @@ fn check_unicode(r: Report, rand: Rand, s: Str) -> Int {
     }
     let f = unicode.fold(s)
     // (not `same_ignoring_case(upper(s), lower(s))`: `ı` upper-cases to
-    // `I`, which folds to `i`)
-    if unicode.fold(f) != f || !unicode.same_ignoring_case(s, unicode.fold(s)) {
+    // `I`, which folds to `i`; and not `fold(s)` on the right: `ᾠ` and an
+    // acute fold to `ὠ`, `ι`, acute, and the iota no longer comes after
+    // the accent the way the subscript did)
+    if unicode.fold(f) != f || !unicode.same_ignoring_case(s, unicode.fold(unicode.nfd(s))) {
         bad = bad + problem(r, "CASE", s, "fold {show(f)}")
     }
     let made = (0..<rand.int(0, 8)).map(|_| if rand.int(0, 3) == 0 { rand.int(0, 0x110000) } else { rand.int(0, 0x3000) }).filter(|cp| cp < 0xd800 || cp > 0xdfff)

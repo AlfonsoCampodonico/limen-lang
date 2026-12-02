@@ -25,6 +25,8 @@
 #ifndef W_RT
 #define W_RT static
 #endif
+/* never inlined: see "Thread-locals and fibers" below */
+#define W_TLS_FN __attribute__((noinline)) W_RT
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -116,7 +118,7 @@ typedef struct { int64_t rc, len, cap; void *data; } WListAny;
 typedef struct { int64_t rc, len, n, cap, icap; void *keys, *vals, *live, *idx; } WMapAny;
 extern __thread WHdr *w_rel_queue;
 extern __thread int w_rel_busy;
-W_RT void w_release(void *o);
+W_TLS_FN void w_release(void *o);
 W_RT void w_catch_init(WCatch *c);
 W_RT void w_catch_end(WCatch *c);
 W_RT void w_catch_release(WCatch *c);  /* after a panic: free what the abandoned code left */
@@ -170,7 +172,7 @@ W_RT void w_leakcheck(void);
    w_fatal_c instead. Keep it that way when adding a w_panic_c call. */
 
 
-W_RT void w_out_release_all(void);
+W_TLS_FN void w_out_release_all(void);
 __attribute__((noreturn)) W_RT void w_fatal_c(const char *msg, const char *where);
 W_RT _Unwind_Reason_Code w_unwind_stop(int version, _Unwind_Action actions, _Unwind_Exception_Class cls, struct _Unwind_Exception *exc, struct _Unwind_Context *ctx, void *param);
 W_RT void w_catch_land(WCatch **g);
@@ -233,63 +235,100 @@ W_RT void buf_escaped(WBuf *b, WStr *s);
 #define W_DEEP 32
 typedef bool (*WEqFn)(void *, void *, int64_t);
 typedef void (*WShowFn)(WBuf *, void *, int64_t);
-extern __thread int w_sh_busy, w_sh_depth;
-extern __thread int w_eq_busy, w_eq_depth;
-extern __thread int64_t w_eq_n;
-extern __thread WBuf *w_show_buf;
-extern __thread int w_show_depth;
-extern __thread int64_t w_show_n;
-W_RT void w_share_outer(void *o, void (*kids)(void *));
-W_RT void w_share_push(void *o, void (*kids)(void *));
-W_RT bool w_eq_outer(WEqFn f, void *a, void *b, int64_t i);
-W_RT void w_eq_push(WEqFn f, void *a, void *b, int64_t i);
-W_RT void w_show_outer(WBuf *b, WShowFn f, void *v, int64_t i);
-W_RT void w_show_push(WBuf *b, WShowFn f, void *v, int64_t i);
+/* Thread-locals and fibers. A fiber can resume on another thread after it
+   waits, and the C compiler takes a thread-local's address to be the same
+   all through a function: it may compute it once, before a loop, and use
+   it after the fiber has moved. So code that may wait in between (any
+   generated function: everything is inlined into it) never touches a
+   thread-local itself. It asks a function that is never inlined for the
+   address (w_sh_here and the like), and the runtime functions that use
+   thread-locals are never inlined (W_TLS_FN). Code that only runs inside
+   a walk (the kids, eq_k, cmp_k, show_k and hash functions) may read them
+   directly: a walk never waits, and it starts in one of those functions. */
+typedef struct { int busy, depth; } WShTls;
+typedef struct { int busy, depth; int64_t n; } WEqTls;
+typedef struct { WBuf *buf; int depth; int64_t n; } WShowTls;
+extern __thread WShTls w_sh_tls;
+extern __thread WEqTls w_eq_tls;
+extern __thread WShowTls w_show_tls;
+#define w_sh_busy (w_sh_tls.busy)
+#define w_sh_depth (w_sh_tls.depth)
+#define w_eq_busy (w_eq_tls.busy)
+#define w_eq_depth (w_eq_tls.depth)
+#define w_eq_n (w_eq_tls.n)
+#define w_show_buf (w_show_tls.buf)
+#define w_show_depth (w_show_tls.depth)
+#define w_show_n (w_show_tls.n)
+W_TLS_FN WShTls *w_sh_here(void);
+W_TLS_FN WEqTls *w_eq_here(void);
+W_TLS_FN WShowTls *w_show_here(void);
+W_TLS_FN void w_share_outer(void *o, void (*kids)(void *));
+W_TLS_FN void w_share_push(void *o, void (*kids)(void *));
+W_TLS_FN bool w_eq_outer(WEqFn f, void *a, void *b, int64_t i);
+W_TLS_FN void w_eq_push(WEqFn f, void *a, void *b, int64_t i);
+W_TLS_FN void w_show_outer(WBuf *b, WShowFn f, void *v, int64_t i);
+W_TLS_FN void w_show_push(WBuf *b, WShowFn f, void *v, int64_t i);
 static inline void w_share(void *o, void (*kids)(void *)) {
-  if (__builtin_expect(w_sh_busy && w_sh_depth < W_DEEP, 1)) { w_sh_depth++; kids(o); w_sh_depth--; }
-  else if (!w_sh_busy) w_share_outer(o, kids);
+  WShTls *t = w_sh_here();
+  if (__builtin_expect(t->busy && t->depth < W_DEEP, 1)) { t->depth++; kids(o); t->depth--; }
+  else if (!t->busy) w_share_outer(o, kids);
   else w_share_push(o, kids);
 }
 static inline bool w_eq(WEqFn f, void *a, void *b, int64_t i) {
-  if (__builtin_expect(w_eq_busy && w_eq_depth < W_DEEP, 1)) { w_eq_depth++; bool r = f(a, b, i); w_eq_depth--; return r; }
-  if (!w_eq_busy) return w_eq_outer(f, a, b, i);
+  WEqTls *t = w_eq_here();
+  if (__builtin_expect(t->busy && t->depth < W_DEEP, 1)) { t->depth++; bool r = f(a, b, i); t->depth--; return r; }
+  if (!t->busy) return w_eq_outer(f, a, b, i);
   w_eq_push(f, a, b, i);
   return true;
 }
-static inline int w_eq_hold(void) { int h = w_eq_busy; w_eq_busy = 0; return h; }
-static inline void w_eq_resume(int h) { w_eq_busy = h; }
+static inline int w_eq_hold(void) { WEqTls *t = w_eq_here(); int h = t->busy; t->busy = 0; return h; }
+static inline void w_eq_resume(int h) { w_eq_here()->busy = h; }
 static inline void w_show(WBuf *b, WShowFn f, void *v, int64_t i) {
-  if (__builtin_expect(w_show_buf == b && w_show_depth < W_DEEP, 1)) { w_show_depth++; f(b, v, i); w_show_depth--; }
-  else if (w_show_buf != b) w_show_outer(b, f, v, i);
+  WShowTls *t = w_show_here();
+  if (__builtin_expect(t->buf == b && t->depth < W_DEEP, 1)) { t->depth++; f(b, v, i); t->depth--; }
+  else if (t->buf != b) w_show_outer(b, f, v, i);
   else w_show_push(b, f, v, i);
 }
 typedef int (*WCmpFn)(void *, void *, int64_t);
 typedef uint64_t (*WHashFn)(void *, int64_t, uint64_t);
-extern __thread int w_cmp_busy, w_cmp_depth;
-extern __thread int64_t w_cmp_n, w_cmp_base;
-extern __thread int w_hash_busy, w_hash_depth, w_hash_susp;
-W_RT int w_cmp_outer(WCmpFn f, void *a, void *b, int64_t i);
-W_RT void w_cmp_push(WCmpFn f, void *a, void *b, int64_t i);
-W_RT uint64_t w_hash_outer(WHashFn f, void *o);
-W_RT void w_hash_push(WHashFn f, void *o);
-W_RT void w_hash_wait(WHashFn f, void *o, int64_t i, uint64_t h);
+typedef struct { int busy, depth; int64_t n, base; } WCmpTls;
+typedef struct { int busy, depth, susp; } WHashTls;
+extern __thread WCmpTls w_cmp_tls;
+extern __thread WHashTls w_hash_tls;
+#define w_cmp_busy (w_cmp_tls.busy)
+#define w_cmp_depth (w_cmp_tls.depth)
+#define w_cmp_n (w_cmp_tls.n)
+#define w_cmp_base (w_cmp_tls.base)
+#define w_hash_busy (w_hash_tls.busy)
+#define w_hash_depth (w_hash_tls.depth)
+#define w_hash_susp (w_hash_tls.susp)
+W_TLS_FN WCmpTls *w_cmp_here(void);
+W_TLS_FN WHashTls *w_hash_here(void);
+W_TLS_FN int w_cmp_outer(WCmpFn f, void *a, void *b, int64_t i);
+W_TLS_FN void w_cmp_push(WCmpFn f, void *a, void *b, int64_t i);
+W_TLS_FN uint64_t w_hash_outer(WHashFn f, void *o);
+W_TLS_FN void w_hash_push(WHashFn f, void *o);
+W_TLS_FN void w_hash_wait(WHashFn f, void *o, int64_t i, uint64_t h);
 static inline int w_cmp(WCmpFn f, void *a, void *b, int64_t i) {
-  if (__builtin_expect(w_cmp_busy && w_cmp_depth < W_DEEP, 1)) { w_cmp_depth++; int r = f(a, b, i); w_cmp_depth--; return r; }
-  if (!w_cmp_busy) return w_cmp_outer(f, a, b, i);
+  WCmpTls *t = w_cmp_here();
+  if (__builtin_expect(t->busy && t->depth < W_DEEP, 1)) { t->depth++; int r = f(a, b, i); t->depth--; return r; }
+  if (!t->busy) return w_cmp_outer(f, a, b, i);
   w_cmp_push(f, a, b, i);
   return 0;
 }
 /* r, a difference just found: the answer now, or on the stack if something
    before it in the order is still to come */
 static inline int w_cmp_res(int r) {
-  if (__builtin_expect(w_cmp_n == w_cmp_base, 1)) return r;
+  WCmpTls *t = w_cmp_here();
+  if (__builtin_expect(t->n == t->base, 1)) return r;
   w_cmp_push(NULL, NULL, NULL, r);
   return 0;
 }
 #define W_HASH_SEED 0x2545F4914F6CDD1DULL
 static inline uint64_t w_hash(WHashFn f, void *o) {
-  if (__builtin_expect(w_hash_busy && w_hash_depth < W_DEEP, 1)) { w_hash_depth++; uint64_t h = f(o, 0, W_HASH_SEED); w_hash_depth--; return h; }
-  if (!w_hash_busy) return w_hash_outer(f, o);
+  WHashTls *t = w_hash_here();
+  if (__builtin_expect(t->busy && t->depth < W_DEEP, 1)) { t->depth++; uint64_t h = f(o, 0, W_HASH_SEED); t->depth--; return h; }
+  if (!t->busy) return w_hash_outer(f, o);
   w_hash_push(f, o);
   return 0;
 }
@@ -846,7 +885,7 @@ W_RT void w_os_random(unsigned char *p, int64_t n, const char *where);
 #define W_RAND_BUF 4096
 extern __thread unsigned char w_rand_buf[W_RAND_BUF];
 extern __thread int w_rand_left;
-W_RT uint64_t w_rand_u64(const char *where);
+W_TLS_FN uint64_t w_rand_u64(const char *where);
 W_RT int64_t Cap_rand_int(int64_t lo, int64_t hi, const char *where);
 W_RT double Cap_rand_float(void);
 W_RT WStr *Cap_rand_bytes(int64_t n, const char *where);
@@ -933,6 +972,7 @@ W_RT int64_t Cap_now_ms(void);
 #endif
 #ifdef W_ASAN
 #include <sanitizer/common_interface_defs.h>
+#include <sanitizer/asan_interface.h>
 #endif
 #ifdef W_TSAN
 #include <sanitizer/tsan_interface.h>
@@ -950,7 +990,7 @@ typedef struct WOut WOut;
 typedef struct WScope { struct WScope *prev; int *stop; struct WGroup *g; } WScope;
 struct WFiber {
   void *sp;
-  char *map; size_t map_size;          /* mmap'd stack, NULL for a worker's own context */
+  char *map; size_t map_size;          /* mmap'd stack: NULL for a worker's own context, and until the fiber first runs */
   void (*entry)(void *); void *arg;
   WFiber *next;
   int park_state;                       /* W_RUNNING, W_PARKING, W_PARKED or W_NOTIFIED */
@@ -965,6 +1005,8 @@ struct WFiber {
   int in_update;                        /* running the function of a Shared's update: it must not wait */
   const char *upd_where;                /* where that update was called */
   WOut *out;                            /* where its output goes (NULL: stdout); see Cap_print */
+  size_t want;                          /* the stack size it asked for: the stack is mapped when it first runs */
+  int poolable;                         /* its stack is the default size: it can go back to a worker's pool */
   struct WCap *cb_foreign;              /* in a foreign call: its Foreign, for callbacks that take one */
 #ifdef W_ASAN
   const void *asan_bottom; size_t asan_size;
@@ -1006,13 +1048,26 @@ W_RT void w_frame_init(void **frame, WFiber *f);
 #error "Limen fibers need arm64 or x86_64"
 #endif
 
+#define W_RQ 256
+#define W_GLOBAL_EVERY 61
+#define W_NEXT_STREAK 64
 typedef struct WWorker {
   int id;
   WFiber sched;                         /* this thread's own context */
   WFiber *current;
   void (*after)(void *); void *after_arg;
-  pthread_mutex_t mu;                   /* local run queue: owner pops the tail, thieves take the head */
-  WFiber **q; int64_t head, tail, cap;
+  /* local run queue, without locks (as Go's): a ring the owner appends to
+     at tail; the owner and thieves take from head with a compare-and-swap.
+     When it is full, half of it moves to the global queue. */
+  uint32_t rq_head, rq_tail;
+  WFiber *rq[W_RQ];
+  WFiber *runnext;                      /* the fiber this worker readied last, run before the ring (atomic) */
+  int next_streak;                      /* fibers run from runnext in a row (owner only) */
+  WFiber *yielded;                      /* fibers that stepped aside (w_yield), linked by next: only this worker
+                                           resumes them, so a fiber never changes thread by yielding (written
+                                           by the owner only, read by others to see there is work) */
+  uint32_t tick;                        /* fibers run (owner only): every W_GLOBAL_EVERY, the global queue first */
+  char *pool; int npool;                /* default-size stacks of finished fibers, kept for reuse (owner only) */
 } WWorker;
 
 #define W_MAX_WORKERS 256
@@ -1021,10 +1076,11 @@ extern int w_nworkers;
 extern __thread WWorker *w_self_tls;
 extern pthread_mutex_t w_global_mu;  /* global queue, for wakeups from non-workers */
 extern WFiber *w_global_head, *w_global_tail;
-extern int64_t w_queued;  /* runnable fibers in all queues */
+W_RT int w_any_work(void);  /* some queue holds a runnable fiber */
 extern pthread_mutex_t w_idle_mu;
 extern pthread_cond_t w_idle_cv;
 extern int64_t w_nidle;
+extern int64_t w_nspinning;  /* workers looking for work before they sleep */
 extern int64_t w_io_waiters;  /* fibers parked on sockets */
 extern int64_t w_tm_count;  /* pending timers (sleeps, timeouts, deadlines) */
 extern int w_main_done;
@@ -1036,11 +1092,18 @@ __attribute__((noinline)) W_RT WWorker *w_self(void);
 W_RT void w_switch(WFiber *from, WFiber *to, int from_exiting);
 W_RT WFiber *w_fiber_new(void (*entry)(void *), void *arg, size_t size);
 W_RT void w_fiber_free(void *p);
+W_RT void w_fiber_stack(WFiber *f);
 W_RT void w_wake_one(void);
 W_RT void w_ready(WFiber *f);
-W_RT WFiber *w_take(WWorker *w, int own);
-W_RT WFiber *w_find_work(WWorker *w);
+W_RT WFiber *w_take(WWorker *w);
+W_RT WFiber *w_steal(WWorker *me, WWorker *v, int steal_next);
+W_RT void w_global_push(WFiber *first, WFiber *last, int64_t n);
+W_RT WFiber *w_global_pop(void);
+W_RT WFiber *w_find_work(WWorker *w, int steal_next);
+W_RT WFiber *w_spin(WWorker *w, int is_main);
 W_RT void w_sched_loop(WWorker *w, int is_main);
+W_RT void w_yield(void);
+#define W_SPAWN_YIELD 256
 
 /* ---- stack overflow ----
    Every fiber's stack has a guard region at its low end (w_fiber_new), so
@@ -1175,7 +1238,8 @@ typedef struct WTask WTask;
    before it have finished and the group's body has ended. Under w_out_mu. */
 struct WOut {
   WGroup *g;                            /* the group whose task writes here */
-  WOut *next;                           /* g's next task not released yet, in start order */
+  WOut *next, *prev;                    /* g's next and previous tasks not released yet, in start order */
+  int inlist;                           /* it is in g's list */
   char *buf; size_t len, cap;           /* what it holds */
   int done;                             /* the task has finished */
 };
@@ -1224,8 +1288,9 @@ extern pthread_mutex_t w_out_mu;
 extern __thread int w_out_locked;  /* this thread holds w_out_mu (never across a switch) */
 extern size_t w_held;  /* bytes held in every WOut */
 extern WGroup *w_live_groups;  /* ordered groups still running, newest (innermost) first */
-W_RT void w_out_lock(void);
-W_RT void w_out_unlock(void);
+W_TLS_FN void w_out_lock(void);
+W_TLS_FN void w_out_unlock(void);
+W_TLS_FN int w_out_trylock(void);
 W_RT WOut *w_cur_out(void);
 W_RT void w_live_remove(WGroup *g);
 W_RT int w_out_through(WOut *o);
@@ -1234,7 +1299,8 @@ W_RT void w_out_put(WOut *o, const char *p, size_t n);
 W_RT void w_out_release(WOut *o);
 W_RT void w_out_spill(WGroup *g);
 W_RT void w_out_advance(WGroup *g);
-W_RT void w_out_release_all(void);
+W_RT void w_out_unlink(WGroup *g, WOut *o);
+W_TLS_FN void w_out_release_all(void);
 W_RT void Cap_print(WStr *s, bool nl);
 W_RT void Cap_eprint(WStr *s, bool nl);
 W_RT void w_out_unhold(void);
@@ -1416,8 +1482,10 @@ W_RT WStr *w_crypto(int64_t op, WStr *a, WStr *b, WStr *c, WStr *d);
    says it is the thread's current one (W_PROF, at its start, restored as it
    leaves); a timer samples the current function every millisecond of CPU,
    and the report goes to stderr at exit. */
-W_RT int32_t w_prof_enter(int32_t id);
-W_RT void w_prof_leave(int32_t *prev);
+W_TLS_FN int32_t w_prof_get(void);
+W_TLS_FN void w_prof_set(int32_t v);
+W_TLS_FN int32_t w_prof_enter(int32_t id);
+W_TLS_FN void w_prof_leave(int32_t *prev);
 W_RT void w_prof_start(const char *const *names, int64_t *calls, int64_t *samples, int32_t n);
 #define W_PROF(id) int32_t w_prof_prev_ __attribute__((cleanup(w_prof_leave))) = w_prof_enter(id)
 W_RT WIo Cap_listen_on_tls(WCap *l, WStr *addr, WStr *cert, WStr *key);
@@ -1511,6 +1579,21 @@ static inline void w_cpu_relax(void) {
 #elif defined(__aarch64__) || defined(__arm64__)
   __asm__ volatile("yield");
 #endif
+}
+/* The runtime's own short locks (run queues, channels, groups, output):
+   held for a few instructions, so a thread that finds one held tries again
+   for a moment before it sleeps on it. Sleeping and being woken costs
+   microseconds on each side, and many threads queueing on one lock (many
+   tasks sending to one channel) would otherwise spend most of their time
+   there. */
+static inline void w_mu_lock(pthread_mutex_t *m) {
+  int wait = 4;
+  for (int i = 0; i < 100; i++) {
+    if (pthread_mutex_trylock(m) == 0) return;
+    for (int k = 0; k < wait; k++) w_cpu_relax();
+    if (wait < 256) wait *= 2;
+  }
+  pthread_mutex_lock(m);
 }
 W_RT int64_t w_real_ns(void);
 W_RT void *w_block_new(size_t n, void (*run)(WBlock *));

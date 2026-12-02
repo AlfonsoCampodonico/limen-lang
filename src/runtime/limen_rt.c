@@ -26,7 +26,7 @@ W_RT void w_free(void *p) {
 }
 __thread WHdr *w_rel_queue;
 __thread int w_rel_busy;
-W_RT void w_release(void *o) {
+W_TLS_FN void w_release(void *o) {
   WHdr *h = (WHdr *)o - 1;
   w_hdr_unlink(h);
   h->next = w_rel_queue;
@@ -107,22 +107,23 @@ static void *w_stack_grow(void *p, int64_t *cap, int64_t need, size_t size) {
   return w_realloc(p, w_bytes(c, size));
 }
 #define W_STACK_KEEP 4096
-__thread int w_sh_busy, w_sh_depth;
+__thread WShTls w_sh_tls;
+W_TLS_FN WShTls *w_sh_here(void) { return &w_sh_tls; }
 static __thread int64_t w_sh_n;
-W_RT void w_share_push(void *o, void (*kids)(void *)) {
+W_TLS_FN void w_share_push(void *o, void (*kids)(void *)) {
   w_sh_st = (WShareItem *)w_stack_grow(w_sh_st, &w_sh_cap, w_sh_n + 1, sizeof(WShareItem));
   w_sh_st[w_sh_n++] = (WShareItem){ kids, o };
 }
-W_RT void w_share_outer(void *o, void (*kids)(void *)) {
+W_TLS_FN void w_share_outer(void *o, void (*kids)(void *)) {
   w_sh_busy = 1; w_sh_depth = 0;
   kids(o);
   while (w_sh_n > 0) { WShareItem it = w_sh_st[--w_sh_n]; it.kids(it.o); }
   if (w_sh_cap > W_STACK_KEEP) { free(w_sh_st); w_sh_st = NULL; w_sh_cap = 0; }
   w_sh_busy = 0;
 }
-__thread int w_eq_busy, w_eq_depth;
-__thread int64_t w_eq_n;
-W_RT void w_eq_push(WEqFn f, void *a, void *b, int64_t i) {
+__thread WEqTls w_eq_tls;
+W_TLS_FN WEqTls *w_eq_here(void) { return &w_eq_tls; }
+W_TLS_FN void w_eq_push(WEqFn f, void *a, void *b, int64_t i) {
   w_eq_st = (WEqItem *)w_stack_grow(w_eq_st, &w_eq_cap, w_eq_n + 1, sizeof(WEqItem));
   w_eq_st[w_eq_n++] = (WEqItem){ f, a, b, i };
 }
@@ -133,7 +134,7 @@ static bool w_eq_step(WEqFn f, void *a, void *b, int64_t i) {
   for (int64_t lo = mark, hi = w_eq_n - 1; lo < hi; lo++, hi--) { WEqItem t = w_eq_st[lo]; w_eq_st[lo] = w_eq_st[hi]; w_eq_st[hi] = t; }
   return ok;
 }
-W_RT bool w_eq_outer(WEqFn f, void *a, void *b, int64_t i) {
+W_TLS_FN bool w_eq_outer(WEqFn f, void *a, void *b, int64_t i) {
   int depth = w_eq_depth;
   int64_t base = w_eq_n;
   w_eq_busy = 1; w_eq_depth = 0;
@@ -144,11 +145,10 @@ W_RT bool w_eq_outer(WEqFn f, void *a, void *b, int64_t i) {
   w_eq_busy = 0; w_eq_depth = depth;
   return ok;
 }
-__thread WBuf *w_show_buf;
-__thread int w_show_depth;
-__thread int64_t w_show_n;
+__thread WShowTls w_show_tls;
+W_TLS_FN WShowTls *w_show_here(void) { return &w_show_tls; }
 static __thread int64_t w_text_n;
-W_RT void w_show_push(WBuf *b, WShowFn f, void *v, int64_t i) {
+W_TLS_FN void w_show_push(WBuf *b, WShowFn f, void *v, int64_t i) {
   w_show_st = (WShowItem *)w_stack_grow(w_show_st, &w_show_cap, w_show_n + 1, sizeof(WShowItem));
   w_show_st[w_show_n++] = (WShowItem){ f, v, i, b->len };
 }
@@ -179,7 +179,7 @@ static void w_show_step(WBuf *b, WShowFn f, void *v, int64_t i) {
   b->len = w_show_tmp[0].pos;
   if (w_show_tmp_cap > W_STACK_KEEP) { free(w_show_tmp); w_show_tmp = NULL; w_show_tmp_cap = 0; }
 }
-W_RT void w_show_outer(WBuf *b, WShowFn f, void *v, int64_t i) {
+W_TLS_FN void w_show_outer(WBuf *b, WShowFn f, void *v, int64_t i) {
   WBuf *buf = w_show_buf;
   int depth = w_show_depth;
   int64_t base = w_show_n;
@@ -196,9 +196,9 @@ W_RT void w_show_outer(WBuf *b, WShowFn f, void *v, int64_t i) {
   }
   w_show_buf = buf; w_show_depth = depth;
 }
-__thread int w_cmp_busy, w_cmp_depth;
-__thread int64_t w_cmp_n, w_cmp_base;
-W_RT void w_cmp_push(WCmpFn f, void *a, void *b, int64_t i) {
+__thread WCmpTls w_cmp_tls;
+W_TLS_FN WCmpTls *w_cmp_here(void) { return &w_cmp_tls; }
+W_TLS_FN void w_cmp_push(WCmpFn f, void *a, void *b, int64_t i) {
   w_cmp_st = (WCmpItem *)w_stack_grow(w_cmp_st, &w_cmp_cap, w_cmp_n + 1, sizeof(WCmpItem));
   w_cmp_st[w_cmp_n++] = (WCmpItem){ f, a, b, i };
 }
@@ -211,7 +211,7 @@ static int w_cmp_step(WCmpItem it) {
   for (int64_t lo = mark, hi = w_cmp_n - 1; lo < hi; lo++, hi--) { WCmpItem t = w_cmp_st[lo]; w_cmp_st[lo] = w_cmp_st[hi]; w_cmp_st[hi] = t; }
   return r;
 }
-W_RT int w_cmp_outer(WCmpFn f, void *a, void *b, int64_t i) {
+W_TLS_FN int w_cmp_outer(WCmpFn f, void *a, void *b, int64_t i) {
   int depth = w_cmp_depth, busy = w_cmp_busy;
   int64_t base = w_cmp_n, sbase = w_cmp_base;
   w_cmp_busy = 1; w_cmp_depth = 0;
@@ -222,14 +222,15 @@ W_RT int w_cmp_outer(WCmpFn f, void *a, void *b, int64_t i) {
   w_cmp_busy = busy; w_cmp_depth = depth;
   return r;
 }
-__thread int w_hash_busy, w_hash_depth, w_hash_susp;
+__thread WHashTls w_hash_tls;
+W_TLS_FN WHashTls *w_hash_here(void) { return &w_hash_tls; }
 static __thread int64_t w_hash_n;
-W_RT void w_hash_push(WHashFn f, void *o) {
+W_TLS_FN void w_hash_push(WHashFn f, void *o) {
   w_hash_st = (WHashItem *)w_stack_grow(w_hash_st, &w_hash_cap, w_hash_n + 1, sizeof(WHashItem));
   w_hash_st[w_hash_n++] = (WHashItem){ f, o, 0, W_HASH_SEED, 0 };
   w_hash_susp = 1;
 }
-W_RT void w_hash_wait(WHashFn f, void *o, int64_t i, uint64_t h) {
+W_TLS_FN void w_hash_wait(WHashFn f, void *o, int64_t i, uint64_t h) {
   w_hash_st = (WHashItem *)w_stack_grow(w_hash_st, &w_hash_cap, w_hash_n + 1, sizeof(WHashItem));
   w_hash_st[w_hash_n++] = (WHashItem){ f, o, i, h, 1 };
 }
@@ -245,7 +246,7 @@ static uint64_t w_hash_step(WHashFn f, void *o, int64_t i, uint64_t h) {
   for (int64_t lo = mark, hi = w_hash_n - 1; lo < hi; lo++, hi--) { WHashItem t = w_hash_st[lo]; w_hash_st[lo] = w_hash_st[hi]; w_hash_st[hi] = t; }
   return 0;
 }
-W_RT uint64_t w_hash_outer(WHashFn f, void *o) {
+W_TLS_FN uint64_t w_hash_outer(WHashFn f, void *o) {
   int depth = w_hash_depth, busy = w_hash_busy, susp = w_hash_susp;
   int64_t base = w_hash_n;
   w_hash_busy = 1; w_hash_depth = 0;
@@ -906,7 +907,7 @@ W_RT void w_os_random(unsigned char *p, int64_t n, const char *where) {
 }
 __thread unsigned char w_rand_buf[W_RAND_BUF];
 __thread int w_rand_left;
-W_RT uint64_t w_rand_u64(const char *where) {
+W_TLS_FN uint64_t w_rand_u64(const char *where) {
   if (g_rand_seeded) return w_rand_next();
   if (w_rand_left < 8) { w_os_random(w_rand_buf, W_RAND_BUF, where); w_rand_left = W_RAND_BUF; }
   uint64_t z;
@@ -1352,10 +1353,11 @@ int w_nworkers;
 __thread WWorker *w_self_tls;
 pthread_mutex_t w_global_mu = PTHREAD_MUTEX_INITIALIZER;
 WFiber *w_global_head, *w_global_tail;
-int64_t w_queued;
+int64_t w_global_n;
 pthread_mutex_t w_idle_mu = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t w_idle_cv = PTHREAD_COND_INITIALIZER;
 int64_t w_nidle;
+int64_t w_nspinning;
 int64_t w_io_waiters;
 int64_t w_tm_count;
 int w_main_done;
@@ -1378,13 +1380,15 @@ static int64_t *w_prof_calls, *w_prof_samples;
 static int32_t w_prof_n;
 static int64_t w_prof_t0;
 
-W_RT int32_t w_prof_enter(int32_t id) {
+W_TLS_FN int32_t w_prof_get(void) { return w_prof_cur; }
+W_TLS_FN void w_prof_set(int32_t v) { w_prof_cur = v; }
+W_TLS_FN int32_t w_prof_enter(int32_t id) {
   int32_t prev = w_prof_cur;
   if (w_prof_calls) __atomic_add_fetch(&w_prof_calls[id], 1, __ATOMIC_RELAXED);
   w_prof_cur = id;
   return prev;
 }
-W_RT void w_prof_leave(int32_t *prev) { w_prof_cur = *prev; }
+W_TLS_FN void w_prof_leave(int32_t *prev) { w_prof_cur = *prev; }
 #ifndef LIMEN_WASM /* the profiler's timer, fibers, the scheduler, its threads and stack-overflow handler: the WebAssembly build has its own (end of this file) */
 static void w_prof_tick(int sig) {
   (void)sig;
@@ -1441,7 +1445,7 @@ W_RT void w_switch(WFiber *from, WFiber *to, int from_exiting) {
   /* with --profile, the function each task is in goes with it (w_prof_calls
      is set before any other thread starts, and never again) */
   int prof = w_prof_calls != NULL;
-  if (prof) from->prof = w_prof_cur;
+  if (prof) from->prof = w_prof_get();
 #ifdef W_ASAN
   void *fake = NULL;
   __sanitizer_start_switch_fiber(from_exiting ? NULL : &fake, to->asan_bottom, to->asan_size);
@@ -1452,7 +1456,7 @@ W_RT void w_switch(WFiber *from, WFiber *to, int from_exiting) {
   __tsan_switch_to_fiber(to->tsan, 0);
 #endif
   w_ctx_switch(&from->sp, to->sp);
-  if (prof) w_prof_cur = from->prof;
+  if (prof) w_prof_set(from->prof);   /* this thread's, which may not be the one before the switch */
 #ifdef W_ASAN
   {
     WWorker *w = w_self();
@@ -1462,18 +1466,49 @@ W_RT void w_switch(WFiber *from, WFiber *to, int from_exiting) {
 #endif
 }
 
+/* A task's stack is mapped when the task first runs, not when it is
+   started: a loop starting a million tasks holds a million small structs,
+   not a million stacks. A worker keeps up to W_POOL_MAX default-size stacks
+   of finished fibers and gives them to the next fibers it runs: an mmap, an
+   mprotect and a munmap per task cost more than a short task does. A kept
+   stack keeps the pages it touched, so the pool is small. The link to the
+   next kept stack is stored at the bottom of the stack's usable part. */
+#define W_POOL_MAX 16
 W_RT WFiber *w_fiber_new(void (*entry)(void *), void *arg, size_t size) {
-  long page = sysconf(_SC_PAGESIZE);
-  size = (size + (size_t)page - 1) / (size_t)page * (size_t)page;
-  size_t guard = (W_GUARD_BYTES + (size_t)page - 1) / (size_t)page * (size_t)page;
-  size_t total = size + guard;          /* guard region at the low end */
-  char *map = (char *)mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-  if (map == MAP_FAILED) { fputs("panic: cannot allocate a task stack\n", stderr); exit(1); }
-  if (mprotect(map, guard, PROT_NONE) != 0) { fputs("panic: cannot protect a task stack\n", stderr); exit(1); }
   WFiber *f = (WFiber *)w_alloc(sizeof(WFiber));
   memset(f, 0, sizeof *f);
-  f->map = map; f->map_size = total; f->entry = entry; f->arg = arg;
+  f->entry = entry; f->arg = arg; f->want = size; f->poolable = size == w_stack_size;
   __atomic_fetch_add(&w_fibers_alive, 1, __ATOMIC_RELAXED);
+  return f;
+}
+
+static size_t w_guard_size(void) {
+  static size_t g;
+  if (!g) { size_t page = (size_t)sysconf(_SC_PAGESIZE); g = (W_GUARD_BYTES + page - 1) / page * page; }
+  return g;
+}
+
+/* Give a fiber that has not run yet its stack, on the worker about to run it. */
+W_RT void w_fiber_stack(WFiber *f) {
+  size_t page = (size_t)sysconf(_SC_PAGESIZE);
+  size_t size = (f->want + page - 1) / page * page;
+  size_t guard = w_guard_size();
+  size_t total = size + guard;          /* guard region at the low end */
+  WWorker *w = w_self();
+  char *map;
+  if (f->poolable && w && w->pool) {
+    map = w->pool;
+#ifdef W_ASAN
+    /* the frames of the fiber that ran here last may have left redzones */
+    ASAN_UNPOISON_MEMORY_REGION(map + guard, size);
+#endif
+    w->pool = *(char **)(map + guard); w->npool--;
+  } else {
+    map = (char *)mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (map == MAP_FAILED) { fputs("panic: cannot allocate a task stack\n", stderr); exit(1); }
+    if (mprotect(map, guard, PROT_NONE) != 0) { fputs("panic: cannot protect a task stack\n", stderr); exit(1); }
+  }
+  f->map = map; f->map_size = total;
   char *top = map + total;
   top = (char *)((uintptr_t)top & ~(uintptr_t)15);
   void **frame = (void **)(top - sizeof(void *) * W_FRAME_WORDS);
@@ -1485,22 +1520,95 @@ W_RT WFiber *w_fiber_new(void (*entry)(void *), void *arg, size_t size) {
 #ifdef W_TSAN
   f->tsan = __tsan_create_fiber(0);
 #endif
-  return f;
 }
 
 W_RT void w_fiber_free(void *p) {
   WFiber *f = (WFiber *)p;
+  if (f->map) {
 #ifdef W_TSAN
-  __tsan_destroy_fiber(f->tsan);
+    __tsan_destroy_fiber(f->tsan);
 #endif
-  munmap(f->map, f->map_size);
+    WWorker *w = w_self();
+    if (f->poolable && w && w->npool < W_POOL_MAX) {
+      *(char **)(f->map + w_guard_size()) = w->pool; w->pool = f->map; w->npool++;
+    } else munmap(f->map, f->map_size);
+  }
   w_free(f);
   __atomic_fetch_sub(&w_fibers_alive, 1, __ATOMIC_RELEASE);
 }
 
 /* ---- run queues ---- */
 
+#define W_LD(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define W_ST(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+
+/* The global queue: fibers readied by threads that are not workers (the
+   timer thread, the blocking-call pool, C), a full ring's overflow, and on
+   virtual time every fiber, so they run in exactly the order they became
+   runnable. */
+W_RT void w_global_push(WFiber *first, WFiber *last, int64_t n) {
+  last->next = NULL;
+  w_mu_lock(&w_global_mu);
+  if (w_global_tail) w_global_tail->next = first; else W_ST(&w_global_head, first);
+  w_global_tail = last;
+  __atomic_fetch_add(&w_global_n, n, __ATOMIC_RELAXED);
+  pthread_mutex_unlock(&w_global_mu);
+}
+W_RT WFiber *w_global_pop(void) {
+  if (!W_LD(&w_global_head)) return NULL;
+  w_mu_lock(&w_global_mu);
+  WFiber *f = w_global_head;
+  if (f) {
+    W_ST(&w_global_head, f->next);
+    if (!f->next) w_global_tail = NULL;
+    __atomic_fetch_sub(&w_global_n, 1, __ATOMIC_RELAXED);
+  }
+  pthread_mutex_unlock(&w_global_mu);
+  return f;
+}
+
+/* The ring is full: move its older half and f to the global queue. 0 if a
+   thief took some meanwhile (then there is room again). */
+static int w_rq_overflow(WWorker *w, WFiber *f, uint32_t h, uint32_t t) {
+  uint32_t n = (t - h) / 2;
+  WFiber *batch[W_RQ / 2 + 1];
+  for (uint32_t i = 0; i < n; i++) batch[i] = __atomic_load_n(&w->rq[(h + i) % W_RQ], __ATOMIC_RELAXED);
+  if (!__atomic_compare_exchange_n(&w->rq_head, &h, h + n, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+  batch[n] = f;
+  for (uint32_t i = 0; i < n; i++) batch[i]->next = batch[i + 1];
+  w_global_push(batch[0], f, (int64_t)n + 1);
+  return 1;
+}
+/* Append f to w's ring; only w's own thread calls this. */
+static void w_rq_put(WWorker *w, WFiber *f) {
+  for (;;) {
+    uint32_t h = W_LD(&w->rq_head), t = w->rq_tail;
+    if (t - h < W_RQ) {
+      __atomic_store_n(&w->rq[t % W_RQ], f, __ATOMIC_RELAXED);
+      W_ST(&w->rq_tail, t + 1);
+      return;
+    }
+    if (w_rq_overflow(w, f, h, t)) return;
+  }
+}
+static inline uint32_t w_rq_len(WWorker *w) { return W_LD(&w->rq_tail) - W_LD(&w->rq_head); }
+W_RT int w_any_work(void) {
+  if (W_LD(&w_global_head)) return 1;
+  int n = W_LD(&w_nworkers);
+  for (int i = 0; i < n; i++) {
+    WWorker *v = W_LD(&w_workers[i]);
+    if (v && (w_rq_len(v) || W_LD(&v->runnext) || W_LD(&v->yielded))) return 1;
+  }
+  return 0;
+}
+
 W_RT void w_wake_one(void) {
+  /* a spinning worker will find the new work, or wake another when it does.
+     The fence orders the fiber's publication before these loads, as the
+     idle path orders its count before looking at the queues: one of the
+     two sees the other, so no wakeup is lost. */
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&w_nspinning, __ATOMIC_SEQ_CST) > 0) return;
   if (__atomic_load_n(&w_nidle, __ATOMIC_SEQ_CST) > 0) {
     pthread_mutex_lock(&w_idle_mu);
     pthread_cond_signal(&w_idle_cv);
@@ -1508,71 +1616,127 @@ W_RT void w_wake_one(void) {
   }
 }
 
-/* Make a fiber runnable: on the caller's own queue if it is a worker,
-   otherwise on the global queue. */
+/* Make a fiber runnable. A worker puts it in its runnext slot, moving what
+   was there to its ring: the fiber a send just woke runs on this thread as
+   soon as the sender waits, instead of another worker being woken to take
+   it. Other workers take runnext only once they have looked for a while
+   (w_spin), so a sender that goes on computing does not hold it up for
+   long. Other threads, and everyone on virtual time (tasks then keep
+   strict order), use the global queue. */
 W_RT void w_ready(WFiber *f) {
   WWorker *w = w_self();
   f->next = NULL;
-  if (w) {
-    pthread_mutex_lock(&w->mu);
-    if (w->tail - w->head == w->cap) {
-      WFiber **q = (WFiber **)w_raw(sizeof(WFiber *) * (size_t)w->cap * 2);
-      for (int64_t i = w->head; i < w->tail; i++) q[i - w->head] = w->q[i % w->cap];
-      free(w->q); w->q = q; w->tail -= w->head; w->head = 0; w->cap *= 2;
-    }
-    w->q[w->tail % w->cap] = f; w->tail++;
-    pthread_mutex_unlock(&w->mu);
-  } else {
-    pthread_mutex_lock(&w_global_mu);
-    if (w_global_tail) w_global_tail->next = f; else __atomic_store_n(&w_global_head, f, __ATOMIC_RELEASE);
-    w_global_tail = f;
-    pthread_mutex_unlock(&w_global_mu);
-  }
-  __atomic_fetch_add(&w_queued, 1, __ATOMIC_SEQ_CST);
+  if (w && !w_virtual) {
+    WFiber *old = __atomic_exchange_n(&w->runnext, f, __ATOMIC_ACQ_REL);
+    if (old) w_rq_put(w, old);
+  } else w_global_push(f, f, 1);
   w_wake_one();
 }
 
-W_RT WFiber *w_take(WWorker *w, int own) {
-  WFiber *f = NULL;
-  pthread_mutex_lock(&w->mu);
-  if (w->tail > w->head) {
-    if (own && !w_virtual) { w->tail--; f = w->q[w->tail % w->cap]; }   /* newest first: good locality for fork/join */
-    else { f = w->q[w->head % w->cap]; w->head++; }       /* thieves take the oldest; on virtual time, everyone */
+/* The owner's next fiber: runnext (not more than W_NEXT_STREAK times in a
+   row, so two tasks handing a value back and forth cannot starve the
+   ring), then the ring's oldest. */
+W_RT WFiber *w_take(WWorker *w) {
+  WFiber *f = W_LD(&w->runnext);
+  if (f && w->next_streak < W_NEXT_STREAK
+      && __atomic_compare_exchange_n(&w->runnext, &f, NULL, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    w->next_streak++;
+    return f;
   }
-  pthread_mutex_unlock(&w->mu);
-  if (f) __atomic_fetch_sub(&w_queued, 1, __ATOMIC_SEQ_CST);
-  return f;
+  w->next_streak = 0;
+  for (;;) {
+    uint32_t h = W_LD(&w->rq_head), t = w->rq_tail;
+    if (t == h) break;
+    f = __atomic_load_n(&w->rq[h % W_RQ], __ATOMIC_RELAXED);
+    if (__atomic_compare_exchange_n(&w->rq_head, &h, h + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return f;
+  }
+  f = W_LD(&w->runnext);   /* the streak ended and the ring is empty */
+  if (f && __atomic_compare_exchange_n(&w->runnext, &f, NULL, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return f;
+  return NULL;
 }
 
-W_RT WFiber *w_find_work(WWorker *w) {
-  WFiber *f = w_take(w, 1);
-  if (f) return f;
-  if (__atomic_load_n(&w_global_head, __ATOMIC_RELAXED)) {
-    pthread_mutex_lock(&w_global_mu);
-    f = w_global_head;
-    if (f) { __atomic_store_n(&w_global_head, f->next, __ATOMIC_RELEASE); if (!f->next) w_global_tail = NULL; }
-    pthread_mutex_unlock(&w_global_mu);
-    if (f) { __atomic_fetch_sub(&w_queued, 1, __ATOMIC_SEQ_CST); return f; }
+/* Take the older half of v's ring: run the first, append the rest to me's
+   ring (me's own thread runs this, and me's ring is empty, since it found
+   nothing of its own). steal_next: v's runnext too, if the ring is empty. */
+W_RT WFiber *w_steal(WWorker *me, WWorker *v, int steal_next) {
+  WFiber *batch[W_RQ / 2];
+  uint32_t n;
+  for (;;) {
+    uint32_t h = W_LD(&v->rq_head), t = W_LD(&v->rq_tail);
+    n = t - h;
+    n -= n / 2;
+    if (n == 0) {
+      if (!steal_next) return NULL;
+      WFiber *f = W_LD(&v->runnext);
+      if (f && __atomic_compare_exchange_n(&v->runnext, &f, NULL, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return f;
+      return NULL;
+    }
+    if (n > W_RQ / 2) continue;   /* read head and tail at different times */
+    for (uint32_t i = 0; i < n; i++) batch[i] = __atomic_load_n(&v->rq[(h + i) % W_RQ], __ATOMIC_RELAXED);
+    if (__atomic_compare_exchange_n(&v->rq_head, &h, h + n, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
   }
-  int n = __atomic_load_n(&w_nworkers, __ATOMIC_ACQUIRE);
+  for (uint32_t i = 1; i < n; i++) w_rq_put(me, batch[i]);
+  return batch[0];
+}
+
+W_RT WFiber *w_find_work(WWorker *w, int steal_next) {
+  WFiber *f;
+  /* now and then the global queue first, so it is not starved by a ring
+     that never empties */
+  if (++w->tick % W_GLOBAL_EVERY == 0 && (f = w_global_pop())) return f;
+  if ((f = w_take(w))) return f;
+  if ((f = w_global_pop())) return f;
+  if ((f = w->yielded)) { W_ST(&w->yielded, f->next); f->next = NULL; return f; }
+  int n = W_LD(&w_nworkers);
   for (int k = 1; k < n; k++) {
-    WWorker *v = w_workers[(w->id + k) % n];
-    if (v && (f = w_take(v, 0))) return f;
+    WWorker *v = W_LD(&w_workers[(w->id + k) % n]);
+    if (v && (f = w_steal(w, v, steal_next))) return f;
   }
   return NULL;
+}
+
+/* Nothing to run: look for work for a short while before sleeping, as long
+   as no more than half the workers are already looking. Sleeping on the
+   condition variable and being woken costs microseconds on each side; a
+   task handing a value to another and waiting for the answer would pay it
+   on every message. Another worker's runnext is taken only after
+   W_SPIN_NEXT_NS, so the worker that readied it usually runs it itself. */
+#define W_SPIN_NS 50000
+#define W_SPIN_NEXT_NS 5000
+W_RT WFiber *w_spin(WWorker *w, int is_main) {
+  int n = __atomic_load_n(&w_nworkers, __ATOMIC_ACQUIRE);
+  if (n < 2 || w_virtual) return NULL;
+  if (2 * __atomic_load_n(&w_nspinning, __ATOMIC_SEQ_CST) >= n) return NULL;
+  __atomic_fetch_add(&w_nspinning, 1, __ATOMIC_SEQ_CST);
+  WFiber *f = NULL;
+  int64_t t0 = w_real_ns(), now = t0;
+  unsigned spins = 0;
+  while (now - t0 < W_SPIN_NS) {
+    if (is_main && __atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE)) break;
+    if (w_any_work() && (f = w_find_work(w, now - t0 >= W_SPIN_NEXT_NS))) break;
+    for (int i = 0; i < 32; i++) w_cpu_relax();
+    if ((++spins & 15) == 0) now = w_real_ns();
+  }
+  __atomic_fetch_sub(&w_nspinning, 1, __ATOMIC_SEQ_CST);
+  /* it found work while others skipped waking anyone: if there is more,
+     wake a worker for it */
+  if (f && w_any_work()) w_wake_one();
+  return f;
 }
 
 W_RT void w_sched_loop(WWorker *w, int is_main) {
   for (;;) {
     if (is_main && __atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE)) return;
-    WFiber *f = w_find_work(w);
+    WFiber *f = w_find_work(w, 1);
+    if (!f) f = w_spin(w, is_main);
     if (!f) {
       /* nothing to run here: write out what was printed before going idle,
          so output is not held while the program waits */
       fflush(stdout);
       pthread_mutex_lock(&w_idle_mu);
       int64_t idle = __atomic_add_fetch(&w_nidle, 1, __ATOMIC_SEQ_CST);
-      if (__atomic_load_n(&w_queued, __ATOMIC_SEQ_CST) == 0 && !__atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE)) {
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* see w_wake_one */
+      if (!w_any_work() && !__atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE)) {
         /* Every worker idle, nothing runnable, nothing waiting on I/O or a
            timer: no task can ever wake another. Confirm after a short wait,
            then report the deadlock instead of hanging. */
@@ -1592,7 +1756,7 @@ W_RT void w_sched_loop(WWorker *w, int is_main) {
           struct timespec ts = { tv.tv_sec, (long)tv.tv_usec * 1000 + 100000000L };
           if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
           int rc = pthread_cond_timedwait(&w_idle_cv, &w_idle_mu, &ts);
-          if (rc == ETIMEDOUT && __atomic_load_n(&w_queued, __ATOMIC_SEQ_CST) == 0
+          if (rc == ETIMEDOUT && !w_any_work()
               && __atomic_load_n(&w_nidle, __ATOMIC_SEQ_CST) == __atomic_load_n(&w_nworkers, __ATOMIC_ACQUIRE)
               && __atomic_load_n(&w_io_waiters, __ATOMIC_SEQ_CST) == 0 && __atomic_load_n(&w_tm_count, __ATOMIC_SEQ_CST) == 0
               && !__atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE))
@@ -1604,6 +1768,7 @@ W_RT void w_sched_loop(WWorker *w, int is_main) {
       pthread_mutex_unlock(&w_idle_mu);
       continue;
     }
+    if (!f->map) w_fiber_stack(f);
     w->current = f;
     w_switch(&w->sched, f, 0);
     w->current = NULL;
@@ -1663,14 +1828,11 @@ W_RT void w_stack_fault_install(void) {
 W_RT WWorker *w_worker_new(void) {
   WWorker *w = (WWorker *)w_raw(sizeof(WWorker));
   memset(w, 0, sizeof *w);
-  pthread_mutex_init(&w->mu, NULL);
-  w->cap = 64;
-  w->q = (WFiber **)w_raw(sizeof(WFiber *) * (size_t)w->cap);
 #ifdef W_TSAN
   w->sched.tsan = __tsan_get_current_fiber();
 #endif
   w->id = __atomic_fetch_add(&w_nworkers, 0, __ATOMIC_SEQ_CST);
-  w_workers[w->id] = w;
+  __atomic_store_n(&w_workers[w->id], w, __ATOMIC_RELEASE);
   __atomic_fetch_add(&w_nworkers, 1, __ATOMIC_RELEASE);
   w_self_tls = w;
   w_altstack();
@@ -1679,7 +1841,7 @@ W_RT WWorker *w_worker_new(void) {
 
 W_RT void *w_worker_thread(void *arg) {
   (void)arg;
-  pthread_mutex_lock(&w_global_mu);
+  w_mu_lock(&w_global_mu);
   WWorker *w = w_worker_new();
   pthread_mutex_unlock(&w_global_mu);
   w_sched_loop(w, 0);
@@ -1732,6 +1894,22 @@ W_RT void w_park_commit(void *p) {
   }
 }
 W_RT void w_park_now(void) { WFiber *f = w_current(); w_park(w_park_commit, f); }
+/* Step aside: this worker runs what it has queued, then the fiber again.
+   Other workers never take it: generated code may keep the address of a
+   thread-local variable (the busy flags of w_share and the like) across a
+   call, so a fiber must not move to another thread where it does not
+   wait. */
+static void w_yield_after(void *p) {
+  WFiber *f = (WFiber *)p;
+  WWorker *w = w_self();
+  f->next = w->yielded;
+  W_ST(&w->yielded, f);
+}
+W_RT void w_yield(void) {
+  WWorker *w = w_self();
+  if (!w || !w->current || w->current->in_cb || w->current->in_update) return;
+  w_park(w_yield_after, w->current);
+}
 W_RT void w_wake(WFiber *f) {
   int old = __atomic_exchange_n(&f->park_state, W_NOTIFIED, __ATOMIC_ACQ_REL);
   if (old == W_PARKED) {
@@ -1759,7 +1937,7 @@ W_RT void w_run(void (*entry)(void *), void *arg) {
   const char *e = getenv("LIMEN_STACK_KB");
   if (e && atol(e) > 0) w_stack_size = (size_t)atol(e) * 1024;
   w_stack_fault_install();
-  pthread_mutex_lock(&w_global_mu);
+  w_mu_lock(&w_global_mu);
   WWorker *w = w_worker_new();
   pthread_mutex_unlock(&w_global_mu);
   WFiber *m = w_fiber_new(entry, arg, (size_t)1 << 30); /* main gets a large, lazily committed stack */
@@ -1983,8 +2161,13 @@ pthread_mutex_t w_out_mu = PTHREAD_MUTEX_INITIALIZER;
 __thread int w_out_locked;
 size_t w_held;
 WGroup *w_live_groups;
-W_RT void w_out_lock(void) { pthread_mutex_lock(&w_out_mu); w_out_locked = 1; }
-W_RT void w_out_unlock(void) { w_out_locked = 0; pthread_mutex_unlock(&w_out_mu); }
+W_TLS_FN void w_out_lock(void) { w_mu_lock(&w_out_mu); w_out_locked = 1; }
+W_TLS_FN int w_out_trylock(void) {
+  if (pthread_mutex_trylock(&w_out_mu) != 0) return 0;
+  w_out_locked = 1;
+  return 1;
+}
+W_TLS_FN void w_out_unlock(void) { w_out_locked = 0; pthread_mutex_unlock(&w_out_mu); }
 W_RT WOut *w_cur_out(void) { WWorker *w = w_self(); return w && w->current ? w->current->out : NULL; }
 W_RT void w_live_remove(WGroup *g) {
   if (!g->live) return;
@@ -2022,7 +2205,7 @@ W_RT void w_out_release(WOut *o) {
 /* Give up order: release everything held, in start order. */
 W_RT void w_out_spill(WGroup *g) {
   g->ordered = 0;
-  for (WOut *o = g->first; o; o = o->next) w_out_release(o);
+  for (WOut *o = g->first; o; o = o->next) { w_out_release(o); o->inlist = 0; }
   g->first = g->last = NULL;
   w_live_remove(g);
 }
@@ -2033,14 +2216,19 @@ W_RT void w_out_advance(WGroup *g) {
   WOut *o;
   while ((o = g->first)) {
     w_out_release(o);
-    if (!o->done) break;
-    g->first = o->next;
-    if (!g->first) g->last = NULL;
+    if (!__atomic_load_n(&o->done, __ATOMIC_SEQ_CST)) break;
+    w_out_unlink(g, o);
   }
+}
+W_RT void w_out_unlink(WGroup *g, WOut *o) {
+  if (o->prev) o->prev->next = o->next; else g->first = o->next;
+  if (o->next) o->next->prev = o->prev; else g->last = o->prev;
+  o->next = o->prev = NULL;
+  o->inlist = 0;
 }
 /* The program is ending with a panic or a deadlock: release everything
    still held, innermost groups first, before the message. */
-W_RT void w_out_release_all(void) {
+W_TLS_FN void w_out_release_all(void) {
   int mine = w_out_locked;
   if (!mine) w_out_lock();
   while (w_live_groups) w_out_spill(w_live_groups);
@@ -2111,7 +2299,7 @@ W_RT WGroup *w_group_new_until(int64_t ms, int ordered) {
 }
 /* Cancel every task still running, and every task started from now on. */
 W_RT void w_group_cancel(WGroup *g) {
-  pthread_mutex_lock(&g->mu);
+  w_mu_lock(&g->mu);
   __atomic_store_n(&g->cancelled, 1, __ATOMIC_RELEASE);
   if (!g->stopping) { g->stopping = 1; __atomic_fetch_add(&w_stopping, 1, __ATOMIC_RELAXED); }
   for (int64_t i = 0; i < g->n; i++) if (g->tasks[i] && !g->tasks[i]->done && g->tasks[i]->f) w_cancel_fiber(g->tasks[i]->f);
@@ -2122,7 +2310,7 @@ W_RT void w_group_cancel(WGroup *g) {
 W_RT void w_scope_push(WScope *sc, WGroup *g) {
   WFiber *f = w_current();
   sc->g = g; sc->stop = &g->cancelled;
-  pthread_mutex_lock(&g->mu);
+  w_mu_lock(&g->mu);
   g->body = f;
   pthread_mutex_unlock(&g->mu);
   w_flock(f);
@@ -2193,12 +2381,25 @@ W_RT void w_task_entry(void *p) {
     if (c.cancel) t->cancelled = 1;
     else { t->pmsg = c.msg; t->pwhere = c.where; }
   }
-  /* finished: its output goes out once the tasks before it have */
-  w_out_lock();
-  t->out.done = 1;
-  w_out_advance(g);
-  w_out_unlock();
-  pthread_mutex_lock(&g->mu);
+  /* finished: its output goes out once the tasks before it have. Until the
+     body has ended nothing goes out, so the output lock, which every task
+     finishing would otherwise queue on, is only taken after: whichever of
+     this store and the body's end (w_group_wait) comes second sees the
+     other and releases what can go. */
+  __atomic_store_n(&t->out.done, 1, __ATOMIC_SEQ_CST);
+  int unlinked = 0;
+  if (__atomic_load_n(&g->body_done, __ATOMIC_SEQ_CST)) {
+    w_out_lock();
+    w_out_advance(g);
+    w_out_unlock();
+  } else if (w_out_trylock()) {
+    /* it printed nothing: take it off the list wherever it is, so it is
+       freed now; if the lock is busy, w_spawn or the group's end does */
+    if (t->out.inlist && !t->out.buf) { w_out_unlink(g, &t->out); unlinked = 1; }
+    w_out_unlock();
+  }
+  w_mu_lock(&g->mu);
+  if (unlinked) t->linked = 0;
   WFiber *wake = NULL;
   t->done = 1; t->f = NULL;
   /* nothing will read it again: free it now, not when the group ends */
@@ -2225,14 +2426,40 @@ W_RT void w_spawn(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool k
   WFiber *f = w_fiber_new(w_task_entry, t, w_stack_size);
   /* an ordered group holds the task's output in its WOut */
   w_out_lock();
+  /* The finished tasks at the front that printed nothing have nothing to
+     hold: take them off the list, so they can be freed now rather than when
+     the group ends (a loop starting a million tasks would otherwise keep
+     them all). After the body ends w_out_advance does this. */
+  WOut *pruned = NULL;
+  if (g->ordered && !g->body_done) {
+    WOut *o;
+    while ((o = g->first) && !o->buf && __atomic_load_n(&o->done, __ATOMIC_SEQ_CST)) {
+      w_out_unlink(g, o);
+      o->next = pruned; pruned = o;
+    }
+  }
   if (g->ordered) {
     t->linked = 1;
+    t->out.prev = g->last; t->out.next = NULL; t->out.inlist = 1;
     if (g->last) g->last->next = &t->out; else g->first = &t->out;
     g->last = &t->out;
     f->out = &t->out;
   } else f->out = g->parent;
   w_out_unlock();
-  pthread_mutex_lock(&g->mu);
+  w_mu_lock(&g->mu);
+  /* the pruned tasks are no longer linked: free those that have finished
+     (under g->mu, so not before w_task_entry is done with them) and need
+     nothing kept; w_task_entry frees the others when they finish */
+  WTask *dead = NULL;
+  while (pruned) {
+    WTask *p = (WTask *)((char *)pruned - offsetof(WTask, out));
+    pruned = pruned->next;
+    p->linked = 0;
+    if (p->done && !p->keep && !p->pmsg) {
+      g->tasks[p->idx] = NULL; g->holes++;
+      p->out.next = (WOut *)dead; dead = p;
+    }
+  }
   if (g->n == g->cap && g->holes * 2 >= g->n) {
     /* mostly freed tasks: close the gaps, keeping spawn order */
     int64_t k = 0;
@@ -2245,6 +2472,7 @@ W_RT void w_spawn(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool k
   if (g->cancelled) {   /* past the deadline: the task never runs */
     t->done = 1; t->cancelled = 1;
     pthread_mutex_unlock(&g->mu);
+    while (dead) { WTask *n = (WTask *)dead->out.next; w_free(dead); dead = n; }
     w_out_lock();
     t->out.done = 1;
     w_out_advance(g);
@@ -2256,7 +2484,17 @@ W_RT void w_spawn(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool k
   t->f = f;
   g->pending++;
   pthread_mutex_unlock(&g->mu);
+  while (dead) { WTask *n = (WTask *)dead->out.next; w_free(dead); dead = n; }
   w_ready(f);
+  /* A body starting many tasks without waiting would otherwise start them
+     all before any runs, holding them all at once (with one thread, a
+     million of them). Once this worker has W_SPAWN_YIELD queued, the body
+     steps aside and they run; it continues after them. Not on virtual
+     time, where the order tasks run in stays exactly start order. */
+  if (!w_virtual) {
+    WWorker *w = w_self();
+    if (w && w_rq_len(w) >= W_SPAWN_YIELD) w_yield();
+  }
 }
 /* Wait for every task, then take the deadline off the timer thread (after
    this, nothing else touches the group). A cancelled joiner stops waiting
@@ -2265,9 +2503,9 @@ W_RT void w_spawn(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool k
 W_RT void w_group_wait(WGroup *g, int cancellable) {
   /* the body has ended: the tasks' output can start to go out */
   w_out_lock();
-  if (!g->body_done) { g->body_done = 1; w_out_advance(g); }
+  if (!g->body_done) { __atomic_store_n(&g->body_done, 1, __ATOMIC_SEQ_CST); w_out_advance(g); }
   w_out_unlock();
-  pthread_mutex_lock(&g->mu);
+  w_mu_lock(&g->mu);
   if (g->pending > 0) {
     WSel tok;
     if (cancellable) {
@@ -2284,7 +2522,7 @@ W_RT void w_group_wait(WGroup *g, int cancellable) {
     if (cancellable) {
       w_wait_end();
       if (w_tok_fired(&tok) == W_CANCEL) {
-        pthread_mutex_lock(&g->mu);
+        w_mu_lock(&g->mu);
         if (g->wtok == &tok) { g->waiter = NULL; g->wtok = NULL; }
         pthread_mutex_unlock(&g->mu);
         w_cancel_unwind();
@@ -2294,7 +2532,7 @@ W_RT void w_group_wait(WGroup *g, int cancellable) {
   if (g->deadline.fire) w_tm_remove(&g->deadline);
   /* every task has stopped and the deadline cannot fire any more: the
      group no longer makes checkpoints look */
-  pthread_mutex_lock(&g->mu);
+  w_mu_lock(&g->mu);
   if (g->stopping == 1) { g->stopping = 2; __atomic_fetch_sub(&w_stopping, 1, __ATOMIC_RELAXED); }
   pthread_mutex_unlock(&g->mu);
   /* every task has finished, so all their output has gone out */
@@ -2380,7 +2618,7 @@ W_RT void w_chq_remove(WChWait **h, WChWait **t, WChWait *w) {
 
 W_RT void w_chan_send(WChan *c, void *v, const char *where) {
   if (c->eshare) c->eshare(v);
-  pthread_mutex_lock(&c->mu);
+  w_mu_lock(&c->mu);
   if (c->closed) { pthread_mutex_unlock(&c->mu); if (c->edrop) c->edrop(v); w_panic_c("send on a closed channel", where); }
   WChWait *r = w_chq_pop_live(&c->rq, &c->rq_t);
   if (r) {                                       /* a receiver is waiting: hand the value over */
@@ -2403,7 +2641,7 @@ W_RT void w_chan_send(WChan *c, void *v, const char *where) {
   w_park_now();
   w_wait_end();
   if (w_tok_fired(&tok) == W_CANCEL) {
-    pthread_mutex_lock(&c->mu);
+    w_mu_lock(&c->mu);
     w_chq_remove(&c->sq, &c->sq_t, &me);
     pthread_mutex_unlock(&c->mu);
     if (c->edrop) c->edrop(v);
@@ -2413,7 +2651,7 @@ W_RT void w_chan_send(WChan *c, void *v, const char *where) {
 }
 
 W_RT bool w_chan_recv(WChan *c, void *out) {
-  pthread_mutex_lock(&c->mu);
+  w_mu_lock(&c->mu);
   if (c->len > 0) {
     memcpy(out, c->buf + c->head * c->esz, c->esz);
     c->head = (c->head + 1) % c->cap; c->len--;
@@ -2444,7 +2682,7 @@ W_RT bool w_chan_recv(WChan *c, void *out) {
   w_park_now();
   w_wait_end();
   if (w_tok_fired(&tok) == W_CANCEL) {
-    pthread_mutex_lock(&c->mu);
+    w_mu_lock(&c->mu);
     w_chq_remove(&c->rq, &c->rq_t, &me);
     pthread_mutex_unlock(&c->mu);
     w_cancel_unwind();
@@ -2453,7 +2691,7 @@ W_RT bool w_chan_recv(WChan *c, void *out) {
 }
 
 W_RT void w_chan_close(WChan *c, const char *where) {
-  pthread_mutex_lock(&c->mu);
+  w_mu_lock(&c->mu);
   if (c->closed) { pthread_mutex_unlock(&c->mu); w_panic_c("close of a closed channel", where); }
   c->closed = 1;
   /* claim every waiter now, under the lock; wake them after it */
@@ -3526,7 +3764,7 @@ W_RT void w_kept_send(int64_t i, void *v) {
   pthread_mutex_unlock(&w_kept_mu);
   if (!c) return;
   if (c->eshare) c->eshare(v);
-  pthread_mutex_lock(&c->mu);
+  w_mu_lock(&c->mu);
   if (c->closed) {
     pthread_mutex_unlock(&c->mu);
     if (c->edrop) c->edrop(v);
