@@ -57,6 +57,9 @@ let doc_above text off =
   let rec go ls acc =
     match prev_line text ls with
     | Some (s, l) when is_comment_line l -> go s (strip_comment l :: acc)
+    (* an attribute on its own line, `@deprecated("...")`, is between the
+       item and its comment *)
+    | Some (s, l) when String.length (String.trim l) > 1 && (String.trim l).[0] = '@' -> go s acc
     | _ -> acc
   in
   String.concat "\n" (go (line_start text off) [])

@@ -204,9 +204,14 @@ let deprecated_seen : (string * Span.t, unit) Hashtbl.t = Hashtbl.create 8
 
 (* A use of [key] at [sp], named [what]: W0003 when [key] is deprecated and
    the use is in another file than its declaration. *)
+(* the function being checked ("" for declarations) *)
+let cur_fn = ref ""
+
 let deprecated_use ctx ~what ~key (sp : Span.t) =
   match Hashtbl.find_opt deprecated key with
-  | Some (msg, file) when sp.file <> file && not (Hashtbl.mem deprecated_seen (key, sp)) ->
+  (* the conversions json, yaml and sql derive (`json.to$N`) are not uses
+     anyone wrote *)
+  | Some (msg, file) when sp.file <> file && not (String.contains !cur_fn '$') && not (Hashtbl.mem deprecated_seen (key, sp)) ->
     Hashtbl.replace deprecated_seen (key, sp) ();
     ctx.diags <- Diag.make ~severity:Diag.Warning "W0003" sp (sprintf "`%s` is deprecated: %s" what msg) :: ctx.diags
   | _ -> ()
@@ -566,8 +571,8 @@ let compared : (Span.t * ty * string) list ref = ref []
    in the function being checked, the generic functions it uses with their
    type arguments, and, once every body is checked, the parameters each
    function compares itself and through the generic functions it calls. A
-   use whose type argument has no equality is then refused (E0201). *)
-let cur_fn = ref ""
+   use whose type argument has no equality is then refused (E0201).
+   [cur_fn], the function being checked, is declared above, by W0003. *)
 let eq_types : ty list ref = ref []
 let uses_here : (Span.t * string * (string * ty) list) list ref = ref []
 let compares_direct : (string, string list) Hashtbl.t = Hashtbl.create 16
