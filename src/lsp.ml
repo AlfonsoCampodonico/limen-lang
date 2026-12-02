@@ -783,7 +783,7 @@ let symbol_hover d items off =
     match Refs.definition (Lazy.force d.occs) o.key with
     | Some def -> (
       let text = Option.value ~default:"" (Source.text def.sp.file) in
-      match smallest_at ~file:def.sp.file def.sp.lo (hover_items text items) with
+      match smallest_at ~file:def.sp.file def.sp.lo (hover_items text (mine def.sp.file items)) with
       | Some (_, sg) -> Some (o.sp, sg, Doc.doc_above text def.sp.lo)
       | None -> None)
     | None -> None)
