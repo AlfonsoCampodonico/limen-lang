@@ -423,9 +423,9 @@ let errs ?modules name src want =
   ok name (codes ds = want) (sprintf "got [%s], want [%s]" (String.concat " " (codes ds)) (String.concat " " want))
 
 (* A problem with [code] whose message or notes say [sub]. *)
-let says name src code sub =
+let says ?modules name src code sub =
   if selected name then
-  let _, ds, _ = compile name src in
+  let _, ds, _ = compile ?modules name src in
   let text (d : Diag.t) = String.concat "\n" (d.message :: d.notes) in
   ok name
     (List.exists (fun (d : Diag.t) -> d.code = code && Interp_util.find_sub (text d) sub 0 <> None) ds)
@@ -15854,6 +15854,27 @@ Err("`spec.resourceVersion`: expected a string, found a sequence")
    says "attr-space" "@ deprecated(\"x\")\nfn f() {}\nfn main() {}\n" "E0003" "";
    errs "attr-before-pub-and-on-method" "struct P { x: Int }\n@deprecated(\"use y\")\npub fn x2(self: P) -> Int {\n    self.x\n}\nfn main() {}\n" [];
    ok "attr-explained" (List.for_all (fun c -> List.mem_assoc c Diag.explanations) [ "E0125"; "E0126"; "E0127"; "E0128" ]) "no explanation";
+   (* W0003: a use of a deprecated item from another file *)
+   (let lib = "@deprecated(\"use load_all\")\npub fn load() -> Int {\n    load() + 0\n}\npub fn load_all() -> Int {\n    load()\n}\npub struct S {\n    @deprecated(\"use y\") x: Int,\n    y: Int,\n}\n@deprecated(\"use S\")\npub struct Old { a: Int }\npub enum E {\n    @deprecated(\"use B\") A,\n    B,\n}\n@deprecated(\"use twice2\")\npub fn twice(self: S) -> Int {\n    self.y * 2\n}\npub fn twice2(self: S) -> Int {\n    self.twice()\n}\n@deprecated(\"use Int\")\npub type Num = Int\n@deprecated(\"use Shape2\")\npub interface Shape {\n    fn area(self) -> Int\n}\n" in
+    let modules = [ ("lib", lib) ] in
+    errs ~modules "deprecated-own-file-silent" "use lib\nfn main() {}\n" [];
+    errs ~modules "deprecated-fn" "use lib\nfn main() {\n    let _ = lib.load()\n}\n" [ "W0003" ];
+    says ~modules "deprecated-fn-message" "use lib\nfn main() {\n    let _ = lib.load()\n}\n" "W0003" "`load` is deprecated: use load_all";
+    errs ~modules "deprecated-fn-value" "use lib\nfn main() {\n    let f = lib.load\n    let _ = f()\n}\n" [ "W0003" ];
+    errs ~modules "deprecated-field" "use lib\nfn main() {\n    let s = lib.S { x: 1, y: 2 }\n    let _ = s.x\n}\n" [ "W0003"; "W0003" ];
+    errs ~modules "deprecated-field-pattern" "use lib\nfn f(s: lib.S) -> Int {\n    match s {\n        lib.S { x, .. } => x,\n    }\n}\nfn main() {}\n" [ "W0003" ];
+    errs ~modules "deprecated-type-once" "use lib\nfn f(o: lib.Old) -> lib.Old {\n    o\n}\nfn main() {}\n" [ "W0003"; "W0003" ];
+    errs ~modules "deprecated-type-generic" "use lib\nfn id[T](x: T) -> T {\n    x\n}\nfn f(o: lib.Old) -> Int {\n    let a = id(o)\n    let b = id(o)\n    a.a + b.a\n}\nfn main() {}\n" [ "W0003" ];
+    errs ~modules "deprecated-variant" "use lib\nfn f(e: lib.E) -> Int {\n    match e {\n        lib.A => 1,\n        lib.B => 2,\n    }\n}\nfn main() {\n    let _ = f(lib.A)\n}\n" [ "W0003"; "W0003" ];
+    errs ~modules "deprecated-method" "use lib\nfn main() {\n    let s = lib.S { x: 1, y: 2 }\n    let _ = s.twice()\n}\n" [ "W0003"; "W0003" ];
+    errs ~modules "deprecated-alias" "use lib\nfn f(n: lib.Num) -> Int {\n    n\n}\nfn main() {}\n" [ "W0003" ];
+    errs ~modules "deprecated-iface" "use lib\nfn f[T: lib.Shape](x: T) -> Int {\n    x.area()\n}\nfn g(d: dyn lib.Shape) -> Int {\n    d.area()\n}\nfn main() {}\n" [ "W0003"; "W0003" ];
+    out ~modules:[ ("old", "@deprecated(\"use two\")\npub fn one() -> Int {\n    1\n}\n") ] "deprecated-still-runs"
+      "use old\nfn main(root: Root) {\n    root.stdout.print(\"{old.one()}\")\n}\n" "1\n";
+    out ~modules:[ ("old", "@deprecated(\"use Int\")\npub type Num = Int\n") ] "deprecated-alias-still-runs"
+      "use old\nfn main(root: Root) {\n    let n: old.Num = 4\n    root.stdout.print(\"{n}\")\n}\n" "4\n";
+    errs "deprecated-same-file" "@deprecated(\"no\")\nfn old() -> Int {\n    1\n}\nfn main() {\n    let _ = old()\n}\n" []);
+   ok "w0003-explained" (List.mem_assoc "W0003" Diag.explanations) "no explanation";
    (* yaml.encode and yaml.decode: the compiler writes the conversions over
      yaml.Node per type, as for json. The encoded text is checked by
      reading it back, so these lines hold whatever layout stringify picks. *)

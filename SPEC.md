@@ -192,6 +192,8 @@ pub struct ObjectMeta {
 | `@key("k")` | a named struct field | the field's key in json, yaml and sql; not empty |
 | `@deprecated("msg")` | a function or method, struct, enum, interface, type alias, named struct field or enum variant | the item is on its way out; the message says what to use instead |
 
+A use of a deprecated item from another file than the one that declares it is warning W0003, "`load` is deprecated: use load_all", at the name as written: a call or a function used as a value, a type in a signature, a struct literal or pattern, a field read or set, a method call, a variant built or matched, an interface as a bound or `dyn`, an alias. Each written use is reported once. Uses inside the declaring file are not reported, so a module can keep using what it retires; `limen check --json` carries the warning like any other, and the program builds and runs the same.
+
 `limen fmt` puts an item's attributes on their own line above it, and a field's or variant's on its line before its name, `@key` first.
 
 ### Type aliases
@@ -1613,6 +1615,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | --- | --- |
 | W0001 | a renamed built-in method (`map_err`, now `map_error`) |
 | W0002 | a `match` arm, or an alternative of an or-pattern, that can never match |
+| W0003 | a use of a `@deprecated` item from another file |
 | E0001-E0011 | lexing and parsing: bad character, unclosed string, unexpected token, missing newline, integer too large, bad escape, empty interpolation, untyped parameter, misshapen multi-line string, nested more than 256 deep (brackets, blocks, arguments, unary operators, interpolations, type arguments and sub-patterns inside one another; a chain such as `a + b + c`, `x.f().g()`, `x \|> f` or an `else if` ladder is not nesting), a chain of more than 50,000 links |
 | E0101 | unknown name (with a suggestion) |
 | E0102 | unknown type, or a struct pattern naming something that is not a struct |

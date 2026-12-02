@@ -79,9 +79,9 @@ let parses = Modules.parse_cache ()
 let load_program path text =
   match Modules.load ~cache:parses path text with
   | [], (_ :: _ as ds) -> ([], ds)
-  | items, _ ->
+  | items, loading ->
     let ds, _ = Check.check_program items in
-    (Embed.user_items items, ds)
+    (Embed.user_items items, loading @ ds)
 
 let analyze path text =
   match load_program path text with
