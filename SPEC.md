@@ -164,8 +164,35 @@ fn swap[A, B](p: Pair[A, B]) -> Pair[B, A] {
 - A type parameter written as an array's size stands for a length, inferred at each call: `fn sum[N](xs: Array[Int, N]) -> Int` takes an array of any length, and `fn first[T, N](xs: Array[T, N]) -> T` any element type too. Inside, `xs.len()` is that length. The function is compiled once per length used, like the rest of generics. A parameter cannot be both a length and a type (E0102), and it is not a value: use `xs.len()`.
 - Struct fields and enum payloads can hold capabilities: `struct Client { net: Net, base: Str }`. The authority a type holds through its fields is tracked wherever the type goes (section 9). They can hold functions too: `struct Handlers { on_get: fn(Str) -> Str }`. A function stored in a field is called with brackets, `(h.on_get)("/")`, because `h.on_get("/")` is a method call (E0105). A struct may have a field and a method of the same name: `(h.f)(x)` calls the field, `h.f(x)` the method, and `h.f` as a value is the field. A type holding a function, directly or through its fields, follows the rules for functions: it cannot become `dyn`, be a map key or be compared with `==`, and a function taking one runs callbacks (section 9). They cannot hold a channel, `Atomic` or `Shared` (E0305), which could carry shared state out of sight, however deep: not in a `List[Chan[Int]]` field either. A type argument of a generic struct or enum is what its fields hold, so the same rule applies to it wherever the type is written (`fn f(b: Box[Atomic])`), made (`Box { item: atomic(0) }`, a variant constructor) or returned by a generic function with this use's type arguments (`wrap(atomic(0))` where `fn wrap[T](x: T) -> Box[T]`). `Option`, `Result`, tuples, lists and maps hold values, so `Some(atomic(0))` and `[|| 1]` are fine.
 - Defining the same type, function, field or variant twice is error E0106.
-- A struct field can name its key outside Limen, for `json`, `yaml` and `sql` (section 19): `current_context: Str as "current-context"`. The key is a one-line plain string on the field's line, not empty, not a multi-line string and without interpolation (E0003; on the next line `as` is a field named `as`), and an embedded struct takes none (E0003). The conversions read and write the field by its key, and their errors name it ("`current-context` is missing"); everywhere else the field is `current_context`: literals, patterns, field access, printing and `==` use its name. A field without `as` is its own key, so two fields with one key, `a: Int as "b", b: Int`, are E0124 ("fields `a` and `b` both have the key `b`").
+- A struct field can name its key outside Limen, for `json`, `yaml` and `sql` (section 19), with the `@key` attribute: `@key("current-context") current_context: Str`. The conversions read and write the field by its key, and their errors name it ("`current-context` is missing"); everywhere else the field is `current_context`: literals, patterns, field access, printing and `==` use its name. A field without a key is its own key, so two fields with one key, `@key("b") a: Int, b: Int`, are E0124 ("fields `a` and `b` both have the key `b`"). The old form, `current_context: Str as "current-context"` after the type on the field's line, still reads the same: a one-line plain string, not empty, not a multi-line string and without interpolation (E0003; on the next line `as` is a field named `as`), and an embedded struct takes none (E0003). A key given both ways is E0127.
 - Types can be recursive through an enum, a `List` or a `Map`, which hold their contents indirectly: `struct Node { value: Int, next: Option[Node] }`, `enum Tree { Leaf, Node(Tree, Tree) }`, `struct Dir { files: List[Dir] }`. A struct stores its fields inline, so one that contains itself through structs, tuples or arrays alone would be infinitely large (E0114). There is no `box`: those types are the indirection.
+
+### Attributes
+
+An attribute is `@` and a name, with no space between, and its arguments in brackets. It goes before what it is about, on the same line or the lines above: an item (above `pub`), a struct field or an enum variant.
+
+```
+@deprecated("use load_all")
+pub fn load(path: Str) -> Result[Config, Str] { ... }
+
+pub struct ObjectMeta {
+    @key("resourceVersion") resource_version: Option[Str],
+    @key("generateName") @deprecated("set name") generate_name: Option[Str],
+}
+```
+
+- The set is closed: every attribute is defined by the compiler and listed here. An unknown name is E0125, naming the closest known one, so a misspelt attribute never silently drops its meaning.
+- Arguments are literals only: a plain string on one line without interpolation, an integer, `true` or `false`. A wrong kind or count is E0128.
+- Each attribute says where it may go; elsewhere is E0126.
+- Each is given at most once on one declaration (E0127).
+- An attribute never changes what a program computes, except through the conversions it is defined for.
+
+| Attribute | On | Meaning |
+|---|---|---|
+| `@key("k")` | a named struct field | the field's key in json, yaml and sql; not empty |
+| `@deprecated("msg")` | a function or method, struct, enum, interface, type alias, named struct field or enum variant | the item is on its way out; the message says what to use instead |
+
+`limen fmt` puts an item's attributes on their own line above it, and a field's or variant's on its line before its name, `@key` first.
 
 ### Type aliases
 
@@ -1606,7 +1633,11 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0121 | embedding something that is not a struct |
 | E0122 | a named argument that names no parameter, names one twice, comes before a positional argument, or is given to a callee without parameter names |
 | E0123 | a parameter's default that is not a constant, uses the function's type parameters, or is on a `mut` parameter |
-| E0124 | two fields of a struct with the same key (`as "key"`, or the field's name) |
+| E0124 | two fields of a struct with the same key (`@key("key")`, or the field's name) |
+| E0125 | an unknown attribute |
+| E0126 | an attribute where it may not go |
+| E0127 | an attribute given twice on one declaration, or a key given by both `@key` and `as` |
+| E0128 | an attribute's arguments of the wrong kind or count |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -1668,8 +1699,11 @@ A panic unwinds the stack up to the boundary: everything the abandoned code owne
 EBNF. `NL` is a newline, as described in section 2. `UPPER` is an `IDENT` that starts with a capital letter. A character-level version for constrained decoding, with the newline rules spelled out, is in [grammar/limen.gbnf](grammar/limen.gbnf). `{ x }` means zero or more, and `[ x ]` means optional.
 
 ```
-program    = { "use" IDENT | [ "pub" ] ( fn | struct | enum | interface ) | test | bench | foreign } ;
-foreign    = "foreign" STRING "{" { [ "pub" ] [ "blocking" ] "fn" IDENT "(" [ params ] ")" [ "->" type ] ( NL | ";" ) } "}" ;
+program    = { "use" IDENT | { attr } [ "pub" ] ( fn | struct | enum | interface | alias ) | test | bench | foreign } ;
+attr       = "@" IDENT "(" literal { "," literal } ")" ;   (* no space after "@"; section 4 lists the set *)
+literal    = STRING | INT | "true" | "false" ;  (* a STRING on one line, without interpolation *)
+alias      = "type" IDENT [ generics ] "=" type ;
+foreign    = "foreign" STRING "{" { { attr } [ "pub" ] [ "blocking" ] "fn" IDENT "(" [ params ] ")" [ "->" type ] ( NL | ";" ) } "}" ;
 interface  = "interface" IDENT [ generics ] "{" { "fn" IDENT "(" "self" { "," param } ")" [ "->" type ] ( "," | NL ) } "}" ;
 test       = "test" STRING [ "(" [ tparams ] ")" ] [ "for" ( IDENT | tuplepat ) "in" "[" expr { "," expr } [ "," ] "]" ] block ;
 bench      = "bench" STRING [ "(" [ params ] ")" ] block ;
@@ -1684,10 +1718,10 @@ fnparam    = [ "mut" ] IDENT ":" type ;          (* `mut` only in a `fn` item's 
 tparams    = tparam { sep tparam } [ "," ] ;
 tparam     = param | IDENT ":" "virtual" "Clock" ;             (* a clock on virtual time *)
 struct     = "struct" IDENT [ bgenerics ] "{" [ field { sep field } [ "," ] ] "}" ;
-field      = IDENT ":" type
+field      = { attr } IDENT ":" type [ "as" STRING ]   (* `as`: the old way to write `@key` *)
            | [ IDENT "." ] UPPER [ "[" typearg { "," typearg } "]" ] ;   (* an embedded struct *)
 enum       = "enum" IDENT [ bgenerics ] "{" [ variant { sep variant } [ "," ] ] "}" ;
-variant    = IDENT [ "(" type { "," type } ")" ] ;
+variant    = { attr } IDENT [ "(" type { "," type } ")" ] ;
 type       = "dyn" bound                          (* an interface value *)
            | "(" type "," type { "," type } ")"     (* a tuple *)
            | IDENT [ "." IDENT ] [ "[" typearg { "," typearg } "]" ]

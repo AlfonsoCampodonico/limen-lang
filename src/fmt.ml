@@ -788,8 +788,17 @@ let item c (it : item) =
         ignore (leading c 4 ~prev:!prev fsp.lo);
         new_line c 4;
         (* an embedded struct is written as its type alone; a key as it is written *)
-        let key = match List.assoc_opt f s.st_keys with Some (_, (ksp : Span.t)) -> " as " ^ String.sub c.src ksp.lo (ksp.hi - ksp.lo) | None -> "" in
-        add c ((if List.mem f s.st_embeds then ty t else f ^ ": " ^ ty t ^ key) ^ ",");
+        let key_attr = List.assoc_opt f s.st_key_attrs in
+        let key =
+          match List.assoc_opt f s.st_keys with
+          | Some (_, (ksp : Span.t)) when key_attr = None -> " as " ^ String.sub c.src ksp.lo (ksp.hi - ksp.lo)
+          | _ -> ""
+        in
+        let attrs =
+          (match key_attr with Some asp -> slice c asp ^ " " | None -> "")
+          ^ match List.assoc_opt f s.st_field_deprecated with Some (_, asp) -> slice c asp ^ " " | None -> ""
+        in
+        add c (attrs ^ (if List.mem f s.st_embeds then ty t else f ^ ": " ^ ty t ^ key) ^ ",");
         let hi = field_end s f t in
         if not single then trailing c hi;
         prev := hi)
@@ -811,7 +820,8 @@ let item c (it : item) =
       (fun (v, (vsp : Span.t), ts) ->
         ignore (leading c 4 ~prev:!prev vsp.lo);
         new_line c 4;
-        add c (v ^ (if ts = [] then "" else "(" ^ String.concat ", " (List.map ty ts) ^ ")") ^ ",");
+        let attr = match List.assoc_opt v e.en_var_deprecated with Some (_, asp) -> slice c asp ^ " " | None -> "" in
+        add c (attr ^ v ^ (if ts = [] then "" else "(" ^ String.concat ", " (List.map ty ts) ^ ")") ^ ",");
         let hi = match List.rev ts with t :: _ -> t.tspan.hi + 1 | [] -> vsp.hi in
         if not single then trailing c hi;
         prev := hi)
@@ -870,6 +880,28 @@ let foreign_struct c (s : struct_decl) =
   end;
   close + 1
 
+let deprecated_of = function
+  | IFn d -> d.fn_deprecated | IStruct s -> s.st_deprecated | IEnum e -> e.en_deprecated | IIface i -> i.if_deprecated | IType a -> a.ty_deprecated
+
+let line_start c lo =
+  let k = ref lo in
+  while !k > 0 && c.src.[!k - 1] <> '\n' do decr k done;
+  !k
+
+(* An item's `@deprecated(...)` on its own line above it, as written, then
+   the comments between it and the item. [lo]: where the item's name is. *)
+let item_attr c ind it lo =
+  match deprecated_of it with
+  | Some (_, asp) ->
+    new_line c ind;
+    add c (slice c asp);
+    trailing c asp.hi;
+    ignore (leading c ind ~prev:asp.hi (line_start c lo))
+  | None -> ()
+
+(* Where an item's text starts: its attribute's line, or its own. *)
+let item_line c it lo = line_start c (match deprecated_of it with Some (_, asp) -> min asp.lo lo | None -> lo)
+
 let foreign_block c lib (ds : item list) =
   new_line c 0;
   add c ("foreign \"" ^ escape lib ^ "\" {");
@@ -877,11 +909,11 @@ let foreign_block c lib (ds : item list) =
   List.iter
     (fun it ->
       let lo = match it with IFn d -> d.fn_span.lo | IStruct s -> s.st_span.lo | _ -> 0 in
-      let k = ref lo in
-      while !k > 0 && c.src.[!k - 1] <> '\n' do decr k done;
+      let k = ref (item_line c it lo) in
       if !prev >= 0 && blank_between c !prev !k then blank c;
       let after = leading c 4 ~prev:!prev !k in
       if after >= 0 && !prev >= 0 && blank_between c after !k then blank c;
+      item_attr c 4 it lo;
       new_line c 4;
       let hi =
         match it with
@@ -950,7 +982,8 @@ let format ~file src =
       last_alias := alias;
       match g with
       | `Foreign (lib, ds) ->
-        let kw_lo = foreign_open c (match List.hd ds with IFn d -> d.fn_span.lo | IStruct s -> s.st_span.lo | _ -> 0) in
+        let first = List.hd ds in
+        let kw_lo = foreign_open c (item_line c first (match first with IFn d -> d.fn_span.lo | IStruct s -> s.st_span.lo | _ -> 0)) in
         if i > 0 then blank c;
         let after = leading c 0 ~prev:!prev kw_lo in
         if after >= 0 && List.length c.o.lines > 0 && blank_between c after kw_lo then blank c;
@@ -958,14 +991,11 @@ let format ~file src =
       | `Item it ->
       let lo, _ = item_span c it in
       (* the item keyword starts a little before its name span *)
-      let kw_lo =
-        let k = ref lo in
-        while !k > 0 && c.src.[!k - 1] <> '\n' do decr k done;
-        !k
-      in
+      let kw_lo = item_line c it lo in
       if i > 0 && not (follows_alias && not (blank_between c !prev kw_lo)) then blank c;
       let after = leading c 0 ~prev:!prev kw_lo in
       if after >= 0 && List.length c.o.lines > 0 && blank_between c after kw_lo then blank c;
+      item_attr c 0 it lo;
       item c it;
       prev := snd (item_span c it))
     (groups items);

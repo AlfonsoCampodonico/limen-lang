@@ -13357,6 +13357,14 @@ fn main(root: Root) {
     check_fmt name src ()
   in
   let canonical name src = fmt_case name src src in
+  (* attributes: an item's on its own line above it, a field's or variant's on its line *)
+  fmt_case "fmt-attr-item" "@deprecated(\"x\")  pub fn f() {}\nfn main() {}\n" "@deprecated(\"x\")\npub fn f() {}\n\nfn main() {}\n";
+  fmt_case "fmt-attr-field" "struct S {\n    @key(\"k\")\n    x: Int,\n    @deprecated(\"d\")   @key(\"m\") y: Int,\n}\n" "struct S {\n    @key(\"k\") x: Int,\n    @key(\"m\") @deprecated(\"d\") y: Int,\n}\n";
+  fmt_case "fmt-attr-comments" "// above\n@deprecated(\"x\")\n// between\nfn f() {}\n" "// above\n@deprecated(\"x\")\n// between\nfn f() {}\n";
+  fmt_case "fmt-attr-variant" "enum E {\n    @deprecated(\"x\") A,\n    B,\n}\n" "enum E {\n    @deprecated(\"x\") A,\n    B,\n}\n";
+  canonical "fmt-attr-escapes" "@deprecated(\"say \\\"no\\\" \\u{e9}\")\nstruct S {\n    @key(\"a\\\\b\") x: Int,\n}\n";
+  canonical "fmt-attr-foreign" "foreign \"c\" {\n    @deprecated(\"use g\")\n    pub fn f() -> Int32\n    pub fn g() -> Int32\n}\n";
+  canonical "fmt-attr-blank-before" "fn a() {}\n\n// about b\n@deprecated(\"x\")\nfn b() {}\n";
   canonical "fmt-comment-chain"
     "fn main(root: Root) {\n    let n = [1, 2, 3]\n        // keep the odd ones\n        .filter(|x| x % 2 == 1)  // odd\n        .map(|x| x * 10)\n    root.stdout.print(\"{n}\")\n}\n";
   canonical "fmt-comment-list-end"
@@ -15823,6 +15831,29 @@ Err("`spec.resourceVersion`: expected a string, found a sequence")
     ok "field-key-fmt" (got = want) (sprintf "got:\n%s\nwant:\n%s" got want);
     ok "field-key-fmt-idempotent" (try Fmt.format ~file:"field-key-fmt2.lmn" got = got with Diag.Fatal _ -> false) "not idempotent";
     check_fmt "field-key-fmt" src ());
+   (* attributes: `@key("k")` and `@deprecated("msg")` *)
+   out "attr-key-json"
+     "use json\n\nstruct M {\n    @key(\"resourceVersion\") resource_version: Str,\n    name: Str,\n}\n\nfn main(root: Root) {\n    root.stdout.print(json.encode(M { resource_version: \"7\", name: \"a\" }))\n}\n"
+     "{\"resourceVersion\":\"7\",\"name\":\"a\"}\n";
+   errs "attr-deprecated-places"
+     "@deprecated(\"a\")\npub fn f() {}\n@deprecated(\"b\") struct S {\n    @deprecated(\"c\") x: Int,\n}\n@deprecated(\"d\")\nenum E {\n    @deprecated(\"e\") A,\n    B,\n}\n@deprecated(\"f\") interface I {\n    fn g(self)\n}\n@deprecated(\"g\") type T = Int\nfn main() {}\n" [];
+   says "attr-unknown" "@depracated(\"x\")\nfn f() {}\nfn main() {}\n" "E0125" "did you mean `deprecated`?";
+   says "attr-misplaced-key" "@key(\"x\")\nfn f() {}\nfn main() {}\n" "E0126" "`@key` goes on a struct field";
+   says "attr-on-test" "@deprecated(\"x\")\ntest \"t\" {}\nfn main() {}\n" "E0126" "";
+   says "attr-on-embedded" "struct U { x: Int }\nstruct A {\n    @key(\"u\") U,\n}\nfn main() {}\n" "E0126" "";
+   says "attr-twice" "@deprecated(\"a\") @deprecated(\"b\")\nfn f() {}\nfn main() {}\n" "E0127" "";
+   says "attr-key-and-as" "struct S {\n    @key(\"a\") x: Int as \"b\",\n}\nfn main() {}\n" "E0127" "";
+   errs "attr-key-dup-key" "struct S {\n    @key(\"k\") a: Int,\n    @key(\"k\") b: Int,\n}\nfn main() {}\n" [ "E0124" ];
+   says "attr-no-args" "@deprecated\nfn f() {}\nfn main() {}\n" "E0128" "`@deprecated(\"message\")`";
+   says "attr-empty-args" "struct S {\n    @key() x: Int,\n}\nfn main() {}\n" "E0128" "";
+   says "attr-two-args" "struct S {\n    @key(\"a\", \"b\") x: Int,\n}\nfn main() {}\n" "E0128" "";
+   says "attr-int-arg" "@deprecated(3)\nfn f() {}\nfn main() {}\n" "E0128" "";
+   says "attr-empty-key" "struct S {\n    @key(\"\") x: Int,\n}\nfn main() {}\n" "E0128" "cannot be empty";
+   says "attr-interp" "@deprecated(\"use {x}\")\nfn f() {}\nfn main() {}\n" "E0128" "plain string";
+   says "attr-bare-at" "@\nfn f() {}\nfn main() {}\n" "E0003" "";
+   says "attr-space" "@ deprecated(\"x\")\nfn f() {}\nfn main() {}\n" "E0003" "";
+   errs "attr-before-pub-and-on-method" "struct P { x: Int }\n@deprecated(\"use y\")\npub fn x2(self: P) -> Int {\n    self.x\n}\nfn main() {}\n" [];
+   ok "attr-explained" (List.for_all (fun c -> List.mem_assoc c Diag.explanations) [ "E0125"; "E0126"; "E0127"; "E0128" ]) "no explanation";
    (* yaml.encode and yaml.decode: the compiler writes the conversions over
      yaml.Node per type, as for json. The encoded text is checked by
      reading it back, so these lines hold whatever layout stringify picks. *)

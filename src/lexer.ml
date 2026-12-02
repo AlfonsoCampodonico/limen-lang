@@ -38,7 +38,7 @@ let keywords =
     "enum"; "true"; "false"; "group"; "break"; "continue"; "pub"; "use"; "interface"; "dyn"; "select"; "defer" ]
 
 let syms2 = [ "->"; "=>"; "=="; "!="; "<="; ">="; "&&"; "||"; "??"; "|>"; ".."; "<<"; ">>" ]
-let syms1 = "(){}[],:;.|+-*/%!?=<>&^~"
+let syms1 = "(){}[],:;.|+-*/%!?=<>&^~@"
 
 (* Every word's one token: KW for a keyword, IDENT for a name. Every
    occurrence of a name is the same string, so the interpreter's lookups
