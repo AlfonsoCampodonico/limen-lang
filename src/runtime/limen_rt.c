@@ -64,6 +64,7 @@ typedef struct { WHashFn f; void *o; int64_t i; uint64_t h; int wait; } WHashIte
 typedef struct {
   WShareItem *sh; WEqItem *eq; WShowItem *show, *show_tmp; char *text; WCmpItem *cmp; WHashItem *hash;
   int64_t sh_cap, eq_cap, show_cap, show_tmp_cap, text_cap, cmp_cap, hash_cap;
+  char *buf_spare; int64_t buf_spare_cap;   /* a WBuf's block, kept for the next buf_init */
 } WStacks;
 static __thread WStacks *w_stk;
 static pthread_key_t w_stacks_key;
@@ -73,6 +74,7 @@ static pthread_once_t w_stacks_once = PTHREAD_ONCE_INIT;
 static void w_stacks_free(void *p) {
   WStacks *s = (WStacks *)p;
   free(s->sh); free(s->eq); free(s->show); free(s->show_tmp); free(s->text); free(s->cmp); free(s->hash);
+  free(s->buf_spare);
   free(s);
 }
 static void w_stacks_key_new(void) { pthread_key_create(&w_stacks_key, w_stacks_free); }
@@ -392,14 +394,29 @@ W_RT WStr *Str_concat(WStr *a, WStr *b) {
   memcpy(s->data, a->data, (size_t)a->len); memcpy(s->data + a->len, b->data, (size_t)b->len);
   return s;
 }
-W_RT void buf_init(WBuf *b) { b->cap = 64; b->len = 0; b->p = (char *)w_raw(64); }
+/* An interpolation builds its text in a WBuf and copies it out (buf_take):
+   the block is kept for the thread's next buf_init, so a loop that prints
+   or builds strings does not allocate twice for each. */
+#define W_BUF_SPARE_MAX 4096
+W_TLS_FN void buf_init(WBuf *b) {
+  WStacks *k = w_stk_get();
+  b->len = 0;
+  if (k->buf_spare) { b->p = k->buf_spare; b->cap = k->buf_spare_cap; k->buf_spare = NULL; return; }
+  b->cap = 64; b->p = (char *)w_raw(64);
+}
 W_RT void buf_putn(WBuf *b, const char *s, int64_t n) {
   if (n < 0 || b->len > INT64_MAX - n) w_oom();
   if (b->len + n > b->cap) { while (b->len + n > b->cap) { if (b->cap > INT64_MAX / 2) w_oom(); b->cap *= 2; } b->p = (char *)w_realloc(b->p, (size_t)b->cap); }
   memcpy(b->p + b->len, s, (size_t)n); b->len += n;
 }
 W_RT void buf_puts(WBuf *b, const char *s) { buf_putn(b, s, (int64_t)strlen(s)); }
-W_RT WStr *buf_take(WBuf *b) { WStr *s = Str_from(b->p, b->len); free(b->p); return s; }
+W_TLS_FN WStr *buf_take(WBuf *b) {
+  WStr *s = Str_from(b->p, b->len);
+  WStacks *k = w_stk_get();
+  if (!k->buf_spare && b->cap <= W_BUF_SPARE_MAX) { k->buf_spare = b->p; k->buf_spare_cap = b->cap; }
+  else free(b->p);
+  return s;
+}
 
 /* A Float as Float.to_str prints it (lc_fmt_float). */
 W_RT void fmt_float(char *out, size_t n, double x) { lc_fmt_float(out, n, x); }
@@ -418,8 +435,29 @@ W_RT void buf_escaped(WBuf *b, WStr *s) {
 /* Float's total order (lc_float_cmp), used by sort. */
 W_RT int Float_cmp(double a, double b) { return lc_float_cmp(a, b); }
 
-W_RT void Int_show(WBuf *b, int64_t x, bool top) { (void)top; char t[32]; snprintf(t, sizeof t, "%lld", (long long)x); buf_puts(b, t); }
-W_RT void UInt_show(WBuf *b, uint64_t x, bool top) { (void)top; char t[32]; snprintf(t, sizeof t, "%llu", (unsigned long long)x); buf_puts(b, t); }
+/* x in decimal, ending just before end; returns where it starts */
+static char *w_utoa(char *end, uint64_t x) {
+  static const char d2[] = "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+                           "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+                           "8081828384858687888990919293949596979899";
+  while (x >= 100) { unsigned r = (unsigned)(x % 100); x /= 100; end -= 2; end[0] = d2[2 * r]; end[1] = d2[2 * r + 1]; }
+  if (x >= 10) { end -= 2; end[0] = d2[2 * x]; end[1] = d2[2 * x + 1]; }
+  else *--end = (char)('0' + x);
+  return end;
+}
+W_RT void Int_show(WBuf *b, int64_t x, bool top) {
+  (void)top;
+  char t[24], *e = t + sizeof t;
+  char *p = w_utoa(e, x < 0 ? 0 - (uint64_t)x : (uint64_t)x);
+  if (x < 0) *--p = '-';
+  buf_putn(b, p, (int64_t)(e - p));
+}
+W_RT void UInt_show(WBuf *b, uint64_t x, bool top) {
+  (void)top;
+  char t[24], *e = t + sizeof t;
+  char *p = w_utoa(e, x);
+  buf_putn(b, p, (int64_t)(e - p));
+}
 W_RT void Float_show(WBuf *b, double x, bool top) { (void)top; char t[LC_FLOAT_MAX]; fmt_float(t, sizeof t, x); buf_puts(b, t); }
 W_RT void Bool_show(WBuf *b, bool x, bool top) { (void)top; buf_puts(b, x ? "true" : "false"); }
 W_RT void Unit_show(WBuf *b, W_Unit x, bool top) { (void)x; (void)top; buf_puts(b, "()"); }
@@ -2176,6 +2214,22 @@ W_RT void w_live_remove(WGroup *g) {
   g->live = 0;
 }
 W_RT int w_out_through(WOut *o) { WGroup *g = o->g; return !g->ordered || (g->body_done && g->first == o); }
+/* Straight to stdout, under w_out_mu: a short line goes into stdio's buffer
+   a byte at a time under one lock of the stream, which costs less than
+   fwrite's locking and bookkeeping, done twice for the newline. */
+static void w_stdout_put(const char *p, size_t n, bool nl) {
+#ifndef LIMEN_WASM
+  if (n <= 256) {
+    flockfile(stdout);
+    for (size_t i = 0; i < n; i++) putc_unlocked(p[i], stdout);
+    if (nl) putc_unlocked('\n', stdout);
+    funlockfile(stdout);
+    return;
+  }
+#endif
+  fwrite(p, 1, n, stdout);
+  if (nl) fputc('\n', stdout);
+}
 W_RT void w_out_put(WOut *o, const char *p, size_t n) {
   while (o) {
     WGroup *g = o->g;
@@ -2241,8 +2295,11 @@ W_TLS_FN void w_out_release_all(void) {
 W_RT void Cap_print(WStr *s, bool nl) {
   WOut *o = w_cur_out();
   w_out_lock();
-  w_out_put(o, s->data, (size_t)s->len);
-  if (nl) w_out_put(o, "\n", 1);
+  while (o && w_out_through(o)) o = o->g->parent;
+  if (o) {
+    w_out_put(o, s->data, (size_t)s->len);
+    if (nl) w_out_put(o, "\n", 1);
+  } else w_stdout_put(s->data, (size_t)s->len, nl);
   w_out_unlock();
 }
 /* Stderr is written at once, past the order groups keep for stdout: it is
