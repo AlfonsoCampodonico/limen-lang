@@ -1,0 +1,41 @@
+// attributes: `@key("k")` on a struct field, `@deprecated("msg")` on a
+// function, a type, an alias, a field, a variant and a foreign item
+
+@deprecated("a")
+pub fn f() {}
+
+@deprecated("b") struct S {
+    @deprecated("c") x: Int,
+    @key("resourceVersion") resource_version: Str,
+    @key("generateName") @deprecated("set name") generate_name: Str,
+    @deprecated("old") @key("k") k: Int,
+    old: Int as "o",
+}
+
+@deprecated("d")
+enum E {
+    @deprecated("e") A,
+    B(Int),
+}
+
+@deprecated("f") interface I {
+    fn g(self)
+}
+
+@deprecated("g") type T = Int
+
+@deprecated("use y")
+// a comment between
+pub fn x2(self: S) -> Int {
+    self.x
+}
+
+foreign "m" {
+    @deprecated("use cos") fn sin(x: Float) -> Float
+    @deprecated("gone")
+    pub struct tm {
+        sec: Int,
+    }
+}
+
+fn main() {}

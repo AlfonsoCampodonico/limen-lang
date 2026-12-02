@@ -1,0 +1,3 @@
+struct S {
+    @key("a") x: Int as "b",
+}
