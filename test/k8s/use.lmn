@@ -69,3 +69,64 @@ test "a required field that is missing is an error" {
     let r: Result[k8s.Container, Str] = json.from_value(json.Obj([json.field("image", json.Str("x"))]))
     assert_eq(r, Err("`name` is missing"))
 }
+
+fn pod(image: Str) -> k8s.PodTemplateSpec {
+    k8s.pod_template_spec(spec: Some(k8s.pod_spec([k8s.container("run", image: Some(image))], restart_policy: Some("Never"))))
+}
+
+test "batch, networking and rbac kinds" {
+    let cron = k8s.cron_job(k8s.cron_job_spec(k8s.job_template_spec(spec: Some(k8s.job_spec(pod("busybox")))), "*/5 * * * *"), metadata: Some(meta("tick")))
+    assert_eq(cron.api_version, Some("batch/v1"))
+    assert_eq(cron.path(), "/apis/batch/v1/namespaces/default/cronjobs/tick")
+    assert_eq(k8s.job(metadata: Some(meta("once"))).path(), "/apis/batch/v1/namespaces/default/jobs/once")
+    let backend = k8s.ingress_backend(service: Some(k8s.ingress_service_backend("web", port: Some(k8s.service_backend_port(number: Some(80))))))
+    let root_path = k8s.http_ingress_path(backend, "Prefix", path: Some("/"))
+    let rule = k8s.ingress_rule(host: Some("example.test"), http: Some(k8s.http_ingress_rule_value([root_path])))
+    let ing = k8s.ingress(metadata: Some(meta("web")), spec: Some(k8s.ingress_spec(rules: Some([rule]))))
+    assert_eq(ing.path(), "/apis/networking.k8s.io/v1/namespaces/default/ingresses/web")
+    assert_eq(json.encode(root_path), "\{\"backend\":\{\"service\":\{\"name\":\"web\",\"port\":\{\"number\":80\}\}\},\"path\":\"/\",\"pathType\":\"Prefix\"\}")
+    let role = k8s.cluster_role(metadata: Some(meta("reader")), rules: Some([k8s.policy_rule(["get", "list"], api_groups: Some([""]), resources: Some(["pods"]))]))
+    assert_eq(role.api_version, Some("rbac.authorization.k8s.io/v1"))
+    assert_eq(role.path(), "/apis/rbac.authorization.k8s.io/v1/clusterroles/reader")
+    let b = k8s.role_binding(k8s.role_ref("ClusterRole", "reader", api_group: Some("rbac.authorization.k8s.io")), metadata: Some(meta("read")), subjects: Some([k8s.subject("ServiceAccount", "ci", namespace: Some("prod"))]))
+    assert_eq(json.encode(b.subjects), "[\{\"kind\":\"ServiceAccount\",\"name\":\"ci\",\"namespace\":\"prod\"\}]")
+}
+
+// a CustomResourceDefinition's schema nests schemas, and its JSON schema
+// keys are fields: $ref is `ref`, x-kubernetes-int-or-string
+// `x_kubernetes_int_or_string`
+fn crd_json() -> Str {
+    """
+    \{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":\{"name":"sites.example.test"\},
+    "spec":\{"group":"example.test","names":\{"kind":"Site","plural":"sites"\},"scope":"Namespaced",
+    "versions":[\{"name":"v1","served":true,"storage":true,"schema":\{"openAPIV3Schema":\{"type":"object",
+    "properties":\{"spec":\{"type":"object","required":["image"],"properties":\{"image":\{"type":"string"\},
+    "port":\{"x-kubernetes-int-or-string":true\},"replicas":\{"type":"integer","minimum":1,"default":1\},
+    "extra":\{"type":"object","x-kubernetes-preserve-unknown-fields":true\}\}\}\}\}\}\}]\}\}
+    """
+}
+
+test "a CustomResourceDefinition read and written" {
+    let v = json.parse(crd_json()) ?? json.Null
+    let r: Result[k8s.CustomResourceDefinition, Str] = json.from_value(v)
+    let crd = match r {
+        Ok(c) => c,
+        Err(e) => {
+            assert_eq(e, "")
+            return
+        },
+    }
+    assert_eq(crd.path(), "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/sites.example.test")
+    assert_eq(crd.spec.group_, "example.test")
+    let schema = crd.spec.versions[0].schema?.open_apiv3_schema
+    let spec = schema?.properties?.get("spec")
+    assert_eq(spec?.required, Some(["image"]))
+    let props = spec?.properties
+    assert_eq(props?.get("port")?.x_kubernetes_int_or_string, Some(true))
+    assert_eq(props?.get("replicas")?.default, Some(json.Int(1)))
+    assert_eq(props?.get("extra")?.x_kubernetes_preserve_unknown_fields, Some(true))
+    assert_eq(json.encode(props?.get("port")), "\{\"x-kubernetes-int-or-string\":true\}")
+    // written back, its fields in the type's order, it reads back the same
+    let again: Result[k8s.CustomResourceDefinition, Str] = json.from_value(json.to_value(crd))
+    assert_eq(again, Ok(crd))
+}
