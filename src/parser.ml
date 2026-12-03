@@ -992,10 +992,11 @@ let parse_param ?(defaults = false) ~mut_ok st =
    no attribute list in the tree. *)
 type attr = { a_name : string; a_span : span; a_args : (tok * span) list }
 
-let known_attrs = [ "deprecated"; "key"; "encode"; "decode" ]
+let known_attrs = [ "deprecated"; "key"; "field"; "encode"; "decode" ]
 
 let attr_usage = function
   | "key" -> "`@key` takes one string: `@key(\"name\")`"
+  | "field" -> "`@field` takes one integer: `@field(1)`"
   | ("encode" | "decode") as n -> Printf.sprintf "`@%s` takes no arguments" n
   | _ -> "`@deprecated` takes one string: `@deprecated(\"message\")`"
 
@@ -1031,6 +1032,12 @@ let attr_string st a =
   | [ (STR _, sp) ] -> attr_fatal "E0128" sp (what ^ " must be a plain string, without interpolation")
   | _ -> attr_fatal "E0128" a.a_span (attr_usage a.a_name)
 
+(* The one integer `@field` takes, and where it is written. *)
+let attr_int a =
+  match a.a_args with
+  | [ (INT n, sp) ] -> (n, sp)
+  | _ -> attr_fatal "E0128" a.a_span (attr_usage a.a_name)
+
 (* The attributes at the current token, if any: each a known name, given
    once, with the arguments it takes. *)
 let parse_attrs st =
@@ -1051,7 +1058,7 @@ let parse_attrs st =
         let near = List.filter (fun k -> edit_distance name k <= 2) known_attrs in
         let notes = match near with k :: _ -> [ Printf.sprintf "did you mean `%s`?" k ] | [] -> [] in
         attr_fatal "E0125" (merge at.span nt.span)
-          ~notes:(notes @ [ "the attributes are `@deprecated(\"message\")`, `@key(\"name\")`, `@encode` and `@decode`" ])
+          ~notes:(notes @ [ "the attributes are `@deprecated(\"message\")`, `@key(\"name\")`, `@field(n)`, `@encode` and `@decode`" ])
           (Printf.sprintf "unknown attribute `@%s`" name)
       end;
       let args, hi =
@@ -1071,7 +1078,9 @@ let parse_attrs st =
         else ([], nt.span.hi)
       in
       let a = { a_name = name; a_span = { at.span with hi }; a_args = args } in
-      if is_convert name then (if args <> [] then attr_fatal "E0128" a.a_span (attr_usage name)) else ignore (attr_string st a);
+      if is_convert name then (if args <> [] then attr_fatal "E0128" a.a_span (attr_usage name))
+      else if name = "field" then ignore (attr_int a)
+      else ignore (attr_string st a);
       if List.exists (fun b -> b.a_name = name) acc then
         attr_fatal "E0127" a.a_span ~notes:[ "an attribute is given at most once on one declaration" ]
           (Printf.sprintf "`@%s` is given twice" name);
@@ -1107,6 +1116,17 @@ let apply_attrs st place attrs =
   List.fold_left
     (fun (dep, key, conv) a ->
       if is_convert a.a_name then (dep, key, convert_attr place conv a)
+      else if a.a_name = "field" then begin
+        (* its number is [num_of]'s *)
+        (match place with
+         | PField | PVariant -> ()
+         | PEmbed ty ->
+           attr_fatal "E0126" a.a_span
+             ~notes:[ Printf.sprintf "give it a field name to number it, as in `@field(1) %s: %s`" (String.lowercase_ascii ty) ty ]
+             "`@field` goes on a struct field or an enum variant"
+         | _ -> attr_fatal "E0126" a.a_span "`@field` goes on a struct field or an enum variant");
+        (dep, key, conv)
+      end
       else begin
         let s, sp = attr_string st a in
         let dep, key =
@@ -1129,6 +1149,36 @@ let apply_attrs st place attrs =
     (None, None, None) attrs
 
 let dep_of (d, _, _) = d
+
+(* E0124 for two of [nums] ([what], "fields" or "variants") with the same
+   number, at the second. *)
+let distinct_nums what note nums =
+  let seen = Hashtbl.create 8 in
+  List.iter
+    (fun (x, (n, sp)) ->
+      match Hashtbl.find_opt seen n with
+      | Some y -> attr_fatal "E0124" sp ~notes:[ note ] (Printf.sprintf "%s `%s` and `%s` both have the number %d" what y x n)
+      | None -> Hashtbl.replace seen n x)
+    nums
+
+(* The number `@field(n)` gives a struct field or an enum variant (SPEC 19,
+   protobuf), and the attribute's span: a field's is 1 to 536870911 and
+   not 19000 to 19999, which protobuf keeps for itself; a variant's is 0 to
+   2147483647. *)
+let num_of place attrs =
+  match List.find_opt (fun a -> a.a_name = "field") attrs with
+  | None -> None
+  | Some a ->
+    let n, sp = attr_int a in
+    let ok =
+      if place = PVariant then n >= 0L && n <= 2147483647L
+      else n >= 1L && n <= 536870911L && not (n >= 19000L && n <= 19999L)
+    in
+    if not ok then
+      attr_fatal "E0128" sp
+        (if place = PVariant then "a variant's number is 0 to 2147483647"
+         else "a field number is 1 to 536870911, and not 19000 to 19999, which protobuf keeps for itself");
+    Some (Int64.to_int n, a.a_span)
 
 (* [item] with the meaning of the attributes written before it. *)
 let attach st attrs item =
@@ -1221,7 +1271,7 @@ let parse_item st =
     need_sym st "{";
     (* a field is `name: Type`, or a bare struct type that is embedded:
        `User`, `auth.User`, `Pair[Int]`, stored as a field named `User` *)
-    let embeds = ref [] and keys = ref [] and key_attrs = ref [] and field_dep = ref [] in
+    let embeds = ref [] and keys = ref [] and key_attrs = ref [] and field_dep = ref [] and nums = ref [] in
     (* `as "key"` on the field's line: the field's key outside Limen. On
        the next line `as` is a field of that name. *)
     let has_key st = (match cur st with IDENT "as" -> true | _ -> false) && (not (cur_nl st)) && next st <> SYM ":" in
@@ -1258,6 +1308,7 @@ let parse_item st =
          key_attrs := (f, asp) :: !key_attrs
        | None -> ());
       Option.iter (fun d -> field_dep := (f, d) :: !field_dep) dep;
+      Option.iter (fun n -> nums := (f, n) :: !nums) (num_of PField attrs);
       field
     in
     let fields =
@@ -1285,26 +1336,40 @@ let parse_item st =
             (f, te.tspan, te)
           | _ -> named attrs st)
     in
+    let nums = List.rev !nums in
+    distinct_nums "fields" "protobuf reads and writes each field by its number, so the numbers must differ" nums;
     IStruct
       { st_name = name; st_span = nsp; st_gen = gen; st_bounds = bounds; st_fields = fields; st_embeds = List.rev !embeds; st_keys = List.rev !keys;
-        st_key_attrs = List.rev !key_attrs; st_deprecated = None; st_field_deprecated = List.rev !field_dep; st_pub = false; st_foreign = None }
+        st_key_attrs = List.rev !key_attrs; st_nums = nums; st_deprecated = None; st_field_deprecated = List.rev !field_dep; st_pub = false; st_foreign = None }
   | KW "enum" ->
     skip st;
     let name, nsp = expect_ident st in
     let gen, bounds = split_generics (parse_bounded_generics st) in
     need_sym st "{";
-    let var_dep = ref [] in
+    let var_dep = ref [] and var_num = ref [] in
     let variants =
       comma_list st "}" (fun st ->
           let attrs = parse_attrs st in
           let v, vsp = expect_ident st in
           let payload = if accept_sym st "(" then comma_list st ")" parse_type else [] in
           Option.iter (fun d -> var_dep := (v, d) :: !var_dep) (dep_of (apply_attrs st PVariant attrs));
+          (match num_of PVariant attrs with
+           | Some (_, asp) when payload <> [] ->
+             attr_fatal "E0126" asp ~notes:[ "a protobuf enum is a number, so a variant with a payload has none" ]
+               "`@field` goes on a variant without a payload"
+           | Some n -> var_num := (v, n) :: !var_num
+           | None -> ());
           (v, vsp, payload))
     in
+    let nums = List.rev !var_num in
+    (* a variant without `@field` is numbered by its index *)
+    if nums <> [] then
+      distinct_nums "variants"
+        "protobuf reads each variant by its number, and a variant without `@field` has its index"
+        (List.mapi (fun i (v, vsp, _) -> match List.assoc_opt v nums with Some n -> (v, n) | None -> (v, (i, vsp))) variants);
     IEnum
       { en_name = name; en_span = nsp; en_gen = gen; en_variants = variants; en_bounds = bounds; en_pub = false; en_deprecated = None;
-        en_var_deprecated = List.rev !var_dep }
+        en_var_deprecated = List.rev !var_dep; en_nums = nums }
   | KW "interface" ->
     skip st;
     let name, nsp = expect_ident st in
@@ -1383,7 +1448,7 @@ let parse_foreign st =
       items :=
         IStruct
           { st_name = name; st_span = nsp; st_gen = []; st_bounds = []; st_fields = fields; st_embeds = []; st_keys = []; st_key_attrs = [];
-            st_deprecated = None; st_field_deprecated = []; st_pub = pub;
+            st_nums = []; st_deprecated = None; st_field_deprecated = []; st_pub = pub;
             st_foreign = Some (lib, List.map (fun (_, _, t) -> t) fields) }
         :: !items
     end

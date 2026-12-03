@@ -1,0 +1,16 @@
+// `@field(n)`: protobuf numbers on struct fields and enum variants, beside
+// the other attributes
+struct Ping {
+    @field(1) id: Int,
+    @key("n") @field(2) @deprecated("use id") note: Option[Str],
+    @field(536870911)
+    last: Int,
+    @field(0x10) hex: Int,
+}
+
+enum Color {
+    Red,
+    @field(5) Green,
+    @deprecated("gone") @field(7) Blue,
+    @field(0x7fffffff) Max,
+}

@@ -103,6 +103,7 @@ let gens gs bounds =
   String.concat "," (List.map (fun g -> g ^ (match List.assoc_opt g bounds with Some bs -> ":" ^ String.concat "+" (List.map ty bs) | None -> "")) gs)
 
 (* a field's or variant's `@deprecated` *)
+let num_of n nums = match List.assoc_opt n nums with Some (k, _) -> " field " ^ string_of_int k | None -> ""
 let dep_of n deps = match List.assoc_opt n deps with Some (m, _) -> " deprecated " ^ String.escaped m | None -> ""
 
 let item = function
@@ -132,10 +133,10 @@ let item = function
     ^ String.concat "," (List.map (fun p -> (if p.prm_mut then "mut " else "") ^ p.prm_name ^ ":" ^ ty p.prm_ty ^ match p.prm_default with Some e -> "=" ^ expr e | None -> "") d.fn_params)
     ^ ")" ^ (match d.fn_ret with Some t -> ty t | None -> "") ^ block d.fn_body
     ^ (match d.fn_convert with Some (k, _) -> " " ^ k | None -> "")
-  | IStruct s -> (match s.st_foreign with Some (l, _) -> "foreign " ^ String.escaped l ^ " " | None -> "") ^ "struct " ^ s.st_name ^ "[" ^ gens s.st_gen s.st_bounds ^ "]{" ^ String.concat "," (List.map (fun (f, _, t) -> if List.mem f s.st_embeds then "embed " ^ ty t else f ^ ":" ^ ty t ^ (match List.assoc_opt f s.st_keys with Some (k, _) -> " as " ^ String.escaped k | None -> "") ^ dep_of f s.st_field_deprecated) s.st_fields) ^ "}"
+  | IStruct s -> (match s.st_foreign with Some (l, _) -> "foreign " ^ String.escaped l ^ " " | None -> "") ^ "struct " ^ s.st_name ^ "[" ^ gens s.st_gen s.st_bounds ^ "]{" ^ String.concat "," (List.map (fun (f, _, t) -> if List.mem f s.st_embeds then "embed " ^ ty t else f ^ ":" ^ ty t ^ (match List.assoc_opt f s.st_keys with Some (k, _) -> " as " ^ String.escaped k | None -> "") ^ num_of f s.st_nums ^ dep_of f s.st_field_deprecated) s.st_fields) ^ "}"
   | IEnum e ->
     "enum " ^ e.en_name ^ "[" ^ gens e.en_gen e.en_bounds ^ "]{"
-    ^ String.concat "," (List.map (fun (v, _, ts) -> v ^ "(" ^ String.concat "," (List.map ty ts) ^ ")" ^ dep_of v e.en_var_deprecated) e.en_variants)
+    ^ String.concat "," (List.map (fun (v, _, ts) -> v ^ "(" ^ String.concat "," (List.map ty ts) ^ ")" ^ num_of v e.en_nums ^ dep_of v e.en_var_deprecated) e.en_variants)
     ^ "}"
   | IType a -> "type " ^ a.ty_name ^ "[" ^ String.concat "," a.ty_gen ^ "]=" ^ ty a.ty_body
 

@@ -1,0 +1,5 @@
+struct A {
+    @field(1) a: Int,
+    @field(2) b: Int,
+    @field(1) c: Int,
+}
