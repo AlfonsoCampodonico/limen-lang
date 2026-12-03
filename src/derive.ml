@@ -618,10 +618,26 @@ let proto_scalar t =
   | TBytes -> Some ("bytes", 2)
   | _ -> None
 
-let proto_struct st t =
-  match repr t with TNamed (n, args) when Hashtbl.mem st.structs n && not (is_tuple_name n) -> Some (n, args) | _ -> None
+(* A type with `@encode`/`@decode`: converted through its representation,
+   never by its own shape. *)
+let proto_conv st t = match repr t with TNamed (n, []) when Hashtbl.mem st.convs n -> Some (Hashtbl.find st.convs n) | _ -> None
 
-let proto_enum st t = match repr t with TNamed (n, args) when n <> "Option" && Hashtbl.mem st.enums n -> Some (n, args) | _ -> None
+let proto_struct st t =
+  match repr t with
+  | TNamed (n, args) when Hashtbl.mem st.structs n && (not (is_tuple_name n)) && not (Hashtbl.mem st.convs n) -> Some (n, args)
+  | _ -> None
+
+let proto_enum st t =
+  match repr t with TNamed (n, args) when n <> "Option" && Hashtbl.mem st.enums n && not (Hashtbl.mem st.convs n) -> Some (n, args) | _ -> None
+
+(* What a type is written as: its representation's, all the way down. *)
+let rec proto_rep st t = match proto_conv st t with Some c -> proto_rep st c.c_rep | None -> t
+
+(* The wire type of an element: a scalar's, 0 for an enum, 2 for a
+   message; a type with a representation has its representation's. *)
+let proto_wire st t =
+  let t = proto_rep st t in
+  match proto_scalar t with Some (_, w) -> w | None -> if proto_enum st t <> None then 0 else 2
 
 (* A struct's fields with their numbers and types, once [proto_check] has
    passed it. *)
@@ -667,6 +683,13 @@ let proto_check st top =
       match proto_scalar k with Some (("int" | "uint32" | "uint64" | "str"), _) -> elem v | _ -> no ft)
     | _ -> elem ft
   and elem a =
+    match proto_conv st a with
+    | Some c ->
+      let r = c.c_rep in
+      if proto_scalar r = None && proto_struct st r = None && proto_enum st r = None && proto_conv st r = None then
+        raise (Proto_no (sprintf "it holds `%s`, represented as `%s`, which has no protobuf form" (show a) (show r)));
+      elem r
+    | None ->
     if proto_scalar a = None then
       match (proto_struct st a, proto_enum st a) with
       | Some (n, args), _ -> message a n args
@@ -676,9 +699,13 @@ let proto_check st top =
           (Hashtbl.find st.enums n).en_variants
       | None, None -> no a
   in
-  match proto_struct st top with
-  | Some (n, args) -> message top n args
-  | None -> raise (Proto_no "only a struct whose fields have `@field` numbers is a message")
+  match (proto_conv st top, proto_struct st top) with
+  | Some c, _ ->
+    if proto_struct st (proto_rep st top) = None then
+      raise (Proto_no (sprintf "it is represented as `%s`, and only a struct whose fields have `@field` numbers is a message" (show c.c_rep)));
+    elem top
+  | None, Some (n, args) -> message top n args
+  | None, None -> raise (Proto_no "only a struct whose fields have `@field` numbers is a message")
 
 (* The encoder, decoder and wire type of an element type: a helper of
    protobuf.lmn for a scalar, and `to$N` and `from$N` written for a message
@@ -688,7 +715,7 @@ let rec proto_coders st t : string * string * int =
   match proto_scalar t with
   | Some (s, w) -> (jf st ("of_" ^ s), jf st ("from_" ^ s), w)
   | None -> (
-    let wire = if proto_enum st t <> None then 0 else 2 in
+    let wire = proto_wire st t in
     let key = show t in
     match Hashtbl.find_opt st.names key with
     | Some k -> (jf st (sprintf "to$%d" k), jf st (sprintf "from$%d" k), wire)
@@ -717,8 +744,15 @@ and proto_bodies st t : block * block =
   let x = var st "x" and r = var st "r" and at = var st "at" in
   let int n = ex st (EInt (Int64.of_int n)) in
   let only e = block st [] e in
-  match (proto_struct st t, proto_enum st t) with
-  | Some (n, args), _ ->
+  match (proto_conv st t, proto_struct st t, proto_enum st t) with
+  | Some c, _, _ ->
+    (* through the representation; a direction without its function is
+       never used (E0212), and is written as a stand-in *)
+    let e, d, _ = proto_coders st c.c_rep in
+    let enc = match c.c_enc with Some f -> call st e [ call st f [ x ] ] | None -> call st (jf st "of_str") [ str st "" ] in
+    let dec = match c.c_dec with Some f -> call st (jf st "through") [ call st d [ r; at ]; at; var st f ] | None -> call st "Err" [ str st "" ] in
+    (only enc, only dec)
+  | None, Some (n, args), _ ->
     let fs = proto_fields st n args in
     (* the parts' coders first, in order *)
     List.iter
@@ -736,7 +770,7 @@ and proto_bodies st t : block * block =
       | TNamed ("Option", [ a ]) -> call st (jf st "put_option") [ int num; int (wire_of a); value; var st (enc_of a) ]
       | TList a -> call st (jf st (if wire_of a = 2 then "put_repeated" else "put_packed")) [ int num; value; var st (enc_of a) ]
       | TMap (k, v) -> call st (jf st "put_map") [ int num; value; int (wire_of k); var st (enc_of k); int (wire_of v); var st (enc_of v) ]
-      | _ when proto_struct st ft <> None -> call st (jf st "always") [ int num; int 2; call st (enc_of ft) [ value ] ]
+      | _ when proto_struct st (proto_rep st ft) <> None -> call st (jf st "always") [ int num; int 2; call st (enc_of ft) [ value ] ]
       | _ -> call st (jf st "put") [ int num; int (wire_of ft); call st (enc_of ft) [ value ] ]
     in
     let get (f, num, ft) =
@@ -756,7 +790,7 @@ and proto_bodies st t : block * block =
     let enc = call st (jf st "message") [ ex st (EList (List.map put by_num)) ] in
     let s = { sdesc = SLet (false, "fs", st.sp, None, try_ st (call st (jf st "fields") [ r; at ])); sspan = st.sp } in
     (only enc, block st [ s ] (call st "Ok" [ ex st (EStruct (n, st.sp, List.map get fs)) ]))
-  | None, Some (n, _) ->
+  | None, None, Some (n, _) ->
     let vs = proto_variants st n in
     let enc =
       call st (jf st "of_int")
@@ -766,7 +800,7 @@ and proto_bodies st t : block * block =
     let arms = List.map (fun (v, k) -> { apat = pat st (PInt (Int64.of_int k)); aguard = None; abody = call st "Ok" [ ex st (EField (var st n, v, st.sp)) ] }) vs in
     let other = { apat = pat st PWild; aguard = None; abody = call st "Err" [ call st (jf st "no_variant") [ at; var st "n"; str st (show t) ] ] } in
     (only enc, block st [ s ] (ex st (EMatch (var st "n", arms @ [ other ]))))
-  | None, None -> raise (Unsupported (show t))
+  | None, None, None -> raise (Unsupported (show t))
 
 (* ---------- @encode and @decode ---------- *)
 
@@ -1098,6 +1132,9 @@ let expand ?json ?yaml ?(rows = []) ?proto ?(convs = Hashtbl.create 1) (items : 
         match Hashtbl.find_opt wrappers key with
         | Some w -> e.edesc <- EVar w; e.einst <- []
         | None -> (
+          match lacking st t encode with
+          | Some c -> st.diags <- missing e what t c encode :: st.diags
+          | None ->
           try
             proto_check st t;
             let to_, from, _ = proto_coders st t in

@@ -16406,6 +16406,16 @@ fn main(root: Root) {
       ("0801120208021a00\ntrue\ntrue\nErr(\"`" ^ String.concat "." (List.init 100 (fun _ -> "kids[0]")) ^ "`: messages nested more than 100 deep\")\n");
     pb "proto-generic" "struct Page[T] {\n    @field(1) items: List[T],\n    @field(2) next: Option[Str],\n}\n\nstruct Port {\n    @field(1) n: Int,\n}\n"
       (enc "Page[Port]" "Page { items: [Port { n: 1 }], next: Some(\"x\") }" ^ enc "Page[Int]" "Page { items: [1, 2], next: None }") "0a020801120178\ntrue\n0a020102\ntrue\n";
+    (* `@encode` and `@decode`: through the representation, whose wire
+       type the field takes *)
+    let id = "struct Id {\n    n: Int,\n}\n\n@encode\nfn id_text(x: Id) -> Str {\n    \"id-{x.n}\"\n}\n\n@decode\nfn id_from(s: Str) -> Result[Id, Str] {\n    if !s.starts_with(\"id-\") {\n        return Err(\"expected `id-N`\")\n    }\n    match s.slice(3, s.len()).parse_int() {\n        Some(n) => Ok(Id { n }),\n        None => Err(\"expected `id-N`\"),\n    }\n}\n" in
+    let count = "\nstruct Count {\n    c: Int,\n}\n\n@encode\nfn count_n(x: Count) -> Int {\n    x.c\n}\n\n@decode\nfn count_from(n: Int) -> Result[Count, Str] {\n    if n < 0 { Err(\"negative\") } else { Ok(Count { c: n }) }\n}\n" in
+    pb "proto-convert" (id ^ count ^ "\nstruct Msg {\n    @field(1) id: Id,\n    @field(2) cs: List[Count],\n    @field(3) o: Option[Id],\n}\n")
+      (enc "Msg" "Msg { id: Id { n: 7 }, cs: [Count { c: 1 }, Count { c: 300 }], o: Some(Id { n: 0 }) }" ^ dec "Msg" "0a0178" ^ dec "Msg" "0a0469642d3112020102" ^ dec "Msg" "0a0469642d31120aff" ^ dec "Msg" "0a0469642d31120affffffffffffffffff01" ^ dec "Msg" "")
+      "0a0469642d37120301ac021a0469642d30\ntrue\nErr(\"`id`: expected `id-N`\")\nOk(Msg { id: Id { n: 1 }, cs: [Count { c: 1 }, Count { c: 2 }], o: None })\nErr(\"truncated: field 2 runs past the end\")\nErr(\"`cs[0]`: negative\")\nErr(\"`id`: expected `id-N`\")\n";
+    (* a representation that is a message: a message itself, and always written *)
+    pb "proto-convert-message" "struct Inner {\n    @field(1) a: Int,\n}\n\nstruct Outer {\n    a: Int,\n}\n\n@encode\nfn outer_inner(x: Outer) -> Inner {\n    Inner { a: x.a }\n}\n\n@decode\nfn outer_from(i: Inner) -> Result[Outer, Str] {\n    Ok(Outer { a: i.a })\n}\n\nstruct H {\n    @field(1) o: Outer,\n}\n"
+      (enc "Outer" "Outer { a: 150 }" ^ enc "H" "H { o: Outer { a: 0 } }") "089601\ntrue\n0a00\ntrue\n";
     (* E0212 *)
     let e212 name decls body msg = says name ("use protobuf\n\n" ^ decls ^ "\nfn main() {\n" ^ body ^ "}\n") "E0212" msg in
     e212 "proto-no-number" "struct A {\n    @field(1) a: Int,\n    b: Int,\n}\n" "    let _ = protobuf.encode(A { a: 1, b: 2 })\n" "`protobuf.encode` cannot convert `A`: field `b` of `A` has no `@field` number";
@@ -16416,6 +16426,9 @@ fn main(root: Root) {
     e212 "proto-bool-keys" "struct A {\n    @field(1) m: Map[Bool, Int],\n}\n" "    let _ = protobuf.encode(A { m: map() })\n" "it holds `Map[Bool, Int]`, which has no protobuf form";
     e212 "proto-fs" "struct A {\n    @field(1) fs: Fs,\n}\n" "    let r: Result[A, Str] = protobuf.decode(bytes([]))\n" "`protobuf.decode` cannot convert `A`: field `fs` of `A` holds `Fs`, which has no protobuf form";
     e212 "proto-tuple" "struct A {\n    @field(1) t: (Int, Int),\n}\n" "    let _ = protobuf.encode(A { t: (1, 2) })\n" "it holds `(Int, Int)`, which has no protobuf form";
+    e212 "proto-convert-rep" "struct B {\n    n: Int,\n}\n\n@encode\nfn b_list(x: B) -> List[Int] {\n    [x.n]\n}\n\nstruct A {\n    @field(1) b: B,\n}\n" "    let _ = protobuf.encode(A { b: B { n: 1 } })\n" "`protobuf.encode` cannot convert `A`: it holds `B`, represented as `List[Int]`, which has no protobuf form";
+    e212 "proto-convert-top" "struct B {\n    n: Int,\n}\n\n@encode\nfn b_text(x: B) -> Str {\n    \"\"\n}\n" "    let _ = protobuf.encode(B { n: 1 })\n" "`protobuf.encode` cannot convert `B`: it is represented as `Str`, and only a struct whose fields have `@field` numbers is a message";
+    e212 "proto-convert-no-decode" "struct B {\n    n: Int,\n}\n\n@encode\nfn b_text(x: B) -> Str {\n    \"\"\n}\n\nstruct A {\n    @field(1) b: B,\n}\n" "    let r: Result[A, Str] = protobuf.decode(bytes([]))\n" "`protobuf.decode` cannot convert `A`: it holds `B`, which has no `@decode` function";
     e212 "proto-unknown-type" "" "    let _ = protobuf.decode(bytes([]))\n" "say the type: `let p: Ping = protobuf.decode(b)?`";
     e212 "proto-type-param" "fn f[T](x: T) -> Bytes {\n    protobuf.encode(x)\n}\n" "    let _ = f(1)\n" "`protobuf.encode` needs to know the type it converts here, and it is the type parameter `T`";
     (* the attribute *)

@@ -995,17 +995,44 @@ fn proto_scalar(t: types.Ty) -> Option[(Str, Int)] {
     }
 }
 
+// A type with `@encode`/`@decode`: converted through its representation,
+// never by its own shape.
+fn proto_conv(g: Gen, t: types.Ty) -> Option[Conv] {
+    match t {
+        TNamed(n, []) if g.convs.contains(n) => Some(g.convs[n]),
+        _ => None,
+    }
+}
+
 fn proto_struct(g: Gen, t: types.Ty) -> Option[(Str, List[types.Ty])] {
     match t {
-        TNamed(n, args) if g.structs.contains(n) && !ast.is_tuple_name(n) => Some((n, args)),
+        TNamed(n, args) if g.structs.contains(n) && !ast.is_tuple_name(n) && !g.convs.contains(n) => Some((n, args)),
         _ => None,
     }
 }
 
 fn proto_enum(g: Gen, t: types.Ty) -> Option[(Str, List[types.Ty])] {
     match t {
-        TNamed(n, args) if n != "Option" && g.enums.contains(n) => Some((n, args)),
+        TNamed(n, args) if n != "Option" && g.enums.contains(n) && !g.convs.contains(n) => Some((n, args)),
         _ => None,
+    }
+}
+
+// What a type is written as: its representation's, all the way down.
+fn proto_rep(g: Gen, t: types.Ty) -> types.Ty {
+    match proto_conv(g, t) {
+        Some(c) => proto_rep(g, c.rep),
+        None => t,
+    }
+}
+
+// The wire type of an element: a scalar's, 0 for an enum, 2 for a
+// message; a type with a representation has its representation's.
+fn proto_wire(g: Gen, t: types.Ty) -> Int {
+    let r = proto_rep(g, t)
+    match proto_scalar(r) {
+        Some((_, w)) => w,
+        None => if proto_enum(g, r).is_some() { 0 } else { 2 },
     }
 }
 
@@ -1028,6 +1055,16 @@ fn proto_variants(g: Gen, n: Str) -> List[(Str, Int)] {
 // a message or an enum without payloads (an element), or an Option or List
 // of one, or a Map from `Str` or an integer to one.
 fn proto_check(g: Gen, top: types.Ty) -> Result[(), Str] {
+    match proto_conv(g, top) {
+        Some(c) => {
+            if proto_struct(g, proto_rep(g, top)).is_none() {
+                return Err("it is represented as {quoted(g, c.rep)}, and only a struct whose fields have `@field` numbers is a message")
+            }
+            let mut seen: Map[Str, Bool] = map()
+            return proto_elem(g, top, top, mut seen)
+        },
+        None => {},
+    }
     match proto_struct(g, top) {
         Some((n, args)) => {
             let mut seen: Map[Str, Bool] = map()
@@ -1075,6 +1112,16 @@ fn proto_field(g: Gen, top: types.Ty, ft: types.Ty, mut seen: Map[Str, Bool]) ->
 }
 
 fn proto_elem(g: Gen, top: types.Ty, a: types.Ty, mut seen: Map[Str, Bool]) -> Result[(), Str] {
+    match proto_conv(g, a) {
+        Some(c) => {
+            let r = c.rep
+            if proto_scalar(r).is_none() && proto_struct(g, r).is_none() && proto_enum(g, r).is_none() && proto_conv(g, r).is_none() {
+                return Err("it holds {quoted(g, a)}, represented as {quoted(g, r)}, which has no protobuf form")
+            }
+            return proto_elem(g, top, r, mut seen)
+        },
+        None => {},
+    }
     if proto_scalar(a).is_some() {
         return Ok(())
     }
@@ -1101,7 +1148,7 @@ fn proto_coders(g: Gen, t: types.Ty) -> ((Str, Str, Int), Gen) {
         Some((s, w)) => { return ((jf(g, "of_" + s), jf(g, "from_" + s), w), g) },
         None => {},
     }
-    let wire = if proto_enum(g, t).is_some() { 0 } else { 2 }
+    let wire = proto_wire(g, t)
     let key = show(g, t)
     match g.names.get(key) {
         Some(k) => { return ((jf(g, "to${k}"), jf(g, "from${k}"), wire), g) },
@@ -1131,6 +1178,24 @@ fn proto_bodies(g0: Gen, t: types.Ty) -> ((ast.Block, ast.Block), Gen) {
     let x = var(g, "x")
     let r = var(g, "r")
     let at = var(g, "at")
+    match proto_conv(g, t) {
+        // through the representation; a direction without its function is
+        // never used (E0212), and is written as a stand-in
+        Some(c) => {
+            let ((e, d, _), g2) = proto_coders(g, c.rep)
+            g = g2
+            let enc = match c.enc {
+                Some(f) => call(g, e, [call(g, f, [x])]),
+                None => call(g, jf(g, "of_str"), [text(g, "")]),
+            }
+            let dec = match c.dec {
+                Some(f) => call(g, jf(g, "through"), [call(g, d, [r, at]), at, var(g, f)]),
+                None => call(g, "Err", [text(g, "")]),
+            }
+            return ((only(g, enc), only(g, dec)), g)
+        },
+        None => {},
+    }
     match (proto_struct(g, t), proto_enum(g, t)) {
         (Some((n, args)), _) => {
             let fs = proto_fields(g, n, args)
@@ -1163,7 +1228,7 @@ fn proto_bodies(g0: Gen, t: types.Ty) -> ((ast.Block, ast.Block), Gen) {
                     TNamed("Option", [a]) => call(g, jf(g, "put_option"), [num(g, k), num(g, c(a).2), value, var(g, c(a).0)]),
                     TList(a) => call(g, jf(g, if c(a).2 == 2 { "put_repeated" } else { "put_packed" }), [num(g, k), value, var(g, c(a).0)]),
                     TMap(kt, vt) => call(g, jf(g, "put_map"), [num(g, k), value, num(g, c(kt).2), var(g, c(kt).0), num(g, c(vt).2), var(g, c(vt).0)]),
-                    _ if proto_struct(g, ft).is_some() => call(g, jf(g, "always"), [num(g, k), num(g, 2), call(g, c(ft).0, [value])]),
+                    _ if proto_struct(g, proto_rep(g, ft)).is_some() => call(g, jf(g, "always"), [num(g, k), num(g, 2), call(g, c(ft).0, [value])]),
                     _ => call(g, jf(g, "put"), [num(g, k), num(g, c(ft).2), call(g, c(ft).0, [value])]),
                 })
             }
@@ -1763,6 +1828,10 @@ fn convert_proto(g0: Gen, n: Str, e: ast.Expr, c: typecheck.Checked, wrappers0: 
     let key = what + " " + show(g, t)
     match wrappers.get(key) {
         Some(w) => { return Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None } },
+        None => {},
+    }
+    match lacking(g, t, encode) {
+        Some(cv) => { return Converted { g, wrappers, rewrite: None, diag: Some(missing(g, e, what, t, cv, encode)) } },
         None => {},
     }
     match proto_check(g, t) {

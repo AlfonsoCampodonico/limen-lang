@@ -1,0 +1,36 @@
+// E0212: protobuf through `@encode` and `@decode`, with a representation
+// protobuf has no form for, a type that is not a message at the top, and a
+// direction without its function
+use protobuf
+
+struct B {
+    n: Int,
+}
+
+@encode
+fn b_list(x: B) -> List[Int] {
+    [x.n]
+}
+
+struct HoldsB {
+    @field(1) b: B,
+}
+
+struct Id {
+    n: Int,
+}
+
+@encode
+fn id_text(x: Id) -> Str {
+    "{x.n}"
+}
+
+struct HoldsId {
+    @field(1) id: Id,
+}
+
+fn main() {
+    let _ = protobuf.encode(HoldsB { b: B { n: 1 } })
+    let _ = protobuf.encode(Id { n: 1 })
+    let r: Result[HoldsId, Str] = protobuf.decode(bytes([]))
+}
