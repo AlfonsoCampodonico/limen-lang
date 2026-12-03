@@ -18021,11 +18021,11 @@ fn main(root: Root) {
     attr "field-payload" "enum E {\n    @field(1) A(Int),\n}\n" "E0126" "`@field` goes on a variant without a payload";
     attr "field-on-fn" "@field(1)\nfn f() {}\n" "E0126" "`@field` goes on a struct field or an enum variant";
     attr "field-on-struct" "@field(1)\nstruct A {\n    a: Int,\n}\n" "E0126" "`@field` goes on a struct field or an enum variant";
-    attr "field-embedded" "struct U {\n    a: Int,\n}\n\nstruct A {\n    @field(1) U,\n}\n" "E0126" "give it a field name to number it, as in `@field(1) u: U`";
+    attr "field-embedded" "struct U {\n    a: Int,\n}\n\nstruct A {\n    @field(1) U,\n}\n" "E0126" "give it a field name to number it, as in `u: U @field(1)`";
     attr "field-misspelt" "struct A {\n    @feild(1) a: Int,\n}\n" "E0125" "did you mean `field`?";
     errs "field-unused" "struct A {\n    @field(1) a: Int,\n    @key(\"b\") @field(2) @deprecated(\"use a\") b: Int,\n}\n\nenum E {\n    A,\n    @field(7) B,\n}\n\nfn main() {}\n" [];
     (let src = "enum E {\n    @deprecated(\"x\")   @field(3) A,\n}\n\nstruct S {\n    @deprecated(\"y\") @field(1)   @key(\"k\") a: Int,\n}\n" in
-     let want = "enum E {\n    @field(3) @deprecated(\"x\") A,\n}\n\nstruct S {\n    @key(\"k\") @field(1) @deprecated(\"y\") a: Int,\n}\n" in
+     let want = "enum E {\n    A @field(3) @deprecated(\"x\"),\n}\n\nstruct S {\n    a: Int @key(\"k\") @field(1) @deprecated(\"y\"),\n}\n" in
      let got = try Fmt.format ~file:"field-fmt.lmn" src with Diag.Fatal d -> "error: " ^ d.message in
      ok "field-fmt" (got = want) (sprintf "got:\n%s\nwant:\n%s" got want);
      check_fmt "field-fmt" src ()));
