@@ -7000,6 +7000,185 @@ fn main(root: Root) -> Result[(), IoError] {
   out "tls-alpn" ~grants:tls_grants alpn_src alpn_want;
   check_tsan "tls-alpn" ~grants:tls_grants alpn_src alpn_want;
 
+  (* ---------- hpack: RFC 7541 Appendix C, byte for byte ---------- *)
+  let hpack_rfc_src = {v|use hex
+use hpack
+
+// Encode `fields` with `enc` and compare with `want` (hex); decode `want`
+// with `dec` and compare with `fields`; the tables after both.
+fn check(name: Str, enc: hpack.Table, dec: hpack.Table, fields: List[(Str, Str)], want: Str, huffman: Bool, index: Bool, encodes: Bool = true) -> (hpack.Table, hpack.Table, Str) {
+    let (block, e) = hpack.encode(enc, fields, huffman: huffman, index: index)
+    let got = hex.encode(block)
+    let enc_note = if !encodes { "-" } else if got == want { "ok" } else { got }
+    match hpack.decode(dec, hex.decode(want) ?? bytes([])) {
+        Ok((fs, d)) => {
+            let dec_note = if fs == fields { "ok" } else { "{fs}" }
+            let same = !encodes || (e.size == d.size && e.entries == d.entries)
+            (e, d, "{name} encode {enc_note} decode {dec_note} table {d.size} {if same { "same" } else { "differs" }}")
+        },
+        Err(m) => (e, dec, "{name} encode {enc_note} decode {m}"),
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut line = ""
+    let mut enc = hpack.table()
+    let mut dec = hpack.table()
+    // C.1: integers, as the sizes of table size updates (5-bit prefix)
+    let (b1, _) = hpack.encode(hpack.resize(hpack.table(), 10), [])
+    let (b2, _) = hpack.encode(hpack.resize(hpack.table(4096), 1337), [])
+    out.print("C.1.1 {hex.encode(b1)} C.1.2 {hex.encode(b2)}")
+    match hpack.decode(hpack.table(4096), b2) {
+        Ok((fs, t)) => out.print("C.1.2 decodes to {fs.len()} fields, max {t.max}"),
+        Err(m) => out.print(m),
+    }
+    enc = hpack.table(4096)
+    dec = hpack.table(4096)
+    (enc, dec, line) = check("C.2.1", enc, dec, [("custom-key", "custom-header")], "400a637573746f6d2d6b65790d637573746f6d2d686561646572", false, true)
+    out.print(line)
+    enc = hpack.table(4096)
+    dec = hpack.table(4096)
+    (enc, dec, line) = check("C.2.2", enc, dec, [(":path", "/sample/path")], "040c2f73616d706c652f70617468", false, false)
+    out.print(line)
+    enc = hpack.table(4096)
+    dec = hpack.table(4096)
+    (enc, dec, line) = check("C.2.3", enc, dec, [("password", "secret")], "100870617373776f726406736563726574", false, true, encodes: false)
+    out.print(line)
+    enc = hpack.table(4096)
+    dec = hpack.table(4096)
+    (enc, dec, line) = check("C.2.4", enc, dec, [(":method", "GET")], "82", false, true)
+    out.print(line)
+    enc = hpack.table(4096)
+    dec = hpack.table(4096)
+    (enc, dec, line) = check("C.3.1", enc, dec, [(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "www.example.com")], "828684410f7777772e6578616d706c652e636f6d", false, true)
+    out.print(line)
+    (enc, dec, line) = check("C.3.2", enc, dec, [(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "www.example.com"), ("cache-control", "no-cache")], "828684be58086e6f2d6361636865", false, true)
+    out.print(line)
+    (enc, dec, line) = check("C.3.3", enc, dec, [(":method", "GET"), (":scheme", "https"), (":path", "/index.html"), (":authority", "www.example.com"), ("custom-key", "custom-value")], "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565", false, true)
+    out.print(line)
+    enc = hpack.table(4096)
+    dec = hpack.table(4096)
+    (enc, dec, line) = check("C.4.1", enc, dec, [(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "www.example.com")], "828684418cf1e3c2e5f23a6ba0ab90f4ff", true, true)
+    out.print(line)
+    (enc, dec, line) = check("C.4.2", enc, dec, [(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "www.example.com"), ("cache-control", "no-cache")], "828684be5886a8eb10649cbf", true, true)
+    out.print(line)
+    (enc, dec, line) = check("C.4.3", enc, dec, [(":method", "GET"), (":scheme", "https"), (":path", "/index.html"), (":authority", "www.example.com"), ("custom-key", "custom-value")], "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf", true, true)
+    out.print(line)
+    enc = hpack.table(256)
+    dec = hpack.table(256)
+    (enc, dec, line) = check("C.5.1", enc, dec, [(":status", "302"), ("cache-control", "private"), ("date", "Mon, 21 Oct 2013 20:13:21 GMT"), ("location", "https://www.example.com")], "4803333032580770726976617465611d4d6f6e2c203231204f637420323031332032303a31333a323120474d546e1768747470733a2f2f7777772e6578616d706c652e636f6d", false, true)
+    out.print(line)
+    (enc, dec, line) = check("C.5.2", enc, dec, [(":status", "307"), ("cache-control", "private"), ("date", "Mon, 21 Oct 2013 20:13:21 GMT"), ("location", "https://www.example.com")], "4803333037c1c0bf", false, true)
+    out.print(line)
+    (enc, dec, line) = check("C.5.3", enc, dec, [(":status", "200"), ("cache-control", "private"), ("date", "Mon, 21 Oct 2013 20:13:22 GMT"), ("location", "https://www.example.com"), ("content-encoding", "gzip"), ("set-cookie", "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1")], "88c1611d4d6f6e2c203231204f637420323031332032303a31333a323220474d54c05a04677a69707738666f6f3d4153444a4b48514b425a584f5157454f50495541585157454f49553b206d61782d6167653d333630303b2076657273696f6e3d31", false, true)
+    out.print(line)
+    enc = hpack.table(256)
+    dec = hpack.table(256)
+    (enc, dec, line) = check("C.6.1", enc, dec, [(":status", "302"), ("cache-control", "private"), ("date", "Mon, 21 Oct 2013 20:13:21 GMT"), ("location", "https://www.example.com")], "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3", true, true)
+    out.print(line)
+    (enc, dec, line) = check("C.6.2", enc, dec, [(":status", "307"), ("cache-control", "private"), ("date", "Mon, 21 Oct 2013 20:13:21 GMT"), ("location", "https://www.example.com")], "4883640effc1c0bf", true, true)
+    out.print(line)
+    (enc, dec, line) = check("C.6.3", enc, dec, [(":status", "200"), ("cache-control", "private"), ("date", "Mon, 21 Oct 2013 20:13:22 GMT"), ("location", "https://www.example.com"), ("content-encoding", "gzip"), ("set-cookie", "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1")], "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007", true, true)
+    out.print(line)
+}
+|v} in
+  let hpack_rfc_want = {v|C.1.1 2a C.1.2 3f9a0a
+C.1.2 decodes to 0 fields, max 1337
+C.2.1 encode ok decode ok table 55 same
+C.2.2 encode ok decode ok table 0 same
+C.2.3 encode - decode ok table 0 same
+C.2.4 encode ok decode ok table 0 same
+C.3.1 encode ok decode ok table 57 same
+C.3.2 encode ok decode ok table 110 same
+C.3.3 encode ok decode ok table 164 same
+C.4.1 encode ok decode ok table 57 same
+C.4.2 encode ok decode ok table 110 same
+C.4.3 encode ok decode ok table 164 same
+C.5.1 encode ok decode ok table 222 same
+C.5.2 encode ok decode ok table 222 same
+C.5.3 encode ok decode ok table 215 same
+C.6.1 encode ok decode ok table 222 same
+C.6.2 encode ok decode ok table 222 same
+C.6.3 encode ok decode ok table 215 same
+|v} in
+  out "hpack-rfc7541" hpack_rfc_src hpack_rfc_want;
+  let hpack_err_src = {v|use hex
+use hpack
+
+fn try(name: Str, t: hpack.Table, h: Str, max_list: Int = 262144) -> Str {
+    match hpack.decode(t, hex.decode(h) ?? bytes([]), max_list: max_list) {
+        Ok((fs, d)) => "{name}: {fs} size {d.size} max {d.max}",
+        Err(m) => "{name}: {m}",
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let t = hpack.table()
+    out.print(try("index 0", t, "80"))
+    out.print(try("past the table", t, "be"))
+    out.print(try("integer cut", t, "ff"))
+    out.print(try("integer too large", t, "ffffffffffffffffff"))
+    out.print(try("string cut", t, "000361"))
+    out.print(try("string missing", t, "00"))
+    out.print(try("padding not ones", t, "008100"))
+    out.print(try("padding too long", t, "0082ffff"))
+    out.print(try("end-of-string", t, "0084ffffffff"))
+    out.print(try("update above limit", t, "3fe926"))
+    out.print(try("update after a field", t, "8220"))
+    out.print(try("list too large", t, "400a637573746f6d2d6b65790d637573746f6d2d686561646572", max_list: 50))
+    out.print(try("update to 0 empties", t, "400a637573746f6d2d6b65790d637573746f6d2d686561646572"))
+    match hpack.decode(t, hex.decode("400a637573746f6d2d6b65790d637573746f6d2d686561646572") ?? bytes([])) {
+        Ok((_, d)) => out.print(try("then 0", d, "20")),
+        Err(m) => out.print(m),
+    }
+    // an encoder that shrinks its table and grows it again says both
+    let (_, e1) = hpack.encode(hpack.table(), [("custom-key", "custom-header")])
+    let e2 = hpack.resize(hpack.resize(e1, 0), 100)
+    let (b, e3) = hpack.encode(e2, [("a", "b")], huffman: false)
+    out.print("resize: {hex.encode(b)} size {e3.size} max {e3.max}")
+    match hpack.decode(hpack.table(), b) {
+        Ok((fs, d)) => out.print("decoded {fs} size {d.size} max {d.max}"),
+        Err(m) => out.print(m),
+    }
+    // every byte through the Huffman code, each with enough `e`s that the
+    // code is the shorter form
+    let fields = (0..<256).map(|c| ("x", bytes([c]).to_str() + (0..<30).map(|_| "e").join("")))
+    let (block, _) = hpack.encode(hpack.table(), fields, index: false)
+    match hpack.decode(hpack.table(), block) {
+        Ok((fs, _)) => out.print("all bytes: {fs == fields} in {block.len()} bytes"),
+        Err(m) => out.print(m),
+    }
+    // and unchanged without Huffman, where the code would be longer
+    let wide = [("bin", (128..<256).map(|c| bytes([c]).to_str()).join(""))]
+    let (wb, _) = hpack.encode(hpack.table(), wide)
+    match hpack.decode(hpack.table(), wb) {
+        Ok((fs, _)) => out.print("wide: {fs == wide} in {wb.len()} bytes"),
+        Err(m) => out.print(m),
+    }
+}
+|v} in
+  let hpack_err_want = {v|index 0: hpack: index 0
+past the table: hpack: index 62 is not in the table
+integer cut: hpack: an integer is cut short
+integer too large: hpack: an integer is too large
+string cut: hpack: a string is cut short
+string missing: hpack: a string is missing
+padding not ones: hpack: bad padding at the end of a Huffman string
+padding too long: hpack: bad padding at the end of a Huffman string
+end-of-string: hpack: end-of-string inside a Huffman string
+update above limit: hpack: a table size update to 5000, above the limit of 4096
+update after a field: hpack: a table size update after a header field
+list too large: hpack: the header list is larger than 50 bytes
+update to 0 empties: [("custom-key", "custom-header")] size 55 max 4096
+then 0: [] size 0 max 0
+resize: 203f454001610162 size 34 max 100
+decoded [("a", "b")] size 34 max 100
+all bytes: true in 6533 bytes
+wide: true in 135 bytes
+|v} in
+  out "hpack-errors" hpack_err_src hpack_err_want;
 
   (* ---------- Net.trusting ----------
      test/tls/kube holds a CA that SSL_CERT_FILE does not name, a server
