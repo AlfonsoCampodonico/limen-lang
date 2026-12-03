@@ -592,7 +592,8 @@ fn send_request(net: Net, method: Str, url: Str, headers: List[Header], body: St
         all.push(h)
     }
     let message = head_text("{method} {u.path} HTTP/1.1", all, body)?
-    let c = if u.tls { net.connect_tls(u.addr)? } else { net.connect(u.addr)? }
+    // It speaks HTTP/1.1, so it offers no protocol by ALPN whatever net offers.
+    let c = if u.tls { (net.offering([])?).connect_tls(u.addr)? } else { net.connect(u.addr)? }
     match c.write(message) {
         Ok(_) => Ok(c),
         Err(e) => {

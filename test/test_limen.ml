@@ -6901,7 +6901,9 @@ fn main(root: Root) -> Result[(), IoError] {
   out "tls-http" ~grants:tls_grants tls_http_src tls_http_want;
   check_tsan "tls-http" ~grants:tls_grants tls_http_src tls_http_want;
   (* ---------- ALPN: Net.offering, Listen.offering, Conn.protocol ---------- *)
-  let alpn_src = {v|// Answer each connection with what TLS agreed on, after its first line.
+  let alpn_src = {v|use http
+
+// Answer each connection with what TLS agreed on, after its first line.
 fn answer(l: Listener, n: Int) -> Result[Str, IoError] {
     let mut i = 0
     while i < n {
@@ -6947,14 +6949,17 @@ fn main(root: Root) -> Result[(), IoError] {
         g.go(|| answer(none, 1))
         g.go(|| answer(kube, 2))
         g.go(|| {
-            // Net.get offers nothing, so an h2 server speaks HTTP/1.1 to it
-            let c = web.accept()?
-            let mut got = ""
-            while !got.contains("\r\n\r\n") {
-                got = got + c.read()?
+            // Net.get and the http module offer nothing, so an h2 server
+            // speaks HTTP/1.1 to them
+            for _ in 0..<2 {
+                let c = web.accept()?
+                let mut got = ""
+                while !got.contains("\r\n\r\n") {
+                    got = got + c.read()?
+                }
+                c.write("HTTP/1.1 200 OK\r\nContent-Length: {c.protocol().len()}\r\nConnection: close\r\n\r\n{c.protocol()}")?
+                c.close()
             }
-            c.write("HTTP/1.1 200 OK\r\nContent-Length: {c.protocol().len()}\r\nConnection: close\r\n\r\n{c.protocol()}")?
-            c.close()
             Ok("")
         })
         g.go(|| {
@@ -6970,6 +6975,8 @@ fn main(root: Root) -> Result[(), IoError] {
             out.push("trusting then offering: {ask(((net.trusting(ca)?).offering(["h2"])?).only("127.0.0.1"), k)}")
             let r = (net.offering(["h2"])?).get(w)?
             out.push("get: {r.status} [{r.body}]")
+            let r = http.get(net.offering(["h2"])?, w)?
+            out.push("http.get: {r.status} [{r.body}]")
             out.push("{net.offering([""])}")
             out.push("{root.listen.offering(["h2", (0..<256).map(|_| "x").join("")])}")
             out.push("{net.offering((0..<300).map(|_| (0..<255).map(|_| "y").join("")))}")
@@ -6996,7 +7003,7 @@ fn main(root: Root) -> Result[(), IoError] {
     Ok(())
 }
 |v} in
-  let alpn_want = "[\"h2\"]: h2 Ok(\"[h2].\")\n[\"http/1.1\", \"h2\"]: h2 Ok(\"[h2].\")\n[\"spdy/1\"]:  Ok(\"[].\")\n[]:  Ok(\"[].\")\ndefault:  Ok(\"[].\")\nno alpn on the server:  Ok(\"[].\")\noffering then trusting: h2 Ok(\"[h2].\")\ntrusting then offering: h2 Ok(\"[h2].\")\nget: 200 []\nErr(Failed(\"tls: a protocol name must be 1 to 255 bytes\"))\nErr(Failed(\"tls: a protocol name must be 1 to 255 bytes\"))\nErr(Failed(\"tls: the protocol names are longer than 65535 bytes in all\"))\nplain: []\nclosed: []\nErr(Denied(\"net: revoked\")) Err(Denied(\"listen: revoked\"))\n" in
+  let alpn_want = "[\"h2\"]: h2 Ok(\"[h2].\")\n[\"http/1.1\", \"h2\"]: h2 Ok(\"[h2].\")\n[\"spdy/1\"]:  Ok(\"[].\")\n[]:  Ok(\"[].\")\ndefault:  Ok(\"[].\")\nno alpn on the server:  Ok(\"[].\")\noffering then trusting: h2 Ok(\"[h2].\")\ntrusting then offering: h2 Ok(\"[h2].\")\nget: 200 []\nhttp.get: 200 []\nErr(Failed(\"tls: a protocol name must be 1 to 255 bytes\"))\nErr(Failed(\"tls: a protocol name must be 1 to 255 bytes\"))\nErr(Failed(\"tls: the protocol names are longer than 65535 bytes in all\"))\nplain: []\nclosed: []\nErr(Denied(\"net: revoked\")) Err(Denied(\"listen: revoked\"))\n" in
   out "tls-alpn" ~grants:tls_grants alpn_src alpn_want;
   check_tsan "tls-alpn" ~grants:tls_grants alpn_src alpn_want;
 
