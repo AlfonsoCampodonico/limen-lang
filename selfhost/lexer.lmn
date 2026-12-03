@@ -153,6 +153,19 @@ fn utf8(cp: Int) -> List[Int] {
     }
 }
 
+// The index just past the raw string that starts at `i` (a backtick): the
+// next one; None at the end of input.
+fn skip_raw(bs: List[Int], i: Int) -> Option[Int] {
+    let mut j = i + 1
+    while j < bs.len() {
+        if bs[j] == 96 {
+            return Some(j + 1)
+        }
+        j = j + 1
+    }
+    None
+}
+
 // The index just past the string literal that starts at `i` (a quote),
 // following escapes, nested interpolations and multi-line strings; None at
 // the end of input.
@@ -202,6 +215,8 @@ fn skip_braces(bs: List[Int], i: Int) -> Option[Int] {
             }
             depth = depth - 1
             j = j + 1
+        } else if c == 96 {
+            j = skip_raw(bs, j)?
         } else if c == 34 {
             match skip_string(bs, j) {
                 Some(k) => {
@@ -299,6 +314,15 @@ fn interp(src: Str, bs: List[Int], open_at: Int, limit: Int) -> Result[(Part, In
             i = i + 1
         } else if k == 34 {
             match skip_string(bs, i) {
+                Some(j) => {
+                    i = j
+                },
+                None => {
+                    return Err(err("E0002", open_at, n, "unterminated string literal"))
+                },
+            }
+        } else if k == 96 {
+            match skip_raw(bs, i) {
                 Some(j) => {
                     i = j
                 },
@@ -514,6 +538,20 @@ pub fn lex(src: Str) -> Result[List[Token], LexError] {
             let word = src.slice(lo, i)
             let kind = if keywords().contains(word) { Keyword(word) } else { Ident(word) }
             toks.push(Token { kind, lo, hi: i, nl })
+            nl = false
+        } else if c == 96 {
+            // a raw string: every byte up to the next backtick, as it is
+            let lo = i
+            match skip_raw(bs, lo) {
+                Some(j) => {
+                    i = j
+                },
+                None => {
+                    return Err(err("E0002", lo, n, "unterminated raw string; end it with a backtick"))
+                },
+            }
+            let s = src.slice(lo + 1, i - 1)
+            toks.push(Token { kind: StrLit(if s == "" { [] } else { [Lit(s)] }), lo, hi: i, nl })
             nl = false
         } else if c == 34 && triple(bs, i) {
             let (parts, hi) = multiline(src, bs, i)?

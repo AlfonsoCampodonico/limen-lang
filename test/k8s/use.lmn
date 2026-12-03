@@ -12,7 +12,7 @@ test "a ConfigMap is encoded with only the fields set" {
     let mut data = map()
     data["a"] = "b"
     let c = k8s.config_map(metadata: Some(meta("x")), data: Some(data))
-    assert_eq(json.encode(c), "\{\"apiVersion\":\"v1\",\"data\":\{\"a\":\"b\"\},\"kind\":\"ConfigMap\",\"metadata\":\{\"name\":\"x\"\}\}")
+    assert_eq(json.encode(c), `{"apiVersion":"v1","data":{"a":"b"},"kind":"ConfigMap","metadata":{"name":"x"}}`)
     assert_eq(json.stringify(json.to_value(c)), json.encode(c))
 }
 
@@ -26,14 +26,14 @@ test "paths" {
 
 test "an int-or-string field" {
     let p = k8s.service_port(80, target_port: Some(k8s.port(8080)))
-    assert_eq(json.encode(p), "\{\"port\":80,\"targetPort\":8080\}")
+    assert_eq(json.encode(p), `{"port":80,"targetPort":8080}`)
     let named = k8s.service_port(80, target_port: Some(k8s.port_name("http")))
-    assert_eq(json.encode(named), "\{\"port\":80,\"targetPort\":\"http\"\}")
+    assert_eq(json.encode(named), `{"port":80,"targetPort":"http"}`)
     let typed = k8s.service_port(80, target_port: Some(k8s.Int(8080)))
     assert_eq(typed, p)
     let back: Result[k8s.ServicePort, Str] = json.decode(json.encode(named))
     assert_eq(back, Ok(named))
-    let bad: Result[k8s.ServicePort, Str] = json.decode("\{\"port\":80,\"targetPort\":true\}")
+    let bad: Result[k8s.ServicePort, Str] = json.decode(`{"port":80,"targetPort":true}`)
     assert_eq(bad, Err("`targetPort`: expected an integer or a string"))
 }
 
@@ -90,12 +90,12 @@ test "batch, networking and rbac kinds" {
     let rule = k8s.ingress_rule(host: Some("example.test"), http: Some(k8s.http_ingress_rule_value([root_path])))
     let ing = k8s.ingress(metadata: Some(meta("web")), spec: Some(k8s.ingress_spec(rules: Some([rule]))))
     assert_eq(ing.path(), "/apis/networking.k8s.io/v1/namespaces/default/ingresses/web")
-    assert_eq(json.encode(root_path), "\{\"backend\":\{\"service\":\{\"name\":\"web\",\"port\":\{\"number\":80\}\}\},\"path\":\"/\",\"pathType\":\"Prefix\"\}")
+    assert_eq(json.encode(root_path), `{"backend":{"service":{"name":"web","port":{"number":80}}},"path":"/","pathType":"Prefix"}`)
     let role = k8s.cluster_role(metadata: Some(meta("reader")), rules: Some([k8s.policy_rule(["get", "list"], api_groups: Some([""]), resources: Some(["pods"]))]))
     assert_eq(role.api_version, Some("rbac.authorization.k8s.io/v1"))
     assert_eq(role.path(), "/apis/rbac.authorization.k8s.io/v1/clusterroles/reader")
     let b = k8s.role_binding(k8s.role_ref("ClusterRole", "reader", api_group: Some("rbac.authorization.k8s.io")), metadata: Some(meta("read")), subjects: Some([k8s.subject("ServiceAccount", "ci", namespace: Some("prod"))]))
-    assert_eq(json.encode(b.subjects), "[\{\"kind\":\"ServiceAccount\",\"name\":\"ci\",\"namespace\":\"prod\"\}]")
+    assert_eq(json.encode(b.subjects), `[{"kind":"ServiceAccount","name":"ci","namespace":"prod"}]`)
 }
 
 // a CustomResourceDefinition's schema nests schemas, and its JSON schema
@@ -131,7 +131,7 @@ test "a CustomResourceDefinition read and written" {
     assert_eq(props?.get("port")?.x_kubernetes_int_or_string, Some(true))
     assert_eq(props?.get("replicas")?.default, Some(json.Int(1)))
     assert_eq(props?.get("extra")?.x_kubernetes_preserve_unknown_fields, Some(true))
-    assert_eq(json.encode(props?.get("port")), "\{\"x-kubernetes-int-or-string\":true\}")
+    assert_eq(json.encode(props?.get("port")), `{"x-kubernetes-int-or-string":true}`)
     // written back, its fields in the type's order, it reads back the same
     let again: Result[k8s.CustomResourceDefinition, Str] = json.from_value(json.to_value(crd))
     assert_eq(again, Ok(crd))

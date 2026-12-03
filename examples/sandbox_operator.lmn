@@ -398,7 +398,7 @@ fn at(hour: Int, minute: Int) -> Int {
 }
 
 test "a sandbox from the API" {
-    let text = "\{\"apiVersion\":\"limen.dev/v1\",\"kind\":\"Sandbox\",\"metadata\":\{\"name\":\"a\",\"uid\":\"uid-1\",\"creationTimestamp\":\"2026-12-03T10:00:00Z\"\},\"spec\":\{\"ttlMinutes\":30,\"cpu\":\"2\",\"memory\":\"1Gi\",\"pods\":5,\"containerCpu\":\"200m\",\"containerMemory\":\"128Mi\"\}\}"
+    let text = `{"apiVersion":"limen.dev/v1","kind":"Sandbox","metadata":{"name":"a","uid":"uid-1","creationTimestamp":"2026-12-03T10:00:00Z"},"spec":{"ttlMinutes":30,"cpu":"2","memory":"1Gi","pods":5,"containerCpu":"200m","containerMemory":"128Mi"}}`
     assert_eq(json.from_value(json.parse(text) ?? json.Null), Ok(sample("a")))
 }
 
@@ -423,9 +423,9 @@ test "the objects" {
 }
 
 test "watch events" for (line, want) in [
-    ("\{\"type\":\"MODIFIED\",\"object\":\{\"type\":\"ERROR\"\}\}", Change),
-    ("\{\"type\": \"ERROR\",\"object\":\{\"message\":\"too old\"\}\}", Ended("too old")),
-    ("\{\"type\":\"BOOKMARK\"\}", Bookmark),
+    (`{"type":"MODIFIED","object":{"type":"ERROR"}}`, Change),
+    (`{"type": "ERROR","object":{"message":"too old"}}`, Ended("too old")),
+    (`{"type":"BOOKMARK"}`, Bookmark),
     ("not json", Ended("a line that is not JSON")),
 ] {
     assert_eq(event(line), want)

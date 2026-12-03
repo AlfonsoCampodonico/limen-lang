@@ -72,7 +72,7 @@ field    ::= pfield akfd? | key sp1 pfield afd? | fnum sp1 pfield akd? | dep sp1
 pfield   ::= ident sp ":" sp type
 # a field's key outside Limen, for json, yaml and sql: a one-line plain
 # string that is not empty
-fkey     ::= "\"" (strchar | escape)+ "\""
+fkey     ::= "\"" (strchar | escape)+ "\"" | "`" [^`]+ "`"
 # an embedded struct: its type alone, starting with a capital (`User`, `auth.User`, `Box[Int]`)
 embed    ::= (ident ".")? upper (sp "[" ws typearg (isep typearg)* (ws ",")? ws "]")?
 enum     ::= "enum" sp1 ident sp bgenerics? sp "{" ws (variant (isep variant)* (ws ",")?)? ws "}"
@@ -186,7 +186,7 @@ upper  ::= [A-Z] [A-Za-z0-9_]*
 int    ::= "0x" [0-9a-fA-F] [0-9a-fA-F_]* | "0b" [01] [01_]* | [0-9] [0-9_]*
 float  ::= [0-9] [0-9_]* ("." [0-9] [0-9_]* exp? | exp)
 exp    ::= [eE] [+-]? [0-9]+
-string ::= mlstr | "\"" (strchar | escape | interp)* "\""
+string ::= raw | mlstr | "\"" (strchar | escape | interp)* "\""
 # a multi-line string: three quotes ending their line, lines of text, and
 # three quotes on a line of their own (the grammar does not check that every
 # line is indented at least as far as the closing line)
@@ -197,13 +197,15 @@ mlnq    ::= [^"\n\\{] | escape | interp | mljoin
 mlchar  ::= [^\n\\{] | escape | interp | mljoin
 # a line ending in a backslash goes on with the next one
 mljoin  ::= "\\" "\r"? "\n"
-plainstr ::= mlplain | "\"" (strchar | escape)* "\""
+plainstr ::= raw | mlplain | "\"" (strchar | escape)* "\""
 mlplain  ::= "\"\"\"" [ \t\r]* "\n" mlpline* [ \t]* "\"\"\""
 mlpline  ::= [ \t]* (mlpfirst mlpchar* | "\"" | "\"\"")? "\n"
 mlpfirst ::= [^ \t\n"\\{] | escape | mljoin | "\"" mlpnq | "\"\"" mlpnq
 mlpnq    ::= [^"\n\\{] | escape | mljoin
 mlpchar  ::= [^\n\\{] | escape | mljoin
 strchar ::= [^"\\{]
+# a raw string: no escapes and no interpolation
+raw     ::= "`" [^`]* "`"
 # `\u{e9}`: a Unicode character in 1 to 6 hex digits, at most 10ffff and
 # not a surrogate (d800 to dfff)
 escape  ::= "\\" [ntr\\"{}0] | "\\u{" ucode "}"
