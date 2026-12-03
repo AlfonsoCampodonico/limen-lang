@@ -996,7 +996,7 @@ let known_attrs = [ "deprecated"; "key"; "field"; "encode"; "decode" ]
 
 let attr_usage = function
   | "key" -> "`@key` takes one string: `@key(\"name\")`"
-  | "field" -> "`@field` takes one integer: `@field(1)`"
+  | "field" -> "`@field` takes an integer, and may say how protobuf writes a number: `@field(1)`, `@field(1, sint)`"
   | ("encode" | "decode") as n -> Printf.sprintf "`@%s` takes no arguments" n
   | _ -> "`@deprecated` takes one string: `@deprecated(\"message\")`"
 
@@ -1032,10 +1032,18 @@ let attr_string st a =
   | [ (STR _, sp) ] -> attr_fatal "E0128" sp (what ^ " must be a plain string, without interpolation")
   | _ -> attr_fatal "E0128" a.a_span (attr_usage a.a_name)
 
-(* The one integer `@field` takes, and where it is written. *)
+(* The integer `@field` takes, and where it is written; and the kind after
+   it, if there is one. *)
+let field_kinds = [ "sint"; "fixed"; "sfixed"; "float" ]
+
 let attr_int a =
   match a.a_args with
-  | [ (INT n, sp) ] -> (n, sp)
+  | [ (INT n, sp) ] -> (n, sp, None)
+  | [ (INT n, sp); (IDENT k, ksp) ] ->
+    if List.mem k field_kinds then (n, sp, Some (k, ksp))
+    else
+      attr_fatal "E0128" ksp ~notes:[ "the kinds are `sint`, `fixed`, `sfixed` and `float`" ]
+        (Printf.sprintf "`%s` is not a way protobuf writes a number" k)
   | _ -> attr_fatal "E0128" a.a_span (attr_usage a.a_name)
 
 (* The attributes at the current token, if any: each a known name, given
@@ -1069,6 +1077,7 @@ let parse_attrs st =
                 let t = advance st in
                 match t.tok with
                 | STR _ | INT _ | KW ("true" | "false") -> (t.tok, t.span)
+                | IDENT _ when name = "field" -> (t.tok, t.span)
                 | _ ->
                   attr_fatal "E0128" t.span (attr_usage name)
                     ~notes:[ "an attribute's arguments are literals: a plain string, an integer, `true` or `false`" ])
@@ -1156,7 +1165,11 @@ let dep_of (d, _, _) = d
 let num_of attrs =
   match List.find_opt (fun a -> a.a_name = "field") attrs with
   | None -> None
-  | Some a -> Some (Int64.to_int (fst (attr_int a)), a.a_span)
+  | Some a -> let n, _, _ = attr_int a in Some (Int64.to_int n, a.a_span)
+
+(* How `@field(n, kind)` says protobuf writes the number, and where. *)
+let kind_of attrs =
+  Option.bind (List.find_opt (fun a -> a.a_name = "field") attrs) (fun a -> let _, _, k = attr_int a in k)
 
 (* [item] with the meaning of the attributes written before it. *)
 let attach st attrs item =
@@ -1249,7 +1262,7 @@ let parse_item st =
     need_sym st "{";
     (* a field is `name: Type`, or a bare struct type that is embedded:
        `User`, `auth.User`, `Pair[Int]`, stored as a field named `User` *)
-    let embeds = ref [] and keys = ref [] and key_attrs = ref [] and field_dep = ref [] and nums = ref [] in
+    let embeds = ref [] and keys = ref [] and key_attrs = ref [] and field_dep = ref [] and nums = ref [] and kinds = ref [] in
     (* `as "key"` on the field's line: the field's key outside Limen. On
        the next line `as` is a field of that name. *)
     let has_key st = (match cur st with IDENT "as" -> true | _ -> false) && (not (cur_nl st)) && next st <> SYM ":" in
@@ -1287,6 +1300,7 @@ let parse_item st =
        | None -> ());
       Option.iter (fun d -> field_dep := (f, d) :: !field_dep) dep;
       Option.iter (fun n -> nums := (f, n) :: !nums) (num_of attrs);
+      Option.iter (fun (k, _) -> kinds := (f, k) :: !kinds) (kind_of attrs);
       field
     in
     let fields =
@@ -1317,7 +1331,7 @@ let parse_item st =
     let nums = List.rev !nums in
     IStruct
       { st_name = name; st_span = nsp; st_gen = gen; st_bounds = bounds; st_fields = fields; st_embeds = List.rev !embeds; st_keys = List.rev !keys;
-        st_key_attrs = List.rev !key_attrs; st_nums = nums; st_deprecated = None; st_field_deprecated = List.rev !field_dep; st_pub = false; st_foreign = None }
+        st_key_attrs = List.rev !key_attrs; st_nums = nums; st_kinds = List.rev !kinds; st_deprecated = None; st_field_deprecated = List.rev !field_dep; st_pub = false; st_foreign = None }
   | KW "enum" ->
     skip st;
     let name, nsp = expect_ident st in
@@ -1330,6 +1344,9 @@ let parse_item st =
           let v, vsp = expect_ident st in
           let payload = if accept_sym st "(" then comma_list st ")" parse_type else [] in
           Option.iter (fun d -> var_dep := (v, d) :: !var_dep) (dep_of (apply_attrs st PVariant attrs));
+          (match kind_of attrs with
+           | Some (_, ksp) -> attr_fatal "E0128" ksp ~notes:[ "a variant is written as its number" ] "a variant's `@field` takes one integer"
+           | None -> ());
           (match num_of attrs with
            | Some (_, asp) when payload <> [] ->
              attr_fatal "E0126" asp ~notes:[ "a protobuf enum is a number, so a variant with a payload has none" ]
@@ -1420,7 +1437,7 @@ let parse_foreign st =
       items :=
         IStruct
           { st_name = name; st_span = nsp; st_gen = []; st_bounds = []; st_fields = fields; st_embeds = []; st_keys = []; st_key_attrs = [];
-            st_nums = []; st_deprecated = None; st_field_deprecated = []; st_pub = pub;
+            st_nums = []; st_kinds = []; st_deprecated = None; st_field_deprecated = []; st_pub = pub;
             st_foreign = Some (lib, List.map (fun (_, _, t) -> t) fields) }
         :: !items
     end

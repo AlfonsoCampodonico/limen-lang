@@ -619,6 +619,18 @@ let proto_scalar t =
   | TBytes -> Some ("bytes", 2)
   | _ -> None
 
+(* The helper suffix and wire type of a number written as `@field(n, kind)`
+   says, or None when protobuf has no such kind for it. *)
+let proto_kind t kind =
+  match (kind, proto_scalar t) with
+  | "sint", Some (("int" | "int32") as s, _) -> Some ("sint_" ^ s, 0)
+  | "fixed", Some ("uint32", _) -> Some ("fixed_uint32", 5)
+  | "fixed", Some ("uint64", _) -> Some ("fixed_uint64", 1)
+  | "sfixed", Some ("int", _) -> Some ("sfixed_int", 1)
+  | "sfixed", Some ("int32", _) -> Some ("sfixed_int32", 5)
+  | "float", Some ("double", _) -> Some ("float", 5)
+  | _ -> None
+
 (* A type with `@encode`/`@decode`: converted through its representation,
    never by its own shape. *)
 let proto_conv st t = match repr t with TNamed (n, []) when Hashtbl.mem st.convs n -> Some (Hashtbl.find st.convs n) | _ -> None
@@ -645,7 +657,7 @@ let proto_wire st t =
 let proto_fields st n args =
   let sd = Hashtbl.find st.structs n in
   let env = List.combine sd.st_gen args in
-  List.map (fun (f, _, fte) -> (f, fst (List.assoc f sd.st_nums), field_ty env fte)) sd.st_fields
+  List.map (fun (f, _, fte) -> (f, fst (List.assoc f sd.st_nums), field_ty env fte, List.assoc_opt f sd.st_kinds)) sd.st_fields
 
 (* A variant's number: its `@field`, or its index. *)
 let proto_variants st n =
@@ -674,6 +686,12 @@ let proto_check st top =
             try field_ty env fte
             with Unsupported w -> raise (Proto_no (sprintf "field `%s` of `%s` holds %s, which has no protobuf form" f (show t) w))
           in
+          (match List.assoc_opt f sd.st_kinds with
+           | Some k ->
+             let a = match repr ft with TNamed ("Option", [ a ]) | TList a -> a | TMap (_, v) -> v | _ -> ft in
+             if proto_kind a k = None then
+               raise (Proto_no (sprintf "field `%s` of `%s` is `%s`, which protobuf does not write as `%s`" f (show t) (show ft) k))
+           | None -> ());
           field ft)
         sd.st_fields
     end
@@ -757,37 +775,42 @@ and proto_bodies st t : block * block =
     let fs = proto_fields st n args in
     (* the parts' coders first, in order *)
     List.iter
-      (fun (_, _, ft) ->
+      (fun (_, _, ft, _) ->
         match repr ft with
         | TNamed ("Option", [ a ]) | TList a -> ignore (proto_coders st a)
         | TMap (k, v) -> ignore (proto_coders st k); ignore (proto_coders st v)
         | _ -> ignore (proto_coders st ft))
       fs;
-    let enc_of a = let e, _, _ = proto_coders st a in e and dec_of a = let _, d, _ = proto_coders st a in d in
-    let wire_of a = let _, _, w = proto_coders st a in w in
-    let put (f, num, ft) =
+    let coders kind a =
+      match Option.bind kind (proto_kind a) with
+      | Some (s, w) -> (jf st ("of_" ^ s), jf st ("from_" ^ s), w)
+      | None -> proto_coders st a
+    in
+    let put (f, num, ft, kind) =
+      let enc_of a = let e, _, _ = coders kind a in e and wire_of a = let _, _, w = coders kind a in w in
       let value = ex st (EField (x, f, st.sp)) in
       match repr ft with
       | TNamed ("Option", [ a ]) -> call st (jf st "put_option") [ int num; int (wire_of a); value; var st (enc_of a) ]
       | TList a -> call st (jf st (if wire_of a = 2 then "put_repeated" else "put_packed")) [ int num; value; var st (enc_of a) ]
-      | TMap (k, v) -> call st (jf st "put_map") [ int num; value; int (wire_of k); var st (enc_of k); int (wire_of v); var st (enc_of v) ]
+      | TMap (k, v) -> call st (jf st "put_map") [ int num; value; int (proto_wire st k); var st (let e, _, _ = proto_coders st k in e); int (wire_of v); var st (enc_of v) ]
       | _ when proto_struct st (proto_rep st ft) <> None -> call st (jf st "always") [ int num; int 2; call st (enc_of ft) [ value ] ]
       | _ -> call st (jf st "put") [ int num; int (wire_of ft); call st (enc_of ft) [ value ] ]
     in
-    let get (f, num, ft) =
+    let get (f, num, ft, kind) =
+      let dec_of a = let _, d, _ = coders kind a in d and wire_of a = let _, _, w = coders kind a in w in
       let fsv = var st "fs" and path = call st (jf st "inside") [ at; str st f ] in
       let got =
         match repr ft with
         | TNamed ("Option", [ a ]) -> call st (jf st "maybe") [ fsv; int num; path; var st (dec_of a) ]
         | TList a when wire_of a = 2 -> call st (jf st "repeated") [ fsv; int num; path; var st (dec_of a) ]
         | TList a -> call st (jf st "packed") [ fsv; int num; path; int (wire_of a); var st (dec_of a) ]
-        | TMap (k, v) -> call st (jf st "map_of") [ fsv; int num; path; var st (dec_of k); var st (dec_of v) ]
+        | TMap (k, v) -> call st (jf st "map_of") [ fsv; int num; path; var st (let _, d, _ = proto_coders st k in d); var st (dec_of v) ]
         | _ -> call st (jf st "one") [ fsv; int num; path; var st (dec_of ft) ]
       in
       (f, st.sp, try_ st got)
     in
     (* written in order of their numbers, as protobuf's libraries write them *)
-    let by_num = List.sort (fun (_, a, _) (_, b, _) -> compare a b) fs in
+    let by_num = List.sort (fun (_, a, _, _) (_, b, _, _) -> compare a b) fs in
     let enc = call st (jf st "message") [ ex st (EList (List.map put by_num)) ] in
     let s = { sdesc = SLet (false, "fs", st.sp, None, try_ st (call st (jf st "fields") [ r; at ])); sspan = st.sp } in
     (only enc, block st [ s ] (call st "Ok" [ ex st (EStruct (n, st.sp, List.map get fs)) ]))

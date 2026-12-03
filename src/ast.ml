@@ -221,6 +221,9 @@ type struct_decl = {
   st_nums : (string * (int * span)) list;
       (* the fields written `@field(n) name: T`: each field's number in
          protobuf, and the attribute's span *)
+  st_kinds : (string * string) list;
+      (* the fields written `@field(n, kind) name: T`: how protobuf writes
+         the number, `sint`, `fixed`, `sfixed` or `float` *)
   st_deprecated : (string * span) option;
   st_field_deprecated : (string * (string * span)) list; (* field name -> message, attribute span *)
   st_pub : bool;

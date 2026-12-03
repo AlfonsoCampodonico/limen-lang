@@ -607,3 +607,126 @@ fn through[R, T](r: Result[R, Str], at: Str, f: fn(R) -> Result[T, Str]) -> Resu
         Err(e) => Err("{place(at)}{e}"),
     }
 }
+
+// ---------- the other ways a number is written: `@field(n, sint)` ----------
+
+// zigzag: small negative numbers are short
+fn of_sint_int(x: Int) -> Bytes {
+    of_int((x << 1) ^ (x >> 63))
+}
+
+fn of_sint_int32(x: Int32) -> Bytes {
+    of_sint_int(x.to_int())
+}
+
+// the low `n` bytes of `x`, low byte first
+fn fixed(x: Int, n: Int) -> Bytes {
+    let mut out: List[Int] = []
+    for i in 0..<n {
+        out.push(x.shift_right_unsigned(8 * i) & 255)
+    }
+    bytes(out)
+}
+
+fn of_fixed_uint32(x: UInt32) -> Bytes {
+    fixed(x.to_int(), 4)
+}
+
+fn of_fixed_uint64(x: UInt64) -> Bytes {
+    fixed(x.to_int(), 8)
+}
+
+fn of_sfixed_int(x: Int) -> Bytes {
+    fixed(x, 8)
+}
+
+fn of_sfixed_int32(x: Int32) -> Bytes {
+    fixed(x.to_int(), 4)
+}
+
+fn of_float(x: Float) -> Bytes {
+    fixed(float_bits(x), 4)
+}
+
+// The 32 bits of `x` as the nearest 32-bit float, ties to even.
+fn float_bits(x: Float) -> Int {
+    let b = limen_float_bits(x)
+    let sign = b.shift_right_unsigned(63) << 31
+    let e = b.shift_right_unsigned(52) & 0x7ff
+    let m = b & 0xfffffffffffff
+    if e == 0x7ff {
+        return if m == 0 { sign | 0x7f800000 } else { sign | 0x7fc00000 | m >> 29 }
+    }
+    // 1023 and 127 are the two formats' exponent biases
+    let exp = e - 896
+    if exp >= 255 {
+        return sign | 0x7f800000
+    }
+    if exp < -23 {
+        return sign
+    }
+    // a subnormal float has no implicit leading bit, so its is shifted in
+    let (full, drop) = if exp > 0 { (exp << 52 | m, 29) } else { (m | 1 << 52, 30 - exp) }
+    let kept = full >> drop
+    let rest = full & ((1 << drop) - 1)
+    let half = 1 << (drop - 1)
+    let up = rest > half || (rest == half && kept & 1 == 1)
+    sign | (if up { kept + 1 } else { kept })
+}
+
+// The float whose 32 bits are `n`.
+fn float_of_bits(n: Int) -> Float {
+    let sign = (n.shift_right_unsigned(31) & 1) << 63
+    let e = n >> 23 & 0xff
+    let m = n & 0x7fffff
+    if e == 255 {
+        return limen_float_from_bits(sign | 0x7ff << 52 | m << 29)
+    }
+    if e == 0 {
+        // subnormal: m times 2^-149
+        let v = m.to_float() * limen_float_from_bits(874 << 52)
+        return limen_float_from_bits(sign | limen_float_bits(v))
+    }
+    limen_float_from_bits(sign | (e + 896) << 52 | m << 29)
+}
+
+fn from_sint_int(r: Raw, at: Str) -> Result[Int, Str] {
+    let n = from_int(r, at)?
+    Ok(n.shift_right_unsigned(1) ^ -(n & 1))
+}
+
+// the low 32 bits of the varint, as protobuf reads a sint32
+fn from_sint_int32(r: Raw, at: Str) -> Result[Int32, Str] {
+    let n = from_int(r, at)? & 0xffffffff
+    Ok((n >> 1 ^ -(n & 1)).to_int32())
+}
+
+fn from_fixed(r: Raw, at: Str, wire: Int) -> Result[Int, Str] {
+    if r.wire == -1 {
+        Ok(0)
+    } else if r.wire == wire {
+        Ok(r.n)
+    } else {
+        Err(wrong(at, wire, r))
+    }
+}
+
+fn from_fixed_uint32(r: Raw, at: Str) -> Result[UInt32, Str] {
+    Ok((from_fixed(r, at, 5)?).to_uint32())
+}
+
+fn from_fixed_uint64(r: Raw, at: Str) -> Result[UInt64, Str] {
+    Ok((from_fixed(r, at, 1)?).to_uint64())
+}
+
+fn from_sfixed_int(r: Raw, at: Str) -> Result[Int, Str] {
+    from_fixed(r, at, 1)
+}
+
+fn from_sfixed_int32(r: Raw, at: Str) -> Result[Int32, Str] {
+    Ok((from_fixed(r, at, 5)?).to_int32())
+}
+
+fn from_float(r: Raw, at: Str) -> Result[Float, Str] {
+    Ok(float_of_bits(from_fixed(r, at, 5)?))
+}
