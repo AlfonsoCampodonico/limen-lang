@@ -122,14 +122,14 @@ let fn_attrs text (d : fn_decl) =
 (* A field as `limen fmt` writes it: its attributes, `@key` first (a key
    written `as "k"` shows as `@key("k")`), then `name: Type`; an embedded
    struct as its type alone. *)
-let field_sig text (s : struct_decl) f (te : ty_expr) =
+let field_sig text (s : struct_decl) ((f, _, (te : ty_expr)), own) =
   if List.mem f s.st_embeds then slice text te.tspan
   else
     let key =
-      match (List.assoc_opt f s.st_key_attrs, List.assoc_opt f s.st_keys) with
-      | Some asp, _ -> slice text asp ^ " "
-      | None, Some (_, ksp) -> "@key(" ^ slice text ksp ^ ") "
-      | None, None -> ""
+      match own with
+      | Some (_, _, Some asp) -> slice text asp ^ " "
+      | Some (_, ksp, None) -> "@key(" ^ slice text ksp ^ ") "
+      | None -> ""
     in
     let num = match List.assoc_opt f s.st_nums with Some (_, asp) -> slice text asp ^ " " | None -> "" in
     let dep = match List.assoc_opt f s.st_field_deprecated with Some (_, asp) -> slice text asp ^ " " | None -> "" in
@@ -162,10 +162,10 @@ let of_file ?(all = false) name text (f : file) =
       | IStruct s when shown s.st_pub ->
         let fields =
           List.map
-            (fun (f, (fsp : Span.t), te) ->
+            (fun (((f, (fsp : Span.t), _), _) as field) ->
               (* an embedded struct is written as its type alone *)
-              { m_name = f; m_sig = field_sig text s f te; m_doc = doc_above text fsp.lo })
-            s.st_fields
+              { m_name = f; m_sig = field_sig text s field; m_doc = doc_above text fsp.lo })
+            (field_keys s)
         in
         types :=
           { e_kind = "struct"; e_name = s.st_name;

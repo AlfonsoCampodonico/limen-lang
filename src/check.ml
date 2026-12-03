@@ -3992,7 +3992,7 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
         List.iter
           (fun ((f, (fsp : Span.t), (te : ty_expr)), own) ->
             match own with
-            | Some (k, (ksp : Span.t), false) ->
+            | Some (k, (ksp : Span.t), None) ->
               let gap = source_of { ksp with lo = te.tspan.hi; hi = ksp.lo } in
               let spaces = let n = ref 0 in while !n < String.length gap && (gap.[!n] = ' ' || gap.[!n] = '\t') do incr n done; !n in
               let lit = match source_of ksp with "" -> quote_key k | s -> s in
