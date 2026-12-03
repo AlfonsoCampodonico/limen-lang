@@ -141,6 +141,8 @@ struct St {
     out: List[Bytes],
     wakes: List[Int],
     note: Int,
+    // what an exchange's read took off its stream, for that reader
+    taken: List[Bytes],
 }
 
 // ---------- connecting ----------
@@ -200,6 +202,7 @@ fn start(conn: Conn, scheme: Str, authority: Str) -> Result[Client, IoError] {
         out: [],
         wakes: [],
         note: 0,
+        taken: [],
     })
     let writer: Chan[Int] = channel(1)
     writer.send(1)
@@ -287,7 +290,8 @@ pub fn request_within(self: Client, clock: Clock, ms: Int, method: Str, path: St
     }
 }
 
-fn exchange(self: Client, method: Str, path: Str, headers: List[http.Header], body: Bytes, by: By) -> Result[Response, IoError] {
+// A request's header block, or why its headers cannot be sent.
+fn request_block(self: Client, method: Str, path: Str, headers: List[http.Header]) -> Result[Bytes, IoError] {
     let mut fields = [(":method", method), (":scheme", self.scheme), (":authority", self.authority), (":path", path)]
     for h in headers {
         let name = h.name.to_lower()
@@ -300,9 +304,14 @@ fn exchange(self: Client, method: Str, path: Str, headers: List[http.Header], bo
         fields.push((name, h.value))
     }
     let (block, _) = hpack.encode(hpack.table(), fields, huffman: true, index: false)
+    Ok(block)
+}
+
+fn exchange(self: Client, method: Str, path: Str, headers: List[http.Header], body: Bytes, by: By) -> Result[Response, IoError] {
+    let block = self.request_block(method, path, headers)?
     let id = self.open_stream(block, body.is_empty())?
     defer self.end_stream(id)
-    self.send_body(id, body, by)?
+    self.send_body(id, body, by, true)?
     self.await(id, by, |s, i| match s.streams.get(i) {
         Some(x) => x.ended || x.failed != "",
         None => true,
@@ -320,6 +329,157 @@ fn exchange(self: Client, method: Str, path: Str, headers: List[http.Header], bo
         Some(_) => Err(Failed("http2: the server ended the stream without a response")),
         None => Err(Failed("http2: {if st.error != "" { st.error } else { "the stream was lost" }}")),
     }
+}
+
+// ---------- exchanges ----------
+
+// A request whose body is sent, and whose response is read, as they go:
+// for a stream of messages each way, as gRPC's streaming calls are. Open
+// one with `open` (or `open_within`), and end it with `end` once done with
+// it, however it went.
+//
+//   let x = c.open("POST", "/chat", [])?
+//   defer x.end()
+//   x.send("hello".to_bytes())?
+//   x.close_send()?
+//   let (status, headers) = x.head()?
+//   while true {
+//       match x.read()? {
+//           Some(piece) => ...,
+//           None => { break },
+//       }
+//   }
+//   let trailers = x.trailers()
+pub struct Exchange {
+    client: Client,
+    id: Int,
+    by: By,
+    // the time limit given to `open_within`, for its message; 0 for none
+    ms: Int,
+}
+
+// Start a request with `headers` and a body to be sent with `send`. The
+// headers are checked as `request` checks them.
+pub fn open(self: Client, method: Str, path: Str, headers: List[http.Header]) -> Result[Exchange, IoError] {
+    let block = self.request_block(method, path, headers)?
+    let id = self.open_stream(block, false)?
+    Ok(Exchange { client: self, id, by: None, ms: 0 })
+}
+
+// `open`, with every wait of the exchange ending `ms` milliseconds from
+// now on `clock`: a wait still going then is `Err(Failed("http2: timed
+// out after MS ms"))`, and `end` resets the stream.
+pub fn open_within(self: Client, clock: Clock, ms: Int, method: Str, path: Str, headers: List[http.Header]) -> Result[Exchange, IoError] {
+    let block = self.request_block(method, path, headers)?
+    let id = self.open_stream(block, false)?
+    Ok(Exchange { client: self, id, by: Some((clock, clock.now_ms() + ms)), ms })
+}
+
+// The error of a wait that ran out of time, with the limit it was given.
+fn timed(self: Exchange, r: Result[(), IoError]) -> Result[(), IoError] {
+    match r {
+        Err(Failed(m)) if m == "timed out" => Err(Failed("http2: timed out after {self.ms} ms")),
+        other => other,
+    }
+}
+
+// Why the stream cannot go on, if it cannot.
+fn trouble(self: Exchange) -> Option[Str] {
+    let st = (self.client.hub.update)(|s| s)
+    match st.streams.get(self.id) {
+        Some(x) if x.failed != "" => Some("http2: {x.failed}"),
+        Some(_) if st.error != "" => Some("http2: {st.error}"),
+        Some(_) => None,
+        None => Some("http2: {if st.error != "" { st.error } else { "the stream was lost" }}"),
+    }
+}
+
+// Send a piece of the body, as the server's windows allow. A server that
+// already ended its side takes no more: the piece is dropped, and its
+// response says why.
+pub fn send(self: Exchange, data: Bytes) -> Result[(), IoError] {
+    match self.trouble() {
+        Some(m) => { return Err(Failed(m)) },
+        None => {},
+    }
+    self.timed(self.client.send_body(self.id, data, self.by, false))
+}
+
+// End the body: the server sees the end of the request.
+pub fn close_send(self: Exchange) -> Result[(), IoError] {
+    match self.trouble() {
+        Some(m) => { return Err(Failed(m)) },
+        None => {},
+    }
+    self.client.send([frame(0, 1, self.id, bytes([]))])
+}
+
+// Wait for the response's head: its status and headers.
+pub fn head(self: Exchange) -> Result[(Int, List[http.Header]), IoError] {
+    self.timed(self.client.await(self.id, self.by, |s, i| match s.streams.get(i) {
+        Some(x) => x.has_head || x.ended || x.failed != "",
+        None => true,
+    }))?
+    let st = (self.client.hub.update)(|s| s)
+    match st.streams.get(self.id) {
+        Some(x) if x.has_head => Ok((x.status, x.headers)),
+        Some(x) if x.failed != "" => Err(Failed("http2: {x.failed}")),
+        Some(_) if st.error != "" => Err(Failed("http2: {st.error}")),
+        Some(_) => Err(Failed("http2: the server ended the stream without a response")),
+        None => Err(Failed("http2: {if st.error != "" { st.error } else { "the stream was lost" }}")),
+    }
+}
+
+// The next piece of the response's body, as it came, or None at its end
+// (when `trailers` has them). Waits for the head first.
+pub fn read(self: Exchange) -> Result[Option[Bytes], IoError] {
+    let _ = self.head()?
+    let id = self.id
+    while true {
+        let st = (self.client.hub.update)(|s| {
+            let mut r = s
+            r.note = 0
+            r.taken = []
+            match r.streams.get(id) {
+                Some(x) if !x.data.is_empty() => {
+                    r.taken = x.data
+                    r.streams[id].data = []
+                    r.streams[id].size = 0
+                    r.note = 1
+                },
+                _ => {},
+            }
+            r
+        })
+        if st.note == 1 {
+            return Ok(Some(joined(st.taken)))
+        }
+        match st.streams.get(id) {
+            Some(x) if x.failed != "" => { return Err(Failed("http2: {x.failed}")) },
+            Some(x) if x.ended => { return Ok(None) },
+            Some(_) if st.error != "" => { return Err(Failed("http2: {st.error}")) },
+            None => { return Err(Failed("http2: {if st.error != "" { st.error } else { "the stream was lost" }}")) },
+            Some(_) => {},
+        }
+        self.timed(self.client.await(id, self.by, |s, i| match s.streams.get(i) {
+            Some(x) => !x.data.is_empty() || x.ended || x.failed != "",
+            None => true,
+        }))?
+    }
+    Ok(None)
+}
+
+// The header fields that came after the response's body, once `read` gave
+// None; none before.
+pub fn trailers(self: Exchange) -> List[http.Header] {
+    let st = (self.client.hub.update)(|s| s)
+    st.streams.get(self.id).map(|x| x.trailers) ?? []
+}
+
+// Done with the exchange: forget its stream, and reset it (CANCEL) if the
+// server is still sending on it.
+pub fn end(self: Exchange) {
+    self.client.end_stream(self.id)
 }
 
 // Start a stream: pick its number and send its header block, in HEADERS
@@ -368,8 +528,8 @@ fn open_stream(self: Client, block: Bytes, last: Bool) -> Result[Int, IoError] {
 
 // Send `body` on stream `id` in DATA frames as large as the server's frame
 // size and both windows allow, waiting for WINDOW_UPDATEs when they are
-// spent. The last frame ends the stream.
-fn send_body(self: Client, id: Int, body: Bytes, by: By) -> Result[(), IoError] {
+// spent. With `last`, the last frame ends the stream.
+fn send_body(self: Client, id: Int, body: Bytes, by: By, last: Bool) -> Result[(), IoError] {
     let mut at = 0
     while at < body.len() {
         // reserve what may go now, from both windows
@@ -401,7 +561,7 @@ fn send_body(self: Client, id: Int, body: Bytes, by: By) -> Result[(), IoError] 
             })?
         } else {
             let n = st.note
-            let end = if at + n == body.len() { 1 } else { 0 }
+            let end = if last && at + n == body.len() { 1 } else { 0 }
             self.send([frame(0, end, id, body.slice(at, at + n))])?
             at = at + n
         }
