@@ -18445,14 +18445,12 @@ fn main(root: Root) -> Result[(), IoError] {
     Ok(())
 }
 |}
-     {|hello-sandbox.yaml: Sandbox hello
-hello-site.yaml: StaticSite hello
+     {|hello-site.yaml: StaticSite hello
 operator.yaml: Namespace limen-system
 operator.yaml: ServiceAccount site-operator
 operator.yaml: ClusterRole limen-site-operator
 operator.yaml: ClusterRoleBinding limen-site-operator
 operator.yaml: Deployment site-operator
-sandbox-crd.yaml: CustomResourceDefinition sandboxes.limen.dev
 staticsite-crd.yaml: CustomResourceDefinition staticsites.limen.dev
 Int(1) Seq([Str("site")])
 ["<!doctype html>", "<title>hello</title>", "<h1>Served by a Limen operator</h1>"]

@@ -238,7 +238,8 @@ shows that it can reach nothing more.
 - A kubeconfig's `tokenFile` is read again when its modified time moves
   on and after a 401, as projected tokens rotate (done).
 - `create`, which refuses a name that is taken, and `delete` with a uid,
-  which refuses an object made since (done). `examples/sandbox_operator.lmn`
+  which refuses an object made since (done). The
+  [sandbox operator](https://github.com/AlfonsoCampodonico/limen-sandbox-operator)
   uses both.
 
 Done: `site_operator.lmn` runs as a Deployment with one grant for the API

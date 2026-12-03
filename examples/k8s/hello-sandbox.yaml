@@ -1,7 +1,0 @@
-apiVersion: limen.dev/v1
-kind: Sandbox
-metadata:
-  name: hello
-spec:
-  ttlMinutes: 2
-  memory: 1Gi
