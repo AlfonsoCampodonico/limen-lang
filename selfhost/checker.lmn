@@ -645,7 +645,7 @@ fn check_var(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, n: Str, sp:
             return TErr
         },
         Some(_) if n.contains(":") && cx.mut_self(n) && !direct => {
-            let d = diag.error("E0215", sp, "`{n}` has a `mut` parameter, so it can only be called, not used as a value").note("a `mut` argument is a place, which only a direct call can pass: call `{n}(...)` by name")
+            let d = diag.error("E0215", sp, "`{n}` takes `mut self`, so it can only be called, not used as a value").note("a `mut` argument is a place, which only a direct call can pass: call `{n}(...)` by name")
             st.report(d)
             return TErr
         },
@@ -1557,7 +1557,7 @@ fn method_muts(mut st: env.State, cx: env.Cx, file: Int, t: types.Ty, name: Str)
 }
 
 fn mut_value(mut st: env.State, name: Str, nsp: ast.Span) -> types.Ty {
-    let d = diag.error("E0215", nsp, "`{name}` has a `mut` parameter, so it can only be called, not used as a value").note("a `mut` argument is a place, which only a direct call can pass: call `.{name}(...)` on the value")
+    let d = diag.error("E0215", nsp, "`{name}` takes `mut self`, so it can only be called, not used as a value").note("a `mut` argument is a place, which only a direct call can pass: call `.{name}(...)` on the value")
     st.report(d)
     TErr
 }

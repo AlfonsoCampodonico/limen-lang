@@ -12,6 +12,10 @@ let sprintf = Printf.sprintf
    then starts with
    [tls_marker], and Native links OpenSSL and pastes in the TLS core. *)
 let uses_tls = ref false
+
+(* The C functions whose first parameter is a `mut` one (a `mut self`
+   method): a `dyn` table's entry for one passes the boxed value's address. *)
+let mut_self_fns : (string, unit) Hashtbl.t = Hashtbl.create 16
 let tls_marker = "/* limen: uses tls */\n"
 
 (* Whether [text] contains [word]. *)
@@ -110,9 +114,11 @@ let rec cname c t =
       c.types <- c.types @ [ t ];
       n)
   | TParam _ | TVar _ | TErr | TLen _ -> failwith ("cgen: non-concrete type " ^ show t)
-  | TMut _ -> failwith ("internal: the C backend does not yet pass `mut` parameters of function values: " ^ show t)
+  | TMut a -> cname c a (* a `mut` parameter of a function type: a pointer to one *)
 
-let ctype c t =
+let rec ctype_mut c = function TMut a -> ctype c a ^ "*" | t -> ctype c t
+
+and ctype c t =
   match t with
   | TInt -> "int64_t"
   | TFloat -> "double"
@@ -128,6 +134,7 @@ let ctype c t =
   | TAtomic -> "WAtomic*"
   | TShared _ -> "WShared*"
   | TList _ | TMap _ -> cname c t ^ "*"
+  | TMut _ -> ctype_mut c t
   | _ -> cname c t (* structs, enums and arrays are C values *)
 
 (* ---------- literals ---------- *)
@@ -552,6 +559,24 @@ let place_ptr c line prefix (v : I.var) steps =
     (prefix ^ "0_", v.ty)
     (List.mapi (fun i s -> (i, s)) steps)
 
+(* The arguments of a call with `mut` places, as C expressions: the values
+   first, in order, so a value that names a place is retained before the
+   place is made unique, then a pointer to each place. *)
+let call_args c line a args =
+  List.iteri
+    (fun k -> function
+      | I.ByValue x ->
+        let ct = ctype c (I.atom_ty x) in
+        let ax = a x in
+        line (sprintf "  %s a%d_ = %s;" ct k ax)
+      | I.ByPlace _ -> ())
+    args;
+  List.mapi
+    (fun k -> function
+      | I.ByValue _ -> sprintf "a%d_" k
+      | I.ByPlace (v, steps) -> fst (place_ptr c line (sprintf "r%d_" k) v steps))
+    args
+
 (* Emit statements that store [rhs] into the C lvalue [dst] of type [t]. *)
 let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
   let line s = Buffer.add_string out (ind ^ s ^ "\n") in
@@ -589,32 +614,22 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
   | I.Not x -> set (sprintf "(!%s)" (a x))
   | I.Call (f, args) -> set (sprintf "%s(%s)" f (String.concat ", " (List.map a args)))
   | I.CallMut (f, args) ->
-    (* the values first, in order, so a value that names a place is
-       retained before the place is made unique; then a pointer to each
-       place *)
     line "{";
-    List.iteri
-      (fun k -> function
-        | I.ByValue x ->
-          let ct = ctype c (I.atom_ty x) in
-          let ax = a x in
-          line (sprintf "  %s a%d_ = %s;" ct k ax)
-        | I.ByPlace _ -> ())
-      args;
-    let xs =
-      List.mapi
-        (fun k -> function
-          | I.ByValue _ -> sprintf "a%d_" k
-          | I.ByPlace (v, steps) -> fst (place_ptr c line (sprintf "r%d_" k) v steps))
-        args
-    in
+    let xs = call_args c line a args in
     line (sprintf "  %s = %s(%s);" dst f (String.concat ", " xs));
     line "}"
   | I.CallClo (f, args) ->
     let fv = match f with I.V v | I.VDup v -> v | _ -> failwith "callclo" in
     let ps, r = match fv.ty with TFn (ps, r) -> (ps, r) | _ -> failwith "callclo type" in
     let sigt = sprintf "%s (*)(%s)" (ctype c r) (String.concat ", " ("WClo*" :: List.map (ctype c) ps)) in
-    set (sprintf "((%s)(%s)->fn)(%s)" sigt (var fv) (String.concat ", " (var fv :: List.map a args)))
+    if List.for_all (function I.ByValue _ -> true | I.ByPlace _ -> false) args then
+      set (sprintf "((%s)(%s)->fn)(%s)" sigt (var fv) (String.concat ", " (var fv :: List.map a (I.arg_values args))))
+    else begin
+      line "{";
+      let xs = call_args c line a args in
+      line (sprintf "  %s = ((%s)(%s)->fn)(%s);" dst sigt (var fv) (String.concat ", " (var fv :: xs)));
+      line "}"
+    end
   | I.MkDyn (t, i, x, ms) ->
     let key = cname c t ^ "_as_" ^ String.map (fun ch -> if ch = '.' || ch = '[' || ch = ']' || ch = ',' || ch = ' ' || ch = '(' || ch = ')' then '_' else ch) i in
     if not (List.exists (fun (k, _, _) -> k = key) c.dyns) then c.dyns <- c.dyns @ [ (key, t, ms) ];
@@ -677,7 +692,7 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
       List.iter (fun sym -> if not (List.mem sym c.csyms) then c.csyms <- c.csyms @ [ sym ]) Ffi.sql_syms;
       c.sql_api <- true
     in
-    match (sym, List.map a args) with
+    match (sym, List.map a (I.arg_values args)) with
     | "limen_copy", [ p; n ] -> set (sprintf "w_ffi_copy((%s).f0, %s, %s)" p n (where sp))
     | "limen_handle_new", [ p ] -> set (sprintf "w_handle_new((%s).f0)" p)
     | "limen_sql_run", [ db; text; params; mode ] ->
@@ -696,17 +711,22 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
   | I.CallC (cs, args, cbs, sp) ->
     if not (List.mem cs.sym c.csyms) then c.csyms <- c.csyms @ [ cs.sym ];
     line "{";
+    let xs = List.map (function I.ByValue x -> `Val (a x) | I.ByPlace (v, steps) -> `Place (v, steps)) args in
     let vals =
-      if cs.trusted then List.map a args
+      if cs.trusted then xs
       else
-        match List.map a args with
-        | cap :: vs ->
+        match xs with
+        | `Val cap :: vs ->
           line (sprintf "  w_foreign_check(%s, %s, %s);" cap (c_string cs.lib) (where sp));
           vs
-        | [] -> failwith "cgen: foreign call"
+        | _ -> failwith "cgen: foreign call"
     in
     let pass_foreign = List.exists (fun (_, _, _, tf) -> tf) cbs in
     let rest = ref vals and cbs = ref cbs and outs = ref [] in
+    (* `mut` parameters: a pointer to the place, a temporary of the C type
+       holding its value, and the place gets the temporary back once C
+       returns (never after a cancelled blocking call) *)
+    let backs = ref [] in
     let fixed = match cs.fixed with Some k -> k | None -> List.length cs.params in
     (* a blocking call's arguments go into its job: (field, C type, value) *)
     let fields = ref [] in
@@ -731,8 +751,22 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
               match !cbs with
               | cb :: rest -> cbs := rest; ffi_callback c cb ps r
               | [] -> failwith "cgen: foreign callback")
+            | t when p.inout ->
+              let v, steps = match !rest with `Place (v, steps) :: r -> rest := r; (v, steps) | _ -> failwith "cgen: foreign mut argument" in
+              let ptr, _ = place_ptr c line (sprintf "r%d_" i) v steps in
+              let x = ffi_arg c t (sprintf "(*%s)" ptr) (sprintf "argument `%s` of `%s`" p.name cs.sym) (where sp) in
+              if cs.blocking then begin
+                fields := (sprintf "m%d" i, ffi_ctype c t, x) :: !fields;
+                backs := (ptr, t, sprintf "j_->m%d" i) :: !backs;
+                sprintf "&j->m%d" i
+              end
+              else begin
+                line (sprintf "  %s m%d_ = %s;" (ffi_ctype c t) i x);
+                backs := (ptr, t, sprintf "m%d_" i) :: !backs;
+                sprintf "&m%d_" i
+              end
             | t ->
-              let v = match !rest with v :: r -> rest := r; v | [] -> failwith "cgen: foreign arity" in
+              let v = match !rest with `Val v :: r -> rest := r; v | _ -> failwith "cgen: foreign arity" in
               if cs.blocking then begin
                 (* a Str or Bytes is lent to C through a reference the job keeps *)
                 let x =
@@ -753,7 +787,7 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
       sprintf "%s (*)(%s)" (ffi_ctype c cs.ret)
         (if ptys = [] then "void"
          else
-           String.concat ", " (List.map (fun (p : Ffi.param) -> ffi_ctype c p.cty ^ if p.out then " *" else "") ptys)
+           String.concat ", " (List.map (fun (p : Ffi.param) -> ffi_ctype c p.cty ^ if p.out || p.inout then " *" else "") ptys)
            ^ if cs.fixed <> None then ", ..." else "")
     in
     if cs.blocking then begin
@@ -783,6 +817,7 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
       line (sprintf "  %s *j_ __attribute__((cleanup(w_block_end))) = (%s *)w_block_new(sizeof(%s), %srun);" n n n n);
       List.iter (fun (f, _, x) -> line (sprintf "  j_->%s = %s;" f x)) fields;
       line "  w_block_wait(&j_->h);";
+      List.iter (fun (ptr, t, m) -> line (sprintf "  *%s = %s;" ptr (ffi_result c t m))) (List.rev !backs);
       let vals =
         (match cs.ret with Ffi.Unit -> [] | Ffi.Str -> [ "w_block_str(&j_->h)" ] | _ -> [ ffi_result c cs.ret "j_->r" ])
         @ List.map (fun (o, t) -> ffi_result c t o) outs
@@ -799,10 +834,11 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
     if pass_foreign then begin
       line "  WFiber *cf_ = w_current();";
       line "  WCap *cfp_ = cf_->cb_foreign;";
-      line (sprintf "  cf_->cb_foreign = %s;" (List.hd (List.map a args)))
+      line (sprintf "  cf_->cb_foreign = %s;" (match xs with `Val cap :: _ -> cap | _ -> failwith "cgen: foreign call"))
     end;
     if cs.ret = Ffi.Unit then line (sprintf "  %s;" call) else line (sprintf "  %s r_ = %s;" (ffi_ctype c cs.ret) call);
     if pass_foreign then line "  cf_->cb_foreign = cfp_;";
+    List.iter (fun (ptr, t, m) -> line (sprintf "  *%s = %s;" ptr (ffi_result c t m))) (List.rev !backs);
     let vals = (if cs.ret = Ffi.Unit then [] else [ ffi_result c cs.ret "r_" ]) @ List.map (fun (o, t) -> ffi_result c t o) outs in
     (match vals with
      | [] -> line (sprintf "  %s = 0;" dst)
@@ -810,9 +846,18 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
      | vs -> line (sprintf "  %s = (%s){ %s };" dst (cname c t) (String.concat ", " vs)));
     line "}"
     end
-  | I.CallDyn (k, ps, r, recv, args) ->
+  | I.CallDyn (k, ps, r, I.ByValue recv, args) when List.for_all (function I.ByValue _ -> true | I.ByPlace _ -> false) args ->
     let sigt = sprintf "%s (*)(%s)" (ctype c r) (String.concat ", " ("WDyn*" :: List.map (ctype c) ps)) in
-    set (sprintf "((%s)(%s)->vt->m[%d])(%s)" sigt (a recv) k (String.concat ", " (a recv :: List.map a args)))
+    set (sprintf "((%s)(%s)->vt->m[%d])(%s)" sigt (a recv) k (String.concat ", " (a recv :: List.map a (I.arg_values args))))
+  | I.CallDyn (k, ps, r, recv, args) ->
+    (* a `mut self` method's entry takes the place of the `dyn` value and
+       makes the box unique before changing the value inside it *)
+    line "{";
+    let xs = call_args c line a (recv :: args) in
+    let self, rv = match (recv, xs) with I.ByPlace _, x :: _ -> ("WDyn**", "(*" ^ x ^ ")") | _, x :: _ -> ("WDyn*", x) | _ -> failwith "calldyn" in
+    let sigt = sprintf "%s (*)(%s)" (ctype c r) (String.concat ", " (self :: List.map (ctype c) ps)) in
+    line (sprintf "  %s = ((%s)%s->vt->m[%d])(%s);" dst sigt rv k (String.concat ", " xs));
+    line "}"
   | I.MkStruct (ty, args) ->
     set (if args = [] then sprintf "(%s){0}" (cname c ty) else sprintf "(%s){ %s }" (cname c ty) (String.concat ", " (List.map a args)))
   | I.MkEnum (ty, k, args) -> set (mk_enum c ty k (List.map a args))
@@ -2284,6 +2329,8 @@ let program (g : Lower.gctx) (prog : I.program) : string =
   (* bodies first: this discovers every type and literal *)
   let bodies = Buffer.create 65536 in
   Hashtbl.reset profile_ids;
+  Hashtbl.reset mut_self_fns;
+  List.iter (fun (f : I.fn) -> match f.params with (v : I.var) :: _ when v.by_ref -> Hashtbl.replace mut_self_fns f.fname () | _ -> ()) prog.fns;
   if !profile then List.iteri (fun i (f : I.fn) -> Hashtbl.replace profile_ids f.fname (i + 1)) prog.fns;
   List.iter (fun f -> fn_body c bodies f) prog.fns;
   let protos = Buffer.create 4096 in
@@ -2323,11 +2370,30 @@ let program (g : Lower.gctx) (prog : I.program) : string =
       List.iteri
         (fun k (fn, ps, r) ->
           let params = List.mapi (fun j pt -> sprintf "%s a%d" (ctype c pt) j) ps in
-          let self = if is_scalar t then p else sprintf "%s_dup(%s)" cn p in
-          Buffer.add_string dynbuf
-            (sprintf "static %s Dyn_%s_m%d(%s) { return %s(%s); }\n" (ctype c r) key k
-               (String.concat ", " ("WDyn* d" :: params)) fn
-               (String.concat ", " (self :: List.mapi (fun j _ -> sprintf "a%d" j) ps))))
+          let args = List.mapi (fun j _ -> sprintf "a%d" j) ps in
+          if Hashtbl.mem mut_self_fns fn then begin
+            (* `mut self`: the box is made unique (copied if another value
+               shares it), then the method changes the value inside it *)
+            let q = sprintf "((struct Dyn_%s*)*d)->val" key in
+            Buffer.add_string dynbuf
+              (sprintf "static %s Dyn_%s_m%d(%s) {\n" (ctype c r) key k (String.concat ", " ("WDyn** d" :: params)));
+            Buffer.add_string dynbuf "  if (!w_rc_unique(&(*d)->rc)) {\n";
+            Buffer.add_string dynbuf
+              (sprintf "    struct Dyn_%s* n_ = (struct Dyn_%s*)w_alloc_k(sizeof(struct Dyn_%s), WK_PLAIN);\n" key key key);
+            Buffer.add_string dynbuf
+              (sprintf "    n_->base.rc = 1; n_->base.vt = (*d)->vt; n_->val = %s;\n" (if is_scalar t then q else sprintf "%s_dup(%s)" cn q));
+            Buffer.add_string dynbuf "    w_set_kids(n_, w_dyn_kids);\n";
+            Buffer.add_string dynbuf "    Dyn_drop(*d);\n";
+            Buffer.add_string dynbuf "    *d = (WDyn*)n_;\n";
+            Buffer.add_string dynbuf "  }\n";
+            Buffer.add_string dynbuf (sprintf "  return %s(%s);\n}\n" fn (String.concat ", " (("&" ^ q) :: args)))
+          end
+          else
+            let self = if is_scalar t then p else sprintf "%s_dup(%s)" cn p in
+            Buffer.add_string dynbuf
+              (sprintf "static %s Dyn_%s_m%d(%s) { return %s(%s); }\n" (ctype c r) key k
+                 (String.concat ", " ("WDyn* d" :: params)) fn
+                 (String.concat ", " (self :: args))))
         ms;
       Buffer.add_string dynbuf
         (sprintf "static const struct { WVtHead h; void *m[%d]; } Dyn_%s_vt = { { Dyn_%s_drop, Dyn_%s_share, Dyn_%s_show }, { %s } };\n"

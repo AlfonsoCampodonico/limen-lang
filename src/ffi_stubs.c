@@ -98,6 +98,7 @@ value limen_ffi_abi(value unit) {
 }
 
 #define NI 24 /* integer words: registers, then the stack image */
+#define NS 64 /* out slots: 8 parameters of up to 8 words each */
 #define I24 int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, \
             int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t
 #define D8 double, double, double, double, double, double, double, double
@@ -134,6 +135,9 @@ static int limen_cb_failed;
      | APtr of string     (tag 2: a pointer to the string's bytes, NUL-terminated by OCaml)
      | ABlob of string    (tag 3: a pointer to a copy of the bytes, freed after the call)
      | AOut               (constant 0: a pointer to a fresh zeroed 8-byte slot)
+     | AInOut of int64 array (tag 4: a pointer to as many consecutive slots,
+                          holding these words: a `mut` parameter's value,
+                          read back with the out slots)
    With [copy] (a callback may run, and the OCaml heap may move while it
    does), APtr points to a copy too. Otherwise no OCaml allocation happens
    between reading a string's address and the call, so the GC cannot move it
@@ -142,6 +146,12 @@ static int64_t limen_word(value a, int copy, int64_t *slots, int *no, void **own
   if (Is_long(a)) return (int64_t)(intptr_t)&slots[(*no)++];
   switch (Tag_val(a)) {
   case 0: return Int64_val(Field(a, 0));
+  case 4: {
+    int64_t *p = &slots[*no];
+    mlsize_t n = Wosize_val(Field(a, 0));
+    for (mlsize_t k = 0; k < n && *no < NS; k++) slots[(*no)++] = Int64_val(Field(Field(a, 0), k));
+    return (int64_t)(intptr_t)p;
+  }
   case 1: { double d = Double_val(Field(a, 0)); int64_t x; memcpy(&x, &d, 8); return x; }
   case 2:
     if (!copy) return (int64_t)(intptr_t)String_val(Field(a, 0));
@@ -183,7 +193,7 @@ value limen_ffi_call(value fn, value ints, value floats, value kind, value copy)
   CAMLparam5(fn, ints, floats, kind, copy);
   int64_t iv[NI] = { 0 };
   double fv[8] = { 0 };
-  int64_t slots[NI] = { 0 };
+  int64_t slots[NS] = { 0 };
   void *owned[NI];
   int no = 0, nown = 0;
   int cp = Bool_val(copy);
@@ -239,7 +249,7 @@ value limen_ffi_call_var(value fn, value flags, value ints, value floats, value 
   CAMLparam5(fn, flags, ints, floats, kind);
   int64_t iv[NI] = { 0 };
   double fv[8] = { 0 };
-  int64_t slots[NI] = { 0 };
+  int64_t slots[NS] = { 0 };
   void *owned[NI];
   int no = 0, nown = 0;
   int fixed = Int_val(flags) & 255, cp = Int_val(flags) >> 8;
@@ -365,7 +375,7 @@ static int limen_pool_submit(limen_pjob *b) {
 typedef struct {
   limen_pjob hd;
   void *f; int fixed; int var; int kind;
-  int64_t iv[NI]; double fv[8]; int64_t slots[NI]; int no;
+  int64_t iv[NI]; double fv[8]; int64_t slots[NS]; int no;
   void *owned[NI]; int nown;
   int64_t w[16]; int nw;
   int fds[2];

@@ -1,0 +1,109 @@
+// `mut` parameters of closures, function values, interface methods
+// through a bound and through `dyn` (a `dyn` held twice is copied before
+// one of them changes), and a panic halfway through each
+struct Acc {
+    sum: Int,
+}
+
+struct Buf {
+    items: List[Int],
+}
+
+interface Sink {
+    fn write(mut self, x: Int)
+    fn count(self, mut n: Int) -> Int
+}
+
+fn write(mut self: Buf, x: Int) {
+    self.items.push(x)
+    if x < 0 {
+        panic("negative")
+    }
+}
+
+fn count(self: Buf, mut n: Int) -> Int {
+    n = n + self.items.len()
+    n
+}
+
+fn bump(mut n: Int) {
+    n = n + 1
+}
+
+fn add_to(mut a: Acc, x: Int) {
+    a.sum = a.sum + x
+}
+
+fn each(xs: List[Int], mut acc: Acc, f: fn(mut Acc, Int)) {
+    for x in xs {
+        f(mut acc, x)
+    }
+}
+
+fn fill[T: Sink](mut t: T, n: Int) {
+    for i in 0..<n {
+        t.write(i)
+    }
+}
+
+fn through(d: dyn Sink) -> Int {
+    let c = d.count
+    let mut k = 10
+    let n = c(mut k)
+    n + k
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let inc = |mut a: Int| {
+        a = a + 1
+    }
+    let mut k = 0
+    inc(mut k)
+    let mut xs = [1, 2]
+    inc(mut xs[1])
+    let g = bump
+    g(mut k)
+    g(mut xs[0])
+    out.print("{k} {xs}")
+    let mut acc = Acc { sum: 0 }
+    each([1, 2, 3], mut acc, |mut a: Acc, x: Int| {
+        a.sum = a.sum + x
+    })
+    each([4], mut acc, add_to)
+    out.print("{acc.sum}")
+    let mut b = Buf { items: [] }
+    fill(mut b, 3)
+    let mut d: dyn Sink = Buf { items: [7] }
+    fill(mut d, 2)
+    let e = d
+    d.write(9)
+    let mut j = 0
+    let n = d.count(mut j)
+    let m = e.count(mut j)
+    out.print("{b.items} {d} {e} {n} {m} {j} {through(e)}")
+    let mut ds: List[dyn Sink] = [d, e]
+    ds[1].write(5)
+    out.print("{ds}")
+    let r = catch(|| {
+        let mut f: dyn Sink = Buf { items: [] }
+        defer out.print("deferred {f}")
+        f.write(1)
+        f.write(-1)
+        0
+    })
+    let s = catch(|| {
+        let mut ys: List[Int] = []
+        let push = |mut zs: List[Int], z: Int| {
+            zs.push(z)
+            if z > 1 {
+                panic("big")
+            }
+        }
+        defer out.print("deferred {ys}")
+        push(mut ys, 1)
+        push(mut ys, 2)
+        0
+    })
+    out.print("{r} {s}")
+}

@@ -686,8 +686,6 @@ let param_defaults : (string, expr option list) Hashtbl.t = Hashtbl.create 64
    order: only for the functions and methods with at least one. *)
 let param_muts : (string, bool list) Hashtbl.t = Hashtbl.create 16
 
-let has_mut key = List.mem true (Option.value ~default:[] (Hashtbl.find_opt param_muts key))
-
 (* A method [key] whose receiver is `mut self`. *)
 let mut_self key = match Hashtbl.find_opt param_muts key with Some (true :: _) -> true | _ -> false
 
@@ -1459,7 +1457,7 @@ and check_var ctx f e n sp =
         ~notes:[ sprintf "wrap it in a closure, as in `|x| %s(foreign, x)`" n ];
       TErr
     | Some _ when String.contains n ':' && mut_self n && not direct ->
-      err ctx "E0215" sp (sprintf "`%s` has a `mut` parameter, so it can only be called, not used as a value" n)
+      err ctx "E0215" sp (sprintf "`%s` takes `mut self`, so it can only be called, not used as a value" n)
         ~notes:[ sprintf "a `mut` argument is a place, which only a direct call can pass: call `%s(...)` by name" n ];
       TErr
     | Some s ->
@@ -1944,7 +1942,7 @@ and method_muts ctx t name file =
     | _ -> [])
 
 and mut_value ctx name nsp =
-  err ctx "E0215" nsp (sprintf "`%s` has a `mut` parameter, so it can only be called, not used as a value" name)
+  err ctx "E0215" nsp (sprintf "`%s` takes `mut self`, so it can only be called, not used as a value" name)
     ~notes:[ sprintf "a `mut` argument is a place, which only a direct call can pass: call `.%s(...)` on the value" name ];
   TErr
 

@@ -20,6 +20,8 @@ V3 vt_v3_scale(V3 v, double k) { V3 r = { v.x * k, v.y * k, v.z * k }; return r;
 V4 vt_v4(double x) { V4 r = { x, x * 2, x * 3, x * 4 }; return r; }
 NX vt_nx(NX a, int64_t m) { NX r = { a.n * m, a.x * (double)m }; return r; }
 XK vt_xk(XK a) { XK r = { a.x + 1, a.k * 2 }; return r; }
+/* `mut` parameters: each field read and written through the pointer */
+void vt_big_bump(Big *b, int32_t *d) { b->a += *d; b->b *= *d; b->on = !b->on; b->h = (char *)b->h + *d; b->x /= *d; *d = -*d; }
 Big vt_big(Big b, int32_t d) {
   Big r = { b.a + d, b.b * d, !b.on, (char *)b.h + d, b.x / d };
   return r;
@@ -62,6 +64,8 @@ void vt_times(void (*f)(int64_t), int64_t n) { for (int64_t i = 1; i <= n; i++) 
 int64_t vt_slow_len(const char *s, int64_t ms) { usleep((useconds_t)(ms * 1000)); return (int64_t)strlen(s); }
 int64_t vt_slow_out(int64_t ms, int64_t *out) { usleep((useconds_t)(ms * 1000)); *out = ms * 2; return ms; }
 const char *vt_slow_name(int64_t ms) { usleep((useconds_t)(ms * 1000)); return "slow"; }
+/* a `mut` parameter: read and written through a pointer, after the wait */
+int64_t vt_slow_inc(int64_t ms, int64_t *n) { usleep((useconds_t)(ms * 1000)); *n += 1; return ms; }
 /* sleeps like vt_slow_len, counting the calls in C at once: the most there
    have been since the last vt_sleepers_peak, which resets it */
 static int vt_sleepers, vt_sleepers_max;

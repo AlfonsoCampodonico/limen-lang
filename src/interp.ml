@@ -1437,7 +1437,7 @@ end
    generic stub in ffi_stubs.c. The native backend links the same libraries
    and calls each function through its prototype. *)
 module Foreign = struct
-  type carg = AInt of int64 | AFloat of float | APtr of string | ABlob of string | AOut
+  type carg = AInt of int64 | AFloat of float | APtr of string | ABlob of string | AOut | AInOut of int64 array
 
   external dl_open : string -> nativeint * string = "limen_ffi_open"
   external dl_sym : nativeint -> string -> nativeint = "limen_ffi_sym"
@@ -1908,7 +1908,7 @@ module Foreign = struct
 
   (* [call name args] calls the top-level function [name], [fns] finds its
      declaration, and [structs] a struct's. *)
-  let invoke ~call ~fns ~structs (d : fn_decl) args sp =
+  let invoke ?(cells = []) ~call ~fns ~structs (d : fn_decl) args sp =
     let cs = match Ffi.of_decl ~structs d with Ok cs -> cs | Error _ -> failwith "internal: foreign signature" in
     let cap, args =
       if cs.trusted then (VUnit, args)
@@ -1939,6 +1939,20 @@ module Foreign = struct
       match (ps, args) with
       | [], _ -> []
       | (p : Ffi.param) :: ps, _ when p.out -> Word AOut :: conv ps args
+      | (p : Ffi.param) :: ps, a :: args when p.inout ->
+        (* `mut p`: a pointer to slots holding the place's value, read back
+           after the call *)
+        let w =
+          match (p.cty, a) with
+          | Ffi.Int, VInt n -> [| n |]
+          | Ffi.Int32, VInt n -> [| int32_arg n (sprintf "argument `%s` of `%s`" p.name cs.sym) sp |]
+          | Ffi.Float, VFloat x -> [| Int64.bits_of_float x |]
+          | Ffi.Bool, VBool b -> [| (if b then 1L else 0L) |]
+          | Ffi.Handle, VStruct (_, [ (_, VInt n) ]) -> [| n |]
+          | Ffi.Struct (n, fs), v -> let b = struct_bytes n fs v sp in Array.init ((Bytes.length b + 7) / 8) (word b)
+          | _ -> failwith "internal: a foreign `mut` argument"
+        in
+        Word (AInOut w) :: conv ps args
       | p :: ps, a :: args ->
         let c =
           match (p.cty, a) with
@@ -2029,8 +2043,32 @@ module Foreign = struct
         [ struct_of_bytes n fs b ]
       | t -> [ of_raw t words.(0) ]
     in
-    let out_tys = List.filter_map (fun (p : Ffi.param) -> if p.out then Some p.cty else None) cs.params in
-    let outs = List.mapi (fun i t -> of_raw t outs.(i)) out_tys in
+    (* the out slots, then each `mut` parameter's slots, in order *)
+    let k = ref 0 in
+    let inouts = ref [] in
+    let outs =
+      List.filter_map
+        (fun (p : Ffi.param) ->
+          if p.out then (incr k; Some (of_raw p.cty outs.(!k - 1)))
+          else if p.inout then begin
+            let v =
+              match p.cty with
+              | Ffi.Struct (n, fs) ->
+                let _, size = Ffi.layout fs in
+                let nw = (size + 7) / 8 in
+                let b = Bytes.make (8 * nw) '\000' in
+                for i = 0 to nw - 1 do Bytes.set_int64_le b (8 * i) outs.(!k + i) done;
+                k := !k + nw;
+                struct_of_bytes n fs b
+              | t -> incr k; of_raw t outs.(!k - 1)
+            in
+            inouts := v :: !inouts;
+            None
+          end
+          else None)
+        cs.params
+    in
+    if cells <> [] then List.iter2 (fun c v -> c := v) cells (List.rev !inouts);
     match ret @ outs with
     | [] -> VUnit
     | [ v ] -> v
@@ -2282,13 +2320,32 @@ let rec eval rt env e : value =
   | EMut _ -> failwith "internal: a mut argument outside a call"
   | ECall (c, args) when List.exists is_mut args ->
     (* a call with `mut` arguments: never kept, since it changes the caller *)
-    let d =
+    let fv =
       match c.ecallee with
-      | Some d -> d
-      | None -> ( match eval rt env c with VFn n -> Hashtbl.find rt.fns n | _ -> failwith "internal: a mut call of a value")
+      | Some d -> `Fn d
+      | None -> ( match eval rt env c with VFn n -> `Fn (Hashtbl.find rt.fns n) | v -> `Value v)
     in
-    if d.fn_foreign <> None then failwith "internal: the interpreter does not yet pass `mut` arguments to C";
-    mut_call rt d (List.map (arg_cell rt env) args)
+    (match fv with
+     | `Fn d when d.fn_foreign <> None ->
+       (* C gets each `mut` place's value in a temporary and the place gets
+          the temporary back once C returns; a cancelled blocking call
+          leaves the place as it was *)
+       let cells = List.map (arg_cell rt env) args in
+       let muts = List.filter_map (fun ((a : expr), (c, _)) -> if is_mut a then Some c else None) (List.combine args cells) in
+       Fun.protect ~finally:(fun () -> List.iter (fun (_, back) -> back ()) cells) (fun () ->
+           Foreign.invoke ~cells:muts d (List.map (fun (c, _) -> settle c) cells) e.espan
+             ~call:(fun m args -> call_fn rt (Hashtbl.find rt.fns m) args)
+             ~fns:(Hashtbl.find rt.fns) ~structs:(Hashtbl.find_opt rt.structs))
+     | `Fn d -> mut_call rt d (List.map (arg_cell rt env) args)
+     | `Value (VClosure (ps, body, cenv)) ->
+       (* a closure's parameters are bound to the cells, as a function's are *)
+       let cells = List.map (arg_cell rt env) args in
+       Fun.protect ~finally:(fun () -> List.iter (fun (_, back) -> back ()) cells) (fun () ->
+           checkpoint ();
+           let sc = scope () in
+           List.iter2 (fun p (c, _) -> sc.vars <- (p, c) :: sc.vars) ps cells;
+           try eval rt (sc :: cenv) body with Return v -> v)
+     | `Value _ -> failwith "internal: a mut call of a value")
   | EMethod (recv, name, _, args) when is_mut recv || List.exists is_mut args ->
     let recv = arg_cell rt env recv in
     let args = List.map (arg_cell rt env) args in

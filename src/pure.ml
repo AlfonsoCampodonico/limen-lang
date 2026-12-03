@@ -129,7 +129,9 @@ let analyse (p : program) : (string, info) Hashtbl.t =
           (* a function parameter is only called or passed on *)
           (match (s, rhs_of s) with
            | Set (v, _, _), _ when List.exists (fun (c : var) -> c.id = v.id) cbs -> ok := false
-           | _, Some (CallClo (c, args)) -> if not (is_cb c) || List.exists is_cb args then ok := false
+           | _, Some (CallClo (c, args)) ->
+             let args = List.map (function ByValue a -> a | ByPlace (v, _) -> V v) args in
+             if not (is_cb c) || List.exists is_cb args then ok := false
            | _, Some (Call _ | CallMut _) -> () (* where the callee takes a function: checked below *)
            | _ -> if List.exists is_cb (stmt_atoms s) then ok := false);
           match rhs_of s with

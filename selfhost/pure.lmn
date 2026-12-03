@@ -202,7 +202,13 @@ pub fn analyse(p: ir.Program) -> Map[Str, Info] {
             // a function parameter is only called or passed on
             let escapes = match (s, rhs_of(s)) {
                 (Set(v, _, _), _) if cbs.contains(v.id) => true,
-                (_, Some(CallClo(c, args))) => !is_cb(c) || args.any(is_cb),
+                (_, Some(CallClo(c, args))) => {
+                    let shown = args.map(|x| match x {
+                        ByValue(a) => a,
+                        ByPlace(v, _) => V(v),
+                    })
+                    !is_cb(c) || shown.any(is_cb)
+                },
                 // where the callee takes a function: checked below
                 (_, Some(Call(..))) | (_, Some(CallMut(..))) => false,
                 _ => stmt_atoms(s).any(is_cb),

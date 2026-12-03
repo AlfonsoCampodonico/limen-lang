@@ -34,7 +34,7 @@ type rhs =
   | Not of atom
   | Call of string * atom list (* consumed *)
   | CallMut of string * arg list (* values consumed, places borrowed and changed *)
-  | CallClo of atom * atom list (* closure borrowed, args consumed *)
+  | CallClo of atom * arg list (* closure borrowed, values consumed, places borrowed and changed *)
   | Prim of string * ty * atom list * Span.t (* builtin method on receiver type; borrowed *)
   | MkStruct of ty * atom list (* consumed *)
   | MkEnum of ty * int * atom list (* consumed *)
@@ -64,10 +64,14 @@ type rhs =
          operation done, or -1 for `_`. Channels borrowed, send values consumed. *)
   | SelGot of int * int * ty (* the Option a receive in select [n], operation [i], produced *)
   | Catch of atom * ty (* call a closure (borrowed) under a panic boundary; ty is its result type *)
-  | CallDyn of int * ty list * ty * atom * atom list (* method index, params, result, receiver (borrowed), args (consumed) *)
-  | CallC of Ffi.csig * atom list * (string * string * Span.t * bool) list * Span.t
+  | CallDyn of int * ty list * ty * arg * arg list
+      (* method index, params, result, receiver, args (values consumed,
+         places borrowed and changed). The receiver is a value, borrowed,
+         or for a `mut self` method a place *)
+  | CallC of Ffi.csig * arg list * (string * string * Span.t * bool) list * Span.t
       (* a foreign C function; the Foreign capability first, then the
-         non-Out arguments that are not callbacks; all borrowed. Then the
+         non-Out arguments that are not callbacks; all borrowed, each `mut`
+         one a place C changes through a temporary. Then the
          callbacks, in order: each top-level function's C name, its Limen
          name, where it is declared, and whether it takes the call's
          Foreign first. *)
@@ -113,9 +117,15 @@ and mutation =
 let step_atoms steps = List.filter_map (function PIndex (a, _) | PIndexU a | PKey (a, _) -> Some a | PField _ -> None) steps
 
 (* The variables whose places a call with `mut` arguments changes. *)
+let arg_places args = List.filter_map (function ByPlace (v, _) -> Some v | ByValue _ -> None) args
+
 let place_roots = function
-  | CallMut (_, args) -> List.filter_map (function ByPlace (v, _) -> Some v | ByValue _ -> None) args
+  | CallMut (_, args) | CallClo (_, args) | CallC (_, args, _, _) -> arg_places args
+  | CallDyn (_, _, _, recv, args) -> arg_places (recv :: args)
   | _ -> []
+
+let arg_values args = List.filter_map (function ByValue a -> Some a | ByPlace _ -> None) args
+let arg_borrows args = List.concat_map (function ByValue _ -> [] | ByPlace (v, steps) -> V v :: step_atoms steps) args
 
 let mut_atoms = function MSet a | MPush a | MRemove a -> [ a ] | MPut (k, v) -> [ k; v ]
 
@@ -136,21 +146,20 @@ type program = { fns : fn list; main : string; main_takes_root : bool; main_ret 
 let consumed = function
   | Atom a -> [ a ]
   | Call (_, args) -> args
-  | CallMut (_, args) -> List.filter_map (function ByValue a -> Some a | ByPlace _ -> None) args
-  | CallClo (_, args) -> args
+  | CallMut (_, args) | CallClo (_, args) -> arg_values args
   | MkStruct (_, xs) | MkEnum (_, _, xs) | MkList (_, xs) | MkClosure (_, _, xs) -> xs
   | Spawn (_, c, _, _) -> [ c ]
   | ChanSend (_, v, _) -> [ v ]
   | MkDyn (_, _, a, _) -> [ a ]
   | Select (_, ops, _, _) -> List.filter_map (function SSend (_, v, _, _) -> Some v | SRecv _ | SAfter _ -> None) ops
-  | CallDyn (_, _, _, _, args) -> args
+  | CallDyn (_, _, _, _, args) -> arg_values args
   | _ -> []
 
 let borrowed = function
   | Atom _ | Call _ | MkStruct _ | MkEnum _ | MkList _ | MkClosure _ -> []
-  | CallMut (_, args) -> List.concat_map (function ByValue _ -> [] | ByPlace (v, steps) -> V v :: step_atoms steps) args
-  | CallClo (c, _) -> [ c ]
-  | CallDyn (_, _, _, r, _) -> [ r ]
+  | CallMut (_, args) -> arg_borrows args
+  | CallClo (c, args) -> c :: arg_borrows args
+  | CallDyn (_, _, _, r, args) -> arg_values [ r ] @ arg_borrows (r :: args)
   | Catch (c, _) -> [ c ]
   | Select (_, ops, _, _) ->
     List.concat_map (function SSend (c, _, _, g) | SRecv (c, _, g) -> [ c; g ] | SAfter (c, ms, g) -> [ c; ms; g ]) ops
@@ -159,7 +168,7 @@ let borrowed = function
   | Bin (_, _, a, b, _) -> [ a; b ]
   | Neg (_, a) | Not a -> [ a ]
   | Prim (_, _, xs, _) -> xs
-  | CallC (_, xs, _, _) -> xs
+  | CallC (_, xs, _, _) -> arg_values xs @ arg_borrows xs
   | Get (a, _, steps) -> a :: List.filter_map (function PIndex (i, _) | PIndexU i | PKey (i, _) -> Some i | PField _ -> None) steps
   | Payload (a, _, _, _) | IsTag (a, _, _) | PatTest (a, _, _) -> [ a ]
   | Interp ps -> List.filter_map (function IVal (a, _) | IValQ (a, _) -> Some a | IStr _ -> None) ps

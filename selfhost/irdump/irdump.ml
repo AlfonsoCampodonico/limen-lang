@@ -73,16 +73,17 @@ let sel = function
   | SSend (c, v, t, g) -> Printf.sprintf "send %s %s: %s if %s" (atom c) (atom v) (show t) (atom g)
   | SAfter (c, ms, g) -> Printf.sprintf "after %s %s if %s" (atom c) (atom ms) (atom g)
 
+let arg = function ByValue a -> atom a | ByPlace (v, ss) -> "mut " ^ var v ^ steps ss
+let args_of args = String.concat ", " (List.map arg args)
+
 let rhs = function
   | Atom a -> atom a
   | Bin (op, t, a, b, sp) -> Printf.sprintf "bin %s %s %s, %s %s" (Astdump.op op) (show t) (atom a) (atom b) (span sp)
   | Neg (t, a) -> Printf.sprintf "neg %s %s" (show t) (atom a)
   | Not a -> "not " ^ atom a
   | Call (f, args) -> Printf.sprintf "call %s(%s)" f (atoms args)
-  | CallMut (f, args) ->
-    let arg = function ByValue a -> atom a | ByPlace (v, ss) -> "mut " ^ var v ^ steps ss in
-    Printf.sprintf "call %s(%s)" f (String.concat ", " (List.map arg args))
-  | CallClo (c, args) -> Printf.sprintf "callclo %s(%s)" (atom c) (atoms args)
+  | CallMut (f, args) -> Printf.sprintf "call %s(%s)" f (args_of args)
+  | CallClo (c, args) -> Printf.sprintf "callclo %s(%s)" (atom c) (args_of args)
   | Prim (n, t, args, sp) -> Printf.sprintf "prim %s %s(%s) %s" n (show t) (atoms args) (span sp)
   | MkStruct (t, xs) -> Printf.sprintf "struct %s(%s)" (show t) (atoms xs)
   | MkEnum (t, k, xs) -> Printf.sprintf "enum %s #%d(%s)" (show t) k (atoms xs)
@@ -108,10 +109,10 @@ let rhs = function
   | Select (n, ops, dflt, sp) -> Printf.sprintf "select %d [%s] default=%b %s" n (String.concat "; " (List.map sel ops)) dflt (span sp)
   | SelGot (n, i, t) -> Printf.sprintf "selgot %d %d: %s" n i (show t)
   | Catch (c, t) -> Printf.sprintf "catch %s: %s" (atom c) (show t)
-  | CallDyn (k, ps, rt, recv, args) -> Printf.sprintf "calldyn #%d (%s) -> %s %s(%s)" k (types_of ps) (show rt) (atom recv) (atoms args)
+  | CallDyn (k, ps, rt, recv, args) -> Printf.sprintf "calldyn #%d (%s) -> %s %s(%s)" k (types_of ps) (show rt) (arg recv) (args_of args)
   | CallC (s, args, cbs, sp) ->
     let callbacks = String.concat "; " (List.map (fun (c, n, csp, f) -> Printf.sprintf "%s %s %s foreign=%b" c n (span csp) f) cbs) in
-    Printf.sprintf "callc %s (%s) [%s] %s" (csig s) (atoms args) callbacks (span sp)
+    Printf.sprintf "callc %s (%s) [%s] %s" (csig s) (args_of args) callbacks (span sp)
 
 let mutation = function
   | MSet a -> "= " ^ atom a
