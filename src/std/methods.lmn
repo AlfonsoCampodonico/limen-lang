@@ -307,6 +307,44 @@ fn tally[T: Key](self: List[T]) -> Map[T, Int] {
     m
 }
 
+// ---------- List: sorted lists and changes ----------
+
+// The first index at which `pred` is false, for a list in which it is true
+// up to some point and false from there on (a list sorted by what `pred`
+// tests). O(log n). `xs.partition_point(|y| y < x)` is where `x` goes to
+// keep `xs` sorted.
+fn partition_point[T](self: List[T], pred: fn(T) -> Bool) -> Int {
+    let mut lo = 0
+    let mut hi = self.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if pred(self[mid]) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+// The index of the first item equal to `x` in a sorted list, or `None`.
+// O(log n).
+fn binary_search[T: Ordered](self: List[T], x: T) -> Option[Int] {
+    let i = self.partition_point(|y| y < x)
+    if i < self.len() && self[i] == x { Some(i) } else { None }
+}
+
+// Takes the last item off the list, or `None` when it is empty. O(1).
+fn pop[T](mut self: List[T]) -> Option[T] {
+    let n = self.len()
+    if n == 0 {
+        return None
+    }
+    let x = self[n - 1]
+    self.truncate(n - 1)
+    Some(x)
+}
+
 // ---------- Map ----------
 
 fn map_values[K: Key, V, U](self: Map[K, V], f: fn(V) -> U) -> Map[K, U] {

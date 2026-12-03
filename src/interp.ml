@@ -2602,6 +2602,33 @@ let rec eval rt env e : value =
     b.items.(b.len) <- v;
     b.len <- b.len + 1;
     VUnit
+  | EMethod ({ edesc = EVar n; _ }, "truncate", _, [ arg ]) when (match find_var env n with Some { contents = VList _ | VBuf _ } -> true | _ -> false) -> (
+    (* in place, keeping the room, as natively *)
+    match eval rt env arg with
+    | VInt k ->
+      let r = Option.get (find_var env n) in
+      let len = match !r with VBuf b -> b.len | VList a -> Array.length a | _ -> 0 in
+      if k < 0L || k > Int64.of_int len then raise (Panic (Core.msg_list_truncate k len, e.espan));
+      let k = Int64.to_int k in
+      if k < len then begin
+        let b = own r in
+        Array.fill b.items k (b.len - k) VUnit;
+        b.len <- k
+      end;
+      VUnit
+    | _ -> failwith "internal: truncate")
+  | EMethod (recv, "truncate", _, [ arg ]) when (match Types.repr recv.ety with TList _ -> true | _ -> false) ->
+    (* the place first, then the argument *)
+    let root, path = place rt env recv in
+    let k = match eval rt env arg with VInt k -> k | _ -> failwith "internal: truncate" in
+    place_set rt root path (fun cur ->
+        match cur () with
+        | VList arr ->
+          let len = Array.length arr in
+          if k < 0L || k > Int64.of_int len then raise (Panic (Core.msg_list_truncate k len, e.espan));
+          VList (Array.sub arr 0 (Int64.to_int k))
+        | _ -> failwith "internal: truncate");
+    VUnit
   | EMethod (recv, "push", _, [ arg ]) ->
     (* the place first, then the argument *)
     let root, path = place rt env recv in

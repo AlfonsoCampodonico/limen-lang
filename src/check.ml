@@ -844,7 +844,7 @@ let bytes_mutators = [ "push"; "push_all"; "truncate"; "clear"; "reserve" ] @ Li
 (* Whether built-in method [m] of a value of type [t] changes its receiver. *)
 let mutator m t =
   match (m, t) with
-  | "push", TList _ | "remove", TMap _ -> true
+  | ("push" | "truncate"), TList _ | "remove", TMap _ -> true
   | m, TBytes -> List.mem m bytes_mutators
   | _ -> false
 
@@ -887,7 +887,7 @@ let build_methods (t : ty) : (string * (unit -> ty list * ty)) list =
   (* the types of a type with parameters are built only for the method asked for *)
   | TList a ->
     [ ("len", fun () -> ([], TInt)); ("is_empty", fun () -> ([], TBool)); ("get", fun () -> ([ TInt ], opt a)); ("first", fun () -> ([], opt a));
-      ("last", fun () -> ([], opt a)); ("push", fun () -> ([ a ], TUnit)); ("contains", fun () -> ([ a ], TBool));
+      ("last", fun () -> ([], opt a)); ("push", fun () -> ([ a ], TUnit)); ("truncate", fun () -> ([ TInt ], TUnit)); ("contains", fun () -> ([ a ], TBool));
       ("reverse", fun () -> ([], TList a)); ("sort", fun () -> ([], TList a)); ("take", fun () -> ([ TInt ], TList a));
       ("skip", fun () -> ([ TInt ], TList a)); ("filter", fun () -> ([ TFn ([ a ], TBool) ], TList a));
       ("map", fun () -> let u = fresh () in ([ TFn ([ a ], u) ], TList u));

@@ -54,6 +54,8 @@ enum Leaf {
     LRemove(eval_value.Value),
     // a change to Bytes (ir.MBytes), already checked
     LBytes(Str, List[eval_value.Value]),
+    // a list's first n items, already checked
+    LTruncate(Int),
 }
 
 struct Ev {
@@ -391,11 +393,22 @@ fn stmt(mut self: Ev, mut env: Map[Int, eval_value.Value], s: ir.Stmt) -> Flow {
                 MPut(k, x) => LPut(atom(env, k), atom(env, x)),
                 MRemove(k) => LRemove(atom(env, k)),
                 MBytes(n, xs, _) => LBytes(n, atoms(env, xs)),
+                MTruncate(k, _) => LTruncate(eval_value.int_of(atom(env, k))),
             }
             match self.place(env, v, steps) {
                 Ok(hops) => {
                     // a change to Bytes panics before it changes anything
                     match m {
+                        MTruncate(k, sp) => {
+                            let n = match self.get(env, env[v.id], steps) {
+                                Ok(cur) => eval_value.list_of(cur).len(),
+                                Err(_) => 0,
+                            }
+                            let k = eval_value.int_of(atom(env, k))
+                            if k < 0 || k > n {
+                                return self.panic_at("cannot truncate a list of length {n} to {k}", sp)
+                            }
+                        },
                         MBytes(n, xs, sp) => {
                             let fault = match self.get(env, env[v.id], steps) {
                                 Ok(cur) => eval_prims.bytes_fault(eval_value.bytes_of(cur), n, atoms(env, xs)),
@@ -505,6 +518,7 @@ fn set_at(v: eval_value.Value, hops: List[Hop], i: Int, leaf: Leaf) -> eval_valu
                 VMap(m)
             },
             LBytes(n, args) => VBytes(eval_prims.bytes_change(eval_value.bytes_of(v), n, args)),
+            LTruncate(k) => VList(eval_value.list_of(v).take(k)),
         }
     }
     match (hops[i], v) {

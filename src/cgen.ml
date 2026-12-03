@@ -1580,6 +1580,7 @@ and stmt c out ind (s : I.stmt) =
        line (sprintf "  %s_push%s(%s, %s);" (cname c t) (if unchecked then "_u" else "") p (atom c x))
      | I.MPut (k, x) -> line (sprintf "  %s_put(%s, %s, %s);" (cname c t) p (atom c k) (atom c x))
      | I.MRemove k -> line (sprintf "  %s_remove(%s, %s);" (cname c t) p (atom c k))
+     | I.MTruncate (n, sp) -> line (sprintf "  %s_truncate(%s, %s, %s);" (cname c t) p (atom c n) (where sp))
      | I.MBytes (n, xs, sp) ->
        (* the arguments are borrowed: a retained one is passed as it is,
           a moved one is released after *)

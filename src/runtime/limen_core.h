@@ -370,6 +370,10 @@ LC_FN size_t lc_msg_bytes_truncate(char *out, size_t cap, int64_t n, int64_t len
   int k = snprintf(out, cap, "cannot truncate bytes of length %lld to %lld", (long long)len, (long long)n);
   return k < 0 ? 0 : (size_t)k;
 }
+LC_FN size_t lc_msg_list_truncate(char *out, size_t cap, int64_t n, int64_t len) {
+  int k = snprintf(out, cap, "cannot truncate a list of length %lld to %lld", (long long)len, (long long)n);
+  return k < 0 ? 0 : (size_t)k;
+}
 /* bytes_of's length and reserve's count. */
 LC_FN size_t lc_msg_bytes_count(char *out, size_t cap, int64_t n) {
   int k = snprintf(out, cap, "byte count %lld is negative", (long long)n);

@@ -80,6 +80,7 @@ external msg_bytes_index : int64 -> int -> string = "limen_core_msg_bytes_index"
 external msg_byte_range : int64 -> string = "limen_core_msg_byte_range"
 external msg_bytes_span : int64 -> int -> int -> string = "limen_core_msg_bytes_span"
 external msg_bytes_truncate : int64 -> int -> string = "limen_core_msg_bytes_truncate"
+external msg_list_truncate : int64 -> int -> string = "limen_core_msg_list_truncate"
 external msg_bytes_count : int64 -> string = "limen_core_msg_bytes_count"
 
 (* "key <k> is not in the map", [k] being the key as the backend prints it. *)

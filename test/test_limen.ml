@@ -1660,6 +1660,8 @@ fn main(root: Root) {
   panics "bytes-push-value" (main_wrap "    let mut b = bytes([])\n    b.push(256)") "byte 256 is out of range 0 to 255";
   panics "bytes-truncate-over" (main_wrap "    let mut b = bytes([1, 2])\n    b.truncate(3)") "cannot truncate bytes of length 2 to 3";
   panics "bytes-truncate-negative" (main_wrap "    let mut b = bytes([1, 2])\n    b.truncate(-1)") "cannot truncate bytes of length 2 to -1";
+  panics "list-truncate-over" (main_wrap "    let mut xs = [1, 2]\n    xs.truncate(3)") "cannot truncate a list of length 2 to 3";
+  panics "list-truncate-negative" (main_wrap "    let mut xs = [1, 2]\n    xs.truncate(-1)") "cannot truncate a list of length 2 to -1";
   panics "bytes-reserve-negative" (main_wrap "    let mut b = bytes([1, 2])\n    b.reserve(-1)") "byte count -1 is negative";
   panics "bytes-of-negative" (main_wrap "    let b = bytes_of(0, -3)\n    out.print(\"{b}\")") "byte count -3 is negative";
   panics "bytes-of-value" (main_wrap "    let b = bytes_of(300, 2)\n    out.print(\"{b}\")") "byte 300 is out of range 0 to 255";
@@ -8391,6 +8393,84 @@ rapid: true
 |v} in
   out "http2-server" ~grants:tls_grants h2s_src h2s_want;
   check_tsan "http2-server" ~grants:tls_grants h2s_src h2s_want;
+  (* ---------- List: pop, truncate, binary_search, partition_point ---------- *)
+  out "list-pop-search" {v|struct S {
+    items: List[Str],
+    n: Int,
+}
+
+struct Task {
+    due: Int,
+    name: Str,
+}
+
+fn drop_last(mut xs: List[Int]) -> Option[Int] {
+    xs.pop()
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut xs = [1, 3, 3, 5, 8]
+    let keep = xs
+    out.print("pop: {xs.pop()} {xs} {xs.pop()} {xs} kept {keep}")
+    xs.truncate(1)
+    xs.push(7)
+    xs.truncate(2)
+    xs.truncate(0)
+    xs.push(4)
+    out.print("truncate: {xs} kept {keep}")
+    let mut s = S { items: ["a", "b", "c"], n: 0 }
+    s.items.truncate(2)
+    out.print("field: {s.items.pop()} {s.items} {s.items.pop()} {s.items.pop()} {s.items}")
+    let mut ys = [9, 8]
+    out.print("mut param: {drop_last(mut ys)} {ys}")
+    let mut stack: List[Int] = []
+    for i in 0..<5000 {
+        stack.push(i)
+    }
+    let mut total = 0
+    while true {
+        match stack.pop() {
+            Some(x) => {
+                total = total + x
+            },
+            None => {
+                break
+            },
+        }
+    }
+    out.print("stack: {total} {stack.len()}")
+    let sorted = [1, 3, 3, 5, 8]
+    out.print("search: {[0, 1, 3, 4, 8, 9].map(|x| sorted.binary_search(x))}")
+    out.print("point: {[0, 1, 3, 4, 8, 9].map(|x| sorted.partition_point(|y| y < x))}")
+    let empty: List[Int] = []
+    out.print("empty: {empty.binary_search(1)} {empty.partition_point(|y| y < 1)}")
+    out.print("strings: {["ant", "bee", "cat"].binary_search("bee")} {["ant", "bee", "cat"].binary_search("ape")}")
+    let tasks = [Task { due: 1, name: "a" }, Task { due: 3, name: "b" }, Task { due: 3, name: "c" }, Task { due: 7, name: "d" }]
+    out.print("by key: {tasks.partition_point(|t| t.due < 3)} {tasks.partition_point(|t| t.due <= 3)}")
+    // a pseudo-random sorted list, against a linear search
+    let mut seed = 7
+    let mut big: List[Int] = []
+    for _ in 0..<2000 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        big.push(seed % 500)
+    }
+    let big = big.sort()
+    let agree = (0..<510).all(|x| big.binary_search(x) == big.with_index().find(|p| p.1 == x).map(|p| p.0) && big.partition_point(|y| y < x) == big.count(|y| y < x))
+    out.print("agrees: {agree}")
+}
+|v} {v|pop: Some(8) [1, 3, 3, 5] Some(5) [1, 3, 3] kept [1, 3, 3, 5, 8]
+truncate: [4] kept [1, 3, 3, 5, 8]
+field: Some("b") ["a"] Some("a") None []
+mut param: Some(8) [9]
+stack: 12497500 0
+search: [None, Some(0), Some(1), None, Some(4), None]
+point: [0, 0, 1, 3, 4, 5]
+empty: None 0
+strings: Some(1) None
+by key: 1 3
+agrees: true
+|v};
   (* ---------- collections: Heap, Deque and Set, checked against sort and
      a list model; and the values stay values ---------- *)
   out "collections" {v|use collections
