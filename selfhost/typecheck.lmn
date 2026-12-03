@@ -640,6 +640,9 @@ fn iface_methods(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[a
             }
             seen.push(m.name)
             cx.param_names[f.name + "::" + m.name] = m.params.map(|p| p.name)
+            if f.mut_self.contains(m.name) {
+                cx.iface_mut_self[f.name + "::" + m.name] = true
+            }
             // OCaml makes the pair (params, result) result first
             let ret = match m.ret {
                 Some(te) => st.resolve(cx, genv, te),
@@ -648,7 +651,7 @@ fn iface_methods(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[a
             let mut ps: List[types.Ty] = []
             for p in m.params {
                 let t = st.resolve(cx, genv, p.ty)
-                ps.push(t)
+                ps.push(if p.mutable { TMut(t) } else { t })
             }
             ms.push(env.IfaceMethod { name: m.name, params: ps, ret })
         }
@@ -934,6 +937,14 @@ fn signatures(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[ast.
                 }
                 match ffi.of_decl(d, cx.structs) {
                     Ok(cs) => {
+                        // its `mut` parameters, among those a call passes
+                        if !cx.fns.contains(d.name) && cs.params.any(|p| p.inout) {
+                            let shown = cs.params.filter(|p| !p.out)
+                            let lead_mut: List[Bool] = if cs.trusted { [] } else { [false] }
+                            let lead_name: List[Str] = if cs.trusted { [] } else { ["foreign"] }
+                            cx.param_muts[d.name] = lead_mut + shown.map(|p| p.inout)
+                            cx.foreign_names[d.name] = lead_name + shown.map(|p| p.name)
+                        }
                         ps = ffi.visible_params(cs)
                         ret = ffi.result_ty(cs)
                     },

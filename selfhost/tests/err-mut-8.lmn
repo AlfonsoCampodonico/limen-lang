@@ -1,4 +1,0 @@
-interface I {
-    fn f(mut self)
-}
-fn main(root: Root) {}

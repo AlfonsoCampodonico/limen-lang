@@ -14,6 +14,7 @@
      Bytes          const void *    likewise; pass the length yourself
      Handle         void *          an opaque pointer, `Handle { addr }` in Limen
      Out[T]         T *             T is Int, Int32, Float or Handle: an out-parameter
+     mut p: T       T *             T is Int, Int32, Float, Bool, Handle or a C struct: in and out
      a C struct     struct { ... }  declared in the block, passed and returned by value
      fn(A) -> R     function ptr    a callback: a top-level Limen function C calls
      Kept[fn(A)]    function ptr    a callback C keeps: a channel each call sends A on
@@ -44,7 +45,9 @@ type cty =
       (* a callback C may keep and call at any time, from any thread: each
          call sends its arguments on a channel, and returns nothing *)
 
-type param = { name : string; cty : cty; out : bool }
+(* [inout]: declared `mut p: T`, so C gets a `T *` to a copy of the
+   caller's place, which it reads and may write. *)
+type param = { name : string; cty : cty; out : bool; inout : bool }
 
 (* [trusted]: from a standard library module trusted to call C (see
    Ast.foreign); no Foreign capability is passed or checked. [fixed]: for a
@@ -105,7 +108,7 @@ let c_name = function
 let counts (ps : param list) =
   List.fold_left
     (fun (i, f) p ->
-      if p.out then (i + 1, f)
+      if p.out || p.inout then (i + 1, f)
       else
         match p.cty with
         | Float -> (i, f + 1)
@@ -265,8 +268,11 @@ let of_decl ?(structs : string -> Ast.struct_decl option = fun _ -> None) (d : A
       let ps =
         List.map
           (fun (p : Ast.ty_expr) ->
-            match base p with
-            | Some ((Int | Int32 | Float | Bool | Str | Handle) as t) -> t
+            match (p.tdesc, base p) with
+            | TyMut _, _ ->
+              err p.tspan "a callback to C cannot take a `mut` parameter: C would have to pass a pointer into memory it owns";
+              Int
+            | _, Some ((Int | Int32 | Float | Bool | Str | Handle) as t) -> t
             | _ ->
               err p.tspan "a callback's parameter is Int, Int32, Float, Bool, Str or Handle";
               Int)
@@ -292,28 +298,34 @@ let of_decl ?(structs : string -> Ast.struct_decl option = fun _ -> None) (d : A
       (fun (p : Ast.param) ->
         let te = p.prm_ty in
         match te.tdesc with
+        | _ when p.prm_mut -> (
+          match base te with
+          | Some ((Int | Int32 | Float | Bool | Handle | Struct _) as t) -> { name = p.prm_name; cty = t; out = false; inout = true }
+          | _ ->
+            err te.tspan "a `mut` parameter of a foreign function is Int, Int32, Float, Bool, Handle or a C struct";
+            { name = p.prm_name; cty = Int; out = false; inout = true })
         | TyName ("Out", [ inner ]) -> (
           match base inner with
-          | Some ((Int | Int32 | Float | Handle) as t) -> { name = p.prm_name; cty = t; out = true }
+          | Some ((Int | Int32 | Float | Handle) as t) -> { name = p.prm_name; cty = t; out = true; inout = false }
           | _ ->
             err inner.tspan "an `Out` parameter holds an Int, Int32, Float or Handle";
-            { name = p.prm_name; cty = Int; out = true })
-        | TyFn _ -> { name = p.prm_name; cty = Option.get (callback te); out = false }
+            { name = p.prm_name; cty = Int; out = true; inout = false })
+        | TyFn _ -> { name = p.prm_name; cty = Option.get (callback te); out = false; inout = false }
         | TyName ("Kept", [ ({ tdesc = TyFn (_, r); _ } as inner) ]) -> (
           match callback inner with
-          | Some (Fn (ps, Unit)) -> { name = p.prm_name; cty = Kept ps; out = false }
+          | Some (Fn (ps, Unit)) -> { name = p.prm_name; cty = Kept ps; out = false; inout = false }
           | _ ->
             err r.tspan "a kept callback returns nothing: C gets no answer from a channel";
-            { name = p.prm_name; cty = Kept []; out = false })
+            { name = p.prm_name; cty = Kept []; out = false; inout = false })
         | TyName ("Kept", _) ->
           err te.tspan "`Kept` holds the callback's C type, as in `Kept[fn(Handle, Int32)]`";
-          { name = p.prm_name; cty = Kept []; out = false }
+          { name = p.prm_name; cty = Kept []; out = false; inout = false }
         | _ -> (
           match base te with
-          | Some t -> { name = p.prm_name; cty = t; out = false }
+          | Some t -> { name = p.prm_name; cty = t; out = false; inout = false }
           | None ->
             err te.tspan ("this type cannot cross to C; use " ^ boundary_types);
-            { name = p.prm_name; cty = Int; out = false }))
+            { name = p.prm_name; cty = Int; out = false; inout = false }))
       d.fn_params
   in
   (* "limen" is the runtime's own library of helpers for trusted standard
@@ -370,6 +382,7 @@ let of_decl ?(structs : string -> Ast.struct_decl option = fun _ -> None) (d : A
          match p.cty with
          | (Struct _ | Fn _ | Kept _) when not p.out -> err spans.(k + i) "an argument after `...` is Int, Int32, Float, Bool, Str, Bytes or Handle"
          | _ when p.out -> err spans.(k + i) "an `Out` parameter goes before `...`"
+         | _ when p.inout -> err spans.(k + i) "a `mut` parameter goes before `...`"
          | _ -> ())
        rest);
   (match List.assoc_opt sym runtime_fns with

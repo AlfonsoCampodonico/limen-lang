@@ -1,0 +1,5 @@
+foreign "c" {
+    fn printf(fmt: Str, ..., mut n: Int) -> Int32
+}
+
+fn main(root: Root) {}

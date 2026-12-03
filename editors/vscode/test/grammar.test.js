@@ -149,6 +149,10 @@ pub type Pair[T] = (T, T)
   const mp = tokenize(grammar, "fn f(mut n: Int) { g(mut n) }\n");
   check("mut parameter", scopeOf(mp, "mut") === "storage.modifier.limen", scopeOf(mp, "mut"));
   check("mut argument", scopeOf(mp, "mut", 1) === "storage.modifier.limen", scopeOf(mp, "mut", 1));
+  // `mut` in a function type and before a closure parameter
+  const me = tokenize(grammar, "fn each(f: fn(mut Int)) { each(|mut a: Int| a) }\n");
+  check("mut in a function type", scopeOf(me, "mut") === "storage.modifier.limen", scopeOf(me, "mut"));
+  check("mut closure parameter", scopeOf(me, "mut", 1) === "storage.modifier.limen", scopeOf(me, "mut", 1));
   // a string inside an interpolation is a string; `-` before it was arithmetic
   check("string in interpolation", scopeOf(t, "-", 1) === "string.quoted.double.limen", scopeOf(t, "-", 1));
   // nested braces inside an interpolation close at the right place: the text after is a string again

@@ -49,6 +49,9 @@ pub enum Ty {
     TDyn(Str, List[Ty]),
     // a type parameter, inside its own definition
     TParam(Str),
+    // a `mut` parameter of a function type, `fn(mut Int)`: only ever one of
+    // a TFn's parameters
+    TMut(Ty),
     // a type variable, by number: what it stands for is in the Subst
     TVar(Int),
     // already reported: unifies with anything
@@ -173,6 +176,7 @@ pub fn show(self: Subst, t: Ty) -> Str {
         TDyn(i, args) => "dyn {i}[{all(args)}]",
         TMap(k, v) => "Map[{self.show(k)}, {self.show(v)}]",
         TParam(n) => n,
+        TMut(a) => "mut " + self.show(a),
         TVar(_) => "_",
         TErr => "?",
     }
@@ -184,7 +188,7 @@ pub fn show(self: Subst, t: Ty) -> Str {
 pub fn children(self: Subst, t: Ty) -> List[Ty] {
     match self.repr(t) {
         TInt | TFloat | TBool | TStr | TBytes | TUInt(_) | TUnit | TCap(_) | TLen(_) | TAtomic | TParam(_) | TVar(_) | TErr => [],
-        TList(a) | TGroup(a) | TChan(a) | TShared(a) => [a],
+        TList(a) | TGroup(a) | TChan(a) | TShared(a) | TMut(a) => [a],
         TArray(a, n) => [a, n],
         TMap(k, v) => [k, v],
         TFn(ps, r) => ps + [r],
@@ -236,7 +240,7 @@ pub enum Kind {
 
 pub fn kind(self: Subst, t: Ty) -> Kind {
     match self.repr(t) {
-        TInt | TFloat | TBool | TStr | TBytes | TUInt(_) | TUnit | TLen(_) | TParam(_) | TVar(_) | TErr | TList(_) | TArray(..) | TMap(..) | TGroup(_) => KPlain,
+        TInt | TFloat | TBool | TStr | TBytes | TUInt(_) | TUnit | TLen(_) | TParam(_) | TVar(_) | TErr | TList(_) | TArray(..) | TMap(..) | TGroup(_) | TMut(_) => KPlain,
         TCap(c) => KCap(c),
         TChan(_) => KState("channel"),
         TAtomic => KState("Atomic"),
@@ -265,6 +269,8 @@ pub fn unify(self: Subst, a: Ty, b: Ty) -> (Bool, Subst) {
     match (a, b) {
         (TErr, _) | (_, TErr) => (true, s),
         (TVar(x), TVar(y)) if x == y => (true, s),
+        // `mut` marks a parameter, not a type: no type variable stands for one
+        (TVar(_), TMut(_)) | (TMut(_), TVar(_)) => (false, s),
         (TVar(v), t) | (t, TVar(v)) => {
             if s.occurs(v, t) {
                 return (false, s)
@@ -277,6 +283,7 @@ pub fn unify(self: Subst, a: Ty, b: Ty) -> (Bool, Subst) {
         (TUInt(m), TUInt(n)) if m == n => (true, s),
         (TList(x), TList(y)) | (TGroup(x), TGroup(y)) | (TChan(x), TChan(y)) | (TShared(x), TShared(y)) => s.unify(x, y),
         (TAtomic, TAtomic) => (true, s),
+        (TMut(x), TMut(y)) => s.unify(x, y),
         // the length first, as OCaml does
         (TArray(x, n), TArray(y, m)) => s.unify_all([n, x], [m, y]),
         (TLen(n), TLen(m)) if n == m => (true, s),
@@ -324,6 +331,7 @@ pub fn subst(self: Subst, env: List[(Str, Ty)], t: Ty) -> Ty {
         TMap(k, v) => TMap(self.subst(env, k), self.subst(env, v)),
         TGroup(a) => TGroup(self.subst(env, a)),
         TFn(ps, r) => TFn(all(ps), self.subst(env, r)),
+        TMut(a) => TMut(self.subst(env, a)),
         TNamed(n, args) => TNamed(n, all(args)),
         other => other,
     }
@@ -574,6 +582,7 @@ pub fn zonk(self: Subst, env: List[(Str, Ty)], t: Ty) -> Ty {
         TMap(k, v) => TMap(self.zonk(env, k), self.zonk(env, v)),
         TGroup(a) => TGroup(self.zonk(env, a)),
         TFn(ps, r) => TFn(all(ps), self.zonk(env, r)),
+        TMut(a) => TMut(self.zonk(env, a)),
         TNamed(n, args) => TNamed(n, all(args)),
         other => other,
     }

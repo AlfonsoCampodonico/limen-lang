@@ -294,6 +294,7 @@ pub fn resolve(env: List[(Str, types.Ty)], te: ast.TyExpr) -> types.Ty {
     match te.desc {
         TyUnit => TUnit,
         TyFn(ps, r) => TFn(ps.map(|p| resolve(env, p)), resolve(env, r)),
+        TyMut(t) => TMut(resolve(env, t)),
         TyInt(_) => TUnit,
         TyName("Array", [elt, size]) if is_len(env, size) => match size.desc {
             TyInt(n) => TArray(resolve(env, elt), TLen(n)),
@@ -476,6 +477,37 @@ fn wrapper(mut self: Lx, ty: types.Ty, make: fn(List[ir.Atom]) -> ir.Rhs) -> Str
         },
         _ => panic("wrapper"),
     }
+}
+
+// A top-level function used as a value, whose `mut` parameters are
+// pointers to the caller's places, passed on as places.
+fn fn_wrapper(mut self: Lx, ty: types.Ty, c: Str) -> Str {
+    let (ps, r) = match ty {
+        TFn(ps, r) => (ps, r),
+        _ => panic("wrapper"),
+    }
+    let has_mut = ps.any(|t| match t {
+        TMut(_) => true,
+        _ => false,
+    })
+    if !has_mut {
+        return self.wrapper(ty, |args| Call(c, args))
+    }
+    let mut params: List[ir.Var] = []
+    for t in ps {
+        let v = match t {
+            TMut(a) => {
+                let v = self.fresh_var("a", a)
+                { v with by_ref: true }
+            },
+            _ => self.fresh_var("a", t),
+        }
+        params.push(v)
+    }
+    let res = self.fresh_var("r", r)
+    let args = params.map(|v| if v.by_ref { ByPlace(v, []) } else { ByValue(V(v)) })
+    let body = [Let(res, CallMut(c, args)), Return(V(res))]
+    self.lift(params, r, body)
 }
 
 // ---------- expressions ----------
@@ -801,7 +833,7 @@ fn global_value(mut self: Lx, e: ast.Expr, n: Str, ty: types.Ty) -> ir.Atom {
     if self.ro.fns.contains(n) {
         let targs = self.inst_of(e)
         let c = self.instance(n, targs)
-        let w = self.wrapper(ty, |args| Call(c, args))
+        let w = self.fn_wrapper(ty, c)
         return self.tmp(ty, MkClosure(w, ty, []))
     }
     self.ctor_value(n, ty)
@@ -941,6 +973,13 @@ fn call(mut self: Lx, c: Str, args: List[ast.Expr], ty: types.Ty) -> ir.Atom {
         let xs = self.lower_args(args)
         return self.tmp(ty, Call(c, xs))
     }
+    let xs = self.call_args(args)
+    self.tmp(ty, CallMut(c, xs))
+}
+
+// The arguments of a call, in order: each `mut` place a ByPlace, the
+// others values.
+fn call_args(mut self: Lx, args: List[ast.Expr]) -> List[ir.Arg] {
     let mut xs: List[ir.Arg] = []
     for (k, a) in args.with_index() {
         match a.desc {
@@ -954,7 +993,7 @@ fn call(mut self: Lx, c: Str, args: List[ast.Expr], ty: types.Ty) -> ir.Atom {
             },
         }
     }
-    self.tmp(ty, CallMut(c, xs))
+    xs
 }
 
 // A `mut` place, where it is written: its indexes and keys copied, so a
@@ -1070,7 +1109,7 @@ fn assigns(n: Str, b: ast.Block) -> Bool {
 // A call of a closure value.
 fn call_value(mut self: Lx, callee: ast.Expr, args: List[ast.Expr], ty: types.Ty) -> ir.Atom {
     let c = self.lower_arg(callee, args)
-    let xs = self.lower_args(args)
+    let xs = self.call_args(args)
     self.tmp(ty, CallClo(c, xs))
 }
 
@@ -1083,7 +1122,7 @@ fn lower_foreign(mut self: Lx, d: ast.FnDecl, args: List[ast.Expr], ty: types.Ty
         Err(_) => panic("lower: foreign signature"),
     }
     let kinds = (if cs.trusted { [] } else { [Unit] }) + cs.params.filter(|p| !p.out).map(|p| p.cty)
-    let mut xs: List[ir.Atom] = []
+    let mut xs: List[ir.Arg] = []
     let mut cbs: List[ir.Callback] = []
     let mut j = 0
     for (a, k) in args.zip(kinds) {
@@ -1094,9 +1133,13 @@ fn lower_foreign(mut self: Lx, d: ast.FnDecl, args: List[ast.Expr], ty: types.Ty
                 let c = self.instance(m, [])
                 cbs.push(ir.Callback { cname: c, name: m, span: cd.span, takes_foreign: cd.params.len() > ps.len() })
             },
+            (_, EMut(p)) => {
+                let x = self.mut_arg(p)
+                xs.push(x)
+            },
             _ => {
                 let x = self.lower_arg(a, args.skip(j))
-                xs.push(x)
+                xs.push(ByValue(x))
             },
         }
     }
@@ -1196,7 +1239,11 @@ fn method_fn(mut self: Lx, t: types.Ty, m: Str, ps: List[types.Ty]) -> Str {
         _ => panic("no method " + m),
     }
     let d = self.ro.fns[key]
-    self.instance(key, derive_targs(d, [t] + ps))
+    let plain = ps.map(|p| match p {
+        TMut(a) => a,
+        _ => p,
+    })
+    self.instance(key, derive_targs(d, [t] + plain))
 }
 
 fn lower_try(mut self: Lx, x: ast.Expr, context: Option[ast.Expr]) -> ir.Atom {
@@ -1678,7 +1725,9 @@ fn lower_method(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args: List
             let ms = iface_methods(self.ro, i, targs)
             let k = index_of(name, ms.map(|m| m.name))
             let m = ms[k]
-            let xs = self.lower_args([recv] + args)
+            // a `mut self` method's receiver is a place, as a `mut`
+            // argument is
+            let xs = self.call_args([recv] + args)
             return self.tmp(ty, CallDyn(k, m.params, m.ret, xs[0], xs.skip(1)))
         },
         _ => {},
@@ -1736,7 +1785,7 @@ fn lower_method(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args: List
             }
             let saved = self.open()
             let p = self.tmp(xt, Payload(ra, rt, 0, 0))
-            let y = self.tmp(ut, CallClo(ca, [p]))
+            let y = self.tmp(ut, CallClo(ca, [ByValue(p)]))
             self.emit(Init(r, MkEnum(ty, 0, [y])))
             let (s1, _) = self.close(saved)
             let saved = self.open()
@@ -1757,7 +1806,7 @@ fn lower_method(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args: List
             }
             let saved = self.open()
             let p = self.tmp(et, Payload(ra, rt, 1, 0))
-            let y = self.tmp(ut, CallClo(ca, [p]))
+            let y = self.tmp(ut, CallClo(ca, [ByValue(p)]))
             self.emit(Init(r, MkEnum(ty, 1, [y])))
             let (s1, _) = self.close(saved)
             let saved = self.open()
@@ -1899,7 +1948,7 @@ fn prepare(mut self: Lx, f: ast.Expr) -> Prep {
 
 fn apply(mut self: Lx, prep: Prep, args: List[ir.Atom], ret_ty: types.Ty) -> ir.Atom {
     match prep {
-        Value(c) => self.tmp(ret_ty, CallClo(c, args)),
+        Value(c) => self.tmp(ret_ty, CallClo(c, args.map(|a| ByValue(a)))),
         Inline(ps, body) => {
             self.push_scope()
             for (n, a) in ps.zip(args) {
@@ -1992,7 +2041,14 @@ fn lower_closure(mut self: Lx, ps: List[ast.ClosureParam], body: ast.Expr, ty: t
     self.cur = cf
     let mut params: List[ir.Var] = []
     for (p, t) in ps.zip(pts) {
-        let v = self.fresh_var(p.name, t)
+        // a `mut` parameter is a pointer to the caller's place
+        let v = match t {
+            TMut(a) => {
+                let v = self.fresh_var(p.name, a)
+                { v with by_ref: true }
+            },
+            _ => self.fresh_var(p.name, t),
+        }
         self.bind(p.name, v)
         params.push(v)
     }

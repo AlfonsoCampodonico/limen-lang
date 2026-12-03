@@ -32,6 +32,7 @@ let rec ty (t : ty_expr) =
   | TyName (_, args) -> List.iter ty args
   | TyUnit | TyInt _ -> ()
   | TyFn (ps, r) -> List.iter ty ps; ty r
+  | TyMut t -> ty t
 
 let rec pat (p : pat) =
   sp p.pspan;

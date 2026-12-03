@@ -1,0 +1,30 @@
+interface Sink {
+    fn write(mut self, s: Str)
+    fn count(self, mut n: Int) -> Int
+}
+
+struct Acc {
+    sum: Int,
+}
+
+fn each(xs: List[Int], mut acc: Acc, f: fn(mut Acc, Int)) {
+    for x in xs {
+        f(mut acc, x)
+    }
+}
+
+foreign "c" {
+    fn frexp(x: Float, mut exp: Int32) -> Float
+}
+
+fn main(root: Root) {
+    let mut total = Acc { sum: 0 }
+    each([1, 2], mut total, |mut a: Acc, x: Int| {
+        a.sum = a.sum + x
+    })
+    each([3], mut total) { |mut a: Acc, x: Int|
+        a.sum = a.sum + x
+    }
+    let mut e = 0
+    let m = frexp(root.foreign, 8.0, mut e)
+}

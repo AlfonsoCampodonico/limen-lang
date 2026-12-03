@@ -12,6 +12,15 @@ let sprintf = Printf.sprintf
 (* Interfaces: name -> methods (parameter types without `self`, result). *)
 let ifaces : (string, (string * (ty list * ty)) list) Hashtbl.t = Hashtbl.create 8
 
+(* The interface methods declared `fn m(mut self, ...)`, keyed `I::m`. *)
+let iface_mut_self : (string, unit) Hashtbl.t = Hashtbl.create 8
+
+let iface_takes_mut_self i m = Hashtbl.mem iface_mut_self (i ^ "::" ^ m)
+
+(* A function type's parameters without their `mut` marks, and the marks. *)
+let unmut ps = List.map (fun p -> match repr p with TMut t -> t | _ -> p) ps
+let mut_flags ps = List.map (fun p -> match repr p with TMut _ -> true | _ -> false) ps
+
 (* Built-in bounds with no methods: `Ordered` (the type has `<`) and `Key`
    (the type can be a map key; keys are ordered too). *)
 let builtin_bounds = [ "Ordered"; "Key" ]
@@ -260,6 +269,12 @@ let refuse_compare ctx sp name t =
     | None -> ())
 let plural n = if n = 1 then "" else "s"
 
+(* "its first parameter", for a callee whose parameters have no names. *)
+let ordinal_param k =
+  match List.nth_opt [ "first"; "second"; "third"; "fourth"; "fifth"; "sixth"; "seventh"; "eighth"; "ninth"; "tenth" ] k with
+  | Some w -> sprintf "its %s parameter" w
+  | None -> sprintf "its parameter %d" (k + 1)
+
 let lev a b =
   let la = String.length a and lb = String.length b in
   let d = Array.make_matrix (la + 1) (lb + 1) 0 in
@@ -334,6 +349,7 @@ let rec resolve ctx env (te : ty_expr) : ty =
   match te.tdesc with
   | TyUnit -> TUnit
   | TyFn (ps, r) -> TFn (List.map (resolve ctx env) ps, resolve ctx env r)
+  | TyMut t -> TMut (resolve ctx env t)
   | TyInt _ ->
     err ctx "E0102" te.tspan "a number is only allowed as the size of an `Array`, as in `Array[Int, 3]`";
     TErr
@@ -604,6 +620,7 @@ let rec params_in acc t =
   | TArray (a, n) -> params_in (params_in acc a) n
   | TMap (k, v) -> params_in (params_in acc k) v
   | TFn (ps, r) -> params_in (List.fold_left params_in acc ps) r
+  | TMut a -> params_in acc a
   | TNamed (_, xs) | TDyn (_, xs) -> List.fold_left params_in acc xs
   | _ -> acc
 
@@ -615,6 +632,7 @@ let rec resolved t =
   | TArray (a, n) -> TArray (resolved a, resolved n)
   | TMap (k, v) -> TMap (resolved k, resolved v)
   | TFn (ps, r) -> TFn (List.map resolved ps, resolved r)
+  | TMut a -> TMut (resolved a)
   | TNamed (n, xs) -> TNamed (n, List.map resolved xs)
   | TDyn (i, xs) -> TDyn (i, List.map resolved xs)
   | t -> t
@@ -649,6 +667,10 @@ let method_owner : (string, bool * string) Hashtbl.t = Hashtbl.create 16
 (* Foreign functions can only be called directly, not used as values. *)
 let foreign_fns : (string, unit) Hashtbl.t = Hashtbl.create 8
 
+(* The names of the parameters a call of a foreign function with a `mut`
+   parameter passes, for its messages (it takes them by position). *)
+let foreign_names : (string, string list) Hashtbl.t = Hashtbl.create 8
+
 (* Parameter names, for calls with named arguments: declared functions and
    methods (keyed like [ctx.fns], `self` included) and interface methods
    (keyed `Interface::method`, without `self`). *)
@@ -664,10 +686,14 @@ let param_defaults : (string, expr option list) Hashtbl.t = Hashtbl.create 64
    order: only for the functions and methods with at least one. *)
 let param_muts : (string, bool list) Hashtbl.t = Hashtbl.create 16
 
-let has_mut key = List.mem true (Option.value ~default:[] (Hashtbl.find_opt param_muts key))
-
 (* A method [key] whose receiver is `mut self`. *)
 let mut_self key = match Hashtbl.find_opt param_muts key with Some (true :: _) -> true | _ -> false
+
+(* The type [t] of function [key] with `TMut` on its `mut` parameters. *)
+let with_muts key t =
+  match (repr t, Hashtbl.find_opt param_muts key) with
+  | TFn (ps, r), Some ms when List.length ms = List.length ps -> TFn (List.map2 (fun p m -> if m then TMut p else p) ps ms, r)
+  | _ -> t
 
 (* The text at [sp]. *)
 let source_of (sp : Span.t) =
@@ -948,29 +974,38 @@ let satisfies ctx t ((i, args) as b : bound) : string option =
   let check (m, (ps, r)) =
     let want = TFn (ps, r) in
     let trial got = try unify want got; None with Mismatch -> Some (sprintf "its `%s` has type `%s`, but `%s` needs `%s`" m (show got) name (show want)) in
+    (* the receiver's `mut` must match too, and is checked first *)
+    let wants_mut = iface_takes_mut_self i m in
+    let receiver got_mut got =
+      if got_mut = wants_mut then trial got
+      else if got_mut then Some (sprintf "its `%s` takes `mut self`, but `%s` declares `self`" m name)
+      else Some (sprintf "its `%s` takes `self`, but `%s` declares `mut self`" m name)
+    in
     match t with
     | TVar _ | TErr -> None
     | TDyn (j, ja) -> (
       match List.assoc_opt m (iface_methods (j, ja)) with
-      | Some (ps', r') -> trial (TFn (ps', r'))
+      | Some (ps', r') -> receiver (iface_takes_mut_self j m) (TFn (ps', r'))
       | None -> Some (sprintf "`%s` has no method `%s`" (show t) m))
     | TParam g -> (
-      match List.find_map (fun b' -> List.assoc_opt m (iface_methods b')) (bounds_of g) with
-      | Some (ps', r') -> trial (TFn (ps', r'))
+      match List.find_map (fun ((j, _) as b') -> Option.map (fun x -> (j, x)) (List.assoc_opt m (iface_methods b'))) (bounds_of g) with
+      | Some (j, (ps', r')) -> receiver (iface_takes_mut_self j m) (TFn (ps', r'))
       | None -> Some (sprintf "type parameter `%s` is not bounded by `%s`; add it: `[%s: %s]`" g name g name))
-    | TNamed (n, _) when has_mut (n ^ "::" ^ m) ->
-      (* a bound or `dyn` calls it as a value, with a plain receiver *)
-      Some (sprintf "its `%s` has a `mut` parameter, so it cannot implement `%s`" m name)
     | TNamed (n, _) when Hashtbl.mem ctx.fns (n ^ "::" ^ m) -> (
-      let _, ft = instantiate (Hashtbl.find ctx.fns (n ^ "::" ^ m)) in
+      let key = n ^ "::" ^ m in
+      let _, ft = instantiate (Hashtbl.find ctx.fns key) in
       match ft with
-      | TFn (p0 :: rest, r') -> (try unify p0 t; trial (TFn (rest, r')) with Mismatch -> trial (TFn (rest, r')))
+      | TFn (p0 :: rest, r') ->
+        (* its `mut` parameters other than `self` are part of its type *)
+        let rest = match Hashtbl.find_opt param_muts key with Some (_ :: ms) when List.length ms = List.length rest -> List.map2 (fun p mt -> if mt then TMut p else p) rest ms | _ -> rest in
+        (try unify p0 t with Mismatch -> ());
+        receiver (mut_self key) (TFn (rest, r'))
       | _ -> Some (sprintf "its `%s` is not a method" m))
     | TNamed (n, _) when (match promote ctx ~fields:false n m with Embed.Ambiguous _ -> true | _ -> false) -> (
       match promote ctx ~fields:false n m with Embed.Ambiguous ps -> Some (ambiguity n m ps) | _ -> None)
     | _ -> (
       match List.assoc_opt m (methods t) with
-      | Some mk -> let ps', r' = mk () in trial (TFn (ps', r'))
+      | Some mk -> let ps', r' = mk () in receiver false (TFn (ps', r'))
       | None -> Some (sprintf "`%s` has no method `%s`" (show t) m))
   in
   (* `cause` is optional in `Error`: a type without one has no cause *)
@@ -1421,8 +1456,8 @@ and check_var ctx f e n sp =
       err ctx "E0331" sp (sprintf "foreign function `%s` can only be called, not used as a value" n)
         ~notes:[ sprintf "wrap it in a closure, as in `|x| %s(foreign, x)`" n ];
       TErr
-    | Some _ when has_mut n && not direct ->
-      err ctx "E0215" sp (sprintf "`%s` has a `mut` parameter, so it can only be called, not used as a value" n)
+    | Some _ when String.contains n ':' && mut_self n && not direct ->
+      err ctx "E0215" sp (sprintf "`%s` takes `mut self`, so it can only be called, not used as a value" n)
         ~notes:[ sprintf "a `mut` argument is a place, which only a direct call can pass: call `%s(...)` by name" n ];
       TErr
     | Some s ->
@@ -1430,7 +1465,8 @@ and check_var ctx f e n sp =
       let env, t = instantiate s in
       e.einst <- env;
       add_bounds n env sp;
-      t
+      (* as a value, its `mut` parameters are part of its type: `fn(mut Int)` *)
+      if direct then t else with_muts n t
     | None -> (
       match Option.map (fun _ -> variant_scope ctx n sp.file) (Hashtbl.find_opt ctx.owners n) with
       | Some [ en ] ->
@@ -1747,7 +1783,11 @@ and check_call ?want ctx f e callee args sp =
                 args ps
             | _ -> ps
           in
-          List.iter2 (fun a p -> expect ctx f a p) args ps;
+          (match Hashtbl.find_opt param_muts n with
+           | Some muts ->
+             let names = Option.value ~default:[] (Hashtbl.find_opt foreign_names n) in
+             check_fn_args ctx f ~who:n ~csp:callee.espan ~names ~muts args ps
+           | None -> List.iter2 (fun a p -> expect ctx f a p) args ps);
           check_callbacks ctx f args ps;
           (* a Foreign narrowed here to other libraries: the call would panic *)
           (match (ps, args, Hashtbl.find_opt foreign_libs n) with
@@ -1764,6 +1804,9 @@ and check_call ?want ctx f e callee args sp =
           let names = Option.value ~default:[] (Hashtbl.find_opt param_names g) in
           let muts = Option.value ~default:[] (Hashtbl.find_opt param_muts g) in
           check_fn_args ~passed_to:g ctx f ~who:g ~csp:callee.espan ~names ~muts args ps
+        | _ when List.mem true (mut_flags ps) ->
+          let who = match callee.edesc with EVar n -> n | _ -> "" in
+          check_value_args ctx f ~who ~csp:callee.espan ~names:[] args ps
         | _ -> List.iter2 (fun a p -> expect ctx f a p) args ps
       end;
       mut_overlap ctx written;
@@ -1869,15 +1912,37 @@ and method_arity ?(file = "") ctx t name =
   | (TList _ | TMap _) when name = "push" || name = "remove" -> None (* they change the receiver *)
   | t -> Option.map (fun mk -> List.length (fst (mk ()))) (List.assoc_opt name (methods t))
 
-(* Whether method [name] of a value of type [t] has a `mut` parameter: it
-   can only be called. *)
+(* Whether method [name] of a value of type [t] takes `mut self`: it can
+   only be called, since as a value it would change a copy. *)
 and mut_method ctx t name file =
   match builtin_method ctx t name file with
-  | Some key -> has_mut key
-  | None -> ( match repr t with TNamed (n, _) when builtin_tname t = None -> has_mut (n ^ "::" ^ name) | _ -> false)
+  | Some key -> mut_self key
+  | None -> (
+    match repr t with
+    | TNamed (n, _) when builtin_tname t = None -> mut_self (n ^ "::" ^ name)
+    | TDyn (i, a) -> List.mem_assoc name (iface_methods (i, a)) && iface_takes_mut_self i name
+    | TParam g ->
+      (match List.find_opt (fun b -> List.mem_assoc name (iface_methods b)) (bounds_of g) with
+       | Some (i, _) -> iface_takes_mut_self i name
+       | None -> false)
+    | _ -> false)
+
+(* Which of the parameters (after `self`) of method [name] of a value of
+   type [t] are `mut`, in order. *)
+and method_muts ctx t name file =
+  let of_key key = match Hashtbl.find_opt param_muts key with Some (_ :: ms) -> ms | _ -> [] in
+  let of_iface ms = match List.assoc_opt name ms with Some (ps, _) -> mut_flags ps | None -> [] in
+  match builtin_method ctx t name file with
+  | Some key -> of_key key
+  | None -> (
+    match repr t with
+    | TNamed (n, _) when builtin_tname t = None -> of_key (n ^ "::" ^ name)
+    | TDyn (i, a) -> of_iface (iface_methods (i, a))
+    | TParam g -> (match List.find_opt (fun b -> List.mem_assoc name (iface_methods b)) (bounds_of g) with Some b -> of_iface (iface_methods b) | None -> [])
+    | _ -> [])
 
 and mut_value ctx name nsp =
-  err ctx "E0215" nsp (sprintf "`%s` has a `mut` parameter, so it can only be called, not used as a value" name)
+  err ctx "E0215" nsp (sprintf "`%s` takes `mut self`, so it can only be called, not used as a value" name)
     ~notes:[ sprintf "a `mut` argument is a place, which only a direct call can pass: call `.%s(...)` on the value" name ];
   TErr
 
@@ -1888,8 +1953,15 @@ and mut_value ctx name nsp =
 and method_value ctx f e recv rt name nsp arity =
   let sp = e.espan in
   let mk d = { edesc = d; espan = sp; ety = TErr; einst = []; ecallee = None } in
-  let params = List.init arity (fun i -> ("$a" ^ string_of_int i, None, sp)) in
-  let call = mk (EMethod (mk (EVar "$recv"), name, nsp, List.map (fun (n, _, _) -> mk (EVar n)) params)) in
+  (* a `mut` parameter of the method is one of the closure's, passed on as
+     `mut`; its type, `mut _`, is the method's *)
+  let muts = method_muts ctx rt name nsp.file in
+  let is_mut i = Option.value ~default:false (List.nth_opt muts i) in
+  let hole = { tdesc = TyMut { tdesc = TyName ("_", []); tspan = sp }; tspan = sp } in
+  let params = List.init arity (fun i -> ("$a" ^ string_of_int i, (if is_mut i then Some hole else None), sp)) in
+  let call =
+    mk (EMethod (mk (EVar "$recv"), name, nsp, List.mapi (fun i (n, _, _) -> if is_mut i then mk (EMut (mk (EVar n))) else mk (EVar n)) params))
+  in
   let clo = mk (EClosure (params, call)) in
   e.edesc <- EBlock { stmts = [ { sdesc = SLet (false, "$recv", recv.espan, None, recv); sspan = sp } ]; tail = Some clo; bspan = sp };
   push f;
@@ -1985,6 +2057,8 @@ and check_method_value ?rt ctx f e recv name nsp args =
     match found with
     | Some (b, (ps, r)) -> (
       let names = Option.to_result ~none:"" (Hashtbl.find_opt param_names (b ^ "::" ^ name)) in
+      (* `mut self`: the receiver is a place the caller may change *)
+      mut_receiver_if ctx f (iface_takes_mut_self b name) recv;
       match order_args ctx ~what:(sprintf "method `%s`" name) ~sp:nsp names args with
       | None -> check_args ctx f args; r
       | Some args' ->
@@ -1996,7 +2070,8 @@ and check_method_value ?rt ctx f e recv name nsp args =
              (plural (List.length ps)) (List.length args) (if List.length args = 1 then "was" else "were"));
         check_args ctx f args
       end
-      else List.iter2 (fun a p -> expect ctx f a p) args ps;
+      else check_value_args ctx f ~who:name ~csp:nsp ~names:(Result.value ~default:[] names) args ps;
+      mut_overlap ctx written;
       if labelled then begin
         e.edesc <- EMethod (recv, name, nsp, args);
         keep_order e written r
@@ -2243,14 +2318,17 @@ and check_target ctx _f (lhs : expr) =
    of them are `mut`. *)
 and check_fn_args ?passed_to ctx f ~who ~csp ~names ~muts args ps =
   let nth l k d = Option.value ~default:d (List.nth_opt l k) in
+  (* the callee as the messages name it: a function value written as
+     anything but a name is "this function" *)
+  let callee = if who = "" then "this function" else sprintf "`%s`" who in
   List.iteri
     (fun k ((a : expr), p) ->
-      let pn = nth names k "" in
+      let pn = match nth names k "" with "" -> ordinal_param k | n -> sprintf "its parameter `%s`" n in
       match (a.edesc, nth muts k false) with
       | EMut x, true -> check_mut_arg ctx f a x p
       | EMut x, false ->
         err ctx "E0213" a.espan
-          (sprintf "`%s` does not change its parameter `%s`, so the argument is written without `mut`" who pn)
+          (sprintf "%s does not change %s, so the argument is written without `mut`" callee pn)
           ~fix:(remove_mut a x);
         expect ctx f x p;
         a.ety <- p
@@ -2265,17 +2343,23 @@ and check_fn_args ?passed_to ctx f ~who ~csp ~names ~muts args ps =
             else None
           in
           let notes =
-            if piped then
+            if piped && who <> "" then
               [ sprintf "a value piped with `|>` cannot be passed as `mut`; call `%s(mut %s)`" who (if place then source_of a.espan else "x") ]
             else []
           in
           err ctx ?fix ~notes "E0213" a.espan
-            (sprintf "`%s` changes its parameter `%s`, so the argument must be written with `mut`" who pn)
+            (sprintf "%s changes %s, so the argument must be written with `mut`" callee pn)
         end;
         (* a function parameter passed on: pure if the callee is, there *)
         (match (passed_to, a.edesc) with Some g, EVar _ -> arg_of := Some (g, k) | _ -> ());
         Fun.protect ~finally:(fun () -> arg_of := None) (fun () -> expect ctx f a p))
     (List.combine args ps)
+
+(* The arguments of a call to a function value, a closure, or a method of
+   an interface: [ps] is the callee's type, whose `mut` parameters are
+   `TMut`. *)
+and check_value_args ctx f ~who ~csp ~names args ps =
+  check_fn_args ctx f ~who ~csp ~names ~muts:(mut_flags ps) args (unmut ps)
 
 (* A method's arguments after the receiver; [key] is `Type::name`. *)
 and check_method_args ctx f key name nsp args ps =
@@ -2297,8 +2381,10 @@ and check_mut_arg ctx f (a : expr) (x : expr) p =
 
 (* The receiver of a call to method [key]: for `mut self`, a place the
    caller may change, which the backends see as `mut recv`. *)
-and mut_receiver ctx f key (recv : expr) =
-  if mut_self key then
+and mut_receiver ctx f key (recv : expr) = mut_receiver_if ctx f (mut_self key) recv
+
+and mut_receiver_if ctx f is_mut (recv : expr) =
+  if is_mut then
     match recv.edesc with
     | EMut x ->
       (* checked again: a table test's cases share one body, so the first
@@ -2546,11 +2632,21 @@ and check_closure ctx f ps body want =
       (fun i (n, ann, psp) ->
         let t =
           match (ann, want_ps) with
+          (* `mut _`: a method value's own `mut` parameter, whose type the call infers *)
+          | Some { tdesc = TyMut { tdesc = TyName ("_", []); _ }; _ }, _ -> TMut (fresh ())
           | Some te, _ -> resolve ctx f.genv te
-          | None, Some wp -> List.nth wp i
+          | None, Some wp -> (
+            match repr (List.nth wp i) with
+            | TMut a as t ->
+              err ctx "E0201" psp
+                (sprintf "`%s` is passed as `mut` here, so the closure declares it with its type: `mut %s: %s`" n n (show a));
+              t
+            | t -> t)
           | None, None -> fresh ()
         in
-        Hashtbl.replace scope.vars n { vty = t; vmut = false; vspan = psp; vkind = KParam };
+        (* a `mut` parameter is a variable the call's place backs *)
+        let vty, vmut = match repr t with TMut a -> (a, true) | _ -> (t, false) in
+        Hashtbl.replace scope.vars n { vty; vmut; vspan = psp; vkind = KParam };
         t)
       ps
   in
@@ -3615,6 +3711,7 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
   Hashtbl.reset Types.authority;
   Hashtbl.reset used_methods;
   Hashtbl.reset foreign_fns;
+  Hashtbl.reset foreign_names;
   Hashtbl.reset foreign_libs;
   Hashtbl.reset fn_refs;
   Hashtbl.reset reported_bounds;
@@ -3629,6 +3726,7 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
   Hashtbl.reset param_defaults;
   Hashtbl.reset param_muts;
   Hashtbl.reset ifaces;
+  Hashtbl.reset iface_mut_self;
   List.iter (fun b -> Hashtbl.replace ifaces b []) builtin_bounds;
   Hashtbl.reset fn_bounds;
   Hashtbl.reset fn_cur_bounds;
@@ -3724,8 +3822,10 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
               else begin
                 Hashtbl.replace seen m ();
                 Hashtbl.replace param_names (i.if_name ^ "::" ^ m) (List.map (fun p -> p.prm_name) ps);
+                if List.mem m i.if_mut_self then Hashtbl.replace iface_mut_self (i.if_name ^ "::" ^ m) ();
                 let env = List.map (fun g -> (g, TParam g)) i.if_gen in
-                Some (m, (List.map (fun p -> resolve ctx env p.prm_ty) ps, match r with Some te -> resolve ctx env te | None -> TUnit))
+                let pt p = let t = resolve ctx env p.prm_ty in if p.prm_mut then TMut t else t in
+                Some (m, (List.map pt ps, match r with Some te -> resolve ctx env te | None -> TUnit))
               end)
             i.if_methods
         in
@@ -3898,7 +3998,15 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
               (* the Limen type of a C function: Foreign first, Out parameters moved to the result *)
               if d.fn_name = "main" then err ctx "E0330" d.fn_span "`main` cannot be a foreign function";
               match Ffi.of_decl ~structs:(Hashtbl.find_opt ctx.structs) d with
-              | Ok cs -> (Ffi.visible_params cs, Ffi.result_ty cs)
+              | Ok cs ->
+                (* its `mut` parameters, among those a call passes *)
+                if (not (Hashtbl.mem ctx.fns d.fn_name)) && List.exists (fun (p : Ffi.param) -> p.inout) cs.params then begin
+                  let shown = List.filter (fun (p : Ffi.param) -> not p.out) cs.params in
+                  let lead x = if cs.trusted then [] else [ x ] in
+                  Hashtbl.replace param_muts d.fn_name (lead false @ List.map (fun (p : Ffi.param) -> p.inout) shown);
+                  Hashtbl.replace foreign_names d.fn_name (lead "foreign" @ List.map (fun (p : Ffi.param) -> p.name) shown)
+                end;
+                (Ffi.visible_params cs, Ffi.result_ty cs)
               | Error es ->
                 List.iter (fun (sp, m) -> err ctx "E0330" sp m) es;
                 (TCap Foreign :: List.map (fun _ -> TErr) d.fn_params, TErr))

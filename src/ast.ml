@@ -6,6 +6,9 @@ and ty_desc =
   | TyUnit
   | TyFn of ty_expr list * ty_expr
   | TyInt of int (* a size, as in Array[Int, 3] *)
+  | TyMut of ty_expr
+      (* `mut T`: only a parameter of a function type, `fn(mut Int)`, and the
+         type of a closure parameter written `|mut a: T|` *)
 
 type binop =
   | Add | Sub | Mul | Div | Mod | Eq | Ne | Lt | Le | Gt | Ge | And | Or | Else (* `??` *) | Range (* `a..<b` *)
@@ -242,6 +245,7 @@ type iface_decl = {
   if_span : span;
   if_gen : string list;
   if_methods : (string * span * param list * ty_expr option) list; (* `self` is left out of the params *)
+  if_mut_self : string list; (* the methods declared `fn m(mut self, ...)` *)
   if_pub : bool;
   if_deprecated : (string * span) option;
 }

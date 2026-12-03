@@ -100,10 +100,13 @@ let fn_sig text (d : fn_decl) =
   let ret = match d.fn_ret with Some te -> " -> " ^ slice text te.tspan | None -> "" in
   Printf.sprintf "%sfn %s%s(%s)%s" (pub_kw d.fn_pub) d.fn_name (generics ~text d.fn_gen d.fn_bounds) (String.concat ", " ps) ret
 
-let iface_method_sig text (m, _, ps, r) =
+(* An interface method as declared; [mut_self] are the interface's methods
+   that take `mut self`. *)
+let iface_method_sig text mut_self (m, _, ps, r) =
   "fn " ^ m ^ "("
   ^ String.concat ", "
-      ("self" :: List.map (fun p -> p.prm_name ^ ": " ^ slice text p.prm_ty.tspan ^ match p.prm_default with Some e -> " = " ^ slice text e.espan | None -> "") ps)
+      ((if List.mem m mut_self then "mut self" else "self")
+      :: List.map (fun p -> (if p.prm_mut then "mut " else "") ^ p.prm_name ^ ": " ^ slice text p.prm_ty.tspan ^ match p.prm_default with Some e -> " = " ^ slice text e.espan | None -> "") ps)
   ^ ")"
   ^ match r with Some t -> " -> " ^ slice text t.tspan | None -> ""
 
@@ -175,7 +178,7 @@ let of_file ?(all = false) name text (f : file) =
             e_doc = doc_above text e.en_span.lo; e_members = List.filter (fun m -> m.m_doc <> "") vs; e_methods = [] }
           :: !types
       | IIface i when shown i.if_pub ->
-        let ms = List.map (fun ((m, (msp : Span.t), _, _) as x) -> { m_name = m; m_sig = iface_method_sig text x; m_doc = doc_above text msp.lo }) i.if_methods in
+        let ms = List.map (fun ((m, (msp : Span.t), _, _) as x) -> { m_name = m; m_sig = iface_method_sig text i.if_mut_self x; m_doc = doc_above text msp.lo }) i.if_methods in
         types :=
           { e_kind = "interface"; e_name = i.if_name;
             e_sig = attr_line text i.if_deprecated ^ block_sig (Printf.sprintf "%sinterface %s%s" (pub_kw i.if_pub) i.if_name (generics i.if_gen [])) (List.map (fun m -> m.m_sig) ms);

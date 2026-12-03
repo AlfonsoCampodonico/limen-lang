@@ -103,7 +103,7 @@ let rec field_ty env (t : ty_expr) =
   | TyName (n, _) when List.exists (fun c -> cap_name c = n) all_caps -> raise (Unsupported (sprintf "`%s`" n))
   | TyName (("Array" | "dyn" | "Chan" | "Atomic" | "Shared" | "Group") as n, _) -> raise (Unsupported (sprintf "`%s`" n))
   | TyName (n, args) -> TNamed (n, List.map (field_ty env) args)
-  | TyFn _ -> raise (Unsupported "a function")
+  | TyFn _ | TyMut _ -> raise (Unsupported "a function")
   | TyInt _ -> raise (Unsupported "a number")
 
 let value_ty st = TNamed (jf st st.vt, [])

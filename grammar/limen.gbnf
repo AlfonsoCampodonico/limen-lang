@@ -31,7 +31,10 @@ use      ::= "use" sp1 ident
 # another name for a type: `type Pair[T] = (T, T)`
 alias    ::= "type" sp1 ident sp generics? sp "=" sp type
 interface ::= "interface" sp1 ident sp generics? sp "{" ws (imethod (isep imethod)* (ws ",")?)? ws "}"
-imethod  ::= "fn" sp1 ident sp "(" ws "self" (isep param)* (ws ",")? ws ")" (sp "->" sp type)?
+imethod  ::= "fn" sp1 ident sp "(" ws ("mut" sp1)? "self" (isep mparam)* (ws ",")? ws ")" (sp "->" sp type)?
+# a parameter that may be `mut`, in an interface method or a foreign function
+# (after `...` too, which the checker refuses, E0330)
+mparam   ::= ("mut" sp1)? param
 test     ::= "test" sp1 plainstr sp tparams? ("for" sp1 (ident sp1 | upat sp) "in" sp1 "[" ws args ws "]" sp)? block
 bench    ::= "bench" sp1 plainstr sp tparams? block
 tparams  ::= "(" ws (tparam (isep tparam)* (ws ",")?)? ws ")" sp
@@ -47,7 +50,7 @@ dvalue   ::= "-"? (float | int) | plainstr | "true" | "false" | "None" | "(" ws 
 foreign  ::= "foreign" sp1 plainstr sp "{" ws (fitem (stsep fitem)* stsep?)? ws "}"
 fitem    ::= (dep asep)? ("pub" sp1)? (("blocking" sp1)? ffn | fstruct)
 ffn      ::= "fn" sp1 ident sp "(" ws fparams? ws ")" (sp "->" sp type)? (sp "=" sp plainstr)?
-fparams  ::= (param isep)* "..." (isep param)* (ws ",")? | param (isep param)* (ws ",")?
+fparams  ::= (mparam isep)* "..." (isep mparam)* (ws ",")? | mparam (isep mparam)* (ws ",")?
 fstruct  ::= "struct" sp1 ident sp "{" ws (param (isep param)* (ws ",")?)? ws "}"
 generics ::= "[" ws ident (isep ident)* (ws ",")? ws "]"
 bgenerics ::= "[" ws bgen (isep bgen)* (ws ",")? ws "]"
@@ -79,7 +82,9 @@ key      ::= "@key(" fkey ")"
 asep     ::= sp1 | sp "\n" ws
 
 # ---------- types ----------
-type    ::= "dyn" sp1 bound | ident ("." ident)? (sp "[" ws typearg (isep typearg)* (ws ",")? ws "]")? | "(" ws ")" | "(" ws type (isep type)* (ws ",")? ws ")" | "fn" sp "(" ws (type (isep type)* (ws ",")?)? ws ")" (sp "->" sp type)?
+type    ::= "dyn" sp1 bound | ident ("." ident)? (sp "[" ws typearg (isep typearg)* (ws ",")? ws "]")? | "(" ws ")" | "(" ws type (isep type)* (ws ",")? ws ")" | "fn" sp "(" ws (ptype (isep ptype)* (ws ",")?)? ws ")" (sp "->" sp type)?
+# a function type's parameter, which may be `mut`: `fn(mut Acc, Int)`
+ptype   ::= ("mut" sp1)? type
 typearg ::= type | int
 
 # ---------- blocks and statements ----------
@@ -120,7 +125,8 @@ select    ::= "select" sp "{" ws (selarm (isep selarm)* (ws ",")?)? ws "}"
 selarm    ::= (ident sp "=" ws expr | expr) (sp1 "if" sp1 expr)? sp "=>" ws expr
 arm       ::= pattern (sp1 "if" sp1 expr)? sp "=>" ws expr
 closure   ::= "|" ws (cparam (isep cparam)* ws)? "|" ws expr | "||" ws expr
-cparam    ::= ident (sp ":" sp type)?
+# a `mut` closure parameter says its type: `|mut a: Acc|`
+cparam    ::= "mut" sp1 ident sp ":" sp type | ident (sp ":" sp type)?
 # a trailing closure, `f(a) { |x| ... }`; the grammar does not keep it out
 # of `if`/`while`/`for`/`match` heads as the parser does
 tclosure  ::= "{" ws ("|" ws (cparam (isep cparam)* ws)? "|" ws | "||" ws)? (stmt (stsep stmt)* (sp ";")?)? ws "}"

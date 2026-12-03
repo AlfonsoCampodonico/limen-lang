@@ -67,6 +67,7 @@ let rec strip (t : ty_expr) =
     match t.tdesc with
     | TyName (n, args) -> TyName (n, List.map strip args)
     | TyFn (ps, r) -> TyFn (List.map strip ps, strip r)
+    | TyMut t -> TyMut (strip t)
     | d -> d
   in
   { tdesc; tspan = Span.dummy }
@@ -76,6 +77,7 @@ let rec subst env (t : ty_expr) =
   | TyName (n, []) when List.mem_assoc n env -> List.assoc n env
   | TyName (n, args) -> { t with tdesc = TyName (n, List.map (subst env) args) }
   | TyFn (ps, r) -> { t with tdesc = TyFn (List.map (subst env) ps, subst env r) }
+  | TyMut x -> { t with tdesc = TyMut (subst env x) }
   | _ -> t
 
 let method_name key = match String.rindex_opt key ':' with Some i -> String.sub key (i + 1) (String.length key - i - 1) | None -> key
@@ -214,6 +216,7 @@ let rec show_ty (t : ty_expr) =
   | TyName (n, args) -> n ^ "[" ^ String.concat ", " (List.map show_ty args) ^ "]"
   | TyUnit -> "()"
   | TyFn (ps, r) -> "fn(" ^ String.concat ", " (List.map show_ty ps) ^ ") -> " ^ show_ty r
+  | TyMut t -> "mut " ^ show_ty t
   | TyInt n -> string_of_int n
 
 (* The fields promoted onto struct [s] from the structs it embeds, with the

@@ -127,6 +127,10 @@ struct Cg {
     // the deadline scopes written so far, in the whole program
     scopes: Int,
     tls: Bool,
+    // the C functions whose first parameter is a `mut` one (a `mut self`
+    // method): a `dyn` table's entry for one passes the boxed value's
+    // address
+    mut_self: List[Str],
     // the C of the function bodies, in pieces
     out: List[Str],
 }
@@ -230,6 +234,8 @@ fn cname(mut self: Cg, t: types.Ty) -> Str {
             self.types.push(t)
             n
         },
+        // a `mut` parameter of a function type: a pointer to one
+        TMut(a) => self.cname(a),
         _ => panic("cgen: non-concrete type " + show(t)),
     }
 }
@@ -252,6 +258,10 @@ fn ctype(mut self: Cg, t: types.Ty) -> Str {
         TShared(_) => "WShared*",
         TList(_) | TMap(..) => {
             let n = self.cname(t)
+            n + "*"
+        },
+        TMut(a) => {
+            let n = self.ctype(a)
             n + "*"
         },
         // structs, enums and arrays are C values
@@ -1017,6 +1027,40 @@ fn vtable_key(i: Str) -> Str {
 }
 
 // Write the statements that store `r` into the C lvalue `dst` of type `t`.
+fn is_place(x: ir.Arg) -> Bool {
+    match x {
+        ByPlace(..) => true,
+        ByValue(_) => false,
+    }
+}
+
+// The arguments of a call with `mut` places, as C expressions: the values
+// first, in order, so a value that names a place is retained before the
+// place is made unique, then a pointer to each place.
+fn call_args(mut self: Cg, ind: Str, args: List[ir.Arg]) -> List[Str] {
+    for (k, x) in args.with_index() {
+        match x {
+            ByValue(a) => {
+                let ct = self.ctype(ir.atom_ty(a))
+                let ax = self.atom(a)
+                self.line(ind, "  {ct} a{k}_ = {ax};")
+            },
+            ByPlace(..) => {},
+        }
+    }
+    let mut xs: List[Str] = []
+    for (k, x) in args.with_index() {
+        match x {
+            ByValue(_) => xs.push("a{k}_"),
+            ByPlace(v, steps) => {
+                let (p, _) = self.place_ptr(ind, "r{k}_", v, steps)
+                xs.push(p)
+            },
+        }
+    }
+    xs
+}
+
 fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
     match r {
         Use(x) => {
@@ -1046,30 +1090,8 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
             self.set(ind, dst, "{f}({xs.join(", ")})")
         },
         CallMut(f, args) => {
-            // the values first, in order, so a value that names a place is
-            // retained before the place is made unique; then a pointer to
-            // each place
             self.line(ind, "\{")
-            for (k, x) in args.with_index() {
-                match x {
-                    ByValue(a) => {
-                        let ct = self.ctype(ir.atom_ty(a))
-                        let ax = self.atom(a)
-                        self.line(ind, "  {ct} a{k}_ = {ax};")
-                    },
-                    ByPlace(..) => {},
-                }
-            }
-            let mut xs: List[Str] = []
-            for (k, x) in args.with_index() {
-                match x {
-                    ByValue(_) => xs.push("a{k}_"),
-                    ByPlace(v, steps) => {
-                        let (p, _) = self.place_ptr(ind, "r{k}_", v, steps)
-                        xs.push(p)
-                    },
-                }
-            }
+            let xs = self.call_args(ind, args)
             self.line(ind, "  {dst} = {f}({xs.join(", ")});")
             self.line(ind, "}")
         },
@@ -1085,8 +1107,15 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
                 cps.push(s)
             }
             let cr = self.ctype(rt)
-            let xs = self.atoms(args)
-            self.set(ind, dst, "(({cr} (*)({cps.join(", ")}))({var(fv)})->fn)({([var(fv)] + xs).join(", ")})")
+            if !args.any(is_place) {
+                let xs = self.atoms(ir.arg_values(args))
+                self.set(ind, dst, "(({cr} (*)({cps.join(", ")}))({var(fv)})->fn)({([var(fv)] + xs).join(", ")})")
+            } else {
+                self.line(ind, "\{")
+                let xs = self.call_args(ind, args)
+                self.line(ind, "  {dst} = (({cr} (*)({cps.join(", ")}))({var(fv)})->fn)({([var(fv)] + xs).join(", ")});")
+                self.line(ind, "}")
+            }
         },
         MkDyn(ty, i, x, ms) => {
             let n = self.cname(ty)
@@ -1175,7 +1204,7 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
         CallC(cs, args, _, sp) if cs.lib == "limen" => {
             // the runtime's own helpers (ffi.runtime_fns)
             let hd = self.cname(handle_ty())
-            let xs = self.atoms(args)
+            let xs = self.atoms(ir.arg_values(args))
             match (cs.sym, xs) {
                 ("limen_copy", [p, n]) => self.set(ind, dst, "w_ffi_copy(({p}).f0, {n}, {self.where(sp)})"),
                 ("limen_handle_new", [p]) => self.set(ind, dst, "w_handle_new(({p}).f0)"),
@@ -1199,16 +1228,35 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
             }
         },
         CallC(cs, args, cbs, sp) => self.call_c(ind, dst, t, cs, args, cbs, sp),
-        CallDyn(k, ps, rt, recv, args) => {
+        CallDyn(k, ps, rt, ByValue(recv), args) if !args.any(is_place) => {
             let mut cps = ["WDyn*"]
             for p in ps {
                 let s = self.ctype(p)
                 cps.push(s)
             }
             let cr = self.ctype(rt)
-            let xs = self.atoms(args)
+            let xs = self.atoms(ir.arg_values(args))
             let ra = self.atom(recv)
             self.set(ind, dst, "(({cr} (*)({cps.join(", ")}))({ra})->vt->m[{k}])({([ra] + xs).join(", ")})")
+        },
+        CallDyn(k, ps, rt, recv, args) => {
+            // a `mut self` method's entry takes the place of the `dyn`
+            // value and makes the box unique before changing the value
+            // inside it
+            self.line(ind, "\{")
+            let xs = self.call_args(ind, [recv] + args)
+            let (selft, rv) = match recv {
+                ByPlace(..) => ("WDyn**", "(*" + xs[0] + ")"),
+                ByValue(_) => ("WDyn*", xs[0]),
+            }
+            let mut cps = [selft]
+            for p in ps {
+                let s = self.ctype(p)
+                cps.push(s)
+            }
+            let cr = self.ctype(rt)
+            self.line(ind, "  {dst} = (({cr} (*)({cps.join(", ")})){rv}->vt->m[{k}])({xs.join(", ")});")
+            self.line(ind, "}")
         },
         MkStruct(ty, args) => {
             let xs = self.atoms(args)
@@ -1400,22 +1448,41 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
 // A call into C: the Foreign checked (unless trusted), the arguments
 // converted, callbacks passed as their wrappers, out-parameters as
 // locals, and the results converted back.
-fn call_c(mut self: Cg, ind: Str, dst: Str, t: types.Ty, cs: ffi.CSig, args: List[ir.Atom], cbs: List[ir.Callback], sp: ast.Span) {
+// An argument of a foreign call: a value, already C, or a `mut` place.
+enum CArg {
+    CVal(Str),
+    CPlace(ir.Var, List[ir.Step]),
+}
+
+fn call_c(mut self: Cg, ind: Str, dst: Str, t: types.Ty, cs: ffi.CSig, args: List[ir.Arg], cbs: List[ir.Callback], sp: ast.Span) {
     if !self.csyms.contains(cs.sym) {
         self.csyms.push(cs.sym)
     }
     self.line(ind, "\{")
-    let xs = self.atoms(args)
+    let mut xs: List[CArg] = []
+    for x in args {
+        match x {
+            ByValue(a) => {
+                let v = self.atom(a)
+                xs.push(CVal(v))
+            },
+            ByPlace(v, steps) => xs.push(CPlace(v, steps)),
+        }
+    }
     let mut rest = xs
     if !cs.trusted {
         match xs {
-            [cap, ..vs] => {
+            [CVal(cap), ..vs] => {
                 self.line(ind, "  w_foreign_check({cap}, {c_string(cs.lib)}, {self.where(sp)});")
                 rest = vs
             },
-            [] => panic("cgen: foreign call"),
+            _ => panic("cgen: foreign call"),
         }
     }
+    // `mut` parameters: a pointer to the place, a temporary of the C type
+    // holding its value, and the place gets the temporary back once C
+    // returns (never after a cancelled blocking call)
+    let mut backs: List[(Str, ffi.CTy, Str)] = []
     let pass_foreign = cbs.any(|cb| cb.takes_foreign)
     let mut left = cbs
     let mut outs: List[(Str, ffi.CTy)] = []
@@ -1445,13 +1512,35 @@ fn call_c(mut self: Cg, ind: Str, dst: Str, t: types.Ty, cs: ffi.CSig, args: Lis
                 },
                 [] => panic("cgen: foreign callback"),
             },
+            ty if p.inout => {
+                let (v, steps) = match rest {
+                    [CPlace(v, steps), ..more] => {
+                        rest = more
+                        (v, steps)
+                    },
+                    _ => panic("cgen: foreign mut argument"),
+                }
+                let (ptr, _) = self.place_ptr(ind, "r{i}_", v, steps)
+                let x = self.ffi_arg(false, ty, "(*{ptr})", "argument `{p.name}` of `{cs.sym}`", self.where(sp))
+                if cs.blocking {
+                    let ct = self.ffi_ctype(ty)
+                    fields.push(("m{i}", ct, x))
+                    backs.push((ptr, ty, "j_->m{i}"))
+                    cargs.push("&j->m{i}")
+                } else {
+                    let ct = self.ffi_ctype(ty)
+                    self.line(ind, "  {ct} m{i}_ = {x};")
+                    backs.push((ptr, ty, "m{i}_"))
+                    cargs.push("&m{i}_")
+                }
+            },
             ty => {
                 let v = match rest {
-                    [v, ..more] => {
+                    [CVal(v), ..more] => {
                         rest = more
                         v
                     },
-                    [] => panic("cgen: foreign arity"),
+                    _ => panic("cgen: foreign arity"),
                 }
                 if cs.blocking {
                     // a Str or Bytes is lent to C through a reference the job keeps
@@ -1481,19 +1570,23 @@ fn call_c(mut self: Cg, ind: Str, dst: Str, t: types.Ty, cs: ffi.CSig, args: Lis
     let mut ptys: List[Str] = []
     for p in cs.params.take(fixed) {
         let pt = self.ffi_ctype(p.cty)
-        ptys.push(pt + if p.out { " *" } else { "" })
+        ptys.push(pt + if p.out || p.inout { " *" } else { "" })
     }
     let rt = self.ffi_ctype(cs.ret)
     let proto = "{rt} (*)({if ptys.is_empty() { "void" } else { ptys.join(", ") + if cs.fixed.is_some() { ", ..." } else { "" } }})"
     let call = "(({proto})vf_{cs.sym})({cargs.join(", ")})"
     if cs.blocking {
-        return self.blocking_call(ind, dst, t, cs, fields, outs, call)
+        return self.blocking_call(ind, dst, t, cs, fields, outs, backs, call)
     }
     // the Foreign value for callbacks that take one, kept on the task's fiber
     if pass_foreign {
+        let cap = match xs {
+            [CVal(cap), ..] => cap,
+            _ => panic("cgen: foreign call"),
+        }
         self.line(ind, "  WFiber *cf_ = w_current();")
         self.line(ind, "  WCap *cfp_ = cf_->cb_foreign;")
-        self.line(ind, "  cf_->cb_foreign = {xs[0]};")
+        self.line(ind, "  cf_->cb_foreign = {cap};")
     }
     if cs.ret == Unit {
         self.line(ind, "  {call};")
@@ -1504,6 +1597,7 @@ fn call_c(mut self: Cg, ind: Str, dst: Str, t: types.Ty, cs: ffi.CSig, args: Lis
     if pass_foreign {
         self.line(ind, "  cf_->cb_foreign = cfp_;")
     }
+    self.write_backs(ind, backs)
     // the out-parameters' values first: OCaml makes the right operand of
     // `@` first
     let mut outv: List[Str] = []
@@ -1532,7 +1626,15 @@ fn call_c(mut self: Cg, ind: Str, dst: Str, t: types.Ty, cs: ffi.CSig, args: Lis
 // holding its arguments, out-parameters and result (WBlock in the
 // runtime), while the task waits. A struct's C type is named by
 // ffi_ctype already, for the prototype.
-fn blocking_call(mut self: Cg, ind: Str, dst: Str, t: types.Ty, cs: ffi.CSig, fields: List[(Str, Str, Str)], outs: List[(Str, ffi.CTy)], call: Str) {
+// Each `mut` place gets its temporary back, as a Limen value.
+fn write_backs(mut self: Cg, ind: Str, backs: List[(Str, ffi.CTy, Str)]) {
+    for b in backs {
+        let v = self.ffi_result(b.1, b.2)
+        self.line(ind, "  *{b.0} = {v};")
+    }
+}
+
+fn blocking_call(mut self: Cg, ind: Str, dst: Str, t: types.Ty, cs: ffi.CSig, fields: List[(Str, Str, Str)], outs: List[(Str, ffi.CTy)], backs: List[(Str, ffi.CTy, Str)], call: Str) {
     let n = "vbj{self.bjobs.len()}_"
     let rty = self.ffi_ctype(cs.ret)
     let mut members = fields.map(|f| "{f.1} {f.0};")
@@ -1556,6 +1658,7 @@ fn blocking_call(mut self: Cg, ind: Str, dst: Str, t: types.Ty, cs: ffi.CSig, fi
         self.line(ind, "  j_->{f.0} = {f.2};")
     }
     self.line(ind, "  w_block_wait(&j_->h);")
+    self.write_backs(ind, backs)
     // the out-parameters' values first: OCaml makes the right operand of
     // `@` first
     let mut outv: List[Str] = []
@@ -3731,6 +3834,10 @@ pub fn program(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime
         slotted: [],
         scopes: 0,
         tls: false,
+        mut_self: prog.fns.filter(|f| match f.params {
+            [v, ..] => v.by_ref,
+            [] => false,
+        }).map(|f| f.fname),
         out: [],
     }
     if ro.profile {
@@ -3787,15 +3894,32 @@ pub fn program(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime
         dynbuf.push("static void Dyn_{key}_share(WDyn* d) \{ {if is_scalar(d.ty) { "(void)d;" } else { "{cn}_share({p});" }} }\n")
         dynbuf.push("static void Dyn_{key}_show(WBuf* b, WDyn* d, bool top) \{ {cn}_show(b, {p}, top); }\n")
         for (k, m) in d.methods.with_index() {
-            let mut params = ["WDyn* d"]
+            let mut params: List[Str] = []
             for (j, pt) in m.params.with_index() {
                 let pc = c.ctype(pt)
                 params.push("{pc} a{j}")
             }
-            let self_arg = if is_scalar(d.ty) { p } else { "{cn}_dup({p})" }
-            let rc = c.ctype(m.ret)
-            let args = [self_arg] + m.params.with_index().map(|q| "a{q.0}")
-            dynbuf.push("static {rc} Dyn_{key}_m{k}({params.join(", ")}) \{ return {m.fname}({args.join(", ")}); }\n")
+            let args = m.params.with_index().map(|q| "a{q.0}")
+            if c.mut_self.contains(m.fname) {
+                // `mut self`: the box is made unique (copied if another
+                // value shares it), then the method changes the value
+                // inside it
+                let q = "((struct Dyn_{key}*)*d)->val"
+                let rc = c.ctype(m.ret)
+                dynbuf.push("static {rc} Dyn_{key}_m{k}({(["WDyn** d"] + params).join(", ")}) \{\n")
+                dynbuf.push("  if (!w_rc_unique(&(*d)->rc)) \{\n")
+                dynbuf.push("    struct Dyn_{key}* n_ = (struct Dyn_{key}*)w_alloc_k(sizeof(struct Dyn_{key}), WK_PLAIN);\n")
+                dynbuf.push("    n_->base.rc = 1; n_->base.vt = (*d)->vt; n_->val = {if is_scalar(d.ty) { q } else { "{cn}_dup({q})" }};\n")
+                dynbuf.push("    w_set_kids(n_, w_dyn_kids);\n")
+                dynbuf.push("    Dyn_drop(*d);\n")
+                dynbuf.push("    *d = (WDyn*)n_;\n")
+                dynbuf.push("  }\n")
+                dynbuf.push("  return {m.fname}({(["&" + q] + args).join(", ")});\n}\n")
+            } else {
+                let self_arg = if is_scalar(d.ty) { p } else { "{cn}_dup({p})" }
+                let rc = c.ctype(m.ret)
+                dynbuf.push("static {rc} Dyn_{key}_m{k}({(["WDyn* d"] + params).join(", ")}) \{ return {m.fname}({([self_arg] + args).join(", ")}); }\n")
+            }
         }
         let slots = if d.methods.is_empty() { "NULL" } else { d.methods.with_index().map(|q| "(void*)Dyn_{key}_m{q.0}").join(", ") }
         dynbuf.push("static const struct \{ WVtHead h; void *m[{d.methods.len().max(1)}]; } Dyn_{key}_vt = \{ \{ Dyn_{key}_drop, Dyn_{key}_share, Dyn_{key}_show }, \{ {slots} } };\n")

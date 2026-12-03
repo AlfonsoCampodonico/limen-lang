@@ -37,6 +37,9 @@ pub struct CParam {
     name: Str,
     cty: CTy,
     out: Bool,
+    // declared `mut p: T`, so C gets a `T *` to a copy of the caller's
+    // place, which it reads and may write
+    inout: Bool,
 }
 
 // The C signature of a foreign declaration: its library and symbol, its
@@ -149,7 +152,7 @@ fn counts(ps: List[CParam]) -> (Int, Int) {
     let mut ints = 0
     let mut floats = 0
     for p in ps {
-        if p.out {
+        if p.out || p.inout {
             ints = ints + 1
             continue
         }
@@ -285,48 +288,59 @@ pub fn of_decl(d: ast.FnDecl, structs: Map[Str, ast.StructDecl]) -> Result[CSig,
     for p in d.params {
         let te = p.ty
         let param = match te.desc {
+            _ if p.mutable => {
+                let (got, next) = base(errs, te)
+                errs = next
+                match got {
+                    Some(Int) | Some(Int32) | Some(Float) | Some(Bool) | Some(Handle) | Some(Struct(..)) => CParam { name: p.name, cty: got ?? Int, out: false, inout: true },
+                    _ => {
+                        errs.push((te.span, "a `mut` parameter of a foreign function is Int, Int32, Float, Bool, Handle or a C struct"))
+                        CParam { name: p.name, cty: Int, out: false, inout: true }
+                    },
+                }
+            },
             TyName("Out", [inner]) => {
                 let (got, next) = base(errs, inner)
                 errs = next
                 match got {
-                    Some(Int) | Some(Int32) | Some(Float) | Some(Handle) => CParam { name: p.name, cty: got ?? Int, out: true },
+                    Some(Int) | Some(Int32) | Some(Float) | Some(Handle) => CParam { name: p.name, cty: got ?? Int, out: true, inout: false },
                     _ => {
                         errs.push((inner.span, "an `Out` parameter holds an Int, Int32, Float or Handle"))
-                        CParam { name: p.name, cty: Int, out: true }
+                        CParam { name: p.name, cty: Int, out: true, inout: false }
                     },
                 }
             },
             TyFn(cps, r) => {
                 let (cty, next) = callback(errs, te, cps, r, base)
                 errs = next
-                CParam { name: p.name, cty, out: false }
+                CParam { name: p.name, cty, out: false, inout: false }
             },
             TyName("Kept", [inner]) if is_fn_type(inner) => match inner.desc {
                 TyFn(cps, r) => {
                     let (cty, next) = callback(errs, inner, cps, r, base)
                     errs = next
                     match cty {
-                        Fn(ps, Unit) => CParam { name: p.name, cty: Kept(ps), out: false },
+                        Fn(ps, Unit) => CParam { name: p.name, cty: Kept(ps), out: false, inout: false },
                         _ => {
                             errs.push((r.span, "a kept callback returns nothing: C gets no answer from a channel"))
-                            CParam { name: p.name, cty: Kept([]), out: false }
+                            CParam { name: p.name, cty: Kept([]), out: false, inout: false }
                         },
                     }
                 },
-                _ => CParam { name: p.name, cty: Kept([]), out: false },
+                _ => CParam { name: p.name, cty: Kept([]), out: false, inout: false },
             },
             TyName("Kept", _) => {
                 errs.push((te.span, "`Kept` holds the callback's C type, as in `Kept[fn(Handle, Int32)]`"))
-                CParam { name: p.name, cty: Kept([]), out: false }
+                CParam { name: p.name, cty: Kept([]), out: false, inout: false }
             },
             _ => {
                 let (got, next) = base(errs, te)
                 errs = next
                 match got {
-                    Some(t) => CParam { name: p.name, cty: t, out: false },
+                    Some(t) => CParam { name: p.name, cty: t, out: false, inout: false },
                     None => {
                         errs.push((te.span, "this type cannot cross to C; use " + boundary_types()))
-                        CParam { name: p.name, cty: Int, out: false }
+                        CParam { name: p.name, cty: Int, out: false, inout: false }
                     },
                 }
             },
@@ -409,6 +423,7 @@ pub fn of_decl(d: ast.FnDecl, structs: Map[Str, ast.StructDecl]) -> Result[CSig,
                 match p.cty {
                     Struct(..) | Fn(..) | Kept(..) if !p.out => errs.push((spans[k + i], "an argument after `...` is Int, Int32, Float, Bool, Str, Bytes or Handle")),
                     _ if p.out => errs.push((spans[k + i], "an `Out` parameter goes before `...`")),
+                    _ if p.inout => errs.push((spans[k + i], "a `mut` parameter goes before `...`")),
                     _ => {},
                 }
             }
@@ -440,6 +455,14 @@ fn callback(errs0: List[(ast.Span, Str)], te: ast.TyExpr, cps: List[ast.TyExpr],
     let mut errs = errs0
     let mut ps: List[CTy] = []
     for cp in cps {
+        match cp.desc {
+            TyMut(_) => {
+                errs.push((cp.span, "a callback to C cannot take a `mut` parameter: C would have to pass a pointer into memory it owns"))
+                ps.push(Int)
+                continue
+            },
+            _ => {},
+        }
         let (got, next) = base(errs, cp)
         errs = next
         match got {

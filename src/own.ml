@@ -101,6 +101,15 @@ let consume (atoms : atom list) ~live_after ~borrowed ~owned =
   in
   (atoms, !owned)
 
+(* [args] with their values replaced by [xs], in order *)
+let with_values args xs =
+  let rest = ref xs in
+  List.map
+    (function
+      | ByValue _ -> ( match !rest with x :: tl -> rest := tl; ByValue x | [] -> failwith "call atoms")
+      | ByPlace _ as p -> p)
+    args
+
 let rewrite_rhs r ~live_after ~owned =
   let borrowed = ids (borrowed r) in
   let c atoms = consume atoms ~live_after ~borrowed ~owned in
@@ -115,18 +124,10 @@ let rewrite_rhs r ~live_after ~owned =
     (* the values are consumed; each place's variable and step atoms are
        borrowed, so a value that names one is retained *)
     let xs, o = c (consumed r) in
-    let rest = ref xs in
-    let args =
-      List.map
-        (function
-          | ByValue _ -> ( match !rest with x :: tl -> rest := tl; ByValue x | [] -> failwith "callmut atoms")
-          | ByPlace _ as p -> p)
-        args
-    in
-    (CallMut (n, args), o)
+    (CallMut (n, with_values args xs), o)
   | CallClo (f, args) ->
-    let xs, o = c args in
-    (CallClo (f, xs), o)
+    let xs, o = c (consumed r) in
+    (CallClo (f, with_values args xs), o)
   | MkStruct (t, args) ->
     let xs, o = c args in
     (MkStruct (t, xs), o)
@@ -160,9 +161,9 @@ let rewrite_rhs r ~live_after ~owned =
   | MkDyn (t, i, v, ms) ->
     let xs, o = c [ v ] in
     (MkDyn (t, i, List.hd xs, ms), o)
-  | CallDyn (k, ps, r, recv, args) ->
-    let xs, o = c args in
-    (CallDyn (k, ps, r, recv, xs), o)
+  | CallDyn (k, ps, rt, recv, args) ->
+    let xs, o = c (consumed r) in
+    (CallDyn (k, ps, rt, recv, with_values args xs), o)
   | r -> (r, owned)
 
 let rec fwd_block ~refs (b : ablock) owned ~brk ~cont : stmt list * S.t =

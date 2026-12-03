@@ -265,6 +265,7 @@ pub fn ty(mut st: State, cx: Context, seen: List[Str], t: ast.TyExpr) -> ast.TyE
             let params = tys(mut st, cx, seen, params)
             { t with desc: TyFn(params, ret) }
         },
+        TyMut(x) => { t with desc: TyMut(ty(mut st, cx, seen, x)) },
         TyUnit | TyInt(_) => t,
     }
 }
@@ -309,6 +310,7 @@ fn subst(pairs: List[(Str, ast.TyExpr)], t: ast.TyExpr) -> ast.TyExpr {
         TyName(g, []) if pairs.any(|p| p.0 == g) => pairs.find(|p| p.0 == g).map(|p| p.1) ?? t,
         TyName(n, args) => { t with desc: TyName(n, args.map(|a| subst(pairs, a))) },
         TyFn(params, ret) => { t with desc: TyFn(params.map(|p| subst(pairs, p)), subst(pairs, ret)) },
+        TyMut(x) => { t with desc: TyMut(subst(pairs, x)) },
         TyUnit | TyInt(_) => t,
     }
 }

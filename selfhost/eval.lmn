@@ -561,49 +561,28 @@ fn rhs(mut self: Ev, mut env: Map[Int, eval_value.Value], t: types.Ty, r: ir.Rhs
         Negate(_, x) => Ok(VFloat(-eval_value.float_of(atom(env, x)))),
         Flip(x) => Ok(VBool(!eval_value.bool_of(atom(env, x)))),
         CallMut(f, args) => {
-            // the values first, in order; then each place, found as the
-            // native code finds it, its value passed in
-            let mut vals: List[eval_value.Value] = []
-            for a in args {
-                match a {
-                    ByValue(x) => vals.push(atom(env, x)),
-                    ByPlace(..) => vals.push(VUnit),
-                }
-            }
-            let mut places: List[(ir.Var, List[Hop])] = []
-            for (k, a) in args.with_index() {
-                match a {
-                    ByValue(_) => {},
-                    ByPlace(v, steps) => {
-                        let hops = match self.place(env, v, steps) {
-                            Ok(h) => h,
-                            Err(f) => {
-                                return Err(f)
-                            },
-                        }
-                        vals[k] = match self.get(env, env[v.id], steps) {
-                            Ok(x) => x,
-                            Err(f) => {
-                                return Err(f)
-                            },
-                        }
-                        places.push((v, hops))
-                    },
-                }
+            let (vals, places) = match self.call_args(env, args) {
+                Ok(r) => r,
+                Err(fl) => {
+                    return Err(fl)
+                },
             }
             let (res, outs) = self.call(f, vals, [])
-            // each place gets what the callee left in it, however the
-            // call ended
-            for (p, x) in places.zip(outs) {
-                let (v, hops) = p
-                let root = env[v.id]
-                env[v.id] = VUnit
-                env[v.id] = set_at(root, hops, 0, LSet(x))
-            }
+            write_back(mut env, places, outs)
             res
         },
         CallClo(f, args) => match atom(env, f) {
-            VClo(name, caps) => self.call(name, atoms(env, args), caps).0,
+            VClo(name, caps) => {
+                let (vals, places) = match self.call_args(env, args) {
+                    Ok(r) => r,
+                    Err(fl) => {
+                        return Err(fl)
+                    },
+                }
+                let (res, outs) = self.call(name, vals, caps)
+                write_back(mut env, places, outs)
+                res
+            },
             _ => panic("eval: calling a value that is not a closure"),
         },
         Prim(name, rt, args, sp) => self.prim(name, rt, t, atoms(env, args), sp),
@@ -635,9 +614,27 @@ fn rhs(mut self: Ev, mut env: Map[Int, eval_value.Value], t: types.Ty, r: ir.Rhs
         RootField(_, f) => Ok(VCap(f)),
         Panic(m, sp) => Err(self.panic_at(eval_value.str_of(atom(env, m)), sp)),
         MkDyn(ty, _, x, ms) => Ok(VDyn(ty, ms.map(|m| m.fname), atom(env, x))),
-        CallDyn(k, _, _, recv, args) => match atom(env, recv) {
-            VDyn(_, ms, x) => self.call(ms[k], [x] + atoms(env, args), []).0,
-            _ => panic("eval: a method call on a value that is not dyn"),
+        CallDyn(k, _, _, recv, args) => {
+            let (vals, places) = match self.call_args(env, [recv] + args) {
+                Ok(r) => r,
+                Err(fl) => {
+                    return Err(fl)
+                },
+            }
+            match vals[0] {
+                VDyn(ty, ms, x) => {
+                    let (res, outs) = self.call(ms[k], [x] + vals.skip(1), [])
+                    // a `mut self` method changes the value inside the
+                    // `dyn`, which stays a `dyn` in its place
+                    let outs = match recv {
+                        ByPlace(..) => [VDyn(ty, ms, outs[0])] + outs.skip(1),
+                        ByValue(_) => outs,
+                    }
+                    write_back(mut env, places, outs)
+                    res
+                },
+                _ => panic("eval: a method call on a value that is not dyn"),
+            }
         },
         Catch(clo, _) => match atom(env, clo) {
             VClo(name, caps) => match self.call(name, [], caps).0 {
@@ -648,6 +645,51 @@ fn rhs(mut self: Ev, mut env: Map[Int, eval_value.Value], t: types.Ty, r: ir.Rhs
             _ => panic("eval: catch of a value that is not a closure"),
         },
         GroupNew(..) | Spawn(..) | GroupJoin(..) | ChanNew(..) | ChanSend(..) | Select(..) | SelGot(..) | CallC(..) => panic("eval: refused IR reached"),
+    }
+}
+
+// The values of a call's arguments, in order, and its places: the values
+// first; then each place, found as the native code finds it, its value
+// passed in.
+fn call_args(self: Ev, env: Map[Int, eval_value.Value], args: List[ir.Arg]) -> Result[(List[eval_value.Value], List[(ir.Var, List[Hop])]), Flow] {
+    let mut vals: List[eval_value.Value] = []
+    for a in args {
+        match a {
+            ByValue(x) => vals.push(atom(env, x)),
+            ByPlace(..) => vals.push(VUnit),
+        }
+    }
+    let mut places: List[(ir.Var, List[Hop])] = []
+    for (k, a) in args.with_index() {
+        match a {
+            ByValue(_) => {},
+            ByPlace(v, steps) => {
+                let hops = match self.place(env, v, steps) {
+                    Ok(h) => h,
+                    Err(f) => {
+                        return Err(f)
+                    },
+                }
+                vals[k] = match self.get(env, env[v.id], steps) {
+                    Ok(x) => x,
+                    Err(f) => {
+                        return Err(f)
+                    },
+                }
+                places.push((v, hops))
+            },
+        }
+    }
+    Ok((vals, places))
+}
+
+// Each place gets what the callee left in it, however the call ended.
+fn write_back(mut env: Map[Int, eval_value.Value], places: List[(ir.Var, List[Hop])], outs: List[eval_value.Value]) {
+    for (p, x) in places.zip(outs) {
+        let (v, hops) = p
+        let root = env[v.id]
+        env[v.id] = VUnit
+        env[v.id] = set_at(root, hops, 0, LSet(x))
     }
 }
 

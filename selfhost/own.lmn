@@ -159,6 +159,22 @@ fn consume(atoms: List[ir.Atom], live_after: List[Int], borrowed: List[Int], mut
     out
 }
 
+// [args] with their values replaced by [xs], in order.
+fn with_values(args: List[ir.Arg], xs: List[ir.Atom]) -> List[ir.Arg] {
+    let mut k = 0
+    let mut rebuilt: List[ir.Arg] = []
+    for x in args {
+        match x {
+            ByValue(_) => {
+                rebuilt.push(ByValue(xs[k]))
+                k = k + 1
+            },
+            ByPlace(..) => rebuilt.push(x),
+        }
+    }
+    rebuilt
+}
+
 fn rewrite_rhs(r: ir.Rhs, live_after: List[Int], mut owned: List[Int]) -> ir.Rhs {
     let borrowed = ids(ir.borrowed(r))
     match r {
@@ -174,22 +190,11 @@ fn rewrite_rhs(r: ir.Rhs, live_after: List[Int], mut owned: List[Int]) -> ir.Rhs
             // the values are consumed; each place's variable and step atoms
             // are borrowed, so a value that names one is retained
             let xs = consume(ir.consumed(r), live_after, borrowed, mut owned)
-            let mut k = 0
-            let mut rebuilt: List[ir.Arg] = []
-            for x in args {
-                match x {
-                    ByValue(_) => {
-                        rebuilt.push(ByValue(xs[k]))
-                        k = k + 1
-                    },
-                    ByPlace(..) => rebuilt.push(x),
-                }
-            }
-            CallMut(n, rebuilt)
+            CallMut(n, with_values(args, xs))
         },
         CallClo(f, args) => {
-            let xs = consume(args, live_after, borrowed, mut owned)
-            CallClo(f, xs)
+            let xs = consume(ir.consumed(r), live_after, borrowed, mut owned)
+            CallClo(f, with_values(args, xs))
         },
         MkStruct(t, args) => {
             let xs = consume(args, live_after, borrowed, mut owned)
@@ -239,8 +244,8 @@ fn rewrite_rhs(r: ir.Rhs, live_after: List[Int], mut owned: List[Int]) -> ir.Rhs
             MkDyn(t, i, xs[0], ms)
         },
         CallDyn(k, ps, rt, recv, args) => {
-            let xs = consume(args, live_after, borrowed, mut owned)
-            CallDyn(k, ps, rt, recv, xs)
+            let xs = consume(ir.consumed(r), live_after, borrowed, mut owned)
+            CallDyn(k, ps, rt, recv, with_values(args, xs))
         },
         _ => r,
     }

@@ -40,6 +40,9 @@ pub enum TyDesc {
     TyFn(List[TyExpr], TyExpr),
     // a size, as in Array[Int, 3]
     TyInt(Int),
+    // `mut T`: only a parameter of a function type, `fn(mut Int)`, and the
+    // type of a closure parameter written `|mut a: T|`
+    TyMut(TyExpr),
 }
 
 // ---------- patterns ----------
@@ -389,6 +392,8 @@ pub struct IfaceDecl {
     span: Span,
     generics: List[Str],
     methods: List[Method],
+    // the methods declared `fn m(mut self, ...)`
+    mut_self: List[Str],
     public: Bool,
     deprecated: Option[(Str, Span)],
 }

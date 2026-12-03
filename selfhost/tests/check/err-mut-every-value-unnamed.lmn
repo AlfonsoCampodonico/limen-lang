@@ -1,0 +1,12 @@
+struct R {
+    run: fn(mut Int),
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let r = R { run: |mut a: Int| {
+        a = 1
+    } }
+    let k = 0
+    (r.run)(k)
+}

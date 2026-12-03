@@ -1,4 +1,5 @@
 foreign "c" {
-    fn abs(mut n: Int) -> Int
+    fn bad(mut s: Str)
 }
+
 fn main(root: Root) {}

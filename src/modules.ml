@@ -211,6 +211,9 @@ let rec ty ?(seen = []) env (t : ty_expr) : ty_expr =
     let r' = ty ~seen env r in
     let ps' = map_same (ty ~seen env) ps in
     if r' == r && ps' == ps then t else { t with tdesc = TyFn (ps', r') }
+  | TyMut x ->
+    let x' = ty ~seen env x in
+    if x' == x then t else { t with tdesc = TyMut x' }
   | TyUnit | TyInt _ -> t
 
 (* alias [al] of module [m], used at [t] with [args] (already resolved): its
@@ -247,6 +250,7 @@ and expand ~seen env (m : modinfo) (al : alias_decl) args (t : ty_expr) : ty_exp
       | TyName (g, []) when List.mem_assoc g pairs -> List.assoc g pairs
       | TyName (n, xs) -> { x with tdesc = TyName (n, List.map subst xs) }
       | TyFn (ps, r) -> { x with tdesc = TyFn (List.map subst ps, subst r) }
+      | TyMut t -> { x with tdesc = TyMut (subst t) }
       | TyUnit | TyInt _ -> x
     in
     (* errors about the expanded type point where the alias is used *)

@@ -125,6 +125,7 @@ let rec resolve env (te : ty_expr) : ty =
   match te.tdesc with
   | TyUnit -> TUnit
   | TyFn (ps, r) -> TFn (List.map (resolve env) ps, resolve env r)
+  | TyMut t -> TMut (resolve env t)
   | TyInt _ -> TUnit
   | TyName ("Array", [ elt; { tdesc = TyInt n; _ } ]) -> TArray (resolve env elt, TLen n)
   | TyName ("Array", [ elt; { tdesc = TyName (g, []); _ } ]) when List.mem_assoc g env -> TArray (resolve env elt, List.assoc g env)
@@ -226,6 +227,18 @@ let wrapper g ty make =
     let body = [ I.Let (res, make (List.map (fun v -> I.V v) params)); I.Return (I.V res) ] in
     lift g ~params ~ret:r ~body
   | _ -> failwith "wrapper"
+
+(* A top-level function used as a value, whose `mut` parameters are
+   pointers to the caller's places, passed on as places. *)
+let fn_wrapper g ty c =
+  match ty with
+  | TFn (ps, r) when List.exists (function TMut _ -> true | _ -> false) ps ->
+    let params = List.map (function TMut t -> fresh_var ~by_ref:true "a" t | t -> fresh_var "a" t) ps in
+    let res = fresh_var "r" r in
+    let args = List.map (fun (v : I.var) -> if v.by_ref then I.ByPlace (v, []) else I.ByValue (I.V v)) params in
+    let body = [ I.Let (res, I.CallMut (c, args)); I.Return (I.V res) ] in
+    lift g ~params ~ret:r ~body
+  | _ -> wrapper g ty (fun args -> I.Call (c, args))
 
 let not_local f n = lookup f n = None
 let is_enum_name f n = not_local f n && Hashtbl.mem f.g.enums n
@@ -427,7 +440,7 @@ let rec lower f (e : expr) : I.atom =
 and global_value f e n ty =
   if Hashtbl.mem f.g.fns n then
     let c = instance f.g n (List.map (fun (k, t) -> (k, zonk f.genv t)) e.einst) in
-    let w = wrapper f.g ty (fun args -> I.Call (c, args)) in
+    let w = fn_wrapper f.g ty c in
     tmp f ty (I.MkClosure (w, ty, []))
   else ctor_value f n ty
 
@@ -502,7 +515,8 @@ and lower_call f e callee args ty =
           | Ffi.Fn (ps, _), EVar m ->
             let d = Hashtbl.find f.g.fns m in
             (xs, cbs @ [ (instance f.g m [], m, d.fn_span, List.length d.fn_params > List.length ps) ], rest)
-          | _ -> (xs @ [ lower_arg f a rest ], cbs, rest))
+          | _, EMut p -> (xs @ [ mut_arg f p ], cbs, rest)
+          | _ -> (xs @ [ I.ByValue (lower_arg f a rest) ], cbs, rest))
         ([], [], args) args kinds
     in
     tmp f ty (I.CallC (cs, xs, cbs, e.espan))
@@ -517,7 +531,7 @@ and lower_call f e callee args ty =
     tmp f ty (I.MkEnum (ty, tag_of f.g ty v, xs))
   | _ ->
     let c = lower_arg f callee args in
-    let xs = lower_args f args in
+    let xs = call_args f args in
     tmp f ty (I.CallClo (c, xs))
 
 (* Sibling expressions whose values are used together (the arguments of a
@@ -543,20 +557,23 @@ and lower_arg f (a : expr) rest =
    `mut` argument a CallMut, its arguments lowered in order, each `mut`
    place to its variable and steps. *)
 and call f c args ty =
-  if List.exists (fun (a : expr) -> match a.edesc with EMut _ -> true | _ -> false) args then begin
-    let rec go = function
-      | [] -> []
-      | (a : expr) :: rest -> (
-        match a.edesc with
-        | EMut p -> let x = mut_arg f p in x :: go rest
-        | _ -> let x = lower_arg f a rest in I.ByValue x :: go rest)
-    in
-    let xs = go args in
-    tmp f ty (I.CallMut (c, xs))
-  end
+  if List.exists (fun (a : expr) -> match a.edesc with EMut _ -> true | _ -> false) args then
+    tmp f ty (I.CallMut (c, call_args f args))
   else
     let xs = lower_args f args in
     tmp f ty (I.Call (c, xs))
+
+(* The arguments of a call, in order: each `mut` place a ByPlace, the
+   others values. *)
+and call_args f args =
+  let rec go = function
+    | [] -> []
+    | (a : expr) :: rest -> (
+      match a.edesc with
+      | EMut p -> let x = mut_arg f p in x :: go rest
+      | _ -> let x = lower_arg f a rest in I.ByValue x :: go rest)
+  in
+  go args
 
 (* A `mut` place, where it is written: its indexes and keys copied, so a
    later argument cannot move it, and read up to the last of them, so a
@@ -646,7 +663,7 @@ and method_fn f t m ps =
     | _ -> failwith ("no method " ^ m)
   in
   let d = Hashtbl.find f.g.fns key in
-  instance f.g key (derive_targs d (t :: ps))
+  instance f.g key (derive_targs d (t :: List.map (function TMut t -> t | t -> t) ps))
 
 and lower_try f x context =
   let a = lower f x in
@@ -957,7 +974,8 @@ and lower_method f e recv name args ty =
     let ms = Check.iface_methods (i, targs) in
     let rec index k = function [] -> failwith "dyn method" | (m, sg) :: rest -> if m = name then (k, sg) else index (k + 1) rest in
     let k, (ps, r) = index 0 ms in
-    let ra, xs = match lower_args f (recv :: args) with ra :: xs -> (ra, xs) | [] -> failwith "dyn method" in
+    (* a `mut self` method's receiver is a place, as a `mut` argument is *)
+    let ra, xs = match call_args f (recv :: args) with ra :: xs -> (ra, xs) | [] -> failwith "dyn method" in
     tmp f ty (I.CallDyn (k, ps, r, ra, xs))
   | (TStr | TNamed ("IoError", _)) when name = "message" ->
     let c = method_fn f rt name [] in
@@ -1005,7 +1023,7 @@ and lower_method f e recv name args ty =
     branch_init r c
       (fun () ->
         let p = tmp f xt (I.Payload (ra, rt, 0, 0)) in
-        let y = tmp f ut (I.CallClo (ca, [ p ])) in
+        let y = tmp f ut (I.CallClo (ca, [ I.ByValue p ])) in
         I.MkEnum (ty, 0, [ y ]))
       (fun () -> I.MkEnum (ty, 1, []))
   | TNamed ("Result", [ at; et ]), "map_error", [ fn ] ->
@@ -1018,7 +1036,7 @@ and lower_method f e recv name args ty =
     branch_init r c
       (fun () ->
         let p = tmp f et (I.Payload (ra, rt, 1, 0)) in
-        let y = tmp f ut (I.CallClo (ca, [ p ])) in
+        let y = tmp f ut (I.CallClo (ca, [ I.ByValue p ])) in
         I.MkEnum (ty, 1, [ y ]))
       (fun () ->
         let p = tmp f at (I.Payload (ra, rt, 0, 0)) in
@@ -1112,7 +1130,7 @@ and prepare f fn =
 
 and apply f prep args ret_ty =
   match prep with
-  | `Value c -> tmp f ret_ty (I.CallClo (c, args))
+  | `Value c -> tmp f ret_ty (I.CallClo (c, List.map (fun a -> I.ByValue a) args))
   | `Inline (ps, body) ->
     f.scopes <- Hashtbl.create 8 :: f.scopes;
     List.iter2
@@ -1170,7 +1188,8 @@ and lower_closure f ps body ty =
   let params =
     List.map2
       (fun (n, _, _) t ->
-        let v = fresh_var n t in
+        (* a `mut` parameter is a pointer to the caller's place *)
+        let v = match t with TMut t -> fresh_var ~by_ref:true n t | t -> fresh_var n t in
         bind cf n v;
         v)
       ps pts

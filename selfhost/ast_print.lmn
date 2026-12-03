@@ -53,6 +53,7 @@ pub fn ty(t: ast.TyExpr) -> Str {
         TyInt(n) => n.to_str(),
         TyName(n, args) => n + "[" + commas(args, ty) + "]",
         TyFn(params, ret) => "fn(" + commas(params, ty) + ")" + ty(ret),
+        TyMut(t) => "mut " + ty(t),
     }
 }
 
@@ -211,7 +212,7 @@ fn item(i: ast.Item) -> Str {
             Some(name) => test(d, name),
             None => function(d),
         },
-        IIface(f) => "interface " + f.name + "[" + f.generics.join(",") + "]\{" + f.methods.map(|m| m.name + "(" + params(m.params) + ")" + ret(m.ret)).join(";") + "\}",
+        IIface(f) => "interface " + f.name + "[" + f.generics.join(",") + "]\{" + f.methods.map(|m| m.name + "(" + ((if f.mut_self.contains(m.name) { ["mut self"] } else { [] }) + m.params.map(|x| params([x]))).join(",") + ")" + ret(m.ret)).join(";") + "\}",
         IStruct(s) => {
             let foreign = s.foreign.map(|f| "foreign " + escaped(f.lib) + " ") ?? ""
             let fields = commas(s.fields, |f| if s.embeds.contains(f.name) { "embed " + ty(f.ty) } else { f.name + ":" + ty(f.ty) + maybe(f.key, |k| " as " + escaped(k.0)) + deprecated(f.deprecated) })
@@ -310,6 +311,7 @@ fn ty_spans(w: Where, t: ast.TyExpr) -> Str {
     sp(w, t.span) + match t.desc {
         TyName(_, args) => all(args, |x| ty_spans(w, x)),
         TyFn(params, ret) => all(params, |x| ty_spans(w, x)) + ty_spans(w, ret),
+        TyMut(x) => ty_spans(w, x),
         _ => "",
     }
 }

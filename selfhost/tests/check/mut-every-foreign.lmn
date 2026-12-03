@@ -1,0 +1,18 @@
+foreign "c" {
+    struct Div {
+        quot: Int32,
+        rem: Int32,
+    }
+    fn frexp(x: Float, mut exp: Int32) -> Float
+    fn fill(mut d: Div, mut h: Handle, mut b: Bool)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut e = 0
+    let m = frexp(root.foreign, 8.0, mut e)
+    let mut d = Div { quot: 0, rem: 0 }
+    let mut h = Handle { addr: 0 }
+    let mut b = true
+    fill(root.foreign, mut d, mut h, mut b)
+}
