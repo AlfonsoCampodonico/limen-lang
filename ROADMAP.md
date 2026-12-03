@@ -282,8 +282,10 @@ kubeconfig.
 - Homebrew core, and Intel Macs.
 - One release script: build all three, write `SHA256SUMS`, upload, bump the
   formula. Today it is three scripts and two steps by hand.
-- A hosted package index as the default (it exists, but is empty and you
-  point `LIMEN_INDEX` at one).
+- A hosted package index as the default. Done: `limen search` and
+  `limen add` use github.com/AlfonsoCampodonico/limen-index unless
+  `LIMEN_INDEX` names another, and publishing a version is a pull request
+  there with what `limen index entry` prints.
 - The self-hosted compiler as the default for `check`, `caps` and `build`,
   shipped as one generated C file, so building Limen needs only a C
   compiler. Then decide whether the interpreter, formatter, language
