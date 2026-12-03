@@ -17998,7 +17998,7 @@ fn main(root: Root) {
     (* E0212 *)
     let e212 name decls body msg = says name ("use protobuf\n\n" ^ decls ^ "\nfn main() {\n" ^ body ^ "}\n") "E0212" msg in
     e212 "proto-no-number" "struct A {\n    @field(1) a: Int,\n    b: Int,\n}\n" "    let _ = protobuf.encode(A { a: 1, b: 2 })\n" "`protobuf.encode` cannot convert `A`: field `b` of `A` has no `@field` number";
-    e212 "proto-no-number-note" "struct A {\n    b: Int,\n}\n" "    let _ = protobuf.encode(A { b: 2 })\n" "give every field a number: `@field(1) id: Int`";
+    e212 "proto-no-number-note" "struct A {\n    b: Int,\n}\n" "    let _ = protobuf.encode(A { b: 2 })\n" "give every field a number: `id: Int @field(1)`";
     e212 "proto-payload" "enum S {\n    Dot,\n    Circle(Float),\n}\n\nstruct A {\n    @field(1) s: S,\n}\n" "    let _ = protobuf.encode(A { s: S.Dot })\n" "`protobuf.encode` cannot convert `A`: variant `Circle` of `S` has a payload";
     e212 "proto-not-message" "" "    let _ = protobuf.encode([1])\n" "`protobuf.encode` cannot convert `List[Int]`: only a struct whose fields have `@field` numbers is a message";
     e212 "proto-list-list" "struct A {\n    @field(1) l: List[List[Int]],\n}\n" "    let _ = protobuf.encode(A { l: [] })\n" "it holds `List[Int]`, which has no protobuf form";
