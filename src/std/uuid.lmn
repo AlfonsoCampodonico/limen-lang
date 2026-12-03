@@ -28,10 +28,10 @@ pub fn from_random(random: Bytes) -> Uuid {
     if random.len() < 16 {
         panic("uuid: from_random needs 16 random bytes, not {random.len()}")
     }
-    let mut b = random.slice(0, 16).to_list()
+    let mut b = random.slice(0, 16)
     b[6] = b[6] & 15 | 64
     b[8] = b[8] & 63 | 128
-    Uuid { bytes: bytes(b) }
+    Uuid { bytes: b }
 }
 
 // The version 7 UUID for the time `ms` (milliseconds since 1970, 48 bits)
@@ -40,23 +40,21 @@ pub fn v7_from(ms: Int, random: Bytes) -> Uuid {
     if random.len() < 10 {
         panic("uuid: v7_from needs 10 random bytes, not {random.len()}")
     }
-    let mut b: List[Int] = []
+    let mut b = bytes_of(0, 16)
     for i in 0..<6 {
-        b.push(ms >> (8 * (5 - i)) & 255)
+        b[i] = ms >> (8 * (5 - i)) & 255
     }
-    let r = random.to_list()
-    b.push(r[0] & 15 | 112)
-    b.push(r[1])
-    b.push(r[2] & 63 | 128)
-    for i in 3..<10 {
-        b.push(r[i])
+    for i in 0..<10 {
+        b[6 + i] = random[i]
     }
-    Uuid { bytes: bytes(b) }
+    b[6] = b[6] & 15 | 112
+    b[8] = b[8] & 63 | 128
+    Uuid { bytes: b }
 }
 
 // The nil UUID, all zeros.
 pub fn nil() -> Uuid {
-    Uuid { bytes: bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) }
+    Uuid { bytes: bytes_of(0, 16) }
 }
 
 // The UUID made of exactly 16 bytes.
@@ -85,7 +83,8 @@ pub fn parse(s: Str) -> Result[Uuid, Str] {
     if !dashed && bs.len() != 32 {
         return Err("uuid: `{s}` is not a UUID: 32 hex digits, usually as 8-4-4-4-12")
     }
-    let mut out: List[Int] = []
+    let mut out = bytes([])
+    out.reserve(16)
     let mut hi = -1
     for (i, b) in bs.with_index() {
         if dashed && (i == 8 || i == 13 || i == 18 || i == 23) {
@@ -105,7 +104,7 @@ pub fn parse(s: Str) -> Result[Uuid, Str] {
             }
         }
     }
-    Ok(Uuid { bytes: bytes(out) })
+    Ok(Uuid { bytes: out })
 }
 
 // The usual form: lowercase, `f81d4fae-7dec-41d0-a765-00a0c91e6bf6`.

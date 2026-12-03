@@ -121,7 +121,7 @@ fn sslmode(query: Str) -> Result[Bool, Str] {
 
 // Ask for TLS (SSLRequest) and start it when the server agrees.
 fn start_tls(conn: Conn, host: Str) -> Result[(), IoError] {
-    conn.write(bytes(int32(8) + int32(80877103)).to_str())?
+    conn.write((int32(8) + int32(80877103)).to_str())?
     let answer = conn.read()?
     if answer == "S" {
         conn.start_tls(host)
@@ -133,7 +133,7 @@ fn start_tls(conn: Conn, host: Str) -> Result[(), IoError] {
 }
 
 fn log_in(self: Db, rand: Rand, user: Str, password: Str, database: Str, weak_login: Bool) -> Result[(), IoError] {
-    let body = int32(196608) + cstr("user") + cstr(user) + cstr("database") + cstr(database) + cstr("client_encoding") + cstr("UTF8") + [0]
+    let body = int32(196608) + cstr("user") + cstr(user) + cstr("database") + cstr(database) + cstr("client_encoding") + cstr("UTF8") + bytes([0])
     self.send(int32(body.len() + 4) + body)?
     let mut r = Reader { conn: self.conn, buf: bytes([]), at: 0 }
     // the SCRAM exchange so far, when the server asked for it
@@ -172,7 +172,7 @@ fn log_in(self: Db, rand: Rand, user: Str, password: Str, database: Str, weak_lo
                     }
                     let s = scram_start(rand)
                     let first = "n,," + s.first_bare
-                    self.send(message(112, cstr("SCRAM-SHA-256") + int32(first.len()) + first.to_bytes().to_list()))?
+                    self.send(message(112, cstr("SCRAM-SHA-256") + int32(first.len()) + first.to_bytes()))?
                     scram = Some(s)
                 } else if code == 11 {
                     let s = match scram {
@@ -182,7 +182,7 @@ fn log_in(self: Db, rand: Rand, user: Str, password: Str, database: Str, weak_lo
                         },
                     }
                     let (final, s2) = scram_final(s, password, m.data.slice(4, m.data.len()).to_str())?
-                    self.send(message(112, final.to_bytes().to_list()))?
+                    self.send(message(112, final.to_bytes()))?
                     scram = Some(s2)
                 } else if code == 12 {
                     match scram {
@@ -218,7 +218,7 @@ fn log_in(self: Db, rand: Rand, user: Str, password: Str, database: Str, weak_lo
 
 // Close the connection.
 pub fn close(self: Db) {
-    let _ = self.send(message(88, []))
+    let _ = self.send(message(88, bytes([])))
     self.conn.close()
 }
 
@@ -283,20 +283,22 @@ fn scram_check(s: Scram, server_final: Str) -> Result[(), IoError] {
 // PBKDF2 with HMAC-SHA-256, one block of 32 bytes: SCRAM's Hi().
 fn pbkdf2(password: Bytes, salt: Bytes, rounds: Int) -> Bytes {
     let mut u = hash.hmac_sha256(password, salt + bytes([0, 0, 0, 1]))
-    let mut out = u.to_list()
+    let mut out = u
     for _ in 1..<rounds {
         u = hash.hmac_sha256(password, u)
-        let ub = u.to_list()
         for i in 0..<out.len() {
-            out[i] = out[i] ^ ub[i]
+            out[i] = out[i] ^ u[i]
         }
     }
-    bytes(out)
+    out
 }
 
 fn xor(a: Bytes, b: Bytes) -> Bytes {
-    let (x, y) = (a.to_list(), b.to_list())
-    bytes(x.zip(y).map(|p| p.0 ^ p.1))
+    let mut out = a.slice(0, a.len().min(b.len()))
+    for i in 0..<out.len() {
+        out[i] = out[i] ^ b[i]
+    }
+    out
 }
 
 // ---------- running statements ----------
@@ -359,19 +361,20 @@ fn run(self: Db, text: Str, params: List[Value]) -> Result[(List[Row], Int), IoE
         for p in params {
             match param_text(p) {
                 Some(t) => {
-                    let b = t.to_bytes().to_list()
-                    bind = bind + int32(b.len()) + b
+                    let b = t.to_bytes()
+                    bind.push_all(int32(b.len()))
+                    bind.push_all(b)
                 },
                 None => {
-                    bind = bind + int32(-1)
+                    bind.push_all(int32(-1))
                 },
             }
         }
-        bind = bind + int16(0)
+        bind.push_all(int16(0))
         let parse = message(80, cstr("") + cstr(text) + int16(0))
-        let describe = message(68, [80] + cstr(""))
+        let describe = message(68, bytes([80]) + cstr(""))
         let execute = message(69, cstr("") + int32(0))
-        self.send(parse + message(66, bind) + describe + execute + message(83, []))?
+        self.send(parse + message(66, bind) + describe + execute + message(83, bytes([])))?
     }
     let mut r = Reader { conn: self.conn, buf: bytes([]), at: 0 }
     let mut columns: List[Str] = []
@@ -458,8 +461,8 @@ fn server_error(m: Msg) -> IoError {
     Failed("postgres: {text}{more} ({code})")
 }
 
-fn send(self: Db, data: List[Int]) -> Result[(), IoError] {
-    self.conn.write(bytes(data).to_str())
+fn send(self: Db, data: Bytes) -> Result[(), IoError] {
+    self.conn.write(data.to_str())
 }
 
 // ---------- messages ----------
@@ -567,13 +570,14 @@ fn typed(text: Str, oid: Int) -> Value {
 
 fn unhex(s: Str) -> Bytes {
     let bs = s.bytes()
-    let mut out: List[Int] = []
+    let mut out = bytes([])
+    out.reserve(bs.len() / 2)
     let mut i = 0
     while i + 1 < bs.len() {
         out.push(nibble(bs[i]) * 16 + nibble(bs[i + 1]))
         i = i + 2
     }
-    bytes(out)
+    out
 }
 
 fn nibble(b: Int) -> Int {
@@ -581,30 +585,37 @@ fn nibble(b: Int) -> Int {
 }
 
 fn be32(b: Bytes, at: Int) -> Int {
-    let v = (b[at] << 24) | (b[at + 1] << 16) | (b[at + 2] << 8) | b[at + 3]
-    if v >= 0x8000_0000 { v - 0x1_0000_0000 } else { v }
+    b.i32_be(at).to_int()
 }
 
 fn be16(b: Bytes, at: Int) -> Int {
-    (b[at] << 8) | b[at + 1]
+    b.u16_be(at).to_int()
 }
 
-fn int32(n: Int) -> List[Int] {
-    let v = if n < 0 { n + 0x1_0000_0000 } else { n }
-    [(v >> 24) & 0xff, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff]
+fn int32(n: Int) -> Bytes {
+    let mut b = bytes_of(0, 4)
+    b.put_i32_be(0, n.to_int32())
+    b
 }
 
-fn int16(n: Int) -> List[Int] {
-    [(n >> 8) & 0xff, n & 0xff]
+fn int16(n: Int) -> Bytes {
+    let mut b = bytes_of(0, 2)
+    b.put_u16_be(0, n.to_uint16())
+    b
 }
 
-fn cstr(s: Str) -> List[Int] {
-    s.to_bytes().to_list() + [0]
+fn cstr(s: Str) -> Bytes {
+    let mut b = s.to_bytes()
+    b.push(0)
+    b
 }
 
 // A message to the server: its type byte, its length, then `body`.
-fn message(kind: Int, body: List[Int]) -> List[Int] {
-    [kind] + int32(body.len() + 4) + body
+fn message(kind: Int, body: Bytes) -> Bytes {
+    let mut out = bytes_of(kind, 5)
+    out.put_i32_be(1, (body.len() + 4).to_int32())
+    out.push_all(body)
+    out
 }
 
 // ---------- a pool of connections ----------

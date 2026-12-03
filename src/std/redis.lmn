@@ -139,11 +139,13 @@ fn unexpected(command: Str, r: Reply) -> IoError {
 // Send a command, its name and arguments as words, and return the reply. An
 // error reply (`-ERR ...`) is an Err.
 pub fn run(self: Client, words: List[Str]) -> Result[Reply, IoError] {
-    let mut out = "*{words.len()}\r\n"
+    let mut out = "*{words.len()}\r\n".to_bytes()
     for w in words {
-        out = out + "${w.len()}\r\n{w}\r\n"
+        out.push_all("${w.len()}\r\n".to_bytes())
+        out.push_all(w.to_bytes())
+        out.push_all("\r\n".to_bytes())
     }
-    self.conn.write(out)?
+    self.conn.write(out.to_str())?
     let mut buf = bytes([])
     while true {
         match parse(buf, 0) {
@@ -158,7 +160,7 @@ pub fn run(self: Client, words: List[Str]) -> Result[Reply, IoError] {
                 if more == "" {
                     return Err(Failed("redis: the server closed the connection"))
                 }
-                buf = buf + more.to_bytes()
+                buf.push_all(more.to_bytes())
             },
         }
     }

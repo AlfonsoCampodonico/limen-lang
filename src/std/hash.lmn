@@ -202,15 +202,14 @@ pub fn finish_hex(self: Hasher) -> Str {
 // `finish`.
 fn hmac_new(algo: Algo, key: Bytes) -> Hasher {
     let k = if key.len() > 64 { new(algo).update(key).finish() } else { key }
-    let mut inner: List[Int] = []
-    let mut outer: List[Int] = []
-    for i in 0..<64 {
-        let b = k.get(i) ?? 0
-        inner.push(b ^ 54)
-        outer.push(b ^ 92)
+    let mut inner = bytes_of(54, 64)
+    let mut outer = bytes_of(92, 64)
+    for i in 0..<k.len() {
+        inner[i] = k[i] ^ 54
+        outer[i] = k[i] ^ 92
     }
-    let mut h = new(algo).update(bytes(inner))
-    h.outer = bytes(outer)
+    let mut h = new(algo).update(inner)
+    h.outer = outer
     h
 }
 
@@ -245,39 +244,38 @@ fn rotl(x: Int, n: Int) -> Int {
 // bytes) in bits as 8 bytes, big-endian for the SHAs and little-endian
 // for MD5.
 fn padding(rest: Bytes, total: Int, big: Bool) -> Bytes {
-    let mut out = rest.to_list()
+    let mut out = rest
+    out.reserve(72)
     out.push(128)
     while out.len() % 64 != 56 {
         out.push(0)
     }
-    let bits = total * 8
-    for i in 0..<8 {
-        out.push(bits >> (8 * (if big { 7 - i } else { i })) & 255)
+    let at = out.len()
+    out.push_all(bytes_of(0, 8))
+    if big {
+        out.put_i64_be(at, total * 8)
+    } else {
+        out.put_i64_le(at, total * 8)
     }
-    bytes(out)
+    out
 }
 
 // Words as bytes, low byte first.
 fn words_little(ws: List[Int]) -> Bytes {
-    let mut out: List[Int] = []
-    for w in ws {
-        for i in 0..<4 {
-            out.push(w >> (8 * i) & 255)
-        }
+    let mut out = bytes_of(0, ws.len() * 4)
+    for (i, w) in ws.with_index() {
+        out.put_u32_le(i * 4, w.to_uint32())
     }
-    bytes(out)
+    out
 }
 
 // Words as bytes, high byte first.
 fn words_big(ws: List[Int]) -> Bytes {
-    let mut out: List[Int] = []
-    for w in ws {
-        out.push(w >> 24 & 255)
-        out.push(w >> 16 & 255)
-        out.push(w >> 8 & 255)
-        out.push(w & 255)
+    let mut out = bytes_of(0, ws.len() * 4)
+    for (i, w) in ws.with_index() {
+        out.put_u32_be(i * 4, w.to_uint32())
     }
-    bytes(out)
+    out
 }
 
 // The SHA-256 round constants: the first 32 bits of the fractional parts
@@ -369,8 +367,7 @@ fn sha256_blocks(state: List[Int], data: Bytes, from: Int, count: Int) -> List[I
     for blk in 0..<count {
         let at = from + blk * 64
         for t in 0..<16 {
-            let i = at + t * 4
-            w[t] = data[i] << 24 | data[i + 1] << 16 | data[i + 2] << 8 | data[i + 3]
+            w[t] = data.u32_be(at + t * 4).to_int()
         }
         for t in 16..<64 {
             let x = w[t - 15]
@@ -428,8 +425,7 @@ fn sha1_blocks(state: List[Int], data: Bytes, from: Int, count: Int) -> List[Int
     for blk in 0..<count {
         let at = from + blk * 64
         for t in 0..<16 {
-            let i = at + t * 4
-            w[t] = data[i] << 24 | data[i + 1] << 16 | data[i + 2] << 8 | data[i + 3]
+            w[t] = data.u32_be(at + t * 4).to_int()
         }
         for t in 16..<80 {
             w[t] = rotl(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1)
@@ -620,8 +616,7 @@ fn md5_blocks(state: List[Int], data: Bytes, from: Int, count: Int) -> List[Int]
     for blk in 0..<count {
         let at = from + blk * 64
         for j in 0..<16 {
-            let i = at + j * 4
-            x[j] = data[i] | data[i + 1] << 8 | data[i + 2] << 16 | data[i + 3] << 24
+            x[j] = data.u32_le(at + j * 4).to_int()
         }
         let mut a = a0
         let mut b = b0

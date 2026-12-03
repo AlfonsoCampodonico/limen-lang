@@ -21,7 +21,14 @@ pub fn gzip(data: Bytes, level: Int) -> Bytes {
     let flag = if level == 9 { 2 } else if level == 1 { 4 } else { 0 }
     let crc = crc32(data)
     let size = data.len() & 0xffff_ffff
-    bytes([31, 139, 8, 0, 0, 0, 0, 0, flag, 255]) + body + bytes(little(crc) + little(size))
+    let mut out = bytes([31, 139, 8, 0, 0, 0, 0, 0, flag, 255])
+    out.reserve(body.len() + 8)
+    out.push_all(body)
+    let at = out.len()
+    out.push_all(bytes_of(0, 8))
+    out.put_u32_le(at, crc.to_uint32())
+    out.put_u32_le(at + 4, size.to_uint32())
+    out
 }
 
 // The data of gzip `data`, at most `max` bytes of it. Several gzip members
@@ -188,7 +195,12 @@ pub fn zlib(data: Bytes, level: Int) -> Bytes {
     let flg = flevel << 6
     let check = (31 - (120 * 256 + flg) % 31) % 31
     let a = adler32(data)
-    bytes([120, flg + check]) + body + bytes([a >> 24 & 255, a >> 16 & 255, a >> 8 & 255, a & 255])
+    let mut out = bytes([120, flg + check])
+    out.reserve(body.len() + 4)
+    out.push_all(body)
+    out.push_all(bytes_of(0, 4))
+    out.put_u32_be(out.len() - 4, a.to_uint32())
+    out
 }
 
 // The data of zlib `data`, at most `max` bytes of it. A bad header, a
@@ -295,12 +307,8 @@ fn cut() -> Str {
     "compress: the data is cut off"
 }
 
-fn little(x: Int) -> List[Int] {
-    [x & 255, x >> 8 & 255, x >> 16 & 255, x >> 24 & 255]
-}
-
 fn read_little(data: Bytes, at: Int) -> Int {
-    data[at] | data[at + 1] << 8 | data[at + 2] << 16 | data[at + 3] << 24
+    data.u32_le(at).to_int()
 }
 
 fn skip_zero_terminated(data: Bytes, from: Int) -> Result[Int, Str] {
@@ -504,7 +512,7 @@ fn inflate_core[T](first: Bytes, start: Int, first_base: Int, more: fn(Int) -> R
     // the output: what is finished goes to `f`; the last bytes stay as
     // Ints, the most recent 32 KB of which back-references can copy from
     let mut acc = init
-    let mut out: List[Int] = []
+    let mut out = bytes([])
     let mut total = 0
     let lbase = length_base()
     let lextra = length_extra()
@@ -557,9 +565,7 @@ fn inflate_core[T](first: Bytes, start: Int, first_base: Int, more: fn(Int) -> R
             if total + len > max {
                 return Err(too_big(max))
             }
-            for i in pos..<pos + len {
-                out.push(data[i])
-            }
+            out.push_all(data.slice(pos, pos + len))
             pos = pos + len
             total = total + len
         } else if kind == 3 {
@@ -725,8 +731,8 @@ fn inflate_core[T](first: Bytes, start: Int, first_base: Int, more: fn(Int) -> R
                 // keep 32 KB for back-references and hand the rest on
                 if out.len() >= 98304 {
                     let keep = out.len() - 32768
-                    acc = f(acc, bytes(out.take(keep)))
-                    out = out.skip(keep)
+                    acc = f(acc, out.slice(0, keep))
+                    out = out.slice(keep, out.len())
                 }
             }
         }
@@ -734,7 +740,7 @@ fn inflate_core[T](first: Bytes, start: Int, first_base: Int, more: fn(Int) -> R
     // the stream ends at the byte holding its last bit
     pos = pos - have / 8
     if !out.is_empty() {
-        acc = f(acc, bytes(out))
+        acc = f(acc, out)
     }
     Ok(Inflated { acc, total, data, base, pos, eof })
 }
@@ -777,7 +783,8 @@ fn too_big(max: Int) -> Str {
 
 // Stored blocks of up to 65535 bytes.
 fn stored(data: Bytes) -> Bytes {
-    let mut out: List[Int] = []
+    let mut out = bytes([])
+    out.reserve(data.len() + data.len() / 65535 * 5 + 5)
     let n = data.len()
     let mut at = 0
     let mut first = true
@@ -789,18 +796,16 @@ fn stored(data: Bytes) -> Bytes {
         out.push(len >> 8)
         out.push(~len & 255)
         out.push(~len >> 8 & 255)
-        for i in at..<at + len {
-            out.push(data[i])
-        }
+        out.push_all(data.slice(at, at + len))
         at = at + len
     }
-    bytes(out)
+    out
 }
 
 // The bits written so far: whole bytes in `out`, and `count` more in the
 // low bits of `acc`.
 struct Bits {
-    out: List[Int],
+    out: Bytes,
     acc: Int,
     count: Int,
 }
@@ -843,7 +848,7 @@ fn compress_blocks(data: Bytes, level: Int) -> Bytes {
     let wmask = 32767
     let mut head = (0..<32768).map(|_| -1)
     let mut prev = (0..<32768).map(|_| -1)
-    let mut w = Bits { out: [], acc: 0, count: 0 }
+    let mut w = Bits { out: bytes([]), acc: 0, count: 0 }
     let mut syms: List[Int] = []
     let mut block_start = 0
     let mut i = 0
@@ -926,7 +931,7 @@ fn compress_blocks(data: Bytes, level: Int) -> Bytes {
         syms.push(held_len * 65536 + held_dist)
     }
     w = write_block(w, syms, data, block_start, n, true)
-    bytes(align(w).out)
+    align(w).out
 }
 
 // The length symbol (257 to 285) of a repeat's length.
@@ -1031,9 +1036,7 @@ fn write_block(w: Bits, syms: List[Int], data: Bytes, from: Int, to: Int, last: 
             b = align(b)
             b = put(b, len, 16)
             b = put(b, ~len & 65535, 16)
-            for k in at..<at + len {
-                b.out.push(data[k])
-            }
+            b.out.push_all(data.slice(at, at + len))
             at = at + len
         }
         return b
