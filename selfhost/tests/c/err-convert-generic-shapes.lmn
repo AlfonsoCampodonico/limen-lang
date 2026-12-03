@@ -1,0 +1,41 @@
+use json
+
+struct Id {
+    n: Int,
+}
+
+struct Box[T] {
+    x: T,
+}
+
+struct Two[A, B] {
+    a: A,
+    b: B,
+}
+
+@encode
+fn c(x: Box[Int]) -> Str {
+    ""
+}
+
+@decode
+fn k[T](x: T) -> Result[Id, Str] {
+    Err("")
+}
+
+@encode
+fn s[A](x: Two[A, A]) -> Str {
+    ""
+}
+
+@encode
+fn e[T](x: Box[T]) -> Box[List[T]] {
+    Box { x: [x.x] }
+}
+
+@decode
+fn u[A, B, C](x: A) -> Result[Two[A, B], Str] {
+    Err("")
+}
+
+fn main() {}

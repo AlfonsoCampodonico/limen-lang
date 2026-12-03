@@ -1,0 +1,39 @@
+use json
+use protobuf
+
+struct Id {
+    n: Int,
+}
+
+struct Box[T] {
+    x: T,
+}
+
+struct Two[A, B] {
+    a: A,
+    b: B,
+}
+
+struct M {
+    @field(1) n: Int,
+    @field(2) w: Wrap[M],
+}
+
+struct Wrap[T] {
+    xs: List[T],
+}
+
+@encode
+fn e[T](x: Wrap[T]) -> T {
+    x.xs[0]
+}
+
+@decode
+fn d[T](x: T) -> Result[Wrap[T], Str] {
+    Ok(Wrap { xs: [x] })
+}
+
+fn main() {
+    let a: Result[M, Str] = protobuf.decode(bytes([]))
+    let b = json.encode(Wrap { xs: [1] })
+}

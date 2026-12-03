@@ -1,0 +1,25 @@
+use json
+
+struct Id {
+    n: Int,
+}
+
+struct Box[T] {
+    x: T,
+}
+
+struct Two[A, B] {
+    a: A,
+    b: B,
+}
+
+@encode
+fn e[T](x: Box[T]) -> List[T] {
+    [x.x]
+}
+
+fn main() {
+    let a: Result[Box[Int], Str] = json.decode("1")
+    let b: Result[List[Box[Str]], Str] = json.decode("1")
+    let c = json.encode(Box { x: |x: Int| x })
+}
