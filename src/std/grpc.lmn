@@ -1,0 +1,337 @@
+// A gRPC client for unary calls, over the `http2` module, its messages in
+// protobuf's wire format (the `protobuf` module).
+//
+//   pub struct HelloRequest {
+//       @field(1) name: Str,
+//   }
+//
+//   pub struct HelloReply {
+//       @field(1) message: Str,
+//   }
+//
+//   let c = grpc.connect(root.net, "greeter.example.com:443")?
+//   let r: HelloReply = c.call("/helloworld.Greeter/SayHello", HelloRequest { name: "Ada" })?
+//   c.close()
+//
+// A call is a POST of one length-prefixed message to `/package.Service/
+// Method`, answered by one message and a status in the trailers
+// (`grpc-status`, `grpc-message`). The status that is not OK, and every way
+// a call can fail on the way, is the call's `Err(Status)`: the connection
+// failing is UNAVAILABLE, a deadline passing DEADLINE_EXCEEDED, an HTTP
+// status other than 200 what gRPC's table maps it to, and a response that
+// is not one message, or one that does not decode, INTERNAL.
+//
+// The compiler writes `call` and `call_within` for each pair of message
+// types they are used with, as it writes `protobuf.encode` and `decode`
+// (src/derive.ml): each encodes the request, calls `call_bytes` or
+// `call_bytes_within`, and decodes the response. Their bodies here never
+// run.
+use base64
+use hex
+use http
+use http2
+use protobuf
+
+// One connection to a gRPC server. Several tasks may make calls on it at
+// once, each a stream of its own.
+pub struct Client {
+    h2: http2.Client,
+}
+
+// A call's status codes, numbered 0 to 16 as gRPC numbers them.
+pub enum Code {
+    Ok,
+    Cancelled,
+    Unknown,
+    InvalidArgument,
+    DeadlineExceeded,
+    NotFound,
+    AlreadyExists,
+    PermissionDenied,
+    ResourceExhausted,
+    FailedPrecondition,
+    Aborted,
+    OutOfRange,
+    Unimplemented,
+    Internal,
+    Unavailable,
+    DataLoss,
+    Unauthenticated,
+}
+
+// How a call ended, when it did not end well: its code, the server's
+// message (`grpc-message`, percent-decoded) or what went wrong on the way,
+// and the server's `grpc-status-details-bin`, base64-decoded (a
+// `google.rpc.Status` message, for those who want it), or no bytes.
+pub struct Status {
+    code: Code,
+    message: Str,
+    details: Bytes,
+}
+
+// ---------- codes and statuses ----------
+
+fn codes() -> List[Code] {
+    [Ok, Cancelled, Unknown, InvalidArgument, DeadlineExceeded, NotFound, AlreadyExists, PermissionDenied, ResourceExhausted, FailedPrecondition, Aborted, OutOfRange, Unimplemented, Internal, Unavailable, DataLoss, Unauthenticated]
+}
+
+fn names() -> List[Str] {
+    ["OK", "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED", "NOT_FOUND", "ALREADY_EXISTS", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "FAILED_PRECONDITION", "ABORTED", "OUT_OF_RANGE", "UNIMPLEMENTED", "INTERNAL", "UNAVAILABLE", "DATA_LOSS", "UNAUTHENTICATED"]
+}
+
+// The code's number, 0 to 16.
+pub fn number(self: Code) -> Int {
+    let all = codes()
+    let mut i = 0
+    while all[i] != self {
+        i = i + 1
+    }
+    i
+}
+
+// The code's name as gRPC writes it: `NOT_FOUND`.
+pub fn name(self: Code) -> Str {
+    names()[self.number()]
+}
+
+// The code numbered `n`, or `Unknown` for a number gRPC does not have.
+pub fn code_of(n: Int) -> Code {
+    if n < 0 || n > 16 { Unknown } else { codes()[n] }
+}
+
+// `grpc: NOT_FOUND: no such item`, or `grpc: NOT_FOUND` with no message,
+// so that a `Status` is an `Error`.
+pub fn message(self: Status) -> Str {
+    if self.message == "" { "grpc: {self.code.name()}" } else { "grpc: {self.code.name()}: {self.message}" }
+}
+
+fn status(c: Code, message: Str) -> Status {
+    Status { code: c, message, details: bytes([]) }
+}
+
+// ---------- connecting ----------
+
+// Connect to `address` (`host:port`) over TLS, as `http2.connect` does:
+// the server's certificate checked through `net`'s trust, and HTTP/2
+// agreed by ALPN.
+pub fn connect(net: Net, address: Str) -> Result[Client, IoError] {
+    Result.Ok(Client { h2: http2.connect(net, address)? })
+}
+
+// Connect to `address` over plain TCP, speaking HTTP/2 from the first
+// byte, as `http2.connect_plain` does: for servers inside a cluster.
+pub fn connect_plain(net: Net, address: Str) -> Result[Client, IoError] {
+    Result.Ok(Client { h2: http2.connect_plain(net, address)? })
+}
+
+// End the connection. Calls still waiting end UNAVAILABLE.
+pub fn close(self: Client) {
+    self.h2.close()
+}
+
+// ---------- calls ----------
+
+// Call the method at `path` (`/package.Service/Method`) with the message
+// `req` and wait for its answer, a message of the type the result asks
+// for: `let r: HelloReply = c.call(path, req)?`. `metadata` is sent as
+// request headers; a name ending in `-bin` takes its value as base64
+// already. The compiler writes this for each pair of types it is used
+// with; this body never runs.
+pub fn call[Req, Resp](self: Client, path: Str, req: Req, metadata: List[http.Header] = []) -> Result[Resp, Status] {
+    panic("grpc.call: the compiler writes this for each pair of types it is used with")
+}
+
+// `call`, giving up after `ms` milliseconds on `clock`: the server is told
+// the deadline (`grpc-timeout`), and a call still waiting when it passes
+// is DEADLINE_EXCEEDED, its stream reset. The connection stays usable.
+pub fn call_within[Req, Resp](self: Client, clock: Clock, ms: Int, path: Str, req: Req, metadata: List[http.Header] = []) -> Result[Resp, Status] {
+    panic("grpc.call_within: the compiler writes this for each pair of types it is used with")
+}
+
+// `call` with the messages as bytes, encoded and decoded by the caller.
+pub fn call_bytes(self: Client, path: Str, req: Bytes, metadata: List[http.Header] = []) -> Result[Bytes, Status] {
+    let headers = request_headers(metadata, "")?
+    match self.h2.request("POST", path, headers, frame(req)) {
+        Err(e) => Err(status(Unavailable, e.message())),
+        Result.Ok(r) => answer(r),
+    }
+}
+
+// `call_within` with the messages as bytes.
+pub fn call_bytes_within(self: Client, clock: Clock, ms: Int, path: Str, req: Bytes, metadata: List[http.Header] = []) -> Result[Bytes, Status] {
+    if ms <= 0 {
+        return Err(status(DeadlineExceeded, "the deadline of {ms} ms passed before the call"))
+    }
+    let headers = request_headers(metadata, timeout(ms))?
+    match self.h2.request_within(clock, ms, "POST", path, headers, frame(req)) {
+        Err(e) if e.message() == "http2: timed out after {ms} ms" => Err(status(DeadlineExceeded, "the deadline of {ms} ms passed")),
+        Err(e) => Err(status(Unavailable, e.message())),
+        Result.Ok(r) => answer(r),
+    }
+}
+
+// What the compiler's `call` and `call_within` end with: the response's
+// message decoded by `read`, or INTERNAL saying why it does not decode.
+fn decoded[T](r: Result[Bytes, Status], read: fn(Bytes) -> Result[T, Str]) -> Result[T, Status] {
+    match read(r?) {
+        Result.Ok(x) => Result.Ok(x),
+        Err(e) => Err(status(Internal, "the response does not decode: {e}")),
+    }
+}
+
+// The headers of a call: gRPC's own, then the metadata, which may not
+// take their names or HTTP/2's.
+fn request_headers(metadata: List[http.Header], deadline: Str) -> Result[List[http.Header], Status] {
+    let mut hs = [http.Header { name: "content-type", value: "application/grpc" }, http.Header { name: "te", value: "trailers" }]
+    if deadline != "" {
+        hs.push(http.Header { name: "grpc-timeout", value: deadline })
+    }
+    for m in metadata {
+        let n = m.name.to_lower()
+        if n == "" || n.starts_with(":") || n.starts_with("grpc-") || ["content-type", "te", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"].contains(n) {
+            return Err(status(Internal, "`{m.name}` is not metadata a call may send"))
+        }
+        hs.push(m)
+    }
+    Result.Ok(hs)
+}
+
+// A deadline as `grpc-timeout` writes it: at most eight digits and a unit.
+pub fn timeout(ms: Int) -> Str {
+    if ms <= 99999999 {
+        return "{ms}m"
+    }
+    // rounded up, without overflowing near the largest `Int`
+    let s = ms / 1000 + (if ms % 1000 > 0 { 1 } else { 0 })
+    if s <= 99999999 {
+        return "{s}S"
+    }
+    let m = s / 60 + (if s % 60 > 0 { 1 } else { 0 })
+    if m <= 99999999 {
+        return "{m}M"
+    }
+    "{(m / 60 + (if m % 60 > 0 { 1 } else { 0 })).min(99999999)}H"
+}
+
+// The message of a response, or the status it ended with.
+fn answer(r: http2.Response) -> Result[Bytes, Status] {
+    if r.status != 200 {
+        return Err(status(of_http(r.status), "the server answered with HTTP status {r.status}"))
+    }
+    // a response with no message has its status in its headers
+    // (trailers-only)
+    let fields = if r.trailers.is_empty() { r.headers } else { r.trailers }
+    let st = match http.find_header(fields, "grpc-status") {
+        None => {
+            return Err(status(Unknown, "the response has no grpc-status"))
+        },
+        Some(s) => Status {
+            code: match s.trim().parse_int() {
+                Some(n) => code_of(n),
+                None => Unknown,
+            },
+            message: decode_message(http.find_header(fields, "grpc-message") ?? ""),
+            details: match http.find_header(fields, "grpc-status-details-bin") {
+                Some(d) => match base64.decode(d.trim()) {
+                    Result.Ok(b) => b,
+                    Err(_) => bytes([]),
+                },
+                None => bytes([]),
+            },
+        },
+    }
+    if st.code != Ok {
+        return Err(st)
+    }
+    unframe(r.body).map_error(|e| status(Internal, e))
+}
+
+// The code gRPC gives a response whose HTTP status is not 200.
+fn of_http(n: Int) -> Code {
+    if n == 400 {
+        Internal
+    } else if n == 401 {
+        Unauthenticated
+    } else if n == 403 {
+        PermissionDenied
+    } else if n == 404 {
+        Unimplemented
+    } else if n == 429 || n == 502 || n == 503 || n == 504 {
+        Unavailable
+    } else {
+        Unknown
+    }
+}
+
+// ---------- framing ----------
+
+// A message as gRPC sends it: a byte saying it is not compressed, its
+// length in four bytes, big-endian, and the message.
+pub fn frame(msg: Bytes) -> Bytes {
+    let n = msg.len()
+    bytes([0, n >> 24 & 255, n >> 16 & 255, n >> 8 & 255, n & 255]) + msg
+}
+
+// The one message in a unary response's body, or why the body is not
+// exactly one uncompressed message.
+pub fn unframe(body: Bytes) -> Result[Bytes, Str] {
+    if body.is_empty() {
+        return Err("the response holds no message")
+    }
+    if body.len() < 5 {
+        return Err("the response's message is cut short: {body.len()} bytes")
+    }
+    if body[0] == 1 {
+        return Err("the response's message is compressed, and no compression was asked for")
+    }
+    if body[0] != 0 {
+        return Err("the response's message has the flags {body[0]}")
+    }
+    let n = body[1] << 24 | body[2] << 16 | body[3] << 8 | body[4]
+    if 5 + n > body.len() {
+        return Err("the response's message is cut short: {body.len() - 5} of {n} bytes")
+    }
+    if 5 + n < body.len() {
+        return Err("the response holds more than one message")
+    }
+    Result.Ok(body.slice(5, body.len()))
+}
+
+// ---------- grpc-message ----------
+
+// `grpc-message` as the server wrote it: UTF-8 with every byte outside
+// printable ASCII, and `%`, as `%XX`. A `%` not followed by two hex digits
+// is kept as it is, as gRPC asks.
+pub fn decode_message(s: Str) -> Str {
+    let b = s.to_bytes()
+    let mut out: List[Int] = []
+    let mut i = 0
+    while i < b.len() {
+        if b[i] == 37 && i + 2 < b.len() && hex.digit(b[i + 1]) >= 0 && hex.digit(b[i + 2]) >= 0 {
+            out.push(hex.digit(b[i + 1]) * 16 + hex.digit(b[i + 2]))
+            i = i + 3
+        } else {
+            out.push(b[i])
+            i = i + 1
+        }
+    }
+    bytes(out).to_str()
+}
+
+// `s` as `grpc-message` carries it, for a server to send.
+pub fn encode_message(s: Str) -> Str {
+    let digits = "0123456789ABCDEF".to_bytes()
+    let b = s.to_bytes()
+    let mut out: List[Int] = []
+    for i in 0..<b.len() {
+        let c = b[i]
+        if c < 32 || c > 126 || c == 37 {
+            out.push(37)
+            out.push(digits[c >> 4])
+            out.push(digits[c & 15])
+        } else {
+            out.push(c)
+        }
+    }
+    bytes(out).to_str()
+}

@@ -1555,7 +1555,7 @@ pub struct Expanded {
 // are the loaded ones, not the checker's rewritten ones, so checking the
 // result is checking a new program; the uses keep their ids, which `c`
 // knows.
-pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], proto: Option[Str], items: List[ast.Item], c: typecheck.Checked, convs: Map[Str, Conv]) -> Option[Expanded] {
+pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], proto: Option[Str], grpc: Option[Str], items: List[ast.Item], c: typecheck.Checked, convs: Map[Str, Conv]) -> Option[Expanded] {
     let mut structs: Map[Str, ast.StructDecl] = map()
     let mut enums: Map[Str, ast.EnumDecl] = map()
     // the prelude's types too: Result is an enum like any other
@@ -1676,6 +1676,24 @@ pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], proto: Opti
                     },
                 }
                 rgs[j] = sg
+            },
+            EMethod(recv, m, _, args) if (m == "call" || m == "call_within") && proto.is_some() && grpc_client(c, recv, grpc) => {
+                found = true
+                let x = convert_call(pg, grpc ?? "", m, e, items, c, wrappers)
+                pg = x.g
+                wrappers = x.wrappers
+                match x.rewrite {
+                    Some(EVar(w)) => {
+                        let callee = ast.Expr { desc: EVar(w), span: e.span, id: next }
+                        next = next + 1
+                        rewrites[e.id] = ECall(callee, [recv] + args)
+                    },
+                    _ => {},
+                }
+                match x.diag {
+                    Some(d) => diags.push(d),
+                    None => {},
+                }
             },
             EMethod(recv, m, _, args) if (m == "all" || m == "one") && db_module(c, recv, rgs).is_some() => {
                 found = true
@@ -1814,18 +1832,23 @@ fn convert(g0: Gen, m: Str, holds: Str, n: Str, e: ast.Expr, c: typecheck.Checke
 }
 
 // A use `e` of protobuf's `encode` or `decode` (`n`).
-fn convert_proto(g0: Gen, n: Str, e: ast.Expr, c: typecheck.Checked, wrappers0: Map[Str, Str]) -> Converted {
+fn convert_proto(g0: Gen, n: Str, e: ast.Expr, c: typecheck.Checked, wrappers: Map[Str, Str]) -> Converted {
+    let encode = n == jf(g0, "encode")
+    let what = if encode { "protobuf.encode" } else { "protobuf.decode" }
+    let note = if encode { "convert where the type is known" } else { "say the type: `let p: Ping = protobuf.decode(b)?`" }
+    match known(c, e, what, note) {
+        Err(d) => Converted { g: { g0 with sp: e.span }, wrappers, rewrite: None, diag: Some(d) },
+        Ok(t) => proto_wrapper(g0, encode, what, e, t, wrappers),
+    }
+}
+
+// protobuf's conversion of `t`, one way, written once: its wrapper as the
+// rewrite, or an E0212 for `what`, the use `e`.
+fn proto_wrapper(g0: Gen, encode: Bool, what: Str, e: ast.Expr, t: types.Ty, wrappers0: Map[Str, Str]) -> Converted {
     let mut g = g0
     let mut wrappers = wrappers0
     g.sp = e.span
-    let encode = n == jf(g, "encode")
-    let what = if encode { "protobuf.encode" } else { "protobuf.decode" }
-    let note = if encode { "convert where the type is known" } else { "say the type: `let p: Ping = protobuf.decode(b)?`" }
-    let t = match known(c, e, what, note) {
-        Err(d) => { return Converted { g, wrappers, rewrite: None, diag: Some(d) } },
-        Ok(t) => t,
-    }
-    let key = what + " " + show(g, t)
+    let key = (if encode { "protobuf.encode" } else { "protobuf.decode" }) + " " + show(g, t)
     match wrappers.get(key) {
         Some(w) => { return Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None } },
         None => {},
@@ -1860,12 +1883,91 @@ fn convert_proto(g0: Gen, n: Str, e: ast.Expr, c: typecheck.Checked, wrappers0: 
     Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None }
 }
 
+// Whether `recv` is a client of the grpc module (`q`).
+fn grpc_client(c: typecheck.Checked, recv: ast.Expr, q: Option[Str]) -> Bool {
+    match (q, c.state.types.get(recv.id)) {
+        (Some(q), Some(t)) => match deep(c.state.subst, t) {
+            TNamed(n, []) => n == q + ".Client",
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+// A gRPC call `e`, `c.call(path, req, metadata)` or `c.call_within(clock,
+// ms, path, req, metadata)` (`m`) on a client of the grpc module `q`:
+// `grpc.call$N` as the rewrite, written once, which encodes the request,
+// makes the call with `call_bytes` (or `call_bytes_within`) and decodes the
+// response. Its protobuf conversions go with protobuf's, in `g0`.
+fn convert_call(g0: Gen, q: Str, m: Str, e: ast.Expr, items: List[ast.Item], c: typecheck.Checked, wrappers0: Map[Str, Str]) -> Converted {
+    let mut g = { g0 with sp: e.span }
+    let mut wrappers = wrappers0
+    let what = "grpc." + m
+    let insts = c.state.insts.get(e.id) ?? []
+    let arg = |n: Str| insts.find(|p| p.0 == n).map(|p| p.1) ?? TErr
+    let shown = if m == "call" { "c.call(path, req)" } else { "c.call_within(clock, ms, path, req)" }
+    let req = match known_ty(c, arg("Req"), e, what, "convert where the type is known") {
+        Err(d) => { return Converted { g, wrappers, rewrite: None, diag: Some(d) } },
+        Ok(t) => t,
+    }
+    let resp = match known_ty(c, arg("Resp"), e, what, "say the type: `let r: Reply = {shown}?`") {
+        Err(d) => { return Converted { g, wrappers, rewrite: None, diag: Some(d) } },
+        Ok(t) => t,
+    }
+    let key = q + " " + what + " " + show(g, req) + " " + show(g, resp)
+    match wrappers.get(key) {
+        Some(w) => { return Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None } },
+        None => {},
+    }
+    let x = proto_wrapper(g, true, what, e, req, wrappers)
+    let enc = match x.rewrite {
+        Some(EVar(w)) => w,
+        _ => { return x },
+    }
+    let y = proto_wrapper(x.g, false, what, e, resp, x.wrappers)
+    let dec = match y.rewrite {
+        Some(EVar(w)) => w,
+        _ => { return y },
+    }
+    g = y.g
+    wrappers = y.wrappers
+    // the method it stands for, its parameters as they are written with the
+    // request's type put in; their defaults are all `[]`
+    let stub = items.flat_map(|i| match i {
+        IFn(d) if d.name == q + ".Client::" + m => [d],
+        _ => [],
+    })
+    let d = match stub.first() {
+        Some(d) => d,
+        None => { return Converted { g, wrappers, rewrite: None, diag: None } },
+    }
+    let params = d.params.map(|p| {
+        let ty = if p.name == "req" { written(g, req) ?? te(g, TyUnit) } else { p.ty }
+        let default = p.default.map(|_| ex(g, EList([])))
+        { p with span: g.sp, ty, default }
+    })
+    let pass = d.params.skip(1).map(|p| if p.name == "req" { call(g, enc, [var(g, "req")]) } else { var(g, p.name) })
+    let bytes_call = ex(g, EMethod(var(g, "self"), if m == "call" { "call_bytes" } else { "call_bytes_within" }, g.sp, pass))
+    let body = only(g, call(g, q + ".decoded", [bytes_call, var(g, dec)]))
+    let ret = written(g, TNamed("Result", [resp, TNamed(q + ".Status", [])])) ?? te(g, TyUnit)
+    let w = q + ".{m}${wrappers.len() + 1}"
+    g.out = g.out + [fn_item(g, w, params, ret, body)]
+    wrappers[key] = w
+    Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None }
+}
+
 // The type a use converts, or an E0212 when it is not known.
 fn known(c: typecheck.Checked, e: ast.Expr, what: Str, note: Str) -> Result[types.Ty, diag.Diag] {
     let t = match c.state.insts.get(e.id) {
-        Some([(_, t)]) => deep(c.state.subst, t),
+        Some([(_, t)]) => t,
         _ => TErr,
     }
+    known_ty(c, t, e, what, note)
+}
+
+// `known`, for the type `t0` the use converts.
+fn known_ty(c: typecheck.Checked, t0: types.Ty, e: ast.Expr, what: Str, note: Str) -> Result[types.Ty, diag.Diag] {
+    let t = deep(c.state.subst, t0)
     if concrete(t) {
         return Ok(t)
     }
