@@ -345,6 +345,34 @@ book and SPEC.md describe 1.0 exactly.
 
 - Windows. Fibers, the poller and the sandbox are macOS and Linux only.
 - Cross-compilation and a WebAssembly target.
+- Limen inside iOS and Android apps, as the part under a native UI written
+  in Swift or Kotlin (networking, storage, sync, protobuf and gRPC). The
+  fibers already have arm64 code and the poller kqueue and epoll, so it
+  runs on both once these are done:
+  - Targets for the iOS SDK (`arm64-apple-ios` and its simulator) and the
+    Android NDK, built on cross-compilation.
+  - A static library instead of a program: no `main()` of Limen's own,
+    exported functions with a generated C header, and a runtime that
+    starts when Swift or Kotlin first calls in.
+  - The runtime off the main thread, which UIKit and Android's views
+    keep, with a way to run a call on it.
+  - A mobile mode for the OS sandbox: iOS sandboxes every app itself and
+    does not allow the macOS profile, and whether Android has Landlock
+    depends on its kernel. The capability checks stay as they are.
+  - TLS on both: OpenSSL built for each target, or the platform's own
+    (Security.framework on iOS).
+- A native UI written in Limen, after the item above: calling
+  Objective-C and Swift (UIKit) and Java and Kotlin (JNI) without
+  hand-written C, UI events through `Kept` callbacks, and capabilities
+  for what a phone grants with a permission prompt (camera, location,
+  notifications, the photo library, the keychain, push).
+- HTTP/3, in three steps, each useful alone: UDP sockets as a capability
+  (DNS, metrics, syslog) with the sandbox's rules for them; QUIC over
+  them, written in Limen or through a library (OpenSSL has QUIC since 3.2,
+  its server since 3.5); then HTTP/3's frames and QPACK, reusing what
+  `hpack` and `http2` have. Proxies already speak HTTP/3 to browsers and
+  HTTP/2 to the servers behind them, and gRPC and Kubernetes use HTTP/2,
+  so this waits.
 - MySQL.
 - Lower-level code. Limen stays a reference-counted language without raw
   pointers: calling C, under the `Foreign` capability, stays the way to go
