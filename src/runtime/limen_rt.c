@@ -379,12 +379,14 @@ __attribute__((noreturn)) W_RT void w_cancel_unwind(void) {
 }
 __attribute__((noreturn)) W_RT void w_unreachable(void) { w_panic_c("internal: unreachable", "?"); }
 
-W_RT WStr *Str_new(int64_t len) {
-  if (len < 0 || (uint64_t)len > SIZE_MAX - sizeof(WStr) - 1) w_oom();
-  WStr *s = (WStr *)w_alloc_k(sizeof(WStr) + (size_t)len + 1, WK_PLAIN);
-  s->rc = 1; s->len = len; s->data = (char *)(s + 1); s->data[len] = 0;
+/* len bytes, with room for cap (at least len) */
+static WStr *Str_new_cap(int64_t len, int64_t cap) {
+  if (len < 0 || cap < len || (uint64_t)cap > SIZE_MAX - sizeof(WStr) - 1) w_oom();
+  WStr *s = (WStr *)w_alloc_k(sizeof(WStr) + (size_t)cap + 1, WK_PLAIN);
+  s->rc = 1; s->len = len; s->cap = cap; s->data = (char *)(s + 1); s->data[len] = 0;
   return s;
 }
+W_RT WStr *Str_new(int64_t len) { return Str_new_cap(len, len); }
 W_RT WStr *Str_from(const char *p, int64_t len) { WStr *s = Str_new(len); memcpy(s->data, p, (size_t)len); return s; }
 W_RT int Str_cmp(WStr *a, WStr *b) { return lc_bytes_cmp(a->data, (size_t)a->len, b->data, (size_t)b->len); }
 W_RT WStr *Str_concat(WStr *a, WStr *b) {
@@ -570,6 +572,91 @@ W_RT WStr *Bytes_from_list(L_Int *l, const char *where) {
     s->data[i] = (char)v;
   }
   return s;
+}
+W_RT WStr *Bytes_of(int64_t v, int64_t n, const char *where) {
+  if ((uint64_t)v > 255) w_panic_byte(v, where);
+  if (n < 0) w_panic_bytes_count(n, where);
+  WStr *s = Str_new(n);
+  memset(s->data, (int)v, (size_t)n);
+  return s;
+}
+__attribute__((noreturn)) W_RT void w_panic_byte(int64_t v, const char *where) {
+  char m[LC_MSG_MAX];
+  lc_msg_byte_range(m, sizeof m, v);
+  w_panic_c(m, where);
+}
+__attribute__((noreturn)) W_RT void w_panic_bytes_index(int64_t i, int64_t len, const char *where) {
+  char m[LC_MSG_MAX];
+  lc_msg_bytes_index(m, sizeof m, i, len);
+  w_panic_c(m, where);
+}
+__attribute__((noreturn)) W_RT void w_panic_bytes_span(int64_t at, int64_t n, int64_t len, const char *where) {
+  char m[LC_MSG_MAX];
+  lc_msg_bytes_span(m, sizeof m, at, n, len);
+  w_panic_c(m, where);
+}
+__attribute__((noreturn)) W_RT void w_panic_bytes_count(int64_t n, const char *where) {
+  char m[LC_MSG_MAX];
+  lc_msg_bytes_count(m, sizeof m, n);
+  w_panic_c(m, where);
+}
+/* A copy of *p that is the place's own, with room for need bytes: twice
+   the old room when it has to grow, so pushing is amortised O(1). */
+W_RT void Bytes_make(WStr **p, int64_t need) {
+  WStr *s = *p;
+  int64_t cap = need > s->len ? need : s->len;
+  if (need > s->cap) {
+    int64_t d = s->cap > INT64_MAX / 2 ? INT64_MAX : s->cap * 2;
+    if (d < 16) d = 16;
+    if (d > cap) cap = d;
+  }
+  WStr *c = Str_new_cap(s->len, cap);
+  memcpy(c->data, s->data, (size_t)s->len);
+  *p = c;
+  Str_drop(s);
+}
+/* b is borrowed: when it is *p itself (`b.push_all(b)`), a reference is
+   held while *p is copied, so it stays valid. */
+W_RT void Bytes_push_all(WStr **p, WStr *b, const char *where) {
+  (void)where;
+  int64_t n = b->len;
+  if (n == 0) return;
+  if (n > INT64_MAX - (*p)->len) w_oom();
+  bool self = b == *p;
+  if (self) Str_dup(b);
+  Bytes_own(p, (*p)->len + n);
+  WStr *s = *p;
+  memcpy(s->data + s->len, b->data, (size_t)n);
+  s->len += n;
+  s->data[s->len] = 0;
+  if (self) Str_drop(b);
+}
+W_RT void Bytes_truncate(WStr **p, int64_t n, const char *where) {
+  if (n < 0 || n > (*p)->len) {
+    char m[LC_MSG_MAX];
+    lc_msg_bytes_truncate(m, sizeof m, n, (*p)->len);
+    w_panic_c(m, where);
+  }
+  if (n == (*p)->len) return;
+  Bytes_own(p, (*p)->len);
+  (*p)->len = n;
+  (*p)->data[n] = 0;
+}
+W_RT void Bytes_clear(WStr **p, const char *where) {
+  (void)where;
+  WStr *s = *p;
+  if (w_rc_unique(&s->rc)) {
+    s->len = 0;
+    s->data[0] = 0;
+  } else {
+    *p = Str_new(0);
+    Str_drop(s);
+  }
+}
+W_RT void Bytes_reserve(WStr **p, int64_t n, const char *where) {
+  if (n < 0) w_panic_bytes_count(n, where);
+  if (n > INT64_MAX - (*p)->len) w_oom();
+  Bytes_own(p, (*p)->len + n);
 }
 W_RT int64_t Bytes_at(WStr *s, int64_t i, const char *where) {
   if (i < 0 || i >= s->len) {
