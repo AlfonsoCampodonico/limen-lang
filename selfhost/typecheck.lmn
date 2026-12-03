@@ -490,6 +490,68 @@ fn as_key(cx: env.Cx, f: ast.Field, k: Str, ksp: ast.Span) -> diag.Diag {
     { d with fix: Some(diag.Fix { message: "write it `@key({lit})`", edits }) }
 }
 
+// The integer in `@field(n)`, whose span is `asp`: where a number out of
+// range is reported.
+fn field_literal(cx: env.Cx, asp: ast.Span) -> ast.Span {
+    let src = cx.text_of(asp.file)
+    if asp.hi > src.len() || asp.lo > asp.hi {
+        return asp
+    }
+    let bs = src.slice(asp.lo, asp.hi).bytes()
+    let mut i = 0
+    while i < bs.len() && bs[i] != 40 {
+        i = i + 1
+    }
+    if i == bs.len() {
+        return asp
+    }
+    let mut lo = i + 1
+    while lo < bs.len() && (bs[lo] == 32 || bs[lo] == 9 || bs[lo] == 10 || bs[lo] == 13) {
+        lo = lo + 1
+    }
+    let mut hi = lo
+    while hi < bs.len() && ((bs[hi] >= 97 && bs[hi] <= 122) || (bs[hi] >= 65 && bs[hi] <= 90) || (bs[hi] >= 48 && bs[hi] <= 57) || bs[hi] == 95) {
+        hi = hi + 1
+    }
+    { asp with lo: asp.lo + lo, hi: asp.lo + hi }
+}
+
+// The numbers `@field(n)` gives (`nums`, each with the attribute's span),
+// or for an enum its variants' numbers, `index` numbering a variant without
+// `@field`: each in range, a field's 1 to 536870911 and not 19000 to 19999,
+// which protobuf keeps for itself, a variant's 0 to 2147483647; and no two
+// the same, E0124 at the second.
+fn check_field_numbers(cx: env.Cx, mut st: env.State, variant: Bool, names: List[(Str, ast.Span)], nums: List[(Str, Int, ast.Span)], index: Bool) {
+    for (_, n, asp) in nums {
+        let ok = if variant { n >= 0 && n <= 2147483647 } else { n >= 1 && n <= 536870911 && !(n >= 19000 && n <= 19999) }
+        if !ok {
+            let msg = if variant { "a variant's number is 0 to 2147483647" } else { "a field number is 1 to 536870911, and not 19000 to 19999, which protobuf keeps for itself" }
+            st.report(diag.error("E0128", field_literal(cx, asp), msg))
+        }
+    }
+    if nums.is_empty() {
+        return
+    }
+    let what = if variant { "variants" } else { "fields" }
+    let note = if variant { "protobuf reads each variant by its number, and a variant without `@field` has its index" } else { "protobuf reads and writes each field by its number, so the numbers must differ" }
+    let mut seen: Map[Int, Str] = map()
+    for (i, (x, xsp)) in names.with_index() {
+        let numbered = match nums.find(|m| m.0 == x) {
+            Some((_, n, sp)) => Some((n, sp)),
+            None => if index { Some((i, xsp)) } else { None },
+        }
+        match numbered {
+            Some((n, sp)) => match seen.get(n) {
+                Some(y) => st.report(diag.error("E0124", sp, "{what} `{y}` and `{x}` both have the number {n}").note(note)),
+                None => {
+                    seen[n] = x
+                },
+            },
+            None => {},
+        }
+    }
+}
+
 // `k` as a string literal the lexer reads back as `k`.
 fn quote_key(k: Str) -> Str {
     let mut out = "\""
@@ -742,6 +804,7 @@ fn fields_and_variants(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: 
                         }
                     }
                 }
+                check_field_numbers(cx, mut st, false, s.fields.map(|f| (f.name, f.span)), s.fields.filter(|f| f.num.is_some()).map(|f| (f.name, f.num.map(|n| n.0) ?? 0, f.num.map(|n| n.1) ?? f.span)), false)
                 // W0004: a key written `as "key"`, the old form of `@key("key")`
                 for f in s.fields {
                     match (f.key, f.key_attr) {
@@ -771,6 +834,8 @@ fn fields_and_variants(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: 
                     }
                     vs.push((v.name, ts))
                 }
+                // a variant without `@field` is numbered by its index
+                check_field_numbers(cx, mut st, true, e.variants.map(|v| (v.name, v.span)), e.variants.filter(|v| v.num.is_some()).map(|v| (v.name, v.num.map(|n| n.0) ?? 0, v.num.map(|n| n.1) ?? v.span)), true)
                 cx.variants[e.name] = vs
                 take_pending(mut st, mut ds, own_bounds(cx, e.name))
             },
