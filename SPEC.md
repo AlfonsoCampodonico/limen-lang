@@ -70,8 +70,9 @@ Statements are separated by a newline or `;`. Two statements on one line without
 
 | Type | Values | Notes |
 | --- | --- | --- |
-| `Int` | 64-bit signed integers | Arithmetic wraps on overflow, the same in both backends. `x / -1` and `x % -1` wrap too instead of trapping, `abs()` of the smallest Int is itself, and `Float.to_int()` saturates (NaN gives 0). |
-| `UInt8`, `UInt16`, `UInt32`, `UInt64` | unsigned integers of 8, 16, 32 and 64 bits | Arithmetic wraps modulo 2^bits; a shift by the width or more gives 0. An integer literal takes the type where one is expected (`let b: UInt8 = 255`, `[1, 2]` as a `List[UInt16]`, a match arm) and must fit (E0201); there is no unary minus. A UInt does not mix with `Int` (E0201): convert with `n.to_uint8()` and the like, which wrap, and `u.to_int()`. For bytes, hashes and C's formats. |
+| `Int` | 64-bit signed integers | Arithmetic wraps on overflow, the same in both backends. `x / -1` and `x % -1` wrap too instead of trapping, `abs()` of the smallest Int is itself, and `Float.to_int()` saturates (NaN gives 0). `Int64` is another name for `Int`, the same type, so it reads naturally beside `UInt64` and in foreign blocks. |
+| `UInt8`, `UInt16`, `UInt32`, `UInt64` | unsigned integers of 8, 16, 32 and 64 bits | Arithmetic wraps modulo 2^bits; a shift by the width or more gives 0. An integer literal takes the type where one is expected (`let b: UInt8 = 255`, `[1, 2]` as a `List[UInt16]`, a match arm) and must fit (E0201); there is no unary minus. A UInt does not mix with `Int` or with another fixed-size type (E0201, with a note naming the conversion): convert with `n.to_uint8()` and the like, which wrap, and `u.to_int()`. For bytes, hashes and C's formats. |
+| `Int8`, `Int16`, `Int32` | signed integers of 8, 16 and 32 bits, two's complement | Every rule of the `UInt` types, with signed wrapping: `Int8` 127 + 1 is -128, and `x / -1` and `x % -1` of the smallest value wrap, as for `Int`. `>>` shifts in the sign, so a shift by the width or more gives 0, or -1 for a negative value; a negative shift count and division by zero panic, as for `Int`. A literal may be negative (`let t: Int16 = -40`) and must fit: `let b: Int8 = 128` is E0201, which names the range (-128 to 127). `-x` and `abs()` wrap at the smallest value. For samples, file formats' signed fields, protobuf's int32 and C's `int8_t` to `int32_t`. |
 | `Float` | IEEE 754 double | No fused multiply-add, so both backends give identical results. |
 | `Bool` | `true`, `false` | |
 | `Str` | immutable byte strings | `len()` counts bytes. |
@@ -80,7 +81,7 @@ Statements are separated by a newline or `;`. Two statements on one line without
 | `List[T]` | growable sequence | A value: assigning or passing it never shares mutation (section 8). |
 | `Array[T, N]` | exactly `N` elements | A value type stored inline, like a struct. `N` is an integer literal, or a type parameter that stands for one (section 4). |
 | `(A, B)`, `(A, B, C)`, ... | tuples of 2 to 8 values | Written `(1, "a")`, read with `.0`, `.1`, unpacked with patterns. |
-| `Map[K, V]` | keys to values | Keys are `Int`, `Str`, `Bytes`, `Bool`, or tuples, structs and enums made of them (E0113). A value, like `List`; iterates in insertion order. |
+| `Map[K, V]` | keys to values | Keys are the integer types, `Str`, `Bytes`, `Bool`, or tuples, structs and enums made of them (E0113). A value, like `List`; iterates in insertion order. |
 | `Option[T]` | `Some(T)`, `None` | From the prelude. |
 | `Result[T, E]` | `Ok(T)`, `Err(E)` | From the prelude. |
 | `IoError` | `Denied(Str)`, `Failed(Str)` | Error type of every capability operation. |
@@ -499,22 +500,24 @@ From loosest to tightest. All binary operators are left-associative.
 
 | Operator | Operands | Result |
 | --- | --- | --- |
-| `+` | `Int`, `Float`, `Str`, `Bytes`, `List[T]` (concatenation) | same type |
-| `-` `*` `/` | `Int`, `Float` | same type |
-| `%` | `Int` | `Int` |
+| `+` | an integer type, `Float`, `Str`, `Bytes`, `List[T]` (concatenation) | same type |
+| `-` `*` `/` | an integer type, `Float` | same type |
+| `%` | an integer type | same type |
 | `<` `<=` `>` `>=` | any ordered type (below) | `Bool` |
 | `==` `!=` | any type except functions, channels, `Atomic`s, `Shared`s, `dyn` values and capabilities, and values holding any of them however deep, such as `List[Atomic]` or `Option[fn() -> Int]` (E0201, as for the built-ins that compare, such as `contains`); structural equality | `Bool` |
 | `&&` `\|\|` | `Bool`, short-circuit | `Bool` |
 | `..<` | `Int` | `List[Int]`: `lo..<hi` counts up from `lo`, stopping before `hi` |
-| `-x` | `Int`, `Float` | same type |
+| `-x` | `Int`, `Int8`, `Int16`, `Int32`, `Float` (not the `UInt` types) | same type |
 | `!x` | `Bool` | `Bool` |
-| `&` `\|` `^` | `Int`: bitwise and, or, exclusive or | `Int` |
-| `<<` `>>` | `Int`: shift left, shift right keeping the sign | `Int` |
-| `~x` | `Int`: every bit flipped (`-x - 1`) | `Int` |
+| `&` `\|` `^` | an integer type: bitwise and, or, exclusive or | same type |
+| `<<` `>>` | an integer type: shift left, shift right (keeping the sign of a signed type, shifting in zeros for a `UInt` type) | same type |
+| `~x` | an integer type: every bit flipped (`-x - 1` for a signed one) | same type |
+
+The integer types are `Int` (also called `Int64`), `Int8`, `Int16`, `Int32` and `UInt8` to `UInt64`. The fixed-size ones wrap at their width, as section 3 says; a shift by the width or more gives 0 (or -1 for a negative signed value under `>>`).
 
 The bitwise operators bind as in Go: `|` and `^` with `+`, `&` and the shifts with `*`, so `x & mask == 0` is `(x & mask) == 0` and `a + b << 2` is `a + (b << 2)`. `|` between two expressions is always this operator; a closure's `|x|` and an or-pattern's `A | B` are where an expression cannot be. A shift count of 64 or more shifts every bit out: `x << 64` is `0` and `x >> 64` is `0` or `-1` by the sign of `x`; a negative count panics (`negative shift count`), the same in both backends. `>>` is arithmetic; `x.shift_right_unsigned(n)` shifts in zeros instead (section 11).
 
-Both operands must have the same type. The **ordered** types are `Int`, `Float`, `Str` and `Bytes` (byte order), `Bool` (`false` first), `()`, and lists, arrays, tuples, structs and enums whose items are ordered. Those compare item by item: lists and arrays lexicographically (a prefix comes first), tuples and structs field by field in declaration order, enums by variant in declaration order and then by payload, so `None` sorts after every `Some`. Maps, functions, capabilities, channels, `dyn` values and type parameters have no order (E0201), unless the type parameter has the bound `Ordered` or `Key` (section 4). On `Int`, `/` truncates toward zero, `%` takes the sign of the dividend, and division or remainder by zero panics. On `Float`, comparisons follow IEEE, so NaN is unequal to everything, and division by zero gives infinity. Inside a list, tuple, struct or enum, and in `sort()`, floats use a total order with NaN first, so sorting never misbehaves.
+Both operands must have the same type. The **ordered** types are the integer types, `Float`, `Str` and `Bytes` (byte order), `Bool` (`false` first), `()`, and lists, arrays, tuples, structs and enums whose items are ordered. Those compare item by item: lists and arrays lexicographically (a prefix comes first), tuples and structs field by field in declaration order, enums by variant in declaration order and then by payload, so `None` sorts after every `Some`. Maps, functions, capabilities, channels, `dyn` values and type parameters have no order (E0201), unless the type parameter has the bound `Ordered` or `Key` (section 4). On `Int`, `/` truncates toward zero, `%` takes the sign of the dividend, and division or remainder by zero panics. On `Float`, comparisons follow IEEE, so NaN is unequal to everything, and division by zero gives infinity. Inside a list, tuple, struct or enum, and in `sort()`, floats use a total order with NaN first, so sorting never misbehaves.
 
 ### Literals and constructors
 
@@ -718,7 +721,7 @@ Used in `match` arms:
 | --- | --- |
 | `_` | anything |
 | `name` (lowercase) | anything, binding it to `name` |
-| `42`, `-1`, `"text"`, `true` | that literal; an integer literal matches a `UInt` value too, and must fit in it |
+| `42`, `-1`, `"text"`, `true` | that literal; an integer literal matches a value of a fixed-size integer type too (`Int8`, `UInt16`, ...), and must fit in it |
 | `Variant` (uppercase) | a payload-less variant |
 | `Variant(p1, p2)` | a variant, matching its payload against sub-patterns |
 | `Enum.Variant(...)` | a variant, qualified |
@@ -894,15 +897,16 @@ The types that cross the boundary:
 
 | Limen | C | Notes |
 | --- | --- | --- |
-| `Int` | `int64_t` | |
-| `Int32` | `int32_t` (C `int`) | an `Int` in Limen; an argument outside the 32-bit range panics |
+| `Int` (`Int64`) | `int64_t` | |
+| `Int8`, `Int16`, `Int32` | `int8_t`, `int16_t`, `int32_t` (C `int`) | the Limen types of the same width (section 3): an `Int` argument is converted by the caller (`n.to_int32()`), and a literal must fit |
+| `UInt8`, `UInt16`, `UInt32`, `UInt64` | `uint8_t` to `uint64_t` | the same, unsigned |
 | `Float` | `double` | |
 | `Bool` | `int` | 0 is `false`; any other value is `true` |
 | `Str` | `const char *` | the string's bytes followed by a NUL; pass the length yourself if C wants it (`s.len()`) |
 | `Bytes` | `const void *` | the bytes; pass the length yourself |
 | `Handle` | `void *` | an opaque pointer, `Handle { addr: Int }` in Limen; `addr == 0` is NULL |
-| `Out[T]` | `T *` | an out-parameter of `Int`, `Int32`, `Float` or `Handle`: C writes it, Limen returns it |
-| `mut p: T` | `T *` | an in-out parameter of `Int`, `Int32`, `Float`, `Bool`, `Handle` or a C struct: C reads it and may write it, and the caller's place gets what C left (below) |
+| `Out[T]` | `T *` | an out-parameter of an integer type, `Float` or `Handle`: C writes it, Limen returns it |
+| `mut p: T` | `T *` | an in-out parameter of an integer type, `Float`, `Bool`, `Handle` or a C struct: C reads it and may write it, and the caller's place gets what C left (below) |
 | a C struct | `struct { ... }` | declared in the foreign block, passed and returned by value (below) |
 | `fn(A, B) -> R` | a pointer to a function | a callback: a top-level Limen function C calls during the call (below) |
 
@@ -915,11 +919,11 @@ foreign "c" {
     fn frexp(x: Float, mut exp: Int32) -> Float
 }
 
-let mut e = 0
+let mut e: Int32 = 0
 let m = frexp(f, 8.0, mut e)     // m = 0.5, e = 4
 ```
 
-The place's value is copied into a C temporary (an `Int32` checked for range, as an argument is), C gets the temporary's address, and the place gets the temporary's value when C returns. Its type is `Int`, `Int32`, `Float`, `Bool`, `Handle` or a C struct (E0330), not `Str` or `Bytes`, and it goes before `...`. A callback, plain or `Kept`, cannot take a `mut` parameter (E0330): C would have to pass a pointer into memory it owns.
+The place's value is copied into a C temporary, C gets the temporary's address, and the place gets the temporary's value when C returns. The place has the parameter's type exactly (E0201). Its type is an integer type, `Float`, `Bool`, `Handle` or a C struct (E0330), not `Str` or `Bytes`, and it goes before `...`. A callback, plain or `Kept`, cannot take a `mut` parameter (E0330): C would have to pass a pointer into memory it owns.
 
 **Variadic functions.** C cannot tell what a variadic function was passed, so a declaration fixes it: the parameters before `...` are the C function's own, and the ones after it are the variadic arguments this declaration passes. A C function called with several shapes gets one declaration per shape, each with its own Limen name:
 
@@ -930,9 +934,9 @@ foreign "c" {
 }
 ```
 
-C's default promotions apply to the arguments after `...`: `Int32` and `Bool` go as `int`, `Float` as `double`, `Int` as `int64_t` (`%lld`, not `%d`). Before `...` come 1 to 6 integer-like parameters (no `Float` or struct), after it at most 8 of `Int`, `Int32`, `Float`, `Bool`, `Str`, `Bytes` and `Handle`; a variadic function does not return a struct.
+C's default promotions apply to the arguments after `...`: `Int8`, `Int16`, `Int32`, `UInt8`, `UInt16` and `Bool` go as `int`, `UInt32` as `unsigned int`, `Float` as `double`, `Int` as `int64_t` (`%lld`, not `%d`) and `UInt64` as `uint64_t` (`%llu`). Before `...` come 1 to 6 integer-like parameters (no `Float` or struct), after it at most 8 of an integer type, `Float`, `Bool`, `Str`, `Bytes` and `Handle`; a variadic function does not return a struct.
 
-**Structs by value.** A `struct` in a foreign block is a C struct, with fields of `Int`, `Int32`, `Float`, `Bool` and `Handle` (C's `int64_t`, `int32_t`, `double`, `int` and `void *`) laid out as C lays them out, 1 to 8 of them. To Limen it is an ordinary struct of the module, with `Int32` fields as `Int`s: built with `Div { quot: 1, rem: 0 }`, printed, compared and passed around like any other, and exported with `pub struct`. A foreign function takes and returns it by value:
+**Structs by value.** A `struct` in a foreign block is a C struct, with fields of an integer type, `Float`, `Bool` and `Handle` (C's `int64_t`, `int8_t` to `int32_t`, `uint8_t` to `uint64_t`, `double`, `int` and `void *`) laid out as C lays them out, 1 to 8 of them. To Limen it is an ordinary struct of the module, each field of its own type: built with `Div { quot: 1, rem: 0 }`, printed, compared and passed around like any other, and exported with `pub struct`. A foreign function takes and returns it by value:
 
 ```
 foreign "c" {
@@ -941,7 +945,7 @@ foreign "c" {
 }
 ```
 
-Passing one checks each `Int32` field's range, as for an `Int32` argument. Only structs declared in a foreign block cross to C; a struct holds no `Str`, `Bytes` or other struct.
+Only structs declared in a foreign block cross to C; a struct holds no `Str`, `Bytes` or other struct.
 
 **Blocking calls.** A C call runs on the thread of the task that makes it, so a call that takes long (a query, a file, a lock, a sleep) holds that thread up: natively it is one of the worker threads that run every task. A declaration marked `blocking` runs elsewhere:
 
@@ -965,15 +969,15 @@ foreign "c" {
     fn qsort(base: Handle, n: Int, size: Int, compare: fn(Handle, Handle) -> Int32)
 }
 
-fn by_byte(f: Foreign, a: Handle, b: Handle) -> Int {
-    f.copy(a, 1)[0] - f.copy(b, 1)[0]
+fn by_byte(f: Foreign, a: Handle, b: Handle) -> Int32 {
+    (f.copy(a, 1)[0] - f.copy(b, 1)[0]).to_int32()
 }
 
 qsort(f, buf, n, 1, by_byte)
 ```
 
 - The argument is a top-level function, named (E0332): C calls it with its arguments alone, so it has nowhere to keep a closure's captured values. A callback may take a `Foreign` first, before what C passes: it gets the Foreign value the foreign call was given, so it can read C memory and call C. It has no other capability.
-- Its parameters are `Int`, `Int32`, `Float`, `Bool`, `Str` and `Handle` (at most 8 integer-like and 8 `Float`); a `Str` is copied from the NUL-terminated C string. It returns one of those but `Str`, or `()`; an `Int32` result out of range is a panic.
+- Its parameters are of an integer type, `Float`, `Bool`, `Str` and `Handle` (at most 8 integer-like and 8 `Float`); a `Str` is copied from the NUL-terminated C string. It returns one of those but `Str`, or `()`. The function's types are the declaration's exactly: a callback for `fn(Handle, Handle) -> Int32` returns an `Int32`.
 - C may call it only during the foreign call that was given it, and on the same thread. If C keeps the pointer and calls it after the call returns, or from another thread, the behaviour is undefined (both backends stop the program where they can tell). For a callback C keeps, use `Kept` (below).
 - Nothing unwinds through C's frames. A panic in a callback ends the program with `panic: in a callback from C: ...`, past every `catch` and task boundary, and so does waiting in one (on a group, a channel, a timer or input), which would leave C's frames on a task that moves.
 - A callback can make foreign calls with callbacks of their own. The interpreter has room for 32 callbacks in use at once (each foreign call takes its own until it returns); more is a panic there.
@@ -990,7 +994,7 @@ let (rc, t) = pthread_create(f, Handle { addr: 0 }, started, Handle { addr: 1 })
 let arg = started.recv()                        // Some(Handle { addr: 1 }), from the new thread
 ```
 
-- The parameters are those of a callback, and it returns nothing (`Kept[fn(...) -> T]` is error E0330): C gets no answer from a channel. The channel carries the one parameter, a tuple of several (`Chan[(Handle, Int)]` for `Kept[fn(Handle, Int32)]`), or `()` for none; an `Int32` arrives as an `Int`, a `Str` is copied when C calls.
+- The parameters are those of a callback, and it returns nothing (`Kept[fn(...) -> T]` is error E0330): C gets no answer from a channel. The channel carries the one parameter, a tuple of several (`Chan[(Handle, Int)]` for `Kept[fn(Handle, Int32)]`), or `()` for none; a `Str` is copied when C calls.
 - A call from C never waits: a task waiting to receive gets the value at once; otherwise it is queued, past the channel's capacity if need be. On a closed channel it is dropped.
 - The pointer stays valid for the rest of the program, since C may hold it: the same channel always gives the same pointer, and a program can give C 32 channels at most (more is a panic). While C holds one, a task waiting on it is not a deadlock.
 
@@ -1333,8 +1337,8 @@ Binary data, kept apart from text so a byte buffer is never printed or concatena
 
 | Type | Methods |
 | --- | --- |
-| `Int` | `to_uint8()`, `to_uint16()`, `to_uint32()`, `to_uint64()` (wrapping: `(-1).to_uint8()` is `255`), `to_str()`, `to_float()`, `abs()`, `min(n)`, `max(n)`, `to_char()` (the UTF-8 text of a code point, `65.to_char()` is `"A"`; invalid code points give U+FFFD), `shift_right_unsigned(n)` (`>>` shifting in zeros instead of the sign: `(-1).shift_right_unsigned(60)` is `15`; a count of 64 or more gives `0`, a negative one panics) |
-| `UInt8` to `UInt64` | `to_int()` (a `UInt64` past the largest `Int` wraps to a negative one), `to_float()` (the nearest `Float`, ties to even, as IEEE 754 rounds: `(2^63 + 1025).to_float()` is `9223372036854777856.0`), `to_str()`, `to_uint8()` to `to_uint64()` (wrapping), `min(n)`, `max(n)`, `rotate_left(n)`, `rotate_right(n)` (by `n` modulo the width) |
+| `Int` | `to_int8()`, `to_int16()`, `to_int32()`, `to_uint8()`, `to_uint16()`, `to_uint32()`, `to_uint64()` (wrapping: `(-1).to_uint8()` is `255`, `200.to_int8()` is `-56`), `to_str()`, `to_float()`, `abs()`, `min(n)`, `max(n)`, `to_char()` (the UTF-8 text of a code point, `65.to_char()` is `"A"`; invalid code points give U+FFFD), `shift_right_unsigned(n)` (`>>` shifting in zeros instead of the sign: `(-1).shift_right_unsigned(60)` is `15`; a count of 64 or more gives `0`, a negative one panics) |
+| `Int8` to `Int32`, `UInt8` to `UInt64` | `to_int()` (a `UInt64` past the largest `Int` wraps to a negative one; a signed value keeps its sign), `to_float()` (the nearest `Float`, ties to even, as IEEE 754 rounds: `(2^63 + 1025).to_float()` is `9223372036854777856.0`), `to_str()`, `to_int8()` to `to_int32()` and `to_uint8()` to `to_uint64()` (wrapping: `(-1).to_int8().to_uint16()` is `65535`), `min(n)`, `max(n)`, `rotate_left(n)`, `rotate_right(n)` (the bits, by `n` modulo the width); and on `Int8` to `Int32`, `abs()` (wrapping: the smallest value's is itself) |
 | `Float` | `to_str()`, `to_int()` (truncates; NaN gives 0), `abs()`, `sqrt()`, `to_fixed(d)` (exactly `d` decimals, 0 to 30, rounded as C's printf rounds: `3.14159.to_fixed(2)` is `"3.14"`; NaN and infinities give `nan`, `inf`, `-inf`) |
 | `Bool` | `to_str()` |
 
@@ -1721,7 +1725,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0322 | a git dependency could not be fetched |
 | E0323 | limen.lock does not match: a malformed line, or a dependency whose files changed |
 | E0324 | a trusted dependency calls a C library that limen.lock did not record |
-| E0330 | a foreign function signature with a type that cannot cross to C (a `mut` parameter of another type than `Int`, `Int32`, `Float`, `Bool`, `Handle` or a C struct, or in a callback, included), too many parameters, or a bad library name |
+| E0330 | a foreign function signature with a type that cannot cross to C (a `mut` parameter of another type than an integer type, `Float`, `Bool`, `Handle` or a C struct, or in a callback, included), too many parameters, or a bad library name |
 | E0331 | a foreign function used as a value instead of called |
 | E0332 | a callback passed to C that is not a top-level function |
 | E0333 | a foreign function given a `Foreign` narrowed with `only` to other libraries |
@@ -2011,12 +2015,14 @@ match start(root.fs) {
 | `quote(s) -> Str` | a JSON string literal |
 | `v.get(key)`, `v.at(i)` | methods: `Option[Value]`, an object member or an array item |
 | `v.as_str()`, `as_num()`, `as_int()`, `as_bool()`, `as_list()` | methods: `Option` of the payload, `None` for another kind; `as_num` reads an `Int` too, and `as_int` a `Num` that is a whole number |
-| `encode(x) -> Str` | the JSON text for any value whose type is made of `Int`, `Float`, `Str`, `Bool`, `Value`, `Option`, `List`, `Map` with `Str` keys, tuples, and structs and enums of those. A struct is an object with its fields in declared order, each under its key: its name, or its `@key` (`@key("resourceVersion") resource_version: Str`, section 4), and a field that is `None` is left out, so an object carries only the fields that are set (`Some(None)` in an `Option[Option[T]]` field writes the key with `null`); `None` anywhere else (a list item, a map value, a tuple item, an enum payload, the whole value) is `null`; a tuple is an array; an enum's unit variant is its name as a string, `"Point"`, and a variant with a payload an object with one member, `{"Circle": 1.5}`, or for several items `{"Rect": [2, 3]}` |
+| `encode(x) -> Str` | the JSON text for any value whose type is made of `Int`, the fixed-size integers (below), `Float`, `Str`, `Bool`, `Value`, `Option`, `List`, `Map` with `Str` keys, tuples, and structs and enums of those. A struct is an object with its fields in declared order, each under its key: its name, or its `@key` (`@key("resourceVersion") resource_version: Str`, section 4), and a field that is `None` is left out, so an object carries only the fields that are set (`Some(None)` in an `Option[Option[T]]` field writes the key with `null`); `None` anywhere else (a list item, a map value, a tuple item, an enum payload, the whole value) is `null`; a tuple is an array; an enum's unit variant is its name as a string, `"Point"`, and a variant with a payload an object with one member, `{"Circle": 1.5}`, or for several items `{"Rect": [2, 3]}` |
 | `decode(s) -> Result[T, Str]` | reads such a value back: `let t: Todo = json.decode(body)?`. Each field reads the member of its key, its name or its `@key`. Members the struct does not have are ignored; a missing one reads as `null`, so an `Option` field may be left out and any other is an error. The error says where: "`todos[2].title`: expected a string, found a number", "`id` is missing" |
 | `to_value(x) -> Value` | `encode` without the text: the `Value` that `encode` would write, field keys and left-out `None` fields included, for an API that takes a `Value` (`k.apply(path, manager, json.to_value(d))` with the `kube` module). For a type that holds itself the compiler writes the text and parses it back, so it works at any depth |
 | `from_value(v) -> Result[T, Str]` | `decode` without the text: reads a `Value` by the same rules, `let d: k8s.Deployment = json.from_value(v)?`, with the same errors |
 
 The compiler writes the conversions for each type `encode`, `decode`, `to_value` and `from_value` are used with, as ordinary functions, so the type must be known where they are used: `let r = json.decode(s)` alone, or `json.encode(x)` inside a generic function where `x` has a type parameter's type, is E0212. So is a type with no JSON form, one holding a capability, a function, a channel, `Bytes`, an array or a `dyn` value, with the message saying which part. For a type that holds itself (a `Node` whose `next` is an `Option[Node]`, an enum list, a tree), they keep their place in a list rather than recursing once per level: `encode` writes such a value however deep it is, and `decode`, which reads at most 512 levels (`parse`), takes the same small stack at any depth, so both work inside a task.
+
+**Fixed-size integers.** `Int8` to `Int32` and `UInt8` to `UInt64` are JSON numbers. Decoding refuses a number outside the type's range, or one that is not whole, saying where: "`a`: expected a whole number from -128 to 127, found 128". A `UInt64` past the largest `Int` is written as the nearest `Float`, as JSON has no larger integer to give, and read back from a whole number up to 2^64 (18446744073709551616 reads as the largest `UInt64`), so above 2^63 it keeps only the 53 bits a `Float` holds.
 
 **A type through its representation.** A type whose encoded form is not its shape names a representation, a type the format already converts, with two functions: `@encode` converts the value to it, and `@decode` back. The conversions then treat the type as a leaf that goes through them.
 
@@ -2121,7 +2127,10 @@ The compiler writes the conversions for each type they are used with, as for `js
 | Limen | proto | wire |
 | --- | --- | --- |
 | `Int` | `int64` | varint; a negative one is ten bytes |
-| `UInt32`, `UInt64` | `uint32`, `uint64` | varint |
+| `Int32` | `int32` | varint; a negative one is ten bytes, and decoding keeps the low 32 bits |
+| `Int8`, `Int16` | `int32` | the same; decoding refuses a value outside the type's range ("`b`: expected an int32 from -128 to 127, found 200") |
+| `UInt32`, `UInt64` | `uint32`, `uint64` | varint; decoding a `uint32` keeps the low 32 bits |
+| `UInt8`, `UInt16` | `uint32` | the same; decoding refuses a value outside the type's range |
 | `Bool` | `bool` | varint |
 | `Float` | `double` | fixed64, little-endian |
 | `Str` | `string` | length-delimited, UTF-8 checked when decoding |
@@ -2129,7 +2138,7 @@ The compiler writes the conversions for each type they are used with, as for `js
 | a struct with `@field` on every field | a message | length-delimited |
 | an enum whose variants have no payload | an enum | varint: the variant's `@field` number, or its index |
 | `List[T]` | `repeated T` | packed for numbers, bools and enums; one field per item otherwise |
-| `Map[K, V]`, `K` `Str`, `Int`, `UInt32` or `UInt64` | `map<K, V>` | one entry per key, a message with the key as field 1 and the value as field 2 |
+| `Map[K, V]`, `K` `Str` or an integer type | `map<K, V>` | one entry per key, a message with the key as field 1 and the value as field 2 |
 | `Option[T]` | `optional T` | there or not |
 
 `T` in `List`, `Map` and `Option` is a scalar, a message or an enum: a list of lists, an `Option` of a list, a map with other keys, a tuple, an enum with a payload or anything else is E0212 ("it holds `List[Int]`, which has no protobuf form"; "variant `Circle` of `Shape` has a payload"). A type that holds itself through an `Option` or a `List` works. A type with `@encode` and `@decode` converts through its representation as for `json` (section 19, json): the field is written as its representation, with its wire type (a type represented as `Str` is length-delimited, one represented as `Int` a varint, packed in a list), a representation that is a message makes the type a message too, and a representation protobuf has no form for is E0212 ("it holds `B`, represented as `List[Int]`, which has no protobuf form"). A field left out of a message decodes as its representation's zero value, which `@decode` then gets, so a `@decode` that refuses it makes the field required; write `Option[T]` for a field that may be absent.
@@ -2137,7 +2146,7 @@ The compiler writes the conversions for each type they are used with, as for `js
 - **Encoding** writes the fields in order of their numbers, whatever order they are declared in. A field that is not an `Option`, a list or a map and holds its zero value (`0`, `false`, `""`, empty `Bytes`, `0.0`, the variant numbered 0) is left out, as proto3 does; `-0.0` is written. A message field is always written, an `Option` field whenever it is `Some`, even `Some(0)`, and a list or map field once per item or entry (none when empty). So the bytes match what protobuf's own libraries write for the same `.proto`, map entries aside, which come in the map's order.
 - **Decoding** reads fields in any order and skips those the struct does not have, of every wire type (varint, fixed64, length-delimited, fixed32, and the groups proto2 had). A field that is not there reads as its zero value, a message as one whose fields are all their zero values, and an `Option` as `None`; a field given more than once reads as the last, a message too (protobuf would merge them). A repeated number is read packed or not, or both. A map entry may leave out its key or value (their zero values); a key given twice keeps the last value.
 - **Errors** say where: "`ports[1].name`: expected length-delimited bytes, found a varint", "`phase`: `Phase` has no variant numbered 9", "`labels[0]`: truncated: field 2 runs past the end", "`name`: a string is not UTF-8 at byte 3", "field number 0 is out of range", "field 5 has wire type 7, which protobuf does not have". Messages nested more than `max_depth()` deep are an error rather than a deep stack. `encode` recurses once per level, so a value nested thousands deep needs a deep stack to write.
-- Not yet: the other integer encodings (`sint32`/`sint64`, `fixed32`/`fixed64`, `sfixed32`/`sfixed64`) and `float`, which need either an attribute argument or the signed integer types; `oneof`; unknown fields kept for writing back; proto2's groups and defaults. They come when a real `.proto` needs them.
+- Not yet: the other integer encodings (`sint32`/`sint64`, `fixed32`/`fixed64`, `sfixed32`/`sfixed64`) and `float`, which need an attribute argument; `oneof`; unknown fields kept for writing back; proto2's groups and defaults. They come when a real `.proto` needs them.
 
 ### http
 
@@ -2343,7 +2352,7 @@ fn main(root: Root) -> Result[(), IoError] {
   let users: List[User] = db.all("SELECT id, name, age FROM users WHERE age > ?", [sql.Int(30)])?
   db.exec("INSERT INTO users (id, name, age) VALUES (?, ?, ?)", sql.values(u))?
   ```
-  Each field reads the column of its name, or of its `@key` (`@key("full-name") full_name: Str`), so a query names the columns the struct has (`SELECT *` works when they match). A field is `Int`, `Float` (an integer column reads as a float too), `Str`, `Bool` (stored as `0` or `1`), `Bytes`, or an `Option` of one of those, `None` for NULL. It can also be a type with `@encode` and `@decode` (section 19, json) whose representation is one of those types, or an `Option` of one: it is stored as its representation, and its `@decode` error is the field's, `Err(Failed("sql: column `id` for `Row.id`: expected `id-N`"))`. A representation that is not a column type is E0212 ("its field `p` is a `IntOrString`, represented as `json.Value`, which is not a column type"). A column the row does not have, NULL in a field that is not an `Option`, and a value of the wrong type are `Err(Failed(...))` naming the column and the field ("no column `full-name` for `Person.full_name`"): rows come from outside the program, so unlike `row.int(name)` this does not panic. As with `json.encode`, the compiler writes the conversion for each struct it is used with, so the struct must be known where the call is (E0212); a type that is not a struct, or a field of another type, is E0212 too.
+  Each field reads the column of its name, or of its `@key` (`@key("full-name") full_name: Str`), so a query names the columns the struct has (`SELECT *` works when they match). A field is `Int`, a fixed-size integer (`Int8` to `Int32`, `UInt8` to `UInt64`: an integer column, its value in the type's range or `Err(Failed("sql: column `a` holds 128, but `R.a` is an `Int8`, from -128 to 127"))`; a `UInt64` is stored as the `Int` of the same bits, and reads back exactly), `Float` (an integer column reads as a float too), `Str`, `Bool` (stored as `0` or `1`), `Bytes`, or an `Option` of one of those, `None` for NULL. It can also be a type with `@encode` and `@decode` (section 19, json) whose representation is one of those types, or an `Option` of one: it is stored as its representation, and its `@decode` error is the field's, `Err(Failed("sql: column `id` for `Row.id`: expected `id-N`"))`. A representation that is not a column type is E0212 ("its field `p` is a `IntOrString`, represented as `json.Value`, which is not a column type"). A column the row does not have, NULL in a field that is not an `Option`, and a value of the wrong type are `Err(Failed(...))` naming the column and the field ("no column `full-name` for `Person.full_name`"): rows come from outside the program, so unlike `row.int(name)` this does not panic. As with `json.encode`, the compiler writes the conversion for each struct it is used with, so the struct must be known where the call is (E0212); a type that is not a struct, or a field of another type, is E0212 too.
 - `db.transaction(|| { ...; Ok(v) })` runs the closure between `BEGIN` and `COMMIT`. If it returns `Err` or panics, the transaction is rolled back and the error (or the panic) goes on. Transactions do not nest: starting one inside another is an `Err`.
 - `db.last_id()` is the rowid of the last row inserted through the connection, as a `Result[Int, IoError]`.
 - SQLite stays inside the grants. `ATTACH` is turned off, and with it `VACUUM` (which attaches a temporary database; `VACUUM INTO` would write anywhere), so SQL cannot open other files. The database file is not opened through a symlink, and `open` refuses a database whose `-journal`, `-wal` or `-shm` file is a symlink out of the granted directory (or a broken one), since SQLite follows those. URI filenames and extensions are off (SQLite's defaults, which the module never changes), and temporary tables and sorts stay in memory. SQLite itself does not follow a link another process plants in place of a side file after the open: the next write fails with "unable to open database file" and the link's target is untouched. Nor does it write once the database's directory has been swapped for a link to another directory ("attempt to write a readonly database"), because it notices the database moved. One case is left: a process that can write both inside the granted directory and in a directory outside it on the same filesystem can hard-link the database into the outside directory and swap the database's directory for a link to it, and SQLite then creates its rollback journal outside the grant. The operating-system sandbox (Landlock, the macOS profile) refuses such a write outside the grant, so Limen leaves that case to it. SQLite writes its journal next to the database, inside the granted directory. A busy database is waited on for up to 5 seconds.
@@ -2742,7 +2751,7 @@ The core language is close to complete; what is missing is mostly around it.
 - Standard library: no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`.
 - Tooling: no incremental checking; test coverage only in the interpreter.
 - Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (`.deb` and tarballs), but no apt repository; the package index has no hosted default; no stability promise yet.
-- Language: no signed integer types other than `Int` outside FFI, and conversions the compiler writes only for JSON and SQL rows.
+- Language: no byte buffers that change in place, and conversions the compiler writes only for JSON, YAML, protobuf and SQL rows.
 - A native backend other than C: Cranelift was decided against, since native code is C compiled by the system's compiler.
 
 [ROADMAP.md](ROADMAP.md) has the details, in order.

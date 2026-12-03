@@ -301,15 +301,22 @@ counts as breaking, and how editions or deprecations work after it. The
 book and SPEC.md describe 1.0 exactly.
 
 - Attributes (done): `@key`, `@deprecated`, `@encode`, `@decode` and `@field(n)`; remove `as "key"`.
+- Signed integer types (done): `Int8`, `Int16` and `Int32` beside the
+  `UInt` types, wrapping as two's complement and never mixed with `Int`,
+  with `Int64` another name for `Int`. json, yaml, sql and protobuf convert
+  every fixed-size integer type, refusing a number out of range. Breaking:
+  `Int32` in a foreign block is the real type now, not an `Int` checked
+  for range when it crosses, so a call passes `n.to_int32()` and a result
+  is converted with `.to_int()`; the standard library's declarations
+  changed with it.
 
 ## After 1.0
 
 - Windows. Fibers, the poller and the sandbox are macOS and Linux only.
 - Cross-compilation and a WebAssembly target.
 - MySQL.
-- Lower-level code: integer types of a fixed size (`Int8` to `Int64`
-  beside the `UInt` types) outside C calls, and byte buffers that change in
-  place. Limen stays a reference-counted language without raw pointers:
+- Lower-level code: byte buffers that change in place (the integer types
+  of a fixed size are done, above). Limen stays a reference-counted language without raw pointers:
   calling C, under the `Foreign` capability, stays the way to go lower.
 
 ## Known and not planned
