@@ -1,6 +1,9 @@
 # Custom conversions for json, yaml and sql: design note
 
-Status: Accepted (2026-12-03), with every open question settled as proposed.
+Status: Accepted (2026-12-03), with every open question settled as proposed;
+built. A type with type parameters is E0129 for now ("a type with type
+parameters cannot have `@encode` yet"), and in sql the representation is a
+column type (or an `Option` of a type whose representation is one).
 
 ## Intent
 

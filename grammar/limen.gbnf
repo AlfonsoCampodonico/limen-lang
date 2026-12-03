@@ -26,7 +26,7 @@ isep    ::= ws "," ws | sp "\n" ws
 stsep   ::= sp (";" | "\n") ws
 
 # ---------- items ----------
-top      ::= use | (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias) | test | bench | foreign
+top      ::= use | (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias) | (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? fn | test | bench | foreign
 use      ::= "use" sp1 ident
 # another name for a type: `type Pair[T] = (T, T)`
 alias    ::= "type" sp1 ident sp generics? sp "=" sp type
@@ -73,12 +73,14 @@ enum     ::= "enum" sp1 ident sp bgenerics? sp "{" ws (variant (isep variant)* (
 variant  ::= (dep sp1)? ident (sp "(" ws type (isep type)* (ws ",")? ws ")")?
 
 # ---------- attributes ----------
-# Only the two the compiler knows, each with one plain one-line string:
-# `@deprecated("msg")` before a declaration (on its line or the lines
-# above), a field or a variant; `@key("k")` before a field, with no `as`.
-# Each at most once.
+# Only the four the compiler knows: `@deprecated("msg")` before a
+# declaration (on its line or the lines above), a field or a variant;
+# `@key("k")` before a field, with no `as`, each with one plain one-line
+# string; `@encode` or `@decode`, without arguments, before a function that
+# is not a method. Each at most once.
 dep      ::= "@deprecated(" fkey ")"
 key      ::= "@key(" fkey ")"
+conv     ::= "@encode" | "@decode"
 asep     ::= sp1 | sp "\n" ws
 
 # ---------- types ----------
