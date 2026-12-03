@@ -23,5 +23,5 @@ fn main(root: Root) {
 
 fn count_repos(net: Net, org: Str) -> Result[Int, IoError] {
     let resp = net.get("https://api.github.com/orgs/{org}/repos?per_page=100")?
-    Ok(resp.body.split("\"full_name\":").len() - 1)
+    Ok(resp.body.split(`"full_name":`).len() - 1)
 }

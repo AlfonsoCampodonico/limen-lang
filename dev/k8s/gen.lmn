@@ -447,10 +447,10 @@ fn generate(api: Api, tag: Str) -> Result[Str, Str] {
         "// Build an object with its constructor, the required fields in order and",
         "// the others by name; a kind's apiVersion and kind are filled in:",
         "//",
-        "//   let c = k8s.config_map(metadata: Some(k8s.object_meta(name: Some(\"web\"))), data: Some(pages))",
+        `//   let c = k8s.config_map(metadata: Some(k8s.object_meta(name: Some("web"))), data: Some(pages))`,
         "//",
         "// json.encode leaves out fields that are None. A kind's path() is where",
-        "// its object is in the API: k.apply(c.path(), \"me\", json.to_value(c)).",
+        `// its object is in the API: k.apply(c.path(), "me", json.to_value(c)).`,
         "// json.from_value reads what the server returns back into the type.",
         "use json",
         "",
@@ -475,7 +475,7 @@ fn generate(api: Api, tag: Str) -> Result[Str, Str] {
         "    match v \{",
         "        json.Int(n) => Ok(Int(n)),",
         "        json.Str(s) => Ok(Str(s)),",
-        "        _ => Err(\"expected an integer or a string\"),",
+        `        _ => Err("expected an integer or a string"),`,
         "    \}",
         "\}",
         "",
@@ -557,11 +557,11 @@ test "the first sentence" {
 }
 
 test "an unknown extension is found" {
-    let v = json.parse("\{\"a\": \{\"x-kubernetes-list-type\": \"atomic\", \"b\": [\{\"x-new\": 1\}]\}\}") ?? json.Null
+    let v = json.parse(`{"a": {"x-kubernetes-list-type": "atomic", "b": [{"x-new": 1}]}}`) ?? json.Null
     assert_eq(unknown_extensions(v, "S"), ["S.a.b[0].x-new"])
 }
 
 test "a property named like an extension is not one" {
-    let v = json.parse("\{\"properties\": \{\"x-kubernetes-int-or-string\": \{\"type\": \"boolean\", \"x-new\": 1\}\}\}") ?? json.Null
+    let v = json.parse(`{"properties": {"x-kubernetes-int-or-string": {"type": "boolean", "x-new": 1}}}`) ?? json.Null
     assert_eq(unknown_extensions(v, "S"), ["S.properties.x-kubernetes-int-or-string.x-new"])
 }

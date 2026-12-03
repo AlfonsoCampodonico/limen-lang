@@ -17939,6 +17939,13 @@ fn main(root: Root) {
      ok "convert-fmt" (got = want) (sprintf "got:\n%s\nwant:\n%s" got want);
      check_fmt "convert-fmt" src ());
     ok "convert-explained" (List.mem_assoc "E0129" Diag.explanations) "no explanation");
+   (* raw strings *)
+   out "raw-string" "fn main(root: Root) {\n    root.stdout.print(`{\"a\": \"b\\n\"} // x`)\n    root.stdout.print(\"{`}`} {``.len()}\")\n    match \"a\\\"b\" {\n        `a\"b` => root.stdout.print(\"raw\"),\n        _ => root.stdout.print(\"no\"),\n    }\n}\n" "{\"a\": \"b\\n\"} // x\n} 0\nraw\n";
+   says "raw-string-open" "fn main() {\n    let x = `abc\n}\n" "E0002" "unterminated raw string; end it with a backtick";
+   says "raw-string-open-interp" "fn main() {\n    let x = \"{`abc}\"\n}\n" "E0002" "unterminated string literal";
+   (let src = "fn main() {\n    let x = `{\"a\"}`  // c\n    match x {\n        `\"` => {},\n        _ => {},\n    }\n}\n" in
+    let got = try Fmt.format ~file:"raw-fmt.lmn" src with Diag.Fatal d -> "error: " ^ d.message in
+    ok "raw-string-fmt" (got = src) got);
    (* protobuf: `@field(n)` and the conversions the compiler writes, checked
       byte for byte against encodings worked out from the protobuf spec *)
    (let pb name decls body want =

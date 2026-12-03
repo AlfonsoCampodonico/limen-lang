@@ -53,7 +53,7 @@ fn seeds() -> List[Str] {
 
 fn pieces() -> List[Str] {
     [
-        ":", "/", "//", "?", "#", "@", "[", "]", "%", "%2", "%2F", "+", "&", "=", ",", "\"", "\n", "\r\n", "\r", ";", " ", "\t", "-", ".", "..",
+        ":", "/", "//", "?", "#", "@", "[", "]", "%", "%2", "%2F", "+", "&", "=", ",", `"`, "\n", "\r\n", "\r", ";", " ", "\t", "-", ".", "..",
         "=", "==", "T", "Z", "+01:00", "-", "e", "E", "0", "9", "\u{301}", "\u{feff}", "\u{1f600}", "ß", "İ", "ǅ", "\u{fffd}", 0.to_char(),
         127.to_char(), 255.to_char(),
     ]
@@ -103,7 +103,7 @@ fn any_str(rand: Rand) -> Str {
 // ASCII written as escapes, so a problem prints on one line.
 fn show(s: Str) -> Str {
     let digits = "0123456789abcdef"
-    let mut out = "\""
+    let mut out = `"`
     for b in s.bytes() {
         if b == 34 || b == 92 {
             out = out + "\\" + b.to_char()
@@ -113,7 +113,7 @@ fn show(s: Str) -> Str {
             out = out + b.to_char()
         }
     }
-    out + "\""
+    out + `"`
 }
 
 struct Report {

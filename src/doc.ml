@@ -307,6 +307,11 @@ let highlight s =
         span "c" (String.sub s i (j - i));
         go j
       end
+      else if c = '`' then begin
+        let j = match String.index_from_opt s (i + 1) '`' with Some j -> j + 1 | None -> n in
+        span "s" (String.sub s i (j - i));
+        go j
+      end
       else if c = '"' then begin
         let rec close j = if j >= n then n else if s.[j] = '\\' then close (j + 2) else if s.[j] = '"' then j + 1 else close (j + 1) in
         let j = min n (close (i + 1)) in

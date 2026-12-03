@@ -16,6 +16,7 @@ grammar = {
         "code": {"patterns": [
             {"include": "#comment"},
             {"include": "#string-multiline"},
+            {"include": "#string-raw"},
             {"include": "#string"},
             {"include": "#test-block"},
             {"include": "#foreign-block"},
@@ -36,6 +37,7 @@ grammar = {
             "match": r"//.*$",
             "name": "comment.line.double-slash.limen",
         },
+        "string-raw": {"name": "string.quoted.other.raw.limen", "begin": "`", "end": "`"},
         "string": {
             "name": "string.quoted.double.limen",
             "begin": '"', "end": '"',
