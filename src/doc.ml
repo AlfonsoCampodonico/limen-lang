@@ -120,17 +120,12 @@ let fn_attrs text (d : fn_decl) =
   String.concat "" (List.map (fun sp -> slice text sp ^ "\n") (List.sort (fun (a : Span.t) (b : Span.t) -> compare a.lo b.lo) spans))
 
 (* A field as `limen fmt` writes it: `name: Type`, then its attributes,
-   `@key` first (a key written `as "k"` shows as `@key("k")`); an embedded
+   `@key` first; an embedded
    struct as its type alone. *)
 let field_sig text (s : struct_decl) ((f, _, (te : ty_expr)), own) =
   if List.mem f s.st_embeds then slice text te.tspan
   else
-    let key =
-      match own with
-      | Some (_, _, Some asp) -> " " ^ slice text asp
-      | Some (_, ksp, None) -> " @key(" ^ slice text ksp ^ ")"
-      | None -> ""
-    in
+    let key = match own with Some (_, _, asp) -> " " ^ slice text asp | None -> "" in
     let num = match List.assoc_opt f s.st_nums with Some (_, asp) -> " " ^ slice text asp | None -> "" in
     let dep = match List.assoc_opt f s.st_field_deprecated with Some (_, asp) -> " " ^ slice text asp | None -> "" in
     f ^ ": " ^ slice text te.tspan ^ key ^ num ^ dep

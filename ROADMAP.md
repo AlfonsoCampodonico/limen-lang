@@ -214,7 +214,7 @@ shows that it can reach nothing more.
   `json`'s are (done).
   - A kubeconfig's hyphenated keys (`current-context`,
     `certificate-authority-data`) decode into struct fields with field
-    keys, `current_context: Str as "current-context"` (done, 0.8.4), so
+    keys, `current_context: Str @key("current-context")` (done, 0.8.4), so
     kubeconfig support is no longer blocked on them.
 - TLS with a custom CA and client certificates (done): `Net.trusting(ca)`
   and `Net.presenting(cert, key)`.
@@ -312,7 +312,7 @@ A stability promise: code that builds on 1.0 builds on every 1.x, what
 counts as breaking, and how editions or deprecations work after it. The
 book and SPEC.md describe 1.0 exactly.
 
-- Attributes (done): `@key`, `@deprecated`, `@encode`, `@decode` and `@field(n)`; remove `as "key"`.
+- Attributes (done): `@key`, `@deprecated`, `@encode`, `@decode` and `@field(n)`; `as "key"` removed (done): it is E0130, with a fix, and `limen fmt --write` rewrites it.
 - Signed integer types (done): `Int8`, `Int16` and `Int32` beside the
   `UInt` types, wrapping as two's complement and never mixed with `Int`,
   with `Int64` another name for `Int`. json, yaml, sql and protobuf convert

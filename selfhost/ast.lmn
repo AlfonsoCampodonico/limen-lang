@@ -324,12 +324,10 @@ pub struct Field {
     name: Str,
     span: Span,
     ty: TyExpr,
-    // `name: T @key("key")` or `name: T as "key"`: the field's key outside
-    // Limen, for the json, yaml and sql conversions, and where its string is
-    // written
-    key: Option[(Str, Span)],
-    // the `@key` attribute's span; None for a key written with `as`
-    key_attr: Option[Span],
+    // `name: T @key("key")`: the field's key outside Limen, for the json,
+    // yaml and sql conversions, where its string is written, and the
+    // attribute's span
+    key: Option[(Str, Span, Span)],
     // `@field(n)`: the field's number in protobuf, and the attribute's span
     num: Option[(Int, Span)],
     // how protobuf writes the number, the kind of `@field(n, kind)`
@@ -337,10 +335,10 @@ pub struct Field {
     deprecated: Option[(Str, Span)],
 }
 
-// A field's key outside Limen: its `@key("key")` or `as "key"`, or its name.
+// A field's key outside Limen: its `@key("key")`, or its name.
 pub fn field_key(f: Field) -> Str {
     match f.key {
-        Some((k, _)) => k,
+        Some((k, _, _)) => k,
         None => f.name,
     }
 }

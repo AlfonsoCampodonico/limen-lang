@@ -141,7 +141,7 @@ let item = function
   | IType a -> "type " ^ a.ty_name ^ "[" ^ String.concat "," a.ty_gen ^ "]=" ^ ty a.ty_body
 
 (* `@deprecated("msg")`, after what it is on; a key is the same tree
-   whichever way it is written, so `limen fmt` may rewrite `as` *)
+   wherever its `@key` is written, so `limen fmt` may move it *)
 let deprecated_of = function
   | IFn d -> d.fn_deprecated | IStruct s -> s.st_deprecated | IEnum e -> e.en_deprecated | IIface i -> i.if_deprecated | IType a -> a.ty_deprecated
 

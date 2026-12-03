@@ -210,16 +210,13 @@ type struct_decl = {
       (* the fields written as a bare type, `struct Admin { User, level: Int }`:
          an embedded struct, stored as a field named after its type (`User`),
          whose fields and methods the checker promotes onto the outer struct *)
-  st_keys : (string * (string * span)) list;
+  st_keys : (string * (string * span * span)) list;
+      (* the fields written `name: T @key("key")`: each field's key outside
+         Limen, for the json, yaml and sql conversions, where the key's
+         string is written, and the attribute's span; a field not here is
+         its own key *)
   st_key_fields : int list; (* for each of [st_keys], where its field's name starts *)
   st_attr_of : (int * int) list; (* where each field attribute starts, and where its field's name does *)
-      (* the fields written `name: T as "key"`: each field's key outside
-         Limen, for the json, yaml and sql conversions, and where the key's
-         string is written; a field not here is its own key *)
-  st_key_attrs : (string * span) list;
-      (* the fields of [st_keys] written `name: T @key("key")`, with the
-         attribute's span; a field in [st_keys] and not here was written
-         with `as "key"` *)
   st_nums : (string * (int * span)) list;
       (* the fields written `name: T @field(n)`: each field's number in
          protobuf, and the attribute's span *)
@@ -271,21 +268,15 @@ type iface_decl = {
    so the checker and both backends never see one. *)
 type alias_decl = { ty_name : string; ty_span : span; ty_gen : string list; ty_body : ty_expr; ty_pub : bool; ty_deprecated : (string * span) option }
 
-(* A field's key outside Limen: its `@key("key")` or `as "key"`, or its name. *)
-let field_key (s : struct_decl) f = match List.assoc_opt f s.st_keys with Some (k, _) -> k | None -> f
+(* A field's key outside Limen: its `@key("key")`, or its name. *)
+let field_key (s : struct_decl) f = match List.assoc_opt f s.st_keys with Some (k, _, _) -> k | None -> f
 
 (* Each field of [s] with its own key, the key's span, and the span of
-   the `@key` that wrote it (None for `as`). Fields that share a name, an
-   error reported elsewhere, each have the key written with them. *)
+   the `@key` that wrote it. Fields that share a name, an error reported
+   elsewhere, each have the key written with them. *)
 let field_keys (s : struct_decl) =
-  let by_attr f (ksp : Span.t) =
-    Option.map snd (List.find_opt (fun (g, (asp : Span.t)) -> g = f && asp.lo <= ksp.lo && ksp.hi <= asp.hi) s.st_key_attrs)
-  in
   let keys = List.combine s.st_key_fields s.st_keys in
-  List.map
-    (fun ((f, (fsp : Span.t), _) as field) ->
-      (field, Option.map (fun (_, (k, ksp)) -> (k, ksp, by_attr f ksp)) (List.assoc_opt fsp.lo keys)))
-    s.st_fields
+  List.map (fun ((_, (fsp : Span.t), _) as field) -> (field, Option.map snd (List.assoc_opt fsp.lo keys))) s.st_fields
 
 type item = IFn of fn_decl | IStruct of struct_decl | IEnum of enum_decl | IIface of iface_decl | IType of alias_decl
 

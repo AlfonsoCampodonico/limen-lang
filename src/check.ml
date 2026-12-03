@@ -762,14 +762,6 @@ let check_field_numbers ctx ~variant ?(oneof = false) names (nums : (string * (i
       names
   end
 
-(* [k] as a string literal the lexer reads back as [k]. *)
-let quote_key k =
-  let b = Buffer.create (String.length k + 2) in
-  Buffer.add_char b '"';
-  String.iter (fun c -> (match c with '\\' | '"' | '{' -> Buffer.add_char b '\\' | _ -> ()); Buffer.add_char b c) k;
-  Buffer.add_char b '"';
-  Buffer.contents b
-
 (* The fix that takes the `mut` off argument [a], `mut x`. *)
 let remove_mut (a : expr) (x : expr) =
   { Diag.fmsg = "remove `mut`"; edits = [ { Diag.at = { a.espan with hi = x.espan.lo }; replacement = "" } ] }
@@ -3974,7 +3966,7 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
             s.st_fields
         in
         let keyed = field_keys s in
-        (* each field's key outside Limen, its `as "key"` or its name, is
+        (* each field's key outside Limen, its `@key("key")` or its name, is
            the field's alone *)
         (if s.st_keys <> [] then
            let owners = Hashtbl.create 8 in
@@ -3989,24 +3981,6 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
                | None -> Hashtbl.replace owners k f)
              keyed);
         check_field_numbers ctx ~variant:false (List.map (fun (f, fsp, _) -> (f, fsp)) s.st_fields) s.st_nums (fun _ _ -> None);
-        (* W0004: a key written `as "key"`, the old form of `@key("key")` *)
-        List.iter
-          (fun ((_, _, (te : ty_expr)), own) ->
-            match own with
-            | Some (k, (ksp : Span.t), None) ->
-              let gap = source_of { ksp with lo = te.tspan.hi; hi = ksp.lo } in
-              let spaces = let n = ref 0 in while !n < String.length gap && (gap.[!n] = ' ' || gap.[!n] = '\t') do incr n done; !n in
-              let lit = match source_of ksp with "" -> quote_key k | s -> s in
-              ctx.diags <-
-                Diag.make ~severity:Diag.Warning "W0004" { ksp with lo = te.tspan.hi + spaces }
-                  (sprintf "`as %s` is now written `@key(%s)`" lit lit)
-                  ~fix:
-                    { Diag.fmsg = sprintf "write it `@key(%s)`" lit;
-                      edits =
-                        [ { Diag.at = { ksp with lo = te.tspan.hi }; replacement = sprintf " @key(%s)" lit } ] }
-                :: ctx.diags
-            | _ -> ())
-          keyed;
         Hashtbl.replace ctx.sfields s.st_name fs;
         take_pending (own_bounds s.st_name)
       | IEnum e ->

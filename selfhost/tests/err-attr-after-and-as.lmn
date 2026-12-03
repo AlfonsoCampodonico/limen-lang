@@ -1,3 +1,0 @@
-struct S {
-    x: Int as "b" @key("a"),
-}

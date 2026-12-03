@@ -4,7 +4,7 @@ struct S {
     a: Int,
     a: Int @key("y")
     @key("z") a: Int
-    a: Int as "w"
+    a: Int @key("w")
 }
 
 fn main() {}
