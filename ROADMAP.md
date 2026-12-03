@@ -256,7 +256,10 @@ kubeconfig.
   `@encode` and `@decode` functions (section 19 of SPEC.md). Left: the other API groups (policy, autoscaling, and the
   rest as someone needs them), `yaml.encode` of these types, and
   publishing the package.
-- gRPC and protobuf, for the APIs that speak them.
+- gRPC, for the APIs that speak it. Protobuf is done: `@field(n)` on struct
+  fields and enum variants, and `protobuf.encode` and `protobuf.decode`
+  written by the compiler (section 19 of SPEC.md). Next: HTTP/2, with ALPN
+  on TLS connections, then a gRPC client on it.
 
 ## 0.9: installing and sharing
 
@@ -297,8 +300,7 @@ A stability promise: code that builds on 1.0 builds on every 1.x, what
 counts as breaking, and how editions or deprecations work after it. The
 book and SPEC.md describe 1.0 exactly.
 
-- Attributes (done): `@key`, `@deprecated`, `@encode` and `@decode`; remove `as "key"`; `@field(n)`
-  with gRPC.
+- Attributes (done): `@key`, `@deprecated`, `@encode`, `@decode` and `@field(n)`; remove `as "key"`.
 
 ## After 1.0
 
