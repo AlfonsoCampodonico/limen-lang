@@ -3972,27 +3972,27 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
               end)
             s.st_fields
         in
+        let keyed = field_keys s in
         (* each field's key outside Limen, its `as "key"` or its name, is
            the field's alone *)
         (if s.st_keys <> [] then
            let owners = Hashtbl.create 8 in
            List.iter
-             (fun (f, fsp, _) ->
-               let k = field_key s f in
+             (fun ((f, fsp, _), own) ->
+               let k, sp = match own with Some (k, ksp, _) -> (k, ksp) | None -> (f, fsp) in
                match Hashtbl.find_opt owners k with
                | Some g when g <> f ->
-                 let sp = match List.assoc_opt f s.st_keys with Some (_, ksp) -> ksp | None -> fsp in
                  err ctx "E0124" sp (sprintf "fields `%s` and `%s` both have the key `%s`" g f k)
                    ~notes:[ "json, yaml and sql read and write each field by its key, so the keys must differ" ]
                | Some _ -> ()
                | None -> Hashtbl.replace owners k f)
-             s.st_fields);
+             keyed);
         check_field_numbers ctx ~variant:false (List.map (fun (f, fsp, _) -> (f, fsp)) s.st_fields) s.st_nums (fun _ _ -> None);
         (* W0004: a key written `as "key"`, the old form of `@key("key")` *)
         List.iter
-          (fun (f, (fsp : Span.t), (te : ty_expr)) ->
-            match List.assoc_opt f s.st_keys with
-            | Some (k, (ksp : Span.t)) when not (List.mem_assoc f s.st_key_attrs) ->
+          (fun ((f, (fsp : Span.t), (te : ty_expr)), own) ->
+            match own with
+            | Some (k, (ksp : Span.t), false) ->
               let gap = source_of { ksp with lo = te.tspan.hi; hi = ksp.lo } in
               let spaces = let n = ref 0 in while !n < String.length gap && (gap.[!n] = ' ' || gap.[!n] = '\t') do incr n done; !n in
               let lit = match source_of ksp with "" -> quote_key k | s -> s in
@@ -4006,7 +4006,7 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
                           { Diag.at = { ksp with lo = te.tspan.hi }; replacement = "" } ] }
                 :: ctx.diags
             | _ -> ())
-          s.st_fields;
+          keyed;
         Hashtbl.replace ctx.sfields s.st_name fs;
         take_pending (own_bounds s.st_name)
       | IEnum e ->
