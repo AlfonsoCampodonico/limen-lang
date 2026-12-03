@@ -1153,7 +1153,7 @@ let expand ?json ?yaml ?(rows = []) ?proto ?grpc ?(convs = Hashtbl.create 1) (it
           Some w
         with Proto_no clause ->
           let note =
-            if String.ends_with ~suffix:"has no `@field` number" clause then "give every field a number: `@field(1) id: Int`"
+            if String.ends_with ~suffix:"has no `@field` number" clause then "give every field a number: `id: Int @field(1)`"
             else "protobuf holds Int, the fixed-size integers, Bool, Float, Str, Bytes, structs whose fields have `@field` numbers, enums without payloads, and Option, List and Map of those"
           in
           st.diags <- Diag.make "E0212" e.espan (sprintf "`%s` cannot convert `%s`: %s" what (show t) clause) ~notes:[ note ] :: st.diags;
