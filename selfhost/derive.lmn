@@ -178,7 +178,8 @@ fn field_ty(env: List[(Str, types.Ty)], t: ast.TyExpr) -> Result[types.Ty, Str] 
     match t.desc {
         TyUnit => Ok(TUnit),
         TyName(n, []) if env.any(|p| p.0 == n) => Ok(env.find(|p| p.0 == n).map(|p| p.1) ?? TErr),
-        TyName("Int", []) => Ok(TInt),
+        TyName("Int", []) | TyName("Int64", []) => Ok(TInt),
+        TyName(n, []) if types.fixed_of_name(n).is_some() => Ok(types.fixed_of_name(n) ?? TErr),
         TyName("Float", []) => Ok(TFloat),
         TyName("Bool", []) => Ok(TBool),
         TyName("Str", []) => Ok(TStr),
@@ -390,7 +391,7 @@ fn coders(g: Gen, t: types.Ty) -> Result[((Str, Str), Gen), Fail] {
         None => {},
     }
     match t {
-        TInt | TFloat | TStr | TBool => { return Ok((names_of(g, t), g)) },
+        TInt | TFloat | TStr | TBool | TFixed(..) => { return Ok((names_of(g, t), g)) },
         TNamed(n, []) if n == jf(g, g.vt) => { return Ok((names_of(g, t), g)) },
         TNamed(n, []) if g.other != "" && n == g.other => {
             if g.vt == "Node" {
@@ -452,6 +453,10 @@ fn coders(g: Gen, t: types.Ty) -> Result[((Str, Str), Gen), Fail] {
 fn names_of(g: Gen, t: types.Ty) -> (Str, Str) {
     match t {
         TInt => (jf(g, "of_int"), jf(g, "from_int")),
+        TFixed(sg, n) => {
+            let name = types.fixed_name(sg, n).to_lower()
+            (jf(g, "of_{name}"), jf(g, "from_{name}"))
+        },
         TFloat => (jf(g, "of_float"), jf(g, "from_float")),
         TStr => (jf(g, "of_str"), jf(g, "from_str")),
         TBool => (jf(g, "of_bool"), jf(g, "from_bool")),
@@ -802,6 +807,7 @@ fn names_for(n: Int) -> List[Str] {
 fn column(t: types.Ty) -> Option[Str] {
     match t {
         TInt => Some("int"),
+        TFixed(sg, n) => Some(types.fixed_name(sg, n).to_lower()),
         TFloat => Some("float"),
         TStr => Some("str"),
         TBool => Some("bool"),
@@ -977,16 +983,13 @@ fn conv_column(g: Gen, f: Str, ft: types.Ty, a: types.Ty) -> Result[Option[(Conv
 
 // ---------- protobuf ----------
 
-// The helper suffix and wire type of a scalar: protobuf's int64, uint32,
-// uint64, bool, double, string and bytes. A field's `UInt32` is a name
-// until the checker reads it, so both forms are taken.
+// The helper suffix and wire type of a scalar: protobuf's int64, int32,
+// uint32, uint64, bool, double, string and bytes. `Int8` and `Int16` go
+// as int32, and `UInt8` and `UInt16` as uint32, checked on decode.
 fn proto_scalar(t: types.Ty) -> Option[(Str, Int)] {
     match t {
         TInt => Some(("int", 0)),
-        TFixed(false, 32) => Some(("uint32", 0)),
-        TNamed("UInt32", []) => Some(("uint32", 0)),
-        TFixed(false, 64) => Some(("uint64", 0)),
-        TNamed("UInt64", []) => Some(("uint64", 0)),
+        TFixed(sg, n) => Some((types.fixed_name(sg, n).to_lower(), 0)),
         TBool => Some(("bool", 0)),
         TFloat => Some(("double", 1)),
         TStr => Some(("str", 2)),
@@ -1104,7 +1107,7 @@ fn proto_field(g: Gen, top: types.Ty, ft: types.Ty, mut seen: Map[Str, Bool]) ->
         TNamed("Option", [a]) => proto_elem(g, top, a, mut seen),
         TList(a) => proto_elem(g, top, a, mut seen),
         TMap(k, v) => match proto_scalar(k) {
-            Some((s, _)) if s == "int" || s == "uint32" || s == "uint64" || s == "str" => proto_elem(g, top, v, mut seen),
+            Some((s, _)) if s != "bool" && s != "double" && s != "bytes" => proto_elem(g, top, v, mut seen),
             _ => Err(proto_no(g, top, ft)),
         },
         _ => proto_elem(g, top, ft, mut seen),
@@ -1839,7 +1842,7 @@ fn convert_proto(g0: Gen, n: Str, e: ast.Expr, c: typecheck.Checked, wrappers0: 
             let why = if clause.ends_with("has no `@field` number") {
                 "give every field a number: `@field(1) id: Int`"
             } else {
-                "protobuf holds Int, UInt32, UInt64, Bool, Float, Str, Bytes, structs whose fields have `@field` numbers, enums without payloads, and Option, List and Map of those"
+                "protobuf holds Int, the fixed-size integers, Bool, Float, Str, Bytes, structs whose fields have `@field` numbers, enums without payloads, and Option, List and Map of those"
             }
             return Converted { g, wrappers, rewrite: None, diag: Some(diag.error("E0212", e.span, "`{what}` cannot convert {quoted(g, t)}: {clause}").note(why)) }
         },
@@ -1887,11 +1890,11 @@ fn no_form(g: Gen, e: ast.Expr, what: Str, t: types.Ty, inner: Str, holds: Str) 
         "`{what}` cannot convert {quoted(g, t)}: it holds {inner}, which has no {holds} form"
     }
     let note = if holds == "SQL" {
-        "a row is read into a struct whose fields are Int, Float, Str, Bool, Bytes, or an Option of one of those"
+        "a row is read into a struct whose fields are Int, a fixed-size integer, Float, Str, Bool, Bytes, or an Option of one of those"
     } else if holds == "YAML" {
-        "YAML holds Int, Float, Str, Bool, yaml.Node, Option, List, Map with Str keys, tuples, and structs and enums of those"
+        "YAML holds Int, the fixed-size integers, Float, Str, Bool, yaml.Node, Option, List, Map with Str keys, tuples, and structs and enums of those"
     } else {
-        "JSON holds Int, Float, Str, Bool, json.Value, Option, List, Map with Str keys, tuples, and structs and enums of those"
+        "JSON holds Int, the fixed-size integers, Float, Str, Bool, json.Value, Option, List, Map with Str keys, tuples, and structs and enums of those"
     }
     diag.error("E0212", e.span, msg).note(note)
 }

@@ -112,7 +112,8 @@ let rec field_ty env (t : ty_expr) =
   match t.tdesc with
   | TyUnit -> TUnit
   | TyName (n, []) when List.mem_assoc n env -> List.assoc n env
-  | TyName ("Int", []) -> TInt
+  | TyName (("Int" | "Int64"), []) -> TInt
+  | TyName (n, []) when fixed_of_name n <> None -> Option.get (fixed_of_name n)
   | TyName ("Float", []) -> TFloat
   | TyName ("Bool", []) -> TBool
   | TyName ("Str", []) -> TStr
@@ -221,6 +222,7 @@ let rec plain st t =
 let rec coders st t : string * string =
   match repr t with
   | TInt -> (jf st "of_int", jf st "from_int")
+  | TFixed _ as t -> (jf st ("of_" ^ String.lowercase_ascii (show t)), jf st ("from_" ^ String.lowercase_ascii (show t)))
   | TFloat -> (jf st "of_float", jf st "from_float")
   | TStr -> (jf st "of_str", jf st "from_str")
   | TBool -> (jf st "of_bool", jf st "from_bool")
@@ -505,7 +507,7 @@ and bodies st t : block * block * block option =
 (* ---------- SQL rows ---------- *)
 
 (* The helper suffix for a column type, if [t] is one. *)
-let column t = match repr t with TInt -> Some "int" | TFloat -> Some "float" | TStr -> Some "str" | TBool -> Some "bool" | TBytes -> Some "bytes" | _ -> None
+let column t = match repr t with TInt -> Some "int" | TFixed _ as t -> Some (String.lowercase_ascii (show t)) | TFloat -> Some "float" | TStr -> Some "str" | TBool -> Some "bool" | TBytes -> Some "bytes" | _ -> None
 
 (* The struct's name without its module, for errors. *)
 let short n = match String.rindex_opt n '.' with Some i -> String.sub n (i + 1) (String.length n - i - 1) | None -> n
@@ -604,14 +606,13 @@ let row_coders st t : string * string =
    `T`: ". *)
 exception Proto_no of string
 
-(* The helper suffix and wire type of a scalar: protobuf's int64, uint32,
-   uint64, bool, double, string and bytes. A field's `UInt32` is a name
-   until the checker reads it, so both forms are taken. *)
+(* The helper suffix and wire type of a scalar: protobuf's int64, int32,
+   uint32, uint64, bool, double, string and bytes. `Int8` and `Int16` go
+   as int32, and `UInt8` and `UInt16` as uint32, checked on decode. *)
 let proto_scalar t =
   match repr t with
   | TInt -> Some ("int", 0)
-  | TFixed (false, 32) | TNamed ("UInt32", []) -> Some ("uint32", 0)
-  | TFixed (false, 64) | TNamed ("UInt64", []) -> Some ("uint64", 0)
+  | TFixed _ as t -> Some (String.lowercase_ascii (show t), 0)
   | TBool -> Some ("bool", 0)
   | TFloat -> Some ("double", 1)
   | TStr -> Some ("str", 2)
@@ -680,7 +681,7 @@ let proto_check st top =
     match repr ft with
     | TNamed ("Option", [ a ]) | TList a -> elem a
     | TMap (k, v) -> (
-      match proto_scalar k with Some (("int" | "uint32" | "uint64" | "str"), _) -> elem v | _ -> no ft)
+      match proto_scalar k with Some (("bool" | "double" | "bytes"), _) | None -> no ft | Some _ -> elem v)
     | _ -> elem ft
   and elem a =
     match proto_conv st a with
@@ -1078,9 +1079,9 @@ let expand ?json ?yaml ?(rows = []) ?proto ?(convs = Hashtbl.create 1) (items : 
            else if holds = "SQL" then sprintf "`%s` cannot convert `%s`: %s" what (show t) inner
            else sprintf "`%s` cannot convert `%s`: it holds %s, which has no %s form" what (show t) inner holds)
           ~notes:
-            [ (if holds = "SQL" then "a row is read into a struct whose fields are Int, Float, Str, Bool, Bytes, or an Option of one of those"
-               else if holds = "YAML" then "YAML holds Int, Float, Str, Bool, yaml.Node, Option, List, Map with Str keys, tuples, and structs and enums of those"
-               else "JSON holds Int, Float, Str, Bool, json.Value, Option, List, Map with Str keys, tuples, and structs and enums of those") ]
+            [ (if holds = "SQL" then "a row is read into a struct whose fields are Int, a fixed-size integer, Float, Str, Bool, Bytes, or an Option of one of those"
+               else if holds = "YAML" then "YAML holds Int, the fixed-size integers, Float, Str, Bool, yaml.Node, Option, List, Map with Str keys, tuples, and structs and enums of those"
+               else "JSON holds Int, the fixed-size integers, Float, Str, Bool, json.Value, Option, List, Map with Str keys, tuples, and structs and enums of those") ]
         :: st.diags
     in
     (* a use of `encode` or `decode` of json (or yaml: [m], [holds]) *)
@@ -1153,7 +1154,7 @@ let expand ?json ?yaml ?(rows = []) ?proto ?(convs = Hashtbl.create 1) (items : 
           with Proto_no clause ->
             let note =
               if String.ends_with ~suffix:"has no `@field` number" clause then "give every field a number: `@field(1) id: Int`"
-              else "protobuf holds Int, UInt32, UInt64, Bool, Float, Str, Bytes, structs whose fields have `@field` numbers, enums without payloads, and Option, List and Map of those"
+              else "protobuf holds Int, the fixed-size integers, Bool, Float, Str, Bytes, structs whose fields have `@field` numbers, enums without payloads, and Option, List and Map of those"
             in
             st.diags <- Diag.make "E0212" e.espan (sprintf "`%s` cannot convert `%s`: %s" what (show t) clause) ~notes:[ note ] :: st.diags))
     in
