@@ -1,0 +1,83 @@
+// protobuf through `@encode` and `@decode`: a field takes its
+// representation's wire type, packed when that is a varint, and a
+// representation that is a message is a message itself
+use hex
+use protobuf
+
+struct Id {
+    n: Int,
+}
+
+@encode
+fn id_text(x: Id) -> Str {
+    "id-{x.n}"
+}
+
+@decode
+fn id_from(s: Str) -> Result[Id, Str] {
+    if !s.starts_with("id-") {
+        return Err("expected `id-N`")
+    }
+    match s.slice(3, s.len()).parse_int() {
+        Some(n) => Ok(Id { n }),
+        None => Err("expected `id-N`"),
+    }
+}
+
+struct Count {
+    c: Int,
+}
+
+@encode
+fn count_n(x: Count) -> Int {
+    x.c
+}
+
+@decode
+fn count_from(n: Int) -> Result[Count, Str] {
+    if n < 0 { Err("negative") } else { Ok(Count { c: n }) }
+}
+
+struct Msg {
+    @field(1) id: Id,
+    @field(2) cs: List[Count],
+    @field(3) o: Option[Id],
+}
+
+struct Inner {
+    @field(1) a: Int,
+}
+
+struct Outer {
+    a: Int,
+}
+
+@encode
+fn outer_inner(x: Outer) -> Inner {
+    Inner { a: x.a }
+}
+
+@decode
+fn outer_from(i: Inner) -> Result[Outer, Str] {
+    Ok(Outer { a: i.a })
+}
+
+struct H {
+    @field(1) o: Outer,
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let m = Msg { id: Id { n: 7 }, cs: [Count { c: 1 }, Count { c: 300 }], o: Some(Id { n: 0 }) }
+    out.print(hex.encode(protobuf.encode(m)))
+    let back: Result[Msg, Str] = protobuf.decode(protobuf.encode(m))
+    out.print("{back == Ok(m)}")
+    for h in ["0a0178", "0a0469642d3112020102", "0a0469642d31120affffffffffffffffff01", ""] {
+        let r: Result[Msg, Str] = protobuf.decode(hex.decode(h) ?? bytes([]))
+        out.print("{r}")
+    }
+    out.print(hex.encode(protobuf.encode(Outer { a: 150 })))
+    let o: Result[Outer, Str] = protobuf.decode(protobuf.encode(Outer { a: 150 }))
+    out.print("{o}")
+    out.print(hex.encode(protobuf.encode(H { o: Outer { a: 0 } })))
+}

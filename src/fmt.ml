@@ -802,6 +802,7 @@ let item c (it : item) =
            | Some asp, _ -> slice c asp ^ " "
            | None, Some (_, ksp) -> "@key(" ^ slice c ksp ^ ") "
            | None, None -> "")
+          ^ (match List.assoc_opt f s.st_nums with Some (_, asp) -> slice c asp ^ " " | None -> "")
           ^ match List.assoc_opt f s.st_field_deprecated with Some (_, asp) -> slice c asp ^ " " | None -> ""
         in
         add c (attrs ^ (if List.mem f s.st_embeds then ty t else f ^ ": " ^ ty t) ^ ",");
@@ -826,7 +827,10 @@ let item c (it : item) =
       (fun (v, (vsp : Span.t), ts) ->
         ignore (leading c 4 ~prev:!prev vsp.lo);
         new_line c 4;
-        let attr = match List.assoc_opt v e.en_var_deprecated with Some (_, asp) -> slice c asp ^ " " | None -> "" in
+        let attr =
+          (match List.assoc_opt v e.en_nums with Some (_, asp) -> slice c asp ^ " " | None -> "")
+          ^ match List.assoc_opt v e.en_var_deprecated with Some (_, asp) -> slice c asp ^ " " | None -> ""
+        in
         add c (attr ^ v ^ (if ts = [] then "" else "(" ^ String.concat ", " (List.map ty ts) ^ ")") ^ ",");
         let hi = match List.rev ts with t :: _ -> t.tspan.hi + 1 | [] -> vsp.hi in
         if not single then trailing c hi;

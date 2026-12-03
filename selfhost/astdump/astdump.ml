@@ -108,6 +108,7 @@ let item_parts = function
         ty t;
         (match List.assoc_opt f s.st_keys with Some (_, ksp) -> sp ksp | None -> ());
         (match List.assoc_opt f s.st_key_attrs with Some asp -> sp asp | None -> ());
+        (match List.assoc_opt f s.st_nums with Some (_, asp) -> sp asp | None -> ());
         match List.assoc_opt f s.st_field_deprecated with Some (_, dsp) -> sp dsp | None -> ())
       s.st_fields
   | IEnum e ->
@@ -117,6 +118,7 @@ let item_parts = function
       (fun (v, vsp, ts) ->
         sp vsp;
         List.iter ty ts;
+        (match List.assoc_opt v e.en_nums with Some (_, asp) -> sp asp | None -> ());
         match List.assoc_opt v e.en_var_deprecated with Some (_, dsp) -> sp dsp | None -> ())
       e.en_variants
   | IIface i ->

@@ -1,0 +1,557 @@
+// Protocol Buffers: values in protobuf's binary wire format (proto3), as
+// gRPC, etcd and many cloud APIs send them.
+//
+//   pub struct Ping {
+//       @field(1) id: Int,
+//       @field(2) note: Option[Str],
+//       @field(3) tags: List[Str],
+//   }
+//
+//   let b: Bytes = protobuf.encode(ping)
+//   let p: Ping = protobuf.decode(b)?
+//
+// A message is a struct whose fields each have a number, `@field(n)`. The
+// compiler writes the conversion for each type `encode` and `decode` are
+// used with, as it does for `json`, from the functions below. There is no
+// `.proto` compiler: the types are written by hand, field numbers and all.
+
+foreign "limen" {
+    fn limen_float_bits(x: Float) -> Int
+    fn limen_float_from_bits(n: Int) -> Float
+}
+
+// The bytes of `x`, a struct whose fields all have `@field` numbers:
+// `let b = protobuf.encode(ping)`. The compiler writes the conversion for
+// each type it is used with; this body never runs.
+pub fn encode[T](x: T) -> Bytes {
+    panic("protobuf.encode: the compiler writes this for each type")
+}
+
+// A message read back: `let p: Ping = protobuf.decode(b)?`. Unknown fields
+// are skipped, and the error says where: "`items[2].name`: expected
+// length-delimited bytes, found a varint".
+pub fn decode[T](b: Bytes) -> Result[T, Str] {
+    panic("protobuf.decode: the compiler writes this for each type")
+}
+
+// How deep messages may be inside each other when decoding, as protobuf's
+// own libraries allow; deeper input is an error rather than a deep stack.
+pub fn max_depth() -> Int {
+    100
+}
+
+// ---------- the wire format ----------
+//
+// A message is a list of fields, each a tag (its number << 3 | its wire
+// type, as a varint) and a value: wire type 0 a varint, 1 eight bytes, 2 a
+// varint length and that many bytes, 5 four bytes. 3 and 4 open and close
+// a group, which proto3 no longer writes but which is skipped when read.
+
+// `n` as a varint, 7 bits a byte from the low end, the top bit set on all
+// but the last: a negative `Int` is ten bytes, as protobuf's int64 is.
+fn varint(mut out: List[Int], n: Int) {
+    let mut v = n
+    while v < 0 || v > 127 {
+        out.push((v & 127) | 128)
+        v = v.shift_right_unsigned(7)
+    }
+    out.push(v)
+}
+
+fn append(mut out: List[Int], b: Bytes) {
+    for i in 0..<b.len() {
+        out.push(b[i])
+    }
+}
+
+// ---------- encoding ----------
+//
+// The compiler's encoders give each value's bytes without its tag, and
+// the functions below put them under their field numbers: a field that is
+// not an `Option`, a list or a map and holds its zero value (0, false, "",
+// empty bytes, 0.0, the variant numbered 0) is left out, as proto3 does,
+// and a message field is always written.
+
+fn of_int(x: Int) -> Bytes {
+    let mut out: List[Int] = []
+    varint(mut out, x)
+    bytes(out)
+}
+
+fn of_uint32(x: UInt32) -> Bytes {
+    of_int(x.to_int())
+}
+
+// a UInt64 past the largest Int is a negative Int of the same bits, and so
+// the same ten bytes
+fn of_uint64(x: UInt64) -> Bytes {
+    of_int(x.to_int())
+}
+
+fn of_bool(x: Bool) -> Bytes {
+    bytes([if x { 1 } else { 0 }])
+}
+
+// a double: its 64 bits, low byte first
+fn of_double(x: Float) -> Bytes {
+    let bits = limen_float_bits(x)
+    let mut out: List[Int] = []
+    for i in 0..<8 {
+        out.push(bits.shift_right_unsigned(8 * i) & 255)
+    }
+    bytes(out)
+}
+
+fn of_str(x: Str) -> Bytes {
+    x.to_bytes()
+}
+
+fn of_bytes(x: Bytes) -> Bytes {
+    x
+}
+
+// field `num` of wire type `wire`, holding `value`
+fn tagged(mut out: List[Int], num: Int, wire: Int, value: Bytes) {
+    varint(mut out, num << 3 | wire)
+    if wire == 2 {
+        varint(mut out, value.len())
+    }
+    append(mut out, value)
+}
+
+fn always(num: Int, wire: Int, value: Bytes) -> Bytes {
+    let mut out: List[Int] = []
+    tagged(mut out, num, wire, value)
+    bytes(out)
+}
+
+// left out when it is the zero value: a varint 0, eight zero bytes (0.0,
+// but not -0.0), or nothing
+fn put(num: Int, wire: Int, value: Bytes) -> Bytes {
+    let zero = if wire == 2 {
+        value.is_empty()
+    } else {
+        let mut all = true
+        for i in 0..<value.len() {
+            if value[i] != 0 {
+                all = false
+            }
+        }
+        all
+    }
+    if zero { bytes([]) } else { always(num, wire, value) }
+}
+
+fn put_option[T](num: Int, wire: Int, x: Option[T], f: fn(T) -> Bytes) -> Bytes {
+    match x {
+        Some(v) => always(num, wire, f(v)),
+        None => bytes([]),
+    }
+}
+
+// a repeated number: packed, all of them in one length-delimited field
+fn put_packed[T](num: Int, xs: List[T], f: fn(T) -> Bytes) -> Bytes {
+    if xs.is_empty() {
+        return bytes([])
+    }
+    let mut body: List[Int] = []
+    for x in xs {
+        append(mut body, f(x))
+    }
+    always(num, 2, bytes(body))
+}
+
+// a repeated string, bytes or message: one field per item
+fn put_repeated[T](num: Int, xs: List[T], f: fn(T) -> Bytes) -> Bytes {
+    let mut out: List[Int] = []
+    for x in xs {
+        tagged(mut out, num, 2, f(x))
+    }
+    bytes(out)
+}
+
+// a map: one field per entry, a message with the key as field 1 and the
+// value as field 2, both always written
+fn put_map[K: Key, V](num: Int, m: Map[K, V], kw: Int, kf: fn(K) -> Bytes, vw: Int, vf: fn(V) -> Bytes) -> Bytes {
+    let mut out: List[Int] = []
+    for (k, v) in m.entries() {
+        let mut entry: List[Int] = []
+        tagged(mut entry, 1, kw, kf(k))
+        tagged(mut entry, 2, vw, vf(v))
+        tagged(mut out, num, 2, bytes(entry))
+    }
+    bytes(out)
+}
+
+// a message: its fields, in order
+fn message(parts: List[Bytes]) -> Bytes {
+    let mut out: List[Int] = []
+    for p in parts {
+        append(mut out, p)
+    }
+    bytes(out)
+}
+
+// ---------- decoding ----------
+
+// One field's value as read: its wire type (-1 for a field that is not
+// there), the varint or fixed value, or the bytes `lo` up to `hi` of
+// `data`, and how deep in messages it is.
+struct Raw {
+    wire: Int,
+    n: Int,
+    data: Bytes,
+    lo: Int,
+    hi: Int,
+    depth: Int,
+}
+
+fn absent() -> Raw {
+    Raw { wire: -1, n: 0, data: bytes([]), lo: 0, hi: 0, depth: 0 }
+}
+
+// the fields of a message's bytes, by number, in the order they came
+struct Fields {
+    by: Map[Int, List[Raw]],
+}
+
+fn place(at: Str) -> Str {
+    if at.is_empty() { "" } else { "`{at}`: " }
+}
+
+fn inside(at: Str, name: Str) -> Str {
+    if at.is_empty() { name } else { "{at}.{name}" }
+}
+
+fn item_at(at: Str, i: Int) -> Str {
+    "{at}[{i}]"
+}
+
+fn kind(wire: Int) -> Str {
+    match wire {
+        0 => "a varint",
+        1 => "a fixed64",
+        2 => "length-delimited bytes",
+        5 => "a fixed32",
+        _ => "wire type {wire}",
+    }
+}
+
+fn wrong(at: Str, want: Int, r: Raw) -> Str {
+    "{place(at)}expected {kind(want)}, found {kind(r.wire)}"
+}
+
+// The varint at `pos` of `b`, before `end`, and where it ends.
+fn read_varint(b: Bytes, pos: Int, end: Int, at: Str) -> Result[(Int, Int), Str] {
+    let mut v = 0
+    let mut shift = 0
+    let mut i = pos
+    while true {
+        if i >= end {
+            return Err("{place(at)}truncated: a varint runs past the end")
+        }
+        let c = b[i]
+        i = i + 1
+        if shift == 63 && c > 1 {
+            return Err("{place(at)}a varint is longer than 64 bits")
+        }
+        v = v | ((c & 127) << shift)
+        if c < 128 {
+            return Ok((v, i))
+        }
+        shift = shift + 7
+    }
+    Ok((v, i))
+}
+
+// `n` bytes at `pos`, low byte first
+fn read_fixed(b: Bytes, pos: Int, n: Int) -> Int {
+    let mut v = 0
+    for i in 0..<n {
+        v = v | (b[pos + i] << (8 * i))
+    }
+    v
+}
+
+// The fields of the message `r`, by number; a message that is not there
+// has none, so each of its fields reads as its zero value.
+fn fields(r: Raw, at: Str) -> Result[Fields, Str] {
+    let mut by: Map[Int, List[Raw]] = map()
+    if r.wire == -1 {
+        return Ok(Fields { by })
+    }
+    if r.wire != 2 {
+        return Err(wrong(at, 2, r))
+    }
+    if r.depth >= max_depth() {
+        return Err("{place(at)}messages nested more than {max_depth()} deep")
+    }
+    let b = r.data
+    let end = r.hi
+    let mut pos = r.lo
+    while pos < end {
+        let (tag, p) = read_varint(b, pos, end, at)?
+        pos = p
+        let num = tag.shift_right_unsigned(3)
+        let wire = tag & 7
+        if num == 0 || num > 536870911 {
+            return Err("{place(at)}field number {num} is out of range")
+        }
+        let field = match wire {
+            0 => {
+                let (v, p) = read_varint(b, pos, end, at)?
+                pos = p
+                Raw { wire, n: v, data: b, lo: 0, hi: 0, depth: r.depth + 1 }
+            },
+            1 => {
+                if end - pos < 8 {
+                    return Err("{place(at)}truncated: field {num} runs past the end")
+                }
+                pos = pos + 8
+                Raw { wire, n: read_fixed(b, pos - 8, 8), data: b, lo: 0, hi: 0, depth: r.depth + 1 }
+            },
+            2 => {
+                let (len, p) = read_varint(b, pos, end, at)?
+                if len < 0 || len > end - p {
+                    return Err("{place(at)}truncated: field {num} runs past the end")
+                }
+                pos = p + len
+                Raw { wire, n: 0, data: b, lo: p, hi: p + len, depth: r.depth + 1 }
+            },
+            5 => {
+                if end - pos < 4 {
+                    return Err("{place(at)}truncated: field {num} runs past the end")
+                }
+                pos = pos + 4
+                Raw { wire, n: read_fixed(b, pos - 4, 4), data: b, lo: 0, hi: 0, depth: r.depth + 1 }
+            },
+            3 => {
+                pos = skip_group(b, pos, end, num, at)?
+                Raw { wire, n: 0, data: b, lo: 0, hi: 0, depth: r.depth + 1 }
+            },
+            _ => {
+                return Err("{place(at)}field {num} has wire type {wire}, which protobuf does not have")
+            },
+        }
+        if by.contains(num) {
+            by[num].push(field)
+        } else {
+            by[num] = [field]
+        }
+    }
+    Ok(Fields { by })
+}
+
+// Past a group that opened with field `num` at `pos`: every field up to the
+// end group of the same number, groups inside it included.
+fn skip_group(b: Bytes, pos: Int, end: Int, num: Int, at: Str) -> Result[Int, Str] {
+    let mut open: List[Int] = [num]
+    let mut p = pos
+    while !open.is_empty() {
+        let (tag, q) = read_varint(b, p, end, at)?
+        p = q
+        let n = tag.shift_right_unsigned(3)
+        match tag & 7 {
+            0 => {
+                let (_, q) = read_varint(b, p, end, at)?
+                p = q
+            },
+            1 => {
+                p = p + 8
+            },
+            2 => {
+                let (len, q) = read_varint(b, p, end, at)?
+                if len < 0 || len > end - q {
+                    return Err("{place(at)}truncated: field {n} runs past the end")
+                }
+                p = q + len
+            },
+            3 => {
+                open.push(n)
+            },
+            4 => {
+                if open[open.len() - 1] != n {
+                    return Err("{place(at)}group {open[open.len() - 1]} is closed as group {n}")
+                }
+                open = open.take(open.len() - 1)
+            },
+            5 => {
+                p = p + 4
+            },
+            w => {
+                return Err("{place(at)}field {n} has wire type {w}, which protobuf does not have")
+            },
+        }
+        if p > end {
+            return Err("{place(at)}truncated: field {n} runs past the end")
+        }
+    }
+    Ok(p)
+}
+
+// The compiler's decoders read one value `r` at `at`. A value that is not
+// there (`absent()`) reads as its type's zero value.
+
+fn from_int(r: Raw, at: Str) -> Result[Int, Str] {
+    match r.wire {
+        -1 => Ok(0),
+        0 => Ok(r.n),
+        _ => Err(wrong(at, 0, r)),
+    }
+}
+
+// a uint32's low 32 bits, as protobuf reads one
+fn from_uint32(r: Raw, at: Str) -> Result[UInt32, Str] {
+    Ok((from_int(r, at)?).to_uint32())
+}
+
+fn from_uint64(r: Raw, at: Str) -> Result[UInt64, Str] {
+    Ok((from_int(r, at)?).to_uint64())
+}
+
+fn from_bool(r: Raw, at: Str) -> Result[Bool, Str] {
+    Ok(from_int(r, at)? != 0)
+}
+
+fn from_double(r: Raw, at: Str) -> Result[Float, Str] {
+    match r.wire {
+        -1 => Ok(0.0),
+        1 => Ok(limen_float_from_bits(r.n)),
+        _ => Err(wrong(at, 1, r)),
+    }
+}
+
+fn from_bytes(r: Raw, at: Str) -> Result[Bytes, Str] {
+    match r.wire {
+        -1 => Ok(bytes([])),
+        2 => Ok(r.data.slice(r.lo, r.hi)),
+        _ => Err(wrong(at, 2, r)),
+    }
+}
+
+// a string is UTF-8, which is checked
+fn from_str(r: Raw, at: Str) -> Result[Str, Str] {
+    let b = from_bytes(r, at)?
+    match bad_utf8(b) {
+        Some(i) => Err("{place(at)}a string is not UTF-8 at byte {i}"),
+        None => Ok(b.to_str()),
+    }
+}
+
+// Where `b` stops being UTF-8, if it does: a byte that starts no
+// character, a character cut short, an overlong form, a surrogate or a
+// code point past U+10FFFF.
+fn bad_utf8(b: Bytes) -> Option[Int] {
+    let n = b.len()
+    let mut i = 0
+    while i < n {
+        let c = b[i]
+        let (len, first) = if c < 0x80 { (1, c) } else if c >= 0xc2 && c < 0xe0 { (2, c & 0x1f) } else if c >= 0xe0 && c < 0xf0 { (3, c & 0x0f) } else if c >= 0xf0 && c < 0xf5 { (4, c & 0x07) } else { (0, 0) }
+        if len == 0 || i + len > n {
+            return Some(i)
+        }
+        let mut cp = first
+        for k in 1..<len {
+            let d = b[i + k]
+            if d & 0xc0 != 0x80 {
+                return Some(i)
+            }
+            cp = cp << 6 | (d & 0x3f)
+        }
+        if (len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000) || (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff {
+            return Some(i)
+        }
+        i = i + len
+    }
+    None
+}
+
+// An enum's number that none of its variants has.
+fn no_variant(at: Str, n: Int, name: Str) -> Str {
+    "{place(at)}`{name}` has no variant numbered {n}"
+}
+
+// Field `num` of a message: the last one given, as proto3 reads a field
+// given more than once, or the zero value when there is none.
+fn one[T](fs: Fields, num: Int, at: Str, f: fn(Raw, Str) -> Result[T, Str]) -> Result[T, Str] {
+    match fs.by.get(num) {
+        Some(rs) => f(rs[rs.len() - 1], at),
+        None => f(absent(), at),
+    }
+}
+
+// An `Option` field: None when it is not there.
+fn maybe[T](fs: Fields, num: Int, at: Str, f: fn(Raw, Str) -> Result[T, Str]) -> Result[Option[T], Str] {
+    match fs.by.get(num) {
+        Some(rs) => Ok(Some(f(rs[rs.len() - 1], at)?)),
+        None => Ok(None),
+    }
+}
+
+// A repeated string, bytes or message field: one item per field.
+fn repeated[T](fs: Fields, num: Int, at: Str, f: fn(Raw, Str) -> Result[T, Str]) -> Result[List[T], Str] {
+    let mut out: List[T] = []
+    for r in fs.by.get(num) ?? [] {
+        out.push(f(r, item_at(at, out.len()))?)
+    }
+    Ok(out)
+}
+
+// A repeated number of wire type `wire`: packed (one length-delimited
+// field of them) or not, or both, as a reader must take either.
+fn packed[T](fs: Fields, num: Int, at: Str, wire: Int, f: fn(Raw, Str) -> Result[T, Str]) -> Result[List[T], Str] {
+    let mut out: List[T] = []
+    for r in fs.by.get(num) ?? [] {
+        if r.wire != 2 {
+            out.push(f(r, item_at(at, out.len()))?)
+            continue
+        }
+        let mut pos = r.lo
+        while pos < r.hi {
+            let here = item_at(at, out.len())
+            if wire == 0 {
+                let (v, p) = read_varint(r.data, pos, r.hi, here)?
+                pos = p
+                out.push(f({ r with wire: 0, n: v }, here)?)
+            } else {
+                let size = if wire == 1 { 8 } else { 4 }
+                if r.hi - pos < size {
+                    return Err("{place(here)}truncated: a packed item runs past the end")
+                }
+                out.push(f({ r with wire, n: read_fixed(r.data, pos, size) }, here)?)
+                pos = pos + size
+            }
+        }
+    }
+    Ok(out)
+}
+
+// A map field: each entry a message with the key as field 1 and the value
+// as field 2, either of which may be left out (its zero value). A key given
+// twice keeps the last value.
+fn map_of[K: Key, V](fs: Fields, num: Int, at: Str, kf: fn(Raw, Str) -> Result[K, Str], vf: fn(Raw, Str) -> Result[V, Str]) -> Result[Map[K, V], Str] {
+    let mut out: Map[K, V] = map()
+    let mut i = 0
+    for r in fs.by.get(num) ?? [] {
+        let here = item_at(at, i)
+        let entry = fields(r, here)?
+        let k = one(entry, 1, here, kf)?
+        out[k] = one(entry, 2, here, vf)?
+        i = i + 1
+    }
+    Ok(out)
+}
+
+// The message in `b`, read by `f`.
+fn from_message[T](b: Bytes, f: fn(Raw, Str) -> Result[T, Str]) -> Result[T, Str] {
+    f(Raw { wire: 2, n: 0, data: b, lo: 0, hi: b.len(), depth: 0 }, "")
+}
+
+// A type with `@decode`: its representation `r`, read at `at`, then `f`,
+// whose error is put where it happened.
+fn through[R, T](r: Result[R, Str], at: Str, f: fn(R) -> Result[T, Str]) -> Result[T, Str] {
+    match f(r?) {
+        Ok(x) => Ok(x),
+        Err(e) => Err("{place(at)}{e}"),
+    }
+}

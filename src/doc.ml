@@ -131,11 +131,13 @@ let field_sig text (s : struct_decl) f (te : ty_expr) =
       | None, Some (_, ksp) -> "@key(" ^ slice text ksp ^ ") "
       | None, None -> ""
     in
+    let num = match List.assoc_opt f s.st_nums with Some (_, asp) -> slice text asp ^ " " | None -> "" in
     let dep = match List.assoc_opt f s.st_field_deprecated with Some (_, asp) -> slice text asp ^ " " | None -> "" in
-    key ^ dep ^ f ^ ": " ^ slice text te.tspan
+    key ^ num ^ dep ^ f ^ ": " ^ slice text te.tspan
 
 let variant_sig text (e : enum_decl) v (tes : ty_expr list) =
-  (match List.assoc_opt v e.en_var_deprecated with Some (_, asp) -> slice text asp ^ " " | None -> "")
+  (match List.assoc_opt v e.en_nums with Some (_, asp) -> slice text asp ^ " " | None -> "")
+  ^ (match List.assoc_opt v e.en_var_deprecated with Some (_, asp) -> slice text asp ^ " " | None -> "")
   ^ if tes = [] then v else v ^ "(" ^ String.concat ", " (List.map (fun (te : ty_expr) -> slice text te.tspan) tes) ^ ")"
 
 let block_sig head lines = if lines = [] then head ^ " {}" else head ^ " {\n" ^ String.concat "" (List.map (fun l -> "    " ^ l ^ ",\n") lines) ^ "}"

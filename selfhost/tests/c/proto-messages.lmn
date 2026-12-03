@@ -1,0 +1,77 @@
+// protobuf: messages of every kind of field, enums numbered by index and by
+// `@field`, a generic message, a message that holds itself, and decoding
+// errors
+use hex
+use protobuf
+
+enum Phase {
+    Pending,
+    @field(3) Running,
+    Done,
+}
+
+struct Port {
+    @field(1) name: Str,
+    @field(2) number: UInt32,
+}
+
+struct Page[T] {
+    @field(1) items: List[T],
+    @field(2) next: Option[Str],
+}
+
+struct Pod {
+    @field(1) id: Int,
+    @field(2) note: Option[Str],
+    @field(3) tags: List[Str],
+    @field(4) counts: List[Int],
+    @field(5) port: Port,
+    @field(6) ports: List[Port],
+    @field(7) labels: Map[Str, Str],
+    @field(8) by_id: Map[Int, Port],
+    @field(9) load: Float,
+    @field(10) ready: Bool,
+    @field(11) uid: UInt64,
+    @field(12) data: Bytes,
+    @field(13) phase: Phase,
+    @field(14) phases: List[Phase],
+    @field(15) weights: List[Float],
+    @field(16) owner: Option[Port],
+}
+
+struct Tree {
+    @field(1) value: Int,
+    @field(2) kids: List[Tree],
+    @field(3) parent: Option[Tree],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut labels: Map[Str, Str] = map()
+    labels["app"] = "web"
+    let mut by_id: Map[Int, Port] = map()
+    by_id[7] = Port { name: "http", number: 80 }
+    let p = Pod { id: 150, note: Some(""), tags: ["testing"], counts: [1, -1, 300], port: Port { name: "", number: 0 }, ports: [Port { name: "a", number: 1 }], labels, by_id, load: 1.5, ready: true, uid: (-1).to_uint64(), data: bytes([1, 2]), phase: Phase.Running, phases: [Phase.Pending, Phase.Done], weights: [0.5], owner: None }
+    let b = protobuf.encode(p)
+    out.print(hex.encode(b))
+    let back: Result[Pod, Str] = protobuf.decode(b)
+    out.print("{back == Ok(p)}")
+    let page = Page { items: [Port { name: "x", number: 9 }], next: Some("n") }
+    let pb = protobuf.encode(page)
+    let page2: Result[Page[Port], Str] = protobuf.decode(pb)
+    out.print("{hex.encode(pb)} {page2 == Ok(page)}")
+    let t = Tree { value: 1, kids: [Tree { value: 2, kids: [], parent: None }], parent: Some(Tree { value: 0, kids: [], parent: None }) }
+    let tb = protobuf.encode(t)
+    let t2: Result[Tree, Str] = protobuf.decode(tb)
+    out.print("{hex.encode(tb)} {t2 == Ok(t)}")
+    // an empty message is every field's zero value
+    let empty: Result[Pod, Str] = protobuf.decode(bytes([]))
+    out.print("{empty.map(|x| x.port.name.len() + x.tags.len() + x.id)}")
+    // a string field read as a number, a cut-short field, an unknown enum
+    let bad: Result[Port, Str] = protobuf.decode(bytes([0x10, 0x01, 0x0a]))
+    out.print("{bad}")
+    let wrong: Result[Pod, Str] = protobuf.decode(bytes([0x2a, 0x02, 0x10, 0x05, 0x2a, 0x02, 0x08, 0x01]))
+    out.print("{wrong}")
+    let phase: Result[Pod, Str] = protobuf.decode(bytes([0x68, 0x01]))
+    out.print("{phase}")
+}

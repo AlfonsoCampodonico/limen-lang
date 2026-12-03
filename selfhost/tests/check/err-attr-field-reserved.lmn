@@ -1,0 +1,5 @@
+struct A {
+    @field(19500) a: Int,
+}
+
+fn main(root: Root) {}

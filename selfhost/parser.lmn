@@ -1419,6 +1419,8 @@ struct Attr {
 fn attr_usage(name: Str) -> Str {
     if name == "key" {
         "`@key` takes one string: `@key(\"name\")`"
+    } else if name == "field" {
+        "`@field` takes one integer: `@field(1)`"
     } else if is_convert(name) {
         "`@{name}` takes no arguments"
     } else {
@@ -1468,6 +1470,18 @@ fn attr_string(p: Parser, a: Attr) -> Result[(Str, ast.Span), ParseError] {
     }
 }
 
+// The one integer `@field` takes, and where it is written.
+fn attr_int(p: Parser, a: Attr) -> Result[(Int, ast.Span), ParseError] {
+    if a.args.len() != 1 {
+        return Err(error("E0128", a.span, attr_usage(a.name)))
+    }
+    let t = a.args[0]
+    match t.kind {
+        IntLit(n) => Ok((n, p.span_of(t))),
+        _ => Err(error("E0128", a.span, attr_usage(a.name))),
+    }
+}
+
 // One argument of attribute `name`: a literal.
 fn attr_arg(p: Parser, name: Str) -> Parsed[lexer.Token] {
     let t = p.tok()
@@ -1513,12 +1527,12 @@ fn parse_attrs(p: Parser) -> Parsed[List[Attr]] {
                 return Err(error("E0003", p.span_of(at), "an attribute is `@` and its name, as in `@deprecated(\"message\")`"))
             },
         }
-        let known = ["deprecated", "key", "encode", "decode"]
+        let known = ["deprecated", "key", "field", "encode", "decode"]
         if !known.contains(name) {
             let near = known.filter(|k| edit_distance(name, k) <= 2)
             let e = error("E0125", both, "unknown attribute `@{name}`")
             let e = if near.is_empty() { e } else { e.note("did you mean `{near[0]}`?") }
-            return Err(e.note("the attributes are `@deprecated(\"message\")`, `@key(\"name\")`, `@encode` and `@decode`"))
+            return Err(e.note("the attributes are `@deprecated(\"message\")`, `@key(\"name\")`, `@field(n)`, `@encode` and `@decode`"))
         }
         let q = q.skip()
         let (args, hi, q) = if q.is_sym("(") && !q.nl() {
@@ -1532,6 +1546,8 @@ fn parse_attrs(p: Parser) -> Parsed[List[Attr]] {
             if !args.is_empty() {
                 return Err(error("E0128", a.span, attr_usage(name)))
             }
+        } else if name == "field" {
+            let _ = attr_int(p, a)?
         } else {
             let _ = attr_string(p, a)?
         }
@@ -1596,6 +1612,19 @@ fn apply_attrs(p: Parser, place: Place, attrs: List[Attr]) -> Result[Applied, Pa
             out = { out with convert: convert_attr(place, out.convert, a)? }
             continue
         }
+        if a.name == "field" {
+            // its number is `num_of`'s
+            match place {
+                AtField | AtVariant => {},
+                AtEmbed(ty) => {
+                    return Err(error("E0126", a.span, "`@field` goes on a struct field or an enum variant").note("give it a field name to number it, as in `@field(1) {ty.to_lower()}: {ty}`"))
+                },
+                _ => {
+                    return Err(error("E0126", a.span, "`@field` goes on a struct field or an enum variant"))
+                },
+            }
+            continue
+        }
         let (s, sp) = attr_string(p, a)?
         if a.name == "key" {
             match place {
@@ -1627,6 +1656,18 @@ fn apply_attrs(p: Parser, place: Place, attrs: List[Attr]) -> Result[Applied, Pa
         }
     }
     Ok(out)
+}
+
+// The number `@field(n)` gives a struct field or an enum variant (SPEC 19,
+// protobuf), and the attribute's span. The checker sees that the number is
+// in range and the numbers differ.
+fn num_of(p: Parser, attrs: List[Attr]) -> Result[Option[(Int, ast.Span)], ParseError] {
+    let a = match attrs.find(|a| a.name == "field") {
+        Some(a) => a,
+        None => { return Ok(None) },
+    }
+    let (n, _) = attr_int(p, a)?
+    Ok(Some((n, a.span)))
 }
 
 // `item` with the meaning of the attributes written before it.
@@ -1839,7 +1880,8 @@ fn struct_field(p: Parser) -> Parsed[StructField] {
             },
             None => f,
         }
-        return Ok((StructField { field: { f with deprecated: a.deprecated }, embedded: false }, p))
+        let num = num_of(p, attrs)?
+        return Ok((StructField { field: { f with deprecated: a.deprecated, num }, embedded: false }, p))
     }
     let (ty, p) = parse_type(p)?
     let name = match ty.desc {
@@ -1852,7 +1894,7 @@ fn struct_field(p: Parser) -> Parsed[StructField] {
         return Err(error("E0003", p.span_of(p.tok()), "an embedded struct has no key: its fields are the outer struct's").note("give it a field name to key it, as in `{lower}: {name} as \"key\"`"))
     }
     let _ = apply_attrs(p, AtEmbed(name), attrs)?
-    Ok((StructField { field: ast.Field { name, span: ty.span, ty, key: None, key_attr: None, deprecated: None }, embedded: true }, p))
+    Ok((StructField { field: ast.Field { name, span: ty.span, ty, key: None, key_attr: None, num: None, deprecated: None }, embedded: true }, p))
 }
 
 // `as "key"` on the field's line: the field's key outside Limen. On the
@@ -1891,7 +1933,7 @@ fn starts_embedded(p: Parser) -> Bool {
 fn typed_field(p: Parser) -> Parsed[ast.Field] {
     let (f, p) = p.expect_ident()?
     let (ty, p) = parse_type(p.need(":")?)?
-    Ok((ast.Field { name: f.text, span: f.span, ty, key: None, key_attr: None, deprecated: None }, p))
+    Ok((ast.Field { name: f.text, span: f.span, ty, key: None, key_attr: None, num: None, deprecated: None }, p))
 }
 
 fn parse_enum(p: Parser) -> Parsed[ast.Item] {
@@ -1906,7 +1948,14 @@ fn parse_variant(p: Parser) -> Parsed[ast.Variant] {
     let (v, p) = p.expect_ident()?
     let (payload, p) = if p.is_sym("(") { comma_list(p.skip(), ")", parse_type)? } else { ([], p) }
     let a = apply_attrs(p, AtVariant, attrs)?
-    Ok((ast.Variant { name: v.text, span: v.span, payload, deprecated: a.deprecated }, p))
+    let num = num_of(p, attrs)?
+    match num {
+        Some((_, asp)) if !payload.is_empty() => {
+            return Err(error("E0126", asp, "`@field` goes on a variant without a payload").note("a protobuf enum is a number, so a variant with a payload has none"))
+        },
+        _ => {},
+    }
+    Ok((ast.Variant { name: v.text, span: v.span, payload, num, deprecated: a.deprecated }, p))
 }
 
 fn parse_interface(p: Parser) -> Parsed[ast.Item] {

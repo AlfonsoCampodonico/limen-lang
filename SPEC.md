@@ -191,11 +191,12 @@ pub struct ObjectMeta {
 |---|---|---|
 | `@key("k")` | a named struct field | the field's key in json, yaml and sql; not empty |
 | `@deprecated("msg")` | a function or method, struct, enum, interface, type alias, named struct field or enum variant | the item is on its way out; the message says what to use instead |
-| `@encode`, `@decode` | a function with a body that is not a method, at most one of the two | the function converts a type to (`@encode`) or from (`@decode`) its representation in json, yaml and sql (section 19, json); no arguments |
+| `@field(n)` | a named struct field, or an enum variant without a payload | the field's or variant's number in protobuf (section 19, protobuf): 1 to 536870911 and not 19000 to 19999 on a field, 0 to 2147483647 on a variant (E0128 otherwise), unique within its struct or enum (E0124; a variant without one has its index) |
+| `@encode`, `@decode` | a function with a body that is not a method, at most one of the two | the function converts a type to (`@encode`) or from (`@decode`) its representation in json, yaml, sql and protobuf (section 19, json); no arguments |
 
 A use of a deprecated item from another file than the one that declares it is warning W0003, "`load` is deprecated: use load_all", at the name as written: a call or a function used as a value, a type in a signature, a struct literal or pattern, a field read or set, a method call, a variant built or matched, an interface as a bound or `dyn`, an alias. Each written use is reported once. Uses inside the declaring file are not reported, so a module can keep using what it retires; `limen check --json` carries the warning like any other, and the program builds and runs the same.
 
-`limen fmt` puts an item's attributes on their own line above it, and a field's or variant's on its line before its name, `@key` first.
+`limen fmt` puts an item's attributes on their own line above it, and a field's or variant's on its line before its name, `@key` first, then `@field`.
 
 ### Type aliases
 
@@ -1685,7 +1686,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0121 | embedding something that is not a struct |
 | E0122 | a named argument that names no parameter, names one twice, comes before a positional argument, or is given to a callee without parameter names |
 | E0123 | a parameter's default that is not a constant, uses the function's type parameters, or is on a `mut` parameter |
-| E0124 | two fields of a struct with the same key (`@key("key")`, or the field's name) |
+| E0124 | two fields of a struct with the same key (`@key("key")`, or the field's name), or with the same `@field(n)`; two variants of an enum with the same number |
 | E0125 | an unknown attribute |
 | E0126 | an attribute where it may not go |
 | E0127 | an attribute given twice on one declaration, or a key given by both `@key` and `as` |
@@ -1702,7 +1703,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0209 | invalid assignment target |
 | E0210 | the alternatives of an or-pattern bind different names, or a name with different types |
 | E0211 | a tuple assignment whose right side is not a tuple of as many items |
-| E0212 | a type `json` or `sql` converts that is not known where it is used, or has no JSON or row form, or one converted the way its `@encode`/`@decode` functions do not go |
+| E0212 | a type `json`, `sql` or `protobuf` converts that is not known where it is used, or has no JSON, row or protobuf form (for protobuf, a struct field without `@field`), or one converted the way its `@encode`/`@decode` functions do not go |
 | E0213 | an argument whose `mut` marker does not match its parameter: `mut` where the parameter is not `mut` (or the callee has no `mut` parameters), or none where it is; for a closure or function value, the parameter as its type marks it |
 | E0214 | `mut` places of one call that overlap, or another argument of the call changing one of them |
 | E0215 | a method declared `mut self` used as a value instead of called |
@@ -1965,6 +1966,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `stream` | `fs` |
 | `websocket` | `net` and `rand` (a client's masking keys) |
 | `crypto` | `rand` (keys and nonces); trusted with the runtime's own helper, which calls OpenSSL as TLS does |
+| `protobuf` | nothing: pure; trusted with the runtime's own helper for a `Float`'s bits |
 
 A module missing from the list may take nothing. `limen caps FILE` shows what each std function takes. What stays trusted, and why:
 
@@ -2090,6 +2092,52 @@ A quoted or block scalar is always a `Str`. The tags `!` and `!!str` make any sc
 - Aliases inside aliases: at most `max_alias_depth()`, 100 ("aliases nested more than 100 deep").
 
 The parser, the composer, `to_json` and `from_json` keep their place in lists rather than recursing, so a document at the deepest nesting allowed fits a task's stack. An alias shares the node its anchor names rather than copying it. Every error starts with the line and column where it is found, both counted from 1: "line 4, column 3: ...".
+
+### protobuf
+
+Protocol Buffers' binary wire format (proto3), as gRPC, etcd and many cloud APIs send it. A message is a struct whose fields each have a number, `@field(n)` (section 4, Attributes); there is no `.proto` compiler, so the types are written by hand, numbers and all.
+
+```
+use protobuf
+
+pub struct Ping {
+    @field(1) id: Int,
+    @field(2) note: Option[Str],
+    @field(3) tags: List[Str],
+}
+
+let b: Bytes = protobuf.encode(ping)
+let p: Ping = protobuf.decode(b)?
+```
+
+| Function | Result |
+| --- | --- |
+| `encode(x) -> Bytes` | the message `x` in the wire format |
+| `decode(b) -> Result[T, Str]` | a message read back: `let p: Ping = protobuf.decode(b)?` |
+| `max_depth() -> Int` | 100: how deep messages may be inside each other when decoding |
+
+The compiler writes the conversions for each type they are used with, as for `json`, so the type must be known where they are used (E0212 otherwise). `T` is a struct with `@field` on every field (E0212 naming the first without one, "`protobuf.encode` cannot convert `A`: field `b` of `A` has no `@field` number"), made of these:
+
+| Limen | proto | wire |
+| --- | --- | --- |
+| `Int` | `int64` | varint; a negative one is ten bytes |
+| `UInt32`, `UInt64` | `uint32`, `uint64` | varint |
+| `Bool` | `bool` | varint |
+| `Float` | `double` | fixed64, little-endian |
+| `Str` | `string` | length-delimited, UTF-8 checked when decoding |
+| `Bytes` | `bytes` | length-delimited |
+| a struct with `@field` on every field | a message | length-delimited |
+| an enum whose variants have no payload | an enum | varint: the variant's `@field` number, or its index |
+| `List[T]` | `repeated T` | packed for numbers, bools and enums; one field per item otherwise |
+| `Map[K, V]`, `K` `Str`, `Int`, `UInt32` or `UInt64` | `map<K, V>` | one entry per key, a message with the key as field 1 and the value as field 2 |
+| `Option[T]` | `optional T` | there or not |
+
+`T` in `List`, `Map` and `Option` is a scalar, a message or an enum: a list of lists, an `Option` of a list, a map with other keys, a tuple, an enum with a payload or anything else is E0212 ("it holds `List[Int]`, which has no protobuf form"; "variant `Circle` of `Shape` has a payload"). A type that holds itself through an `Option` or a `List` works. A type with `@encode` and `@decode` converts through its representation as for `json` (section 19, json): the field is written as its representation, with its wire type (a type represented as `Str` is length-delimited, one represented as `Int` a varint, packed in a list), a representation that is a message makes the type a message too, and a representation protobuf has no form for is E0212 ("it holds `B`, represented as `List[Int]`, which has no protobuf form"). A field left out of a message decodes as its representation's zero value, which `@decode` then gets, so a `@decode` that refuses it makes the field required; write `Option[T]` for a field that may be absent.
+
+- **Encoding** writes the fields in order of their numbers, whatever order they are declared in. A field that is not an `Option`, a list or a map and holds its zero value (`0`, `false`, `""`, empty `Bytes`, `0.0`, the variant numbered 0) is left out, as proto3 does; `-0.0` is written. A message field is always written, an `Option` field whenever it is `Some`, even `Some(0)`, and a list or map field once per item or entry (none when empty). So the bytes match what protobuf's own libraries write for the same `.proto`, map entries aside, which come in the map's order.
+- **Decoding** reads fields in any order and skips those the struct does not have, of every wire type (varint, fixed64, length-delimited, fixed32, and the groups proto2 had). A field that is not there reads as its zero value, a message as one whose fields are all their zero values, and an `Option` as `None`; a field given more than once reads as the last, a message too (protobuf would merge them). A repeated number is read packed or not, or both. A map entry may leave out its key or value (their zero values); a key given twice keeps the last value.
+- **Errors** say where: "`ports[1].name`: expected length-delimited bytes, found a varint", "`phase`: `Phase` has no variant numbered 9", "`labels[0]`: truncated: field 2 runs past the end", "`name`: a string is not UTF-8 at byte 3", "field number 0 is out of range", "field 5 has wire type 7, which protobuf does not have". Messages nested more than `max_depth()` deep are an error rather than a deep stack. `encode` recurses once per level, so a value nested thousands deep needs a deep stack to write.
+- Not yet: the other integer encodings (`sint32`/`sint64`, `fixed32`/`fixed64`, `sfixed32`/`sfixed64`) and `float`, which need either an attribute argument or the signed integer types; `oneof`; unknown fields kept for writing back; proto2's groups and defaults. They come when a real `.proto` needs them.
 
 ### http
 

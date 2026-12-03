@@ -209,7 +209,8 @@ let struct_fields (s : Ast.struct_decl) : ((string * cty) list, (Span.t * string
      Fs root `root` (runtime/limen_sql.h); it calls [sql_syms] too.
    - limen_bytes_int(b, at), limen_bytes_float(b, at): the int64 or double
      at byte [at] of [b], in the machine's byte order; limen_float_bits(x):
-     the bits of a Float, as an Int.
+     the bits of a Float, as an Int, and limen_float_from_bits(n) the Float
+     of those bits.
    - limen_crypto(op, a, b, c, d): the crypto module's operations on
      OpenSSL (vcrypto in runtime/limen_tls.h), the result after a status
      byte. A program that calls it links OpenSSL, as a TLS program does. *)
@@ -219,6 +220,7 @@ let runtime_fns =
     ("limen_sql_run", ([ Handle; Str; Bytes; Int ], Bytes));
     ("limen_sql_open", ([ Str; Str; Int ], Bytes)); ("limen_bytes_int", ([ Bytes; Int ], Int));
     ("limen_bytes_float", ([ Bytes; Int ], Float)); ("limen_float_bits", ([ Float ], Int));
+    ("limen_float_from_bits", ([ Int ], Float));
     ("limen_crypto", ([ Int; Bytes; Bytes; Bytes; Bytes ], Bytes)) ]
 
 (* The SQLite functions limen_sql_run and limen_sql_open call, in the order of their table

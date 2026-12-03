@@ -330,6 +330,8 @@ pub struct Field {
     key: Option[(Str, Span)],
     // the `@key` attribute's span; None for a key written with `as`
     key_attr: Option[Span],
+    // `@field(n)`: the field's number in protobuf, and the attribute's span
+    num: Option[(Int, Span)],
     deprecated: Option[(Str, Span)],
 }
 
@@ -368,6 +370,9 @@ pub struct Variant {
     name: Str,
     span: Span,
     payload: List[TyExpr],
+    // `@field(n)`: the variant's number in protobuf, and the attribute's
+    // span; without it the number is the variant's index
+    num: Option[(Int, Span)],
     deprecated: Option[(Str, Span)],
 }
 

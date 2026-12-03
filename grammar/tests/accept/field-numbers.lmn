@@ -1,0 +1,20 @@
+// `@field(n)`: protobuf numbers on struct fields and on variants without a
+// payload, in any order with the other attributes
+struct Ping {
+    @field(1) id: Int,
+    @field(2) @deprecated("use id") old: Int,
+    @deprecated("x") @field(3) older: Int,
+    @key("n") @field(4) note: Str,
+    @field(5) @key("m") @deprecated("y") more: Str,
+    @deprecated("z") @key("k") @field(0x10) kind: Str,
+    @field(6) legacy: Int as "l",
+}
+
+enum Phase {
+    Pending,
+    @field(3) Running,
+    @deprecated("gone") @field(4) Done,
+    Failed(Str),
+}
+
+fn main() {}

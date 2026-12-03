@@ -67,7 +67,7 @@ struct   ::= "struct" sp1 ident sp bgenerics? sp "{" ws (field (isep field)* (ws
 # `as "key"` on the field's line. The grammar wants a space before `as`; the
 # parser also takes none after a bracket (`List[Int]as "k"`), which this
 # grammar refuses on purpose: it is narrower there, never wider.
-field    ::= key sp1 (dep sp1)? pfield | dep sp1 (key sp1 pfield | pfield (sp1 "as" sp fkey)?) | pfield (sp1 "as" sp fkey)? | embed
+field    ::= knd pfield | nd? pfield (sp1 "as" sp fkey)? | embed
 pfield   ::= ident sp ":" sp type
 # a field's key outside Limen, for json, yaml and sql: a one-line plain
 # string that is not empty
@@ -75,16 +75,21 @@ fkey     ::= "\"" (strchar | escape)+ "\""
 # an embedded struct: its type alone, starting with a capital (`User`, `auth.User`, `Box[Int]`)
 embed    ::= (ident ".")? upper (sp "[" ws typearg (isep typearg)* (ws ",")? ws "]")?
 enum     ::= "enum" sp1 ident sp bgenerics? sp "{" ws (variant (isep variant)* (ws ",")?)? ws "}"
-variant  ::= (dep sp1)? ident (sp "(" ws type (isep type)* (ws ",")? ws ")")?
+variant  ::= nd? ident | (dep sp1)? ident sp "(" ws type (isep type)* (ws ",")? ws ")"
 
 # ---------- attributes ----------
-# Only the four the compiler knows: `@deprecated("msg")` before a
+# Only the five the compiler knows: `@deprecated("msg")` before a
 # declaration (on its line or the lines above), a field or a variant;
 # `@key("k")` before a field, with no `as`, each with one plain one-line
-# string; `@encode` or `@decode`, without arguments, before a function that
-# is not a method. Each at most once.
+# string; `@field(n)` before a field or a variant without a payload, with
+# one integer; `@encode` or `@decode`, without arguments, before a function
+# that is not a method. Each at most once, in any order.
 dep      ::= "@deprecated(" fkey ")"
 key      ::= "@key(" fkey ")"
+fnum     ::= "@field(" int ")"
+# `@field` and `@deprecated`, then with `@key` among them
+nd       ::= fnum sp1 (dep sp1)? | dep sp1 (fnum sp1)?
+knd      ::= key sp1 nd? | fnum sp1 (key sp1 (dep sp1)? | dep sp1 key sp1) | dep sp1 (key sp1 (fnum sp1)? | fnum sp1 key sp1)
 conv     ::= "@encode" | "@decode"
 asep     ::= sp1 | sp "\n" ws
 

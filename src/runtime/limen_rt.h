@@ -1611,6 +1611,7 @@ W_RT WStr *w_sql_open(const void *const *api, WStr *root, WStr *name, int64_t fl
 W_RT int64_t w_bytes_int(WStr *b, int64_t at, const char *where);
 W_RT double w_bytes_float(WStr *b, int64_t at, const char *where);
 W_RT int64_t w_float_bits(double x);
+W_RT double w_float_from_bits(int64_t n);
 /* ---------- Atomic and Shared ----------
    The shared mutable state tasks may hold besides channels. Both are shared,
    never copied: a task that captures one works on the same one.

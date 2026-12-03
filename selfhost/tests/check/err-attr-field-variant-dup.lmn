@@ -1,0 +1,7 @@
+enum E {
+    A,
+    B,
+    @field(1) C,
+}
+
+fn main(root: Root) {}

@@ -4078,6 +4078,7 @@ W_RT double w_bytes_float(WStr *b, int64_t at, const char *where) {
   return v;
 }
 W_RT int64_t w_float_bits(double x) { int64_t v; memcpy(&v, &x, 8); return v; }
+W_RT double w_float_from_bits(int64_t n) { double v; memcpy(&v, &n, 8); return v; }
 W_RT WAtomic *w_atomic_new(int64_t v) {
   WAtomic *a = (WAtomic *)w_alloc_k(sizeof(WAtomic), WK_PLAIN);
   a->rc = 1;
