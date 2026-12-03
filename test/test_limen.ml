@@ -6900,6 +6900,107 @@ fn main(root: Root) -> Result[(), IoError] {
   let tls_http_want = "forever: Failed(\"listener is closed\")\nstream: Failed(\"listener is closed\")\n200 GET /x HTTP/1.1 body=\n200 POST /y HTTP/1.1 body=hello\n200 chunked one two three\n200 Some(\"text/plain; charset=utf-8\") GET /net?q=1 HTTP/1.1 body=\n3\nFailed(\"http: the URL must start with http:// or https://\")\n" in
   out "tls-http" ~grants:tls_grants tls_http_src tls_http_want;
   check_tsan "tls-http" ~grants:tls_grants tls_http_src tls_http_want;
+  (* ---------- ALPN: Net.offering, Listen.offering, Conn.protocol ---------- *)
+  let alpn_src = {v|// Answer each connection with what TLS agreed on, after its first line.
+fn answer(l: Listener, n: Int) -> Result[Str, IoError] {
+    let mut i = 0
+    while i < n {
+        let c = l.accept()?
+        let _ = c.read()
+        let _ = c.write("[{c.protocol()}].")
+        c.close()
+        i = i + 1
+    }
+    Ok("")
+}
+
+fn ask(net: Net, addr: Str) -> Str {
+    match net.connect_tls(addr) {
+        Ok(c) => {
+            let r = match c.write("hi") {
+                Ok(_) => "{c.protocol()} {c.read()}",
+                Err(e) => "{e}",
+            }
+            c.close()
+            r
+        },
+        Err(e) => "{e}",
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let cert = fs.read("server.pem")?
+    let key = fs.read("server-key.pem")?
+    let h2 = (root.listen.offering(["h2", "http/1.1"])?).on_tls("127.0.0.1:0", cert, key)?
+    let none = root.listen.on_tls("127.0.0.1:0", cert, key)?
+    let kube = (root.listen.offering(["h2"])?).on_tls("127.0.0.1:0", fs.read("kube/server.pem")?, fs.read("kube/server-key.pem")?)?
+    let web = (root.listen.offering(["h2"])?).on_tls("127.0.0.1:0", cert, key)?
+    let tcp = root.listen.on("127.0.0.1:0")?
+    let a = "127.0.0.1:{h2.port()}"
+    let b = "127.0.0.1:{none.port()}"
+    let k = "127.0.0.1:{kube.port()}"
+    let w = "https://127.0.0.1:{web.port()}/"
+    let t = "127.0.0.1:{tcp.port()}"
+    let rs = group g {
+        g.go(|| answer(h2, 5))
+        g.go(|| answer(none, 1))
+        g.go(|| answer(kube, 2))
+        g.go(|| {
+            // Net.get offers nothing, so an h2 server speaks HTTP/1.1 to it
+            let c = web.accept()?
+            let mut got = ""
+            while !got.contains("\r\n\r\n") {
+                got = got + c.read()?
+            }
+            c.write("HTTP/1.1 200 OK\r\nContent-Length: {c.protocol().len()}\r\nConnection: close\r\n\r\n{c.protocol()}")?
+            c.close()
+            Ok("")
+        })
+        g.go(|| {
+            let net = root.net
+            let mut out: List[Str] = []
+            for protos in [["h2"], ["http/1.1", "h2"], ["spdy/1"], []] {
+                out.push("{protos}: {ask(net.offering(protos)?, a)}")
+            }
+            out.push("default: {ask(net, a)}")
+            out.push("no alpn on the server: {ask(net.offering(["h2"])?, b)}")
+            let ca = fs.read("kube/ca.pem")?
+            out.push("offering then trusting: {ask((net.offering(["h2"])?).trusting(ca)?, k)}")
+            out.push("trusting then offering: {ask(((net.trusting(ca)?).offering(["h2"])?).only("127.0.0.1"), k)}")
+            let r = (net.offering(["h2"])?).get(w)?
+            out.push("get: {r.status} [{r.body}]")
+            out.push("{net.offering([""])}")
+            out.push("{root.listen.offering(["h2", (0..<256).map(|_| "x").join("")])}")
+            out.push("{net.offering((0..<300).map(|_| (0..<255).map(|_| "y").join("")))}")
+            let c = net.connect(t)?
+            out.push("plain: [{c.protocol()}]")
+            c.close()
+            out.push("closed: [{c.protocol()}]")
+            let (rn, revoker) = net.revocable()
+            let (rl, lrevoker) = root.listen.revocable()
+            revoker.revoke()
+            lrevoker.revoke()
+            out.push("{rn.offering(["h2"])} {rl.offering(["h2"])}")
+            Ok(out.join("\n"))
+        })
+    }
+    for r in rs {
+        match r {
+            Ok(s) if s != "" => root.stdout.print(s),
+            Err(e) => root.stdout.print("{e}"),
+            _ => {},
+        }
+    }
+    tcp.close()
+    Ok(())
+}
+|v} in
+  let alpn_want = "[\"h2\"]: h2 Ok(\"[h2].\")\n[\"http/1.1\", \"h2\"]: h2 Ok(\"[h2].\")\n[\"spdy/1\"]:  Ok(\"[].\")\n[]:  Ok(\"[].\")\ndefault:  Ok(\"[].\")\nno alpn on the server:  Ok(\"[].\")\noffering then trusting: h2 Ok(\"[h2].\")\ntrusting then offering: h2 Ok(\"[h2].\")\nget: 200 []\nErr(Failed(\"tls: a protocol name must be 1 to 255 bytes\"))\nErr(Failed(\"tls: a protocol name must be 1 to 255 bytes\"))\nErr(Failed(\"tls: the protocol names are longer than 65535 bytes in all\"))\nplain: []\nclosed: []\nErr(Denied(\"net: revoked\")) Err(Denied(\"listen: revoked\"))\n" in
+  out "tls-alpn" ~grants:tls_grants alpn_src alpn_want;
+  check_tsan "tls-alpn" ~grants:tls_grants alpn_src alpn_want;
+
+
   (* ---------- Net.trusting ----------
      test/tls/kube holds a CA that SSL_CERT_FILE does not name, a server
      certificate it signs, and a second CA with a server of its own. The

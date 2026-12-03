@@ -5,15 +5,16 @@
 type session
 type ctx
 
-(* A trusting or presenting Net's client context: the certificates it
-   verifies servers against (the system's, or those given to `trusting`),
-   and the certificate it presents, if any (runtime/limen_tls.h,
-   VTlsClient). *)
+(* A trusting, presenting or offering Net's client context: the
+   certificates it verifies servers against (the system's, or those given
+   to `trusting`), the certificate it presents, if any, and the protocols
+   it offers (runtime/limen_tls.h, VTlsClient). *)
 type trust
 
 (* A client session on a connected socket, verifying the certificate
-   against [host], with a Net's own context or else the default one. *)
-external client_with : trust option -> Unix.file_descr -> string -> session = "limen_tls_client"
+   against [host], with a Net's own context or else the default one,
+   offering the context's protocols when the bool is true. *)
+external client_with : trust option -> bool -> Unix.file_descr -> string -> session = "limen_tls_client"
 
 (* The context of a Net (None: the default) with its trust replaced by the
    CERTIFICATE blocks in PEM text, keeping any certificate it presents; or
@@ -26,8 +27,24 @@ let trust from pem = match trust_raw from pem with t -> Ok t | exception Failure
 external present_raw : trust option -> string -> string -> trust = "limen_tls_present"
 let present from cert key = match present_raw from cert key with t -> Ok t | exception Failure m -> Error m
 
-(* A server context from PEM text: certificate (and chain), then key. *)
-external server_ctx : string -> string -> ctx = "limen_tls_server_ctx"
+(* ALPN's wire form of protocol names: each after a byte with its length;
+   or the error, worded as natively (runtime/limen_rt.c, w_alpn_wire). *)
+let alpn_wire names =
+  if List.exists (fun n -> String.length n < 1 || String.length n > 255) names then Error "tls: a protocol name must be 1 to 255 bytes"
+  else if List.fold_left (fun a n -> a + 1 + String.length n) 0 names > 65535 then Error "tls: the protocol names are longer than 65535 bytes in all"
+  else Ok (String.concat "" (List.map (fun n -> String.make 1 (Char.chr (String.length n)) ^ n) names))
+
+(* The context of a Net offering the protocols in ALPN's wire form, keeping
+   its trust and certificate; or the error, worded as natively. *)
+external offer_raw : trust option -> string -> trust = "limen_tls_offer"
+let offer from wire = match offer_raw from wire with t -> Ok t | exception Failure m -> Error m
+
+(* The protocol a session's handshake agreed on, "" for none. *)
+external protocol : session -> string = "limen_tls_protocol"
+
+(* A server context from PEM text: certificate (and chain), then key, then
+   the protocols to agree on in ALPN's wire form ("" for none). *)
+external server_ctx : string -> string -> string -> ctx = "limen_tls_server_ctx"
 
 (* A server session on an accepted socket; its handshake runs in the first step. *)
 external server : ctx -> Unix.file_descr -> session = "limen_tls_server"

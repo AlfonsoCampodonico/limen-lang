@@ -11,7 +11,7 @@ type cap =
   | CStdout
   | CStderr
   | CClock
-  | CListen of string list
+  | CListen of string list * string (* the allowlist, and the protocols `offering` gave it in ALPN's wire form *)
   | CListener of sock * int
   | CConn of sock
   | CRand
@@ -27,9 +27,10 @@ type cap =
    too. *)
 and revoke = { mutable off : bool; parent : revoke option }
 
-(* A Net: its allowlist, and the client context `trusting` or `presenting`
-   gave it (None: the default trust, no certificate). `only` keeps the
-   context; `trusting` and `presenting` make a new one from it. *)
+(* A Net: its allowlist, and the client context `trusting`, `presenting`
+   or `offering` gave it (None: the default trust, no certificate, no
+   protocols). `only` keeps the context; the others make a new one from
+   it. *)
 and net = { hosts : string list; client : Tls.trust option }
 
 (* A socket that knows when it was closed, so a task waiting on it never
@@ -1345,7 +1346,7 @@ module Sock = struct
 
   (* Net.connect_tls: connect, then run the client handshake, which checks
      the server's certificate against the host. *)
-  let connect_tls (n : net) addr =
+  let connect_tls ?(offer = true) (n : net) addr =
     match parse_addr addr with
     | None -> Error (Caps.Failed "address must be HOST:PORT")
     | Some (h, _) -> (
@@ -1353,7 +1354,7 @@ module Sock = struct
       | Error e -> Error e
       | Ok sk -> (
         let h = if h.[0] = '[' then String.sub h 1 (String.length h - 2) else h in
-        match Tls.client_with sk.client sk.fd h with
+        match Tls.client_with sk.client offer sk.fd h with
         | exception Failure m -> close sk; Error (Caps.Failed m)
         | s ->
           sk.tls <- Tls.Session s;
@@ -1378,7 +1379,7 @@ module Sock = struct
       sk.reading <- true;
       sk.writing <- true;
       let finish r = sk.reading <- false; sk.writing <- false; (match r with Error _ -> close sk | Ok _ -> ()); r in
-      match Tls.client_with sk.client sk.fd host with
+      match Tls.client_with sk.client true sk.fd host with
       | exception Failure m -> finish (Error (Caps.Failed m))
       | s ->
         sk.tls <- Tls.Session s;
@@ -1393,11 +1394,11 @@ module Sock = struct
 
   (* Listen.on_tls: a listener whose connections speak TLS with this
      certificate and key (PEM text). *)
-  let listen_tls allowed addr cert key =
+  let listen_tls allowed alpn addr cert key =
     match listen allowed addr with
     | Error e -> Error e
     | Ok (sk, p) -> (
-      match Tls.server_ctx cert key with
+      match Tls.server_ctx cert key alpn with
       | c -> sk.tls <- Tls.Server c; Ok (sk, p)
       | exception Failure m -> close sk; Error (Caps.Failed m))
 
@@ -1410,7 +1411,7 @@ module Sock = struct
       if not (Caps.permits n.hosts ~host:u.host ~port:u.port) then
         Error (Caps.Denied (Printf.sprintf "net: %s:%d is not granted" u.host u.port))
       else
-        match (if u.https then connect_tls else connect) n (Printf.sprintf "%s:%d" u.host u.port) with
+        match (if u.https then connect_tls ~offer:false else connect) n (Printf.sprintf "%s:%d" u.host u.port) with
         | Error e -> Error e
         | Ok sk ->
           let result =
@@ -2692,7 +2693,7 @@ and field rt v name =
   | VCap CRoot, "stdout" -> VCap CStdout
   | VCap CRoot, "stderr" -> VCap CStderr
   | VCap CRoot, "clock" -> VCap CClock
-  | VCap CRoot, "listen" -> VCap (CListen rt.grants.listen)
+  | VCap CRoot, "listen" -> VCap (CListen (rt.grants.listen, ""))
   | VCap CRoot, "rand" -> VCap CRand
   | VCap CRoot, "stdin" -> VCap CStdin
   | VCap CRoot, "env" -> VCap (CEnv rt.grants.env)
@@ -3344,6 +3345,9 @@ and cap_call rt c name args sp =
   | CNet n, "trusting", [ VStr pem ] -> io_result (fun t -> VCap (CNet { n with client = Some t })) (Result.map_error (fun m -> Caps.Failed m) (Tls.trust n.client pem))
   | CNet n, "presenting", [ VStr cert; VStr key ] ->
     io_result (fun t -> VCap (CNet { n with client = Some t })) (Result.map_error (fun m -> Caps.Failed m) (Tls.present n.client cert key))
+  | CNet n, "offering", [ VList names ] ->
+    let wire = Tls.alpn_wire (Array.to_list (Array.map (function VStr s -> s | _ -> failwith "internal: protocol") names)) in
+    io_result (fun t -> VCap (CNet { n with client = Some t })) (Result.map_error (fun m -> Caps.Failed m) (Result.bind wire (Tls.offer n.client)))
   | CNet n, "get", [ VStr url ] ->
     io_result
       (fun (status, hs, body) ->
@@ -3360,14 +3364,18 @@ and cap_call rt c name args sp =
   | CFs fs, "is_read_only", [] -> VBool fs.ro
   | CNet n, "connect", [ VStr addr ] -> sock_result (Sock.connect n addr) (fun fd -> VCap (CConn fd))
   | CNet n, "connect_tls", [ VStr addr ] -> sock_result (Sock.connect_tls n addr) (fun fd -> VCap (CConn fd))
-  | CListen allowed, "on_tls", [ VStr addr; VStr cert; VStr key ] ->
-    sock_result (Sock.listen_tls allowed addr cert key) (fun (fd, port) -> VCap (CListener (fd, port)))
-  | CListen allowed, "on", [ VStr addr ] -> sock_result (Sock.listen allowed addr) (fun (fd, port) -> VCap (CListener (fd, port)))
+  | CListen (allowed, alpn), "on_tls", [ VStr addr; VStr cert; VStr key ] ->
+    sock_result (Sock.listen_tls allowed alpn addr cert key) (fun (fd, port) -> VCap (CListener (fd, port)))
+  | CListen (allowed, _), "offering", [ VList names ] ->
+    io_result (fun w -> VCap (CListen (allowed, w)))
+      (Result.map_error (fun m -> Caps.Failed m) (Tls.alpn_wire (Array.to_list (Array.map (function VStr s -> s | _ -> failwith "internal: protocol") names))))
+  | CListen (allowed, _), "on", [ VStr addr ] -> sock_result (Sock.listen allowed addr) (fun (fd, port) -> VCap (CListener (fd, port)))
   | CListener (fd, _), "accept", [] -> sock_result (Sock.accept fd) (fun c -> VCap (CConn c))
   | CListener (_, port), "port", [] -> vint port
   | (CListener (fd, _) | CConn fd), "close", [] -> Sock.close fd; VUnit
   | CConn fd, "read", [] -> sock_result (Sock.read fd) (fun s -> VStr s)
   | CConn fd, "write", [ VStr s ] -> sock_result (Sock.write fd s) (fun () -> VUnit)
+  | CConn fd, "protocol", [] -> VStr (match fd.tls with Tls.Session s when not fd.shut -> Tls.protocol s | _ -> "")
   | CConn fd, "start_tls", [ VStr host ] -> sock_result (Sock.start_tls fd host) (fun () -> VUnit)
   | CConn fd, "read_within", [ _; VInt ms ] ->
     let ms = max ms 0L in
