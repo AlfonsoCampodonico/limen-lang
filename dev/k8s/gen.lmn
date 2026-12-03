@@ -1,0 +1,567 @@
+// Writes packages/k8s/k8s.lmn: the Kubernetes core/v1, apps/v1, batch/v1,
+// networking.k8s.io/v1, rbac.authorization.k8s.io/v1 and
+// apiextensions.k8s.io/v1 types as Limen structs, from the API's OpenAPI v3
+// description at a Kubernetes tag.
+//
+//   limen run dev/k8s/gen.lmn --grant net=raw.githubusercontent.com --grant fs=packages/k8s -- v1.36.0
+//
+// It fetches those groups' files (`files()`) at that tag from
+// github.com/kubernetes/kubernetes, takes their schemas (a schema
+// in both files once, its group-version-kinds joined), and writes one
+// struct per schema that has properties, with a constructor, and for each
+// kind its `path()`. A property that is not required is an `Option`. The
+// output depends only on the files, so running it again at the same tag
+// gives the same k8s.lmn. It stops, saying where, on anything it has no
+// rule for: a property whose Limen name another already has, an
+// x-kubernetes extension it does not know, a schema of a shape it cannot
+// map.
+use json
+
+// The extensions these files use. All but the group-version-kind say how
+// the server merges a field, which changes nothing in its type.
+fn known_extensions() -> List[Str] {
+    [
+        "x-kubernetes-group-version-kind",
+        "x-kubernetes-list-type",
+        "x-kubernetes-list-map-keys",
+        "x-kubernetes-patch-strategy",
+        "x-kubernetes-patch-merge-key",
+        "x-kubernetes-map-type",
+        "x-kubernetes-unions",
+    ]
+}
+
+fn files() -> List[Str] {
+    [
+        "api__v1_openapi.json",
+        "apis__apps__v1_openapi.json",
+        "apis__batch__v1_openapi.json",
+        "apis__networking.k8s.io__v1_openapi.json",
+        "apis__rbac.authorization.k8s.io__v1_openapi.json",
+        "apis__apiextensions.k8s.io__v1_openapi.json",
+    ]
+}
+
+// Limen's keywords: a field or parameter of one of these names gets a `_`.
+fn keywords() -> List[Str] {
+    "fn let mut if else match for in while return struct enum true false group break continue pub use interface dyn select defer".split(" ")
+}
+
+// Names a constructor cannot take: the built-in functions, and the
+// package's own helpers.
+fn taken() -> List[Str] {
+    "panic channel atomic shared assert assert_eq map catch bytes keep embed embed_bytes embed_dir port port_name int_or_string_value int_or_string_from print Some None Ok Err".split(" ")
+}
+
+struct Gvk {
+    group_: Str @key("group"),
+    version: Str,
+    kind: Str,
+}
+
+struct Prop {
+    description: Option[Str],
+    type: Option[Str],
+    format: Option[Str],
+    ref: Option[Str] @key("$ref"),
+    all_of: Option[List[Prop]] @key("allOf"),
+    items: Option[Prop],
+    additional: Option[Prop] @key("additionalProperties"),
+}
+
+struct Schema {
+    description: Option[Str],
+    type: Option[Str],
+    format: Option[Str],
+    properties: Option[Map[Str, Prop]],
+    required: Option[List[Str]],
+    gvk: Option[List[Gvk]] @key("x-kubernetes-group-version-kind"),
+}
+
+fn is_upper(c: Str) -> Bool {
+    c != c.to_lower()
+}
+
+fn is_lower(c: Str) -> Bool {
+    c != c.to_upper()
+}
+
+fn is_digit(c: Str) -> Bool {
+    "0123456789".contains(c)
+}
+
+// camelCase to snake_case: a break before a capital that follows a small
+// letter or a digit, and before the last capital of a run that a small
+// letter follows (podIP is pod_ip, hostIPC host_ipc, IPFamilies
+// ip_families), unless that letter is the s of a plural (podIPs pod_ips).
+fn snake(s: Str) -> Str {
+    let cs = s.chars()
+    let mut out = ""
+    for (i, c) in cs.with_index() {
+        if is_upper(c) && i > 0 {
+            let prev = cs[i - 1]
+            // a plural acronym (clusterIPs) keeps its s: cluster_ips
+            let plural = i + 1 < cs.len() && cs[i + 1] == "s" && (i + 2 == cs.len() || is_upper(cs[i + 2]))
+            let next_small = i + 1 < cs.len() && is_lower(cs[i + 1]) && !plural
+            if is_lower(prev) || is_digit(prev) || (is_upper(prev) && next_small) {
+                out = out + "_"
+            }
+        }
+        out = out + c.to_lower()
+    }
+    out
+}
+
+fn is_name(s: Str) -> Bool {
+    let cs = s.chars()
+    if cs.is_empty() || is_digit(cs[0]) {
+        return false
+    }
+    cs.all(|c| c == "_" || is_digit(c) || is_lower(c) || is_upper(c))
+}
+
+// A property's name in Limen. A JSON schema's `$ref` and `$schema` lose
+// the `$`, and the dashes of `x-kubernetes-int-or-string` are underscores.
+fn field_name(key: Str) -> Str {
+    let bare = if key.starts_with("$") { key.slice(1, key.len()) } else { key }
+    let n = snake(bare.replace("-", "_"))
+    if keywords().contains(n) { n + "_" } else { n }
+}
+
+// The last part of a schema's full name: io.k8s.api.apps.v1.Deployment is
+// Deployment.
+fn short(full: Str) -> Str {
+    match full.last_index_of(".") {
+        Some(i) => full.slice(i + 1, full.len()),
+        None => full,
+    }
+}
+
+// The first sentence of a description, on one line.
+fn sentence(d: Str) -> Str {
+    let line = (d.split("\n").find(|l| l.trim() != "") ?? "").trim()
+    // a sentence ends at ". ", but not after "e.g" or "i.e"
+    let mut s = line
+    let mut from = 0
+    while from < line.len() {
+        match line.slice(from, line.len()).index_of(". ") {
+            Some(i) => {
+                let end = from + i
+                let before = line.slice(if end >= 3 { end - 3 } else { 0 }, end)
+                if before == "e.g" || before == "i.e" {
+                    from = end + 2
+                } else {
+                    s = line.slice(0, end + 1)
+                    from = line.len()
+                }
+            },
+            None => { from = line.len() },
+        }
+    }
+    if s.len() <= 200 {
+        return s
+    }
+    let cut = s.slice(0, 200)
+    match cut.last_index_of(" ") {
+        Some(i) => cut.slice(0, i) + " ...",
+        None => cut,
+    }
+}
+
+// Every key in `v` that starts with `x-` and is not known, with where it is.
+// The keys of a `properties` object are names, not extensions: a
+// CustomResourceDefinition's JSONSchemaProps has a property named
+// x-kubernetes-int-or-string.
+fn unknown_extensions(v: json.Value, at: Str) -> List[Str] {
+    extensions_in(v, at, false)
+}
+
+fn extensions_in(v: json.Value, at: Str, names: Bool) -> List[Str] {
+    let mut out: List[Str] = []
+    match v {
+        json.Obj(fields) => {
+            for f in fields {
+                if !names && f.key.starts_with("x-") && !known_extensions().contains(f.key) {
+                    out.push("{at}.{f.key}")
+                }
+                for x in extensions_in(f.value, "{at}.{f.key}", !names && f.key == "properties") {
+                    out.push(x)
+                }
+            }
+        },
+        json.Arr(items) => {
+            for (i, x) in items.with_index() {
+                for y in extensions_in(x, "{at}[{i}]", false) {
+                    out.push(y)
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn fields_of(v: json.Value) -> List[json.Field] {
+    match v {
+        json.Obj(fs) => fs,
+        _ => [],
+    }
+}
+
+fn join_gvks(a: Option[List[Gvk]], b: Option[List[Gvk]]) -> Option[List[Gvk]] {
+    match (a, b) {
+        (None, x) => x,
+        (x, None) => x,
+        (Some(xs), Some(ys)) => {
+            let mut out = xs
+            for y in ys {
+                if !out.contains(y) {
+                    out.push(y)
+                }
+            }
+            Some(out)
+        },
+    }
+}
+
+// The schemas of all the files, by full name, a schema in several files
+// once with its group-version-kinds joined; and each kind's object path,
+// by "group/version/kind".
+struct Api {
+    schemas: Map[Str, Schema],
+    paths: Map[Str, Str],
+}
+
+fn add_file(mut api: Api, text: Str, file: Str) -> Result[(), Str] {
+    let v = json.parse(text).map_error(|e| "{file}: {e}")?
+    let schemas = v.get("components")?.get("schemas") ?? { return Err("{file}: no components.schemas") }
+    for f in fields_of(schemas) {
+        let bad = unknown_extensions(f.value, f.key)
+        if !bad.is_empty() {
+            return Err("{file}: an extension the generator does not know: {bad.join(", ")}")
+        }
+        let s: Schema = json.from_value(f.value).map_error(|e| "{file}: {f.key}: {e}")?
+        let merged = match api.schemas.get(f.key) {
+            Some(old) => { old with gvk: join_gvks(old.gvk, s.gvk) },
+            None => s,
+        }
+        api.schemas[f.key] = merged
+    }
+    // the path of one object of a kind ends in {name}; its subresources
+    // (/status, /scale) and the watch paths are not it
+    for p in fields_of(v.get("paths") ?? json.Null) {
+        if !p.key.ends_with("/\{name\}") || p.key.contains("/watch/") {
+            continue
+        }
+        let g = p.value.get("get")?.get("x-kubernetes-group-version-kind") ?? { continue }
+        let gvk: Gvk = json.from_value(g).map_error(|e| "{file}: {p.key}: {e}")?
+        api.paths["{gvk.group_}/{gvk.version}/{gvk.kind}"] = p.key
+    }
+    Ok(())
+}
+
+// The schema a property refers to, by full name: its $ref, or the one
+// item of its allOf.
+fn ref_of(p: Prop) -> Option[Str] {
+    let r = match p.ref {
+        Some(r) => Some(r),
+        None => match p.all_of {
+            Some(xs) if xs.len() == 1 => xs[0].ref,
+            _ => None,
+        },
+    }
+    r?.replace("#/components/schemas/", "")
+}
+
+// The Limen type of a schema a property refers to.
+fn named(full: Str, api: Api, at: Str) -> Result[Str, Str] {
+    let s = api.schemas.get(full) ?? { return Err("{at}: refers to `{full}`, which no file has") }
+    if s.properties.is_some() {
+        return Ok(short(full))
+    }
+    // Quantity is a string or a number on input; the server writes the
+    // string, "500m", "1Gi"
+    if full == "io.k8s.apimachinery.pkg.api.resource.Quantity" {
+        return Ok("Str")
+    }
+    if s.format == Some("int-or-string") {
+        return Ok("IntOrString")
+    }
+    match s.type ?? "" {
+        "string" => Ok("Str"),
+        // FieldsV1, RawExtension, Patch: any JSON object
+        "object" => Ok("json.Value"),
+        // no type at all: any JSON value (a CustomResourceDefinition's JSON,
+        // and its JSONSchemaPropsOrBool, OrArray and OrStringArray, a schema
+        // or something else)
+        "" => Ok("json.Value"),
+        t => Err("{at}: no rule for `{full}` (type `{t}`)"),
+    }
+}
+
+fn type_of(p: Prop, api: Api, at: Str) -> Result[Str, Str] {
+    match ref_of(p) {
+        Some(full) => { return named(full, api, at) },
+        None => (),
+    }
+    match p.type ?? "" {
+        "string" => Ok("Str"),
+        "integer" => Ok("Int"),
+        "number" => Ok("Float"),
+        "boolean" => Ok("Bool"),
+        "array" => match p.items {
+            Some(i) => Ok("List[{type_of(i, api, at)?}]"),
+            None => Err("{at}: an array without items"),
+        },
+        "object" => match p.additional {
+            Some(a) => Ok("Map[Str, {type_of(a, api, at)?}]"),
+            None => Ok("json.Value"),
+        },
+        t => Err("{at}: no rule for type `{t}`"),
+    }
+}
+
+// One field of a struct, as the generator writes it.
+struct Field {
+    name: Str,
+    key: Str,
+    ty: Str,
+    required: Bool,
+    doc: Str,
+}
+
+fn struct_fields(name: Str, s: Schema, api: Api) -> Result[List[Field], Str] {
+    let required = s.required ?? []
+    let mut out: List[Field] = []
+    let mut seen: Map[Str, Str] = map()
+    for (key, p) in (s.properties ?? map()).entries() {
+        let n = field_name(key)
+        if !is_name(n) {
+            return Err("{name}.{key}: not a name Limen can write")
+        }
+        match seen.get(n) {
+            Some(other) => { return Err("{name}: `{other}` and `{key}` would both be the field `{n}`") },
+            None => (),
+        }
+        seen[n] = key
+        out.push(Field { name: n, key, ty: type_of(p, api, "{name}.{key}")?, required: required.contains(key), doc: sentence(p.description ?? "") })
+    }
+    Ok(out)
+}
+
+// What makes a schema a kind: one group-version-kind, and the apiVersion
+// and kind fields to fill in.
+struct Kind {
+    api_version: Str,
+    kind: Str,
+    // the object's path, with {namespace} and {name}; "" without one
+    path: Str,
+}
+
+fn kind_of(s: Schema, fields: List[Field], api: Api) -> Option[Kind] {
+    let gvks = s.gvk ?? []
+    if gvks.len() != 1 || !fields.any(|f| f.key == "apiVersion") || !fields.any(|f| f.key == "kind") {
+        return None
+    }
+    let g = gvks[0]
+    Some(Kind {
+        api_version: if g.group_ == "" { g.version } else { "{g.group_}/{g.version}" },
+        kind: g.kind,
+        path: api.paths.get("{g.group_}/{g.version}/{g.kind}") ?? "",
+    })
+}
+
+fn field_type(f: Field) -> Str {
+    if f.required { f.ty } else { "Option[{f.ty}]" }
+}
+
+fn write_struct(mut out: List[Str], name: Str, s: Schema, fields: List[Field], kind: Option[Kind]) -> Result[(), Str] {
+    let doc = sentence(s.description ?? "")
+    if doc != "" {
+        out.push("// {doc}")
+    }
+    out.push("pub struct {name} \{")
+    for f in fields {
+        if f.doc != "" {
+            out.push("    // {f.doc}")
+        }
+        let key = if f.name == f.key { "" } else { " @key(\"{f.key}\")" }
+        out.push("    {f.name}: {field_type(f)}{key},")
+    }
+    out.push("\}")
+    out.push("")
+    // the constructor: the required fields in order, then the others by
+    // name; a kind's apiVersion and kind are filled in
+    let ctor = snake(name)
+    if taken().contains(ctor) || keywords().contains(ctor) {
+        return Err("{name}: its constructor would be `{ctor}`, which is taken")
+    }
+    let filled = |f: Field| kind.is_some() && (f.key == "apiVersion" || f.key == "kind")
+    let mut params: List[Str] = []
+    for f in fields.filter(|f| f.required && !filled(f)) {
+        params.push("{f.name}: {f.ty}")
+    }
+    for f in fields.filter(|f| !f.required && !filled(f)) {
+        params.push("{f.name}: Option[{f.ty}] = None")
+    }
+    let inits = fields.map(|f| match kind {
+        Some(k) if f.key == "apiVersion" => "api_version: Some(\"{k.api_version}\")",
+        Some(k) if f.key == "kind" => "kind: Some(\"{k.kind}\")",
+        _ => f.name,
+    })
+    out.push("pub fn {ctor}({params.join(", ")}) -> {name} \{")
+    out.push("    {name} \{ {inits.join(", ")} \}")
+    out.push("\}")
+    out.push("")
+    // metadata that is always there takes `.`, an Option `?.`
+    let meta = fields.find(|f| f.key == "metadata" && f.ty == "ObjectMeta")
+    match (kind, meta) {
+        (Some(k), Some(m)) if k.path != "" => {
+            let dot = if m.required { "." } else { "?." }
+            let path = k.path.replace("\{namespace\}", "\{ns\}")
+            out.push("// The path of this object in the API.")
+            out.push("pub fn path(self: {name}) -> Str \{")
+            if k.path.contains("\{namespace\}") {
+                out.push("    let ns = self.metadata{dot}namespace ?? \"default\"")
+            }
+            out.push("    let name = self.metadata{dot}name ?? \"\"")
+            out.push("    \"{path}\"")
+            out.push("\}")
+            out.push("")
+        },
+        _ => (),
+    }
+    Ok(())
+}
+
+fn generate(api: Api, tag: Str) -> Result[Str, Str] {
+    let mut out: List[Str] = [
+        "// Kubernetes {tag}: the core/v1, apps/v1, batch/v1, networking.k8s.io/v1,",
+        "// rbac.authorization.k8s.io/v1 and apiextensions.k8s.io/v1 types, and the",
+        "// types they use. Generated by dev/k8s/gen.lmn from",
+        "//",
+        files().map(|f| "//   {f}").join("\n"),
+        "//",
+        "// (api/openapi-spec/v3 in github.com/kubernetes/kubernetes at {tag}). Do not edit.",
+        "//",
+        "// Build an object with its constructor, the required fields in order and",
+        "// the others by name; a kind's apiVersion and kind are filled in:",
+        "//",
+        `//   let c = k8s.config_map(metadata: Some(k8s.object_meta(name: Some("web"))), data: Some(pages))`,
+        "//",
+        "// json.encode leaves out fields that are None. A kind's path() is where",
+        `// its object is in the API: k.apply(c.path(), "me", json.to_value(c)).`,
+        "// json.from_value reads what the server returns back into the type.",
+        "use json",
+        "",
+        "// An int-or-string field (a Service's targetPort, a rollout's maxSurge):",
+        "// a port number, or a name or percentage. In JSON and YAML it is the",
+        "// number or the string.",
+        "pub enum IntOrString \{",
+        "    Int(Int),",
+        "    Str(Str),",
+        "\}",
+        "",
+        "@encode",
+        "pub fn int_or_string_value(x: IntOrString) -> json.Value \{",
+        "    match x \{",
+        "        Int(n) => json.Int(n),",
+        "        Str(s) => json.Str(s),",
+        "    \}",
+        "\}",
+        "",
+        "@decode",
+        "pub fn int_or_string_from(v: json.Value) -> Result[IntOrString, Str] \{",
+        "    match v \{",
+        "        json.Int(n) => Ok(Int(n)),",
+        "        json.Str(s) => Ok(Str(s)),",
+        `        _ => Err("expected an integer or a string"),`,
+        "    \}",
+        "\}",
+        "",
+        "pub fn port(n: Int) -> IntOrString \{",
+        "    Int(n)",
+        "\}",
+        "",
+        "pub fn port_name(s: Str) -> IntOrString \{",
+        "    Str(s)",
+        "\}",
+        "",
+    ]
+    let structs = api.schemas.entries().filter(|e| e.1.properties.is_some()).sort_by(|e| short(e.0))
+    let mut names: Map[Str, Str] = map()
+    for (full, s) in structs {
+        let name = short(full)
+        match names.get(name) {
+            Some(other) => { return Err("`{full}` and `{other}` are both `{name}`") },
+            None => (),
+        }
+        names[name] = full
+        let fields = struct_fields(name, s, api)?
+        write_struct(mut out, name, s, fields, kind_of(s, fields, api))?
+    }
+    Ok(out.join("\n"))
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let tag = root.args().get(0) ?? { return Err(Failed("usage: gen.lmn -- TAG (v1.36.0)")) }
+    let net = root.net.only("raw.githubusercontent.com:443")
+    let mut api = Api { schemas: map(), paths: map() }
+    for file in files() {
+        let url = "https://raw.githubusercontent.com/kubernetes/kubernetes/{tag}/api/openapi-spec/v3/{file}"
+        let resp = net.get(url)?
+        if resp.status != 200 {
+            return Err(Failed("{url}: {resp.status}"))
+        }
+        add_file(mut api, resp.body, file).map_error(|e| Failed(e))?
+    }
+    let text = generate(api, tag).map_error(|e| Failed(e))?
+    root.fs.write("k8s.lmn", text)?
+    root.stdout.print("wrote k8s.lmn: {api.schemas.len()} schemas, {text.lines().len()} lines")
+    Ok(())
+}
+
+test "snake" for (a, b) in [
+    ("podIP", "pod_ip"),
+    ("hostIPC", "host_ipc"),
+    ("IPFamilies", "ip_families"),
+    ("resourceVersion", "resource_version"),
+    ("x509", "x509"),
+    ("HTTPGetAction", "http_get_action"),
+    ("v1", "v1"),
+    ("clusterIPs", "cluster_ips"),
+    ("podIPs", "pod_ips"),
+    ("IPsFoo", "ips_foo"),
+] {
+    assert_eq(snake(a), b)
+}
+
+test "keywords get an underscore" {
+    assert_eq(field_name("group"), "group_")
+    assert_eq(field_name("continue"), "continue_")
+    assert_eq(field_name("type"), "type")
+    assert_eq(field_name("enum"), "enum_")
+}
+
+test "a JSON schema's own keys" {
+    assert_eq(field_name("$ref"), "ref")
+    assert_eq(field_name("$schema"), "schema")
+    assert_eq(field_name("x-kubernetes-int-or-string"), "x_kubernetes_int_or_string")
+}
+
+test "the first sentence" {
+    assert_eq(sentence("Deployment enables declarative updates. More info."), "Deployment enables declarative updates.")
+    assert_eq(sentence("\nOne line\nanother"), "One line")
+    assert_eq(sentence(""), "")
+    assert_eq(sentence("A list (e.g. 'all'). More."), "A list (e.g. 'all').")
+}
+
+test "an unknown extension is found" {
+    let v = json.parse(`{"a": {"x-kubernetes-list-type": "atomic", "b": [{"x-new": 1}]}}`) ?? json.Null
+    assert_eq(unknown_extensions(v, "S"), ["S.a.b[0].x-new"])
+}
+
+test "a property named like an extension is not one" {
+    let v = json.parse(`{"properties": {"x-kubernetes-int-or-string": {"type": "boolean", "x-new": 1}}}`) ?? json.Null
+    assert_eq(unknown_extensions(v, "S"), ["S.properties.x-kubernetes-int-or-string.x-new"])
+}
