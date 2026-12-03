@@ -15025,7 +15025,7 @@ fn main(root: Root) {
   let rdir = Filename.concat pdir "registry" in
   let rpath p = Filename.concat rdir p in
   List.iter (fun d -> try Unix.mkdir d 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ())
-    (rdir :: List.map rpath [ "index"; "color"; "peek"; "mover"; "cfun"; "app1"; "app2"; "app3"; "app4" ]);
+    (rdir :: List.map rpath [ "index"; "color"; "peek"; "mover"; "cfun"; "app0"; "app1"; "app2"; "app3"; "app4" ]);
   let rgit repo args = Sys.command (String.concat " " (List.map Filename.quote ([ "git"; "-C"; rpath repo; "-c"; "user.name=t"; "-c"; "user.email=t@t" ] @ args)) ^ " >/dev/null 2>&1") = 0 in
   let rput f s = Out_channel.with_open_bin (rpath f) (fun oc -> output_string oc s) in
   (* run limen in [dir]; returns (exit code, stdout, stderr) *)
@@ -15109,10 +15109,22 @@ fn main(root: Root) {
   ok "registry-entry-foreign" (c = 0 && has o "caps = [\"foreign\"]\n") (o ^ e);
   rput "index/cfun.toml" (entry "cfun" "cfun" "v0.1.0" (rev "cfun" "v0.1.0") "The process id, from C" [ "foreign" ]);
 
-  (* no index, an unreachable one, a malformed one *)
+  (* without LIMEN_INDEX the hosted index is used; git's insteadOf points its
+     URL at a local repository, so the test needs no network *)
+  let point_default_at u =
+    Unix.putenv "GIT_CONFIG_COUNT" "1";
+    Unix.putenv "GIT_CONFIG_KEY_0" (sprintf "url.%s.insteadOf" u);
+    Unix.putenv "GIT_CONFIG_VALUE_0" Registry.default_index
+  in
   Unix.putenv "LIMEN_INDEX" "";
+  point_default_at (url "nowhere");
   let c, _, e = rcli rdir [ "search"; "color" ] in
-  ok "registry-no-index" (c = 1 && has e "no package index is set" && has e "LIMEN_INDEX") e;
+  ok "registry-default-unreachable"
+    (c = 1 && has e ("fetching the package index from " ^ Registry.default_index)
+     && has e ("cannot reach the package index at " ^ Registry.default_index) && has e "LIMEN_INDEX")
+    e;
+  Unix.putenv "GIT_CONFIG_COUNT" "0";
+  (* an unreachable index, a malformed one *)
   Unix.putenv "LIMEN_INDEX" ("file://" ^ rpath "nowhere");
   let c, _, e = rcli rdir [ "search"; "color" ] in
   ok "registry-unreachable" (c = 1 && has e "cannot reach the package index") e;
@@ -15135,8 +15147,19 @@ fn main(root: Root) {
   ok "registry-index-git" (rgit "index" [ "init"; "-q" ] && rgit "index" [ "add"; "." ] && rgit "index" [ "commit"; "-qm"; "index" ]) "index repo";
   Unix.putenv "LIMEN_INDEX" (url "index");
   let c, o, e = rcli rdir [ "search"; "color" ] in
-  ok "registry-search-git" (c = 0 && has o "color v1.10.0") (o ^ e);
+  ok "registry-search-git" (c = 0 && has o "color v1.10.0" && has e ("fetching the package index from " ^ url "index")) (o ^ e);
+  (* the default index, when LIMEN_INDEX is unset or empty *)
+  point_default_at (url "index");
+  Unix.putenv "LIMEN_INDEX" "";
+  let c, o, e = rcli rdir [ "search"; "color" ] in
+  ok "registry-default-search" (c = 0 && has o "color v1.10.0" && has e ("fetching the package index from " ^ Registry.default_index)) (o ^ e);
+  let c, o, e = rcli (rpath "app0") [ "add"; "color" ] in
+  ok "registry-default-add" (c = 0 && has o "added color v1.10.0" && has (read_file (rpath "app0/limen.toml")) (url "color")) (o ^ e);
+  (* LIMEN_INDEX overrides it: a directory is read, nothing is fetched *)
   Unix.putenv "LIMEN_INDEX" (rpath "index");
+  let c, o, e = rcli rdir [ "search"; "color" ] in
+  ok "registry-override" (c = 0 && has o "color v1.10.0" && not (has e "fetching")) (o ^ e);
+  Unix.putenv "GIT_CONFIG_COUNT" "0";
 
   (* add: the latest version, with the caps the index lists; then it builds and runs *)
   let app_src = "use color\n\nfn main(root: Root) {\n    color.red(root.stdout, color.name())\n}\n" in

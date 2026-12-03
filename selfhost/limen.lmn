@@ -51,7 +51,7 @@ usage:
   limen lsp                (language server on stdin/stdout)
   limen mcp                (MCP server for coding agents, on stdin/stdout)
   limen spec               (print the language specification)
-  limen search [WORDS...]  (search the package index named by LIMEN_INDEX)
+  limen search [WORDS...]  (search the package index, or the one LIMEN_INDEX names)
   limen add NAME[@VERSION] (add a package from the index to limen.toml, with the caps it declares)
   limen index entry [DIR]  (print the index entry for the package's current tag)
 

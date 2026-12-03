@@ -15,8 +15,10 @@
    when the entry was written, so a tag moved since is caught. `caps` are
    written as in limen.toml, plus "foreign" for a package that calls C.
 
-   LIMEN_INDEX names the index: a git URL (cloned on each use), a directory
-   (every .toml file at its top), or one file. There is no default. *)
+   The index is the git repository [default_index], cloned on each use.
+   LIMEN_INDEX names another: a git URL, a directory (every .toml file at its
+   top), or one file. A git index is fetched over the network only by
+   `limen search` and `limen add`, which say so on stderr. *)
 
 open Printf
 
@@ -25,6 +27,8 @@ type entry = { name : string; git : string; tag : string; commit : string; descr
 exception Failed of string
 
 let fail fmt = ksprintf (fun m -> raise (Failed m)) fmt
+
+let default_index = "https://github.com/AlfonsoCampodonico/limen-index.git"
 
 let help = "set LIMEN_INDEX to a package index: a git URL, or a directory or file of [[package]] entries"
 
@@ -95,29 +99,33 @@ let toml_files dir =
   List.filter (fun f -> Filename.check_suffix f ".toml") (List.sort compare (Array.to_list (Sys.readdir dir)))
 
 let load () : entry list =
-  match Sys.getenv_opt "LIMEN_INDEX" with
-  | None -> fail "no package index is set; %s" help
-  | Some loc when String.trim loc = "" -> fail "no package index is set; %s" help
-  | Some loc ->
-    if Sys.file_exists loc then
-      if Sys.is_directory loc then begin
-        let fs = toml_files loc in
-        if fs = [] then fail "the package index %s has no .toml files" loc;
-        read_files (List.map (fun f -> (Filename.concat loc f, Filename.concat loc f)) fs)
-      end
-      else read_files [ (loc, loc) ]
-    else if Package.git_url_ok loc then begin
-      let tmp = Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-index-%d-%d" (Unix.getpid ()) (Random.bits ())) in
-      Fun.protect
-        ~finally:(fun () -> try Package.rm_rf tmp with _ -> ())
-        (fun () ->
-          (try ignore (Package.git [ "clone"; "--quiet"; "--depth"; "1"; "--"; loc; tmp ])
-           with Package.Fetch m -> fail "cannot reach the package index at %s: %s" loc m);
-          let fs = toml_files tmp in
-          if fs = [] then fail "the package index at %s has no .toml files at its top" loc;
-          read_files (List.map (fun f -> (Filename.concat tmp f, loc ^ " " ^ f)) fs))
+  let loc, default =
+    match Sys.getenv_opt "LIMEN_INDEX" with
+    | Some loc when String.trim loc <> "" -> (loc, false)
+    | _ -> (default_index, true)
+  in
+  if Sys.file_exists loc then
+    if Sys.is_directory loc then begin
+      let fs = toml_files loc in
+      if fs = [] then fail "the package index %s has no .toml files" loc;
+      read_files (List.map (fun f -> (Filename.concat loc f, Filename.concat loc f)) fs)
     end
-    else fail "LIMEN_INDEX is `%s`, which is neither a directory, a file nor a git URL; %s" loc help
+    else read_files [ (loc, loc) ]
+  else if Package.git_url_ok loc then begin
+    let tmp = Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-index-%d-%d" (Unix.getpid ()) (Random.bits ())) in
+    prerr_endline ("limen: fetching the package index from " ^ loc);
+    Fun.protect
+      ~finally:(fun () -> try Package.rm_rf tmp with _ -> ())
+      (fun () ->
+        (try ignore (Package.git [ "clone"; "--quiet"; "--depth"; "1"; "--"; loc; tmp ])
+         with Package.Fetch m ->
+           fail "cannot reach the package index at %s: %s%s" loc m
+             (if default then "; to use another index, " ^ help else ""));
+        let fs = toml_files tmp in
+        if fs = [] then fail "the package index at %s has no .toml files at its top" loc;
+        read_files (List.map (fun f -> (Filename.concat tmp f, loc ^ " " ^ f)) fs))
+  end
+  else fail "LIMEN_INDEX is `%s`, which is neither a directory, a file nor a git URL; %s" loc help
 
 (* ---------- versions ---------- *)
 
