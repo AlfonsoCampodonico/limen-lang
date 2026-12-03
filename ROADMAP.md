@@ -250,8 +250,10 @@ kubeconfig.
 
 - Typed Kubernetes objects. Done: the `k8s` package ([limen-k8s](https://github.com/AlfonsoCampodonico/limen-k8s), a git
   dependency, with a copy in `packages/k8s` for the tests here) holds every core/v1, apps/v1,
-  batch/v1, networking.k8s.io/v1, rbac.authorization.k8s.io/v1 and
-  apiextensions.k8s.io/v1 type of Kubernetes v1.36.0, generated from
+  batch/v1, networking.k8s.io/v1, rbac.authorization.k8s.io/v1,
+  apiextensions.k8s.io/v1, policy/v1, autoscaling/v2, certificates.k8s.io/v1,
+  coordination.k8s.io/v1, node.k8s.io/v1 and scheduling.k8s.io/v1 type of
+  Kubernetes v1.36.0, generated from
   the OpenAPI v3 description, with a constructor per type and `path()` per
   kind; `json.encode` leaves out `None` fields and `json.to_value` and
   `json.from_value` take them to and from `kube.Client`.
@@ -260,9 +262,11 @@ kubeconfig.
   `@encode` and `@decode` functions (section 19 of SPEC.md). `yaml.encode`
   of an object is the manifest a person would write: no `null` for the
   fields left out, the API's names, an int-or-string as the int or the
-  string (`test/k8s/use.lmn` encodes a Deployment and reads it back). Left:
-  the other API groups (policy, autoscaling, and the rest as someone needs
-  them).
+  string (`test/k8s/use.lmn` encodes a Deployment and reads it back). Left,
+  as someone needs them: discovery.k8s.io, admissionregistration.k8s.io and
+  storage.k8s.io, whose types share names with the others' (EndpointPort,
+  ServiceReference, TokenRequest), so the generator needs a naming rule for
+  them first.
 - gRPC, for the APIs that speak it. Protobuf is done: `@field(n)` on struct
   fields and enum variants, and `protobuf.encode` and `protobuf.decode`
   written by the compiler, with every proto3 scalar and `oneof` (section 19 of SPEC.md). HTTP/2 is done: ALPN on
