@@ -17698,6 +17698,17 @@ Err("`spec.resourceVersion`: expected a string, found a sequence")
    says "attr-bare-at" "@\nfn f() {}\nfn main() {}\n" "E0003" "";
    says "attr-space" "@ deprecated(\"x\")\nfn f() {}\nfn main() {}\n" "E0003" "";
    errs "attr-before-pub-and-on-method" "struct P { x: Int }\n@deprecated(\"use y\")\npub fn x2(self: P) -> Int {\n    self.x\n}\nfn main() {}\n" [];
+   (* after the type or the variant, on its line, they say the same *)
+   out "attr-after"
+     "use json\n\nstruct M {\n    resource_version: Str @key(\"resourceVersion\"),\n    tags: List[Str] @key(\"t\") @deprecated(\"x\")\n    @key(\"n\") name: Str\n    @key(\"b\") both: Int @deprecated(\"y\"), one: Int @key(\"o\") }\n\nenum E {\n    A @deprecated(\"x\"),\n    B(Int) @deprecated(\"y\")\n    @deprecated(\"z\") C\n}\n\nfn main(root: Root) {\n    root.stdout.print(json.encode(M { resource_version: \"7\", tags: [], name: \"a\", both: 1, one: 2 }))\n    root.stdout.print(\"{[A, B(1), C]}\")\n}\n"
+     "{\"resourceVersion\":\"7\",\"t\":[],\"n\":\"a\",\"b\":1,\"o\":2}\n[A, B(1), C]\n";
+   says "attr-after-twice" "struct S {\n    @key(\"a\") x: Int @key(\"b\"),\n}\nfn main() {}\n" "E0127" "`@key` is given twice";
+   says "attr-after-and-as" "struct S {\n    x: Int as \"b\" @key(\"a\"),\n}\nfn main() {}\n" "E0127" "";
+   says "attr-after-embedded" "struct U { x: Int }\nstruct A {\n    U @key(\"u\"),\n}\nfn main() {}\n" "E0126" "";
+   says "attr-after-payload" "enum E {\n    A(Int) @field(1),\n}\nfn main() {}\n" "E0126" "";
+   says "attr-after-unknown" "struct S {\n    x: Int @kye(\"a\"),\n}\nfn main() {}\n" "E0125" "did you mean `key`?";
+   (* the next line's attribute is the next field's, the last line's no field's *)
+   says "attr-after-next-line" "struct S {\n    a: Int\n    @key(\"b\")\n}\nfn main() {}\n" "E0003" "";
    (* W0004: `as "key"` is the old way to write `@key("key")` *)
    errs "as-key-warns" "struct S {\n    x: Int as \"k\",\n}\nfn main() {}\n" [ "W0004" ];
    says "as-key-says" "struct S {\n    x: Int as \"k\",\n}\nfn main() {}\n" "W0004" "`as \"k\"` is now written `@key(\"k\")`";
