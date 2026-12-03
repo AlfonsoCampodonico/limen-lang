@@ -35,6 +35,7 @@ yaml = { path = ".", caps = [] }
 kube = { path = ".", caps = ["net", "fs", "env", "exec", "clock"] }
 protobuf = { path = ".", caps = [] }
 hpack = { path = ".", caps = [] }
+http2 = { path = ".", caps = ["net", "clock"] }
 
 # Modules whose foreign blocks are part of the standard library's trusted
 # base: their C calls need no Foreign capability, so a program using them
