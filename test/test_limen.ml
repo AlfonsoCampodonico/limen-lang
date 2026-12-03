@@ -6900,6 +6900,800 @@ fn main(root: Root) -> Result[(), IoError] {
   let tls_http_want = "forever: Failed(\"listener is closed\")\nstream: Failed(\"listener is closed\")\n200 GET /x HTTP/1.1 body=\n200 POST /y HTTP/1.1 body=hello\n200 chunked one two three\n200 Some(\"text/plain; charset=utf-8\") GET /net?q=1 HTTP/1.1 body=\n3\nFailed(\"http: the URL must start with http:// or https://\")\n" in
   out "tls-http" ~grants:tls_grants tls_http_src tls_http_want;
   check_tsan "tls-http" ~grants:tls_grants tls_http_src tls_http_want;
+  (* ---------- ALPN: Net.offering, Listen.offering, Conn.protocol ---------- *)
+  let alpn_src = {v|use http
+
+// Answer each connection with what TLS agreed on, after its first line.
+fn answer(l: Listener, n: Int) -> Result[Str, IoError] {
+    let mut i = 0
+    while i < n {
+        let c = l.accept()?
+        let _ = c.read()
+        let _ = c.write("[{c.protocol()}].")
+        c.close()
+        i = i + 1
+    }
+    Ok("")
+}
+
+fn ask(net: Net, addr: Str) -> Str {
+    match net.connect_tls(addr) {
+        Ok(c) => {
+            let r = match c.write("hi") {
+                Ok(_) => "{c.protocol()} {c.read()}",
+                Err(e) => "{e}",
+            }
+            c.close()
+            r
+        },
+        Err(e) => "{e}",
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let cert = fs.read("server.pem")?
+    let key = fs.read("server-key.pem")?
+    let h2 = (root.listen.offering(["h2", "http/1.1"])?).on_tls("127.0.0.1:0", cert, key)?
+    let none = root.listen.on_tls("127.0.0.1:0", cert, key)?
+    let kube = (root.listen.offering(["h2"])?).on_tls("127.0.0.1:0", fs.read("kube/server.pem")?, fs.read("kube/server-key.pem")?)?
+    let web = (root.listen.offering(["h2"])?).on_tls("127.0.0.1:0", cert, key)?
+    let tcp = root.listen.on("127.0.0.1:0")?
+    let a = "127.0.0.1:{h2.port()}"
+    let b = "127.0.0.1:{none.port()}"
+    let k = "127.0.0.1:{kube.port()}"
+    let w = "https://127.0.0.1:{web.port()}/"
+    let t = "127.0.0.1:{tcp.port()}"
+    let rs = group g {
+        g.go(|| answer(h2, 5))
+        g.go(|| answer(none, 1))
+        g.go(|| answer(kube, 2))
+        g.go(|| {
+            // Net.get and the http module offer nothing, so an h2 server
+            // speaks HTTP/1.1 to them
+            for _ in 0..<2 {
+                let c = web.accept()?
+                let mut got = ""
+                while !got.contains("\r\n\r\n") {
+                    got = got + c.read()?
+                }
+                c.write("HTTP/1.1 200 OK\r\nContent-Length: {c.protocol().len()}\r\nConnection: close\r\n\r\n{c.protocol()}")?
+                c.close()
+            }
+            Ok("")
+        })
+        g.go(|| {
+            let net = root.net
+            let mut out: List[Str] = []
+            for protos in [["h2"], ["http/1.1", "h2"], ["spdy/1"], []] {
+                out.push("{protos}: {ask(net.offering(protos)?, a)}")
+            }
+            out.push("default: {ask(net, a)}")
+            out.push("no alpn on the server: {ask(net.offering(["h2"])?, b)}")
+            let ca = fs.read("kube/ca.pem")?
+            out.push("offering then trusting: {ask((net.offering(["h2"])?).trusting(ca)?, k)}")
+            out.push("trusting then offering: {ask(((net.trusting(ca)?).offering(["h2"])?).only("127.0.0.1"), k)}")
+            let r = (net.offering(["h2"])?).get(w)?
+            out.push("get: {r.status} [{r.body}]")
+            let r = http.get(net.offering(["h2"])?, w)?
+            out.push("http.get: {r.status} [{r.body}]")
+            out.push("{net.offering([""])}")
+            out.push("{root.listen.offering(["h2", (0..<256).map(|_| "x").join("")])}")
+            out.push("{net.offering((0..<300).map(|_| (0..<255).map(|_| "y").join("")))}")
+            let c = net.connect(t)?
+            out.push("plain: [{c.protocol()}]")
+            c.close()
+            out.push("closed: [{c.protocol()}]")
+            let (rn, revoker) = net.revocable()
+            let (rl, lrevoker) = root.listen.revocable()
+            revoker.revoke()
+            lrevoker.revoke()
+            out.push("{rn.offering(["h2"])} {rl.offering(["h2"])}")
+            Ok(out.join("\n"))
+        })
+    }
+    for r in rs {
+        match r {
+            Ok(s) if s != "" => root.stdout.print(s),
+            Err(e) => root.stdout.print("{e}"),
+            _ => {},
+        }
+    }
+    tcp.close()
+    Ok(())
+}
+|v} in
+  let alpn_want = "[\"h2\"]: h2 Ok(\"[h2].\")\n[\"http/1.1\", \"h2\"]: h2 Ok(\"[h2].\")\n[\"spdy/1\"]:  Ok(\"[].\")\n[]:  Ok(\"[].\")\ndefault:  Ok(\"[].\")\nno alpn on the server:  Ok(\"[].\")\noffering then trusting: h2 Ok(\"[h2].\")\ntrusting then offering: h2 Ok(\"[h2].\")\nget: 200 []\nhttp.get: 200 []\nErr(Failed(\"tls: a protocol name must be 1 to 255 bytes\"))\nErr(Failed(\"tls: a protocol name must be 1 to 255 bytes\"))\nErr(Failed(\"tls: the protocol names are longer than 65535 bytes in all\"))\nplain: []\nclosed: []\nErr(Denied(\"net: revoked\")) Err(Denied(\"listen: revoked\"))\n" in
+  out "tls-alpn" ~grants:tls_grants alpn_src alpn_want;
+  check_tsan "tls-alpn" ~grants:tls_grants alpn_src alpn_want;
+
+  (* ---------- hpack: RFC 7541 Appendix C, byte for byte ---------- *)
+  let hpack_rfc_src = {v|use hex
+use hpack
+
+// Encode `fields` with `enc` and compare with `want` (hex); decode `want`
+// with `dec` and compare with `fields`; the tables after both.
+fn check(name: Str, enc: hpack.Table, dec: hpack.Table, fields: List[(Str, Str)], want: Str, huffman: Bool, index: Bool, encodes: Bool = true) -> (hpack.Table, hpack.Table, Str) {
+    let (block, e) = hpack.encode(enc, fields, huffman: huffman, index: index)
+    let got = hex.encode(block)
+    let enc_note = if !encodes { "-" } else if got == want { "ok" } else { got }
+    match hpack.decode(dec, hex.decode(want) ?? bytes([])) {
+        Ok((fs, d)) => {
+            let dec_note = if fs == fields { "ok" } else { "{fs}" }
+            let same = !encodes || (e.size == d.size && e.entries == d.entries)
+            (e, d, "{name} encode {enc_note} decode {dec_note} table {d.size} {if same { "same" } else { "differs" }}")
+        },
+        Err(m) => (e, dec, "{name} encode {enc_note} decode {m}"),
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut line = ""
+    let mut enc = hpack.table()
+    let mut dec = hpack.table()
+    // C.1: integers, as the sizes of table size updates (5-bit prefix)
+    let (b1, _) = hpack.encode(hpack.resize(hpack.table(), 10), [])
+    let (b2, _) = hpack.encode(hpack.resize(hpack.table(4096), 1337), [])
+    out.print("C.1.1 {hex.encode(b1)} C.1.2 {hex.encode(b2)}")
+    match hpack.decode(hpack.table(4096), b2) {
+        Ok((fs, t)) => out.print("C.1.2 decodes to {fs.len()} fields, max {t.max}"),
+        Err(m) => out.print(m),
+    }
+    enc = hpack.table(4096)
+    dec = hpack.table(4096)
+    (enc, dec, line) = check("C.2.1", enc, dec, [("custom-key", "custom-header")], "400a637573746f6d2d6b65790d637573746f6d2d686561646572", false, true)
+    out.print(line)
+    enc = hpack.table(4096)
+    dec = hpack.table(4096)
+    (enc, dec, line) = check("C.2.2", enc, dec, [(":path", "/sample/path")], "040c2f73616d706c652f70617468", false, false)
+    out.print(line)
+    enc = hpack.table(4096)
+    dec = hpack.table(4096)
+    (enc, dec, line) = check("C.2.3", enc, dec, [("password", "secret")], "100870617373776f726406736563726574", false, true, encodes: false)
+    out.print(line)
+    enc = hpack.table(4096)
+    dec = hpack.table(4096)
+    (enc, dec, line) = check("C.2.4", enc, dec, [(":method", "GET")], "82", false, true)
+    out.print(line)
+    enc = hpack.table(4096)
+    dec = hpack.table(4096)
+    (enc, dec, line) = check("C.3.1", enc, dec, [(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "www.example.com")], "828684410f7777772e6578616d706c652e636f6d", false, true)
+    out.print(line)
+    (enc, dec, line) = check("C.3.2", enc, dec, [(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "www.example.com"), ("cache-control", "no-cache")], "828684be58086e6f2d6361636865", false, true)
+    out.print(line)
+    (enc, dec, line) = check("C.3.3", enc, dec, [(":method", "GET"), (":scheme", "https"), (":path", "/index.html"), (":authority", "www.example.com"), ("custom-key", "custom-value")], "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565", false, true)
+    out.print(line)
+    enc = hpack.table(4096)
+    dec = hpack.table(4096)
+    (enc, dec, line) = check("C.4.1", enc, dec, [(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "www.example.com")], "828684418cf1e3c2e5f23a6ba0ab90f4ff", true, true)
+    out.print(line)
+    (enc, dec, line) = check("C.4.2", enc, dec, [(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "www.example.com"), ("cache-control", "no-cache")], "828684be5886a8eb10649cbf", true, true)
+    out.print(line)
+    (enc, dec, line) = check("C.4.3", enc, dec, [(":method", "GET"), (":scheme", "https"), (":path", "/index.html"), (":authority", "www.example.com"), ("custom-key", "custom-value")], "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf", true, true)
+    out.print(line)
+    enc = hpack.table(256)
+    dec = hpack.table(256)
+    (enc, dec, line) = check("C.5.1", enc, dec, [(":status", "302"), ("cache-control", "private"), ("date", "Mon, 21 Oct 2013 20:13:21 GMT"), ("location", "https://www.example.com")], "4803333032580770726976617465611d4d6f6e2c203231204f637420323031332032303a31333a323120474d546e1768747470733a2f2f7777772e6578616d706c652e636f6d", false, true)
+    out.print(line)
+    (enc, dec, line) = check("C.5.2", enc, dec, [(":status", "307"), ("cache-control", "private"), ("date", "Mon, 21 Oct 2013 20:13:21 GMT"), ("location", "https://www.example.com")], "4803333037c1c0bf", false, true)
+    out.print(line)
+    (enc, dec, line) = check("C.5.3", enc, dec, [(":status", "200"), ("cache-control", "private"), ("date", "Mon, 21 Oct 2013 20:13:22 GMT"), ("location", "https://www.example.com"), ("content-encoding", "gzip"), ("set-cookie", "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1")], "88c1611d4d6f6e2c203231204f637420323031332032303a31333a323220474d54c05a04677a69707738666f6f3d4153444a4b48514b425a584f5157454f50495541585157454f49553b206d61782d6167653d333630303b2076657273696f6e3d31", false, true)
+    out.print(line)
+    enc = hpack.table(256)
+    dec = hpack.table(256)
+    (enc, dec, line) = check("C.6.1", enc, dec, [(":status", "302"), ("cache-control", "private"), ("date", "Mon, 21 Oct 2013 20:13:21 GMT"), ("location", "https://www.example.com")], "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3", true, true)
+    out.print(line)
+    (enc, dec, line) = check("C.6.2", enc, dec, [(":status", "307"), ("cache-control", "private"), ("date", "Mon, 21 Oct 2013 20:13:21 GMT"), ("location", "https://www.example.com")], "4883640effc1c0bf", true, true)
+    out.print(line)
+    (enc, dec, line) = check("C.6.3", enc, dec, [(":status", "200"), ("cache-control", "private"), ("date", "Mon, 21 Oct 2013 20:13:22 GMT"), ("location", "https://www.example.com"), ("content-encoding", "gzip"), ("set-cookie", "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1")], "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007", true, true)
+    out.print(line)
+}
+|v} in
+  let hpack_rfc_want = {v|C.1.1 2a C.1.2 3f9a0a
+C.1.2 decodes to 0 fields, max 1337
+C.2.1 encode ok decode ok table 55 same
+C.2.2 encode ok decode ok table 0 same
+C.2.3 encode - decode ok table 0 same
+C.2.4 encode ok decode ok table 0 same
+C.3.1 encode ok decode ok table 57 same
+C.3.2 encode ok decode ok table 110 same
+C.3.3 encode ok decode ok table 164 same
+C.4.1 encode ok decode ok table 57 same
+C.4.2 encode ok decode ok table 110 same
+C.4.3 encode ok decode ok table 164 same
+C.5.1 encode ok decode ok table 222 same
+C.5.2 encode ok decode ok table 222 same
+C.5.3 encode ok decode ok table 215 same
+C.6.1 encode ok decode ok table 222 same
+C.6.2 encode ok decode ok table 222 same
+C.6.3 encode ok decode ok table 215 same
+|v} in
+  out "hpack-rfc7541" hpack_rfc_src hpack_rfc_want;
+  let hpack_err_src = {v|use hex
+use hpack
+
+fn try(name: Str, t: hpack.Table, h: Str, max_list: Int = 262144) -> Str {
+    match hpack.decode(t, hex.decode(h) ?? bytes([]), max_list: max_list) {
+        Ok((fs, d)) => "{name}: {fs} size {d.size} max {d.max}",
+        Err(m) => "{name}: {m}",
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let t = hpack.table()
+    out.print(try("index 0", t, "80"))
+    out.print(try("past the table", t, "be"))
+    out.print(try("integer cut", t, "ff"))
+    out.print(try("integer too large", t, "ffffffffffffffffff"))
+    out.print(try("string cut", t, "000361"))
+    out.print(try("string missing", t, "00"))
+    out.print(try("padding not ones", t, "008100"))
+    out.print(try("padding too long", t, "0082ffff"))
+    out.print(try("end-of-string", t, "0084ffffffff"))
+    out.print(try("update above limit", t, "3fe926"))
+    out.print(try("update after a field", t, "8220"))
+    out.print(try("list too large", t, "400a637573746f6d2d6b65790d637573746f6d2d686561646572", max_list: 50))
+    out.print(try("update to 0 empties", t, "400a637573746f6d2d6b65790d637573746f6d2d686561646572"))
+    match hpack.decode(t, hex.decode("400a637573746f6d2d6b65790d637573746f6d2d686561646572") ?? bytes([])) {
+        Ok((_, d)) => out.print(try("then 0", d, "20")),
+        Err(m) => out.print(m),
+    }
+    // an encoder that shrinks its table and grows it again says both
+    let (_, e1) = hpack.encode(hpack.table(), [("custom-key", "custom-header")])
+    let e2 = hpack.resize(hpack.resize(e1, 0), 100)
+    let (b, e3) = hpack.encode(e2, [("a", "b")], huffman: false)
+    out.print("resize: {hex.encode(b)} size {e3.size} max {e3.max}")
+    match hpack.decode(hpack.table(), b) {
+        Ok((fs, d)) => out.print("decoded {fs} size {d.size} max {d.max}"),
+        Err(m) => out.print(m),
+    }
+    // every byte through the Huffman code, each with enough `e`s that the
+    // code is the shorter form
+    let fields = (0..<256).map(|c| ("x", bytes([c]).to_str() + (0..<30).map(|_| "e").join("")))
+    let (block, _) = hpack.encode(hpack.table(), fields, index: false)
+    match hpack.decode(hpack.table(), block) {
+        Ok((fs, _)) => out.print("all bytes: {fs == fields} in {block.len()} bytes"),
+        Err(m) => out.print(m),
+    }
+    // and unchanged without Huffman, where the code would be longer
+    let wide = [("bin", (128..<256).map(|c| bytes([c]).to_str()).join(""))]
+    let (wb, _) = hpack.encode(hpack.table(), wide)
+    match hpack.decode(hpack.table(), wb) {
+        Ok((fs, _)) => out.print("wide: {fs == wide} in {wb.len()} bytes"),
+        Err(m) => out.print(m),
+    }
+}
+|v} in
+  let hpack_err_want = {v|index 0: hpack: index 0
+past the table: hpack: index 62 is not in the table
+integer cut: hpack: an integer is cut short
+integer too large: hpack: an integer is too large
+string cut: hpack: a string is cut short
+string missing: hpack: a string is missing
+padding not ones: hpack: bad padding at the end of a Huffman string
+padding too long: hpack: bad padding at the end of a Huffman string
+end-of-string: hpack: end-of-string inside a Huffman string
+update above limit: hpack: a table size update to 5000, above the limit of 4096
+update after a field: hpack: a table size update after a header field
+list too large: hpack: the header list is larger than 50 bytes
+update to 0 empties: [("custom-key", "custom-header")] size 55 max 4096
+then 0: [] size 0 max 0
+resize: 203f454001610162 size 34 max 100
+decoded [("a", "b")] size 34 max 100
+all bytes: true in 6533 bytes
+wide: true in 135 bytes
+|v} in
+  out "hpack-errors" hpack_err_src hpack_err_want;
+
+  (* ---------- http2: a client against a test server on loopback, over
+     h2c and over TLS (ALPN), with flow control, trailers, CONTINUATION,
+     concurrent streams, GOAWAY, RST_STREAM and malformed frames ---------- *)
+  let h2_src = {v|use hpack
+use http
+use http2
+// A small HTTP/2 server for the tests of the http2 module: one connection
+// at a time per task, answering by the request's path.
+
+fn h2_frame(kind: Int, flags: Int, id: Int, p: Bytes) -> Bytes {
+    let n = p.len()
+    bytes([n >> 16 & 255, n >> 8 & 255, n & 255, kind, flags, id >> 24 & 127, id >> 16 & 255, id >> 8 & 255, id & 255]) + p
+}
+
+fn h2_u32(n: Int) -> Bytes {
+    bytes([n >> 24 & 255, n >> 16 & 255, n >> 8 & 255, n & 255])
+}
+
+fn h2_get32(p: Bytes, at: Int) -> Int {
+    p[at] << 24 | p[at + 1] << 16 | p[at + 2] << 8 | p[at + 3]
+}
+
+struct H2Req {
+    id: Int,
+    fields: List[(Str, Str)],
+    body: List[Bytes],
+}
+
+// Response data still to send on a stream, as the client's windows allow,
+// then its trailers (none: the last DATA ends the stream).
+struct H2Out {
+    id: Int,
+    data: Bytes,
+    at: Int,
+    trailers: List[(Str, Str)],
+}
+
+// What a connection keeps between frames.
+struct H2Conn {
+    enc: hpack.Table,
+    dec: hpack.Table,
+    reqs: Map[Int, H2Req],
+    outs: List[H2Out],
+    window: Int,
+    wins: Map[Int, Int],
+    held: List[H2Req],
+    pinged: List[H2Req],
+    resets: Int,
+    block_id: Int,
+    block: Bytes,
+    block_end: Bool,
+}
+
+fn h2_path(r: H2Req) -> Str {
+    r.fields.find(|f| f.0 == ":path").map(|f| f.1) ?? ""
+}
+
+// A header block in a HEADERS frame (and CONTINUATIONs of `piece` bytes,
+// when it is given).
+fn h2_head(mut s: H2Conn, id: Int, fields: List[(Str, Str)], end: Bool, piece: Int = 0) -> Bytes {
+    let (block, t) = hpack.encode(s.enc, fields)
+    s.enc = t
+    let last = if end { 1 } else { 0 }
+    if piece == 0 || block.len() <= piece {
+        return h2_frame(1, 4 | last, id, block)
+    }
+    let mut out = h2_frame(1, last, id, block.slice(0, piece))
+    let mut at = piece
+    while at < block.len() {
+        out = out + h2_frame(9, if at + piece >= block.len() { 4 } else { 0 }, id, block.slice(at, at + piece))
+        at = at + piece
+    }
+    out
+}
+
+// Start a response: its head now, its body and trailers as the windows let.
+fn h2_respond(mut s: H2Conn, id: Int, status: Int, headers: List[(Str, Str)], body: Str, trailers: List[(Str, Str)] = []) -> Bytes {
+    let empty = body == "" && trailers.is_empty()
+    let head = h2_head(mut s, id, [(":status", "{status}")] + headers, empty)
+    if !empty {
+        s.outs.push(H2Out { id, data: body.to_bytes(), at: 0, trailers })
+    }
+    head
+}
+
+// Send what the windows let of the responses under way.
+fn h2_flush(mut s: H2Conn) -> Bytes {
+    let mut out = bytes([])
+    let mut left: List[H2Out] = []
+    for o in s.outs {
+        let mut x = o
+        let mut done = false
+        while !done {
+            let w = s.wins.get(x.id) ?? 0
+            let n = (x.data.len() - x.at).min(16384).min(s.window).min(w)
+            let last = x.at + n == x.data.len()
+            if n == 0 && !last {
+                done = true
+            } else {
+                let end = if last && x.trailers.is_empty() { 1 } else { 0 }
+                if n > 0 || end == 1 {
+                    out = out + h2_frame(0, end, x.id, x.data.slice(x.at, x.at + n))
+                }
+                x.at = x.at + n
+                s.window = s.window - n
+                s.wins[x.id] = w - n
+                if last {
+                    if !x.trailers.is_empty() {
+                        out = out + h2_head(mut s, x.id, x.trailers, true)
+                    }
+                    done = true
+                }
+            }
+        }
+        if x.at < x.data.len() {
+            left.push(x)
+        }
+    }
+    s.outs = left
+    out
+}
+
+// Answer a whole request.
+fn h2_answer(mut s: H2Conn, r: H2Req) -> Bytes {
+    let path = h2_path(r)
+    let method = r.fields.find(|f| f.0 == ":method").map(|f| f.1) ?? ""
+    let body = r.body.map(|b| b.to_str()).join("")
+    let id = r.id
+    if path == "/hello" {
+        let extra = r.fields.filter(|f| !f.0.starts_with(":")).map(|f| "{f.0}={f.1}").join(",")
+        h2_respond(mut s, id, 200, [("content-type", "text/plain")], "hello {method} {extra}")
+    } else if path == "/echo" {
+        h2_respond(mut s, id, 200, [("x-size", "{body.len()}")], body)
+    } else if path == "/trailers" {
+        h2_respond(mut s, id, 200, [("content-type", "application/grpc")], "data", trailers: [("grpc-status", "0"), ("grpc-message", "fine")])
+    } else if path == "/split" {
+        let long = (0..<3000).map(|i| "{i % 10}").join("")
+        let head = h2_head(mut s, id, [(":status", "200"), ("x-long", long), ("x-short", "s")], false, piece: 500)
+        head + h2_frame(0, 1, id, "split".to_bytes())
+    } else if path == "/padded" {
+        let (block, t) = hpack.encode(s.enc, [(":status", "201")])
+        s.enc = t
+        h2_frame(1, 4 | 8, id, bytes([3]) + block + bytes([0, 0, 0])) + h2_frame(0, 1 | 8, id, bytes([5]) + "padded".to_bytes() + bytes([0, 0, 0, 0, 0]))
+    } else if path == "/early" {
+        let hint = h2_head(mut s, id, [(":status", "103"), ("link", "</style.css>")], false)
+        hint + h2_respond(mut s, id, 200, [], "early")
+    } else if path == "/reset" {
+        h2_frame(3, 0, id, h2_u32(2))
+    } else if path == "/ping" {
+        s.pinged.push(r)
+        h2_frame(6, 0, 0, "limen-h2".to_bytes())
+    } else if path == "/stats" {
+        h2_respond(mut s, id, 200, [], "resets {s.resets}")
+    } else if path == "/slow" {
+        bytes([])
+    } else if path.starts_with("/batch/") {
+        // hold the batch until all of it has come, then answer it last first
+        s.held.push(r)
+        let n = path.split("/")[2].parse_int() ?? 1
+        if s.held.len() < n {
+            return bytes([])
+        }
+        let mut out = bytes([])
+        for h in s.held.sort_by(|h| -h.id) {
+            out = out + h2_respond(mut s, h.id, 200, [], h2_path(h))
+        }
+        s.held = []
+        out
+    } else if path == "/goaway" {
+        // with two requests in, process only the first
+        s.held.push(r)
+        if s.held.len() < 2 {
+            return bytes([])
+        }
+        let first = s.held.sort_by(|h| h.id)[0]
+        s.held = []
+        h2_frame(7, 0, 0, h2_u32(first.id) + h2_u32(0) + "bye".to_bytes()) + h2_respond(mut s, first.id, 200, [], "processed")
+    } else if path.starts_with("/bad/") {
+        let kind = path.slice(5, path.len())
+        if kind == "big" {
+            h2_frame(0, 0, id, bytes((0..<20000).map(|_| 0)))
+        } else if kind == "settings" {
+            h2_frame(4, 0, 0, bytes([0, 1, 0, 0, 0]))
+        } else if kind == "hpack" {
+            h2_frame(1, 5, id, bytes([128]))
+        } else if kind == "data0" {
+            h2_frame(0, 0, 0, "x".to_bytes())
+        } else if kind == "ping" {
+            h2_frame(6, 0, 0, bytes([1, 2, 3]))
+        } else if kind == "window0" {
+            h2_frame(8, 0, 0, h2_u32(0))
+        } else if kind == "push" {
+            h2_frame(5, 4, id, h2_u32(2) + bytes([136]))
+        } else if kind == "continuation" {
+            h2_frame(9, 4, id, bytes([136]))
+        } else if kind == "interleaved" {
+            h2_frame(1, 0, id, bytes([136])) + h2_frame(0, 1, id, "x".to_bytes())
+        } else if kind == "padding" {
+            h2_frame(0, 9, id, bytes([9, 1, 2]))
+        } else if kind == "status" {
+            h2_head(mut s, id, [("x-no-status", "1")], true)
+        } else if kind == "http1" {
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_bytes()
+        } else {
+            bytes([])
+        }
+    } else {
+        h2_respond(mut s, id, 404, [], "no {path}")
+    }
+}
+
+// A header block arrived whole for stream `id`.
+fn h2_block(mut s: H2Conn, id: Int, block: Bytes, end: Bool) -> Bytes {
+    let fields = match hpack.decode(s.dec, block) {
+        Ok((fs, t)) => {
+            s.dec = t
+            fs
+        },
+        Err(m) => {
+            return h2_frame(7, 0, 0, h2_u32(0) + h2_u32(9) + m.to_bytes())
+        },
+    }
+    let r = H2Req { id, fields, body: [] }
+    s.wins[id] = s.wins.get(id) ?? 65535
+    if end {
+        return h2_answer(mut s, r)
+    }
+    s.reqs[id] = r
+    bytes([])
+}
+
+// Serve one connection until the client goes; `window` is the
+// SETTINGS_INITIAL_WINDOW_SIZE it is given.
+fn serve_h2(c: Conn, window: Int) -> Result[Str, IoError] {
+    let mut buf = bytes([])
+    while buf.len() < 24 {
+        let more = c.read()?
+        if more == "" {
+            return Ok("")
+        }
+        buf = buf + more.to_bytes()
+    }
+    if buf.slice(0, 24).to_str() != "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" {
+        return Ok("bad preface")
+    }
+    let mut at = 24
+    c.write(h2_frame(4, 0, 0, bytes([0, 4]) + h2_u32(window) + bytes([0, 3]) + h2_u32(100)).to_str())?
+    let mut s = H2Conn { enc: hpack.table(), dec: hpack.table(), reqs: map(), outs: [], window: 65535, wins: map(), held: [], pinged: [], resets: 0, block_id: 0, block: bytes([]), block_end: false }
+    while true {
+        if buf.len() - at >= 9 && buf.len() - at >= 9 + (buf[at] << 16 | buf[at + 1] << 8 | buf[at + 2]) {
+            let len = buf[at] << 16 | buf[at + 1] << 8 | buf[at + 2]
+            let kind = buf[at + 3]
+            let flags = buf[at + 4]
+            let id = h2_get32(buf, at + 5) & 2147483647
+            let p = buf.slice(at + 9, at + 9 + len)
+            at = at + 9 + len
+            let mut out = bytes([])
+            if kind == 4 && flags & 1 == 0 {
+                out = h2_frame(4, 1, 0, bytes([]))
+            } else if kind == 1 {
+                let frag = if flags & 8 != 0 { p.slice(1, p.len() - p[0]) } else { p }
+                let frag2 = if flags & 32 != 0 { frag.slice(5, frag.len()) } else { frag }
+                if flags & 4 != 0 {
+                    out = h2_block(mut s, id, frag2, flags & 1 != 0)
+                } else {
+                    s.block_id = id
+                    s.block = frag2
+                    s.block_end = flags & 1 != 0
+                }
+            } else if kind == 9 {
+                s.block = s.block + p
+                if flags & 4 != 0 {
+                    let block = s.block
+                    s.block_id = 0
+                    out = h2_block(mut s, id, block, s.block_end)
+                }
+            } else if kind == 0 {
+                if len > 0 {
+                    out = h2_frame(8, 0, 0, h2_u32(len))
+                }
+                match s.reqs.get(id) {
+                    Some(r) => {
+                        let mut r2 = r
+                        r2.body.push(p)
+                        if flags & 1 != 0 {
+                            s.reqs.remove(id)
+                            out = out + h2_answer(mut s, r2)
+                        } else {
+                            s.reqs[id] = r2
+                            if len > 0 {
+                                out = out + h2_frame(8, 0, id, h2_u32(len))
+                            }
+                        }
+                    },
+                    None => {},
+                }
+            } else if kind == 8 {
+                let n = h2_get32(p, 0) & 2147483647
+                if id == 0 {
+                    s.window = s.window + n
+                } else {
+                    s.wins[id] = (s.wins.get(id) ?? 0) + n
+                }
+            } else if kind == 6 && flags & 1 != 0 && p.to_str() == "limen-h2" {
+                for r in s.pinged {
+                    out = out + h2_respond(mut s, r.id, 200, [], "pong")
+                }
+                s.pinged = []
+            } else if kind == 3 {
+                s.resets = s.resets + 1
+                s.outs = s.outs.filter(|o| o.id != id)
+            } else if kind == 7 {
+                c.close()
+                return Ok("")
+            }
+            out = out + h2_flush(mut s)
+            if !out.is_empty() {
+                c.write(out.to_str())?
+            }
+        } else {
+            let more = match c.read() {
+                Ok(m) => m,
+                Err(_) => "",
+            }
+            if more == "" {
+                c.close()
+                return Ok("")
+            }
+            buf = buf.slice(at, buf.len()) + more.to_bytes()
+            at = 0
+        }
+    }
+    Ok("")
+}
+
+// Serve every connection `l` accepts until it is closed.
+fn serve_all(l: Listener, window: Int) -> Result[Str, IoError] {
+    let _ = group h interleaved {
+        let mut more = true
+        while more {
+            match l.accept() {
+                Ok(c) => h.go(|| {
+                    let _ = serve_h2(c, window)
+                }),
+                Err(_) => {
+                    more = false
+                },
+            }
+        }
+    }
+    Ok("")
+}
+
+fn show(r: Result[http2.Response, IoError]) -> Str {
+    match r {
+        Ok(x) => {
+            let hs = x.headers.map(|h| if h.value.len() > 40 { "{h.name}=({h.value.len()} bytes)" } else { "{h.name}={h.value}" }).join(",")
+            let ts = x.trailers.map(|h| "{h.name}={h.value}").join(",")
+            let b = x.body.to_str()
+            let body = if b.len() > 40 { "({b.len()} bytes)" } else { b }
+            "{x.status} [{hs}] {body} [{ts}]"
+        },
+        Err(e) => "{e}",
+    }
+}
+
+fn exercise(c: http2.Client, out: Shared[List[Str]], clock: Clock) -> Result[Str, IoError] {
+    let mut lines: List[Str] = []
+    lines.push("get: {show(c.get("/hello", [http.Header { name: "X-Who", value: "me" }]))}")
+    let big = (0..<200000).map(|i| "{i % 7}").join("")
+    let r = c.request("POST", "/echo", [], big.to_bytes())
+    lines.push("post: {show(r)} same: {match r { Ok(x) => x.body.to_str() == big, Err(_) => false }}")
+    lines.push("trailers: {show(c.get("/trailers"))}")
+    lines.push("split: {show(c.get("/split"))}")
+    lines.push("padded: {show(c.get("/padded"))}")
+    lines.push("early: {show(c.get("/early"))}")
+    lines.push("ping: {show(c.get("/ping"))}")
+    lines.push("reset: {show(c.get("/reset"))}")
+    lines.push("missing: {show(c.get("/nothing"))}")
+    lines.push("slow: {show(c.request_within(clock, 100, "GET", "/slow", [], bytes([])))}")
+    lines.push("after: {show(c.get("/stats"))}")
+    lines.push("refused: {show(c.get("/hello", [http.Header { name: "Connection", value: "close" }]))}")
+    let rs = group g {
+        for i in 0..<20 {
+            g.go(|| Ok(show(c.get("/batch/20/{i}"))))
+        }
+    }
+    lines.push("batch: {rs.map(|r| match r { Ok(s) => s, Err(e) => "{e}" }).join(" | ")}")
+    out.update(|l| l + lines)
+    Ok("")
+}
+
+fn bad(net: Net, addr: Str, kind: Str) -> Str {
+    match http2.connect_plain(net, addr) {
+        Ok(c) => {
+            let r = show(c.get("/bad/{kind}"))
+            let after = show(c.get("/hello"))
+            c.close()
+            "{kind}: {r}; then {after}"
+        },
+        Err(e) => "{kind}: connect {e}",
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let plain = root.listen.on("127.0.0.1:0")?
+    let tls = (root.listen.offering(["h2"])?).on_tls("127.0.0.1:0", fs.read("server.pem")?, fs.read("server-key.pem")?)?
+    let old = root.listen.on_tls("127.0.0.1:0", fs.read("server.pem")?, fs.read("server-key.pem")?)?
+    let a = "127.0.0.1:{plain.port()}"
+    let t = "localhost:{tls.port()}"
+    let o = "localhost:{old.port()}"
+    let out: Shared[List[Str]] = shared([])
+    let clock = root.clock
+    let net = root.net
+    let _ = group g {
+        g.go(|| serve_all(plain, 1000))
+        g.go(|| serve_all(tls, 65535))
+        g.go(|| {
+            let c = old.accept()?
+            let _ = c.read()
+            c.close()
+            Ok("")
+        })
+        g.go(|| {
+            defer {
+                plain.close()
+                tls.close()
+                old.close()
+            }
+            let c = http2.connect_plain(net, a)?
+            out.update(|l| l + ["== h2c"])
+            exercise(c, out, clock)?
+            c.close()
+            let s = http2.connect(net, t)?
+            out.update(|l| l + ["== tls"])
+            exercise(s, out, clock)?
+            s.close()
+            let mut lines: List[Str] = []
+            lines.push("no h2: {http2.connect(net, o)}".replace(o, "ADDR"))
+            let gc = http2.connect_plain(net, a)?
+            let both = group h {
+                h.go(|| Ok(show(gc.get("/goaway"))))
+                h.go(|| Ok(show(gc.get("/goaway"))))
+            }
+            lines.push("goaway: {both.map(|r| match r { Ok(s) => s, Err(e) => "{e}" }).sort().join(" | ")}")
+            lines.push("goaway after: {show(gc.get("/hello"))}")
+            gc.close()
+            for k in ["big", "settings", "hpack", "data0", "ping", "window0", "push", "continuation", "interleaved", "padding", "status", "http1"] {
+                lines.push(bad(net, a, k))
+            }
+            out.update(|l| l + lines)
+            Ok("")
+        })
+    }
+    for l in out.get() {
+        root.stdout.print(l)
+    }
+    Ok(())
+}
+|v} in
+  let h2_want = {v|== h2c
+get: 200 [content-type=text/plain] hello GET x-who=me []
+post: 200 [x-size=200000] (200000 bytes) [] same: true
+trailers: 200 [content-type=application/grpc] data [grpc-status=0,grpc-message=fine]
+split: 200 [x-long=(3000 bytes),x-short=s] split []
+padded: 201 [] padded []
+early: 200 [] early []
+ping: 200 [] pong []
+reset: Failed("http2: the server reset the stream (INTERNAL_ERROR)")
+missing: 404 [] no /nothing []
+slow: Failed("http2: timed out after 100 ms")
+after: 200 [] resets 1 []
+refused: Failed("http2: the `Connection` header has no place in HTTP/2")
+batch: 200 [] /batch/20/0 [] | 200 [] /batch/20/1 [] | 200 [] /batch/20/2 [] | 200 [] /batch/20/3 [] | 200 [] /batch/20/4 [] | 200 [] /batch/20/5 [] | 200 [] /batch/20/6 [] | 200 [] /batch/20/7 [] | 200 [] /batch/20/8 [] | 200 [] /batch/20/9 [] | 200 [] /batch/20/10 [] | 200 [] /batch/20/11 [] | 200 [] /batch/20/12 [] | 200 [] /batch/20/13 [] | 200 [] /batch/20/14 [] | 200 [] /batch/20/15 [] | 200 [] /batch/20/16 [] | 200 [] /batch/20/17 [] | 200 [] /batch/20/18 [] | 200 [] /batch/20/19 []
+== tls
+get: 200 [content-type=text/plain] hello GET x-who=me []
+post: 200 [x-size=200000] (200000 bytes) [] same: true
+trailers: 200 [content-type=application/grpc] data [grpc-status=0,grpc-message=fine]
+split: 200 [x-long=(3000 bytes),x-short=s] split []
+padded: 201 [] padded []
+early: 200 [] early []
+ping: 200 [] pong []
+reset: Failed("http2: the server reset the stream (INTERNAL_ERROR)")
+missing: 404 [] no /nothing []
+slow: Failed("http2: timed out after 100 ms")
+after: 200 [] resets 1 []
+refused: Failed("http2: the `Connection` header has no place in HTTP/2")
+batch: 200 [] /batch/20/0 [] | 200 [] /batch/20/1 [] | 200 [] /batch/20/2 [] | 200 [] /batch/20/3 [] | 200 [] /batch/20/4 [] | 200 [] /batch/20/5 [] | 200 [] /batch/20/6 [] | 200 [] /batch/20/7 [] | 200 [] /batch/20/8 [] | 200 [] /batch/20/9 [] | 200 [] /batch/20/10 [] | 200 [] /batch/20/11 [] | 200 [] /batch/20/12 [] | 200 [] /batch/20/13 [] | 200 [] /batch/20/14 [] | 200 [] /batch/20/15 [] | 200 [] /batch/20/16 [] | 200 [] /batch/20/17 [] | 200 [] /batch/20/18 [] | 200 [] /batch/20/19 []
+no h2: Err(Failed("http2: the server at ADDR did not agree to HTTP/2 (ALPN: no protocol)"))
+goaway: 200 [] processed [] | Failed("http2: the server is going away (NO_ERROR: bye) and did not process the request")
+goaway after: Failed("http2: the server is going away (NO_ERROR: bye): no new requests")
+big: Failed("http2: the server sent a frame of 20000 bytes, more than the 16384 allowed"); then Failed("http2: the server sent a frame of 20000 bytes, more than the 16384 allowed")
+settings: Failed("http2: a SETTINGS frame of 5 bytes"); then Failed("http2: a SETTINGS frame of 5 bytes")
+hpack: Failed("http2: hpack: index 0"); then Failed("http2: hpack: index 0")
+data0: Failed("http2: DATA on stream 0"); then Failed("http2: DATA on stream 0")
+ping: Failed("http2: a PING frame of 3 bytes"); then Failed("http2: a PING frame of 3 bytes")
+window0: Failed("http2: a WINDOW_UPDATE of 0 for the connection"); then Failed("http2: a WINDOW_UPDATE of 0 for the connection")
+push: Failed("http2: PUSH_PROMISE, though push is turned off"); then Failed("http2: PUSH_PROMISE, though push is turned off")
+continuation: Failed("http2: a CONTINUATION frame with no header block before it"); then Failed("http2: a CONTINUATION frame with no header block before it")
+interleaved: Failed("http2: a header block was interrupted by another frame"); then Failed("http2: a header block was interrupted by another frame")
+padding: Failed("http2: more padding than the frame holds"); then Failed("http2: more padding than the frame holds")
+status: Failed("http2: the response's head has no valid :status"); then 200 [content-type=text/plain] hello GET  []
+http1: Failed("http2: the server sent a frame of 4740180 bytes, more than the 16384 allowed"); then Failed("http2: the server sent a frame of 4740180 bytes, more than the 16384 allowed")
+|v} in
+  out "http2-client" ~grants:tls_grants h2_src h2_want;
+  check_tsan "http2-client" ~grants:tls_grants h2_src h2_want;
   (* ---------- Net.trusting ----------
      test/tls/kube holds a CA that SSL_CERT_FILE does not name, a server
      certificate it signs, and a second CA with a server of its own. The
@@ -13280,8 +14074,9 @@ fn main(root: Root) {
   ok "std-manifest-websocket" (List.exists (fun (d : Package.dep) -> d.dname = "websocket" && d.caps = [ "net"; "rand" ]) manifest.deps) "websocket: net, rand (a client's masks)";
   ok "std-manifest-crypto" (List.exists (fun (d : Package.dep) -> d.dname = "crypto" && d.caps = [ "rand" ]) manifest.deps) "crypto: rand (keys and nonces), trusted with the runtime's OpenSSL helper";
   ok "std-manifest-redis" (List.exists (fun (d : Package.dep) -> d.dname = "redis" && d.caps = [ "net" ]) manifest.deps) "redis: net";
+  ok "std-manifest-http2" (List.exists (fun (d : Package.dep) -> d.dname = "http2" && d.caps = [ "net"; "clock" ]) manifest.deps) "http2: net, clock (deadlines)";
   ok "std-manifest-pure"
-    (List.for_all (fun (d : Package.dep) -> List.mem d.dname [ "http"; "sql"; "time"; "log"; "path"; "uuid"; "postgres"; "redis"; "stream"; "websocket"; "crypto"; "kube" ] || d.caps = []) manifest.deps)
+    (List.for_all (fun (d : Package.dep) -> List.mem d.dname [ "http"; "sql"; "time"; "log"; "path"; "uuid"; "postgres"; "redis"; "stream"; "websocket"; "crypto"; "kube"; "http2" ] || d.caps = []) manifest.deps)
     "the others are pure";
   let real_std = !Modules.std_modules in
   let std_errs name extra src =

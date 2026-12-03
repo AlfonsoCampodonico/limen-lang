@@ -670,7 +670,7 @@ static void w_dyn_show_k(WBuf *b, void *o, int64_t top) { WDyn *d = (WDyn *)o; d
 W_RT void Dyn_show(WBuf *b, WDyn *d, bool top) { w_show(b, w_dyn_show_k, d, top); }
 W_RT void w_dyn_kids(void *o) { WDyn *d = (WDyn *)o; d->vt->h.drop(d); }
 W_RT WCap *cap_new(int kind) { WCap *c = (WCap *)w_alloc_k(sizeof(WCap), WK_CAP); memset(c, 0, sizeof *c); c->rc = 1; c->kind = kind; c->fd = -1; return c; }
-W_RT void Cap_release(WCap *c) { if (c->rv) w_rv_release(c); for (int i = 0; i < c->nhosts; i++) free(c->hosts[i]); free(c->hosts); free(c->root); if (c->tls) w_tls_release(c); if (c->client) w_tls_client_drop(c->client); if (c->fd >= 0) w_sock_release_fd(c->fd); w_free(c); }
+W_RT void Cap_release(WCap *c) { if (c->rv) w_rv_release(c); for (int i = 0; i < c->nhosts; i++) free(c->hosts[i]); free(c->hosts); free(c->root); free(c->alpn); if (c->tls) w_tls_release(c); if (c->client) w_tls_client_drop(c->client); if (c->fd >= 0) w_sock_release_fd(c->fd); w_free(c); }
 W_RT void Cap_drop(WCap *c) { if (w_rc_dec(&c->rc)) Cap_release(c); }
 W_RT void Cap_show(WBuf *b, WCap *c, bool top) {
   (void)top;
@@ -724,6 +724,7 @@ W_RT WCap *Cap_copy_kind(WCap *x) {
   c->root = x->root ? w_strdup(x->root) : NULL;
   c->ro = x->ro;
   if (x->client) c->client = w_tls_client_dup(x->client);
+  if (x->alpn) { c->alpn = (char *)w_raw((size_t)x->nalpn); memcpy(c->alpn, x->alpn, (size_t)x->nalpn); c->nalpn = x->nalpn; }
   return c;
 }
 /* `x.revocable()`: the copy, and through *revoker its switch */
@@ -1070,6 +1071,46 @@ W_RT bool net_permits(WCap *n, const char *host, int port) {
     if (strcmp(h, host) == 0 && (p < 0 || p == port)) return true;
   }
   return false;
+}
+/* ALPN's wire form of protos (`offering`): each name after a byte with its
+   length, malloc'd, its length in *n; NULL with *err set when a name is
+   empty or longer than 255 bytes or the whole is longer than 65535 bytes,
+   and NULL with *n 0 and no error for an empty list. The interpreter has
+   the same messages (Tls.alpn_wire). */
+W_RT char *w_alpn_wire(L_Str *protos, int *n, const char **err) {
+  *n = 0; *err = NULL;
+  int64_t total = 0;
+  for (int64_t i = 0; i < protos->len; i++) {
+    int64_t l = protos->data[i]->len;
+    if (l < 1 || l > 255) { *err = "tls: a protocol name must be 1 to 255 bytes"; return NULL; }
+    total += 1 + l;
+  }
+  if (total > 65535) { *err = "tls: the protocol names are longer than 65535 bytes in all"; return NULL; }
+  if (total == 0) return NULL;
+  char *w = (char *)w_raw((size_t)total);
+  int64_t at = 0;
+  for (int64_t i = 0; i < protos->len; i++) {
+    WStr *p = protos->data[i];
+    w[at++] = (char)(unsigned char)p->len;
+    memcpy(w + at, p->data, (size_t)p->len);
+    at += p->len;
+  }
+  *n = (int)total;
+  return w;
+}
+/* `listen.offering(protos)`: the same Listen (allowlist, switch) whose TLS
+   listeners agree on the first of protos that a client offers (ALPN); an
+   empty list offers none. It replaces what the Listen offered. */
+W_RT WIo Cap_listen_offering(WCap *l, L_Str *protos) {
+  if (w_revoked(l)) return io_err(1, "listen: revoked");
+  int n; const char *err;
+  char *w = w_alpn_wire(protos, &n, &err);
+  if (err) return io_err(2, err);
+  WCap *c = Cap_copy_kind(l);
+  free(c->alpn);
+  c->alpn = w; c->nalpn = n;
+  w_rv_inherit(c, l);
+  return io_ok_ptr(c);
 }
 W_RT WCap *Cap_net_only(WCap *n, WStr *req_s) {
   char *req = w_strndup(req_s->data, (size_t)req_s->len);
@@ -3515,6 +3556,30 @@ W_RT WIo Cap_net_presenting(WCap *n, WStr *cert, WStr *key) {
   if (!v) return io_err(2, err);
   return w_net_with_client(n, v);
 }
+/* `net.offering(protos)`: the same, keeping n's trust and certificate,
+   whose TLS clients offer protos (ALPN) in that order; an empty list
+   offers none. It replaces what n offered. */
+W_RT WIo Cap_net_offering(WCap *n, L_Str *protos) {
+  if (w_revoked(n)) return io_err(1, "net: revoked");
+  int wn; const char *why;
+  char *w = w_alpn_wire(protos, &wn, &why);
+  if (why) return io_err(2, why);
+  char err[300];
+  VTlsClient *v = vtls_offering((VTlsClient *)n->client, (const unsigned char *)w, (size_t)wn, err, sizeof err);
+  free(w);
+  if (!v) return io_err(2, err);
+  return w_net_with_client(n, v);
+}
+/* `conn.protocol()`: what the TLS handshake agreed on (ALPN), "" when
+   nothing was, on plain TCP, or once the connection is closed. */
+W_RT WStr *Cap_conn_protocol(WCap *c) {
+  int fd = w_sock_enter(c);
+  if (fd < 0) return Str_from("", 0);
+  char p[256];
+  int n = c->tls ? vtls_protocol((VTls *)c->tls, p) : 0;
+  w_sock_leave(c);
+  return Str_from(p, n);
+}
 W_RT void w_tls_close_notify(WCap *c) { vtls_close_notify((VTls *)c->tls); }
 W_RT int w_tls_step(WCap *c, int wr, char *buf, size_t n, int *dir, char *err, size_t en) {
   int k = vtls_step((VTls *)c->tls, wr ? VTLS_WRITE : VTLS_READ, buf, n > (size_t)INT_MAX ? INT_MAX : (int)n, err, en);
@@ -3531,7 +3596,9 @@ W_RT int w_tls_accept(WCap *l, WCap *conn, WIo *r) {
   *r = io_err(2, err);
   return 0;
 }
-W_RT WIo Cap_net_connect_tls(WCap *n, WStr *addr) {
+/* connect_tls, offering the Net's protocols when offer is 1 (Net.get
+   passes 0: it speaks HTTP/1.1 whatever the Net offers) */
+W_RT WIo w_net_connect_tls(WCap *n, WStr *addr, int offer) {
   char h[256]; int port;
   if (!w_parse_addr(addr, h, sizeof h, &port)) return io_err(2, "address must be HOST:PORT");
   WIo r = Cap_net_connect(n, addr);
@@ -3539,7 +3606,7 @@ W_RT WIo Cap_net_connect_tls(WCap *n, WStr *addr) {
   WCap *c = (WCap *)r.ptr;
   char err[300];
   if (h[0] == '[') { size_t l = strlen(h); memmove(h, h + 1, l); h[l - 2] = 0; }
-  VTls *t = vtls_client((VTlsClient *)c->client, c->fd, h, err, sizeof err);
+  VTls *t = vtls_client((VTlsClient *)c->client, c->fd, h, offer, err, sizeof err);
   if (!t) { Cap_sock_close(c); Cap_drop(c); return io_err(2, err); }
   c->tls = t;
   for (;;) {
@@ -3551,6 +3618,7 @@ W_RT WIo Cap_net_connect_tls(WCap *n, WStr *addr) {
     if (wr < 0) { Cap_sock_close(c); Cap_drop(c); return io_err(2, "cannot wait on socket"); }
   }
 }
+W_RT WIo Cap_net_connect_tls(WCap *n, WStr *addr) { return w_net_connect_tls(n, addr, 1); }
 /* The crypto module's runtime helper (vcrypto in limen_tls.h): the result
    after a status byte, 0 for success, 1 for an error message. */
 W_RT WStr *w_crypto(int64_t op, WStr *a, WStr *b, WStr *c, WStr *d) {
@@ -3586,7 +3654,7 @@ W_RT WIo Cap_conn_start_tls(WCap *c, WStr *host) {
   memcpy(h, host->data, (size_t)host->len); h[host->len] = 0;
   WIo r = io_ok(NULL);
   int cancelled = 0;
-  VTls *t = vtls_client((VTlsClient *)c->client, fd, h, err, sizeof err);
+  VTls *t = vtls_client((VTlsClient *)c->client, fd, h, 1, err, sizeof err);
   if (!t) r = io_err(2, err);
   else {
     c->tls = t;
@@ -3610,7 +3678,7 @@ W_RT WIo Cap_listen_on_tls(WCap *l, WStr *addr, WStr *cert, WStr *key) {
   WIo r = Cap_listen_on(l, addr);
   if (r.kind != 0) return r;
   char err[300];
-  SSL_CTX *ctx = vtls_server_ctx(cert->data, (size_t)cert->len, key->data, (size_t)key->len, err, sizeof err);
+  SSL_CTX *ctx = vtls_server_ctx(cert->data, (size_t)cert->len, key->data, (size_t)key->len, (const unsigned char *)l->alpn, (size_t)l->nalpn, err, sizeof err);
   WCap *c = (WCap *)r.ptr;
   if (!ctx) { Cap_sock_close(c); Cap_drop(c); return io_err(2, err); }
   c->tls = ctx;
@@ -3632,18 +3700,26 @@ W_RT WIo Cap_net_presenting(WCap *n, WStr *cert, WStr *key) {
   if (w_revoked(n)) return io_err(1, "net: revoked");
   return io_err(2, W_NO_TLS);
 }
+W_RT WIo Cap_net_offering(WCap *n, L_Str *protos) {
+  (void)protos;
+  if (w_revoked(n)) return io_err(1, "net: revoked");
+  return io_err(2, W_NO_TLS);
+}
+W_RT WStr *Cap_conn_protocol(WCap *c) { (void)c; return Str_from("", 0); }
 W_RT void w_tls_close_notify(WCap *c) { (void)c; }
 W_RT int w_tls_step(WCap *c, int wr, char *buf, size_t n, int *dir, char *err, size_t en) {
   (void)c; (void)wr; (void)buf; (void)n; (void)dir; snprintf(err, en, W_NO_TLS); return -2;
 }
 W_RT int w_tls_accept(WCap *l, WCap *conn, WIo *r) { (void)l; (void)conn; (void)r; return 1; }
-W_RT WIo Cap_net_connect_tls(WCap *n, WStr *addr) {
+W_RT WIo w_net_connect_tls(WCap *n, WStr *addr, int offer) {
+  (void)offer;
   if (w_revoked(n)) return io_err(1, "net: revoked");
   char h[256]; int port;
   if (!w_parse_addr(addr, h, sizeof h, &port)) return io_err(2, "address must be HOST:PORT");
   if (!net_permits(n, h, port)) { char m[400]; snprintf(m, sizeof m, "net: %s:%d is not granted", h, port); return io_err(1, m); }
   return io_err(2, W_NO_TLS);
 }
+W_RT WIo Cap_net_connect_tls(WCap *n, WStr *addr) { return w_net_connect_tls(n, addr, 1); }
 W_RT WIo Cap_conn_start_tls(WCap *c, WStr *host) { (void)c; (void)host; return io_err(2, W_NO_TLS); }
 W_RT WStr *w_crypto(int64_t op, WStr *a, WStr *b, WStr *c, WStr *d) {
   (void)op; (void)a; (void)b; (void)c; (void)d;
@@ -4659,7 +4735,7 @@ W_RT WIo Cap_net_get(WCap *n, WStr *url_s) {
   char addr[600]; snprintf(addr, sizeof addr, "%s:%d", host, port);
   free(url);
   WStr *addrs = Str_from(addr, (int64_t)strlen(addr));
-  WIo c = https ? Cap_net_connect_tls(n, addrs) : Cap_net_connect(n, addrs);
+  WIo c = https ? w_net_connect_tls(n, addrs, 0) : Cap_net_connect(n, addrs);
   Str_drop(addrs);
   if (c.kind != 0) { Str_drop(reqs); return c; }
   WCap *conn = (WCap *)c.ptr;
@@ -4805,6 +4881,9 @@ W_WASM_REFUSE(WIo, Cap_net_connect, (WCap *n, WStr *addr))
 W_WASM_REFUSE(WIo, Cap_net_connect_tls, (WCap *n, WStr *addr))
 W_WASM_REFUSE(WIo, Cap_net_trusting, (WCap *n, WStr *pem))
 W_WASM_REFUSE(WIo, Cap_net_presenting, (WCap *n, WStr *cert, WStr *key))
+W_WASM_REFUSE(WIo, Cap_net_offering, (WCap *n, L_Str *protos))
+W_WASM_REFUSE(WIo, w_net_connect_tls, (WCap *n, WStr *addr, int offer))
+W_WASM_REFUSE(WStr *, Cap_conn_protocol, (WCap *c))
 W_WASM_REFUSE(WIo, Cap_conn_start_tls, (WCap *c, WStr *host))
 W_WASM_REFUSE(WIo, Cap_conn_read, (WCap *c))
 W_WASM_REFUSE(WIo, Cap_conn_write, (WCap *c, WStr *s))
