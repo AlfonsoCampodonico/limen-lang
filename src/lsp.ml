@@ -186,7 +186,7 @@ let hover_items text items =
   List.iter
     (function
       | IFn d ->
-        add d.fn_span (match d.fn_test with Some n -> test_label d n | None -> Doc.attr_line text d.fn_deprecated ^ fn_signature text d);
+        add d.fn_span (match d.fn_test with Some n -> test_label d n | None -> Doc.fn_attrs text d ^ fn_signature text d);
         List.iter (fun p -> add p.prm_span ((if p.prm_mut then "mut " else "") ^ p.prm_name ^ ": " ^ slice text p.prm_ty.tspan)) d.fn_params;
         walk_block
           (fun e ->

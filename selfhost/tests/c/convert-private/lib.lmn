@@ -1,0 +1,16 @@
+pub struct Id {
+    n: Int,
+}
+
+@encode
+fn id_text(x: Id) -> Str {
+    "{x.n}"
+}
+
+@decode
+pub fn id_from(s: Str) -> Result[Id, Str] {
+    match s.parse_int() {
+        Some(n) => Ok(Id { n }),
+        None => Err("expected digits"),
+    }
+}

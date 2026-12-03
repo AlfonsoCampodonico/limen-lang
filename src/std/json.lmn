@@ -1187,3 +1187,12 @@ fn no_variant(at: Str, name: Str, names: Str) -> Str {
     let place = if at.is_empty() { "" } else { "`{at}`: " }
     "{place}no variant `{name}`; expected one of {names}"
 }
+
+// A type with `@encode`/`@decode` (SPEC 19): its representation `r`, read
+// at `at`, through its `@decode` function `f`, whose error is placed there.
+fn through[R, T](r: Result[R, Str], at: Str, f: fn(R) -> Result[T, Str]) -> Result[T, Str] {
+    match f(r?) {
+        Ok(x) => Ok(x),
+        Err(e) => Err(if at.is_empty() { e } else { "`{at}`: {e}" }),
+    }
+}

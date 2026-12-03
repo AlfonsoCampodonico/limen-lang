@@ -1444,6 +1444,7 @@ module Foreign = struct
   external call_c : nativeint -> carg array -> float array -> int -> bool -> int * int64 array * int64 array = "limen_ffi_call"
   external call_var : nativeint -> int -> carg array -> float array -> int -> int * int64 array * int64 array = "limen_ffi_call_var"
   external abi_kind : unit -> int = "limen_ffi_abi"
+  external is_young : string -> bool = "limen_ffi_is_young" [@@noalloc]
   external cb_take : bool -> int = "limen_ffi_cb_take"
   external cb_free : bool -> int -> unit = "limen_ffi_cb_free"
   external cb_addr : bool -> int -> nativeint = "limen_ffi_cb_addr"
@@ -1977,6 +1978,11 @@ module Foreign = struct
       | _ :: _, [] -> failwith "internal: foreign arity"
     in
     let cargs = conv cs.params args in
+    (* C may keep a pointer into a string it was lent (strtod's end) and use
+       it in a later call while the string lives, as SPEC.md allows. A
+       string still in the minor heap moves at the next collection, so
+       promote it first: from then on its address stays put. *)
+    if List.exists (function Word (APtr s) -> is_young s | _ -> false) cargs then Gc.minor ();
     let fp = match Hashtbl.find_opt syms (cs.lib, cs.sym) with Some p -> p | None -> failwith "internal: unresolved foreign function" in
     let copy = !taken <> [] in
     let kind, sret = ret_kind cs.ret in

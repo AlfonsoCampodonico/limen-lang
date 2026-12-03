@@ -252,9 +252,9 @@ kubeconfig.
   kind; `json.encode` leaves out `None` fields and `json.to_value` and
   `json.from_value` take them to and from `kube.Client`.
   `examples/site_operator.lmn` builds its ConfigMap, Deployment and Service
-  with them. Left: the other API groups (policy, autoscaling, and the
-  rest as someone needs them), a typed `intOrString` (today a `json.Value`, which needs
-  a conversion hook in the compiler), `yaml.encode` of these types, and
+  with them. `intOrString` is a typed `k8s.IntOrString`, converted through its
+  `@encode` and `@decode` functions (section 19 of SPEC.md). Left: the other API groups (policy, autoscaling, and the
+  rest as someone needs them), `yaml.encode` of these types, and
   publishing the package.
 - gRPC and protobuf, for the APIs that speak them.
 
@@ -297,7 +297,7 @@ A stability promise: code that builds on 1.0 builds on every 1.x, what
 counts as breaking, and how editions or deprecations work after it. The
 book and SPEC.md describe 1.0 exactly.
 
-- Attributes (done): `@key`, `@deprecated`; remove `as "key"`; `@field(n)`
+- Attributes (done): `@key`, `@deprecated`, `@encode` and `@decode`; remove `as "key"`; `@field(n)`
   with gRPC.
 
 ## After 1.0

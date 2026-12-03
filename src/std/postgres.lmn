@@ -748,6 +748,22 @@ fn required[T](v: Option[T], column: Str, field: Str) -> Result[T, IoError] {
     }
 }
 
+// A field whose type has `@decode` (SPEC 19): the column's value through
+// the function `f`, whose error is the field's.
+fn through[R, T](r: R, f: fn(R) -> Result[T, Str], column: Str, field: Str) -> Result[T, IoError] {
+    match f(r) {
+        Ok(x) => Ok(x),
+        Err(e) => Err(Failed("postgres: column `{column}` for `{field}`: {e}")),
+    }
+}
+
+fn through_option[R, T](r: Option[R], f: fn(R) -> Result[T, Str], column: Str, field: Str) -> Result[Option[T], IoError] {
+    match r {
+        Some(x) => Ok(Some(through(x, f, column, field)?)),
+        None => Ok(None),
+    }
+}
+
 fn int_at(row: Row, column: Str, field: Str) -> Result[Option[Int], IoError] {
     match column_of(row, column, field)? {
         Int(n) => Ok(Some(n)),

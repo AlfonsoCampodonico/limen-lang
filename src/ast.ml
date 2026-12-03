@@ -186,6 +186,8 @@ and fn_decl = {
   fn_foreign : foreign option; (* declared in a `foreign "lib" { ... }` block; no body *)
   fn_deprecated : (string * span) option;
       (* `@deprecated("msg")`: the message, and the attribute's span from `@` to `)` *)
+  fn_convert : (string * span) option;
+      (* `@encode` or `@decode`: which, and the attribute's span (SPEC 19, json) *)
 }
 
 (* A C function: its library, its symbol, and whether it is trusted. Only

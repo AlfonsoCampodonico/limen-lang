@@ -1,0 +1,116 @@
+// `@encode` and `@decode`: types converted through a representation, in
+// json, yaml and sql, a chain of them inside a type that holds itself, and
+// a type with one direction only
+use json
+use sql
+use yaml
+
+enum IntOrString {
+    Int(Int),
+    Str(Str),
+}
+
+@encode
+fn ios_value(x: IntOrString) -> json.Value {
+    match x {
+        Int(n) => json.Int(n),
+        Str(s) => json.Str(s),
+    }
+}
+
+@decode
+fn ios_from(v: json.Value) -> Result[IntOrString, Str] {
+    match v {
+        json.Int(n) => Ok(Int(n)),
+        json.Str(s) => Ok(Str(s)),
+        _ => Err("expected an integer or a string"),
+    }
+}
+
+struct Id {
+    n: Int,
+}
+
+@encode
+fn id_text(x: Id) -> Str {
+    "id-{x.n}"
+}
+
+@decode
+fn id_from(s: Str) -> Result[Id, Str] {
+    if !s.starts_with("id-") {
+        return Err("expected `id-N`")
+    }
+    match s.slice(3, s.len()).parse_int() {
+        Some(n) => Ok(Id { n }),
+        None => Err("expected `id-N`"),
+    }
+}
+
+struct Port {
+    name: Str,
+    target: IntOrString,
+    alt: Option[IntOrString],
+    all: List[IntOrString],
+    id: Id,
+}
+
+struct Row {
+    id: Id,
+    other: Option[Id],
+    name: Str,
+}
+
+struct C {
+    n: Int,
+}
+
+@encode
+fn c_id(x: C) -> Id {
+    Id { n: x.n }
+}
+
+@decode
+fn c_from(x: Id) -> Result[C, Str] {
+    Ok(C { n: x.n })
+}
+
+enum Tree {
+    Leaf(C),
+    Node(List[Tree]),
+}
+
+struct Out {
+    n: Int,
+}
+
+@encode
+fn out_int(x: Out) -> Int {
+    x.n
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let p = Port { name: "web", target: Int(80), alt: Some(Str("http")), all: [Int(1), Str("x")], id: Id { n: 2 } }
+    let s = json.encode(p)
+    root.stdout.print(s)
+    let back: Result[Port, Str] = json.decode(s)
+    root.stdout.print("{back == Ok(p)}")
+    let bad: Result[Port, Str] = json.decode("\{\"name\": \"a\", \"target\": true, \"all\": [], \"id\": \"id-1\"\}")
+    root.stdout.print("{bad}")
+    let y = yaml.encode(p)
+    let yb: Result[Port, Str] = yaml.decode(y)
+    root.stdout.print("{yb == Ok(p)}")
+    let db = sql.memory()?
+    db.exec("CREATE TABLE t (id TEXT, other TEXT, name TEXT)")?
+    db.exec("INSERT INTO t VALUES (?, ?, ?)", sql.values(Row { id: Id { n: 8 }, other: Some(Id { n: 9 }), name: "b" }))?
+    let rows: List[Row] = db.all("SELECT * FROM t")?
+    root.stdout.print("{rows}")
+    let one: Option[Row] = db.one("SELECT * FROM t")?
+    root.stdout.print("{one}")
+    let t = Node([Leaf(C { n: 1 }), Node([Leaf(C { n: 2 })])])
+    let tb: Result[Tree, Str] = json.decode(json.encode(t))
+    root.stdout.print("{tb == Ok(t)}")
+    root.stdout.print(json.encode([Out { n: 3 }]))
+    root.stdout.print("{json.to_value(Str("v"))}")
+    Ok(())
+}

@@ -894,19 +894,30 @@ let line_start c lo =
   while !k > 0 && c.src.[!k - 1] <> '\n' do decr k done;
   !k
 
-(* An item's `@deprecated(...)` on its own line above it, as written, then
-   the comments between it and the item. [lo]: where the item's name is. *)
-let item_attr c ind it lo =
-  match deprecated_of it with
-  | Some (_, asp) ->
-    new_line c ind;
-    add c (slice c asp);
-    trailing c asp.hi;
-    ignore (leading c ind ~prev:asp.hi (line_start c lo))
-  | None -> ()
+(* The spans of an item's attributes, in the order they are written. *)
+let attr_spans = function
+  | IFn d -> List.sort (fun (a : Span.t) (b : Span.t) -> compare a.lo b.lo) (List.filter_map (Option.map snd) [ d.fn_deprecated; d.fn_convert ])
+  | it -> Option.to_list (Option.map snd (deprecated_of it))
 
-(* Where an item's text starts: its attribute's line, or its own. *)
-let item_line c it lo = line_start c (match deprecated_of it with Some (_, asp) -> min asp.lo lo | None -> lo)
+(* An item's attributes, `@deprecated(...)`, `@encode`, each on its own line
+   above it, as written, then the comments between them and the item.
+   [lo]: where the item's name is. *)
+let item_attr c ind it lo =
+  let rec go = function
+    | [] -> ()
+    | (asp : Span.t) :: rest ->
+      new_line c ind;
+      add c (slice c asp);
+      (* a comment after attributes on one line goes after the last *)
+      (match rest with (b : Span.t) :: _ when line_of c b.lo = line_of c asp.hi -> () | _ -> trailing c asp.hi);
+      let upto = match rest with (b : Span.t) :: _ -> b.lo | [] -> line_start c lo in
+      ignore (leading c ind ~prev:asp.hi upto);
+      go rest
+  in
+  go (attr_spans it)
+
+(* Where an item's text starts: its first attribute's line, or its own. *)
+let item_line c it lo = line_start c (List.fold_left (fun m (s : Span.t) -> min m s.lo) lo (attr_spans it))
 
 let foreign_block c lib (ds : item list) =
   new_line c 0;

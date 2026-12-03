@@ -4532,6 +4532,11 @@ fn main(root: Root) -> Result[(), IoError] {
     "15 requests: 9 answered, 6 limited\nada: 0 left, 2 refused\nbob: 0 left, 2 refused\ncy: 0 left, 2 refused\n";
   out "example-ffi" ~grants:{ Interp.no_grants with foreign = [ "c" ] } (example "ffi.lmn")
     "3.25 kg: 3.25, then [ kg]\n-1e3: -1000.0, then []\n0x1p4!: 16.0, then [!]\nabc: not a number\n: not a number\n";
+  (* a pointer C hands back into a string it was lent stays valid while the
+     string lives, however much is allocated before it is used *)
+  out "ffi-pointer-into-str" ~grants:{ Interp.no_grants with foreign = [ "c" ] }
+    "foreign \"c\" {\n    fn strtod(s: Str, end: Out[Handle]) -> Float\n    fn strnlen(p: Handle, max: Int) -> Int\n}\n\nfn main(root: Root) {\n    let c = root.foreign\n    let s = \"3.25 kg\".to_upper().to_lower()\n    let (x, end) = strtod(c, s)\n    let mut junk: List[Str] = []\n    for i in 0..<200000 {\n        junk.push(\"{i}\")\n    }\n    let used = s.len() - strnlen(c, end, s.len())\n    root.stdout.print(\"{x} [{s.slice(used, s.len())}] {junk.len()}\")\n}\n"
+    "3.25 [ kg] 200000\n";
   (* ---------- sql: SQLite, trusted by the standard library ---------- *)
   let sqlg = Interp.no_grants in
   let sql_basic = {v|use sql
@@ -16146,6 +16151,218 @@ Err("`spec.resourceVersion`: expected a string, found a sequence")
    errs ~modules:[] "kube-no-warnings" "use kube\nfn main() {}\n" [];
    ok "w0004-explained" (List.mem_assoc "W0004" Diag.explanations) "no explanation";
    ok "attr-explained" (List.for_all (fun c -> List.mem_assoc c Diag.explanations) [ "E0125"; "E0126"; "E0127"; "E0128" ]) "no explanation";
+   (* `@encode` and `@decode`: a type converted through its representation *)
+   (let ios = {|enum IntOrString {
+    Int(Int),
+    Str(Str),
+}
+
+@encode
+fn ios_value(x: IntOrString) -> json.Value {
+    match x {
+        Int(n) => json.Int(n),
+        Str(s) => json.Str(s),
+    }
+}
+
+@decode
+fn ios_from(v: json.Value) -> Result[IntOrString, Str] {
+    match v {
+        json.Int(n) => Ok(Int(n)),
+        json.Str(s) => Ok(Str(s)),
+        _ => Err("expected an integer or a string"),
+    }
+}
+|} in
+    let idt = {|struct Id {
+    n: Int,
+}
+
+@encode
+fn id_text(x: Id) -> Str {
+    "id-{x.n}"
+}
+
+@decode
+fn id_from(s: Str) -> Result[Id, Str] {
+    if !s.starts_with("id-") {
+        return Err("expected `id-N`")
+    }
+    match s.slice(3, s.len()).parse_int() {
+        Some(n) => Ok(Id { n }),
+        None => Err("expected `id-N`"),
+    }
+}
+|} in
+    out "convert-json"
+      ("use json\n\n" ^ ios ^ {|
+struct Port {
+    name: Str,
+    target: IntOrString,
+    alt: Option[IntOrString],
+    all: List[IntOrString],
+}
+
+fn main(root: Root) {
+    let p = Port { name: "web", target: Int(80), alt: Some(Str("http")), all: [Int(1), Str("x")] }
+    let s = json.encode(p)
+    root.stdout.print(s)
+    let back: Result[Port, Str] = json.decode(s)
+    root.stdout.print("{back == Ok(p)}")
+    let bad: Result[Port, Str] = json.decode("\{\"name\": \"a\", \"target\": true, \"all\": [1, 2.5]\}")
+    root.stdout.print("{bad}")
+    let deep: Result[Port, Str] = json.decode("\{\"name\": \"a\", \"target\": 1, \"all\": [1, 2.5]\}")
+    root.stdout.print("{deep}")
+    let miss: Result[Port, Str] = json.decode("\{\"name\": \"a\", \"all\": []\}")
+    root.stdout.print("{miss}")
+    let top: Result[IntOrString, Str] = json.decode("[]")
+    root.stdout.print("{top}")
+    root.stdout.print("{json.to_value(Str("v"))}")
+    root.stdout.print(json.encode(ios_value(Int(3))))
+}
+|})
+      "{\"name\":\"web\",\"target\":80,\"alt\":\"http\",\"all\":[1,\"x\"]}\ntrue\nErr(\"`target`: expected an integer or a string\")\nErr(\"`all[1]`: expected an integer or a string\")\nErr(\"`target` is missing\")\nErr(\"expected an integer or a string\")\nStr(\"v\")\n3\n";
+    out "convert-yaml"
+      ("use json\nuse yaml\n\n" ^ ios ^ idt ^ {|
+struct Spec {
+    port: IntOrString,
+    id: Id,
+    ids: Map[Str, Id],
+}
+
+fn main(root: Root) {
+    let s = Spec { port: Str("http"), id: Id { n: 4 }, ids: map() }
+    let y = yaml.encode(s)
+    root.stdout.print(y)
+    let back: Result[Spec, Str] = yaml.decode(y)
+    root.stdout.print("{back == Ok(s)}")
+    let bad: Result[Spec, Str] = yaml.decode("port: 1\nid: id-1\nids:\n  a: x\n")
+    root.stdout.print("{bad}")
+}
+|})
+      "port: http\nid: id-4\nids: {}\n\ntrue\nErr(\"`ids.a`: expected `id-N`\")\n";
+    out "convert-sql"
+      ("use sql\n\n" ^ idt ^ {|
+struct Row {
+    id: Id,
+    other: Option[Id],
+    name: Str,
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let db = sql.memory()?
+    db.exec("CREATE TABLE t (id TEXT, other TEXT, name TEXT)")?
+    db.exec("INSERT INTO t VALUES (?, ?, ?)", sql.values(Row { id: Id { n: 7 }, other: None, name: "a" }))?
+    db.exec("INSERT INTO t VALUES (?, ?, ?)", sql.values(Row { id: Id { n: 8 }, other: Some(Id { n: 9 }), name: "b" }))?
+    db.exec("INSERT INTO t VALUES ('x', NULL, 'c')")?
+    let rows: List[Row] = db.all("SELECT * FROM t WHERE name != 'c' ORDER BY name")?
+    root.stdout.print("{rows}")
+    let raw = db.query("SELECT other FROM t WHERE name = 'b'")?
+    root.stdout.print("{raw[0].values}")
+    let bad: Result[Option[Row], IoError] = db.one("SELECT * FROM t WHERE name = 'c'")
+    root.stdout.print("{bad}")
+    Ok(())
+}
+|})
+      "[Row { id: Id { n: 7 }, other: None, name: \"a\" }, Row { id: Id { n: 8 }, other: Some(Id { n: 9 }), name: \"b\" }]\n[Text(\"id-9\")]\nErr(Failed(\"sql: column `id` for `Row.id`: expected `id-N`\"))\n";
+    (* a representation that has its own: C through D through Str, inside a
+       type that holds itself *)
+    out "convert-chain"
+      ("use json\n\n" ^ {|struct C {
+    n: Int,
+}
+
+struct D {
+    n: Int,
+}
+
+@encode
+fn c_d(x: C) -> D {
+    D { n: x.n }
+}
+
+@decode
+fn c_from(x: D) -> Result[C, Str] {
+    if x.n < 0 { Err("negative") } else { Ok(C { n: x.n }) }
+}
+
+@encode
+fn d_text(x: D) -> Str {
+    "{x.n}"
+}
+
+@decode
+fn d_from(s: Str) -> Result[D, Str] {
+    match s.parse_int() {
+        Some(n) => Ok(D { n }),
+        None => Err("digits"),
+    }
+}
+
+enum Tree {
+    Leaf(C),
+    Node(List[Tree]),
+}
+
+fn main(root: Root) {
+    let t = Node([Leaf(C { n: 1 }), Node([Leaf(C { n: 2 })])])
+    let s = json.encode(t)
+    root.stdout.print(s)
+    let b: Result[Tree, Str] = json.decode(s)
+    root.stdout.print("{b == Ok(t)}")
+    let e: Result[Tree, Str] = json.decode("\{\"Node\": [\{\"Leaf\": \"x\"\}]\}")
+    root.stdout.print("{e}")
+    let n: Result[Tree, Str] = json.decode("\{\"Leaf\": \"-1\"\}")
+    root.stdout.print("{n}")
+}
+|})
+      "{\"Node\":[{\"Leaf\":\"1\"},{\"Node\":[{\"Leaf\":\"2\"}]}]}\ntrue\nErr(\"`Node[0].Leaf`: digits\")\nErr(\"`Leaf`: negative\")\n";
+    (* one direction only: the other is E0212, naming the attribute *)
+    let enc_only = "use json\nuse sql\n\nstruct Id {\n    n: Int,\n}\n\n@encode\nfn id_text(x: Id) -> Str {\n    \"{x.n}\"\n}\n\nstruct Row {\n    id: Id,\n}\n\n" in
+    out "convert-encode-only" (enc_only ^ "fn main(root: Root) {\n    root.stdout.print(json.encode([Id { n: 1 }]))\n    root.stdout.print(\"{sql.values(Row { id: Id { n: 2 } })}\")\n}\n") "[\"1\"]\n[Text(\"2\")]\n";
+    says "convert-no-decode" (enc_only ^ "fn main() {\n    let x: Result[Id, Str] = json.decode(\"1\")\n}\n") "E0212" "`json.decode` cannot convert `Id`: it has no `@decode` function";
+    says "convert-no-decode-note" (enc_only ^ "fn main() {\n    let x: Result[Id, Str] = json.decode(\"1\")\n}\n") "E0212" "add a `@decode` function beside `Id`: `fn(Str) -> Result[Id, Str]`";
+    says "convert-no-decode-inside" (enc_only ^ "fn main() {\n    let x: Result[List[Id], Str] = json.decode(\"1\")\n}\n") "E0212" "it holds `Id`, which has no `@decode` function";
+    says "convert-no-decode-sql" (enc_only ^ "fn f(db: sql.Db) {\n    let x: Result[List[Row], IoError] = db.all(\"\")\n}\n\nfn main() {}\n") "E0212" "`db.all` cannot convert `Row`: it holds `Id`, which has no `@decode` function";
+    says "convert-no-encode" ("use json\n\nstruct Id {\n    n: Int,\n}\n\n@decode\nfn id_from(n: Int) -> Result[Id, Str] {\n    Ok(Id { n })\n}\n\nfn main() {\n    let _ = json.encode(Id { n: 1 })\n}\n") "E0212" "add an `@encode` function beside `Id`: `fn(Id) -> Int`";
+    (* a representation the format has no form for *)
+    says "convert-rep-bytes" ("use json\n\nstruct B {\n    n: Int,\n}\n\n@encode\nfn b_bytes(x: B) -> Bytes {\n    \"\".to_bytes()\n}\n\nfn main() {\n    let _ = json.encode(B { n: 1 })\n}\n") "E0212" "it holds `Bytes` through the representation of `B`, which has no JSON form";
+    says "convert-rep-sql" ("use json\nuse sql\n\n" ^ ios ^ "\nstruct Row {\n    p: IntOrString,\n}\n\nfn main() {\n    let _ = sql.values(Row { p: Int(1) })\n}\n") "E0212" "its field `p` is a `IntOrString`, represented as `json.Value`, which is not a column type";
+    (* E0129: the functions' shapes *)
+    let e129 name decl msg = says name ("use json\n\nstruct Id {\n    n: Int,\n}\n\nstruct Box[T] {\n    x: T,\n}\n\n" ^ decl ^ "\nfn main() {}\n") "E0129" msg in
+    e129 "convert-two-params" "@encode\nfn a(x: Id, y: Int) -> Str {\n    \"\"\n}\n" "an `@encode` function takes one parameter, the value it converts: `fn a(x: T) -> R`";
+    e129 "convert-not-own-type" "@encode\nfn b(x: Int) -> Str {\n    \"\"\n}\n" "an `@encode` function takes a struct or enum declared in its module";
+    e129 "convert-generic-type" "@encode\nfn c(x: Box[Int]) -> Str {\n    \"\"\n}\n" "a type with type parameters cannot have `@encode` yet";
+    e129 "convert-generic-fn" "@decode\nfn k[T](x: T) -> Result[Id, Str] {\n    Err(\"\")\n}\n" "a type with type parameters cannot have `@decode` yet";
+    e129 "convert-decode-error-type" "@decode\nfn d(s: Str) -> Result[Id, Int] {\n    Err(1)\n}\n" "a `@decode` function gives a struct or enum declared in its module: `fn d(v: R) -> Result[T, Str]`";
+    e129 "convert-to-itself" "@encode\nfn e(x: Id) -> Id {\n    x\n}\n" "`Id` is converted to another type, and `e` gives `Id` itself";
+    e129 "convert-no-result" "@encode\nfn e(x: Id) {\n}\n" "an `@encode` function gives the representation";
+    e129 "convert-rep-fn" "@encode\nfn m(x: Id) -> fn() -> Int {\n    || 1\n}\n" "the representation of `Id` cannot be a function, which json, yaml and sql do not convert";
+    e129 "convert-twice" "@encode\nfn f(x: Id) -> Str {\n    \"\"\n}\n\n@encode\nfn g(x: Id) -> Str {\n    \"\"\n}\n" "`Id` has two `@encode` functions, `f` and `g`";
+    e129 "convert-two-reps" "@encode\nfn f(x: Id) -> Str {\n    \"\"\n}\n\n@decode\nfn h(s: Int) -> Result[Id, Str] {\n    Err(\"\")\n}\n" "`f` gives `Str`, but `h` takes `Int`";
+    e129 "convert-mut" "@encode\nfn f(mut x: Id) -> Str {\n    \"\"\n}\n" "takes one parameter";
+    e129 "convert-cycle" "struct B {\n    id: Id,\n}\n\n@encode\nfn f(x: Id) -> List[B] {\n    []\n}\n" "the representation of `Id`, `List[B]`, holds `Id` again: converting it would never end";
+    (* in a module the functions are `pub`: the conversions call them from json's *)
+    let lib = "pub struct Id {\n    n: Int,\n}\n\n@encode\nfn id_text(x: Id) -> Str {\n    \"{x.n}\"\n}\n" in
+    says ~modules:[ ("lib", lib) ] "convert-private" "use json\nuse lib\n\nfn main() {}\n" "E0402" "`id_text` is `@encode`, so it must be `pub`";
+    errs ~modules:[ ("lib", lib) ] "convert-not-own-module" "use json\nuse lib\n\n@encode\nfn t(x: lib.Id) -> Int {\n    x.n\n}\n\nfn main() {}\n" [ "E0402"; "E0129" ];
+    out ~modules:[ ("lib", "pub struct Id {\n    n: Int,\n}\n\n@encode\npub fn id_text(x: Id) -> Str {\n    \"{x.n}\"\n}\n") ] "convert-module" "use json\nuse lib\n\nfn main(root: Root) {\n    root.stdout.print(json.encode(lib.Id { n: 5 }))\n}\n" "\"5\"\n";
+    (* where the attributes go, and what they take *)
+    says "convert-on-field" "struct A {\n    @encode x: Int,\n}\nfn main() {}\n" "E0126" "`@encode` goes on a function";
+    says "convert-on-struct" "@decode\nstruct A {\n    x: Int,\n}\nfn main() {}\n" "E0126" "`@decode` goes on a function";
+    says "convert-on-method" "struct A {\n    x: Int,\n}\n@encode\nfn f(self: A) -> Int {\n    1\n}\nfn main() {}\n" "E0126" "`@encode` goes on a function, not a method";
+    says "convert-on-test" "@encode\ntest \"t\" {}\nfn main() {}\n" "E0126" "a test or bench is never called";
+    says "convert-on-foreign" "foreign \"c\" {\n    @decode fn abs(x: Int32) -> Int32\n}\nfn main() {}\n" "E0126" "`@decode` goes on a function, not a foreign one";
+    says "convert-both" "struct A {\n    x: Int,\n}\n@encode @decode\nfn f(x: A) -> Int {\n    1\n}\nfn main() {}\n" "E0126" "a function cannot be both `@encode` and `@decode`";
+    says "convert-args" "@encode(\"x\")\nfn f(x: Int) -> Int {\n    x\n}\nfn main() {}\n" "E0128" "`@encode` takes no arguments";
+    says "convert-misspelt" "@encod\nfn f(x: Int) -> Int {\n    x\n}\nfn main() {}\n" "E0125" "did you mean `encode`?";
+    errs "convert-with-deprecated" ("use json\n\nstruct Id {\n    n: Int,\n}\n\n@deprecated(\"use id_str\")\n@encode\nfn id_text(x: Id) -> Str {\n    \"\"\n}\n\nfn main() {}\n") [];
+    (let src = "struct Id { n: Int }\n\n// before\n@encode   @deprecated(\"x\") // after\npub fn f(x: Id) -> Int { 1 }\n" in
+     let want = "struct Id {\n    n: Int,\n}\n\n// before\n@encode\n@deprecated(\"x\")  // after\npub fn f(x: Id) -> Int { 1 }\n" in
+     let got = try Fmt.format ~file:"convert-fmt.lmn" src with Diag.Fatal d -> "error: " ^ d.message in
+     ok "convert-fmt" (got = want) (sprintf "got:\n%s\nwant:\n%s" got want);
+     check_fmt "convert-fmt" src ());
+    ok "convert-explained" (List.mem_assoc "E0129" Diag.explanations) "no explanation");
    (* W0003: a use of a deprecated item from another file *)
    (let lib = "@deprecated(\"use load_all\")\npub fn load() -> Int {\n    load() + 0\n}\npub fn load_all() -> Int {\n    load()\n}\npub struct S {\n    @deprecated(\"use y\") x: Int,\n    y: Int,\n}\n@deprecated(\"use S\")\npub struct Old { a: Int }\npub enum E {\n    @deprecated(\"use B\") A,\n    B,\n}\n@deprecated(\"use twice2\")\npub fn twice(self: S) -> Int {\n    self.y * 2\n}\npub fn twice2(self: S) -> Int {\n    self.twice()\n}\n@deprecated(\"use Int\")\npub type Num = Int\n@deprecated(\"use Shape2\")\npub interface Shape {\n    fn area(self) -> Int\n}\n" in
     let modules = [ ("lib", lib) ] in

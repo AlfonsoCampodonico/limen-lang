@@ -22,13 +22,36 @@
 use json
 
 // An int-or-string field (a Service's targetPort, a rollout's maxSurge):
-// a port number, or a name or percentage.
-pub fn port(n: Int) -> json.Value {
-    json.Int(n)
+// a port number, or a name or percentage. In JSON and YAML it is the
+// number or the string.
+pub enum IntOrString {
+    Int(Int),
+    Str(Str),
 }
 
-pub fn port_name(s: Str) -> json.Value {
-    json.Str(s)
+@encode
+pub fn int_or_string_value(x: IntOrString) -> json.Value {
+    match x {
+        Int(n) => json.Int(n),
+        Str(s) => json.Str(s),
+    }
+}
+
+@decode
+pub fn int_or_string_from(v: json.Value) -> Result[IntOrString, Str] {
+    match v {
+        json.Int(n) => Ok(Int(n)),
+        json.Str(s) => Ok(Str(s)),
+        _ => Err("expected an integer or a string"),
+    }
+}
+
+pub fn port(n: Int) -> IntOrString {
+    Int(n)
+}
+
+pub fn port_name(s: Str) -> IntOrString {
+    Str(s)
 }
 
 // APIResource specifies the name of a resource and whether it is namespaced.
@@ -2037,12 +2060,12 @@ pub struct HTTPGetAction {
     // Path to access on the HTTP server.
     path: Option[Str],
     // Name or number of the port to access on the container.
-    port: json.Value,
+    port: IntOrString,
     // Scheme to use for connecting to the host.
     scheme: Option[Str],
 }
 
-pub fn http_get_action(port: json.Value, host: Option[Str] = None, http_headers: Option[List[HTTPHeader]] = None, path: Option[Str] = None, scheme: Option[Str] = None) -> HTTPGetAction {
+pub fn http_get_action(port: IntOrString, host: Option[Str] = None, http_headers: Option[List[HTTPHeader]] = None, path: Option[Str] = None, scheme: Option[Str] = None) -> HTTPGetAction {
     HTTPGetAction { host, http_headers, path, port, scheme }
 }
 
@@ -3111,12 +3134,12 @@ pub struct NetworkPolicyPort {
     // endPort indicates that the range of ports from port to endPort if set, inclusive, should be allowed by the policy.
     @key("endPort") end_port: Option[Int],
     // port represents the port on the given protocol.
-    port: Option[json.Value],
+    port: Option[IntOrString],
     // protocol represents the protocol (TCP, UDP, or SCTP) which traffic must match.
     protocol: Option[Str],
 }
 
-pub fn network_policy_port(end_port: Option[Int] = None, port: Option[json.Value] = None, protocol: Option[Str] = None) -> NetworkPolicyPort {
+pub fn network_policy_port(end_port: Option[Int] = None, port: Option[IntOrString] = None, protocol: Option[Str] = None) -> NetworkPolicyPort {
     NetworkPolicyPort { end_port, port, protocol }
 }
 
@@ -4939,36 +4962,36 @@ pub fn role_ref(kind: Str, name: Str, api_group: Option[Str] = None) -> RoleRef 
 // Spec to control the desired behavior of daemon set rolling update.
 pub struct RollingUpdateDaemonSet {
     // The maximum number of nodes with an existing available DaemonSet pod that can have an updated DaemonSet pod during during an update.
-    @key("maxSurge") max_surge: Option[json.Value],
+    @key("maxSurge") max_surge: Option[IntOrString],
     // The maximum number of DaemonSet pods that can be unavailable during the update.
-    @key("maxUnavailable") max_unavailable: Option[json.Value],
+    @key("maxUnavailable") max_unavailable: Option[IntOrString],
 }
 
-pub fn rolling_update_daemon_set(max_surge: Option[json.Value] = None, max_unavailable: Option[json.Value] = None) -> RollingUpdateDaemonSet {
+pub fn rolling_update_daemon_set(max_surge: Option[IntOrString] = None, max_unavailable: Option[IntOrString] = None) -> RollingUpdateDaemonSet {
     RollingUpdateDaemonSet { max_surge, max_unavailable }
 }
 
 // Spec to control the desired behavior of rolling update.
 pub struct RollingUpdateDeployment {
     // The maximum number of pods that can be scheduled above the desired number of pods.
-    @key("maxSurge") max_surge: Option[json.Value],
+    @key("maxSurge") max_surge: Option[IntOrString],
     // The maximum number of pods that can be unavailable during the update.
-    @key("maxUnavailable") max_unavailable: Option[json.Value],
+    @key("maxUnavailable") max_unavailable: Option[IntOrString],
 }
 
-pub fn rolling_update_deployment(max_surge: Option[json.Value] = None, max_unavailable: Option[json.Value] = None) -> RollingUpdateDeployment {
+pub fn rolling_update_deployment(max_surge: Option[IntOrString] = None, max_unavailable: Option[IntOrString] = None) -> RollingUpdateDeployment {
     RollingUpdateDeployment { max_surge, max_unavailable }
 }
 
 // RollingUpdateStatefulSetStrategy is used to communicate parameter for RollingUpdateStatefulSetStrategyType.
 pub struct RollingUpdateStatefulSetStrategy {
     // The maximum number of pods that can be unavailable during the update.
-    @key("maxUnavailable") max_unavailable: Option[json.Value],
+    @key("maxUnavailable") max_unavailable: Option[IntOrString],
     // Partition indicates the ordinal at which the StatefulSet should be partitioned for updates.
     partition: Option[Int],
 }
 
-pub fn rolling_update_stateful_set_strategy(max_unavailable: Option[json.Value] = None, partition: Option[Int] = None) -> RollingUpdateStatefulSetStrategy {
+pub fn rolling_update_stateful_set_strategy(max_unavailable: Option[IntOrString] = None, partition: Option[Int] = None) -> RollingUpdateStatefulSetStrategy {
     RollingUpdateStatefulSetStrategy { max_unavailable, partition }
 }
 
@@ -5458,10 +5481,10 @@ pub struct ServicePort {
     // The IP protocol for this port.
     protocol: Option[Str],
     // Number or name of the port to access on the pods targeted by the service.
-    @key("targetPort") target_port: Option[json.Value],
+    @key("targetPort") target_port: Option[IntOrString],
 }
 
-pub fn service_port(port: Int, app_protocol: Option[Str] = None, name: Option[Str] = None, node_port: Option[Int] = None, protocol: Option[Str] = None, target_port: Option[json.Value] = None) -> ServicePort {
+pub fn service_port(port: Int, app_protocol: Option[Str] = None, name: Option[Str] = None, node_port: Option[Int] = None, protocol: Option[Str] = None, target_port: Option[IntOrString] = None) -> ServicePort {
     ServicePort { app_protocol, name, node_port, port, protocol, target_port }
 }
 
@@ -5871,10 +5894,10 @@ pub struct TCPSocketAction {
     // Optional: Host name to connect to, defaults to the pod IP.
     host: Option[Str],
     // Number or name of the port to access on the container.
-    port: json.Value,
+    port: IntOrString,
 }
 
-pub fn tcp_socket_action(port: json.Value, host: Option[Str] = None) -> TCPSocketAction {
+pub fn tcp_socket_action(port: IntOrString, host: Option[Str] = None) -> TCPSocketAction {
     TCPSocketAction { host, port }
 }
 

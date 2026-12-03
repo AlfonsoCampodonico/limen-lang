@@ -57,6 +57,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <caml/address_class.h>
 #include <caml/alloc.h>
 #include <caml/callback.h>
 #include <caml/memory.h>
@@ -189,6 +190,10 @@ static value limen_result(int status, int64_t *w, int nw, int64_t *slots, int no
    doubles, 7 four doubles, 8 a struct returned through memory (16 words).
    The words are the result's bytes in memory order. Status 1: a callback
    failed and the call was abandoned. */
+/* Whether a string is still in the minor heap, where the next collection
+   would move it. */
+value limen_ffi_is_young(value s) { return Val_bool(Is_young(s)); }
+
 value limen_ffi_call(value fn, value ints, value floats, value kind, value copy) {
   CAMLparam5(fn, ints, floats, kind, copy);
   int64_t iv[NI] = { 0 };

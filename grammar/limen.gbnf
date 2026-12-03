@@ -26,7 +26,7 @@ isep    ::= ws "," ws | sp "\n" ws
 stsep   ::= sp (";" | "\n") ws
 
 # ---------- items ----------
-top      ::= use | (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias) | test | bench | foreign
+top      ::= use | (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias) | (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | test | bench | foreign
 use      ::= "use" sp1 ident
 # another name for a type: `type Pair[T] = (T, T)`
 alias    ::= "type" sp1 ident sp generics? sp "=" sp type
@@ -42,6 +42,11 @@ tparams  ::= "(" ws (tparam (isep tparam)* (ws ",")?)? ws ")" sp
 tparam   ::= param | ident sp ":" sp "virtual" sp1 "Clock"
 fn       ::= "fn" sp1 ident sp bgenerics? sp "(" ws (dparam (isep dparam)* (ws ",")?)? ws ")" (sp "->" sp type)? sp block
 # a parameter with a default value, a constant: `sep: Str = ", "`
+# a function marked `@encode` or `@decode`, which is not a method: its first
+# parameter is not `self`
+convfn   ::= "fn" sp1 ident sp bgenerics? sp "(" ws (nsparam (isep dparam)* (ws ",")?)? ws ")" (sp "->" sp type)? sp block
+nsparam  ::= ("mut" sp1)? nself sp ":" sp type (sp "=" ws dvalue)?
+nself    ::= [A-Za-rt-z_] [A-Za-z0-9_]* | "s" ([A-Za-df-z0-9_] [A-Za-z0-9_]*)? | "se" ([A-Za-km-z0-9_] [A-Za-z0-9_]*)? | "sel" ([A-Za-eg-z0-9_] [A-Za-z0-9_]*)? | "self" [A-Za-z0-9_]+
 dparam   ::= "mut" sp1 param | param (sp "=" ws dvalue)?
 dvalue   ::= "-"? (float | int) | plainstr | "true" | "false" | "None" | "(" ws ")" | "[" ws "]"
 # C functions from a library: signatures only, one per line, and C structs.
@@ -73,12 +78,14 @@ enum     ::= "enum" sp1 ident sp bgenerics? sp "{" ws (variant (isep variant)* (
 variant  ::= (dep sp1)? ident (sp "(" ws type (isep type)* (ws ",")? ws ")")?
 
 # ---------- attributes ----------
-# Only the two the compiler knows, each with one plain one-line string:
-# `@deprecated("msg")` before a declaration (on its line or the lines
-# above), a field or a variant; `@key("k")` before a field, with no `as`.
-# Each at most once.
+# Only the four the compiler knows: `@deprecated("msg")` before a
+# declaration (on its line or the lines above), a field or a variant;
+# `@key("k")` before a field, with no `as`, each with one plain one-line
+# string; `@encode` or `@decode`, without arguments, before a function that
+# is not a method. Each at most once.
 dep      ::= "@deprecated(" fkey ")"
 key      ::= "@key(" fkey ")"
+conv     ::= "@encode" | "@decode"
 asep     ::= sp1 | sp "\n" ws
 
 # ---------- types ----------

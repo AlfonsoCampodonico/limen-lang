@@ -1,0 +1,9 @@
+// a type of another module, converted through its `pub` functions
+use json
+use lib
+
+fn main(root: Root) {
+    root.stdout.print(json.encode(lib.Id { n: 1 }))
+    let back: Result[lib.Id, Str] = json.decode("\"12\"")
+    root.stdout.print("{back}")
+}

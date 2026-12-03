@@ -1417,7 +1417,19 @@ struct Attr {
 }
 
 fn attr_usage(name: Str) -> Str {
-    if name == "key" { "`@key` takes one string: `@key(\"name\")`" } else { "`@deprecated` takes one string: `@deprecated(\"message\")`" }
+    if name == "key" {
+        "`@key` takes one string: `@key(\"name\")`"
+    } else if is_convert(name) {
+        "`@{name}` takes no arguments"
+    } else {
+        "`@deprecated` takes one string: `@deprecated(\"message\")`"
+    }
+}
+
+// `@encode` and `@decode` mark the functions that convert a type to and
+// from its representation (SPEC 19, json): no arguments
+fn is_convert(name: Str) -> Bool {
+    name == "encode" || name == "decode"
 }
 
 fn edit_distance(a: Str, b: Str) -> Int {
@@ -1501,11 +1513,12 @@ fn parse_attrs(p: Parser) -> Parsed[List[Attr]] {
                 return Err(error("E0003", p.span_of(at), "an attribute is `@` and its name, as in `@deprecated(\"message\")`"))
             },
         }
-        if name != "deprecated" && name != "key" {
-            let near = ["deprecated", "key"].filter(|k| edit_distance(name, k) <= 2)
+        let known = ["deprecated", "key", "encode", "decode"]
+        if !known.contains(name) {
+            let near = known.filter(|k| edit_distance(name, k) <= 2)
             let e = error("E0125", both, "unknown attribute `@{name}`")
             let e = if near.is_empty() { e } else { e.note("did you mean `{near[0]}`?") }
-            return Err(e.note("the attributes are `@deprecated(\"message\")` and `@key(\"name\")`"))
+            return Err(e.note("the attributes are `@deprecated(\"message\")`, `@key(\"name\")`, `@encode` and `@decode`"))
         }
         let q = q.skip()
         let (args, hi, q) = if q.is_sym("(") && !q.nl() {
@@ -1515,7 +1528,13 @@ fn parse_attrs(p: Parser) -> Parsed[List[Attr]] {
             ([], nt.hi, q)
         }
         let a = Attr { name, span: { p.span_of(at) with hi }, args }
-        let _ = attr_string(p, a)?
+        if is_convert(name) {
+            if !args.is_empty() {
+                return Err(error("E0128", a.span, attr_usage(name)))
+            }
+        } else {
+            let _ = attr_string(p, a)?
+        }
         if attrs.any(|b| b.name == name) {
             return Err(error("E0127", a.span, "`@{name}` is given twice").note("an attribute is given at most once on one declaration"))
         }
@@ -1528,6 +1547,9 @@ fn parse_attrs(p: Parser) -> Parsed[List[Attr]] {
 // What attributes are on, for checking where each may go.
 enum Place {
     AtFn,
+    // a function whose first parameter is `self`
+    AtFnMethod,
+    AtForeignFn,
     AtTest,
     AtStruct,
     AtEnum,
@@ -1545,12 +1567,35 @@ enum Place {
 struct Applied {
     deprecated: Option[(Str, ast.Span)],
     key: Option[(Str, ast.Span, ast.Span)],
+    convert: Option[(Str, ast.Span)],
+}
+
+// `@encode` or `@decode` `a` on `place`: a plain function, one of them.
+fn convert_attr(place: Place, conv: Option[(Str, ast.Span)], a: Attr) -> Result[Option[(Str, ast.Span)], ParseError] {
+    let here = "`@{a.name}` goes on a function"
+    match place {
+        AtFn => match conv {
+            Some(_) => Err(error("E0126", a.span, "a function cannot be both `@encode` and `@decode`")),
+            None => Ok(Some((a.name, a.span))),
+        },
+        AtFnMethod => {
+            let example = if a.name == "encode" { "fn id_text(x: Id) -> Str" } else { "fn id_from(s: Str) -> Result[Id, Str]" }
+            Err(error("E0126", a.span, here + ", not a method").note("declare a plain function, as in `@{a.name} {example}`"))
+        },
+        AtForeignFn => Err(error("E0126", a.span, here + ", not a foreign one")),
+        AtTest => Err(error("E0126", a.span, here).note("a test or bench is never called")),
+        _ => Err(error("E0126", a.span, here)),
+    }
 }
 
 fn apply_attrs(p: Parser, place: Place, attrs: List[Attr]) -> Result[Applied, ParseError] {
     let not_here = "`@deprecated` goes on a function, a type, a field or a variant"
-    let mut out = Applied { deprecated: None, key: None }
+    let mut out = Applied { deprecated: None, key: None, convert: None }
     for a in attrs {
+        if is_convert(a.name) {
+            out = { out with convert: convert_attr(place, out.convert, a)? }
+            continue
+        }
         let (s, sp) = attr_string(p, a)?
         if a.name == "key" {
             match place {
@@ -1591,8 +1636,17 @@ fn attach(p: Parser, attrs: List[Attr], item: ast.Item) -> Result[ast.Item, Pars
     }
     match item {
         IFn(d) => {
-            let a = apply_attrs(p, if d.test.is_some() { AtTest } else { AtFn }, attrs)?
-            Ok(IFn({ d with deprecated: a.deprecated }))
+            let place = if d.test.is_some() {
+                AtTest
+            } else if d.foreign.is_some() {
+                AtForeignFn
+            } else if !d.params.is_empty() && d.params[0].name == "self" {
+                AtFnMethod
+            } else {
+                AtFn
+            }
+            let a = apply_attrs(p, place, attrs)?
+            Ok(IFn({ d with deprecated: a.deprecated, convert: a.convert }))
         },
         IStruct(s) => {
             let a = apply_attrs(p, AtStruct, attrs)?
@@ -1665,6 +1719,7 @@ fn parse_test(p: Parser, kind: Str, number: Int) -> Parsed[ast.FnDecl] {
         bounds: [],
         foreign: None,
         deprecated: None,
+        convert: None,
     }
     Ok((d, p))
 }
@@ -1735,6 +1790,7 @@ fn parse_fn(p: Parser) -> Parsed[ast.Item] {
         bounds: bounds(gs),
         foreign: None,
         deprecated: None,
+        convert: None,
     }
     Ok((IFn(d), p))
 }
@@ -1992,6 +2048,7 @@ fn foreign_fn(p: Parser, lib: Str, public: Bool, blocking: Bool) -> Parsed[ast.I
         bounds: [],
         foreign: Some(ast.Foreign { lib, sym, variadic: sig.variadic, trusted: false, blocking }),
         deprecated: None,
+        convert: None,
     }
     Ok((IFn(d), p))
 }
