@@ -108,8 +108,8 @@ fn labels() -> Map[Str, Str] {
     m
 }
 
-// With `uid`, an apply is for that very namespace: the API server answers
-// 409 when the one there now is another, or there is none.
+// With `uid`, an apply is for that very namespace: the API server refuses
+// it (422) when the one there now is another, and (409) when there is none.
 fn namespace(s: Sandbox, uid: Option[Str] = None) -> k8s.Namespace {
     k8s.namespace(metadata: Some(k8s.object_meta(
         name: Some(namespace_name(s)),
