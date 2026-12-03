@@ -52,7 +52,7 @@ struct Plain {
     x: Int,
 }
 
-fn compare(a: Handle, b: Handle) -> Int {
+fn compare(a: Handle, b: Handle) -> Int32 {
     0
 }
 
@@ -64,7 +64,7 @@ fn plain(n: Int) -> Int {
     n
 }
 
-fn generic[T](a: Handle, b: Handle) -> Int {
+fn generic[T](a: Handle, b: Handle) -> Int32 {
     0
 }
 
@@ -80,7 +80,7 @@ fn calls(foreign: Foreign, h: Handle) {
     qsort(foreign, h, 1, 8, compare)
     qsort(foreign, h, 1, 8, |x, y| 0)
     qsort(foreign, h, 1, 8, generic)
-    let k = 1
+    let k: Int32 = 1
     qsort(foreign, h, 1, 8, |x, y| k)
     each(foreign, twice, 3)
     each(foreign, plain, 3)

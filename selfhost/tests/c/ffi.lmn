@@ -20,26 +20,26 @@ foreign "c" {
     fn pick(f: fn(Bool, Int32) -> Handle, g: fn(Str) -> Float) -> Bool
 }
 
-fn cmp(a: Handle, b: Handle) -> Int {
-    a.addr - b.addr
+fn cmp(a: Handle, b: Handle) -> Int32 {
+    (a.addr - b.addr).to_int32()
 }
 
-fn cmp_reading(f: Foreign, a: Handle, b: Handle) -> Int {
-    f.copy(a, 1)[0] - f.copy(b, 1)[0]
+fn cmp_reading(f: Foreign, a: Handle, b: Handle) -> Int32 {
+    (f.copy(a, 1)[0] - f.copy(b, 1)[0]).to_int32()
 }
 
 fn done() {
 }
 
-fn handler(n: Int) {
+fn handler(n: Int32) {
 }
 
 fn check(n: Int) -> Bool {
     n > 0
 }
 
-fn choose(b: Bool, n: Int) -> Handle {
-    Handle { addr: n }
+fn choose(b: Bool, n: Int32) -> Handle {
+    Handle { addr: n.to_int() }
 }
 
 fn measure(s: Str) -> Float {

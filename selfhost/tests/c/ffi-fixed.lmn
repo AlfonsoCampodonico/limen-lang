@@ -1,0 +1,29 @@
+// The fixed-size integers cross to C as intN_t and uintN_t: struct
+// fields, arguments, results, callbacks, out- and mut parameters.
+foreign "limentest" {
+    struct Fixed { a: Int8, b: UInt8, c: Int16, d: UInt16, e: Int32, f: UInt32, g: UInt64 }
+    fn vt_fixed(x: Fixed) -> Fixed
+    fn vt_fixed_args(a: Int8, b: UInt8, c: Int16, d: UInt16, e: Int32, f: UInt32, g: UInt64) -> Int
+    fn vt_neg8(x: Int8) -> Int8
+    fn vt_dec16(x: UInt16) -> UInt16
+    fn vt_fixed_cb(f: fn(Int8, UInt16) -> Int16, x: Int8) -> Int16
+    fn vt_fixed_out(a: Out[Int8], b: Out[UInt16], c: Out[Int32])
+    fn vt_fixed_bump(mut x: Int16, mut y: UInt8)
+}
+
+fn mix(a: Int8, b: UInt16) -> Int16 {
+    a.to_int16() * 100 + b.to_int16()
+}
+
+fn main(root: Root) {
+    let f = root.foreign
+    let out = root.stdout
+    out.print("{vt_fixed(f, Fixed { a: -128, b: 255, c: -20000, d: 0, e: -2147483648, f: 4294967295, g: 0 })}")
+    out.print("{vt_fixed_args(f, -1, 255, -32768, 65535, 2147483647, 4294967295, (-1).to_uint64())}")
+    out.print("{vt_neg8(f, -128)} {vt_neg8(f, 5)} {vt_dec16(f, 0)} {vt_fixed_cb(f, mix, -3)}")
+    out.print("{vt_fixed_out(f)}")
+    let mut x: Int16 = 32767
+    let mut y: UInt8 = 255
+    vt_fixed_bump(f, mut x, mut y)
+    out.print("{x} {y}")
+}

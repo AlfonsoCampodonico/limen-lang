@@ -117,7 +117,7 @@ fn main(root: Root) {
         0
     })
     out.print("{r} {s}")
-    let mut ex = 0
+    let mut ex: Int32 = 0
     let fr = frexp(root.foreign, 8.0, mut ex)
     let mut divs = [Div { quot: 1, rem: 2 }]
     let mut h = Handle { addr: 0 }

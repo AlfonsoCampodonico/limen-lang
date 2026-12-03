@@ -1,0 +1,25 @@
+// The fixed-size integers as sql columns.
+use sql
+
+struct R {
+    a: Int8,
+    b: UInt16,
+    c: Int32,
+    d: UInt64,
+    e: Option[UInt8],
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let db = sql.memory()?
+    db.exec("CREATE TABLE r (a INTEGER, b INTEGER, c INTEGER, d INTEGER, e INTEGER)", [])?
+    db.exec("INSERT INTO r VALUES (?, ?, ?, ?, ?)", sql.values(R { a: -128, b: 65535, c: -2147483648, d: (-1).to_uint64(), e: None }))?
+    let all: List[R] = db.all("SELECT * FROM r", [])?
+    for x in all {
+        root.stdout.print("{x.a} {x.b} {x.c} {x.d} {x.e}")
+    }
+    let bad: Result[List[R], IoError] = db.all("SELECT 128 AS a, b, c, d, e FROM r", [])
+    root.stdout.print("{bad}")
+    let bad2: Result[List[R], IoError] = db.all("SELECT a, b, c, d, 'x' AS e FROM r", [])
+    root.stdout.print("{bad2}")
+    Ok(())
+}

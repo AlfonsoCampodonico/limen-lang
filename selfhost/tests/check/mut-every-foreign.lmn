@@ -9,7 +9,7 @@ foreign "c" {
 
 fn main(root: Root) {
     let out = root.stdout
-    let mut e = 0
+    let mut e: Int32 = 0
     let m = frexp(root.foreign, 8.0, mut e)
     let mut d = Div { quot: 0, rem: 0 }
     let mut h = Handle { addr: 0 }

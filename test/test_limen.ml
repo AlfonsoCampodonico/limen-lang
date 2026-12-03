@@ -502,6 +502,117 @@ let () =
     "inc 3\nneg -2\n";
   out "sql-rows" "use sql\n\nstruct Todo {\n    id: Int,\n    title: Str,\n    done: Bool,\n    note: Option[Str],\n    score: Float,\n}\n\nfn main(root: Root) -> Result[(), IoError] {\n    let db = sql.memory()?\n    db.exec(\"CREATE TABLE todos (id INTEGER PRIMARY KEY, title TEXT, done INTEGER, note TEXT, score REAL)\", [])?\n    let t = Todo { id: 1, title: \"write\", done: false, note: None, score: 2.5 }\n    db.exec(\"INSERT INTO todos VALUES (?, ?, ?, ?, ?)\", sql.values(t))?\n    db.exec(\"INSERT INTO todos VALUES (?, ?, ?, ?, ?)\", sql.values(Todo { id: 2, title: \"ship\", done: true, note: Some(\"soon\"), score: 3.0 }))?\n    let all: List[Todo] = db.all(\"SELECT * FROM todos ORDER BY id\", [])?\n    for x in all {\n        root.stdout.print(\"{x.id} {x.title} {x.done} {x.note ?? \"-\"} {x.score}\")\n    }\n    let one: Option[Todo] = db.one(\"SELECT * FROM todos WHERE id = ?\", [sql.Int(2)])?\n    root.stdout.print(\"{one.map(|t| t.title) ?? \"none\"}\")\n    let none: Option[Todo] = db.one(\"SELECT * FROM todos WHERE id = 9\", [])?\n    root.stdout.print(\"{none.is_none()}\")\n    for row in db.query(\"SELECT * FROM todos\", [])? {\n        let t: Todo = sql.decode(row)?\n        root.stdout.print(t.title)\n    }\n    let bad: Result[List[Todo], IoError] = db.all(\"SELECT id, title FROM todos\", [])\n    root.stdout.print(\"{bad}\")\n    let nul: Result[List[Todo], IoError] = db.all(\"SELECT id, NULL AS title, done, note, score FROM todos\", [])\n    root.stdout.print(\"{nul}\")\n    let wrong: Result[List[Todo], IoError] = db.all(\"SELECT id, title, 'x' AS done, note, score FROM todos\", [])\n    root.stdout.print(\"{wrong}\")\n    Ok(())\n}\n"
     "1 write false - 2.5\n2 ship true soon 3.0\nship\ntrue\nwrite\nship\nErr(Failed(\"sql: no column `done` for `Todo.done`; the row has id, title\"))\nErr(Failed(\"sql: column `title` is NULL, but `Todo.title` is not an Option\"))\nErr(Failed(\"sql: column `done` holds text, but `Todo.done` is a `Bool` (stored as 0 or 1)\"))\n";
+  (* the fixed-size integers in json, yaml, protobuf and sql: numbers, refused
+     out of range; a UInt64 past the largest Int is a Float in json and yaml *)
+  out "derive-fixed" {|use json
+use yaml
+use protobuf
+
+struct S {
+    @field(1) a: Int8,
+    @field(2) b: Int16,
+    @field(3) c: Int32,
+    @field(4) d: UInt8,
+    @field(5) e: UInt16,
+    @field(6) f: UInt32,
+    @field(7) g: UInt64,
+    @field(8) h: Option[Int8],
+    @field(9) l: List[Int32],
+    @field(10) m: Map[Str, UInt8],
+}
+
+struct P {
+    @field(1) m: Map[Int16, UInt8],
+}
+
+struct T {
+    a: Int8,
+    big: UInt64,
+    small: UInt64,
+}
+
+fn main(io: Root) {
+    match go(io) {
+        Ok(_) => {},
+        Err(e) => io.stdout.print("error: {e}"),
+    }
+}
+
+fn go(io: Root) -> Result[Int, Str] {
+    let mut m: Map[Str, UInt8] = map()
+    m["k"] = 250
+    let mut pm: Map[Int16, UInt8] = map()
+    pm[-5] = 250
+    let pp: P = protobuf.decode(protobuf.encode(P { m: pm }))?
+    io.stdout.print("{pp.m[-5]}")
+    let s = S { a: -128, b: -32768, c: -2147483648, d: 255, e: 65535, f: 4294967295, g: (-1).to_uint64(), h: Some((-1).to_int8()), l: [-1, 2147483647], m }
+    let j = json.encode(s)
+    io.stdout.print(j)
+    let s2: S = json.decode(j)?
+    io.stdout.print(json.encode(s2))
+    let y = yaml.encode(s)
+    io.stdout.print(y)
+    let s3: S = yaml.decode(y)?
+    io.stdout.print(json.encode(s3))
+    let p = protobuf.encode(s)
+    let s4: S = protobuf.decode(p)?
+    io.stdout.print(json.encode(s4))
+    let t = T { a: 1, big: (1 << 63).to_uint64(), small: 5 }
+    let tj = json.encode(t)
+    io.stdout.print(tj)
+    let t2: T = json.decode(tj)?
+    io.stdout.print("{t2.big} {t2.small}")
+    let bad: Result[T, Str] = json.decode("\{\"a\": 128, \"big\": 0, \"small\": 0}")
+    show(io, bad)
+    let bad2: Result[T, Str] = json.decode("\{\"a\": 1, \"big\": -1, \"small\": 0}")
+    show(io, bad2)
+    let bad3: Result[T, Str] = yaml.decode("a: -129\nbig: 0\nsmall: 0\n")
+    show(io, bad3)
+    let bad4: Result[T, Str] = json.decode("\{\"a\": 1, \"big\": 18446744073709551615, \"small\": 0}")
+    match bad4 {
+        Ok(t) => io.stdout.print("{t.big}"),
+        Err(e) => io.stdout.print(e),
+    }
+    let mut s5 = s
+    s5.c = 300
+    let p5 = protobuf.encode(s5)
+    let bad5: Result[S, Str] = protobuf.decode(p5)
+    io.stdout.print("{bad5.is_ok()}")
+    Ok(0)
+}
+
+fn show(io: Root, r: Result[T, Str]) {
+    match r {
+        Ok(_) => io.stdout.print("ok"),
+        Err(e) => io.stdout.print(e),
+    }
+}
+|} "250\n{\"a\":-128,\"b\":-32768,\"c\":-2147483648,\"d\":255,\"e\":65535,\"f\":4294967295,\"g\":18446744073709552000,\"h\":-1,\"l\":[-1,2147483647],\"m\":{\"k\":250}}\n{\"a\":-128,\"b\":-32768,\"c\":-2147483648,\"d\":255,\"e\":65535,\"f\":4294967295,\"g\":18446744073709552000,\"h\":-1,\"l\":[-1,2147483647],\"m\":{\"k\":250}}\na: -128\nb: -32768\nc: -2147483648\nd: 255\ne: 65535\nf: 4294967295\ng: 18446744073709552000.0\nh: -1\nl:\n  - -1\n  - 2147483647\nm:\n  k: 250\n\n{\"a\":-128,\"b\":-32768,\"c\":-2147483648,\"d\":255,\"e\":65535,\"f\":4294967295,\"g\":18446744073709552000,\"h\":-1,\"l\":[-1,2147483647],\"m\":{\"k\":250}}\n{\"a\":-128,\"b\":-32768,\"c\":-2147483648,\"d\":255,\"e\":65535,\"f\":4294967295,\"g\":18446744073709552000,\"h\":-1,\"l\":[-1,2147483647],\"m\":{\"k\":250}}\n{\"a\":1,\"big\":9223372036854776000,\"small\":5}\n9223372036854775808 5\n`a`: expected a whole number from -128 to 127, found 128\n`big`: expected a whole number from 0 to 18446744073709551615, found -1\n`a`: expected a whole number from -128 to 127, found -129\n18446744073709551615\ntrue\n";
+  out "sql-fixed" {|use sql
+
+struct R {
+    a: Int8,
+    b: UInt16,
+    c: Int32,
+    d: UInt64,
+    e: Option[UInt8],
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let db = sql.memory()?
+    db.exec("CREATE TABLE r (a INTEGER, b INTEGER, c INTEGER, d INTEGER, e INTEGER)", [])?
+    db.exec("INSERT INTO r VALUES (?, ?, ?, ?, ?)", sql.values(R { a: -128, b: 65535, c: -2147483648, d: (-1).to_uint64(), e: None }))?
+    let all: List[R] = db.all("SELECT * FROM r", [])?
+    for x in all {
+        root.stdout.print("{x.a} {x.b} {x.c} {x.d} {x.e}")
+    }
+    let bad: Result[List[R], IoError] = db.all("SELECT 128 AS a, b, c, d, e FROM r", [])
+    root.stdout.print("{bad}")
+    let bad2: Result[List[R], IoError] = db.all("SELECT a, b, c, d, 'x' AS e FROM r", [])
+    root.stdout.print("{bad2}")
+    Ok(())
+}
+|} "-128 65535 -2147483648 18446744073709551615 None\nErr(Failed(\"sql: column `a` holds 128, but `R.a` is an `Int8`, from -128 to 127\"))\nErr(Failed(\"sql: column `e` holds text, but `R.e` is a `UInt8`\"))\n";
   errs "sql-rows-generic" "use sql\n\nfn get[T](db: sql.Db) -> Result[List[T], IoError] {\n    db.all(\"SELECT 1\", [])\n}\n\nfn main(root: Root) {}\n" [ "E0212" ];
   errs "sql-rows-not-struct" "use sql\n\nfn get(r: sql.Row) -> Result[(Int, Str), IoError] {\n    sql.decode(r)\n}\n\nfn main(root: Root) {}\n" [ "E0212" ];
   out "arith" (main_wrap "    out.print(\"{1 + 2 * 3} {7 / 2} {7 % 3} {2.5 * 2.0} {-(4)}\")") "7 3 1 5.0 -4\n";
@@ -1165,6 +1276,54 @@ fn main(root: Root) {
   out "uint-match" "fn main(root: Root) {\n    let b: UInt8 = 255\n    let s = match b {\n        0 => \"zero\",\n        255 => \"top\",\n        _ => \"other\",\n    }\n    root.stdout.print(s)\n}\n" "top\n";
   errs "uint-pattern-too-big" "fn main(root: Root) {\n    let b: UInt8 = 1\n    match b {\n        256 => (),\n        _ => (),\n    }\n}\n" [ "E0201" ];
   errs "uint-pattern-negative" "fn main(root: Root) {\n    let b: UInt8 = 1\n    match b {\n        -1 => (),\n        _ => (),\n    }\n}\n" [ "E0201" ];
+  (* ---------- Int8 to Int32: wrapping signed arithmetic; Int64 is Int ---------- *)
+  out "int-signed" {|fn half(x: Int16) -> Int16 {
+    x / 2
+}
+
+fn neg() -> Int8 {
+    -128
+}
+
+fn main(root: Root) {
+    let a: Int8 = 127
+    let b: Int8 = -128
+    let one: Int8 = 1
+    root.stdout.print("{a + one} {b - one} {a * a} {b / -1} {b % -1} {-b} {~a} {a & 0x0f} {a | 1} {a ^ b}")
+    root.stdout.print("{b >> 1} {b >> 7} {b >> 100} {a >> 100} {one << 7} {one << 8} {a < b} {a > b} {b == -128}")
+    let w: Int32 = 2147483647
+    root.stdout.print("{w + 1} {w * 2} {w.to_int() + 1} {(w + 1).abs()} {b.abs()} {half(-7)} {neg()}")
+    let xs: List[Int16] = [300, -2, 32767]
+    root.stdout.print("{xs} {xs.sort()} {xs.map(|x| x + 1)}")
+    let mut m: Map[Int8, Str] = map()
+    m[a] = "a"
+    m[b] = "b"
+    root.stdout.print("{m.get(b)} {m.keys()}")
+    root.stdout.print("{200.to_int8()} {(-1).to_uint16()} {b.to_uint8()} {b.to_uint64()} {b.to_float()} {a.min(b)} {a.max(b)} {(65535).to_uint16().to_int16()}")
+    let r: Int8 = -127
+    root.stdout.print("{r.rotate_left(1)} {r.rotate_right(1)} {b.to_str()} {b.to_int32()}")
+    let s = match b {
+        -128 => "min",
+        0 => "zero",
+        _ => "other",
+    }
+    root.stdout.print(s)
+    let x: Int64 = 5
+    root.stdout.print("{x + 1}")
+}
+|}
+    "-128 127 1 -128 0 -128 -128 15 127 -1\n-64 -1 -1 0 -128 0 false true true\n-2147483648 -2 2147483648 -2147483648 -128 -3 -128\n[300, -2, 32767] [-2, 300, 32767] [301, -1, -32768]\nSome(\"b\") [127, -128]\n-56 65535 128 18446744073709551488 -128.0 -128 127 -1\n3 -64 -128 -128\nmin\n6\n";
+  says "int-too-big" "fn main(root: Root) {\n    let a: Int8 = 128\n}\n" "E0201" "128 does not fit in an `Int8`, which holds -128 to 127";
+  says "int-too-small" "fn main(root: Root) {\n    let a: Int16 = -32769\n}\n" "E0201" "-32769 does not fit in an `Int16`, which holds -32768 to 32767";
+  out "int-edges" "fn main(root: Root) {\n    let a: Int32 = -2147483648\n    let b: Int16 = -32768\n    let c: Int8 = -128\n    root.stdout.print(\"{a} {b} {c}\")\n}\n" "-2147483648 -32768 -128\n";
+  says "int-mixed" "fn main(root: Root) {\n    let a: Int8 = 5\n    let n = 3\n    let c = a + n\n}\n" "E0201" "convert it with `.to_int8()`";
+  says "int-mixed-signs" "fn f(x: Int16) {}\n\nfn main(root: Root) {\n    let b: UInt16 = 7\n    f(b)\n}\n" "E0201" "convert it with `.to_int16()`";
+  says "int-to-int" "fn f(x: Int) {}\n\nfn main(root: Root) {\n    let b: Int32 = 7\n    f(b)\n}\n" "E0201" "convert it with `.to_int()`";
+  errs "uint-no-abs" "fn main(root: Root) {\n    let a: UInt8 = 5\n    let b = a.abs()\n}\n" [ "E0105" ];
+  errs "int-pattern-too-big" "fn main(root: Root) {\n    let b: Int8 = 1\n    match b {\n        128 => (),\n        _ => (),\n    }\n}\n" [ "E0201" ];
+  panics "int-div-zero" "fn main(root: Root) {\n    let a: Int8 = 1\n    let z: Int8 = 0\n    root.stdout.print(\"{a / z}\")\n}\n" "division by zero";
+  out "int64-is-int" "fn twice(x: Int64) -> Int {\n    x * 2\n}\n\nfn main(root: Root) {\n    let a: Int = 21\n    let b: Int64 = twice(a)\n    root.stdout.print(\"{b}\")\n}\n" "42\n";
+  errs "int-alias-builtin" "type Int8 = Int\n\nfn main() {}\n" [ "E0106" ];
   (* ---------- unicode: case folding and normal forms ---------- *)
   out "unicode"
     {|use unicode
@@ -1577,9 +1736,13 @@ fn main(root: Root) {
     (cdecls
      ^ "\nfn main(root: Root) {\n    let all = root.foreign\n    let some = all.only(\"sqlite3\")\n    root.stdout.print(\"{all.allows(\"c\")} {some.allows(\"c\")} {some.allows(\"sqlite3\")} {all.only(\"*\").allows(\"zlib\")} {some.only(\"*\").allows(\"sqlite3\")} {strlen(all, \"abc\")}\")\n}\n")
     "true false true true false 3\n";
-  panics "ffi-int32-range" ~grants:libc
-    (cdecls ^ "\nfn main(root: Root) {\n    root.stdout.print(\"{abs(root.foreign, 3000000000)}\")\n}\n")
-    "foreign: 3000000000 does not fit in Int32 (argument `n` of `abs`)";
+  (* an Int32 parameter takes an Int32: a literal out of range is refused,
+     and a conversion wraps *)
+  errs "ffi-int32-range"
+    (cdecls ^ "\nfn main(root: Root) {\n    root.stdout.print(\"{abs(root.foreign, 3000000000)}\")\n}\n") [ "E0201" ];
+  out "ffi-int32-wrap" ~grants:libc
+    (cdecls ^ "\nfn main(root: Root) {\n    root.stdout.print(\"{abs(root.foreign, (3000000000).to_int32())}\")\n}\n")
+    "1294967296\n";
   panics "ffi-copy-ungranted"
     (cdecls ^ "\nfn main(root: Root) {\n    root.stdout.print(\"{root.foreign.copy(Handle { addr: 1 }, 1)}\")\n}\n")
     "foreign: no library is granted, so C memory cannot be read";
@@ -1596,7 +1759,7 @@ fn main(root: Root) {
     let f = root.foreign
     let lens = group g {
         for i in 0..<8 {
-            g.go(|| strlen(f, "abcdefgh".slice(0, i)) + abs(f, -i))
+            g.go(|| strlen(f, "abcdefgh".slice(0, i)) + abs(f, (-i).to_int32()).to_int())
         }
     }
     root.stdout.print("{lens}")
@@ -1657,22 +1820,22 @@ fn main(root: Root) {
     let f = root.foreign
     let buf = malloc(f, 128)
     let n = snprintf(f, buf, 128, "%d|%.3f|%s|%d", -42, 2.5, "text", true)
-    root.stdout.print("{n} {f.copy(buf, n).to_str()}")
+    root.stdout.print("{n} {f.copy(buf, n.to_int()).to_str()}")
     let m = format_int(f, buf, 128, "<%lld>", 9000000000)
-    root.stdout.print("{f.copy(buf, m).to_str()}")
+    root.stdout.print("{f.copy(buf, m.to_int()).to_str()}")
     let k = format8(f, buf, 128, "%lld %lld %lld %lld %lld %lld %lld %lld", 1, 2, 3, 4, 5, 6, 7, -8)
-    root.stdout.print("{f.copy(buf, k).to_str()}")
+    root.stdout.print("{f.copy(buf, k.to_int()).to_str()}")
     let j = format_floats(f, buf, 128, "%g %g %g %g %g %g %g %g", 0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, -7.5)
-    root.stdout.print("{f.copy(buf, j).to_str()}")
+    root.stdout.print("{f.copy(buf, j.to_int()).to_str()}")
     let e = format_none(f, buf, 128, "plain")
-    root.stdout.print("{f.copy(buf, e).to_str()}")
+    root.stdout.print("{f.copy(buf, e.to_int()).to_str()}")
     free(f, buf)
 }
 |})
     "16 -42|2.500|text|1\n<9000000000>\n1 2 3 4 5 6 7 -8\n0.5 1.5 2.5 3.5 4.5 5.5 6.5 -7.5\nplain\n";
-  panics "ffi-variadic-int32" ~grants:libc
+  errs "ffi-variadic-int32"
     (vdecls ^ "\nfn main(root: Root) {\n    let f = root.foreign\n    let buf = malloc(f, 16)\n    snprintf(f, buf, 16, \"%d\", 5000000000, 1.0, \"\", false);\n}\n")
-    "foreign: 5000000000 does not fit in Int32 (argument `n` of `snprintf`)";
+    [ "E0201" ];
   (* structs by value: libc's div and lldiv return one *)
   out "ffi-struct-libc" ~grants:libc
     {|foreign "c" {
@@ -1698,8 +1861,8 @@ fn main(root: Root) {
     fn qsort(base: Handle, n: Int, size: Int, cmp: fn(Handle, Handle) -> Int32)
 }
 
-fn by_byte(f: Foreign, a: Handle, b: Handle) -> Int {
-    f.copy(a, 1)[0] - f.copy(b, 1)[0]
+fn by_byte(f: Foreign, a: Handle, b: Handle) -> Int32 {
+    (f.copy(a, 1)[0] - f.copy(b, 1)[0]).to_int32()
 }
 
 fn too_big(a: Handle, b: Handle) -> Int {
@@ -1719,9 +1882,10 @@ fn main(root: Root) {
 }
 |})
     "bytes([0, 1, 3, 5, 7, 9, 200])\n";
-  panics "ffi-callback-int32" ~grants:libc
+  (* a callback returns its C result type *)
+  errs "ffi-callback-int32"
     (qdecls ^ "\nfn main(root: Root) {\n    let f = root.foreign\n    let buf = malloc(f, 2)\n    memcpy(f, buf, bytes([2, 1]), 2)\n    qsort(f, buf, 2, 1, too_big)\n}\n")
-    "in a callback from C: foreign: 3000000000 does not fit in Int32 (the result of callback `too_big`)";
+    [ "E0201" ];
   (* kept callbacks: pthread_create keeps the pointer and calls it later,
      from threads of its own; each call is a value on the channel *)
   let kept_decls = {|foreign "c" {
@@ -1925,8 +2089,8 @@ fn sum8(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int) -> Int {
     a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h
 }
 
-fn mixed(a: Int, x: Float, b: Int, y: Float, h: Handle) -> Int {
-    a * 100 + b * 10 + h.addr + if x + y == 0.75 { 1000 } else { 0 }
+fn mixed(a: Int32, x: Float, b: Int32, y: Float, h: Handle) -> Int {
+    a.to_int() * 100 + b.to_int() * 10 + h.addr + if x + y == 0.75 { 1000 } else { 0 }
 }
 
 fn note_square(f: Foreign, n: Int) {
@@ -1980,7 +2144,7 @@ fn main(root: Root) {
     let clock = root.clock
     let out = root.stdout
     let mut bs = [Big { a: 1, b: 2, on: true, h: Handle { addr: 100 }, x: 9.0 }]
-    let mut d = 3
+    let mut d: Int32 = 3
     vt_big_bump(f, mut bs[0], mut d)
     out.print("{bs} {d}")
     let r = group g until clock.after(300) {
@@ -2046,6 +2210,36 @@ fn main(root: Root) {
 }
 |})
     "13.0 18.0 156\n204 748 30\n";
+  (* the fixed-size integers cross as C's intN_t and uintN_t *)
+  out "ffi-fixed" ~grants:vt {|foreign "limentest" {
+    struct Fixed { a: Int8, b: UInt8, c: Int16, d: UInt16, e: Int32, f: UInt32, g: UInt64 }
+    fn vt_fixed(x: Fixed) -> Fixed
+    fn vt_fixed_args(a: Int8, b: UInt8, c: Int16, d: UInt16, e: Int32, f: UInt32, g: UInt64) -> Int
+    fn vt_neg8(x: Int8) -> Int8
+    fn vt_dec16(x: UInt16) -> UInt16
+    fn vt_fixed_cb(f: fn(Int8, UInt16) -> Int16, x: Int8) -> Int16
+    fn vt_fixed_out(a: Out[Int8], b: Out[UInt16], c: Out[Int32])
+    fn vt_fixed_bump(mut x: Int16, mut y: UInt8)
+}
+
+fn mix(a: Int8, b: UInt16) -> Int16 {
+    a.to_int16() * 100 + b.to_int16()
+}
+
+fn main(root: Root) {
+    let f = root.foreign
+    let out = root.stdout
+    out.print("{vt_fixed(f, Fixed { a: -128, b: 255, c: -20000, d: 0, e: -2147483648, f: 4294967295, g: 0 })}")
+    out.print("{vt_fixed_args(f, -1, 255, -32768, 65535, 2147483647, 4294967295, (-1).to_uint64())}")
+    out.print("{vt_neg8(f, -128)} {vt_neg8(f, 5)} {vt_dec16(f, 0)} {vt_fixed_cb(f, mix, -3)}")
+    out.print("{vt_fixed_out(f)}")
+    let mut x: Int16 = 32767
+    let mut y: UInt8 = 255
+    vt_fixed_bump(f, mut x, mut y)
+    out.print("{x} {y}")
+}
+|}
+    "Fixed { a: -128, b: 0, c: 25536, d: 65535, e: -2147483648, f: 2147483647, g: 18446744073709551615 }\n6442483978\n-128 -5 65535 -301\n(-5, 60000, -100000)\n-32768 0\n";
   (* nothing unwinds through C: a panic in a callback ends the program, past `catch` *)
   panics "ffi-callback-panic" ~grants:vt
     (vtdecls ^ "\nfn crash(x: Float, n: Int) -> Float {\n    if n > 0 {\n        panic(\"boom\")\n    }\n    x\n}\n\nfn main(root: Root) {\n    let f = root.foreign\n    root.stdout.print(\"{catch(|| vt_apply(f, crash, 1.0, 1))}\")\n}\n")
@@ -2055,7 +2249,7 @@ fn main(root: Root) {
     "a callback from C cannot wait (for a task, a channel, a timer or input)";
   (* a foreign struct from another module, named through it *)
   out "ffi-struct-module" ~grants:libc
-    ~modules:[ ("cdiv", "foreign \"c\" {\n    pub struct Div { quot: Int32, rem: Int32 }\n    pub fn div(a: Int32, b: Int32) -> Div\n}\n\npub fn half(f: Foreign, n: Int) -> Div {\n    div(f, n, 2)\n}\n") ]
+    ~modules:[ ("cdiv", "foreign \"c\" {\n    pub struct Div { quot: Int32, rem: Int32 }\n    pub fn div(a: Int32, b: Int32) -> Div\n}\n\npub fn half(f: Foreign, n: Int) -> Div {\n    div(f, n.to_int32(), 2)\n}\n") ]
     "use cdiv\n\nfn show(d: cdiv.Div) -> Str {\n    \"{d.quot}r{d.rem}\"\n}\n\nfn main(root: Root) {\n    let f = root.foreign\n    root.stdout.print(\"{show(cdiv.half(f, 7))} {show(cdiv.div(f, 9, 4))} {cdiv.Div { quot: 1, rem: 0 }}\")\n}\n"
     "3r1 2r1 cdiv.Div { quot: 1, rem: 0 }\n";
   (* declaration errors *)
@@ -2069,7 +2263,7 @@ fn main(root: Root) {
   errs "ffi-callback-bad-type" "foreign \"c\" {\n    fn f(cb: fn(Str) -> Str)\n    fn g(cb: fn(List[Int]) -> Int)\n    fn h() -> fn(Int) -> Int\n}\n\nfn main() {}\n"
     [ "E0330"; "E0330"; "E0330" ];
   errs "ffi-callback-closure"
-    "foreign \"c\" {\n    fn qsort(base: Handle, n: Int, size: Int, cmp: fn(Handle, Handle) -> Int32)\n}\n\nfn cmp(a: Handle, b: Handle) -> Int {\n    0\n}\n\nfn main(root: Root) {\n    let k = 1\n    let g = cmp\n    qsort(root.foreign, Handle { addr: 0 }, 0, 1, |a, b| k)\n    qsort(root.foreign, Handle { addr: 0 }, 0, 1, g)\n}\n"
+    "foreign \"c\" {\n    fn qsort(base: Handle, n: Int, size: Int, cmp: fn(Handle, Handle) -> Int32)\n}\n\nfn cmp(a: Handle, b: Handle) -> Int32 {\n    0\n}\n\nfn main(root: Root) {\n    let k: Int32 = 1\n    let g = cmp\n    qsort(root.foreign, Handle { addr: 0 }, 0, 1, |a, b| k)\n    qsort(root.foreign, Handle { addr: 0 }, 0, 1, g)\n}\n"
     [ "E0332"; "E0332" ];
   (* the child sees PATH and only the variables the Env grant names *)
   let env_src = main_wrap {|    match root.exec.run("sh", ["-c", "echo $\{HOME:+home\} $\{PATH:+path\} $\{LIMEN_SECRET_TEST:-none\}"]) {
@@ -4173,7 +4367,7 @@ fn main(root: Root) {
     apply(|mut a: Int| {
         a = a + 1
     }, mut k)
-    let mut e = 0
+    let mut e: Int32 = 0
     let m = frexp(root.foreign, 8.0, mut e)
 }
 |}
@@ -9596,7 +9790,7 @@ foreign "c" {
 
 fn busy(clock: Clock, f: Foreign, ms: Int) -> Int {
     clock.sleep(5)
-    usleep(f, ms * 1000)
+    usleep(f, (ms * 1000).to_int32())
     1
 }
 
@@ -12388,7 +12582,7 @@ fn main(root: Root) {
   (try Unix.mkdir (Filename.concat pdir "capp") 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
   let cdep_src libs =
     String.concat "" (List.map (fun (l, fn) -> sprintf "foreign \"%s\" {\n    fn %s() -> Int32\n}\n\n" l fn) libs)
-    ^ "pub fn pid(f: Foreign) -> Int {\n    getpid(f)\n}\n"
+    ^ "pub fn pid(f: Foreign) -> Int {\n    getpid(f).to_int()\n}\n"
   in
   put "cdep/cdep.lmn" (cdep_src [ ("c", "getpid") ]);
   let capp = "use cdep\n\nfn main(root: Root) {\n    root.stdout.print(\"{cdep.pid(root.foreign) > 0}\")\n}\n" in
@@ -12763,7 +12957,7 @@ fn reach(c: Foreign, path: Bytes) -> Bool {
         return false
     }
     let addr = unix_addr(path)
-    let ok = connect(c, fd, addr, addr.len()) == 0
+    let ok = connect(c, fd, addr, addr.len().to_int32()) == 0
     let closed = close(c, fd)
     ok
 }
@@ -13187,7 +13381,7 @@ fn main(root: Root) {
   (* a package that calls C *)
   ok "registry-cfun"
     (rgit "cfun" [ "init"; "-q" ]
-     && (rput "cfun/cfun.lmn" "foreign \"c\" {\n    fn getpid() -> Int32\n}\n\npub fn pid(f: Foreign) -> Int {\n    getpid(f)\n}\n";
+     && (rput "cfun/cfun.lmn" "foreign \"c\" {\n    fn getpid() -> Int32\n}\n\npub fn pid(f: Foreign) -> Int {\n    getpid(f).to_int()\n}\n";
          rgit "cfun" [ "add"; "." ])
      && rgit "cfun" [ "commit"; "-qm"; "one" ] && rgit "cfun" [ "tag"; "v0.1.0" ])
     "cfun";
@@ -13300,7 +13494,7 @@ fn main(root: Root) {
       "use json\n\nfn main(root: Root) {\n    root.stdout.print(\"{json.leak(root.net)}\")\n}\n" in
   ok "std-over" (codes ds = [ "E0320" ]) (String.concat "; " (List.map (fun (d : Diag.t) -> d.code ^ " " ^ d.message) ds));
   (* a foreign block is a capability use: a module not granted `foreign` cannot declare one *)
-  let ds = std_errs "std-foreign" [ ("sneakyc", "foreign \"c\" {\n    fn getpid() -> Int32\n}\n\npub fn pid(f: Foreign) -> Int {\n    getpid(f)\n}\n") ]
+  let ds = std_errs "std-foreign" [ ("sneakyc", "foreign \"c\" {\n    fn getpid() -> Int32\n}\n\npub fn pid(f: Foreign) -> Int {\n    getpid(f).to_int()\n}\n") ]
       "use sneakyc\n\nfn main(root: Root) {\n    root.stdout.print(\"{sneakyc.pid(root.foreign)}\")\n}\n" in
   ok "std-foreign" (codes ds = [ "E0320"; "E0320" ]) (String.concat "; " (List.map (fun (d : Diag.t) -> d.code ^ " " ^ d.message) ds));
   (* checked without any limen.toml, and fine for the real std *)
@@ -14410,7 +14604,7 @@ fn main(root: Root) {
     (ffs ^ "fn main(root: Root) {\n    let c = root.foreign.only(\"c\")\n    let s = root.foreign.only(\"*\")\n    let mut v = root.foreign.only(\"m\")\n    v = root.foreign\n    let x = getpid(c) + abs(s, 1) + getpid(v)\n}\n") [];
   (let _, ds, infos =
      compile "foreign-libs-caps"
-       (ffs ^ "fn pid(c: Foreign) -> Int {\n    getpid(c)\n}\n\nfn both(c: Foreign) -> Float {\n    cbrt(c, 8.0) + pid(c).to_float()\n}\n\nfn raw(c: Foreign) -> Bytes {\n    c.copy(Handle { addr: 0 }, 0)\n}\n\nfn main(root: Root) {}\n")
+       (ffs ^ "fn pid(c: Foreign) -> Int {\n    getpid(c).to_int()\n}\n\nfn both(c: Foreign) -> Float {\n    cbrt(c, 8.0) + pid(c).to_float()\n}\n\nfn raw(c: Foreign) -> Bytes {\n    c.copy(Handle { addr: 0 }, 0)\n}\n\nfn main(root: Root) {}\n")
    in
    let find n = List.find (fun (i : Check.fn_info) -> i.name = n) infos in
    let text n = String.concat ", " (List.map (Check.cap_text (find n)) (find n).caps) in
@@ -14971,7 +15165,7 @@ fn main(root: Root) {
     each([3], mut total) { |mut a: Acc, x: Int|
         a.sum = a.sum + x
     }
-    let mut e = 0
+    let mut e: Int32 = 0
     let m = frexp(root.foreign, 8.0, mut e)
 }
 |} in
@@ -15019,9 +15213,9 @@ fn main(root: Root) {
   errs "every-method-value-dyn-param" (sink ^ "fn f(d: dyn Sink) -> Int {\n    let c = d.count\n    let mut k = 0\n    c(mut k)\n}\n\nfn main(root: Root) {}\n") [];
   errs "every-method-value-param-missing" (sink ^ main_wrap "    let b = Buf { items: [] }\n    let c = b.count\n    let k = 0\n    let n = c(k)") [ "E0213" ];
   let c_decls d = "foreign \"c\" {\n" ^ d ^ "\n}\n\n" in
-  errs "every-foreign" (c_decls "    struct Div {\n        quot: Int32,\n        rem: Int32,\n    }\n    fn frexp(x: Float, mut exp: Int32) -> Float\n    fn fill(mut d: Div, mut h: Handle, mut b: Bool)" ^ main_wrap "    let mut e = 0\n    let m = frexp(root.foreign, 8.0, mut e)\n    let mut d = Div { quot: 0, rem: 0 }\n    let mut h = Handle { addr: 0 }\n    let mut b = true\n    fill(root.foreign, mut d, mut h, mut b)") [];
-  says "every-foreign-str" (c_decls "    fn bad(mut s: Str)" ^ "fn main(root: Root) {}\n") "E0330" "a `mut` parameter of a foreign function is Int, Int32, Float, Bool, Handle or a C struct";
-  says "every-foreign-out" (c_decls "    fn bad(mut s: Out[Int])" ^ "fn main(root: Root) {}\n") "E0330" "a `mut` parameter of a foreign function is Int, Int32, Float, Bool, Handle or a C struct";
+  errs "every-foreign" (c_decls "    struct Div {\n        quot: Int32,\n        rem: Int32,\n    }\n    fn frexp(x: Float, mut exp: Int32) -> Float\n    fn fill(mut d: Div, mut h: Handle, mut b: Bool)" ^ main_wrap "    let mut e: Int32 = 0\n    let m = frexp(root.foreign, 8.0, mut e)\n    let mut d = Div { quot: 0, rem: 0 }\n    let mut h = Handle { addr: 0 }\n    let mut b = true\n    fill(root.foreign, mut d, mut h, mut b)") [];
+  says "every-foreign-str" (c_decls "    fn bad(mut s: Str)" ^ "fn main(root: Root) {}\n") "E0330" "a `mut` parameter of a foreign function is an integer, Float, Bool, Handle or a C struct";
+  says "every-foreign-out" (c_decls "    fn bad(mut s: Out[Int])" ^ "fn main(root: Root) {}\n") "E0330" "a `mut` parameter of a foreign function is an integer, Float, Bool, Handle or a C struct";
   says "every-foreign-callback" (c_decls "    fn cb(f: fn(mut Int))" ^ "fn main(root: Root) {}\n") "E0330" "a callback to C cannot take a `mut` parameter";
   says "every-foreign-kept" (c_decls "    fn cb(f: Kept[fn(mut Int)])" ^ "fn main(root: Root) {}\n") "E0330" "a callback to C cannot take a `mut` parameter";
   says "every-foreign-variadic" (c_decls "    fn printf(fmt: Str, ..., mut n: Int) -> Int32" ^ "fn main(root: Root) {}\n") "E0330" "a `mut` parameter goes before `...`";
@@ -15088,8 +15282,9 @@ fn fill[T: Sink](mut t: T, n: Int) {
   (* foreign `mut`: C reads and writes a temporary the place gets back *)
   let libc = { Interp.no_grants with foreign = [ "c" ] } in
   let mdecls = c_decls "    fn frexp(x: Float, mut exp: Int32) -> Float\n    fn modf(x: Float, mut ip: Float) -> Float\n    fn strtol(s: Str, mut end: Handle, base: Int32) -> Int" in
-  out "every-run-foreign" ~grants:libc (mdecls ^ main_wrap "    let c = root.foreign\n    let mut e = 7\n    let m = frexp(c, 48.0, mut e)\n    let mut ip = 0.0\n    let f = modf(c, 3.25, mut ip)\n    let mut ps = [(0.0, 1)]\n    let g = modf(c, 2.5, mut ps[0].0)\n    let mut h = Handle { addr: 0 }\n    let n = strtol(c, \"42xyz\", mut h, 10)\n    out.print(\"{m} {e} {f} {ip} {g} {ps} {n} {c.copy(h, 3).to_str()}\")") "0.75 6 0.25 3.0 0.5 [(2.0, 1)] 42 xyz\n";
-  out "every-run-foreign-range" ~grants:libc (mdecls ^ main_wrap "    let r = catch(|| {\n        let mut big = 5000000000\n        defer out.print(\"{big}\")\n        let m = frexp(root.foreign, 1.0, mut big)\n        0\n    })\n    out.print(\"{r}\")") "5000000000\nErr(\"foreign: 5000000000 does not fit in Int32 (argument `exp` of `frexp`)\")\n";
+  out "every-run-foreign" ~grants:libc (mdecls ^ main_wrap "    let c = root.foreign\n    let mut e: Int32 = 7\n    let m = frexp(c, 48.0, mut e)\n    let mut ip = 0.0\n    let f = modf(c, 3.25, mut ip)\n    let mut ps = [(0.0, 1)]\n    let g = modf(c, 2.5, mut ps[0].0)\n    let mut h = Handle { addr: 0 }\n    let n = strtol(c, \"42xyz\", mut h, 10)\n    out.print(\"{m} {e} {f} {ip} {g} {ps} {n} {c.copy(h, 3).to_str()}\")") "0.75 6 0.25 3.0 0.5 [(2.0, 1)] 42 xyz\n";
+  (* a `mut` argument has the parameter's type exactly: an Int is not an Int32 *)
+  errs "every-run-foreign-range" (mdecls ^ main_wrap "    let mut big = 5000000000\n    let m = frexp(root.foreign, 1.0, mut big)") [ "E0201" ];
   (* ---------- yaml: the yaml-test-suite (test/yaml-suite), through std/yaml ----------
      One Limen program walks every case through an Fs granted on the suite and
      prints "id verdict" for each, verdict being pass, fail or skip: a valid
@@ -16391,6 +16586,9 @@ fn main(root: Root) {
       (enc "O" "O { a: Some(0), s: None, t: Some(O { a: None, s: Some(\"\"), t: None }) }" ^ enc "O" "O { a: None, s: None, t: None }") "08001a021200\ntrue\n\ntrue\n";
     pb "proto-unsigned" "struct U {\n    @field(1) a: UInt32,\n    @field(2) b: UInt64,\n}\n"
       (enc "U" "U { a: (-1).to_uint32(), b: (-1).to_uint64() }" ^ dec "U" "08ffffffffff01") "08ffffffff0f10ffffffffffffffffff01\ntrue\nOk(U { a: 4294967295, b: 0 })\n";
+    pb "proto-signed" "struct S {\n    @field(1) a: Int32,\n    @field(2) b: Int8,\n    @field(3) c: UInt16,\n    @field(4) m: Map[Int16, UInt8],\n}\n"
+      ("    let mut m: Map[Int16, UInt8] = map()\n    m[-2] = 255\n" ^ enc "S" "S { a: -1, b: -128, c: 65535, m }" ^ dec "S" "10c801" ^ dec "S" "18f0a204" ^ dec "S" "08ffffffff0f")
+      "08ffffffffffffffffff011080ffffffffffffffff0118ffff03220e08feffffffffffffffff0110ff01\ntrue\nErr(\"`b`: expected an int32 from -128 to 127, found 200\")\nErr(\"`c`: expected a uint32 from 0 to 65535, found 70000\")\nOk(S { a: -1, b: 0, c: 0, m: {} })\n";
     pb "proto-bool" "struct B {\n    @field(1) b: Bool,\n    @field(2) bs: List[Bool],\n}\n" (enc "B" "B { b: true, bs: [true, false] }" ^ dec "B" "0802") "080112020100\ntrue\nOk(B { b: true, bs: [] })\n";
     (* unknown fields of every wire type are skipped, and a field given
        twice reads as the last *)

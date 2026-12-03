@@ -1,0 +1,84 @@
+// The fixed-size integers in json, yaml and protobuf.
+use json
+use yaml
+use protobuf
+
+struct S {
+    @field(1) a: Int8,
+    @field(2) b: Int16,
+    @field(3) c: Int32,
+    @field(4) d: UInt8,
+    @field(5) e: UInt16,
+    @field(6) f: UInt32,
+    @field(7) g: UInt64,
+    @field(8) h: Option[Int8],
+    @field(9) l: List[Int32],
+    @field(10) m: Map[Str, UInt8],
+}
+
+struct P {
+    @field(1) m: Map[Int16, UInt8],
+}
+
+struct T {
+    a: Int8,
+    big: UInt64,
+    small: UInt64,
+}
+
+fn main(io: Root) {
+    match go(io) {
+        Ok(_) => {},
+        Err(e) => io.stdout.print("error: {e}"),
+    }
+}
+
+fn go(io: Root) -> Result[Int, Str] {
+    let mut m: Map[Str, UInt8] = map()
+    m["k"] = 250
+    let mut pm: Map[Int16, UInt8] = map()
+    pm[-5] = 250
+    let pp: P = protobuf.decode(protobuf.encode(P { m: pm }))?
+    io.stdout.print("{pp.m[-5]}")
+    let s = S { a: -128, b: -32768, c: -2147483648, d: 255, e: 65535, f: 4294967295, g: (-1).to_uint64(), h: Some((-1).to_int8()), l: [-1, 2147483647], m }
+    let j = json.encode(s)
+    io.stdout.print(j)
+    let s2: S = json.decode(j)?
+    io.stdout.print(json.encode(s2))
+    let y = yaml.encode(s)
+    io.stdout.print(y)
+    let s3: S = yaml.decode(y)?
+    io.stdout.print(json.encode(s3))
+    let p = protobuf.encode(s)
+    let s4: S = protobuf.decode(p)?
+    io.stdout.print(json.encode(s4))
+    let t = T { a: 1, big: (1 << 63).to_uint64(), small: 5 }
+    let tj = json.encode(t)
+    io.stdout.print(tj)
+    let t2: T = json.decode(tj)?
+    io.stdout.print("{t2.big} {t2.small}")
+    let bad: Result[T, Str] = json.decode("\{\"a\": 128, \"big\": 0, \"small\": 0}")
+    show(io, bad)
+    let bad2: Result[T, Str] = json.decode("\{\"a\": 1, \"big\": -1, \"small\": 0}")
+    show(io, bad2)
+    let bad3: Result[T, Str] = yaml.decode("a: -129\nbig: 0\nsmall: 0\n")
+    show(io, bad3)
+    let bad4: Result[T, Str] = json.decode("\{\"a\": 1, \"big\": 18446744073709551615, \"small\": 0}")
+    match bad4 {
+        Ok(t) => io.stdout.print("{t.big}"),
+        Err(e) => io.stdout.print(e),
+    }
+    let mut s5 = s
+    s5.c = 300
+    let p5 = protobuf.encode(s5)
+    let bad5: Result[S, Str] = protobuf.decode(p5)
+    io.stdout.print("{bad5.is_ok()}")
+    Ok(0)
+}
+
+fn show(io: Root, r: Result[T, Str]) {
+    match r {
+        Ok(_) => io.stdout.print("ok"),
+        Err(e) => io.stdout.print(e),
+    }
+}
