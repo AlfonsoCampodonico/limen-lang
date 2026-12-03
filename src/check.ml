@@ -701,6 +701,52 @@ let source_of (sp : Span.t) =
   | Some src when sp.hi <= String.length src -> String.sub src sp.lo (sp.hi - sp.lo)
   | _ -> ""
 
+(* The integer in `@field(n)`, whose span is [asp]: where a number out of
+   range is reported. *)
+let field_literal (asp : Span.t) =
+  let s = source_of asp in
+  match String.index_opt s '(' with
+  | None -> asp
+  | Some i ->
+    let n = String.length s in
+    let lo = ref (i + 1) in
+    while !lo < n && (s.[!lo] = ' ' || s.[!lo] = '\t' || s.[!lo] = '\n' || s.[!lo] = '\r') do incr lo done;
+    let hi = ref !lo in
+    while !hi < n && (match s.[!hi] with 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> true | _ -> false) do incr hi done;
+    { asp with lo = asp.lo + !lo; hi = asp.lo + !hi }
+
+(* The numbers `@field(n)` gives ([nums], each with the attribute's span),
+   or for an enum its variants' numbers, [index] standing for a variant
+   without `@field`: each in range, a field's 1 to 536870911 and not 19000
+   to 19999, which protobuf keeps for itself, a variant's 0 to 2147483647;
+   and no two the same, E0124 at the second. *)
+let check_field_numbers ctx ~variant names (nums : (string * (int * Span.t)) list) index =
+  List.iter
+    (fun (_, (n, asp)) ->
+      let ok = if variant then n >= 0 && n <= 2147483647 else n >= 1 && n <= 536870911 && not (n >= 19000 && n <= 19999) in
+      if not ok then
+        err ctx "E0128" (field_literal asp)
+          (if variant then "a variant's number is 0 to 2147483647"
+           else "a field number is 1 to 536870911, and not 19000 to 19999, which protobuf keeps for itself"))
+    nums;
+  if nums <> [] then begin
+    let what, note =
+      if variant then ("variants", "protobuf reads each variant by its number, and a variant without `@field` has its index")
+      else ("fields", "protobuf reads and writes each field by its number, so the numbers must differ")
+    in
+    let seen = Hashtbl.create 8 in
+    List.iteri
+      (fun i (x, xsp) ->
+        let numbered = match List.assoc_opt x nums with Some n -> Some n | None -> index i xsp in
+        match numbered with
+        | None -> ()
+        | Some (n, sp) -> (
+          match Hashtbl.find_opt seen n with
+          | Some y -> err ctx "E0124" sp ~notes:[ note ] (sprintf "%s `%s` and `%s` both have the number %d" what y x n)
+          | None -> Hashtbl.replace seen n x))
+      names
+  end
+
 (* [k] as a string literal the lexer reads back as [k]. *)
 let quote_key k =
   let b = Buffer.create (String.length k + 2) in
@@ -3892,6 +3938,7 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
                | Some _ -> ()
                | None -> Hashtbl.replace owners k f)
              s.st_fields);
+        check_field_numbers ctx ~variant:false (List.map (fun (f, fsp, _) -> (f, fsp)) s.st_fields) s.st_nums (fun _ _ -> None);
         (* W0004: a key written `as "key"`, the old form of `@key("key")` *)
         List.iter
           (fun (f, (fsp : Span.t), (te : ty_expr)) ->
@@ -3932,6 +3979,8 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
                 end)
               e.en_variants
           in
+          (* a variant without `@field` is numbered by its index *)
+          check_field_numbers ctx ~variant:true (List.map (fun (v, vsp, _) -> (v, vsp)) e.en_variants) e.en_nums (fun i vsp -> Some (i, vsp));
           Hashtbl.replace ctx.variants e.en_name vs;
           take_pending (own_bounds e.en_name)
         end

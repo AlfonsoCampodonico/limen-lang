@@ -1659,38 +1659,15 @@ fn apply_attrs(p: Parser, place: Place, attrs: List[Attr]) -> Result[Applied, Pa
 }
 
 // The number `@field(n)` gives a struct field or an enum variant (SPEC 19,
-// protobuf), and the attribute's span: a field's is 1 to 536870911 and not
-// 19000 to 19999, which protobuf keeps for itself; a variant's is 0 to
-// 2147483647.
-fn num_of(p: Parser, variant: Bool, attrs: List[Attr]) -> Result[Option[(Int, ast.Span)], ParseError] {
+// protobuf), and the attribute's span. The checker sees that the number is
+// in range and the numbers differ.
+fn num_of(p: Parser, attrs: List[Attr]) -> Result[Option[(Int, ast.Span)], ParseError] {
     let a = match attrs.find(|a| a.name == "field") {
         Some(a) => a,
         None => { return Ok(None) },
     }
-    let (n, sp) = attr_int(p, a)?
-    let ok = if variant { n >= 0 && n <= 2147483647 } else { n >= 1 && n <= 536870911 && !(n >= 19000 && n <= 19999) }
-    if !ok {
-        let msg = if variant { "a variant's number is 0 to 2147483647" } else { "a field number is 1 to 536870911, and not 19000 to 19999, which protobuf keeps for itself" }
-        return Err(error("E0128", sp, msg))
-    }
+    let (n, _) = attr_int(p, a)?
     Ok(Some((n, a.span)))
-}
-
-// E0124 for two of `nums` (`what`, "fields" or "variants") with the same
-// number, at the second.
-fn distinct_nums(what: Str, note: Str, nums: List[(Str, Int, ast.Span)]) -> Result[(), ParseError] {
-    let mut seen: Map[Int, Str] = map()
-    for (x, n, sp) in nums {
-        match seen.get(n) {
-            Some(y) => {
-                return Err(error("E0124", sp, "{what} `{y}` and `{x}` both have the number {n}").note(note))
-            },
-            None => {
-                seen[n] = x
-            },
-        }
-    }
-    Ok(())
 }
 
 // `item` with the meaning of the attributes written before it.
@@ -1863,14 +1840,6 @@ fn parse_struct(p: Parser) -> Parsed[ast.Item] {
     let (name, p) = p.skip().expect_ident()?
     let (gs, p) = bounded_generics(p)?
     let (fields, p) = comma_list(p.need("\{")?, "\}", struct_field)?
-    let mut nums: List[(Str, Int, ast.Span)] = []
-    for f in fields {
-        match f.field.num {
-            Some((n, sp)) => nums.push((f.field.name, n, sp)),
-            None => {},
-        }
-    }
-    distinct_nums("fields", "protobuf reads and writes each field by its number, so the numbers must differ", nums)?
     let d = ast.StructDecl {
         name: name.text,
         span: name.span,
@@ -1911,7 +1880,7 @@ fn struct_field(p: Parser) -> Parsed[StructField] {
             },
             None => f,
         }
-        let num = num_of(p, false, attrs)?
+        let num = num_of(p, attrs)?
         return Ok((StructField { field: { f with deprecated: a.deprecated, num }, embedded: false }, p))
     }
     let (ty, p) = parse_type(p)?
@@ -1971,14 +1940,6 @@ fn parse_enum(p: Parser) -> Parsed[ast.Item] {
     let (name, p) = p.skip().expect_ident()?
     let (gs, p) = bounded_generics(p)?
     let (variants, p) = comma_list(p.need("\{")?, "\}", parse_variant)?
-    // a variant without `@field` is numbered by its index
-    if variants.any(|v| v.num.is_some()) {
-        let nums = variants.with_index().map(|p| match p.1.num {
-            Some((n, sp)) => (p.1.name, n, sp),
-            None => (p.1.name, p.0, p.1.span),
-        })
-        distinct_nums("variants", "protobuf reads each variant by its number, and a variant without `@field` has its index", nums)?
-    }
     Ok((IEnum(ast.EnumDecl { name: name.text, span: name.span, generics: names(gs), variants, bounds: bounds(gs), public: false, deprecated: None }), p))
 }
 
@@ -1987,7 +1948,7 @@ fn parse_variant(p: Parser) -> Parsed[ast.Variant] {
     let (v, p) = p.expect_ident()?
     let (payload, p) = if p.is_sym("(") { comma_list(p.skip(), ")", parse_type)? } else { ([], p) }
     let a = apply_attrs(p, AtVariant, attrs)?
-    let num = num_of(p, true, attrs)?
+    let num = num_of(p, attrs)?
     match num {
         Some((_, asp)) if !payload.is_empty() => {
             return Err(error("E0126", asp, "`@field` goes on a variant without a payload").note("a protobuf enum is a number, so a variant with a payload has none"))

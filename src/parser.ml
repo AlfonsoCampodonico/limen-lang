@@ -1150,35 +1150,13 @@ let apply_attrs st place attrs =
 
 let dep_of (d, _, _) = d
 
-(* E0124 for two of [nums] ([what], "fields" or "variants") with the same
-   number, at the second. *)
-let distinct_nums what note nums =
-  let seen = Hashtbl.create 8 in
-  List.iter
-    (fun (x, (n, sp)) ->
-      match Hashtbl.find_opt seen n with
-      | Some y -> attr_fatal "E0124" sp ~notes:[ note ] (Printf.sprintf "%s `%s` and `%s` both have the number %d" what y x n)
-      | None -> Hashtbl.replace seen n x)
-    nums
-
 (* The number `@field(n)` gives a struct field or an enum variant (SPEC 19,
-   protobuf), and the attribute's span: a field's is 1 to 536870911 and
-   not 19000 to 19999, which protobuf keeps for itself; a variant's is 0 to
-   2147483647. *)
-let num_of place attrs =
+   protobuf), and the attribute's span. The checker sees that the number is
+   in range and the numbers differ. *)
+let num_of attrs =
   match List.find_opt (fun a -> a.a_name = "field") attrs with
   | None -> None
-  | Some a ->
-    let n, sp = attr_int a in
-    let ok =
-      if place = PVariant then n >= 0L && n <= 2147483647L
-      else n >= 1L && n <= 536870911L && not (n >= 19000L && n <= 19999L)
-    in
-    if not ok then
-      attr_fatal "E0128" sp
-        (if place = PVariant then "a variant's number is 0 to 2147483647"
-         else "a field number is 1 to 536870911, and not 19000 to 19999, which protobuf keeps for itself");
-    Some (Int64.to_int n, a.a_span)
+  | Some a -> Some (Int64.to_int (fst (attr_int a)), a.a_span)
 
 (* [item] with the meaning of the attributes written before it. *)
 let attach st attrs item =
@@ -1308,7 +1286,7 @@ let parse_item st =
          key_attrs := (f, asp) :: !key_attrs
        | None -> ());
       Option.iter (fun d -> field_dep := (f, d) :: !field_dep) dep;
-      Option.iter (fun n -> nums := (f, n) :: !nums) (num_of PField attrs);
+      Option.iter (fun n -> nums := (f, n) :: !nums) (num_of attrs);
       field
     in
     let fields =
@@ -1337,7 +1315,6 @@ let parse_item st =
           | _ -> named attrs st)
     in
     let nums = List.rev !nums in
-    distinct_nums "fields" "protobuf reads and writes each field by its number, so the numbers must differ" nums;
     IStruct
       { st_name = name; st_span = nsp; st_gen = gen; st_bounds = bounds; st_fields = fields; st_embeds = List.rev !embeds; st_keys = List.rev !keys;
         st_key_attrs = List.rev !key_attrs; st_nums = nums; st_deprecated = None; st_field_deprecated = List.rev !field_dep; st_pub = false; st_foreign = None }
@@ -1353,7 +1330,7 @@ let parse_item st =
           let v, vsp = expect_ident st in
           let payload = if accept_sym st "(" then comma_list st ")" parse_type else [] in
           Option.iter (fun d -> var_dep := (v, d) :: !var_dep) (dep_of (apply_attrs st PVariant attrs));
-          (match num_of PVariant attrs with
+          (match num_of attrs with
            | Some (_, asp) when payload <> [] ->
              attr_fatal "E0126" asp ~notes:[ "a protobuf enum is a number, so a variant with a payload has none" ]
                "`@field` goes on a variant without a payload"
@@ -1362,11 +1339,6 @@ let parse_item st =
           (v, vsp, payload))
     in
     let nums = List.rev !var_num in
-    (* a variant without `@field` is numbered by its index *)
-    if nums <> [] then
-      distinct_nums "variants"
-        "protobuf reads each variant by its number, and a variant without `@field` has its index"
-        (List.mapi (fun i (v, vsp, _) -> match List.assoc_opt v nums with Some n -> (v, n) | None -> (v, (i, vsp))) variants);
     IEnum
       { en_name = name; en_span = nsp; en_gen = gen; en_variants = variants; en_bounds = bounds; en_pub = false; en_deprecated = None;
         en_var_deprecated = List.rev !var_dep; en_nums = nums }

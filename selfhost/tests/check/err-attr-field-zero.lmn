@@ -1,3 +1,5 @@
 struct A {
     @field(0) a: Int,
 }
+
+fn main(root: Root) {}

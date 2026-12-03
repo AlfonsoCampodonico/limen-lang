@@ -3,3 +3,5 @@ struct A {
     @field(2) b: Int,
     @field(1) c: Int,
 }
+
+fn main(root: Root) {}

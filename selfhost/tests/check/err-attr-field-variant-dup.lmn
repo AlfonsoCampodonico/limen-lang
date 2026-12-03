@@ -3,3 +3,5 @@ enum E {
     B,
     @field(1) C,
 }
+
+fn main(root: Root) {}
