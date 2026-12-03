@@ -1635,6 +1635,7 @@ module Foreign = struct
       if at < 0L || Int64.add at 8L > Int64.of_int (String.length b) then raise (Panic ("limen_bytes_float: no 8 bytes there", sp));
       VFloat (Int64.float_of_bits (String.get_int64_ne b (Int64.to_int at)))
     | "limen_float_bits", [ VFloat x ] -> VInt (Int64.bits_of_float x)
+    | "limen_float_from_bits", [ VInt n ] -> VFloat (Int64.float_of_bits n)
     | _ -> failwith ("internal: runtime helper " ^ sym)
 
   (* ---- the calling convention (see the comment at the top of ffi_stubs.c) ---- *)

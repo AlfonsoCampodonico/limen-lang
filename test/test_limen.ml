@@ -13265,7 +13265,7 @@ fn main(root: Root) {
   let listed = List.sort compare (List.map (fun (d : Package.dep) -> d.dname) manifest.deps) in
   ok "std-manifest-complete" (listed = List.sort compare (List.map fst Std_text.modules)) (String.concat ", " listed);
   ok "std-manifest-http" (List.exists (fun (d : Package.dep) -> d.dname = "http" && d.caps = [ "net"; "listen"; "clock" ]) manifest.deps) "http: net, listen, clock (server time limits)";
-  ok "std-manifest-sql" (List.exists (fun (d : Package.dep) -> d.dname = "sql" && d.caps = [ "fs"; "foreign=sqlite3" ]) manifest.deps && manifest.trust = [ "sql"; "crypto" ]) "sql: fs, sqlite3, trusted with C";
+  ok "std-manifest-sql" (List.exists (fun (d : Package.dep) -> d.dname = "sql" && d.caps = [ "fs"; "foreign=sqlite3" ]) manifest.deps && manifest.trust = [ "sql"; "crypto"; "protobuf" ]) "sql: fs, sqlite3, trusted with C";
   ok "std-manifest-time" (List.exists (fun (d : Package.dep) -> d.dname = "time" && d.caps = [ "clock"; "fs" ]) manifest.deps) "time: clock (within), fs (load_zone)";
   ok "std-manifest-log" (List.exists (fun (d : Package.dep) -> d.dname = "log" && d.caps = [ "stdout"; "stderr"; "clock" ]) manifest.deps) "log: stdout, stderr, clock";
   ok "std-manifest-path" (List.exists (fun (d : Package.dep) -> d.dname = "path" && d.caps = [ "fs" ]) manifest.deps) "path: fs (walk)";
@@ -16358,6 +16358,83 @@ fn main(root: Root) {
      ok "convert-fmt" (got = want) (sprintf "got:\n%s\nwant:\n%s" got want);
      check_fmt "convert-fmt" src ());
     ok "convert-explained" (List.mem_assoc "E0129" Diag.explanations) "no explanation");
+   (* protobuf: `@field(n)` and the conversions the compiler writes, checked
+      byte for byte against encodings worked out from the protobuf spec *)
+   (let pb name decls body want =
+      out name ("use hex\nuse protobuf\n\n" ^ decls ^ "\nfn main(root: Root) {\n    let out = root.stdout\n" ^ body ^ "}\n") want
+    in
+    let enc t v = sprintf "    out.print(hex.encode(protobuf.encode(%s)))\n    let back: Result[%s, Str] = protobuf.decode(protobuf.encode(%s))\n    out.print(\"{back == Ok(%s)}\")\n" v t v v in
+    let dec t hexs = sprintf "    let r: Result[%s, Str] = protobuf.decode(hex.decode(\"%s\") ?? bytes([]))\n    out.print(\"{r}\")\n" t hexs in
+    let t1 = "struct T1 {\n    @field(1) a: Int,\n}\n" in
+    pb "proto-varint" t1 (enc "T1" "T1 { a: 150 }") "089601\ntrue\n";
+    pb "proto-string" "struct T2 {\n    @field(2) b: Str,\n}\n" (enc "T2" "T2 { b: \"testing\" }") "120774657374696e67\ntrue\n";
+    pb "proto-negative" "struct N {\n    @field(2) n: Int,\n}\n" (enc "N" "N { n: -1 }") "10ffffffffffffffffff01\ntrue\n";
+    pb "proto-zero-left-out" "struct Z {\n    @field(1) a: Int,\n    @field(2) b: Str,\n    @field(3) c: Bool,\n    @field(4) d: Float,\n    @field(5) e: Bytes,\n    @field(6) f: List[Int],\n}\n"
+      (enc "Z" "Z { a: 0, b: \"\", c: false, d: 0.0, e: bytes([]), f: [] }") "\ntrue\n";
+    pb "proto-negative-zero" "struct D {\n    @field(1) d: Float,\n}\n" (enc "D" "D { d: -0.0 }" ^ enc "D" "D { d: 1.5 }") "090000000000000080\ntrue\n09000000000000f83f\ntrue\n";
+    pb "proto-nested" (t1 ^ "\nstruct T3 {\n    @field(3) c: T1,\n}\n") (enc "T3" "T3 { c: T1 { a: 150 } }" ^ enc "T3" "T3 { c: T1 { a: 0 } }") "1a03089601\ntrue\n1a00\ntrue\n";
+    pb "proto-packed" "struct P {\n    @field(4) d: List[Int],\n}\n" (enc "P" "P { d: [3, 270, 86942] }") "2206038e029ea705\ntrue\n";
+    pb "proto-repeated" "struct R {\n    @field(1) s: List[Str],\n    @field(2) b: List[Bytes],\n}\n" (enc "R" "R { s: [\"a\", \"\"], b: [bytes([7])] }") "0a01610a00120107\ntrue\n";
+    pb "proto-unpacked-read" "struct P {\n    @field(4) d: List[Int],\n}\n" (dec "P" "200120022203030405") "Ok(P { d: [1, 2, 3, 4, 5] })\n";
+    pb "proto-map" "struct M {\n    @field(1) m: Map[Str, Int],\n    @field(2) by: Map[Int, Str],\n}\n"
+      ("    let mut m: Map[Str, Int] = map()\n    m[\"a\"] = 1\n    let mut by: Map[Int, Str] = map()\n    by[0] = \"\"\n" ^ enc "M" "M { m, by }" ^ dec "M" "0a0210020a030a01610a050a016110021200")
+      "0a050a01611001120408001200\ntrue\nOk(M { m: {\"\": 2, \"a\": 2}, by: {0: \"\"} })\n";
+    pb "proto-enum" "enum Phase {\n    Pending,\n    @field(3) Running,\n    Done,\n}\n\nstruct E {\n    @field(1) p: Phase,\n    @field(2) ps: List[Phase],\n}\n"
+      (enc "E" "E { p: Phase.Running, ps: [Phase.Pending, Phase.Done] }" ^ enc "E" "E { p: Phase.Pending, ps: [] }" ^ dec "E" "0801")
+      "080312020002\ntrue\n\ntrue\nErr(\"`p`: `Phase` has no variant numbered 1\")\n";
+    pb "proto-optional" "struct O {\n    @field(1) a: Option[Int],\n    @field(2) s: Option[Str],\n    @field(3) t: Option[O],\n}\n"
+      (enc "O" "O { a: Some(0), s: None, t: Some(O { a: None, s: Some(\"\"), t: None }) }" ^ enc "O" "O { a: None, s: None, t: None }") "08001a021200\ntrue\n\ntrue\n";
+    pb "proto-unsigned" "struct U {\n    @field(1) a: UInt32,\n    @field(2) b: UInt64,\n}\n"
+      (enc "U" "U { a: (-1).to_uint32(), b: (-1).to_uint64() }" ^ dec "U" "08ffffffffff01") "08ffffffff0f10ffffffffffffffffff01\ntrue\nOk(U { a: 4294967295, b: 0 })\n";
+    pb "proto-bool" "struct B {\n    @field(1) b: Bool,\n    @field(2) bs: List[Bool],\n}\n" (enc "B" "B { b: true, bs: [true, false] }" ^ dec "B" "0802") "080112020100\ntrue\nOk(B { b: true, bs: [] })\n";
+    (* unknown fields of every wire type are skipped, and a field given
+       twice reads as the last *)
+    pb "proto-unknown" t1 (dec "T1" "0805100a190102030405060708220268692d0102030433083c0b0c34089601") "Ok(T1 { a: 150 })\n";
+    pb "proto-truncated" (t1 ^ "\nstruct S {\n    @field(1) s: Str,\n    @field(2) t: T1,\n}\n")
+      (dec "T1" "0896" ^ dec "S" "0a05616263" ^ dec "S" "09010203" ^ dec "S" "0f" ^ dec "S" "0001" ^ dec "S" "0a02c328" ^ dec "S" "12020801ff" ^ dec "S" "08ffffffffffffffffff02" ^ dec "S" "12020896" ^ dec "S" "1209090102030405060708")
+      "Err(\"truncated: a varint runs past the end\")\nErr(\"truncated: field 1 runs past the end\")\nErr(\"truncated: field 1 runs past the end\")\nErr(\"field 1 has wire type 7, which protobuf does not have\")\nErr(\"field number 0 is out of range\")\nErr(\"`s`: a string is not UTF-8 at byte 0\")\nErr(\"truncated: a varint runs past the end\")\nErr(\"a varint is longer than 64 bits\")\nErr(\"`t`: truncated: a varint runs past the end\")\nErr(\"`t.a`: expected a varint, found a fixed64\")\n";
+    (* a type that holds itself, and how deep a message may be read *)
+    let tree = "struct Tree {\n    @field(1) value: Int,\n    @field(2) kids: List[Tree],\n    @field(3) parent: Option[Tree],\n}\n\nfn deep(n: Int) -> Tree {\n    let mut t = Tree { value: 0, kids: [], parent: None }\n    for i in 0..<n {\n        t = Tree { value: i, kids: [t], parent: None }\n    }\n    t\n}\n" in
+    pb "proto-recursive" tree
+      (enc "Tree" "Tree { value: 1, kids: [Tree { value: 2, kids: [], parent: None }], parent: Some(Tree { value: 0, kids: [], parent: None }) }"
+       ^ "    let ok: Result[Tree, Str] = protobuf.decode(protobuf.encode(deep(99)))\n    out.print(\"{ok.is_ok()}\")\n    let no: Result[Tree, Str] = protobuf.decode(protobuf.encode(deep(100)))\n    out.print(\"{no.map(|t| t.value)}\")\n")
+      ("0801120208021a00\ntrue\ntrue\nErr(\"`" ^ String.concat "." (List.init 100 (fun _ -> "kids[0]")) ^ "`: messages nested more than 100 deep\")\n");
+    pb "proto-generic" "struct Page[T] {\n    @field(1) items: List[T],\n    @field(2) next: Option[Str],\n}\n\nstruct Port {\n    @field(1) n: Int,\n}\n"
+      (enc "Page[Port]" "Page { items: [Port { n: 1 }], next: Some(\"x\") }" ^ enc "Page[Int]" "Page { items: [1, 2], next: None }") "0a020801120178\ntrue\n0a020102\ntrue\n";
+    (* E0212 *)
+    let e212 name decls body msg = says name ("use protobuf\n\n" ^ decls ^ "\nfn main() {\n" ^ body ^ "}\n") "E0212" msg in
+    e212 "proto-no-number" "struct A {\n    @field(1) a: Int,\n    b: Int,\n}\n" "    let _ = protobuf.encode(A { a: 1, b: 2 })\n" "`protobuf.encode` cannot convert `A`: field `b` of `A` has no `@field` number";
+    e212 "proto-no-number-note" "struct A {\n    b: Int,\n}\n" "    let _ = protobuf.encode(A { b: 2 })\n" "give every field a number: `@field(1) id: Int`";
+    e212 "proto-payload" "enum S {\n    Dot,\n    Circle(Float),\n}\n\nstruct A {\n    @field(1) s: S,\n}\n" "    let _ = protobuf.encode(A { s: S.Dot })\n" "`protobuf.encode` cannot convert `A`: variant `Circle` of `S` has a payload";
+    e212 "proto-not-message" "" "    let _ = protobuf.encode([1])\n" "`protobuf.encode` cannot convert `List[Int]`: only a struct whose fields have `@field` numbers is a message";
+    e212 "proto-list-list" "struct A {\n    @field(1) l: List[List[Int]],\n}\n" "    let _ = protobuf.encode(A { l: [] })\n" "it holds `List[Int]`, which has no protobuf form";
+    e212 "proto-bool-keys" "struct A {\n    @field(1) m: Map[Bool, Int],\n}\n" "    let _ = protobuf.encode(A { m: map() })\n" "it holds `Map[Bool, Int]`, which has no protobuf form";
+    e212 "proto-fs" "struct A {\n    @field(1) fs: Fs,\n}\n" "    let r: Result[A, Str] = protobuf.decode(bytes([]))\n" "`protobuf.decode` cannot convert `A`: field `fs` of `A` holds `Fs`, which has no protobuf form";
+    e212 "proto-tuple" "struct A {\n    @field(1) t: (Int, Int),\n}\n" "    let _ = protobuf.encode(A { t: (1, 2) })\n" "it holds `(Int, Int)`, which has no protobuf form";
+    e212 "proto-unknown-type" "" "    let _ = protobuf.decode(bytes([]))\n" "say the type: `let p: Ping = protobuf.decode(b)?`";
+    e212 "proto-type-param" "fn f[T](x: T) -> Bytes {\n    protobuf.encode(x)\n}\n" "    let _ = f(1)\n" "`protobuf.encode` needs to know the type it converts here, and it is the type parameter `T`";
+    (* the attribute *)
+    let attr name src code msg = says name (src ^ "\nfn main() {}\n") code msg in
+    attr "field-zero" "struct A {\n    @field(0) a: Int,\n}\n" "E0128" "a field number is 1 to 536870911, and not 19000 to 19999, which protobuf keeps for itself";
+    attr "field-reserved" "struct A {\n    @field(19999) a: Int,\n}\n" "E0128" "a field number is 1 to 536870911";
+    attr "field-too-big" "struct A {\n    @field(536870912) a: Int,\n}\n" "E0128" "a field number is 1 to 536870911";
+    attr "field-string" "struct A {\n    @field(\"1\") a: Int,\n}\n" "E0128" "`@field` takes one integer: `@field(1)`";
+    attr "field-bare" "struct A {\n    @field a: Int,\n}\n" "E0128" "`@field` takes one integer: `@field(1)`";
+    attr "field-variant-zero" "enum E {\n    A,\n    @field(0) B,\n}\n" "E0124" "variants `A` and `B` both have the number 0";
+    attr "field-variant-big" "enum E {\n    @field(2147483648) A,\n}\n" "E0128" "a variant's number is 0 to 2147483647";
+    attr "field-dup" "struct A {\n    @field(1) a: Int,\n    @field(1) b: Int,\n}\n" "E0124" "fields `a` and `b` both have the number 1";
+    attr "field-variant-dup" "enum E {\n    A,\n    B,\n    @field(1) C,\n}\n" "E0124" "variants `B` and `C` both have the number 1";
+    attr "field-payload" "enum E {\n    @field(1) A(Int),\n}\n" "E0126" "`@field` goes on a variant without a payload";
+    attr "field-on-fn" "@field(1)\nfn f() {}\n" "E0126" "`@field` goes on a struct field or an enum variant";
+    attr "field-on-struct" "@field(1)\nstruct A {\n    a: Int,\n}\n" "E0126" "`@field` goes on a struct field or an enum variant";
+    attr "field-embedded" "struct U {\n    a: Int,\n}\n\nstruct A {\n    @field(1) U,\n}\n" "E0126" "give it a field name to number it, as in `@field(1) u: U`";
+    attr "field-misspelt" "struct A {\n    @feild(1) a: Int,\n}\n" "E0125" "did you mean `field`?";
+    errs "field-unused" "struct A {\n    @field(1) a: Int,\n    @key(\"b\") @field(2) @deprecated(\"use a\") b: Int,\n}\n\nenum E {\n    A,\n    @field(7) B,\n}\n\nfn main() {}\n" [];
+    (let src = "enum E {\n    @deprecated(\"x\")   @field(3) A,\n}\n\nstruct S {\n    @deprecated(\"y\") @field(1)   @key(\"k\") a: Int,\n}\n" in
+     let want = "enum E {\n    @field(3) @deprecated(\"x\") A,\n}\n\nstruct S {\n    @key(\"k\") @field(1) @deprecated(\"y\") a: Int,\n}\n" in
+     let got = try Fmt.format ~file:"field-fmt.lmn" src with Diag.Fatal d -> "error: " ^ d.message in
+     ok "field-fmt" (got = want) (sprintf "got:\n%s\nwant:\n%s" got want);
+     check_fmt "field-fmt" src ()));
    (* W0003: a use of a deprecated item from another file *)
    (let lib = "@deprecated(\"use load_all\")\npub fn load() -> Int {\n    load() + 0\n}\npub fn load_all() -> Int {\n    load()\n}\npub struct S {\n    @deprecated(\"use y\") x: Int,\n    y: Int,\n}\n@deprecated(\"use S\")\npub struct Old { a: Int }\npub enum E {\n    @deprecated(\"use B\") A,\n    B,\n}\n@deprecated(\"use twice2\")\npub fn twice(self: S) -> Int {\n    self.y * 2\n}\npub fn twice2(self: S) -> Int {\n    self.twice()\n}\n@deprecated(\"use Int\")\npub type Num = Int\n@deprecated(\"use Shape2\")\npub interface Shape {\n    fn area(self) -> Int\n}\n" in
     let modules = [ ("lib", lib) ] in

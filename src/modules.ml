@@ -1004,13 +1004,14 @@ let load_and_check path src : item list * Diag.t list * Check.fn_info list =
         (* the modules that read rows into structs, in this order *)
         let rows = List.filter_map loaded [ "sql"; "postgres" ] in
         let yaml = loaded "yaml" in
+        let proto = loaded "protobuf" in
         (* the `@encode` and `@decode` functions, checked once the program has *)
         match if Diag.errors ds = [] then Derive.conversions items else (Hashtbl.create 1, []) with
         | _, (_ :: _ as errs) -> (items, errs @ ds, infos)
         | convs, [] -> (
         match loaded "json" with
-        | json when (json <> None || yaml <> None || rows <> []) && Diag.errors ds = [] -> (
-          match Derive.expand ?json ?yaml ~rows ~convs items with
+        | json when (json <> None || yaml <> None || rows <> [] || proto <> None) && Diag.errors ds = [] -> (
+          match Derive.expand ?json ?yaml ~rows ?proto ~convs items with
           | None -> (items, ds, infos)
           | Some (items, (_ :: _ as errs)) -> (items, errs @ ds, infos)
           | Some (items, []) -> let ds, infos = Check.check_program items in (items, ds, infos))

@@ -155,6 +155,7 @@ fn written(g: Gen, t: types.Ty) -> Result[ast.TyExpr, Str] {
         TBool => Ok(te(g, TyName("Bool", []))),
         TStr => Ok(te(g, TyName("Str", []))),
         TBytes => Ok(te(g, TyName("Bytes", []))),
+        TUInt(n) => Ok(te(g, TyName("UInt{n}", []))),
         TUnit => Ok(te(g, TyUnit)),
         TList(a) => Ok(te(g, TyName("List", [written(g, a)?]))),
         TMap(k, v) => Ok(te(g, TyName("Map", [written(g, k)?, written(g, v)?]))),
@@ -974,6 +975,230 @@ fn conv_column(g: Gen, f: Str, ft: types.Ty, a: types.Ty) -> Result[Option[(Conv
     }
 }
 
+// ---------- protobuf ----------
+
+// The helper suffix and wire type of a scalar: protobuf's int64, uint32,
+// uint64, bool, double, string and bytes. A field's `UInt32` is a name
+// until the checker reads it, so both forms are taken.
+fn proto_scalar(t: types.Ty) -> Option[(Str, Int)] {
+    match t {
+        TInt => Some(("int", 0)),
+        TUInt(32) => Some(("uint32", 0)),
+        TNamed("UInt32", []) => Some(("uint32", 0)),
+        TUInt(64) => Some(("uint64", 0)),
+        TNamed("UInt64", []) => Some(("uint64", 0)),
+        TBool => Some(("bool", 0)),
+        TFloat => Some(("double", 1)),
+        TStr => Some(("str", 2)),
+        TBytes => Some(("bytes", 2)),
+        _ => None,
+    }
+}
+
+fn proto_struct(g: Gen, t: types.Ty) -> Option[(Str, List[types.Ty])] {
+    match t {
+        TNamed(n, args) if g.structs.contains(n) && !ast.is_tuple_name(n) => Some((n, args)),
+        _ => None,
+    }
+}
+
+fn proto_enum(g: Gen, t: types.Ty) -> Option[(Str, List[types.Ty])] {
+    match t {
+        TNamed(n, args) if n != "Option" && g.enums.contains(n) => Some((n, args)),
+        _ => None,
+    }
+}
+
+// A struct's fields with their numbers and types, once `proto_check` has
+// passed it.
+fn proto_fields(g: Gen, n: Str, args: List[types.Ty]) -> List[(Str, Int, types.Ty)] {
+    let sd = g.structs[n]
+    let env = sd.generics.zip(args)
+    sd.fields.map(|f| (f.name, f.num.map(|x| x.0) ?? 0, field_ty(env, f.ty) ?? TErr))
+}
+
+// A variant's number: its `@field`, or its index.
+fn proto_variants(g: Gen, n: Str) -> List[(Str, Int)] {
+    g.enums[n].variants.with_index().map(|p| (p.1.name, p.1.num.map(|x| x.0) ?? p.0))
+}
+
+// The first part of `top` protobuf has no form for, in the order the
+// fields are declared, as the words after "cannot convert `T`: ": `top` is
+// a message, a struct whose fields all have `@field`; a field is a scalar,
+// a message or an enum without payloads (an element), or an Option or List
+// of one, or a Map from `Str` or an integer to one.
+fn proto_check(g: Gen, top: types.Ty) -> Result[(), Str] {
+    match proto_struct(g, top) {
+        Some((n, args)) => {
+            let mut seen: Map[Str, Bool] = map()
+            proto_message(g, top, top, n, args, mut seen)
+        },
+        None => Err("only a struct whose fields have `@field` numbers is a message"),
+    }
+}
+
+fn proto_no(g: Gen, top: types.Ty, t: types.Ty) -> Str {
+    if show(g, t) == show(g, top) { "it has no protobuf form" } else { "it holds {quoted(g, t)}, which has no protobuf form" }
+}
+
+fn proto_message(g: Gen, top: types.Ty, t: types.Ty, n: Str, args: List[types.Ty], mut seen: Map[Str, Bool]) -> Result[(), Str] {
+    let k = show(g, t)
+    if seen.contains(k) {
+        return Ok(())
+    }
+    seen[k] = true
+    let sd = g.structs[n]
+    let env = sd.generics.zip(args)
+    for f in sd.fields {
+        if f.num.is_none() {
+            return Err("field `{f.name}` of {quoted(g, t)} has no `@field` number")
+        }
+        let ft = match field_ty(env, f.ty) {
+            Ok(x) => x,
+            Err(w) => { return Err("field `{f.name}` of {quoted(g, t)} holds {w}, which has no protobuf form") },
+        }
+        proto_field(g, top, ft, mut seen)?
+    }
+    Ok(())
+}
+
+fn proto_field(g: Gen, top: types.Ty, ft: types.Ty, mut seen: Map[Str, Bool]) -> Result[(), Str] {
+    match ft {
+        TNamed("Option", [a]) => proto_elem(g, top, a, mut seen),
+        TList(a) => proto_elem(g, top, a, mut seen),
+        TMap(k, v) => match proto_scalar(k) {
+            Some((s, _)) if s == "int" || s == "uint32" || s == "uint64" || s == "str" => proto_elem(g, top, v, mut seen),
+            _ => Err(proto_no(g, top, ft)),
+        },
+        _ => proto_elem(g, top, ft, mut seen),
+    }
+}
+
+fn proto_elem(g: Gen, top: types.Ty, a: types.Ty, mut seen: Map[Str, Bool]) -> Result[(), Str] {
+    if proto_scalar(a).is_some() {
+        return Ok(())
+    }
+    match (proto_struct(g, a), proto_enum(g, a)) {
+        (Some((n, args)), _) => proto_message(g, top, a, n, args, mut seen),
+        (None, Some((n, _))) => {
+            for v in g.enums[n].variants {
+                if !v.payload.is_empty() {
+                    return Err("variant `{v.name}` of {quoted(g, a)} has a payload")
+                }
+            }
+            Ok(())
+        },
+        _ => Err(proto_no(g, top, a)),
+    }
+}
+
+// The encoder, decoder and wire type of an element type: a helper of
+// protobuf.lmn for a scalar, and `to$N` and `from$N` written for a message
+// or an enum the first time it is asked for, after the coders of its
+// fields' types, in order.
+fn proto_coders(g: Gen, t: types.Ty) -> ((Str, Str, Int), Gen) {
+    match proto_scalar(t) {
+        Some((s, w)) => { return ((jf(g, "of_" + s), jf(g, "from_" + s), w), g) },
+        None => {},
+    }
+    let wire = if proto_enum(g, t).is_some() { 0 } else { 2 }
+    let key = show(g, t)
+    match g.names.get(key) {
+        Some(k) => { return ((jf(g, "to${k}"), jf(g, "from${k}"), wire), g) },
+        None => {},
+    }
+    let mut g = g
+    g.count = g.count + 1
+    let k = g.count
+    g.names[key] = k
+    let to = jf(g, "to${k}")
+    let from = jf(g, "from${k}")
+    let ((enc, dec), g2) = proto_bodies(g, t)
+    let mut g = g2
+    let raw = te(g, TyName(jf(g, "Raw"), []))
+    let st = te(g, TyName("Str", []))
+    let bt = te(g, TyName("Bytes", []))
+    let tt = written(g, t) ?? te(g, TyUnit)
+    let rt = written(g, TNamed("Result", [t, TStr])) ?? te(g, TyUnit)
+    g.out = g.out + [fn_item(g, to, [param(g, "x", tt)], bt, enc), fn_item(g, from, [param(g, "r", raw), param(g, "at", st)], rt, dec)]
+    ((to, from, wire), g)
+}
+
+// The bodies of `t`'s encoder (of `x`, its bytes) and decoder (of the
+// field `r`, at `at`).
+fn proto_bodies(g0: Gen, t: types.Ty) -> ((ast.Block, ast.Block), Gen) {
+    let mut g = g0
+    let x = var(g, "x")
+    let r = var(g, "r")
+    let at = var(g, "at")
+    match (proto_struct(g, t), proto_enum(g, t)) {
+        (Some((n, args)), _) => {
+            let fs = proto_fields(g, n, args)
+            // the parts' coders first, in order
+            for (_, _, ft) in fs {
+                match ft {
+                    TNamed("Option", [a]) => {
+                        g = proto_coders(g, a).1
+                    },
+                    TList(a) => {
+                        g = proto_coders(g, a).1
+                    },
+                    TMap(kt, vt) => {
+                        g = proto_coders(g, kt).1
+                        g = proto_coders(g, vt).1
+                    },
+                    _ => {
+                        g = proto_coders(g, ft).1
+                    },
+                }
+            }
+            let gg = g
+            let c = |a: types.Ty| proto_coders(gg, a).0
+            // written in order of their numbers, as protobuf's libraries
+            // write them
+            let mut puts: List[ast.Expr] = []
+            for (f, k, ft) in fs.sort_by(|p| p.1) {
+                let value = ex(g, EField(x, f, g.sp))
+                puts.push(match ft {
+                    TNamed("Option", [a]) => call(g, jf(g, "put_option"), [num(g, k), num(g, c(a).2), value, var(g, c(a).0)]),
+                    TList(a) => call(g, jf(g, if c(a).2 == 2 { "put_repeated" } else { "put_packed" }), [num(g, k), value, var(g, c(a).0)]),
+                    TMap(kt, vt) => call(g, jf(g, "put_map"), [num(g, k), value, num(g, c(kt).2), var(g, c(kt).0), num(g, c(vt).2), var(g, c(vt).0)]),
+                    _ if proto_struct(g, ft).is_some() => call(g, jf(g, "always"), [num(g, k), num(g, 2), call(g, c(ft).0, [value])]),
+                    _ => call(g, jf(g, "put"), [num(g, k), num(g, c(ft).2), call(g, c(ft).0, [value])]),
+                })
+            }
+            let mut gets: List[ast.FieldInit] = []
+            for (f, k, ft) in fs {
+                let fsv = var(g, "fs")
+                let path = call(g, jf(g, "inside"), [at, text(g, f)])
+                let got = match ft {
+                    TNamed("Option", [a]) => call(g, jf(g, "maybe"), [fsv, num(g, k), path, var(g, c(a).1)]),
+                    TList(a) if c(a).2 == 2 => call(g, jf(g, "repeated"), [fsv, num(g, k), path, var(g, c(a).1)]),
+                    TList(a) => call(g, jf(g, "packed"), [fsv, num(g, k), path, num(g, c(a).2), var(g, c(a).1)]),
+                    TMap(kt, vt) => call(g, jf(g, "map_of"), [fsv, num(g, k), path, var(g, c(kt).1), var(g, c(vt).1)]),
+                    _ => call(g, jf(g, "one"), [fsv, num(g, k), path, var(g, c(ft).1)]),
+                }
+                gets.push(ast.FieldInit { name: f, span: g.sp, value: try_(g, got) })
+            }
+            let enc = only(g, call(g, jf(g, "message"), [ex(g, EList(puts))]))
+            let s = let_(g, "fs", try_(g, call(g, jf(g, "fields"), [r, at])))
+            let dec = ast.Block { stmts: [s], tail: Some(ok(g, ex(g, EStruct(n, g.sp, gets)))), span: g.sp }
+            ((enc, dec), g)
+        },
+        (None, Some((n, _))) => {
+            let vs = proto_variants(g, n)
+            let arms = vs.map(|v| ast.Arm { pat: pat(g, PVariant(Some(n), v.0, [])), guard: None, body: num(g, v.1) })
+            let enc = only(g, call(g, jf(g, "of_int"), [ex(g, EMatch(x, arms))]))
+            let s = let_(g, "n", try_(g, call(g, jf(g, "from_int"), [r, at])))
+            let darms = vs.map(|v| ast.Arm { pat: pat(g, PInt(v.1)), guard: None, body: ok(g, ex(g, EField(var(g, n), v.0, g.sp))) })
+            let other = ast.Arm { pat: pat(g, PWild), guard: None, body: call(g, "Err", [call(g, jf(g, "no_variant"), [at, var(g, "n"), text(g, show(g, t))])]) }
+            let dec = ast.Block { stmts: [s], tail: Some(ex(g, EMatch(var(g, "n"), darms + [other]))), span: g.sp }
+            ((enc, dec), g)
+        },
+        _ => ((only(g, ex(g, EUnit)), only(g, ex(g, EUnit))), g),
+    }
+}
+
 // ---------- @encode and @decode ----------
 
 // The module an item's name is in: "" for the program's main file.
@@ -1265,7 +1490,7 @@ pub struct Expanded {
 // are the loaded ones, not the checker's rewritten ones, so checking the
 // result is checking a new program; the uses keep their ids, which `c`
 // knows.
-pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], items: List[ast.Item], c: typecheck.Checked, convs: Map[Str, Conv]) -> Option[Expanded] {
+pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], proto: Option[Str], items: List[ast.Item], c: typecheck.Checked, convs: Map[Str, Conv]) -> Option[Expanded] {
     let mut structs: Map[Str, ast.StructDecl] = map()
     let mut enums: Map[Str, ast.EnumDecl] = map()
     // the prelude's types too: Result is an enum like any other
@@ -1292,6 +1517,8 @@ pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], items: List
     // conversions, and their problems
     let mut rgs = rows.map(|q| Gen { q, vt: "Value", other: "", sp: span0, structs, enums, convs, names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst })
     let mut rdiags: List[List[diag.Diag]] = rows.map(|_| [])
+    // protobuf's, in the protobuf module
+    let mut pg = { g with q: proto ?? "", vt: "", other: "" }
     let mut wrappers: Map[Str, Str] = map()
     let mut diags: List[diag.Diag] = []
     let mut rewrites: Map[Int, ast.ExprDesc] = map()
@@ -1301,10 +1528,27 @@ pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], items: List
     let mut found = false
     let is_json = |n: Str| json.is_some() && (n == jf(g, "encode") || n == jf(g, "decode") || n == jf(g, "to_value") || n == jf(g, "from_value"))
     let is_yaml = |n: Str| yaml.is_some() && (n == jf(y, "encode") || n == jf(y, "decode"))
+    let is_proto = |n: Str| proto.is_some() && (n == jf(pg, "encode") || n == jf(pg, "decode"))
     let row_module = |n: Str| rgs.with_index().find(|p| n == jf(p.1, "decode") || n == jf(p.1, "values")).map(|p| p.0)
     // a table test's case, then the body
     for e in items.flat_map(fn_exprs) {
         match e.desc {
+            EVar(n) if is_proto(n) => {
+                found = true
+                let x = convert_proto(pg, n, e, c, wrappers)
+                pg = x.g
+                wrappers = x.wrappers
+                match x.rewrite {
+                    Some(r) => {
+                        rewrites[e.id] = r
+                    },
+                    None => {},
+                }
+                match x.diag {
+                    Some(d) => diags.push(d),
+                    None => {},
+                }
+            },
             EVar(n) if is_json(n) => {
                 found = true
                 let x = convert(g, "json", "JSON", n, e, c, wrappers)
@@ -1424,7 +1668,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], items: List
     }
     let items = typecheck.rewrite_items({ c.state with rewrites }, items)
     let mut more: List[ast.Item] = []
-    for i in g.out + y.out + rgs.flat_map(|x| x.out) {
+    for i in g.out + y.out + rgs.flat_map(|x| x.out) + pg.out {
         let i2 = ids.item(i, mut next)
         more.push(i2)
     }
@@ -1502,6 +1746,49 @@ fn convert(g0: Gen, m: Str, holds: Str, n: Str, e: ast.Expr, c: typecheck.Checke
             Converted { g, wrappers, rewrite: None, diag: Some(no_form(g, e, what, t, inner, holds)) }
         },
     }
+}
+
+// A use `e` of protobuf's `encode` or `decode` (`n`).
+fn convert_proto(g0: Gen, n: Str, e: ast.Expr, c: typecheck.Checked, wrappers0: Map[Str, Str]) -> Converted {
+    let mut g = g0
+    let mut wrappers = wrappers0
+    g.sp = e.span
+    let encode = n == jf(g, "encode")
+    let what = if encode { "protobuf.encode" } else { "protobuf.decode" }
+    let note = if encode { "convert where the type is known" } else { "say the type: `let p: Ping = protobuf.decode(b)?`" }
+    let t = match known(c, e, what, note) {
+        Err(d) => { return Converted { g, wrappers, rewrite: None, diag: Some(d) } },
+        Ok(t) => t,
+    }
+    let key = what + " " + show(g, t)
+    match wrappers.get(key) {
+        Some(w) => { return Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None } },
+        None => {},
+    }
+    match proto_check(g, t) {
+        Err(clause) => {
+            let why = if clause.ends_with("has no `@field` number") {
+                "give every field a number: `@field(1) id: Int`"
+            } else {
+                "protobuf holds Int, UInt32, UInt64, Bool, Float, Str, Bytes, structs whose fields have `@field` numbers, enums without payloads, and Option, List and Map of those"
+            }
+            return Converted { g, wrappers, rewrite: None, diag: Some(diag.error("E0212", e.span, "`{what}` cannot convert {quoted(g, t)}: {clause}").note(why)) }
+        },
+        Ok(_) => {},
+    }
+    let ((to, from, _), g2) = proto_coders(g, t)
+    g = g2
+    let op = if encode { "encode" } else { "decode" }
+    let w = jf(g, "{op}${wrappers.len() + 1}")
+    let bt = te(g, TyName("Bytes", []))
+    let item = if encode {
+        fn_item(g, w, [param(g, "x", written(g, t) ?? te(g, TyUnit))], bt, only(g, call(g, to, [var(g, "x")])))
+    } else {
+        fn_item(g, w, [param(g, "b", bt)], written(g, TNamed("Result", [t, TStr])) ?? te(g, TyUnit), only(g, call(g, jf(g, "from_message"), [var(g, "b"), var(g, from)])))
+    }
+    g.out = g.out + [item]
+    wrappers[key] = w
+    Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None }
 }
 
 // The type a use converts, or an E0212 when it is not known.

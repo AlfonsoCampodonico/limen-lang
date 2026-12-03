@@ -1,0 +1,48 @@
+// E0212: types protobuf has no form for, a field without a number, and a
+// type not known where it is used
+use protobuf
+
+enum Shape {
+    Dot,
+    Circle(Float),
+}
+
+struct NoNumber {
+    @field(1) a: Int,
+    b: Int,
+}
+
+struct Holds {
+    @field(1) inner: Inner,
+}
+
+struct Inner {
+    @field(1) shape: Shape,
+}
+
+struct Nested {
+    @field(1) rows: List[List[Int]],
+}
+
+struct BoolKeys {
+    @field(1) m: Map[Bool, Int],
+}
+
+struct Fn {
+    @field(1) f: fn() -> Int,
+}
+
+fn generic[T](x: T) -> Bytes {
+    protobuf.encode(x)
+}
+
+fn main() {
+    let _ = protobuf.encode(NoNumber { a: 1, b: 2 })
+    let _ = protobuf.encode(Holds { inner: Inner { shape: Shape.Dot } })
+    let _ = protobuf.encode(Nested { rows: [] })
+    let _ = protobuf.encode(BoolKeys { m: map() })
+    let _ = protobuf.encode(Fn { f: || 1 })
+    let _ = protobuf.encode(5)
+    let _ = protobuf.decode(bytes([]))
+    let _ = generic(1)
+}

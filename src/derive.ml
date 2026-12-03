@@ -98,6 +98,7 @@ let rec written st t =
   | TBool -> te st (TyName ("Bool", []))
   | TStr -> te st (TyName ("Str", []))
   | TBytes -> te st (TyName ("Bytes", []))
+  | TUInt n -> te st (TyName ("UInt" ^ string_of_int n, []))
   | TUnit -> te st TyUnit
   | TList a -> te st (TyName ("List", [ written st a ]))
   | TMap (k, v) -> te st (TyName ("Map", [ written st k; written st v ]))
@@ -597,6 +598,176 @@ let row_coders st t : string * string =
       (reader, writer)
     | _ -> raise (Unsupported "it is not a struct"))
 
+(* ---------- protobuf ---------- *)
+
+(* What a type has no protobuf form for: the words after "cannot convert
+   `T`: ". *)
+exception Proto_no of string
+
+(* The helper suffix and wire type of a scalar: protobuf's int64, uint32,
+   uint64, bool, double, string and bytes. A field's `UInt32` is a name
+   until the checker reads it, so both forms are taken. *)
+let proto_scalar t =
+  match repr t with
+  | TInt -> Some ("int", 0)
+  | TUInt 32 | TNamed ("UInt32", []) -> Some ("uint32", 0)
+  | TUInt 64 | TNamed ("UInt64", []) -> Some ("uint64", 0)
+  | TBool -> Some ("bool", 0)
+  | TFloat -> Some ("double", 1)
+  | TStr -> Some ("str", 2)
+  | TBytes -> Some ("bytes", 2)
+  | _ -> None
+
+let proto_struct st t =
+  match repr t with TNamed (n, args) when Hashtbl.mem st.structs n && not (is_tuple_name n) -> Some (n, args) | _ -> None
+
+let proto_enum st t = match repr t with TNamed (n, args) when n <> "Option" && Hashtbl.mem st.enums n -> Some (n, args) | _ -> None
+
+(* A struct's fields with their numbers and types, once [proto_check] has
+   passed it. *)
+let proto_fields st n args =
+  let sd = Hashtbl.find st.structs n in
+  let env = List.combine sd.st_gen args in
+  List.map (fun (f, _, fte) -> (f, fst (List.assoc f sd.st_nums), field_ty env fte)) sd.st_fields
+
+(* A variant's number: its `@field`, or its index. *)
+let proto_variants st n =
+  let ed = Hashtbl.find st.enums n in
+  List.mapi (fun i (v, _, _) -> (v, match List.assoc_opt v ed.en_nums with Some (k, _) -> k | None -> i)) ed.en_variants
+
+(* Raise Proto_no for the first part of [top] protobuf has no form for, in
+   the order the fields are declared: [top] is a message, a struct whose
+   fields all have `@field`; a field is a scalar, a message or an enum
+   without payloads (an element), or an Option or List of one, or a Map
+   from `Str` or an integer to one. *)
+let proto_check st top =
+  let seen = Hashtbl.create 16 in
+  let no t =
+    raise (Proto_no (if show t = show top then "it has no protobuf form" else sprintf "it holds `%s`, which has no protobuf form" (show t)))
+  in
+  let rec message t n args =
+    if not (Hashtbl.mem seen (show t)) then begin
+      Hashtbl.replace seen (show t) ();
+      let sd = Hashtbl.find st.structs n in
+      let env = List.combine sd.st_gen args in
+      List.iter
+        (fun (f, _, fte) ->
+          if not (List.mem_assoc f sd.st_nums) then raise (Proto_no (sprintf "field `%s` of `%s` has no `@field` number" f (show t)));
+          let ft =
+            try field_ty env fte
+            with Unsupported w -> raise (Proto_no (sprintf "field `%s` of `%s` holds %s, which has no protobuf form" f (show t) w))
+          in
+          field ft)
+        sd.st_fields
+    end
+  and field ft =
+    match repr ft with
+    | TNamed ("Option", [ a ]) | TList a -> elem a
+    | TMap (k, v) -> (
+      match proto_scalar k with Some (("int" | "uint32" | "uint64" | "str"), _) -> elem v | _ -> no ft)
+    | _ -> elem ft
+  and elem a =
+    if proto_scalar a = None then
+      match (proto_struct st a, proto_enum st a) with
+      | Some (n, args), _ -> message a n args
+      | None, Some (n, _) ->
+        List.iter
+          (fun (v, _, ts) -> if ts <> [] then raise (Proto_no (sprintf "variant `%s` of `%s` has a payload" v (show a))))
+          (Hashtbl.find st.enums n).en_variants
+      | None, None -> no a
+  in
+  match proto_struct st top with
+  | Some (n, args) -> message top n args
+  | None -> raise (Proto_no "only a struct whose fields have `@field` numbers is a message")
+
+(* The encoder, decoder and wire type of an element type: a helper of
+   protobuf.lmn for a scalar, and `to$N` and `from$N` written for a message
+   or an enum the first time it is asked for, after the coders of its
+   fields' types, in order. *)
+let rec proto_coders st t : string * string * int =
+  match proto_scalar t with
+  | Some (s, w) -> (jf st ("of_" ^ s), jf st ("from_" ^ s), w)
+  | None -> (
+    let wire = if proto_enum st t <> None then 0 else 2 in
+    let key = show t in
+    match Hashtbl.find_opt st.names key with
+    | Some k -> (jf st (sprintf "to$%d" k), jf st (sprintf "from$%d" k), wire)
+    | None ->
+      st.count <- st.count + 1;
+      let k = st.count in
+      Hashtbl.replace st.names key k;
+      let to_ = jf st (sprintf "to$%d" k) and from = jf st (sprintf "from$%d" k) in
+      let enc, dec = proto_bodies st t in
+      let fn name params ret body =
+        IFn
+          { fn_name = name; fn_span = st.sp; fn_gen = []; fn_params = params; fn_ret = Some ret; fn_body = body;
+            fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_pub = false; fn_bounds = [];
+            fn_foreign = None; fn_deprecated = None; fn_convert = None }
+      in
+      let prm n t = { prm_name = n; prm_span = st.sp; prm_ty = t; prm_default = None; prm_mut = false } in
+      st.out <-
+        fn from [ prm "r" (te st (TyName (jf st "Raw", []))); prm "at" (written st TStr) ] (written st (TNamed ("Result", [ t; TStr ]))) dec
+        :: fn to_ [ prm "x" (written st t) ] (written st TBytes) enc
+        :: st.out;
+      (to_, from, wire))
+
+(* The bodies of [t]'s encoder (of `x`, its bytes) and decoder (of the
+   field `r`, at `at`). *)
+and proto_bodies st t : block * block =
+  let x = var st "x" and r = var st "r" and at = var st "at" in
+  let int n = ex st (EInt (Int64.of_int n)) in
+  let only e = block st [] e in
+  match (proto_struct st t, proto_enum st t) with
+  | Some (n, args), _ ->
+    let fs = proto_fields st n args in
+    (* the parts' coders first, in order *)
+    List.iter
+      (fun (_, _, ft) ->
+        match repr ft with
+        | TNamed ("Option", [ a ]) | TList a -> ignore (proto_coders st a)
+        | TMap (k, v) -> ignore (proto_coders st k); ignore (proto_coders st v)
+        | _ -> ignore (proto_coders st ft))
+      fs;
+    let enc_of a = let e, _, _ = proto_coders st a in e and dec_of a = let _, d, _ = proto_coders st a in d in
+    let wire_of a = let _, _, w = proto_coders st a in w in
+    let put (f, num, ft) =
+      let value = ex st (EField (x, f, st.sp)) in
+      match repr ft with
+      | TNamed ("Option", [ a ]) -> call st (jf st "put_option") [ int num; int (wire_of a); value; var st (enc_of a) ]
+      | TList a -> call st (jf st (if wire_of a = 2 then "put_repeated" else "put_packed")) [ int num; value; var st (enc_of a) ]
+      | TMap (k, v) -> call st (jf st "put_map") [ int num; value; int (wire_of k); var st (enc_of k); int (wire_of v); var st (enc_of v) ]
+      | _ when proto_struct st ft <> None -> call st (jf st "always") [ int num; int 2; call st (enc_of ft) [ value ] ]
+      | _ -> call st (jf st "put") [ int num; int (wire_of ft); call st (enc_of ft) [ value ] ]
+    in
+    let get (f, num, ft) =
+      let fsv = var st "fs" and path = call st (jf st "inside") [ at; str st f ] in
+      let got =
+        match repr ft with
+        | TNamed ("Option", [ a ]) -> call st (jf st "maybe") [ fsv; int num; path; var st (dec_of a) ]
+        | TList a when wire_of a = 2 -> call st (jf st "repeated") [ fsv; int num; path; var st (dec_of a) ]
+        | TList a -> call st (jf st "packed") [ fsv; int num; path; int (wire_of a); var st (dec_of a) ]
+        | TMap (k, v) -> call st (jf st "map_of") [ fsv; int num; path; var st (dec_of k); var st (dec_of v) ]
+        | _ -> call st (jf st "one") [ fsv; int num; path; var st (dec_of ft) ]
+      in
+      (f, st.sp, try_ st got)
+    in
+    (* written in order of their numbers, as protobuf's libraries write them *)
+    let by_num = List.sort (fun (_, a, _) (_, b, _) -> compare a b) fs in
+    let enc = call st (jf st "message") [ ex st (EList (List.map put by_num)) ] in
+    let s = { sdesc = SLet (false, "fs", st.sp, None, try_ st (call st (jf st "fields") [ r; at ])); sspan = st.sp } in
+    (only enc, block st [ s ] (call st "Ok" [ ex st (EStruct (n, st.sp, List.map get fs)) ]))
+  | None, Some (n, _) ->
+    let vs = proto_variants st n in
+    let enc =
+      call st (jf st "of_int")
+        [ ex st (EMatch (x, List.map (fun (v, k) -> { apat = pat st (PVariant (Some n, v, [])); aguard = None; abody = int k }) vs)) ]
+    in
+    let s = { sdesc = SLet (false, "n", st.sp, None, try_ st (call st (jf st "from_int") [ r; at ])); sspan = st.sp } in
+    let arms = List.map (fun (v, k) -> { apat = pat st (PInt (Int64.of_int k)); aguard = None; abody = call st "Ok" [ ex st (EField (var st n, v, st.sp)) ] }) vs in
+    let other = { apat = pat st PWild; aguard = None; abody = call st "Err" [ call st (jf st "no_variant") [ at; var st "n"; str st (show t) ] ] } in
+    (only enc, block st [ s ] (ex st (EMatch (var st "n", arms @ [ other ]))))
+  | None, None -> raise (Unsupported (show t))
+
 (* ---------- @encode and @decode ---------- *)
 
 (* The module an item's name is in: "" for the program's main file. *)
@@ -822,7 +993,7 @@ let rec concrete t =
    `db.all` and `db.one`, pointed at its conversion and those conversions
    added, or None when it uses none of them. [json], [yaml] and [rows] are
    those modules' names here, when loaded. *)
-let expand ?json ?yaml ?(rows = []) ?(convs = Hashtbl.create 1) (items : item list) : (item list * Diag.t list) option =
+let expand ?json ?yaml ?(rows = []) ?proto ?(convs = Hashtbl.create 1) (items : item list) : (item list * Diag.t list) option =
   begin
     let structs = Hashtbl.create 16 and enums = Hashtbl.create 16 in
     (* the prelude's types too: Result is an enum like any other *)
@@ -834,10 +1005,13 @@ let expand ?json ?yaml ?(rows = []) ?(convs = Hashtbl.create 1) (items : item li
     let ys = mk ~other:(qualified json "Value") "Node" (Option.value ~default:"" yaml) in
     (* the modules that read rows into structs, each writing its own conversions *)
     let rgs = List.map (mk "Value") rows in
+    (* protobuf's, in the protobuf module *)
+    let ps = mk "" (Option.value ~default:"" proto) in
     let wrappers = Hashtbl.create 16 in
     let found = ref false in
     let is_json n = json <> None && (n = jf js "encode" || n = jf js "decode" || n = jf js "to_value" || n = jf js "from_value") in
     let is_yaml n = yaml <> None && (n = jf ys "encode" || n = jf ys "decode") in
+    let is_proto n = proto <> None && (n = jf ps "encode" || n = jf ps "decode") in
     let row_module n = List.find_opt (fun st -> n = jf st "decode" || n = jf st "values") rgs in
     let db_module (recv : expr) =
       match repr recv.ety with TNamed (n, []) -> List.find_opt (fun st -> n = jf st "Db") rgs | _ -> None
@@ -913,8 +1087,47 @@ let expand ?json ?yaml ?(rows = []) ?(convs = Hashtbl.create 1) (items : item li
             let inner = match fn_via t with Some p when inner = "a function" -> sprintf "a function through `%s`" p | _ -> inner in
             no_form st e what t inner holds))
     in
+    (* a use of protobuf's `encode` or `decode` *)
+    let convert_proto st n (e : expr) =
+      let encode = n = jf st "encode" in
+      let what = if encode then "protobuf.encode" else "protobuf.decode" in
+      match known st e what (if encode then "convert where the type is known" else "say the type: `let p: Ping = protobuf.decode(b)?`") with
+      | None -> ()
+      | Some t -> (
+        let key = what ^ " " ^ show t in
+        match Hashtbl.find_opt wrappers key with
+        | Some w -> e.edesc <- EVar w; e.einst <- []
+        | None -> (
+          try
+            proto_check st t;
+            let to_, from, _ = proto_coders st t in
+            let w = jf st (sprintf "%s$%d" (if encode then "encode" else "decode") (Hashtbl.length wrappers + 1)) in
+            let prm n t = { prm_name = n; prm_span = e.espan; prm_ty = t; prm_default = None; prm_mut = false } in
+            let item =
+              if encode then fn_item w e.espan [ prm "x" (written st t) ] (written st TBytes) (block st [] (call st to_ [ var st "x" ]))
+              else
+                fn_item w e.espan [ prm "b" (written st TBytes) ] (written st (TNamed ("Result", [ t; TStr ])))
+                  (block st [] (call st (jf st "from_message") [ var st "b"; var st from ]))
+            in
+            st.out <- item :: st.out;
+            Hashtbl.replace wrappers key w;
+            e.edesc <- EVar w;
+            e.einst <- []
+          with Proto_no clause ->
+            let note =
+              if String.ends_with ~suffix:"has no `@field` number" clause then "give every field a number: `@field(1) id: Int`"
+              else "protobuf holds Int, UInt32, UInt64, Bool, Float, Str, Bytes, structs whose fields have `@field` numbers, enums without payloads, and Option, List and Map of those"
+            in
+            st.diags <- Diag.make "E0212" e.espan (sprintf "`%s` cannot convert `%s`: %s" what (show t) clause) ~notes:[ note ] :: st.diags))
+    in
     let visit (e : expr) =
       match e.edesc with
+      | EVar n when is_proto n ->
+        found := true;
+        convert_proto ps n e;
+        (* one list of problems with json's and yaml's, in source order *)
+        js.diags <- ps.diags @ js.diags;
+        ps.diags <- []
       | EVar n when is_json n -> found := true; convert js "json" "JSON" n e
       | EVar n when is_yaml n ->
         found := true;
@@ -982,6 +1195,6 @@ let expand ?json ?yaml ?(rows = []) ?(convs = Hashtbl.create 1) (items : item li
     if not !found then None
     else
       Some
-        ( items @ List.rev js.out @ List.rev ys.out @ List.concat_map (fun st -> List.rev st.out) rgs,
+        ( items @ List.rev js.out @ List.rev ys.out @ List.concat_map (fun st -> List.rev st.out) rgs @ List.rev ps.out,
           List.rev js.diags @ List.concat_map (fun st -> List.rev st.diags) rgs )
   end
