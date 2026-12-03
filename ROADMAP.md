@@ -237,6 +237,9 @@ shows that it can reach nothing more.
   or a 401 comes; it holds the `Exec` and `Clock`, so a `Client` does not.
 - A kubeconfig's `tokenFile` is read again when its modified time moves
   on and after a 401, as projected tokens rotate (done).
+- `create`, which refuses a name that is taken, and `delete` with a uid,
+  which refuses an object made since (done). `examples/sandbox_operator.lmn`
+  uses both.
 
 Done: `site_operator.lmn` runs as a Deployment with one grant for the API
 server and no proxy (`test/integration/kind.sh`), and from the host with a

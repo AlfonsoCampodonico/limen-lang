@@ -9176,6 +9176,50 @@ fn main(root: Root) -> Result[(), IoError] {
 |v})
     "PATCH /apis/limen.dev/v1/namespaces/default/staticsites/hello/status auth=- accept=application/json type=application/merge-patch+json body={\"status\":{\"message\":\"ok\"}}\n\
      200 {\"kind\":\"StaticSite\"}\n";
+  (* a create is a POST to the collection, and a 409 is the caller's; a
+     delete carries its precondition only when it is given one *)
+  out "kube-create-delete" ~grants:kube_proxy_grants
+    (kube_src {v|
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let mut k = kube.proxy(root.net, "http://127.0.0.1:{l.port()}")
+    let got = group g {
+        g.go(|| fake(l, 6, [
+            { route("POST", "/api/v1/namespaces", 201, "\{\"kind\":\"Namespace\"}") with uses: 1 },
+            route("POST", "/api/v1/namespaces", 409, status_body(409, "AlreadyExists", "exists")),
+            { route("DELETE", "/api/v1/namespaces/x", 200, "\{\"kind\":\"Status\"}") with uses: 2 },
+            route("DELETE", "/api/v1/namespaces/x", 409, status_body(409, "Conflict", "uid")),
+        ], none))
+        g.go(|| {
+            let mut k = k
+            let r = [
+                show(k.create("/api/v1/namespaces", "my op", value("\{\"kind\":\"Namespace\"}"))),
+                show(k.create("/api/v1/namespaces?dryRun=All", "m", json.Obj([]))),
+                show(k.delete("/api/v1/namespaces/x")),
+                show(k.delete("/api/v1/namespaces/x", uid: Some("u-1"))),
+                show(k.delete("/api/v1/namespaces/x", uid: Some("u-\"2"))),
+                show(k.delete("/api/v1/namespaces/x", uid: Some(""))),
+            ].join("\n")
+            l.close()
+            r
+        })
+    }
+    root.stdout.print(got.join("\n"))
+    Ok(())
+}
+|v})
+    "POST /api/v1/namespaces?fieldManager=my%20op auth=- accept=application/json type=application/json body={\"kind\":\"Namespace\"}\n\
+     POST /api/v1/namespaces?dryRun=All&fieldManager=m auth=- accept=application/json type=application/json body={}\n\
+     DELETE /api/v1/namespaces/x auth=- accept=application/json type=- body=\n\
+     DELETE /api/v1/namespaces/x auth=- accept=application/json type=application/json body={\"apiVersion\":\"v1\",\"kind\":\"DeleteOptions\",\"preconditions\":{\"uid\":\"u-1\"}}\n\
+     DELETE /api/v1/namespaces/x auth=- accept=application/json type=application/json body={\"apiVersion\":\"v1\",\"kind\":\"DeleteOptions\",\"preconditions\":{\"uid\":\"u-\\\"2\"}}\n\
+     DELETE /api/v1/namespaces/x auth=- accept=application/json type=application/json body={\"apiVersion\":\"v1\",\"kind\":\"DeleteOptions\",\"preconditions\":{\"uid\":\"\"}}\n\
+     201 {\"kind\":\"Namespace\"}\n\
+     409 {\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"exists\",\"reason\":\"AlreadyExists\",\"code\":409}\n\
+     200 {\"kind\":\"Status\"}\n\
+     200 {\"kind\":\"Status\"}\n\
+     409 {\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"uid\",\"reason\":\"Conflict\",\"code\":409}\n\
+     409 {\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"uid\",\"reason\":\"Conflict\",\"code\":409}\n";
   out "kube-errors" ~grants:kube_proxy_grants
     (kube_src {v|
 fn main(root: Root) -> Result[(), IoError] {
@@ -9949,7 +9993,7 @@ fn main(root: Root) -> Result[(), IoError] {
     fs.write("token-too", kubeconfig(server(root), [ca], ["token: plain"] + exec_user(root, "v1beta1"), ""))?
     let l = tls_on(root)?
     let got = group g {
-        g.go(|| fake(l, 4, [route("GET", "/api", 200, "\{\"kind\":\"APIVersions\"}")], none))
+        g.go(|| fake(l, 6, [route("GET", "/api", 200, "\{\"kind\":\"APIVersions\"}"), route("POST", "/api", 201, "\{}"), route("DELETE", "/api", 200, "\{}")], none))
         g.go(|| served(l, cases(root)))
     }
     root.stdout.print(got.join("\n"))
@@ -9962,6 +10006,7 @@ fn cases(root: Root) -> Result[Str, IoError] {
     plugin(fs, [cred("v1beta1", "tok@N@", "")])?
     let mut k = exec_client(root, "config")?
     r.push("{k.namespace()} {show(k.get("/api"))} {show(k.get("/api"))} runs {runs(fs)}")
+    r.push("{show(k.create("/api", "m", json.Obj([])))} {show(k.delete("/api/x", uid: Some("u")))} runs {runs(fs)}")
     plugin(fs, [cred("v1", "one@N@", "")])?
     let mut k1 = exec_client(root, "v1")?
     r.push("{show(k1.get("/api"))} runs {runs(fs)}")
@@ -9974,9 +10019,11 @@ fn cases(root: Root) -> Result[Str, IoError] {
     (sprintf
        "GET /api auth=Bearer tok1 accept=application/json type=- body=\n\
         GET /api auth=Bearer tok1 accept=application/json type=- body=\n\
+        POST /api?fieldManager=m auth=Bearer tok1 accept=application/json type=application/json body={}\n\
+        DELETE /api/x auth=Bearer tok1 accept=application/json type=application/json body={\"apiVersion\":\"v1\",\"kind\":\"DeleteOptions\",\"preconditions\":{\"uid\":\"u\"}}\n\
         GET /api auth=Bearer one1 accept=application/json type=- body=\n\
         GET /api auth=Bearer plain accept=application/json type=- body=\n\
-        ops 200 %s 200 %s runs 1\n200 %s runs 1\n200 %s runs 0\n"
+        ops 200 %s 200 %s runs 1\n201 {} 200 {} runs 1\n200 %s runs 1\n200 %s runs 0\n"
        apis apis apis apis);
   (* a credential with no expiry: the plugin runs once, and again only
      after a 401, whose request is sent once more; the fresh credential is
@@ -18383,12 +18430,14 @@ fn main(root: Root) -> Result[(), IoError] {
     Ok(())
 }
 |}
-     {|hello-site.yaml: StaticSite hello
+     {|hello-sandbox.yaml: Sandbox hello
+hello-site.yaml: StaticSite hello
 operator.yaml: Namespace limen-system
 operator.yaml: ServiceAccount site-operator
 operator.yaml: ClusterRole limen-site-operator
 operator.yaml: ClusterRoleBinding limen-site-operator
 operator.yaml: Deployment site-operator
+sandbox-crd.yaml: CustomResourceDefinition sandboxes.limen.dev
 staticsite-crd.yaml: CustomResourceDefinition staticsites.limen.dev
 Int(1) Seq([Str("site")])
 ["<!doctype html>", "<title>hello</title>", "<h1>Served by a Limen operator</h1>"]
