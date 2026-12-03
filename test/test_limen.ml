@@ -1577,6 +1577,90 @@ fn client(net: Net, port: Int, k: Int) -> Int {
   panics "div-zero" (main_wrap "    let z = 0\n    out.print(\"{1 / z}\")") "division by zero";
   panics "index-oob" (main_wrap "    let xs = [1]\n    out.print(\"{xs[3]}\")") "index 3 is out of range for a list of length 1";
   panics "bytes-index-panic" (main_wrap "    let b = bytes([1, 2])\n    out.print(\"{b[5]}\")") "index 5 is out of range for bytes of length 2";
+  (* Bytes that change in place: value semantics, growth, the methods'
+     edges, `mut` parameters, places in structs and lists. *)
+  out "bytes-mutable" {|fn fill(mut b: Bytes, n: Int) {
+    let mut i = 0
+    while i < n {
+        b.push(i % 256)
+        i = i + 1
+    }
+}
+
+struct Frame {
+    data: Bytes,
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut b = bytes([])
+    b.push(0x16)
+    b.push_all(bytes([1, 2, 3]))
+    let c = b
+    b[0] = 0x17
+    out.print("{b} {c}")
+    let mut h = bytes_of(0, 8)
+    h.put_u32_be(0, 0x01020304.to_uint32())
+    h.put_u16_le(4, 0xabcd.to_uint16())
+    h.put_i8(6, -2.to_int8())
+    out.print("{h} {h.u32_be(0)} {h.u32_le(0)} {h.u16_le(4)} {h.i8(6)} {h.u8(6)} {h.i16_be(5)}")
+    h.truncate(2)
+    out.print("{h}")
+    h.clear()
+    out.print("{h} {h.len()}")
+    let mut big = bytes([])
+    big.reserve(10)
+    fill(mut big, 1000000)
+    out.print("{big.len()} {big[999999]}")
+    let s = "hello"
+    let mut sb = s.to_bytes()
+    sb[0] = 72
+    out.print("{s} {sb.to_str()}")
+    let mut f = Frame { data: bytes([9]) }
+    f.data.push(8)
+    f.data[0] = 7
+    out.print("{f.data}")
+    let mut l = [bytes([1]), bytes([2])]
+    l[1].push(3)
+    out.print("{l}")
+    let mut x = bytes([5, 6])
+    x.push_all(x)
+    x.push_all(x)
+    out.print("{x}")
+    let mut w = bytes_of(0, 8)
+    w.put_i64_le(0, -2)
+    w.put_u64_be(0, w.u64_le(0))
+    out.print("{w} {w.i64_be(0)} {w.u64_le(0)}")
+    let r = catch(|| {
+        let mut q = bytes([1])
+        q.push(256)
+        q
+    })
+    out.print("{r}")
+    let r2 = catch(|| {
+        let mut q = bytes([1, 2, 3])
+        q.put_u32_be(1, 5.to_uint32())
+        q
+    })
+    out.print("{r2}")
+}
+|} "bytes([23, 1, 2, 3]) bytes([22, 1, 2, 3])\nbytes([1, 2, 3, 4, 205, 171, 254, 0]) 16909060 67305985 43981 -2 254 -21506\nbytes([1, 2])\nbytes([]) 0\n1000000 63\nhello Hello\nbytes([7, 8])\n[bytes([1]), bytes([2, 3])]\nbytes([5, 6, 5, 6, 5, 6, 5, 6])\nbytes([255, 255, 255, 255, 255, 255, 255, 254]) -2 18374686479671623679\nErr(\"byte 256 is out of range 0 to 255\")\nErr(\"4 bytes at offset 1 are out of range for bytes of length 3\")\n";
+  (* A large buffer built a byte at a time stays linear, in both backends. *)
+  out "bytes-build-linear" (main_wrap "    let mut b = bytes([])\n    for i in 0..<3000000 {\n        b.push(i & 255)\n    }\n    let mut s = 0\n    for i in 0..<b.len() {\n        s = s + b[i]\n    }\n    out.print(\"{b.len()} {s}\")") "3000000 382493856\n";
+  out "bytes-alias-then-write" (main_wrap "    let a = bytes([1, 2, 3])\n    let mut b = a\n    b.push(4)\n    b[0] = 9\n    let mut c = b\n    c.truncate(1)\n    b.clear()\n    out.print(\"{a} {b} {c}\")") "bytes([1, 2, 3]) bytes([]) bytes([9])\n";
+  panics "bytes-set-index" (main_wrap "    let mut b = bytes([1, 2])\n    b[2] = 0") "index 2 is out of range for bytes of length 2";
+  panics "bytes-set-value" (main_wrap "    let mut b = bytes([1, 2])\n    b[1] = -1") "byte -1 is out of range 0 to 255";
+  panics "bytes-push-value" (main_wrap "    let mut b = bytes([])\n    b.push(256)") "byte 256 is out of range 0 to 255";
+  panics "bytes-truncate-over" (main_wrap "    let mut b = bytes([1, 2])\n    b.truncate(3)") "cannot truncate bytes of length 2 to 3";
+  panics "bytes-truncate-negative" (main_wrap "    let mut b = bytes([1, 2])\n    b.truncate(-1)") "cannot truncate bytes of length 2 to -1";
+  panics "bytes-reserve-negative" (main_wrap "    let mut b = bytes([1, 2])\n    b.reserve(-1)") "byte count -1 is negative";
+  panics "bytes-of-negative" (main_wrap "    let b = bytes_of(0, -3)\n    out.print(\"{b}\")") "byte count -3 is negative";
+  panics "bytes-of-value" (main_wrap "    let b = bytes_of(300, 2)\n    out.print(\"{b}\")") "byte 300 is out of range 0 to 255";
+  panics "bytes-read-span" (main_wrap "    let b = bytes([1, 2, 3])\n    out.print(\"{b.u32_be(0)}\")") "4 bytes at offset 0 are out of range for bytes of length 3";
+  panics "bytes-read-negative" (main_wrap "    let b = bytes([1, 2, 3])\n    out.print(\"{b.u8(-1)}\")") "1 bytes at offset -1 are out of range for bytes of length 3";
+  panics "bytes-put-span" (main_wrap "    let mut b = bytes_of(0, 8)\n    b.put_i64_le(1, 5)") "8 bytes at offset 1 are out of range for bytes of length 8";
+  (* Tasks share one buffer and each changes its own copy. *)
+  check_tsan "bytes-tasks" (main_wrap "    let base = bytes_of(1, 1000)\n    let r = group g {\n        for i in 0..<16 {\n            g.go(|| {\n                let mut c = base\n                c[0] = i\n                c.push(i)\n                c.push_all(base)\n                c[0] + c[1000] + c.len()\n            })\n        }\n    }\n    out.print(\"{r.sum()} {base[0]} {base.len()}\")") "32256 1 1000\n";
   panics "panic-fn" (main_wrap "    panic(\"boom\")") "boom";
 
   (* ---------- exit codes ---------- *)
@@ -1990,6 +2074,51 @@ fn main(root: Root) {
 |} in
   out "ffi-blocking" ~grants:libc blocking_libc "140 true 5 42 true  3\n[None, Some(2)] true\n";
   check_tsan "ffi-blocking" ~grants:libc blocking_libc "140 true 5 42 true  3\n[None, Some(2)] true\n";
+  (* `mut b: Bytes` is a buffer C writes into: made unique first, so a copy
+     taken before keeps its bytes; blocking or not. *)
+  let ffi_bytes = {|foreign "c" {
+    fn memset(mut b: Bytes, c: Int32, n: Int) -> Handle
+    fn snprintf(mut b: Bytes, n: Int, f: Str, ..., x: Int) -> Int32
+    blocking fn memcpy(mut dst: Bytes, src: Bytes, n: Int) -> Handle
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let c = root.foreign
+    let mut b = bytes_of(0, 6)
+    let keep = b
+    memset(c, mut b, 65, 3)
+    out.print("{b} {keep}")
+    let mut t = bytes_of(0, 16)
+    let n = snprintf(c, mut t, 16, "n=%lld", 42)
+    out.print("{n} {t.slice(0, n.to_int()).to_str()}")
+    let mut d = bytes_of(9, 4)
+    memcpy(c, mut d, bytes([1, 2, 3, 4]), 3)
+    out.print("{d}")
+}
+|} in
+  out "ffi-mut-bytes" ~grants:libc ffi_bytes "bytes([65, 65, 65, 0, 0, 0]) bytes([0, 0, 0, 0, 0, 0])\n4 n=42\nbytes([1, 2, 3, 9])\n";
+  check_tsan "ffi-mut-bytes" ~grants:libc {|foreign "c" {
+    blocking fn memset(mut b: Bytes, c: Int32, n: Int) -> Handle
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let f = root.foreign
+    let base = bytes_of(0, 64)
+    let r = group g {
+        for i in 0..<16 {
+            g.go(|| {
+                let mut b = base
+                memset(f, mut b, i.to_int32(), 32)
+                b.push(i)
+                b[0] + b[31] + b[32] + b[64]
+            })
+        }
+    }
+    out.print("{r.sum()} {base[0]}")
+}
+|} "360 0\n";
   (* A task cancelled while its call is in C leaves the job to the pool
      thread, which frees it when C returns: the task must make that hand-over
      its last use of the job. Each round abandons a call and then makes no

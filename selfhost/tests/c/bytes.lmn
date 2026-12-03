@@ -1,0 +1,89 @@
+// Bytes that change in place, and foreign mut Bytes as a writable void *,
+// blocking or not.
+foreign "c" {
+    fn memset(mut b: Bytes, c: Int32, n: Int) -> Handle
+    fn snprintf(mut b: Bytes, n: Int, f: Str, ..., x: Int) -> Int32
+    blocking fn memcpy(mut dst: Bytes, src: Bytes, n: Int) -> Handle
+}
+
+fn ffi(root: Root) {
+    let out = root.stdout
+    let c = root.foreign
+    let mut b = bytes_of(0, 6)
+    let keep = b
+    memset(c, mut b, 65, 3)
+    out.print("{b} {keep}")
+    let mut t = bytes_of(0, 16)
+    let n = snprintf(c, mut t, 16, "n=%lld", 42)
+    out.print("{n} {t.slice(0, n.to_int()).to_str()}")
+    let mut d = bytes_of(9, 4)
+    memcpy(c, mut d, bytes([1, 2, 3, 4]), 3)
+    out.print("{d}")
+}
+
+fn fill(mut b: Bytes, n: Int) {
+    let mut i = 0
+    while i < n {
+        b.push(i % 256)
+        i = i + 1
+    }
+}
+
+struct Frame {
+    data: Bytes,
+}
+
+fn main(root: Root) {
+    ffi(root)
+    let out = root.stdout
+    let mut b = bytes([])
+    b.push(0x16)
+    b.push_all(bytes([1, 2, 3]))
+    let c = b
+    b[0] = 0x17
+    out.print("{b} {c}")
+    let mut h = bytes_of(0, 8)
+    h.put_u32_be(0, 0x01020304.to_uint32())
+    h.put_u16_le(4, 0xabcd.to_uint16())
+    h.put_i8(6, -2.to_int8())
+    out.print("{h} {h.u32_be(0)} {h.u32_le(0)} {h.u16_le(4)} {h.i8(6)} {h.u8(6)} {h.i16_be(5)}")
+    h.truncate(2)
+    out.print("{h}")
+    h.clear()
+    out.print("{h} {h.len()}")
+    let mut big = bytes([])
+    big.reserve(10)
+    fill(mut big, 1000000)
+    out.print("{big.len()} {big[999999]}")
+    let s = "hello"
+    let mut sb = s.to_bytes()
+    sb[0] = 72
+    out.print("{s} {sb.to_str()}")
+    let mut f = Frame { data: bytes([9]) }
+    f.data.push(8)
+    f.data[0] = 7
+    out.print("{f.data}")
+    let mut l = [bytes([1]), bytes([2])]
+    l[1].push(3)
+    out.print("{l}")
+    let mut x = bytes([5, 6])
+    x.push_all(x)
+    x.push_all(x)
+    out.print("{x}")
+    let mut w = bytes_of(0, 8)
+    w.put_i64_le(0, -2)
+    w.put_u64_be(0, w.u64_le(0))
+    out.print("{w} {w.i64_be(0)} {w.u64_le(0)}")
+    let r = catch(|| {
+        let mut q = bytes([1])
+        q.push(256)
+        q
+    })
+    out.print("{r}")
+    let r2 = catch(|| {
+        let mut q = bytes([1, 2, 3])
+        q.put_u32_be(1, 5.to_uint32())
+        q
+    })
+    out.print("{r2}")
+}

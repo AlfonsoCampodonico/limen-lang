@@ -1,0 +1,7 @@
+fn main(root: Root) {
+    let b = bytes([1])
+    b.push(2)
+    b[0] = 3
+    let mut c = bytes([1])
+    let f = c.push
+}

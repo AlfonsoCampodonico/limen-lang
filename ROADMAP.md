@@ -309,15 +309,22 @@ book and SPEC.md describe 1.0 exactly.
   for range when it crosses, so a call passes `n.to_int32()` and a result
   is converted with `.to_int()`; the standard library's declarations
   changed with it.
+- Byte buffers that change in place (done): `Bytes` keeps its value
+  semantics and changes a `mut` place in place, copying only when shared:
+  `b[i] = x`, `push`, `push_all`, `truncate`, `clear`, `reserve`,
+  `bytes_of(x, n)`, and fixed-size reads and writes (`u32_be`,
+  `put_i16_le` and the rest). A foreign `mut b: Bytes` is a `void *` C
+  writes into. hex, base64, uuid, hash, compress, websocket, postgres and
+  redis build their bytes this way instead of through `List[Int]`.
 
 ## After 1.0
 
 - Windows. Fibers, the poller and the sandbox are macOS and Linux only.
 - Cross-compilation and a WebAssembly target.
 - MySQL.
-- Lower-level code: byte buffers that change in place (the integer types
-  of a fixed size are done, above). Limen stays a reference-counted language without raw pointers:
-  calling C, under the `Foreign` capability, stays the way to go lower.
+- Lower-level code. Limen stays a reference-counted language without raw
+  pointers: calling C, under the `Foreign` capability, stays the way to go
+  lower.
 
 ## Known and not planned
 

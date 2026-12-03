@@ -1,0 +1,10 @@
+fn bump(mut n: Int) {
+    n = n + 1
+}
+
+fn main(root: Root) {
+    let mut b = bytes([1])
+    bump(mut b[0])
+    b.put_u16_be(0, 1)
+    let x: UInt32 = b.u16_le(0)
+}
