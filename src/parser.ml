@@ -1337,7 +1337,7 @@ let parse_item st =
     let name, nsp = expect_ident st in
     let gen, bounds = split_generics (parse_bounded_generics st) in
     need_sym st "{";
-    let var_dep = ref [] and var_num = ref [] in
+    let var_dep = ref [] and var_num = ref [] and var_kind = ref [] in
     let variants =
       comma_list st "}" (fun st ->
           let attrs = parse_attrs st in
@@ -1345,12 +1345,14 @@ let parse_item st =
           let payload = if accept_sym st "(" then comma_list st ")" parse_type else [] in
           Option.iter (fun d -> var_dep := (v, d) :: !var_dep) (dep_of (apply_attrs st PVariant attrs));
           (match kind_of attrs with
-           | Some (_, ksp) -> attr_fatal "E0128" ksp ~notes:[ "a variant is written as its number" ] "a variant's `@field` takes one integer"
+           | Some (_, ksp) when payload = [] ->
+             attr_fatal "E0128" ksp ~notes:[ "a variant without a payload is written as its number" ] "this variant's `@field` takes one integer"
+           | Some (k, _) -> var_kind := (v, k) :: !var_kind
            | None -> ());
           (match num_of attrs with
-           | Some (_, asp) when payload <> [] ->
-             attr_fatal "E0126" asp ~notes:[ "a protobuf enum is a number, so a variant with a payload has none" ]
-               "`@field` goes on a variant without a payload"
+           | Some (_, asp) when List.length payload > 1 ->
+             attr_fatal "E0126" asp ~notes:[ "a variant with `@field` is a number in a protobuf enum, or one field of a oneof" ]
+               "`@field` goes on a variant with at most one value"
            | Some n -> var_num := (v, n) :: !var_num
            | None -> ());
           (v, vsp, payload))
@@ -1358,7 +1360,7 @@ let parse_item st =
     let nums = List.rev !var_num in
     IEnum
       { en_name = name; en_span = nsp; en_gen = gen; en_variants = variants; en_bounds = bounds; en_pub = false; en_deprecated = None;
-        en_var_deprecated = List.rev !var_dep; en_nums = nums }
+        en_var_deprecated = List.rev !var_dep; en_nums = nums; en_kinds = List.rev !var_kind }
   | KW "interface" ->
     skip st;
     let name, nsp = expect_ident st in

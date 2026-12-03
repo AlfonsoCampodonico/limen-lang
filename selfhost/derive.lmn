@@ -1064,7 +1064,35 @@ fn proto_wire(g: Gen, t: types.Ty) -> Int {
     }
 }
 
-// A struct's fields with their numbers and types, once `proto_check` has
+// One variant of a oneof: its name, number, type and kind.
+struct Choice {
+    name: Str,
+    num: Int,
+    ty: types.Ty,
+    kind: Option[Str],
+}
+
+// A oneof: an `Option` of an enum whose variants each carry one value and
+// have a `@field` number, on a struct field without one. The enum, and its
+// variants.
+fn proto_oneof(g: Gen, ft: types.Ty) -> Option[(Str, List[Choice])] {
+    let (n, args) = match ft {
+        TNamed("Option", [a]) => match proto_enum(g, a) {
+            Some(x) => x,
+            None => { return None },
+        },
+        _ => { return None },
+    }
+    let ed = g.enums[n]
+    if ed.variants.is_empty() || ed.variants.any(|v| v.num.is_none() || v.payload.len() != 1) {
+        return None
+    }
+    let env = ed.generics.zip(args)
+    Some((n, ed.variants.map(|v| Choice { name: v.name, num: v.num.map(|x| x.0) ?? 0, ty: field_ty(env, v.payload[0]) ?? TErr, kind: v.kind })))
+}
+
+// A struct's fields with their numbers (0 for a oneof, whose variants have
+// their own) and types, once `proto_check` has
 // passed it.
 fn proto_fields(g: Gen, n: Str, args: List[types.Ty]) -> List[(Str, Int, types.Ty, Option[Str])] {
     let sd = g.structs[n]
@@ -1114,8 +1142,17 @@ fn proto_message(g: Gen, top: types.Ty, t: types.Ty, n: Str, args: List[types.Ty
     seen[k] = true
     let sd = g.structs[n]
     let env = sd.generics.zip(args)
+    let mut taken: Map[Int, Str] = map()
     for f in sd.fields {
-        if f.num.is_none() {
+        let oneof = match (f.num, field_ty(env, f.ty)) {
+            (None, Ok(x)) => proto_oneof(g, x),
+            _ => None,
+        }
+        match f.num {
+            Some((k, _)) => proto_take(g, t, mut taken, k, "field `{f.name}`")?,
+            None => {},
+        }
+        if f.num.is_none() && oneof.is_none() {
             return Err("field `{f.name}` of {quoted(g, t)} has no `@field` number")
         }
         let ft = match field_ty(env, f.ty) {
@@ -1136,9 +1173,34 @@ fn proto_message(g: Gen, top: types.Ty, t: types.Ty, n: Str, args: List[types.Ty
             },
             None => {},
         }
-        proto_field(g, top, ft, mut seen)?
+        match oneof {
+            Some((e, vs)) => {
+                for v in vs {
+                    proto_take(g, t, mut taken, v.num, "variant `{v.name}` of `{e}`")?
+                    match v.kind {
+                        Some(w) if proto_kind(v.ty, w).is_none() => {
+                            return Err("variant `{v.name}` of `{e}` is {quoted(g, v.ty)}, which protobuf does not write as `{w}`")
+                        },
+                        _ => {},
+                    }
+                    proto_elem(g, top, v.ty, mut seen)?
+                }
+            },
+            None => proto_field(g, top, ft, mut seen)?,
+        }
     }
     Ok(())
+}
+
+// `what` of the message `t` has the number `k`, which no other may have.
+fn proto_take(g: Gen, t: types.Ty, mut taken: Map[Int, Str], k: Int, what: Str) -> Result[(), Str] {
+    match taken.get(k) {
+        Some(other) => Err("{other} and {what} of {quoted(g, t)} both have the number {k}"),
+        None => {
+            taken[k] = what
+            Ok(())
+        },
+    }
 }
 
 fn proto_field(g: Gen, top: types.Ty, ft: types.Ty, mut seen: Map[Str, Bool]) -> Result[(), Str] {
@@ -1243,6 +1305,15 @@ fn proto_bodies(g0: Gen, t: types.Ty) -> ((ast.Block, ast.Block), Gen) {
             let fs = proto_fields(g, n, args)
             // the parts' coders first, in order
             for (_, _, ft, _) in fs {
+                match proto_oneof(g, ft) {
+                    Some((_, vs)) => {
+                        for v in vs {
+                            g = proto_coders(g, v.ty).1
+                        }
+                        continue
+                    },
+                    None => {},
+                }
                 match ft {
                     TNamed("Option", [a]) => {
                         g = proto_coders(g, a).1
@@ -1263,17 +1334,31 @@ fn proto_bodies(g0: Gen, t: types.Ty) -> ((ast.Block, ast.Block), Gen) {
             let key = |a: types.Ty| proto_coders(gg, a).0
             // written in order of their numbers, as protobuf's libraries
             // write them
-            let mut puts: List[ast.Expr] = []
-            for (f, k, ft, kind) in fs.sort_by(|p| p.1) {
+            let mut puts: List[(Int, ast.Expr)] = []
+            for (f, k, ft, kind) in fs {
                 let c = |a: types.Ty| kind_coders(gg, kind, a)
                 let value = ex(g, EField(x, f, g.sp))
-                puts.push(match ft {
+                match proto_oneof(g, ft) {
+                    // a part for each variant, at its own number
+                    Some((n, vs)) => {
+                        for v in vs {
+                            let (e, _, w) = kind_coders(g, v.kind, v.ty)
+                            let held = pat(g, PVariant(Some(n), v.name, [pat(g, PBind("p"))]))
+                            let set = ast.Arm { pat: pat(g, PVariant(None, "Some", [held])), guard: None, body: call(g, jf(g, "always"), [num(g, v.num), num(g, w), call(g, e, [var(g, "p")])]) }
+                            let other = ast.Arm { pat: pat(g, PWild), guard: None, body: call(g, jf(g, "nothing"), []) }
+                            puts.push((v.num, ex(g, EMatch(ex(g, EField(x, f, g.sp)), [set, other]))))
+                        }
+                        continue
+                    },
+                    None => {},
+                }
+                puts.push((k, match ft {
                     TNamed("Option", [a]) => call(g, jf(g, "put_option"), [num(g, k), num(g, c(a).2), value, var(g, c(a).0)]),
                     TList(a) => call(g, jf(g, if c(a).2 == 2 { "put_repeated" } else { "put_packed" }), [num(g, k), value, var(g, c(a).0)]),
                     TMap(kt, vt) => call(g, jf(g, "put_map"), [num(g, k), value, num(g, key(kt).2), var(g, key(kt).0), num(g, c(vt).2), var(g, c(vt).0)]),
                     _ if proto_struct(g, proto_rep(g, ft)).is_some() => call(g, jf(g, "always"), [num(g, k), num(g, 2), call(g, c(ft).0, [value])]),
                     _ => call(g, jf(g, "put"), [num(g, k), num(g, c(ft).2), call(g, c(ft).0, [value])]),
-                })
+                }))
             }
             let mut gets: List[ast.FieldInit] = []
             for (f, k, ft, kind) in fs {
@@ -1281,6 +1366,7 @@ fn proto_bodies(g0: Gen, t: types.Ty) -> ((ast.Block, ast.Block), Gen) {
                 let fsv = var(g, "fs")
                 let path = call(g, jf(g, "inside"), [at, text(g, f)])
                 let got = match ft {
+                    _ if proto_oneof(g, ft).is_some() => proto_latest(g, ft, fsv, path),
                     TNamed("Option", [a]) => call(g, jf(g, "maybe"), [fsv, num(g, k), path, var(g, c(a).1)]),
                     TList(a) if c(a).2 == 2 => call(g, jf(g, "repeated"), [fsv, num(g, k), path, var(g, c(a).1)]),
                     TList(a) => call(g, jf(g, "packed"), [fsv, num(g, k), path, num(g, c(a).2), var(g, c(a).1)]),
@@ -1289,7 +1375,7 @@ fn proto_bodies(g0: Gen, t: types.Ty) -> ((ast.Block, ast.Block), Gen) {
                 }
                 gets.push(ast.FieldInit { name: f, span: g.sp, value: try_(g, got) })
             }
-            let enc = only(g, call(g, jf(g, "message"), [ex(g, EList(puts))]))
+            let enc = only(g, call(g, jf(g, "message"), [ex(g, EList(puts.sort_by(|p| p.0).map(|p| p.1)))]))
             let s = let_(g, "fs", try_(g, call(g, jf(g, "fields"), [r, at])))
             let dec = ast.Block { stmts: [s], tail: Some(ok(g, ex(g, EStruct(n, g.sp, gets)))), span: g.sp }
             ((enc, dec), g)
@@ -1306,6 +1392,19 @@ fn proto_bodies(g0: Gen, t: types.Ty) -> ((ast.Block, ast.Block), Gen) {
         },
         _ => ((only(g, ex(g, EUnit)), only(g, ex(g, EUnit))), g),
     }
+}
+
+// A oneof's field read from `fs`: the variant that came last, if any.
+fn proto_latest(g: Gen, ft: types.Ty, fsv: ast.Expr, path: ast.Expr) -> ast.Expr {
+    let (n, vs) = proto_oneof(g, ft) ?? ("", [])
+    let arms = vs.map(|v| {
+        let (_, d, _) = kind_coders(g, v.kind, v.ty)
+        let read = try_(g, call(g, jf(g, "one"), [fsv, num(g, v.num), path, var(g, d)]))
+        ast.Arm { pat: pat(g, PInt(v.num)), guard: None, body: ok(g, call(g, "Some", [ex(g, EMethod(var(g, n), v.name, g.sp, [read]))])) }
+    })
+    let none = ast.Arm { pat: pat(g, PWild), guard: None, body: ok(g, var(g, "None")) }
+    let last = call(g, jf(g, "latest"), [fsv, ex(g, EList(vs.map(|v| num(g, v.num))))])
+    ex(g, EMatch(last, arms + [none]))
 }
 
 // ---------- @encode and @decode ----------

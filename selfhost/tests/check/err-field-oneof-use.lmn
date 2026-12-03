@@ -1,0 +1,53 @@
+use protobuf
+
+enum C {
+    @field(1) X(Int),
+    Y(Str),
+}
+
+enum D {
+    @field(2, fixed) X(Int),
+    @field(3) Y(List[Int]),
+}
+
+enum E {
+    @field(3) X(List[Int]),
+}
+
+enum F {
+    @field(1) X(Int),
+}
+
+struct S1 {
+    @field(1) a: Int,
+    b: Option[F],
+}
+
+struct S2 {
+    b: Option[C],
+}
+
+struct S3 {
+    b: Option[D],
+}
+
+struct S4 {
+    b: Option[E],
+}
+
+struct S5 {
+    b: F,
+}
+
+struct S6 {
+    @field(1) b: Option[F],
+}
+
+fn main(root: Root) {
+    let a = protobuf.encode(S1 { a: 1, b: None })
+    let b = protobuf.encode(S2 { b: None })
+    let c = protobuf.encode(S3 { b: None })
+    let d = protobuf.encode(S4 { b: None })
+    let e = protobuf.encode(S5 { b: F.X(1) })
+    let f = protobuf.encode(S6 { b: None })
+}

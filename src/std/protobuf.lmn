@@ -164,6 +164,10 @@ fn put(num: Int, wire: Int, value: Bytes) -> Bytes {
     if zero { bytes([]) } else { always(num, wire, value) }
 }
 
+fn nothing() -> Bytes {
+    bytes([])
+}
+
 fn put_option[T](num: Int, wire: Int, x: Option[T], f: fn(T) -> Bytes) -> Bytes {
     match x {
         Some(v) => always(num, wire, f(v)),
@@ -226,10 +230,12 @@ struct Raw {
     lo: Int,
     hi: Int,
     depth: Int,
+    // where it came among its message's fields
+    order: Int,
 }
 
 fn absent() -> Raw {
-    Raw { wire: -1, n: 0, data: bytes([]), lo: 0, hi: 0, depth: 0 }
+    Raw { wire: -1, n: 0, data: bytes([]), lo: 0, hi: 0, depth: 0, order: 0 }
 }
 
 // the fields of a message's bytes, by number, in the order they came
@@ -311,9 +317,11 @@ fn fields(r: Raw, at: Str) -> Result[Fields, Str] {
     let b = r.data
     let end = r.hi
     let mut pos = r.lo
+    let mut order = 0
     while pos < end {
         let (tag, p) = read_varint(b, pos, end, at)?
         pos = p
+        order = order + 1
         let num = tag.shift_right_unsigned(3)
         let wire = tag & 7
         if num == 0 || num > 536870911 {
@@ -323,14 +331,14 @@ fn fields(r: Raw, at: Str) -> Result[Fields, Str] {
             0 => {
                 let (v, p) = read_varint(b, pos, end, at)?
                 pos = p
-                Raw { wire, n: v, data: b, lo: 0, hi: 0, depth: r.depth + 1 }
+                Raw { wire, n: v, data: b, lo: 0, hi: 0, depth: r.depth + 1, order }
             },
             1 => {
                 if end - pos < 8 {
                     return Err("{place(at)}truncated: field {num} runs past the end")
                 }
                 pos = pos + 8
-                Raw { wire, n: read_fixed(b, pos - 8, 8), data: b, lo: 0, hi: 0, depth: r.depth + 1 }
+                Raw { wire, n: read_fixed(b, pos - 8, 8), data: b, lo: 0, hi: 0, depth: r.depth + 1, order }
             },
             2 => {
                 let (len, p) = read_varint(b, pos, end, at)?
@@ -338,18 +346,18 @@ fn fields(r: Raw, at: Str) -> Result[Fields, Str] {
                     return Err("{place(at)}truncated: field {num} runs past the end")
                 }
                 pos = p + len
-                Raw { wire, n: 0, data: b, lo: p, hi: p + len, depth: r.depth + 1 }
+                Raw { wire, n: 0, data: b, lo: p, hi: p + len, depth: r.depth + 1, order }
             },
             5 => {
                 if end - pos < 4 {
                     return Err("{place(at)}truncated: field {num} runs past the end")
                 }
                 pos = pos + 4
-                Raw { wire, n: read_fixed(b, pos - 4, 4), data: b, lo: 0, hi: 0, depth: r.depth + 1 }
+                Raw { wire, n: read_fixed(b, pos - 4, 4), data: b, lo: 0, hi: 0, depth: r.depth + 1, order }
             },
             3 => {
                 pos = skip_group(b, pos, end, num, at)?
-                Raw { wire, n: 0, data: b, lo: 0, hi: 0, depth: r.depth + 1 }
+                Raw { wire, n: 0, data: b, lo: 0, hi: 0, depth: r.depth + 1, order }
             },
             _ => {
                 return Err("{place(at)}field {num} has wire type {wire}, which protobuf does not have")
@@ -532,6 +540,24 @@ fn one[T](fs: Fields, num: Int, at: Str, f: fn(Raw, Str) -> Result[T, Str]) -> R
     }
 }
 
+// Of a oneof's fields `nums`, the one that came last, or 0 for none.
+fn latest(fs: Fields, nums: List[Int]) -> Int {
+    let mut found = 0
+    let mut order = 0
+    for n in nums {
+        match fs.by.get(n) {
+            Some(rs) => {
+                if rs[rs.len() - 1].order > order {
+                    order = rs[rs.len() - 1].order
+                    found = n
+                }
+            },
+            None => {},
+        }
+    }
+    found
+}
+
 // An `Option` field: None when it is not there.
 fn maybe[T](fs: Fields, num: Int, at: Str, f: fn(Raw, Str) -> Result[T, Str]) -> Result[Option[T], Str] {
     match fs.by.get(num) {
@@ -596,7 +622,7 @@ fn map_of[K: Key, V](fs: Fields, num: Int, at: Str, kf: fn(Raw, Str) -> Result[K
 
 // The message in `b`, read by `f`.
 fn from_message[T](b: Bytes, f: fn(Raw, Str) -> Result[T, Str]) -> Result[T, Str] {
-    f(Raw { wire: 2, n: 0, data: b, lo: 0, hi: b.len(), depth: 0 }, "")
+    f(Raw { wire: 2, n: 0, data: b, lo: 0, hi: b.len(), depth: 0, order: 0 }, "")
 }
 
 // A type with `@decode`: its representation `r`, read at `at`, then `f`,

@@ -244,7 +244,9 @@ type enum_decl = {
   en_nums : (string * (int * span)) list;
       (* the variants written `@field(n) Name`: each one's number in
          protobuf, and the attribute's span; another variant's number is
-         its index *)
+         its index. In a protobuf oneof every variant carries one value and
+         has a number, its field's *)
+  en_kinds : (string * string) list; (* as [st_kinds], for a oneof's variants *)
 }
 
 (* `interface Shape { fn area(self) -> Float }`: the methods a type needs.

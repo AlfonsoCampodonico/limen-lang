@@ -1,5 +1,0 @@
-enum E {
-    @field(1) A(Int),
-}
-
-fn main() {}

@@ -1963,20 +1963,21 @@ fn parse_variant(p: Parser) -> Parsed[ast.Variant] {
     let (v, p) = p.expect_ident()?
     let (payload, p) = if p.is_sym("(") { comma_list(p.skip(), ")", parse_type)? } else { ([], p) }
     let a = apply_attrs(p, AtVariant, attrs)?
-    match kind_of(p, attrs)? {
-        Some((_, ksp)) => {
-            return Err(error("E0128", ksp, "a variant's `@field` takes one integer").note("a variant is written as its number"))
-        },
-        None => {},
-    }
-    let num = num_of(p, attrs)?
-    match num {
-        Some((_, asp)) if !payload.is_empty() => {
-            return Err(error("E0126", asp, "`@field` goes on a variant without a payload").note("a protobuf enum is a number, so a variant with a payload has none"))
+    let kind = kind_of(p, attrs)?
+    match kind {
+        Some((_, ksp)) if payload.is_empty() => {
+            return Err(error("E0128", ksp, "this variant's `@field` takes one integer").note("a variant without a payload is written as its number"))
         },
         _ => {},
     }
-    Ok((ast.Variant { name: v.text, span: v.span, payload, num, deprecated: a.deprecated }, p))
+    let num = num_of(p, attrs)?
+    match num {
+        Some((_, asp)) if payload.len() > 1 => {
+            return Err(error("E0126", asp, "`@field` goes on a variant with at most one value").note("a variant with `@field` is a number in a protobuf enum, or one field of a oneof"))
+        },
+        _ => {},
+    }
+    Ok((ast.Variant { name: v.text, span: v.span, payload, num, kind: kind.map(|k| k.0), deprecated: a.deprecated }, p))
 }
 
 fn parse_interface(p: Parser) -> Parsed[ast.Item] {

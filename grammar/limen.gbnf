@@ -75,19 +75,22 @@ fkey     ::= "\"" (strchar | escape)+ "\""
 # an embedded struct: its type alone, starting with a capital (`User`, `auth.User`, `Box[Int]`)
 embed    ::= (ident ".")? upper (sp "[" ws typearg (isep typearg)* (ws ",")? ws "]")?
 enum     ::= "enum" sp1 ident sp bgenerics? sp "{" ws (variant (isep variant)* (ws ",")?)? ws "}"
-variant  ::= nd? ident | (dep sp1)? ident sp "(" ws type (isep type)* (ws ",")? ws ")"
+variant  ::= vnd? ident | (dep sp1)? ident sp "(" ws type (isep type)* (ws ",")? ws ")" | nd ident sp "(" ws type (ws ",")? ws ")"
 
 # ---------- attributes ----------
 # Only the five the compiler knows: `@deprecated("msg")` before a
 # declaration (on its line or the lines above), a field or a variant;
 # `@key("k")` before a field, with no `as`, each with one plain one-line
-# string; `@field(n)` before a field or a variant without a payload, with
-# one integer; `@encode` or `@decode`, without arguments, before a function
+# string; `@field(n)` before a field or a variant with at most one value,
+# with one integer and, except on a variant without a value, a kind; `@encode` or `@decode`, without arguments, before a function
 # that is not a method. Each at most once, in any order.
 dep      ::= "@deprecated(" fkey ")"
 key      ::= "@key(" fkey ")"
-fnum     ::= "@field(" int ")"
+fnum     ::= "@field(" ws int (isep kind)? (ws ",")? ws ")"
+vnum     ::= "@field(" int ")"
+kind     ::= "sint" | "fixed" | "sfixed" | "float"
 # `@field` and `@deprecated`, then with `@key` among them
+vnd      ::= vnum sp1 (dep sp1)? | dep sp1 (vnum sp1)?
 nd       ::= fnum sp1 (dep sp1)? | dep sp1 (fnum sp1)?
 knd      ::= key sp1 nd? | fnum sp1 (key sp1 (dep sp1)? | dep sp1 key sp1) | dep sp1 (key sp1 (fnum sp1)? | fnum sp1 key sp1)
 conv     ::= "@encode" | "@decode"

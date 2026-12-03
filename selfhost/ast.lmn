@@ -371,8 +371,10 @@ pub struct Variant {
     span: Span,
     payload: List[TyExpr],
     // `@field(n)`: the variant's number in protobuf, and the attribute's
-    // span; without it the number is the variant's index
+    // span; without it the number is the variant's index. In a protobuf
+    // oneof every variant carries one value and has a number, its field's
     num: Option[(Int, Span)],
+    kind: Option[Str],
     deprecated: Option[(Str, Span)],
 }
 
