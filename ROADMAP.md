@@ -12,7 +12,7 @@ then harden it, then promise not to break it.
 This file is the plan. The design doc keeps the reasons and the history of
 what was done; its older lists of what was missing point here.
 
-Updated 2026-11-27, after 0.8.1.
+Updated 2026-12-03, after 0.8.13.
 
 ## 0.4: a server you can leave running (done, 0.4.0)
 
@@ -288,8 +288,9 @@ kubeconfig.
   directory under `/Library/Developer`).
 - A signed apt repository, so `apt upgrade` updates Limen.
 - Homebrew core, and Intel Macs.
-- One release script: build all three, write `SHA256SUMS`, upload, bump the
-  formula. Today it is three scripts and two steps by hand.
+- One release script (done, 0.8.12): `dev/release/release.sh VERSION`
+  builds all three, writes `SHA256SUMS`, checks the macOS binary, publishes
+  and bumps the formula. The book is still updated by hand.
 - A hosted package index as the default. Done: `limen search` and
   `limen add` use github.com/AlfonsoCampodonico/limen-index unless
   `LIMEN_INDEX` names another, and publishing a version is a pull request
@@ -374,8 +375,10 @@ book and SPEC.md describe 1.0 exactly.
 - `Fs` can't set the executable bit or file times, or read a link, so the
   build cache still runs `cp`, `touch` and `readlink` through `Exec` (done:
   `Fs.copy`, `touch`, `set_executable` and `read_link`, and the build cache
-  no longer runs `cp` or `touch`; the self-hosted compiler still runs
-  `readlink` for Xcode's link, which is outside its `Fs` grant).
+  no longer runs `cp` or `touch`. Decided: the self-hosted compiler keeps
+  running `readlink` for Xcode's link, `/var/db/xcode_select_link`, when
+  `DEVELOPER_DIR` is unset; reading it through `Fs` would need a grant on
+  `/var/db` for every build, and an `Fs` holds one directory).
 
 ## Before any change
 
