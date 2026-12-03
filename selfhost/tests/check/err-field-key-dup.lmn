@@ -1,9 +1,9 @@
 struct S {
-    a: Int as "b",
+    a: Int @key("b"),
     b: Int,
-    x: Int as "k",
-    y: Str as "k",
-    z: Int as "z",
+    x: Int @key("k"),
+    y: Str @key("k"),
+    z: Int @key("z"),
 }
 
 fn main(root: Root) {}

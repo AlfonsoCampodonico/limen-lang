@@ -9,7 +9,7 @@ pub fn f() {}
     @key("resourceVersion") resource_version: Str,
     @key("generateName") @deprecated("set name") generate_name: Str,
     @deprecated("old") @key("k") k: Int,
-    old: Int as "o",
+    old: Int @key("o"),
 }
 
 @deprecated("d")

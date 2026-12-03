@@ -714,10 +714,10 @@ let own_attr attr_of attrs name (nsp : Span.t) =
 
 let after hi spans = List.fold_left (fun hi sp -> match sp with Some (sp : Span.t) -> max hi sp.hi | None -> hi) hi spans
 
-(* Where a field ends: after its attributes or `as "key"`, or its type. *)
+(* Where a field ends: after its attributes, or its type. *)
 let field_end (s : struct_decl) ((f, fsp, (t : ty_expr)), own) =
   after t.tspan.hi
-    [ (match own with Some (_, _, Some asp) -> Some asp | Some (_, ksp, None) -> Some ksp | None -> None);
+    [ Option.map (fun (_, _, asp) -> asp) own;
       own_attr s.st_attr_of s.st_nums f fsp; own_attr s.st_attr_of s.st_field_deprecated f fsp ]
 
 let variant_end (e : enum_decl) v (vsp : Span.t) ts =
@@ -820,14 +820,10 @@ let item c (it : item) =
       (fun (((f, (fsp : Span.t), t), own) as field) ->
         ignore (leading c 4 ~prev:!prev fsp.lo);
         new_line c 4;
-        (* an embedded struct is written as its type alone; a key as it is written *)
-        (* its attributes after its type, `@key` first; a key written
-           `as "k"` becomes `@key("k")` *)
+        (* an embedded struct is written as its type alone; a field's
+           attributes after its type, `@key` first *)
         let attrs =
-          (match own with
-           | Some (_, _, Some asp) -> " " ^ slice c asp
-           | Some (_, ksp, None) -> " @key(" ^ slice c ksp ^ ")"
-           | None -> "")
+          (match own with Some (_, _, asp) -> " " ^ slice c asp | None -> "")
           ^ attr (own_attr s.st_attr_of s.st_nums f fsp)
           ^ attr (own_attr s.st_attr_of s.st_field_deprecated f fsp)
         in
@@ -985,10 +981,17 @@ let item_span c = function
   | IIface i -> (i.if_span.lo, closing_brace c (iface_last_hi i) + 1)
   | IType a -> (a.ty_span.lo, a.ty_body.tspan.hi)
 
+(* Parse [src], first rewriting each field key written `as "key"`, the
+   form `@key("key")` replaced, by the fix its E0130 carries. *)
+let rec parse_migrating file src =
+  Source.add file src;
+  try (src, Parser.parse_file file src)
+  with Diag.Fatal { code = "E0130"; fix = Some { edits = [ { at; replacement } ]; _ }; _ } ->
+    parse_migrating file (String.sub src 0 at.lo ^ replacement ^ String.sub src at.hi (String.length src - at.hi))
+
 (* Format [src]; raises Diag.Fatal if it does not parse. *)
 let format ~file src =
-  Source.add file src;
-  let { uses; items } : file = Parser.parse_file file src in
+  let src, ({ uses; items } : file) = parse_migrating file src in
   let comments = List.sort compare !Lexer.comments in
   source := src;
   let c = { src; o = { lines = [] }; pending = comments } in

@@ -29,6 +29,10 @@ fn main(root: Root) -> Int {
                     for n in e.notes {
                         out.print("note: {n}")
                     }
+                    match e.fix {
+                        Some((_, at, replacement)) => out.print("fix: {at.lo} {at.hi} {replacement}"),
+                        None => {},
+                    }
                 },
             }
             0

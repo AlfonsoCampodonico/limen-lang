@@ -473,22 +473,6 @@ fn builtin_clash(cx: env.Cx, prelude_types: List[Str], span: ast.Span, n: Str, w
     Some(diag.error("E0106", span, "`{n}` is a built-in {kind}; name the {what} something else"))
 }
 
-// W0004 for field `f`, whose key `k` is written `as "k"` at `ksp`: a fix
-// that writes it `@key("k")` in the `as` clause's place.
-fn as_key(cx: env.Cx, f: ast.Field, k: Str, ksp: ast.Span) -> diag.Diag {
-    let src = cx.text_of(ksp.file)
-    let end = f.ty.span.hi
-    let gap = if ksp.lo <= src.len() { src.slice(end, ksp.lo) } else { "" }
-    let mut spaces = 0
-    while spaces < gap.len() && (gap.slice(spaces, spaces + 1) == " " || gap.slice(spaces, spaces + 1) == "\t") {
-        spaces = spaces + 1
-    }
-    let lit = if ksp.hi <= src.len() && ksp.lo < ksp.hi { src.slice(ksp.lo, ksp.hi) } else { quote_key(k) }
-    let d = diag.warning("W0004", { ksp with lo: end + spaces }, "`as {lit}` is now written `@key({lit})`")
-    let edits = [diag.Edit { at: { ksp with lo: end }, replacement: " @key({lit})" }]
-    { d with fix: Some(diag.Fix { message: "write it `@key({lit})`", edits }) }
-}
-
 // The integer in `@field(n)`, whose span is `asp`: where a number out of
 // range is reported.
 fn field_literal(cx: env.Cx, asp: ast.Span) -> ast.Span {
@@ -549,18 +533,6 @@ fn check_field_numbers(cx: env.Cx, mut st: env.State, variant: Bool, names: List
             None => {},
         }
     }
-}
-
-// `k` as a string literal the lexer reads back as `k`.
-fn quote_key(k: Str) -> Str {
-    let mut out = "\""
-    for c in k.chars() {
-        if c == "\\" || c == "\"" || c == "\{" {
-            out = out + "\\"
-        }
-        out = out + c
-    }
-    out + "\""
 }
 
 // `key` is deprecated with `d`'s message, declared in `d`'s file.
@@ -791,7 +763,7 @@ fn fields_and_variants(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: 
                         match owners.get(k) {
                             Some(g) if g != f.name => {
                                 let sp = match f.key {
-                                    Some((_, ksp)) => ksp,
+                                    Some((_, ksp, _)) => ksp,
                                     None => f.span,
                                 }
                                 st.report(diag.error("E0124", sp, "fields `{g}` and `{f.name}` both have the key `{k}`").note("json, yaml and sql read and write each field by its key, so the keys must differ"))
@@ -804,13 +776,6 @@ fn fields_and_variants(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: 
                     }
                 }
                 check_field_numbers(cx, mut st, false, s.fields.map(|f| (f.name, f.span)), s.fields.filter(|f| f.num.is_some()).map(|f| (f.name, f.num.map(|n| n.0) ?? 0, f.num.map(|n| n.1) ?? f.span)), false, false)
-                // W0004: a key written `as "key"`, the old form of `@key("key")`
-                for f in s.fields {
-                    match (f.key, f.key_attr) {
-                        (Some((k, ksp)), None) => st.report(as_key(cx, f, k, ksp)),
-                        _ => {},
-                    }
-                }
                 cx.sfields[s.name] = fs
                 take_pending(mut st, mut ds, own_bounds(cx, s.name))
             },

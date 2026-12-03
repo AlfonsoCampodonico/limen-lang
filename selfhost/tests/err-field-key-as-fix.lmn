@@ -1,0 +1,6 @@
+struct S {
+    @key("z") z: Int,
+    y: List[Int]   as "q\"t",
+}
+
+fn main() {}

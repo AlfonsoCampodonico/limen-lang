@@ -1,8 +1,10 @@
 // The k8s package (packages/k8s) through a path dependency: objects built
-// with the constructors, encoded without their None fields, their paths,
-// and a Deployment as an API server returns it read back.
+// with the constructors, encoded without their None fields (as JSON and as
+// a YAML manifest), their paths, and a Deployment as an API server returns
+// it read back.
 use json
 use k8s
+use yaml
 
 fn meta(name: Str) -> k8s.ObjectMeta {
     k8s.object_meta(name: Some(name))
@@ -35,6 +37,51 @@ test "an int-or-string field" {
     assert_eq(back, Ok(named))
     let bad: Result[k8s.ServicePort, Str] = json.decode(`{"port":80,"targetPort":true}`)
     assert_eq(bad, Err("`targetPort`: expected an integer or a string"))
+}
+
+// a manifest as a person writes one: no `null` for the fields left out,
+// the API's names, and an int-or-string as the int or the string it holds
+fn manifest() -> Str {
+    """
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: web
+      namespace: prod
+    spec:
+      replicas: 2
+      selector:
+        matchLabels:
+          app: web
+      strategy:
+        rollingUpdate:
+          maxSurge: 25%
+          maxUnavailable: 1
+      template:
+        metadata:
+          labels:
+            app: web
+        spec:
+          containers:
+            - image: nginx:1.27-alpine
+              name: nginx
+              ports:
+                - containerPort: 80
+                  name: http
+    """
+}
+
+test "a Deployment as a YAML manifest" {
+    let mut labels = map()
+    labels["app"] = "web"
+    let c = k8s.container("nginx", image: Some("nginx:1.27-alpine"), ports: Some([k8s.container_port(80, name: Some("http"))]))
+    let template = k8s.pod_template_spec(metadata: Some(k8s.object_meta(labels: Some(labels))), spec: Some(k8s.pod_spec([c])))
+    let rolling = k8s.rolling_update_deployment(max_surge: Some(k8s.Str("25%")), max_unavailable: Some(k8s.Int(1)))
+    let spec = k8s.deployment_spec(k8s.label_selector(match_labels: Some(labels)), template, replicas: Some(2), strategy: Some(k8s.deployment_strategy(rolling_update: Some(rolling))))
+    let d = k8s.deployment(metadata: Some({ meta("web") with namespace: Some("prod") }), spec: Some(spec))
+    assert_eq(yaml.encode(d), manifest() + "\n")
+    let back: Result[k8s.Deployment, Str] = yaml.decode(manifest())
+    assert_eq(back, Ok(d))
 }
 
 // as kind's API server returned one, trimmed
@@ -96,6 +143,24 @@ test "batch, networking and rbac kinds" {
     assert_eq(role.path(), "/apis/rbac.authorization.k8s.io/v1/clusterroles/reader")
     let b = k8s.role_binding(k8s.role_ref("ClusterRole", "reader", api_group: Some("rbac.authorization.k8s.io")), metadata: Some(meta("read")), subjects: Some([k8s.subject("ServiceAccount", "ci", namespace: Some("prod"))]))
     assert_eq(json.encode(b.subjects), `[{"kind":"ServiceAccount","name":"ci","namespace":"prod"}]`)
+}
+
+test "policy, autoscaling and coordination kinds" {
+    let mut labels = map()
+    labels["app"] = "web"
+    let pdb = k8s.pod_disruption_budget(metadata: Some(meta("web")), spec: Some(k8s.pod_disruption_budget_spec(min_available: Some(k8s.Str("50%")), selector: Some(k8s.label_selector(match_labels: Some(labels))))))
+    assert_eq(pdb.api_version, Some("policy/v1"))
+    assert_eq(pdb.path(), "/apis/policy/v1/namespaces/default/poddisruptionbudgets/web")
+    assert_eq(json.encode(pdb.spec), `{"minAvailable":"50%","selector":{"matchLabels":{"app":"web"}}}`)
+    let cpu = k8s.metric_spec("Resource", resource: Some(k8s.resource_metric_source("cpu", k8s.metric_target("Utilization", average_utilization: Some(70)))))
+    let target = k8s.cross_version_object_reference("Deployment", "web", api_version: Some("apps/v1"))
+    let hpa = k8s.horizontal_pod_autoscaler(k8s.horizontal_pod_autoscaler_spec(10, target, min_replicas: Some(2), metrics: Some([cpu])), metadata: Some(meta("web")))
+    assert_eq(hpa.api_version, Some("autoscaling/v2"))
+    assert_eq(hpa.path(), "/apis/autoscaling/v2/namespaces/default/horizontalpodautoscalers/web")
+    assert_eq(json.encode(cpu), `{"resource":{"name":"cpu","target":{"averageUtilization":70,"type":"Utilization"}},"type":"Resource"}`)
+    let lease = k8s.lease(metadata: Some(meta("leader")), spec: Some(k8s.lease_spec(holder_identity: Some("pod-a"), lease_duration_seconds: Some(15))))
+    assert_eq(lease.path(), "/apis/coordination.k8s.io/v1/namespaces/default/leases/leader")
+    assert_eq(k8s.priority_class(value: Some(1000), metadata: Some(meta("high"))).path(), "/apis/scheduling.k8s.io/v1/priorityclasses/high")
 }
 
 // a CustomResourceDefinition's schema nests schemas, and its JSON schema

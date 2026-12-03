@@ -1,32 +1,31 @@
 struct S {
-    a: Int as "b",
+    a: Int @key("b"),
     b: Int,
-    x: Int as "k",
-    y: Str as "k",
-    z: Int as "z",
-    z: Int as "z",
-    c: Int as // a comment before the key
-        "n",
-    d: Int as
-        "m",
+    x: Int @key("k"),
+    y: Str @key("k"),
+    z: Int @key("z"),
+    z: Int @key("z"),
+    c: Int @key("n") // a comment after the key
+    @key("m")
+    d: Int,
 }
 
 struct T {
-    z: Int as "p",
-    z: Int as "q",
-    y: Int as "q",
+    z: Int @key("p"),
+    z: Int @key("q"),
+    y: Int @key("q"),
 }
 
 struct U {
     z: Int,
     @key("r") z: Int,
-    z: Int as "s",
+    z: Int @key("s"),
 }
 
 struct V {
     @key("t") z: Int,
-    z: Int as "u",
-    z: Int as "v",
+    z: Int @key("u"),
+    z: Int @key("v"),
     z: Int,
 }
 

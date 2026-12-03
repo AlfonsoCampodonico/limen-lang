@@ -64,11 +64,7 @@ bgen     ::= ident (sp ":" sp bound (sp "+" sp bound)*)?
 bound    ::= ident ("." ident)? (sp "[" ws typearg (isep typearg)* (ws ",")? ws "]")?
 param    ::= ident sp ":" sp type
 struct   ::= "struct" sp1 ident sp bgenerics? sp "{" ws (field (isep field)* (ws ",")?)? ws "}"
-# `as "key"` on the field's line. The grammar wants a space before `as`; the
-# parser also takes none after a bracket (`List[Int]as "k"`), which this
-# grammar refuses on purpose: it is narrower there, never wider.
-field    ::= pfield akfd? | key sp1 pfield afd? | fnum sp1 pfield akd? | dep sp1 pfield akf? | lkf pfield ad? | lkd pfield af? | lfd pfield ak? | lkfd pfield
-           | nd? pfield sp1 "as" sp fkey | pfield sp1 "as" sp fkey afd | fnum sp1 pfield sp1 "as" sp fkey ad | dep sp1 pfield sp1 "as" sp fkey af | embed
+field    ::= pfield akfd? | key sp1 pfield afd? | fnum sp1 pfield akd? | dep sp1 pfield akf? | lkf pfield ad? | lkd pfield af? | lfd pfield ak? | lkfd pfield | embed
 pfield   ::= ident sp ":" sp type
 # a field's key outside Limen, for json, yaml and sql: a one-line plain
 # string that is not empty
@@ -83,7 +79,7 @@ vone     ::= ident sp "(" ws type (ws ",")? ws ")"
 # ---------- attributes ----------
 # Only the five the compiler knows: `@deprecated("msg")` before a
 # declaration (on its line or the lines above), a field or a variant;
-# `@key("k")` before a field, with no `as`, each with one plain one-line
+# `@key("k")` before a field, each with one plain one-line
 # string; `@field(n)` before a field or a variant with at most one value,
 # with one integer and, except on a variant without a value, a kind;
 # `@encode` or `@decode`, without arguments, before a function that is not a

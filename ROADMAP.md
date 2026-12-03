@@ -214,7 +214,7 @@ shows that it can reach nothing more.
   `json`'s are (done).
   - A kubeconfig's hyphenated keys (`current-context`,
     `certificate-authority-data`) decode into struct fields with field
-    keys, `current_context: Str as "current-context"` (done, 0.8.4), so
+    keys, `current_context: Str @key("current-context")` (done, 0.8.4), so
     kubeconfig support is no longer blocked on them.
 - TLS with a custom CA and client certificates (done): `Net.trusting(ca)`
   and `Net.presenting(cert, key)`.
@@ -250,15 +250,23 @@ kubeconfig.
 
 - Typed Kubernetes objects. Done: the `k8s` package ([limen-k8s](https://github.com/AlfonsoCampodonico/limen-k8s), a git
   dependency, with a copy in `packages/k8s` for the tests here) holds every core/v1, apps/v1,
-  batch/v1, networking.k8s.io/v1, rbac.authorization.k8s.io/v1 and
-  apiextensions.k8s.io/v1 type of Kubernetes v1.36.0, generated from
+  batch/v1, networking.k8s.io/v1, rbac.authorization.k8s.io/v1,
+  apiextensions.k8s.io/v1, policy/v1, autoscaling/v2, certificates.k8s.io/v1,
+  coordination.k8s.io/v1, node.k8s.io/v1 and scheduling.k8s.io/v1 type of
+  Kubernetes v1.36.0, generated from
   the OpenAPI v3 description, with a constructor per type and `path()` per
   kind; `json.encode` leaves out `None` fields and `json.to_value` and
   `json.from_value` take them to and from `kube.Client`.
   `examples/site_operator.lmn` builds its ConfigMap, Deployment and Service
   with them. `intOrString` is a typed `k8s.IntOrString`, converted through its
-  `@encode` and `@decode` functions (section 19 of SPEC.md). Left: the other API groups (policy, autoscaling, and the
-  rest as someone needs them), and `yaml.encode` of these types.
+  `@encode` and `@decode` functions (section 19 of SPEC.md). `yaml.encode`
+  of an object is the manifest a person would write: no `null` for the
+  fields left out, the API's names, an int-or-string as the int or the
+  string (`test/k8s/use.lmn` encodes a Deployment and reads it back). Left,
+  as someone needs them: discovery.k8s.io, admissionregistration.k8s.io and
+  storage.k8s.io, whose types share names with the others' (EndpointPort,
+  ServiceReference, TokenRequest), so the generator needs a naming rule for
+  them first.
 - gRPC, for the APIs that speak it. Protobuf is done: `@field(n)` on struct
   fields and enum variants, and `protobuf.encode` and `protobuf.decode`
   written by the compiler, with every proto3 scalar and `oneof` (section 19 of SPEC.md). HTTP/2 is done: ALPN on
@@ -282,8 +290,10 @@ kubeconfig.
 - Homebrew core, and Intel Macs.
 - One release script: build all three, write `SHA256SUMS`, upload, bump the
   formula. Today it is three scripts and two steps by hand.
-- A hosted package index as the default (it exists, but is empty and you
-  point `LIMEN_INDEX` at one).
+- A hosted package index as the default. Done: `limen search` and
+  `limen add` use github.com/AlfonsoCampodonico/limen-index unless
+  `LIMEN_INDEX` names another, and publishing a version is a pull request
+  there with what `limen index entry` prints.
 - The self-hosted compiler as the default for `check`, `caps` and `build`,
   shipped as one generated C file, so building Limen needs only a C
   compiler. Then decide whether the interpreter, formatter, language
@@ -310,7 +320,7 @@ A stability promise: code that builds on 1.0 builds on every 1.x, what
 counts as breaking, and how editions or deprecations work after it. The
 book and SPEC.md describe 1.0 exactly.
 
-- Attributes (done): `@key`, `@deprecated`, `@encode`, `@decode` and `@field(n)`; remove `as "key"`.
+- Attributes (done): `@key`, `@deprecated`, `@encode`, `@decode` and `@field(n)`; `as "key"` removed (done): it is E0130, with a fix, and `limen fmt --write` rewrites it.
 - Signed integer types (done): `Int8`, `Int16` and `Int32` beside the
   `UInt` types, wrapping as two's complement and never mixed with `Int`,
   with `Int64` another name for `Int`. json, yaml, sql and protobuf convert

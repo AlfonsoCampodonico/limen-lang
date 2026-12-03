@@ -4,8 +4,8 @@ struct S {
     b: Int @field(1) @deprecated("no") @key("y"),
     @key("z") c: Int @field(2),
     @deprecated("no") @field(3) d: Int @key("w"),
-    e: Int as "v" @field(4) @deprecated("no"),
-    @field(5) f: Int as "u" @deprecated("no"),
+    e: Int @key("v") @field(4) @deprecated("no"),
+    @field(5) f: Int @key("u") @deprecated("no"),
     g: List[Int] @key("g1")
     @key("h1") h: Int
 }

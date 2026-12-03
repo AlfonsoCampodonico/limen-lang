@@ -5,25 +5,25 @@ use yaml
 
 // keys that are not Limen names, from a kubeconfig, a JSON API and a table
 struct Config {
-    current_context: Str as "current-context",
-    ca: Option[Str] as "certificate-authority-data",
+    current_context: Str @key("current-context"),
+    ca: Option[Str] @key("certificate-authority-data"),
     name: Str,
 }
 
 struct Meta {
-    resource_version: Str as "resourceVersion",
+    resource_version: Str @key("resourceVersion"),
 }
 
 // a type that holds itself is converted a step at a time
 struct Chain {
-    value: Int as "the-value",
-    next_one: Option[Chain] as "nextOne",
+    value: Int @key("the-value"),
+    next_one: Option[Chain] @key("nextOne"),
 }
 
 struct Person {
     id: Int,
-    full_name: Str as "full-name",
-    note: Option[Str] as "Note Text",
+    full_name: Str @key("full-name"),
+    note: Option[Str] @key("Note Text"),
 }
 
 fn people(db: sql.Db) -> Result[List[Person], IoError] {
@@ -40,7 +40,7 @@ fn copy(pg: postgres.Db) -> Result[Int, IoError] {
 }
 
 struct Tagged[T] {
-    the_value: T as "the-value",
+    the_value: T @key("the-value"),
 }
 
 enum Event {

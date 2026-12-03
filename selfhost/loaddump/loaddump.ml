@@ -122,7 +122,7 @@ let item_parts = function
       (fun ((f, fsp, t), own) ->
         sp fsp;
         ty t;
-        (match own with Some (_, ksp, asp) -> sp ksp; Option.iter sp asp | None -> ());
+        (match own with Some (_, ksp, asp) -> sp ksp; sp asp | None -> ());
         (match List.assoc_opt f s.st_nums with Some (_, asp) -> sp asp | None -> ());
         match List.assoc_opt f s.st_field_deprecated with Some (_, dsp) -> sp dsp | None -> ())
       (field_keys s);

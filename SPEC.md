@@ -166,7 +166,7 @@ fn swap[A, B](p: Pair[A, B]) -> Pair[B, A] {
 - A type parameter written as an array's size stands for a length, inferred at each call: `fn sum[N](xs: Array[Int, N]) -> Int` takes an array of any length, and `fn first[T, N](xs: Array[T, N]) -> T` any element type too. Inside, `xs.len()` is that length. The function is compiled once per length used, like the rest of generics. A parameter cannot be both a length and a type (E0102), and it is not a value: use `xs.len()`.
 - Struct fields and enum payloads can hold capabilities: `struct Client { net: Net, base: Str }`. The authority a type holds through its fields is tracked wherever the type goes (section 9). They can hold functions too: `struct Handlers { on_get: fn(Str) -> Str }`. A function stored in a field is called with brackets, `(h.on_get)("/")`, because `h.on_get("/")` is a method call (E0105). A struct may have a field and a method of the same name: `(h.f)(x)` calls the field, `h.f(x)` the method, and `h.f` as a value is the field. A type holding a function, directly or through its fields, follows the rules for functions: it cannot become `dyn`, be a map key or be compared with `==`, and a function taking one runs callbacks (section 9). They cannot hold a channel, `Atomic` or `Shared` (E0305), which could carry shared state out of sight, however deep: not in a `List[Chan[Int]]` field either. A type argument of a generic struct or enum is what its fields hold, so the same rule applies to it wherever the type is written (`fn f(b: Box[Atomic])`), made (`Box { item: atomic(0) }`, a variant constructor) or returned by a generic function with this use's type arguments (`wrap(atomic(0))` where `fn wrap[T](x: T) -> Box[T]`). `Option`, `Result`, tuples, lists and maps hold values, so `Some(atomic(0))` and `[|| 1]` are fine.
 - Defining the same type, function, field or variant twice is error E0106.
-- A struct field can name its key outside Limen, for `json`, `yaml` and `sql` (section 19), with the `@key` attribute: `current_context: Str @key("current-context")`. The conversions read and write the field by its key, and their errors name it ("`current-context` is missing"); everywhere else the field is `current_context`: literals, patterns, field access, printing and `==` use its name. A field without a key is its own key, so two fields with one key, `a: Int @key("b"), b: Int`, are E0124 ("fields `a` and `b` both have the key `b`"). The old form, `current_context: Str as "current-context"` after the type on the field's line, still reads the same, with warning W0004 and a fix that rewrites it as `@key` (so does `limen fmt`); it is removed at 1.0. Its key is a one-line plain string, not empty, not a multi-line string and without interpolation (E0003; on the next line `as` is a field named `as`), and an embedded struct takes none (E0003). A key given both ways is E0127.
+- A struct field can name its key outside Limen, for `json`, `yaml` and `sql` (section 19), with the `@key` attribute: `current_context: Str @key("current-context")`. The conversions read and write the field by its key, and their errors name it ("`current-context` is missing"); everywhere else the field is `current_context`: literals, patterns, field access, printing and `==` use its name. A field without a key is its own key, so two fields with one key, `a: Int @key("b"), b: Int`, are E0124 ("fields `a` and `b` both have the key `b`"). The old form, `current_context: Str as "current-context"` after the type on the field's line, is no longer read: it is E0130, with a fix that rewrites it as `@key`, and `limen fmt --write` rewrites every one in a file (on the next line `as` is a field named `as`).
 - Types can be recursive through an enum, a `List` or a `Map`, which hold their contents indirectly: `struct Node { value: Int, next: Option[Node] }`, `enum Tree { Leaf, Node(Tree, Tree) }`, `struct Dir { files: List[Dir] }`. A struct stores its fields inline, so one that contains itself through structs, tuples or arrays alone would be infinitely large (E0114). There is no `box`: those types are the indirection.
 
 ### Attributes
@@ -1710,7 +1710,6 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | W0001 | a renamed built-in method (`map_err`, now `map_error`) |
 | W0002 | a `match` arm, or an alternative of an or-pattern, that can never match |
 | W0003 | a use of a `@deprecated` item from another file |
-| W0004 | a field's key written `as "key"`, the old form of `@key("key")` |
 | E0001-E0011 | lexing and parsing: bad character, unclosed string, unexpected token, missing newline, integer too large, bad escape, empty interpolation, untyped parameter, misshapen multi-line string, nested more than 256 deep (brackets, blocks, arguments, unary operators, interpolations, type arguments and sub-patterns inside one another; a chain such as `a + b + c`, `x.f().g()`, `x \|> f` or an `else if` ladder is not nesting), a chain of more than 50,000 links |
 | E0101 | unknown name (with a suggestion) |
 | E0102 | unknown type, or a struct pattern naming something that is not a struct |
@@ -1734,9 +1733,10 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0124 | two fields of a struct with the same key (`@key("key")`, or the field's name), or with the same `@field(n)`; two variants of an enum with the same number |
 | E0125 | an unknown attribute |
 | E0126 | an attribute where it may not go |
-| E0127 | an attribute given twice on one declaration, or a key given by both `@key` and `as` |
+| E0127 | an attribute given twice on one declaration |
 | E0128 | an attribute's arguments of the wrong kind or count |
 | E0129 | an `@encode` or `@decode` function of the wrong shape, a second one for a type, two representations for one type, or a representation that holds its type |
+| E0130 | a field's key written `as "key"`, the old form of `@key("key")`, which is no longer read |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -1817,7 +1817,7 @@ fnparam    = [ "mut" ] IDENT ":" type ;          (* not in a test's parameters *
 tparams    = tparam { sep tparam } [ "," ] ;
 tparam     = param | IDENT ":" "virtual" "Clock" ;             (* a clock on virtual time *)
 struct     = "struct" IDENT [ bgenerics ] "{" [ field { sep field } [ "," ] ] "}" ;
-field      = { attr } IDENT ":" type [ "as" STRING ] { attr }   (* on the type's line; `as`: the old way to write `@key` *)
+field      = { attr } IDENT ":" type { attr }   (* the attributes after it on the type's line *)
            | [ IDENT "." ] UPPER [ "[" typearg { "," typearg } "]" ] ;   (* an embedded struct *)
 enum       = "enum" IDENT [ bgenerics ] "{" [ variant { sep variant } [ "," ] ] "}" ;
 variant    = { attr } IDENT [ "(" type { "," type } ")" ] { attr } ;   (* on the variant's line *)
@@ -1985,7 +1985,7 @@ caps = ["stdout"]
 ```
 
 - `commit` is the commit the tag pointed at when the entry was written. `caps` are written as in limen.toml, plus `foreign` for a package that calls C. `description` and `caps` may be left out (no description, no capabilities).
-- `LIMEN_INDEX` names the index: a git URL (cloned each time it is used), a directory (every `.toml` file at its top) or one file. It has no default; without it, the commands below say how to set it. An index that cannot be reached is an error, never an empty result.
+- The index is `https://github.com/AlfonsoCampodonico/limen-index.git`, a git repository cloned each time `limen search` or `limen add` is run; each says on stderr which index it fetches. `LIMEN_INDEX` names another: a git URL, a directory (every `.toml` file at its top) or one file. Empty is the same as unset. An index that cannot be reached is an error, never an empty result.
 - `limen search [WORDS...]` lists the packages whose name or description contains every word (ignoring case), each with its description, its latest version and its capabilities. Versions compare as numbers: a leading `v` is dropped, so `v1.10.0` is newer than `v1.2.0`.
 - `limen add NAME[@VERSION]` adds the latest version, or the one named (`color@1.2.0` or `color@v1.2.0`), to the nearest limen.toml (a new one in the current directory if there is none) as `NAME = { git = "URL", tag = "TAG", caps = [...] }`, with `caps` exactly what the index lists, and prints those capabilities: they are what you are granting. Before writing anything it fetches the tag and refuses when the tag no longer points at the indexed commit (it was moved), or when the package's code takes a capability the index does not list (the same check as E0320, with `caps` set to the index's list). It writes the checked commit to limen.lock. It never grants `foreign`: for a package that calls C it says so, and the program does not build until you add `[trust] foreign = ["NAME"]` yourself.
 - `limen index entry [DIR]`, run at the top of a package's git repository, prints the entry for the tag on the current commit: the name (limen.toml's `[package] name`, else the directory's), the URL of the `origin` remote, the tag and commit, limen.toml's `[package] description`, and the capabilities its functions take, computed from the code. It refuses uncommitted changes and an untagged commit. Publishing a version is adding that entry to the index, for example in a pull request.
