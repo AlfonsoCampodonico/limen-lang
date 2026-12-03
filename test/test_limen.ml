@@ -8150,7 +8150,7 @@ fn sorted_frames(line: Str) -> Str {
 
 // What the server answers to these bytes, after the preface, to its end or
 // 300 ms of quiet.
-fn raw(net: Net, clock: Clock, addr: Str, name: Str, data: Bytes) -> Str {
+fn raw(net: Net, clock: Clock, addr: Str, name: Str, data: Bytes, wait: Int = 300) -> Str {
     let c = match net.connect(addr) {
         Ok(c) => c,
         Err(e) => { return "{name}: {e}" },
@@ -8159,7 +8159,7 @@ fn raw(net: Net, clock: Clock, addr: Str, name: Str, data: Bytes) -> Str {
     let mut buf = bytes([])
     let mut end = "open"
     while true {
-        match c.read_within(clock, 300) {
+        match c.read_within(clock, wait) {
             Ok(m) if m == "" => {
                 end = "closed"
                 break
@@ -8311,10 +8311,12 @@ fn main(root: Root) -> Result[(), IoError] {
                 ("rapid", set + (0..<1002).fold(bytes([]), |b, i| b + fr(1, 4, i * 2 + 1, post) + fr(3, 0, i * 2 + 1, u32(8)))),
             ]
             for (name, data) in cases {
-                let line = raw(net, clock, a, name, data)
-                // the window update for padding comes from the reader and the
-                // response from the handler's task, so their order varies
-                let shown = if name == "padding" { sorted_frames(line) } else { line }
+                // a thousand streams can keep a slow machine busy past the
+                // usual wait between frames
+                let line = raw(net, clock, a, name, data, if name == "rapid" { 5000 } else { 300 })
+                // the reader's frames (the SETTINGS ack, a window update)
+                // and a response from the handler's task come in either order
+                let shown = if ["plain", "split", "padding"].contains(name) { sorted_frames(line) } else { line }
                 say([if name == "rapid" { "rapid: {line.ends_with("11 too many requests taken back; closed")}" } else { shown }])
             }
             Ok("")
@@ -8362,7 +8364,7 @@ idle: settings, ack, goaway 0 0 ; closed
 no body: settings, ack, reset 1 2, goaway 1 0 ; closed
 too many: settings, ack, reset 3 7, reset 1 2, goaway 3 0 ; closed
 == raw
-plain: settings, ack, head 1, data 1; open
+plain: ack, data 1, head 1, settings; open
 ping: settings, ack, ping 1; open
 not http2: settings, goaway 0 1 the client does not speak HTTP/2; closed
 no settings: settings, goaway 0 1 the first frame is not SETTINGS; closed
@@ -8371,7 +8373,7 @@ even: settings, ack, goaway 0 1 the client used stream 2, an even number; closed
 idle data: settings, ack, goaway 0 1 a frame of type 0 on idle stream 1; closed
 stream 0: settings, ack, goaway 0 1 a frame of type 0 on stream 0; closed
 continuation: settings, ack, goaway 0 1 a CONTINUATION frame with no header block before it; closed
-split: settings, ack, head 1, data 1; open
+split: ack, data 1, head 1, settings; open
 interrupted: settings, ack, goaway 0 1 a header block was interrupted by another frame; closed
 bad hpack: settings, ack, goaway 0 9 hpack: index 0; closed
 no path: settings, ack, reset 1 1; open
