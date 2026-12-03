@@ -8391,6 +8391,154 @@ rapid: true
 |v} in
   out "http2-server" ~grants:tls_grants h2s_src h2s_want;
   check_tsan "http2-server" ~grants:tls_grants h2s_src h2s_want;
+  (* ---------- collections: Heap, Deque and Set, checked against sort and
+     a list model; and the values stay values ---------- *)
+  out "collections" {v|use collections
+
+struct Task {
+    due: Int,
+    name: Str,
+}
+
+struct B {
+    items: List[Int],
+    n: Int,
+}
+
+fn put(mut a: List[Int], i: Int, x: Int) {
+    if i < a.len() { a[i] = x } else { a.push(x) }
+}
+
+fn total(self: B) -> Int {
+    self.items.fold(0, |s, x| s + x)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut h = collections.heap()
+    for x in [5, 3, 8, 1, 9, 2] {
+        h.push(x)
+    }
+    out.print("heap: peek {h.peek()} len {h.len()} pops {h.pop()} {h.pop()} {h.pop()} rest {h.to_list()} len {h.len()}")
+    let mut big = collections.heap_by(|a: Str, b: Str| a.len() > b.len())
+    for w in ["fig", "apple", "kiwi", "banana"] {
+        big.push(w)
+    }
+    out.print("heap_by: {big.to_list()}")
+    let mut tasks = collections.heap_by(|a: Task, b: Task| a.due < b.due)
+    tasks.push(Task { due: 3, name: "ship" })
+    tasks.push(Task { due: 1, name: "test" })
+    tasks.push(Task { due: 2, name: "review" })
+    out.print("tasks: {tasks.to_list().map(|t| t.name)}")
+    out.print("tuples: {collections.heap_of([(2, "b"), (1, "z"), (2, "a")]).to_list()}")
+    let mut e = collections.heap()
+    out.print("empty heap: {e.pop()} {e.peek()} {e.is_empty()}")
+    e.push(4)
+    out.print("one: {e.pop()} {e.pop()}")
+
+    // a pseudo-random sequence, so both backends see the same numbers
+    let mut seed = 12345
+    let mut xs: List[Int] = []
+    for _ in 0..<3000 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        xs.push(seed % 1000)
+    }
+    let mut hh = collections.heap()
+    let mut sorted: List[Int] = []
+    for x in xs {
+        hh.push(x)
+    }
+    while !hh.is_empty() {
+        sorted.push(hh.pop() ?? -1)
+    }
+    out.print("heap sorts: {sorted == xs.sort()} heap_of sorts: {collections.heap_of(xs).to_list() == xs.sort()}")
+
+    let mut d = collections.deque()
+    for i in 0..<5 {
+        d.push_back(i)
+    }
+    d.push_front(-1)
+    out.print("deque: {d.to_list()} front {d.front()} back {d.back()} get 2 {d.get(2)} get 9 {d.get(9)}")
+    out.print("pops: {d.pop_front()} {d.pop_back()} {d.to_list()} len {d.len()}")
+    let mut model: List[Int] = []
+    let mut dq = collections.deque_of([7, 8])
+    model = [7, 8]
+    let mut agree = true
+    for i in 0..<4000 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let op = seed % 4
+        if op == 0 {
+            dq.push_back(i)
+            model = model + [i]
+        } else if op == 1 {
+            dq.push_front(i)
+            model = [i] + model
+        } else if op == 2 {
+            if dq.pop_front() != model.first() { agree = false }
+            model = model.skip(1)
+        } else {
+            if dq.pop_back() != model.last() { agree = false }
+            model = model.take(model.len() - 1)
+        }
+        if dq.len() != model.len() || dq.front() != model.first() || dq.back() != model.last() { agree = false }
+    }
+    out.print("deque agrees with a list: {agree && dq.to_list() == model}")
+    let mut ed = collections.deque()
+    out.print("empty deque: {ed.pop_front()} {ed.pop_back()} {ed.front()} {ed.back()}")
+
+    let mut s = collections.set_of(["a", "c", "a", "d"])
+    s.add("c")
+    s.add("e")
+    s.remove("e")
+    s.remove("zz")
+    let t = collections.set_of(["c", "d", "e"])
+    out.print("set: {s.to_list()} len {s.len()} has a {s.contains("a")} has b {s.contains("b")}")
+    out.print("union {s.union(t).to_list()} intersect {s.intersect(t).to_list()} difference {s.difference(t).to_list()}")
+    out.print("subset {collections.set_of(["c"]).is_subset(s)} {s.is_subset(t)} empty {collections.set_of([0]).difference(collections.set_of([0])).is_empty()}")
+
+    // values: a copy keeps what it had when taken
+    let mut h1 = collections.heap()
+    for x in [3, 1, 2] {
+        h1.push(x)
+    }
+    let h2 = h1
+    h1.push(0)
+    let mut d1 = collections.deque_of([1, 2])
+    let d2 = d1
+    d1.push_front(0)
+    let mut s1 = collections.set_of([1])
+    let s2 = s1
+    s1.add(2)
+    out.print("copies: {h2.to_list()} {h1.to_list()} {d2.to_list()} {d1.to_list()} {s2.to_list()} {s1.to_list()}")
+
+    // a list changed in place through `mut b.items`, read between changes
+    let mut b = B { items: [], n: 0 }
+    for i in 0..<8 {
+        put(mut b.items, i, i)
+        b.n = b.n + 1
+    }
+    let kept = b.items
+    let sum = b.total()
+    put(mut b.items, 0, 100)
+    out.print("kept: {kept} {sum} now {b.items[0]} {b.items.len()} {b.total()}")
+}
+|v} {v|heap: peek Some(1) len 6 pops Some(1) Some(2) Some(3) rest [5, 8, 9] len 3
+heap_by: ["banana", "apple", "kiwi", "fig"]
+tasks: ["test", "review", "ship"]
+tuples: [(1, "z"), (2, "a"), (2, "b")]
+empty heap: None None true
+one: Some(4) None
+heap sorts: true heap_of sorts: true
+deque: [-1, 0, 1, 2, 3, 4] front Some(-1) back Some(4) get 2 Some(1) get 9 None
+pops: Some(-1) Some(4) [0, 1, 2, 3] len 4
+deque agrees with a list: true
+empty deque: None None None None
+set: ["a", "c", "d"] len 3 has a true has b false
+union ["a", "c", "d", "e"] intersect ["c", "d"] difference ["a"]
+subset true false empty true
+copies: [1, 2, 3] [0, 1, 2, 3] [1, 2] [0, 1, 2] [1] [1, 2]
+kept: [0, 1, 2, 3, 4, 5, 6, 7] 28 now 100 8 128
+|v};
   (* ---------- grpc: framing, grpc-message's percent-encoding, codes and
      grpc-timeout ---------- *)
   out "grpc-units" {v|use grpc
