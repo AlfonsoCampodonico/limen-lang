@@ -342,6 +342,12 @@ let rec lower f (e : expr) : I.atom =
       let ka = lower f k in
       emit f (I.Mutate (v, steps, I.MRemove ka));
       I.AUnit
+    | EMethod (recv, name, _, args) when tyof f recv = TBytes && List.mem name Check.bytes_mutators ->
+      (* the place, then the arguments, as `push` on a list *)
+      let v, steps = lower_place f recv args in
+      let xs = lower_args f args in
+      emit f (I.Mutate (v, steps, I.MBytes (name, xs, e.espan)));
+      I.AUnit
     | EMethod (recv, "push", _, [ a ]) when (match tyof f recv with TList _ -> true | _ -> false) ->
       let v, steps = lower_place f recv [ a ] in
       let x = lower f a in
@@ -489,6 +495,9 @@ and lower_call f e callee args ty =
   | EVar "bytes" when not_local f "bytes" && not (Hashtbl.mem f.g.fns "bytes") ->
     let xs = lower_args f args in
     tmp f ty (I.Prim ("bytes_new", TBytes, xs, e.espan))
+  | EVar "bytes_of" when not_local f "bytes_of" && not (Hashtbl.mem f.g.fns "bytes_of") ->
+    let xs = lower_args f args in
+    tmp f ty (I.Prim ("bytes_of", TBytes, xs, e.espan))
   | EVar "map" when not_local f "map" && not (Hashtbl.mem f.g.fns "map") ->
     let xs = lower_args f args in
     tmp f ty (I.Prim ((if xs = [] then "map_new" else "map_from"), ty, xs, e.espan))
@@ -1319,6 +1328,12 @@ and lower_stmt f s =
       let v, steps = lower_place f m [ k ] in
       let ka = lower f k in
       emit f (I.Mutate (v, steps, I.MPut (ka, a)))
+    | SAssign (({ edesc = EIndex (b, k); _ } as lhs), rhs) when tyof f b = TBytes ->
+      (* `b[i] = x`: the value first, then the place's indexes and keys *)
+      let a = lower_arg f rhs (place_keys lhs) in
+      let v, steps = lower_place f b [ k ] in
+      let ka = lower f k in
+      emit f (I.Mutate (v, steps, I.MBytes ("set", [ ka; a ], lhs.espan)))
     | SAssign (lhs, rhs) ->
       let a = lower_arg f rhs (place_keys lhs) in
       let v, steps = lower_place f lhs [] in

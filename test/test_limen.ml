@@ -12303,7 +12303,10 @@ fn main(root: Root) {
      ^ "7 true true [bytes([104, 105, 0, 255]), bytes([104, 195, 169])] 164\n"
      ^ "{bytes([104, 105, 0, 255]): 11, bytes([1]): 2} true [bytes([7])]\n"
      ^ "Err(\"byte 256 is out of range 0 to 255\") Err(\"index 4 is out of range for bytes of length 4\")\n");
-  errs "bytes-immutable" "fn main() {\n    let mut b = bytes([1])\n    b[0] = 2\n}\n" [ "E0209" ];
+  errs "bytes-immutable" "fn main() {\n    let b = bytes([1])\n    b[0] = 2\n}\n" [ "E0205" ];
+  errs "bytes-push-immutable" "fn main() {\n    let b = bytes([1])\n    b.push(2)\n}\n" [ "E0205" ];
+  says "bytes-byte-not-mut-arg" "fn bump(mut n: Int) {\n    n = n + 1\n}\n\nfn main() {\n    let mut b = bytes([1])\n    bump(mut b[0])\n}\n" "E0209" "a byte of `Bytes` cannot be passed as `mut`";
+  says "bytes-mutator-value" "fn main() {\n    let mut b = bytes([1])\n    let f = b.push\n}\n" "E0103" "`push` changes its receiver in place";
   errs "bytes-from-str" "fn main() {\n    let b = bytes(\"x\")\n}\n" [ "E0201" ];
   errs "bytes-not-str" "fn main() {\n    let b: Str = bytes([1])\n}\n" [ "E0201" ];
 
@@ -15214,8 +15217,8 @@ fn main(root: Root) {
   errs "every-method-value-param-missing" (sink ^ main_wrap "    let b = Buf { items: [] }\n    let c = b.count\n    let k = 0\n    let n = c(k)") [ "E0213" ];
   let c_decls d = "foreign \"c\" {\n" ^ d ^ "\n}\n\n" in
   errs "every-foreign" (c_decls "    struct Div {\n        quot: Int32,\n        rem: Int32,\n    }\n    fn frexp(x: Float, mut exp: Int32) -> Float\n    fn fill(mut d: Div, mut h: Handle, mut b: Bool)" ^ main_wrap "    let mut e: Int32 = 0\n    let m = frexp(root.foreign, 8.0, mut e)\n    let mut d = Div { quot: 0, rem: 0 }\n    let mut h = Handle { addr: 0 }\n    let mut b = true\n    fill(root.foreign, mut d, mut h, mut b)") [];
-  says "every-foreign-str" (c_decls "    fn bad(mut s: Str)" ^ "fn main(root: Root) {}\n") "E0330" "a `mut` parameter of a foreign function is an integer, Float, Bool, Handle or a C struct";
-  says "every-foreign-out" (c_decls "    fn bad(mut s: Out[Int])" ^ "fn main(root: Root) {}\n") "E0330" "a `mut` parameter of a foreign function is an integer, Float, Bool, Handle or a C struct";
+  says "every-foreign-str" (c_decls "    fn bad(mut s: Str)" ^ "fn main(root: Root) {}\n") "E0330" "a `mut` parameter of a foreign function is an integer, Float, Bool, Handle, Bytes or a C struct";
+  says "every-foreign-out" (c_decls "    fn bad(mut s: Out[Int])" ^ "fn main(root: Root) {}\n") "E0330" "a `mut` parameter of a foreign function is an integer, Float, Bool, Handle, Bytes or a C struct";
   says "every-foreign-callback" (c_decls "    fn cb(f: fn(mut Int))" ^ "fn main(root: Root) {}\n") "E0330" "a callback to C cannot take a `mut` parameter";
   says "every-foreign-kept" (c_decls "    fn cb(f: Kept[fn(mut Int)])" ^ "fn main(root: Root) {}\n") "E0330" "a callback to C cannot take a `mut` parameter";
   says "every-foreign-variadic" (c_decls "    fn printf(fmt: Str, ..., mut n: Int) -> Int32" ^ "fn main(root: Root) {}\n") "E0330" "a `mut` parameter goes before `...`";
