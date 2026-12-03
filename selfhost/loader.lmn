@@ -198,7 +198,11 @@ fn view(m: rename.Module, named: Map[Str, rename.Module], resolved: Map[Str, Str
 }
 
 fn from_parse(e: parser.ParseError) -> diag.Diag {
-    { diag.error(e.code, e.span, e.message) with notes: e.notes }
+    let d = { diag.error(e.code, e.span, e.message) with notes: e.notes }
+    match e.fix {
+        Some((message, at, replacement)) => d.fix(message, at, replacement),
+        None => d,
+    }
 }
 
 // limen.toml next to the main file, or in the nearest directory above

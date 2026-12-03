@@ -4224,7 +4224,6 @@ bench "boom" {
     let pkg = here "packages/k8s/k8s.lmn" and use = if Sys.file_exists "k8s/use.lmn" then "k8s/use.lmn" else "test/k8s/use.lmn" in
     let code, o, e = cli [ "check"; pkg ] in
     ok "k8s-package-checks" (code = 0) (o ^ e);
-    ok "k8s-package-no-w0004" (Interp_util.find_sub (o ^ e) "W0004" 0 = None) (o ^ e);
     let code, o, e = cli [ "test"; use ] in
     ok "k8s-package-use" (code = 0 && String.ends_with ~suffix:"7 tests, 0 failed" (String.concat "" [ untimed (String.trim o) ])) (o ^ e)
   end;
@@ -15283,7 +15282,7 @@ fn main(root: Root) {
   let depmd =
     Doc.markdown
       [ Doc.load_source "d" "d.lmn"
-          "@deprecated(\"use g\")\npub fn f() {}\n\npub struct S {\n    @key(\"k\") x: Int,\n    y: Int as \"why\",\n}\n\npub enum E {\n    @deprecated(\"use B\") A,\n    B,\n}\n" ]
+          "@deprecated(\"use g\")\npub fn f() {}\n\npub struct S {\n    @key(\"k\") x: Int,\n    y: Int @key(\"why\"),\n}\n\npub enum E {\n    @deprecated(\"use B\") A,\n    B,\n}\n" ]
   in
   ok "doc-deprecated" (Interp_util.find_sub depmd "@deprecated(\"use g\")\npub fn f()" 0 <> None) depmd;
   ok "doc-key-attr" (Interp_util.find_sub depmd "x: Int @key(\"k\")" 0 <> None && Interp_util.find_sub depmd "y: Int @key(\"why\")" 0 <> None) depmd;
@@ -18021,12 +18020,11 @@ Err("`spec.resourceVersion`: expected a string, found a sequence")
    says "field-key-dup-says" "struct S {\n    @key(\"b\") a: Int,\n    b: Int,\n}\n\nfn main(root: Root) {}\n" "E0124" "fields `a` and `b` both have the key `b`";
    says "field-key-dup-same" "struct S {\n    @key(\"k\") x: Int,\n    @key(\"k\") y: Str,\n}\n\nfn main(root: Root) {}\n" "E0124" "fields `x` and `y` both have the key `k`";
    errs "field-key-dup-own-name" "struct S {\n    @key(\"a\") a: Int,\n    @key(\"c\") b: Int,\n    @key(\"b\") c: Int,\n}\n\nfn main(root: Root) {}\n" [];
-   says "field-key-parse-empty" "struct S {\n    x: Int as \"\",\n}\n\nfn main(root: Root) {}\n" "E0003" "a field's key cannot be empty";
-   says "field-key-parse-interp" "struct S {\n    x: Int as \"{y}\",\n}\n\nfn main(root: Root) {}\n" "E0003" "a field's key must be a plain string, without interpolation";
-   says "field-key-parse-not-string" "struct S {\n    x: Int as y,\n}\n\nfn main(root: Root) {}\n" "E0003" "a field's key is a string, as in `name: Str as \"key\"`";
-   says "field-key-parse-multiline" "struct S {\n    x: Int as \"\"\"\n        key\n        \"\"\",\n}\n\nfn main(root: Root) {}\n" "E0003" "a field's key is written on one line";
-   says "field-key-parse-multiline-empty" "struct S {\n    x: Int as \"\"\"\n        \"\"\",\n}\n\nfn main(root: Root) {}\n" "E0003" "a field's key is written on one line";
-   says "field-key-parse-embedded" "struct User {\n    name: Str,\n}\n\nstruct Admin {\n    User as \"user\",\n}\n\nfn main(root: Root) {}\n" "E0003" "an embedded struct has no key";
+   (* `as "key"`, the form `@key("key")` replaced, is refused; a fix
+      rewrites a plain one-line key *)
+   says "field-key-as-empty" "struct S {\n    x: Int as \"\",\n}\n\nfn main(root: Root) {}\n" "E0130" "a field's key is written `@key(\"key\")` after its type";
+   says "field-key-as-not-string" "struct S {\n    x: Int as y,\n}\n\nfn main(root: Root) {}\n" "E0130" "";
+   says "field-key-as-multiline" "struct S {\n    x: Int as \"\"\"\n        key\n        \"\"\",\n}\n\nfn main(root: Root) {}\n" "E0130" "";
    (* `as` on the next line is a field named `as` *)
    out "field-key-plain-as-field" "struct S {\n    x: Int\n    as: Int\n}\n\nfn main(root: Root) {\n    let s = S { x: 1, as: 2 }\n    root.stdout.print(\"{s.x} {s.as}\")\n}\n" "1 2\n";
    (let src = "struct S {\n    current_context: Str   as   \"current-context\",\n    b: Int as \"a}b\" // after\n    c: Int as \"q\\\"t\", d: Int }\n" in
@@ -18046,7 +18044,7 @@ Err("`spec.resourceVersion`: expected a string, found a sequence")
    says "attr-on-test" "@deprecated(\"x\")\ntest \"t\" {}\nfn main() {}\n" "E0126" "";
    says "attr-on-embedded" "struct U { x: Int }\nstruct A {\n    @key(\"u\") U,\n}\nfn main() {}\n" "E0126" "";
    says "attr-twice" "@deprecated(\"a\") @deprecated(\"b\")\nfn f() {}\nfn main() {}\n" "E0127" "";
-   says "attr-key-and-as" "struct S {\n    @key(\"a\") x: Int as \"b\",\n}\nfn main() {}\n" "E0127" "";
+   says "attr-key-and-as" "struct S {\n    @key(\"a\") x: Int as \"b\",\n}\nfn main() {}\n" "E0130" "";
    errs "attr-key-dup-key" "struct S {\n    @key(\"k\") a: Int,\n    @key(\"k\") b: Int,\n}\nfn main() {}\n" [ "E0124" ];
    says "attr-no-args" "@deprecated\nfn f() {}\nfn main() {}\n" "E0128" "`@deprecated(\"message\")`";
    says "attr-empty-args" "struct S {\n    @key() x: Int,\n}\nfn main() {}\n" "E0128" "";
@@ -18062,25 +18060,28 @@ Err("`spec.resourceVersion`: expected a string, found a sequence")
      "use json\n\nstruct M {\n    resource_version: Str @key(\"resourceVersion\"),\n    tags: List[Str] @key(\"t\") @deprecated(\"x\")\n    @key(\"n\") name: Str\n    @key(\"b\") both: Int @deprecated(\"y\"), one: Int @key(\"o\") }\n\nenum E {\n    A @deprecated(\"x\"),\n    B(Int) @deprecated(\"y\")\n    @deprecated(\"z\") C\n}\n\nfn main(root: Root) {\n    root.stdout.print(json.encode(M { resource_version: \"7\", tags: [], name: \"a\", both: 1, one: 2 }))\n    root.stdout.print(\"{[A, B(1), C]}\")\n}\n"
      "{\"resourceVersion\":\"7\",\"t\":[],\"n\":\"a\",\"b\":1,\"o\":2}\n[A, B(1), C]\n";
    says "attr-after-twice" "struct S {\n    @key(\"a\") x: Int @key(\"b\"),\n}\nfn main() {}\n" "E0127" "`@key` is given twice";
-   says "attr-after-and-as" "struct S {\n    x: Int as \"b\" @key(\"a\"),\n}\nfn main() {}\n" "E0127" "";
+   says "attr-after-and-as" "struct S {\n    x: Int as \"b\" @key(\"a\"),\n}\nfn main() {}\n" "E0130" "";
    says "attr-after-embedded" "struct U { x: Int }\nstruct A {\n    U @key(\"u\"),\n}\nfn main() {}\n" "E0126" "";
    says "attr-after-payload" "enum E {\n    A(Int, Int) @field(1),\n}\nfn main() {}\n" "E0126" "";
    says "attr-after-unknown" "struct S {\n    x: Int @kye(\"a\"),\n}\nfn main() {}\n" "E0125" "did you mean `key`?";
    (* the next line's attribute is the next field's, the last line's no field's *)
    says "attr-after-next-line" "struct S {\n    a: Int\n    @key(\"b\")\n}\nfn main() {}\n" "E0003" "";
-   (* W0004: `as "key"` is the old way to write `@key("key")` *)
-   errs "as-key-warns" "struct S {\n    x: Int as \"k\",\n}\nfn main() {}\n" [ "W0004" ];
-   says "as-key-says" "struct S {\n    x: Int as \"k\",\n}\nfn main() {}\n" "W0004" "`as \"k\"` is now written `@key(\"k\")`";
+   (* E0130: `as "key"` is no longer read; its fix writes `@key("key")` *)
+   errs "as-key-refused" "struct S {\n    x: Int as \"k\",\n}\nfn main() {}\n" [ "E0130" ];
+   says "as-key-says" "struct S {\n    x: Int as \"k\",\n}\nfn main() {}\n" "E0130" "a field's key is written `@key(\"key\")` after its type";
    (let src = "struct S {\n    x: Int as \"k-1\",\n    y: List[Int]   as \"q\\\"t\",\n    z: Int,\n}\nfn main() {}\n" in
-    let _, ds, _ = compile "as-key-fix" src in
-    let fixed = apply_fixes src ds in
-    let _, ds2, _ = compile "as-key-fixed" fixed in
+    (* the parser stops at the first, so the fixes are applied one at a time *)
+    let rec fix_all src n =
+      let _, ds, _ = compile "as-key-fix" src in
+      if n = 0 || codes ds <> [ "E0130" ] then (src, ds) else fix_all (apply_fixes src ds) (n - 1)
+    in
+    let fixed, ds2 = fix_all src 3 in
     ok "as-key-fix"
       (codes ds2 = [] && Interp_util.find_sub fixed "x: Int @key(\"k-1\")," 0 <> None && Interp_util.find_sub fixed "y: List[Int] @key(\"q\\\"t\")," 0 <> None)
       fixed);
-   errs "key-attr-no-w0004" "struct S {\n    @key(\"k\") x: Int,\n}\nfn main() {}\n" [];
+   errs "key-attr-clean" "struct S {\n    @key(\"k\") x: Int,\n}\nfn main() {}\n" [];
    errs ~modules:[] "kube-no-warnings" "use kube\nfn main() {}\n" [];
-   ok "w0004-explained" (List.mem_assoc "W0004" Diag.explanations) "no explanation";
+   ok "as-key-explained" (List.mem_assoc "W0004" Diag.explanations && List.mem_assoc "E0130" Diag.explanations) "no explanation";
    ok "attr-explained" (List.for_all (fun c -> List.mem_assoc c Diag.explanations) [ "E0125"; "E0126"; "E0127"; "E0128" ]) "no explanation";
    (* `@encode` and `@decode`: a type converted through its representation *)
    (let ios = {|enum IntOrString {

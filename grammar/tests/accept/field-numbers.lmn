@@ -7,7 +7,7 @@ struct Ping {
     @key("n") @field(4) note: Str,
     @field(5) @key("m") @deprecated("y") more: Str,
     @deprecated("z") @key("k") @field(0x10) kind: Str,
-    @field(6) legacy: Int as "l",
+    @field(6) legacy: Int @key("l"),
 }
 
 enum Phase {

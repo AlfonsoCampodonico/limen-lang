@@ -1264,8 +1264,9 @@ let parse_item st =
     need_sym st "{";
     (* a field is `name: Type`, or a bare struct type that is embedded:
        `User`, `auth.User`, `Pair[Int]`, stored as a field named `User` *)
-    let embeds = ref [] and keys = ref [] and attr_of = ref [] and key_fields = ref [] and key_attrs = ref [] and field_dep = ref [] and nums = ref [] and kinds = ref [] in
-    (* `as "key"` on the field's line: the field's key outside Limen. On
+    let embeds = ref [] and keys = ref [] and attr_of = ref [] and key_fields = ref [] and field_dep = ref [] and nums = ref [] and kinds = ref [] in
+    (* `as "key"` on the field's line, the form `@key("key")` replaced, is
+       refused with a fix that rewrites it (which `limen fmt` applies). On
        the next line `as` is a field of that name. *)
     let has_key st = (match cur st with IDENT "as" -> true | _ -> false) && (not (cur_nl st)) && next st <> SYM ":" in
     let typed st =
@@ -1273,37 +1274,35 @@ let parse_item st =
       need_sym st ":";
       let te = parse_type st in
       if has_key st then begin
-        skip st;
-        let s = advance st in
-        (* a key is a name, never more than a line *)
-        let multiline = s.span.lo + 3 <= String.length st.src && String.sub st.src s.span.lo 3 = "\"\"\"" in
-        match s.tok with
-        | STR _ when multiline ->
-          raise (Diag.Fatal (Diag.make "E0003" s.span "a field's key is written on one line, as in `name: Str as \"key\"`"))
-        | STR [ Lit k ] when k <> "" ->
-          keys := (f, (k, s.span)) :: !keys;
-          key_fields := fsp.lo :: !key_fields
-        | STR [] -> raise (Diag.Fatal (Diag.make "E0003" s.span "a field's key cannot be empty"))
-        | STR _ -> raise (Diag.Fatal (Diag.make "E0003" s.span "a field's key must be a plain string, without interpolation"))
-        | _ -> raise (Diag.Fatal (Diag.make "E0003" s.span "a field's key is a string, as in `name: Str as \"key\"`"))
+        let asp = (advance st).span in
+        let s = peek st in
+        let sp, fix =
+          match s.tok with
+          | STR [ Lit k ] when k <> "" && not (is_multiline st s.span) ->
+            let lit = String.sub st.src s.span.lo (s.span.hi - s.span.lo) in
+            ( { asp with hi = s.span.hi },
+              Some
+                { Diag.fmsg = Printf.sprintf "write it `@key(%s)`" lit;
+                  edits = [ { Diag.at = { s.span with lo = te.tspan.hi }; replacement = Printf.sprintf " @key(%s)" lit } ] } )
+          | _ -> (asp, None)
+        in
+        raise
+          (Diag.Fatal
+             (Diag.make "E0130" sp ?fix ~notes:[ "`as \"key\"` was replaced by `@key(\"key\")`; `limen fmt --write` rewrites it" ]
+                "a field's key is written `@key(\"key\")` after its type"))
       end;
       (f, fsp, te)
     in
-    (* a named field with its attributes: `@key` adds to the keys `as` fills *)
+    (* a named field with its attributes *)
     let named attrs st =
-      let had_as = List.length !keys in
       let ((f, fsp, _) as field) = typed st in
       let attrs = parse_attrs ~given:attrs st in
       List.iter (fun a -> attr_of := (a.a_span.lo, fsp.lo) :: !attr_of) attrs;
       let dep, key, _ = apply_attrs st PField attrs in
       (match key with
        | Some (k, ksp, asp) ->
-         if List.length !keys > had_as then
-           attr_fatal "E0127" (snd (snd (List.hd !keys))) ~notes:[ "write it once, as `@key(\"key\")`" ]
-             "the field's key is given twice, by `@key` and by `as`";
-         keys := (f, (k, ksp)) :: !keys;
-         key_fields := fsp.lo :: !key_fields;
-         key_attrs := (f, asp) :: !key_attrs
+         keys := (f, (k, ksp, asp)) :: !keys;
+         key_fields := fsp.lo :: !key_fields
        | None -> ());
       Option.iter (fun d -> field_dep := (f, d) :: !field_dep) dep;
       Option.iter (fun n -> nums := (f, n) :: !nums) (num_of attrs);
@@ -1324,12 +1323,6 @@ let parse_item st =
               | TyName (n, _) -> ( match String.rindex_opt n '.' with Some i -> String.sub n (i + 1) (String.length n - i - 1) | None -> n)
               | _ -> ""
             in
-            if has_key st then
-              raise
-                (Diag.Fatal
-                   (Diag.make "E0003" (peek st).span
-                      ~notes:[ Printf.sprintf "give it a field name to key it, as in `%s: %s as \"key\"`" (String.lowercase_ascii f) f ]
-                      "an embedded struct has no key: its fields are the outer struct's"));
             ignore (apply_attrs st (PEmbed f) (parse_attrs ~given:attrs st));
             embeds := f :: !embeds;
             (f, te.tspan, te)
@@ -1338,7 +1331,7 @@ let parse_item st =
     let nums = List.rev !nums in
     IStruct
       { st_name = name; st_span = nsp; st_gen = gen; st_bounds = bounds; st_fields = fields; st_embeds = List.rev !embeds; st_keys = List.rev !keys; st_key_fields = List.rev !key_fields; st_attr_of = !attr_of;
-        st_key_attrs = List.rev !key_attrs; st_nums = nums; st_kinds = List.rev !kinds; st_deprecated = None; st_field_deprecated = List.rev !field_dep; st_pub = false; st_foreign = None }
+        st_nums = nums; st_kinds = List.rev !kinds; st_deprecated = None; st_field_deprecated = List.rev !field_dep; st_pub = false; st_foreign = None }
   | KW "enum" ->
     skip st;
     let name, nsp = expect_ident st in
@@ -1447,7 +1440,7 @@ let parse_foreign st =
       in
       items :=
         IStruct
-          { st_name = name; st_span = nsp; st_gen = []; st_bounds = []; st_fields = fields; st_embeds = []; st_keys = []; st_key_fields = []; st_attr_of = []; st_key_attrs = [];
+          { st_name = name; st_span = nsp; st_gen = []; st_bounds = []; st_fields = fields; st_embeds = []; st_keys = []; st_key_fields = []; st_attr_of = [];
             st_nums = []; st_kinds = []; st_deprecated = None; st_field_deprecated = []; st_pub = pub;
             st_foreign = Some (lib, List.map (fun (_, _, t) -> t) fields) }
         :: !items

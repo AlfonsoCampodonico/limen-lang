@@ -1,7 +1,0 @@
-struct S {
-    x: Int as "k-1",
-    y: List[Int]   as "q\"t",
-    @key("z") z: Int,
-}
-
-fn main() {}

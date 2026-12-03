@@ -8,7 +8,7 @@ fn g() {}
     @key("x-key") @deprecated("use y") x: Int,
     @key("why")
     y: Int,
-    z: Int as "zed",
+    z: Int @key("zed"),
 }
 
 @deprecated("use F")

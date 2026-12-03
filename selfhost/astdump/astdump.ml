@@ -106,7 +106,7 @@ let item_parts = function
       (fun ((f, fsp, t), own) ->
         sp fsp;
         ty t;
-        (match own with Some (_, ksp, asp) -> sp ksp; Option.iter sp asp | None -> ());
+        (match own with Some (_, ksp, asp) -> sp ksp; sp asp | None -> ());
         (match List.assoc_opt f s.st_nums with Some (_, asp) -> sp asp | None -> ());
         match List.assoc_opt f s.st_field_deprecated with Some (_, dsp) -> sp dsp | None -> ())
       (field_keys s)
@@ -144,4 +144,5 @@ let () =
   | exception Diag.Fatal d ->
     Printf.printf "ERROR %s %d %d\n" d.code d.span.lo d.span.hi;
     print_endline d.message;
-    List.iter (fun n -> print_endline ("note: " ^ n)) d.notes
+    List.iter (fun n -> print_endline ("note: " ^ n)) d.notes;
+    Option.iter (fun (f : Diag.fix) -> List.iter (fun (e : Diag.edit) -> Printf.printf "fix: %d %d %s\n" e.at.lo e.at.hi e.replacement) f.edits) d.fix
