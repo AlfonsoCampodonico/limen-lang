@@ -358,9 +358,7 @@ pub struct StructDecl {
     deprecated: Option[(Str, Span)],
 }
 
-// A C struct: its library, and its field types as written. The module
-// loader turns Int32 fields into Int for the rest of Limen, so these are
-// what C sees.
+// A C struct: its library, and its field types as written.
 pub struct ForeignStruct {
     lib: Str,
     types: List[TyExpr],

@@ -7,9 +7,10 @@ type ty =
   | TBool
   | TStr
   | TBytes (* immutable bytes; natively a WStr *)
-  | TUInt of int
-      (* UInt8, UInt16, UInt32, UInt64: unsigned integers of that many bits,
-         whose arithmetic wraps modulo 2^bits *)
+  | TFixed of bool * int
+      (* Int8, Int16, Int32 (signed: true) and UInt8 to UInt64 (false):
+         integers of that many bits, whose arithmetic wraps modulo 2^bits,
+         in two's complement for the signed ones. Int64 is Int. *)
   | TUnit
   | TList of ty
   | TFn of ty list * ty
@@ -59,6 +60,22 @@ let fresh () =
   incr counter;
   TVar (ref (Unbound !counter))
 
+(* The fixed-size integer types by name; `Int64` is `Int` itself. *)
+let fixed_of_name = function
+  | "Int8" -> Some (TFixed (true, 8))
+  | "Int16" -> Some (TFixed (true, 16))
+  | "Int32" -> Some (TFixed (true, 32))
+  | "UInt8" -> Some (TFixed (false, 8))
+  | "UInt16" -> Some (TFixed (false, 16))
+  | "UInt32" -> Some (TFixed (false, 32))
+  | "UInt64" -> Some (TFixed (false, 64))
+  | _ -> None
+
+(* The smallest and largest values of a fixed-size type, as text. *)
+let fixed_range s bits =
+  if s then (Int64.to_string (Int64.neg (Int64.shift_left 1L (bits - 1))), Int64.to_string (Int64.sub (Int64.shift_left 1L (bits - 1)) 1L))
+  else ("0", if bits = 64 then "18446744073709551615" else Int64.to_string (Int64.sub (Int64.shift_left 1L bits) 1L))
+
 let rec repr t =
   match t with
   | TVar ({ contents = Link t' } as r) ->
@@ -74,7 +91,7 @@ let rec show t =
   | TBool -> "Bool"
   | TStr -> "Str"
   | TBytes -> "Bytes"
-  | TUInt n -> "UInt" ^ string_of_int n
+  | TFixed (s, n) -> (if s then "Int" else "UInt") ^ string_of_int n
   | TUnit -> "()"
   | TList a -> "List[" ^ show a ^ "]"
   | TFn (ps, r) -> "fn(" ^ String.concat ", " (List.map show ps) ^ ") -> " ^ show r
@@ -102,7 +119,7 @@ let rec show t =
    inside it. *)
 let children t =
   match repr t with
-  | TInt | TFloat | TBool | TStr | TBytes | TUInt _ | TUnit | TCap _ | TLen _ | TAtomic | TParam _ | TVar _ | TErr -> []
+  | TInt | TFloat | TBool | TStr | TBytes | TFixed _ | TUnit | TCap _ | TLen _ | TAtomic | TParam _ | TVar _ | TErr -> []
   | TList a | TGroup a | TChan a | TShared a | TMut a -> [ a ]
   | TArray (a, n) -> [ a; n ]
   | TMap (k, v) -> [ k; v ]
@@ -130,7 +147,7 @@ type kind =
 
 let kind t =
   match repr t with
-  | TInt | TFloat | TBool | TStr | TBytes | TUInt _ | TUnit | TLen _ | TParam _ | TVar _ | TErr | TList _ | TArray _ | TMap _ | TGroup _ | TMut _ -> Plain
+  | TInt | TFloat | TBool | TStr | TBytes | TFixed _ | TUnit | TLen _ | TParam _ | TVar _ | TErr | TList _ | TArray _ | TMap _ | TGroup _ | TMut _ -> Plain
   | TCap c -> Cap c
   | TChan _ -> State "channel"
   | TAtomic -> State "Atomic"
@@ -153,7 +170,7 @@ let rec unify a b =
   | TVar r, t | t, TVar r -> if occurs r t then raise Mismatch else r := Link t
   | TMut x, TMut y -> unify x y
   | TInt, TInt | TFloat, TFloat | TBool, TBool | TStr, TStr | TBytes, TBytes | TUnit, TUnit -> ()
-  | TUInt m, TUInt n when m = n -> ()
+  | TFixed (s, m), TFixed (t, n) when s = t && m = n -> ()
   | TList x, TList y | TGroup x, TGroup y -> unify x y
   | TArray (x, n), TArray (y, m) -> unify n m; unify x y
   | TLen n, TLen m when n = m -> ()

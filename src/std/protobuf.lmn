@@ -82,6 +82,28 @@ fn of_uint32(x: UInt32) -> Bytes {
     of_int(x.to_int())
 }
 
+// an int32 is the int64 of the same value, and so a negative one is ten
+// bytes; an Int8 or Int16 goes as an int32, a UInt8 or UInt16 as a uint32
+fn of_int32(x: Int32) -> Bytes {
+    of_int(x.to_int())
+}
+
+fn of_int16(x: Int16) -> Bytes {
+    of_int(x.to_int())
+}
+
+fn of_int8(x: Int8) -> Bytes {
+    of_int(x.to_int())
+}
+
+fn of_uint16(x: UInt16) -> Bytes {
+    of_int(x.to_int())
+}
+
+fn of_uint8(x: UInt8) -> Bytes {
+    of_int(x.to_int())
+}
+
 // a UInt64 past the largest Int is a negative Int of the same bits, and so
 // the same ten bytes
 fn of_uint64(x: UInt64) -> Bytes {
@@ -407,6 +429,36 @@ fn from_uint32(r: Raw, at: Str) -> Result[UInt32, Str] {
 
 fn from_uint64(r: Raw, at: Str) -> Result[UInt64, Str] {
     Ok((from_int(r, at)?).to_uint64())
+}
+
+// an int32's low 32 bits, as protobuf reads one
+fn from_int32(r: Raw, at: Str) -> Result[Int32, Str] {
+    Ok((from_int(r, at)?).to_int32())
+}
+
+// an Int8, Int16, UInt8 or UInt16 is an int32 or uint32 in its range
+fn in_range(n: Int, at: Str, want: Str, lo: Int, hi: Int) -> Result[Int, Str] {
+    if n >= lo && n <= hi {
+        Ok(n)
+    } else {
+        Err("{place(at)}expected {want} from {lo} to {hi}, found {n}")
+    }
+}
+
+fn from_int16(r: Raw, at: Str) -> Result[Int16, Str] {
+    Ok((in_range((from_int32(r, at)?).to_int(), at, "an int32", -32768, 32767)?).to_int16())
+}
+
+fn from_int8(r: Raw, at: Str) -> Result[Int8, Str] {
+    Ok((in_range((from_int32(r, at)?).to_int(), at, "an int32", -128, 127)?).to_int8())
+}
+
+fn from_uint16(r: Raw, at: Str) -> Result[UInt16, Str] {
+    Ok((in_range((from_uint32(r, at)?).to_int(), at, "a uint32", 0, 65535)?).to_uint16())
+}
+
+fn from_uint8(r: Raw, at: Str) -> Result[UInt8, Str] {
+    Ok((in_range((from_uint32(r, at)?).to_int(), at, "a uint32", 0, 255)?).to_uint8())
 }
 
 fn from_bool(r: Raw, at: Str) -> Result[Bool, Str] {

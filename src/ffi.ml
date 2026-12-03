@@ -6,15 +6,16 @@
    boundary types:
 
      Limen type      C type          notes
-     Int            int64_t
-     Int32          int32_t         an Int in Limen; out of range panics
+     Int (Int64)    int64_t
+     Int8 .. Int32  int8_t .. int32_t
+     UInt8 .. UInt64 uint8_t .. uint64_t
      Float          double
      Bool           int             0 is false
      Str            const char *    the bytes, then a NUL; valid during the call only
      Bytes          const void *    likewise; pass the length yourself
      Handle         void *          an opaque pointer, `Handle { addr }` in Limen
-     Out[T]         T *             T is Int, Int32, Float or Handle: an out-parameter
-     mut p: T       T *             T is Int, Int32, Float, Bool, Handle or a C struct: in and out
+     Out[T]         T *             T is an integer, Float or Handle: an out-parameter
+     mut p: T       T *             T is an integer, Float, Bool, Handle or a C struct: in and out
      a C struct     struct { ... }  declared in the block, passed and returned by value
      fn(A) -> R     function ptr    a callback: a top-level Limen function C calls
      Kept[fn(A)]    function ptr    a callback C keeps: a channel each call sends A on
@@ -26,13 +27,14 @@
 
    A `...` among the parameters makes the function variadic: the parameters
    before it are the C function's own, the ones after it the variadic
-   arguments this declaration passes (C's default promotions apply: Int32
-   and Bool go as int, Float as double). *)
+   arguments this declaration passes (C's default promotions apply: Int8 to
+   Int32, UInt8, UInt16 and Bool go as int, UInt32 as unsigned int, Float
+   as double). *)
 open Types
 
 type cty =
   | Int
-  | Int32
+  | Fixed of bool * int (* Int8 to Int32 (signed) and UInt8 to UInt64: C's intN_t and uintN_t *)
   | Float
   | Bool
   | Str
@@ -73,7 +75,8 @@ let max_varargs = 8
 let handle_ty = TNamed ("Handle", [])
 
 let rec limen_ty = function
-  | Int | Int32 -> TInt
+  | Int -> TInt
+  | Fixed (s, n) -> TFixed (s, n)
   | Float -> TFloat
   | Bool -> TBool
   | Str -> TStr
@@ -94,7 +97,7 @@ and kept_elem ps =
 
 let c_name = function
   | Int -> "int64_t"
-  | Int32 -> "int32_t"
+  | Fixed (s, n) -> Printf.sprintf "%sint%d_t" (if s then "" else "u") n
   | Float -> "double"
   | Bool -> "int"
   | Str -> "const char *"
@@ -116,9 +119,10 @@ let counts (ps : param list) =
         | _ -> (i + 1, f))
     (0, 0) ps
 
-(* A struct's C layout: each field at its natural alignment (4 bytes for
-   Int32 and Bool, 8 for the rest), the size rounded up to the largest. *)
-let field_size = function Int32 | Bool -> 4 | _ -> 8
+(* A struct's C layout: each field at its natural alignment (its size: 4
+   bytes for Bool, 1 to 8 for a fixed-size integer, 8 for the rest), the
+   size rounded up to the largest. *)
+let field_size = function Fixed (_, n) -> n / 8 | Bool -> 4 | _ -> 8
 
 let layout (fs : (string * cty) list) =
   let off = ref 0 and align = ref 1 in
@@ -161,12 +165,14 @@ let ident_ok s =
   && String.for_all (fun c -> (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c = '_') s
 
 let boundary_types =
-  "Int, Int32, Float, Bool, Str, Bytes, Handle, a struct declared in a foreign block, a callback `fn(...) -> T`, a kept callback `Kept[fn(...)]`, or Out[Int | Int32 | Float | Handle] for a parameter"
+  "Int, Int8 to Int32, UInt8 to UInt64, Float, Bool, Str, Bytes, Handle, a struct declared in a foreign block, a callback `fn(...) -> T`, a kept callback `Kept[fn(...)]`, or Out[T] of an integer, Float or Handle for a parameter"
+
+(* An integer type's name: Int (Int64) or a fixed-size one. *)
+let int_cty n = match n with "Int" | "Int64" -> Some Int | _ -> ( match fixed_of_name n with Some (TFixed (s, b)) -> Some (Fixed (s, b)) | _ -> None)
 
 let field_cty (te : Ast.ty_expr) =
   match te.tdesc with
-  | TyName ("Int", []) -> Some Int
-  | TyName ("Int32", []) -> Some Int32
+  | TyName (n, []) when int_cty n <> None -> int_cty n
   | TyName ("Float", []) -> Some Float
   | TyName ("Bool", []) -> Some Bool
   | TyName ("Handle", []) -> Some Handle
@@ -182,7 +188,7 @@ let struct_fields (s : Ast.struct_decl) : ((string * cty) list, (Span.t * string
         match field_cty te with
         | Some t -> Some (f, t)
         | None ->
-          errs := (te.Ast.tspan, "a field of a C struct is Int, Int32, Float, Bool or Handle") :: !errs;
+          errs := (te.Ast.tspan, "a field of a C struct is an integer, Float, Bool or Handle") :: !errs;
           None)
       (List.combine s.st_fields tys)
   in
@@ -242,8 +248,7 @@ let of_decl ?(structs : string -> Ast.struct_decl option = fun _ -> None) (d : A
   let err sp m = errs := (sp, m) :: !errs in
   let base (te : Ast.ty_expr) =
     match te.tdesc with
-    | TyName ("Int", []) -> Some Int
-    | TyName ("Int32", []) -> Some Int32
+    | TyName (n, []) when int_cty n <> None -> int_cty n
     | TyName ("Float", []) -> Some Float
     | TyName ("Bool", []) -> Some Bool
     | TyName ("Str", []) -> Some Str
@@ -274,9 +279,9 @@ let of_decl ?(structs : string -> Ast.struct_decl option = fun _ -> None) (d : A
             | TyMut _, _ ->
               err p.tspan "a callback to C cannot take a `mut` parameter: C would have to pass a pointer into memory it owns";
               Int
-            | _, Some ((Int | Int32 | Float | Bool | Str | Handle) as t) -> t
+            | _, Some ((Int | Fixed _ | Float | Bool | Str | Handle) as t) -> t
             | _ ->
-              err p.tspan "a callback's parameter is Int, Int32, Float, Bool, Str or Handle";
+              err p.tspan "a callback's parameter is an integer, Float, Bool, Str or Handle";
               Int)
           ps
       in
@@ -285,9 +290,9 @@ let of_decl ?(structs : string -> Ast.struct_decl option = fun _ -> None) (d : A
         | TyUnit -> Unit
         | _ -> (
           match base r with
-          | Some ((Int | Int32 | Float | Bool | Handle) as t) -> t
+          | Some ((Int | Fixed _ | Float | Bool | Handle) as t) -> t
           | Some Str -> err r.tspan "a callback cannot return Str: C would not know who frees it"; Unit
-          | _ -> err r.tspan "a callback returns Int, Int32, Float, Bool, Handle or nothing"; Unit)
+          | _ -> err r.tspan "a callback returns an integer, Float, Bool, Handle or nothing"; Unit)
       in
       let fl = List.length (List.filter (fun t -> t = Float) ps) in
       if List.length ps - fl > max_ints || fl > max_floats then
@@ -302,15 +307,15 @@ let of_decl ?(structs : string -> Ast.struct_decl option = fun _ -> None) (d : A
         match te.tdesc with
         | _ when p.prm_mut -> (
           match base te with
-          | Some ((Int | Int32 | Float | Bool | Handle | Struct _) as t) -> { name = p.prm_name; cty = t; out = false; inout = true }
+          | Some ((Int | Fixed _ | Float | Bool | Handle | Struct _) as t) -> { name = p.prm_name; cty = t; out = false; inout = true }
           | _ ->
-            err te.tspan "a `mut` parameter of a foreign function is Int, Int32, Float, Bool, Handle or a C struct";
+            err te.tspan "a `mut` parameter of a foreign function is an integer, Float, Bool, Handle or a C struct";
             { name = p.prm_name; cty = Int; out = false; inout = true })
         | TyName ("Out", [ inner ]) -> (
           match base inner with
-          | Some ((Int | Int32 | Float | Handle) as t) -> { name = p.prm_name; cty = t; out = true; inout = false }
+          | Some ((Int | Fixed _ | Float | Handle) as t) -> { name = p.prm_name; cty = t; out = true; inout = false }
           | _ ->
-            err inner.tspan "an `Out` parameter holds an Int, Int32, Float or Handle";
+            err inner.tspan "an `Out` parameter holds an integer, Float or Handle";
             { name = p.prm_name; cty = Int; out = true; inout = false })
         | TyFn _ -> { name = p.prm_name; cty = Option.get (callback te); out = false; inout = false }
         | TyName ("Kept", [ ({ tdesc = TyFn (_, r); _ } as inner) ]) -> (
@@ -353,7 +358,7 @@ let of_decl ?(structs : string -> Ast.struct_decl option = fun _ -> None) (d : A
       | None ->
         (match te.tdesc with
          | TyFn _ -> err te.tspan "a foreign function cannot return a function"
-         | _ -> err te.tspan "a foreign function returns Int, Int32, Float, Bool, Str, Handle, a C struct or nothing");
+         | _ -> err te.tspan "a foreign function returns an integer, Float, Bool, Str, Handle, a C struct or nothing");
         Unit)
   in
   if not (lib_ok lib) then err d.fn_span (Printf.sprintf "`%s` is not a library name: use letters, digits, `_`, `.`, `+` and `-`" lib);
@@ -382,7 +387,7 @@ let of_decl ?(structs : string -> Ast.struct_decl option = fun _ -> None) (d : A
      List.iteri
        (fun i p ->
          match p.cty with
-         | (Struct _ | Fn _ | Kept _) when not p.out -> err spans.(k + i) "an argument after `...` is Int, Int32, Float, Bool, Str, Bytes or Handle"
+         | (Struct _ | Fn _ | Kept _) when not p.out -> err spans.(k + i) "an argument after `...` is an integer, Float, Bool, Str, Bytes or Handle"
          | _ when p.out -> err spans.(k + i) "an `Out` parameter goes before `...`"
          | _ when p.inout -> err spans.(k + i) "a `mut` parameter goes before `...`"
          | _ -> ())

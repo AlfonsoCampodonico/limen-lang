@@ -1280,8 +1280,12 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
         return
     }
     let literal_uint = match (d.body.tail, st.repr(s.ret)) {
-        (Some(x), TUInt(_)) | (Some(x), TList(TUInt(_))) => match x.desc {
+        (Some(x), TFixed(_, _)) | (Some(x), TList(TFixed(_, _))) => match x.desc {
             EInt(_) | EList(_) => true,
+            EUn(Neg, y) => match y.desc {
+                EInt(_) => true,
+                _ => false,
+            },
             _ => false,
         },
         _ => false,

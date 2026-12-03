@@ -26,7 +26,7 @@ pub fn refused() -> List[Str] {
 
 // The prims `call` runs.
 pub fn here() -> List[Str] {
-    ["list_len", "array_len", "array_get", "array_contains", "array_to_list", "map_new", "map_from", "map_get", "map_contains", "map_len", "map_is_empty", "map_keys", "map_values", "map_entries", "str_len", "list_is_empty", "str_is_empty", "list_get", "list_first", "list_last", "list_contains", "list_reverse", "list_sort", "list_slice", "list_take", "list_skip", "list_join", "list_sum", "str_lines", "str_split", "str_trim", "str_contains", "str_starts_with", "str_ends_with", "str_to_upper", "str_to_lower", "str_replace", "str_parse_int", "str_parse_float", "str_slice", "str_index_of", "str_last_index_of", "str_bytes", "str_chars", "str_to_bytes", "bytes_to_str", "bytes_new", "bytes_at", "bytes_len", "bytes_is_empty", "bytes_get", "bytes_slice", "bytes_to_list", "int_range", "int_to_char", "int_min", "int_max", "int_to_str", "float_to_str", "bool_to_str", "int_to_float", "int_abs", "int_shift_right_unsigned", "int_to_uint8", "uint_to_uint8", "int_to_uint16", "uint_to_uint16", "int_to_uint32", "uint_to_uint32", "int_to_uint64", "uint_to_uint64", "uint_to_int", "uint_to_str", "uint_to_float", "uint_min", "uint_max", "uint_rotate_left", "uint_rotate_right", "float_to_int", "float_abs", "float_sqrt", "float_to_fixed", "cap_print", "cap_write", "cap_now_ms", "cap_sleep", "cap_int", "cap_float", "cap_bytes", "cap_args", "cap_read_line", "cap_read_all"]
+    ["list_len", "array_len", "array_get", "array_contains", "array_to_list", "map_new", "map_from", "map_get", "map_contains", "map_len", "map_is_empty", "map_keys", "map_values", "map_entries", "str_len", "list_is_empty", "str_is_empty", "list_get", "list_first", "list_last", "list_contains", "list_reverse", "list_sort", "list_slice", "list_take", "list_skip", "list_join", "list_sum", "str_lines", "str_split", "str_trim", "str_contains", "str_starts_with", "str_ends_with", "str_to_upper", "str_to_lower", "str_replace", "str_parse_int", "str_parse_float", "str_slice", "str_index_of", "str_last_index_of", "str_bytes", "str_chars", "str_to_bytes", "bytes_to_str", "bytes_new", "bytes_at", "bytes_len", "bytes_is_empty", "bytes_get", "bytes_slice", "bytes_to_list", "int_range", "int_to_char", "int_min", "int_max", "int_to_str", "float_to_str", "bool_to_str", "int_to_float", "int_abs", "int_shift_right_unsigned", "int_to_int8", "fixed_to_int8", "int_to_int16", "fixed_to_int16", "int_to_int32", "fixed_to_int32", "int_to_uint8", "fixed_to_uint8", "int_to_uint16", "fixed_to_uint16", "int_to_uint32", "fixed_to_uint32", "int_to_uint64", "fixed_to_uint64", "fixed_to_int", "fixed_to_str", "fixed_to_float", "fixed_min", "fixed_max", "fixed_abs", "fixed_rotate_left", "fixed_rotate_right", "float_to_int", "float_abs", "float_sqrt", "float_to_fixed", "cap_print", "cap_write", "cap_now_ms", "cap_sleep", "cap_int", "cap_float", "cap_bytes", "cap_args", "cap_read_line", "cap_read_all"]
 }
 
 // Every prim name eval knows, run or refused.
@@ -41,8 +41,15 @@ pub fn uint_text(n: Int, bits: Int) -> Str {
 
 fn bits_of(t: types.Ty) -> Int {
     match t {
-        TUInt(n) => n,
+        TFixed(_, n) => n,
         _ => 64,
+    }
+}
+
+fn signed(t: types.Ty) -> Bool {
+    match t {
+        TFixed(true, _) => true,
+        _ => false,
     }
 }
 
@@ -177,17 +184,24 @@ pub fn call(name: Str, rt: types.Ty, args: List[eval_value.Value], io: eval_valu
             let (x, n) = (eval_value.int_of(a(0)), eval_value.int_of(a(1)))
             catch(|| VInt(x.shift_right_unsigned(n)))
         },
-        "int_to_uint8" | "uint_to_uint8" => Ok(VUInt(eval_value.wrap(eval_value.int_of(a(0)), 8))),
-        "int_to_uint16" | "uint_to_uint16" => Ok(VUInt(eval_value.wrap(eval_value.int_of(a(0)), 16))),
-        "int_to_uint32" | "uint_to_uint32" => Ok(VUInt(eval_value.wrap(eval_value.int_of(a(0)), 32))),
-        "int_to_uint64" | "uint_to_uint64" => Ok(VUInt(eval_value.int_of(a(0)))),
-        "uint_to_int" => Ok(VInt(eval_value.int_of(a(0)))),
-        "uint_to_str" => Ok(VText(uint_text(eval_value.int_of(a(0)), bits_of(rt)))),
-        "uint_to_float" => Ok(VFloat(eval_value.u64(eval_value.int_of(a(0))).to_float())),
-        "uint_min" => Ok(if eval_value.cmp(a(0), a(1)) <= 0 { a(0) } else { a(1) }),
-        "uint_max" => Ok(if eval_value.cmp(a(0), a(1)) >= 0 { a(0) } else { a(1) }),
-        "uint_rotate_left" => Ok(VUInt(rotate(eval_value.int_of(a(0)), eval_value.int_of(a(1)), bits_of(rt), true))),
-        "uint_rotate_right" => Ok(VUInt(rotate(eval_value.int_of(a(0)), eval_value.int_of(a(1)), bits_of(rt), false))),
+        "int_to_int8" | "fixed_to_int8" => Ok(VInt(eval_value.sext(eval_value.int_of(a(0)), 8))),
+        "int_to_int16" | "fixed_to_int16" => Ok(VInt(eval_value.sext(eval_value.int_of(a(0)), 16))),
+        "int_to_int32" | "fixed_to_int32" => Ok(VInt(eval_value.sext(eval_value.int_of(a(0)), 32))),
+        "int_to_uint8" | "fixed_to_uint8" => Ok(VUInt(eval_value.wrap(eval_value.int_of(a(0)), 8))),
+        "int_to_uint16" | "fixed_to_uint16" => Ok(VUInt(eval_value.wrap(eval_value.int_of(a(0)), 16))),
+        "int_to_uint32" | "fixed_to_uint32" => Ok(VUInt(eval_value.wrap(eval_value.int_of(a(0)), 32))),
+        "int_to_uint64" | "fixed_to_uint64" => Ok(VUInt(eval_value.int_of(a(0)))),
+        "fixed_to_int" => Ok(VInt(eval_value.int_of(a(0)))),
+        "fixed_to_str" => Ok(VText(if signed(rt) { "{eval_value.int_of(a(0))}" } else { uint_text(eval_value.int_of(a(0)), bits_of(rt)) })),
+        "fixed_to_float" => Ok(VFloat(if signed(rt) { eval_value.int_of(a(0)).to_float() } else { eval_value.u64(eval_value.int_of(a(0))).to_float() })),
+        "fixed_min" => Ok(if eval_value.cmp(a(0), a(1)) <= 0 { a(0) } else { a(1) }),
+        "fixed_max" => Ok(if eval_value.cmp(a(0), a(1)) >= 0 { a(0) } else { a(1) }),
+        "fixed_abs" => Ok(VInt(eval_value.sext(eval_value.int_of(a(0)).abs(), bits_of(rt)))),
+        "fixed_rotate_left" | "fixed_rotate_right" => {
+            let bits = bits_of(rt)
+            let r = rotate(eval_value.wrap(eval_value.int_of(a(0)), bits), eval_value.int_of(a(1)), bits, name == "fixed_rotate_left")
+            Ok(if signed(rt) { VInt(eval_value.sext(r, bits)) } else { VUInt(r) })
+        },
         "float_to_int" => Ok(VInt(eval_value.float_of(a(0)).to_int())),
         "float_abs" => Ok(VFloat(eval_value.float_of(a(0)).abs())),
         "float_sqrt" => Ok(VFloat(eval_value.float_of(a(0)).sqrt())),

@@ -124,7 +124,7 @@ fn fail(db: Handle, what: Str) -> IoError {
 // names the database in an error.
 fn ready(rc: Int, h: Handle, shown: Str) -> Result[Db, IoError] {
     if rc != ok_code() {
-        let msg = if h.addr == 0 { sqlite3_errstr(rc) } else { sqlite3_errmsg(h) }
+        let msg = if h.addr == 0 { sqlite3_errstr(rc.to_int32()) } else { sqlite3_errmsg(h) }
         sqlite3_close_v2(h)
         return Err(Failed("sql: cannot open `{shown}`: {msg}"))
     }
@@ -160,8 +160,8 @@ pub fn open(fs: Fs, name: Str) -> Result[Db, IoError] {
 
 // A fresh database in memory, gone when closed. Needs no Fs.
 pub fn memory() -> Result[Db, IoError] {
-    let (rc, h) = sqlite3_open_v2(":memory:", open_flags(false), 0)
-    ready(rc, h, ":memory:")
+    let (rc, h) = sqlite3_open_v2(":memory:", open_flags(false).to_int32(), 0)
+    ready(rc.to_int(), h, ":memory:")
 }
 
 fn closed() -> IoError {
@@ -202,7 +202,7 @@ pub fn close(self: Db) -> Result[(), IoError] {
         return Ok(())
     }
     let rc = sqlite3_close_v2(last)
-    if rc == ok_code() { Ok(()) } else { Err(Failed("sql: close: {sqlite3_errstr(rc)}")) }
+    if rc.to_int() == ok_code() { Ok(()) } else { Err(Failed("sql: close: {sqlite3_errstr(rc)}")) }
 }
 
 // ---------- statements ----------
@@ -450,7 +450,8 @@ pub fn is_null(self: Row, name: Str) -> Bool {
 //
 // The compiler writes the conversion for each struct they are used with
 // (src/derive.ml): each field reads the column of the same name, and
-// writes in the order the struct declares its fields. A field is Int,
+// writes in the order the struct declares its fields. A field is Int, a
+// fixed-size integer (in its range; a UInt64 as the Int of the same bits),
 // Float, Str, Bool (stored as 0 or 1), Bytes, or an Option of one of those
 // for a column that may be NULL. The bodies here never run.
 
@@ -532,6 +533,51 @@ fn int_at(row: Row, column: Str, field: Str) -> Result[Option[Int], IoError] {
     }
 }
 
+// A fixed-size integer is an integer column in its range, and a value out
+// of it is refused. A UInt64 is stored as the Int of the same bits.
+
+fn range_at(row: Row, column: Str, field: Str, want: Str, lo: Int, hi: Int) -> Result[Option[Int], IoError] {
+    match column_of(row, column, field)? {
+        Int(n) => {
+            if n >= lo && n <= hi {
+                Ok(Some(n))
+            } else {
+                Err(Failed("sql: column `{column}` holds {n}, but `{field}` is {want}, from {lo} to {hi}"))
+            }
+        },
+        Null => Ok(None),
+        v => Err(mismatch(v, column, field, want)),
+    }
+}
+
+fn int8_at(row: Row, column: Str, field: Str) -> Result[Option[Int8], IoError] {
+    Ok((range_at(row, column, field, "an `Int8`", -128, 127)?).map(|n| n.to_int8()))
+}
+
+fn int16_at(row: Row, column: Str, field: Str) -> Result[Option[Int16], IoError] {
+    Ok((range_at(row, column, field, "an `Int16`", -32768, 32767)?).map(|n| n.to_int16()))
+}
+
+fn int32_at(row: Row, column: Str, field: Str) -> Result[Option[Int32], IoError] {
+    Ok((range_at(row, column, field, "an `Int32`", -2147483648, 2147483647)?).map(|n| n.to_int32()))
+}
+
+fn uint8_at(row: Row, column: Str, field: Str) -> Result[Option[UInt8], IoError] {
+    Ok((range_at(row, column, field, "a `UInt8`", 0, 255)?).map(|n| n.to_uint8()))
+}
+
+fn uint16_at(row: Row, column: Str, field: Str) -> Result[Option[UInt16], IoError] {
+    Ok((range_at(row, column, field, "a `UInt16`", 0, 65535)?).map(|n| n.to_uint16()))
+}
+
+fn uint32_at(row: Row, column: Str, field: Str) -> Result[Option[UInt32], IoError] {
+    Ok((range_at(row, column, field, "a `UInt32`", 0, 4294967295)?).map(|n| n.to_uint32()))
+}
+
+fn uint64_at(row: Row, column: Str, field: Str) -> Result[Option[UInt64], IoError] {
+    Ok((range_at(row, column, field, "a `UInt64`", -9223372036854775807 - 1, 9223372036854775807)?).map(|n| n.to_uint64()))
+}
+
 fn float_at(row: Row, column: Str, field: Str) -> Result[Option[Float], IoError] {
     match column_of(row, column, field)? {
         Float(x) => Ok(Some(x)),
@@ -567,6 +613,34 @@ fn bytes_at(row: Row, column: Str, field: Str) -> Result[Option[Bytes], IoError]
 
 fn of_int(x: Int) -> Value {
     Int(x)
+}
+
+fn of_int8(x: Int8) -> Value {
+    Int(x.to_int())
+}
+
+fn of_int16(x: Int16) -> Value {
+    Int(x.to_int())
+}
+
+fn of_int32(x: Int32) -> Value {
+    Int(x.to_int())
+}
+
+fn of_uint8(x: UInt8) -> Value {
+    Int(x.to_int())
+}
+
+fn of_uint16(x: UInt16) -> Value {
+    Int(x.to_int())
+}
+
+fn of_uint32(x: UInt32) -> Value {
+    Int(x.to_int())
+}
+
+fn of_uint64(x: UInt64) -> Value {
+    Int(x.to_int())
 }
 
 fn of_float(x: Float) -> Value {

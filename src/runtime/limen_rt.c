@@ -3850,13 +3850,6 @@ W_RT void w_foreign_check(WCap *x, const char *lib, const char *where) {
   snprintf(msg, sizeof msg, "foreign: library `%s` is not granted (grant it with --grant foreign=%s)", lib, lib);
   w_panic_c(msg, where);
 }
-W_RT int32_t w_ffi_i32(int64_t v, const char *arg, const char *where) {
-  if (v < INT32_MIN || v > INT32_MAX) {
-    char msg[256]; snprintf(msg, sizeof msg, "foreign: %lld does not fit in Int32 (%s)", (long long)v, arg);
-    w_panic_c(msg, where);
-  }
-  return (int32_t)v;
-}
 W_RT WStr *w_ffi_str(const char *p) { return p ? Str_from(p, (int64_t)strlen(p)) : Str_new(0); }
 /* Kept callbacks (`Kept[fn(...)]`): C may keep the function pointer it was
    given and call it at any time, from any thread. The pointer is one of

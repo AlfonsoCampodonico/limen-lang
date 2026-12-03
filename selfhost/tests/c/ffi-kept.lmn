@@ -35,7 +35,7 @@ fn main(root: Root) {
     // C calls this one after the program ends: dropped
     let at_end: Chan[()] = channel(1)
     let _ = atexit(f, at_end)
-    let rows: Chan[(Str, Int, Float, Bool)] = channel(1)
+    let rows: Chan[(Str, Int32, Float, Bool)] = channel(1)
     qsort(f, Handle { addr: 0 }, 0, 8, rows)
     root.stdout.print("{got.sort()} {seventh}")
 }

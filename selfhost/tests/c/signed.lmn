@@ -1,0 +1,36 @@
+// Int8 to Int32: wrapping signed arithmetic, shifts, conversions, maps,
+// matches, and Int64 as Int
+fn half(x: Int16) -> Int16 {
+    x / 2
+}
+
+fn neg() -> Int8 {
+    -128
+}
+
+fn main(root: Root) {
+    let a: Int8 = 127
+    let b: Int8 = -128
+    let one: Int8 = 1
+    root.stdout.print("{a + one} {b - one} {a * a} {b / -1} {b % -1} {-b} {~a} {a & 0x0f} {a | 1} {a ^ b}")
+    root.stdout.print("{b >> 1} {b >> 7} {b >> 100} {a >> 100} {one << 7} {one << 8} {a < b} {a > b} {b == -128}")
+    let w: Int32 = 2147483647
+    root.stdout.print("{w + 1} {w * 2} {w.to_int() + 1} {(w + 1).abs()} {b.abs()} {half(-7)} {neg()}")
+    let xs: List[Int16] = [300, -2, 32767]
+    root.stdout.print("{xs} {xs.sort()} {xs.map(|x| x + 1)}")
+    let mut m: Map[Int8, Str] = map()
+    m[a] = "a"
+    m[b] = "b"
+    root.stdout.print("{m.get(b)} {m.keys()}")
+    root.stdout.print("{200.to_int8()} {(-1).to_uint16()} {b.to_uint8()} {b.to_uint64()} {b.to_float()} {a.min(b)} {a.max(b)} {(65535).to_uint16().to_int16()}")
+    let r: Int8 = -127
+    root.stdout.print("{r.rotate_left(1)} {r.rotate_right(1)} {b.to_str()} {b.to_int32()}")
+    let s = match b {
+        -128 => "min",
+        0 => "zero",
+        _ => "other",
+    }
+    root.stdout.print(s)
+    let x: Int64 = 5
+    root.stdout.print("{x + 1}")
+}

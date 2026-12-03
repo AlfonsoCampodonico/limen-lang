@@ -11,7 +11,7 @@ foreign "m" {
 }
 
 fn pid(c: Foreign) -> Int {
-    getpid(c)
+    getpid(c).to_int()
 }
 
 fn both(c: Foreign) -> Float {
@@ -45,5 +45,5 @@ fn main(root: Root) {
     let shadowed = getpid(c)
     let mut v = root.foreign.only("m")
     v = root.foreign
-    let unknown = getpid(v) + held(Ctx { f: v })
+    let unknown = getpid(v).to_int() + held(Ctx { f: v })
 }

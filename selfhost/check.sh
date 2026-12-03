@@ -332,7 +332,7 @@ ran=0 refused=0
 check "corpus programs run the same through eval or are refused" eval_corpus -- $corpus
 echo "eval: $ran programs, $refused refused"
 # every Prim C generation knows, eval runs or refuses (eval_prims.handled)
-cg_prims=$(sed -n '/^fn prim(/,/^}/p' selfhost/cgen.lmn | grep -o '"\(keep\|\(array\|chan\|atomic\|shared\|map\|list\|str\|bytes\|int\|uint\|float\|bool\|cap\)_[a-z0-9_]*\)"' | tr -d '"' | sort -u)
+cg_prims=$(sed -n '/^fn prim(/,/^}/p' selfhost/cgen.lmn | grep -o '"\(keep\|\(array\|chan\|atomic\|shared\|map\|list\|str\|bytes\|int\|uint\|fixed\|float\|bool\|cap\)_[a-z0-9_]*\)"' | tr -d '"' | sort -u)
 ev_prims=$(awk '/^pub fn (in_eval|refused|here)\(\)/{on=1} on{print} on&&/^}/{on=0}' selfhost/eval_prims.lmn | grep -o '"[a-z][a-z0-9_]*"' | tr -d '"' | sort -u)
 missing=$(echo "$cg_prims" | grep -vxF "$ev_prims" || true)
 if [ -n "$missing" ]; then

@@ -19,7 +19,7 @@ foreign "m" {
     fn cbrt(x: Float) -> Float
 }
 
-fn compare(a: Handle, b: Handle) -> Int {
+fn compare(a: Handle, b: Handle) -> Int32 {
     0
 }
 

@@ -558,6 +558,7 @@ fn rhs(mut self: Ev, mut env: Map[Int, eval_value.Value], t: types.Ty, r: ir.Rhs
         Call(f, args) => self.call(f, atoms(env, args), []).0,
         Bin(op, ty, x, y, sp) => self.bin(op, ty, atom(env, x), atom(env, y), sp),
         Negate(TInt, x) => Ok(VInt(0 - eval_value.int_of(atom(env, x)))),
+        Negate(TFixed(_, bits), x) => Ok(VInt(eval_value.sext(0 - eval_value.int_of(atom(env, x)), bits))),
         Negate(_, x) => Ok(VFloat(-eval_value.float_of(atom(env, x)))),
         Flip(x) => Ok(VBool(!eval_value.bool_of(atom(env, x)))),
         CallMut(f, args) => {
@@ -727,7 +728,12 @@ fn bin(self: Ev, op: ast.BinOp, ty: types.Ty, a: eval_value.Value, b: eval_value
                 _ => panic("eval: a Float operator"),
             }
         },
-        TUInt(bits) => {
+        // Int8 to Int32: worked out as Int, then wrapped to the width
+        TFixed(true, bits) => match self.bin(op, TInt, VInt(eval_value.int_of(a)), VInt(eval_value.int_of(b)), sp) {
+            Ok(VInt(n)) => Ok(VInt(eval_value.sext(n, bits))),
+            r => r,
+        },
+        TFixed(false, bits) => {
             let (x, y) = (eval_value.u64(eval_value.int_of(a)), eval_value.u64(eval_value.int_of(b)))
             let w = |n: UInt64| Ok(VUInt(eval_value.wrap(n.to_int(), bits)))
             match op {
@@ -871,7 +877,8 @@ fn show(self: Ev, v: eval_value.Value, t: types.Ty, top: Bool) -> Str {
 fn show_into(self: Ev, mut out: List[Str], v: eval_value.Value, t: types.Ty, top: Bool) {
     match (t, v) {
         (TInt, VInt(n)) => out.push("{n}"),
-        (TUInt(bits), VUInt(n)) => out.push(eval_prims.uint_text(n, bits)),
+        (TFixed(true, _), VInt(n)) => out.push("{n}"),
+        (TFixed(false, bits), VUInt(n)) => out.push(eval_prims.uint_text(n, bits)),
         (TFloat, VFloat(x)) => out.push("{x}"),
         (TBool, VBool(b)) => out.push("{b}"),
         (TUnit, _) => out.push("()"),

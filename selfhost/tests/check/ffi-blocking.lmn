@@ -18,5 +18,5 @@ fn main(root: Root) {
     let (n, end) = strtol(f, "42", 10)
     let d: Div = div(f, 7, 2)
     let s: Str = getenv(f, "HOME")
-    let r: Int = usleep(f, 10)
+    let r: Int32 = usleep(f, 10)
 }

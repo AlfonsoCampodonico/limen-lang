@@ -53,6 +53,23 @@ int64_t vt_call8(int64_t (*f)(int64_t, int64_t, int64_t, int64_t, int64_t, int64
   return f(1, 2, 3, 4, 5, 6, 7, 8);
 }
 int64_t vt_mixed(int64_t (*f)(int32_t, double, int32_t, double, void *)) { return f(-3, 0.5, 4, 0.25, (void *)8); }
+
+/* the fixed-size integers: a struct of every width (24 bytes: memory, or
+   by pointer), each as an argument and a result, a callback, out- and
+   `mut` parameters */
+typedef struct { int8_t a; uint8_t b; int16_t c; uint16_t d; int32_t e; uint32_t f; uint64_t g; } Fixed;
+Fixed vt_fixed(Fixed x) {
+  Fixed r = { (int8_t)-x.a, (uint8_t)(x.b + 1), (int16_t)(x.c * 2), (uint16_t)(x.d - 1), -x.e, x.f / 2, x.g - 1 };
+  return r;
+}
+int64_t vt_fixed_args(int8_t a, uint8_t b, int16_t c, uint16_t d, int32_t e, uint32_t f, uint64_t g) {
+  return (int64_t)a + b + c + d + e + (int64_t)f + (int64_t)(g >> 60);
+}
+int8_t vt_neg8(int8_t x) { return (int8_t)-x; }
+uint16_t vt_dec16(uint16_t x) { return (uint16_t)(x - 1); }
+int16_t vt_fixed_cb(int16_t (*f)(int8_t, uint16_t), int8_t x) { return f(x, 65535); }
+void vt_fixed_out(int8_t *a, uint16_t *b, int32_t *c) { *a = -5; *b = 60000; *c = -100000; }
+void vt_fixed_bump(int16_t *x, uint8_t *y) { *x += 1; *y += 1; }
 static int64_t vt_total;
 void vt_note(int64_t n) { vt_total += n; }
 int64_t vt_noted(void) { int64_t t = vt_total; vt_total = 0; return t; }

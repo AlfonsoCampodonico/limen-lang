@@ -3,7 +3,8 @@
 // declaration names a C function in library `lib`; each parameter and the
 // result has one of these boundary types:
 //
-//   Int, Int32, Float, Bool, Str, Bytes, Handle, a C struct declared in the
+//   Int (Int64), Int8 to Int32, UInt8 to UInt64, Float, Bool, Str, Bytes,
+//   Handle, a C struct declared in the
 //   block (passed by value), a callback `fn(A) -> R` (a top-level Limen
 //   function C calls), a kept callback `Kept[fn(A)]` (a channel each call
 //   from C sends its arguments on), and Out[T] for a parameter C writes to.
@@ -17,7 +18,8 @@ use types
 
 pub enum CTy {
     Int,
-    Int32,
+    // Int8 to Int32 (signed) and UInt8 to UInt64: C's intN_t and uintN_t
+    Fixed(Bool, Int),
     Float,
     Bool,
     Str,
@@ -84,7 +86,8 @@ fn max_varargs() -> Int {
 
 fn limen_ty(c: CTy) -> types.Ty {
     match c {
-        Int | Int32 => TInt,
+        Int => TInt,
+        Fixed(sg, n) => TFixed(sg, n),
         Float => TFloat,
         Bool => TBool,
         Str => TStr,
@@ -112,7 +115,7 @@ pub fn kept_elem(ps: List[CTy]) -> types.Ty {
 pub fn c_name(c: CTy) -> Str {
     match c {
         Int => "int64_t",
-        Int32 => "int32_t",
+        Fixed(sg, n) => "{if sg { "" } else { "u" }}int{n}_t",
         Float => "double",
         Bool => "int",
         Str => "const char *",
@@ -191,13 +194,23 @@ fn is_alnum(c: Int) -> Bool {
 }
 
 fn boundary_types() -> Str {
-    "Int, Int32, Float, Bool, Str, Bytes, Handle, a struct declared in a foreign block, a callback `fn(...) -> T`, a kept callback `Kept[fn(...)]`, or Out[Int | Int32 | Float | Handle] for a parameter"
+    "Int, Int8 to Int32, UInt8 to UInt64, Float, Bool, Str, Bytes, Handle, a struct declared in a foreign block, a callback `fn(...) -> T`, a kept callback `Kept[fn(...)]`, or Out[T] of an integer, Float or Handle for a parameter"
+}
+
+// An integer type's name: Int (Int64) or a fixed-size one.
+fn int_cty(n: Str) -> Option[CTy] {
+    match n {
+        "Int" | "Int64" => Some(Int),
+        _ => match types.fixed_of_name(n) {
+            Some(TFixed(sg, b)) => Some(Fixed(sg, b)),
+            _ => None,
+        },
+    }
 }
 
 fn field_cty(te: ast.TyExpr) -> Option[CTy] {
     match te.desc {
-        TyName("Int", []) => Some(Int),
-        TyName("Int32", []) => Some(Int32),
+        TyName(n, []) if int_cty(n).is_some() => int_cty(n),
         TyName("Float", []) => Some(Float),
         TyName("Bool", []) => Some(Bool),
         TyName("Handle", []) => Some(Handle),
@@ -214,7 +227,7 @@ pub fn struct_fields(s: ast.StructDecl) -> Result[List[(Str, CTy)], List[(ast.Sp
     for (f, te) in s.fields.zip(tys) {
         match field_cty(te) {
             Some(t) => fs.push((f.name, t)),
-            None => errs.push((te.span, "a field of a C struct is Int, Int32, Float, Bool or Handle")),
+            None => errs.push((te.span, "a field of a C struct is an integer, Float, Bool or Handle")),
         }
     }
     if s.fields.is_empty() {
@@ -267,8 +280,7 @@ pub fn of_decl(d: ast.FnDecl, structs: Map[Str, ast.StructDecl]) -> Result[CSig,
     let mut errs: List[(ast.Span, Str)] = []
     // the boundary type a written type names, if it is a plain one
     let base = |errs: List[(ast.Span, Str)], te: ast.TyExpr| match te.desc {
-        TyName("Int", []) => (Some(Int), errs),
-        TyName("Int32", []) => (Some(Int32), errs),
+        TyName(n, []) if int_cty(n).is_some() => (int_cty(n), errs),
         TyName("Float", []) => (Some(Float), errs),
         TyName("Bool", []) => (Some(Bool), errs),
         TyName("Str", []) => (Some(Str), errs),
@@ -293,9 +305,9 @@ pub fn of_decl(d: ast.FnDecl, structs: Map[Str, ast.StructDecl]) -> Result[CSig,
                 let (got, next) = base(errs, te)
                 errs = next
                 match got {
-                    Some(Int) | Some(Int32) | Some(Float) | Some(Bool) | Some(Handle) | Some(Struct(..)) => CParam { name: p.name, cty: got ?? Int, out: false, inout: true },
+                    Some(Int) | Some(Fixed(_, _)) | Some(Float) | Some(Bool) | Some(Handle) | Some(Struct(..)) => CParam { name: p.name, cty: got ?? Int, out: false, inout: true },
                     _ => {
-                        errs.push((te.span, "a `mut` parameter of a foreign function is Int, Int32, Float, Bool, Handle or a C struct"))
+                        errs.push((te.span, "a `mut` parameter of a foreign function is an integer, Float, Bool, Handle or a C struct"))
                         CParam { name: p.name, cty: Int, out: false, inout: true }
                     },
                 }
@@ -304,9 +316,9 @@ pub fn of_decl(d: ast.FnDecl, structs: Map[Str, ast.StructDecl]) -> Result[CSig,
                 let (got, next) = base(errs, inner)
                 errs = next
                 match got {
-                    Some(Int) | Some(Int32) | Some(Float) | Some(Handle) => CParam { name: p.name, cty: got ?? Int, out: true, inout: false },
+                    Some(Int) | Some(Fixed(_, _)) | Some(Float) | Some(Handle) => CParam { name: p.name, cty: got ?? Int, out: true, inout: false },
                     _ => {
-                        errs.push((inner.span, "an `Out` parameter holds an Int, Int32, Float or Handle"))
+                        errs.push((inner.span, "an `Out` parameter holds an integer, Float or Handle"))
                         CParam { name: p.name, cty: Int, out: true, inout: false }
                     },
                 }
@@ -381,7 +393,7 @@ pub fn of_decl(d: ast.FnDecl, structs: Map[Str, ast.StructDecl]) -> Result[CSig,
                     None => {
                         match te.desc {
                             TyFn(..) => errs.push((te.span, "a foreign function cannot return a function")),
-                            _ => errs.push((te.span, "a foreign function returns Int, Int32, Float, Bool, Str, Handle, a C struct or nothing")),
+                            _ => errs.push((te.span, "a foreign function returns an integer, Float, Bool, Str, Handle, a C struct or nothing")),
                         }
                         Unit
                     },
@@ -422,7 +434,7 @@ pub fn of_decl(d: ast.FnDecl, structs: Map[Str, ast.StructDecl]) -> Result[CSig,
             }
             for (i, p) in rest.with_index() {
                 match p.cty {
-                    Struct(..) | Fn(..) | Kept(..) if !p.out => errs.push((spans[k + i], "an argument after `...` is Int, Int32, Float, Bool, Str, Bytes or Handle")),
+                    Struct(..) | Fn(..) | Kept(..) if !p.out => errs.push((spans[k + i], "an argument after `...` is an integer, Float, Bool, Str, Bytes or Handle")),
                     _ if p.out => errs.push((spans[k + i], "an `Out` parameter goes before `...`")),
                     _ if p.inout => errs.push((spans[k + i], "a `mut` parameter goes before `...`")),
                     _ => {},
@@ -467,9 +479,9 @@ fn callback(errs0: List[(ast.Span, Str)], te: ast.TyExpr, cps: List[ast.TyExpr],
         let (got, next) = base(errs, cp)
         errs = next
         match got {
-            Some(Int) | Some(Int32) | Some(Float) | Some(Bool) | Some(Str) | Some(Handle) => ps.push(got ?? Int),
+            Some(Int) | Some(Fixed(_, _)) | Some(Float) | Some(Bool) | Some(Str) | Some(Handle) => ps.push(got ?? Int),
             _ => {
-                errs.push((cp.span, "a callback's parameter is Int, Int32, Float, Bool, Str or Handle"))
+                errs.push((cp.span, "a callback's parameter is an integer, Float, Bool, Str or Handle"))
                 ps.push(Int)
             },
         }
@@ -480,13 +492,13 @@ fn callback(errs0: List[(ast.Span, Str)], te: ast.TyExpr, cps: List[ast.TyExpr],
             let (got, next) = base(errs, r)
             errs = next
             match got {
-                Some(Int) | Some(Int32) | Some(Float) | Some(Bool) | Some(Handle) => got ?? Unit,
+                Some(Int) | Some(Fixed(_, _)) | Some(Float) | Some(Bool) | Some(Handle) => got ?? Unit,
                 Some(Str) => {
                     errs.push((r.span, "a callback cannot return Str: C would not know who frees it"))
                     Unit
                 },
                 _ => {
-                    errs.push((r.span, "a callback returns Int, Int32, Float, Bool, Handle or nothing"))
+                    errs.push((r.span, "a callback returns an integer, Float, Bool, Handle or nothing"))
                     Unit
                 },
             }

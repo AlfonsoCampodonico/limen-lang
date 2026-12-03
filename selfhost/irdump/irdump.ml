@@ -47,7 +47,7 @@ let steps ss = String.concat "" (List.map step ss)
 let rec cty (c : Ffi.cty) =
   match c with
   | Int -> "Int"
-  | Int32 -> "Int32"
+  | Fixed (s, n) -> (if s then "Int" else "UInt") ^ string_of_int n
   | Float -> "Float"
   | Bool -> "Bool"
   | Str -> "Str"

@@ -20,9 +20,10 @@ pub enum Ty {
     TStr,
     // immutable bytes
     TBytes,
-    // UInt8, UInt16, UInt32, UInt64: unsigned integers of that many bits,
-    // whose arithmetic wraps modulo 2^bits
-    TUInt(Int),
+    // Int8, Int16, Int32 (signed: true) and UInt8 to UInt64 (false):
+    // integers of that many bits, whose arithmetic wraps modulo 2^bits, in
+    // two's complement for the signed ones. Int64 is Int.
+    TFixed(Bool, Int),
     TUnit,
     TList(Ty),
     TFn(List[Ty], Ty),
@@ -86,6 +87,36 @@ pub struct Subst {
     // walks them where the type is used); a type holding no function has
     // no entry
     fn_holders: Map[Str, Str],
+}
+
+// A fixed-size integer type's name.
+pub fn fixed_name(sg: Bool, n: Int) -> Str {
+    if sg { "Int{n}" } else { "UInt{n}" }
+}
+
+// The fixed-size integer types by name; `Int64` is `Int` itself.
+pub fn fixed_of_name(n: Str) -> Option[Ty] {
+    match n {
+        "Int8" => Some(TFixed(true, 8)),
+        "Int16" => Some(TFixed(true, 16)),
+        "Int32" => Some(TFixed(true, 32)),
+        "UInt8" => Some(TFixed(false, 8)),
+        "UInt16" => Some(TFixed(false, 16)),
+        "UInt32" => Some(TFixed(false, 32)),
+        "UInt64" => Some(TFixed(false, 64)),
+        _ => None,
+    }
+}
+
+// The smallest and largest values of a fixed-size type, as text.
+pub fn fixed_range(sg: Bool, bits: Int) -> (Str, Str) {
+    if sg {
+        ("{-(1 << (bits - 1))}", "{(1 << (bits - 1)) - 1}")
+    } else if bits == 64 {
+        ("0", "18446744073709551615")
+    } else {
+        ("0", "{(1 << bits) - 1}")
+    }
 }
 
 pub fn empty() -> Subst {
@@ -158,7 +189,7 @@ pub fn show(self: Subst, t: Ty) -> Str {
         TBool => "Bool",
         TStr => "Str",
         TBytes => "Bytes",
-        TUInt(n) => "UInt{n}",
+        TFixed(sg, n) => fixed_name(sg, n),
         TUnit => "()",
         TList(a) => "List[{self.show(a)}]",
         TFn(ps, r) => "fn({all(ps)}) -> {self.show(r)}",
@@ -187,7 +218,7 @@ pub fn show(self: Subst, t: Ty) -> Str {
 // it says what it holds, and every analysis below then sees inside it.
 pub fn children(self: Subst, t: Ty) -> List[Ty] {
     match self.repr(t) {
-        TInt | TFloat | TBool | TStr | TBytes | TUInt(_) | TUnit | TCap(_) | TLen(_) | TAtomic | TParam(_) | TVar(_) | TErr => [],
+        TInt | TFloat | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TCap(_) | TLen(_) | TAtomic | TParam(_) | TVar(_) | TErr => [],
         TList(a) | TGroup(a) | TChan(a) | TShared(a) | TMut(a) => [a],
         TArray(a, n) => [a, n],
         TMap(k, v) => [k, v],
@@ -240,7 +271,7 @@ pub enum Kind {
 
 pub fn kind(self: Subst, t: Ty) -> Kind {
     match self.repr(t) {
-        TInt | TFloat | TBool | TStr | TBytes | TUInt(_) | TUnit | TLen(_) | TParam(_) | TVar(_) | TErr | TList(_) | TArray(..) | TMap(..) | TGroup(_) | TMut(_) => KPlain,
+        TInt | TFloat | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TLen(_) | TParam(_) | TVar(_) | TErr | TList(_) | TArray(..) | TMap(..) | TGroup(_) | TMut(_) => KPlain,
         TCap(c) => KCap(c),
         TChan(_) => KState("channel"),
         TAtomic => KState("Atomic"),
@@ -280,7 +311,7 @@ pub fn unify(self: Subst, a: Ty, b: Ty) -> (Bool, Subst) {
             (true, s)
         },
         (TInt, TInt) | (TFloat, TFloat) | (TBool, TBool) | (TStr, TStr) | (TBytes, TBytes) | (TUnit, TUnit) => (true, s),
-        (TUInt(m), TUInt(n)) if m == n => (true, s),
+        (TFixed(a, m), TFixed(b, n)) if a == b && m == n => (true, s),
         (TList(x), TList(y)) | (TGroup(x), TGroup(y)) | (TChan(x), TChan(y)) | (TShared(x), TShared(y)) => s.unify(x, y),
         (TAtomic, TAtomic) => (true, s),
         (TMut(x), TMut(y)) => s.unify(x, y),

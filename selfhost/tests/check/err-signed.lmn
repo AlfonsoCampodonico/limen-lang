@@ -1,0 +1,22 @@
+// The fixed-size integers do not mix with Int or with each other (each
+// error notes the conversion), and a literal out of a type's range is
+// refused.
+fn f(x: Int8) -> Int {
+    x.to_int()
+}
+
+fn main(root: Root) {
+    let n = 3
+    let a: Int8 = 5
+    let b: UInt16 = 7
+    root.stdout.print("{f(n)} {a + n} {n + a} {f(b)}")
+    let big: Int8 = 128
+    let small: Int16 = -32769
+    let neg: UInt32 = -1
+    let fine: Int32 = -2147483648
+    let c = b.abs()
+    match a {
+        -129 => {},
+        _ => {},
+    }
+}
