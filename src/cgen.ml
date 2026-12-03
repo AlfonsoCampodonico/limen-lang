@@ -64,7 +64,7 @@ type ctx = {
 }
 
 let is_enum c = function TNamed (n, _) -> Hashtbl.mem c.g.enums n | _ -> false
-let is_scalar = function TInt | TFloat | TBool | TUnit | TUInt _ -> true | _ -> false
+let is_scalar = function TInt | TFloat | TBool | TUnit | TFixed _ -> true | _ -> false
 
 let rec cname c t =
   match t with
@@ -74,7 +74,7 @@ let rec cname c t =
   | TUnit -> "Unit"
   | TStr -> "Str"
   | TBytes -> "Bytes"
-  | TUInt n -> "UInt" ^ string_of_int n
+  | TFixed _ -> show t
   | TFn (ps, r) ->
     List.iter (fun p -> ignore (cname c p)) ps;
     ignore (cname c r);
@@ -125,7 +125,7 @@ and ctype c t =
   | TBool -> "bool"
   | TUnit -> "W_Unit"
   | TStr | TBytes -> "WStr*"
-  | TUInt n -> sprintf "uint%d_t" n
+  | TFixed (s, n) -> sprintf "%sint%d_t" (if s then "" else "u") n
   | TFn _ -> "WClo*"
   | TDyn _ -> "WDyn*"
   | TCap _ -> "WCap*"
@@ -277,7 +277,7 @@ let rec cmp_prefix c t =
   | TBytes -> "Bytes"
   | TBool -> "Bool"
   | TUnit -> "Unit"
-  | TUInt n -> "UInt" ^ string_of_int n
+  | TFixed _ -> show t
   | _ ->
     let n = cname c t in
     if not (List.exists (fun u -> cname c u = n) c.cmp_tys) then begin
@@ -299,7 +299,7 @@ let rec hash_prefix c t =
   | TBytes -> "Bytes"
   | TBool -> "Bool"
   | TUnit -> "Unit"
-  | TUInt n -> "UInt" ^ string_of_int n
+  | TFixed _ -> show t
   | _ ->
     let n = cname c t in
     if not (List.exists (fun u -> cname c u = n) c.hash_tys) then begin
@@ -324,20 +324,29 @@ let binop c op t a b sp =
   | TInt, BitXor -> sprintf "(%s ^ %s)" a b
   | TInt, Shl -> sprintf "w_shl(%s, %s, %s)" a b (where sp)
   | TInt, Shr -> sprintf "w_shr(%s, %s, %s)" a b (where sp)
-  | TUInt n, (Add | Sub | Mul | BitAnd | BitOr | BitXor) ->
+  (* Int8 to Int32: worked out as Int (in int64_t, which neither overflows
+     nor divides MIN by -1 here), then wrapped to the width *)
+  | TFixed (true, n), (Add | Sub | Mul | BitAnd | BitOr | BitXor) ->
+    let o = match op with Add -> "+" | Sub -> "-" | Mul -> "*" | BitAnd -> "&" | BitOr -> "|" | _ -> "^" in
+    sprintf "((int%d_t)((int64_t)%s %s %s))" n a o b
+  | TFixed (true, n), Div -> sprintf "((int%d_t)w_div(%s, %s, %s))" n a b (where sp)
+  | TFixed (true, n), Mod -> sprintf "((int%d_t)w_mod(%s, %s, %s))" n a b (where sp)
+  | TFixed (true, n), Shl -> sprintf "((int%d_t)w_shl(%s, %s, %s))" n a b (where sp)
+  | TFixed (true, n), Shr -> sprintf "((int%d_t)w_shr(%s, %s, %s))" n a b (where sp)
+  | TFixed (false, n), (Add | Sub | Mul | BitAnd | BitOr | BitXor) ->
     let o = match op with Add -> "+" | Sub -> "-" | Mul -> "*" | BitAnd -> "&" | BitOr -> "|" | _ -> "^" in
     sprintf "((uint%d_t)(%s %s %s))" n a o b
-  | TUInt n, Div -> sprintf "((uint%d_t)w_udiv(%s, %s, %s))" n a b (where sp)
-  | TUInt n, Mod -> sprintf "((uint%d_t)w_umod(%s, %s, %s))" n a b (where sp)
-  | TUInt n, Shl -> sprintf "((uint%d_t)w_ushl_n(%s, %s, %d))" n a b n
-  | TUInt n, Shr -> sprintf "((uint%d_t)w_ushr_n(%s, %s, %d))" n a b n
+  | TFixed (false, n), Div -> sprintf "((uint%d_t)w_udiv(%s, %s, %s))" n a b (where sp)
+  | TFixed (false, n), Mod -> sprintf "((uint%d_t)w_umod(%s, %s, %s))" n a b (where sp)
+  | TFixed (false, n), Shl -> sprintf "((uint%d_t)w_ushl_n(%s, %s, %d))" n a b n
+  | TFixed (false, n), Shr -> sprintf "((uint%d_t)w_ushr_n(%s, %s, %d))" n a b n
   | TFloat, Add -> sprintf "(%s + %s)" a b
   | TFloat, Sub -> sprintf "(%s - %s)" a b
   | TFloat, Mul -> sprintf "(%s * %s)" a b
   | TFloat, Div -> sprintf "(%s / %s)" a b
   | (TStr | TBytes), Add -> sprintf "Str_concat(%s, %s)" a b
   | TList _, Add -> sprintf "%s_concat(%s, %s)" (cname c t) a b
-  | (TInt | TFloat | TBool | TUInt _), (Lt | Le | Gt | Ge | Eq | Ne) ->
+  | (TInt | TFloat | TBool | TFixed _), (Lt | Le | Gt | Ge | Eq | Ne) ->
     let o = match op with Lt -> "<" | Le -> "<=" | Gt -> ">" | Ge -> ">=" | Eq -> "==" | _ -> "!=" in
     sprintf "(%s %s %s)" a o b
   | TStr, (Lt | Le | Gt | Ge) ->
@@ -378,24 +387,31 @@ let kept_sig c ps =
     c.kepts <- c.kepts @ [ ps ];
     List.length c.kepts - 1
 
-(* A Limen value [v] as the C value of boundary type [t]. [what] names it in
-   an Int32 range panic. In the variadic part of a call, Int32 and Bool go as
-   int and Int as int64_t, written out so C's promotions see the right type. *)
-let ffi_arg c ?(variadic = false) (t : Ffi.cty) v what wh =
-  let i32 v what = sprintf "w_ffi_i32(%s, %s, %s)" v (c_string what) wh in
+(* The C type a value of boundary type [t] goes as in the variadic part of
+   a call, after C's default promotions. *)
+let vararg_ctype c (t : Ffi.cty) =
+  match t with
+  | Ffi.Bool | Ffi.Fixed (_, (8 | 16)) | Ffi.Fixed (true, 32) -> "int"
+  | Ffi.Fixed (false, 32) -> "unsigned int"
+  | t -> ffi_ctype c t
+
+(* A Limen value [v] as the C value of boundary type [t]. In the variadic
+   part of a call, a narrower integer and Bool go as int (UInt32 as
+   unsigned int) and Int as int64_t, written out so C's promotions see the
+   right type. *)
+let ffi_arg c ?(variadic = false) (t : Ffi.cty) v wh =
   match t with
   | Ffi.Int -> if variadic then sprintf "(int64_t)%s" v else v
   | Ffi.Float -> if variadic then sprintf "(double)%s" v else v
-  | Ffi.Int32 -> if variadic then sprintf "(int)%s" (i32 v what) else i32 v what
+  | Ffi.Fixed _ -> if variadic then sprintf "(%s)%s" (vararg_ctype c t) v else v
   | Ffi.Bool -> sprintf "(%s(%s ? 1 : 0))" (if variadic then "(int)" else "") v
   | Ffi.Str -> sprintf "(const char *)(%s)->data" v
   | Ffi.Bytes -> sprintf "(const void *)(%s)->data" v
   | Ffi.Handle -> sprintf "(void *)(intptr_t)(%s).f0" v
-  | Ffi.Struct (n, fs) ->
-    let field i (f, ft) =
+  | Ffi.Struct (_, fs) ->
+    let field i (_, ft) =
       let x = sprintf "(%s).f%d" v i in
       match ft with
-      | Ffi.Int32 -> i32 x (sprintf "field `%s` of `%s`" f n)
       | Ffi.Bool -> sprintf "(%s ? 1 : 0)" x
       | Ffi.Handle -> sprintf "(void *)(intptr_t)(%s).f0" x
       | _ -> x
@@ -409,8 +425,7 @@ let ffi_result c (t : Ffi.cty) e =
   let hd = cname c Ffi.handle_ty in
   let one t e =
     match t with
-    | Ffi.Int | Ffi.Float -> e
-    | Ffi.Int32 -> sprintf "(int64_t)%s" e
+    | Ffi.Int | Ffi.Fixed _ | Ffi.Float -> e
     | Ffi.Bool -> sprintf "(%s != 0)" e
     | Ffi.Str -> sprintf "w_ffi_str(%s)" e
     | Ffi.Handle -> sprintf "(%s){ (int64_t)(intptr_t)%s }" hd e
@@ -454,7 +469,6 @@ let ffi_callback_def c ((fn, takes_foreign, ps, r), (w, vname, sp)) =
   let arg i t =
     let a = sprintf "a%d" i in
     match t with
-    | Ffi.Int32 -> sprintf "(int64_t)%s" a
     | Ffi.Bool -> sprintf "(%s != 0)" a
     | Ffi.Handle -> sprintf "(%s){ (int64_t)(intptr_t)%s }" hd a
     | Ffi.Str -> sprintf "w_ffi_str(%s)" a
@@ -465,7 +479,6 @@ let ffi_callback_def c ((fn, takes_foreign, ps, r), (w, vname, sp)) =
   let call = sprintf "%s(%s)" fn (String.concat ", " (fa @ List.mapi arg ps)) in
   (match r with
    | Ffi.Unit -> p (sprintf "    %s;" call)
-   | Ffi.Int32 -> p (sprintf "    r_ = w_ffi_i32(%s, %s, %s);" call (c_string (sprintf "the result of callback `%s`" vname)) wh)
    | Ffi.Bool -> p (sprintf "    r_ = %s ? 1 : 0;" call)
    | Ffi.Handle -> p (sprintf "    r_ = (void *)(intptr_t)(%s).f0;" call)
    | _ -> p (sprintf "    r_ = %s;" call));
@@ -491,7 +504,6 @@ let kept_def c i ps =
   let conv k t =
     let a = sprintf "a%d" k in
     match t with
-    | Ffi.Int32 -> sprintf "(int64_t)%s" a
     | Ffi.Bool -> sprintf "(%s != 0)" a
     | Ffi.Handle -> sprintf "(%s){ (int64_t)(intptr_t)%s }" hd a
     | Ffi.Str -> sprintf "w_ffi_str(%s)" a
@@ -610,6 +622,7 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
   | I.Atom x -> set (a x)
   | I.Bin (op, ty, x, y, sp) -> set (binop c op ty (a x) (a y) sp)
   | I.Neg (TInt, x) -> set (sprintf "(int64_t)(0 - (uint64_t)%s)" (a x))
+  | I.Neg (TFixed (_, n), x) -> set (sprintf "(int%d_t)(0 - (uint64_t)%s)" n (a x))
   | I.Neg (_, x) -> set (sprintf "(-%s)" (a x))
   | I.Not x -> set (sprintf "(!%s)" (a x))
   | I.Call (f, args) -> set (sprintf "%s(%s)" f (String.concat ", " (List.map a args)))
@@ -755,7 +768,7 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
             | t when p.inout ->
               let v, steps = match !rest with `Place (v, steps) :: r -> rest := r; (v, steps) | _ -> failwith "cgen: foreign mut argument" in
               let ptr, _ = place_ptr c line (sprintf "r%d_" i) v steps in
-              let x = ffi_arg c t (sprintf "(*%s)" ptr) (sprintf "argument `%s` of `%s`" p.name cs.sym) (where sp) in
+              let x = ffi_arg c t (sprintf "(*%s)" ptr) (where sp) in
               if cs.blocking then begin
                 fields := (sprintf "m%d" i, ffi_ctype c t, x) :: !fields;
                 backs := (ptr, t, sprintf "j_->m%d" i) :: !backs;
@@ -774,12 +787,12 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
                   match t with
                   | Ffi.Str -> sprintf "(const char *)w_block_keep(&j_->h, %s)" v
                   | Ffi.Bytes -> sprintf "w_block_keep(&j_->h, %s)" v
-                  | _ -> ffi_arg c ~variadic:(i >= fixed) t v (sprintf "argument `%s` of `%s`" p.name cs.sym) (where sp)
+                  | _ -> ffi_arg c ~variadic:(i >= fixed) t v (where sp)
                 in
-                fields := (sprintf "a%d" i, (if i >= fixed && (t = Ffi.Int32 || t = Ffi.Bool) then "int" else ffi_ctype c t), x) :: !fields;
+                fields := (sprintf "a%d" i, (if i >= fixed then vararg_ctype c t else ffi_ctype c t), x) :: !fields;
                 sprintf "j->a%d" i
               end
-              else ffi_arg c ~variadic:(i >= fixed) t v (sprintf "argument `%s` of `%s`" p.name cs.sym) (where sp))
+              else ffi_arg c ~variadic:(i >= fixed) t v (where sp))
         cs.params
     in
     let outs = List.rev !outs in
@@ -1143,18 +1156,25 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
     | "int_to_float", _ -> set (sprintf "(double)%s" (arg 0))
     | "int_abs", _ -> set (sprintf "w_abs(%s)" (arg 0))
     | "int_shift_right_unsigned", _ -> set (sprintf "w_ushr(%s, %s, %s)" (arg 0) (arg 1) (where sp))
-    | ("int_to_uint8" | "uint_to_uint8"), _ -> set (sprintf "(uint8_t)(%s)" (arg 0))
-    | ("int_to_uint16" | "uint_to_uint16"), _ -> set (sprintf "(uint16_t)(%s)" (arg 0))
-    | ("int_to_uint32" | "uint_to_uint32"), _ -> set (sprintf "(uint32_t)(%s)" (arg 0))
-    | ("int_to_uint64" | "uint_to_uint64"), _ -> set (sprintf "(uint64_t)(%s)" (arg 0))
-    | "uint_to_int", _ -> set (sprintf "(int64_t)(%s)" (arg 0))
-    | "uint_to_str", _ -> show_into [ `Val (arg 0, rt) ]
-    | "uint_to_float", _ -> set (sprintf "w_u2f(%s)" (arg 0))
-    | "uint_min", _ -> set (sprintf "(%s < %s ? %s : %s)" (arg 0) (arg 1) (arg 0) (arg 1))
-    | "uint_max", _ -> set (sprintf "(%s > %s ? %s : %s)" (arg 0) (arg 1) (arg 0) (arg 1))
-    | ("uint_rotate_left" | "uint_rotate_right"), _ ->
-      let bits = match rt with TUInt n -> n | _ -> 64 in
-      set (sprintf "(uint%d_t)w_urot(%s, %s, %d, %d)" bits (arg 0) (arg 1) bits (if name = "uint_rotate_left" then 1 else 0))
+    | ("int_to_int8" | "fixed_to_int8"), _ -> set (sprintf "(int8_t)(%s)" (arg 0))
+    | ("int_to_int16" | "fixed_to_int16"), _ -> set (sprintf "(int16_t)(%s)" (arg 0))
+    | ("int_to_int32" | "fixed_to_int32"), _ -> set (sprintf "(int32_t)(%s)" (arg 0))
+    | ("int_to_uint8" | "fixed_to_uint8"), _ -> set (sprintf "(uint8_t)(%s)" (arg 0))
+    | ("int_to_uint16" | "fixed_to_uint16"), _ -> set (sprintf "(uint16_t)(%s)" (arg 0))
+    | ("int_to_uint32" | "fixed_to_uint32"), _ -> set (sprintf "(uint32_t)(%s)" (arg 0))
+    | ("int_to_uint64" | "fixed_to_uint64"), _ -> set (sprintf "(uint64_t)(%s)" (arg 0))
+    | "fixed_to_int", _ -> set (sprintf "(int64_t)(%s)" (arg 0))
+    | "fixed_to_str", _ -> show_into [ `Val (arg 0, rt) ]
+    | "fixed_to_float", TFixed (true, _) -> set (sprintf "(double)%s" (arg 0))
+    | "fixed_to_float", _ -> set (sprintf "w_u2f(%s)" (arg 0))
+    | "fixed_min", _ -> set (sprintf "(%s < %s ? %s : %s)" (arg 0) (arg 1) (arg 0) (arg 1))
+    | "fixed_max", _ -> set (sprintf "(%s > %s ? %s : %s)" (arg 0) (arg 1) (arg 0) (arg 1))
+    | "fixed_abs", TFixed (_, n) -> set (sprintf "(int%d_t)w_abs(%s)" n (arg 0))
+    | ("fixed_rotate_left" | "fixed_rotate_right"), TFixed (true, n) ->
+      set (sprintf "(int%d_t)w_urot((uint%d_t)%s, %s, %d, %d)" n n (arg 0) (arg 1) n (if name = "fixed_rotate_left" then 1 else 0))
+    | ("fixed_rotate_left" | "fixed_rotate_right"), _ ->
+      let bits = match rt with TFixed (_, n) -> n | _ -> 64 in
+      set (sprintf "(uint%d_t)w_urot(%s, %s, %d, %d)" bits (arg 0) (arg 1) bits (if name = "fixed_rotate_left" then 1 else 0))
     | "float_to_int", _ -> set (sprintf "w_f2i(%s)" (arg 0))
     | "float_abs", _ -> set (sprintf "fabs(%s)" (arg 0))
     | "float_sqrt", _ -> set (sprintf "sqrt(%s)" (arg 0))
@@ -1377,13 +1397,13 @@ let rec has_break (ss : I.stmt list) =
     ss
 
 let int_test = function
-  | I.Let (t, I.PatTest (I.V x, (TInt | TUInt _), { Ast.pdesc = Ast.PInt k; _ })) -> Some (t, x, k)
+  | I.Let (t, I.PatTest (I.V x, (TInt | TFixed _), { Ast.pdesc = Ast.PInt k; _ })) -> Some (t, x, k)
   | _ -> None
 
 let int_chain (ss : I.stmt list) =
   (* what comes around the next test writes no C: a development build's
      line mark, or the end of a scalar such as the last test's flag *)
-  let quiet = function I.Line _ | I.Drop { ty = TInt | TFloat | TBool | TUnit | TUInt _; _ } -> true | _ -> false in
+  let quiet = function I.Line _ | I.Drop { ty = TInt | TFloat | TBool | TUnit | TFixed _; _ } -> true | _ -> false in
   let rec go (x : I.var) acc ss =
     match List.filter (fun s -> not (quiet s)) ss with
     | [ l; I.If (I.V t', a, b) ] -> (
@@ -2136,7 +2156,7 @@ let rec type_defs c (out : Buffer.t) =
 and flat c t =
   let rec go seen t =
     match t with
-    | TInt | TFloat | TStr | TBytes | TBool | TUnit | TUInt _ -> true
+    | TInt | TFloat | TStr | TBytes | TBool | TUnit | TFixed _ -> true
     | TList e | TArray (e, _) -> go seen e
     | TNamed _ -> (
       let n = cname c t in

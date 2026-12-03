@@ -226,8 +226,7 @@ type struct_decl = {
   st_pub : bool;
   st_foreign : (string * ty_expr list) option;
       (* declared in a `foreign "lib" { struct ... }` block: a C struct passed
-         by value. The library, and the field types as written (Int32 among
-         them); the loader turns Int32 fields into Int for the rest of Limen. *)
+         by value. The library, and the field types as written. *)
 }
 
 type enum_decl = {

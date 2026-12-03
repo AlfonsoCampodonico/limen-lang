@@ -128,6 +128,12 @@ pub fn wrap(n: Int, bits: Int) -> Int {
     if bits >= 64 { n } else { n & ((1 << bits) - 1) }
 }
 
+// The low `bits` bits of n as a signed value of that many bits: an Int8 to
+// Int32 is a VInt, sign-extended.
+pub fn sext(n: Int, bits: Int) -> Int {
+    if bits >= 64 { n } else { (n << (64 - bits)) >> (64 - bits) }
+}
+
 pub fn u64(n: Int) -> UInt64 {
     n.to_uint64()
 }

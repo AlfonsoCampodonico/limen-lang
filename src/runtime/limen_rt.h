@@ -373,6 +373,26 @@ static inline uint64_t w_hash(WHashFn f, void *o) {
 #define UInt16_show(b, x, t) UInt_show(b, (uint64_t)(x), t)
 #define UInt32_show(b, x, t) UInt_show(b, (uint64_t)(x), t)
 #define UInt64_show(b, x, t) UInt_show(b, (uint64_t)(x), t)
+/* Int8 to Int32: C's int8_t to int32_t, shown and hashed as the Int of
+   the same value */
+#define Int8_dup(x) (x)
+#define Int16_dup(x) (x)
+#define Int32_dup(x) (x)
+#define Int8_drop(x) ((void)0)
+#define Int16_drop(x) ((void)0)
+#define Int32_drop(x) ((void)0)
+#define Int8_share(x) ((void)0)
+#define Int16_share(x) ((void)0)
+#define Int32_share(x) ((void)0)
+#define Int8_eq(a, b) ((a) == (b))
+#define Int16_eq(a, b) ((a) == (b))
+#define Int32_eq(a, b) ((a) == (b))
+#define Int8_cmp(a, b) ((a) < (b) ? -1 : ((a) > (b) ? 1 : 0))
+#define Int16_cmp(a, b) ((a) < (b) ? -1 : ((a) > (b) ? 1 : 0))
+#define Int32_cmp(a, b) ((a) < (b) ? -1 : ((a) > (b) ? 1 : 0))
+#define Int8_show(b, x, t) Int_show(b, (int64_t)(x), t)
+#define Int16_show(b, x, t) Int_show(b, (int64_t)(x), t)
+#define Int32_show(b, x, t) Int_show(b, (int64_t)(x), t)
 #define Float_share(x) ((void)0)
 #define Bool_share(x) ((void)0)
 #define Unit_share(x) ((void)0)
@@ -411,7 +431,8 @@ static inline int64_t w_ushr(int64_t a, int64_t n, const char *where) {
   if (n < 0) w_panic_c("negative shift count", where);
   return n >= 64 ? 0 : (int64_t)((uint64_t)a >> n);
 }
-/* UInt8 to UInt64: C's unsigned types, which wrap; the operators cast
+/* Int8 to Int32 are worked out with the Int helpers, then cast to the
+   width (cgen.ml). UInt8 to UInt64: C's unsigned types, which wrap; the operators cast
    back to the type, since C promotes the narrow ones to int. Division by
    zero panics, and a shift of the type's width or more shifts every bit
    out. */
@@ -599,6 +620,9 @@ static inline uint64_t UInt_hash_(uint64_t x) { return w_siphash13((const unsign
 #define UInt16_hash(x) UInt_hash_((uint64_t)(x))
 #define UInt32_hash(x) UInt_hash_((uint64_t)(x))
 #define UInt64_hash(x) UInt_hash_((uint64_t)(x))
+#define Int8_hash(x) UInt_hash_((uint64_t)(int64_t)(x))
+#define Int16_hash(x) UInt_hash_((uint64_t)(int64_t)(x))
+#define Int32_hash(x) UInt_hash_((uint64_t)(int64_t)(x))
 static inline uint64_t Unit_hash(W_Unit u) { (void)u; return 0; }
 static inline uint64_t Bool_hash(bool b) { return b ? 0x51ED27F1ULL : 0x2545F491ULL; }
 /* Combine the hashes of a struct's fields (boost's hash_combine). */
@@ -1523,7 +1547,6 @@ W_RT WStr *Cap_stdin_all(void);
 W_RT bool Cap_foreign_allows(WCap *x, WStr *lib_s);
 W_RT WCap *Cap_foreign_only(WCap *x, WStr *lib_s);
 W_RT void w_foreign_check(WCap *x, const char *lib, const char *where);
-W_RT int32_t w_ffi_i32(int64_t v, const char *arg, const char *where);
 W_RT WStr *w_ffi_str(const char *p);
 #define W_KEPT 32
 W_RT int64_t w_kept_slot(WChan *c, const char *where);

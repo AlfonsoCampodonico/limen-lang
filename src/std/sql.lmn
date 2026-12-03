@@ -124,7 +124,7 @@ fn fail(db: Handle, what: Str) -> IoError {
 // names the database in an error.
 fn ready(rc: Int, h: Handle, shown: Str) -> Result[Db, IoError] {
     if rc != ok_code() {
-        let msg = if h.addr == 0 { sqlite3_errstr(rc) } else { sqlite3_errmsg(h) }
+        let msg = if h.addr == 0 { sqlite3_errstr(rc.to_int32()) } else { sqlite3_errmsg(h) }
         sqlite3_close_v2(h)
         return Err(Failed("sql: cannot open `{shown}`: {msg}"))
     }
@@ -160,8 +160,8 @@ pub fn open(fs: Fs, name: Str) -> Result[Db, IoError] {
 
 // A fresh database in memory, gone when closed. Needs no Fs.
 pub fn memory() -> Result[Db, IoError] {
-    let (rc, h) = sqlite3_open_v2(":memory:", open_flags(false), 0)
-    ready(rc, h, ":memory:")
+    let (rc, h) = sqlite3_open_v2(":memory:", open_flags(false).to_int32(), 0)
+    ready(rc.to_int(), h, ":memory:")
 }
 
 fn closed() -> IoError {
@@ -202,7 +202,7 @@ pub fn close(self: Db) -> Result[(), IoError] {
         return Ok(())
     }
     let rc = sqlite3_close_v2(last)
-    if rc == ok_code() { Ok(()) } else { Err(Failed("sql: close: {sqlite3_errstr(rc)}")) }
+    if rc.to_int() == ok_code() { Ok(()) } else { Err(Failed("sql: close: {sqlite3_errstr(rc)}")) }
 }
 
 // ---------- statements ----------

@@ -45,6 +45,7 @@ and sock = { fd : Unix.file_descr; mutable shut : bool; mutable reading : bool; 
 type mkey =
   | KInt of int64
   | KUInt of int * int64
+  | KSInt of int * int64
   | KStr of string
   | KBytes of string
   | KBool of bool
@@ -53,12 +54,13 @@ type mkey =
 
 (* Any total order will do (maps iterate in insertion order, kept apart),
    so keys are compared directly instead of through the generic compare. *)
-let key_tag = function KInt _ -> 0 | KStr _ -> 1 | KBytes _ -> 2 | KBool _ -> 3 | KStruct _ -> 4 | KEnum _ -> 5 | KUInt _ -> 6
+let key_tag = function KInt _ -> 0 | KStr _ -> 1 | KBytes _ -> 2 | KBool _ -> 3 | KStruct _ -> 4 | KEnum _ -> 5 | KUInt _ -> 6 | KSInt _ -> 7
 
 let rec compare_key a b =
   match (a, b) with
   | KInt x, KInt y -> Int64.compare x y
   | KUInt (_, x), KUInt (_, y) -> Int64.unsigned_compare x y
+  | KSInt (_, x), KSInt (_, y) -> Int64.compare x y
   | KStr x, KStr y | KBytes x, KBytes y -> String.compare x y
   | KBool x, KBool y -> Bool.compare x y
   | KStruct (n, fs), KStruct (m, gs) ->
@@ -86,6 +88,7 @@ end)
 type value =
   | VInt of int64 (* 64-bit and wrapping, as in native code *)
   | VUInt of int * int64 (* a UInt8 to UInt64: its bits, and its value, below 2^bits (all 64 bits used for UInt64) *)
+  | VSInt of int * int64 (* an Int8, Int16 or Int32: its bits, and its value, sign-extended to 64 bits *)
   | VMap of vmap
   | VFloat of float
   | VBool of bool
@@ -303,6 +306,7 @@ let revocable_socks : (revoke * sock) list ref = ref []
 let rec key_of = function
   | VInt n -> KInt n
   | VUInt (b, n) -> KUInt (b, n)
+  | VSInt (b, n) -> KSInt (b, n)
   | VStr s -> KStr s
   | VBytes s -> KBytes s
   | VBool b -> KBool b
@@ -313,6 +317,7 @@ let rec key_of = function
 let rec val_of_key = function
   | KInt n -> VInt n
   | KUInt (b, n) -> VUInt (b, n)
+  | KSInt (b, n) -> VSInt (b, n)
   | KStr s -> VStr s
   | KBytes s -> VBytes s
   | KBool b -> VBool b
@@ -341,6 +346,7 @@ let show ?(top = true) v =
     match v with
     | VInt n -> s (Int64.to_string n)
     | VUInt (_, n) -> s (Printf.sprintf "%Lu" n)
+    | VSInt (_, n) -> s (Int64.to_string n)
     | VFloat x -> s (fmt_float x)
     | VBool x -> s (string_of_bool x)
     | VStr x -> s (if top then x else Core.escaped x)
@@ -369,7 +375,7 @@ let show ?(top = true) v =
 let rec equal a b =
   match (a, b) with
   | VInt x, VInt y -> x = y
-  | VUInt (_, x), VUInt (_, y) -> x = y
+  | VUInt (_, x), VUInt (_, y) | VSInt (_, x), VSInt (_, y) -> x = y
   | VFloat x, VFloat y -> x = y
   | VBool x, VBool y -> x = y
   | VStr x, VStr y -> x = y
@@ -403,6 +409,7 @@ let rec compare_v a b =
   match (a, b) with
   | VInt x, VInt y -> compare x y
   | VUInt (_, x), VUInt (_, y) -> Int64.unsigned_compare x y
+  | VSInt (_, x), VSInt (_, y) -> compare x y
   | VFloat x, VFloat y -> Core.float_cmp x y
   | VStr x, VStr y | VBytes x, VBytes y -> Core.str_cmp x y
   | VBool x, VBool y -> compare x y
@@ -577,7 +584,7 @@ let in_loop f =
    channel or group in it, and fully known (not a type parameter). *)
 let rec plain_type t =
   match Types.repr t with
-  | Types.TInt | TFloat | TBool | TUnit | TStr | TBytes | TUInt _ | TDyn _ -> true
+  | Types.TInt | TFloat | TBool | TUnit | TStr | TBytes | TFixed _ | TDyn _ -> true
   | TList a | TArray (a, _) -> plain_type a
   | TMap (k, v) -> plain_type k && plain_type v
   | TNamed (n, args) -> List.for_all plain_type args && not (Hashtbl.mem Types.authority n) && not (Hashtbl.mem Types.fn_holders n)
@@ -648,6 +655,10 @@ let snapshot env =
 (* The low [bits] bits of [n]: an unsigned value wraps modulo 2^bits. *)
 let wrap bits n = if bits = 64 then n else Int64.logand n (Int64.sub (Int64.shift_left 1L bits) 1L)
 
+(* The low [bits] bits of [n] as a signed value of that many bits,
+   sign-extended: a signed value wraps in two's complement. *)
+let sext bits n = if bits = 64 then n else Int64.shift_right (Int64.shift_left n (64 - bits)) (64 - bits)
+
 let ubinop bits op x y sp =
   let u v = VUInt (bits, wrap bits v) in
   match op with
@@ -671,9 +682,12 @@ let ubinop bits op x y sp =
   | Ge -> VBool (Int64.unsigned_compare x y >= 0)
   | _ -> failwith "internal: bad unsigned operands"
 
-let binop op a b sp =
+let rec binop op a b sp =
   match (op, a, b) with
   | _, VUInt (bits, x), VUInt (_, y) -> ubinop bits op x y sp
+  (* a signed value works as an Int (division by zero, a negative shift
+     count), then wraps to its width *)
+  | _, VSInt (bits, x), VSInt (_, y) -> ( match binop op (VInt x) (VInt y) sp with VInt r -> VSInt (bits, sext bits r) | v -> v)
   (* integers first, compared directly rather than through compare_v *)
   | Lt, VInt x, VInt y -> VBool (Int64.compare x y < 0)
   | Le, VInt x, VInt y -> VBool (Int64.compare x y <= 0)
@@ -1647,6 +1661,10 @@ module Foreign = struct
 
   let int32 n = Int64.of_int32 (Int64.to_int32 n)
 
+  (* A fixed-size integer from the 64 bits C left: the low ones, as the type
+     reads them. *)
+  let fixed s bits n = if s then VSInt (bits, sext bits n) else VUInt (bits, wrap bits n)
+
   (* Kept callbacks: a slot per channel and C signature, for the rest of
      the program (C may still hold the pointer), 32 at most as natively. *)
   let kept_slots : (chan * Ffi.cty list) option array = Array.make 32 None
@@ -1667,7 +1685,7 @@ module Foreign = struct
                   let n = a.(!i) and str = strs.(!i) in
                   incr i;
                   match t with
-                  | Ffi.Int32 -> VInt (int32 n)
+                  | Ffi.Fixed (s, b) -> fixed s b n
                   | Ffi.Bool -> VBool (int32 n <> 0L)
                   | Ffi.Handle -> handle n
                   | Ffi.Str -> VStr str
@@ -1712,12 +1730,8 @@ module Foreign = struct
     kept_drain := kept_take_all;
     p
 
-  let int32_arg n what sp =
-    if n < -2147483648L || n > 2147483647L then raise (Panic (sprintf "foreign: %Ld does not fit in Int32 (%s)" n what, sp));
-    n
-
   (* A struct's bytes, at C's layout. *)
-  let struct_bytes name (fs : (string * Ffi.cty) list) v sp =
+  let struct_bytes (fs : (string * Ffi.cty) list) v =
     let offs, size = Ffi.layout fs in
     let b = Bytes.make size '\000' in
     let vals = match v with VStruct (_, vs) -> vs | _ -> failwith "internal: foreign struct" in
@@ -1725,7 +1739,10 @@ module Foreign = struct
       (fun (f, t) o ->
         match (t, List.assoc f vals) with
         | Ffi.Int, VInt n -> Bytes.set_int64_le b o n
-        | Ffi.Int32, VInt n -> Bytes.set_int32_le b o (Int64.to_int32 (int32_arg n (sprintf "field `%s` of `%s`" f name) sp))
+        | Ffi.Fixed (_, 8), (VSInt (_, n) | VUInt (_, n)) -> Bytes.set_int8 b o (Int64.to_int n)
+        | Ffi.Fixed (_, 16), (VSInt (_, n) | VUInt (_, n)) -> Bytes.set_int16_le b o (Int64.to_int n)
+        | Ffi.Fixed (_, 32), (VSInt (_, n) | VUInt (_, n)) -> Bytes.set_int32_le b o (Int64.to_int32 n)
+        | Ffi.Fixed (_, _), (VSInt (_, n) | VUInt (_, n)) -> Bytes.set_int64_le b o n
         | Ffi.Bool, VBool x -> Bytes.set_int32_le b o (if x then 1l else 0l)
         | Ffi.Float, VFloat x -> Bytes.set_int64_le b o (Int64.bits_of_float x)
         | Ffi.Handle, VStruct (_, [ (_, VInt n) ]) -> Bytes.set_int64_le b o n
@@ -1742,7 +1759,10 @@ module Foreign = struct
           (fun (f, t) o ->
             ( f,
               match t with
-              | Ffi.Int32 -> VInt (Int64.of_int32 (Bytes.get_int32_le b o))
+              | Ffi.Fixed (s, 8) -> fixed s 8 (Int64.of_int (Bytes.get_uint8 b o))
+              | Ffi.Fixed (s, 16) -> fixed s 16 (Int64.of_int (Bytes.get_uint16_le b o))
+              | Ffi.Fixed (s, 32) -> fixed s 32 (Int64.of_int32 (Bytes.get_int32_le b o))
+              | Ffi.Fixed (s, n) -> fixed s n (Bytes.get_int64_le b o)
               | Ffi.Bool -> VBool (Bytes.get_int32_le b o <> 0l)
               | Ffi.Float -> VFloat (Int64.float_of_bits (Bytes.get_int64_le b o))
               | Ffi.Handle -> handle (Bytes.get_int64_le b o)
@@ -1773,7 +1793,11 @@ module Foreign = struct
       else Indirect
 
   (* An argument as the call stub sees it. *)
-  type arg = Word of carg (* integer-like, 8 bytes *) | Small of int64 (* Int32 or Bool: a C int *) | Dbl of float | Agg of (string * Ffi.cty) list * Bytes.t
+  type arg =
+    | Word of carg (* integer-like, 8 bytes *)
+    | Small of int * int64 (* a narrower integer or a Bool (a C int): its size in bytes, and its value *)
+    | Dbl of float
+    | Agg of (string * Ffi.cty) list * Bytes.t
 
   (* Lay out a plain call's arguments: the stub's integer words (registers,
      then the stack image) and its 8 doubles. [sret]: the result comes back
@@ -1796,13 +1820,17 @@ module Foreign = struct
     List.iter
       (function
         | Word c -> gp_word c
-        | Small n ->
+        | Small (size, n) ->
           if !ng < gcap then (gp.(!ng) <- AInt n; incr ng)
           else if abi = Apple then begin
-            (* Apple packs a 4-byte argument on the stack at 4-byte alignment *)
-            align 4;
-            Bytes.set_int32_le sbytes !soff (Int64.to_int32 n);
-            soff := !soff + 4
+            (* Apple packs a narrower argument on the stack at its own
+               alignment *)
+            align size;
+            (match size with
+             | 1 -> Bytes.set_int8 sbytes !soff (Int64.to_int n)
+             | 2 -> Bytes.set_int16_le sbytes !soff (Int64.to_int n)
+             | _ -> Bytes.set_int32_le sbytes !soff (Int64.to_int32 n));
+            soff := !soff + size
           end
           else st_word (AInt n)
         | Dbl x -> dbl x
@@ -1876,7 +1904,7 @@ module Foreign = struct
                 let n = ints.(!ii) in
                 incr ii;
                 match t with
-                | Ffi.Int32 -> VInt (int32 n)
+                | Ffi.Fixed (s, b) -> fixed s b n
                 | Ffi.Bool -> VBool (int32 n <> 0L)
                 | Ffi.Handle -> handle n
                 | Ffi.Str -> VStr (cstr n)
@@ -1889,7 +1917,7 @@ module Foreign = struct
           Fun.protect ~finally:(fun () -> decr cb_depth) (fun () -> call name args)
         in
         match (r, res) with
-        | Ffi.Int32, VInt n -> int32_arg n (sprintf "the result of callback `%s`" name) cd.fn_span
+        | Ffi.Fixed _, (VSInt (_, n) | VUInt (_, n)) -> n
         | Ffi.Int, VInt n -> n
         | Ffi.Float, VFloat x -> Int64.bits_of_float x
         | Ffi.Bool, VBool b -> if b then 1L else 0L
@@ -1947,11 +1975,11 @@ module Foreign = struct
         let w =
           match (p.cty, a) with
           | Ffi.Int, VInt n -> [| n |]
-          | Ffi.Int32, VInt n -> [| int32_arg n (sprintf "argument `%s` of `%s`" p.name cs.sym) sp |]
+          | Ffi.Fixed _, (VSInt (_, n) | VUInt (_, n)) -> [| n |]
           | Ffi.Float, VFloat x -> [| Int64.bits_of_float x |]
           | Ffi.Bool, VBool b -> [| (if b then 1L else 0L) |]
           | Ffi.Handle, VStruct (_, [ (_, VInt n) ]) -> [| n |]
-          | Ffi.Struct (n, fs), v -> let b = struct_bytes n fs v sp in Array.init ((Bytes.length b + 7) / 8) (word b)
+          | Ffi.Struct (_, fs), v -> let b = struct_bytes fs v in Array.init ((Bytes.length b + 7) / 8) (word b)
           | _ -> failwith "internal: a foreign `mut` argument"
         in
         Word (AInOut w) :: conv ps args
@@ -1959,12 +1987,13 @@ module Foreign = struct
         let c =
           match (p.cty, a) with
           | Ffi.Int, VInt n -> Word (AInt n)
-          | Ffi.Int32, VInt n -> Small (int32_arg n (sprintf "argument `%s` of `%s`" p.name cs.sym) sp)
+          | Ffi.Fixed (_, 64), (VSInt (_, n) | VUInt (_, n)) -> Word (AInt n)
+          | Ffi.Fixed (_, b), (VSInt (_, n) | VUInt (_, n)) -> Small (b / 8, n)
           | Ffi.Float, VFloat x -> Dbl x
-          | Ffi.Bool, VBool b -> Small (if b then 1L else 0L)
+          | Ffi.Bool, VBool b -> Small (4, if b then 1L else 0L)
           | (Ffi.Str | Ffi.Bytes), (VStr s | VBytes s) -> Word (APtr s)
           | Ffi.Handle, VStruct (_, [ (_, VInt n) ]) -> Word (AInt n)
-          | Ffi.Struct (n, fs), v -> Agg (fs, struct_bytes n fs v sp)
+          | Ffi.Struct (_, fs), v -> Agg (fs, struct_bytes fs v)
           | Ffi.Fn (cps, r), VFn m ->
             let pool = r = Ffi.Float in
             let k = cb_take pool in
@@ -1998,7 +2027,7 @@ module Foreign = struct
           match cs.fixed with
           | None -> let ints, floats = place ~sret cargs in (ints, floats, 0)
           | Some k ->
-            let word_of = function Word c -> c | Small n -> AInt n | Dbl x -> AInt (Int64.bits_of_float x) | Agg _ -> AInt 0L in
+            let word_of = function Word c -> c | Small (_, n) -> AInt n | Dbl x -> AInt (Int64.bits_of_float x) | Agg _ -> AInt 0L in
             let ints, floats =
               if Lazy.force abi = Apple then (List.map word_of cargs, [])
               else
@@ -2017,7 +2046,7 @@ module Foreign = struct
         let ints, floats = place ~sret cargs in
         call_c fp ints floats kind copy
       | Some k ->
-        let word_of = function Word c -> c | Small n -> AInt n | Dbl x -> AInt (Int64.bits_of_float x) | Agg _ -> AInt 0L in
+        let word_of = function Word c -> c | Small (_, n) -> AInt n | Dbl x -> AInt (Int64.bits_of_float x) | Agg _ -> AInt 0L in
         let ints, floats =
           if Lazy.force abi = Apple then (List.map word_of cargs, [])
           else
@@ -2034,7 +2063,7 @@ module Foreign = struct
     let of_raw (t : Ffi.cty) n =
       match t with
       | Ffi.Int -> VInt n
-      | Ffi.Int32 -> VInt (int32 n)
+      | Ffi.Fixed (s, b) -> fixed s b n
       | Ffi.Float -> VFloat (Int64.float_of_bits n)
       | Ffi.Bool -> VBool (int32 n <> 0L)
       | Ffi.Handle -> handle n
@@ -2251,7 +2280,7 @@ let rec pmatch p v binds =
   | PWild, _ -> true
   | PBind n, _ -> bind binds n v; true
   | PInt n, VInt m -> Int64.equal n m
-  | PInt n, VUInt (_, m) -> Int64.equal n m
+  | PInt n, (VUInt (_, m) | VSInt (_, m)) -> Int64.equal n m
   | PStr s, VStr t -> s = t
   | PBool b, VBool c -> b = c
   | PVariant (_, vn, args), VEnum (_, vn', vals) ->
@@ -2290,7 +2319,7 @@ let covered (sp : Span.t) = match !coverage with Some t -> Hashtbl.replace t (sp
 
 let rec eval rt env e : value =
   match e.edesc with
-  | EInt n -> (match Types.repr e.ety with Types.TUInt b -> VUInt (b, n) | _ -> VInt n)
+  | EInt n -> (match Types.repr e.ety with Types.TFixed (false, b) -> VUInt (b, n) | Types.TFixed (true, b) -> VSInt (b, sext b n) | _ -> VInt n)
   | EFloat x -> VFloat x
   | EBool b -> VBool b
   | EUnit -> VUnit
@@ -2316,12 +2345,17 @@ let rec eval rt env e : value =
     let y = eval rt env b in
     binop op x y e.espan
   | EUn (Neg, a) -> (
-    match eval rt env a with VInt n -> VInt (Int64.neg n) | VFloat x -> VFloat (-.x) | _ -> failwith "internal: neg")
+    match eval rt env a with
+    | VInt n -> VInt (Int64.neg n)
+    | VSInt (b, n) -> VSInt (b, sext b (Int64.neg n))
+    | VFloat x -> VFloat (-.x)
+    | _ -> failwith "internal: neg")
   | EUn (Not, a) -> VBool (not (as_bool (eval rt env a)))
   | EUn (BitNot, a) -> (
     match eval rt env a with
     | VInt n -> VInt (Int64.lognot n)
     | VUInt (b, n) -> VUInt (b, wrap b (Int64.lognot n))
+    | VSInt (b, n) -> VSInt (b, Int64.lognot n)
     | _ -> failwith "internal: bitwise not")
   | ENamed _ -> failwith "internal: the checker puts named arguments in order"
   | EMut _ -> failwith "internal: a mut argument outside a call"
@@ -3179,20 +3213,29 @@ and call_method rt v name args sp =
   | VInt a, "max", [ VInt b ] -> VInt (max a b)
   | VInt n, "to_str", [] -> VStr (Int64.to_string n)
   | VInt n, "to_float", [] -> VFloat (Int64.to_float n)
-  | (VInt n | VUInt (_, n)), ("to_uint8" | "to_uint16" | "to_uint32" | "to_uint64"), [] ->
+  | (VInt n | VUInt (_, n) | VSInt (_, n)), ("to_uint8" | "to_uint16" | "to_uint32" | "to_uint64"), [] ->
     let b = match name with "to_uint8" -> 8 | "to_uint16" -> 16 | "to_uint32" -> 32 | _ -> 64 in
     VUInt (b, wrap b n)
-  | VUInt (_, n), "to_int", [] -> VInt n
+  | (VInt n | VUInt (_, n) | VSInt (_, n)), ("to_int8" | "to_int16" | "to_int32"), [] ->
+    let b = match name with "to_int8" -> 8 | "to_int16" -> 16 | _ -> 32 in
+    VSInt (b, sext b n)
+  | (VUInt (_, n) | VSInt (_, n)), "to_int", [] -> VInt n
   | VUInt (_, n), "to_str", [] -> VStr (Printf.sprintf "%Lu" n)
+  | VSInt (_, n), "to_str", [] -> VStr (Int64.to_string n)
   | VUInt (_, n), "to_float", [] -> VFloat (Core.u2f n)
+  | VSInt (_, n), "to_float", [] -> VFloat (Int64.to_float n)
   | VUInt (b, x), "min", [ VUInt (_, y) ] -> VUInt (b, if Int64.unsigned_compare x y <= 0 then x else y)
   | VUInt (b, x), "max", [ VUInt (_, y) ] -> VUInt (b, if Int64.unsigned_compare x y >= 0 then x else y)
-  | VUInt (b, x), ("rotate_left" | "rotate_right"), [ VInt k ] ->
+  | VSInt (b, x), "min", [ VSInt (_, y) ] -> VSInt (b, min x y)
+  | VSInt (b, x), "max", [ VSInt (_, y) ] -> VSInt (b, max x y)
+  | VSInt (b, n), "abs", [] -> VSInt (b, sext b (if n < 0L then Int64.neg n else n))
+  | (VUInt (b, x) | VSInt (b, x)), ("rotate_left" | "rotate_right"), [ VInt k ] ->
     let k = Int64.to_int (Int64.rem k (Int64.of_int b)) in
     let k = if k < 0 then k + b else k in
     let k = if name = "rotate_right" then (b - k) mod b else k in
-    if k = 0 then VUInt (b, x)
-    else VUInt (b, wrap b (Int64.logor (Int64.shift_left x k) (Int64.shift_right_logical x (b - k))))
+    let x = wrap b x in
+    let r = if k = 0 then x else wrap b (Int64.logor (Int64.shift_left x k) (Int64.shift_right_logical x (b - k))) in
+    (match v with VSInt _ -> VSInt (b, sext b r) | _ -> VUInt (b, r))
   | VInt n, "abs", [] -> VInt (if n < 0L then Int64.neg n else n)
   | VInt _, "shift_right_unsigned", [ VInt k ] when k < 0L -> raise (Panic ("negative shift count", sp))
   | VInt n, "shift_right_unsigned", [ VInt k ] -> VInt (if k >= 64L then 0L else Int64.shift_right_logical n (Int64.to_int k))

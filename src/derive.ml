@@ -98,7 +98,7 @@ let rec written st t =
   | TBool -> te st (TyName ("Bool", []))
   | TStr -> te st (TyName ("Str", []))
   | TBytes -> te st (TyName ("Bytes", []))
-  | TUInt n -> te st (TyName ("UInt" ^ string_of_int n, []))
+  | TFixed _ as t -> te st (TyName (show t, []))
   | TUnit -> te st TyUnit
   | TList a -> te st (TyName ("List", [ written st a ]))
   | TMap (k, v) -> te st (TyName ("Map", [ written st k; written st v ]))
@@ -610,8 +610,8 @@ exception Proto_no of string
 let proto_scalar t =
   match repr t with
   | TInt -> Some ("int", 0)
-  | TUInt 32 | TNamed ("UInt32", []) -> Some ("uint32", 0)
-  | TUInt 64 | TNamed ("UInt64", []) -> Some ("uint64", 0)
+  | TFixed (false, 32) | TNamed ("UInt32", []) -> Some ("uint32", 0)
+  | TFixed (false, 64) | TNamed ("UInt64", []) -> Some ("uint64", 0)
   | TBool -> Some ("bool", 0)
   | TFloat -> Some ("double", 1)
   | TStr -> Some ("str", 2)

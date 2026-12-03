@@ -1080,15 +1080,9 @@ pub fn item(mut st: State, cx: Context, i: ast.Item) -> ast.Item {
                 None => None,
             }
             let bs = bounds(mut st, cx, s.bounds)
-            // a C struct's Int32 fields are Ints to the rest of Limen, as
-            // Int32 parameters are; the types as written stay in `foreign`
-            let int32_as_int = |t: ast.TyExpr| match t.desc {
-                TyName("Int32", []) if s.foreign.is_some() => { t with desc: TyName("Int", []) },
-                _ => t,
-            }
             let mut fields: List[ast.Field] = []
             for f in s.fields {
-                let t = ty(mut st, cx, [], int32_as_int(f.ty))
+                let t = ty(mut st, cx, [], f.ty)
                 fields.push({ f with ty: t })
             }
             IStruct({ s with name: qual(cx.module, s.name), fields, foreign, bounds: bs })

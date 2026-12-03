@@ -155,7 +155,7 @@ fn written(g: Gen, t: types.Ty) -> Result[ast.TyExpr, Str] {
         TBool => Ok(te(g, TyName("Bool", []))),
         TStr => Ok(te(g, TyName("Str", []))),
         TBytes => Ok(te(g, TyName("Bytes", []))),
-        TUInt(n) => Ok(te(g, TyName("UInt{n}", []))),
+        TFixed(sg, n) => Ok(te(g, TyName(types.fixed_name(sg, n), []))),
         TUnit => Ok(te(g, TyUnit)),
         TList(a) => Ok(te(g, TyName("List", [written(g, a)?]))),
         TMap(k, v) => Ok(te(g, TyName("Map", [written(g, k)?, written(g, v)?]))),
@@ -983,9 +983,9 @@ fn conv_column(g: Gen, f: Str, ft: types.Ty, a: types.Ty) -> Result[Option[(Conv
 fn proto_scalar(t: types.Ty) -> Option[(Str, Int)] {
     match t {
         TInt => Some(("int", 0)),
-        TUInt(32) => Some(("uint32", 0)),
+        TFixed(false, 32) => Some(("uint32", 0)),
         TNamed("UInt32", []) => Some(("uint32", 0)),
-        TUInt(64) => Some(("uint64", 0)),
+        TFixed(false, 64) => Some(("uint64", 0)),
         TNamed("UInt64", []) => Some(("uint64", 0)),
         TBool => Some(("bool", 0)),
         TFloat => Some(("double", 1)),

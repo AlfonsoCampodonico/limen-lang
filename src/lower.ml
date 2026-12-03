@@ -138,10 +138,8 @@ let rec resolve env (te : ty_expr) : ty =
     | "Bool", _ -> TBool
     | "Str", _ -> TStr
     | "Bytes", _ -> TBytes
-    | "UInt8", _ -> TUInt 8
-    | "UInt16", _ -> TUInt 16
-    | "UInt32", _ -> TUInt 32
-    | "UInt64", _ -> TUInt 64
+    | "Int64", _ -> TInt
+    | ("Int8" | "Int16" | "Int32" | "UInt8" | "UInt16" | "UInt32" | "UInt64"), _ -> Option.get (fixed_of_name n)
     | "List", [ x ] -> TList x
     | "Root", _ -> TCap Root
     | "Net", _ -> TCap Net
@@ -330,7 +328,8 @@ let rec lower f (e : expr) : I.atom =
       (* `~x` is `x ^ -1`, or x xor every bit of its unsigned type *)
       let x = lower f a in
       match tyof f a with
-      | TUInt n as t -> tmp f t (I.Bin (BitXor, t, x, I.AInt (if n = 64 then -1L else Int64.sub (Int64.shift_left 1L n) 1L), e.espan))
+      | TFixed (true, _) as t -> tmp f t (I.Bin (BitXor, t, x, I.AInt (-1L), e.espan))
+      | TFixed (false, n) as t -> tmp f t (I.Bin (BitXor, t, x, I.AInt (if n = 64 then -1L else Int64.sub (Int64.shift_left 1L n) 1L), e.espan))
       | _ -> tmp f TInt (I.Bin (BitXor, TInt, x, I.AInt (-1L), e.espan)))
     | ECall (callee, args) -> lower_call f e callee args ty
     | ENamed _ -> failwith "internal: the checker puts named arguments in order"
@@ -1097,7 +1096,7 @@ and lower_method f e recv name args ty =
       match rt with
       | TStr -> "str_"
       | TBytes -> "bytes_"
-      | TUInt _ -> "uint_"
+      | TFixed _ -> "fixed_"
       | TInt -> "int_"
       | TFloat -> "float_"
       | TBool -> "bool_"

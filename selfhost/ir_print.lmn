@@ -82,7 +82,7 @@ fn steps(self: Printer, ss: List[ir.Step]) -> Str {
 fn cty(c: ffi.CTy) -> Str {
     match c {
         Int => "Int",
-        Int32 => "Int32",
+        Fixed(sg, n) => types.fixed_name(sg, n),
         Float => "Float",
         Bool => "Bool",
         Str => "Str",

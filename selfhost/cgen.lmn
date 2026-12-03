@@ -141,7 +141,7 @@ fn show(t: types.Ty) -> Str {
 
 fn is_scalar(t: types.Ty) -> Bool {
     match t {
-        TInt | TFloat | TBool | TUnit | TUInt(_) => true,
+        TInt | TFloat | TBool | TUnit | TFixed(_, _) => true,
         _ => false,
     }
 }
@@ -181,7 +181,7 @@ fn cname(mut self: Cg, t: types.Ty) -> Str {
         TUnit => "Unit",
         TStr => "Str",
         TBytes => "Bytes",
-        TUInt(n) => "UInt{n}",
+        TFixed(sg, n) => types.fixed_name(sg, n),
         TFn(ps, r) => {
             for p in ps {
                 let _ = self.cname(p)
@@ -248,7 +248,7 @@ fn ctype(mut self: Cg, t: types.Ty) -> Str {
         TBool => "bool",
         TUnit => "W_Unit",
         TStr | TBytes => "WStr*",
-        TUInt(n) => "uint{n}_t",
+        TFixed(sg, n) => "{if sg { "" } else { "u" }}int{n}_t",
         TFn(..) => "WClo*",
         TDyn(..) => "WDyn*",
         TCap(_) => "WCap*",
@@ -588,7 +588,7 @@ fn cmp_prefix(mut self: Cg, t: types.Ty) -> Str {
         TFloat => "Float",
         TStr => "Str",
         TBytes => "Bytes",
-        TUInt(n) => "UInt{n}",
+        TFixed(sg, n) => types.fixed_name(sg, n),
         TBool => "Bool",
         TUnit => "Unit",
         _ => {
@@ -624,7 +624,7 @@ fn hash_prefix(mut self: Cg, t: types.Ty) -> Str {
         TInt => "Int",
         TStr => "Str",
         TBytes => "Bytes",
-        TUInt(n) => "UInt{n}",
+        TFixed(sg, n) => types.fixed_name(sg, n),
         TBool => "Bool",
         TUnit => "Unit",
         _ => {
@@ -686,18 +686,25 @@ fn binop(mut self: Cg, op: ast.BinOp, t: types.Ty, a: Str, b: Str, sp: ast.Span)
         (TInt, BitXor) => "({a} ^ {b})",
         (TInt, Shl) => "w_shl({a}, {b}, {self.where(sp)})",
         (TInt, Shr) => "w_shr({a}, {b}, {self.where(sp)})",
-        (TUInt(n), Add | Sub | Mul | BitAnd | BitOr | BitXor) => "((uint{n}_t)({a} {arith_op(op)} {b}))",
-        (TUInt(n), Div) => "((uint{n}_t)w_udiv({a}, {b}, {self.where(sp)}))",
-        (TUInt(n), Mod) => "((uint{n}_t)w_umod({a}, {b}, {self.where(sp)}))",
-        (TUInt(n), Shl) => "((uint{n}_t)w_ushl_n({a}, {b}, {n}))",
-        (TUInt(n), Shr) => "((uint{n}_t)w_ushr_n({a}, {b}, {n}))",
+        // Int8 to Int32: worked out as Int (in int64_t, which neither
+        // overflows nor divides MIN by -1 here), then wrapped to the width
+        (TFixed(true, n), Add | Sub | Mul | BitAnd | BitOr | BitXor) => "((int{n}_t)((int64_t){a} {arith_op(op)} {b}))",
+        (TFixed(true, n), Div) => "((int{n}_t)w_div({a}, {b}, {self.where(sp)}))",
+        (TFixed(true, n), Mod) => "((int{n}_t)w_mod({a}, {b}, {self.where(sp)}))",
+        (TFixed(true, n), Shl) => "((int{n}_t)w_shl({a}, {b}, {self.where(sp)}))",
+        (TFixed(true, n), Shr) => "((int{n}_t)w_shr({a}, {b}, {self.where(sp)}))",
+        (TFixed(false, n), Add | Sub | Mul | BitAnd | BitOr | BitXor) => "((uint{n}_t)({a} {arith_op(op)} {b}))",
+        (TFixed(false, n), Div) => "((uint{n}_t)w_udiv({a}, {b}, {self.where(sp)}))",
+        (TFixed(false, n), Mod) => "((uint{n}_t)w_umod({a}, {b}, {self.where(sp)}))",
+        (TFixed(false, n), Shl) => "((uint{n}_t)w_ushl_n({a}, {b}, {n}))",
+        (TFixed(false, n), Shr) => "((uint{n}_t)w_ushr_n({a}, {b}, {n}))",
         (TFloat, Div) => "({a} / {b})",
         (TStr, Add) | (TBytes, Add) => "Str_concat({a}, {b})",
         (TList(_), Add) => {
             let n = self.cname(t)
             "{n}_concat({a}, {b})"
         },
-        (TInt, Lt | Le | Gt | Ge | Eq | Ne) | (TFloat, Lt | Le | Gt | Ge | Eq | Ne) | (TBool, Lt | Le | Gt | Ge | Eq | Ne) | (TUInt(_), Lt | Le | Gt | Ge | Eq | Ne) => "({a} {cmp_op(op)} {b})",
+        (TInt, Lt | Le | Gt | Ge | Eq | Ne) | (TFloat, Lt | Le | Gt | Ge | Eq | Ne) | (TBool, Lt | Le | Gt | Ge | Eq | Ne) | (TFixed(_, _), Lt | Le | Gt | Ge | Eq | Ne) => "({a} {cmp_op(op)} {b})",
         (TStr, Lt | Le | Gt | Ge) => "(Str_cmp({a}, {b}) {cmp_op(op)} 0)",
         (_, Eq) => {
             let n = self.cname(t)
@@ -770,29 +777,39 @@ fn kept_sig(mut self: Cg, ps: List[ffi.CTy]) -> Int {
     self.kepts.len() - 1
 }
 
-fn i32_arg(v: Str, what: Str, wh: Str) -> Str {
-    "w_ffi_i32({v}, {c_string(what)}, {wh})"
+// The C type a value of boundary type `t` goes as in the variadic part of
+// a call, after C's default promotions.
+fn vararg_ctype(mut self: Cg, t: ffi.CTy) -> Str {
+    match t {
+        Bool | Fixed(_, 8) | Fixed(_, 16) | Fixed(true, 32) => "int",
+        Fixed(false, 32) => "unsigned int",
+        _ => self.ffi_ctype(t),
+    }
 }
 
-// A Limen value `v` as the C value of boundary type `t`. `what` names it
-// in an Int32 range panic. In the variadic part of a call, Int32 and Bool
-// go as int and Int as int64_t, written out so C's promotions see the
+// A Limen value `v` as the C value of boundary type `t`. In the variadic
+// part of a call, a narrower integer and Bool go as int (UInt32 as
+// unsigned int) and Int as int64_t, written out so C's promotions see the
 // right type.
-fn ffi_arg(mut self: Cg, variadic: Bool, t: ffi.CTy, v: Str, what: Str, wh: Str) -> Str {
+fn ffi_arg(mut self: Cg, variadic: Bool, t: ffi.CTy, v: Str, wh: Str) -> Str {
     match t {
         Int => if variadic { "(int64_t){v}" } else { v },
         Float => if variadic { "(double){v}" } else { v },
-        Int32 => if variadic { "(int){i32_arg(v, what, wh)}" } else { i32_arg(v, what, wh) },
+        Fixed(_, _) => if variadic {
+            let ct = self.vararg_ctype(t)
+            "({ct}){v}"
+        } else {
+            v
+        },
         Bool => "({if variadic { "(int)" } else { "" }}({v} ? 1 : 0))",
         Str => "(const char *)({v})->data",
         Bytes => "(const void *)({v})->data",
         Handle => "(void *)(intptr_t)({v}).f0",
-        Struct(n, fs) => {
+        Struct(_, fs) => {
             let mut items: List[Str] = []
             for (i, f) in fs.with_index() {
                 let x = "({v}).f{i}"
                 items.push(match f.1 {
-                    Int32 => i32_arg(x, "field `{f.0}` of `{n}`", wh),
                     Bool => "({x} ? 1 : 0)",
                     Handle => "(void *)(intptr_t)({x}).f0",
                     _ => x,
@@ -813,8 +830,7 @@ fn ffi_arg(mut self: Cg, variadic: Bool, t: ffi.CTy, v: Str, what: Str, wh: Str)
 fn ffi_result(mut self: Cg, t: ffi.CTy, e: Str) -> Str {
     let hd = self.cname(handle_ty())
     let one = |t: ffi.CTy, e: Str| match t {
-        Int | Float => e,
-        Int32 => "(int64_t){e}",
+        Int | Fixed(_, _) | Float => e,
         Bool => "({e} != 0)",
         Str => "w_ffi_str({e})",
         Handle => "({hd})\{ (int64_t)(intptr_t){e} }",
@@ -875,7 +891,6 @@ fn ffi_callback_def(mut self: Cg, w: Wrapper) -> Str {
     b.push("    *slot_ = &c_;")
     let hd = self.cname(handle_ty())
     let args = w.params.with_index().map(|p| match p.1 {
-        Int32 => "(int64_t)a{p.0}",
         Bool => "(a{p.0} != 0)",
         Handle => "({hd})\{ (int64_t)(intptr_t)a{p.0} }",
         Str => "w_ffi_str(a{p.0})",
@@ -886,7 +901,6 @@ fn ffi_callback_def(mut self: Cg, w: Wrapper) -> Str {
     let call = "{w.fname}({(fa + args).join(", ")})"
     b.push(match w.ret {
         Unit => "    {call};",
-        Int32 => "    r_ = w_ffi_i32({call}, {c_string("the result of callback `{w.vname}`")}, {wh});",
         Bool => "    r_ = {call} ? 1 : 0;",
         Handle => "    r_ = (void *)(intptr_t)({call}).f0;",
         _ => "    r_ = {call};",
@@ -917,7 +931,6 @@ fn kept_def(mut self: Cg, i: Int, ps: List[ffi.CTy]) -> Str {
     }
     let params = if ps.is_empty() { "void" } else { cps.join(", ") }
     let conv = |k: Int, t: ffi.CTy| match t {
-        Int32 => "(int64_t)a{k}",
         Bool => "(a{k} != 0)",
         Handle => "({hd})\{ (int64_t)(intptr_t)a{k} }",
         Str => "w_ffi_str(a{k})",
@@ -1076,6 +1089,10 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
         Negate(TInt, x) => {
             let a = self.atom(x)
             self.set(ind, dst, "(int64_t)(0 - (uint64_t){a})")
+        },
+        Negate(TFixed(_, n), x) => {
+            let a = self.atom(x)
+            self.set(ind, dst, "(int{n}_t)(0 - (uint64_t){a})")
         },
         Negate(_, x) => {
             let a = self.atom(x)
@@ -1522,7 +1539,7 @@ fn call_c(mut self: Cg, ind: Str, dst: Str, t: types.Ty, cs: ffi.CSig, args: Lis
                     _ => panic("cgen: foreign mut argument"),
                 }
                 let (ptr, _) = self.place_ptr(ind, "r{i}_", v, steps)
-                let x = self.ffi_arg(false, ty, "(*{ptr})", "argument `{p.name}` of `{cs.sym}`", self.where(sp))
+                let x = self.ffi_arg(false, ty, "(*{ptr})", self.where(sp))
                 if cs.blocking {
                     let ct = self.ffi_ctype(ty)
                     fields.push(("m{i}", ct, x))
@@ -1549,12 +1566,13 @@ fn call_c(mut self: Cg, ind: Str, dst: Str, t: types.Ty, cs: ffi.CSig, args: Lis
                         Str => "(const char *)w_block_keep(&j_->h, {v})",
                         Bytes => "w_block_keep(&j_->h, {v})",
                         _ => {
-                            let a = self.ffi_arg(i >= fixed, ty, v, "argument `{p.name}` of `{cs.sym}`", self.where(sp))
+                            let a = self.ffi_arg(i >= fixed, ty, v, self.where(sp))
                             a
                         },
                     }
-                    let ft = if i >= fixed && (ty == Int32 || ty == Bool) {
-                        "int"
+                    let ft = if i >= fixed {
+                        let vt = self.vararg_ctype(ty)
+                        vt
                     } else {
                         let ct = self.ffi_ctype(ty)
                         ct
@@ -1562,7 +1580,7 @@ fn call_c(mut self: Cg, ind: Str, dst: Str, t: types.Ty, cs: ffi.CSig, args: Lis
                     fields.push(("a{i}", ft, x))
                     cargs.push("j->a{i}")
                 } else {
-                    let a = self.ffi_arg(i >= fixed, ty, v, "argument `{p.name}` of `{cs.sym}`", self.where(sp))
+                    let a = self.ffi_arg(i >= fixed, ty, v, self.where(sp))
                     cargs.push(a)
                 }
             },
@@ -1933,21 +1951,27 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
         ("int_to_float", _) => self.set(ind, dst, "(double){arg(0)}"),
         ("int_abs", _) => self.set(ind, dst, "w_abs({arg(0)})"),
         ("int_shift_right_unsigned", _) => self.set(ind, dst, "w_ushr({arg(0)}, {arg(1)}, {self.where(sp)})"),
-        ("int_to_uint8" | "uint_to_uint8", _) => self.set(ind, dst, "(uint8_t)({arg(0)})"),
-        ("int_to_uint16" | "uint_to_uint16", _) => self.set(ind, dst, "(uint16_t)({arg(0)})"),
-        ("int_to_uint32" | "uint_to_uint32", _) => self.set(ind, dst, "(uint32_t)({arg(0)})"),
-        ("int_to_uint64" | "uint_to_uint64", _) => self.set(ind, dst, "(uint64_t)({arg(0)})"),
-        ("uint_to_int", _) => self.set(ind, dst, "(int64_t)({arg(0)})"),
-        ("uint_to_str", _) => self.show_into(ind, dst, [Value(arg(0), rt, true)]),
-        ("uint_to_float", _) => self.set(ind, dst, "w_u2f({arg(0)})"),
-        ("uint_min", _) => self.set(ind, dst, "({arg(0)} < {arg(1)} ? {arg(0)} : {arg(1)})"),
-        ("uint_max", _) => self.set(ind, dst, "({arg(0)} > {arg(1)} ? {arg(0)} : {arg(1)})"),
-        ("uint_rotate_left" | "uint_rotate_right", _) => {
+        ("int_to_int8" | "fixed_to_int8", _) => self.set(ind, dst, "(int8_t)({arg(0)})"),
+        ("int_to_int16" | "fixed_to_int16", _) => self.set(ind, dst, "(int16_t)({arg(0)})"),
+        ("int_to_int32" | "fixed_to_int32", _) => self.set(ind, dst, "(int32_t)({arg(0)})"),
+        ("int_to_uint8" | "fixed_to_uint8", _) => self.set(ind, dst, "(uint8_t)({arg(0)})"),
+        ("int_to_uint16" | "fixed_to_uint16", _) => self.set(ind, dst, "(uint16_t)({arg(0)})"),
+        ("int_to_uint32" | "fixed_to_uint32", _) => self.set(ind, dst, "(uint32_t)({arg(0)})"),
+        ("int_to_uint64" | "fixed_to_uint64", _) => self.set(ind, dst, "(uint64_t)({arg(0)})"),
+        ("fixed_to_int", _) => self.set(ind, dst, "(int64_t)({arg(0)})"),
+        ("fixed_to_str", _) => self.show_into(ind, dst, [Value(arg(0), rt, true)]),
+        ("fixed_to_float", TFixed(true, _)) => self.set(ind, dst, "(double){arg(0)}"),
+        ("fixed_to_float", _) => self.set(ind, dst, "w_u2f({arg(0)})"),
+        ("fixed_min", _) => self.set(ind, dst, "({arg(0)} < {arg(1)} ? {arg(0)} : {arg(1)})"),
+        ("fixed_max", _) => self.set(ind, dst, "({arg(0)} > {arg(1)} ? {arg(0)} : {arg(1)})"),
+        ("fixed_abs", TFixed(_, n)) => self.set(ind, dst, "(int{n}_t)w_abs({arg(0)})"),
+        ("fixed_rotate_left" | "fixed_rotate_right", TFixed(true, n)) => self.set(ind, dst, "(int{n}_t)w_urot((uint{n}_t){arg(0)}, {arg(1)}, {n}, {if name == "fixed_rotate_left" { 1 } else { 0 }})"),
+        ("fixed_rotate_left" | "fixed_rotate_right", _) => {
             let bits = match rt {
-                TUInt(n) => n,
+                TFixed(_, n) => n,
                 _ => 64,
             }
-            self.set(ind, dst, "(uint{bits}_t)w_urot({arg(0)}, {arg(1)}, {bits}, {if name == "uint_rotate_left" { 1 } else { 0 }})")
+            self.set(ind, dst, "(uint{bits}_t)w_urot({arg(0)}, {arg(1)}, {bits}, {if name == "fixed_rotate_left" { 1 } else { 0 }})")
         },
         ("float_to_int", _) => self.set(ind, dst, "w_f2i({arg(0)})"),
         ("float_abs", _) => self.set(ind, dst, "fabs({arg(0)})"),
@@ -2235,7 +2259,7 @@ fn has_break(ss: List[ir.Stmt]) -> Bool {
 fn int_test(s: ir.Stmt) -> Option[(ir.Var, ir.Var, Int)] {
     match s {
         Let(t, PatTest(V(x), ty, p)) => match ty {
-            TInt | TUInt(_) => match p.desc {
+            TInt | TFixed(_, _) => match p.desc {
                 PInt(k) => Some((t, x, k)),
                 _ => None,
             },
@@ -3575,7 +3599,7 @@ fn flat_table(self: Cg, ts: List[types.Ty]) -> Map[Str, Bool] {
 
 fn flat_in(self: Cg, t: types.Ty, seen: List[Str], mut memo: Map[Str, Bool]) -> Bool {
     match t {
-        TInt | TFloat | TStr | TBytes | TBool | TUnit | TUInt(_) => true,
+        TInt | TFloat | TStr | TBytes | TBool | TUnit | TFixed(_, _) => true,
         TList(e) | TArray(e, _) => self.flat_in(e, seen, mut memo),
         TNamed(..) => {
             let n = show(t)
