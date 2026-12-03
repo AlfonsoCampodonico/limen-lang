@@ -41,17 +41,17 @@ struct Sandbox {
 }
 
 struct Spec {
-    @key("ttlMinutes") ttl_minutes: Int,
+    ttl_minutes: Int @key("ttlMinutes"),
     cpu: Str,
     memory: Str,
     pods: Int,
-    @key("containerCpu") container_cpu: Str,
-    @key("containerMemory") container_memory: Str,
+    container_cpu: Str @key("containerCpu"),
+    container_memory: Str @key("containerMemory"),
 }
 
 struct Status {
     namespace: Str,
-    @key("expiresAt") expires_at: Str,
+    expires_at: Str @key("expiresAt"),
     message: Str,
 }
 
