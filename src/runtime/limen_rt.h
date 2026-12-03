@@ -196,10 +196,10 @@ W_RT WStr *Str_concat(WStr *a, WStr *b);
 /* ---------- buffers and printing ---------- */
 
 typedef struct { char *p; int64_t len, cap; } WBuf;
-W_RT void buf_init(WBuf *b);
+W_TLS_FN void buf_init(WBuf *b);
 W_RT void buf_putn(WBuf *b, const char *s, int64_t n);
 W_RT void buf_puts(WBuf *b, const char *s);
-W_RT WStr *buf_take(WBuf *b);
+W_TLS_FN WStr *buf_take(WBuf *b);
 W_RT void fmt_float(char *out, size_t n, double x);
 W_RT void buf_escaped(WBuf *b, WStr *s);
 
@@ -835,7 +835,8 @@ struct WCap {
   int64_t inflight; int closing; /* operations in progress; close requested */
   int reading, writing;          /* a task is in a read (or accept) / a write that has had to wait */
   void *tls;                     /* Listener: its SSL_CTX; Conn: its VTls (NULL for plain TCP) */
-  void *client;                  /* Net, and a Conn opened through it: the VTlsClient its TLS clients use (`trusting`, `presenting`), NULL for the default */
+  void *client;                  /* Net, and a Conn opened through it: the VTlsClient its TLS clients use (`trusting`, `presenting`, `offering`), NULL for the default */
+  char *alpn; int nalpn;         /* Listen: the protocols its TLS listeners agree on (`offering`), in ALPN's wire form, or NULL */
   WRevoke *rv;                   /* the switch that can withdraw it (Revoker: its own), or NULL */
   WCap *rnext, *rprev;           /* Listener, Conn with a switch: in w_revocable_socks, closed at revoke */
 };
@@ -1499,6 +1500,11 @@ W_RT int w_tls_accept(WCap *l, WCap *conn, WIo *r);
 W_RT WIo Cap_net_connect_tls(WCap *n, WStr *addr);
 W_RT WIo Cap_net_trusting(WCap *n, WStr *pem);
 W_RT WIo Cap_net_presenting(WCap *n, WStr *cert, WStr *key);
+W_RT WIo Cap_net_offering(WCap *n, L_Str *protos);
+W_RT WIo w_net_connect_tls(WCap *n, WStr *addr, int offer);
+W_RT WIo Cap_listen_offering(WCap *l, L_Str *protos);
+W_RT WStr *Cap_conn_protocol(WCap *c);
+W_RT char *w_alpn_wire(L_Str *protos, int *n, const char **err);
 W_RT WIo Cap_conn_start_tls(WCap *c, WStr *host);
 W_RT WIo Cap_fs_read_at(WCap *fs, WStr *rel, int64_t off, int64_t n);
 W_RT WStr *w_crypto(int64_t op, WStr *a, WStr *b, WStr *c, WStr *d);

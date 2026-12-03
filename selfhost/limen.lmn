@@ -187,6 +187,7 @@ fn front(fs: Fs, place: disk.Place, file: Str) -> Front {
     let json = p.std_modules.find(|m| m.1 == "json").map(|m| m.0)
     let yaml = p.std_modules.find(|m| m.1 == "yaml").map(|m| m.0)
     let proto = p.std_modules.find(|m| m.1 == "protobuf").map(|m| m.0)
+    let grpc = p.std_modules.find(|m| m.1 == "grpc").map(|m| m.0)
     // the modules that read rows into structs, in this order
     let rows = ["sql", "postgres"].flat_map(|name| p.std_modules.find(|m| m.1 == name).map(|m| [m.0]) ?? [])
     // the `@encode` and `@decode` functions, checked once the program has
@@ -196,7 +197,7 @@ fn front(fs: Fs, place: disk.Place, file: Str) -> Front {
         return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags }
     }
     let (p, c) = match json {
-        _ if (json.is_some() || yaml.is_some() || !rows.is_empty() || proto.is_some()) && c.diags.all(|d| d.warning) => match derive.expand(json, yaml, rows, proto, p.items, c, conv.convs) {
+        _ if (json.is_some() || yaml.is_some() || !rows.is_empty() || proto.is_some()) && c.diags.all(|d| d.warning) => match derive.expand(json, yaml, rows, proto, grpc, p.items, c, conv.convs) {
             None => (p, c),
             Some(x) if !x.diags.is_empty() => {
                 let diags = x.diags.filter(|d| !d.warning) + p.warnings + x.diags.filter(|d| d.warning) + c.diags.filter(|d| d.warning)

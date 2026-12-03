@@ -19,7 +19,7 @@
    by close/free or else by the GC. */
 #define Tls_val(v) (*((VTls **)Data_custom_val(v)))
 #define Ctx_val(v) (*((SSL_CTX **)Data_custom_val(v)))
-/* a trusting or presenting Net's client context: one reference, dropped by the GC */
+/* a trusting, presenting or offering Net's client context: one reference, dropped by the GC */
 #define Trust_val(v) (*((VTlsClient **)Data_custom_val(v)))
 
 static void tls_finalize(value v) { vtls_free(Tls_val(v)); Tls_val(v) = NULL; }
@@ -42,12 +42,14 @@ static value wrap_tls(VTls *t) {
   return v;
 }
 
-/* client_with : trust option -> Unix.file_descr -> string -> t   (raises Failure msg) */
-value limen_tls_client(value with, value fd, value host) {
-  CAMLparam3(with, fd, host);
+/* client_with : trust option -> bool -> Unix.file_descr -> string -> t
+   (raises Failure msg); the bool says whether to offer the context's
+   protocols */
+value limen_tls_client(value with, value offer, value fd, value host) {
+  CAMLparam4(with, offer, fd, host);
   char err[300];
   VTlsClient *w = Is_block(with) ? Trust_val(Field(with, 0)) : NULL;
-  VTls *t = vtls_client(w, Int_val(fd), String_val(host), err, sizeof err);
+  VTls *t = vtls_client(w, Int_val(fd), String_val(host), Bool_val(offer), err, sizeof err);
   if (!t) caml_failwith(err);
   CAMLreturn(wrap_tls(t));
 }
@@ -85,12 +87,34 @@ value limen_tls_present(value from, value cert, value key) {
   CAMLreturn(wrap_trust(c, caml_string_length(cert) + caml_string_length(key)));
 }
 
-/* server_ctx : string -> string -> ctx   (raises Failure msg) */
-value limen_tls_server_ctx(value cert, value key) {
-  CAMLparam2(cert, key);
+/* offer_raw : trust option -> string -> trust   (raises Failure msg): the
+   context from's offering the protocols in ALPN's wire form */
+value limen_tls_offer(value from, value wire) {
+  CAMLparam2(from, wire);
+  char err[300];
+  VTlsClient *f = Is_block(from) ? Trust_val(Field(from, 0)) : NULL;
+  VTlsClient *c = vtls_offering(f, (const unsigned char *)String_val(wire), caml_string_length(wire), err, sizeof err);
+  if (!c) caml_failwith(err);
+  CAMLreturn(wrap_trust(c, caml_string_length(wire)));
+}
+
+/* protocol : t -> string: what the handshake agreed on, "" for nothing */
+value limen_tls_protocol(value t) {
+  CAMLparam1(t);
+  char p[256];
+  VTls *s = Tls_val(t);
+  int n = s ? vtls_protocol(s, p) : 0;
+  CAMLreturn(caml_alloc_initialized_string(n, p));
+}
+
+/* server_ctx : string -> string -> string -> ctx   (raises Failure msg);
+   the last is the protocols to agree on, in ALPN's wire form */
+value limen_tls_server_ctx(value cert, value key, value alpn) {
+  CAMLparam3(cert, key, alpn);
   CAMLlocal1(v);
   char err[300];
-  SSL_CTX *c = vtls_server_ctx(String_val(cert), caml_string_length(cert), String_val(key), caml_string_length(key), err, sizeof err);
+  SSL_CTX *c = vtls_server_ctx(String_val(cert), caml_string_length(cert), String_val(key), caml_string_length(key),
+                               (const unsigned char *)String_val(alpn), caml_string_length(alpn), err, sizeof err);
   if (!c) caml_failwith(err);
   v = caml_alloc_custom_mem(&ctx_ops, sizeof(SSL_CTX *), VTLS_CTX_MEM + caml_string_length(cert) + caml_string_length(key));
   Ctx_val(v) = c;
@@ -163,10 +187,12 @@ value limen_crypto_op(value op, value a, value b, value c, value d) {
 
 #else
 
-value limen_tls_client(value w, value fd, value host) { (void)w; (void)fd; (void)host; caml_failwith(NO_TLS); }
+value limen_tls_client(value w, value o, value fd, value host) { (void)w; (void)o; (void)fd; (void)host; caml_failwith(NO_TLS); }
+value limen_tls_offer(value f, value w) { (void)f; (void)w; caml_failwith(NO_TLS); }
+value limen_tls_protocol(value t) { (void)t; return caml_copy_string(""); }
 value limen_tls_trust(value f, value pem) { (void)f; (void)pem; caml_failwith(NO_TLS); }
 value limen_tls_present(value f, value c, value k) { (void)f; (void)c; (void)k; caml_failwith(NO_TLS); }
-value limen_tls_server_ctx(value c, value k) { (void)c; (void)k; caml_failwith(NO_TLS); }
+value limen_tls_server_ctx(value c, value k, value a) { (void)c; (void)k; (void)a; caml_failwith(NO_TLS); }
 value limen_tls_server(value c, value fd) { (void)c; (void)fd; caml_failwith(NO_TLS); }
 value limen_tls_step(value t, value op, value b, value o, value l) { (void)t; (void)op; (void)b; (void)o; (void)l; caml_failwith(NO_TLS); }
 value limen_tls_close(value t) { (void)t; return Val_unit; }

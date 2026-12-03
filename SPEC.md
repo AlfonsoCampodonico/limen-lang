@@ -1254,6 +1254,7 @@ let l = root.listen.on_tls("0.0.0.0:8443", cert, key)?
 - `net.presenting(cert, key)` returns `Result[Net, IoError]`: a `Net` like the one it was called on (its allowlist, its trust, its revocation) whose TLS connections present a client certificate when the server asks for one, as Kubernetes API servers do for a kubeconfig's user. `cert` is the PEM text of the certificate, optionally followed by the intermediate certificates of its chain, and `key` the PEM text of its unencrypted private key, as for `on_tls`. Text with no certificate is `Err(Failed("tls: no PEM certificate in the certificate text"))`, a certificate block that is cut short or does not decode `Err(Failed("tls: a PEM certificate in the certificate text does not parse"))`, a key that is missing, cut short or encrypted `Err(Failed("tls: no unencrypted PEM private key in the key text"))`, and a key that is not the certificate's `Err(Failed("tls: the private key does not match the certificate"))`, all at the call. Calling it again replaces the certificate. `trusting` and `presenting` each keep what the other set, in either order; `only` and `revocable` keep both. On a revoked `Net` it is `Err(Denied("net: revoked"))`. Like `trusting`, it parses text and does no I/O, and a function that calls it on a `Net` it was given needs `Net`.
 - `Listen.on_tls("host:port", cert, key)` binds like `on`; `accept()` then returns TLS connections. `cert` is the PEM text of the certificate, optionally followed by the intermediate certificates of its chain, and `key` the PEM text of its unencrypted private key. A certificate that cannot be parsed or a key that does not match it is `Err(Failed("tls: ..."))`, and nothing stays bound.
 - How this fits the capabilities: the certificate and key are plain text, so the program reads them with whatever capability holds them (usually `Fs`, or `Env` for secrets passed in the environment) and passes the text on. Serving TLS needs only the `Listen` grant for the address; there is no separate grant and no path the runtime opens behind the program's back.
+- ALPN (RFC 7301), which lets the two ends agree on the protocol the connection speaks, such as `h2` for HTTP/2: `net.offering(protocols)` returns `Result[Net, IoError]`, a `Net` like the one it was called on (its allowlist, trust, presented certificate and revocation, all kept in either order with `trusting`, `presenting` and `only`) whose `connect_tls` connections offer `protocols`, a `List[Str]`, in order of preference. On the server side, `listen.offering(protocols)` returns a `Listen` whose `on_tls` listeners pick the first of `protocols`, in their order, that the client offered, and pick none when the client offers none of them (the connection goes on without a protocol rather than failing). `conn.protocol()` is the protocol agreed on, `""` when none was (no offer, a server without ALPN, or a plain TCP connection). Each name must be 1 to 255 bytes, `Err(Failed("tls: a protocol name must be 1 to 255 bytes"))`, and all of them 65535 bytes at most; an empty list offers nothing. Like `trusting`, it does no I/O. On a revoked `Net` or `Listen` it is `Err(Denied("net: revoked"))` or `Err(Denied("listen: revoked"))`. `Net.get` and the `http` module (section 19) offer nothing whatever their `Net` offers, since they speak HTTP/1.1; `start_tls` offers what its connection's `Net` offers. The `http2` module (section 19) offers `h2`.
 - `conn.start_tls(host)` starts TLS on a connection that is already open, for protocols that ask for it inside plain TCP (Postgres's SSLRequest, SMTP's STARTTLS): the client handshake runs on the same socket, and the server's certificate is checked against `host` as in `connect_tls`. It returns `Result[(), IoError]`; afterwards `read` and `write` go through TLS. It holds both the reading and the writing side while it runs (another task using the connection meanwhile is an error), a connection already speaking TLS is an error, and a failed handshake closes the connection.
 - A server connection does its handshake during its first `read` or `write`, so `accept()` never waits for a slow client, and a failed handshake is that `read`'s error. A client connection has done its handshake when `connect_tls` returns.
 - Handshakes, reads and writes park the task like plain socket operations; no worker thread blocks. Cancellation (a group deadline) works the same.
@@ -1262,7 +1263,7 @@ let l = root.listen.on_tls("0.0.0.0:8443", cert, key)?
 
 #### TLS library
 
-TLS is OpenSSL (1.1.1 or later), in both backends: the interpreter is linked with it, and native programs that use `Net.get`, `connect_tls`, `trusting`, `presenting` or `on_tls` are linked with it. It is found when limen is built: `$LIMEN_OPENSSL` (an install prefix) if set, else `pkg-config openssl` (looking in Homebrew's `openssl@3` first), else the system headers. On macOS that is Homebrew's `openssl@3` (`brew install openssl@3`), whose trusted certificates are Homebrew's `cert.pem` bundle; on Linux it is the distribution's libssl (`libssl-dev` or `openssl-devel` to build), trusting the distribution's certificate store. Native programs link OpenSSL's shared libraries, so a binary from `limen build` that uses TLS needs them where it runs. If OpenSSL is not found, limen still builds and runs everything else, and every TLS operation fails with `Failed("tls: ... built without TLS ...")`. The macOS release binary has OpenSSL linked in (`LIMEN_OPENSSL_STATIC=1` with `LIMEN_OPENSSL`), so the interpreter's TLS works without Homebrew; when the trust store OpenSSL was built with isn't on the machine and neither `SSL_CERT_FILE` nor `SSL_CERT_DIR` is set, clients trust the system's bundle (`/etc/ssl/cert.pem` on macOS). A native program that uses TLS still needs OpenSSL's headers and libraries where it is built, and the build says so when they're missing.
+TLS is OpenSSL (1.1.1 or later), in both backends: the interpreter is linked with it, and native programs that use `Net.get`, `connect_tls`, `trusting`, `presenting`, `offering` or `on_tls` are linked with it. It is found when limen is built: `$LIMEN_OPENSSL` (an install prefix) if set, else `pkg-config openssl` (looking in Homebrew's `openssl@3` first), else the system headers. On macOS that is Homebrew's `openssl@3` (`brew install openssl@3`), whose trusted certificates are Homebrew's `cert.pem` bundle; on Linux it is the distribution's libssl (`libssl-dev` or `openssl-devel` to build), trusting the distribution's certificate store. Native programs link OpenSSL's shared libraries, so a binary from `limen build` that uses TLS needs them where it runs. If OpenSSL is not found, limen still builds and runs everything else, and every TLS operation fails with `Failed("tls: ... built without TLS ...")`. The macOS release binary has OpenSSL linked in (`LIMEN_OPENSSL_STATIC=1` with `LIMEN_OPENSSL`), so the interpreter's TLS works without Homebrew; when the trust store OpenSSL was built with isn't on the machine and neither `SSL_CERT_FILE` nor `SSL_CERT_DIR` is set, clients trust the system's bundle (`/etc/ssl/cert.pem` on macOS). A native program that uses TLS still needs OpenSSL's headers and libraries where it is built, and the build says so when they're missing.
 
 ### Running programs
 
@@ -1507,6 +1508,7 @@ fn main(root: Root) {
 | `Net` | `connect_tls(addr)` | `Result[Conn, IoError]`, a TLS connection whose certificate was verified for `host` |
 | `Net` | `trusting(ca)` | `Result[Net, IoError]`: the same `Net`, whose TLS connections trust only the PEM certificates in `ca` (section 10) |
 | `Net` | `presenting(cert, key)` | `Result[Net, IoError]`: the same `Net`, whose TLS connections present the PEM certificate `cert` with private key `key` when the server asks (section 10) |
+| `Net` | `offering(protocols)` | `Result[Net, IoError]`: the same `Net`, whose TLS connections offer `protocols` (`List[Str]`) by ALPN (section 10) |
 | `Exec` | `run(program, args)` | `Result[ProcessOutput, IoError]`: `code`, `stdout`, `stderr` (section 10) |
 | `Exec` | `only(program)` | `Exec`; `program` is a name or `*` |
 | `Exec` | `only_args(program, prefixes)` | `Exec` for `program` with arguments starting with one of `prefixes` (`List[Str]`, each one or more words separated by spaces), those the value already allows (section 9) |
@@ -1515,11 +1517,13 @@ fn main(root: Root) {
 | `Foreign` | `copy(p, n)` | `Bytes`: `n` bytes of C memory at `Handle` `p` (section 9) |
 | `Listen` | `on(addr)` | `Result[Listener, IoError]` |
 | `Listen` | `on_tls(addr, cert, key)` | `Result[Listener, IoError]` whose connections speak TLS; `cert` and `key` are PEM text |
+| `Listen` | `offering(protocols)` | `Result[Listen, IoError]`: the same `Listen`, whose `on_tls` listeners agree by ALPN on the first of `protocols` the client offers (section 10) |
 | `Listener` | `accept()` | `Result[Conn, IoError]` |
 | `Listener` | `port()` | `Int` |
 | `Listener`, `Conn` | `close()` | `()` |
 | `Conn` | `read()` | `Result[Str, IoError]`; `""` when the peer closed |
 | `Conn` | `write(s)` | `Result[(), IoError]` |
+| `Conn` | `protocol()` | `Str`: the protocol TLS agreed on by ALPN, `""` for none (section 10) |
 | `Conn` | `read_within(clock, ms)`, `write_within(clock, ms, s)` | as `read` and `write`, but `Err(Failed("timed out after MS ms"))` once `ms` milliseconds pass while waiting on the peer; the connection stays usable. The wait is a timer in the scheduler, so it costs about nothing when data is ready |
 | `Fs` | `read(path)` | `Result[Str, IoError]` |
 | `Fs` | `read_at(path, offset, n)` | `Result[Bytes, IoError]`: up to `n` bytes from `offset`, fewer at the end of the file and none past it, at most 64 MB at a time; for a file larger than memory, a piece at a time (the `stream` module folds over them). The file is opened for each call, so nothing stays open |
@@ -1957,7 +1961,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 
 | Module | May take |
 | --- | --- |
-| `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode` | nothing: pure |
+| `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack` | nothing: pure |
 | `http` | `net` (Net, Conn) and `listen` (Listener, Conn) |
 | `time` | `clock` and `fs`, for `within` and `load_zone` alone |
 | `sql` | `fs` (the database file's directory); trusted with C (`[trust] foreign = ["sql"]`) to call SQLite |
@@ -1969,6 +1973,8 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `redis` | `net` |
 | `stream` | `fs` |
 | `websocket` | `net` and `rand` (a client's masking keys) |
+| `http2` | `net` and `clock` (`request_within`'s deadline) |
+| `grpc` | `net` and `clock` (`call_within`'s deadline) |
 | `crypto` | `rand` (keys and nonces); trusted with the runtime's own helper, which calls OpenSSL as TLS does |
 | `protobuf` | nothing: pure; trusted with the runtime's own helper for a `Float`'s bits |
 
@@ -2448,6 +2454,68 @@ let total = stream.fold_gzip_lines(root.fs, "big.log.gz", 0, |sum, line| sum + l
 | `fold_lines(fs, path, init, f)` | every line: `f: fn(T, Str) -> T`. Lines end at `\n`, a `\r` before it is dropped, and a last line without a newline counts too |
 | `fold_gzip_chunks(fs, path, init, f)`, `fold_gzip_lines(fs, path, init, f)` | the same over what a gzip file holds, decompressed as it is read (`compress.fold_gunzip`), every member's checksum checked. A 132 MB log, 18 MB gzipped, goes through in 2.1 s with 9.6 MB of memory, natively |
 | `each_line(fs, path, f)` | runs `f: fn(Str)` on every line, for its effect |
+
+### http2
+
+An HTTP/2 client (RFC 9113), written in Limen over a `Conn`, for servers that speak only HTTP/2 (gRPC among them). Client only: there is no HTTP/2 server.
+
+```
+use http
+use http2
+
+let c = http2.connect(root.net, "api.example.com:443")?
+let r = c.request("POST", "/v1/items", [http.Header { name: "content-type", value: "application/json" }], body)?
+root.stdout.print("{r.status} {r.body.to_str()}")
+c.close()
+```
+
+- `http2.connect(net, "host:port") -> Result[Client, IoError]` connects over TLS offering `h2` (`Net.offering`), with the certificate checked as for `connect_tls` through `net`'s trust. A server that does not agree to `h2` is `Err(Failed("http2: the server at host:port did not agree to HTTP/2 (ALPN: ...)"))`. `http2.connect_plain(net, "host:port")` speaks HTTP/2 over plain TCP with prior knowledge (h2c), for servers inside a cluster or tests; upgrading an HTTP/1.1 connection is not supported. Both send the connection preface and SETTINGS (server push turned off) before returning.
+- `c.request(method, path, headers, body) -> Result[Response, IoError]` sends one request on a stream of its own. `headers` is a `List[http.Header]`, sent with lower-case names; `body` is `Bytes` (`bytes([])` for none). Connection-specific headers (`Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `Upgrade`) and a `TE` other than `trailers` are refused with an `Err` before anything is sent. `c.get(path, headers = [])` is a GET with no body. `c.request_within(clock, ms, method, path, headers, body)` gives up after `ms` milliseconds with `Err(Failed("http2: timed out after MS ms"))`, resetting the stream (CANCEL); the connection stays usable.
+- `http2.Response` has `status`, `headers` (`List[http.Header]`, lower-case names, the pseudo-headers left out), `body` (`Bytes`) and `trailers`, the header fields sent after the body (gRPC's `grpc-status`). `r.header(name)` and `r.trailer(name)` find one by name in any case. Informational (1xx) heads are passed over. An error status is a response like any other; `Err` is for a request that got no response.
+- Many tasks may use one client at once, each request a stream of its own on the one connection, its frames interleaved with the others'. A group's tasks cannot outlive it, so the client starts no task to read the connection: whichever task is waiting for a response reads for all of them and hands the reading on to another waiting task. A request whose task is cancelled resets its stream.
+- Flow control works both ways: a body is sent as the server's connection and stream windows allow (a body larger than the initial 65535-byte window waits for the server's `WINDOW_UPDATE`s), and what arrives is given back at once. SETTINGS are acknowledged and followed (`INITIAL_WINDOW_SIZE`, `MAX_FRAME_SIZE`), PINGs answered, padding removed, and header blocks in HEADERS and CONTINUATION frames decoded with HPACK (the `hpack` module below) against the server's dynamic table. Requests are encoded without adding to the table.
+- A server that resets a stream (RST_STREAM) fails that request: `Err(Failed("http2: the server reset the stream (CODE)"))`. A GOAWAY fails the requests above its last stream (`"http2: the server is going away (CODE: detail) and did not process the request"`, safe to send again on a new connection), lets those below it finish, and refuses new ones. A frame the protocol does not allow (too large, the wrong length, on the wrong stream, an HPACK block that does not decode, a header block interrupted, PUSH_PROMISE) is a connection error: the client sends GOAWAY, closes the connection, and every request on it is `Err(Failed("http2: ..."))` saying what was wrong. It never panics on what the server sends.
+- `c.close()` sends GOAWAY and closes the connection.
+- Not supported: server push (turned off), priorities (ignored), the server's `SETTINGS_MAX_CONCURRENT_STREAMS` (a request past it is one the server refuses), and h2c upgrade.
+
+### hpack
+
+HPACK, HTTP/2's header compression (RFC 7541), in Limen, as the `http2` module uses it. Pure.
+
+- `hpack.table(max = 4096) -> Table` is a dynamic table of at most `max` bytes. Each side of a connection keeps one table per direction; a `Table` is a value, so `encode` and `decode` return the table after the block alongside their result.
+- `hpack.decode(t, block, max_list = 262144) -> Result[(List[(Str, Str)], Table), Str]` decodes one header block: indexed fields, literals with and without indexing and never indexed, Huffman-coded strings, and table size updates (only at the start of a block, and never above the table's limit). A block that does not decode is an `Err` saying why (`"hpack: index 70 is not in the table"`, `"hpack: a string is cut short"`, `"hpack: bad padding at the end of a Huffman string"`, ...), as is a header list larger than `max_list` bytes counted as RFC 9113 counts them.
+- `hpack.encode(t, fields, huffman = true, index = true) -> (Bytes, Table)` encodes a block: a field the static table holds whole as its index, others as literals with a name index where one exists. With `index` they are added to the table; with `huffman` each string is Huffman-coded when that is no longer. It matches RFC 7541 Appendix C byte for byte.
+- `hpack.resize(t, max)` changes the table's size; the next `encode` starts with the size updates the peer needs.
+
+### grpc
+
+A gRPC client for unary calls, over `http2`, with messages in protobuf's wire format (`protobuf` above). Client only, and no streaming calls yet.
+
+```
+use grpc
+
+pub struct HelloRequest {
+    @field(1) name: Str,
+}
+
+pub struct HelloReply {
+    @field(1) message: Str,
+}
+
+let c = grpc.connect(root.net, "greeter.example.com:443")?
+let r: HelloReply = c.call("/helloworld.Greeter/SayHello", HelloRequest { name: "Ada" })?
+root.stdout.print(r.message)
+c.close()
+```
+
+- `grpc.connect(net, "host:port") -> Result[Client, IoError]` connects over TLS as `http2.connect` does (the certificate checked through `net`'s trust, `h2` agreed by ALPN), and `grpc.connect_plain(net, "host:port")` over plain TCP as `http2.connect_plain` does (h2c with prior knowledge, for servers inside a cluster). `c.close()` ends the connection; calls still waiting end `UNAVAILABLE`. Many tasks may make calls on one client at once, each a stream of its own.
+- `c.call(path, req, metadata = []) -> Result[Resp, Status]` calls the method at `path` (`"/package.Service/Method"`) with the message `req` and waits for the one message that answers it. It is a POST with `content-type: application/grpc` and `te: trailers`, then `metadata` (a `List[http.Header]`, sent as headers; the value of a name ending in `-bin` is sent as given, base64 already), and the body framed as gRPC frames a message: a byte 0 (not compressed), the length in four bytes, big-endian, and `protobuf.encode(req)`. `Req` and `Resp` are structs with `@field` numbers, as for `protobuf.encode` and `protobuf.decode`: the compiler writes `call` for each pair of types it is used with, so both must be known where it is used, `Resp` usually from the result's type (`let r: HelloReply = c.call(path, req)?`), or the call is E0212 ("`grpc.call` needs to know the type it converts here, and it is the type parameter `T`"), as is a type with no protobuf form ("`grpc.call` cannot convert `Bare`: field `id` of `Bare` has no `@field` number"). Metadata may not take gRPC's names or HTTP/2's (a name starting with `:` or `grpc-`, `content-type`, `te`, and the connection-specific ones): such a call is `INTERNAL` before anything is sent.
+- `c.call_within(clock, ms, path, req, metadata = [])` is `call` with a deadline: the server is told it (`grpc-timeout`, in milliseconds, or a coarser unit past eight digits), and a call still waiting after `ms` milliseconds on `clock` is `DEADLINE_EXCEEDED`, its stream reset; the connection stays usable. A deadline of 0 or less is `DEADLINE_EXCEEDED` before anything is sent.
+- `c.call_bytes(path, req, metadata = []) -> Result[Bytes, Status]` and `c.call_bytes_within(clock, ms, path, req, metadata = [])` are the same with the messages as `Bytes`, encoded and decoded by the caller.
+- `grpc.Status` has `code` (a `grpc.Code`), `message` (`Str`) and `details` (`Bytes`). `grpc.Code` has gRPC's seventeen codes, numbered 0 to 16 in this order: `Ok`, `Cancelled`, `Unknown`, `InvalidArgument`, `DeadlineExceeded`, `NotFound`, `AlreadyExists`, `PermissionDenied`, `ResourceExhausted`, `FailedPrecondition`, `Aborted`, `OutOfRange`, `Unimplemented`, `Internal`, `Unavailable`, `DataLoss`, `Unauthenticated` (written `grpc.NotFound` outside the module). `code.number()` is its number, `code.name()` its name as gRPC writes it (`NOT_FOUND`), and `grpc.code_of(n)` the code numbered `n`, `Unknown` for a number gRPC does not have. `status.message()` is `grpc: NOT_FOUND: no such item` (`grpc: NOT_FOUND` with no message), so a `Status` is an `Error` (section 4).
+- How a call ends: the status comes from the trailers, or from the headers when the response has no body (trailers-only). `grpc-status` `0` is a success, with the response's message; any other is `Err(Status)` with that code (a number gRPC does not have reads as `Unknown`), the message from `grpc-message`, percent-decoded, and the details from `grpc-status-details-bin`, base64-decoded (no bytes when it is missing or not base64). A response with no `grpc-status` is `Unknown`. An HTTP status other than 200 maps as gRPC's table does: 400 `Internal`, 401 `Unauthenticated`, 403 `PermissionDenied`, 404 `Unimplemented`, 429, 502, 503 and 504 `Unavailable`, any other `Unknown`, with the message "the server answered with HTTP status N". A request that got no response (`http2`'s `Err`: the connection failed or closed, the stream was reset, the server is going away) is `Unavailable` with that error's text. A successful status whose body is not exactly one message is `Internal` saying why ("the response holds no message", "the response holds more than one message", "the response's message is cut short: 2 of 9 bytes", "the response's message is compressed, and no compression was asked for"), as is a message that does not decode ("the response does not decode: ...", protobuf's error).
+- `grpc.frame(msg)` frames a message and `grpc.unframe(body)` reads the one message of a response's body, with the errors above. `grpc.decode_message(s)` percent-decodes `grpc-message` text, keeping a `%` not followed by two hex digits as it is, and `grpc.encode_message(s)` percent-encodes it as a server sends it (every byte outside printable ASCII, and `%`). `grpc.timeout(ms)` is the `grpc-timeout` value for a deadline.
+- Not yet: streaming calls (client, server and both), compression, a server, and channels over many connections (load balancing, name resolution, retries).
 
 ### websocket
 

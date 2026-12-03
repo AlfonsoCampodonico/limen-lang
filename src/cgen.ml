@@ -8,7 +8,8 @@ module I = Ir
 let sprintf = Printf.sprintf
 
 (* Set when the program calls something that may need TLS (Net.get,
-   Net.connect_tls, Net.trusting, Net.presenting, Listen.on_tls). The output
+   Net.connect_tls, Net.trusting, Net.presenting, Net.offering,
+   Listen.on_tls). The output
    then starts with
    [tls_marker], and Native links OpenSSL and pastes in the TLS core. *)
 let uses_tls = ref false
@@ -1249,6 +1250,9 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
     | "cap_connect_tls", _ -> uses_tls := true; io_result (sprintf "Cap_net_connect_tls(%s, %s)" (arg 0) (arg 1)) "(WCap*)r_.ptr"
     | "cap_trusting", _ -> uses_tls := true; io_result (sprintf "Cap_net_trusting(%s, %s)" (arg 0) (arg 1)) "(WCap*)r_.ptr"
     | "cap_presenting", _ -> uses_tls := true; io_result (sprintf "Cap_net_presenting(%s, %s, %s)" (arg 0) (arg 1) (arg 2)) "(WCap*)r_.ptr"
+    | "cap_offering", TCap Net -> uses_tls := true; io_result (sprintf "Cap_net_offering(%s, %s)" (arg 0) (arg 1)) "(WCap*)r_.ptr"
+    | "cap_offering", _ -> io_result (sprintf "Cap_listen_offering(%s, %s)" (arg 0) (arg 1)) "(WCap*)r_.ptr"
+    | "cap_protocol", _ -> set (sprintf "Cap_conn_protocol(%s)" (arg 0))
     | "cap_on_tls", _ ->
       uses_tls := true;
       io_result (sprintf "Cap_listen_on_tls(%s, %s, %s, %s)" (arg 0) (arg 1) (arg 2) (arg 3)) "(WCap*)r_.ptr"

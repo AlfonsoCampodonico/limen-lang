@@ -15,9 +15,11 @@
    without Homebrew), or, through a Net made with `trusting`, against the
    certificates it was given only (a VTlsClient), and its name or IP
    address against the host that was dialled. Through a Net made with
-   `presenting`, a client shows a certificate when the server asks for one.
-   Servers do not ask for client certificates. TLS 1.2 is the minimum both
-   ways. */
+   `presenting`, a client shows a certificate when the server asks for one,
+   and through one made with `offering` it offers application protocols
+   (ALPN); a server given protocols picks the first of its own the client
+   offers. Servers do not ask for client certificates. TLS 1.2 is the
+   minimum both ways. */
 #include <limits.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -121,10 +123,11 @@ static void vtls_client_init(void) {
 }
 
 /* A client context of a Net's own, in place of the default one: made by
-   `trusting` (its own trust store, nothing from the environment) or
-   `presenting` (a certificate and key to show a server that asks). Each
-   call makes a new one from the parts of the one it was called on, so
-   `trusting` keeps the identity and `presenting` keeps the trust. Shared by
+   `trusting` (its own trust store, nothing from the environment),
+   `presenting` (a certificate and key to show a server that asks) or
+   `offering` (application protocols to offer, ALPN). Each call makes a new
+   one from the parts of the one it was called on, so each keeps what the
+   others set. Shared by
    reference count between the Nets that hold it and the Conns opened
    through them (for start_tls); a session keeps the SSL_CTX itself (SSL_new
    counts it), so dropping the last holder never pulls it from under a live
@@ -136,6 +139,8 @@ typedef struct VTlsClient {
   X509 *cert;          /* `presenting`: the leaf, or NULL */
   STACK_OF(X509) *chain;   /* its intermediates, or NULL */
   EVP_PKEY *key;       /* its private key, or NULL */
+  unsigned char *alpn; /* `offering`: the protocols, in ALPN's wire form (each name after its length byte), or NULL */
+  unsigned alpn_len;
 } VTlsClient;
 
 static inline VTlsClient *vtls_client_dup(VTlsClient *c) {
@@ -147,6 +152,7 @@ static void vtls_client_free(VTlsClient *c) {
   X509_free(c->cert);
   sk_X509_pop_free(c->chain, X509_free);
   EVP_PKEY_free(c->key);
+  free(c->alpn);
   SSL_CTX_free(c->ctx);
   free(c);
 }
@@ -170,10 +176,12 @@ static X509_STORE *vtls_parent_trust(const VTlsClient *from, char *err, size_t e
   return SSL_CTX_get_cert_store(vtls_client_ctx);
 }
 
-/* A client context that verifies against trust and, when cert is set,
-   presents cert, chain and key. It takes references of its own to all of
-   them. NULL with err set on failure. */
-static VTlsClient *vtls_client_make(X509_STORE *trust, X509 *cert, STACK_OF(X509) *chain, EVP_PKEY *key, char *err, size_t en) {
+/* A client context that verifies against trust, when cert is set presents
+   cert, chain and key, and when alpn_len is not 0 offers the protocols in
+   alpn (wire form). It takes references (and a copy of alpn) of its own.
+   NULL with err set on failure. */
+static VTlsClient *vtls_client_make(X509_STORE *trust, X509 *cert, STACK_OF(X509) *chain, EVP_PKEY *key,
+                                    const unsigned char *alpn, unsigned alpn_len, char *err, size_t en) {
   SSL_CTX *c = SSL_CTX_new(TLS_client_method());
   VTlsClient *v = c ? (VTlsClient *)calloc(1, sizeof *v) : NULL;
   if (!v) { if (c) SSL_CTX_free(c); vtls_queue_err(err, en, "cannot set up TLS"); return NULL; }
@@ -183,6 +191,13 @@ static VTlsClient *vtls_client_make(X509_STORE *trust, X509 *cert, STACK_OF(X509
   X509_STORE_up_ref(trust); X509_STORE_up_ref(trust);
   SSL_CTX_set_cert_store(c, trust);
   v->trust = trust;
+  if (alpn_len) {
+    v->alpn = (unsigned char *)malloc(alpn_len);
+    /* SSL_CTX_set_alpn_protos returns 0 on success */
+    if (!v->alpn || SSL_CTX_set_alpn_protos(c, alpn, alpn_len) != 0) { vtls_client_free(v); vtls_queue_err(err, en, "cannot set the protocols to offer"); return NULL; }
+    memcpy(v->alpn, alpn, alpn_len);
+    v->alpn_len = alpn_len;
+  }
   if (cert) {
     X509_up_ref(cert); v->cert = cert;
     EVP_PKEY_up_ref(key); v->key = key;
@@ -241,7 +256,8 @@ static VTlsClient *vtls_trusting(const VTlsClient *from, const char *pem, size_t
                       : "tls: no PEM certificate in the CA text");
     return NULL;
   }
-  VTlsClient *v = vtls_client_make(st, from ? from->cert : NULL, from ? from->chain : NULL, from ? from->key : NULL, err, en);
+  VTlsClient *v = vtls_client_make(st, from ? from->cert : NULL, from ? from->chain : NULL, from ? from->key : NULL,
+                                   from ? from->alpn : NULL, from ? from->alpn_len : 0, err, en);
   X509_STORE_free(st);   /* v holds its own references */
   return v;
 }
@@ -284,11 +300,24 @@ static VTlsClient *vtls_presenting(const VTlsClient *from, const char *cert, siz
   }
   VTlsClient *v = NULL;
   if (why) snprintf(err, en, "%s", why);
-  else v = vtls_client_make(trust, leaf, sk_X509_num(chain) > 0 ? chain : NULL, k, err, en);
+  else v = vtls_client_make(trust, leaf, sk_X509_num(chain) > 0 ? chain : NULL, k,
+                            from ? from->alpn : NULL, from ? from->alpn_len : 0, err, en);
   X509_free(leaf);
   sk_X509_pop_free(chain, X509_free);
   EVP_PKEY_free(k);
   return v;
+}
+
+/* `net.offering(protocols)` on a Net whose context is from (NULL: the
+   default): a client context with from's trust and certificate that offers
+   the protocols in wire (ALPN's wire form, each name after a byte with its
+   length; n bytes, none when n is 0). NULL
+   with err set on failure. */
+static VTlsClient *vtls_offering(const VTlsClient *from, const unsigned char *wire, size_t n, char *err, size_t en) {
+  ERR_clear_error();
+  X509_STORE *trust = vtls_parent_trust(from, err, en);
+  if (!trust) return NULL;
+  return vtls_client_make(trust, from ? from->cert : NULL, from ? from->chain : NULL, from ? from->key : NULL, wire, (unsigned)n, err, en);
 }
 
 static VTls *vtls_new(SSL_CTX *ctx, int fd, int server, char *err, size_t en) {
@@ -305,8 +334,9 @@ static VTls *vtls_new(SSL_CTX *ctx, int fd, int server, char *err, size_t en) {
 
 /* A client session on connected socket fd that will check the certificate
    against host: a DNS name (also sent as SNI) or an IP address. With a
-   VTlsClient (a trusting Net's), its context; else the default one. */
-static VTls *vtls_client(const VTlsClient *with, int fd, const char *host, char *err, size_t en) {
+   VTlsClient (a Net's own), its context; else the default one. offer 0
+   leaves out the context's protocols (Net.get speaks HTTP/1.1 only). */
+static VTls *vtls_client(const VTlsClient *with, int fd, const char *host, int offer, char *err, size_t en) {
   SSL_CTX *ctx;
   if (with) ctx = with->ctx;
   else {
@@ -329,13 +359,56 @@ static VTls *vtls_client(const VTlsClient *with, int fd, const char *host, char 
     SSL_free(t->ssl); pthread_mutex_destroy(&t->mu); free(t);
     return NULL;
   }
+  /* an empty list clears what the session took from its context (1.1.1
+     reports that as a failure, though it clears it) */
+  if (!offer && with && with->alpn_len) { (void)SSL_set_alpn_protos(t->ssl, NULL, 0); ERR_clear_error(); }
   return t;
 }
 
+/* The protocol the handshake agreed on (ALPN), copied into out (at most
+   256 bytes); its length, 0 when none was. */
+static int vtls_protocol(VTls *t, char *out) {
+  const unsigned char *p = NULL;
+  unsigned n = 0;
+  pthread_mutex_lock(&t->mu);
+  SSL_get0_alpn_selected(t->ssl, &p, &n);
+  if (p && n) memcpy(out, p, n); else n = 0;
+  pthread_mutex_unlock(&t->mu);
+  return (int)n;
+}
+
+/* A server context's protocols (ALPN wire form), kept in the context's ex
+   data so they live as long as it does, sessions included. */
+typedef struct VTlsAlpn { unsigned len; unsigned char data[]; } VTlsAlpn;
+static int vtls_alpn_index = -1;
+static pthread_once_t vtls_alpn_once = PTHREAD_ONCE_INIT;
+static void vtls_alpn_free(void *parent, void *ptr, CRYPTO_EX_DATA *ad, int idx, long argl, void *argp) {
+  (void)parent; (void)ad; (void)idx; (void)argl; (void)argp;
+  free(ptr);
+}
+static void vtls_alpn_init(void) { vtls_alpn_index = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, vtls_alpn_free); }
+
+/* The server's choice: the first of its own protocols that the client
+   offers; with none in common, no protocol (the handshake goes on). */
+static int vtls_alpn_select(SSL *s, const unsigned char **out, unsigned char *outlen, const unsigned char *in, unsigned int inlen, void *arg) {
+  (void)s;
+  const VTlsAlpn *a = (const VTlsAlpn *)arg;
+  for (unsigned i = 0; i < a->len; i += 1u + a->data[i]) {
+    unsigned n = a->data[i];
+    for (unsigned j = 0; j < inlen; j += 1u + in[j]) {
+      unsigned m = in[j];
+      if (j + 1 + m > inlen) break;
+      if (m == n && memcmp(in + j + 1, a->data + i + 1, n) == 0) { *out = in + j + 1; *outlen = (unsigned char)m; return SSL_TLSEXT_ERR_OK; }
+    }
+  }
+  return SSL_TLSEXT_ERR_NOACK;
+}
+
 /* A server context from PEM text: the certificate (then any intermediate
-   certificates of its chain) and its private key. NULL with err set if they
-   cannot be used. */
-static SSL_CTX *vtls_server_ctx(const char *cert, size_t cl, const char *key, size_t kl, char *err, size_t en) {
+   certificates of its chain) and its private key, agreeing on the first of
+   the protocols in alpn (wire form, an bytes; none when an is 0) that a
+   client offers. NULL with err set if they cannot be used. */
+static SSL_CTX *vtls_server_ctx(const char *cert, size_t cl, const char *key, size_t kl, const unsigned char *alpn, size_t an, char *err, size_t en) {
   ERR_clear_error();
   if (cl > INT32_MAX || kl > INT32_MAX) { snprintf(err, en, "tls: the certificate or key is too large"); return NULL; }
   SSL_CTX *c = SSL_CTX_new(TLS_server_method());
@@ -360,6 +433,14 @@ static SSL_CTX *vtls_server_ctx(const char *cert, size_t cl, const char *key, si
     SSL_CTX_free(c); ERR_clear_error();
     snprintf(err, en, "tls: the private key does not match the certificate");
     return NULL;
+  }
+  if (an) {
+    pthread_once(&vtls_alpn_once, vtls_alpn_init);
+    VTlsAlpn *a = (VTlsAlpn *)malloc(sizeof *a + an);
+    if (!a || vtls_alpn_index < 0 || SSL_CTX_set_ex_data(c, vtls_alpn_index, a) != 1) { free(a); SSL_CTX_free(c); vtls_queue_err(err, en, "cannot set the protocols to offer"); return NULL; }
+    a->len = (unsigned)an;
+    memcpy(a->data, alpn, an);
+    SSL_CTX_set_alpn_select_cb(c, vtls_alpn_select, a);
   }
   return c;
 }

@@ -258,8 +258,14 @@ kubeconfig.
   publishing the package.
 - gRPC, for the APIs that speak it. Protobuf is done: `@field(n)` on struct
   fields and enum variants, and `protobuf.encode` and `protobuf.decode`
-  written by the compiler (section 19 of SPEC.md). Next: HTTP/2, with ALPN
-  on TLS connections, then a gRPC client on it.
+  written by the compiler (section 19 of SPEC.md). HTTP/2 is done: ALPN on
+  TLS connections (`Net.offering`, `Listen.offering`, `Conn.protocol`), the
+  `hpack` module, and the `http2` client, over TLS or h2c, with flow
+  control, trailers and many concurrent streams on one connection. The
+  gRPC client is done: the `grpc` module's unary calls, `c.call` and
+  `c.call_within`, written by the compiler for each pair of message types,
+  with status and message from the trailers and deadlines through `Clock`.
+  Next: streaming calls, then a gRPC server.
 
 ## 0.9: installing and sharing
 
