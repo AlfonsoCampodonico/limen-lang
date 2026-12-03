@@ -4552,7 +4552,7 @@ fn main(root: Root) {
          (result (Lsp.handle st (req "textDocument/hover" (J.Obj [ ("textDocument", J.Obj [ ("uri", J.String key_uri) ]); ("position", J.Obj [ ("line", J.Int kl); ("character", J.Int kc) ]) ]))))
          [ "contents"; "value" ])
   in
-  ok "lsp-hover-field-key" (key_hover = "```limen\n@key(\"current-context\") current_context: Str\n```") key_hover;
+  ok "lsp-hover-field-key" (key_hover = "```limen\ncurrent_context: Str @key(\"current-context\")\n```") key_hover;
   let attr_uri = "file:///tmp/lsp-field-attr.lmn" in
   let attr_doc = "struct Config {\n    @key(\"current-context\") @deprecated(\"use ctx\") current_context: Str,\n}\n\n@deprecated(\"use g\")\nfn f() {}\n\nfn main(root: Root) {\n    let c = Config { current_context: \"a\" }\n    root.stdout.print(c.current_context)\n}\n" in
   ignore (Lsp.handle st (note "textDocument/didOpen" (J.Obj [ ("textDocument", J.Obj [ ("uri", J.String attr_uri); ("text", J.String attr_doc) ]) ])));
@@ -4564,7 +4564,7 @@ fn main(root: Root) {
          [ "contents"; "value" ])
   in
   let h = hover_at attr_doc "current_context: Str" in
-  ok "lsp-hover-field-attr" (h = "```limen\n@key(\"current-context\") @deprecated(\"use ctx\") current_context: Str\n```") h;
+  ok "lsp-hover-field-attr" (h = "```limen\ncurrent_context: Str @key(\"current-context\") @deprecated(\"use ctx\")\n```") h;
   let h = hover_at attr_doc "f() {}" in
   ok "lsp-hover-fn-deprecated" (Interp_util.find_sub h "@deprecated(\"use g\")\nfn f" 0 <> None) h;
   (* a check parses again only the files whose text changed; a change to a
@@ -14931,10 +14931,10 @@ fn main(root: Root) {
           "@deprecated(\"use g\")\npub fn f() {}\n\npub struct S {\n    @key(\"k\") x: Int,\n    y: Int as \"why\",\n}\n\npub enum E {\n    @deprecated(\"use B\") A,\n    B,\n}\n" ]
   in
   ok "doc-deprecated" (Interp_util.find_sub depmd "@deprecated(\"use g\")\npub fn f()" 0 <> None) depmd;
-  ok "doc-key-attr" (Interp_util.find_sub depmd "@key(\"k\") x: Int" 0 <> None && Interp_util.find_sub depmd "@key(\"why\") y: Int" 0 <> None) depmd;
+  ok "doc-key-attr" (Interp_util.find_sub depmd "x: Int @key(\"k\")" 0 <> None && Interp_util.find_sub depmd "y: Int @key(\"why\")" 0 <> None) depmd;
   (let md = Doc.markdown [ Doc.load_source "da" "da.lmn" "// Loads it.\n@deprecated(\"x\")\npub fn h() {}\n" ] in
    ok "doc-comment-above-attr" (Interp_util.find_sub md "Loads it." 0 <> None) md);
-  ok "doc-variant-deprecated" (Interp_util.find_sub depmd "@deprecated(\"use B\") A" 0 <> None) depmd;
+  ok "doc-variant-deprecated" (Interp_util.find_sub depmd "A @deprecated(\"use B\")" 0 <> None) depmd;
   let mdtext = Doc.markdown [ md ] in
   let has s = Interp_util.find_sub mdtext s 0 <> None in
   ok "doc-markdown"
@@ -15054,16 +15054,17 @@ fn main(root: Root) {
   let canonical name src = fmt_case name src src in
   (* attributes: an item's on its own line above it, a field's or variant's on its line *)
   fmt_case "fmt-attr-item" "@deprecated(\"x\")  pub fn f() {}\nfn main() {}\n" "@deprecated(\"x\")\npub fn f() {}\n\nfn main() {}\n";
-  fmt_case "fmt-attr-field" "struct S {\n    @key(\"k\")\n    x: Int,\n    @deprecated(\"d\")   @key(\"m\") y: Int,\n}\n" "struct S {\n    @key(\"k\") x: Int,\n    @key(\"m\") @deprecated(\"d\") y: Int,\n}\n";
+  fmt_case "fmt-attr-field" "struct S {\n    @key(\"k\")\n    x: Int,\n    @deprecated(\"d\")   @key(\"m\") y: Int,\n}\n" "struct S {\n    x: Int @key(\"k\"),\n    y: Int @key(\"m\") @deprecated(\"d\"),\n}\n";
+  fmt_case "fmt-attr-after" "struct S {\n    @field(1) x: Int   @deprecated(\"d\") @key(\"a}b\") // why\n    y: Int @key(\"}\") }\n\nenum E {\n    A @deprecated(\"}\")   @field(2) // one\n    B(Int) @deprecated(\"}\") }\n" "struct S {\n    x: Int @key(\"a}b\") @field(1) @deprecated(\"d\"),  // why\n    y: Int @key(\"}\"),\n}\n\nenum E {\n    A @field(2) @deprecated(\"}\"),  // one\n    B(Int) @deprecated(\"}\"),\n}\n";
   fmt_case "fmt-attr-comments" "// above\n@deprecated(\"x\")\n// between\nfn f() {}\n" "// above\n@deprecated(\"x\")\n// between\nfn f() {}\n";
-  fmt_case "fmt-attr-variant" "enum E {\n    @deprecated(\"x\") A,\n    B,\n}\n" "enum E {\n    @deprecated(\"x\") A,\n    B,\n}\n";
-  canonical "fmt-attr-escapes" "@deprecated(\"say \\\"no\\\" \\u{e9}\")\nstruct S {\n    @key(\"a\\\\b\") x: Int,\n}\n";
+  fmt_case "fmt-attr-variant" "enum E {\n    @deprecated(\"x\") A,\n    B,\n}\n" "enum E {\n    A @deprecated(\"x\"),\n    B,\n}\n";
+  canonical "fmt-attr-escapes" "@deprecated(\"say \\\"no\\\" \\u{e9}\")\nstruct S {\n    x: Int @key(\"a\\\\b\"),\n}\n";
   canonical "fmt-attr-foreign" "foreign \"c\" {\n    @deprecated(\"use g\")\n    pub fn f() -> Int32\n    pub fn g() -> Int32\n}\n";
-  fmt_case "fmt-as-to-key" "struct S {\n    x: Int as \"k\",\n}\n" "struct S {\n    @key(\"k\") x: Int,\n}\n";
+  fmt_case "fmt-as-to-key" "struct S {\n    x: Int as \"k\",\n}\n" "struct S {\n    x: Int @key(\"k\"),\n}\n";
   fmt_case "fmt-repeated-field-keys"
-    "struct S {\n    z: Int as \"p\",\n    z: Int as \"q\",\n    @key(\"r\") z: Int,\n    z: Int,\n    @field(1) n: Int,\n    @field(2) n: Int,\n}\n"
-    "struct S {\n    @key(\"p\") z: Int,\n    @key(\"q\") z: Int,\n    @key(\"r\") z: Int,\n    z: Int,\n    @field(1) n: Int,\n    @field(2) n: Int,\n}\n";
-  fmt_case "fmt-as-to-key-comment" "struct S {\n    x: Int as \"k\" // the key\n    y: Int\n}\n" "struct S {\n    @key(\"k\") x: Int,  // the key\n    y: Int,\n}\n";
+    "struct S {\n    z: Int as \"p\",\n    z: Int as \"q\",\n    @key(\"r\") z: Int,\n    z: Int,\n    @field(1) n: Int,\n    @field(2) n: Int,\n    n: Int,\n    n: Int @field(3) @deprecated(\"a, b\")\n    @deprecated(\"c\") n: Int\n}\n\nenum E {\n    A,\n    A @field(1)\n    @field(2) A,\n    A @deprecated(\"}\") }\n"
+    "struct S {\n    z: Int @key(\"p\"),\n    z: Int @key(\"q\"),\n    z: Int @key(\"r\"),\n    z: Int,\n    n: Int @field(1),\n    n: Int @field(2),\n    n: Int,\n    n: Int @field(3) @deprecated(\"a, b\"),\n    n: Int @deprecated(\"c\"),\n}\n\nenum E {\n    A,\n    A @field(1),\n    A @field(2),\n    A @deprecated(\"}\"),\n}\n";
+  fmt_case "fmt-as-to-key-comment" "struct S {\n    x: Int as \"k\" // the key\n    y: Int\n}\n" "struct S {\n    x: Int @key(\"k\"),  // the key\n    y: Int,\n}\n";
   canonical "fmt-attr-blank-before" "fn a() {}\n\n// about b\n@deprecated(\"x\")\nfn b() {}\n";
   canonical "fmt-comment-chain"
     "fn main(root: Root) {\n    let n = [1, 2, 3]\n        // keep the odd ones\n        .filter(|x| x % 2 == 1)  // odd\n        .map(|x| x * 10)\n    root.stdout.print(\"{n}\")\n}\n";
@@ -17674,7 +17675,7 @@ Err("`spec.resourceVersion`: expected a string, found a sequence")
    (* `as` on the next line is a field named `as` *)
    out "field-key-plain-as-field" "struct S {\n    x: Int\n    as: Int\n}\n\nfn main(root: Root) {\n    let s = S { x: 1, as: 2 }\n    root.stdout.print(\"{s.x} {s.as}\")\n}\n" "1 2\n";
    (let src = "struct S {\n    current_context: Str   as   \"current-context\",\n    b: Int as \"a}b\" // after\n    c: Int as \"q\\\"t\", d: Int }\n" in
-    let want = "struct S {\n    @key(\"current-context\") current_context: Str,\n    @key(\"a}b\") b: Int,  // after\n    @key(\"q\\\"t\") c: Int,\n    d: Int,\n}\n" in
+    let want = "struct S {\n    current_context: Str @key(\"current-context\"),\n    b: Int @key(\"a}b\"),  // after\n    c: Int @key(\"q\\\"t\"),\n    d: Int,\n}\n" in
     let got = try Fmt.format ~file:"field-key-fmt.lmn" src with Diag.Fatal d -> "error: " ^ d.message in
     ok "field-key-fmt" (got = want) (sprintf "got:\n%s\nwant:\n%s" got want);
     ok "field-key-fmt-idempotent" (try Fmt.format ~file:"field-key-fmt2.lmn" got = got with Diag.Fatal _ -> false) "not idempotent";
@@ -17701,6 +17702,17 @@ Err("`spec.resourceVersion`: expected a string, found a sequence")
    says "attr-bare-at" "@\nfn f() {}\nfn main() {}\n" "E0003" "";
    says "attr-space" "@ deprecated(\"x\")\nfn f() {}\nfn main() {}\n" "E0003" "";
    errs "attr-before-pub-and-on-method" "struct P { x: Int }\n@deprecated(\"use y\")\npub fn x2(self: P) -> Int {\n    self.x\n}\nfn main() {}\n" [];
+   (* after the type or the variant, on its line, they say the same *)
+   out "attr-after"
+     "use json\n\nstruct M {\n    resource_version: Str @key(\"resourceVersion\"),\n    tags: List[Str] @key(\"t\") @deprecated(\"x\")\n    @key(\"n\") name: Str\n    @key(\"b\") both: Int @deprecated(\"y\"), one: Int @key(\"o\") }\n\nenum E {\n    A @deprecated(\"x\"),\n    B(Int) @deprecated(\"y\")\n    @deprecated(\"z\") C\n}\n\nfn main(root: Root) {\n    root.stdout.print(json.encode(M { resource_version: \"7\", tags: [], name: \"a\", both: 1, one: 2 }))\n    root.stdout.print(\"{[A, B(1), C]}\")\n}\n"
+     "{\"resourceVersion\":\"7\",\"t\":[],\"n\":\"a\",\"b\":1,\"o\":2}\n[A, B(1), C]\n";
+   says "attr-after-twice" "struct S {\n    @key(\"a\") x: Int @key(\"b\"),\n}\nfn main() {}\n" "E0127" "`@key` is given twice";
+   says "attr-after-and-as" "struct S {\n    x: Int as \"b\" @key(\"a\"),\n}\nfn main() {}\n" "E0127" "";
+   says "attr-after-embedded" "struct U { x: Int }\nstruct A {\n    U @key(\"u\"),\n}\nfn main() {}\n" "E0126" "";
+   says "attr-after-payload" "enum E {\n    A(Int) @field(1),\n}\nfn main() {}\n" "E0126" "";
+   says "attr-after-unknown" "struct S {\n    x: Int @kye(\"a\"),\n}\nfn main() {}\n" "E0125" "did you mean `key`?";
+   (* the next line's attribute is the next field's, the last line's no field's *)
+   says "attr-after-next-line" "struct S {\n    a: Int\n    @key(\"b\")\n}\nfn main() {}\n" "E0003" "";
    (* W0004: `as "key"` is the old way to write `@key("key")` *)
    errs "as-key-warns" "struct S {\n    x: Int as \"k\",\n}\nfn main() {}\n" [ "W0004" ];
    says "as-key-says" "struct S {\n    x: Int as \"k\",\n}\nfn main() {}\n" "W0004" "`as \"k\"` is now written `@key(\"k\")`";
@@ -17709,7 +17721,7 @@ Err("`spec.resourceVersion`: expected a string, found a sequence")
     let fixed = apply_fixes src ds in
     let _, ds2, _ = compile "as-key-fixed" fixed in
     ok "as-key-fix"
-      (codes ds2 = [] && Interp_util.find_sub fixed "@key(\"k-1\") x: Int," 0 <> None && Interp_util.find_sub fixed "@key(\"q\\\"t\") y: List[Int]," 0 <> None)
+      (codes ds2 = [] && Interp_util.find_sub fixed "x: Int @key(\"k-1\")," 0 <> None && Interp_util.find_sub fixed "y: List[Int] @key(\"q\\\"t\")," 0 <> None)
       fixed);
    errs "key-attr-no-w0004" "struct S {\n    @key(\"k\") x: Int,\n}\nfn main() {}\n" [];
    errs ~modules:[] "kube-no-warnings" "use kube\nfn main() {}\n" [];
@@ -18012,11 +18024,11 @@ fn main(root: Root) {
     attr "field-payload" "enum E {\n    @field(1) A(Int),\n}\n" "E0126" "`@field` goes on a variant without a payload";
     attr "field-on-fn" "@field(1)\nfn f() {}\n" "E0126" "`@field` goes on a struct field or an enum variant";
     attr "field-on-struct" "@field(1)\nstruct A {\n    a: Int,\n}\n" "E0126" "`@field` goes on a struct field or an enum variant";
-    attr "field-embedded" "struct U {\n    a: Int,\n}\n\nstruct A {\n    @field(1) U,\n}\n" "E0126" "give it a field name to number it, as in `@field(1) u: U`";
+    attr "field-embedded" "struct U {\n    a: Int,\n}\n\nstruct A {\n    @field(1) U,\n}\n" "E0126" "give it a field name to number it, as in `u: U @field(1)`";
     attr "field-misspelt" "struct A {\n    @feild(1) a: Int,\n}\n" "E0125" "did you mean `field`?";
     errs "field-unused" "struct A {\n    @field(1) a: Int,\n    @key(\"b\") @field(2) @deprecated(\"use a\") b: Int,\n}\n\nenum E {\n    A,\n    @field(7) B,\n}\n\nfn main() {}\n" [];
     (let src = "enum E {\n    @deprecated(\"x\")   @field(3) A,\n}\n\nstruct S {\n    @deprecated(\"y\") @field(1)   @key(\"k\") a: Int,\n}\n" in
-     let want = "enum E {\n    @field(3) @deprecated(\"x\") A,\n}\n\nstruct S {\n    @key(\"k\") @field(1) @deprecated(\"y\") a: Int,\n}\n" in
+     let want = "enum E {\n    A @field(3) @deprecated(\"x\"),\n}\n\nstruct S {\n    a: Int @key(\"k\") @field(1) @deprecated(\"y\"),\n}\n" in
      let got = try Fmt.format ~file:"field-fmt.lmn" src with Diag.Fatal d -> "error: " ^ d.message in
      ok "field-fmt" (got = want) (sprintf "got:\n%s\nwant:\n%s" got want);
      check_fmt "field-fmt" src ()));
