@@ -245,7 +245,7 @@ let p = a.add(b).add(c)
 - A file can add methods to `Int`, `Float`, `Bool`, `Str`, `Bytes`, `List[T]`, `Map[K, V]`, `Option[T]`, `Result[T, E]` and `IoError`: `fn shout(self: Str) -> Str { self.to_upper() + "!" }` makes `"hi".shout()` work **in that file only**. Built-in types belong to no module, so this keeps two modules' helpers from clashing; such a method cannot be `pub` (E0110), and it cannot reuse the name of a built-in method (E0106). Export a plain function to share it. Methods added this way do not count toward interfaces, and capabilities, channels and arrays cannot get methods.
 - A method is only called with a dot: `p.add(q)`, never `add(p, q)`. Its name does not clash with a plain function or with methods of other types, so `fn area(self: Circle)` and `fn area(self: Rect)` can both exist.
 - Methods take `self` by value like any parameter; to "change" a value, return the new one, or declare it `mut self`. `fn add(mut self: Buf, x: Int) { self.items.push(x) }` changes the value it is called on, which must be a `mut` place, as for `push`: `buf.add(1)`, with no marker on the receiver. The receiver counts as a `mut` argument of the call (E0214). Such a method satisfies an interface method declared `mut self`, and no other: the `mut` markers of a method and of the interface's method must be the same, `self` included (E0111, Interfaces below).
-- A method without the call is a value: `p.add` is a function that calls `add` on `p`, the same as `|q| p.add(q)`. Like a closure, it holds a copy of `p` taken when `p.add` is evaluated, so `[a, b].map(origin.add)` works and later changes to `p` do not reach it. This works for every method that can be called with a dot: user methods, `dyn` and interface-bounded methods, and built-in ones (`let say = out.print`), except `push`, `remove` and methods declared `mut self`, which change their receiver (E0215). A method whose other parameters are `mut` is a value of a type that marks them: for `fn count(self: Buf, mut n: Int) -> Int`, `b.count` has type `fn(mut Int) -> Int`. (It is `p.add`, as in Go and Swift, and not `Point.add`: the value already knows its type, and `Name.x` is taken by enum variants and modules.)
+- A method without the call is a value: `p.add` is a function that calls `add` on `p`, the same as `|q| p.add(q)`. Like a closure, it holds a copy of `p` taken when `p.add` is evaluated, so `[a, b].map(origin.add)` works and later changes to `p` do not reach it. This works for every method that can be called with a dot: user methods, `dyn` and interface-bounded methods, and built-in ones (`let say = out.print`), except `push`, `truncate`, `pop`, `remove` and methods declared `mut self`, which change their receiver (E0215). A method whose other parameters are `mut` is a value of a type that marks them: for `fn count(self: Buf, mut n: Int) -> Int`, `b.count` has type `fn(mut Int) -> Int`. (It is `p.add`, as in Go and Swift, and not `Point.add`: the value already knows its type, and `Name.x` is taken by enum variants and modules.)
 - In a module, only `pub fn` methods can be called from other modules (E0402).
 
 ### Interfaces
@@ -282,7 +282,7 @@ fn fill[T: Sink](mut t: T) {
 }
 ```
 
-  `fn write(mut self: Buf, s: Str)` satisfies `write`, and a `write` that takes `self` does not; `fn count(self: Buf, n: Int) -> Int` does not satisfy `count`. Built-in methods count as taking `self`, so `push` and `remove` satisfy no interface method. Calling a `mut self` method on a bounded value changes that value, which must be a `mut` place (E0205), as for a struct's method: `fill` takes `mut t: T`. A `mut` argument is passed as to any method (section 4).
+  `fn write(mut self: Buf, s: Str)` satisfies `write`, and a `write` that takes `self` does not; `fn count(self: Buf, n: Int) -> Int` does not satisfy `count`. Built-in methods count as taking `self`, so `push`, `truncate`, `pop` and `remove` satisfy no interface method. Calling a `mut self` method on a bounded value changes that value, which must be a `mut` place (E0205), as for a struct's method: `fill` takes `mut t: T`. A `mut` argument is passed as to any method (section 4).
 - Two bounds are built in and have no methods. `Ordered`: the type has `<` (section 5), so `fn lowest[T: Ordered](xs: List[T])` can compare items and call `xs.min()` or `xs.sort()`. `Key`: the type can be a map key (`Int`, `Str`, `Bytes`, `Bool`, and tuples, structs and enums of them), so `fn index[K: Key, V](xs: List[V], key: fn(V) -> K) -> Map[K, V]` can build a map keyed by `K`; keys are ordered too, so `Key` includes `Ordered`. A type that is not ordered or not a key is E0111 at the call. They cannot be `dyn`, and no interface can take their names.
 - Code is generated separately for each type used, so a call through an interface costs the same as a direct call.
 - An interface is not a type: `fn f(s: Shape)` is E0102; write `fn f[T: Shape](s: T)`. A list holds one type, so `List[T]` cannot mix `Circle` and `Square` values.
@@ -1312,7 +1312,7 @@ if resp.status == 200 {
 
 ## 11. Built-in methods
 
-Methods take the receiver by value and never modify it, except `push` and `remove`, which need a `mut` place. Those two satisfy no interface method, even one declared `mut self` (section 4); a built-in type satisfies interfaces through its other methods.
+Methods take the receiver by value and never modify it, except `push`, `truncate`, `pop` and `remove`, which need a `mut` place. Those satisfy no interface method, even one declared `mut self` (section 4); a built-in type satisfies interfaces through its other methods.
 
 ### Str
 
@@ -1386,6 +1386,8 @@ A read or a `put_` that does not fit inside the bytes panics with `4 bytes at of
 | `len()`, `is_empty()` | `Int`, `Bool` |
 | `get(i)`, `first()`, `last()` | `Option[T]` |
 | `push(x)` | `()`, appends in place: a built-in `mut self` method, so the list must be a `mut` place (section 4) |
+| `pop()` | `Option[T]`, takes the last item off in place, `None` when empty; O(1), and a `mut` place as for `push` |
+| `truncate(n)` | `()`, keeps the first `n` items in place, a `mut` place as for `push`; panics when `n` is negative or above the length ("cannot truncate a list of length 3 to 5"). The list keeps its room, so pushing after it does not allocate |
 | `contains(x)` | `Bool` |
 | `reverse()`, `take(n)`, `skip(n)` | `List[T]`; `take` and `skip` clamp out-of-range counts |
 | `sort()` | `List[T]`, stable, in the order of `<`; `T` must be ordered (section 5) |
@@ -1412,6 +1414,8 @@ A read or a `put_` that does not fit inside the bytes panics with `4 bytes at of
 | `group_by(key)` | `Map[K, List[T]]`, the items by `key(x)`, keys in order of first appearance; the key must be a map key type |
 | `count_by(key)` | `Map[K, Int]`, how many items have each key |
 | `tally()` | `Map[T, Int]`, how many times each item occurs: `"hello".chars().tally()` is `{"h": 1, "e": 1, "l": 2, "o": 1}` |
+| `binary_search(x)` | `Option[Int]`, the index of the first item equal to `x` in a list sorted by `<`, in O(log n); on a list that is not sorted the answer means nothing |
+| `partition_point(p)` | `Int`, the first index at which `p` is false, in O(log n), for a list in which `p` holds up to some point and fails from there on. `xs.partition_point(\|y\| y < x)` is where `x` goes to keep `xs` sorted; with a key, `xs.partition_point(\|t\| t.due < day)` |
 
 `xs + ys` is a new list: the items of `xs`, then those of `ys`. Neither operand changes, as with strings.
 

@@ -2893,6 +2893,11 @@ fn mutate(mut self: Cg, ind: Str, v: ir.Var, steps: List[ir.Step], m: ir.Mutatio
             let n = self.cname(t)
             self.line(ind, "  {n}_remove({p}, {ka});")
         },
+        MTruncate(k, sp) => {
+            let ka = self.atom(k)
+            let n = self.cname(t)
+            self.line(ind, "  {n}_truncate({p}, {ka}, {self.where(sp)});")
+        },
         MBytes(name, xs, sp) => {
             // the arguments are borrowed: a retained one is passed as it
             // is, a moved one is released after

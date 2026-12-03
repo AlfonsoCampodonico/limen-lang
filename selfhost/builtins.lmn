@@ -47,7 +47,7 @@ pub fn bytes_mutators() -> List[Str] {
 // receiver.
 pub fn mutator(name: Str, t: types.Ty) -> Bool {
     match t {
-        TList(_) => name == "push",
+        TList(_) => name == "push" || name == "truncate",
         TMap(..) => name == "remove",
         TBytes => bytes_mutators().contains(name),
         _ => false,
@@ -148,6 +148,7 @@ pub fn methods(t: types.Ty, u: types.Ty) -> List[Method] {
             m("first", [], types.opt(a)),
             m("last", [], types.opt(a)),
             m("push", [a], TUnit),
+            m("truncate", [TInt], TUnit),
             m("contains", [a], TBool),
             m("reverse", [], TList(a)),
             m("sort", [], TList(a)),

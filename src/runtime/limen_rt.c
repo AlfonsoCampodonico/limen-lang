@@ -465,6 +465,11 @@ W_RT void Bool_show(WBuf *b, bool x, bool top) { (void)top; buf_puts(b, x ? "tru
 W_RT void Unit_show(WBuf *b, W_Unit x, bool top) { (void)x; (void)top; buf_puts(b, "()"); }
 W_RT void Str_show(WBuf *b, WStr *s, bool top) { if (top) buf_putn(b, s->data, s->len); else buf_escaped(b, s); }
 
+__attribute__((noreturn)) W_RT void w_panic_truncate(int64_t n, int64_t len, const char *where) {
+  char m[LC_MSG_MAX];
+  lc_msg_list_truncate(m, sizeof m, n, len);
+  w_panic_c(m, where);
+}
 __attribute__((noreturn)) W_RT void w_panic_index(int64_t i, int64_t len, const char *where) {
   char m[LC_MSG_MAX];
   lc_msg_list_index(m, sizeof m, i, len);

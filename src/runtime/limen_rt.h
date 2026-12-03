@@ -460,6 +460,7 @@ static inline double w_u2f(uint64_t x) { return lc_u2f(x); }
 static inline int64_t w_f2i(double x) { return lc_f2i(x); }
 static inline int64_t w_abs(int64_t x) { return x < 0 ? (int64_t)(0 - (uint64_t)x) : x; }
 __attribute__((noreturn)) W_RT void w_panic_index(int64_t i, int64_t len, const char *where);
+__attribute__((noreturn)) W_RT void w_panic_truncate(int64_t n, int64_t len, const char *where);
 
 /* Bounds check for fixed-size arrays; with a constant size and a loop guard
    the C compiler removes it. */
@@ -504,6 +505,15 @@ static inline int64_t w_idx(int64_t i, int64_t n, const char *where) {
     l->data[l->len++] = v;                                                                    \
   }                                                                                           \
   static inline void L##_push(L **p, T v) { L##_unique(p); L##_push_u(p, v); }                \
+  /* keeps the first n items, dropping the rest; the room stays */                            \
+  static void L##_truncate(L **p, int64_t n, const char *where) {                             \
+    if (n < 0 || n > (*p)->len) w_panic_truncate(n, (*p)->len, where);                        \
+    if (n == (*p)->len) return;                                                               \
+    L##_unique(p);                                                                            \
+    L *l = *p;                                                                                \
+    for (int64_t i = n; i < l->len; i++) P##_drop(l->data[i]);                                \
+    l->len = n;                                                                               \
+  }                                                                                           \
   static void L##_reserve(L **p, int64_t cap) {                                               \
     L##_unique(p);                                                                            \
     L *l = *p;                                                                                \

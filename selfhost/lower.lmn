@@ -808,6 +808,12 @@ fn lower_method_expr(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args:
         self.emit(Mutate(v, steps, MPush(x)))
         return AUnit
     }
+    if name == "truncate" && one && is_list(rt) {
+        let (v, steps) = self.lower_place(recv, [args[0]])
+        let x = self.lower(args[0])
+        self.emit(Mutate(v, steps, MTruncate(x, e.span)))
+        return AUnit
+    }
     let on_group = match rt {
         TGroup(_) => true,
         _ => false,

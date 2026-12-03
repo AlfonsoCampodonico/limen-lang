@@ -206,6 +206,12 @@ value limen_core_msg_bytes_truncate(value n, value len) {
   size_t k = lc_written((int)lc_msg_bytes_truncate(t, sizeof t, Int64_val(n), Long_val(len)), sizeof t);
   CAMLreturn(caml_alloc_initialized_string(k, t));
 }
+value limen_core_msg_list_truncate(value n, value len) {
+  CAMLparam2(n, len);
+  char t[LC_MSG_MAX];
+  size_t k = lc_written((int)lc_msg_list_truncate(t, sizeof t, Int64_val(n), Long_val(len)), sizeof t);
+  CAMLreturn(caml_alloc_initialized_string(k, t));
+}
 value limen_core_msg_bytes_count(value n) {
   CAMLparam1(n);
   char t[LC_MSG_MAX];
