@@ -17959,8 +17959,8 @@ fn main(root: Root) {
     attr "field-zero" "struct A {\n    @field(0) a: Int,\n}\n" "E0128" "a field number is 1 to 536870911, and not 19000 to 19999, which protobuf keeps for itself";
     attr "field-reserved" "struct A {\n    @field(19999) a: Int,\n}\n" "E0128" "a field number is 1 to 536870911";
     attr "field-too-big" "struct A {\n    @field(536870912) a: Int,\n}\n" "E0128" "a field number is 1 to 536870911";
-    attr "field-string" "struct A {\n    @field(\"1\") a: Int,\n}\n" "E0128" "`@field` takes one integer: `@field(1)`";
-    attr "field-bare" "struct A {\n    @field a: Int,\n}\n" "E0128" "`@field` takes one integer: `@field(1)`";
+    attr "field-string" "struct A {\n    @field(\"1\") a: Int,\n}\n" "E0128" "`@field` takes an integer, and may say how protobuf writes a number: `@field(1)`, `@field(1, sint)`";
+    attr "field-bare" "struct A {\n    @field a: Int,\n}\n" "E0128" "`@field` takes an integer, and may say how protobuf writes a number: `@field(1)`, `@field(1, sint)`";
     attr "field-variant-zero" "enum E {\n    A,\n    @field(0) B,\n}\n" "E0124" "variants `A` and `B` both have the number 0";
     attr "field-variant-big" "enum E {\n    @field(2147483648) A,\n}\n" "E0128" "a variant's number is 0 to 2147483647";
     attr "field-dup" "struct A {\n    @field(1) a: Int,\n    @field(1) b: Int,\n}\n" "E0124" "fields `a` and `b` both have the number 1";
