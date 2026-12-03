@@ -1,0 +1,136 @@
+#!/bin/sh
+# Cut a release from the checked-out tag:
+#   dev/release/release.sh 0.9.0            build, check, publish
+#   dev/release/release.sh --dry-run 0.9.0  build and check only
+#
+# Needs the tag v0.9.0 checked out with a clean tree, and the release notes
+# in dist-release/notes-0.9.0.md. It builds Linux (linux.sh, Docker),
+# macOS (macos.sh) and the playground's wasm (wasm.sh) into dist-release/,
+# writes one dist-release/SHA256SUMS over the seven built files, runs
+# the macOS binary, then creates the GitHub release on the Homebrew tap
+# and bumps the tap's formula. With --dry-run it uploads and pushes
+# nothing: it shows the formula change it would push.
+#
+# Needs docker (running), dune, brew's openssl@3, the wasm toolchain
+# (dev/wasm/build.sh), gh signed in, and git push access to the tap.
+set -e
+cd "$(dirname "$0")/../.."
+
+dry=
+case "$1" in --dry-run|-n) dry=1; shift ;; esac
+v="${1:?usage: dev/release/release.sh [--dry-run] VERSION}"
+case "$v" in v*) echo "release.sh: give the version without the v ($v)" >&2; exit 2 ;; esac
+tag="v$v"
+tap=AlfonsoCampodonico/homebrew-limen
+out=dist-release
+notes="$out/notes-$v.md"
+assets="limen-$v-linux-amd64.tar.gz limen-$v-linux-arm64.tar.gz limen-$v-macos-arm64.tar.gz
+limen_${v}_amd64.deb limen_${v}_arm64.deb limen-$v.wasm.gz wasi-$v.mjs"
+# In a git worktree dune would otherwise pick the main checkout's root.
+DUNE_ROOT=.
+export DUNE_ROOT
+
+die() { echo "release.sh: $*" >&2; exit 1; }
+step() { printf '\n== %s\n' "$*"; }
+
+step "checks"
+git rev-parse -q --verify "refs/tags/$tag" >/dev/null || die "no tag $tag; tag the release commit first"
+[ "$(git rev-parse HEAD)" = "$(git rev-parse "$tag^{commit}")" ] \
+  || die "HEAD is not $tag; run: git checkout $tag"
+git diff --quiet HEAD -- || die "the tree has uncommitted changes to tracked files"
+[ -s "$notes" ] || die "no release notes at $notes"
+for t in docker dune brew shasum gh git tar; do
+  command -v "$t" >/dev/null || die "$t is not installed"
+done
+docker info >/dev/null 2>&1 || die "docker is not running"
+sh dev/wasm/build.sh --probe >/dev/null || die "the wasm toolchain is missing (see dev/wasm/build.sh)"
+gh auth status >/dev/null 2>&1 || die "gh is not signed in"
+if gh release view "$tag" --repo "$tap" >/dev/null 2>&1; then
+  if [ -n "$dry" ]; then echo "note: $tap already has a release $tag"
+  else die "$tap already has a release $tag"; fi
+fi
+echo "ok: $tag at $(git rev-parse --short HEAD), notes in $notes"
+
+# Start from nothing, so a failed build can't leave last time's file to upload.
+mkdir -p "$out"
+for f in $assets SHA256SUMS; do rm -f "$out/$f"; done
+
+step "linux (amd64, arm64)"
+sh dev/release/linux.sh "$v"
+step "macos (arm64)"
+sh dev/release/macos.sh "$v"
+step "wasm"
+sh dev/release/wasm.sh "$v"
+
+step "SHA256SUMS"
+for f in $assets; do [ -s "$out/$f" ] || die "missing $out/$f"; done
+# shellcheck disable=SC2086
+(cd "$out" && shasum -a 256 $assets > SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS)
+cat "$out/SHA256SUMS"
+[ "$(wc -l < "$out/SHA256SUMS")" -eq 7 ] || die "SHA256SUMS should have 7 lines"
+
+step "macos binary"
+# The same checks as the formula's test: run a program, build one natively.
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+tar -C "$d" -xzf "$out/limen-$v-macos-arm64.tar.gz"
+bin="$d/limen-$v/bin/limen"
+[ -x "$bin" ] || die "the macOS tarball has no limen-$v/bin/limen"
+cat > "$d/hello.lmn" <<'LMN'
+fn main(root: Root) {
+    root.stdout.print("hello, limen")
+}
+LMN
+got=$(cd "$d" && "$bin" run --no-sandbox hello.lmn) || die "limen run failed"
+[ "$got" = "hello, limen" ] || die "limen run printed: $got"
+(cd "$d" && "$bin" build hello.lmn -o hello >/dev/null) || die "limen build failed"
+got=$(cd "$d" && ./hello --no-sandbox) || die "the built program failed"
+[ "$got" = "hello, limen" ] || die "the built program printed: $got"
+echo "ok: run and build work"
+
+step "formula"
+sha=$(cd "$out" && shasum -a 256 "limen-$v-macos-arm64.tar.gz" | cut -d' ' -f1)
+url="https://github.com/$tap/releases/download/$tag/limen-$v-macos-arm64.tar.gz"
+gh repo clone "$tap" "$d/tap" -- --quiet
+f="$d/tap/Formula/limen.rb"
+sed -e "s|^  url \".*\"|  url \"$url\"|" \
+    -e "s|^  version \".*\"|  version \"$v\"|" \
+    -e "s|^  sha256 \".*\"|  sha256 \"$sha\"|" "$f" > "$f.new"
+mv "$f.new" "$f"
+grep -q "^  url \"$url\"$" "$f" && grep -q "^  version \"$v\"$" "$f" && grep -q "^  sha256 \"$sha\"$" "$f" \
+  || die "could not update url, version and sha256 in Formula/limen.rb"
+if git -C "$d/tap" diff --quiet; then
+  echo "the formula is already at $v"
+  bump=
+else
+  git -C "$d/tap" --no-pager diff
+  bump=1
+fi
+
+if [ -n "$dry" ]; then
+  step "dry run: nothing uploaded or pushed"
+  echo "would create $tap release $tag \"Limen $v\" with the 7 files and SHA256SUMS"
+  if [ -n "$bump" ]; then echo "would push the formula change above"; fi
+  exit 0
+fi
+
+step "github release"
+# shellcheck disable=SC2086
+(cd "$out" && gh release create "$tag" --repo "$tap" --title "Limen $v" \
+  --notes-file "notes-$v.md" $assets SHA256SUMS)
+n=$(gh release view "$tag" --repo "$tap" --json assets --jq '.assets | length')
+[ "$n" -eq 8 ] || die "the release has $n assets, expected 8"
+
+if [ -n "$bump" ]; then
+  step "push formula"
+  git -C "$d/tap" commit -q -am "limen $v"
+  git -C "$d/tap" push -q origin HEAD
+fi
+
+step "done: $tag released"
+cat <<EOF
+Left to do by hand, in limen-book:
+  - tools/releases.md: add $v
+  - tools/home.html: point at $v
+  - rebuild the book (make play embeds limen-$v.wasm.gz and wasi-$v.mjs)
+EOF

@@ -96,6 +96,26 @@ AddressSanitizer, and the concurrent ones under ThreadSanitizer too.
 `sh selfhost/bootstrap.sh` builds the self-hosted compiler with itself.
 `dev/linux/run.sh` runs the whole suite in a Linux container.
 
+## Release
+
+Tag the release commit, check the tag out, and write the notes to
+`dist-release/notes-VERSION.md`. Then:
+
+```bash
+dev/release/release.sh --dry-run 0.9.0
+dev/release/release.sh 0.9.0
+```
+
+It builds the Linux `.deb`s and tarballs (Docker), the macOS tarball and
+the playground's wasm into `dist-release/`, writes one `SHA256SUMS` over
+them, checks that the macOS binary runs and builds a program, creates the
+GitHub release on the Homebrew tap and pushes the formula bump. `--dry-run`
+stops before uploading or pushing and shows the formula change. It needs
+Docker running, `gh` signed in, Homebrew's `openssl@3` and the wasm
+toolchain (`dev/wasm/build.sh`). `dev/release/linux.sh`, `macos.sh` and
+`wasm.sh` still build one platform each. The book's release page and
+playground are updated by hand.
+
 ## Layout
 
 | Path | What's there |
