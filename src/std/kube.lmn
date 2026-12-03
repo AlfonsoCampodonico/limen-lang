@@ -619,8 +619,31 @@ pub fn list(mut self: Client, path: Str) -> Result[(Int, json.Value), IoError] {
     self.send("GET", path, "", "")
 }
 
-pub fn delete(mut self: Client, path: Str) -> Result[(Int, json.Value), IoError] {
-    self.send("DELETE", path, "", "")
+// Delete the object at `path`; with a `uid`, only that very object: one made
+// since with the same name has another uid, and gives a 409.
+pub fn delete(mut self: Client, path: Str, uid: Option[Str] = None) -> Result[(Int, json.Value), IoError] {
+    let (content_type, body) = delete_body(uid)
+    self.send("DELETE", path, content_type, body)
+}
+
+fn delete_body(uid: Option[Str]) -> (Str, Str) {
+    match uid {
+        None => ("", ""),
+        Some(id) => {
+            let options = json.Obj([
+                json.field("apiVersion", json.Str("v1")),
+                json.field("kind", json.Str("DeleteOptions")),
+                json.field("preconditions", json.Obj([json.field("uid", json.Str(id))])),
+            ])
+            ("application/json", json.stringify(options))
+        },
+    }
+}
+
+// Create an object in the collection at `path`, `manager` owning its fields:
+// a 409 when the name is taken, which `apply` would change instead.
+pub fn create(mut self: Client, path: Str, manager: Str, body: json.Value) -> Result[(Int, json.Value), IoError] {
+    self.send("POST", with_query(path, "fieldManager={url.encode(manager)}"), "application/json", json.stringify(body))
 }
 
 // Server-side apply: `body` is the whole object as `manager` wants it. The
@@ -705,8 +728,13 @@ pub fn list(mut self: ExecClient, path: Str) -> Result[(Int, json.Value), IoErro
     self.send("GET", path, "", "")
 }
 
-pub fn delete(mut self: ExecClient, path: Str) -> Result[(Int, json.Value), IoError] {
-    self.send("DELETE", path, "", "")
+pub fn delete(mut self: ExecClient, path: Str, uid: Option[Str] = None) -> Result[(Int, json.Value), IoError] {
+    let (content_type, body) = delete_body(uid)
+    self.send("DELETE", path, content_type, body)
+}
+
+pub fn create(mut self: ExecClient, path: Str, manager: Str, body: json.Value) -> Result[(Int, json.Value), IoError] {
+    self.send("POST", with_query(path, "fieldManager={url.encode(manager)}"), "application/json", json.stringify(body))
 }
 
 pub fn apply(mut self: ExecClient, path: Str, manager: Str, body: json.Value) -> Result[(Int, json.Value), IoError] {
