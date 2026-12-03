@@ -1,0 +1,33 @@
+struct S {
+    a: Int as "b",
+    b: Int,
+    x: Int as "k",
+    y: Str as "k",
+    z: Int as "z",
+    z: Int as "z",
+    c: Int as // a comment before the key
+        "n",
+    d: Int as
+        "m",
+}
+
+struct T {
+    z: Int as "p",
+    z: Int as "q",
+    y: Int as "q",
+}
+
+struct U {
+    z: Int,
+    @key("r") z: Int,
+    z: Int as "s",
+}
+
+struct V {
+    @key("t") z: Int,
+    z: Int as "u",
+    z: Int as "v",
+    z: Int,
+}
+
+fn main(root: Root) {}

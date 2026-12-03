@@ -266,6 +266,29 @@ type alias_decl = { ty_name : string; ty_span : span; ty_gen : string list; ty_b
 (* A field's key outside Limen: its `@key("key")` or `as "key"`, or its name. *)
 let field_key (s : struct_decl) f = match List.assoc_opt f s.st_keys with Some (k, _) -> k | None -> f
 
+(* Each field of [s] with its own key, the key's span, and whether `@key`
+   wrote it (or `as`). Fields that share a name, an error reported
+   elsewhere, each have the key written with them: [st_keys] is in the
+   fields' order, an attribute's key before its field's name and an `as`
+   key after its field's type. *)
+let field_keys (s : struct_decl) =
+  let by_attr f (ksp : Span.t) =
+    List.exists (fun (g, (asp : Span.t)) -> g = f && asp.lo <= ksp.lo && ksp.hi <= asp.hi) s.st_key_attrs
+  in
+  let rec go keys = function
+    | [] -> []
+    | ((f, (fsp : Span.t), (te : ty_expr)) as field) :: rest -> (
+      match keys with
+      | (g, (k, (ksp : Span.t))) :: keys' when g = f ->
+        let attr = by_attr f ksp in
+        let before_next = match rest with (_, (nsp : Span.t), _) :: _ -> ksp.lo < nsp.lo | [] -> true in
+        if if attr then ksp.lo < fsp.lo else ksp.lo >= te.tspan.hi && before_next then
+          (field, Some (k, ksp, attr)) :: go keys' rest
+        else (field, None) :: go keys rest
+      | _ -> (field, None) :: go keys rest)
+  in
+  go s.st_keys s.st_fields
+
 type item = IFn of fn_decl | IStruct of struct_decl | IEnum of enum_decl | IIface of iface_decl | IType of alias_decl
 
 (* Tuples are built-in generic structs named `#tupleN` with fields `0`, `1`, ...;
