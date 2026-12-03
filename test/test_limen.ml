@@ -4225,7 +4225,7 @@ bench "boom" {
     let code, o, e = cli [ "check"; pkg ] in
     ok "k8s-package-checks" (code = 0) (o ^ e);
     let code, o, e = cli [ "test"; use ] in
-    ok "k8s-package-use" (code = 0 && String.ends_with ~suffix:"8 tests, 0 failed" (String.concat "" [ untimed (String.trim o) ])) (o ^ e)
+    ok "k8s-package-use" (code = 0 && String.ends_with ~suffix:"9 tests, 0 failed" (String.concat "" [ untimed (String.trim o) ])) (o ^ e)
   end;
   let code, o, _ = cli [ "test"; table_file; "--json"; "--run"; "one name" ] in
   let j = try Json.parse o with Json.Error _ -> Json.Null in
