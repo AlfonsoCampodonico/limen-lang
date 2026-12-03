@@ -846,6 +846,8 @@ fn matches(self: Ev, v: eval_value.Value, t: types.Ty, p: ast.Pat) -> Bool {
                 _ => false,
             }
         },
+        // `()`
+        PTuple([]) => true,
         PTuple(ps) => {
             let fts = lower.field_types(self.ro, t).map(|f| f.1)
             self.all_match(v, fts, exhaust.fill_rest(ps, fts.len()))

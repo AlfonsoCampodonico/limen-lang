@@ -242,6 +242,7 @@ let rec pat_cond c e t (p : Ast.pat) =
     let ptys = List.assoc vn (Lower.variants c.g t) in
     let subs = List.mapi (fun i (a, pt) -> pat_cond c (payload_expr c t e k i) pt a) (List.combine (Ast.fill_rest args (List.length ptys)) ptys) in
     String.concat " && " (sprintf "(%s == %d)" (tag_expr c t e) k :: List.filter (fun s -> s <> "true") subs)
+  | Ast.PTuple [] -> "true" (* `()` *)
   | Ast.PTuple ps ->
     let fts = Lower.field_types c.g t in
     let subs = List.mapi (fun i (p, (_, ft)) -> pat_cond c (sprintf "(%s).f%d" e i) ft p) (List.combine (Ast.fill_rest ps (List.length fts)) fts) in

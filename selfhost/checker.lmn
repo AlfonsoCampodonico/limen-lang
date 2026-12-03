@@ -3400,6 +3400,11 @@ fn check_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: ast.Pat)
                 all_err(mut st, cx, fx, ps)
             },
         },
+        // `()`, the unit value
+        PTuple([]) => {
+            st.unify_at(p.span, TUnit, t)
+            fx
+        },
         PTuple(ps) => {
             let ts = st.fresh_list(ps.len())
             st.unify_at(p.span, TNamed(ast.tuple_name(ps.len()), ts), t)

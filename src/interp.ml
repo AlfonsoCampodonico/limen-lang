@@ -2433,6 +2433,7 @@ let rec pmatch p v binds =
     &&
     let args = fill_rest args (List.length vals) in
     List.length args = List.length vals && List.for_all2 (fun p v -> pmatch p v binds) args vals
+  | PTuple [], VUnit -> true
   | PTuple ps, VStruct (_, fs) when List.length (fill_rest ps (List.length fs)) = List.length fs ->
     List.for_all2 (fun p (_, v) -> pmatch p v binds) (fill_rest ps (List.length fs)) fs
   | PList ps, VList a -> (

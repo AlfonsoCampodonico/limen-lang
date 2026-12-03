@@ -2953,6 +2953,7 @@ and check_pat ctx f t p =
     | t ->
       err ctx "E0201" p.pspan (sprintf "this pattern is a tuple, but the value is `%s`" (show t));
       List.iter (check_pat ctx f TErr) ps)
+  | PTuple [] -> unify_at ctx p.pspan TUnit t (* `()`, the unit value *)
   | PTuple ps ->
     let ts = List.map (fun _ -> fresh ()) ps in
     unify_at ctx p.pspan (TNamed (tuple_name (List.length ps), ts)) t;

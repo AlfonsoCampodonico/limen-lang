@@ -8393,6 +8393,37 @@ rapid: true
 |v} in
   out "http2-server" ~grants:tls_grants h2s_src h2s_want;
   check_tsan "http2-server" ~grants:tls_grants h2s_src h2s_want;
+  (* ---------- `()` as a pattern: alone, in Ok and Some, in a tuple ---------- *)
+  out "unit-pattern" {v|fn save(ok: Bool) -> Result[(), Str] {
+    if ok { Ok(()) } else { Err("disk full") }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    for b in [true, false] {
+        match save(b) {
+            Ok(()) => out.print("saved"),
+            Err(e) => out.print("not saved: {e}"),
+        }
+    }
+    let maybe: Option[()] = Some(())
+    match maybe {
+        Some(()) => out.print("some unit"),
+        None => out.print("none"),
+    }
+    match ((), 3) {
+        ((), n) => out.print("pair {n}"),
+    }
+    match () {
+        () => out.print("unit"),
+    }
+}
+|v} {v|saved
+not saved: disk full
+some unit
+pair 3
+unit
+|v};
   (* ---------- List: pop, truncate, binary_search, partition_point ---------- *)
   out "list-pop-search" {v|struct S {
     items: List[Str],

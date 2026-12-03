@@ -527,6 +527,8 @@ fn pat_cond(mut self: Cg, e: Str, t: types.Ty, p: ast.Pat) -> Str {
             let te = self.tag_expr(t, e)
             (["({te} == {k})"] + subs.filter(|s| s != "true")).join(" && ")
         },
+        // `()`
+        PTuple([]) => "true",
         PTuple(ps) => {
             let fts = self.fields_of(t)
             let mut subs: List[Str] = []
