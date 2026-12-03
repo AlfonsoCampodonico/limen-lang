@@ -4532,6 +4532,11 @@ fn main(root: Root) -> Result[(), IoError] {
     "15 requests: 9 answered, 6 limited\nada: 0 left, 2 refused\nbob: 0 left, 2 refused\ncy: 0 left, 2 refused\n";
   out "example-ffi" ~grants:{ Interp.no_grants with foreign = [ "c" ] } (example "ffi.lmn")
     "3.25 kg: 3.25, then [ kg]\n-1e3: -1000.0, then []\n0x1p4!: 16.0, then [!]\nabc: not a number\n: not a number\n";
+  (* a pointer C hands back into a string it was lent stays valid while the
+     string lives, however much is allocated before it is used *)
+  out "ffi-pointer-into-str" ~grants:{ Interp.no_grants with foreign = [ "c" ] }
+    "foreign \"c\" {\n    fn strtod(s: Str, end: Out[Handle]) -> Float\n    fn strnlen(p: Handle, max: Int) -> Int\n}\n\nfn main(root: Root) {\n    let c = root.foreign\n    let s = \"3.25 kg\".to_upper().to_lower()\n    let (x, end) = strtod(c, s)\n    let mut junk: List[Str] = []\n    for i in 0..<200000 {\n        junk.push(\"{i}\")\n    }\n    let used = s.len() - strnlen(c, end, s.len())\n    root.stdout.print(\"{x} [{s.slice(used, s.len())}] {junk.len()}\")\n}\n"
+    "3.25 [ kg] 200000\n";
   (* ---------- sql: SQLite, trusted by the standard library ---------- *)
   let sqlg = Interp.no_grants in
   let sql_basic = {v|use sql
