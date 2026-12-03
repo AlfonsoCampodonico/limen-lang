@@ -235,9 +235,9 @@ let hover_items text items =
       | IStruct s ->
         add s.st_span ("struct " ^ s.st_name);
         List.iter
-          (fun (f, sp, te) ->
-            add sp (if List.mem f s.st_embeds then "embedded " ^ slice text te.tspan else Doc.field_sig text s f te))
-          s.st_fields
+          (fun (((f, sp, te), _) as field) ->
+            add sp (if List.mem f s.st_embeds then "embedded " ^ slice text te.tspan else Doc.field_sig text s field))
+          (field_keys s)
       | IEnum e ->
         add e.en_span ("enum " ^ e.en_name);
         List.iter

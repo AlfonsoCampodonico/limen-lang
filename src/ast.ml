@@ -212,6 +212,7 @@ type struct_decl = {
          whose fields and methods the checker promotes onto the outer struct *)
   st_keys : (string * (string * span)) list;
   st_key_fields : int list; (* for each of [st_keys], where its field's name starts *)
+  st_attr_of : (int * int) list; (* where each field attribute starts, and where its field's name does *)
       (* the fields written `name: T as "key"`: each field's key outside
          Limen, for the json, yaml and sql conversions, and where the key's
          string is written; a field not here is its own key *)
@@ -238,6 +239,7 @@ type enum_decl = {
   en_bounds : bounds;
   en_pub : bool;
   en_deprecated : (string * span) option;
+  en_attr_of : (int * int) list; (* where each variant attribute starts, and where its variant does *)
   en_var_deprecated : (string * (string * span)) list; (* variant name -> message, attribute span *)
   en_nums : (string * (int * span)) list;
       (* the variants written `Name @field(n)`: each one's number in
@@ -267,12 +269,12 @@ type alias_decl = { ty_name : string; ty_span : span; ty_gen : string list; ty_b
 (* A field's key outside Limen: its `@key("key")` or `as "key"`, or its name. *)
 let field_key (s : struct_decl) f = match List.assoc_opt f s.st_keys with Some (k, _) -> k | None -> f
 
-(* Each field of [s] with its own key, the key's span, and whether `@key`
-   wrote it (or `as`). Fields that share a name, an error reported
-   elsewhere, each have the key written with them. *)
+(* Each field of [s] with its own key, the key's span, and the span of
+   the `@key` that wrote it (None for `as`). Fields that share a name, an
+   error reported elsewhere, each have the key written with them. *)
 let field_keys (s : struct_decl) =
   let by_attr f (ksp : Span.t) =
-    List.exists (fun (g, (asp : Span.t)) -> g = f && asp.lo <= ksp.lo && ksp.hi <= asp.hi) s.st_key_attrs
+    Option.map snd (List.find_opt (fun (g, (asp : Span.t)) -> g = f && asp.lo <= ksp.lo && ksp.hi <= asp.hi) s.st_key_attrs)
   in
   let keys = List.combine s.st_key_fields s.st_keys in
   List.map

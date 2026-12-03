@@ -1251,7 +1251,7 @@ let parse_item st =
     need_sym st "{";
     (* a field is `name: Type`, or a bare struct type that is embedded:
        `User`, `auth.User`, `Pair[Int]`, stored as a field named `User` *)
-    let embeds = ref [] and keys = ref [] and key_fields = ref [] and key_attrs = ref [] and field_dep = ref [] and nums = ref [] in
+    let embeds = ref [] and keys = ref [] and attr_of = ref [] and key_fields = ref [] and key_attrs = ref [] and field_dep = ref [] and nums = ref [] in
     (* `as "key"` on the field's line: the field's key outside Limen. On
        the next line `as` is a field of that name. *)
     let has_key st = (match cur st with IDENT "as" -> true | _ -> false) && (not (cur_nl st)) && next st <> SYM ":" in
@@ -1281,6 +1281,7 @@ let parse_item st =
       let had_as = List.length !keys in
       let ((f, fsp, _) as field) = typed st in
       let attrs = parse_attrs ~given:attrs st in
+      List.iter (fun a -> attr_of := (a.a_span.lo, fsp.lo) :: !attr_of) attrs;
       let dep, key, _ = apply_attrs st PField attrs in
       (match key with
        | Some (k, ksp, asp) ->
@@ -1322,20 +1323,21 @@ let parse_item st =
     in
     let nums = List.rev !nums in
     IStruct
-      { st_name = name; st_span = nsp; st_gen = gen; st_bounds = bounds; st_fields = fields; st_embeds = List.rev !embeds; st_keys = List.rev !keys; st_key_fields = List.rev !key_fields;
+      { st_name = name; st_span = nsp; st_gen = gen; st_bounds = bounds; st_fields = fields; st_embeds = List.rev !embeds; st_keys = List.rev !keys; st_key_fields = List.rev !key_fields; st_attr_of = !attr_of;
         st_key_attrs = List.rev !key_attrs; st_nums = nums; st_deprecated = None; st_field_deprecated = List.rev !field_dep; st_pub = false; st_foreign = None }
   | KW "enum" ->
     skip st;
     let name, nsp = expect_ident st in
     let gen, bounds = split_generics (parse_bounded_generics st) in
     need_sym st "{";
-    let var_dep = ref [] and var_num = ref [] in
+    let var_attr_of = ref [] and var_dep = ref [] and var_num = ref [] in
     let variants =
       comma_list st "}" (fun st ->
           let attrs = parse_attrs st in
           let v, vsp = expect_ident st in
           let payload = if accept_sym st "(" then comma_list st ")" parse_type else [] in
           let attrs = parse_attrs ~given:attrs st in
+          List.iter (fun a -> var_attr_of := (a.a_span.lo, vsp.lo) :: !var_attr_of) attrs;
           Option.iter (fun d -> var_dep := (v, d) :: !var_dep) (dep_of (apply_attrs st PVariant attrs));
           (match num_of attrs with
            | Some (_, asp) when payload <> [] ->
@@ -1348,7 +1350,7 @@ let parse_item st =
     let nums = List.rev !var_num in
     IEnum
       { en_name = name; en_span = nsp; en_gen = gen; en_variants = variants; en_bounds = bounds; en_pub = false; en_deprecated = None;
-        en_var_deprecated = List.rev !var_dep; en_nums = nums }
+        en_attr_of = !var_attr_of; en_var_deprecated = List.rev !var_dep; en_nums = nums }
   | KW "interface" ->
     skip st;
     let name, nsp = expect_ident st in
@@ -1426,7 +1428,7 @@ let parse_foreign st =
       in
       items :=
         IStruct
-          { st_name = name; st_span = nsp; st_gen = []; st_bounds = []; st_fields = fields; st_embeds = []; st_keys = []; st_key_fields = []; st_key_attrs = [];
+          { st_name = name; st_span = nsp; st_gen = []; st_bounds = []; st_fields = fields; st_embeds = []; st_keys = []; st_key_fields = []; st_attr_of = []; st_key_attrs = [];
             st_nums = []; st_deprecated = None; st_field_deprecated = []; st_pub = pub;
             st_foreign = Some (lib, List.map (fun (_, _, t) -> t) fields) }
         :: !items
