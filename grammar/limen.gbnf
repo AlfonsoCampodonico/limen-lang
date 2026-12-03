@@ -67,7 +67,8 @@ struct   ::= "struct" sp1 ident sp bgenerics? sp "{" ws (field (isep field)* (ws
 # `as "key"` on the field's line. The grammar wants a space before `as`; the
 # parser also takes none after a bracket (`List[Int]as "k"`), which this
 # grammar refuses on purpose: it is narrower there, never wider.
-field    ::= knd pfield | nd? pfield (sp1 "as" sp fkey)? | embed
+field    ::= pfield akfd? | key sp1 pfield afd? | fnum sp1 pfield akd? | dep sp1 pfield akf? | lkf pfield ad? | lkd pfield af? | lfd pfield ak? | lkfd pfield
+           | nd? pfield sp1 "as" sp fkey | pfield sp1 "as" sp fkey afd | fnum sp1 pfield sp1 "as" sp fkey ad | dep sp1 pfield sp1 "as" sp fkey af | embed
 pfield   ::= ident sp ":" sp type
 # a field's key outside Limen, for json, yaml and sql: a one-line plain
 # string that is not empty
@@ -75,7 +76,8 @@ fkey     ::= "\"" (strchar | escape)+ "\""
 # an embedded struct: its type alone, starting with a capital (`User`, `auth.User`, `Box[Int]`)
 embed    ::= (ident ".")? upper (sp "[" ws typearg (isep typearg)* (ws ",")? ws "]")?
 enum     ::= "enum" sp1 ident sp bgenerics? sp "{" ws (variant (isep variant)* (ws ",")?)? ws "}"
-variant  ::= nd? ident | (dep sp1)? ident sp "(" ws type (isep type)* (ws ",")? ws ")"
+variant  ::= nd? ident | ident afd | fnum sp1 ident ad | dep sp1 ident af | dep sp1 vpay | vpay ad?
+vpay     ::= ident sp "(" ws type (isep type)* (ws ",")? ws ")"
 
 # ---------- attributes ----------
 # Only the five the compiler knows: `@deprecated("msg")` before a
@@ -83,13 +85,26 @@ variant  ::= nd? ident | (dep sp1)? ident sp "(" ws type (isep type)* (ws ",")? 
 # `@key("k")` before a field, with no `as`, each with one plain one-line
 # string; `@field(n)` before a field or a variant without a payload, with
 # one integer; `@encode` or `@decode`, without arguments, before a function
-# that is not a method. Each at most once, in any order.
+# that is not a method. On a field or a variant they go before its name or
+# after its type or payload, on that line. Each at most once, in any order.
 dep      ::= "@deprecated(" fkey ")"
 key      ::= "@key(" fkey ")"
 fnum     ::= "@field(" int ")"
-# `@field` and `@deprecated`, then with `@key` among them
-nd       ::= fnum sp1 (dep sp1)? | dep sp1 (fnum sp1)?
-knd      ::= key sp1 nd? | fnum sp1 (key sp1 (dep sp1)? | dep sp1 key sp1) | dep sp1 (key sp1 (fnum sp1)? | fnum sp1 key sp1)
+# before: two of the three, or all of them, in any order; `nd`, of `@field`
+# and `@deprecated`, at least one
+lkf      ::= key sp1 fnum sp1 | fnum sp1 key sp1
+lkd      ::= key sp1 dep sp1 | dep sp1 key sp1
+lfd      ::= fnum sp1 dep sp1 | dep sp1 fnum sp1
+lkfd     ::= key sp1 lfd | fnum sp1 lkd | dep sp1 lkf
+nd       ::= fnum sp1 | dep sp1 | lfd
+# after: at least one of those named, in any order
+ak       ::= sp1 key
+af       ::= sp1 fnum
+ad       ::= sp1 dep
+akf      ::= ak af? | af ak?
+akd      ::= ak ad? | ad ak?
+afd      ::= af ad? | ad af?
+akfd     ::= ak afd? | af akd? | ad akf?
 conv     ::= "@encode" | "@decode"
 asep     ::= sp1 | sp "\n" ws
 
