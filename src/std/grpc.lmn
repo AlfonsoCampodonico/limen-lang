@@ -1,4 +1,4 @@
-// A gRPC client for unary calls, over the `http2` module, its messages in
+// A gRPC client and server, over the `http2` module, their messages in
 // protobuf's wire format (the `protobuf` module).
 //
 //   pub struct HelloRequest {
@@ -26,6 +26,31 @@
 // (src/derive.ml): each encodes the request, calls `call_bytes` or
 // `call_bytes_within`, and decodes the response. Their bodies here never
 // run.
+//
+// A streaming call sends and receives its messages as bytes, each encoded
+// and decoded by the caller with `protobuf.encode` and `decode`:
+//
+//   let mut s = c.open("/chat.Room/Talk")?
+//   defer s.end()
+//   s.send(protobuf.encode(Line { text: "hi" }))?
+//   s.close_send()?
+//   while true {
+//       match s.recv()? {
+//           Some(b) => { let l: Line = protobuf.decode(b).map_error(...)? ... },
+//           None => { break },
+//       }
+//   }
+//
+// A server is a list of methods, each a function of the call, served on
+// the connections of a listener:
+//
+//   let methods = [
+//       grpc.unary("/helloworld.Greeter/SayHello", |req, md| {
+//           let r: HelloRequest = grpc.decode_request(protobuf.decode(req))?
+//           Ok(protobuf.encode(HelloReply { message: "Hello, {r.name}" }))
+//       }),
+//   ]
+//   grpc.serve_forever(http2.server(root.clock), listener, methods)
 use base64
 use hex
 use http
@@ -170,6 +195,363 @@ pub fn call_bytes_within(self: Client, clock: Clock, ms: Int, path: Str, req: By
     }
 }
 
+// ---------- streaming calls ----------
+
+// The largest message a stream or a server takes: 4 MB, as gRPC's own
+// libraries have it. A larger one is RESOURCE_EXHAUSTED.
+pub fn max_message() -> Int {
+    4194304
+}
+
+// A streaming call as the client makes it: any number of messages each
+// way, as the method has them (client streaming, server streaming or
+// both). Open one with `Client.open` (or `open_within`); send with `send`,
+// say there is no more with `close_send`, receive with `recv` until it
+// gives None, and `end` it once done, however it went.
+pub struct Stream {
+    x: http2.Exchange,
+    // what came and is not yet a whole message
+    buf: Bytes,
+    // the response's head has come and was checked
+    started: Bool,
+    headers: List[http.Header],
+    // the response's metadata after its messages, once `recv` gave None
+    trailers: List[http.Header],
+}
+
+// Start a streaming call of the method at `path`, sending `metadata` as
+// `call` does. The server sees the call at once; its answer is read with
+// `recv`.
+pub fn open(self: Client, path: Str, metadata: List[http.Header] = []) -> Result[Stream, Status] {
+    let headers = request_headers(metadata, "")?
+    match self.h2.open("POST", path, headers) {
+        Err(e) => Err(status(Unavailable, e.message())),
+        Result.Ok(x) => Result.Ok(Stream { x, buf: bytes([]), started: false, headers: [], trailers: [] }),
+    }
+}
+
+// `open`, the whole call ending `ms` milliseconds from now on `clock`: the
+// server is told the deadline, and a send or a receive still waiting when
+// it passes is DEADLINE_EXCEEDED.
+pub fn open_within(self: Client, clock: Clock, ms: Int, path: Str, metadata: List[http.Header] = []) -> Result[Stream, Status] {
+    if ms <= 0 {
+        return Err(status(DeadlineExceeded, "the deadline of {ms} ms passed before the call"))
+    }
+    let headers = request_headers(metadata, timeout(ms))?
+    match self.h2.open_within(clock, ms, "POST", path, headers) {
+        Err(e) => Err(status(Unavailable, e.message())),
+        Result.Ok(x) => Result.Ok(Stream { x, buf: bytes([]), started: false, headers: [], trailers: [] }),
+    }
+}
+
+// A failure of the exchange under a stream as its status.
+fn failed(e: IoError) -> Status {
+    let m = e.message()
+    if m.starts_with("http2: timed out after ") {
+        status(DeadlineExceeded, "the deadline of {m.slice(23, m.len()).replace(" ms", "")} ms passed")
+    } else {
+        status(Unavailable, m)
+    }
+}
+
+// Send one message.
+pub fn send(self: Stream, msg: Bytes) -> Result[(), Status] {
+    self.x.send(frame(msg)).map_error(failed)
+}
+
+// Say there are no more messages to send. The server's messages can still
+// be received.
+pub fn close_send(self: Stream) -> Result[(), Status] {
+    self.x.close_send().map_error(failed)
+}
+
+// The next message from the server, or None once the server ended the call
+// with OK. A call that ended with any other status is `Err` with it.
+pub fn recv(mut self: Stream) -> Result[Option[Bytes], Status] {
+    if !self.started {
+        let (code, headers) = self.x.head().map_error(failed)?
+        if code != 200 {
+            return Err(status(of_http(code), "the server answered with HTTP status {code}"))
+        }
+        self.started = true
+        self.headers = headers
+    }
+    while true {
+        match next_message(self.buf) {
+            Err(e) => { return Err(e) },
+            Result.Ok(Some((msg, rest))) => {
+                self.buf = rest
+                return Result.Ok(Some(msg))
+            },
+            Result.Ok(None) => {},
+        }
+        match self.x.read().map_error(failed)? {
+            Some(piece) => {
+                self.buf = self.buf + piece
+            },
+            None => {
+                if !self.buf.is_empty() {
+                    return Err(status(Internal, "the response's last message is cut short: {self.buf.len()} bytes"))
+                }
+                self.trailers = self.x.trailers()
+                let st = status_in(if self.trailers.is_empty() { self.headers } else { self.trailers })
+                return if st.code == Ok { Result.Ok(None) } else { Err(st) }
+            },
+        }
+    }
+    Result.Ok(None)
+}
+
+// The metadata the server sent before its messages, once `recv` was
+// called.
+pub fn headers(self: Stream) -> List[http.Header] {
+    self.headers
+}
+
+// The metadata the server sent after its messages, once `recv` gave None.
+pub fn trailers(self: Stream) -> List[http.Header] {
+    self.trailers
+}
+
+// Done with the call. One the server has not ended is cancelled.
+pub fn end(self: Stream) {
+    self.x.end()
+}
+
+// The first whole message in `buf` and what follows it, None when `buf`
+// does not hold one yet, or the status for a message gRPC refuses.
+fn next_message(buf: Bytes) -> Result[Option[(Bytes, Bytes)], Status] {
+    if buf.len() < 5 {
+        return Result.Ok(None)
+    }
+    if buf[0] == 1 {
+        return Err(status(Unimplemented, "a message is compressed, and no compression was asked for"))
+    }
+    if buf[0] != 0 {
+        return Err(status(Internal, "a message has the flags {buf[0]}"))
+    }
+    let n = buf[1] << 24 | buf[2] << 16 | buf[3] << 8 | buf[4]
+    if n > max_message() {
+        return Err(status(ResourceExhausted, "a message of {n} bytes is larger than the {max_message()} allowed"))
+    }
+    if 5 + n > buf.len() {
+        return Result.Ok(None)
+    }
+    Result.Ok(Some((buf.slice(5, 5 + n), buf.slice(5 + n, buf.len()))))
+}
+
+// ---------- serving ----------
+
+// A call as the server handles it: its method's path, the client's
+// metadata, its messages as they come, and the answer as it is written.
+pub struct ServerCall {
+    call: http2.Call,
+    path: Str,
+    metadata: List[http.Header],
+    buf: Bytes,
+    // the response's head was sent
+    started: Bool,
+    // the client said it sends no more
+    done: Bool,
+}
+
+// One method a server answers: the path it is called at
+// (`/package.Service/Method`) and the function that handles each call.
+// The call ends with the status the function returns: OK for `Ok(())`.
+pub struct Method {
+    path: Str,
+    run: fn(mut ServerCall) -> Result[(), Status],
+}
+
+// A method of any kind, its function reading the client's messages with
+// `recv` and sending its own with `send`.
+pub fn method(path: Str, run: fn(mut ServerCall) -> Result[(), Status]) -> Method {
+    Method { path, run }
+}
+
+// A unary method: one message in, one out. `run` is given the request's
+// bytes and the client's metadata.
+pub fn unary(path: Str, run: fn(Bytes, List[http.Header]) -> Result[Bytes, Status]) -> Method {
+    Method {
+        path,
+        run: |mut c: ServerCall| {
+            let req = match c.recv()? {
+                Some(b) => b,
+                None => {
+                    return Err(status(Internal, "the request holds no message"))
+                },
+            }
+            match c.recv()? {
+                Some(_) => {
+                    return Err(status(Internal, "the request holds more than one message"))
+                },
+                None => {},
+            }
+            let resp = run(req, c.metadata)?
+            c.send(resp)
+        },
+    }
+}
+
+// What a method returns when a request's message does not decode:
+// `let r: HelloRequest = grpc.decode_request(protobuf.decode(b))?`
+pub fn decode_request[T](r: Result[T, Str]) -> Result[T, Status] {
+    r.map_error(|e| status(InvalidArgument, "the request does not decode: {e}"))
+}
+
+// A status to end a call with: `Err(grpc.fail(grpc.NotFound, "no such item"))`.
+pub fn fail(c: Code, message: Str) -> Status {
+    status(c, message)
+}
+
+// The value of a metadata entry, by its name in any case.
+pub fn header(self: ServerCall, name: Str) -> Option[Str] {
+    http.find_header(self.metadata, name)
+}
+
+// The deadline the client set (`grpc-timeout`), in milliseconds from when
+// the call came, or None.
+pub fn deadline_ms(self: ServerCall) -> Option[Int] {
+    match self.header("grpc-timeout") {
+        None => None,
+        Some(t) => {
+            let v = t.trim()
+            if v.len() < 2 {
+                return None
+            }
+            let n = match v.slice(0, v.len() - 1).parse_int() {
+                Some(n) if n >= 0 => n,
+                _ => {
+                    return None
+                },
+            }
+            let unit = v.slice(v.len() - 1, v.len())
+            if unit == "H" {
+                Some(n * 3600000)
+            } else if unit == "M" {
+                Some(n * 60000)
+            } else if unit == "S" {
+                Some(n * 1000)
+            } else if unit == "m" {
+                Some(n)
+            } else if unit == "u" {
+                Some((n + 999) / 1000)
+            } else if unit == "n" {
+                Some((n + 999999) / 1000000)
+            } else {
+                None
+            }
+        },
+    }
+}
+
+// The client's next message, or None once it sent its last.
+pub fn recv(mut self: ServerCall) -> Result[Option[Bytes], Status] {
+    while true {
+        match next_message(self.buf) {
+            Err(e) => { return Err(e) },
+            Result.Ok(Some((msg, rest))) => {
+                self.buf = rest
+                return Result.Ok(Some(msg))
+            },
+            Result.Ok(None) => {},
+        }
+        if self.done {
+            return if self.buf.is_empty() { Result.Ok(None) } else { Err(status(Internal, "the request's last message is cut short: {self.buf.len()} bytes")) }
+        }
+        match self.call.read() {
+            Err(e) => { return Err(status(Cancelled, e.message())) },
+            Result.Ok(Some(piece)) => {
+                self.buf = self.buf + piece
+            },
+            Result.Ok(None) => {
+                self.done = true
+            },
+        }
+    }
+    Result.Ok(None)
+}
+
+// Send `metadata` as the response's headers, before any message. Once at
+// most; `send` sends the headers without metadata when it was not called.
+pub fn send_headers(mut self: ServerCall, metadata: List[http.Header] = []) -> Result[(), Status] {
+    if self.started {
+        return Err(status(Internal, "the response's headers were sent already"))
+    }
+    let mut hs = [http.Header { name: "content-type", value: "application/grpc" }]
+    for m in metadata {
+        let n = m.name.to_lower()
+        if n == "" || n.starts_with(":") || n.starts_with("grpc-") || ["content-type", "te", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"].contains(n) {
+            return Err(status(Internal, "`{m.name}` is not metadata a response may send"))
+        }
+        hs.push(m)
+    }
+    self.started = true
+    self.call.send_head(200, hs).map_error(|e| status(Cancelled, e.message()))
+}
+
+// Send one message.
+pub fn send(mut self: ServerCall, msg: Bytes) -> Result[(), Status] {
+    if !self.started {
+        self.send_headers()?
+    }
+    self.call.send(frame(msg)).map_error(|e| status(Cancelled, e.message()))
+}
+
+// End `c` with `st`: the head if it was not sent, then the status in the
+// trailers.
+fn finish_call(mut c: ServerCall, st: Status) -> Result[(), IoError] {
+    if !c.started {
+        c.started = true
+        c.call.send_head(200, [http.Header { name: "content-type", value: "application/grpc" }])?
+    }
+    let mut trailers = [http.Header { name: "grpc-status", value: "{st.code.number()}" }]
+    if st.message != "" {
+        trailers.push(http.Header { name: "grpc-message", value: encode_message(st.message) })
+    }
+    if !st.details.is_empty() {
+        trailers.push(http.Header { name: "grpc-status-details-bin", value: base64.encode(st.details).replace("=", "") })
+    }
+    c.call.finish(trailers)
+}
+
+// The function `http2.serve_calls` takes, answering each call with the
+// method at its path: UNIMPLEMENTED for a path no method has, and HTTP
+// 415 for a request that is not gRPC.
+pub fn handler(methods: List[Method]) -> fn(http2.Call) -> Result[(), IoError] {
+    |call: http2.Call| {
+        let r = call.request
+        let kind = r.header("content-type") ?? ""
+        if r.method != "POST" || !(kind == "application/grpc" || kind.starts_with("application/grpc+") || kind.starts_with("application/grpc;")) {
+            call.send_head(415, [http.Header { name: "content-type", value: "text/plain; charset=utf-8" }])?
+            call.send("not a gRPC request\n".to_bytes())?
+            return call.finish()
+        }
+        let mut c = ServerCall { call, path: r.path, metadata: r.headers, buf: bytes([]), started: false, done: false }
+        let st = match methods.find(|m| m.path == r.path) {
+            None => status(Unimplemented, "unknown method {r.path}"),
+            Some(m) => match (m.run)(mut c) {
+                Result.Ok(_) => status(Ok, ""),
+                Err(s) => s,
+            },
+        }
+        finish_call(mut c, st)
+    }
+}
+
+// Serve gRPC on `c`, a connection that agreed to `h2` or a plain one whose
+// client speaks HTTP/2 from the first byte, each call in a task of its
+// own, within `server`'s limits. Returns how many calls were answered.
+pub fn serve_conn(server: http2.Server, c: Conn, methods: List[Method]) -> Int {
+    server.serve_calls(c, handler(methods))
+}
+
+// Accept connections until the listener is closed or fails, serving each
+// with `serve_conn` in its own task; returns the error that stopped it.
+pub fn serve_forever(server: http2.Server, l: Listener, methods: List[Method]) -> IoError {
+    http.accept_forever(l, |c| serve_conn(server, c, methods))
+}
+
 // What the compiler's `call` and `call_within` end with: the response's
 // message decoded by `read`, or INTERNAL saying why it does not decode.
 fn decoded[T](r: Result[Bytes, Status], read: fn(Bytes) -> Result[T, Str]) -> Result[T, Status] {
@@ -221,10 +603,18 @@ fn answer(r: http2.Response) -> Result[Bytes, Status] {
     // a response with no message has its status in its headers
     // (trailers-only)
     let fields = if r.trailers.is_empty() { r.headers } else { r.trailers }
-    let st = match http.find_header(fields, "grpc-status") {
-        None => {
-            return Err(status(Unknown, "the response has no grpc-status"))
-        },
+    let st = status_in(fields)
+    if st.code != Ok {
+        return Err(st)
+    }
+    unframe(r.body).map_error(|e| status(Internal, e))
+}
+
+// The status a response ended with, in its trailers (or its headers, when
+// it has no messages): UNKNOWN when there is none.
+fn status_in(fields: List[http.Header]) -> Status {
+    match http.find_header(fields, "grpc-status") {
+        None => status(Unknown, "the response has no grpc-status"),
         Some(s) => Status {
             code: match s.trim().parse_int() {
                 Some(n) => code_of(n),
@@ -240,10 +630,6 @@ fn answer(r: http2.Response) -> Result[Bytes, Status] {
             },
         },
     }
-    if st.code != Ok {
-        return Err(st)
-    }
-    unframe(r.body).map_error(|e| status(Internal, e))
 }
 
 // The code gRPC gives a response whose HTTP status is not 200.

@@ -8781,6 +8781,288 @@ concurrent: ok 1 hello 0 ["content-type=application/grpc", "te=trailers"] | ok 2
   says "grpc-call-no-field"
     (grpc_err "fn f(c: grpc.Client) -> Result[Bare, grpc.Status] {\n    c.call(\"/a.B/C\", Ping { id: 1 })\n}")
     "E0212" "`grpc.call` cannot convert `Bare`: field `id` of `Bare` has no `@field` number";
+  (* ---------- grpc: a server of the grpc module and streaming calls,
+     both ends in Limen, on loopback: unary, server, client and
+     bidirectional streams, metadata both ways, deadlines, a client that
+     goes mid-stream, status details, a handler that panics, a message
+     over the limit, and a request that is not gRPC ---------- *)
+  let grpc_server_src = {v|use grpc
+use http
+use http2
+use protobuf
+
+pub struct Num {
+    n: Int @field(1),
+}
+
+pub struct Line {
+    text: Str @field(1),
+}
+
+fn num(b: Bytes) -> Result[Num, grpc.Status] {
+    grpc.decode_request(protobuf.decode(b))
+}
+
+fn methods(clock: Clock, gone: Shared[Str]) -> List[grpc.Method] {
+    [
+        grpc.unary("/t.S/Double", |req, md| {
+            let x = num(req)?
+            if x.n < 0 {
+                return Err(grpc.fail(grpc.InvalidArgument, "negative: {x.n}"))
+            }
+            Ok(protobuf.encode(Num { n: x.n * 2 }))
+        }),
+        // server streaming: n numbers counting up
+        grpc.method("/t.S/Count", |mut c: grpc.ServerCall| {
+            let x = match c.recv()? {
+                Some(b) => num(b)?,
+                None => { return Err(grpc.fail(grpc.InvalidArgument, "no request")) },
+            }
+            for i in 0..<x.n {
+                c.send(protobuf.encode(Num { n: i }))?
+            }
+            Ok(())
+        }),
+        // client streaming: the sum
+        grpc.method("/t.S/Sum", |mut c: grpc.ServerCall| {
+            let mut total = 0
+            while true {
+                match c.recv()? {
+                    Some(b) => { total = total + (num(b)?).n },
+                    None => { break },
+                }
+            }
+            c.send(protobuf.encode(Num { n: total }))
+        }),
+        // both: an echo of each line, upper-cased, with metadata
+        grpc.method("/t.S/Shout", |mut c: grpc.ServerCall| {
+            c.send_headers([http.Header { name: "x-who", value: c.header("x-who") ?? "?" }])?
+            while true {
+                match c.recv()? {
+                    Some(b) => {
+                        let l: Line = grpc.decode_request(protobuf.decode(b))?
+                        c.send(protobuf.encode(Line { text: l.text.to_upper() }))?
+                    },
+                    None => { break },
+                }
+            }
+            Ok(())
+        }),
+        // never ends on its own: sends until the client goes
+        grpc.method("/t.S/Forever", |mut c: grpc.ServerCall| {
+            let mut i = 0
+            while true {
+                match c.send(protobuf.encode(Num { n: i })) {
+                    Ok(_) => { i = i + 1 },
+                    Err(e) => {
+                        gone.update(|_| e.code.name())
+                        return Err(e)
+                    },
+                }
+            }
+            Ok(())
+        }),
+        grpc.method("/t.S/Slow", |mut c: grpc.ServerCall| {
+            clock.sleep(2000)
+            c.send(protobuf.encode(Num { n: 1 }))
+        }),
+        grpc.method("/t.S/Details", |mut c: grpc.ServerCall| {
+            Err(grpc.Status { code: grpc.FailedPrecondition, message: "not now: 100%", details: "why".to_bytes() })
+        }),
+        grpc.method("/t.S/Panic", |mut c: grpc.ServerCall| {
+            panic("boom")
+        }),
+        grpc.method("/t.S/Deadline", |mut c: grpc.ServerCall| {
+            c.send(protobuf.encode(Num { n: c.deadline_ms() ?? -1 }))
+        }),
+    ]
+}
+
+fn show(s: grpc.Status) -> Str {
+    "{s.code.name()} {s.message}"
+}
+
+fn nums(mut s: grpc.Stream) -> Str {
+    let mut got: List[Int] = []
+    while true {
+        match s.recv() {
+            Ok(Some(b)) => {
+                let x: Num = match protobuf.decode(b) {
+                    Ok(v) => v,
+                    Err(e) => { return "{got} then {e}" },
+                }
+                got.push(x.n)
+            },
+            Ok(None) => { break },
+            Err(e) => { return "{got} then {show(e)}" },
+        }
+    }
+    "{got}"
+}
+
+fn exercise(c: grpc.Client, clock: Clock, net: Net, a: Str, gone: Shared[Str]) -> Result[List[Str], grpc.Status] {
+    let mut lines: List[Str] = []
+    let d: Result[Num, grpc.Status] = c.call("/t.S/Double", Num { n: 21 })
+    lines.push("double: {d.map(|x| x.n).map_error(show)}")
+    let neg: Result[Num, grpc.Status] = c.call("/t.S/Double", Num { n: -1 })
+    lines.push("negative: {neg.map(|x| x.n).map_error(show)}")
+    let none: Result[Num, grpc.Status] = c.call("/t.S/Nope", Num { n: 1 })
+    lines.push("unknown: {none.map(|x| x.n).map_error(show)}")
+    // server streaming
+    let mut s = c.open("/t.S/Count")?
+    s.send(protobuf.encode(Num { n: 5 }))?
+    s.close_send()?
+    lines.push("count: {nums(mut s)}")
+    s.end()
+    // client streaming
+    let mut t = c.open("/t.S/Sum")?
+    for i in 1..<101 {
+        t.send(protobuf.encode(Num { n: i }))?
+    }
+    t.close_send()?
+    lines.push("sum: {nums(mut t)}")
+    t.end()
+    // bidirectional, one line at a time
+    let mut b = c.open("/t.S/Shout", [http.Header { name: "x-who", value: "ada" }])?
+    let mut said: List[Str] = []
+    for w in ["one", "two", "three"] {
+        b.send(protobuf.encode(Line { text: w }))?
+        match b.recv() {
+            Ok(Some(m)) => {
+                let l: Line = grpc.decode_request(protobuf.decode(m))?
+                said.push(l.text)
+            },
+            other => { said.push("{other.map_error(show)}") },
+        }
+    }
+    b.close_send()?
+    lines.push("shout: {said} end {b.recv().map_error(show)} who {http.find_header(b.headers(), "x-who")}")
+    b.end()
+    // a stream to a method that is not there
+    let mut u = c.open("/t.S/Nope")?
+    u.close_send()?
+    lines.push("unknown stream: {nums(mut u)}")
+    u.end()
+    // the deadline reaches the server
+    let mut w = c.open_within(clock, 5000, "/t.S/Deadline")?
+    w.close_send()?
+    lines.push("deadline: {nums(mut w)}")
+    w.end()
+    // a deadline that passes while the stream waits
+    let mut sl = c.open_within(clock, 100, "/t.S/Slow")?
+    sl.close_send()?
+    lines.push("slow: {nums(mut sl)}")
+    sl.end()
+    lines.push("no time: {c.open_within(clock, 0, "/t.S/Slow").map(|_| 0).map_error(show)}")
+    // the client goes after three messages; the server learns it
+    let mut f = c.open("/t.S/Forever")?
+    f.close_send()?
+    let mut first: List[Int] = []
+    for _ in 0..<3 {
+        match f.recv()? {
+            Some(b) => {
+                let x: Num = grpc.decode_request(protobuf.decode(b))?
+                first.push(x.n)
+            },
+            None => {},
+        }
+    }
+    f.end()
+    let mut waited = 0
+    while gone.get() == "" && waited < 5000 {
+        clock.sleep(10)
+        waited = waited + 10
+    }
+    lines.push("forever: {first} then the server saw {gone.get()}")
+    // details and a percent in the message
+    let mut dt = c.open("/t.S/Details")?
+    dt.close_send()?
+    let dr = dt.recv()
+    lines.push("details: {dr.map_error(|e| "{show(e)} [{e.details.to_str()}]")}")
+    dt.end()
+    // a handler that panics resets the stream
+    let mut pn = c.open("/t.S/Panic")?
+    pn.close_send()?
+    lines.push("panic: {nums(mut pn)}")
+    pn.end()
+    // a message over the limit is refused by the server
+    let mut big = c.open("/t.S/Sum")?
+    let _ = big.send(bytes((0..<(grpc.max_message() + 1)).map(|_| 0)))
+    let _ = big.close_send()
+    lines.push("big: {nums(mut big)}")
+    big.end()
+    // a request that is not gRPC
+    let h = http2.connect_plain(net, a).map_error(|e| grpc.fail(grpc.Unavailable, e.message()))?
+    let r = h.get("/t.S/Double").map_error(|e| grpc.fail(grpc.Unavailable, e.message()))?
+    lines.push("not grpc: {r.status} {r.body.to_str().trim()}")
+    h.close()
+    // streams at once
+    let rs = group g {
+        for i in 1..<9 {
+            g.go(|| {
+                let mut x = c.open("/t.S/Count")?
+                x.send(protobuf.encode(Num { n: i }))?
+                x.close_send()?
+                let r = nums(mut x)
+                x.end()
+                Ok(r)
+            })
+        }
+    }
+    lines.push("concurrent: {rs.map(|r| match r { Ok(s) => s, Err(e) => e.message() }).join(" ")}")
+    Ok(lines)
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let a = "127.0.0.1:{l.port()}"
+    let out: Shared[List[Str]] = shared([])
+    let clock = root.clock
+    let net = root.net
+    let server = http2.server(clock)
+    let gone: Shared[Str] = shared("")
+    let _ = group g {
+        g.go(|| {
+            let _ = grpc.serve_forever(server, l, methods(clock, gone))
+            Ok(())
+        })
+        g.go(|| {
+            defer l.close()
+            let c = grpc.connect_plain(net, a)?
+            let lines = match exercise(c, clock, net, a, gone) {
+                Ok(ls) => ls,
+                Err(e) => ["failed: {e.message()}"],
+            }
+            c.close()
+            out.update(|x| x + lines)
+            Ok(())
+        })
+    }
+    for x in out.get() {
+        root.stdout.print(x)
+    }
+    Ok(())
+}
+|v} in
+  let grpc_server_want = {v|double: Ok(42)
+negative: Err("INVALID_ARGUMENT negative: -1")
+unknown: Err("UNIMPLEMENTED unknown method /t.S/Nope")
+count: [0, 1, 2, 3, 4]
+sum: [5050]
+shout: ["ONE", "TWO", "THREE"] end Ok(None) who Some("ada")
+unknown stream: [] then UNIMPLEMENTED unknown method /t.S/Nope
+deadline: [5000]
+slow: [] then DEADLINE_EXCEEDED the deadline of 100 ms passed
+no time: Err("DEADLINE_EXCEEDED the deadline of 0 ms passed before the call")
+forever: [0, 1, 2] then the server saw CANCELLED
+details: Err("FAILED_PRECONDITION not now: 100% [why]")
+panic: [] then UNAVAILABLE http2: the server reset the stream (INTERNAL_ERROR)
+big: [] then RESOURCE_EXHAUSTED a message of 4194305 bytes is larger than the 4194304 allowed
+not grpc: 415 not a gRPC request
+concurrent: [0] [0, 1] [0, 1, 2] [0, 1, 2, 3] [0, 1, 2, 3, 4] [0, 1, 2, 3, 4, 5] [0, 1, 2, 3, 4, 5, 6] [0, 1, 2, 3, 4, 5, 6, 7]
+|v} in
+  out "grpc-server" ~grants:tls_grants grpc_server_src grpc_server_want;
+  check_tsan "grpc-server" ~grants:tls_grants grpc_server_src grpc_server_want;
   (* ---------- Net.trusting ----------
      test/tls/kube holds a CA that SSL_CERT_FILE does not name, a server
      certificate it signs, and a second CA with a server of its own. The

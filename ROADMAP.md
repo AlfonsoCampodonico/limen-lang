@@ -277,7 +277,10 @@ kubeconfig.
   gRPC client is done: the `grpc` module's unary calls, `c.call` and
   `c.call_within`, written by the compiler for each pair of message types,
   with status and message from the trailers and deadlines through `Clock`.
-  Next: streaming calls, then a gRPC server.
+  Streaming calls and a server are done: `c.open` streams messages either
+  way or both, on `http2`'s `Exchange`, and `grpc.serve_forever` serves a
+  list of methods, unary or streaming. A stream's messages are bytes,
+  encoded by the caller; typed streams, as `call` is typed, are next.
 
 ## 0.9: installing and sharing
 
