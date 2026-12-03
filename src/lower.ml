@@ -891,6 +891,7 @@ and bind_pat f a t (p : pat) =
           let pv = tmp f pt (I.Payload (a, t, tag, i)) in
           bind_pat f pv pt sub)
       (List.combine (fill_rest args (List.length ptys)) ptys)
+  | PTuple [] -> () (* `()` binds nothing *)
   | PTuple ps ->
     let fts = field_types f.g t in
     List.iteri

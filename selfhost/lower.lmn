@@ -1587,6 +1587,8 @@ fn bind_pat(mut self: Lx, a: ir.Atom, t: types.Ty, p: ast.Pat) {
                 }
             }
         },
+        // `()` binds nothing
+        PTuple([]) => {},
         PTuple(ps) => {
             let fts = field_types(self.ro, t)
             for (i, pair) in exhaust.fill_rest(ps, fts.len()).zip(fts).with_index() {
