@@ -619,6 +619,18 @@ let proto_scalar t =
   | TBytes -> Some ("bytes", 2)
   | _ -> None
 
+(* The helper suffix and wire type of a number written as `@field(n, kind)`
+   says, or None when protobuf has no such kind for it. *)
+let proto_kind t kind =
+  match (kind, proto_scalar t) with
+  | "sint", Some (("int" | "int32") as s, _) -> Some ("sint_" ^ s, 0)
+  | "fixed", Some ("uint32", _) -> Some ("fixed_uint32", 5)
+  | "fixed", Some ("uint64", _) -> Some ("fixed_uint64", 1)
+  | "sfixed", Some ("int", _) -> Some ("sfixed_int", 1)
+  | "sfixed", Some ("int32", _) -> Some ("sfixed_int32", 5)
+  | "float", Some ("double", _) -> Some ("float", 5)
+  | _ -> None
+
 (* A type with `@encode`/`@decode`: converted through its representation,
    never by its own shape. *)
 let proto_conv st t = match repr t with TNamed (n, []) when Hashtbl.mem st.convs n -> Some (Hashtbl.find st.convs n) | _ -> None
@@ -640,12 +652,40 @@ let proto_wire st t =
   let t = proto_rep st t in
   match proto_scalar t with Some (_, w) -> w | None -> if proto_enum st t <> None then 0 else 2
 
-(* A struct's fields with their numbers and types, once [proto_check] has
+(* A oneof: an `Option` of an enum whose variants each carry one value and
+   have a `@field` number, on a struct field without one. The enum, and its
+   variants with their numbers, types and kinds. *)
+let proto_oneof st ft =
+  match repr ft with
+  | TNamed ("Option", [ a ]) -> (
+    match proto_enum st a with
+    | Some (n, args) -> (
+      let ed = Hashtbl.find st.enums n in
+      let one (v, _, ts) = match (ts, List.assoc_opt v ed.en_nums) with [ t ], Some (k, _) -> Some (v, k, t) | _ -> None in
+      match List.map one ed.en_variants with
+      | vs when vs <> [] && List.for_all Option.is_some vs ->
+        let env = List.combine ed.en_gen args in
+        Some (n, List.map (fun (v, k, t) -> (v, k, field_ty env t, List.assoc_opt v ed.en_kinds)) (List.filter_map Fun.id vs))
+      | _ -> None)
+    | None -> None)
+  | _ -> None
+
+(* A struct's fields with their numbers (0 for a oneof, whose variants have
+   their own) and types, once [proto_check] has
    passed it. *)
 let proto_fields st n args =
   let sd = Hashtbl.find st.structs n in
   let env = List.combine sd.st_gen args in
-  List.map (fun (f, _, fte) -> (f, fst (List.assoc f sd.st_nums), field_ty env fte)) sd.st_fields
+  List.map
+    (fun (f, _, fte) ->
+      let ft = field_ty env fte in
+      let num =
+        match proto_oneof st ft with
+        | Some _ -> 0
+        | None -> fst (List.assoc f sd.st_nums)
+      in
+      (f, num, ft, List.assoc_opt f sd.st_kinds))
+    sd.st_fields
 
 (* A variant's number: its `@field`, or its index. *)
 let proto_variants st n =
@@ -667,14 +707,40 @@ let proto_check st top =
       Hashtbl.replace seen (show t) ();
       let sd = Hashtbl.find st.structs n in
       let env = List.combine sd.st_gen args in
+      let taken = Hashtbl.create 8 in
+      let take k what =
+        match Hashtbl.find_opt taken k with
+        | Some other -> raise (Proto_no (sprintf "%s and %s of `%s` both have the number %d" other what (show t) k))
+        | None -> Hashtbl.replace taken k what
+      in
       List.iter
         (fun (f, _, fte) ->
-          if not (List.mem_assoc f sd.st_nums) then raise (Proto_no (sprintf "field `%s` of `%s` has no `@field` number" f (show t)));
+          let num = List.assoc_opt f sd.st_nums in
+          let oneof = if num <> None then None else match field_ty env fte with ft -> proto_oneof st ft | exception Unsupported _ -> None in
+          if num = None && oneof = None then raise (Proto_no (sprintf "field `%s` of `%s` has no `@field` number" f (show t)));
+          Option.iter (fun (k, _) -> take k (sprintf "field `%s`" f)) num;
           let ft =
             try field_ty env fte
             with Unsupported w -> raise (Proto_no (sprintf "field `%s` of `%s` holds %s, which has no protobuf form" f (show t) w))
           in
-          field ft)
+          (match List.assoc_opt f sd.st_kinds with
+           | Some k ->
+             let a = match repr ft with TNamed ("Option", [ a ]) | TList a -> a | TMap (_, v) -> v | _ -> ft in
+             if proto_kind a k = None then
+               raise (Proto_no (sprintf "field `%s` of `%s` is `%s`, which protobuf does not write as `%s`" f (show t) (show ft) k))
+           | None -> ());
+          match oneof with
+          | Some (n, vs) ->
+            List.iter
+              (fun (v, k, a, kind) ->
+                take k (sprintf "variant `%s` of `%s`" v n);
+                (match kind with
+                 | Some w when proto_kind a w = None ->
+                   raise (Proto_no (sprintf "variant `%s` of `%s` is `%s`, which protobuf does not write as `%s`" v n (show a) w))
+                 | _ -> ());
+                elem a)
+              vs
+          | None -> field ft)
         sd.st_fields
     end
   and field ft =
@@ -757,38 +823,74 @@ and proto_bodies st t : block * block =
     let fs = proto_fields st n args in
     (* the parts' coders first, in order *)
     List.iter
-      (fun (_, _, ft) ->
+      (fun (_, _, ft, _) ->
         match repr ft with
+        | _ when proto_oneof st ft <> None ->
+          Option.iter (fun (_, vs) -> List.iter (fun (_, _, a, _) -> ignore (proto_coders st a)) vs) (proto_oneof st ft)
         | TNamed ("Option", [ a ]) | TList a -> ignore (proto_coders st a)
         | TMap (k, v) -> ignore (proto_coders st k); ignore (proto_coders st v)
         | _ -> ignore (proto_coders st ft))
       fs;
-    let enc_of a = let e, _, _ = proto_coders st a in e and dec_of a = let _, d, _ = proto_coders st a in d in
-    let wire_of a = let _, _, w = proto_coders st a in w in
-    let put (f, num, ft) =
+    let coders kind a =
+      match Option.bind kind (proto_kind a) with
+      | Some (s, w) -> (jf st ("of_" ^ s), jf st ("from_" ^ s), w)
+      | None -> proto_coders st a
+    in
+    let put (f, num, ft, kind) =
+      let enc_of a = let e, _, _ = coders kind a in e and wire_of a = let _, _, w = coders kind a in w in
       let value = ex st (EField (x, f, st.sp)) in
       match repr ft with
       | TNamed ("Option", [ a ]) -> call st (jf st "put_option") [ int num; int (wire_of a); value; var st (enc_of a) ]
       | TList a -> call st (jf st (if wire_of a = 2 then "put_repeated" else "put_packed")) [ int num; value; var st (enc_of a) ]
-      | TMap (k, v) -> call st (jf st "put_map") [ int num; value; int (wire_of k); var st (enc_of k); int (wire_of v); var st (enc_of v) ]
+      | TMap (k, v) -> call st (jf st "put_map") [ int num; value; int (proto_wire st k); var st (let e, _, _ = proto_coders st k in e); int (wire_of v); var st (enc_of v) ]
       | _ when proto_struct st (proto_rep st ft) <> None -> call st (jf st "always") [ int num; int 2; call st (enc_of ft) [ value ] ]
       | _ -> call st (jf st "put") [ int num; int (wire_of ft); call st (enc_of ft) [ value ] ]
     in
-    let get (f, num, ft) =
+    let get (f, num, ft, kind) =
+      let dec_of a = let _, d, _ = coders kind a in d and wire_of a = let _, _, w = coders kind a in w in
       let fsv = var st "fs" and path = call st (jf st "inside") [ at; str st f ] in
       let got =
         match repr ft with
+        | _ when proto_oneof st ft <> None ->
+          let n, vs = Option.get (proto_oneof st ft) in
+          let arm (v, k, a, kind) =
+            let _, d, _ = coders kind a in
+            let read = try_ st (call st (jf st "one") [ fsv; int k; path; var st d ]) in
+            { apat = pat st (PInt (Int64.of_int k)); aguard = None; abody = call st "Ok" [ call st "Some" [ ex st (EMethod (var st n, v, st.sp, [ read ])) ] ] }
+          in
+          let none = { apat = pat st PWild; aguard = None; abody = call st "Ok" [ var st "None" ] } in
+          let last = call st (jf st "latest") [ fsv; ex st (EList (List.map (fun (_, k, _, _) -> int k) vs)) ] in
+          ex st (EMatch (last, List.map arm vs @ [ none ]))
         | TNamed ("Option", [ a ]) -> call st (jf st "maybe") [ fsv; int num; path; var st (dec_of a) ]
         | TList a when wire_of a = 2 -> call st (jf st "repeated") [ fsv; int num; path; var st (dec_of a) ]
         | TList a -> call st (jf st "packed") [ fsv; int num; path; int (wire_of a); var st (dec_of a) ]
-        | TMap (k, v) -> call st (jf st "map_of") [ fsv; int num; path; var st (dec_of k); var st (dec_of v) ]
+        | TMap (k, v) -> call st (jf st "map_of") [ fsv; int num; path; var st (let _, d, _ = proto_coders st k in d); var st (dec_of v) ]
         | _ -> call st (jf st "one") [ fsv; int num; path; var st (dec_of ft) ]
       in
       (f, st.sp, try_ st got)
     in
     (* written in order of their numbers, as protobuf's libraries write them *)
-    let by_num = List.sort (fun (_, a, _) (_, b, _) -> compare a b) fs in
-    let enc = call st (jf st "message") [ ex st (EList (List.map put by_num)) ] in
+    let puts =
+      List.concat_map
+        (fun ((f, num, ft, _) as field) ->
+          match proto_oneof st ft with
+          | Some (n, vs) ->
+            (* a part for each variant, at its own number *)
+            List.map
+              (fun (v, k, a, kind) ->
+                let e, _, w = coders kind a in
+                let set =
+                  { apat = pat st (PVariant (None, "Some", [ pat st (PVariant (Some n, v, [ pat st (PBind "p") ])) ])); aguard = None;
+                    abody = call st (jf st "always") [ int k; int w; call st e [ var st "p" ] ] }
+                in
+                let other = { apat = pat st PWild; aguard = None; abody = call st (jf st "nothing") [] } in
+                (k, ex st (EMatch (ex st (EField (x, f, st.sp)), [ set; other ]))))
+              vs
+          | None -> [ (num, put field) ])
+        fs
+    in
+    let by_num = List.stable_sort (fun (a, _) (b, _) -> compare a b) puts in
+    let enc = call st (jf st "message") [ ex st (EList (List.map snd by_num)) ] in
     let s = { sdesc = SLet (false, "fs", st.sp, None, try_ st (call st (jf st "fields") [ r; at ])); sspan = st.sp } in
     (only enc, block st [ s ] (call st "Ok" [ ex st (EStruct (n, st.sp, List.map get fs)) ]))
   | None, None, Some (n, _) ->

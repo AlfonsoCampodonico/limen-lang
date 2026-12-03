@@ -1,0 +1,25 @@
+use protobuf
+
+struct P {
+    a: Int @field(1, sint),
+    b: Int32 @field(2, sint),
+    c: UInt32 @field(3, fixed),
+    d: UInt64 @field(4, fixed),
+    e: Int @field(5, sfixed),
+    f: Int32 @field(6, sfixed),
+    g: Float @field(7, float),
+    h: List[Int] @field(8, sint),
+    i: List[Float] @field(9, float),
+    j: Option[Int32] @field(10, sfixed),
+    k: Map[Str, Float] @field(11, float),
+}
+
+fn main(root: Root) {
+    let mut m: Map[Str, Float] = map()
+    m["x"] = 2.5
+    let p = P { a: -3, b: (-2).to_int32(), c: 7, d: 9, e: -1, f: (-5).to_int32(), g: 0.1, h: [-1, 1, 9223372036854775807, -9223372036854775807 - 1], i: [1.5, -0.0, 1.0e-45, 3.5e38, 16777217.0, 1.0e-40], j: Some(0.to_int32()), k: m }
+    let b = protobuf.encode(p)
+    root.stdout.print("{b.len()} {b}")
+    let q: Result[P, Str] = protobuf.decode(b)
+    root.stdout.print("{q}")
+}

@@ -261,7 +261,7 @@ kubeconfig.
   publishing the package.
 - gRPC, for the APIs that speak it. Protobuf is done: `@field(n)` on struct
   fields and enum variants, and `protobuf.encode` and `protobuf.decode`
-  written by the compiler (section 19 of SPEC.md). HTTP/2 is done: ALPN on
+  written by the compiler, with every proto3 scalar and `oneof` (section 19 of SPEC.md). HTTP/2 is done: ALPN on
   TLS connections (`Net.offering`, `Listen.offering`, `Conn.protocol`), the
   `hpack` module, and the `http2` client, over TLS or h2c, with flow
   control, trailers and many concurrent streams on one connection. The

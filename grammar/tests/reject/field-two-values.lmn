@@ -1,0 +1,3 @@
+enum A {
+    @field(1) B(Int, Int),
+}

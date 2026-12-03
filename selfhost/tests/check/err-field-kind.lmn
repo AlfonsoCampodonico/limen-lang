@@ -1,0 +1,19 @@
+use protobuf
+
+struct A {
+    @field(1, sint) a: Str,
+}
+
+struct B {
+    @field(1, fixed) a: List[Int],
+}
+
+struct C {
+    @field(1, float) a: Map[Str, Int],
+}
+
+fn main(root: Root) {
+    let a = protobuf.encode(A { a: "" })
+    let b = protobuf.encode(B { a: [] })
+    let c = protobuf.encode(C { a: map() })
+}
