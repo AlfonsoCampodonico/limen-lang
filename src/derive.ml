@@ -1025,10 +1025,11 @@ let rec concrete t =
 
 (* The program with every `json.encode` and `json.decode`, every
    `yaml.encode` and `yaml.decode`, and every `sql.decode`, `sql.values`,
-   `db.all` and `db.one`, pointed at its conversion and those conversions
-   added, or None when it uses none of them. [json], [yaml] and [rows] are
-   those modules' names here, when loaded. *)
-let expand ?json ?yaml ?(rows = []) ?proto ?(convs = Hashtbl.create 1) (items : item list) : (item list * Diag.t list) option =
+   `db.all` and `db.one`, and every gRPC `c.call` and `c.call_within`,
+   pointed at its conversion and those conversions added, or None when it
+   uses none of them. [json], [yaml], [rows], [proto] and [grpc] are those
+   modules' names here, when loaded. *)
+let expand ?json ?yaml ?(rows = []) ?proto ?grpc ?(convs = Hashtbl.create 1) (items : item list) : (item list * Diag.t list) option =
   begin
     let structs = Hashtbl.create 16 and enums = Hashtbl.create 16 in
     (* the prelude's types too: Result is an enum like any other *)
@@ -1042,6 +1043,8 @@ let expand ?json ?yaml ?(rows = []) ?proto ?(convs = Hashtbl.create 1) (items : 
     let rgs = List.map (mk "Value") rows in
     (* protobuf's, in the protobuf module *)
     let ps = mk "" (Option.value ~default:"" proto) in
+    (* grpc's calls, in the grpc module, their problems with protobuf's *)
+    let gs = mk "" (Option.value ~default:"" grpc) in
     let wrappers = Hashtbl.create 16 in
     let found = ref false in
     let is_json n = json <> None && (n = jf js "encode" || n = jf js "decode" || n = jf js "to_value" || n = jf js "from_value") in
@@ -1051,16 +1054,18 @@ let expand ?json ?yaml ?(rows = []) ?proto ?(convs = Hashtbl.create 1) (items : 
     let db_module (recv : expr) =
       match repr recv.ety with TNamed (n, []) -> List.find_opt (fun st -> n = jf st "Db") rgs | _ -> None
     in
+    let grpc_client (recv : expr) = grpc <> None && proto <> None && (match repr recv.ety with TNamed (n, []) -> n = jf gs "Client" | _ -> false) in
     let fn_item w sp params ret body =
       IFn
         { fn_name = w; fn_span = sp; fn_gen = []; fn_params = params; fn_ret = Some ret; fn_body = body;
           fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_pub = false; fn_bounds = [];
           fn_foreign = None; fn_deprecated = None; fn_convert = None }
     in
-    (* the type a use converts, or an E0212 when it is not known *)
-    let known st (e : expr) what note =
+    (* the type a use converts, [t] when given or the use's one type
+       argument, or an E0212 when it is not known *)
+    let known ?t st (e : expr) what note =
       st.sp <- e.espan;
-      let t = match e.einst with [ (_, t) ] -> repr t | _ -> TErr in
+      let t = match t with Some t -> repr t | None -> (match e.einst with [ (_, t) ] -> repr t | _ -> TErr) in
       if concrete t then Some t
       else begin
         st.diags <-
@@ -1122,6 +1127,38 @@ let expand ?json ?yaml ?(rows = []) ?proto ?(convs = Hashtbl.create 1) (items : 
             let inner = match fn_via t with Some p when inner = "a function" -> sprintf "a function through `%s`" p | _ -> inner in
             no_form st e what t inner holds))
     in
+    (* protobuf's conversion of [t], one way, written once: its wrapper's
+       name, or None with an E0212 for [what], the use [e] *)
+    let proto_wrapper st encode what (e : expr) t =
+      let key = (if encode then "protobuf.encode" else "protobuf.decode") ^ " " ^ show t in
+      match Hashtbl.find_opt wrappers key with
+      | Some w -> Some w
+      | None -> (
+        match lacking st t encode with
+        | Some c -> st.diags <- missing e what t c encode :: st.diags; None
+        | None ->
+        try
+          proto_check st t;
+          let to_, from, _ = proto_coders st t in
+          let w = jf st (sprintf "%s$%d" (if encode then "encode" else "decode") (Hashtbl.length wrappers + 1)) in
+          let prm n t = { prm_name = n; prm_span = e.espan; prm_ty = t; prm_default = None; prm_mut = false } in
+          let item =
+            if encode then fn_item w e.espan [ prm "x" (written st t) ] (written st TBytes) (block st [] (call st to_ [ var st "x" ]))
+            else
+              fn_item w e.espan [ prm "b" (written st TBytes) ] (written st (TNamed ("Result", [ t; TStr ])))
+                (block st [] (call st (jf st "from_message") [ var st "b"; var st from ]))
+          in
+          st.out <- item :: st.out;
+          Hashtbl.replace wrappers key w;
+          Some w
+        with Proto_no clause ->
+          let note =
+            if String.ends_with ~suffix:"has no `@field` number" clause then "give every field a number: `@field(1) id: Int`"
+            else "protobuf holds Int, the fixed-size integers, Bool, Float, Str, Bytes, structs whose fields have `@field` numbers, enums without payloads, and Option, List and Map of those"
+          in
+          st.diags <- Diag.make "E0212" e.espan (sprintf "`%s` cannot convert `%s`: %s" what (show t) clause) ~notes:[ note ] :: st.diags;
+          None)
+    in
     (* a use of protobuf's `encode` or `decode` *)
     let convert_proto st n (e : expr) =
       let encode = n = jf st "encode" in
@@ -1129,34 +1166,59 @@ let expand ?json ?yaml ?(rows = []) ?proto ?(convs = Hashtbl.create 1) (items : 
       match known st e what (if encode then "convert where the type is known" else "say the type: `let p: Ping = protobuf.decode(b)?`") with
       | None -> ()
       | Some t -> (
-        let key = what ^ " " ^ show t in
-        match Hashtbl.find_opt wrappers key with
+        match proto_wrapper st encode what e t with
         | Some w -> e.edesc <- EVar w; e.einst <- []
-        | None -> (
-          match lacking st t encode with
-          | Some c -> st.diags <- missing e what t c encode :: st.diags
-          | None ->
-          try
-            proto_check st t;
-            let to_, from, _ = proto_coders st t in
-            let w = jf st (sprintf "%s$%d" (if encode then "encode" else "decode") (Hashtbl.length wrappers + 1)) in
-            let prm n t = { prm_name = n; prm_span = e.espan; prm_ty = t; prm_default = None; prm_mut = false } in
-            let item =
-              if encode then fn_item w e.espan [ prm "x" (written st t) ] (written st TBytes) (block st [] (call st to_ [ var st "x" ]))
-              else
-                fn_item w e.espan [ prm "b" (written st TBytes) ] (written st (TNamed ("Result", [ t; TStr ])))
-                  (block st [] (call st (jf st "from_message") [ var st "b"; var st from ]))
-            in
-            st.out <- item :: st.out;
-            Hashtbl.replace wrappers key w;
-            e.edesc <- EVar w;
-            e.einst <- []
-          with Proto_no clause ->
-            let note =
-              if String.ends_with ~suffix:"has no `@field` number" clause then "give every field a number: `@field(1) id: Int`"
-              else "protobuf holds Int, the fixed-size integers, Bool, Float, Str, Bytes, structs whose fields have `@field` numbers, enums without payloads, and Option, List and Map of those"
-            in
-            st.diags <- Diag.make "E0212" e.espan (sprintf "`%s` cannot convert `%s`: %s" what (show t) clause) ~notes:[ note ] :: st.diags))
+        | None -> ())
+    in
+    (* a gRPC call, `c.call(path, req, metadata)` or `c.call_within(clock,
+       ms, path, req, metadata)` ([m]): pointed at `grpc.call$N`, which
+       encodes the request, makes the call with `call_bytes` (or
+       `call_bytes_within`) and decodes the response *)
+    let convert_call (e : expr) recv m args =
+      let st = ps in
+      let what = "grpc." ^ m in
+      let arg n = match List.assoc_opt n e.einst with Some t -> t | None -> TErr in
+      let shown = if m = "call" then "c.call(path, req)" else "c.call_within(clock, ms, path, req)" in
+      match known ~t:(arg "Req") st e what "convert where the type is known" with
+      | None -> ()
+      | Some req -> (
+        match known ~t:(arg "Resp") st e what (sprintf "say the type: `let r: Reply = %s?`" shown) with
+        | None -> ()
+        | Some resp -> (
+          let key = gs.q ^ " " ^ what ^ " " ^ show req ^ " " ^ show resp in
+          let point w = e.edesc <- ECall ({ (var st w) with espan = e.espan }, recv :: args); e.einst <- [] in
+          match Hashtbl.find_opt wrappers key with
+          | Some w -> point w
+          | None -> (
+            match proto_wrapper st true what e req with
+            | None -> ()
+            | Some enc -> (
+              match proto_wrapper st false what e resp with
+              | None -> ()
+              | Some dec -> (
+                (* the method it stands for, its parameters as they are
+                   written with the request's type put in; their defaults
+                   are all `[]` *)
+                match List.find_map (function IFn d when d.fn_name = jf gs "Client" ^ "::" ^ m -> Some d | _ -> None) items with
+                | None -> ()
+                | Some d ->
+                  let params =
+                    List.map
+                      (fun p ->
+                        { p with
+                          prm_span = e.espan;
+                          prm_ty = (if p.prm_name = "req" then written st req else p.prm_ty);
+                          prm_default = Option.map (fun _ -> ex st (EList [])) p.prm_default })
+                      d.fn_params
+                  in
+                  let pass = List.map (fun p -> if p.prm_name = "req" then call st enc [ var st "req" ] else var st p.prm_name) (List.tl d.fn_params) in
+                  let bytes_call = ex st (EMethod (var st "self", (if m = "call" then "call_bytes" else "call_bytes_within"), st.sp, pass)) in
+                  let body = block st [] (call st (jf gs "decoded") [ bytes_call; var st dec ]) in
+                  let ret = TNamed ("Result", [ resp; TNamed (jf gs "Status", []) ]) in
+                  let w = jf gs (sprintf "%s$%d" m (Hashtbl.length wrappers + 1)) in
+                  st.out <- fn_item w e.espan params (written st ret) body :: st.out;
+                  Hashtbl.replace wrappers key w;
+                  point w)))))
     in
     let visit (e : expr) =
       match e.edesc with
@@ -1191,6 +1253,11 @@ let expand ?json ?yaml ?(rows = []) ?proto ?(convs = Hashtbl.create 1) (items : 
             e.edesc <- EVar (if decode then reader else writer);
             e.einst <- []
           with Unsupported inner -> no_form st e what t inner "SQL")))
+      | EMethod (recv, (("call" | "call_within") as m), _, args) when grpc_client recv ->
+        found := true;
+        convert_call e recv m args;
+        js.diags <- ps.diags @ js.diags;
+        ps.diags <- []
       | EMethod (recv, (("all" | "one") as m), _, args) when db_module recv <> None -> (
         found := true;
         let st = Option.get (db_module recv) in
