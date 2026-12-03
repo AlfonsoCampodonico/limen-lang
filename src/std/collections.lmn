@@ -1,0 +1,303 @@
+// Collections beyond List and Map: a heap (priority queue), a deque (a queue
+// open at both ends) and a set.
+//
+// They are values, like lists: assigning one copies it on its next change, and
+// the methods that change one take `mut self`, so it must be a `mut` place:
+//
+//     let mut h = collections.heap()
+//     h.push(3)
+//     h.push(1)
+//     h.pop()     // Some(1)
+//
+// A heap and a deque keep the room they grew to, as a list's capacity: a slot
+// a pop leaves holds its old value until a push writes over it.
+
+// ---------- Heap ----------
+
+// A priority queue: `pop` gives the item that comes first in its order, in
+// O(log n). `heap()` orders by `<`, so the smallest comes first; `heap_by`
+// takes any order, such as `|a, b| a > b` for the largest first.
+pub struct Heap[T] {
+    items: List[T],
+    n: Int,
+    less: fn(T, T) -> Bool,
+}
+
+// An empty heap whose `pop` gives the smallest item.
+pub fn heap[T: Ordered]() -> Heap[T] {
+    Heap { items: [], n: 0, less: |a: T, b: T| a < b }
+}
+
+// An empty heap whose `pop` gives the item for which `less` says it goes
+// before every other.
+pub fn heap_by[T](less: fn(T, T) -> Bool) -> Heap[T] {
+    Heap { items: [], n: 0, less }
+}
+
+// A heap of `xs`, smallest first, built in O(n).
+pub fn heap_of[T: Ordered](xs: List[T]) -> Heap[T] {
+    let less = |a: T, b: T| a < b
+    let mut items = xs
+    let mut i = xs.len() / 2 - 1
+    while i >= 0 {
+        down(mut items, i, xs.len(), less)
+        i = i - 1
+    }
+    Heap { items, n: xs.len(), less }
+}
+
+pub fn len[T](self: Heap[T]) -> Int {
+    self.n
+}
+
+pub fn is_empty[T](self: Heap[T]) -> Bool {
+    self.n == 0
+}
+
+// The item `pop` would give, without taking it.
+pub fn peek[T](self: Heap[T]) -> Option[T] {
+    if self.n == 0 { None } else { Some(self.items[0]) }
+}
+
+pub fn push[T](mut self: Heap[T], x: T) {
+    put(mut self.items, self.n, x, self.less)
+    self.n = self.n + 1
+}
+
+// Takes the first item in the heap's order, or `None` when it is empty.
+pub fn pop[T](mut self: Heap[T]) -> Option[T] {
+    if self.n == 0 {
+        return None
+    }
+    self.n = self.n - 1
+    Some(take(mut self.items, self.n, self.less))
+}
+
+// The items in the order `pop` would give them; the heap is unchanged.
+pub fn to_list[T](self: Heap[T]) -> List[T] {
+    let mut h = self
+    let mut out: List[T] = []
+    while h.n > 0 {
+        match h.pop() {
+            Some(x) => out.push(x),
+            None => {},
+        }
+    }
+    out
+}
+
+// The heap's list work, on the list itself (`mut a`), so that each change
+// is made in place.
+
+// Puts `x` at `n`, the first free slot, and moves it up past its parents.
+fn put[T](mut a: List[T], n: Int, x: T, less: fn(T, T) -> Bool) {
+    if n < a.len() {
+        a[n] = x
+    } else {
+        a.push(x)
+    }
+    let mut i = n
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if !less(a[i], a[parent]) {
+            break
+        }
+        let t = a[i]
+        a[i] = a[parent]
+        a[parent] = t
+        i = parent
+    }
+}
+
+// Takes the top of a heap of `n + 1` items, leaving one of `n`.
+fn take[T](mut a: List[T], n: Int, less: fn(T, T) -> Bool) -> T {
+    let top = a[0]
+    if n > 0 {
+        a[0] = a[n]
+        down(mut a, 0, n, less)
+    }
+    top
+}
+
+// Moves the item at `start` down until neither child of it comes first.
+fn down[T](mut a: List[T], start: Int, n: Int, less: fn(T, T) -> Bool) {
+    let mut i = start
+    while true {
+        let l = 2 * i + 1
+        let r = l + 1
+        let mut first = i
+        if l < n && less(a[l], a[first]) {
+            first = l
+        }
+        if r < n && less(a[r], a[first]) {
+            first = r
+        }
+        if first == i {
+            break
+        }
+        let t = a[i]
+        a[i] = a[first]
+        a[first] = t
+        i = first
+    }
+}
+
+// ---------- Deque ----------
+
+// A queue open at both ends: `push_back`, `push_front`, `pop_front` and
+// `pop_back` each take O(1) (amortized: it doubles its room when full).
+// As a FIFO queue, `push_back` and `pop_front`; as a stack, `push_back` and
+// `pop_back`.
+pub struct Deque[T] {
+    items: List[T],
+    head: Int,
+    n: Int,
+}
+
+pub fn deque[T]() -> Deque[T] {
+    Deque { items: [], head: 0, n: 0 }
+}
+
+// A deque holding `xs`, front first.
+pub fn deque_of[T](xs: List[T]) -> Deque[T] {
+    Deque { items: xs, head: 0, n: xs.len() }
+}
+
+pub fn len[T](self: Deque[T]) -> Int {
+    self.n
+}
+
+pub fn is_empty[T](self: Deque[T]) -> Bool {
+    self.n == 0
+}
+
+pub fn front[T](self: Deque[T]) -> Option[T] {
+    self.get(0)
+}
+
+pub fn back[T](self: Deque[T]) -> Option[T] {
+    self.get(self.n - 1)
+}
+
+// The item `i` places from the front, or `None` past either end.
+pub fn get[T](self: Deque[T], i: Int) -> Option[T] {
+    if i < 0 || i >= self.n { None } else { Some(self.items[(self.head + i) % self.items.len()]) }
+}
+
+pub fn push_back[T](mut self: Deque[T], x: T) {
+    self.grow(x)
+    set_at(mut self.items, (self.head + self.n) % self.items.len(), x)
+    self.n = self.n + 1
+}
+
+pub fn push_front[T](mut self: Deque[T], x: T) {
+    self.grow(x)
+    self.head = (self.head + self.items.len() - 1) % self.items.len()
+    set_at(mut self.items, self.head, x)
+    self.n = self.n + 1
+}
+
+pub fn pop_front[T](mut self: Deque[T]) -> Option[T] {
+    if self.n == 0 {
+        return None
+    }
+    let x = self.items[self.head]
+    self.head = (self.head + 1) % self.items.len()
+    self.n = self.n - 1
+    Some(x)
+}
+
+pub fn pop_back[T](mut self: Deque[T]) -> Option[T] {
+    if self.n == 0 {
+        return None
+    }
+    self.n = self.n - 1
+    Some(self.items[(self.head + self.n) % self.items.len()])
+}
+
+// The items, front first.
+pub fn to_list[T](self: Deque[T]) -> List[T] {
+    (0..<self.n).map(|i| self.items[(self.head + i) % self.items.len()])
+}
+
+// Makes room for one more item when full: the items in order, then as many
+// again to fill the new room (`x` when empty), which pushes write over.
+fn grow[T](mut self: Deque[T], x: T) {
+    if self.n < self.items.len() {
+        return
+    }
+    let now = self.to_list()
+    self.items = if now.is_empty() { [x] } else { now + now }
+    self.head = 0
+}
+
+// Writes `x` at `i` on the list itself, so the write is made in place.
+fn set_at[T](mut a: List[T], i: Int, x: T) {
+    a[i] = x
+}
+
+// ---------- Set ----------
+
+// Distinct values, kept in the order they were first added. `contains`, `add`
+// and `remove` take O(1) on average, as a map's keys do.
+pub struct Set[T: Key] {
+    m: Map[T, Bool],
+}
+
+pub fn set[T: Key]() -> Set[T] {
+    Set { m: map() }
+}
+
+// A set of the distinct items of `xs`.
+pub fn set_of[T: Key](xs: List[T]) -> Set[T] {
+    let mut s = Set { m: map() }
+    for x in xs {
+        s.m[x] = true
+    }
+    s
+}
+
+pub fn len[T](self: Set[T]) -> Int {
+    self.m.len()
+}
+
+pub fn is_empty[T](self: Set[T]) -> Bool {
+    self.m.is_empty()
+}
+
+pub fn contains[T](self: Set[T], x: T) -> Bool {
+    self.m.contains(x)
+}
+
+pub fn add[T](mut self: Set[T], x: T) {
+    self.m[x] = true
+}
+
+pub fn remove[T](mut self: Set[T], x: T) {
+    self.m.remove(x)
+}
+
+// The values, in the order they were first added.
+pub fn to_list[T](self: Set[T]) -> List[T] {
+    self.m.keys()
+}
+
+// The values in either set: this one's, then the other's new ones.
+pub fn union[T](self: Set[T], other: Set[T]) -> Set[T] {
+    Set { m: self.m.merge(other.m) }
+}
+
+// The values in both sets, in this one's order.
+pub fn intersect[T](self: Set[T], other: Set[T]) -> Set[T] {
+    Set { m: self.m.filter(|k, _| other.m.contains(k)) }
+}
+
+// The values in this set and not the other, in this one's order.
+pub fn difference[T](self: Set[T], other: Set[T]) -> Set[T] {
+    Set { m: self.m.filter(|k, _| !other.m.contains(k)) }
+}
+
+// Whether every value of this set is in `other`.
+pub fn is_subset[T](self: Set[T], other: Set[T]) -> Bool {
+    self.m.keys().all(|k| other.m.contains(k))
+}

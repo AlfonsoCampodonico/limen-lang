@@ -489,8 +489,10 @@ let rec find_var env n =
 
 (* A variable's value, ready to be used anywhere: a list it was building
    becomes an ordinary list (and stays one in the cell, so the next change
-   copies it first: other holders of the value never see a change). *)
-let settle_buf b = VList (if Array.length b.items = b.len then b.items else Array.sub b.items 0 b.len)
+   copies it first: other holders of the value never see a change). The list
+   is always a copy: a struct may lend its buffer to a by-value parameter
+   (see EMethod), and what the callee settles must not share it. *)
+let settle_buf b = VList (Array.sub b.items 0 b.len)
 let settle_bbuf b = VBytes (Bytes.sub_string b.bb 0 b.bl)
 
 (* A `mut` argument that is a field of a struct variable (`mut s.items`)
@@ -643,7 +645,16 @@ let is_mut (a : Ast.expr) = match a.edesc with EMut _ -> true | _ -> false
 
 (* The list a variable is building, read without settling it: for reads
    that cannot keep the list (an element, its length). *)
-let peek env (e : Ast.expr) = match e.edesc with EVar n -> (match find_var env n with Some { contents = VBuf b } -> Some b | _ -> None) | _ -> None
+let peek env (e : Ast.expr) =
+  match e.edesc with
+  | EVar n -> (match find_var env n with Some { contents = VBuf b } -> Some b | _ -> None)
+  | EField ({ edesc = EVar n; _ }, f, _) when !nested_bufs -> (
+    (* a list field a struct variable is changing in place (`mut s.items`) *)
+    match find_var env n with
+    | Some { contents = VStruct (_, fs) } -> (
+      match List.find_opt (fun (k, _) -> same_name k f) fs with Some (_, VBuf b) -> Some b | _ -> None)
+    | _ -> None)
+  | _ -> None
 
 (* The variable's cell as a list it can change in place, made so if needed. *)
 let own r =
@@ -2617,7 +2628,20 @@ let rec eval rt env e : value =
       let avs = List.map (eval rt env) args in
       call_method rt rv name avs e.espan
     | None -> (
-      let rv = eval rt env recv in
+      let rv =
+        match recv.edesc with
+        | EVar n
+          when !nested_bufs
+               && List.for_all (fun (a : expr) -> match a.edesc with EVar _ | EInt _ | EBool _ -> true | _ -> false) args -> (
+          (* a struct variable holding a list buffer is lent to the method
+             as it is, not settled: settling copies the list, and a loop
+             such as `while !h.is_empty()` would copy it every time. The
+             parameter can't change it, and anything the method keeps of it
+             is settled, which copies; the arguments are plain, so nothing
+             changes the variable while the method runs. *)
+          match find_var env n with Some { contents = VStruct _ as v } when holds_buf v -> v | _ -> eval rt env recv)
+        | _ -> eval rt env recv
+      in
       let avs = List.map (eval rt env) args in
       match (!keeping, rv) with
       | Some k, (VStr _ | VBytes _ | VList _) when List.mem name heavy_methods ->
@@ -2634,6 +2658,12 @@ let rec eval rt env e : value =
       | _ -> call_method rt rv name avs e.espan))
   | EField ({ edesc = EVar en; _ }, name, _) when find_var env en = None && Hashtbl.mem rt.enums en ->
     ctor_value rt en name
+  | EField ({ edesc = EVar en; _ }, name, _)
+    when !nested_bufs && (match find_var env en with Some { contents = VStruct _ as v } -> holds_buf v | _ -> false) ->
+    (* one field of a struct variable that holds a list buffer: read it
+       without settling the whole struct, so a `self.n` between two
+       `mut self.items` calls leaves the buffer to change in place *)
+    settle_deep (field rt !(Option.get (find_var env en)) name)
   | EField (recv, name, _) -> field rt (eval rt env recv) name
   | EIndex (a, i) when peek_bytes env a <> None -> (
     match eval rt env i with
@@ -3077,6 +3107,19 @@ and place_set rt root path g =
     if k < 0L || k >= Int64.of_int b.len then raise (Panic (Core.msg_list_index k b.len, sp));
     let i = Int64.to_int k in
     b.items.(i) <- place_change rt b.items.(i) rest g
+  | _ :: _, VStruct _ when !nested_bufs && List.for_all (function `Field _ -> true | `Index _ -> false) path ->
+    (* fields of a struct variable that may hold a list buffer: rebuild
+       only the fields on the way, so `self.n = ...` leaves a buffer in
+       `self.items` to change in place; the old value, if read, is settled *)
+    let rec go v = function
+      | [] -> g (fun () -> settle_deep v)
+      | `Field f :: rest -> (
+        match v with
+        | VStruct (sn, fs) -> VStruct (sn, List.map (fun (k, y) -> if same_name k f then (k, go y rest) else (k, y)) fs)
+        | _ -> failwith "internal: a place's field")
+      | `Index _ :: _ -> failwith "internal: a field path"
+    in
+    root := go !root path
   | _ -> root := place_change rt (settle root) path g
 
 (* [v] with the value at [path] replaced by [g] of it; [g] gets the old

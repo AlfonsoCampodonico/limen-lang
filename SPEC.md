@@ -1998,7 +1998,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 
 | Module | May take |
 | --- | --- |
-| `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack` | nothing: pure |
+| `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack`, `collections` | nothing: pure |
 | `http` | `net` (Net, Conn) and `listen` (Listener, Conn) |
 | `time` | `clock` and `fs`, for `within` and `load_zone` alone |
 | `sql` | `fs` (the database file's directory); trusted with C (`[trust] foreign = ["sql"]`) to call SQLite |
@@ -2280,6 +2280,24 @@ fn numbers(r: http.Request, c: Conn) -> Result[(), IoError] {
 ### list
 
 `sort_by(xs, less)` (stable merge sort, `less(a, b)` says whether `a` goes first; to sort by a key, use the method `xs.sort_by(key)`), `index_of(xs, x)`, `find_index(xs, pred)`, `range(lo, hi)`, `remove_at(xs, i)`, `insert_at(xs, i, x)`. All return new lists.
+
+### collections
+
+A heap, a deque and a set. Each is a value, as a list is: assigning one copies it, and the methods that change one take `mut self`, so it must be a `mut` place. Pure.
+
+```
+use collections
+
+let mut h = collections.heap()
+h.push(3)
+h.push(1)
+h.pop()     // Some(1)
+```
+
+- `Heap[T]` is a priority queue: `push` and `pop` take O(log n), `peek`, `len` and `is_empty` O(1). `collections.heap()` (for an `Ordered` `T`) pops the smallest item first; `collections.heap_by(less)` pops first the item that `less(a, b)` says goes before every other, so `heap_by(|a, b| a > b)` pops the largest first and `heap_by(|a: Task, b: Task| a.due < b.due)` orders structs by a field. `collections.heap_of(xs)` builds a smallest-first heap of `xs` in O(n). `h.pop()` and `h.peek()` are `None` when it is empty; `h.to_list()` is the items in the order `pop` would give them, the heap unchanged. Items that compare equal pop in no set order.
+- `Deque[T]` is a queue open at both ends, a ring buffer that doubles when full: `push_back`, `push_front`, `pop_front` and `pop_back` take O(1) (amortized), and `get(i)` (the item `i` places from the front) O(1). Used as a FIFO queue it is `push_back` and `pop_front`. `collections.deque()` is empty and `collections.deque_of(xs)` holds `xs`, front first. `front()`, `back()`, `get(i)` and both pops are `None` past either end; `to_list()` is the items front first.
+- `Set[T]` (for a `Key` `T`, as a map's keys) holds distinct values in the order they were first added: `add`, `remove` and `contains` take O(1) on average. `collections.set()` is empty and `collections.set_of(xs)` holds the distinct items of `xs`. `a.union(b)` is `a`'s values then `b`'s new ones, `a.intersect(b)` and `a.difference(b)` keep `a`'s order, and `a.is_subset(b)` says whether every value of `a` is in `b`. `to_list()` is the values in order; removing a value that is not there does nothing.
+- A heap and a deque keep the room they grew to, as a list keeps its capacity.
 
 ### format
 
