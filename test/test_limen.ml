@@ -7694,6 +7694,398 @@ http1: Failed("http2: the server sent a frame of 4740180 bytes, more than the 16
 |v} in
   out "http2-client" ~grants:tls_grants h2_src h2_want;
   check_tsan "http2-client" ~grants:tls_grants h2_src h2_want;
+  (* ---------- grpc: framing, grpc-message's percent-encoding, codes and
+     grpc-timeout ---------- *)
+  out "grpc-units" {v|use grpc
+
+fn main(root: Root) {
+    let out = root.stdout
+    let msg = "hi".to_bytes()
+    out.print("frame: {grpc.frame(msg)}")
+    out.print("frame 300: {grpc.frame(bytes((0..<300).map(|_| 7))).slice(0, 5)}")
+    out.print("unframe: {grpc.unframe(grpc.frame(msg))}")
+    out.print("unframe empty message: {grpc.unframe(grpc.frame(bytes([])))}")
+    for b in [bytes([]), bytes([0, 0, 0]), bytes([1, 0, 0, 0, 0]), bytes([2, 0, 0, 0, 0]), bytes([0, 0, 0, 0, 3, 1]), grpc.frame(msg) + grpc.frame(msg)] {
+        out.print("unframe {b}: {grpc.unframe(b)}")
+    }
+    for s in ["plain", "a%20b", "%C3%A9t%C3%A9", "100%", "%zz%2", "%4a%4A", "%"] {
+        out.print("decode {s}: {grpc.decode_message(s)}")
+    }
+    for s in ["plain text", "50% off", "été", "tab\there\n"] {
+        let e = grpc.encode_message(s)
+        out.print("encode: {e} back: {grpc.decode_message(e) == s}")
+    }
+    out.print("codes: {(0..<17).map(|n| grpc.code_of(n).name()).join(" ")}")
+    out.print("numbers: {(0..<17).map(|n| grpc.code_of(n).number()).all(|n| n >= 0)} {grpc.code_of(16).number()} {grpc.code_of(-1)} {grpc.code_of(17)}")
+    for ms in [0, 1500, 99999999, 100000000, 6000000000000, 400000000000000, 9223372036854775807] {
+        out.print("timeout {ms}: {grpc.timeout(ms)}")
+    }
+    let s = grpc.Status { code: grpc.NotFound, message: "gone", details: bytes([]) }
+    let quiet = grpc.Status { code: grpc.Cancelled, message: "", details: bytes([]) }
+    out.print("{s.message()} | {quiet.message()} | {s.code == grpc.NotFound}")
+}
+|v} {v|frame: bytes([0, 0, 0, 0, 2, 104, 105])
+frame 300: bytes([0, 0, 0, 1, 44])
+unframe: Ok(bytes([104, 105]))
+unframe empty message: Ok(bytes([]))
+unframe bytes([]): Err("the response holds no message")
+unframe bytes([0, 0, 0]): Err("the response's message is cut short: 3 bytes")
+unframe bytes([1, 0, 0, 0, 0]): Err("the response's message is compressed, and no compression was asked for")
+unframe bytes([2, 0, 0, 0, 0]): Err("the response's message has the flags 2")
+unframe bytes([0, 0, 0, 0, 3, 1]): Err("the response's message is cut short: 1 of 3 bytes")
+unframe bytes([0, 0, 0, 0, 2, 104, 105, 0, 0, 0, 0, 2, 104, 105]): Err("the response holds more than one message")
+decode plain: plain
+decode a%20b: a b
+decode %C3%A9t%C3%A9: été
+decode 100%: 100%
+decode %zz%2: %zz%2
+decode %4a%4A: JJ
+decode %: %
+encode: plain text back: true
+encode: 50%25 off back: true
+encode: %C3%A9t%C3%A9 back: true
+encode: tab%09here%0A back: true
+codes: OK CANCELLED UNKNOWN INVALID_ARGUMENT DEADLINE_EXCEEDED NOT_FOUND ALREADY_EXISTS PERMISSION_DENIED RESOURCE_EXHAUSTED FAILED_PRECONDITION ABORTED OUT_OF_RANGE UNIMPLEMENTED INTERNAL UNAVAILABLE DATA_LOSS UNAUTHENTICATED
+numbers: true 16 Unknown Unknown
+timeout 0: 0m
+timeout 1500: 1500m
+timeout 99999999: 99999999m
+timeout 100000000: 100000S
+timeout 6000000000000: 1666667H
+timeout 400000000000000: 99999999H
+timeout 9223372036854775807: 99999999H
+grpc: NOT_FOUND: gone | grpc: CANCELLED | true
+|v};
+  (* ---------- grpc: unary calls against a small gRPC server on loopback,
+     over h2c and over TLS: messages both ways, metadata, error statuses in
+     trailers and trailers-only, HTTP statuses, bad frames, deadlines ---------- *)
+  let grpc_src = {v|use base64
+use grpc
+use hpack
+use http
+use protobuf
+
+// A small gRPC server for the tests of the grpc module, on HTTP/2 frames
+// written by hand: one connection at a time per task, answering by the
+// request's path. Requests and responses are small, so it keeps no flow
+// control and takes header blocks in one HEADERS frame.
+
+pub struct Ping {
+    @field(1) id: Int,
+    @field(2) note: Str,
+}
+
+pub struct Pong {
+    @field(1) id: Int,
+    @field(2) text: Str,
+    @field(3) tags: List[Str],
+}
+
+fn g_frame(kind: Int, flags: Int, id: Int, p: Bytes) -> Bytes {
+    let n = p.len()
+    bytes([n >> 16 & 255, n >> 8 & 255, n & 255, kind, flags, id >> 24 & 127, id >> 16 & 255, id >> 8 & 255, id & 255]) + p
+}
+
+fn g_u32(n: Int) -> Bytes {
+    bytes([n >> 24 & 255, n >> 16 & 255, n >> 8 & 255, n & 255])
+}
+
+struct GReq {
+    fields: List[(Str, Str)],
+    body: Bytes,
+}
+
+fn g_field(r: GReq, name: Str) -> Str {
+    r.fields.find(|f| f.0 == name).map(|f| f.1) ?? ""
+}
+
+// A header block in one HEADERS frame.
+fn g_head(mut enc: hpack.Table, id: Int, fields: List[(Str, Str)], end: Bool) -> Bytes {
+    let (block, t) = hpack.encode(enc, fields)
+    enc = t
+    g_frame(1, 4 | (if end { 1 } else { 0 }), id, block)
+}
+
+// A whole response: head, the body's DATA, and trailers.
+fn g_reply(mut enc: hpack.Table, id: Int, body: Bytes, trailers: List[(Str, Str)]) -> Bytes {
+    g_head(mut enc, id, [(":status", "200"), ("content-type", "application/grpc")], false) + g_frame(0, 0, id, body) + g_head(mut enc, id, trailers, true)
+}
+
+fn g_answer(mut enc: hpack.Table, id: Int, r: GReq) -> Bytes {
+    let path = g_field(r, ":path")
+    let ok = [("grpc-status", "0")]
+    if path == "/test.Echo/Say" {
+        let req: Result[Ping, Str] = match grpc.unframe(r.body) {
+            Ok(b) => protobuf.decode(b),
+            Err(e) => Err(e),
+        }
+        match req {
+            Ok(p) => {
+                let seen = r.fields.filter(|f| f.0 == "content-type" || f.0 == "te" || f.0 == "grpc-timeout" || f.0.starts_with("x-")).map(|f| "{f.0}={f.1}")
+                let pong = Pong { id: p.id + 1, text: "hello {p.note}", tags: seen }
+                g_reply(mut enc, id, grpc.frame(protobuf.encode(pong)), ok)
+            },
+            Err(e) => g_head(mut enc, id, [(":status", "200"), ("grpc-status", "3"), ("grpc-message", grpc.encode_message(e))], true),
+        }
+    } else if path == "/test.Echo/Fail" {
+        g_reply(mut enc, id, bytes([]), [("grpc-status", "5"), ("grpc-message", grpc.encode_message("no such item: é, 100%")), ("grpc-status-details-bin", base64.encode("details".to_bytes()).replace("=", ""))])
+    } else if path == "/test.Echo/TrailersOnly" {
+        g_head(mut enc, id, [(":status", "200"), ("content-type", "application/grpc"), ("grpc-status", "7"), ("grpc-message", "not for you")], true)
+    } else if path == "/test.Echo/Empty" {
+        g_head(mut enc, id, [(":status", "200"), ("content-type", "application/grpc"), ("grpc-status", "0")], true)
+    } else if path == "/test.Echo/Http503" {
+        g_head(mut enc, id, [(":status", "503")], true)
+    } else if path == "/test.Echo/Http418" {
+        g_head(mut enc, id, [(":status", "418")], true)
+    } else if path == "/test.Echo/Compressed" {
+        g_reply(mut enc, id, bytes([1, 0, 0, 0, 1, 0]), ok)
+    } else if path == "/test.Echo/Two" {
+        let one = grpc.frame(protobuf.encode(Pong { id: 1, text: "a", tags: [] }))
+        g_reply(mut enc, id, one + one, ok)
+    } else if path == "/test.Echo/Short" {
+        g_reply(mut enc, id, bytes([0, 0, 0, 0, 9, 8, 1]), ok)
+    } else if path == "/test.Echo/Garbage" {
+        g_reply(mut enc, id, grpc.frame(bytes([15, 1])), ok)
+    } else if path == "/test.Echo/NoStatus" {
+        g_reply(mut enc, id, grpc.frame(bytes([])), [("x-other", "1")])
+    } else if path == "/test.Echo/BadStatus" {
+        g_reply(mut enc, id, bytes([]), [("grpc-status", "99"), ("grpc-message", "odd")])
+    } else if path == "/test.Echo/Reset" {
+        g_frame(3, 0, id, g_u32(2))
+    } else if path == "/test.Echo/Slow" {
+        bytes([])
+    } else {
+        g_head(mut enc, id, [(":status", "200"), ("content-type", "application/grpc"), ("grpc-status", "12"), ("grpc-message", grpc.encode_message("unknown method {path}"))], true)
+    }
+}
+
+// Serve one connection until the client goes.
+fn serve_grpc(c: Conn) -> Result[Str, IoError] {
+    let mut buf = bytes([])
+    while buf.len() < 24 {
+        let more = c.read()?
+        if more == "" {
+            return Ok("")
+        }
+        buf = buf + more.to_bytes()
+    }
+    let mut at = 24
+    c.write(g_frame(4, 0, 0, bytes([])).to_str())?
+    let mut enc = hpack.table()
+    let mut dec = hpack.table()
+    let mut reqs: Map[Int, GReq] = map()
+    while true {
+        if buf.len() - at >= 9 && buf.len() - at >= 9 + (buf[at] << 16 | buf[at + 1] << 8 | buf[at + 2]) {
+            let len = buf[at] << 16 | buf[at + 1] << 8 | buf[at + 2]
+            let kind = buf[at + 3]
+            let flags = buf[at + 4]
+            let id = (buf[at + 5] << 24 | buf[at + 6] << 16 | buf[at + 7] << 8 | buf[at + 8]) & 2147483647
+            let p = buf.slice(at + 9, at + 9 + len)
+            at = at + 9 + len
+            let mut out = bytes([])
+            if kind == 4 && flags & 1 == 0 {
+                out = g_frame(4, 1, 0, bytes([]))
+            } else if kind == 1 {
+                match hpack.decode(dec, p) {
+                    Ok((fs, t)) => {
+                        dec = t
+                        let r = GReq { fields: fs, body: bytes([]) }
+                        if flags & 1 != 0 {
+                            out = g_answer(mut enc, id, r)
+                        } else {
+                            reqs[id] = r
+                        }
+                    },
+                    Err(_) => {},
+                }
+            } else if kind == 0 {
+                match reqs.get(id) {
+                    Some(r) => {
+                        let mut r2 = r
+                        r2.body = r2.body + p
+                        if flags & 1 != 0 {
+                            reqs.remove(id)
+                            out = g_answer(mut enc, id, r2)
+                        } else {
+                            reqs[id] = r2
+                        }
+                    },
+                    None => {},
+                }
+            } else if kind == 7 {
+                c.close()
+                return Ok("")
+            }
+            if !out.is_empty() {
+                c.write(out.to_str())?
+            }
+        } else {
+            let more = match c.read() {
+                Ok(m) => m,
+                Err(_) => "",
+            }
+            if more == "" {
+                c.close()
+                return Ok("")
+            }
+            buf = buf.slice(at, buf.len()) + more.to_bytes()
+            at = 0
+        }
+    }
+    Ok("")
+}
+
+// Serve every connection `l` accepts until it is closed.
+fn serve_all(l: Listener) -> Result[Str, IoError] {
+    let _ = group h interleaved {
+        let mut more = true
+        while more {
+            match l.accept() {
+                Ok(c) => h.go(|| {
+                    let _ = serve_grpc(c)
+                }),
+                Err(_) => {
+                    more = false
+                },
+            }
+        }
+    }
+    Ok("")
+}
+
+fn show(r: Result[Pong, grpc.Status]) -> Str {
+    match r {
+        Ok(p) => "ok {p.id} {p.text} {p.tags}",
+        Err(s) => "{s.code.name()} ({s.code.number()}) {s.message}{if s.details.is_empty() { "" } else { " [{s.details.to_str()}]" }}",
+    }
+}
+
+fn exercise(c: grpc.Client, clock: Clock) -> List[Str] {
+    let ping = Ping { id: 41, note: "Ada" }
+    let mut lines: List[Str] = []
+    lines.push("say: {show(c.call("/test.Echo/Say", ping, [http.Header { name: "X-Who", value: "me" }]))}")
+    let fail: Result[Pong, grpc.Status] = c.call("/test.Echo/Fail", ping)
+    lines.push("fail: {show(fail)}")
+    lines.push("trailers-only: {show(c.call("/test.Echo/TrailersOnly", ping))}")
+    lines.push("empty: {show(c.call("/test.Echo/Empty", ping))}")
+    lines.push("503: {show(c.call("/test.Echo/Http503", ping))}")
+    lines.push("418: {show(c.call("/test.Echo/Http418", ping))}")
+    lines.push("compressed: {show(c.call("/test.Echo/Compressed", ping))}")
+    lines.push("two: {show(c.call("/test.Echo/Two", ping))}")
+    lines.push("short: {show(c.call("/test.Echo/Short", ping))}")
+    lines.push("garbage: {show(c.call("/test.Echo/Garbage", ping))}")
+    lines.push("no status: {show(c.call("/test.Echo/NoStatus", ping))}")
+    lines.push("bad status: {show(c.call("/test.Echo/BadStatus", ping))}")
+    lines.push("reset: {show(c.call("/test.Echo/Reset", ping))}")
+    lines.push("unknown: {show(c.call("/test.Echo/Nope", ping))}")
+    lines.push("slow: {show(c.call_within(clock, 100, "/test.Echo/Slow", ping))}")
+    lines.push("in time: {show(c.call_within(clock, 5000, "/test.Echo/Say", ping, metadata: [http.Header { name: "x-n", value: "2" }]))}")
+    lines.push("no time: {show(c.call_within(clock, 0, "/test.Echo/Say", ping))}")
+    lines.push("reserved: {show(c.call("/test.Echo/Say", ping, [http.Header { name: "grpc-timeout", value: "1S" }]))}")
+    let raw = c.call_bytes("/test.Echo/Say", protobuf.encode(Ping { id: 1, note: "raw" }))
+    lines.push("bytes: {raw.map(|b| b.len())}")
+    let rs = group g {
+        for i in 0..<10 {
+            g.go(|| Ok(show(c.call("/test.Echo/Say", Ping { id: i, note: "{i}" }))))
+        }
+    }
+    lines.push("concurrent: {rs.map(|r| match r { Ok(s) => s, Err(e) => "{e}" }).join(" | ")}")
+    lines
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let plain = root.listen.on("127.0.0.1:0")?
+    let tls = (root.listen.offering(["h2"])?).on_tls("127.0.0.1:0", fs.read("server.pem")?, fs.read("server-key.pem")?)?
+    let a = "127.0.0.1:{plain.port()}"
+    let t = "localhost:{tls.port()}"
+    let out: Shared[List[Str]] = shared([])
+    let clock = root.clock
+    let net = root.net
+    let _ = group g {
+        g.go(|| serve_all(plain))
+        g.go(|| serve_all(tls))
+        g.go(|| {
+            defer {
+                plain.close()
+                tls.close()
+            }
+            let c = grpc.connect_plain(net, a)?
+            let lines = exercise(c, clock)
+            c.close()
+            let after: Result[Pong, grpc.Status] = c.call("/test.Echo/Say", Ping { id: 0, note: "" })
+            out.update(|l| l + ["== h2c"] + lines + ["closed: {show(after)}"])
+            let s = grpc.connect(net, t)?
+            let more = exercise(s, clock)
+            s.close()
+            out.update(|l| l + ["== tls"] + more)
+            Ok("")
+        })
+    }
+    for l in out.get() {
+        root.stdout.print(l)
+    }
+    Ok(())
+}
+|v} in
+  let grpc_want = {v|== h2c
+say: ok 42 hello Ada ["content-type=application/grpc", "te=trailers", "x-who=me"]
+fail: NOT_FOUND (5) no such item: é, 100% [details]
+trailers-only: PERMISSION_DENIED (7) not for you
+empty: INTERNAL (13) the response holds no message
+503: UNAVAILABLE (14) the server answered with HTTP status 503
+418: UNKNOWN (2) the server answered with HTTP status 418
+compressed: INTERNAL (13) the response's message is compressed, and no compression was asked for
+two: INTERNAL (13) the response holds more than one message
+short: INTERNAL (13) the response's message is cut short: 2 of 9 bytes
+garbage: INTERNAL (13) the response does not decode: field 1 has wire type 7, which protobuf does not have
+no status: UNKNOWN (2) the response has no grpc-status
+bad status: UNKNOWN (2) odd
+reset: UNAVAILABLE (14) http2: the server reset the stream (INTERNAL_ERROR)
+unknown: UNIMPLEMENTED (12) unknown method /test.Echo/Nope
+slow: DEADLINE_EXCEEDED (4) the deadline of 100 ms passed
+in time: ok 42 hello Ada ["content-type=application/grpc", "te=trailers", "grpc-timeout=5000m", "x-n=2"]
+no time: DEADLINE_EXCEEDED (4) the deadline of 0 ms passed before the call
+reserved: INTERNAL (13) `grpc-timeout` is not metadata a call may send
+bytes: Ok(57)
+concurrent: ok 1 hello 0 ["content-type=application/grpc", "te=trailers"] | ok 2 hello 1 ["content-type=application/grpc", "te=trailers"] | ok 3 hello 2 ["content-type=application/grpc", "te=trailers"] | ok 4 hello 3 ["content-type=application/grpc", "te=trailers"] | ok 5 hello 4 ["content-type=application/grpc", "te=trailers"] | ok 6 hello 5 ["content-type=application/grpc", "te=trailers"] | ok 7 hello 6 ["content-type=application/grpc", "te=trailers"] | ok 8 hello 7 ["content-type=application/grpc", "te=trailers"] | ok 9 hello 8 ["content-type=application/grpc", "te=trailers"] | ok 10 hello 9 ["content-type=application/grpc", "te=trailers"]
+closed: UNAVAILABLE (14) http2: the connection is closed
+== tls
+say: ok 42 hello Ada ["content-type=application/grpc", "te=trailers", "x-who=me"]
+fail: NOT_FOUND (5) no such item: é, 100% [details]
+trailers-only: PERMISSION_DENIED (7) not for you
+empty: INTERNAL (13) the response holds no message
+503: UNAVAILABLE (14) the server answered with HTTP status 503
+418: UNKNOWN (2) the server answered with HTTP status 418
+compressed: INTERNAL (13) the response's message is compressed, and no compression was asked for
+two: INTERNAL (13) the response holds more than one message
+short: INTERNAL (13) the response's message is cut short: 2 of 9 bytes
+garbage: INTERNAL (13) the response does not decode: field 1 has wire type 7, which protobuf does not have
+no status: UNKNOWN (2) the response has no grpc-status
+bad status: UNKNOWN (2) odd
+reset: UNAVAILABLE (14) http2: the server reset the stream (INTERNAL_ERROR)
+unknown: UNIMPLEMENTED (12) unknown method /test.Echo/Nope
+slow: DEADLINE_EXCEEDED (4) the deadline of 100 ms passed
+in time: ok 42 hello Ada ["content-type=application/grpc", "te=trailers", "grpc-timeout=5000m", "x-n=2"]
+no time: DEADLINE_EXCEEDED (4) the deadline of 0 ms passed before the call
+reserved: INTERNAL (13) `grpc-timeout` is not metadata a call may send
+bytes: Ok(57)
+concurrent: ok 1 hello 0 ["content-type=application/grpc", "te=trailers"] | ok 2 hello 1 ["content-type=application/grpc", "te=trailers"] | ok 3 hello 2 ["content-type=application/grpc", "te=trailers"] | ok 4 hello 3 ["content-type=application/grpc", "te=trailers"] | ok 5 hello 4 ["content-type=application/grpc", "te=trailers"] | ok 6 hello 5 ["content-type=application/grpc", "te=trailers"] | ok 7 hello 6 ["content-type=application/grpc", "te=trailers"] | ok 8 hello 7 ["content-type=application/grpc", "te=trailers"] | ok 9 hello 8 ["content-type=application/grpc", "te=trailers"] | ok 10 hello 9 ["content-type=application/grpc", "te=trailers"]
+|v} in
+  out "grpc-client" ~grants:tls_grants grpc_src grpc_want;
+  check_tsan "grpc-client" ~grants:tls_grants grpc_src grpc_want;
+  (* the compiler writes `call` and `call_within` for the message types
+     they are used with, which must be known there and have protobuf forms *)
+  let grpc_err body = "use grpc\n\nstruct Ping {\n    @field(1) id: Int,\n}\n\nstruct Bare {\n    id: Int,\n}\n\n" ^ body ^ "\n\nfn main() {\n}\n" in
+  says "grpc-call-req-param"
+    (grpc_err "fn f[T](c: grpc.Client, x: T) -> Result[Ping, grpc.Status] {\n    c.call(\"/a.B/C\", x)\n}")
+    "E0212" "`grpc.call` needs to know the type it converts here, and it is the type parameter `T`";
+  says "grpc-call-resp-unknown"
+    (grpc_err "fn f(c: grpc.Client, clock: Clock) -> Result[Int, grpc.Status] {\n    let r = c.call_within(clock, 5, \"/a.B/C\", Ping { id: 1 })?\n    Ok(1)\n}")
+    "E0212" "say the type: `let r: Reply = c.call_within(clock, ms, path, req)?`";
+  says "grpc-call-no-field"
+    (grpc_err "fn f(c: grpc.Client) -> Result[Bare, grpc.Status] {\n    c.call(\"/a.B/C\", Ping { id: 1 })\n}")
+    "E0212" "`grpc.call` cannot convert `Bare`: field `id` of `Bare` has no `@field` number";
   (* ---------- Net.trusting ----------
      test/tls/kube holds a CA that SSL_CERT_FILE does not name, a server
      certificate it signs, and a second CA with a server of its own. The
@@ -14076,7 +14468,7 @@ fn main(root: Root) {
   ok "std-manifest-redis" (List.exists (fun (d : Package.dep) -> d.dname = "redis" && d.caps = [ "net" ]) manifest.deps) "redis: net";
   ok "std-manifest-http2" (List.exists (fun (d : Package.dep) -> d.dname = "http2" && d.caps = [ "net"; "clock" ]) manifest.deps) "http2: net, clock (deadlines)";
   ok "std-manifest-pure"
-    (List.for_all (fun (d : Package.dep) -> List.mem d.dname [ "http"; "sql"; "time"; "log"; "path"; "uuid"; "postgres"; "redis"; "stream"; "websocket"; "crypto"; "kube"; "http2" ] || d.caps = []) manifest.deps)
+    (List.for_all (fun (d : Package.dep) -> List.mem d.dname [ "http"; "sql"; "time"; "log"; "path"; "uuid"; "postgres"; "redis"; "stream"; "websocket"; "crypto"; "kube"; "http2"; "grpc" ] || d.caps = []) manifest.deps)
     "the others are pure";
   let real_std = !Modules.std_modules in
   let std_errs name extra src =

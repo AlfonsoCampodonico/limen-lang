@@ -1,0 +1,52 @@
+// gRPC calls: the compiler writes `call` and `call_within` for each pair of
+// message types, once, and shares their protobuf conversions with the
+// program's own uses of `protobuf.encode` and `decode`
+use grpc
+use http
+use protobuf
+
+pub struct Ping {
+    @field(1) id: Int,
+    @field(2) note: Option[Str],
+}
+
+pub struct Pong {
+    @field(1) id: Int,
+    @field(3) tags: List[Str],
+}
+
+pub enum Mood {
+    Calm,
+    Busy,
+}
+
+pub struct Moods {
+    @field(1) moods: List[Mood],
+}
+
+fn show(r: Result[Pong, grpc.Status]) -> Str {
+    match r {
+        Ok(p) => "{p.id} {p.tags}",
+        Err(s) => s.message(),
+    }
+}
+
+fn calls(c: grpc.Client, clock: Clock) -> List[Str] {
+    let p = Ping { id: 1, note: Some("hi") }
+    let a: Result[Pong, grpc.Status] = c.call("/t.S/A", p)
+    let b = c.call("/t.S/B", p, [http.Header { name: "x-a", value: "1" }])
+    let m: Result[Moods, grpc.Status] = c.call("/t.S/M", Pong { id: 2, tags: [] }, metadata: [])
+    let d = c.call_within(clock, 50, "/t.S/D", p)
+    let raw = c.call_bytes("/t.S/R", protobuf.encode(p))
+    let back: Result[Ping, Str] = protobuf.decode(protobuf.encode(p))
+    [show(a), show(b), "{m.map(|x| x.moods.len())}", show(d), "{raw.map(|x| x.len())}", "{back.map(|x| x.id)}"]
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let c = grpc.connect_plain(root.net, "127.0.0.1:50051")?
+    for l in calls(c, root.clock) {
+        root.stdout.print(l)
+    }
+    c.close()
+    Ok(())
+}

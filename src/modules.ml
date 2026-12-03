@@ -1005,13 +1005,14 @@ let load_and_check path src : item list * Diag.t list * Check.fn_info list =
         let rows = List.filter_map loaded [ "sql"; "postgres" ] in
         let yaml = loaded "yaml" in
         let proto = loaded "protobuf" in
+        let grpc = loaded "grpc" in
         (* the `@encode` and `@decode` functions, checked once the program has *)
         match if Diag.errors ds = [] then Derive.conversions items else (Hashtbl.create 1, []) with
         | _, (_ :: _ as errs) -> (items, errs @ ds, infos)
         | convs, [] -> (
         match loaded "json" with
         | json when (json <> None || yaml <> None || rows <> [] || proto <> None) && Diag.errors ds = [] -> (
-          match Derive.expand ?json ?yaml ~rows ?proto ~convs items with
+          match Derive.expand ?json ?yaml ~rows ?proto ?grpc ~convs items with
           | None -> (items, ds, infos)
           | Some (items, (_ :: _ as errs)) -> (items, errs @ ds, infos)
           | Some (items, []) -> let ds, infos = Check.check_program items in (items, ds, infos))

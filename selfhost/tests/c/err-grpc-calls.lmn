@@ -1,0 +1,35 @@
+// E0212: a gRPC call whose message types are not known where it is made,
+// or have no protobuf form
+use grpc
+
+struct Ping {
+    @field(1) id: Int,
+}
+
+struct Bare {
+    id: Int,
+}
+
+fn request_param[T](c: grpc.Client, x: T) -> Result[Ping, grpc.Status] {
+    c.call("/a.B/C", x)
+}
+
+fn response_param[T](c: grpc.Client) -> Result[T, grpc.Status] {
+    c.call("/a.B/C", Ping { id: 1 })
+}
+
+fn bare_request(c: grpc.Client) -> Result[Ping, grpc.Status] {
+    c.call("/a.B/C", Bare { id: 1 })
+}
+
+fn bare_response(c: grpc.Client) -> Result[Bare, grpc.Status] {
+    c.call("/a.B/C", Ping { id: 1 })
+}
+
+fn unknown_response(c: grpc.Client, clock: Clock) -> Result[Int, grpc.Status] {
+    let r = c.call_within(clock, 5, "/a.B/C", Ping { id: 1 })?
+    Ok(1)
+}
+
+fn main() {
+}
