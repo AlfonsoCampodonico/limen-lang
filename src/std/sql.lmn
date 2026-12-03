@@ -450,7 +450,8 @@ pub fn is_null(self: Row, name: Str) -> Bool {
 //
 // The compiler writes the conversion for each struct they are used with
 // (src/derive.ml): each field reads the column of the same name, and
-// writes in the order the struct declares its fields. A field is Int,
+// writes in the order the struct declares its fields. A field is Int, a
+// fixed-size integer (in its range; a UInt64 as the Int of the same bits),
 // Float, Str, Bool (stored as 0 or 1), Bytes, or an Option of one of those
 // for a column that may be NULL. The bodies here never run.
 
