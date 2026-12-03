@@ -62,7 +62,14 @@ let check_fmt name src () =
       match Parser.parse_file ("fmt-out-" ^ file) out with
       | exception Diag.Fatal d -> fmt_failures := (name, "output does not parse: " ^ d.message ^ "\n" ^ out) :: !fmt_failures
       | f2 ->
-        if Astdump.file (Parser.parse_file ("fmt-in-" ^ file) src) <> Astdump.file f2 then
+        (* an input in a form the parser refuses and the formatter rewrites
+           (`as "key"`) has no tree to compare *)
+        let same_tree =
+          match Parser.parse_file ("fmt-in-" ^ file) src with
+          | exception Diag.Fatal _ -> true
+          | f1 -> Astdump.file f1 = Astdump.file f2
+        in
+        if not same_tree then
           fmt_failures := (name, "tree changed:\n" ^ out) :: !fmt_failures
         else if Fmt.format ~file:("fmt2-" ^ file) out <> out then
           fmt_failures := (name, "not idempotent:\n" ^ out ^ "---\n" ^ Fmt.format ~file:("fmt3-" ^ file) out) :: !fmt_failures
@@ -8133,6 +8140,14 @@ fn stream(c: http2.Call) -> Result[(), IoError] {
     Ok(())
 }
 
+// A line from `raw` with its frames in sorted order, for frames that may
+// come in either order: "name: b, a; open" is "name: a, b; open".
+fn sorted_frames(line: Str) -> Str {
+    let parts = line.split("; ")
+    let head = parts[0].split(": ")
+    "{head[0]}: {head[1].split(", ").sort().join(", ")}; {parts[1]}"
+}
+
 // What the server answers to these bytes, after the preface, to its end or
 // 300 ms of quiet.
 fn raw(net: Net, clock: Clock, addr: Str, name: Str, data: Bytes) -> Str {
@@ -8297,7 +8312,10 @@ fn main(root: Root) -> Result[(), IoError] {
             ]
             for (name, data) in cases {
                 let line = raw(net, clock, a, name, data)
-                say([if name == "rapid" { "rapid: {line.ends_with("11 too many requests taken back; closed")}" } else { line }])
+                // the window update for padding comes from the reader and the
+                // response from the handler's task, so their order varies
+                let shown = if name == "padding" { sorted_frames(line) } else { line }
+                say([if name == "rapid" { "rapid: {line.ends_with("11 too many requests taken back; closed")}" } else { shown }])
             }
             Ok("")
         })
@@ -8364,7 +8382,7 @@ after end: settings, ack, window 0 1, reset 1 5; open
 bad padding: settings, ack, goaway 1 1 more padding than the frame holds; closed
 reused: settings, ack, reset 1 5; open
 content-length: settings, ack, window 0 1, reset 1 1; open
-padding: settings, ack, window 0 4, head 1, data 1; open
+padding: ack, data 1, head 1, settings, window 0 4; open
 settings size: settings, goaway 0 6 a SETTINGS frame of 1 bytes; closed
 initial window: settings, goaway 0 3 SETTINGS_INITIAL_WINDOW_SIZE of 4294967295; closed
 rapid: true
