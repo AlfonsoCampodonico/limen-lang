@@ -328,7 +328,8 @@ void sandbox_free_error(char *errorbuf);
    file per profile: the macOS build, the profile's whole text, then its
    bytecode. A file is used only when the build and the text are the same as
    this start's, so a cached profile is always the one sandbox_init would have
-   compiled. Every profile denies writing to the cache, so no sandboxed
+   compiled. Every profile denies writing to the cache and renaming the
+   directories above it, so no sandboxed
    program (or program it starts) can change another's restrictions; a
    process of this user outside any sandbox could, as it could change the
    program itself.
@@ -610,7 +611,20 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
   }
   /* the compiled profiles' cache, which no sandboxed process may change */
   char *cache = w_sb_privileged() ? NULL : w_sb_cache_dir();
-  if (cache) { w_sb_put(&b, "(deny file-write* (subpath "); w_sb_str(&b, cache); w_sb_put(&b, "))\n"); }
+  if (cache) {
+    /* and the directories above it themselves (not what else is in them):
+       renaming one would let a program with an Fs grant there put another
+       cache in its place */
+    w_sb_put(&b, "(deny file-write* (subpath "); w_sb_str(&b, cache); w_sb_put(&b, ")");
+    for (char *q = cache + 1; *q; q++) {
+      if (*q == '/') {
+        *q = 0;
+        w_sb_put(&b, " (literal "); w_sb_str(&b, cache); w_sb_put(&b, ")");
+        *q = '/';
+      }
+    }
+    w_sb_put(&b, ")\n");
+  }
   free(tmp); free(utmp); free(cert_file); free(cert_dir); free(dev);
   int cached = w_sb_apply_cached(b.p, cache);
   free(cache);

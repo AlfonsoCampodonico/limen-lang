@@ -14551,7 +14551,28 @@ fn main(root: Root) {
       let code, o, e = limen_cli [ "run"; Filename.concat pdir "sbox/cachew.lmn"; "--grant"; "foreign=c"; "--grant"; "fs=" ^ cache ] in
       ok "sandbox-cache-unwritable" (code = 0 && String.starts_with ~prefix:"false false false" o && not (Sys.file_exists into))
         (sprintf "%d %S %S" code o e);
-      (try Sys.remove into with Sys_error _ -> ())
+      (try Sys.remove into with Sys_error _ -> ());
+      (* nor move it, or the directory above it, out of the way to put
+         another in its place, granted the directory above that (put back
+         if it moved after all) *)
+      let parent = Filename.dirname cache in
+      let grand = Filename.dirname parent in
+      let moved p = p ^ ".limen-moved" in
+      put "sbox/cachemv.lmn"
+        (sprintf
+           {|foreign "c" {
+    fn rename(from: Str, to: Str) -> Int32
+}
+
+fn main(root: Root) {
+    let c = root.foreign
+    root.stdout.print("{rename(c, %S, %S)} {rename(c, %S, %S)}")
+}
+|}
+           cache (moved cache) parent (moved parent));
+      let code, o, e = limen_cli [ "run"; Filename.concat pdir "sbox/cachemv.lmn"; "--grant"; "foreign=c"; "--grant"; "fs=" ^ grand ] in
+      List.iter (fun p -> if Sys.file_exists (moved p) then Unix.rename (moved p) p) [ parent; cache ];
+      ok "sandbox-cache-unmovable" (code = 0 && o = "-1 -1\n") (sprintf "%d %S %S" code o e)
     end
   end
   else ok "sandbox-binary" false "limen build failed";
