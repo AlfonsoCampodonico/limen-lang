@@ -2,11 +2,11 @@
 // protobuf's wire format (the `protobuf` module).
 //
 //   pub struct HelloRequest {
-//       @field(1) name: Str,
+//       name: Str @field(1),
 //   }
 //
 //   pub struct HelloReply {
-//       @field(1) message: Str,
+//       message: Str @field(1),
 //   }
 //
 //   let c = grpc.connect(root.net, "greeter.example.com:443")?

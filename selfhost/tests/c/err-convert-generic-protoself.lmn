@@ -15,8 +15,8 @@ struct Two[A, B] {
 }
 
 struct M {
-    @field(1) n: Int,
-    @field(2) w: Wrap[M],
+    n: Int @field(1),
+    w: Wrap[M] @field(2),
 }
 
 struct Wrap[T] {

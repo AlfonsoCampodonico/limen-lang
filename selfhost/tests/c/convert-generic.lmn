@@ -46,7 +46,7 @@ fn id_in[T](n: Int) -> Result[Id[T], Str] {
 }
 
 struct Tree {
-    @field(1) name: Str,
+    name: Str @field(1),
     kids: Option[Box[Tree]],
 }
 
@@ -57,8 +57,8 @@ struct All {
 }
 
 struct Msg {
-    @field(1) id: Id[Str],
-    @field(2) more: List[Id[Msg]],
+    id: Id[Str] @field(1),
+    more: List[Id[Msg]] @field(2),
 }
 
 fn main(root: Root) {

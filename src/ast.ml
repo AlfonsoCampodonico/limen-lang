@@ -211,18 +211,20 @@ type struct_decl = {
          an embedded struct, stored as a field named after its type (`User`),
          whose fields and methods the checker promotes onto the outer struct *)
   st_keys : (string * (string * span)) list;
+  st_key_fields : int list; (* for each of [st_keys], where its field's name starts *)
+  st_attr_of : (int * int) list; (* where each field attribute starts, and where its field's name does *)
       (* the fields written `name: T as "key"`: each field's key outside
          Limen, for the json, yaml and sql conversions, and where the key's
          string is written; a field not here is its own key *)
   st_key_attrs : (string * span) list;
-      (* the fields of [st_keys] written `@key("key") name: T`, with the
+      (* the fields of [st_keys] written `name: T @key("key")`, with the
          attribute's span; a field in [st_keys] and not here was written
          with `as "key"` *)
   st_nums : (string * (int * span)) list;
-      (* the fields written `@field(n) name: T`: each field's number in
+      (* the fields written `name: T @field(n)`: each field's number in
          protobuf, and the attribute's span *)
   st_kinds : (string * string) list;
-      (* the fields written `@field(n, kind) name: T`: how protobuf writes
+      (* the fields written `name: T @field(n, kind)`: how protobuf writes
          the number, `sint`, `fixed`, `sfixed` or `float` *)
   st_deprecated : (string * span) option;
   st_field_deprecated : (string * (string * span)) list; (* field name -> message, attribute span *)
@@ -240,9 +242,10 @@ type enum_decl = {
   en_bounds : bounds;
   en_pub : bool;
   en_deprecated : (string * span) option;
+  en_attr_of : (int * int) list; (* where each variant attribute starts, and where its variant does *)
   en_var_deprecated : (string * (string * span)) list; (* variant name -> message, attribute span *)
   en_nums : (string * (int * span)) list;
-      (* the variants written `@field(n) Name`: each one's number in
+      (* the variants written `Name @field(n)`: each one's number in
          protobuf, and the attribute's span; another variant's number is
          its index. In a protobuf oneof every variant carries one value and
          has a number, its field's *)
@@ -272,27 +275,17 @@ type alias_decl = { ty_name : string; ty_span : span; ty_gen : string list; ty_b
 let field_key (s : struct_decl) f = match List.assoc_opt f s.st_keys with Some (k, _) -> k | None -> f
 
 (* Each field of [s] with its own key, the key's span, and the span of
-   the `@key` that wrote it (None for `as`). Fields that share a name, an error reported
-   elsewhere, each have the key written with them: [st_keys] is in the
-   fields' order, an attribute's key before its field's name and an `as`
-   key after its field's type. *)
+   the `@key` that wrote it (None for `as`). Fields that share a name, an
+   error reported elsewhere, each have the key written with them. *)
 let field_keys (s : struct_decl) =
   let by_attr f (ksp : Span.t) =
     Option.map snd (List.find_opt (fun (g, (asp : Span.t)) -> g = f && asp.lo <= ksp.lo && ksp.hi <= asp.hi) s.st_key_attrs)
   in
-  let rec go keys = function
-    | [] -> []
-    | ((f, (fsp : Span.t), (te : ty_expr)) as field) :: rest -> (
-      match keys with
-      | (g, (k, (ksp : Span.t))) :: keys' when g = f ->
-        let attr = by_attr f ksp in
-        let before_next = match rest with (_, (nsp : Span.t), _) :: _ -> ksp.lo < nsp.lo | [] -> true in
-        if if attr <> None then ksp.lo < fsp.lo else ksp.lo >= te.tspan.hi && before_next then
-          (field, Some (k, ksp, attr)) :: go keys' rest
-        else (field, None) :: go keys rest
-      | _ -> (field, None) :: go keys rest)
-  in
-  go s.st_keys s.st_fields
+  let keys = List.combine s.st_key_fields s.st_keys in
+  List.map
+    (fun ((f, (fsp : Span.t), _) as field) ->
+      (field, Option.map (fun (_, (k, ksp)) -> (k, ksp, by_attr f ksp)) (List.assoc_opt fsp.lo keys)))
+    s.st_fields
 
 type item = IFn of fn_decl | IStruct of struct_decl | IEnum of enum_decl | IIface of iface_decl | IType of alias_decl
 

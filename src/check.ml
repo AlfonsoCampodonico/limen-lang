@@ -3991,7 +3991,7 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
         check_field_numbers ctx ~variant:false (List.map (fun (f, fsp, _) -> (f, fsp)) s.st_fields) s.st_nums (fun _ _ -> None);
         (* W0004: a key written `as "key"`, the old form of `@key("key")` *)
         List.iter
-          (fun ((f, (fsp : Span.t), (te : ty_expr)), own) ->
+          (fun ((_, _, (te : ty_expr)), own) ->
             match own with
             | Some (k, (ksp : Span.t), None) ->
               let gap = source_of { ksp with lo = te.tspan.hi; hi = ksp.lo } in
@@ -4003,8 +4003,7 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
                   ~fix:
                     { Diag.fmsg = sprintf "write it `@key(%s)`" lit;
                       edits =
-                        [ { Diag.at = { fsp with hi = fsp.lo }; replacement = sprintf "@key(%s) " lit };
-                          { Diag.at = { ksp with lo = te.tspan.hi }; replacement = "" } ] }
+                        [ { Diag.at = { ksp with lo = te.tspan.hi }; replacement = sprintf " @key(%s)" lit } ] }
                 :: ctx.diags
             | _ -> ())
           keyed;

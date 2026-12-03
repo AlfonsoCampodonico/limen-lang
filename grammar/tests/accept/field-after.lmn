@@ -1,0 +1,13 @@
+enum Contact {
+    Email(Str) @field(5),
+    Phone(Int) @field(2, sint) @deprecated("x"),
+    @field(7) Home(Str) @deprecated("y"),
+    @deprecated("z") Work(Str) @field(8,),
+}
+
+struct S {
+    n: Int @field(1, sfixed),
+    x: Float @field(2, float) @key("y"),
+}
+
+fn main() {}

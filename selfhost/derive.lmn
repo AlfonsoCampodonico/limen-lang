@@ -2106,7 +2106,7 @@ fn proto_wrapper(g0: Gen, encode: Bool, what: Str, e: ast.Expr, t: types.Ty, wra
     match proto_check(g, t) {
         Err(clause) => {
             let why = if clause.ends_with("has no `@field` number") {
-                "give every field a number: `@field(1) id: Int`"
+                "give every field a number: `id: Int @field(1)`"
             } else {
                 "protobuf holds Int, the fixed-size integers, Bool, Float, Str, Bytes, structs whose fields have `@field` numbers, enums without payloads, and Option, List and Map of those"
             }

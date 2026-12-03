@@ -324,7 +324,7 @@ pub struct Field {
     name: Str,
     span: Span,
     ty: TyExpr,
-    // `@key("key") name: T` or `name: T as "key"`: the field's key outside
+    // `name: T @key("key")` or `name: T as "key"`: the field's key outside
     // Limen, for the json, yaml and sql conversions, and where its string is
     // written
     key: Option[(Str, Span)],

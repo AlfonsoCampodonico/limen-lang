@@ -1,0 +1,16 @@
+// attributes after the type or the variant, on its line
+struct Ping {
+    id: Int @field(1),
+    note: Option[Str] @key("n") @field(2) @deprecated("use id"),
+    tags: List[Str] @key("t")
+    @key("last") last: Int @field(0x10)
+    @field(4)
+    more: Map[Str, Int] @key("m"), one: Int @key("o") }
+
+enum Color {
+    Red @field(2),
+    Green @deprecated("old") @field(4)
+    @deprecated("older") Blue @field(5)
+    Other(Str) @deprecated("no") }
+
+fn main() {}

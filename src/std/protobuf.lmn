@@ -2,9 +2,9 @@
 // gRPC, etcd and many cloud APIs send them.
 //
 //   pub struct Ping {
-//       @field(1) id: Int,
-//       @field(2) note: Option[Str],
-//       @field(3) tags: List[Str],
+//       id: Int @field(1),
+//       note: Option[Str] @field(2),
+//       tags: List[Str] @field(3),
 //   }
 //
 //   let b: Bytes = protobuf.encode(ping)

@@ -155,7 +155,7 @@ pub fn proxy(net: Net, base: Str) -> Client {
 
 // A kubeconfig, as much of it as the client reads.
 struct KubeConfig {
-    @key("current-context") current_context: Option[Str],
+    current_context: Option[Str] @key("current-context"),
     clusters: Option[List[NamedCluster]],
     users: Option[List[NamedUser]],
     contexts: Option[List[NamedContext]],
@@ -169,9 +169,9 @@ struct NamedCluster {
 struct ClusterEntry {
     // checked only for the chosen cluster
     server: Option[Str],
-    @key("certificate-authority-data") ca_data: Option[Str],
-    @key("certificate-authority") ca_file: Option[Str],
-    @key("insecure-skip-tls-verify") insecure: Option[Bool],
+    ca_data: Option[Str] @key("certificate-authority-data"),
+    ca_file: Option[Str] @key("certificate-authority"),
+    insecure: Option[Bool] @key("insecure-skip-tls-verify"),
 }
 
 struct NamedUser {
@@ -180,21 +180,21 @@ struct NamedUser {
 }
 
 struct UserEntry {
-    @key("client-certificate-data") cert_data: Option[Str],
-    @key("client-certificate") cert_file: Option[Str],
-    @key("client-key-data") key_data: Option[Str],
-    @key("client-key") key_file: Option[Str],
+    cert_data: Option[Str] @key("client-certificate-data"),
+    cert_file: Option[Str] @key("client-certificate"),
+    key_data: Option[Str] @key("client-key-data"),
+    key_file: Option[Str] @key("client-key"),
     token: Option[Str],
-    @key("tokenFile") token_file: Option[Str],
+    token_file: Option[Str] @key("tokenFile"),
     exec: Option[ExecEntry],
-    @key("auth-provider") auth_provider: Option[yaml.Node],
+    auth_provider: Option[yaml.Node] @key("auth-provider"),
 }
 
 struct ExecEntry {
     command: Str,
     args: Option[List[Str]],
     env: Option[List[EnvVar]],
-    @key("apiVersion") api_version: Option[Str],
+    api_version: Option[Str] @key("apiVersion"),
 }
 
 struct EnvVar {
@@ -203,16 +203,16 @@ struct EnvVar {
 
 // The ExecCredential an exec plugin prints.
 struct ExecCredential {
-    @key("apiVersion") api_version: Str,
+    api_version: Str @key("apiVersion"),
     kind: Str,
     status: Option[ExecStatus],
 }
 
 struct ExecStatus {
     token: Option[Str],
-    @key("expirationTimestamp") expiration: Option[Str],
-    @key("clientCertificateData") cert: Option[Str],
-    @key("clientKeyData") key: Option[Str],
+    expiration: Option[Str] @key("expirationTimestamp"),
+    cert: Option[Str] @key("clientCertificateData"),
+    key: Option[Str] @key("clientKeyData"),
 }
 
 // The Exec and Clock an exec plugin runs with.
@@ -619,8 +619,31 @@ pub fn list(mut self: Client, path: Str) -> Result[(Int, json.Value), IoError] {
     self.send("GET", path, "", "")
 }
 
-pub fn delete(mut self: Client, path: Str) -> Result[(Int, json.Value), IoError] {
-    self.send("DELETE", path, "", "")
+// Delete the object at `path`; with a `uid`, only that very object: one made
+// since with the same name has another uid, and gives a 409.
+pub fn delete(mut self: Client, path: Str, uid: Option[Str] = None) -> Result[(Int, json.Value), IoError] {
+    let (content_type, body) = delete_body(uid)
+    self.send("DELETE", path, content_type, body)
+}
+
+fn delete_body(uid: Option[Str]) -> (Str, Str) {
+    match uid {
+        None => ("", ""),
+        Some(id) => {
+            let options = json.Obj([
+                json.field("apiVersion", json.Str("v1")),
+                json.field("kind", json.Str("DeleteOptions")),
+                json.field("preconditions", json.Obj([json.field("uid", json.Str(id))])),
+            ])
+            ("application/json", json.stringify(options))
+        },
+    }
+}
+
+// Create an object in the collection at `path`, `manager` owning its fields:
+// a 409 when the name is taken, which `apply` would change instead.
+pub fn create(mut self: Client, path: Str, manager: Str, body: json.Value) -> Result[(Int, json.Value), IoError] {
+    self.send("POST", with_query(path, "fieldManager={url.encode(manager)}"), "application/json", json.stringify(body))
 }
 
 // Server-side apply: `body` is the whole object as `manager` wants it. The
@@ -705,8 +728,13 @@ pub fn list(mut self: ExecClient, path: Str) -> Result[(Int, json.Value), IoErro
     self.send("GET", path, "", "")
 }
 
-pub fn delete(mut self: ExecClient, path: Str) -> Result[(Int, json.Value), IoError] {
-    self.send("DELETE", path, "", "")
+pub fn delete(mut self: ExecClient, path: Str, uid: Option[Str] = None) -> Result[(Int, json.Value), IoError] {
+    let (content_type, body) = delete_body(uid)
+    self.send("DELETE", path, content_type, body)
+}
+
+pub fn create(mut self: ExecClient, path: Str, manager: Str, body: json.Value) -> Result[(Int, json.Value), IoError] {
+    self.send("POST", with_query(path, "fieldManager={url.encode(manager)}"), "application/json", json.stringify(body))
 }
 
 pub fn apply(mut self: ExecClient, path: Str, manager: Str, body: json.Value) -> Result[(Int, json.Value), IoError] {

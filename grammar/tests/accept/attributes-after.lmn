@@ -1,0 +1,20 @@
+// attributes after a field's type or a variant, alone or with some before
+struct S {
+    a: Int @key("x"),
+    b: Int @field(1) @deprecated("no") @key("y"),
+    @key("z") c: Int @field(2),
+    @deprecated("no") @field(3) d: Int @key("w"),
+    e: Int as "v" @field(4) @deprecated("no"),
+    @field(5) f: Int as "u" @deprecated("no"),
+    g: List[Int] @key("g1")
+    @key("h1") h: Int
+}
+
+enum E {
+    A @field(3),
+    @field(4) B @deprecated("no"),
+    C(Int, Str) @deprecated("no"),
+    D @deprecated("no") @field(5)
+}
+
+fn main() {}

@@ -1,17 +1,17 @@
 use protobuf
 
 struct P {
-    @field(1, sint) a: Int,
-    @field(2, sint) b: Int32,
-    @field(3, fixed) c: UInt32,
-    @field(4, fixed) d: UInt64,
-    @field(5, sfixed) e: Int,
-    @field(6, sfixed) f: Int32,
-    @field(7, float) g: Float,
-    @field(8, sint) h: List[Int],
-    @field(9, float) i: List[Float],
-    @field(10, sfixed) j: Option[Int32],
-    @field(11, float) k: Map[Str, Float],
+    a: Int @field(1, sint),
+    b: Int32 @field(2, sint),
+    c: UInt32 @field(3, fixed),
+    d: UInt64 @field(4, fixed),
+    e: Int @field(5, sfixed),
+    f: Int32 @field(6, sfixed),
+    g: Float @field(7, float),
+    h: List[Int] @field(8, sint),
+    i: List[Float] @field(9, float),
+    j: Option[Int32] @field(10, sfixed),
+    k: Map[Str, Float] @field(11, float),
 }
 
 fn main(root: Root) {
