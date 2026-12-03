@@ -1420,7 +1420,7 @@ fn attr_usage(name: Str) -> Str {
     if name == "key" {
         "`@key` takes one string: `@key(\"name\")`"
     } else if name == "field" {
-        "`@field` takes one integer: `@field(1)`"
+        "`@field` takes an integer, and may say how protobuf writes a number: `@field(1)`, `@field(1, sint)`"
     } else if is_convert(name) {
         "`@{name}` takes no arguments"
     } else {
@@ -1470,15 +1470,28 @@ fn attr_string(p: Parser, a: Attr) -> Result[(Str, ast.Span), ParseError] {
     }
 }
 
-// The one integer `@field` takes, and where it is written.
-fn attr_int(p: Parser, a: Attr) -> Result[(Int, ast.Span), ParseError] {
-    if a.args.len() != 1 {
-        return Err(error("E0128", a.span, attr_usage(a.name)))
-    }
-    let t = a.args[0]
-    match t.kind {
-        IntLit(n) => Ok((n, p.span_of(t))),
+// The integer `@field` takes, and where it is written; and the kind after
+// it, if there is one.
+fn attr_int(p: Parser, a: Attr) -> Result[(Int, ast.Span, Option[(Str, ast.Span)]), ParseError] {
+    match a.args.map(|t| t.kind) {
+        [IntLit(n)] => Ok((n, p.span_of(a.args[0]), None)),
+        [IntLit(n), Ident(k)] => {
+            let ksp = p.span_of(a.args[1])
+            if ["sint", "fixed", "sfixed", "float"].contains(k) {
+                Ok((n, p.span_of(a.args[0]), Some((k, ksp))))
+            } else {
+                Err(error("E0128", ksp, "`{k}` is not a way protobuf writes a number").note("the kinds are `sint`, `fixed`, `sfixed` and `float`"))
+            }
+        },
         _ => Err(error("E0128", a.span, attr_usage(a.name))),
+    }
+}
+
+// How `@field(n, kind)` says protobuf writes the number, and where.
+fn kind_of(p: Parser, attrs: List[Attr]) -> Result[Option[(Str, ast.Span)], ParseError] {
+    match attrs.find(|a| a.name == "field") {
+        Some(a) => Ok((attr_int(p, a)?).2),
+        None => Ok(None),
     }
 }
 
@@ -1487,6 +1500,7 @@ fn attr_arg(p: Parser, name: Str) -> Parsed[lexer.Token] {
     let t = p.tok()
     match t.kind {
         StrLit(_) | IntLit(_) | Keyword("true" | "false") => Ok((t, p.skip())),
+        Ident(_) if name == "field" => Ok((t, p.skip())),
         _ => Err(error("E0128", p.span_of(t), attr_usage(name)).note("an attribute's arguments are literals: a plain string, an integer, `true` or `false`")),
     }
 }
@@ -1666,7 +1680,7 @@ fn num_of(p: Parser, attrs: List[Attr]) -> Result[Option[(Int, ast.Span)], Parse
         Some(a) => a,
         None => { return Ok(None) },
     }
-    let (n, _) = attr_int(p, a)?
+    let (n, _, _) = attr_int(p, a)?
     Ok(Some((n, a.span)))
 }
 
@@ -1881,7 +1895,8 @@ fn struct_field(p: Parser) -> Parsed[StructField] {
             None => f,
         }
         let num = num_of(p, attrs)?
-        return Ok((StructField { field: { f with deprecated: a.deprecated, num }, embedded: false }, p))
+        let kind = (kind_of(p, attrs)?).map(|k| k.0)
+        return Ok((StructField { field: { f with deprecated: a.deprecated, num, kind }, embedded: false }, p))
     }
     let (ty, p) = parse_type(p)?
     let name = match ty.desc {
@@ -1894,7 +1909,7 @@ fn struct_field(p: Parser) -> Parsed[StructField] {
         return Err(error("E0003", p.span_of(p.tok()), "an embedded struct has no key: its fields are the outer struct's").note("give it a field name to key it, as in `{lower}: {name} as \"key\"`"))
     }
     let _ = apply_attrs(p, AtEmbed(name), attrs)?
-    Ok((StructField { field: ast.Field { name, span: ty.span, ty, key: None, key_attr: None, num: None, deprecated: None }, embedded: true }, p))
+    Ok((StructField { field: ast.Field { name, span: ty.span, ty, key: None, key_attr: None, num: None, kind: None, deprecated: None }, embedded: true }, p))
 }
 
 // `as "key"` on the field's line: the field's key outside Limen. On the
@@ -1933,7 +1948,7 @@ fn starts_embedded(p: Parser) -> Bool {
 fn typed_field(p: Parser) -> Parsed[ast.Field] {
     let (f, p) = p.expect_ident()?
     let (ty, p) = parse_type(p.need(":")?)?
-    Ok((ast.Field { name: f.text, span: f.span, ty, key: None, key_attr: None, num: None, deprecated: None }, p))
+    Ok((ast.Field { name: f.text, span: f.span, ty, key: None, key_attr: None, num: None, kind: None, deprecated: None }, p))
 }
 
 fn parse_enum(p: Parser) -> Parsed[ast.Item] {
@@ -1948,6 +1963,12 @@ fn parse_variant(p: Parser) -> Parsed[ast.Variant] {
     let (v, p) = p.expect_ident()?
     let (payload, p) = if p.is_sym("(") { comma_list(p.skip(), ")", parse_type)? } else { ([], p) }
     let a = apply_attrs(p, AtVariant, attrs)?
+    match kind_of(p, attrs)? {
+        Some((_, ksp)) => {
+            return Err(error("E0128", ksp, "a variant's `@field` takes one integer").note("a variant is written as its number"))
+        },
+        None => {},
+    }
     let num = num_of(p, attrs)?
     match num {
         Some((_, asp)) if !payload.is_empty() => {

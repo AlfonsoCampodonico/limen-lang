@@ -332,6 +332,8 @@ pub struct Field {
     key_attr: Option[Span],
     // `@field(n)`: the field's number in protobuf, and the attribute's span
     num: Option[(Int, Span)],
+    // how protobuf writes the number, the kind of `@field(n, kind)`
+    kind: Option[Str],
     deprecated: Option[(Str, Span)],
 }
 

@@ -998,6 +998,31 @@ fn proto_scalar(t: types.Ty) -> Option[(Str, Int)] {
     }
 }
 
+// The helper suffix and wire type of a number written as `@field(n, kind)`
+// says, or None when protobuf has no such kind for it.
+fn proto_kind(t: types.Ty, kind: Str) -> Option[(Str, Int)] {
+    match (kind, proto_scalar(t)) {
+        ("sint", Some((s, _))) if s == "int" || s == "int32" => Some(("sint_" + s, 0)),
+        ("fixed", Some(("uint32", _))) => Some(("fixed_uint32", 5)),
+        ("fixed", Some(("uint64", _))) => Some(("fixed_uint64", 1)),
+        ("sfixed", Some(("int", _))) => Some(("sfixed_int", 1)),
+        ("sfixed", Some(("int32", _))) => Some(("sfixed_int32", 5)),
+        ("float", Some(("double", _))) => Some(("float", 5)),
+        _ => None,
+    }
+}
+
+// The coders of an element, as its field's kind says.
+fn kind_coders(g: Gen, kind: Option[Str], t: types.Ty) -> (Str, Str, Int) {
+    match kind {
+        Some(k) => match proto_kind(t, k) {
+            Some((s, w)) => (jf(g, "of_" + s), jf(g, "from_" + s), w),
+            None => proto_coders(g, t).0,
+        },
+        None => proto_coders(g, t).0,
+    }
+}
+
 // A type with `@encode`/`@decode`: converted through its representation,
 // never by its own shape.
 fn proto_conv(g: Gen, t: types.Ty) -> Option[Conv] {
@@ -1041,10 +1066,10 @@ fn proto_wire(g: Gen, t: types.Ty) -> Int {
 
 // A struct's fields with their numbers and types, once `proto_check` has
 // passed it.
-fn proto_fields(g: Gen, n: Str, args: List[types.Ty]) -> List[(Str, Int, types.Ty)] {
+fn proto_fields(g: Gen, n: Str, args: List[types.Ty]) -> List[(Str, Int, types.Ty, Option[Str])] {
     let sd = g.structs[n]
     let env = sd.generics.zip(args)
-    sd.fields.map(|f| (f.name, f.num.map(|x| x.0) ?? 0, field_ty(env, f.ty) ?? TErr))
+    sd.fields.map(|f| (f.name, f.num.map(|x| x.0) ?? 0, field_ty(env, f.ty) ?? TErr, f.kind))
 }
 
 // A variant's number: its `@field`, or its index.
@@ -1096,6 +1121,20 @@ fn proto_message(g: Gen, top: types.Ty, t: types.Ty, n: Str, args: List[types.Ty
         let ft = match field_ty(env, f.ty) {
             Ok(x) => x,
             Err(w) => { return Err("field `{f.name}` of {quoted(g, t)} holds {w}, which has no protobuf form") },
+        }
+        match f.kind {
+            Some(k) => {
+                let a = match ft {
+                    TNamed("Option", [a]) => a,
+                    TList(a) => a,
+                    TMap(_, v) => v,
+                    _ => ft,
+                }
+                if proto_kind(a, k).is_none() {
+                    return Err("field `{f.name}` of {quoted(g, t)} is {quoted(g, ft)}, which protobuf does not write as `{k}`")
+                }
+            },
+            None => {},
         }
         proto_field(g, top, ft, mut seen)?
     }
@@ -1203,7 +1242,7 @@ fn proto_bodies(g0: Gen, t: types.Ty) -> ((ast.Block, ast.Block), Gen) {
         (Some((n, args)), _) => {
             let fs = proto_fields(g, n, args)
             // the parts' coders first, in order
-            for (_, _, ft) in fs {
+            for (_, _, ft, _) in fs {
                 match ft {
                     TNamed("Option", [a]) => {
                         g = proto_coders(g, a).1
@@ -1221,29 +1260,31 @@ fn proto_bodies(g0: Gen, t: types.Ty) -> ((ast.Block, ast.Block), Gen) {
                 }
             }
             let gg = g
-            let c = |a: types.Ty| proto_coders(gg, a).0
+            let key = |a: types.Ty| proto_coders(gg, a).0
             // written in order of their numbers, as protobuf's libraries
             // write them
             let mut puts: List[ast.Expr] = []
-            for (f, k, ft) in fs.sort_by(|p| p.1) {
+            for (f, k, ft, kind) in fs.sort_by(|p| p.1) {
+                let c = |a: types.Ty| kind_coders(gg, kind, a)
                 let value = ex(g, EField(x, f, g.sp))
                 puts.push(match ft {
                     TNamed("Option", [a]) => call(g, jf(g, "put_option"), [num(g, k), num(g, c(a).2), value, var(g, c(a).0)]),
                     TList(a) => call(g, jf(g, if c(a).2 == 2 { "put_repeated" } else { "put_packed" }), [num(g, k), value, var(g, c(a).0)]),
-                    TMap(kt, vt) => call(g, jf(g, "put_map"), [num(g, k), value, num(g, c(kt).2), var(g, c(kt).0), num(g, c(vt).2), var(g, c(vt).0)]),
+                    TMap(kt, vt) => call(g, jf(g, "put_map"), [num(g, k), value, num(g, key(kt).2), var(g, key(kt).0), num(g, c(vt).2), var(g, c(vt).0)]),
                     _ if proto_struct(g, proto_rep(g, ft)).is_some() => call(g, jf(g, "always"), [num(g, k), num(g, 2), call(g, c(ft).0, [value])]),
                     _ => call(g, jf(g, "put"), [num(g, k), num(g, c(ft).2), call(g, c(ft).0, [value])]),
                 })
             }
             let mut gets: List[ast.FieldInit] = []
-            for (f, k, ft) in fs {
+            for (f, k, ft, kind) in fs {
+                let c = |a: types.Ty| kind_coders(gg, kind, a)
                 let fsv = var(g, "fs")
                 let path = call(g, jf(g, "inside"), [at, text(g, f)])
                 let got = match ft {
                     TNamed("Option", [a]) => call(g, jf(g, "maybe"), [fsv, num(g, k), path, var(g, c(a).1)]),
                     TList(a) if c(a).2 == 2 => call(g, jf(g, "repeated"), [fsv, num(g, k), path, var(g, c(a).1)]),
                     TList(a) => call(g, jf(g, "packed"), [fsv, num(g, k), path, num(g, c(a).2), var(g, c(a).1)]),
-                    TMap(kt, vt) => call(g, jf(g, "map_of"), [fsv, num(g, k), path, var(g, c(kt).1), var(g, c(vt).1)]),
+                    TMap(kt, vt) => call(g, jf(g, "map_of"), [fsv, num(g, k), path, var(g, key(kt).1), var(g, c(vt).1)]),
                     _ => call(g, jf(g, "one"), [fsv, num(g, k), path, var(g, c(ft).1)]),
                 }
                 gets.push(ast.FieldInit { name: f, span: g.sp, value: try_(g, got) })
