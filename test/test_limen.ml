@@ -4226,7 +4226,7 @@ bench "boom" {
     ok "k8s-package-checks" (code = 0) (o ^ e);
     ok "k8s-package-no-w0004" (Interp_util.find_sub (o ^ e) "W0004" 0 = None) (o ^ e);
     let code, o, e = cli [ "test"; use ] in
-    ok "k8s-package-use" (code = 0 && String.ends_with ~suffix:"7 tests, 0 failed" (String.concat "" [ untimed (String.trim o) ])) (o ^ e)
+    ok "k8s-package-use" (code = 0 && String.ends_with ~suffix:"8 tests, 0 failed" (String.concat "" [ untimed (String.trim o) ])) (o ^ e)
   end;
   let code, o, _ = cli [ "test"; table_file; "--json"; "--run"; "one name" ] in
   let j = try Json.parse o with Json.Error _ -> Json.Null in

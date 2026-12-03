@@ -257,8 +257,12 @@ kubeconfig.
   `json.from_value` take them to and from `kube.Client`.
   `examples/site_operator.lmn` builds its ConfigMap, Deployment and Service
   with them. `intOrString` is a typed `k8s.IntOrString`, converted through its
-  `@encode` and `@decode` functions (section 19 of SPEC.md). Left: the other API groups (policy, autoscaling, and the
-  rest as someone needs them), and `yaml.encode` of these types.
+  `@encode` and `@decode` functions (section 19 of SPEC.md). `yaml.encode`
+  of an object is the manifest a person would write: no `null` for the
+  fields left out, the API's names, an int-or-string as the int or the
+  string (`test/k8s/use.lmn` encodes a Deployment and reads it back). Left:
+  the other API groups (policy, autoscaling, and the rest as someone needs
+  them).
 - gRPC, for the APIs that speak it. Protobuf is done: `@field(n)` on struct
   fields and enum variants, and `protobuf.encode` and `protobuf.decode`
   written by the compiler, with every proto3 scalar and `oneof` (section 19 of SPEC.md). HTTP/2 is done: ALPN on

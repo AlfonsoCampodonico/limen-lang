@@ -1,8 +1,10 @@
 // The k8s package (packages/k8s) through a path dependency: objects built
-// with the constructors, encoded without their None fields, their paths,
-// and a Deployment as an API server returns it read back.
+// with the constructors, encoded without their None fields (as JSON and as
+// a YAML manifest), their paths, and a Deployment as an API server returns
+// it read back.
 use json
 use k8s
+use yaml
 
 fn meta(name: Str) -> k8s.ObjectMeta {
     k8s.object_meta(name: Some(name))
@@ -35,6 +37,51 @@ test "an int-or-string field" {
     assert_eq(back, Ok(named))
     let bad: Result[k8s.ServicePort, Str] = json.decode(`{"port":80,"targetPort":true}`)
     assert_eq(bad, Err("`targetPort`: expected an integer or a string"))
+}
+
+// a manifest as a person writes one: no `null` for the fields left out,
+// the API's names, and an int-or-string as the int or the string it holds
+fn manifest() -> Str {
+    """
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: web
+      namespace: prod
+    spec:
+      replicas: 2
+      selector:
+        matchLabels:
+          app: web
+      strategy:
+        rollingUpdate:
+          maxSurge: 25%
+          maxUnavailable: 1
+      template:
+        metadata:
+          labels:
+            app: web
+        spec:
+          containers:
+            - image: nginx:1.27-alpine
+              name: nginx
+              ports:
+                - containerPort: 80
+                  name: http
+    """
+}
+
+test "a Deployment as a YAML manifest" {
+    let mut labels = map()
+    labels["app"] = "web"
+    let c = k8s.container("nginx", image: Some("nginx:1.27-alpine"), ports: Some([k8s.container_port(80, name: Some("http"))]))
+    let template = k8s.pod_template_spec(metadata: Some(k8s.object_meta(labels: Some(labels))), spec: Some(k8s.pod_spec([c])))
+    let rolling = k8s.rolling_update_deployment(max_surge: Some(k8s.Str("25%")), max_unavailable: Some(k8s.Int(1)))
+    let spec = k8s.deployment_spec(k8s.label_selector(match_labels: Some(labels)), template, replicas: Some(2), strategy: Some(k8s.deployment_strategy(rolling_update: Some(rolling))))
+    let d = k8s.deployment(metadata: Some({ meta("web") with namespace: Some("prod") }), spec: Some(spec))
+    assert_eq(yaml.encode(d), manifest() + "\n")
+    let back: Result[k8s.Deployment, Str] = yaml.decode(manifest())
+    assert_eq(back, Ok(d))
 }
 
 // as kind's API server returned one, trimmed
