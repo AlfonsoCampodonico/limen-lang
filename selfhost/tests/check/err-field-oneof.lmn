@@ -1,13 +1,13 @@
 use protobuf
 
 enum A {
-    @field(1) X(Int),
-    @field(1) Y(Str),
+    X(Int) @field(1),
+    Y(Str) @field(1),
 }
 
 enum B {
-    @field(0) X(Int),
-    @field(19000) Y(Str),
+    X(Int) @field(0),
+    Y(Str) @field(19000),
 }
 
 fn main(root: Root) {}

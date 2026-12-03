@@ -1,25 +1,25 @@
 use protobuf
 
 enum C {
-    @field(1) X(Int),
+    X(Int) @field(1),
     Y(Str),
 }
 
 enum D {
-    @field(2, fixed) X(Int),
-    @field(3) Y(List[Int]),
+    X(Int) @field(2, fixed),
+    Y(List[Int]) @field(3),
 }
 
 enum E {
-    @field(3) X(List[Int]),
+    X(List[Int]) @field(3),
 }
 
 enum F {
-    @field(1) X(Int),
+    X(Int) @field(1),
 }
 
 struct S1 {
-    @field(1) a: Int,
+    a: Int @field(1),
     b: Option[F],
 }
 
@@ -40,7 +40,7 @@ struct S5 {
 }
 
 struct S6 {
-    @field(1) b: Option[F],
+    b: Option[F] @field(1),
 }
 
 fn main(root: Root) {

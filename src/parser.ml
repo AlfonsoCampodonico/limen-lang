@@ -1047,10 +1047,12 @@ let attr_int a =
   | _ -> attr_fatal "E0128" a.a_span (attr_usage a.a_name)
 
 (* The attributes at the current token, if any: each a known name, given
-   once, with the arguments it takes. *)
-let parse_attrs st =
+   once, with the arguments it takes. After a field or a variant they are
+   [given] those before it, and end with the line: an attribute on the next
+   one is the next field's. *)
+let parse_attrs ?given st =
   let rec go acc =
-    if not (is_sym st "@") then List.rev acc
+    if not (is_sym st "@" && (given = None || not (cur_nl st))) then List.rev acc
     else begin
       let at = advance st in
       let nt = peek st in
@@ -1096,7 +1098,7 @@ let parse_attrs st =
       go (a :: acc)
     end
   in
-  go []
+  go (List.rev (Option.value ~default:[] given))
 
 (* What attributes are on, for checking where each may go. *)
 type attr_place = PFn | PMethod | PForeignFn | PTest | PStruct | PEnum | PIface | PAlias | PField | PEmbed of string | PVariant | PIfaceMethod
@@ -1131,7 +1133,7 @@ let apply_attrs st place attrs =
          | PField | PVariant -> ()
          | PEmbed ty ->
            attr_fatal "E0126" a.a_span
-             ~notes:[ Printf.sprintf "give it a field name to number it, as in `@field(1) %s: %s`" (String.lowercase_ascii ty) ty ]
+             ~notes:[ Printf.sprintf "give it a field name to number it, as in `%s: %s @field(1)`" (String.lowercase_ascii ty) ty ]
              "`@field` goes on a struct field or an enum variant"
          | _ -> attr_fatal "E0126" a.a_span "`@field` goes on a struct field or an enum variant");
         (dep, key, conv)
@@ -1143,7 +1145,7 @@ let apply_attrs st place attrs =
         | "key", PField -> (dep, Some (s, sp, a.a_span))
         | "key", PEmbed ty ->
           attr_fatal "E0126" a.a_span
-            ~notes:[ Printf.sprintf "give it a field name to key it, as in `@key(\"key\") %s: %s`" (String.lowercase_ascii ty) ty ]
+            ~notes:[ Printf.sprintf "give it a field name to key it, as in `%s: %s @key(\"key\")`" (String.lowercase_ascii ty) ty ]
             "`@key` goes on a struct field"
         | "key", _ -> attr_fatal "E0126" a.a_span "`@key` goes on a struct field"
         | _, (PFn | PMethod | PForeignFn | PStruct | PEnum | PIface | PAlias | PField | PVariant) -> (Some (s, a.a_span), key)
@@ -1262,7 +1264,7 @@ let parse_item st =
     need_sym st "{";
     (* a field is `name: Type`, or a bare struct type that is embedded:
        `User`, `auth.User`, `Pair[Int]`, stored as a field named `User` *)
-    let embeds = ref [] and keys = ref [] and key_attrs = ref [] and field_dep = ref [] and nums = ref [] and kinds = ref [] in
+    let embeds = ref [] and keys = ref [] and attr_of = ref [] and key_fields = ref [] and key_attrs = ref [] and field_dep = ref [] and nums = ref [] and kinds = ref [] in
     (* `as "key"` on the field's line: the field's key outside Limen. On
        the next line `as` is a field of that name. *)
     let has_key st = (match cur st with IDENT "as" -> true | _ -> false) && (not (cur_nl st)) && next st <> SYM ":" in
@@ -1278,7 +1280,9 @@ let parse_item st =
         match s.tok with
         | STR _ when multiline ->
           raise (Diag.Fatal (Diag.make "E0003" s.span "a field's key is written on one line, as in `name: Str as \"key\"`"))
-        | STR [ Lit k ] when k <> "" -> keys := (f, (k, s.span)) :: !keys
+        | STR [ Lit k ] when k <> "" ->
+          keys := (f, (k, s.span)) :: !keys;
+          key_fields := fsp.lo :: !key_fields
         | STR [] -> raise (Diag.Fatal (Diag.make "E0003" s.span "a field's key cannot be empty"))
         | STR _ -> raise (Diag.Fatal (Diag.make "E0003" s.span "a field's key must be a plain string, without interpolation"))
         | _ -> raise (Diag.Fatal (Diag.make "E0003" s.span "a field's key is a string, as in `name: Str as \"key\"`"))
@@ -1288,7 +1292,9 @@ let parse_item st =
     (* a named field with its attributes: `@key` adds to the keys `as` fills *)
     let named attrs st =
       let had_as = List.length !keys in
-      let ((f, _, _) as field) = typed st in
+      let ((f, fsp, _) as field) = typed st in
+      let attrs = parse_attrs ~given:attrs st in
+      List.iter (fun a -> attr_of := (a.a_span.lo, fsp.lo) :: !attr_of) attrs;
       let dep, key, _ = apply_attrs st PField attrs in
       (match key with
        | Some (k, ksp, asp) ->
@@ -1296,6 +1302,7 @@ let parse_item st =
            attr_fatal "E0127" (snd (snd (List.hd !keys))) ~notes:[ "write it once, as `@key(\"key\")`" ]
              "the field's key is given twice, by `@key` and by `as`";
          keys := (f, (k, ksp)) :: !keys;
+         key_fields := fsp.lo :: !key_fields;
          key_attrs := (f, asp) :: !key_attrs
        | None -> ());
       Option.iter (fun d -> field_dep := (f, d) :: !field_dep) dep;
@@ -1323,26 +1330,28 @@ let parse_item st =
                    (Diag.make "E0003" (peek st).span
                       ~notes:[ Printf.sprintf "give it a field name to key it, as in `%s: %s as \"key\"`" (String.lowercase_ascii f) f ]
                       "an embedded struct has no key: its fields are the outer struct's"));
-            ignore (apply_attrs st (PEmbed f) attrs);
+            ignore (apply_attrs st (PEmbed f) (parse_attrs ~given:attrs st));
             embeds := f :: !embeds;
             (f, te.tspan, te)
           | _ -> named attrs st)
     in
     let nums = List.rev !nums in
     IStruct
-      { st_name = name; st_span = nsp; st_gen = gen; st_bounds = bounds; st_fields = fields; st_embeds = List.rev !embeds; st_keys = List.rev !keys;
+      { st_name = name; st_span = nsp; st_gen = gen; st_bounds = bounds; st_fields = fields; st_embeds = List.rev !embeds; st_keys = List.rev !keys; st_key_fields = List.rev !key_fields; st_attr_of = !attr_of;
         st_key_attrs = List.rev !key_attrs; st_nums = nums; st_kinds = List.rev !kinds; st_deprecated = None; st_field_deprecated = List.rev !field_dep; st_pub = false; st_foreign = None }
   | KW "enum" ->
     skip st;
     let name, nsp = expect_ident st in
     let gen, bounds = split_generics (parse_bounded_generics st) in
     need_sym st "{";
-    let var_dep = ref [] and var_num = ref [] and var_kind = ref [] in
+    let var_attr_of = ref [] and var_dep = ref [] and var_num = ref [] and var_kind = ref [] in
     let variants =
       comma_list st "}" (fun st ->
           let attrs = parse_attrs st in
           let v, vsp = expect_ident st in
           let payload = if accept_sym st "(" then comma_list st ")" parse_type else [] in
+          let attrs = parse_attrs ~given:attrs st in
+          List.iter (fun a -> var_attr_of := (a.a_span.lo, vsp.lo) :: !var_attr_of) attrs;
           Option.iter (fun d -> var_dep := (v, d) :: !var_dep) (dep_of (apply_attrs st PVariant attrs));
           (match kind_of attrs with
            | Some (_, ksp) when payload = [] ->
@@ -1360,7 +1369,7 @@ let parse_item st =
     let nums = List.rev !var_num in
     IEnum
       { en_name = name; en_span = nsp; en_gen = gen; en_variants = variants; en_bounds = bounds; en_pub = false; en_deprecated = None;
-        en_var_deprecated = List.rev !var_dep; en_nums = nums; en_kinds = List.rev !var_kind }
+        en_attr_of = !var_attr_of; en_var_deprecated = List.rev !var_dep; en_nums = nums; en_kinds = List.rev !var_kind }
   | KW "interface" ->
     skip st;
     let name, nsp = expect_ident st in
@@ -1438,7 +1447,7 @@ let parse_foreign st =
       in
       items :=
         IStruct
-          { st_name = name; st_span = nsp; st_gen = []; st_bounds = []; st_fields = fields; st_embeds = []; st_keys = []; st_key_attrs = [];
+          { st_name = name; st_span = nsp; st_gen = []; st_bounds = []; st_fields = fields; st_embeds = []; st_keys = []; st_key_fields = []; st_attr_of = []; st_key_attrs = [];
             st_nums = []; st_kinds = []; st_deprecated = None; st_field_deprecated = []; st_pub = pub;
             st_foreign = Some (lib, List.map (fun (_, _, t) -> t) fields) }
         :: !items

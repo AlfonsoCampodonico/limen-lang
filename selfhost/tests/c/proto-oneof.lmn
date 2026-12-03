@@ -1,24 +1,24 @@
 use protobuf
 
 struct Addr {
-    @field(1) street: Str,
+    street: Str @field(1),
 }
 
 enum Contact {
-    @field(5) Email(Str),
-    @field(2, sint) Phone(Int),
-    @field(7) Home(Addr),
+    Email(Str) @field(5),
+    Phone(Int) @field(2, sint),
+    Home(Addr) @field(7),
 }
 
 enum Pick[T] {
-    @field(9) One(T),
-    @field(8) Two(Bool),
+    One(T) @field(9),
+    Two(Bool) @field(8),
 }
 
 struct Person {
-    @field(1) name: Str,
+    name: Str @field(1),
     contact: Option[Contact],
-    @field(3) age: Int,
+    age: Int @field(3),
     pick: Option[Pick[Int]],
 }
 

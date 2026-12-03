@@ -4552,7 +4552,7 @@ fn main(root: Root) {
          (result (Lsp.handle st (req "textDocument/hover" (J.Obj [ ("textDocument", J.Obj [ ("uri", J.String key_uri) ]); ("position", J.Obj [ ("line", J.Int kl); ("character", J.Int kc) ]) ]))))
          [ "contents"; "value" ])
   in
-  ok "lsp-hover-field-key" (key_hover = "```limen\n@key(\"current-context\") current_context: Str\n```") key_hover;
+  ok "lsp-hover-field-key" (key_hover = "```limen\ncurrent_context: Str @key(\"current-context\")\n```") key_hover;
   let attr_uri = "file:///tmp/lsp-field-attr.lmn" in
   let attr_doc = "struct Config {\n    @key(\"current-context\") @deprecated(\"use ctx\") current_context: Str,\n}\n\n@deprecated(\"use g\")\nfn f() {}\n\nfn main(root: Root) {\n    let c = Config { current_context: \"a\" }\n    root.stdout.print(c.current_context)\n}\n" in
   ignore (Lsp.handle st (note "textDocument/didOpen" (J.Obj [ ("textDocument", J.Obj [ ("uri", J.String attr_uri); ("text", J.String attr_doc) ]) ])));
@@ -4564,7 +4564,7 @@ fn main(root: Root) {
          [ "contents"; "value" ])
   in
   let h = hover_at attr_doc "current_context: Str" in
-  ok "lsp-hover-field-attr" (h = "```limen\n@key(\"current-context\") @deprecated(\"use ctx\") current_context: Str\n```") h;
+  ok "lsp-hover-field-attr" (h = "```limen\ncurrent_context: Str @key(\"current-context\") @deprecated(\"use ctx\")\n```") h;
   let h = hover_at attr_doc "f() {}" in
   ok "lsp-hover-fn-deprecated" (Interp_util.find_sub h "@deprecated(\"use g\")\nfn f" 0 <> None) h;
   (* a check parses again only the files whose text changed; a change to a
@@ -9176,6 +9176,50 @@ fn main(root: Root) -> Result[(), IoError] {
 |v})
     "PATCH /apis/limen.dev/v1/namespaces/default/staticsites/hello/status auth=- accept=application/json type=application/merge-patch+json body={\"status\":{\"message\":\"ok\"}}\n\
      200 {\"kind\":\"StaticSite\"}\n";
+  (* a create is a POST to the collection, and a 409 is the caller's; a
+     delete carries its precondition only when it is given one *)
+  out "kube-create-delete" ~grants:kube_proxy_grants
+    (kube_src {v|
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let mut k = kube.proxy(root.net, "http://127.0.0.1:{l.port()}")
+    let got = group g {
+        g.go(|| fake(l, 6, [
+            { route("POST", "/api/v1/namespaces", 201, "\{\"kind\":\"Namespace\"}") with uses: 1 },
+            route("POST", "/api/v1/namespaces", 409, status_body(409, "AlreadyExists", "exists")),
+            { route("DELETE", "/api/v1/namespaces/x", 200, "\{\"kind\":\"Status\"}") with uses: 2 },
+            route("DELETE", "/api/v1/namespaces/x", 409, status_body(409, "Conflict", "uid")),
+        ], none))
+        g.go(|| {
+            let mut k = k
+            let r = [
+                show(k.create("/api/v1/namespaces", "my op", value("\{\"kind\":\"Namespace\"}"))),
+                show(k.create("/api/v1/namespaces?dryRun=All", "m", json.Obj([]))),
+                show(k.delete("/api/v1/namespaces/x")),
+                show(k.delete("/api/v1/namespaces/x", uid: Some("u-1"))),
+                show(k.delete("/api/v1/namespaces/x", uid: Some("u-\"2"))),
+                show(k.delete("/api/v1/namespaces/x", uid: Some(""))),
+            ].join("\n")
+            l.close()
+            r
+        })
+    }
+    root.stdout.print(got.join("\n"))
+    Ok(())
+}
+|v})
+    "POST /api/v1/namespaces?fieldManager=my%20op auth=- accept=application/json type=application/json body={\"kind\":\"Namespace\"}\n\
+     POST /api/v1/namespaces?dryRun=All&fieldManager=m auth=- accept=application/json type=application/json body={}\n\
+     DELETE /api/v1/namespaces/x auth=- accept=application/json type=- body=\n\
+     DELETE /api/v1/namespaces/x auth=- accept=application/json type=application/json body={\"apiVersion\":\"v1\",\"kind\":\"DeleteOptions\",\"preconditions\":{\"uid\":\"u-1\"}}\n\
+     DELETE /api/v1/namespaces/x auth=- accept=application/json type=application/json body={\"apiVersion\":\"v1\",\"kind\":\"DeleteOptions\",\"preconditions\":{\"uid\":\"u-\\\"2\"}}\n\
+     DELETE /api/v1/namespaces/x auth=- accept=application/json type=application/json body={\"apiVersion\":\"v1\",\"kind\":\"DeleteOptions\",\"preconditions\":{\"uid\":\"\"}}\n\
+     201 {\"kind\":\"Namespace\"}\n\
+     409 {\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"exists\",\"reason\":\"AlreadyExists\",\"code\":409}\n\
+     200 {\"kind\":\"Status\"}\n\
+     200 {\"kind\":\"Status\"}\n\
+     409 {\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"uid\",\"reason\":\"Conflict\",\"code\":409}\n\
+     409 {\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"uid\",\"reason\":\"Conflict\",\"code\":409}\n";
   out "kube-errors" ~grants:kube_proxy_grants
     (kube_src {v|
 fn main(root: Root) -> Result[(), IoError] {
@@ -9949,7 +9993,7 @@ fn main(root: Root) -> Result[(), IoError] {
     fs.write("token-too", kubeconfig(server(root), [ca], ["token: plain"] + exec_user(root, "v1beta1"), ""))?
     let l = tls_on(root)?
     let got = group g {
-        g.go(|| fake(l, 4, [route("GET", "/api", 200, "\{\"kind\":\"APIVersions\"}")], none))
+        g.go(|| fake(l, 6, [route("GET", "/api", 200, "\{\"kind\":\"APIVersions\"}"), route("POST", "/api", 201, "\{}"), route("DELETE", "/api", 200, "\{}")], none))
         g.go(|| served(l, cases(root)))
     }
     root.stdout.print(got.join("\n"))
@@ -9962,6 +10006,7 @@ fn cases(root: Root) -> Result[Str, IoError] {
     plugin(fs, [cred("v1beta1", "tok@N@", "")])?
     let mut k = exec_client(root, "config")?
     r.push("{k.namespace()} {show(k.get("/api"))} {show(k.get("/api"))} runs {runs(fs)}")
+    r.push("{show(k.create("/api", "m", json.Obj([])))} {show(k.delete("/api/x", uid: Some("u")))} runs {runs(fs)}")
     plugin(fs, [cred("v1", "one@N@", "")])?
     let mut k1 = exec_client(root, "v1")?
     r.push("{show(k1.get("/api"))} runs {runs(fs)}")
@@ -9974,9 +10019,11 @@ fn cases(root: Root) -> Result[Str, IoError] {
     (sprintf
        "GET /api auth=Bearer tok1 accept=application/json type=- body=\n\
         GET /api auth=Bearer tok1 accept=application/json type=- body=\n\
+        POST /api?fieldManager=m auth=Bearer tok1 accept=application/json type=application/json body={}\n\
+        DELETE /api/x auth=Bearer tok1 accept=application/json type=application/json body={\"apiVersion\":\"v1\",\"kind\":\"DeleteOptions\",\"preconditions\":{\"uid\":\"u\"}}\n\
         GET /api auth=Bearer one1 accept=application/json type=- body=\n\
         GET /api auth=Bearer plain accept=application/json type=- body=\n\
-        ops 200 %s 200 %s runs 1\n200 %s runs 1\n200 %s runs 0\n"
+        ops 200 %s 200 %s runs 1\n201 {} 200 {} runs 1\n200 %s runs 1\n200 %s runs 0\n"
        apis apis apis apis);
   (* a credential with no expiry: the plugin runs once, and again only
      after a 401, whose request is sent once more; the fresh credential is
@@ -14884,10 +14931,10 @@ fn main(root: Root) {
           "@deprecated(\"use g\")\npub fn f() {}\n\npub struct S {\n    @key(\"k\") x: Int,\n    y: Int as \"why\",\n}\n\npub enum E {\n    @deprecated(\"use B\") A,\n    B,\n}\n" ]
   in
   ok "doc-deprecated" (Interp_util.find_sub depmd "@deprecated(\"use g\")\npub fn f()" 0 <> None) depmd;
-  ok "doc-key-attr" (Interp_util.find_sub depmd "@key(\"k\") x: Int" 0 <> None && Interp_util.find_sub depmd "@key(\"why\") y: Int" 0 <> None) depmd;
+  ok "doc-key-attr" (Interp_util.find_sub depmd "x: Int @key(\"k\")" 0 <> None && Interp_util.find_sub depmd "y: Int @key(\"why\")" 0 <> None) depmd;
   (let md = Doc.markdown [ Doc.load_source "da" "da.lmn" "// Loads it.\n@deprecated(\"x\")\npub fn h() {}\n" ] in
    ok "doc-comment-above-attr" (Interp_util.find_sub md "Loads it." 0 <> None) md);
-  ok "doc-variant-deprecated" (Interp_util.find_sub depmd "@deprecated(\"use B\") A" 0 <> None) depmd;
+  ok "doc-variant-deprecated" (Interp_util.find_sub depmd "A @deprecated(\"use B\")" 0 <> None) depmd;
   let mdtext = Doc.markdown [ md ] in
   let has s = Interp_util.find_sub mdtext s 0 <> None in
   ok "doc-markdown"
@@ -15007,16 +15054,17 @@ fn main(root: Root) {
   let canonical name src = fmt_case name src src in
   (* attributes: an item's on its own line above it, a field's or variant's on its line *)
   fmt_case "fmt-attr-item" "@deprecated(\"x\")  pub fn f() {}\nfn main() {}\n" "@deprecated(\"x\")\npub fn f() {}\n\nfn main() {}\n";
-  fmt_case "fmt-attr-field" "struct S {\n    @key(\"k\")\n    x: Int,\n    @deprecated(\"d\")   @key(\"m\") y: Int,\n}\n" "struct S {\n    @key(\"k\") x: Int,\n    @key(\"m\") @deprecated(\"d\") y: Int,\n}\n";
+  fmt_case "fmt-attr-field" "struct S {\n    @key(\"k\")\n    x: Int,\n    @deprecated(\"d\")   @key(\"m\") y: Int,\n}\n" "struct S {\n    x: Int @key(\"k\"),\n    y: Int @key(\"m\") @deprecated(\"d\"),\n}\n";
+  fmt_case "fmt-attr-after" "struct S {\n    @field(1) x: Int   @deprecated(\"d\") @key(\"a}b\") // why\n    y: Int @key(\"}\") }\n\nenum E {\n    A @deprecated(\"}\")   @field(2) // one\n    B(Int) @deprecated(\"}\") }\n" "struct S {\n    x: Int @key(\"a}b\") @field(1) @deprecated(\"d\"),  // why\n    y: Int @key(\"}\"),\n}\n\nenum E {\n    A @field(2) @deprecated(\"}\"),  // one\n    B(Int) @deprecated(\"}\"),\n}\n";
   fmt_case "fmt-attr-comments" "// above\n@deprecated(\"x\")\n// between\nfn f() {}\n" "// above\n@deprecated(\"x\")\n// between\nfn f() {}\n";
-  fmt_case "fmt-attr-variant" "enum E {\n    @deprecated(\"x\") A,\n    B,\n}\n" "enum E {\n    @deprecated(\"x\") A,\n    B,\n}\n";
-  canonical "fmt-attr-escapes" "@deprecated(\"say \\\"no\\\" \\u{e9}\")\nstruct S {\n    @key(\"a\\\\b\") x: Int,\n}\n";
+  fmt_case "fmt-attr-variant" "enum E {\n    @deprecated(\"x\") A,\n    B,\n}\n" "enum E {\n    A @deprecated(\"x\"),\n    B,\n}\n";
+  canonical "fmt-attr-escapes" "@deprecated(\"say \\\"no\\\" \\u{e9}\")\nstruct S {\n    x: Int @key(\"a\\\\b\"),\n}\n";
   canonical "fmt-attr-foreign" "foreign \"c\" {\n    @deprecated(\"use g\")\n    pub fn f() -> Int32\n    pub fn g() -> Int32\n}\n";
-  fmt_case "fmt-as-to-key" "struct S {\n    x: Int as \"k\",\n}\n" "struct S {\n    @key(\"k\") x: Int,\n}\n";
+  fmt_case "fmt-as-to-key" "struct S {\n    x: Int as \"k\",\n}\n" "struct S {\n    x: Int @key(\"k\"),\n}\n";
   fmt_case "fmt-repeated-field-keys"
-    "struct S {\n    z: Int as \"p\",\n    z: Int as \"q\",\n    @key(\"r\") z: Int,\n    z: Int,\n    @field(1) n: Int,\n    @field(2) n: Int,\n}\n"
-    "struct S {\n    @key(\"p\") z: Int,\n    @key(\"q\") z: Int,\n    @key(\"r\") z: Int,\n    z: Int,\n    @field(1) n: Int,\n    @field(2) n: Int,\n}\n";
-  fmt_case "fmt-as-to-key-comment" "struct S {\n    x: Int as \"k\" // the key\n    y: Int\n}\n" "struct S {\n    @key(\"k\") x: Int,  // the key\n    y: Int,\n}\n";
+    "struct S {\n    z: Int as \"p\",\n    z: Int as \"q\",\n    @key(\"r\") z: Int,\n    z: Int,\n    @field(1) n: Int,\n    @field(2) n: Int,\n    n: Int,\n    n: Int @field(3) @deprecated(\"a, b\")\n    @deprecated(\"c\") n: Int\n}\n\nenum E {\n    A,\n    A @field(1)\n    @field(2) A,\n    A @deprecated(\"}\") }\n"
+    "struct S {\n    z: Int @key(\"p\"),\n    z: Int @key(\"q\"),\n    z: Int @key(\"r\"),\n    z: Int,\n    n: Int @field(1),\n    n: Int @field(2),\n    n: Int,\n    n: Int @field(3) @deprecated(\"a, b\"),\n    n: Int @deprecated(\"c\"),\n}\n\nenum E {\n    A,\n    A @field(1),\n    A @field(2),\n    A @deprecated(\"}\"),\n}\n";
+  fmt_case "fmt-as-to-key-comment" "struct S {\n    x: Int as \"k\" // the key\n    y: Int\n}\n" "struct S {\n    x: Int @key(\"k\"),  // the key\n    y: Int,\n}\n";
   canonical "fmt-attr-blank-before" "fn a() {}\n\n// about b\n@deprecated(\"x\")\nfn b() {}\n";
   canonical "fmt-comment-chain"
     "fn main(root: Root) {\n    let n = [1, 2, 3]\n        // keep the odd ones\n        .filter(|x| x % 2 == 1)  // odd\n        .map(|x| x * 10)\n    root.stdout.print(\"{n}\")\n}\n";
@@ -17627,7 +17675,7 @@ Err("`spec.resourceVersion`: expected a string, found a sequence")
    (* `as` on the next line is a field named `as` *)
    out "field-key-plain-as-field" "struct S {\n    x: Int\n    as: Int\n}\n\nfn main(root: Root) {\n    let s = S { x: 1, as: 2 }\n    root.stdout.print(\"{s.x} {s.as}\")\n}\n" "1 2\n";
    (let src = "struct S {\n    current_context: Str   as   \"current-context\",\n    b: Int as \"a}b\" // after\n    c: Int as \"q\\\"t\", d: Int }\n" in
-    let want = "struct S {\n    @key(\"current-context\") current_context: Str,\n    @key(\"a}b\") b: Int,  // after\n    @key(\"q\\\"t\") c: Int,\n    d: Int,\n}\n" in
+    let want = "struct S {\n    current_context: Str @key(\"current-context\"),\n    b: Int @key(\"a}b\"),  // after\n    c: Int @key(\"q\\\"t\"),\n    d: Int,\n}\n" in
     let got = try Fmt.format ~file:"field-key-fmt.lmn" src with Diag.Fatal d -> "error: " ^ d.message in
     ok "field-key-fmt" (got = want) (sprintf "got:\n%s\nwant:\n%s" got want);
     ok "field-key-fmt-idempotent" (try Fmt.format ~file:"field-key-fmt2.lmn" got = got with Diag.Fatal _ -> false) "not idempotent";
@@ -17654,6 +17702,17 @@ Err("`spec.resourceVersion`: expected a string, found a sequence")
    says "attr-bare-at" "@\nfn f() {}\nfn main() {}\n" "E0003" "";
    says "attr-space" "@ deprecated(\"x\")\nfn f() {}\nfn main() {}\n" "E0003" "";
    errs "attr-before-pub-and-on-method" "struct P { x: Int }\n@deprecated(\"use y\")\npub fn x2(self: P) -> Int {\n    self.x\n}\nfn main() {}\n" [];
+   (* after the type or the variant, on its line, they say the same *)
+   out "attr-after"
+     "use json\n\nstruct M {\n    resource_version: Str @key(\"resourceVersion\"),\n    tags: List[Str] @key(\"t\") @deprecated(\"x\")\n    @key(\"n\") name: Str\n    @key(\"b\") both: Int @deprecated(\"y\"), one: Int @key(\"o\") }\n\nenum E {\n    A @deprecated(\"x\"),\n    B(Int) @deprecated(\"y\")\n    @deprecated(\"z\") C\n}\n\nfn main(root: Root) {\n    root.stdout.print(json.encode(M { resource_version: \"7\", tags: [], name: \"a\", both: 1, one: 2 }))\n    root.stdout.print(\"{[A, B(1), C]}\")\n}\n"
+     "{\"resourceVersion\":\"7\",\"t\":[],\"n\":\"a\",\"b\":1,\"o\":2}\n[A, B(1), C]\n";
+   says "attr-after-twice" "struct S {\n    @key(\"a\") x: Int @key(\"b\"),\n}\nfn main() {}\n" "E0127" "`@key` is given twice";
+   says "attr-after-and-as" "struct S {\n    x: Int as \"b\" @key(\"a\"),\n}\nfn main() {}\n" "E0127" "";
+   says "attr-after-embedded" "struct U { x: Int }\nstruct A {\n    U @key(\"u\"),\n}\nfn main() {}\n" "E0126" "";
+   says "attr-after-payload" "enum E {\n    A(Int) @field(1),\n}\nfn main() {}\n" "E0126" "";
+   says "attr-after-unknown" "struct S {\n    x: Int @kye(\"a\"),\n}\nfn main() {}\n" "E0125" "did you mean `key`?";
+   (* the next line's attribute is the next field's, the last line's no field's *)
+   says "attr-after-next-line" "struct S {\n    a: Int\n    @key(\"b\")\n}\nfn main() {}\n" "E0003" "";
    (* W0004: `as "key"` is the old way to write `@key("key")` *)
    errs "as-key-warns" "struct S {\n    x: Int as \"k\",\n}\nfn main() {}\n" [ "W0004" ];
    says "as-key-says" "struct S {\n    x: Int as \"k\",\n}\nfn main() {}\n" "W0004" "`as \"k\"` is now written `@key(\"k\")`";
@@ -17662,7 +17721,7 @@ Err("`spec.resourceVersion`: expected a string, found a sequence")
     let fixed = apply_fixes src ds in
     let _, ds2, _ = compile "as-key-fixed" fixed in
     ok "as-key-fix"
-      (codes ds2 = [] && Interp_util.find_sub fixed "@key(\"k-1\") x: Int," 0 <> None && Interp_util.find_sub fixed "@key(\"q\\\"t\") y: List[Int]," 0 <> None)
+      (codes ds2 = [] && Interp_util.find_sub fixed "x: Int @key(\"k-1\")," 0 <> None && Interp_util.find_sub fixed "y: List[Int] @key(\"q\\\"t\")," 0 <> None)
       fixed);
    errs "key-attr-no-w0004" "struct S {\n    @key(\"k\") x: Int,\n}\nfn main() {}\n" [];
    errs ~modules:[] "kube-no-warnings" "use kube\nfn main() {}\n" [];
@@ -17942,7 +18001,7 @@ fn main(root: Root) {
     out "proto-kinds" "use protobuf\n\nstruct P {\n    @field(1, sint) a: Int,\n    @field(2, sint) b: Int32,\n    @field(3, fixed) c: UInt32,\n    @field(4, fixed) d: UInt64,\n    @field(5, sfixed) e: Int,\n    @field(6, sfixed) f: Int32,\n    @field(7, float) g: Float,\n    @field(8, sint) h: List[Int],\n    @field(9, float) i: List[Float],\n    @field(10, sfixed) j: Option[Int32],\n    @field(11, float) k: Map[Str, Float],\n}\n\nfn main(root: Root) {\n    let mut m: Map[Str, Float] = map()\n    m[\"x\"] = 2.5\n    let p = P { a: -3, b: (-2).to_int32(), c: 7, d: 9, e: -1, f: (-5).to_int32(), g: 0.1, h: [-1, 1, 9223372036854775807, -9223372036854775807 - 1], i: [1.5, -0.0, 1.0e-45, 3.5e38, 16777217.0, 1.0e-40], j: Some(0.to_int32()), k: m }\n    let b = protobuf.encode(p)\n    root.stdout.print(\"{b.len()} {b}\")\n    let q: Result[P, Str] = protobuf.decode(b)\n    root.stdout.print(\"{q}\")\n}\n" "102 bytes([8, 5, 16, 3, 29, 7, 0, 0, 0, 33, 9, 0, 0, 0, 0, 0, 0, 0, 41, 255, 255, 255, 255, 255, 255, 255, 255, 53, 251, 255, 255, 255, 61, 205, 204, 204, 61, 66, 22, 1, 2, 254, 255, 255, 255, 255, 255, 255, 255, 255, 1, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1, 74, 24, 0, 0, 192, 63, 0, 0, 0, 128, 1, 0, 0, 0, 0, 0, 128, 127, 0, 0, 128, 75, 194, 22, 1, 0, 85, 0, 0, 0, 0, 90, 8, 10, 1, 120, 21, 0, 0, 32, 64])\nOk(P { a: -3, b: -2, c: 7, d: 9, e: -1, f: -5, g: 0.100000001490116, h: [-1, 1, 9223372036854775807, -9223372036854775808], i: [1.5, -0.0, 1.40129846432482e-45, inf, 16777216.0, 9.99994610111476e-41], j: Some(0), k: {\"x\": 2.5} })\n";
     out "proto-oneof" "use protobuf\n\nstruct Addr {\n    @field(1) street: Str,\n}\n\nenum Contact {\n    @field(5) Email(Str),\n    @field(2, sint) Phone(Int),\n    @field(7) Home(Addr),\n}\n\nenum Pick[T] {\n    @field(9) One(T),\n    @field(8) Two(Bool),\n}\n\nstruct Person {\n    @field(1) name: Str,\n    contact: Option[Contact],\n    @field(3) age: Int,\n    pick: Option[Pick[Int]],\n}\n\nfn show(out: Stdout, p: Person) {\n    let b = protobuf.encode(p)\n    let q: Result[Person, Str] = protobuf.decode(b)\n    out.print(\"{b}\")\n    out.print(\"{q}\")\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    show(out, Person { name: \"a\", contact: Some(Contact.Email(\"\")), age: 4, pick: None })\n    show(out, Person { name: \"a\", contact: Some(Contact.Phone(-2)), age: 4, pick: Some(Pick.One(0)) })\n    show(out, Person { name: \"a\", contact: Some(Contact.Home(Addr { street: \"s\" })), age: 0, pick: Some(Pick.Two(false)) })\n    show(out, Person { name: \"\", contact: None, age: 0, pick: None })\n    // the last one on the wire wins, whatever its number\n    let twice: Result[Person, Str] = protobuf.decode(bytes([42, 1, 120, 16, 3]))\n    out.print(\"{twice}\")\n    let back: Result[Person, Str] = protobuf.decode(bytes([16, 3, 42, 1, 120]))\n    out.print(\"{back}\")\n}\n" "bytes([10, 1, 97, 24, 4, 42, 0])\nOk(Person { name: \"a\", contact: Some(Email(\"\")), age: 4, pick: None })\nbytes([10, 1, 97, 16, 3, 24, 4, 72, 0])\nOk(Person { name: \"a\", contact: Some(Phone(-2)), age: 4, pick: Some(One(0)) })\nbytes([10, 1, 97, 58, 3, 10, 1, 115, 64, 0])\nOk(Person { name: \"a\", contact: Some(Home(Addr { street: \"s\" })), age: 0, pick: Some(Two(false)) })\nbytes([])\nOk(Person { name: \"\", contact: None, age: 0, pick: None })\nOk(Person { name: \"\", contact: Some(Phone(-2)), age: 0, pick: None })\nOk(Person { name: \"\", contact: Some(Email(\"x\")), age: 0, pick: None })\n";
     e212 "proto-no-number" "struct A {\n    @field(1) a: Int,\n    b: Int,\n}\n" "    let _ = protobuf.encode(A { a: 1, b: 2 })\n" "`protobuf.encode` cannot convert `A`: field `b` of `A` has no `@field` number";
-    e212 "proto-no-number-note" "struct A {\n    b: Int,\n}\n" "    let _ = protobuf.encode(A { b: 2 })\n" "give every field a number: `@field(1) id: Int`";
+    e212 "proto-no-number-note" "struct A {\n    b: Int,\n}\n" "    let _ = protobuf.encode(A { b: 2 })\n" "give every field a number: `id: Int @field(1)`";
     e212 "proto-payload" "enum S {\n    Dot,\n    Circle(Float),\n}\n\nstruct A {\n    @field(1) s: S,\n}\n" "    let _ = protobuf.encode(A { s: S.Dot })\n" "`protobuf.encode` cannot convert `A`: variant `Circle` of `S` has a payload";
     e212 "proto-not-message" "" "    let _ = protobuf.encode([1])\n" "`protobuf.encode` cannot convert `List[Int]`: only a struct whose fields have `@field` numbers is a message";
     e212 "proto-list-list" "struct A {\n    @field(1) l: List[List[Int]],\n}\n" "    let _ = protobuf.encode(A { l: [] })\n" "it holds `List[Int]`, which has no protobuf form";
@@ -17968,11 +18027,11 @@ fn main(root: Root) {
     attr "field-payload" "enum E {\n    @field(1) A(Int, Int),\n}\n" "E0126" "`@field` goes on a variant with at most one value";
     attr "field-on-fn" "@field(1)\nfn f() {}\n" "E0126" "`@field` goes on a struct field or an enum variant";
     attr "field-on-struct" "@field(1)\nstruct A {\n    a: Int,\n}\n" "E0126" "`@field` goes on a struct field or an enum variant";
-    attr "field-embedded" "struct U {\n    a: Int,\n}\n\nstruct A {\n    @field(1) U,\n}\n" "E0126" "give it a field name to number it, as in `@field(1) u: U`";
+    attr "field-embedded" "struct U {\n    a: Int,\n}\n\nstruct A {\n    @field(1) U,\n}\n" "E0126" "give it a field name to number it, as in `u: U @field(1)`";
     attr "field-misspelt" "struct A {\n    @feild(1) a: Int,\n}\n" "E0125" "did you mean `field`?";
     errs "field-unused" "struct A {\n    @field(1) a: Int,\n    @key(\"b\") @field(2) @deprecated(\"use a\") b: Int,\n}\n\nenum E {\n    A,\n    @field(7) B,\n}\n\nfn main() {}\n" [];
     (let src = "enum E {\n    @deprecated(\"x\")   @field(3) A,\n}\n\nstruct S {\n    @deprecated(\"y\") @field(1)   @key(\"k\") a: Int,\n}\n" in
-     let want = "enum E {\n    @field(3) @deprecated(\"x\") A,\n}\n\nstruct S {\n    @key(\"k\") @field(1) @deprecated(\"y\") a: Int,\n}\n" in
+     let want = "enum E {\n    A @field(3) @deprecated(\"x\"),\n}\n\nstruct S {\n    a: Int @key(\"k\") @field(1) @deprecated(\"y\"),\n}\n" in
      let got = try Fmt.format ~file:"field-fmt.lmn" src with Diag.Fatal d -> "error: " ^ d.message in
      ok "field-fmt" (got = want) (sprintf "got:\n%s\nwant:\n%s" got want);
      check_fmt "field-fmt" src ()));
@@ -18389,12 +18448,14 @@ fn main(root: Root) -> Result[(), IoError] {
     Ok(())
 }
 |}
-     {|hello-site.yaml: StaticSite hello
+     {|hello-sandbox.yaml: Sandbox hello
+hello-site.yaml: StaticSite hello
 operator.yaml: Namespace limen-system
 operator.yaml: ServiceAccount site-operator
 operator.yaml: ClusterRole limen-site-operator
 operator.yaml: ClusterRoleBinding limen-site-operator
 operator.yaml: Deployment site-operator
+sandbox-crd.yaml: CustomResourceDefinition sandboxes.limen.dev
 staticsite-crd.yaml: CustomResourceDefinition staticsites.limen.dev
 Int(1) Seq([Str("site")])
 ["<!doctype html>", "<title>hello</title>", "<h1>Served by a Limen operator</h1>"]

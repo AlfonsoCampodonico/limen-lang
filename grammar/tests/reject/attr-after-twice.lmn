@@ -1,0 +1,5 @@
+struct S {
+    @key("a") a: Int @key("b"),
+}
+
+fn main() {}
