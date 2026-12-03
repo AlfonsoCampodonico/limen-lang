@@ -1,0 +1,10 @@
+// fields that share a name, each with its own key
+struct S {
+    a: Int @key("x"),
+    a: Int,
+    a: Int @key("y")
+    @key("z") a: Int
+    a: Int as "w"
+}
+
+fn main() {}

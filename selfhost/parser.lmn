@@ -1509,11 +1509,13 @@ fn attr_args(p: Parser, name: Str) -> Parsed[List[lexer.Token]] {
 }
 
 // The attributes at the current token, if any: each a known name, given
-// once, with the arguments it takes.
-fn parse_attrs(p: Parser) -> Parsed[List[Attr]] {
+// once, with the arguments it takes. After a field or a variant they are
+// `given`, those before it, and end with the line: an attribute on the next
+// one is the next field's.
+fn parse_attrs(p: Parser, given: Option[List[Attr]] = None) -> Parsed[List[Attr]] {
     let mut p = p
-    let mut attrs: List[Attr] = []
-    while p.is_sym("@") {
+    let mut attrs = given ?? []
+    while p.is_sym("@") && (given.is_none() || !p.nl()) {
         let at = p.tok()
         let q = p.skip()
         let nt = q.tok()
@@ -1866,6 +1868,7 @@ fn struct_field(p: Parser) -> Parsed[StructField] {
     if is_symbol(p.next_kind(), ":") || !starts_embedded(p) {
         let (f, p) = typed_field(p)?
         let (f, p) = field_key(f, p)?
+        let (attrs, p) = parse_attrs(p, Some(attrs))?
         let a = apply_attrs(p, AtField, attrs)?
         // `@key` fills the key `as` does
         let f = match a.key {
@@ -1893,6 +1896,7 @@ fn struct_field(p: Parser) -> Parsed[StructField] {
         let lower = name.to_lower()
         return Err(error("E0003", p.span_of(p.tok()), "an embedded struct has no key: its fields are the outer struct's").note("give it a field name to key it, as in `{lower}: {name} as \"key\"`"))
     }
+    let (attrs, p) = parse_attrs(p, Some(attrs))?
     let _ = apply_attrs(p, AtEmbed(name), attrs)?
     Ok((StructField { field: ast.Field { name, span: ty.span, ty, key: None, key_attr: None, num: None, deprecated: None }, embedded: true }, p))
 }
@@ -1947,6 +1951,7 @@ fn parse_variant(p: Parser) -> Parsed[ast.Variant] {
     let (attrs, p) = parse_attrs(p)?
     let (v, p) = p.expect_ident()?
     let (payload, p) = if p.is_sym("(") { comma_list(p.skip(), ")", parse_type)? } else { ([], p) }
+    let (attrs, p) = parse_attrs(p, Some(attrs))?
     let a = apply_attrs(p, AtVariant, attrs)?
     let num = num_of(p, attrs)?
     match num {
