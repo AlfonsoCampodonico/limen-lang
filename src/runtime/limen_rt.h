@@ -196,10 +196,10 @@ W_RT WStr *Str_concat(WStr *a, WStr *b);
 /* ---------- buffers and printing ---------- */
 
 typedef struct { char *p; int64_t len, cap; } WBuf;
-W_RT void buf_init(WBuf *b);
+W_TLS_FN void buf_init(WBuf *b);
 W_RT void buf_putn(WBuf *b, const char *s, int64_t n);
 W_RT void buf_puts(WBuf *b, const char *s);
-W_RT WStr *buf_take(WBuf *b);
+W_TLS_FN WStr *buf_take(WBuf *b);
 W_RT void fmt_float(char *out, size_t n, double x);
 W_RT void buf_escaped(WBuf *b, WStr *s);
 
