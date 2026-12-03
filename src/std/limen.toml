@@ -35,7 +35,7 @@ yaml = { path = ".", caps = [] }
 kube = { path = ".", caps = ["net", "fs", "env", "exec", "clock"] }
 protobuf = { path = ".", caps = [] }
 hpack = { path = ".", caps = [] }
-http2 = { path = ".", caps = ["net", "clock"] }
+http2 = { path = ".", caps = ["net", "listen", "clock"] }
 grpc = { path = ".", caps = ["net", "clock"] }
 
 # Modules whose foreign blocks are part of the standard library's trusted

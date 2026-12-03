@@ -2010,7 +2010,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `redis` | `net` |
 | `stream` | `fs` |
 | `websocket` | `net` and `rand` (a client's masking keys) |
-| `http2` | `net` and `clock` (`request_within`'s deadline) |
+| `http2` | `net`, `listen` (the server) and `clock` (`request_within`'s deadline and `Server`'s limits) |
 | `grpc` | `net` and `clock` (`call_within`'s deadline) |
 | `crypto` | `rand` (keys and nonces); trusted with the runtime's own helper, which calls OpenSSL as TLS does |
 | `protobuf` | nothing: pure; trusted with the runtime's own helper for a `Float`'s bits |
@@ -2496,7 +2496,7 @@ let total = stream.fold_gzip_lines(root.fs, "big.log.gz", 0, |sum, line| sum + l
 
 ### http2
 
-An HTTP/2 client (RFC 9113), written in Limen over a `Conn`, for servers that speak only HTTP/2 (gRPC among them). Client only: there is no HTTP/2 server.
+An HTTP/2 client and server (RFC 9113), written in Limen over a `Conn`, gRPC's transport among other things.
 
 ```
 use http
@@ -2516,6 +2516,22 @@ c.close()
 - A server that resets a stream (RST_STREAM) fails that request: `Err(Failed("http2: the server reset the stream (CODE)"))`. A GOAWAY fails the requests above its last stream (`"http2: the server is going away (CODE: detail) and did not process the request"`, safe to send again on a new connection), lets those below it finish, and refuses new ones. A frame the protocol does not allow (too large, the wrong length, on the wrong stream, an HPACK block that does not decode, a header block interrupted, PUSH_PROMISE) is a connection error: the client sends GOAWAY, closes the connection, and every request on it is `Err(Failed("http2: ..."))` saying what was wrong. It never panics on what the server sends.
 - `c.close()` sends GOAWAY and closes the connection.
 - Not supported: server push (turned off), priorities (ignored), the server's `SETTINGS_MAX_CONCURRENT_STREAMS` (a request past it is one the server refuses), and h2c upgrade.
+
+The server answers each request in a task of its own:
+
+```
+use http2
+
+let l = root.listen.offering(["h2"])?.on_tls("127.0.0.1:8443", cert, key)?
+let e = http2.server(root.clock).serve_forever(l, |r| http2.text(200, "hello {r.path}"))
+```
+
+- `http2.server(clock) -> Server` holds a connection's limits: `idle_ms` (60 s) with no request on it, `wait_ms` (30 s) for one wait on the client (more of a body, room to send, a write), `max_streams` (128) requests at once, and `max_body` (64 MB) for a body read whole. Change them with `with`; `0` turns a time limit off. `s.serve_conn(c, handler)`, `s.serve_calls(c, handler)` and `s.serve_forever(l, handler)` serve within them; the functions of the same names have no time limits, so use a `Server` for anything that listens on a network.
+- `http2.serve_conn(c, handler: fn(Request) -> Response) -> Int` serves one connection until the client closes it, reading each request whole, and returns how many requests it answered. The connection is one that agreed to `h2` (`Listen.offering`) or a plain one whose client speaks HTTP/2 from its first byte. `http2.serve_forever(l, handler)` does it for each connection a listener accepts and returns the error that stopped it. A handler that panics, or whose response HTTP/2 has no place for (a `Connection` header, a line break in a value), is a 500; a body over `max_body` is a 413.
+- `http2.Request` has `method`, `path`, `scheme`, `authority`, `headers` (lower-case names, the pseudo-headers left out, `cookie` fields joined), `body` and `trailers`; `r.header(name)` finds one. `http2.respond(status, headers, body, trailers = [])` and `http2.text(status, body)` make a `Response`, with `content-length` added when it is not given. No body is sent for HEAD, 204 or 304.
+- `http2.serve_calls(c, handler: fn(Call) -> Result[(), IoError])` is for handlers that read and write as they go. `call.request` is the head; `call.read()` is the next piece of the body, `None` at its end, and gives the client room to send more; `call.body()` is the rest of it whole, and `call.trailers()` what came after it. `call.send_head(status, headers = [])`, then `call.send(data)` as often as wanted, waiting for the client's windows, then `call.finish(trailers = [])`. One task may read while another sends. A handler that returns an `Err`, panics or does not finish resets the stream (INTERNAL_ERROR).
+- A malformed request (pseudo-headers missing, repeated or out of place, upper-case or connection-specific names, a body that is not as long as its `content-length`) resets its stream; a request past `max_streams` is refused (REFUSED_STREAM, safe to send again). A frame the protocol does not allow ends the connection with GOAWAY, as do a header block over 64 KB and a client that resets 1000 more requests than it lets be answered. A connection with no request on it for `idle_ms` gets GOAWAY and is closed, whatever PINGs it sends. The server never panics on what a client sends.
+- Not supported: server push, priorities (ignored) and h2c upgrade.
 
 ### hpack
 

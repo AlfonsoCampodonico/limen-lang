@@ -264,7 +264,8 @@ kubeconfig.
   written by the compiler, with every proto3 scalar and `oneof` (section 19 of SPEC.md). HTTP/2 is done: ALPN on
   TLS connections (`Net.offering`, `Listen.offering`, `Conn.protocol`), the
   `hpack` module, and the `http2` client, over TLS or h2c, with flow
-  control, trailers and many concurrent streams on one connection. The
+  control, trailers and many concurrent streams on one connection, and its server, with
+  limits, and handlers that read and write as they go. The
   gRPC client is done: the `grpc` module's unary calls, `c.call` and
   `c.call_within`, written by the compiler for each pair of message types,
   with status and message from the trailers and deadlines through `Clock`.
