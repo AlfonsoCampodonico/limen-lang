@@ -1619,7 +1619,7 @@ fn apply_attrs(p: Parser, place: Place, attrs: List[Attr]) -> Result[Applied, Pa
             match place {
                 AtField | AtVariant => {},
                 AtEmbed(ty) => {
-                    return Err(error("E0126", a.span, "`@field` goes on a struct field or an enum variant").note("give it a field name to number it, as in `@field(1) {ty.to_lower()}: {ty}`"))
+                    return Err(error("E0126", a.span, "`@field` goes on a struct field or an enum variant").note("give it a field name to number it, as in `{ty.to_lower()}: {ty} @field(1)`"))
                 },
                 _ => {
                     return Err(error("E0126", a.span, "`@field` goes on a struct field or an enum variant"))
@@ -1634,7 +1634,7 @@ fn apply_attrs(p: Parser, place: Place, attrs: List[Attr]) -> Result[Applied, Pa
                     out = { out with key: Some((s, sp, a.span)) }
                 },
                 AtEmbed(ty) => {
-                    return Err(error("E0126", a.span, "`@key` goes on a struct field").note("give it a field name to key it, as in `@key(\"key\") {ty.to_lower()}: {ty}`"))
+                    return Err(error("E0126", a.span, "`@key` goes on a struct field").note("give it a field name to key it, as in `{ty.to_lower()}: {ty} @key(\"key\")`"))
                 },
                 _ => {
                     return Err(error("E0126", a.span, "`@key` goes on a struct field"))

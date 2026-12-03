@@ -1124,7 +1124,7 @@ let apply_attrs st place attrs =
          | PField | PVariant -> ()
          | PEmbed ty ->
            attr_fatal "E0126" a.a_span
-             ~notes:[ Printf.sprintf "give it a field name to number it, as in `@field(1) %s: %s`" (String.lowercase_ascii ty) ty ]
+             ~notes:[ Printf.sprintf "give it a field name to number it, as in `%s: %s @field(1)`" (String.lowercase_ascii ty) ty ]
              "`@field` goes on a struct field or an enum variant"
          | _ -> attr_fatal "E0126" a.a_span "`@field` goes on a struct field or an enum variant");
         (dep, key, conv)
@@ -1136,7 +1136,7 @@ let apply_attrs st place attrs =
         | "key", PField -> (dep, Some (s, sp, a.a_span))
         | "key", PEmbed ty ->
           attr_fatal "E0126" a.a_span
-            ~notes:[ Printf.sprintf "give it a field name to key it, as in `@key(\"key\") %s: %s`" (String.lowercase_ascii ty) ty ]
+            ~notes:[ Printf.sprintf "give it a field name to key it, as in `%s: %s @key(\"key\")`" (String.lowercase_ascii ty) ty ]
             "`@key` goes on a struct field"
         | "key", _ -> attr_fatal "E0126" a.a_span "`@key` goes on a struct field"
         | _, (PFn | PMethod | PForeignFn | PStruct | PEnum | PIface | PAlias | PField | PVariant) -> (Some (s, a.a_span), key)
