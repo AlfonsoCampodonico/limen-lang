@@ -1,0 +1,64 @@
+// E0212: converting a type the other way than its function goes, or
+// through a representation the format has no form for
+use json
+use sql
+use yaml
+
+struct Id {
+    n: Int,
+}
+
+@encode
+fn id_text(x: Id) -> Str {
+    "{x.n}"
+}
+
+struct B {
+    b: Bytes,
+}
+
+@decode
+fn b_from(x: Bytes) -> Result[B, Str] {
+    Ok(B { b: x })
+}
+
+struct V {
+    v: Int,
+}
+
+@encode
+fn v_json(x: V) -> json.Value {
+    json.Int(x.v)
+}
+
+@decode
+fn v_from(x: json.Value) -> Result[V, Str] {
+    Ok(V { v: x.as_int() ?? 0 })
+}
+
+struct Row {
+    id: Id,
+}
+
+struct Row2 {
+    v: Option[V],
+}
+
+struct W {
+    v: V,
+}
+
+fn rows(db: sql.Db) {
+    let a: Result[List[Row], IoError] = db.all("")
+    let b: Result[Option[Row], IoError] = db.one("")
+}
+
+fn main(root: Root) {
+    root.stdout.print(json.encode(Id { n: 1 }))
+    let x: Result[Id, Str] = json.decode("1")
+    let y: Result[List[Id], Str] = yaml.decode("1")
+    let z: Result[B, Str] = json.decode("1")
+    let r: Result[Row, IoError] = sql.decode(sql.Row { columns: [], values: [] })
+    let w = sql.values(Row2 { v: None })
+    root.stdout.print(yaml.encode(W { v: V { v: 1 } }))
+}

@@ -113,6 +113,12 @@ let iface_method_sig text mut_self (m, _, ps, r) =
 (* An item's `@deprecated(...)` as written, on its own line above it. *)
 let attr_line text = function Some (_, sp) -> slice text sp ^ "\n" | None -> ""
 
+(* A function's attributes, `@deprecated(...)` and `@encode`, each on its
+   line, in the order they are written. *)
+let fn_attrs text (d : fn_decl) =
+  let spans = List.filter_map (Option.map snd) [ d.fn_deprecated; d.fn_convert ] in
+  String.concat "" (List.map (fun sp -> slice text sp ^ "\n") (List.sort (fun (a : Span.t) (b : Span.t) -> compare a.lo b.lo) spans))
+
 (* A field as `limen fmt` writes it: its attributes, `@key` first (a key
    written `as "k"` shows as `@key("k")`), then `name: Type`; an embedded
    struct as its type alone. *)
@@ -148,9 +154,9 @@ let of_file ?(all = false) name text (f : file) =
     (function
       | IFn d when d.fn_test <> None || not (shown d.fn_pub) -> ()
       | IFn d when is_method d ->
-        methods := (self_type d, { m_name = d.fn_name; m_sig = attr_line text d.fn_deprecated ^ fn_sig text d; m_doc = doc_above text d.fn_span.lo }) :: !methods
+        methods := (self_type d, { m_name = d.fn_name; m_sig = fn_attrs text d ^ fn_sig text d; m_doc = doc_above text d.fn_span.lo }) :: !methods
       | IFn d ->
-        fns := { e_kind = "fn"; e_name = d.fn_name; e_sig = attr_line text d.fn_deprecated ^ fn_sig text d; e_doc = doc_above text d.fn_span.lo; e_members = []; e_methods = [] } :: !fns
+        fns := { e_kind = "fn"; e_name = d.fn_name; e_sig = fn_attrs text d ^ fn_sig text d; e_doc = doc_above text d.fn_span.lo; e_members = []; e_methods = [] } :: !fns
       | IStruct s when shown s.st_pub ->
         let fields =
           List.map

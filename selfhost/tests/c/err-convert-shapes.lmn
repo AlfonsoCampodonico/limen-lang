@@ -1,0 +1,81 @@
+// E0129: the shapes of `@encode` and `@decode` functions
+use json
+
+struct Id {
+    n: Int,
+}
+
+struct Box[T] {
+    x: T,
+}
+
+enum Tree {
+    Leaf,
+}
+
+@encode
+fn a(x: Id, y: Int) -> Str {
+    ""
+}
+
+@encode
+fn b(x: Int) -> Str {
+    ""
+}
+
+@encode
+fn c(x: Box[Int]) -> Str {
+    ""
+}
+
+@decode
+fn d(s: Str) -> Result[Id, Int] {
+    Err(1)
+}
+
+@encode
+fn e(x: Id) -> Id {
+    x
+}
+
+@encode
+fn f(x: Id) -> Str {
+    ""
+}
+
+@encode
+fn g(x: Id) -> Str {
+    ""
+}
+
+@decode
+fn h(s: Int) -> Result[Id, Str] {
+    Err("")
+}
+
+@encode
+fn t1(x: Tree) -> List[Tree] {
+    []
+}
+
+@decode
+fn k[T](x: T) -> Result[Id, Str] {
+    Err("")
+}
+
+@encode
+fn m(x: Tree) -> fn() -> Int {
+    || 1
+}
+
+@encode
+fn n(mut x: Box[Int]) -> Int {
+    1
+}
+
+@encode
+fn o(x: Id) {
+}
+
+fn main(root: Root) {
+}

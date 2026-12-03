@@ -233,7 +233,7 @@ fn test(d: ast.FnDecl, name: Str) -> Str {
 fn function(d: ast.FnDecl) -> Str {
     let foreign = d.foreign.map(|f| foreign_prefix(f, d.name)) ?? ""
     let public = if d.public { "pub " } else { "" }
-    foreign + public + "fn " + d.name + "[" + generics(d.generics, d.bounds) + "](" + params(d.params) + ")" + ret(d.ret) + block(d.body)
+    foreign + public + "fn " + d.name + "[" + generics(d.generics, d.bounds) + "](" + params(d.params) + ")" + ret(d.ret) + block(d.body) + maybe(d.convert, |c| " " + c.0)
 }
 
 fn foreign_prefix(f: ast.Foreign, name: Str) -> Str {

@@ -1,0 +1,12 @@
+// E0126: `@encode` goes on a plain function
+struct A {
+    x: Int,
+}
+
+@encode
+fn f(self: A) -> Int {
+    1
+}
+
+fn main() {
+}

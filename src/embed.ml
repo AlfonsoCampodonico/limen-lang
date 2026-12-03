@@ -155,7 +155,7 @@ let forwarder structs (s : struct_decl) path (d : fn_decl) : fn_decl option =
         fn_body = { stmts = []; tail = Some call; bspan = sp };
         fn_test = None;
         fn_bounds = bounds;
-        fn_foreign = None; fn_deprecated = None }
+        fn_foreign = None; fn_deprecated = None; fn_convert = None }
   end
 
 (* The forwarders for every method promoted onto a struct of [items]. *)

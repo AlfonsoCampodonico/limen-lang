@@ -1,0 +1,7 @@
+// E0402: in a module the conversion functions are `pub`
+use json
+use lib
+
+fn main(root: Root) {
+    root.stdout.print(json.encode(lib.Id { n: 1 }))
+}

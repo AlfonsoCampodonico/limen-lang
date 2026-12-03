@@ -1,0 +1,8 @@
+// E0128: `@decode` takes no arguments
+@decode("x")
+fn f(x: Int) -> Int {
+    x
+}
+
+fn main() {
+}

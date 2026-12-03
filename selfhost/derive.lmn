@@ -28,6 +28,14 @@
 // Result[T, IoError]` and `sql.values$N(x: T) -> List[Value]`, and a call
 // `db.all(...)` or `db.one(...)` becomes a call of a wrapper,
 // `sql.all$N(db, ...)`.
+//
+// A type with `@encode` and `@decode` functions (`conversions`, checked
+// before any of this) is a leaf that goes through its representation: its
+// encoder calls the `@encode` function, then the representation's encoder,
+// and its decoder the representation's decoder, then the `@decode`
+// function (`through` in json.lmn, yaml.lmn and the row modules, which puts
+// the error where it happened). A direction without its function is E0212
+// where it is used.
 use ast
 use diag
 use env
@@ -35,6 +43,19 @@ use ids
 use typecheck
 use types
 use walk
+
+// A type with `@encode` and `@decode` functions (SPEC 19, json): the
+// conversions treat it as a leaf that goes through its representation.
+pub struct Conv {
+    // the type, a struct or enum without type parameters
+    ty: Str,
+    // its `@encode` function, `fn(T) -> R`
+    enc: Option[Str],
+    // its `@decode` function, `fn(R) -> Result[T, Str]`
+    dec: Option[Str],
+    // R
+    rep: types.Ty,
+}
 
 // What has been written so far.
 struct Gen {
@@ -50,6 +71,8 @@ struct Gen {
     sp: ast.Span,
     structs: Map[Str, ast.StructDecl],
     enums: Map[Str, ast.EnumDecl],
+    // the types with `@encode` or `@decode`, by name
+    convs: Map[Str, Conv],
     // a type, shown, and its number
     names: Map[Str, Int],
     // `cyclic`'s and `plain`'s answers, by type shown (`classify`)
@@ -180,7 +203,7 @@ fn is_cap(n: Str) -> Bool {
 }
 
 fn fn_item(g: Gen, name: Str, params: List[ast.Param], ret: ast.TyExpr, body: ast.Block) -> ast.Item {
-    IFn(ast.FnDecl { name, span: g.sp, generics: [], params, ret: Some(ret), body, test: None, bench: false, virtual: false, table: None, public: false, bounds: [], foreign: None, deprecated: None })
+    IFn(ast.FnDecl { name, span: g.sp, generics: [], params, ret: Some(ret), body, test: None, bench: false, virtual: false, table: None, public: false, bounds: [], foreign: None, deprecated: None, convert: None })
 }
 
 fn param(g: Gen, n: Str, t: ast.TyExpr) -> ast.Param {
@@ -192,7 +215,7 @@ fn value_ty(g: Gen) -> types.Ty {
 }
 
 fn fn_gen(g: Gen, name: Str, generics: List[Str], params: List[ast.Param], ret: ast.TyExpr, body: ast.Block) -> ast.Item {
-    IFn(ast.FnDecl { name, span: g.sp, generics, params, ret: Some(ret), body, test: None, bench: false, virtual: false, table: None, public: false, bounds: [], foreign: None, deprecated: None })
+    IFn(ast.FnDecl { name, span: g.sp, generics, params, ret: Some(ret), body, test: None, bench: false, virtual: false, table: None, public: false, bounds: [], foreign: None, deprecated: None, convert: None })
 }
 
 // What a type holds, for `cyclic`: nothing for a type converted by a
@@ -200,6 +223,7 @@ fn fn_gen(g: Gen, name: Str, generics: List[Str], params: List[ast.Param], ret: 
 // its conversion is written).
 fn kids(g: Gen, t: types.Ty) -> List[types.Ty] {
     match t {
+        TNamed(n, []) if g.convs.contains(n) => [g.convs[n].rep],
         TNamed(n, []) if n == jf(g, g.vt) || (g.other != "" && n == g.other) => [],
         TNamed("Option", [a]) => [a],
         TList(a) => [a],
@@ -580,6 +604,29 @@ fn bodies(g: Gen, t: types.Ty) -> Result[((ast.Block, ast.Block, Option[ast.Bloc
     let self_ = cyclic(g, t)
     let pl = plain(g, t)
     match t {
+        // through the representation: never inside itself (E0129), so no
+        // steps; a direction without its function is never used (E0212),
+        // and is written as a stand-in
+        TNamed(n, []) if g.convs.contains(n) => {
+            let c = g.convs[n]
+            let r = c.rep
+            let g = match need(g, [r]) {
+                Ok(g2) => g2,
+                Err(f) => { return Err(Fail { what: "{f.what} through the representation of {quoted(g, t)}", g: f.g }) },
+            }
+            let enc = match c.enc {
+                Some(f) => {
+                    let y = call(g, f, [x])
+                    if pl { enc_of(g, r, y) } else { put_of(g, r, y) }
+                },
+                None => if pl { call(g, jf(g, "of_str"), [text(g, "")]) } else { call(g, jf(g, "put_str"), [text(g, "")]) },
+            }
+            let dec = match c.dec {
+                Some(f) => call(g, jf(g, "through"), [call(g, names_of(g, r).1, [v, at]), at, var(g, f)]),
+                None => call(g, "Err", [text(g, "")]),
+            }
+            Ok(((only(g, enc), only(g, dec), None), g))
+        },
         TNamed("Option", [a]) => {
             let g = need(g, [a])?
             let (e, d) = names_of(g, a)
@@ -822,6 +869,11 @@ fn row_coders(g: Gen, t: types.Ty) -> Result[((Str, Str), Gen), Fail] {
         let path = owner + "." + f
         let at = |k: Str| try_(g, call(g, jf(g, k + "_at"), [row, text(g, col), text(g, path)]))
         let value = ex(g, EField(x, f, g.sp))
+        // a type with `@encode`/`@decode` is a column of its representation;
+        // a direction without its function is never used (E0212), and is
+        // written as a stand-in
+        let stub_read = try_(g, call(g, "Err", [call(g, "Failed", [text(g, "")])]))
+        let stub_write = call(g, jf(g, "of_str"), [text(g, "")])
         match (column(ft), ft) {
             (Some(k), _) => {
                 reads.push(ast.FieldInit { name: f, span: g.sp, value: try_(g, call(g, jf(g, "required"), [at(k), text(g, col), text(g, path)])) })
@@ -833,7 +885,49 @@ fn row_coders(g: Gen, t: types.Ty) -> Result[((Str, Str), Gen), Fail] {
                 writes.push(call(g, jf(g, "of_option"), [value, var(g, jf(g, "of_" + k))]))
             },
             _ => {
-                return Err(unsupported(g, "its field `{f}` is a {quoted(g, ft)}, which is not a column type"))
+                let direct = match conv_column(g, f, ft, ft) {
+                    Ok(x) => x,
+                    Err(w) => { return Err(unsupported(g, w)) },
+                }
+                match direct {
+                    Some((c, k)) => {
+                        let read = match c.dec {
+                            Some(d) => try_(g, call(g, jf(g, "through"), [try_(g, call(g, jf(g, "required"), [at(k), text(g, col), text(g, path)])), var(g, d), text(g, col), text(g, path)])),
+                            None => stub_read,
+                        }
+                        reads.push(ast.FieldInit { name: f, span: g.sp, value: read })
+                        writes.push(match c.enc {
+                            Some(e) => call(g, jf(g, "of_" + k), [call(g, e, [value])]),
+                            None => stub_write,
+                        })
+                    },
+                    None => {
+                        let inner = match ft {
+                            TNamed("Option", [a]) => conv_column(g, f, ft, a),
+                            _ => Ok(None),
+                        }
+                        let held = match inner {
+                            Ok(x) => x,
+                            Err(w) => { return Err(unsupported(g, w)) },
+                        }
+                        match held {
+                            Some((c, k)) => {
+                                let read = match c.dec {
+                                    Some(d) => try_(g, call(g, jf(g, "through_option"), [at(k), var(g, d), text(g, col), text(g, path)])),
+                                    None => stub_read,
+                                }
+                                reads.push(ast.FieldInit { name: f, span: g.sp, value: read })
+                                writes.push(match c.enc {
+                                    Some(e) => call(g, jf(g, "of_option"), [ex(g, EMethod(value, "map", g.sp, [var(g, e)])), var(g, jf(g, "of_" + k))]),
+                                    None => stub_write,
+                                })
+                            },
+                            None => {
+                                return Err(unsupported(g, "its field `{f}` is a {quoted(g, ft)}, which is not a column type"))
+                            },
+                        }
+                    },
+                }
             },
         }
     }
@@ -863,6 +957,266 @@ fn row_coders(g: Gen, t: types.Ty) -> Result[((Str, Str), Gen), Fail] {
     let made = ex(g, EStruct(n, g.sp, reads))
     g.out = g.out + [fn_item(g, reader, [param(g, "row", rowt)], rt, only(g, ok(g, made))), fn_item(g, writer, [param(g, "x", tt)], lt, only(g, ex(g, EList(writes))))]
     Ok(((reader, writer), g))
+}
+
+// The type `a` of the field `f` (of type `ft`), when it has `@encode` or
+// `@decode`: its conversion and the column type of its representation.
+fn conv_column(g: Gen, f: Str, ft: types.Ty, a: types.Ty) -> Result[Option[(Conv, Str)], Str] {
+    match a {
+        TNamed(n, []) if g.convs.contains(n) => {
+            let c = g.convs[n]
+            match column(c.rep) {
+                Some(k) => Ok(Some((c, k))),
+                None => Err("its field `{f}` is a {quoted(g, ft)}, represented as {quoted(g, c.rep)}, which is not a column type"),
+            }
+        },
+        _ => Ok(None),
+    }
+}
+
+// ---------- @encode and @decode ----------
+
+// The module an item's name is in: "" for the program's main file.
+fn module_of(n: Str) -> Str {
+    match n.last_index_of(".") {
+        Some(i) => n.slice(0, i),
+        None => "",
+    }
+}
+
+// A type inside `t` (or `t`) with a representation but without the
+// function a conversion in this direction needs, if any.
+fn lacking(g: Gen, t: types.Ty, encode: Bool) -> Option[Conv] {
+    let mut seen: Map[Str, Bool] = map()
+    lacking_in(g, t, encode, mut seen)
+}
+
+fn lacking_in(g: Gen, t: types.Ty, encode: Bool, mut seen: Map[Str, Bool]) -> Option[Conv] {
+    let k = show(g, t)
+    if seen.contains(k) {
+        return None
+    }
+    seen[k] = true
+    match t {
+        TNamed(n, []) if g.convs.contains(n) => {
+            let c = g.convs[n]
+            let has = if encode { c.enc.is_some() } else { c.dec.is_some() }
+            if !has {
+                return Some(c)
+            }
+        },
+        _ => {},
+    }
+    for u in kids(g, t) {
+        match lacking_in(g, u, encode, mut seen) {
+            Some(c) => { return Some(c) },
+            None => {},
+        }
+    }
+    None
+}
+
+// The E0212 for converting `t` (in `what`) in a direction `c` has no
+// function for.
+fn missing(g: Gen, e: ast.Expr, what: Str, t: types.Ty, c: Conv, encode: Bool) -> diag.Diag {
+    let attr = if encode { "encode" } else { "decode" }
+    let msg = if show(g, t) == c.ty {
+        "`{what}` cannot convert `{c.ty}`: it has no `@{attr}` function"
+    } else {
+        "`{what}` cannot convert {quoted(g, t)}: it holds `{c.ty}`, which has no `@{attr}` function"
+    }
+    let note = if encode {
+        "add an `@encode` function beside `{c.ty}`: `fn({c.ty}) -> {show(g, c.rep)}`"
+    } else {
+        "add a `@decode` function beside `{c.ty}`: `fn({show(g, c.rep)}) -> Result[{c.ty}, Str]`"
+    }
+    diag.error("E0212", e.span, msg).note(note)
+}
+
+// The program's `@encode` and `@decode` functions, by the type they
+// convert, and what is wrong with them.
+pub struct Conversions {
+    convs: Map[Str, Conv],
+    diags: List[diag.Diag],
+}
+
+// The `@encode` and `@decode` functions of `items` (which checked as `c`),
+// as src/derive.ml's `conversions` finds them (E0129, E0402): each takes
+// one value and gives another, a struct or enum declared in the same module
+// and without type parameters to and from its representation, at most one
+// of each per type, both through the same representation, and the
+// representation never holds the type again. In a module they are `pub`:
+// the conversions are written in the json, yaml and sql modules.
+pub fn conversions(items: List[ast.Item], c: typecheck.Checked) -> Conversions {
+    let mut structs: Map[Str, ast.StructDecl] = map()
+    let mut enums: Map[Str, ast.EnumDecl] = map()
+    for i in items {
+        match i {
+            IStruct(s) => {
+                structs[s.name] = s
+            },
+            IEnum(e) => {
+                enums[e.name] = e
+            },
+            _ => {},
+        }
+    }
+    let span0 = ast.Span { file: 0, lo: 0, hi: 0 }
+    let g = Gen { q: "", vt: "", other: "", sp: span0, structs, enums, convs: map(), names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst }
+    let mut convs: Map[Str, Conv] = map()
+    let mut order: List[Str] = []
+    let mut diags: List[diag.Diag] = []
+    // where each function is, and its name as written
+    let mut where_: Map[Str, (ast.Span, Str)] = map()
+    for i in items {
+        let (d, kind, asp) = match i {
+            IFn(d) => match d.convert {
+                Some((kind, asp)) => (d, kind, asp),
+                None => { continue },
+            },
+            _ => { continue },
+        }
+        let name = short(d.name)
+        let encode = kind == "encode"
+        let (n, r) = match check_conv(g, d, kind) {
+            Err(msg) => {
+                diags.push(diag.error("E0129", d.span, msg))
+                continue
+            },
+            Ok(x) => x,
+        }
+        let have = convs.get(n)
+        let same = match have {
+            Some(h) => if encode { h.enc } else { h.dec },
+            None => None,
+        }
+        match same {
+            Some(prev) => {
+                let pname = where_.get(prev).map(|w| w.1) ?? prev
+                diags.push(diag.error("E0129", d.span, "`{n}` has two `@{kind}` functions, `{pname}` and `{name}`"))
+                continue
+            },
+            None => {},
+        }
+        match have {
+            Some(h) if show(g, h.rep) != show(g, r) => {
+                let other = (if encode { h.dec } else { h.enc }) ?? ""
+                let oname = where_.get(other).map(|w| w.1) ?? other
+                let (en, er, dn, dr) = if encode { (name, r, oname, h.rep) } else { (oname, h.rep, name, r) }
+                diags.push(diag.error("E0129", d.span, "`{en}` gives {quoted(g, er)}, but `{dn}` takes {quoted(g, dr)}").note("a type has one representation: `@encode` gives it and `@decode` takes it"))
+                continue
+            },
+            _ => {},
+        }
+        if module_of(d.name) != "" && !d.public {
+            diags.push(diag.error("E0402", asp, "`{name}` is `@{kind}`, so it must be `pub`: the conversions are written in the json, yaml and sql modules").note("mark it `pub fn`"))
+        }
+        where_[d.name] = (d.span, name)
+        let base = match have {
+            Some(h) => h,
+            None => {
+                order.push(n)
+                Conv { ty: n, enc: None, dec: None, rep: r }
+            },
+        }
+        convs[n] = if encode { { base with enc: Some(d.name) } } else { { base with dec: Some(d.name) } }
+    }
+    // a representation that holds its type again would be converted forever
+    let g = { g with convs }
+    for n in order {
+        let cv = convs[n]
+        let mut seen: Map[Str, Bool] = map()
+        if holds_type(g, cv.rep, n, mut seen) {
+            let first = cv.enc ?? (cv.dec ?? "")
+            let sp = where_.get(first).map(|w| w.0) ?? span0
+            diags.push(diag.error("E0129", sp, "the representation of `{n}`, {quoted(g, cv.rep)}, holds `{n}` again: converting it would never end"))
+        }
+    }
+    Conversions { convs, diags }
+}
+
+fn holds_type(g: Gen, t: types.Ty, n: Str, mut seen: Map[Str, Bool]) -> Bool {
+    let k = show(g, t)
+    if k == n {
+        return true
+    }
+    if seen.contains(k) {
+        return false
+    }
+    seen[k] = true
+    for u in kids(g, t) {
+        if holds_type(g, u, n, mut seen) {
+            return true
+        }
+    }
+    false
+}
+
+// The type an `@encode` (or `@decode`, `kind`) function `d` converts and
+// its representation, or what is wrong with its signature.
+fn check_conv(g: Gen, d: ast.FnDecl, kind: Str) -> Result[(Str, types.Ty), Str] {
+    let name = short(d.name)
+    let encode = kind == "encode"
+    let shape = if encode { "`fn {name}(x: T) -> R`" } else { "`fn {name}(v: R) -> Result[T, Str]`" }
+    let generic = "a type with type parameters cannot have `@{kind}` yet"
+    if d.params.len() != 1 || d.params[0].mutable {
+        return Err(if encode { "an `@encode` function takes one parameter, the value it converts: {shape}" } else { "a `@decode` function takes one parameter, the representation: {shape}" })
+    }
+    if !d.generics.is_empty() {
+        return Err(generic)
+    }
+    let p = d.params[0]
+    let t = if encode {
+        target(g, d, p.ty)
+    } else {
+        match d.ret {
+            Some(rt) => match rt.desc {
+                TyName("Result", [tt, s]) => match s.desc {
+                    TyName("Str", []) => target(g, d, tt),
+                    _ => None,
+                },
+                _ => None,
+            },
+            None => None,
+        }
+    }
+    let r: Option[Result[types.Ty, Str]] = if encode { d.ret.map(|te| field_ty([], te)) } else { Some(field_ty([], p.ty)) }
+    let (n, args) = match t {
+        Some(x) => x,
+        None => {
+            return Err(if encode { "an `@encode` function takes a struct or enum declared in its module: {shape}" } else { "a `@decode` function gives a struct or enum declared in its module: {shape}" })
+        },
+    }
+    let generic_type = match g.structs.get(n) {
+        Some(sd) => !sd.generics.is_empty(),
+        None => match g.enums.get(n) {
+            Some(ed) => !ed.generics.is_empty(),
+            None => false,
+        },
+    }
+    if !args.is_empty() || generic_type {
+        return Err(generic)
+    }
+    match r {
+        None => Err("an `@encode` function gives the representation: {shape}"),
+        Some(Err(w)) => Err("the representation of `{n}` cannot be {w}, which json, yaml and sql do not convert"),
+        Some(Ok(rt)) => {
+            if show(g, rt) == n {
+                let verb = if encode { "gives" } else { "takes" }
+                Err("`{n}` is converted to another type, and `{name}` {verb} `{n}` itself")
+            } else {
+                Ok((n, rt))
+            }
+        },
+    }
+}
+
+// The struct or enum `te` names, when it is declared in `d`'s module.
+fn target(g: Gen, d: ast.FnDecl, te: ast.TyExpr) -> Option[(Str, List[ast.TyExpr])] {
+    match te.desc {
+        TyName(n, args) if (g.structs.contains(n) || g.enums.contains(n)) && module_of(n) == module_of(d.name) => Some((n, args)),
+        _ => None,
+    }
 }
 
 // A type with every variable the checker linked replaced by its type.
@@ -911,7 +1265,7 @@ pub struct Expanded {
 // are the loaded ones, not the checker's rewritten ones, so checking the
 // result is checking a new program; the uses keep their ids, which `c`
 // knows.
-pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], items: List[ast.Item], c: typecheck.Checked) -> Option[Expanded] {
+pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], items: List[ast.Item], c: typecheck.Checked, convs: Map[Str, Conv]) -> Option[Expanded] {
     let mut structs: Map[Str, ast.StructDecl] = map()
     let mut enums: Map[Str, ast.EnumDecl] = map()
     // the prelude's types too: Result is an enum like any other
@@ -931,12 +1285,12 @@ pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], items: List
         Some(q) => "{q}.{t}",
         None => "",
     }
-    let mut g = Gen { q: json ?? "", vt: "Value", other: qualified(yaml, "Node"), sp: span0, structs, enums, names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst }
+    let mut g = Gen { q: json ?? "", vt: "Value", other: qualified(yaml, "Node"), sp: span0, structs, enums, convs, names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst }
     // yaml's conversions are json's, over yaml.Node, in the yaml module
     let mut y = { g with q: yaml ?? "", vt: "Node", other: qualified(json, "Value") }
     // the modules that read rows into structs, each writing its own
     // conversions, and their problems
-    let mut rgs = rows.map(|q| Gen { q, vt: "Value", other: "", sp: span0, structs, enums, names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst })
+    let mut rgs = rows.map(|q| Gen { q, vt: "Value", other: "", sp: span0, structs, enums, convs, names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst })
     let mut rdiags: List[List[diag.Diag]] = rows.map(|_| [])
     let mut wrappers: Map[Str, Str] = map()
     let mut diags: List[diag.Diag] = []
@@ -997,6 +1351,10 @@ pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], items: List
                     Err(d) => {
                         rdiags[j] = rdiags[j] + [d]
                     },
+                    Ok(t) if lacking(sg, t, !decode).is_some() => {
+                        let cv = lacking(sg, t, !decode) ?? Conv { ty: "", enc: None, dec: None, rep: TErr }
+                        rdiags[j] = rdiags[j] + [missing(sg, e, what, t, cv, !decode)]
+                    },
                     Ok(t) => match row_coders(sg, t) {
                         Ok(((reader, writer), g2)) => {
                             sg = g2
@@ -1026,6 +1384,11 @@ pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], items: List
                         let key = sg.q + " " + what + " " + show(sg, t)
                         let w = match wrappers.get(key) {
                             Some(w) => Some(w),
+                            None if lacking(sg, t, false).is_some() => {
+                                let cv = lacking(sg, t, false) ?? Conv { ty: "", enc: None, dec: None, rep: TErr }
+                                rdiags[j] = rdiags[j] + [missing(sg, e, what, t, cv, false)]
+                                None
+                            },
                             None => match row_coders(sg, t) {
                                 Ok(((reader, _), g2)) => {
                                     sg = g2
@@ -1100,6 +1463,10 @@ fn convert(g0: Gen, m: Str, holds: Str, n: Str, e: ast.Expr, c: typecheck.Checke
     let key = what + " " + show(g, t)
     match wrappers.get(key) {
         Some(w) => { return Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None } },
+        None => {},
+    }
+    match lacking(g, t, encode) {
+        Some(cv) => { return Converted { g, wrappers, rewrite: None, diag: Some(missing(g, e, what, t, cv, encode)) } },
         None => {},
     }
     match coders(g, t) {

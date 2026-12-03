@@ -316,6 +316,8 @@ pub struct FnDecl {
     foreign: Option[Foreign],
     // `@deprecated("msg")`: the message, and the attribute's span from `@` to `)`
     deprecated: Option[(Str, Span)],
+    // `@encode` or `@decode`: which, and the attribute's span (SPEC 19, json)
+    convert: Option[(Str, Span)],
 }
 
 pub struct Field {

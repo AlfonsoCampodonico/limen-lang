@@ -1004,13 +1004,17 @@ let load_and_check path src : item list * Diag.t list * Check.fn_info list =
         (* the modules that read rows into structs, in this order *)
         let rows = List.filter_map loaded [ "sql"; "postgres" ] in
         let yaml = loaded "yaml" in
+        (* the `@encode` and `@decode` functions, checked once the program has *)
+        match if Diag.errors ds = [] then Derive.conversions items else (Hashtbl.create 1, []) with
+        | _, (_ :: _ as errs) -> (items, errs @ ds, infos)
+        | convs, [] -> (
         match loaded "json" with
         | json when (json <> None || yaml <> None || rows <> []) && Diag.errors ds = [] -> (
-          match Derive.expand ?json ?yaml ~rows items with
+          match Derive.expand ?json ?yaml ~rows ~convs items with
           | None -> (items, ds, infos)
           | Some (items, (_ :: _ as errs)) -> (items, errs @ ds, infos)
           | Some (items, []) -> let ds, infos = Check.check_program items in (items, ds, infos))
-        | _ -> (items, ds, infos)
+        | _ -> (items, ds, infos))
       in
       (* standard library modules are checked against src/std/limen.toml,
          with or without a limen.toml of the program's own *)
