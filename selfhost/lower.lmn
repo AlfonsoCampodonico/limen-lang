@@ -18,6 +18,7 @@
 // code lowered after a panic, which emits nothing but still numbers what
 // it makes.
 use ast
+use builtins
 use env
 use exhaust
 use ffi
@@ -788,6 +789,13 @@ fn lower_method_expr(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args:
         let xs = self.lower_args(args)
         return self.tmp(ty, MkEnum(ty, tag_of(self.ro, ty, name), xs))
     }
+    if rt == TBytes && builtins.bytes_mutators().contains(name) {
+        // the place, then the arguments, as `push` on a list
+        let (v, steps) = self.lower_place(recv, args)
+        let xs = self.lower_args(args)
+        self.emit(Mutate(v, steps, MBytes(name, xs, e.span)))
+        return AUnit
+    }
     if name == "remove" && one && is_map(rt) {
         let (v, steps) = self.lower_place(recv, [args[0]])
         let ka = self.lower(args[0])
@@ -912,6 +920,10 @@ fn lower_call(mut self: Lx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr],
                     "bytes" => {
                         let xs = self.lower_args(args)
                         return self.tmp(ty, Prim("bytes_new", TBytes, xs, sp))
+                    },
+                    "bytes_of" => {
+                        let xs = self.lower_args(args)
+                        return self.tmp(ty, Prim("bytes_of", TBytes, xs, sp))
                     },
                     "map" => {
                         let xs = self.lower_args(args)
@@ -1086,10 +1098,7 @@ fn changes(self: Lx, n: Str, e: ast.Expr) -> Bool {
             return false
         },
         EMut(p) => root_of(p) == Some(n),
-        EMethod(r, m, _, _) => root_of(r) == Some(n) && match (m, self.tyof(r)) {
-            ("push", TList(_)) | ("remove", TMap(..)) => true,
-            _ => false,
-        },
+        EMethod(r, m, _, _) => root_of(r) == Some(n) && builtins.mutator(m, self.tyof(r)),
         EBlock(b) | EIf(_, b, _) | EGroup(_, _, _, b) => assigns(n, b),
         _ => false,
     }
@@ -2242,6 +2251,14 @@ fn lower_stmt(mut self: Lx, s: ast.Stmt) {
                 let (v, steps) = self.lower_place(m, [k])
                 let ka = self.lower(k)
                 self.emit(Mutate(v, steps, MPut(ka, a)))
+            },
+            EIndex(b, k) if self.tyof(b) == TBytes => {
+                // `b[i] = x`: the value first, then the place's indexes and
+                // keys
+                let a = self.lower_arg(rhs, place_keys(lhs))
+                let (v, steps) = self.lower_place(b, [k])
+                let ka = self.lower(k)
+                self.emit(Mutate(v, steps, MBytes("set", [ka, a], lhs.span)))
             },
             _ => {
                 let a = self.lower_arg(rhs, place_keys(lhs))

@@ -766,6 +766,17 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
               match !cbs with
               | cb :: rest -> cbs := rest; ffi_callback c cb ps r
               | [] -> failwith "cgen: foreign callback")
+            | Ffi.Bytes when p.inout -> (
+              (* `mut b: Bytes`: C writes into the place's own bytes, kept
+                 alive by the job of a blocking call *)
+              let v, steps = match !rest with `Place (v, steps) :: r -> rest := r; (v, steps) | _ -> failwith "cgen: foreign mut argument" in
+              let ptr, _ = place_ptr c line (sprintf "r%d_" i) v steps in
+              let x = sprintf "Bytes_data_mut(%s)" ptr in
+              if cs.blocking then begin
+                fields := (sprintf "m%d" i, "void *", sprintf "(%s, (void *)w_block_keep(&j_->h, *%s))" x ptr) :: !fields;
+                sprintf "j->m%d" i
+              end
+              else x)
             | t when p.inout ->
               let v, steps = match !rest with `Place (v, steps) :: r -> rest := r; (v, steps) | _ -> failwith "cgen: foreign mut argument" in
               let ptr, _ = place_ptr c line (sprintf "r%d_" i) v steps in
@@ -802,7 +813,11 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
       sprintf "%s (*)(%s)" (ffi_ctype c cs.ret)
         (if ptys = [] then "void"
          else
-           String.concat ", " (List.map (fun (p : Ffi.param) -> ffi_ctype c p.cty ^ if p.out || p.inout then " *" else "") ptys)
+           String.concat ", "
+             (List.map
+                (fun (p : Ffi.param) ->
+                  if p.inout && p.cty = Ffi.Bytes then "void *" else ffi_ctype c p.cty ^ if p.out || p.inout then " *" else "")
+                ptys)
            ^ if cs.fixed <> None then ", ..." else "")
     in
     if cs.blocking then begin
@@ -1149,6 +1164,9 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
     | "bytes_get", _ -> opt_from (sprintf "%s >= 0 && %s < (%s)->len" (arg 1) (arg 1) (arg 0)) (sprintf "(int64_t)(unsigned char)(%s)->data[%s]" (arg 0) (arg 1))
     | "bytes_slice", _ -> set (sprintf "Str_slice(%s, %s, %s)" (arg 0) (arg 1) (arg 2))
     | "bytes_to_list", _ -> set (sprintf "Str_bytes(%s)" (arg 0))
+    | "bytes_of", _ -> set (sprintf "Bytes_of(%s, %s, %s)" (arg 0) (arg 1) (where sp))
+    | n, TBytes when List.mem_assoc (String.sub n 6 (String.length n - 6)) Check.bytes_fixed ->
+      set (sprintf "Bytes_%s(%s, %s, %s)" (String.sub n 6 (String.length n - 6)) (arg 0) (arg 1) (where sp))
     | "int_range", _ -> set (sprintf "L_Int_range(%s, %s)" (arg 0) (arg 1))
     | "int_to_char", _ -> set (sprintf "Int_to_char(%s)" (arg 0))
     | "int_min", _ -> set (sprintf "(%s < %s ? %s : %s)" (arg 0) (arg 1) (arg 0) (arg 1))
@@ -1561,7 +1579,13 @@ and stmt c out ind (s : I.stmt) =
        let unchecked = steps = [] && List.mem v.id c.uniq in
        line (sprintf "  %s_push%s(%s, %s);" (cname c t) (if unchecked then "_u" else "") p (atom c x))
      | I.MPut (k, x) -> line (sprintf "  %s_put(%s, %s, %s);" (cname c t) p (atom c k) (atom c x))
-     | I.MRemove k -> line (sprintf "  %s_remove(%s, %s);" (cname c t) p (atom c k)));
+     | I.MRemove k -> line (sprintf "  %s_remove(%s, %s);" (cname c t) p (atom c k))
+     | I.MBytes (n, xs, sp) ->
+       (* the arguments are borrowed: a retained one is passed as it is,
+          a moved one is released after *)
+       let args = List.map (function I.VDup x -> var x | x -> atom c x) xs in
+       line (sprintf "  Bytes_%s(%s);" n (String.concat ", " ((p :: args) @ [ where sp ])));
+       List.iter (function I.V x when not (is_scalar x.ty) -> line (sprintf "  %s_drop(%s);" (cname c x.ty) (var x)) | _ -> ()) xs);
     line "}"
   | I.If (cond, a, b) ->
     line (sprintf "if (%s) {" (atom c cond));

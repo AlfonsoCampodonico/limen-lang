@@ -305,9 +305,9 @@ pub fn of_decl(d: ast.FnDecl, structs: Map[Str, ast.StructDecl]) -> Result[CSig,
                 let (got, next) = base(errs, te)
                 errs = next
                 match got {
-                    Some(Int) | Some(Fixed(_, _)) | Some(Float) | Some(Bool) | Some(Handle) | Some(Struct(..)) => CParam { name: p.name, cty: got ?? Int, out: false, inout: true },
+                    Some(Int) | Some(Fixed(_, _)) | Some(Float) | Some(Bool) | Some(Handle) | Some(Struct(..)) | Some(Bytes) => CParam { name: p.name, cty: got ?? Int, out: false, inout: true },
                     _ => {
-                        errs.push((te.span, "a `mut` parameter of a foreign function is an integer, Float, Bool, Handle or a C struct"))
+                        errs.push((te.span, "a `mut` parameter of a foreign function is an integer, Float, Bool, Handle, Bytes or a C struct"))
                         CParam { name: p.name, cty: Int, out: false, inout: true }
                     },
                 }

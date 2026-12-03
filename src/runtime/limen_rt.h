@@ -183,7 +183,10 @@ __attribute__((noreturn)) W_RT void w_unreachable(void);
 
 /* ---------- strings ---------- */
 
-typedef struct WStr { int64_t rc; int64_t len; char *data; } WStr; /* rc == 0: immortal literal */
+/* rc == 0: immortal literal. cap: the bytes data has room for (a NUL
+   always follows the len bytes, in one more); a literal's is 0. Only
+   Bytes in a `mut` place grow into it (Bytes_own). */
+typedef struct WStr { int64_t rc; int64_t len; char *data; int64_t cap; } WStr;
 W_RT WStr *Str_new(int64_t len);
 W_RT WStr *Str_from(const char *p, int64_t len);
 static inline WStr *Str_dup(WStr *s) { w_rc_inc(&s->rc); return s; }
@@ -790,6 +793,72 @@ W_RT L_Int *Str_bytes(WStr *s);
 W_RT void Bytes_show(WBuf *b, WStr *s, bool top);
 W_RT WStr *Bytes_from_list(L_Int *l, const char *where);
 W_RT int64_t Bytes_at(WStr *s, int64_t i, const char *where);
+W_RT WStr *Bytes_of(int64_t v, int64_t n, const char *where);
+/* Bytes that change in place, as lists do: a write first makes the bytes
+   the place's own, copying them if anything else holds them (a literal and
+   a Str's bytes included), with room for need bytes, doubling as they grow.
+   Each takes the place, *p, and replaces it when it copies. */
+__attribute__((noreturn)) W_RT void w_panic_byte(int64_t v, const char *where);
+__attribute__((noreturn)) W_RT void w_panic_bytes_index(int64_t i, int64_t len, const char *where);
+__attribute__((noreturn)) W_RT void w_panic_bytes_span(int64_t at, int64_t n, int64_t len, const char *where);
+__attribute__((noreturn)) W_RT void w_panic_bytes_count(int64_t n, const char *where);
+W_RT void Bytes_make(WStr **p, int64_t need);
+static inline void Bytes_own(WStr **p, int64_t need) {
+  WStr *s = *p;
+  if (__builtin_expect(!w_rc_unique(&s->rc) || s->cap < need, 0)) Bytes_make(p, need);
+}
+static inline void Bytes_push(WStr **p, int64_t v, const char *where) {
+  if ((uint64_t)v > 255) w_panic_byte(v, where);
+  Bytes_own(p, (*p)->len + 1);
+  WStr *s = *p;
+  s->data[s->len++] = (char)v;
+  s->data[s->len] = 0;
+}
+W_RT void Bytes_push_all(WStr **p, WStr *b, const char *where);
+static inline void Bytes_set(WStr **p, int64_t i, int64_t v, const char *where) {
+  if ((uint64_t)i >= (uint64_t)(*p)->len) w_panic_bytes_index(i, (*p)->len, where);
+  if ((uint64_t)v > 255) w_panic_byte(v, where);
+  Bytes_own(p, (*p)->len);
+  (*p)->data[i] = (char)v;
+}
+W_RT void Bytes_truncate(WStr **p, int64_t n, const char *where);
+W_RT void Bytes_clear(WStr **p, const char *where);
+W_RT void Bytes_reserve(WStr **p, int64_t n, const char *where);
+/* The bytes a foreign `mut b: Bytes` parameter gets: its own, to write. */
+static inline void *Bytes_data_mut(WStr **p) { Bytes_own(p, (*p)->len); return (*p)->data; }
+/* Fixed-size integers at an offset: n bytes, big- or little-endian. */
+static inline uint64_t w_bytes_rd(WStr *b, int64_t at, int n, bool be, const char *where) {
+  if (at < 0 || at > b->len - n) w_panic_bytes_span(at, n, b->len, where);
+  const unsigned char *q = (const unsigned char *)b->data + at;
+  uint64_t x = 0;
+  if (be) for (int i = 0; i < n; i++) x = (x << 8) | q[i];
+  else for (int i = n - 1; i >= 0; i--) x = (x << 8) | q[i];
+  return x;
+}
+static inline void w_bytes_wr(WStr **p, int64_t at, uint64_t x, int n, bool be, const char *where) {
+  if (at < 0 || at > (*p)->len - n) w_panic_bytes_span(at, n, (*p)->len, where);
+  Bytes_own(p, (*p)->len);
+  unsigned char *q = (unsigned char *)(*p)->data + at;
+  if (be) for (int i = n - 1; i >= 0; i--) { q[i] = (unsigned char)x; x >>= 8; }
+  else for (int i = 0; i < n; i++) { q[i] = (unsigned char)x; x >>= 8; }
+}
+#define W_BYTES_FIXED(name, T, n, be)                                                                                  \
+  static inline T Bytes_##name(WStr *b, int64_t at, const char *where) { return (T)w_bytes_rd(b, at, n, be, where); } \
+  static inline void Bytes_put_##name(WStr **p, int64_t at, T x, const char *where) { w_bytes_wr(p, at, (uint64_t)x, n, be, where); }
+W_BYTES_FIXED(u8, uint8_t, 1, true)
+W_BYTES_FIXED(i8, int8_t, 1, true)
+W_BYTES_FIXED(u16_be, uint16_t, 2, true)
+W_BYTES_FIXED(u16_le, uint16_t, 2, false)
+W_BYTES_FIXED(i16_be, int16_t, 2, true)
+W_BYTES_FIXED(i16_le, int16_t, 2, false)
+W_BYTES_FIXED(u32_be, uint32_t, 4, true)
+W_BYTES_FIXED(u32_le, uint32_t, 4, false)
+W_BYTES_FIXED(i32_be, int32_t, 4, true)
+W_BYTES_FIXED(i32_le, int32_t, 4, false)
+W_BYTES_FIXED(u64_be, uint64_t, 8, true)
+W_BYTES_FIXED(u64_le, uint64_t, 8, false)
+W_BYTES_FIXED(i64_be, int64_t, 8, true)
+W_BYTES_FIXED(i64_le, int64_t, 8, false)
 W_RT L_Str *Str_chars(WStr *s);
 W_RT L_Int *L_Int_range(int64_t lo, int64_t hi);
 W_RT WStr *Int_to_char(int64_t n);

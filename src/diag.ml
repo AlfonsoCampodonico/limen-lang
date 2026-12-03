@@ -73,7 +73,7 @@ let explanations = [
   "E0206", "A struct literal must set every field. A struct pattern must name every field too, unless it ends with `..`, which matches any value of the fields it leaves out: `Point { x: 0, .. }`.";
   "E0207", "The type of this value is not known at this point. Add a type annotation, for example `let xs: List[Int] = []`.";
   "E0208", "`break` and `continue` only work inside `while` and `for` loops (not inside closures).";
-  "E0209", "Only variables, struct fields, list elements and map entries (and paths through them, such as `m[k].x`) can be assigned to. A method value such as `p.area` cannot.";
+  "E0209", "Only variables, struct fields, list elements, map entries and the bytes of `Bytes` (and paths through them, such as `m[k].x`) can be assigned to. A method value such as `p.area` cannot, and a byte of `Bytes` is assigned to but cannot be passed as `mut`.";
   "E0210", "Every alternative of an or-pattern `A | B` must bind the same names, with the same types, because the arm's body uses them whichever alternative matched: `Circle(r) | Ring(r, _) => r` is fine, `Circle(r) | Point => r` is not. Give an alternative the missing name, or use `_` in all of them.";
   "E0211", "In a tuple assignment, `(a, b) = value`, the value must be a tuple with one item for each target on the left: `(x, p) = (1, 2)`, `(count, rest) = split(text)?`. Write `_` on the left for an item to ignore.";
   "W0004", "A field's key written `name: T as \"key\"`, the old form of `@key(\"key\") name: T`. The old form is still read, and is removed at 1.0. The fix rewrites it, and so does `limen fmt`.";

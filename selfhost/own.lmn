@@ -299,6 +299,7 @@ fn fwd_stmt(self: Fwd, a: Ann, mut owned: List[Int], ex: Exits) -> List[ir.Stmt]
                 MPush(_) => MPush(xs[0]),
                 MRemove(_) => MRemove(xs[0]),
                 MPut(..) => MPut(xs[0], xs[1]),
+                MBytes(n, _, sp) => MBytes(n, xs, sp),
             }
             self.after(Mutate(v, steps, m), a.out, mut owned)
         },

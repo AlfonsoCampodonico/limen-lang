@@ -194,6 +194,24 @@ value limen_core_msg_byte_range(value v) {
   size_t k = lc_written((int)lc_msg_byte_range(t, sizeof t, Int64_val(v)), sizeof t);
   CAMLreturn(caml_alloc_initialized_string(k, t));
 }
+value limen_core_msg_bytes_span(value at, value n, value len) {
+  CAMLparam3(at, n, len);
+  char t[LC_MSG_MAX];
+  size_t k = lc_written((int)lc_msg_bytes_span(t, sizeof t, Int64_val(at), Long_val(n), Long_val(len)), sizeof t);
+  CAMLreturn(caml_alloc_initialized_string(k, t));
+}
+value limen_core_msg_bytes_truncate(value n, value len) {
+  CAMLparam2(n, len);
+  char t[LC_MSG_MAX];
+  size_t k = lc_written((int)lc_msg_bytes_truncate(t, sizeof t, Int64_val(n), Long_val(len)), sizeof t);
+  CAMLreturn(caml_alloc_initialized_string(k, t));
+}
+value limen_core_msg_bytes_count(value n) {
+  CAMLparam1(n);
+  char t[LC_MSG_MAX];
+  size_t k = lc_written((int)lc_msg_bytes_count(t, sizeof t, Int64_val(n)), sizeof t);
+  CAMLreturn(caml_alloc_initialized_string(k, t));
+}
 value limen_core_msg_key(value key) {
   CAMLparam1(key);
   CAMLlocal1(out);

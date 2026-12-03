@@ -15,6 +15,45 @@ fn m(name: Str, params: List[types.Ty], result: types.Ty) -> Method {
     Method { name, params, result }
 }
 
+// The fixed-size integers Bytes reads and writes at an offset, by method
+// name (`u32_be`, and `put_u32_be` to write), with their types; 64-bit
+// signed is Int.
+pub fn bytes_fixed() -> List[(Str, types.Ty)] {
+    let mut out: List[(Str, types.Ty)] = []
+    for (sg, bits) in [(false, 8), (true, 8), (false, 16), (true, 16), (false, 32), (true, 32), (false, 64), (true, 64)] {
+        let t = if sg && bits == 64 { TInt } else { TFixed(sg, bits) }
+        let n = (if sg { "i" } else { "u" }) + "{bits}"
+        if bits == 8 {
+            out.push((n, t))
+        } else {
+            out.push((n + "_be", t))
+            out.push((n + "_le", t))
+        }
+    }
+    out
+}
+
+// Whether the primitive `n` is a fixed-size read of Bytes (`bytes_u32_be`).
+pub fn is_bytes_read(n: Str) -> Bool {
+    n.starts_with("bytes_") && bytes_fixed().any(|f| f.0 == n.slice(6, n.len()))
+}
+
+// The methods of Bytes that change it in place, as `push` changes a list.
+pub fn bytes_mutators() -> List[Str] {
+    ["push", "push_all", "truncate", "clear", "reserve"] + bytes_fixed().map(|f| "put_" + f.0)
+}
+
+// Whether built-in method `name` of a value of type `t` changes its
+// receiver.
+pub fn mutator(name: Str, t: types.Ty) -> Bool {
+    match t {
+        TList(_) => name == "push",
+        TMap(..) => name == "remove",
+        TBytes => bytes_mutators().contains(name),
+        _ => false,
+    }
+}
+
 // The built-in methods of `t` (its outermost part known). `u` is a new
 // type variable, for the methods whose result type is still to be found
 // (`xs.map(f)`, `xs.fold(init, f)`).
@@ -43,14 +82,27 @@ pub fn methods(t: types.Ty, u: types.Ty) -> List[Method] {
             m("to_bytes", [], TBytes),
             m("message", [], TStr),
         ],
-        TBytes => [
-            m("len", [], TInt),
-            m("is_empty", [], TBool),
-            m("get", [TInt], types.opt(TInt)),
-            m("slice", [TInt, TInt], TBytes),
-            m("to_list", [], TList(TInt)),
-            m("to_str", [], TStr),
-        ],
+        TBytes => {
+            let mut ms = [
+                m("len", [], TInt),
+                m("is_empty", [], TBool),
+                m("get", [TInt], types.opt(TInt)),
+                m("slice", [TInt, TInt], TBytes),
+                m("to_list", [], TList(TInt)),
+                m("to_str", [], TStr),
+                // these change the receiver (bytes_mutators)
+                m("push", [TInt], TUnit),
+                m("push_all", [TBytes], TUnit),
+                m("truncate", [TInt], TUnit),
+                m("clear", [], TUnit),
+                m("reserve", [TInt], TUnit),
+            ]
+            for f in bytes_fixed() {
+                ms.push(m(f.0, [TInt], f.1))
+                ms.push(m("put_" + f.0, [TInt, f.1], TUnit))
+            }
+            ms
+        },
         TInt => [
             m("to_str", [], TStr),
             m("to_float", [], TFloat),
@@ -218,7 +270,7 @@ pub fn bounds() -> List[Str] {
 
 // The functions every program can call without declaring them.
 pub fn functions() -> List[Str] {
-    ["panic", "channel", "atomic", "shared", "assert", "assert_eq", "map", "catch", "bytes", "keep", "embed", "embed_bytes", "embed_dir"]
+    ["panic", "channel", "atomic", "shared", "assert", "assert_eq", "map", "catch", "bytes", "bytes_of", "keep", "embed", "embed_bytes", "embed_dir"]
 }
 
 // A name other languages use for ambient I/O: the capability Limen uses

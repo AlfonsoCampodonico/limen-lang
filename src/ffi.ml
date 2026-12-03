@@ -13,6 +13,7 @@
      Bool           int             0 is false
      Str            const char *    the bytes, then a NUL; valid during the call only
      Bytes          const void *    likewise; pass the length yourself
+     mut b: Bytes   void *          b's own bytes, which C may write (not past its length)
      Handle         void *          an opaque pointer, `Handle { addr }` in Limen
      Out[T]         T *             T is an integer, Float or Handle: an out-parameter
      mut p: T       T *             T is an integer, Float, Bool, Handle or a C struct: in and out
@@ -307,9 +308,9 @@ let of_decl ?(structs : string -> Ast.struct_decl option = fun _ -> None) (d : A
         match te.tdesc with
         | _ when p.prm_mut -> (
           match base te with
-          | Some ((Int | Fixed _ | Float | Bool | Handle | Struct _) as t) -> { name = p.prm_name; cty = t; out = false; inout = true }
+          | Some ((Int | Fixed _ | Float | Bool | Handle | Struct _ | Bytes) as t) -> { name = p.prm_name; cty = t; out = false; inout = true }
           | _ ->
-            err te.tspan "a `mut` parameter of a foreign function is an integer, Float, Bool, Handle or a C struct";
+            err te.tspan "a `mut` parameter of a foreign function is an integer, Float, Bool, Handle, Bytes or a C struct";
             { name = p.prm_name; cty = Int; out = false; inout = true })
         | TyName ("Out", [ inner ]) -> (
           match base inner with

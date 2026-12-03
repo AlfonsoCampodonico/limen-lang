@@ -18,13 +18,14 @@ pub fn encode_str(s: Str) -> Str {
 
 fn digits_of(data: Bytes, digits: Str) -> Str {
     let d = digits.bytes()
-    let mut out: List[Int] = []
+    let mut out = bytes([])
+    out.reserve(data.len() * 2)
     for i in 0..<data.len() {
         let b = data[i]
         out.push(d[b >> 4])
         out.push(d[b & 15])
     }
-    bytes(out).to_str()
+    out.to_str()
 }
 
 // The bytes that hex digits stand for, in either case. An odd number of
@@ -34,7 +35,8 @@ pub fn decode(s: Str) -> Result[Bytes, Str] {
     if bs.len() % 2 != 0 {
         return Err("hex: an odd number of digits ({bs.len()})")
     }
-    let mut out: List[Int] = []
+    let mut out = bytes([])
+    out.reserve(bs.len() / 2)
     let mut i = 0
     while i < bs.len() {
         let hi = digit(bs[i])
@@ -48,7 +50,7 @@ pub fn decode(s: Str) -> Result[Bytes, Str] {
         out.push(hi << 4 | lo)
         i = i + 2
     }
-    Ok(bytes(out))
+    Ok(out)
 }
 
 // `decode`, with the bytes as a `Str`.

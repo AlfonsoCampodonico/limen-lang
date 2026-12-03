@@ -76,7 +76,7 @@ Statements are separated by a newline or `;`. Two statements on one line without
 | `Float` | IEEE 754 double | No fused multiply-add, so both backends give identical results. |
 | `Bool` | `true`, `false` | |
 | `Str` | immutable byte strings | `len()` counts bytes. |
-| `Bytes` | immutable binary data | Built with `bytes([104, 105])` or `s.to_bytes()`; prints as `bytes([104, 105])`. |
+| `Bytes` | binary data | Built with `bytes([104, 105])`, `bytes_of(0, n)` or `s.to_bytes()`; prints as `bytes([104, 105])`. A value like `List`: `b[i] = x`, `push` and the other changes (section 11) change a `mut` place in place, copying only when the bytes are shared. |
 | `()` | the unit value `()` | Type of statements and of functions without `->`. |
 | `List[T]` | growable sequence | A value: assigning or passing it never shares mutation (section 8). |
 | `Array[T, N]` | exactly `N` elements | A value type stored inline, like a struct. `N` is an integer literal, or a type parameter that stands for one (section 4). |
@@ -670,7 +670,7 @@ expr
 - Parameters, unless declared `mut` (section 4), and pattern bindings are immutable. Use `let mut y = y` to get a mutable copy.
 - `for` iterates over a snapshot: changing the list inside the loop does not affect the iteration. Over a range, both bounds are evaluated once, before the first iteration.
 - `break` and `continue` only work inside loops, not across closures (E0208).
-- Only variables, fields, list or array elements and map entries, and paths through them such as `m[k].x` or `xs[i].tags[j]`, can be assigned (E0209).
+- Only variables, fields, list or array elements, bytes of `Bytes` (`b[i] = 255`) and map entries, and paths through them such as `m[k].x` or `xs[i].tags[j]`, can be assigned (E0209). A byte of `Bytes` cannot be passed as `mut` (E0209): assign it instead.
 
 ### Tuple assignment
 
@@ -787,7 +787,7 @@ let b = a
 a.push(2)      // a is [1, 2], b is still [1]
 ```
 
-A `mut` parameter (section 4) does not share a value. It lets one call change one place that the caller names with `mut`, `roll(mut seed)`, and nothing else can reach that place during the call: closures and tasks hold copies. Storing the parameter, returning it, capturing it or sending it takes a copy, as for any variable, so Limen has no stored references. Natively the callee writes to the caller's place directly, so a value held once, such as a list pushed to through a `mut` parameter, is changed in place without a copy.
+A `mut` parameter (section 4) does not share a value. It lets one call change one place that the caller names with `mut`, `roll(mut seed)`, and nothing else can reach that place during the call: closures and tasks hold copies. Storing the parameter, returning it, capturing it or sending it takes a copy, as for any variable, so Limen has no stored references. Natively the callee writes to the caller's place directly, so a value held once, such as a list pushed to through a `mut` parameter, is changed in place without a copy. `Bytes` is such a value too: `let c = b` then `b[0] = 1` leaves `c` as it was, and a buffer built with `push` in a loop grows in place, doubling its room, so building `n` bytes costs `O(n)`.
 
 The native backend implements this with reference counting and copy-on-write. A value is copied only if it is shared at the moment it is mutated. A value's last use moves it rather than retaining it, so in-place updates are the normal case.
 
@@ -904,6 +904,7 @@ The types that cross the boundary:
 | `Bool` | `int` | 0 is `false`; any other value is `true` |
 | `Str` | `const char *` | the string's bytes followed by a NUL; pass the length yourself if C wants it (`s.len()`) |
 | `Bytes` | `const void *` | the bytes; pass the length yourself |
+| `mut b: Bytes` | `void *` | a buffer C may write into: its `b.len()` bytes, which C must not go past; size it first with `bytes_of(0, n)` (below) |
 | `Handle` | `void *` | an opaque pointer, `Handle { addr: Int }` in Limen; `addr == 0` is NULL |
 | `Out[T]` | `T *` | an out-parameter of an integer type, `Float` or `Handle`: C writes it, Limen returns it |
 | `mut p: T` | `T *` | an in-out parameter of an integer type, `Float`, `Bool`, `Handle` or a C struct: C reads it and may write it, and the caller's place gets what C left (below) |
@@ -923,7 +924,21 @@ let mut e: Int32 = 0
 let m = frexp(f, 8.0, mut e)     // m = 0.5, e = 4
 ```
 
-The place's value is copied into a C temporary, C gets the temporary's address, and the place gets the temporary's value when C returns. The place has the parameter's type exactly (E0201). Its type is an integer type, `Float`, `Bool`, `Handle` or a C struct (E0330), not `Str` or `Bytes`, and it goes before `...`. A callback, plain or `Kept`, cannot take a `mut` parameter (E0330): C would have to pass a pointer into memory it owns.
+The place's value is copied into a C temporary, C gets the temporary's address, and the place gets the temporary's value when C returns. The place has the parameter's type exactly (E0201). Its type is an integer type, `Float`, `Bool`, `Handle`, `Bytes` or a C struct (E0330), not `Str`, and it goes before `...`.
+
+A `mut` parameter of type `Bytes` is a buffer for C to fill, as `read(2)` or `snprintf` fill one. It is not copied into a temporary: the place's bytes are made its own first (copied if they are shared, as for any change), and C gets a pointer to them, valid for the call. C may write any of the `len()` bytes but cannot change the length, so the caller sizes the buffer and keeps the count C returns:
+
+```
+foreign "c" {
+    fn read(fd: Int32, mut buf: Bytes, n: Int) -> Int
+}
+
+let mut buf = bytes_of(0, 4096)
+let got = read(f, 0, mut buf, buf.len())
+buf.truncate(got.max(0))
+```
+
+In a blocking call (below) the buffer is kept alive for C until the call ends, even if the task is cancelled, and the place shares it afterwards, so the next change copies it. A callback, plain or `Kept`, cannot take a `mut` parameter (E0330): C would have to pass a pointer into memory it owns.
 
 **Variadic functions.** C cannot tell what a variadic function was passed, so a declaration fixes it: the parameters before `...` are the C function's own, and the ones after it are the variadic arguments this declaration passes. A C function called with several shapes gets one declaration per shape, each with its own Limen name:
 
@@ -1325,14 +1340,34 @@ Binary data, kept apart from text so a byte buffer is never printed or concatena
 | Method | Result |
 | --- | --- |
 | `bytes(list)` (function) | `Bytes` from a `List[Int]`; an item outside 0 to 255 panics |
+| `bytes_of(x, n)` (function) | `n` bytes, each `x`; a byte outside 0 to 255 or a negative `n` panics |
 | `s.to_bytes()` (on `Str`) | the string's bytes |
 | `len()`, `is_empty()` | `Int`, `Bool` |
 | `b[i]`, `get(i)` | `Int` (0 to 255; panics out of range), `Option[Int]` |
 | `slice(lo, hi)` | `Bytes`, clamped like `Str.slice` |
 | `to_list()` | `List[Int]` |
 | `to_str()` | `Str` with the same bytes (no check: a `Str` may hold any bytes) |
+| `u8(at)`, `i8(at)` | the byte at `at` as `UInt8`, `Int8` |
+| `u16_be(at)`, `u16_le(at)`, `i16_be(at)`, `i16_le(at)` | the 2 bytes from `at`, big- or little-endian, as `UInt16`, `Int16` |
+| `u32_be(at)`, `u32_le(at)`, `i32_be(at)`, `i32_le(at)` | 4 bytes, as `UInt32`, `Int32` |
+| `u64_be(at)`, `u64_le(at)`, `i64_be(at)`, `i64_le(at)` | 8 bytes, as `UInt64`, `Int` |
 
-`+` concatenates, `==` and `<` compare byte by byte, and `Bytes` can be a map key. It cannot be changed in place (`b[i] = x` is E0209). Capabilities still read and write `Str`; convert with `to_bytes()` and `to_str()`.
+These change the bytes in place, so the receiver must be a `mut` place (E0205), as for `List.push`, and they cannot be used as values (E0103):
+
+| Method | Effect |
+| --- | --- |
+| `b[i] = x` | sets byte `i`; `i` out of range, or `x` outside 0 to 255, panics |
+| `push(x)` | appends the byte `x`; outside 0 to 255 panics |
+| `push_all(other)` | appends the bytes of `other` (`b.push_all(b)` doubles `b`) |
+| `truncate(n)` | keeps the first `n` bytes; `n` below 0 or above `len()` panics |
+| `clear()` | empties it, keeping its room |
+| `reserve(n)` | makes room for `n` more bytes without growing again; negative `n` panics |
+| `put_u8(at, x)`, `put_i8(at, x)` | writes a `UInt8`, `Int8` at `at` |
+| `put_u16_be(at, x)` ... `put_i64_le(at, x)` | writes the value of each read above, same names with `put_`, same types (`put_i64_be` takes an `Int`) |
+
+A read or a `put_` that does not fit inside the bytes panics with `4 bytes at offset 6 are out of range for bytes of length 8`: `put_` overwrites, it never grows the bytes, so append first (`b.push_all(bytes_of(0, 4))`) and write after.
+
+`+` concatenates, `==` and `<` compare byte by byte, and `Bytes` can be a map key. Building with `push` and `push_all` costs as much as the bytes built, where `+` in a loop copies everything each time. Capabilities still read and write `Str`; convert with `to_bytes()` and `to_str()`, which cost nothing when the bytes are held once.
 
 ### Int, Float, Bool
 
@@ -1460,6 +1495,7 @@ For a missing key with a default, write `m.get(k) ?? default`.
 | `shared(v)` | a new `Shared[T]` holding `v` |
 | `map()`, `map(pairs)` | a new `Map[K, V]`, empty or from a `List[(K, V)]` |
 | `bytes(list)` | a new `Bytes` from a `List[Int]` of values 0 to 255 |
+| `bytes_of(x, n)` | a new `Bytes` of `n` bytes, each `x` (0 to 255) |
 | `assert(cond)` | panic with `assertion failed` unless `cond` is true |
 | `assert_eq(a, b)` | panic with `assertion failed: <a> != <b>` unless `a == b` |
 | `keep(x)` | `()`; `x` counts as used, so the work that made it is not optimized away (for benchmarks, section 12) |

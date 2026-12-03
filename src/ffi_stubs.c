@@ -59,6 +59,7 @@
 #include <unistd.h>
 #include <caml/address_class.h>
 #include <caml/alloc.h>
+#include <caml/bigarray.h>
 #include <caml/callback.h>
 #include <caml/memory.h>
 #include <caml/mlvalues.h>
@@ -193,6 +194,10 @@ static value limen_result(int status, int64_t *w, int nw, int64_t *slots, int no
 /* Whether a string is still in the minor heap, where the next collection
    would move it. */
 value limen_ffi_is_young(value s) { return Val_bool(Is_young(s)); }
+
+/* The bytes of a Bigarray, which live outside the OCaml heap: where C
+   writes a `mut b: Bytes` argument. */
+value limen_ffi_buf_addr(value ba) { return caml_copy_nativeint((intnat)Caml_ba_data_val(ba)); }
 
 value limen_ffi_call(value fn, value ints, value floats, value kind, value copy) {
   CAMLparam5(fn, ints, floats, kind, copy);

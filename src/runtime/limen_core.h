@@ -361,6 +361,20 @@ LC_FN size_t lc_msg_byte_range(char *out, size_t cap, int64_t v) {
   int k = snprintf(out, cap, "byte %lld is out of range 0 to 255", (long long)v);
   return k < 0 ? 0 : (size_t)k;
 }
+/* A fixed-size read or write of n bytes at offset at. */
+LC_FN size_t lc_msg_bytes_span(char *out, size_t cap, int64_t at, int64_t n, int64_t len) {
+  int k = snprintf(out, cap, "%lld bytes at offset %lld are out of range for bytes of length %lld", (long long)n, (long long)at, (long long)len);
+  return k < 0 ? 0 : (size_t)k;
+}
+LC_FN size_t lc_msg_bytes_truncate(char *out, size_t cap, int64_t n, int64_t len) {
+  int k = snprintf(out, cap, "cannot truncate bytes of length %lld to %lld", (long long)len, (long long)n);
+  return k < 0 ? 0 : (size_t)k;
+}
+/* bytes_of's length and reserve's count. */
+LC_FN size_t lc_msg_bytes_count(char *out, size_t cap, int64_t n) {
+  int k = snprintf(out, cap, "byte count %lld is negative", (long long)n);
+  return k < 0 ? 0 : (size_t)k;
+}
 /* A missing map key; key is the text the backend prints it as. */
 LC_FN size_t lc_msg_key(char *out, size_t cap, const char *key, size_t kn) {
   static const char pre[] = "key ", post[] = " is not in the map";

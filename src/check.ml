@@ -565,7 +565,7 @@ let visible_names ctx f =
   List.concat_map (fun s -> List.of_seq (Hashtbl.to_seq_keys s.vars)) f.scopes
   @ List.of_seq (Hashtbl.to_seq_keys ctx.fns)
   @ List.of_seq (Hashtbl.to_seq_keys ctx.owners)
-  @ [ "panic"; "channel"; "atomic"; "shared"; "assert"; "assert_eq"; "map"; "catch"; "bytes"; "keep"; "embed"; "embed_bytes"; "embed_dir" ]
+  @ [ "panic"; "channel"; "atomic"; "shared"; "assert"; "assert_eq"; "map"; "catch"; "bytes"; "bytes_of"; "keep"; "embed"; "embed_bytes"; "embed_dir" ]
 
 (* Generic functions' bounds: function -> type parameter -> interfaces. *)
 let fn_bounds : (string, (string * bound list) list) Hashtbl.t = Hashtbl.create 8
@@ -834,6 +834,27 @@ let builtin_tname t =
   | TNamed (("Option" | "Result" | "IoError") as n, _) -> Some n
   | _ -> None
 
+(* The fixed-size integers Bytes reads and writes at an offset, by method
+   name (`u32_be`, and `put_u32_be` to write), with their types; 64-bit
+   signed is Int. *)
+let bytes_fixed =
+  List.concat_map
+    (fun (s, bits) ->
+      let t = if s && bits = 64 then TInt else TFixed (s, bits) in
+      let n = sprintf "%s%d" (if s then "i" else "u") bits in
+      if bits = 8 then [ (n, t) ] else [ (n ^ "_be", t); (n ^ "_le", t) ])
+    [ (false, 8); (true, 8); (false, 16); (true, 16); (false, 32); (true, 32); (false, 64); (true, 64) ]
+
+(* The methods of Bytes that change it in place, as `push` changes a list. *)
+let bytes_mutators = [ "push"; "push_all"; "truncate"; "clear"; "reserve" ] @ List.map (fun (n, _) -> "put_" ^ n) bytes_fixed
+
+(* Whether built-in method [m] of a value of type [t] changes its receiver. *)
+let mutator m t =
+  match (m, t) with
+  | "push", TList _ | "remove", TMap _ -> true
+  | m, TBytes -> List.mem m bytes_mutators
+  | _ -> false
+
 let build_methods (t : ty) : (string * (unit -> ty list * ty)) list =
   let m name ps r = (name, fun () -> (ps, r)) in
   (* `fs.revocable()`: the same authority, and a switch that withdraws it *)
@@ -849,7 +870,11 @@ let build_methods (t : ty) : (string * (unit -> ty list * ty)) list =
       m "bytes" [] (TList TInt); m "chars" [] (TList TStr); m "to_bytes" [] TBytes; m "message" [] TStr ]
   | TBytes ->
     [ m "len" [] TInt; m "is_empty" [] TBool; m "get" [ TInt ] (opt TInt); m "slice" [ TInt; TInt ] TBytes;
-      m "to_list" [] (TList TInt); m "to_str" [] TStr ]
+      m "to_list" [] (TList TInt); m "to_str" [] TStr;
+      (* these change the receiver (bytes_mutators) *)
+      m "push" [ TInt ] TUnit; m "push_all" [ TBytes ] TUnit; m "truncate" [ TInt ] TUnit; m "clear" [] TUnit;
+      m "reserve" [ TInt ] TUnit ]
+    @ List.concat_map (fun (n, t) -> [ m n [ TInt ] t; m ("put_" ^ n) [ TInt; t ] TUnit ]) bytes_fixed
   | TInt ->
     [ m "to_str" [] TStr; m "to_float" [] TFloat; m "abs" [] TInt; m "to_char" [] TStr; m "min" [ TInt ] TInt;
       m "max" [ TInt ] TInt; m "shift_right_unsigned" [ TInt ] TInt;
@@ -1185,7 +1210,7 @@ and block_kids (b : block) =
    one is written `mut`, so code without `mut` is never refused. *)
 let clash (_, p, w) (_, q, v) = (w || v) && overlaps p q
 
-let changes_receiver m (r : expr) = match (m, repr r.ety) with ("push", TList _) | ("remove", TMap _) -> true | _ -> false
+let changes_receiver m (r : expr) = mutator m (repr r.ety)
 
 (* The places call [e] changes itself, in written order. *)
 let own_places (e : expr) =
@@ -1776,6 +1801,12 @@ and check_call ?want ctx f e callee args sp =
      | [ a ] -> expect ctx f a (TList TInt)
      | _ -> err ctx "E0107" sp "`bytes` takes 1 argument, a list of Ints from 0 to 255"; check_args ctx f args);
     TBytes
+  | EVar "bytes_of" when not (is_local f "bytes_of") && not (Hashtbl.mem ctx.fns "bytes_of") ->
+    (* bytes_of(0, 4096): that many copies of one byte *)
+    (match args with
+     | [ a; b ] -> expect ctx f a TInt; expect ctx f b TInt
+     | _ -> err ctx "E0107" sp "`bytes_of` takes 2 arguments, a byte from 0 to 255 and a length"; check_args ctx f args);
+    TBytes
   | EVar "map" when not (is_local f "map") && not (Hashtbl.mem ctx.fns "map") ->
     let k = fresh () and v = fresh () in
     (match args with
@@ -1974,7 +2005,7 @@ and method_arity ?(file = "") ctx t name =
   | TNamed (n, _) when Hashtbl.mem ctx.fns (n ^ "::" ^ name) && builtin_tname t = None -> Some (List.length (Hashtbl.find ctx.fns (n ^ "::" ^ name)).ps - 1)
   | TDyn (i, a) -> Option.map (fun (ps, _) -> List.length ps) (List.assoc_opt name (iface_methods (i, a)))
   | TParam g -> List.find_map (fun b -> Option.map (fun (ps, _) -> List.length ps) (List.assoc_opt name (iface_methods b))) (bounds_of g)
-  | (TList _ | TMap _) when name = "push" || name = "remove" -> None (* they change the receiver *)
+  | t when mutator name t -> None (* they change the receiver *)
   | t -> Option.map (fun mk -> List.length (fst (mk ()))) (List.assoc_opt name (methods t))
 
 (* Whether method [name] of a value of type [t] takes `mut self`: it can
@@ -2306,7 +2337,7 @@ and check_method_value ?rt ctx f e recv name nsp args =
       (match (name, rt) with
        | "join", TList a -> unify_at ctx recv.espan TStr a
        | "sum", TList a -> unify_at ctx recv.espan TInt a
-       | "push", TList _ | "remove", TMap _ -> check_place ctx f recv
+       | _ when mutator name rt -> check_place ctx f recv
        | _ -> ());
       if List.length ps <> List.length args then begin
         err ctx "E0107" nsp
@@ -2326,7 +2357,7 @@ and check_method_value ?rt ctx f e recv name nsp args =
             | _ -> expect ctx f a p)
           args ps;
       (match (name, rt) with
-       | "push", TList _ | "remove", TMap _ -> mut_overlap ctx ~changed:recv args
+       | _ when mutator name rt -> mut_overlap ctx ~changed:recv args
        | _ -> ());
       (match (name, rt) with
        | "sort", TList a -> (
@@ -2367,13 +2398,14 @@ and check_place ctx f e =
   | _ -> err ctx "E0209" e.espan "only variables, fields and list elements can be assigned to"
 
 (* What cannot be changed in place even though it is a place: the target
-   of an assignment or a `mut` argument, after it is checked. *)
-and check_target ctx _f (lhs : expr) =
+   of an assignment ([assign]) or a `mut` argument, after it is checked. A
+   byte of Bytes is assigned to, but is not a place to pass. *)
+and check_target ?(assign = false) ctx _f (lhs : expr) =
   match lhs.edesc with
   | EBlock _ -> err ctx "E0209" lhs.espan "a method cannot be assigned to"
-  | EIndex (b, _) when repr b.ety = TBytes ->
-    err ctx "E0209" lhs.espan "`Bytes` cannot be changed in place"
-      ~notes:[ "build a new value: `b.slice(0, i) + bytes([x]) + b.slice(i + 1, b.len())`" ]
+  | EIndex (b, _) when repr b.ety = TBytes && not assign ->
+    err ctx "E0209" lhs.espan "a byte of `Bytes` cannot be passed as `mut`"
+      ~notes:[ "assign it instead: `b[i] = x`" ]
   | _ -> ()
 
 (* The arguments of a call to a function or method declared with `fn`, in
@@ -3376,7 +3408,7 @@ and check_stmt ctx f s : bool =
     check_place ctx f lhs;
     let is_group = match lhs.edesc with EVar n -> (match lookup f n with Some (v, _) -> v.vkind = KGroup | None -> false) | _ -> false in
     let lt = if is_group then TErr else check_expr ctx f lhs in
-    check_target ctx f lhs;
+    check_target ~assign:true ctx f lhs;
     expect ctx f rhs lt;
     false
   | SExpr e -> ignore (check_expr ctx f e); false

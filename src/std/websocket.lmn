@@ -144,31 +144,43 @@ pub fn ping(self: Socket, data: Str = "") -> Result[(), IoError] {
 // Start closing: tell the other end, which answers, and `fold_messages`
 // then ends. 1000 is a normal close.
 pub fn close(self: Socket, code: Int = 1000, reason: Str = "") -> Result[(), IoError] {
-    self.frame(8, bytes([code >> 8 & 255, code & 255]) + reason.to_bytes())
+    let mut payload = bytes_of(0, 2)
+    payload.put_u16_be(0, code.to_uint16())
+    payload.push_all(reason.to_bytes())
+    self.frame(8, payload)
 }
 
 fn frame(self: Socket, opcode: Int, payload: Bytes) -> Result[(), IoError] {
     let n = payload.len()
     let masked = self.rand.is_some()
     let mark = if masked { 128 } else { 0 }
-    let mut head = [128 | opcode]
+    let mut out = bytes([])
+    out.reserve(14 + n)
+    out.push(128 | opcode)
     if n < 126 {
-        head.push(mark | n)
+        out.push(mark | n)
     } else if n < 65536 {
-        head = head + [mark | 126, n >> 8 & 255, n & 255]
+        out.push(mark | 126)
+        out.push_all(bytes_of(0, 2))
+        out.put_u16_be(2, n.to_uint16())
     } else {
-        head = head + [mark | 127] + (0..<8).map(|i| n >> (56 - 8 * i) & 255)
+        out.push(mark | 127)
+        out.push_all(bytes_of(0, 8))
+        out.put_i64_be(2, n)
     }
-    let body = match self.rand {
+    match self.rand {
         Some(r) => {
             let key = r.bytes(4)
-            let p = payload.to_list()
-            let k = key.to_list()
-            key + bytes((0..<n).map(|i| p[i] ^ k[i % 4]))
+            let at = out.len()
+            out.push_all(key)
+            out.push_all(payload)
+            for i in 0..<n {
+                out[at + 4 + i] = out[at + 4 + i] ^ key[i % 4]
+            }
         },
-        None => payload,
+        None => out.push_all(payload),
     }
-    self.conn.write((bytes(head) + body).to_str())
+    self.conn.write(out.to_str())
 }
 
 // ---------- receiving ----------
@@ -218,7 +230,11 @@ pub fn fold_messages[T](ws: Socket, init: T, f: fn(T, Message) -> T, max: Int = 
                         return Err(Failed("websocket: a message larger than {max} bytes"))
                     }
                     if fr.fin {
-                        let whole = parts.fold(bytes([]), |a, p| a + p)
+                        let mut whole = bytes([])
+                        whole.reserve(size)
+                        for p in parts {
+                            whole.push_all(p)
+                        }
                         acc = f(acc, if kind == 1 { Text(whole.to_str()) } else { Binary(whole) })
                         parts = []
                         size = 0
@@ -230,7 +246,10 @@ pub fn fold_messages[T](ws: Socket, init: T, f: fn(T, Message) -> T, max: Int = 
                 if more == "" {
                     return Ok(acc)
                 }
-                buf = buf.slice(at, buf.len()) + more.to_bytes()
+                if at > 0 {
+                    buf = buf.slice(at, buf.len())
+                }
+                buf.push_all(more.to_bytes())
                 at = 0
             },
         }
@@ -263,16 +282,13 @@ fn parse_frame(b: Bytes, at: Int, max: Int) -> Option[Frame] {
         if n - p < 2 {
             return None
         }
-        length = b[p] << 8 | b[p + 1]
+        length = b.u16_be(p).to_int()
         p = p + 2
     } else if length == 127 {
         if n - p < 8 {
             return None
         }
-        length = 0
-        for i in 0..<8 {
-            length = length << 8 | b[p + i]
-        }
+        length = b.i64_be(p)
         p = p + 8
     }
     if length < 0 || length > max {
@@ -283,19 +299,19 @@ fn parse_frame(b: Bytes, at: Int, max: Int) -> Option[Frame] {
             return None
         }
         p = p + 4
-        b.slice(p - 4, p).to_list()
+        b.slice(p - 4, p)
     } else {
-        []
+        bytes([])
     }
     if n - p < length {
         return None
     }
     let raw = b.slice(p, p + length)
-    let payload = if masked {
-        let r = raw.to_list()
-        bytes((0..<length).map(|i| r[i] ^ mask[i % 4]))
-    } else {
-        raw
+    let mut payload = raw
+    if masked {
+        for i in 0..<length {
+            payload[i] = payload[i] ^ mask[i % 4]
+        }
     }
     Some(Frame { fin, opcode, length, payload, next: p + length })
 }

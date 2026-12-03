@@ -10,6 +10,7 @@
 // key printed, Atomic, Shared and `keep`) or reach a capability or task
 // construct eval refuses before running (eval.refusal): `handled` lists
 // both, so selfhost/check.sh finds a Prim that cgen has and eval lacks.
+use builtins
 use eval_value
 use types
 
@@ -26,7 +27,7 @@ pub fn refused() -> List[Str] {
 
 // The prims `call` runs.
 pub fn here() -> List[Str] {
-    ["list_len", "array_len", "array_get", "array_contains", "array_to_list", "map_new", "map_from", "map_get", "map_contains", "map_len", "map_is_empty", "map_keys", "map_values", "map_entries", "str_len", "list_is_empty", "str_is_empty", "list_get", "list_first", "list_last", "list_contains", "list_reverse", "list_sort", "list_slice", "list_take", "list_skip", "list_join", "list_sum", "str_lines", "str_split", "str_trim", "str_contains", "str_starts_with", "str_ends_with", "str_to_upper", "str_to_lower", "str_replace", "str_parse_int", "str_parse_float", "str_slice", "str_index_of", "str_last_index_of", "str_bytes", "str_chars", "str_to_bytes", "bytes_to_str", "bytes_new", "bytes_at", "bytes_len", "bytes_is_empty", "bytes_get", "bytes_slice", "bytes_to_list", "int_range", "int_to_char", "int_min", "int_max", "int_to_str", "float_to_str", "bool_to_str", "int_to_float", "int_abs", "int_shift_right_unsigned", "int_to_int8", "fixed_to_int8", "int_to_int16", "fixed_to_int16", "int_to_int32", "fixed_to_int32", "int_to_uint8", "fixed_to_uint8", "int_to_uint16", "fixed_to_uint16", "int_to_uint32", "fixed_to_uint32", "int_to_uint64", "fixed_to_uint64", "fixed_to_int", "fixed_to_str", "fixed_to_float", "fixed_min", "fixed_max", "fixed_abs", "fixed_rotate_left", "fixed_rotate_right", "float_to_int", "float_abs", "float_sqrt", "float_to_fixed", "cap_print", "cap_write", "cap_now_ms", "cap_sleep", "cap_int", "cap_float", "cap_bytes", "cap_args", "cap_read_line", "cap_read_all"]
+    ["list_len", "array_len", "array_get", "array_contains", "array_to_list", "map_new", "map_from", "map_get", "map_contains", "map_len", "map_is_empty", "map_keys", "map_values", "map_entries", "str_len", "list_is_empty", "str_is_empty", "list_get", "list_first", "list_last", "list_contains", "list_reverse", "list_sort", "list_slice", "list_take", "list_skip", "list_join", "list_sum", "str_lines", "str_split", "str_trim", "str_contains", "str_starts_with", "str_ends_with", "str_to_upper", "str_to_lower", "str_replace", "str_parse_int", "str_parse_float", "str_slice", "str_index_of", "str_last_index_of", "str_bytes", "str_chars", "str_to_bytes", "bytes_to_str", "bytes_new", "bytes_at", "bytes_len", "bytes_is_empty", "bytes_get", "bytes_slice", "bytes_to_list", "bytes_of", "int_range", "int_to_char", "int_min", "int_max", "int_to_str", "float_to_str", "bool_to_str", "int_to_float", "int_abs", "int_shift_right_unsigned", "int_to_int8", "fixed_to_int8", "int_to_int16", "fixed_to_int16", "int_to_int32", "fixed_to_int32", "int_to_uint8", "fixed_to_uint8", "int_to_uint16", "fixed_to_uint16", "int_to_uint32", "fixed_to_uint32", "int_to_uint64", "fixed_to_uint64", "fixed_to_int", "fixed_to_str", "fixed_to_float", "fixed_min", "fixed_max", "fixed_abs", "fixed_rotate_left", "fixed_rotate_right", "float_to_int", "float_abs", "float_sqrt", "float_to_fixed", "cap_print", "cap_write", "cap_now_ms", "cap_sleep", "cap_int", "cap_float", "cap_bytes", "cap_args", "cap_read_line", "cap_read_all"]
 }
 
 // Every prim name eval knows, run or refused.
@@ -73,6 +74,94 @@ fn slice_list(xs: List[eval_value.Value], from: Int, to: Int) -> List[eval_value
         i = i + 1
     }
     out
+}
+
+// A fixed-size read of Bytes (`u32_be`), by the evaluator's own method.
+fn bytes_read(b: Bytes, name: Str, at: Int) -> eval_value.Value {
+    match name {
+        "u8" => VUInt(b.u8(at).to_int()),
+        "i8" => VInt(b.i8(at).to_int()),
+        "u16_be" => VUInt(b.u16_be(at).to_int()),
+        "u16_le" => VUInt(b.u16_le(at).to_int()),
+        "i16_be" => VInt(b.i16_be(at).to_int()),
+        "i16_le" => VInt(b.i16_le(at).to_int()),
+        "u32_be" => VUInt(b.u32_be(at).to_int()),
+        "u32_le" => VUInt(b.u32_le(at).to_int()),
+        "i32_be" => VInt(b.i32_be(at).to_int()),
+        "i32_le" => VInt(b.i32_le(at).to_int()),
+        "u64_be" => VUInt(b.u64_be(at).to_int()),
+        "u64_le" => VUInt(b.u64_le(at).to_int()),
+        "i64_be" => VInt(b.i64_be(at)),
+        "i64_le" => VInt(b.i64_le(at)),
+        _ => panic("eval: unknown read " + name),
+    }
+}
+
+// The panic a change to Bytes (ir.MBytes) would end in, natively, if any:
+// it is checked before the change, which then cannot fail.
+pub fn bytes_fault(b: Bytes, name: Str, args: List[eval_value.Value]) -> Option[Str] {
+    let n = b.len()
+    let byte = |v: eval_value.Value| {
+        let x = eval_value.int_of(v)
+        if x < 0 || x > 255 { Some("byte {x} is out of range 0 to 255") } else { None }
+    }
+    match name {
+        "push" => byte(args[0]),
+        "set" => {
+            let i = eval_value.int_of(args[0])
+            if i < 0 || i >= n { Some("index {i} is out of range for bytes of length {n}") } else { byte(args[1]) }
+        },
+        "truncate" => {
+            let k = eval_value.int_of(args[0])
+            if k < 0 || k > n { Some("cannot truncate bytes of length {n} to {k}") } else { None }
+        },
+        "reserve" => {
+            let k = eval_value.int_of(args[0])
+            if k < 0 { Some("byte count {k} is negative") } else { None }
+        },
+        _ if name.starts_with("put_") => {
+            let at = eval_value.int_of(args[0])
+            let size = match builtins.bytes_fixed().find(|f| "put_" + f.0 == name) {
+                Some((_, TFixed(_, bits))) => bits / 8,
+                _ => 8,
+            }
+            if at < 0 || at > n - size { Some("{size} bytes at offset {at} are out of range for bytes of length {n}") } else { None }
+        },
+        _ => None,
+    }
+}
+
+// A change to Bytes that bytes_fault let through, by the evaluator's own
+// method: in place when `b` is held once, as natively.
+pub fn bytes_change(b: Bytes, name: Str, args: List[eval_value.Value]) -> Bytes {
+    let mut b = b
+    let x = |i: Int| eval_value.int_of(args[i])
+    match name {
+        "push" => b.push(x(0)),
+        "push_all" => b.push_all(eval_value.bytes_of(args[0])),
+        "set" => {
+            b[x(0)] = x(1)
+        },
+        "truncate" => b.truncate(x(0)),
+        "clear" => b.clear(),
+        "reserve" => b.reserve(x(0)),
+        "put_u8" => b.put_u8(x(0), x(1).to_uint8()),
+        "put_i8" => b.put_i8(x(0), x(1).to_int8()),
+        "put_u16_be" => b.put_u16_be(x(0), x(1).to_uint16()),
+        "put_u16_le" => b.put_u16_le(x(0), x(1).to_uint16()),
+        "put_i16_be" => b.put_i16_be(x(0), x(1).to_int16()),
+        "put_i16_le" => b.put_i16_le(x(0), x(1).to_int16()),
+        "put_u32_be" => b.put_u32_be(x(0), x(1).to_uint32()),
+        "put_u32_le" => b.put_u32_le(x(0), x(1).to_uint32()),
+        "put_i32_be" => b.put_i32_be(x(0), x(1).to_int32()),
+        "put_i32_le" => b.put_i32_le(x(0), x(1).to_int32()),
+        "put_u64_be" => b.put_u64_be(x(0), x(1).to_uint64()),
+        "put_u64_le" => b.put_u64_le(x(0), x(1).to_uint64()),
+        "put_i64_be" => b.put_i64_be(x(0), x(1)),
+        "put_i64_le" => b.put_i64_le(x(0), x(1)),
+        _ => panic("eval: unknown change " + name),
+    }
+    b
 }
 
 // The built-in `name` on receiver type `rt`, with its arguments (the
@@ -165,6 +254,14 @@ pub fn call(name: Str, rt: types.Ty, args: List[eval_value.Value], io: eval_valu
             catch(|| VBytes(b.slice(lo, hi)))
         },
         "bytes_to_list" => Ok(eval_value.ints(eval_value.bytes_of(a(0)).to_list())),
+        "bytes_of" => {
+            let (v, n) = (eval_value.int_of(a(0)), eval_value.int_of(a(1)))
+            catch(|| VBytes(bytes_of(v, n)))
+        },
+        n if builtins.is_bytes_read(n) => {
+            let (b, at) = (eval_value.bytes_of(a(0)), eval_value.int_of(a(1)))
+            catch(|| bytes_read(b, n.slice(6, n.len()), at))
+        },
         "int_range" => {
             let (lo, hi) = (eval_value.int_of(a(0)), eval_value.int_of(a(1)))
             Ok(eval_value.ints(lo..<hi))

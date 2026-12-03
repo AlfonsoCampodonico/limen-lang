@@ -14,6 +14,7 @@
 // order of evaluation where it matters: OCaml evaluates the arguments of
 // a call, and so of a `sprintf`, from right to left.
 use ast
+use builtins
 use diag
 use exhaust
 use ffi
@@ -1531,6 +1532,25 @@ fn call_c(mut self: Cg, ind: Str, dst: Str, t: types.Ty, cs: ffi.CSig, args: Lis
                 },
                 [] => panic("cgen: foreign callback"),
             },
+            Bytes if p.inout => {
+                // `mut b: Bytes`: C writes into the place's own bytes, kept
+                // alive by the job of a blocking call
+                let (v, steps) = match rest {
+                    [CPlace(v, steps), ..more] => {
+                        rest = more
+                        (v, steps)
+                    },
+                    _ => panic("cgen: foreign mut argument"),
+                }
+                let (ptr, _) = self.place_ptr(ind, "r{i}_", v, steps)
+                let x = "Bytes_data_mut({ptr})"
+                if cs.blocking {
+                    fields.push(("m{i}", "void *", "({x}, (void *)w_block_keep(&j_->h, *{ptr}))"))
+                    cargs.push("j->m{i}")
+                } else {
+                    cargs.push(x)
+                }
+            },
             ty if p.inout => {
                 let (v, steps) = match rest {
                     [CPlace(v, steps), ..more] => {
@@ -1589,8 +1609,12 @@ fn call_c(mut self: Cg, ind: Str, dst: Str, t: types.Ty, cs: ffi.CSig, args: Lis
     }
     let mut ptys: List[Str] = []
     for p in cs.params.take(fixed) {
-        let pt = self.ffi_ctype(p.cty)
-        ptys.push(pt + if p.out || p.inout { " *" } else { "" })
+        if p.inout && p.cty == Bytes {
+            ptys.push("void *")
+        } else {
+            let pt = self.ffi_ctype(p.cty)
+            ptys.push(pt + if p.out || p.inout { " *" } else { "" })
+        }
     }
     let rt = self.ffi_ctype(cs.ret)
     let proto = "{rt} (*)({if ptys.is_empty() { "void" } else { ptys.join(", ") + if cs.fixed.is_some() { ", ..." } else { "" } }})"
@@ -1944,6 +1968,8 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
         ("bytes_get", _) => self.opt_from(ind, dst, t, "{arg(1)} >= 0 && {arg(1)} < ({arg(0)})->len", "(int64_t)(unsigned char)({arg(0)})->data[{arg(1)}]"),
         ("bytes_slice", _) => self.set(ind, dst, "Str_slice({arg(0)}, {arg(1)}, {arg(2)})"),
         ("bytes_to_list", _) => self.set(ind, dst, "Str_bytes({arg(0)})"),
+        ("bytes_of", _) => self.set(ind, dst, "Bytes_of({arg(0)}, {arg(1)}, {self.where(sp)})"),
+        (n, TBytes) if builtins.is_bytes_read(n) => self.set(ind, dst, "Bytes_{n.slice(6, n.len())}({arg(0)}, {arg(1)}, {self.where(sp)})"),
         ("int_range", _) => self.set(ind, dst, "L_Int_range({arg(0)}, {arg(1)})"),
         ("int_to_char", _) => self.set(ind, dst, "Int_to_char({arg(0)})"),
         ("int_min", _) => self.set(ind, dst, "({arg(0)} < {arg(1)} ? {arg(0)} : {arg(1)})"),
@@ -2866,6 +2892,28 @@ fn mutate(mut self: Cg, ind: Str, v: ir.Var, steps: List[ir.Step], m: ir.Mutatio
             let ka = self.atom(k)
             let n = self.cname(t)
             self.line(ind, "  {n}_remove({p}, {ka});")
+        },
+        MBytes(name, xs, sp) => {
+            // the arguments are borrowed: a retained one is passed as it
+            // is, a moved one is released after
+            let mut args = [p]
+            for x in xs {
+                args.push(match x {
+                    VDup(w) => var(w),
+                    _ => self.atom(x),
+                })
+            }
+            args.push(self.where(sp))
+            self.line(ind, "  Bytes_{name}({args.join(", ")});")
+            for x in xs {
+                match x {
+                    V(w) if !is_scalar(w.ty) => {
+                        let n = self.cname(w.ty)
+                        self.line(ind, "  {n}_drop({var(w)});")
+                    },
+                    _ => {},
+                }
+            }
         },
     }
     self.line(ind, "}")

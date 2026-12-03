@@ -204,6 +204,7 @@ and fwd_stmt ~refs (a : ann) owned ~brk ~cont : stmt list * S.t =
       | MPush _, [ x ] -> MPush x
       | MRemove _, [ x ] -> MRemove x
       | MPut _, [ k; x ] -> MPut (k, x)
+      | MBytes (n, _, sp), xs -> MBytes (n, xs, sp)
       | _ -> failwith "mutate atoms"
     in
     after (Mutate (v, steps, m)) o

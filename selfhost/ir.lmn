@@ -184,12 +184,16 @@ pub enum Mutation {
     MPut(Atom, Atom),
     // a map: key
     MRemove(Atom),
+    // Bytes: a method that changes them (`push`, `put_u32_be`, ...) or
+    // "set" for `b[i] = x`, with its arguments, which it borrows
+    MBytes(Str, List[Atom], ast.Span),
 }
 
 pub fn mut_atoms(m: Mutation) -> List[Atom] {
     match m {
         MSet(a) | MPush(a) | MRemove(a) => [a],
         MPut(k, v) => [k, v],
+        MBytes(_, xs, _) => xs,
     }
 }
 

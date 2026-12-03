@@ -1173,6 +1173,17 @@ fn builtin_call(mut st: env.State, cx: env.Cx, fx: env.Fx, n: Str, args: List[as
             }
             Some(TBytes)
         },
+        // bytes_of(0, 4096): that many copies of one byte
+        "bytes_of" => {
+            match args {
+                [a, b] => {
+                    expect(mut st, cx, fx, a, TInt)
+                    expect(mut st, cx, fx, b, TInt)
+                },
+                _ => wrong_count(mut st, cx, fx, args, sp, "`bytes_of` takes 2 arguments, a byte from 0 to 255 and a length"),
+            }
+            Some(TBytes)
+        },
         "map" => {
             let k = st.fresh()
             let v = st.fresh()
@@ -1525,7 +1536,7 @@ fn method_arity(mut st: env.State, cx: env.Cx, file: Int, t: types.Ty, name: Str
             found
         },
         // they change the receiver
-        TList(_) | TMap(..) if name == "push" || name == "remove" => None,
+        t if builtins.mutator(name, t) => None,
         _ => builtins.find(rt, TErr, name).map(|m| m.params.len()),
     }
     arity
@@ -2137,7 +2148,7 @@ fn builtin_method_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, r
         ("sum", TList(a)) => {
             st.unify_at(recv.span, TInt, a)
         },
-        ("push", TList(_)) | ("remove", TMap(..)) => {
+        _ if builtins.mutator(name, rt) => {
             check_place(mut st, cx, fx, recv)
         },
         _ => {},
@@ -2160,7 +2171,7 @@ fn builtin_method_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, r
         }
     }
     match (name, rt) {
-        ("push", TList(_)) | ("remove", TMap(..)) => {
+        _ if builtins.mutator(name, rt) => {
             mut_overlap(mut st, Some(recv), args)
         },
         _ => {},
@@ -2336,14 +2347,15 @@ fn check_place(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) {
 }
 
 // What cannot be changed in place even though it is a place: the target of
-// an assignment or a `mut` argument, after it is checked.
-fn check_target(mut st: env.State, lhs: ast.Expr) {
+// an assignment (`assign`) or a `mut` argument, after it is checked. A byte
+// of Bytes is assigned to, but is not a place to pass.
+fn check_target(mut st: env.State, lhs: ast.Expr, assign: Bool) {
     match st.desc(lhs) {
         EBlock(_) => {
             st.report(diag.error("E0209", lhs.span, "a method cannot be assigned to"))
         },
-        EIndex(b, _) if st.repr(st.type_of(b)) == TBytes => {
-            let d = diag.error("E0209", lhs.span, "`Bytes` cannot be changed in place").note("build a new value: `b.slice(0, i) + bytes([x]) + b.slice(i + 1, b.len())`")
+        EIndex(b, _) if st.repr(st.type_of(b)) == TBytes && !assign => {
+            let d = diag.error("E0209", lhs.span, "a byte of `Bytes` cannot be passed as `mut`").note("assign it instead: `b[i] = x`")
             st.report(d)
         },
         _ => {},
@@ -2439,7 +2451,7 @@ fn check_method_args(mut st: env.State, cx: env.Cx, fx: env.Fx, key: Str, name: 
 fn check_mut_arg(mut st: env.State, cx: env.Cx, fx: env.Fx, a: ast.Expr, x: ast.Expr, p: types.Ty) {
     check_place(mut st, cx, fx, x)
     let t = check_expr(mut st, cx, fx, x)
-    check_target(mut st, x)
+    check_target(mut st, x, false)
     let ok = st.unify(p, t)
     if !ok {
         st.report(diag.error("E0201", x.span, "a `mut` argument must have exactly the parameter's type: expected `{st.show(p)}`, found `{st.show(t)}`"))
@@ -2462,11 +2474,11 @@ fn mut_receiver_if(mut st: env.State, cx: env.Cx, fx: env.Fx, is_mut: Bool, recv
         // check already wrapped it
         EMut(x) => {
             check_place(mut st, cx, fx, x)
-            check_target(mut st, x)
+            check_target(mut st, x, false)
         },
         d => {
             check_place(mut st, cx, fx, recv)
-            check_target(mut st, recv)
+            check_target(mut st, recv, false)
             let inner = st.node(d, recv.span)
             st.set_type(inner, st.type_of(recv))
             st.set_inst(inner, st.inst_of(recv))
@@ -2563,10 +2575,7 @@ fn place_at(st: env.State, x: ast.Expr, written: Bool) -> List[Changed] {
 }
 
 fn changes_receiver(st: env.State, r: ast.Expr, m: Str) -> Bool {
-    match (m, st.repr(st.type_of(r))) {
-        ("push", TList(_)) | ("remove", TMap(..)) => true,
-        _ => false,
-    }
+    builtins.mutator(m, st.repr(st.type_of(r)))
 }
 
 // The places call `e` changes itself, in written order.
@@ -3779,7 +3788,7 @@ fn check_stmt(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Stmt) -> (Bool, 
                 let t = check_expr(mut st, cx, fx, lhs)
                 t
             }
-            check_target(mut st, lhs)
+            check_target(mut st, lhs, true)
             expect(mut st, cx, fx, rhs, lt)
             (false, fx)
         },

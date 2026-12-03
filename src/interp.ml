@@ -100,6 +100,7 @@ type value =
   | VBuf of buf
       (* a list being built or updated in a variable: only ever in a
          variable's cell, never a value anywhere else (see settle) *)
+  | VBBuf of bbuf (* the same for Bytes *)
   | VStruct of string * (string * value) list
   | VEnum of string * string * value list
   | VClosure of string list * expr * env
@@ -178,6 +179,10 @@ and scope = { mutable vars : (string * value ref) list }
    it in place instead of copying the list each time. Elements 0 to len - 1
    are the list. *)
 and buf = { mutable items : value array; mutable len : int }
+
+(* Bytes a variable owns, with room to grow: `push`, `b[i] = x` and the
+   other changes write into it. Bytes 0 to bl - 1 are the value. *)
+and bbuf = { mutable bb : Bytes.t; mutable bl : int }
 
 exception Return of value
 exception Break_
@@ -486,6 +491,7 @@ let rec find_var env n =
    becomes an ordinary list (and stays one in the cell, so the next change
    copies it first: other holders of the value never see a change). *)
 let settle_buf b = VList (if Array.length b.items = b.len then b.items else Array.sub b.items 0 b.len)
+let settle_bbuf b = VBytes (Bytes.sub_string b.bb 0 b.bl)
 
 (* A `mut` argument that is a field of a struct variable (`mut s.items`)
    leaves its list's buffer in the struct, so the next such call changes it
@@ -494,11 +500,12 @@ let settle_buf b = VList (if Array.length b.items = b.len then b.items else Arra
    Set once such a buffer is stored, so struct reads look for one only then. *)
 let nested_bufs = ref false
 
-let rec holds_buf = function VBuf _ -> true | VStruct (_, fs) -> List.exists (fun (_, x) -> holds_buf x) fs | _ -> false
+let rec holds_buf = function VBuf _ | VBBuf _ -> true | VStruct (_, fs) -> List.exists (fun (_, x) -> holds_buf x) fs | _ -> false
 
 let rec settle_deep v =
   match v with
   | VBuf b -> settle_buf b
+  | VBBuf b -> settle_bbuf b
   | VStruct (n, fs) when holds_buf v -> VStruct (n, List.map (fun (k, x) -> (k, settle_deep x)) fs)
   | v -> v
 
@@ -506,6 +513,10 @@ let settle r =
   match !r with
   | VBuf b ->
     let v = settle_buf b in
+    r := v;
+    v
+  | VBBuf b ->
+    let v = settle_bbuf b in
     r := v;
     v
   | VStruct _ as v when !nested_bufs && holds_buf v ->
@@ -659,6 +670,109 @@ let wrap bits n = if bits = 64 then n else Int64.logand n (Int64.sub (Int64.shif
 (* The low [bits] bits of [n] as a signed value of that many bits,
    sign-extended: a signed value wraps in two's complement. *)
 let sext bits n = if bits = 64 then n else Int64.shift_right (Int64.shift_left n (64 - bits)) (64 - bits)
+
+(* The bytes a variable is changing, read without settling them. *)
+let peek_bytes env (e : Ast.expr) = match e.edesc with EVar n -> (match find_var env n with Some { contents = VBBuf b } -> Some b | _ -> None) | _ -> None
+
+(* The variable's cell as bytes it can change in place, made so if needed. *)
+let own_bytes r =
+  match !r with
+  | VBBuf b -> b
+  | VBytes s ->
+    let n = String.length s in
+    let b = { bb = Bytes.create (max 16 (2 * n)); bl = n } in
+    Bytes.blit_string s 0 b.bb 0 n;
+    r := VBBuf b;
+    b
+  | _ -> failwith "internal: not bytes"
+
+(* Room for [need] bytes, doubling. *)
+let bytes_grow b need =
+  if need > Bytes.length b.bb then begin
+    let nb = Bytes.create (max need (max 16 (2 * Bytes.length b.bb))) in
+    Bytes.blit b.bb 0 nb 0 b.bl;
+    b.bb <- nb
+  end
+
+let byte_of v sp =
+  match v with
+  | VInt n when n >= 0L && n <= 255L -> Char.chr (Int64.to_int n)
+  | VInt n -> raise (Panic (Core.msg_byte_range n, sp))
+  | _ -> failwith "internal: a byte"
+
+(* A fixed-size integer method of Bytes (`u32_be`, `i8`): signed, bits,
+   big-endian. *)
+let fixed_spec name =
+  match List.assoc_opt name Check.bytes_fixed with
+  | Some t ->
+    let s, bits = match t with Types.TFixed (s, b) -> (s, b) | _ -> (true, 64) in
+    Some (s, bits, not (String.ends_with ~suffix:"_le" name))
+  | None -> None
+
+let check_span at n len sp = if at < 0L || at > Int64.of_int (len - n) then raise (Panic (Core.msg_bytes_span at n len, sp))
+
+(* The reads of Bytes, on [len] bytes of [s] (a variable's buffer is read
+   in place); None for the other methods. *)
+let bytes_read s len name args sp =
+  match (name, args) with
+  | "len", [] -> Some (VInt (Int64.of_int len))
+  | "is_empty", [] -> Some (VBool (len = 0))
+  | "get", [ VInt i ] ->
+    Some (if i >= 0L && i < Int64.of_int len then VEnum ("Option", "Some", [ VInt (Int64.of_int (Char.code s.[Int64.to_int i])) ]) else VEnum ("Option", "None", []))
+  | _, [ VInt at ] -> (
+    match fixed_spec name with
+    | Some (signed, bits, be) ->
+      let n = bits / 8 in
+      check_span at n len sp;
+      let a = Int64.to_int at in
+      let x = ref 0L in
+      for i = 0 to n - 1 do
+        let k = if be then a + i else a + n - 1 - i in
+        x := Int64.logor (Int64.shift_left !x 8) (Int64.of_int (Char.code s.[k]))
+      done;
+      Some (if signed then (if bits = 64 then VInt !x else VSInt (bits, sext bits !x)) else VUInt (bits, !x))
+    | None -> None)
+  | _ -> None
+
+(* A change to bytes a variable owns: a method of Bytes_mutators, or "set"
+   for `b[i] = x`. Checks come first, so a panic leaves them as they were. *)
+let bytes_change b name args sp =
+  match (name, args) with
+  | "push", [ v ] ->
+    let c = byte_of v sp in
+    bytes_grow b (b.bl + 1);
+    Bytes.set b.bb b.bl c;
+    b.bl <- b.bl + 1
+  | "push_all", [ VBytes x ] ->
+    let n = String.length x in
+    bytes_grow b (b.bl + n);
+    Bytes.blit_string x 0 b.bb b.bl n;
+    b.bl <- b.bl + n
+  | "set", [ VInt i; v ] ->
+    if i < 0L || i >= Int64.of_int b.bl then raise (Panic (Core.msg_bytes_index i b.bl, sp));
+    let c = byte_of v sp in
+    Bytes.set b.bb (Int64.to_int i) c
+  | "truncate", [ VInt n ] ->
+    if n < 0L || n > Int64.of_int b.bl then raise (Panic (Core.msg_bytes_truncate n b.bl, sp));
+    b.bl <- Int64.to_int n
+  | "clear", [] -> b.bl <- 0
+  | "reserve", [ VInt n ] ->
+    if n < 0L then raise (Panic (Core.msg_bytes_count n, sp));
+    bytes_grow b (b.bl + Int64.to_int n)
+  | _, [ VInt at; x ] when String.starts_with ~prefix:"put_" name -> (
+    match fixed_spec (String.sub name 4 (String.length name - 4)) with
+    | Some (_, bits, be) ->
+      let n = bits / 8 in
+      check_span at n b.bl sp;
+      let a = Int64.to_int at in
+      let x = ref (match x with VInt v | VUInt (_, v) | VSInt (_, v) -> v | _ -> failwith "internal: put") in
+      for i = 0 to n - 1 do
+        let k = if be then a + n - 1 - i else a + i in
+        Bytes.set b.bb k (Char.chr (Int64.to_int (Int64.logand !x 255L)));
+        x := Int64.shift_right_logical !x 8
+      done
+    | None -> failwith "internal: put")
+  | _ -> failwith ("internal: bytes " ^ name)
 
 let ubinop bits op x y sp =
   let u v = VUInt (bits, wrap bits v) in
@@ -1460,6 +1574,11 @@ module Foreign = struct
   external call_var : nativeint -> int -> carg array -> float array -> int -> int * int64 array * int64 array = "limen_ffi_call_var"
   external abi_kind : unit -> int = "limen_ffi_abi"
   external is_young : string -> bool = "limen_ffi_is_young" [@@noalloc]
+  external buf_addr : (int, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t -> nativeint = "limen_ffi_buf_addr"
+
+  (* The buffers of `mut b: Bytes` arguments to blocking calls whose task
+     was cancelled: C may still write to them, so they are never freed. *)
+  let abandoned_bufs = ref []
   external cb_take : bool -> int = "limen_ffi_cb_take"
   external cb_free : bool -> int -> unit = "limen_ffi_cb_free"
   external cb_addr : bool -> int -> nativeint = "limen_ffi_cb_addr"
@@ -1961,6 +2080,9 @@ module Foreign = struct
     | "limen", args -> runtime_helper cs.sym args sp
     | _ ->
     let taken = ref [] in
+    (* `mut b: Bytes`: C writes into a copy outside the OCaml heap (which
+       may move while C runs), read back after the call; in order *)
+    let bufs = ref [] in
     let release () =
       List.iter (fun (pool, k) -> cb_free pool k; Hashtbl.remove cb_handlers ((if pool then 32 else 0) + k)) !taken;
       taken := []
@@ -1970,6 +2092,12 @@ module Foreign = struct
       match (ps, args) with
       | [], _ -> []
       | (p : Ffi.param) :: ps, _ when p.out -> Word AOut :: conv ps args
+      | (p : Ffi.param) :: ps, VBytes s :: args when p.inout && p.cty = Ffi.Bytes ->
+        let n = String.length s in
+        let ba = Bigarray.Array1.create Bigarray.int8_unsigned Bigarray.c_layout (max 1 n) in
+        String.iteri (fun i c -> ba.{i} <- Char.code c) s;
+        bufs := (ba, n) :: !bufs;
+        Word (AInt (Int64.of_nativeint (buf_addr ba))) :: conv ps args
       | (p : Ffi.param) :: ps, a :: args when p.inout ->
         (* `mut p`: a pointer to slots holding the place's value, read back
            after the call *)
@@ -2041,7 +2169,7 @@ module Foreign = struct
         if job = 0n then raise (Panic ("foreign: cannot start a thread for a blocking call", sp));
         let s = { fd = (Obj.magic fd : Unix.file_descr); shut = false; reading = false; writing = false; tls = Tls.Plain; client = None } in
         (try wait_until ~io:(s, false) ~cancellable:(not !current.unwinding) (fun () -> job_done job)
-         with e -> job_abandon job; raise e);
+         with e -> job_abandon job; abandoned_bufs := !bufs @ !abandoned_bufs; raise e);
         job_finish job
       | None ->
         let ints, floats = place ~sret cargs in
@@ -2083,6 +2211,7 @@ module Foreign = struct
     (* the out slots, then each `mut` parameter's slots, in order *)
     let k = ref 0 in
     let inouts = ref [] in
+    let bufs = ref (List.rev !bufs) in
     let outs =
       List.filter_map
         (fun (p : Ffi.param) ->
@@ -2097,6 +2226,10 @@ module Foreign = struct
                 for i = 0 to nw - 1 do Bytes.set_int64_le b (8 * i) outs.(!k + i) done;
                 k := !k + nw;
                 struct_of_bytes n fs b
+              | Ffi.Bytes -> (
+                match !bufs with
+                | (ba, n) :: rest -> bufs := rest; VBytes (String.init n (fun i -> Char.chr ba.{i}))
+                | [] -> failwith "internal: a foreign `mut` Bytes")
               | t -> incr k; of_raw t outs.(!k - 1)
             in
             inouts := v :: !inouts;
@@ -2426,6 +2559,25 @@ let rec eval rt env e : value =
     place_set rt root path (fun cur ->
         match cur () with VMap mv -> VMap { mv with m = KM.remove k mv.m } | _ -> failwith "internal: remove");
     VUnit
+  | EMethod ({ edesc = EVar n; _ }, name, _, args)
+    when (match find_var env n with Some { contents = VBytes _ | VBBuf _ } -> List.mem name Check.bytes_mutators | _ -> false) ->
+    (* in place, in bytes this variable owns; the arguments first, since
+       they may read the variable *)
+    let avs = List.map (eval rt env) args in
+    bytes_change (own_bytes (Option.get (find_var env n))) name avs e.espan;
+    VUnit
+  | EMethod (recv, name, _, args) when Types.repr recv.ety = TBytes && List.mem name Check.bytes_mutators ->
+    (* the place first, then the arguments *)
+    let root, path = place rt env recv in
+    let avs = List.map (eval rt env) args in
+    place_set rt root path (fun cur ->
+        match cur () with
+        | VBytes x ->
+          let b = { bb = Bytes.of_string x; bl = String.length x } in
+          bytes_change b name avs e.espan;
+          settle_bbuf b
+        | _ -> failwith "internal: a bytes change");
+    VUnit
   | EMethod ({ edesc = EVar n; _ }, "push", _, [ arg ]) when (match find_var env n with Some { contents = VList _ | VBuf _ } -> true | _ -> false) ->
     (* in place, growing by doubling; the argument first, since it may read
        the list (which turns it back into an ordinary one) *)
@@ -2448,6 +2600,13 @@ let rec eval rt env e : value =
     VUnit
   | EMethod ({ edesc = EVar en; _ }, name, _, args) when find_var env en = None && Hashtbl.mem rt.enums en ->
     apply rt (ctor_value rt en name) (List.map (eval rt env) args) e.espan
+  | EMethod (recv, name, _, args) when peek_bytes env recv <> None && name <> "slice" && name <> "to_list" && name <> "to_str" ->
+    (* a read of bytes being changed in place, without settling them *)
+    let avs = List.map (eval rt env) args in
+    let b = Option.get (peek_bytes env recv) in
+    (match bytes_read (Bytes.unsafe_to_string b.bb) b.bl name avs e.espan with
+     | Some v -> v
+     | None -> call_method rt (settle_bbuf b) name avs e.espan)
   | EMethod (recv, name, _, args) -> (
     match peek env recv with
     | Some b when name = "len" && args = [] -> VInt (Int64.of_int b.len)
@@ -2476,6 +2635,13 @@ let rec eval rt env e : value =
   | EField ({ edesc = EVar en; _ }, name, _) when find_var env en = None && Hashtbl.mem rt.enums en ->
     ctor_value rt en name
   | EField (recv, name, _) -> field rt (eval rt env recv) name
+  | EIndex (a, i) when peek_bytes env a <> None -> (
+    match eval rt env i with
+    | VInt k ->
+      let b = Option.get (peek_bytes env a) in
+      if k < 0L || k >= Int64.of_int b.bl then raise (Panic (Core.msg_bytes_index k b.bl, e.espan));
+      vint (Char.code (Bytes.get b.bb (Int64.to_int k)))
+    | _ -> failwith "internal: index")
   | EIndex (a, i) when peek env a <> None -> (
     let b = Option.get (peek env a) in
     match eval rt env i with
@@ -2707,7 +2873,7 @@ and eval_var rt env n sp =
         if n = "panic" then VPanicFn
         else if n = "channel" then VChanFn
         else if n = "atomic" || n = "shared" then VBuiltin n
-        else if n = "assert" || n = "assert_eq" || n = "map" || n = "catch" || n = "bytes" || n = "keep" then VBuiltin n
+        else if n = "assert" || n = "assert_eq" || n = "map" || n = "catch" || n = "bytes" || n = "bytes_of" || n = "keep" then VBuiltin n
         else raise (Panic ("internal: unbound name " ^ n, sp)))
 
 and ctor_value rt en vn =
@@ -2777,6 +2943,13 @@ and apply rt fv args sp =
              | VInt n -> raise (Panic (Core.msg_byte_range n, sp))
              | _ -> failwith "internal: bytes"))
     | _ -> failwith "internal: bytes")
+  | VBuiltin "bytes_of" -> (
+    match args with
+    | [ v; VInt n ] ->
+      let c = byte_of v sp in
+      if n < 0L then raise (Panic (Core.msg_bytes_count n, sp));
+      VBytes (String.make (Int64.to_int n) c)
+    | _ -> failwith "internal: bytes_of")
   | VBuiltin "map" -> (
     match args with
     | [] -> VMap empty_map
@@ -2925,6 +3098,12 @@ and place_change rt v path g =
       let arr' = Array.copy arr in
       arr'.(Int64.to_int i) <- place_change rt arr.(Int64.to_int i) rest g;
       VList arr'
+    | VBytes x, VInt i when rest = [] ->
+      (* a byte: `s.data[i] = v` *)
+      let b = { bb = Bytes.of_string x; bl = String.length x } in
+      if i < 0L || i >= Int64.of_int b.bl then raise (Panic (Core.msg_bytes_index i b.bl, sp));
+      bytes_change b "set" [ k; g (fun () -> vint (Char.code x.[Int64.to_int i])) ] sp;
+      settle_bbuf b
     | _ -> failwith "internal: a place's index")
 
 (* Pure: no task, select or channel anywhere it can reach, no C function,
@@ -3025,6 +3204,10 @@ and exec rt env s =
 and assign rt env lhs v =
   match lhs.edesc with
   | EVar n -> ( match find_var env n with Some r -> r := v | None -> failwith "internal: assign")
+  | EIndex ({ edesc = EVar n; _ }, i) when (match find_var env n with Some { contents = VBytes _ | VBBuf _ } -> true | _ -> false) ->
+    (* in place, in bytes this variable owns *)
+    let k = eval rt env i in
+    bytes_change (own_bytes (Option.get (find_var env n))) "set" [ k; v ] lhs.espan
   | EIndex ({ edesc = EVar n; _ }, i) when (match find_var env n with Some { contents = VList _ | VBuf _ } -> true | _ -> false) -> (
     (* in place, in a list this variable owns *)
     match eval rt env i with
@@ -3208,6 +3391,7 @@ and call_method rt v name args sp =
     VBytes (String.sub b lo (hi - lo))
   | VBytes b, "to_list", [] -> VList (Array.init (String.length b) (fun i -> vint (Char.code b.[i])))
   | VBytes b, "to_str", [] -> VStr b
+  | VBytes b, name, args when bytes_read b (String.length b) name args sp <> None -> Option.get (bytes_read b (String.length b) name args sp)
   | VStr s, "bytes", [] -> VList (Array.init (String.length s) (fun i -> vint (Char.code s.[i])))
   | VInt n, "to_char", [] -> VStr (Core.of_code n)
   | VInt a, "min", [ VInt b ] -> VInt (min a b)
