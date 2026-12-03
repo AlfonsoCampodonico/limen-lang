@@ -110,6 +110,7 @@ let rec cname c t =
       c.types <- c.types @ [ t ];
       n)
   | TParam _ | TVar _ | TErr | TLen _ -> failwith ("cgen: non-concrete type " ^ show t)
+  | TMut _ -> failwith ("internal: the C backend does not yet pass `mut` parameters of function values: " ^ show t)
 
 let ctype c t =
   match t with

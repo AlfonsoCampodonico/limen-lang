@@ -183,8 +183,12 @@ and parse_type1 st : ty_expr =
     need_sym st "(";
     let ps =
       comma_list st ")" (fun st ->
-          refuse_mut st "a function type cannot have a `mut` parameter";
-          parse_type st)
+          if is_kw st "mut" then begin
+            let m = advance st in
+            let t = parse_type st in
+            { tdesc = TyMut t; tspan = merge m.span t.tspan }
+          end
+          else parse_type st)
     in
     (* `fn(A)` returns nothing, as a function declared without `->` does:
        its result is `()`, with an empty span after the `)` so the
@@ -416,6 +420,21 @@ and starts_trailing st ns =
     false
   end
 
+(* A closure parameter: `x`, `x: T`, or `mut x: T`, whose type is then
+   `TyMut T` (a `mut` one must say its type). *)
+and closure_param st =
+  let m = if is_kw st "mut" then Some (advance st) else None in
+  let n, sp = expect_ident st in
+  match m with
+  | Some mt ->
+    if not (is_sym st ":") then raise (Diag.Fatal (Diag.make "E0003" (merge mt.span sp) "a `mut` closure parameter needs its type"));
+    skip st;
+    let t = parse_type st in
+    (n, Some { tdesc = TyMut t; tspan = merge mt.span t.tspan }, sp)
+  | None ->
+    let ty = if accept_sym st ":" then Some (parse_type st) else None in
+    (n, ty, sp)
+
 (* `f(a) { |x| ... }`: a closure written after the call's parentheses, passed
    as its last argument. [] when there is none. *)
 and trailing_closure st ns =
@@ -426,11 +445,7 @@ and trailing_closure st ns =
       | SYM "||" -> skip st; []
       | SYM "|" ->
         skip st;
-        comma_list st "|" (fun st ->
-            refuse_mut st "a closure cannot take a `mut` parameter";
-            let n, sp = expect_ident st in
-            let ty = if accept_sym st ":" then Some (parse_type st) else None in
-            (n, ty, sp))
+        comma_list st "|" closure_param
       | _ -> []
     in
     let b = parse_block_body st lb in
@@ -491,11 +506,7 @@ and parse_primary st ns =
   | SYM "|" ->
     skip st;
     let params =
-      comma_list st "|" (fun st ->
-          refuse_mut st "a closure cannot take a `mut` parameter";
-          let n, sp = expect_ident st in
-          let ty = if accept_sym st ":" then Some (parse_type st) else None in
-          (n, ty, sp))
+      comma_list st "|" closure_param
     in
     let body = parse_expr st in
     mk (EClosure (params, body)) (merge sp body.espan)
@@ -1263,6 +1274,7 @@ let parse_item st =
     let name, nsp = expect_ident st in
     let gen = parse_generics st in
     need_sym st "{";
+    let mut_self = ref [] in
     let methods =
       comma_list st "}" (fun st ->
           ignore (apply_attrs st PIfaceMethod (parse_attrs st));
@@ -1270,7 +1282,7 @@ let parse_item st =
           skip st;
           let m, msp = expect_ident st in
           need_sym st "(";
-          refuse_mut st "an interface method cannot take a `mut` parameter";
+          if is_kw st "mut" then (skip st; mut_self := m :: !mut_self);
           let selft = peek st in
           (match selft.tok with
            | IDENT "self" -> skip st
@@ -1278,16 +1290,17 @@ let parse_item st =
           let params =
             if accept_sym st "," then
               comma_list st ")" (fun st ->
-                  refuse_mut st "an interface method cannot take a `mut` parameter";
+                  let pm = is_kw st "mut" in
+                  if pm then skip st;
                   let pn, psp = expect_ident st in
                   need_sym st ":";
-                  { prm_name = pn; prm_span = psp; prm_ty = parse_type st; prm_default = None; prm_mut = false })
+                  { prm_name = pn; prm_span = psp; prm_ty = parse_type st; prm_default = None; prm_mut = pm })
             else (need_sym st ")"; [])
           in
           let ret = if accept_sym st "->" then Some (parse_type st) else None in
           (m, msp, params, ret))
     in
-    IIface { if_name = name; if_span = nsp; if_gen = gen; if_methods = methods; if_pub = false; if_deprecated = None }
+    IIface { if_name = name; if_span = nsp; if_gen = gen; if_methods = methods; if_mut_self = List.rev !mut_self; if_pub = false; if_deprecated = None }
   | IDENT "type" when (match next st with IDENT _ -> true | _ -> false) ->
     (* `type` is a word only here, so it stays usable as a name elsewhere *)
     skip st;
@@ -1357,8 +1370,7 @@ let parse_foreign st =
                end
                else begin
                  incr count;
-                 refuse_mut st "a foreign function cannot take a `mut` parameter";
-                 Some (parse_param ~mut_ok:false st)
+                 Some (parse_param ~mut_ok:true st)
                end))
       in
       List.iter

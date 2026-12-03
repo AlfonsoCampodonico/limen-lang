@@ -183,6 +183,14 @@ let rec ty (t : ty_expr) =
   (* `fn(A)`, written without a result: the parser gives its `()` an empty span *)
   | TyFn (ps, { tdesc = TyUnit; tspan }) when tspan.lo = tspan.hi -> "fn(" ^ String.concat ", " (List.map ty ps) ^ ")"
   | TyFn (ps, r) -> "fn(" ^ String.concat ", " (List.map ty ps) ^ ") -> " ^ ty r
+  | TyMut t -> "mut " ^ ty t
+
+(* A closure parameter: `x`, `x: T` or `mut x: T`. *)
+let closure_param (n, t, _) =
+  match t with
+  | Some { tdesc = TyMut t; _ } -> "mut " ^ n ^ ": " ^ ty t
+  | Some t -> n ^ ": " ^ ty t
+  | None -> n
 
 let escape s =
   let b = Buffer.create (String.length s) in
@@ -487,7 +495,7 @@ and expr_inner c ind e =
     if ps = [] then add c "||"
     else
       add c
-        ("|" ^ String.concat ", " (List.map (fun (n, t, _) -> match t with Some t -> n ^ ": " ^ ty t | None -> n) ps) ^ "|");
+        ("|" ^ String.concat ", " (List.map closure_param ps) ^ "|");
     if comment_in c e.espan.lo body.espan.lo then begin
       (* the body on the next line, after the comment *)
       let after_params = List.fold_left (fun h (_, t, (sp : Span.t)) -> max h (match t with Some t -> t.tspan.hi | None -> sp.hi)) e.espan.lo ps in
@@ -537,7 +545,7 @@ and call_args c ind lo hi args =
     add c " ";
     let params =
       if ps = [] then ""
-      else "|" ^ String.concat ", " (List.map (fun (n, t, _) -> match t with Some t -> n ^ ": " ^ ty t | None -> n) ps) ^ "|"
+      else "|" ^ String.concat ", " (List.map closure_param ps) ^ "|"
     in
     block c ind ~params b
   | _ -> plain args hi
@@ -731,7 +739,7 @@ let item c (it : item) =
       (fun (m, (msp : Span.t), ps, r) ->
         ignore (leading c 4 ~prev:!prev msp.lo);
         new_line c 4;
-        let params = "self" :: List.map (fun p -> p.prm_name ^ ": " ^ ty p.prm_ty) ps in
+        let params = (if List.mem m i.if_mut_self then "mut self" else "self") :: List.map (fun p -> (if p.prm_mut then "mut " else "") ^ p.prm_name ^ ": " ^ ty p.prm_ty) ps in
         add c ("fn " ^ m ^ "(" ^ String.concat ", " params ^ ")" ^ match r with Some t -> " -> " ^ ty t | None -> "");
         let hi = match r with Some t -> t.tspan.hi | None -> ( match List.rev ps with p :: _ -> p.prm_ty.tspan.hi + 1 | [] -> msp.hi) in
         trailing c hi;
@@ -834,7 +842,7 @@ let item c (it : item) =
 
 (* A `foreign "lib" { ... }` block: its declarations are consecutive items. *)
 let foreign_sig (d : fn_decl) =
-  let params = List.map (fun p -> p.prm_name ^ ": " ^ ty p.prm_ty) d.fn_params in
+  let params = List.map (fun p -> (if p.prm_mut then "mut " else "") ^ p.prm_name ^ ": " ^ ty p.prm_ty) d.fn_params in
   let fo = Option.get d.fn_foreign in
   (* a variadic function's `...` goes back among its parameters *)
   let params =

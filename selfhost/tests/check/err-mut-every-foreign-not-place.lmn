@@ -1,0 +1,9 @@
+foreign "c" {
+    fn frexp(x: Float, mut exp: Int32) -> Float
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let e = 0
+    let m = frexp(root.foreign, 8.0, mut e)
+}

@@ -1,0 +1,23 @@
+interface Counter {
+    fn bump(mut self, mut by: Int)
+    fn get(self) -> Int
+}
+
+foreign "c" {
+    fn frexp(x: Float, mut exp: Int32) -> Float
+}
+
+fn apply(f: fn(mut Int, Int), mut n: Int) {
+    f(mut n, 1)
+}
+
+fn add(mut n: Int, by: Int) {
+    n = n + by
+}
+
+fn uses() {
+    let mut n = 0
+    apply(add, mut n)
+    let g = |mut a: Int, b: Int| { a = a + b }
+    apply(g, mut n)
+}

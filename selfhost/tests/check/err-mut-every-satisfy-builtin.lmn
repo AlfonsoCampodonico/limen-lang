@@ -1,0 +1,10 @@
+interface Size {
+    fn len(mut self) -> Int
+}
+
+fn f[T: Size](t: T) {}
+
+fn main(root: Root) {
+    let out = root.stdout
+    f([1])
+}

@@ -170,7 +170,7 @@ fn field_ty(env: List[(Str, types.Ty)], t: ast.TyExpr) -> Result[types.Ty, Str] 
             }
             Ok(TNamed(n, out))
         },
-        TyFn(..) => Err("a function"),
+        TyFn(..) | TyMut(_) => Err("a function"),
         TyInt(_) => Err("a number"),
     }
 }

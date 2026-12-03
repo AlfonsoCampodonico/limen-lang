@@ -521,6 +521,7 @@ let rec te_holds (te : ty_expr) =
   match te.tdesc with
   | TyName (n, args) -> List.mem n cap_names || Hashtbl.mem Types.authority n || List.exists te_holds args
   | TyFn (ps, r) -> List.exists te_holds (r :: ps)
+  | TyMut t -> te_holds t
   | TyUnit | TyInt _ -> false
 
 (* Every statement of [b] and of the blocks inside it. *)
@@ -555,6 +556,7 @@ let semantic_tokens path text (items : item list) (occs : Refs.occ list) =
       if List.mem n cap_names then found te.tspan n "capability" [];
       List.iter tys args
     | TyFn (ps, r) -> List.iter tys ps; tys r
+    | TyMut t -> tys t
     | TyUnit | TyInt _ -> ()
   in
   let stmt s =

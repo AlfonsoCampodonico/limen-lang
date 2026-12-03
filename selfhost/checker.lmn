@@ -444,7 +444,7 @@ pub fn satisfies(mut st: env.State, cx: env.Cx, t: types.Ty, b: env.Bound) -> Op
         if b.iface == "Error" && m.name == "cause" && !own {
             continue
         }
-        let why = method_fits(mut st, cx, t, name, m)
+        let why = method_fits(mut st, cx, t, name, b.iface, m)
         if why.is_some() {
             return why
         }
@@ -476,36 +476,53 @@ fn method_trial(mut st: env.State, want: types.Ty, got: types.Ty, name: Str, m: 
     Some("its `{m.name}` has type `{st.show(got)}`, but `{name}` needs `{st.show(want)}`")
 }
 
-// Whether `t` has method `m` of the interface called `name` (as shown),
-// with its type; why not if it does not.
-fn method_fits(mut st: env.State, cx: env.Cx, t: types.Ty, name: Str, m: env.IfaceMethod) -> Option[Str] {
+// The receiver's `mut` of a method that fits interface `iface`'s method
+// `m` (called `name`, as shown) must match too, and is checked before its
+// type `got`.
+fn receiver_fits(mut st: env.State, cx: env.Cx, want: types.Ty, got: types.Ty, got_mut: Bool, name: Str, iface: Str, m: env.IfaceMethod) -> Option[Str] {
+    let wants_mut = cx.iface_takes_mut_self(iface, m.name)
+    if got_mut == wants_mut {
+        method_trial(mut st, want, got, name, m)
+    } else if got_mut {
+        Some("its `{m.name}` takes `mut self`, but `{name}` declares `self`")
+    } else {
+        Some("its `{m.name}` takes `self`, but `{name}` declares `mut self`")
+    }
+}
+
+// Whether `t` has method `m` of interface `iface`, called `name` (as
+// shown), with its type; why not if it does not.
+fn method_fits(mut st: env.State, cx: env.Cx, t: types.Ty, name: Str, iface: Str, m: env.IfaceMethod) -> Option[Str] {
     let want = TFn(m.params, m.ret)
     let key = |n: Str| n + "::" + m.name
     match t {
         TVar(_) | TErr => None,
         TDyn(j, ja) => match iface_methods(st, cx, env.Bound { iface: j, args: ja }).find(|x| x.name == m.name) {
-            Some(x) => method_trial(mut st, want, TFn(x.params, x.ret), name, m),
+            Some(x) => receiver_fits(mut st, cx, want, TFn(x.params, x.ret), cx.iface_takes_mut_self(j, m.name), name, iface, m),
             None => Some("`{st.show(t)}` has no method `{m.name}`"),
         },
         TParam(g) => {
             for x in bounds_of(st, g) {
                 match iface_methods(st, cx, x).find(|y| y.name == m.name) {
                     Some(y) => {
-                        return method_trial(mut st, want, TFn(y.params, y.ret), name, m)
+                        return receiver_fits(mut st, cx, want, TFn(y.params, y.ret), cx.iface_takes_mut_self(x.iface, m.name), name, iface, m)
                     },
                     None => {},
                 }
             }
             Some("type parameter `{g}` is not bounded by `{name}`; add it: `[{g}: {name}]`")
         },
-        // a bound or `dyn` calls it as a value, with a plain receiver
-        TNamed(n, _) if cx.has_mut(key(n)) => Some("its `{m.name}` has a `mut` parameter, so it cannot implement `{name}`"),
         TNamed(n, _) if cx.fns.contains(key(n)) => {
             let (_, ft) = instantiate(mut st, cx.fns.get(key(n)) ?? env.Sig { gen: [], params: [], ret: TErr })
             match ft {
                 TFn([p0, ..rest], r) => {
+                    // its `mut` parameters other than `self` are part of its type
+                    let rest = match cx.param_muts.get(key(n)) {
+                        Some([_, ..ms]) if ms.len() == rest.len() => rest.zip(ms).map(|x| if x.1 { TMut(x.0) } else { x.0 }),
+                        _ => rest,
+                    }
                     st.unify(p0, t)
-                    method_trial(mut st, want, TFn(rest, r), name, m)
+                    receiver_fits(mut st, cx, want, TFn(rest, r), cx.mut_self(key(n)), name, iface, m)
                 },
                 _ => Some("its `{m.name}` is not a method"),
             }
@@ -517,7 +534,7 @@ fn method_fits(mut st: env.State, cx: env.Cx, t: types.Ty, name: Str, m: env.Ifa
         _ => {
             let u = st.fresh()
             match builtins.find(t, u, m.name) {
-                Some(x) => method_trial(mut st, want, TFn(x.params, x.result), name, m),
+                Some(x) => receiver_fits(mut st, cx, want, TFn(x.params, x.result), false, name, iface, m),
                 None => Some("`{st.show(t)}` has no method `{m.name}`"),
             }
         },
@@ -563,6 +580,38 @@ fn expect_plain(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: ty
     }
 }
 
+// The type `t` of function `key` with `TMut` on its `mut` parameters.
+fn with_muts(st: env.State, cx: env.Cx, key: Str, t: types.Ty) -> types.Ty {
+    match (st.repr(t), cx.param_muts.get(key)) {
+        (TFn(ps, r), Some(ms)) if ms.len() == ps.len() => TFn(ps.zip(ms).map(|x| if x.1 { TMut(x.0) } else { x.0 }), r),
+        _ => t,
+    }
+}
+
+// A function type's parameters without their `mut` marks, and the marks.
+fn unmut(st: env.State, ps: List[types.Ty]) -> List[types.Ty] {
+    ps.map(|p| match st.repr(p) {
+        TMut(t) => t,
+        _ => p,
+    })
+}
+
+fn mut_flags(st: env.State, ps: List[types.Ty]) -> List[Bool] {
+    ps.map(|p| match st.repr(p) {
+        TMut(_) => true,
+        _ => false,
+    })
+}
+
+// "its first parameter", for a callee whose parameters have no names.
+fn ordinal_param(k: Int) -> Str {
+    let words = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"]
+    match words.get(k) {
+        Some(w) => "its {w} parameter",
+        None => "its parameter {k + 1}",
+    }
+}
+
 fn check_var(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, n: Str, sp: ast.Span) -> types.Ty {
     match fx.find_var(n) {
         Some(v) if v.kind == KGroup => {
@@ -595,7 +644,7 @@ fn check_var(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, n: Str, sp:
             st.report(d)
             return TErr
         },
-        Some(_) if cx.has_mut(n) && !direct => {
+        Some(_) if n.contains(":") && cx.mut_self(n) && !direct => {
             let d = diag.error("E0215", sp, "`{n}` has a `mut` parameter, so it can only be called, not used as a value").note("a `mut` argument is a place, which only a direct call can pass: call `{n}(...)` by name")
             st.report(d)
             return TErr
@@ -605,7 +654,8 @@ fn check_var(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, n: Str, sp:
             let (inst, t) = instantiate(mut st, s)
             st.set_inst(e, inst)
             add_bounds(mut st, cx, n, inst, sp)
-            return t
+            // as a value, its `mut` parameters are part of its type: `fn(mut Int)`
+            return if direct { t } else { with_muts(st, cx, n, t) }
         },
         None => {},
     }
@@ -1201,8 +1251,22 @@ fn check_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, callee: as
                         check_fn_args(mut st, cx, fx, passed_to, g, callee.span, cx.param_names.get(g) ?? [], cx.param_muts.get(g) ?? [], args2, ps)
                     },
                     None => {
-                        for (a, p) in args2.zip(ps) {
-                            expect(mut st, cx, fx, a, p)
+                        let callee_name = match st.desc(callee) {
+                            EVar(n) => n,
+                            _ => "",
+                        }
+                        match cx.param_muts.get(callee_name) {
+                            Some(muts) if foreign => {
+                                check_fn_args(mut st, cx, fx, None, callee_name, callee.span, cx.foreign_names.get(callee_name) ?? [], muts, args2, ps)
+                            },
+                            _ if !foreign && mut_flags(st, ps).contains(true) => {
+                                check_value_args(mut st, cx, fx, callee_name, callee.span, [], args2, ps)
+                            },
+                            _ => {
+                                for (a, p) in args2.zip(ps) {
+                                    expect(mut st, cx, fx, a, p)
+                                }
+                            },
                         }
                     },
                 }
@@ -1446,15 +1510,48 @@ fn method_arity(mut st: env.State, cx: env.Cx, file: Int, t: types.Ty, name: Str
     arity
 }
 
-// Whether method `name` of a value of type `t` has a `mut` parameter: it
-// can only be called.
+// Whether method `name` of a value of type `t` takes `mut self`: it can
+// only be called, since as a value it would change a copy.
 fn mut_method(mut st: env.State, cx: env.Cx, file: Int, t: types.Ty, name: Str) -> Bool {
     let key = builtin_method(mut st, cx, t, name, file)
     match key {
-        Some(k) => cx.has_mut(k),
+        Some(k) => cx.mut_self(k),
         None => match st.repr(t) {
-            TNamed(n, _) if builtins.type_name(st.repr(t)).is_none() => cx.has_mut(n + "::" + name),
+            TNamed(n, _) if builtins.type_name(st.repr(t)).is_none() => cx.mut_self(n + "::" + name),
+            TDyn(i, a) => iface_methods(st, cx, env.Bound { iface: i, args: a }).any(|m| m.name == name) && cx.iface_takes_mut_self(i, name),
+            TParam(g) => match bounds_of(st, g).find(|b| iface_methods(st, cx, b).any(|m| m.name == name)) {
+                Some(b) => cx.iface_takes_mut_self(b.iface, name),
+                None => false,
+            },
             _ => false,
+        },
+    }
+}
+
+// Which of the parameters (after `self`) of method `name` of a value of
+// type `t` are `mut`, in order.
+fn method_muts(mut st: env.State, cx: env.Cx, file: Int, t: types.Ty, name: Str) -> List[Bool] {
+    let of_key = |key: Str| match cx.param_muts.get(key) {
+        Some([_, ..ms]) => ms,
+        _ => [],
+    }
+    let key = builtin_method(mut st, cx, t, name, file)
+    match key {
+        Some(k) => of_key(k),
+        None => match st.repr(t) {
+            TNamed(n, _) if builtins.type_name(st.repr(t)).is_none() => of_key(n + "::" + name),
+            TDyn(i, a) => match iface_methods(st, cx, env.Bound { iface: i, args: a }).find(|m| m.name == name) {
+                Some(m) => mut_flags(st, m.params),
+                None => [],
+            },
+            TParam(g) => match bounds_of(st, g).find(|b| iface_methods(st, cx, b).any(|m| m.name == name)) {
+                Some(b) => match iface_methods(st, cx, b).find(|m| m.name == name) {
+                    Some(m) => mut_flags(st, m.params),
+                    None => [],
+                },
+                None => [],
+            },
+            _ => [],
         },
     }
 }
@@ -1471,11 +1568,20 @@ fn mut_value(mut st: env.State, name: Str, nsp: ast.Span) -> types.Ty {
 // both backends see; `recv` is already checked.
 fn method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: ast.Expr, rt: types.Ty, name: Str, nsp: ast.Span, arity: Int) -> types.Ty {
     let sp = e.span
-    let params = (0..<arity).map(|i| ast.ClosureParam { name: "$a{i}", ty: None, span: sp })
+    // a `mut` parameter of the method is one of the closure's, passed on
+    // as `mut`; its type, `mut _`, is the method's
+    let muts = method_muts(mut st, cx, nsp.file, rt, name)
+    let hole = ast.TyExpr { desc: TyMut(ast.TyExpr { desc: TyName("_", []), span: sp }), span: sp }
+    let params = (0..<arity).map(|i| ast.ClosureParam { name: "$a{i}", ty: if muts.get(i) ?? false { Some(hole) } else { None }, span: sp })
     let mut args: List[ast.Expr] = []
-    for p in params {
+    for (i, p) in params.with_index() {
         let a = st.node(EVar(p.name), sp)
-        args.push(a)
+        if muts.get(i) ?? false {
+            let m = st.node(EMut(a), sp)
+            args.push(m)
+        } else {
+            args.push(a)
+        }
     }
     let self_var = st.node(EVar("$recv"), sp)
     let call = st.node(EMethod(self_var, name, nsp, args), sp)
@@ -1696,9 +1802,12 @@ fn method_args(mut st: env.State, cx: env.Cx, fx: env.Fx, key: Str, name: Str, n
         st.report(diag.error("E0107", nsp, "method `{name}` takes {k} argument{env.plural(k)} besides `self`, but {args2.len()} {env.was_were(args2.len())} supplied"))
         check_args(mut st, cx, fx, args2)
     } else if key == "" {
-        for (a, p) in args2.zip(ps) {
-            expect(mut st, cx, fx, a, p)
+        // an interface's method
+        let ns = match names {
+            Ok(ns) => ns,
+            Err(_) => [],
         }
+        check_value_args(mut st, cx, fx, name, nsp, ns, args2, ps)
     } else {
         check_method_args(mut st, cx, fx, key, name, nsp, args2, ps)
     }
@@ -1876,11 +1985,16 @@ fn bound_method(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: as
             }
             let labelled = args.any(|a| is_named(st, a))
             let written = [recv] + args.map(|a| unlabel(st, a))
+            // `mut self`: the receiver is a place the caller may change
+            mut_receiver_if(mut st, cx, fx, cx.iface_takes_mut_self(b, name), recv)
             let ordered = method_args(mut st, cx, fx, "", name, nsp, names, [], args, m.params)
             match ordered {
-                Some(args2) if labelled => {
-                    st.rewrite(e, EMethod(recv, name, nsp, args2))
-                    keep_order(mut st, e, written, m.ret)
+                Some(args2) => {
+                    mut_overlap(mut st, None, written)
+                    if labelled {
+                        st.rewrite(e, EMethod(recv, name, nsp, args2))
+                        keep_order(mut st, e, written, m.ret)
+                    }
                 },
                 _ => {},
             }
@@ -2222,15 +2336,21 @@ fn check_target(mut st: env.State, lhs: ast.Expr) {
 // of them are `mut`; `passed_to` the function a function parameter passed
 // on goes to.
 fn check_fn_args(mut st: env.State, cx: env.Cx, fx: env.Fx, passed_to: Option[Str], who: Str, csp: ast.Span, names: List[Str], muts: List[Bool], args: List[ast.Expr], ps: List[types.Ty]) {
+    // the callee as the messages name it: a function value written as
+    // anything but a name is "this function"
+    let callee = if who == "" { "this function" } else { "`{who}`" }
     for (k, (a, p)) in args.zip(ps).with_index() {
-        let pn = names.get(k) ?? ""
+        let pn = match names.get(k) ?? "" {
+            "" => ordinal_param(k),
+            n => "its parameter `{n}`",
+        }
         let m = muts.get(k) ?? false
         match st.desc(a) {
             EMut(x) => {
                 if m {
                     check_mut_arg(mut st, cx, fx, a, x, p)
                 } else {
-                    let d = diag.error("E0213", a.span, "`{who}` does not change its parameter `{pn}`, so the argument is written without `mut`").fix("remove `mut`", { a.span with hi: x.span.lo }, "")
+                    let d = diag.error("E0213", a.span, "{callee} does not change {pn}, so the argument is written without `mut`").fix("remove `mut`", { a.span with hi: x.span.lo }, "")
                     st.report(d)
                     expect(mut st, cx, fx, x, p)
                     st.set_type(a, p)
@@ -2240,12 +2360,12 @@ fn check_fn_args(mut st: env.State, cx: env.Cx, fx: env.Fx, passed_to: Option[St
                 if m {
                     // a value piped in starts before the callee
                     let piped = a.span.lo < csp.lo
-                    let mut d = diag.error("E0213", a.span, "`{who}` changes its parameter `{pn}`, so the argument must be written with `mut`")
+                    let mut d = diag.error("E0213", a.span, "{callee} changes {pn}, so the argument must be written with `mut`")
                     let place = match desc {
                         EVar(_) | EField(..) | EIndex(..) => true,
                         _ => false,
                     }
-                    if piped {
+                    if piped && who != "" {
                         let shown = if place { source_of(cx, a.span) } else { "x" }
                         d = d.note("a value piped with `|>` cannot be passed as `mut`; call `{who}(mut {shown})`")
                     } else if place {
@@ -2271,6 +2391,13 @@ fn check_fn_args(mut st: env.State, cx: env.Cx, fx: env.Fx, passed_to: Option[St
 fn source_of(cx: env.Cx, sp: ast.Span) -> Str {
     let src = cx.text_of(sp.file)
     if sp.hi <= src.len() { src.slice(sp.lo, sp.hi) } else { "" }
+}
+
+// The arguments of a call to a function value, a closure, or a method of
+// an interface: `ps` is the callee's type, whose `mut` parameters are
+// `TMut`.
+fn check_value_args(mut st: env.State, cx: env.Cx, fx: env.Fx, who: Str, csp: ast.Span, names: List[Str], args: List[ast.Expr], ps: List[types.Ty]) {
+    check_fn_args(mut st, cx, fx, None, who, csp, names, mut_flags(st, ps), args, unmut(st, ps))
 }
 
 // A method's arguments after the receiver; `key` is `Type::name`.
@@ -2302,7 +2429,11 @@ fn check_mut_arg(mut st: env.State, cx: env.Cx, fx: env.Fx, a: ast.Expr, x: ast.
 // The receiver of a call to method `key`: for `mut self`, a place the
 // caller may change, which the backends see as `mut recv`.
 fn mut_receiver(mut st: env.State, cx: env.Cx, fx: env.Fx, key: Str, recv: ast.Expr) {
-    if !cx.mut_self(key) {
+    mut_receiver_if(mut st, cx, fx, cx.mut_self(key), recv)
+}
+
+fn mut_receiver_if(mut st: env.State, cx: env.Cx, fx: env.Fx, is_mut: Bool, recv: ast.Expr) {
+    if !is_mut {
         return
     }
     match st.desc(recv) {
@@ -2912,18 +3043,44 @@ fn check_closure(mut st: env.State, cx: env.Cx, fx: env.Fx, ps: List[ast.Closure
     let mut scope = env.Scope { vars: map(), barrier: true }
     let mut pts: List[types.Ty] = []
     for (i, p) in ps.with_index() {
+        let hole = match p.ty {
+            Some(te) => match te.desc {
+                // `mut _`: a method value's own `mut` parameter, whose type the call infers
+                TyMut(inner) => match inner.desc {
+                    TyName("_", []) => true,
+                    _ => false,
+                },
+                _ => false,
+            },
+            None => false,
+        }
         let t = match (p.ty, want_ps) {
+            (Some(_), _) if hole => {
+                let t = st.fresh()
+                TMut(t)
+            },
             (Some(te), _) => {
                 let t = st.resolve(cx, fx.genv, te)
                 t
             },
-            (None, Some(wp)) => wp[i],
+            (None, Some(wp)) => match st.repr(wp[i]) {
+                TMut(a) => {
+                    st.report(diag.error("E0201", p.span, "`{p.name}` is passed as `mut` here, so the closure declares it with its type: `mut {p.name}: {st.show(a)}`"))
+                    TMut(a)
+                },
+                w => w,
+            },
             (None, None) => {
                 let t = st.fresh()
                 t
             },
         }
-        scope.vars[p.name] = env.Var { ty: t, mutable: false, span: p.span, kind: KParam }
+        // a `mut` parameter is a variable the call's place backs
+        let (vty, mutable) = match st.repr(t) {
+            TMut(a) => (a, true),
+            _ => (t, false),
+        }
+        scope.vars[p.name] = env.Var { ty: vty, mutable, span: p.span, kind: KParam }
         pts.push(t)
     }
     let ret = match want_ret {

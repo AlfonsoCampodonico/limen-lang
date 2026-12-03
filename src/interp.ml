@@ -581,7 +581,7 @@ let rec plain_type t =
   | TList a | TArray (a, _) -> plain_type a
   | TMap (k, v) -> plain_type k && plain_type v
   | TNamed (n, args) -> List.for_all plain_type args && not (Hashtbl.mem Types.authority n) && not (Hashtbl.mem Types.fn_holders n)
-  | TFn _ | TCap _ | TChan _ | TAtomic | TShared _ | TGroup _ | TParam _ | TVar _ | TLen _ | TErr -> false
+  | TFn _ | TCap _ | TChan _ | TAtomic | TShared _ | TGroup _ | TParam _ | TVar _ | TLen _ | TErr | TMut _ -> false
 
 (* The names a function's body may call, and whether it starts tasks,
    selects or makes channels (the ways a computation on plain values could
@@ -2287,6 +2287,7 @@ let rec eval rt env e : value =
       | Some d -> d
       | None -> ( match eval rt env c with VFn n -> Hashtbl.find rt.fns n | _ -> failwith "internal: a mut call of a value")
     in
+    if d.fn_foreign <> None then failwith "internal: the interpreter does not yet pass `mut` arguments to C";
     mut_call rt d (List.map (arg_cell rt env) args)
   | EMethod (recv, name, _, args) when is_mut recv || List.exists is_mut args ->
     let recv = arg_cell rt env recv in

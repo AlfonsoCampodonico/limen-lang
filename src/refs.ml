@@ -112,6 +112,7 @@ let index (items : item list) : occ list =
       if Hashtbl.mem types n then add ("t:" ^ n) (bare n) te.tspan;
       List.iter ty args
     | TyFn (ps, r) -> List.iter ty ps; ty r
+    | TyMut t -> ty t
     | TyUnit | TyInt _ -> ()
   in
   let type_ref n sp = if Hashtbl.mem types n then add ("t:" ^ n) (bare n) sp in

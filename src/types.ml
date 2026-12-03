@@ -26,6 +26,9 @@ type ty =
   | TMap of ty * ty (* keys (Int, Str, Bool, or tuples, structs and enums of them) to values, in insertion order *)
   | TDyn of string * ty list (* a value of any type that satisfies the interface (with these arguments), boxed with its methods *)
   | TParam of string (* a generic parameter inside its own definition *)
+  | TMut of ty
+      (* a `mut` parameter of a function type, `fn(mut Int)`: only ever one
+         of a TFn's parameters *)
   | TVar of tvar ref
   | TErr (* already reported; unifies with anything *)
 
@@ -89,6 +92,7 @@ let rec show t =
   | TDyn (i, args) -> "dyn " ^ i ^ "[" ^ String.concat ", " (List.map show args) ^ "]"
   | TMap (k, v) -> "Map[" ^ show k ^ ", " ^ show v ^ "]"
   | TParam n -> n
+  | TMut a -> "mut " ^ show a
   | TVar _ -> "_"
   | TErr -> "?"
 
@@ -99,7 +103,7 @@ let rec show t =
 let children t =
   match repr t with
   | TInt | TFloat | TBool | TStr | TBytes | TUInt _ | TUnit | TCap _ | TLen _ | TAtomic | TParam _ | TVar _ | TErr -> []
-  | TList a | TGroup a | TChan a | TShared a -> [ a ]
+  | TList a | TGroup a | TChan a | TShared a | TMut a -> [ a ]
   | TArray (a, n) -> [ a; n ]
   | TMap (k, v) -> [ k; v ]
   | TFn (ps, r) -> ps @ [ r ]
@@ -126,7 +130,7 @@ type kind =
 
 let kind t =
   match repr t with
-  | TInt | TFloat | TBool | TStr | TBytes | TUInt _ | TUnit | TLen _ | TParam _ | TVar _ | TErr | TList _ | TArray _ | TMap _ | TGroup _ -> Plain
+  | TInt | TFloat | TBool | TStr | TBytes | TUInt _ | TUnit | TLen _ | TParam _ | TVar _ | TErr | TList _ | TArray _ | TMap _ | TGroup _ | TMut _ -> Plain
   | TCap c -> Cap c
   | TChan _ -> State "channel"
   | TAtomic -> State "Atomic"
@@ -144,7 +148,10 @@ let rec unify a b =
   match (a, b) with
   | TErr, _ | _, TErr -> ()
   | TVar r1, TVar r2 when r1 == r2 -> ()
+  (* `mut` marks a parameter, not a type: no type variable stands for one *)
+  | TVar _, TMut _ | TMut _, TVar _ -> raise Mismatch
   | TVar r, t | t, TVar r -> if occurs r t then raise Mismatch else r := Link t
+  | TMut x, TMut y -> unify x y
   | TInt, TInt | TFloat, TFloat | TBool, TBool | TStr, TStr | TBytes, TBytes | TUnit, TUnit -> ()
   | TUInt m, TUInt n when m = n -> ()
   | TList x, TList y | TGroup x, TGroup y -> unify x y
@@ -175,6 +182,7 @@ let rec subst env t =
   | TMap (k, v) -> TMap (subst env k, subst env v)
   | TGroup a -> TGroup (subst env a)
   | TFn (ps, r) -> TFn (List.map (subst env) ps, subst env r)
+  | TMut a -> TMut (subst env a)
   | TNamed (n, args) -> TNamed (n, List.map (subst env) args)
   | t -> t
 
@@ -335,6 +343,7 @@ let rec zonk env t =
   | TMap (k, v) -> TMap (zonk env k, zonk env v)
   | TGroup a -> TGroup (zonk env a)
   | TFn (ps, r) -> TFn (List.map (zonk env) ps, zonk env r)
+  | TMut a -> TMut (zonk env a)
   | TNamed (n, args) -> TNamed (n, List.map (zonk env) args)
   | t -> t
 

@@ -1,0 +1,15 @@
+struct Acc {
+    sum: Int,
+}
+
+fn each(xs: List[Int], mut acc: Acc, f: fn(mut Acc, Int)) {
+    for x in xs {
+        f(mut acc, x)
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut t = Acc { sum: 0 }
+    each([1], mut t, |a: Acc, x: Int| {})
+}

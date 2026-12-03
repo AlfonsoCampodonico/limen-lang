@@ -230,6 +230,7 @@ fn cname(mut self: Cg, t: types.Ty) -> Str {
             self.types.push(t)
             n
         },
+        TMut(_) => panic("internal: the C backend does not yet pass `mut` parameters of function values: " + show(t)),
         _ => panic("cgen: non-concrete type " + show(t)),
     }
 }

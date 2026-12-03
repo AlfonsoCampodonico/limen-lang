@@ -1,0 +1,7 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let mut k = 0
+    let f = |mut a: Int| {
+        k = a
+    }
+}

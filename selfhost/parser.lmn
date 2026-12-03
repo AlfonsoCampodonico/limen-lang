@@ -261,9 +261,14 @@ fn comma_list[T](p: Parser, close: Str, item: fn(Parser) -> Parsed[T]) -> Parsed
 
 // ---------- types ----------
 
-// A parameter's type in a function type: `Int` in `fn(Int)`.
+// A parameter's type in a function type: `Int` in `fn(Int)`, or `mut Int`.
 fn fn_type_param(p: Parser) -> Parsed[ast.TyExpr] {
-    parse_type(p.refuse_mut("a function type cannot have a `mut` parameter")?)
+    if !p.is_kw("mut") {
+        return parse_type(p)
+    }
+    let start = p.span()
+    let (t, p) = parse_type(p.skip())?
+    Ok((ast.TyExpr { desc: TyMut(t), span: merge(start, t.span) }, p))
 }
 
 pub fn parse_type(p: Parser) -> Parsed[ast.TyExpr] {
@@ -603,9 +608,19 @@ fn trailing_closure(p: Parser, ns: Bool) -> Parsed[List[ast.Expr]] {
     Ok(([mk(EClosure(params, mk(EBlock(body), body.span)), body.span)], p))
 }
 
-// `x` or `x: Int` between a closure's bars.
+// `x`, `x: Int` or `mut x: Int` between a closure's bars; a `mut` one's
+// type is `TyMut` of the type written.
 fn closure_param(p: Parser) -> Parsed[ast.ClosureParam] {
-    let p = p.refuse_mut("a closure cannot take a `mut` parameter")?
+    if p.is_kw("mut") {
+        let start = p.span()
+        let (name, p) = p.skip().expect_ident()?
+        if !p.is_sym(":") {
+            return Err(error("E0003", merge(start, name.span), "a `mut` closure parameter needs its type"))
+        }
+        let (ty, p) = parse_type(p.skip())?
+        let ty = ast.TyExpr { desc: TyMut(ty), span: merge(start, ty.span) }
+        return Ok((ast.ClosureParam { name: name.text, ty: Some(ty), span: name.span }, p))
+    }
     let (name, p) = p.expect_ident()?
     if p.is_sym(":") {
         let (ty, p) = parse_type(p.skip())?
@@ -1842,11 +1857,14 @@ fn parse_interface(p: Parser) -> Parsed[ast.Item] {
     let (name, p) = p.skip().expect_ident()?
     let (generics, p) = plain_generics(p)?
     let (methods, p) = comma_list(p.need("\{")?, "\}", parse_method)?
-    Ok((IIface(ast.IfaceDecl { name: name.text, span: name.span, generics, methods, public: false, deprecated: None }), p))
+    let mut_self = methods.filter(|m| m.1).map(|m| m.0.name)
+    let methods = methods.map(|m| m.0)
+    Ok((IIface(ast.IfaceDecl { name: name.text, span: name.span, generics, methods, mut_self, public: false, deprecated: None }), p))
 }
 
-// `fn name(self, x: T) -> R` in an interface.
-fn parse_method(p: Parser) -> Parsed[ast.Method] {
+// `fn name(self, x: T) -> R` in an interface, and whether it is written
+// `mut self`.
+fn parse_method(p: Parser) -> Parsed[(ast.Method, Bool)] {
     let (attrs, p) = parse_attrs(p)?
     let _ = apply_attrs(p, AtMethod, attrs)?
     if !p.is_kw("fn") {
@@ -1854,19 +1872,21 @@ fn parse_method(p: Parser) -> Parsed[ast.Method] {
     }
     let (name, p) = p.skip().expect_ident()?
     let p = p.need("(")?
-    let p = p.refuse_mut("an interface method cannot take a `mut` parameter")?
+    let mut_self = p.is_kw("mut")
+    let p = if mut_self { p.skip() } else { p }
     if !p.is_word("self") {
         return Err(error("E0003", p.span(), "an interface method's first parameter is `self`, without a type"))
     }
     let p = p.skip()
     let (params, p) = if p.is_sym(",") { comma_list(p.skip(), ")", method_param)? } else { ([], p.need(")")?) }
     let (ret, p) = parse_ret(p)?
-    Ok((ast.Method { name: name.text, span: name.span, params, ret }, p))
+    Ok(((ast.Method { name: name.text, span: name.span, params, ret }, mut_self), p))
 }
 
 fn method_param(p: Parser) -> Parsed[ast.Param] {
-    let (f, p) = typed_field(p.refuse_mut("an interface method cannot take a `mut` parameter")?)?
-    Ok((ast.Param { name: f.name, span: f.span, ty: f.ty, default: None, mutable: false }, p))
+    let mutable = p.is_kw("mut")
+    let (f, p) = typed_field(if mutable { p.skip() } else { p })?
+    Ok((ast.Param { name: f.name, span: f.span, ty: f.ty, default: None, mutable }, p))
 }
 
 // ---------- foreign blocks ----------
@@ -1997,8 +2017,9 @@ fn foreign_params(p: Parser) -> Parsed[ForeignParams] {
             variadic = Some(params.len())
             p = p.skip()
         } else {
-            let (param, next) = parse_param(p.refuse_mut("a foreign function cannot take a `mut` parameter")?)?
-            params.push(param)
+            let mutable = p.is_kw("mut")
+            let (param, next) = parse_param(if mutable { p.skip() } else { p })?
+            params.push({ param with mutable })
             p = next
         }
         if p.is_sym(",") {

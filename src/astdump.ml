@@ -8,6 +8,7 @@ let rec ty (t : ty_expr) =
   | TyInt n -> string_of_int n
   | TyName (n, args) -> n ^ "[" ^ String.concat "," (List.map ty args) ^ "]"
   | TyFn (ps, r) -> "fn(" ^ String.concat "," (List.map ty ps) ^ ")" ^ ty r
+  | TyMut t -> "mut " ^ ty t
 
 let rec pat (p : pat) =
   match p.pdesc with
@@ -114,7 +115,7 @@ let item = function
     ^ String.concat ";"
         (List.map
            (fun (m, _, ps, r) ->
-             m ^ "(" ^ String.concat "," (List.map (fun p -> p.prm_name ^ ":" ^ ty p.prm_ty) ps) ^ ")" ^ (match r with Some t -> ty t | None -> ""))
+             m ^ "(" ^ String.concat "," ((if List.mem m i.if_mut_self then [ "mut self" ] else []) @ List.map (fun p -> (if p.prm_mut then "mut " else "") ^ p.prm_name ^ ":" ^ ty p.prm_ty) ps) ^ ")" ^ (match r with Some t -> ty t | None -> ""))
            i.if_methods)
     ^ "}"
   | IFn d ->

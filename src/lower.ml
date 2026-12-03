@@ -125,6 +125,7 @@ let rec resolve env (te : ty_expr) : ty =
   match te.tdesc with
   | TyUnit -> TUnit
   | TyFn (ps, r) -> TFn (List.map (resolve env) ps, resolve env r)
+  | TyMut t -> TMut (resolve env t)
   | TyInt _ -> TUnit
   | TyName ("Array", [ elt; { tdesc = TyInt n; _ } ]) -> TArray (resolve env elt, TLen n)
   | TyName ("Array", [ elt; { tdesc = TyName (g, []); _ } ]) when List.mem_assoc g env -> TArray (resolve env elt, List.assoc g env)

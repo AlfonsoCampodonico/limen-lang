@@ -14644,10 +14644,10 @@ fn main(root: Root) {
     = "fn f(mut n: Int) {}\n\nfn main(root: Root) {\n    let mut k = 0\n    f(mut k)\n}\n") "spacing";
   errs "mut-parses" mut_src [];
   says "mut-default" "fn f(mut n: Int = 0) {}\nfn main(root: Root) {}" "E0123" "`n` is `mut`, so it cannot have a default";
-  says "mut-interface" "interface I {\n    fn f(self, mut n: Int)\n}\nfn main(root: Root) {}" "E0003" "an interface method cannot take a `mut` parameter";
-  says "mut-foreign" "foreign \"c\" {\n    fn abs(mut n: Int) -> Int\n}\nfn main(root: Root) {}" "E0003" "a foreign function cannot take a `mut` parameter";
-  says "mut-fn-type" "fn f(g: fn(mut Int)) {}\nfn main(root: Root) {}" "E0003" "a function type cannot have a `mut` parameter";
-  says "mut-closure" (main_wrap "    let f = |mut x: Int| x") "E0003" "a closure cannot take a `mut` parameter";
+  errs "mut-interface" "interface I {\n    fn f(self, mut n: Int)\n}\nfn main(root: Root) {}" [];
+  errs "mut-foreign" "foreign \"c\" {\n    fn abs(mut n: Int) -> Int\n}\nfn main(root: Root) {}" [];
+  errs "mut-fn-type" "fn f(g: fn(mut Int)) {}\nfn main(root: Root) {}" [];
+  errs "mut-closure" (main_wrap "    let f = |mut x: Int| x") [];
   says "mut-test-param" "test \"t\" (mut fs: Fs) {}\n" "E0003" "a test's parameters cannot be `mut`";
   errs "mut-outside-call" (main_wrap "    let mut x = 1\n    let y = mut x") [ "E0003" ];
   let mut_decls = "struct Buf {\n    items: List[Int],\n}\n\nfn add(mut self: Buf, x: Int) {\n    self.items.push(x)\n}\n\nfn bump(mut n: Int) {\n    n = n + 1\n}\n\nfn plain(n: Int) -> Int {\n    n\n}\n\n" in
@@ -14665,7 +14665,7 @@ fn main(root: Root) {
   errs "mut-to-builtin" (main_wrap "    let mut k = 1\n    let ys = [1, 2].take(mut k)") [ "E0213" ];
   errs "mut-piped" (mut_decls ^ main_wrap "    let mut k = 0\n    k |> bump") [ "E0213" ];
   says "mut-exact-type" "interface Named {\n    fn name(self) -> Str\n}\nstruct P {\n    x: Int,\n}\nfn name(self: P) -> Str {\n    \"p\"\n}\nfn rename(mut n: dyn Named) {}\nfn main(root: Root) {\n    let mut p = P { x: 1 }\n    rename(mut p)\n}\n" "E0201" "a `mut` argument must have exactly the parameter's type";
-  says "mut-fn-value" (mut_decls ^ main_wrap "    let g = bump") "E0215" "`bump` has a `mut` parameter, so it can only be called, not used as a value";
+  errs "mut-fn-value" (mut_decls ^ main_wrap "    let g = bump") [];
   says "mut-method-value" (mut_decls ^ main_wrap "    let mut b = Buf { items: [] }\n    let g = b.add") "E0215" "`add` has a `mut` parameter, so it can only be called, not used as a value";
   errs "mut-main" "fn main(mut root: Root) {}" [ "E0303" ];
   errs "mut-forwarder" "struct Inner {\n    n: Int,\n}\nfn bump(mut self: Inner) {\n    self.n = self.n + 1\n}\nstruct Outer {\n    Inner,\n}\nfn main(root: Root) {\n    let mut o = Outer { Inner: Inner { n: 0 } }\n    o.bump()\n}\n" [];
@@ -14688,8 +14688,8 @@ fn main(root: Root) {
       "a piped value got a fix";
   errs "mut-self-bytes" "fn bump(mut self: Int) {\n    self = self + 1\n}\nfn main(root: Root) {\n    let mut bs = bytes([1])\n    bs[0].bump()\n}\n" [ "E0209" ];
   let named = "interface Named {\n    fn name(self) -> Str\n}\nstruct P {\n    x: Int,\n}\nfn name(mut self: P) -> Str {\n    \"p\"\n}\n" in
-  says "mut-iface-dyn" (named ^ "fn main(root: Root) {\n    let p: dyn Named = P { x: 1 }\n}\n") "E0111" "its `name` has a `mut` parameter, so it cannot implement `Named`";
-  says "mut-iface-bound" (named ^ "fn show[T: Named](x: T) -> Str {\n    x.name()\n}\nfn main(root: Root) {\n    let s = show(P { x: 1 })\n}\n") "E0111" "its `name` has a `mut` parameter, so it cannot implement `Named`";
+  says "mut-iface-dyn" (named ^ "fn main(root: Root) {\n    let p: dyn Named = P { x: 1 }\n}\n") "E0111" "its `name` takes `mut self`, but `Named` declares `self`";
+  says "mut-iface-bound" (named ^ "fn show[T: Named](x: T) -> Str {\n    x.name()\n}\nfn main(root: Root) {\n    let s = show(P { x: 1 })\n}\n") "E0111" "its `name` takes `mut self`, but `Named` declares `self`";
   says "mut-piped-not-place" (mut_decls ^ main_wrap "    plain(1) |> bump") "E0213" "call `bump(mut x)`";
   says "mut-param-note" "fn f(n: Int) {\n    n = 1\n}\nfn main(root: Root) {}\n" "E0205" "declare it `mut n` to change the caller's value";
   ok "mut-explained" (List.for_all (fun c -> List.mem_assoc c Diag.explanations) [ "E0213"; "E0214"; "E0215" ]) "no explanation";
@@ -14833,6 +14833,91 @@ fn main(root: Root) {
      (decls
      ^ "fn main(root: Root) {\n    let out = root.stdout\n    let mut s = S { items: [1, 2, 3] }\n    inner(mut s.items, 0)\n    let t = s\n    inner(mut s.items, 0)\n    grow(mut s.items)\n    let f = || s.items.len()\n    inner(mut s.items, 1)\n    twice(mut s)\n    let u = s\n    grow(mut s.items)\n    out.print(\"{t.items} {u.items} {s.items} {f()} {s == u}\")\n    let mut rows = [[1], [2]]\n    rows.push([3])\n    grow(mut rows[2])\n    out.print(\"{rows}\")\n}\n")
      "[2, 2, 3] [5, 3, 3, 9] [5, 3, 3, 9, 9] 4 false\n[[1], [2], [3, 9]]\n");
+  (* ---------- mut parameters everywhere: interfaces, function types, closures, C ---------- *)
+  let every_src = {|interface Sink {
+    fn write(mut self, s: Str)
+    fn count(self, mut n: Int) -> Int
+}
+
+struct Acc {
+    sum: Int,
+}
+
+fn each(xs: List[Int], mut acc: Acc, f: fn(mut Acc, Int)) {
+    for x in xs {
+        f(mut acc, x)
+    }
+}
+
+foreign "c" {
+    fn frexp(x: Float, mut exp: Int32) -> Float
+}
+
+fn main(root: Root) {
+    let mut total = Acc { sum: 0 }
+    each([1, 2], mut total, |mut a: Acc, x: Int| {
+        a.sum = a.sum + x
+    })
+    each([3], mut total) { |mut a: Acc, x: Int|
+        a.sum = a.sum + x
+    }
+    let mut e = 0
+    let m = frexp(root.foreign, 8.0, mut e)
+}
+|} in
+  ok "every-fmt" (Fmt.format ~file:"every-fmt.lmn" every_src = every_src) (Fmt.format ~file:"every-fmt.lmn" every_src);
+  ok "every-fmt-spacing"
+    (Fmt.format ~file:"every-fmt2.lmn" "interface I {\n    fn f(mut   self, mut  n: Int)\n}\nfn g(h: fn(mut   Int)) {}\nfn main(root: Root) {\n    let f = |mut   a: Int| a\n}\n"
+     = "interface I {\n    fn f(mut self, mut n: Int)\n}\n\nfn g(h: fn(mut Int)) {}\n\nfn main(root: Root) {\n    let f = |mut a: Int| a\n}\n")
+    "spacing";
+  errs "every-parses" every_src [];
+  says "every-closure-needs-type" (main_wrap "    let f = |mut a| a") "E0003" "a `mut` closure parameter needs its type";
+  says "every-trailing-needs-type" (main_wrap "    let xs = [1].map(|x| x)\n    xs.each { |mut x| x }") "E0003" "a `mut` closure parameter needs its type";
+  says "every-test-param" "test \"t\" (mut fs: Fs) {}\n" "E0003" "a test's parameters cannot be `mut`";
+  let sink =
+    "interface Sink {\n    fn write(mut self, s: Str)\n    fn count(self, mut n: Int) -> Int\n}\n\nstruct Buf {\n    items: List[Str],\n}\n\nfn write(mut self: Buf, s: Str) {\n    self.items.push(s)\n}\n\nfn count(self: Buf, mut n: Int) -> Int {\n    n = n + 1\n    n\n}\n\n"
+  in
+  errs "every-dyn" (sink ^ "fn use_dyn(mut d: dyn Sink) {\n    d.write(\"y\")\n    let mut k = 0\n    let n = d.count(mut k)\n}\n\n" ^ main_wrap "    let mut d: dyn Sink = Buf { items: [] }\n    use_dyn(mut d)\n    d.write(\"z\")") [];
+  errs "every-bound" (sink ^ "fn use_it[T: Sink](mut t: T) {\n    t.write(\"x\")\n    let mut k = 0\n    let n = t.count(mut k)\n}\n\n" ^ main_wrap "    let mut b = Buf { items: [] }\n    use_it(mut b)") [];
+  says "every-dyn-not-place" (sink ^ "fn use_dyn(d: dyn Sink) {\n    d.write(\"y\")\n}\n\nfn main(root: Root) {}\n") "E0205" "cannot modify parameter `d`";
+  says "every-bound-not-place" (sink ^ "fn use_it[T: Sink](t: T) {\n    t.write(\"y\")\n}\n\nfn main(root: Root) {}\n") "E0205" "cannot modify parameter `t`";
+  says "every-iface-missing" (sink ^ "fn use_dyn(d: dyn Sink) -> Int {\n    let k = 0\n    d.count(k)\n}\n\nfn main(root: Root) {}\n") "E0213" "`count` changes its parameter `n`, so the argument must be written with `mut`";
+  says "every-iface-extra" (sink ^ "fn use_dyn(mut d: dyn Sink) {\n    let mut s = \"a\"\n    d.write(mut s)\n}\n\nfn main(root: Root) {}\n") "E0213" "`write` does not change its parameter `s`, so the argument is written without `mut`";
+  errs "every-iface-overlap" ("interface Two {\n    fn two(self, mut a: Int, mut b: Int)\n}\n\nfn f(t: dyn Two) {\n    let mut k = 0\n    t.two(mut k, mut k)\n}\n\nfn main(root: Root) {}\n") [ "E0214" ];
+  says "every-satisfy-self" ("interface Sink {\n    fn write(mut self, s: Str)\n}\n\nstruct B {\n    n: Int,\n}\n\nfn write(self: B, s: Str) {}\n\n" ^ main_wrap "    let d: dyn Sink = B { n: 1 }") "E0111" "its `write` takes `self`, but `Sink` declares `mut self`";
+  says "every-satisfy-param" ("interface Sink {\n    fn count(self, mut n: Int)\n}\n\nstruct B {\n    n: Int,\n}\n\nfn count(self: B, n: Int) {}\n\nfn f[T: Sink](t: T) {}\n\n" ^ main_wrap "    f(B { n: 1 })") "E0111" "its `count` has type `fn(Int) -> ()`, but `Sink` needs `fn(mut Int) -> ()`";
+  says "every-satisfy-builtin" ("interface Size {\n    fn len(mut self) -> Int\n}\n\nfn f[T: Size](t: T) {}\n\n" ^ main_wrap "    f([1])") "E0111" "its `len` takes `self`, but `Size` declares `mut self`";
+  let bump = "fn bump(mut n: Int) {\n    n = n + 1\n}\n\nfn plain(n: Int) -> Int {\n    n\n}\n\n" in
+  errs "every-fn-value" (bump ^ main_wrap "    let g = bump\n    let h: fn(mut Int) = bump\n    let mut k = 0\n    g(mut k)\n    h(mut k)") [];
+  says "every-fn-value-type" (bump ^ main_wrap "    let g: fn(Int) = bump") "E0201" "expected `fn(Int) -> ()`, found `fn(mut Int) -> ()`";
+  says "every-value-missing" (bump ^ main_wrap "    let g = bump\n    let mut k = 0\n    g(k)") "E0213" "`g` changes its first parameter, so the argument must be written with `mut`";
+  says "every-value-extra" (main_wrap "    let f = |mut a: Int, b: Int| a + b\n    let mut k = 0\n    let mut j = 0\n    let n = f(mut k, mut j)") "E0213" "`f` does not change its second parameter, so the argument is written without `mut`";
+  says "every-value-unnamed" ("struct R {\n    run: fn(mut Int),\n}\n\n" ^ main_wrap "    let r = R { run: |mut a: Int| {\n        a = 1\n    } }\n    let k = 0\n    (r.run)(k)") "E0213" "this function changes its first parameter, so the argument must be written with `mut`";
+  errs "every-value-overlap" (main_wrap "    let f = |mut a: Int, mut b: Int| a + b\n    let mut k = 0\n    let n = f(mut k, mut k)") [ "E0214" ];
+  errs "every-value-not-place" (main_wrap "    let f = |mut a: Int| a\n    let k = 0\n    let n = f(mut k)") [ "E0205" ];
+  says "every-value-exact" (main_wrap "    let f = |mut a: dyn Error| 0\n    let mut s = \"x\"\n    let n = f(mut s)") "E0201" "a `mut` argument must have exactly the parameter's type";
+  says "every-value-none" (main_wrap "    let f = |n: Int| n\n    let mut k = 0\n    let j = f(mut k)") "E0213" "`mut` is only for an argument whose parameter is declared `mut`";
+  let acc = "struct Acc {\n    sum: Int,\n}\n\nfn each(xs: List[Int], mut acc: Acc, f: fn(mut Acc, Int)) {\n    for x in xs {\n        f(mut acc, x)\n    }\n}\n\n" in
+  says "every-closure-plain" (acc ^ main_wrap "    let mut t = Acc { sum: 0 }\n    each([1], mut t, |a: Acc, x: Int| {})") "E0201" "expected `fn(mut Acc, Int) -> ()`, found `fn(Acc, Int) -> ()`";
+  says "every-closure-untyped" (acc ^ main_wrap "    let mut t = Acc { sum: 0 }\n    each([1], mut t, |a, x| {})") "E0201" "`a` is passed as `mut` here, so the closure declares it with its type: `mut a: Acc`";
+  errs "every-closure-assign" (main_wrap "    let f = |mut a: Int| {\n        a = a + 1\n        a\n    }") [];
+  errs "every-closure-capture" (main_wrap "    let mut k = 0\n    let f = |mut a: Int| {\n        k = a\n    }") [ "E0205" ];
+  says "every-map" (bump ^ main_wrap "    let ys = [1].map(bump)") "E0201" "found `fn(mut Int) -> ()`";
+  says "every-method-value-self" (sink ^ main_wrap "    let mut b = Buf { items: [] }\n    let w = b.write") "E0215" "`write` has a `mut` parameter, so it can only be called, not used as a value";
+  says "every-method-value-dyn" (sink ^ "fn f(d: dyn Sink) {\n    let w = d.write\n}\n\nfn main(root: Root) {}\n") "E0215" "`write` has a `mut` parameter, so it can only be called, not used as a value";
+  errs "every-method-value-param" (sink ^ main_wrap "    let b = Buf { items: [] }\n    let c = b.count\n    let mut k = 0\n    let n = c(mut k)") [];
+  errs "every-method-value-dyn-param" (sink ^ "fn f(d: dyn Sink) -> Int {\n    let c = d.count\n    let mut k = 0\n    c(mut k)\n}\n\nfn main(root: Root) {}\n") [];
+  errs "every-method-value-param-missing" (sink ^ main_wrap "    let b = Buf { items: [] }\n    let c = b.count\n    let k = 0\n    let n = c(k)") [ "E0213" ];
+  let c_decls d = "foreign \"c\" {\n" ^ d ^ "\n}\n\n" in
+  errs "every-foreign" (c_decls "    struct Div {\n        quot: Int32,\n        rem: Int32,\n    }\n    fn frexp(x: Float, mut exp: Int32) -> Float\n    fn fill(mut d: Div, mut h: Handle, mut b: Bool)" ^ main_wrap "    let mut e = 0\n    let m = frexp(root.foreign, 8.0, mut e)\n    let mut d = Div { quot: 0, rem: 0 }\n    let mut h = Handle { addr: 0 }\n    let mut b = true\n    fill(root.foreign, mut d, mut h, mut b)") [];
+  says "every-foreign-str" (c_decls "    fn bad(mut s: Str)" ^ "fn main(root: Root) {}\n") "E0330" "a `mut` parameter of a foreign function is Int, Int32, Float, Bool, Handle or a C struct";
+  says "every-foreign-out" (c_decls "    fn bad(mut s: Out[Int])" ^ "fn main(root: Root) {}\n") "E0330" "a `mut` parameter of a foreign function is Int, Int32, Float, Bool, Handle or a C struct";
+  says "every-foreign-callback" (c_decls "    fn cb(f: fn(mut Int))" ^ "fn main(root: Root) {}\n") "E0330" "a callback to C cannot take a `mut` parameter";
+  says "every-foreign-kept" (c_decls "    fn cb(f: Kept[fn(mut Int)])" ^ "fn main(root: Root) {}\n") "E0330" "a callback to C cannot take a `mut` parameter";
+  says "every-foreign-variadic" (c_decls "    fn printf(fmt: Str, ..., mut n: Int) -> Int32" ^ "fn main(root: Root) {}\n") "E0330" "a `mut` parameter goes before `...`";
+  says "every-foreign-missing" (c_decls "    fn frexp(x: Float, mut exp: Int32) -> Float" ^ main_wrap "    let mut e = 0\n    let m = frexp(root.foreign, 8.0, e)") "E0213" "`frexp` changes its parameter `exp`, so the argument must be written with `mut`";
+  says "every-foreign-extra" (c_decls "    fn frexp(mut x: Float, exp: Int32) -> Float" ^ main_wrap "    let mut x = 8.0\n    let mut e = 0\n    let m = frexp(root.foreign, mut x, mut e)") "E0213" "`frexp` does not change its parameter `exp`, so the argument is written without `mut`";
+  says "every-foreign-not-place" (c_decls "    fn frexp(x: Float, mut exp: Int32) -> Float" ^ main_wrap "    let e = 0\n    let m = frexp(root.foreign, 8.0, mut e)") "E0205" "cannot modify `e`, it is not declared `mut`";
   (* ---------- yaml: the yaml-test-suite (test/yaml-suite), through std/yaml ----------
      One Limen program walks every case through an Fs granted on the suite and
      prints "id verdict" for each, verdict being pass, fail or skip: a valid

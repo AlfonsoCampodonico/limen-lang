@@ -294,6 +294,7 @@ pub fn resolve(env: List[(Str, types.Ty)], te: ast.TyExpr) -> types.Ty {
     match te.desc {
         TyUnit => TUnit,
         TyFn(ps, r) => TFn(ps.map(|p| resolve(env, p)), resolve(env, r)),
+        TyMut(t) => TMut(resolve(env, t)),
         TyInt(_) => TUnit,
         TyName("Array", [elt, size]) if is_len(env, size) => match size.desc {
             TyInt(n) => TArray(resolve(env, elt), TLen(n)),
