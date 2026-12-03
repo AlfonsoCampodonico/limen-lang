@@ -1,0 +1,89 @@
+use json
+use yaml
+use protobuf
+
+struct Box[T] {
+    items: List[T],
+}
+
+@encode
+fn box_out[T](x: Box[T]) -> List[T] {
+    x.items
+}
+
+@decode
+fn box_in[A](v: List[A]) -> Result[Box[A], Str] {
+    if v.is_empty() { Err("an empty box") } else { Ok(Box { items: v }) }
+}
+
+struct Pair[A, B] {
+    a: A,
+    b: B,
+}
+
+@encode
+fn pair_out[B, A](x: Pair[A, B]) -> (B, A) {
+    (x.b, x.a)
+}
+
+@decode
+fn pair_in[X, Y](v: (Y, X)) -> Result[Pair[X, Y], Str] {
+    Ok(Pair { a: v.1, b: v.0 })
+}
+
+struct Id[T] {
+    n: Int,
+}
+
+@encode
+fn id_out[T](x: Id[T]) -> Int {
+    x.n
+}
+
+@decode
+fn id_in[T](n: Int) -> Result[Id[T], Str] {
+    if n < 0 { Err("negative") } else { Ok(Id { n }) }
+}
+
+struct Tree {
+    name: Str @field(1),
+    kids: Option[Box[Tree]],
+}
+
+struct All {
+    b: Box[Box[Int]],
+    p: Pair[Str, Option[Int]],
+    i: Id[Tree],
+}
+
+struct Msg {
+    id: Id[Str] @field(1),
+    more: List[Id[Msg]] @field(2),
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let a = All { b: Box { items: [Box { items: [1, 2] }, Box { items: [3] }] }, p: Pair { a: "x", b: Some(2) }, i: Id { n: 4 } }
+    let s = json.encode(a)
+    out.print(s)
+    let r: Result[All, Str] = json.decode(s)
+    out.print("{r}")
+    let y: Result[All, Str] = yaml.decode(yaml.encode(a))
+    out.print("{y}")
+    let bad: Result[All, Str] = json.decode("\{\"b\": [[1], []], \"p\": [1, \"x\"], \"i\": 1}")
+    out.print("{bad}")
+    let t = Tree { name: "a", kids: Some(Box { items: [Tree { name: "b", kids: None }, Tree { name: "c", kids: Some(Box { items: [Tree { name: "d", kids: None }] }) }] }) }
+    let ts = json.encode(t)
+    out.print(ts)
+    let tr: Result[Tree, Str] = json.decode(ts)
+    out.print("{tr}")
+    let tb: Result[Tree, Str] = json.decode("\{\"name\": \"a\", \"kids\": [\{\"name\": \"b\", \"kids\": []}]}")
+    out.print("{tb}")
+    let ty: Result[Tree, Str] = yaml.decode(yaml.encode(t))
+    out.print("{ty}")
+    let m = Msg { id: Id { n: 7 }, more: [Id { n: 1 }, Id { n: 300 }] }
+    let mb = protobuf.encode(m)
+    out.print("{mb}")
+    let mr: Result[Msg, Str] = protobuf.decode(mb)
+    out.print("{mr}")
+}

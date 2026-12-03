@@ -47,14 +47,34 @@ use walk
 // A type with `@encode` and `@decode` functions (SPEC 19, json): the
 // conversions treat it as a leaf that goes through its representation.
 pub struct Conv {
-    // the type, a struct or enum without type parameters
+    // the type, a struct or enum
     ty: Str,
+    // its type parameters
+    gens: List[Str],
     // its `@encode` function, `fn(T) -> R`
     enc: Option[Str],
     // its `@decode` function, `fn(R) -> Result[T, Str]`
     dec: Option[Str],
-    // R
-    rep: types.Ty,
+    // R as a function writes it, and that function's names for the type's
+    // parameters, in the type's order
+    rep: ast.TyExpr,
+    pars: List[Str],
+}
+
+// R, for the type with these type arguments.
+fn rep_at(c: Conv, args: List[types.Ty]) -> types.Ty {
+    field_ty(c.pars.zip(args), c.rep) ?? TErr
+}
+
+// A conversion's type and representation with the type's own parameters,
+// as errors name them; and with parameters that cannot be written, which
+// are no other type's name.
+fn params_of(c: Conv) -> List[types.Ty] {
+    c.gens.map(|p| TNamed(p, []))
+}
+
+fn fresh_of(c: Conv) -> List[types.Ty] {
+    c.gens.with_index().map(|p| TNamed("${p.0}", []))
 }
 
 // What has been written so far.
@@ -225,7 +245,7 @@ fn fn_gen(g: Gen, name: Str, generics: List[Str], params: List[ast.Param], ret: 
 // its conversion is written).
 fn kids(g: Gen, t: types.Ty) -> List[types.Ty] {
     match t {
-        TNamed(n, []) if g.convs.contains(n) => [g.convs[n].rep],
+        TNamed(n, args) if g.convs.contains(n) => [rep_at(g.convs[n], args)],
         TNamed(n, []) if n == jf(g, g.vt) || (g.other != "" && n == g.other) => [],
         TNamed("Option", [a]) => [a],
         TList(a) => [a],
@@ -610,12 +630,12 @@ fn bodies(g: Gen, t: types.Ty) -> Result[((ast.Block, ast.Block, Option[ast.Bloc
     let self_ = cyclic(g, t)
     let pl = plain(g, t)
     match t {
-        // through the representation: never inside itself (E0129), so no
-        // steps; a direction without its function is never used (E0212),
-        // and is written as a stand-in
-        TNamed(n, []) if g.convs.contains(n) => {
+        // through the representation, which holds its type again only
+        // through a type argument (E0129 otherwise); a direction without its
+        // function is never used (E0212), and is written as a stand-in
+        TNamed(n, args) if g.convs.contains(n) => {
             let c = g.convs[n]
-            let r = c.rep
+            let r = rep_at(c, args)
             let g = match need(g, [r]) {
                 Ok(g2) => g2,
                 Err(f) => { return Err(Fail { what: "{f.what} through the representation of {quoted(g, t)}", g: f.g }) },
@@ -631,7 +651,12 @@ fn bodies(g: Gen, t: types.Ty) -> Result[((ast.Block, ast.Block, Option[ast.Bloc
                 Some(f) => call(g, jf(g, "through"), [call(g, names_of(g, r).1, [v, at]), at, var(g, f)]),
                 None => call(g, "Err", [text(g, "")]),
             }
-            Ok(((only(g, enc), only(g, dec), None), g))
+            let made = match c.dec {
+                Some(f) => call(g, jf(g, "through"), [var(g, "r"), at, var(g, f)]),
+                None => call(g, "Err", [text(g, "")]),
+            }
+            let step = if self_ { Some(only(g, go_(g, call(g, step_of(g, r), [v, at, ex(g, EClosure([ast.ClosureParam { name: "r", ty: None, span: g.sp }], kont(g, made)))])))) } else { None }
+            Ok(((only(g, enc), only(g, dec), step), g))
         },
         TNamed("Option", [a]) => {
             let g = need(g, [a])?
@@ -970,11 +995,12 @@ fn row_coders(g: Gen, t: types.Ty) -> Result[((Str, Str), Gen), Fail] {
 // `@decode`: its conversion and the column type of its representation.
 fn conv_column(g: Gen, f: Str, ft: types.Ty, a: types.Ty) -> Result[Option[(Conv, Str)], Str] {
     match a {
-        TNamed(n, []) if g.convs.contains(n) => {
+        TNamed(n, args) if g.convs.contains(n) => {
             let c = g.convs[n]
-            match column(c.rep) {
+            let r = rep_at(c, args)
+            match column(r) {
                 Some(k) => Ok(Some((c, k))),
-                None => Err("its field `{f}` is a {quoted(g, ft)}, represented as {quoted(g, c.rep)}, which is not a column type"),
+                None => Err("its field `{f}` is a {quoted(g, ft)}, represented as {quoted(g, r)}, which is not a column type"),
             }
         },
         _ => Ok(None),
@@ -1025,9 +1051,9 @@ fn kind_coders(g: Gen, kind: Option[Str], t: types.Ty) -> (Str, Str, Int) {
 
 // A type with `@encode`/`@decode`: converted through its representation,
 // never by its own shape.
-fn proto_conv(g: Gen, t: types.Ty) -> Option[Conv] {
+fn proto_conv(g: Gen, t: types.Ty) -> Option[(Conv, types.Ty)] {
     match t {
-        TNamed(n, []) if g.convs.contains(n) => Some(g.convs[n]),
+        TNamed(n, args) if g.convs.contains(n) => Some((g.convs[n], rep_at(g.convs[n], args))),
         _ => None,
     }
 }
@@ -1049,7 +1075,7 @@ fn proto_enum(g: Gen, t: types.Ty) -> Option[(Str, List[types.Ty])] {
 // What a type is written as: its representation's, all the way down.
 fn proto_rep(g: Gen, t: types.Ty) -> types.Ty {
     match proto_conv(g, t) {
-        Some(c) => proto_rep(g, c.rep),
+        Some((_, r)) => proto_rep(g, r),
         None => t,
     }
 }
@@ -1112,9 +1138,9 @@ fn proto_variants(g: Gen, n: Str) -> List[(Str, Int)] {
 // of one, or a Map from `Str` or an integer to one.
 fn proto_check(g: Gen, top: types.Ty) -> Result[(), Str] {
     match proto_conv(g, top) {
-        Some(c) => {
+        Some((_, r)) => {
             if proto_struct(g, proto_rep(g, top)).is_none() {
-                return Err("it is represented as {quoted(g, c.rep)}, and only a struct whose fields have `@field` numbers is a message")
+                return Err("it is represented as {quoted(g, r)}, and only a struct whose fields have `@field` numbers is a message")
             }
             let mut seen: Map[Str, Bool] = map()
             return proto_elem(g, top, top, mut seen)
@@ -1186,10 +1212,55 @@ fn proto_message(g: Gen, top: types.Ty, t: types.Ty, n: Str, args: List[types.Ty
                     proto_elem(g, top, v.ty, mut seen)?
                 }
             },
-            None => proto_field(g, top, ft, mut seen)?,
+            None => {
+                proto_field(g, top, ft, mut seen)?
+                // one that is always there, through a type with parameters,
+                // may be this message again, which would have no end
+                let again = match proto_conv(g, ft) {
+                    Some((c, r)) => {
+                        let mut met: Map[Str, Bool] = map()
+                        !c.gens.is_empty() && proto_needs(g, k, r, mut met)
+                    },
+                    None => false,
+                }
+                if again {
+                    return Err("field `{f.name}` of {quoted(g, t)} always holds another {quoted(g, t)}, through the representation of {quoted(g, ft)}")
+                }
+            },
         }
     }
     Ok(())
+}
+
+// Is a message shown as `k` always inside a `t`?
+fn proto_needs(g: Gen, k: Str, t: types.Ty, mut met: Map[Str, Bool]) -> Bool {
+    let r = proto_rep(g, t)
+    let name = show(g, r)
+    match proto_struct(g, r) {
+        None => false,
+        Some((n, args)) => {
+            if name == k {
+                return true
+            }
+            if met.contains(name) {
+                return false
+            }
+            met[name] = true
+            let sd = g.structs[n]
+            let env = sd.generics.zip(args)
+            for f in sd.fields {
+                match field_ty(env, f.ty) {
+                    Ok(ft) => {
+                        if proto_needs(g, k, ft, mut met) {
+                            return true
+                        }
+                    },
+                    Err(_) => {},
+                }
+            }
+            false
+        },
+    }
 }
 
 // `what` of the message `t` has the number `k`, which no other may have.
@@ -1217,8 +1288,7 @@ fn proto_field(g: Gen, top: types.Ty, ft: types.Ty, mut seen: Map[Str, Bool]) ->
 
 fn proto_elem(g: Gen, top: types.Ty, a: types.Ty, mut seen: Map[Str, Bool]) -> Result[(), Str] {
     match proto_conv(g, a) {
-        Some(c) => {
-            let r = c.rep
+        Some((_, r)) => {
             if proto_scalar(r).is_none() && proto_struct(g, r).is_none() && proto_enum(g, r).is_none() && proto_conv(g, r).is_none() {
                 return Err("it holds {quoted(g, a)}, represented as {quoted(g, r)}, which has no protobuf form")
             }
@@ -1285,8 +1355,8 @@ fn proto_bodies(g0: Gen, t: types.Ty) -> ((ast.Block, ast.Block), Gen) {
     match proto_conv(g, t) {
         // through the representation; a direction without its function is
         // never used (E0212), and is written as a stand-in
-        Some(c) => {
-            let ((e, d, _), g2) = proto_coders(g, c.rep)
+        Some((c, rep)) => {
+            let ((e, d, _), g2) = proto_coders(g, rep)
             g = g2
             let enc = match c.enc {
                 Some(f) => call(g, e, [call(g, f, [x])]),
@@ -1418,24 +1488,25 @@ fn module_of(n: Str) -> Str {
 }
 
 // A type inside `t` (or `t`) with a representation but without the
-// function a conversion in this direction needs, if any.
-fn lacking(g: Gen, t: types.Ty, encode: Bool) -> Option[Conv] {
+// function a conversion in this direction needs, if any: its conversion,
+// and the type as it is there.
+fn lacking(g: Gen, t: types.Ty, encode: Bool) -> Option[(Conv, Str)] {
     let mut seen: Map[Str, Bool] = map()
     lacking_in(g, t, encode, mut seen)
 }
 
-fn lacking_in(g: Gen, t: types.Ty, encode: Bool, mut seen: Map[Str, Bool]) -> Option[Conv] {
+fn lacking_in(g: Gen, t: types.Ty, encode: Bool, mut seen: Map[Str, Bool]) -> Option[(Conv, Str)] {
     let k = show(g, t)
     if seen.contains(k) {
         return None
     }
     seen[k] = true
     match t {
-        TNamed(n, []) if g.convs.contains(n) => {
+        TNamed(n, _) if g.convs.contains(n) => {
             let c = g.convs[n]
             let has = if encode { c.enc.is_some() } else { c.dec.is_some() }
             if !has {
-                return Some(c)
+                return Some((c, k))
             }
         },
         _ => {},
@@ -1451,17 +1522,21 @@ fn lacking_in(g: Gen, t: types.Ty, encode: Bool, mut seen: Map[Str, Bool]) -> Op
 
 // The E0212 for converting `t` (in `what`) in a direction `c` has no
 // function for.
-fn missing(g: Gen, e: ast.Expr, what: Str, t: types.Ty, c: Conv, encode: Bool) -> diag.Diag {
+fn missing(g: Gen, e: ast.Expr, what: Str, t: types.Ty, lack: (Conv, Str), encode: Bool) -> diag.Diag {
+    let (c, held) = lack
     let attr = if encode { "encode" } else { "decode" }
-    let msg = if show(g, t) == c.ty {
-        "`{what}` cannot convert `{c.ty}`: it has no `@{attr}` function"
+    let msg = if show(g, t) == held {
+        "`{what}` cannot convert `{held}`: it has no `@{attr}` function"
     } else {
-        "`{what}` cannot convert {quoted(g, t)}: it holds `{c.ty}`, which has no `@{attr}` function"
+        "`{what}` cannot convert {quoted(g, t)}: it holds `{held}`, which has no `@{attr}` function"
     }
+    let gens = if c.gens.is_empty() { "" } else { "[" + c.gens.join(", ") + "]" }
+    let own = show(g, TNamed(c.ty, params_of(c)))
+    let rep = show(g, rep_at(c, params_of(c)))
     let note = if encode {
-        "add an `@encode` function beside `{c.ty}`: `fn({c.ty}) -> {show(g, c.rep)}`"
+        "add an `@encode` function beside `{c.ty}`: `fn{gens}({own}) -> {rep}`"
     } else {
-        "add a `@decode` function beside `{c.ty}`: `fn({show(g, c.rep)}) -> Result[{c.ty}, Str]`"
+        "add a `@decode` function beside `{c.ty}`: `fn{gens}({rep}) -> Result[{own}, Str]`"
     }
     diag.error("E0212", e.span, msg).note(note)
 }
@@ -1476,9 +1551,11 @@ pub struct Conversions {
 // The `@encode` and `@decode` functions of `items` (which checked as `c`),
 // as src/derive.ml's `conversions` finds them (E0129, E0402): each takes
 // one value and gives another, a struct or enum declared in the same module
-// and without type parameters to and from its representation, at most one
-// of each per type, both through the same representation, and the
-// representation never holds the type again. In a module they are `pub`:
+// to and from its representation, at most one of each per type, both through
+// the same representation, and the representation never holds the type
+// again. A type with type parameters is converted for all of its arguments:
+// the function's type parameters are the type's, in any order and by any
+// names, without bounds. In a module they are `pub`:
 // the conversions are written in the json, yaml and sql modules.
 pub fn conversions(items: List[ast.Item], c: typecheck.Checked) -> Conversions {
     let mut structs: Map[Str, ast.StructDecl] = map()
@@ -1511,13 +1588,14 @@ pub fn conversions(items: List[ast.Item], c: typecheck.Checked) -> Conversions {
         }
         let name = short(d.name)
         let encode = kind == "encode"
-        let (n, r) = match check_conv(g, d, kind) {
+        let found = match check_conv(g, d, kind) {
             Err(msg) => {
                 diags.push(diag.error("E0129", d.span, msg))
                 continue
             },
             Ok(x) => x,
         }
+        let n = found.ty
         let have = convs.get(n)
         let same = match have {
             Some(h) => if encode { h.enc } else { h.dec },
@@ -1532,10 +1610,13 @@ pub fn conversions(items: List[ast.Item], c: typecheck.Checked) -> Conversions {
             None => {},
         }
         match have {
-            Some(h) if show(g, h.rep) != show(g, r) => {
+            Some(h) if show(g, rep_at(h, fresh_of(h))) != show(g, rep_at(found, fresh_of(h))) => {
+                let own = params_of(h)
+                let r = rep_at(found, own)
+                let hr = rep_at(h, own)
                 let other = (if encode { h.dec } else { h.enc }) ?? ""
                 let oname = where_.get(other).map(|w| w.1) ?? other
-                let (en, er, dn, dr) = if encode { (name, r, oname, h.rep) } else { (oname, h.rep, name, r) }
+                let (en, er, dn, dr) = if encode { (name, r, oname, hr) } else { (oname, hr, name, r) }
                 diags.push(diag.error("E0129", d.span, "`{en}` gives {quoted(g, er)}, but `{dn}` takes {quoted(g, dr)}").note("a type has one representation: `@encode` gives it and `@decode` takes it"))
                 continue
             },
@@ -1549,7 +1630,7 @@ pub fn conversions(items: List[ast.Item], c: typecheck.Checked) -> Conversions {
             Some(h) => h,
             None => {
                 order.push(n)
-                Conv { ty: n, enc: None, dec: None, rep: r }
+                found
             },
         }
         convs[n] = if encode { { base with enc: Some(d.name) } } else { { base with dec: Some(d.name) } }
@@ -1559,20 +1640,21 @@ pub fn conversions(items: List[ast.Item], c: typecheck.Checked) -> Conversions {
     for n in order {
         let cv = convs[n]
         let mut seen: Map[Str, Bool] = map()
-        if holds_type(g, cv.rep, n, mut seen) {
+        if holds_type(g, rep_at(cv, fresh_of(cv)), n, mut seen) {
             let first = cv.enc ?? (cv.dec ?? "")
             let sp = where_.get(first).map(|w| w.0) ?? span0
-            diags.push(diag.error("E0129", sp, "the representation of `{n}`, {quoted(g, cv.rep)}, holds `{n}` again: converting it would never end"))
+            diags.push(diag.error("E0129", sp, "the representation of `{n}`, {quoted(g, rep_at(cv, params_of(cv)))}, holds `{n}` again: converting it would never end"))
         }
     }
     Conversions { convs, diags }
 }
 
 fn holds_type(g: Gen, t: types.Ty, n: Str, mut seen: Map[Str, Bool]) -> Bool {
-    let k = show(g, t)
-    if k == n {
-        return true
+    match t {
+        TNamed(m, _) if m == n => { return true },
+        _ => {},
     }
+    let k = show(g, t)
     if seen.contains(k) {
         return false
     }
@@ -1585,18 +1667,14 @@ fn holds_type(g: Gen, t: types.Ty, n: Str, mut seen: Map[Str, Bool]) -> Bool {
     false
 }
 
-// The type an `@encode` (or `@decode`, `kind`) function `d` converts and
-// its representation, or what is wrong with its signature.
-fn check_conv(g: Gen, d: ast.FnDecl, kind: Str) -> Result[(Str, types.Ty), Str] {
+// The conversion an `@encode` (or `@decode`, `kind`) function `d` is half
+// of, its function not yet in it, or what is wrong with its signature.
+fn check_conv(g: Gen, d: ast.FnDecl, kind: Str) -> Result[Conv, Str] {
     let name = short(d.name)
     let encode = kind == "encode"
     let shape = if encode { "`fn {name}(x: T) -> R`" } else { "`fn {name}(v: R) -> Result[T, Str]`" }
-    let generic = "a type with type parameters cannot have `@{kind}` yet"
     if d.params.len() != 1 || d.params[0].mutable {
         return Err(if encode { "an `@encode` function takes one parameter, the value it converts: {shape}" } else { "a `@decode` function takes one parameter, the representation: {shape}" })
-    }
-    if !d.generics.is_empty() {
-        return Err(generic)
     }
     let p = d.params[0]
     let t = if encode {
@@ -1613,35 +1691,52 @@ fn check_conv(g: Gen, d: ast.FnDecl, kind: Str) -> Result[(Str, types.Ty), Str] 
             None => None,
         }
     }
-    let r: Option[Result[types.Ty, Str]] = if encode { d.ret.map(|te| field_ty([], te)) } else { Some(field_ty([], p.ty)) }
+    let rep = if encode { d.ret } else { Some(p.ty) }
+    let env = d.generics.map(|x| (x, TNamed(x, [])))
+    let r: Option[Result[types.Ty, Str]] = rep.map(|te| field_ty(env, te))
     let (n, args) = match t {
         Some(x) => x,
         None => {
             return Err(if encode { "an `@encode` function takes a struct or enum declared in its module: {shape}" } else { "a `@decode` function gives a struct or enum declared in its module: {shape}" })
         },
     }
-    let generic_type = match g.structs.get(n) {
-        Some(sd) => !sd.generics.is_empty(),
-        None => match g.enums.get(n) {
-            Some(ed) => !ed.generics.is_empty(),
-            None => false,
-        },
+    let gens = match g.structs.get(n) {
+        Some(sd) => sd.generics,
+        None => g.enums.get(n).map(|ed| ed.generics) ?? [],
     }
-    if !args.is_empty() || generic_type {
-        return Err(generic)
+    let gs = gens.join(", ")
+    if gens.is_empty() && !d.generics.is_empty() {
+        return Err("`{n}` has no type parameters, so `{name}` cannot have any")
+    }
+    let pars = param_names(args)
+    if !gens.is_empty() && (pars.len() != args.len() || pars.sort() != d.generics.sort()) {
+        let want = if encode { "`fn {name}[{gs}](x: {n}[{gs}]) -> R`" } else { "`fn {name}[{gs}](v: R) -> Result[{n}[{gs}], Str]`" }
+        return Err("`{n}` has type parameters, so `{name}` converts every `{n}[{gs}]`: {want}")
+    }
+    if !d.bounds.is_empty() {
+        return Err("`{name}` converts every `{n}[{gs}]`, so its type parameters cannot have bounds")
     }
     match r {
         None => Err("an `@encode` function gives the representation: {shape}"),
         Some(Err(w)) => Err("the representation of `{n}` cannot be {w}, which json, yaml and sql do not convert"),
-        Some(Ok(rt)) => {
-            if show(g, rt) == n {
-                let verb = if encode { "gives" } else { "takes" }
-                Err("`{n}` is converted to another type, and `{name}` {verb} `{n}` itself")
-            } else {
-                Ok((n, rt))
-            }
+        Some(Ok(TNamed(m, _))) if m == n => {
+            let verb = if encode { "gives" } else { "takes" }
+            Err("`{n}` is converted to another type, and `{name}` {verb} `{n}` itself")
         },
+        Some(Ok(_)) => Ok(Conv { ty: n, gens, enc: None, dec: None, rep: rep ?? p.ty, pars }),
     }
+}
+
+// The names among `args`, types written without arguments.
+fn param_names(args: List[ast.TyExpr]) -> List[Str] {
+    let mut out: List[Str] = []
+    for a in args {
+        match a.desc {
+            TyName(p, []) => out.push(p),
+            _ => {},
+        }
+    }
+    out
 }
 
 // The struct or enum `te` names, when it is declared in `d`'s module.
@@ -1804,8 +1899,12 @@ pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], proto: Opti
                         rdiags[j] = rdiags[j] + [d]
                     },
                     Ok(t) if lacking(sg, t, !decode).is_some() => {
-                        let cv = lacking(sg, t, !decode) ?? Conv { ty: "", enc: None, dec: None, rep: TErr }
-                        rdiags[j] = rdiags[j] + [missing(sg, e, what, t, cv, !decode)]
+                        match lacking(sg, t, !decode) {
+                            Some(cv) => {
+                                rdiags[j] = rdiags[j] + [missing(sg, e, what, t, cv, !decode)]
+                            },
+                            None => {},
+                        }
                     },
                     Ok(t) => match row_coders(sg, t) {
                         Ok(((reader, writer), g2)) => {
@@ -1855,8 +1954,12 @@ pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], proto: Opti
                         let w = match wrappers.get(key) {
                             Some(w) => Some(w),
                             None if lacking(sg, t, false).is_some() => {
-                                let cv = lacking(sg, t, false) ?? Conv { ty: "", enc: None, dec: None, rep: TErr }
-                                rdiags[j] = rdiags[j] + [missing(sg, e, what, t, cv, false)]
+                                match lacking(sg, t, false) {
+                                    Some(cv) => {
+                                        rdiags[j] = rdiags[j] + [missing(sg, e, what, t, cv, false)]
+                                    },
+                                    None => {},
+                                }
                                 None
                             },
                             None => match row_coders(sg, t) {

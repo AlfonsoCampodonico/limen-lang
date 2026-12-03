@@ -17928,8 +17928,22 @@ fn main(root: Root) {
     let e129 name decl msg = says name ("use json\n\nstruct Id {\n    n: Int,\n}\n\nstruct Box[T] {\n    x: T,\n}\n\n" ^ decl ^ "\nfn main() {}\n") "E0129" msg in
     e129 "convert-two-params" "@encode\nfn a(x: Id, y: Int) -> Str {\n    \"\"\n}\n" "an `@encode` function takes one parameter, the value it converts: `fn a(x: T) -> R`";
     e129 "convert-not-own-type" "@encode\nfn b(x: Int) -> Str {\n    \"\"\n}\n" "an `@encode` function takes a struct or enum declared in its module";
-    e129 "convert-generic-type" "@encode\nfn c(x: Box[Int]) -> Str {\n    \"\"\n}\n" "a type with type parameters cannot have `@encode` yet";
-    e129 "convert-generic-fn" "@decode\nfn k[T](x: T) -> Result[Id, Str] {\n    Err(\"\")\n}\n" "a type with type parameters cannot have `@decode` yet";
+    e129 "convert-generic-type" "@encode\nfn c(x: Box[Int]) -> Str {\n    \"\"\n}\n" "`Box` has type parameters, so `c` converts every `Box[T]`: `fn c[T](x: Box[T]) -> R`";
+    e129 "convert-generic-fn" "@decode\nfn k[T](x: T) -> Result[Id, Str] {\n    Err(\"\")\n}\n" "`Id` has no type parameters, so `k` cannot have any";
+    e129 "convert-generic-bound" "interface Named {\n    fn name(self) -> Str\n}\n\n@encode\nfn c[T: Named](x: Box[T]) -> Str {\n    x.x.name()\n}\n" "`c` converts every `Box[T]`, so its type parameters cannot have bounds";
+    e129 "convert-generic-cycle" "@encode\nfn c[T](x: Box[T]) -> List[Box[T]] {\n    []\n}\n" "the representation of `Box`, `List[Box[T]]`, holds `Box` again";
+    e129 "convert-generic-itself" "@encode\nfn c[T](x: Box[T]) -> Box[List[T]] {\n    Box { x: [x.x] }\n}\n" "`Box` is converted to another type, and `c` gives `Box` itself";
+    e129 "convert-generic-reps" "struct Two[A, B] {\n    a: A,\n    b: B,\n}\n\n@encode\nfn f[A, B](x: Two[A, B]) -> (A, B) {\n    (x.a, x.b)\n}\n\n@decode\nfn g[X, Y](v: (Y, X)) -> Result[Two[X, Y], Str] {\n    Err(\"\")\n}\n" "`f` gives `(A, B)`, but `g` takes `(B, A)`";
+    (let box = "use json\n\nstruct Box[T] {\n    items: List[T],\n}\n\n@encode\nfn box_out[T](x: Box[T]) -> List[T] {\n    x.items\n}\n" in
+     let both = box ^ "\n@decode\nfn box_in[A](v: List[A]) -> Result[Box[A], Str] {\n    if v.is_empty() { Err(\"empty\") } else { Ok(Box { items: v }) }\n}\n" in
+     out "convert-generic-tree"
+       (both ^ "\nstruct Tree {\n    n: Int,\n    kids: Option[Box[Tree]],\n}\n\nfn main(root: Root) {\n    let t = Tree { n: 1, kids: Some(Box { items: [Tree { n: 2, kids: None }] }) }\n    let s = json.encode(t)\n    root.stdout.print(s)\n    let back: Result[Tree, Str] = json.decode(s)\n    root.stdout.print(\"{back == Ok(t)}\")\n}\n")
+       "{\"n\":1,\"kids\":[{\"n\":2}]}\ntrue\n";
+     out "convert-generic-place" (both ^ "\nfn main(root: Root) {\n    let e: Result[Box[Box[Int]], Str] = json.decode(\"[[1],[]]\")\n    root.stdout.print(\"{e}\")\n}\n") "Err(\"`[1]`: empty\")\n";
+     says "convert-generic-missing" (box ^ "\nfn main() {\n    let x: Result[Box[Int], Str] = json.decode(\"1\")\n}\n") "E0212" "add a `@decode` function beside `Box`: `fn[T](List[T]) -> Result[Box[T], Str]`";
+     (* a module's *)
+     out ~modules:[ ("lib", "pub struct Id[T] {\n    n: Int,\n}\n\n@encode\npub fn id_out[T](x: Id[T]) -> Int {\n    x.n\n}\n\n@decode\npub fn id_in[T](n: Int) -> Result[Id[T], Str] {\n    Ok(Id { n })\n}\n") ] "convert-generic-module"
+       "use json\nuse lib\n\nstruct User {\n    id: lib.Id[User],\n}\n\nfn main(root: Root) {\n    let u = User { id: lib.Id { n: 5 } }\n    let s = json.encode(u)\n    let r: Result[User, Str] = json.decode(s)\n    root.stdout.print(\"{s} {r == Ok(u)}\")\n}\n" "{\"id\":5} true\n");
     e129 "convert-decode-error-type" "@decode\nfn d(s: Str) -> Result[Id, Int] {\n    Err(1)\n}\n" "a `@decode` function gives a struct or enum declared in its module: `fn d(v: R) -> Result[T, Str]`";
     e129 "convert-to-itself" "@encode\nfn e(x: Id) -> Id {\n    x\n}\n" "`Id` is converted to another type, and `e` gives `Id` itself";
     e129 "convert-no-result" "@encode\nfn e(x: Id) {\n}\n" "an `@encode` function gives the representation";
