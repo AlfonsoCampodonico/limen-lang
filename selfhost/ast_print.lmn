@@ -215,10 +215,10 @@ fn item(i: ast.Item) -> Str {
         IIface(f) => "interface " + f.name + "[" + f.generics.join(",") + "]\{" + f.methods.map(|m| m.name + "(" + ((if f.mut_self.contains(m.name) { ["mut self"] } else { [] }) + m.params.map(|x| params([x]))).join(",") + ")" + ret(m.ret)).join(";") + "\}",
         IStruct(s) => {
             let foreign = s.foreign.map(|f| "foreign " + escaped(f.lib) + " ") ?? ""
-            let fields = commas(s.fields, |f| if s.embeds.contains(f.name) { "embed " + ty(f.ty) } else { f.name + ":" + ty(f.ty) + maybe(f.key, |k| " as " + escaped(k.0)) + maybe(f.num, |n| " field {n.0}") + deprecated(f.deprecated) })
+            let fields = commas(s.fields, |f| if s.embeds.contains(f.name) { "embed " + ty(f.ty) } else { f.name + ":" + ty(f.ty) + maybe(f.key, |k| " as " + escaped(k.0)) + maybe(f.num, |n| " field {n.0}") + maybe(f.kind, |k| " " + k) + deprecated(f.deprecated) })
             foreign + "struct " + s.name + "[" + generics(s.generics, s.bounds) + "]\{" + fields + "\}"
         },
-        IEnum(e) => "enum " + e.name + "[" + generics(e.generics, e.bounds) + "]\{" + commas(e.variants, |v| v.name + "(" + commas(v.payload, ty) + ")" + maybe(v.num, |n| " field {n.0}") + deprecated(v.deprecated)) + "\}",
+        IEnum(e) => "enum " + e.name + "[" + generics(e.generics, e.bounds) + "]\{" + commas(e.variants, |v| v.name + "(" + commas(v.payload, ty) + ")" + maybe(v.num, |n| " field {n.0}") + maybe(v.kind, |k| " " + k) + deprecated(v.deprecated)) + "\}",
         IType(a) => "type " + a.name + "[" + a.generics.join(",") + "]=" + ty(a.body),
     }
 }

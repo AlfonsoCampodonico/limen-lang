@@ -72,24 +72,28 @@ field    ::= pfield akfd? | key sp1 pfield afd? | fnum sp1 pfield akd? | dep sp1
 pfield   ::= ident sp ":" sp type
 # a field's key outside Limen, for json, yaml and sql: a one-line plain
 # string that is not empty
-fkey     ::= "\"" (strchar | escape)+ "\""
+fkey     ::= "\"" (strchar | escape)+ "\"" | "`" [^`]+ "`"
 # an embedded struct: its type alone, starting with a capital (`User`, `auth.User`, `Box[Int]`)
 embed    ::= (ident ".")? upper (sp "[" ws typearg (isep typearg)* (ws ",")? ws "]")?
 enum     ::= "enum" sp1 ident sp bgenerics? sp "{" ws (variant (isep variant)* (ws ",")?)? ws "}"
-variant  ::= nd? ident | ident afd | fnum sp1 ident ad | dep sp1 ident af | dep sp1 vpay | vpay ad?
+variant  ::= vnd? ident | ident vafd | vnum sp1 ident ad | dep sp1 ident vaf | dep sp1 vpay | vpay ad? | nd vone | vone afd | fnum sp1 vone ad | dep sp1 vone af
 vpay     ::= ident sp "(" ws type (isep type)* (ws ",")? ws ")"
+vone     ::= ident sp "(" ws type (ws ",")? ws ")"
 
 # ---------- attributes ----------
 # Only the five the compiler knows: `@deprecated("msg")` before a
 # declaration (on its line or the lines above), a field or a variant;
 # `@key("k")` before a field, with no `as`, each with one plain one-line
-# string; `@field(n)` before a field or a variant without a payload, with
-# one integer; `@encode` or `@decode`, without arguments, before a function
-# that is not a method. On a field or a variant they go before its name or
-# after its type or payload, on that line. Each at most once, in any order.
+# string; `@field(n)` before a field or a variant with at most one value,
+# with one integer and, except on a variant without a value, a kind;
+# `@encode` or `@decode`, without arguments, before a function that is not a
+# method. On a field or a variant they go before its name or after its type
+# or payload, on that line. Each at most once, in any order.
 dep      ::= "@deprecated(" fkey ")"
 key      ::= "@key(" fkey ")"
-fnum     ::= "@field(" int ")"
+fnum     ::= "@field(" ws int (isep kind)? (ws ",")? ws ")"
+vnum     ::= "@field(" int ")"
+kind     ::= "sint" | "fixed" | "sfixed" | "float"
 # before: two of the three, or all of them, in any order; `nd`, of `@field`
 # and `@deprecated`, at least one
 lkf      ::= key sp1 fnum sp1 | fnum sp1 key sp1
@@ -97,6 +101,8 @@ lkd      ::= key sp1 dep sp1 | dep sp1 key sp1
 lfd      ::= fnum sp1 dep sp1 | dep sp1 fnum sp1
 lkfd     ::= key sp1 lfd | fnum sp1 lkd | dep sp1 lkf
 nd       ::= fnum sp1 | dep sp1 | lfd
+# `vnd`, as `nd` with the plain number of a variant without a value
+vnd      ::= vnum sp1 | dep sp1 | vnum sp1 dep sp1 | dep sp1 vnum sp1
 # after: at least one of those named, in any order
 ak       ::= sp1 key
 af       ::= sp1 fnum
@@ -105,6 +111,8 @@ akf      ::= ak af? | af ak?
 akd      ::= ak ad? | ad ak?
 afd      ::= af ad? | ad af?
 akfd     ::= ak afd? | af akd? | ad akf?
+vaf      ::= sp1 vnum
+vafd     ::= vaf ad? | ad vaf?
 conv     ::= "@encode" | "@decode"
 asep     ::= sp1 | sp "\n" ws
 
@@ -178,7 +186,7 @@ upper  ::= [A-Z] [A-Za-z0-9_]*
 int    ::= "0x" [0-9a-fA-F] [0-9a-fA-F_]* | "0b" [01] [01_]* | [0-9] [0-9_]*
 float  ::= [0-9] [0-9_]* ("." [0-9] [0-9_]* exp? | exp)
 exp    ::= [eE] [+-]? [0-9]+
-string ::= mlstr | "\"" (strchar | escape | interp)* "\""
+string ::= raw | mlstr | "\"" (strchar | escape | interp)* "\""
 # a multi-line string: three quotes ending their line, lines of text, and
 # three quotes on a line of their own (the grammar does not check that every
 # line is indented at least as far as the closing line)
@@ -189,13 +197,15 @@ mlnq    ::= [^"\n\\{] | escape | interp | mljoin
 mlchar  ::= [^\n\\{] | escape | interp | mljoin
 # a line ending in a backslash goes on with the next one
 mljoin  ::= "\\" "\r"? "\n"
-plainstr ::= mlplain | "\"" (strchar | escape)* "\""
+plainstr ::= raw | mlplain | "\"" (strchar | escape)* "\""
 mlplain  ::= "\"\"\"" [ \t\r]* "\n" mlpline* [ \t]* "\"\"\""
 mlpline  ::= [ \t]* (mlpfirst mlpchar* | "\"" | "\"\"")? "\n"
 mlpfirst ::= [^ \t\n"\\{] | escape | mljoin | "\"" mlpnq | "\"\"" mlpnq
 mlpnq    ::= [^"\n\\{] | escape | mljoin
 mlpchar  ::= [^\n\\{] | escape | mljoin
 strchar ::= [^"\\{]
+# a raw string: no escapes and no interpolation
+raw     ::= "`" [^`]* "`"
 # `\u{e9}`: a Unicode character in 1 to 6 hex digits, at most 10ffff and
 # not a surrogate (d800 to dfff)
 escape  ::= "\\" [ntr\\"{}0] | "\\u{" ucode "}"

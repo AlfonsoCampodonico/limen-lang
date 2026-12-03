@@ -1,0 +1,26 @@
+// raw strings: no escapes, no interpolation
+fn kind(s: Str) -> Str {
+    match s {
+        `{"type":"A"}` => "a",
+        `` => "empty",
+        `\n` | `two
+lines` => "other",
+        _ => "none",
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(`{"type": "ERROR", "path": "C:\new"} // not a comment`)
+    out.print("{`a}b`.len()} {kind(`{"type":"A"}`)} {kind(``)} {kind("\\n")} {kind(`two
+lines`)}")
+    out.print("{["{`"`}"].join(`,`)}")
+    out.print((`(` + `)`) + `x`)  // after
+    out.print("""
+        a `quoted` {`}`}
+        """)
+}
+
+test `raw "name"` {
+    assert_eq(`{`, "\{")
+}

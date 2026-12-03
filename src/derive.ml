@@ -53,11 +53,18 @@ let sprintf = Printf.sprintf
 (* A type with `@encode` and `@decode` functions (SPEC 19, json): the
    conversions treat it as a leaf that goes through its representation. *)
 type conv = {
-  c_ty : string; (* the type, a struct or enum without type parameters *)
+  c_ty : string; (* the type, a struct or enum *)
+  c_gen : string list; (* its type parameters *)
   c_enc : string option; (* its `@encode` function, `fn(T) -> R` *)
   c_dec : string option; (* its `@decode` function, `fn(R) -> Result[T, Str]` *)
-  c_rep : ty; (* R *)
+  c_rep : ty list -> ty; (* R, for the type with these type arguments *)
 }
+
+(* A type by its name and arguments, as errors name it: its own type
+   parameters for a conversion of every [Box[T]]. *)
+let params gen = List.map (fun g -> TNamed (g, [])) gen
+let conv_shown c = show (TNamed (c.c_ty, params c.c_gen))
+let rep_shown c = show (c.c_rep (params c.c_gen))
 
 type st = {
   q : string; (* the module's name in this program: "json" or "std/json", "yaml", "sql", ... *)
@@ -134,7 +141,7 @@ let value_ty st = TNamed (jf st st.vt, [])
 let kids st t =
   try
     match repr t with
-    | TNamed (n, []) when Hashtbl.mem st.convs n -> [ (Hashtbl.find st.convs n).c_rep ]
+    | TNamed (n, args) when Hashtbl.mem st.convs n -> [ (Hashtbl.find st.convs n).c_rep args ]
     | TNamed (n, []) when n = jf st st.vt || (st.other <> "" && n = st.other) -> []
     | TNamed ("Option", [ a ]) | TList a | TMap (_, a) -> [ a ]
     | TNamed (n, args) when is_tuple_name n -> args
@@ -330,12 +337,12 @@ and bodies st t : block * block * block option =
   let items_then v at ts made = on_ok (call st (jf st "from_items") [ v; at; int (List.length ts) ]) "items" (seq (item_parts at ts) made) in
   let self = cyclic st t in
   match repr t with
-  | TNamed (n, []) when Hashtbl.mem st.convs n ->
-    (* through the representation: never inside itself (E0129), so no steps;
-       a direction without its function is never used (E0212), and is
-       written as a stand-in *)
+  | TNamed (n, args) when Hashtbl.mem st.convs n ->
+    (* through the representation, which holds its type again only through
+       a type argument (E0129 otherwise); a direction without its function
+       is never used (E0212), and is written as a stand-in *)
     let c = Hashtbl.find st.convs n in
-    let r = c.c_rep in
+    let r = c.c_rep args in
     (try need [ r ] with Unsupported w -> raise (Unsupported (sprintf "%s through the representation of `%s`" w (show t))));
     let enc =
       match c.c_enc with
@@ -347,7 +354,11 @@ and bodies st t : block * block * block option =
       | Some f -> call st (jf st "through") [ call st (snd (coders st r)) [ v; at ]; at; fnv f ]
       | None -> call st "Err" [ str st "" ]
     in
-    (only enc, only dec, None)
+    let step () =
+      let made = match c.c_dec with Some f -> call st (jf st "through") [ var st "r"; at; fnv f ] | None -> call st "Err" [ str st "" ] in
+      only (go (call st (step_name st r) [ v; at; ex st (EClosure ([ ("r", None, st.sp) ], kont made)) ]))
+    in
+    (only enc, only dec, if self then Some (step ()) else None)
   | TNamed ("Option", [ a ]) ->
     need [ a ];
     let e, d = coders st a in
@@ -546,13 +557,14 @@ let row_coders st t : string * string =
                used (E0212), and is written as a stand-in *)
             let conv a =
               match repr a with
-              | TNamed (n, []) when Hashtbl.mem st.convs n -> (
+              | TNamed (n, args) when Hashtbl.mem st.convs n -> (
                 let c = Hashtbl.find st.convs n in
-                match column c.c_rep with
+                let r = c.c_rep args in
+                match column r with
                 | Some k -> Some (c, k)
                 | None ->
                   raise
-                    (Unsupported (sprintf "its field `%s` is a `%s`, represented as `%s`, which is not a column type" f (show ft) (show c.c_rep))))
+                    (Unsupported (sprintf "its field `%s` is a `%s`, represented as `%s`, which is not a column type" f (show ft) (show r))))
               | _ -> None
             in
             let stub_read = try_ st (call st "Err" [ call st "Failed" [ str st "" ] ]) and stub_write = call st (jf st "of_str") [ str st "" ] in
@@ -619,9 +631,24 @@ let proto_scalar t =
   | TBytes -> Some ("bytes", 2)
   | _ -> None
 
+(* The helper suffix and wire type of a number written as `@field(n, kind)`
+   says, or None when protobuf has no such kind for it. *)
+let proto_kind t kind =
+  match (kind, proto_scalar t) with
+  | "sint", Some (("int" | "int32") as s, _) -> Some ("sint_" ^ s, 0)
+  | "fixed", Some ("uint32", _) -> Some ("fixed_uint32", 5)
+  | "fixed", Some ("uint64", _) -> Some ("fixed_uint64", 1)
+  | "sfixed", Some ("int", _) -> Some ("sfixed_int", 1)
+  | "sfixed", Some ("int32", _) -> Some ("sfixed_int32", 5)
+  | "float", Some ("double", _) -> Some ("float", 5)
+  | _ -> None
+
 (* A type with `@encode`/`@decode`: converted through its representation,
    never by its own shape. *)
-let proto_conv st t = match repr t with TNamed (n, []) when Hashtbl.mem st.convs n -> Some (Hashtbl.find st.convs n) | _ -> None
+let proto_conv st t =
+  match repr t with
+  | TNamed (n, args) when Hashtbl.mem st.convs n -> let c = Hashtbl.find st.convs n in Some (c, c.c_rep args)
+  | _ -> None
 
 let proto_struct st t =
   match repr t with
@@ -632,7 +659,7 @@ let proto_enum st t =
   match repr t with TNamed (n, args) when n <> "Option" && Hashtbl.mem st.enums n && not (Hashtbl.mem st.convs n) -> Some (n, args) | _ -> None
 
 (* What a type is written as: its representation's, all the way down. *)
-let rec proto_rep st t = match proto_conv st t with Some c -> proto_rep st c.c_rep | None -> t
+let rec proto_rep st t = match proto_conv st t with Some (_, r) -> proto_rep st r | None -> t
 
 (* The wire type of an element: a scalar's, 0 for an enum, 2 for a
    message; a type with a representation has its representation's. *)
@@ -640,12 +667,40 @@ let proto_wire st t =
   let t = proto_rep st t in
   match proto_scalar t with Some (_, w) -> w | None -> if proto_enum st t <> None then 0 else 2
 
-(* A struct's fields with their numbers and types, once [proto_check] has
+(* A oneof: an `Option` of an enum whose variants each carry one value and
+   have a `@field` number, on a struct field without one. The enum, and its
+   variants with their numbers, types and kinds. *)
+let proto_oneof st ft =
+  match repr ft with
+  | TNamed ("Option", [ a ]) -> (
+    match proto_enum st a with
+    | Some (n, args) -> (
+      let ed = Hashtbl.find st.enums n in
+      let one (v, _, ts) = match (ts, List.assoc_opt v ed.en_nums) with [ t ], Some (k, _) -> Some (v, k, t) | _ -> None in
+      match List.map one ed.en_variants with
+      | vs when vs <> [] && List.for_all Option.is_some vs ->
+        let env = List.combine ed.en_gen args in
+        Some (n, List.map (fun (v, k, t) -> (v, k, field_ty env t, List.assoc_opt v ed.en_kinds)) (List.filter_map Fun.id vs))
+      | _ -> None)
+    | None -> None)
+  | _ -> None
+
+(* A struct's fields with their numbers (0 for a oneof, whose variants have
+   their own) and types, once [proto_check] has
    passed it. *)
 let proto_fields st n args =
   let sd = Hashtbl.find st.structs n in
   let env = List.combine sd.st_gen args in
-  List.map (fun (f, _, fte) -> (f, fst (List.assoc f sd.st_nums), field_ty env fte)) sd.st_fields
+  List.map
+    (fun (f, _, fte) ->
+      let ft = field_ty env fte in
+      let num =
+        match proto_oneof st ft with
+        | Some _ -> 0
+        | None -> fst (List.assoc f sd.st_nums)
+      in
+      (f, num, ft, List.assoc_opt f sd.st_kinds))
+    sd.st_fields
 
 (* A variant's number: its `@field`, or its index. *)
 let proto_variants st n =
@@ -667,16 +722,63 @@ let proto_check st top =
       Hashtbl.replace seen (show t) ();
       let sd = Hashtbl.find st.structs n in
       let env = List.combine sd.st_gen args in
+      let taken = Hashtbl.create 8 in
+      let take k what =
+        match Hashtbl.find_opt taken k with
+        | Some other -> raise (Proto_no (sprintf "%s and %s of `%s` both have the number %d" other what (show t) k))
+        | None -> Hashtbl.replace taken k what
+      in
       List.iter
         (fun (f, _, fte) ->
-          if not (List.mem_assoc f sd.st_nums) then raise (Proto_no (sprintf "field `%s` of `%s` has no `@field` number" f (show t)));
+          let num = List.assoc_opt f sd.st_nums in
+          let oneof = if num <> None then None else match field_ty env fte with ft -> proto_oneof st ft | exception Unsupported _ -> None in
+          if num = None && oneof = None then raise (Proto_no (sprintf "field `%s` of `%s` has no `@field` number" f (show t)));
+          Option.iter (fun (k, _) -> take k (sprintf "field `%s`" f)) num;
           let ft =
             try field_ty env fte
             with Unsupported w -> raise (Proto_no (sprintf "field `%s` of `%s` holds %s, which has no protobuf form" f (show t) w))
           in
-          field ft)
+          (match List.assoc_opt f sd.st_kinds with
+           | Some k ->
+             let a = match repr ft with TNamed ("Option", [ a ]) | TList a -> a | TMap (_, v) -> v | _ -> ft in
+             if proto_kind a k = None then
+               raise (Proto_no (sprintf "field `%s` of `%s` is `%s`, which protobuf does not write as `%s`" f (show t) (show ft) k))
+           | None -> ());
+          match oneof with
+          | Some (n, vs) ->
+            List.iter
+              (fun (v, k, a, kind) ->
+                take k (sprintf "variant `%s` of `%s`" v n);
+                (match kind with
+                 | Some w when proto_kind a w = None ->
+                   raise (Proto_no (sprintf "variant `%s` of `%s` is `%s`, which protobuf does not write as `%s`" v n (show a) w))
+                 | _ -> ());
+                elem a)
+              vs
+          | None ->
+            field ft;
+            (* one that is always there, through a type with parameters, may
+               be this message again, which would have no end *)
+            (match proto_conv st ft with
+             | Some (c, r) when c.c_gen <> [] && needs (show t) (Hashtbl.create 8) r ->
+               raise (Proto_no (sprintf "field `%s` of `%s` always holds another `%s`, through the representation of `%s`" f (show t) (show t) (show ft)))
+             | _ -> ()))
         sd.st_fields
     end
+  (* is a message shown as [k] always inside a [t]? *)
+  and needs k seen t =
+    let t = proto_rep st t in
+    match proto_struct st t with
+    | None -> false
+    | Some (n, args) ->
+      show t = k
+      || (not (Hashtbl.mem seen (show t)))
+         && begin
+           Hashtbl.replace seen (show t) ();
+           let sd = Hashtbl.find st.structs n in
+           let env = List.combine sd.st_gen args in
+           List.exists (fun (_, _, fte) -> match field_ty env fte with ft -> needs k seen ft | exception Unsupported _ -> false) sd.st_fields
+         end
   and field ft =
     match repr ft with
     | TNamed ("Option", [ a ]) | TList a -> elem a
@@ -685,8 +787,7 @@ let proto_check st top =
     | _ -> elem ft
   and elem a =
     match proto_conv st a with
-    | Some c ->
-      let r = c.c_rep in
+    | Some (_, r) ->
       if proto_scalar r = None && proto_struct st r = None && proto_enum st r = None && proto_conv st r = None then
         raise (Proto_no (sprintf "it holds `%s`, represented as `%s`, which has no protobuf form" (show a) (show r)));
       elem r
@@ -701,9 +802,9 @@ let proto_check st top =
       | None, None -> no a
   in
   match (proto_conv st top, proto_struct st top) with
-  | Some c, _ ->
+  | Some (_, r), _ ->
     if proto_struct st (proto_rep st top) = None then
-      raise (Proto_no (sprintf "it is represented as `%s`, and only a struct whose fields have `@field` numbers is a message" (show c.c_rep)));
+      raise (Proto_no (sprintf "it is represented as `%s`, and only a struct whose fields have `@field` numbers is a message" (show r)));
     elem top
   | None, Some (n, args) -> message top n args
   | None, None -> raise (Proto_no "only a struct whose fields have `@field` numbers is a message")
@@ -746,10 +847,10 @@ and proto_bodies st t : block * block =
   let int n = ex st (EInt (Int64.of_int n)) in
   let only e = block st [] e in
   match (proto_conv st t, proto_struct st t, proto_enum st t) with
-  | Some c, _, _ ->
+  | Some (c, rep), _, _ ->
     (* through the representation; a direction without its function is
        never used (E0212), and is written as a stand-in *)
-    let e, d, _ = proto_coders st c.c_rep in
+    let e, d, _ = proto_coders st rep in
     let enc = match c.c_enc with Some f -> call st e [ call st f [ x ] ] | None -> call st (jf st "of_str") [ str st "" ] in
     let dec = match c.c_dec with Some f -> call st (jf st "through") [ call st d [ r; at ]; at; var st f ] | None -> call st "Err" [ str st "" ] in
     (only enc, only dec)
@@ -757,38 +858,74 @@ and proto_bodies st t : block * block =
     let fs = proto_fields st n args in
     (* the parts' coders first, in order *)
     List.iter
-      (fun (_, _, ft) ->
+      (fun (_, _, ft, _) ->
         match repr ft with
+        | _ when proto_oneof st ft <> None ->
+          Option.iter (fun (_, vs) -> List.iter (fun (_, _, a, _) -> ignore (proto_coders st a)) vs) (proto_oneof st ft)
         | TNamed ("Option", [ a ]) | TList a -> ignore (proto_coders st a)
         | TMap (k, v) -> ignore (proto_coders st k); ignore (proto_coders st v)
         | _ -> ignore (proto_coders st ft))
       fs;
-    let enc_of a = let e, _, _ = proto_coders st a in e and dec_of a = let _, d, _ = proto_coders st a in d in
-    let wire_of a = let _, _, w = proto_coders st a in w in
-    let put (f, num, ft) =
+    let coders kind a =
+      match Option.bind kind (proto_kind a) with
+      | Some (s, w) -> (jf st ("of_" ^ s), jf st ("from_" ^ s), w)
+      | None -> proto_coders st a
+    in
+    let put (f, num, ft, kind) =
+      let enc_of a = let e, _, _ = coders kind a in e and wire_of a = let _, _, w = coders kind a in w in
       let value = ex st (EField (x, f, st.sp)) in
       match repr ft with
       | TNamed ("Option", [ a ]) -> call st (jf st "put_option") [ int num; int (wire_of a); value; var st (enc_of a) ]
       | TList a -> call st (jf st (if wire_of a = 2 then "put_repeated" else "put_packed")) [ int num; value; var st (enc_of a) ]
-      | TMap (k, v) -> call st (jf st "put_map") [ int num; value; int (wire_of k); var st (enc_of k); int (wire_of v); var st (enc_of v) ]
+      | TMap (k, v) -> call st (jf st "put_map") [ int num; value; int (proto_wire st k); var st (let e, _, _ = proto_coders st k in e); int (wire_of v); var st (enc_of v) ]
       | _ when proto_struct st (proto_rep st ft) <> None -> call st (jf st "always") [ int num; int 2; call st (enc_of ft) [ value ] ]
       | _ -> call st (jf st "put") [ int num; int (wire_of ft); call st (enc_of ft) [ value ] ]
     in
-    let get (f, num, ft) =
+    let get (f, num, ft, kind) =
+      let dec_of a = let _, d, _ = coders kind a in d and wire_of a = let _, _, w = coders kind a in w in
       let fsv = var st "fs" and path = call st (jf st "inside") [ at; str st f ] in
       let got =
         match repr ft with
+        | _ when proto_oneof st ft <> None ->
+          let n, vs = Option.get (proto_oneof st ft) in
+          let arm (v, k, a, kind) =
+            let _, d, _ = coders kind a in
+            let read = try_ st (call st (jf st "one") [ fsv; int k; path; var st d ]) in
+            { apat = pat st (PInt (Int64.of_int k)); aguard = None; abody = call st "Ok" [ call st "Some" [ ex st (EMethod (var st n, v, st.sp, [ read ])) ] ] }
+          in
+          let none = { apat = pat st PWild; aguard = None; abody = call st "Ok" [ var st "None" ] } in
+          let last = call st (jf st "latest") [ fsv; ex st (EList (List.map (fun (_, k, _, _) -> int k) vs)) ] in
+          ex st (EMatch (last, List.map arm vs @ [ none ]))
         | TNamed ("Option", [ a ]) -> call st (jf st "maybe") [ fsv; int num; path; var st (dec_of a) ]
         | TList a when wire_of a = 2 -> call st (jf st "repeated") [ fsv; int num; path; var st (dec_of a) ]
         | TList a -> call st (jf st "packed") [ fsv; int num; path; int (wire_of a); var st (dec_of a) ]
-        | TMap (k, v) -> call st (jf st "map_of") [ fsv; int num; path; var st (dec_of k); var st (dec_of v) ]
+        | TMap (k, v) -> call st (jf st "map_of") [ fsv; int num; path; var st (let _, d, _ = proto_coders st k in d); var st (dec_of v) ]
         | _ -> call st (jf st "one") [ fsv; int num; path; var st (dec_of ft) ]
       in
       (f, st.sp, try_ st got)
     in
     (* written in order of their numbers, as protobuf's libraries write them *)
-    let by_num = List.sort (fun (_, a, _) (_, b, _) -> compare a b) fs in
-    let enc = call st (jf st "message") [ ex st (EList (List.map put by_num)) ] in
+    let puts =
+      List.concat_map
+        (fun ((f, num, ft, _) as field) ->
+          match proto_oneof st ft with
+          | Some (n, vs) ->
+            (* a part for each variant, at its own number *)
+            List.map
+              (fun (v, k, a, kind) ->
+                let e, _, w = coders kind a in
+                let set =
+                  { apat = pat st (PVariant (None, "Some", [ pat st (PVariant (Some n, v, [ pat st (PBind "p") ])) ])); aguard = None;
+                    abody = call st (jf st "always") [ int k; int w; call st e [ var st "p" ] ] }
+                in
+                let other = { apat = pat st PWild; aguard = None; abody = call st (jf st "nothing") [] } in
+                (k, ex st (EMatch (ex st (EField (x, f, st.sp)), [ set; other ]))))
+              vs
+          | None -> [ (num, put field) ])
+        fs
+    in
+    let by_num = List.stable_sort (fun (a, _) (b, _) -> compare a b) puts in
+    let enc = call st (jf st "message") [ ex st (EList (List.map snd by_num)) ] in
     let s = { sdesc = SLet (false, "fs", st.sp, None, try_ st (call st (jf st "fields") [ r; at ])); sspan = st.sp } in
     (only enc, block st [ s ] (call st "Ok" [ ex st (EStruct (n, st.sp, List.map get fs)) ]))
   | None, None, Some (n, _) ->
@@ -809,7 +946,8 @@ and proto_bodies st t : block * block =
 let module_of n = match String.rindex_opt n '.' with Some i -> String.sub n 0 i | None -> ""
 
 (* A type inside [t] (or [t]) with a representation but without the
-   function a conversion in this direction needs, if any. *)
+   function a conversion in this direction needs, if any: its conversion,
+   and the type as it is there. *)
 let lacking st t encode =
   let seen = Hashtbl.create 16 in
   let rec go t =
@@ -818,8 +956,8 @@ let lacking st t encode =
     else begin
       Hashtbl.replace seen k ();
       match repr t with
-      | TNamed (n, []) when Hashtbl.mem st.convs n && (let c = Hashtbl.find st.convs n in (if encode then c.c_enc else c.c_dec) = None) ->
-        Some (Hashtbl.find st.convs n)
+      | TNamed (n, _) when Hashtbl.mem st.convs n && (let c = Hashtbl.find st.convs n in (if encode then c.c_enc else c.c_dec) = None) ->
+        Some (Hashtbl.find st.convs n, k)
       | _ -> List.find_map go (kids st t)
     end
   in
@@ -827,21 +965,29 @@ let lacking st t encode =
 
 (* The E0212 for converting [t] (in [what]) in a direction [c] has no
    function for. *)
-let missing (e : expr) what t (c : conv) encode =
+let missing (e : expr) what t ((c : conv), held) encode =
   let attr = if encode then "encode" else "decode" in
+  let gens = if c.c_gen = [] then "" else sprintf "[%s]" (String.concat ", " c.c_gen) in
   Diag.make "E0212" e.espan
-    (if show t = c.c_ty then sprintf "`%s` cannot convert `%s`: it has no `@%s` function" what c.c_ty attr
-     else sprintf "`%s` cannot convert `%s`: it holds `%s`, which has no `@%s` function" what (show t) c.c_ty attr)
+    (if show t = held then sprintf "`%s` cannot convert `%s`: it has no `@%s` function" what held attr
+     else sprintf "`%s` cannot convert `%s`: it holds `%s`, which has no `@%s` function" what (show t) held attr)
     ~notes:
-      [ (if encode then sprintf "add an `@encode` function beside `%s`: `fn(%s) -> %s`" c.c_ty c.c_ty (show c.c_rep)
-         else sprintf "add a `@decode` function beside `%s`: `fn(%s) -> Result[%s, Str]`" c.c_ty (show c.c_rep) c.c_ty) ]
+      [ (if encode then sprintf "add an `@encode` function beside `%s`: `fn%s(%s) -> %s`" c.c_ty gens (conv_shown c) (rep_shown c)
+         else sprintf "add a `@decode` function beside `%s`: `fn%s(%s) -> Result[%s, Str]`" c.c_ty gens (rep_shown c) (conv_shown c)) ]
+
+(* Are [args] the type parameters [gens], each once? *)
+let all_params gens (args : ty_expr list) =
+  let names = List.filter_map (fun (a : ty_expr) -> match a.tdesc with TyName (p, []) -> Some p | _ -> None) args in
+  List.length names = List.length args && List.sort compare names = List.sort compare gens
 
 (* The program's `@encode` and `@decode` functions, by the type they
    convert, and what is wrong with them (E0129, E0402): each takes one
    value and gives another, a struct or enum declared in the same module
-   and without type parameters to and from its representation, at most one
-   of each per type, both through the same representation, and the
-   representation never holds the type again. In a module they are `pub`:
+   to and from its representation, at most one of each per type, both
+   through the same representation, and the representation never holds the
+   type again. A type with type parameters is converted for all of its
+   arguments: the function's type parameters are the type's, in any order
+   and by any names, without bounds. In a module they are `pub`:
    the conversions are written in the json, yaml and sql modules. *)
 let conversions (items : item list) : (string, conv) Hashtbl.t * Diag.t list =
   let structs = Hashtbl.create 16 and enums = Hashtbl.create 16 in
@@ -849,11 +995,11 @@ let conversions (items : item list) : (string, conv) Hashtbl.t * Diag.t list =
   let convs = Hashtbl.create 8 and order = ref [] and diags = ref [] in
   (* where each type's functions are, for the problems found once all are known *)
   let where = Hashtbl.create 8 in
-  let generic n =
+  let gens n =
     match (Hashtbl.find_opt structs n, Hashtbl.find_opt enums n) with
-    | Some sd, _ -> sd.st_gen <> []
-    | _, Some ed -> ed.en_gen <> []
-    | _ -> false
+    | Some sd, _ -> sd.st_gen
+    | _, Some ed -> ed.en_gen
+    | _ -> []
   in
   List.iter
     (function
@@ -867,12 +1013,10 @@ let conversions (items : item list) : (string, conv) Hashtbl.t * Diag.t list =
           | TyName (n, args) when (Hashtbl.mem structs n || Hashtbl.mem enums n) && module_of n = module_of d.fn_name -> Some (n, args)
           | _ -> None
         in
-        let rep_of (te : ty_expr) = try Ok (field_ty [] te) with Unsupported w -> Error w in
+        let rep_of (te : ty_expr) = try Ok (field_ty (List.map (fun g -> (g, TNamed (g, []))) d.fn_gen) te, te) with Unsupported w -> Error w in
         let checked =
           match d.fn_params with
           | [ p ] when not p.prm_mut -> (
-            if d.fn_gen <> [] then Error (sprintf "a type with type parameters cannot have `@%s` yet" kind)
-            else
               let t, r =
                 if encode then (target p.prm_ty, match d.fn_ret with Some te -> Some (rep_of te) | None -> None)
                 else
@@ -886,12 +1030,22 @@ let conversions (items : item list) : (string, conv) Hashtbl.t * Diag.t list =
                 Error
                   (if encode then sprintf "an `@encode` function takes a struct or enum declared in its module: %s" shape
                    else sprintf "a `@decode` function gives a struct or enum declared in its module: %s" shape)
-              | Some (n, args), _ when args <> [] || generic n -> Error (sprintf "a type with type parameters cannot have `@%s` yet" kind)
+              | Some (n, _), _ when gens n = [] && d.fn_gen <> [] -> Error (sprintf "`%s` has no type parameters, so `%s` cannot have any" n name)
+              | Some (n, args), _ when gens n <> [] && not (all_params d.fn_gen args) ->
+                let gs = String.concat ", " (gens n) in
+                Error
+                  (sprintf "`%s` has type parameters, so `%s` converts every `%s[%s]`: %s" n name n gs
+                     (if encode then sprintf "`fn %s[%s](x: %s[%s]) -> R`" name gs n gs else sprintf "`fn %s[%s](v: R) -> Result[%s[%s], Str]`" name gs n gs))
+              | Some (n, _), _ when List.exists (fun (_, bs) -> bs <> []) d.fn_bounds ->
+                Error (sprintf "`%s` converts every `%s[%s]`, so its type parameters cannot have bounds" name n (String.concat ", " (gens n)))
               | Some _, None -> Error (sprintf "an `@encode` function gives the representation: %s" shape)
               | Some (n, _), Some (Error w) ->
                 Error (sprintf "the representation of `%s` cannot be %s, which json, yaml and sql do not convert" n w)
-              | Some (n, _), Some (Ok r) when show r = n -> Error (sprintf "`%s` is converted to another type, and `%s` %s `%s` itself" n name (if encode then "gives" else "takes") n)
-              | Some (n, _), Some (Ok r) -> Ok (n, r))
+              | Some (n, _), Some (Ok (TNamed (rn, _), _)) when rn = n -> Error (sprintf "`%s` is converted to another type, and `%s` %s `%s` itself" n name (if encode then "gives" else "takes") n)
+              | Some (n, args), Some (Ok (_, te)) ->
+                (* the representation, from the type's arguments in order *)
+                let ps = List.map (fun (a : ty_expr) -> match a.tdesc with TyName (p, _) -> p | _ -> "") args in
+                Ok (n, fun ts -> field_ty (List.combine ps ts) te))
           | _ ->
             Error
               (if encode then sprintf "an `@encode` function takes one parameter, the value it converts: %s" shape
@@ -908,14 +1062,15 @@ let conversions (items : item list) : (string, conv) Hashtbl.t * Diag.t list =
             diags :=
               Diag.make "E0129" d.fn_span (sprintf "`%s` has two `@%s` functions, `%s` and `%s`" n kind (snd (Option.get (Hashtbl.find_opt where prev))) name)
               :: !diags
-          | Some c when show c.c_rep <> show r ->
+          | Some c when (let own = List.mapi (fun i _ -> TNamed (sprintf "$%d" i, [])) c.c_gen in show (c.c_rep own) <> show (r own)) ->
+            let own = params c.c_gen in
             let other = Option.get (if encode then c.c_dec else c.c_enc) in
             let oname = snd (Hashtbl.find where other) in
             let enc_n, enc_r, dec_n, dec_r = if encode then (name, r, oname, c.c_rep) else (oname, c.c_rep, name, r) in
             diags :=
               Diag.make "E0129" d.fn_span
                 ~notes:[ "a type has one representation: `@encode` gives it and `@decode` takes it" ]
-                (sprintf "`%s` gives `%s`, but `%s` takes `%s`" enc_n (show enc_r) dec_n (show dec_r))
+                (sprintf "`%s` gives `%s`, but `%s` takes `%s`" enc_n (show (enc_r own)) dec_n (show (dec_r own)))
               :: !diags
           | _ ->
             if module_of fn <> "" && not d.fn_pub then
@@ -925,7 +1080,7 @@ let conversions (items : item list) : (string, conv) Hashtbl.t * Diag.t list =
                 :: !diags;
             Hashtbl.replace where fn (d.fn_span, name);
             (match have with
-             | None -> order := n :: !order; Hashtbl.replace convs n { c_ty = n; c_enc = None; c_dec = None; c_rep = r }
+             | None -> order := n :: !order; Hashtbl.replace convs n { c_ty = n; c_gen = gens n; c_enc = None; c_dec = None; c_rep = r }
              | Some _ -> ());
             let c = Hashtbl.find convs n in
             Hashtbl.replace convs n (if encode then { c with c_enc = Some fn } else { c with c_dec = Some fn })))
@@ -942,18 +1097,18 @@ let conversions (items : item list) : (string, conv) Hashtbl.t * Diag.t list =
       let seen = Hashtbl.create 16 in
       let rec holds t =
         let k = show t in
-        k = n
+        (match repr t with TNamed (m, _) -> m = n | _ -> false)
         || (not (Hashtbl.mem seen k))
            && begin
              Hashtbl.replace seen k ();
              List.exists holds (kids st t)
            end
       in
-      if holds c.c_rep then
+      if holds (c.c_rep (List.mapi (fun i _ -> TNamed (sprintf "$%d" i, [])) c.c_gen)) then
         let first = Option.get (match c.c_enc with Some f -> Some f | None -> c.c_dec) in
         diags :=
           Diag.make "E0129" (fst (Hashtbl.find where first))
-            (sprintf "the representation of `%s`, `%s`, holds `%s` again: converting it would never end" n (show c.c_rep) n)
+            (sprintf "the representation of `%s`, `%s`, holds `%s` again: converting it would never end" n (rep_shown c) n)
           :: !diags)
     (List.rev !order);
   (convs, List.rev !diags)

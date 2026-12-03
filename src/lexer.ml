@@ -151,6 +151,10 @@ let esc_end src j =
   end
   else j + 2
 
+(* Index just past the raw string starting at [i] (a '`'): the next one. *)
+let skip_raw src i on_eof =
+  match String.index_from_opt src (i + 1) '`' with Some j -> j + 1 | None -> on_eof ()
+
 (* Index just past the string literal starting at [i] (a '"'). Handles
    escapes and nested interpolations, so `"{xs.join("-")}"` works, and
    multi-line strings. *)
@@ -180,6 +184,7 @@ and skip_braces src i on_eof =
       | '{' -> go (j + 1) (depth + 1)
       | '}' -> if depth = 0 then j + 1 else go (j + 1) (depth - 1)
       | '"' -> go (skip_string src j on_eof) depth
+      | '`' -> go (skip_raw src j on_eof) depth
       | _ -> go (j + 1) depth
   in
   go i 0
@@ -313,6 +318,13 @@ let lex ?(base = 0) file (src : string) : tokens =
       while !i < n && is_ident src.[!i] do incr i done;
       push (Words.find src lo !i) lo !i
     end
+    else if c = '`' then begin
+      (* a raw string: every byte up to the next backtick, as it is *)
+      let lo = !i in
+      i := skip_raw src lo (fun () -> fail "E0002" lo n "unterminated raw string; end it with a backtick");
+      let s = String.sub src (lo + 1) (!i - lo - 2) in
+      push (STR (if s = "" then [] else [ Lit s ])) lo !i
+    end
     else if c = '"' then begin
       let lo = !i in
       let parts = ref [] in
@@ -363,6 +375,7 @@ let lex ?(base = 0) file (src : string) : tokens =
            | '{' -> incr depth; incr j
            | '}' -> decr depth; incr j
            | '"' -> j := skip_string src !j (fun () -> fail "E0002" open_at n "unterminated string literal")
+           | '`' -> j := skip_raw src !j (fun () -> fail "E0002" open_at n "unterminated string literal")
            | '\\' ->
              (* code has no backslashes, so this is an escaped quote meant for a nested string *)
              fail "E0006" !j (!j + 2)

@@ -19,7 +19,7 @@ fn main(root: Root) {
         },
         Err(e) => out.print("error: " + e),
     }
-    for bad in ["[1,", "\{\"a\" 1\}", "tru", "\"abc", "[1] x", ""] {
+    for bad in ["[1,", `{"a" 1}`, "tru", `"abc`, "[1] x", ""] {
         match json.parse(bad) {
             Ok(_) => out.print("parsed?!"),
             Err(e) => out.print(e),

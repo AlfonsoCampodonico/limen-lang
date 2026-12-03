@@ -1,0 +1,13 @@
+use protobuf
+
+enum A {
+    X(Int) @field(1),
+    Y(Str) @field(1),
+}
+
+enum B {
+    X(Int) @field(0),
+    Y(Str) @field(19000),
+}
+
+fn main(root: Root) {}

@@ -1,0 +1,5 @@
+struct A {
+    @field(sint) a: Int,
+}
+
+fn main(root: Root) {}

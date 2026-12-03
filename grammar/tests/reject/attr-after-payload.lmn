@@ -1,5 +1,5 @@
 enum E {
-    A(Int) @field(1),
+    A(Int, Int) @field(1),
 }
 
 fn main() {}

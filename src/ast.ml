@@ -223,6 +223,9 @@ type struct_decl = {
   st_nums : (string * (int * span)) list;
       (* the fields written `name: T @field(n)`: each field's number in
          protobuf, and the attribute's span *)
+  st_kinds : (string * string) list;
+      (* the fields written `name: T @field(n, kind)`: how protobuf writes
+         the number, `sint`, `fixed`, `sfixed` or `float` *)
   st_deprecated : (string * span) option;
   st_field_deprecated : (string * (string * span)) list; (* field name -> message, attribute span *)
   st_pub : bool;
@@ -244,7 +247,9 @@ type enum_decl = {
   en_nums : (string * (int * span)) list;
       (* the variants written `Name @field(n)`: each one's number in
          protobuf, and the attribute's span; another variant's number is
-         its index *)
+         its index. In a protobuf oneof every variant carries one value and
+         has a number, its field's *)
+  en_kinds : (string * string) list; (* as [st_kinds], for a oneof's variants *)
 }
 
 (* `interface Shape { fn area(self) -> Float }`: the methods a type needs.

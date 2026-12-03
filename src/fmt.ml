@@ -104,6 +104,7 @@ let wrapped_span c lo hi =
      | '"' ->
        (* skip a string, its interpolations and lines included *)
        i := Lexer.skip_string c.src !i (fun () -> hi) - 1
+     | '`' -> i := Lexer.skip_raw c.src !i (fun () -> hi) - 1
      | '(' | '[' | '{' -> incr depth
      | ')' | ']' | '}' -> decr depth; if !depth = 0 then ok := false
      | _ -> ());
@@ -202,11 +203,16 @@ let escape s =
     s;
   Buffer.contents b
 
+(* The source being formatted: a raw string in a pattern stays one. *)
+let source = ref ""
+
 let rec pat (p : pat) =
   match p.pdesc with
   | PWild -> "_"
   | PBind n -> n
   | PInt n -> Int64.to_string n
+  | PStr _ when p.pspan.lo < String.length !source && !source.[p.pspan.lo] = '`' ->
+    String.sub !source p.pspan.lo (p.pspan.hi - p.pspan.lo)
   | PStr s -> "\"" ^ escape s ^ "\""
   | PBool b -> string_of_bool b
   | PVariant (q, v, args) ->
@@ -771,7 +777,8 @@ let item c (it : item) =
     trailing c (close + 1)
   | IFn ({ fn_test = Some name; _ } as d) ->
     new_line c 0;
-    add c ((if d.fn_bench then "bench" else "test") ^ " \"" ^ escape name ^ "\" ");
+    add c ((if d.fn_bench then "bench" else "test") ^ " "
+      ^ (if d.fn_span.lo < String.length c.src && c.src.[d.fn_span.lo] = '`' then slice c d.fn_span else "\"" ^ escape name ^ "\"") ^ " ");
     let cap p = p.prm_name ^ ": " ^ (if d.fn_virtual && p.prm_ty.tdesc = TyName ("Clock", []) then "virtual " else "") ^ ty p.prm_ty in
     if d.fn_params <> [] then add c ("(" ^ String.concat ", " (List.map cap d.fn_params) ^ ") ");
     (match d.fn_table with
@@ -983,6 +990,7 @@ let format ~file src =
   Source.add file src;
   let { uses; items } : file = Parser.parse_file file src in
   let comments = List.sort compare !Lexer.comments in
+  source := src;
   let c = { src; o = { lines = [] }; pending = comments } in
   let prev = ref (-1) in
   List.iter

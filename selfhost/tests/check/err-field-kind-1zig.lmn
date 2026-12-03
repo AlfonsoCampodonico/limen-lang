@@ -1,0 +1,5 @@
+struct A {
+    @field(1, zig) a: Int,
+}
+
+fn main(root: Root) {}

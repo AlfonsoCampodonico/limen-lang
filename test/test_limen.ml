@@ -17729,7 +17729,7 @@ Err("`spec.resourceVersion`: expected a string, found a sequence")
    says "attr-after-twice" "struct S {\n    @key(\"a\") x: Int @key(\"b\"),\n}\nfn main() {}\n" "E0127" "`@key` is given twice";
    says "attr-after-and-as" "struct S {\n    x: Int as \"b\" @key(\"a\"),\n}\nfn main() {}\n" "E0127" "";
    says "attr-after-embedded" "struct U { x: Int }\nstruct A {\n    U @key(\"u\"),\n}\nfn main() {}\n" "E0126" "";
-   says "attr-after-payload" "enum E {\n    A(Int) @field(1),\n}\nfn main() {}\n" "E0126" "";
+   says "attr-after-payload" "enum E {\n    A(Int, Int) @field(1),\n}\nfn main() {}\n" "E0126" "";
    says "attr-after-unknown" "struct S {\n    x: Int @kye(\"a\"),\n}\nfn main() {}\n" "E0125" "did you mean `key`?";
    (* the next line's attribute is the next field's, the last line's no field's *)
    says "attr-after-next-line" "struct S {\n    a: Int\n    @key(\"b\")\n}\nfn main() {}\n" "E0003" "";
@@ -17928,8 +17928,22 @@ fn main(root: Root) {
     let e129 name decl msg = says name ("use json\n\nstruct Id {\n    n: Int,\n}\n\nstruct Box[T] {\n    x: T,\n}\n\n" ^ decl ^ "\nfn main() {}\n") "E0129" msg in
     e129 "convert-two-params" "@encode\nfn a(x: Id, y: Int) -> Str {\n    \"\"\n}\n" "an `@encode` function takes one parameter, the value it converts: `fn a(x: T) -> R`";
     e129 "convert-not-own-type" "@encode\nfn b(x: Int) -> Str {\n    \"\"\n}\n" "an `@encode` function takes a struct or enum declared in its module";
-    e129 "convert-generic-type" "@encode\nfn c(x: Box[Int]) -> Str {\n    \"\"\n}\n" "a type with type parameters cannot have `@encode` yet";
-    e129 "convert-generic-fn" "@decode\nfn k[T](x: T) -> Result[Id, Str] {\n    Err(\"\")\n}\n" "a type with type parameters cannot have `@decode` yet";
+    e129 "convert-generic-type" "@encode\nfn c(x: Box[Int]) -> Str {\n    \"\"\n}\n" "`Box` has type parameters, so `c` converts every `Box[T]`: `fn c[T](x: Box[T]) -> R`";
+    e129 "convert-generic-fn" "@decode\nfn k[T](x: T) -> Result[Id, Str] {\n    Err(\"\")\n}\n" "`Id` has no type parameters, so `k` cannot have any";
+    e129 "convert-generic-bound" "interface Named {\n    fn name(self) -> Str\n}\n\n@encode\nfn c[T: Named](x: Box[T]) -> Str {\n    x.x.name()\n}\n" "`c` converts every `Box[T]`, so its type parameters cannot have bounds";
+    e129 "convert-generic-cycle" "@encode\nfn c[T](x: Box[T]) -> List[Box[T]] {\n    []\n}\n" "the representation of `Box`, `List[Box[T]]`, holds `Box` again";
+    e129 "convert-generic-itself" "@encode\nfn c[T](x: Box[T]) -> Box[List[T]] {\n    Box { x: [x.x] }\n}\n" "`Box` is converted to another type, and `c` gives `Box` itself";
+    e129 "convert-generic-reps" "struct Two[A, B] {\n    a: A,\n    b: B,\n}\n\n@encode\nfn f[A, B](x: Two[A, B]) -> (A, B) {\n    (x.a, x.b)\n}\n\n@decode\nfn g[X, Y](v: (Y, X)) -> Result[Two[X, Y], Str] {\n    Err(\"\")\n}\n" "`f` gives `(A, B)`, but `g` takes `(B, A)`";
+    (let box = "use json\n\nstruct Box[T] {\n    items: List[T],\n}\n\n@encode\nfn box_out[T](x: Box[T]) -> List[T] {\n    x.items\n}\n" in
+     let both = box ^ "\n@decode\nfn box_in[A](v: List[A]) -> Result[Box[A], Str] {\n    if v.is_empty() { Err(\"empty\") } else { Ok(Box { items: v }) }\n}\n" in
+     out "convert-generic-tree"
+       (both ^ "\nstruct Tree {\n    n: Int,\n    kids: Option[Box[Tree]],\n}\n\nfn main(root: Root) {\n    let t = Tree { n: 1, kids: Some(Box { items: [Tree { n: 2, kids: None }] }) }\n    let s = json.encode(t)\n    root.stdout.print(s)\n    let back: Result[Tree, Str] = json.decode(s)\n    root.stdout.print(\"{back == Ok(t)}\")\n}\n")
+       "{\"n\":1,\"kids\":[{\"n\":2}]}\ntrue\n";
+     out "convert-generic-place" (both ^ "\nfn main(root: Root) {\n    let e: Result[Box[Box[Int]], Str] = json.decode(\"[[1],[]]\")\n    root.stdout.print(\"{e}\")\n}\n") "Err(\"`[1]`: empty\")\n";
+     says "convert-generic-missing" (box ^ "\nfn main() {\n    let x: Result[Box[Int], Str] = json.decode(\"1\")\n}\n") "E0212" "add a `@decode` function beside `Box`: `fn[T](List[T]) -> Result[Box[T], Str]`";
+     (* a module's *)
+     out ~modules:[ ("lib", "pub struct Id[T] {\n    n: Int,\n}\n\n@encode\npub fn id_out[T](x: Id[T]) -> Int {\n    x.n\n}\n\n@decode\npub fn id_in[T](n: Int) -> Result[Id[T], Str] {\n    Ok(Id { n })\n}\n") ] "convert-generic-module"
+       "use json\nuse lib\n\nstruct User {\n    id: lib.Id[User],\n}\n\nfn main(root: Root) {\n    let u = User { id: lib.Id { n: 5 } }\n    let s = json.encode(u)\n    let r: Result[User, Str] = json.decode(s)\n    root.stdout.print(\"{s} {r == Ok(u)}\")\n}\n" "{\"id\":5} true\n");
     e129 "convert-decode-error-type" "@decode\nfn d(s: Str) -> Result[Id, Int] {\n    Err(1)\n}\n" "a `@decode` function gives a struct or enum declared in its module: `fn d(v: R) -> Result[T, Str]`";
     e129 "convert-to-itself" "@encode\nfn e(x: Id) -> Id {\n    x\n}\n" "`Id` is converted to another type, and `e` gives `Id` itself";
     e129 "convert-no-result" "@encode\nfn e(x: Id) {\n}\n" "an `@encode` function gives the representation";
@@ -17959,6 +17973,13 @@ fn main(root: Root) {
      ok "convert-fmt" (got = want) (sprintf "got:\n%s\nwant:\n%s" got want);
      check_fmt "convert-fmt" src ());
     ok "convert-explained" (List.mem_assoc "E0129" Diag.explanations) "no explanation");
+   (* raw strings *)
+   out "raw-string" "fn main(root: Root) {\n    root.stdout.print(`{\"a\": \"b\\n\"} // x`)\n    root.stdout.print(\"{`}`} {``.len()}\")\n    match \"a\\\"b\" {\n        `a\"b` => root.stdout.print(\"raw\"),\n        _ => root.stdout.print(\"no\"),\n    }\n}\n" "{\"a\": \"b\\n\"} // x\n} 0\nraw\n";
+   says "raw-string-open" "fn main() {\n    let x = `abc\n}\n" "E0002" "unterminated raw string; end it with a backtick";
+   says "raw-string-open-interp" "fn main() {\n    let x = \"{`abc}\"\n}\n" "E0002" "unterminated string literal";
+   (let src = "fn main() {\n    let x = `{\"a\"}`  // c\n    match x {\n        `\"` => {},\n        _ => {},\n    }\n}\n" in
+    let got = try Fmt.format ~file:"raw-fmt.lmn" src with Diag.Fatal d -> "error: " ^ d.message in
+    ok "raw-string-fmt" (got = src) got);
    (* protobuf: `@field(n)` and the conversions the compiler writes, checked
       byte for byte against encodings worked out from the protobuf spec *)
    (let pb name decls body want =
@@ -18017,6 +18038,9 @@ fn main(root: Root) {
       (enc "Outer" "Outer { a: 150 }" ^ enc "H" "H { o: Outer { a: 0 } }") "089601\ntrue\n0a00\ntrue\n";
     (* E0212 *)
     let e212 name decls body msg = says name ("use protobuf\n\n" ^ decls ^ "\nfn main() {\n" ^ body ^ "}\n") "E0212" msg in
+    (* bytes checked against protoc's *)
+    out "proto-kinds" "use protobuf\n\nstruct P {\n    @field(1, sint) a: Int,\n    @field(2, sint) b: Int32,\n    @field(3, fixed) c: UInt32,\n    @field(4, fixed) d: UInt64,\n    @field(5, sfixed) e: Int,\n    @field(6, sfixed) f: Int32,\n    @field(7, float) g: Float,\n    @field(8, sint) h: List[Int],\n    @field(9, float) i: List[Float],\n    @field(10, sfixed) j: Option[Int32],\n    @field(11, float) k: Map[Str, Float],\n}\n\nfn main(root: Root) {\n    let mut m: Map[Str, Float] = map()\n    m[\"x\"] = 2.5\n    let p = P { a: -3, b: (-2).to_int32(), c: 7, d: 9, e: -1, f: (-5).to_int32(), g: 0.1, h: [-1, 1, 9223372036854775807, -9223372036854775807 - 1], i: [1.5, -0.0, 1.0e-45, 3.5e38, 16777217.0, 1.0e-40], j: Some(0.to_int32()), k: m }\n    let b = protobuf.encode(p)\n    root.stdout.print(\"{b.len()} {b}\")\n    let q: Result[P, Str] = protobuf.decode(b)\n    root.stdout.print(\"{q}\")\n}\n" "102 bytes([8, 5, 16, 3, 29, 7, 0, 0, 0, 33, 9, 0, 0, 0, 0, 0, 0, 0, 41, 255, 255, 255, 255, 255, 255, 255, 255, 53, 251, 255, 255, 255, 61, 205, 204, 204, 61, 66, 22, 1, 2, 254, 255, 255, 255, 255, 255, 255, 255, 255, 1, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1, 74, 24, 0, 0, 192, 63, 0, 0, 0, 128, 1, 0, 0, 0, 0, 0, 128, 127, 0, 0, 128, 75, 194, 22, 1, 0, 85, 0, 0, 0, 0, 90, 8, 10, 1, 120, 21, 0, 0, 32, 64])\nOk(P { a: -3, b: -2, c: 7, d: 9, e: -1, f: -5, g: 0.100000001490116, h: [-1, 1, 9223372036854775807, -9223372036854775808], i: [1.5, -0.0, 1.40129846432482e-45, inf, 16777216.0, 9.99994610111476e-41], j: Some(0), k: {\"x\": 2.5} })\n";
+    out "proto-oneof" "use protobuf\n\nstruct Addr {\n    @field(1) street: Str,\n}\n\nenum Contact {\n    @field(5) Email(Str),\n    @field(2, sint) Phone(Int),\n    @field(7) Home(Addr),\n}\n\nenum Pick[T] {\n    @field(9) One(T),\n    @field(8) Two(Bool),\n}\n\nstruct Person {\n    @field(1) name: Str,\n    contact: Option[Contact],\n    @field(3) age: Int,\n    pick: Option[Pick[Int]],\n}\n\nfn show(out: Stdout, p: Person) {\n    let b = protobuf.encode(p)\n    let q: Result[Person, Str] = protobuf.decode(b)\n    out.print(\"{b}\")\n    out.print(\"{q}\")\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    show(out, Person { name: \"a\", contact: Some(Contact.Email(\"\")), age: 4, pick: None })\n    show(out, Person { name: \"a\", contact: Some(Contact.Phone(-2)), age: 4, pick: Some(Pick.One(0)) })\n    show(out, Person { name: \"a\", contact: Some(Contact.Home(Addr { street: \"s\" })), age: 0, pick: Some(Pick.Two(false)) })\n    show(out, Person { name: \"\", contact: None, age: 0, pick: None })\n    // the last one on the wire wins, whatever its number\n    let twice: Result[Person, Str] = protobuf.decode(bytes([42, 1, 120, 16, 3]))\n    out.print(\"{twice}\")\n    let back: Result[Person, Str] = protobuf.decode(bytes([16, 3, 42, 1, 120]))\n    out.print(\"{back}\")\n}\n" "bytes([10, 1, 97, 24, 4, 42, 0])\nOk(Person { name: \"a\", contact: Some(Email(\"\")), age: 4, pick: None })\nbytes([10, 1, 97, 16, 3, 24, 4, 72, 0])\nOk(Person { name: \"a\", contact: Some(Phone(-2)), age: 4, pick: Some(One(0)) })\nbytes([10, 1, 97, 58, 3, 10, 1, 115, 64, 0])\nOk(Person { name: \"a\", contact: Some(Home(Addr { street: \"s\" })), age: 0, pick: Some(Two(false)) })\nbytes([])\nOk(Person { name: \"\", contact: None, age: 0, pick: None })\nOk(Person { name: \"\", contact: Some(Phone(-2)), age: 0, pick: None })\nOk(Person { name: \"\", contact: Some(Email(\"x\")), age: 0, pick: None })\n";
     e212 "proto-no-number" "struct A {\n    @field(1) a: Int,\n    b: Int,\n}\n" "    let _ = protobuf.encode(A { a: 1, b: 2 })\n" "`protobuf.encode` cannot convert `A`: field `b` of `A` has no `@field` number";
     e212 "proto-no-number-note" "struct A {\n    b: Int,\n}\n" "    let _ = protobuf.encode(A { b: 2 })\n" "give every field a number: `id: Int @field(1)`";
     e212 "proto-payload" "enum S {\n    Dot,\n    Circle(Float),\n}\n\nstruct A {\n    @field(1) s: S,\n}\n" "    let _ = protobuf.encode(A { s: S.Dot })\n" "`protobuf.encode` cannot convert `A`: variant `Circle` of `S` has a payload";
@@ -18035,13 +18059,13 @@ fn main(root: Root) {
     attr "field-zero" "struct A {\n    @field(0) a: Int,\n}\n" "E0128" "a field number is 1 to 536870911, and not 19000 to 19999, which protobuf keeps for itself";
     attr "field-reserved" "struct A {\n    @field(19999) a: Int,\n}\n" "E0128" "a field number is 1 to 536870911";
     attr "field-too-big" "struct A {\n    @field(536870912) a: Int,\n}\n" "E0128" "a field number is 1 to 536870911";
-    attr "field-string" "struct A {\n    @field(\"1\") a: Int,\n}\n" "E0128" "`@field` takes one integer: `@field(1)`";
-    attr "field-bare" "struct A {\n    @field a: Int,\n}\n" "E0128" "`@field` takes one integer: `@field(1)`";
+    attr "field-string" "struct A {\n    @field(\"1\") a: Int,\n}\n" "E0128" "`@field` takes an integer, and may say how protobuf writes a number: `@field(1)`, `@field(1, sint)`";
+    attr "field-bare" "struct A {\n    @field a: Int,\n}\n" "E0128" "`@field` takes an integer, and may say how protobuf writes a number: `@field(1)`, `@field(1, sint)`";
     attr "field-variant-zero" "enum E {\n    A,\n    @field(0) B,\n}\n" "E0124" "variants `A` and `B` both have the number 0";
     attr "field-variant-big" "enum E {\n    @field(2147483648) A,\n}\n" "E0128" "a variant's number is 0 to 2147483647";
     attr "field-dup" "struct A {\n    @field(1) a: Int,\n    @field(1) b: Int,\n}\n" "E0124" "fields `a` and `b` both have the number 1";
     attr "field-variant-dup" "enum E {\n    A,\n    B,\n    @field(1) C,\n}\n" "E0124" "variants `B` and `C` both have the number 1";
-    attr "field-payload" "enum E {\n    @field(1) A(Int),\n}\n" "E0126" "`@field` goes on a variant without a payload";
+    attr "field-payload" "enum E {\n    @field(1) A(Int, Int),\n}\n" "E0126" "`@field` goes on a variant with at most one value";
     attr "field-on-fn" "@field(1)\nfn f() {}\n" "E0126" "`@field` goes on a struct field or an enum variant";
     attr "field-on-struct" "@field(1)\nstruct A {\n    a: Int,\n}\n" "E0126" "`@field` goes on a struct field or an enum variant";
     attr "field-embedded" "struct U {\n    a: Int,\n}\n\nstruct A {\n    @field(1) U,\n}\n" "E0126" "give it a field name to number it, as in `u: U @field(1)`";

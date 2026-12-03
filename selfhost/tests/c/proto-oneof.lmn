@@ -1,0 +1,43 @@
+use protobuf
+
+struct Addr {
+    street: Str @field(1),
+}
+
+enum Contact {
+    Email(Str) @field(5),
+    Phone(Int) @field(2, sint),
+    Home(Addr) @field(7),
+}
+
+enum Pick[T] {
+    One(T) @field(9),
+    Two(Bool) @field(8),
+}
+
+struct Person {
+    name: Str @field(1),
+    contact: Option[Contact],
+    age: Int @field(3),
+    pick: Option[Pick[Int]],
+}
+
+fn show(out: Stdout, p: Person) {
+    let b = protobuf.encode(p)
+    let q: Result[Person, Str] = protobuf.decode(b)
+    out.print("{b}")
+    out.print("{q}")
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    show(out, Person { name: "a", contact: Some(Contact.Email("")), age: 4, pick: None })
+    show(out, Person { name: "a", contact: Some(Contact.Phone(-2)), age: 4, pick: Some(Pick.One(0)) })
+    show(out, Person { name: "a", contact: Some(Contact.Home(Addr { street: "s" })), age: 0, pick: Some(Pick.Two(false)) })
+    show(out, Person { name: "", contact: None, age: 0, pick: None })
+    // the last one on the wire wins, whatever its number
+    let twice: Result[Person, Str] = protobuf.decode(bytes([42, 1, 120, 16, 3]))
+    out.print("{twice}")
+    let back: Result[Person, Str] = protobuf.decode(bytes([16, 3, 42, 1, 120]))
+    out.print("{back}")
+}

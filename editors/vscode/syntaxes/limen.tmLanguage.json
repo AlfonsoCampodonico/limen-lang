@@ -20,6 +20,9 @@
           "include": "#string-multiline"
         },
         {
+          "include": "#string-raw"
+        },
+        {
           "include": "#string"
         },
         {
@@ -72,6 +75,11 @@
     "comment": {
       "match": "//.*$",
       "name": "comment.line.double-slash.limen"
+    },
+    "string-raw": {
+      "name": "string.quoted.other.raw.limen",
+      "begin": "`",
+      "end": "`"
     },
     "string": {
       "name": "string.quoted.double.limen",

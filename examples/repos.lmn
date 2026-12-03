@@ -25,8 +25,8 @@ fn fetch_repos(net: Net, org: Str) -> Result[List[Str], IoError] {
 // No capability parameters: this function cannot do I/O.
 fn parse_names(body: Str) -> List[Str] {
     let mut names = []
-    for chunk in body.split("\"full_name\":").skip(1) {
-        let quoted = chunk.trim().split("\"")
+    for chunk in body.split(`"full_name":`).skip(1) {
+        let quoted = chunk.trim().split(`"`)
         names.push(quoted.get(1) ?? "?")
     }
     names

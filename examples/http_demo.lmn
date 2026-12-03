@@ -29,7 +29,7 @@ fn client(net: Net, port: Int) -> Str {
             Err(e) => log.push("{e}"),
         }
     }
-    match http.post(net, base + "/echo", "application/json", "[1, \{\"a\": true\}]") {
+    match http.post(net, base + "/echo", "application/json", `[1, {"a": true}]`) {
         Ok(r) => log.push("{r.status} {r.body}"),
         Err(e) => log.push("{e}"),
     }

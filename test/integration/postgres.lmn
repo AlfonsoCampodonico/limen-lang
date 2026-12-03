@@ -30,7 +30,7 @@ fn main(root: Root) -> Result[(), IoError] {
     db.exec("DROP TABLE IF EXISTS samples; CREATE TABLE samples (id INT PRIMARY KEY, note TEXT, ratio DOUBLE PRECISION, blob BYTEA, flag BOOLEAN)")?
     let s = Sample { id: 1, note: None, ratio: 0.25, blob: bytes([0, 255, 10, 13]), flag: true }
     db.exec("INSERT INTO samples VALUES ($1, $2, $3, $4, $5)", postgres.values(s))?
-    db.exec("INSERT INTO samples VALUES ($1, $2, $3, $4, $5)", postgres.values({ s with id: 2, note: Some("é \"quoted\""), flag: false }))?
+    db.exec("INSERT INTO samples VALUES ($1, $2, $3, $4, $5)", postgres.values({ s with id: 2, note: Some(`é "quoted"`), flag: false }))?
     let back: List[Sample] = db.all("SELECT * FROM samples ORDER BY id")?
     root.stdout.print("{back}")
 

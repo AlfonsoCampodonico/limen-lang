@@ -537,7 +537,7 @@ test "the bodies are the typed objects as JSON" {
     assert_eq(objects.map(|o| str_at(o.body, ["apiVersion"]) ?? ""), ["v1", "apps/v1", "v1"])
     // fields never set are not sent, so server-side apply does not claim them
     assert_eq(dig(objects[1].body, ["status"]), None)
-    assert_eq(json.stringify(objects[0].body), "\{\"apiVersion\":\"v1\",\"data\":\{\"index.html\":\"<h1>hi</h1>\"\},\"kind\":\"ConfigMap\",\"metadata\":\{\"labels\":\{\"app.kubernetes.io/name\":\"static-site\",\"limen.dev/site\":\"hello\"\},\"name\":\"hello-html\",\"namespace\":\"default\",\"ownerReferences\":[\{\"apiVersion\":\"limen.dev/v1\",\"controller\":true,\"kind\":\"StaticSite\",\"name\":\"hello\",\"uid\":\"uid-1\"\}]\}\}")
+    assert_eq(json.stringify(objects[0].body), `{"apiVersion":"v1","data":{"index.html":"<h1>hi</h1>"},"kind":"ConfigMap","metadata":{"labels":{"app.kubernetes.io/name":"static-site","limen.dev/site":"hello"},"name":"hello-html","namespace":"default","ownerReferences":[{"apiVersion":"limen.dev/v1","controller":true,"kind":"StaticSite","name":"hello","uid":"uid-1"}]}}`)
 }
 
 test "the deployment serves the page" {
@@ -625,7 +625,7 @@ test "watch events" for (line, said) in [
 test "an error status is an error" for (r, said) in [
     (Ok((200, obj([("kind", str("ConfigMap"))]))), Ok(200)),
     (Ok((201, json.Null)), Ok(201)),
-    (Ok((404, obj([("kind", str("Status")), ("message", str("configmaps \"x\" not found"))]))), Err("GET /x: 404 configmaps \"x\" not found")),
+    (Ok((404, obj([("kind", str("Status")), ("message", str(`configmaps "x" not found`))]))), Err(`GET /x: 404 configmaps "x" not found`)),
     (Ok((409, json.Null)), Err("GET /x: 409 null")),
     (Err(Failed("connection refused")), Err("GET /x: connection refused")),
 ] {

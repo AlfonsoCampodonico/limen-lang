@@ -734,18 +734,19 @@ let field_literal (asp : Span.t) =
    without `@field`: each in range, a field's 1 to 536870911 and not 19000
    to 19999, which protobuf keeps for itself, a variant's 0 to 2147483647;
    and no two the same, E0124 at the second. *)
-let check_field_numbers ctx ~variant names (nums : (string * (int * Span.t)) list) index =
+let check_field_numbers ctx ~variant ?(oneof = false) names (nums : (string * (int * Span.t)) list) index =
   List.iter
     (fun (_, (n, asp)) ->
-      let ok = if variant then n >= 0 && n <= 2147483647 else n >= 1 && n <= 536870911 && not (n >= 19000 && n <= 19999) in
+      let ok = if variant && not oneof then n >= 0 && n <= 2147483647 else n >= 1 && n <= 536870911 && not (n >= 19000 && n <= 19999) in
       if not ok then
         err ctx "E0128" (field_literal asp)
-          (if variant then "a variant's number is 0 to 2147483647"
+          (if variant && not oneof then "a variant's number is 0 to 2147483647"
            else "a field number is 1 to 536870911, and not 19000 to 19999, which protobuf keeps for itself"))
     nums;
   if nums <> [] then begin
     let what, note =
-      if variant then ("variants", "protobuf reads each variant by its number, and a variant without `@field` has its index")
+      if oneof then ("variants", "each variant of a oneof is a field, read and written by its number")
+      else if variant then ("variants", "protobuf reads each variant by its number, and a variant without `@field` has its index")
       else ("fields", "protobuf reads and writes each field by its number, so the numbers must differ")
     in
     let seen = Hashtbl.create 8 in
@@ -4028,7 +4029,9 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
               e.en_variants
           in
           (* a variant without `@field` is numbered by its index *)
-          check_field_numbers ctx ~variant:true (List.map (fun (v, vsp, _) -> (v, vsp)) e.en_variants) e.en_nums (fun i vsp -> Some (i, vsp));
+          let oneof = List.exists (fun (v, _, ts) -> ts <> [] && List.mem_assoc v e.en_nums) e.en_variants in
+          check_field_numbers ctx ~variant:true ~oneof (List.map (fun (v, vsp, _) -> (v, vsp)) e.en_variants) e.en_nums
+            (fun i vsp -> if oneof then None else Some (i, vsp));
           Hashtbl.replace ctx.variants e.en_name vs;
           take_pending (own_bounds e.en_name)
         end

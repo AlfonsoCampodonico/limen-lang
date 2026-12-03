@@ -1,0 +1,26 @@
+use sql
+
+struct Key[T] {
+    n: Int,
+}
+
+@encode
+fn key_out[T](x: Key[T]) -> Int {
+    x.n
+}
+
+@decode
+fn key_in[T](n: Int) -> Result[Key[T], Str] {
+    if n > 0 { Ok(Key { n }) } else { Err("not a key") }
+}
+
+struct User {
+    id: Key[User],
+    boss: Option[Key[User]],
+    name: Str,
+}
+
+fn main(root: Root) {
+    let u = User { id: Key { n: 3 }, boss: Some(Key { n: 4 }), name: "x" }
+    root.stdout.print("{sql.values(u)}")
+}
