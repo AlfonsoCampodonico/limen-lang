@@ -216,11 +216,11 @@ type struct_decl = {
          Limen, for the json, yaml and sql conversions, and where the key's
          string is written; a field not here is its own key *)
   st_key_attrs : (string * span) list;
-      (* the fields of [st_keys] written `@key("key") name: T`, with the
+      (* the fields of [st_keys] written `name: T @key("key")`, with the
          attribute's span; a field in [st_keys] and not here was written
          with `as "key"` *)
   st_nums : (string * (int * span)) list;
-      (* the fields written `@field(n) name: T`: each field's number in
+      (* the fields written `name: T @field(n)`: each field's number in
          protobuf, and the attribute's span *)
   st_deprecated : (string * span) option;
   st_field_deprecated : (string * (string * span)) list; (* field name -> message, attribute span *)
@@ -240,7 +240,7 @@ type enum_decl = {
   en_deprecated : (string * span) option;
   en_var_deprecated : (string * (string * span)) list; (* variant name -> message, attribute span *)
   en_nums : (string * (int * span)) list;
-      (* the variants written `@field(n) Name`: each one's number in
+      (* the variants written `Name @field(n)`: each one's number in
          protobuf, and the attribute's span; another variant's number is
          its index *)
 }
