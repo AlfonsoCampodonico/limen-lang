@@ -178,12 +178,13 @@ fn rhs(self: Printer, r: ir.Rhs) -> Str {
     }
 }
 
-fn mutation(m: ir.Mutation) -> Str {
+fn mutation(self: Printer, m: ir.Mutation) -> Str {
     match m {
         MSet(a) => "= {atom(a)}",
         MPush(a) => "push {atom(a)}",
         MPut(k, v) => "put {atom(k)} {atom(v)}",
         MRemove(k) => "remove {atom(k)}",
+        MBytes(n, xs, sp) => "bytes {n}({atoms(xs)}) {self.span(sp)}",
     }
 }
 
@@ -212,7 +213,7 @@ fn stmt(self: Printer, out: List[Str], ind: Str, s: ir.Stmt) -> (List[Str], Prin
         Decl(v) => out.push(ind + "decl {var_decl(v)}"),
         Init(v, r) => out.push(ind + "init {var(v)} = {pr.rhs(r)}{pr.kept(v)}"),
         Set(v, r, release) => out.push(ind + "set {var(v)} = {pr.rhs(r)} release={release}"),
-        Mutate(v, ss, m) => out.push(ind + "mutate {var(v)}{pr.steps(ss)} {mutation(m)}"),
+        Mutate(v, ss, m) => out.push(ind + "mutate {var(v)}{pr.steps(ss)} {pr.mutation(m)}"),
         If(c, a, b) => {
             out.push(ind + "if {atom(c)}")
             (out, pr) = pr.block(out, deeper, a)

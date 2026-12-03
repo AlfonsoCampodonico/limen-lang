@@ -52,6 +52,8 @@ enum Leaf {
     LPush(eval_value.Value),
     LPut(eval_value.Value, eval_value.Value),
     LRemove(eval_value.Value),
+    // a change to Bytes (ir.MBytes), already checked
+    LBytes(Str, List[eval_value.Value]),
 }
 
 struct Ev {
@@ -388,9 +390,26 @@ fn stmt(mut self: Ev, mut env: Map[Int, eval_value.Value], s: ir.Stmt) -> Flow {
                 MPush(x) => LPush(atom(env, x)),
                 MPut(k, x) => LPut(atom(env, k), atom(env, x)),
                 MRemove(k) => LRemove(atom(env, k)),
+                MBytes(n, xs, _) => LBytes(n, atoms(env, xs)),
             }
             match self.place(env, v, steps) {
                 Ok(hops) => {
+                    // a change to Bytes panics before it changes anything
+                    match m {
+                        MBytes(n, xs, sp) => {
+                            let fault = match self.get(env, env[v.id], steps) {
+                                Ok(cur) => eval_prims.bytes_fault(eval_value.bytes_of(cur), n, atoms(env, xs)),
+                                Err(_) => None,
+                            }
+                            match fault {
+                                Some(msg) => {
+                                    return self.panic_at(msg, sp)
+                                },
+                                None => {},
+                            }
+                        },
+                        _ => {},
+                    }
                     let root = env[v.id]
                     env[v.id] = VUnit
                     env[v.id] = set_at(root, hops, 0, leaf)
@@ -485,6 +504,7 @@ fn set_at(v: eval_value.Value, hops: List[Hop], i: Int, leaf: Leaf) -> eval_valu
                 m.remove(eval_value.key(k))
                 VMap(m)
             },
+            LBytes(n, args) => VBytes(eval_prims.bytes_change(eval_value.bytes_of(v), n, args)),
         }
     }
     match (hops[i], v) {
