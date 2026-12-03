@@ -50,7 +50,7 @@ fn keywords() -> List[Str] {
 // Names a constructor cannot take: the built-in functions, and the
 // package's own helpers.
 fn taken() -> List[Str] {
-    "panic channel atomic shared assert assert_eq map catch bytes keep embed embed_bytes embed_dir port port_name print Some None Ok Err".split(" ")
+    "panic channel atomic shared assert assert_eq map catch bytes keep embed embed_bytes embed_dir port port_name int_or_string_value int_or_string_from print Some None Ok Err".split(" ")
 }
 
 struct Gvk {
@@ -285,7 +285,7 @@ fn named(full: Str, api: Api, at: Str) -> Result[Str, Str] {
         return Ok("Str")
     }
     if s.format == Some("int-or-string") {
-        return Ok("json.Value")
+        return Ok("IntOrString")
     }
     match s.type ?? "" {
         "string" => Ok("Str"),
@@ -455,13 +455,36 @@ fn generate(api: Api, tag: Str) -> Result[Str, Str] {
         "use json",
         "",
         "// An int-or-string field (a Service's targetPort, a rollout's maxSurge):",
-        "// a port number, or a name or percentage.",
-        "pub fn port(n: Int) -> json.Value \{",
-        "    json.Int(n)",
+        "// a port number, or a name or percentage. In JSON and YAML it is the",
+        "// number or the string.",
+        "pub enum IntOrString \{",
+        "    Int(Int),",
+        "    Str(Str),",
         "\}",
         "",
-        "pub fn port_name(s: Str) -> json.Value \{",
-        "    json.Str(s)",
+        "@encode",
+        "pub fn int_or_string_value(x: IntOrString) -> json.Value \{",
+        "    match x \{",
+        "        Int(n) => json.Int(n),",
+        "        Str(s) => json.Str(s),",
+        "    \}",
+        "\}",
+        "",
+        "@decode",
+        "pub fn int_or_string_from(v: json.Value) -> Result[IntOrString, Str] \{",
+        "    match v \{",
+        "        json.Int(n) => Ok(Int(n)),",
+        "        json.Str(s) => Ok(Str(s)),",
+        "        _ => Err(\"expected an integer or a string\"),",
+        "    \}",
+        "\}",
+        "",
+        "pub fn port(n: Int) -> IntOrString \{",
+        "    Int(n)",
+        "\}",
+        "",
+        "pub fn port_name(s: Str) -> IntOrString \{",
+        "    Str(s)",
         "\}",
         "",
     ]

@@ -29,6 +29,12 @@ test "an int-or-string field" {
     assert_eq(json.encode(p), "\{\"port\":80,\"targetPort\":8080\}")
     let named = k8s.service_port(80, target_port: Some(k8s.port_name("http")))
     assert_eq(json.encode(named), "\{\"port\":80,\"targetPort\":\"http\"\}")
+    let typed = k8s.service_port(80, target_port: Some(k8s.Int(8080)))
+    assert_eq(typed, p)
+    let back: Result[k8s.ServicePort, Str] = json.decode(json.encode(named))
+    assert_eq(back, Ok(named))
+    let bad: Result[k8s.ServicePort, Str] = json.decode("\{\"port\":80,\"targetPort\":true\}")
+    assert_eq(bad, Err("`targetPort`: expected an integer or a string"))
 }
 
 // as kind's API server returned one, trimmed
@@ -58,7 +64,7 @@ test "a Deployment from the server" {
     assert_eq(d.metadata?.generation, Some(2))
     assert_eq(d.spec?.replicas, Some(2))
     assert_eq(d.status?.ready_replicas, Some(1))
-    assert_eq(d.spec?.strategy?.rolling_update?.max_surge, Some(json.Str("25%")))
+    assert_eq(d.spec?.strategy?.rolling_update?.max_surge, Some(k8s.Str("25%")))
     let c = d.spec?.template.spec?.containers[0]
     assert_eq(c?.image, Some("nginx:1.27-alpine"))
     assert_eq(c?.resources?.limits?.get("cpu"), Some("500m"))
