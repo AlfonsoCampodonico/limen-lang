@@ -172,11 +172,19 @@ let failure text =
 
 type bench_result = { iters : int; ns : int; allocs : int }
 
+(* Where to build a program to run once: in a new directory, so a file an
+   earlier run left behind is never in the way. Removed at exit, with what is
+   built next to the program. *)
+let native_exe () =
+  let dir = Filename.temp_dir "limen-native-" "" in
+  at_exit (fun () -> try Caps.remove_tree dir with Sys_error _ | Unix.Unix_error _ -> ());
+  Filename.concat dir "program"
+
 (* Build the test binary once; run the selected tests (and, with [bench],
    the selected benches) each in its own process. [tests] and [benches] are
    (index, name, takes_fs). *)
 let run_native_tests items tests benches bench =
-  let exe = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "limen-test-%d" (Unix.getpid ())) in
+  let exe = native_exe () in
   (* benchmarks measure the optimised program; tests build fast *)
   let flags = if bench = None then Some Native.dev_flags else None in
   Lower.lines := bench = None;
@@ -213,7 +221,6 @@ let run_native_tests items tests benches bench =
           | _ -> (name, Error (failure text)))
         benches
   in
-  List.iter (fun f -> try Sys.remove f with Sys_error _ -> ()) [ exe; exe ^ ".c"; exe ^ ".err" ];
   (test_results, bench_results)
 
 (* `--bench-time`: `1s`, `500ms`, `2m`, or `100x` for an exact count.
@@ -508,8 +515,7 @@ let cmd_run_native file grant_args prog_args =
   let grant_args = toml_grants file @ grant_args in
   warn_foreign (parse_grants grant_args);
   let items = checked file in
-  let dir = Filename.get_temp_dir_name () in
-  let exe = Filename.concat dir (Printf.sprintf "limen-%d" (Unix.getpid ())) in
+  let exe = native_exe () in
   Lower.lines := true;
   (match Native.build ~flags:Native.dev_flags items exe with
    | Ok () -> ()
@@ -525,7 +531,6 @@ let cmd_run_native file grant_args prog_args =
   in
   let pid = Unix.create_process exe (Array.of_list (exe :: args)) Unix.stdin Unix.stdout Unix.stderr in
   let _, status = Unix.waitpid [] pid in
-  List.iter (fun f -> try Sys.remove f with Sys_error _ -> ()) [ exe; exe ^ ".c" ];
   exit (match status with Unix.WEXITED n -> n | _ -> 1)
 
 let cmd_run file grant_args prog_args =
