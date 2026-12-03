@@ -1970,6 +1970,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `stream` | `fs` |
 | `websocket` | `net` and `rand` (a client's masking keys) |
 | `http2` | `net` and `clock` (`request_within`'s deadline) |
+| `grpc` | `net` and `clock` (`call_within`'s deadline) |
 | `crypto` | `rand` (keys and nonces); trusted with the runtime's own helper, which calls OpenSSL as TLS does |
 | `protobuf` | nothing: pure; trusted with the runtime's own helper for a `Float`'s bits |
 
@@ -2476,6 +2477,36 @@ HPACK, HTTP/2's header compression (RFC 7541), in Limen, as the `http2` module u
 - `hpack.decode(t, block, max_list = 262144) -> Result[(List[(Str, Str)], Table), Str]` decodes one header block: indexed fields, literals with and without indexing and never indexed, Huffman-coded strings, and table size updates (only at the start of a block, and never above the table's limit). A block that does not decode is an `Err` saying why (`"hpack: index 70 is not in the table"`, `"hpack: a string is cut short"`, `"hpack: bad padding at the end of a Huffman string"`, ...), as is a header list larger than `max_list` bytes counted as RFC 9113 counts them.
 - `hpack.encode(t, fields, huffman = true, index = true) -> (Bytes, Table)` encodes a block: a field the static table holds whole as its index, others as literals with a name index where one exists. With `index` they are added to the table; with `huffman` each string is Huffman-coded when that is no longer. It matches RFC 7541 Appendix C byte for byte.
 - `hpack.resize(t, max)` changes the table's size; the next `encode` starts with the size updates the peer needs.
+
+### grpc
+
+A gRPC client for unary calls, over `http2`, with messages in protobuf's wire format (`protobuf` above). Client only, and no streaming calls yet.
+
+```
+use grpc
+
+pub struct HelloRequest {
+    @field(1) name: Str,
+}
+
+pub struct HelloReply {
+    @field(1) message: Str,
+}
+
+let c = grpc.connect(root.net, "greeter.example.com:443")?
+let r: HelloReply = c.call("/helloworld.Greeter/SayHello", HelloRequest { name: "Ada" })?
+root.stdout.print(r.message)
+c.close()
+```
+
+- `grpc.connect(net, "host:port") -> Result[Client, IoError]` connects over TLS as `http2.connect` does (the certificate checked through `net`'s trust, `h2` agreed by ALPN), and `grpc.connect_plain(net, "host:port")` over plain TCP as `http2.connect_plain` does (h2c with prior knowledge, for servers inside a cluster). `c.close()` ends the connection; calls still waiting end `UNAVAILABLE`. Many tasks may make calls on one client at once, each a stream of its own.
+- `c.call(path, req, metadata = []) -> Result[Resp, Status]` calls the method at `path` (`"/package.Service/Method"`) with the message `req` and waits for the one message that answers it. It is a POST with `content-type: application/grpc` and `te: trailers`, then `metadata` (a `List[http.Header]`, sent as headers; the value of a name ending in `-bin` is sent as given, base64 already), and the body framed as gRPC frames a message: a byte 0 (not compressed), the length in four bytes, big-endian, and `protobuf.encode(req)`. `Req` and `Resp` are structs with `@field` numbers, as for `protobuf.encode` and `protobuf.decode`: the compiler writes `call` for each pair of types it is used with, so both must be known where it is used, `Resp` usually from the result's type (`let r: HelloReply = c.call(path, req)?`), or the call is E0212 ("`grpc.call` needs to know the type it converts here, and it is the type parameter `T`"), as is a type with no protobuf form ("`grpc.call` cannot convert `Bare`: field `id` of `Bare` has no `@field` number"). Metadata may not take gRPC's names or HTTP/2's (a name starting with `:` or `grpc-`, `content-type`, `te`, and the connection-specific ones): such a call is `INTERNAL` before anything is sent.
+- `c.call_within(clock, ms, path, req, metadata = [])` is `call` with a deadline: the server is told it (`grpc-timeout`, in milliseconds, or a coarser unit past eight digits), and a call still waiting after `ms` milliseconds on `clock` is `DEADLINE_EXCEEDED`, its stream reset; the connection stays usable. A deadline of 0 or less is `DEADLINE_EXCEEDED` before anything is sent.
+- `c.call_bytes(path, req, metadata = []) -> Result[Bytes, Status]` and `c.call_bytes_within(clock, ms, path, req, metadata = [])` are the same with the messages as `Bytes`, encoded and decoded by the caller.
+- `grpc.Status` has `code` (a `grpc.Code`), `message` (`Str`) and `details` (`Bytes`). `grpc.Code` has gRPC's seventeen codes, numbered 0 to 16 in this order: `Ok`, `Cancelled`, `Unknown`, `InvalidArgument`, `DeadlineExceeded`, `NotFound`, `AlreadyExists`, `PermissionDenied`, `ResourceExhausted`, `FailedPrecondition`, `Aborted`, `OutOfRange`, `Unimplemented`, `Internal`, `Unavailable`, `DataLoss`, `Unauthenticated` (written `grpc.NotFound` outside the module). `code.number()` is its number, `code.name()` its name as gRPC writes it (`NOT_FOUND`), and `grpc.code_of(n)` the code numbered `n`, `Unknown` for a number gRPC does not have. `status.message()` is `grpc: NOT_FOUND: no such item` (`grpc: NOT_FOUND` with no message), so a `Status` is an `Error` (section 4).
+- How a call ends: the status comes from the trailers, or from the headers when the response has no body (trailers-only). `grpc-status` `0` is a success, with the response's message; any other is `Err(Status)` with that code (a number gRPC does not have reads as `Unknown`), the message from `grpc-message`, percent-decoded, and the details from `grpc-status-details-bin`, base64-decoded (no bytes when it is missing or not base64). A response with no `grpc-status` is `Unknown`. An HTTP status other than 200 maps as gRPC's table does: 400 `Internal`, 401 `Unauthenticated`, 403 `PermissionDenied`, 404 `Unimplemented`, 429, 502, 503 and 504 `Unavailable`, any other `Unknown`, with the message "the server answered with HTTP status N". A request that got no response (`http2`'s `Err`: the connection failed or closed, the stream was reset, the server is going away) is `Unavailable` with that error's text. A successful status whose body is not exactly one message is `Internal` saying why ("the response holds no message", "the response holds more than one message", "the response's message is cut short: 2 of 9 bytes", "the response's message is compressed, and no compression was asked for"), as is a message that does not decode ("the response does not decode: ...", protobuf's error).
+- `grpc.frame(msg)` frames a message and `grpc.unframe(body)` reads the one message of a response's body, with the errors above. `grpc.decode_message(s)` percent-decodes `grpc-message` text, keeping a `%` not followed by two hex digits as it is, and `grpc.encode_message(s)` percent-encodes it as a server sends it (every byte outside printable ASCII, and `%`). `grpc.timeout(ms)` is the `grpc-timeout` value for a deadline.
+- Not yet: streaming calls (client, server and both), compression, a server, and channels over many connections (load balancing, name resolution, retries).
 
 ### websocket
 
