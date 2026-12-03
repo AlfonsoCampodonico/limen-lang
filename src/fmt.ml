@@ -700,10 +700,17 @@ let closing_brace c from =
   go from
 
 (* Where a field ends: after its `as "key"`, or its type. *)
-let field_end (s : struct_decl) f (t : ty_expr) = match List.assoc_opt f s.st_keys with Some (_, (ksp : Span.t)) -> ksp.hi | None -> t.tspan.hi
+let field_end ((_, _, (t : ty_expr)), own) = match own with Some (_, (ksp : Span.t), None) -> ksp.hi | _ -> t.tspan.hi
+
+(* The attribute of [attrs] written before the name at [nsp], after the
+   field or variant that ends at [after]: two may share a name. *)
+let own_attr c attrs name ~after (nsp : Span.t) =
+  match List.find_opt (fun (g, (_, (asp : Span.t))) -> g = name && asp.lo >= after && asp.hi <= nsp.lo) attrs with
+  | Some (_, (_, asp)) -> slice c asp ^ " "
+  | None -> ""
 
 let struct_close c (s : struct_decl) =
-  closing_brace c (match List.rev s.st_fields with (f, _, t) :: _ -> field_end s f t | [] -> s.st_span.hi)
+  closing_brace c (match List.rev (field_keys s) with field :: _ -> field_end field | [] -> s.st_span.hi)
 
 let enum_close c (e : enum_decl) =
   closing_brace c
@@ -792,24 +799,24 @@ let item c (it : item) =
     let single = not (has_newline c s.st_span.lo close) in
     let prev = ref (-1) in
     List.iter
-      (fun (f, (fsp : Span.t), t) ->
+      (fun (((f, (fsp : Span.t), t), own) as field) ->
         ignore (leading c 4 ~prev:!prev fsp.lo);
         new_line c 4;
         (* an embedded struct is written as its type alone; a key as it is written *)
         (* `@key` first; a key written `as "k"` becomes `@key("k")` *)
         let attrs =
-          (match (List.assoc_opt f s.st_key_attrs, List.assoc_opt f s.st_keys) with
-           | Some asp, _ -> slice c asp ^ " "
-           | None, Some (_, ksp) -> "@key(" ^ slice c ksp ^ ") "
-           | None, None -> "")
-          ^ (match List.assoc_opt f s.st_nums with Some (_, asp) -> slice c asp ^ " " | None -> "")
-          ^ match List.assoc_opt f s.st_field_deprecated with Some (_, asp) -> slice c asp ^ " " | None -> ""
+          (match own with
+           | Some (_, _, Some asp) -> slice c asp ^ " "
+           | Some (_, ksp, None) -> "@key(" ^ slice c ksp ^ ") "
+           | None -> "")
+          ^ own_attr c s.st_nums f ~after:!prev fsp
+          ^ own_attr c s.st_field_deprecated f ~after:!prev fsp
         in
         add c (attrs ^ (if List.mem f s.st_embeds then ty t else f ^ ": " ^ ty t) ^ ",");
-        let hi = field_end s f t in
+        let hi = field_end field in
         if not single then trailing c hi;
         prev := hi)
-      s.st_fields;
+      (field_keys s);
     if s.st_fields = [] then add c "}"
     else begin
       ignore (leading c 4 ~prev:!prev close);
@@ -828,8 +835,7 @@ let item c (it : item) =
         ignore (leading c 4 ~prev:!prev vsp.lo);
         new_line c 4;
         let attr =
-          (match List.assoc_opt v e.en_nums with Some (_, asp) -> slice c asp ^ " " | None -> "")
-          ^ match List.assoc_opt v e.en_var_deprecated with Some (_, asp) -> slice c asp ^ " " | None -> ""
+          own_attr c e.en_nums v ~after:!prev vsp ^ own_attr c e.en_var_deprecated v ~after:!prev vsp
         in
         add c (attr ^ v ^ (if ts = [] then "" else "(" ^ String.concat ", " (List.map ty ts) ^ ")") ^ ",");
         let hi = match List.rev ts with t :: _ -> t.tspan.hi + 1 | [] -> vsp.hi in

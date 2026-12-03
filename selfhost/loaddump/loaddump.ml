@@ -119,14 +119,13 @@ let item_parts = function
     sp s.st_span;
     bounds s.st_bounds;
     List.iter
-      (fun (f, fsp, t) ->
+      (fun ((f, fsp, t), own) ->
         sp fsp;
         ty t;
-        (match List.assoc_opt f s.st_keys with Some (_, ksp) -> sp ksp | None -> ());
-        (match List.assoc_opt f s.st_key_attrs with Some asp -> sp asp | None -> ());
+        (match own with Some (_, ksp, asp) -> sp ksp; Option.iter sp asp | None -> ());
         (match List.assoc_opt f s.st_nums with Some (_, asp) -> sp asp | None -> ());
         match List.assoc_opt f s.st_field_deprecated with Some (_, dsp) -> sp dsp | None -> ())
-      s.st_fields;
+      (field_keys s);
     (* a C struct's field types as written come after its attribute *)
     deprecated_sp (IStruct s);
     opt (fun (_, ts) -> List.iter ty ts) s.st_foreign

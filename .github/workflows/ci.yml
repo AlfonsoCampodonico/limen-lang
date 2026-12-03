@@ -28,7 +28,7 @@ jobs:
     # each step has its own limit, so a hang fails in minutes; this is the sum
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: System packages (Linux)
         if: runner.os == 'Linux'

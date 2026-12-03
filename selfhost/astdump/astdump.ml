@@ -103,14 +103,13 @@ let item_parts = function
     sp s.st_span;
     bounds s.st_bounds;
     List.iter
-      (fun (f, fsp, t) ->
+      (fun ((f, fsp, t), own) ->
         sp fsp;
         ty t;
-        (match List.assoc_opt f s.st_keys with Some (_, ksp) -> sp ksp | None -> ());
-        (match List.assoc_opt f s.st_key_attrs with Some asp -> sp asp | None -> ());
+        (match own with Some (_, ksp, asp) -> sp ksp; Option.iter sp asp | None -> ());
         (match List.assoc_opt f s.st_nums with Some (_, asp) -> sp asp | None -> ());
         match List.assoc_opt f s.st_field_deprecated with Some (_, dsp) -> sp dsp | None -> ())
-      s.st_fields
+      (field_keys s)
   | IEnum e ->
     sp e.en_span;
     bounds e.en_bounds;

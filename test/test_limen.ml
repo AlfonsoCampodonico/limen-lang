@@ -15060,6 +15060,9 @@ fn main(root: Root) {
   canonical "fmt-attr-escapes" "@deprecated(\"say \\\"no\\\" \\u{e9}\")\nstruct S {\n    @key(\"a\\\\b\") x: Int,\n}\n";
   canonical "fmt-attr-foreign" "foreign \"c\" {\n    @deprecated(\"use g\")\n    pub fn f() -> Int32\n    pub fn g() -> Int32\n}\n";
   fmt_case "fmt-as-to-key" "struct S {\n    x: Int as \"k\",\n}\n" "struct S {\n    @key(\"k\") x: Int,\n}\n";
+  fmt_case "fmt-repeated-field-keys"
+    "struct S {\n    z: Int as \"p\",\n    z: Int as \"q\",\n    @key(\"r\") z: Int,\n    z: Int,\n    @field(1) n: Int,\n    @field(2) n: Int,\n}\n"
+    "struct S {\n    @key(\"p\") z: Int,\n    @key(\"q\") z: Int,\n    @key(\"r\") z: Int,\n    z: Int,\n    @field(1) n: Int,\n    @field(2) n: Int,\n}\n";
   fmt_case "fmt-as-to-key-comment" "struct S {\n    x: Int as \"k\" // the key\n    y: Int\n}\n" "struct S {\n    @key(\"k\") x: Int,  // the key\n    y: Int,\n}\n";
   canonical "fmt-attr-blank-before" "fn a() {}\n\n// about b\n@deprecated(\"x\")\nfn b() {}\n";
   canonical "fmt-comment-chain"
