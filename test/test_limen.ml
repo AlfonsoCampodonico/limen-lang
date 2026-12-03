@@ -4152,6 +4152,72 @@ fn bump(mut m: Int) {
          [ "contents"; "value" ])
   in
   ok "lsp-hover-mut-param" (param_hover = "```limen\nmut n: Int\n```") param_hover;
+  (* `mut` in interface methods, function types, closures and foreign functions *)
+  let every_uri = "file:///tmp/lsp-mut-every.lmn" in
+  let every_doc =
+    {|interface Sink {
+    fn write(mut self, s: Str)
+    fn count(self, mut n: Int) -> Int
+}
+
+foreign "c" {
+    fn frexp(x: Float, mut exp: Int32) -> Float
+}
+
+fn apply(f: fn(mut Int), mut k: Int) {
+    f(mut k)
+}
+
+fn main(root: Root) {
+    let mut k = 0
+    apply(|mut a: Int| {
+        a = a + 1
+    }, mut k)
+    let mut e = 0
+    let m = frexp(root.foreign, 8.0, mut e)
+}
+|}
+  in
+  ignore (Lsp.handle st (note "textDocument/didOpen" (J.Obj [ ("textDocument", J.Obj [ ("uri", J.String every_uri); ("text", J.String every_doc) ]) ])));
+  let every_hover sub k =
+    let l, c = at every_doc sub k in
+    J.to_str
+      (J.path
+         (result (Lsp.handle st (req "textDocument/hover" (J.Obj [ ("textDocument", J.Obj [ ("uri", J.String every_uri) ]); ("position", J.Obj [ ("line", J.Int l); ("character", J.Int c) ]) ]))))
+         [ "contents"; "value" ])
+  in
+  let every_case name sub k want =
+    let h = every_hover sub k in
+    ok ("lsp-hover-every-" ^ name) (h = "```limen\n" ^ want ^ "\n```") h
+  in
+  every_case "mut-self" "write(mut" 0 "fn write(mut self, s: Str)";
+  every_case "iface-param" "count(self" 0 "fn count(self, mut n: Int) -> Int";
+  every_case "iface-param-name" "n: Int) ->" 0 "mut n: Int";
+  every_case "fn-type" "apply(|" 0 "fn apply(f: fn(mut Int), mut k: Int)";
+  every_case "fn-value" "f(mut k)" 0 "fn(mut Int) -> ()";
+  every_case "closure-param" "a: Int|" 0 "mut a: Int";
+  every_case "foreign" "frexp(root" 0 "fn frexp(x: Float, mut exp: Int32) -> Float";
+  let every_lines = Array.of_list (String.split_on_char '\n' every_doc) in
+  let every_toks =
+    let rec decode line col = function
+      | dl :: dc :: len :: ty :: bits :: rest ->
+        let line = line + dl in
+        let col = if dl = 0 then col + dc else dc in
+        (String.sub every_lines.(line) col len, List.nth sem_types ty, List.filteri (fun i _ -> bits land (1 lsl i) <> 0) sem_mods) :: decode line col rest
+      | _ -> []
+    in
+    match result (Lsp.handle st (req "textDocument/semanticTokens/full" (J.Obj [ ("textDocument", J.Obj [ ("uri", J.String every_uri) ]) ]))) with
+    | J.Obj _ as r -> ( match J.member "data" r with J.List l -> decode 0 0 (List.map J.to_int l) | _ -> [])
+    | _ -> []
+  in
+  let every_sem ?(nth = 1) word want =
+    let got = match List.filteri (fun i _ -> i = nth - 1) (List.filter (fun (t, _, _) -> t = word) every_toks) with [ x ] -> show_tok x | _ -> "none" in
+    ok ("lsp-semantic-every-" ^ word ^ "-" ^ string_of_int nth) (got = want) (sprintf "got %s, want %s; all: %s" got want (String.concat " " (List.map show_tok every_toks)))
+  in
+  every_sem "s" "s:parameter.declaration.readonly";
+  every_sem "n" "n:parameter.declaration.mutable";
+  every_sem "a" "a:parameter.declaration.mutable";
+  every_sem ~nth:2 "a" "a:parameter.mutable";
   (* a field with a key: the hover shows it *)
   let key_uri = "file:///tmp/lsp-field-key.lmn" in
   let key_doc = "struct Config {\n    @key(\"current-context\") current_context: Str,\n}\n\nfn main(root: Root) {\n    let c = Config { current_context: \"a\" }\n    root.stdout.print(c.current_context)\n}\n" in
@@ -13285,6 +13351,15 @@ fn main(root: Root) {
   let md = Doc.load_source "geom" "geom.lmn" doc_src in
   let mutmd = Doc.markdown [ Doc.load_source "m" "m.lmn" "pub fn bump(mut n: Int) {\n    n = n + 1\n}\n" ] in
   ok "doc-mut" (Interp_util.find_sub mutmd "fn bump(mut n: Int)" 0 <> None) mutmd;
+  let everymd =
+    Doc.markdown
+      [ Doc.load_source "m" "m.lmn"
+          "pub interface Sink {\n    fn write(mut self, s: Str)\n    fn count(self, mut n: Int) -> Int\n}\n\npub fn apply(f: fn(mut Int), mut k: Int) {\n    f(mut k)\n}\n\nforeign \"c\" {\n    pub fn frexp(x: Float, mut exp: Int32) -> Float\n}\n" ]
+  in
+  List.iter
+    (fun (name, want) -> ok ("doc-mut-every-" ^ name) (Interp_util.find_sub everymd want 0 <> None) everymd)
+    [ ("self", "fn write(mut self, s: Str)"); ("iface-param", "fn count(self, mut n: Int) -> Int"); ("fn-type", "fn apply(f: fn(mut Int), mut k: Int)");
+      ("foreign", "fn frexp(x: Float, mut exp: Int32) -> Float") ];
   let depmd =
     Doc.markdown
       [ Doc.load_source "d" "d.lmn"

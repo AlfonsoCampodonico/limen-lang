@@ -156,9 +156,9 @@ fn swap[A, B](p: Pair[A, B]) -> Pair[B, A] {
 
 - A function without `-> T` returns `()`.
 - A parameter can have a default value, used when a call leaves the argument out: `fn join(xs: List[Str], sep: Str = ", ")` is called `join(xs)` or `join(xs, " | ")`. A default is a constant (a number, a plain string, `true`, `false`, `None` or `[]`), anything else is E0123. It is checked once, where the function is declared, so the parameter's type cannot use the function's type parameters (E0123). Parameters with defaults can come anywhere: the ones before a later required parameter are filled by name, `f(b: 2)`. Methods take defaults too; foreign functions and interface methods do not. A function used as a value (`let g = join`) has its full type, `fn(List[Str], Str) -> Str`, and every argument is passed.
-- A parameter can be `mut`, `self` included: `fn roll(mut seed: Int) -> Int`. Inside the function it is a `mut` variable for the length of the call, and it is the caller's place: each change the function makes to it lands there as it is made. The call writes the argument `mut place`, `roll(mut seed)`, where the place is anything an assignment can have on its left (section 6: a variable, a field, a list or array element, a map entry, or a path through them) and its root is `mut` (E0205). The place has exactly the parameter's type, with no conversion (E0201). The receiver of a `mut self` method is the place and takes no marker (Methods, below). The marker matches the parameter: `mut` on an argument whose parameter is not `mut`, or whose callee has no `mut` parameters (a closure, a function value, a variant, a built-in function or method), and a missing `mut` where the parameter is `mut`, are E0213, with a fix that removes or adds it; a value piped with `|>` cannot be passed as `mut`. When the callee returns, panics or is cancelled, the place holds what it has written so far, and a `defer` in the caller or the callee sees that. Storing the parameter, returning it, capturing it in a closure or sending it on a channel takes a copy, as for any variable (section 8), and a closure cannot assign it (E0205). A `mut` parameter cannot have a default (E0123), and `main` cannot have one (E0303). Only functions and methods declared with `fn` take `mut` parameters: not closures, tests, interface methods or foreign functions (E0003, section 20).
+- A parameter can be `mut`, `self` included: `fn roll(mut seed: Int) -> Int`. Inside the function it is a `mut` variable for the length of the call, and it is the caller's place: each change the function makes to it lands there as it is made. The call writes the argument `mut place`, `roll(mut seed)`, where the place is anything an assignment can have on its left (section 6: a variable, a field, a list or array element, a map entry, or a path through them) and its root is `mut` (E0205). The place has exactly the parameter's type, with no conversion (E0201). The receiver of a `mut self` method is the place and takes no marker (Methods, below). The marker matches the parameter: `mut` on an argument whose parameter is not `mut`, or whose callee has no `mut` parameters (a variant, a built-in function or method), and a missing `mut` where the parameter is `mut`, are E0213, with a fix that removes or adds it; a value piped with `|>` cannot be passed as `mut`. When the callee returns, panics or is cancelled, the place holds what it has written so far, and a `defer` in the caller or the callee sees that. Storing the parameter, returning it, capturing it in a closure or sending it on a channel takes a copy, as for any variable (section 8), and a closure cannot assign it (E0205). A `mut` parameter cannot have a default (E0123), and `main` cannot have one (E0303). Wherever a parameter is declared it can be `mut`, except in a test (E0003): in a function or method, in an interface method, `mut self` included (Interfaces, below), in a closure, written with its type, `|mut a: Acc|` (section 5), and in a foreign function (section 9). A function type marks them too: `fn(mut Acc, Int)`.
 - The `mut` places of one call may not overlap (E0214): `swap(mut a, mut a)` and `fill(mut s, mut s.items)` are refused, and so is `s.add(mut s.items)` for a `mut self` method. Distinct fields of one value do not overlap, `swap(mut p.x, mut p.y)`; two elements of one list or entries of one map count as overlapping, since their indexes are not known when checking: take them out, call, and put them back. The other arguments of the call, outside closures, may not change one of its `mut` places either, through a `mut` argument or `push` of their own (`f(mut a, g(mut a))`) or by assigning it (`f(mut a, { a = 1; 2 })`), and an index of a `mut` place may not assign a variable that another index of the same place reads; make that call or assignment first, on its own line. A plain argument may name a `mut` place: `f(mut xs, xs)` passes the plain one as it is before the call.
-- A function or method with a `mut` parameter can only be called by name, never used as a value (E0215), like `push` and `remove`: a `mut` argument is a place, which only a direct call can pass. `let g = roll`, `xs.map(roll)` and `let f = buf.add` are refused; wrap the call in a function that takes and returns the value.
+- A function with `mut` parameters is a value like any other, of a function type that marks them: `let g = roll` has type `fn(mut Int) -> Int` and is called `g(mut seed)`, and a parameter `f: fn(mut Acc, Int)` is called `f(mut acc, x)`, by the rules above. `fn(mut Int) -> Int` and `fn(Int) -> Int` are different types, and neither converts to the other (E0201). A type parameter is never `mut`, so `xs.map(roll)` is E0201: `fn(mut Int) -> Int` is not `fn(T) -> U`. A method declared `mut self` can only be called, never used as a value (E0215), like `push` and `remove`: `let f = buf.add` would hold a copy of `buf` and change only that. Call it where it is needed, or wrap the call in a closure that takes the value as `mut`: `|mut b: Buf, x: Int| b.add(x)`.
 - The body's last expression, without `;`, is the return value. `return e` returns early.
 - Generic parameters go in `[...]` after the name. They are instantiated at each use and are never written at call sites: `swap(p)`.
 - A type parameter written as an array's size stands for a length, inferred at each call: `fn sum[N](xs: Array[Int, N]) -> Int` takes an array of any length, and `fn first[T, N](xs: Array[T, N]) -> T` any element type too. Inside, `xs.len()` is that length. The function is compiled once per length used, like the rest of generics. A parameter cannot be both a length and a type (E0102), and it is not a value: use `xs.len()`.
@@ -240,8 +240,8 @@ let p = a.add(b).add(c)
 - `self` must be the first parameter, and its type a struct or enum declared in the program, generic or not, or one of the built-in types below (E0110).
 - A file can add methods to `Int`, `Float`, `Bool`, `Str`, `Bytes`, `List[T]`, `Map[K, V]`, `Option[T]`, `Result[T, E]` and `IoError`: `fn shout(self: Str) -> Str { self.to_upper() + "!" }` makes `"hi".shout()` work **in that file only**. Built-in types belong to no module, so this keeps two modules' helpers from clashing; such a method cannot be `pub` (E0110), and it cannot reuse the name of a built-in method (E0106). Export a plain function to share it. Methods added this way do not count toward interfaces, and capabilities, channels and arrays cannot get methods.
 - A method is only called with a dot: `p.add(q)`, never `add(p, q)`. Its name does not clash with a plain function or with methods of other types, so `fn area(self: Circle)` and `fn area(self: Rect)` can both exist.
-- Methods take `self` by value like any parameter; to "change" a value, return the new one, or declare it `mut self`. `fn add(mut self: Buf, x: Int) { self.items.push(x) }` changes the value it is called on, which must be a `mut` place, as for `push`: `buf.add(1)`, with no marker on the receiver. The receiver counts as a `mut` argument of the call (E0214). Such a method cannot satisfy an interface's method or a bound (E0111), since a bound or `dyn` value calls it as a value, with a plain receiver.
-- A method without the call is a value: `p.add` is a function that calls `add` on `p`, the same as `|q| p.add(q)`. Like a closure, it holds a copy of `p` taken when `p.add` is evaluated, so `[a, b].map(origin.add)` works and later changes to `p` do not reach it. This works for every method that can be called with a dot: user methods, `dyn` and interface-bounded methods, and built-in ones (`let say = out.print`), except `push` and `remove`, which change their receiver, and methods with a `mut` parameter, `mut self` included (E0215). (It is `p.add`, as in Go and Swift, and not `Point.add`: the value already knows its type, and `Name.x` is taken by enum variants and modules.)
+- Methods take `self` by value like any parameter; to "change" a value, return the new one, or declare it `mut self`. `fn add(mut self: Buf, x: Int) { self.items.push(x) }` changes the value it is called on, which must be a `mut` place, as for `push`: `buf.add(1)`, with no marker on the receiver. The receiver counts as a `mut` argument of the call (E0214). Such a method satisfies an interface method declared `mut self`, and no other: the `mut` markers of a method and of the interface's method must be the same, `self` included (E0111, Interfaces below).
+- A method without the call is a value: `p.add` is a function that calls `add` on `p`, the same as `|q| p.add(q)`. Like a closure, it holds a copy of `p` taken when `p.add` is evaluated, so `[a, b].map(origin.add)` works and later changes to `p` do not reach it. This works for every method that can be called with a dot: user methods, `dyn` and interface-bounded methods, and built-in ones (`let say = out.print`), except `push`, `remove` and methods declared `mut self`, which change their receiver (E0215). A method whose other parameters are `mut` is a value of a type that marks them: for `fn count(self: Buf, mut n: Int) -> Int`, `b.count` has type `fn(mut Int) -> Int`. (It is `p.add`, as in Go and Swift, and not `Point.add`: the value already knows its type, and `Name.x` is taken by enum variants and modules.)
 - In a module, only `pub fn` methods can be called from other modules (E0402).
 
 ### Interfaces
@@ -263,6 +263,22 @@ total([Circle { r: 1.0 }, Circle { r: 2.0 }])   // Circle has `area` and `name`
 
 - Inside the function, a value of type `T` has exactly the methods its bounds declare. Several bounds are joined with `+`: `[T: Shape + Named]`.
 - At each call the compiler checks that the type used for `T` has every method with the same parameter and result types (E0111). Built-in types count with their built-in methods, so `Clock` satisfies `interface Ticker { fn now_ms(self) -> Int }`.
+- An interface method's parameters can be `mut`, `self` included, and a method satisfies it only with the same markers (E0111, with a note naming the parameter):
+
+```
+interface Sink {
+    fn write(mut self, s: Str)
+    fn count(self, mut n: Int) -> Int
+}
+
+fn fill[T: Sink](mut t: T) {
+    t.write("x")
+    let mut k = 0
+    let n = t.count(mut k)
+}
+```
+
+  `fn write(mut self: Buf, s: Str)` satisfies `write`, and a `write` that takes `self` does not; `fn count(self: Buf, n: Int) -> Int` does not satisfy `count`. Built-in methods count as taking `self`, so `push` and `remove` satisfy no interface method. Calling a `mut self` method on a bounded value changes that value, which must be a `mut` place (E0205), as for a struct's method: `fill` takes `mut t: T`. A `mut` argument is passed as to any method (section 4).
 - Two bounds are built in and have no methods. `Ordered`: the type has `<` (section 5), so `fn lowest[T: Ordered](xs: List[T])` can compare items and call `xs.min()` or `xs.sort()`. `Key`: the type can be a map key (`Int`, `Str`, `Bytes`, `Bool`, and tuples, structs and enums of them), so `fn index[K: Key, V](xs: List[V], key: fn(V) -> K) -> Map[K, V]` can build a map keyed by `K`; keys are ordered too, so `Key` includes `Ordered`. A type that is not ordered or not a key is E0111 at the call. They cannot be `dyn`, and no interface can take their names.
 - Code is generated separately for each type used, so a call through an interface costs the same as a direct call.
 - An interface is not a type: `fn f(s: Shape)` is E0102; write `fn f[T: Shape](s: T)`. A list holds one type, so `List[T]` cannot mix `Circle` and `Square` values.
@@ -361,6 +377,7 @@ for s in shapes {
 - Only the interface's methods can be called on a `dyn` value. It prints like the value inside. `==` is not allowed.
 - To choose between types, say where the `dyn` is expected: `let s: dyn Shape = if big { Circle { r: 1.0 } } else { Square { s: 2.0 } }`. Without an expected type, the branches of an `if` must have the same type.
 - A `dyn` value is boxed and its calls go through a table of methods; a bounded type parameter (`[T: Shape]`) has no such cost.
+- A `mut self` method of the interface changes the `dyn` value it is called on, which must be a `mut` place: `let mut d: dyn Sink = Buf { items: [] }` and then `d.write("x")`, or a parameter `mut d: dyn Sink`. A `dyn` value is copied on write, like a list: one that shares its box with another value is copied before the call, so the other keeps what it held, and one held once is changed in place.
 - A generic interface is `dyn` with its arguments: `let bags: List[dyn Container[Str]] = [a, b]`. `dyn Container[Int]` and `dyn Container[Str]` are different types.
 
 ### Embedding
@@ -514,6 +531,22 @@ Both operands must have the same type. The **ordered** types are `Int`, `Float`,
 
 `|x, y: Int| expr` or `|| expr`. Parameter types are optional when the context gives them (`xs.map(|x| x + 1)`). The context reaches into list and tuple literals, so a closure inside one gets its types from the type expected there: `let ops: List[(Str, fn(Int, Int) -> Int)] = [("add", |a, b| a + b)]`, or a function returning `List[http.Route]` whose body is `[("GET /", |r, p| ...)]`. A closure captures the variables it uses **by value**, when it is created, and it cannot assign to them (E0205). Inside a closure, `return` and `?` leave the closure, not the enclosing function.
 
+A closure parameter can be `mut`, written with its type: `|mut a: Acc, x: Int|`. Inside, it is a `mut` variable for the call, and the caller's place, as in a function (section 4); the closure's type marks it, `fn(mut Acc, Int)`, and a call passes it `mut place`. Captured variables still cannot be assigned (E0205).
+
+```
+fn each(xs: List[Int], mut acc: Acc, f: fn(mut Acc, Int)) {
+    for x in xs {
+        f(mut acc, x)
+    }
+}
+
+each(xs, mut total, |mut a: Acc, x: Int| {
+    a.sum = a.sum + x
+})
+```
+
+Without its type, `|mut a|` is E0003. A closure passed where a function type has a `mut` parameter declares that parameter `mut`, with its type: `|a, x| ...` there is E0201, with the form to write in the note.
+
 **Trailing closures.** A block written right after a call's parentheses, on the same line, is a closure passed as the last argument. Its parameters, if any, come first inside the braces:
 
 ```
@@ -585,7 +618,7 @@ let report = read_orders(text)
 
 Evaluation order is left to right: the callee (or a method's receiver), then the arguments in the order they are written. For assignment, the right-hand side is evaluated first, then the target's indexes and keys left to right, each exactly once; a variable used as an index is read where it is written, and the root variable is written as it is after them.
 
-**`mut` arguments.** `f(mut place)` passes a place to a `mut` parameter (section 4), and the callee changes that place. The place's indexes are evaluated where the argument is written, left to right, as written; a plain argument holds the value it had where it is written. A named argument can be `mut` too: `bump(n: mut k)`.
+**`mut` arguments.** `f(mut place)` passes a place to a `mut` parameter (section 4), and the callee changes that place. The place's indexes are evaluated where the argument is written, left to right, as written; a plain argument holds the value it had where it is written. A named argument can be `mut` too: `bump(n: mut k)`. It is the same for every callee with `mut` parameters: a function or method, an interface method called on a bounded or `dyn` value, a closure or function value, whose type marks them (`fn(mut Int)`), and a foreign function (section 9). A message about a closure or function value names it as the call writes it ("`g` changes its first parameter").
 
 **Named arguments.** An argument can name the parameter it is for, which reads better than a row of bare numbers and booleans:
 
@@ -867,10 +900,24 @@ The types that cross the boundary:
 | `Bytes` | `const void *` | the bytes; pass the length yourself |
 | `Handle` | `void *` | an opaque pointer, `Handle { addr: Int }` in Limen; `addr == 0` is NULL |
 | `Out[T]` | `T *` | an out-parameter of `Int`, `Int32`, `Float` or `Handle`: C writes it, Limen returns it |
+| `mut p: T` | `T *` | an in-out parameter of `Int`, `Int32`, `Float`, `Bool`, `Handle` or a C struct: C reads it and may write it, and the caller's place gets what C left (below) |
 | a C struct | `struct { ... }` | declared in the foreign block, passed and returned by value (below) |
 | `fn(A, B) -> R` | a pointer to a function | a callback: a top-level Limen function C calls during the call (below) |
 
 The result is one of the same types (not `Bytes`: C gives no length) or nothing. A `Str` result is copied from a NUL-terminated C string at once (NULL gives `""`); C keeps ownership of the original. `Out` parameters are not passed by the caller: they come back after the result, so `sqlite3_open_v2` above has the Limen type `fn(Foreign, Str, Int, Int) -> (Int, Handle)`, called as `let (rc, db) = sqlite3_open_v2(f, path, flags, 0)`. A function with no result and one `Out` returns that value alone.
+
+**In-out parameters.** A `mut` parameter is one C reads and may change, where an `Out` is one C only writes. The call passes it `mut place`, among the other arguments, as for any `mut` parameter (section 4):
+
+```
+foreign "c" {
+    fn frexp(x: Float, mut exp: Int32) -> Float
+}
+
+let mut e = 0
+let m = frexp(f, 8.0, mut e)     // m = 0.5, e = 4
+```
+
+The place's value is copied into a C temporary (an `Int32` checked for range, as an argument is), C gets the temporary's address, and the place gets the temporary's value when C returns. Its type is `Int`, `Int32`, `Float`, `Bool`, `Handle` or a C struct (E0330), not `Str` or `Bytes`, and it goes before `...`. A callback, plain or `Kept`, cannot take a `mut` parameter (E0330): C would have to pass a pointer into memory it owns.
 
 **Variadic functions.** C cannot tell what a variadic function was passed, so a declaration fixes it: the parameters before `...` are the C function's own, and the ones after it are the variadic arguments this declaration passes. A C function called with several shapes gets one declaration per shape, each with its own Limen name:
 
@@ -905,7 +952,7 @@ foreign "sqlite3" {
 
 - Natively a blocking call runs on a thread of the blocking-call pool while its task waits, parked like a task waiting on a socket, so other tasks keep running. The pool starts a thread whenever a call finds none free, up to `LIMEN_BLOCKING_THREADS` (64 by default); past that, calls wait their turn. The interpreter uses a pool of the same shape: `LIMEN_BLOCKING_THREADS` threads at most (64 by default), calls past that waiting their turn, while the other tasks go on. In both backends, blocking calls that wait on each other through C (64 reads whose writers are queued behind them), or 64 abandoned calls that never return, can use up the pool.
 - A call that returns quickly still crosses to another thread and back: about half a microsecond natively (both sides watch for each other for a few tens of microseconds before sleeping), against a nanosecond or two for an ordinary call. So `blocking` is for calls that can take long, and is not the default: most C functions (`strlen`, `abs`, a getter) are short, and run on the task's thread.
-- Cancellation (section 10): a task cancelled while its blocking call is in C stops waiting and unwinds at once. The call goes on in the background and its results are dropped when it returns; the strings and bytes it was lent stay alive until then (C never sees freed memory), and an out-parameter is written into memory that is freed afterwards. A `Handle` the abandoned call returns is lost, as is any C memory nobody frees. A blocking call made while a cancellation is unwinding the task (in a `defer`) is waited for to the end, like the rest of that deferred code.
+- Cancellation (section 10): a task cancelled while its blocking call is in C stops waiting and unwinds at once. The call goes on in the background and its results are dropped when it returns; the strings and bytes it was lent stay alive until then (C never sees freed memory), and an out-parameter is written into memory that is freed afterwards. So is a `mut` parameter's temporary: the caller's place is not written, and keeps the value it had before the call. A `Handle` the abandoned call returns is lost, as is any C memory nobody frees. A blocking call made while a cancellation is unwinding the task (in a `defer`) is waited for to the end, like the rest of that deferred code.
 - A blocking function cannot take a callback (E0330): C may call a callback only during the call, on the calling task's own thread. Inside a callback from C, a blocking call runs on the spot, since the task cannot park there.
 - Everything else is as for any foreign function: the grant check, the types, the ownership rules, and C's own thread-safety rules, since the call may run on a different thread each time (most libraries allow that; one whose functions must all run on one thread cannot be declared blocking).
 
@@ -960,7 +1007,7 @@ The foreign grant is full trust, and Limen treats it that way:
 
 What the capability lets code do: anything the C functions it declares can do, with the program's full authority, outside every other capability's checks. Narrowing a `Foreign` to a library limits which library's declared functions Limen code may call; it does not limit what those functions do once called. C runs in the program's process: a C function of a granted library can read and change any of the program's memory, other libraries' and the runtime's included, call anything linked into the process, and so reach every capability the program holds. Only the operating-system sandbox (below) bounds it, and only to the program's grants as a whole. Limen checks the declared types and the library grant; it cannot check that a declaration matches the C prototype, and a wrong one is undefined behaviour. Keep foreign blocks small, private to a module that wraps them in a safe Limen API (as the `sql` module does), and grant `foreign` only to programs and dependencies you trust.
 
-Limits, the same in both backends: at most 8 integer-like (everything but `Float`, `Out` and callbacks included) and 8 `Float` values, each field of a struct by value counting as one; the variadic and callback limits above; structs of 1 to 8 scalar fields, not nested. A foreign function can only be called, not used as a value (E0331): wrap it in a closure. A C call not declared `blocking` holds its worker thread until it returns, like a busy loop; C libraries decide their own thread safety.
+Limits, the same in both backends: at most 8 integer-like (everything but `Float`, `Out`, `mut` parameters and callbacks included) and 8 `Float` values, each field of a struct by value counting as one; the variadic and callback limits above; structs of 1 to 8 scalar fields, not nested. A foreign function can only be called, not used as a value (E0331): wrap it in a closure. A C call not declared `blocking` holds its worker thread until it returns, like a busy loop; C libraries decide their own thread safety.
 
 The backends differ in how they reach the code, not in what a program sees: natively each function is called through its exact prototype (a variadic one through its variadic prototype, a struct through its C declaration, a callback through a generated C function that calls the compiled Limen function) and linked with `-l<lib>` (a library outside the C compiler's default paths is found through `LIBRARY_PATH`); the interpreter loads the library with `dlopen` and calls through a generic stub that lays out the arguments as the platform's calling convention does (x86-64 System V, arm64, and Apple's arm64 variant: registers, stack, how a struct is split or passed by pointer), and C calls callbacks through a fixed set of trampolines, resolving the declarations of granted libraries before `main` starts. A missing library or symbol is therefore an error before the program runs in both: a link error natively, `foreign: cannot load library ...` or `foreign: library ... has no function ...` in the interpreter. One difference follows from linking: a native binary loads every library it declares when it starts (running the library's initialisers, as any linked library does), granted or not, while the interpreter never loads a library the grants do not cover. In both, a call into an ungranted library panics before it reaches the library.
 
@@ -1242,7 +1289,7 @@ if resp.status == 200 {
 
 ## 11. Built-in methods
 
-Methods take the receiver by value and never modify it, except `push`, which needs a `mut` place.
+Methods take the receiver by value and never modify it, except `push` and `remove`, which need a `mut` place. Those two satisfy no interface method, even one declared `mut self` (section 4); a built-in type satisfies interfaces through its other methods.
 
 ### Str
 
@@ -1628,7 +1675,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0108 | not callable |
 | E0109 | wrong number of type arguments |
 | E0110 | misplaced `self`, a method on a type that cannot have them, or a `pub` method on a built-in type |
-| E0111 | a type does not satisfy an interface |
+| E0111 | a type does not satisfy an interface, its `mut` markers included |
 | E0112 | a value that cannot become `dyn` |
 | E0113 | a map key type that is not `Int`, `Str`, `Bytes`, `Bool`, or a tuple, struct or enum of them |
 | E0114 | a struct that contains itself by value |
@@ -1654,9 +1701,9 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0210 | the alternatives of an or-pattern bind different names, or a name with different types |
 | E0211 | a tuple assignment whose right side is not a tuple of as many items |
 | E0212 | a type `json` or `sql` converts that is not known where it is used, or has no JSON or row form |
-| E0213 | an argument whose `mut` marker does not match its parameter: `mut` where the parameter is not `mut` (or the callee has no `mut` parameters), or none where it is |
+| E0213 | an argument whose `mut` marker does not match its parameter: `mut` where the parameter is not `mut` (or the callee has no `mut` parameters), or none where it is; for a closure or function value, the parameter as its type marks it |
 | E0214 | `mut` places of one call that overlap, or another argument of the call changing one of them |
-| E0215 | a function or method with a `mut` parameter used as a value instead of called |
+| E0215 | a method declared `mut self` used as a value instead of called |
 | E0301 | no longer reported: capabilities can be stored in fields (section 9) |
 | E0302 | ambient I/O name such as `print` |
 | E0303 | bad `main` signature |
@@ -1671,7 +1718,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0322 | a git dependency could not be fetched |
 | E0323 | limen.lock does not match: a malformed line, or a dependency whose files changed |
 | E0324 | a trusted dependency calls a C library that limen.lock did not record |
-| E0330 | a foreign function signature with a type that cannot cross to C, too many parameters, or a bad library name |
+| E0330 | a foreign function signature with a type that cannot cross to C (a `mut` parameter of another type than `Int`, `Int32`, `Float`, `Bool`, `Handle` or a C struct, or in a callback, included), too many parameters, or a bad library name |
 | E0331 | a foreign function used as a value instead of called |
 | E0332 | a callback passed to C that is not a top-level function |
 | E0333 | a foreign function given a `Foreign` narrowed with `only` to other libraries |
@@ -1707,8 +1754,8 @@ program    = { "use" IDENT | { attr } [ "pub" ] ( fn | struct | enum | interface
 attr       = "@" IDENT "(" literal { "," literal } ")" ;   (* no space after "@"; section 4 lists the set *)
 literal    = STRING | INT | "true" | "false" ;  (* a STRING on one line, without interpolation *)
 alias      = "type" IDENT [ generics ] "=" type ;
-foreign    = "foreign" STRING "{" { { attr } [ "pub" ] [ "blocking" ] "fn" IDENT "(" [ params ] ")" [ "->" type ] ( NL | ";" ) } "}" ;
-interface  = "interface" IDENT [ generics ] "{" { "fn" IDENT "(" "self" { "," param } ")" [ "->" type ] ( "," | NL ) } "}" ;
+foreign    = "foreign" STRING "{" { { attr } [ "pub" ] [ "blocking" ] "fn" IDENT "(" [ fnparams ] ")" [ "->" type ] ( NL | ";" ) } "}" ;
+interface  = "interface" IDENT [ generics ] "{" { "fn" IDENT "(" [ "mut" ] "self" { "," fnparam } ")" [ "->" type ] ( "," | NL ) } "}" ;
 test       = "test" STRING [ "(" [ tparams ] ")" ] [ "for" ( IDENT | tuplepat ) "in" "[" expr { "," expr } [ "," ] "]" ] block ;
 bench      = "bench" STRING [ "(" [ params ] ")" ] block ;
 fn         = "fn" IDENT [ bgenerics ] "(" [ fnparams ] ")" [ "->" type ] block ;
@@ -1718,7 +1765,7 @@ generics   = "[" IDENT { "," IDENT } "]" ;
 params     = param { sep param } [ "," ] ;
 param      = IDENT ":" type ;
 fnparams   = fnparam { sep fnparam } [ "," ] ;
-fnparam    = [ "mut" ] IDENT ":" type ;          (* `mut` only in a `fn` item's parameters *)
+fnparam    = [ "mut" ] IDENT ":" type ;          (* not in a test's parameters *)
 tparams    = tparam { sep tparam } [ "," ] ;
 tparam     = param | IDENT ":" "virtual" "Clock" ;             (* a clock on virtual time *)
 struct     = "struct" IDENT [ bgenerics ] "{" [ field { sep field } [ "," ] ] "}" ;
@@ -1730,7 +1777,8 @@ type       = "dyn" bound                          (* an interface value *)
            | "(" type "," type { "," type } ")"     (* a tuple *)
            | IDENT [ "." IDENT ] [ "[" typearg { "," typearg } "]" ]
            | "(" ")"
-           | "fn" "(" [ type { "," type } ] ")" [ "->" type ] ;   (* no "->": returns () *)
+           | "fn" "(" [ ptype { "," ptype } ] ")" [ "->" type ] ;   (* no "->": returns () *)
+ptype      = [ "mut" ] type ;                    (* a function type's parameter: `fn(mut Acc, Int)` *)
 typearg    = type | INT ;                       (* INT only as Array's size, which can also be a type parameter *)
 sep        = "," | NL ;
 
@@ -1766,7 +1814,7 @@ primary    = INT | FLOAT | STRING | "true" | "false"
 selarm     = ( IDENT "=" expr | expr | "_" ) [ "if" expr ] "=>" expr ;
                                                 (* ch.recv(), ch.send(v) or clock.after(ms) *)
 init       = IDENT [ ":" expr ] ;
-cparam     = IDENT [ ":" type ] ;
+cparam     = IDENT [ ":" type ] | "mut" IDENT ":" type ;   (* a `mut` closure parameter has its type *)
 pattern    = alt { "|" alt } [ "as" IDENT ] ;  (* an or-pattern, named; not in `let`, `for` or a table test *)
 alt        = "_" | IDENT | [ "-" ] INT | STRING | "true" | "false"
            | IDENT [ "." IDENT ] [ "(" items ")" ]
@@ -2611,7 +2659,7 @@ The core language is close to complete; what is missing is mostly around it.
 - Standard library: no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`.
 - Tooling: no incremental checking; test coverage only in the interpreter.
 - Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (`.deb` and tarballs), but no apt repository; the package index has no hosted default; no stability promise yet.
-- Language: no signed integer types other than `Int` outside FFI, and conversions the compiler writes only for JSON and SQL rows. No `mut` parameters in interface methods (and so on `dyn` values), foreign functions or function types; closures cannot take one either (E0003).
+- Language: no signed integer types other than `Int` outside FFI, and conversions the compiler writes only for JSON and SQL rows.
 - A native backend other than C: Cranelift was decided against, since native code is C compiled by the system's compiler.
 
 [ROADMAP.md](ROADMAP.md) has the details, in order.

@@ -185,9 +185,15 @@ and both backends run it: the interpreter passes the caller's variable, or
 a cell it writes back to a field or element however the call ends, and the C
 backend a pointer to the caller's place, so a value held once is still
 changed in place. Limen still never gets references that can be stored:
-storing, returning, capturing or sending a `mut` parameter takes a copy. Not
-yet: `mut` parameters in interface methods, foreign functions and function
-types (SPEC.md section 20).
+storing, returning, capturing or sending a `mut` parameter takes a copy.
+
+Since then (done, unreleased) a parameter can be `mut` wherever one is
+declared: interface methods, `mut self` included, so bounded and `dyn` values
+change in place (a shared `dyn` is copied first); closures, `|mut a: Acc|`;
+function types, `fn(mut Acc, Int)`, so a function with `mut` parameters is a
+value and E0215 is left only for `mut self` method values; and foreign
+functions, whose `mut` parameter crosses to C as `T *` that C reads and may
+write.
 
 The self-hosted compiler threads its state through `mut` parameters, the
 proof that they are enough: the statements that take a result and a state

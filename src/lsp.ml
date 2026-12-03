@@ -200,7 +200,11 @@ let hover_items text items =
               match Types.repr e.ety with
               | Types.TFn (pts, _) when List.length pts = List.length ps ->
                 (* `$` names come from method values (`p.area`), which the checker rewrites *)
-                List.iter2 (fun (n, _, sp) t -> if n.[0] <> '$' then add sp (n ^ ": " ^ show t)) ps pts
+                List.iter2
+                  (fun (n, _, sp) t ->
+                    if n.[0] <> '$' then
+                      add sp (match t with Types.TMut t -> "mut " ^ n ^ ": " ^ show t | t -> n ^ ": " ^ show t))
+                  ps pts
               | _ -> ())
             | _ -> ())
           d.fn_body;
@@ -224,10 +228,9 @@ let hover_items text items =
       | IIface i ->
         add i.if_span ("interface " ^ i.if_name ^ Doc.generics i.if_gen []);
         List.iter
-          (fun (m, sp, ps, r) ->
-            add sp
-              ("fn " ^ m ^ "(" ^ String.concat ", " ("self" :: List.map (fun p -> p.prm_name ^ ": " ^ slice text p.prm_ty.tspan) ps) ^ ")"
-              ^ match r with Some t -> " -> " ^ slice text t.tspan | None -> ""))
+          (fun ((_, sp, ps, _) as m) ->
+            add sp (Doc.iface_method_sig text i.if_mut_self m);
+            List.iter (fun p -> add p.prm_span ((if p.prm_mut then "mut " else "") ^ p.prm_name ^ ": " ^ slice text p.prm_ty.tspan)) ps)
           i.if_methods
       | IStruct s ->
         add s.st_span ("struct " ^ s.st_name);
@@ -583,8 +586,11 @@ let semantic_tokens path text (items : item list) (occs : Refs.occ list) =
       List.iteri
         (fun i (_, t, (sp : Span.t)) ->
           Hashtbl.replace params (local sp) ();
+          (match t with Some { tdesc = TyMut _; _ } -> Hashtbl.replace mutables (local sp) () | _ -> ());
           Option.iter tys t;
-          match List.nth_opt pts i with Some pt -> Hashtbl.replace ty_at sp.lo pt | None -> ())
+          match List.nth_opt pts i with
+          | Some (Types.TMut pt) | Some pt -> Hashtbl.replace ty_at sp.lo pt
+          | None -> ())
         ps
     | _ -> ()
   in
@@ -613,7 +619,17 @@ let semantic_tokens path text (items : item list) (occs : Refs.occ list) =
         walk_block expr d.fn_body
       | IStruct s -> List.iter (fun (_, _, te) -> tys te) s.st_fields
       | IEnum e -> List.iter (fun (_, _, tes) -> List.iter tys tes) e.en_variants
-      | IIface i -> List.iter (fun (_, _, ps, r) -> List.iter (fun p -> tys p.prm_ty) ps; Option.iter tys r) i.if_methods
+      | IIface i ->
+        (* an interface method's parameters have no uses, so no occurrence: the name is marked here *)
+        List.iter
+          (fun (_, _, ps, r) ->
+            List.iter
+              (fun p ->
+                found p.prm_span p.prm_name "parameter" [ "declaration"; (if p.prm_mut then "mutable" else "readonly") ];
+                tys p.prm_ty)
+              ps;
+            Option.iter tys r)
+          i.if_methods
       | IType a -> tys a.ty_body)
     (mine path items);
   let occs = List.filter (fun (o : Refs.occ) -> o.sp.file = path && o.name <> "_") occs in
