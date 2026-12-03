@@ -321,6 +321,168 @@ static char *w_sb_sealed(const char *dir, char *const rw[2]) {
 int sandbox_init(const char *profile, uint64_t flags, char **errorbuf);
 void sandbox_free_error(char *errorbuf);
 
+/* Compiling a profile takes libsandbox ~5 ms however short the profile is,
+   at every start; applying compiled bytecode takes ~0.1 ms. So the bytecode
+   is kept, in a cache of this user's (W_SB_CACHE below the user's cache
+   directory, not group or world writable, files owned by this user), one
+   file per profile: the macOS build, the profile's whole text, then its
+   bytecode. A file is used only when the build and the text are the same as
+   this start's, so a cached profile is always the one sandbox_init would have
+   compiled. Every profile denies writing to the cache, so no sandboxed
+   program (or program it starts) can change another's restrictions; a
+   process of this user outside any sandbox could, as it could change the
+   program itself.
+   Compiling and applying separately takes libsandbox's private functions
+   (the ones Chromium's sandbox uses), looked up at run time: when they are
+   missing, or anything about the cache is wrong, the process goes through
+   sandbox_init as before. A root or set-user-ID process skips the cache. */
+#include <dlfcn.h>
+#include <sys/sysctl.h>
+#define W_SB_CACHE "limen-sandbox"
+#define W_SB_MAGIC "limen sandbox cache 1\n"
+#define W_SB_CACHE_MAX 64 /* entries; past that a miss clears the others */
+#define W_SB_FILE_MAX (1 << 20)
+
+typedef struct { uint32_t type; const void *data; size_t size; } WSbProfile; /* type 0: bytecode */
+typedef WSbProfile *(*WSbCompile)(const char *profile, void *params, char **err);
+typedef int (*WSbApply)(WSbProfile *p);
+typedef void (*WSbFreeProfile)(WSbProfile *p);
+
+/* the cache directory's real path (free it), created if missing, or NULL
+   when it cannot be trusted */
+static char *w_sb_cache_dir(void) {
+  char base[PATH_MAX];
+  if (confstr(_CS_DARWIN_USER_CACHE_DIR, base, sizeof base) == 0) return NULL;
+  char *real = realpath(base, NULL);
+  if (!real) return NULL;
+  size_t n = strlen(real) + sizeof W_SB_CACHE + 2;
+  char *dir = (char *)w_sb_alloc(n);
+  snprintf(dir, n, "%s%s%s", real, real[strlen(real) - 1] == '/' ? "" : "/", W_SB_CACHE);
+  free(real);
+  struct stat st;
+  if (mkdir(dir, 0700) != 0 && errno != EEXIST) { free(dir); return NULL; }
+  if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077) != 0) {
+    free(dir);
+    return NULL;
+  }
+  return dir;
+}
+
+/* the cache file's path for this build and profile (free it) */
+static char *w_sb_cache_path(const char *dir, const char *build, const char *text) {
+  uint64_t h = 0xcbf29ce484222325ULL; /* FNV-1a; the file holds the whole text, which is what is compared */
+  for (const char *s = build; *s; s++) h = (h ^ (unsigned char)*s) * 0x100000001b3ULL;
+  h = (h ^ 0xff) * 0x100000001b3ULL;
+  for (const char *s = text; *s; s++) h = (h ^ (unsigned char)*s) * 0x100000001b3ULL;
+  size_t n = strlen(dir) + 24;
+  char *p = (char *)w_sb_alloc(n);
+  snprintf(p, n, "%s/%016llx", dir, (unsigned long long)h);
+  return p;
+}
+
+/* the cached bytecode for this build and profile (free it), or NULL */
+static char *w_sb_cache_read(const char *path, const char *build, const char *text, size_t *len) {
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return NULL;
+  struct stat st;
+  char *buf = NULL;
+  if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & 077) == 0 &&
+      st.st_size > 0 && st.st_size <= W_SB_FILE_MAX) {
+    size_t n = (size_t)st.st_size, got = 0;
+    buf = (char *)w_sb_alloc(n);
+    while (got < n) {
+      ssize_t r = read(fd, buf + got, n - got);
+      if (r <= 0) break;
+      got += (size_t)r;
+    }
+    /* magic, build, NUL, text, NUL, bytecode */
+    size_t m = sizeof W_SB_MAGIC - 1, bl = strlen(build) + 1, tl = strlen(text) + 1;
+    if (got == n && n > m + bl + tl && memcmp(buf, W_SB_MAGIC, m) == 0 && memcmp(buf + m, build, bl) == 0 &&
+        memcmp(buf + m + bl, text, tl) == 0) {
+      *len = n - (m + bl + tl);
+      memmove(buf, buf + m + bl + tl, *len);
+    } else {
+      free(buf);
+      buf = NULL;
+    }
+  }
+  close(fd);
+  return buf;
+}
+
+/* stores compiled bytecode, replacing the file whole; past W_SB_CACHE_MAX
+   entries the others go first (old macOS builds, old working directories) */
+static void w_sb_cache_write(const char *dir, const char *path, const char *build, const char *text, const void *code, size_t len) {
+  DIR *d = opendir(dir);
+  if (d) {
+    int count = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) count += e->d_name[0] != '.';
+    if (count >= W_SB_CACHE_MAX) {
+      rewinddir(d);
+      while ((e = readdir(d))) if (e->d_name[0] != '.') unlinkat(dirfd(d), e->d_name, 0);
+    }
+    closedir(d);
+  }
+  size_t n = strlen(dir) + 16;
+  char *tmp = (char *)w_sb_alloc(n);
+  snprintf(tmp, n, "%s/.new.XXXXXX", dir);
+  int fd = mkstemp(tmp);
+  if (fd < 0) { free(tmp); return; }
+  int ok = fchmod(fd, 0600) == 0;
+  const void *parts[4] = { W_SB_MAGIC, build, text, code };
+  size_t lens[4] = { sizeof W_SB_MAGIC - 1, strlen(build) + 1, strlen(text) + 1, len };
+  for (int i = 0; i < 4 && ok; i++) {
+    for (size_t off = 0; off < lens[i];) {
+      ssize_t w = write(fd, (const char *)parts[i] + off, lens[i] - off);
+      if (w <= 0) { ok = 0; break; }
+      off += (size_t)w;
+    }
+  }
+  if (close(fd) != 0) ok = 0;
+  if (!ok || rename(tmp, path) != 0) unlink(tmp);
+  free(tmp);
+}
+
+/* Applies the profile through the cache: 0 when it is in place, -1 when
+   the caller should use sandbox_init (nothing has been applied then). */
+static int w_sb_apply_cached(const char *text, const char *dir) {
+  if (!dir) return -1;
+  /* (sandbox_init is libSystem's; these are only in libsandbox) */
+  void *lib = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_LAZY | RTLD_LOCAL);
+  if (!lib) return -1;
+  WSbCompile compile = (WSbCompile)dlsym(lib, "sandbox_compile_string");
+  WSbApply apply = (WSbApply)dlsym(lib, "sandbox_apply");
+  WSbFreeProfile free_profile = (WSbFreeProfile)dlsym(lib, "sandbox_free_profile");
+  if (!compile || !apply || !free_profile) return -1;
+  char build[64];
+  size_t bn = sizeof build;
+  if (sysctlbyname("kern.osversion", build, &bn, NULL, 0) != 0 || bn == 0 || build[bn - 1] != 0) return -1;
+  char *path = w_sb_cache_path(dir, build, text);
+  size_t len = 0;
+  char *code = w_sb_cache_read(path, build, text, &len);
+  if (code) {
+    WSbProfile p = { 0, code, len };
+    int rc = apply(&p);
+    free(code);
+    if (rc == 0) { free(path); return 0; }
+    unlink(path); /* not this system's bytecode after all: compile it again */
+  }
+  char *err = NULL;
+  WSbProfile *p = compile(text, NULL, &err);
+  if (err) sandbox_free_error(err);
+  int rc = -1;
+  if (p && p->type == 0 && p->data && p->size > 0) {
+    /* stored first: once applied, the profile denies writing the cache */
+    w_sb_cache_write(dir, path, build, text, p->data, p->size);
+    rc = apply(p);
+    if (rc != 0) unlink(path);
+  }
+  if (p) free_profile(p);
+  free(path);
+  return rc == 0 ? 0 : -1;
+}
+
 typedef struct { char *p; size_t len, cap; } WSbBuf;
 static void w_sb_put(WSbBuf *b, const char *s) {
   size_t n = strlen(s);
@@ -446,7 +608,13 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
     }
     w_sb_free_progs(progs);
   }
+  /* the compiled profiles' cache, which no sandboxed process may change */
+  char *cache = w_sb_privileged() ? NULL : w_sb_cache_dir();
+  if (cache) { w_sb_put(&b, "(deny file-write* (subpath "); w_sb_str(&b, cache); w_sb_put(&b, "))\n"); }
   free(tmp); free(utmp); free(cert_file); free(cert_dir); free(dev);
+  int cached = w_sb_apply_cached(b.p, cache);
+  free(cache);
+  if (cached == 0) { free(b.p); return 0; }
   char *e = NULL;
   int rc = sandbox_init(b.p, 0, &e);
   free(b.p);

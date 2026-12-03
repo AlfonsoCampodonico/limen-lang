@@ -14498,7 +14498,44 @@ fn main(root: Root) {
     in
     let _, o1 = run [] in
     let _, o2 = run [ "--no-sandbox" ] in
-    ok "sandbox-binary" (String.starts_with ~prefix:"false false false" o1 && String.starts_with ~prefix:"true true true" o2) (o1 ^ o2)
+    ok "sandbox-binary" (String.starts_with ~prefix:"false false false" o1 && String.starts_with ~prefix:"true true true" o2) (o1 ^ o2);
+    (* macOS keeps the compiled profile: the first start with a new profile
+       stores it, the second applies the stored one (the same file, not
+       rewritten), which refuses the same things; and no sandboxed program
+       can write the cache *)
+    if Sys.file_exists "/System/Library/CoreServices" then begin
+      let ic = Unix.open_process_in "getconf DARWIN_USER_CACHE_DIR" in
+      let base = String.trim (In_channel.input_all ic) in
+      ignore (Unix.close_process_in ic);
+      let cache = Filename.concat (Unix.realpath base) "limen-sandbox" in
+      let entries () = try Array.to_list (Sys.readdir cache) |> List.filter (fun n -> n.[0] <> '.') with Sys_error _ -> [] in
+      let fresh = Filename.concat pdir "sbox/cached" in
+      (try Unix.mkdir fresh 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
+      let before = entries () in
+      let run1 () =
+        let o = Filename.concat pdir "sbox/out" in
+        let args = [ "--grant"; "foreign=c"; "--grant"; "fs=" ^ fresh ] in
+        ignore (Sys.command (String.concat " " (List.map Filename.quote (sbin :: args)) ^ " >" ^ Filename.quote o ^ " 2>/dev/null"));
+        read_file o
+      in
+      (try Sys.remove escape_file with Sys_error _ -> ());
+      let o1 = run1 () in
+      let added = List.filter (fun n -> not (List.mem n before)) (entries ()) in
+      let ino () = match added with [ n ] -> (Unix.stat (Filename.concat cache n)).Unix.st_ino | _ -> -1 in
+      let i1 = ino () in
+      let o2 = run1 () in
+      let i2 = ino () in
+      ok "sandbox-cached"
+        (List.length added = 1 && i1 = i2 && String.starts_with ~prefix:"false false false" o1
+         && String.starts_with ~prefix:"false false false" o2 && not (Sys.file_exists escape_file))
+        (sprintf "%d new, inode %d then %d: %S %S" (List.length added) i1 i2 o1 o2);
+      let into = Filename.concat cache "planted" in
+      put "sbox/cachew.lmn" (replace_all "ESCAPE" into (replace_all "SECRET" secret src));
+      let code, o, e = limen_cli [ "run"; Filename.concat pdir "sbox/cachew.lmn"; "--grant"; "foreign=c"; "--grant"; "fs=" ^ cache ] in
+      ok "sandbox-cache-unwritable" (code = 0 && String.starts_with ~prefix:"false false false" o && not (Sys.file_exists into))
+        (sprintf "%d %S %S" code o e);
+      (try Sys.remove into with Sys_error _ -> ())
+    end
   end
   else ok "sandbox-binary" false "limen build failed";
   (try Sys.remove escape_file with Sys_error _ -> ());
