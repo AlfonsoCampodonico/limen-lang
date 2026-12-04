@@ -4275,6 +4275,37 @@ bench "boom" {
     run "cli-native-temp-run" [ "run"; "--native"; f ];
     ignore (Sys.command ("rm -rf " ^ Filename.quote tmp ^ "*"))
   end;
+  (* `run` and `test` build native by default; --interp keeps the
+     interpreter for one release and says so; with no C compiler and no
+     self-hosted compiler to interpret the IR, a clear error *)
+  if native_enabled then begin
+    let f = Filename.concat tmpdir "default-native.lmn" in
+    Out_channel.with_open_bin f (fun oc -> output_string oc "fn main(root: Root) {\n    root.stdout.print(\"hi\")\n}\n\ntest \"one\" {\n    assert_eq(1, 1)\n}\n");
+    let note = "limen: --interp is deprecated and goes in the next release; run and test build native programs by default\n" in
+    let code, o, e = cli [ "run"; f ] in
+    ok "cli-run-default-native" (code = 0 && o = "hi\n" && e = "") (sprintf "%d %S %S" code o e);
+    let code, o, e = cli [ "run"; "--interp"; f ] in
+    ok "cli-run-interp-note" (code = 0 && o = "hi\n" && e = note) (sprintf "%d %S %S" code o e);
+    let code, o, e = cli [ "test"; f; "--interp" ] in
+    ok "cli-test-interp-note" (code = 0 && e = note && Interp_util.find_sub o "1 test, 0 failed" 0 <> None) (sprintf "%d %S %S" code o e);
+    let code, _, e = cli [ "test"; f; "--interp"; "--bench" ] in
+    ok "cli-test-interp-bench" (code = 2 && Interp_util.find_sub e "benchmarks run native" 0 <> None) (sprintf "%d %S" code e);
+    let no_cc cmd =
+      let e = f ^ ".err" in
+      let code =
+        Sys.command
+          (sprintf "CC=limen-no-such-cc LIMEN_COMPILER=ocaml %s %s %s >/dev/null 2>%s" (Filename.quote cli_exe) cmd (Filename.quote f) (Filename.quote e))
+      in
+      (code, read_file e)
+    in
+    List.iter
+      (fun cmd ->
+        let code, e = no_cc cmd in
+        ok ("cli-no-cc-" ^ cmd) (code = 2 && Interp_util.find_sub e "needs a C compiler, and `limen-no-such-cc` is not on the PATH" 0 <> None) (sprintf "%d %S" code e))
+      [ "run"; "test" ];
+    let code, e = no_cc "run --interp" in
+    ok "cli-no-cc-interp" (code = 0 && e = note) (sprintf "%d %S" code e)
+  end;
   (* the k8s package (packages/k8s, a copy of limen-k8s) checks
      with this compiler, and a program using it through a path dependency
      passes its tests *)
@@ -15072,9 +15103,9 @@ fn main(root: Root) {
       let last = List.nth_opt (List.rev (String.split_on_char '\n' (String.trim o))) 0 |> Option.value ~default:"" in
       ok name (code = 0 && String.starts_with ~prefix:summary last) (o ^ e))
     [
-      ("example-todo-api-tests", "todo_api.lmn", "14 tests, 0 failed", []);
+      ("example-todo-api-tests", "todo_api.lmn", "14 tests, 0 failed", [ "--interp" ]);
       ("example-todo-api-tests-native", "todo_api.lmn", "14 tests, 0 failed", [ "--native" ]);
-      ("example-site-operator-tests", "site_operator.lmn", "26 tests, 0 failed", []);
+      ("example-site-operator-tests", "site_operator.lmn", "26 tests, 0 failed", [ "--interp" ]);
       ("example-site-operator-tests-native", "site_operator.lmn", "26 tests, 0 failed", [ "--native" ]);
     ];
   (* the foreign grant is announced as full access, and `limen check` lists who calls C *)
@@ -15144,7 +15175,7 @@ fn main(root: Root) {
       (try Sys.remove escape_file with Sys_error _ -> ());
       let code, o, e = limen_cli ((("run" :: extra) @ [ smain ]) @ grant) in
       ok name (code = 0 && o = want && Sys.file_exists escape_file = (extra = [ "--no-sandbox" ])) (sprintf "%d %S %S" code o e))
-    [ ("sandbox-interp", [], "false false false\nOk(\"granted\") true true\n");
+    [ ("sandbox-interp", [ "--interp" ], "false false false\nOk(\"granted\") true true\n");
       ("sandbox-native", [ "--native" ], "false false false\nOk(\"granted\") true true\n");
       ("sandbox-off", [ "--no-sandbox" ], "true true true\nOk(\"granted\") true true\n") ];
   (* a built binary takes --no-sandbox too, and refuses unknown arguments *)
@@ -15242,9 +15273,9 @@ fn main(root: Root) {
     (fun (name, extra, exec, want) ->
       let code, o, e = limen_cli ((("run" :: extra) @ [ sexec ]) @ grant @ [ "--grant"; "exec=" ^ exec ]) in
       ok name (code = 0 && o = want) (sprintf "%d %S %S" code o e))
-    [ ("sandbox-exec-interp", [], "echo", "Ok(\"granted\")\nrefused -1\n");
+    [ ("sandbox-exec-interp", [ "--interp" ], "echo", "Ok(\"granted\")\nrefused -1\n");
       ("sandbox-exec-native", [ "--native" ], "echo", "Ok(\"granted\")\nrefused -1\n");
-      ("sandbox-exec-star", [], "*", "Ok(\"granted\")\nescaped\n") ];
+      ("sandbox-exec-star", [ "--interp" ], "*", "Ok(\"granted\")\nescaped\n") ];
   (* nor when the Fs directory or the temporary directory lies inside a
      system location that may start programs (Homebrew's prefix, /usr/local,
      /opt): C writes a script there and cannot start it. Needs such a
@@ -15300,7 +15331,7 @@ fn main(root: Root) {
           in
           let o = read_file o and e = read_file e in
           ok name (code = 0 && o = "Ok(\"granted\")\nrefused -1\nrefused -1\n") (sprintf "%d %S %S" code o e))
-        [ ("sandbox-exec-written-interp", []); ("sandbox-exec-written-native", [ "--native" ]) ];
+        [ ("sandbox-exec-written-interp", [ "--interp" ]); ("sandbox-exec-written-native", [ "--native" ]) ];
       ignore (Sys.command ("rm -rf " ^ Filename.quote base)));
   (* which system directories stay sealed (start programs inside a writable
      Fs directory): the predicate itself, from the runtime's own text, on
@@ -15434,7 +15465,7 @@ fn main(root: Root) {
     (fun (name, extra, want) ->
       let code, o, e = limen_cli ((("run" :: extra) @ [ pmain ]) @ [ "--grant"; "foreign=c" ]) in
       ok name (code = 0 && o = want) (sprintf "%d %S %S" code o e))
-    [ ("sandbox-ipc-interp", [], "false false false false\n");
+    [ ("sandbox-ipc-interp", [ "--interp" ], "false false false false\n");
       ("sandbox-ipc-native", [ "--native" ], "false false false false\n");
       ("sandbox-ipc-off", [ "--no-sandbox" ], open_all) ];
   Unix.kill sleeper Sys.sigkill;
@@ -15507,7 +15538,7 @@ fn main(root: Root) {
       ok ("grants-toml-" ^ name) (code = 0 && o = "hi\na\nnone\nfalse\n") (sprintf "code %d, out %S, err %S" code o e);
       let code, o, e = limen_cli ([ "run" ] @ extra @ [ gmain; "--grant"; "env=LIMEN_T_B" ]) in
       ok ("grants-toml-flag-adds-" ^ name) (code = 0 && o = "hi\na\nb\nfalse\n") (sprintf "code %d, out %S, err %S" code o e))
-    ([ ("interp", []) ] @ if native_enabled then [ ("native", [ "--native" ]) ] else []);
+    ([ ("interp", [ "--interp" ]) ] @ if native_enabled then [ ("native", [ "--native" ]) ] else []);
   (* a flag's fs replaces the toml's: here a writable one *)
   let code, o, e = limen_cli [ "run"; gmain; "--grant"; "fs=" ^ Filename.concat pdir "grants/data" ] in
   ok "grants-toml-fs-flag" (code = 0 && o = "hi\na\nnone\ntrue\n") (sprintf "code %d, out %S, err %S" code o e);
@@ -15549,7 +15580,7 @@ fn main(root: Root) {
             (fun (how, extra) ->
               let code, o, e = limen_cli ([ "run" ] @ extra @ [ pmain; "--grant"; g ]) in
               ok (sprintf "grant-port-refused-%s-%s %S" how kind port) (code = 2 && o = "" && says e) (sprintf "code %d, out %S, err %S" code o e))
-            ([ ("interp", []) ] @ if native_enabled then [ ("native", [ "--native" ]) ] else []);
+            ([ ("interp", [ "--interp" ]) ] @ if native_enabled then [ ("native", [ "--native" ]) ] else []);
           if built then begin
             let code, o, e = bin_run [ "--no-sandbox"; "--grant"; g ] in
             ok (sprintf "grant-port-refused-binary-%s %S" kind port) (code = 2 && o = "" && says e) (sprintf "code %d, out %S, err %S" code o e)
@@ -15609,7 +15640,7 @@ fn main(root: Root) {
     (fun (name, extra) ->
       let code, o, e = limen_cli ([ "run" ] @ extra @ [ Filename.concat pdir "grants/ffi.lmn"; "--grant"; "foreign=c,m" ]) in
       ok name (code = 0 && o = "2 3.0 false\n") (sprintf "code %d, out %S, err %S" code o e))
-    ([ ("grants-foreign-list", []) ] @ if native_enabled then [ ("grants-foreign-list-native", [ "--native" ]) ] else []);
+    ([ ("grants-foreign-list", [ "--interp" ]) ] @ if native_enabled then [ ("grants-foreign-list-native", [ "--native" ]) ] else []);
   let code, _, e = limen_cli [ "run"; Filename.concat pdir "grants/ffi.lmn"; "--grant"; "foreign=c," ] in
   ok "grants-foreign-list-bad" (code = 2 && Interp_util.find_sub e "foreign grant" 0 <> None) (sprintf "code %d, err %S" code e);
   Sys.remove (Filename.concat pdir "grants/limen.toml");

@@ -1,6 +1,5 @@
 // A tour of the newer features, one small section each.
 // Run: limen run examples/tour.lmn
-// Native: limen run examples/tour.lmn --native
 // Tests: limen test examples/tour.lmn
 // Benchmarks: limen test examples/tour.lmn --bench
 use errors
