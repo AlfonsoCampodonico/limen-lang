@@ -293,7 +293,10 @@ kubeconfig.
 - Homebrew core, and Intel Macs.
 - One release script (done, 0.8.12): `dev/release/release.sh VERSION`
   builds all three, writes `SHA256SUMS`, checks the macOS binary, publishes
-  and bumps the formula. The book is still updated by hand.
+  and bumps the formula. It updates the book too (`dev/release/book.sh`):
+  the notes on its releases page, the home page's version, and the book
+  rebuilt with the release's compiler, checked before anything is published
+  and pushed after.
 - A hosted package index as the default. Done: `limen search` and
   `limen add` use github.com/AlfonsoCampodonico/limen-index unless
   `LIMEN_INDEX` names another, and publishing a version is a pull request
