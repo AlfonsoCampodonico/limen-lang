@@ -1,0 +1,18 @@
+// A struct of unsigned fields given literals, equal to itself decoded
+use protobuf
+
+struct S {
+    a: Int32 @field(1),
+    b: Int8 @field(2),
+    c: UInt16 @field(3),
+    m: Map[Int16, UInt8] @field(4),
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut m: Map[Int16, UInt8] = map()
+    m[-2] = 255
+    let v = S { a: -1, b: -128, c: 65535, m }
+    let back: Result[S, Str] = protobuf.decode(protobuf.encode(v))
+    out.print("{back == Ok(v)}")
+}
