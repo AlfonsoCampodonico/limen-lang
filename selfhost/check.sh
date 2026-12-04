@@ -629,6 +629,7 @@ reg_case "search for nothing there" plain search nothing-like-this
 reg_app app '[package]\nname = "app"\n\n[dependencies]\n\n[grants]\nenv = ["HOME"]\n'
 reg_case "add" app add color
 reg_case "add twice" app add color
+reg_case "add beside one with a lock line" app add cfun
 reg_app new
 reg_case "add a version to a new limen.toml" new add color@1.2.0
 reg_case "add a version not there" new add color@v9
