@@ -7,7 +7,7 @@ usage:
   limen run FILE [--native] [--grant net=HOST[:PORT]|*]... [--grant fs=DIR[:ro]] [--grant listen=HOST:PORT]... [--grant env=NAME|*]... [--grant exec=PROGRAM[ ARGS|ARGS...]|*]... [--grant foreign=LIB[,LIB...]|*]... [--seed N] [--no-sandbox] [-- ARGS...]
   limen build FILE [-o OUT] [--dev] [--emit-c]
   limen check FILE [--json]
-  limen caps FILE [--json]
+  limen caps FILE [--all] [--json]
   limen explain CODE
   limen test FILE [--native] [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
   limen fmt FILE... [--write | --check]
@@ -439,9 +439,25 @@ let cmd_check file json =
   else report diags;
   exit (if Diag.errors diags = [] then 0 else 1)
 
-let cmd_caps file json =
+(* `limen caps` lists the program's own functions; with --all, those of the
+   standard library and the dependencies too, and with --json all of them.
+   Functions the compiler writes (`json.to$4`) are never listed. A function
+   is the program's own when its module (the name before the first `.`) is
+   neither a standard library module nor a dependency's. *)
+let listed all (i : Check.fn_info) =
+  (not (String.contains i.name '$'))
+  && (all
+     ||
+     match String.index_opt i.name '.' with
+     | None -> true
+     | Some k ->
+       let m = String.sub i.name 0 k in
+       not (List.mem_assoc m !Modules.std_loaded || List.mem_assoc m !Modules.module_pkg))
+
+let cmd_caps file all json =
   let _, diags, infos = load file in
   if diags <> [] then (report diags; exit 1);
+  let infos = List.filter (listed (all || json)) infos in
   let caps_str (i : Check.fn_info) = List.map Types.cap_name i.caps in
   (* a capability held through a struct or enum says where: `Net (via Client.net)` *)
   let caps_via (i : Check.fn_info) = List.map (Check.cap_text i) i.caps in
@@ -613,8 +629,12 @@ let () =
   match List.tl (Array.to_list Sys.argv) with
   | [ "check"; file ] as args -> routed args (fun () -> cmd_check file false)
   | ([ "check"; file; "--json" ] | [ "check"; "--json"; file ]) as args -> routed args (fun () -> cmd_check file true)
-  | [ "caps"; file ] as args -> routed args (fun () -> cmd_caps file false)
-  | ([ "caps"; file; "--json" ] | [ "caps"; "--json"; file ]) as args -> routed args (fun () -> cmd_caps file true)
+  | "caps" :: rest as args -> (
+    let flags, files = List.partition (fun a -> a = "--all" || a = "--json") rest in
+    match files with
+    | [ file ] when List.length (List.sort_uniq compare flags) = List.length flags ->
+      routed args (fun () -> cmd_caps file (List.mem "--all" flags) (List.mem "--json" flags))
+    | _ -> die_usage "caps takes one FILE, and optionally --all and --json")
   | [ "lsp" ] -> Lsp.serve ()
   | [ "mcp" ] -> Mcp.serve ()
   | [ "spec" ] -> print_string Spec_text.text

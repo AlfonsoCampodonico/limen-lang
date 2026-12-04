@@ -154,17 +154,16 @@ compare_c() {
 }
 
 # compare_json DIR FILE: `check --json` and `caps --json` with both
-# compilers (the Limen one through `limen`), in both argument orders: stdout and exit status (the
-# diagnostics a program prints without --json are on stderr, and are
-# compared with the other commands')
+# compilers (the Limen one through `limen`), in both argument orders, and
+# `caps` as text, the program's own functions and with --all: stdout and
+# exit status (the diagnostics a program prints without --json are on
+# stderr, and are compared with the other commands')
 compare_json() {
   ok=0
-  for cmd in check caps; do
-    for order in "FILE --json" "--json FILE"; do
-      (cd "$1" && "$limen_abs" $cmd $(echo "$order" | sed "s|FILE|$2|")) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-      (cd "$1" && routed $cmd $(echo "$order" | sed "s|FILE|$2|")) > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-      same "$1/$2 ($cmd $order)" || ok=1
-    done
+  for args in "check FILE --json" "check --json FILE" "caps FILE --json" "caps --json FILE" "caps FILE" "caps --all FILE"; do
+    (cd "$1" && "$limen_abs" $(echo "$args" | sed "s|FILE|$2|")) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+    (cd "$1" && routed $(echo "$args" | sed "s|FILE|$2|")) > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+    same "$1/$2 ($args)" || ok=1
   done
   return $ok
 }
