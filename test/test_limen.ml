@@ -4205,15 +4205,16 @@ bench "boom" {
     (sprintf "%d %S" code o);
   let code, o, _ = cli [ "test"; table_file; "--run"; "nothing like this" ] in
   ok "cli-test-run-none" (code = 0 && o = "no tests match\n") o;
-  (* check, caps, build and fmt go to the compiler written in Limen when there is
-     one (bin/main.ml's hand_off): a stand-in that prints what it was given
-     shows the arguments, the grants, PWD and that its exit status is
-     limen's; LIMEN_COMPILER=ocaml and usage errors stay in limen *)
+  (* check, caps, build, fmt and mcp go to the compiler written in Limen when
+     there is one (bin/main.ml's hand_off): a stand-in that prints what it was
+     given shows the arguments, the grants, PWD and that its exit status is
+     limen's; LIMEN_COMPILER=ocaml and usage errors stay in limen. mcp also
+     gets /bin/sh and, in LIMEN_BIN, the limen that runs agents' programs *)
   if selected "cli-routed" then begin
     let dir = Unix.realpath (Filename.temp_dir "limen-routed" "") in
     let fake = Filename.concat dir "fake-compiler" in
     Out_channel.with_open_bin fake (fun oc ->
-        output_string oc "#!/bin/sh\necho \"PWD=$PWD GIT_TERMINAL_PROMPT=$GIT_TERMINAL_PROMPT\"\necho \"$@\"\nexit 7\n");
+        output_string oc "#!/bin/sh\necho \"PWD=$PWD GIT_TERMINAL_PROMPT=$GIT_TERMINAL_PROMPT\"\n[ -z \"$LIMEN_BIN\" ] || echo \"LIMEN_BIN=$LIMEN_BIN\"\necho \"$@\"\nexit 7\n");
     Unix.chmod fake 0o755;
     let routed env args =
       let o = Filename.concat dir "out" and e = Filename.concat dir "err" in
@@ -4232,6 +4233,9 @@ bench "boom" {
         let code, o, _ = routed via args in
         ok ("cli-routed " ^ String.concat " " args) (code = 7 && o = handed args) (sprintf "%d %S" code o))
       [ [ "check"; "a.lmn" ]; [ "check"; "--json"; "a.lmn" ]; [ "caps"; "a.lmn"; "--json" ]; [ "build"; "a.lmn"; "-o"; "out"; "--emit-c" ]; [ "fmt"; "a.lmn" ]; [ "fmt"; "--check"; "a.lmn"; "b.lmn" ]; [ "fmt"; "a.lmn"; "--write" ] ];
+    let code, o, _ = routed via [ "mcp" ] in
+    let want = sprintf "PWD=%s GIT_TERMINAL_PROMPT=0\nLIMEN_BIN=%s\n%s %s\n" dir (Unix.realpath cli_exe) (String.sub grants 0 (String.length grants - 3)) "--grant exec=/bin/sh -- mcp" in
+    ok "cli-routed mcp" (code = 7 && o = want) (sprintf "%d %S" code o);
     (* what limen itself answers: usage errors, the other commands, and
        everything with LIMEN_COMPILER=ocaml *)
     let code, _, e = routed via [ "build" ] in
