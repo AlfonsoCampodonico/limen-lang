@@ -26,6 +26,9 @@ pub enum Atom {
     V(Var),
     // consumed while still live elsewhere: retain first
     VDup(Var),
+    // passed to a parameter the callee only borrows (own.borrows): the
+    // caller keeps its value, neither moved nor retained
+    VB(Var),
     AInt(Int),
     AFloat(Float),
     ABool(Bool),
@@ -205,6 +208,9 @@ pub struct Fn {
     // non-empty only for lifted closures
     captures: List[Var],
     is_closure: Bool,
+    // the parameters and captures the function only borrows (own.borrows):
+    // the caller, or the closure, keeps their values
+    borrowed: List[Int],
     ret: types.Ty,
     body: List[Stmt],
 }
@@ -325,7 +331,7 @@ pub fn arg_borrows(args: List[Arg]) -> List[Atom] {
 
 pub fn atom_var(a: Atom) -> Option[Var] {
     match a {
-        V(v) | VDup(v) => Some(v),
+        V(v) | VDup(v) | VB(v) => Some(v),
         _ => None,
     }
 }
@@ -333,7 +339,7 @@ pub fn atom_var(a: Atom) -> Option[Var] {
 // The type of an atom.
 pub fn atom_ty(a: Atom) -> types.Ty {
     match a {
-        V(v) | VDup(v) => v.ty,
+        V(v) | VDup(v) | VB(v) => v.ty,
         AInt(_) => TInt,
         AFloat(_) => TFloat,
         ABool(_) => TBool,
