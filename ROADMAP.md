@@ -314,7 +314,10 @@ kubeconfig.
   the self-hosted compiler already has; done: `limen fmt` runs in
   `limen-compiler`, `selfhost/fmt.lmn`, and `check.sh` compares it with
   the OCaml formatter on every file), then `doc`, then the MCP server
-  and the package index commands; `run` becomes a native development
+  (done: `limen mcp` runs in `limen-compiler`, `selfhost/mcp.lmn`, with
+  type-at, references and rename ported over the self-hosted checker,
+  and `check.sh` sends both servers the same requests) and the package
+  index commands; `run` becomes a native development
   build and run, and the OCaml interpreter is retired rather than
   ported (`eval` already interprets the IR where there is no C
   compiler), in three steps: a repeated `run --native` starts at once

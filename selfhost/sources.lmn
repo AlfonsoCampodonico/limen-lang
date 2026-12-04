@@ -33,3 +33,10 @@ pub fn runtime_header() -> Str {
 pub fn tls() -> Str {
     embed("../src/runtime/limen_tls.h")
 }
+
+// The language specification, SPEC.md, for `limen_spec` and the
+// `limen://spec` resource of the MCP server (selfhost/mcp.lmn), as the
+// OCaml compiler builds it into spec_text.ml.
+pub fn spec() -> Str {
+    embed("../SPEC.md")
+}
