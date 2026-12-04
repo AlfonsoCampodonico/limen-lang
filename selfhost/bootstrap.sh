@@ -9,6 +9,9 @@
 #   sh selfhost/bootstrap.sh
 set -e
 cd "$(dirname "$0")/.."
+# stage 1 is the OCaml compiler's, whatever limen would hand builds to
+LIMEN_COMPILER=ocaml
+export LIMEN_COMPILER
 dune build ./bin/main.exe
 # the stages live in the repository, so one directory holds everything the
 # compiler reads and writes

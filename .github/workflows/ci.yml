@@ -3,10 +3,30 @@
 # ROADMAP.md), plus short fuzz runs of the HTTP server and JSON.
 name: ci
 
+# A change to documents alone (Markdown other than SPEC.md, which `limen
+# spec` embeds, docs/, the licenses) runs nothing.
 on:
   push:
     branches: [main]
+    paths:
+      - "**"
+      - "!**/*.md"
+      - "SPEC.md"
+      - "!docs/**"
+      - "!LICENSE*"
   pull_request:
+    paths:
+      - "**"
+      - "!**/*.md"
+      - "SPEC.md"
+      - "!docs/**"
+      - "!LICENSE*"
+
+# A newer push to a pull request cancels its older run; every commit to
+# main gets a run of its own that nothing cancels.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -46,6 +66,22 @@ jobs:
 
       - name: Dune
         run: opam install -y dune
+
+      # Limen's build cache (compiled tests, programs, the runtime object),
+      # kept between runs: a run builds only what its changes changed. Every
+      # run starts from the newest one main saved; main saves its own after
+      # dropping the tests' binaries this run didn't use.
+      - name: Limen cache location
+        run: |
+          echo "LIMEN_CACHE=$HOME/.limen-cache" >> "$GITHUB_ENV"
+          mkdir -p "$HOME/.limen-cache"
+          touch "$HOME/.limen-cache-start"
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.limen-cache
+          key: limen-${{ runner.os }}-${{ runner.arch }}-ocaml${{ matrix.ocaml }}-${{ github.run_id }}
+          restore-keys: limen-${{ runner.os }}-${{ runner.arch }}-ocaml${{ matrix.ocaml }}-
 
       - name: Build
         run: opam exec -- dune build --root .
@@ -101,6 +137,18 @@ jobs:
           ./_build/default/fuzz/front/fuzz_front.exe --seed ${{ github.run_number }} --count 2000 --selfhost $PWD/tsc --exact $PWD/$L \
             examples selfhost/tests fuzz src/std bench | tee fz.log
           grep -q ", 0 problems" fz.log
+
+      - name: Keep what this run used
+        if: (github.ref == 'refs/heads/main' || github.head_ref == 'ci/faster') && !cancelled()
+        run: |
+          find "$LIMEN_CACHE/test-native" -type f ! -newer "$HOME/.limen-cache-start" -delete 2>/dev/null || true
+          du -sh "$LIMEN_CACHE"
+
+      - uses: actions/cache/save@v4
+        if: (github.ref == 'refs/heads/main' || github.head_ref == 'ci/faster') && !cancelled()
+        with:
+          path: ~/.limen-cache
+          key: limen-${{ runner.os }}-${{ runner.arch }}-ocaml${{ matrix.ocaml }}-${{ github.run_id }}
 
 
   # The compiler as one C file (dev/compiler-c.sh), as a release ships it:

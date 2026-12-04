@@ -25,6 +25,10 @@
 # (dev/wasm/build.sh) gives the JSON this one does (dev/wasm/check.sh).
 set -e
 cd "$(dirname "$0")/.."
+# the OCaml compiler is the reference: `limen` never hands its commands to
+# the compiler written in Limen here, unless `routed` says to
+LIMEN_COMPILER=ocaml
+export LIMEN_COMPILER
 dune build ./bin/main.exe ./selfhost/tokdump/tokdump.exe ./selfhost/astdump/astdump.exe ./selfhost/loaddump/loaddump.exe ./selfhost/checkdump/checkdump.exe ./selfhost/irdump/irdump.exe ./selfhost/cdump/cdump.exe
 limen=_build/default/bin/main.exe
 tokdump=$PWD/_build/default/selfhost/tokdump/tokdump.exe
@@ -131,19 +135,26 @@ tsc() {
     -- "$@"
 }
 
-# compare_c DIR FILE: `build --emit-c` with both compilers: the output, the
+# routed ARGS...: `limen` handing check, caps and build to the Limen
+# compiler, as an installed limen does (bin/main.ml's hand_off)
+routed() {
+  LIMEN_COMPILER="$out/tsc" "$limen_abs" "$@"
+}
+
+# compare_c DIR FILE: `build --emit-c` with both compilers (the Limen one
+# through `limen`): the output, the
 # diagnostics on stderr and the exit status, then the C
 compare_c() {
   rm -f "$out/cw.c" "$out/cg.c"
   (cd "$1" && "$limen_abs" build "$2" --emit-c -o "$out/cw") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-  (cd "$1" && tsc build "$2" --emit-c -o "$out/cg") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+  (cd "$1" && routed build "$2" --emit-c -o "$out/cg") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
   if [ -f "$out/cw.c" ]; then cat "$out/cw.c" >> "$out/want"; fi
   if [ -f "$out/cg.c" ]; then cat "$out/cg.c" >> "$out/got"; fi
   same "$1/$2"
 }
 
 # compare_json DIR FILE: `check --json` and `caps --json` with both
-# compilers, in both argument orders: stdout and exit status (the
+# compilers (the Limen one through `limen`), in both argument orders: stdout and exit status (the
 # diagnostics a program prints without --json are on stderr, and are
 # compared with the other commands')
 compare_json() {
@@ -151,7 +162,7 @@ compare_json() {
   for cmd in check caps; do
     for order in "FILE --json" "--json FILE"; do
       (cd "$1" && "$limen_abs" $cmd $(echo "$order" | sed "s|FILE|$2|")) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-      (cd "$1" && tsc $cmd $(echo "$order" | sed "s|FILE|$2|")) > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+      (cd "$1" && routed $cmd $(echo "$order" | sed "s|FILE|$2|")) > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
       same "$1/$2 ($cmd $order)" || ok=1
     done
   done
@@ -286,7 +297,12 @@ same() {
 }
 
 # check LABEL COMPARE [WANT_CMD GOT_PROGRAM] -- FILE...: compare on each
-# file and count
+# file and count. The files are dealt to $jobs workers (CHECK_JOBS, or one
+# per core) that run at once, each in a scratch directory of its own with
+# the compilers built above linked into it, so their want and got files
+# never meet; what each comparison prints is shown afterwards, in file
+# order, and the programs eval ran or refused are added up.
+jobs=${CHECK_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 4)}
 check() {
   label=$1
   shift
@@ -296,10 +312,45 @@ check() {
     shift
   done
   shift
-  n=0 bad=0
-  for f in "$@"; do
-    n=$((n + 1))
-    $how "$(dirname "$f")" "$(basename "$f")" || bad=$((bad + 1))
+  n=$#
+  base=$out
+  k=0
+  while [ "$k" -lt "$jobs" ]; do
+    w="$base/w$k"
+    rm -rf "$w"
+    mkdir -p "$w"
+    for b in tokens parse load check lowered tsc; do ln -s "$base/$b" "$w/$b"; done
+    (
+      out=$w
+      ran0=$ran refused0=$refused i=0 bad=0
+      for f in "$@"; do
+        if [ $((i % jobs)) -eq "$k" ]; then
+          $how "$(dirname "$f")" "$(basename "$f")" > "$w/r$i" 2>&1 || bad=$((bad + 1))
+        fi
+        i=$((i + 1))
+      done
+      echo "$bad $((ran - ran0)) $((refused - refused0))" > "$w/sum"
+    ) &
+    k=$((k + 1))
+  done
+  wait
+  out=$base
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    cat "$base/w$((i % jobs))/r$i" 2>/dev/null || true
+    i=$((i + 1))
+  done
+  bad=0 k=0
+  while [ "$k" -lt "$jobs" ]; do
+    if [ -f "$base/w$k/sum" ]; then
+      read -r b r f < "$base/w$k/sum"
+      bad=$((bad + b)) ran=$((ran + r)) refused=$((refused + f))
+    else
+      echo "a worker of \"$label\" stopped before it finished"
+      bad=$((bad + 1))
+    fi
+    rm -rf "$base/w$k"
+    k=$((k + 1))
   done
   echo "$((n - bad))/$n $label"
   [ "$bad" -eq 0 ] || failed=1
@@ -404,8 +455,7 @@ fi
 # own. Fetching by tag and by commit, the lock a build writes and later loads
 # reuse, a changed cached copy, a lost cache, a malformed lock, a missing tag
 # and a commit that is not there: same output, diagnostics, exit status and
-# limen.lock. The Limen compiler runs without the OS sandbox here, as the
-# routed `limen` runs it, since git reads the user's configuration.
+# limen.lock. The Limen compiler runs through `limen`, as installed.
 gw="$out/git"
 mkdir -p "$gw/repo"
 (cd "$gw/repo" && git init -q && printf 'pub fn hi() -> Str {\n    "hi"\n}\n' > lib.lmn && mkdir sub && echo x > sub/f \
@@ -426,8 +476,7 @@ compare_git() {
   label=$1
   shift
   (cd "$gw/app-want" && LIMEN_CACHE="$gw/cache-want" "$limen_abs" "$@") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-  (cd "$gw/app-got" && PWD="$gw/app-got" LIMEN_CACHE="$gw/cache-got" "$out/tsc" --no-sandbox --grant fs=/ --grant 'env=*' \
-    --grant "exec=${CC:-cc}" --grant exec=git --grant exec=readlink --grant exec=pkg-config -- "$@") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+  (cd "$gw/app-got" && LIMEN_CACHE="$gw/cache-got" routed "$@") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
   for who in want got; do
     if [ -f "$gw/app-$who/limen.lock" ]; then cat "$gw/app-$who/limen.lock" >> "$out/$who"; fi
     sed -e "s|cache-$who|cache-X|g" -e "s|app-$who|app-X|g" "$out/$who" > "$out/$who.s" && mv "$out/$who.s" "$out/$who"

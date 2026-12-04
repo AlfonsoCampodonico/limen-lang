@@ -12,7 +12,7 @@ then harden it, then promise not to break it.
 This file is the plan. The design doc keeps the reasons and the history of
 what was done; its older lists of what was missing point here.
 
-Updated 2026-12-03, after 0.8.13.
+Updated 2026-12-04, after 0.8.16.
 
 ## 0.4: a server you can leave running (done, 0.4.0)
 
@@ -293,15 +293,38 @@ kubeconfig.
 - Homebrew core, and Intel Macs.
 - One release script (done, 0.8.12): `dev/release/release.sh VERSION`
   builds all three, writes `SHA256SUMS`, checks the macOS binary, publishes
-  and bumps the formula. The book is still updated by hand.
+  and bumps the formula. It updates the book too (`dev/release/book.sh`):
+  the notes on its releases page, the home page's version, and the book
+  rebuilt with the release's compiler, checked before anything is published
+  and pushed after.
 - A hosted package index as the default. Done: `limen search` and
   `limen add` use github.com/AlfonsoCampodonico/limen-index unless
   `LIMEN_INDEX` names another, and publishing a version is a pull request
   there with what `limen index entry` prints.
 - The self-hosted compiler as the default for `check`, `caps` and `build`,
   shipped as one generated C file, so building Limen needs only a C
-  compiler. Then decide whether the interpreter, formatter, language
-  server, `doc` and the MCP server move to Limen or stay in OCaml.
+  compiler. Done: `dev/compiler-c.sh` writes the compiler as one C file
+  and builds it with only a C compiler (CI does so on Linux and macOS
+  with no OCaml); a release ships it as `limen-VERSION.c.gz` and as
+  `bin/limen-compiler` beside `bin/limen`, and `limen` hands `check`,
+  `caps` and `build` to it (`LIMEN_COMPILER=ocaml` keeps them in
+  `limen`). The self-hosted compiler fetches git dependencies and keeps
+  limen.lock as the OCaml one does. Decided, for the rest of the OCaml
+  code: `fmt` moves to Limen first (text in, text out over the parser
+  the self-hosted compiler already has), then `doc`, then the MCP server
+  and the package index commands; `run` becomes a native development
+  build and run, and the OCaml interpreter is retired rather than
+  ported (`eval` already interprets the IR where there is no C
+  compiler), in three steps: a repeated `run --native` starts at once
+  (the development build kept and run where it is, so macOS doesn't
+  check a new copy of it each time); `run` and `test` native by default,
+  with `--interp` for one release; then `interp.ml` goes, and the tests
+  that compare the interpreter with native builds compare `eval`
+  instead; the language server stays in OCaml past 1.0, since it is
+  long-running and latency-bound and the self-hosted checker is about
+  4 times slower (0.44 s against 0.10 s on the compiler itself). When
+  those have moved, the Limen binary becomes `limen` and the OCaml one
+  only the language server.
 - A playground and short videos beside the book. The playground is done
   (shipped early, in 0.8.1, at book.limen-lang.org/play): the self-hosted compiler builds to WebAssembly
   (`dev/wasm/build.sh`, about 1.6 MB gzipped) and runs in node and in a
