@@ -1,0 +1,18 @@
+// C calls
+foreign "c" {
+    pub fn strlen(s: CStr) -> Int = "strlen"
+
+    // printf takes more
+    fn printf(fmt: CStr, ...) -> Int32
+    pub struct Tm { sec: Int32, min: Int32 }
+    struct Big {
+        a: Int32,  // the a
+        b: Int64,
+    }
+}
+type A = Int
+type B = Str
+
+type C = Bool
+test "a" { let x = 1 }
+bench `raw name` { }
