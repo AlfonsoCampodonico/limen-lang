@@ -1573,6 +1573,10 @@ module Sock = struct
           result
 end
 
+(* Where limen_eprint writes: the running program's Stderr (set by [run]
+   and [make_rt]). *)
+let eprint_sink : (string -> unit) ref = ref (fun s -> prerr_string s; flush stderr)
+
 (* Foreign functions: C libraries loaded with dlopen, called through the
    generic stub in ffi_stubs.c. The native backend links the same libraries
    and calls each function through its prototype. *)
@@ -1782,6 +1786,7 @@ module Foreign = struct
       VFloat (Int64.float_of_bits (String.get_int64_ne b (Int64.to_int at)))
     | "limen_float_bits", [ VFloat x ] -> VInt (Int64.bits_of_float x)
     | "limen_float_from_bits", [ VInt n ] -> VFloat (Int64.float_of_bits n)
+    | "limen_eprint", [ VStr s ] -> !eprint_sink (s ^ "\n"); VUnit
     | _ -> failwith ("internal: runtime helper " ^ sym)
 
   (* ---- the calling convention (see the comment at the top of ffi_stubs.c) ---- *)
@@ -3742,6 +3747,7 @@ let run ?(before_main = fun () -> ()) ~out ?(err = to_stderr) ~grants (user_item
     { fns = Hashtbl.create 16; structs = Hashtbl.create 16; enums = Hashtbl.create 16;
       ctors = Hashtbl.create 16; out; err; grants; pure = Hashtbl.create 16 }
   in
+  eprint_sink := err;
   let owners = Hashtbl.create 16 in
   List.iter
     (function
@@ -3795,6 +3801,7 @@ let make_rt ~out ?(err = to_stderr) ~grants (user_items : item list) =
     { fns = Hashtbl.create 16; structs = Hashtbl.create 16; enums = Hashtbl.create 16;
       ctors = Hashtbl.create 16; out; err; grants; pure = Hashtbl.create 16 }
   in
+  eprint_sink := err;
   let owners = Hashtbl.create 16 in
   List.iter
     (function

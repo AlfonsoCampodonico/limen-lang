@@ -397,8 +397,10 @@ let cmd_new args =
     | Error m -> prerr_endline ("limen: " ^ m); exit 1)
   | _ -> die_usage "new takes a DIR, and optionally --web"
 
-(* limen doc: Markdown (or with --html, one static page) from doc comments. *)
-let cmd_doc args =
+(* limen doc: Markdown (or with --html, one static page) from doc comments.
+   Once the arguments are known to be good, [route] may hand the command to
+   the compiler written in Limen (see [routed]). *)
+let cmd_doc ~route args =
   let rec go srcs std all html out = function
     | "--std" :: r -> go srcs true all html out r
     | "--all" :: r -> go srcs std true html out r
@@ -412,6 +414,7 @@ let cmd_doc args =
   let srcs, std, all, html, out = go [] false false false None args in
   let srcs = srcs @ if std then Doc.std_names () else [] in
   if srcs = [] then die_usage "doc needs a FILE, a standard library module name, or --std";
+  route ("doc" :: args) @@ fun () ->
   let mods =
     List.map
       (fun a ->
@@ -600,7 +603,7 @@ let cmd_run file grant_args prog_args =
     end;
     exit 1
 
-(* `check`, `caps`, `build`, `fmt` and `mcp` run the compiler written in Limen
+(* `check`, `caps`, `build`, `fmt`, `doc` and `mcp` run the compiler written in Limen
    (selfhost/limen.lmn, shipped as `limen-compiler` beside `limen`, built
    from its C by dev/compiler-c.sh) when there is one: next to this
    executable, links resolved, or where LIMEN_COMPILER names it.
@@ -699,7 +702,7 @@ let () =
       | [] -> ( match file with Some f -> cmd_test f o | None -> die_usage "test needs a FILE")
     in
     go None { interp = false; bench = None; pattern = None; json = false; coverage = false } rest
-  | "doc" :: rest -> cmd_doc rest
+  | "doc" :: rest -> cmd_doc ~route:routed rest
   | "new" :: rest -> cmd_new rest
   | "fmt" :: rest -> (
     let mode = if List.mem "--write" rest then `Write else if List.mem "--check" rest then `Check else `Print in

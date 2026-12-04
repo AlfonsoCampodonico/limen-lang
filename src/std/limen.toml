@@ -43,4 +43,4 @@ collections = { path = ".", caps = [] }
 # base: their C calls need no Foreign capability, so a program using them
 # only grants what the module's own functions take (sql: an Fs).
 [trust]
-foreign = ["sql", "crypto", "protobuf"]
+foreign = ["sql", "crypto", "protobuf", "http", "http2"]

@@ -220,7 +220,11 @@ let struct_fields (s : Ast.struct_decl) : ((string * cty) list, (Span.t * string
      of those bits.
    - limen_crypto(op, a, b, c, d): the crypto module's operations on
      OpenSSL (vcrypto in runtime/limen_tls.h), the result after a status
-     byte. A program that calls it links OpenSSL, as a TLS program does. *)
+     byte. A program that calls it links OpenSSL, as a TLS program does.
+   - limen_eprint(s): write s and a newline to stderr, as Stderr.print does,
+     for what a trusted module reports but cannot return (http's line for a
+     handler that panicked). Stderr is always granted, so this gives a
+     module no authority a program lacks. *)
 let runtime_fns =
   [ ("limen_copy", ([ Handle; Int ], Bytes)); ("limen_handle_new", ([ Handle ], Int)); ("limen_handle_acquire", ([ Int ], Handle));
     ("limen_handle_release", ([ Int ], Handle)); ("limen_handle_close", ([ Int ], Handle));
@@ -228,7 +232,7 @@ let runtime_fns =
     ("limen_sql_open", ([ Str; Str; Int ], Bytes)); ("limen_bytes_int", ([ Bytes; Int ], Int));
     ("limen_bytes_float", ([ Bytes; Int ], Float)); ("limen_float_bits", ([ Float ], Int));
     ("limen_float_from_bits", ([ Int ], Float));
-    ("limen_crypto", ([ Int; Bytes; Bytes; Bytes; Bytes ], Bytes)) ]
+    ("limen_crypto", ([ Int; Bytes; Bytes; Bytes; Bytes ], Bytes)); ("limen_eprint", ([ Str ], Unit)) ]
 
 (* The SQLite functions limen_sql_run and limen_sql_open call, in the order of their table
    (the W_SQL_* enum in runtime/limen_sql.h). *)

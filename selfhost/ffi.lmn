@@ -255,6 +255,7 @@ fn runtime_fns() -> List[(Str, List[CTy], CTy)] {
         ("limen_float_bits", [Float], Int),
         ("limen_float_from_bits", [Int], Float),
         ("limen_crypto", [Int, Bytes, Bytes, Bytes, Bytes], Bytes),
+        ("limen_eprint", [Str], Unit),
     ]
 }
 

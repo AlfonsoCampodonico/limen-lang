@@ -352,7 +352,9 @@ let run_items name items k =
     | Error m -> k (Error ("C compile failed:\n" ^ m))
     | Ok code -> k (Ok (code, read_file o, read_file e)))
 
-let check_native name ?grants ?modules ?feed ?asan src ~want_out ~want_err_prefix =
+(* [err]: what the program writes to stderr itself, before the leak check's
+   line (a server's line for a handler that panicked) *)
+let check_native name ?grants ?modules ?feed ?asan ?(err = "") src ~want_out ~want_err_prefix =
   if native_for name then
     run_native ?grants ?modules ?feed ?asan name src (function
       | Error m -> ok (name ^ "/native") false m
@@ -361,14 +363,14 @@ let check_native name ?grants ?modules ?feed ?asan src ~want_out ~want_err_prefi
         match want_err_prefix with
         | None ->
           ok (name ^ "/native-clean")
-            (code = 0 && e = "limen-leakcheck: 0 live\n")
+            (code = 0 && e = err ^ "limen-leakcheck: 0 live\n")
             (sprintf "exit %d, stderr %S" code e)
         | Some p -> ok (name ^ "/native-panic") (String.starts_with ~prefix:p e) (sprintf "stderr %S" e)))
 
 (* Concurrency: the same program again under ThreadSanitizer. *)
 let tsan = [ "-O1"; "-g"; "-fsanitize=thread" ]
 
-let check_tsan name ?(grants = no_grants) ?feed src want =
+let check_tsan name ?(grants = no_grants) ?feed ?(err = "") src want =
   if native_for name && selected name then begin
     let items, ds, _ = compile name src in
     let exe = exe_path (name ^ "-tsan") in
@@ -393,7 +395,7 @@ let check_tsan name ?(grants = no_grants) ?feed src want =
         | Ok code ->
           let o = read_file o and e = read_file e in
           ok (name ^ "/tsan")
-            (code = 0 && o = want && e = "limen-leakcheck: 0 live\n")
+            (code = 0 && o = want && e = err ^ "limen-leakcheck: 0 live\n")
             (sprintf "exit %d, stdout %S, stderr %S" code o e))
     end
   end
@@ -521,11 +523,11 @@ fn main(root: Root) {
 }
 |}
 
-let out name ?grants ?modules ?feed src want =
+let out name ?grants ?modules ?feed ?(err = "") src want =
   if selected name then begin
   check_eval ?grants ?modules ?feed name src (fun (code, got, e) ->
-      ok name (got = want && code = 0 && e = "") (sprintf "got %S, want %S (exit %d, stderr %S)" got want code e));
-  check_native name ?grants ?modules ?feed src ~want_out:want ~want_err_prefix:None
+      ok name (got = want && code = 0 && e = err) (sprintf "got %S, want %S (exit %d, stderr %S)" got want code e));
+  check_native name ?grants ?modules ?feed ~err src ~want_out:want ~want_err_prefix:None
   end
 
 (* Where two outputs first part: "line N: eval "...", native "..."". *)
@@ -4334,9 +4336,9 @@ bench "boom" {
     (sprintf "%d %S" code o);
   let code, o, _ = cli [ "test"; table_file; "--run"; "nothing like this" ] in
   ok "cli-test-run-none" (code = 0 && o = "no tests match\n") o;
-  (* check, caps, build, fmt and mcp go to the compiler written in Limen when
-     there is one (bin/main.ml's hand_off): a stand-in that prints what it was
-     given shows the arguments, the grants, PWD and that its exit status is
+  (* check, caps, build, fmt, doc and mcp go to the compiler written in Limen
+     when there is one (bin/main.ml's hand_off): a stand-in that prints what it
+     was given shows the arguments, the grants, PWD and that its exit status is
      limen's; LIMEN_COMPILER=ocaml and usage errors stay in limen. mcp also
      gets /bin/sh and, in LIMEN_BIN, the limen that runs agents' programs *)
   if selected "cli-routed" then begin
@@ -4361,7 +4363,7 @@ bench "boom" {
       (fun args ->
         let code, o, _ = routed via args in
         ok ("cli-routed " ^ String.concat " " args) (code = 7 && o = handed args) (sprintf "%d %S" code o))
-      [ [ "check"; "a.lmn" ]; [ "check"; "--json"; "a.lmn" ]; [ "caps"; "a.lmn"; "--json" ]; [ "build"; "a.lmn"; "-o"; "out"; "--emit-c" ]; [ "fmt"; "a.lmn" ]; [ "fmt"; "--check"; "a.lmn"; "b.lmn" ]; [ "fmt"; "a.lmn"; "--write" ] ];
+      [ [ "check"; "a.lmn" ]; [ "check"; "--json"; "a.lmn" ]; [ "caps"; "a.lmn"; "--json" ]; [ "build"; "a.lmn"; "-o"; "out"; "--emit-c" ]; [ "fmt"; "a.lmn" ]; [ "fmt"; "--check"; "a.lmn"; "b.lmn" ]; [ "fmt"; "a.lmn"; "--write" ]; [ "doc"; "a.lmn" ]; [ "doc"; "--std"; "--html"; "-o"; "out.html" ]; [ "doc"; "json"; "--all" ] ];
     let code, o, _ = routed via [ "mcp" ] in
     let want = sprintf "PWD=%s GIT_TERMINAL_PROMPT=0\nLIMEN_BIN=%s\n%s %s\n" dir (Unix.realpath cli_exe) (String.sub grants 0 (String.length grants - 3)) "--grant exec=/bin/sh -- mcp" in
     ok "cli-routed mcp" (code = 7 && o = want) (sprintf "%d %S" code o);
@@ -4371,6 +4373,11 @@ bench "boom" {
     ok "cli-routed-usage" (code = 2 && String.starts_with ~prefix:"limen: build needs a FILE" e) e;
     let code, _, e = routed via [ "fmt"; "--check" ] in
     ok "cli-routed-usage-fmt" (code = 2 && String.starts_with ~prefix:"limen: fmt needs at least one FILE" e) e;
+    List.iter
+      (fun (args, prefix) ->
+        let code, _, e = routed via args in
+        ok ("cli-routed-usage " ^ String.concat " " args) (code = 2 && String.starts_with ~prefix e) e)
+      [ ([ "doc"; "--all" ], "limen: doc needs a FILE"); ([ "doc"; "a.lmn"; "-o" ], "limen: -o needs a file"); ([ "doc"; "--bogus"; "a.lmn" ], "limen: unknown doc option --bogus") ];
     let code, o, _ = routed via [ "explain"; "E0201" ] in
     ok "cli-routed-other" (code = 0 && String.starts_with ~prefix:"E0201: " o) o;
     Out_channel.with_open_bin (Filename.concat dir "a.lmn") (fun oc -> output_string oc "fn main() {}\n");
@@ -6190,6 +6197,69 @@ fn main(root: Root) -> Result[(), IoError] {
 }
 |v}
     "404 text/html; charset=utf-8 - doctype=true dark=true url=false script=false\n<h1>Not found</h1> <p>Nothing is served at /&lt;b&gt;&amp;x.</p> <p><a href=\"/\">Go to the home page</a></p>\n405 text/html; charset=utf-8 GET, HEAD doctype=true dark=true url=false script=false\n<h1>Method not allowed</h1> <p>/todos does not answer DELETE. It answers GET, HEAD.</p> <p><a href=\"/\">Go to the home page</a></p>\n404 text/plain; charset=utf-8 - doctype=false dark=false url=false script=false\nnot found\n404 text/plain; charset=utf-8 - doctype=false dark=false url=false script=false\nnot found\n403 text/html; charset=utf-8 - doctype=true dark=true url=false script=false\n<h1>Forbidden</h1> <p>Sign in to see &lt;this&gt;.</p> <p><a href=\"/\">Go to the home page</a></p>\ntrue false\n500 text/html; charset=utf-8 - doctype=true dark=true url=false script=false\n<h1>Internal server error</h1> <p>The server ran into an error while answering this request.</p> <p><a href=\"/\">Go to the home page</a></p>\n500 text/plain; charset=utf-8 - doctype=false dark=false url=false script=false\ninternal error\n";
+  (* a handler that panics: 500, the server goes on, and one line on stderr
+     (escaped to one line); a Server with log_panics off writes nothing *)
+  let panic_log_src = {v|use http
+
+fn get(out: Stdout, net: Net, url: Str) {
+    match net.get(url) {
+        Ok(r) => out.print("{r.status} {r.body.trim()}"),
+        Err(e) => out.print("{e}"),
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let net = root.net
+    let handler = |r: http.Request| {
+        if r.path.starts_with("/boom") {
+            panic("bad\nthing at {r.path}")
+        }
+        http.text(200, "fine {r.path}")
+    }
+    let l = root.listen.on("127.0.0.1:0")?
+    let base = "http://127.0.0.1:{l.port()}"
+    let _ = group g {
+        g.go(|| http.serve(l, 1, handler))
+        g.go(|| {
+            get(out, net, "{base}/boom/1")
+            get(out, net, "{base}/after")
+        })
+    }
+    let mut quiet = http.server(root.clock)
+    quiet.log_panics = false
+    let l2 = root.listen.on("127.0.0.1:0")?
+    let base2 = "http://127.0.0.1:{l2.port()}"
+    let _ = group g {
+        g.go(|| quiet.serve(l2, 1, handler))
+        g.go(|| {
+            get(out, net, "{base2}/boom/2")
+            get(out, net, "{base2}/after")
+        })
+    }
+    out.print(http.panic_line("GET", "/a\tb", "x\u{1b}y\r"))
+    Ok(())
+}
+|v} in
+  let panic_log_out = "500 internal error\n200 fine /after\n500 internal error\n200 fine /after\nhttp: GET /a\\tb: handler panicked: x\\u001by\\r\n" in
+  let panic_log_err = "http: GET /boom/1: handler panicked: bad\\nthing at /boom/1\n" in
+  let panic_log_grants = { no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] } in
+  if selected "std-http-panic-log" then begin
+    let items, _, _ = compile "std-http-panic-log" panic_log_src in
+    let o = Buffer.create 16 and e = Buffer.create 16 in
+    (match Interp.run ~out:(Buffer.add_string o) ~err:(Buffer.add_string e) ~grants:(interp_grants panic_log_grants) items with
+     | Ok _ ->
+       ok "std-http-panic-log" (Buffer.contents o = panic_log_out && Buffer.contents e = panic_log_err)
+         (sprintf "stdout %S, stderr %S" (Buffer.contents o) (Buffer.contents e))
+     | Error (m, _) -> ok "std-http-panic-log" false m);
+    if native_for "std-http-panic-log" then
+      run_native ~grants:panic_log_grants "std-http-panic-log" panic_log_src (function
+        | Error m -> ok "std-http-panic-log/native" false m
+        | Ok (code, o, e) ->
+          ok "std-http-panic-log/native"
+            (code = 0 && o = panic_log_out && e = panic_log_err ^ "limen-leakcheck: 0 live\n")
+            (sprintf "exit %d, stdout %S, stderr %S" code o e))
+  end;
   (* found by fuzz/formats.lmn: an offset could move a time past the years
      `iso` writes *)
   out "std-time-iso-range" {|use time
@@ -6903,7 +6973,7 @@ fn main(root: Root) -> Result[(), IoError] {
 }
 |v}
     "gzip gzip gzip gzip identity\n200 true None None\n200 true None None\n200 true None None\nFailed(\"http: the gzip body: compress: the data is cut off\")\n200 true None Some(\"74\")\n";
-  out "std-http-keepalive-stream" ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
+  out "std-http-keepalive-stream" ~err:"http: GET /boom: handler panicked: index 1 is out of range for a list of length 0\n" ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
     {v|use http
 
 fn route(r: http.Request) -> http.Response {
@@ -7010,7 +7080,7 @@ fn main(root: Root) -> Result[(), IoError] {
 }
 |v}
     "served 6\nHTTP/1.1 200 OK|Content-Type: text/plain; charset=utf-8|Connection: keep-alive|Content-Length: 21||GET /a HTTP/1.1 body=HTTP/1.1 200 OK|Content-Type: text/plain; charset=utf-8|Connection: keep-alive|Content-Length: 27||POST /b HTTP/1.1 body=abcdeHTTP/1.1 500 Internal Server Error|Content-Type: text/plain; charset=utf-8|Connection: keep-alive|Content-Length: 14||internal errorHTTP/1.1 200 OK|Content-Type: text/plain; charset=utf-8|Connection: close|Content-Length: 21||GET /c HTTP/1.1 body=\nHTTP/1.1 200 OK|Content-Type: text/plain; charset=utf-8|Connection: close|Content-Length: 23||GET /old HTTP/1.0 body=\nHTTP/1.1 200 OK|Content-Type: text/plain; charset=utf-8|Connection: close|Content-Length: 22||\nHTTP/1.1 400 Bad Request|Content-Type: text/plain; charset=utf-8|Connection: close|Content-Length: 12||bad request\n\nforever: Failed(\"listener is closed\")\nstream: Failed(\"listener is closed\")\n200 close GET /x HTTP/1.1 body=\n200 POST /y HTTP/1.1 body=hello\n200 chunked one two three\n13 bytes\nFailed(\"http: connection closed before the response\")\n";
-  check_tsan "std-http-keepalive-stream"
+  check_tsan "std-http-keepalive-stream" ~err:"http: GET /boom: handler panicked: index 1 is out of range for a list of length 0\n"
     ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
     {v|use http
 
@@ -8629,8 +8699,8 @@ settings size: settings, goaway 0 6 a SETTINGS frame of 1 bytes; closed
 initial window: settings, goaway 0 3 SETTINGS_INITIAL_WINDOW_SIZE of 4294967295; closed
 rapid: true
 |v} in
-  out "http2-server" ~grants:tls_grants h2s_src h2s_want;
-  check_tsan "http2-server" ~grants:tls_grants h2s_src h2s_want;
+  out "http2-server" ~err:"http: GET /panic: handler panicked: no\nhttp: GET /panic: handler panicked: no\n" ~grants:tls_grants h2s_src h2s_want;
+  check_tsan "http2-server" ~err:"http: GET /panic: handler panicked: no\nhttp: GET /panic: handler panicked: no\n" ~grants:tls_grants h2s_src h2s_want;
   (* ---------- `()` as a pattern: alone, in Ok and Some, in a tuple ---------- *)
   out "unit-pattern" {v|fn save(ok: Bool) -> Result[(), Str] {
     if ok { Ok(()) } else { Err("disk full") }
@@ -9560,8 +9630,8 @@ big: [] then RESOURCE_EXHAUSTED a message of 4194305 bytes is larger than the 41
 not grpc: 415 not a gRPC request
 concurrent: [0] [0, 1] [0, 1, 2] [0, 1, 2, 3] [0, 1, 2, 3, 4] [0, 1, 2, 3, 4, 5] [0, 1, 2, 3, 4, 5, 6] [0, 1, 2, 3, 4, 5, 6, 7]
 |v} in
-  out "grpc-server" ~grants:tls_grants grpc_server_src grpc_server_want;
-  check_tsan "grpc-server" ~grants:tls_grants grpc_server_src grpc_server_want;
+  out "grpc-server" ~err:"http: POST /t.S/Panic: handler panicked: boom\n" ~grants:tls_grants grpc_server_src grpc_server_want;
+  check_tsan "grpc-server" ~err:"http: POST /t.S/Panic: handler panicked: boom\n" ~grants:tls_grants grpc_server_src grpc_server_want;
   (* ---------- Net.trusting ----------
      test/tls/kube holds a CA that SSL_CERT_FILE does not name, a server
      certificate it signs, and a second CA with a server of its own. The
@@ -16136,7 +16206,7 @@ fn main(root: Root) {
   let listed = List.sort compare (List.map (fun (d : Package.dep) -> d.dname) manifest.deps) in
   ok "std-manifest-complete" (listed = List.sort compare (List.map fst Std_text.modules)) (String.concat ", " listed);
   ok "std-manifest-http" (List.exists (fun (d : Package.dep) -> d.dname = "http" && d.caps = [ "net"; "listen"; "clock" ]) manifest.deps) "http: net, listen, clock (server time limits)";
-  ok "std-manifest-sql" (List.exists (fun (d : Package.dep) -> d.dname = "sql" && d.caps = [ "fs"; "foreign=sqlite3" ]) manifest.deps && manifest.trust = [ "sql"; "crypto"; "protobuf" ]) "sql: fs, sqlite3, trusted with C";
+  ok "std-manifest-sql" (List.exists (fun (d : Package.dep) -> d.dname = "sql" && d.caps = [ "fs"; "foreign=sqlite3" ]) manifest.deps && manifest.trust = [ "sql"; "crypto"; "protobuf"; "http"; "http2" ]) "sql: fs, sqlite3, trusted with C";
   ok "std-manifest-time" (List.exists (fun (d : Package.dep) -> d.dname = "time" && d.caps = [ "clock"; "fs" ]) manifest.deps) "time: clock (within), fs (load_zone)";
   ok "std-manifest-log" (List.exists (fun (d : Package.dep) -> d.dname = "log" && d.caps = [ "stdout"; "stderr"; "clock" ]) manifest.deps) "log: stdout, stderr, clock";
   ok "std-manifest-path" (List.exists (fun (d : Package.dep) -> d.dname = "path" && d.caps = [ "fs" ]) manifest.deps) "path: fs (walk)";

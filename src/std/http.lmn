@@ -8,6 +8,13 @@ use format
 use hex
 use url
 
+// The runtime's line to stderr, for what the server reports but cannot
+// return: a handler that panicked. Stderr is always granted, so this takes
+// no authority a program lacks.
+foreign "limen" {
+    fn limen_eprint(s: Str)
+}
+
 pub struct Header {
     name: Str,
     value: Str,
@@ -814,9 +821,50 @@ fn send(c: Conn, r: Response, keep: Bool, head_only: Bool, by: By) -> Result[(),
     }
 }
 
-// The answer when the handler for `req` panicked.
-fn failed(req: Request) -> Response {
+// The answer when the handler for `req` panicked with `msg`, after
+// reporting it on stderr unless `limits` turned that off.
+fn failed(req: Request, msg: Str, limits: Option[Server]) -> Response {
+    report_panic(limits, req.method, req.path, msg)
     error_for(req, 500, "The server ran into an error while answering this request.", "internal error")
+}
+
+// The line a server writes to stderr when a handler panics, as
+// `http: GET /todos/7: handler panicked: index 3 out of range`. Control
+// characters in the path and the message are escaped, so it is always one
+// line.
+pub fn panic_line(method: Str, path: Str, msg: Str) -> Str {
+    "http: {one_line(method)} {one_line(path)}: handler panicked: {one_line(msg)}"
+}
+
+fn report_panic(limits: Option[Server], method: Str, path: Str, msg: Str) {
+    let on = match limits {
+        Some(s) => s.log_panics,
+        None => true,
+    }
+    if on {
+        limen_eprint(panic_line(method, path, msg))
+    }
+}
+
+// `s` with control characters escaped (`\n`, `\r`, `\t`, `\u001b`).
+fn one_line(s: Str) -> Str {
+    if !s.bytes().any(|b| b < 32 || b == 127) {
+        return s
+    }
+    s.chars().map(|c| {
+        let b = c.bytes()[0]
+        if c.len() != 1 || (b >= 32 && b != 127) {
+            c
+        } else if b == 10 {
+            "\\n"
+        } else if b == 13 {
+            "\\r"
+        } else if b == 9 {
+            "\\t"
+        } else {
+            "\\u00" + (if b < 16 { "0" } else { "" }) + format.hex(b)
+        }
+    }).join("")
 }
 
 // `r`, or a 500 if it could not be sent as it is (a bad header or status).
@@ -872,7 +920,10 @@ pub fn end_body(c: Conn) -> Result[(), IoError] {
 // True if it was answered.
 pub fn handle(c: Conn, handler: fn(Request) -> Response) -> Bool {
     let r = match read_request(c) {
-        Ok(req) => sendable(catch(|| handler(req)) ?? failed(req)),
+        Ok(req) => sendable(match catch(|| handler(req)) {
+            Ok(r) => r,
+            Err(msg) => failed(req, msg, None),
+        }),
         Err(_) => text(400, "bad request\n"),
     }
     let ok = write_response(c, r).is_ok()
@@ -918,7 +969,10 @@ fn conn_loop(c: Conn, limits: Option[Server], handler: fn(Request) -> Response, 
         }
         match read_message(c, buf, limits, head_by) {
             Ok(Some((req, rest))) => {
-                let r = sendable(catch(|| handler(req)) ?? failed(req))
+                let r = sendable(match catch(|| handler(req)) {
+                    Ok(r) => r,
+                    Err(msg) => failed(req, msg, limits),
+                })
                 let keep = keeps_alive(req) && answered.get() + 1 < max_requests() && !has_token(r.headers, "Connection", "close")
                 if send(c, r, keep, req.method == "HEAD", deadline(limits, |s| s.write_ms)).is_ok() {
                     let _ = answered.add(1)
@@ -980,7 +1034,11 @@ fn stream_loop(c: Conn, limits: Option[Server], handler: fn(Request, Conn) -> Re
             Ok(Some((req, rest))) => {
                 let ok = match catch(|| handler(req, c)) {
                     Ok(Ok(_)) => true,
-                    _ => false,
+                    Ok(Err(_)) => false,
+                    Err(msg) => {
+                        report_panic(limits, req.method, req.path, msg)
+                        false
+                    },
                 }
                 if ok {
                     let _ = handled.add(1)
@@ -1066,6 +1124,7 @@ pub struct Server {
     write_ms: Int,   // sending a response
     idle_ms: Int,    // a kept-alive connection waiting for its next request
     conn_ms: Int,    // the whole connection, handlers included
+    log_panics: Bool, // write `panic_line` to stderr when a handler panics
 }
 
 // The default limits: 10 s for the headers, 30 s for the body and for
@@ -1073,7 +1132,7 @@ pub struct Server {
 // connection. A request that runs out of time before it is complete gets
 // 408 and the connection is closed; an idle connection is just closed.
 pub fn server(clock: Clock) -> Server {
-    Server { clock, head_ms: 10000, body_ms: 30000, write_ms: 30000, idle_ms: 60000, conn_ms: 600000 }
+    Server { clock, head_ms: 10000, body_ms: 30000, write_ms: 30000, idle_ms: 60000, conn_ms: 600000, log_panics: true }
 }
 
 // When a phase whose limit `ms` picks must end, starting now; none
