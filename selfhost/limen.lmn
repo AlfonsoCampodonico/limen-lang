@@ -46,7 +46,7 @@ usage:
   limen run FILE [--native] [--grant net=HOST[:PORT]|*]... [--grant fs=DIR[:ro]] [--grant listen=HOST:PORT]... [--grant env=NAME|*]... [--grant exec=PROGRAM[ ARGS|ARGS...]|*]... [--grant foreign=LIB[,LIB...]|*]... [--seed N] [--no-sandbox] [-- ARGS...]
   limen build FILE [-o OUT] [--dev] [--emit-c]
   limen check FILE [--json]
-  limen caps FILE [--json]
+  limen caps FILE [--all] [--json]
   limen eval FILE [-- ARGS...]  (run FILE by interpreting it, as the playground does; this compiler only)
   limen explain CODE
   limen test FILE [--native] [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
@@ -110,9 +110,17 @@ fn main(root: Root) -> Int {
     let cx = Ctx { out: root.stdout, err, fs: root.fs, place, git }
     match args {
         ["check", file] => check(cx, file),
-        ["caps", file] => caps_of(cx, file),
+        ["caps", ..rest] => {
+            let flags = rest.filter(|a| a == "--all" || a == "--json")
+            let files = rest.filter(|a| a != "--all" && a != "--json")
+            let all = flags.contains("--all")
+            let json = flags.contains("--json")
+            if files.len() != 1 || flags.len() != (if all { 1 } else { 0 }) + (if json { 1 } else { 0 }) {
+                return die_usage(err, "caps takes one FILE, and optionally --all and --json")
+            }
+            if json { caps_json(cx, files[0]) } else { caps_of(cx, files[0], all) }
+        },
         ["check", file, "--json"] | ["check", "--json", file] => check_json(cx, file),
-        ["caps", file, "--json"] | ["caps", "--json", file] => caps_json(cx, file),
         ["eval", file] => eval_cmd(cx, root, file, []),
         ["mcp"] => mcp.serve(mcp.Server { out: root.stdout, err, stdin: root.stdin, fs: root.fs, place, exec: root.exec, env: root.env, rand: root.rand }),
         ["eval", file, "--", ..xs] => eval_cmd(cx, root, file, xs),
@@ -384,6 +392,27 @@ fn c_callers(items: List[ast.Item], packages: List[(Str, Str)]) -> List[Str] {
     })
 }
 
+// `limen caps` lists the program's own functions; with --all, those of the
+// standard library and the dependencies too, and with --json all of them.
+// Functions the compiler writes (`json.to$4`) are never listed. A function
+// is the program's own when its module (the name before the first `.`) is
+// neither a standard library module nor a dependency's.
+fn listed(p: loader.Program, all: Bool, i: typecheck.FnInfo) -> Bool {
+    if i.name.contains("$") {
+        return false
+    }
+    if all {
+        return true
+    }
+    match i.name.index_of(".") {
+        None => true,
+        Some(k) => {
+            let m = i.name.slice(0, k)
+            !p.std_modules.any(|x| x.0 == m) && !p.packages.any(|x| x.0 == m)
+        },
+    }
+}
+
 // `caps --json`: what each function can do, the embedded files and the
 // grants, as bin/main.ml's cmd_caps writes them.
 fn caps_json(cx: Ctx, file: Str) -> Int {
@@ -398,7 +427,7 @@ fn caps_json(cx: Ctx, file: Str) -> Int {
         return 1
     }
     let infos = match f.checked {
-        Some(c) => c.infos,
+        Some(c) => c.infos.filter(|i| listed(f.loaded, true, i)),
         None => [],
     }
     let strs = |xs: List[Str]| xs.map(diag.jstr).join(",")
@@ -419,7 +448,7 @@ fn caps_json(cx: Ctx, file: Str) -> Int {
     0
 }
 
-fn caps_of(cx: Ctx, file: Str) -> Int {
+fn caps_of(cx: Ctx, file: Str, all: Bool) -> Int {
     let out = cx.out
     let f = match load(cx.err, cx.fs, cx.place, file, cx.git) {
         Ok(f) => f,
@@ -432,7 +461,7 @@ fn caps_of(cx: Ctx, file: Str) -> Int {
         return 1
     }
     let infos = match f.checked {
-        Some(c) => c.infos,
+        Some(c) => c.infos.filter(|i| listed(f.loaded, all, i)),
         None => [],
     }
     let width = infos.fold(0, |w, i| w.max(i.name.len()))
