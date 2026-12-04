@@ -24,6 +24,7 @@ use diag
 use disk
 use eval
 use eval_value
+use gitdeps
 use ffi
 use loader
 use lower
@@ -73,6 +74,9 @@ struct Ctx {
     err: Stderr,
     fs: Fs,
     place: disk.Place,
+    // git dependencies: the Exec, the Rand and the cache; whether limen.lock
+    // may be written is the command's to say
+    git: gitdeps.Git,
 }
 
 // The program after the loader, the checker and the capability checks.
@@ -98,7 +102,9 @@ fn main(root: Root) -> Int {
             return 2
         },
     }
-    let cx = Ctx { out: root.stdout, err, fs: root.fs, place }
+    let var = |name: Str| root.env.get(name) ?? ""
+    let git = gitdeps.Git { exec: root.exec, rand: root.rand, limen_cache: var("LIMEN_CACHE"), xdg_cache_home: var("XDG_CACHE_HOME"), home: var("HOME"), write_lock: false }
+    let cx = Ctx { out: root.stdout, err, fs: root.fs, place, git }
     match args {
         ["check", file] => check(cx, file),
         ["caps", file] => caps_of(cx, file),
@@ -172,10 +178,10 @@ fn where_am_i(fs: Fs, env: Env) -> Result[disk.Place, Str] {
 
 // Load and check `file` as the OCaml compiler's Modules.load_and_check
 // does, with the capability checks.
-fn front(fs: Fs, place: disk.Place, file: Str) -> Front {
+fn front(fs: Fs, place: disk.Place, file: Str, git: gitdeps.Git) -> Front {
     let std = sources.std()
     let methods = std.get("methods.lmn") ?? ""
-    let p = loader.load(fs, std, place, file)
+    let p = loader.load(fs, std, place, file, Some(git))
     if !p.diags.is_empty() {
         return Front { loaded: p, checked: None, files: p.files, errors: p.diags.filter(|d| !d.warning), warnings: p.diags.filter(|d| d.warning), all: p.diags }
     }
@@ -220,18 +226,18 @@ fn front(fs: Fs, place: disk.Place, file: Str) -> Front {
 // Load `file`, saying what is wrong with it: the warnings, then (when
 // there are errors) the errors and their count, as bin/main.ml's `load`
 // and `report` print them. None when it cannot go on, with the exit code.
-fn load(err: Stderr, fs: Fs, place: disk.Place, file: Str) -> Result[Front, Int] {
-    load_with(err, fs, place, file, false)
+fn load(err: Stderr, fs: Fs, place: disk.Place, file: Str, git: gitdeps.Git) -> Result[Front, Int] {
+    load_with(err, fs, place, file, false, git)
 }
 
 // `load`, or with `keep` (for --json) with the warnings left in the
 // diagnostics rather than printed.
-fn load_with(err: Stderr, fs: Fs, place: disk.Place, file: Str, keep: Bool) -> Result[Front, Int] {
+fn load_with(err: Stderr, fs: Fs, place: disk.Place, file: Str, keep: Bool, git: gitdeps.Git) -> Result[Front, Int] {
     if !fs.exists(place.locate(file)) {
         err.print("limen: {file}: No such file or directory")
         return Err(2)
     }
-    let f = front(fs, place, file)
+    let f = front(fs, place, file, git)
     if keep {
         return Ok(f)
     }
@@ -262,7 +268,7 @@ fn report(err: Stderr, f: Front) {
 }
 
 fn check(cx: Ctx, file: Str) -> Int {
-    let f = match load(cx.err, cx.fs, cx.place, file) {
+    let f = match load(cx.err, cx.fs, cx.place, file, cx.git) {
         Ok(f) => f,
         Err(code) => {
             return code
@@ -281,7 +287,7 @@ fn check(cx: Ctx, file: Str) -> Int {
 
 // `check --json`: every diagnostic, warnings included, as JSON on stdout.
 fn check_json(cx: Ctx, file: Str) -> Int {
-    let f = match load_with(cx.err, cx.fs, cx.place, file, true) {
+    let f = match load_with(cx.err, cx.fs, cx.place, file, true, cx.git) {
         Ok(f) => f,
         Err(code) => {
             return code
@@ -335,7 +341,7 @@ fn c_callers(items: List[ast.Item], packages: List[(Str, Str)]) -> List[Str] {
 // `caps --json`: what each function can do, the embedded files and the
 // grants, as bin/main.ml's cmd_caps writes them.
 fn caps_json(cx: Ctx, file: Str) -> Int {
-    let f = match load(cx.err, cx.fs, cx.place, file) {
+    let f = match load(cx.err, cx.fs, cx.place, file, cx.git) {
         Ok(f) => f,
         Err(code) => {
             return code
@@ -369,7 +375,7 @@ fn caps_json(cx: Ctx, file: Str) -> Int {
 
 fn caps_of(cx: Ctx, file: Str) -> Int {
     let out = cx.out
-    let f = match load(cx.err, cx.fs, cx.place, file) {
+    let f = match load(cx.err, cx.fs, cx.place, file, cx.git) {
         Ok(f) => f,
         Err(code) => {
             return code
@@ -439,7 +445,10 @@ fn default_output(file: Str) -> Str {
 
 fn build(cx: Ctx, exec: Exec, env: Env, file: Str, target: Option[Str], dev: Bool, emit_c: Bool, tests: Bool, profile: Bool) -> Int {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
-    let f = match load(err, fs, cx.place, file) {
+    // a build writes limen.lock; check and caps only read it
+    let mut git = cx.git
+    git.write_lock = true
+    let f = match load(err, fs, cx.place, file, git) {
         Ok(f) => f,
         Err(code) => {
             return code
@@ -507,7 +516,7 @@ fn build(cx: Ctx, exec: Exec, env: Env, file: Str, target: Option[Str], dev: Boo
 // evaluator cannot run exactly it refuses, with status 2, before
 // anything runs. Its stdout, stderr and status are the program's own.
 fn eval_cmd(cx: Ctx, root: Root, file: Str, args: List[Str]) -> Int {
-    let f = match load_with(cx.err, cx.fs, cx.place, file, true) {
+    let f = match load_with(cx.err, cx.fs, cx.place, file, true, cx.git) {
         Ok(f) => f,
         Err(code) => {
             return code
