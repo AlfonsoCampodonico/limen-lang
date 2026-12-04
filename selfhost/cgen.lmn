@@ -402,6 +402,7 @@ fn atom(mut self: Cg, a: ir.Atom) -> Str {
     match a {
         V(v) => var(v),
         VDup(v) => self.dup_of(v.ty, var(v)),
+        VB(v) => var(v),
         AInt(n) => int_lit(n),
         AFloat(x) => float_lit(x),
         ABool(b) => if b { "true" } else { "false" },
@@ -1328,7 +1329,7 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
         },
         Get(root, rty, steps) => {
             let steps = match (root, steps) {
-                (V(v) | VDup(v), [PIndex(V(i), _), ..rest]) if self.inrange.contains((v.id, i.id)) => [PIndexU(V(i))] + rest,
+                (V(v) | VDup(v) | VB(v), [PIndex(V(i), _), ..rest]) if self.inrange.contains((v.id, i.id)) => [PIndexU(V(i))] + rest,
                 _ => steps,
             }
             let ra = self.atom(root)
@@ -3102,17 +3103,21 @@ fn fn_body(mut self: Cg, f: ir.Fn) {
     self.slotted = []
     let sig = self.signature(f)
     self.put(sig + " \{\n")
-    // parameters are owned by the function (`mut` ones by the caller)
+    // parameters are owned by the function (`mut` ones, and those it only
+    // borrows, by the caller)
     for v in f.params {
-        self.cell_decl("  ", v, true)
+        self.cell_decl("  ", v, !f.borrowed.contains(v.id))
     }
     if !f.captures.is_empty() {
         self.put("  struct Env_{f.fname}* env_ = (struct Env_{f.fname}*)self_;\n")
         for (i, v) in f.captures.with_index() {
-            let d = self.dup_of(v.ty, "env_->c{i}")
+            // a borrowed capture is read from the closure, which outlives
+            // the call
+            let own = !f.borrowed.contains(v.id)
+            let d = if own { self.dup_of(v.ty, "env_->c{i}") } else { "env_->c{i}" }
             let ct = self.ctype(v.ty)
             self.put("  {ct}{self.vol(v)} {var(v)} = {d};\n")
-            self.cell_decl("  ", v, true)
+            self.cell_decl("  ", v, own)
         }
     }
     match self.prof_ids.get(f.fname) {

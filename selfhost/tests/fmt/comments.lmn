@@ -1,0 +1,44 @@
+// the module
+use json   // why json
+
+// about Point
+struct Point { x: Int, y: Int }  // one line
+
+enum E {
+    A,   // first
+    // before B
+    B(Int, Str) @deprecated("no"),
+}
+
+
+fn f(a: Int,   // the a
+     b: Int) -> Int {
+    let t = a +  // a first
+        b
+    let xs = [1, // one
+        2, 3]
+    let p = Point { x: 1, // x
+        y: 2 }
+    let q = { p with
+        x: 3 }
+    let g = |v: Int|  // the body next
+        v * 2
+    let r = xs
+        // the map
+        .map(|v| v + 1)
+        .filter(|v| v > 2)
+    match t {
+        // zero
+        0 => 0,
+
+        n if n > 1 => n, // big
+        _ => -1,
+    }
+    defer { t = 0 }
+    if (Point { x: 1, y: 2 }).x == 1 { return 1 }
+    xs.len();
+}
+// the end
+
+
+// really

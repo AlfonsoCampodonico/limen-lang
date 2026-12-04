@@ -456,7 +456,7 @@ fn instance(mut self: Lx, name: Str, targs: List[(Str, types.Ty)]) -> Str {
 fn lift(mut self: Lx, params: List[ir.Var], ret: types.Ty, body: List[ir.Stmt]) -> Str {
     self.counter = self.counter + 1
     let name = "wf_lift{self.counter}"
-    self.out.push(ir.Fn { fname: name, params, captures: [], is_closure: true, ret, body })
+    self.out.push(ir.Fn { fname: name, params, captures: [], is_closure: true, borrowed: [], ret, body })
     name
 }
 
@@ -2076,7 +2076,7 @@ fn lower_closure(mut self: Lx, ps: List[ast.ClosureParam], body: ast.Expr, ty: t
     let fbody = self.cur.buf
     self.cur = self.parents[0]
     self.parents = self.parents.skip(1)
-    self.out.push(ir.Fn { fname: name, params, captures: caps.map(|c| c.1), is_closure: true, ret: rt, body: fbody })
+    self.out.push(ir.Fn { fname: name, params, captures: caps.map(|c| c.1), is_closure: true, borrowed: [], ret: rt, body: fbody })
     self.tmp(ty, MkClosure(name, ty, caps.map(|c| V(c.0))))
 }
 
@@ -2369,7 +2369,7 @@ fn lower_fn(mut self: Lx, job: Job) -> ir.Fn {
     }
     let a = self.lower_block_inner(d.body)
     self.emit(Return(a))
-    let f = ir.Fn { fname: job.cname, params, captures: [], is_closure: false, ret, body: self.cur.buf }
+    let f = ir.Fn { fname: job.cname, params, captures: [], is_closure: false, borrowed: [], ret, body: self.cur.buf }
     self.cur = new_frame([], TUnit)
     f
 }
