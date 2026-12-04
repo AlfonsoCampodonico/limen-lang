@@ -16,7 +16,7 @@ use typecheck
 
 // The grants that cover a capability type: `Conn` comes from a network
 // connection or a listener.
-fn grant_of(c: Str) -> List[Str] {
+pub fn grant_of(c: Str) -> List[Str] {
     match c {
         "Net" => ["net"],
         "Conn" => ["net", "listen"],
@@ -55,7 +55,7 @@ pub fn check(fs: Fs, place: disk.Place, files: List[diag.Source], std_file: Int,
 // takes only capabilities the dependency is granted. With `std`, `pkg` is
 // the standard library's manifest, and a module it does not list may take
 // nothing.
-fn enforce(files: List[diag.Source], std: Bool, pkg: package.Manifest, module_pkg: List[(Str, Str)], infos: List[typecheck.FnInfo]) -> List[diag.Diag] {
+pub fn enforce(files: List[diag.Source], std: Bool, pkg: package.Manifest, module_pkg: List[(Str, Str)], infos: List[typecheck.FnInfo]) -> List[diag.Diag] {
     let mut out: List[diag.Diag] = []
     for i in infos {
         let module = match i.name.index_of(".") {
@@ -139,7 +139,7 @@ fn where(files: List[diag.Source], span: ast.Span) -> Str {
 // Who calls C: each dependency whose modules declare foreign functions,
 // with the libraries they name, the one that last gained a library first,
 // as src/modules.ml's c_users lists them.
-fn c_users(items: List[ast.Item], module_pkg: List[(Str, Str)]) -> List[(Str, List[Str])] {
+pub fn c_users(items: List[ast.Item], module_pkg: List[(Str, Str)]) -> List[(Str, List[Str])] {
     let mut acc: List[(Str, List[Str])] = []
     for i in items {
         let (name, lib) = match i {

@@ -603,7 +603,8 @@ let cmd_run file grant_args prog_args =
     end;
     exit 1
 
-(* `check`, `caps`, `build`, `fmt`, `doc` and `mcp` run the compiler written in Limen
+(* `check`, `caps`, `build`, `fmt`, `doc`, `mcp` and the package index
+   commands (`search`, `add`, `index entry`) run the compiler written in Limen
    (selfhost/limen.lmn, shipped as `limen-compiler` beside `limen`, built
    from its C by dev/compiler-c.sh) when there is one: next to this
    executable, links resolved, or where LIMEN_COMPILER names it.
@@ -680,11 +681,11 @@ let () =
   | [ "lsp" ] -> Lsp.serve ()
   | [ "mcp" ] as args -> routed args Mcp.serve
   | [ "spec" ] -> print_string Spec_text.text
-  | "search" :: words -> registry (fun () -> Registry.search words)
-  | [ "add"; spec ] -> registry (fun () -> Registry.add spec)
+  | "search" :: words as args -> routed args (fun () -> registry (fun () -> Registry.search words))
+  | [ "add"; spec ] as args -> routed args (fun () -> registry (fun () -> Registry.add spec))
   | "add" :: _ -> die_usage "add takes one NAME or NAME@VERSION"
-  | [ "index"; "entry" ] -> registry (fun () -> Registry.entry (Sys.getcwd ()))
-  | [ "index"; "entry"; dir ] -> registry (fun () -> Registry.entry dir)
+  | [ "index"; "entry" ] as args -> routed args (fun () -> registry (fun () -> Registry.entry (Sys.getcwd ())))
+  | [ "index"; "entry"; dir ] as args -> routed args (fun () -> registry (fun () -> Registry.entry dir))
   | "index" :: _ -> die_usage "index takes `entry`, and optionally the package's directory"
   | "test" :: rest ->
     let rec go file (o : test_opts) = function

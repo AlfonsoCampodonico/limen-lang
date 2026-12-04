@@ -229,7 +229,7 @@ fn from_parse(e: parser.ParseError) -> diag.Diag {
 
 // limen.toml next to the main file, or in the nearest directory above
 // it, as an absolute path.
-fn find_manifest(fs: Fs, place: disk.Place, path: Str) -> Option[Str] {
+pub fn find_manifest(fs: Fs, place: disk.Place, path: Str) -> Option[Str] {
     let exists = |p: Str| fs.exists(place.locate(p))
     let dir = paths.dirname(path)
     let beside = paths.concat(dir, "limen.toml")
