@@ -720,6 +720,7 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
     | "limen_bytes_float", [ b; at ] -> set (sprintf "w_bytes_float(%s, %s, %s)" b at (where sp))
     | "limen_float_bits", [ x ] -> set (sprintf "w_float_bits(%s)" x)
     | "limen_float_from_bits", [ n ] -> set (sprintf "w_float_from_bits(%s)" n)
+    | "limen_eprint", [ x ] -> line (sprintf "Cap_eprint(%s, true);" x); set "0"
     | "limen_crypto", [ op; x1; x2; x3; x4 ] -> uses_tls := true; set (sprintf "w_crypto(%s, %s, %s, %s, %s)" op x1 x2 x3 x4)
     | ("limen_handle_acquire" | "limen_handle_release" | "limen_handle_close"), [ id ] ->
       set (sprintf "(%s){ w_%s(%s) }" hd (let p = String.length "limen_" in String.sub sym p (String.length sym - p)) id)
