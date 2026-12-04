@@ -367,7 +367,7 @@ struct Key {
 
 fn katom(a: ir.Atom) -> KAtom {
     match a {
-        V(v) | VDup(v) => KV(v.id),
+        V(v) | VDup(v) | VB(v) => KV(v.id),
         AInt(n) => KI(n),
         AFloat(x) => KF(x),
         ABool(b) => KB(b),

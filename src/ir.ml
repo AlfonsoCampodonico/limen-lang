@@ -10,6 +10,9 @@ type var = { id : int; name : string; ty : ty; by_ref : bool }
 type atom =
   | V of var (* use of a variable; a move when consumed *)
   | VDup of var (* consumed while still live elsewhere: retain first *)
+  | VB of var
+      (* passed to a parameter the callee only borrows (Own.borrows): the
+         caller keeps its value, neither moved nor retained *)
   | AInt of int64
   | AFloat of float
   | ABool of bool
@@ -138,6 +141,9 @@ type fn = {
   params : var list;
   captures : var list; (* non-empty only for lifted closures *)
   is_closure : bool;
+  borrowed : int list;
+      (* the parameters and captures the function only borrows (Own.borrows):
+         the caller, or the closure, keeps their values *)
   ret : ty;
   body : stmt list;
 }
@@ -184,10 +190,10 @@ let borrowed = function
   | ChanNew (_, cap, _) -> [ cap ]
   | ChanSend (c, _, _) -> [ c ]
 
-let atom_var = function V v | VDup v -> Some v | _ -> None
+let atom_var = function V v | VDup v | VB v -> Some v | _ -> None
 
 let atom_ty = function
-  | V v | VDup v -> v.ty
+  | V v | VDup v | VB v -> v.ty
   | AInt _ -> TInt
   | AFloat _ -> TFloat
   | ABool _ -> TBool
