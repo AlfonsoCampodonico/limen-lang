@@ -12,7 +12,7 @@ then harden it, then promise not to break it.
 This file is the plan. The design doc keeps the reasons and the history of
 what was done; its older lists of what was missing point here.
 
-Updated 2026-12-03, after 0.8.13.
+Updated 2026-12-04, after 0.8.16.
 
 ## 0.4: a server you can leave running (done, 0.4.0)
 
@@ -315,9 +315,14 @@ kubeconfig.
   and the package index commands; `run` becomes a native development
   build and run, and the OCaml interpreter is retired rather than
   ported (`eval` already interprets the IR where there is no C
-  compiler); the language server stays in OCaml past 1.0, since it is
+  compiler), in three steps: a repeated `run --native` starts at once
+  (the development build kept and run where it is, so macOS doesn't
+  check a new copy of it each time); `run` and `test` native by default,
+  with `--interp` for one release; then `interp.ml` goes, and the tests
+  that compare the interpreter with native builds compare `eval`
+  instead; the language server stays in OCaml past 1.0, since it is
   long-running and latency-bound and the self-hosted checker is about
-  4 times slower (0.45 s against 0.10 s on the compiler itself). When
+  4 times slower (0.44 s against 0.10 s on the compiler itself). When
   those have moved, the Limen binary becomes `limen` and the OCaml one
   only the language server.
 - A playground and short videos beside the book. The playground is done
