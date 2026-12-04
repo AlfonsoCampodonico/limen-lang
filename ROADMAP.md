@@ -323,9 +323,13 @@ kubeconfig.
   build and run, and the OCaml interpreter is retired rather than
   ported (`eval` already interprets the IR where there is no C
   compiler), in three steps: a repeated `run --native` starts at once
-  (the development build kept and run where it is, so macOS doesn't
+  (done: the development build kept and run where it is, so macOS doesn't
   check a new copy of it each time); `run` and `test` native by default,
-  with `--interp` for one release; then `interp.ml` goes, and the tests
+  with `--interp` for one release (done: `--interp` prints a deprecation
+  note, `test --coverage` still runs interpreted, and with no C compiler
+  `run` hands the program to the self-hosted compiler's `eval`); then
+  `interp.ml` goes, and `test --coverage` with it unless it moves to
+  native code, and the tests
   that compare the interpreter with native builds compare `eval`
   instead; the language server stays in OCaml past 1.0, since it is
   long-running and latency-bound and the self-hosted checker is about

@@ -32,7 +32,7 @@ let prepare c_text =
    loops (an `Array[T, N]` walked pair by pair). Small programs compile no
    slower; a large one takes about a quarter longer than at -O2 (the
    operator example, 23k lines of C with the http module: 2.7 s, not 2.1 s). *)
-(* A development build: `limen run --native`, `limen test --native` (but
+(* A development build: `limen run`, `limen test` (but
    not `--bench`) and `limen build --dev`. Without optimisation the C
    compiler is faster, and the program runs the same, only slower. Its C
    has `#line` directives (Lower.lines) and `-g` keeps them as debug
@@ -538,7 +538,7 @@ let build ?flags ?tests items exe =
       (m ^ Printf.sprintf "limen: the program links foreign libraries (%s); check that they are installed where the C compiler finds them\n"
              (String.concat ", " libs))
 
-(* A development build for `limen run --native`, kept to be run where it is.
+(* A development build for `limen run`, kept to be run where it is.
    Each is a directory in the cache, named by the same digest as a cached
    binary (the C, the flags, the compiler, the environment) plus the
    libraries, holding `program` and, on macOS, the program.dSYM that keeps
