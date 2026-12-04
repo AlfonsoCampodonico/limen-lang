@@ -6241,7 +6241,7 @@ fn main(root: Root) -> Result[(), IoError] {
     let l = root.listen.on("127.0.0.1:0")?
     let base = "http://127.0.0.1:{l.port()}"
     let _ = group g {
-        g.go(|| http.serve(l, 1, handler))
+        g.go(|| http.serve(l, 2, handler))
         g.go(|| {
             get(out, net, "{base}/boom/1")
             get(out, net, "{base}/after")
@@ -6252,7 +6252,7 @@ fn main(root: Root) -> Result[(), IoError] {
     let l2 = root.listen.on("127.0.0.1:0")?
     let base2 = "http://127.0.0.1:{l2.port()}"
     let _ = group g {
-        g.go(|| quiet.serve(l2, 1, handler))
+        g.go(|| quiet.serve(l2, 2, handler))
         g.go(|| {
             get(out, net, "{base2}/boom/2")
             get(out, net, "{base2}/after")
