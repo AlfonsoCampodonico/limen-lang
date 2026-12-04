@@ -9,12 +9,15 @@
 # Docker), macOS (macos.sh), each with limen-compiler built from that C, and
 # the playground's wasm (wasm.sh) into dist-release/, writes one
 # dist-release/SHA256SUMS over the eight built files, runs the macOS
-# binaries, then creates the GitHub release on the Homebrew tap
-# and bumps the tap's formula. With --dry-run it uploads and pushes
-# nothing: it shows the formula change it would push.
+# binaries, then creates the GitHub release on the Homebrew tap,
+# bumps the tap's formula, and brings the book up to the release
+# (book.sh: the notes in its releases page, the home page's version, the
+# book rebuilt). With --dry-run it uploads and pushes nothing: it shows the
+# formula and book changes it would push.
 #
 # Needs docker (running), dune, brew's openssl@3, the wasm toolchain
-# (dev/wasm/build.sh), gh signed in, and git push access to the tap.
+# (dev/wasm/build.sh), python3, gh signed in, and git push access to the
+# tap and the book.
 set -e
 cd "$(dirname "$0")/../.."
 
@@ -41,7 +44,7 @@ git rev-parse -q --verify "refs/tags/$tag" >/dev/null || die "no tag $tag; tag t
   || die "HEAD is not $tag; run: git checkout $tag"
 git diff --quiet HEAD -- || die "the tree has uncommitted changes to tracked files"
 [ -s "$notes" ] || die "no release notes at $notes"
-for t in docker dune brew shasum gh git tar; do
+for t in docker dune brew shasum gh git tar python3 make; do
   command -v "$t" >/dev/null || die "$t is not installed"
 done
 docker info >/dev/null 2>&1 || die "docker is not running"
@@ -116,6 +119,12 @@ else
   bump=1
 fi
 
+# The book is rebuilt now, before anything is published, so an example
+# whose output this release changed stops the release here; it is pushed
+# after the GitHub release.
+step "book, checked"
+sh dev/release/book.sh --dry-run "$v"
+
 if [ -n "$dry" ]; then
   step "dry run: nothing uploaded or pushed"
   echo "would create $tap release $tag \"Limen $v\" with the 8 files and SHA256SUMS"
@@ -136,10 +145,7 @@ if [ -n "$bump" ]; then
   git -C "$d/tap" push -q origin HEAD
 fi
 
+step "book"
+sh dev/release/book.sh "$v"
+
 step "done: $tag released"
-cat <<EOF
-Left to do by hand, in limen-book:
-  - tools/releases.md: add $v
-  - tools/home.html: point at $v
-  - rebuild the book (make play embeds limen-$v.wasm.gz and wasi-$v.mjs)
-EOF
