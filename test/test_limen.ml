@@ -418,7 +418,10 @@ let eval_exe =
   lazy
     (let exe = Filename.concat eval_root "limen-eval" in
      let src =
-       List.find Sys.file_exists
+       (* the copy beside its limen.toml, whose [embed] roots reach src/:
+          dune's copy under _build has the .lmn files without it *)
+       List.find
+         (fun f -> Sys.file_exists f && Sys.file_exists (Filename.concat (Filename.dirname f) "limen.toml"))
          [ Filename.concat (Filename.dirname (Filename.dirname Sys.executable_name)) "selfhost/limen.lmn"; "selfhost/limen.lmn"; "../selfhost/limen.lmn" ]
      in
      let log = exe ^ ".log" in
