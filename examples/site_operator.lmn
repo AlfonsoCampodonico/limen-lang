@@ -356,17 +356,14 @@ fn pass(log: Log, mut k: kube.Client, seen: Seen) -> Result[Seen, Str] {
 // ---------- watching ----------
 
 // One line of a watch stream, `{"type": "MODIFIED", "object": {...}}`, as
-// the log shows it: "MODIFIED Deployment default/hello". An ERROR event
-// (the API server ending the watch) gives "ERROR" and its message. A
-// BOOKMARK only marks a version, so it gives nothing.
+// the log shows it: "MODIFIED Deployment default/hello". A BOOKMARK only
+// marks a version, so it gives nothing. (An ERROR event never gets here:
+// it ends the watch, and `watch` returns its code.)
 fn event_text(line: Str) -> Option[Str] {
     let v = json.parse(line) ?? { return None }
     let kind = str_at(v, ["type"]) ?? { return None }
     if kind == "BOOKMARK" {
         return None
-    }
-    if kind == "ERROR" {
-        return Some("ERROR " + (str_at(v, ["object", "message"]) ?? "from the API server"))
     }
     let what = str_at(v, ["object", "kind"]) ?? "?"
     let ns = str_at(v, ["object", "metadata", "namespace"]) ?? "?"
@@ -393,17 +390,15 @@ fn watch(log: Log, mut k: kube.Client, what: Str, events: Chan[Str], clock: Cloc
     while true {
         let r = k.watch(what, "", |line| {
             match event_text(line) {
-                Some(e) => {
-                    events.send(e)
-                    !e.starts_with("ERROR")
-                },
-                None => true,
+                Some(e) => events.send(e),
+                None => (),
             }
+            true
         })
         match r {
-            Ok(code) if code < 300 => (),
-            Ok(code) => {
-                log("watch {what}: {code}")
+            Ok(w) if w.status < 300 => (),
+            Ok(w) => {
+                log("watch {what}: {w.status} {w.message}")
                 clock.sleep(2000)
             },
             Err(e) => {
@@ -613,7 +608,6 @@ fn event(kind: Str, object: json.Value) -> Str {
 
 test "watch events" for (line, said) in [
     (event("ADDED", obj([("kind", str("StaticSite")), ("metadata", obj([("name", str("hello")), ("namespace", str("web"))]))])), Some("ADDED StaticSite web/hello")),
-    (event("ERROR", obj([("kind", str("Status")), ("message", str("too old resource version"))])), Some("ERROR too old resource version")),
     (event("BOOKMARK", obj([("kind", str("StaticSite")), ("metadata", obj([("resourceVersion", str("812"))]))])), None),
     ("not json", None),
     (json.stringify(obj([("object", obj([]))])), None),
