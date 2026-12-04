@@ -189,6 +189,7 @@ let atom c (a : I.atom) =
   match a with
   | I.V v -> var v
   | I.VDup v -> if is_scalar v.ty then var v else sprintf "%s_dup(%s)" (cname c v.ty) (var v)
+  | I.VB v -> var v
   | I.AInt n -> if n = Int64.min_int then "INT64_MIN" else sprintf "INT64_C(%Ld)" n
   | I.AFloat x -> float_lit x
   | I.ABool b -> if b then "true" else "false"
@@ -634,7 +635,7 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
     line (sprintf "  %s = %s(%s);" dst f (String.concat ", " xs));
     line "}"
   | I.CallClo (f, args) ->
-    let fv = match f with I.V v | I.VDup v -> v | _ -> failwith "callclo" in
+    let fv = match f with I.V v | I.VDup v | I.VB v -> v | _ -> failwith "callclo" in
     let ps, r = match fv.ty with TFn (ps, r) -> (ps, r) | _ -> failwith "callclo type" in
     let sigt = sprintf "%s (*)(%s)" (ctype c r) (String.concat ", " ("WClo*" :: List.map (ctype c) ps)) in
     if List.for_all (function I.ByValue _ -> true | I.ByPlace _ -> false) args then
@@ -680,7 +681,7 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
     set (sprintf "(sel%d_ops[%d].ok ? %s : %s)" id i (mk_enum c ot 0 [ sprintf "sel%d_v%d" id i ]) (mk_enum c ot 1 []))
   | I.Catch (clo, rt) ->
     (* run the closure under a panic boundary: Ok(value), or Err(message) *)
-    let fv = match clo with I.V v | I.VDup v -> var v | _ -> failwith "catch closure" in
+    let fv = match clo with I.V v | I.VDup v | I.VB v -> var v | _ -> failwith "catch closure" in
     line "{";
     line "  WCatch c_;";
     line "  w_catch_init(&c_);";
@@ -920,7 +921,7 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
   | I.Get (root, rty, steps) ->
     let steps =
       match (root, steps) with
-      | (I.V v | I.VDup v), I.PIndex ((I.V i as ia), _) :: rest when List.mem (v.id, i.id) c.inrange -> I.PIndexU ia :: rest
+      | (I.V v | I.VDup v | I.VB v), I.PIndex ((I.V i as ia), _) :: rest when List.mem (v.id, i.id) c.inrange -> I.PIndexU ia :: rest
       | _ -> steps
     in
     let e, ft = walk c (a root) rty steps in
@@ -969,7 +970,7 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
            (if is_scalar el then "NULL" else "chshare_" ^ cname c el) (where sp))
   | I.ChanNew _ -> failwith "channel type"
   | I.ChanSend (ch, v, sp) ->
-    let el = match (match ch with I.V x | I.VDup x -> x.ty | _ -> TUnit) with TChan e -> e | _ -> TUnit in
+    let el = match (match ch with I.V x | I.VDup x | I.VB x -> x.ty | _ -> TUnit) with TChan e -> e | _ -> TUnit in
     line "{";
     line (sprintf "  %s v_ = %s;" (ctype c el) (a v));
     line (sprintf "  w_chan_send(%s, &v_, %s);" (a ch) (where sp));
@@ -1826,14 +1827,18 @@ let fn_body c out (f : I.fn) =
   c.plan <- Pure.plan c.pure f;
   Buffer.add_string out (signature c f ^ " {\n");
   let line s = Buffer.add_string out ("  " ^ s ^ "\n") in
-  (* parameters are owned by the function (`mut` ones by the caller) *)
-  List.iter (fun (v : I.var) -> cell_decl c line v true) f.params;
+  (* parameters are owned by the function (`mut` ones, and those it only
+     borrows, by the caller) *)
+  let own (v : I.var) = not (List.mem v.id f.borrowed) in
+  List.iter (fun (v : I.var) -> cell_decl c line v (own v)) f.params;
   if f.captures <> [] then begin
     Buffer.add_string out (sprintf "  struct Env_%s* env_ = (struct Env_%s*)self_;\n" f.fname f.fname);
     List.iteri
       (fun i (v : I.var) ->
-        Buffer.add_string out (sprintf "  %s%s %s = %s;\n" (ctype c v.ty) (vol c v) (var v) (dup_of c v.ty (sprintf "env_->c%d" i)));
-        cell_decl c line v true)
+        (* a borrowed capture is read from the closure, which outlives the call *)
+        let e = sprintf "env_->c%d" i in
+        Buffer.add_string out (sprintf "  %s%s %s = %s;\n" (ctype c v.ty) (vol c v) (var v) (if own v then dup_of c v.ty e else e));
+        cell_decl c line v (own v))
       f.captures
   end;
   (match Hashtbl.find_opt profile_ids f.fname with Some k when !profile -> Buffer.add_string out (sprintf "  W_PROF(%d);\n" k) | _ -> ());
