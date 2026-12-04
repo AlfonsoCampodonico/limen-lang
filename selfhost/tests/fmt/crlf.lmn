@@ -1,0 +1,7 @@
+fn main(root: Root) {
+    let s = """
+        two
+          lines
+        """
+    root.stdout.print(s)
+}

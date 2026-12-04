@@ -11,12 +11,14 @@
 # `build --emit-c` (and for the test binary, against selfhost/cdump), with
 # the same output, the same diagnostics on stderr and the same exit status
 # when there is no C; and programs built
-# by the Limen compiler run as those the OCaml compiler builds.
+# by the Limen compiler run as those the OCaml compiler builds. `fmt`
+# (selfhost/fmt.lmn against src/fmt.ml) prints, checks and writes the same.
 #   sh selfhost/check.sh
 # They are compared on every .lmn file in the repository, on the edge cases
 # in selfhost/tests (the loader's in selfhost/tests/load, one directory
 # each, the checker's in selfhost/tests/check, the lowering's in
-# selfhost/tests/ir, C generation's in selfhost/tests/c), and on the
+# selfhost/tests/ir, C generation's in selfhost/tests/c, the formatter's
+# in selfhost/tests/fmt), and on the
 # book's examples when the book is checked out next to this repository
 # (or at $LIMEN_BOOK). With the book there, it also checks that the design
 # copied from it into src/design (dev/design_sync.py) is still the same.
@@ -61,7 +63,8 @@ load_cases=$(echo "$files" | grep '^selfhost/tests/load/')
 check_cases=$(echo "$files" | grep '^selfhost/tests/check/')
 ir_cases=$(echo "$files" | grep '^selfhost/tests/ir/')
 c_cases=$(echo "$files" | grep '^selfhost/tests/c/')
-programs=$(echo "$files" | grep -v '^selfhost/tests/load/' | grep -v '^selfhost/tests/check/' | grep -v '^selfhost/tests/ir/' | grep -v '^selfhost/tests/c/')
+fmt_cases=$(find selfhost/tests/fmt -name '*.lmn' | sort)
+programs=$(echo "$files" | grep -v '^selfhost/tests/load/' | grep -v '^selfhost/tests/check/' | grep -v '^selfhost/tests/ir/' | grep -v '^selfhost/tests/c/' | grep -v '^selfhost/tests/fmt/')
 failed=0
 
 # compare WANT_CMD GOT_PROGRAM DIR FILE: run both on DIR/FILE, the Limen
@@ -167,6 +170,33 @@ compare_json() {
     done
   done
   return $ok
+}
+
+# compare_fmt DIR FILE: `fmt` and `fmt --check` with both formatters (the
+# Limen one through `limen`): stdout, stderr and exit status
+compare_fmt() {
+  ok=0
+  for flag in "" --check; do
+    (cd "$1" && "$limen_abs" fmt $flag "$2") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+    (cd "$1" && routed fmt $flag "$2") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+    same "$1/$2 (fmt $flag)" || ok=1
+  done
+  return $ok
+}
+
+# compare_fmt_write DIR FILE: `fmt --write` on a copy each: the output,
+# then the file as written
+compare_fmt_write() {
+  for who in want got; do
+    rm -rf "$out/fw-$who"
+    mkdir -p "$out/fw-$who"
+    cp "$1/$2" "$out/fw-$who/$2"
+  done
+  (cd "$out/fw-want" && "$limen_abs" fmt --write "$2") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+  (cd "$out/fw-got" && routed fmt --write "$2") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+  cat "$out/fw-want/$2" >> "$out/want"
+  cat "$out/fw-got/$2" >> "$out/got"
+  same "$1/$2 (fmt --write)"
 }
 
 # compare_dev_c DIR FILE: the C of a development build, with its `#line`
@@ -369,6 +399,19 @@ check "files compile to the same C" compare_c -- $programs
 check "edge cases compile to the same C" compare_c -- $c_cases
 check "files give the same JSON" compare_json -- $programs
 check "edge cases give the same JSON" compare_json -- $c_cases selfhost/tests/*.lmn
+check "files format the same" compare_fmt -- $files selfhost/tests/*.lmn
+check "edge cases format the same" compare_fmt -- $fmt_cases
+check "edge cases are written the same by fmt --write" compare_fmt_write -- $fmt_cases
+# several files at once, and files that cannot be read
+n=0 bad=0
+for args in "--check $fmt_cases" "$fmt_cases" "--write selfhost/tests/fmt/missing.lmn" "selfhost/tests/fmt" "selfhost/tests/fmt/comments.lmn selfhost/tests/fmt/parse-error.lmn selfhost/tests/fmt/as-key.lmn"; do
+  n=$((n + 1))
+  "$limen_abs" fmt $args > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+  routed fmt $args > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+  same "fmt $args" || bad=$((bad + 1))
+done
+echo "$((n - bad))/$n fmt command lines give the same results"
+[ "$bad" -eq 0 ] || failed=1
 check "edge cases compile to the same development C" compare_dev_c -- $c_cases
 check "examples compile to the same development C" compare_dev_c -- $(ls examples/*.lmn)
 check "edge cases compile to the same profiled C" compare_profile_c -- $c_cases
@@ -415,6 +458,8 @@ if [ -d "$book" ]; then
   [ "$bad" -eq 0 ] || failed=1
   check "book examples compile to the same C" compare_c -- $examples
   check "book examples give the same JSON" compare_json -- $examples
+  check "book examples format the same" compare_fmt -- $examples
+  check "book examples are written the same by fmt --write" compare_fmt_write -- $examples
   book_tests=$(grep -l '^test \|^bench ' $examples)
   check "book test binaries compile to the same C" compare_test_c -- $book_tests
   # programs built by both compilers, run: concurrency, HTTP, TLS, JSON,
