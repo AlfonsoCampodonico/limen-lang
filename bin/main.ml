@@ -562,16 +562,62 @@ let cmd_run file grant_args prog_args =
     end;
     exit 1
 
+(* `check`, `caps` and `build` run the compiler written in Limen
+   (selfhost/limen.lmn, shipped as `limen-compiler` beside `limen`, built
+   from its C by dev/compiler-c.sh) when there is one: next to this
+   executable, links resolved, or where LIMEN_COMPILER names it.
+   LIMEN_COMPILER=ocaml, or no limen-compiler (a development build), keeps
+   them here. selfhost/check.sh holds the two to the same output, exit
+   status and --json. *)
+let self_hosted () =
+  match Sys.getenv_opt "LIMEN_COMPILER" with
+  | Some "ocaml" -> None
+  | Some p when p <> "" ->
+    if Sys.file_exists p && not (Sys.is_directory p) then Some p
+    else begin
+      prerr_endline ("limen: LIMEN_COMPILER=" ^ p ^ " is not a program (set it to `ocaml` to use the compiler built into limen)");
+      exit 2
+    end
+  | _ ->
+    let me = try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name in
+    let p = Filename.concat (Filename.dirname me) "limen-compiler" in
+    if Sys.file_exists p then Some p else None
+
+(* Replace this process with [compiler] running [args]: its output, exit
+   status and signals are the command's. It gets what this process would
+   use: every file (fs=/), the environment (env=*, so git and the C compiler
+   see what they would here), the C compiler, git for git dependencies, and
+   readlink and pkg-config for the build cache and OpenSSL. The OS sandbox is
+   off, as for this compiler, which ships with limen: on Linux a sandbox
+   with a writable directory over /usr keeps the C compiler from starting.
+   It finds the working directory through PWD, set here from getcwd, and git
+   never stops to ask for a password. *)
+let hand_off compiler args =
+  Unix.putenv "PWD" (Sys.getcwd ());
+  Unix.putenv "GIT_TERMINAL_PROMPT" "0";
+  let grants =
+    List.concat_map (fun g -> [ "--grant"; g ])
+      [ "fs=/"; "env=*"; "exec=" ^ Native.cc (); "exec=git"; "exec=readlink"; "exec=pkg-config" ]
+  in
+  let argv = (compiler :: "--no-sandbox" :: grants) @ ("--" :: args) in
+  try Unix.execv compiler (Array.of_list argv)
+  with Unix.Unix_error (e, _, _) ->
+    Printf.eprintf "limen: cannot run %s: %s\n" compiler (Unix.error_message e);
+    exit 2
+
+(* [args] to the compiler written in Limen if there is one, else [here ()]. *)
+let routed args here = match self_hosted () with Some c -> hand_off c args | None -> here ()
+
 (* The package index commands fail with one plain sentence. *)
 let registry f =
   try f () with Registry.Failed m -> prerr_endline ("limen: " ^ m); exit 1
 
 let () =
   match List.tl (Array.to_list Sys.argv) with
-  | [ "check"; file ] -> cmd_check file false
-  | [ "check"; file; "--json" ] | [ "check"; "--json"; file ] -> cmd_check file true
-  | [ "caps"; file ] -> cmd_caps file false
-  | [ "caps"; file; "--json" ] | [ "caps"; "--json"; file ] -> cmd_caps file true
+  | [ "check"; file ] as args -> routed args (fun () -> cmd_check file false)
+  | ([ "check"; file; "--json" ] | [ "check"; "--json"; file ]) as args -> routed args (fun () -> cmd_check file true)
+  | [ "caps"; file ] as args -> routed args (fun () -> cmd_caps file false)
+  | ([ "caps"; file; "--json" ] | [ "caps"; "--json"; file ]) as args -> routed args (fun () -> cmd_caps file true)
   | [ "lsp" ] -> Lsp.serve ()
   | [ "mcp" ] -> Mcp.serve ()
   | [ "spec" ] -> print_string Spec_text.text
@@ -625,7 +671,10 @@ let () =
       | "--profile" :: r -> Cgen.profile := true; go file out dev emit r
       | "--emit-c" :: r -> go file out dev true r
       | f :: r when file = None -> go (Some f) out dev emit r
-      | [] -> ( match file with Some f -> cmd_build f out dev emit | None -> die_usage "build needs a FILE")
+      | [] -> (
+        match file with
+        | Some f -> routed ("build" :: rest) (fun () -> cmd_build f out dev emit)
+        | None -> die_usage "build needs a FILE")
       | _ -> die_usage "bad build arguments"
     in
     go None None false false rest
