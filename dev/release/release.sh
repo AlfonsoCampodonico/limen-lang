@@ -4,10 +4,12 @@
 #   dev/release/release.sh --dry-run 0.9.0  build and check only
 #
 # Needs the tag v0.9.0 checked out with a clean tree, and the release notes
-# in dist-release/notes-0.9.0.md. It builds Linux (linux.sh, Docker),
-# macOS (macos.sh) and the playground's wasm (wasm.sh) into dist-release/,
-# writes one dist-release/SHA256SUMS over the seven built files, runs
-# the macOS binary, then creates the GitHub release on the Homebrew tap
+# in dist-release/notes-0.9.0.md. It writes the self-hosted compiler as one
+# C file (dev/compiler-c.sh, limen-0.9.0.c.gz), builds Linux (linux.sh,
+# Docker), macOS (macos.sh), each with limen-compiler built from that C, and
+# the playground's wasm (wasm.sh) into dist-release/, writes one
+# dist-release/SHA256SUMS over the eight built files, runs the macOS
+# binaries, then creates the GitHub release on the Homebrew tap
 # and bumps the tap's formula. With --dry-run it uploads and pushes
 # nothing: it shows the formula change it would push.
 #
@@ -25,7 +27,7 @@ tap=AlfonsoCampodonico/homebrew-limen
 out=dist-release
 notes="$out/notes-$v.md"
 assets="limen-$v-linux-amd64.tar.gz limen-$v-linux-arm64.tar.gz limen-$v-macos-arm64.tar.gz
-limen_${v}_amd64.deb limen_${v}_arm64.deb limen-$v.wasm.gz wasi-$v.mjs"
+limen_${v}_amd64.deb limen_${v}_arm64.deb limen-$v.wasm.gz wasi-$v.mjs limen-$v.c.gz"
 # In a git worktree dune would otherwise pick the main checkout's root.
 DUNE_ROOT=.
 export DUNE_ROOT
@@ -55,6 +57,9 @@ echo "ok: $tag at $(git rev-parse --short HEAD), notes in $notes"
 mkdir -p "$out"
 for f in $assets SHA256SUMS; do rm -f "$out/$f"; done
 
+step "the compiler as C"
+sh dev/compiler-c.sh c "$out/limen-$v.c"
+gzip -9 -n -f "$out/limen-$v.c"
 step "linux (amd64, arm64)"
 sh dev/release/linux.sh "$v"
 step "macos (arm64)"
@@ -67,7 +72,7 @@ for f in $assets; do [ -s "$out/$f" ] || die "missing $out/$f"; done
 # shellcheck disable=SC2086
 (cd "$out" && shasum -a 256 $assets > SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS)
 cat "$out/SHA256SUMS"
-[ "$(wc -l < "$out/SHA256SUMS")" -eq 7 ] || die "SHA256SUMS should have 7 lines"
+[ "$(wc -l < "$out/SHA256SUMS")" -eq 8 ] || die "SHA256SUMS should have 8 lines"
 
 step "macos binary"
 # The same checks as the formula's test: run a program, build one natively.
@@ -87,6 +92,10 @@ got=$(cd "$d" && "$bin" run --no-sandbox hello.lmn) || die "limen run failed"
 got=$(cd "$d" && ./hello --no-sandbox) || die "the built program failed"
 [ "$got" = "hello, limen" ] || die "the built program printed: $got"
 echo "ok: run and build work"
+# limen-compiler, built from limen-$v.c.gz: it emits that C again, and
+# checks, builds and runs a program
+sh dev/compiler-c.sh check "$d/limen-$v/bin/limen-compiler" "$out/limen-$v.c.gz" \
+  || die "limen-compiler failed its check"
 
 step "formula"
 sha=$(cd "$out" && shasum -a 256 "limen-$v-macos-arm64.tar.gz" | cut -d' ' -f1)
@@ -109,7 +118,7 @@ fi
 
 if [ -n "$dry" ]; then
   step "dry run: nothing uploaded or pushed"
-  echo "would create $tap release $tag \"Limen $v\" with the 7 files and SHA256SUMS"
+  echo "would create $tap release $tag \"Limen $v\" with the 8 files and SHA256SUMS"
   if [ -n "$bump" ]; then echo "would push the formula change above"; fi
   exit 0
 fi
@@ -119,7 +128,7 @@ step "github release"
 (cd "$out" && gh release create "$tag" --repo "$tap" --title "Limen $v" \
   --notes-file "notes-$v.md" $assets SHA256SUMS)
 n=$(gh release view "$tag" --repo "$tap" --json assets --jq '.assets | length')
-[ "$n" -eq 8 ] || die "the release has $n assets, expected 8"
+[ "$n" -eq 9 ] || die "the release has $n assets, expected 9"
 
 if [ -n "$bump" ]; then
   step "push formula"
