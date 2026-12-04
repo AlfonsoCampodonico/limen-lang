@@ -171,16 +171,16 @@ pub fn check_program(items: List[ast.Item], files: List[diag.Source], next_id: I
     // them or passes them on to such a function, until nothing changes
     let mut cond: Map[Str, (List[Str], List[(Str, Int)])] = map()
     for f in sigs {
-        let fns = f.decl.params.zip(f.sig.params).flat_map(|x| match st.repr(x.1) {
+        let fns = f.decl.params.zip(f.sig.params).flat_map(|x| match st.subst.repr(x.1) {
             TFn(..) => [x.0.name],
             _ => [],
         })
-        let plain = f.sig.params.all(|t| match st.repr(t) {
+        let plain = f.sig.params.all(|t| match st.subst.repr(t) {
             TFn(..) => true,
             _ => !st.subst.has_fn(t),
         })
         match st.cb_uses.get(f.decl.name) {
-            Some((false, passes)) if !fns.is_empty() && st.authority_of(f.sig.params).is_empty() && f.decl.bounds.is_empty() && plain && !f.sig.params.any(|t| st.subst.has_chan(t)) && !f.decl.params.zip(f.sig.params).any(|x| x.0.mutable && match st.repr(x.1) {
+            Some((false, passes)) if !fns.is_empty() && st.authority_of(f.sig.params).is_empty() && f.decl.bounds.is_empty() && plain && !f.sig.params.any(|t| st.subst.has_chan(t)) && !f.decl.params.zip(f.sig.params).any(|x| x.0.mutable && match st.subst.repr(x.1) {
                 TFn(..) => true,
                 _ => false,
             }) => {
@@ -231,12 +231,13 @@ pub fn check_program(items: List[ast.Item], files: List[diag.Source], next_id: I
         }
     }
     let infos = reported.map(|f| fn_info(cx, st, f, cond.get(f.decl.name).map(|c| c.0) ?? [], libs.get(f.decl.name) ?? []))
-    Checked { items: items.map(|i| rewritten_item(st, i)), diags: in_order(cx, st.diags), state: st, infos, cx, prelude: pre.map(|i| rewritten_item(st, i)) }
+    let rw = st.rewrites
+    Checked { items: items.map(|i| rewritten_item(rw, i)), diags: in_order(cx, st.diags), state: st, infos, cx, prelude: pre.map(|i| rewritten_item(rw, i)) }
 }
 
 // The type parameters in a type, added to `acc` in the order met.
 fn params_in(st: env.State, acc: List[Str], t: types.Ty) -> List[Str] {
-    match st.repr(t) {
+    match st.subst.repr(t) {
         TParam(g) => if acc.contains(g) { acc } else { acc + [g] },
         TList(a) | TChan(a) | TGroup(a) => params_in(st, acc, a),
         TArray(a, n) => params_in(st, params_in(st, acc, a), n),
@@ -296,7 +297,7 @@ fn refuse_compared_params(cx: env.Cx, mut st: env.State) {
                         None => g,
                     }
                     let what = "`{shown}` compares values of `{p}`"
-                    let t = st.repr(t)
+                    let t = st.subst.repr(t)
                     match st.subst.refused(env.equality(), t) {
                         Some(found) => match st.uncomparable(t, found) {
                             Some(why) => {
@@ -380,9 +381,11 @@ fn reached_types(cx: env.Cx, st: env.State, bounds: List[env.Bounds]) -> List[(S
 // method's path.
 fn fn_authority(st: env.State, ps: List[types.Ty], through: List[(Str, List[types.Ty])]) -> List[(Str, Option[Str])] {
     let held = st.authority_of(ps)
+    // the closures take the substitution, not the whole State
+    let s = st.subst
     builtins.cap_names().flat_map(|c| match held.find(|h| h.0 == c) {
         Some(h) => [h],
-        None => match through.find(|x| x.1.any(|t| st.subst.caps_in(t, []).contains(c))) {
+        None => match through.find(|x| x.1.any(|t| s.caps_in(t, []).contains(c))) {
             Some((path, _)) => [(c, Some(path))],
             None => [],
         },
@@ -690,7 +693,7 @@ fn iface_methods(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[a
         }
         cx.ifaces[f.name] = ms
         // the interface's own parameters have no bounds to check
-        st.pending = st.pending.filter(|p| match st.repr(p.ty) {
+        st.pending = st.pending.filter(|p| match st.subst.repr(p.ty) {
             TParam(g) => !f.generics.contains(g),
             _ => true,
         })
@@ -743,7 +746,7 @@ fn fields_and_variants(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: 
                     let t = st.resolve(cx, genv, f.ty)
                     st.check_storable(f.ty.span, t)
                     if s.embeds.contains(f.name) {
-                        match st.repr(t) {
+                        match st.subst.repr(t) {
                             TNamed(n, _) if cx.structs.contains(n) && !ast.is_tuple_name(n) => {},
                             TErr => {},
                             other => {
@@ -837,7 +840,7 @@ fn no_self_containing(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
 // The fields by which a value of type `t`, reached from struct `name`
 // through `path`, holds `name` again; `seen` the types already entered.
 fn reaches(cx: env.Cx, st: env.State, name: Str, path: List[Str], t: types.Ty, seen: List[Str]) -> (Option[List[Str]], List[Str]) {
-    match st.repr(t) {
+    match st.subst.repr(t) {
         TArray(a, _) => reaches(cx, st, name, path, a, seen),
         TNamed(n, args) if cx.sfields.contains(n) => {
             if n == name && !path.is_empty() {
@@ -850,7 +853,7 @@ fn reaches(cx: env.Cx, st: env.State, name: Str, path: List[Str], t: types.Ty, s
             let mut seen = seen + [key]
             let inst = (cx.structs.get(n).map(|s| s.generics) ?? []).zip(args)
             for f in cx.sfields.get(n) ?? [] {
-                let (found, next) = reaches(cx, st, name, path + [f.0], st.subst(inst, f.1), seen)
+                let (found, next) = reaches(cx, st, name, path + [f.0], st.subst.subst(inst, f.1), seen)
                 seen = next
                 if found.is_some() {
                     return (found, seen)
@@ -871,14 +874,14 @@ fn implied_bounds(cx: env.Cx, st: env.State, gen: List[Str], ts: List[types.Ty])
     while !todo.is_empty() {
         let t = todo[0]
         todo = todo.skip(1)
-        let inside = match st.repr(t) {
+        let inside = match st.subst.repr(t) {
             TNamed(n, args) => {
                 match cx.type_bounds.get(n) {
                     Some((tg, bs)) if tg.len() == args.len() => {
                         let inst = tg.zip(args)
                         for pb in bs {
                             let arg = inst.find(|x| x.0 == pb.param).map(|x| x.1) ?? TErr
-                            match st.repr(arg) {
+                            match st.subst.repr(arg) {
                                 TParam(g) if gen.contains(g) => {
                                     for b in pb.bounds {
                                         let b = st.subst_bound(inst, b)
@@ -1061,14 +1064,14 @@ fn check_self(cx: env.Cx, mut st: env.State, d: ast.FnDecl, ps: List[types.Ty]) 
         TNamed(n, _) if (cx.structs.contains(n) || cx.enums.contains(n)) && !builtin(n) => {},
         TErr => {},
         _ if d.span.file == cx.methods_file => {},
-        t if builtins.type_name(st.repr(t)).is_some() => {
+        t if builtins.type_name(st.subst.repr(t)).is_some() => {
             // a method on a built-in type: private to its file, and no
             // clash with a built-in method
             let name = match d.name.last_index_of(":") {
                 Some(i) => d.name.slice(i + 1, d.name.len()),
                 None => d.name,
             }
-            let tn = builtins.type_name(st.repr(t)) ?? ""
+            let tn = builtins.type_name(st.subst.repr(t)) ?? ""
             if builtins.names(t).contains(name) || cx.builtin_methods(tn).contains(name) {
                 st.report(diag.error("E0106", d.span, "`{st.show(t)}` already has a built-in method `{name}`"))
             } else if d.public {
@@ -1106,7 +1109,7 @@ fn test_params(mut st: env.State, sigs: List[Fn]) {
         if d.test.is_some() {
             let mut seen: List[types.Ty] = []
             for (p, t) in d.params.zip(f.sig.params) {
-                let t = st.repr(t)
+                let t = st.subst.repr(t)
                 match t {
                     TCap("Fs") | TCap("Clock") if !seen.contains(t) => seen.push(t),
                     TErr => {},
@@ -1128,14 +1131,14 @@ fn test_params(mut st: env.State, sigs: List[Fn]) {
 fn check_main(mut st: env.State, d: ast.FnDecl, s: env.Sig) {
     let ok_params = match s.params {
         [] => true,
-        [t] => st.repr(t) == TCap("Root"),
+        [t] => st.subst.repr(t) == TCap("Root"),
         _ => false,
     }
-    let unit_or_int = |t: types.Ty| match st.repr(t) {
+    let unit_or_int = |t: types.Ty| match st.subst.repr(t) {
         TUnit | TInt => true,
         _ => false,
     }
-    let ok_ret = match st.repr(s.ret) {
+    let ok_ret = match st.subst.repr(s.ret) {
         TUnit | TInt => true,
         TNamed("Result", [t, _]) => unit_or_int(t),
         _ => false,
@@ -1205,7 +1208,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
     st.uses_here = []
     st.cur_fn = d.name
     // a `mut` one is the caller's place: the function runs callbacks, pure if or not
-    st.cb_params = d.params.zip(s.params).flat_map(|x| match st.repr(x.1) {
+    st.cb_params = d.params.zip(s.params).flat_map(|x| match st.subst.repr(x.1) {
         TFn(..) if !x.0.mutable => [(x.0.name, x.0.span)],
         _ => [],
     })
@@ -1244,7 +1247,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
         out_of_fn(mut st)
         return
     }
-    let literal_uint = match (d.body.tail, st.repr(s.ret)) {
+    let literal_uint = match (d.body.tail, st.subst.repr(s.ret)) {
         (Some(x), TFixed(_, _)) | (Some(x), TList(TFixed(_, _))) => match x.desc {
             EInt(_) | EList(_) => true,
             EUn(Neg, y) => match y.desc {
@@ -1275,7 +1278,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
             None => { b.span with lo: b.span.hi - 1 },
         }
         let mut problem = diag.error("E0201", sp, "`{d.name}` returns `{st.show(s.ret)}`, but its body has type `{st.show(bt)}`")
-        match (st.repr(s.ret), st.repr(bt)) {
+        match (st.subst.repr(s.ret), st.subst.repr(bt)) {
             (TUnit, _) => {
                 problem = problem.note("add `-> {st.show(bt)}` to the signature, or end the body with a statement")
             },
@@ -1304,7 +1307,7 @@ fn check_pending(cx: env.Cx, mut st: env.State, mut ds: Decls) {
     for (sp, k) in st.map_keys {
         match checker.unkeyable(st, cx, k) {
             Some(t) => {
-                let shown = st.show(st.repr(k))
+                let shown = st.show(st.subst.repr(k))
                 let inner = match st.subst.fn_via(k) {
                     Some(p) => " (it holds a function through `{p}`)",
                     None => if st.show(t) == shown { "" } else { " (it holds `{st.show(t)}`)" },
@@ -1332,8 +1335,8 @@ fn check_pending(cx: env.Cx, mut st: env.State, mut ds: Decls) {
         for (sp, g, inst) in st.uses_here.reverse() {
             match cx.fns.get(g) {
                 Some(s) => {
-                    let made = st.subst.find_map(s.ret, |u| match st.repr(u) {
-                        TNamed(n, _) if env.own_type(cx, n) && !params_in(st, [], u).is_empty() && st.subst.refused(env.storing(), st.subst(inst, u)).is_some() => Some(st.subst(inst, u)),
+                    let made = st.subst.find_map(s.ret, |u| match st.subst.repr(u) {
+                        TNamed(n, _) if env.own_type(cx, n) && !params_in(st, [], u).is_empty() && st.subst.refused(env.storing(), st.subst.subst(inst, u)).is_some() => Some(st.subst.subst(inst, u)),
                         _ => None,
                     })
                     match made {
@@ -1365,7 +1368,7 @@ fn check_pending(cx: env.Cx, mut st: env.State, mut ds: Decls) {
     st.pending = []
     for p in ps {
         let i = p.bound.iface
-        let key = "{p.span.file} {enclosing_fn(ds, p.span)} {st.show(st.repr(p.ty))} {st.show_bound(p.bound)} {p.param}"
+        let key = "{p.span.file} {enclosing_fn(ds, p.span)} {st.show(st.subst.repr(p.ty))} {st.show_bound(p.bound)} {p.param}"
         if ds.reported.contains(key) {
             continue
         }
@@ -1373,7 +1376,7 @@ fn check_pending(cx: env.Cx, mut st: env.State, mut ds: Decls) {
             "Ordered" => checker.unordered_why(st, cx, p.ty),
             "Key" => checker.unkeyable(st, cx, p.ty).map(|u| {
                 let shown = match st.subst.fn_via(p.ty) {
-                    Some(path) => "`{st.show(st.repr(p.ty))}` (it holds a function through `{path}`)",
+                    Some(path) => "`{st.show(st.subst.repr(p.ty))}` (it holds a function through `{path}`)",
                     None => "`{st.show(u)}`",
                 }
                 "{shown} cannot be a map key: keys are Int, Str, Bytes, Bool, and tuples, structs and enums of them"
@@ -1383,14 +1386,14 @@ fn check_pending(cx: env.Cx, mut st: env.State, mut ds: Decls) {
         match why {
             Some(why) => {
                 ds = { ds with reported: ds.reported + [key] }
-                let shown = st.show(st.repr(p.ty))
+                let shown = st.show(st.subst.repr(p.ty))
                 let message = if builtins.bounds().contains(i) {
                     "`{shown}` does not satisfy `{i}`, required of `{p.param}`"
                 } else {
                     "`{shown}` does not satisfy interface `{st.show_bound(p.bound)}`, required of `{p.param}`"
                 }
                 let mut d = diag.error("E0111", p.span, message).note(why)
-                match st.repr(p.ty) {
+                match st.subst.repr(p.ty) {
                     TParam(g) if builtins.bounds().contains(i) => {
                         d = d.note("add the bound: `[{g}: {i}]`")
                     },
@@ -1417,45 +1420,49 @@ fn enclosing_fn(ds: Decls, sp: ast.Span) -> Int {
 // the tree leave it.
 // `items` with the expressions `st` rewrote in their new form.
 pub fn rewrite_items(st: env.State, items: List[ast.Item]) -> List[ast.Item] {
-    items.map(|i| rewritten_item(st, i))
+    // only the rewrites are passed down: a copy of the whole State for
+    // each expression of the tree costs more than the rebuilding
+    let rw = st.rewrites
+    items.map(|i| rewritten_item(rw, i))
 }
 
-fn rewritten_item(st: env.State, i: ast.Item) -> ast.Item {
+fn rewritten_item(rw: Map[Int, ast.ExprDesc], i: ast.Item) -> ast.Item {
     match i {
         IFn(d) => {
-            let table = d.table.map(|t| { t with cases: expr(st, t.cases) })
-            IFn({ d with table, body: block(st, d.body) })
+            let table = d.table.map(|t| { t with cases: expr(rw, t.cases) })
+            IFn({ d with table, body: block(rw, d.body) })
         },
         _ => i,
     }
 }
 
-fn block(st: env.State, b: ast.Block) -> ast.Block {
-    { b with stmts: b.stmts.map(|s| stmt(st, s)), tail: b.tail.map(|e| expr(st, e)) }
+fn block(rw: Map[Int, ast.ExprDesc], b: ast.Block) -> ast.Block {
+    { b with stmts: b.stmts.map(|s| stmt(rw, s)), tail: b.tail.map(|e| expr(rw, e)) }
 }
 
-fn stmt(st: env.State, s: ast.Stmt) -> ast.Stmt {
-    let x = |e: ast.Expr| expr(st, e)
+fn stmt(rw: Map[Int, ast.ExprDesc], s: ast.Stmt) -> ast.Stmt {
+    let x = |e: ast.Expr| expr(rw, e)
     let desc = match s.desc {
         SLet(m, n, nsp, t, e) => SLet(m, n, nsp, t, x(e)),
         SAssign(a, b) => SAssign(x(a), x(b)),
         SExpr(e) => SExpr(x(e)),
         SReturn(e) => SReturn(e.map(x)),
-        SWhile(c, b) => SWhile(x(c), block(st, b)),
-        SFor(n, nsp, e, b) => SFor(n, nsp, x(e), block(st, b)),
+        SWhile(c, b) => SWhile(x(c), block(rw, b)),
+        SFor(n, nsp, e, b) => SFor(n, nsp, x(e), block(rw, b)),
         SLetPat(p, e) => SLetPat(p, x(e)),
-        SForPat(p, e, b) => SForPat(p, x(e), block(st, b)),
-        SDefer(b) => SDefer(block(st, b)),
+        SForPat(p, e, b) => SForPat(p, x(e), block(rw, b)),
+        SDefer(b) => SDefer(block(rw, b)),
         SBreak | SContinue => s.desc,
     }
     { s with desc }
 }
 
-fn expr(st: env.State, e: ast.Expr) -> ast.Expr {
-    let x = |e: ast.Expr| expr(st, e)
+fn expr(rw: Map[Int, ast.ExprDesc], e: ast.Expr) -> ast.Expr {
+    let x = |e: ast.Expr| expr(rw, e)
     let inits = |fs: List[ast.FieldInit]| fs.map(|f| { f with value: x(f.value) })
-    let desc = match st.desc(e) {
-        EInt(_) | EFloat(_) | EBool(_) | EUnit | EVar(_) => st.desc(e),
+    let form = rw.get(e.id) ?? e.desc
+    let desc = match form {
+        EInt(_) | EFloat(_) | EBool(_) | EUnit | EVar(_) => form,
         EStr(parts) => EStr(parts.map(|p| match p {
             SPExpr(v) => SPExpr(x(v)),
             SPLit(_) => p,
@@ -1468,12 +1475,12 @@ fn expr(st: env.State, e: ast.Expr) -> ast.Expr {
         EField(r, n, nsp) => EField(x(r), n, nsp),
         EIndex(a, i) => EIndex(x(a), x(i)),
         ETry(a, c) => ETry(x(a), c.map(x)),
-        EIf(c, b, other) => EIf(x(c), block(st, b), other.map(x)),
+        EIf(c, b, other) => EIf(x(c), block(rw, b), other.map(x)),
         EMatch(s, arms) => EMatch(x(s), arms.map(|a| { a with guard: a.guard.map(x), body: x(a.body) })),
-        EBlock(b) => EBlock(block(st, b)),
+        EBlock(b) => EBlock(block(rw, b)),
         EClosure(ps, body) => EClosure(ps, x(body)),
         EStruct(n, nsp, fs) => EStruct(n, nsp, inits(fs)),
-        EGroup(n, il, until, b) => EGroup(n, il, until.map(|d| ast.Deadline { clock: x(d.clock), ms: x(d.ms) }), block(st, b)),
+        EGroup(n, il, until, b) => EGroup(n, il, until.map(|d| ast.Deadline { clock: x(d.clock), ms: x(d.ms) }), block(rw, b)),
         ESelect(arms) => ESelect(arms.map(|a| {
             let op = match a.op {
                 SelRecv(b, c) => SelRecv(b, x(c)),

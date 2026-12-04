@@ -25,7 +25,7 @@ use walk
 pub fn check_expr(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
     let t = inner(mut st, cx, fx, e)
     // a call can make the type of a generic interface bound known
-    match st.desc(e) {
+    match env.form(st.rewrites, e) {
         ECall(..) | EMethod(..) => infer_pending(mut st, cx),
         _ => {},
     }
@@ -34,7 +34,7 @@ pub fn check_expr(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> typ
 }
 
 fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
-    match st.desc(e) {
+    match env.form(st.rewrites, e) {
         EInt(_) => TInt,
         EFloat(_) => TFloat,
         EBool(_) => TBool,
@@ -66,7 +66,7 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
         EBin(op, a, b) => check_bin(mut st, cx, fx, op, a, b, e.span),
         EUn(Neg, a) => {
             let t = check_expr(mut st, cx, fx, a)
-            match st.repr(t) {
+            match st.subst.repr(t) {
                 TInt | TFloat | TFixed(true, _) | TErr => t,
                 TVar(_) => {
                     st.unify_at(a.span, TInt, t)
@@ -84,7 +84,7 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
         },
         EUn(BitNot, a) => {
             let t = check_expr(mut st, cx, fx, a)
-            match st.repr(t) {
+            match st.subst.repr(t) {
                 TInt | TFixed(_, _) | TErr => t,
                 TVar(_) => {
                     st.unify_at(a.span, TInt, t)
@@ -97,7 +97,7 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
             }
         },
         ECall(callee, args) => check_call(mut st, cx, fx, e, callee, args, e.span, None),
-        EMethod(recv, name, nsp, args) => match st.desc(recv) {
+        EMethod(recv, name, nsp, args) => match env.form(st.rewrites, recv) {
             // `Enum.Variant(args)` is a constructor call, not a method call
             EVar(en) if !fx.is_local(en) && cx.enums.contains(en) => {
                 let callee = st.node(EField(recv, name, nsp), ast.merge(recv.span, nsp))
@@ -108,7 +108,7 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
         EField(recv, name, nsp) => check_field(mut st, cx, fx, e, recv, name, nsp),
         EIndex(a, i) => {
             let t = check_expr(mut st, cx, fx, a)
-            match st.repr(t) {
+            match st.subst.repr(t) {
                 TMap(k, v) => {
                     expect(mut st, cx, fx, i, k)
                     v
@@ -119,7 +119,7 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
                 },
                 _ => {
                     expect(mut st, cx, fx, i, TInt)
-                    match st.repr(t) {
+                    match st.subst.repr(t) {
                         TList(el) | TArray(el, _) => el,
                         TErr => TErr,
                         _ => {
@@ -165,7 +165,7 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
         ESafe(base, x, rest) => check_safe(mut st, cx, fx, e, base, x, rest),
         EDyn(x, i) => {
             // checked again: the type it was boxed as
-            let before = st.repr(st.type_of(e))
+            let before = st.subst.repr(st.type_of(e))
             check_expr(mut st, cx, fx, x)
             match before {
                 TDyn(..) => before,
@@ -194,7 +194,7 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
             match until {
                 Some(dl) => {
                     let ct = check_expr(mut st, cx, fx, dl.clock)
-                    match st.repr(ct) {
+                    match st.subst.repr(ct) {
                         TCap("Clock") | TErr => {},
                         TVar(_) => {
                             st.unify_at(dl.clock.span, TCap("Clock"), ct)
@@ -219,7 +219,7 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
 // Check `e` against an expected type; closures get their parameter types
 // from it.
 pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: types.Ty) {
-    match (st.desc(e), st.repr(want)) {
+    match (env.form(st.rewrites, e), st.subst.repr(want)) {
         // an integer literal where a fixed-size integer is expected is one, if it fits
         (EInt(v), TFixed(sg, bits)) => {
             if !fixed_fits(sg, bits, v) {
@@ -228,7 +228,7 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             st.set_type(e, want)
         },
         (EUn(Neg, x), TFixed(true, bits)) if is_int_literal(st, x) => {
-            match st.desc(x) {
+            match env.form(st.rewrites, x) {
                 EInt(v) if v > 1 << (bits - 1) => st.report(diag.error("E0201", e.span, does_not_fit("-{v}", true, bits))),
                 _ => {},
             }
@@ -249,7 +249,7 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             for x in es {
                 expect(mut st, cx, fx, x, el)
             }
-            match st.repr(n) {
+            match st.subst.repr(n) {
                 TLen(k) => {
                     if es.len() != k {
                         st.report(diag.error("E0201", e.span, "expected {k} element{env.plural(k)} for `{st.show(want)}`, found {es.len()}"))
@@ -316,14 +316,14 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
 }
 
 fn is_int_literal(st: env.State, e: ast.Expr) -> Bool {
-    match st.desc(e) {
+    match env.form(st.rewrites, e) {
         EInt(_) => true,
         _ => false,
     }
 }
 
 fn is_uint(st: env.State, t: types.Ty) -> Bool {
-    match st.repr(t) {
+    match st.subst.repr(t) {
         TFixed(_, _) => true,
         _ => false,
     }
@@ -346,7 +346,7 @@ fn does_not_fit(v: Str, sg: Bool, bits: Int) -> Str {
 // Whether `e` needs the expected type to be checked: a closure with a
 // parameter that has no type, alone or inside a list or tuple literal.
 pub fn needs_type(st: env.State, e: ast.Expr) -> Bool {
-    match st.desc(e) {
+    match env.form(st.rewrites, e) {
         EClosure(ps, _) => ps.any(|p| p.ty.is_none()),
         EList(es) => es.any(|x| needs_type(st, x)),
         EStruct(n, _, fields) if ast.is_tuple_name(n) => fields.any(|x| needs_type(st, x.value)),
@@ -355,7 +355,7 @@ pub fn needs_type(st: env.State, e: ast.Expr) -> Bool {
 }
 
 fn is_dyn(st: env.State, t: types.Ty) -> Bool {
-    match st.repr(t) {
+    match st.subst.repr(t) {
         TDyn(..) => true,
         _ => false,
     }
@@ -365,7 +365,7 @@ fn is_dyn(st: env.State, t: types.Ty) -> Bool {
 fn coerce(mut st: env.State, cx: env.Cx, e: ast.Expr, t: types.Ty, b: env.Bound) {
     let boxed = TDyn(b.iface, b.args)
     let bn = st.show_bound(b)
-    match st.repr(t) {
+    match st.subst.repr(t) {
         TDyn(j, _) if j == b.iface => {
             st.unify_at(e.span, boxed, t)
         },
@@ -376,7 +376,7 @@ fn coerce(mut st: env.State, cx: env.Cx, e: ast.Expr, t: types.Ty, b: env.Bound)
         // the built-in errors: a message, no cause
         TStr | TNamed("IoError", _) if b.iface == "Error" => box(mut st, e, b),
         TNamed(n, _) if (cx.structs.contains(n) || cx.enums.contains(n)) && !["Option", "Result", "IoError"].contains(n) => {
-            let ct = st.repr(t)
+            let ct = st.subst.repr(t)
             match st.held(ct) {
                 Some(h) => {
                     let d = diag.error("E0112", e.span, "{h}, so it cannot become `dyn {bn}`").note("authority must stay visible in types; pass it with a type parameter, as in `[T: " + bn + "]`")
@@ -419,7 +419,7 @@ fn coerce(mut st: env.State, cx: env.Cx, e: ast.Expr, t: types.Ty, b: env.Bound)
 // expression with what was known of `e` (its form, type and type
 // arguments), and `e` is the boxed value, of type `dyn I`.
 fn box(mut st: env.State, e: ast.Expr, b: env.Bound) {
-    let inner = st.node(st.desc(e), e.span)
+    let inner = st.node(env.form(st.rewrites, e), e.span)
     st.set_type(inner, st.type_of(e))
     st.set_inst(inner, st.inst_of(e))
     if st.nested.contains(e.id) {
@@ -434,7 +434,7 @@ fn box(mut st: env.State, e: ast.Expr, b: env.Bound) {
 // arguments where they are unknown.
 pub fn satisfies(mut st: env.State, cx: env.Cx, t: types.Ty, b: env.Bound) -> Option[Str] {
     let ms = iface_methods(st, cx, b)
-    let t = st.repr(t)
+    let t = st.subst.repr(t)
     let name = st.show_bound(b)
     match t {
         TDyn(j, ja) if j == b.iface => {
@@ -458,9 +458,9 @@ pub fn satisfies(mut st: env.State, cx: env.Cx, t: types.Ty, b: env.Bound) -> Op
     for m in ms {
         // `cause` is optional in `Error`: a type without one has no cause
         let own = match t {
-            TNamed(n, _) => cx.fns.contains(n + "::" + m.name) || builtins.names(t).contains(m.name),
+            TNamed(n, _) => cx.fns.contains(n + "::" + m.name) || st.builtin_names(t).contains(m.name),
             TParam(_) | TDyn(..) => true,
-            _ => builtins.names(t).contains(m.name),
+            _ => st.builtin_names(t).contains(m.name),
         }
         if b.iface == "Error" && m.name == "cause" && !own {
             continue
@@ -554,7 +554,7 @@ fn method_fits(mut st: env.State, cx: env.Cx, t: types.Ty, name: Str, iface: Str
         },
         _ => {
             let u = st.fresh()
-            match builtins.find(t, u, m.name) {
+            match st.find_builtin(t, u, m.name) {
                 Some(x) => receiver_fits(mut st, cx, want, TFn(x.params, x.result), false, name, iface, m),
                 None => Some("`{st.show(t)}` has no method `{m.name}`"),
             }
@@ -577,7 +577,7 @@ fn infer_pending(mut st: env.State, cx: env.Cx) {
     }
     let mut keep: List[(types.Ty, env.Bound)] = []
     for (t, b) in st.to_infer {
-        match st.repr(t) {
+        match st.subst.repr(t) {
             TVar(_) => keep.push((t, b)),
             _ => {
                 let _ = satisfies(mut st, cx, t, b)
@@ -588,7 +588,7 @@ fn infer_pending(mut st: env.State, cx: env.Cx) {
 }
 
 fn expect_plain(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: types.Ty) {
-    match st.desc(e) {
+    match env.form(st.rewrites, e) {
         EClosure(ps, body) => {
             let t = check_closure(mut st, cx, fx, ps, body, Some(want))
             st.set_type(e, t)
@@ -603,7 +603,7 @@ fn expect_plain(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: ty
 
 // The type `t` of function `key` with `TMut` on its `mut` parameters.
 fn with_muts(st: env.State, cx: env.Cx, key: Str, t: types.Ty) -> types.Ty {
-    match (st.repr(t), cx.param_muts.get(key)) {
+    match (st.subst.repr(t), cx.param_muts.get(key)) {
         (TFn(ps, r), Some(ms)) if ms.len() == ps.len() => TFn(ps.zip(ms).map(|x| if x.1 { TMut(x.0) } else { x.0 }), r),
         _ => t,
     }
@@ -611,14 +611,14 @@ fn with_muts(st: env.State, cx: env.Cx, key: Str, t: types.Ty) -> types.Ty {
 
 // A function type's parameters without their `mut` marks, and the marks.
 fn unmut(st: env.State, ps: List[types.Ty]) -> List[types.Ty] {
-    ps.map(|p| match st.repr(p) {
+    ps.map(|p| match st.subst.repr(p) {
         TMut(t) => t,
         _ => p,
     })
 }
 
 fn mut_flags(st: env.State, ps: List[types.Ty]) -> List[Bool] {
-    ps.map(|p| match st.repr(p) {
+    ps.map(|p| match st.subst.repr(p) {
         TMut(_) => true,
         _ => false,
     })
@@ -729,14 +729,14 @@ fn visible_names(cx: env.Cx, fx: env.Fx) -> List[Str] {
 fn instantiate(mut st: env.State, s: env.Sig) -> (List[(Str, types.Ty)], types.Ty) {
     let vars = st.fresh_list(s.gen.len())
     let inst = s.gen.zip(vars)
-    (inst, TFn(s.params.map(|p| st.subst(inst, p)), st.subst(inst, s.ret)))
+    (inst, TFn(s.params.map(|p| st.subst.subst(inst, p)), st.subst.subst(inst, s.ret)))
 }
 
 // E0201 when built-in `name` compares values of type `t` that have no
 // equality: functions, channels, `dyn` values, capabilities, and values
 // holding one of them, as `==` refuses them.
 pub fn refuse_compare(mut st: env.State, sp: ast.Span, name: Str, t: types.Ty) {
-    let t = st.repr(t)
+    let t = st.subst.repr(t)
     match st.subst.refused(env.equality(), t) {
         Some(found) => match st.uncomparable(t, found) {
             Some(why) => {
@@ -806,21 +806,21 @@ fn ctor_ty(mut st: env.State, cx: env.Cx, en: Str, v: Str, sp: ast.Span) -> type
     if payload.is_empty() {
         return result
     }
-    TFn(payload.map(|p| st.subst(inst, p)), result)
+    TFn(payload.map(|p| st.subst.subst(inst, p)), result)
 }
 
 fn struct_fields(st: env.State, cx: env.Cx, n: Str, args: List[types.Ty]) -> List[(Str, types.Ty)] {
     let gen = cx.structs.get(n).map(|s| s.generics) ?? []
     let inst = gen.zip(args)
-    (cx.sfields.get(n) ?? []).map(|f| (f.0, st.subst(inst, f.1)))
+    (cx.sfields.get(n) ?? []).map(|f| (f.0, st.subst.subst(inst, f.1)))
 }
 
 // Arguments checked anyway, where the call is already wrong: a `mut`
 // marker says nothing more there.
 fn check_args(mut st: env.State, cx: env.Cx, fx: env.Fx, args: List[ast.Expr]) {
     for a in args {
-        let x = unlabel(st, a)
-        match st.desc(x) {
+        let x = unlabel(st.rewrites, a)
+        match env.form(st.rewrites, x) {
             EMut(p) => {
                 let t = check_expr(mut st, cx, fx, p)
                 st.set_type(x, t)
@@ -832,15 +832,15 @@ fn check_args(mut st: env.State, cx: env.Cx, fx: env.Fx, args: List[ast.Expr]) {
     }
 }
 
-fn is_named(st: env.State, a: ast.Expr) -> Bool {
-    match st.desc(a) {
+fn is_named(rw: Map[Int, ast.ExprDesc], a: ast.Expr) -> Bool {
+    match env.form(rw, a) {
         ENamed(..) => true,
         _ => false,
     }
 }
 
-fn unlabel(st: env.State, a: ast.Expr) -> ast.Expr {
-    match st.desc(a) {
+fn unlabel(rw: Map[Int, ast.ExprDesc], a: ast.Expr) -> ast.Expr {
+    match env.form(rw, a) {
         ENamed(_, _, v) => v,
         _ => a,
     }
@@ -856,13 +856,14 @@ fn unlabel(st: env.State, a: ast.Expr) -> ast.Expr {
 // None after reporting what is wrong. `names` are the callee's parameter
 // names, or why it has none.
 fn order_args(mut st: env.State, what: Str, sp: ast.Span, names: Result[List[Str], Str], defaults: List[Option[ast.Expr]], args: List[ast.Expr]) -> Option[List[ast.Expr]] {
-    if !args.any(|a| is_named(st, a)) && args.len() >= defaults.len() {
+    let rw = st.rewrites
+    if !args.any(|a| is_named(rw, a)) && args.len() >= defaults.len() {
         return Some(args)
     }
     let names = match names {
         Err(why) => {
             for a in args {
-                match st.desc(a) {
+                match env.form(st.rewrites, a) {
                     ENamed(l, lsp, v) => {
                         let d = diag.error("E0122", lsp, "`{l}:` names a parameter, but {why}").fix("remove the label", { lsp with hi: v.span.lo }, "")
                         st.report(d)
@@ -885,7 +886,7 @@ fn order_args(mut st: env.State, what: Str, sp: ast.Span, names: Result[List[Str
     let mut unknown: List[(Str, ast.Span)] = []
     let mut dup = false
     for (i, a) in args.with_index() {
-        match st.desc(a) {
+        match env.form(st.rewrites, a) {
             ENamed(l, lsp, v) => {
                 named_seen = true
                 match names.with_index().find(|p| p.1 == l) {
@@ -981,17 +982,17 @@ fn order_args(mut st: env.State, what: Str, sp: ast.Span, names: Result[List[Str
 // as the place it is; the indexes in it that have an effect are what
 // moves, the place reading their temporaries.
 fn keep_order(mut st: env.State, e: ast.Expr, written: List[ast.Expr], r: types.Ty) {
-    let effects = written.flat_map(|x| match st.desc(x) {
+    let effects = written.flat_map(|x| match env.form(st.rewrites, x) {
         EMut(p) => place_effects(st, p),
         _ => if pure(st, x) { [] } else { [x] },
     })
     let ids = effects.map(|x| x.id)
-    let call_args = match st.desc(e) {
+    let call_args = match env.form(st.rewrites, e) {
         ECall(_, xs) => xs,
         EMethod(rv, _, _, xs) => [rv] + xs,
         _ => [],
     }
-    let in_call = call_args.flat_map(|x| match st.desc(x) {
+    let in_call = call_args.flat_map(|x| match env.form(st.rewrites, x) {
         EMut(p) => place_effects(st, p).map(|y| y.id),
         _ => if ids.contains(x.id) { [x.id] } else { [] },
     })
@@ -1013,14 +1014,14 @@ fn keep_order(mut st: env.State, e: ast.Expr, written: List[ast.Expr], r: types.
     let var = |x: ast.Expr| vars.find(|v| v.0 == x.id).map(|v| v.1) ?? x
     // a `mut` place reads the temporaries of its indexes
     for x in call_args {
-        match st.desc(x) {
+        match env.form(st.rewrites, x) {
             EMut(p) => {
                 place_reads(mut st, p, vars)
             },
             _ => {},
         }
     }
-    let desc = match st.desc(e) {
+    let desc = match env.form(st.rewrites, e) {
         ECall(c, xs) => ECall(c, xs.map(var)),
         EMethod(rv, m, nsp, xs) => EMethod(var(rv), m, nsp, xs.map(var)),
         d => d,
@@ -1034,7 +1035,7 @@ fn keep_order(mut st: env.State, e: ast.Expr, written: List[ast.Expr], r: types.
 
 // The indexes in a `mut` place that have an effect, in written order.
 fn place_effects(st: env.State, x: ast.Expr) -> List[ast.Expr] {
-    match st.desc(x) {
+    match env.form(st.rewrites, x) {
         EField(a, _, _) => place_effects(st, a),
         EIndex(a, i) => place_effects(st, a) + if pure(st, i) { [] } else { [i] },
         _ => [],
@@ -1043,7 +1044,7 @@ fn place_effects(st: env.State, x: ast.Expr) -> List[ast.Expr] {
 
 // A `mut` place with its indexes reading their temporaries, `vars`.
 fn place_reads(mut st: env.State, x: ast.Expr, vars: List[(Int, ast.Expr)]) {
-    match st.desc(x) {
+    match env.form(st.rewrites, x) {
         EField(a, _, _) => place_reads(mut st, a, vars),
         EIndex(a, i) => {
             place_reads(mut st, a, vars)
@@ -1054,7 +1055,7 @@ fn place_reads(mut st: env.State, x: ast.Expr, vars: List[(Int, ast.Expr)]) {
 }
 
 fn pure(st: env.State, x: ast.Expr) -> Bool {
-    match st.desc(x) {
+    match env.form(st.rewrites, x) {
         EInt(_) | EFloat(_) | EBool(_) | EUnit | EVar(_) | EClosure(..) => true,
         EStr(parts) => parts.all(|p| match p {
             SPLit(_) => true,
@@ -1215,7 +1216,7 @@ fn wrong_count(mut st: env.State, cx: env.Cx, fx: env.Fx, args: List[ast.Expr], 
 }
 
 fn check_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr], sp: ast.Span, want: Option[types.Ty]) -> types.Ty {
-    match st.desc(callee) {
+    match env.form(st.rewrites, callee) {
         EVar(n) => match builtin_call(mut st, cx, fx, n, args, sp) {
             Some(done) => {
                 return done
@@ -1224,7 +1225,7 @@ fn check_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, callee: as
         },
         _ => {},
     }
-    let is_var = match st.desc(callee) {
+    let is_var = match env.form(st.rewrites, callee) {
         EVar(_) => true,
         _ => false,
     }
@@ -1232,7 +1233,7 @@ fn check_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, callee: as
     st.calling = is_var
     let ct = check_expr(mut st, cx, fx, callee)
     st.calling = false
-    let (what, names) = match st.desc(callee) {
+    let (what, names) = match env.form(st.rewrites, callee) {
         EVar(n) if !fx.is_local(n) && cx.param_names.contains(n) => ("function `{n}`", Ok(cx.param_names.get(n) ?? [])),
         EVar(n) if !fx.is_local(n) && cx.foreign_fns.contains(n) => ("", Err("foreign function `{n}` takes its arguments by position")),
         EVar(n) if fx.is_local(n) => ("", Err("`{n}` is a function value, and function values have no parameter names")),
@@ -1240,16 +1241,16 @@ fn check_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, callee: as
         EField(..) => ("", Err("an enum variant takes its payload by position")),
         _ => ("", Err("a function value has no parameter names")),
     }
-    match st.repr(ct) {
+    match st.subst.repr(ct) {
         TFn(ps, r) => {
             // a constructor's type parameters come from the expected type first
-            match (want, st.desc(callee), st.repr(r)) {
+            match (want, env.form(st.rewrites, callee), st.subst.repr(r)) {
                 (Some(w), EVar(_) | EField(..), TNamed(n, _)) if cx.enums.contains(n) => {
                     let _ = st.unify(r, w)
                 },
                 _ => {},
             }
-            let defaults = match st.desc(callee) {
+            let defaults = match env.form(st.rewrites, callee) {
                 EVar(n) if !fx.is_local(n) => cx.param_defaults.get(n) ?? [],
                 _ => [],
             }
@@ -1262,19 +1263,20 @@ fn check_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, callee: as
                 Some(a) => a,
             }
             // reordered by labels, or with defaults filled in: the call is rewritten
-            let labelled = args.any(|a| is_named(st, a)) || args2.len() != args.len()
-            let written = args.map(|a| unlabel(st, a))
+            let rw = st.rewrites
+            let labelled = args.any(|a| is_named(rw, a)) || args2.len() != args.len()
+            let written = args.map(|a| unlabel(rw, a))
             if ps.len() != args2.len() {
                 st.report(diag.error("E0107", sp, "this function takes {ps.len()} argument{env.plural(ps.len())} but {args2.len()} {env.was_were(args2.len())} supplied"))
                 check_args(mut st, cx, fx, args2)
             } else {
-                let foreign = match st.desc(callee) {
+                let foreign = match env.form(st.rewrites, callee) {
                     EVar(n) => !fx.is_local(n) && cx.foreign_fns.contains(n),
                     _ => false,
                 }
                 let ps = if foreign { callback_params(st, cx, fx, args2, ps) } else { ps }
                 // a function parameter passed on: pure if the callee is, there
-                let passed_to = match st.desc(callee) {
+                let passed_to = match env.form(st.rewrites, callee) {
                     EVar(g) if !foreign && !fx.is_local(g) && cx.fns.contains(g) => Some(g),
                     _ => None,
                 }
@@ -1283,7 +1285,7 @@ fn check_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, callee: as
                         check_fn_args(mut st, cx, fx, passed_to, g, callee.span, cx.param_names.get(g) ?? [], cx.param_muts.get(g) ?? [], args2, ps)
                     },
                     None => {
-                        let callee_name = match st.desc(callee) {
+                        let callee_name = match env.form(st.rewrites, callee) {
                             EVar(n) => n,
                             _ => "",
                         }
@@ -1305,7 +1307,7 @@ fn check_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, callee: as
                 if foreign {
                     check_callbacks(mut st, cx, fx, args2, ps)
                     // a Foreign narrowed here to other libraries: the call would panic
-                    match (ps, args2, st.desc(callee)) {
+                    match (ps, args2, env.form(st.rewrites, callee)) {
                         ([TCap("Foreign"), ..], [a, ..], EVar(n)) => match (cx.foreign_libs.get(n), known_foreign(st, fx, a)) {
                             (Some(lib), Some(s)) if !s.contains(lib) && !s.contains("*") => {
                                 let grants = if s.is_empty() { "no library" } else { "only " + s.map(|l| "`" + l + "`").join(", ") }
@@ -1349,12 +1351,12 @@ fn check_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, callee: as
 // variable bound to one, or `x.only("lib")`. None when it is not known
 // here.
 fn known_foreign(st: env.State, fx: env.Fx, e: ast.Expr) -> Option[List[Str]] {
-    match st.desc(e) {
+    match env.form(st.rewrites, e) {
         EVar(m) => match fx.find_var(m) {
             Some(v) => st.foreign_known.find(|k| k.0 == (m, v.span)).map(|k| k.1),
             None => None,
         },
-        EMethod(r, "only", _, [arg]) => match (st.repr(st.type_of(r)), st.desc(arg)) {
+        EMethod(r, "only", _, [arg]) => match (st.subst.repr(st.type_of(r)), env.form(st.rewrites, arg)) {
             (TCap("Foreign"), EStr([SPLit(lib)])) => match known_foreign(st, fx, r) {
                 Some(s) => Some(if lib == "*" { s } else if s.contains(lib) || s.contains("*") { [lib] } else { [] }),
                 None => if lib == "*" { None } else { Some([lib]) },
@@ -1376,7 +1378,7 @@ fn callback_params(st: env.State, cx: env.Cx, fx: env.Fx, args: List[ast.Expr], 
     }
     args.zip(ps).map(|x| {
         let (a, p) = x
-        match (st.repr(p), st.desc(a)) {
+        match (st.subst.repr(p), env.form(st.rewrites, a)) {
             (TFn(cps, r), EVar(m)) if !fx.is_local(m) => match cx.fns.get(m) {
                 Some(s) => match s.params {
                     [TCap("Foreign"), ..rest] if rest.len() == cps.len() => TFn([TCap("Foreign")] + cps, r),
@@ -1393,9 +1395,9 @@ fn callback_params(st: env.State, cx: env.Cx, fx: env.Fx, args: List[ast.Expr], 
 // arguments alone, so it has nowhere to keep a closure's captured values.
 fn check_callbacks(mut st: env.State, cx: env.Cx, fx: env.Fx, args: List[ast.Expr], ps: List[types.Ty]) {
     for (a, p) in args.zip(ps) {
-        match st.repr(p) {
+        match st.subst.repr(p) {
             TFn(..) => {
-                let named = match st.desc(a) {
+                let named = match env.form(st.rewrites, a) {
                     EVar(m) => !fx.is_local(m) && (cx.fns.get(m).map(|s| s.gen.is_empty()) ?? false),
                     _ => false,
                 }
@@ -1412,7 +1414,7 @@ fn check_callbacks(mut st: env.State, cx: env.Cx, fx: env.Fx, args: List[ast.Exp
 // ---------- fields and methods ----------
 
 fn check_field(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: ast.Expr, name: Str, nsp: ast.Span) -> types.Ty {
-    match st.desc(recv) {
+    match env.form(st.rewrites, recv) {
         EVar(en) if !fx.is_local(en) && cx.enums.contains(en) => {
             let vs = cx.variants.get(en) ?? []
             if vs.any(|v| v.0 == name) {
@@ -1432,7 +1434,7 @@ fn check_field(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: ast
 // `recv.name` where `recv` is checked and has type `t`.
 fn field_of(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: ast.Expr, t: types.Ty, name: Str, nsp: ast.Span) -> types.Ty {
     let arity = method_arity(mut st, cx, nsp.file, t, name)
-    let rt = st.repr(t)
+    let rt = st.subst.repr(t)
     match rt {
         TNamed(n, args) if cx.sfields.contains(n) => {
             match promote(cx, true, n, name) {
@@ -1518,7 +1520,7 @@ fn method_arity(mut st: env.State, cx: env.Cx, file: Int, t: types.Ty, name: Str
         },
         None => {},
     }
-    let rt = st.repr(t)
+    let rt = st.subst.repr(t)
     let arity = match rt {
         TNamed(n, _) if cx.fns.contains(n + "::" + name) && builtins.type_name(rt).is_none() => cx.fns.get(n + "::" + name).map(|s| s.params.len() - 1),
         TDyn(i, a) => iface_methods(st, cx, env.Bound { iface: i, args: a }).find(|m| m.name == name).map(|m| m.params.len()),
@@ -1537,7 +1539,7 @@ fn method_arity(mut st: env.State, cx: env.Cx, file: Int, t: types.Ty, name: Str
         },
         // they change the receiver
         t if builtins.mutator(name, t) => None,
-        _ => builtins.find(rt, TErr, name).map(|m| m.params.len()),
+        _ => st.find_builtin(rt, TErr, name).map(|m| m.params.len()),
     }
     arity
 }
@@ -1548,8 +1550,8 @@ fn mut_method(mut st: env.State, cx: env.Cx, file: Int, t: types.Ty, name: Str) 
     let key = builtin_method(mut st, cx, t, name, file)
     match key {
         Some(k) => cx.mut_self(k),
-        None => match st.repr(t) {
-            TNamed(n, _) if builtins.type_name(st.repr(t)).is_none() => cx.mut_self(n + "::" + name),
+        None => match st.subst.repr(t) {
+            TNamed(n, _) if builtins.type_name(st.subst.repr(t)).is_none() => cx.mut_self(n + "::" + name),
             TDyn(i, a) => iface_methods(st, cx, env.Bound { iface: i, args: a }).any(|m| m.name == name) && cx.iface_takes_mut_self(i, name),
             TParam(g) => match bounds_of(st, g).find(|b| iface_methods(st, cx, b).any(|m| m.name == name)) {
                 Some(b) => cx.iface_takes_mut_self(b.iface, name),
@@ -1570,8 +1572,8 @@ fn method_muts(mut st: env.State, cx: env.Cx, file: Int, t: types.Ty, name: Str)
     let key = builtin_method(mut st, cx, t, name, file)
     match key {
         Some(k) => of_key(k),
-        None => match st.repr(t) {
-            TNamed(n, _) if builtins.type_name(st.repr(t)).is_none() => of_key(n + "::" + name),
+        None => match st.subst.repr(t) {
+            TNamed(n, _) if builtins.type_name(st.subst.repr(t)).is_none() => of_key(n + "::" + name),
             TDyn(i, a) => match iface_methods(st, cx, env.Bound { iface: i, args: a }).find(|m| m.name == name) {
                 Some(m) => mut_flags(st, m.params),
                 None => [],
@@ -1627,7 +1629,7 @@ fn method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: as
 // The method `name` that file `file` added to built-in type `t`, if any;
 // one of the built-in methods written in Limen counts as used.
 fn builtin_method(mut st: env.State, cx: env.Cx, t: types.Ty, name: Str, file: Int) -> Option[Str] {
-    let tn = match builtins.type_name(st.repr(t)) {
+    let tn = match builtins.type_name(st.subst.repr(t)) {
         Some(tn) => tn,
         None => {
             return None
@@ -1656,7 +1658,7 @@ pub fn iface_methods(st: env.State, cx: env.Cx, b: env.Bound) -> List[env.IfaceM
     match cx.iface_gen.get(b.iface) {
         Some(gs) if !gs.is_empty() && gs.len() == b.args.len() => {
             let inst = gs.zip(b.args)
-            ms.map(|m| { m with params: m.params.map(|p| st.subst(inst, p)), ret: st.subst(inst, m.ret) })
+            ms.map(|m| { m with params: m.params.map(|p| st.subst.subst(inst, p)), ret: st.subst.subst(inst, m.ret) })
         },
         _ => ms,
     }
@@ -1740,7 +1742,7 @@ fn embed_path(mut st: env.State, cx: env.Cx, recv: ast.Expr, rt: types.Ty, path:
     let mut x = recv
     let mut t = rt
     for fld in path {
-        let ft = match st.repr(t) {
+        let ft = match st.subst.repr(t) {
             TNamed(n, args) if cx.sfields.contains(n) => struct_fields(st, cx, n, args).find(|f| f.0 == fld).map(|f| f.1) ?? TErr,
             _ => TErr,
         }
@@ -1765,7 +1767,7 @@ fn ambiguous(mut st: env.State, sp: ast.Span, n: Str, name: Str, paths: List[Lis
 // ---------- method calls ----------
 
 fn check_method(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: ast.Expr, name: Str, nsp: ast.Span, args: List[ast.Expr]) -> types.Ty {
-    let handle = match st.desc(recv) {
+    let handle = match env.form(st.rewrites, recv) {
         EVar(g) => match fx.lookup(g) {
             Some((v, crossed)) if v.kind == KGroup => Some((g, v, crossed)),
             _ => None,
@@ -1779,7 +1781,7 @@ fn check_method(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: as
         },
     }
     st.set_type(recv, v.ty)
-    let t = match st.repr(v.ty) {
+    let t = match st.subst.repr(v.ty) {
         TGroup(t) => t,
         _ => TErr,
     }
@@ -1793,7 +1795,7 @@ fn check_method(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: as
             // others share one type
             let r = st.fresh()
             expect(mut st, cx, fx, a, TFn([], r))
-            match st.repr(r) {
+            match st.subst.repr(r) {
                 TUnit => {
                     st.rewrite(e, EMethod(recv, "#go", nsp, args))
                 },
@@ -1849,19 +1851,19 @@ fn method_args(mut st: env.State, cx: env.Cx, fx: env.Fx, key: Str, name: Str, n
 // `rt`: the receiver's type, when `recv` is already checked
 fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: ast.Expr, name: Str, nsp: ast.Span, args: List[ast.Expr], rt: Option[types.Ty]) -> types.Ty {
     let rt = match rt {
-        Some(t) => st.repr(t),
-        None => match st.desc(recv) {
+        Some(t) => st.subst.repr(t),
+        None => match env.form(st.rewrites, recv) {
             // checked again: a table test's cases share one body, so the
             // receiver of a `mut self` method is already wrapped by the
             // first check
             EMut(x) => {
                 let t = check_expr(mut st, cx, fx, x)
                 st.set_type(recv, t)
-                st.repr(t)
+                st.subst.repr(t)
             },
             _ => {
                 let t = check_expr(mut st, cx, fx, recv)
-                st.repr(t)
+                st.subst.repr(t)
             },
         },
     }
@@ -1870,7 +1872,7 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
         TNamed("Result", _) if name == "map_err" => {
             // the old name still works, with a warning and a fix that renames it
             st.report(diag.warning("W0001", nsp, "`map_err` is now called `map_error`").fix("rename it to `map_error`", nsp, "map_error"))
-            match st.desc(e) {
+            match env.form(st.rewrites, e) {
                 EMethod(r, _, msp, a) => {
                     st.rewrite(e, EMethod(r, "map_error", msp, a))
                 },
@@ -1880,8 +1882,9 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
         },
         _ => {},
     }
-    let labelled = args.any(|a| is_named(st, a))
-    let written = [recv] + args.map(|a| unlabel(st, a))
+    let rw = st.rewrites
+    let labelled = args.any(|a| is_named(rw, a))
+    let written = [recv] + args.map(|a| unlabel(rw, a))
     match rt {
         TErr => {
             check_args(mut st, cx, fx, args)
@@ -2015,8 +2018,9 @@ fn bound_method(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: as
                 Some(ns) => Ok(ns),
                 None => Err(""),
             }
-            let labelled = args.any(|a| is_named(st, a))
-            let written = [recv] + args.map(|a| unlabel(st, a))
+            let rw = st.rewrites
+            let labelled = args.any(|a| is_named(rw, a))
+            let written = [recv] + args.map(|a| unlabel(rw, a))
             // `mut self`: the receiver is a place the caller may change
             mut_receiver_if(mut st, cx, fx, cx.iface_takes_mut_self(b, name), recv)
             let ordered = method_args(mut st, cx, fx, "", name, nsp, names, [], args, m.params)
@@ -2050,14 +2054,14 @@ fn bound_method(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: as
 // A built-in method: `xs.len()`, `s.split(",")`, `net.get(url)`, ...
 fn builtin_method_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: ast.Expr, rt: types.Ty, name: Str, nsp: ast.Span, args: List[ast.Expr]) -> types.Ty {
     let u = st.fresh()
-    let ms = builtins.methods(rt, u)
     let option_or_result = match rt {
         TNamed("Option" | "Result", _) => true,
         _ => false,
     }
-    let m = match ms.find(|x| x.name == name) {
+    let m = match st.find_builtin(rt, u, name) {
         Some(m) => m,
         None => {
+            let ms = builtins.methods(rt, u)
             if name == "unwrap_or" && option_or_result {
                 // `x.unwrap_or(d)` is written `x ?? d`
                 let mut d = diag.error("E0105", nsp, "there is no `unwrap_or`; write `value ?? default`").note("`??` gives the value inside a `Some` or `Ok`, or the default otherwise, evaluating the default only then")
@@ -2178,12 +2182,12 @@ fn builtin_method_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, r
     }
     match (name, rt) {
         ("sort", TList(a)) => match unordered(st, cx, a) {
-            Some(_) if st.held(st.repr(a)).is_some() => {
+            Some(_) if st.held(st.subst.repr(a)).is_some() => {
                 refuse_compare(mut st, nsp, "sort", a)
             },
             Some(t) => {
                 let shown = match st.subst.fn_via(a) {
-                    Some(path) => "`{st.show(st.repr(a))}` (it holds a function through `{path}`)",
+                    Some(path) => "`{st.show(st.subst.repr(a))}` (it holds a function through `{path}`)",
                     None => "`{st.show(t)}`",
                 }
                 let d = diag.error("E0201", nsp, "`List[{st.show(a)}]` cannot be sorted: {shown} has no order").note("numbers, strings, Bool, and lists, tuples, structs and enums of them are ordered; to sort by a key use `xs.sort_by(key)`, for another order `list.sort_by(xs, less)`")
@@ -2232,7 +2236,7 @@ fn user_methods(cx: env.Cx, n: Str) -> List[Str] {
 fn with_default(st: env.State, cx: env.Cx, e: ast.Expr, recv: ast.Expr, dflt: ast.Expr) -> Str {
     let src = cx.text_of(recv.span.file)
     let text = |sp: ast.Span| if sp.hi <= src.len() { src.slice(sp.lo, sp.hi) } else { "" }
-    let simple = |x: ast.Expr| match st.desc(x) {
+    let simple = |x: ast.Expr| match env.form(st.rewrites, x) {
         EBin(..) | EIf(..) | EMatch(..) | EClosure(..) => false,
         _ => true,
     }
@@ -2256,7 +2260,7 @@ fn unordered(st: env.State, cx: env.Cx, t: types.Ty) -> Option[types.Ty] {
 pub fn unordered_why(st: env.State, cx: env.Cx, t: types.Ty) -> Option[Str] {
     unordered(st, cx, t).map(|u| {
         let shown = match st.subst.fn_via(t) {
-            Some(path) => "`{st.show(st.repr(t))}` (it holds a function through `{path}`)",
+            Some(path) => "`{st.show(st.subst.repr(t))}` (it holds a function through `{path}`)",
             None => "`{st.show(u)}`",
         }
         "{shown} has no order: numbers, strings, Bool, and lists, tuples, structs and enums of them are ordered"
@@ -2274,7 +2278,7 @@ pub fn unkeyable(st: env.State, cx: env.Cx, t: types.Ty) -> Option[types.Ty] {
 // lists and arrays when their items are. `seen` holds the structs and enums
 // already entered, so a recursive type is entered once.
 fn first_in_way(st: env.State, cx: env.Cx, t: types.Ty, keys: Bool, seen: List[Str]) -> (Option[types.Ty], List[Str]) {
-    let rt = st.repr(t)
+    let rt = st.subst.repr(t)
     match rt {
         TInt | TStr | TBytes | TBool | TFixed(_, _) | TVar(_) | TErr => (None, seen),
         TFloat | TUnit if !keys => (None, seen),
@@ -2289,12 +2293,12 @@ fn first_in_way(st: env.State, cx: env.Cx, t: types.Ty, keys: Bool, seen: List[S
             let parts = match cx.structs.get(n) {
                 Some(s) => {
                     let inst = s.generics.zip(args)
-                    (cx.sfields.get(n) ?? []).map(|f| st.subst(inst, f.1))
+                    (cx.sfields.get(n) ?? []).map(|f| st.subst.subst(inst, f.1))
                 },
                 None => match cx.enums.get(n) {
                     Some(en) => {
                         let inst = en.generics.zip(args)
-                        (cx.variants.get(n) ?? []).flat_map(|v| v.1.map(|p| st.subst(inst, p)))
+                        (cx.variants.get(n) ?? []).flat_map(|v| v.1.map(|p| st.subst.subst(inst, p)))
                     },
                     None => {
                         return (Some(rt), seen)
@@ -2315,7 +2319,7 @@ fn first_in_way(st: env.State, cx: env.Cx, t: types.Ty, keys: Bool, seen: List[S
 }
 
 fn check_place(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) {
-    match st.desc(e) {
+    match env.form(st.rewrites, e) {
         EVar(n) => match fx.lookup(n) {
             Some((_, true)) => {
                 st.report(diag.error("E0205", e.span, "cannot modify `{n}` inside a closure").note("closures capture variables by value; return the new value from the closure instead"))
@@ -2350,11 +2354,11 @@ fn check_place(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) {
 // an assignment (`assign`) or a `mut` argument, after it is checked. A byte
 // of Bytes is assigned to, but is not a place to pass.
 fn check_target(mut st: env.State, lhs: ast.Expr, assign: Bool) {
-    match st.desc(lhs) {
+    match env.form(st.rewrites, lhs) {
         EBlock(_) => {
             st.report(diag.error("E0209", lhs.span, "a method cannot be assigned to"))
         },
-        EIndex(b, _) if st.repr(st.type_of(b)) == TBytes && !assign => {
+        EIndex(b, _) if st.subst.repr(st.type_of(b)) == TBytes && !assign => {
             let d = diag.error("E0209", lhs.span, "a byte of `Bytes` cannot be passed as `mut`").note("assign it instead: `b[i] = x`")
             st.report(d)
         },
@@ -2378,7 +2382,7 @@ fn check_fn_args(mut st: env.State, cx: env.Cx, fx: env.Fx, passed_to: Option[St
             n => "its parameter `{n}`",
         }
         let m = muts.get(k) ?? false
-        match st.desc(a) {
+        match env.form(st.rewrites, a) {
             EMut(x) => {
                 if m {
                     check_mut_arg(mut st, cx, fx, a, x, p)
@@ -2469,7 +2473,7 @@ fn mut_receiver_if(mut st: env.State, cx: env.Cx, fx: env.Fx, is_mut: Bool, recv
     if !is_mut {
         return
     }
-    match st.desc(recv) {
+    match env.form(st.rewrites, recv) {
         // checked again: a table test's cases share one body, so the first
         // check already wrapped it
         EMut(x) => {
@@ -2499,7 +2503,7 @@ enum PStep {
 
 // The path of a `mut` place: its root variable, then its steps.
 fn place_path(st: env.State, e: ast.Expr) -> Option[(Str, List[PStep])] {
-    match st.desc(e) {
+    match env.form(st.rewrites, e) {
         EVar(n) => Some((n, [])),
         EField(a, n, _) => place_path(st, a).map(|p| (p.0, p.1 + [PName(n)])),
         EIndex(a, _) => place_path(st, a).map(|p| (p.0, p.1 + [PAny])),
@@ -2532,8 +2536,8 @@ fn overlaps(a: (Str, List[PStep]), b: (Str, List[PStep])) -> Bool {
 
 // The expressions directly inside `e`, in its form now; none for a
 // closure.
-fn expr_kids(st: env.State, e: ast.Expr) -> List[ast.Expr] {
-    match st.desc(e) {
+fn expr_kids(rw: Map[Int, ast.ExprDesc], e: ast.Expr) -> List[ast.Expr] {
+    match env.form(rw, e) {
         EInt(_) | EFloat(_) | EBool(_) | EUnit | EVar(_) | EClosure(..) => [],
         EStr(parts) => parts.flat_map(|part| match part {
             SPExpr(x) => [x],
@@ -2575,16 +2579,16 @@ fn place_at(st: env.State, x: ast.Expr, written: Bool) -> List[Changed] {
 }
 
 fn changes_receiver(st: env.State, r: ast.Expr, m: Str) -> Bool {
-    builtins.mutator(m, st.repr(st.type_of(r)))
+    builtins.mutator(m, st.subst.repr(st.type_of(r)))
 }
 
 // The places call `e` changes itself, in written order.
 fn own_places(st: env.State, e: ast.Expr) -> List[Changed] {
-    let muts = |xs: List[ast.Expr]| xs.flat_map(|x| match st.desc(x) {
+    let muts = |xs: List[ast.Expr]| xs.flat_map(|x| match env.form(st.rewrites, x) {
         EMut(_) => place_at(st, x, true),
         _ => [],
     })
-    match st.desc(e) {
+    match env.form(st.rewrites, e) {
         ECall(_, args) => muts(args),
         EMethod(r, m, _, args) => if changes_receiver(st, r, m) { place_at(st, r, false) + muts(args) } else { muts([r] + args) },
         _ => [],
@@ -2593,9 +2597,9 @@ fn own_places(st: env.State, e: ast.Expr) -> List[Changed] {
 
 // What is inside the parts of a call: the indexes of a `mut` place, the
 // whole of anything else.
-fn inside_parts(st: env.State, xs: List[ast.Expr]) -> List[ast.Expr] {
-    xs.flat_map(|x| match st.desc(x) {
-        EMut(p) => expr_kids(st, p),
+fn inside_parts(rw: Map[Int, ast.ExprDesc], xs: List[ast.Expr]) -> List[ast.Expr] {
+    xs.flat_map(|x| match env.form(rw, x) {
+        EMut(p) => expr_kids(rw, p),
         _ => [x],
     })
 }
@@ -2604,14 +2608,14 @@ fn inside_parts(st: env.State, xs: List[ast.Expr]) -> List[ast.Expr] {
 // those a call between `e` and them already refuses, `above` being the
 // places those calls change themselves.
 fn changed_in(st: env.State, above: List[Changed], e: ast.Expr) -> List[Changed] {
-    match st.desc(e) {
+    match env.form(st.rewrites, e) {
         EClosure(..) => [],
         ECall(..) | EMethod(..) => {
             let own = own_places(st, e)
             let outer = own + above
-            own.filter(|c| !above.any(|a| clash(c, a))) + inside_parts(st, expr_kids(st, e)).flat_map(|k| changed_in(st, outer, k))
+            own.filter(|c| !above.any(|a| clash(c, a))) + inside_parts(st.rewrites, expr_kids(st.rewrites, e)).flat_map(|k| changed_in(st, outer, k))
         },
-        _ => expr_kids(st, e).flat_map(|k| changed_in(st, above, k)),
+        _ => expr_kids(st.rewrites, e).flat_map(|k| changed_in(st, above, k)),
     }
 }
 
@@ -2628,14 +2632,14 @@ fn block_assigns(st: env.State, b: ast.Block) -> List[(ast.Span, (Str, List[PSte
 // The places assigned inside `e`, outside closures: those of the blocks
 // directly in it, then those of the expressions inside it.
 fn assigned_in(st: env.State, e: ast.Expr) -> List[(ast.Span, (Str, List[PStep]))] {
-    let here = match st.desc(e) {
+    let here = match env.form(st.rewrites, e) {
         EClosure(..) => {
             return []
         },
         EBlock(b) | EIf(_, b, _) | EGroup(_, _, _, b) => block_assigns(st, b),
         _ => [],
     }
-    here + expr_kids(st, e).flat_map(|k| assigned_in(st, k))
+    here + expr_kids(st.rewrites, e).flat_map(|k| assigned_in(st, k))
 }
 
 // E0214: the `mut` places of one call, `changed` (the receiver of `push`
@@ -2647,10 +2651,16 @@ fn mut_overlap(mut st: env.State, changed: Option[ast.Expr], parts: List[ast.Exp
         Some(r) => place_at(st, r, false),
         None => [],
     }
-    let own = first + parts.flat_map(|x| match st.desc(x) {
-        EMut(_) => place_at(st, x, true),
-        _ => [],
-    })
+    // a loop, not a closure over `st`: every call's arguments come here
+    let mut own = first
+    for x in parts {
+        match env.form(st.rewrites, x) {
+            EMut(_) => {
+                own = own + place_at(st, x, true)
+            },
+            _ => {},
+        }
+    }
     let mut seen: List[Changed] = []
     for c in own {
         if seen.any(|q| clash(c, q)) {
@@ -2665,14 +2675,14 @@ fn mut_overlap(mut st: env.State, changed: Option[ast.Expr], parts: List[ast.Exp
         Some(r) => [r] + parts,
         None => parts,
     }
-    for c in inside_parts(st, whole).flat_map(|k| changed_in(st, [], k)) {
+    for c in inside_parts(st.rewrites, whole).flat_map(|k| changed_in(st, [], k)) {
         if own.any(|o| clash(c, o)) {
             st.report(diag.error("E0214", c.at, "this changes a value that the enclosing call also takes as `mut`").note("make that call first, on its own line, and pass its result"))
         }
     }
     // an assignment in another argument would change the place the callee
     // is given, or what the caller reads back
-    for a in inside_parts(st, whole).flat_map(|k| assigned_in(st, k)) {
+    for a in inside_parts(st.rewrites, whole).flat_map(|k| assigned_in(st, k)) {
         if own.any(|o| o.written && overlaps(a.1, o.path)) {
             st.report(diag.error("E0214", a.0, "this assigns a value that the enclosing call also takes as `mut`").note("assign it before the call, on its own line"))
         }
@@ -2680,14 +2690,15 @@ fn mut_overlap(mut st: env.State, changed: Option[ast.Expr], parts: List[ast.Exp
     // an index of a `mut` place assigning a variable another index of it
     // reads: the backends would find different places
     for x in parts {
-        match st.desc(x) {
+        match env.form(st.rewrites, x) {
             EMut(p) => {
-                let ixs = place_indexes(st, p)
+                let ixs = place_indexes(st.rewrites, p)
+                let rw = st.rewrites
                 for (k, i) in ixs.with_index() {
                     for a in assigned_in(st, i) {
                         let (sp, path) = a
                         let name = path.0
-                        if ixs.with_index().any(|m| m.0 != k && reads(st, name, m.1)) {
+                        if ixs.with_index().any(|m| m.0 != k && reads(rw, name, m.1)) {
                             st.report(diag.error("E0214", sp, "this assigns a variable that another index of the same `mut` place reads").note("assign it before the call, on its own line"))
                         }
                     }
@@ -2699,35 +2710,35 @@ fn mut_overlap(mut st: env.State, changed: Option[ast.Expr], parts: List[ast.Exp
 }
 
 // The indexes and keys of a place, in written order.
-fn place_indexes(st: env.State, e: ast.Expr) -> List[ast.Expr] {
-    match st.desc(e) {
-        EField(a, _, _) | EMut(a) => place_indexes(st, a),
-        EIndex(a, i) => place_indexes(st, a) + [i],
+fn place_indexes(rw: Map[Int, ast.ExprDesc], e: ast.Expr) -> List[ast.Expr] {
+    match env.form(rw, e) {
+        EField(a, _, _) | EMut(a) => place_indexes(rw, a),
+        EIndex(a, i) => place_indexes(rw, a) + [i],
         _ => [],
     }
 }
 
 // Does `e` read variable `n` outside closures?
-fn reads(st: env.State, n: Str, e: ast.Expr) -> Bool {
-    let here = match st.desc(e) {
+fn reads(rw: Map[Int, ast.ExprDesc], n: Str, e: ast.Expr) -> Bool {
+    let here = match env.form(rw, e) {
         EVar(m) => m == n,
         _ => false,
     }
-    here || expr_kids(st, e).any(|k| reads(st, n, k))
+    here || expr_kids(rw, e).any(|k| reads(rw, n, k))
 }
 
 // ---------- `?`, operators, closures, literals ----------
 
 // Can errors of type `e` become `dyn Error`? None if so, else why not.
 fn error_conversion(mut st: env.State, cx: env.Cx, e: types.Ty) -> Option[Str] {
-    match st.repr(e) {
+    match st.subst.repr(e) {
         TDyn("Error", []) | TErr | TStr | TNamed("IoError", _) => None,
         TVar(_) => {
             let _ = st.unify(e, TDyn("Error", []))
             None
         },
         TNamed(n, _) if (cx.structs.contains(n) || cx.enums.contains(n)) && n != "Option" && n != "Result" => {
-            let ct = st.repr(e)
+            let ct = st.subst.repr(e)
             match st.held(ct) {
                 Some(h) => {
                     return Some(h)
@@ -2764,7 +2775,7 @@ fn check_try(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr, context: Op
 }
 
 fn is_dyn_error(st: env.State, t: types.Ty) -> Bool {
-    match st.repr(t) {
+    match st.subst.repr(t) {
         TDyn("Error", []) => true,
         _ => false,
     }
@@ -2785,7 +2796,7 @@ fn with_context(mut st: env.State, cx: env.Cx, fx: env.Fx, context: Option[ast.E
         Some(c) => c,
     }
     expect(mut st, cx, fx, c, TStr)
-    match st.repr(fx.ret) {
+    match st.subst.repr(fx.ret) {
         TNamed("Result", [_, fe]) if is_dyn_error(st, fe) => {},
         TNamed("Result", [_, fe]) => {
             let d = diag.error("E0202", sp, "`?` with context returns a `dyn Error`, but this function returns errors of type `{st.show(fe)}`")
@@ -2808,7 +2819,7 @@ fn check_try_ok(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr, context:
         st.report(diag.error("E0311", sp, "`?` cannot leave a `group` block early; every task must finish first").note("handle the error inside the task, or after the group returns its results"))
     }
     let t = check_expr(mut st, cx, fx, x)
-    match st.repr(t) {
+    match st.subst.repr(t) {
         TErr => {
             match context {
                 Some(c) => {
@@ -2820,7 +2831,7 @@ fn check_try_ok(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr, context:
         },
         TNamed("Result", [a, e]) => {
             let ctxd = with_context(mut st, cx, fx, context, sp)
-            match st.repr(fx.ret) {
+            match st.subst.repr(fx.ret) {
                 TNamed("Result", [_, fe]) if is_dyn_error(st, fe) || ctxd => {
                     if is_dyn_error(st, fe) {
                         let why = error_conversion(mut st, cx, e)
@@ -2869,7 +2880,7 @@ fn check_try_ok(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr, context:
             // with context, a None becomes an error whose message is the context
             let ctxd = with_context(mut st, cx, fx, context, sp)
             if !ctxd {
-                match st.repr(fx.ret) {
+                match st.subst.repr(fx.ret) {
                     TNamed("Option", _) | TErr => {},
                     TVar(_) => {
                         let v = st.fresh()
@@ -2925,7 +2936,7 @@ fn check_bin(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: ast.Ex
     let mut spine: List[(ast.BinOp, ast.Expr, ast.Expr, ast.Expr)] = []
     let mut left = a
     while true {
-        match st.desc(left) {
+        match env.form(st.rewrites, left) {
             EBin(op2, a2, b2) => {
                 spine.push((op2, a2, b2, left))
                 left = a2
@@ -2963,7 +2974,7 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: a
             TList(TInt)
         },
         // `opt ?? default`: the value inside, or the default when there is none
-        Else => match st.repr(ta) {
+        Else => match st.subst.repr(ta) {
             TNamed("Option", [t]) | TNamed("Result", [t, _]) => {
                 expect(mut st, cx, fx, b, t)
                 t
@@ -2985,10 +2996,10 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: a
         },
         _ => {
             // a literal on the left takes the right's type: `1 + x` with x a UInt8
-            let ta = match (st.desc(a), st.repr(ta)) {
+            let ta = match (env.form(st.rewrites, a), st.subst.repr(ta)) {
                 (EInt(_), TInt) => {
                     let tb = check_expr(mut st, cx, fx, b)
-                    match st.repr(tb) {
+                    match st.subst.repr(tb) {
                         TFixed(_, _) => {
                             expect(mut st, cx, fx, a, tb)
                             tb
@@ -3004,7 +3015,7 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: a
                     ta
                 },
             }
-            let t = st.repr(ta)
+            let t = st.subst.repr(ta)
             match op {
                 Add => match t {
                     TInt | TFloat | TStr | TBytes | TFixed(_, _) | TList(_) | TErr | TVar(_) => t,
@@ -3066,7 +3077,7 @@ fn bad_operands(mut st: env.State, sp: ast.Span, op: ast.BinOp, t: types.Ty) {
 }
 
 fn check_closure(mut st: env.State, cx: env.Cx, fx: env.Fx, ps: List[ast.ClosureParam], body: ast.Expr, want: Option[types.Ty]) -> types.Ty {
-    let (want_ps, want_ret) = match want.map(|w| st.repr(w)) {
+    let (want_ps, want_ret) = match want.map(|w| st.subst.repr(w)) {
         Some(TFn(wp, wr)) if wp.len() == ps.len() => (Some(wp), Some(wr)),
         _ => (None, None),
     }
@@ -3093,7 +3104,7 @@ fn check_closure(mut st: env.State, cx: env.Cx, fx: env.Fx, ps: List[ast.Closure
                 let t = st.resolve(cx, fx.genv, te)
                 t
             },
-            (None, Some(wp)) => match st.repr(wp[i]) {
+            (None, Some(wp)) => match st.subst.repr(wp[i]) {
                 TMut(a) => {
                     st.report(diag.error("E0201", p.span, "`{p.name}` is passed as `mut` here, so the closure declares it with its type: `mut {p.name}: {st.show(a)}`"))
                     TMut(a)
@@ -3106,7 +3117,7 @@ fn check_closure(mut st: env.State, cx: env.Cx, fx: env.Fx, ps: List[ast.Closure
             },
         }
         // a `mut` parameter is a variable the call's place backs
-        let (vty, mutable) = match st.repr(t) {
+        let (vty, mutable) = match st.subst.repr(t) {
             TMut(a) => (a, true),
             _ => (t, false),
         }
@@ -3140,7 +3151,7 @@ fn check_field_inits(mut st: env.State, cx: env.Cx, fx: env.Fx, name: Str, decl:
         match decl.find(|x| x.0 == f.name) {
             Some((_, ft)) => {
                 st.deprecated_use(cx, f.name, name + "." + f.name, f.span)
-                expect(mut st, cx, fx, f.value, st.subst(inst, ft))
+                expect(mut st, cx, fx, f.value, st.subst.subst(inst, ft))
             },
             None => {
                 let d = extra_notes(f.name).fold(diag.error("E0103", f.span, "struct `{name}` has no field `{f.name}`"), |d, n| d.note(n))
@@ -3192,7 +3203,7 @@ fn check_struct_lit(mut st: env.State, cx: env.Cx, fx: env.Fx, name: Str, nsp: a
 // `a?.b?.c` is not nested), otherwise the rest wrapped in Some.
 fn check_safe(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, base: ast.Expr, x: Str, rest: ast.Expr) -> types.Ty {
     let bt = check_expr(mut st, cx, fx, base)
-    let inner = match st.repr(bt) {
+    let inner = match st.subst.repr(bt) {
         TNamed("Option", [t]) => t,
         TErr => TErr,
         TVar(_) => {
@@ -3211,7 +3222,7 @@ fn check_safe(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, base: ast.
     }
     let inside = fx.push().bind(x, env.Var { ty: inner, mutable: false, span: base.span, kind: KPat })
     let rt = check_expr(mut st, cx, inside, rest)
-    match (st.repr(bt), st.repr(rt)) {
+    match (st.subst.repr(bt), st.subst.repr(rt)) {
         (TNamed("Option", _), TNamed("Option", _)) => {
             st.nested[e.id] = true
             rt
@@ -3226,7 +3237,7 @@ fn check_safe(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, base: ast.
 // replaced; the same field errors as a struct literal, minus "missing".
 fn check_with(mut st: env.State, cx: env.Cx, fx: env.Fx, base: ast.Expr, fields: List[ast.FieldInit], sp: ast.Span) -> types.Ty {
     let bt = check_expr(mut st, cx, fx, base)
-    match st.repr(bt) {
+    match st.subst.repr(bt) {
         TNamed(name, targs) if cx.sfields.contains(name) && !ast.is_tuple_name(name) => {
             let gen = cx.structs.get(name).map(|s| s.generics) ?? []
             check_field_inits(mut st, cx, fx, name, cx.sfields.get(name) ?? [], gen.zip(targs), fields, |_| [])
@@ -3355,7 +3366,7 @@ fn check_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: ast.Pat)
     match p.desc {
         PWild => fx,
         PBind(n) => bind(fx, n, t, p.span),
-        PInt(v) => match st.repr(t) {
+        PInt(v) => match st.subst.repr(t) {
             // a fixed-size integer matches literals that fit in it
             TFixed(sg, bits) => {
                 if !sg && v < 0 {
@@ -3381,7 +3392,7 @@ fn check_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: ast.Pat)
             st.unify_at(p.span, t, TBool)
             fx
         },
-        PTuple(ps) if ps.any(exhaust.is_rest) => match st.repr(t) {
+        PTuple(ps) if ps.any(exhaust.is_rest) => match st.subst.repr(t) {
             // `(a, ..)`: the tuple's size comes from its type
             TNamed(n, ts) if ast.is_tuple_name(n) => {
                 if ps.len() - 1 > ts.len() {
@@ -3467,7 +3478,7 @@ fn check_struct_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: a
         let ft = match decl.find(|x| x.0 == f.name) {
             Some((_, ft)) => {
                 st.deprecated_use(cx, f.name, name + "." + f.name, f.span)
-                st.subst(inst, ft)
+                st.subst.subst(inst, ft)
             },
             None => {
                 st.did_you_mean(diag.error("E0103", f.span, "struct `{name}` has no field `{f.name}`"), f.name, decl.map(|x| x.0))
@@ -3539,7 +3550,7 @@ fn binds_of(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, alt: ast.Pat
 }
 
 fn check_variant_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: ast.Pat, q: Option[Str], v: Str, args: List[ast.Pat]) -> env.Fx {
-    let rt = st.repr(t)
+    let rt = st.subst.repr(t)
     let en = match q {
         Some(e) => {
             if cx.enums.contains(e) {
@@ -3584,7 +3595,7 @@ fn check_variant_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: 
     let targs = st.fresh_list(gen.len())
     st.unify_at(p.span, t, TNamed(en, targs))
     let inst = gen.zip(targs)
-    let ptys = payload.map(|x| st.subst(inst, x))
+    let ptys = payload.map(|x| st.subst.subst(inst, x))
     let rest = args.any(exhaust.is_rest)
     let given = args.len() - (if rest { 1 } else { 0 })
     if (rest && given > ptys.len()) || (!rest && given != ptys.len()) {
@@ -3646,7 +3657,7 @@ fn check_select(mut st: env.State, cx: env.Cx, fx: env.Fx, arms: List[ast.SelArm
             },
             SelAfter(clock, ms) => {
                 let ct = check_expr(mut st, cx, fx, clock)
-                match st.repr(ct) {
+                match st.subst.repr(ct) {
                     TCap("Clock") | TErr => {},
                     TVar(_) => {
                         st.unify_at(clock.span, TCap("Clock"), ct)
@@ -3668,7 +3679,7 @@ fn check_select(mut st: env.State, cx: env.Cx, fx: env.Fx, arms: List[ast.SelArm
 // The element type of channel `ch`.
 fn chan_el(mut st: env.State, cx: env.Cx, fx: env.Fx, ch: ast.Expr) -> types.Ty {
     let ct = check_expr(mut st, cx, fx, ch)
-    match st.repr(ct) {
+    match st.subst.repr(ct) {
         TChan(el) => el,
         TErr => TErr,
         TVar(_) => {
@@ -3738,7 +3749,7 @@ fn check_stmt(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Stmt) -> (Bool, 
             }
             let k = tn.slice(6, tn.len()).parse_int() ?? 0
             let t = check_expr(mut st, cx, fx, e)
-            let t = match st.repr(t) {
+            let t = match st.subst.repr(t) {
                 TNamed(tn2, ts) if ast.is_tuple_name(tn2) && ts.len() == k => t,
                 TErr => TErr,
                 TVar(_) => {
@@ -3780,7 +3791,7 @@ fn check_stmt(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Stmt) -> (Bool, 
         },
         SAssign(lhs, rhs) => {
             check_place(mut st, cx, fx, lhs)
-            let is_group = match st.desc(lhs) {
+            let is_group = match env.form(st.rewrites, lhs) {
                 EVar(n) => match fx.lookup(n) {
                     Some((v, _)) => v.kind == KGroup,
                     None => false,
@@ -3825,7 +3836,7 @@ fn check_stmt(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Stmt) -> (Bool, 
         SLetPat(..) | SForPat(..) => panic("destructuring is expanded when modules load"),
         SFor(n, nsp, e, b) => {
             let t = check_expr(mut st, cx, fx, e)
-            let el = match st.repr(t) {
+            let el = match st.subst.repr(t) {
                 TList(a) | TArray(a, _) => a,
                 TErr => TErr,
                 TVar(_) => {
