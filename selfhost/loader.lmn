@@ -12,6 +12,7 @@ use diag
 use disk
 use embeds
 use forwarders
+use gitdeps
 use ids
 use package
 use parser
@@ -77,8 +78,9 @@ struct Loading {
 
 // Load the program whose main file is `path`, a path relative to
 // `place.cwd` inside what `fs` grants, or absolute. `std` holds the
-// standard library's sources (each file of src/std by name).
-pub fn load(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str) -> Program {
+// standard library's sources (each file of src/std by name); `git`, the
+// means to fetch git dependencies and keep limen.lock (selfhost/gitdeps.lmn).
+pub fn load(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git: Option[gitdeps.Git]) -> Program {
     let text = match fs.read(place.locate(path)) {
         Ok(text) => text,
         Err(e) => {
@@ -110,10 +112,24 @@ pub fn load(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str) -> Program
                     return failed(files, [diag.error("E0321", span, "embed root `{r}` is not a directory (looked for {full})")])
                 }
             }
-            for d in m.deps {
-                if d.git.is_some() {
-                    return failed(files, [diag.error("E0322", d.span, "cannot fetch dependency `{d.name}`: this loader does not fetch git dependencies")])
-                }
+            // git dependencies: fetched or found in the cache and checked
+            // against limen.lock, given the means to (the compiler);
+            // refused otherwise (the dump programs, which only read)
+            let m = match git {
+                Some(g) => match g.resolve(fs, place, m, files) {
+                    Ok(m) => m,
+                    Err((fs_files, d)) => {
+                        return failed(fs_files, [d])
+                    },
+                },
+                None => {
+                    for d in m.deps {
+                        if d.git.is_some() {
+                            return failed(files, [diag.error("E0322", d.span, "cannot fetch dependency `{d.name}`: this loader does not fetch git dependencies")])
+                        }
+                    }
+                    m
+                },
             }
             manifest = Some(m)
             root = paths.dirname(toml)
