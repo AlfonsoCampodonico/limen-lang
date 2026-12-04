@@ -314,7 +314,7 @@ fn tools() -> List[J] {
         tool(
             "limen_run",
             "Run a Limen program and return its exit status, stdout and stderr. The program gets no grants: only root.stdout, root.clock and root.rand work, and stdin is empty; file and network access are denied. Stops after timeout_seconds (default 10).",
-            [source, ("native", prop("boolean", "Compile to native code instead of interpreting (default false)")), timeout],
+            [source, ("native", prop("boolean", "Ignored: programs always run as native code now")), timeout],
             ["source"],
         ),
         tool(
@@ -322,7 +322,7 @@ fn tools() -> List[J] {
             "Run the `test \"name\" \{ ... }` blocks in a Limen program and report each result. A test that declares `(fs: Fs)` gets a fresh, empty temporary directory. A table test `test \"add\" for (a, b, want) in [(1, 2, 3)] \{ ... }` runs once per case, named by the case. With bench, also runs the `bench \"name\" \{ ... }` blocks natively and reports ns/op and allocs/op.",
             [
                 source,
-                ("native", prop("boolean", "Run natively (default false)")),
+                ("native", prop("boolean", "Ignored: tests always run as native code now")),
                 ("run", prop("string", "Only tests and benches whose name contains this text")),
                 ("bench", prop("boolean", "Also run the benchmarks, natively, for 200ms each (default false)")),
                 ("json", prop("boolean", "Report as JSON: \{tests: [\{name, ok, message?, where?, seconds}], benches: [\{name, ok, iterations, ns_per_op, allocs_per_op}], passed, failed, seconds}")),
@@ -439,7 +439,6 @@ exit \"$s\""
 }
 
 fn run_tool(sv: Server, name: Str, args: J, src: Str) -> J {
-    let native = is_true(member("native", args))
     let timeout = match member("timeout_seconds", args) {
         JInt(n) => n.min(60).max(1),
         _ => 10,
@@ -455,7 +454,7 @@ fn run_tool(sv: Server, name: Str, args: J, src: Str) -> J {
         let json = if is_true(member("json", args)) { ["--json"] } else { [] }
         ["test"] + run + bench + json
     }
-    let (status, o, e) = run_cli(sv, base + if native { ["--native"] } else { [] }, src, timeout)
+    let (status, o, e) = run_cli(sv, base, src, timeout)
     let head = match status {
         Some(n) => "exit {n}",
         None => "timed out after {timeout} s",

@@ -1,6 +1,6 @@
 // The compiler, written in Limen: `check`, `caps`, `build`, `fmt` and
 // `doc` as the OCaml compiler's bin/main.ml has them, with the same output
-// and exit codes. `build --tests` builds the test binary `limen test --native`
+// and exit codes. `build --tests` builds the test binary `limen test`
 // runs instead (`PROGRAM N` runs test N), which with `--emit-c` gives its
 // C, as selfhost/cdump does for the OCaml compiler.
 //
@@ -44,13 +44,13 @@ fn usage() -> Str {
     "limen: a small language where I/O needs a capability
 
 usage:
-  limen run FILE [--native] [--grant net=HOST[:PORT]|*]... [--grant fs=DIR[:ro]] [--grant listen=HOST:PORT]... [--grant env=NAME|*]... [--grant exec=PROGRAM[ ARGS|ARGS...]|*]... [--grant foreign=LIB[,LIB...]|*]... [--seed N] [--no-sandbox] [-- ARGS...]
+  limen run FILE [--interp] [--grant net=HOST[:PORT]|*]... [--grant fs=DIR[:ro]] [--grant listen=HOST:PORT]... [--grant env=NAME|*]... [--grant exec=PROGRAM[ ARGS|ARGS...]|*]... [--grant foreign=LIB[,LIB...]|*]... [--seed N] [--no-sandbox] [-- ARGS...]
   limen build FILE [-o OUT] [--dev] [--emit-c]
   limen check FILE [--json]
   limen caps FILE [--all] [--json]
   limen eval FILE [-- ARGS...]  (run FILE by interpreting it, as the playground does; this compiler only)
   limen explain CODE
-  limen test FILE [--native] [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
+  limen test FILE [--interp] [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
   limen fmt FILE... [--write | --check]
   limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]
   limen lsp                (language server on stdin/stdout)
@@ -63,6 +63,9 @@ usage:
 Stdout, Stderr, Stdin, Clock and Rand are always granted. Net, Fs, Listen, Env, Exec and Foreign exist only
 when granted, by --grant or by the [grants] table of limen.toml. --seed makes Rand repeatable; arguments after -- are root.args(). The process runs in an operating-system sandbox
 limited to those grants (macOS; Linux untested); --no-sandbox turns it off, for debugging.
+run and test build the program natively (a development build, kept in the cache) and run it. Without a C
+compiler, run interprets the program's IR as `eval` does. --interp runs the old interpreter instead, for
+this release only.
 "
 }
 
