@@ -300,8 +300,23 @@ kubeconfig.
   there with what `limen index entry` prints.
 - The self-hosted compiler as the default for `check`, `caps` and `build`,
   shipped as one generated C file, so building Limen needs only a C
-  compiler. Then decide whether the interpreter, formatter, language
-  server, `doc` and the MCP server move to Limen or stay in OCaml.
+  compiler. Done: `dev/compiler-c.sh` writes the compiler as one C file
+  and builds it with only a C compiler (CI does so on Linux and macOS
+  with no OCaml); a release ships it as `limen-VERSION.c.gz` and as
+  `bin/limen-compiler` beside `bin/limen`, and `limen` hands `check`,
+  `caps` and `build` to it (`LIMEN_COMPILER=ocaml` keeps them in
+  `limen`). The self-hosted compiler fetches git dependencies and keeps
+  limen.lock as the OCaml one does. Decided, for the rest of the OCaml
+  code: `fmt` moves to Limen first (text in, text out over the parser
+  the self-hosted compiler already has), then `doc`, then the MCP server
+  and the package index commands; `run` becomes a native development
+  build and run, and the OCaml interpreter is retired rather than
+  ported (`eval` already interprets the IR where there is no C
+  compiler); the language server stays in OCaml past 1.0, since it is
+  long-running and latency-bound and the self-hosted checker is about
+  4 times slower (0.45 s against 0.10 s on the compiler itself). When
+  those have moved, the Limen binary becomes `limen` and the OCaml one
+  only the language server.
 - A playground and short videos beside the book. The playground is done
   (shipped early, in 0.8.1, at book.limen-lang.org/play): the self-hosted compiler builds to WebAssembly
   (`dev/wasm/build.sh`, about 1.6 MB gzipped) and runs in node and in a
