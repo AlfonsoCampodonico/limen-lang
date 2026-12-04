@@ -82,7 +82,7 @@ fn err(code: Str, lo: Int, hi: Int, message: Str) -> LexError {
 // Where the text of a multi-line string opened at `i` starts: `i` is the
 // first of three quotes followed by nothing but spaces and tabs on their
 // line; -1 if they are not.
-fn ml_start(bs: List[Int], i: Int) -> Int {
+pub fn ml_start(bs: List[Int], i: Int) -> Int {
     let n = bs.len()
     if triple(bs, i) {
         let mut j = i + 3
@@ -155,7 +155,7 @@ fn utf8(cp: Int) -> List[Int] {
 
 // The index just past the raw string that starts at `i` (a backtick): the
 // next one; None at the end of input.
-fn skip_raw(bs: List[Int], i: Int) -> Option[Int] {
+pub fn skip_raw(bs: List[Int], i: Int) -> Option[Int] {
     let mut j = i + 1
     while j < bs.len() {
         if bs[j] == 96 {
@@ -169,7 +169,7 @@ fn skip_raw(bs: List[Int], i: Int) -> Option[Int] {
 // The index just past the string literal that starts at `i` (a quote),
 // following escapes, nested interpolations and multi-line strings; None at
 // the end of input.
-fn skip_string(bs: List[Int], i: Int) -> Option[Int] {
+pub fn skip_string(bs: List[Int], i: Int) -> Option[Int] {
     let first = ml_start(bs, i)
     if first >= 0 {
         return Some(skip_indent(bs, ml_close(bs, first)?) + 3)
@@ -446,9 +446,26 @@ fn after_dot(toks: List[Token], lo: Int) -> Bool {
 }
 
 pub fn lex(src: Str) -> Result[List[Token], LexError] {
+    let (toks, _) = lex_comments(src)?
+    Ok(toks)
+}
+
+// A `//` comment: where it starts and ends, and its text without the
+// spaces around it. `limen fmt` puts them back.
+pub struct Comment {
+    lo: Int,
+    hi: Int,
+    text: Str,
+}
+
+// The tokens of `src` and its comments, in order, as the OCaml lexer's
+// `comments` has them for a file (an interpolation's code, lexed apart,
+// adds none).
+pub fn lex_comments(src: Str) -> Result[(List[Token], List[Comment]), LexError] {
     let bs = src.bytes()
     let n = bs.len()
     let mut toks: List[Token] = []
+    let mut comments: List[Comment] = []
     let mut i = 0
     let mut nl = false
     while i < n {
@@ -460,9 +477,11 @@ pub fn lex(src: Str) -> Result[List[Token], LexError] {
             i = i + 1
         } else if c == 47 && i + 1 < n && bs[i + 1] == 47 {
             // a comment runs to the end of the line
+            let lo = i
             while i < n && bs[i] != 10 {
                 i = i + 1
             }
+            comments.push(Comment { lo, hi: i, text: src.slice(lo, i).trim() })
         } else if c == 48 && i + 1 < n && (bs[i + 1] == 120 || bs[i + 1] == 98) {
             // 0xff, 0b1010: a whole number in base 16 or 2, which must fit in Int
             let lo = i
@@ -624,7 +643,7 @@ pub fn lex(src: Str) -> Result[List[Token], LexError] {
         }
     }
     toks.push(Token { kind: End, lo: n, hi: n, nl })
-    Ok(toks)
+    Ok((toks, comments))
 }
 
 // The tokens of `src` as if it started at byte `base` of a larger text. The

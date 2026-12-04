@@ -1,0 +1,7 @@
+// `as "key"`, the form `@key("key")` replaced: fmt rewrites each one
+struct Pod {
+    api_version: Str as "apiVersion",
+    kind: Str,
+    meta_data: Str as "metadata"   // trailing
+    as: Int,
+}
