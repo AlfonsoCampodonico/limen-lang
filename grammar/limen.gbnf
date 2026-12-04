@@ -164,11 +164,11 @@ tclosure  ::= "{" ws ("|" ws (cparam (isep cparam)* ws)? "|" ws | "||" ws)? (stm
 group     ::= "group" sp1 ident (sp1 "interleaved")? (sp1 "until" sp1 expr)? sp block
 
 # `A | B`: an or-pattern; `..` (once per bracket, `..name` in a list) is the rest;
-# `p as name` names the whole value
+# `p as name` names the whole value; `()` is the unit value
 pattern ::= palt (ws "|" ws palt)* (sp1 "as" sp1 asname)?
 # the name `as` gives: any name but `_`
 asname  ::= [A-Za-z] [A-Za-z0-9_]* | "_" [A-Za-z0-9_]+
-palt    ::= "-"? int | plainstr | ident ("." ident)? (sp "(" ws pitems ws ")")? | spat | "(" ws pitems ws ")" | "[" ws pitems? ws "]"
+palt    ::= "-"? int | plainstr | ident ("." ident)? (sp "(" ws pitems ws ")")? | spat | "(" ws pitems? ws ")" | "[" ws pitems? ws "]"
 pitems  ::= pitem (isep pitem)* (ws ",")?
 pitem   ::= pattern | ".." (sp ident)?
 # a struct pattern: `Point { x, y: 0, .. }`, with `..` last
