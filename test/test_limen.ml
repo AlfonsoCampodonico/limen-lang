@@ -4205,7 +4205,7 @@ bench "boom" {
     (sprintf "%d %S" code o);
   let code, o, _ = cli [ "test"; table_file; "--run"; "nothing like this" ] in
   ok "cli-test-run-none" (code = 0 && o = "no tests match\n") o;
-  (* check, caps, build and fmt go to the compiler written in Limen when there is
+  (* check, caps, build, fmt and doc go to the compiler written in Limen when there is
      one (bin/main.ml's hand_off): a stand-in that prints what it was given
      shows the arguments, the grants, PWD and that its exit status is
      limen's; LIMEN_COMPILER=ocaml and usage errors stay in limen *)
@@ -4231,13 +4231,18 @@ bench "boom" {
       (fun args ->
         let code, o, _ = routed via args in
         ok ("cli-routed " ^ String.concat " " args) (code = 7 && o = handed args) (sprintf "%d %S" code o))
-      [ [ "check"; "a.lmn" ]; [ "check"; "--json"; "a.lmn" ]; [ "caps"; "a.lmn"; "--json" ]; [ "build"; "a.lmn"; "-o"; "out"; "--emit-c" ]; [ "fmt"; "a.lmn" ]; [ "fmt"; "--check"; "a.lmn"; "b.lmn" ]; [ "fmt"; "a.lmn"; "--write" ] ];
+      [ [ "check"; "a.lmn" ]; [ "check"; "--json"; "a.lmn" ]; [ "caps"; "a.lmn"; "--json" ]; [ "build"; "a.lmn"; "-o"; "out"; "--emit-c" ]; [ "fmt"; "a.lmn" ]; [ "fmt"; "--check"; "a.lmn"; "b.lmn" ]; [ "fmt"; "a.lmn"; "--write" ]; [ "doc"; "a.lmn" ]; [ "doc"; "--std"; "--html"; "-o"; "out.html" ]; [ "doc"; "json"; "--all" ] ];
     (* what limen itself answers: usage errors, the other commands, and
        everything with LIMEN_COMPILER=ocaml *)
     let code, _, e = routed via [ "build" ] in
     ok "cli-routed-usage" (code = 2 && String.starts_with ~prefix:"limen: build needs a FILE" e) e;
     let code, _, e = routed via [ "fmt"; "--check" ] in
     ok "cli-routed-usage-fmt" (code = 2 && String.starts_with ~prefix:"limen: fmt needs at least one FILE" e) e;
+    List.iter
+      (fun (args, prefix) ->
+        let code, _, e = routed via args in
+        ok ("cli-routed-usage " ^ String.concat " " args) (code = 2 && String.starts_with ~prefix e) e)
+      [ ([ "doc"; "--all" ], "limen: doc needs a FILE"); ([ "doc"; "a.lmn"; "-o" ], "limen: -o needs a file"); ([ "doc"; "--bogus"; "a.lmn" ], "limen: unknown doc option --bogus") ];
     let code, o, _ = routed via [ "explain"; "E0201" ] in
     ok "cli-routed-other" (code = 0 && String.starts_with ~prefix:"E0201: " o) o;
     Out_channel.with_open_bin (Filename.concat dir "a.lmn") (fun oc -> output_string oc "fn main() {}\n");

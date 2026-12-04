@@ -12,7 +12,9 @@
 # the same output, the same diagnostics on stderr and the same exit status
 # when there is no C; and programs built
 # by the Limen compiler run as those the OCaml compiler builds. `fmt`
-# (selfhost/fmt.lmn against src/fmt.ml) prints, checks and writes the same.
+# (selfhost/fmt.lmn against src/fmt.ml) prints, checks and writes the same,
+# and `doc` (selfhost/doc.lmn against src/doc.ml) writes the same Markdown
+# and HTML.
 #   sh selfhost/check.sh
 # They are compared on every .lmn file in the repository, on the edge cases
 # in selfhost/tests (the loader's in selfhost/tests/load, one directory
@@ -197,6 +199,18 @@ compare_fmt_write() {
   cat "$out/fw-want/$2" >> "$out/want"
   cat "$out/fw-got/$2" >> "$out/got"
   same "$1/$2 (fmt --write)"
+}
+
+# compare_doc DIR FILE: `doc`, `doc --all` and `doc --html` with both
+# (the Limen one through `limen`): stdout, stderr and exit status
+compare_doc() {
+  ok=0
+  for flag in "" --all --html; do
+    (cd "$1" && "$limen_abs" doc $flag "$2") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+    (cd "$1" && routed doc $flag "$2") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+    same "$1/$2 (doc $flag)" || ok=1
+  done
+  return $ok
 }
 
 # compare_dev_c DIR FILE: the C of a development build, with its `#line`
@@ -412,6 +426,21 @@ for args in "--check $fmt_cases" "$fmt_cases" "--write selfhost/tests/fmt/missin
 done
 echo "$((n - bad))/$n fmt command lines give the same results"
 [ "$bad" -eq 0 ] || failed=1
+check "files are documented the same" compare_doc -- $files selfhost/tests/*.lmn
+# the standard library, several modules at once, -o, and modules that
+# cannot be read or parsed
+n=0 bad=0
+for args in "--std" "--std --all" "--std --html" "json list --all --html" "selfhost/doc.lmn json -o $out/doc.out" "--html -o $out/doc.out selfhost/fmt.lmn" "json missing" "selfhost/tests/fmt" "examples/hello.lmn selfhost/tests/fmt/parse-error.lmn json"; do
+  n=$((n + 1))
+  rm -f "$out/doc.out"
+  "$limen_abs" doc $args > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+  if [ -f "$out/doc.out" ]; then cat "$out/doc.out" >> "$out/want"; rm "$out/doc.out"; fi
+  routed doc $args > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+  if [ -f "$out/doc.out" ]; then cat "$out/doc.out" >> "$out/got"; fi
+  same "doc $args" || bad=$((bad + 1))
+done
+echo "$((n - bad))/$n doc command lines give the same results"
+[ "$bad" -eq 0 ] || failed=1
 check "edge cases compile to the same development C" compare_dev_c -- $c_cases
 check "examples compile to the same development C" compare_dev_c -- $(ls examples/*.lmn)
 check "edge cases compile to the same profiled C" compare_profile_c -- $c_cases
@@ -460,6 +489,7 @@ if [ -d "$book" ]; then
   check "book examples give the same JSON" compare_json -- $examples
   check "book examples format the same" compare_fmt -- $examples
   check "book examples are written the same by fmt --write" compare_fmt_write -- $examples
+  check "book examples are documented the same" compare_doc -- $examples
   book_tests=$(grep -l '^test \|^bench ' $examples)
   check "book test binaries compile to the same C" compare_test_c -- $book_tests
   # programs built by both compilers, run: concurrency, HTTP, TLS, JSON,

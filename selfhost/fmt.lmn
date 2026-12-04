@@ -1553,7 +1553,7 @@ fn is_alias(it: ast.Item) -> Bool {
     }
 }
 
-fn to_diag(e: parser.ParseError) -> diag.Diag {
+pub fn to_diag(e: parser.ParseError) -> diag.Diag {
     let d = { diag.error(e.code, e.span, e.message) with notes: e.notes }
     match e.fix {
         Some((message, at, replacement)) => d.fix(message, at, replacement),
