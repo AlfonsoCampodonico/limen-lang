@@ -1,0 +1,454 @@
+// What a position in a program is, for the MCP server's `limen_type_at`:
+// src/lsp.ml's hover_items over the checked program, every span with its
+// text (an expression's type, a declaration's signature), and the
+// smallest span around a position. Positions are bytes, as src/lsp.ml
+// counts them: a line and the byte in it.
+use ast
+use builtins
+use diag
+use env
+use types
+
+// The offset of `line` and `character` (both from 0) in `text`, clamped to
+// the line's end and the text's, as Lsp.offset_of finds it.
+pub fn offset_of(text: Str, line: Int, ch: Int) -> Int {
+    let bs = text.bytes()
+    let n = bs.len()
+    let mut i = 0
+    let mut l = 0
+    while l != line && i < n {
+        if bs[i] == 10 {
+            l = l + 1
+        }
+        i = i + 1
+    }
+    // `go` stops at the end of the text with the line not reached
+    let mut k = ch
+    while k != 0 && i < n && bs[i] != 10 {
+        i = i + 1
+        k = k - 1
+    }
+    i
+}
+
+// The line and character (both from 0) of `off` in `text`, as Lsp.pos_of.
+pub fn pos_of(text: Str, off: Int) -> (Int, Int) {
+    let bs = text.bytes()
+    let n = off.min(bs.len())
+    let mut line = 0
+    let mut col = 0
+    let mut i = 0
+    while i < n {
+        if bs[i] == 10 {
+            line = line + 1
+            col = 0
+        } else {
+            col = col + 1
+        }
+        i = i + 1
+    }
+    (line, col)
+}
+
+// The text of `sp`, from its own file when it names one (Lsp.slice).
+fn lsp_slice(files: List[diag.Source], text: Str, sp: ast.Span) -> Str {
+    let t = files.get(sp.file).map(|s| s.text) ?? text
+    clamp(t, sp)
+}
+
+// The text of `sp` in the program being looked at (Doc.slice, which
+// reads every span from the one text it is given).
+fn doc_slice(text: Str, sp: ast.Span) -> Str {
+    clamp(text, sp)
+}
+
+fn clamp(t: Str, sp: ast.Span) -> Str {
+    if sp.lo >= t.len() || sp.lo < 0 {
+        return ""
+    }
+    t.slice(sp.lo, sp.hi.min(t.len()).max(sp.lo))
+}
+
+// Doc.generics: `[T: Shape + Show, U]`, or "" with no type parameters.
+fn generics(text: Str, names: List[Str], bounds: List[ast.Bound]) -> Str {
+    if names.is_empty() {
+        return ""
+    }
+    "[" + names.map(|g| match bounds.find(|b| b.name == g) {
+        Some(b) if !b.ifaces.is_empty() => g + ": " + b.ifaces.map(|t| doc_slice(text, t.span)).join(" + "),
+        _ => g,
+    }).join(", ") + "]"
+}
+
+fn param_text(files: List[diag.Source], text: Str, p: ast.Param) -> Str {
+    let d = match p.default {
+        Some(e) => " = " + lsp_slice(files, text, e.span),
+        None => "",
+    }
+    (if p.mutable { "mut " } else { "" }) + p.name + ": " + lsp_slice(files, text, p.ty.span) + d
+}
+
+// The signature as hover shows it: `fn area(self: Shape) -> Float`.
+fn fn_signature(files: List[diag.Source], text: Str, d: ast.FnDecl) -> Str {
+    let gens = generics(text, d.generics, d.bounds)
+    let mut ps = d.params.map(|p| param_text(files, text, p))
+    // a variadic foreign function's `...`
+    match d.foreign {
+        Some(f) => match f.variadic {
+            Some(k) => {
+                ps = ps.take(k) + ["..."] + ps.skip(k)
+            },
+            None => {},
+        },
+        None => {},
+    }
+    let ret = match d.ret {
+        Some(t) => " -> " + lsp_slice(files, text, t.span),
+        None => "",
+    }
+    // a method `Shape::area` is written `fn area(self: Shape)`
+    let name = match d.name.last_index_of(":") {
+        Some(i) => d.name.slice(i + 1, d.name.len()),
+        None => d.name,
+    }
+    "fn {name}{gens}({ps.join(", ")}){ret}"
+}
+
+// Doc.fn_attrs: `@deprecated(...)` and `@encode`, each on its line, in the
+// order they are written.
+fn fn_attrs(text: Str, d: ast.FnDecl) -> Str {
+    let mut spans: List[ast.Span] = []
+    match d.deprecated {
+        Some((_, sp)) => spans.push(sp),
+        None => {},
+    }
+    match d.convert {
+        Some((_, sp)) => spans.push(sp),
+        None => {},
+    }
+    spans.sort_by(|sp| sp.lo).map(|sp| doc_slice(text, sp) + "\n").join("")
+}
+
+fn iface_method_sig(text: Str, mut_self: List[Str], m: ast.Method) -> Str {
+    let first = if mut_self.contains(m.name) { "mut self" } else { "self" }
+    let ps = [first] + m.params.map(|p| {
+        let d = match p.default {
+            Some(e) => " = " + doc_slice(text, e.span),
+            None => "",
+        }
+        (if p.mutable { "mut " } else { "" }) + p.name + ": " + doc_slice(text, p.ty.span) + d
+    })
+    let ret = match m.ret {
+        Some(t) => " -> " + doc_slice(text, t.span),
+        None => "",
+    }
+    "fn {m.name}({ps.join(", ")}){ret}"
+}
+
+fn field_sig(text: Str, f: ast.Field) -> Str {
+    let key = match f.key {
+        Some((_, _, asp)) => " " + doc_slice(text, asp),
+        None => "",
+    }
+    let num = match f.num {
+        Some((_, asp)) => " " + doc_slice(text, asp),
+        None => "",
+    }
+    let dep = match f.deprecated {
+        Some((_, asp)) => " " + doc_slice(text, asp),
+        None => "",
+    }
+    f.name + ": " + doc_slice(text, f.ty.span) + key + num + dep
+}
+
+fn variant_sig(text: Str, v: ast.Variant) -> Str {
+    let head = if v.payload.is_empty() { v.name } else { v.name + "(" + v.payload.map(|t| doc_slice(text, t.span)).join(", ") + ")" }
+    let num = match v.num {
+        Some((_, asp)) => " " + doc_slice(text, asp),
+        None => "",
+    }
+    let dep = match v.deprecated {
+        Some((_, asp)) => " " + doc_slice(text, asp),
+        None => "",
+    }
+    head + num + dep
+}
+
+// Every expression in `b`, outermost first, in the order Lsp.walk_block
+// visits them.
+pub fn exprs(b: ast.Block) -> List[ast.Expr] {
+    let mut acc: List[ast.Expr] = []
+    block_exprs(b, mut acc)
+    acc
+}
+
+fn block_exprs(b: ast.Block, mut acc: List[ast.Expr]) {
+    for s in b.stmts {
+        match s.desc {
+            SLet(_, _, _, _, e) | SExpr(e) => expr_exprs(e, mut acc),
+            SAssign(a, v) => {
+                expr_exprs(a, mut acc)
+                expr_exprs(v, mut acc)
+            },
+            SReturn(eo) => match eo {
+                Some(e) => expr_exprs(e, mut acc),
+                None => {},
+            },
+            SWhile(c, body) => {
+                expr_exprs(c, mut acc)
+                block_exprs(body, mut acc)
+            },
+            SFor(_, _, e, body) => {
+                expr_exprs(e, mut acc)
+                block_exprs(body, mut acc)
+            },
+            SLetPat(_, e) => expr_exprs(e, mut acc),
+            SForPat(_, e, body) => {
+                expr_exprs(e, mut acc)
+                block_exprs(body, mut acc)
+            },
+            SDefer(body) => block_exprs(body, mut acc),
+            SBreak | SContinue => {},
+        }
+    }
+    match b.tail {
+        Some(e) => expr_exprs(e, mut acc),
+        None => {},
+    }
+}
+
+fn opt_exprs(e: Option[ast.Expr], mut acc: List[ast.Expr]) {
+    match e {
+        Some(x) => expr_exprs(x, mut acc),
+        None => {},
+    }
+}
+
+fn expr_exprs(e: ast.Expr, mut acc: List[ast.Expr]) {
+    acc.push(e)
+    match e.desc {
+        EInt(_) | EFloat(_) | EBool(_) | EUnit | EVar(_) => {},
+        EStr(ps) => {
+            for p in ps {
+                match p {
+                    SPExpr(x) => expr_exprs(x, mut acc),
+                    SPLit(_) => {},
+                }
+            }
+        },
+        EList(es) => {
+            for x in es {
+                expr_exprs(x, mut acc)
+            }
+        },
+        EBin(_, a, b) | EIndex(a, b) | EPipe(a, b) => {
+            expr_exprs(a, mut acc)
+            expr_exprs(b, mut acc)
+        },
+        EUn(_, a) | EField(a, _, _) => expr_exprs(a, mut acc),
+        ETry(a, c) => {
+            expr_exprs(a, mut acc)
+            opt_exprs(c, mut acc)
+        },
+        ECall(c, args) => {
+            expr_exprs(c, mut acc)
+            for a in args {
+                expr_exprs(a, mut acc)
+            }
+        },
+        ENamed(_, _, a) | EMut(a) => expr_exprs(a, mut acc),
+        EMethod(r, _, _, args) => {
+            expr_exprs(r, mut acc)
+            for a in args {
+                expr_exprs(a, mut acc)
+            }
+        },
+        EIf(c, b, eo) => {
+            expr_exprs(c, mut acc)
+            block_exprs(b, mut acc)
+            opt_exprs(eo, mut acc)
+        },
+        EMatch(s, arms) => {
+            expr_exprs(s, mut acc)
+            for a in arms {
+                opt_exprs(a.guard, mut acc)
+                expr_exprs(a.body, mut acc)
+            }
+        },
+        EBlock(b) => block_exprs(b, mut acc),
+        EGroup(_, _, until, b) => {
+            match until {
+                Some(d) => {
+                    expr_exprs(d.clock, mut acc)
+                    expr_exprs(d.ms, mut acc)
+                },
+                None => {},
+            }
+            block_exprs(b, mut acc)
+        },
+        EClosure(_, body) => expr_exprs(body, mut acc),
+        EStruct(_, _, fs) => {
+            for fi in fs {
+                expr_exprs(fi.value, mut acc)
+            }
+        },
+        EWith(b, fs) => {
+            expr_exprs(b, mut acc)
+            for fi in fs {
+                expr_exprs(fi.value, mut acc)
+            }
+        },
+        ESafe(b, _, rest) => {
+            expr_exprs(b, mut acc)
+            expr_exprs(rest, mut acc)
+        },
+        EDyn(x, _) => expr_exprs(x, mut acc),
+        ESelect(arms) => {
+            for a in arms {
+                match a.op {
+                    SelRecv(_, c) => expr_exprs(c, mut acc),
+                    SelSend(c, v) | SelAfter(c, v) => {
+                        expr_exprs(c, mut acc)
+                        expr_exprs(v, mut acc)
+                    },
+                    SelDefault => {},
+                }
+                opt_exprs(a.guard, mut acc)
+                expr_exprs(a.body, mut acc)
+            }
+        },
+    }
+}
+
+// `test "name"` or `bench "name"`
+fn test_label(d: ast.FnDecl, n: Str) -> Str {
+    (if d.bench { "bench" } else { "test" }) + " \"" + n + "\""
+}
+
+// The hover text of every span of `items` (those of file `file`, the
+// program's own), in the order Lsp.hover_items finds them. `st` holds what
+// the checker learned of each expression; `text` is the file's source.
+pub fn items(files: List[diag.Source], text: Str, file: Int, st: env.State, items: List[ast.Item]) -> List[(ast.Span, Str)] {
+    let mut acc: List[(ast.Span, Str)] = []
+    for it in items {
+        if span_of(it).file != file {
+            continue
+        }
+        match it {
+            IFn(d) => {
+                acc.push((d.span, match d.test {
+                    Some(n) => test_label(d, n),
+                    None => fn_attrs(text, d) + fn_signature(files, text, d),
+                }))
+                for p in d.params {
+                    acc.push((p.span, (if p.mutable { "mut " } else { "" }) + p.name + ": " + lsp_slice(files, text, p.ty.span)))
+                }
+                let es = exprs(d.body)
+                for e in es {
+                    match st.types.get(e.id) {
+                        None | Some(TErr) => {},
+                        Some(t) => acc.push((e.span, st.show(t))),
+                    }
+                    match e.desc {
+                        EMethod(r, name, nsp, _) => match builtins.find(st.repr(st.type_of(r)), TVar(-1), name) {
+                            Some(m) => acc.push((nsp, "{name}({m.params.map(|p| st.show(p)).join(", ")}) -> {st.show(m.result)}")),
+                            None => {},
+                        },
+                        EClosure(ps, _) => match st.repr(st.type_of(e)) {
+                            TFn(pts, _) if pts.len() == ps.len() => {
+                                for (p, t) in ps.zip(pts) {
+                                    // `$` names come from method values (`p.area`), which the checker rewrites
+                                    if !p.name.starts_with("$") {
+                                        acc.push((p.span, match t {
+                                            TMut(inner) => "mut " + p.name + ": " + st.show(inner),
+                                            _ => p.name + ": " + st.show(t),
+                                        }))
+                                    }
+                                }
+                            },
+                            _ => {},
+                        },
+                        _ => {},
+                    }
+                }
+                // let bindings and for variables
+                stmts(st, d.body, mut acc)
+                for e in es {
+                    match e.desc {
+                        EBlock(b) | EGroup(_, _, _, b) | EIf(_, b, _) => stmts(st, b, mut acc),
+                        EClosure(_, body) => match body.desc {
+                            EBlock(b) => stmts(st, b, mut acc),
+                            _ => {},
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            IIface(i) => {
+                acc.push((i.span, "interface " + i.name + generics(text, i.generics, [])))
+                for m in i.methods {
+                    acc.push((m.span, iface_method_sig(text, i.mut_self, m)))
+                    for p in m.params {
+                        acc.push((p.span, (if p.mutable { "mut " } else { "" }) + p.name + ": " + lsp_slice(files, text, p.ty.span)))
+                    }
+                }
+            },
+            IStruct(s) => {
+                acc.push((s.span, "struct " + s.name))
+                for f in s.fields {
+                    acc.push((f.span, if s.embeds.contains(f.name) { "embedded " + lsp_slice(files, text, f.ty.span) } else { field_sig(text, f) }))
+                }
+            },
+            IEnum(e) => {
+                acc.push((e.span, "enum " + e.name))
+                for v in e.variants {
+                    acc.push((v.span, variant_sig(text, v)))
+                }
+            },
+            IType(a) => acc.push((a.span, "type " + a.name + " = " + lsp_slice(files, text, a.body.span))),
+        }
+    }
+    acc
+}
+
+fn stmts(st: env.State, b: ast.Block, mut acc: List[(ast.Span, Str)]) {
+    for s in b.stmts {
+        match s.desc {
+            SLet(m, n, nsp, _, e) if !n.contains("$") => acc.push((nsp, "let {if m { "mut " } else { "" }}{n}: {st.show(st.type_of(e))}")),
+            SFor(n, nsp, e, body) => {
+                match st.repr(st.type_of(e)) {
+                    TList(t) | TArray(t, _) => acc.push((nsp, n + ": " + st.show(t))),
+                    _ => {},
+                }
+                stmts(st, body, mut acc)
+            },
+            SWhile(_, body) => stmts(st, body, mut acc),
+            _ => {},
+        }
+    }
+}
+
+fn span_of(it: ast.Item) -> ast.Span {
+    match it {
+        IFn(d) => d.span,
+        IStruct(s) => s.span,
+        IEnum(e) => e.span,
+        IIface(i) => i.span,
+        IType(a) => a.span,
+    }
+}
+
+// The text of the smallest span of `file` around `off`; of spans the same
+// size, the one found last (Lsp.smallest_at).
+pub fn smallest_at(file: Int, off: Int, pairs: List[(ast.Span, Str)]) -> Option[Str] {
+    let mut best: Option[(ast.Span, Str)] = None
+    for (sp, v) in pairs.reverse() {
+        if sp.file == file && sp.lo <= off && off < sp.hi.max(sp.lo + 1) {
+            best = match best {
+                Some((b, bv)) if b.hi - b.lo <= sp.hi - sp.lo => Some((b, bv)),
+                _ => Some((sp, v)),
+            }
+        }
+    }
+    best.map(|b| b.1)
+}

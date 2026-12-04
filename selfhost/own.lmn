@@ -13,6 +13,7 @@
 // and `xs[i] = v` mutate in place instead of copying.
 use intset
 use ir
+use types
 
 // A statement with what is live after it, and its blocks so annotated.
 struct Ann {
@@ -176,7 +177,12 @@ fn with_values(args: List[ir.Arg], xs: List[ir.Atom]) -> List[ir.Arg] {
 }
 
 fn rewrite_rhs(r: ir.Rhs, live_after: List[Int], mut owned: List[Int]) -> ir.Rhs {
-    let borrowed = ids(ir.borrowed(r))
+    // a variable the call also borrows (VB) is retained where it is consumed
+    let lent = ir.consumed(r).flat_map(|a| match a {
+        VB(v) => [v.id],
+        _ => [],
+    })
+    let borrowed = intset.union(ids(ir.borrowed(r)), intset.of_list(lent))
     match r {
         Use(a) => {
             let xs = consume([a], live_after, borrowed, mut owned)
@@ -385,11 +391,249 @@ pub fn function(f: ir.Fn) -> ir.Fn {
     let refs = intset.of_list(f.params.filter(|v| v.by_ref).map(|v| v.id))
     let fwd = Fwd { vars: collect_vars(vars, f.body), refs }
     let b = live_block(refs, refs, f.body, intset.empty(), no_exits())
-    let mut owned = intset.of_list((f.params + f.captures).map(|v| v.id))
+    let mut owned = intset.of_list((f.params + f.captures).filter(|v| !intset.mem(f.borrowed, v.id)).map(|v| v.id))
     let body = fwd.fwd_block(b, mut owned, no_exits())
     { f with body }
 }
 
+// ---------- borrowed parameters ----------
+
+// A parameter its function never consumes (never moves into a value it
+// makes, returns, assigns, or passes on to a parameter that consumes) is
+// borrowed: a call passes the value as it is and the caller keeps it, so
+// the call neither retains nor releases it. Likewise a closure's capture,
+// read from the closure, which outlives the call. Only a function called
+// by name alone borrows: not a closure (its parameters), a `dyn` method,
+// a C callback or an entry point, which are called with values to own.
+// Found for all functions together, to a fixpoint: passing a parameter on
+// to one that consumes consumes it.
+
+fn can_borrow(v: ir.Var) -> Bool {
+    !v.by_ref && match v.ty {
+        TInt | TFloat | TBool | TUnit | TFixed(..) | TGroup(_) => false,
+        _ => true,
+    }
+}
+
+// The functions `stmts` makes values of, or hands to C or a vtable: they
+// are called with values to own.
+fn owning_in(mut names: Map[Str, Bool], stmts: List[ir.Stmt]) {
+    for s in stmts {
+        match s {
+            Let(_, r) | Init(_, r) | Set(_, r, _) => match r {
+                MkClosure(n, _, _) => {
+                    names[n] = true
+                },
+                MkDyn(_, _, _, ms) => {
+                    for m in ms {
+                        names[m.fname] = true
+                    }
+                },
+                CallC(_, _, cbs, _) => {
+                    for cb in cbs {
+                        names[cb.cname] = true
+                    }
+                },
+                _ => {},
+            },
+            If(_, a, b) | Guard(_, a, b) => {
+                owning_in(mut names, a)
+                owning_in(mut names, b)
+            },
+            Loop(b) | Scope(_, b) => owning_in(mut names, b),
+            _ => {},
+        }
+    }
+}
+
+// Which arguments of a call to `n` it borrows, given `pos` (each
+// function's borrowed parameters, by position).
+fn borrowed_args(pos: Map[Str, List[Bool]], n: Str, args: List[ir.Arg]) -> List[Bool] {
+    match pos.get(n) {
+        Some(bs) => bs.zip(args).map(|x| x.0 && match x.1 {
+            ByValue(_) => true,
+            ByPlace(..) => false,
+        }),
+        None => args.map(|_| false),
+    }
+}
+
+// The variables a call changes through a `mut` argument: one of them
+// passed by value as well cannot be borrowed, since the callee would see
+// the value change under it.
+fn place_vars(args: List[ir.Arg]) -> List[Int] {
+    intset.of_list(args.flat_map(|a| match a {
+        ByPlace(v, steps) => [v.id] + ids(ir.step_atoms(steps)),
+        ByValue(_) => [],
+    }))
+}
+
+fn use_atom(cand: List[Int], a: ir.Atom, mut out: List[Int]) {
+    match a {
+        V(v) if intset.mem(cand, v.id) => {
+            out = intset.add(out, v.id)
+        },
+        _ => {},
+    }
+}
+
+fn call_uses(pos: Map[Str, List[Bool]], cand: List[Int], n: Str, args: List[ir.Arg], mut out: List[Int]) {
+    for x in borrowed_args(pos, n, args).zip(args) {
+        match x.1 {
+            ByValue(a) if !x.0 => use_atom(cand, a, mut out),
+            _ => {},
+        }
+    }
+}
+
+// What `stmts` consumes of the variables in `cand`, added to `out`.
+fn consumed_in(pos: Map[Str, List[Bool]], cand: List[Int], stmts: List[ir.Stmt], mut out: List[Int]) {
+    for s in stmts {
+        match s {
+            Let(_, r) | Init(_, r) => consumed_rhs(pos, cand, r, mut out),
+            Set(v, r, _) => {
+                use_atom(cand, V(v), mut out)
+                consumed_rhs(pos, cand, r, mut out)
+            },
+            Decl(v) => use_atom(cand, V(v), mut out),
+            Mutate(v, _, m) => {
+                use_atom(cand, V(v), mut out)
+                for a in ir.mut_atoms(m) {
+                    use_atom(cand, a, mut out)
+                }
+            },
+            Return(a) => use_atom(cand, a, mut out),
+            If(_, a, b) | Guard(_, a, b) => {
+                consumed_in(pos, cand, a, mut out)
+                consumed_in(pos, cand, b, mut out)
+            },
+            Loop(b) | Scope(_, b) => consumed_in(pos, cand, b, mut out),
+            _ => {},
+        }
+    }
+}
+
+fn consumed_rhs(pos: Map[Str, List[Bool]], cand: List[Int], r: ir.Rhs, mut out: List[Int]) {
+    match r {
+        Call(n, xs) => call_uses(pos, cand, n, xs.map(|x| ByValue(x)), mut out),
+        CallMut(n, args) => call_uses(pos, cand, n, args, mut out),
+        _ => {
+            for a in ir.consumed(r) {
+                use_atom(cand, a, mut out)
+            }
+        },
+    }
+}
+
+// A value passed where the same call changes it is the callee's own: its
+// parameter is no longer borrowed.
+fn conflicts_in(pos: Map[Str, List[Bool]], params: Map[Str, List[ir.Var]], stmts: List[ir.Stmt], mut bor: Map[Str, List[Int]], mut changed: Bool) {
+    for s in stmts {
+        match s {
+            Let(_, CallMut(n, args)) | Init(_, CallMut(n, args)) | Set(_, CallMut(n, args), _) => {
+                let places = place_vars(args)
+                for (j, x) in borrowed_args(pos, n, args).zip(args).with_index() {
+                    match x.1 {
+                        ByValue(V(v)) if x.0 && intset.mem(places, v.id) => {
+                            let pv = params[n][j]
+                            let cur = bor[n]
+                            if intset.mem(cur, pv.id) {
+                                changed = true
+                                bor[n] = intset.remove(cur, pv.id)
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            If(_, a, b) | Guard(_, a, b) => {
+                conflicts_in(pos, params, a, mut bor, mut changed)
+                conflicts_in(pos, params, b, mut bor, mut changed)
+            },
+            Loop(b) | Scope(_, b) => conflicts_in(pos, params, b, mut bor, mut changed),
+            _ => {},
+        }
+    }
+}
+
+// The calls in `stmts`, passing what is borrowed as it is.
+fn mark_block(pos: Map[Str, List[Bool]], stmts: List[ir.Stmt]) -> List[ir.Stmt] {
+    stmts.map(|s| match s {
+        Let(v, r) => Let(v, mark_rhs(pos, r)),
+        Init(v, r) => Init(v, mark_rhs(pos, r)),
+        Set(v, r, fl) => Set(v, mark_rhs(pos, r), fl),
+        If(c, a, b) => If(c, mark_block(pos, a), mark_block(pos, b)),
+        Guard(n, a, b) => Guard(n, mark_block(pos, a), mark_block(pos, b)),
+        Loop(b) => Loop(mark_block(pos, b)),
+        Scope(g, b) => Scope(g, mark_block(pos, b)),
+        _ => s,
+    })
+}
+
+fn mark_args(pos: Map[Str, List[Bool]], n: Str, args: List[ir.Arg]) -> List[ir.Arg] {
+    borrowed_args(pos, n, args).zip(args).map(|x| match x.1 {
+        ByValue(V(v)) if x.0 => ByValue(VB(v)),
+        a => a,
+    })
+}
+
+fn mark_rhs(pos: Map[Str, List[Bool]], r: ir.Rhs) -> ir.Rhs {
+    match r {
+        Call(n, xs) => Call(n, mark_args(pos, n, xs.map(|x| ByValue(x))).map(|a| match a {
+            ByValue(x) => x,
+            ByPlace(v, _) => V(v),
+        })),
+        CallMut(n, args) => CallMut(n, mark_args(pos, n, args)),
+        _ => r,
+    }
+}
+
+pub fn borrows(p: ir.Program) -> ir.Program {
+    let mut owning: Map[Str, Bool] = map()
+    owning[p.main] = true
+    for t in p.tests + p.benches {
+        owning[t.cname] = true
+    }
+    for f in p.fns {
+        owning_in(mut owning, f.body)
+    }
+    let named = |f: ir.Fn| !f.is_closure && !owning.contains(f.fname)
+    // each function's borrowed variables, shrinking to the fixpoint
+    let mut bor: Map[Str, List[Int]] = map()
+    let mut params: Map[Str, List[ir.Var]] = map()
+    for f in p.fns {
+        let ps = if named(f) { f.params.filter(can_borrow) } else { [] }
+        bor[f.fname] = intset.of_list((ps + f.captures.filter(can_borrow)).map(|v| v.id))
+        params[f.fname] = f.params
+    }
+    let mut pos: Map[Str, List[Bool]] = map()
+    let mut changed = true
+    while changed {
+        changed = false
+        for f in p.fns {
+            if named(f) {
+                let b = bor[f.fname]
+                pos[f.fname] = f.params.map(|v| intset.mem(b, v.id))
+            }
+        }
+        for f in p.fns {
+            let b = bor[f.fname]
+            let mut c = intset.empty()
+            consumed_in(pos, b, f.body, mut c)
+            if !c.is_empty() {
+                changed = true
+                bor[f.fname] = intset.diff(b, c)
+            }
+        }
+        for f in p.fns {
+            conflicts_in(pos, params, f.body, mut bor, mut changed)
+        }
+    }
+    let fns = p.fns.map(|f| { f with body: mark_block(pos, f.body), borrowed: bor[f.fname] })
+    { p with fns }
+}
+
 pub fn program(p: ir.Program) -> ir.Program {
+    let p = borrows(p)
     { p with fns: p.fns.map(function) }
 }

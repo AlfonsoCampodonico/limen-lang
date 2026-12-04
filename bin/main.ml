@@ -562,13 +562,13 @@ let cmd_run file grant_args prog_args =
     end;
     exit 1
 
-(* `check`, `caps`, `build`, `fmt` and `doc` run the compiler written in Limen
+(* `check`, `caps`, `build`, `fmt`, `doc` and `mcp` run the compiler written in Limen
    (selfhost/limen.lmn, shipped as `limen-compiler` beside `limen`, built
    from its C by dev/compiler-c.sh) when there is one: next to this
    executable, links resolved, or where LIMEN_COMPILER names it.
    LIMEN_COMPILER=ocaml, or no limen-compiler (a development build), keeps
    them here. selfhost/check.sh holds the two to the same output, exit
-   status, --json and formatted text. *)
+   status, --json, formatted text and MCP answers. *)
 let self_hosted () =
   match Sys.getenv_opt "LIMEN_COMPILER" with
   | Some "ocaml" -> None
@@ -591,13 +591,17 @@ let self_hosted () =
    off, as for this compiler, which ships with limen: on Linux a sandbox
    with a writable directory over /usr keeps the C compiler from starting.
    It finds the working directory through PWD, set here from getcwd, and git
-   never stops to ask for a password. *)
+   never stops to ask for a password. `mcp` also runs the programs an agent
+   sends through this limen (`limen run`, `limen test`), which LIMEN_BIN
+   names, under /bin/sh, which keeps their time limit. *)
 let hand_off compiler args =
   Unix.putenv "PWD" (Sys.getcwd ());
   Unix.putenv "GIT_TERMINAL_PROMPT" "0";
+  let mcp = args = [ "mcp" ] in
+  if mcp then Unix.putenv "LIMEN_BIN" (try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name);
   let grants =
     List.concat_map (fun g -> [ "--grant"; g ])
-      [ "fs=/"; "env=*"; "exec=" ^ Native.cc (); "exec=git"; "exec=readlink"; "exec=pkg-config" ]
+      ([ "fs=/"; "env=*"; "exec=" ^ Native.cc (); "exec=git"; "exec=readlink"; "exec=pkg-config" ] @ if mcp then [ "exec=/bin/sh" ] else [])
   in
   let argv = (compiler :: "--no-sandbox" :: grants) @ ("--" :: args) in
   try Unix.execv compiler (Array.of_list argv)
@@ -619,7 +623,7 @@ let () =
   | [ "caps"; file ] as args -> routed args (fun () -> cmd_caps file false)
   | ([ "caps"; file; "--json" ] | [ "caps"; "--json"; file ]) as args -> routed args (fun () -> cmd_caps file true)
   | [ "lsp" ] -> Lsp.serve ()
-  | [ "mcp" ] -> Mcp.serve ()
+  | [ "mcp" ] as args -> routed args Mcp.serve
   | [ "spec" ] -> print_string Spec_text.text
   | "search" :: words -> registry (fun () -> Registry.search words)
   | [ "add"; spec ] -> registry (fun () -> Registry.add spec)
