@@ -327,7 +327,12 @@ same() {
 }
 
 # check LABEL COMPARE [WANT_CMD GOT_PROGRAM] -- FILE...: compare on each
-# file and count
+# file and count. The files are dealt to $jobs workers (CHECK_JOBS, or one
+# per core) that run at once, each in a scratch directory of its own with
+# the compilers built above linked into it, so their want and got files
+# never meet; what each comparison prints is shown afterwards, in file
+# order, and the programs eval ran or refused are added up.
+jobs=${CHECK_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 4)}
 check() {
   label=$1
   shift
@@ -337,10 +342,45 @@ check() {
     shift
   done
   shift
-  n=0 bad=0
-  for f in "$@"; do
-    n=$((n + 1))
-    $how "$(dirname "$f")" "$(basename "$f")" || bad=$((bad + 1))
+  n=$#
+  base=$out
+  k=0
+  while [ "$k" -lt "$jobs" ]; do
+    w="$base/w$k"
+    rm -rf "$w"
+    mkdir -p "$w"
+    for b in tokens parse load check lowered tsc; do ln -s "$base/$b" "$w/$b"; done
+    (
+      out=$w
+      ran0=$ran refused0=$refused i=0 bad=0
+      for f in "$@"; do
+        if [ $((i % jobs)) -eq "$k" ]; then
+          $how "$(dirname "$f")" "$(basename "$f")" > "$w/r$i" 2>&1 || bad=$((bad + 1))
+        fi
+        i=$((i + 1))
+      done
+      echo "$bad $((ran - ran0)) $((refused - refused0))" > "$w/sum"
+    ) &
+    k=$((k + 1))
+  done
+  wait
+  out=$base
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    cat "$base/w$((i % jobs))/r$i" 2>/dev/null || true
+    i=$((i + 1))
+  done
+  bad=0 k=0
+  while [ "$k" -lt "$jobs" ]; do
+    if [ -f "$base/w$k/sum" ]; then
+      read -r b r f < "$base/w$k/sum"
+      bad=$((bad + b)) ran=$((ran + r)) refused=$((refused + f))
+    else
+      echo "a worker of \"$label\" stopped before it finished"
+      bad=$((bad + 1))
+    fi
+    rm -rf "$base/w$k"
+    k=$((k + 1))
   done
   echo "$((n - bad))/$n $label"
   [ "$bad" -eq 0 ] || failed=1
