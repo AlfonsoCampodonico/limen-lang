@@ -344,7 +344,12 @@ void sandbox_free_error(char *errorbuf);
 #define W_SB_CACHE_MAX 64 /* entries; past that a miss clears the others */
 #define W_SB_FILE_MAX (1 << 20)
 
-typedef struct { uint32_t type; const void *data; size_t size; } WSbProfile; /* type 0: bytecode */
+/* libsandbox's profile is larger than the three fields read here: what
+   sandbox_compile_string returns is 48 bytes on macOS 15 and later, and
+   sandbox_apply reads past the third field. A profile built here for cached
+   bytecode must have that room, zeroed, or macOS 15 refuses it (EFAULT) and
+   every start compiles the profile again. */
+typedef struct { uint32_t type; const void *data; size_t size; void *reserved[5]; } WSbProfile; /* type 0: bytecode */
 typedef WSbProfile *(*WSbCompile)(const char *profile, void *params, char **err);
 typedef int (*WSbApply)(WSbProfile *p);
 typedef void (*WSbFreeProfile)(WSbProfile *p);
