@@ -139,7 +139,7 @@ let call name args =
     match analyze src with
     | Some items, _, _ -> (
       let off = Lsp.offset_of src (J.to_int (arg args "line")) (J.to_int (arg args "character")) in
-      match Lsp.smallest_at ~file off (Lsp.hover_items src items) with
+      match Lsp.smallest_at ~file off (Lsp.hover_items src (Lsp.mine file items)) with
       | Some (_, s) -> text_result s
       | None -> text_result "nothing typed at that position")
     | None, ds, _ -> text_result ~is_error:true (Diag.list_to_json ds))

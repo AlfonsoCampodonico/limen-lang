@@ -88,6 +88,10 @@ pub struct State {
     // the warnings found so far, in order: W0003 for a deprecated alias,
     // which the checker never sees once it is expanded
     warnings: List[diag.Diag],
+    // where each alias is written, by its qualified name, newest first:
+    // expanding it removes the name from the program, so finding
+    // references (selfhost/refs.lmn) reads its uses from here
+    alias_uses: List[(Str, ast.Span)],
 }
 
 fn fail(mut self: State, d: diag.Diag) {
@@ -274,6 +278,7 @@ pub fn ty(mut st: State, cx: Context, seen: List[Str], t: ast.TyExpr) -> ast.TyE
 // its body, resolved in `m`, with the arguments put in for its parameters.
 fn expand(mut st: State, cx: Context, seen: List[Str], m: Module, alias: ast.AliasDecl, args: List[ast.TyExpr], t: ast.TyExpr) -> ast.TyExpr {
     let key = qual(m, alias.name)
+    st.alias_uses = [(key, t.span)] + st.alias_uses
     match alias.deprecated {
         Some((msg, at)) if at.file != t.span.file && !st.warnings.any(|d| d.span == t.span) => {
             st.warnings = st.warnings + [diag.warning("W0003", t.span, "`{alias.name}` is deprecated: {msg}")]
