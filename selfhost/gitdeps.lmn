@@ -45,7 +45,7 @@ struct Line {
     hash: Str,
 }
 
-fn header() -> Str {
+pub fn header() -> Str {
     "# limen.lock: the exact version of each git dependency, and the C libraries of each trusted one, written by limen. Commit it.\n"
 }
 
@@ -76,7 +76,7 @@ fn url_key(url: Str) -> Str {
     s + "-" + hash.blake2b256_hex(url.to_bytes()).slice(0, 12)
 }
 
-fn commit_dir(self: Git, url: Str, commit: Str) -> Str {
+pub fn commit_dir(self: Git, url: Str, commit: Str) -> Str {
     paths.concat(paths.concat(paths.concat(self.cache_dir(), "git"), url_key(url)), commit)
 }
 
@@ -117,7 +117,7 @@ fn foreign_lines(text: Str) -> List[Str] {
 // A hash of every file under `dir` (a path in the Fs): each path and its
 // contents, in sorted order, links as their text, .git directories left
 // out.
-fn content_hash(fs: Fs, dir: Str) -> Result[Str, Str] {
+pub fn content_hash(fs: Fs, dir: Str) -> Result[Str, Str] {
     let b = walk(fs, dir, "", bytes([]))?
     Ok("blake2b:" + hash.blake2b256_hex(b))
 }
@@ -165,7 +165,7 @@ fn walk(fs: Fs, dir: Str, rel: Str, acc: Bytes) -> Result[Bytes, Str] {
 
 // Make directory `path` (in the Fs) and its parents; failing leaves it to
 // the next step to say what is wrong.
-fn make_dirs(fs: Fs, path: Str) {
+pub fn make_dirs(fs: Fs, path: Str) {
     if path == "" || path == "." || path == "/" || fs.exists(path) {
         return
     }
@@ -178,7 +178,7 @@ fn make_dirs(fs: Fs, path: Str) {
 // Remove `path` (in the Fs) and everything under it, links unfollowed.
 // The links go first: the Fs refuses to remove a link whose target is
 // already gone, and a link may point at a file removed before it.
-fn remove_all(fs: Fs, path: Str) {
+pub fn remove_all(fs: Fs, path: Str) {
     remove_links(fs, path)
     remove_rest(fs, path)
 }
@@ -209,7 +209,7 @@ fn remove_rest(fs: Fs, path: Str) {
 // ---------- git ----------
 
 // Run git, giving its stdout. Hooks and command-running transports are off.
-fn git(self: Git, args: List[Str]) -> Result[Str, Str] {
+pub fn git(self: Git, args: List[Str]) -> Result[Str, Str] {
     match self.exec.run("git", ["-c", "protocol.ext.allow=never", "-c", "core.hooksPath=/dev/null"] + args) {
         Ok(o) => if o.code == 0 {
             Ok(o.stdout.trim())
@@ -224,7 +224,7 @@ fn git(self: Git, args: List[Str]) -> Result[Str, Str] {
 
 // Clone `url`, check out `rev` (`tag:T` or `commit:C`), and move the files
 // into the cache. Gives the full commit.
-fn fetch(self: Git, fs: Fs, place: disk.Place, url: Str, rev: Str) -> Result[Str, Str] {
+pub fn fetch(self: Git, fs: Fs, place: disk.Place, url: Str, rev: Str) -> Result[Str, Str] {
     let base = paths.concat(self.cache_dir(), "git")
     make_dirs(fs, place.locate(base))
     let tmp = paths.concat(base, "tmp-{self.rand.int(0, 1 << 30)}-{self.rand.int(0, 1 << 30)}")

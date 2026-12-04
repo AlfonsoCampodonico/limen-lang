@@ -1,7 +1,7 @@
 // Fetch several GitHub orgs at once. Each task gets the same narrowed Net
 // capability; the group returns results in the order the tasks were started.
 //
-//   limen run --native examples/parallel.lmn --grant net=api.github.com
+//   limen run examples/parallel.lmn --grant net=api.github.com
 
 fn main(root: Root) {
     let gh = root.net.only("api.github.com")

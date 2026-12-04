@@ -46,10 +46,12 @@ pub struct Program {
     next_id: Int,
     // the methods struct embedding added (selfhost/forwarders.lmn), by name
     forwarders: List[Str],
+    // where each type alias is written, newest first (rename.State)
+    alias_uses: List[(Str, ast.Span)],
 }
 
 fn failed(files: List[diag.Source], diags: List[diag.Diag]) -> Program {
-    Program { items: [], diags, warnings: [], files, packages: [], std_modules: [], embedded: [], manifest: None, std_manifest: None, next_id: 0, forwarders: [] }
+    Program { items: [], diags, warnings: [], files, packages: [], std_modules: [], embedded: [], manifest: None, std_manifest: None, next_id: 0, forwarders: [], alias_uses: [] }
 }
 
 // What finding modules needs, the same for the whole load.
@@ -81,12 +83,16 @@ struct Loading {
 // standard library's sources (each file of src/std by name); `git`, the
 // means to fetch git dependencies and keep limen.lock (selfhost/gitdeps.lmn).
 pub fn load(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git: Option[gitdeps.Git]) -> Program {
-    let text = match fs.read(place.locate(path)) {
-        Ok(text) => text,
-        Err(e) => {
-            return failed([], [diag.error("E0401", diag.nowhere(), "cannot read {path}: {e}")])
-        },
+    match fs.read(place.locate(path)) {
+        Ok(text) => load_text(fs, std, place, path, text, git),
+        Err(e) => failed([], [diag.error("E0401", diag.nowhere(), "cannot read {path}: {e}")]),
     }
+}
+
+// `load`, with the main file's text given rather than read: the MCP
+// server's program, which is nowhere on disk. Its modules and limen.toml
+// are found from `path` all the same.
+pub fn load_text(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git]) -> Program {
     let mut files = [diag.Source { path, text }]
     // the package around the file, as a build loads it
     let mut manifest: Option[package.Manifest] = None
@@ -173,7 +179,7 @@ pub fn load(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git: Optio
     let std_modules = others.filter(rename.is_std).map(|m| (m.name, rename.std_name(m)))
     // the modules last to first by name, then the main file
     let order = others.reverse() + [main]
-    let mut st = rename.State { errors: [], temps: 0, next_id: loading.next_id, cyclic: [], embedded: [], warnings: [] }
+    let mut st = rename.State { errors: [], temps: 0, next_id: loading.next_id, cyclic: [], embedded: [], warnings: [], alias_uses: [] }
     let mut items: List[ast.Item] = []
     for m in order {
         st = check_aliases(st, m)
@@ -195,7 +201,7 @@ pub fn load(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git: Optio
     // methods promoted through struct embedding, so interfaces see them
     let (promoted, next_id) = forwarders.forwarders(items, st.next_id)
     let names = promoted.map(rename.item_name)
-    Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, std_modules, embedded: st.embedded, manifest, std_manifest, next_id, forwarders: names }
+    Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, std_modules, embedded: st.embedded, manifest, std_manifest, next_id, forwarders: names, alias_uses: st.alias_uses }
 }
 
 // The modules `m` uses, by the names it uses them by.
@@ -223,7 +229,7 @@ fn from_parse(e: parser.ParseError) -> diag.Diag {
 
 // limen.toml next to the main file, or in the nearest directory above
 // it, as an absolute path.
-fn find_manifest(fs: Fs, place: disk.Place, path: Str) -> Option[Str] {
+pub fn find_manifest(fs: Fs, place: disk.Place, path: Str) -> Option[Str] {
     let exists = |p: Str| fs.exists(place.locate(p))
     let dir = paths.dirname(path)
     let beside = paths.concat(dir, "limen.toml")

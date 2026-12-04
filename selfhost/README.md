@@ -11,7 +11,7 @@ reference: `sh selfhost/check.sh` requires both compilers to agree on every
 program, step by step.
 
 `limen.lmn` is the compiler program: `check`, `caps` and `build` (with
-`--emit-c` and `--tests`), with the same output and exit codes as the OCaml
+`--emit-c` and `--tests`), and the package index commands (`registry.lmn`), with the same output and exit codes as the OCaml
 CLI. It holds only the authority it is granted: files, a fixed list of
 environment variables, and the programs a build runs (the C compiler and a
 few file tools); `limen caps selfhost/limen.lmn` shows that checking,
@@ -149,7 +149,17 @@ What each file does, in pipeline order:
   the OCaml compiler writes to stderr (the diagnostics and their count,
   the usage) it writes to stderr too, and a build records the C libraries
   of trusted dependencies in limen.lock as the OCaml one does (`check`
-  and `caps` only read it). Its grants, in full:
+  and `caps` only read it).
+- `registry.lmn` is `src/registry.ml`: `search [WORDS...]`, `add
+  NAME[@VERSION]` and `index entry [DIR]` over the package index
+  (`LIMEN_INDEX`, or the hosted one cloned with git), with the same
+  output, errors and edits to limen.toml and limen.lock. A package is
+  fetched as a git dependency is (`gitdeps.lmn`) and type-checked as a
+  dependency of an empty program, which `limen.lmn` does for it; what its
+  functions take is what `add` holds to the index's caps and `index
+  entry` prints.
+
+The compiler's grants, in full:
 
 ```sh
 dune build && _build/default/bin/main.exe build selfhost/limen.lmn -o tsc
@@ -163,7 +173,8 @@ dune build && _build/default/bin/main.exe build selfhost/limen.lmn -o tsc
 
   The Fs must hold the program, the output and (to use it) the build
   cache, and the C compiler for the cache key to match the OCaml
-  compiler's; `fs=/` is the simple choice.
+  compiler's; `fs=/` is the simple choice. The package index commands also read
+  `LIMEN_INDEX` and `TMPDIR` (`limen` grants `env=*`).
 - `tokens.lmn` prints a file's tokens one per line; `tokdump/` prints the
   OCaml lexer's in the same format.
 - `parse.lmn` prints a file's tree (with `ast_print.lmn`): the compiler's

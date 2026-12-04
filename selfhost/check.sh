@@ -11,16 +11,23 @@
 # `build --emit-c` (and for the test binary, against selfhost/cdump), with
 # the same output, the same diagnostics on stderr and the same exit status
 # when there is no C; and programs built
-# by the Limen compiler run as those the OCaml compiler builds.
+# by the Limen compiler run as those the OCaml compiler builds. `fmt`
+# (selfhost/fmt.lmn against src/fmt.ml) prints, checks and writes the same,
+# `doc` (selfhost/doc.lmn against src/doc.ml) writes the same Markdown
+# and HTML, and the MCP servers (selfhost/mcp.lmn against src/mcp.ml)
+# answer the same requests (selfhost/tests/mcp/requests.py makes them) the
+# same.
 #   sh selfhost/check.sh
 # They are compared on every .lmn file in the repository, on the edge cases
 # in selfhost/tests (the loader's in selfhost/tests/load, one directory
 # each, the checker's in selfhost/tests/check, the lowering's in
-# selfhost/tests/ir, C generation's in selfhost/tests/c), and on the
+# selfhost/tests/ir, C generation's in selfhost/tests/c, the formatter's
+# in selfhost/tests/fmt, the MCP server's in selfhost/tests/mcp), and on the
 # book's examples when the book is checked out next to this repository
 # (or at $LIMEN_BOOK). With the book there, it also checks that the design
 # copied from it into src/design (dev/design_sync.py) is still the same.
-# Then git dependencies, fetched from a local repository by both compilers.
+# Then git dependencies, fetched from a local repository by both compilers,
+# and the package index commands (search, add, index entry) on a local index.
 # Last, with a wasm32-wasip1 toolchain, the compiler built to WebAssembly
 # (dev/wasm/build.sh) gives the JSON this one does (dev/wasm/check.sh).
 set -e
@@ -61,7 +68,8 @@ load_cases=$(echo "$files" | grep '^selfhost/tests/load/')
 check_cases=$(echo "$files" | grep '^selfhost/tests/check/')
 ir_cases=$(echo "$files" | grep '^selfhost/tests/ir/')
 c_cases=$(echo "$files" | grep '^selfhost/tests/c/')
-programs=$(echo "$files" | grep -v '^selfhost/tests/load/' | grep -v '^selfhost/tests/check/' | grep -v '^selfhost/tests/ir/' | grep -v '^selfhost/tests/c/')
+fmt_cases=$(find selfhost/tests/fmt -name '*.lmn' | sort)
+programs=$(echo "$files" | grep -v '^selfhost/tests/load/' | grep -v '^selfhost/tests/check/' | grep -v '^selfhost/tests/ir/' | grep -v '^selfhost/tests/c/' | grep -v '^selfhost/tests/fmt/')
 failed=0
 
 # compare WANT_CMD GOT_PROGRAM DIR FILE: run both on DIR/FILE, the Limen
@@ -154,19 +162,73 @@ compare_c() {
 }
 
 # compare_json DIR FILE: `check --json` and `caps --json` with both
-# compilers (the Limen one through `limen`), in both argument orders: stdout and exit status (the
-# diagnostics a program prints without --json are on stderr, and are
-# compared with the other commands')
+# compilers (the Limen one through `limen`), in both argument orders, and
+# `caps` as text, the program's own functions and with --all: stdout and
+# exit status (the diagnostics a program prints without --json are on
+# stderr, and are compared with the other commands')
 compare_json() {
   ok=0
-  for cmd in check caps; do
-    for order in "FILE --json" "--json FILE"; do
-      (cd "$1" && "$limen_abs" $cmd $(echo "$order" | sed "s|FILE|$2|")) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-      (cd "$1" && routed $cmd $(echo "$order" | sed "s|FILE|$2|")) > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-      same "$1/$2 ($cmd $order)" || ok=1
-    done
+  for args in "check FILE --json" "check --json FILE" "caps FILE --json" "caps --json FILE" "caps FILE" "caps --all FILE"; do
+    (cd "$1" && "$limen_abs" $(echo "$args" | sed "s|FILE|$2|")) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+    (cd "$1" && routed $(echo "$args" | sed "s|FILE|$2|")) > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+    same "$1/$2 ($args)" || ok=1
   done
   return $ok
+}
+
+# compare_fmt DIR FILE: `fmt` and `fmt --check` with both formatters (the
+# Limen one through `limen`): stdout, stderr and exit status
+compare_fmt() {
+  ok=0
+  for flag in "" --check; do
+    (cd "$1" && "$limen_abs" fmt $flag "$2") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+    (cd "$1" && routed fmt $flag "$2") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+    same "$1/$2 (fmt $flag)" || ok=1
+  done
+  return $ok
+}
+
+# compare_fmt_write DIR FILE: `fmt --write` on a copy each: the output,
+# then the file as written
+compare_fmt_write() {
+  for who in want got; do
+    rm -rf "$out/fw-$who"
+    mkdir -p "$out/fw-$who"
+    cp "$1/$2" "$out/fw-$who/$2"
+  done
+  (cd "$out/fw-want" && "$limen_abs" fmt --write "$2") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+  (cd "$out/fw-got" && routed fmt --write "$2") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+  cat "$out/fw-want/$2" >> "$out/want"
+  cat "$out/fw-got/$2" >> "$out/got"
+  same "$1/$2 (fmt --write)"
+}
+
+# compare_doc DIR FILE: `doc`, `doc --all` and `doc --html` with both
+# (the Limen one through `limen`): stdout, stderr and exit status
+compare_doc() {
+  ok=0
+  for flag in "" --all --html; do
+    (cd "$1" && "$limen_abs" doc $flag "$2") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+    (cd "$1" && routed doc $flag "$2") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+    same "$1/$2 (doc $flag)" || ok=1
+  done
+  return $ok
+}
+
+# compare_mcp DIR FILE: the requests requests.py makes of DIR/FILE (at
+# $mcp_names of its names, every one with 0), sent to both MCP servers (the
+# Limen one through `limen`) running in DIR: every answer, with the run
+# times and temporary paths of `limen_run` and `limen_test` left out
+mcp_requests=$PWD/selfhost/tests/mcp/requests.py
+mcp_names=8
+mcp_norm() {
+  sed -E 's/limen-mcp-[0-9]+-[0-9]+/limen-mcp-N/g; s/seconds\\":[0-9.e+-]+/seconds\\":S/g; s/\(([0-9]+)ms\)/(Nms)/g'
+}
+compare_mcp() {
+  python3 "$mcp_requests" "$mcp_names" "$1/$2" > "$out/mcp.jsonl"
+  (cd "$1" && "$limen_abs" mcp < "$out/mcp.jsonl" 2> "$out/want.err") | mcp_norm > "$out/want"
+  (cd "$1" && routed mcp < "$out/mcp.jsonl" 2> "$out/got.err") | mcp_norm > "$out/got"
+  same "$1/$2 (mcp)"
 }
 
 # compare_dev_c DIR FILE: the C of a development build, with its `#line`
@@ -369,6 +431,48 @@ check "files compile to the same C" compare_c -- $programs
 check "edge cases compile to the same C" compare_c -- $c_cases
 check "files give the same JSON" compare_json -- $programs
 check "edge cases give the same JSON" compare_json -- $c_cases selfhost/tests/*.lmn
+check "files format the same" compare_fmt -- $files selfhost/tests/*.lmn
+check "edge cases format the same" compare_fmt -- $fmt_cases
+check "edge cases are written the same by fmt --write" compare_fmt_write -- $fmt_cases
+# several files at once, and files that cannot be read
+n=0 bad=0
+for args in "--check $fmt_cases" "$fmt_cases" "--write selfhost/tests/fmt/missing.lmn" "selfhost/tests/fmt" "selfhost/tests/fmt/comments.lmn selfhost/tests/fmt/parse-error.lmn selfhost/tests/fmt/as-key.lmn"; do
+  n=$((n + 1))
+  "$limen_abs" fmt $args > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+  routed fmt $args > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+  same "fmt $args" || bad=$((bad + 1))
+done
+echo "$((n - bad))/$n fmt command lines give the same results"
+[ "$bad" -eq 0 ] || failed=1
+check "files are documented the same" compare_doc -- $files selfhost/tests/*.lmn
+# the standard library, several modules at once, -o, and modules that
+# cannot be read or parsed
+n=0 bad=0
+for args in "--std" "--std --all" "--std --html" "json list --all --html" "selfhost/doc.lmn json -o $out/doc.out" "--html -o $out/doc.out selfhost/fmt.lmn" "json missing" "selfhost/tests/fmt" "examples/hello.lmn selfhost/tests/fmt/parse-error.lmn json"; do
+  n=$((n + 1))
+  rm -f "$out/doc.out"
+  "$limen_abs" doc $args > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+  if [ -f "$out/doc.out" ]; then cat "$out/doc.out" >> "$out/want"; rm "$out/doc.out"; fi
+  routed doc $args > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+  if [ -f "$out/doc.out" ]; then cat "$out/doc.out" >> "$out/got"; fi
+  same "doc $args" || bad=$((bad + 1))
+done
+echo "$((n - bad))/$n doc command lines give the same results"
+[ "$bad" -eq 0 ] || failed=1
+# every method, every tool, programs run and tested, every error code
+# explained, and lines that are not JSON, in one session
+python3 "$mcp_requests" --protocol > "$out/mcp.jsonl"
+"$limen_abs" mcp < "$out/mcp.jsonl" 2> "$out/want.err" | mcp_norm > "$out/want"
+routed mcp < "$out/mcp.jsonl" 2> "$out/got.err" | mcp_norm > "$out/got"
+if same "the MCP session"; then
+  echo "the MCP servers answer all $(wc -l < "$out/mcp.jsonl" | tr -d ' ') lines of the session the same"
+else
+  failed=1
+fi
+check "examples and edge cases get the same MCP answers" compare_mcp -- $(ls examples/*.lmn) selfhost/tests/*.lmn
+mcp_names=0
+check "MCP edge cases get the same answers at every name" compare_mcp -- $(ls selfhost/tests/mcp/*.lmn)
+mcp_names=8
 check "edge cases compile to the same development C" compare_dev_c -- $c_cases
 check "examples compile to the same development C" compare_dev_c -- $(ls examples/*.lmn)
 check "edge cases compile to the same profiled C" compare_profile_c -- $c_cases
@@ -415,6 +519,10 @@ if [ -d "$book" ]; then
   [ "$bad" -eq 0 ] || failed=1
   check "book examples compile to the same C" compare_c -- $examples
   check "book examples give the same JSON" compare_json -- $examples
+  check "book examples format the same" compare_fmt -- $examples
+  check "book examples are written the same by fmt --write" compare_fmt_write -- $examples
+  check "book examples are documented the same" compare_doc -- $examples
+  check "book examples get the same MCP answers" compare_mcp -- $examples
   book_tests=$(grep -l '^test \|^bench ' $examples)
   check "book test binaries compile to the same C" compare_test_c -- $book_tests
   # programs built by both compilers, run: concurrency, HTTP, TLS, JSON,
@@ -514,6 +622,158 @@ if [ -n "$(ls "$gw/cache-got/git" | grep '^tmp-')" ]; then
 fi
 echo "$((git_n - git_bad))/$git_n git dependency cases give the same results"
 [ "$git_bad" -eq 0 ] || failed=1
+# The package index (selfhost/registry.lmn against src/registry.ml): an
+# index directory and git repositories made here. `index entry` on a
+# package with a limen.toml, a pure one, one with no remote, one that calls
+# C, one that does not check and the ones it refuses; `search` on a
+# directory, a file, a git repository and the hosted index (git's insteadOf
+# points it at the local one), with the errors; `add` with the latest and a
+# chosen version, into an existing limen.toml and a new one, and the ones it
+# refuses. Same output, errors, exit status, limen.toml and limen.lock; each
+# compiler has a cache and programs of its own.
+rw="$out/registry"
+mkdir -p "$rw/index" "$rw/plain"
+rg() {
+  r=$1
+  shift
+  git -C "$rw/$r" -c user.name=check -c user.email=check@limen "$@" > /dev/null 2>&1
+}
+# reg_case LABEL DIR ARGS...: both compilers in $rw/DIR, or in $rw/DIR-want
+# and $rw/DIR-got and then their limen.toml and limen.lock
+reg_case() {
+  label=$1 dir=$2
+  shift 2
+  for who in want got; do
+    d="$rw/$dir"
+    [ -d "$rw/$dir-$who" ] && d="$rw/$dir-$who"
+    if [ "$who" = want ]; then
+      (cd "$d" && LIMEN_CACHE="$rw/cache-want" "$limen_abs" "$@") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+    else
+      (cd "$d" && LIMEN_CACHE="$rw/cache-got" routed "$@") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+    fi
+    for f in limen.toml limen.lock; do
+      if [ "$d" != "$rw/$dir" ] && [ -f "$d/$f" ]; then
+        echo "--- $f" >> "$out/$who"
+        cat "$d/$f" >> "$out/$who"
+      fi
+    done
+    for f in "$out/$who" "$out/$who.err"; do
+      sed -e "s|-$who|-X|g" "$f" > "$f.s" && mv "$f.s" "$f"
+    done
+  done
+  reg_n=$((reg_n + 1))
+  same "package index: $label" || reg_bad=$((reg_bad + 1))
+}
+# reg_app NAME [LIMEN.TOML]: a program for each compiler
+reg_app() {
+  for who in want got; do
+    rm -rf "$rw/$1-$who"
+    mkdir -p "$rw/$1-$who"
+    if [ -n "$2" ]; then printf "$2" > "$rw/$1-$who/limen.toml"; fi
+  done
+}
+reg_n=0 reg_bad=0
+for r in color peek mover cfun broken rooty; do
+  mkdir -p "$rw/$r"
+  rg "$r" init -q
+done
+printf '[package]\nname = "color"\ndescription = "Colors for terminal output"\n' > "$rw/color/limen.toml"
+printf 'pub fn name() -> Str {\n    "red"\n}\n' > "$rw/color/color.lmn"
+rg color add -A
+rg color commit -qm one
+rg color tag v1.2.0
+rg color remote add origin "file://$rw/color"
+printf 'pub fn name() -> Str {\n    "red"\n}\n\npub fn red(out: Stdout, s: Str) {\n    out.print(s)\n}\n' > "$rw/color/color.lmn"
+reg_case "entry with uncommitted changes" color index entry
+rg color commit -qam two
+reg_case "entry with no tag" color index entry
+rg color tag v1.10.0
+reg_case "entry" color index entry
+(cd "$rw/color" && "$limen_abs" index entry > "$rw/index/color-1.10.0.toml" 2> /dev/null)
+rg color checkout -q v1.2.0
+reg_case "entry, pure" color index entry
+(cd "$rw/color" && "$limen_abs" index entry > "$rw/index/color-1.2.0.toml" 2> /dev/null)
+printf 'pub fn peek(fs: Fs) -> Bool {\n    fs.exists("x")\n}\n' > "$rw/peek/peek.lmn"
+mkdir -p "$rw/peek/sub"
+rg peek add -A
+rg peek commit -qm one
+rg peek tag v1
+reg_case "entry with no remote" peek index entry
+reg_case "entry of another directory" color index entry ../peek
+reg_case "entry below the top" peek/sub index entry
+reg_case "entry outside a repository" plain index entry
+reg_case "entry of no directory" plain index entry nowhere
+printf 'foreign "c" {\n    fn getpid() -> Int32\n}\n\npub fn pid(f: Foreign) -> Int {\n    getpid(f).to_int()\n}\n' > "$rw/cfun/cfun.lmn"
+rg cfun add -A
+rg cfun commit -qm one
+rg cfun tag v0.1.0
+reg_case "entry, calls C" cfun index entry
+printf 'pub fn f() -> Int {\n    "no"\n}\n' > "$rw/broken/broken.lmn"
+rg broken add -A
+rg broken commit -qm one
+rg broken tag v1
+reg_case "entry that does not check" broken index entry
+printf 'pub fn f(root: Root) {\n    root.stdout.print("hi")\n}\n' > "$rw/rooty/rooty.lmn"
+rg rooty add -A
+rg rooty commit -qm one
+rg rooty tag v1
+reg_case "entry that takes Root" rooty index entry
+printf '[[package]]\nname = "%s"\ngit = "file://%s/%s"\ntag = "%s"\ncommit = "%s"\ndescription = "%s"\ncaps = [%s]\n' \
+  peek "$rw" peek v1 "$(git -C "$rw/peek" rev-parse v1)" "Looks for a file" "" > "$rw/index/peek.toml"
+printf 'pub fn hi() -> Str {\n    "one"\n}\n' > "$rw/mover/mover.lmn"
+rg mover add -A
+rg mover commit -qm one
+rg mover tag v1
+printf '[[package]]\nname = "mover"\ngit = "file://%s/mover"\ntag = "v1"\ncommit = "%s"\ndescription = "Says hi"\n' "$rw" "$(git -C "$rw/mover" rev-parse v1)" > "$rw/index/mover.toml"
+printf 'pub fn hi() -> Str {\n    "two"\n}\n' > "$rw/mover/mover.lmn"
+rg mover commit -qam two
+rg mover tag -f v1
+printf '[[package]]\nname = "cfun"\ngit = "file://%s/cfun"\ntag = "v0.1.0"\ncommit = "%s"\ndescription = "The process id, from C"\ncaps = ["foreign"]\n' "$rw" "$(git -C "$rw/cfun" rev-parse v0.1.0)" > "$rw/index/cfun.toml"
+export LIMEN_INDEX="$rw/index"
+reg_case "search" plain search
+reg_case "search for words" plain search terminal COLORS
+reg_case "search for nothing there" plain search nothing-like-this
+reg_app app '[package]\nname = "app"\n\n[dependencies]\n\n[grants]\nenv = ["HOME"]\n'
+reg_case "add" app add color
+reg_case "add twice" app add color
+reg_case "add beside one with a lock line" app add cfun
+reg_app new
+reg_case "add a version to a new limen.toml" new add color@1.2.0
+reg_case "add a version not there" new add color@v9
+reg_case "add a package not there" new add nosuch
+reg_case "add one that uses more than listed" new add peek
+reg_case "add one whose tag moved" new add mover
+reg_app lib '[package]\nname = "lib"\n[grants]\nenv = ["HOME"]'
+reg_case "add one that calls C" lib add cfun
+printf '[[package]]\nname = "x"\ngit = "ftp://x"\ntag = "v1"\ncommit = "abcdef0"\n' > "$rw/bad.toml"
+for bad in '[package]\nname = "x"\n' '[[package]]\nname = "x"\ngit = "https://x"\ntag = "v1"\n' '[[package]]\nname = "x"\nhome = "y"\n' \
+  '[[package]]\nname = "X"\ngit = "https://x"\ntag = "v1"\ncommit = "abcdef0"\n' '[[package]]\nname = "x"\ngit = "https://x"\ntag = "v1"\ncommit = "abcdef0"\ncaps = ["root"]\n' \
+  '[[package]]\nname = "x"\ngit = "https://x"\ntag = "v1"\ncommit = "abcdef0"\n[[package]]\nname = "x"\ngit = "https://y"\ntag = "v1"\ncommit = "abcdef1"\n' '[[package]]\nname = 1\n'; do
+  printf "$bad" > "$rw/bad.toml"
+  LIMEN_INDEX="$rw/bad.toml"
+  reg_case "a malformed index: $(printf "$bad" | tr '\n' ' ')" plain search
+done
+LIMEN_INDEX="$rw/plain"
+reg_case "an index with no files" plain search
+LIMEN_INDEX="no such index"
+reg_case "an index that is not there" plain search
+LIMEN_INDEX="file://$rw/nowhere"
+reg_case "an unreachable index" plain search
+rg index init -q
+rg index add -A
+rg index commit -qm index
+LIMEN_INDEX="file://$rw/index"
+reg_case "a git index" plain search color
+reg_app hosted
+LIMEN_INDEX=
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$rw/index.insteadOf" GIT_CONFIG_VALUE_0="https://github.com/AlfonsoCampodonico/limen-index.git"
+export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+reg_case "the hosted index" hosted add color
+GIT_CONFIG_KEY_0="url.file://$rw/nowhere.insteadOf"
+reg_case "the hosted index, unreachable" plain search
+unset LIMEN_INDEX GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+echo "$((reg_n - reg_bad))/$reg_n package index cases give the same results"
+[ "$reg_bad" -eq 0 ] || failed=1
 # the compiler built to WebAssembly, for the playground, against this one
 if sh dev/wasm/build.sh --probe; then
   if sh dev/wasm/build.sh && LIMEN_TSC="$out/tsc" sh dev/wasm/check.sh; then :; else failed=1; fi

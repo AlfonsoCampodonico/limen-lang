@@ -1,0 +1,670 @@
+// `limen doc`: documentation from doc comments and signatures, as
+// src/doc.ml writes it, byte for byte.
+//
+// A doc comment is the block of `//` lines directly above an item, a struct
+// field, an enum variant or an interface method, with no blank line in
+// between. The comment block at the top of a file, followed by a blank line,
+// documents the module. Only `pub` items are documented unless `all` is set;
+// methods are listed under their type. Output is Markdown or one static
+// HTML page in the design shared with limen-lang.org (src/design, embedded
+// as the OCaml compiler's Design module has it). Files are only parsed, not
+// checked, so a module with type errors still gets its documentation.
+use ast
+use diag
+use disk
+use fmt
+use parser
+use sources
+
+pub struct Member {
+    name: Str,
+    sig: Str,
+    doc: Str,
+}
+
+pub struct Entry {
+    // fn, struct, enum, interface, type
+    kind: Str,
+    name: Str,
+    sig: Str,
+    doc: Str,
+    // fields, variants or interface methods that have a doc comment
+    members: List[Member],
+    methods: List[Member],
+}
+
+pub struct ModuleDoc {
+    name: Str,
+    doc: Str,
+    types: List[Entry],
+    fns: List[Entry],
+    // methods on types declared elsewhere, such as Str
+    extra: List[(Str, List[Member])],
+}
+
+// ---------- reading comments ----------
+
+fn line_start(bs: List[Int], off: Int) -> Int {
+    let mut i = off.min(bs.len())
+    while i > 0 && bs[i - 1] != 10 {
+        i = i - 1
+    }
+    i
+}
+
+fn strip_comment(l: Str) -> Str {
+    let t = l.trim()
+    let t = t.slice(2, t.len())
+    if t.starts_with(" ") { t.slice(1, t.len()) } else { t }
+}
+
+fn is_comment_line(l: Str) -> Bool {
+    l.trim().starts_with("//")
+}
+
+fn is_attr_line(l: Str) -> Bool {
+    let t = l.trim()
+    t.len() > 1 && t.starts_with("@")
+}
+
+// The doc comment directly above the line holding offset `off`; an
+// attribute on its own line, `@deprecated("...")`, may stand between them.
+fn doc_above(text: Str, bs: List[Int], off: Int) -> Str {
+    let mut acc: List[Str] = []
+    let mut ls = line_start(bs, off)
+    while ls > 0 {
+        let e = ls - 1
+        let s = line_start(bs, e)
+        let l = text.slice(s, e)
+        if is_comment_line(l) {
+            acc.push(strip_comment(l))
+        } else if !is_attr_line(l) {
+            break
+        }
+        ls = s
+    }
+    acc.reverse().join("\n")
+}
+
+// The comment block that opens the file, when a blank line separates it
+// from what follows.
+fn module_comment(text: Str) -> Str {
+    let mut acc: List[Str] = []
+    for l in text.split("\n") {
+        if is_comment_line(l) {
+            acc.push(strip_comment(l))
+        } else if l.trim() == "" && !acc.is_empty() {
+            return acc.join("\n")
+        } else {
+            return ""
+        }
+    }
+    ""
+}
+
+// ---------- signatures ----------
+
+fn slice(text: Str, sp: ast.Span) -> Str {
+    let hi = sp.hi.min(text.len())
+    if hi <= sp.lo { "" } else { text.slice(sp.lo, hi) }
+}
+
+fn pub_kw(p: Bool) -> Str {
+    if p { "pub " } else { "" }
+}
+
+fn generics(text: Str, names: List[Str], bounds: List[ast.Bound]) -> Str {
+    if names.is_empty() {
+        return ""
+    }
+    let parts = names.map(|g| match bounds.find(|b| b.name == g) {
+        Some(b) if !b.ifaces.is_empty() => g + ": " + b.ifaces.map(|t| slice(text, t.span)).join(" + "),
+        _ => g,
+    })
+    "[" + parts.join(", ") + "]"
+}
+
+fn param_sig(text: Str, p: ast.Param) -> Str {
+    let m = if p.mutable { "mut " } else { "" }
+    let d = match p.default {
+        Some(e) => " = " + slice(text, e.span),
+        None => "",
+    }
+    m + p.name + ": " + slice(text, p.ty.span) + d
+}
+
+fn fn_sig(text: Str, d: ast.FnDecl) -> Str {
+    let mut ps = d.params.map(|p| param_sig(text, p))
+    match d.foreign {
+        // a variadic foreign function's `...`
+        Some(f) => match f.variadic {
+            Some(k) => {
+                let mut out: List[Str] = []
+                for (i, p) in ps.with_index() {
+                    if i < k {
+                        out.push(p)
+                    }
+                }
+                out.push("...")
+                for (i, p) in ps.with_index() {
+                    if i >= k {
+                        out.push(p)
+                    }
+                }
+                ps = out
+            },
+            None => {},
+        },
+        None => {},
+    }
+    let ret = match d.ret {
+        Some(t) => " -> " + slice(text, t.span),
+        None => "",
+    }
+    pub_kw(d.public) + "fn " + d.name + generics(text, d.generics, d.bounds) + "(" + ps.join(", ") + ")" + ret
+}
+
+// An interface method as declared; `mut_self` are the interface's methods
+// that take `mut self`.
+fn iface_method_sig(text: Str, mut_self: List[Str], m: ast.Method) -> Str {
+    let me = if mut_self.contains(m.name) { "mut self" } else { "self" }
+    let ret = match m.ret {
+        Some(t) => " -> " + slice(text, t.span),
+        None => "",
+    }
+    "fn " + m.name + "(" + ([me] + m.params.map(|p| param_sig(text, p))).join(", ") + ")" + ret
+}
+
+// An item's `@deprecated(...)` as written, on its own line above it.
+fn attr_line(text: Str, a: Option[(Str, ast.Span)]) -> Str {
+    match a {
+        Some((_, sp)) => slice(text, sp) + "\n",
+        None => "",
+    }
+}
+
+// A function's attributes, `@deprecated(...)` and `@encode`, each on its
+// line, in the order they are written.
+fn fn_attrs(text: Str, d: ast.FnDecl) -> Str {
+    let mut spans: List[ast.Span] = []
+    match d.deprecated {
+        Some((_, sp)) => spans.push(sp),
+        None => {},
+    }
+    match d.convert {
+        Some((_, sp)) => spans.push(sp),
+        None => {},
+    }
+    spans.sort_by(|sp| sp.lo).map(|sp| slice(text, sp) + "\n").join("")
+}
+
+fn attr_after(text: Str, sp: Option[ast.Span]) -> Str {
+    match sp {
+        Some(s) => " " + slice(text, s),
+        None => "",
+    }
+}
+
+// A field as `limen fmt` writes it: `name: Type`, then its attributes,
+// `@key` first; an embedded struct as its type alone.
+fn field_sig(text: Str, s: ast.StructDecl, f: ast.Field) -> Str {
+    if s.embeds.contains(f.name) {
+        return slice(text, f.ty.span)
+    }
+    let key = attr_after(text, f.key.map(|k| k.2))
+    let num = attr_after(text, f.num.map(|n| n.1))
+    let dep = attr_after(text, f.deprecated.map(|d| d.1))
+    f.name + ": " + slice(text, f.ty.span) + key + num + dep
+}
+
+fn variant_sig(text: Str, v: ast.Variant) -> Str {
+    let head = if v.payload.is_empty() { v.name } else { v.name + "(" + v.payload.map(|t| slice(text, t.span)).join(", ") + ")" }
+    head + attr_after(text, v.num.map(|n| n.1)) + attr_after(text, v.deprecated.map(|d| d.1))
+}
+
+fn block_sig(head: Str, lines: List[Str]) -> Str {
+    if lines.is_empty() {
+        return head + " \{}"
+    }
+    head + " \{\n" + lines.map(|l| "    " + l + ",\n").join("") + "}"
+}
+
+// ---------- building ----------
+
+fn is_method(d: ast.FnDecl) -> Bool {
+    d.test.is_none() && match d.params.first() {
+        Some(p) => p.name == "self",
+        None => false,
+    }
+}
+
+fn self_type(d: ast.FnDecl) -> Str {
+    match d.params.first() {
+        Some(p) => match p.ty.desc {
+            TyName(n, _) => n,
+            _ => "?",
+        },
+        None => "?",
+    }
+}
+
+fn entry(kind: Str, name: Str, sig: Str, doc: Str, members: List[Member]) -> Entry {
+    Entry { kind, name, sig, doc, members: members.filter(|m| m.doc != ""), methods: [] }
+}
+
+// The documentation of a parsed file, `name` its module's name.
+pub fn of_file(all: Bool, name: Str, text: Str, f: ast.File) -> ModuleDoc {
+    let bs = text.bytes()
+    let shown = |p: Bool| all || p
+    let mut types: List[Entry] = []
+    let mut fns: List[Entry] = []
+    let mut methods: List[(Str, Member)] = []
+    for it in f.items {
+        match it {
+            IFn(d) => {
+                if d.test.is_some() || !shown(d.public) {
+                    continue
+                }
+                let sig = fn_attrs(text, d) + fn_sig(text, d)
+                let doc = doc_above(text, bs, d.span.lo)
+                if is_method(d) {
+                    methods.push((self_type(d), Member { name: d.name, sig, doc }))
+                } else {
+                    fns.push(entry("fn", d.name, sig, doc, []))
+                }
+            },
+            IStruct(s) => {
+                if !shown(s.public) {
+                    continue
+                }
+                let fields = s.fields.map(|fd| Member { name: fd.name, sig: field_sig(text, s, fd), doc: doc_above(text, bs, fd.span.lo) })
+                let head = pub_kw(s.public) + "struct " + s.name + generics(text, s.generics, s.bounds)
+                types.push(entry("struct", s.name, attr_line(text, s.deprecated) + block_sig(head, fields.map(|m| m.sig)), doc_above(text, bs, s.span.lo), fields))
+            },
+            IEnum(e) => {
+                if !shown(e.public) {
+                    continue
+                }
+                let vs = e.variants.map(|v| Member { name: v.name, sig: variant_sig(text, v), doc: doc_above(text, bs, v.span.lo) })
+                let head = pub_kw(e.public) + "enum " + e.name + generics(text, e.generics, e.bounds)
+                types.push(entry("enum", e.name, attr_line(text, e.deprecated) + block_sig(head, vs.map(|m| m.sig)), doc_above(text, bs, e.span.lo), vs))
+            },
+            IIface(i) => {
+                if !shown(i.public) {
+                    continue
+                }
+                let ms = i.methods.map(|m| Member { name: m.name, sig: iface_method_sig(text, i.mut_self, m), doc: doc_above(text, bs, m.span.lo) })
+                let head = pub_kw(i.public) + "interface " + i.name + generics("", i.generics, [])
+                types.push(entry("interface", i.name, attr_line(text, i.deprecated) + block_sig(head, ms.map(|m| m.sig)), doc_above(text, bs, i.span.lo), ms))
+            },
+            IType(a) => {
+                if !shown(a.public) {
+                    continue
+                }
+                let sig = attr_line(text, a.deprecated) + pub_kw(a.public) + "type " + a.name + generics("", a.generics, []) + " = " + slice(text, a.body.span)
+                types.push(entry("type", a.name, sig, doc_above(text, bs, a.span.lo), []))
+            },
+        }
+    }
+    // each method goes under its type when this module declares it; the
+    // others are grouped by type, as src/doc.ml orders them: a type seen
+    // again moves to the front
+    let mut extra: List[(Str, List[Member])] = []
+    for (t, m) in methods {
+        match types.with_index().find(|x| x.1.name == t) {
+            Some((k, e)) => {
+                types[k] = { e with methods: e.methods + [m] }
+            },
+            None => match extra.find(|x| x.0 == t) {
+                Some((_, l)) => {
+                    extra = [(t, l + [m])] + extra.filter(|x| x.0 != t)
+                },
+                None => {
+                    extra.push((t, [m]))
+                },
+            },
+        }
+    }
+    ModuleDoc { name, doc: module_comment(text), types, fns, extra }
+}
+
+// ---------- Markdown ----------
+
+fn code_block(s: Str) -> Str {
+    "```limen\n" + s + "\n```\n"
+}
+
+fn para(d: Str) -> Str {
+    if d != "" { d + "\n\n" } else { "" }
+}
+
+fn md_members(title: Str, ms: List[Member]) -> Str {
+    if ms.is_empty() {
+        return ""
+    }
+    title + "\n\n" + ms.map(|m| code_block(m.sig) + "\n" + para(m.doc)).join("")
+}
+
+pub fn markdown(mods: List[ModuleDoc]) -> Str {
+    let mut b: List[Str] = []
+    for (i, md) in mods.with_index() {
+        if i > 0 {
+            b.push("\n")
+        }
+        b.push("# Module `" + md.name + "`\n\n")
+        b.push(para(md.doc))
+        if !md.types.is_empty() {
+            b.push("## Types\n\n")
+            for e in md.types {
+                b.push("### " + e.kind + " `" + e.name + "`\n\n")
+                b.push(code_block(e.sig))
+                b.push("\n")
+                b.push(para(e.doc))
+                for m in e.members {
+                    b.push("- `" + m.name + "`: " + m.doc.split("\n").join(" ") + "\n")
+                }
+                if !e.members.is_empty() {
+                    b.push("\n")
+                }
+                b.push(md_members("#### Methods", e.methods))
+            }
+        }
+        for (t, ms) in md.extra {
+            b.push("## Methods on `" + t + "`\n\n")
+            for m in ms {
+                b.push(code_block(m.sig) + "\n" + para(m.doc))
+            }
+        }
+        if !md.fns.is_empty() {
+            b.push("## Functions\n\n")
+            for e in md.fns {
+                b.push("### fn `" + e.name + "`\n\n" + code_block(e.sig) + "\n" + para(e.doc))
+            }
+        }
+    }
+    // one trailing newline
+    let s = b.join("")
+    let mut n = s.len()
+    while n > 0 && s.slice(n - 1, n) == "\n" {
+        n = n - 1
+    }
+    s.slice(0, n) + "\n"
+}
+
+// ---------- HTML ----------
+
+pub fn escape(s: Str) -> Str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+// Doc text: paragraphs split at blank lines, `code` spans.
+fn prose(s: Str) -> Str {
+    let inline = |l: Str| l.split("`").with_index().map(|x| if x.0 % 2 == 1 { "<code>" + escape(x.1) + "</code>" } else { escape(x.1) }).join("")
+    let mut paras: List[Str] = []
+    let mut cur: List[Str] = []
+    for l in s.split("\n") {
+        if l.trim() == "" {
+            if !cur.is_empty() {
+                paras.push(cur.join(" "))
+                cur = []
+            }
+        } else {
+            cur.push(l.trim())
+        }
+    }
+    if !cur.is_empty() {
+        paras.push(cur.join(" "))
+    }
+    paras.map(|x| "<p>" + inline(x) + "</p>\n").join("")
+}
+
+fn anchor(parts: List[Str]) -> Str {
+    parts.map(|p| p.replace(":", "-").replace(" ", "-")).join("-")
+}
+
+// Signatures in the book's highlighting classes: keywords, types, function
+// names, strings, numbers and comments, and capabilities in ochre, the one
+// colour the design keeps for them.
+fn cap_types() -> List[Str] {
+    ["Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker"]
+}
+
+fn keywords() -> List[Str] {
+    ["pub", "fn", "struct", "enum", "interface", "let", "mut", "self", "use", "dyn", "if", "else", "match", "for", "in", "return", "true", "false"]
+}
+
+fn is_word(c: Int) -> Bool {
+    c == 95 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || is_digit(c)
+}
+
+fn is_digit(c: Int) -> Bool {
+    c >= 48 && c <= 57
+}
+
+fn span_of(cls: Str, text: Str) -> Str {
+    "<span class=\"" + cls + "\">" + escape(text) + "</span>"
+}
+
+fn index_from(bs: List[Int], from: Int, c: Int) -> Option[Int] {
+    let mut j = from
+    while j < bs.len() {
+        if bs[j] == c {
+            return Some(j)
+        }
+        j = j + 1
+    }
+    None
+}
+
+pub fn highlight(s: Str) -> Str {
+    let bs = s.bytes()
+    let n = bs.len()
+    let caps = cap_types()
+    let kws = keywords()
+    let mut b: List[Str] = []
+    let mut last_word = ""
+    let mut i = 0
+    while i < n {
+        let c = bs[i]
+        if c == 47 && i + 1 < n && bs[i + 1] == 47 {
+            let j = index_from(bs, i, 10) ?? n
+            b.push(span_of("c", s.slice(i, j)))
+            i = j
+        } else if c == 96 {
+            let j = match index_from(bs, i + 1, 96) {
+                Some(k) => k + 1,
+                None => n,
+            }
+            b.push(span_of("s", s.slice(i, j)))
+            i = j
+        } else if c == 34 {
+            let mut j = i + 1
+            while j < n && bs[j] != 34 {
+                j = j + if bs[j] == 92 { 2 } else { 1 }
+            }
+            let j = if j >= n { n } else { j + 1 }
+            b.push(span_of("s", s.slice(i, j)))
+            i = j
+        } else if is_digit(c) {
+            let mut j = i
+            while j < n && (is_word(bs[j]) || bs[j] == 46) {
+                j = j + 1
+            }
+            b.push(span_of("n", s.slice(i, j)))
+            i = j
+        } else if is_word(c) {
+            let mut j = i
+            while j < n && is_word(bs[j]) {
+                j = j + 1
+            }
+            let w = s.slice(i, j)
+            if kws.contains(w) {
+                b.push(span_of("k", w))
+            } else if last_word == "fn" {
+                b.push(span_of("f", w))
+            } else if caps.contains(w) {
+                b.push(span_of("cap", w))
+            } else if c >= 65 && c <= 90 {
+                b.push(span_of("t", w))
+            } else {
+                b.push(w)
+            }
+            last_word = w
+            i = j
+        } else {
+            // a run of other bytes, whole characters: none of them starts
+            // a token above
+            let mut j = i + 1
+            while j < n && !is_word(bs[j]) && bs[j] != 47 && bs[j] != 96 && bs[j] != 34 {
+                j = j + 1
+            }
+            b.push(escape(s.slice(i, j)))
+            i = j
+        }
+    }
+    b.join("")
+}
+
+// The stylesheet shared with limen-lang.org.
+fn css() -> Str {
+    embed("../src/design/limen.css")
+}
+
+// The mark for inlining in a page, decorative beside the name: its shapes
+// in a bare `<svg>` sized by the stylesheet.
+fn mark() -> Str {
+    let s = embed("../src/design/logo.svg")
+    let after = match s.index_of("</title>") {
+        Some(k) => k + 8,
+        None => 0,
+    }
+    let body = s.slice(after, s.len()).split("\n").map(|l| l.trim()).join("")
+    "<svg viewBox=\"0 0 180 180\" aria-hidden=\"true\">" + body.slice(0, body.len() - 6) + "</svg>"
+}
+
+pub fn html(mods: List[ModuleDoc]) -> Str {
+    let title = "Limen documentation"
+    let mut b: List[Str] = []
+    b.push("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"generator\" content=\"limen doc\">\n")
+    b.push("<title>" + escape(title) + "</title>\n<style>\n" + css() + "</style>\n</head>\n<body>\n")
+    b.push("<header class=\"nav\">\n<div class=\"wrap nav-row\">\n<a class=\"brand\" href=\"#\"><span class=\"brand-mark\">" + mark() + "</span>" + escape(title) + "</a>\n<span class=\"nav-note\">API reference</span>\n</div>\n</header>\n")
+    b.push("<div class=\"wrap doc\">\n<nav class=\"doc-side\" aria-label=\"Contents\">\n")
+    for md in mods {
+        b.push("<div class=\"mod\"><a href=\"#" + anchor([md.name]) + "\">" + escape(md.name) + "</a></div>\n<ul>\n")
+        for e in md.types {
+            b.push("<li><a href=\"#" + anchor([md.name, e.name]) + "\">" + escape(e.name) + "</a></li>\n")
+        }
+        for e in md.fns {
+            b.push("<li><a href=\"#" + anchor([md.name, e.name]) + "\">" + escape(e.name) + "()</a></li>\n")
+        }
+        b.push("</ul>\n")
+    }
+    b.push("</nav>\n<main class=\"doc-main\">\n")
+    let pre = |s: Str| "<div class=\"window doc-sig\"><pre><code>" + highlight(s) + "</code></pre></div>\n"
+    let methods = |md: ModuleDoc, owner: Str, ms: List[Member]| ms.map(|m| "<div class=\"doc-method\" id=\"" + anchor([md.name, owner, m.name]) + "\">" + pre(m.sig) + prose(m.doc) + "</div>\n").join("")
+    for md in mods {
+        b.push("<section class=\"doc-module\">\n<p class=\"eyebrow\">Module</p>\n<h1 id=\"" + anchor([md.name]) + "\">" + escape(md.name) + "</h1>\n")
+        b.push(prose(md.doc))
+        if !md.types.is_empty() {
+            b.push("<h2>Types</h2>\n")
+        }
+        for e in md.types {
+            b.push("<article class=\"doc-item\" id=\"" + anchor([md.name, e.name]) + "\">\n<h3><span class=\"kind\">" + e.kind + "</span>" + escape(e.name) + "</h3>\n")
+            b.push(pre(e.sig))
+            b.push(prose(e.doc))
+            if !e.members.is_empty() {
+                b.push("<table class=\"bench doc-members\">\n<tbody>\n")
+                for m in e.members {
+                    b.push("<tr><th scope=\"row\">" + escape(m.name) + "</th><td>" + prose(m.doc) + "</td></tr>\n")
+                }
+                b.push("</tbody>\n</table>\n")
+            }
+            if !e.methods.is_empty() {
+                b.push("<h4>Methods</h4>\n")
+                b.push(methods(md, e.name, e.methods))
+            }
+            b.push("</article>\n")
+        }
+        for (t, ms) in md.extra {
+            b.push("<h2>Methods on " + escape(t) + "</h2>\n")
+            b.push(methods(md, t, ms))
+        }
+        if !md.fns.is_empty() {
+            b.push("<h2>Functions</h2>\n")
+        }
+        for e in md.fns {
+            b.push("<article class=\"doc-item\" id=\"" + anchor([md.name, e.name]) + "\">\n<h3><span class=\"kind\">fn</span>" + escape(e.name) + "</h3>\n")
+            b.push(pre(e.sig))
+            b.push(prose(e.doc))
+            b.push("</article>\n")
+        }
+        b.push("</section>\n")
+    }
+    b.push("</main>\n</div>\n</body>\n</html>\n")
+    b.join("")
+}
+
+// ---------- inputs ----------
+
+// The standard library's modules in the order of the OCaml compiler's
+// Modules.std_modules (std_text.ml, which src/dune writes), the order
+// `--std` documents them in.
+pub fn std_names() -> List[Str] {
+    ["json", "list", "text", "http", "format", "time", "regex", "sql", "errors", "hex", "base64", "hash", "csv", "url", "flags", "log", "path", "uuid", "compress", "postgres", "redis", "stream", "websocket", "crypto", "unicode", "yaml", "kube", "protobuf", "hpack", "http2", "grpc", "collections"]
+}
+
+// Why a module cannot be documented: a file that cannot be read (status
+// 2), or one that does not parse, its error rendered (status 1).
+pub enum Failure {
+    Unreadable(Str),
+    Unparsable(Str),
+}
+
+// `path` without its directory and its extension, as OCaml's
+// Filename.remove_extension (Filename.basename ...) has it: a name made of
+// dots and an extension keeps it.
+fn module_name(path: Str) -> Str {
+    let base = match path.last_index_of("/") {
+        Some(k) => path.slice(k + 1, path.len()),
+        None => path,
+    }
+    let bs = base.bytes()
+    match base.last_index_of(".") {
+        Some(k) => {
+            let mut i = k - 1
+            while i >= 0 && bs[i] == 46 {
+                i = i - 1
+            }
+            if i < 0 { base } else { base.slice(0, k) }
+        },
+        None => base,
+    }
+}
+
+fn of_source(all: Bool, name: Str, path: Str, text: Str) -> Result[ModuleDoc, Failure] {
+    match parser.parse(text) {
+        Ok(f) => Ok(of_file(all, name, text, f)),
+        Err(e) => Err(Unparsable(fmt.to_diag(e).render([diag.Source { path, text }]))),
+    }
+}
+
+// A file path, or the name of a standard library module. A directory
+// with a module's name (a kube/ next to the program) is not a file.
+pub fn load(fs: Fs, place: disk.Place, all: Bool, arg: Str) -> Result[ModuleDoc, Failure] {
+    let path = place.locate(arg)
+    if fs.exists(path) && !fs.is_dir(path) {
+        return match fs.read(path) {
+            Ok(text) => of_source(all, module_name(arg), arg, text),
+            Err(_) => Err(Unreadable("{arg}: Permission denied")),
+        }
+    }
+    if std_names().contains(arg) {
+        match sources.std().get(arg + ".lmn") {
+            Some(text) => {
+                return of_source(all, arg, "<std>/" + arg + ".lmn", text)
+            },
+            None => {},
+        }
+    }
+    Err(Unreadable(arg + ": no such file or standard library module"))
+}

@@ -144,7 +144,8 @@ pub fn u64(n: Int) -> UInt64 {
 // have it: floats by IEEE equality, maps by their entries in any order.
 pub fn eq(a: Value, b: Value) -> Bool {
     match (a, b) {
-        (VInt(x), VInt(y)) | (VUInt(x), VUInt(y)) => x == y,
+        // an unsigned value can be a VInt (an integer literal): the bits count
+        (VInt(x), VInt(y)) | (VUInt(x), VUInt(y)) | (VInt(x), VUInt(y)) | (VUInt(x), VInt(y)) => x == y,
         (VFloat(x), VFloat(y)) => x == y,
         (VBool(x), VBool(y)) => x == y,
         (VUnit, VUnit) => true,
@@ -186,7 +187,7 @@ fn sign(x: Int, y: Int) -> Int {
 pub fn cmp(a: Value, b: Value) -> Int {
     match (a, b) {
         (VInt(x), VInt(y)) => sign(x, y),
-        (VUInt(x), VUInt(y)) => {
+        (VUInt(x), VUInt(y)) | (VUInt(x), VInt(y)) | (VInt(x), VUInt(y)) => {
             let (p, q) = (u64(x), u64(y))
             if p < q { -1 } else if p > q { 1 } else { 0 }
         },
@@ -284,8 +285,7 @@ pub fn sort(xs: List[Value]) -> List[Value] {
 // they are `==`. Only the types a map key can have.
 pub fn key(v: Value) -> Str {
     match v {
-        VInt(n) => "i{n};",
-        VUInt(n) => "u{n};",
+        VInt(n) | VUInt(n) => "i{n};",
         VBool(b) => if b { "T" } else { "F" },
         VUnit => "U",
         VText(s) => "s{s.len()}:" + s,

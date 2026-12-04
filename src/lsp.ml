@@ -213,7 +213,7 @@ let hover_items text items =
           List.iter
             (fun s ->
               match s.sdesc with
-              | SLet (m, n, nsp, _, e) when n.[0] <> '$' -> add nsp (Printf.sprintf "let %s%s: %s" (if m then "mut " else "") n (show e.ety))
+              | SLet (m, n, nsp, _, e) when not (String.contains n '$') -> add nsp (Printf.sprintf "let %s%s: %s" (if m then "mut " else "") n (show e.ety))
               | SFor (n, nsp, e, b) ->
                 (match Types.repr e.ety with
                  | Types.TList t | Types.TArray (t, _) -> add nsp (n ^ ": " ^ show t)

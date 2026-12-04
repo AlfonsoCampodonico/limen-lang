@@ -139,13 +139,13 @@ jobs:
           grep -q ", 0 problems" fz.log
 
       - name: Keep what this run used
-        if: (github.ref == 'refs/heads/main' || github.head_ref == 'ci/faster') && !cancelled()
+        if: github.ref == 'refs/heads/main' && !cancelled()
         run: |
           find "$LIMEN_CACHE/test-native" -type f ! -newer "$HOME/.limen-cache-start" -delete 2>/dev/null || true
           du -sh "$LIMEN_CACHE"
 
       - uses: actions/cache/save@v4
-        if: (github.ref == 'refs/heads/main' || github.head_ref == 'ci/faster') && !cancelled()
+        if: github.ref == 'refs/heads/main' && !cancelled()
         with:
           path: ~/.limen-cache
           key: limen-${{ runner.os }}-${{ runner.arch }}-ocaml${{ matrix.ocaml }}-${{ github.run_id }}

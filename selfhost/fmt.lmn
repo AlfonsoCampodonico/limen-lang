@@ -1,0 +1,1695 @@
+// limen fmt: print a program in the canonical style, as the OCaml
+// compiler's src/fmt.ml does, byte for byte (selfhost/check.sh compares
+// the two on every file it has).
+//
+// - 4-space indentation, one struct field / enum variant / match arm per line.
+// - Statements one per line (`;` separators are dropped); a single blank line
+//   between statements is kept where the author had one; one blank line
+//   between items.
+// - Parentheses only where precedence needs them.
+// - Kept from the source: comments, number spellings (`1_000`, `2.5E-3`),
+//   string literals exactly as written, struct field shorthand, and the
+//   author's choice to break a list, an argument list, a struct literal or a
+//   method chain over several lines.
+// Comments stay where they are: between statements, items, fields,
+// variants, arms and list elements, and inside an expression. A comment
+// inside an argument list, list or struct literal written on one line puts
+// that list one element per line; one after a binary operator or a closure's
+// parameters breaks the line there; one in a method chain stays between its
+// links.
+use ast
+use diag
+use lexer
+use parser
+
+// What is being written: the source, the lines written so far (each its
+// indentation and text) and the comments not printed yet, those of
+// `comments` from `next` on.
+struct F {
+    src: Str,
+    bs: List[Int],
+    // where each newline of the source is, for line numbers
+    nls: List[Int],
+    inds: List[Int],
+    texts: List[Str],
+    comments: List[lexer.Comment],
+    next: Int,
+}
+
+fn spaces(n: Int) -> Str {
+    let mut out: List[Str] = []
+    let mut i = 0
+    while i < n {
+        out.push(" ")
+        i = i + 1
+    }
+    out.join("")
+}
+
+fn new_line(mut self: F, ind: Int) {
+    self.inds.push(ind)
+    self.texts.push("")
+}
+
+fn add(mut self: F, s: Str) {
+    let k = self.texts.len() - 1
+    if k >= 0 {
+        self.texts[k] = self.texts[k] + s
+    }
+}
+
+fn blank(mut self: F) {
+    self.new_line(0)
+}
+
+fn slice(self: F, sp: ast.Span) -> Str {
+    self.src.slice(sp.lo, sp.hi)
+}
+
+// The line (from 0) holding offset `off`: the newlines before it.
+fn line_of(self: F, off: Int) -> Int {
+    let m = off.min(self.bs.len())
+    self.nls.partition_point(|p| p < m)
+}
+
+fn has_newline(self: F, lo: Int, hi: Int) -> Bool {
+    let mut i = lo.max(0)
+    let end = hi.min(self.bs.len())
+    while i < end {
+        if self.bs[i] == 10 {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+// Was there an empty line in the source between offsets lo and hi?
+fn blank_between(self: F, lo: Int, hi: Int) -> Bool {
+    let mut count = 0
+    let mut i = lo.max(0)
+    let end = hi.min(self.bs.len())
+    while i < end {
+        let b = self.bs[i]
+        if b == 10 {
+            count = count + 1
+            if count >= 2 {
+                return true
+            }
+        } else if b != 32 && b != 9 && b != 13 {
+            count = 0
+        }
+        i = i + 1
+    }
+    false
+}
+
+// Comments that start before `lo`: printed on their own lines at `ind`.
+// Returns where the last one ends, or `prev` if there were none.
+fn leading(mut self: F, ind: Int, prev: Int, lo: Int) -> Int {
+    let mut p = prev
+    while self.next < self.comments.len() && self.comments[self.next].lo < lo {
+        let cm = self.comments[self.next]
+        self.next = self.next + 1
+        if p >= 0 && self.blank_between(p, cm.lo) {
+            self.blank()
+        }
+        self.new_line(ind)
+        self.add(cm.text)
+        p = cm.hi
+    }
+    p
+}
+
+// Comments on the same source line, right after a node that ends at `hi`.
+fn trailing(mut self: F, hi: Int) {
+    let l = self.line_of(hi)
+    while self.next < self.comments.len() {
+        let cm = self.comments[self.next]
+        if cm.lo < hi || self.line_of(cm.lo) != l {
+            return
+        }
+        self.next = self.next + 1
+        // at least two spaces, more if the author lined comments up
+        let mut k = cm.lo
+        while k > 0 && self.bs[k - 1] == 32 {
+            k = k - 1
+        }
+        self.add(spaces((cm.lo - k).max(2)) + cm.text)
+    }
+}
+
+// Is there a comment not printed yet that starts in [lo, hi)?
+fn comment_in(self: F, lo: Int, hi: Int) -> Bool {
+    let mut i = self.next
+    while i < self.comments.len() && self.comments[i].lo < hi {
+        if self.comments[i].lo >= lo {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+// ... in [lo, hi) but outside every span in `inner`: a comment inside an
+// argument belongs to that argument, not to the list around it
+fn comment_between(self: F, lo: Int, hi: Int, inner: List[ast.Span]) -> Bool {
+    let mut i = self.next
+    while i < self.comments.len() && self.comments[i].lo < hi {
+        let clo = self.comments[i].lo
+        if clo >= lo && !inner.any(|sp| clo >= sp.lo && clo < sp.hi) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+// Does the source text of [lo, hi) sit inside one pair of parentheses,
+// `(...)`, with the one at `lo` closed by the one at `hi - 1`? The parser
+// gives a parenthesized expression the span of its parentheses.
+fn wrapped_span(self: F, lo: Int, hi: Int) -> Bool {
+    let bs = self.bs
+    if lo < 0 || hi > bs.len() || hi - lo < 2 || bs[lo] != 40 || bs[hi - 1] != 41 {
+        return false
+    }
+    let mut depth = 1
+    let mut i = lo + 1
+    while i < hi - 1 {
+        let b = bs[i]
+        if b == 34 {
+            // skip a string, its interpolations and lines included
+            i = (lexer.skip_string(bs, i) ?? hi) - 1
+        } else if b == 96 {
+            i = (lexer.skip_raw(bs, i) ?? hi) - 1
+        } else if b == 40 || b == 91 || b == 123 {
+            depth = depth + 1
+        } else if b == 41 || b == 93 || b == 125 {
+            depth = depth - 1
+            if depth == 0 {
+                return false
+            }
+        }
+        i = i + 1
+    }
+    true
+}
+
+// The span of a literal without parentheses written around it.
+fn bare_span(self: F, sp: ast.Span) -> ast.Span {
+    if !self.wrapped_span(sp.lo, sp.hi) {
+        return sp
+    }
+    let mut lo = sp.lo + 1
+    let mut hi = sp.hi - 1
+    while lo < hi && (self.bs[lo] == 32 || self.bs[lo] == 10) {
+        lo = lo + 1
+    }
+    while hi > lo && (self.bs[hi - 1] == 32 || self.bs[hi - 1] == 10) {
+        hi = hi - 1
+    }
+    self.bare_span({ sp with lo, hi })
+}
+
+fn bare_slice(self: F, sp: ast.Span) -> Str {
+    self.slice(self.bare_span(sp))
+}
+
+fn indent_of(s: Str) -> Int {
+    let bs = s.bytes()
+    let mut k = 0
+    while k < bs.len() && (bs[k] == 32 || bs[k] == 9) {
+        k = k + 1
+    }
+    k
+}
+
+// A multi-line string at `lo`, its source `text`, on an output line
+// indented `ind`: its lines move with the line it opens on, keeping how
+// far the closing quotes sit to the right of that line's indentation. The
+// closing line's indentation is taken off every line of the string, so
+// moving them together keeps its value; a line of only spaces, which may
+// be less indented, becomes empty, and a `\r` before a line break goes, as
+// the lexer drops it.
+fn multiline(self: F, ind: Int, lo: Int, text: Str) -> Str {
+    let ls = if lo > 0 { line_begin(self.bs, lo) } else { 0 }
+    let open_ind = indent_of(self.src.slice(ls, lo))
+    let lines = text.split("\n").map(|l| if l.ends_with("\r") { l.slice(0, l.len() - 1) } else { l })
+    let close = lines[lines.len() - 1]
+    let old = indent_of(close)
+    let pad = spaces(ind + (old - open_ind).max(0))
+    let mut out = ["\"\"\""]
+    let mut i = 1
+    while i < lines.len() - 1 {
+        let l = lines[i]
+        let moved = if l.len() >= old && l.slice(0, old) == close.slice(0, old) {
+            if l.len() == old { "" } else { pad + l.slice(old, l.len()) }
+        } else if indent_of(l) == l.len() {
+            ""
+        } else {
+            l
+        }
+        out.push(moved)
+        i = i + 1
+    }
+    out.push(pad + "\"\"\"")
+    out.join("\n")
+}
+
+// Where the line holding offset `k` starts: after the last newline before it.
+fn line_begin(bs: List[Int], k: Int) -> Int {
+    let mut i = k.min(bs.len())
+    while i > 0 && bs[i - 1] != 10 {
+        i = i - 1
+    }
+    i
+}
+
+fn is_multiline(self: F, sp: ast.Span) -> Bool {
+    sp.hi - sp.lo >= 6 && lexer.ml_start(self.bs, sp.lo) >= 0
+}
+
+// The indentation of the output line being written.
+fn current_indent(self: F) -> Int {
+    self.inds.last() ?? 0
+}
+
+// The expression goes on past a comment: the comments on this line after
+// `hi`, those on their own lines before `lo`, then a new line at `ind`.
+fn break_at_comments(mut self: F, ind: Int, hi: Int, lo: Int) {
+    self.trailing(hi)
+    self.leading(ind, -1, lo)
+    self.new_line(ind)
+}
+
+// After `from`, is the next non-space character after `open` followed by a
+// newline? i.e. did the author break right after this opening bracket?
+fn breaks_after_open(self: F, from: Int, open: Int) -> Bool {
+    let bs = self.bs
+    let n = bs.len()
+    let mut i = from
+    while i < n && bs[i] != open {
+        i = i + 1
+    }
+    i = i + 1
+    while i < n && (bs[i] == 32 || bs[i] == 9 || bs[i] == 13) {
+        i = i + 1
+    }
+    i < n && (bs[i] == 10 || (i + 1 < n && bs[i] == 47 && bs[i + 1] == 47))
+}
+
+// ---------- types and patterns ----------
+
+fn ty(t: ast.TyExpr) -> Str {
+    match t.desc {
+        TyUnit => "()",
+        TyInt(n) => n.to_str(),
+        TyName("dyn", [i]) => "dyn " + ty(i),
+        TyName(n, args) if ast.is_tuple_name(n) => "(" + args.map(ty).join(", ") + ")",
+        TyName(n, []) => n,
+        TyName(n, args) => n + "[" + args.map(ty).join(", ") + "]",
+        // `fn(A)`, written without a result: the parser gives its `()` an empty span
+        TyFn(ps, r) => {
+            let unit = match r.desc {
+                TyUnit => r.span.lo == r.span.hi,
+                _ => false,
+            }
+            if unit { "fn(" + ps.map(ty).join(", ") + ")" } else { "fn(" + ps.map(ty).join(", ") + ") -> " + ty(r) }
+        },
+        TyMut(t) => "mut " + ty(t),
+    }
+}
+
+// A closure parameter: `x`, `x: T` or `mut x: T`.
+fn closure_param(p: ast.ClosureParam) -> Str {
+    match p.ty {
+        Some(t) => match t.desc {
+            TyMut(inner) => "mut " + p.name + ": " + ty(inner),
+            _ => p.name + ": " + ty(t),
+        },
+        None => p.name,
+    }
+}
+
+fn closure_params(ps: List[ast.ClosureParam]) -> Str {
+    "|" + ps.map(closure_param).join(", ") + "|"
+}
+
+fn escape(s: Str) -> Str {
+    let mut out: List[Str] = []
+    let mut start = 0
+    let bs = s.bytes()
+    let mut i = 0
+    while i < bs.len() {
+        let b = bs[i]
+        let esc = if b == 92 {
+            "\\\\"
+        } else if b == 34 {
+            "\\\""
+        } else if b == 123 {
+            "\\\{"
+        } else if b == 125 {
+            "\\\}"
+        } else if b == 10 {
+            "\\n"
+        } else if b == 9 {
+            "\\t"
+        } else if b == 13 {
+            "\\r"
+        } else if b == 0 {
+            "\\0"
+        } else {
+            ""
+        }
+        if esc != "" {
+            out.push(s.slice(start, i))
+            out.push(esc)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.push(s.slice(start, bs.len()))
+    out.join("")
+}
+
+// A pattern; `src` is the source, where a raw string in a pattern stays one.
+fn pat(src: Str, p: ast.Pat) -> Str {
+    match p.desc {
+        PWild => "_",
+        PBind(n) => n,
+        PInt(n) => n.to_str(),
+        PStr(s) => if p.span.lo < src.len() && src.slice(p.span.lo, p.span.lo + 1) == "`" { src.slice(p.span.lo, p.span.hi) } else { "\"" + escape(s) + "\"" },
+        PBool(b) => b.to_str(),
+        PVariant(q, v, args) => {
+            let head = match q {
+                Some(e) => e + "." + v,
+                None => v,
+            }
+            if args.is_empty() { head } else { head + "(" + args.map(|a| pat(src, a)).join(", ") + ")" }
+        },
+        PTuple(ps) => "(" + ps.map(|a| pat(src, a)).join(", ") + ")",
+        PList(ps) => "[" + ps.map(|a| pat(src, a)).join(", ") + "]",
+        PRest(None) => "..",
+        PRest(Some(n)) => ".." + n,
+        POr(ps) => ps.map(|q| match q.desc {
+            PAs(..) => "(" + pat(src, q) + ")",
+            _ => pat(src, q),
+        }).join(" | "),
+        PStruct(n, _, fs, rest) => {
+            if fs.is_empty() && !rest {
+                return n + " \{\}"
+            }
+            // `x` alone where the pattern is the field's own name, as written
+            let field = |f: ast.FieldPat| match f.pat.desc {
+                PBind(b) if b == f.name && f.pat.span == f.span => f.name,
+                _ => f.name + ": " + pat(src, f.pat),
+            }
+            n + " \{ " + (fs.map(field) + (if rest { [".."] } else { [] })).join(", ") + " \}"
+        },
+        PAs(q, n, _) => pat(src, q) + " as " + n,
+    }
+}
+
+// ---------- expressions ----------
+
+// doubled, so a range fits between comparison and arithmetic
+fn prec(op: ast.BinOp) -> Int {
+    match op {
+        Or => 2,
+        And => 4,
+        Eq | Ne => 6,
+        Lt | Le | Gt | Ge => 8,
+        Range => 9,
+        Add | Sub | BitOr | BitXor => 10,
+        Mul | Div | Mod | BitAnd | Shl | Shr => 12,
+        Else => 14,
+    }
+}
+
+fn op_str(op: ast.BinOp) -> Str {
+    match op {
+        Or => "||",
+        And => "&&",
+        Eq => "==",
+        Ne => "!=",
+        Lt => "<",
+        Le => "<=",
+        Gt => ">",
+        Ge => ">=",
+        Add => "+",
+        Sub => "-",
+        Mul => "*",
+        Div => "/",
+        Mod => "%",
+        Else => "??",
+        Range => "..<",
+        BitAnd => "&",
+        BitOr => "|",
+        BitXor => "^",
+        Shl => "<<",
+        Shr => ">>",
+    }
+}
+
+// A struct literal that would be read as the start of a block in an
+// `if`/`while`/`for`/`match` head.
+fn bare_struct(e: ast.Expr) -> Bool {
+    match e.desc {
+        EStruct(n, _, _) => !ast.is_tuple_name(n),
+        EBin(_, a, b) | EPipe(a, b) => bare_struct(a) || bare_struct(b),
+        EUn(_, a) | ETry(a, _) | EField(a, _, _) | EIndex(a, _) | ESafe(a, _, _) => bare_struct(a),
+        EMethod(r, _, _, _) => bare_struct(r),
+        ECall(f, _) => bare_struct(f),
+        _ => false,
+    }
+}
+
+// A closure the author wrote after the call's parentheses,
+// `f(a) { |x| ... }`: the arguments before it, and the closure. fmt keeps
+// the form the author chose; both are canonical.
+fn trailing_arg(bs: List[Int], args: List[ast.Expr]) -> Option[(List[ast.Expr], ast.Expr)] {
+    let last = args.last()?
+    match last.desc {
+        EClosure(_, body) => match body.desc {
+            EBlock(_) if last.span.lo < bs.len() && bs[last.span.lo] == 123 => Some((args.take(args.len() - 1), last)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// An expression with a trailing closure, which an `if`/`while`/`for`/`match`
+// head would read as the start of its body.
+fn bare_trailing(bs: List[Int], e: ast.Expr) -> Bool {
+    match e.desc {
+        ECall(f, args) => trailing_arg(bs, args).is_some() || bare_trailing(bs, f),
+        EMethod(r, _, _, args) => trailing_arg(bs, args).is_some() || bare_trailing(bs, r),
+        EBin(_, a, b) => bare_trailing(bs, a) || bare_trailing(bs, b),
+        EUn(_, a) | ETry(a, _) | EField(a, _, _) | EIndex(a, _) => bare_trailing(bs, a),
+        _ => false,
+    }
+}
+
+fn simple_expr(e: ast.Expr) -> Bool {
+    match e.desc {
+        EBlock(_) | EIf(..) | EMatch(..) | EGroup(..) => false,
+        EClosure(_, b) => simple_expr(b),
+        EBin(_, a, b) | EIndex(a, b) | EPipe(a, b) => simple_expr(a) && simple_expr(b),
+        EUn(_, a) | ETry(a, None) | EField(a, _, _) => simple_expr(a),
+        ETry(a, Some(c)) => simple_expr(a) && simple_expr(c),
+        ECall(f, args) => simple_expr(f) && args.all(simple_expr),
+        EMethod(r, _, _, args) => simple_expr(r) && args.all(simple_expr),
+        EList(es) => es.all(simple_expr),
+        EStruct(_, _, fs) => fs.all(|f| simple_expr(f.value)),
+        EWith(b, fs) => simple_expr(b) && fs.all(|f| simple_expr(f.value)),
+        ESafe(b, _, rest) => simple_expr(b) && simple_expr(rest),
+        _ => true,
+    }
+}
+
+fn is_compound(e: ast.Expr) -> Bool {
+    match e.desc {
+        EBin(..) | EPipe(..) | EIf(..) | EMatch(..) => true,
+        _ => false,
+    }
+}
+
+// `keep`: this is an operand, and parentheses the author wrote around a
+// compound one stay even where precedence does not need them, as in
+// `(a && b) || c`
+fn expr(mut self: F, ind: Int, e: ast.Expr, min: Int = 0, keep: Bool = false) {
+    let p = match e.desc {
+        EBin(op, _, _) => prec(op),
+        EPipe(..) => 1,
+        // tighter than any binary operator, so `x ?? -1` needs no parentheses
+        EUn(..) => 15,
+        EClosure(..) => 0,
+        _ => 18,
+    }
+    let kept = keep && is_compound(e) && self.wrapped_span(e.span.lo, e.span.hi)
+    if p < min || kept {
+        self.add("(")
+        self.expr_inner(ind, e)
+        self.add(")")
+    } else {
+        self.expr_inner(ind, e)
+    }
+}
+
+// a field written `name` alone where its value is the variable of that name
+fn shorthand(f: ast.FieldInit) -> Bool {
+    f.value.span == f.span
+}
+
+fn field_init(mut self: F, ind: Int, f: ast.FieldInit) {
+    if shorthand(f) {
+        self.add(f.name)
+    } else {
+        self.add(f.name + ": ")
+        self.expr(ind, f.value)
+    }
+}
+
+// The fields of a struct literal or a `with`, one per line, and the `}`.
+fn fields_broken(mut self: F, ind: Int, fields: List[ast.FieldInit], hi: Int) {
+    for f in fields {
+        self.leading(ind + 4, -1, f.span.lo)
+        self.new_line(ind + 4)
+        self.field_init(ind + 4, f)
+        self.add(",")
+        self.trailing(if shorthand(f) { f.span.hi } else { f.value.span.hi })
+    }
+    self.leading(ind + 4, -1, hi - 1)
+    self.new_line(ind)
+    self.add("\}")
+}
+
+fn fields_inline(mut self: F, ind: Int, fields: List[ast.FieldInit]) {
+    let mut i = 0
+    for f in fields {
+        if i > 0 {
+            self.add(", ")
+        }
+        self.field_init(ind, f)
+        i = i + 1
+    }
+}
+
+// `rest` of a `?.` chain starts from the value inside the Option: it is
+// printed with that value written as `base?`, so `.b` after it reads
+// `base?.b`. The filled-in `base?` keeps the span of the `?.`; `receiver`
+// knows it by that.
+fn fill(e: ast.Expr, x: Str, base: ast.Expr) -> ast.Expr {
+    let d = match e.desc {
+        EVar(n) if n == x => ETry(base, None),
+        EField(r, n, sp) => EField(fill(r, x, base), n, sp),
+        EMethod(r, n, sp, args) => EMethod(fill(r, x, base), n, sp, args),
+        ECall(g, args) => ECall(fill(g, x, base), args),
+        EIndex(a, i) => EIndex(fill(a, x, base), i),
+        ESafe(b, y, r) => ESafe(fill(b, x, base), y, r),
+        d => d,
+    }
+    { e with desc: d }
+}
+
+fn expr_inner(mut self: F, ind: Int, e: ast.Expr) {
+    match e.desc {
+        EInt(_) | EFloat(_) => self.add(self.bare_slice(e.span)),
+        EStr(_) => {
+            let sp = self.bare_span(e.span)
+            if self.is_multiline(sp) {
+                self.add(self.multiline(self.current_indent(), sp.lo, self.slice(sp)))
+            } else {
+                self.add(self.slice(sp))
+            }
+        },
+        EBool(b) => self.add(b.to_str()),
+        EUnit => self.add("()"),
+        EVar(n) => self.add(n),
+        EBin(op, a, b) => {
+            let p = prec(op)
+            self.expr(ind, a, min: p, keep: true)
+            let range = match op {
+                Range => true,
+                _ => false,
+            }
+            if self.comment_in(a.span.hi, b.span.lo) {
+                // `a +  // why` then `b` on the next line: an operator at the end of a line continues it
+                self.add(if range { op_str(op) } else { " " + op_str(op) })
+                self.break_at_comments(ind + 4, a.span.hi, b.span.lo)
+            } else {
+                self.add(if range { op_str(op) } else { " " + op_str(op) + " " })
+            }
+            self.expr(ind, b, min: p + 1, keep: true)
+        },
+        EPipe(a, b) => {
+            // a pipeline written one step per line stays that way
+            self.expr(ind, a, min: 1)
+            if self.has_newline(a.span.hi, b.span.lo) {
+                self.break_at_comments(ind + 4, a.span.hi, b.span.lo)
+                self.add("|> ")
+            } else {
+                self.add(" |> ")
+            }
+            self.expr(ind, b, min: 2)
+        },
+        EUn(op, a) => {
+            self.add(match op {
+                Neg => "-",
+                Not => "!",
+                BitNot => "~",
+            })
+            self.expr(ind, a, min: 16)
+        },
+        ECall(f, args) => {
+            // a field holding a function is called as `(h.f)(x)`; `h.f(x)` is a method call
+            match f.desc {
+                EField(..) => {
+                    self.add("(")
+                    self.expr(ind, f)
+                    self.add(")")
+                },
+                _ => self.expr(ind, f, min: 16),
+            }
+            self.call_args(ind, f.span.hi, e.span.hi, args)
+        },
+        ENamed(n, _, x) => {
+            self.add(n + ": ")
+            self.expr(ind, x)
+        },
+        EMut(x) => {
+            self.add("mut ")
+            self.expr(ind, x)
+        },
+        EMethod(r, name, nsp, args) => {
+            self.receiver(ind, r, nsp)
+            self.add(name)
+            self.call_args(ind, nsp.hi, e.span.hi, args)
+        },
+        EField(r, name, nsp) => {
+            self.receiver(ind, r, nsp)
+            self.add(name)
+        },
+        EIndex(a, i) => {
+            self.expr(ind, a, min: 16)
+            self.add("[")
+            self.expr(ind, i)
+            self.add("]")
+        },
+        ETry(a, ctx) => {
+            self.expr(ind, a, min: 16)
+            self.add("?")
+            match ctx {
+                Some(x) => {
+                    self.add(" ")
+                    self.expr(ind, x)
+                },
+                None => {},
+            }
+        },
+        EList(es) => self.seq(ind, "[", "]", self.breaks_after_open(e.span.lo, 91), e.span.lo, e.span.hi, es),
+        EStruct(name, nsp, fields) => {
+            if ast.is_tuple_name(name) {
+                self.seq(ind, "(", ")", self.breaks_after_open(e.span.lo, 40), e.span.lo, e.span.hi, fields.map(|f| f.value))
+            } else {
+                self.add(name + " ")
+                let values = fields.map(|f| f.value.span)
+                if fields.is_empty() {
+                    self.add("\{\}")
+                } else if self.breaks_after_open(nsp.hi, 123) || self.comment_between(nsp.hi, e.span.hi, values) {
+                    self.add("\{")
+                    self.fields_broken(ind, fields, e.span.hi)
+                } else {
+                    // on one line: a value that breaks hugs the braces, at this indentation
+                    self.add("\{ ")
+                    self.fields_inline(ind, fields)
+                    self.add(" \}")
+                }
+            }
+        },
+        ESafe(base, x, rest) => self.expr_inner(ind, fill(rest, x, base)),
+        EWith(base, fields) => {
+            // like a struct literal: one line, or one field per line if written so
+            self.add("\{ ")
+            self.expr(ind, base)
+            self.add(" with")
+            let first = fields.first().map(|f| f.span.lo) ?? e.span.hi
+            let values = fields.map(|f| f.value.span)
+            if self.has_newline(base.span.hi, first) || self.comment_between(base.span.hi, e.span.hi, values) {
+                self.fields_broken(ind, fields, e.span.hi)
+            } else {
+                self.add(" ")
+                self.fields_inline(ind, fields)
+                self.add(" \}")
+            }
+        },
+        EBlock(b) => self.block(ind, b),
+        EIf(..) => self.if_chain(ind, e),
+        EMatch(s, arms) => {
+            self.add("match ")
+            self.head(ind, s)
+            self.add(" \{")
+            let mut prev = -1
+            for a in arms {
+                self.leading(ind + 4, prev, a.pat.span.lo)
+                self.new_line(ind + 4)
+                self.add(pat(self.src, a.pat))
+                match a.guard {
+                    Some(g) => {
+                        self.add(" if ")
+                        self.expr(ind + 4, g)
+                    },
+                    None => {},
+                }
+                self.add(" => ")
+                self.expr(ind + 4, a.body)
+                self.add(",")
+                self.trailing(a.body.span.hi)
+                prev = a.body.span.hi
+            }
+            self.leading(ind + 4, prev, e.span.hi - 1)
+            self.new_line(ind)
+            self.add("\}")
+        },
+        ESelect(arms) => {
+            self.add("select \{")
+            let mut prev = -1
+            for a in arms {
+                self.leading(ind + 4, prev, a.span.lo)
+                self.new_line(ind + 4)
+                match a.op {
+                    SelRecv(b, ch) => {
+                        match b {
+                            Some(nm) => self.add(nm.text + " = "),
+                            None => {},
+                        }
+                        self.expr(ind + 4, ch)
+                        self.add(".recv()")
+                    },
+                    SelSend(ch, v) => {
+                        self.expr(ind + 4, ch)
+                        self.add(".send(")
+                        self.expr(ind + 4, v)
+                        self.add(")")
+                    },
+                    SelAfter(clk, ms) => {
+                        self.expr(ind + 4, clk)
+                        self.add(".after(")
+                        self.expr(ind + 4, ms)
+                        self.add(")")
+                    },
+                    SelDefault => self.add("_"),
+                }
+                match a.guard {
+                    Some(g) => {
+                        self.add(" if ")
+                        self.expr(ind + 4, g)
+                    },
+                    None => {},
+                }
+                self.add(" => ")
+                self.expr(ind + 4, a.body)
+                self.add(",")
+                self.trailing(a.body.span.hi)
+                prev = a.body.span.hi
+            }
+            self.leading(ind + 4, prev, e.span.hi - 1)
+            self.new_line(ind)
+            self.add("\}")
+        },
+        EClosure(ps, body) => {
+            self.add(if ps.is_empty() { "||" } else { closure_params(ps) })
+            if self.comment_in(e.span.lo, body.span.lo) {
+                // the body on the next line, after the comment
+                let mut after_params = e.span.lo
+                for p in ps {
+                    let h = match p.ty {
+                        Some(t) => t.span.hi,
+                        None => p.span.hi,
+                    }
+                    after_params = after_params.max(h)
+                }
+                self.break_at_comments(ind + 4, after_params, body.span.lo)
+                self.expr(ind + 4, body)
+            } else {
+                self.add(" ")
+                self.expr(ind, body)
+            }
+        },
+        EGroup(name, interleaved, until, b) => {
+            self.add("group " + name + " ")
+            if interleaved {
+                self.add("interleaved ")
+            }
+            match until {
+                Some(d) => {
+                    self.add("until ")
+                    self.expr(ind, d.clock)
+                    self.add(".after(")
+                    self.expr(ind, d.ms)
+                    self.add(") ")
+                },
+                None => {},
+            }
+            self.block(ind, b)
+        },
+        EDyn(x, _) => self.expr(ind, x),
+    }
+}
+
+// The receiver of `.name`, then the dot: on the next line if the author
+// broke the chain there. A `base?` whose span starts after its operand is
+// the start of a safe-navigation chain (see ESafe), printed `base?.`.
+fn receiver(mut self: F, ind: Int, r: ast.Expr, nsp: ast.Span) {
+    match r.desc {
+        ETry(b, None) if r.span.lo >= b.span.hi => {
+            self.expr(ind, b, min: 16)
+            if self.has_newline(b.span.hi, nsp.lo) {
+                self.break_at_comments(ind + 4, b.span.hi, r.span.lo)
+            }
+            self.add("?.")
+        },
+        _ => {
+            // `(e?).name`: without the parentheses it would read as `e?.name`
+            match r.desc {
+                ETry(..) => {
+                    self.add("(")
+                    self.expr(ind, r)
+                    self.add(")")
+                },
+                _ => self.expr(ind, r, min: 16),
+            }
+            if self.has_newline(r.span.hi, nsp.lo) {
+                self.break_at_comments(ind + 4, r.span.hi, nsp.lo)
+            }
+            self.add(".")
+        },
+    }
+}
+
+// `(a, b)`, or `(a) { |x| ... }` / ` { ... }` with a trailing closure;
+// the arguments start after `lo`.
+fn call_args(mut self: F, ind: Int, lo: Int, hi: Int, args: List[ast.Expr]) {
+    let multi = self.breaks_after_open(lo, 40)
+    match trailing_arg(self.bs, args) {
+        Some((rest, clo)) => match clo.desc {
+            EClosure(ps, body) => match body.desc {
+                EBlock(b) => {
+                    if !rest.is_empty() {
+                        self.seq(ind, "(", ")", multi, lo, clo.span.lo, rest)
+                    }
+                    self.add(" ")
+                    self.block(ind, b, params: if ps.is_empty() { "" } else { closure_params(ps) })
+                },
+                _ => {},
+            },
+            _ => {},
+        },
+        None => self.seq(ind, "(", ")", multi, lo, hi, args),
+    }
+}
+
+fn head(mut self: F, ind: Int, e: ast.Expr) {
+    if bare_struct(e) || bare_trailing(self.bs, e) {
+        self.add("(")
+        self.expr(ind, e)
+        self.add(")")
+    } else {
+        self.expr(ind, e)
+    }
+}
+
+fn if_chain(mut self: F, ind: Int, e: ast.Expr) {
+    match e.desc {
+        EIf(cond, b, els) => {
+            self.add("if ")
+            self.head(ind, cond)
+            self.add(" ")
+            self.block(ind, b)
+            match els {
+                None => {},
+                Some(x) => {
+                    self.add(" else ")
+                    match x.desc {
+                        EIf(..) => self.if_chain(ind, x),
+                        _ => self.expr(ind, x),
+                    }
+                },
+            }
+        },
+        _ => self.expr(ind, e),
+    }
+}
+
+// `( ... )` / `[ ... ]`: on one line, or one item per line with a trailing
+// comma when the author broke after the opening bracket. On one line an
+// element that breaks hugs the brackets: `f([` ... `])`, its insides one
+// level in.
+fn seq(mut self: F, ind: Int, op: Str, cl: Str, multi: Bool, lo: Int, hi: Int, xs: List[ast.Expr]) {
+    // a comment between elements puts one element per line, so it can stay where it is
+    let multi = multi || self.comment_between(lo, hi, xs.map(|x| x.span))
+    self.add(op)
+    if multi && !xs.is_empty() {
+        let mut prev = -1
+        for x in xs {
+            self.leading(ind + 4, prev, x.span.lo)
+            self.new_line(ind + 4)
+            self.expr(ind + 4, x)
+            self.add(",")
+            self.trailing(x.span.hi)
+            prev = x.span.hi
+        }
+        self.leading(ind + 4, prev, hi - 1)
+        self.new_line(ind)
+    } else {
+        let mut i = 0
+        for x in xs {
+            if i > 0 {
+                self.add(", ")
+            }
+            self.expr(ind, x)
+            i = i + 1
+        }
+    }
+    self.add(cl)
+}
+
+// One short jump or assignment, written on one line: `?? { return None }`,
+// `=> { done = true }` stay on it.
+fn one_line_stmt(b: ast.Block) -> Option[ast.Stmt] {
+    if b.stmts.len() != 1 || b.tail.is_some() {
+        return None
+    }
+    let s = b.stmts[0]
+    let ok = match s.desc {
+        SReturn(None) | SBreak | SContinue => true,
+        SReturn(Some(e)) => simple_expr(e),
+        SAssign(l, r) => simple_expr(l) && simple_expr(r),
+        _ => false,
+    }
+    if ok { Some(s) } else { None }
+}
+
+// `params`: the block is a trailing closure's body, `{ |x| ... }`.
+fn block(mut self: F, ind: Int, b: ast.Block, params: Str = "") {
+    let one_line = !self.has_newline(b.span.lo, b.span.hi)
+    let simple_tail = match b.tail {
+        None => true,
+        Some(e) => simple_expr(e),
+    }
+    let inline = b.stmts.is_empty() && simple_tail && one_line
+    let single = if params == "" && one_line { one_line_stmt(b) } else { None }
+    if inline {
+        match b.tail {
+            None => self.add(if params == "" { "\{\}" } else { "\{ " + params + " \}" }),
+            Some(e) => {
+                self.add("\{ " + (if params == "" { "" } else { params + " " }))
+                self.expr(ind, e)
+                self.add(" \}")
+            },
+        }
+        return
+    }
+    match single {
+        Some(s) if !self.comment_in(b.span.lo, b.span.hi) => {
+            self.add("\{ ")
+            self.stmt(ind, s)
+            self.add(" \}")
+            return
+        },
+        _ => {},
+    }
+    self.add(if params == "" { "\{" } else { "\{ " + params })
+    let mut prev = -1
+    let n = b.stmts.len()
+    let mut k = 0
+    while k <= n {
+        let (lo, hi) = if k < n {
+            (b.stmts[k].span.lo, b.stmts[k].span.hi)
+        } else {
+            match b.tail {
+                Some(e) => (e.span.lo, e.span.hi),
+                None => {
+                    break
+                },
+            }
+        }
+        let after_comments = self.leading(ind + 4, prev, lo)
+        if after_comments >= 0 && self.blank_between(after_comments, lo) {
+            self.blank()
+        }
+        self.new_line(ind + 4)
+        if k < n {
+            let s = b.stmts[k]
+            self.stmt(ind + 4, s)
+            // `{ f(); }` is a block of type (), unlike `{ f() }`: keep the `;`
+            let semi = match s.desc {
+                SExpr(_) => b.tail.is_none() && k == n - 1,
+                _ => false,
+            }
+            if semi {
+                self.add(";")
+            }
+        } else {
+            match b.tail {
+                Some(e) => self.expr(ind + 4, e),
+                None => {},
+            }
+        }
+        self.trailing(hi)
+        prev = hi
+        k = k + 1
+    }
+    self.leading(ind + 4, prev, b.span.hi - 1)
+    self.new_line(ind)
+    self.add("\}")
+}
+
+fn stmt(mut self: F, ind: Int, s: ast.Stmt) {
+    match s.desc {
+        SLet(m, n, _, t, e) => {
+            self.add("let " + (if m { "mut " } else { "" }) + n + (t.map(|t| ": " + ty(t)) ?? "") + " = ")
+            self.expr(ind, e)
+        },
+        SAssign(l, r) => {
+            self.expr(ind, l)
+            self.add(" = ")
+            self.expr(ind, r)
+        },
+        SExpr(e) => self.expr(ind, e),
+        SReturn(None) => self.add("return"),
+        SReturn(Some(e)) => {
+            self.add("return ")
+            self.expr(ind, e)
+        },
+        SWhile(cond, b) => {
+            self.add("while ")
+            self.head(ind, cond)
+            self.add(" ")
+            self.block(ind, b)
+        },
+        SFor(n, _, e, b) => {
+            self.add("for " + n + " in ")
+            self.head(ind, e)
+            self.add(" ")
+            self.block(ind, b)
+        },
+        SLetPat(p, e) => {
+            self.add("let " + pat(self.src, p) + " = ")
+            self.expr(ind, e)
+        },
+        SForPat(p, e, b) => {
+            self.add("for " + pat(self.src, p) + " in ")
+            self.head(ind, e)
+            self.add(" ")
+            self.block(ind, b)
+        },
+        SBreak => self.add("break"),
+        SContinue => self.add("continue"),
+        SDefer(b) => {
+            self.add("defer ")
+            match (b.stmts, b.tail) {
+                ([], Some(e)) => self.expr(ind, e),
+                ([one], None) if jump_or_assign(one) => self.stmt(ind, one),
+                _ => self.block(ind, b),
+            }
+        },
+    }
+}
+
+fn jump_or_assign(s: ast.Stmt) -> Bool {
+    match s.desc {
+        SAssign(..) | SReturn(_) | SBreak | SContinue => true,
+        _ => false,
+    }
+}
+
+// ---------- items ----------
+
+fn gens(g: List[Str]) -> Str {
+    if g.is_empty() { "" } else { "[" + g.join(", ") + "]" }
+}
+
+// Offset of the `}` that closes a struct or enum, scanning from `from` and
+// skipping comments.
+fn closing_brace(self: F, from: Int) -> Int {
+    let bs = self.bs
+    let n = bs.len()
+    let mut i = from
+    while i < n {
+        if bs[i] == 47 && i + 1 < n && bs[i + 1] == 47 {
+            while i < n && bs[i] != 10 {
+                i = i + 1
+            }
+        } else if bs[i] == 125 {
+            return i
+        } else {
+            i = i + 1
+        }
+    }
+    n - 1
+}
+
+fn after(hi: Int, spans: List[Option[ast.Span]]) -> Int {
+    let mut h = hi
+    for sp in spans {
+        match sp {
+            Some(s) => {
+                h = h.max(s.hi)
+            },
+            None => {},
+        }
+    }
+    h
+}
+
+fn key_attr(f: ast.Field) -> Option[ast.Span] {
+    f.key.map(|k| k.2)
+}
+
+fn num_attr(n: Option[(Int, ast.Span)]) -> Option[ast.Span] {
+    n.map(|x| x.1)
+}
+
+fn dep_attr(d: Option[(Str, ast.Span)]) -> Option[ast.Span] {
+    d.map(|x| x.1)
+}
+
+// Where a field ends: after its attributes, or its type.
+fn field_end(f: ast.Field) -> Int {
+    after(f.ty.span.hi, [key_attr(f), num_attr(f.num), dep_attr(f.deprecated)])
+}
+
+fn variant_end(v: ast.Variant) -> Int {
+    let base = match v.payload.last() {
+        Some(t) => t.span.hi + 1,
+        None => v.span.hi,
+    }
+    after(base, [num_attr(v.num), dep_attr(v.deprecated)])
+}
+
+fn struct_close(self: F, s: ast.StructDecl) -> Int {
+    self.closing_brace(match s.fields.last() {
+        Some(f) => field_end(f),
+        None => s.span.hi,
+    })
+}
+
+fn enum_close(self: F, e: ast.EnumDecl) -> Int {
+    self.closing_brace(match e.variants.last() {
+        Some(v) => variant_end(v),
+        None => e.span.hi,
+    })
+}
+
+fn iface_last_hi(i: ast.IfaceDecl) -> Int {
+    match i.methods.last() {
+        Some(m) => match m.ret {
+            Some(t) => t.span.hi,
+            None => match m.params.last() {
+                Some(p) => p.ty.span.hi,
+                None => m.span.hi,
+            },
+        },
+        None => i.span.hi,
+    }
+}
+
+// Type parameters with their bounds: `[K: Key, V]`.
+fn bgens(gs: List[Str], bounds: List[ast.Bound]) -> Str {
+    if gs.is_empty() {
+        return ""
+    }
+    "[" + gs.map(|g| match bounds.find(|b| b.name == g) {
+        Some(b) => g + ": " + b.ifaces.map(ty).join(" + "),
+        None => g,
+    }).join(", ") + "]"
+}
+
+fn param_sig(p: ast.Param) -> Str {
+    (if p.mutable { "mut " } else { "" }) + p.name + ": " + ty(p.ty)
+}
+
+fn attr(self: F, sp: Option[ast.Span]) -> Str {
+    match sp {
+        Some(s) => " " + self.slice(s),
+        None => "",
+    }
+}
+
+fn pub_kw(p: Bool) -> Str {
+    if p { "pub " } else { "" }
+}
+
+fn item(mut self: F, it: ast.Item) {
+    match it {
+        IType(a) => {
+            self.new_line(0)
+            self.add(pub_kw(a.public) + "type " + a.name + gens(a.generics) + " = " + ty(a.body))
+            self.trailing(a.body.span.hi)
+        },
+        IIface(i) => {
+            self.new_line(0)
+            self.add(pub_kw(i.public) + "interface " + i.name + gens(i.generics) + " \{")
+            let close = self.closing_brace(iface_last_hi(i))
+            let mut prev = -1
+            for m in i.methods {
+                self.leading(4, prev, m.span.lo)
+                self.new_line(4)
+                let params = [if i.mut_self.contains(m.name) { "mut self" } else { "self" }] + m.params.map(param_sig)
+                self.add("fn " + m.name + "(" + params.join(", ") + ")" + (m.ret.map(|t| " -> " + ty(t)) ?? ""))
+                let hi = match m.ret {
+                    Some(t) => t.span.hi,
+                    None => match m.params.last() {
+                        Some(p) => p.ty.span.hi + 1,
+                        None => m.span.hi,
+                    },
+                }
+                self.trailing(hi)
+                prev = hi
+            }
+            if i.methods.is_empty() {
+                self.add("\}")
+            } else {
+                self.leading(4, prev, close)
+                self.new_line(0)
+                self.add("\}")
+            }
+            self.trailing(close + 1)
+        },
+        IFn(d) => match d.test {
+            Some(name) => self.test_item(d, name),
+            None => self.fn_item(d),
+        },
+        IStruct(s) => {
+            self.new_line(0)
+            self.add(pub_kw(s.public) + "struct " + s.name + bgens(s.generics, s.bounds) + " \{")
+            let close = self.struct_close(s)
+            // a struct written on one line keeps its trailing comment after the brace
+            let single = !self.has_newline(s.span.lo, close)
+            let mut prev = -1
+            for f in s.fields {
+                self.leading(4, prev, f.span.lo)
+                self.new_line(4)
+                // an embedded struct is written as its type alone; a field's
+                // attributes after its type, `@key` first
+                let attrs = self.attr(key_attr(f)) + self.attr(num_attr(f.num)) + self.attr(dep_attr(f.deprecated))
+                self.add((if s.embeds.contains(f.name) { ty(f.ty) } else { f.name + ": " + ty(f.ty) }) + attrs + ",")
+                let hi = field_end(f)
+                if !single {
+                    self.trailing(hi)
+                }
+                prev = hi
+            }
+            if s.fields.is_empty() {
+                self.add("\}")
+            } else {
+                self.leading(4, prev, close)
+                self.new_line(0)
+                self.add("\}")
+            }
+            self.trailing(close + 1)
+        },
+        IEnum(e) => {
+            self.new_line(0)
+            self.add(pub_kw(e.public) + "enum " + e.name + bgens(e.generics, e.bounds) + " \{")
+            let close = self.enum_close(e)
+            let single = !self.has_newline(e.span.lo, close)
+            let mut prev = -1
+            for v in e.variants {
+                self.leading(4, prev, v.span.lo)
+                self.new_line(4)
+                let attrs = self.attr(num_attr(v.num)) + self.attr(dep_attr(v.deprecated))
+                self.add(v.name + (if v.payload.is_empty() { "" } else { "(" + v.payload.map(ty).join(", ") + ")" }) + attrs + ",")
+                let hi = variant_end(v)
+                if !single {
+                    self.trailing(hi)
+                }
+                prev = hi
+            }
+            if e.variants.is_empty() {
+                self.add("\}")
+            } else {
+                self.leading(4, prev, close)
+                self.new_line(0)
+                self.add("\}")
+            }
+            self.trailing(close + 1)
+        },
+    }
+}
+
+fn is_clock(t: ast.TyExpr) -> Bool {
+    match t.desc {
+        TyName("Clock", []) => true,
+        _ => false,
+    }
+}
+
+fn test_item(mut self: F, d: ast.FnDecl, name: Str) {
+    self.new_line(0)
+    let title = if d.span.lo < self.bs.len() && self.bs[d.span.lo] == 96 { self.slice(d.span) } else { "\"" + escape(name) + "\"" }
+    self.add((if d.bench { "bench" } else { "test" }) + " " + title + " ")
+    if !d.params.is_empty() {
+        let cap = |p: ast.Param| p.name + ": " + (if d.virtual && is_clock(p.ty) { "virtual " } else { "" }) + ty(p.ty)
+        self.add("(" + d.params.map(cap).join(", ") + ") ")
+    }
+    match d.table {
+        Some(t) => {
+            self.add("for " + pat(self.src, t.pat) + " in ")
+            self.head(0, t.cases)
+            self.add(" ")
+        },
+        None => {},
+    }
+    self.block(0, d.body)
+    self.trailing(d.body.span.hi)
+}
+
+fn fn_item(mut self: F, d: ast.FnDecl) {
+    self.new_line(0)
+    let mut params: List[Str] = []
+    for p in d.params {
+        params.push(param_sig(p) + (match p.default {
+            Some(e) => " = " + self.bare_slice(e.span),
+            None => "",
+        }))
+    }
+    self.add(pub_kw(d.public) + "fn " + d.name + bgens(d.generics, d.bounds))
+    if self.breaks_after_open(d.span.hi, 40) && !params.is_empty() {
+        self.add("(")
+        for p in params {
+            self.new_line(4)
+            self.add(p + ",")
+        }
+        self.new_line(0)
+        self.add(")")
+    } else {
+        self.add("(" + params.join(", ") + ")")
+    }
+    match d.ret {
+        Some(t) => self.add(" -> " + ty(t)),
+        None => {},
+    }
+    self.add(" ")
+    self.block(0, d.body)
+    self.trailing(d.body.span.hi)
+}
+
+// A declaration of a `foreign "lib" { ... }` block.
+fn foreign_sig(d: ast.FnDecl, fo: ast.Foreign) -> Str {
+    let params = d.params.map(param_sig)
+    // a variadic function's `...` goes back among its parameters
+    let params = match fo.variadic {
+        Some(k) => params.take(k) + ["..."] + params.skip(k),
+        None => params,
+    }
+    pub_kw(d.public) + (if fo.blocking { "blocking " } else { "" }) + "fn " + d.name + "(" + params.join(", ") + ")" + (d.ret.map(|t| " -> " + ty(t)) ?? "") + (if fo.sym != d.name { " = \"" + escape(fo.sym) + "\"" } else { "" })
+}
+
+// where the block's `foreign` keyword starts: the nearest line before `lo` that begins with it
+fn foreign_open(self: F, lo: Int) -> Int {
+    let mut k = lo
+    while k > 0 {
+        let ls = line_begin(self.bs, k - 1)
+        let line = self.src.slice(ls, ls + 9).trim()
+        if line.starts_with("foreign") {
+            return ls
+        }
+        if ls == 0 {
+            return 0
+        }
+        k = ls - 1
+    }
+    0
+}
+
+// A C struct in a foreign block: on one line, unless it was written over several.
+fn foreign_struct(mut self: F, s: ast.StructDecl) -> Int {
+    let close = self.struct_close(s)
+    let head = pub_kw(s.public) + "struct " + s.name + " \{"
+    if !self.has_newline(s.span.lo, close) {
+        self.add(head + (if s.fields.is_empty() { "\}" } else { " " + s.fields.map(|f| f.name + ": " + ty(f.ty)).join(", ") + " \}" }))
+    } else {
+        self.add(head)
+        let mut prev = -1
+        for f in s.fields {
+            self.leading(8, prev, f.span.lo)
+            self.new_line(8)
+            self.add(f.name + ": " + ty(f.ty) + ",")
+            self.trailing(f.ty.span.hi)
+            prev = f.ty.span.hi
+        }
+        self.leading(8, prev, close)
+        self.new_line(4)
+        self.add("\}")
+    }
+    close + 1
+}
+
+fn deprecated_of(it: ast.Item) -> Option[(Str, ast.Span)] {
+    match it {
+        IFn(d) => d.deprecated,
+        IStruct(s) => s.deprecated,
+        IEnum(e) => e.deprecated,
+        IIface(i) => i.deprecated,
+        IType(a) => a.deprecated,
+    }
+}
+
+// The spans of an item's attributes, in the order they are written.
+fn attr_spans(it: ast.Item) -> List[ast.Span] {
+    match it {
+        IFn(d) => [d.deprecated.map(|x| x.1), d.convert.map(|x| x.1)].flat_map(|o| o.map(|s| [s]) ?? []).sort_by(|s| s.lo),
+        _ => deprecated_of(it).map(|x| [x.1]) ?? [],
+    }
+}
+
+// An item's attributes, `@deprecated(...)`, `@encode`, each on its own line
+// above it, as written, then the comments between them and the item.
+// `lo`: where the item's name is.
+fn item_attr(mut self: F, ind: Int, it: ast.Item, lo: Int) {
+    let spans = attr_spans(it)
+    let mut k = 0
+    while k < spans.len() {
+        let asp = spans[k]
+        self.new_line(ind)
+        self.add(self.slice(asp))
+        // a comment after attributes on one line goes after the last
+        let next = spans.get(k + 1)
+        let same_line = match next {
+            Some(b) => self.line_of(b.lo) == self.line_of(asp.hi),
+            None => false,
+        }
+        if !same_line {
+            self.trailing(asp.hi)
+        }
+        let upto = match next {
+            Some(b) => b.lo,
+            None => line_begin(self.bs, lo),
+        }
+        self.leading(ind, asp.hi, upto)
+        k = k + 1
+    }
+}
+
+// Where an item's text starts: its first attribute's line, or its own.
+fn item_line(self: F, it: ast.Item, lo: Int) -> Int {
+    let mut m = lo
+    for s in attr_spans(it) {
+        m = m.min(s.lo)
+    }
+    line_begin(self.bs, m)
+}
+
+fn decl_lo(it: ast.Item) -> Int {
+    match it {
+        IFn(d) => d.span.lo,
+        IStruct(s) => s.span.lo,
+        _ => 0,
+    }
+}
+
+fn foreign_block(mut self: F, lib: Str, ds: List[ast.Item]) -> Int {
+    self.new_line(0)
+    self.add("foreign \"" + escape(lib) + "\" \{")
+    let mut prev = -1
+    for it in ds {
+        let lo = decl_lo(it)
+        let k = self.item_line(it, lo)
+        if prev >= 0 && self.blank_between(prev, k) {
+            self.blank()
+        }
+        let after = self.leading(4, prev, k)
+        if after >= 0 && prev >= 0 && self.blank_between(after, k) {
+            self.blank()
+        }
+        self.item_attr(4, it, lo)
+        self.new_line(4)
+        let hi = match it {
+            IFn(d) => match d.foreign {
+                Some(fo) => {
+                    self.add(foreign_sig(d, fo))
+                    d.body.span.hi
+                },
+                None => prev,
+            },
+            IStruct(s) => self.foreign_struct(s),
+            _ => prev,
+        }
+        self.trailing(hi)
+        prev = hi
+    }
+    let close = self.closing_brace(prev)
+    self.leading(4, prev, close)
+    self.new_line(0)
+    self.add("\}")
+    self.trailing(close + 1)
+    close + 1
+}
+
+fn item_span(self: F, it: ast.Item) -> (Int, Int) {
+    match it {
+        IFn(d) => (d.span.lo, d.body.span.hi),
+        IStruct(s) => (s.span.lo, self.struct_close(s) + 1),
+        IEnum(e) => (e.span.lo, self.enum_close(e) + 1),
+        IIface(i) => (i.span.lo, self.closing_brace(iface_last_hi(i)) + 1),
+        IType(a) => (a.span.lo, a.body.span.hi),
+    }
+}
+
+fn foreign_lib(it: ast.Item) -> Option[Str] {
+    match it {
+        IFn(d) => d.foreign.map(|f| f.lib),
+        IStruct(s) => s.foreign.map(|f| f.lib),
+        _ => None,
+    }
+}
+
+fn is_alias(it: ast.Item) -> Bool {
+    match it {
+        IType(_) => true,
+        _ => false,
+    }
+}
+
+pub fn to_diag(e: parser.ParseError) -> diag.Diag {
+    let d = { diag.error(e.code, e.span, e.message) with notes: e.notes }
+    match e.fix {
+        Some((message, at, replacement)) => d.fix(message, at, replacement),
+        None => d,
+    }
+}
+
+// Parse `src`, first rewriting each field key written `as "key"`, the
+// form `@key("key")` replaced, by the fix its E0130 carries. The text
+// parsed, and the tree, or the error with the text it is about.
+fn parse_migrating(src: Str) -> Result[(Str, ast.File), (Str, diag.Diag)] {
+    let mut text = src
+    while true {
+        match parser.parse(text) {
+            Ok(f) => {
+                return Ok((text, f))
+            },
+            Err(e) => match e.fix {
+                Some((_, at, replacement)) if e.code == "E0130" => {
+                    text = text.slice(0, at.lo) + replacement + text.slice(at.hi, text.len())
+                },
+                _ => {
+                    return Err((text, to_diag(e)))
+                },
+            },
+        }
+    }
+    Err((text, diag.error("E0000", diag.nowhere(), "unreachable")))
+}
+
+// `src` formatted, or why it does not parse: the problem rendered as the
+// OCaml compiler's Diag.render writes it, naming `file`.
+pub fn format(file: Str, src: Str) -> Result[Str, Str] {
+    let (text, f) = match parse_migrating(src) {
+        Ok(r) => r,
+        Err((text, d)) => {
+            return Err(d.render([diag.Source { path: file, text }]))
+        },
+    }
+    let comments = match lexer.lex_comments(text) {
+        Ok((_, cs)) => cs,
+        Err(_) => [],
+    }
+    let bs = text.bytes()
+    let mut nls: List[Int] = []
+    let mut i = 0
+    while i < bs.len() {
+        if bs[i] == 10 {
+            nls.push(i)
+        }
+        i = i + 1
+    }
+    let mut c = F { src: text, bs, nls, inds: [], texts: [], comments, next: 0 }
+    let mut prev = -1
+    for u in f.uses {
+        c.leading(0, prev, u.span.lo)
+        c.new_line(0)
+        c.add("use " + u.text)
+        c.trailing(u.span.hi)
+        prev = u.span.hi
+    }
+    let nuses = f.uses.len()
+    // consecutive declarations of one foreign block print as that block
+    let items = f.items
+    let mut g = 0
+    let mut j = 0
+    let mut last_alias = false
+    while j < items.len() {
+        let it = items[j]
+        let gi = g + nuses
+        g = g + 1
+        match foreign_lib(it) {
+            Some(lib) => {
+                let mut k = j + 1
+                while k < items.len() && foreign_lib(items[k]) == Some(lib) {
+                    k = k + 1
+                }
+                let ds = items.skip(j).take(k - j)
+                j = k
+                last_alias = false
+                let kw_lo = c.foreign_open(c.item_line(it, decl_lo(it)))
+                if gi > 0 {
+                    c.blank()
+                }
+                let after = c.leading(0, prev, kw_lo)
+                if after >= 0 && !c.texts.is_empty() && c.blank_between(after, kw_lo) {
+                    c.blank()
+                }
+                prev = c.foreign_block(lib, ds)
+            },
+            None => {
+                j = j + 1
+                // consecutive aliases stay together, like `use` lines, unless the author spaced them
+                let alias = is_alias(it)
+                let follows_alias = alias && last_alias
+                last_alias = alias
+                let (lo, _) = c.item_span(it)
+                // the item keyword starts a little before its name span
+                let kw_lo = c.item_line(it, lo)
+                if gi > 0 && !(follows_alias && !c.blank_between(prev, kw_lo)) {
+                    c.blank()
+                }
+                let after = c.leading(0, prev, kw_lo)
+                if after >= 0 && !c.texts.is_empty() && c.blank_between(after, kw_lo) {
+                    c.blank()
+                }
+                c.item_attr(0, it, lo)
+                c.item(it)
+                prev = c.item_span(it).1
+            },
+        }
+    }
+    // comments after the last item
+    c.leading(0, prev, c.bs.len() + 1)
+    // drop leading blank lines and collapse runs of blank lines, then a
+    // trailing one
+    let mut out: List[Str] = []
+    let mut prev_blank = true
+    let mut pending_blank = false
+    let mut k = 0
+    while k < c.texts.len() {
+        let t = c.texts[k]
+        if t == "" {
+            if !prev_blank {
+                pending_blank = true
+            }
+            prev_blank = true
+        } else {
+            if pending_blank {
+                out.push("\n")
+                pending_blank = false
+            }
+            out.push(spaces(c.inds[k]) + t + "\n")
+            prev_blank = false
+        }
+        k = k + 1
+    }
+    Ok(out.join(""))
+}

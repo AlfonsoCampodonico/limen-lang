@@ -24,12 +24,12 @@ let tools =
     tool "limen_check" "Type-check a Limen program. Returns \"ok\" or diagnostics as JSON, with error codes, positions, notes and machine-applicable fixes." [ source_p ] [ "source" ];
     tool "limen_run"
       "Run a Limen program and return its exit status, stdout and stderr. The program gets no grants: only root.stdout, root.clock and root.rand work, and stdin is empty; file and network access are denied. Stops after timeout_seconds (default 10)."
-      [ source_p; ("native", bool_prop "Compile to native code instead of interpreting (default false)");
+      [ source_p; ("native", bool_prop "Ignored: programs always run as native code now");
         ("timeout_seconds", int_prop "Time limit, 1 to 60") ]
       [ "source" ];
     tool "limen_test"
       "Run the `test \"name\" { ... }` blocks in a Limen program and report each result. A test that declares `(fs: Fs)` gets a fresh, empty temporary directory. A table test `test \"add\" for (a, b, want) in [(1, 2, 3)] { ... }` runs once per case, named by the case. With bench, also runs the `bench \"name\" { ... }` blocks natively and reports ns/op and allocs/op."
-      [ source_p; ("native", bool_prop "Run natively (default false)"); ("run", str_prop "Only tests and benches whose name contains this text");
+      [ source_p; ("native", bool_prop "Ignored: tests always run as native code now"); ("run", str_prop "Only tests and benches whose name contains this text");
         ("bench", bool_prop "Also run the benchmarks, natively, for 200ms each (default false)");
         ("json", bool_prop "Report as JSON: {tests: [{name, ok, message?, where?, seconds}], benches: [{name, ok, iterations, ns_per_op, allocs_per_op}], passed, failed, seconds}");
         ("timeout_seconds", int_prop "Time limit, 1 to 60") ]
@@ -108,7 +108,6 @@ let call name args =
     | _, [], _ -> text_result "ok"
     | _, ds, _ -> text_result (Diag.list_to_json ds))
   | "limen_run" | "limen_test" ->
-    let native = arg args "native" = J.Bool true in
     let timeout = match arg args "timeout_seconds" with J.Int n -> max 1 (min 60 n) | _ -> 10 in
     let base =
       if name = "limen_run" then [ "run" ]
@@ -118,7 +117,7 @@ let call name args =
         @ (if arg args "bench" = J.Bool true then [ "--bench-time"; "200ms" ] else [])
         @ if arg args "json" = J.Bool true then [ "--json" ] else []
     in
-    let status, o, e = run_cli (base @ if native then [ "--native" ] else []) src timeout in
+    let status, o, e = run_cli base src timeout in
     let head = match status with `Exit n -> Printf.sprintf "exit %d" n | `Timeout -> Printf.sprintf "timed out after %d s" timeout in
     text_result ~is_error:(status <> `Exit 0) (Printf.sprintf "%s\nstdout:\n%s\nstderr:\n%s" head o e)
   | "limen_format" -> (
@@ -140,7 +139,7 @@ let call name args =
     match analyze src with
     | Some items, _, _ -> (
       let off = Lsp.offset_of src (J.to_int (arg args "line")) (J.to_int (arg args "character")) in
-      match Lsp.smallest_at ~file off (Lsp.hover_items src items) with
+      match Lsp.smallest_at ~file off (Lsp.hover_items src (Lsp.mine file items)) with
       | Some (_, s) -> text_result s
       | None -> text_result "nothing typed at that position")
     | None, ds, _ -> text_result ~is_error:true (Diag.list_to_json ds))

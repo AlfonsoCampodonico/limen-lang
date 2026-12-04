@@ -4,12 +4,12 @@ let usage =
   {|limen: a small language where I/O needs a capability
 
 usage:
-  limen run FILE [--native] [--grant net=HOST[:PORT]|*]... [--grant fs=DIR[:ro]] [--grant listen=HOST:PORT]... [--grant env=NAME|*]... [--grant exec=PROGRAM[ ARGS|ARGS...]|*]... [--grant foreign=LIB[,LIB...]|*]... [--seed N] [--no-sandbox] [-- ARGS...]
+  limen run FILE [--interp] [--grant net=HOST[:PORT]|*]... [--grant fs=DIR[:ro]] [--grant listen=HOST:PORT]... [--grant env=NAME|*]... [--grant exec=PROGRAM[ ARGS|ARGS...]|*]... [--grant foreign=LIB[,LIB...]|*]... [--seed N] [--no-sandbox] [-- ARGS...]
   limen build FILE [-o OUT] [--dev] [--emit-c]
   limen check FILE [--json]
-  limen caps FILE [--json]
+  limen caps FILE [--all] [--json]
   limen explain CODE
-  limen test FILE [--native] [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
+  limen test FILE [--interp] [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
   limen fmt FILE... [--write | --check]
   limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]
   limen new DIR [--web]    (a project to start from; --web, a small website in the Limen design)
@@ -23,6 +23,9 @@ usage:
 Stdout, Stderr, Stdin, Clock and Rand are always granted. Net, Fs, Listen, Env, Exec and Foreign exist only
 when granted, by --grant or by the [grants] table of limen.toml. --seed makes Rand repeatable; arguments after -- are root.args(). The process runs in an operating-system sandbox
 limited to those grants (macOS; Linux untested); --no-sandbox turns it off, for debugging.
+run and test build the program natively (a development build, kept in the cache) and run it. Without a C
+compiler, run interprets the program's IR as `eval` does. --interp runs the old interpreter instead, for
+this release only.
 |}
 
 let die_usage msg =
@@ -241,7 +244,20 @@ let ns_per_op b =
   let v = float_of_int b.ns /. float_of_int (max 1 b.iters) in
   if v < 10. then Printf.sprintf "%.2f" v else if v < 100. then Printf.sprintf "%.1f" v else Printf.sprintf "%.0f" v
 
-type test_opts = { native : bool; bench : (int * int) option; pattern : string option; json : bool; coverage : bool }
+(* Whether the C compiler a native build uses is there. *)
+let has_cc () = match Native.which (Native.cc ()) with Some p -> Sys.file_exists p | None -> false
+
+let need_cc what =
+  if not (has_cc ()) then begin
+    Printf.eprintf "limen: %s needs a C compiler, and `%s` is not on the PATH: install one or set CC (or, for this release, use --interp)\n" what (Native.cc ());
+    exit 2
+  end
+
+(* `--interp` keeps the OCaml interpreter for one release. *)
+let interp_note () =
+  prerr_endline "limen: --interp is deprecated and goes in the next release; run and test build native programs by default"
+
+type test_opts = { interp : bool; bench : (int * int) option; pattern : string option; json : bool; coverage : bool }
 
 let cmd_test file (o : test_opts) =
   Package.write_lock := true;
@@ -266,10 +282,14 @@ let cmd_test file (o : test_opts) =
   let start = Unix.gettimeofday () in
   (* a test's own output goes to stdout; with --json, it would break the JSON *)
   let out s = if not o.json then (print_string s; flush stdout) in
-  if o.coverage && (o.native || o.bench <> None) then die_usage "--coverage runs the tests interpreted: leave out --native and --bench";
+  if o.coverage && o.bench <> None then die_usage "--coverage runs the tests interpreted: leave out --bench";
+  if o.interp && o.bench <> None then die_usage "benchmarks run native: leave out --interp";
+  (* coverage counts what the interpreter runs *)
+  let interp = o.interp || o.coverage in
+  if not interp then need_cc "test";
   if o.coverage then Interp.coverage := Some (Hashtbl.create 1024);
   let test_results, bench_results =
-    if o.native || o.bench <> None then run_native_tests items tests benches o.bench
+    if not interp then run_native_tests items tests benches o.bench
     else
       ( List.map
           (fun (n, r, t) -> (n, (match r with Ok () -> Ok () | Error (m, sp) -> Error (m, where_of sp)), t))
@@ -377,8 +397,10 @@ let cmd_new args =
     | Error m -> prerr_endline ("limen: " ^ m); exit 1)
   | _ -> die_usage "new takes a DIR, and optionally --web"
 
-(* limen doc: Markdown (or with --html, one static page) from doc comments. *)
-let cmd_doc args =
+(* limen doc: Markdown (or with --html, one static page) from doc comments.
+   Once the arguments are known to be good, [route] may hand the command to
+   the compiler written in Limen (see [routed]). *)
+let cmd_doc ~route args =
   let rec go srcs std all html out = function
     | "--std" :: r -> go srcs true all html out r
     | "--all" :: r -> go srcs std true html out r
@@ -392,6 +414,7 @@ let cmd_doc args =
   let srcs, std, all, html, out = go [] false false false None args in
   let srcs = srcs @ if std then Doc.std_names () else [] in
   if srcs = [] then die_usage "doc needs a FILE, a standard library module name, or --std";
+  route ("doc" :: args) @@ fun () ->
   let mods =
     List.map
       (fun a ->
@@ -439,9 +462,25 @@ let cmd_check file json =
   else report diags;
   exit (if Diag.errors diags = [] then 0 else 1)
 
-let cmd_caps file json =
+(* `limen caps` lists the program's own functions; with --all, those of the
+   standard library and the dependencies too, and with --json all of them.
+   Functions the compiler writes (`json.to$4`) are never listed. A function
+   is the program's own when its module (the name before the first `.`) is
+   neither a standard library module nor a dependency's. *)
+let listed all (i : Check.fn_info) =
+  (not (String.contains i.name '$'))
+  && (all
+     ||
+     match String.index_opt i.name '.' with
+     | None -> true
+     | Some k ->
+       let m = String.sub i.name 0 k in
+       not (List.mem_assoc m !Modules.std_loaded || List.mem_assoc m !Modules.module_pkg))
+
+let cmd_caps file all json =
   let _, diags, infos = load file in
   if diags <> [] then (report diags; exit 1);
+  let infos = List.filter (listed (all || json)) infos in
   let caps_str (i : Check.fn_info) = List.map Types.cap_name i.caps in
   (* a capability held through a struct or enum says where: `Net (via Client.net)` *)
   let caps_via (i : Check.fn_info) = List.map (Check.cap_text i) i.caps in
@@ -514,6 +553,11 @@ let cmd_run_native file grant_args prog_args =
   Package.write_lock := true;
   let grant_args = toml_grants file @ grant_args in
   warn_foreign (parse_grants grant_args);
+  (* one fs grant: a --grant fs=... flag replaces limen.toml's, as the
+     interpreter's grants do *)
+  let is_fs g = String.starts_with ~prefix:"fs=" g in
+  let last_fs = List.fold_left (fun acc g -> if is_fs g then Some g else acc) None grant_args in
+  let grant_args = List.filter (fun g -> not (is_fs g)) grant_args @ Option.to_list last_fs in
   let items = checked file in
   Lower.lines := true;
   let exe = match Native.run_build items with Ok exe -> exe | Error m -> prerr_string (Native.cc_failed m); exit 1 in
@@ -559,13 +603,14 @@ let cmd_run file grant_args prog_args =
     end;
     exit 1
 
-(* `check`, `caps` and `build` run the compiler written in Limen
+(* `check`, `caps`, `build`, `fmt`, `doc`, `mcp` and the package index
+   commands (`search`, `add`, `index entry`) run the compiler written in Limen
    (selfhost/limen.lmn, shipped as `limen-compiler` beside `limen`, built
    from its C by dev/compiler-c.sh) when there is one: next to this
    executable, links resolved, or where LIMEN_COMPILER names it.
    LIMEN_COMPILER=ocaml, or no limen-compiler (a development build), keeps
    them here. selfhost/check.sh holds the two to the same output, exit
-   status and --json. *)
+   status, --json, formatted text and MCP answers. *)
 let self_hosted () =
   match Sys.getenv_opt "LIMEN_COMPILER" with
   | Some "ocaml" -> None
@@ -588,13 +633,17 @@ let self_hosted () =
    off, as for this compiler, which ships with limen: on Linux a sandbox
    with a writable directory over /usr keeps the C compiler from starting.
    It finds the working directory through PWD, set here from getcwd, and git
-   never stops to ask for a password. *)
+   never stops to ask for a password. `mcp` also runs the programs an agent
+   sends through this limen (`limen run`, `limen test`), which LIMEN_BIN
+   names, under /bin/sh, which keeps their time limit. *)
 let hand_off compiler args =
   Unix.putenv "PWD" (Sys.getcwd ());
   Unix.putenv "GIT_TERMINAL_PROMPT" "0";
+  let mcp = args = [ "mcp" ] in
+  if mcp then Unix.putenv "LIMEN_BIN" (try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name);
   let grants =
     List.concat_map (fun g -> [ "--grant"; g ])
-      [ "fs=/"; "env=*"; "exec=" ^ Native.cc (); "exec=git"; "exec=readlink"; "exec=pkg-config" ]
+      ([ "fs=/"; "env=*"; "exec=" ^ Native.cc (); "exec=git"; "exec=readlink"; "exec=pkg-config" ] @ if mcp then [ "exec=/bin/sh" ] else [])
   in
   let argv = (compiler :: "--no-sandbox" :: grants) @ ("--" :: args) in
   try Unix.execv compiler (Array.of_list argv)
@@ -605,6 +654,16 @@ let hand_off compiler args =
 (* [args] to the compiler written in Limen if there is one, else [here ()]. *)
 let routed args here = match self_hosted () with Some c -> hand_off c args | None -> here ()
 
+(* `run` with no C compiler: the compiler written in Limen interprets the
+   program's IR (`eval`), which refuses what it cannot run (tasks, C, and the
+   Net, Fs, Listen, Env, Exec and Foreign capabilities). *)
+let run_eval file _grants prog_args =
+  match self_hosted () with
+  | Some c ->
+    Printf.eprintf "limen: no C compiler (`%s`), so the program is interpreted, as `limen eval` does\n%!" (Native.cc ());
+    hand_off c ([ "eval"; file; "--" ] @ prog_args)
+  | None -> need_cc "run"
+
 (* The package index commands fail with one plain sentence. *)
 let registry f =
   try f () with Registry.Failed m -> prerr_endline ("limen: " ^ m); exit 1
@@ -613,20 +672,25 @@ let () =
   match List.tl (Array.to_list Sys.argv) with
   | [ "check"; file ] as args -> routed args (fun () -> cmd_check file false)
   | ([ "check"; file; "--json" ] | [ "check"; "--json"; file ]) as args -> routed args (fun () -> cmd_check file true)
-  | [ "caps"; file ] as args -> routed args (fun () -> cmd_caps file false)
-  | ([ "caps"; file; "--json" ] | [ "caps"; "--json"; file ]) as args -> routed args (fun () -> cmd_caps file true)
+  | "caps" :: rest as args -> (
+    let flags, files = List.partition (fun a -> a = "--all" || a = "--json") rest in
+    match files with
+    | [ file ] when List.length (List.sort_uniq compare flags) = List.length flags ->
+      routed args (fun () -> cmd_caps file (List.mem "--all" flags) (List.mem "--json" flags))
+    | _ -> die_usage "caps takes one FILE, and optionally --all and --json")
   | [ "lsp" ] -> Lsp.serve ()
-  | [ "mcp" ] -> Mcp.serve ()
+  | [ "mcp" ] as args -> routed args Mcp.serve
   | [ "spec" ] -> print_string Spec_text.text
-  | "search" :: words -> registry (fun () -> Registry.search words)
-  | [ "add"; spec ] -> registry (fun () -> Registry.add spec)
+  | "search" :: words as args -> routed args (fun () -> registry (fun () -> Registry.search words))
+  | [ "add"; spec ] as args -> routed args (fun () -> registry (fun () -> Registry.add spec))
   | "add" :: _ -> die_usage "add takes one NAME or NAME@VERSION"
-  | [ "index"; "entry" ] -> registry (fun () -> Registry.entry (Sys.getcwd ()))
-  | [ "index"; "entry"; dir ] -> registry (fun () -> Registry.entry dir)
+  | [ "index"; "entry" ] as args -> routed args (fun () -> registry (fun () -> Registry.entry (Sys.getcwd ())))
+  | [ "index"; "entry"; dir ] as args -> routed args (fun () -> registry (fun () -> Registry.entry dir))
   | "index" :: _ -> die_usage "index takes `entry`, and optionally the package's directory"
   | "test" :: rest ->
     let rec go file (o : test_opts) = function
-      | "--native" :: r -> go file { o with native = true } r
+      | "--native" :: r -> go file o r
+      | "--interp" :: r -> interp_note (); go file { o with interp = true } r
       | "--bench" :: r -> go file { o with bench = Some (Option.value o.bench ~default:(1_000_000_000, 0)) } r
       | "--bench-time" :: t :: r -> go file { o with bench = Some (parse_bench_time t) } r
       | "--run" :: p :: r -> go file { o with pattern = Some p } r
@@ -638,14 +702,14 @@ let () =
       | _ :: _ -> die_usage "test takes one FILE"
       | [] -> ( match file with Some f -> cmd_test f o | None -> die_usage "test needs a FILE")
     in
-    go None { native = false; bench = None; pattern = None; json = false; coverage = false } rest
-  | "doc" :: rest -> cmd_doc rest
+    go None { interp = false; bench = None; pattern = None; json = false; coverage = false } rest
+  | "doc" :: rest -> cmd_doc ~route:routed rest
   | "new" :: rest -> cmd_new rest
   | "fmt" :: rest -> (
     let mode = if List.mem "--write" rest then `Write else if List.mem "--check" rest then `Check else `Print in
     match List.filter (fun a -> a <> "--write" && a <> "--check") rest with
     | [] -> die_usage "fmt needs at least one FILE"
-    | files -> cmd_fmt files mode)
+    | files -> routed ("fmt" :: rest) (fun () -> cmd_fmt files mode))
   | [ "explain"; code ] -> (
     match Diag.explain (String.uppercase_ascii code) with
     | Some t -> print_endline (String.uppercase_ascii code ^ ": " ^ t)
@@ -654,12 +718,18 @@ let () =
     (* arguments after `--` go to the program, as `root.args()` *)
     let rec cut acc = function "--" :: r -> (List.rev acc, r) | x :: r -> cut (x :: acc) r | [] -> (List.rev acc, []) in
     let rest, prog_args = cut [] rest in
-    match split_grants rest with
-    | gs, [ file ] -> cmd_run file gs prog_args
-    | gs, ([ "--native"; file ] | [ file; "--native" ]) -> cmd_run_native file gs prog_args
-    | gs, [ a; b; c ] when List.sort compare [ a; b; c ] |> List.filter (fun x -> x = "--native" || x = "--profile") |> List.length = 2 ->
-      Cgen.profile := true;
-      cmd_run_native (List.find (fun x -> x <> "--native" && x <> "--profile") [ a; b; c ]) gs prog_args
+    (* --native is the default now, and still accepted *)
+    let gs, rest = split_grants rest in
+    let interp = List.mem "--interp" rest and profile = List.mem "--profile" rest in
+    match List.filter (fun a -> a <> "--native" && a <> "--interp" && a <> "--profile") rest with
+    | [ file ] when file <> "" && file.[0] <> '-' ->
+      if interp && profile then die_usage "--profile measures the native program: leave out --interp";
+      if interp then (interp_note (); cmd_run file gs prog_args)
+      else if not (has_cc ()) then run_eval file gs prog_args
+      else begin
+        if profile then Cgen.profile := true;
+        cmd_run_native file gs prog_args
+      end
     | _ -> die_usage "run needs exactly one FILE")
   | "build" :: rest ->
     let rec go file out dev emit = function
