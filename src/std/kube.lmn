@@ -660,19 +660,65 @@ pub fn patch_status(mut self: Client, path: Str, body: json.Value) -> Result[(In
     self.send("PATCH", path + "/status", "application/merge-patch+json", json.stringify(body))
 }
 
+// How a watch ended, from `watch`.
+pub struct Watch {
+    // the HTTP status, or for an `ERROR` event in the stream the code of its
+    // Status object (410 Gone for a version too old): 2xx when the watch ran
+    // and ended, or `f` stopped it
+    status: Int,
+    // the last resourceVersion seen, from an event's object or a BOOKMARK,
+    // to start the next watch from; the one given when none came
+    resource_version: Str,
+    // the Status object's message for an error, "" otherwise
+    message: Str,
+}
+
 // Watch `path` from `resource_version` (the latest when it is ""), with
 // bookmarks: each event line goes to `f` as it arrives, until `f` returns
-// false or the API server ends the watch. The status code comes back; an
-// error status (410 Gone for a version too old) sends nothing to `f`.
-pub fn watch(mut self: Client, path: Str, resource_version: Str, f: fn(Str) -> Bool) -> Result[Int, IoError] {
+// false or the API server ends the watch. An error status, or an `ERROR`
+// event in the stream, sends nothing to `f` and ends the watch with its
+// code: 410 Gone means the version is too old, so list again and watch
+// from the list's.
+pub fn watch(mut self: Client, path: Str, resource_version: Str, f: fn(Str) -> Bool) -> Result[Watch, IoError] {
     let version = if resource_version == "" { "" } else { "&resourceVersion={url.encode(resource_version)}" }
     let target = self.base + with_query(path, "watch=1{version}&allowWatchBookmarks=true")
-    let token = self.current_token()?
-    let mut r = http.request_lines(self.net, "GET", target, headers(token, ""), "", f)?
-    if r.status == 401 && self.after_401()? {
-        r = http.request_lines(self.net, "GET", target, headers(self.token, ""), "", f)?
+    // what the lines say, kept here since a closure cannot assign what it
+    // captures: the last version, and an ERROR event's Status
+    let last = shared(resource_version)
+    let failed: Shared[Option[json.Value]] = shared(None)
+    let each = |line: Str| {
+        match json.parse(line) {
+            Ok(e) => match e.get("type") {
+                Some(json.Str("ERROR")) => {
+                    failed.set(Some(e.get("object") ?? json.Null))
+                    false
+                },
+                _ => {
+                    match e.get("object").flat_map(|o| o.get("metadata")).flat_map(|m| m.get("resourceVersion")).flat_map(|v| v.as_str()) {
+                        Some(v) if v != "" => last.set(v),
+                        _ => (),
+                    }
+                    f(line)
+                },
+            },
+            Err(_) => f(line),
+        }
     }
-    Ok(r.status)
+    let token = self.current_token()?
+    let mut r = http.request_lines(self.net, "GET", target, headers(token, ""), "", each)?
+    if r.status == 401 && self.after_401()? {
+        r = http.request_lines(self.net, "GET", target, headers(self.token, ""), "", each)?
+    }
+    match failed.get() {
+        Some(s) => Ok(Watch { status: s.get("code").flat_map(|c| c.as_int()) ?? 500, resource_version: last.get(), message: status_message(s) }),
+        None if r.status >= 300 => Ok(Watch { status: r.status, resource_version: last.get(), message: status_message(json.parse(r.body) ?? json.Null) }),
+        None => Ok(Watch { status: r.status, resource_version: last.get(), message: "" }),
+    }
+}
+
+// A Status object's message, "" when it has none.
+fn status_message(s: json.Value) -> Str {
+    s.get("message").flat_map(|m| m.as_str()) ?? ""
 }
 
 // Run the exec plugin and keep its credential in the client: the token, the
@@ -748,11 +794,11 @@ pub fn patch_status(mut self: ExecClient, path: Str, body: json.Value) -> Result
 
 // A 401 sends nothing to `f`, so the watch is started again with the
 // plugin's fresh credential.
-pub fn watch(mut self: ExecClient, path: Str, resource_version: Str, f: fn(Str) -> Bool) -> Result[Int, IoError] {
+pub fn watch(mut self: ExecClient, path: Str, resource_version: Str, f: fn(Str) -> Bool) -> Result[Watch, IoError] {
     self.fresh()?
-    let code = self.client.watch(path, resource_version, f)?
-    if code == 401 && self.again()? {
+    let w = self.client.watch(path, resource_version, f)?
+    if w.status == 401 && self.again()? {
         return self.client.watch(path, resource_version, f)
     }
-    Ok(code)
+    Ok(w)
 }

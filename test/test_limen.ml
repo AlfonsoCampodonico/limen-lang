@@ -10264,7 +10264,7 @@ fn main(root: Root) -> Result[(), IoError] {
                 true
             })
             l.close()
-            (["{a} {b} {c}"] + seen.get()).join("\n")
+            (["{a.map(|w| w.status)} {b.map(|w| w.status)} {c.map(|w| w.status)}"] + seen.get()).join("\n")
         })
     }
     root.stdout.print(got.join("\n"))
@@ -10279,6 +10279,122 @@ fn main(root: Root) -> Result[(), IoError] {
      {\"type\":\"MODIFIED\",\"object\":{\"kind\":\"StaticSite\",\"metadata\":{\"name\":\"a\"}}}\n\
      {\"type\":\"ADDED\",\"object\":{\"kind\":\"StaticSite\",\"metadata\":{\"name\":\"b\"}}}\n\
      {\"type\":\"ADDED\",\"object\":{\"kind\":\"StaticSite\",\"metadata\":{\"name\":\"s\"}}}\n";
+  (* watch hands back the last resourceVersion it saw, from events and
+     bookmarks, and ends at an ERROR event in a 200 stream as it does at an
+     error status, so a resume loop needs no Shared *)
+  out "kube-watch-version" ~grants:kube_proxy_grants
+    (kube_src {v|
+fn event(kind: Str, name: Str, version: Str) -> Str {
+    "\{\"type\":\"{kind}\",\"object\":\{\"kind\":\"Pod\",\"metadata\":\{\"name\":\"{name}\",\"resourceVersion\":\"{version}\"}}}"
+}
+
+fn gone(message: Str) -> Str {
+    "\{\"type\":\"ERROR\",\"object\":{status_body(410, "Expired", message)}}"
+}
+
+fn shown(w: Result[kube.Watch, IoError]) -> Str {
+    match w {
+        Ok(w) => "{w.status} rv={w.resource_version} message={w.message}",
+        Err(e) => "Err({e})",
+    }
+}
+
+// List, then watch from the list's version; at a 410 list again. The
+// version to go on from is what `watch` hands back.
+fn follow(mut k: kube.Client, path: Str, from: Str, stop: Str) -> Result[Str, IoError] {
+    let mut version = from
+    let mut log: List[Str] = []
+    let mut n = 0
+    while n < 5 {
+        if version == "" {
+            let (_, list) = k.list(path)?
+            version = list.get("metadata").flat_map(|m| m.get("resourceVersion")).flat_map(|v| v.as_str()) ?? ""
+            log.push("listed at {version}")
+        }
+        let w = k.watch(path, version, |line| !line.contains(stop))?
+        log.push("watch: {w.status} rv={w.resource_version}")
+        if w.status == 410 {
+            version = ""
+        } else if w.status < 300 && w.resource_version == "22" {
+            return Ok(log.join("\n"))
+        } else {
+            version = w.resource_version
+        }
+        n = n + 1
+    }
+    Ok(log.join("\n"))
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let mut k = kube.proxy(root.net, "http://127.0.0.1:{l.port()}")
+    let a = [
+        event("ADDED", "p1", "11"),
+        "\{\"type\":\"BOOKMARK\",\"object\":\{\"kind\":\"Pod\",\"metadata\":\{\"resourceVersion\":\"12\"}}}",
+        event("MODIFIED", "p1", "13"),
+        gone("too old resource version: 10 (13)"),
+        event("ADDED", "p2", "99"),
+    ]
+    let got = group g {
+        g.go(|| fake(l, 8, [
+            route("GET", "/a?watch=1&resourceVersion=10&", 200, a.join("\n") + "\n"),
+            route("GET", "/b?watch=1&resourceVersion=5&", 200, [event("ADDED", "b1", "6"), event("MODIFIED", "b1", "7")].join("\n")),
+            route("GET", "/c?watch=1&resourceVersion=5&", 410, status_body(410, "Expired", "too old resource version: 5 (9)")),
+            route("GET", "/d?watch=1&allowWatchBookmarks=true", 200, "not json\n\{\"type\":\"ADDED\",\"object\":\{\"kind\":\"Pod\"}}"),
+            route("GET", "/e?watch=1&resourceVersion=1&", 200, event("ADDED", "e1", "2") + "\n"),
+            route("GET", "/e?watch=1&resourceVersion=2&", 200, gone("too old resource version: 2 (19)") + "\n"),
+            route("GET", "/e?watch=1&resourceVersion=20&", 200, [event("ADDED", "e2", "21"), event("ADDED", "e3", "22")].join("\n")),
+            route("GET", "/e", 200, "\{\"kind\":\"PodList\",\"metadata\":\{\"resourceVersion\":\"20\"},\"items\":[]}"),
+        ], none))
+        g.go(|| {
+            let mut k = k
+            let seen = shared([])
+            let r = [
+                shown(k.watch("/a", "10", |line| {
+                    let _ = seen.update(|xs| xs + [line])
+                    true
+                })),
+                shown(k.watch("/b", "5", |line| {
+                    let _ = seen.update(|xs| xs + [line])
+                    false
+                })),
+                shown(k.watch("/c", "5", |_| true)),
+                shown(k.watch("/d", "", |line| {
+                    let _ = seen.update(|xs| xs + [line])
+                    true
+                })),
+                follow(mut k, "/e", "1", "e3") ?? "follow failed",
+            ]
+            l.close()
+            (r + seen.get()).join("\n")
+        })
+    }
+    root.stdout.print(got.join("\n"))
+    Ok(())
+}
+|v})
+    "GET /a?watch=1&resourceVersion=10&allowWatchBookmarks=true auth=- accept=application/json type=- body=\n\
+     GET /b?watch=1&resourceVersion=5&allowWatchBookmarks=true auth=- accept=application/json type=- body=\n\
+     GET /c?watch=1&resourceVersion=5&allowWatchBookmarks=true auth=- accept=application/json type=- body=\n\
+     GET /d?watch=1&allowWatchBookmarks=true auth=- accept=application/json type=- body=\n\
+     GET /e?watch=1&resourceVersion=1&allowWatchBookmarks=true auth=- accept=application/json type=- body=\n\
+     GET /e?watch=1&resourceVersion=2&allowWatchBookmarks=true auth=- accept=application/json type=- body=\n\
+     GET /e auth=- accept=application/json type=- body=\n\
+     GET /e?watch=1&resourceVersion=20&allowWatchBookmarks=true auth=- accept=application/json type=- body=\n\
+     410 rv=13 message=too old resource version: 10 (13)\n\
+     200 rv=6 message=\n\
+     410 rv=5 message=too old resource version: 5 (9)\n\
+     200 rv= message=\n\
+     watch: 200 rv=2\n\
+     watch: 410 rv=2\n\
+     listed at 20\n\
+     watch: 200 rv=22\n\
+     {\"type\":\"ADDED\",\"object\":{\"kind\":\"Pod\",\"metadata\":{\"name\":\"p1\",\"resourceVersion\":\"11\"}}}\n\
+     {\"type\":\"BOOKMARK\",\"object\":{\"kind\":\"Pod\",\"metadata\":{\"resourceVersion\":\"12\"}}}\n\
+     {\"type\":\"MODIFIED\",\"object\":{\"kind\":\"Pod\",\"metadata\":{\"name\":\"p1\",\"resourceVersion\":\"13\"}}}\n\
+     {\"type\":\"ADDED\",\"object\":{\"kind\":\"Pod\",\"metadata\":{\"name\":\"b1\",\"resourceVersion\":\"6\"}}}\n\
+     not json\n\
+     {\"type\":\"ADDED\",\"object\":{\"kind\":\"Pod\"}}\n";
   out "kube-401-retry" ~grants:(kube_cluster "retry")
     (kube_src {v|
 fn main(root: Root) -> Result[(), IoError] {
@@ -11045,7 +11161,7 @@ fn cases(root: Root) -> Result[Str, IoError] {
     r.push("{status(k.get("/forbidden"))} runs {runs(fs)}")
     r.push("{status(k.get("/ok"))} runs {runs(fs)}")
     // a watch whose first request gets a 401 is started again once
-    let w = k.watch("/w", "", |line| line == "")
+    let w = k.watch("/w", "", |line| line == "").map(|w| w.status)
     r.push("watch {w} runs {runs(fs)}")
     Ok(r.join("\n"))
 }
