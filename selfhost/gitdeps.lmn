@@ -1,0 +1,342 @@
+// Git dependencies, as src/package.ml's `resolve` has them: each is cloned
+// with the `git` command into the cache, one directory per commit, without
+// its .git directory,
+//
+//     $LIMEN_CACHE (or $XDG_CACHE_HOME/limen, or ~/.cache/limen)
+//       git/<url-key>/<commit>/
+//
+// and limen.lock, next to limen.toml, records the exact commit each one
+// resolved to and a hash of its files, one line per dependency:
+//
+//     json2 https://example.com/json2.git tag:v1.2.0 <commit> blake2b:<hex>
+//
+// The first load fetches a dependency; later ones use the locked commit and
+// check the cached files against the hash every time. Only a build writes
+// limen.lock (`write_lock`); check and caps read it. Errors are E0322
+// (fetch) and E0323 (lock), with the OCaml messages. Files are reached
+// through the Fs, git through the Exec: the cache must be inside what the
+// Fs grants, and git gets only the environment the Env grants (the routed
+// `limen` grants it all, so git sees what it would under the OCaml one).
+use ast
+use diag
+use disk
+use hash
+use package
+use paths
+
+pub struct Git {
+    exec: Exec,
+    rand: Rand,
+    // LIMEN_CACHE, XDG_CACHE_HOME and HOME as the Env gives them, "" unset
+    limen_cache: Str,
+    xdg_cache_home: Str,
+    home: Str,
+    // whether this load may write limen.lock: a build may, check and caps
+    // only read it
+    write_lock: Bool,
+}
+
+// A git dependency at its locked commit, as a line of limen.lock.
+struct Line {
+    name: Str,
+    url: Str,
+    rev: Str,
+    commit: Str,
+    hash: Str,
+}
+
+fn header() -> Str {
+    "# limen.lock: the exact version of each git dependency, and the C libraries of each trusted one, written by limen. Commit it.\n"
+}
+
+// The cache, as src/package.ml's cache_dir finds it.
+pub fn cache_dir(self: Git) -> Str {
+    if self.limen_cache != "" {
+        return self.limen_cache
+    }
+    if self.xdg_cache_home != "" {
+        return paths.concat(self.xdg_cache_home, "limen")
+    }
+    paths.concat(paths.concat(if self.home == "" { "." } else { self.home }, ".cache"), "limen")
+}
+
+// A directory name for a repository: its URL with every byte but letters,
+// digits, `.` and `-` made `_`, its last 60 bytes, and 12 hex digits of
+// its hash.
+fn url_key(url: Str) -> Str {
+    let mut safe = bytes([])
+    let b = url.to_bytes()
+    for i in 0..<b.len() {
+        let c = b[i]
+        let keep = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 46 || c == 45
+        safe.push(if keep { c } else { 95 })
+    }
+    let s = safe.to_str()
+    let s = if s.len() > 60 { s.slice(s.len() - 60, s.len()) } else { s }
+    s + "-" + hash.blake2b256_hex(url.to_bytes()).slice(0, 12)
+}
+
+fn commit_dir(self: Git, url: Str, commit: Str) -> Str {
+    paths.concat(paths.concat(paths.concat(self.cache_dir(), "git"), url_key(url)), commit)
+}
+
+// ---------- limen.lock ----------
+
+// The git lines of limen.lock (`file` is its number among the files, for
+// the span of a malformed line).
+fn read_lock(text: Str, file: Int) -> Result[List[Line], diag.Diag] {
+    let mut out: List[Line] = []
+    let mut lo = 0
+    for l in text.split("\n") {
+        let start = lo
+        lo = lo + l.len() + 1
+        let t = l.trim()
+        if t == "" || t.starts_with("#") || t.starts_with("foreign ") {
+            continue
+        }
+        match t.split(" ").filter(|w| w != "") {
+            [name, url, rev, commit, h] => out.push(Line { name, url, rev, commit, hash: h }),
+            _ => {
+                return Err(diag.error("E0323", ast.Span { file, lo: start, hi: start + l.len() }, "malformed line in limen.lock; expected NAME URL REV COMMIT HASH (delete the line to fetch again)"))
+            },
+        }
+    }
+    Ok(out)
+}
+
+// The `foreign NAME LIB,LIB` lines of limen.lock, as they are written back.
+fn foreign_lines(text: Str) -> List[Str] {
+    text.split("\n").flat_map(|l| match l.trim().split(" ").filter(|w| w != "") {
+        ["foreign", name, libs] => ["foreign {name} {libs}\n"],
+        _ => [],
+    })
+}
+
+// ---------- the files of a dependency ----------
+
+// A hash of every file under `dir` (a path in the Fs): each path and its
+// contents, in sorted order, links as their text, .git directories left
+// out.
+fn content_hash(fs: Fs, dir: Str) -> Result[Str, Str] {
+    let b = walk(fs, dir, "", bytes([]))?
+    Ok("blake2b:" + hash.blake2b256_hex(b))
+}
+
+fn walk(fs: Fs, dir: Str, rel: Str, acc: Bytes) -> Result[Bytes, Str] {
+    let mut b = acc
+    let full = if rel == "" { dir } else { paths.concat(dir, rel) }
+    let names = fs.list(full).map_error(|e| "{e}")?
+    for n in names.sort() {
+        let r = if rel == "" { n } else { rel + "/" + n }
+        let p = paths.concat(dir, r)
+        match fs.read_link(p) {
+            Ok(target) => {
+                b.push_all(("L " + r).to_bytes())
+                b.push(0)
+                b.push_all(target.to_bytes())
+                b.push(0)
+                continue
+            },
+            Err(_) => {},
+        }
+        if fs.is_dir(p) {
+            if n != ".git" {
+                b = walk(fs, dir, r, b)?
+            }
+            continue
+        }
+        let size = (fs.info(p).map_error(|e| "{e}")?).size
+        b.push_all(("F " + r).to_bytes())
+        b.push(0)
+        b.push_all(size.to_str().to_bytes())
+        b.push(0)
+        let mut at = 0
+        while at < size {
+            let piece = fs.read_at(p, at, (size - at).min(1 << 24)).map_error(|e| "{e}")?
+            if piece.is_empty() {
+                break
+            }
+            b.push_all(piece)
+            at = at + piece.len()
+        }
+    }
+    Ok(b)
+}
+
+// Make directory `path` (in the Fs) and its parents; failing leaves it to
+// the next step to say what is wrong.
+fn make_dirs(fs: Fs, path: Str) {
+    if path == "" || path == "." || path == "/" || fs.exists(path) {
+        return
+    }
+    make_dirs(fs, paths.dirname(path))
+    match fs.make_dir(path) {
+        _ => {},
+    }
+}
+
+// Remove `path` (in the Fs) and everything under it, links unfollowed.
+// The links go first: the Fs refuses to remove a link whose target is
+// already gone, and a link may point at a file removed before it.
+fn remove_all(fs: Fs, path: Str) {
+    remove_links(fs, path)
+    remove_rest(fs, path)
+}
+
+fn remove_links(fs: Fs, path: Str) {
+    if fs.read_link(path).is_ok() {
+        match fs.remove(path) {
+            _ => {},
+        }
+    } else if fs.is_dir(path) {
+        for n in fs.list(path) ?? [] {
+            remove_links(fs, paths.concat(path, n))
+        }
+    }
+}
+
+fn remove_rest(fs: Fs, path: Str) {
+    if fs.is_dir(path) {
+        for n in fs.list(path) ?? [] {
+            remove_rest(fs, paths.concat(path, n))
+        }
+    }
+    match fs.remove(path) {
+        _ => {},
+    }
+}
+
+// ---------- git ----------
+
+// Run git, giving its stdout. Hooks and command-running transports are off.
+fn git(self: Git, args: List[Str]) -> Result[Str, Str] {
+    match self.exec.run("git", ["-c", "protocol.ext.allow=never", "-c", "core.hooksPath=/dev/null"] + args) {
+        Ok(o) => if o.code == 0 {
+            Ok(o.stdout.trim())
+        } else if o.code == 127 {
+            Err("cannot run git; is it installed?")
+        } else {
+            Err(o.stderr.trim())
+        },
+        Err(_) => Err("cannot run git; is it installed?"),
+    }
+}
+
+// Clone `url`, check out `rev` (`tag:T` or `commit:C`), and move the files
+// into the cache. Gives the full commit.
+fn fetch(self: Git, fs: Fs, place: disk.Place, url: Str, rev: Str) -> Result[Str, Str] {
+    let base = paths.concat(self.cache_dir(), "git")
+    make_dirs(fs, place.locate(base))
+    let tmp = paths.concat(base, "tmp-{self.rand.int(0, 1 << 30)}-{self.rand.int(0, 1 << 30)}")
+    let got = self.clone_into(fs, place, url, rev, tmp)
+    remove_all(fs, place.locate(tmp))
+    got
+}
+
+fn clone_into(self: Git, fs: Fs, place: disk.Place, url: Str, rev: Str, tmp: Str) -> Result[Str, Str] {
+    self.git(["clone", "--quiet", "--no-checkout", "--", url, tmp])?
+    let tag = rev.starts_with("tag:")
+    let name = if tag { rev.slice(4, rev.len()) } else { rev.slice(7, rev.len()) }
+    let want = if tag { "refs/tags/" + name } else { name }
+    let commit = match self.git(["-C", tmp, "rev-parse", "--verify", "--quiet", want + "^\{commit\}"]) {
+        Ok(c) => c,
+        Err(_) => {
+            return Err(if tag { "{url} has no tag `{name}`" } else { "{url} has no commit `{name}`" })
+        },
+    }
+    self.git(["-C", tmp, "checkout", "--quiet", "--detach", commit])?
+    remove_all(fs, place.locate(paths.concat(tmp, ".git")))
+    let final = self.commit_dir(url, commit)
+    make_dirs(fs, place.locate(paths.dirname(final)))
+    if !fs.exists(place.locate(final)) {
+        match fs.rename(place.locate(tmp), place.locate(final)) {
+            _ => {},
+        }
+    }
+    Ok(commit)
+}
+
+// ---------- resolving ----------
+
+// Each git dependency of `m` fetched or found in the cache and checked
+// against limen.lock, which a build then writes if it changed; each one's
+// `dir` is then its directory in the cache. On a problem, the files with
+// limen.lock added when the problem is in it.
+pub fn resolve(self: Git, fs: Fs, place: disk.Place, m: package.Manifest, files: List[diag.Source]) -> Result[package.Manifest, (List[diag.Source], diag.Diag)] {
+    let lock_path = paths.concat(paths.dirname(m.path), "limen.lock")
+    let in_fs = place.locate(lock_path)
+    let exists = fs.exists(in_fs)
+    let text = if exists { fs.read(in_fs) ?? "" } else { "" }
+    let locked = match read_lock(text, files.len()) {
+        Ok(ls) => ls,
+        Err(d) => {
+            return Err((files + [diag.Source { path: lock_path, text }], d))
+        },
+    }
+    let mut changed = false
+    let mut lines: List[Line] = []
+    let mut deps: List[package.Dep] = []
+    for d in m.deps {
+        let g = match d.git {
+            Some(g) => g,
+            None => {
+                deps.push(d)
+                continue
+            },
+        }
+        let fetch_err = |msg: Str| (files, diag.error("E0322", d.span, "cannot fetch dependency `{d.name}`: {msg}"))
+        let line = match locked.find(|l| l.name == d.name && l.url == g.url && l.rev == g.rev) {
+            Some(l) => {
+                let dir = self.commit_dir(g.url, l.commit)
+                if !fs.exists(place.locate(dir)) {
+                    match self.fetch(fs, place, g.url, "commit:" + l.commit) {
+                        Ok(c) => if c != l.commit {
+                            return Err(fetch_err("commit {l.commit} from limen.lock resolved to {c}"))
+                        },
+                        Err(msg) => {
+                            return Err(fetch_err(msg))
+                        },
+                    }
+                }
+                let h = content_hash(fs, place.locate(dir)).map_error(|msg| fetch_err(msg))?
+                if h != l.hash {
+                    let short = l.commit.slice(0, l.commit.len().min(12))
+                    let problem = diag.error("E0323", d.span, "dependency `{d.name}` at {short} does not match limen.lock: its files hash to {h}, the lock says {l.hash}").note("the cached copy at {dir} was changed, or the repository's history was rewritten").note("delete that directory to fetch it again; if it still does not match, do not trust the new contents")
+                    return Err((files, problem))
+                }
+                l
+            },
+            None => {
+                let commit = self.fetch(fs, place, g.url, g.rev).map_error(|msg| fetch_err(msg))?
+                if g.rev.starts_with("commit:") {
+                    let c = g.rev.slice(7, g.rev.len())
+                    if !commit.starts_with(c) {
+                        return Err(fetch_err("`{c}` resolved to {commit}"))
+                    }
+                }
+                changed = true
+                let h = content_hash(fs, place.locate(self.commit_dir(g.url, commit))).map_error(|msg| fetch_err(msg))?
+                Line { name: d.name, url: g.url, rev: g.rev, commit, hash: h }
+            },
+        }
+        lines.push(line)
+        let mut fetched = d
+        fetched.dir = self.commit_dir(g.url, line.commit)
+        deps.push(fetched)
+    }
+    if self.write_lock && (changed || lines.len() != locked.len()) {
+        let keep = foreign_lines(text)
+        if !(lines.is_empty() && keep.is_empty() && !exists) {
+            let body = lines.map(|l| "{l.name} {l.url} {l.rev} {l.commit} {l.hash}\n").join("")
+            match fs.write(in_fs, header() + body + keep.join("")) {
+                Ok(_) => {},
+                Err(e) => {
+                    return Err((files, diag.error("E0323", diag.nowhere(), "cannot write limen.lock: {e}")))
+                },
+            }
+        }
+    }
+    let mut out = m
+    out.deps = deps
+    Ok(out)
+}

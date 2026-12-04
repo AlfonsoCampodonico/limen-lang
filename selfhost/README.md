@@ -157,7 +157,7 @@ dune build && _build/default/bin/main.exe build selfhost/limen.lmn -o tsc
   --grant env=PWD --grant env=CC --grant env=PATH --grant env=HOME \
   --grant env=LIMEN_CACHE --grant env=XDG_CACHE_HOME --grant env=DEVELOPER_DIR --grant env=LIMEN_OPENSSL \
   --grant env=LIBRARY_PATH --grant env=CPATH --grant env=C_INCLUDE_PATH --grant env=SDKROOT --grant env=MACOSX_DEPLOYMENT_TARGET \
-  --grant exec=cc --grant exec=readlink --grant exec=pkg-config \
+  --grant exec=cc --grant exec=git --grant exec=readlink --grant exec=pkg-config \
   -- build examples/hello.lmn -o hello
 ```
 
@@ -210,9 +210,18 @@ dune build && _build/default/bin/main.exe build selfhost/limen.lmn -o tsc
 sh selfhost/check.sh
 ```
 
-The loader does not fetch git dependencies (the OCaml one runs git and
-keeps limen.lock), and it sees only what its Fs grants: a dependency or
-an embedded file outside the granted directory does not exist for it.
+The loader sees only what its Fs grants: a dependency or an embedded
+file outside the granted directory does not exist for it. The compiler
+fetches git dependencies as the OCaml one does (`gitdeps.lmn`, which is
+`resolve` in `src/package.ml`): `git` through the Exec, into the cache
+through the Fs, checked against limen.lock by a BLAKE2b hash of their files
+(`hash.blake2b256`), the lock written by a build only. So it needs `exec=git`
+and the cache inside its Fs, and git sees only the environment its Env
+grants. The programs that print a stage (`load.lmn`, `check.lmn`,
+`lowered.lmn`) only read: they refuse a git dependency (E0322). `check.sh`
+compares the two compilers on a package that depends on a local repository:
+fetching by tag and by commit, the lock, a changed cache, a lost cache, a
+malformed lock, a missing tag and a missing commit.
 
 ## The compiler as one C file
 

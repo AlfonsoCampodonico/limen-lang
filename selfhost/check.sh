@@ -20,6 +20,7 @@
 # book's examples when the book is checked out next to this repository
 # (or at $LIMEN_BOOK). With the book there, it also checks that the design
 # copied from it into src/design (dev/design_sync.py) is still the same.
+# Then git dependencies, fetched from a local repository by both compilers.
 # Last, with a wasm32-wasip1 toolchain, the compiler built to WebAssembly
 # (dev/wasm/build.sh) gives the JSON this one does (dev/wasm/check.sh).
 set -e
@@ -398,6 +399,72 @@ if [ -d "$book" ]; then
 else
   echo "skipped the book's examples: no $book"
 fi
+# Git dependencies (selfhost/gitdeps.lmn against src/package.ml): a
+# package depending on a local repository, each compiler with a cache of its
+# own. Fetching by tag and by commit, the lock a build writes and later loads
+# reuse, a changed cached copy, a lost cache, a malformed lock, a missing tag
+# and a commit that is not there: same output, diagnostics, exit status and
+# limen.lock. The Limen compiler runs without the OS sandbox here, as the
+# routed `limen` runs it, since git reads the user's configuration.
+gw="$out/git"
+mkdir -p "$gw/repo"
+(cd "$gw/repo" && git init -q && printf 'pub fn hi() -> Str {\n    "hi"\n}\n' > lib.lmn && mkdir sub && echo x > sub/f \
+  && ln -s lib.lmn link && git add -A && git -c user.email=check@limen -c user.name=check commit -qm one && git tag v1)
+# git_app TABLE: the program, for both compilers, depending on the
+# repository as TABLE says (`tag = "v1"`)
+git_app() {
+  for who in want got; do
+    rm -rf "$gw/app-$who"
+    mkdir -p "$gw/app-$who"
+    printf '[package]\nname = "app"\n\n[dependencies]\nlib = { git = "file://%s/repo", %s }\n' "$gw" "$1" > "$gw/app-$who/limen.toml"
+    printf 'use lib\n\nfn main(root: Root) {\n    root.stdout.print(lib.hi())\n}\n' > "$gw/app-$who/main.lmn"
+  done
+}
+# compare_git LABEL ARGS...: both compilers on the program, then its lock;
+# each one's directories read the same in the output
+compare_git() {
+  label=$1
+  shift
+  (cd "$gw/app-want" && LIMEN_CACHE="$gw/cache-want" "$limen_abs" "$@") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+  (cd "$gw/app-got" && PWD="$gw/app-got" LIMEN_CACHE="$gw/cache-got" "$out/tsc" --no-sandbox --grant fs=/ --grant 'env=*' \
+    --grant "exec=${CC:-cc}" --grant exec=git --grant exec=readlink --grant exec=pkg-config -- "$@") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+  for who in want got; do
+    if [ -f "$gw/app-$who/limen.lock" ]; then cat "$gw/app-$who/limen.lock" >> "$out/$who"; fi
+    sed -e "s|cache-$who|cache-X|g" -e "s|app-$who|app-X|g" "$out/$who" > "$out/$who.s" && mv "$out/$who.s" "$out/$who"
+    sed -e "s|cache-$who|cache-X|g" -e "s|app-$who|app-X|g" "$out/$who.err" > "$out/$who.s" && mv "$out/$who.s" "$out/$who.err"
+  done
+  same "git dependency: $label"
+}
+git_n=0 git_bad=0
+git_case() {
+  git_n=$((git_n + 1))
+  compare_git "$@" || git_bad=$((git_bad + 1))
+}
+git_app 'tag = "v1"'
+git_case "check, fetching" check main.lmn
+git_case "check --json" check --json main.lmn
+git_case "build writes the lock" build main.lmn --emit-c -o out
+git_case "build with the lock" build main.lmn --emit-c -o out
+git_case "caps" caps main.lmn
+for d in "$gw"/cache-want/git/*/*/ "$gw"/cache-got/git/*/*/; do echo changed >> "$d/lib.lmn"; done
+git_case "a changed cached copy" check main.lmn
+rm -rf "$gw/cache-want" "$gw/cache-got"
+git_case "the locked commit fetched again" check main.lmn
+for who in want got; do echo "not a lock line" >> "$gw/app-$who/limen.lock"; done
+git_case "a malformed lock" check main.lmn
+git_app 'tag = "v9"'
+git_case "a missing tag" build main.lmn --emit-c -o out
+commit=$(git -C "$gw/repo" rev-parse HEAD)
+git_app "commit = \"$(echo "$commit" | cut -c1-7)\""
+git_case "a short commit" build main.lmn --emit-c -o out
+git_app 'commit = "deadbee"'
+git_case "a commit not there" check main.lmn
+if [ -n "$(ls "$gw/cache-got/git" | grep '^tmp-')" ]; then
+  echo "git dependency: a failed fetch left $(ls "$gw/cache-got/git" | grep '^tmp-') in the cache"
+  git_bad=$((git_bad + 1))
+fi
+echo "$((git_n - git_bad))/$git_n git dependency cases give the same results"
+[ "$git_bad" -eq 0 ] || failed=1
 # the compiler built to WebAssembly, for the playground, against this one
 if sh dev/wasm/build.sh --probe; then
   if sh dev/wasm/build.sh && LIMEN_TSC="$out/tsc" sh dev/wasm/check.sh; then :; else failed=1; fi

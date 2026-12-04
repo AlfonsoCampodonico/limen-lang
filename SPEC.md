@@ -2638,6 +2638,7 @@ Cryptographic hashes of `Bytes`: SHA-256 (FIPS 180-4) and HMAC-SHA-256 (RFC 2104
 | `hmac_sha256(key, data) -> Bytes`, `hmac_sha256_hex(key, data)` | the MAC of `data` under `key`, any length of key (one over 64 bytes is hashed first, as the RFC says) |
 | `sha1(data)`, `sha1_hex(data)`, `hmac_sha1(key, data)` | SHA-1: 20 bytes |
 | `md5(data)`, `md5_hex(data)` | MD5 (RFC 1321): 16 bytes |
+| `blake2b256(data)`, `blake2b256_hex(data)` | BLAKE2b with a 32-byte digest and no key (RFC 7693), what limen.lock records of a dependency's files: `blake2b256_hex("abc".to_bytes())` is `"bddd813c...68d52319"` |
 | `sha256_new()`, `sha1_new()`, `md5_new()`, `hmac_sha256_new(key)`, `hmac_sha1_new(key)`, `new(algo) -> Hasher` | a hash computed a piece at a time, fed nothing yet; `algo` is `hash.Sha256`, `hash.Sha1` or `hash.Md5` |
 | `h.update(data) -> Hasher` | the hasher fed `data` after what it was fed before: any split of the data gives the same digest. Whole 64-byte blocks are hashed at once, and only an unfinished block's bytes are kept |
 | `h.finish() -> Bytes`, `h.finish_hex() -> Str` | the digest (or MAC) of everything fed, as the one-shot function gives it |
