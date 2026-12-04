@@ -12,13 +12,15 @@
 # the same output, the same diagnostics on stderr and the same exit status
 # when there is no C; and programs built
 # by the Limen compiler run as those the OCaml compiler builds. `fmt`
-# (selfhost/fmt.lmn against src/fmt.ml) prints, checks and writes the same.
+# (selfhost/fmt.lmn against src/fmt.ml) prints, checks and writes the same,
+# and the MCP servers (selfhost/mcp.lmn against src/mcp.ml) answer the same
+# requests (selfhost/tests/mcp/requests.py makes them) the same.
 #   sh selfhost/check.sh
 # They are compared on every .lmn file in the repository, on the edge cases
 # in selfhost/tests (the loader's in selfhost/tests/load, one directory
 # each, the checker's in selfhost/tests/check, the lowering's in
 # selfhost/tests/ir, C generation's in selfhost/tests/c, the formatter's
-# in selfhost/tests/fmt), and on the
+# in selfhost/tests/fmt, the MCP server's in selfhost/tests/mcp), and on the
 # book's examples when the book is checked out next to this repository
 # (or at $LIMEN_BOOK). With the book there, it also checks that the design
 # copied from it into src/design (dev/design_sync.py) is still the same.
@@ -157,17 +159,16 @@ compare_c() {
 }
 
 # compare_json DIR FILE: `check --json` and `caps --json` with both
-# compilers (the Limen one through `limen`), in both argument orders: stdout and exit status (the
-# diagnostics a program prints without --json are on stderr, and are
-# compared with the other commands')
+# compilers (the Limen one through `limen`), in both argument orders, and
+# `caps` as text, the program's own functions and with --all: stdout and
+# exit status (the diagnostics a program prints without --json are on
+# stderr, and are compared with the other commands')
 compare_json() {
   ok=0
-  for cmd in check caps; do
-    for order in "FILE --json" "--json FILE"; do
-      (cd "$1" && "$limen_abs" $cmd $(echo "$order" | sed "s|FILE|$2|")) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-      (cd "$1" && routed $cmd $(echo "$order" | sed "s|FILE|$2|")) > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-      same "$1/$2 ($cmd $order)" || ok=1
-    done
+  for args in "check FILE --json" "check --json FILE" "caps FILE --json" "caps --json FILE" "caps FILE" "caps --all FILE"; do
+    (cd "$1" && "$limen_abs" $(echo "$args" | sed "s|FILE|$2|")) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+    (cd "$1" && routed $(echo "$args" | sed "s|FILE|$2|")) > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+    same "$1/$2 ($args)" || ok=1
   done
   return $ok
 }
@@ -197,6 +198,22 @@ compare_fmt_write() {
   cat "$out/fw-want/$2" >> "$out/want"
   cat "$out/fw-got/$2" >> "$out/got"
   same "$1/$2 (fmt --write)"
+}
+
+# compare_mcp DIR FILE: the requests requests.py makes of DIR/FILE (at
+# $mcp_names of its names, every one with 0), sent to both MCP servers (the
+# Limen one through `limen`) running in DIR: every answer, with the run
+# times and temporary paths of `limen_run` and `limen_test` left out
+mcp_requests=$PWD/selfhost/tests/mcp/requests.py
+mcp_names=8
+mcp_norm() {
+  sed -E 's/limen-mcp-[0-9]+-[0-9]+/limen-mcp-N/g; s/seconds\\":[0-9.e+-]+/seconds\\":S/g; s/\(([0-9]+)ms\)/(Nms)/g'
+}
+compare_mcp() {
+  python3 "$mcp_requests" "$mcp_names" "$1/$2" > "$out/mcp.jsonl"
+  (cd "$1" && "$limen_abs" mcp < "$out/mcp.jsonl" 2> "$out/want.err") | mcp_norm > "$out/want"
+  (cd "$1" && routed mcp < "$out/mcp.jsonl" 2> "$out/got.err") | mcp_norm > "$out/got"
+  same "$1/$2 (mcp)"
 }
 
 # compare_dev_c DIR FILE: the C of a development build, with its `#line`
@@ -412,6 +429,20 @@ for args in "--check $fmt_cases" "$fmt_cases" "--write selfhost/tests/fmt/missin
 done
 echo "$((n - bad))/$n fmt command lines give the same results"
 [ "$bad" -eq 0 ] || failed=1
+# every method, every tool, programs run and tested, every error code
+# explained, and lines that are not JSON, in one session
+python3 "$mcp_requests" --protocol > "$out/mcp.jsonl"
+"$limen_abs" mcp < "$out/mcp.jsonl" 2> "$out/want.err" | mcp_norm > "$out/want"
+routed mcp < "$out/mcp.jsonl" 2> "$out/got.err" | mcp_norm > "$out/got"
+if same "the MCP session"; then
+  echo "the MCP servers answer all $(wc -l < "$out/mcp.jsonl" | tr -d ' ') lines of the session the same"
+else
+  failed=1
+fi
+check "examples and edge cases get the same MCP answers" compare_mcp -- $(ls examples/*.lmn) selfhost/tests/*.lmn
+mcp_names=0
+check "MCP edge cases get the same answers at every name" compare_mcp -- $(ls selfhost/tests/mcp/*.lmn)
+mcp_names=8
 check "edge cases compile to the same development C" compare_dev_c -- $c_cases
 check "examples compile to the same development C" compare_dev_c -- $(ls examples/*.lmn)
 check "edge cases compile to the same profiled C" compare_profile_c -- $c_cases
@@ -460,6 +491,7 @@ if [ -d "$book" ]; then
   check "book examples give the same JSON" compare_json -- $examples
   check "book examples format the same" compare_fmt -- $examples
   check "book examples are written the same by fmt --write" compare_fmt_write -- $examples
+  check "book examples get the same MCP answers" compare_mcp -- $examples
   book_tests=$(grep -l '^test \|^bench ' $examples)
   check "book test binaries compile to the same C" compare_test_c -- $book_tests
   # programs built by both compilers, run: concurrency, HTTP, TLS, JSON,
