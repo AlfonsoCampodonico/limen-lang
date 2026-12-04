@@ -398,3 +398,20 @@ fn flat_map[T, E, U](self: Result[T, E], f: fn(T) -> Result[U, E]) -> Result[U, 
         Err(e) => Err(e),
     }
 }
+
+// The value inside an `Ok`, or None for an `Err`: `json.from_value(v).ok()`
+// drops the error when only success matters.
+fn ok[T, E](self: Result[T, E]) -> Option[T] {
+    match self {
+        Ok(x) => Some(x),
+        Err(_) => None,
+    }
+}
+
+// The error inside an `Err`, or None for an `Ok`.
+fn err[T, E](self: Result[T, E]) -> Option[E] {
+    match self {
+        Ok(_) => None,
+        Err(e) => Some(e),
+    }
+}

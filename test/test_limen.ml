@@ -13413,6 +13413,31 @@ fn main(root: Root) {
 }
 |}
     "Ok(21) Ok(10) Err(\"5 is odd\")\nErr(\"no\") Err(\"no\") Ok(\"#20\")\nSome([8]) None\nNone [1, 1, 2, 2]\n";
+  (* ok and err: a Result as an Option *)
+  out "result-ok-err"
+    {v|use json
+
+struct Todo {
+    id: Int,
+    title: Str,
+}
+
+fn half(n: Int) -> Result[Int, Str] {
+    if n % 2 == 0 { Ok(n / 2) } else { Err("{n} is odd") }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{half(8).ok()} {half(3).ok()} {half(8).err()} {half(3).err()}")
+    out.print("{half(10).ok() ?? 0} {half(3).ok().map(|x| x + 1)} {half(4).ok().flat_map(|x| half(x).ok())}")
+    let rs = [half(2), half(5), half(6)]
+    out.print("{rs.map(|r| r.ok())} {rs.map(|r| r.err()).filter(|e| e.is_some()).len()}")
+    let t: Option[Todo] = json.from_value(json.to_value(Todo { id: 1, title: "a" })).ok()
+    let bad: Option[Todo] = json.from_value(json.Arr([])).ok()
+    out.print("{t.map(|x| x.title)} {bad.is_none()}")
+}
+|v}
+    "Some(4) None None Some(\"3 is odd\")\n5 None Some(1)\n[Some(1), None, Some(3)] 1\nSome(\"a\") true\n";
   (let src = "fn main(root: Root) {\n    let r: Result[Int, Str] = Ok(1)\n    let o = Some(2)\n    let a = r.and_then(|x| Ok(x + 1))\n    let b = o.and_then(|x| Some(x))\n}\n" in
    let _, ds, _ = compile "and-then-fix" src in
    ok "and-then-gone" (codes ds = [ "E0105"; "E0105" ]) (String.concat " " (codes ds));
