@@ -100,6 +100,9 @@ let compile ?(modules = []) name src =
     check_fmt name src ();
     Modules.load_and_check file src)
 
+(* [s] with every [a] in it replaced by [b]. *)
+let replace_sub s a b = if a = "" then s else String.concat b (Array.to_list (Core.split s a))
+
 let codes ds = List.map (fun (d : Diag.t) -> d.code) ds
 
 (* [feed]: a shell command whose output becomes the program's stdin, through
@@ -119,12 +122,34 @@ let with_stdin feed f =
         Unix.close saved;
         ignore (Unix.waitpid [] pid))
 
-let run ?(grants = Interp.no_grants) ?modules ?feed name src =
+(* What a program is granted, natively or through `limen eval`: the
+   flags after the program's name. *)
+type grants = {
+  net : string list;
+  fs : (string * bool) option; (* realpath, read-only *)
+  listen : string list;
+  env : string list; (* variable names, or "*" *)
+  exec : string list; (* program names, or "*" *)
+  foreign : string list; (* C libraries, or "*" *)
+  seed : int option; (* makes Rand deterministic *)
+  args : string list; (* command-line arguments after `--` *)
+}
+
+let no_grants = { net = []; fs = None; listen = []; env = []; exec = []; foreign = []; seed = None; args = [] }
+
+let interp_grants (g : grants) : Interp.grants =
+  { Interp.net = g.net; fs = g.fs; listen = g.listen; env = g.env; exec = g.exec; foreign = g.foreign; seed = g.seed; args = g.args }
+
+let diagnostics ds = "diagnostics: " ^ String.concat ", " (List.map (fun (d : Diag.t) -> d.code ^ " " ^ d.message) ds)
+
+(* The OCaml interpreter, in this process: only the tests below that check
+   something `limen eval` refuses still use it. *)
+let interp_run ?(grants = no_grants) ?modules ?feed name src =
   let items, ds, _ = compile ?modules name src in
-  if Diag.errors ds <> [] then Error ("diagnostics: " ^ String.concat ", " (List.map (fun (d : Diag.t) -> d.code ^ " " ^ d.message) ds))
+  if Diag.errors ds <> [] then Error (diagnostics ds)
   else
     let buf = Buffer.create 64 in
-    match with_stdin feed (fun () -> Interp.run ~out:(Buffer.add_string buf) ~grants items) with
+    match with_stdin feed (fun () -> Interp.run ~out:(Buffer.add_string buf) ~grants:(interp_grants grants) items) with
     | Ok v -> Ok (Buffer.contents buf, v)
     | Error (m, _) -> Error ("panic: " ^ m)
 
@@ -289,7 +314,7 @@ let native_job ?tests ~flags items exe run_cmd (k : (int, string) result -> unit
   spawn (sprintf "( %s ) || { : > %s; exit 1; }; %s" build (q failed) run_cmd) (fun code ->
       if Sys.file_exists failed then k (Error (try read_file log with Sys_error _ -> "")) else k (Ok code))
 
-let grant_args (grants : Interp.grants) =
+let grant_args (grants : grants) =
   List.concat_map (fun h -> [ "--grant"; "net=" ^ h ]) grants.net
   @ List.concat_map (fun h -> [ "--grant"; "listen=" ^ h ]) grants.listen
   @ List.concat_map (fun n -> [ "--grant"; "env=" ^ n ]) grants.env
@@ -302,11 +327,11 @@ let grant_args (grants : Interp.grants) =
    one worker thread, so a task that blocked its thread would stall the rest.
    [k] gets Ok (exit status, stdout, stderr) or Error. [asan] adds to
    ASAN_OPTIONS (colon-separated, as ASan takes them). *)
-let run_native ?(grants = Interp.no_grants) ?modules ?feed ?asan name src k =
+let run_native ?(grants = no_grants) ?(flags = []) ?modules ?feed ?asan name src k =
   let items, ds, _ = compile ?modules name src in
   if Diag.errors ds <> [] then k (Error "does not compile") else
   let exe = exe_path name in
-  let args = grant_args grants @ ("--" :: grants.Interp.args) in
+  let args = flags @ grant_args grants @ ("--" :: grants.args) in
   let o = exe ^ ".out" and e = exe ^ ".err" in
   let cmd = String.concat " " (List.map Filename.quote (exe :: args)) ^ sprintf " >%s 2>%s" (Filename.quote o) (Filename.quote e) in
   let asan_opts = "detect_leaks=0" ^ match asan with Some a -> ":" ^ a | None -> "" in
@@ -316,7 +341,20 @@ let run_native ?(grants = Interp.no_grants) ?modules ?feed ?asan name src k =
     | Error m -> k (Error ("C compile failed:\n" ^ m))
     | Ok code -> k (Ok (code, read_file o, read_file e)))
 
-let check_native name ?grants ?modules ?feed ?asan src ~want_out ~want_err_prefix =
+(* A program the loader has already loaded (a package with its
+   dependencies), built and run natively: [k] gets Ok (exit status, stdout,
+   stderr) or Error. *)
+let run_items name items k =
+  let exe = exe_path name in
+  let o = exe ^ ".out" and e = exe ^ ".err" in
+  let q = Filename.quote in
+  native_job ~flags:sanitize items exe (sprintf "ASAN_OPTIONS=detect_leaks=0 %s >%s 2>%s" (q exe) (q o) (q e)) (function
+    | Error m -> k (Error ("C compile failed:\n" ^ m))
+    | Ok code -> k (Ok (code, read_file o, read_file e)))
+
+(* [err]: what the program writes to stderr itself, before the leak check's
+   line (a server's line for a handler that panicked) *)
+let check_native name ?grants ?modules ?feed ?asan ?(err = "") src ~want_out ~want_err_prefix =
   if native_for name then
     run_native ?grants ?modules ?feed ?asan name src (function
       | Error m -> ok (name ^ "/native") false m
@@ -325,26 +363,26 @@ let check_native name ?grants ?modules ?feed ?asan src ~want_out ~want_err_prefi
         match want_err_prefix with
         | None ->
           ok (name ^ "/native-clean")
-            (code = 0 && e = "limen-leakcheck: 0 live\n")
+            (code = 0 && e = err ^ "limen-leakcheck: 0 live\n")
             (sprintf "exit %d, stderr %S" code e)
         | Some p -> ok (name ^ "/native-panic") (String.starts_with ~prefix:p e) (sprintf "stderr %S" e)))
 
 (* Concurrency: the same program again under ThreadSanitizer. *)
 let tsan = [ "-O1"; "-g"; "-fsanitize=thread" ]
 
-let check_tsan name ?(grants = Interp.no_grants) ?feed src want =
+let check_tsan name ?(grants = no_grants) ?feed ?(err = "") src want =
   if native_for name && selected name then begin
     let items, ds, _ = compile name src in
     let exe = exe_path (name ^ "-tsan") in
     if Diag.errors ds <> [] then ok (name ^ "/tsan") false "does not compile"
     else begin
       let args =
-        (match grants.Interp.fs with Some (d, ro) -> [ "--grant"; "fs=" ^ d ^ if ro then ":ro" else "" ] | None -> [])
-        @ List.concat_map (fun h -> [ "--grant"; "net=" ^ h ]) grants.Interp.net
-        @ List.concat_map (fun h -> [ "--grant"; "listen=" ^ h ]) grants.Interp.listen
-        @ List.concat_map (fun h -> [ "--grant"; "exec=" ^ h ]) grants.Interp.exec
-        @ List.concat_map (fun h -> [ "--grant"; "foreign=" ^ h ]) grants.Interp.foreign
-        @ ("--" :: grants.Interp.args)
+        (match grants.fs with Some (d, ro) -> [ "--grant"; "fs=" ^ d ^ if ro then ":ro" else "" ] | None -> [])
+        @ List.concat_map (fun h -> [ "--grant"; "net=" ^ h ]) grants.net
+        @ List.concat_map (fun h -> [ "--grant"; "listen=" ^ h ]) grants.listen
+        @ List.concat_map (fun h -> [ "--grant"; "exec=" ^ h ]) grants.exec
+        @ List.concat_map (fun h -> [ "--grant"; "foreign=" ^ h ]) grants.foreign
+        @ ("--" :: grants.args)
       in
       let o = exe ^ ".out" and e = exe ^ ".err" in
       let cmd =
@@ -357,10 +395,106 @@ let check_tsan name ?(grants = Interp.no_grants) ?feed src want =
         | Ok code ->
           let o = read_file o and e = read_file e in
           ok (name ^ "/tsan")
-            (code = 0 && o = want && e = "limen-leakcheck: 0 live\n")
+            (code = 0 && o = want && e = err ^ "limen-leakcheck: 0 live\n")
             (sprintf "exit %d, stdout %S, stderr %S" code o e))
     end
   end
+
+(* ---------- `limen eval`: the same program, interpreted ----------
+
+   The self-hosted compiler's IR evaluator (selfhost/eval.lmn), built once
+   from selfhost/limen.lmn by this checkout's `limen`. It runs what native
+   code runs or refuses before running (tasks, channels, select, calls into
+   C, the capabilities the playground does not grant): a refused program is
+   checked natively only, and listed by LIMEN_TEST_REFUSED=1. *)
+
+let limen_exe =
+  let e = Filename.concat (Filename.dirname (Filename.dirname Sys.executable_name)) "bin/main.exe" in
+  if Filename.is_relative e then Filename.concat (Sys.getcwd ()) e else e
+
+let eval_root = Unix.realpath tmpdir
+
+let eval_exe =
+  lazy
+    (let exe = Filename.concat eval_root "limen-eval" in
+     let src =
+       List.find Sys.file_exists
+         [ Filename.concat (Filename.dirname (Filename.dirname Sys.executable_name)) "selfhost/limen.lmn"; "selfhost/limen.lmn"; "../selfhost/limen.lmn" ]
+     in
+     let log = exe ^ ".log" in
+     let code =
+       Sys.command
+         (sprintf "LIMEN_COMPILER=ocaml %s build %s -o %s >%s 2>&1" (Filename.quote limen_exe) (Filename.quote src) (Filename.quote exe)
+            (Filename.quote log))
+     in
+     if code <> 0 then failwith ("building selfhost/limen.lmn for `limen eval` failed:\n" ^ read_file log);
+     exe)
+
+let eval_refused : (string * string) list ref = ref []
+let eval_count = ref 0
+
+(* `limen eval` on [src], written as [name].lmn in a directory of its own
+   (with [modules] beside it), with [grants]' seed and arguments and [feed]'s
+   output on stdin. [k] gets `Ran (exit status, stdout, stderr), `Refused, or
+   `Failed (diagnostics). *)
+let eval_job ?(grants = no_grants) ?(modules = []) ?feed ~start name src k =
+  let _, ds, _ = compile ~modules name src in
+  if Diag.errors ds <> [] then k (`Failed (diagnostics ds))
+  else begin
+    let exe = Lazy.force eval_exe in
+    incr eval_count;
+    (* with modules, the directory `compile` wrote them to, where a test
+       puts the files they embed *)
+    let dir =
+      if modules = [] then Filename.concat eval_root (sprintf "eval-%d" !eval_count)
+      else Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-mods-%d-%s" (Unix.getpid ()) name)
+    in
+    (try Unix.mkdir dir 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
+    let dir = Unix.realpath dir in
+    let put f text = Out_channel.with_open_bin (Filename.concat dir f) (fun oc -> output_string oc text) in
+    List.iter (fun (m, t) -> put (m ^ ".lmn") t) modules;
+    put (name ^ ".lmn") src;
+    let q = Filename.quote in
+    let o = Filename.concat dir (sprintf "eval-%d.out" !eval_count) and e = Filename.concat dir (sprintf "eval-%d.err" !eval_count) in
+    let argv =
+      (exe :: (match grants.seed with Some s -> [ "--seed"; string_of_int s ] | None -> []))
+      @ [ "--grant"; "fs=" ^ dir ^ ":ro"; "--grant"; "env=PWD"; "--"; "eval"; name ^ ".lmn"; "--" ]
+      @ grants.args
+    in
+    let cmd = sprintf "cd %s && PWD=%s %s >%s 2>%s" (q dir) (q dir) (String.concat " " (List.map q argv)) (q o) (q e) in
+    let cmd = match feed with None -> cmd ^ " </dev/null" | Some f -> sprintf "(%s) | (%s)" f cmd in
+    start cmd (fun code ->
+        let out = read_file o and err = read_file e in
+        let refusal = "not available in the playground: " in
+        if code = 2 && String.starts_with ~prefix:"limen eval: " err && Interp_util.find_sub err refusal 0 <> None then begin
+          eval_refused := (name, String.trim err) :: !eval_refused;
+          k `Refused
+        end
+        else k (`Ran (code, out, err)))
+  end
+
+let run_eval ?grants ?modules ?feed name src k = eval_job ?grants ?modules ?feed ~start:spawn name src k
+
+(* The same, waiting for it here: for a test that times the run or
+   checks several things one after another. *)
+let eval_now ?grants ?modules ?feed name src =
+  let r = ref `Refused in
+  eval_job ?grants ?modules ?feed ~start:(fun cmd k -> k (Sys.command cmd)) name src (fun x -> r := x);
+  !r
+
+(* [check name (code, stdout, stderr)] on what `limen eval` gives, under
+   [name]; a refused program has only its native half. *)
+let check_eval ?grants ?modules ?feed name src check =
+  run_eval ?grants ?modules ?feed name src (function
+    | `Failed m -> ok name false m
+    | `Refused -> ()
+    | `Ran r -> check r)
+
+let eval_summary () =
+  if Sys.getenv_opt "LIMEN_TEST_REFUSED" <> None then
+    List.iter (fun (n, why) -> Printf.printf "eval refused %s: %s\n" n why) (List.sort compare !eval_refused);
+  Printf.printf "limen eval: %d programs run, %d refused (checked natively only)\n" (!eval_count - List.length !eval_refused)
+    (List.length !eval_refused)
 
 let fn_field_table = {|struct Server { name: Str }
 fn handle(self: Server, path: Str) -> Str { "{self.name}: {path}" }
@@ -389,40 +523,46 @@ fn main(root: Root) {
 }
 |}
 
-let out name ?grants ?modules ?feed src want =
+let out name ?grants ?modules ?feed ?(err = "") src want =
   if selected name then begin
-  (match run ?grants ?modules ?feed name src with
-   | Ok (got, _) -> ok name (got = want) (sprintf "got %S, want %S" got want)
-   | Error e -> ok name false e);
-  check_native name ?grants ?modules ?feed src ~want_out:want ~want_err_prefix:None
+  check_eval ?grants ?modules ?feed name src (fun (code, got, e) ->
+      ok name (got = want && code = 0 && e = err) (sprintf "got %S, want %S (exit %d, stderr %S)" got want code e));
+  check_native name ?grants ?modules ?feed ~err src ~want_out:want ~want_err_prefix:None
   end
 
-(* Where two outputs first part: "line N: interpreter "...", native "..."". *)
+(* Where two outputs first part: "line N: eval "...", native "..."". *)
 let first_diff a b =
   let la = String.split_on_char '\n' a and lb = String.split_on_char '\n' b in
   let rec go n la lb =
     match (la, lb) with
     | x :: la, y :: lb when x = y -> go (n + 1) la lb
-    | x :: _, y :: _ -> sprintf "line %d: interpreter %S, native %S" n x y
-    | x :: _, [] -> sprintf "line %d: interpreter %S, native has no such line" n x
-    | [], y :: _ -> sprintf "line %d: interpreter has no such line, native %S" n y
+    | x :: _, y :: _ -> sprintf "line %d: eval %S, native %S" n x y
+    | x :: _, [] -> sprintf "line %d: eval %S, native has no such line" n x
+    | [], y :: _ -> sprintf "line %d: eval has no such line, native %S" n y
     | [], [] -> "no difference"
   in
   go 1 la lb
 
-(* The cross-check (test/crosscheck.ml): no expected output, only the
-   interpreter's and the native build's, which must agree line for line. *)
+(* The cross-check (test/crosscheck.ml): no expected output, only
+   `limen eval`'s and the native build's, which must agree line for line. *)
 let same name ?grants src =
   if selected name then
-    match run ?grants name src with
-    | Error e -> ok name false (sprintf "interpreter: %s (seed %d)" e Crosscheck.seed)
-    | Ok (got, _) ->
+    let native got =
       if native_for name then
         run_native ?grants name src (function
           | Error m -> ok (name ^ "/native") false m
           | Ok (code, o, e) ->
-            ok (name ^ "/native") (o = got) (sprintf "%s (seed %d)" (first_diff got o) Crosscheck.seed);
+            (match got with
+             | Some got -> ok (name ^ "/native") (o = got) (sprintf "%s (seed %d)" (first_diff got o) Crosscheck.seed)
+             | None -> ());
             ok (name ^ "/native-clean") (code = 0 && e = "limen-leakcheck: 0 live\n") (sprintf "exit %d, stderr %S" code e))
+    in
+    run_eval ?grants name src (function
+      | `Failed m -> ok name false (sprintf "eval: %s (seed %d)" m Crosscheck.seed)
+      | `Refused -> native None
+      | `Ran (code, got, e) ->
+        if code = 0 && e = "" then native (Some got)
+        else ok name false (sprintf "eval: exit %d, stderr %S (seed %d)" code e Crosscheck.seed))
 
 let errs ?modules name src want =
   if selected name then
@@ -440,20 +580,16 @@ let says ?modules name src code sub =
 
 let panics ?grants name src want =
   if selected name then begin
-  (match run ?grants name src with
-   | Error e -> ok name (e = "panic: " ^ want) (sprintf "got %S" e)
-   | Ok (o, _) -> ok name false ("no panic, output " ^ o));
+  check_eval ?grants name src (fun (code, o, e) ->
+      ok name (code = 1 && o = "" && String.starts_with ~prefix:("panic: " ^ want ^ "\n") e) (sprintf "exit %d, stdout %S, stderr %S" code o e));
   check_native name ?grants src ~want_out:"" ~want_err_prefix:(Some ("panic: " ^ want ^ "\n"))
   end
 
 (* A program that chooses its exit status: the same stdout and status from
    both backends, and nothing leaked natively. *)
 let exits name ?grants ?feed src want_out want_code =
-  (match run ?grants ?feed name src with
-   | Ok (got, v) ->
-     let code = match v with Interp.VInt n | Interp.VEnum ("Result", "Ok", [ Interp.VInt n ]) -> Interp.exit_code n | Interp.VEnum ("Result", "Err", _) -> 1 | _ -> 0 in
-     ok name (got = want_out && code = want_code) (sprintf "got %S exit %d, want %S exit %d" got code want_out want_code)
-   | Error e -> ok name false e);
+  check_eval ?grants ?feed name src (fun (code, got, _) ->
+      ok name (got = want_out && code = want_code) (sprintf "got %S exit %d, want %S exit %d" got code want_out want_code));
   if native_for name then
     run_native ?grants ?feed name src (function
       | Error m -> ok (name ^ "/native") false m
@@ -1145,7 +1281,7 @@ fn area(s: Shape) -> Float { match s { Dot => 0.0, Box(w, h) => w * h } }
   (let dir = Filename.concat tmpdir "stream" in
    (try Unix.mkdir tmpdir 0o755 with Unix.Unix_error _ -> ());
    (try Unix.mkdir dir 0o755 with Unix.Unix_error _ -> ());
-   let g = { Interp.no_grants with fs = Some (dir, false) } in
+   let g = { no_grants with fs = Some (dir, false) } in
    out "stream-folds" ~grants:g
      {|use compress
 use stream
@@ -1175,7 +1311,7 @@ fn main(root: Root) -> Result[(), IoError] {
 |}
      "5001 no newline at the end 0 true 5000 12497500\nErr(Failed(\"stream: `bad.gz`: compress: not gzip data\"))\nOk(bytes([48, 13, 10, 108])) Ok(bytes([])) Err(Failed(\"fs: read_at needs an offset and a count of at least 0\"))\n");
   (* ---------- WebSockets: a server and a client in one program ---------- *)
-  par "websocket-loopback" ~grants:{ Interp.no_grants with net = [ "127.0.0.1" ]; listen = [ "127.0.0.1" ] }
+  par "websocket-loopback" ~grants:{ no_grants with net = [ "127.0.0.1" ]; listen = [ "127.0.0.1" ] }
     {|use http
 use websocket
 
@@ -1396,7 +1532,7 @@ fn main(root: Root) {
        "tag 1ae10b594f09e26a7e902ecbd0600691\nstarts d31a8d34648e60db\ndecrypts Ok(true)\npublic d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\nsignature e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b\nverifies true, forged false\nalice public 8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a\nshared Ok(\"4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742\"), same true\nopen Ok(\"hello\")\nwrong data Err(\"crypto: the message was changed, or the key, nonce or associated data is not the one it was sealed with\")\nchanged true\n");
   (* ---------- sockets: an echo server and 50 clients in one program ---------- *)
   (* ---------- sockets: an echo server and 50 clients in one program ---------- *)
-  let sock_grants = { Interp.no_grants with net = [ "127.0.0.1" ]; listen = [ "127.0.0.1" ] } in
+  let sock_grants = { no_grants with net = [ "127.0.0.1" ]; listen = [ "127.0.0.1" ] } in
   par "socket-echo" ~grants:sock_grants
     ({|fn echo(c: Conn) -> Int {
     let mut total = 0
@@ -1687,7 +1823,7 @@ fn main(root: Root) {
   errs "main-returns-result-str" "fn main(root: Root) -> Result[Str, Str] { Ok(\"x\") }" [ "E0303" ];
 
   (* ---------- Exec: running other programs ---------- *)
-  let sh = { Interp.no_grants with exec = [ "sh" ] } in
+  let sh = { no_grants with exec = [ "sh" ] } in
   out "exec-run" ~grants:sh
     (main_wrap {|    match root.exec.run("sh", ["-c", "echo hi $0; echo oops >&2; exit 7", "a b; rm -rf x"]) {
         Ok(r) => out.print("{r.code} {r.stdout.trim()} {r.stderr.trim()} {r}"),
@@ -1706,7 +1842,7 @@ fn main(root: Root) {
     "Err(Denied(\"exec: `ls` is not granted\"))\nErr(Denied(\"exec: `sh` is not granted\"))\n";
   out "exec-not-granted" (main_wrap "    out.print(\"{root.exec.run(\"sh\", [\"-c\", \"true\"])}\")")
     "Err(Denied(\"exec: `sh` is not granted\"))\n";
-  out "exec-missing" ~grants:{ Interp.no_grants with exec = [ "*" ] }
+  out "exec-missing" ~grants:{ no_grants with exec = [ "*" ] }
     (main_wrap "    out.print(\"{root.exec.run(\"limen-no-such-program\", [])}\")")
     "Err(Failed(\"exec: cannot run `limen-no-such-program`: No such file or directory\"))\n";
   out "exec-signal" ~grants:sh
@@ -1764,7 +1900,7 @@ fn main(root: Root) {
     show(out, "sh -e", s.run("sh", ["-e", "-c", "echo ok"]))
 }
 |} in
-  out "exec-args" ~grants:{ Interp.no_grants with exec = [ "git status|log"; "echo hi|-n"; "sh" ] } exec_args
+  out "exec-args" ~grants:{ no_grants with exec = [ "git status|log"; "echo hi|-n"; "sh" ] } exec_args
     "config: Denied(\"exec: `git` is not granted with these arguments\")\n\
      -c: Denied(\"exec: `git` is not granted with these arguments\")\n\
      upload-pack: Denied(\"exec: `git` is not granted with these arguments\")\n\
@@ -1784,7 +1920,7 @@ fn main(root: Root) {
      sh -e: Denied(\"exec: `sh` is not granted with these arguments\")\n";
 
   (* ---------- foreign functions (C libraries) ---------- *)
-  let libc = { Interp.no_grants with foreign = [ "c" ] } in
+  let libc = { no_grants with foreign = [ "c" ] } in
   let cdecls = {|foreign "c" {
     fn strlen(s: Str) -> Int
     fn abs(n: Int32) -> Int32
@@ -1821,11 +1957,11 @@ fn main(root: Root) {
   panics "ffi-denied"
     (cdecls ^ "\nfn main(root: Root) {\n    root.stdout.print(\"{strlen(root.foreign, \"x\")}\")\n}\n")
     "foreign: library `c` is not granted (grant it with --grant foreign=c)";
-  panics "ffi-only" ~grants:{ Interp.no_grants with foreign = [ "*" ] }
+  panics "ffi-only" ~grants:{ no_grants with foreign = [ "*" ] }
     (cdecls
      ^ "\n// narrowed where the checker cannot see it (in sight, it is E0333)\nfn sql_only(f: Foreign) -> Foreign {\n    f.only(\"sqlite3\")\n}\n\nfn main(root: Root) {\n    let all = root.foreign\n    let some = sql_only(all)\n    root.stdout.print(\"{strlen(some, \"x\")}\")\n}\n")
     "foreign: library `c` is not granted (grant it with --grant foreign=c)";
-  out "ffi-only-print" ~grants:{ Interp.no_grants with foreign = [ "*" ] }
+  out "ffi-only-print" ~grants:{ no_grants with foreign = [ "*" ] }
     (cdecls
      ^ "\nfn main(root: Root) {\n    let all = root.foreign\n    let some = all.only(\"sqlite3\")\n    root.stdout.print(\"{all.allows(\"c\")} {some.allows(\"c\")} {some.allows(\"sqlite3\")} {all.only(\"*\").allows(\"zlib\")} {some.only(\"*\").allows(\"sqlite3\")} {strlen(all, \"abc\")}\")\n}\n")
     "true false true true false 3\n";
@@ -1882,14 +2018,14 @@ fn main(root: Root) {
   errs "ffi-same-line" "foreign \"c\" {\n    fn a() fn b()\n}\n\nfn main() {}\n" [ "E0003" ];
   errs "ffi-main" "foreign \"c\" {\n    fn main()\n}\n" [ "E0303"; "E0330" ];
   (* a missing symbol is an error before the program runs (natively, a link error) *)
-  if selected "ffi-missing" then (match run ~grants:libc "ffi-missing" "foreign \"c\" {\n    fn limen_no_such_function() -> Int\n}\n\nfn main(root: Root) {\n    root.stdout.print(\"{limen_no_such_function(root.foreign)}\")\n}\n" with
+  if selected "ffi-missing" then (match interp_run ~grants:libc "ffi-missing" "foreign \"c\" {\n    fn limen_no_such_function() -> Int\n}\n\nfn main(root: Root) {\n    root.stdout.print(\"{limen_no_such_function(root.foreign)}\")\n}\n" with
    | Error e -> ok "ffi-missing" (e = "panic: foreign: library `c` has no function `limen_no_such_function`") e
    | Ok _ -> ok "ffi-missing" false "ran");
-  if selected "ffi-no-lib" then (match run ~grants:{ Interp.no_grants with foreign = [ "*" ] } "ffi-no-lib" "foreign \"limen_no_such_lib\" {\n    fn f() -> Int\n}\n\nfn main(root: Root) {\n    root.stdout.print(\"{f(root.foreign)}\")\n}\n" with
+  if selected "ffi-no-lib" then (match interp_run ~grants:{ no_grants with foreign = [ "*" ] } "ffi-no-lib" "foreign \"limen_no_such_lib\" {\n    fn f() -> Int\n}\n\nfn main(root: Root) {\n    root.stdout.print(\"{f(root.foreign)}\")\n}\n" with
    | Error e -> ok "ffi-no-lib" (String.starts_with ~prefix:"panic: foreign: cannot load library `limen_no_such_lib`" e) e
    | Ok _ -> ok "ffi-no-lib" false "ran");
   (* a library the grants do not cover is not even loaded: the call panics first *)
-  if selected "ffi-no-lib-ungranted" then (match run ~grants:libc "ffi-no-lib-ungranted" "foreign \"limen_no_such_lib\" {\n    fn f() -> Int\n}\n\nfn main(root: Root) {\n    root.stdout.print(\"before\")\n    root.stdout.print(\"{f(root.foreign)}\")\n}\n" with
+  if selected "ffi-no-lib-ungranted" then (match interp_run ~grants:libc "ffi-no-lib-ungranted" "foreign \"limen_no_such_lib\" {\n    fn f() -> Int\n}\n\nfn main(root: Root) {\n    root.stdout.print(\"before\")\n    root.stdout.print(\"{f(root.foreign)}\")\n}\n" with
    | Error e -> ok "ffi-no-lib-ungranted" (e = "panic: foreign: library `limen_no_such_lib` is not granted (grant it with --grant foreign=limen_no_such_lib)") e
    | Ok _ -> ok "ffi-no-lib-ungranted" false "ran");
   if native_for "ffi-missing" && selected "ffi-missing" then
@@ -2179,7 +2315,7 @@ fn main(root: Root) {
   add_path "LIBRARY_PATH";
   if not macos then add_path "LD_LIBRARY_PATH";
   (match Interp.Foreign.dl_open vt_lib with h, _ when h <> 0n -> Hashtbl.replace Interp.Foreign.libs "limentest" h | _ -> ());
-  let vt = { Interp.no_grants with foreign = [ "limentest" ] } in
+  let vt = { no_grants with foreign = [ "limentest" ] } in
   let vtdecls = {|foreign "limentest" {
     struct P2 { a: Int32, b: Int32 }
     struct T3 { a: Int32, b: Int32, c: Int32 }
@@ -2416,15 +2552,15 @@ fn main(root: Root) {
   (* ---------- capabilities at runtime ---------- *)
   out "net-not-granted" (main_wrap "    out.print(\"{root.net.get(\"https://example.com/\")}\")")
     "Err(Denied(\"net: example.com:443 is not granted\"))\n";
-  out "net-only-cannot-widen" ~grants:{ Interp.no_grants with net = [ "api.example.com" ] }
+  out "net-only-cannot-widen" ~grants:{ no_grants with net = [ "api.example.com" ] }
     (main_wrap "    let n = root.net.only(\"evil.example\")\n    out.print(\"{n.get(\"https://evil.example/\")}\")")
     "Err(Denied(\"net: evil.example:443 is not granted\"))\n";
-  out "net-port-narrowing" ~grants:{ Interp.no_grants with net = [ "api.example.com:443" ] }
+  out "net-port-narrowing" ~grants:{ no_grants with net = [ "api.example.com:443" ] }
     (main_wrap "    let n = root.net.only(\"api.example.com\")\n    out.print(\"{n.get(\"http://api.example.com:443/\").is_err()}\")")
     "true\n";
   (* Net.only with a port that is not a decimal number from 0 to 65535
      grants nothing, in both backends: natively `-1` was any port *)
-  out "net-only-bad-port" ~grants:{ Interp.no_grants with net = [ "*" ] }
+  out "net-only-bad-port" ~grants:{ no_grants with net = [ "*" ] }
     (main_wrap {|    for a in ["127.0.0.1:-1", "127.0.0.1:0x1", "127.0.0.1: 1", "127.0.0.1:+1", "127.0.0.1:1_0", "127.0.0.1:65536", "127.0.0.1:", "127.0.0.1:1"] {
         match root.net.only(a).get("http://127.0.0.1:1/") {
             Ok(_) => out.print("{a}: answered"),
@@ -2433,11 +2569,11 @@ fn main(root: Root) {
         }
     }|})
     "127.0.0.1:-1: denied\n127.0.0.1:0x1: denied\n127.0.0.1: 1: denied\n127.0.0.1:+1: denied\n127.0.0.1:1_0: denied\n127.0.0.1:65536: denied\n127.0.0.1:: denied\n127.0.0.1:1: granted\n";
-  out "net-file-scheme" ~grants:{ Interp.no_grants with net = [ "*" ] }
+  out "net-file-scheme" ~grants:{ no_grants with net = [ "*" ] }
     (main_wrap "    out.print(\"{root.net.get(\"file:///etc/passwd\")}\")")
     "Err(Failed(\"scheme `file` is not allowed, only http and https\"))\n";
   (* URL checks must not let a crafted URL reach a host other than the one allowed *)
-  out "net-url-strict" ~grants:{ Interp.no_grants with net = [ "api.example.com" ] }
+  out "net-url-strict" ~grants:{ no_grants with net = [ "api.example.com" ] }
     (main_wrap {|    let mut pad = ""
     let mut i = 0
     while i < 600 {
@@ -2539,7 +2675,7 @@ fn main(root: Root) -> Result[(), IoError] {
   let http_want =
     "200 [\"content-length\"] None GET /a/b?x=1 HTTP/1.1\n200 [\"content-length\"] None GET /?q HTTP/1.1\n404 [\"content-type\", \"x-a\", \"content-length\"] Some(\"1, 2\") nope!\n200 [\"transfer-encoding\"] None Wikipedia\n301 [\"location\"] None until close\nFailed(\"http: incomplete response headers\")\nFailed(\"http: truncated body\")\nFailed(\"http: malformed header line\")\nFailed(\"http: bad chunk size\")\nFailed(\"http: more than 1000 response headers\")\nFailed(\"http: response headers larger than 64 KiB\")\n[11, 0]\nErr(Failed(\"Connection refused\"))\n"
   in
-  let http_grants = { Interp.no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] } in
+  let http_grants = { no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] } in
   out "net-get-http" ~grants:http_grants http_src http_want;
   (* Conn.read_within and write_within: an error once the time has passed *)
   out "conn-within" ~grants:http_grants {v|fn main(root: Root) -> Result[(), IoError] {
@@ -2644,8 +2780,8 @@ fn main(root: Root) {
   Out_channel.with_open_bin (Filename.concat dir "a.txt") (fun oc -> output_string oc "alpha");
   Out_channel.with_open_bin (Filename.concat dir "sub/b.txt") (fun oc -> output_string oc "beta");
   let real = Unix.realpath dir in
-  let rw = { Interp.no_grants with fs = Some (real, false) } in
-  let ro = { Interp.no_grants with fs = Some (real, true) } in
+  let rw = { no_grants with fs = Some (real, false) } in
+  let ro = { no_grants with fs = Some (real, true) } in
   out "fs-read" ~grants:ro (main_wrap "    out.print(\"{root.fs.read(\"a.txt\")}\")") "Ok(\"alpha\")\n";
   out "fs-full-path" ~grants:ro
     (main_wrap
@@ -2712,7 +2848,7 @@ fn main(root: Root) {
   put (Filename.concat link_dir "jail/d/x") "public";
   List.iter (fun (target, l) -> Unix.symlink target (Filename.concat link_dir l))
     [ ("../../outside.txt", "jail/d2/x"); ("d", "jail/in"); (link_dir ^ "/jail/d", "jail/abs"); ("..", "jail/up"); ("in/../d2", "jail/via"); ("../../d/x", "jail/n/m/l"); ("../..", "jail/n/m/up2"); ("../../..", "jail/n/m/out") ];
-  out "fs-links" ~grants:{ Interp.no_grants with fs = Some (link_dir, false) }
+  out "fs-links" ~grants:{ no_grants with fs = Some (link_dir, false) }
     (main_wrap
        {|    let fs = root.fs.under("jail")
     out.print("{fs.read("in/x")} {fs.read("abs/x")} {fs.read("in/../d/x")} {fs.read("via/x")}")
@@ -2742,7 +2878,7 @@ fn main(root: Root) {
   put (Filename.concat copy_dir "x.sh") "run me";
   Unix.chmod (Filename.concat copy_dir "x.sh") 0o755;
   put (Filename.concat copy_dir "big.bin") (String.init 150_000 (fun i -> Char.chr (i * 7 mod 256)));
-  out "fs-copy" ~grants:{ Interp.no_grants with fs = Some (copy_dir, false); exec = [ "ls" ] }
+  out "fs-copy" ~grants:{ no_grants with fs = Some (copy_dir, false); exec = [ "ls" ] }
     (runs_fn
      ^ {v|fn main(root: Root) {
     let out = root.stdout
@@ -2759,7 +2895,7 @@ fn main(root: Root) {
     "Ok(()) Ok(\"run me\") xxx xxx\nOk(()) Ok(\"alpha\") ---\nOk(()) true Ok(150000)\nErr(Failed(\"fs: `nope` does not exist\")) Err(Denied(\"fs: path escapes the granted directory\")) Err(Denied(\"fs: path escapes the granted directory\")) Err(Failed(\"fs: directory of `nodir/c.txt` does not exist\"))\nOk([\"a.txt\", \"b.txt\", \"big.bin\", \"big2.bin\", \"x.sh\", \"y.sh\"])\n";
   let rep_dir = fresh_dir "fscopyrep" in
   put (Filename.concat rep_dir "src.txt") "new";
-  out "fs-copy-replace" ~grants:{ Interp.no_grants with fs = Some (rep_dir, false) }
+  out "fs-copy-replace" ~grants:{ no_grants with fs = Some (rep_dir, false) }
     (main_wrap
        {v|    let fs = root.fs
     let _ = fs.write("dst.txt", "the old contents")
@@ -2774,7 +2910,7 @@ fn main(root: Root) {
   put (Filename.concat cl_dir "jail/a.txt") "alpha";
   Unix.symlink "../outside.txt" (Filename.concat cl_dir "jail/out");
   Unix.symlink (Filename.concat cl_dir "outside.txt") (Filename.concat cl_dir "jail/absout");
-  out "fs-copy-link-out" ~grants:{ Interp.no_grants with fs = Some (cl_dir, false) }
+  out "fs-copy-link-out" ~grants:{ no_grants with fs = Some (cl_dir, false) }
     (main_wrap
        {v|    let fs = root.fs.under("jail")
     out.print("{fs.copy("a.txt", "out")} {fs.copy("a.txt", "absout")} {fs.copy("out", "b.txt")} {fs.exists("b.txt")}")
@@ -2789,7 +2925,7 @@ fn main(root: Root) {
   put (Filename.concat touch_dir "far.txt") "far";
   Unix.utimes (Filename.concat touch_dir "far.txt") 1e9 1e9;
   Unix.symlink "../far.txt" (Filename.concat touch_dir "in/out");
-  out "fs-touch" ~grants:{ Interp.no_grants with fs = Some (touch_dir, false) }
+  out "fs-touch" ~grants:{ no_grants with fs = Some (touch_dir, false) }
     (main_wrap
        {v|    let fs = root.fs
     let _ = fs.remove("new.txt")
@@ -2811,7 +2947,7 @@ fn main(root: Root) {
   put (Filename.concat exec_dir "far.sh") "far";
   Unix.chmod (Filename.concat exec_dir "far.sh") 0o644;
   Unix.symlink "../far.sh" (Filename.concat exec_dir "in/out");
-  out "fs-set-executable" ~grants:{ Interp.no_grants with fs = Some (exec_dir, false); exec = [ "ls" ] }
+  out "fs-set-executable" ~grants:{ no_grants with fs = Some (exec_dir, false); exec = [ "ls" ] }
     (runs_fn
      ^ {v|fn main(root: Root) {
     let out = root.stdout
@@ -2831,7 +2967,7 @@ fn main(root: Root) {
   put (Filename.concat rl_dir "a.txt") "alpha";
   List.iter (fun (target, l) -> Unix.symlink target (Filename.concat rl_dir l))
     [ ("a.txt", "l"); ("../a.txt", "sub/l2"); ("nowhere", "dangling"); ("../outside", "up"); ("sub", "dl") ];
-  out "fs-read-link" ~grants:{ Interp.no_grants with fs = Some (rl_dir, false) }
+  out "fs-read-link" ~grants:{ no_grants with fs = Some (rl_dir, false) }
     (main_wrap
        {v|    let fs = root.fs
     out.print("{fs.read_link("l")} {fs.read_link("sub/l2")} {fs.read_link("dangling")} {fs.read_link("up")}")
@@ -2841,7 +2977,7 @@ fn main(root: Root) {
   let ro_dir = fresh_dir "fsnewro" in
   put (Filename.concat ro_dir "a.txt") "alpha";
   Unix.symlink "a.txt" (Filename.concat ro_dir "l");
-  out "fs-new-ro" ~grants:{ Interp.no_grants with fs = Some (ro_dir, false) }
+  out "fs-new-ro" ~grants:{ no_grants with fs = Some (ro_dir, false) }
     (main_wrap
        {v|    let ro = root.fs.read_only()
     out.print("{ro.copy("a.txt", "b.txt")} {ro.touch("a.txt")} {ro.set_executable("a.txt", true)}")
@@ -2885,7 +3021,7 @@ fn main(root: Root) {
     put (Filename.concat d "outside.txt") "secret";
     put (Filename.concat d "jail/d/x") "public";
     Unix.symlink "../../outside.txt" (Filename.concat d "jail/d2/x");
-    { Interp.no_grants with fs = Some (d, false) }
+    { no_grants with fs = Some (d, false) }
   in
   out "fs-swap-race" ~grants:(race_dir "asan") (race_src 3000) "leaks=0\n";
   check_tsan "fs-swap-race" ~grants:(race_dir "tsan") (race_src 3000) "leaks=0\n";
@@ -3271,13 +3407,8 @@ fn main(root: Root) {
   (* Stderr: always granted, written at once and apart from stdout *)
   let stderr_src = main_wrap "    out.print(\"one\")\n    root.stderr.print(\"two\")\n    root.stderr.write(\"three\")\n    out.write(\"four\\n\")" in
   if selected "stderr" then begin
-    let items, _, _ = compile "stderr" stderr_src in
-    let o = Buffer.create 16 and e = Buffer.create 16 in
-    (match Interp.run ~out:(Buffer.add_string o) ~err:(Buffer.add_string e) ~grants:Interp.no_grants items with
-     | Ok _ ->
-       ok "stderr" (Buffer.contents o = "one\nfour\n" && Buffer.contents e = "two\nthree")
-         (sprintf "stdout %S, stderr %S" (Buffer.contents o) (Buffer.contents e))
-     | Error (m, _) -> ok "stderr" false m);
+    check_eval "stderr" stderr_src (fun (code, o, e) ->
+        ok "stderr" (code = 0 && o = "one\nfour\n" && e = "two\nthree") (sprintf "exit %d, stdout %S, stderr %S" code o e));
     if native_for "stderr" then
       run_native "stderr" stderr_src (function
         | Error m -> ok "stderr/native" false m
@@ -4205,16 +4336,17 @@ bench "boom" {
     (sprintf "%d %S" code o);
   let code, o, _ = cli [ "test"; table_file; "--run"; "nothing like this" ] in
   ok "cli-test-run-none" (code = 0 && o = "no tests match\n") o;
-  (* check, caps, build, fmt and the package index commands go to the
-     compiler written in Limen when there is one (bin/main.ml's hand_off): a
-     stand-in that prints what it was given shows the arguments, the grants,
+  (* check, caps, build, fmt, doc, mcp and the package index commands go to
+     the compiler written in Limen when there is one (bin/main.ml's hand_off):
+     a stand-in that prints what it was given shows the arguments, the grants,
      PWD and that its exit status is limen's; LIMEN_COMPILER=ocaml and usage
-     errors stay in limen *)
+     errors stay in limen. mcp also gets /bin/sh and, in LIMEN_BIN, the limen
+     that runs agents' programs *)
   if selected "cli-routed" then begin
     let dir = Unix.realpath (Filename.temp_dir "limen-routed" "") in
     let fake = Filename.concat dir "fake-compiler" in
     Out_channel.with_open_bin fake (fun oc ->
-        output_string oc "#!/bin/sh\necho \"PWD=$PWD GIT_TERMINAL_PROMPT=$GIT_TERMINAL_PROMPT\"\necho \"$@\"\nexit 7\n");
+        output_string oc "#!/bin/sh\necho \"PWD=$PWD GIT_TERMINAL_PROMPT=$GIT_TERMINAL_PROMPT\"\n[ -z \"$LIMEN_BIN\" ] || echo \"LIMEN_BIN=$LIMEN_BIN\"\necho \"$@\"\nexit 7\n");
     Unix.chmod fake 0o755;
     let routed env args =
       let o = Filename.concat dir "out" and e = Filename.concat dir "err" in
@@ -4232,8 +4364,11 @@ bench "boom" {
       (fun args ->
         let code, o, _ = routed via args in
         ok ("cli-routed " ^ String.concat " " args) (code = 7 && o = handed args) (sprintf "%d %S" code o))
-      [ [ "check"; "a.lmn" ]; [ "check"; "--json"; "a.lmn" ]; [ "caps"; "a.lmn"; "--json" ]; [ "build"; "a.lmn"; "-o"; "out"; "--emit-c" ]; [ "fmt"; "a.lmn" ]; [ "fmt"; "--check"; "a.lmn"; "b.lmn" ]; [ "fmt"; "a.lmn"; "--write" ];
+      [ [ "check"; "a.lmn" ]; [ "check"; "--json"; "a.lmn" ]; [ "caps"; "a.lmn"; "--json" ]; [ "build"; "a.lmn"; "-o"; "out"; "--emit-c" ]; [ "fmt"; "a.lmn" ]; [ "fmt"; "--check"; "a.lmn"; "b.lmn" ]; [ "fmt"; "a.lmn"; "--write" ]; [ "doc"; "a.lmn" ]; [ "doc"; "--std"; "--html"; "-o"; "out.html" ]; [ "doc"; "json"; "--all" ];
         [ "search" ]; [ "search"; "two"; "words" ]; [ "add"; "color@1.2.0" ]; [ "index"; "entry" ]; [ "index"; "entry"; "dir" ] ];
+    let code, o, _ = routed via [ "mcp" ] in
+    let want = sprintf "PWD=%s GIT_TERMINAL_PROMPT=0\nLIMEN_BIN=%s\n%s %s\n" dir (Unix.realpath cli_exe) (String.sub grants 0 (String.length grants - 3)) "--grant exec=/bin/sh -- mcp" in
+    ok "cli-routed mcp" (code = 7 && o = want) (sprintf "%d %S" code o);
     (* what limen itself answers: usage errors, the other commands, and
        everything with LIMEN_COMPILER=ocaml *)
     let code, _, e = routed via [ "build" ] in
@@ -4242,6 +4377,11 @@ bench "boom" {
     ok "cli-routed-usage-add" (code = 2 && String.starts_with ~prefix:"limen: add takes one NAME" e) e;
     let code, _, e = routed via [ "fmt"; "--check" ] in
     ok "cli-routed-usage-fmt" (code = 2 && String.starts_with ~prefix:"limen: fmt needs at least one FILE" e) e;
+    List.iter
+      (fun (args, prefix) ->
+        let code, _, e = routed via args in
+        ok ("cli-routed-usage " ^ String.concat " " args) (code = 2 && String.starts_with ~prefix e) e)
+      [ ([ "doc"; "--all" ], "limen: doc needs a FILE"); ([ "doc"; "a.lmn"; "-o" ], "limen: -o needs a file"); ([ "doc"; "--bogus"; "a.lmn" ], "limen: unknown doc option --bogus") ];
     let code, o, _ = routed via [ "explain"; "E0201" ] in
     ok "cli-routed-other" (code = 0 && String.starts_with ~prefix:"E0201: " o) o;
     Out_channel.with_open_bin (Filename.concat dir "a.lmn") (fun oc -> output_string oc "fn main() {}\n");
@@ -4345,7 +4485,7 @@ fn main(root: Root) {
   in
   (* line/character of the k-th byte of the nth occurrence of needle *)
   let at ?(nth = 1) text needle k =
-    let rec find from n = match Interp.find_sub text needle from with Some i -> if n = 1 then i else find (i + 1) (n - 1) | None -> failwith needle in
+    let rec find from n = match Interp_util.find_sub text needle from with Some i -> if n = 1 then i else find (i + 1) (n - 1) | None -> failwith needle in
     let off = find 0 nth + k in
     let line = ref 0 and col = ref 0 in
     String.iteri (fun i c -> if i < off then if c = '\n' then (incr line; col := 0) else incr col) text;
@@ -4395,7 +4535,7 @@ fn main(root: Root) {
     | J.List items -> List.map (fun i -> J.to_str (J.member "label" i)) items
     | _ -> []
   in
-  let with_line l = Interp.replace_all doc "    out.print(\"{total}\")" ("    out.print(\"{total}\")\n" ^ l) in
+  let with_line l = replace_sub doc "    out.print(\"{total}\")" ("    out.print(\"{total}\")\n" ^ l) in
   let d1 = with_line "    out.pr" in
   let c1 = complete d1 "    out.pr\n" 10 in
   ok "lsp-complete-stdout" (List.mem "print" c1 && List.mem "write" c1) (String.concat "," c1);
@@ -4778,7 +4918,7 @@ fn main(root: Root) {
   (* listening on [::] serves IPv4 too (dual stack), as platforms that probe
      over IPv6 and forward over IPv4 need *)
   out "listen-ipv6-dual-stack"
-    ~grants:{ Interp.no_grants with listen = [ "[::]" ]; net = [ "127.0.0.1" ] }
+    ~grants:{ no_grants with listen = [ "[::]" ]; net = [ "127.0.0.1" ] }
     {|use http
 
 fn main(root: Root) -> Result[(), IoError] {
@@ -4809,7 +4949,7 @@ fn main(root: Root) -> Result[(), IoError] {
      across chunks, CRLF, an empty chunk, no final line break, a sized body,
      an error answered whole, and an endless stream the caller stops *)
   out "std-http-request-lines"
-    ~grants:{ Interp.no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
+    ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
     {|use http
 
 fn handler(clock: Clock, r: http.Request, c: Conn) -> Result[(), IoError] {
@@ -4885,7 +5025,7 @@ fn main(root: Root) -> Result[(), IoError] {
      client, a query right after the host is not part of the host, nor is a
      user, and the scheme's case does not matter *)
   out "std-http-url"
-    ~grants:{ Interp.no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
+    ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
     {|use http
 
 fn main(root: Root) -> Result[(), IoError] {
@@ -4926,26 +5066,26 @@ fn main(root: Root) -> Result[(), IoError] {
 |}
     "/p?a=1 127.0.0.1\n/?x=1 127.0.0.1\n/ 127.0.0.1\n/up 127.0.0.1\n/a%20b?q=a+b 127.0.0.1\n/auth 127.0.0.1\nFailed(\"http: url: `99999` is not a port number (0 to 65535) at byte 17\")\nFailed(\"http: the URL must start with http:// or https://\")\nFailed(\"http: the URL must start with http:// or https://\")\nFailed(\"http: the URL has no host\")\n";
   out "std-http"
-    ~grants:{ Interp.no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
+    ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
     (example "http_demo.lmn")
     "served 4\n200 text/plain; charset=utf-8 hi GET\n500 text/plain; charset=utf-8 internal error\n404 text/plain; charset=utf-8 no /missing\n201 {\"got\":[1,{\"a\":true}]}\nchunked sent\n200 hello world\n";
   out "example-hit-counter"
-    ~grants:{ Interp.no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
+    ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
     (example "hit_counter.lmn")
     "15 requests: 9 answered, 6 limited\nada: 0 left, 2 refused\nbob: 0 left, 2 refused\ncy: 0 left, 2 refused\n";
   check_tsan "example-hit-counter"
-    ~grants:{ Interp.no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
+    ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
     (example "hit_counter.lmn")
     "15 requests: 9 answered, 6 limited\nada: 0 left, 2 refused\nbob: 0 left, 2 refused\ncy: 0 left, 2 refused\n";
-  out "example-ffi" ~grants:{ Interp.no_grants with foreign = [ "c" ] } (example "ffi.lmn")
+  out "example-ffi" ~grants:{ no_grants with foreign = [ "c" ] } (example "ffi.lmn")
     "3.25 kg: 3.25, then [ kg]\n-1e3: -1000.0, then []\n0x1p4!: 16.0, then [!]\nabc: not a number\n: not a number\n";
   (* a pointer C hands back into a string it was lent stays valid while the
      string lives, however much is allocated before it is used *)
-  out "ffi-pointer-into-str" ~grants:{ Interp.no_grants with foreign = [ "c" ] }
+  out "ffi-pointer-into-str" ~grants:{ no_grants with foreign = [ "c" ] }
     "foreign \"c\" {\n    fn strtod(s: Str, end: Out[Handle]) -> Float\n    fn strnlen(p: Handle, max: Int) -> Int\n}\n\nfn main(root: Root) {\n    let c = root.foreign\n    let s = \"3.25 kg\".to_upper().to_lower()\n    let (x, end) = strtod(c, s)\n    let mut junk: List[Str] = []\n    for i in 0..<200000 {\n        junk.push(\"{i}\")\n    }\n    let used = s.len() - strnlen(c, end, s.len())\n    root.stdout.print(\"{x} [{s.slice(used, s.len())}] {junk.len()}\")\n}\n"
     "3.25 [ kg] 200000\n";
   (* ---------- sql: SQLite, trusted by the standard library ---------- *)
-  let sqlg = Interp.no_grants in
+  let sqlg = no_grants in
   let sql_basic = {v|use sql
 
 fn main(root: Root) -> Result[(), IoError] {
@@ -5238,9 +5378,11 @@ fn main(root: Root) -> Result[(), IoError] {
     Ok(())
 }
 |v} in
-    match run ~grants:{ sqlg with fs = Some (sqlreal, false); foreign = [ "limentest" ] } "sql-locks-survive-close" src with
-    | Ok (got, _) -> ok "sql-locks-survive-close" (got = "1 1 0\n") (sprintf "got %S, want %S" got "1 1 0\n")
-    | Error e -> ok "sql-locks-survive-close" false e
+    if native_for "sql-locks-survive-close" then
+      (* the lock is looked at from a forked process, which the OS sandbox forbids *)
+      run_native ~flags:[ "--no-sandbox" ] ~grants:{ sqlg with fs = Some (sqlreal, false); foreign = [ "limentest" ] } "sql-locks-survive-close" src (function
+        | Ok (_, got, e) -> ok "sql-locks-survive-close" (got = "1 1 0\n") (sprintf "got %S, want %S (stderr %S)" got "1 1 0\n" e)
+        | Error e -> ok "sql-locks-survive-close" false e)
   end;
   let sql_wal = {v|use sql
 
@@ -5403,7 +5545,7 @@ fn main(root: Root) -> Result[(), IoError] {
   (* the CRUD example's demo calls every route over loopback; its own tests
      run further down, through the CLI *)
   out "example-todo-api"
-    ~grants:{ Interp.no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
+    ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
     (example "todo_api.lmn")
     "POST /todos -> 201 {\"id\":1,\"title\":\"buy milk\",\"done\":false}\nPOST /todos -> 201 {\"id\":2,\"title\":\"write the README\",\"done\":false}\nPOST /todos -> 400 {\"error\":\"a todo needs a title\"}\nGET /todos -> 200 [{\"id\":1,\"title\":\"buy milk\",\"done\":false},{\"id\":2,\"title\":\"write the README\",\"done\":false}]\nPATCH /todos/1 -> 200 {\"id\":1,\"title\":\"buy milk\",\"done\":true}\nGET /todos/1 -> 200 {\"id\":1,\"title\":\"buy milk\",\"done\":true}\nPATCH /todos/2 -> 400 {\"error\":\"`title`: expected a string, found a number\"}\nDELETE /todos/2 -> 204\nDELETE /todos/2 -> 404 {\"error\":\"no todo 2\"}\nGET /todos -> 200 [{\"id\":1,\"title\":\"buy milk\",\"done\":true}]\nGET /users -> 404 not found\n";
   (* std code is checked like user code: a json error names the byte *)
@@ -5980,7 +6122,7 @@ fn main(root: Root) {
   (* browsers (Accept: text/html) get the error pages in the site's design;
      other clients keep the plain-text bodies *)
   out "std-http-error-pages"
-    ~grants:{ Interp.no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
+    ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
     {v|use http
 
 fn req(method: Str, path: Str, accept: Str) -> http.Request {
@@ -6028,6 +6170,69 @@ fn main(root: Root) -> Result[(), IoError] {
 }
 |v}
     "404 text/html; charset=utf-8 - doctype=true dark=true url=false script=false\n<h1>Not found</h1> <p>Nothing is served at /&lt;b&gt;&amp;x.</p> <p><a href=\"/\">Go to the home page</a></p>\n405 text/html; charset=utf-8 GET, HEAD doctype=true dark=true url=false script=false\n<h1>Method not allowed</h1> <p>/todos does not answer DELETE. It answers GET, HEAD.</p> <p><a href=\"/\">Go to the home page</a></p>\n404 text/plain; charset=utf-8 - doctype=false dark=false url=false script=false\nnot found\n404 text/plain; charset=utf-8 - doctype=false dark=false url=false script=false\nnot found\n403 text/html; charset=utf-8 - doctype=true dark=true url=false script=false\n<h1>Forbidden</h1> <p>Sign in to see &lt;this&gt;.</p> <p><a href=\"/\">Go to the home page</a></p>\ntrue false\n500 text/html; charset=utf-8 - doctype=true dark=true url=false script=false\n<h1>Internal server error</h1> <p>The server ran into an error while answering this request.</p> <p><a href=\"/\">Go to the home page</a></p>\n500 text/plain; charset=utf-8 - doctype=false dark=false url=false script=false\ninternal error\n";
+  (* a handler that panics: 500, the server goes on, and one line on stderr
+     (escaped to one line); a Server with log_panics off writes nothing *)
+  let panic_log_src = {v|use http
+
+fn get(out: Stdout, net: Net, url: Str) {
+    match net.get(url) {
+        Ok(r) => out.print("{r.status} {r.body.trim()}"),
+        Err(e) => out.print("{e}"),
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let net = root.net
+    let handler = |r: http.Request| {
+        if r.path.starts_with("/boom") {
+            panic("bad\nthing at {r.path}")
+        }
+        http.text(200, "fine {r.path}")
+    }
+    let l = root.listen.on("127.0.0.1:0")?
+    let base = "http://127.0.0.1:{l.port()}"
+    let _ = group g {
+        g.go(|| http.serve(l, 1, handler))
+        g.go(|| {
+            get(out, net, "{base}/boom/1")
+            get(out, net, "{base}/after")
+        })
+    }
+    let mut quiet = http.server(root.clock)
+    quiet.log_panics = false
+    let l2 = root.listen.on("127.0.0.1:0")?
+    let base2 = "http://127.0.0.1:{l2.port()}"
+    let _ = group g {
+        g.go(|| quiet.serve(l2, 1, handler))
+        g.go(|| {
+            get(out, net, "{base2}/boom/2")
+            get(out, net, "{base2}/after")
+        })
+    }
+    out.print(http.panic_line("GET", "/a\tb", "x\u{1b}y\r"))
+    Ok(())
+}
+|v} in
+  let panic_log_out = "500 internal error\n200 fine /after\n500 internal error\n200 fine /after\nhttp: GET /a\\tb: handler panicked: x\\u001by\\r\n" in
+  let panic_log_err = "http: GET /boom/1: handler panicked: bad\\nthing at /boom/1\n" in
+  let panic_log_grants = { no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] } in
+  if selected "std-http-panic-log" then begin
+    let items, _, _ = compile "std-http-panic-log" panic_log_src in
+    let o = Buffer.create 16 and e = Buffer.create 16 in
+    (match Interp.run ~out:(Buffer.add_string o) ~err:(Buffer.add_string e) ~grants:(interp_grants panic_log_grants) items with
+     | Ok _ ->
+       ok "std-http-panic-log" (Buffer.contents o = panic_log_out && Buffer.contents e = panic_log_err)
+         (sprintf "stdout %S, stderr %S" (Buffer.contents o) (Buffer.contents e))
+     | Error (m, _) -> ok "std-http-panic-log" false m);
+    if native_for "std-http-panic-log" then
+      run_native ~grants:panic_log_grants "std-http-panic-log" panic_log_src (function
+        | Error m -> ok "std-http-panic-log/native" false m
+        | Ok (code, o, e) ->
+          ok "std-http-panic-log/native"
+            (code = 0 && o = panic_log_out && e = panic_log_err ^ "limen-leakcheck: 0 live\n")
+            (sprintf "exit %d, stdout %S, stderr %S" code o e))
+  end;
   (* found by fuzz/formats.lmn: an offset could move a time past the years
      `iso` writes *)
   out "std-time-iso-range" {|use time
@@ -6347,7 +6552,7 @@ fn main(root: Root) {
 }
 |v}
     "https|ana|s@cret|Example.com|Some(8443)|/docs/a%20b|q=1&q=2|top => https://ana:s%40cret@Example.com:8443/docs/a%20b?q=1&q=2#top\nhttp|||::1|Some(8080)||| => http://[::1]:8080\nhttp|||fe80::1%25en0|None|/x|| => http://[fe80::1%25en0]/x\n||||None|/a/b|x=1|f => /a/b?x=1#f\n|||cdn.example.com|None|/lib.js|| => //cdn.example.com/lib.js\nmailto||||None|ada@example.com|| => mailto:ada@example.com\nfile||||None|/etc/hosts|| => file:///etc/hosts\nurn||||None|isbn:0451450523|| => urn:isbn:0451450523\nhttp|||host|None||x| => http://host?x\nhttp|||h|Some(80)|/p:q|| => http://h:80/p:q\n||||None|rel/path|| => rel/path\n||||None||| => \nurl: `99999` is not a port number (0 to 65535) at byte 9\nurl: `8x` is not a port number (0 to 65535) at byte 9\n||||None|1http://x|| => 1http://x\nurl: `ht tp` is not a valid scheme\nurl: `[` without a closing `]` at byte 7\nurl: expected `:` after `]` at byte 12\nurl: a space in the host at byte 8\nurl: a control character at byte 9\nurl: `%` without two hex digits at byte 1 in the user\na%20b%26c%2Fd%3D%C3%A9~ /my%20files/a%2Bb Ok(\"a b/c+d\") Err(\"url: `%` without two hex digits at byte 3\") Err(\"url: `%` without two hex digits at byte 0\") Ok(\"\\226\\130\\172\")\n[(\"q\", \"a b\"), (\"tag\", \"x\"), (\"tag\", \"y\"), (\"flag\", \"\"), (\"e\", \"=&\"), (\"\", \"v\")]\nSome(\"x\") [\"x\", \"y\"] None Some(\"\")\nq=a%20b&n=1&k%26%3D=v%2F%C3%A9\nErr(\"url: `%` without two hex digits at byte 0 of `a=%zz`\") Ok([])\nOk([(\"a\", \"1\"), (\"b\", \"2\")])\nSome(443) None\n";
-  out "std-flags" ~grants:{ Interp.no_grants with args = [ "-o"; "x"; "pat"; "f1" ] }
+  out "std-flags" ~grants:{ no_grants with args = [ "-o"; "x"; "pat"; "f1" ] }
     {v|use flags
 
 fn grep_spec() -> flags.Spec {
@@ -6400,9 +6605,9 @@ fn main(root: Root) {
 }
 |v}
     "[\"-o\", \"x\", \"foo\"] -> ok help=false i=false v=0 max=Ok(0) tag=[] ratio=Err(\"flags: --ratio is not set\") out=x pattern=foo rest=[] args=[\"foo\"]\n[\"foo\", \"a.txt\", \"-iv\", \"--max=3\", \"b.txt\", \"-o\", \"out.txt\", \"--tag\", \"a\", \"--tag=b\", \"-vv\"] -> ok help=false i=true v=3 max=Ok(3) tag=[\"a\", \"b\"] ratio=Err(\"flags: --ratio is not set\") out=out.txt pattern=foo rest=[\"a.txt\", \"b.txt\"] args=[\"foo\", \"a.txt\", \"b.txt\"]\n[\"-m5\", \"-ox\", \"-r\", \"0.5\", \"--\", \"-i\", \"--max\"] -> ok help=false i=false v=0 max=Ok(5) tag=[] ratio=Ok(0.5) out=x pattern=-i rest=[\"--max\"] args=[\"-i\", \"--max\"]\n[\"-o\", \"x\", \"-\", \"-5\", \"pat\"] -> ok help=false i=false v=0 max=Ok(0) tag=[] ratio=Err(\"flags: --ratio is not set\") out=x pattern=- rest=[\"-5\", \"pat\"] args=[\"-\", \"-5\", \"pat\"]\n[\"--help\"] -> ok help=true i=false v=0 max=Ok(0) tag=[] ratio=Err(\"flags: --ratio is not set\") out= pattern= rest=[] args=[]\n[\"-h\", \"--max\", \"zz\"] -> ok help=true i=false v=0 max=Err(\"flags: --max must be a whole number, not `zz`\") tag=[] ratio=Err(\"flags: --ratio is not set\") out= pattern= rest=[] args=[]\n[\"-o\", \"x\", \"--max\", \"zz\", \"p\"] -> ok help=false i=false v=0 max=Err(\"flags: --max must be a whole number, not `zz`\") tag=[] ratio=Err(\"flags: --ratio is not set\") out=x pattern=p rest=[] args=[\"p\"]\n[\"-o\", \"x\", \"-r\", \"half\", \"p\"] -> ok help=false i=false v=0 max=Ok(0) tag=[] ratio=Err(\"flags: --ratio must be a number, not `half`\") out=x pattern=p rest=[] args=[\"p\"]\n[\"foo\"] -> flags: --out is required\n[\"-o\", \"x\"] -> flags: missing PATTERN\n[\"-o\"] -> flags: -o needs a value\n[\"--out\"] -> flags: --out needs a value\n[\"--nope\", \"x\"] -> flags: unknown flag --nope\n[\"-x\"] -> flags: unknown flag -x\n[\"-o\", \"x\", \"--verbose=yes\", \"p\"] -> flags: --verbose takes no value\nUsage: grep [options] PATTERN [FILE...]\nUsage: grep [options] PATTERN [FILE...]\n\nPrint the lines of FILE that match PATTERN.\n\nArguments:\n  PATTERN            what to look for\n  FILE...            files to read\n\nOptions:\n  -i, --ignore-case  match without regard to case\n  -v, --verbose      say more\n  -m, --max NUM      stop after NUM matching lines (default: 0)\n      --tag TAG      a tag to add\n  -r, --ratio RATIO  a ratio\n  -o, --out OUT      where to write (required)\n  -h, --help         show this help\n\nUsage: hello [options]\n\nOptions:\n      --loud\n      --help  custom help\n  -h          show this help\n\nErr(\"flags: unexpected argument `a`\")\nOk(true) Ok(true)\nOk(\"pat x [\\\"f1\\\"]\")\n";
-  out "example-checksum" ~grants:{ Interp.no_grants with args = [ "--text"; "abc" ] } (example "checksum.lmn")
+  out "example-checksum" ~grants:{ no_grants with args = [ "--text"; "abc" ] } (example "checksum.lmn")
     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  -\n";
-  out "example-checksum-hmac" ~grants:{ Interp.no_grants with args = [ "-k"; "key"; "-a"; "sha1"; "-b"; "-t"; "The quick brown fox jumps over the lazy dog" ] } (example "checksum.lmn")
+  out "example-checksum-hmac" ~grants:{ no_grants with args = [ "-k"; "key"; "-a"; "sha1"; "-b"; "-t"; "The quick brown fox jumps over the lazy dog" ] } (example "checksum.lmn")
     "3nybhbi3iqa8ino29wqQcBydtNk=  -\n";
   out "std-log"
     {v|use log
@@ -6427,7 +6632,7 @@ fn main(root: Root) {
 }
 |v}
     "INFO  started\nWARN  slow request=42 path=\"/a b\"\nDEBUG line\\nbreak\\ttab k=\"\" q=\"say \\\"hi\\\"\" eq=\"a=b\"\n{\"level\":\"error\",\"msg\":\"failed: \\\"x\\\"\\n\",\"n\":\"1\"}\nERROR back to text\nfalse true Ok(Warn) Err(\"log: unknown level `loud` (debug, info, warn or error)\") true error\n1970-01-01T00:00:00.000Z INFO  t\n2025-11-11T18:22:05.123Z INFO  t\n1969-12-31T23:59:59.999Z INFO  t\n2000-02-29T00:00:00.000Z INFO  t\n9999-12-31T23:59:59.999Z INFO  t\n{\"time\":\"2025-11-11T18:22:05.123Z\",\"level\":\"debug\",\"msg\":\"m\",\"a\":\"b\",\"tab\":\"x\\ty\"}\n";
-  exits "example-csvstats" ~grants:{ Interp.no_grants with args = [ "--sum"; "amount"; "--by"; "region"; "--log-level"; "error" ] }
+  exits "example-csvstats" ~grants:{ no_grants with args = [ "--sum"; "amount"; "--by"; "region"; "--log-level"; "error" ] }
     ~feed:"printf 'region,amount\\nnorth,10.5\\nsouth,2\\nnorth,x\\n\"we,st\",1\\nnorth,1e1\\n'"
     (example "csvstats.lmn") "region,amount\nnorth,20.50\nsouth,2.00\n\"we,st\",1.00\n" 0;
   (* a tree for path.walk: a link back up (a/b/up -> ..) is listed, not entered *)
@@ -6437,7 +6642,7 @@ fn main(root: Root) {
   (try Unix.symlink ".." (walk_dir ^ "/a/b/up") with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
   (try Unix.symlink "../top.txt" (walk_dir ^ "/a/link.txt") with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
   let walk_dir = Unix.realpath walk_dir in
-  out "std-path" ~grants:{ Interp.no_grants with fs = Some (walk_dir, true) }
+  out "std-path" ~grants:{ no_grants with fs = Some (walk_dir, true) }
     {v|use path
 
 fn main(root: Root) -> Result[(), IoError] {
@@ -6457,7 +6662,7 @@ fn main(root: Root) -> Result[(), IoError] {
 }
 |v}
     " | clean=. dir=. base=. ext= stem=. abs=false parts=[]\n. | clean=. dir=. base=. ext= stem=. abs=false parts=[]\n/ | clean=/ dir=/ base=/ ext= stem=/ abs=true parts=[]\n// | clean=/ dir=/ base=/ ext= stem=/ abs=true parts=[]\na | clean=a dir=. base=a ext= stem=a abs=false parts=[\"a\"]\na/ | clean=a dir=a base=a ext= stem=a abs=false parts=[\"a\"]\n/a/b/ | clean=/a/b dir=/a/b base=b ext= stem=b abs=true parts=[\"a\", \"b\"]\na//b/./../c/ | clean=a/c dir=a/c base=c ext= stem=c abs=false parts=[\"a\", \"c\"]\n../../a | clean=../../a dir=../.. base=a ext= stem=a abs=false parts=[\"..\", \"..\", \"a\"]\n/../a/.. | clean=/ dir=/a base=.. ext= stem=.. abs=true parts=[]\na/../.. | clean=.. dir=. base=.. ext= stem=.. abs=false parts=[\"..\"]\n./x/./y/../z | clean=x/z dir=x base=z ext= stem=z abs=false parts=[\"x\", \"z\"]\na/b/c.tar.gz | clean=a/b/c.tar.gz dir=a/b base=c.tar.gz ext=.gz stem=c.tar abs=false parts=[\"a\", \"b\", \"c.tar.gz\"]\n.bashrc | clean=.bashrc dir=. base=.bashrc ext= stem=.bashrc abs=false parts=[\".bashrc\"]\ndir.d/file | clean=dir.d/file dir=dir.d base=file ext= stem=file abs=false parts=[\"dir.d\", \"file\"]\n/x.y/ | clean=/x.y dir=/x.y base=x.y ext=.y stem=x abs=true parts=[\"x.y\"]\nb data/x  /etc a/b/c.txt notes.html a/b.c x.tar\na/b -> a/c/d: Ok(\"../c/d\")\na -> a: Ok(\".\")\n/a/b/c -> /x: Ok(\"../../../x\")\na -> /b: Err(\"path: cannot make `/b` relative to `a`: one is absolute and the other is not\")\n../a -> b: Err(\"path: cannot make `b` relative to `../a`: it would climb out of a directory whose name is unknown\")\na -> ../b: Ok(\"../../b\")\n. -> a/b: Ok(\"a/b\")\na/b -> .: Ok(\"../..\")\na true\na/b true\na/b/f.txt false\na/b/up true\na/link.txt false\ntop.txt false\nOk(4) true\n";
-  out "std-uuid" ~grants:{ Interp.no_grants with seed = Some 1 }
+  out "std-uuid" ~grants:{ no_grants with seed = Some 1 }
     {v|use uuid
 
 fn main(root: Root) {
@@ -6657,9 +6862,10 @@ fn main(root: Root) {
       replace_all "TEXT" (hex_of text)
         "use compress\nuse hex\n\nfn main(root: Root) {\n    let text = hex.decode(\"TEXT\") ?? bytes([])\n    for level in [0, 1, 6, 9] {\n        root.stdout.print(hex.encode(compress.gzip(text, level)))\n    }\n    root.stdout.print(hex.encode(compress.zlib(text, 9)))\n}\n"
     in
-    match run "std-compress-system" src with
-    | Error e -> ok "std-compress-system" false e
-    | Ok (got, _) ->
+    match eval_now "std-compress-system" src with
+    | `Failed e -> ok "std-compress-system" false e
+    | `Refused -> ok "std-compress-system" false "refused by limen eval"
+    | `Ran (_, got, _) ->
       let lines = List.filter (fun l -> l <> "") (String.split_on_char '\n' got) in
       let f = Filename.concat tmpdir "compress-system" in
       let read_back cmd data =
@@ -6678,7 +6884,7 @@ fn main(root: Root) {
         got
   end;
   (* the http client asks for gzip and decompresses gzip and deflate bodies *)
-  out "std-http-gzip" ~grants:{ Interp.no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
+  out "std-http-gzip" ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
     {v|use compress
 use http
 
@@ -6740,7 +6946,7 @@ fn main(root: Root) -> Result[(), IoError] {
 }
 |v}
     "gzip gzip gzip gzip identity\n200 true None None\n200 true None None\n200 true None None\nFailed(\"http: the gzip body: compress: the data is cut off\")\n200 true None Some(\"74\")\n";
-  out "std-http-keepalive-stream" ~grants:{ Interp.no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
+  out "std-http-keepalive-stream" ~err:"http: GET /boom: handler panicked: index 1 is out of range for a list of length 0\n" ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
     {v|use http
 
 fn route(r: http.Request) -> http.Response {
@@ -6847,8 +7053,8 @@ fn main(root: Root) -> Result[(), IoError] {
 }
 |v}
     "served 6\nHTTP/1.1 200 OK|Content-Type: text/plain; charset=utf-8|Connection: keep-alive|Content-Length: 21||GET /a HTTP/1.1 body=HTTP/1.1 200 OK|Content-Type: text/plain; charset=utf-8|Connection: keep-alive|Content-Length: 27||POST /b HTTP/1.1 body=abcdeHTTP/1.1 500 Internal Server Error|Content-Type: text/plain; charset=utf-8|Connection: keep-alive|Content-Length: 14||internal errorHTTP/1.1 200 OK|Content-Type: text/plain; charset=utf-8|Connection: close|Content-Length: 21||GET /c HTTP/1.1 body=\nHTTP/1.1 200 OK|Content-Type: text/plain; charset=utf-8|Connection: close|Content-Length: 23||GET /old HTTP/1.0 body=\nHTTP/1.1 200 OK|Content-Type: text/plain; charset=utf-8|Connection: close|Content-Length: 22||\nHTTP/1.1 400 Bad Request|Content-Type: text/plain; charset=utf-8|Connection: close|Content-Length: 12||bad request\n\nforever: Failed(\"listener is closed\")\nstream: Failed(\"listener is closed\")\n200 close GET /x HTTP/1.1 body=\n200 POST /y HTTP/1.1 body=hello\n200 chunked one two three\n13 bytes\nFailed(\"http: connection closed before the response\")\n";
-  check_tsan "std-http-keepalive-stream"
-    ~grants:{ Interp.no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
+  check_tsan "std-http-keepalive-stream" ~err:"http: GET /boom: handler panicked: index 1 is out of range for a list of length 0\n"
+    ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
     {v|use http
 
 fn route(r: http.Request) -> http.Response {
@@ -6959,7 +7165,7 @@ fn main(root: Root) -> Result[(), IoError] {
      framing, bad header names and values, folded lines and bare line
      breaks with 400; writing refuses what would split a response; the
      client is as strict both ways *)
-  out "std-http-strict" ~grants:{ Interp.no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
+  out "std-http-strict" ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
     {v|use http
 
 fn route(r: http.Request) -> http.Response {
@@ -7121,7 +7327,7 @@ fn main(root: Root) -> Result[(), IoError] {
      127.0.0.1, one for another name, and a self-signed one nobody trusts.
      The programs read them through an Fs grant. *)
   let tls_grants =
-    { Interp.no_grants with fs = Some (tls_dir, true); listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1"; "localhost" ] }
+    { no_grants with fs = Some (tls_dir, true); listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1"; "localhost" ] }
   in
   let tls_conn_src = {v|// Read until a "." arrives, or the peer closes or fails.
 fn read_msg(c: Conn) -> Result[Str, IoError] {
@@ -8466,8 +8672,8 @@ settings size: settings, goaway 0 6 a SETTINGS frame of 1 bytes; closed
 initial window: settings, goaway 0 3 SETTINGS_INITIAL_WINDOW_SIZE of 4294967295; closed
 rapid: true
 |v} in
-  out "http2-server" ~grants:tls_grants h2s_src h2s_want;
-  check_tsan "http2-server" ~grants:tls_grants h2s_src h2s_want;
+  out "http2-server" ~err:"http: GET /panic: handler panicked: no\nhttp: GET /panic: handler panicked: no\n" ~grants:tls_grants h2s_src h2s_want;
+  check_tsan "http2-server" ~err:"http: GET /panic: handler panicked: no\nhttp: GET /panic: handler panicked: no\n" ~grants:tls_grants h2s_src h2s_want;
   (* ---------- `()` as a pattern: alone, in Ok and Some, in a tuple ---------- *)
   out "unit-pattern" {v|fn save(ok: Bool) -> Result[(), Str] {
     if ok { Ok(()) } else { Err("disk full") }
@@ -9397,8 +9603,8 @@ big: [] then RESOURCE_EXHAUSTED a message of 4194305 bytes is larger than the 41
 not grpc: 415 not a gRPC request
 concurrent: [0] [0, 1] [0, 1, 2] [0, 1, 2, 3] [0, 1, 2, 3, 4] [0, 1, 2, 3, 4, 5] [0, 1, 2, 3, 4, 5, 6] [0, 1, 2, 3, 4, 5, 6, 7]
 |v} in
-  out "grpc-server" ~grants:tls_grants grpc_server_src grpc_server_want;
-  check_tsan "grpc-server" ~grants:tls_grants grpc_server_src grpc_server_want;
+  out "grpc-server" ~err:"http: POST /t.S/Panic: handler panicked: boom\n" ~grants:tls_grants grpc_server_src grpc_server_want;
+  check_tsan "grpc-server" ~err:"http: POST /t.S/Panic: handler panicked: boom\n" ~grants:tls_grants grpc_server_src grpc_server_want;
   (* ---------- Net.trusting ----------
      test/tls/kube holds a CA that SSL_CERT_FILE does not name, a server
      certificate it signs, and a second CA with a server of its own. The
@@ -9915,7 +10121,7 @@ fn main(root: Root) -> Result[(), IoError] {
             Filename.concat tls_dir "server-key.pem"; string_of_int runs |]
      in
      let port = String.trim (input_line ic) in
-     let grants = { Interp.no_grants with net = [ "127.0.0.1" ]; args = [ port ] } in
+     let grants = { no_grants with net = [ "127.0.0.1" ]; args = [ port ] } in
      out "tls-cut" ~grants tls_cut_src tls_cut_want;
      check_tsan "tls-cut" ~grants tls_cut_src tls_cut_want;
      ignore (Unix.close_process_in ic));
@@ -10007,12 +10213,12 @@ fn tls_on(root: Root) -> Result[Listener, IoError] {
     let p = kube_free_port () in
     Unix.putenv "KUBERNETES_SERVICE_HOST" "127.0.0.1";
     Unix.putenv "KUBERNETES_SERVICE_PORT" (string_of_int p);
-    { Interp.no_grants with fs = Some (d, false); env = kube_env; listen = [ sprintf "127.0.0.1:%d" p ]; net = [ "127.0.0.1" ] }
+    { no_grants with fs = Some (d, false); env = kube_env; listen = [ sprintf "127.0.0.1:%d" p ]; net = [ "127.0.0.1" ] }
   in
   ok "std-manifest-kube"
     (List.exists (fun (d : Package.dep) -> d.dname = "kube" && d.caps = [ "net"; "fs"; "env"; "exec"; "clock" ]) (Lazy.force Package.std_manifest).deps)
     "kube: net, fs, env (the service account and the API server's address), exec and clock (a kubeconfig's exec plugin)";
-  let kube_proxy_grants = { Interp.no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] } in
+  let kube_proxy_grants = { no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] } in
   let pod = {|{"kind":"Pod","metadata":{"name":"p"}}|} in
   let pods = {|{"kind":"PodList","items":[]}|} in
   out "kube-in-cluster" ~grants:(kube_cluster "in-cluster")
@@ -10881,7 +11087,7 @@ fn main(root: Root) -> Result[(), IoError] {
      test counts them, and the tokens carry the run's number. *)
   let kube_exec_cluster ?(args = []) tag =
     let g = kube_cluster tag in
-    let d = match g.Interp.fs with Some (d, _) -> d | None -> "" in
+    let d = match g.fs with Some (d, _) -> d | None -> "" in
     { g with exec = [ "sh" ]; args = args @ [ d ] }
   in
   let kube_exec_src main =
@@ -11277,7 +11483,7 @@ fn main(root: Root) -> Result[(), IoError] {
   Unix.putenv "LIMEN_TEST_VISIBLE" "yes";
   Unix.putenv "LIMEN_TEST_HIDDEN" "no";
   out "caps-rand-env-args-fs"
-    ~grants:{ Interp.no_grants with seed = Some 42; env = [ "LIMEN_TEST_VISIBLE" ]; args = [ "one"; "two" ]; fs = Some (box, false) }
+    ~grants:{ no_grants with seed = Some 42; env = [ "LIMEN_TEST_VISIBLE" ]; args = [ "one"; "two" ]; fs = Some (box, false) }
     (String.concat "\n"
        [ "fn main(root: Root) -> Result[(), IoError] {";
          "    let out = root.stdout";
@@ -11303,7 +11509,7 @@ fn main(root: Root) -> Result[(), IoError] {
   panics "rand-empty-range" (main_wrap "    out.print(\"{root.rand.int(3, 3)}\")") "rand.int: empty range 3..3";
   (* Rand.bytes: seeded, splitmix64 outputs eight bytes at a time, the same in
      both backends; unseeded, the system's secure generator *)
-  out "rand-bytes-seeded" ~grants:{ Interp.no_grants with seed = Some 7 }
+  out "rand-bytes-seeded" ~grants:{ no_grants with seed = Some 7 }
     (main_wrap "    let r = root.rand\n    out.print(\"{r.bytes(10)} {r.bytes(0)} {r.int(0, 1000)} {r.bytes(3)}\")")
     "bytes([215, 13, 50, 89, 228, 225, 203, 99, 28, 102]) bytes([]) 346 bytes([203, 41, 62])\n";
   out "rand-bytes-system"
@@ -11339,7 +11545,7 @@ fn main(root: Root) -> Result[(), IoError] {
   (* seeded Rand over a span past 2^63, a small span, floats and bytes(n)
      for n not a multiple of 8: one stream in both backends (lc_mix64,
      lc_rand_unit, lc_rand_le) *)
-  same "rand-wide-span" ~grants:{ Interp.no_grants with seed = Some 7 }
+  same "rand-wide-span" ~grants:{ no_grants with seed = Some 7 }
     (main_wrap {|    let r = root.rand
     for i in 0..<20 {
         out.print("{r.int(-9223372036854775807 - 1, 9223372036854775807)} {r.int(0, 3)} {r.float()} {r.bytes(i)}")
@@ -12134,7 +12340,7 @@ fn main(root: Root) {
      loop no longer does, since its checkpoints let the deadline in. The
      task finishes without reaching another checkpoint, so it keeps
      its result. *)
-  out "group-until-stalled" ~grants:{ Interp.no_grants with foreign = [ "c" ] } {|use time
+  out "group-until-stalled" ~grants:{ no_grants with foreign = [ "c" ] } {|use time
 
 foreign "c" {
     fn usleep(us: Int32) -> Int32
@@ -12579,7 +12785,7 @@ fn main(root: Root) {
     let d = Filename.concat (Sys.getcwd ()) "zoneinfo" in
     if Sys.file_exists (Filename.concat d "UTC") then d else Filename.concat (Sys.getcwd ()) "test/zoneinfo"
   in
-  out "time-zones" ~grants:{ Interp.no_grants with fs = Some (Unix.realpath zone_dir, true) } {|use time
+  out "time-zones" ~grants:{ no_grants with fs = Some (Unix.realpath zone_dir, true) } {|use time
 
 fn at(y: Int, mo: Int, d: Int, h: Int, mi: Int) -> time.DateTime {
     time.DateTime { year: y, month: mo, day: d, hour: h, minute: mi, second: 0, ms: 0, weekday: 0, yday: 0 }
@@ -12635,7 +12841,7 @@ fn main(root: Root) {
 }
 |}
     "Err(\"time: `x` is not a TZif zone file\")\nErr(\"time: `y` is not a TZif zone file\")\n";
-  par "time-within" ~grants:{ Interp.no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] } {|use time
+  par "time-within" ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] } {|use time
 
 fn main(root: Root) -> Result[(), IoError] {
     let out = root.stdout
@@ -12666,7 +12872,7 @@ fn main(root: Root) -> Result[(), IoError] {
     Ok(())
 }
 |} "Err(Failed(\"timed out after 100 ms\")) true\nOk(7)\nErr(Failed(\"no\"))\nErr(Failed(\"timed out after 0 ms\"))\n";
-  par "net-ipv6" ~grants:{ Interp.no_grants with listen = [ "[::1]:0"; "127.0.0.1:0" ]; net = [ "[::1]"; "localhost" ] } {|fn main(root: Root) -> Result[(), IoError] {
+  par "net-ipv6" ~grants:{ no_grants with listen = [ "[::1]:0"; "127.0.0.1:0" ]; net = [ "[::1]"; "localhost" ] } {|fn main(root: Root) -> Result[(), IoError] {
     let out = root.stdout
     let net = root.net
     let l = root.listen.on("[::1]:0")?
@@ -12741,7 +12947,7 @@ fn main(root: Root) -> Result[(), IoError] {
      (fun (tag, form) ->
        let p = free_v6 () in
        out ("net-ipv6-grant-" ^ tag)
-         ~grants:{ Interp.no_grants with listen = [ sprintf "[::1]:%d" p ]; net = [ form p ]; args = [ string_of_int p ] }
+         ~grants:{ no_grants with listen = [ sprintf "[::1]:%d" p ]; net = [ form p ]; args = [ string_of_int p ] }
          {|fn try(n: Net, addr: Str) -> Str {
     match n.connect(addr) {
         Ok(c) => {
@@ -12783,7 +12989,7 @@ fn main(root: Root) -> Result[(), IoError] {
 |}
          "connected connected connected Denied(\"net: [::1]:1 is not granted\")\n")
      [ ("bare", sprintf "::1:%d"); ("bracketed", sprintf "[::1]:%d") ]);
-  out "group-until-sockets" ~grants:{ Interp.no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] } {|fn main(root: Root) -> Result[(), IoError] {
+  out "group-until-sockets" ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] } {|fn main(root: Root) -> Result[(), IoError] {
     let clock = root.clock
     let net = root.net
     let l = root.listen.on("127.0.0.1:0")?
@@ -12931,7 +13137,7 @@ fn main(root: Root) {
   check_tsan "stdin-readers" ~feed:"seq 1 1000; sleep 0.1; seq 1001 2000" readers "2001000\n";
 
   (* ---------- one reader and one writer per connection, in both backends ---------- *)
-  par "socket-one-at-a-time" ~grants:{ Interp.no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] } {|fn show(r: Result[Str, IoError]) -> Str {
+  par "socket-one-at-a-time" ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] } {|fn show(r: Result[Str, IoError]) -> Str {
     match r {
         Ok(s) => "read {s.len()}",
         Err(e) => "{e}",
@@ -13419,6 +13625,31 @@ fn main(root: Root) {
 }
 |}
     "Ok(21) Ok(10) Err(\"5 is odd\")\nErr(\"no\") Err(\"no\") Ok(\"#20\")\nSome([8]) None\nNone [1, 1, 2, 2]\n";
+  (* ok and err: a Result as an Option *)
+  out "result-ok-err"
+    {v|use json
+
+struct Todo {
+    id: Int,
+    title: Str,
+}
+
+fn half(n: Int) -> Result[Int, Str] {
+    if n % 2 == 0 { Ok(n / 2) } else { Err("{n} is odd") }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{half(8).ok()} {half(3).ok()} {half(8).err()} {half(3).err()}")
+    out.print("{half(10).ok() ?? 0} {half(3).ok().map(|x| x + 1)} {half(4).ok().flat_map(|x| half(x).ok())}")
+    let rs = [half(2), half(5), half(6)]
+    out.print("{rs.map(|r| r.ok())} {rs.map(|r| r.err()).filter(|e| e.is_some()).len()}")
+    let t: Option[Todo] = json.from_value(json.to_value(Todo { id: 1, title: "a" })).ok()
+    let bad: Option[Todo] = json.from_value(json.Arr([])).ok()
+    out.print("{t.map(|x| x.title)} {bad.is_none()}")
+}
+|v}
+    "Some(4) None None Some(\"3 is odd\")\n5 None Some(1)\n[Some(1), None, Some(3)] 1\nSome(\"a\") true\n";
   (let src = "fn main(root: Root) {\n    let r: Result[Int, Str] = Ok(1)\n    let o = Some(2)\n    let a = r.and_then(|x| Ok(x + 1))\n    let b = o.and_then(|x| Some(x))\n}\n" in
    let _, ds, _ = compile "and-then-fix" src in
    ok "and-then-gone" (codes ds = [ "E0105"; "E0105" ]) (String.concat " " (codes ds));
@@ -13979,7 +14210,7 @@ fn main(root: Root) {
   out "tuples" (example "tuples.lmn") "3 2 (2, 1)\n(1, \"one\", 1.5) 1 one 1.5 (2, \"a\")\n4 ((1, 2), (3, (4, 5)))\n1 3 4 5\na1 b2 c3 \nyes zero yes no 7\ntrue false 6\n";
   out "maps" (example "maps.lmn") "{\"the\": 3, \"cat\": 1, \"and\": 2, \"hat\": 1, \"bat\": 1} 5 3 None\n[\"the\", \"cat\", \"and\", \"hat\", \"bat\"] [3, 1, 2, 1, 1]\nthe=3 and=2 \n{\"the\": 100, \"and\": 2, \"hat\": 1, \"bat\": 1, \"zebra\": 9}\n{\"the\": 3, \"cat\": 1, \"and\": 2, \"hat\": 1, \"bat\": 1}\ntrue false false\n{1: 1, 2: 4, 3: 9} true false 0\n1 {\"a\": 1}\nyes\n";
   panics "map-missing-key" (main_wrap "    let m = map([(\"a\", 1)])\n    out.print(\"{m[\"b\"]}\")") "key \"b\" is not in the map";
-  out "maps-stress" ~grants:{ Interp.no_grants with seed = Some 7 } "fn main(root: Root) {\n    let out = root.stdout\n    let r = root.rand\n    let mut m: Map[Int, Str] = map()\n    let mut sum = 0\n    let mut i = 0\n    while i < 20000 {\n        let k = r.int(0, 500)\n        let op = r.int(0, 3)\n        if op == 0 {\n            m[k] = \"v{k}\"\n        } else if op == 1 {\n            m.remove(k)\n        } else {\n            sum = sum + m.get(k).map(|s| s.len()) ?? 0\n        }\n        i = i + 1\n    }\n    out.print(\"{m.len()} {sum} {m.keys().take(8)} {m.values().take(3)}\")\n    let copy = m\n    m.remove(m.keys()[0])\n    out.print(\"{copy.len()} {m.len()} {copy == m}\")\n    // maps handed to concurrent tasks\n    let parts = group g {\n        for d in [0, 1, 2, 3] {\n            g.go(|| copy.keys().filter(|k| k % 4 == d).len())\n        }\n    }\n    out.print(\"{parts} {parts.sum() == copy.len()}\")\n}\n" "273 12086 [461, 206, 21, 361, 292, 414, 473, 199] [\"v461\", \"v206\", \"v21\"]\n273 272 false\n[76, 71, 63, 63] true\n";
+  out "maps-stress" ~grants:{ no_grants with seed = Some 7 } "fn main(root: Root) {\n    let out = root.stdout\n    let r = root.rand\n    let mut m: Map[Int, Str] = map()\n    let mut sum = 0\n    let mut i = 0\n    while i < 20000 {\n        let k = r.int(0, 500)\n        let op = r.int(0, 3)\n        if op == 0 {\n            m[k] = \"v{k}\"\n        } else if op == 1 {\n            m.remove(k)\n        } else {\n            sum = sum + m.get(k).map(|s| s.len()) ?? 0\n        }\n        i = i + 1\n    }\n    out.print(\"{m.len()} {sum} {m.keys().take(8)} {m.values().take(3)}\")\n    let copy = m\n    m.remove(m.keys()[0])\n    out.print(\"{copy.len()} {m.len()} {copy == m}\")\n    // maps handed to concurrent tasks\n    let parts = group g {\n        for d in [0, 1, 2, 3] {\n            g.go(|| copy.keys().filter(|k| k % 4 == d).len())\n        }\n    }\n    out.print(\"{parts} {parts.sum() == copy.len()}\")\n}\n" "273 12086 [461, 206, 21, 361, 292, 414, 473, 199] [\"v461\", \"v206\", \"v21\"]\n273 272 false\n[76, 71, 63, 63] true\n";
   errs "map-key-type" (main_wrap "    let mut m = map()\n    m[1.5] = 1") [ "E0113" ];
   errs "map-key-list" (main_wrap "    let mut m = map()\n    m[[1]] = 1") [ "E0113" ];
   errs "map-key-struct-float" "struct P {\n    x: Float,\n}\n\nfn main() {\n    let mut m = map()\n    m[P { x: 1.0 }] = 1\n}\n" [ "E0113" ];
@@ -14165,10 +14396,7 @@ fn main() -> Result[(), dyn Error] {
 }
 |} in
    if selected "error-main" then begin
-     (match run "error-main" src with
-      | Ok (_, Interp.VEnum ("Result", "Err", [ Interp.VStr m ])) -> ok "error-main" (m = "disk full") m
-      | Ok (_, v) -> ok "error-main" false (Interp.show v)
-      | Error e -> ok "error-main" false e);
+     check_eval "error-main" src (fun (code, _, e) -> ok "error-main" (code = 1 && e = "error: disk full\n") (sprintf "exit %d stderr %S" code e));
      if native_for "error-main" then
        run_native "error-main" src (function
          | Ok (code, _, e) -> ok "error-main/native" (code = 1 && e = "error: disk full\n") (sprintf "exit %d stderr %S" code e)
@@ -14583,12 +14811,8 @@ fn main(root: Root) {
   (* a program that ends with a panic or a deadlock writes what is held first *)
   let held_then name src want_out want_err =
     if selected name then begin
-      let items, _, _ = compile name src in
-      let buf = Buffer.create 64 in
-      (match Interp.run ~out:(Buffer.add_string buf) ~grants:Interp.no_grants items with
-       | Error (m, _) ->
-         ok name (Buffer.contents buf = want_out && m = want_err) (sprintf "stdout %S, panic %S" (Buffer.contents buf) m)
-       | Ok _ -> ok name false "no panic");
+      check_eval name src (fun (code, o, e) ->
+          ok name (code = 1 && o = want_out && String.starts_with ~prefix:("panic: " ^ want_err ^ "\n") e) (sprintf "exit %d, stdout %S, stderr %S" code o e));
       check_native name src ~want_out ~want_err_prefix:(Some ("panic: " ^ want_err ^ "\n"))
     end
   in
@@ -14782,10 +15006,11 @@ fn main(root: Root) {
     let src = "use hex\nuse url\n\nfn main(root: Root) {\n    hex.shout(root.stdout)\n    root.stdout.print(\"{hex.encode(\"ab\".to_bytes())} {url.decode(\"%41\") ?? \"?\"}\")\n}\n" in
     put "stddep/main.lmn" src;
     let items, ds, infos = Modules.load_and_check (Filename.concat pdir "stddep/main.lmn") src in
-    let buf = Buffer.create 16 in
-    let r = if ds = [] then Interp.run ~out:(Buffer.add_string buf) ~grants:Interp.no_grants items else Error ("diagnostics", Span.dummy) in
-    ok "pkg-std-shadowed" (r <> Error ("diagnostics", Span.dummy) && Buffer.contents buf = "dep hex\ndep:2 A\n")
-      (Buffer.contents buf ^ String.concat "; " (List.map (fun (d : Diag.t) -> d.code ^ " " ^ d.message) ds));
+    if ds <> [] then ok "pkg-std-shadowed" false (diagnostics ds)
+    else if native_enabled then
+      run_items "pkg-std-shadowed" items (function
+        | Ok (code, o, e) -> ok "pkg-std-shadowed" (code = 0 && o = "dep hex\ndep:2 A\n") (sprintf "exit %d, stdout %S, stderr %S" code o e)
+        | Error m -> ok "pkg-std-shadowed" false m);
     ok "pkg-std-shadowed/names"
       (List.exists (fun (i : Check.fn_info) -> i.name = "std/hex.digit") infos && !Modules.module_pkg = [ ("hex", "hex") ])
       "std/hex.digit and the dependency's hex";
@@ -15493,7 +15718,7 @@ fn main(root: Root) {
   Sys.remove (Filename.concat pdir "capp/limen.toml");
   let _, o, e = limen_cli [ "run"; Filename.concat pdir "capp/sqlmain.lmn" ] in
   ok "cli-no-foreign-no-warning" (o = "" && String.starts_with ~prefix:"panic: foreign: library `c` is not granted" e) (o ^ e);
-  List.iter (fun d -> try Unix.mkdir (Filename.concat pdir d) 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ()) [ "grants"; "grants/data"; "envy" ];
+  List.iter (fun d -> try Unix.mkdir (Filename.concat pdir d) 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ()) [ "grants"; "grants/data"; "envy"; "capsown" ];
   put "grants/data/a.txt" "hi";
   Unix.putenv "LIMEN_T_A" "a";
   Unix.putenv "LIMEN_T_B" "b";
@@ -15606,6 +15831,29 @@ fn main(root: Root) {
     ok "fn-field-caps-json" (code = 0 && Interp_util.find_sub o {|"callbacks_via":"Handlers.on_get"|} 0 <> None) (sprintf "code %d, out %S, err %S" code o e);
     Sys.remove f
   end);
+  (* limen caps lists the program's own functions, its modules' included;
+     --all adds the standard library's, --json has them all; the functions
+     the compiler writes for a JSON conversion (`json.to$1`) never show *)
+  put "capsown/main.lmn"
+    "use json\nuse util\n\nstruct Point {\n    x: Int,\n    y: Int,\n}\n\nfn main(root: Root) {\n    root.stdout.print(json.encode(Point { x: util.twice(1), y: 2 }))\n}\n";
+  put "capsown/util.lmn" "pub fn twice(n: Int) -> Int {\n    n * 2\n}\n";
+  let cown = Filename.concat pdir "capsown/main.lmn" in
+  let code, o, e = limen_cli [ "caps"; cown ] in
+  ok "caps-own" (code = 0 && o = "util.twice  pure\nmain        Root\n") (sprintf "code %d, out %S, err %S" code o e);
+  let generated o = String.contains o '$' in
+  let code, o, e = limen_cli [ "caps"; "--all"; cown ] in
+  ok "caps-all"
+    (code = 0
+    && Interp_util.find_sub ("\n" ^ o) "\njson.encode " 0 <> None
+    && Interp_util.find_sub ("\n" ^ o) "\nutil.twice " 0 <> None
+    && not (generated o))
+    (sprintf "code %d, out %S, err %S" code o e);
+  let code, o, e = limen_cli [ "caps"; cown; "--json" ] in
+  ok "caps-json-all" (code = 0 && Interp_util.find_sub o {|"name":"json.encode"|} 0 <> None && not (generated o)) (sprintf "code %d, out %S, err %S" code o e);
+  let code, o', _ = limen_cli [ "caps"; cown; "--all"; "--json" ] in
+  ok "caps-json-with-all" (code = 0 && o' = o) o';
+  let code, _, e = limen_cli [ "caps"; cown; "--all"; "--all" ] in
+  ok "caps-usage" (code = 2 && String.starts_with ~prefix:"limen: caps takes one FILE" e) e;
   let code, _, e = limen_cli [ "run"; gexec; "--grant"; "exec=* -c" ] in
   ok "grants-exec-flag-bad" (code = 2 && Interp_util.find_sub e "exec grant" 0 <> None) (sprintf "code %d, err %S" code e);
   (* sqrt, not cbrt: a square root is correctly rounded everywhere (IEEE
@@ -15665,11 +15913,11 @@ fn main(root: Root) {
   let gtoml dep = put "git/app/limen.toml" (sprintf "[package]\nname = \"app\"\n\n[dependencies]\ngreet = { %s }\n" dep) in
   let grun name want =
     match Modules.load_and_check gmain gapp with
-    | items, [], _ -> (
-      let buf = Buffer.create 16 in
-      match Interp.run ~out:(Buffer.add_string buf) ~grants:Interp.no_grants items with
-      | Ok _ -> ok name (Buffer.contents buf = want ^ "\n") (sprintf "got %S, want %S" (Buffer.contents buf) want)
-      | Error (m, _) -> ok name false m)
+    | items, [], _ ->
+      if native_enabled then
+        run_items name items (function
+          | Ok (code, o, e) -> ok name (code = 0 && o = want ^ "\n") (sprintf "got %S, want %S (exit %d, stderr %S)" o want code e)
+          | Error m -> ok name false m)
     | _, ds, _ -> ok name false (String.concat "; " (List.map (fun (d : Diag.t) -> d.code ^ " " ^ d.message) ds))
   in
   let gcodes () = let _, ds, _ = Modules.load_and_check gmain gapp in codes ds in
@@ -15931,7 +16179,7 @@ fn main(root: Root) {
   let listed = List.sort compare (List.map (fun (d : Package.dep) -> d.dname) manifest.deps) in
   ok "std-manifest-complete" (listed = List.sort compare (List.map fst Std_text.modules)) (String.concat ", " listed);
   ok "std-manifest-http" (List.exists (fun (d : Package.dep) -> d.dname = "http" && d.caps = [ "net"; "listen"; "clock" ]) manifest.deps) "http: net, listen, clock (server time limits)";
-  ok "std-manifest-sql" (List.exists (fun (d : Package.dep) -> d.dname = "sql" && d.caps = [ "fs"; "foreign=sqlite3" ]) manifest.deps && manifest.trust = [ "sql"; "crypto"; "protobuf" ]) "sql: fs, sqlite3, trusted with C";
+  ok "std-manifest-sql" (List.exists (fun (d : Package.dep) -> d.dname = "sql" && d.caps = [ "fs"; "foreign=sqlite3" ]) manifest.deps && manifest.trust = [ "sql"; "crypto"; "protobuf"; "http"; "http2" ]) "sql: fs, sqlite3, trusted with C";
   ok "std-manifest-time" (List.exists (fun (d : Package.dep) -> d.dname = "time" && d.caps = [ "clock"; "fs" ]) manifest.deps) "time: clock (within), fs (load_zone)";
   ok "std-manifest-log" (List.exists (fun (d : Package.dep) -> d.dname = "log" && d.caps = [ "stdout"; "stderr"; "clock" ]) manifest.deps) "log: stdout, stderr, clock";
   ok "std-manifest-path" (List.exists (fun (d : Package.dep) -> d.dname = "path" && d.caps = [ "fs" ]) manifest.deps) "path: fs (walk)";
@@ -16483,7 +16731,7 @@ struct C {
   errs "embed-literal-promoted" (embed_base ^ "\nfn main(root: Root) {\n    let a = Admin { name: \"x\", level: 1 }\n}\n") [ "E0206"; "E0103" ];
   ok "embed-literal-promoted-note"
     (let _, ds, _ = compile "embed-literal-note" (embed_base ^ "\nfn main(root: Root) {\n    let a = Admin { name: \"x\", level: 1 }\n}\n") in
-     List.exists (fun (d : Diag.t) -> List.exists (fun n -> Interp.find_sub n "User.Person" 0 <> None) d.notes) ds)
+     List.exists (fun (d : Diag.t) -> List.exists (fun n -> Interp_util.find_sub n "User.Person" 0 <> None) d.notes) ds)
     "note names the embedded path";
   (* forwarders for promoted methods are not reported as functions of their own *)
   ok "embed-caps"
@@ -16510,7 +16758,7 @@ fn main(root: Root) {
 |}
   in
   let epos text needle k =
-    let off = Option.get (Interp.find_sub text needle 0) + k in
+    let off = Option.get (Interp_util.find_sub text needle 0) + k in
     let line = ref 0 and col = ref 0 in
     String.iteri (fun i c -> if i < off then if c = '\n' then (incr line; col := 0) else incr col) text;
     (!line, !col)
@@ -16528,7 +16776,7 @@ fn main(root: Root) {
   ok "embed-lsp-def-method" (edef "a.hello(" 3 = Some (epos edoc "hello(self" 0)) "hello";
   ok "embed-lsp-def-field" (edef "a.name)" 3 = Some (epos edoc "name: Str" 0)) "name";
   let ehover needle k = match ereq "textDocument/hover" needle k with J.Null -> "" | r -> J.to_str (J.path r [ "contents"; "value" ]) in
-  ok "embed-lsp-hover-method" (Interp.find_sub (ehover "a.hello(" 3) "fn hello(self: Person, to: Str) -> Str" 0 <> None) (ehover "a.hello(" 3);
+  ok "embed-lsp-hover-method" (Interp_util.find_sub (ehover "a.hello(" 3) "fn hello(self: Person, to: Str) -> Str" 0 <> None) (ehover "a.hello(" 3);
   let ecomplete text needle k =
     enote "textDocument/didChange"
       (J.Obj [ ("textDocument", J.Obj [ ("uri", J.String euri) ]); ("contentChanges", J.List [ J.Obj [ ("text", J.String text) ] ]) ]);
@@ -16538,7 +16786,7 @@ fn main(root: Root) {
     | [ r ] -> ( match J.member "result" r with J.List items -> List.map (fun i -> J.to_str (J.member "label" i)) items | _ -> [])
     | _ -> []
   in
-  let ec = ecomplete (Interp.replace_all edoc "    root.stdout.print(a.hello(a.name))" "    root.stdout.print(a.hello(a.name))\n    a.") "    a.\n" 6 in
+  let ec = ecomplete (replace_sub edoc "    root.stdout.print(a.hello(a.name))" "    root.stdout.print(a.hello(a.name))\n    a.") "    a.\n" 6 in
   ok "embed-lsp-complete"
     (List.for_all (fun x -> List.mem x ec) [ "User"; "level"; "email"; "name"; "greet"; "hello"; "intro" ])
     (String.concat "," ec);
@@ -16989,7 +17237,7 @@ fn main(root: Root) {
   (let dir = Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-rv-%d" (Unix.getpid ())) in
    (try Unix.mkdir dir 0o755 with Unix.Unix_error _ -> ());
    let dir = Unix.realpath dir in
-   out "revoke-caps" ~grants:{ Interp.no_grants with fs = Some (dir, false); env = [ "LIMEN_RV" ]; exec = [ "sh" ]; net = [ "localhost" ] } rv_src
+   out "revoke-caps" ~grants:{ no_grants with fs = Some (dir, false); env = [ "LIMEN_RV" ]; exec = [ "sh" ]; net = [ "localhost" ] } rv_src
      "before: true Ok(\"hi\") true true false\n\
       [\"task: Err(Denied(\\\"fs: revoked\\\")) Err(Denied(\\\"fs: revoked\\\")) false\", \"revoked\"]\n\
       after: Err(Denied(\"fs: revoked\")) false true Err(Denied(\"fs: revoked\")) Err(Denied(\"fs: revoked\")) true\n\
@@ -17047,11 +17295,11 @@ fn main(root: Root) {
     "[\"server read \", \"client: Err(Failed(\\\"connection is closed\\\")) Err(Failed(\\\"connection is closed\\\"))\"]\n\
      [\"accept: Failed(\\\"listener is closed\\\")\", \"revoked\"] Err(Denied(\"listen: revoked\")) true\n"
   in
-  let rv_socks_grants = { Interp.no_grants with net = [ "127.0.0.1" ]; listen = [ "127.0.0.1" ] } in
+  let rv_socks_grants = { no_grants with net = [ "127.0.0.1" ]; listen = [ "127.0.0.1" ] } in
   out "revoke-sockets" ~grants:rv_socks_grants rv_socks rv_socks_want;
   check_tsan "revoke-sockets" ~grants:rv_socks_grants rv_socks rv_socks_want;
   (* a revoked Foreign: calls panic, allows says no *)
-  out "revoke-foreign" ~grants:{ Interp.no_grants with foreign = [ "c" ] }
+  out "revoke-foreign" ~grants:{ no_grants with foreign = [ "c" ] }
     "foreign \"c\" {\n    fn abs(n: Int32) -> Int32\n}\n\nfn main(root: Root) {\n    let (f, off) = root.foreign.revocable()\n    let c = f.only(\"c\")\n    root.stdout.print(\"{abs(c, -3)} {c.allows(\"c\")}\")\n    off.revoke()\n    root.stdout.print(\"{c.allows(\"c\")} {catch(|| abs(c, -3))} {catch(|| f.copy(Handle { addr: 0 }, 0).len())}\")\n}\n"
     "3 true\nfalse Err(\"foreign: revoked\") Err(\"foreign: revoked\")\n";
   (* a Revoker is authority (never pure, no equality) that needs no grant *)
@@ -17083,7 +17331,7 @@ fn main(root: Root) {
    ok "foreign-libs-caps" (ds = [] && text "pid" = "Foreign (c)" && text "both" = "Foreign (c, m)" && text "raw" = "Foreign" && text "cbrt" = "Foreign (m)")
      (String.concat "; " (List.map text [ "pid"; "both"; "raw"; "cbrt" ])));
   (* several libraries in one grant, both backends *)
-  out "foreign-grant-list" ~grants:{ Interp.no_grants with foreign = [ "c"; "m" ] }
+  out "foreign-grant-list" ~grants:{ no_grants with foreign = [ "c"; "m" ] }
     (ffs ^ "fn main(root: Root) {\n    let f = root.foreign\n    root.stdout.print(\"{getpid(f) > 0} {cbrt(f, 8.0)} {f.allows(\"c\")} {f.allows(\"m\")} {f.allows(\"z\")}\")\n}\n")
     "true 2.0 true true false\n";
 
@@ -17390,7 +17638,7 @@ fn main(root: Root) {
   (* every built-in, interpreter against native (test/crosscheck.ml) *)
   List.iter
     (fun (name, src, rseed) ->
-      let grants = { Interp.no_grants with seed = rseed } in
+      let grants = { no_grants with seed = rseed } in
       same name ~grants src)
     (Crosscheck.programs ~seed:Crosscheck.seed);
 
@@ -17579,31 +17827,24 @@ fn main(root: Root) {
    place "place-rhs-first" "    let mut xs = [0]\n    xs[side(out, \"i\", 0)] = side(out, \"v\", 5)\n    out.print(\"{xs}\")" "v\ni\n[5]\n";
    place "place-rhs-var" "    let mut xs = [0, 0]\n    let mut j = 1\n    xs[{\n        j = 0\n        1\n    }] = j\n    out.print(\"{xs} {j}\")" "[0, 1] 0\n");
   (* a write through a long list's row changes the list in place: 200,000
-     writes and 100,000 pushes into rows of a 20,000-row list *)
+     writes and 100,000 pushes into rows of a 20,000-row list. Natively
+     only: `limen eval` copies the row at each write (8 s here). *)
   (let name = "place-in-place-fast" in
    if selected name then begin
      let src = main_wrap "    let mut rows: List[List[Int]] = []\n    for _ in 0..<20000 {\n        rows.push([0])\n    }\n    for i in 0..<200000 {\n        rows[i % 20000][0] = i\n    }\n    for i in 0..<100000 {\n        rows[i % 20000].push(i)\n    }\n    out.print(\"{rows[19999]}\")" in
-     let t0 = Unix.gettimeofday () in
-     let r = run name src in
-     let secs = Unix.gettimeofday () -. t0 in
-     let want = "[199999, 19999, 39999, 59999, 79999, 99999]\n" in
-     (match r with Ok (got, _) -> ok name (got = want) (sprintf "got %S, want %S" got want) | Error e -> ok name false e);
-     ok (name ^ "-time") (secs < 2.) (sprintf "took %.1f s" secs)
+     check_native name src ~want_out:"[199999, 19999, 39999, 59999, 79999, 99999]\n" ~want_err_prefix:None
    end);
 
   (* `mut s.items` 40,000 times on a 40,000-item list: the list's buffer
      stays in the struct between calls instead of being copied each time;
-     and the struct is an ordinary value wherever it is read *)
+     and the struct is an ordinary value wherever it is read. Natively
+     only: `limen eval` copies the list in and out of each call (a minute
+     here); mut-path-values below runs through both. *)
   (let decls = "struct S {\n    items: List[Int],\n}\n\nfn inner(mut xs: List[Int], i: Int) {\n    xs[i % xs.len()] = xs[i % xs.len()] + 1\n}\n\nfn grow(mut xs: List[Int]) {\n    xs.push(9)\n}\n\nfn twice(mut s: S) {\n    inner(mut s.items, 0)\n    inner(mut s.items, 0)\n}\n\n" in
    let name = "mut-path-fast" in
    if selected name then begin
      let src = decls ^ "fn main(root: Root) {\n    let mut xs: List[Int] = []\n    for k in 0..<40000 {\n        xs.push(k)\n    }\n    let mut s = S { items: xs }\n    for i in 0..<40000 {\n        inner(mut s.items, i)\n    }\n    root.stdout.print(\"{s.items[0]} {s.items[39999]} {xs[0]}\")\n}\n" in
-     let t0 = Unix.gettimeofday () in
-     let r = run name src in
-     let secs = Unix.gettimeofday () -. t0 in
-     let want = "1 40000 0\n" in
-     (match r with Ok (got, _) -> ok name (got = want) (sprintf "got %S, want %S" got want) | Error e -> ok name false e);
-     ok (name ^ "-time") (secs < 2.) (sprintf "took %.1f s" secs)
+     check_native name src ~want_out:"1 40000 0\n" ~want_err_prefix:None
    end;
    out "mut-path-values"
      (decls
@@ -17752,7 +17993,7 @@ fn fill[T: Sink](mut t: T, n: Int) {
   out "every-native-closure-in-place" (main_wrap "    let push = |mut xs: List[Int], x: Int| {\n        xs.push(x)\n    }\n    let mut ys: List[Int] = []\n    let mut i = 0\n    while i < 100000 {\n        push(mut ys, i)\n        i = i + 1\n    }\n    out.print(\"{ys.len()}\")") "100000\n";
   check_native "every-native-dyn-in-place" (every_decls ^ main_wrap "    let mut d: dyn Sink = Buf { items: [] }\n    let mut ds: List[dyn Sink] = [Buf { items: [] }]\n    let mut i = 0\n    while i < 100000 {\n        d.write(i)\n        ds[0].write(i)\n        i = i + 1\n    }\n    let mut k = 0\n    let a = d.count(mut k)\n    let b = ds[0].count(mut k)\n    out.print(\"{a + b}\")") ~want_out:"300000\n" ~want_err_prefix:None;
   (* foreign `mut`: C reads and writes a temporary the place gets back *)
-  let libc = { Interp.no_grants with foreign = [ "c" ] } in
+  let libc = { no_grants with foreign = [ "c" ] } in
   let mdecls = c_decls "    fn frexp(x: Float, mut exp: Int32) -> Float\n    fn modf(x: Float, mut ip: Float) -> Float\n    fn strtol(s: Str, mut end: Handle, base: Int32) -> Int" in
   out "every-run-foreign" ~grants:libc (mdecls ^ main_wrap "    let c = root.foreign\n    let mut e: Int32 = 7\n    let m = frexp(c, 48.0, mut e)\n    let mut ip = 0.0\n    let f = modf(c, 3.25, mut ip)\n    let mut ps = [(0.0, 1)]\n    let g = modf(c, 2.5, mut ps[0].0)\n    let mut h = Handle { addr: 0 }\n    let n = strtol(c, \"42xyz\", mut h, 10)\n    out.print(\"{m} {e} {f} {ip} {g} {ps} {n} {c.copy(h, 3).to_str()}\")") "0.75 6 0.25 3.0 0.5 [(2.0, 1)] 42 xyz\n";
   (* a `mut` argument has the parameter's type exactly: an Int is not an Int32 *)
@@ -17782,7 +18023,7 @@ fn fill[T: Sink](mut t: T, n: Int) {
        let d = Filename.concat (Sys.getcwd ()) "yaml-suite" in
        Unix.realpath (if Sys.file_exists d then d else Filename.concat (Sys.getcwd ()) "test/yaml-suite")
      in
-     let grants = { Interp.no_grants with fs = Some (dir, true) } in
+     let grants = { no_grants with fs = Some (dir, true) } in
      let src = {|use json
 use yaml
 
@@ -17979,14 +18220,14 @@ fn main(root: Root) -> Result[(), IoError] {
          Out_channel.with_open_bin (Sys.getenv "LIMEN_YAML_LIST") (fun oc ->
              output_string oc (String.concat " " (List.filter_map (fun (id, v) -> if v = "fail" then Some id else None) verdicts)))
      in
-     let want = (match run ~grants name src with Ok (got, _) -> check "yaml-suite" got; Some got | Error e -> ok name false e; None) in
+     let want = (match eval_now ~grants name src with `Ran (_, got, _) -> check "yaml-suite" got; Some got | `Refused -> None | `Failed e -> ok name false e; None) in
      if native_for name then
        run_native ~grants name src (function
          | Error m -> ok (name ^ "/native") false m
          | Ok (code, o, e) ->
            ok (name ^ "/native-clean") (code = 0 && e = "limen-leakcheck: 0 live\n") (sprintf "exit %d, stderr %S" code e);
            (match want with
-            | Some w -> ok (name ^ "/native") (o = w) "the native build's verdicts differ from the interpreter's"
+            | Some w -> ok (name ^ "/native") (o = w) "the native build's verdicts differ from limen eval's"
             | None -> check "yaml-suite (native)" o))
    end);
   (* yaml-events: the same cases through the parser alone. A case with an
@@ -18002,7 +18243,7 @@ fn main(root: Root) -> Result[(), IoError] {
        let d = Filename.concat (Sys.getcwd ()) "yaml-suite" in
        Unix.realpath (if Sys.file_exists d then d else Filename.concat (Sys.getcwd ()) "test/yaml-suite")
      in
-     let grants = { Interp.no_grants with fs = Some (dir, true) } in
+     let grants = { no_grants with fs = Some (dir, true) } in
      let src = {|use yaml
 
 fn cases(fs: Fs) -> Result[List[Str], IoError] {
@@ -18060,14 +18301,14 @@ fn main(root: Root) -> Result[(), IoError] {
          ("listed in yaml_event_known_failures but not failing: " ^ String.concat " " (stale @ missing));
        ok (name ^ "-known") (List.length known * 20 < List.length verdicts) "known failures are 5 % of the suite or more"
      in
-     let want = (match run ~grants name src with Ok (got, _) -> check "yaml-events" got; Some got | Error e -> ok name false e; None) in
+     let want = (match eval_now ~grants name src with `Ran (_, got, _) -> check "yaml-events" got; Some got | `Refused -> None | `Failed e -> ok name false e; None) in
      if native_for name then
        run_native ~grants name src (function
          | Error m -> ok (name ^ "/native") false m
          | Ok (code, o, e) ->
            ok (name ^ "/native-clean") (code = 0 && e = "limen-leakcheck: 0 live\n") (sprintf "exit %d, stderr %S" code e);
            (match want with
-            | Some w -> ok (name ^ "/native") (o = w) "the native build's verdicts differ from the interpreter's"
+            | Some w -> ok (name ^ "/native") (o = w) "the native build's verdicts differ from limen eval's"
             | None -> check "yaml-events (native)" o))
    end);
   (* The parser's errors and limits, through events_text. *)
@@ -19517,7 +19758,7 @@ prod prod ops None
      Unix.realpath (if Sys.file_exists d then d else Filename.concat (Sys.getcwd ()) "examples/k8s")
    in
    out "yaml-k8s"
-     ~grants:{ Interp.no_grants with fs = Some (k8s, true) }
+     ~grants:{ no_grants with fs = Some (k8s, true) }
      {|use yaml
 
 // the node at a path of keys and indexes ("0" and so on for an index)
@@ -19648,11 +19889,12 @@ fn main(root: Root) {
        (String.concat "\n" results, times)
      in
      let want n = sprintf "scalar %d\nseq %d Some(Int(%d))\nmap %d Some(Int(7))" (n * 10 + 2) n (n - 1) n in
-     (match run ~grants:{ Interp.no_grants with args = [ "10" ] } name src with
-      | Ok (got, _) ->
+     (match eval_now ~grants:{ no_grants with args = [ "10" ] } name src with
+      | `Ran (code, got, e) ->
         let results, _ = split got in
-        ok name (results = want 10000) (sprintf "got %S" got)
-      | Error e -> ok name false e);
+        ok name (code = 0 && results = want 10000) (sprintf "exit %d, got %S, stderr %S" code got e)
+      | `Refused -> ()
+      | `Failed e -> ok name false e);
      if native_for name then begin
        let items, ds, _ = compile name src in
        if Diag.errors ds <> [] then ok (name ^ "/native") false "does not compile"
@@ -19677,7 +19919,7 @@ fn main(root: Root) {
      equal to a NaN). The two cases that repeat a key once composed are the
      ones parse_all refuses, and have no node to write. *)
   out "yaml-stringify-roundtrip"
-    ~grants:{ Interp.no_grants with fs = Some (
+    ~grants:{ no_grants with fs = Some (
       (let d = Filename.concat (Sys.getcwd ()) "yaml-suite" in
        Unix.realpath (if Sys.file_exists d then d else Filename.concat (Sys.getcwd ()) "test/yaml-suite")), true) }
     {|use yaml
@@ -20054,6 +20296,7 @@ null
 263170 true
 |};
   drain ();
+  eval_summary ();
   Printf.printf "%d/%d passed\n" (!total - !failed) !total;
   (* The at_exit work (flushing, stopping the s_server, removing temporary
      directories), then _exit: on GitHub's macos-15 runners the OCaml

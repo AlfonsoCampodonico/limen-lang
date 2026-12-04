@@ -1,0 +1,72 @@
+// What `limen doc` makes of this file is compared between the two
+// compilers (selfhost/check.sh): methods on types declared elsewhere,
+// attributes between an item and its comment, `mut` and default
+// parameters, bounds, a variadic C function, and `code` in prose.
+//
+// A second paragraph, with <html> & "quotes".
+
+// A shape, `Shape.Circle` or a square.
+@deprecated("use Figure")
+pub enum Shape[T: Show + Eq] {
+    // a circle of radius `r`
+    Circle(Float) @field(3),
+    Square(Float, T) @deprecated("gone"),
+}
+
+pub struct Point {
+    // across
+    x: Int @key("X") @field(1),
+    y: Int,
+}
+
+pub struct Labelled {
+    Point,
+    // the label
+    label: Str,
+}
+
+pub interface Area {
+    // the area
+    fn area(self) -> Float
+    fn grow(mut self, by: Float)
+}
+
+pub type Pairs[K] = Map[K, (Int, Str)]
+
+// trims
+pub fn shout(self: Str) -> Str {
+    self.to_upper()
+}
+
+pub fn double(self: Int) -> Int {
+    self * 2
+}
+
+// again on Str: Str moves to the front
+pub fn whisper(self: Str) -> Str {
+    self.to_lower()
+}
+
+pub fn norm(self: Point) -> Int {
+    self.x + self.y
+}
+
+// encodes, past two attributes
+@deprecated("old")
+@encode
+pub fn enc[T: Show](mut out: List[T], sep: Str = ", ", n: Int = 0x1F) -> Str {
+    "// not a comment `x` \"q\""
+}
+
+fn hidden() -> Int {
+    1
+}
+
+foreign "c" {
+    // formatted output
+    pub fn printf(fmt: Str, ...) -> Int
+}
+
+test "not documented" {
+    assert(true)
+}

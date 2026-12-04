@@ -1,0 +1,621 @@
+// `limen mcp`: a Model Context Protocol server on stdin/stdout (one
+// JSON-RPC message per line), as src/mcp.ml has it, with the same
+// answers. It gives a coding agent the compiler's tools and the spec.
+// Programs it runs (`limen_run`, `limen_test`) get no grants: they run
+// under `limen run` and `limen test` (the `limen` that LIMEN_BIN names,
+// which bin/main.ml sets when it hands `mcp` over), so code an agent just
+// wrote cannot touch files or the network.
+use ast
+use caps
+use diag
+use disk
+use env
+use explain
+use fmt
+use hover
+use loader
+use paths
+use prelude
+use refs
+use sources
+use typecheck
+
+// ---------- JSON ----------
+
+// JSON as src/json.ml has it: integers and other numbers apart, an
+// object's fields in order.
+pub enum J {
+    JNull,
+    JBool(Bool),
+    JInt(Int),
+    JFloat(Float),
+    JStr(Str),
+    JList(List[J]),
+    JObj(List[(Str, J)]),
+}
+
+struct Parser {
+    s: Str,
+    bs: List[Int],
+    i: Int,
+}
+
+fn peek(p: Parser) -> Int {
+    p.bs.get(p.i) ?? 0
+}
+
+fn ws(mut p: Parser) {
+    while p.i < p.bs.len() && (p.bs[p.i] == 32 || p.bs[p.i] == 10 || p.bs[p.i] == 13 || p.bs[p.i] == 9) {
+        p.i = p.i + 1
+    }
+}
+
+fn expect(mut p: Parser, c: Int) -> Result[(), Str] {
+    ws(mut p)
+    if peek(p) != c {
+        return Err("expected {bytes([c]).to_str()} at {p.i}")
+    }
+    p.i = p.i + 1
+    Ok(())
+}
+
+fn lit(mut p: Parser, w: Str, v: J) -> Result[J, Str] {
+    if p.i + w.len() <= p.bs.len() && p.s.slice(p.i, p.i + w.len()) == w {
+        p.i = p.i + w.len()
+        Ok(v)
+    } else {
+        Err("bad literal")
+    }
+}
+
+// `code` in UTF-8, as Json.parse writes a `\u` escape (up to three bytes)
+fn utf8(code: Int) -> Str {
+    let bs = if code < 128 {
+        [code]
+    } else if code < 2048 {
+        [192 | (code >> 6), 128 | (code & 63)]
+    } else {
+        [224 | (code >> 12), 128 | ((code >> 6) & 63), 128 | (code & 63)]
+    }
+    bytes(bs).to_str()
+}
+
+fn hex_value(s: Str) -> Option[Int] {
+    let digits = "0123456789abcdef"
+    let mut n = 0
+    for c in s.to_lower().chars() {
+        match digits.index_of(c) {
+            Some(d) => {
+                n = n * 16 + d
+            },
+            None => {
+                return None
+            },
+        }
+    }
+    Some(n)
+}
+
+fn string(mut p: Parser) -> Result[Str, Str] {
+    expect(mut p, 34)?
+    let mut parts: List[Str] = []
+    let mut start = p.i
+    while true {
+        if p.i >= p.bs.len() {
+            return Err("unterminated string")
+        }
+        let c = p.bs[p.i]
+        p.i = p.i + 1
+        if c == 34 {
+            parts.push(p.s.slice(start, p.i - 1))
+            break
+        }
+        if c == 92 {
+            parts.push(p.s.slice(start, p.i - 1))
+            if p.i >= p.bs.len() {
+                return Err("unterminated string")
+            }
+            let e = p.bs[p.i]
+            p.i = p.i + 1
+            if e == 110 {
+                parts.push("\n")
+            } else if e == 116 {
+                parts.push("\t")
+            } else if e == 114 {
+                parts.push("\r")
+            } else if e == 98 {
+                parts.push(bytes([8]).to_str())
+            } else if e == 102 {
+                parts.push(bytes([12]).to_str())
+            } else if e == 117 {
+                let code = match hex_value(p.s.slice(p.i, (p.i + 4).min(p.bs.len()))) {
+                    Some(n) if p.i + 4 <= p.bs.len() => n,
+                    _ => {
+                        return Err("bad \\u escape at {p.i}")
+                    },
+                }
+                p.i = p.i + 4
+                parts.push(utf8(code))
+            } else {
+                parts.push(p.s.slice(p.i - 1, p.i))
+            }
+            start = p.i
+        }
+    }
+    Ok(parts.join(""))
+}
+
+fn value(mut p: Parser) -> Result[J, Str] {
+    ws(mut p)
+    let c = peek(p)
+    if c == 123 {
+        p.i = p.i + 1
+        ws(mut p)
+        if peek(p) == 125 {
+            p.i = p.i + 1
+            return Ok(JObj([]))
+        }
+        let mut fields: List[(Str, J)] = []
+        while true {
+            ws(mut p)
+            let k = string(mut p)?
+            expect(mut p, 58)?
+            let v = value(mut p)?
+            fields.push((k, v))
+            ws(mut p)
+            if peek(p) == 44 {
+                p.i = p.i + 1
+            } else {
+                expect(mut p, 125)?
+                break
+            }
+        }
+        return Ok(JObj(fields))
+    }
+    if c == 91 {
+        p.i = p.i + 1
+        ws(mut p)
+        if peek(p) == 93 {
+            p.i = p.i + 1
+            return Ok(JList([]))
+        }
+        let mut items: List[J] = []
+        while true {
+            items.push(value(mut p)?)
+            ws(mut p)
+            if peek(p) == 44 {
+                p.i = p.i + 1
+            } else {
+                expect(mut p, 93)?
+                break
+            }
+        }
+        return Ok(JList(items))
+    }
+    if c == 34 {
+        return Ok(JStr(string(mut p)?))
+    }
+    if c == 116 {
+        return lit(mut p, "true", JBool(true))
+    }
+    if c == 102 {
+        return lit(mut p, "false", JBool(false))
+    }
+    if c == 110 {
+        return lit(mut p, "null", JNull)
+    }
+    let start = p.i
+    let number = "+-0123456789.eE".bytes()
+    while p.i < p.bs.len() && number.contains(p.bs[p.i]) {
+        p.i = p.i + 1
+    }
+    let t = p.s.slice(start, p.i)
+    if t == "" {
+        return Err("unexpected character at {start}")
+    }
+    match t.parse_int() {
+        Some(k) => Ok(JInt(k)),
+        None => match t.parse_float() {
+            Some(f) => Ok(JFloat(f)),
+            None => Err("float_of_string"),
+        },
+    }
+}
+
+pub fn parse(s: Str) -> Result[J, Str] {
+    let mut p = Parser { s, bs: s.bytes(), i: 0 }
+    value(mut p)
+}
+
+pub fn to_string(j: J) -> Str {
+    match j {
+        JNull => "null",
+        JBool(b) => if b { "true" } else { "false" },
+        JInt(k) => "{k}",
+        // the shortest text that reads back as the same number, as %g
+        // writes an integral one
+        JFloat(f) => if f == f.to_int().to_float() && f.abs() < 1000000000000000.0 { "{f.to_int()}" } else { "{f}" },
+        JStr(s) => diag.jstr(s),
+        JList(l) => "[" + l.map(to_string).join(",") + "]",
+        JObj(fs) => "\{" + fs.map(|f| diag.jstr(f.0) + ":" + to_string(f.1)).join(",") + "}",
+    }
+}
+
+pub fn member(k: Str, j: J) -> J {
+    match j {
+        JObj(fs) => fs.find(|f| f.0 == k).map(|f| f.1) ?? JNull,
+        _ => JNull,
+    }
+}
+
+fn to_int(j: J) -> Int {
+    match j {
+        JInt(k) => k,
+        JFloat(f) => f.to_int(),
+        _ => 0,
+    }
+}
+
+fn to_str(j: J) -> Str {
+    match j {
+        JStr(s) => s,
+        _ => "",
+    }
+}
+
+fn is_true(j: J) -> Bool {
+    match j {
+        JBool(b) => b,
+        _ => false,
+    }
+}
+
+fn is_null(j: J) -> Bool {
+    match j {
+        JNull => true,
+        _ => false,
+    }
+}
+
+// ---------- the tools ----------
+
+fn text_result(s: Str, is_error: Bool) -> J {
+    JObj([("content", JList([JObj([("type", JStr("text")), ("text", JStr(s))])])), ("isError", JBool(is_error))])
+}
+
+fn ok_text(s: Str) -> J {
+    text_result(s, false)
+}
+
+fn error_text(s: Str) -> J {
+    text_result(s, true)
+}
+
+fn prop(kind: Str, desc: Str) -> J {
+    JObj([("type", JStr(kind)), ("description", JStr(desc))])
+}
+
+fn tool(name: Str, desc: Str, props: List[(Str, J)], required: List[Str]) -> J {
+    JObj([
+        ("name", JStr(name)),
+        ("description", JStr(desc)),
+        ("inputSchema", JObj([("type", JStr("object")), ("properties", JObj(props)), ("required", JList(required.map(|r| JStr(r))))])),
+    ])
+}
+
+fn tools() -> List[J] {
+    let source = ("source", prop("string", "Complete Limen program text"))
+    let timeout = ("timeout_seconds", prop("integer", "Time limit, 1 to 60"))
+    let line = ("line", prop("integer", "0-based line"))
+    let character = ("character", prop("integer", "0-based column"))
+    [
+        tool("limen_spec", "The Limen language specification (SPEC.md). Read this before writing Limen.", [], []),
+        tool("limen_check", "Type-check a Limen program. Returns \"ok\" or diagnostics as JSON, with error codes, positions, notes and machine-applicable fixes.", [source], ["source"]),
+        tool(
+            "limen_run",
+            "Run a Limen program and return its exit status, stdout and stderr. The program gets no grants: only root.stdout, root.clock and root.rand work, and stdin is empty; file and network access are denied. Stops after timeout_seconds (default 10).",
+            [source, ("native", prop("boolean", "Compile to native code instead of interpreting (default false)")), timeout],
+            ["source"],
+        ),
+        tool(
+            "limen_test",
+            "Run the `test \"name\" \{ ... }` blocks in a Limen program and report each result. A test that declares `(fs: Fs)` gets a fresh, empty temporary directory. A table test `test \"add\" for (a, b, want) in [(1, 2, 3)] \{ ... }` runs once per case, named by the case. With bench, also runs the `bench \"name\" \{ ... }` blocks natively and reports ns/op and allocs/op.",
+            [
+                source,
+                ("native", prop("boolean", "Run natively (default false)")),
+                ("run", prop("string", "Only tests and benches whose name contains this text")),
+                ("bench", prop("boolean", "Also run the benchmarks, natively, for 200ms each (default false)")),
+                ("json", prop("boolean", "Report as JSON: \{tests: [\{name, ok, message?, where?, seconds}], benches: [\{name, ok, iterations, ns_per_op, allocs_per_op}], passed, failed, seconds}")),
+                timeout,
+            ],
+            ["source"],
+        ),
+        tool("limen_format", "Format a Limen program in the canonical style.", [source], ["source"]),
+        tool("limen_caps", "List each function and the capabilities in its signature (its authority), or `pure`.", [source], ["source"]),
+        tool("limen_type_at", "The type (or signature) at a position in a Limen program. line and character are 0-based.", [source, line, character], ["source", "line", "character"]),
+        tool(
+            "limen_references",
+            "Every place the name at a position is defined or used: functions, methods, types, fields, variants and locals. Returns JSON \{name, references: [\{file, line, character, end_character, definition}]}, 0-based; a file other than input.lmn is a standard library module.",
+            [source, line, character],
+            ["source", "line", "character"],
+        ),
+        tool(
+            "limen_rename",
+            "Rename the name at a position everywhere it is used and return the whole new program. Refused, with the reason, when unsafe: built-in or standard library names, interface methods, a name of the wrong case, or a new name that would clash with or capture another one.",
+            [source, line, character, ("new_name", prop("string", "The new name"))],
+            ["source", "line", "character", "new_name"],
+        ),
+        tool("limen_explain", "Explain a Limen error code such as E0302.", [("code", prop("string", "Error code"))], ["code"]),
+    ]
+}
+
+// What the server works with: where it writes, the files, the programs it
+// runs, and the standard library.
+pub struct Server {
+    out: Stdout,
+    err: Stderr,
+    stdin: Stdin,
+    fs: Fs,
+    place: disk.Place,
+    exec: Exec,
+    env: Env,
+    rand: Rand,
+}
+
+// The program's file, as an agent's tools name it.
+fn file() -> Str {
+    "input.lmn"
+}
+
+// A program loaded and checked, as src/mcp.ml's analyze does it (no
+// capability checks, nothing fetched): its items and what the checker
+// learned, or None when it did not load, and every diagnostic.
+struct Analysis {
+    checked: Option[typecheck.Checked],
+    program: Option[refs.Program],
+    diags: List[diag.Diag],
+    files: List[diag.Source],
+}
+
+fn analyze(sv: Server, src: Str) -> Analysis {
+    let std = sources.std()
+    let methods = std.get("methods.lmn") ?? ""
+    let p = loader.load_text(sv.fs, std, sv.place, file(), src, None)
+    if !p.diags.is_empty() {
+        return Analysis { checked: None, program: None, diags: p.diags, files: p.files }
+    }
+    let c = typecheck.check_program(p.items, p.files, p.next_id, methods, p.forwarders)
+    let files = p.files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }, diag.Source { path: "<std>/limen.toml", text: std.get("limen.toml") ?? "" }]
+    // the methods struct embedding added are not the program's names
+    let own = c.items.filter(|it| match it {
+        IFn(d) => !p.forwarders.contains(d.name),
+        _ => true,
+    })
+    let program = refs.Program { files, state: c.state, items: own, alias_uses: p.alias_uses }
+    Analysis { checked: Some(c), program: Some(program), diags: p.warnings + c.diags, files }
+}
+
+fn truncate(s: Str) -> Str {
+    if s.len() > 65536 { s.slice(0, 65536) + "\n[output truncated]" } else { s }
+}
+
+// `limen ARGS` on the source, in a fresh directory, with a time limit: its
+// exit status (None when it ran out of time), stdout and stderr. A shell
+// keeps the time: it starts the program, and a timer that kills it.
+fn run_cli(sv: Server, args: List[Str], src: Str, timeout: Int) -> (Option[Int], Str, Str) {
+    let tmp = sv.env.get("TMPDIR") ?? "/tmp"
+    let dir = paths.concat(tmp, "limen-mcp-{sv.rand.int(1, 100000)}-{sv.rand.int(0, 1073741824)}")
+    let at = |p: Str| sv.place.locate(p)
+    let path = paths.concat(dir, "main.lmn")
+    let out = paths.concat(dir, "out")
+    let err = paths.concat(dir, "err")
+    let marker = paths.concat(dir, "timed-out")
+    let made = sv.fs.make_dir(at(dir)).is_ok() && sv.fs.write(at(path), src).is_ok()
+    if !made {
+        return (Some(1), "", "limen mcp: cannot write {path}\n")
+    }
+    let limen = sv.env.get("LIMEN_BIN") ?? "limen"
+    let script = "t=$1 m=$2 o=$3 e=$4; shift 4
+\"$@\" </dev/null >\"$o\" 2>\"$e\" &
+p=$!
+(sleep \"$t\"; kill -9 \"$p\" 2>/dev/null && : >\"$m\") </dev/null >/dev/null 2>&1 &
+k=$!
+wait \"$p\"
+s=$?
+kill \"$k\" 2>/dev/null
+exit \"$s\""
+    let code = match sv.exec.run("/bin/sh", ["-c", script, "sh", "{timeout}", marker, out, err, limen] + args + [path]) {
+        Ok(r) => r.code,
+        Err(_) => 1,
+    }
+    let status = if sv.fs.exists(at(marker)) { None } else { Some(code) }
+    let o = truncate(sv.fs.read(at(out)) ?? "")
+    let e = truncate(sv.fs.read(at(err)) ?? "")
+    for f in [path, out, err, marker, paths.concat(dir, "main"), paths.concat(dir, "main.c")] {
+        let _ = sv.fs.remove(at(f))
+    }
+    let _ = sv.fs.remove(at(dir))
+    (status, o, e)
+}
+
+fn run_tool(sv: Server, name: Str, args: J, src: Str) -> J {
+    let native = is_true(member("native", args))
+    let timeout = match member("timeout_seconds", args) {
+        JInt(n) => n.min(60).max(1),
+        _ => 10,
+    }
+    let base = if name == "limen_run" {
+        ["run"]
+    } else {
+        let run = match member("run", args) {
+            JStr(p) => ["--run", p],
+            _ => [],
+        }
+        let bench = if is_true(member("bench", args)) { ["--bench-time", "200ms"] } else { [] }
+        let json = if is_true(member("json", args)) { ["--json"] } else { [] }
+        ["test"] + run + bench + json
+    }
+    let (status, o, e) = run_cli(sv, base + if native { ["--native"] } else { [] }, src, timeout)
+    let head = match status {
+        Some(n) => "exit {n}",
+        None => "timed out after {timeout} s",
+    }
+    let failed = match status {
+        Some(0) => false,
+        _ => true,
+    }
+    text_result("{head}\nstdout:\n{o}\nstderr:\n{e}", failed)
+}
+
+fn diags_json(a: Analysis) -> Str {
+    diag.list_to_json(a.diags, a.files)
+}
+
+fn call(sv: Server, name: Str, args: J) -> J {
+    let src = to_str(member("source", args))
+    match name {
+        "limen_spec" => ok_text(sources.spec()),
+        "limen_check" => {
+            let a = analyze(sv, src)
+            if a.diags.is_empty() { ok_text("ok") } else { ok_text(diags_json(a)) }
+        },
+        "limen_run" | "limen_test" => run_tool(sv, name, args, src),
+        "limen_format" => match fmt.format(file(), src) {
+            Ok(out) => ok_text(out),
+            Err(d) => error_text(d),
+        },
+        "limen_caps" => {
+            let a = analyze(sv, src)
+            match a.checked {
+                Some(c) if a.diags.is_empty() => ok_text(c.infos.map(|i| i.name + ": " + caps.describe(i)).join("\n")),
+                _ => error_text(diags_json(a)),
+            }
+        },
+        "limen_type_at" => {
+            let a = analyze(sv, src)
+            match a.checked {
+                Some(c) => {
+                    let off = hover.offset_of(src, to_int(member("line", args)), to_int(member("character", args)))
+                    match hover.smallest_at(0, off, hover.items(a.files, src, 0, c.state, c.items)) {
+                        Some(s) => ok_text(s),
+                        None => ok_text("nothing typed at that position"),
+                    }
+                },
+                None => error_text(diags_json(a)),
+            }
+        },
+        "limen_references" => {
+            let a = analyze(sv, src)
+            match a.program {
+                Some(p) => {
+                    let off = hover.offset_of(src, to_int(member("line", args)), to_int(member("character", args)))
+                    let occs = refs.index(p)
+                    match refs.at(occs, 0, off) {
+                        None => error_text("no name at that position"),
+                        Some(o) => {
+                            let one = |r: refs.Occ| {
+                                let text = a.files.get(r.span.file).map(|s| s.text) ?? ""
+                                let (l, ch) = hover.pos_of(text, r.span.lo)
+                                JObj([
+                                    ("file", JStr(diag.path_of(a.files, r.span.file))),
+                                    ("line", JInt(l)),
+                                    ("character", JInt(ch)),
+                                    ("end_character", JInt(ch + r.span.hi - r.span.lo)),
+                                    ("definition", JBool(r.def)),
+                                ])
+                            }
+                            ok_text(to_string(JObj([("name", JStr(o.name)), ("references", JList(refs.references(occs, o.key).map(one)))])))
+                        },
+                    }
+                },
+                None => error_text(diags_json(a)),
+            }
+        },
+        "limen_rename" => {
+            let a = analyze(sv, src)
+            match (a.program, a.checked) {
+                (Some(p), Some(c)) => {
+                    let off = hover.offset_of(src, to_int(member("line", args)), to_int(member("character", args)))
+                    let load = |changed: List[(Int, Str)]| {
+                        let text = changed.find(|f| f.0 == 0).map(|f| f.1) ?? src
+                        let b = analyze(sv, text)
+                        refs.Reloaded { program: b.program, diags: b.diags }
+                    }
+                    match refs.rename(p, c.prelude, a.diags, load, 0, off, to_str(member("new_name", args))) {
+                        Err(m) => error_text(m),
+                        Ok(files) => ok_text(refs.apply_edits(src, files.flat_map(|f| if f.0 == 0 { f.1 } else { [] }))),
+                    }
+                },
+                _ => error_text(diags_json(a)),
+            }
+        },
+        "limen_explain" => {
+            let code = to_str(member("code", args)).to_upper()
+            match explain.explain(code) {
+                Some(t) => ok_text(code + ": " + t),
+                None => error_text("unknown error code " + code),
+            }
+        },
+        n => error_text("unknown tool " + n),
+    }
+}
+
+// ---------- the protocol ----------
+
+fn spec_resource() -> J {
+    JObj([("uri", JStr("limen://spec")), ("name", JStr("Limen language specification")), ("mimeType", JStr("text/markdown"))])
+}
+
+fn handle(sv: Server, msg: J) -> Option[J] {
+    let id = member("id", msg)
+    let params = member("params", msg)
+    let reply = |r: J| if is_null(id) { None } else { Some(JObj([("jsonrpc", JStr("2.0")), ("id", id), ("result", r)])) }
+    let failure = |code: Int, message: Str| Some(JObj([("jsonrpc", JStr("2.0")), ("id", id), ("error", JObj([("code", JInt(code)), ("message", JStr(message))]))]))
+    match to_str(member("method", msg)) {
+        "initialize" => {
+            let version = match member("protocolVersion", params) {
+                JStr(v) => v,
+                _ => "2025-06-18",
+            }
+            reply(JObj([
+                ("protocolVersion", JStr(version)),
+                ("capabilities", JObj([("tools", JObj([("listChanged", JBool(false))])), ("resources", JObj([]))])),
+                ("serverInfo", JObj([("name", JStr("limen")), ("version", JStr("0.4"))])),
+                ("instructions", JStr("Limen compiler tools. Read the spec (limen_spec or the limen://spec resource) first, then use limen_check after every edit and limen_run or limen_test to try programs.")),
+            ]))
+        },
+        "ping" => reply(JObj([])),
+        "tools/list" => reply(JObj([("tools", JList(tools()))])),
+        "tools/call" => reply(call(sv, to_str(member("name", params)), member("arguments", params))),
+        "resources/list" => reply(JObj([("resources", JList([spec_resource()]))])),
+        "resources/read" => if to_str(member("uri", params)) == "limen://spec" {
+            reply(JObj([("contents", JList([JObj([("uri", JStr("limen://spec")), ("mimeType", JStr("text/markdown")), ("text", JStr(sources.spec()))])]))]))
+        } else {
+            failure(-32002, "resource not found")
+        },
+        m => if is_null(id) { None } else { failure(-32601, "method not supported: " + m) },
+    }
+}
+
+// Answer each message on stdin, one line each, until stdin ends.
+pub fn serve(sv: Server) -> Int {
+    while true {
+        let line = match sv.stdin.read_line() {
+            Some(l) => l,
+            None => {
+                break
+            },
+        }
+        if line.trim() == "" {
+            continue
+        }
+        match parse(line) {
+            Ok(msg) => match handle(sv, msg) {
+                Some(r) => sv.out.write(to_string(r) + "\n"),
+                None => {},
+            },
+            Err(m) => sv.err.print("limen mcp: bad JSON: " + m),
+        }
+    }
+    0
+}

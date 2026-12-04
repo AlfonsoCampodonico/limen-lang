@@ -7,7 +7,7 @@ usage:
   limen run FILE [--native] [--grant net=HOST[:PORT]|*]... [--grant fs=DIR[:ro]] [--grant listen=HOST:PORT]... [--grant env=NAME|*]... [--grant exec=PROGRAM[ ARGS|ARGS...]|*]... [--grant foreign=LIB[,LIB...]|*]... [--seed N] [--no-sandbox] [-- ARGS...]
   limen build FILE [-o OUT] [--dev] [--emit-c]
   limen check FILE [--json]
-  limen caps FILE [--json]
+  limen caps FILE [--all] [--json]
   limen explain CODE
   limen test FILE [--native] [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
   limen fmt FILE... [--write | --check]
@@ -377,8 +377,10 @@ let cmd_new args =
     | Error m -> prerr_endline ("limen: " ^ m); exit 1)
   | _ -> die_usage "new takes a DIR, and optionally --web"
 
-(* limen doc: Markdown (or with --html, one static page) from doc comments. *)
-let cmd_doc args =
+(* limen doc: Markdown (or with --html, one static page) from doc comments.
+   Once the arguments are known to be good, [route] may hand the command to
+   the compiler written in Limen (see [routed]). *)
+let cmd_doc ~route args =
   let rec go srcs std all html out = function
     | "--std" :: r -> go srcs true all html out r
     | "--all" :: r -> go srcs std true html out r
@@ -392,6 +394,7 @@ let cmd_doc args =
   let srcs, std, all, html, out = go [] false false false None args in
   let srcs = srcs @ if std then Doc.std_names () else [] in
   if srcs = [] then die_usage "doc needs a FILE, a standard library module name, or --std";
+  route ("doc" :: args) @@ fun () ->
   let mods =
     List.map
       (fun a ->
@@ -439,9 +442,25 @@ let cmd_check file json =
   else report diags;
   exit (if Diag.errors diags = [] then 0 else 1)
 
-let cmd_caps file json =
+(* `limen caps` lists the program's own functions; with --all, those of the
+   standard library and the dependencies too, and with --json all of them.
+   Functions the compiler writes (`json.to$4`) are never listed. A function
+   is the program's own when its module (the name before the first `.`) is
+   neither a standard library module nor a dependency's. *)
+let listed all (i : Check.fn_info) =
+  (not (String.contains i.name '$'))
+  && (all
+     ||
+     match String.index_opt i.name '.' with
+     | None -> true
+     | Some k ->
+       let m = String.sub i.name 0 k in
+       not (List.mem_assoc m !Modules.std_loaded || List.mem_assoc m !Modules.module_pkg))
+
+let cmd_caps file all json =
   let _, diags, infos = load file in
   if diags <> [] then (report diags; exit 1);
+  let infos = List.filter (listed (all || json)) infos in
   let caps_str (i : Check.fn_info) = List.map Types.cap_name i.caps in
   (* a capability held through a struct or enum says where: `Net (via Client.net)` *)
   let caps_via (i : Check.fn_info) = List.map (Check.cap_text i) i.caps in
@@ -559,14 +578,14 @@ let cmd_run file grant_args prog_args =
     end;
     exit 1
 
-(* `check`, `caps`, `build`, `fmt` and the package index commands
-   (`search`, `add`, `index entry`) run the compiler written in Limen
+(* `check`, `caps`, `build`, `fmt`, `doc`, `mcp` and the package index
+   commands (`search`, `add`, `index entry`) run the compiler written in Limen
    (selfhost/limen.lmn, shipped as `limen-compiler` beside `limen`, built
    from its C by dev/compiler-c.sh) when there is one: next to this
    executable, links resolved, or where LIMEN_COMPILER names it.
    LIMEN_COMPILER=ocaml, or no limen-compiler (a development build), keeps
    them here. selfhost/check.sh holds the two to the same output, exit
-   status, --json and formatted text. *)
+   status, --json, formatted text and MCP answers. *)
 let self_hosted () =
   match Sys.getenv_opt "LIMEN_COMPILER" with
   | Some "ocaml" -> None
@@ -589,13 +608,17 @@ let self_hosted () =
    off, as for this compiler, which ships with limen: on Linux a sandbox
    with a writable directory over /usr keeps the C compiler from starting.
    It finds the working directory through PWD, set here from getcwd, and git
-   never stops to ask for a password. *)
+   never stops to ask for a password. `mcp` also runs the programs an agent
+   sends through this limen (`limen run`, `limen test`), which LIMEN_BIN
+   names, under /bin/sh, which keeps their time limit. *)
 let hand_off compiler args =
   Unix.putenv "PWD" (Sys.getcwd ());
   Unix.putenv "GIT_TERMINAL_PROMPT" "0";
+  let mcp = args = [ "mcp" ] in
+  if mcp then Unix.putenv "LIMEN_BIN" (try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name);
   let grants =
     List.concat_map (fun g -> [ "--grant"; g ])
-      [ "fs=/"; "env=*"; "exec=" ^ Native.cc (); "exec=git"; "exec=readlink"; "exec=pkg-config" ]
+      ([ "fs=/"; "env=*"; "exec=" ^ Native.cc (); "exec=git"; "exec=readlink"; "exec=pkg-config" ] @ if mcp then [ "exec=/bin/sh" ] else [])
   in
   let argv = (compiler :: "--no-sandbox" :: grants) @ ("--" :: args) in
   try Unix.execv compiler (Array.of_list argv)
@@ -614,10 +637,14 @@ let () =
   match List.tl (Array.to_list Sys.argv) with
   | [ "check"; file ] as args -> routed args (fun () -> cmd_check file false)
   | ([ "check"; file; "--json" ] | [ "check"; "--json"; file ]) as args -> routed args (fun () -> cmd_check file true)
-  | [ "caps"; file ] as args -> routed args (fun () -> cmd_caps file false)
-  | ([ "caps"; file; "--json" ] | [ "caps"; "--json"; file ]) as args -> routed args (fun () -> cmd_caps file true)
+  | "caps" :: rest as args -> (
+    let flags, files = List.partition (fun a -> a = "--all" || a = "--json") rest in
+    match files with
+    | [ file ] when List.length (List.sort_uniq compare flags) = List.length flags ->
+      routed args (fun () -> cmd_caps file (List.mem "--all" flags) (List.mem "--json" flags))
+    | _ -> die_usage "caps takes one FILE, and optionally --all and --json")
   | [ "lsp" ] -> Lsp.serve ()
-  | [ "mcp" ] -> Mcp.serve ()
+  | [ "mcp" ] as args -> routed args Mcp.serve
   | [ "spec" ] -> print_string Spec_text.text
   | "search" :: words as args -> routed args (fun () -> registry (fun () -> Registry.search words))
   | [ "add"; spec ] as args -> routed args (fun () -> registry (fun () -> Registry.add spec))
@@ -640,7 +667,7 @@ let () =
       | [] -> ( match file with Some f -> cmd_test f o | None -> die_usage "test needs a FILE")
     in
     go None { native = false; bench = None; pattern = None; json = false; coverage = false } rest
-  | "doc" :: rest -> cmd_doc rest
+  | "doc" :: rest -> cmd_doc ~route:routed rest
   | "new" :: rest -> cmd_new rest
   | "fmt" :: rest -> (
     let mode = if List.mem "--write" rest then `Write else if List.mem "--check" rest then `Check else `Print in

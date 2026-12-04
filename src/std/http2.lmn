@@ -45,6 +45,11 @@
 use hpack
 use http
 
+// The runtime's line to stderr, for a handler that panicked (as in http).
+foreign "limen" {
+    fn limen_eprint(s: Str)
+}
+
 // A response: its status, its headers (names in lower case, as HTTP/2 sends
 // them), its body, and the header fields that came after the body.
 pub struct Response {
@@ -1158,12 +1163,14 @@ pub struct Server {
     max_streams: Int,
     // the body `serve_conn` reads before it calls its handler
     max_body: Int,
+    // write `http.panic_line` to stderr when a handler panics
+    log_panics: Bool,
 }
 
 // The default limits: 60 s idle, 30 s for one wait, 128 requests at once on
-// a connection, bodies of 64 MB.
+// a connection, bodies of 64 MB, and handler panics written to stderr.
 pub fn server(clock: Clock) -> Server {
-    Server { clock, idle_ms: 60000, wait_ms: 30000, max_streams: 128, max_body: 67108864 }
+    Server { clock, idle_ms: 60000, wait_ms: 30000, max_streams: 128, max_body: 67108864, log_panics: true }
 }
 
 // What the functions without a `Server` use: no time limits.
@@ -1173,14 +1180,15 @@ struct Limits {
     wait_ms: Int,
     max_streams: Int,
     max_body: Int,
+    log_panics: Bool,
 }
 
 fn no_limits() -> Limits {
-    Limits { clock: None, idle_ms: 0, wait_ms: 0, max_streams: 128, max_body: 67108864 }
+    Limits { clock: None, idle_ms: 0, wait_ms: 0, max_streams: 128, max_body: 67108864, log_panics: true }
 }
 
 fn limits_of(s: Server) -> Limits {
-    Limits { clock: Some(s.clock), idle_ms: s.idle_ms, wait_ms: s.wait_ms, max_streams: s.max_streams, max_body: s.max_body }
+    Limits { clock: Some(s.clock), idle_ms: s.idle_ms, wait_ms: s.wait_ms, max_streams: s.max_streams, max_body: s.max_body, log_panics: s.log_panics }
 }
 
 // One request being answered: its head, its body as it arrives, and the
@@ -1306,12 +1314,23 @@ fn answer(call: Call, handler: fn(Request) -> Response) -> Result[(), IoError] {
     }
     let r = match catch(|| handler(req)) {
         Ok(r) => r,
-        Err(_) => text(500, "internal error\n"),
+        Err(msg) => {
+            report_panic(call, msg)
+            text(500, "internal error\n")
+        },
     }
     call.send_response(match head_fields(r.status, r.headers) {
         Ok(_) if check_trailers(r.trailers).is_ok() => r,
         _ => text(500, "internal error\n"),
     })
+}
+
+// Write `http.panic_line` for the handler of `call` that panicked with
+// `msg`, unless the server's `log_panics` is off.
+fn report_panic(call: Call, msg: Str) {
+    if call.limits.log_panics {
+        limen_eprint(http.panic_line(call.request.method, call.request.path, msg))
+    }
 }
 
 fn too_large() -> Str {
@@ -1749,7 +1768,11 @@ fn run_conn(c: Conn, limits: Limits, handler: fn(Call) -> Result[(), IoError]) -
                 g.go(|| {
                     let ok = match catch(|| handler(call)) {
                         Ok(Ok(_)) => true,
-                        _ => false,
+                        Ok(Err(_)) => false,
+                        Err(msg) => {
+                            report_panic(call, msg)
+                            false
+                        },
                     }
                     if end_call(call, ok) {
                         let _ = answered.add(1)

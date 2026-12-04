@@ -1,0 +1,71 @@
+// Names limen_references and limen_rename follow: aliases, embedded
+// structs, shorthand fields and patterns, `with`, `as`, rest patterns,
+// variants written with and without their enum, methods and locals.
+type Scores = Map[Str, Int]
+
+struct User {
+    name: Str,
+    age: Int,
+}
+
+struct Admin {
+    User,
+    level: Int,
+}
+
+enum Event {
+    Login(Str),
+    Logout(Str, Int),
+    Tick,
+}
+
+fn greet(self: User) -> Str {
+    "hi " + self.name
+}
+
+fn tally(events: List[Event]) -> Scores {
+    let mut seen: Scores = map()
+    for e in events {
+        match e {
+            Login(who) | Logout(who, _) => {
+                seen[who] = (seen.get(who) ?? 0) + 1
+            },
+            Event.Tick => {},
+        }
+    }
+    seen
+}
+
+fn oldest(users: List[User]) -> Option[User] {
+    match users {
+        [] => None,
+        [first, ..rest] => {
+            let mut best = first
+            for u in rest {
+                if u.age > best.age {
+                    best = u
+                }
+            }
+            Some(best)
+        },
+    }
+}
+
+fn main(root: Root) {
+    let name = "ada"
+    let age = 36
+    let user = User { name, age }
+    let admin = Admin { User: user, level: 2 }
+    let older = { user with age: age + 1 }
+    let User { name, age: years } = older
+    let events = [Login(name), Event.Logout("bob", years), Event.Tick]
+    let counts = tally(events)
+    match oldest([user, older]) {
+        Some(u as found) => root.stdout.print("{found.greet()} {u.name}"),
+        None => {},
+    }
+    defer {
+        root.stdout.print("{admin.User.name} {admin.level} {counts.len()}")
+    }
+    root.stdout.print(admin.greet())
+}

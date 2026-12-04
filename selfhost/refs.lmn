@@ -1,0 +1,869 @@
+// Every place a name is defined or used, for the MCP server's
+// `limen_references` and `limen_rename`, as src/refs.ml finds them: over
+// the checked program (all modules merged), so a use in one module finds
+// its definition in another. Each occurrence covers just the name as
+// written: `parse` in `json.parse(s)`, `area` in `s.area()`.
+//
+// Symbols are keyed by kind and qualified name:
+//   f:NAME       function or method (`json.parse`, `Point::area`)
+//   t:NAME       struct, enum or interface
+//   v:ENUM#V     enum variant
+//   d:STRUCT#F   struct field
+//   m:IFACE#M    interface method
+//   l:FILE#OFF   local variable, parameter or group handle, by its definition
+use ast
+use diag
+use env
+use types
+
+// A shorthand `S { name }` is a field and a local in one name.
+pub enum Short {
+    Plain,
+    // the field's side
+    FieldSide,
+    // the local's side, with the field's name
+    VarSide(Str),
+}
+
+pub struct Occ {
+    key: Str,
+    name: Str,
+    span: ast.Span,
+    def: Bool,
+    short: Short,
+}
+
+// What the index reads: the files (spans name them by number), what the
+// checker learned of each expression, and where aliases were written.
+pub struct Program {
+    files: List[diag.Source],
+    state: env.State,
+    // the program's items, rewritten by the checker, without the methods
+    // struct embedding added
+    items: List[ast.Item],
+    alias_uses: List[(Str, ast.Span)],
+}
+
+fn is_ident_byte(c: Int) -> Bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+}
+
+// The last part of a qualified name: `area` of `geo.Point::area`.
+pub fn bare(n: Str) -> Str {
+    let n = match n.last_index_of("::") {
+        Some(i) => n.slice(i + 2, n.len()),
+        None => n,
+    }
+    match n.last_index_of(".") {
+        Some(i) => n.slice(i + 1, n.len()),
+        None => n,
+    }
+}
+
+// The span of `name` where `sp` starts: `sp` itself when it is just the
+// name, otherwise the last segment of the dotted identifier at its start
+// that reads `name` (`json.Value[Int]` -> `Value`). None when the source
+// does not say `name` there, as for nodes the checker made up.
+fn name_span(texts: List[(Str, List[Int])], sp: ast.Span, name: Str) -> Option[ast.Span] {
+    let (t, bs) = match texts.get(sp.file) {
+        Some(x) => x,
+        None => {
+            return None
+        },
+    }
+    let n = bs.len()
+    let len = name.len()
+    if sp.lo < 0 || sp.lo + len > n {
+        return None
+    }
+    if sp.hi - sp.lo == len && t.slice(sp.lo, sp.lo + len) == name {
+        return Some(sp)
+    }
+    let mut found: Option[ast.Span] = None
+    let mut i = sp.lo
+    while true {
+        let mut e = i
+        while e < n && is_ident_byte(bs[e]) {
+            e = e + 1
+        }
+        if e - i == len && t.slice(i, e) == name {
+            found = Some({ sp with lo: i, hi: e })
+        }
+        if e < n - 1 && bs[e] == 46 && is_ident_byte(bs[e + 1]) {
+            i = e + 1
+        } else {
+            break
+        }
+    }
+    found
+}
+
+// The first whole-word `w` in `sp`.
+fn find_word(texts: List[(Str, List[Int])], sp: ast.Span, w: Str) -> Option[ast.Span] {
+    let (t, bs) = match texts.get(sp.file) {
+        Some(x) => x,
+        None => {
+            return None
+        },
+    }
+    let len = w.len()
+    let stop = sp.hi.min(bs.len())
+    let mut i = sp.lo.max(0)
+    while i + len <= stop {
+        if t.slice(i, i + len) == w && (i == 0 || !is_ident_byte(bs[i - 1])) && (i + len >= bs.len() || !is_ident_byte(bs[i + len])) {
+            return Some({ sp with lo: i, hi: i + len })
+        }
+        i = i + 1
+    }
+    None
+}
+
+// What indexing knows of the program's declarations.
+struct Decls {
+    fns: Map[Str, Bool],
+    types: Map[Str, Bool],
+    // newest first, as src/refs.ml keeps them
+    enums: List[ast.EnumDecl],
+    structs: Map[Str, ast.StructDecl],
+}
+
+struct Ix {
+    // each file's text and its bytes, by number
+    texts: List[(Str, List[Int])],
+    state: env.State,
+    decls: Decls,
+}
+
+fn add(ix: Ix, mut acc: List[Occ], def: Bool, short: Short, key: Str, name: Str, sp: ast.Span) {
+    if name != "" && !name.contains("$") {
+        match name_span(ix.texts, sp, name) {
+            Some(s) => acc.push(Occ { key, name, span: s, def, short }),
+            None => {},
+        }
+    }
+}
+
+fn use_of(ix: Ix, mut acc: List[Occ], key: Str, name: Str, sp: ast.Span) {
+    add(ix, mut acc, false, Plain, key, name, sp)
+}
+
+fn def_of(ix: Ix, mut acc: List[Occ], key: Str, name: Str, sp: ast.Span) {
+    add(ix, mut acc, true, Plain, key, name, sp)
+}
+
+fn local(sp: ast.Span) -> Str {
+    "l:{sp.file}#{sp.lo}"
+}
+
+fn enum_with_variant(ix: Ix, file: Int, v: Str) -> Option[Str] {
+    let es = ix.decls.enums.filter(|e| e.variants.any(|x| x.name == v))
+    match es {
+        [e] => Some(e.name),
+        [] => None,
+        // several enums share the name: the one in the same file
+        _ => es.find(|e| e.span.file == file).map(|e| e.name),
+    }
+}
+
+fn enum_of_ty(ix: Ix, t: types.Ty) -> Option[Str] {
+    match ix.state.repr(t) {
+        TNamed(n, _) if ix.decls.enums.any(|e| e.name == n) => Some(n),
+        TFn(_, r) => enum_of_ty(ix, r),
+        _ => None,
+    }
+}
+
+fn struct_of(ix: Ix, t: types.Ty) -> Option[Str] {
+    match ix.state.repr(t) {
+        TNamed(n, _) if ix.decls.structs.contains(n) => Some(n),
+        _ => None,
+    }
+}
+
+fn type_ref(ix: Ix, mut acc: List[Occ], n: Str, sp: ast.Span) {
+    if ix.decls.types.contains(n) {
+        use_of(ix, mut acc, "t:" + n, bare(n), sp)
+    }
+}
+
+// `admin.User`, `Admin { User: u }`: the embedded field named by its type
+fn field_ref(ix: Ix, mut acc: List[Occ], s: Str, f: Str, sp: ast.Span) {
+    let sd = ix.decls.structs[s]
+    let embedded = match sd.fields.find(|x| x.name == f) {
+        Some(x) => match x.ty.desc {
+            TyName(tn, _) if sd.embeds.contains(f) => Some(tn),
+            _ => None,
+        },
+        None => None,
+    }
+    match embedded {
+        Some(tn) => type_ref(ix, mut acc, tn, sp),
+        None => use_of(ix, mut acc, "d:" + s + "#" + f, f, sp),
+    }
+}
+
+fn ty(ix: Ix, mut acc: List[Occ], te: ast.TyExpr) {
+    match te.desc {
+        TyName(n, args) => {
+            if ix.decls.types.contains(n) {
+                use_of(ix, mut acc, "t:" + n, bare(n), te.span)
+            }
+            for a in args {
+                ty(ix, mut acc, a)
+            }
+        },
+        TyFn(ps, r) => {
+            for p in ps {
+                ty(ix, mut acc, p)
+            }
+            ty(ix, mut acc, r)
+        },
+        TyMut(t) => ty(ix, mut acc, t),
+        TyUnit | TyInt(_) => {},
+    }
+}
+
+fn opt_ty(ix: Ix, mut acc: List[Occ], te: Option[ast.TyExpr]) {
+    match te {
+        Some(t) => ty(ix, mut acc, t),
+        None => {},
+    }
+}
+
+fn lookup(env: List[(Str, Str)], n: Str) -> Option[Str] {
+    env.find(|p| p.0 == n).map(|p| p.1)
+}
+
+fn pat(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], p: ast.Pat) -> List[(Str, Str)] {
+    match p.desc {
+        PBind(n) => {
+            def_of(ix, mut acc, local(p.span), n, p.span)
+            [(n, local(p.span))] + env
+        },
+        PVariant(q, v, args) => {
+            let en = match q {
+                Some(q) if ix.decls.types.contains(q) => Some(q),
+                _ => enum_with_variant(ix, p.span.file, v),
+            }
+            match en {
+                Some(en) => use_of(ix, mut acc, "v:" + en + "#" + v, v, p.span),
+                None => {},
+            }
+            match q {
+                Some(q) => type_ref(ix, mut acc, q, p.span),
+                None => {},
+            }
+            let mut env = env
+            for a in args {
+                env = pat(ix, mut acc, env, a)
+            }
+            env
+        },
+        PTuple(ps) | PList(ps) | POr(ps) => {
+            let mut env = env
+            for a in ps {
+                env = pat(ix, mut acc, env, a)
+            }
+            env
+        },
+        PStruct(name, nsp, fs, _) => {
+            type_ref(ix, mut acc, name, nsp)
+            let mut env = env
+            for fp in fs {
+                let f = fp.name
+                let fsp = fp.span
+                let q = fp.pat
+                match q.desc {
+                    PBind(n) if n == f && q.span == fsp => {
+                        // `S { f }` is `S { f: f }`: one name, a field and a new local
+                        add(ix, mut acc, false, FieldSide, "d:" + name + "#" + f, f, fsp)
+                        add(ix, mut acc, true, VarSide(f), local(fsp), n, fsp)
+                        env = [(n, local(fsp))] + env
+                    },
+                    _ => {
+                        if ix.decls.structs.contains(name) {
+                            field_ref(ix, mut acc, name, f, fsp)
+                        } else {
+                            use_of(ix, mut acc, "d:" + name + "#" + f, f, fsp)
+                        }
+                        env = pat(ix, mut acc, env, q)
+                    },
+                }
+            }
+            env
+        },
+        PAs(q, n, nsp) => {
+            let env = pat(ix, mut acc, env, q)
+            def_of(ix, mut acc, local(nsp), n, nsp)
+            [(n, local(nsp))] + env
+        },
+        PRest(Some(n)) => {
+            let nsp = { p.span with lo: p.span.hi - n.len() }
+            def_of(ix, mut acc, local(nsp), n, nsp)
+            [(n, local(nsp))] + env
+        },
+        _ => env,
+    }
+}
+
+fn opt_expr(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], e: Option[ast.Expr]) {
+    match e {
+        Some(x) => expr(ix, mut acc, env, x),
+        None => {},
+    }
+}
+
+// The field inits of a struct literal (`struct_name`, its name) or of a
+// `with` (None: the struct is the type of the whole expression, `of`).
+fn inits(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], struct_name: Option[Str], of: Option[Str], fs: List[ast.FieldInit]) {
+    for fi in fs {
+        let f = fi.name
+        let fsp = fi.span
+        let v = fi.value
+        let short = match v.desc {
+            EVar(n) if n == f && v.span == fsp => Some(n),
+            _ => None,
+        }
+        match short {
+            Some(n) => {
+                // `S { f }` is `S { f: f }`: one name, a field and a local
+                match struct_name {
+                    Some(name) => add(ix, mut acc, false, FieldSide, "d:" + name + "#" + f, f, fsp),
+                    None => match of {
+                        Some(s) => add(ix, mut acc, false, FieldSide, "d:" + s + "#" + f, f, fsp),
+                        None => {},
+                    },
+                }
+                match lookup(env, n) {
+                    Some(k) => add(ix, mut acc, false, VarSide(f), k, n, fsp),
+                    None => if ix.decls.fns.contains(n) {
+                        add(ix, mut acc, false, VarSide(f), "f:" + n, n, fsp)
+                    },
+                }
+            },
+            None => {
+                match struct_name {
+                    Some(name) => if ix.decls.structs.contains(name) {
+                        field_ref(ix, mut acc, name, f, fsp)
+                    } else {
+                        use_of(ix, mut acc, "d:" + name + "#" + f, f, fsp)
+                    },
+                    None => match of {
+                        Some(s) => use_of(ix, mut acc, "d:" + s + "#" + f, f, fsp),
+                        None => {},
+                    },
+                }
+                expr(ix, mut acc, env, v)
+            },
+        }
+    }
+}
+
+fn expr(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], e: ast.Expr) {
+    match e.desc {
+        EVar(n) => {
+            // a name the compiler made up
+            if n.contains("$") {
+                return
+            }
+            match lookup(env, n) {
+                Some(k) => use_of(ix, mut acc, k, n, e.span),
+                None => if ix.decls.fns.contains(n) {
+                    use_of(ix, mut acc, "f:" + n, bare(n), e.span)
+                } else if ix.decls.types.contains(n) {
+                    type_ref(ix, mut acc, n, e.span)
+                } else {
+                    match enum_of_ty(ix, ix.state.type_of(e)) {
+                        Some(en) => use_of(ix, mut acc, "v:" + en + "#" + n, n, e.span),
+                        None => {},
+                    }
+                },
+            }
+        },
+        EInt(_) | EFloat(_) | EBool(_) | EUnit => {},
+        EStr(ps) => {
+            for p in ps {
+                match p {
+                    SPExpr(y) => expr(ix, mut acc, env, y),
+                    SPLit(_) => {},
+                }
+            }
+        },
+        EList(es) => {
+            for y in es {
+                expr(ix, mut acc, env, y)
+            }
+        },
+        EBin(_, a, b) | EIndex(a, b) | EPipe(a, b) => {
+            expr(ix, mut acc, env, a)
+            expr(ix, mut acc, env, b)
+        },
+        EUn(_, a) => expr(ix, mut acc, env, a),
+        ETry(a, c) => {
+            expr(ix, mut acc, env, a)
+            opt_expr(ix, mut acc, env, c)
+        },
+        EField(r, name, nsp) => match variant_of(ix, env, r) {
+            Some(en) => {
+                type_ref(ix, mut acc, en, r.span)
+                use_of(ix, mut acc, "v:" + en + "#" + name, name, nsp)
+            },
+            None => {
+                expr(ix, mut acc, env, r)
+                match struct_of(ix, ix.state.type_of(r)) {
+                    Some(s) => field_ref(ix, mut acc, s, name, nsp),
+                    None => {},
+                }
+            },
+        },
+        EMethod(r, name, nsp, args) => match variant_of(ix, env, r) {
+            Some(en) => {
+                type_ref(ix, mut acc, en, r.span)
+                use_of(ix, mut acc, "v:" + en + "#" + name, name, nsp)
+                for a in args {
+                    expr(ix, mut acc, env, a)
+                }
+            },
+            None => {
+                expr(ix, mut acc, env, r)
+                match ix.state.repr(ix.state.type_of(r)) {
+                    TDyn(i, _) => use_of(ix, mut acc, "m:" + i + "#" + name, name, nsp),
+                    TNamed(n, _) if ix.decls.fns.contains(n + "::" + name) => use_of(ix, mut acc, "f:" + n + "::" + name, name, nsp),
+                    _ => {},
+                }
+                for a in args {
+                    expr(ix, mut acc, env, a)
+                }
+            },
+        },
+        ECall(c, args) => {
+            expr(ix, mut acc, env, c)
+            for a in args {
+                expr(ix, mut acc, env, a)
+            }
+        },
+        ENamed(_, _, a) | EMut(a) => expr(ix, mut acc, env, a),
+        EIf(c, b, eo) => {
+            expr(ix, mut acc, env, c)
+            block(ix, mut acc, env, b)
+            opt_expr(ix, mut acc, env, eo)
+        },
+        EMatch(s, arms) => {
+            expr(ix, mut acc, env, s)
+            for a in arms {
+                let env = pat(ix, mut acc, env, a.pat)
+                opt_expr(ix, mut acc, env, a.guard)
+                expr(ix, mut acc, env, a.body)
+            }
+        },
+        EBlock(b) => block(ix, mut acc, env, b),
+        EGroup(n, _, until, b) => {
+            match until {
+                Some(d) => {
+                    expr(ix, mut acc, env, d.clock)
+                    expr(ix, mut acc, env, d.ms)
+                },
+                None => {},
+            }
+            let env = match find_word(ix.texts, { e.span with hi: b.span.lo }, n) {
+                Some(sp) => {
+                    def_of(ix, mut acc, local(sp), n, sp)
+                    [(n, local(sp))] + env
+                },
+                None => env,
+            }
+            block(ix, mut acc, env, b)
+        },
+        EClosure(ps, body) => {
+            for p in ps {
+                opt_ty(ix, mut acc, p.ty)
+            }
+            let mut env = env
+            for p in ps {
+                def_of(ix, mut acc, local(p.span), p.name, p.span)
+                env = [(p.name, local(p.span))] + env
+            }
+            expr(ix, mut acc, env, body)
+        },
+        EStruct(name, nsp, fs) => {
+            type_ref(ix, mut acc, name, nsp)
+            inits(ix, mut acc, env, Some(name), None, fs)
+        },
+        ESafe(b, _, rest) => {
+            expr(ix, mut acc, env, b)
+            expr(ix, mut acc, env, rest)
+        },
+        EWith(b, fs) => {
+            expr(ix, mut acc, env, b)
+            inits(ix, mut acc, env, None, struct_of(ix, ix.state.type_of(e)), fs)
+        },
+        EDyn(y, _) => expr(ix, mut acc, env, y),
+        ESelect(arms) => {
+            for a in arms {
+                opt_expr(ix, mut acc, env, a.guard)
+                match a.op {
+                    SelRecv(b, c) => {
+                        expr(ix, mut acc, env, c)
+                        let env = match b {
+                            Some(nm) => {
+                                def_of(ix, mut acc, local(nm.span), nm.text, nm.span)
+                                [(nm.text, local(nm.span))] + env
+                            },
+                            None => env,
+                        }
+                        expr(ix, mut acc, env, a.body)
+                    },
+                    SelSend(c, v) | SelAfter(c, v) => {
+                        expr(ix, mut acc, env, c)
+                        expr(ix, mut acc, env, v)
+                        expr(ix, mut acc, env, a.body)
+                    },
+                    SelDefault => expr(ix, mut acc, env, a.body),
+                }
+            }
+        },
+    }
+}
+
+// `Shape.Circle` or `Shape.Circle(r)`: the enum, when the receiver is an
+// enum's name and not a local
+fn variant_of(ix: Ix, env: List[(Str, Str)], r: ast.Expr) -> Option[Str] {
+    match r.desc {
+        EVar(en) if lookup(env, en).is_none() && ix.decls.enums.any(|d| d.name == en) => Some(en),
+        _ => None,
+    }
+}
+
+fn block(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], b: ast.Block) {
+    let mut env = env
+    for s in b.stmts {
+        match s.desc {
+            SLet(_, n, nsp, t, e) => {
+                opt_ty(ix, mut acc, t)
+                expr(ix, mut acc, env, e)
+                def_of(ix, mut acc, local(nsp), n, nsp)
+                env = [(n, local(nsp))] + env
+            },
+            SExpr(e) => expr(ix, mut acc, env, e),
+            SAssign(a, v) => {
+                expr(ix, mut acc, env, a)
+                expr(ix, mut acc, env, v)
+            },
+            SReturn(eo) => opt_expr(ix, mut acc, env, eo),
+            SWhile(c, body) => {
+                expr(ix, mut acc, env, c)
+                block(ix, mut acc, env, body)
+            },
+            SFor(n, nsp, e, body) => {
+                expr(ix, mut acc, env, e)
+                def_of(ix, mut acc, local(nsp), n, nsp)
+                block(ix, mut acc, [(n, local(nsp))] + env, body)
+            },
+            SLetPat(p, e) => {
+                expr(ix, mut acc, env, e)
+                env = pat(ix, mut acc, env, p)
+            },
+            SForPat(p, e, body) => {
+                expr(ix, mut acc, env, e)
+                let inner = pat(ix, mut acc, env, p)
+                block(ix, mut acc, inner, body)
+            },
+            SDefer(body) => block(ix, mut acc, env, body),
+            SBreak | SContinue => {},
+        }
+    }
+    opt_expr(ix, mut acc, env, b.tail)
+}
+
+fn bounds(ix: Ix, mut acc: List[Occ], bs: List[ast.Bound]) {
+    for b in bs {
+        for t in b.ifaces {
+            ty(ix, mut acc, t)
+        }
+    }
+}
+
+// Every occurrence of a name in `p`, each place once, in the order
+// src/refs.ml's index finds them.
+pub fn index(p: Program) -> List[Occ] {
+    let mut fns: Map[Str, Bool] = map()
+    let mut tys: Map[Str, Bool] = map()
+    let mut enums: List[ast.EnumDecl] = []
+    let mut structs: Map[Str, ast.StructDecl] = map()
+    for it in p.items {
+        match it {
+            IFn(d) => if d.test.is_none() {
+                fns[d.name] = true
+            },
+            IStruct(s) => {
+                tys[s.name] = true
+                structs[s.name] = s
+            },
+            IEnum(e) => {
+                tys[e.name] = true
+                enums = [e] + enums
+            },
+            IIface(i) => {
+                tys[i.name] = true
+            },
+            IType(a) => {
+                tys[a.name] = true
+            },
+        }
+    }
+    let ix = Ix { texts: p.files.map(|f| (f.text, f.text.bytes())), state: p.state, decls: Decls { fns, types: tys, enums, structs } }
+    let mut acc: List[Occ] = []
+    for it in p.items {
+        match it {
+            IFn(d) => {
+                if d.test.is_none() {
+                    def_of(ix, mut acc, "f:" + d.name, bare(d.name), d.span)
+                }
+                bounds(ix, mut acc, d.bounds)
+                let mut env: List[(Str, Str)] = []
+                for prm in d.params {
+                    ty(ix, mut acc, prm.ty)
+                    def_of(ix, mut acc, local(prm.span), prm.name, prm.span)
+                    env.push((prm.name, local(prm.span)))
+                }
+                opt_ty(ix, mut acc, d.ret)
+                block(ix, mut acc, env, d.body)
+            },
+            IStruct(s) => {
+                def_of(ix, mut acc, "t:" + s.name, bare(s.name), s.span)
+                bounds(ix, mut acc, s.bounds)
+                // an embedded field is named by its type, so its name is a use of the type
+                for f in s.fields {
+                    if s.embeds.contains(f.name) {
+                        ty(ix, mut acc, f.ty)
+                    } else {
+                        def_of(ix, mut acc, "d:" + s.name + "#" + f.name, f.name, f.span)
+                        ty(ix, mut acc, f.ty)
+                    }
+                }
+            },
+            IEnum(e) => {
+                def_of(ix, mut acc, "t:" + e.name, bare(e.name), e.span)
+                bounds(ix, mut acc, e.bounds)
+                for v in e.variants {
+                    def_of(ix, mut acc, "v:" + e.name + "#" + v.name, v.name, v.span)
+                    for t in v.payload {
+                        ty(ix, mut acc, t)
+                    }
+                }
+            },
+            IIface(i) => {
+                def_of(ix, mut acc, "t:" + i.name, bare(i.name), i.span)
+                for m in i.methods {
+                    def_of(ix, mut acc, "m:" + i.name + "#" + m.name, m.name, m.span)
+                    for prm in m.params {
+                        ty(ix, mut acc, prm.ty)
+                    }
+                    opt_ty(ix, mut acc, m.ret)
+                }
+            },
+            IType(a) => {
+                def_of(ix, mut acc, "t:" + a.name, bare(a.name), a.span)
+                ty(ix, mut acc, a.body)
+            },
+        }
+    }
+    // an alias is gone from the program once expanded: its uses come from loading
+    for (k, sp) in p.alias_uses {
+        if tys.contains(k) {
+            use_of(ix, mut acc, "t:" + k, bare(k), sp)
+        }
+    }
+    // one occurrence per place (method values and shorthand can repeat a node)
+    let mut seen: Map[Str, Bool] = map()
+    let mut out: List[Occ] = []
+    for o in acc {
+        let k = "{o.key} {o.span.file} {o.span.lo}"
+        if !seen.contains(k) {
+            seen[k] = true
+            out.push(o)
+        }
+    }
+    out
+}
+
+// The occurrence under `off` in `file`. A shorthand `S { f }` is both a
+// field and a local; this picks the field, as Refs.at does by default.
+pub fn at(occs: List[Occ], file: Int, off: Int) -> Option[Occ] {
+    let here = occs.filter(|o| o.span.file == file && o.span.lo <= off && off <= o.span.hi)
+    match here {
+        [] => None,
+        [o] => Some(o),
+        [o, ..] => match here.find(|x| match x.short {
+            FieldSide => true,
+            _ => false,
+        }) {
+            Some(x) => Some(x),
+            None => Some(o),
+        },
+    }
+}
+
+pub fn references(occs: List[Occ], key: Str) -> List[Occ] {
+    occs.filter(|o| o.key == key)
+}
+
+fn definition(occs: List[Occ], key: Str) -> Option[Occ] {
+    occs.find(|o| o.key == key && o.def)
+}
+
+// ---------- rename ----------
+
+fn keywords() -> List[Str] {
+    ["fn", "let", "mut", "if", "else", "match", "for", "in", "while", "return", "struct", "enum", "true", "false", "group", "break", "continue", "pub", "use", "interface", "dyn", "select", "test", "until", "self"]
+}
+
+fn valid_ident(s: Str) -> Bool {
+    if s == "" {
+        return false
+    }
+    let bs = s.bytes()
+    !(bs[0] >= 48 && bs[0] <= 57) && bs.all(is_ident_byte) && !keywords().contains(s)
+}
+
+pub struct Edit {
+    at: ast.Span,
+    replacement: Str,
+}
+
+// What `o` becomes when its symbol is renamed to `nw`.
+fn edit_for(nw: Str, o: Occ) -> Edit {
+    match o.short {
+        Plain => Edit { at: o.span, replacement: nw },
+        FieldSide => Edit { at: o.span, replacement: nw + ": " + o.name },
+        VarSide(f) => Edit { at: o.span, replacement: f + ": " + nw },
+    }
+}
+
+pub fn apply_edits(text: Str, edits: List[Edit]) -> Str {
+    let mut parts: List[Str] = []
+    let mut pos = 0
+    for e in edits.sort_by(|e| e.at.lo) {
+        parts.push(text.slice(pos, e.at.lo))
+        parts.push(e.replacement)
+        pos = e.at.hi
+    }
+    parts.push(text.slice(pos, text.len()))
+    parts.join("")
+}
+
+// Where the renamed name sits after the edits: the start of its text.
+fn new_position(edits: List[Edit], o: Occ) -> Int {
+    let shift = edits.fold(0, |s, e| if e.at.file == o.span.file && e.at.hi <= o.span.lo { s + e.replacement.len() - (e.at.hi - e.at.lo) } else { s })
+    let lo = o.span.lo + shift
+    match o.short {
+        VarSide(f) => lo + f.len() + 2,
+        _ => lo,
+    }
+}
+
+// A program checked again: its index's input, or None when it did not
+// load, and its diagnostics.
+pub struct Reloaded {
+    program: Option[Program],
+    diags: List[diag.Diag],
+}
+
+// Rename the symbol at `off` in `file` to `nw`: the edits of each file, by
+// number, or why it is refused. `load` checks the program with the given
+// files' new text. The rename is refused unless, after it, the program
+// checks with no new errors and the new name refers to exactly the renamed
+// places. `prelude` holds the prelude's items, whose interfaces count.
+pub fn rename(p: Program, prelude: List[ast.Item], before: List[diag.Diag], load: fn(List[(Int, Str)]) -> Reloaded, file: Int, off: Int, nw: Str) -> Result[List[(Int, List[Edit])], Str] {
+    let occs = index(p)
+    let o = match at(occs, file, off) {
+        Some(o) => o,
+        None => {
+            return Err("there is no name to rename here")
+        },
+    }
+    let kind = o.key.slice(0, 1)
+    let d = match definition(occs, o.key) {
+        Some(d) => d,
+        None => {
+            return Err("`{o.name}` is built in; only names defined in the program can be renamed")
+        },
+    }
+    if path(p.files, d.span.file).starts_with("<std>") {
+        return Err("`{o.name}` is defined in the standard library")
+    }
+    let bs = nw.bytes()
+    let upper = nw != "" && bs[0] >= 65 && bs[0] <= 90
+    // the prelude's `Error` counts too
+    let iface_methods = (prelude + p.items).flat_map(|it| match it {
+        IIface(i) => i.methods.map(|m| (m.name, i.name)),
+        _ => [],
+    })
+    if !valid_ident(nw) {
+        return Err("`{nw}` is not a valid name")
+    }
+    if nw == o.name {
+        return Ok([])
+    }
+    if (kind == "t" || kind == "v") && !upper {
+        return Err("type and variant names start with an uppercase letter; `{nw}` does not")
+    }
+    if (kind == "f" || kind == "l" || kind == "d") && upper {
+        return Err("`{nw}` starts with an uppercase letter, which patterns read as a variant")
+    }
+    if kind == "m" {
+        return Err("`{o.name}` is an interface method; renaming it means renaming every type's method too")
+    }
+    if kind == "f" && o.key == "f:main" {
+        return Err("`main` is the program's entry point")
+    }
+    if kind == "f" && o.key.contains("::") {
+        match iface_methods.find(|m| m.0 == o.name) {
+            Some((_, i)) => {
+                return Err("method `{o.name}` may satisfy interface `{i}`; renaming it could break that")
+            },
+            None => {},
+        }
+    }
+    let refs = references(occs, o.key)
+    let edits = refs.map(|r| edit_for(nw, r))
+    let files = edits.map(|e| e.at.file).distinct().sort()
+    match files.find(|f| path(p.files, f).starts_with("<std>")) {
+        Some(f) => {
+            return Err("the rename would change " + path(p.files, f))
+        },
+        None => {},
+    }
+    let changed = files.map(|f| (f, apply_edits(p.files.get(f).map(|s| s.text) ?? "", edits.filter(|e| e.at.file == f))))
+    let after = load(changed)
+    let key = |dg: diag.Diag| dg.code + " " + dg.message
+    let before_keys = before.map(key)
+    match after.diags.find(|dg| !before_keys.contains(key(dg))) {
+        Some(dg) => {
+            return Err("renaming `{o.name}` to `{nw}` would cause {dg.code}: {dg.message}")
+        },
+        None => {},
+    }
+    let np = match after.program {
+        Some(np) if !np.items.is_empty() => np,
+        _ => {
+            return Err("renaming `{o.name}` to `{nw}` breaks the program")
+        },
+    }
+    // the new name must refer to exactly the renamed places, no more and no fewer
+    let new_occs = index(np)
+    let def_pos = new_position(edits, d)
+    let want = refs.map(|r| (r.span.file, new_position(edits, r))).sort()
+    let got = match new_occs.find(|n| n.def && n.span.file == d.span.file && n.span.lo == def_pos) {
+        Some(nd) => references(new_occs, nd.key).map(|r| (r.span.file, r.span.lo)).sort(),
+        None => [],
+    }
+    if got != want {
+        return Err("renaming `{o.name}` to `{nw}` would change what some names refer to (`{nw}` is already used nearby)")
+    }
+    Ok(files.map(|f| (f, edits.filter(|e| e.at.file == f))))
+}
+
+fn path(files: List[diag.Source], f: Int) -> Str {
+    diag.path_of(files, f)
+}
