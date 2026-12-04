@@ -2757,7 +2757,7 @@ fn main(root: Root) -> Result[(), IoError] {
     let l = root.listen.on("127.0.0.1:0")?
     let addr = "127.0.0.1:{l.port()}"
     let net = root.net.only("127.0.0.1")
-    let s = http.Server { clock, head_ms: 200, body_ms: 200, write_ms: 1000, idle_ms: 200, conn_ms: 3000 }
+    let s = http.Server { clock, head_ms: 200, body_ms: 200, write_ms: 1000, idle_ms: 200, conn_ms: 3000, log_panics: true }
     let start = clock.now_ms()
     let results = group g {
         g.go(|| "served {s.serve(l, 4, |r| http.text(200, "hi {r.path}"))}")
@@ -5099,7 +5099,7 @@ fn main(root: Root) -> Result[(), IoError] {
 }
 |}
     "/p?a=1 127.0.0.1\n/?x=1 127.0.0.1\n/ 127.0.0.1\n/up 127.0.0.1\n/a%20b?q=a+b 127.0.0.1\n/auth 127.0.0.1\nFailed(\"http: url: `99999` is not a port number (0 to 65535) at byte 17\")\nFailed(\"http: the URL must start with http:// or https://\")\nFailed(\"http: the URL must start with http:// or https://\")\nFailed(\"http: the URL has no host\")\n";
-  out "std-http"
+  out "std-http" ~err:"http: GET /crash: handler panicked: index 0 is out of range for a list of length 0\n"
     ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
     (example "http_demo.lmn")
     "served 4\n200 text/plain; charset=utf-8 hi GET\n500 text/plain; charset=utf-8 internal error\n404 text/plain; charset=utf-8 no /missing\n201 {\"got\":[1,{\"a\":true}]}\nchunked sent\n200 hello world\n";
@@ -6169,7 +6169,7 @@ fn main(root: Root) {
     "GET /todos -> 200 list None\nGET /todos/?x=1 -> 200 list None\nPOST /todos -> 201 made None\nGET /todos/7 -> 200 todo Some(7) Some(\"7\") None\nGET /todos/a%20b -> 200 todo None Some(\"a b\") None\nPUT /todos/7 -> 405 method not allowed Some(\"GET, DELETE, HEAD\")\nPUT /todos -> 405 method not allowed Some(\"GET, POST, HEAD\")\nHEAD /todos -> 200 list None\nGET /users -> 404 not found None\nGET /todos/7/x -> 404 not found None\nPATCH /files/a/b%2Fc -> 200 file [a/b/c] PATCH None\nGET /files -> 200 file [] GET None\nGET /todos/%zz -> 400 bad request None\nErr(\"http.route: pattern `GET todos` has a path that does not start with `/`\")\n";
   (* browsers (Accept: text/html) get the error pages in the site's design;
      other clients keep the plain-text bodies *)
-  out "std-http-error-pages"
+  out "std-http-error-pages" ~err:"http: GET /boom: handler panicked: no\nhttp: GET /boom: handler panicked: no\n"
     ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
     {v|use http
 
