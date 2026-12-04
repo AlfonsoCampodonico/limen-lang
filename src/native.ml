@@ -538,6 +538,55 @@ let build ?flags ?tests items exe =
       (m ^ Printf.sprintf "limen: the program links foreign libraries (%s); check that they are installed where the C compiler finds them\n"
              (String.concat ", " libs))
 
+(* A development build for `limen run --native`, kept to be run where it is.
+   Each is a directory in the cache, named by the same digest as a cached
+   binary (the C, the flags, the compiler, the environment) plus the
+   libraries, holding `program` and, on macOS, the program.dSYM that keeps
+   its debug information. Running it in place matters as much as not
+   compiling: macOS checks a newly written executable the first time it
+   starts, which costs a new copy ~0.1 s at every run. A miss builds in a
+   directory of its own and renames it into place, so a run never sees half
+   a build; the newest [run_keep] are kept. With no cache, it builds in a
+   temporary directory removed at exit, as before. *)
+let run_keep = 50
+
+let run_build items : (string, string) result =
+  let fresh () =
+    let d = Filename.temp_dir "limen-native-" "" in
+    at_exit (fun () -> try Caps.remove_tree d with Sys_error _ | Unix.Unix_error _ -> ());
+    let exe = Filename.concat d "program" in
+    Result.map (fun () -> exe) (build ~flags:dev_flags items exe)
+  in
+  match cache_dir () with
+  | None -> fresh ()
+  | Some dir -> (
+    let key = cache_key (c_source items) (dev_flags @ ("--" :: Ffi.libs items)) ^ ".run" in
+    let d = Filename.concat dir key in
+    let exe = Filename.concat d "program" in
+    if Sys.file_exists exe then begin
+      (try let now = Unix.gettimeofday () in Unix.utimes d now now with Unix.Unix_error _ -> ());
+      Ok exe
+    end
+    else
+      match (try mkdir_p dir; Some (Filename.temp_dir ~temp_dir:dir "run-" "") with Sys_error _ | Unix.Unix_error _ -> None) with
+      | None -> fresh ()
+      | Some tmp -> (
+        match build ~flags:dev_flags items (Filename.concat tmp "program") with
+        | Error _ as e -> (try Caps.remove_tree tmp with Sys_error _ | Unix.Unix_error _ -> ()); e
+        | Ok () ->
+          (* another run may have put the same build in place first *)
+          (try Unix.rename tmp d with Unix.Unix_error _ -> (try Caps.remove_tree tmp with Sys_error _ | Unix.Unix_error _ -> ()));
+          (try
+             let runs =
+               Sys.readdir dir |> Array.to_list
+               |> List.filter (fun f -> Filename.check_suffix f ".run")
+               |> List.map (fun f -> let p = Filename.concat dir f in ((Unix.stat p).Unix.st_mtime, p))
+               |> List.sort (fun (a, _) (b, _) -> compare b a)
+             in
+             List.iteri (fun i (_, p) -> if i >= run_keep then Caps.remove_tree p) runs
+           with Sys_error _ | Unix.Unix_error _ -> ());
+          if Sys.file_exists exe then Ok exe else fresh ()))
+
 (* The message for a failed C compile: the compiler's output, then either
    the TLS hint (already in it) or the note that this is limen's fault. *)
 let cc_failed m =

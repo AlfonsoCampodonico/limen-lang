@@ -15032,6 +15032,37 @@ fn main(root: Root) {
    let n4 = entries () in
    ok "build-cache" (same && ran && n1 = 1 && n2 = 1 && c3 = 0 && n3 = 2 && o3 = 1 && c4 = 0 && n4 = 2)
      (sprintf "codes %d %d %d %d, entries %d %d %d %d, runtime objects %d, same %b, ran %b" c1 c2 c3 c4 n1 n2 n3 n4 o3 same ran));
+  (* `run --native` keeps its development build in the cache, a directory
+     ending .run, and runs it there: the same program again starts the same
+     file (not a new copy, which macOS checks before its first start), with
+     its debug information beside it on macOS; a changed program gets a
+     directory of its own; LIMEN_CACHE=off builds afresh and keeps nothing *)
+  (let dir = Filename.concat pdir "run-cache" in
+   let prog = Filename.concat pdir "runcached.lmn" in
+   let write text = Out_channel.with_open_bin prog (fun oc -> output_string oc text) in
+   let run ?(cache = dir) () =
+     let o = Filename.concat pdir "runcached.out" in
+     let c = Sys.command (sprintf "LIMEN_CACHE=%s %s run --native %s >%s 2>&1" (Filename.quote cache) (Filename.quote limen_exe) (Filename.quote prog) (Filename.quote o)) in
+     (c, read_file o)
+   in
+   let runs () = try List.filter (fun f -> Filename.check_suffix f ".run") (Array.to_list (Sys.readdir dir)) with Sys_error _ -> [] in
+   let ino () = match runs () with [ r ] -> (try (Unix.stat (Filename.concat dir (Filename.concat r "program"))).Unix.st_ino with Unix.Unix_error _ -> -1) | _ -> -1 in
+   write "fn main(root: Root) {\n    root.stdout.print(\"kept\")\n}\n";
+   let c1, o1 = run () in
+   let i1 = ino () in
+   let c2, o2 = run () in
+   let i2 = ino () in
+   let dsym = match runs () with [ r ] -> Sys.file_exists (Filename.concat dir (Filename.concat r "program.dSYM")) | _ -> false in
+   let macos = Sys.file_exists "/usr/bin/dsymutil" in
+   write "fn main(root: Root) {\n    root.stdout.print(\"changed\")\n}\n";
+   let c3, o3 = run () in
+   let n3 = List.length (runs ()) in
+   let c4, o4 = run ~cache:"off" () in
+   let n4 = List.length (runs ()) in
+   ok "run-native-cache"
+     (c1 = 0 && o1 = "kept\n" && c2 = 0 && o2 = "kept\n" && i1 > 0 && i1 = i2 && dsym = macos
+      && c3 = 0 && o3 = "changed\n" && n3 = 2 && c4 = 0 && o4 = "changed\n" && n4 = 2)
+     (sprintf "codes %d %d %d %d, out %S %S %S %S, inode %d then %d, dSYM %b, runs %d %d" c1 c2 c3 c4 o1 o2 o3 o4 i1 i2 dsym n3 n4));
   (* the examples' own tests, in both backends: the CRUD API's call its
      router directly, the operator's need no cluster *)
   List.iter
