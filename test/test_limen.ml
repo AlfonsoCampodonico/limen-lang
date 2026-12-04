@@ -15493,7 +15493,7 @@ fn main(root: Root) {
   Sys.remove (Filename.concat pdir "capp/limen.toml");
   let _, o, e = limen_cli [ "run"; Filename.concat pdir "capp/sqlmain.lmn" ] in
   ok "cli-no-foreign-no-warning" (o = "" && String.starts_with ~prefix:"panic: foreign: library `c` is not granted" e) (o ^ e);
-  List.iter (fun d -> try Unix.mkdir (Filename.concat pdir d) 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ()) [ "grants"; "grants/data"; "envy" ];
+  List.iter (fun d -> try Unix.mkdir (Filename.concat pdir d) 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ()) [ "grants"; "grants/data"; "envy"; "capsown" ];
   put "grants/data/a.txt" "hi";
   Unix.putenv "LIMEN_T_A" "a";
   Unix.putenv "LIMEN_T_B" "b";
@@ -15606,6 +15606,29 @@ fn main(root: Root) {
     ok "fn-field-caps-json" (code = 0 && Interp_util.find_sub o {|"callbacks_via":"Handlers.on_get"|} 0 <> None) (sprintf "code %d, out %S, err %S" code o e);
     Sys.remove f
   end);
+  (* limen caps lists the program's own functions, its modules' included;
+     --all adds the standard library's, --json has them all; the functions
+     the compiler writes for a JSON conversion (`json.to$1`) never show *)
+  put "capsown/main.lmn"
+    "use json\nuse util\n\nstruct Point {\n    x: Int,\n    y: Int,\n}\n\nfn main(root: Root) {\n    root.stdout.print(json.encode(Point { x: util.twice(1), y: 2 }))\n}\n";
+  put "capsown/util.lmn" "pub fn twice(n: Int) -> Int {\n    n * 2\n}\n";
+  let cown = Filename.concat pdir "capsown/main.lmn" in
+  let code, o, e = limen_cli [ "caps"; cown ] in
+  ok "caps-own" (code = 0 && o = "util.twice  pure\nmain        Root\n") (sprintf "code %d, out %S, err %S" code o e);
+  let generated o = String.contains o '$' in
+  let code, o, e = limen_cli [ "caps"; "--all"; cown ] in
+  ok "caps-all"
+    (code = 0
+    && Interp_util.find_sub ("\n" ^ o) "\njson.encode " 0 <> None
+    && Interp_util.find_sub ("\n" ^ o) "\nutil.twice " 0 <> None
+    && not (generated o))
+    (sprintf "code %d, out %S, err %S" code o e);
+  let code, o, e = limen_cli [ "caps"; cown; "--json" ] in
+  ok "caps-json-all" (code = 0 && Interp_util.find_sub o {|"name":"json.encode"|} 0 <> None && not (generated o)) (sprintf "code %d, out %S, err %S" code o e);
+  let code, o', _ = limen_cli [ "caps"; cown; "--all"; "--json" ] in
+  ok "caps-json-with-all" (code = 0 && o' = o) o';
+  let code, _, e = limen_cli [ "caps"; cown; "--all"; "--all" ] in
+  ok "caps-usage" (code = 2 && String.starts_with ~prefix:"limen: caps takes one FILE" e) e;
   let code, _, e = limen_cli [ "run"; gexec; "--grant"; "exec=* -c" ] in
   ok "grants-exec-flag-bad" (code = 2 && Interp_util.find_sub e "exec grant" 0 <> None) (sprintf "code %d, err %S" code e);
   (* sqrt, not cbrt: a square root is correctly rounded everywhere (IEEE
