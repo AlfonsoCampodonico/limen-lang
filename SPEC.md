@@ -1458,6 +1458,7 @@ For a missing key with a default, write `m.get(k) ?? default`.
 | `map(f)` | `Option[U]` / `Result[U, E]`: the value inside passed through `f`; `None` or an `Err` unchanged |
 | `flat_map(f)` | the same, with `f` itself returning `Option[U]` / `Result[U, E]`: `parse(s).flat_map(check)` keeps the first error |
 | `map_error(f)` (Result) | `Result[T, F]`: the error passed through `f`, an `Ok` unchanged |
+| `ok()`, `err()` (Result) | `Option[T]` / `Option[E]`: the value inside an `Ok` or the error inside an `Err`, `None` otherwise: `json.from_value(v).ok()` |
 
 `map_error` was called `map_err`. The old name still works, with warning W0001 and a fix that renames it; it will be removed.
 
