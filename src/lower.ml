@@ -213,7 +213,7 @@ let instance g name (targs : (string * ty) list) =
 let lift g ~params ~ret ~body =
   g.counter <- g.counter + 1;
   let name = sprintf "wf_lift%d" g.counter in
-  g.out <- { I.fname = name; params; captures = []; is_closure = true; ret; body } :: g.out;
+  g.out <- { I.fname = name; params; captures = []; is_closure = true; borrowed = []; ret; body } :: g.out;
   name
 
 (* A top-level function or a variant constructor used as a value. *)
@@ -1149,7 +1149,7 @@ and apply f prep args ret_ty =
     f.scopes <- Hashtbl.create 8 :: f.scopes;
     List.iter2
       (fun n a ->
-        let ty = match a with I.V v | I.VDup v -> v.ty | I.AInt _ -> TInt | I.AFloat _ -> TFloat | I.ABool _ -> TBool | I.AUnit -> TUnit | I.AStr _ -> TStr in
+        let ty = match a with I.V v | I.VDup v | I.VB v -> v.ty | I.AInt _ -> TInt | I.AFloat _ -> TFloat | I.ABool _ -> TBool | I.AUnit -> TUnit | I.AStr _ -> TStr in
         let v = fresh_var n ty in
         emit f (I.Let (v, I.Atom a));
         bind f n v)
@@ -1214,7 +1214,7 @@ and lower_closure f ps body ty =
   let name = sprintf "wf_clo%d" f.g.counter in
   let caps = !(cf.caps) in
   f.g.out <-
-    { I.fname = name; params; captures = List.map snd caps; is_closure = true; ret = rt; body = List.rev cf.buf }
+    { I.fname = name; params; captures = List.map snd caps; is_closure = true; borrowed = []; ret = rt; body = List.rev cf.buf }
     :: f.g.out;
   tmp f ty (I.MkClosure (name, ty, List.map (fun ((o : I.var), _) -> I.V o) caps))
 
@@ -1402,7 +1402,7 @@ let lower_fn g c (d : fn_decl) env =
   in
   let a = lower_block_inner f d.fn_body in
   emit f (I.Return a);
-  { I.fname = c; params; captures = []; is_closure = false; ret; body = List.rev f.buf }
+  { I.fname = c; params; captures = []; is_closure = false; borrowed = []; ret; body = List.rev f.buf }
 
 let lower_program ?(tests = false) (user_items : item list) : I.program * gctx =
   Hashtbl.reset pure_fn_vars;

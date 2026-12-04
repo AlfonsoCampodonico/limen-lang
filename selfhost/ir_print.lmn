@@ -50,6 +50,7 @@ fn atom(a: ir.Atom) -> Str {
     match a {
         V(v) => var(v),
         VDup(v) => "dup " + var(v),
+        VB(v) => "borrow " + var(v),
         AInt(n) => "{n}",
         AFloat(x) => floats.hex(x),
         ABool(b) => "{b}",
@@ -302,7 +303,9 @@ pub fn program(files: List[diag.Source], p: ir.Program, libs: List[Str]) -> List
         slot = next
         let caps = if f.captures.is_empty() { "" } else { " captures(" + f.captures.map(var_decl).join(", ") + ")" }
         let params = f.params.map(|v| (if v.by_ref { "mut " } else { "" }) + var_decl(v))
-        out.push("fn {f.fname}({params.join(", ")}) -> {show(f.ret)}{if f.is_closure { " closure" } else { "" }}{caps}")
+        let lent = (f.params + f.captures).filter(|v| f.borrowed.contains(v.id))
+        let borrows = if lent.is_empty() { "" } else { " borrows(" + lent.map(var).join(", ") + ")" }
+        out.push("fn {f.fname}({params.join(", ")}) -> {show(f.ret)}{if f.is_closure { " closure" } else { "" }}{caps}{borrows}")
         let pr = Printer { files, plan, loops: 0, uniq: [] }
         let (lines, _) = pr.block(out, "  ", f.body)
         out = lines

@@ -438,7 +438,7 @@ fn stmt(mut self: Ev, mut env: Map[Int, eval_value.Value], s: ir.Stmt) -> Flow {
 
 fn atom(env: Map[Int, eval_value.Value], a: ir.Atom) -> eval_value.Value {
     match a {
-        V(v) | VDup(v) => env[v.id],
+        V(v) | VDup(v) | VB(v) => env[v.id],
         AInt(n) => VInt(n),
         AFloat(x) => VFloat(x),
         ABool(b) => VBool(b),
