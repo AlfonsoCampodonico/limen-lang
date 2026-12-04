@@ -5587,6 +5587,20 @@ fn main(root: Root) -> Result[(), IoError] {
     "use json\n\nfn main(root: Root) {\n    for s in [\"\\{\\\"a\\\": [1, 2.5e1, \\\"\\\\u0041\\\"]\\}\", \"[1 2]\", \"\\\"\\\\x\\\"\"] {\n        match json.parse(s) {\n            Ok(v) => root.stdout.print(json.stringify(v)),\n            Err(e) => root.stdout.print(e),\n        }\n    }\n}\n"
     "{\"a\":[1,25,\"A\"]}\nexpected `,` or `]` at byte 3\nexpected a valid escape at byte 1\n";
 
+  (* json.quote escapes the quote, the backslash and control characters, and
+     leaves other bytes (UTF-8 included) as they are *)
+  out "std-json-quote"
+    {v|use json
+fn main(root: Root) {
+    let out = root.stdout
+    for s in ["", "plain", "say \"hi\"", "a\\b", "line\nnext\r\ttab", "\u{1}\u{1f}", "é ✓ 😀", "\"\\\""] {
+        out.print(json.quote(s))
+    }
+    out.print(json.stringify(json.Obj([json.field("k\"ey", json.Str("v\\al\n"))])))
+}
+|v}
+    "\"\"\n\"plain\"\n\"say \\\"hi\\\"\"\n\"a\\\\b\"\n\"line\\nnext\\r\\ttab\"\n\"\\u0001\\u001f\"\n\"é ✓ 😀\"\n\"\\\"\\\\\\\"\"\n{\"k\\\"ey\":\"v\\\\al\\n\"}\n";
+
   (* RFC 8259 numbers only, nothing out of Float's range, no inf or nan
      written, and every number written so it reads back the same *)
   out "std-json-numbers"
