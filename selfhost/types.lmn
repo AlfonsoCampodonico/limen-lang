@@ -348,24 +348,96 @@ fn unify_all(self: Subst, xs: List[Ty], ys: List[Ty]) -> (Bool, Subst) {
 
 // `t` with the type parameters of `env` replaced by their types.
 pub fn subst(self: Subst, env: List[(Str, Ty)], t: Ty) -> Ty {
-    let all = |ts: List[Ty]| ts.map(|x| self.subst(env, x))
-    match self.repr(t) {
-        TParam(n) => match env.find(|p| p.0 == n) {
-            Some(p) => p.1,
-            None => TParam(n),
+    self.subst_changed(env, t) ?? t
+}
+
+// `subst`, or None when that gives `t` itself: what does not change is
+// kept, not built again, since the checker substitutes into every type
+// it looks up.
+fn subst_changed(self: Subst, env: List[(Str, Ty)], t: Ty) -> Option[Ty] {
+    match t {
+        TVar(v) => match self.links.get(v) {
+            Some(linked) => Some(self.subst(env, linked)),
+            None => None,
         },
-        TList(a) => TList(self.subst(env, a)),
-        TArray(a, n) => TArray(self.subst(env, a), self.subst(env, n)),
-        TDyn(i, xs) => TDyn(i, all(xs)),
-        TChan(a) => TChan(self.subst(env, a)),
-        TShared(a) => TShared(self.subst(env, a)),
-        TMap(k, v) => TMap(self.subst(env, k), self.subst(env, v)),
-        TGroup(a) => TGroup(self.subst(env, a)),
-        TFn(ps, r) => TFn(all(ps), self.subst(env, r)),
-        TMut(a) => TMut(self.subst(env, a)),
-        TNamed(n, args) => TNamed(n, all(args)),
-        other => other,
+        TParam(n) => {
+            for p in env {
+                if p.0 == n {
+                    return Some(p.1)
+                }
+            }
+            None
+        },
+        TList(a) => match self.subst_changed(env, a) {
+            Some(x) => Some(TList(x)),
+            None => None,
+        },
+        TArray(a, n) => {
+            let a2 = self.subst_changed(env, a)
+            let n2 = self.subst_changed(env, n)
+            if a2.is_none() && n2.is_none() { None } else { Some(TArray(a2 ?? a, n2 ?? n)) }
+        },
+        TDyn(i, xs) => match self.subst_all(env, xs) {
+            Some(ys) => Some(TDyn(i, ys)),
+            None => None,
+        },
+        TChan(a) => match self.subst_changed(env, a) {
+            Some(x) => Some(TChan(x)),
+            None => None,
+        },
+        TShared(a) => match self.subst_changed(env, a) {
+            Some(x) => Some(TShared(x)),
+            None => None,
+        },
+        TMap(k, v) => {
+            let k2 = self.subst_changed(env, k)
+            let v2 = self.subst_changed(env, v)
+            if k2.is_none() && v2.is_none() { None } else { Some(TMap(k2 ?? k, v2 ?? v)) }
+        },
+        TGroup(a) => match self.subst_changed(env, a) {
+            Some(x) => Some(TGroup(x)),
+            None => None,
+        },
+        TFn(ps, r) => {
+            let ps2 = self.subst_all(env, ps)
+            let r2 = self.subst_changed(env, r)
+            if ps2.is_none() && r2.is_none() { None } else { Some(TFn(ps2 ?? ps, r2 ?? r)) }
+        },
+        TMut(a) => match self.subst_changed(env, a) {
+            Some(x) => Some(TMut(x)),
+            None => None,
+        },
+        TNamed(n, args) => match self.subst_all(env, args) {
+            Some(ys) => Some(TNamed(n, ys)),
+            None => None,
+        },
+        _ => None,
     }
+}
+
+// `subst_changed` over a list.
+fn subst_all(self: Subst, env: List[(Str, Ty)], ts: List[Ty]) -> Option[List[Ty]] {
+    let mut out: List[Ty] = []
+    let mut changed = false
+    let mut i = 0
+    for x in ts {
+        match self.subst_changed(env, x) {
+            Some(y) => {
+                if !changed {
+                    out = ts.take(i)
+                    changed = true
+                }
+                out.push(y)
+            },
+            None => {
+                if changed {
+                    out.push(x)
+                }
+            },
+        }
+        i = i + 1
+    }
+    if changed { Some(out) } else { None }
 }
 
 fn add_cap(c: Str, acc: List[Str]) -> List[Str] {

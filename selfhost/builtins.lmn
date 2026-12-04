@@ -226,6 +226,36 @@ fn cap_methods(c: Str, io: types.Ty) -> List[Method] {
     }
 }
 
+// What a type's method table depends on: a key for the table, the type
+// with its parts replaced by the parameters `#0`, `#1`, ..., and those
+// parts; None for a type with no built-in methods. The checker keeps each
+// table, made once from the type with parameters (and `#u` for the new
+// type variable), and gives a method its types by substitution
+// (env.State.find_builtin).
+pub fn shape(t: types.Ty) -> Option[(Str, types.Ty, List[(Str, types.Ty)])] {
+    let p0 = TParam("#0")
+    let p1 = TParam("#1")
+    match t {
+        TStr => Some(("Str", t, [])),
+        TBytes => Some(("Bytes", t, [])),
+        TInt => Some(("Int", t, [])),
+        TFixed(sg, n) => Some(("Fixed {sg} {n}", t, [])),
+        TFloat => Some(("Float", t, [])),
+        TBool => Some(("Bool", t, [])),
+        TAtomic => Some(("Atomic", t, [])),
+        TCap(c) => Some(("Cap " + c, t, [])),
+        TNamed("IoError", []) => Some(("IoError", t, [])),
+        TList(a) => Some(("List", TList(p0), [("#0", a)])),
+        TMap(k, v) => Some(("Map", TMap(p0, p1), [("#0", k), ("#1", v)])),
+        TArray(a, n) => Some(("Array", TArray(p0, p1), [("#0", a), ("#1", n)])),
+        TNamed("Option", [a]) => Some(("Option", types.opt(p0), [("#0", a)])),
+        TNamed("Result", [a, e]) => Some(("Result", types.res(p0, p1), [("#0", a), ("#1", e)])),
+        TChan(a) => Some(("Chan", TChan(p0), [("#0", a)])),
+        TShared(a) => Some(("Shared", TShared(p0), [("#0", a)])),
+        _ => None,
+    }
+}
+
 pub fn find(t: types.Ty, u: types.Ty, name: Str) -> Option[Method] {
     methods(t, u).find(|x| x.name == name)
 }
