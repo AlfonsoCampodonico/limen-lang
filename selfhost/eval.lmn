@@ -245,7 +245,7 @@ fn call(mut self: Ev, name: Str, args: List[eval_value.Value], caps: List[eval_v
     }
     let mut env: Map[Int, eval_value.Value] = map()
     for (p, v) in f.params.zip(args) {
-        env[p.id] = v
+        env[p.id] = fit(p.ty, v)
     }
     for (p, v) in f.captures.zip(caps) {
         env[p.id] = v
@@ -344,7 +344,7 @@ fn exec(mut self: Ev, mut env: Map[Int, eval_value.Value], ss: List[ir.Stmt]) ->
             Let(v, Call(f, args)) | Init(v, Call(f, args)) | Set(v, Call(f, args), _) => {
                 match self.call(f, atoms(env, args), []).0 {
                     Ok(x) => {
-                        env[v.id] = x
+                        env[v.id] = fit(v.ty, x)
                     },
                     Err(e) => {
                         flow = e
@@ -381,7 +381,7 @@ fn stmt(mut self: Ev, mut env: Map[Int, eval_value.Value], s: ir.Stmt) -> Flow {
     match s {
         Let(v, r) | Init(v, r) | Set(v, r, _) => match self.rhs(mut env, v.ty, r) {
             Ok(x) => {
-                env[v.id] = x
+                env[v.id] = fit(v.ty, x)
                 Next
             },
             Err(f) => f,
@@ -433,6 +433,16 @@ fn stmt(mut self: Ev, mut env: Map[Int, eval_value.Value], s: ir.Stmt) -> Flow {
         },
         Scope(..) => panic("eval: a group body"),
         _ => Next,
+    }
+}
+
+// A value as a variable of type `t` holds it: an integer literal given to
+// an unsigned variable is that type's bits (VUInt), as anything working
+// one out gives.
+fn fit(t: types.Ty, v: eval_value.Value) -> eval_value.Value {
+    match (t, v) {
+        (TFixed(false, _), VInt(n)) => VUInt(n),
+        _ => v,
     }
 }
 
@@ -781,7 +791,8 @@ fn bin(self: Ev, op: ast.BinOp, ty: types.Ty, a: eval_value.Value, b: eval_value
                 Mod => if eval_value.int_of(b) == 0 { Err(self.panic_at("division by zero", sp)) } else { w(x % y) },
                 Shl => if eval_value.int_of(b) < 0 || eval_value.int_of(b) >= bits { Ok(VUInt(0)) } else { w(x << y) },
                 Shr => if eval_value.int_of(b) < 0 || eval_value.int_of(b) >= bits { Ok(VUInt(0)) } else { w(x >> y) },
-                _ => Ok(VBool(compare(op, eval_value.cmp(a, b)))),
+                // either side can be a VInt (an integer literal): compare the bits unsigned
+                _ => Ok(VBool(compare(op, if x < y { -1 } else if x > y { 1 } else { 0 }))),
             }
         },
         TStr => match op {
@@ -914,7 +925,7 @@ fn show_into(self: Ev, mut out: List[Str], v: eval_value.Value, t: types.Ty, top
     match (t, v) {
         (TInt, VInt(n)) => out.push("{n}"),
         (TFixed(true, _), VInt(n)) => out.push("{n}"),
-        (TFixed(false, bits), VUInt(n)) => out.push(eval_prims.uint_text(n, bits)),
+        (TFixed(false, bits), VUInt(n)) | (TFixed(false, bits), VInt(n)) => out.push(eval_prims.uint_text(n, bits)),
         (TFloat, VFloat(x)) => out.push("{x}"),
         (TBool, VBool(b)) => out.push("{b}"),
         (TUnit, _) => out.push("()"),
