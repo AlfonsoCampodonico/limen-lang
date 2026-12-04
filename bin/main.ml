@@ -515,11 +515,8 @@ let cmd_run_native file grant_args prog_args =
   let grant_args = toml_grants file @ grant_args in
   warn_foreign (parse_grants grant_args);
   let items = checked file in
-  let exe = native_exe () in
   Lower.lines := true;
-  (match Native.build ~flags:Native.dev_flags items exe with
-   | Ok () -> ()
-   | Error m -> prerr_string (Native.cc_failed m); exit 1);
+  let exe = match Native.run_build items with Ok exe -> exe | Error m -> prerr_string (Native.cc_failed m); exit 1 in
   let args =
     List.concat_map
       (fun g ->
