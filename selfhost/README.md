@@ -223,3 +223,15 @@ compares the two compilers on a package that depends on a local repository:
 fetching by tag and by commit, the lock, a changed cache, a lost cache, a
 malformed lock, a missing tag and a missing commit.
 
+## The compiler as one C file
+
+`dev/compiler-c.sh` writes this compiler as one C file (`c OUT.c`, from the
+OCaml compiler; about 19 MB) and builds it with nothing but a C compiler
+and libm (`bin C_FILE EXE`, `.c` or `.c.gz`, about a minute). `check EXE
+C_FILE` asks the binary to emit its own C from `selfhost/` again (it must
+be the C it was built from: the fixed point) and to check, build and run
+a program. A release ships the C as `limen-VERSION.c.gz` and, beside
+`bin/limen`, `bin/limen-compiler` built from it on each platform. CI writes
+the C on Linux and builds and checks it on Linux and macOS machines with no
+OCaml (the `compiler-c` and `from-c` jobs). The C is not in the repository:
+it is a build product, like the binaries.

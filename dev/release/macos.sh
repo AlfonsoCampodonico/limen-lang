@@ -4,9 +4,13 @@
 # OpenSSL is linked statically, from Homebrew's openssl@3, so the binary
 # runs on a Mac without Homebrew; it then trusts the system's certificate
 # bundle. Native programs that use TLS still need OpenSSL installed.
+# bin/limen-compiler is built from dist-release/limen-VERSION.c.gz (the
+# self-hosted compiler as C, written by release.sh) with only cc.
 set -e
 cd "$(dirname "$0")/../.."
 v="${1:?version}"
+c="dist-release/limen-$v.c.gz"
+[ -s "$c" ] || { echo "macos.sh: no $c; write it first: sh dev/compiler-c.sh c dist-release/limen-$v.c && gzip -9 -n dist-release/limen-$v.c" >&2; exit 1; }
 ssl="${LIMEN_OPENSSL:-$(brew --prefix openssl@3)}"
 LIMEN_OPENSSL="$ssl" LIMEN_OPENSSL_STATIC=1 dune build --root . --profile release bin/main.exe
 if otool -L _build/default/bin/main.exe | grep -q -i ssl; then
@@ -16,6 +20,8 @@ d=$(mktemp -d)
 mkdir -p "$d/limen-$v/bin" dist-release
 install -m 0755 _build/default/bin/main.exe "$d/limen-$v/bin/limen"
 strip "$d/limen-$v/bin/limen"
+sh dev/compiler-c.sh bin "$c" "$d/limen-$v/bin/limen-compiler"
+strip "$d/limen-$v/bin/limen-compiler"
 cp LICENSE-MIT LICENSE-APACHE "$d/limen-$v/"
 tar -C "$d" -czf "dist-release/limen-$v-macos-arm64.tar.gz" "limen-$v"
 rm -rf "$d"

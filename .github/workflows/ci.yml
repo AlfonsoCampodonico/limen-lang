@@ -101,3 +101,54 @@ jobs:
           ./_build/default/fuzz/front/fuzz_front.exe --seed ${{ github.run_number }} --count 2000 --selfhost $PWD/tsc --exact $PWD/$L \
             examples selfhost/tests fuzz src/std bench | tee fz.log
           grep -q ", 0 problems" fz.log
+
+
+  # The compiler as one C file (dev/compiler-c.sh), as a release ships it:
+  # written once here, then built below on machines without OCaml.
+  compiler-c:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: "5.3"
+
+      - name: Dune
+        run: opam install -y dune
+
+      - name: Write the C
+        run: |
+          DUNE_ROOT=$PWD opam exec -- sh dev/compiler-c.sh c limen-compiler.c
+          gzip -9 -n limen-compiler.c
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compiler-c
+          path: limen-compiler.c.gz
+          retention-days: 7
+
+  # Building Limen needs only a C compiler: the C from the test job, built
+  # with cc and nothing else, must emit that same C from selfhost/ (the
+  # fixed point) and build and run a program.
+  from-c:
+    needs: compiler-c
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-c
+
+      - name: Build with only cc
+        run: sh dev/compiler-c.sh bin limen-compiler.c.gz limen-compiler
+
+      - name: Fixed point, check, build, run
+        run: sh dev/compiler-c.sh check limen-compiler limen-compiler.c.gz

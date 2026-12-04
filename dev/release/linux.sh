@@ -4,6 +4,10 @@
 set -e
 cd "$(dirname "$0")/../.."
 v="${1:?version}"
+# the self-hosted compiler as C (release.sh writes it), which the container
+# builds into limen-compiler with only cc
+c="dist-release/limen-$v.c.gz"
+[ -s "$c" ] || { echo "linux.sh: no $c; write it first: sh dev/compiler-c.sh c dist-release/limen-$v.c && gzip -9 -n dist-release/limen-$v.c" >&2; exit 1; }
 archs="${2:-arm64 amd64}"
 mkdir -p dist-release
 for a in $archs; do
