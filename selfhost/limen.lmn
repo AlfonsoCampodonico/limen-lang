@@ -1,6 +1,6 @@
-// The compiler, written in Limen: `check`, `caps` and `build` as the
-// OCaml compiler's bin/main.ml has them, with the same output and exit
-// codes. `build --tests` builds the test binary `limen test --native`
+// The compiler, written in Limen: `check`, `caps`, `build`, `fmt` and
+// `doc` as the OCaml compiler's bin/main.ml has them, with the same output
+// and exit codes. `build --tests` builds the test binary `limen test --native`
 // runs instead (`PROGRAM N` runs test N), which with `--emit-c` gives its
 // C, as selfhost/cdump does for the OCaml compiler.
 //
@@ -22,6 +22,7 @@ use cgen
 use derive
 use diag
 use disk
+use doc
 use eval
 use eval_value
 use fmt
@@ -165,6 +166,40 @@ fn main(root: Root) -> Int {
                 return die_usage(err, "fmt needs at least one FILE")
             }
             fmt_cmd(cx, files, mode)
+        },
+        ["doc", ..rest] => {
+            let mut srcs: List[Str] = []
+            let mut std = false
+            let mut all = false
+            let mut html = false
+            let mut target: Option[Str] = None
+            let mut i = 0
+            while i < rest.len() {
+                let a = rest[i]
+                if a == "--std" {
+                    std = true
+                } else if a == "--all" {
+                    all = true
+                } else if a == "--html" {
+                    html = true
+                } else if a == "-o" {
+                    if i + 1 >= rest.len() {
+                        return die_usage(err, "-o needs a file")
+                    }
+                    target = Some(rest[i + 1])
+                    i = i + 1
+                } else if a.len() > 1 && a.starts_with("-") {
+                    return die_usage(err, "unknown doc option " + a)
+                } else {
+                    srcs.push(a)
+                }
+                i = i + 1
+            }
+            let srcs = if std { srcs + doc.std_names() } else { srcs }
+            if srcs.is_empty() {
+                return die_usage(err, "doc needs a FILE, a standard library module name, or --std")
+            }
+            doc_cmd(cx, srcs, all, html, target)
         },
         [] | ["-h"] | ["--help"] | ["help"] => {
             cx.out.write(usage())
@@ -576,6 +611,42 @@ fn fmt_cmd(cx: Ctx, files: List[Str], mode: Str) -> Int {
         return 1
     }
     0
+}
+
+// `doc FILE|MODULE...`: Markdown, or with `html` one static page, from
+// the doc comments of each file or standard library module
+// (selfhost/doc.lmn), on stdout or into `target`. A module that cannot be
+// read stops it with status 2; one that does not parse, with its error and
+// status 1.
+fn doc_cmd(cx: Ctx, srcs: List[Str], all: Bool, html: Bool, target: Option[Str]) -> Int {
+    let mut mods: List[doc.ModuleDoc] = []
+    for a in srcs {
+        match doc.load(cx.fs, cx.place, all, a) {
+            Ok(m) => mods.push(m),
+            Err(Unreadable(m)) => {
+                cx.err.print("limen: " + m)
+                return 2
+            },
+            Err(Unparsable(d)) => {
+                cx.err.write(d)
+                return 1
+            },
+        }
+    }
+    let text = if html { doc.html(mods) } else { doc.markdown(mods) }
+    match target {
+        Some(o) => match cx.fs.write(cx.place.locate(o), text) {
+            Ok(_) => 0,
+            Err(e) => {
+                cx.err.print("limen: {o}: {e}")
+                2
+            },
+        },
+        None => {
+            cx.out.write(text)
+            0
+        },
+    }
 }
 
 // A file's text, or why it cannot be read as OCaml's Sys_error says it.

@@ -4334,9 +4334,9 @@ bench "boom" {
     (sprintf "%d %S" code o);
   let code, o, _ = cli [ "test"; table_file; "--run"; "nothing like this" ] in
   ok "cli-test-run-none" (code = 0 && o = "no tests match\n") o;
-  (* check, caps, build, fmt and mcp go to the compiler written in Limen when
-     there is one (bin/main.ml's hand_off): a stand-in that prints what it was
-     given shows the arguments, the grants, PWD and that its exit status is
+  (* check, caps, build, fmt, doc and mcp go to the compiler written in Limen
+     when there is one (bin/main.ml's hand_off): a stand-in that prints what it
+     was given shows the arguments, the grants, PWD and that its exit status is
      limen's; LIMEN_COMPILER=ocaml and usage errors stay in limen. mcp also
      gets /bin/sh and, in LIMEN_BIN, the limen that runs agents' programs *)
   if selected "cli-routed" then begin
@@ -4361,7 +4361,7 @@ bench "boom" {
       (fun args ->
         let code, o, _ = routed via args in
         ok ("cli-routed " ^ String.concat " " args) (code = 7 && o = handed args) (sprintf "%d %S" code o))
-      [ [ "check"; "a.lmn" ]; [ "check"; "--json"; "a.lmn" ]; [ "caps"; "a.lmn"; "--json" ]; [ "build"; "a.lmn"; "-o"; "out"; "--emit-c" ]; [ "fmt"; "a.lmn" ]; [ "fmt"; "--check"; "a.lmn"; "b.lmn" ]; [ "fmt"; "a.lmn"; "--write" ] ];
+      [ [ "check"; "a.lmn" ]; [ "check"; "--json"; "a.lmn" ]; [ "caps"; "a.lmn"; "--json" ]; [ "build"; "a.lmn"; "-o"; "out"; "--emit-c" ]; [ "fmt"; "a.lmn" ]; [ "fmt"; "--check"; "a.lmn"; "b.lmn" ]; [ "fmt"; "a.lmn"; "--write" ]; [ "doc"; "a.lmn" ]; [ "doc"; "--std"; "--html"; "-o"; "out.html" ]; [ "doc"; "json"; "--all" ] ];
     let code, o, _ = routed via [ "mcp" ] in
     let want = sprintf "PWD=%s GIT_TERMINAL_PROMPT=0\nLIMEN_BIN=%s\n%s %s\n" dir (Unix.realpath cli_exe) (String.sub grants 0 (String.length grants - 3)) "--grant exec=/bin/sh -- mcp" in
     ok "cli-routed mcp" (code = 7 && o = want) (sprintf "%d %S" code o);
@@ -4371,6 +4371,11 @@ bench "boom" {
     ok "cli-routed-usage" (code = 2 && String.starts_with ~prefix:"limen: build needs a FILE" e) e;
     let code, _, e = routed via [ "fmt"; "--check" ] in
     ok "cli-routed-usage-fmt" (code = 2 && String.starts_with ~prefix:"limen: fmt needs at least one FILE" e) e;
+    List.iter
+      (fun (args, prefix) ->
+        let code, _, e = routed via args in
+        ok ("cli-routed-usage " ^ String.concat " " args) (code = 2 && String.starts_with ~prefix e) e)
+      [ ([ "doc"; "--all" ], "limen: doc needs a FILE"); ([ "doc"; "a.lmn"; "-o" ], "limen: -o needs a file"); ([ "doc"; "--bogus"; "a.lmn" ], "limen: unknown doc option --bogus") ];
     let code, o, _ = routed via [ "explain"; "E0201" ] in
     ok "cli-routed-other" (code = 0 && String.starts_with ~prefix:"E0201: " o) o;
     Out_channel.with_open_bin (Filename.concat dir "a.lmn") (fun oc -> output_string oc "fn main() {}\n");

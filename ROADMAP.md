@@ -313,7 +313,9 @@ kubeconfig.
   code: `fmt` moves to Limen first (text in, text out over the parser
   the self-hosted compiler already has; done: `limen fmt` runs in
   `limen-compiler`, `selfhost/fmt.lmn`, and `check.sh` compares it with
-  the OCaml formatter on every file), then `doc`, then the MCP server
+  the OCaml formatter on every file), then `doc` (done: `selfhost/doc.lmn`
+  writes the same Markdown and HTML as `src/doc.ml`, compared on every
+  file, `--std` and the book), then the MCP server
   (done: `limen mcp` runs in `limen-compiler`, `selfhost/mcp.lmn`, with
   type-at, references and rename ported over the self-hosted checker,
   and `check.sh` sends both servers the same requests) and the package
