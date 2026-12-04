@@ -448,7 +448,7 @@ fn fit(t: types.Ty, v: eval_value.Value) -> eval_value.Value {
 
 fn atom(env: Map[Int, eval_value.Value], a: ir.Atom) -> eval_value.Value {
     match a {
-        V(v) | VDup(v) => env[v.id],
+        V(v) | VDup(v) | VB(v) => env[v.id],
         AInt(n) => VInt(n),
         AFloat(x) => VFloat(x),
         ABool(b) => VBool(b),
