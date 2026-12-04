@@ -64,13 +64,13 @@ fn grant_kinds() -> List[Str] {
 }
 
 // what `caps` can grant a dependency
-fn cap_grants() -> List[Str] {
+pub fn cap_grants() -> List[Str] {
     ["net", "fs", "listen", "stdout", "stderr", "clock", "rand", "stdin", "env", "exec"]
 }
 
 // ---------- the TOML subset ----------
 
-enum Value {
+pub enum Value {
     VStr(Str),
     VArr(List[Str]),
     VTable(List[(Str, Value)]),
@@ -78,14 +78,14 @@ enum Value {
 
 // A table of the file: its name ("" for the keys before the first header),
 // whether it was written [[name]], its header's span, and its keys.
-struct Table {
+pub struct Table {
     name: Str,
     array: Bool,
     span: ast.Span,
     keys: List[Key],
 }
 
-struct Key {
+pub struct Key {
     name: Str,
     value: Value,
     // from the key to the end of its value
@@ -264,7 +264,7 @@ fn value(self: Reader) -> Read[Value] {
     }
 }
 
-fn tables(file: Int, src: Str) -> Result[List[Table], diag.Diag] {
+pub fn tables(file: Int, src: Str) -> Result[List[Table], diag.Diag] {
     let mut r = Reader { src, bytes: src.bytes(), pos: 0, file }
     let mut done: List[Table] = []
     let mut cur = Table { name: "", array: false, span: r.span(0, 0), keys: [] }
@@ -586,7 +586,7 @@ fn exec_grant_ok(g: Str) -> Bool {
 
 // A URL that is safe to hand to `git clone`: no `-` in front (an option to
 // git) and no `transport::address`, which can run commands.
-fn git_url_ok(u: Str) -> Bool {
+pub fn git_url_ok(u: Str) -> Bool {
     let bs = u.bytes()
     if u == "" || u.starts_with("-") || bs.any(|c| c <= 32 || c >= 127) || u.contains("::") {
         return false
@@ -601,10 +601,10 @@ fn git_url_ok(u: Str) -> Bool {
     }
 }
 
-fn tag_ok(t: Str) -> Bool {
+pub fn tag_ok(t: Str) -> Bool {
     t != "" && !t.starts_with("-") && !t.bytes().any(|c| c <= 32 || c == 127)
 }
 
-fn commit_ok(c: Str) -> Bool {
+pub fn commit_ok(c: Str) -> Bool {
     c.len() >= 7 && c.len() <= 64 && c.bytes().all(|b| (b >= 48 && b <= 57) || (b >= 97 && b <= 102))
 }

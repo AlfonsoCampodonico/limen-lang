@@ -32,6 +32,7 @@ use native
 use own
 use prelude
 use pure
+use registry
 use rename
 use sources
 use typecheck
@@ -110,6 +111,12 @@ fn main(root: Root) -> Int {
         ["caps", file] => caps_of(cx, file),
         ["check", file, "--json"] | ["check", "--json", file] => check_json(cx, file),
         ["caps", file, "--json"] | ["caps", "--json", file] => caps_json(cx, file),
+        ["search", ..words] => registry.search(index_cx(cx, root.env), words),
+        ["add", spec] => registry.add(index_cx(cx, root.env), spec),
+        ["add", ..] => die_usage(err, "add takes one NAME or NAME@VERSION"),
+        ["index", "entry"] => registry.entry(index_cx(cx, root.env), place.absolute(place.cwd)),
+        ["index", "entry", dir] => registry.entry(index_cx(cx, root.env), dir),
+        ["index", ..] => die_usage(err, "index takes `entry`, and optionally the package's directory"),
         ["eval", file] => eval_cmd(cx, root, file, []),
         ["eval", file, "--", ..xs] => eval_cmd(cx, root, file, xs),
         ["build", ..rest] => {
@@ -179,9 +186,13 @@ fn where_am_i(fs: Fs, env: Env) -> Result[disk.Place, Str] {
 // Load and check `file` as the OCaml compiler's Modules.load_and_check
 // does, with the capability checks.
 fn front(fs: Fs, place: disk.Place, file: Str, git: gitdeps.Git) -> Front {
+    checked(fs, place, loader.load(fs, sources.std(), place, file, Some(git)))
+}
+
+// The loaded program `p` checked, as `front` checks it.
+fn checked(fs: Fs, place: disk.Place, p: loader.Program) -> Front {
     let std = sources.std()
     let methods = std.get("methods.lmn") ?? ""
-    let p = loader.load(fs, std, place, file, Some(git))
     if !p.diags.is_empty() {
         return Front { loaded: p, checked: None, files: p.files, errors: p.diags.filter(|d| !d.warning), warnings: p.diags.filter(|d| d.warning), all: p.diags }
     }
@@ -221,6 +232,23 @@ fn front(fs: Fs, place: disk.Place, file: Str, git: gitdeps.Git) -> Front {
     // the errors, then the loading warnings, then the checker's
     let diags = found.filter(|d| !d.warning) + p.warnings + found.filter(|d| d.warning)
     Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags }
+}
+
+// What the package index commands work with (selfhost/registry.lmn). A
+// package is checked as `limen check` checks a program, but only against
+// the standard library's limen.toml: the one examine writes just says
+// where the packages are.
+fn index_cx(cx: Ctx, env: Env) -> registry.Ctx {
+    let (fs, place, git) = (cx.fs, cx.place, cx.git)
+    let check = |main: Str| {
+        let p = loader.load(fs, sources.std(), place, main, Some(git))
+        let f = checked(fs, place, { p with manifest: None })
+        if !f.errors.is_empty() {
+            return Err(f.errors.map(|d| d.render(f.files)).join(""))
+        }
+        Ok(registry.Examined { items: f.loaded.items, infos: f.checked.map(|c| c.infos) ?? [], packages: f.loaded.packages })
+    }
+    registry.Ctx { out: cx.out, err: cx.err, fs, place, git, index: env.get("LIMEN_INDEX") ?? "", tmp: env.get("TMPDIR") ?? "/tmp", check }
 }
 
 // Load `file`, saying what is wrong with it: the warnings, then (when

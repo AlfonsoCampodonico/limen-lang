@@ -309,7 +309,10 @@ kubeconfig.
   `bin/limen-compiler` beside `bin/limen`, and `limen` hands `check`,
   `caps` and `build` to it (`LIMEN_COMPILER=ocaml` keeps them in
   `limen`). The self-hosted compiler fetches git dependencies and keeps
-  limen.lock as the OCaml one does. Decided, for the rest of the OCaml
+  limen.lock as the OCaml one does. The package index commands moved
+  too: `limen` hands `search`, `add` and `index entry` to it, with the
+  same output and the same edits to limen.toml and limen.lock
+  (`selfhost/registry.lmn`). Decided, for the rest of the OCaml
   code: `fmt` moves to Limen first (text in, text out over the parser
   the self-hosted compiler already has), then `doc`, then the MCP server
   and the package index commands; `run` becomes a native development

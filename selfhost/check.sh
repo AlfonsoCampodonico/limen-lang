@@ -20,7 +20,8 @@
 # book's examples when the book is checked out next to this repository
 # (or at $LIMEN_BOOK). With the book there, it also checks that the design
 # copied from it into src/design (dev/design_sync.py) is still the same.
-# Then git dependencies, fetched from a local repository by both compilers.
+# Then git dependencies, fetched from a local repository by both compilers,
+# and the package index commands (search, add, index entry) on a local index.
 # Last, with a wasm32-wasip1 toolchain, the compiler built to WebAssembly
 # (dev/wasm/build.sh) gives the JSON this one does (dev/wasm/check.sh).
 set -e
@@ -514,6 +515,157 @@ if [ -n "$(ls "$gw/cache-got/git" | grep '^tmp-')" ]; then
 fi
 echo "$((git_n - git_bad))/$git_n git dependency cases give the same results"
 [ "$git_bad" -eq 0 ] || failed=1
+# The package index (selfhost/registry.lmn against src/registry.ml): an
+# index directory and git repositories made here. `index entry` on a
+# package with a limen.toml, a pure one, one with no remote, one that calls
+# C, one that does not check and the ones it refuses; `search` on a
+# directory, a file, a git repository and the hosted index (git's insteadOf
+# points it at the local one), with the errors; `add` with the latest and a
+# chosen version, into an existing limen.toml and a new one, and the ones it
+# refuses. Same output, errors, exit status, limen.toml and limen.lock; each
+# compiler has a cache and programs of its own.
+rw="$out/registry"
+mkdir -p "$rw/index" "$rw/plain"
+rg() {
+  r=$1
+  shift
+  git -C "$rw/$r" -c user.name=check -c user.email=check@limen "$@" > /dev/null 2>&1
+}
+# reg_case LABEL DIR ARGS...: both compilers in $rw/DIR, or in $rw/DIR-want
+# and $rw/DIR-got and then their limen.toml and limen.lock
+reg_case() {
+  label=$1 dir=$2
+  shift 2
+  for who in want got; do
+    d="$rw/$dir"
+    [ -d "$rw/$dir-$who" ] && d="$rw/$dir-$who"
+    if [ "$who" = want ]; then
+      (cd "$d" && LIMEN_CACHE="$rw/cache-want" "$limen_abs" "$@") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+    else
+      (cd "$d" && LIMEN_CACHE="$rw/cache-got" routed "$@") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+    fi
+    for f in limen.toml limen.lock; do
+      if [ "$d" != "$rw/$dir" ] && [ -f "$d/$f" ]; then
+        echo "--- $f" >> "$out/$who"
+        cat "$d/$f" >> "$out/$who"
+      fi
+    done
+    for f in "$out/$who" "$out/$who.err"; do
+      sed -e "s|-$who|-X|g" "$f" > "$f.s" && mv "$f.s" "$f"
+    done
+  done
+  reg_n=$((reg_n + 1))
+  same "package index: $label" || reg_bad=$((reg_bad + 1))
+}
+# reg_app NAME [LIMEN.TOML]: a program for each compiler
+reg_app() {
+  for who in want got; do
+    rm -rf "$rw/$1-$who"
+    mkdir -p "$rw/$1-$who"
+    if [ -n "$2" ]; then printf "$2" > "$rw/$1-$who/limen.toml"; fi
+  done
+}
+reg_n=0 reg_bad=0
+for r in color peek mover cfun broken rooty; do
+  mkdir -p "$rw/$r"
+  rg "$r" init -q
+done
+printf '[package]\nname = "color"\ndescription = "Colors for terminal output"\n' > "$rw/color/limen.toml"
+printf 'pub fn name() -> Str {\n    "red"\n}\n' > "$rw/color/color.lmn"
+rg color add -A
+rg color commit -qm one
+rg color tag v1.2.0
+rg color remote add origin "file://$rw/color"
+printf 'pub fn name() -> Str {\n    "red"\n}\n\npub fn red(out: Stdout, s: Str) {\n    out.print(s)\n}\n' > "$rw/color/color.lmn"
+reg_case "entry with uncommitted changes" color index entry
+rg color commit -qam two
+reg_case "entry with no tag" color index entry
+rg color tag v1.10.0
+reg_case "entry" color index entry
+(cd "$rw/color" && "$limen_abs" index entry > "$rw/index/color-1.10.0.toml" 2> /dev/null)
+rg color checkout -q v1.2.0
+reg_case "entry, pure" color index entry
+(cd "$rw/color" && "$limen_abs" index entry > "$rw/index/color-1.2.0.toml" 2> /dev/null)
+printf 'pub fn peek(fs: Fs) -> Bool {\n    fs.exists("x")\n}\n' > "$rw/peek/peek.lmn"
+mkdir -p "$rw/peek/sub"
+rg peek add -A
+rg peek commit -qm one
+rg peek tag v1
+reg_case "entry with no remote" peek index entry
+reg_case "entry of another directory" color index entry ../peek
+reg_case "entry below the top" peek/sub index entry
+reg_case "entry outside a repository" plain index entry
+reg_case "entry of no directory" plain index entry nowhere
+printf 'foreign "c" {\n    fn getpid() -> Int32\n}\n\npub fn pid(f: Foreign) -> Int {\n    getpid(f).to_int()\n}\n' > "$rw/cfun/cfun.lmn"
+rg cfun add -A
+rg cfun commit -qm one
+rg cfun tag v0.1.0
+reg_case "entry, calls C" cfun index entry
+printf 'pub fn f() -> Int {\n    "no"\n}\n' > "$rw/broken/broken.lmn"
+rg broken add -A
+rg broken commit -qm one
+rg broken tag v1
+reg_case "entry that does not check" broken index entry
+printf 'pub fn f(root: Root) {\n    root.stdout.print("hi")\n}\n' > "$rw/rooty/rooty.lmn"
+rg rooty add -A
+rg rooty commit -qm one
+rg rooty tag v1
+reg_case "entry that takes Root" rooty index entry
+printf '[[package]]\nname = "%s"\ngit = "file://%s/%s"\ntag = "%s"\ncommit = "%s"\ndescription = "%s"\ncaps = [%s]\n' \
+  peek "$rw" peek v1 "$(git -C "$rw/peek" rev-parse v1)" "Looks for a file" "" > "$rw/index/peek.toml"
+printf 'pub fn hi() -> Str {\n    "one"\n}\n' > "$rw/mover/mover.lmn"
+rg mover add -A
+rg mover commit -qm one
+rg mover tag v1
+printf '[[package]]\nname = "mover"\ngit = "file://%s/mover"\ntag = "v1"\ncommit = "%s"\ndescription = "Says hi"\n' "$rw" "$(git -C "$rw/mover" rev-parse v1)" > "$rw/index/mover.toml"
+printf 'pub fn hi() -> Str {\n    "two"\n}\n' > "$rw/mover/mover.lmn"
+rg mover commit -qam two
+rg mover tag -f v1
+printf '[[package]]\nname = "cfun"\ngit = "file://%s/cfun"\ntag = "v0.1.0"\ncommit = "%s"\ndescription = "The process id, from C"\ncaps = ["foreign"]\n' "$rw" "$(git -C "$rw/cfun" rev-parse v0.1.0)" > "$rw/index/cfun.toml"
+export LIMEN_INDEX="$rw/index"
+reg_case "search" plain search
+reg_case "search for words" plain search terminal COLORS
+reg_case "search for nothing there" plain search nothing-like-this
+reg_app app '[package]\nname = "app"\n\n[dependencies]\n\n[grants]\nenv = ["HOME"]\n'
+reg_case "add" app add color
+reg_case "add twice" app add color
+reg_app new
+reg_case "add a version to a new limen.toml" new add color@1.2.0
+reg_case "add a version not there" new add color@v9
+reg_case "add a package not there" new add nosuch
+reg_case "add one that uses more than listed" new add peek
+reg_case "add one whose tag moved" new add mover
+reg_app lib '[package]\nname = "lib"\n[grants]\nenv = ["HOME"]'
+reg_case "add one that calls C" lib add cfun
+printf '[[package]]\nname = "x"\ngit = "ftp://x"\ntag = "v1"\ncommit = "abcdef0"\n' > "$rw/bad.toml"
+for bad in '[package]\nname = "x"\n' '[[package]]\nname = "x"\ngit = "https://x"\ntag = "v1"\n' '[[package]]\nname = "x"\nhome = "y"\n' \
+  '[[package]]\nname = "X"\ngit = "https://x"\ntag = "v1"\ncommit = "abcdef0"\n' '[[package]]\nname = "x"\ngit = "https://x"\ntag = "v1"\ncommit = "abcdef0"\ncaps = ["root"]\n' \
+  '[[package]]\nname = "x"\ngit = "https://x"\ntag = "v1"\ncommit = "abcdef0"\n[[package]]\nname = "x"\ngit = "https://y"\ntag = "v1"\ncommit = "abcdef1"\n' '[[package]]\nname = 1\n'; do
+  printf "$bad" > "$rw/bad.toml"
+  LIMEN_INDEX="$rw/bad.toml"
+  reg_case "a malformed index: $(printf "$bad" | tr '\n' ' ')" plain search
+done
+LIMEN_INDEX="$rw/plain"
+reg_case "an index with no files" plain search
+LIMEN_INDEX="no such index"
+reg_case "an index that is not there" plain search
+LIMEN_INDEX="file://$rw/nowhere"
+reg_case "an unreachable index" plain search
+rg index init -q
+rg index add -A
+rg index commit -qm index
+LIMEN_INDEX="file://$rw/index"
+reg_case "a git index" plain search color
+reg_app hosted
+LIMEN_INDEX=
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$rw/index.insteadOf" GIT_CONFIG_VALUE_0="https://github.com/AlfonsoCampodonico/limen-index.git"
+export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+reg_case "the hosted index" hosted add color
+GIT_CONFIG_KEY_0="url.file://$rw/nowhere.insteadOf"
+reg_case "the hosted index, unreachable" plain search
+unset LIMEN_INDEX GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+echo "$((reg_n - reg_bad))/$reg_n package index cases give the same results"
+[ "$reg_bad" -eq 0 ] || failed=1
 # the compiler built to WebAssembly, for the playground, against this one
 if sh dev/wasm/build.sh --probe; then
   if sh dev/wasm/build.sh && LIMEN_TSC="$out/tsc" sh dev/wasm/check.sh; then :; else failed=1; fi
