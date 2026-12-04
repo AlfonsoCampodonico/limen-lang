@@ -24,6 +24,7 @@ use diag
 use disk
 use eval
 use eval_value
+use fmt
 use gitdeps
 use ffi
 use loader
@@ -154,6 +155,14 @@ fn main(root: Root) -> Int {
                 Some(f) => build(cx, root.exec, root.env, f, target, dev, emit_c, tests, profile),
                 None => die_usage(err, "build needs a FILE"),
             }
+        },
+        ["fmt", ..rest] => {
+            let mode = if rest.contains("--write") { "write" } else if rest.contains("--check") { "check" } else { "print" }
+            let files = rest.filter(|a| a != "--write" && a != "--check")
+            if files.is_empty() {
+                return die_usage(err, "fmt needs at least one FILE")
+            }
+            fmt_cmd(cx, files, mode)
         },
         [] | ["-h"] | ["--help"] | ["help"] => {
             cx.out.write(usage())
@@ -535,6 +544,64 @@ fn build(cx: Ctx, exec: Exec, env: Env, file: Str, target: Option[Str], dev: Boo
             err.print("limen: the C compiler failed (this is a bug in limen)")
             1
         },
+    }
+}
+
+// `fmt FILE...`: each file in the canonical style (selfhost/fmt.lmn), on
+// stdout, written back (`write`), or with `check` the files it would change
+// listed on stderr, status 1. A file that does not parse stops it with its
+// error, status 1; one that cannot be read, with status 2.
+fn fmt_cmd(cx: Ctx, files: List[Str], mode: Str) -> Int {
+    let mut changed: List[Str] = []
+    for file in files {
+        let path = cx.place.locate(file)
+        let src = match read_source(cx.fs, path, file) {
+            Ok(s) => s,
+            Err(m) => {
+                cx.err.print("limen: " + m)
+                return 2
+            },
+        }
+        let out = match fmt.format(file, src) {
+            Ok(o) => o,
+            Err(d) => {
+                cx.err.write(d)
+                return 1
+            },
+        }
+        if mode == "print" {
+            cx.out.write(out)
+        } else if out != src {
+            if mode == "write" {
+                match cx.fs.write(path, out) {
+                    Ok(_) => {},
+                    Err(_) => {
+                        cx.err.print("limen: {file}: Permission denied")
+                        return 2
+                    },
+                }
+            } else {
+                changed.push(file)
+            }
+        }
+    }
+    if mode == "check" && !changed.is_empty() {
+        for f in changed {
+            cx.err.print("not formatted: " + f)
+        }
+        return 1
+    }
+    0
+}
+
+// A file's text, or why it cannot be read as OCaml's Sys_error says it.
+fn read_source(fs: Fs, path: Str, file: Str) -> Result[Str, Str] {
+    if fs.is_dir(path) {
+        return Err("Is a directory")
+    }
+    match fs.read(path) {
+        Ok(s) => Ok(s),
+        Err(_) => if fs.exists(path) { Err("{file}: Permission denied") } else { Err("{file}: No such file or directory") },
     }
 }
 

@@ -233,7 +233,7 @@ type key = K of string * string * katom list
 and katom = KV of int | KI of int64 | KF of float | KB of bool | KU | KS of string
 
 let katom = function
-  | V v | VDup v -> KV v.id
+  | V v | VDup v | VB v -> KV v.id
   | AInt n -> KI n
   | AFloat x -> KF x
   | ABool b -> KB b

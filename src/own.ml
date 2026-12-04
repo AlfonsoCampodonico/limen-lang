@@ -111,7 +111,9 @@ let with_values args xs =
     args
 
 let rewrite_rhs r ~live_after ~owned =
-  let borrowed = ids (borrowed r) in
+  (* a variable the call also borrows (VB) is retained where it is consumed *)
+  let lent = List.filter_map (function VB v -> Some v.id | _ -> None) (consumed r) in
+  let borrowed = S.union (ids (borrowed r)) (S.of_list lent) in
   let c atoms = consume atoms ~live_after ~borrowed ~owned in
   match r with
   | Atom a ->
@@ -254,8 +256,168 @@ let fn (f : fn) : fn =
   collect_vars f.body;
   let refs = List.fold_left (fun acc (v : var) -> if v.by_ref then S.add v.id acc else acc) S.empty f.params in
   let b = live_block ~refs ~pin:refs f.body S.empty ~brk:S.empty ~cont:S.empty in
-  let owned = List.fold_left (fun acc (v : var) -> S.add v.id acc) S.empty (f.params @ f.captures) in
+  let owned = List.fold_left (fun acc (v : var) -> if List.mem v.id f.borrowed then acc else S.add v.id acc) S.empty (f.params @ f.captures) in
   let body, _ = fwd_block ~refs b owned ~brk:S.empty ~cont:S.empty in
   { f with body }
 
-let program (p : program) = { p with fns = List.map fn p.fns }
+(* ---------- borrowed parameters ---------- *)
+
+(* A parameter its function never consumes (never moves into a value it
+   makes, returns, assigns, or passes on to a parameter that consumes) is
+   borrowed: a call passes the value as it is and the caller keeps it, so
+   the call neither retains nor releases it. Likewise a closure's capture,
+   read from the closure, which outlives the call. Only a function called
+   by name alone borrows: not a closure (its parameters), a `dyn` method,
+   a C callback or an entry point, which are called with values to own.
+   Found for all functions together, to a fixpoint: passing a parameter on
+   to one that consumes consumes it. *)
+
+let can_borrow (v : var) =
+  (not v.by_ref) && match v.ty with TInt | TFloat | TBool | TUnit | TFixed _ | TGroup _ -> false | _ -> true
+
+(* the functions called with values to own, by C name *)
+let called_owning (p : program) =
+  let names = Hashtbl.create 64 in
+  let add n = Hashtbl.replace names n () in
+  add p.main;
+  List.iter (fun (n, _, _) -> add n) p.tests;
+  List.iter (fun (n, _) -> add n) p.benches;
+  let rhs = function
+    | MkClosure (n, _, _) -> add n
+    | MkDyn (_, _, _, ms) -> List.iter (fun (n, _, _) -> add n) ms
+    | CallC (_, _, cbs, _) -> List.iter (fun (n, _, _, _) -> add n) cbs
+    | _ -> ()
+  in
+  let rec stmts ss =
+    List.iter
+      (function
+        | Let (_, r) | Init (_, r) | Set (_, r, _) -> rhs r
+        | If (_, a, b) | Guard (_, a, b) -> stmts a; stmts b
+        | Loop b | Scope (_, b) -> stmts b
+        | _ -> ())
+      ss
+  in
+  List.iter (fun (f : fn) -> stmts f.body) p.fns;
+  names
+
+(* Which arguments of a call to [n] it borrows, given [pos] (each
+   function's borrowed parameters, by position). *)
+let borrowed_args pos n (args : arg list) =
+  match Hashtbl.find_opt pos n with
+  | Some bs -> List.map2 (fun b a -> b && match a with ByValue _ -> true | ByPlace _ -> false) bs args
+  | None -> List.map (fun _ -> false) args
+
+(* The variables a call changes through a `mut` argument: one of them
+   passed by value as well cannot be borrowed, since the callee would see
+   the value change under it. *)
+let place_vars args = S.of_list (List.concat_map (function ByPlace (v, steps) -> v.id :: List.map (fun (v : var) -> v.id) (List.filter_map atom_var (step_atoms steps)) | ByValue _ -> []) args)
+
+(* What a statement list consumes of the variables in [cand]. *)
+let consumed_vars pos cand stmts =
+  let out = ref S.empty in
+  let use a = match a with V v when S.mem v.id cand -> out := S.add v.id !out | _ -> () in
+  let target (v : var) = if S.mem v.id cand then out := S.add v.id !out in
+  let call n args = List.iter2 (fun b a -> match a with ByValue x when not b -> use x | _ -> ()) (borrowed_args pos n args) args in
+  let rhs = function
+    | Call (n, xs) -> call n (List.map (fun x -> ByValue x) xs)
+    | CallMut (n, args) -> call n args
+    | r -> List.iter use (consumed r)
+  in
+  let rec go ss =
+    List.iter
+      (function
+        | Let (_, r) | Init (_, r) -> rhs r
+        | Set (v, r, _) -> target v; rhs r
+        | Decl v -> target v
+        | Mutate (v, _, m) -> target v; List.iter use (mut_atoms m)
+        | Return a -> use a
+        | If (_, a, b) | Guard (_, a, b) -> go a; go b
+        | Loop b | Scope (_, b) -> go b
+        | _ -> ())
+      ss
+  in
+  go stmts;
+  !out
+
+let borrows (p : program) : program =
+  let owning = called_owning p in
+  let cands (f : fn) = (if f.is_closure || Hashtbl.mem owning f.fname then [] else List.filter can_borrow f.params) @ List.filter can_borrow f.captures in
+  (* each function's borrowed variables, shrinking to the fixpoint *)
+  let bor = Hashtbl.create 64 in
+  List.iter (fun (f : fn) -> Hashtbl.replace bor f.fname (S.of_list (List.map (fun (v : var) -> v.id) (cands f)))) p.fns;
+  let params = Hashtbl.create 64 in
+  List.iter (fun (f : fn) -> Hashtbl.replace params f.fname f.params) p.fns;
+  let pos = Hashtbl.create 64 in
+  let set_pos () =
+    List.iter
+      (fun (f : fn) ->
+        if not (f.is_closure || Hashtbl.mem owning f.fname) then
+          let b = Hashtbl.find bor f.fname in
+          Hashtbl.replace pos f.fname (List.map (fun (v : var) -> S.mem v.id b) f.params))
+      p.fns
+  in
+  let rec fix () =
+    set_pos ();
+    let changed = ref false in
+    List.iter
+      (fun (f : fn) ->
+        let b = Hashtbl.find bor f.fname in
+        let c = consumed_vars pos b f.body in
+        if not (S.is_empty c) then begin
+          changed := true;
+          Hashtbl.replace bor f.fname (S.diff b c)
+        end)
+      p.fns;
+    (* a value passed where the same call changes it is the callee's own *)
+    let rec conflicts ss =
+      List.iter
+        (function
+          | Let (_, CallMut (n, args)) | Init (_, CallMut (n, args)) | Set (_, CallMut (n, args), _) ->
+            let places = place_vars args in
+            List.iteri
+              (fun j (b, a) ->
+                match a with
+                | ByValue (V v) when b && S.mem v.id places ->
+                  let pv : var = List.nth (Hashtbl.find params n) j in
+                  let cur = Hashtbl.find bor n in
+                  if S.mem pv.id cur then begin
+                    changed := true;
+                    Hashtbl.replace bor n (S.remove pv.id cur)
+                  end
+                | _ -> ())
+              (List.combine (borrowed_args pos n args) args)
+          | If (_, a, b) | Guard (_, a, b) -> conflicts a; conflicts b
+          | Loop b | Scope (_, b) -> conflicts b
+          | _ -> ())
+        ss
+    in
+    List.iter (fun (f : fn) -> conflicts f.body) p.fns;
+    if !changed then fix ()
+  in
+  fix ();
+  (* the calls pass what is borrowed as it is *)
+  let mark n args = List.map2 (fun b a -> match a with ByValue (V v) when b -> ByValue (VB v) | a -> a) (borrowed_args pos n args) args in
+  let rhs = function
+    | Call (n, xs) -> Call (n, List.map (function ByValue a -> a | ByPlace _ -> failwith "call") (mark n (List.map (fun x -> ByValue x) xs)))
+    | CallMut (n, args) -> CallMut (n, mark n args)
+    | r -> r
+  in
+  let rec go ss =
+    List.map
+      (function
+        | Let (v, r) -> Let (v, rhs r)
+        | Init (v, r) -> Init (v, rhs r)
+        | Set (v, r, fl) -> Set (v, rhs r, fl)
+        | If (c, a, b) -> If (c, go a, go b)
+        | Guard (n, a, b) -> Guard (n, go a, go b)
+        | Loop b -> Loop (go b)
+        | Scope (g, b) -> Scope (g, go b)
+        | s -> s)
+      ss
+  in
+  let fns = List.map (fun (f : fn) -> { f with body = go f.body; borrowed = S.elements (Hashtbl.find bor f.fname) }) p.fns in
+  { p with fns }
+
+let program (p : program) =
+  let p = borrows p in
+  { p with fns = List.map fn p.fns }

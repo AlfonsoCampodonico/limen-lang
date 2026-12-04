@@ -27,6 +27,7 @@ let var_decl (v : var) = Printf.sprintf "%s: %s" (var v) (show v.ty)
 let atom = function
   | V v -> var v
   | VDup v -> "dup " ^ var v
+  | VB v -> "borrow " ^ var v
   | AInt n -> Int64.to_string n
   | AFloat x -> Printf.sprintf "%h" x
   | ABool b -> string_of_bool b
@@ -207,8 +208,10 @@ let program (p : program) libs =
       uniq := [];
       let caps = if f.captures = [] then "" else " captures(" ^ String.concat ", " (List.map var_decl f.captures) ^ ")" in
       let param (v : var) = (if v.by_ref then "mut " else "") ^ var_decl v in
-      Printf.printf "fn %s(%s) -> %s%s%s\n" f.fname (String.concat ", " (List.map param f.params)) (show f.ret)
-        (if f.is_closure then " closure" else "") caps;
+      let lent = List.filter (fun (v : var) -> List.mem v.id f.borrowed) (f.params @ f.captures) in
+      let borrows = if lent = [] then "" else " borrows(" ^ String.concat ", " (List.map var lent) ^ ")" in
+      Printf.printf "fn %s(%s) -> %s%s%s%s\n" f.fname (String.concat ", " (List.map param f.params)) (show f.ret)
+        (if f.is_closure then " closure" else "") caps borrows;
       block "  " f.body)
     p.fns;
   plan := Pure.no_plan ()
