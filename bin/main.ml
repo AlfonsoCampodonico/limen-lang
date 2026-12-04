@@ -584,13 +584,13 @@ let cmd_run file grant_args prog_args =
     end;
     exit 1
 
-(* `check`, `caps` and `build` run the compiler written in Limen
+(* `check`, `caps`, `build` and `fmt` run the compiler written in Limen
    (selfhost/limen.lmn, shipped as `limen-compiler` beside `limen`, built
    from its C by dev/compiler-c.sh) when there is one: next to this
    executable, links resolved, or where LIMEN_COMPILER names it.
    LIMEN_COMPILER=ocaml, or no limen-compiler (a development build), keeps
    them here. selfhost/check.sh holds the two to the same output, exit
-   status and --json. *)
+   status, --json and formatted text. *)
 let self_hosted () =
   match Sys.getenv_opt "LIMEN_COMPILER" with
   | Some "ocaml" -> None
@@ -681,7 +681,7 @@ let () =
     let mode = if List.mem "--write" rest then `Write else if List.mem "--check" rest then `Check else `Print in
     match List.filter (fun a -> a <> "--write" && a <> "--check") rest with
     | [] -> die_usage "fmt needs at least one FILE"
-    | files -> cmd_fmt files mode)
+    | files -> routed ("fmt" :: rest) (fun () -> cmd_fmt files mode))
   | [ "explain"; code ] -> (
     match Diag.explain (String.uppercase_ascii code) with
     | Some t -> print_endline (String.uppercase_ascii code ^ ": " ^ t)
