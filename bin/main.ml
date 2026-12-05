@@ -132,6 +132,84 @@ let rec split_grants = function
     (gs, x :: others)
   | [] -> ([], [])
 
+(* `check`, `caps`, `build`, `fmt`, `doc`, `mcp` and the package index
+   commands (`search`, `add`, `index entry`) run the compiler written in Limen
+   (selfhost/limen.lmn, shipped as `limen-compiler` beside `limen`, built
+   from its C by dev/compiler-c.sh) when there is one: next to this
+   executable, links resolved, or where LIMEN_COMPILER names it.
+   LIMEN_COMPILER=ocaml, or no limen-compiler (a development build), keeps
+   them here. Native `run` and `test` build through it too
+   ([compile_through]) and run what it built here. selfhost/check.sh holds
+   the two to the same output, exit status, --json, formatted text, MCP
+   answers, and `run` and `test` results. *)
+let self_hosted () =
+  match Sys.getenv_opt "LIMEN_COMPILER" with
+  | Some "ocaml" -> None
+  | Some p when p <> "" ->
+    if Sys.file_exists p && not (Sys.is_directory p) then Some p
+    else begin
+      prerr_endline ("limen: LIMEN_COMPILER=" ^ p ^ " is not a program (set it to `ocaml` to use the compiler built into limen)");
+      exit 2
+    end
+  | _ ->
+    let me = try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name in
+    let p = Filename.concat (Filename.dirname me) "limen-compiler" in
+    if Sys.file_exists p then Some p else None
+
+(* Replace this process with [compiler] running [args]: its output, exit
+   status and signals are the command's. It gets what this process would
+   use: every file (fs=/), the environment (env=*, so git and the C compiler
+   see what they would here), the C compiler, git for git dependencies, and
+   readlink and pkg-config for the build cache and OpenSSL. The OS sandbox is
+   off, as for this compiler, which ships with limen: on Linux a sandbox
+   with a writable directory over /usr keeps the C compiler from starting.
+   It finds the working directory through PWD, set here from getcwd, and git
+   never stops to ask for a password. `mcp` also runs the programs an agent
+   sends through this limen (`limen run`, `limen test`), which LIMEN_BIN
+   names, under /bin/sh, which keeps their time limit. [compiler_argv] is
+   its command line. *)
+let compiler_argv compiler args =
+  let mcp = args = [ "mcp" ] in
+  let grants =
+    List.concat_map (fun g -> [ "--grant"; g ])
+      ([ "fs=/"; "env=*"; "exec=" ^ Native.cc (); "exec=git"; "exec=readlink"; "exec=pkg-config" ] @ if mcp then [ "exec=/bin/sh" ] else [])
+  in
+  (compiler :: "--no-sandbox" :: grants) @ ("--" :: args)
+
+let hand_off compiler args =
+  Unix.putenv "PWD" (Sys.getcwd ());
+  Unix.putenv "GIT_TERMINAL_PROMPT" "0";
+  if args = [ "mcp" ] then Unix.putenv "LIMEN_BIN" (try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name);
+  try Unix.execv compiler (Array.of_list (compiler_argv compiler args))
+  with Unix.Unix_error (e, _, _) ->
+    Printf.eprintf "limen: cannot run %s: %s\n" compiler (Unix.error_message e);
+    exit 2
+
+(* `run` and `test` build through [compiler] and run what it built here:
+   [args] to it as [hand_off] gives them, in the same environment, but as a
+   child whose stderr is this process's. Its exit status and what it wrote
+   to stdout. *)
+let compile_through compiler args =
+  let set = [ "PWD=" ^ Sys.getcwd (); "GIT_TERMINAL_PROMPT=0" ] in
+  let named v = List.exists (fun s -> let k = String.sub s 0 (String.index s '=' + 1) in String.starts_with ~prefix:k v) set in
+  let env = Array.of_list (set @ List.filter (fun v -> not (named v)) (Array.to_list (Unix.environment ()))) in
+  let r, w = Unix.pipe ~cloexec:true () in
+  let pid =
+    try Unix.create_process_env compiler (Array.of_list (compiler_argv compiler args)) env Unix.stdin w Unix.stderr
+    with Unix.Unix_error (e, _, _) ->
+      Printf.eprintf "limen: cannot run %s: %s\n" compiler (Unix.error_message e);
+      exit 2
+  in
+  Unix.close w;
+  let ic = Unix.in_channel_of_descr r in
+  let out = In_channel.input_all ic in
+  close_in ic;
+  let rec wait () = try snd (Unix.waitpid [] pid) with Unix.Unix_error (Unix.EINTR, _, _) -> wait () in
+  ((match wait () with Unix.WEXITED n -> n | _ -> 1), out)
+
+(* [args] to the compiler written in Limen if there is one, else [here ()]. *)
+let routed args here = match self_hosted () with Some c -> hand_off c args | None -> here ()
+
 (* limen test: run every `test "name" { ... }` block, each isolated. *)
 let where_of (sp : Span.t) =
   if sp.file = "" then ""
@@ -209,17 +287,50 @@ let native_exe () =
   at_exit (fun () -> try Caps.remove_tree dir with Sys_error _ | Unix.Unix_error _ -> ());
   Filename.concat dir "program"
 
-(* Build the test binary once; run the selected tests (and, with [bench],
-   the selected benches) each in its own process. [tests] and [benches] are
-   (index, name, takes_fs). *)
-let run_native_tests items tests benches bench =
+(* The test binary, built here: a development build, but for benchmarks,
+   which measure the optimised program. *)
+let build_tests items bench =
   let exe = native_exe () in
-  (* benchmarks measure the optimised program; tests build fast *)
   let flags = if bench = None then Some Native.dev_flags else None in
   Lower.lines := bench = None;
   (match Native.build ?flags ~tests:true items exe with
    | Ok () -> ()
    | Error m -> prerr_string (Native.cc_failed m); exit 1);
+  exe
+
+(* The test binary, built by the compiler written in Limen, and the tests
+   and benches it selected (`build --for-test`, selfhost/limen.lmn; with
+   none selected it builds nothing). Its errors, and its exit status, are
+   the command's. *)
+let compiled_tests compiler file (bench, pattern, json) =
+  let exe = native_exe () in
+  let args =
+    [ "build"; file; "--for-test"; "-o"; exe ]
+    @ (if bench <> None then [ "--bench" ] else [])
+    @ (match pattern with Some p -> [ "--select"; p ] | None -> [])
+    @ if json then [ "--json" ] else []
+  in
+  let code, out = compile_through compiler args in
+  if code <> 0 then (print_string out; exit code);
+  let entries =
+    List.filter_map
+      (fun l ->
+        if l = "" then None
+        else
+          match Json.parse l with
+          | Json.List [ Json.String kind; Json.Int i; Json.Bool fs; Json.String name ] -> Some (kind, (i, name, fs))
+          | _ | (exception Json.Error _) ->
+            prerr_endline ("limen: " ^ compiler ^ " listed a test as " ^ l);
+            exit 2)
+      (String.split_on_char '\n' out)
+  in
+  let kind k = List.filter_map (fun (k', t) -> if k' = k then Some t else None) entries in
+  (exe, kind "test", kind "bench")
+
+(* Run the selected tests of the test binary [exe] (and, with [bench], the
+   selected benches) each in its own process. [tests] and [benches] are
+   (index, name, takes_fs). *)
+let run_native_tests exe tests benches bench =
   let test_results =
     List.map
       (fun (i, name, takes_fs) ->
@@ -287,38 +398,51 @@ type test_opts = { interp : bool; bench : (int * int) option; pattern : string o
 
 let cmd_test file (o : test_opts) =
   Package.write_lock := true;
-  let items, diags, _ = load file in
-  if diags <> [] then begin
-    if o.json then print_endline (Diag.list_to_json diags) else report diags;
-    exit 1
-  end;
+  if o.coverage && o.bench <> None then die_usage "--coverage builds the tests to count lines: leave out --bench";
+  if o.coverage && o.interp then die_usage "--coverage runs the tests native: leave out --interp";
+  if o.interp && o.bench <> None then die_usage "benchmarks run native: leave out --interp";
+  let interp = o.interp in
   let selected n = match o.pattern with None -> true | Some p -> Interp_util.find_sub n p 0 <> None in
-  (* tests and benches are numbered in order, as the test binary numbers them *)
-  let numbered bench =
-    List.mapi (fun i (n, d) -> (i, n, Caps.takes_fs d))
-      (List.filter_map (function Ast.IFn ({ fn_test = Some n; fn_bench = b; _ } as d) when b = bench -> Some (n, d) | _ -> None) items)
-    |> List.filter (fun (_, n, _) -> selected n)
+  let start = Unix.gettimeofday () in
+  (* the compiler written in Limen builds the test binary when there is
+     one; then the program is loaded there. Coverage builds here, since its
+     report reads the program this process loads. *)
+  let compiler = if interp || o.coverage || not (has_cc ()) then None else self_hosted () in
+  let items, tests, benches, built =
+    match compiler with
+    | Some c ->
+      let exe, tests, benches = compiled_tests c file (o.bench, o.pattern, o.json) in
+      ([], tests, benches, Some exe)
+    | None ->
+      let items, diags, _ = load file in
+      if diags <> [] then begin
+        if o.json then print_endline (Diag.list_to_json diags) else report diags;
+        exit 1
+      end;
+      (* tests and benches are numbered in order, as the test binary numbers them *)
+      let numbered bench =
+        List.mapi (fun i (n, d) -> (i, n, Caps.takes_fs d))
+          (List.filter_map (function Ast.IFn ({ fn_test = Some n; fn_bench = b; _ } as d) when b = bench -> Some (n, d) | _ -> None) items)
+        |> List.filter (fun (_, n, _) -> selected n)
+      in
+      (items, numbered false, (if o.bench <> None then numbered true else []), None)
   in
-  let tests = numbered false and benches = if o.bench <> None then numbered true else [] in
   if tests = [] && benches = [] then begin
     if o.json then print_endline {|{"tests":[],"benches":[],"passed":0,"failed":0}|}
     else print_endline (if o.pattern = None then "no tests" else "no tests match");
     exit 0
   end;
-  let start = Unix.gettimeofday () in
+  let start = if built = None then Unix.gettimeofday () else start in
   (* a test's own output goes to stdout; with --json, it would break the JSON *)
   let out s = if not o.json then (print_string s; flush stdout) in
-  if o.coverage && o.bench <> None then die_usage "--coverage builds the tests to count lines: leave out --bench";
-  if o.coverage && o.interp then die_usage "--coverage runs the tests native: leave out --interp";
-  if o.interp && o.bench <> None then die_usage "benchmarks run native: leave out --interp";
-  let interp = o.interp in
   if not interp then need_cc "test";
   if o.coverage then begin
     coverage := Some (Hashtbl.create 1024);
     Cgen.coverage := true
   end;
   let test_results, bench_results =
-    if not interp then run_native_tests items tests benches o.bench
+    if not interp then
+      run_native_tests (match built with Some exe -> exe | None -> build_tests items o.bench) tests benches o.bench
     else
       ( List.map
           (fun (n, r, t) -> (n, (match r with Ok () -> Ok () | Error (m, sp) -> Error (m, where_of sp)), t))
@@ -587,9 +711,22 @@ let cmd_run_native file grant_args prog_args =
   let is_fs g = String.starts_with ~prefix:"fs=" g in
   let last_fs = List.fold_left (fun acc g -> if is_fs g then Some g else acc) None grant_args in
   let grant_args = List.filter (fun g -> not (is_fs g)) grant_args @ Option.to_list last_fs in
-  let items = checked file in
-  Lower.lines := true;
-  let exe = match Native.run_build items with Ok exe -> exe | Error m -> prerr_string (Native.cc_failed m); exit 1 in
+  (* the compiler written in Limen builds the program when there is one
+     (`build --for-run`, which keeps it in the cache as Native.run_build
+     does, and says where) *)
+  let exe =
+    match self_hosted () with
+    | Some c -> (
+      let code, out = compile_through c ([ "build"; file; "--for-run"; "-o"; native_exe () ] @ if !Cgen.profile then [ "--profile" ] else []) in
+      if code <> 0 then (print_string out; exit code);
+      match String.split_on_char '\n' out with
+      | exe :: _ when exe <> "" -> exe
+      | _ -> prerr_endline ("limen: " ^ c ^ " built nothing to run"); exit 2)
+    | None -> (
+      let items = checked file in
+      Lower.lines := true;
+      match Native.run_build items with Ok exe -> exe | Error m -> prerr_string (Native.cc_failed m); exit 1)
+  in
   let args =
     List.concat_map
       (fun g ->
@@ -631,57 +768,6 @@ let cmd_run file grant_args prog_args =
       Printf.eprintf "  --> %s:%d:%d\n" sp.file l c
     end;
     exit 1
-
-(* `check`, `caps`, `build`, `fmt`, `doc`, `mcp` and the package index
-   commands (`search`, `add`, `index entry`) run the compiler written in Limen
-   (selfhost/limen.lmn, shipped as `limen-compiler` beside `limen`, built
-   from its C by dev/compiler-c.sh) when there is one: next to this
-   executable, links resolved, or where LIMEN_COMPILER names it.
-   LIMEN_COMPILER=ocaml, or no limen-compiler (a development build), keeps
-   them here. selfhost/check.sh holds the two to the same output, exit
-   status, --json, formatted text and MCP answers. *)
-let self_hosted () =
-  match Sys.getenv_opt "LIMEN_COMPILER" with
-  | Some "ocaml" -> None
-  | Some p when p <> "" ->
-    if Sys.file_exists p && not (Sys.is_directory p) then Some p
-    else begin
-      prerr_endline ("limen: LIMEN_COMPILER=" ^ p ^ " is not a program (set it to `ocaml` to use the compiler built into limen)");
-      exit 2
-    end
-  | _ ->
-    let me = try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name in
-    let p = Filename.concat (Filename.dirname me) "limen-compiler" in
-    if Sys.file_exists p then Some p else None
-
-(* Replace this process with [compiler] running [args]: its output, exit
-   status and signals are the command's. It gets what this process would
-   use: every file (fs=/), the environment (env=*, so git and the C compiler
-   see what they would here), the C compiler, git for git dependencies, and
-   readlink and pkg-config for the build cache and OpenSSL. The OS sandbox is
-   off, as for this compiler, which ships with limen: on Linux a sandbox
-   with a writable directory over /usr keeps the C compiler from starting.
-   It finds the working directory through PWD, set here from getcwd, and git
-   never stops to ask for a password. `mcp` also runs the programs an agent
-   sends through this limen (`limen run`, `limen test`), which LIMEN_BIN
-   names, under /bin/sh, which keeps their time limit. *)
-let hand_off compiler args =
-  Unix.putenv "PWD" (Sys.getcwd ());
-  Unix.putenv "GIT_TERMINAL_PROMPT" "0";
-  let mcp = args = [ "mcp" ] in
-  if mcp then Unix.putenv "LIMEN_BIN" (try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name);
-  let grants =
-    List.concat_map (fun g -> [ "--grant"; g ])
-      ([ "fs=/"; "env=*"; "exec=" ^ Native.cc (); "exec=git"; "exec=readlink"; "exec=pkg-config" ] @ if mcp then [ "exec=/bin/sh" ] else [])
-  in
-  let argv = (compiler :: "--no-sandbox" :: grants) @ ("--" :: args) in
-  try Unix.execv compiler (Array.of_list argv)
-  with Unix.Unix_error (e, _, _) ->
-    Printf.eprintf "limen: cannot run %s: %s\n" compiler (Unix.error_message e);
-    exit 2
-
-(* [args] to the compiler written in Limen if there is one, else [here ()]. *)
-let routed args here = match self_hosted () with Some c -> hand_off c args | None -> here ()
 
 (* `run` with no C compiler: the compiler written in Limen interprets the
    program's IR (`eval`), which refuses what it cannot run (tasks, C, and the

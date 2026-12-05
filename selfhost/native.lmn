@@ -23,6 +23,7 @@
 // MACOSX_DEPLOYMENT_TARGET). The C compiler sees only the variables the
 // Env grants, where the OCaml compiler passes its whole environment.
 use disk
+use gitdeps
 use hash
 use paths
 
@@ -817,4 +818,82 @@ pub fn build(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Result[()
 // Remove the C file a successful build leaves next to the binary.
 pub fn remove_c(self: Setting, fs: Fs, exe: Str) {
     let _ = fs.remove(self.in_fs(exe + ".c"))
+}
+
+// ---------- development builds for `limen run` ----------
+//
+// As run_build in src/native.ml: a development build kept to be run where
+// it is. Each is a directory in the cache, named by the digest of the C,
+// the flags, the compiler, the environment and the libraries, with `.run`
+// after it, holding `program` and, on macOS, the program.dSYM that keeps
+// its debug information. Running it in place matters as much as not
+// compiling: macOS checks a newly written executable the first time it
+// starts, which costs a new copy ~0.1 s at every run. A miss builds in a
+// directory of its own (named with `nonce`) and renames it into place, so
+// a run never sees half a build; the newest run_keep() are kept, by when
+// each was last run (its `used` file, or the directory). With no cache
+// the Fs reaches, it builds at `fallback`. The program's path, or the
+// compiler's output.
+fn run_keep() -> Int {
+    50
+}
+
+pub fn run_build(self: Builder, c_text: Str, libs: List[Str], fallback: Str, nonce: Str) -> Result[Str, Str] {
+    let (n, fs) = (self.setting, self.fs)
+    let fresh = || self.build(c_text, libs, fallback).map(|_| fallback)
+    let dir = match self.usable_cache() {
+        Some(d) => d,
+        None => {
+            return fresh()
+        },
+    }
+    let key = self.cache_key(c_text, ["-O0", "-g", "--"] + libs) + ".run"
+    let d = paths.concat(dir, key)
+    let exe = paths.concat(d, "program")
+    if fs.exists(n.in_fs(exe)) {
+        let _ = fs.touch(n.in_fs(paths.concat(d, "used")))
+        return Ok(n.place.absolute(n.in_fs(exe)))
+    }
+    let tmp = paths.concat(dir, "run-" + nonce)
+    if !n.make_dirs(fs, n.in_fs(tmp)) {
+        return fresh()
+    }
+    match self.build(c_text, libs, paths.concat(tmp, "program")) {
+        Err(m) => {
+            gitdeps.remove_all(fs, n.in_fs(tmp))
+            return Err(m)
+        },
+        Ok(_) => n.remove_c(fs, paths.concat(tmp, "program")),
+    }
+    // another run may have put the same build in place first
+    if fs.rename(n.in_fs(tmp), n.in_fs(d)).is_err() {
+        gitdeps.remove_all(fs, n.in_fs(tmp))
+    }
+    n.prune_runs(fs, dir)
+    if fs.exists(n.in_fs(exe)) { Ok(n.place.absolute(n.in_fs(exe))) } else { fresh() }
+}
+
+// Keep the run_keep() development builds last run.
+fn prune_runs(self: Setting, fs: Fs, dir: Str) {
+    let at = self.in_fs(dir)
+    let names = match fs.list(at) {
+        Ok(ns) => ns.filter(|x| x.ends_with(".run")),
+        Err(_) => [],
+    }
+    if names.len() <= run_keep() {
+        return
+    }
+    let time = |name: Str| {
+        let p = paths.concat(at, name)
+        match fs.info(paths.concat(p, "used")) {
+            Ok(i) => i.modified_ms,
+            Err(_) => match fs.info(p) {
+                Ok(i) => i.modified_ms,
+                Err(_) => 0,
+            },
+        }
+    }
+    for name in names.sort_by(|x| 0 - time(x)).skip(run_keep()) {
+        gitdeps.remove_all(fs, paths.concat(at, name))
+    }
 }

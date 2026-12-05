@@ -263,6 +263,64 @@ compare_test_c() {
   same "$1/$2"
 }
 
+# compare_dev_test_c DIR FILE: the C of the test binary `limen test`
+# builds, a development build
+compare_dev_test_c() {
+  rm -f "$out/cw.c" "$out/cg.c"
+  (cd "$1" && "$cdump" "$2" "$out/cw" --dev) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+  (cd "$1" && tsc build "$2" --emit-c --tests --dev -o "$out/cg") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+  if [ -f "$out/cw.c" ]; then cat "$out/cw.c" >> "$out/want"; fi
+  if [ -f "$out/cg.c" ]; then cat "$out/cg.c" >> "$out/got"; fi
+  same "$1/$2"
+}
+
+# compare_dev_profile_c DIR FILE: the C `limen run --profile` builds
+compare_dev_profile_c() {
+  rm -f "$out/cw.c" "$out/cg.c"
+  (cd "$1" && "$limen_abs" build "$2" --emit-c --dev --profile -o "$out/cw") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+  (cd "$1" && tsc build "$2" --emit-c --dev --profile -o "$out/cg") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+  if [ -f "$out/cw.c" ]; then cat "$out/cw.c" >> "$out/want"; fi
+  if [ -f "$out/cg.c" ]; then cat "$out/cg.c" >> "$out/got"; fi
+  same "$1/$2"
+}
+
+# compare_test_cmd DIR FILE: `limen test` with the test binary built by
+# each compiler (the Limen one through `limen`, each with a cache of its
+# own), plain, with --json, with --run, and with benchmarks run three
+# times: stdout, stderr and exit status, the times left out
+times_out() {
+  sed -E -e 's/\([0-9.]+m?s\)/(T)/g' -e 's/"seconds":[0-9.e+-]+/"seconds":T/g' \
+    -e 's/ +[0-9.]+ ns\/op/ N ns\/op/' -e 's/"ns_per_op":[0-9.e+-]+/"ns_per_op":N/g' "$1" > "$1.t" && mv "$1.t" "$1"
+}
+compare_test_cmd() {
+  ok=0
+  for flags in "" --json "--run e" "--run zzz" "--bench --bench-time 3x" "--bench --bench-time 3x --json"; do
+    (cd "$1" && LIMEN_CACHE="$out/cache-w" "$limen_abs" test "$2" $flags) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+    (cd "$1" && LIMEN_CACHE="$out/cache-g" routed test "$2" $flags) > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+    times_out "$out/want"
+    times_out "$out/got"
+    same "$1/$2 (test $flags)" || ok=1
+  done
+  return $ok
+}
+
+# compare_run_cmd DIR FILE: `limen run` with the program built by each
+# compiler (the Limen one through `limen`, each with a cache of its own),
+# twice, the second run from the cache: stdout, stderr and exit status
+compare_run_cmd() {
+  ok=0
+  for time in first second; do
+    (cd "$1" && LIMEN_CACHE="$out/cache-w" "$limen_abs" run "$2" --seed 1 -- a b) < /dev/null > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+    (cd "$1" && LIMEN_CACHE="$out/cache-g" routed run "$2" --seed 1 -- a b) < /dev/null > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+    # a program that does not link names the objects the C compiler made
+    for f in want.err got.err; do
+      sed -E 's/piece[0-9]+-[0-9a-f]+\.o/piece.o/g' "$out/$f" > "$out/$f.t" && mv "$out/$f.t" "$out/$f"
+    done
+    same "$1/$2 (run, $time time)" || ok=1
+  done
+  return $ok
+}
+
 # compare_run DIR FILE [ARGS...]: build FILE with both compilers (the
 # Limen one through a cache of its own, so it runs the C compiler) and
 # run both binaries in DIR with ARGS; a fs=work grant gets a fresh
@@ -489,6 +547,10 @@ check "examples compile to the same development C" compare_dev_c -- $(ls example
 check "edge cases compile to the same profiled C" compare_profile_c -- $c_cases
 with_tests=$(grep -l '^test \|^bench ' $programs $c_cases)
 check "test binaries compile to the same C" compare_test_c -- $with_tests
+check "test binaries compile to the same development C" compare_dev_test_c -- $with_tests
+check "edge cases compile to the same profiled development C" compare_dev_profile_c -- $c_cases
+check "edge cases and examples test the same through limen" compare_test_cmd -- $(grep -l '^test \|^bench ' $c_cases examples/*.lmn) $(ls selfhost/tests/check/*.lmn | head -20)
+check "edge cases run the same through limen" compare_run_cmd -- $c_cases $(ls selfhost/tests/check/*.lmn | head -20)
 check "test binaries for coverage compile to the same C" compare_cov_c -- $with_tests
 check "programs run the same through eval" compare_eval -- $(ls selfhost/tests/eval/*.lmn)
 # Every program of the repository with a `main` runs the same through

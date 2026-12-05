@@ -5,6 +5,8 @@
 // C, as selfhost/cdump does for the OCaml compiler. `build --coverage`
 // builds it as `limen test --coverage` does (a development build whose
 // statements say they ran), as `cdump FILE OUT --coverage` does.
+// `build --for-run` and `build --for-test` are how `limen run` and
+// `limen test` build what they run (see Mode).
 //
 //   limen build selfhost/limen.lmn -o tsc
 //   ./tsc --grant fs=$HOME --grant exec=cc ... --grant env=PWD -- build hello.lmn
@@ -138,32 +140,40 @@ fn main(root: Root) -> Int {
         ["eval", file, "--", ..xs] => eval_cmd(cx, root, file, xs),
         ["build", ..rest] => {
             let mut file: Option[Str] = None
-            let mut target: Option[Str] = None
-            let mut emit_c = false
-            let mut tests = false
-            let mut dev = false
-            let mut profile = false
-            let mut coverage = false
+            let mut m = Mode { target: None, dev: false, emit_c: false, tests: false, profile: false, coverage: false, for_run: false, for_test: false, bench: false, pattern: None, json: false }
             let mut i = 0
             while i < rest.len() {
                 let a = rest[i]
                 if a == "-o" && i + 1 < rest.len() {
-                    target = Some(rest[i + 1])
+                    m.target = Some(rest[i + 1])
+                    i = i + 2
+                    continue
+                }
+                if a == "--select" && i + 1 < rest.len() {
+                    m.pattern = Some(rest[i + 1])
                     i = i + 2
                     continue
                 }
                 if a == "--emit-c" {
-                    emit_c = true
+                    m.emit_c = true
                 } else if a == "--tests" {
-                    tests = true
+                    m.tests = true
                 } else if a == "--dev" {
-                    dev = true
+                    m.dev = true
                 } else if a == "--profile" {
-                    profile = true
+                    m.profile = true
                 } else if a == "--coverage" {
-                    coverage = true
-                    tests = true
-                    dev = true
+                    m.coverage = true
+                    m.tests = true
+                    m.dev = true
+                } else if a == "--for-run" {
+                    m.for_run = true
+                } else if a == "--for-test" {
+                    m.for_test = true
+                } else if a == "--bench" {
+                    m.bench = true
+                } else if a == "--json" {
+                    m.json = true
                 } else if file.is_none() {
                     file = Some(a)
                 } else {
@@ -171,8 +181,17 @@ fn main(root: Root) -> Int {
                 }
                 i = i + 1
             }
+            // `limen run` builds for development; `limen test` its test
+            // binary, for development but with --bench
+            if m.for_run {
+                m.dev = true
+            }
+            if m.for_test {
+                m.tests = true
+                m.dev = !m.bench
+            }
             match file {
-                Some(f) => build(cx, root.exec, root.env, f, target, dev, emit_c, tests, profile, coverage),
+                Some(f) => build(cx, root.exec, root.env, root.rand, f, m),
                 None => die_usage(err, "build needs a FILE"),
             }
         },
@@ -538,7 +557,69 @@ fn default_output(file: Str) -> Str {
     }
 }
 
-fn build(cx: Ctx, exec: Exec, env: Env, file: Str, target: Option[Str], dev: Bool, emit_c: Bool, tests: Bool, profile: Bool, coverage: Bool) -> Int {
+// How `build` builds. `--tests` builds the test binary, `--dev` a
+// development build, `--profile` one that counts where the time goes,
+// `--coverage` a development test binary whose statements say they ran.
+// Two modes are `limen`'s, which runs what they build (bin/main.ml):
+//
+//   --for-run   a development build kept in the cache to run where it is
+//               (native.run_build), or at `-o` when there is no cache;
+//               prints the program's path
+//   --for-test  the test binary at `-o`, a development build unless with
+//               --bench; prints the tests it runs (with --bench the
+//               benchmarks too), those whose names contain the text of
+//               `--select` if given, one JSON array a line:
+//               ["test", N, takes_fs, "name"], N as the binary numbers
+//               them. When none is selected it builds nothing. With
+//               --json, errors go to stdout as `check --json` writes them.
+struct Mode {
+    target: Option[Str],
+    dev: Bool,
+    emit_c: Bool,
+    tests: Bool,
+    profile: Bool,
+    coverage: Bool,
+    for_run: Bool,
+    for_test: Bool,
+    bench: Bool,
+    pattern: Option[Str],
+    json: Bool,
+}
+
+// What `--for-test` lists: the tests, numbered as the test binary numbers
+// them (benchmarks apart from tests), selected by name.
+fn listed_tests(items: List[ast.Item], m: Mode) -> List[Str] {
+    let picked = |bench: Bool| {
+        let mut found: List[Str] = []
+        let mut k = 0
+        for i in items {
+            match i {
+                IFn(d) => match d.test {
+                    Some(name) if d.bench == bench => {
+                        let fs = d.params.any(|p| match p.ty.desc {
+                            TyName(t, _) => t == "Fs",
+                            _ => false,
+                        })
+                        let chosen = match m.pattern {
+                            Some(t) => name.contains(t),
+                            None => true,
+                        }
+                        if chosen {
+                            found.push("[\"{if bench { "bench" } else { "test" }}\",{k},{fs},{diag.jstr(name)}]")
+                        }
+                        k = k + 1
+                    },
+                    _ => {},
+                },
+                _ => {},
+            }
+        }
+        found
+    }
+    picked(false) + if m.bench { picked(true) } else { [] }
+}
+
+fn build(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode) -> Int {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
     // a build writes limen.lock; check and caps only read it
     let mut git = cx.git
@@ -550,24 +631,32 @@ fn build(cx: Ctx, exec: Exec, env: Env, file: Str, target: Option[Str], dev: Boo
         },
     }
     if !f.errors.is_empty() {
-        report(err, f)
+        if m.json {
+            out.print(diag.list_to_json(f.errors, f.files))
+        } else {
+            report(err, f)
+        }
         return 1
     }
     // a build records the C libraries of trusted dependencies in
     // limen.lock; `check` and `caps` only read it
     match f.loaded.manifest {
-        Some(m) => caps.record(fs, cx.place, m, f.loaded.items, f.loaded.packages),
+        Some(man) => caps.record(fs, cx.place, man, f.loaded.items, f.loaded.packages),
         None => {},
     }
     let has = |p: fn(ast.FnDecl) -> Bool| f.loaded.items.any(|i| match i {
         IFn(d) => p(d),
         _ => false,
     })
-    if tests && !has(|d| d.test.is_some()) {
+    let listed = if m.for_test { listed_tests(f.loaded.items, m) } else { [] }
+    if m.for_test && listed.is_empty() {
+        return 0
+    }
+    if m.tests && !m.for_test && !has(|d| d.test.is_some()) {
         out.print("no tests")
         return 0
     }
-    if !tests && !has(|d| d.name == "main") {
+    if !m.tests && !has(|d| d.name == "main") {
         err.print("error: no `main` function")
         return 1
     }
@@ -577,10 +666,10 @@ fn build(cx: Ctx, exec: Exec, env: Env, file: Str, target: Option[Str], dev: Boo
             return 1
         },
     }
-    let exe = target ?? default_output(file)
+    let exe = m.target ?? default_output(file)
     // a development build marks Limen lines in its C
-    let c_text = c_source(c, f.files, sources.runtime(), tests, dev, profile, coverage)
-    if emit_c {
+    let c_text = c_source(c, f.files, sources.runtime(), m.tests, m.dev, m.profile, m.coverage)
+    if m.emit_c {
         return match fs.write(cx.place.locate(exe + ".c"), c_text) {
             Ok(_) => 0,
             Err(e) => {
@@ -590,14 +679,25 @@ fn build(cx: Ctx, exec: Exec, env: Env, file: Str, target: Option[Str], dev: Boo
         }
     }
     let n = native.setting(env, cx.place)
-    let builder = native.Builder { setting: n, exec, fs, dev, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls() }
-    match builder.build(c_text, ffi.libs(c.items), exe) {
-        Ok(_) => {
+    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls() }
+    let built = if m.for_run {
+        builder.run_build(c_text, ffi.libs(c.items), exe, "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}")
+    } else {
+        builder.build(c_text, ffi.libs(c.items), exe).map(|_| exe)
+    }
+    match built {
+        Ok(path) => {
             n.remove_c(fs, exe)
+            if m.for_run {
+                out.print(path)
+            }
+            for l in listed {
+                out.print(l)
+            }
             0
         },
-        Err(m) => {
-            err.write(m)
+        Err(msg) => {
+            err.write(msg)
             err.print("limen: the C compiler failed (this is a bug in limen)")
             1
         },
