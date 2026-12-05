@@ -419,10 +419,13 @@ let eval_exe =
     (let exe = Filename.concat eval_root "limen-eval" in
      let src =
        (* the copy beside its limen.toml, whose [embed] roots reach src/:
-          dune's copy under _build has the .lmn files without it *)
+          dune's copy under _build has the .lmn files without it, so from
+          _build/default/test (dune's runtest) it is the source tree's *)
+       let build = Filename.dirname (Filename.dirname Sys.executable_name) in
        List.find
          (fun f -> Sys.file_exists f && Sys.file_exists (Filename.concat (Filename.dirname f) "limen.toml"))
-         [ Filename.concat (Filename.dirname (Filename.dirname Sys.executable_name)) "selfhost/limen.lmn"; "selfhost/limen.lmn"; "../selfhost/limen.lmn" ]
+         [ Filename.concat build "selfhost/limen.lmn"; "selfhost/limen.lmn"; "../selfhost/limen.lmn";
+           Filename.concat (Filename.dirname (Filename.dirname build)) "selfhost/limen.lmn" ]
      in
      let log = exe ^ ".log" in
      let code =
