@@ -85,8 +85,15 @@ struct Gen {
     vt: Str,
     // the other one's, as named here, "" when it is not loaded: yaml
     // converts a json.Value as the YAML of the same shape, and json, which
-    // cannot call yaml, refuses a yaml.Node
+    // cannot call yaml, refuses a yaml.Node. toml's is toml.Value, which its
+    // conversions, over toml's own Node, hold as it is
     other: Str,
+    // the value types of the other formats, which this one has no form for:
+    // json's and yaml's toml.Value, toml's json.Value and yaml.Node
+    foreign: List[Str],
+    // `encode` gives a Result, as toml's does: not every value is a
+    // document, and TOML has no null
+    fallible: Bool,
     // the use being expanded, for every node written
     sp: ast.Span,
     structs: Map[Str, ast.StructDecl],
@@ -246,7 +253,7 @@ fn fn_gen(g: Gen, name: Str, generics: List[Str], params: List[ast.Param], ret: 
 fn kids(g: Gen, t: types.Ty) -> List[types.Ty] {
     match t {
         TNamed(n, args) if g.convs.contains(n) => [rep_at(g.convs[n], args)],
-        TNamed(n, []) if n == jf(g, g.vt) || (g.other != "" && n == g.other) => [],
+        TNamed(n, []) if n == jf(g, g.vt) || (g.other != "" && n == g.other) || g.foreign.contains(n) => [],
         TNamed("Option", [a]) => [a],
         TList(a) => [a],
         TMap(_, a) => [a],
@@ -419,6 +426,9 @@ fn coders(g: Gen, t: types.Ty) -> Result[((Str, Str), Gen), Fail] {
             }
             return Err(Fail { what: "`{show(g, t)}`", g })
         },
+        TNamed(n, []) if g.foreign.contains(n) => {
+            return Err(Fail { what: "`{show(g, t)}`", g })
+        },
         _ => {},
     }
     let key = show(g, t)
@@ -481,7 +491,7 @@ fn names_of(g: Gen, t: types.Ty) -> (Str, Str) {
         TStr => (jf(g, "of_str"), jf(g, "from_str")),
         TBool => (jf(g, "of_bool"), jf(g, "from_bool")),
         TNamed(n, []) if n == jf(g, g.vt) => (jf(g, "of_value"), jf(g, "from_itself")),
-        TNamed(n, []) if g.other != "" && n == g.other => (jf(g, "of_jvalue"), jf(g, "from_jvalue")),
+        TNamed(n, []) if g.other != "" && n == g.other => (jf(g, "of_other"), jf(g, "from_other")),
         _ => {
             let k = g.names.get(show(g, t)) ?? 0
             let kind = if plain(g, t) { "to" } else { "put" }
@@ -535,7 +545,7 @@ fn put_of(g: Gen, a: types.Ty, e: ast.Expr) -> ast.Expr {
         TStr => "put_str",
         TBool => "put_bool",
         TNamed(n, []) if n == jf(g, g.vt) => "put_value",
-        TNamed(n, []) if g.other != "" && n == g.other => "put_jvalue",
+        TNamed(n, []) if g.other != "" && n == g.other => "put_other",
         _ => "",
     }
     if simple != "" {
@@ -1572,7 +1582,7 @@ pub fn conversions(items: List[ast.Item], c: typecheck.Checked) -> Conversions {
         }
     }
     let span0 = ast.Span { file: 0, lo: 0, hi: 0 }
-    let g = Gen { q: "", vt: "", other: "", sp: span0, structs, enums, convs: map(), names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst }
+    let g = Gen { q: "", vt: "", other: "", foreign: [], fallible: false, sp: span0, structs, enums, convs: map(), names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst }
     let mut convs: Map[Str, Conv] = map()
     let mut order: List[Str] = []
     let mut diags: List[diag.Diag] = []
@@ -1787,13 +1797,14 @@ pub struct Expanded {
 
 // The loaded program's `items`, which checked as `c`, with every
 // `json.encode` and `json.decode`, every `yaml.encode` and `yaml.decode`,
-// and every `sql.decode`, `sql.values`, `db.all` and `db.one`, pointed at
-// its conversion; None when it uses none of them. `json`, `yaml` and
-// `rows` are those modules' names in the program, when loaded. The items
+// every `toml.encode` and `toml.decode`, and every `sql.decode`,
+// `sql.values`, `db.all` and `db.one`, pointed at its conversion; None
+// when it uses none of them. `json`, `yaml`, `toml` and `rows` are those
+// modules' names in the program, when loaded. The items
 // are the loaded ones, not the checker's rewritten ones, so checking the
 // result is checking a new program; the uses keep their ids, which `c`
 // knows.
-pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], proto: Option[Str], grpc: Option[Str], items: List[ast.Item], c: typecheck.Checked, convs: Map[Str, Conv]) -> Option[Expanded] {
+pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: List[Str], proto: Option[Str], grpc: Option[Str], items: List[ast.Item], c: typecheck.Checked, convs: Map[Str, Conv]) -> Option[Expanded] {
     let mut structs: Map[Str, ast.StructDecl] = map()
     let mut enums: Map[Str, ast.EnumDecl] = map()
     // the prelude's types too: Result is an enum like any other
@@ -1813,15 +1824,19 @@ pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], proto: Opti
         Some(q) => "{q}.{t}",
         None => "",
     }
-    let mut g = Gen { q: json ?? "", vt: "Value", other: qualified(yaml, "Node"), sp: span0, structs, enums, convs, names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst }
+    let foreign = |ms: List[(Option[Str], Str)]| ms.map(|m| qualified(m.0, m.1)).filter(|n| n != "")
+    let mut g = Gen { q: json ?? "", vt: "Value", other: qualified(yaml, "Node"), foreign: foreign([(toml, "Value")]), fallible: false, sp: span0, structs, enums, convs, names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst }
     // yaml's conversions are json's, over yaml.Node, in the yaml module
     let mut y = { g with q: yaml ?? "", vt: "Node", other: qualified(json, "Value") }
+    // toml's too, over its own Node, a toml.Value or the null TOML lacks,
+    // with an `encode` that can fail
+    let mut tg = { g with q: toml ?? "", vt: "Node", other: qualified(toml, "Value"), foreign: foreign([(json, "Value"), (yaml, "Node")]), fallible: true }
     // the modules that read rows into structs, each writing its own
     // conversions, and their problems
-    let mut rgs = rows.map(|q| Gen { q, vt: "Value", other: "", sp: span0, structs, enums, convs, names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst })
+    let mut rgs = rows.map(|q| Gen { q, vt: "Value", other: "", foreign: [], fallible: false, sp: span0, structs, enums, convs, names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst })
     let mut rdiags: List[List[diag.Diag]] = rows.map(|_| [])
     // protobuf's, in the protobuf module
-    let mut pg = { g with q: proto ?? "", vt: "", other: "" }
+    let mut pg = { g with q: proto ?? "", vt: "", other: "", foreign: [] }
     let mut wrappers: Map[Str, Str] = map()
     let mut diags: List[diag.Diag] = []
     let mut rewrites: Map[Int, ast.ExprDesc] = map()
@@ -1831,6 +1846,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], proto: Opti
     let mut found = false
     let is_json = |n: Str| json.is_some() && (n == jf(g, "encode") || n == jf(g, "decode") || n == jf(g, "to_value") || n == jf(g, "from_value"))
     let is_yaml = |n: Str| yaml.is_some() && (n == jf(y, "encode") || n == jf(y, "decode"))
+    let is_toml = |n: Str| toml.is_some() && (n == jf(tg, "encode") || n == jf(tg, "decode"))
     let is_proto = |n: Str| proto.is_some() && (n == jf(pg, "encode") || n == jf(pg, "decode"))
     let row_module = |n: Str| rgs.with_index().find(|p| n == jf(p.1, "decode") || n == jf(p.1, "values")).map(|p| p.0)
     // a table test's case, then the body
@@ -1872,6 +1888,22 @@ pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], proto: Opti
                 found = true
                 let x = convert(y, "yaml", "YAML", n, e, c, wrappers)
                 y = x.g
+                wrappers = x.wrappers
+                match x.rewrite {
+                    Some(r) => {
+                        rewrites[e.id] = r
+                    },
+                    None => {},
+                }
+                match x.diag {
+                    Some(d) => diags.push(d),
+                    None => {},
+                }
+            },
+            EVar(n) if is_toml(n) => {
+                found = true
+                let x = convert(tg, "toml", "TOML", n, e, c, wrappers)
+                tg = x.g
                 wrappers = x.wrappers
                 match x.rewrite {
                     Some(r) => {
@@ -1997,7 +2029,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], rows: List[Str], proto: Opti
     }
     let items = typecheck.rewrite_items({ c.state with rewrites }, items)
     let mut more: List[ast.Item] = []
-    for i in g.out + y.out + rgs.flat_map(|x| x.out) + pg.out {
+    for i in g.out + y.out + tg.out + rgs.flat_map(|x| x.out) + pg.out {
         let i2 = ids.item(i, mut next)
         more.push(i2)
     }
@@ -2052,7 +2084,10 @@ fn convert(g0: Gen, m: Str, holds: Str, n: Str, e: ast.Expr, c: typecheck.Checke
             let rt = written(g, TNamed("Result", [t, TStr])) ?? te(g, TyUnit)
             let value_t = te(g, TyName(jf(g, g.vt), []))
             let item = if encode && text_ {
-                fn_item(g, w, [param(g, "x", written_t)], str_t, only(g, call(g, jf(g, if plain(g, t) { "stringify" } else { "write" }), [call(g, to, [var(g, "x")])])))
+                // toml's `node_text`, which can fail, in place of `stringify`
+                let text_fn = if !plain(g, t) { "write" } else if g.fallible { "node_text" } else { "stringify" }
+                let ret = if g.fallible { written(g, TNamed("Result", [TStr, TStr])) ?? te(g, TyUnit) } else { str_t }
+                fn_item(g, w, [param(g, "x", written_t)], ret, only(g, call(g, jf(g, text_fn), [call(g, to, [var(g, "x")])])))
             } else if text_ {
                 fn_item(g, w, [param(g, "s", str_t)], rt, only(g, call(g, jf(g, "from_text"), [var(g, "s"), var(g, from)])))
             } else if encode {
@@ -2238,6 +2273,8 @@ fn no_form(g: Gen, e: ast.Expr, what: Str, t: types.Ty, inner: Str, holds: Str) 
         "a row is read into a struct whose fields are Int, a fixed-size integer, Float, Str, Bool, Bytes, or an Option of one of those"
     } else if holds == "YAML" {
         "YAML holds Int, the fixed-size integers, Float, Str, Bool, yaml.Node, Option, List, Map with Str keys, tuples, and structs and enums of those"
+    } else if holds == "TOML" {
+        "TOML holds Int, the fixed-size integers, Float, Str, Bool, toml.Value, Option, List, Map with Str keys, tuples, and structs and enums of those"
     } else {
         "JSON holds Int, the fixed-size integers, Float, Str, Bool, json.Value, Option, List, Map with Str keys, tuples, and structs and enums of those"
     }

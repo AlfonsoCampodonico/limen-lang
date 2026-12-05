@@ -1184,15 +1184,15 @@ fn from_itself(n: Node, at: Str) -> Result[Node, Str] {
 
 // A `json.Value` inside a value `encode` writes or `decode` reads is the
 // YAML of the same shape, through `from_json` and `to_json`.
-fn of_jvalue(x: json.Value) -> Node {
+fn of_other(x: json.Value) -> Node {
     from_json(x)
 }
 
-fn put_jvalue(x: json.Value) -> List[Part] {
+fn put_other(x: json.Value) -> List[Part] {
     [Leaf(from_json(x))]
 }
 
-fn from_jvalue(n: Node, at: Str) -> Result[json.Value, Str] {
+fn from_other(n: Node, at: Str) -> Result[json.Value, Str] {
     match to_json(n) {
         Ok(v) => Ok(v),
         Err(e) => Err(if at.is_empty() { e } else { "`{at}`: {e}" }),

@@ -72,7 +72,14 @@ type st = {
   other : string;
       (* the other one's, as named here, "" when it is not loaded: yaml
          converts a json.Value as the YAML of the same shape, and json, which
-         cannot call yaml, refuses a yaml.Node *)
+         cannot call yaml, refuses a yaml.Node. toml's is toml.Value, which
+         its conversions, over toml's own Node, hold as it is *)
+  foreign : string list;
+      (* the value types of the other formats, which this one has no form
+         for: json's and yaml's toml.Value, toml's json.Value and yaml.Node *)
+  fallible : bool;
+      (* `encode` gives a Result, as toml's does: not every value is a
+         document, and TOML has no null *)
   mutable sp : span; (* the use being expanded, for every node written *)
   structs : (string, struct_decl) Hashtbl.t;
   enums : (string, enum_decl) Hashtbl.t;
@@ -142,7 +149,7 @@ let kids st t =
   try
     match repr t with
     | TNamed (n, args) when Hashtbl.mem st.convs n -> [ (Hashtbl.find st.convs n).c_rep args ]
-    | TNamed (n, []) when n = jf st st.vt || (st.other <> "" && n = st.other) -> []
+    | TNamed (n, []) when n = jf st st.vt || (st.other <> "" && n = st.other) || List.mem n st.foreign -> []
     | TNamed ("Option", [ a ]) | TList a | TMap (_, a) -> [ a ]
     | TNamed (n, args) when is_tuple_name n -> args
     | TNamed (n, args) when Hashtbl.mem st.structs n ->
@@ -235,7 +242,8 @@ let rec coders st t : string * string =
   | TBool -> (jf st "of_bool", jf st "from_bool")
   | TNamed (n, []) when n = jf st st.vt -> (jf st "of_value", jf st "from_itself")
   | TNamed (n, []) when st.other <> "" && n = st.other ->
-    if st.vt = "Node" then (jf st "of_jvalue", jf st "from_jvalue") else raise (Unsupported (sprintf "`%s`" (show t)))
+    if st.vt = "Node" then (jf st "of_other", jf st "from_other") else raise (Unsupported (sprintf "`%s`" (show t)))
+  | TNamed (n, []) when List.mem n st.foreign -> raise (Unsupported (sprintf "`%s`" (show t)))
   | t -> (
     let key = show t in
     let enc_name k = jf st (sprintf (if plain st t then "to$%d" else "put$%d") k) in
@@ -288,7 +296,7 @@ and bodies st t : block * block * block option =
      itself *)
   let put_of a e =
     let p, _ = coders st a in
-    let simple = match repr a with TInt -> Some "put_int" | TFloat -> Some "put_float" | TStr -> Some "put_str" | TBool -> Some "put_bool" | TNamed (n, []) when n = jf st st.vt -> Some "put_value" | TNamed (n, []) when st.other <> "" && n = st.other -> Some "put_jvalue" | _ -> None in
+    let simple = match repr a with TInt -> Some "put_int" | TFloat -> Some "put_float" | TStr -> Some "put_str" | TBool -> Some "put_bool" | TNamed (n, []) when n = jf st st.vt -> Some "put_value" | TNamed (n, []) when st.other <> "" && n = st.other -> Some "put_other" | _ -> None in
     match simple with
     | Some h -> call st (jf st h) [ e ]
     | None ->
@@ -1088,7 +1096,7 @@ let conversions (items : item list) : (string, conv) Hashtbl.t * Diag.t list =
     items;
   (* a representation that holds its type again would be converted forever *)
   let st =
-    { q = ""; vt = ""; other = ""; sp = Span.dummy; structs; enums; convs; names = Hashtbl.create 1; cyc = Hashtbl.create 1; pln = Hashtbl.create 1; count = 0;
+    { q = ""; vt = ""; other = ""; foreign = []; fallible = false; sp = Span.dummy; structs; enums; convs; names = Hashtbl.create 1; cyc = Hashtbl.create 1; pln = Hashtbl.create 1; count = 0;
       out = []; diags = [] }
   in
   List.iter
@@ -1179,21 +1187,29 @@ let rec concrete t =
   | _ -> true
 
 (* The program with every `json.encode` and `json.decode`, every
-   `yaml.encode` and `yaml.decode`, and every `sql.decode`, `sql.values`,
-   `db.all` and `db.one`, and every gRPC `c.call` and `c.call_within`,
-   pointed at its conversion and those conversions added, or None when it
-   uses none of them. [json], [yaml], [rows], [proto] and [grpc] are those
-   modules' names here, when loaded. *)
-let expand ?json ?yaml ?(rows = []) ?proto ?grpc ?(convs = Hashtbl.create 1) (items : item list) : (item list * Diag.t list) option =
+   `yaml.encode` and `yaml.decode`, every `toml.encode` and `toml.decode`,
+   and every `sql.decode`, `sql.values`, `db.all` and `db.one`, and every
+   gRPC `c.call` and `c.call_within`, pointed at its conversion and those
+   conversions added, or None when it uses none of them. [json], [yaml],
+   [toml], [rows], [proto] and [grpc] are those modules' names here, when
+   loaded. *)
+let expand ?json ?yaml ?toml ?(rows = []) ?proto ?grpc ?(convs = Hashtbl.create 1) (items : item list) : (item list * Diag.t list) option =
   begin
     let structs = Hashtbl.create 16 and enums = Hashtbl.create 16 in
     (* the prelude's types too: Result is an enum like any other *)
     List.iter (function IStruct s -> Hashtbl.replace structs s.st_name s | IEnum e -> Hashtbl.replace enums e.en_name e | _ -> ()) (Prelude.items () @ items);
-    let mk ?(other = "") vt q = { q; vt; other; sp = Span.dummy; structs; enums; convs; names = Hashtbl.create 16; cyc = Hashtbl.create 16; pln = Hashtbl.create 16; count = 0; out = []; diags = [] } in
+    let mk ?(other = "") ?(foreign = []) ?(fallible = false) vt q = { q; vt; other; foreign; fallible; sp = Span.dummy; structs; enums; convs; names = Hashtbl.create 16; cyc = Hashtbl.create 16; pln = Hashtbl.create 16; count = 0; out = []; diags = [] } in
     let qualified m t = match m with Some q -> q ^ "." ^ t | None -> "" in
-    let js = mk ~other:(qualified yaml "Node") "Value" (Option.value ~default:"" json) in
+    let foreign ms = List.filter (fun n -> n <> "") (List.map (fun (m, t) -> qualified m t) ms) in
+    let js = mk ~other:(qualified yaml "Node") ~foreign:(foreign [ (toml, "Value") ]) "Value" (Option.value ~default:"" json) in
     (* yaml's conversions are json's, over yaml.Node, in the yaml module *)
-    let ys = mk ~other:(qualified json "Value") "Node" (Option.value ~default:"" yaml) in
+    let ys = mk ~other:(qualified json "Value") ~foreign:(foreign [ (toml, "Value") ]) "Node" (Option.value ~default:"" yaml) in
+    (* toml's too, over its own Node, a toml.Value or the null TOML lacks,
+       with an `encode` that can fail *)
+    let ts =
+      mk ~other:(qualified toml "Value") ~foreign:(foreign [ (json, "Value"); (yaml, "Node") ]) ~fallible:true "Node"
+        (Option.value ~default:"" toml)
+    in
     (* the modules that read rows into structs, each writing its own conversions *)
     let rgs = List.map (mk "Value") rows in
     (* protobuf's, in the protobuf module *)
@@ -1204,6 +1220,7 @@ let expand ?json ?yaml ?(rows = []) ?proto ?grpc ?(convs = Hashtbl.create 1) (it
     let found = ref false in
     let is_json n = json <> None && (n = jf js "encode" || n = jf js "decode" || n = jf js "to_value" || n = jf js "from_value") in
     let is_yaml n = yaml <> None && (n = jf ys "encode" || n = jf ys "decode") in
+    let is_toml n = toml <> None && (n = jf ts "encode" || n = jf ts "decode") in
     let is_proto n = proto <> None && (n = jf ps "encode" || n = jf ps "decode") in
     let row_module n = List.find_opt (fun st -> n = jf st "decode" || n = jf st "values") rgs in
     let db_module (recv : expr) =
@@ -1241,6 +1258,7 @@ let expand ?json ?yaml ?(rows = []) ?proto ?grpc ?(convs = Hashtbl.create 1) (it
           ~notes:
             [ (if holds = "SQL" then "a row is read into a struct whose fields are Int, a fixed-size integer, Float, Str, Bool, Bytes, or an Option of one of those"
                else if holds = "YAML" then "YAML holds Int, the fixed-size integers, Float, Str, Bool, yaml.Node, Option, List, Map with Str keys, tuples, and structs and enums of those"
+               else if holds = "TOML" then "TOML holds Int, the fixed-size integers, Float, Str, Bool, toml.Value, Option, List, Map with Str keys, tuples, and structs and enums of those"
                else "JSON holds Int, the fixed-size integers, Float, Str, Bool, json.Value, Option, List, Map with Str keys, tuples, and structs and enums of those") ]
         :: st.diags
     in
@@ -1268,7 +1286,11 @@ let expand ?json ?yaml ?(rows = []) ?proto ?grpc ?(convs = Hashtbl.create 1) (it
             let value = written st (TNamed (jf st st.vt, [])) and result = written st (TNamed ("Result", [ t; TStr ])) in
             let body, params, ret =
               match (encode, text) with
-              | true, true -> (block st [] (call st (jf st (if plain st t then "stringify" else "write")) [ call st to_ [ var st "x" ] ]), [ prm "x" (written st t) ], written st TStr)
+              | true, true ->
+                (* toml's `node_text`, which can fail, in place of `stringify` *)
+                let text = if plain st t then if st.fallible then "node_text" else "stringify" else "write" in
+                let ret = if st.fallible then written st (TNamed ("Result", [ TStr; TStr ])) else written st TStr in
+                (block st [] (call st (jf st text) [ call st to_ [ var st "x" ] ]), [ prm "x" (written st t) ], ret)
               | false, true -> (block st [] (call st (jf st "from_text") [ var st "s"; var st from ]), [ prm "s" (written st TStr) ], result)
               | true, false -> (block st [] (if plain st t then call st to_ [ var st "x" ] else call st (jf st "value_of_parts") [ call st to_ [ var st "x" ] ]), [ prm "x" (written st t) ], value)
               | false, false -> (block st [] (call st from [ var st "v"; str st "" ]), [ prm "v" value ], result)
@@ -1390,6 +1412,11 @@ let expand ?json ?yaml ?(rows = []) ?proto ?grpc ?(convs = Hashtbl.create 1) (it
         (* one list of problems for both, in source order *)
         js.diags <- ys.diags @ js.diags;
         ys.diags <- []
+      | EVar n when is_toml n ->
+        found := true;
+        convert ts "toml" "TOML" n e;
+        js.diags <- ts.diags @ js.diags;
+        ts.diags <- []
       | EVar n when row_module n <> None -> (
         found := true;
         let st = Option.get (row_module n) in
@@ -1455,6 +1482,6 @@ let expand ?json ?yaml ?(rows = []) ?proto ?grpc ?(convs = Hashtbl.create 1) (it
     if not !found then None
     else
       Some
-        ( items @ List.rev js.out @ List.rev ys.out @ List.concat_map (fun st -> List.rev st.out) rgs @ List.rev ps.out,
+        ( items @ List.rev js.out @ List.rev ys.out @ List.rev ts.out @ List.concat_map (fun st -> List.rev st.out) rgs @ List.rev ps.out,
           List.rev js.diags @ List.concat_map (fun st -> List.rev st.diags) rgs )
   end

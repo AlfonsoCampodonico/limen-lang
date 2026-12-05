@@ -610,7 +610,7 @@ pub fn html(mods: List[ModuleDoc]) -> Str {
 // Modules.std_modules (std_text.ml, which src/dune writes), the order
 // `--std` documents them in.
 pub fn std_names() -> List[Str] {
-    ["json", "list", "text", "http", "format", "time", "regex", "sql", "errors", "hex", "base64", "hash", "csv", "url", "flags", "log", "path", "uuid", "compress", "postgres", "redis", "stream", "websocket", "crypto", "unicode", "yaml", "kube", "protobuf", "hpack", "http2", "grpc", "collections"]
+    ["json", "list", "text", "http", "format", "time", "regex", "sql", "errors", "hex", "base64", "hash", "csv", "url", "flags", "log", "path", "uuid", "compress", "postgres", "redis", "stream", "websocket", "crypto", "unicode", "yaml", "kube", "protobuf", "hpack", "http2", "grpc", "collections", "toml"]
 }
 
 // Why a module cannot be documented: a file that cannot be read (status

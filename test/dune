@@ -17,7 +17,8 @@
   (glob_files tls/*.py)
   (glob_files compressed/*)
   (source_tree zoneinfo)
-  (source_tree yaml-suite)))
+  (source_tree yaml-suite)
+  (source_tree toml-suite)))
 
 ; `limen lsp` end to end over stdio.
 (rule
