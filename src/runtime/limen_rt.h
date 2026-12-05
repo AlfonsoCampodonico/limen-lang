@@ -160,6 +160,7 @@ W_RT void *w_realloc(void *p, size_t n);
 W_RT char *w_strdup(const char *c);
 W_RT char *w_strndup(const char *c, size_t n);
 W_RT void w_leakcheck(void);
+W_RT void w_cov_start(const char *const *files, const int32_t *at, unsigned char *hit, int32_t n);
 
 /* A panic boundary: `catch(|| ...)`, and every task. A panic inside one
    jumps back to it; memory and OS handles the abandoned code owned are not

@@ -139,6 +139,32 @@ let where_of (sp : Span.t) =
     let l, c = Source.line_col sp.file sp.lo in
     Printf.sprintf "%s:%d:%d" sp.file l c
 
+(* `test --coverage`: where each statement that ran starts, as (file,
+   offset), from the `limen-coverage: OFFSET FILE` lines a test binary built
+   with Cgen.coverage writes to stderr at exit. *)
+let coverage : (string * int, unit) Hashtbl.t option ref = ref None
+
+(* [text] without its coverage lines, which go to [coverage]. *)
+let take_coverage text =
+  match !coverage with
+  | None -> text
+  | Some ran ->
+    let p = "limen-coverage: " in
+    String.split_on_char '\n' text
+    |> List.filter (fun l ->
+           if not (String.starts_with ~prefix:p l) then true
+           else begin
+             let rest = String.sub l (String.length p) (String.length l - String.length p) in
+             (match String.index_opt rest ' ' with
+              | Some k -> (
+                match int_of_string_opt (String.sub rest 0 k) with
+                | Some off -> Hashtbl.replace ran (String.sub rest (k + 1) (String.length rest - k - 1), off) ()
+                | None -> ())
+              | None -> ());
+             false
+           end)
+    |> String.concat "\n"
+
 (* Run the native test binary [exe] with [args] (plus an fs grant to a fresh
    directory when [takes_fs]). Returns the exit status, stderr and seconds. *)
 let run_test_binary exe args takes_fs =
@@ -153,7 +179,7 @@ let run_test_binary exe args takes_fs =
   let secs = Unix.gettimeofday () -. start in
   Option.iter Caps.remove_tree dir;
   Unix.close fd;
-  (status, In_channel.with_open_bin err In_channel.input_all, secs)
+  (status, take_coverage (In_channel.with_open_bin err In_channel.input_all), secs)
 
 (* A failed run's message and location, from the panic it printed. *)
 let failure text =
@@ -282,12 +308,15 @@ let cmd_test file (o : test_opts) =
   let start = Unix.gettimeofday () in
   (* a test's own output goes to stdout; with --json, it would break the JSON *)
   let out s = if not o.json then (print_string s; flush stdout) in
-  if o.coverage && o.bench <> None then die_usage "--coverage runs the tests interpreted: leave out --bench";
+  if o.coverage && o.bench <> None then die_usage "--coverage builds the tests to count lines: leave out --bench";
+  if o.coverage && o.interp then die_usage "--coverage runs the tests native: leave out --interp";
   if o.interp && o.bench <> None then die_usage "benchmarks run native: leave out --interp";
-  (* coverage counts what the interpreter runs *)
-  let interp = o.interp || o.coverage in
+  let interp = o.interp in
   if not interp then need_cc "test";
-  if o.coverage then Interp.coverage := Some (Hashtbl.create 1024);
+  if o.coverage then begin
+    coverage := Some (Hashtbl.create 1024);
+    Cgen.coverage := true
+  end;
   let test_results, bench_results =
     if not interp then run_native_tests items tests benches o.bench
     else
@@ -327,7 +356,7 @@ let cmd_test file (o : test_opts) =
          (Obj
             ([ ("tests", List tests); ("benches", List benches); ("passed", Int passed); ("failed", Int failed); ("seconds", Float (micro total)) ]
             @
-            match !Interp.coverage with
+            match !coverage with
             | None -> []
             | Some ran ->
               [ ( "coverage",
@@ -358,7 +387,7 @@ let cmd_test file (o : test_opts) =
       (count (List.length test_results) "test")
       (if bench_results = [] then "" else ", " ^ count (List.length bench_results) "bench")
       failed (fmt_secs total);
-    match !Interp.coverage with Some ran -> print_string (Coverage.to_text (Coverage.report items ran)) | None -> ()
+    match !coverage with Some ran -> print_string (Coverage.to_text (Coverage.report items ran)) | None -> ()
   end;
   exit (if failed = 0 then 0 else 1)
 
