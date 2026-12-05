@@ -12,7 +12,7 @@ then harden it, then promise not to break it.
 This file is the plan. The design doc keeps the reasons and the history of
 what was done; its older lists of what was missing point here.
 
-Updated 2026-12-04, after 0.8.16.
+Updated 2026-12-05, after 0.9.0.
 
 ## 0.4: a server you can leave running (done, 0.4.0)
 
@@ -377,6 +377,46 @@ book and SPEC.md describe 1.0 exactly.
   `put_i16_le` and the rest). A foreign `mut b: Bytes` is a `void *` C
   writes into. hex, base64, uuid, hash, compress, websocket, postgres and
   redis build their bytes this way instead of through `List[Int]`.
+
+## Less to write, and what a service needs
+
+What Go, Rust, Ruby and .NET have that Limen still lacks, in order. None
+of it breaks code, so it can land in a 1.x.
+
+- Generators and iterators. A function that hands out values one at a
+  time and that `for` reads, so a tree walk, a paginated API or a
+  tokenizer needs no channel, task or callback; with lazy `map`,
+  `filter`, `take` and `zip` over them, and `List`, `Map`, `Set` and
+  `stream` readable the same way. Decide first: compiled to a state
+  machine, or run on a fiber, which the runtime already has.
+- Derive, and macros only if derive is not enough. The compiler writes
+  conversions only for JSON, YAML, protobuf and SQL rows; a type should
+  be able to ask for the others the same way (`@derive(...)`: equality,
+  hashing, ordering, printing, a default, TOML), and a library should be
+  able to add its own. Both compilers have to agree on what is
+  generated, so the generated code is shown by a command, not hidden.
+- `limen lint`. Checks the type checker does not make: results and
+  variables never used, a capability passed and never used, copies that
+  could be borrows, needless `clone`s, a `match` that a `?` would say,
+  shadowed names. Each with a fix that `--fix` applies, run by
+  `limen-compiler`, and reported through the MCP server and the language
+  server.
+- Incremental checking. `check`, `build` and the language server keep
+  what they checked for each module, keyed by its source and the
+  interfaces of what it uses, and check again only what changed. It
+  matters most for the language server, which stays in OCaml past 1.0.
+- Time and numbers. Time zones, read from the system's database (the
+  sandbox already allows reading it), with local dates, offsets and
+  formatting; today everything is UTC. A `Decimal` for money, and
+  integers that do not overflow.
+- A `toml` module, reading and writing TOML into the same conversions
+  `json` and `yaml` use (`@key`, `@encode`, `@decode`). The toolchain
+  already reads `limen.toml`.
+- Observability. Structured logging with fields, and levels set at run
+  time, in `log`; metrics (counters, gauges, histograms) with a
+  Prometheus endpoint for the http server; traces with OpenTelemetry
+  over OTLP, which `grpc` and `protobuf` can already speak, carried
+  across tasks and through http and grpc calls.
 
 ## After 1.0
 
