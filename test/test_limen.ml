@@ -1385,16 +1385,6 @@ fn main(root: Root) -> Result[(), IoError] {
 }
 |}
     "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\nHELLO; bytes([3, 2, 1]); 70000; close 1000\n";
-  (* ---------- coverage: the lines a program's tests ran ---------- *)
-  (let src = "fn sign(x: Int) -> Str {\n    if x < 0 {\n        return \"negative\"\n    }\n    \"not negative\"\n}\n\ntest \"positive\" {\n    assert(sign(3) == \"not negative\")\n}\n\nfn main(root: Root) {}\n" in
-   let items, ds, _ = compile "coverage" src in
-   let ran = Hashtbl.create 16 in
-   Interp.coverage := Some ran;
-   let _ = if ds = [] then Interp.run_tests ~out:ignore items else [] in
-   Interp.coverage := None;
-   let report = Coverage.to_text (Coverage.report items ran) in
-   let has s sub = let n = String.length s and m = String.length sub in let rec go i = i + m <= n && (String.sub s i m = sub || go (i + 1)) in go 0 in
-   ok "coverage-report" (has report "66% (2 of 3)" && has report "not run: 3") report);
   (* ---------- UInt8 to UInt64: wrapping unsigned arithmetic ---------- *)
   out "uint" {|// FNV-1a, 32-bit: a hash written with wrapping unsigned arithmetic
 fn fnv1a(s: Str) -> UInt32 {
@@ -4454,6 +4444,24 @@ bench "boom" {
     ok "cli-test-interp-note" (code = 0 && e = note && Interp_util.find_sub o "1 test, 0 failed" 0 <> None) (sprintf "%d %S %S" code o e);
     let code, _, e = cli [ "test"; f; "--interp"; "--bench" ] in
     ok "cli-test-interp-bench" (code = 2 && Interp_util.find_sub e "benchmarks run native" 0 <> None) (sprintf "%d %S" code e);
+    (* --coverage: the lines of the program's own functions the native
+       tests ran; a failing test's lines count, and its message is its own *)
+    let cov = Filename.concat tmpdir "coverage.lmn" in
+    Out_channel.with_open_bin cov (fun oc ->
+        output_string oc
+          "fn sign(x: Int) -> Str {\n    if x < 0 {\n        return \"negative\"\n    }\n    \"not negative\"\n}\n\nfn big(x: Int) -> Int {\n    if x > 1 {\n        panic(\"too big\")\n    }\n    x\n}\n\ntest \"positive\" {\n    assert(sign(3) == \"not negative\")\n}\n\ntest \"fails\" {\n    assert(big(2) == 2)\n}\n\nfn main(root: Root) {}\n");
+    let has s sub = Interp_util.find_sub s sub 0 <> None in
+    let code, o, _ = cli [ "test"; cov; "--coverage" ] in
+    ok "cli-test-coverage"
+      (code = 1 && has o "FAIL  fails\n      too big\n" && has o "coverage: 66% of 6 lines ran\n"
+       && has o "coverage.lmn: 66% (4 of 6); not run: 3, 12\n" && not (has o "limen-coverage"))
+      (sprintf "%d %S" code o);
+    let code, o, _ = cli [ "test"; cov; "--coverage"; "--json" ] in
+    ok "cli-test-coverage-json"
+      (code = 1 && has o {|"coverage":[{"file":|} && has o {|"lines":6,"ran":4,"missed":[3,12]}]|} && has o {|"message":"too big"|})
+      (sprintf "%d %S" code o);
+    let code, _, e = cli [ "test"; cov; "--coverage"; "--interp" ] in
+    ok "cli-test-coverage-interp" (code = 2 && has e "--coverage runs the tests native") (sprintf "%d %S" code e);
     let no_cc cmd =
       let e = f ^ ".err" in
       let code =

@@ -329,10 +329,10 @@ kubeconfig.
   (done: the development build kept and run where it is, so macOS doesn't
   check a new copy of it each time); `run` and `test` native by default,
   with `--interp` for one release (done: `--interp` prints a deprecation
-  note, `test --coverage` still runs interpreted, and with no C compiler
+  note, and with no C compiler
   `run` hands the program to the self-hosted compiler's `eval`); then
-  `interp.ml` goes, and `test --coverage` with it unless it moves to
-  native code, and the tests
+  `interp.ml` goes (`test --coverage` already runs native: the test
+  binary marks each statement that starts and lists them at exit), and the tests
   that compare the interpreter with native builds compare `eval`
   instead; the language server stays in OCaml past 1.0, since it is
   long-running and latency-bound and the self-hosted checker is about

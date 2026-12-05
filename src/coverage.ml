@@ -1,7 +1,7 @@
 (* `limen test --coverage`: which lines of the program's own code its tests
    ran. A line counts when a statement or a block's value starts on it; the
-   interpreter records the ones that run (Interp.coverage). Test functions
-   and the standard library are left out. *)
+   test binary, built with Cgen.coverage, says which of those places ran.
+   Test functions and the standard library are left out. *)
 open Ast
 
 (* Where every statement and block value of [items]' non-test functions

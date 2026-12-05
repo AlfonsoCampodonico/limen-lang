@@ -2461,13 +2461,6 @@ let rec pmatch p v binds =
   | _ -> false
 
 
-(* `limen test --coverage`: where each statement and block value that ran
-   starts, as (file, offset). None when coverage is off, which costs one
-   load per statement. *)
-let coverage : (string * int, unit) Hashtbl.t option ref = ref None
-
-let covered (sp : Span.t) = match !coverage with Some t -> Hashtbl.replace t (sp.file, sp.lo) () | None -> ()
-
 let rec eval rt env e : value =
   match e.edesc with
   | EInt n -> (match Types.repr e.ety with Types.TFixed (false, b) -> VUInt (b, n) | Types.TFixed (true, b) -> VSInt (b, sext b n) | _ -> VInt n)
@@ -3219,7 +3212,7 @@ and eval_block rt env b =
    leaving the block. *)
 and run_stmts rt env ss tail =
   match ss with
-  | [] -> ( match tail with Some e -> covered e.espan; eval rt env e | None -> VUnit)
+  | [] -> ( match tail with Some e -> eval rt env e | None -> VUnit)
   | { sdesc = SDefer d; _ } :: rest -> (
     (* the scopes as they are now: later lets are not seen, but the values
        of the names already there are, as they are when it runs *)
@@ -3229,7 +3222,7 @@ and run_stmts rt env ss tail =
     | v -> run_defer (); v
     | exception (Cancelled as e) -> !current.unwinding <- true; run_defer (); raise e
     | exception e -> run_defer (); raise e)
-  | s :: rest -> covered s.sspan; exec rt env s; run_stmts rt env rest tail
+  | s :: rest -> exec rt env s; run_stmts rt env rest tail
 
 and exec rt env s =
   match s.sdesc with

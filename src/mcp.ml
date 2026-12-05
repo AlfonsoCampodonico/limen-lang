@@ -53,13 +53,19 @@ let tools =
 
 let file = "input.lmn"
 
+(* The program with the limen.toml around it, its dependencies included, as
+   `limen check` loads it; a git dependency comes from the cache only. *)
 let analyze src =
   Modules.overlay := [];
-  match Modules.load file src with
+  match Package.load file with
+  | Error d -> (None, [ d ], [])
+  | Ok pkg -> (
+  let deps = match pkg with Some p -> List.map (fun (d : Package.dep) -> (d.dname, d.dir)) p.deps | None -> [] in
+  match Modules.load ~deps file src with
   | [], (_ :: _ as ds) -> (None, ds, [])
   | items, loading ->
     let ds, infos = Check.check_program items in
-    (Some items, loading @ ds, infos)
+    (Some items, loading @ ds, infos))
 
 let truncate s = if String.length s > 65536 then String.sub s 0 65536 ^ "\n[output truncated]" else s
 
