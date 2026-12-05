@@ -1,0 +1,2175 @@
+// TOML 1.0: text to values (`parse`), values back to text (`stringify`),
+// the values' accessors, and the conversions `encode` and `decode` the
+// compiler writes for each type, as for `json` and `yaml`. Arrays and
+// inline tables are tracked in lists, not by recursion, when they are read
+// and written, so no document costs a deep stack.
+use json
+
+// A TOML value. A `Table` keeps its pairs in source order; `parse` makes
+// the document itself a `Table`. TOML has no null.
+pub enum Value {
+    Str(Str),
+    Int(Int),
+    Float(Float),
+    Bool(Bool),
+    Datetime(Datetime),
+    Array(List[Value]),
+    Table(List[Pair]),
+}
+
+// One entry of a table.
+pub struct Pair {
+    key: Str,
+    value: Value,
+}
+
+// A calendar date, as TOML writes it: `1979-05-27`.
+pub struct Date {
+    year: Int,
+    month: Int,     // 1 to 12
+    day: Int,       // 1 to 31
+}
+
+// A time of day: `07:32:00.999`. `nanos` is the fraction of the second in
+// nanoseconds; digits past the ninth are dropped.
+pub struct Time {
+    hour: Int,      // 0 to 23
+    minute: Int,    // 0 to 59
+    second: Int,    // 0 to 60, for a leap second
+    nanos: Int,
+}
+
+// TOML's four kinds of date and time, by which parts are there: an offset
+// date-time has all three (`1979-05-27T07:32:00Z` has the offset 0), a
+// local date-time no `offset`, a local date only `date`, and a local time
+// only `time`. `offset` is in minutes east of UTC, `-07:00` being -420.
+pub struct Datetime {
+    date: Option[Date],
+    time: Option[Time],
+    offset: Option[Int],
+}
+
+// ---------- reading values (methods on Value) ----------
+
+// The value of `key` in a table: `v.get("server")`. `parse` refuses a
+// table that repeats a key; in one built with a key twice, the first wins.
+pub fn get(self: Value, key: Str) -> Option[Value] {
+    match self {
+        Table(pairs) => {
+            for p in pairs {
+                if p.key == key {
+                    return Some(p.value)
+                }
+            }
+            None
+        },
+        _ => None,
+    }
+}
+
+// Item `i` of an array.
+pub fn at(self: Value, i: Int) -> Option[Value] {
+    match self {
+        Array(items) => items.get(i),
+        _ => None,
+    }
+}
+
+pub fn as_str(self: Value) -> Option[Str] {
+    match self {
+        Str(s) => Some(s),
+        _ => None,
+    }
+}
+
+// An `Int`, or a `Float` that is a whole number.
+pub fn as_int(self: Value) -> Option[Int] {
+    match self {
+        Int(n) => Some(n),
+        Float(x) => if x.abs() < 9223372036854775807.0 && x == x.to_int().to_float() { Some(x.to_int()) } else { None },
+        _ => None,
+    }
+}
+
+// A `Float`, or an `Int` as one.
+pub fn as_float(self: Value) -> Option[Float] {
+    match self {
+        Float(x) => Some(x),
+        Int(n) => Some(n.to_float()),
+        _ => None,
+    }
+}
+
+pub fn as_bool(self: Value) -> Option[Bool] {
+    match self {
+        Bool(b) => Some(b),
+        _ => None,
+    }
+}
+
+pub fn as_datetime(self: Value) -> Option[Datetime] {
+    match self {
+        Datetime(d) => Some(d),
+        _ => None,
+    }
+}
+
+pub fn as_array(self: Value) -> Option[List[Value]] {
+    match self {
+        Array(items) => Some(items),
+        _ => None,
+    }
+}
+
+// A table's pairs, in source order.
+pub fn pairs(self: Value) -> Option[List[Pair]] {
+    match self {
+        Table(pairs) => Some(pairs),
+        _ => None,
+    }
+}
+
+// The date-time as TOML (and RFC 3339) writes it: `1979-05-27T07:32:00Z`,
+// `1979-05-27T00:32:00.5-07:00`, `1979-05-27` or `07:32:00`. The offset 0
+// is `Z`, and a fraction keeps the digits it needs.
+pub fn datetime_text(d: Datetime) -> Str {
+    let mut out = ""
+    match d.date {
+        Some(x) => {
+            out = "{pad(x.year, 4)}-{pad(x.month, 2)}-{pad(x.day, 2)}"
+        },
+        None => {},
+    }
+    match d.time {
+        Some(t) => {
+            if d.date.is_some() {
+                out = out + "T"
+            }
+            out = out + "{pad(t.hour, 2)}:{pad(t.minute, 2)}:{pad(t.second, 2)}"
+            if t.nanos > 0 {
+                let mut f = pad(t.nanos, 9)
+                while f.ends_with("0") {
+                    f = f.slice(0, f.len() - 1)
+                }
+                out = out + "." + f
+            }
+        },
+        None => {},
+    }
+    match d.offset {
+        Some(0) => {
+            out = out + "Z"
+        },
+        Some(m) => {
+            let a = m.abs()
+            out = out + (if m < 0 { "-" } else { "+" }) + "{pad(a / 60, 2)}:{pad(a % 60, 2)}"
+        },
+        None => {},
+    }
+    out
+}
+
+// An offset date-time as epoch milliseconds, the number `Clock.now_ms()`
+// returns and the `time` module takes; `None` for the local kinds, which
+// name no one moment.
+pub fn epoch_ms(self: Datetime) -> Option[Int] {
+    match (self.date, self.time, self.offset) {
+        (Some(d), Some(t), Some(off)) => {
+            let y = if d.month <= 2 { d.year - 1 } else { d.year }
+            let era = (if y >= 0 { y } else { y - 399 }) / 400
+            let yoe = y - era * 400
+            let mp = if d.month > 2 { d.month - 3 } else { d.month + 9 }
+            let doy = (153 * mp + 2) / 5 + d.day - 1
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+            let days = era * 146097 + doe - 719468
+            let secs = ((days * 24 + t.hour) * 60 + t.minute) * 60 + t.second
+            Some(secs * 1000 + t.nanos / 1000000 - off * 60000)
+        },
+        _ => None,
+    }
+}
+
+fn pad(n: Int, width: Int) -> Str {
+    let mut s = n.to_str()
+    while s.len() < width {
+        s = "0" + s
+    }
+    s
+}
+
+// ---------- limits ----------
+
+// How many arrays and inline tables may be open inside each other.
+pub fn max_depth() -> Int {
+    512
+}
+
+// ---------- parsing ----------
+
+// The document `s` as a `Table`. Everything TOML 1.0 refuses is an error
+// that starts with the line and column where it is found, both counted
+// from 1: "line 3, column 1: the table `server` is defined twice". The text
+// must be UTF-8; a byte-order mark at the start is skipped.
+pub fn parse(s: Str) -> Result[Value, Str] {
+    let bs = s.bytes()
+    let mut r = Rd { s, bs, n: bs.len(), kind: [], how: [], keys: [], kids: [], leaf: [], index: map() }
+    r.check_utf8()?
+    let root = r.node(0, 1)
+    let mut cur = root
+    let mut i = if r.n >= 3 && r.bs[0] == 239 && r.bs[1] == 187 && r.bs[2] == 191 { 3 } else { 0 }
+    while i < r.n {
+        i = r.blanks(i)
+        if i >= r.n {
+            break
+        }
+        let b = r.bs[i]
+        if b == 35 || b == 10 || b == 13 {
+            i = r.line_end(i)?
+        } else if b == 91 {
+            let aot = i + 1 < r.n && r.bs[i + 1] == 91
+            let open = if aot { 2 } else { 1 }
+            let (path, j) = r.key(i + open)?
+            if j >= r.n || r.bs[j] != 93 || (aot && (j + 1 >= r.n || r.bs[j + 1] != 93)) {
+                return Err(r.fail(j, if aot { "expected `]]` after the table's name" } else { "expected `]` after the table's name" }))
+            }
+            cur = r.header(path, aot, i)?
+            i = r.line_end(j + open)?
+        } else {
+            let (path, j) = r.key(i)?
+            if j >= r.n || r.bs[j] != 61 {
+                return Err(r.fail(j, "expected `=` after a key"))
+            }
+            let (t, pos) = r.place(cur, path, i)?
+            let (id, k) = r.value(r.blanks(j + 1))?
+            r.kids[t][pos] = id
+            i = r.line_end(k)?
+        }
+    }
+    Ok(r.build())
+}
+
+// The reader: the text, and what it has read so far as a list of nodes,
+// each a table (kind 0), an array (1), an array of tables (2) or a leaf
+// (3), numbered in the order they were made, so a node's parts come after
+// it. A table's `how` says what made it: 0 a header naming a table under
+// it (`[a.b]` makes `a`), 1 its own header, 2 a dotted key (`a.b = 1`
+// makes `a`), 3 an inline table. `index` finds a key's position in a
+// table.
+struct Rd {
+    s: Str,
+    bs: List[Int],
+    n: Int,
+    kind: List[Int],
+    how: List[Int],
+    keys: List[List[Str]],
+    kids: List[List[Int]],
+    leaf: List[Value],
+    index: Map[(Int, Str), Int],
+}
+
+// "line L, column C: what", for the byte at `i`.
+fn fail(self: Rd, i: Int, what: Str) -> Str {
+    let mut line = 1
+    let mut col = 1
+    let end = i.min(self.n)
+    for j in 0..<end {
+        let b = self.bs[j]
+        if b == 10 {
+            line = line + 1
+            col = 1
+        } else if b < 128 || b >= 192 {
+            col = col + 1
+        }
+    }
+    "line {line}, column {col}: {what}"
+}
+
+// Text that is not UTF-8, or encodes a surrogate or a number past U+10FFFF,
+// is refused where it starts.
+fn check_utf8(self: Rd) -> Result[(), Str] {
+    let mut i = 0
+    while i < self.n {
+        let b = self.bs[i]
+        let mut len = 0
+        let mut lo = 128
+        let mut hi = 191
+        if b < 128 {
+            len = 1
+        } else if b >= 194 && b <= 223 {
+            len = 2
+        } else if b >= 224 && b <= 239 {
+            len = 3
+            if b == 224 {
+                lo = 160
+            } else if b == 237 {
+                hi = 159
+            }
+        } else if b >= 240 && b <= 244 {
+            len = 4
+            if b == 240 {
+                lo = 144
+            } else if b == 244 {
+                hi = 143
+            }
+        }
+        if len == 0 || i + len > self.n {
+            return Err(self.fail(i, "the text is not UTF-8"))
+        }
+        for k in 1..<len {
+            let c = self.bs[i + k]
+            let (l, h) = if k == 1 { (lo, hi) } else { (128, 191) }
+            if c < l || c > h {
+                return Err(self.fail(i, "the text is not UTF-8"))
+            }
+        }
+        i = i + len
+    }
+    Ok(())
+}
+
+// A new node of `kind`, a table made `how`; its number.
+fn node(mut self: Rd, kind: Int, how: Int) -> Int {
+    self.kind.push(kind)
+    self.how.push(how)
+    self.keys.push([])
+    self.kids.push([])
+    self.leaf.push(Bool(false))
+    self.kind.len() - 1
+}
+
+fn leaf_node(mut self: Rd, v: Value) -> Int {
+    let id = self.node(3, 0)
+    self.leaf[id] = v
+    id
+}
+
+// `key` added to table `t` with the node `id` (-1 until its value is
+// read); its position.
+fn add(mut self: Rd, t: Int, key: Str, id: Int) -> Int {
+    let pos = self.keys[t].len()
+    self.keys[t].push(key)
+    self.kids[t].push(id)
+    self.index[(t, key)] = pos
+    pos
+}
+
+// The node under `key` in table `t`, -1 when there is none.
+fn child(self: Rd, t: Int, key: Str) -> Int {
+    match self.index.get((t, key)) {
+        Some(p) => self.kids[t][p],
+        None => -1,
+    }
+}
+
+// Spaces and tabs from `i`: where they end.
+fn blanks(self: Rd, i: Int) -> Int {
+    let mut j = i
+    while j < self.n && (self.bs[j] == 32 || self.bs[j] == 9) {
+        j = j + 1
+    }
+    j
+}
+
+// A comment from its `#` at `i`: where its line ends.
+fn comment(self: Rd, i: Int) -> Result[Int, Str] {
+    let mut j = i + 1
+    while j < self.n && self.bs[j] != 10 {
+        let b = self.bs[j]
+        if b == 13 {
+            if j + 1 < self.n && self.bs[j + 1] == 10 {
+                return Ok(j)
+            }
+            return Err(self.fail(j, "a carriage return without a line feed"))
+        }
+        if (b < 32 && b != 9) || b == 127 {
+            return Err(self.fail(j, "{control(b)} in a comment"))
+        }
+        j = j + 1
+    }
+    Ok(j)
+}
+
+fn control(b: Int) -> Str {
+    "the control character U+{pad_hex(b)}"
+}
+
+fn pad_hex(b: Int) -> Str {
+    let digits = "0123456789ABCDEF"
+    let mut s = ""
+    let mut x = b
+    for _ in 0..<4 {
+        s = digits.slice(x % 16, x % 16 + 1) + s
+        x = x / 16
+    }
+    s
+}
+
+// After a key-value pair or a header: blanks, maybe a comment, then the
+// end of the line or of the text. Where the next line starts.
+fn line_end(self: Rd, i: Int) -> Result[Int, Str] {
+    let mut j = self.blanks(i)
+    if j < self.n && self.bs[j] == 35 {
+        j = self.comment(j)?
+    }
+    if j >= self.n {
+        return Ok(j)
+    }
+    if self.bs[j] == 10 {
+        return Ok(j + 1)
+    }
+    if self.bs[j] == 13 {
+        if j + 1 < self.n && self.bs[j + 1] == 10 {
+            return Ok(j + 2)
+        }
+        return Err(self.fail(j, "a carriage return without a line feed"))
+    }
+    Err(self.fail(j, "expected the end of the line"))
+}
+
+// Between an array's items: blanks, line breaks and comments.
+fn gaps(self: Rd, i: Int) -> Result[Int, Str] {
+    let mut j = i
+    while true {
+        j = self.blanks(j)
+        if j >= self.n {
+            return Ok(j)
+        }
+        let b = self.bs[j]
+        if b == 10 {
+            j = j + 1
+        } else if b == 13 {
+            if j + 1 < self.n && self.bs[j + 1] == 10 {
+                j = j + 2
+            } else {
+                return Err(self.fail(j, "a carriage return without a line feed"))
+            }
+        } else if b == 35 {
+            j = self.comment(j)?
+        } else {
+            return Ok(j)
+        }
+    }
+    Ok(j)
+}
+
+fn is_bare(b: Int) -> Bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
+}
+
+// A key, bare or quoted, dotted or not, from `i` (blanks before it are
+// skipped): its parts, and where the blanks after it end.
+fn key(self: Rd, i: Int) -> Result[(List[Str], Int), Str] {
+    let mut parts: List[Str] = []
+    let mut j = self.blanks(i)
+    while true {
+        if j >= self.n {
+            return Err(self.fail(j, "expected a key"))
+        }
+        let b = self.bs[j]
+        if is_bare(b) {
+            let mut k = j + 1
+            while k < self.n && is_bare(self.bs[k]) {
+                k = k + 1
+            }
+            parts.push(self.s.slice(j, k))
+            j = k
+        } else if b == 34 || b == 39 {
+            if j + 2 < self.n && self.bs[j + 1] == b && self.bs[j + 2] == b {
+                return Err(self.fail(j, "a key cannot be a multi-line string"))
+            }
+            let (s, k) = if b == 34 { self.basic(j)? } else { self.literal(j)? }
+            parts.push(s)
+            j = k
+        } else {
+            return Err(self.fail(j, "expected a key"))
+        }
+        j = self.blanks(j)
+        if j < self.n && self.bs[j] == 46 {
+            j = self.blanks(j + 1)
+        } else {
+            break
+        }
+    }
+    Ok((parts, j))
+}
+
+// A key as TOML writes it: bare when it can be, else quoted.
+fn key_text(k: Str) -> Str {
+    if k.is_empty() {
+        return "\"\""
+    }
+    for b in k.bytes() {
+        if !is_bare(b) {
+            return quote(k)
+        }
+    }
+    k
+}
+
+fn path_text(parts: List[Str]) -> Str {
+    parts.map(key_text).join(".")
+}
+
+// The key-value pair `path = ...` in table `t`, its key at `at`: the
+// tables of a dotted key made or gone through, and the last part added to
+// the last of them with no value yet. The table and the key's position.
+fn place(mut self: Rd, t: Int, path: List[Str], at: Int) -> Result[(Int, Int), Str] {
+    let mut cur = t
+    let last = path.len() - 1
+    for k in 0..<last {
+        let c = self.child(cur, path[k])
+        if c < 0 {
+            let id = self.node(0, 2)
+            self.add(cur, path[k], id)
+            cur = id
+        } else if self.kind[c] == 0 && self.how[c] == 2 {
+            cur = c
+        } else {
+            let name = path_text(path.take(k + 1))
+            return Err(self.fail(at, if self.kind[c] == 0 && self.how[c] != 3 { "the table `{name}` is defined already, and a dotted key cannot add to it" } else { "`{name}` is a value already, and a dotted key cannot add to it" }))
+        }
+    }
+    if self.index.contains((cur, path[last])) {
+        return Err(self.fail(at, "duplicate key `{path_text(path)}`"))
+    }
+    Ok((cur, self.add(cur, path[last], -1)))
+}
+
+// A table header, `[a.b]` or (`aot`) `[[a.b]]`, at `at`: the table that
+// the pairs after it go in.
+fn header(mut self: Rd, path: List[Str], aot: Bool, at: Int) -> Result[Int, Str] {
+    let mut cur = 0
+    let last = path.len() - 1
+    for k in 0..<last {
+        let c = self.child(cur, path[k])
+        if c < 0 {
+            let id = self.node(0, 0)
+            self.add(cur, path[k], id)
+            cur = id
+        } else if self.kind[c] == 0 && self.how[c] != 3 {
+            cur = c
+        } else if self.kind[c] == 2 {
+            cur = self.kids[c][self.kids[c].len() - 1]
+        } else {
+            return Err(self.fail(at, "`{path_text(path.take(k + 1))}` is a value already, not a table"))
+        }
+    }
+    let name = path_text(path)
+    let c = self.child(cur, path[last])
+    if aot {
+        let list = if c < 0 {
+            let id = self.node(2, 0)
+            self.add(cur, path[last], id)
+            id
+        } else if self.kind[c] == 2 {
+            c
+        } else {
+            return Err(self.fail(at, "`{name}` is defined already, and not as an array of tables"))
+        }
+        let t = self.node(0, 1)
+        self.kids[list].push(t)
+        return Ok(t)
+    }
+    if c < 0 {
+        let id = self.node(0, 1)
+        self.add(cur, path[last], id)
+        return Ok(id)
+    }
+    if self.kind[c] == 0 && self.how[c] == 0 {
+        self.how[c] = 1
+        return Ok(c)
+    }
+    Err(self.fail(at, if self.kind[c] == 0 { "the table `{name}` is defined twice" } else { "`{name}` is defined already, and not as a table" }))
+}
+
+// A frame of `value`: an array or inline table it is inside, and for a
+// table where the value being read goes.
+struct Frame {
+    id: Int,
+    table: Bool,
+    parent: Int,
+    pos: Int,
+}
+
+// The value starting at `i`: its node, and where it ends. Arrays and
+// inline tables are kept in a list rather than by recursion.
+fn value(mut self: Rd, i0: Int) -> Result[(Int, Int), Str] {
+    let mut open: List[Frame] = []
+    let mut i = i0
+    while true {
+        if i >= self.n {
+            return Err(self.fail(i, "expected a value"))
+        }
+        let b = self.bs[i]
+        let mut done = -1
+        if b == 91 || b == 123 {
+            if open.len() >= max_depth() {
+                return Err(self.fail(i, "nested deeper than {max_depth()}"))
+            }
+            if b == 91 {
+                let id = self.node(1, 0)
+                let j = self.gaps(i + 1)?
+                if j < self.n && self.bs[j] == 93 {
+                    done = id
+                    i = j + 1
+                } else {
+                    open.push(Frame { id, table: false, parent: -1, pos: 0 })
+                    i = j
+                    continue
+                }
+            } else {
+                let id = self.node(0, 3)
+                let j = self.blanks(i + 1)
+                if j < self.n && self.bs[j] == 125 {
+                    done = id
+                    i = j + 1
+                } else {
+                    let (t, pos, k) = self.entry(id, j)?
+                    open.push(Frame { id, table: true, parent: t, pos })
+                    i = k
+                    continue
+                }
+            }
+        } else {
+            let (v, j) = self.scalar(i)?
+            done = self.leaf_node(v)
+            i = j
+        }
+        // `done` ends at `i`: put it in what it is inside, and close each
+        // array and table that ends after it
+        let mut more = true
+        while more {
+            if open.is_empty() {
+                return Ok((done, i))
+            }
+            let d = open.len() - 1
+            if open[d].table {
+                self.kids[open[d].parent][open[d].pos] = done
+                let j = self.blanks(i)
+                if j < self.n && self.bs[j] == 44 {
+                    let (t, pos, k) = self.entry(open[d].id, j + 1)?
+                    open[d].parent = t
+                    open[d].pos = pos
+                    i = k
+                    more = false
+                } else if j < self.n && self.bs[j] == 125 {
+                    done = open[d].id
+                    i = j + 1
+                    let _ = open.pop()
+                } else {
+                    return Err(self.fail(j, "expected `,` or `\}` in an inline table"))
+                }
+            } else {
+                self.kids[open[d].id].push(done)
+                let j = self.gaps(i)?
+                if j < self.n && self.bs[j] == 44 {
+                    let k = self.gaps(j + 1)?
+                    if k < self.n && self.bs[k] == 93 {
+                        done = open[d].id
+                        i = k + 1
+                        let _ = open.pop()
+                    } else {
+                        i = k
+                        more = false
+                    }
+                } else if j < self.n && self.bs[j] == 93 {
+                    done = open[d].id
+                    i = j + 1
+                    let _ = open.pop()
+                } else {
+                    return Err(self.fail(j, "expected `,` or `]` in an array"))
+                }
+            }
+        }
+    }
+    Err(self.fail(i, "expected a value"))
+}
+
+// A key and its `=` in the inline table `t`, from `i`: the table the value
+// goes in, its position there, and where the value starts.
+fn entry(mut self: Rd, t: Int, i: Int) -> Result[(Int, Int, Int), Str] {
+    let start = self.blanks(i)
+    let (path, j) = self.key(start)?
+    if j >= self.n || self.bs[j] != 61 {
+        return Err(self.fail(j, "expected `=` after a key"))
+    }
+    let (p, pos) = self.place(t, path, start)?
+    Ok((p, pos, self.blanks(j + 1)))
+}
+
+fn is_digit(b: Int) -> Bool {
+    b >= 48 && b <= 57
+}
+
+// The digits at `j` read as a number of exactly `count` digits, or -1.
+fn digits_at(self: Rd, j: Int, count: Int) -> Int {
+    if j + count > self.n {
+        return -1
+    }
+    let mut x = 0
+    for k in j..<j + count {
+        if !is_digit(self.bs[k]) {
+            return -1
+        }
+        x = x * 10 + self.bs[k] - 48
+    }
+    x
+}
+
+// A date starts `YYYY-`, a time `HH:`.
+fn date_at(self: Rd, i: Int) -> Bool {
+    self.digits_at(i, 4) >= 0 && i + 4 < self.n && self.bs[i + 4] == 45
+}
+
+fn time_at(self: Rd, i: Int) -> Bool {
+    self.digits_at(i, 2) >= 0 && i + 2 < self.n && self.bs[i + 2] == 58
+}
+
+// A string, number, boolean or date-time at `i`, and where it ends.
+fn scalar(self: Rd, i: Int) -> Result[(Value, Int), Str] {
+    let b = self.bs[i]
+    if b == 34 {
+        let (s, j) = if i + 2 < self.n && self.bs[i + 1] == 34 && self.bs[i + 2] == 34 { self.multi_basic(i)? } else { self.basic(i)? }
+        return Ok((Str(s), j))
+    }
+    if b == 39 {
+        let (s, j) = if i + 2 < self.n && self.bs[i + 1] == 39 && self.bs[i + 2] == 39 { self.multi_literal(i)? } else { self.literal(i)? }
+        return Ok((Str(s), j))
+    }
+    if self.s.slice(i, i + 4) == "true" {
+        return Ok((Bool(true), i + 4))
+    }
+    if self.s.slice(i, i + 5) == "false" {
+        return Ok((Bool(false), i + 5))
+    }
+    if is_digit(b) && (self.date_at(i) || self.time_at(i)) {
+        return self.datetime(i)
+    }
+    if is_digit(b) || b == 43 || b == 45 || b == 105 || b == 110 {
+        return self.number(i)
+    }
+    Err(self.fail(i, "expected a value"))
+}
+
+fn days_in(year: Int, month: Int) -> Int {
+    if month == 2 {
+        if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+// An offset date-time, local date-time, local date or local time at `i`.
+fn datetime(self: Rd, i: Int) -> Result[(Value, Int), Str] {
+    let mut date: Option[Date] = None
+    let mut j = i
+    if self.date_at(i) {
+        let y = self.digits_at(i, 4)
+        let m = self.digits_at(i + 5, 2)
+        let d = self.digits_at(i + 8, 2)
+        if m < 0 || d < 0 || self.bs[i + 7] != 45 {
+            return Err(self.fail(i, "expected a date, YYYY-MM-DD"))
+        }
+        if m < 1 || m > 12 {
+            return Err(self.fail(i + 5, "the month {m} is out of range"))
+        }
+        if d < 1 || d > days_in(y, m) {
+            return Err(self.fail(i + 8, "the day {d} is out of range for {pad(y, 4)}-{pad(m, 2)}"))
+        }
+        date = Some(Date { year: y, month: m, day: d })
+        j = i + 10
+        let sep = j < self.n && (self.bs[j] == 84 || self.bs[j] == 116)
+        if !sep && !(j < self.n && self.bs[j] == 32 && self.time_at(j + 1)) {
+            return Ok((Datetime(Datetime { date, time: None, offset: None }), j))
+        }
+        j = j + 1
+        if !self.time_at(j) {
+            return Err(self.fail(j, "expected a time after the date"))
+        }
+    }
+    let h = self.digits_at(j, 2)
+    let mi = self.digits_at(j + 3, 2)
+    let sec = self.digits_at(j + 6, 2)
+    if h < 0 || mi < 0 || sec < 0 || self.bs[j + 2] != 58 || self.bs[j + 5] != 58 {
+        return Err(self.fail(j, "expected a time, HH:MM:SS"))
+    }
+    if h > 23 || mi > 59 || sec > 60 {
+        return Err(self.fail(j, "the time {self.s.slice(j, j + 8)} is out of range"))
+    }
+    j = j + 8
+    let mut nanos = 0
+    if j < self.n && self.bs[j] == 46 {
+        let mut k = j + 1
+        let mut count = 0
+        while k < self.n && is_digit(self.bs[k]) {
+            if count < 9 {
+                nanos = nanos * 10 + self.bs[k] - 48
+                count = count + 1
+            }
+            k = k + 1
+        }
+        if k == j + 1 {
+            return Err(self.fail(k, "expected a digit after `.`"))
+        }
+        while count < 9 {
+            nanos = nanos * 10
+            count = count + 1
+        }
+        j = k
+    }
+    let time = Some(Time { hour: h, minute: mi, second: sec, nanos })
+    let mut offset: Option[Int] = None
+    if date.is_some() && j < self.n {
+        let b = self.bs[j]
+        if b == 90 || b == 122 {
+            offset = Some(0)
+            j = j + 1
+        } else if b == 43 || b == 45 {
+            let oh = self.digits_at(j + 1, 2)
+            let om = self.digits_at(j + 4, 2)
+            if oh < 0 || om < 0 || self.bs[j + 3] != 58 {
+                return Err(self.fail(j, "expected an offset, +HH:MM"))
+            }
+            if oh > 23 || om > 59 {
+                return Err(self.fail(j, "the offset {self.s.slice(j, j + 6)} is out of range"))
+            }
+            offset = Some(if b == 45 { 0 - (oh * 60 + om) } else { oh * 60 + om })
+            j = j + 6
+        }
+    }
+    Ok((Datetime(Datetime { date, time, offset }), j))
+}
+
+fn digit_in(b: Int, base: Int) -> Int {
+    let d = if b >= 48 && b <= 57 {
+        b - 48
+    } else if b >= 97 && b <= 102 {
+        b - 87
+    } else if b >= 65 && b <= 70 {
+        b - 55
+    } else {
+        99
+    }
+    if d < base { d } else { -1 }
+}
+
+// The digits of `base` from `j`, a `_` only between two of them: where
+// they end, or -1 when there are none or a `_` is misplaced.
+fn digit_run(self: Rd, j: Int, base: Int) -> Int {
+    if j >= self.n || digit_in(self.bs[j], base) < 0 {
+        return -1
+    }
+    let mut k = j + 1
+    while k < self.n {
+        let b = self.bs[k]
+        if b == 95 {
+            if k + 1 < self.n && digit_in(self.bs[k + 1], base) >= 0 {
+                k = k + 2
+            } else {
+                return -1
+            }
+        } else if digit_in(b, base) >= 0 {
+            k = k + 1
+        } else {
+            break
+        }
+    }
+    k
+}
+
+// An integer or float at `i`.
+fn number(self: Rd, i: Int) -> Result[(Value, Int), Str] {
+    let mut j = i
+    let neg = self.bs[j] == 45
+    if neg || self.bs[j] == 43 {
+        j = j + 1
+    }
+    let word = self.s.slice(j, j + 3)
+    if word == "inf" || word == "nan" {
+        let x = if word == "nan" { 0.0 / 0.0 } else if neg { -1.0 / 0.0 } else { 1.0 / 0.0 }
+        return Ok((Float(x), j + 3))
+    }
+    if j + 1 < self.n && self.bs[j] == 48 && (self.bs[j + 1] == 120 || self.bs[j + 1] == 111 || self.bs[j + 1] == 98) {
+        let c = self.bs[j + 1]
+        let base = if c == 120 { 16 } else if c == 111 { 8 } else { 2 }
+        if j != i {
+            return Err(self.fail(i, "a hexadecimal, octal or binary integer has no sign"))
+        }
+        let k = self.digit_run(j + 2, base)
+        if k < 0 {
+            return Err(self.fail(j + 2, "expected digits after `0{c.to_char()}`"))
+        }
+        let mut x = 0
+        for p in j + 2..<k {
+            let d = digit_in(self.bs[p], base)
+            if d >= 0 {
+                if x > (9223372036854775807 - d) / base {
+                    return Err(self.fail(i, "the integer {self.s.slice(i, k)} does not fit in an Int"))
+                }
+                x = x * base + d
+            }
+        }
+        return Ok((Int(x), k))
+    }
+    let k = self.digit_run(j, 10)
+    if k < 0 {
+        return Err(self.fail(i, "expected a value"))
+    }
+    if self.bs[j] == 48 && k > j + 1 {
+        return Err(self.fail(i, "a number cannot start with 0"))
+    }
+    let mut e = k
+    let mut float = false
+    if e < self.n && self.bs[e] == 46 {
+        let f = self.digit_run(e + 1, 10)
+        if f < 0 {
+            return Err(self.fail(e + 1, "expected a digit after `.`"))
+        }
+        e = f
+        float = true
+    }
+    if e < self.n && (self.bs[e] == 101 || self.bs[e] == 69) {
+        let mut x = e + 1
+        if x < self.n && (self.bs[x] == 43 || self.bs[x] == 45) {
+            x = x + 1
+        }
+        let f = self.digit_run(x, 10)
+        if f < 0 {
+            return Err(self.fail(x, "expected a digit in the exponent"))
+        }
+        e = f
+        float = true
+    }
+    let text = self.s.slice(j, e).replace("_", "")
+    if float {
+        let x = text.parse_float() ?? { return Err(self.fail(i, "expected a number")) }
+        return Ok((Float(if neg { x * -1.0 } else { x }), e))
+    }
+    // gathered negative, where an Int has one more number than positive
+    let mut x = 0
+    for b in text.bytes() {
+        let d = b - 48
+        if x < -922337203685477580 || (x == -922337203685477580 && d > 8) {
+            return Err(self.fail(i, "the integer {self.s.slice(i, e)} does not fit in an Int"))
+        }
+        x = x * 10 - d
+    }
+    if !neg {
+        if x == -9223372036854775807 - 1 {
+            return Err(self.fail(i, "the integer {self.s.slice(i, e)} does not fit in an Int"))
+        }
+        x = 0 - x
+    }
+    Ok((Int(x), e))
+}
+
+// An escape at `j`, its `\`: the text it stands for, and where it ends.
+fn escape(self: Rd, j: Int) -> Result[(Str, Int), Str] {
+    if j + 1 >= self.n {
+        return Err(self.fail(j, "expected an escape"))
+    }
+    let e = self.bs[j + 1]
+    if e == 98 {
+        return Ok((8.to_char(), j + 2))
+    }
+    if e == 116 {
+        return Ok(("\t", j + 2))
+    }
+    if e == 110 {
+        return Ok(("\n", j + 2))
+    }
+    if e == 102 {
+        return Ok((12.to_char(), j + 2))
+    }
+    if e == 114 {
+        return Ok(("\r", j + 2))
+    }
+    if e == 34 {
+        return Ok(("\"", j + 2))
+    }
+    if e == 92 {
+        return Ok(("\\", j + 2))
+    }
+    if e == 117 || e == 85 {
+        let count = if e == 117 { 4 } else { 8 }
+        let mut c = 0
+        for k in j + 2..<j + 2 + count {
+            let d = if k < self.n { digit_in(self.bs[k], 16) } else { -1 }
+            if d < 0 {
+                return Err(self.fail(j, "expected {count} hex digits after `\\{e.to_char()}`"))
+            }
+            c = c * 16 + d
+        }
+        if (c >= 55296 && c <= 57343) || c > 1114111 {
+            return Err(self.fail(j, "`{self.s.slice(j, j + 2 + count)}` is not a Unicode scalar value"))
+        }
+        return Ok((c.to_char(), j + 2 + count))
+    }
+    Err(self.fail(j, "`\\{self.s.slice(j + 1, j + 2)}` is not an escape TOML has"))
+}
+
+// A character that may not be in a string: a control character other
+// than tab.
+fn bad_in_string(b: Int) -> Bool {
+    (b < 32 && b != 9) || b == 127
+}
+
+// A basic string, `"..."`, at `i`: its text, and where it ends.
+fn basic(self: Rd, i: Int) -> Result[(Str, Int), Str] {
+    let mut out = ""
+    let mut start = i + 1
+    let mut j = i + 1
+    while j < self.n {
+        let b = self.bs[j]
+        if b == 34 {
+            return Ok((out + self.s.slice(start, j), j + 1))
+        } else if b == 92 {
+            let (x, k) = self.escape(j)?
+            out = out + self.s.slice(start, j) + x
+            j = k
+            start = k
+        } else if b == 10 || b == 13 {
+            return Err(self.fail(j, "a line break in a string; a multi-line string starts with `\"\"\"`"))
+        } else if bad_in_string(b) {
+            return Err(self.fail(j, "{control(b)} in a string"))
+        } else {
+            j = j + 1
+        }
+    }
+    Err(self.fail(i, "a string without its closing `\"`"))
+}
+
+// A literal string, `'...'`, at `i`.
+fn literal(self: Rd, i: Int) -> Result[(Str, Int), Str] {
+    let mut j = i + 1
+    while j < self.n {
+        let b = self.bs[j]
+        if b == 39 {
+            return Ok((self.s.slice(i + 1, j), j + 1))
+        } else if b == 10 || b == 13 {
+            return Err(self.fail(j, "a line break in a string; a multi-line string starts with `'''`"))
+        } else if bad_in_string(b) {
+            return Err(self.fail(j, "{control(b)} in a string"))
+        }
+        j = j + 1
+    }
+    Err(self.fail(i, "a string without its closing `'`"))
+}
+
+// After the opening quotes of a multi-line string at `j`: a line break
+// right after them is not part of it.
+fn skip_first_break(self: Rd, j: Int) -> Int {
+    if j < self.n && self.bs[j] == 10 {
+        j + 1
+    } else if j + 1 < self.n && self.bs[j] == 13 && self.bs[j + 1] == 10 {
+        j + 2
+    } else {
+        j
+    }
+}
+
+// How many `q` quotes there are from `j`.
+fn quotes(self: Rd, j: Int, q: Int) -> Int {
+    let mut k = j
+    while k < self.n && self.bs[k] == q {
+        k = k + 1
+    }
+    k - j
+}
+
+// A multi-line basic string, `"""..."""`, at `i`. A line break is a
+// line feed (a CRLF reads as one); a `\` at the end of a line takes away
+// the break and the blanks after it.
+fn multi_basic(self: Rd, i: Int) -> Result[(Str, Int), Str] {
+    let mut out = ""
+    let mut j = self.skip_first_break(i + 3)
+    let mut start = j
+    while j < self.n {
+        let b = self.bs[j]
+        if b == 34 {
+            let q = self.quotes(j, 34)
+            if q >= 3 {
+                if q > 5 {
+                    return Err(self.fail(j + 5, "too many `\"` at the end of a multi-line string"))
+                }
+                return Ok((out + self.s.slice(start, j + q - 3), j + q))
+            }
+            j = j + q
+        } else if b == 92 {
+            out = out + self.s.slice(start, j)
+            let mut k = self.blanks(j + 1)
+            if k < self.n && (self.bs[k] == 10 || self.bs[k] == 13) {
+                // a line-ending backslash: away with the breaks and blanks after it
+                let mut going = true
+                while going && k < self.n {
+                    let c = self.bs[k]
+                    if c == 32 || c == 9 || c == 10 {
+                        k = k + 1
+                    } else if c == 13 && k + 1 < self.n && self.bs[k + 1] == 10 {
+                        k = k + 2
+                    } else {
+                        going = false
+                    }
+                }
+                j = k
+            } else {
+                let (x, e) = self.escape(j)?
+                out = out + x
+                j = e
+            }
+            start = j
+        } else if b == 13 {
+            if j + 1 < self.n && self.bs[j + 1] == 10 {
+                out = out + self.s.slice(start, j) + "\n"
+                j = j + 2
+                start = j
+            } else {
+                return Err(self.fail(j, "a carriage return without a line feed"))
+            }
+        } else if b != 10 && bad_in_string(b) {
+            return Err(self.fail(j, "{control(b)} in a string"))
+        } else {
+            j = j + 1
+        }
+    }
+    Err(self.fail(i, "a multi-line string without its closing `\"\"\"`"))
+}
+
+// A multi-line literal string, `'''...'''`, at `i`.
+fn multi_literal(self: Rd, i: Int) -> Result[(Str, Int), Str] {
+    let mut out = ""
+    let mut j = self.skip_first_break(i + 3)
+    let mut start = j
+    while j < self.n {
+        let b = self.bs[j]
+        if b == 39 {
+            let q = self.quotes(j, 39)
+            if q >= 3 {
+                if q > 5 {
+                    return Err(self.fail(j + 5, "too many `'` at the end of a multi-line string"))
+                }
+                return Ok((out + self.s.slice(start, j + q - 3), j + q))
+            }
+            j = j + q
+        } else if b == 13 {
+            if j + 1 < self.n && self.bs[j + 1] == 10 {
+                out = out + self.s.slice(start, j) + "\n"
+                j = j + 2
+                start = j
+            } else {
+                return Err(self.fail(j, "a carriage return without a line feed"))
+            }
+        } else if b != 10 && bad_in_string(b) {
+            return Err(self.fail(j, "{control(b)} in a string"))
+        } else {
+            j = j + 1
+        }
+    }
+    Err(self.fail(i, "a multi-line string without its closing `'''`"))
+}
+
+// The values the nodes make, from the last node to the first, so each
+// node's parts are made before it: no recursion.
+fn build(self: Rd) -> Value {
+    let mut vals = self.leaf
+    let mut id = self.kind.len() - 1
+    while id >= 0 {
+        let k = self.kind[id]
+        if k == 0 {
+            let mut ps: List[Pair] = []
+            for (p, key) in self.keys[id].with_index() {
+                ps.push(Pair { key, value: vals[self.kids[id][p]] })
+            }
+            vals[id] = Table(ps)
+        } else if k != 3 {
+            let mut xs: List[Value] = []
+            for c in self.kids[id] {
+                xs.push(vals[c])
+            }
+            vals[id] = Array(xs)
+        }
+        id = id - 1
+    }
+    vals[0]
+}
+
+// ---------- writing ----------
+
+// `v`, a table, as a TOML document: its own keys first, then a `[table]`
+// for each table in it and a `[[table]]` for each item of an array of
+// tables, in order, at every depth. An array that holds anything but
+// tables, and a table inside such an array, are written inline (`[1, 2]`,
+// `\{ x = 1 \}`). Strings are basic strings with escapes, floats keep a
+// `.0` or exponent (`inf`, `-inf` and `nan` as such), and date-times are
+// written by `datetime_text`. A value that is not a table is no document:
+// `Err("a TOML document is a table, not an integer")`. What `parse` makes
+// reads back with the same keys and values, a table's own keys moved
+// before its tables. The tables being written are kept in a list, not by
+// recursion.
+pub fn stringify(v: Value) -> Result[Str, Str] {
+    let root = match v {
+        Table(ps) => ps,
+        _ => {
+            return Err("a TOML document is a table, not {value_kind(v)}")
+        },
+    }
+    let mut out: List[Str] = []
+    // the tables left to write, the next one last
+    let mut todo: List[Section] = [Section { path: "", pairs: root, aot: false }]
+    while !todo.is_empty() {
+        let s = todo.pop() ?? Section { path: "", pairs: [], aot: false }
+        let mut lines: List[Str] = []
+        let mut subs: List[Section] = []
+        for p in s.pairs {
+            let k = key_text(p.key)
+            let path = if s.path.is_empty() { k } else { s.path + "." + k }
+            match p.value {
+                Table(ps) => subs.push(Section { path, pairs: ps, aot: false }),
+                Array(items) if !items.is_empty() && items.all(|x| x.pairs().is_some()) => {
+                    for x in items {
+                        subs.push(Section { path, pairs: x.pairs() ?? [], aot: true })
+                    }
+                },
+                _ => lines.push("{k} = {inline(p.value)}\n"),
+            }
+        }
+        // a table with nothing but tables in it is named by theirs
+        if !s.path.is_empty() && (s.aot || !lines.is_empty() || subs.is_empty()) {
+            if !out.is_empty() {
+                out.push("\n")
+            }
+            out.push(if s.aot { "[[{s.path}]]\n" } else { "[{s.path}]\n" })
+        }
+        for l in lines {
+            out.push(l)
+        }
+        let mut k = subs.len() - 1
+        while k >= 0 {
+            todo.push(subs[k])
+            k = k - 1
+        }
+    }
+    Ok(out.join(""))
+}
+
+// A table to write under its header: its dotted name, and whether it is an
+// item of an array of tables.
+struct Section {
+    path: Str,
+    pairs: List[Pair],
+    aot: Bool,
+}
+
+// An array or inline table being written, and the position of its next item.
+struct Writing {
+    table: Bool,
+    items: List[Value],
+    pairs: List[Pair],
+    at: Int,
+}
+
+// `v` on one line, as the value of a key or an item of an array.
+fn inline(v: Value) -> Str {
+    let mut out: List[Str] = []
+    let mut open: List[Writing] = []
+    let mut next = v
+    let mut going = true
+    while going {
+        match next {
+            Array(items) => {
+                out.push("[")
+                open.push(Writing { table: false, items, pairs: [], at: 0 })
+            },
+            Table(ps) => {
+                out.push("\{")
+                open.push(Writing { table: true, items: [], pairs: ps, at: 0 })
+            },
+            _ => out.push(scalar_text(next)),
+        }
+        going = false
+        while !open.is_empty() && !going {
+            let d = open.len() - 1
+            let at = open[d].at
+            let n = if open[d].table { open[d].pairs.len() } else { open[d].items.len() }
+            if at < n {
+                if at > 0 {
+                    out.push(", ")
+                } else if open[d].table {
+                    out.push(" ")
+                }
+                if open[d].table {
+                    out.push(key_text(open[d].pairs[at].key) + " = ")
+                    next = open[d].pairs[at].value
+                } else {
+                    next = open[d].items[at]
+                }
+                open[d].at = at + 1
+                going = true
+            } else {
+                out.push(if !open[d].table { "]" } else if n > 0 { " \}" } else { "\}" })
+                let _ = open.pop()
+            }
+        }
+    }
+    out.join("")
+}
+
+fn scalar_text(v: Value) -> Str {
+    match v {
+        Str(s) => quote(s),
+        Int(n) => n.to_str(),
+        Float(x) => float_text(x),
+        Bool(b) => b.to_str(),
+        Datetime(d) => datetime_text(d),
+        _ => "",
+    }
+}
+
+// A float that reads back as the same `Float`: the fewest digits that do,
+// with a `.0` when they make a whole number.
+fn float_text(x: Float) -> Str {
+    if x != x {
+        return "nan"
+    }
+    if x - x != 0.0 {
+        return if x > 0.0 { "inf" } else { "-inf" }
+    }
+    if x == 0.0 {
+        return if 1.0 / x < 0.0 { "-0.0" } else { "0.0" }
+    }
+    let t = json.stringify(json.Num(x))
+    if t.contains(".") || t.contains("e") || t.contains("E") { t } else { t + ".0" }
+}
+
+// `s` as a TOML basic string, with quotes.
+pub fn quote(s: Str) -> Str {
+    let bs = s.to_bytes()
+    let mut out = "\""
+    let mut start = 0
+    let mut i = 0
+    while i < bs.len() {
+        let b = bs[i]
+        let esc = if b == 34 {
+            "\\\""
+        } else if b == 92 {
+            "\\\\"
+        } else if b == 10 {
+            "\\n"
+        } else if b == 13 {
+            "\\r"
+        } else if b == 9 {
+            "\\t"
+        } else if b < 32 || b == 127 {
+            "\\u" + pad_hex(b)
+        } else {
+            ""
+        }
+        if esc != "" {
+            out = out + s.slice(start, i) + esc
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out + s.slice(start, bs.len()) + "\""
+}
+
+fn value_kind(v: Value) -> Str {
+    match v {
+        Str(_) => "a string",
+        Int(_) => "an integer",
+        Float(_) => "a float",
+        Bool(_) => "a boolean",
+        Datetime(d) => match (d.date, d.time) {
+            (Some(_), Some(_)) => "a date-time",
+            (Some(_), None) => "a date",
+            _ => "a time",
+        },
+        Array(_) => "an array",
+        Table(_) => "a table",
+    }
+}
+
+// ---------- converting values ----------
+
+// `encode(x)` is the TOML document for `x`, and `decode(s)` reads one
+// back: `let c: Config = toml.decode(text)?`. They take the types
+// `json.encode` and `json.decode` take, with `toml.Value` in place of
+// `json.Value`, and write them as `json` does: a struct is a table with a
+// key per field, an enum value its variant's name or a table of the name
+// to the payload, a tuple an array. TOML has no null, so a `None` field or
+// map value is left out, and `encode` is an `Err` for a `None` anywhere
+// else and for a value that is not a table at the top. The compiler writes
+// the conversion for each type they are used with, from the functions
+// below, as for `json`; these bodies never run.
+pub fn encode[T](x: T) -> Result[Str, Str] {
+    panic("toml.encode: the compiler writes this for each type")
+}
+
+pub fn decode[T](s: Str) -> Result[T, Str] {
+    panic("toml.decode: the compiler writes this for each type")
+}
+
+// What the compiler's conversions are made of, with the names and shapes
+// of json.lmn's, over `Node`: a `Value`, or the `Null` a `None` makes and
+// a missing key reads as, which `settle` takes out before the text is
+// written. An encoder gives a Node; for a type that holds a type that
+// holds itself, the Node in pieces, a piece of a type that holds itself
+// left for later, so `write` builds it with lists rather than by
+// recursion. A decoder takes the node and where it sits in the document
+// (`servers[2].host`, "" at the top), for the error message.
+enum Node {
+    Null,
+    Is(Value),
+    Seq(List[Node]),
+    Map(List[Field]),
+}
+
+struct Field {
+    key: Str,
+    value: Node,
+}
+
+fn of_int(x: Int) -> Node {
+    Is(Int(x))
+}
+
+// The fixed-size integers are integers. A UInt64 past the largest Int is
+// written as the nearest Float.
+
+fn of_int8(x: Int8) -> Node {
+    Is(Int(x.to_int()))
+}
+
+fn of_int16(x: Int16) -> Node {
+    Is(Int(x.to_int()))
+}
+
+fn of_int32(x: Int32) -> Node {
+    Is(Int(x.to_int()))
+}
+
+fn of_uint8(x: UInt8) -> Node {
+    Is(Int(x.to_int()))
+}
+
+fn of_uint16(x: UInt16) -> Node {
+    Is(Int(x.to_int()))
+}
+
+fn of_uint32(x: UInt32) -> Node {
+    Is(Int(x.to_int()))
+}
+
+fn of_uint64(x: UInt64) -> Node {
+    let n = x.to_int()
+    if n >= 0 { Is(Int(n)) } else { Is(Float(x.to_float())) }
+}
+
+fn of_float(x: Float) -> Node {
+    Is(Float(x))
+}
+
+fn of_str(x: Str) -> Node {
+    Is(Str(x))
+}
+
+fn of_bool(x: Bool) -> Node {
+    Is(Bool(x))
+}
+
+fn of_value(x: Node) -> Node {
+    x
+}
+
+// A `toml.Value` inside a value `encode` writes or `decode` reads is
+// itself.
+fn of_other(x: Value) -> Node {
+    Is(x)
+}
+
+fn of_option[T](x: Option[T], f: fn(T) -> Node) -> Node {
+    match x {
+        Some(y) => f(y),
+        None => Null,
+    }
+}
+
+fn field(key: Str, value: Node) -> Field {
+    Field { key, value }
+}
+
+fn of_map[V](m: Map[Str, V], f: fn(V) -> Node) -> Node {
+    Map(m.entries().map(|e| field(e.0, f(e.1))))
+}
+
+fn of_variant(name: Str, payload: Node) -> Node {
+    Map([field(name, payload)])
+}
+
+fn of_list(items: List[Node]) -> Node {
+    Seq(items)
+}
+
+fn of_fields(fields: List[Field]) -> Node {
+    Map(fields)
+}
+
+// `Some(x)`, for the compiler's conversions: the prelude's, whatever the
+// program calls `Some`.
+fn some[T](x: T) -> Option[T] {
+    Some(x)
+}
+
+// A struct with an Option field: the fields that are there, a None field
+// left out.
+fn of_some_fields(fields: List[Option[Field]]) -> Node {
+    let mut out: List[Field] = []
+    for f in fields {
+        match f {
+            Some(x) => out.push(x),
+            None => (),
+        }
+    }
+    Map(out)
+}
+
+// A node, `Seq` and `Map` made `Array` and `Table`. A `Null` in a table
+// leaves its key out; anywhere else it is an error, saying where. The
+// arrays and tables being made are kept in a list rather than by
+// recursion.
+fn settle(n: Node) -> Result[Value, Str] {
+    let mut open: List[Settling] = []
+    let mut next = n
+    let mut path = ""
+    while true {
+        let mut done: Option[Value] = None
+        match next {
+            Null => {
+                let d = open.len() - 1
+                if d < 0 || !open[d].table {
+                    let place = if path.is_empty() { "" } else { "`{path}`: " }
+                    return Err("{place}TOML has no null, so a `None` can only be left out, as a field or map value")
+                }
+            },
+            Is(v) => {
+                done = Some(v)
+            },
+            Seq(items) => open.push(Settling { table: false, items, fields: [], at: 0, vals: [], pairs: [], path }),
+            Map(fields) => open.push(Settling { table: true, items: [], fields, at: 0, vals: [], pairs: [], path }),
+        }
+        // `done` goes in what it is inside; then on to the next item,
+        // finishing each array and table that has none left
+        let mut more = true
+        while more {
+            let d = open.len() - 1
+            if d < 0 {
+                return Ok(done ?? Bool(false))
+            }
+            match done {
+                Some(v) => if open[d].table {
+                    open[d].pairs.push(Pair { key: open[d].fields[open[d].at - 1].key, value: v })
+                } else {
+                    open[d].vals.push(v)
+                },
+                None => {},
+            }
+            done = None
+            let at = open[d].at
+            let count = if open[d].table { open[d].fields.len() } else { open[d].items.len() }
+            if at < count {
+                if open[d].table {
+                    next = open[d].fields[at].value
+                    path = inside(open[d].path, open[d].fields[at].key)
+                } else {
+                    next = open[d].items[at]
+                    path = item_at(open[d].path, at)
+                }
+                open[d].at = at + 1
+                more = false
+            } else {
+                done = Some(if open[d].table { Table(open[d].pairs) } else { Array(open[d].vals) })
+                let _ = open.pop()
+            }
+        }
+    }
+    Err("")
+}
+
+// An array or table `settle` is making: what it reads, its position,
+// what it has made, and where it is.
+struct Settling {
+    table: Bool,
+    items: List[Node],
+    fields: List[Field],
+    at: Int,
+    vals: List[Value],
+    pairs: List[Pair],
+    path: Str,
+}
+
+// The document for a node.
+fn node_text(n: Node) -> Result[Str, Str] {
+    stringify(settle(n)?)
+}
+
+// A node in pieces: a finished node, the start of an array or (true) a
+// table, a table's key, the end of the one last started, or pieces left
+// for later.
+enum Part {
+    Leaf(Node),
+    Open(Bool),
+    Key(Str),
+    Close,
+    Later(fn() -> List[Part]),
+}
+
+// A list of pieces being read, and the position of the next.
+struct Pieces {
+    parts: List[Part],
+    at: Int,
+}
+
+fn write(parts: List[Part]) -> Result[Str, Str] {
+    node_text(assemble(parts))
+}
+
+fn put[T](mut xs: List[T], i: Int, x: T) {
+    if i < xs.len() {
+        xs[i] = x
+    } else {
+        xs.push(x)
+    }
+}
+
+// The node the pieces make. The lists being read wait in `open`, the
+// arrays and tables being built in `tables` and `starts`, their finished
+// items (a table's keys and values in turn) in `items` from `starts[d]` to
+// `top`; slots past the depth in use are spare.
+fn assemble(parts: List[Part]) -> Node {
+    let mut open: List[Pieces] = [Pieces { parts, at: 0 }]
+    let mut depth = 1
+    let mut tables: List[Bool] = []
+    let mut starts: List[Int] = []
+    let mut cols = 0
+    let mut items: List[Node] = []
+    let mut keys: List[Str] = []
+    let mut top = 0
+    let mut result = Null
+    while depth > 0 {
+        let d = depth - 1
+        let at = open[d].at
+        if at == open[d].parts.len() {
+            open[d] = Pieces { parts: [], at: 0 }
+            depth = d
+        } else {
+            open[d].at = at + 1
+            let mut done: Option[Node] = None
+            match open[d].parts[at] {
+                Leaf(n) => {
+                    done = Some(n)
+                },
+                Key(k) => {
+                    put(mut keys, top, k)
+                    put(mut items, top, Null)
+                    top = top + 1
+                },
+                Open(m) => {
+                    put(mut tables, cols, m)
+                    put(mut starts, cols, top)
+                    cols = cols + 1
+                },
+                Close => {
+                    cols = cols - 1
+                    let s = starts[cols]
+                    if tables[cols] {
+                        let mut fs: List[Field] = []
+                        let mut j = s
+                        while j + 1 < top {
+                            fs.push(Field { key: keys[j], value: items[j + 1] })
+                            j = j + 2
+                        }
+                        done = Some(Map(fs))
+                    } else {
+                        let mut xs: List[Node] = []
+                        for j in s..<top {
+                            xs.push(items[j])
+                        }
+                        done = Some(Seq(xs))
+                    }
+                    for j in s..<top {
+                        items[j] = Null
+                    }
+                    top = s
+                },
+                Later(f) => {
+                    put(mut open, depth, Pieces { parts: f(), at: 0 })
+                    depth = depth + 1
+                },
+            }
+            match done {
+                Some(n) => if cols == 0 {
+                    result = n
+                } else {
+                    put(mut items, top, n)
+                    put(mut keys, top, "")
+                    top = top + 1
+                },
+                None => {},
+            }
+        }
+    }
+    result
+}
+
+fn later(f: fn() -> List[Part]) -> List[Part] {
+    [Later(f)]
+}
+
+fn put_int(x: Int) -> List[Part] {
+    [Leaf(Is(Int(x)))]
+}
+
+fn put_float(x: Float) -> List[Part] {
+    [Leaf(Is(Float(x)))]
+}
+
+fn put_str(x: Str) -> List[Part] {
+    [Leaf(Is(Str(x)))]
+}
+
+fn put_bool(x: Bool) -> List[Part] {
+    [Leaf(Is(Bool(x)))]
+}
+
+fn put_value(x: Node) -> List[Part] {
+    [Leaf(x)]
+}
+
+fn put_other(x: Value) -> List[Part] {
+    [Leaf(Is(x))]
+}
+
+fn put_option[T](x: Option[T], f: fn(T) -> List[Part]) -> List[Part] {
+    match x {
+        Some(y) => f(y),
+        None => [Leaf(Null)],
+    }
+}
+
+fn put_list[T](xs: List[T], f: fn(T) -> List[Part]) -> List[Part] {
+    let mut out = [Open(false)]
+    for x in xs {
+        for p in f(x) {
+            out.push(p)
+        }
+    }
+    out.push(Close)
+    out
+}
+
+fn put_items(items: List[List[Part]]) -> List[Part] {
+    let mut out = [Open(false)]
+    for ps in items {
+        for p in ps {
+            out.push(p)
+        }
+    }
+    out.push(Close)
+    out
+}
+
+fn put_map[V](m: Map[Str, V], f: fn(V) -> List[Part]) -> List[Part] {
+    put_fields(m.keys(), m.values().map(f))
+}
+
+fn put_fields(keys: List[Str], values: List[List[Part]]) -> List[Part] {
+    let mut out = [Open(true)]
+    for (i, k) in keys.with_index() {
+        out.push(Key(k))
+        for p in values[i] {
+            out.push(p)
+        }
+    }
+    out.push(Close)
+    out
+}
+
+// put_fields for a struct with an Option field, a None one left out.
+fn put_some_fields(keys: List[Str], values: List[Option[List[Part]]]) -> List[Part] {
+    let mut ks: List[Str] = []
+    let mut vs: List[List[Part]] = []
+    for (i, k) in keys.with_index() {
+        match values[i] {
+            Some(v) => {
+                ks.push(k)
+                vs.push(v)
+            },
+            None => (),
+        }
+    }
+    put_fields(ks, vs)
+}
+
+fn put_variant(name: Str, payload: List[Part]) -> List[Part] {
+    let mut out = [Open(true), Key(name)]
+    for p in payload {
+        out.push(p)
+    }
+    out.push(Close)
+    out
+}
+
+// Decoding. A syntax error keeps its line and column; a value of the wrong
+// kind names where it is.
+fn from_text[T](s: Str, f: fn(Node, Str) -> Result[T, Str]) -> Result[T, Str] {
+    let v = parse(s)?
+    f(Is(v), "")
+}
+
+fn node_kind(n: Node) -> Str {
+    match n {
+        Null => "nothing",
+        Is(v) => value_kind(v),
+        Seq(_) => "an array",
+        Map(_) => "a table",
+    }
+}
+
+fn wrong(at: Str, want: Str, n: Node) -> Str {
+    let found = node_kind(n)
+    if at.is_empty() {
+        "expected {want}, found {found}"
+    } else {
+        "`{at}`: expected {want}, found {found}"
+    }
+}
+
+fn inside(at: Str, key: Str) -> Str {
+    if at.is_empty() { key } else { "{at}.{key}" }
+}
+
+// The value under `key` in a table node.
+fn node_get(n: Node, key: Str) -> Option[Node] {
+    match n {
+        Is(v) => v.get(key).map(|x| Is(x)),
+        Map(fields) => fields.find(|f| f.key == key).map(|f| f.value),
+        _ => None,
+    }
+}
+
+fn as_value(n: Node) -> Option[Value] {
+    match n {
+        Is(v) => Some(v),
+        _ => None,
+    }
+}
+
+fn from_int(n: Node, at: Str) -> Result[Int, Str] {
+    match as_value(n).flat_map(|v| v.as_int()) {
+        Some(x) => Ok(x),
+        None => Err(wrong(at, "an integer", n)),
+    }
+}
+
+// A fixed-size integer is a whole number in its range, and a number out
+// of it is refused.
+
+fn from_range(n: Node, at: Str, lo: Int, hi: Int) -> Result[Int, Str] {
+    let want = "a whole number from {lo} to {hi}"
+    match as_value(n).flat_map(|v| v.as_int()) {
+        Some(x) => if x >= lo && x <= hi { Ok(x) } else { Err(outside(at, want, x.to_str())) },
+        None => Err(wrong(at, want, n)),
+    }
+}
+
+fn outside(at: Str, want: Str, found: Str) -> Str {
+    if at.is_empty() {
+        "expected {want}, found {found}"
+    } else {
+        "`{at}`: expected {want}, found {found}"
+    }
+}
+
+fn from_int8(n: Node, at: Str) -> Result[Int8, Str] {
+    Ok((from_range(n, at, -128, 127)?).to_int8())
+}
+
+fn from_int16(n: Node, at: Str) -> Result[Int16, Str] {
+    Ok((from_range(n, at, -32768, 32767)?).to_int16())
+}
+
+fn from_int32(n: Node, at: Str) -> Result[Int32, Str] {
+    Ok((from_range(n, at, -2147483648, 2147483647)?).to_int32())
+}
+
+fn from_uint8(n: Node, at: Str) -> Result[UInt8, Str] {
+    Ok((from_range(n, at, 0, 255)?).to_uint8())
+}
+
+fn from_uint16(n: Node, at: Str) -> Result[UInt16, Str] {
+    Ok((from_range(n, at, 0, 65535)?).to_uint16())
+}
+
+fn from_uint32(n: Node, at: Str) -> Result[UInt32, Str] {
+    Ok((from_range(n, at, 0, 4294967295)?).to_uint32())
+}
+
+// past the largest Int, a whole number is a Float, read as the nearest
+// UInt64
+fn from_uint64(n: Node, at: Str) -> Result[UInt64, Str] {
+    let want = "a whole number from 0 to 18446744073709551615"
+    match n {
+        Is(Int(x)) => if x >= 0 { Ok(x.to_uint64()) } else { Err(outside(at, want, x.to_str())) },
+        Is(Float(x)) => {
+            if x == 18446744073709551616.0 {
+                Ok((-1).to_uint64())
+            } else if x >= 9223372036854775808.0 && x < 18446744073709551616.0 {
+                Ok(((x - 9223372036854775808.0).to_int() + (-9223372036854775807 - 1)).to_uint64())
+            } else {
+                Ok((from_range(n, at, 0, 9223372036854775807)?).to_uint64())
+            }
+        },
+        _ => Err(wrong(at, want, n)),
+    }
+}
+
+fn from_float(n: Node, at: Str) -> Result[Float, Str] {
+    match as_value(n).flat_map(|v| v.as_float()) {
+        Some(x) => Ok(x),
+        None => Err(wrong(at, "a number", n)),
+    }
+}
+
+// A date-time read into a `Str` is its text, as `datetime_text` writes it.
+fn from_str(n: Node, at: Str) -> Result[Str, Str] {
+    match n {
+        Is(Str(s)) => Ok(s),
+        Is(Datetime(d)) => Ok(datetime_text(d)),
+        _ => Err(wrong(at, "a string", n)),
+    }
+}
+
+fn from_bool(n: Node, at: Str) -> Result[Bool, Str] {
+    match n {
+        Is(Bool(b)) => Ok(b),
+        _ => Err(wrong(at, "true or false", n)),
+    }
+}
+
+fn from_itself(n: Node, at: Str) -> Result[Node, Str] {
+    Ok(n)
+}
+
+fn from_other(n: Node, at: Str) -> Result[Value, Str] {
+    match n {
+        Is(v) => Ok(v),
+        _ => Err(wrong(at, "a value", n)),
+    }
+}
+
+fn from_option[T](n: Node, at: Str, f: fn(Node, Str) -> Result[T, Str]) -> Result[Option[T], Str] {
+    match n {
+        Null => Ok(None),
+        _ => Ok(Some(f(n, at)?)),
+    }
+}
+
+fn from_list[T](n: Node, at: Str, f: fn(Node, Str) -> Result[T, Str]) -> Result[List[T], Str] {
+    match n {
+        Is(Array(items)) => {
+            let mut out: List[T] = []
+            for x in items {
+                out.push(f(Is(x), "{at}[{out.len()}]")?)
+            }
+            Ok(out)
+        },
+        _ => Err(wrong(at, "an array", n)),
+    }
+}
+
+fn from_map[V](n: Node, at: Str, f: fn(Node, Str) -> Result[V, Str]) -> Result[Map[Str, V], Str] {
+    match n {
+        Is(Table(pairs)) => {
+            let mut out: Map[Str, V] = map()
+            for p in pairs {
+                out[p.key] = f(Is(p.value), inside(at, p.key))?
+            }
+            Ok(out)
+        },
+        _ => Err(wrong(at, "a table", n)),
+    }
+}
+
+// An array of exactly `count` items, for a tuple or a variant's payload.
+fn from_items(n: Node, at: Str, count: Int) -> Result[List[Node], Str] {
+    match n {
+        Is(Array(items)) if items.len() == count => Ok(items.map(|x| Is(x))),
+        _ => Err(wrong(at, "an array of {count} items", n)),
+    }
+}
+
+fn item_at(at: Str, i: Int) -> Str {
+    "{at}[{i}]"
+}
+
+fn need_object(n: Node, at: Str) -> Result[(), Str] {
+    match n {
+        Is(Table(_)) => Ok(()),
+        _ => Err(wrong(at, "a table", n)),
+    }
+}
+
+// Field `key` of table `n`. A missing key reads as `Null`, so an `Option`
+// field may be left out; any other is reported missing.
+fn member[T](n: Node, at: Str, key: Str, f: fn(Node, Str) -> Result[T, Str]) -> Result[T, Str] {
+    let path = inside(at, key)
+    match node_get(n, key) {
+        Some(x) => f(x, path),
+        None => match f(Null, path) {
+            Ok(x) => Ok(x),
+            Err(_) => Err("`{path}` is missing"),
+        },
+    }
+}
+
+// An enum value: a unit variant is its name, `"Point"`; one with a payload
+// is a table with one key, `\{ Circle = 1.5 \}`, or for several items
+// `\{ Rect = [2, 3] \}`. The variant's name and its payload (`Null` for
+// none).
+fn from_variant(n: Node, at: Str) -> Result[(Str, Node), Str] {
+    match n {
+        Is(Str(name)) => Ok((name, Null)),
+        Is(Table([p])) => Ok((p.key, Is(p.value))),
+        _ => Err(wrong(at, "a variant's name or a table with one key", n)),
+    }
+}
+
+fn no_variant(at: Str, name: Str, names: Str) -> Str {
+    let place = if at.is_empty() { "" } else { "`{at}`: " }
+    "{place}no variant `{name}`; expected one of {names}"
+}
+
+// A type with `@encode`/`@decode` (SPEC 19): its representation `r`, read
+// at `at`, through its `@decode` function `f`, whose error is placed there.
+fn through[R, T](r: Result[R, Str], at: Str, f: fn(R) -> Result[T, Str]) -> Result[T, Str] {
+    match f(r?) {
+        Ok(x) => Ok(x),
+        Err(e) => Err(if at.is_empty() { e } else { "`{at}`: {e}" }),
+    }
+}
+
+// A decoder of a type that holds itself takes what to do with the result,
+// and gives back the next step rather than calling it, so `run` takes the
+// steps one by one, with a list rather than by recursion.
+enum Next[R] {
+    Stop(R),
+    Go(fn() -> Next[R]),
+}
+
+fn run[R](n: Next[R]) -> R {
+    let mut c = n
+    let mut more = true
+    while more {
+        match c {
+            Go(f) => { c = f() },
+            Stop(_) => { more = false },
+        }
+    }
+    match c {
+        Stop(r) => r,
+        Go(_) => panic("toml: a decoding step left over"),
+    }
+}
+
+fn go[R](f: fn() -> Next[R]) -> Next[R] {
+    Go(f)
+}
+
+fn stop[R](r: R) -> Next[R] {
+    Stop(r)
+}
+
+// What a list or map decoded so far holds, newest first.
+enum Acc[T] {
+    More(T, Acc[T]),
+    Empty,
+}
+
+fn acc_list[T](acc: Acc[T]) -> List[T] {
+    let mut out: List[T] = []
+    let mut cur = acc
+    let mut going = true
+    while going {
+        match cur {
+            More(x, rest) => {
+                out.push(x)
+                cur = rest
+            },
+            Empty => { going = false },
+        }
+    }
+    out.reverse()
+}
+
+fn option_k[T, R](n: Node, at: Str, f: fn(Node, Str, fn(Result[T, Str]) -> Next[R]) -> Next[R], k: fn(Result[Option[T], Str]) -> Next[R]) -> Next[R] {
+    match n {
+        Null => Go(|| k(Ok(None))),
+        _ => Go(|| f(n, at, |r| match r {
+            Ok(x) => Go(|| k(Ok(Some(x)))),
+            Err(e) => Go(|| k(Err(e))),
+        })),
+    }
+}
+
+fn list_k[T, R](n: Node, at: Str, f: fn(Node, Str, fn(Result[T, Str]) -> Next[R]) -> Next[R], k: fn(Result[List[T], Str]) -> Next[R]) -> Next[R] {
+    match n {
+        Is(Array(items)) => items_k(items, 0, at, Empty, f, k),
+        _ => Go(|| k(Err(wrong(at, "an array", n)))),
+    }
+}
+
+fn items_k[T, R](items: List[Value], i: Int, at: Str, acc: Acc[T], f: fn(Node, Str, fn(Result[T, Str]) -> Next[R]) -> Next[R], k: fn(Result[List[T], Str]) -> Next[R]) -> Next[R] {
+    if i == items.len() {
+        return Go(|| k(Ok(acc_list(acc))))
+    }
+    Go(|| f(Is(items[i]), "{at}[{i}]", |r| match r {
+        Ok(x) => items_k(items, i + 1, at, More(x, acc), f, k),
+        Err(e) => Go(|| k(Err(e))),
+    }))
+}
+
+fn map_k[V, R](n: Node, at: Str, f: fn(Node, Str, fn(Result[V, Str]) -> Next[R]) -> Next[R], k: fn(Result[Map[Str, V], Str]) -> Next[R]) -> Next[R] {
+    match n {
+        Is(Table(pairs)) => pairs_k(pairs, 0, at, Empty, f, k),
+        _ => Go(|| k(Err(wrong(at, "a table", n)))),
+    }
+}
+
+fn pairs_k[V, R](pairs: List[Pair], i: Int, at: Str, acc: Acc[(Str, V)], f: fn(Node, Str, fn(Result[V, Str]) -> Next[R]) -> Next[R], k: fn(Result[Map[Str, V], Str]) -> Next[R]) -> Next[R] {
+    if i == pairs.len() {
+        let mut out: Map[Str, V] = map()
+        for e in acc_list(acc) {
+            out[e.0] = e.1
+        }
+        return Go(|| k(Ok(out)))
+    }
+    let key = pairs[i].key
+    Go(|| f(Is(pairs[i].value), inside(at, key), |r| match r {
+        Ok(x) => pairs_k(pairs, i + 1, at, More((key, x), acc), f, k),
+        Err(e) => Go(|| k(Err(e))),
+    }))
+}
+
+// as `member`, a step at a time
+fn member_k[T, R](n: Node, at: Str, key: Str, f: fn(Node, Str, fn(Result[T, Str]) -> Next[R]) -> Next[R], k: fn(Result[T, Str]) -> Next[R]) -> Next[R] {
+    let path = inside(at, key)
+    match node_get(n, key) {
+        Some(x) => Go(|| f(x, path, k)),
+        None => Go(|| f(Null, path, |r| match r {
+            Ok(x) => Go(|| k(Ok(x))),
+            Err(_) => Go(|| k(Err("`{path}` is missing"))),
+        })),
+    }
+}

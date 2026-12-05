@@ -20474,6 +20474,647 @@ null
 1025 true
 263170 true
 |};
+  (* ---------- toml (std/toml): TOML 1.0, and the conversions written for it ---------- *)
+  (* every kind of value, keys bare, quoted and dotted, inline tables, headers and arrays of tables; the accessors; date-times as text and epoch milliseconds; an empty document, and a BOM and CRLFs *)
+  out "toml-parse"
+    {|use toml
+
+fn main(root: Root) {
+    let out = root.stdout
+    let doc = "# a config\ntitle = \"x\\ty \\u00E9\\U0001F600\"\nlit = 'C:\\path'\nml = \"\"\"\none \\\n   two\"\"\"\"\nmll = '''\nraw ''\n'''\nints = [1_000, -0, +7, 0xDEAD_beef, 0o755, 0b1010, 9223372036854775807, -9223372036854775808]\nfloats = [1.5, -2e3, 6.626e-34, 1_0.0_1, inf, -inf, nan, -0.0]\nbools = [true, false]\ndates = [1979-05-27T07:32:00Z, 1979-05-27 00:32:00.999999-07:00, 1979-05-27T07:32:00, 1979-05-27, 07:32:00.5]\n\"quoted key\" = 1\na.b.\"c d\" = 2\ninline = \{ x = 1, y.z = [2, \{ w = 3 \}] \}\n\n[server]\nhost = \"h\"\n\n[server.tls]\non = true\n\n[[peer]]\nname = \"p1\"\n[peer.meta]\nk = 1\n[[peer]]\nname = \"p2\"\n"
+    match toml.parse(doc) {
+        Ok(v) => {
+            for p in v.pairs() ?? [] {
+                out.print("{p.key} = {p.value}")
+            }
+            out.print("{v.get("server").flat_map(|s| s.get("tls")).flat_map(|t| t.get("on")).flat_map(|b| b.as_bool())}")
+            out.print("{v.get("ints").flat_map(|a| a.at(3)).flat_map(|n| n.as_int())} {v.get("floats").flat_map(|a| a.at(0)).flat_map(|n| n.as_float())}")
+            out.print("{v.get("ints").flat_map(|a| a.at(0)).flat_map(|n| n.as_float())} {v.get("title").flat_map(|s| s.as_str())}")
+            for d in v.get("dates").flat_map(|a| a.as_array()) ?? [] {
+                let dt = d.as_datetime() ?? toml.Datetime { date: None, time: None, offset: None }
+                out.print("{toml.datetime_text(dt)} {dt.epoch_ms()}")
+            }
+        },
+        Err(e) => out.print(e),
+    }
+    out.print("{toml.parse("")} {toml.parse("\u{feff}a = 1\r\nb = 2 # c\r\n")}")
+}
+|}
+    {|title = Str("x\ty \195\169\240\159\152\128")
+lit = Str("C:\\path")
+ml = Str("one two\"")
+mll = Str("raw ''\n")
+ints = Array([Int(1000), Int(0), Int(7), Int(3735928559), Int(493), Int(10), Int(9223372036854775807), Int(-9223372036854775808)])
+floats = Array([Float(1.5), Float(-2000.0), Float(6.626e-34), Float(10.01), Float(inf), Float(-inf), Float(nan), Float(-0.0)])
+bools = Array([Bool(true), Bool(false)])
+dates = Array([Datetime(toml.Datetime { date: Some(toml.Date { year: 1979, month: 5, day: 27 }), time: Some(toml.Time { hour: 7, minute: 32, second: 0, nanos: 0 }), offset: Some(0) }), Datetime(toml.Datetime { date: Some(toml.Date { year: 1979, month: 5, day: 27 }), time: Some(toml.Time { hour: 0, minute: 32, second: 0, nanos: 999999000 }), offset: Some(-420) }), Datetime(toml.Datetime { date: Some(toml.Date { year: 1979, month: 5, day: 27 }), time: Some(toml.Time { hour: 7, minute: 32, second: 0, nanos: 0 }), offset: None }), Datetime(toml.Datetime { date: Some(toml.Date { year: 1979, month: 5, day: 27 }), time: None, offset: None }), Datetime(toml.Datetime { date: None, time: Some(toml.Time { hour: 7, minute: 32, second: 0, nanos: 500000000 }), offset: None })])
+quoted key = Int(1)
+a = Table([toml.Pair { key: "b", value: Table([toml.Pair { key: "c d", value: Int(2) }]) }])
+inline = Table([toml.Pair { key: "x", value: Int(1) }, toml.Pair { key: "y", value: Table([toml.Pair { key: "z", value: Array([Int(2), Table([toml.Pair { key: "w", value: Int(3) }])]) }]) }])
+server = Table([toml.Pair { key: "host", value: Str("h") }, toml.Pair { key: "tls", value: Table([toml.Pair { key: "on", value: Bool(true) }]) }])
+peer = Array([Table([toml.Pair { key: "name", value: Str("p1") }, toml.Pair { key: "meta", value: Table([toml.Pair { key: "k", value: Int(1) }]) }]), Table([toml.Pair { key: "name", value: Str("p2") }])])
+Some(true)
+Some(3735928559) Some(1.5)
+Some(1000.0) Some("x\ty \195\169\240\159\152\128")
+1979-05-27T07:32:00Z Some(296638320000)
+1979-05-27T00:32:00.999999-07:00 Some(296638320999)
+1979-05-27T07:32:00 None
+1979-05-27 None
+07:32:00.5 None
+Ok(Table([])) Ok(Table([toml.Pair { key: "a", value: Int(1) }, toml.Pair { key: "b", value: Int(2) }]))
+|};
+  (* what TOML 1.0 refuses, each with its line and column, and the depth limit *)
+  out "toml-parse-errors"
+    {|use toml
+
+fn main(root: Root) {
+    for bad in [
+        "a = 1\na = 2",
+        "[a]\nx = 1\n[a]",
+        "a.b = 1\n[a.b]",
+        "[a.b.c]\n[a]\nb.c.d = 1",
+        "a = [1]\n[[a]]",
+        "[[a]]\n[a]",
+        "a = \{ b = 1 \}\na.c = 2",
+        "a = \{ b = 1 \}\n[a.c]",
+        "a = 1 b = 2",
+        "a = 01",
+        "a = 1__0",
+        "a = 0x",
+        "a = -0x1",
+        "a = 9223372036854775808",
+        "a = 1.",
+        "a = .5",
+        "a = 1e",
+        "a = \"abc",
+        "a = \"a\\qb\"",
+        "a = \"\\uD800\"",
+        "a = \"a\nb\"",
+        "a = '''a''''''",
+        "a = 1979-13-01",
+        "a = 2023-02-29",
+        "a = 24:00:00",
+        "a = 1979-05-27T07:32",
+        "a = 1979-05-27T07:32:00+25:00",
+        "a = [1, 2",
+        "a = [1,,2]",
+        "a = \{ b = 1, \}",
+        "a = \{ b = 1\n\}",
+        "a = true\r",
+        "# \u{7f}",
+        "a = 1\n= 2",
+        "\"\"\"k\"\"\" = 1",
+        "[a",
+        "[[a]",
+        "a =",
+        "a = \u{3000}1",
+    ] {
+        root.stdout.print("{toml.parse(bad)}")
+    }
+    let mut deep = ""
+    for _ in 0..<toml.max_depth() {
+        deep = deep + "["
+    }
+    let closed = deep
+    for _ in 0..<toml.max_depth() {
+        deep = deep + "]"
+    }
+    root.stdout.print("{toml.parse("a = " + deep).is_ok()} {toml.parse("a = [" + deep + "]")}")
+    root.stdout.print("{toml.parse("a = " + closed).is_err()}")
+}
+|}
+    {|Err("line 2, column 1: duplicate key `a`")
+Err("line 3, column 1: the table `a` is defined twice")
+Err("line 2, column 1: `a.b` is defined already, and not as a table")
+Err("line 3, column 1: the table `b` is defined already, and a dotted key cannot add to it")
+Err("line 2, column 1: `a` is defined already, and not as an array of tables")
+Err("line 2, column 1: `a` is defined already, and not as a table")
+Err("line 2, column 1: `a` is a value already, and a dotted key cannot add to it")
+Err("line 2, column 1: `a` is a value already, not a table")
+Err("line 1, column 7: expected the end of the line")
+Err("line 1, column 5: a number cannot start with 0")
+Err("line 1, column 5: expected a value")
+Err("line 1, column 7: expected digits after `0x`")
+Err("line 1, column 5: a hexadecimal, octal or binary integer has no sign")
+Err("line 1, column 5: the integer 9223372036854775808 does not fit in an Int")
+Err("line 1, column 7: expected a digit after `.`")
+Err("line 1, column 5: expected a value")
+Err("line 1, column 7: expected a digit in the exponent")
+Err("line 1, column 5: a string without its closing `\"`")
+Err("line 1, column 7: `\\q` is not an escape TOML has")
+Err("line 1, column 6: `\\uD800` is not a Unicode scalar value")
+Err("line 1, column 7: a line break in a string; a multi-line string starts with `\"\"\"`")
+Err("line 1, column 14: too many `'` at the end of a multi-line string")
+Err("line 1, column 10: the month 13 is out of range")
+Err("line 1, column 13: the day 29 is out of range for 2023-02")
+Err("line 1, column 5: the time 24:00:00 is out of range")
+Err("line 1, column 16: expected a time, HH:MM:SS")
+Err("line 1, column 24: the offset +25:00 is out of range")
+Err("line 1, column 10: expected `,` or `]` in an array")
+Err("line 1, column 8: expected a value")
+Err("line 1, column 14: expected a key")
+Err("line 1, column 12: expected `,` or `}` in an inline table")
+Err("line 1, column 9: a carriage return without a line feed")
+Err("line 1, column 3: the control character U+007F in a comment")
+Err("line 2, column 1: expected a key")
+Err("line 1, column 1: a key cannot be a multi-line string")
+Err("line 1, column 3: expected `]` after the table's name")
+Err("line 1, column 4: expected `]]` after the table's name")
+Err("line 1, column 4: expected a value")
+Err("line 1, column 5: expected a value")
+true Err("line 1, column 517: nested deeper than 512")
+true
+|};
+  (* tables under headers, arrays of tables, inline arrays and tables, quoted keys, escapes, floats and date-times; each reads back as the same text *)
+  out "toml-stringify"
+    {|use toml
+
+fn main(root: Root) {
+    let out = root.stdout
+    let docs = [
+        "a = 1\n[t]\nx = \"q\\\"\\\\\\n\\u0001\"\n\"odd key\" = 1.0\n\"\" = 1e300\n[t.u]\n[[t.list]]\nn = 1\n[[t.list]]\nn = 2\n[t.list.sub]\nm = 3\nb = [[1, 2], [\{ c = [] \}], []]\nc = \{\}\n",
+        "only.dotted.keys = 1\n",
+        "f = [0.1, 100.0, 1e22, -0.0, 1.0e-7, 123456789012345680.0, nan]\nd = [2000-01-01T00:00:00.120+05:30, 00:00:01]\n",
+    ]
+    for d in docs {
+        match toml.parse(d) {
+            Ok(v) => match toml.stringify(v) {
+                Ok(t) => {
+                    out.print(t)
+                    out.print("<{toml.parse(t).map(|w| toml.stringify(w)) == Ok(Ok(t))}>")
+                },
+                Err(e) => out.print(e),
+            },
+            Err(e) => out.print(e),
+        }
+    }
+    out.print("{toml.stringify(toml.Int(1))}")
+    out.print("{toml.stringify(toml.Table([]))}")
+    out.print("{toml.stringify(toml.Table([toml.Pair { key: "a", value: toml.Array([toml.Table([]), toml.Int(1)]) }]))}")
+    out.print(toml.quote("tab\there \u{7f}"))
+}
+|}
+    {|a = 1
+
+[t]
+x = "q\"\\\n\u0001"
+"odd key" = 1.0
+"" = 1e+300
+
+[t.u]
+
+[[t.list]]
+n = 1
+
+[[t.list]]
+n = 2
+
+[t.list.sub]
+m = 3
+b = [[1, 2], [{ c = [] }], []]
+
+[t.list.sub.c]
+
+<true>
+[only.dotted]
+keys = 1
+
+<true>
+f = [0.1, 100.0, 1e+22, -0.0, 1e-07, 123456789012345680.0, nan]
+d = [2000-01-01T00:00:00.12+05:30, 00:00:01]
+
+<true>
+Err("a TOML document is a table, not an integer")
+Ok("")
+Ok("a = [{}, 1]\n")
+"tab\there \u007F"
+|};
+  (* encode and decode: structs (with `@key`), enums, tuples, maps, fixed-size integers, a `toml.Value`, a type that holds itself and one with `@encode`/`@decode`; what TOML cannot hold is an Err *)
+  out "toml-encode"
+    {|use toml
+
+pub struct Todo {
+    id: Int,
+    title: Str,
+    done: Bool,
+}
+
+pub enum Shape {
+    Point,
+    Circle(Float),
+    Rect(Float, Float),
+}
+
+pub struct Box {
+    name: Str @key("box-name"),
+    todos: List[Todo],
+    shapes: List[Shape],
+    counts: Map[Str, Int],
+    pair: (Int, Str),
+    note: Option[Str],
+    ratio: Float,
+    small: Int8,
+    big: UInt64,
+    when: Str,
+    raw: toml.Value,
+    result: Result[Int, Str],
+}
+
+pub struct Chain {
+    value: Int,
+    next: Option[Chain],
+}
+
+pub struct Id {
+    n: Int,
+}
+
+@encode
+pub fn id_text(x: Id) -> Str {
+    "id-{x.n}"
+}
+
+@decode
+pub fn id_from(s: Str) -> Result[Id, Str] {
+    match s.slice(3, s.len()).parse_int() {
+        Some(n) if s.starts_with("id-") => Ok(Id { n }),
+        _ => Err("expected id-N"),
+    }
+}
+
+pub struct Ids {
+    ids: List[Id],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let t = Todo { id: 1, title: "no", done: false }
+    let s = toml.encode(t) ?? ""
+    out.print(s)
+    let back: Result[Todo, Str] = toml.decode(s)
+    out.print("{back == Ok(t)}")
+    let mut counts: Map[Str, Int] = map()
+    counts["a"] = 1
+    counts["b c"] = 2
+    let b = Box {
+        name: "b",
+        todos: [t, Todo { id: 2, title: "two\nlines \"q\"", done: true }],
+        shapes: [Shape.Point, Shape.Circle(1.5), Shape.Rect(2.0, 3.0)],
+        counts,
+        pair: (7, "x"),
+        note: None,
+        ratio: 0.5,
+        small: -5,
+        big: (-1).to_uint64(),
+        when: "1979-05-27",
+        raw: toml.Array([toml.Int(1), toml.Str("s")]),
+        result: Err("no"),
+    }
+    let bs = toml.encode(b) ?? ""
+    out.print(bs)
+    let bb: Result[Box, Str] = toml.decode(bs)
+    out.print("{bb == Ok(b)}")
+    let mut c = Chain { value: 0, next: None }
+    for i in 1..<4 {
+        c = Chain { value: i, next: Some(c) }
+    }
+    let cs = toml.encode(c) ?? ""
+    out.print(cs)
+    let cb: Result[Chain, Str] = toml.decode(cs)
+    out.print("{cb == Ok(c)}")
+    let ids = Ids { ids: [Id { n: 1 }, Id { n: 2 }] }
+    let is = toml.encode(ids) ?? ""
+    out.print(is)
+    let ib: Result[Ids, Str] = toml.decode(is)
+    out.print("{ib == Ok(ids)} {ib}")
+    let bad: Result[Ids, Str] = toml.decode("ids = [\"id-1\", \"x\"]")
+    out.print("{bad}")
+    // what TOML cannot hold
+    out.print("{toml.encode(1)} {toml.encode([1, 2])} {toml.encode(Shape.Point)}")
+    out.print("{toml.encode(Shape.Circle(1.0))}")
+    let opts: List[Option[Int]] = [Some(1), None]
+    let mut m: Map[Str, List[Option[Int]]] = map()
+    m["xs"] = opts
+    out.print("{toml.encode(m)}")
+    let mut mo: Map[Str, Option[Int]] = map()
+    mo["a"] = Some(1)
+    mo["b"] = None
+    out.print("{toml.encode(mo)}")
+}
+|}
+    {|id = 1
+title = "no"
+done = false
+
+true
+box-name = "b"
+shapes = ["Point", { Circle = 1.5 }, { Rect = [2.0, 3.0] }]
+pair = [7, "x"]
+ratio = 0.5
+small = -5
+big = 18446744073709552000.0
+when = "1979-05-27"
+raw = [1, "s"]
+
+[[todos]]
+id = 1
+title = "no"
+done = false
+
+[[todos]]
+id = 2
+title = "two\nlines \"q\""
+done = true
+
+[counts]
+a = 1
+"b c" = 2
+
+[result]
+Err = "no"
+
+true
+value = 3
+
+[next]
+value = 2
+
+[next.next]
+value = 1
+
+[next.next.next]
+value = 0
+
+true
+ids = ["id-1", "id-2"]
+
+true Ok(Ids { ids: [Id { n: 1 }, Id { n: 2 }] })
+Err("`ids[1]`: expected id-N")
+Err("a TOML document is a table, not an integer") Err("a TOML document is a table, not an array") Err("a TOML document is a table, not a string")
+Ok("Circle = 1.0\n")
+Err("`xs[1]`: TOML has no null, so a `None` can only be left out, as a field or map value")
+Ok("a = 1\n")
+|};
+  (* decode: errors that say where, Option fields left out, a date-time read as a Str, maps and a toml.Value *)
+  out "toml-decode-errors"
+    {|use toml
+
+pub struct Todo {
+    id: Int,
+    title: Str,
+    done: Bool,
+}
+
+pub struct Todos {
+    todos: List[Todo],
+}
+
+pub enum Shape {
+    Point,
+    Circle(Float),
+    Rect(Float, Float),
+}
+
+pub struct Shapes {
+    shapes: List[Shape],
+}
+
+pub struct Item {
+    name: Str,
+    note: Option[Str],
+    count: Option[Int],
+    port: Option[UInt16],
+    at: Option[Str],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let list = "[[todos]]\nid = 1\ntitle = \"a\"\ndone = true\n[[todos]]\nid = 2\ntitle = \"b\"\ndone = false\n[[todos]]\nid = 3\ntitle = 7\ndone = false\n"
+    let r: Result[Todos, Str] = toml.decode(list)
+    out.print("{r}")
+    for bad in [
+        "todos = 1",
+        "id = \"2\"",
+        "id = 2",
+        "id = 2.5\ntitle = \"x\"\ndone = true",
+        "id = 2\ntitle = \"x\"\ndone = \"yes\"",
+        "id = 2\ntitle = [\"x\"",
+        "",
+    ] {
+        let t: Result[Todo, Str] = toml.decode(bad)
+        out.print("{t}")
+    }
+    let ok: Result[Todo, Str] = toml.decode("id = 0x10\ntitle = 1979-05-27T07:32:00Z\ndone = true\nextra = [1, 2]\n")
+    out.print("{ok}")
+    let shapes: Result[Shapes, Str] = toml.decode("shapes = [\"Point\", \{ Circle = 2 \}, \{ Rect = [1, 2] \}]")
+    out.print("{shapes}")
+    for bad in ["shapes = [\"Square\"]", "shapes = [\{ Rect = [1] \}]", "shapes = [[\"Point\"]]"] {
+        let s: Result[Shapes, Str] = toml.decode(bad)
+        out.print("{s}")
+    }
+    for s in ["name = \"a\"", "name = \"c\"\nnote = \"hi\"\ncount = 3\nport = 8080\nat = 07:00:00", "note = \"hi\"", "name = \"d\"\ncount = \"x\"", "name = \"e\"\nport = 65536"] {
+        let r: Result[Item, Str] = toml.decode(s)
+        out.print("{r}")
+    }
+    let m: Result[Map[Str, Map[Str, Int]], Str] = toml.decode("[a]\nx = 1\n[b]\ny = 2\n")
+    out.print("{m}")
+    let v: Result[toml.Value, Str] = toml.decode("x = 1")
+    out.print("{v}")
+}
+|}
+    {|Err("`todos[2].title`: expected a string, found an integer")
+Err("`id` is missing")
+Err("`id`: expected an integer, found a string")
+Err("`title` is missing")
+Err("`id`: expected an integer, found a float")
+Err("`done`: expected true or false, found a string")
+Err("line 2, column 13: expected `,` or `]` in an array")
+Err("`id` is missing")
+Ok(Todo { id: 16, title: "1979-05-27T07:32:00Z", done: true })
+Ok(Shapes { shapes: [Point, Circle(2.0), Rect(1.0, 2.0)] })
+Err("`shapes[0]`: no variant `Square`; expected one of `Point`, `Circle`, `Rect`")
+Err("`shapes[0].Rect`: expected an array of 2 items, found an array")
+Err("`shapes[0]`: expected a variant's name or a table with one key, found an array")
+Ok(Item { name: "a", note: None, count: None, port: None, at: None })
+Ok(Item { name: "c", note: Some("hi"), count: Some(3), port: Some(8080), at: Some("07:00:00") })
+Err("`name` is missing")
+Err("`count`: expected an integer, found a string")
+Err("`port`: expected a whole number from 0 to 65535, found 65536")
+Ok({"a": {"x": 1}, "b": {"y": 2}})
+Ok(Table([toml.Pair { key: "x", value: Int(1) }]))
+|};
+  errs "toml-encode-e0212"
+    {|use json
+use toml
+use yaml
+struct H { fs: Fs, n: Int }
+struct A { j: json.Value }
+struct B { t: toml.Value }
+fn g[T](x: T) -> Result[Str, Str] { toml.encode(x) }
+fn main(root: Root) {
+    let a = toml.encode(H { fs: root.fs, n: 1 })
+    let b = g(1)
+    let r = toml.decode("x = 1")
+    let c = toml.encode(A { j: json.Null })
+    let d = json.encode(B { t: toml.Int(1) })
+    let e = yaml.encode(B { t: toml.Int(1) })
+}
+|}
+    [ "E0212"; "E0212"; "E0212"; "E0212"; "E0212"; "E0212" ];
+  says "toml-encode-e0212-says"
+    {|use json
+use toml
+struct A { j: json.Value }
+fn main(root: Root) {
+    let c = toml.encode(A { j: json.Null })
+}
+|}
+    "E0212" "`toml.encode` cannot convert `A`: it holds `json.Value`, which has no TOML form";
+  says "json-encode-toml-value-says"
+    {|use json
+use toml
+struct B { t: toml.Value }
+fn main(root: Root) {
+    root.stdout.print(json.encode(B { t: toml.Int(1) }))
+}
+|}
+    "E0212" "`json.encode` cannot convert `B`: it holds `toml.Value`, which has no JSON form";
+  (* toml-suite: toml-test's TOML 1.0 cases (test/toml-suite), through
+     std/toml. One Limen program prints "path verdict" for each: a valid case
+     passes when its values are the ones its .json lists, by type, and what
+     `stringify` writes of them reads back as the same; an invalid case passes
+     when `parse` refuses it. A case that fails without being listed below,
+     or passes while listed, fails the test. LIMEN_TEST_ONLY=toml-suite runs
+     only this. *)
+  (let name = "toml-suite" in
+   if selected name then begin
+     let toml_suite_known_failures = [] in
+     let known = List.map fst toml_suite_known_failures in
+     let dir =
+       let d = Filename.concat (Sys.getcwd ()) "toml-suite" in
+       Unix.realpath (if Sys.file_exists d then d else Filename.concat (Sys.getcwd ()) "test/toml-suite")
+     in
+     let grants = { no_grants with fs = Some (dir, true) } in
+     let src = {|use json
+use toml
+
+// Is the TOML value `v` the value toml-test's JSON `j` describes? A scalar
+// is an object with a `type` and a `value` string; a table is an object
+// and an array an array.
+fn same(v: toml.Value, j: json.Value) -> Bool {
+    match j {
+        json.Arr(ys) => match v {
+            toml.Array(xs) => xs.len() == ys.len() && xs.zip(ys).all(|p| same(p.0, p.1)),
+            _ => false,
+        },
+        json.Obj(fs) => {
+            match (j.get("type").flat_map(|t| t.as_str()), j.get("value").flat_map(|x| x.as_str())) {
+                (Some(t), Some(x)) if fs.len() == 2 => {
+                    return scalar(v, t, x)
+                },
+                _ => {},
+            }
+            match v {
+                toml.Table(ps) => ps.len() == fs.len() && fs.all(|f| match v.get(f.key) {
+                    Some(x) => same(x, f.value),
+                    None => false,
+                }),
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+fn scalar(v: toml.Value, t: Str, x: Str) -> Bool {
+    match v {
+        toml.Str(s) => t == "string" && s == x,
+        toml.Int(n) => t == "integer" && x.parse_int() == Some(n),
+        toml.Bool(b) => t == "bool" && x == b.to_str(),
+        toml.Float(f) => {
+            if t != "float" {
+                return false
+            }
+            if x == "nan" || x == "-nan" || x == "+nan" {
+                return f != f
+            }
+            if x == "inf" || x == "+inf" {
+                return f > 0.0 && f - f != 0.0
+            }
+            if x == "-inf" {
+                return f < 0.0 && f - f != 0.0
+            }
+            x.parse_float() == Some(f)
+        },
+        toml.Datetime(d) => {
+            let kind = match (d.date, d.time, d.offset) {
+                (Some(_), Some(_), Some(_)) => "datetime",
+                (Some(_), Some(_), None) => "datetime-local",
+                (Some(_), None, _) => "date-local",
+                _ => "time-local",
+            }
+            kind == t && toml.parse("x = {x}").map(|w| w.get("x") == Some(v)) == Ok(true)
+        },
+        _ => false,
+    }
+}
+
+fn verdict(fs: Fs, path: Str) -> Result[Str, IoError] {
+    let got = toml.parse(fs.read(path)?)
+    if path.starts_with("invalid/") {
+        return Ok(match got {
+            Err(_) => "pass",
+            Ok(_) => "fail",
+        })
+    }
+    let want = json.parse(fs.read(path.slice(0, path.len() - 5) + ".json")?)
+    Ok(match (got, want) {
+        (Ok(v), Ok(w)) => {
+            // what stringify writes reads back as the same value
+            let again = match toml.stringify(v) {
+                Ok(t) => match toml.parse(t) {
+                    Ok(x) => same(x, w),
+                    Err(_) => false,
+                },
+                Err(_) => false,
+            }
+            if same(v, w) && again { "pass" } else { "fail" }
+        },
+        _ => "fail",
+    })
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    for line in (fs.read("files-toml-1.0.0")?).split("\n") {
+        if line.ends_with(".toml") {
+            root.stdout.print("{line} {verdict(fs, line)?}")
+        }
+    }
+    Ok(())
+}
+|} in
+     let check label text =
+       let lines = List.filter (fun l -> l <> "") (String.split_on_char '\n' text) in
+       let verdicts = List.filter_map (fun l -> match String.split_on_char ' ' l with [ id; v ] -> Some (id, v) | _ -> None) lines in
+       let count v = List.length (List.filter (fun (_, x) -> x = v) verdicts) in
+       Printf.printf "%s: %d passed, %d failed of %d\n%!" label (count "pass") (count "fail") (List.length verdicts);
+       let unexpected = List.filter_map (fun (id, v) -> if v = "fail" && not (List.mem id known) then Some id else None) verdicts in
+       let stale = List.filter_map (fun (id, v) -> if v <> "fail" && List.mem id known then Some id else None) verdicts in
+       ok name (List.length verdicts > 700 && List.length verdicts = List.length lines) "fewer verdicts than cases, or a line that is not `path verdict`";
+       ok (name ^ "-unexpected") (unexpected = []) ("fail but are not in toml_suite_known_failures: " ^ String.concat " " unexpected);
+       ok (name ^ "-stale") (stale = []) ("listed in toml_suite_known_failures but not failing: " ^ String.concat " " stale)
+     in
+     let want = (match eval_now ~grants name src with `Ran (_, got, _) -> check "toml-suite" got; Some got | `Refused -> None | `Failed e -> ok name false e; None) in
+     if native_for name then
+       run_native ~grants name src (function
+         | Error m -> ok (name ^ "/native") false m
+         | Ok (code, o, e) ->
+           ok (name ^ "/native-clean") (code = 0 && e = "limen-leakcheck: 0 live\n") (sprintf "exit %d, stderr %S" code e);
+           (match want with
+            | Some w -> ok (name ^ "/native") (o = w) "the native build's verdicts differ from limen eval's"
+            | None -> check "toml-suite (native)" o))
+   end);
   drain ();
   eval_summary ();
   Printf.printf "%d/%d passed\n" (!total - !failed) !total;

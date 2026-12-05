@@ -390,9 +390,9 @@ of it breaks code, so it can land in a 1.x.
   `stream` readable the same way. Decide first: compiled to a state
   machine, or run on a fiber, which the runtime already has.
 - Derive, and macros only if derive is not enough. The compiler writes
-  conversions only for JSON, YAML, protobuf and SQL rows; a type should
-  be able to ask for the others the same way (`@derive(...)`: equality,
-  hashing, ordering, printing, a default, TOML), and a library should be
+  conversions only for JSON, YAML, TOML, protobuf and SQL rows; a type
+  should be able to ask for the others the same way (`@derive(...)`:
+  equality, hashing, ordering, printing, a default), and a library should be
   able to add its own. Both compilers have to agree on what is
   generated, so the generated code is shown by a command, not hidden.
 - `limen lint`. Checks the type checker does not make: results and
@@ -410,8 +410,8 @@ of it breaks code, so it can land in a 1.x.
   formatting; today everything is UTC. A `Decimal` for money, and
   integers that do not overflow.
 - A `toml` module, reading and writing TOML into the same conversions
-  `json` and `yaml` use (`@key`, `@encode`, `@decode`). The toolchain
-  already reads `limen.toml`.
+  `json` and `yaml` use (`@key`, `@encode`, `@decode`). Done: `toml`,
+  all of TOML 1.0, checked against toml-test's cases in both backends.
 - Observability. Structured logging with fields, and levels set at run
   time, in `log`; metrics (counters, gauges, histograms) with a
   Prometheus endpoint for the http server; traces with OpenTelemetry

@@ -2005,7 +2005,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 
 | Module | May take |
 | --- | --- |
-| `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack`, `collections` | nothing: pure |
+| `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack`, `collections`, `toml` | nothing: pure |
 | `http` | `net` (Net, Conn) and `listen` (Listener, Conn); trusted with the runtime's own helper that writes a line to stderr, for a handler that panicked |
 | `time` | `clock` and `fs`, for `within` and `load_zone` alone |
 | `sql` | `fs` (the database file's directory); trusted with C (`[trust] foreign = ["sql"]`) to call SQLite |
@@ -2102,7 +2102,7 @@ pub fn int_or_string_from(v: json.Value) -> Result[IntOrString, Str] {
 
 - `@encode` goes on a function `fn(T) -> R` and `@decode` on a function `fn(R) -> Result[T, Str]`, each with one parameter that is not `mut`. `T` is a struct or enum declared in the same module as the function, and `R` is another type (E0129 otherwise). A type has at most one of each, and when it has both, the one gives the `R` the other takes (E0129).
 - A `T` with type parameters is converted for all of its arguments: the function has the same type parameters, in any order and by any names, without bounds (`@encode fn items[T](x: Box[T]) -> List[T]`, `@decode fn boxed[A](v: List[A]) -> Result[Box[A], Str]`), and `R` may use them or not. A function for one instance (`x: Box[Int]`), a type parameter `T` does not have and a bound are E0129. The representation may hold its type again only through an argument: with `kids: Box[Tree]` a `Tree` converts as any type that holds itself, `decode` reading it a step at a time. In protobuf a field that always holds its own message that way (`w: Wrap[M]`, represented as `M`) is E0212, since such a message has no end.
-- `R` is any type the format converts: `Int`, `Str`, `Bytes`, `json.Value`, a struct, a list, or another type with its own `@encode` (a chain). One pair serves every format whose values include `R`: a `Str` works in json, yaml and sql, a `json.Value` in json and yaml (yaml converts a `json.Value` as the YAML of the same shape), and an `R` a format has no form for is E0212 where it is used ("it holds `Bytes` through the representation of `B`, which has no JSON form"). An `R` that holds `T` again, directly or through other types (`@encode fn f(x: Tree) -> List[Tree]`), is E0129: the conversion would never end.
+- `R` is any type the format converts: `Int`, `Str`, `Bytes`, `json.Value`, a struct, a list, or another type with its own `@encode` (a chain). One pair serves every format whose values include `R`: a `Str` works in json, yaml, toml and sql, a `json.Value` in json and yaml (yaml converts a `json.Value` as the YAML of the same shape), and an `R` a format has no form for is E0212 where it is used ("it holds `Bytes` through the representation of `B`, which has no JSON form"). An `R` that holds `T` again, directly or through other types (`@encode fn f(x: Tree) -> List[Tree]`), is E0129: the conversion would never end.
 - Encoding needs only `@encode`, decoding only `@decode`. Converting a type the other way is E0212, naming it and the attribute to add: "`json.decode` cannot convert `Id`: it has no `@decode` function", with the note "add a `@decode` function beside `Id`: `fn(Str) -> Result[Id, Str]`".
 - The decode error is the function's `Str`, at the place where it happened as for any decode error: "`spec.ports[0].targetPort`: expected an integer or a string". A field of such a type that is missing reads as the representation of `null`, so its `@decode` decides, and an error there is "`targetPort` is missing".
 - The functions are ordinary ones: called by name, checked as usual. The conversions are written in the format's module and call them as any module would, so in a module they are `pub` (E0402 at the attribute otherwise).
@@ -2148,6 +2148,36 @@ A quoted or block scalar is always a `Str`. The tags `!` and `!!str` make any sc
 - Aliases inside aliases: at most `max_alias_depth()`, 100 ("aliases nested more than 100 deep").
 
 The parser, the composer, `to_json` and `from_json` keep their place in lists rather than recursing, so a document at the deepest nesting allowed fits a task's stack. An alias shares the node its anchor names rather than copying it. Every error starts with the line and column where it is found, both counted from 1: "line 4, column 3: ...".
+
+### toml
+
+TOML 1.0, all of it, checked against the toml-test suite's cases. Written in Limen, so it is the same in both backends and the playground.
+
+| Item | Meaning |
+| --- | --- |
+| `enum Value { Str(Str), Int(Int), Float(Float), Bool(Bool), Datetime(Datetime), Array(List[Value]), Table(List[Pair]) }`, `struct Pair { key: Str, value: Value }` | a value. A `Table` keeps its pairs in source order. TOML has no null |
+| `struct Date { year, month, day }`, `struct Time { hour, minute, second, nanos }`, `struct Datetime { date: Option[Date], time: Option[Time], offset: Option[Int] }` | TOML's four kinds of date-time, by which parts are there: an offset date-time has all three (`offset` in minutes east of UTC, `Z` being 0 and `-07:00` -420), a local date-time no `offset`, a local date only `date`, a local time only `time`. `nanos` is the fraction of the second; digits past the ninth are dropped. All fields are `Int` |
+| `parse(s) -> Result[Value, Str]` | the document as a `Table`. The text must be UTF-8; a byte-order mark at the start is skipped |
+| `stringify(v) -> Result[Str, Str]` | the document for a `Table`, as below; any other value is no document, `Err("a TOML document is a table, not an integer")` |
+| `quote(s) -> Str` | a TOML basic string, with quotes and escapes |
+| `datetime_text(d) -> Str` | the date-time as TOML and RFC 3339 write it: `1979-05-27T07:32:00Z`, `1979-05-27T00:32:00.5-07:00`, `1979-05-27`, `07:32:00`; the fraction keeps the digits it needs |
+| `d.epoch_ms() -> Option[Int]` | an offset date-time as epoch milliseconds, the number `Clock.now_ms()` gives and the `time` module takes; `None` for the local kinds, which name no one moment |
+| `v.get(key)`, `v.at(i)` | methods: `Option[Value]`, a table's value for `key` or an array's item |
+| `v.as_str()`, `as_int()`, `as_float()`, `as_bool()`, `as_datetime()`, `as_array()`, `pairs()` | methods: `Option` of the payload, `None` for another kind; `as_int` reads a whole-number `Float` too, `as_float` an `Int` |
+| `max_depth()` | `512`, the limit below |
+
+**Reading.** `parse` refuses everything TOML 1.0 refuses, each error starting with the line and column where it is found, both counted from 1:
+
+- A key defined twice, in any of TOML's ways: "line 3, column 1: the table `a` is defined twice", "line 2, column 1: `a` is a value already, not a table", "line 2, column 1: `a` is defined already, and not as an array of tables". A dotted key cannot add to a table that a `[header]` or an inline table made, nor a header to an inline table.
+- Numbers: no leading zero (`01`), `_` only between digits, no sign on `0x`, `0o` and `0b`, a digit on both sides of `.`. An integer outside `Int`'s range is an error, "line 1, column 5: the integer 9223372036854775808 does not fit in an Int". `inf`, `nan` and their signed forms are `Float`s.
+- Strings: only TOML's escapes ("`\q` is not an escape TOML has"), `\u` and `\U` only for Unicode scalar values, no control characters but tab, and no line break in a single-line string.
+- Date-times: each part in range, the day for its month and year ("the day 29 is out of range for 2023-02"), seconds required, and an offset from -23:59 to +23:59. A space may stand for the `T`.
+
+**Writing.** `stringify` writes a table's own keys first, then a `[table]` for each table in it and a `[[table]]` for each item of an array of tables, in order, at every depth. An array that holds anything but tables, and a table inside such an array, are written inline (`[1, 2]`, `{ x = 1 }`). A key is bare when it can be, quoted otherwise. Strings are basic strings with `quote`'s escapes; floats keep a `.0` or an exponent (`inf`, `-inf`, `nan`, `-0.0`); date-times are written by `datetime_text`. What `parse` makes reads back with the same keys and values, a table's own keys moved before its tables.
+
+**Converting values.** `encode(x) -> Result[Str, Str]` is the TOML document for `x`, written by `stringify`, and `decode(s) -> Result[T, Str]` reads one back: `let c: Config = toml.decode(text)?`. They take the types `json.encode` and `json.decode` take, with `toml.Value` in place of `json.Value`, and write them as `json` does: a struct is a table with a key per field, the field's name or its `@key`, in declaration order; an enum value is its variant's name or a table of the name to the payload; a tuple is an array; a `Map[Str, V]` is a table. `encode` gives a `Result` because not every value is a TOML document: TOML has no null, so a `None` field or map value is left out and a `None` anywhere else is an error ("`xs[1]`: TOML has no null, so a `None` can only be left out, as a field or map value"), and the value at the top must be a table ("a TOML document is a table, not an integer"). `decode` parses with `parse`, so a syntax error keeps its "line L, column C: " start, then reads by the rules of `json.decode`: keys the struct does not have are ignored, a missing key reads as no value, so an `Option` field may be left out and any other is an error ("`id` is missing"); an `Int` field takes a whole-number `Float` and a `Float` field an `Int`; a `Str` field takes a date-time as its `datetime_text`. A value of the wrong kind is named by where it is: "`todos[2].title`: expected a string, found an integer". The fixed-size integers are range-checked as in `json` ("`port`: expected a whole number from 0 to 65535, found 65536"), and a type with `@encode` and `@decode` converts through its representation (section 19, json); a `json.Value` or `yaml.Node` representation, or any `json.Value` or `yaml.Node` inside the type, has no TOML form, and `json` and `yaml` refuse `toml.Value` alike (E0212: "it holds `toml.Value`, which has no JSON form"). A type that holds itself is converted without recursing per level, as for `json`, `decode` reading at most `max_depth()` levels.
+
+**Limits.** Arrays and inline tables may be open inside each other at most `max_depth()`, 512, deep ("nested deeper than 512"). The parser, `stringify` and the conversions keep their place in lists rather than recursing, so any document fits a task's stack.
 
 ### protobuf
 
@@ -2904,7 +2934,7 @@ fn main(root: Root) {
 The core language is close to complete; what is missing is mostly around it.
 
 - Platforms: no Windows (fibers, the poller and the sandbox are macOS and Linux only); x86-64 has not run on real hardware; no cross-compilation or WebAssembly target.
-- Standard library: no time zones, decimals or big integers, no TOML, metrics or tracing, and no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`.
+- Standard library: no time zones, decimals or big integers, no metrics or tracing, and no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`.
 - Tooling: no incremental checking and no linter; test coverage only in the interpreter.
 - Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (`.deb` and tarballs), but no apt repository; no stability promise yet.
 - Language: no generators or iterators, and conversions the compiler writes only for JSON, YAML, protobuf and SQL rows.
