@@ -86,12 +86,11 @@ jobs:
       - name: Build
         run: opam exec -- dune build --root .
 
-      - name: Compiler tests
-        timeout-minutes: 60
-        run: opam exec -- dune exec --root . ./test/test_limen.exe
-
+      # the compiler's suite (test/test_limen.ml) and the other runtest
+      # checks (limen lsp and mcp over stdio, the grammar): the suite runs
+      # once, here, not again in a step of its own
       - name: Runtest
-        timeout-minutes: 15
+        timeout-minutes: 60
         run: opam exec -- dune build --root . @runtest
 
       - name: Grammar suite

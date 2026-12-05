@@ -134,7 +134,7 @@ fn main(root: Root) -> Result[(), IoError] {
     let l = root.listen.on("127.0.0.1:0")?
     let addr = "127.0.0.1:{l.port()}"
     let net = root.net.only("127.0.0.1")
-    let s = http.Server { clock, head_ms: 50, body_ms: 50, write_ms: 500, idle_ms: 50, conn_ms: 1500 }
+    let s = http.Server { clock, head_ms: 50, body_ms: 50, write_ms: 500, idle_ms: 50, conn_ms: 1500, log_panics: true }
     let clients = 16
     let found = group g {
         g.go(|| {

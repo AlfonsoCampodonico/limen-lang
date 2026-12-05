@@ -299,7 +299,8 @@ fn digits_text(m: Int, e: Int) -> Str {
 
 // `s` as a JSON string literal, with quotes.
 pub fn quote(s: Str) -> Str {
-    let bs = s.bytes()
+    // the string's own bytes, not a list of them (`bytes()` copies each byte into an Int)
+    let bs = s.to_bytes()
     let mut out = "\""
     let mut start = 0
     let mut i = 0

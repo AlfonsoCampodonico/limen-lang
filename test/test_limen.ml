@@ -76,6 +76,18 @@ let check_fmt name src () =
         else if comments_of out <> before then fmt_failures := (name, "comments changed:\n" ^ out) :: !fmt_failures)
   end
 
+(* Write [text] to [path] unless it holds it already, through a file of its
+   own and a rename: a test's `limen eval` run and its native build read the
+   same module files at the same time, and a file rewritten in place could
+   be read empty. *)
+let put_file path text =
+  let same = try In_channel.with_open_bin path In_channel.input_all = text with Sys_error _ -> false in
+  if not same then begin
+    let tmp = sprintf "%s.%d.%d.tmp" path (Unix.getpid ()) (Random.bits ()) in
+    Out_channel.with_open_bin tmp (fun oc -> output_string oc text);
+    Unix.rename tmp path
+  end
+
 (* [modules]: other files (name, source) written next to the program, for `use`. *)
 let compile ?(modules = []) name src =
   let file = name ^ ".lmn" in
@@ -84,7 +96,7 @@ let compile ?(modules = []) name src =
     else begin
       let dir = Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-mods-%d-%s" (Unix.getpid ()) name) in
       (try Unix.mkdir dir 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
-      List.iter (fun (m, s) -> Out_channel.with_open_bin (Filename.concat dir (m ^ ".lmn")) (fun oc -> output_string oc s)) modules;
+      List.iter (fun (m, s) -> put_file (Filename.concat dir (m ^ ".lmn")) s) modules;
       Filename.concat dir file
     end
   in
@@ -419,10 +431,13 @@ let eval_exe =
     (let exe = Filename.concat eval_root "limen-eval" in
      let src =
        (* the copy beside its limen.toml, whose [embed] roots reach src/:
-          dune's copy under _build has the .lmn files without it *)
+          dune's copy under _build has the .lmn files without it, so from
+          _build/default/test (dune's runtest) it is the source tree's *)
+       let build = Filename.dirname (Filename.dirname Sys.executable_name) in
        List.find
          (fun f -> Sys.file_exists f && Sys.file_exists (Filename.concat (Filename.dirname f) "limen.toml"))
-         [ Filename.concat (Filename.dirname (Filename.dirname Sys.executable_name)) "selfhost/limen.lmn"; "selfhost/limen.lmn"; "../selfhost/limen.lmn" ]
+         [ Filename.concat build "selfhost/limen.lmn"; "selfhost/limen.lmn"; "../selfhost/limen.lmn";
+           Filename.concat (Filename.dirname (Filename.dirname build)) "selfhost/limen.lmn" ]
      in
      let log = exe ^ ".log" in
      let code =
@@ -454,7 +469,7 @@ let eval_job ?(grants = no_grants) ?(modules = []) ?feed ~start name src k =
     in
     (try Unix.mkdir dir 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
     let dir = Unix.realpath dir in
-    let put f text = Out_channel.with_open_bin (Filename.concat dir f) (fun oc -> output_string oc text) in
+    let put f text = put_file (Filename.concat dir f) text in
     List.iter (fun (m, t) -> put (m ^ ".lmn") t) modules;
     put (name ^ ".lmn") src;
     let q = Filename.quote in
@@ -2757,7 +2772,7 @@ fn main(root: Root) -> Result[(), IoError] {
     let l = root.listen.on("127.0.0.1:0")?
     let addr = "127.0.0.1:{l.port()}"
     let net = root.net.only("127.0.0.1")
-    let s = http.Server { clock, head_ms: 200, body_ms: 200, write_ms: 1000, idle_ms: 200, conn_ms: 3000 }
+    let s = http.Server { clock, head_ms: 200, body_ms: 200, write_ms: 1000, idle_ms: 200, conn_ms: 3000, log_panics: true }
     let start = clock.now_ms()
     let results = group g {
         g.go(|| "served {s.serve(l, 4, |r| http.text(200, "hi {r.path}"))}")
@@ -5099,7 +5114,7 @@ fn main(root: Root) -> Result[(), IoError] {
 }
 |}
     "/p?a=1 127.0.0.1\n/?x=1 127.0.0.1\n/ 127.0.0.1\n/up 127.0.0.1\n/a%20b?q=a+b 127.0.0.1\n/auth 127.0.0.1\nFailed(\"http: url: `99999` is not a port number (0 to 65535) at byte 17\")\nFailed(\"http: the URL must start with http:// or https://\")\nFailed(\"http: the URL must start with http:// or https://\")\nFailed(\"http: the URL has no host\")\n";
-  out "std-http"
+  out "std-http" ~err:"http: GET /crash: handler panicked: index 0 is out of range for a list of length 0\n"
     ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
     (example "http_demo.lmn")
     "served 4\n200 text/plain; charset=utf-8 hi GET\n500 text/plain; charset=utf-8 internal error\n404 text/plain; charset=utf-8 no /missing\n201 {\"got\":[1,{\"a\":true}]}\nchunked sent\n200 hello world\n";
@@ -5586,6 +5601,20 @@ fn main(root: Root) -> Result[(), IoError] {
   out "std-json-errors"
     "use json\n\nfn main(root: Root) {\n    for s in [\"\\{\\\"a\\\": [1, 2.5e1, \\\"\\\\u0041\\\"]\\}\", \"[1 2]\", \"\\\"\\\\x\\\"\"] {\n        match json.parse(s) {\n            Ok(v) => root.stdout.print(json.stringify(v)),\n            Err(e) => root.stdout.print(e),\n        }\n    }\n}\n"
     "{\"a\":[1,25,\"A\"]}\nexpected `,` or `]` at byte 3\nexpected a valid escape at byte 1\n";
+
+  (* json.quote escapes the quote, the backslash and control characters, and
+     leaves other bytes (UTF-8 included) as they are *)
+  out "std-json-quote"
+    {v|use json
+fn main(root: Root) {
+    let out = root.stdout
+    for s in ["", "plain", "say \"hi\"", "a\\b", "line\nnext\r\ttab", "\u{1}\u{1f}", "é ✓ 😀", "\"\\\""] {
+        out.print(json.quote(s))
+    }
+    out.print(json.stringify(json.Obj([json.field("k\"ey", json.Str("v\\al\n"))])))
+}
+|v}
+    "\"\"\n\"plain\"\n\"say \\\"hi\\\"\"\n\"a\\\\b\"\n\"line\\nnext\\r\\ttab\"\n\"\\u0001\\u001f\"\n\"é ✓ 😀\"\n\"\\\"\\\\\\\"\"\n{\"k\\\"ey\":\"v\\\\al\\n\"}\n";
 
   (* RFC 8259 numbers only, nothing out of Float's range, no inf or nan
      written, and every number written so it reads back the same *)
@@ -6155,7 +6184,7 @@ fn main(root: Root) {
     "GET /todos -> 200 list None\nGET /todos/?x=1 -> 200 list None\nPOST /todos -> 201 made None\nGET /todos/7 -> 200 todo Some(7) Some(\"7\") None\nGET /todos/a%20b -> 200 todo None Some(\"a b\") None\nPUT /todos/7 -> 405 method not allowed Some(\"GET, DELETE, HEAD\")\nPUT /todos -> 405 method not allowed Some(\"GET, POST, HEAD\")\nHEAD /todos -> 200 list None\nGET /users -> 404 not found None\nGET /todos/7/x -> 404 not found None\nPATCH /files/a/b%2Fc -> 200 file [a/b/c] PATCH None\nGET /files -> 200 file [] GET None\nGET /todos/%zz -> 400 bad request None\nErr(\"http.route: pattern `GET todos` has a path that does not start with `/`\")\n";
   (* browsers (Accept: text/html) get the error pages in the site's design;
      other clients keep the plain-text bodies *)
-  out "std-http-error-pages"
+  out "std-http-error-pages" ~err:"http: GET /boom: handler panicked: no\nhttp: GET /boom: handler panicked: no\n"
     ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
     {v|use http
 
@@ -6227,7 +6256,7 @@ fn main(root: Root) -> Result[(), IoError] {
     let l = root.listen.on("127.0.0.1:0")?
     let base = "http://127.0.0.1:{l.port()}"
     let _ = group g {
-        g.go(|| http.serve(l, 1, handler))
+        g.go(|| http.serve(l, 2, handler))
         g.go(|| {
             get(out, net, "{base}/boom/1")
             get(out, net, "{base}/after")
@@ -6238,7 +6267,7 @@ fn main(root: Root) -> Result[(), IoError] {
     let l2 = root.listen.on("127.0.0.1:0")?
     let base2 = "http://127.0.0.1:{l2.port()}"
     let _ = group g {
-        g.go(|| quiet.serve(l2, 1, handler))
+        g.go(|| quiet.serve(l2, 2, handler))
         g.go(|| {
             get(out, net, "{base2}/boom/2")
             get(out, net, "{base2}/after")
