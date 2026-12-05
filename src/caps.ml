@@ -275,7 +275,7 @@ let parse_http ?(cut = false) data : (int * (string * string) list * string, ioe
 
 (* [top] is the granted directory, [root] this capability's (None: not
    granted). Every operation walks the path in C (limen_sandbox.h, through
-   ffi_stubs.c), as the native runtime does: through directory descriptors,
+   fs_stubs.c), as the native runtime does: through directory descriptors,
    reading each symbolic link instead of letting the kernel follow it, so a
    directory swapped for a link while the walk goes on cannot lead out of
    the root. *)

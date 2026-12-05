@@ -71,8 +71,8 @@ programs through C, so you also need a C compiler.
   exports against that list.
 - **Native code through C.** Single-threaded it runs level with C on the
   benchmarks in `bench/` (fib 0.93x, a filter/map/fold pipeline 0.99x, a
-  sieve 1.01x, measured on an Apple silicon Mac). An interpreter runs the same
-  programs for quick edits.
+  sieve 1.01x, measured on an Apple silicon Mac). `limen run` keeps the
+  development build, so running an unchanged program again starts at once.
 - **Structured concurrency.** Tasks live inside a `group` and never outlive it.
   Deadlines cancel what's left, panics come back to the caller, and channels,
   atomics and shared values are safe by construction.
@@ -90,8 +90,8 @@ dune build
 dune exec ./test/test_limen.exe
 ```
 
-The tests run every program in the interpreter and natively under
-AddressSanitizer, and the concurrent ones under ThreadSanitizer too.
+The tests run every program natively under AddressSanitizer, and through
+`limen eval` where it can run them, and the concurrent ones under ThreadSanitizer too.
 `sh selfhost/check.sh` compares the two compilers at every stage, and
 `sh selfhost/bootstrap.sh` builds the self-hosted compiler with itself.
 `dev/linux/run.sh` runs the whole suite in a Linux container.
@@ -120,7 +120,7 @@ playground are updated by hand.
 
 | Path | What's there |
 | --- | --- |
-| `src/` | the compiler in OCaml: lexer, parser, checker, interpreter, C backend, runtime |
+| `src/` | the compiler in OCaml: lexer, parser, checker, C backend, runtime, language server |
 | `src/std/` | the standard library, written in Limen |
 | `selfhost/` | the compiler written in Limen |
 | `editors/vscode/` | highlighting and the language server for VS Code |

@@ -4,12 +4,12 @@ let usage =
   {|limen: a small language where I/O needs a capability
 
 usage:
-  limen run FILE [--interp] [--grant net=HOST[:PORT]|*]... [--grant fs=DIR[:ro]] [--grant listen=HOST:PORT]... [--grant env=NAME|*]... [--grant exec=PROGRAM[ ARGS|ARGS...]|*]... [--grant foreign=LIB[,LIB...]|*]... [--seed N] [--no-sandbox] [-- ARGS...]
+  limen run FILE [--grant net=HOST[:PORT]|*]... [--grant fs=DIR[:ro]] [--grant listen=HOST:PORT]... [--grant env=NAME|*]... [--grant exec=PROGRAM[ ARGS|ARGS...]|*]... [--grant foreign=LIB[,LIB...]|*]... [--seed N] [--no-sandbox] [-- ARGS...]
   limen build FILE [-o OUT] [--dev] [--emit-c]
   limen check FILE [--json]
   limen caps FILE [--all] [--json]
   limen explain CODE
-  limen test FILE [--interp] [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
+  limen test FILE [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
   limen fmt FILE... [--write | --check]
   limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]
   limen new DIR [--web]    (a project to start from; --web, a small website in the Limen design)
@@ -24,8 +24,7 @@ Stdout, Stderr, Stdin, Clock and Rand are always granted. Net, Fs, Listen, Env, 
 when granted, by --grant or by the [grants] table of limen.toml. --seed makes Rand repeatable; arguments after -- are root.args(). The process runs in an operating-system sandbox
 limited to those grants (macOS; Linux untested); --no-sandbox turns it off, for debugging.
 run and test build the program natively (a development build, kept in the cache) and run it. Without a C
-compiler, run interprets the program's IR as `eval` does. --interp runs the old interpreter instead, for
-this release only.
+compiler, run interprets the program's IR as `eval` does.
 |}
 
 let die_usage msg =
@@ -62,9 +61,24 @@ let report diags =
   List.iter (fun d -> prerr_string (Diag.render d); prerr_newline ()) diags;
   prerr_endline (count (List.length diags) "error" ^ if !warned > 0 then ", " ^ count !warned "warning" else "")
 
+(* The grants a command line gives, checked here so a bad one fails before
+   anything is built. The program gets them as flags; [foreign] is kept for
+   the warning below. *)
+type grants = {
+  net : string list;
+  fs : (string * bool) option; (* realpath, read-only *)
+  listen : string list;
+  env : string list; (* variable names, or "*" *)
+  exec : string list; (* program names, or "*" *)
+  foreign : string list; (* C libraries, or "*" *)
+  seed : int option; (* makes Rand deterministic *)
+}
+
+let no_grants = { net = []; fs = None; listen = []; env = []; exec = []; foreign = []; seed = None }
+
 let parse_grants args =
   List.fold_left
-    (fun (g : Interp.grants) a ->
+    (fun (g : grants) a ->
       match String.index_opt a '=' with
       | Some i when String.sub a 0 i = "net" ->
         let v = String.sub a (i + 1) (String.length a - i - 1) in
@@ -99,10 +113,10 @@ let parse_grants args =
         | Some n -> { g with seed = Some n }
         | None -> die_usage "--seed needs an integer")
       | _ -> die_usage ("unknown grant `" ^ a ^ "`"))
-    Interp.no_grants args
+    no_grants args
 
 (* The foreign grant is full access; say so every time it is given. *)
-let warn_foreign (g : Interp.grants) =
+let warn_foreign (g : grants) =
   if g.foreign <> [] then
     prerr_endline
       (Printf.sprintf "limen: warning: --grant foreign=%s is full access: C code can do anything this process can, past every other grant"
@@ -209,13 +223,6 @@ let compile_through compiler args =
 
 (* [args] to the compiler written in Limen if there is one, else [here ()]. *)
 let routed args here = match self_hosted () with Some c -> hand_off c args | None -> here ()
-
-(* limen test: run every `test "name" { ... }` block, each isolated. *)
-let where_of (sp : Span.t) =
-  if sp.file = "" then ""
-  else
-    let l, c = Source.line_col sp.file sp.lo in
-    Printf.sprintf "%s:%d:%d" sp.file l c
 
 (* `test --coverage`: where each statement that ran starts, as (file,
    offset), from the `limen-coverage: OFFSET FILE` lines a test binary built
@@ -386,28 +393,26 @@ let has_cc () = match Native.which (Native.cc ()) with Some p -> Sys.file_exists
 
 let need_cc what =
   if not (has_cc ()) then begin
-    Printf.eprintf "limen: %s needs a C compiler, and `%s` is not on the PATH: install one or set CC (or, for this release, use --interp)\n" what (Native.cc ());
+    Printf.eprintf "limen: %s needs a C compiler, and `%s` is not on the PATH: install one or set CC\n" what (Native.cc ());
     exit 2
   end
 
-(* `--interp` keeps the OCaml interpreter for one release. *)
-let interp_note () =
-  prerr_endline "limen: --interp is deprecated and goes in the next release; run and test build native programs by default"
+(* `--interp` ran the OCaml interpreter, deprecated in 0.9 and gone since. *)
+let interp_gone () =
+  prerr_endline "limen: --interp is gone: run and test build native programs (with no C compiler, run interprets the program as `limen eval` does)";
+  exit 2
 
-type test_opts = { interp : bool; bench : (int * int) option; pattern : string option; json : bool; coverage : bool }
+type test_opts = { bench : (int * int) option; pattern : string option; json : bool; coverage : bool }
 
 let cmd_test file (o : test_opts) =
   Package.write_lock := true;
   if o.coverage && o.bench <> None then die_usage "--coverage builds the tests to count lines: leave out --bench";
-  if o.coverage && o.interp then die_usage "--coverage runs the tests native: leave out --interp";
-  if o.interp && o.bench <> None then die_usage "benchmarks run native: leave out --interp";
-  let interp = o.interp in
   let selected n = match o.pattern with None -> true | Some p -> Interp_util.find_sub n p 0 <> None in
   let start = Unix.gettimeofday () in
   (* the compiler written in Limen builds the test binary when there is
      one; then the program is loaded there. Coverage builds here, since its
      report reads the program this process loads. *)
-  let compiler = if interp || o.coverage || not (has_cc ()) then None else self_hosted () in
+  let compiler = if o.coverage || not (has_cc ()) then None else self_hosted () in
   let items, tests, benches, built =
     match compiler with
     | Some c ->
@@ -433,21 +438,13 @@ let cmd_test file (o : test_opts) =
     exit 0
   end;
   let start = if built = None then Unix.gettimeofday () else start in
-  (* a test's own output goes to stdout; with --json, it would break the JSON *)
-  let out s = if not o.json then (print_string s; flush stdout) in
-  if not interp then need_cc "test";
+  need_cc "test";
   if o.coverage then begin
     coverage := Some (Hashtbl.create 1024);
     Cgen.coverage := true
   end;
   let test_results, bench_results =
-    if not interp then
-      run_native_tests (match built with Some exe -> exe | None -> build_tests items o.bench) tests benches o.bench
-    else
-      ( List.map
-          (fun (n, r, t) -> (n, (match r with Ok () -> Ok () | Error (m, sp) -> Error (m, where_of sp)), t))
-          (Interp.run_tests_timed ~select:selected ~out items),
-        [] )
+    run_native_tests (match built with Some exe -> exe | None -> build_tests items o.bench) tests benches o.bench
   in
   let total = Unix.gettimeofday () -. start in
   let failed = List.length (List.filter (fun (_, r, _) -> Result.is_error r) test_results)
@@ -706,8 +703,7 @@ let cmd_run_native file grant_args prog_args =
   Package.write_lock := true;
   let grant_args = toml_grants file @ grant_args in
   warn_foreign (parse_grants grant_args);
-  (* one fs grant: a --grant fs=... flag replaces limen.toml's, as the
-     interpreter's grants do *)
+  (* one fs grant: a --grant fs=... flag replaces limen.toml's *)
   let is_fs g = String.starts_with ~prefix:"fs=" g in
   let last_fs = List.fold_left (fun acc g -> if is_fs g then Some g else acc) None grant_args in
   let grant_args = List.filter (fun g -> not (is_fs g)) grant_args @ Option.to_list last_fs in
@@ -739,35 +735,6 @@ let cmd_run_native file grant_args prog_args =
   let pid = Unix.create_process exe (Array.of_list (exe :: args)) Unix.stdin Unix.stdout Unix.stderr in
   let _, status = Unix.waitpid [] pid in
   exit (match status with Unix.WEXITED n -> n | _ -> 1)
-
-let cmd_run file grant_args prog_args =
-  Package.write_lock := true;
-  let grant_args = toml_grants file @ grant_args in
-  let grants = { (parse_grants grant_args) with args = prog_args } in
-  warn_foreign grants;
-  let items, diags, _ = load file in
-  if diags <> [] then (report diags; exit 1);
-  let out s = print_string s; flush stdout in
-  (* the operating-system sandbox, once foreign libraries are loaded *)
-  let before_main () =
-    if not (List.mem "no-sandbox" grant_args) then
-      match Interp.sandbox grants with
-      | Ok _ -> ()
-      | Error m -> Printf.eprintf "limen: %s (run with --no-sandbox to go without it)\n" m; exit 1
-  in
-  match Interp.run ~before_main ~out ~grants items with
-  | Ok (Interp.VEnum ("Result", "Err", [ e ])) ->
-    Printf.eprintf "error: %s\n" (Interp.show e);
-    exit 1
-  | Ok (Interp.VInt n | Interp.VEnum ("Result", "Ok", [ Interp.VInt n ])) -> exit (Interp.exit_code n)
-  | Ok _ -> exit 0
-  | Error (m, sp) ->
-    Printf.eprintf "panic: %s\n" m;
-    if sp.Span.file <> "" then begin
-      let l, c = Source.line_col sp.file sp.lo in
-      Printf.eprintf "  --> %s:%d:%d\n" sp.file l c
-    end;
-    exit 1
 
 (* `run` with no C compiler: the compiler written in Limen interprets the
    program's IR (`eval`), which refuses what it cannot run (tasks, C, and the
@@ -805,7 +772,7 @@ let () =
   | "test" :: rest ->
     let rec go file (o : test_opts) = function
       | "--native" :: r -> go file o r
-      | "--interp" :: r -> interp_note (); go file { o with interp = true } r
+      | "--interp" :: _ -> interp_gone ()
       | "--bench" :: r -> go file { o with bench = Some (Option.value o.bench ~default:(1_000_000_000, 0)) } r
       | "--bench-time" :: t :: r -> go file { o with bench = Some (parse_bench_time t) } r
       | "--run" :: p :: r -> go file { o with pattern = Some p } r
@@ -817,7 +784,7 @@ let () =
       | _ :: _ -> die_usage "test takes one FILE"
       | [] -> ( match file with Some f -> cmd_test f o | None -> die_usage "test needs a FILE")
     in
-    go None { interp = false; bench = None; pattern = None; json = false; coverage = false } rest
+    go None { bench = None; pattern = None; json = false; coverage = false } rest
   | "doc" :: rest -> cmd_doc ~route:routed rest
   | "new" :: rest -> cmd_new rest
   | "fmt" :: rest -> (
@@ -835,12 +802,11 @@ let () =
     let rest, prog_args = cut [] rest in
     (* --native is the default now, and still accepted *)
     let gs, rest = split_grants rest in
-    let interp = List.mem "--interp" rest and profile = List.mem "--profile" rest in
-    match List.filter (fun a -> a <> "--native" && a <> "--interp" && a <> "--profile") rest with
+    if List.mem "--interp" rest then interp_gone ();
+    let profile = List.mem "--profile" rest in
+    match List.filter (fun a -> a <> "--native" && a <> "--profile") rest with
     | [ file ] when file <> "" && file.[0] <> '-' ->
-      if interp && profile then die_usage "--profile measures the native program: leave out --interp";
-      if interp then (interp_note (); cmd_run file gs prog_args)
-      else if not (has_cc ()) then run_eval file gs prog_args
+      if not (has_cc ()) then run_eval file gs prog_args
       else begin
         if profile then Cgen.profile := true;
         cmd_run_native file gs prog_args
