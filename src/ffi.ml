@@ -57,12 +57,12 @@ type param = { name : string; cty : cty; out : bool; inout : bool }
    variadic function, how many parameters come before the `...`.
    [blocking]: declared `blocking fn`: natively the call runs on a thread of
    the blocking-call pool while the calling task waits (cgen.ml, "blocking
-   calls"); the interpreter runs it on a pool of its own (ffi_stubs.c, "the
-   blocking-call pool"). *)
+   calls"). *)
 type csig = { lib : string; sym : string; params : param list; ret : cty; trusted : bool; fixed : int option; blocking : bool }
 
-(* What the interpreter's call stubs (ffi_stubs.c) can pass, and so the
-   limits of both backends: at most 8 integer-like and 8 Float values, each
+(* The limits of a foreign declaration, set when the OCaml interpreter's
+   call stubs had to pass every call (they are gone; the limits stay until
+   a release lifts them on purpose): at most 8 integer-like and 8 Float values, each
    field of a struct counting as one; a struct has 1 to 8 fields. A variadic
    function has 1 to 6 integer-like parameters before the `...` and at most
    8 after it. A callback takes at most 8 integer-like and 8 Float

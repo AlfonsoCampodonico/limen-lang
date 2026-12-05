@@ -338,10 +338,10 @@ kubeconfig.
   the grants, the seed and the sandbox; `test --coverage` still builds in
   OCaml, whose report reads the program it loaded; `check.sh` holds both
   to the same C, output and exit status); then
-  `interp.ml` goes (`test --coverage` already runs native: the test
-  binary marks each statement that starts and lists them at exit), and the tests
-  that compare the interpreter with native builds compare `eval`
-  instead; the language server stays in OCaml past 1.0, since it is
+  `interp.ml` goes (done: `test --coverage` runs native, the test binary
+  marking each statement that starts and listing them at exit;
+  `interp.ml` and `--interp` are gone, `--interp` now an error that says
+  what to use, and the tests compare `eval` with native builds); the language server stays in OCaml past 1.0, since it is
   long-running and latency-bound and the self-hosted checker is about
   4 times slower (0.44 s against 0.10 s on the compiler itself). When
   those have moved, the Limen binary becomes `limen` and the OCaml one
