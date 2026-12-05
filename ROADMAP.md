@@ -330,8 +330,13 @@ kubeconfig.
   check a new copy of it each time); `run` and `test` native by default,
   with `--interp` for one release (done: `--interp` prints a deprecation
   note, `test --coverage` still runs interpreted, and with no C compiler
-  `run` hands the program to the self-hosted compiler's `eval`); then
-  `interp.ml` goes, and `test --coverage` with it unless it moves to
+  `run` hands the program to the self-hosted compiler's `eval`); and
+  native `run` and `test` build through the self-hosted compiler (done:
+  `limen` asks `limen-compiler` for the program, `build --for-run`, kept
+  in the cache where the OCaml compiler kept it, or for the test binary
+  and the tests selected, `build --for-test`, and runs them itself with
+  the grants, the seed and the sandbox; `check.sh` holds both to the same
+  C, output and exit status); then `interp.ml` goes, and `test --coverage` with it unless it moves to
   native code, and the tests
   that compare the interpreter with native builds compare `eval`
   instead; the language server stays in OCaml past 1.0, since it is
