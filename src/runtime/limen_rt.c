@@ -4689,6 +4689,94 @@ done:
   free(argv);
   return res;
 }
+/* `exec.replace(program, args)`: this process becomes `program`, as execve
+   does, so it gets the terminal, stdin, the exit status and the signals,
+   and no task of this program runs again. The grants, the environment
+   (PATH and what the Env grant names) and the PATH search are Exec.run's.
+   What stdout has buffered is written first; SIGPIPE, the signal mask and
+   blocking descriptors are put back as a fresh process expects them. It
+   returns only when the program cannot be started. */
+W_RT WIo Cap_exec_replace(WCap *x, WStr *prog_s, L_Str *args) {
+  if (w_revoked(x)) return io_err(1, "exec: revoked");
+  if (memchr(prog_s->data, 0, (size_t)prog_s->len)) return io_err(2, "exec: the program name contains a NUL byte");
+  for (int64_t i = 0; i < args->len; i++)
+    if (memchr(args->data[i]->data, 0, (size_t)args->data[i]->len)) return io_err(2, "exec: an argument contains a NUL byte");
+  char *prog = w_strndup(prog_s->data, (size_t)prog_s->len);
+  char **argv = (char **)w_raw(sizeof(char *) * (size_t)(args->len + 2));
+  argv[0] = prog;
+  for (int64_t i = 0; i < args->len; i++) argv[i + 1] = w_strndup(args->data[i]->data, (size_t)args->data[i]->len);
+  argv[args->len + 1] = NULL;
+  WIo res;
+  if (!exec_permits(x, prog, argv + 1, args->len)) {
+    WBuf b; buf_init(&b);
+    buf_puts(&b, "exec: `"); buf_puts(&b, prog);
+    buf_puts(&b, exec_permits(x, prog, NULL, -1) ? "` is not granted with these arguments" : "` is not granted");
+    res = (WIo){ 1, NULL, buf_take(&b), NULL };
+    goto done;
+  }
+  int nenvp = 0;
+  for (char **e = environ; *e; e++) nenvp++;
+  char **envp = (char **)w_raw(sizeof(char *) * (size_t)(nenvp + 1));
+  const char *path = NULL;
+  nenvp = 0;
+  for (char **e = environ; *e; e++) {
+    const char *eq = strchr(*e, '=');
+    if (!eq) continue;
+    size_t kl = (size_t)(eq - *e);
+    bool is_path = kl == 4 && strncmp(*e, "PATH", 4) == 0, keep = is_path;
+    if (is_path) path = eq + 1;
+    for (int i = 0; i < g_nenv && !keep; i++)
+      keep = strcmp(g_env[i], "*") == 0 || (strlen(g_env[i]) == kl && strncmp(g_env[i], *e, kl) == 0);
+    if (keep) envp[nenvp++] = *e;
+  }
+  envp[nenvp] = NULL;
+  w_out_release_all();
+  fflush(stdout);
+  fflush(stderr);
+  for (int fd = 0; fd <= 2; fd++) {
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+  }
+  sigset_t none, saved;
+  sigemptyset(&none);
+  pthread_sigmask(SIG_SETMASK, &none, &saved);
+  signal(SIGPIPE, SIG_DFL);
+  int err = ENOENT;
+  if (strchr(prog, '/')) {
+    execve(prog, argv, envp);
+    err = errno;
+  } else {
+    /* the PATH search execvp does, over the PATH the child gets */
+    const char *dirs = path && path[0] ? path : "/usr/bin:/bin";
+    bool denied = false;
+    while (1) {
+      const char *colon = strchr(dirs, ':');
+      size_t dl = colon ? (size_t)(colon - dirs) : strlen(dirs);
+      size_t n = (dl ? dl : 1) + 1 + strlen(prog) + 1;
+      char *full = (char *)w_raw(n);
+      snprintf(full, n, "%.*s/%s", (int)(dl ? dl : 1), dl ? dirs : ".", prog);
+      execve(full, argv, envp);
+      if (errno == EACCES) denied = true;
+      else if (errno != ENOENT && errno != ENOTDIR) err = errno;
+      free(full);
+      if (!colon) break;
+      dirs = colon + 1;
+    }
+    if (denied && err == ENOENT) err = EACCES;
+  }
+  signal(SIGPIPE, SIG_IGN);
+  pthread_sigmask(SIG_SETMASK, &saved, NULL);
+  free(envp);
+  {
+    WBuf b; buf_init(&b);
+    buf_puts(&b, "exec: cannot run `"); buf_puts(&b, prog); buf_puts(&b, "`: "); buf_puts(&b, strerror(err));
+    res = (WIo){ 2, NULL, buf_take(&b), NULL };
+  }
+done:
+  for (int64_t i = 0; i <= args->len; i++) free(argv[i]);
+  free(argv);
+  return res;
+}
 
 #endif /* !LIMEN_WASM */
 W_RT int64_t w_find_bytes(const char *d, int64_t n, const char *pat, int64_t from) {
@@ -5001,6 +5089,7 @@ W_WASM_REFUSE(void *, w_tls_client_dup, (void *v))
 W_WASM_REFUSE(void, w_tls_client_drop, (void *v))
 /* programs, blocking C calls, SQL */
 W_WASM_REFUSE(WIo, Cap_exec_run, (WCap *x, WStr *prog_s, L_Str *args))
+W_WASM_REFUSE(WIo, Cap_exec_replace, (WCap *x, WStr *prog_s, L_Str *args))
 W_WASM_REFUSE(void, w_block_wait, (WBlock *b))
 W_WASM_REFUSE(WStr *, w_sql_run, (const void *const *api, int64_t db, WStr *text, WStr *params, int64_t mode))
 W_WASM_REFUSE(WStr *, w_sql_open, (const void *const *api, WStr *root, WStr *name, int64_t flags))

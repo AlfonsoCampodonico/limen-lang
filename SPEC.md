@@ -1294,6 +1294,7 @@ fn main(root: Root) -> Result[Int, IoError] {
 - `Exec.run(program, args)` runs `program` with the list `args`, waits for it to finish, and returns `Ok(ProcessOutput { code, stdout, stderr })` with its exit status and everything it wrote. A child killed by signal N has code 128 + N.
 - It is `Err(Denied(...))` if the program is not granted, or not with these arguments (argument prefixes, section 9), and `Err(Failed(...))` if it cannot be started (for example, not found). A non-zero exit status is not an error; check `code`.
 - Waiting for the child parks only the calling task, so a group can run several programs at once.
+- `Exec.replace(program, args)` makes this process `program`, as `execve` does: it gets the terminal, stdin, the exit status and the signals, and nothing of the Limen program runs again, in any task. What stdout has buffered is written first. The grants, the environment the program gets (PATH and the variables the `Env` grant names) and the search through PATH are `run`'s. It returns only when the program cannot be started: `Err(Denied(...))` or `Err(Failed(...))` as `run` gives them, never `Ok`. A native program's exit-time reports (`LIMEN_LEAKCHECK`, coverage) do not happen once it has replaced itself.
 
 ### HTTP
 
@@ -1552,6 +1553,7 @@ fn main(root: Root) {
 | `Net` | `presenting(cert, key)` | `Result[Net, IoError]`: the same `Net`, whose TLS connections present the PEM certificate `cert` with private key `key` when the server asks (section 10) |
 | `Net` | `offering(protocols)` | `Result[Net, IoError]`: the same `Net`, whose TLS connections offer `protocols` (`List[Str]`) by ALPN (section 10) |
 | `Exec` | `run(program, args)` | `Result[ProcessOutput, IoError]`: `code`, `stdout`, `stderr` (section 10) |
+| `Exec` | `replace(program, args)` | `Result[(), IoError]`: becomes `program`; returns only when it cannot be started (section 10) |
 | `Exec` | `only(program)` | `Exec`; `program` is a name or `*` |
 | `Exec` | `only_args(program, prefixes)` | `Exec` for `program` with arguments starting with one of `prefixes` (`List[Str]`, each one or more words separated by spaces), those the value already allows (section 9) |
 | `Foreign` | `only(lib)` | `Foreign`; `lib` is a library name or `*` |

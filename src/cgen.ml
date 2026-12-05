@@ -1244,6 +1244,7 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
     | "cap_only", TCap Foreign -> set (sprintf "Cap_foreign_only(%s, %s)" (arg 0) (arg 1))
     | "cap_allows", TCap Foreign -> set (sprintf "Cap_foreign_allows(%s, %s)" (arg 0) (arg 1))
     | "cap_copy", TCap Foreign -> set (sprintf "Cap_foreign_copy(%s, (%s).f0, %s, %s)" (arg 0) (arg 1) (arg 2) (where sp))
+    | "cap_replace", TCap Exec -> io_result (sprintf "Cap_exec_replace(%s, %s, %s)" (arg 0) (arg 1) (arg 2)) "0"
     | "cap_run", TCap Exec ->
       let po = TNamed ("ProcessOutput", []) in
       io_result
