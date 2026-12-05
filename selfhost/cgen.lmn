@@ -2064,6 +2064,7 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
         ("cap_only", TCap("Foreign")) => self.set(ind, dst, "Cap_foreign_only({arg(0)}, {arg(1)})"),
         ("cap_allows", TCap("Foreign")) => self.set(ind, dst, "Cap_foreign_allows({arg(0)}, {arg(1)})"),
         ("cap_copy", TCap("Foreign")) => self.set(ind, dst, "Cap_foreign_copy({arg(0)}, ({arg(1)}).f0, {arg(2)}, {self.where(sp)})"),
+        ("cap_replace", TCap("Exec")) => self.io_result(ind, dst, t, "Cap_exec_replace({arg(0)}, {arg(1)}, {arg(2)})", "0"),
         ("cap_run", TCap("Exec")) => {
             let po = self.ctype(TNamed("ProcessOutput", []))
             self.io_result(ind, dst, t, "Cap_exec_run({arg(0)}, {arg(1)}, {arg(2)})", "(\{ WProc *p_ = (WProc*)r_.ptr; {po} v_ = \{ p_->code, p_->out, p_->err }; free(p_); v_; })")

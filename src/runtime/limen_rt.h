@@ -1827,6 +1827,7 @@ W_RT WCap *Cap_exec_only(WCap *x, WStr *prog_s);
 W_RT WCap *Cap_exec_only_args(WCap *x, WStr *prog_s, L_Str *qs);
 typedef struct { int64_t code; WStr *out; WStr *err; } WProc;
 W_RT WIo Cap_exec_run(WCap *x, WStr *prog_s, L_Str *args);
+W_RT WIo Cap_exec_replace(WCap *x, WStr *prog_s, L_Str *args);
 
 /* ---------- Net.get: plain HTTP/1.1 over a socket ----------
    The same rules as Caps.parse_http in the interpreter: status line

@@ -1848,6 +1848,25 @@ fn main(root: Root) {
   out "exec-denied" ~grants:sh
     (main_wrap "    out.print(\"{root.exec.run(\"ls\", [])}\")\n    out.print(\"{root.exec.only(\"ls\").run(\"sh\", [])}\")")
     "Err(Denied(\"exec: `ls` is not granted\"))\nErr(Denied(\"exec: `sh` is not granted\"))\n";
+  (* replace: the process becomes the program, after what stdout buffered *)
+  (* no leak check: the program that would report is gone *)
+  if native_for "exec-replace" then
+    run_native ~grants:sh "exec-replace" (main_wrap {|    out.print("before")
+    let r = root.exec.replace("sh", ["-c", "echo after $0 $1", "a b", "c"])
+    out.print("not here {r}")|}) (function
+      | Error m -> ok "exec-replace" false m
+      | Ok (code, o, e) -> ok "exec-replace" (code = 0 && o = "before\nafter a b c\n" && e = "") (sprintf "exit %d, stdout %S, stderr %S" code o e));
+  out "exec-replace-denied" ~grants:sh
+    (main_wrap "    out.print(\"{root.exec.replace(\"ls\", [])}\")\n    out.print(\"{root.exec.only_args(\"sh\", [\"-c\"]).replace(\"sh\", [\"x\"])}\")")
+    "Err(Denied(\"exec: `ls` is not granted\"))\nErr(Denied(\"exec: `sh` is not granted with these arguments\"))\n";
+  out "exec-replace-missing" ~grants:{ no_grants with exec = [ "*" ] }
+    (main_wrap "    out.print(\"{root.exec.replace(\"limen-no-such-program\", [])}\")")
+    "Err(Failed(\"exec: cannot run `limen-no-such-program`: No such file or directory\"))\n";
+  if native_for "exec-replace-code" then
+    run_native ~grants:sh "exec-replace-code" (main_wrap {|    let r = root.exec.replace("sh", ["-c", "read l; echo got $l; exit 3"])
+    out.print("{r}")|}) ~feed:"echo line" (function
+      | Error m -> ok "exec-replace-code" false m
+      | Ok (code, o, _) -> ok "exec-replace-code" (code = 3 && o = "got line\n") (sprintf "exit %d, stdout %S" code o));
   out "exec-not-granted" (main_wrap "    out.print(\"{root.exec.run(\"sh\", [\"-c\", \"true\"])}\")")
     "Err(Denied(\"exec: `sh` is not granted\"))\n";
   out "exec-missing" ~grants:{ no_grants with exec = [ "*" ] }
