@@ -283,6 +283,17 @@ compare_run() {
   same "$dir/$file"
 }
 
+# compare_cov_c DIR FILE: the test binary's C as `test --coverage` builds
+# it, from `selfhost/cdump --coverage` and from `build --emit-c --coverage`
+compare_cov_c() {
+  rm -f "$out/cw.c" "$out/cg.c"
+  (cd "$1" && "$cdump" "$2" "$out/cw" --coverage) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+  (cd "$1" && tsc build "$2" --emit-c --coverage -o "$out/cg") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+  if [ -f "$out/cw.c" ]; then cat "$out/cw.c" >> "$out/want"; fi
+  if [ -f "$out/cg.c" ]; then cat "$out/cg.c" >> "$out/got"; fi
+  same "$1/$2"
+}
+
 # compare_tests DIR FILE: the test binary from both compilers (the OCaml
 # one's C compiled as Native.command does), each test run on its own:
 # same output, same exit status
@@ -478,6 +489,7 @@ check "examples compile to the same development C" compare_dev_c -- $(ls example
 check "edge cases compile to the same profiled C" compare_profile_c -- $c_cases
 with_tests=$(grep -l '^test \|^bench ' $programs $c_cases)
 check "test binaries compile to the same C" compare_test_c -- $with_tests
+check "test binaries for coverage compile to the same C" compare_cov_c -- $with_tests
 check "programs run the same through eval" compare_eval -- $(ls selfhost/tests/eval/*.lmn)
 # Every program of the repository with a `main` runs the same through
 # eval or is refused, but for those too slow to interpret in the time this

@@ -2,7 +2,9 @@
 // `doc` as the OCaml compiler's bin/main.ml has them, with the same output
 // and exit codes. `build --tests` builds the test binary `limen test`
 // runs instead (`PROGRAM N` runs test N), which with `--emit-c` gives its
-// C, as selfhost/cdump does for the OCaml compiler.
+// C, as selfhost/cdump does for the OCaml compiler. `build --coverage`
+// builds it as `limen test --coverage` does (a development build whose
+// statements say they ran), as `cdump FILE OUT --coverage` does.
 //
 //   limen build selfhost/limen.lmn -o tsc
 //   ./tsc --grant fs=$HOME --grant exec=cc ... --grant env=PWD -- build hello.lmn
@@ -141,6 +143,7 @@ fn main(root: Root) -> Int {
             let mut tests = false
             let mut dev = false
             let mut profile = false
+            let mut coverage = false
             let mut i = 0
             while i < rest.len() {
                 let a = rest[i]
@@ -157,6 +160,10 @@ fn main(root: Root) -> Int {
                     dev = true
                 } else if a == "--profile" {
                     profile = true
+                } else if a == "--coverage" {
+                    coverage = true
+                    tests = true
+                    dev = true
                 } else if file.is_none() {
                     file = Some(a)
                 } else {
@@ -165,7 +172,7 @@ fn main(root: Root) -> Int {
                 i = i + 1
             }
             match file {
-                Some(f) => build(cx, root.exec, root.env, f, target, dev, emit_c, tests, profile),
+                Some(f) => build(cx, root.exec, root.env, f, target, dev, emit_c, tests, profile, coverage),
                 None => die_usage(err, "build needs a FILE"),
             }
         },
@@ -531,7 +538,7 @@ fn default_output(file: Str) -> Str {
     }
 }
 
-fn build(cx: Ctx, exec: Exec, env: Env, file: Str, target: Option[Str], dev: Bool, emit_c: Bool, tests: Bool, profile: Bool) -> Int {
+fn build(cx: Ctx, exec: Exec, env: Env, file: Str, target: Option[Str], dev: Bool, emit_c: Bool, tests: Bool, profile: Bool, coverage: Bool) -> Int {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
     // a build writes limen.lock; check and caps only read it
     let mut git = cx.git
@@ -572,7 +579,7 @@ fn build(cx: Ctx, exec: Exec, env: Env, file: Str, target: Option[Str], dev: Boo
     }
     let exe = target ?? default_output(file)
     // a development build marks Limen lines in its C
-    let c_text = c_source(c, f.files, sources.runtime(), tests, dev, profile)
+    let c_text = c_source(c, f.files, sources.runtime(), tests, dev, profile, coverage)
     if emit_c {
         return match fs.write(cx.place.locate(exe + ".c"), c_text) {
             Ok(_) => 0,
@@ -740,7 +747,7 @@ fn eval_cmd(cx: Ctx, root: Root, file: Str, args: List[Str]) -> Int {
 // The program's C, as Native.c_source makes it: lowered (as the test
 // binary, with `tests`), repeated pure calls reused, ownership placed,
 // then C generation.
-fn c_source(c: typecheck.Checked, files: List[diag.Source], runtime: Str, tests: Bool, dev: Bool, profile: Bool) -> Str {
+fn c_source(c: typecheck.Checked, files: List[diag.Source], runtime: Str, tests: Bool, dev: Bool, profile: Bool, coverage: Bool) -> Str {
     let (prog, ro) = lower.lower_program(c.prelude, c.items, c.cx, c.state, tests, dev, profile)
-    cgen.program(ro, files, own.program(pure.cse(prog)), runtime)
+    cgen.program(ro, files, own.program(pure.cse(prog)), runtime, coverage)
 }
