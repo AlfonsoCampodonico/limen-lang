@@ -76,6 +76,18 @@ let check_fmt name src () =
         else if comments_of out <> before then fmt_failures := (name, "comments changed:\n" ^ out) :: !fmt_failures)
   end
 
+(* Write [text] to [path] unless it holds it already, through a file of its
+   own and a rename: a test's `limen eval` run and its native build read the
+   same module files at the same time, and a file rewritten in place could
+   be read empty. *)
+let put_file path text =
+  let same = try In_channel.with_open_bin path In_channel.input_all = text with Sys_error _ -> false in
+  if not same then begin
+    let tmp = sprintf "%s.%d.%d.tmp" path (Unix.getpid ()) (Random.bits ()) in
+    Out_channel.with_open_bin tmp (fun oc -> output_string oc text);
+    Unix.rename tmp path
+  end
+
 (* [modules]: other files (name, source) written next to the program, for `use`. *)
 let compile ?(modules = []) name src =
   let file = name ^ ".lmn" in
@@ -84,7 +96,7 @@ let compile ?(modules = []) name src =
     else begin
       let dir = Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-mods-%d-%s" (Unix.getpid ()) name) in
       (try Unix.mkdir dir 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
-      List.iter (fun (m, s) -> Out_channel.with_open_bin (Filename.concat dir (m ^ ".lmn")) (fun oc -> output_string oc s)) modules;
+      List.iter (fun (m, s) -> put_file (Filename.concat dir (m ^ ".lmn")) s) modules;
       Filename.concat dir file
     end
   in
@@ -457,7 +469,7 @@ let eval_job ?(grants = no_grants) ?(modules = []) ?feed ~start name src k =
     in
     (try Unix.mkdir dir 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
     let dir = Unix.realpath dir in
-    let put f text = Out_channel.with_open_bin (Filename.concat dir f) (fun oc -> output_string oc text) in
+    let put f text = put_file (Filename.concat dir f) text in
     List.iter (fun (m, t) -> put (m ^ ".lmn") t) modules;
     put (name ^ ".lmn") src;
     let q = Filename.quote in
