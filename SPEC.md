@@ -2904,10 +2904,10 @@ fn main(root: Root) {
 The core language is close to complete; what is missing is mostly around it.
 
 - Platforms: no Windows (fibers, the poller and the sandbox are macOS and Linux only); x86-64 has not run on real hardware; no cross-compilation or WebAssembly target.
-- Standard library: no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`.
-- Tooling: no incremental checking; test coverage only in the interpreter.
-- Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (`.deb` and tarballs), but no apt repository; the package index has no hosted default; no stability promise yet.
-- Language: no byte buffers that change in place, and conversions the compiler writes only for JSON, YAML, protobuf and SQL rows.
+- Standard library: no time zones, decimals or big integers, no TOML, metrics or tracing, and no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`.
+- Tooling: no incremental checking and no linter; test coverage only in the interpreter.
+- Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (`.deb` and tarballs), but no apt repository; no stability promise yet.
+- Language: no generators or iterators, and conversions the compiler writes only for JSON, YAML, protobuf and SQL rows.
 - A native backend other than C: Cranelift was decided against, since native code is C compiled by the system's compiler.
 
 [ROADMAP.md](ROADMAP.md) has the details, in order.
