@@ -1124,7 +1124,7 @@ pub struct Server {
     write_ms: Int,   // sending a response
     idle_ms: Int,    // a kept-alive connection waiting for its next request
     conn_ms: Int,    // the whole connection, handlers included
-    log_panics: Bool, // write `panic_line` to stderr when a handler panics
+    log_panics: Bool,  // write `panic_line` to stderr when a handler panics
 }
 
 // The default limits: 10 s for the headers, 30 s for the body and for
