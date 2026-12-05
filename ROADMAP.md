@@ -12,7 +12,7 @@ then harden it, then promise not to break it.
 This file is the plan. The design doc keeps the reasons and the history of
 what was done; its older lists of what was missing point here.
 
-Updated 2026-12-04, after 0.8.16.
+Updated 2026-12-05, after 0.9.0.
 
 ## 0.4: a server you can leave running (done, 0.4.0)
 
@@ -329,15 +329,17 @@ kubeconfig.
   (done: the development build kept and run where it is, so macOS doesn't
   check a new copy of it each time); `run` and `test` native by default,
   with `--interp` for one release (done: `--interp` prints a deprecation
-  note, `test --coverage` still runs interpreted, and with no C compiler
+  note, and with no C compiler
   `run` hands the program to the self-hosted compiler's `eval`); and
   native `run` and `test` build through the self-hosted compiler (done:
   `limen` asks `limen-compiler` for the program, `build --for-run`, kept
   in the cache where the OCaml compiler kept it, or for the test binary
   and the tests selected, `build --for-test`, and runs them itself with
-  the grants, the seed and the sandbox; `check.sh` holds both to the same
-  C, output and exit status); then `interp.ml` goes, and `test --coverage` with it unless it moves to
-  native code, and the tests
+  the grants, the seed and the sandbox; `test --coverage` still builds in
+  OCaml, whose report reads the program it loaded; `check.sh` holds both
+  to the same C, output and exit status); then
+  `interp.ml` goes (`test --coverage` already runs native: the test
+  binary marks each statement that starts and lists them at exit), and the tests
   that compare the interpreter with native builds compare `eval`
   instead; the language server stays in OCaml past 1.0, since it is
   long-running and latency-bound and the self-hosted checker is about
@@ -382,6 +384,46 @@ book and SPEC.md describe 1.0 exactly.
   `put_i16_le` and the rest). A foreign `mut b: Bytes` is a `void *` C
   writes into. hex, base64, uuid, hash, compress, websocket, postgres and
   redis build their bytes this way instead of through `List[Int]`.
+
+## Less to write, and what a service needs
+
+What Go, Rust, Ruby and .NET have that Limen still lacks, in order. None
+of it breaks code, so it can land in a 1.x.
+
+- Generators and iterators. A function that hands out values one at a
+  time and that `for` reads, so a tree walk, a paginated API or a
+  tokenizer needs no channel, task or callback; with lazy `map`,
+  `filter`, `take` and `zip` over them, and `List`, `Map`, `Set` and
+  `stream` readable the same way. Decide first: compiled to a state
+  machine, or run on a fiber, which the runtime already has.
+- Derive, and macros only if derive is not enough. The compiler writes
+  conversions only for JSON, YAML, protobuf and SQL rows; a type should
+  be able to ask for the others the same way (`@derive(...)`: equality,
+  hashing, ordering, printing, a default, TOML), and a library should be
+  able to add its own. Both compilers have to agree on what is
+  generated, so the generated code is shown by a command, not hidden.
+- `limen lint`. Checks the type checker does not make: results and
+  variables never used, a capability passed and never used, copies that
+  could be borrows, needless `clone`s, a `match` that a `?` would say,
+  shadowed names. Each with a fix that `--fix` applies, run by
+  `limen-compiler`, and reported through the MCP server and the language
+  server.
+- Incremental checking. `check`, `build` and the language server keep
+  what they checked for each module, keyed by its source and the
+  interfaces of what it uses, and check again only what changed. It
+  matters most for the language server, which stays in OCaml past 1.0.
+- Time and numbers. Time zones, read from the system's database (the
+  sandbox already allows reading it), with local dates, offsets and
+  formatting; today everything is UTC. A `Decimal` for money, and
+  integers that do not overflow.
+- A `toml` module, reading and writing TOML into the same conversions
+  `json` and `yaml` use (`@key`, `@encode`, `@decode`). The toolchain
+  already reads `limen.toml`.
+- Observability. Structured logging with fields, and levels set at run
+  time, in `log`; metrics (counters, gauges, histograms) with a
+  Prometheus endpoint for the http server; traces with OpenTelemetry
+  over OTLP, which `grpc` and `protobuf` can already speak, carried
+  across tasks and through http and grpc calls.
 
 ## After 1.0
 

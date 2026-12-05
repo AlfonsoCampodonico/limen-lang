@@ -225,13 +225,6 @@ mcp_norm() {
   sed -E 's/limen-mcp-[0-9]+-[0-9]+/limen-mcp-N/g; s/seconds\\":[0-9.e+-]+/seconds\\":S/g; s/\(([0-9]+)ms\)/(Nms)/g'
 }
 compare_mcp() {
-  # the OCaml server does not load a package's dependencies and the Limen
-  # one does, so a program that uses one has no reference to compare with
-  if [ -f "$1/limen.toml" ]; then
-    for dep in $(awk '/^\[/ { on = ($0 == "[dependencies]"); next } on && /=/ { print $1 }' "$1/limen.toml"); do
-      if grep -q "^use $dep\b" "$1/$2"; then return 0; fi
-    done
-  fi
   python3 "$mcp_requests" "$mcp_names" "$1/$2" > "$out/mcp.jsonl"
   (cd "$1" && "$limen_abs" mcp < "$out/mcp.jsonl" 2> "$out/want.err") | mcp_norm > "$out/want"
   (cd "$1" && routed mcp < "$out/mcp.jsonl" 2> "$out/got.err") | mcp_norm > "$out/got"
@@ -346,6 +339,17 @@ compare_run() {
     rm -rf "$out/work"
   done
   same "$dir/$file"
+}
+
+# compare_cov_c DIR FILE: the test binary's C as `test --coverage` builds
+# it, from `selfhost/cdump --coverage` and from `build --emit-c --coverage`
+compare_cov_c() {
+  rm -f "$out/cw.c" "$out/cg.c"
+  (cd "$1" && "$cdump" "$2" "$out/cw" --coverage) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+  (cd "$1" && tsc build "$2" --emit-c --coverage -o "$out/cg") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+  if [ -f "$out/cw.c" ]; then cat "$out/cw.c" >> "$out/want"; fi
+  if [ -f "$out/cg.c" ]; then cat "$out/cg.c" >> "$out/got"; fi
+  same "$1/$2"
 }
 
 # compare_tests DIR FILE: the test binary from both compilers (the OCaml
@@ -547,6 +551,7 @@ check "test binaries compile to the same development C" compare_dev_test_c -- $w
 check "edge cases compile to the same profiled development C" compare_dev_profile_c -- $c_cases
 check "edge cases and examples test the same through limen" compare_test_cmd -- $(grep -l '^test \|^bench ' $c_cases examples/*.lmn) $(ls selfhost/tests/check/*.lmn | head -20)
 check "edge cases run the same through limen" compare_run_cmd -- $c_cases $(ls selfhost/tests/check/*.lmn | head -20)
+check "test binaries for coverage compile to the same C" compare_cov_c -- $with_tests
 check "programs run the same through eval" compare_eval -- $(ls selfhost/tests/eval/*.lmn)
 # Every program of the repository with a `main` runs the same through
 # eval or is refused, but for those too slow to interpret in the time this

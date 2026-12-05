@@ -2,9 +2,11 @@
 // `doc` as the OCaml compiler's bin/main.ml has them, with the same output
 // and exit codes. `build --tests` builds the test binary `limen test`
 // runs instead (`PROGRAM N` runs test N), which with `--emit-c` gives its
-// C, as selfhost/cdump does for the OCaml compiler. `build --for-run` and
-// `build --for-test` are how `limen run` and `limen test` build what they
-// run (see Mode).
+// C, as selfhost/cdump does for the OCaml compiler. `build --coverage`
+// builds it as `limen test --coverage` does (a development build whose
+// statements say they ran), as `cdump FILE OUT --coverage` does.
+// `build --for-run` and `build --for-test` are how `limen run` and
+// `limen test` build what they run (see Mode).
 //
 //   limen build selfhost/limen.lmn -o tsc
 //   ./tsc --grant fs=$HOME --grant exec=cc ... --grant env=PWD -- build hello.lmn
@@ -138,7 +140,7 @@ fn main(root: Root) -> Int {
         ["eval", file, "--", ..xs] => eval_cmd(cx, root, file, xs),
         ["build", ..rest] => {
             let mut file: Option[Str] = None
-            let mut m = Mode { target: None, dev: false, emit_c: false, tests: false, profile: false, for_run: false, for_test: false, bench: false, pattern: None, json: false }
+            let mut m = Mode { target: None, dev: false, emit_c: false, tests: false, profile: false, coverage: false, for_run: false, for_test: false, bench: false, pattern: None, json: false }
             let mut i = 0
             while i < rest.len() {
                 let a = rest[i]
@@ -160,6 +162,10 @@ fn main(root: Root) -> Int {
                     m.dev = true
                 } else if a == "--profile" {
                     m.profile = true
+                } else if a == "--coverage" {
+                    m.coverage = true
+                    m.tests = true
+                    m.dev = true
                 } else if a == "--for-run" {
                     m.for_run = true
                 } else if a == "--for-test" {
@@ -552,7 +558,8 @@ fn default_output(file: Str) -> Str {
 }
 
 // How `build` builds. `--tests` builds the test binary, `--dev` a
-// development build, `--profile` one that counts where the time goes.
+// development build, `--profile` one that counts where the time goes,
+// `--coverage` a development test binary whose statements say they ran.
 // Two modes are `limen`'s, which runs what they build (bin/main.ml):
 //
 //   --for-run   a development build kept in the cache to run where it is
@@ -571,6 +578,7 @@ struct Mode {
     emit_c: Bool,
     tests: Bool,
     profile: Bool,
+    coverage: Bool,
     for_run: Bool,
     for_test: Bool,
     bench: Bool,
@@ -660,7 +668,7 @@ fn build(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode) -> Int {
     }
     let exe = m.target ?? default_output(file)
     // a development build marks Limen lines in its C
-    let c_text = c_source(c, f.files, sources.runtime(), m.tests, m.dev, m.profile)
+    let c_text = c_source(c, f.files, sources.runtime(), m.tests, m.dev, m.profile, m.coverage)
     if m.emit_c {
         return match fs.write(cx.place.locate(exe + ".c"), c_text) {
             Ok(_) => 0,
@@ -839,7 +847,7 @@ fn eval_cmd(cx: Ctx, root: Root, file: Str, args: List[Str]) -> Int {
 // The program's C, as Native.c_source makes it: lowered (as the test
 // binary, with `tests`), repeated pure calls reused, ownership placed,
 // then C generation.
-fn c_source(c: typecheck.Checked, files: List[diag.Source], runtime: Str, tests: Bool, dev: Bool, profile: Bool) -> Str {
+fn c_source(c: typecheck.Checked, files: List[diag.Source], runtime: Str, tests: Bool, dev: Bool, profile: Bool, coverage: Bool) -> Str {
     let (prog, ro) = lower.lower_program(c.prelude, c.items, c.cx, c.state, tests, dev, profile)
-    cgen.program(ro, files, own.program(pure.cse(prog)), runtime)
+    cgen.program(ro, files, own.program(pure.cse(prog)), runtime, coverage)
 }

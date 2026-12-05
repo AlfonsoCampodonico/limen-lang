@@ -325,6 +325,24 @@ W_RT void w_leakcheck(void) {
   w_kept_release();
   if (getenv("LIMEN_LEAKCHECK")) fprintf(stderr, "limen-leakcheck: %lld live\n", (long long)__atomic_load_n(&w_live, __ATOMIC_ACQUIRE));
 }
+/* `limen test --coverage`: the test binary marks where each statement it
+   runs starts (cgen.ml), as hit[i] for the place at[2i] (a file in files)
+   and at[2i+1] (an offset in it), and says which ran on stderr at exit,
+   one `limen-coverage: OFFSET FILE` line each. A panic exits too. */
+static const char *const *w_cov_files;
+static const int32_t *w_cov_at;
+static unsigned char *w_cov_hit;
+static int32_t w_cov_n;
+static void w_cov_report(void) {
+  fflush(stdout);
+  for (int32_t i = 0; i < w_cov_n; i++)
+    if (__atomic_load_n(&w_cov_hit[i], __ATOMIC_RELAXED))
+      fprintf(stderr, "limen-coverage: %d %s\n", (int)w_cov_at[2 * i + 1], w_cov_files[w_cov_at[2 * i]]);
+}
+W_RT void w_cov_start(const char *const *files, const int32_t *at, unsigned char *hit, int32_t n) {
+  w_cov_files = files; w_cov_at = at; w_cov_hit = hit; w_cov_n = n;
+  atexit(w_cov_report);
+}
 /* Errors no boundary can handle: report and exit, after the output tasks
    still hold. */
 __attribute__((noreturn)) W_RT void w_fatal_c(const char *msg, const char *where) {

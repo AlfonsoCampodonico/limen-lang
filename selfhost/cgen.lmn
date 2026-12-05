@@ -72,6 +72,12 @@ struct Cg {
     // `--profile`: each function's number, from 1 in the order the
     // functions are written; 0 is time outside them
     prof_ids: Map[Str, Int],
+    // `test --coverage`: each place a statement starts (a Line mark) gets
+    // a number, from 0 in the order the C names it, and the statement
+    // sets w_cov_[number] as it starts; the places as (file, offset)
+    coverage: Bool,
+    cov_ids: Map[Str, Int],
+    cov_at: List[(Str, Int)],
     files: List[diag.Source],
     // where each line of each file starts, for `file:line:col`
     starts: List[List[Int]],
@@ -2755,7 +2761,28 @@ fn stmt(mut self: Cg, ind: Str, s: ir.Stmt) {
             self.line(ind, "if ({g}slot) *{g}slot = {g}.prev;")
             self.line(ind, "w_catch_end(&{g});")
         },
-        Line(sp) => self.put(self.line_directive(sp) + "\n"),
+        Line(sp) => {
+            self.put(self.line_directive(sp) + "\n")
+            if self.coverage {
+                let k = self.cov_id(sp)
+                self.line(ind, "w_cov_[{k}] = 1;")
+            }
+        },
+    }
+}
+
+// The number of the place `sp` starts, for `test --coverage`.
+fn cov_id(mut self: Cg, sp: ast.Span) -> Int {
+    let path = diag.path_of(self.files, sp.file)
+    let key = "{sp.lo} {path}"
+    match self.cov_ids.get(key) {
+        Some(k) => k,
+        None => {
+            let k = self.cov_at.len()
+            self.cov_ids[key] = k
+            self.cov_at.push((path, sp.lo))
+            k
+        },
     }
 }
 
@@ -3895,9 +3922,12 @@ fn quoted(s: Str) -> Str {
 // and the built-in methods'), so panics can say where they happened;
 // `runtime` is the whole runtime (limen_sandbox.h, limen_core_inline.h,
 // limen_rt.h, limen_sql.h, limen_core.h, limen_rt.c).
-pub fn program(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime: Str) -> Str {
+pub fn program(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime: Str, coverage: Bool) -> Str {
     let mut c = Cg {
         ro,
+        coverage,
+        cov_ids: map(),
+        cov_at: [],
         files,
         starts: files.map(|f| line_starts(f.text)),
         prof_ids: map(),
@@ -3950,6 +3980,9 @@ pub fn program(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime
     for f in prog.fns {
         let sig = c.signature(f)
         protos.push(sig + ";\n")
+    }
+    if coverage {
+        protos.push("static unsigned char w_cov_[{c.cov_at.len().max(1)}];\n")
     }
     let mut envs: List[Str] = []
     for f in prog.fns {
@@ -4125,7 +4158,31 @@ fn main_fn(mut self: Cg, prog: ir.Program) -> Str {
             }
             m.push("  }")
         }
-        m = m + ["  w_main_finished();", "}", "int main(int argc, char** argv) \{", "  if (argc < 2) return 2;", "  if (strcmp(argv[1], \"bench\") == 0) \{", "    if (argc < 5) return 2;", "    wtest_bench_ = 1;", "    wtest_index_ = atoi(argv[2]);", "    wbench_budget_ = atoll(argv[3]);", "    wbench_fixed_ = atoll(argv[4]);", "    w_init(argc - 4, argv + 4);   /* then `--grant fs=DIR` for a bench that takes Fs */", "  } else \{", "    wtest_index_ = atoi(argv[1]);"]
+        m = m + ["  w_main_finished();", "}", "int main(int argc, char** argv) \{"]
+        if self.coverage {
+            // the places, as (file number, offset); the files in the order
+            // they come
+            let mut file_no: Map[Str, Int] = map()
+            let mut files: List[Str] = []
+            let mut at: List[Str] = []
+            for (f, o) in self.cov_at {
+                let i = match file_no.get(f) {
+                    Some(i) => i,
+                    None => {
+                        file_no[f] = files.len()
+                        files.push(f)
+                        files.len() - 1
+                    },
+                }
+                at.push("{i}, {o}")
+            }
+            let fs = if files.is_empty() { "0" } else { files.map(|f| c_string(f)).join(", ") }
+            let ats = if at.is_empty() { "0" } else { at.join(", ") }
+            m.push("  static const char *const files_[{files.len().max(1)}] = \{ {fs} };")
+            m.push("  static const int32_t at_[{(2 * at.len()).max(2)}] = \{ {ats} };")
+            m.push("  w_cov_start(files_, at_, w_cov_, {at.len()});")
+        }
+        m = m + ["  if (argc < 2) return 2;", "  if (strcmp(argv[1], \"bench\") == 0) \{", "    if (argc < 5) return 2;", "    wtest_bench_ = 1;", "    wtest_index_ = atoi(argv[2]);", "    wbench_budget_ = atoll(argv[3]);", "    wbench_fixed_ = atoll(argv[4]);", "    w_init(argc - 4, argv + 4);   /* then `--grant fs=DIR` for a bench that takes Fs */", "  } else \{", "    wtest_index_ = atoi(argv[1]);"]
         // a test that takes `clock: virtual Clock` runs on virtual time,
         // from before any thread starts
         let virtual = prog.tests.with_index().filter(|q| {

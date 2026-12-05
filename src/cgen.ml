@@ -1378,6 +1378,23 @@ let line_directive (sp : Span.t) =
   let file = String.concat "\\\"" (String.split_on_char '"' file) in
   sprintf "#line %d \"%s\"" ln file
 
+(* `limen test --coverage`: each place a statement starts (a Line mark,
+   as (file, offset)) gets a number, from 0 in the order the C names it,
+   and the statement sets w_cov_[number] as it starts; the test binary
+   says which ran at exit (w_cov_start). *)
+let coverage = ref false
+let cov_ids : (string * int, int) Hashtbl.t = Hashtbl.create 256
+let cov_order : (string * int) list ref = ref []
+
+let cov_id (sp : Span.t) =
+  match Hashtbl.find_opt cov_ids (sp.file, sp.lo) with
+  | Some k -> k
+  | None ->
+    let k = Hashtbl.length cov_ids in
+    Hashtbl.replace cov_ids (sp.file, sp.lo) k;
+    cov_order := (sp.file, sp.lo) :: !cov_order;
+    k
+
 (* A `#line` counts on from itself: the C line after it is that line, the
    next one the line after. A statement's C takes several lines, so every
    line up to the next mark gets the mark again, and stays on the Limen
@@ -1752,7 +1769,9 @@ and stmt c out ind (s : I.stmt) =
     let g = sprintf "g%d_" n in
     line (sprintf "if (%sslot) *%sslot = %s.prev;" g g g);
     line (sprintf "w_catch_end(&%s);" g)
-  | I.Line sp -> Buffer.add_string out (line_directive sp ^ "\n")
+  | I.Line sp ->
+    Buffer.add_string out (line_directive sp ^ "\n");
+    if !coverage then line (sprintf "w_cov_[%d] = 1;" (cov_id sp))
 
 let signature c (f : I.fn) =
   let ps =
@@ -2386,12 +2405,15 @@ let program (g : Lower.gctx) (prog : I.program) : string =
   (* bodies first: this discovers every type and literal *)
   let bodies = Buffer.create 65536 in
   Hashtbl.reset profile_ids;
+  Hashtbl.reset cov_ids;
+  cov_order := [];
   Hashtbl.reset mut_self_fns;
   List.iter (fun (f : I.fn) -> match f.params with (v : I.var) :: _ when v.by_ref -> Hashtbl.replace mut_self_fns f.fname () | _ -> ()) prog.fns;
   if !profile then List.iteri (fun i (f : I.fn) -> Hashtbl.replace profile_ids f.fname (i + 1)) prog.fns;
   List.iter (fun f -> fn_body c bodies f) prog.fns;
   let protos = Buffer.create 4096 in
   List.iter (fun (f : I.fn) -> Buffer.add_string protos (signature c f ^ ";\n")) prog.fns;
+  if !coverage then Buffer.add_string protos (sprintf "static unsigned char w_cov_[%d];\n" (max 1 (Hashtbl.length cov_ids)));
   let envs = Buffer.create 4096 in
   List.iter
     (fun (f : I.fn) ->
@@ -2533,6 +2555,17 @@ let program (g : Lower.gctx) (prog : I.program) : string =
     mp "  w_main_finished();";
     mp "}";
     mp "int main(int argc, char** argv) {";
+    if !coverage then begin
+      (* the places, as (file number, offset); the files in the order they come *)
+      let places = List.rev !cov_order in
+      let files = List.fold_left (fun fs (f, _) -> if List.mem f fs then fs else fs @ [ f ]) [] places in
+      let file_no f = let rec go i = function x :: r -> if x = f then i else go (i + 1) r | [] -> 0 in go 0 files in
+      mp (sprintf "  static const char *const files_[%d] = { %s };" (max 1 (List.length files))
+            (if files = [] then "0" else String.concat ", " (List.map c_string files)));
+      mp (sprintf "  static const int32_t at_[%d] = { %s };" (max 2 (2 * List.length places))
+            (if places = [] then "0" else String.concat ", " (List.map (fun (f, o) -> sprintf "%d, %d" (file_no f) o) places)));
+      mp (sprintf "  w_cov_start(files_, at_, w_cov_, %d);" (List.length places))
+    end;
     mp "  if (argc < 2) return 2;";
     mp "  if (strcmp(argv[1], \"bench\") == 0) {";
     mp "    if (argc < 5) return 2;";
