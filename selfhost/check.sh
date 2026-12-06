@@ -313,9 +313,10 @@ compare_run_cmd() {
     (cd "$1" && LIMEN_CACHE="$out/cache-w" "$limen_abs" run "$2" --seed 1 -- a b) < /dev/null > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
     (cd "$1" && LIMEN_CACHE="$out/cache-g" routed run "$2" --seed 1 -- a b) < /dev/null > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
     # a program that does not link names the objects the C compiler made,
-    # and on Linux the temporary files and the build directory too
+    # and on Linux the temporary files and the piece it failed in, whose
+    # directory is each build's own
     for f in want want.err got got.err; do
-      sed -E -e 's/piece[0-9]+-[0-9a-f]+\.o/piece.o/g' -e 's|/tmp/cc[A-Za-z0-9]+\.o|/tmp/cc.o|g' -e 's|limen-build[0-9a-f]+|limen-build|g' "$out/$f" > "$out/$f.t" && mv "$out/$f.t" "$out/$f"
+      sed -E -e 's/piece[0-9]+-[0-9a-f]+\.o/piece.o/g' -e 's|/tmp/cc[A-Za-z0-9]+\.o|/tmp/cc.o|g' -e 's|limen-build[0-9a-f]+|limen-build|g' -e 's|[^ :]*/(piece[0-9]+\.c)|\1|g' "$out/$f" > "$out/$f.t" && mv "$out/$f.t" "$out/$f"
     done
     same "$1/$2 (run, $time time)" || ok=1
   done
