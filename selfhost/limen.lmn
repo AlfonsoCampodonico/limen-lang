@@ -1,6 +1,8 @@
-// The compiler, written in Limen: `check`, `caps`, `build`, `fmt` and
-// `doc` as the OCaml compiler's bin/main.ml has them, with the same output
-// and exit codes. `build --tests` builds the test binary `limen test`
+// The compiler, written in Limen: `run`, `test`, `check`, `caps`, `build`,
+// `fmt`, `doc`, `new`, `spec`, `explain`, `mcp` and the package index
+// commands as the OCaml compiler's bin/main.ml has them, with the same
+// output and exit codes. `run` becomes the program it built
+// (Exec.replace); `test` runs the test binary once per test. `build --tests` builds the test binary `limen test`
 // runs instead (`PROGRAM N` runs test N), which with `--emit-c` gives its
 // C, as selfhost/cdump does for the OCaml compiler. `build --coverage`
 // builds it as `limen test --coverage` does (a development build whose
@@ -23,12 +25,14 @@
 use ast
 use caps
 use cgen
+use coverage
 use derive
 use diag
 use disk
 use doc
 use eval
 use eval_value
+use explain
 use fmt
 use gitdeps
 use ffi
@@ -37,10 +41,13 @@ use lower
 use mcp
 use native
 use own
+use package
+use paths
 use prelude
 use pure
 use registry
 use rename
+use scaffold
 use sources
 use typecheck
 
@@ -52,11 +59,12 @@ usage:
   limen build FILE [-o OUT] [--dev] [--emit-c]
   limen check FILE [--json]
   limen caps FILE [--all] [--json]
-  limen eval FILE [-- ARGS...]  (run FILE by interpreting it, as the playground does; this compiler only)
+  limen eval FILE [-- ARGS...]  (run FILE by interpreting it, as the playground does)
   limen explain CODE
   limen test FILE [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
   limen fmt FILE... [--write | --check]
   limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]
+  limen new DIR [--web]    (a project to start from; --web, a small website in the Limen design)
   limen lsp                (language server on stdin/stdout)
   limen mcp                (MCP server for coding agents, on stdin/stdout)
   limen spec               (print the language specification)
@@ -135,6 +143,20 @@ fn main(root: Root) -> Int {
         ["index", "entry", dir] => registry.entry(index_cx(cx, root.env), dir),
         ["index", ..] => die_usage(err, "index takes `entry`, and optionally the package's directory"),
         ["eval", file] => eval_cmd(cx, root, file, []),
+        ["run", ..rest] => run_cmd(cx, root, rest),
+        ["test", ..rest] => test_args(cx, root, rest),
+        ["new", ..rest] => new_cmd(cx, rest),
+        ["spec"] => {
+            cx.out.write(sources.spec())
+            0
+        },
+        ["explain", code] => match explain.explain(code.to_upper()) {
+            Some(t) => {
+                cx.out.print(code.to_upper() + ": " + t)
+                0
+            },
+            None => die_usage(err, "unknown error code " + code),
+        },
         ["mcp"] => mcp.serve(mcp.Server { out: root.stdout, err, stdin: root.stdin, fs: root.fs, place, exec: root.exec, env: root.env, rand: root.rand }),
         ["eval", file, "--", ..xs] => eval_cmd(cx, root, file, xs),
         ["build", ..rest] => {
@@ -586,11 +608,21 @@ struct Mode {
     json: Bool,
 }
 
-// What `--for-test` lists: the tests, numbered as the test binary numbers
-// them (benchmarks apart from tests), selected by name.
-fn listed_tests(items: List[ast.Item], m: Mode) -> List[Str] {
+// A test or benchmark `--for-test` lists: which, its number as the test
+// binary numbers them (benchmarks apart from tests), whether it takes Fs,
+// and its name.
+struct Listed {
+    bench: Bool,
+    index: Int,
+    takes_fs: Bool,
+    name: Str,
+}
+
+// What `--for-test` lists: the tests, then with --bench the benchmarks,
+// those selected by name.
+fn listed_tests(items: List[ast.Item], m: Mode) -> List[Listed] {
     let picked = |bench: Bool| {
-        let mut found: List[Str] = []
+        let mut found: List[Listed] = []
         let mut k = 0
         for i in items {
             match i {
@@ -605,7 +637,7 @@ fn listed_tests(items: List[ast.Item], m: Mode) -> List[Str] {
                             None => true,
                         }
                         if chosen {
-                            found.push("[\"{if bench { "bench" } else { "test" }}\",{k},{fs},{diag.jstr(name)}]")
+                            found.push(Listed { bench, index: k, takes_fs: fs, name })
                         }
                         k = k + 1
                     },
@@ -619,24 +651,51 @@ fn listed_tests(items: List[ast.Item], m: Mode) -> List[Str] {
     picked(false) + if m.bench { picked(true) } else { [] }
 }
 
+fn listed_json(t: Listed) -> Str {
+    "[\"{if t.bench { "bench" } else { "test" }}\",{t.index},{t.takes_fs},{diag.jstr(t.name)}]"
+}
+
 fn build(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode) -> Int {
+    match built(cx, exec, env, rand, file, m, "") {
+        Ok(b) => {
+            if m.for_run {
+                cx.out.print(b.path)
+            }
+            for t in b.listed {
+                cx.out.print(listed_json(t))
+            }
+            0
+        },
+        Err(code) => code,
+    }
+}
+
+// What a build made: where the program is (`--for-run`: where it runs
+// from), the tests it lists, and the program, for the coverage report.
+struct Built {
+    path: Str,
+    listed: List[Listed],
+    items: List[ast.Item],
+    files: List[diag.Source],
+}
+
+// Build `file` as `m` says, saying what is wrong on the way; Err is the
+// exit status. With `for_test` and nothing selected it builds nothing.
+// `need` names the command when it needs a C compiler, which is looked for
+// once there is something to build.
+fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: Str) -> Result[Built, Int] {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
     // a build writes limen.lock; check and caps only read it
     let mut git = cx.git
     git.write_lock = true
-    let f = match load(err, fs, cx.place, file, git) {
-        Ok(f) => f,
-        Err(code) => {
-            return code
-        },
-    }
+    let f = load(err, fs, cx.place, file, git)?
     if !f.errors.is_empty() {
         if m.json {
             out.print(diag.list_to_json(f.errors, f.files))
         } else {
             report(err, f)
         }
-        return 1
+        return Err(1)
     }
     // a build records the C libraries of trusted dependencies in
     // limen.lock; `check` and `caps` only read it
@@ -650,58 +709,73 @@ fn build(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode) -> Int {
     })
     let listed = if m.for_test { listed_tests(f.loaded.items, m) } else { [] }
     if m.for_test && listed.is_empty() {
-        return 0
+        return Ok(Built { path: "", listed, items: f.loaded.items, files: f.files })
     }
     if m.tests && !m.for_test && !has(|d| d.test.is_some()) {
         out.print("no tests")
-        return 0
+        return Err(0)
     }
     if !m.tests && !has(|d| d.name == "main") {
         err.print("error: no `main` function")
-        return 1
+        return Err(1)
     }
     let c = match f.checked {
         Some(c) => c,
         None => {
-            return 1
+            return Err(1)
         },
+    }
+    let n = native.setting(env, cx.place)
+    if need != "" && !has_cc(fs, cx.place, n) {
+        return Err(need_cc(err, n, need))
     }
     let exe = m.target ?? default_output(file)
     // a development build marks Limen lines in its C
     let c_text = c_source(c, f.files, sources.runtime(), m.tests, m.dev, m.profile, m.coverage)
     if m.emit_c {
         return match fs.write(cx.place.locate(exe + ".c"), c_text) {
-            Ok(_) => 0,
+            Ok(_) => Err(0),
             Err(e) => {
                 err.print("limen: cannot write {exe}.c: {e}")
-                2
+                Err(2)
             },
         }
     }
-    let n = native.setting(env, cx.place)
     let builder = native.Builder { setting: n, exec, fs, dev: m.dev, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls() }
-    let built = if m.for_run {
+    let made = if m.for_run {
         builder.run_build(c_text, ffi.libs(c.items), exe, "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}")
     } else {
         builder.build(c_text, ffi.libs(c.items), exe).map(|_| exe)
     }
-    match built {
+    match made {
         Ok(path) => {
             n.remove_c(fs, exe)
-            if m.for_run {
-                out.print(path)
-            }
-            for l in listed {
-                out.print(l)
-            }
-            0
+            Ok(Built { path, listed, items: f.loaded.items, files: f.files })
         },
         Err(msg) => {
             err.write(msg)
             err.print("limen: the C compiler failed (this is a bug in limen)")
-            1
+            Err(1)
         },
     }
+}
+
+// Whether the C compiler a native build uses is there: CC, or `cc`, as a
+// path or found through PATH.
+fn has_cc(fs: Fs, place: disk.Place, n: native.Setting) -> Bool {
+    let name = n.cc()
+    if name.contains("/") {
+        return fs.exists(place.locate(name)) && !fs.is_dir(place.locate(name))
+    }
+    n.var("PATH").split(":").filter(|d| d != "").any(|d| {
+        let p = place.locate(paths.concat(d, name))
+        fs.exists(p) && !fs.is_dir(p)
+    })
+}
+
+fn need_cc(err: Stderr, n: native.Setting, what: Str) -> Int {
+    err.print("limen: {what} needs a C compiler, and `{n.cc()}` is not on the PATH: install one or set CC")
+    2
 }
 
 // `fmt FILE...`: each file in the canonical style (selfhost/fmt.lmn), on
@@ -850,4 +924,493 @@ fn eval_cmd(cx: Ctx, root: Root, file: Str, args: List[Str]) -> Int {
 fn c_source(c: typecheck.Checked, files: List[diag.Source], runtime: Str, tests: Bool, dev: Bool, profile: Bool, coverage: Bool) -> Str {
     let (prog, ro) = lower.lower_program(c.prelude, c.items, c.cx, c.state, tests, dev, profile)
     cgen.program(ro, files, own.program(pure.cse(prog)), runtime, coverage)
+}
+
+// ---------- run, test, new: what bin/main.ml did ----------
+
+// `--interp` ran the OCaml interpreter, deprecated in 0.9 and gone since.
+fn interp_gone(err: Stderr) -> Int {
+    err.print("limen: --interp is gone: run and test build native programs (with no C compiler, run interprets the program as `limen eval` does)")
+    2
+}
+
+// The grants a command line gives, as `KIND=VALUE`, `seed=N` and
+// `no-sandbox`, and the other arguments; Err is the usage error.
+fn split_grants(args: List[Str]) -> Result[(List[Str], List[Str]), Str] {
+    let mut gs: List[Str] = []
+    let mut others: List[Str] = []
+    let mut i = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--grant" {
+            if i + 1 >= args.len() {
+                return Err("--grant needs a value")
+            }
+            gs.push(args[i + 1])
+            i = i + 2
+        } else if a == "--seed" && i + 1 < args.len() {
+            gs.push("seed=" + args[i + 1])
+            i = i + 2
+        } else {
+            if a == "--no-sandbox" {
+                gs.push("no-sandbox")
+            } else {
+                others.push(a)
+            }
+            i = i + 1
+        }
+    }
+    Ok((gs, others))
+}
+
+// Check the grants before anything is built, as bin/main.ml's
+// parse_grants does: the usage error for a bad one, else the C libraries
+// the foreign grants name.
+fn check_grants(fs: Fs, place: disk.Place, gs: List[Str]) -> Result[List[Str], Str] {
+    let mut foreign: List[Str] = []
+    for a in gs {
+        let (kind, v) = match a.index_of("=") {
+            Some(i) => (a.slice(0, i), a.slice(i + 1, a.len())),
+            None => {
+                if a == "no-sandbox" {
+                    continue
+                }
+                return Err("unknown grant `{a}`")
+            },
+        }
+        if kind == "net" || kind == "listen" {
+            if !package.host_grant_ok(v) {
+                return Err("{kind} grant `{v}`: a port is a decimal number from 0 to 65535")
+            }
+        } else if kind == "fs" {
+            let dir = if v.ends_with(":ro") { v.slice(0, v.len() - 3) } else { v }
+            let at = place.locate(dir)
+            if !fs.exists(at) {
+                return Err("fs grant: no such directory " + dir)
+            }
+            if !fs.is_dir(at) {
+                return Err("fs grant: not a directory " + dir)
+            }
+        } else if kind == "env" {
+        } else if kind == "exec" {
+            if !package.exec_grant_ok(v) {
+                return Err("exec grant: write PROGRAM, or PROGRAM ARGS|ARGS... with no empty prefix and not for *")
+            }
+        } else if kind == "foreign" {
+            // one library, or several separated by commas: foreign=z,sqlite3
+            let libs = v.split(",")
+            if libs.contains("") {
+                return Err("foreign grant: name C libraries, as in foreign=z or foreign=z,sqlite3")
+            }
+            foreign = foreign + libs
+        } else if kind == "seed" {
+            if v.parse_int().is_none() {
+                return Err("--seed needs an integer")
+            }
+        } else {
+            return Err("unknown grant `{a}`")
+        }
+    }
+    Ok(foreign)
+}
+
+// The [grants] of the program's limen.toml, as `--grant` values. They come
+// first, so flags add to them (and a --grant fs=... replaces the fs one).
+fn toml_grants(cx: Ctx, file: Str) -> Result[List[Str], Int] {
+    let toml = match loader.find_manifest(cx.fs, cx.place, file) {
+        Some(t) => t,
+        None => {
+            return Ok([])
+        },
+    }
+    let src = cx.fs.read(cx.place.locate(toml)) ?? ""
+    match package.parse(0, toml, src) {
+        Ok(m) => Ok(m.grants.map(|g| g.0 + "=" + g.1)),
+        Err(d) => {
+            cx.err.write(d.render([diag.Source { path: toml, text: src }]) + "\n")
+            cx.err.print(count(1, "error"))
+            Err(1)
+        },
+    }
+}
+
+// `run FILE [grants] [-- ARGS]`: build the program for development (kept
+// in the cache) and become it, with the grants and ARGS. With no C
+// compiler, the program is interpreted as `eval` does.
+fn run_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
+    let err = cx.err
+    // arguments after `--` go to the program, as `root.args()`
+    let mut rest: List[Str] = []
+    let mut prog_args: List[Str] = []
+    let mut cut = false
+    for a in args {
+        if cut {
+            prog_args.push(a)
+        } else if a == "--" {
+            cut = true
+        } else {
+            rest.push(a)
+        }
+    }
+    let (gs, rest) = match split_grants(rest) {
+        Ok(x) => x,
+        Err(m) => {
+            return die_usage(err, m)
+        },
+    }
+    if rest.contains("--interp") {
+        return interp_gone(err)
+    }
+    let profile = rest.contains("--profile")
+    // --native is the default now, and still accepted
+    let files = rest.filter(|a| a != "--native" && a != "--profile")
+    if files.len() != 1 || files[0] == "" || files[0].starts_with("-") {
+        return die_usage(err, "run needs exactly one FILE")
+    }
+    let file = files[0]
+    let n = native.setting(root.env, cx.place)
+    if !has_cc(cx.fs, cx.place, n) {
+        err.print("limen: no C compiler (`{n.cc()}`), so the program is interpreted, as `limen eval` does")
+        return eval_cmd(cx, root, file, prog_args)
+    }
+    let toml = match toml_grants(cx, file) {
+        Ok(g) => g,
+        Err(code) => {
+            return code
+        },
+    }
+    let gs = toml + gs
+    match check_grants(cx.fs, cx.place, gs) {
+        Ok(libs) if !libs.is_empty() => err.print("limen: warning: --grant foreign={libs.join(",")} is full access: C code can do anything this process can, past every other grant"),
+        Ok(_) => {},
+        Err(m) => {
+            return die_usage(err, m)
+        },
+    }
+    // one fs grant: a --grant fs=... flag replaces limen.toml's
+    let fs_grants = gs.filter(|g| g.starts_with("fs="))
+    let gs = gs.filter(|g| !g.starts_with("fs=")) + fs_grants.take(1).map(|_| fs_grants[fs_grants.len() - 1])
+    let m = Mode { target: Some(scratch(cx, root.env, root.rand, "limen-native-") + "/program"), dev: true, emit_c: false, tests: false, profile, coverage: false, for_run: true, for_test: false, bench: false, pattern: None, json: false }
+    let b = match built(cx, root.exec, root.env, root.rand, file, m, "") {
+        Ok(b) => b,
+        Err(code) => {
+            return code
+        },
+    }
+    let flags = gs.flat_map(|g| if g == "no-sandbox" { ["--no-sandbox"] } else if g.starts_with("seed=") { ["--seed", g.slice(5, g.len())] } else { ["--grant", g] })
+    match root.exec.replace(b.path, flags + ["--"] + prog_args) {
+        Ok(_) => 0,
+        Err(e) => {
+            err.print("limen: cannot run {b.path}: {e}")
+            2
+        },
+    }
+}
+
+// A new directory under TMPDIR (as OCaml's Filename.temp_dir makes them),
+// as an absolute path. A build that runs from the cache leaves it empty.
+fn scratch(cx: Ctx, env: Env, rand: Rand, prefix: Str) -> Str {
+    let tmp = env.get("TMPDIR") ?? ""
+    let tmp = if tmp == "" { "/tmp" } else { tmp }
+    let mut dir = tmp
+    for _ in 0..<100 {
+        dir = paths.concat(tmp, prefix + "{rand.int(0, 1 << 30)}")
+        let at = cx.place.locate(dir)
+        if cx.fs.make_dir(at).is_ok() {
+            return cx.fs.full_path(at) ?? dir
+        }
+    }
+    dir
+}
+
+// Remove `dir` and what is in it; links are removed, never followed.
+fn remove_tree(fs: Fs, dir: Str) {
+    match fs.read_link(dir) {
+        Ok(_) => {
+            let _ = fs.remove(dir)
+            return
+        },
+        Err(_) => {},
+    }
+    if fs.is_dir(dir) {
+        for n in fs.list(dir) ?? [] {
+            remove_tree(fs, paths.concat(dir, n))
+        }
+    }
+    let _ = fs.remove(dir)
+}
+
+struct TestOpts {
+    // (budget in nanoseconds, fixed count or 0)
+    bench: Option[(Int, Int)],
+    pattern: Option[Str],
+    json: Bool,
+    coverage: Bool,
+}
+
+// `--bench-time`: `1s`, `500ms`, `2m`, or `100x` for an exact count.
+fn parse_bench_time(s: Str) -> Result[(Int, Int), Str] {
+    let bad = "bad --bench-time " + s
+    let num = |k: Str| match k.parse_float() {
+        Some(f) if f > 0.0 => Ok(f),
+        _ => Err(bad),
+    }
+    let cut = |n: Int| s.slice(0, s.len() - n)
+    if s.ends_with("x") {
+        match cut(1).parse_int() {
+            Some(n) if n > 0 && !cut(1).contains(" ") => Ok((0, n)),
+            _ => Err(bad),
+        }
+    } else if s.ends_with("ms") {
+        Ok(((num(cut(2))? * 1000000.0).to_int(), 0))
+    } else if s.ends_with("s") {
+        Ok(((num(cut(1))? * 1000000000.0).to_int(), 0))
+    } else if s.ends_with("m") {
+        Ok(((num(cut(1))? * 60000000000.0).to_int(), 0))
+    } else {
+        Err("--bench-time takes a duration such as 1s or 200ms, or a count such as 100x, not " + s)
+    }
+}
+
+fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
+    let err = cx.err
+    let mut file: Option[Str] = None
+    let mut o = TestOpts { bench: None, pattern: None, json: false, coverage: false }
+    let mut i = 0
+    while i < args.len() {
+        let a = args[i]
+        let more = i + 1 < args.len()
+        if a == "--native" {
+        } else if a == "--interp" {
+            return interp_gone(err)
+        } else if a == "--bench" {
+            o.bench = Some(o.bench ?? (1000000000, 0))
+        } else if a == "--bench-time" && more {
+            o.bench = match parse_bench_time(args[i + 1]) {
+                Ok(b) => Some(b),
+                Err(m) => {
+                    return die_usage(err, m)
+                },
+            }
+            i = i + 1
+        } else if a == "--run" && more {
+            o.pattern = Some(args[i + 1])
+            i = i + 1
+        } else if a == "--json" {
+            o.json = true
+        } else if a == "--coverage" {
+            o.coverage = true
+        } else if a == "--bench-time" || a == "--run" {
+            return die_usage(err, "--bench-time and --run need a value")
+        } else if a.len() > 1 && a.starts_with("-") {
+            return die_usage(err, "unknown test option " + a)
+        } else if file.is_none() {
+            file = Some(a)
+        } else {
+            return die_usage(err, "test takes one FILE")
+        }
+        i = i + 1
+    }
+    match file {
+        Some(f) => test_cmd(cx, root, f, o),
+        None => die_usage(err, "test needs a FILE"),
+    }
+}
+
+// How a test or benchmark ended: its message and where, from the panic it
+// printed.
+fn failure(text: Str) -> (Str, Str) {
+    let lines = text.split("\n")
+    let first = lines.get(0) ?? ""
+    let msg = if first.starts_with("panic: ") { first.slice(7, first.len()) } else if first != "" { first } else { "crashed" }
+    let second = (lines.get(1) ?? "").trim()
+    let at = if second.starts_with("-->") { second.slice(3, second.len()).trim() } else { "" }
+    (msg, at)
+}
+
+struct BenchResult {
+    iters: Int,
+    ns: Int,
+    allocs: Int,
+}
+
+// The time a test took, as bin/main.ml's fmt_secs prints it.
+fn fmt_ms(ms: Int) -> Str {
+    if ms < 1000 { "{ms}ms" } else { (ms.to_float() / 1000.0).to_fixed(2) + "s" }
+}
+
+fn ns_per_op(b: BenchResult) -> Str {
+    let v = b.ns.to_float() / b.iters.max(1).to_float()
+    if v < 10.0 { v.to_fixed(2) } else if v < 100.0 { v.to_fixed(1) } else { v.to_fixed(0) }
+}
+
+fn pad_left(s: Str, w: Int) -> Str {
+    spaces(w - s.len()) + s
+}
+
+// `test FILE`: build the test binary (with --bench the benchmarks too)
+// and run each selected test in a process of its own, a test that takes
+// Fs with a fresh directory granted; then the report, as text or JSON, and
+// with --coverage the lines the tests ran.
+fn test_cmd(cx: Ctx, root: Root, file: Str, o: TestOpts) -> Int {
+    if o.coverage && o.bench.is_some() {
+        return die_usage(cx.err, "--coverage builds the tests to count lines: leave out --bench")
+    }
+    let start = root.clock.now_ms()
+    let dir = scratch(cx, root.env, root.rand, "limen-native-")
+    let m = Mode { target: Some(dir + "/program"), dev: o.bench.is_none(), emit_c: false, tests: true, profile: false, coverage: o.coverage, for_run: false, for_test: true, bench: o.bench.is_some(), pattern: o.pattern, json: o.json }
+    let b = built(cx, root.exec, root.env, root.rand, file, m, "test")
+    let code = match b {
+        Ok(b) => run_tests(cx, root, o, b, start),
+        Err(code) => code,
+    }
+    remove_tree(cx.fs, cx.place.locate(dir))
+    code
+}
+
+fn run_tests(cx: Ctx, root: Root, o: TestOpts, b: Built, start: Int) -> Int {
+    let (out, clock) = (cx.out, root.clock)
+    if b.listed.is_empty() {
+        if o.json {
+            out.print("\{\"tests\":[],\"benches\":[],\"passed\":0,\"failed\":0}")
+        } else {
+            out.print(if o.pattern.is_none() { "no tests" } else { "no tests match" })
+        }
+        return 0
+    }
+    let mut ran: Map[Str, Bool] = map()
+    let mut tests: List[(Str, Result[(), (Str, Str)], Int)] = []
+    for t in b.listed.filter(|t| !t.bench) {
+        let t0 = clock.now_ms()
+        let (code, text) = run_binary(cx, root, b.path, ["{t.index}"], t.takes_fs, o.coverage, mut ran)
+        let ms = clock.now_ms() - t0
+        tests.push((t.name, if code == 0 { Ok(()) } else { Err(failure(text)) }, ms))
+    }
+    let mut benches: List[(Str, Result[BenchResult, (Str, Str)])] = []
+    let (budget, fixed) = o.bench ?? (0, 0)
+    if o.bench.is_some() {
+        for t in b.listed.filter(|t| t.bench) {
+            let (code, text) = run_binary(cx, root, b.path, ["bench", "{t.index}", "{budget}", "{fixed}"], t.takes_fs, o.coverage, mut ran)
+            let p = "limen-bench: "
+            let r = text.split("\n").find(|l| l.starts_with(p)).map(|l| l.slice(p.len(), l.len()))
+            benches.push((t.name, match r {
+                Some(r) if code == 0 => match r.split(" ").map(|w| w.parse_int()) {
+                    [Some(iters), Some(ns), Some(allocs)] => Ok(BenchResult { iters, ns, allocs }),
+                    _ => Err(("bad benchmark report: " + r, "")),
+                },
+                _ => Err(failure(text)),
+            }))
+        }
+    }
+    let total = clock.now_ms() - start
+    let failed = tests.count(|t| t.1.is_err()) + benches.count(|t| t.1.is_err())
+    let passed = tests.len() + benches.len() - failed
+    let report = if o.coverage { Some(coverage.report(b.items, b.files, ran)) } else { None }
+    let secs = |ms: Int| "{ms.to_float() / 1000.0}"
+    if o.json {
+        let fail_fields = |e: (Str, Str)| ",\"ok\":false,\"message\":{diag.jstr(e.0)}" + if e.1 == "" { "" } else { ",\"where\":{diag.jstr(e.1)}" }
+        let ts = tests.map(|t| "\{\"name\":{diag.jstr(t.0)}" + match t.1 {
+            Ok(_) => ",\"ok\":true",
+            Err(e) => fail_fields(e),
+        } + ",\"seconds\":{secs(t.2)}}")
+        let bs = benches.map(|t| "\{\"name\":{diag.jstr(t.0)}" + match t.1 {
+            Ok(r) => ",\"ok\":true,\"iterations\":{r.iters},\"ns_per_op\":{r.ns.to_float() / r.iters.max(1).to_float()},\"allocs_per_op\":{r.allocs / r.iters.max(1)}",
+            Err(e) => fail_fields(e),
+        } + "}")
+        let cov_json = match report {
+            Some(r) => ",\"coverage\":" + coverage.to_json(r),
+            None => "",
+        }
+        out.print("\{\"tests\":[{ts.join(",")}],\"benches\":[{bs.join(",")}],\"passed\":{passed},\"failed\":{failed},\"seconds\":{secs(total)}{cov_json}}")
+    } else {
+        let fail = |name: Str, e: (Str, Str)| {
+            out.write("FAIL  {name}\n      {e.0}\n")
+            if e.1 != "" {
+                out.write("      --> {e.1}\n")
+            }
+        }
+        for (name, r, ms) in tests {
+            match r {
+                Ok(_) => out.write("ok    {name} ({fmt_ms(ms)})\n"),
+                Err(e) => fail(name, e),
+            }
+        }
+        let width = benches.fold(0, |w, t| w.max(t.0.len()))
+        for (name, r) in benches {
+            match r {
+                Ok(x) => out.write("bench {name}{spaces(width - name.len())} {pad_left("{x.iters}", 12)} {pad_left(ns_per_op(x), 12)} ns/op {pad_left("{x.allocs / x.iters.max(1)}", 8)} allocs/op\n"),
+                Err(e) => fail(name, e),
+            }
+        }
+        let count_of = |n: Int, what: Str| "{n} {what}{if n == 1 { "" } else if what == "bench" { "es" } else { "s" }}"
+        out.write("{count_of(tests.len(), "test")}{if benches.is_empty() { "" } else { ", " + count_of(benches.len(), "bench") }}, {failed} failed ({fmt_ms(total)})\n")
+        match report {
+            Some(r) => out.write(coverage.to_text(r)),
+            None => {},
+        }
+    }
+    if failed == 0 { 0 } else { 1 }
+}
+
+// Run the test binary `exe` with `args` (plus an fs grant to a fresh
+// directory when the test takes Fs), its stdout passed on: its exit status
+// and stderr, without the coverage lines, which go to `ran`.
+fn run_binary(cx: Ctx, root: Root, exe: Str, args: List[Str], takes_fs: Bool, coverage: Bool, mut ran: Map[Str, Bool]) -> (Int, Str) {
+    let dir = if takes_fs { Some(scratch(cx, root.env, root.rand, "limen-test-")) } else { None }
+    let grant = match dir {
+        Some(d) => ["--grant", "fs=" + d],
+        None => [],
+    }
+    let r = root.exec.run(exe, args + grant)
+    match dir {
+        Some(d) => remove_tree(cx.fs, cx.place.locate(d)),
+        None => {},
+    }
+    let p = match r {
+        Ok(p) => p,
+        Err(e) => {
+            return (1, "{e}")
+        },
+    }
+    cx.out.write(p.stdout)
+    if !coverage {
+        return (p.code, p.stderr)
+    }
+    let cov = "limen-coverage: "
+    let mut kept: List[Str] = []
+    for l in p.stderr.split("\n") {
+        if !l.starts_with(cov) {
+            kept.push(l)
+            continue
+        }
+        let rest = l.slice(cov.len(), l.len())
+        match rest.index_of(" ") {
+            Some(k) if rest.slice(0, k).parse_int().is_some() => {
+                ran["{rest.slice(k + 1, rest.len())}\n{rest.slice(0, k)}"] = true
+            },
+            _ => {},
+        }
+    }
+    (p.code, kept.join("\n"))
+}
+
+// `new [--web] DIR`
+fn new_cmd(cx: Ctx, args: List[Str]) -> Int {
+    let web = args.contains("--web")
+    let rest = args.filter(|a| a != "--web")
+    if rest.len() != 1 || (rest[0] != "" && rest[0].starts_with("-")) {
+        return die_usage(cx.err, "new takes a DIR, and optionally --web")
+    }
+    let dir = rest[0]
+    match scaffold.create(cx.fs, cx.place, web, dir) {
+        Ok(_) => {
+            let main = paths.concat(dir, "main.lmn")
+            cx.out.write("created {dir}{if web { ", a website" } else { "" }}\n\n  limen run {main}\n  limen test {main}\n")
+            0
+        },
+        Err(m) => {
+            cx.err.print("limen: " + m)
+            1
+        },
+    }
 }

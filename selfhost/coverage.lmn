@@ -1,0 +1,219 @@
+// `limen test --coverage`: which lines of the program's own code its tests
+// ran, as src/coverage.ml reports them. A line counts when a statement or a
+// block's value starts on it; the test binary, built with coverage, says
+// which of those places ran (`limen-coverage: OFFSET FILE` lines on stderr).
+// Test functions, foreign ones and the standard library are left out.
+use ast
+use diag
+
+pub struct File {
+    path: Str,
+    lines: Int,
+    ran: Int,
+    missed: List[Int],
+}
+
+// Where every statement and block value of `items`' non-test functions
+// starts, as (file, offset), in files that are the program's own.
+fn coverable(items: List[ast.Item], files: List[diag.Source]) -> List[(Int, Int)] {
+    let mut out: List[(Int, Int)] = []
+    for i in items {
+        match i {
+            // the functions the compiler writes (`json.to$4`) are not the program's
+            IFn(d) if d.test.is_none() && d.foreign.is_none() && !d.name.contains("$") && !files[d.span.file].path.starts_with("<") => block(mut out, d.body),
+            _ => {},
+        }
+    }
+    out
+}
+
+fn add(mut out: List[(Int, Int)], sp: ast.Span) {
+    out.push((sp.file, sp.lo))
+}
+
+fn block(mut out: List[(Int, Int)], b: ast.Block) {
+    for s in b.stmts {
+        add(mut out, s.span)
+        match s.desc {
+            SLet(_, _, _, _, e) | SExpr(e) | SLetPat(_, e) => expr(mut out, e),
+            SAssign(a, v) => {
+                expr(mut out, a)
+                expr(mut out, v)
+            },
+            SReturn(e) => match e {
+                Some(x) => expr(mut out, x),
+                None => {},
+            },
+            SWhile(c, body) => {
+                expr(mut out, c)
+                block(mut out, body)
+            },
+            SFor(_, _, e, body) | SForPat(_, e, body) => {
+                expr(mut out, e)
+                block(mut out, body)
+            },
+            SBreak | SContinue => {},
+            SDefer(body) => block(mut out, body),
+        }
+    }
+    match b.tail {
+        Some(e) => {
+            add(mut out, e.span)
+            expr(mut out, e)
+        },
+        None => {},
+    }
+}
+
+fn opt(mut out: List[(Int, Int)], e: Option[ast.Expr]) {
+    match e {
+        Some(x) => expr(mut out, x),
+        None => {},
+    }
+}
+
+fn expr(mut out: List[(Int, Int)], e: ast.Expr) {
+    match e.desc {
+        EInt(_) | EFloat(_) | EBool(_) | EUnit | EVar(_) => {},
+        EStr(parts) => {
+            for p in parts {
+                match p {
+                    SPExpr(x) => expr(mut out, x),
+                    SPLit(_) => {},
+                }
+            }
+        },
+        EList(es) => {
+            for x in es {
+                expr(mut out, x)
+            }
+        },
+        EBin(_, a, b) | EIndex(a, b) | EPipe(a, b) => {
+            expr(mut out, a)
+            expr(mut out, b)
+        },
+        EUn(_, a) | EField(a, _, _) | EClosure(_, a) | EDyn(a, _) | ENamed(_, _, a) | EMut(a) => expr(mut out, a),
+        ECall(c, args) => {
+            expr(mut out, c)
+            for x in args {
+                expr(mut out, x)
+            }
+        },
+        EMethod(r, _, _, args) => {
+            expr(mut out, r)
+            for x in args {
+                expr(mut out, x)
+            }
+        },
+        ETry(a, c) => {
+            expr(mut out, a)
+            opt(mut out, c)
+        },
+        EIf(c, b, els) => {
+            expr(mut out, c)
+            block(mut out, b)
+            opt(mut out, els)
+        },
+        EMatch(s, arms) => {
+            expr(mut out, s)
+            for a in arms {
+                opt(mut out, a.guard)
+                expr(mut out, a.body)
+            }
+        },
+        EBlock(b) => block(mut out, b),
+        EStruct(_, _, fs) => {
+            for f in fs {
+                expr(mut out, f.value)
+            }
+        },
+        EGroup(_, _, d, b) => {
+            match d {
+                Some(dl) => {
+                    expr(mut out, dl.clock)
+                    expr(mut out, dl.ms)
+                },
+                None => {},
+            }
+            block(mut out, b)
+        },
+        ESelect(arms) => {
+            for a in arms {
+                match a.op {
+                    SelRecv(_, c) => expr(mut out, c),
+                    SelSend(c, x) | SelAfter(c, x) => {
+                        expr(mut out, c)
+                        expr(mut out, x)
+                    },
+                    SelDefault => {},
+                }
+                opt(mut out, a.guard)
+                expr(mut out, a.body)
+            }
+        },
+        EWith(b, fs) => {
+            expr(mut out, b)
+            for f in fs {
+                expr(mut out, f.value)
+            }
+        },
+        ESafe(b, _, rest) => {
+            expr(mut out, b)
+            expr(mut out, rest)
+        },
+    }
+}
+
+// Per file: its coverable lines, how many ran, and the lines that did not.
+// `ran` holds "FILE\nOFFSET" for each place that ran.
+pub fn report(items: List[ast.Item], files: List[diag.Source], ran: Map[Str, Bool]) -> List[File] {
+    let mut by_file: Map[Str, List[(Int, Bool)]] = map()
+    for (f, off) in coverable(items, files) {
+        let path = files[f].path
+        let line = diag.line_col(files, f, off).0
+        let hit = ran.contains("{path}\n{off}")
+        if by_file.contains(path) {
+            by_file[path].push((line, hit))
+        } else {
+            by_file[path] = [(line, hit)]
+        }
+    }
+    by_file.keys().sort().map(|path| {
+        let entries = by_file.get(path) ?? []
+        // a line ran if any statement starting on it did
+        let lines = entries.map(|e| e.0).distinct().sort()
+        let ran_lines = entries.filter(|e| e.1).map(|e| e.0).distinct().sort()
+        let missed = lines.filter(|l| !ran_lines.contains(l))
+        File { path, lines: lines.len(), ran: lines.len() - missed.len(), missed }
+    })
+}
+
+// Runs of consecutive numbers, as `51-53, 88`.
+fn ranges(lines: List[Int]) -> Str {
+    let mut runs: List[(Int, Int)] = []
+    for x in lines {
+        let n = runs.len()
+        if n > 0 && runs[n - 1].1 + 1 == x {
+            runs[n - 1] = (runs[n - 1].0, x)
+        } else {
+            runs.push((x, x))
+        }
+    }
+    runs.map(|r| if r.0 == r.1 { "{r.0}" } else { "{r.0}-{r.1}" }).join(", ")
+}
+
+fn percent(f: File) -> Int {
+    if f.lines == 0 { 100 } else { 100 * f.ran / f.lines }
+}
+
+pub fn to_text(fs: List[File]) -> Str {
+    let total = fs.fold(0, |a, f| a + f.lines)
+    let ran = fs.fold(0, |a, f| a + f.ran)
+    let head = "coverage: {if total == 0 { 100 } else { 100 * ran / total }}% of {total} lines ran"
+    let rows = fs.map(|f| "  {f.path}: {percent(f)}% ({f.ran} of {f.lines}){if f.missed.is_empty() { "" } else { "; not run: " + ranges(f.missed) }}")
+    ([head] + rows).join("\n") + "\n"
+}
+
+pub fn to_json(fs: List[File]) -> Str {
+    "[" + fs.map(|f| "\{\"file\":{diag.jstr(f.path)},\"lines\":{f.lines},\"ran\":{f.ran},\"missed\":[{f.missed.map(|l| "{l}").join(",")}]}").join(",") + "]"
+}

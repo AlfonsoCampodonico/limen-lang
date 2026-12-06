@@ -57,7 +57,7 @@ fn in_fs(self: Setting, path: Str) -> Str {
     if self.place.root == "/" && !paths.is_relative(path) { path.slice(1, path.len()) } else { self.place.locate(path) }
 }
 
-fn var(self: Setting, name: Str) -> Str {
+pub fn var(self: Setting, name: Str) -> Str {
     self.vars.get(name) ?? ""
 }
 

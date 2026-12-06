@@ -47,7 +47,9 @@ let coverable (items : item list) : (string * int) list =
   and block (b : block) =
     List.iter
       (fun s ->
-        add s.sspan;
+        (* the checker's `let $argN = ...`, which keep named arguments in
+           written order, are not statements the program wrote *)
+        (match s.sdesc with SLet (_, n, _, _, _) when String.starts_with ~prefix:"$" n -> () | _ -> add s.sspan);
         match s.sdesc with
         | SLet (_, _, _, _, e) | SExpr e | SLetPat (_, e) -> expr e
         | SAssign (a, b) -> expr a; expr b
@@ -57,11 +59,14 @@ let coverable (items : item list) : (string * int) list =
         | SBreak | SContinue -> ()
         | SDefer b -> block b)
       b.stmts;
-    Option.iter (fun e -> add e.espan; expr e) b.tail
+    (* nor is the call such a block ends with *)
+    let written = not (List.exists (fun s -> match s.sdesc with SLet (_, n, _, _, _) -> String.starts_with ~prefix:"$" n | _ -> false) b.stmts) in
+    Option.iter (fun e -> if written then add e.espan; expr e) b.tail
   in
   List.iter
     (function
-      | IFn d when d.fn_test = None && d.fn_foreign = None && not (String.starts_with ~prefix:"<" d.fn_span.file) -> block d.fn_body
+      (* the functions the compiler writes (`json.to$4`) are not the program's *)
+      | IFn d when d.fn_test = None && d.fn_foreign = None && not (String.contains d.fn_name '$') && not (String.starts_with ~prefix:"<" d.fn_span.file) -> block d.fn_body
       | _ -> ())
     items;
   List.sort_uniq compare !out
