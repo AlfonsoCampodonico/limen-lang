@@ -146,6 +146,19 @@ fn main(root: Root) -> Int {
         ["run", ..rest] => run_cmd(cx, root, rest),
         ["test", ..rest] => test_args(cx, root, rest),
         ["new", ..rest] => new_cmd(cx, rest),
+        // the language server is the OCaml compiler's, installed beside
+        // limen as limen-lsp
+        ["lsp"] => {
+            let me = root.env.get("LIMEN_BIN") ?? ""
+            let lsp = if me == "" { "limen-lsp" } else { paths.concat(paths.dirname(me), "limen-lsp") }
+            match root.exec.replace(lsp, ["lsp"]) {
+                Ok(_) => 0,
+                Err(_) => {
+                    err.print("limen: the language server is limen-lsp, installed beside limen, and {lsp} cannot be started")
+                    2
+                },
+            }
+        },
         ["spec"] => {
             cx.out.write(sources.spec())
             0

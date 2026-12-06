@@ -4373,6 +4373,24 @@ bench "boom" {
     ok "cli-routed-beside" (code = 7 && read_file o = handed [ "check"; "a.lmn" ]) (read_file o);
     ignore (Sys.command ("rm -rf " ^ Filename.quote dir))
   end;
+  (* built with -DLIMEN_TOOL, as dev/compiler-c.sh builds `limen`, a program
+     reads every argument as its own, holds every file and variable, and
+     finds PWD, GIT_TERMINAL_PROMPT and LIMEN_BIN set *)
+  if selected "runtime-tool" then begin
+    let dir = Unix.realpath (Filename.temp_dir "limen-tool" "") in
+    let src = Filename.concat dir "t.lmn" in
+    Out_channel.with_open_bin src (fun oc ->
+        output_string oc
+          "fn main(root: Root) {\n    let e = |n: Str| root.env.get(n) ?? \"-\"\n    root.stdout.print(\"{root.args()} {root.fs.exists(e(\"PWD\").slice(1, e(\"PWD\").len()) + \"/t.lmn\")} {e(\"GIT_TERMINAL_PROMPT\")} {e(\"LIMEN_BIN\").ends_with(\"/t\")}\")\n}\n");
+    let q = Filename.quote in
+    let code =
+      Sys.command
+        (sprintf "cd %s && %s build --emit-c t.lmn -o t && %s -w -DLIMEN_TOOL -o t t.c -lm -lpthread && env -u PWD ./t --grant fs=x -- y > out 2>&1" (q dir) (q cli_exe) (Native.cc ()))
+    in
+    let o = read_file (Filename.concat dir "out") in
+    ok "runtime-tool" (code = 0 && o = "[\"--grant\", \"fs=x\", \"--\", \"y\"] true 0 true\n") o;
+    ignore (Sys.command ("rm -rf " ^ q dir))
+  end;
   (* a native build to run once gets a new directory, so what an earlier
      process with the same id left is not in its way, and leaves nothing *)
   if selected "cli-native-temp" then begin

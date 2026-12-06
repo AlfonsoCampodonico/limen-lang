@@ -1,17 +1,18 @@
 #!/bin/sh
-# Inside the release container: package _build's limen as a .deb (and a
-# tarball) for this architecture into /out, with limen-compiler built from
-# /out/limen-VERSION.c.gz (the self-hosted compiler as C) with only cc.
+# Inside the release container: package limen as a .deb (and a tarball)
+# for this architecture into /out: limen built from /out/limen-VERSION.c.gz
+# (the compiler written in Limen, as C) with only cc, and _build's OCaml
+# compiler as limen-lsp, which serves `limen lsp`.
 # VERSION comes from the env.
 set -e
 arch=$(dpkg --print-architecture)
 v="${VERSION:?set VERSION}"
 root=/tmp/pkg
 rm -rf "$root" && mkdir -p "$root/DEBIAN" "$root/usr/bin" "$root/usr/share/doc/limen"
-install -m 0755 /src/_build/default/bin/main.exe "$root/usr/bin/limen"
+install -m 0755 /src/_build/default/bin/main.exe "$root/usr/bin/limen-lsp"
+strip "$root/usr/bin/limen-lsp" || true
+sh /src/dev/compiler-c.sh bin "/out/limen-$v.c.gz" "$root/usr/bin/limen"
 strip "$root/usr/bin/limen" || true
-sh /src/dev/compiler-c.sh bin "/out/limen-$v.c.gz" "$root/usr/bin/limen-compiler"
-strip "$root/usr/bin/limen-compiler" || true
 cat > "$root/usr/share/doc/limen/copyright" <<COPY
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: limen
@@ -46,6 +47,6 @@ Description: small compiled language where I/O needs a capability
  so a C compiler is needed.
 CTL
 dpkg-deb --build --root-owner-group "$root" "/out/limen_${v}_${arch}.deb"
-mkdir -p "/tmp/limen-$v/bin" && cp "$root/usr/bin/limen" "$root/usr/bin/limen-compiler" "/tmp/limen-$v/bin/" && cp /src/LICENSE-MIT /src/LICENSE-APACHE "/tmp/limen-$v/"
+mkdir -p "/tmp/limen-$v/bin" && cp "$root/usr/bin/limen" "$root/usr/bin/limen-lsp" "/tmp/limen-$v/bin/" && cp /src/LICENSE-MIT /src/LICENSE-APACHE "/tmp/limen-$v/"
 tar -C /tmp -czf "/out/limen-$v-linux-$arch.tar.gz" "limen-$v"
 ls -la /out

@@ -1,18 +1,23 @@
 #!/bin/sh
 # The self-hosted compiler (selfhost/limen.lmn) as one C file, and that file
-# built with nothing but a C compiler.
+# built with nothing but a C compiler into `limen`, the command Limen ships.
 #   sh dev/compiler-c.sh c OUT.c          write the C (needs dune: the OCaml
 #                                         compiler emits it)
 #   sh dev/compiler-c.sh bin C_FILE EXE   build EXE from C_FILE (.c or .c.gz)
-#                                         with $CC (cc by default) and libm
+#                                         with $CC (cc by default) and libm,
+#                                         as `limen` (-DLIMEN_TOOL: every
+#                                         argument is its own, and it holds
+#                                         every file, variable and program)
 #   sh dev/compiler-c.sh check EXE C_FILE check EXE: it emits C_FILE again
 #                                         from selfhost/ (the fixed point),
 #                                         and builds and runs a program
 # The C is the same on every platform: the release writes it once
-# (limen-VERSION.c.gz) and builds each platform's limen-compiler from it.
+# (limen-VERSION.c.gz) and builds each platform's limen from it, which
+# hands `lsp` to the OCaml compiler installed beside it as limen-lsp.
 # `bin` and `check` need no OCaml, so a machine with only a C compiler can
 # build and check it. The flags are Native.command's (src/native.ml), so
-# the binary is the one `limen build selfhost/limen.lmn` gives.
+# but for -DLIMEN_TOOL the binary is the one `limen build selfhost/limen.lmn`
+# gives.
 set -e
 cd "$(dirname "$0")/.."
 
@@ -21,19 +26,11 @@ usage() {
   exit 2
 }
 
-# run EXE ARGS...: the compiler, granted what it reads and writes (this
-# repository and the scratch directory) and the programs a build runs. It is
-# code we ship, so the operating-system sandbox is off: on Linux a sandbox
-# with a writable directory over /usr leaves the C compiler unable to start.
+# run EXE ARGS...: limen, in this directory
 run() {
   exe=$1
   shift
-  PWD=$(pwd) "$exe" --no-sandbox --grant "fs=$(pwd)" \
-    --grant env=PWD --grant env=CC --grant env=PATH --grant env=HOME \
-    --grant env=LIMEN_CACHE --grant env=XDG_CACHE_HOME --grant env=DEVELOPER_DIR --grant env=LIMEN_OPENSSL \
-    --grant env=LIBRARY_PATH --grant env=CPATH --grant env=C_INCLUDE_PATH --grant env=SDKROOT --grant env=MACOSX_DEPLOYMENT_TARGET \
-    --grant "exec=${CC:-cc}" --grant exec=readlink --grant exec=pkg-config \
-    -- "$@"
+  "$exe" "$@"
 }
 
 case "$1" in
@@ -52,12 +49,12 @@ case "$1" in
       *.gz)
         tmp=$(mktemp -d)
         trap 'rm -rf "$tmp"' EXIT
-        gzip -dc "$src" > "$tmp/limen-compiler.c"
-        src=$tmp/limen-compiler.c
+        gzip -dc "$src" > "$tmp/limen.c"
+        src=$tmp/limen.c
         ;;
     esac
     [ -s "$src" ] || { echo "compiler-c.sh: no C at $2" >&2; exit 1; }
-    ${CC:-cc} -O3 -fwrapv -ffp-contract=off -fstack-clash-protection -fexceptions -w -o "$3" "$src" -lm
+    ${CC:-cc} -O3 -fwrapv -ffp-contract=off -fstack-clash-protection -fexceptions -w -DLIMEN_TOOL -o "$3" "$src" -lm
     ls -la "$3"
     ;;
   check)

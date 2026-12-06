@@ -345,7 +345,10 @@ kubeconfig.
   long-running and latency-bound and the self-hosted checker is about
   4 times slower (0.44 s against 0.10 s on the compiler itself). When
   those have moved, the Limen binary becomes `limen` and the OCaml one
-  only the language server.
+  only the language server (done: `run`, `test`, `new`, `spec` and
+  `explain` moved, `run` becoming the program with `Exec.replace`; a
+  release builds `bin/limen` from the C, which holds every grant itself
+  and hands `lsp` to the OCaml compiler beside it, `bin/limen-lsp`).
 - A playground and short videos beside the book. The playground is done
   (shipped early, in 0.8.1, at book.limen-lang.org/play): the self-hosted compiler builds to WebAssembly
   (`dev/wasm/build.sh`, about 1.6 MB gzipped) and runs in node and in a
