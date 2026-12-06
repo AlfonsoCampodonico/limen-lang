@@ -1,0 +1,95 @@
+// `limen new [--web] DIR`: a new project from the templates in
+// src/design/starter, with `__NAME__` replaced by the directory's name, as
+// src/scaffold.ml writes it. The web starter also gets the shared
+// stylesheet (with the site's fonts, which it serves itself), the mark and
+// the fonts.
+use disk
+use paths
+
+// The fonts, served by the app from /assets/fonts: no font service.
+fn font_faces() -> Str {
+    "/* The fonts are served by this site (assets/fonts, SIL Open Font License,
+   subset to Latin): no visitor's browser contacts a font service. */
+@font-face \{ font-family: \"Inter\"; src: url(\"/assets/fonts/Inter.woff2\") format(\"woff2\"); font-weight: 400 700; font-style: normal; font-display: swap; }
+@font-face \{ font-family: \"JetBrains Mono\"; src: url(\"/assets/fonts/JetBrainsMono-Regular.woff2\") format(\"woff2\"); font-weight: 400; font-style: normal; font-display: swap; }
+@font-face \{ font-family: \"JetBrains Mono\"; src: url(\"/assets/fonts/JetBrainsMono-Medium.woff2\") format(\"woff2\"); font-weight: 500; font-style: normal; font-display: swap; }
+
+"
+}
+
+fn valid_name(n: Str) -> Bool {
+    n != "" && n.bytes().all(|c| (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45 || c == 95)
+}
+
+fn starter(web: Bool) -> Map[Str, Bytes] {
+    if web { embed_dir("../src/design/starter/web") } else { embed_dir("../src/design/starter/plain") }
+}
+
+// The files of a new project called `name`: (path inside it, contents).
+fn files(web: Bool, name: Str) -> List[(Str, Str)] {
+    let start = starter(web)
+    let base = start.keys().map(|p| {
+        let s = (start.get(p) ?? bytes([])).to_str()
+        (p, if p.ends_with(".woff2") { s } else { s.replace("__NAME__", name) })
+    })
+    if !web {
+        return base
+    }
+    let fonts = embed_dir("../src/design/fonts")
+    base + [("assets/style.css", font_faces() + embed("../src/design/limen.css")), ("assets/logo.svg", embed("../src/design/logo.svg"))] + fonts.keys().map(|p| ("assets/fonts/" + p, (fonts.get(p) ?? bytes([])).to_str()))
+}
+
+// OCaml's Filename.basename, after one trailing `/` is cut.
+fn base_name(dir: Str) -> Str {
+    let d = if dir.ends_with("/") { dir.slice(0, dir.len() - 1) } else { dir }
+    let mut end = d.len()
+    while end > 1 && d.slice(end - 1, end) == "/" {
+        end = end - 1
+    }
+    let d = d.slice(0, end)
+    match d.last_index_of("/") {
+        Some(k) if d.len() > 1 => d.slice(k + 1, d.len()),
+        _ => d,
+    }
+}
+
+fn make_dirs(fs: Fs, d: Str) -> Result[(), IoError] {
+    if d == "" || d == "." || fs.exists(d) {
+        return Ok(())
+    }
+    make_dirs(fs, paths.dirname(d))?
+    fs.make_dir(d)
+}
+
+// Write a new project into `dir`, which must not exist or be empty.
+// Returns the paths written, or why not.
+pub fn create(fs: Fs, place: disk.Place, web: Bool, dir: Str) -> Result[List[Str], Str] {
+    let name = base_name(dir)
+    let at = place.locate(dir)
+    if !valid_name(name) {
+        return Err("{name}: a project's name is letters, digits, - and _")
+    }
+    if fs.exists(at) && !fs.is_dir(at) {
+        return Err(dir + " exists and is not a directory")
+    }
+    if fs.exists(at) && !(fs.list(at) ?? []).is_empty() {
+        return Err(dir + " is not empty")
+    }
+    let fs_list = files(web, name)
+    for (p, s) in fs_list {
+        let path = paths.concat(at, p)
+        match make_dirs(fs, paths.dirname(path)) {
+            Ok(_) => {},
+            Err(e) => {
+                return Err("{dir}: {e}")
+            },
+        }
+        match fs.write(path, s) {
+            Ok(_) => {},
+            Err(e) => {
+                return Err("{path}: {e}")
+            },
+        }
+    }
+    Ok(fs_list.map(|f| f.0))
+}

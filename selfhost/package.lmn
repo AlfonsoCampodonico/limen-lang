@@ -547,7 +547,7 @@ fn grant_port_ok(p: Str) -> Bool {
 // A net or listen grant: `*`, a host, or host:port with a decimal port; a
 // bracketed IPv6 address with or without one, or an unbracketed one whose
 // last group is not all digits (Caps.parse_entry).
-fn host_grant_ok(g: Str) -> Bool {
+pub fn host_grant_ok(g: Str) -> Bool {
     if g == "*" {
         return true
     }
@@ -573,7 +573,7 @@ fn host_grant_ok(g: Str) -> Bool {
 
 // An exec grant: a program alone, or a program (not `*`) and argument
 // prefixes, `git status|remote -v`, none of them empty (Caps.exec_entry).
-fn exec_grant_ok(g: Str) -> Bool {
+pub fn exec_grant_ok(g: Str) -> Bool {
     match g.index_of(" ") {
         None => true,
         Some(i) => {

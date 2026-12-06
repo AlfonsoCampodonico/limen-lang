@@ -4331,7 +4331,8 @@ bench "boom" {
         let code, o, _ = routed via args in
         ok ("cli-routed " ^ String.concat " " args) (code = 7 && o = handed args) (sprintf "%d %S" code o))
       [ [ "check"; "a.lmn" ]; [ "check"; "--json"; "a.lmn" ]; [ "caps"; "a.lmn"; "--json" ]; [ "build"; "a.lmn"; "-o"; "out"; "--emit-c" ]; [ "fmt"; "a.lmn" ]; [ "fmt"; "--check"; "a.lmn"; "b.lmn" ]; [ "fmt"; "a.lmn"; "--write" ]; [ "doc"; "a.lmn" ]; [ "doc"; "--std"; "--html"; "-o"; "out.html" ]; [ "doc"; "json"; "--all" ];
-        [ "search" ]; [ "search"; "two"; "words" ]; [ "add"; "color@1.2.0" ]; [ "index"; "entry" ]; [ "index"; "entry"; "dir" ] ];
+        [ "search" ]; [ "search"; "two"; "words" ]; [ "add"; "color@1.2.0" ]; [ "index"; "entry" ]; [ "index"; "entry"; "dir" ];
+        [ "explain"; "E0201" ]; [ "spec" ]; [ "new"; "proj" ]; [ "new"; "--web"; "proj" ]; [ "eval"; "a.lmn" ] ];
     let code, o, _ = routed via [ "mcp" ] in
     let want = sprintf "PWD=%s GIT_TERMINAL_PROMPT=0\nLIMEN_BIN=%s\n%s %s\n" dir (Unix.realpath cli_exe) (String.sub grants 0 (String.length grants - 3)) "--grant exec=/bin/sh -- mcp" in
     ok "cli-routed mcp" (code = 7 && o = want) (sprintf "%d %S" code o);
@@ -4348,8 +4349,13 @@ bench "boom" {
         let code, _, e = routed via args in
         ok ("cli-routed-usage " ^ String.concat " " args) (code = 2 && String.starts_with ~prefix e) e)
       [ ([ "doc"; "--all" ], "limen: doc needs a FILE"); ([ "doc"; "a.lmn"; "-o" ], "limen: -o needs a file"); ([ "doc"; "--bogus"; "a.lmn" ], "limen: unknown doc option --bogus") ];
-    let code, o, _ = routed via [ "explain"; "E0201" ] in
-    ok "cli-routed-other" (code = 0 && String.starts_with ~prefix:"E0201: " o) o;
+    (* run and test also run what they build, so they may run any program *)
+    let runs = String.sub grants 0 (String.length grants - 3) ^ " --grant exec=* --" in
+    List.iter
+      (fun args ->
+        let code, o, _ = routed via args in
+        ok ("cli-routed " ^ String.concat " " args) (code = 7 && o = sprintf "PWD=%s GIT_TERMINAL_PROMPT=0\n%s %s\n" dir runs (String.concat " " args)) (sprintf "%d %S" code o))
+      [ [ "run"; "a.lmn"; "--seed"; "1"; "--"; "x" ]; [ "test"; "a.lmn"; "--json" ]; [ "test"; "a.lmn"; "--coverage" ] ];
     Out_channel.with_open_bin (Filename.concat dir "a.lmn") (fun oc -> output_string oc "fn main() {}\n");
     let code, o, _ = routed "LIMEN_COMPILER=ocaml" [ "check"; "a.lmn" ] in
     ok "cli-routed-ocaml" (code = 0 && o = "ok\n") o;

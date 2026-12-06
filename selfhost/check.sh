@@ -294,7 +294,7 @@ times_out() {
 }
 compare_test_cmd() {
   ok=0
-  for flags in "" --json "--run e" "--run zzz" "--bench --bench-time 3x" "--bench --bench-time 3x --json"; do
+  for flags in "" --json "--run e" "--run zzz" "--bench --bench-time 3x" "--bench --bench-time 3x --json" --coverage "--coverage --json"; do
     (cd "$1" && LIMEN_CACHE="$out/cache-w" "$limen_abs" test "$2" $flags) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
     (cd "$1" && LIMEN_CACHE="$out/cache-g" routed test "$2" $flags) > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
     times_out "$out/want"
@@ -528,6 +528,29 @@ for args in "--std" "--std --all" "--std --html" "json list --all --html" "selfh
   same "doc $args" || bad=$((bad + 1))
 done
 echo "$((n - bad))/$n doc command lines give the same results"
+[ "$bad" -eq 0 ] || failed=1
+# spec, explain, and run, test and new stopped by their arguments
+n=0 bad=0
+for args in "spec" "explain E0302" "explain e0302" "explain X1" "run" "run a b" "run examples/hello.lmn --grant" "run examples/hello.lmn --grant net=h:99999" "run examples/hello.lmn --grant fs=missing" "run examples/hello.lmn --seed x" "run examples/hello.lmn --interp" "test" "test a b" "test a --zz" "test a --run" "test a --bench-time 0s" "test a --bench-time 5q" "test a --coverage --bench" "new" "new -x" "new a b"; do
+  n=$((n + 1))
+  "$limen_abs" $args > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+  routed $args > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+  same "$args" || bad=$((bad + 1))
+done
+# new: the files it writes, and a directory that is not empty
+for args in "new proj" "new --web proj/" "new proj" "new bad.name"; do
+  n=$((n + 1))
+  mkdir -p "$out/new-w" "$out/new-g"
+  (cd "$out/new-w" && "$limen_abs" $args) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+  (cd "$out/new-g" && routed $args) > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+  same "$args" || bad=$((bad + 1))
+  if ! diff -r "$out/new-w" "$out/new-g" > /dev/null; then
+    echo "FAIL $args: the files written differ"
+    bad=$((bad + 1))
+  fi
+  case "$args" in "new --web"*) rm -rf "$out/new-w" "$out/new-g" ;; esac
+done
+echo "$((n - bad))/$n spec, explain, run, test and new command lines give the same results"
 [ "$bad" -eq 0 ] || failed=1
 # every method, every tool, programs run and tested, every error code
 # explained, and lines that are not JSON, in one session
