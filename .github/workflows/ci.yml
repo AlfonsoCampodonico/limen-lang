@@ -167,18 +167,18 @@ jobs:
 
       - name: Write the C
         run: |
-          DUNE_ROOT=$PWD opam exec -- sh dev/compiler-c.sh c limen-compiler.c
-          gzip -9 -n limen-compiler.c
+          DUNE_ROOT=$PWD opam exec -- sh dev/compiler-c.sh c limen.c
+          gzip -9 -n limen.c
 
       - uses: actions/upload-artifact@v4
         with:
           name: compiler-c
-          path: limen-compiler.c.gz
+          path: limen.c.gz
           retention-days: 7
 
   # Building Limen needs only a C compiler: the C from the test job, built
-  # with cc and nothing else, must emit that same C from selfhost/ (the
-  # fixed point) and build and run a program.
+  # with cc and nothing else into `limen`, must emit that same C from
+  # selfhost/ (the fixed point) and build and run a program.
   from-c:
     needs: compiler-c
     strategy:
@@ -195,7 +195,7 @@ jobs:
           name: compiler-c
 
       - name: Build with only cc
-        run: sh dev/compiler-c.sh bin limen-compiler.c.gz limen-compiler
+        run: sh dev/compiler-c.sh bin limen.c.gz limen
 
       - name: Fixed point, check, build, run
-        run: sh dev/compiler-c.sh check limen-compiler limen-compiler.c.gz
+        run: sh dev/compiler-c.sh check limen limen.c.gz

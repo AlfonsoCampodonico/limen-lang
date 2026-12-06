@@ -6,7 +6,8 @@
 # Needs the tag v0.9.0 checked out with a clean tree, and the release notes
 # in dist-release/notes-0.9.0.md. It writes the self-hosted compiler as one
 # C file (dev/compiler-c.sh, limen-0.9.0.c.gz), builds Linux (linux.sh,
-# Docker), macOS (macos.sh), each with limen-compiler built from that C, and
+# Docker), macOS (macos.sh), each with limen built from that C (and the
+# OCaml compiler beside it as limen-lsp, for `limen lsp`), and
 # the playground's wasm (wasm.sh) into dist-release/, writes one
 # dist-release/SHA256SUMS over the eight built files, runs the macOS
 # binaries, then creates the GitHub release on the Homebrew tap,
@@ -95,10 +96,11 @@ got=$(cd "$d" && "$bin" run --no-sandbox hello.lmn) || die "limen run failed"
 got=$(cd "$d" && ./hello --no-sandbox) || die "the built program failed"
 [ "$got" = "hello, limen" ] || die "the built program printed: $got"
 echo "ok: run and build work"
-# limen-compiler, built from limen-$v.c.gz: it emits that C again, and
-# checks, builds and runs a program
-sh dev/compiler-c.sh check "$d/limen-$v/bin/limen-compiler" "$out/limen-$v.c.gz" \
-  || die "limen-compiler failed its check"
+[ -x "$d/limen-$v/bin/limen-lsp" ] || die "the macOS tarball has no limen-$v/bin/limen-lsp"
+# limen, built from limen-$v.c.gz: it emits that C again, and checks,
+# builds and runs a program
+sh dev/compiler-c.sh check "$bin" "$out/limen-$v.c.gz" \
+  || die "limen failed its check"
 
 step "formula"
 sha=$(cd "$out" && shasum -a 256 "limen-$v-macos-arm64.tar.gz" | cut -d' ' -f1)

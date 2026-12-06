@@ -241,8 +241,10 @@ OCaml compiler; about 19 MB) and builds it with nothing but a C compiler
 and libm (`bin C_FILE EXE`, `.c` or `.c.gz`, about a minute). `check EXE
 C_FILE` asks the binary to emit its own C from `selfhost/` again (it must
 be the C it was built from: the fixed point) and to check, build and run
-a program. A release ships the C as `limen-VERSION.c.gz` and, beside
-`bin/limen`, `bin/limen-compiler` built from it on each platform. CI writes
+a program. A release ships the C as `limen-VERSION.c.gz` and `bin/limen`
+built from it on each platform (with `-DLIMEN_TOOL`: it reads every
+argument as its own and holds every file, variable and program), and the
+OCaml compiler beside it as `bin/limen-lsp`, which `limen lsp` starts. CI writes
 the C on Linux and builds and checks it on Linux and macOS machines with no
 OCaml (the `compiler-c` and `from-c` jobs). The C is not in the repository:
 it is a build product, like the binaries.

@@ -150,11 +150,12 @@ let rec split_grants = function
 (* Every command but `lsp` (`run`, `test`, `check`, `caps`, `build`, `fmt`,
    `doc`, `new`, `spec`, `explain`, `mcp` and the package index commands)
    runs the compiler written in Limen
-   (selfhost/limen.lmn, shipped as `limen-compiler` beside `limen`, built
-   from its C by dev/compiler-c.sh) when there is one: next to this
+   (selfhost/limen.lmn) when there is one: `limen-compiler` next to this
    executable, links resolved, or where LIMEN_COMPILER names it.
-   LIMEN_COMPILER=ocaml, or no limen-compiler (a development build), keeps
-   them here. selfhost/check.sh holds the two to the same output, exit
+   LIMEN_COMPILER=ocaml, or no limen-compiler, keeps them here. That is a
+   development build's arrangement: a release installs the compiler
+   written in Limen as `limen` and this one as `limen-lsp`, which it
+   starts for `limen lsp`. selfhost/check.sh holds the two to the same output, exit
    status, --json, formatted text, MCP answers, and `run` and `test`
    results. *)
 let self_hosted () =
@@ -685,7 +686,7 @@ let () =
       routed args (fun () -> cmd_caps file (List.mem "--all" flags) (List.mem "--json" flags))
     | _ -> die_usage "caps takes one FILE, and optionally --all and --json")
   | [ "lsp" ] -> Lsp.serve ()
-  | "eval" :: _ as args -> routed args (fun () -> die_usage "eval needs the compiler written in Limen (limen-compiler)")
+  | "eval" :: _ as args -> routed args (fun () -> die_usage "eval needs the compiler written in Limen")
   | [ "mcp" ] as args -> routed args Mcp.serve
   | [ "spec" ] as args -> routed args (fun () -> print_string Spec_text.text)
   | "search" :: words as args -> routed args (fun () -> registry (fun () -> Registry.search words))
