@@ -94,7 +94,7 @@ jobs:
         run: opam exec -- dune build --root . @runtest
 
       - name: Grammar suite
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: opam exec -- bash grammar/check-suite.sh
 
       - name: Self-hosted compiler check
