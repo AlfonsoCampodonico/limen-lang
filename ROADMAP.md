@@ -421,10 +421,11 @@ of it breaks code, so it can land in a 1.x.
   Done: time zones. `time.zone(clock, "Europe/Madrid")` and
   `time.local_zone(clock)` read the system's database through the
   `Clock`, so they need no grant and show in `limen caps`;
-  `fixed_zone` and `utc` need no database. A local time that clocks
-  skipped or repeated is told apart, not guessed (`local_in` gives
-  `Once`, `Twice` or `Never`), and text carries its offset both ways
-  (`iso_in`, `parse_iso_at`, `parse_iso_in`).
+  `fixed_zone` and `utc` need no database, and a `TZ` that is a POSIX
+  rule (`UTC0`, as containers often set it) is read as one. A local
+  time that clocks skipped or repeated is told apart, not guessed
+  (`local_in` gives `Once`, `Twice` or `Never`), and text carries its
+  offset both ways (`iso_in`, `parse_iso_at`, `parse_iso_in`).
 - A `toml` module, reading and writing TOML into the same conversions
   `json` and `yaml` use (`@key`, `@encode`, `@decode`). Done: `toml`,
   all of TOML 1.0, checked against toml-test's cases in both backends.

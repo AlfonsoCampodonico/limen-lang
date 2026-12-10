@@ -468,15 +468,22 @@ pub fn zone(clock: Clock, name: Str) -> Result[Zone, IoError] {
 }
 
 // The zone the system is set to: the one the `TZ` variable names when it is
-// set, else `/etc/localtime`, and UTC on a system with neither (a bare
-// container). The zone's name is the database's ("Europe/Madrid") when the
+// set (a zone of the database, or a POSIX rule such as
+// "CET-1CEST,M3.5.0,M10.5.0/3" or "UTC0"; set but empty is UTC), else
+// `/etc/localtime`, and UTC on a system with neither (a bare container).
+// The zone's name is the database's ("Europe/Madrid") or the rule when the
 // system says it, else "Local".
 pub fn local_zone(clock: Clock) -> Result[Zone, IoError] {
     let name = clock.zone_name()
     if name == "UTC" {
         return Ok(utc())
     }
-    let data = clock.zone_data("")?
+    let data = match clock.zone_data("") {
+        Ok(d) => d,
+        Err(e) => {
+            return rule_zone(name) ?? Err(e)
+        },
+    }
     if data.len() == 0 {
         return Ok(utc())
     }
@@ -484,6 +491,19 @@ pub fn local_zone(clock: Clock) -> Result[Zone, IoError] {
         Ok(z) => Ok(z),
         Err(m) => Err(Failed(m)),
     }
+}
+
+// A zone from a POSIX TZ rule alone, as `TZ` may give one, named by it.
+fn rule_zone(rule: Str) -> Option[Result[Zone, IoError]] {
+    // an abbreviation of three or more letters, then the offset POSIX
+    // requires: "UTC0", not "UTC" or a zone's name
+    let (abbr, c) = read_abbr(Cursor { s: rule.bytes(), at: 0 })
+    let b = peek(c)
+    if abbr.len() < 3 || !((b >= 48 && b <= 57) || b == 43 || b == 45) {
+        return None
+    }
+    let r = parse_rule(rule)?
+    Some(Ok(Zone { name: rule, changes: [], kinds: [], offsets: [r.std_off], dst: [false], abbrs: [r.std_abbr], rule }))
 }
 
 // Reads `name` ("Europe/Madrid") from a zone database the program brings or

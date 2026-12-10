@@ -308,7 +308,7 @@ let grant_args (grants : grants) =
    one worker thread, so a task that blocked its thread would stall the rest.
    [k] gets Ok (exit status, stdout, stderr) or Error. [asan] adds to
    ASAN_OPTIONS (colon-separated, as ASan takes them). *)
-let run_native ?(grants = no_grants) ?(flags = []) ?modules ?feed ?asan name src k =
+let run_native ?(grants = no_grants) ?(flags = []) ?modules ?feed ?asan ?(env = "") name src k =
   let items, ds, _ = compile ?modules name src in
   if Diag.errors ds <> [] then k (Error "does not compile") else
   let exe = exe_path name in
@@ -316,7 +316,7 @@ let run_native ?(grants = no_grants) ?(flags = []) ?modules ?feed ?asan name src
   let o = exe ^ ".out" and e = exe ^ ".err" in
   let cmd = String.concat " " (List.map Filename.quote (exe :: args)) ^ sprintf " >%s 2>%s" (Filename.quote o) (Filename.quote e) in
   let asan_opts = "detect_leaks=0" ^ match asan with Some a -> ":" ^ a | None -> "" in
-  let env = sprintf "ASAN_OPTIONS=%s LIMEN_LEAKCHECK=1 " asan_opts in
+  let env = sprintf "%sASAN_OPTIONS=%s LIMEN_LEAKCHECK=1 " env asan_opts in
   let run_cmd = match feed with None -> env ^ cmd | Some f -> sprintf "(%s) | %sLIMEN_THREADS=1 %s" f env cmd in
   native_job ~flags:sanitize items exe run_cmd (function
     | Error m -> k (Error ("C compile failed:\n" ^ m))
@@ -335,9 +335,9 @@ let run_items name items k =
 
 (* [err]: what the program writes to stderr itself, before the leak check's
    line (a server's line for a handler that panicked) *)
-let check_native name ?grants ?modules ?feed ?asan ?(err = "") src ~want_out ~want_err_prefix =
+let check_native name ?grants ?modules ?feed ?asan ?env ?(err = "") src ~want_out ~want_err_prefix =
   if native_for name then
-    run_native ?grants ?modules ?feed ?asan name src (function
+    run_native ?grants ?modules ?feed ?asan ?env name src (function
       | Error m -> ok (name ^ "/native") false m
       | Ok (code, o, e) -> (
         ok (name ^ "/native") (o = want_out) (sprintf "stdout %S, want %S (stderr %S)" o want_out e);
@@ -13267,6 +13267,42 @@ Failed("time: no zone `Europe/Nowhere` in the system's zone database")
 |v} else "no zone database\n")
     ^ {v|true true
 |v});
+  (* the local zone as TZ sets it: a POSIX rule, which Linux containers
+     often give, set but empty (UTC), a name the database lacks, and names
+     of the database where the system has one *)
+  (let src = {v|use time
+
+fn main(root: Root) {
+    let out = root.stdout
+    let clock = root.clock
+    match time.local_zone(clock) {
+        Ok(z) => {
+            let p = time.DateTime { year: 2026, month: 3, day: 29, hour: 2, minute: 30, second: 0, ms: 0, weekday: 0, yday: 0 }
+            let l = match time.local_in(p, z) {
+                Once(t) => "once {time.iso(t)}",
+                Twice(a, b) => "twice {time.iso(a)} {time.iso(b)}",
+                Never(a, b) => "never {time.iso(a)} {time.iso(b)}",
+            }
+            out.print("{clock.zone_name()} | {z.name} {time.iso_in(time.date(2026, 1, 1), z)} {time.format_in(time.date(2026, 7, 1), z, "%H:%M %Z")} {l} {time.next_change_in(time.date(2026, 7, 1), z).map(time.iso)}")
+        },
+        Err(e) => out.print("{clock.zone_name()} | {e}"),
+    }
+}
+|v} in
+   let db = Sys.file_exists "/usr/share/zoneinfo/Europe/Madrid" in
+   List.iteri (fun i (tz, want) ->
+       let name = sprintf "time-zones-tz-env-%d" i in
+       if selected name && want <> "" then
+         check_native name ~env:(sprintf "TZ=%s " (Filename.quote tz)) src ~want_out:(want ^ "\n") ~want_err_prefix:None)
+     [ ("UTC0", "UTC0 | UTC0 2026-01-01T00:00:00.000+00:00 00:00 UTC once 2026-03-29T02:30:00.000Z None");
+       ("CET-1CEST,M3.5.0,M10.5.0/3", "CET-1CEST,M3.5.0,M10.5.0/3 | CET-1CEST,M3.5.0,M10.5.0/3 2026-01-01T01:00:00.000+01:00 02:00 CEST never 2026-03-29T01:30:00.000Z 2026-03-29T01:00:00.000Z Some(\"2026-10-25T01:00:00.000Z\")");
+       ("<+0330>-3:30", "<+0330>-3:30 | <+0330>-3:30 2026-01-01T03:30:00.000+03:30 03:30 +0330 once 2026-03-28T23:00:00.000Z None");
+       ("", "UTC | UTC 2026-01-01T00:00:00.000+00:00 00:00 UTC once 2026-03-29T02:30:00.000Z None");
+       ("Nowhere/Land", "Nowhere/Land | Failed(\"time: no zone `Nowhere/Land` in the system's zone database\")");
+       ("UTC", "UTC | UTC 2026-01-01T00:00:00.000+00:00 00:00 UTC once 2026-03-29T02:30:00.000Z None");
+       ("Europe/Madrid", if db then "Europe/Madrid | Europe/Madrid 2026-01-01T01:00:00.000+01:00 02:00 CEST never 2026-03-29T01:30:00.000Z 2026-03-29T01:00:00.000Z Some(\"2026-10-25T01:00:00.000Z\")" else "");
+       (":Europe/Madrid", if db then "Europe/Madrid | Europe/Madrid 2026-01-01T01:00:00.000+01:00 02:00 CEST never 2026-03-29T01:30:00.000Z 2026-03-29T01:00:00.000Z Some(\"2026-10-25T01:00:00.000Z\")" else "");
+       ("/usr/share/zoneinfo/Europe/Madrid", if db then "Europe/Madrid | Europe/Madrid 2026-01-01T01:00:00.000+01:00 02:00 CEST never 2026-03-29T01:30:00.000Z 2026-03-29T01:00:00.000Z Some(\"2026-10-25T01:00:00.000Z\")" else "") ]);
   (* found by fuzz/inflate.lmn: a damaged TZif count read as negative
      panicked *)
   out "std-time-tzif-negative-count" {|use time

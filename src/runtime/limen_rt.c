@@ -1588,17 +1588,28 @@ static WStr *w_zone_read(const char *path) {
   if (got < 44 || memcmp(s->data, "TZif", 4) != 0) { Str_drop(s); errno = 0; return NULL; }
   return s;
 }
+/* The TZ variable as the C library reads it: NULL when it leaves the local
+   zone to /etc/localtime (unset, `:` alone, or naming /etc/localtime
+   itself), "UTC" when it is set but empty, else what follows a leading `:`. */
+static const char *w_zone_tz(void) {
+  const char *tz = getenv("TZ");
+  if (!tz) return NULL;
+  if (!*tz) return "UTC";
+  if (*tz == ':') tz++;
+  if (!*tz || strcmp(tz, "/etc/localtime") == 0) return NULL;
+  return tz;
+}
 /* The local zone's name as the system gives it, into buf: the TZ variable
-   when it is set (as the C library reads it, without a leading `:`; a path
-   gives what follows `zoneinfo/` in it), else where /etc/localtime links
-   to, else /etc/timezone's line. Empty when the system does not name it. */
+   when it is set (a path gives what follows `zoneinfo/` in it), else where
+   /etc/localtime links to, else /etc/timezone's line. Empty when the system
+   does not name it. A TZ that is a POSIX rule ("CET-1CEST,M3.5.0,M10.5.0/3")
+   is given as it is, for the time module to read. */
 static void w_zone_local(char *buf, size_t cap) {
   buf[0] = 0;
-  const char *tz = getenv("TZ");
+  const char *tz = w_zone_tz();
   char link[PATH_MAX];
   const char *from = NULL;
-  if (tz && *tz) {
-    if (*tz == ':') tz++;
+  if (tz) {
     if (*tz != '/') { snprintf(buf, cap, "%s", tz); return; }
     from = tz;
   } else {
@@ -1616,10 +1627,18 @@ static void w_zone_local(char *buf, size_t cap) {
   if (fgets(buf, (int)cap, f)) buf[strcspn(buf, "\r\n \t")] = 0; else buf[0] = 0;
   fclose(f);
 }
+/* a POSIX TZ rule's bytes: printable ASCII without spaces, and no `/` */
+static int w_zone_rule_ok(const char *s, size_t n) {
+  if (n == 0 || n > 255) return 0;
+  for (size_t i = 0; i < n; i++)
+    if (s[i] <= ' ' || s[i] > '~' || s[i] == '/') return 0;
+  return 1;
+}
 W_RT WStr *Cap_zone_name(void) {
   char name[PATH_MAX];
   w_zone_local(name, sizeof name);
-  if (!w_zone_name_ok(name, strlen(name))) name[0] = 0;
+  size_t n = strlen(name);
+  if (!w_zone_name_ok(name, n) && !(w_zone_tz() && w_zone_rule_ok(name, n))) name[0] = 0;
   return Str_from(name, (int64_t)strlen(name));
 }
 /* Clock.zone_data(name): the TZif file of a zone of the system's database.
@@ -1632,10 +1651,9 @@ W_RT WIo Cap_zone_data(WStr *name) {
   const char *nm = name->data;
   size_t n = (size_t)name->len;
   if (n == 0) {
-    const char *tz = getenv("TZ");
-    if (tz && *tz == ':') tz++;
-    int by_file = !tz || !*tz || strcmp(tz, "/etc/localtime") == 0;
-    if (by_file) {
+    const char *tz = w_zone_tz();
+    if (tz && strcmp(getenv("TZ"), "") == 0) return io_ok(Str_new(0));
+    if (!tz) {
       WStr *s = w_zone_read("/etc/localtime");
       if (s) return io_ok(s);
       if (errno == ENOENT) return io_ok(Str_new(0));
