@@ -1046,6 +1046,9 @@ extern int w_virtual;
 extern int64_t w_vnow_ns;
 W_RT void w_virtual_start(void);
 W_RT int64_t Cap_now_ms(void);
+/* the system's time zone database: Clock.zone_name() and Clock.zone_data(name) */
+W_RT WStr *Cap_zone_name(void);
+W_RT WIo Cap_zone_data(WStr *name);
 
 /* ---------- fibers and the work-stealing scheduler ----------
    Every Limen task, and main itself, runs as a fiber: a small mmap'd stack

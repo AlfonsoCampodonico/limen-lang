@@ -2034,6 +2034,8 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
             self.set(ind, dst, "0")
         },
         ("cap_now_ms", _) => self.set(ind, dst, "Cap_now_ms()"),
+        ("cap_zone_name", TCap("Clock")) => self.set(ind, dst, "Cap_zone_name()"),
+        ("cap_zone_data", TCap("Clock")) => self.io_result(ind, dst, t, "Cap_zone_data({arg(1)})", "r_.val"),
         ("cap_sleep", TCap("Clock")) => {
             self.line(ind, "Cap_sleep({arg(1)});")
             self.set(ind, dst, "0")

@@ -1539,6 +1539,8 @@ fn main(root: Root) {
 | `Stderr` | `print(s)`, `write(s)` | `()`, as `Stdout` does, to standard error: at once, never held in a group's order (section 10), after what stdout has buffered so far |
 | `Clock` | `now_ms()` | `Int`, milliseconds since the Unix epoch |
 | `Clock` | `sleep(ms)` | `()`, waits `ms` milliseconds (section 10); returns at once if `ms <= 0` |
+| `Clock` | `zone_data(name)` | `Result[Bytes, IoError]`: the TZif file of the zone `name` (`"Europe/Madrid"`) in the system's time zone database, and for `""` that of the local zone (no bytes when the system sets none). The `time` module's `zone` and `local_zone` are built on it, and are what a program calls |
+| `Clock` | `zone_name()` | `Str`: the local zone's name as the system gives it, `""` when it does not |
 | `Rand` | `int(lo, hi)` | `Int` in `lo` up to but not including `hi`, every value equally likely; panics if `hi <= lo` |
 | `Rand` | `float()` | `Float` in [0, 1) |
 | `Rand` | `bytes(n)` | `Bytes`: `n` random bytes, for keys, tokens and UUIDs; a negative `n` panics |
@@ -1589,6 +1591,8 @@ fn main(root: Root) {
 | `Net`, `Fs`, `Listen`, `Exec`, `Env`, `Foreign` | `revocable()` | `(T, Revoker)`: a copy that the `Revoker` can withdraw (section 9) |
 | `Revoker` | `revoke()` | `()`: withdraws the copy, what was narrowed from it, and closes the sockets opened through it |
 | `Revoker` | `is_revoked()` | `Bool` |
+
+A `Clock` says what moment it is and, through the system's time zone database, what that moment is called in a place: which is why zones need a `Clock` and not an `Fs`. `zone_data` reads only that database (`/usr/share/zoneinfo`, `/var/db/timezone/zoneinfo` on macOS, `/usr/lib/zoneinfo`, `/usr/share/lib/zoneinfo`, `/etc/zoneinfo`) and `/etc/localtime`, which the operating-system sandbox lets every program read; `name` is letters, digits and `/ _ - +`, never a path, and a file that is not a TZif zone file is refused, so nothing else the system keeps can be read through a `Clock`. The local zone is the one the `TZ` variable names when it is set (a name, with or without a leading `:`, or a path into the database), else `/etc/localtime`; `zone_name` reads the same variable, where `/etc/localtime` links to, or `/etc/timezone`. A virtual clock (section 12) reads the same database: only its time is virtual. `limen caps` shows a function that loads a zone as taking `Clock`, like any other use of one.
 
 `Rand`'s numbers and bytes all come from the operating system's cryptographically secure generator (`arc4random_buf` on macOS, `getrandom` on Linux, `/dev/urandom` where that is missing), read a buffer at a time, so they are fit for secrets: keys, tokens, passwords, nonces, and `shuffle` or `choice` built on `int`. Natively `int` gives about 380 million numbers a second. With `--seed N` they come from a fast deterministic generator (splitmix64) seeded with `N` instead, the same stream in both backends, so a seeded run repeats: for tests and simulations, never for secrets. `int` maps a seeded number into the range by its remainder, and an unseeded one without bias, by drawing again when the number falls in the uneven part.
 
@@ -2389,7 +2393,7 @@ fn main(root: Root) {
 
 ### time
 
-Calendar dates and times as pure functions of epoch milliseconds (and `within`, a deadline for anything that waits), the number `Clock.now_ms()` returns. Everything is UTC on the proleptic Gregorian calendar, without leap seconds. Fixed offsets from UTC (in minutes, `60` for +01:00) are supported where a function says so. Named time zones with daylight saving rules come from the system's tz database, read through an `Fs` granted to it; after loading, a `Zone` is plain data and the functions using it are pure.
+Calendar dates and times as pure functions of epoch milliseconds (and `within`, a deadline for anything that waits), the number `Clock.now_ms()` returns, on the proleptic Gregorian calendar, without leap seconds. A function without `_at` or `_in` in its name works in UTC; `_at` takes a fixed offset from UTC in minutes (`60` for +01:00) and `_in` a `Zone`. Named time zones with daylight saving rules, and the local zone, come from the system's tz database, which a `Clock` reads (section 11): no grant is needed, since every program has a `Clock` and the operating-system sandbox already lets the database be read, and a function that loads a zone shows `Clock` in its signature and in `limen caps`. After loading, a `Zone` is plain data and the functions using it are pure.
 
 | Item | Meaning |
 | --- | --- |
@@ -2398,18 +2402,27 @@ Calendar dates and times as pure functions of epoch milliseconds (and `within`, 
 | `date(year, month, day)`, `from_parts(p)` | epoch milliseconds; out-of-range months, days and times roll over (`date(2024, 13, 1)` is 2025-01-01) |
 | `iso(ms)` | `"2026-11-11T18:22:05.123Z"`; years outside 0-9999 get a sign and six digits |
 | `iso_at(ms, offset_minutes)`, `iso_date(ms)` | `"2026-11-11T19:22:05.123+01:00"`, `"2026-11-11"` |
+| `parse_iso_at(s) -> Result[(Int, Int), Str]` | `parse_iso` for text that says its offset, as RFC 3339 requires: the moment and the offset in minutes it was written with (`0` for `Z`), so `parse_iso_at(iso_at(ms, 120))` is `Ok((ms, 120))`. Text without `Z` or an offset is an error |
+| `parse_offset(s) -> Result[Int, Str]` | an offset alone, in minutes: `Z`, `+02:00`, `-0330`, `+02` |
 | `parse_iso(s) -> Result[Int, Str]` | a date (midnight UTC) or date and time joined by `T` or a space, with optional seconds and fraction, then `Z`, an offset (`+01:00`, `+0100`, `+01`) or nothing (UTC); the error names the byte. A time an offset moves outside the years 0 to 9999 in UTC is an error, so `iso` can always write it back |
 | `format(ms, layout)`, `format_at(ms, offset_minutes, layout)` | strftime-style: `%Y %m %d %H %M %S`, `%L` milliseconds, `%j` day of year, `%y`, `%I`, `%p`, `%u`, `%a %A %b %B` (English names), `%s` epoch seconds, `%z` (`+0100`), `%Z` (`UTC` or `+01:00`), `%%` |
 | `seconds(n)`, `minutes(n)`, `hours(n)`, `days(n)` | durations in milliseconds: `now + time.days(3)` |
 | `add_months(ms, n)` | same time of day `n` months later, the day clamped to the month's end |
 | `is_leap_year(y)`, `days_in_month(y, m)`, `month_name(m)`, `weekday_name(d)` | |
-| `struct Zone { name, ... }` | a named zone: its offsets over history and the POSIX rule for times after the last listed change |
-| `load_zone(fs, name) -> Result[Zone, IoError]` | reads `name` (`"Europe/Madrid"`; letters, digits, `/ _ - +`, no `..`) from the directory `fs` is granted: `--grant fs=/usr/share/zoneinfo:ro` |
+| `struct Zone { name, ... }` | a zone: its offsets over history and the POSIX rule for times after the last listed change |
+| `zone(clock, name) -> Result[Zone, IoError]` | the zone `name` (`"Europe/Madrid"`) from the system's database. `"UTC"`, `"Z"` and an offset (`"+02:00"`, `"-0330"`) give `utc()` and `fixed_zone` without the database, so they work where there is none; a name the database lacks, or one that is not a zone's name, is an `Err` |
+| `local_zone(clock) -> Result[Zone, IoError]` | the zone the system is set to: the one `TZ` names when it is set (an `Err` if the database lacks it), else `/etc/localtime`, and UTC on a system with neither. Its name is the database's when the system says it, else `"Local"` |
+| `utc()`, `fixed_zone(offset_minutes)` | zones that need no database: UTC, and one always at an offset, named and abbreviated by it (`"+02:00"`) |
+| `load_zone(fs, name) -> Result[Zone, IoError]` | reads `name` (`"Europe/Madrid"`; letters, digits, `/ _ - +`, no `..`) from a database the program brings or was granted, the directory of `fs` |
 | `zone_from_tzif(name, data: Bytes) -> Result[Zone, Str]` | a zone from a TZif file's bytes (RFC 8536, versions 1 to 4), for zones shipped with a program (`embed_bytes`) |
 | `offset_in(ms, z)`, `abbr_in(ms, z)`, `is_dst_in(ms, z)` | the offset in minutes (rounded toward zero; only local mean times before about 1900 have seconds), `"CEST"`, `true` |
 | `parts_in(ms, z)`, `iso_in(ms, z)`, `format_in(ms, z, layout)` | as `parts_at`, `iso_at` and `format_at` at the zone's offset then; `format_in`'s `%Z` is the abbreviation |
-| `from_parts_in(p, z)` | the moment local fields name in a zone. A time that happens twice when clocks go back gives the earlier moment; a skipped one (02:30 when clocks jump from 02:00 to 03:00) is read with the offset before the change, so it lands after it (03:30) |
-| `within(clock, ms, f) -> Result[T, IoError]` | runs `f: fn() -> Result[T, IoError]` with a deadline: its result, or `Err(Failed("timed out after {ms} ms"))`. `f` runs as a task of a group with that deadline (section 10), so at the deadline it stops at its next wait or checkpoint, its defers run and its sockets are closed. With `load_zone`, one of the two functions here that take a capability |
+| `enum Local { Once(Int), Twice(Int, Int), Never(Int, Int) }` | what a date and time on a zone's clocks names. `Once(t)`: one moment. `Twice(first, second)`: clocks went back over it, so it happened twice, before the change and after it. `Never(shifted, change)`: clocks went forward over it, so it never happened; `shifted` is the moment it would have been had the clocks not moved (02:30 in a 02:00 to 03:00 change is 03:30) and `change` the moment they moved, the first one after the skipped time (03:00) |
+| `local_in(p, z) -> Local` | what the fields of `p` name in a zone (`weekday` and `yday` are ignored; out-of-range fields roll over). Nothing is guessed: `match` on the result |
+| `parse_iso_in(s, z) -> Result[Local, Str]` | `parse_iso` for text on a zone's clocks: without an offset it is local time in `z`, read as `local_in` reads fields; with `Z` or an offset it is `Once` of that moment |
+| `from_parts_in(p, z)` | `local_in` when one answer will do: `Twice` gives the earlier moment, and `Never` the shifted one, after the change |
+| `next_change_in(ms, z) -> Option[Int]` | the next moment after `ms` when the zone's offset, abbreviation or daylight saving changes; `None` when it never does again |
+| `within(clock, ms, f) -> Result[T, IoError]` | runs `f: fn() -> Result[T, IoError]` with a deadline: its result, or `Err(Failed("timed out after {ms} ms"))`. `f` runs as a task of a group with that deadline (section 10), so at the deadline it stops at its next wait or checkpoint, its defers run and its sockets are closed. With `zone`, `local_zone` (a `Clock`) and `load_zone` (an `Fs`), the only functions here that take a capability |
 
 ```
 use time
@@ -2421,6 +2434,27 @@ fn main(root: Root) {
     root.stdout.print("{(due - now) / time.days(1)} days left")
 }
 ```
+
+Local time, and a meeting at 02:30 on a night the clocks change:
+
+```
+use time
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let madrid = time.zone(root.clock, "Europe/Madrid")?
+    out.print(time.format_in(root.clock.now_ms(), madrid, "%H:%M %Z, %A"))
+    match time.parse_iso_in("2026-03-29T02:30", madrid) {
+        Ok(Once(t)) => out.print("at {time.iso(t)}"),
+        Ok(Twice(first, second)) => out.print("{time.iso(first)} or {time.iso(second)}?"),
+        Ok(Never(_, change)) => out.print("no such time: the clocks move at {time.iso_in(change, madrid)}"),
+        Err(m) => out.print(m),
+    }
+    Ok(())
+}
+```
+
+Zone data is the tz database's as the system has it, so answers about a date change when the system's database is updated; a program that must give the same answers everywhere ships the zone files it needs (`embed_bytes` and `zone_from_tzif`, or `load_zone`). Offsets are in minutes: the local mean times in use before about 1900 have seconds, which are dropped.
 
 ### text
 

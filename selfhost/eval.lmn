@@ -114,6 +114,7 @@ fn what_rhs(r: ir.Rhs) -> Option[Str] {
             _ => Some("the {f} capability"),
         },
         Prim(name, _, _, _) if name == "chan_recv" || name == "chan_close" => Some("channels"),
+        Prim(name, _, _, _) if name == "cap_zone_name" || name == "cap_zone_data" => Some("the system's time zone database"),
         _ => None,
     }
 }

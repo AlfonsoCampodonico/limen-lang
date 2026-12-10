@@ -1545,6 +1545,128 @@ W_RT int64_t Cap_now_ms(void) {
   if (w_virtual) return W_VIRTUAL_START_MS + __atomic_load_n(&w_vnow_ns, __ATOMIC_ACQUIRE) / 1000000;
   struct timeval tv; gettimeofday(&tv, NULL); return (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
 }
+/* Clock.zone_data(name) and Clock.zone_name(): the system's time zone
+   database, which says what a moment is called in a place, as the clock
+   says what moment it is. A zone is read by its name alone, from the
+   directories below, and only a TZif file is given: nothing else the
+   system keeps can be read through a Clock. The OS sandbox allows these
+   directories and /etc/localtime (limen_sandbox.h: /usr and /etc, and
+   /private/var/db on macOS, where the database is). */
+#define W_ZONE_MAX (1 << 20)
+static const char *const w_zone_dirs[] = { "/usr/share/zoneinfo", "/var/db/timezone/zoneinfo", "/usr/lib/zoneinfo",
+                                           "/usr/share/lib/zoneinfo", "/etc/zoneinfo", NULL };
+/* letters, digits and / _ - + only: no dot, so no `..`; not absolute */
+static int w_zone_name_ok(const char *s, size_t n) {
+  if (n == 0 || n > 255 || s[0] == '/') return 0;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/' || c == '_' || c == '-' || c == '+')) return 0;
+  }
+  return 1;
+}
+/* The bytes of the TZif file at path: NULL when it cannot be read (errno
+   says why) or is not one (errno 0). */
+static WStr *w_zone_read(const char *path) {
+  int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+  if (fd < 0) return NULL;
+  struct stat st;
+  if (fstat(fd, &st) != 0) { int e = errno; close(fd); errno = e; return NULL; }
+  if (!S_ISREG(st.st_mode) || st.st_size < 44 || st.st_size > W_ZONE_MAX) { close(fd); errno = 0; return NULL; }
+  int64_t size = (int64_t)st.st_size;
+  WStr *s = Str_new(size);
+  int64_t got = 0;
+  while (got < size) {
+    ssize_t k = read(fd, s->data + got, (size_t)(size - got));
+    if (k < 0 && errno == EINTR) continue;
+    if (k < 0) { int e = errno; close(fd); Str_drop(s); errno = e; return NULL; }
+    if (k == 0) break;
+    got += k;
+  }
+  close(fd);
+  s->len = got;
+  s->data[got] = 0;
+  if (got < 44 || memcmp(s->data, "TZif", 4) != 0) { Str_drop(s); errno = 0; return NULL; }
+  return s;
+}
+/* The local zone's name as the system gives it, into buf: the TZ variable
+   when it is set (as the C library reads it, without a leading `:`; a path
+   gives what follows `zoneinfo/` in it), else where /etc/localtime links
+   to, else /etc/timezone's line. Empty when the system does not name it. */
+static void w_zone_local(char *buf, size_t cap) {
+  buf[0] = 0;
+  const char *tz = getenv("TZ");
+  char link[PATH_MAX];
+  const char *from = NULL;
+  if (tz && *tz) {
+    if (*tz == ':') tz++;
+    if (*tz != '/') { snprintf(buf, cap, "%s", tz); return; }
+    from = tz;
+  } else {
+    ssize_t k = readlink("/etc/localtime", link, sizeof link - 1);
+    if (k > 0) { link[k] = 0; from = link; }
+  }
+  if (from) {
+    const char *at = NULL;
+    for (const char *q = strstr(from, "zoneinfo/"); q; q = strstr(q + 1, "zoneinfo/")) at = q;
+    if (at) snprintf(buf, cap, "%s", at + 9);
+    return;
+  }
+  FILE *f = fopen("/etc/timezone", "r");
+  if (!f) return;
+  if (fgets(buf, (int)cap, f)) buf[strcspn(buf, "\r\n \t")] = 0; else buf[0] = 0;
+  fclose(f);
+}
+W_RT WStr *Cap_zone_name(void) {
+  char name[PATH_MAX];
+  w_zone_local(name, sizeof name);
+  if (!w_zone_name_ok(name, strlen(name))) name[0] = 0;
+  return Str_from(name, (int64_t)strlen(name));
+}
+/* Clock.zone_data(name): the TZif file of a zone of the system's database.
+   An empty name asks for the local zone: the one TZ names when it is set,
+   else /etc/localtime, and no bytes at all when the system has neither (it
+   then runs on UTC, as the C library has it). */
+W_RT WIo Cap_zone_data(WStr *name) {
+  char local[PATH_MAX];
+  char m[700];
+  const char *nm = name->data;
+  size_t n = (size_t)name->len;
+  if (n == 0) {
+    const char *tz = getenv("TZ");
+    if (tz && *tz == ':') tz++;
+    int by_file = !tz || !*tz || strcmp(tz, "/etc/localtime") == 0;
+    if (by_file) {
+      WStr *s = w_zone_read("/etc/localtime");
+      if (s) return io_ok(s);
+      if (errno == ENOENT) return io_ok(Str_new(0));
+      snprintf(m, sizeof m, "time: /etc/localtime: %s", errno ? strerror(errno) : "not a TZif zone file");
+      return io_err(2, m);
+    }
+    w_zone_local(local, sizeof local);
+    if (!w_zone_name_ok(local, strlen(local))) {
+      snprintf(m, sizeof m, "time: TZ is `%.300s`, which does not name a zone of the system's database", tz);
+      return io_err(2, m);
+    }
+    nm = local;
+    n = strlen(local);
+  }
+  if (!w_zone_name_ok(nm, n)) {
+    snprintf(m, sizeof m, "time: `%.300s` is not a zone name", nm);
+    return io_err(2, m);
+  }
+  int err = ENOENT;
+  for (int i = 0; w_zone_dirs[i]; i++) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/%.*s", w_zone_dirs[i], (int)n, nm);
+    WStr *s = w_zone_read(path);
+    if (s) return io_ok(s);
+    if (errno != ENOENT && errno != ENOTDIR) err = errno;
+  }
+  if (err == ENOENT) snprintf(m, sizeof m, "time: no zone `%.*s` in the system's zone database", (int)n, nm);
+  else if (err == 0) snprintf(m, sizeof m, "time: `%.*s` is not a TZif zone file", (int)n, nm);
+  else snprintf(m, sizeof m, "time: zone `%.*s`: %s", (int)n, nm, strerror(err));
+  return io_err(2, m);
+}
 #if defined(__aarch64__) || defined(__arm64__)
 __asm__(
   ".text\n.globl " W_ASM_SYM(w_ctx_switch) "\n.p2align 2\n" W_ASM_SYM(w_ctx_switch) ":\n"

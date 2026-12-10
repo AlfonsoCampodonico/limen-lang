@@ -9,7 +9,8 @@
      with Exec, the temporary directory (Exec keeps a child's stderr there);
      reading file contents only under the Fs directory, the temporary
      directory with Exec, and system locations (libraries, /etc,
-     certificates, devices);
+     certificates, devices, and the time zone database a Clock reads:
+     /usr/share/zoneinfo, which on macOS is /private/var/db/timezone);
    - network: none at all unless Net or Listen is granted, and that includes
      Unix sockets, which reach other programs (Linux allows socketpair);
    - signals: only to this process, and with Exec to the programs it starts;

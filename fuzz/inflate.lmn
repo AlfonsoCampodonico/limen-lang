@@ -3,7 +3,9 @@
 // must decompress to what went in, and refuse a maximum one byte short;
 // damaged streams must give an error or data within the maximum, never a
 // panic, and streaming with `fold_gunzip` must agree with `gunzip`.
-// Damaged zone files must give a zone or an error, never a panic.
+// Damaged zone files must give a zone or an error, never a panic, and a
+// zone read from one must answer every question about a moment or a local
+// time without one.
 //
 //   limen build fuzz/inflate.lmn -o /tmp/fi
 //   /tmp/fi --grant fs=test/zoneinfo:ro --seed 1 -- 20000
@@ -199,7 +201,7 @@ fn main(root: Root) -> Result[(), IoError] {
                 },
                 Ok(Ok(zone)) => {
                     let t = rand.int(-5000000000000, 5000000000000)
-                    match catch(|| (time.offset_in(t, zone), time.abbr_in(t, zone))) {
+                    match catch(|| (time.offset_in(t, zone), time.abbr_in(t, zone), time.is_dst_in(t, zone), time.local_in(time.parts(t), zone), time.next_change_in(t, zone), time.format_in(t, zone, "%Y-%m-%dT%H:%M:%S%z %Z"))) {
                         Err(msg) => {
                             bad = bad + 1
                             out.print("PANIC using the zone {name} read from {show(z)} at {t}: {msg}")

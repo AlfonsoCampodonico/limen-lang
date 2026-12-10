@@ -1,0 +1,43 @@
+// Time zones from the system's database, which a Clock reads, and zones
+// that need none: the same answers from both compilers, whatever database
+// and local zone this machine has.
+use time
+
+fn show(l: time.Local) -> Str {
+    match l {
+        Once(t) => "once {time.iso(t)}",
+        Twice(a, b) => "twice {time.iso(a)} {time.iso(b)}",
+        Never(a, b) => "never {time.iso(a)} {time.iso(b)}",
+    }
+}
+
+fn name(r: Result[time.Zone, IoError]) -> Str {
+    match r {
+        Ok(z) => z.name,
+        Err(e) => "{e}",
+    }
+}
+
+// a function that only has a Clock reaches the zones, and nothing else
+fn madrid(clock: Clock) -> Str {
+    let z = time.zone(clock, "Europe/Madrid") ?? { return "no zone database" }
+    let p = time.DateTime { year: 2026, month: 3, day: 29, hour: 2, minute: 30, second: 0, ms: 0, weekday: 0, yday: 0 }
+    "{z.name} {time.iso_in(time.date(2026, 7, 1), z)} {time.abbr_in(time.date(2026, 1, 1), z)} {show(time.local_in(p, z))} {show(time.local_in({ p with month: 10, day: 25 }, z))}"
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let clock = root.clock
+    // these need no database
+    out.print("{name(time.zone(clock, "UTC"))} {name(time.zone(clock, "Z"))} {name(time.zone(clock, "+05:30"))} {name(time.zone(clock, "-0330"))}")
+    // a name is a zone's name and nothing else
+    for bad in ["", "../etc/passwd", "/etc/passwd", "Europe/../../../etc/passwd", "zone.tab", "Europe/Ma drid", "+25:00"] {
+        out.print(name(time.zone(clock, bad)))
+        out.print("{clock.zone_data(bad).is_err() || bad == ""}")
+    }
+    out.print(name(time.zone(clock, "Europe/Nowhere")))
+    out.print(madrid(clock))
+    // the local zone is whatever this machine is set to
+    let local = time.local_zone(clock)
+    out.print("{local.is_ok()} {clock.zone_name() == name(local) || name(local) == "Local" || name(local) == "UTC"}")
+}
