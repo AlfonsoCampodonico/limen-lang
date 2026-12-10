@@ -35,6 +35,7 @@ let tools =
         ("timeout_seconds", int_prop "Time limit, 1 to 60") ]
       [ "source" ];
     tool "limen_format" "Format a Limen program in the canonical style." [ source_p ] [ "source" ];
+    tool "limen_lint" "Lint a Limen program that checks: unused variables and Results, capability parameters never used, a `match` that `?` says, shadowed names. Returns \"ok\" or diagnostics as JSON, as limen_check does, with codes L0001 to L0005 and machine-applicable fixes." [ source_p ] [ "source" ];
     tool "limen_caps" "List each function and the capabilities in its signature (its authority), or `pure`." [ source_p ] [ "source" ];
     tool "limen_type_at" "The type (or signature) at a position in a Limen program. line and character are 0-based."
       [ source_p; ("line", int_prop "0-based line"); ("character", int_prop "0-based column") ]
@@ -182,6 +183,9 @@ let call name args =
   | "limen_explain" -> (
     let code = String.uppercase_ascii (J.to_str (arg args "code")) in
     match Diag.explain code with Some t -> text_result (code ^ ": " ^ t) | None -> text_result ~is_error:true ("unknown error code " ^ code))
+  (* lint is the compiler written in Limen's alone (selfhost/lint.lmn),
+     which is the one `limen mcp` runs *)
+  | "limen_lint" -> text_result ~is_error:true "limen_lint needs the compiler written in Limen"
   | n -> text_result ~is_error:true ("unknown tool " ^ n)
 
 (* ---------- protocol ---------- *)

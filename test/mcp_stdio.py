@@ -26,7 +26,7 @@ init = rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "
 assert init["result"]["protocolVersion"] == "2025-06-18", init
 p.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
 names = [t["name"] for t in rpc("tools/list")["result"]["tools"]]
-assert names == ["limen_spec", "limen_check", "limen_run", "limen_test", "limen_format", "limen_caps", "limen_type_at", "limen_references", "limen_rename", "limen_explain"], names
+assert names == ["limen_spec", "limen_check", "limen_run", "limen_test", "limen_format", "limen_lint", "limen_caps", "limen_type_at", "limen_references", "limen_rename", "limen_explain"], names
 
 hello = 'fn main(root: Root) {\n    let n = 6 * 7\n    root.stdout.print("{n}")\n}\n'
 assert call("limen_check", source=hello) == (False, "ok")

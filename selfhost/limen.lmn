@@ -1,7 +1,7 @@
 // The compiler, written in Limen: `run`, `test`, `check`, `caps`, `build`,
 // `fmt`, `doc`, `new`, `spec`, `explain`, `mcp` and the package index
 // commands as the OCaml compiler's bin/main.ml has them, with the same
-// output and exit codes. `run` becomes the program it built
+// output and exit codes, and `eval` and `lint`, which only it has. `run` becomes the program it built
 // (Exec.replace); `test` runs the test binary once per test. `build --tests` builds the test binary `limen test`
 // runs instead (`PROGRAM N` runs test N), which with `--emit-c` gives its
 // C, as selfhost/cdump does for the OCaml compiler. `build --coverage`
@@ -36,6 +36,7 @@ use explain
 use fmt
 use gitdeps
 use ffi
+use lint
 use loader
 use lower
 use mcp
@@ -63,6 +64,7 @@ usage:
   limen explain CODE
   limen test FILE [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
   limen fmt FILE... [--write | --check]
+  limen lint FILE... [--fix] [--all] [--json]  (what the checker does not ask for: unused names and results, a `match` that `?` says)
   limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]
   limen new DIR [--web]    (a project to start from; --web, a small website in the Limen design)
   limen lsp                (language server on stdin/stdout)
@@ -236,6 +238,23 @@ fn main(root: Root) -> Int {
                 return die_usage(err, "fmt needs at least one FILE")
             }
             fmt_cmd(cx, files, mode)
+        },
+        ["lint", ..rest] => {
+            let flags = rest.filter(|a| a.len() > 1 && a.starts_with("-"))
+            let files = rest.filter(|a| !flags.contains(a))
+            match flags.find(|a| a != "--fix" && a != "--json" && a != "--all") {
+                Some(a) => {
+                    return die_usage(err, "unknown lint option " + a)
+                },
+                None => {},
+            }
+            if files.is_empty() {
+                return die_usage(err, "lint needs at least one FILE")
+            }
+            if flags.contains("--fix") && flags.contains("--all") {
+                return die_usage(err, "lint --fix changes the program's own files only: leave out --all")
+            }
+            lint_cmd(cx, files, LintOpts { fix: flags.contains("--fix"), json: flags.contains("--json"), all: flags.contains("--all") })
         },
         ["doc", ..rest] => {
             let mut srcs: List[Str] = []
@@ -836,6 +855,215 @@ fn fmt_cmd(cx: Ctx, files: List[Str], mode: Str) -> Int {
         return 1
     }
     0
+}
+
+// `lint FILE...`: each program checked as `check` checks it, then what
+// selfhost/lint.lmn finds in its own files, as warnings on stderr with
+// their count, or with `json` as `check --json` writes diagnostics, on
+// stdout. Status 0 and `ok` when there is nothing to report, 1 when there
+// is (the checker's warnings count), or when a program does not check:
+// then its errors are all that is said. A file that cannot be read is
+// status 2. A module two of the programs share is reported once. With
+// `all`, the standard library's modules and the dependencies' are
+// reported too, as `caps --all` lists them.
+//
+// With `fix`, the fixes are applied first, to the files they name, and
+// what is left is reported: `fixed N in FILE` says how many. Fixes that
+// overlap are applied a round at a time. A file is never left failing to
+// check: the program is checked again after each round, and when it fails
+// the files are put back and each fix is tried alone, to keep only those
+// that check.
+fn lint_cmd(cx: Ctx, files: List[Str], o: LintOpts) -> Int {
+    let (fix, json) = (o.fix, o.json)
+    let mut seen: Map[Str, Bool] = map()
+    let mut texts: List[Str] = []
+    let mut jsons: List[Str] = []
+    let mut fixed = 0
+    for file in files {
+        if !cx.fs.exists(cx.place.locate(file)) {
+            cx.err.print("limen: {file}: No such file or directory")
+            return 2
+        }
+        let mut f = front(cx.fs, cx.place, file, cx.git)
+        if !f.errors.is_empty() {
+            if json {
+                cx.out.print(diag.list_to_json(f.all, f.files))
+            } else {
+                for d in f.warnings {
+                    cx.err.write(d.render(f.files) + "\n")
+                }
+                report(cx.err, f)
+            }
+            return 1
+        }
+        if fix {
+            let (n, after) = lint_fix(cx, file, f)
+            f = after
+            fixed = fixed + n
+            if n > 0 && !json {
+                cx.out.print("fixed {n} in {file}")
+            }
+        }
+        for d in f.warnings + lints_of(f, o.all) {
+            let text = d.render(f.files)
+            if !seen.contains(text) {
+                seen[text] = true
+                texts.push(text)
+                jsons.push(d.to_json(f.files))
+            }
+        }
+    }
+    if json {
+        cx.out.print("\{\"diagnostics\":[" + jsons.join(",") + "]" + (if fix { ",\"fixed\":{fixed}" } else { "" }) + "}")
+    } else if texts.is_empty() {
+        cx.out.print("ok")
+    } else {
+        for t in texts {
+            cx.err.write(t + "\n")
+        }
+        cx.err.print(count(texts.len(), "warning"))
+    }
+    if texts.is_empty() { 0 } else { 1 }
+}
+
+struct LintOpts {
+    fix: Bool,
+    json: Bool,
+    all: Bool,
+}
+
+fn lints_of(f: Front, all: Bool) -> List[diag.Diag] {
+    match f.checked {
+        Some(c) => lint.program(f.loaded, c, f.files, all),
+        None => [],
+    }
+}
+
+// A fix `lint --fix` may apply, and a name for it that holds once the
+// files have changed and its spans mean nothing.
+struct Fixing {
+    key: Str,
+    edits: List[diag.Edit],
+}
+
+// The fixes of the program's lints, but for those in `refused`.
+fn fixes_of(f: Front, refused: Map[Str, Bool]) -> List[Fixing] {
+    let mut out: List[Fixing] = []
+    for d in lints_of(f, false) {
+        match d.fix {
+            Some(x) => {
+                let (line, _) = diag.line_col(f.files, d.span.file, d.span.lo)
+                let key = "{d.code} {diag.path_of(f.files, d.span.file)}:{line} {d.message} {x.edits.map(|e| e.replacement).join(" ")}"
+                if !refused.contains(key) {
+                    out.push(Fixing { key, edits: x.edits })
+                }
+            },
+            None => {},
+        }
+    }
+    out
+}
+
+// Those of `fixes` that can be applied together, in order: a fix whose
+// edits touch text an earlier one changes waits for the next round.
+fn apart(fixes: List[Fixing]) -> List[Fixing] {
+    let mut taken: List[diag.Edit] = []
+    let mut out: List[Fixing] = []
+    let clash = |a: diag.Edit, b: diag.Edit| a.at.file == b.at.file && (a.at.lo == b.at.lo || (a.at.lo < b.at.hi && b.at.lo < a.at.hi))
+    for x in fixes {
+        if !x.edits.any(|e| taken.any(|t| clash(e, t))) {
+            taken = taken + x.edits
+            out.push(x)
+        }
+    }
+    out
+}
+
+// The files `fixes` change: each one's place and its new text.
+fn fixed_texts(cx: Ctx, f: Front, fixes: List[Fixing]) -> List[(Str, Str)] {
+    let edits = fixes.flat_map(|x| x.edits)
+    edits.map(|e| e.at.file).distinct().sort().map(|n| {
+        let mut parts: List[Str] = []
+        let text = f.files.get(n).map(|s| s.text) ?? ""
+        let mut pos = 0
+        for e in edits.filter(|e| e.at.file == n).sort_by(|e| e.at.lo) {
+            parts.push(text.slice(pos, e.at.lo))
+            parts.push(e.replacement)
+            pos = e.at.hi
+        }
+        parts.push(text.slice(pos, text.len()))
+        (cx.place.locate(diag.path_of(f.files, n)), parts.join(""))
+    })
+}
+
+// Write `fixes` to their files and check the program again. Some is the
+// program as it is now. None is a program that no longer checks, or a
+// file that cannot be written: the files are as they were.
+fn try_fixes(cx: Ctx, file: Str, f: Front, fixes: List[Fixing]) -> Option[Front] {
+    let texts = fixed_texts(cx, f, fixes)
+    let written = texts.all(|t| cx.fs.write(t.0, t.1).is_ok())
+    let after = front(cx.fs, cx.place, file, cx.git)
+    if written && after.errors.is_empty() {
+        return Some(after)
+    }
+    put_back(cx, f, fixes)
+    None
+}
+
+// The files `fixes` change, as `f` read them.
+fn put_back(cx: Ctx, f: Front, fixes: List[Fixing]) {
+    for n in fixes.flat_map(|x| x.edits).map(|e| e.at.file).distinct() {
+        let _ = cx.fs.write(cx.place.locate(diag.path_of(f.files, n)), f.files.get(n).map(|s| s.text) ?? "")
+    }
+}
+
+// Apply the fixes of the program `file` until none is left to apply: how
+// many were applied, and the program as it is then.
+fn lint_fix(cx: Ctx, file: Str, f: Front) -> (Int, Front) {
+    let mut f = f
+    let mut applied = 0
+    let mut refused: Map[Str, Bool] = map()
+    for _ in 0..<50 {
+        let round = apart(fixes_of(f, refused))
+        if round.is_empty() {
+            break
+        }
+        match try_fixes(cx, file, f, round) {
+            Some(after) => {
+                f = after
+                applied = applied + round.len()
+                continue
+            },
+            None => {},
+        }
+        // one of them breaks the program: each alone, from the text the
+        // round began with, then those that check, together
+        let mut good: List[Fixing] = []
+        for x in round {
+            match try_fixes(cx, file, f, [x]) {
+                Some(_) => {
+                    put_back(cx, f, [x])
+                    good.push(x)
+                },
+                None => {
+                    refused[x.key] = true
+                },
+            }
+        }
+        let together = if good.is_empty() { None } else { try_fixes(cx, file, f, good) }
+        match together {
+            Some(after) => {
+                f = after
+                applied = applied + good.len()
+            },
+            None => {
+                for x in good {
+                    refused[x.key] = true
+                }
+            },
+        }
+    }
+    (applied, f)
 }
 
 // `doc FILE|MODULE...`: Markdown, or with `html` one static page, from

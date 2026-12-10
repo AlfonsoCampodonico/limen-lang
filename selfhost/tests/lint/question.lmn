@@ -1,0 +1,60 @@
+// L0004: a `match` that `?` would say.
+fn work(n: Int) -> Result[Int, Str] {
+    if n > 0 { Ok(n) } else { Err("not positive") }
+}
+
+fn first(xs: List[Int]) -> Option[Int] {
+    xs.get(0)
+}
+
+fn both(n: Int) -> Result[Int, Str] {
+    let a = match work(n) {
+        Ok(x) => x,
+        Err(e) => {
+            return Err(e)
+        },
+    }
+    // the arms the other way round, and a value that needs parentheses
+    let b = match if n > 1 { work(n) } else { work(1) } {
+        Err(e) => {
+            return Err(e)
+        },
+        Ok(x) => x,
+    }
+    // a comment inside: reported, not rewritten
+    let c = match work(a) {
+        Ok(x) => x,
+        // the error as it is
+        Err(e) => {
+            return Err(e)
+        },
+    }
+    // not the same: the error is changed, or the value is
+    let d = match work(b) {
+        Ok(x) => x,
+        Err(e) => {
+            return Err("d: " + e)
+        },
+    }
+    let f = match work(c) {
+        Ok(x) => x + 1,
+        Err(e) => {
+            return Err(e)
+        },
+    }
+    Ok(a + b + c + d + f)
+}
+
+fn head(xs: List[Int]) -> Option[Int] {
+    let x = match first(xs) {
+        Some(v) => v,
+        None => {
+            return None
+        },
+    }
+    Some(x + 1)
+}
+
+fn main(root: Root) {
+    root.stdout.print("{both(1).is_ok()} {head([1]).is_some()}")
+}

@@ -12,6 +12,7 @@ usage:
   limen explain CODE
   limen test FILE [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
   limen fmt FILE... [--write | --check]
+  limen lint FILE... [--fix] [--all] [--json]  (what the checker does not ask for: unused names and results, a `match` that `?` says)
   limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]
   limen new DIR [--web]    (a project to start from; --web, a small website in the Limen design)
   limen lsp                (language server on stdin/stdout)
@@ -687,6 +688,7 @@ let () =
     | _ -> die_usage "caps takes one FILE, and optionally --all and --json")
   | [ "lsp" ] -> Lsp.serve ()
   | "eval" :: _ as args -> routed args (fun () -> die_usage "eval needs the compiler written in Limen")
+  | "lint" :: _ as args -> routed args (fun () -> die_usage "lint needs the compiler written in Limen")
   | [ "mcp" ] as args -> routed args Mcp.serve
   | [ "spec" ] as args -> routed args (fun () -> print_string Spec_text.text)
   | "search" :: words as args -> routed args (fun () -> registry (fun () -> Registry.search words))
