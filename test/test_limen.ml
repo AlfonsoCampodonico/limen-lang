@@ -8823,6 +8823,488 @@ strings: Some(1) None
 by key: 1 3
 agrees: true
 |v};
+  (* ---------- bigint: integers of any size. Known values, the rounding of
+     Int's division, and one representation per number, so that ==, <, sort
+     and map keys go by value ---------- *)
+  out "std-bigint" {v|use bigint
+
+fn b(s: Str) -> bigint.BigInt {
+    match bigint.parse(s) {
+        Ok(x) => x,
+        Err(e) => panic(e),
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    // known values
+    let mut f = bigint.one()
+    for i in 1..<31 {
+        f = f.mul(bigint.from_int(i))
+    }
+    out.print("30! = {f.to_str()}")
+    out.print("2^200 = {bigint.from_int(2).pow(200).to_str()}")
+    out.print("(-3)^101 = {bigint.from_int(-3).pow(101).to_str()}")
+    let mut fa = bigint.zero()
+    let mut fb = bigint.one()
+    for i in 0..<300 {
+        let next = fa.add(fb)
+        fa = fb
+        fb = next
+    }
+    out.print("fib(300) = {fa.to_str()}")
+    let a = b("123456789012345678901234567890")
+    let c = b("-987654321098765432109876543210987654321")
+    out.print("{a.add(c).to_str()} {a.sub(c).to_str()} {a.mul(c).to_str()}")
+    let (q, r) = c.div_rem(a)
+    out.print("{q.to_str()} {r.to_str()} {a.div(c).to_str()} {a.rem(c).to_str()}")
+    // the rounding of Int: toward zero, the remainder with the dividend's sign
+    for (x, y) in [(7, 2), (-7, 2), (7, -2), (-7, -2)] {
+        let (q, r) = bigint.from_int(x).div_rem(bigint.from_int(y))
+        out.print("{x} / {y} = {q.to_str()} rem {r.to_str()} ({x / y} rem {x % y})")
+    }
+    let big = b("-70000000000000000000000000000000000000000")
+    let (q2, r2) = big.div_rem(b("20000000000000000000000000000000000000001"))
+    out.print("{q2.to_str()} rem {r2.to_str()}")
+    // a guessed digit one too high, put back (Knuth's step D6)
+    let (q3, r3) = b("999999999000000000000000000000000000").div_rem(b("999999999000000001"))
+    out.print("{q3.to_str()} rem {r3.to_str()}")
+    let (q4, r4) = b("4000000000000000000000000002000000000000000000").div_rem(b("2000000000000000000000000003"))
+    out.print("{q4.to_str()} rem {r4.to_str()}")
+    out.print("10^40 / 10^20 = {bigint.pow10(40).div(bigint.pow10(20)).to_str()}, 10^0 = {bigint.pow10(0).to_str()}, 10^9 = {bigint.pow10(9).to_str()}")
+    // Int and back: out of range is refused, not wrapped
+    let lowest = -9223372036854775807 - 1
+    out.print("{bigint.from_int(lowest).to_str()} {bigint.from_int(lowest).to_int()} {bigint.from_int(9223372036854775807).to_int()}")
+    out.print("{b("9223372036854775808").to_int()} {b("-9223372036854775809").to_int()} {b("-9223372036854775808").to_int()} {b("1000000000000000000000000000").to_int()} {b("0").to_int()}")
+    out.print("{bigint.from_int(9223372036854775807).add(bigint.one()).to_str()} {bigint.from_int(lowest).neg().to_str()} {bigint.from_int(lowest).abs().mul(bigint.from_int(lowest)).to_str()}")
+    // reading
+    for s in ["0", "-0", "+17", "000123", "-000", "1000000000", "999999999", "", "-", "+", "12a", " 1", "1 ", "1_000", "1.0", "1e3", "--1", "0x10"] {
+        out.print("{s}: {bigint.parse(s).map(|x| x.to_str())}")
+    }
+    // one representation: equality, order and hashing go by value
+    out.print("{b("-0") == bigint.zero()} {b("0007") == bigint.from_int(7)} {a.sub(a) == bigint.zero()} {a.sub(a).is_zero()} {a.neg().neg() == a}")
+    let sorted = [b("5"), b("-3"), b("100000000000000000000"), b("-100000000000000000000"), b("0"), b("-4"), b("99999999999999999999"), b("-100000000000000000001"), b("1000000000"), b("999999999"), b("-1000000000")].sort()
+    out.print("{sorted.map(|x| x.to_str())}")
+    out.print("{a < c} {c < a} {a.cmp(c)} {c.cmp(a)} {a.cmp(a)} {[a, c].max().map(|x| x.to_str())}")
+    let mut seen: Map[bigint.BigInt, Str] = map()
+    seen[b("100000000000000000000")] = "first"
+    seen[bigint.pow10(20)] = "second"
+    seen[bigint.pow10(20).neg()] = "third"
+    out.print("{seen.len()} {seen.get(bigint.pow10(10).mul(bigint.pow10(10)))} {seen.get(bigint.zero().sub(bigint.pow10(20)))}")
+    out.print("{a.sign()} {c.sign()} {bigint.zero().sign()} {c.is_negative()} {c.abs().to_str()} {a.to_float()} {c.to_float()} {bigint.zero().to_float()}")
+}
+|v}
+    "30! = 265252859812191058636308480000000\n2^200 = 1606938044258990275541962092341162602522202993782792835301376\n(-3)^101 = -1546132562196033993109383389296863818106322566003\nfib(300) = 222232244629420445529739893461909967206666939096499764990979600\n-987654320975308643097530864309753086431 987654321222222221122222222112222222211 -121932631137021795226185032733744855963362292333223746380111126352690\n-8000000072 -111111192011111119202098766241 0 123456789012345678901234567890\n7 / 2 = 3 rem 1 (3 rem 1)\n-7 / 2 = -3 rem -1 (-3 rem -1)\n7 / -2 = -3 rem 1 (-3 rem 1)\n-7 / -2 = 3 rem -1 (3 rem -1)\n-3 rem -9999999999999999999999999999999999999997\n999999999999999998 rem 999999998000000002\n1999999999999999999 rem 1999999996000000000000000003\n10^40 / 10^20 = 100000000000000000000, 10^0 = 1, 10^9 = 1000000000\n-9223372036854775808 Some(-9223372036854775808) Some(9223372036854775807)\nNone None Some(-9223372036854775808) None Some(0)\n9223372036854775808 9223372036854775808 -85070591730234615865843651857942052864\n0: Ok(\"0\")\n-0: Ok(\"0\")\n+17: Ok(\"17\")\n000123: Ok(\"123\")\n-000: Ok(\"0\")\n1000000000: Ok(\"1000000000\")\n999999999: Ok(\"999999999\")\n: Err(\"bigint: no digits in an empty string\")\n-: Err(\"bigint: no digits after the sign\")\n+: Err(\"bigint: no digits after the sign\")\n12a: Err(\"bigint: not a digit at byte 2\")\n 1: Err(\"bigint: not a digit at byte 0\")\n1 : Err(\"bigint: not a digit at byte 1\")\n1_000: Err(\"bigint: not a digit at byte 1\")\n1.0: Err(\"bigint: not a digit at byte 1\")\n1e3: Err(\"bigint: not a digit at byte 1\")\n--1: Err(\"bigint: not a digit at byte 1\")\n0x10: Err(\"bigint: not a digit at byte 1\")\ntrue true true true true\n[\"-100000000000000000001\", \"-100000000000000000000\", \"-1000000000\", \"-4\", \"-3\", \"0\", \"5\", \"999999999\", \"1000000000\", \"99999999999999999999\", \"100000000000000000000\"]\nfalse true 1 -1 0 Some(\"123456789012345678901234567890\")\n2 Some(\"second\") Some(\"third\")\n1 -1 0 true 987654321098765432109876543210987654321 1.23456789012346e+29 -9.87654321098765e+38 0.0\n";
+  (* generated inputs: against Int wherever the Int result is the true one,
+     then the laws of arithmetic on numbers of up to 150 digits; the sum at
+     the end is the one Python's integers give for the same inputs *)
+  out "std-bigint-generated" {v|use bigint
+
+struct Gen {
+    state: Int,
+}
+
+// 31 bits from a 64-bit linear congruential generator
+fn next(mut self: Gen) -> Int {
+    self.state = self.state * 6364136223846793005 + 1442695040888963407
+    self.state.shift_right_unsigned(33)
+}
+
+// an Int of up to `bits` bits, either sign, often small or near a power of two
+fn int(mut self: Gen, bits: Int) -> Int {
+    let width = 1 + self.next() % bits
+    let raw = (self.next() << 31 ^ self.next()) & ((1 << width) - 1)
+    let v = match self.next() % 8 {
+        0 => (1 << width) - 1,
+        1 => 1 << (width - 1),
+        2 => raw % 10,
+        _ => raw,
+    }
+    if self.next() % 2 == 0 { v } else { -v }
+}
+
+// a number of up to `limit` digits, often with runs of 0s and 9s
+fn digits(mut self: Gen, limit: Int) -> Str {
+    let n = 1 + self.next() % limit
+    let mut out = bytes([])
+    if self.next() % 2 == 0 {
+        out.push(45)
+    }
+    out.push(49 + self.next() % 9)
+    let mut i = 1
+    while i < n {
+        let run = 1 + self.next() % 12
+        let kind = self.next() % 4
+        let mut j = 0
+        while j < run && i < n {
+            out.push(if kind == 0 { 48 } else if kind == 1 { 57 } else { 48 + self.next() % 10 })
+            j = j + 1
+            i = i + 1
+        }
+    }
+    out.to_str()
+}
+
+fn big(s: Str) -> bigint.BigInt {
+    match bigint.parse(s) {
+        Ok(x) => x,
+        Err(e) => panic(e),
+    }
+}
+
+// what `<` must say, from the text alone
+fn text_less(a: Str, b: Str) -> Bool {
+    let an = a.starts_with("-")
+    let bn = b.starts_with("-")
+    if an != bn {
+        return an
+    }
+    if an {
+        return text_less(b.slice(1, b.len()), a.slice(1, a.len()))
+    }
+    if a.len() != b.len() {
+        a.len() < b.len()
+    } else {
+        a < b
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut g = Gen { state: 20261210 }
+    let mut wrong: List[Str] = []
+    // against Int, wherever the Int result is the true one
+    let mut checks = 0
+    for round in 0..<3000 {
+        let x = g.int(62)
+        let y = g.int(62)
+        let p = g.int(31)
+        let q = g.int(31)
+        let a = bigint.from_int(x)
+        let b = bigint.from_int(y)
+        let ok = [
+            a.to_str() == x.to_str() && a.to_int() == Some(x) && bigint.parse(x.to_str()) == Ok(a),
+            a.add(b).to_int() == Some(x + y) && a.sub(b).to_int() == Some(x - y),
+            bigint.from_int(p).mul(bigint.from_int(q)).to_int() == Some(p * q),
+            a.mul(bigint.from_int(q)).div(bigint.from_int(if q == 0 { 1 } else { q })) == (if q == 0 { bigint.zero() } else { a }),
+            y == 0 || a.div(b).to_int() == Some(x / y) && a.rem(b).to_int() == Some(x % y),
+            (a < b) == (x < y) && (a == b) == (x == y) && a.cmp(b) == (if x < y { -1 } else if x == y { 0 } else { 1 }),
+            a.neg().to_int() == Some(-x) && a.abs().to_int() == Some(x.abs()) && a.sign() == (if x < 0 { -1 } else if x == 0 { 0 } else { 1 }),
+        ]
+        checks = checks + 1
+        if !ok.all(|c| c) {
+            wrong.push("{x} {y} {p} {q}")
+        }
+    }
+    out.print("against Int: {checks} cases, {wrong.len()} wrong {wrong.take(3)}")
+    // identities, on numbers of up to 150 digits
+    let mut bad: List[Str] = []
+    let mut sum = bigint.zero()
+    for round in 0..<600 {
+        let sa = g.digits(150)
+        let sb = g.digits(if round % 3 == 0 { 150 } else { 40 })
+        let sc = g.digits(60)
+        let a = big(sa)
+        let b = big(sb)
+        let c = big(sc)
+        let (q, r) = a.div_rem(b)
+        let ok = [
+            a.to_str() == sa && a.add(b).sub(b) == a && a.sub(b).add(b) == a && a.add(b) == b.add(a),
+            a.mul(b) == b.mul(a) && a.mul(b).div(b) == a && a.mul(b).rem(b).is_zero(),
+            a.mul(b.add(c)) == a.mul(b).add(a.mul(c)) && a.mul(b).mul(c) == a.mul(b.mul(c)),
+            q.mul(b).add(r) == a && r.abs() < b.abs() && (r.is_zero() || r.sign() == a.sign()),
+            (a < b) == text_less(sa, sb) && (a == b) == (sa == sb) && a.neg().neg() == a && a.sub(a).is_zero(),
+            a.pow(3) == a.mul(a).mul(a),
+        ]
+        if !ok.all(|c| c) {
+            bad.push("{sa} {sb} {sc}")
+        }
+        sum = sum.add(a.mul(b)).add(q).sub(r.mul(c))
+    }
+    out.print("identities: 600 cases, {bad.len()} wrong {bad.take(2)}")
+    out.print("sum {sum.to_str()}")
+}
+|v}
+    "against Int: 3000 cases, 0 wrong []\nidentities: 600 cases, 0 wrong []\nsum -3499999999984418358787600171018589642047158041398919478917796976688776378812625068894217596329952351160814495558800840408364263626786255634158590641499450422597623729862539466043458990191796653788394827806733227047530734140448318173991364063101712991070747656397859821106971415135896\n";
+  panics "std-bigint-div-zero" "use bigint\n\nfn main(root: Root) {\n    let a = bigint.pow10(30)\n    root.stdout.print(a.div(bigint.zero()).to_str())\n}\n" "division by zero";
+  panics "std-bigint-rem-zero" "use bigint\n\nfn main(root: Root) {\n    root.stdout.print(bigint.from_int(7).rem(bigint.from_int(0)).to_str())\n}\n" "division by zero";
+  panics "std-bigint-pow-negative" "use bigint\n\nfn main(root: Root) {\n    root.stdout.print(bigint.from_int(7).pow(-1).to_str())\n}\n" "bigint: pow with a negative power (-1)";
+  (* ---------- decimal: exact base-10 numbers. Reading and writing, exact
+     sums and products, each rounding mode, division to a number of places,
+     and 1.0 equal to 1.00 for ==, < and map keys ---------- *)
+  out "std-decimal" {v|use bigint
+use decimal
+
+fn d(s: Str) -> decimal.Decimal {
+    match decimal.parse(s) {
+        Ok(x) => x,
+        Err(e) => panic(e),
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    // reading and writing: every digit kept, zeros at the end not
+    for s in ["0", "-0", "0.00", "1", "-1", "1.50", "19.99", "-0.050", "000123.4500", ".5", "5.", "+7.25", "1e3", "1.5E-3", "-2.5e+2", "12345678901234567890.123456789012345678901234567890", "0.000000000000000000000000000001", "1e-10000", "9e10000"] {
+        let x = d(s)
+        let text = x.to_str()
+        out.print("{s} -> {if text.len() > 60 { "{text.slice(0, 12)}..({text.len()} bytes)" } else { text }} unscaled {if x.scale() > 99 { "-" } else { x.unscaled().to_str().slice(0, 40) }} scale {x.scale()} again {decimal.parse(text) == Ok(x)}")
+    }
+    for s in ["", "-", "+", ".", "-.", "1.2.3", "1,5", " 1", "1 ", "1_000", "abc", "1e", "1e+", "1e5x", "1e10001", "1e-10001", "1e999999999999999999999", "NaN", "Infinity", "-inf", "0x1p3", "1.5f", "--1", "1.-5"] {
+        out.print("{s}: {decimal.parse(s).map(|x| x.to_str())}")
+    }
+    // exact arithmetic
+    out.print("{d("0.1").add(d("0.2")).to_str()} {d("0.1").add(d("0.2")) == d("0.3")} {0.1 + 0.2 == 0.3}")
+    let mut total = decimal.zero()
+    for i in 0..<10 {
+        total = total.add(d("0.1"))
+    }
+    out.print("{total.to_str()} {total == decimal.from_int(1)}")
+    out.print("{d("19.99").mul(d("3")).to_str()} {d("1.15").mul(d("1.15")).to_str()} {d("-0.5").mul(d("0.5")).to_str()} {d("100").sub(d("99.99")).to_str()} {d("1e30").add(d("1e-30")).to_str()}")
+    out.print("{d("1e30").add(d("1e-30")).sub(d("1e30")).to_str()} {d("123.456").neg().to_str()} {d("-123.456").abs().to_str()} {d("5").sub(d("5")).to_str()} {d("2.50").mul(d("4")).to_str()} {d("250").mul(d("0.04")).to_str()}")
+    // the modes: each row is a number rounded to a whole one
+    let modes = [("half-even", decimal.HalfEven), ("half-up", decimal.HalfUp), ("half-down", decimal.HalfDown), ("down", decimal.Down), ("up", decimal.Up), ("floor", decimal.Floor), ("ceiling", decimal.Ceiling)]
+    out.print("        {modes.map(|m| m.0).join(" ")}")
+    for s in ["5.5", "2.5", "1.6", "1.1", "1.0", "-1.0", "-1.1", "-1.6", "-2.5", "-5.5", "0.5", "-0.5", "1.5", "0.4999", "2.5001", "-0.0001"] {
+        out.print("{s}: {modes.map(|m| d(s).round(0, m.1).to_str()).join(" ")}")
+    }
+    // to places, and to tens and hundreds
+    out.print("{d("2.345").round(2, decimal.HalfEven).to_str()} {d("2.355").round(2, decimal.HalfEven).to_str()} {d("2.345").round(2, decimal.HalfUp).to_str()} {d("2.3450001").round(2, decimal.HalfEven).to_str()} {d("1.005").round(2, decimal.HalfUp).to_str()} {d("2.3").round(5, decimal.Up).to_str()}")
+    out.print("{d("1250").round(-2, decimal.HalfEven).to_str()} {d("1350").round(-2, decimal.HalfEven).to_str()} {d("1250").round(-2, decimal.HalfUp).to_str()} {d("49").round(-2, decimal.HalfUp).to_str()} {d("-1251").round(-1, decimal.Floor).to_str()} {d("0.004").round(2, decimal.Up).to_str()}")
+    // dividing: the places and the mode are part of the question
+    out.print("{d("1").div(d("3"), 4, decimal.HalfEven).to_str()} {d("2").div(d("3"), 4, decimal.HalfEven).to_str()} {d("2").div(d("3"), 4, decimal.Down).to_str()} {d("-2").div(d("3"), 4, decimal.Floor).to_str()} {d("1").div(d("8"), 2, decimal.HalfEven).to_str()} {d("1").div(d("8"), 2, decimal.HalfUp).to_str()} {d("1").div(d("8"), 3, decimal.HalfUp).to_str()}")
+    out.print("{d("100").div(d("7"), 0, decimal.HalfUp).to_str()} {d("100").div(d("7"), 30, decimal.HalfUp).to_str()} {d("12345").div(d("0.01"), 2, decimal.HalfUp).to_str()} {d("0.01").div(d("12345"), 10, decimal.HalfEven).to_str()} {d("1e20").div(d("3e-5"), -3, decimal.HalfEven).to_str()} {d("0").div(d("7"), 2, decimal.Up).to_str()}")
+    // a bill split three ways, and the cent that is left
+    let bill = d("100.00")
+    let share = bill.div(decimal.from_int(3), 2, decimal.Down)
+    out.print("{share.to_fixed(2)} x 3 + {bill.sub(share.mul(decimal.from_int(3))).to_fixed(2)}")
+    // one representation: equality, order and hashing go by value, whatever the zeros
+    out.print("{d("1.0") == d("1.00")} {d("1.0") == d("1")} {d("-0") == d("0")} {d("1e2") == d("100.000")} {d("0.10") < d("0.2")} {d("-0.10") < d("-0.2")} {d("2") < d("10")} {d("1.5").cmp(d("1.50"))} {d("1.5").cmp(d("1.49"))} {d("-3").cmp(d("2"))}")
+    let sorted = [d("1.5"), d("-1.5"), d("-1.51"), d("0"), d("10"), d("9.99"), d("-0.001"), d("0.15"), d("0.151"), d("-20"), d("1e-7"), d("-1e-7"), d("1.50"), d("0.2"), d("-1.49"), d("100"), d("-0.15"), d("-0.150001")].sort()
+    out.print("{sorted.map(|x| x.to_str())}")
+    let mut seen: Map[decimal.Decimal, Str] = map()
+    seen[d("1.0")] = "first"
+    seen[d("1.00")] = "second"
+    seen[d("-1")] = "third"
+    out.print("{seen.len()} {seen.get(d("1"))} {seen.get(d("0.5").add(d("0.5")))} {seen.get(d("1.5").sub(d("2.5")))} {[d("3.0"), d("3"), d("3.00")].distinct().len()}")
+    // writing with a number of places
+    out.print("{d("1.5").to_fixed(2)} {d("5").to_fixed(2)} {d("5.555").to_fixed(2)} {d("5.565").to_fixed(2)} {d("-0.001").to_fixed(2)} {d("1234.5").to_fixed(0)} {d("0").to_fixed(3)} {d("-7").to_fixed(1)} {d("1e3").to_fixed(1)}")
+    // the parts, and other numbers
+    let price = d("19.99")
+    out.print("{price.unscaled().to_str()} {price.scale()} {decimal.from_unscaled(bigint.from_int(1999), 2) == price} {decimal.from_unscaled(bigint.from_int(-5), -3).to_str()} {decimal.from_int(-42).to_str()} {decimal.from_bigint(bigint.pow10(25)).to_str()}")
+    out.print("{d("1500").to_int()} {d("1.5").to_int()} {d("1e30").to_int()} {d("1e30").to_bigint().map(|b| b.to_str())} {d("-2.50").to_bigint().is_none()} {d("-7").sign()} {d("0.0").sign()} {d("0.0").is_zero()} {d("-0.1").is_negative()}")
+    out.print("{d("0.1").to_float()} {d("-12.5").to_float()} {d("1e300").to_float()} {d("123456789.125").to_float()} {decimal.from_float(0.1).map(|x| x.to_str())} {decimal.from_float(-2.5e-7).map(|x| x.to_str())} {decimal.from_float(1e21).map(|x| x.to_str())} {decimal.from_float(0.0 / 0.0).is_none()} {decimal.from_float(1.0 / 0.0).is_none()}")
+}
+|v}
+    "0 -> 0 unscaled 0 scale 0 again true\n-0 -> 0 unscaled 0 scale 0 again true\n0.00 -> 0 unscaled 0 scale 0 again true\n1 -> 1 unscaled 1 scale 0 again true\n-1 -> -1 unscaled -1 scale 0 again true\n1.50 -> 1.5 unscaled 15 scale 1 again true\n19.99 -> 19.99 unscaled 1999 scale 2 again true\n-0.050 -> -0.05 unscaled -5 scale 2 again true\n000123.4500 -> 123.45 unscaled 12345 scale 2 again true\n.5 -> 0.5 unscaled 5 scale 1 again true\n5. -> 5 unscaled 5 scale 0 again true\n+7.25 -> 7.25 unscaled 725 scale 2 again true\n1e3 -> 1000 unscaled 1000 scale 0 again true\n1.5E-3 -> 0.0015 unscaled 15 scale 4 again true\n-2.5e+2 -> -250 unscaled -250 scale 0 again true\n12345678901234567890.123456789012345678901234567890 -> 12345678901234567890.12345678901234567890123456789 unscaled 1234567890123456789012345678901234567890 scale 29 again true\n0.000000000000000000000000000001 -> 0.000000000000000000000000000001 unscaled 1 scale 30 again true\n1e-10000 -> 0.0000000000..(10002 bytes) unscaled - scale 10000 again true\n9e10000 -> 900000000000..(10001 bytes) unscaled 9000000000000000000000000000000000000000 scale 0 again true\n: Err(\"decimal: no digits in an empty string\")\n-: Err(\"decimal: expected a digit at byte 1\")\n+: Err(\"decimal: expected a digit at byte 1\")\n.: Err(\"decimal: expected a digit at byte 1\")\n-.: Err(\"decimal: expected a digit at byte 2\")\n1.2.3: Err(\"decimal: not a digit at byte 3\")\n1,5: Err(\"decimal: not a digit at byte 1\")\n 1: Err(\"decimal: expected a digit at byte 0\")\n1 : Err(\"decimal: not a digit at byte 1\")\n1_000: Err(\"decimal: not a digit at byte 1\")\nabc: Err(\"decimal: expected a digit at byte 0\")\n1e: Err(\"decimal: expected a digit of the exponent at byte 2\")\n1e+: Err(\"decimal: expected a digit of the exponent at byte 3\")\n1e5x: Err(\"decimal: not a digit at byte 3\")\n1e10001: Err(\"decimal: the exponent at byte 2 is outside -10000 to 10000\")\n1e-10001: Err(\"decimal: the exponent at byte 3 is outside -10000 to 10000\")\n1e999999999999999999999: Err(\"decimal: the exponent at byte 2 is outside -10000 to 10000\")\nNaN: Err(\"decimal: expected a digit at byte 0\")\nInfinity: Err(\"decimal: expected a digit at byte 0\")\n-inf: Err(\"decimal: expected a digit at byte 1\")\n0x1p3: Err(\"decimal: not a digit at byte 1\")\n1.5f: Err(\"decimal: not a digit at byte 3\")\n--1: Err(\"decimal: expected a digit at byte 1\")\n1.-5: Err(\"decimal: not a digit at byte 2\")\n0.3 true false\n1 true\n59.97 1.3225 -0.25 0.01 1000000000000000000000000000000.000000000000000000000000000001\n0.000000000000000000000000000001 -123.456 123.456 0 10 10\n        half-even half-up half-down down up floor ceiling\n5.5: 6 6 5 5 6 5 6\n2.5: 2 3 2 2 3 2 3\n1.6: 2 2 2 1 2 1 2\n1.1: 1 1 1 1 2 1 2\n1.0: 1 1 1 1 1 1 1\n-1.0: -1 -1 -1 -1 -1 -1 -1\n-1.1: -1 -1 -1 -1 -2 -2 -1\n-1.6: -2 -2 -2 -1 -2 -2 -1\n-2.5: -2 -3 -2 -2 -3 -3 -2\n-5.5: -6 -6 -5 -5 -6 -6 -5\n0.5: 0 1 0 0 1 0 1\n-0.5: 0 -1 0 0 -1 -1 0\n1.5: 2 2 1 1 2 1 2\n0.4999: 0 0 0 0 1 0 1\n2.5001: 3 3 3 2 3 2 3\n-0.0001: 0 0 0 0 -1 -1 0\n2.34 2.36 2.35 2.35 1.01 2.3\n1200 1400 1300 0 -1260 0.01\n0.3333 0.6667 0.6666 -0.6667 0.12 0.13 0.125\n14 14.285714285714285714285714285714 1234500 0.00000081 3333333333333333333333000 0\n33.33 x 3 + 0.01\ntrue true true true true false true 0 1 -1\n[\"-20\", \"-1.51\", \"-1.5\", \"-1.49\", \"-0.150001\", \"-0.15\", \"-0.001\", \"-0.0000001\", \"0\", \"0.0000001\", \"0.15\", \"0.151\", \"0.2\", \"1.5\", \"1.5\", \"9.99\", \"10\", \"100\"]\n2 Some(\"second\") Some(\"second\") Some(\"third\") 1\n1.50 5.00 5.56 5.56 0.00 1234 0.000 -7.0 1000.0\n1999 2 true -5000 -42 10000000000000000000000000\nSome(1500) None None Some(\"1000000000000000000000000000000\") true -1 0 true true\n0.1 -12.5 1e+300 123456789.125 Some(\"0.1\") Some(\"-0.00000025\") Some(\"1000000000000000000000\") true true\n";
+  (* generated inputs against Int arithmetic on the unscaled numbers; the
+     sum at the end is the one Python's decimal module gives *)
+  out "std-decimal-generated" {v|use bigint
+use decimal
+
+struct Gen {
+    state: Int,
+}
+
+// 31 bits from a 64-bit linear congruential generator
+fn next(mut self: Gen) -> Int {
+    self.state = self.state * 6364136223846793005 + 1442695040888963407
+    self.state.shift_right_unsigned(33)
+}
+
+// an Int of up to `bits` bits, either sign, often ending in zeros or fives
+fn int(mut self: Gen, bits: Int) -> Int {
+    let width = 1 + self.next() % bits
+    let raw = (self.next() << 31 ^ self.next()) & ((1 << width) - 1)
+    let v = match self.next() % 6 {
+        0 => raw - raw % 1000,
+        1 => raw - raw % 10 + 5,
+        2 => raw - raw % 100 + 50,
+        _ => raw,
+    }
+    if self.next() % 2 == 0 { v } else { -v }
+}
+
+fn pow10(n: Int) -> Int {
+    let mut p = 1
+    for i in 0..<n {
+        p = p * 10
+    }
+    p
+}
+
+// `x` with its last `scale` digits after the point, written by hand
+fn written(x: Int, scale: Int) -> Str {
+    let p = pow10(scale)
+    let whole = (x / p).abs()
+    let part = (x % p).abs()
+    let lead = if x < 0 { "-" } else { "" }
+    if scale == 0 {
+        return "{lead}{whole}"
+    }
+    let digits = "{part}"
+    "{lead}{whole}.{bytes_of(48, scale - digits.len()).to_str()}{digits}"
+}
+
+// `n / d` rounded to a whole number by `mode`, in Int arithmetic
+fn rounded(n: Int, d: Int, mode: decimal.Rounding) -> Int {
+    let q = n / d
+    let r = n % d
+    if r == 0 {
+        return q
+    }
+    let neg = n < 0 != (d < 0)
+    let twice = 2 * r.abs()
+    let half = if twice < d.abs() { -1 } else if twice == d.abs() { 0 } else { 1 }
+    let away = match mode {
+        decimal.Down => false,
+        decimal.Up => true,
+        decimal.Floor => neg,
+        decimal.Ceiling => !neg,
+        decimal.HalfUp => half >= 0,
+        decimal.HalfDown => half > 0,
+        decimal.HalfEven => half > 0 || half == 0 && q % 2 != 0,
+    }
+    if !away {
+        q
+    } else if neg {
+        q - 1
+    } else {
+        q + 1
+    }
+}
+
+fn dec(x: Int, scale: Int) -> decimal.Decimal {
+    decimal.from_unscaled(bigint.from_int(x), scale)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let modes = [decimal.HalfEven, decimal.HalfUp, decimal.HalfDown, decimal.Down, decimal.Up, decimal.Floor, decimal.Ceiling]
+    let mut g = Gen { state: 19990101 }
+    let mut wrong: List[Str] = []
+    let mut sum = decimal.zero()
+    for round in 0..<2500 {
+        let x = g.int(40)
+        let y = g.int(40)
+        let s = g.next() % 7
+        let t = g.next() % 7
+        let a = dec(x, s)
+        let b = dec(y, t)
+        let m = s.max(t)
+        // both as counts of the same unit
+        let xa = x * pow10(m - s)
+        let ya = y * pow10(m - t)
+        let u = g.int(22)
+        let v = g.int(22)
+        let p = g.next() % 5
+        let mode = modes[g.next() % 7]
+        let c = dec(u, s % 4)
+        let e = dec(if v == 0 { 1 } else { v }, t % 4)
+        let cut = g.next() % (s + 1)
+        let ok = [
+            a.to_fixed(s) == written(x, s) && decimal.parse(written(x, s)) == Ok(a) && decimal.parse(a.to_str()) == Ok(a),
+            a.add(b) == dec(xa + ya, m) && a.sub(b) == dec(xa - ya, m) && a.add(b) == b.add(a),
+            c.mul(e) == dec(u * (if v == 0 { 1 } else { v }), s % 4 + t % 4) && c.mul(e) == e.mul(c),
+            (a < b) == (xa < ya) && (a == b) == (xa == ya) && a.cmp(b) == (if xa < ya { -1 } else if xa == ya { 0 } else { 1 }),
+            a.round(cut, mode) == dec(rounded(x, pow10(s - cut), mode), cut),
+            c.div(e, p, mode) == dec(rounded(u * pow10(t % 4 + p), (if v == 0 { 1 } else { v }) * pow10(s % 4), mode), p),
+            a.neg() == dec(-x, s) && a.abs() == dec(x.abs(), s) && a.sign() == (if x < 0 { -1 } else if x == 0 { 0 } else { 1 }),
+            a.unscaled().mul(bigint.pow10(s - a.scale())) == bigint.from_int(x) && a.scale() <= s,
+        ]
+        if !ok.all(|k| k) {
+            wrong.push("{x} {s} {y} {t} {u} {v} {p} {cut} {ok}")
+        }
+        sum = sum.add(a.mul(b)).sub(c.div(e, p, mode))
+    }
+    out.print("against Int: 2500 cases, {wrong.len()} wrong {wrong.take(3)}")
+    out.print("sum {sum.to_str()}")
+}
+|v}
+    "against Int: 2500 cases, 0 wrong []\nsum 12619467830668008155984.266725364283\n";
+  panics "std-decimal-div-zero" "use decimal\n\nfn main(root: Root) {\n    let a = decimal.from_int(1)\n    root.stdout.print(a.div(decimal.zero(), 2, decimal.HalfEven).to_str())\n}\n" "division by zero";
+  panics "std-decimal-fixed-negative" "use decimal\n\nfn main(root: Root) {\n    root.stdout.print(decimal.from_int(1).to_fixed(-1))\n}\n" "decimal: to_fixed with a negative number of places (-1)";
+  (* both through json, yaml, toml and sql, as strings: their @encode and
+     @decode functions *)
+  out "std-decimal-convert" {v|use bigint
+use decimal
+use json
+use sql
+use toml
+use yaml
+
+struct Invoice {
+    id: Int,
+    total: decimal.Decimal,
+    tax: Option[decimal.Decimal],
+    units: bigint.BigInt,
+    lines: List[decimal.Decimal],
+}
+
+struct Account {
+    id: Int,
+    balance: decimal.Decimal,
+    atoms: bigint.BigInt,
+    limit: Option[decimal.Decimal] @key("credit-limit"),
+}
+
+fn d(s: Str) -> decimal.Decimal {
+    match decimal.parse(s) {
+        Ok(x) => x,
+        Err(e) => panic(e),
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let atoms = bigint.from_int(2).pow(200)
+    let inv = Invoice { id: 7, total: d("12345678901234567890.123456789"), tax: None, units: atoms.neg(), lines: [d("0.10"), d("-19.99"), d("1e3")] }
+    // json: both are strings, so no reader turns them into a Float
+    let text = json.encode(inv)
+    out.print(text)
+    let back: Result[Invoice, Str] = json.decode(text)
+    out.print("{back == Ok(inv)}")
+    let padded: Result[Invoice, Str] = json.decode("\{\"id\": 1, \"total\": \"1.50\", \"tax\": \"0.00\", \"units\": \"+0012\", \"lines\": [\"1E2\"]\}")
+    out.print("{padded.map(|i| "{i.total.to_str()} {i.tax.map(|t| t.to_str())} {i.units.to_str()} {i.lines.map(|l| l.to_str())}")}")
+    for bad in ["\{\"id\": 1, \"total\": 1.5, \"units\": \"1\", \"lines\": []\}", "\{\"id\": 1, \"total\": \"1,5\", \"units\": \"1\", \"lines\": []\}", "\{\"id\": 1, \"total\": \"1\", \"units\": \"1.5\", \"lines\": []\}", "\{\"id\": 1, \"total\": \"1\", \"units\": 12, \"lines\": []\}", "\{\"id\": 1, \"total\": \"1\", \"units\": \"1\", \"lines\": [\"2\", \"NaN\"]\}", "\{\"id\": 1, \"units\": \"1\", \"lines\": []\}"] {
+        let r: Result[Invoice, Str] = json.decode(bad)
+        out.print("{r.err()}")
+    }
+    let alone: Result[decimal.Decimal, Str] = json.decode("\"-0.5\"")
+    let keyed: Result[Map[Str, bigint.BigInt], Str] = json.decode("\{\"a\": \"340282366920938463463374607431768211456\"\}")
+    out.print("{alone.map(|x| x.to_str())} {keyed.map(|m| m["a"] == bigint.from_int(2).pow(128))} {json.encode([d("2.50"), d("-0")])} {json.to_value(atoms)}")
+    // yaml and toml: strings too
+    let y = yaml.encode(inv)
+    out.print(y)
+    let from_yaml: Result[Invoice, Str] = yaml.decode(y)
+    let yaml_number: Result[Invoice, Str] = yaml.decode("id: 1\ntotal: 1.5\nunits: '1'\nlines: []\n")
+    out.print("{from_yaml == Ok(inv)} {yaml_number.err()}")
+    let t = toml.encode(inv)
+    out.print("{t}")
+    let from_toml: Result[Invoice, Str] = toml.decode(t ?? "")
+    let toml_number: Result[Invoice, Str] = toml.decode("id = 1\ntotal = 1.5\nunits = \"1\"\nlines = []\n")
+    out.print("{from_toml == Ok(inv)} {toml_number.err()}")
+    // sql: text columns, read back as the same numbers
+    let db = sql.memory()?
+    db.exec("CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance TEXT, atoms TEXT, \"credit-limit\" TEXT)", [])?
+    let rich = Account { id: 1, balance: d("1000000000000000000000.01"), atoms, limit: Some(d("500.00")) }
+    let poor = Account { id: 2, balance: d("-0.05"), atoms: bigint.zero(), limit: None }
+    db.exec("INSERT INTO accounts VALUES (?, ?, ?, ?)", sql.values(rich))?
+    db.exec("INSERT INTO accounts VALUES (?, ?, ?, ?)", sql.values(poor))?
+    let all: List[Account] = db.all("SELECT * FROM accounts ORDER BY id", [])?
+    out.print("{all == [rich, poor]} {sql.values(rich)}")
+    db.exec("INSERT INTO accounts VALUES (3, 'ten', '1', NULL)", [])?
+    db.exec("INSERT INTO accounts VALUES (5, '1', '1.5', NULL)", [])?
+    for id in [3, 5] {
+        let one: Result[Option[Account], IoError] = db.one("SELECT * FROM accounts WHERE id = ?", [sql.Int(id)])
+        out.print("{one.err()}")
+    }
+    let sum: List[Account] = db.all("SELECT * FROM accounts WHERE id < 3 ORDER BY id", [])?
+    out.print("{sum.fold(decimal.zero(), |acc, a| acc.add(a.balance)).to_fixed(2)}")
+    Ok(())
+}
+|v}
+    "{\"id\":7,\"total\":\"12345678901234567890.123456789\",\"units\":\"-1606938044258990275541962092341162602522202993782792835301376\",\"lines\":[\"0.1\",\"-19.99\",\"1000\"]}\ntrue\nOk(\"1.5 Some(\\\"0\\\") 12 [\\\"100\\\"]\")\nSome(\"`total`: expected a string, found a number\")\nSome(\"`total`: expected a decimal number as text, such as \\\"19.99\\\"\")\nSome(\"`units`: expected an integer as text, such as \\\"-12345678901234567890\\\"\")\nSome(\"`units`: expected a string, found a number\")\nSome(\"`lines[1]`: expected a decimal number as text, such as \\\"19.99\\\"\")\nSome(\"`total` is missing\")\nOk(\"-0.5\") Ok(true) [\"2.5\",\"0\"] Str(\"1606938044258990275541962092341162602522202993782792835301376\")\nid: 7\ntotal: \"12345678901234567890.123456789\"\nunits: \"-1606938044258990275541962092341162602522202993782792835301376\"\nlines:\n  - \"0.1\"\n  - \"-19.99\"\n  - \"1000\"\n\ntrue Some(\"`total`: expected a string, found a float\")\nOk(\"id = 7\\ntotal = \\\"12345678901234567890.123456789\\\"\\nunits = \\\"-1606938044258990275541962092341162602522202993782792835301376\\\"\\nlines = [\\\"0.1\\\", \\\"-19.99\\\", \\\"1000\\\"]\\n\")\ntrue Some(\"`total`: expected a string, found a float\")\ntrue [Int(1), Text(\"1000000000000000000000.01\"), Text(\"1606938044258990275541962092341162602522202993782792835301376\"), Text(\"500\")]\nSome(Failed(\"sql: column `balance` for `Account.balance`: expected a decimal number as text, such as \\\"19.99\\\"\"))\nSome(Failed(\"sql: column `atoms` for `Account.atoms`: expected an integer as text, such as \\\"-12345678901234567890\\\"\"))\n999999999999999999999.96\n";
   (* ---------- collections: Heap, Deque and Set, checked against sort and
      a list model; and the values stay values ---------- *)
   out "collections" {v|use collections

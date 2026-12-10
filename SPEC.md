@@ -71,7 +71,7 @@ Statements are separated by a newline or `;`. Two statements on one line without
 
 | Type | Values | Notes |
 | --- | --- | --- |
-| `Int` | 64-bit signed integers | Arithmetic wraps on overflow, the same in both backends. `x / -1` and `x % -1` wrap too instead of trapping, `abs()` of the smallest Int is itself, and `Float.to_int()` saturates (NaN gives 0). `Int64` is another name for `Int`, the same type, so it reads naturally beside `UInt64` and in foreign blocks. |
+| `Int` | 64-bit signed integers | Arithmetic wraps on overflow, the same in both backends. `x / -1` and `x % -1` wrap too instead of trapping, `abs()` of the smallest Int is itself, and `Float.to_int()` saturates (NaN gives 0). `Int64` is another name for `Int`, the same type, so it reads naturally beside `UInt64` and in foreign blocks. For integers that grow instead of wrapping, `bigint.BigInt`, and for exact decimal fractions, `decimal.Decimal` (section 19). |
 | `UInt8`, `UInt16`, `UInt32`, `UInt64` | unsigned integers of 8, 16, 32 and 64 bits | Arithmetic wraps modulo 2^bits; a shift by the width or more gives 0. An integer literal takes the type where one is expected (`let b: UInt8 = 255`, `[1, 2]` as a `List[UInt16]`, a match arm) and must fit (E0201); there is no unary minus. A UInt does not mix with `Int` or with another fixed-size type (E0201, with a note naming the conversion): convert with `n.to_uint8()` and the like, which wrap, and `u.to_int()`. For bytes, hashes and C's formats. |
 | `Int8`, `Int16`, `Int32` | signed integers of 8, 16 and 32 bits, two's complement | Every rule of the `UInt` types, with signed wrapping: `Int8` 127 + 1 is -128, and `x / -1` and `x % -1` of the smallest value wrap, as for `Int`. `>>` shifts in the sign, so a shift by the width or more gives 0, or -1 for a negative value; a negative shift count and division by zero panic, as for `Int`. A literal may be negative (`let t: Int16 = -40`) and must fit: `let b: Int8 = 128` is E0201, which names the range (-128 to 127). `-x` and `abs()` wrap at the smallest value. For samples, file formats' signed fields, protobuf's int32 and C's `int8_t` to `int32_t`. |
 | `Float` | IEEE 754 double | No fused multiply-add, so both backends give identical results. |
@@ -2007,7 +2007,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 
 | Module | May take |
 | --- | --- |
-| `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack`, `collections`, `toml` | nothing: pure |
+| `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack`, `collections`, `toml`, `bigint`, `decimal` | nothing: pure |
 | `http` | `net` (Net, Conn) and `listen` (Listener, Conn); trusted with the runtime's own helper that writes a line to stderr, for a handler that panicked |
 | `time` | `clock` and `fs`, for `within` and `load_zone` alone |
 | `sql` | `fs` (the database file's directory); trusted with C (`[trust] foreign = ["sql"]`) to call SQLite |
@@ -2931,12 +2931,86 @@ fn main(root: Root) {
 }
 ```
 
+### bigint
+
+Integers of any size. An `Int` wraps at 64 bits (section 3); a `BigInt` grows instead. Limen has no operators for library types and no interface that `+` goes through, so arithmetic is methods, `a.add(b)`; comparison is not. A number has exactly one representation, written so that the order of its fields is the order of the numbers, so `==`, `!=`, `<`, `sort()`, `min()`, `distinct()` and map keys all go by value, as for an `Int`: a `BigInt` is plain data, and satisfies `Ordered` and `Key`.
+
+| Item | Meaning |
+| --- | --- |
+| `struct BigInt { size: Int, limbs: Bytes }` | how it is stored: the count of base-1,000,000,000 digits, negative for a negative number and 0 for zero, and the digits, most significant first, 4 bytes each (999,999,999 minus each digit for a negative number). Make one with the functions below; a value built by hand with other contents is not a number. `"{x}"` prints these fields: print with `x.to_str()` |
+| `from_int(n) -> BigInt`, `zero()`, `one()`, `pow10(n)` | the number `n`; 0; 1; 10 to the power `n` (a negative `n` panics) |
+| `parse(s) -> Result[BigInt, Str]` | digits after an optional `+` or `-`, and nothing else: no spaces, `_`, point or exponent. Zeros in front are read. The error names the byte: "bigint: not a digit at byte 2" |
+| `x.to_str()` | decimal, `-` before a negative number |
+| `x.to_int() -> Option[Int]` | the number as an `Int`, `None` when it does not fit: it never wraps |
+| `x.to_float()` | the nearest `Float`, as `parse_float` reads the digits; infinity past the largest |
+| `x.add(y)`, `x.sub(y)`, `x.mul(y)` | the sum, the difference and the product, exactly |
+| `x.div(y)`, `x.rem(y)`, `x.div_rem(y) -> (BigInt, BigInt)` | as `/` and `%` on `Int` (section 5): the quotient rounded toward zero, the remainder with the sign of `x`, so `q.mul(y).add(r) == x`; -7 by 2 is -3 and leaves -1. A zero `y` panics, `division by zero` |
+| `x.pow(n)` | `x` to the power `n`, by squaring; a negative `n` panics |
+| `x.neg()`, `x.abs()`, `x.sign()` (-1, 0 or 1), `x.is_zero()`, `x.is_negative()` | |
+| `x.cmp(y)` | -1, 0 or 1; what `<` and `==` say |
+
+```
+use bigint
+
+fn main(root: Root) {
+    let mut f = bigint.one()
+    for i in 1..<31 {
+        f = f.mul(bigint.from_int(i))
+    }
+    root.stdout.print(f.to_str())                         // 265252859812191058636308480000000
+    root.stdout.print("{f > bigint.pow10(30)} {f.to_int()}")    // true None
+}
+```
+
+In json, yaml, toml and sql a `BigInt` is a string of its digits, `"265252859812191058636308480000000"`, through its `@encode` and `@decode` functions (json, above): a JSON number is a `Float` to most readers, here included, and would lose digits past the 15th, so a number in its place is refused ("`n`: expected a string, found a number"), and so is a string that is not an integer ("`n`: expected an integer as text, such as \"-12345678901234567890\""). In sql and postgres it is a text column, or one Postgres reads from text, such as `numeric`.
+
+Adding, subtracting, comparing, reading and writing take time in proportion to the digits. Multiplying and dividing are the schoolbook methods (division is Knuth's Algorithm D), the digits of one number times the digits of the other: two numbers of 10,000 digits multiply in about 3 ms and divide in about 5, two of 100,000 in about half a second and two seconds, and there is nothing faster for larger ones. Numbers below 10^18 take a short path through `Int` arithmetic, a fraction of a microsecond an operation.
+
+### decimal
+
+Exact decimal numbers, for money and anything else counted in tenths and hundredths. A `Float` holds 0.1 only approximately, so `0.1 + 0.2 == 0.3` is false; a `Decimal` holds the digits themselves: an integer of any size (the unscaled number, a `bigint.BigInt`) and a scale, how many of its digits come after the point. Adding, subtracting and multiplying are exact. Dividing takes how many decimals to keep and how to round, since a quotient such as 1/3 has no end. Nothing goes through a `Float` except `from_float` and `to_float`.
+
+Arithmetic is methods, as for `bigint`: `price.mul(qty).round(2, decimal.HalfEven)`. Comparison is not. Limen compares structs field by field and has no way for a type to say otherwise, so a `Decimal` has exactly one representation for each number, written so that the order of its fields is the order of the numbers. `==`, `<`, `sort()`, `min()`, `distinct()` and map keys therefore all go by value, and `1.0 == 1.00`: equality and hashing ignore the scale a number was written with. The price is that a `Decimal` does not remember zeros at the end: `parse("1.50")` is the number 1.5, `to_str()` writes `1.5`, and `to_fixed(2)` writes `1.50`. (Keeping the written scale, as Java's `BigDecimal` does, would make `1.0 == 1.00` false and `total == decimal.from_int(10)` wrong for a total of `10.00`.)
+
+| Item | Meaning |
+| --- | --- |
+| `struct Decimal { sign: Int, exp: Int, digits: Str }` | how it is stored: -1, 0 or 1; the power of ten the number 0.DIGITS is multiplied by (negated for a negative number); and the digits from the first that is not 0 to the last (9 minus each, then `:`, for a negative number). Make one with the functions below; a value built by hand with other contents is not a number. `"{x}"` prints these fields: print with `x.to_str()` |
+| `enum Rounding` | `HalfEven` (to the nearest, a tie to the even digit: 2.5 to 2, 3.5 to 4; banker's rounding), `HalfUp` (a tie away from zero: 2.5 to 3, -2.5 to -3), `HalfDown` (a tie toward zero), `Down` (toward zero), `Up` (away from zero), `Floor` (toward negative infinity), `Ceiling` (toward positive infinity) |
+| `parse(s) -> Result[Decimal, Str]` | digits with an optional point among them, after an optional `+` or `-`, then optionally `e` or `E` and a power of ten from -10000 to 10000: `19.99`, `-0.050`, `.5`, `5.`, `1.5e3`. Every digit is kept, however many. No spaces, `_`, `NaN` or `Infinity`. The error names the byte: "decimal: not a digit at byte 1" |
+| `from_int(n)`, `from_bigint(b)`, `zero()` | a whole number |
+| `from_unscaled(unscaled: BigInt, scale: Int)` | `unscaled` with its last `scale` digits after the point: 1999 and 2 is 19.99, cents as an amount; a negative `scale` adds zeros |
+| `x.unscaled() -> BigInt`, `x.scale() -> Int` | the number as an integer and the digits after the point, the fewest that hold it: 1999 and 2 for 19.99, 15 and 1 for 1.50, 1500 and 0 for 1500 |
+| `x.to_str()` | in full, never with an exponent, without zeros at the end: `-0.05`, `1500`, `19.99`. `parse(x.to_str()) == Ok(x)` |
+| `x.to_fixed(places)` | with exactly `places` digits after the point, rounded half-even when it has more: `1.50`, `5.00`; a negative `places` panics |
+| `x.add(y)`, `x.sub(y)`, `x.mul(y)` | exactly |
+| `x.div(y, places, mode)` | the quotient with `places` digits after the point, the rest rounded by `mode`: 1 by 3 to 4 places is 0.3333. A negative `places` rounds to tens, hundreds and so on. A zero `y` panics, `division by zero` |
+| `x.round(places, mode)` | at most `places` digits after the point: 2.345 to 2 places is 2.34 half-even and 2.35 half-up; a number with no more digits than that is unchanged. This is other libraries' `quantize`, without the zeros at the end |
+| `x.neg()`, `x.abs()`, `x.sign()` (-1, 0 or 1), `x.is_zero()`, `x.is_negative()`, `x.cmp(y)` | |
+| `x.to_bigint() -> Option[BigInt]`, `x.to_int() -> Option[Int]` | a whole number, `None` when it is not whole (or does not fit an `Int`) |
+| `from_float(f) -> Option[Decimal]`, `x.to_float()` | the decimal `f.to_str()` writes, which is `f` to 15 significant digits, `None` for NaN and the infinities; and the nearest `Float` |
+
+```
+use decimal
+
+fn main(root: Root) -> Result[(), Str] {
+    let price = decimal.parse("19.99")?
+    let total = price.mul(decimal.from_int(3))                       // 59.97
+    let each = total.div(decimal.from_int(7), 2, decimal.HalfEven)   // 8.57
+    root.stdout.print("{total.to_fixed(2)} {each.to_fixed(2)} {total > each}")
+    Ok(())
+}
+```
+
+In json, yaml, toml and sql a `Decimal` is a string, `"19.99"`, through its `@encode` and `@decode` functions, written as `to_str()` writes it and read as `parse` reads it, so `"1.50"` and `"1.5E0"` are read too. It is a string and not a JSON number so that no reader on the way turns it into a `Float`: a number in its place is refused ("`total`: expected a string, found a number"), and a string that is not a decimal is "`total`: expected a decimal number as text, such as \"19.99\"". In `sql` it is a TEXT column. In `postgres` a `numeric` column already arrives as its text and a text parameter is read by the server as the column's type, so a struct field of type `Decimal` (or `Option[Decimal]`) reads a `numeric` column with `db.all` and writes one with `postgres.values`; a `numeric` that holds `NaN` or `Infinity` is an error naming the column.
+
+A `Decimal` of up to 18 digits takes about a microsecond to add and a few to multiply and divide; larger ones cost what `bigint` costs. A number's size is its digits and its distance from the point: `parse` refuses a power of ten past 10000, so a short text cannot ask for a huge number, but arithmetic does not stop a program from building one.
+
 ## 20. Not yet
 
 The core language is close to complete; what is missing is mostly around it.
 
 - Platforms: no Windows (fibers, the poller and the sandbox are macOS and Linux only); x86-64 has not run on real hardware; no cross-compilation or WebAssembly target.
-- Standard library: no time zones, decimals or big integers, no metrics or tracing, and no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`.
+- Standard library: no time zones, no metrics or tracing, and no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`.
 - Tooling: no incremental checking and no linter.
 - Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (`.deb` and tarballs), but no apt repository; no stability promise yet.
 - Language: no generators or iterators, and conversions the compiler writes only for JSON, YAML, protobuf and SQL rows.
