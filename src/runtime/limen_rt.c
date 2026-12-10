@@ -1627,11 +1627,12 @@ static void w_zone_local(char *buf, size_t cap) {
   if (fgets(buf, (int)cap, f)) buf[strcspn(buf, "\r\n \t")] = 0; else buf[0] = 0;
   fclose(f);
 }
-/* a POSIX TZ rule's bytes: printable ASCII without spaces, and no `/` */
+/* a POSIX TZ rule's bytes: printable ASCII without spaces (a rule's `/`
+   gives a change's time; a TZ that starts with `/` is a path, not a rule) */
 static int w_zone_rule_ok(const char *s, size_t n) {
-  if (n == 0 || n > 255) return 0;
+  if (n == 0 || n > 255 || s[0] == '/') return 0;
   for (size_t i = 0; i < n; i++)
-    if (s[i] <= ' ' || s[i] > '~' || s[i] == '/') return 0;
+    if (s[i] <= ' ' || s[i] > '~') return 0;
   return 1;
 }
 W_RT WStr *Cap_zone_name(void) {
