@@ -60,6 +60,7 @@ usage:
   limen check FILE [--json]
   limen caps FILE [--all] [--json]
   limen eval FILE [-- ARGS...]  (run FILE by interpreting it, as the playground does)
+  limen derive FILE        (print what the `@derive`s of FILE's types write)
   limen explain CODE
   limen test FILE [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
   limen fmt FILE... [--write | --check]
@@ -143,6 +144,8 @@ fn main(root: Root) -> Int {
         ["index", "entry", dir] => registry.entry(index_cx(cx, root.env), dir),
         ["index", ..] => die_usage(err, "index takes `entry`, and optionally the package's directory"),
         ["eval", file] => eval_cmd(cx, root, file, []),
+        ["derive", file] => derive_cmd(cx, file),
+        ["derive", ..] => die_usage(err, "derive takes one FILE"),
         ["run", ..rest] => run_cmd(cx, root, rest),
         ["test", ..rest] => test_args(cx, root, rest),
         ["new", ..rest] => new_cmd(cx, rest),
@@ -332,7 +335,7 @@ fn checked(fs: Fs, place: disk.Place, p: loader.Program) -> Front {
         return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags }
     }
     let (p, c) = match json {
-        _ if (json.is_some() || yaml.is_some() || toml.is_some() || !rows.is_empty() || proto.is_some()) && c.diags.all(|d| d.warning) => match derive.expand(json, yaml, toml, rows, proto, grpc, p.items, c, conv.convs) {
+        _ if c.diags.all(|d| d.warning) => match derive.expand(json, yaml, toml, rows, proto, grpc, p.items, c, conv.convs) {
             None => (p, c),
             Some(x) if !x.diags.is_empty() => {
                 let diags = x.diags.filter(|d| !d.warning) + p.warnings + x.diags.filter(|d| d.warning) + c.diags.filter(|d| d.warning)

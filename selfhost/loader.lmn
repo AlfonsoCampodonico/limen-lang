@@ -8,6 +8,7 @@
 // it, by name (selfhost/sources.lmn builds them into the compiler). A file
 // it cannot see through the Fs does not exist for it.
 use ast
+use deriving
 use diag
 use disk
 use embeds
@@ -199,7 +200,11 @@ pub fn load_text(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text:
         return failed(loading.files, st.errors)
     }
     // methods promoted through struct embedding, so interfaces see them
-    let (promoted, next_id) = forwarders.forwarders(items, st.next_id)
+    // what the `@derive`s ask for, before the forwarders: a derived method
+    // is promoted like any other
+    let (derived, next_id) = deriving.written(items, st.next_id)
+    let items = items + derived
+    let (promoted, next_id) = forwarders.forwarders(items, next_id)
     let names = promoted.map(rename.item_name)
     Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, std_modules, embedded: st.embedded, manifest, std_manifest, next_id, forwarders: names, alias_uses: st.alias_uses }
 }

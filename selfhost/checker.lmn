@@ -1217,6 +1217,18 @@ fn wrong_count(mut st: env.State, cx: env.Cx, fx: env.Fx, args: List[ast.Expr], 
 
 fn check_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr], sp: ast.Span, want: Option[types.Ty]) -> types.Ty {
     match env.form(st.rewrites, callee) {
+        // `default()`: the default of the type expected here, a struct or
+        // enum with `@derive(default)`. The use keeps the type, and
+        // derive.lmn's `expand` points it at the type's function once the
+        // program has checked.
+        EVar("default") if !fx.is_local("default") && !cx.fns.contains("default") => {
+            if !args.is_empty() {
+                wrong_count(mut st, cx, fx, args, sp, "`default` takes no arguments")
+            }
+            let t = st.fresh()
+            st.set_inst(callee, [("$default", t)])
+            return t
+        },
         EVar(n) => match builtin_call(mut st, cx, fx, n, args, sp) {
             Some(done) => {
                 return done
@@ -2252,7 +2264,7 @@ fn with_default(st: env.State, cx: env.Cx, e: ast.Expr, recv: ast.Expr, dflt: as
 // Bool (false first), (), and lists, arrays, tuples, structs and enums of
 // ordered types, compared item by item. Returns the first type in the way,
 // if any.
-fn unordered(st: env.State, cx: env.Cx, t: types.Ty) -> Option[types.Ty] {
+pub fn unordered(st: env.State, cx: env.Cx, t: types.Ty) -> Option[types.Ty] {
     first_in_way(st, cx, t, false, []).0
 }
 

@@ -1441,6 +1441,8 @@ fn deprecated_of(it: ast.Item) -> Option[(Str, ast.Span)] {
 fn attr_spans(it: ast.Item) -> List[ast.Span] {
     match it {
         IFn(d) => [d.deprecated.map(|x| x.1), d.convert.map(|x| x.1)].flat_map(|o| o.map(|s| [s]) ?? []).sort_by(|s| s.lo),
+        IStruct(s) => [s.deprecated.map(|x| x.1), s.derive.map(|x| x.1)].flat_map(|o| o.map(|s| [s]) ?? []).sort_by(|s| s.lo),
+        IEnum(e) => [e.deprecated.map(|x| x.1), e.derive.map(|x| x.1)].flat_map(|o| o.map(|s| [s]) ?? []).sort_by(|s| s.lo),
         _ => deprecated_of(it).map(|x| [x.1]) ?? [],
     }
 }

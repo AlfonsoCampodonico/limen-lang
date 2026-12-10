@@ -923,7 +923,9 @@ let line_start c lo =
 (* The spans of an item's attributes, in the order they are written. *)
 let attr_spans = function
   | IFn d -> List.sort (fun (a : Span.t) (b : Span.t) -> compare a.lo b.lo) (List.filter_map (Option.map snd) [ d.fn_deprecated; d.fn_convert ])
-  | it -> Option.to_list (Option.map snd (deprecated_of it))
+  | it ->
+    let derive = match it with IStruct s -> Option.map snd s.st_derive | IEnum e -> Option.map snd e.en_derive | _ -> None in
+    List.sort (fun (a : Span.t) (b : Span.t) -> compare a.lo b.lo) (List.filter_map Fun.id [ Option.map snd (deprecated_of it); derive ])
 
 (* An item's attributes, `@deprecated(...)`, `@encode`, each on its own line
    above it, as written, then the comments between them and the item.
