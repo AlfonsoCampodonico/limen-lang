@@ -1,0 +1,4 @@
+// E0133: nothing says what this `default()` makes.
+fn main(root: Root) {
+    let q = default()
+}

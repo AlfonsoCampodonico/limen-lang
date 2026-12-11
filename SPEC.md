@@ -184,10 +184,10 @@ pub struct ObjectMeta {
 ```
 
 - The set is closed: every attribute is defined by the compiler and listed here. An unknown name is E0125, naming the closest known one, so a misspelt attribute never silently drops its meaning.
-- Arguments are literals only: a plain string on one line without interpolation, an integer, `true` or `false`, and for `@field` a kind (below). A wrong kind or count is E0128.
+- Arguments are literals only: a plain string on one line without interpolation, an integer, `true` or `false`, and for `@field` a kind (below). `@derive` alone takes names. A wrong kind or count is E0128.
 - Each attribute says where it may go; elsewhere is E0126.
 - Each is given at most once on one declaration (E0127).
-- An attribute never changes what a program computes, except through the conversions it is defined for.
+- An attribute never changes what a program computes, except through the conversions it is defined for and the functions `@derive` writes.
 
 | Attribute | On | Meaning |
 |---|---|---|
@@ -195,10 +195,44 @@ pub struct ObjectMeta {
 | `@deprecated("msg")` | a function or method, struct, enum, interface, type alias, named struct field or enum variant | the item is on its way out; the message says what to use instead |
 | `@field(n)`, `@field(n, kind)` | a named struct field, or an enum variant with at most one value | the field's or variant's number in protobuf (section 19, protobuf), and how it writes a number, `sint`, `fixed`, `sfixed` or `float`, not on a variant without a value: 1 to 536870911 and not 19000 to 19999 on a field or a variant with a value (a oneof's), 0 to 2147483647 on another variant (E0128 otherwise), unique within its struct or enum (E0124; a variant without one has its index) |
 | `@encode`, `@decode` | a function with a body that is not a method, at most one of the two | the function converts a type to (`@encode`) or from (`@decode`) its representation in json, yaml, sql and protobuf (section 19, json); no arguments |
+| `@derive(name, ...)` | a struct or an enum, not a C struct | what the compiler checks or writes for the type (Derive, below): `eq`, `ord`, `hash`, `show`, `default`, at least one, each at most once (E0128); another name is E0131 |
 
 A use of a deprecated item from another file than the one that declares it is warning W0003, "`load` is deprecated: use load_all", at the name as written: a call or a function used as a value, a type in a signature, a struct literal or pattern, a field read or set, a method call, a variant built or matched, an interface as a bound or `dyn`, an alias. Each written use is reported once. Uses inside the declaring file are not reported, so a module can keep using what it retires; `limen check --json` carries the warning like any other, and the program builds and runs the same.
 
-`limen fmt` puts an item's attributes on their own line above it, and a field's or variant's on its line after it, `@key` first, then `@field`, then `@deprecated`.
+`limen fmt` puts an item's attributes on their own line above it, each on its own, and a field's or variant's on its line after it, `@key` first, then `@field`, then `@deprecated`.
+
+### Derive
+
+Every type already has the structural operations: `==` and `!=` on any type that holds no function, capability, channel or `dyn` value, `<` and `sort()` on the ordered types, use as a map key (section 5, section 3), and printing by interpolation (section 13). No attribute turns them on, and none can change what they do. `@derive(...)` on a struct or an enum asks for what is left: a promise, checked where the type is declared, that it has one of those, and two things the compiler writes.
+
+```
+@derive(eq, ord, show, default)
+pub struct Config {
+    name: Str,
+    port: Int,
+    tags: List[Str],
+    retry: Option[Int],
+}
+
+fn main(root: Root) {
+    let c: Config = default()
+    root.stdout.print(c.to_str())      // Config { name: "", port: 0, tags: [], retry: None }
+}
+```
+
+| Name | What it does |
+|---|---|
+| `eq` | writes nothing. Every field, or every variant's values, must have `==`: no function, capability or `dyn` value in them (E0132). |
+| `ord` | writes nothing. Every field or value must be ordered; a type parameter among them needs the bound `Ordered` or `Key` (E0132). |
+| `hash` | writes nothing. Every field or value must be usable as a map key; a type parameter among them needs the bound `Key` (E0132). |
+| `show` | writes the method `fn to_str(self: T) -> Str { "{self}" }`, the text interpolation gives (section 13). The type then has a `to_str` to call, satisfies an interface that asks for one, and can be a `dyn` value of it. A type with a `to_str` of its own cannot also derive it (E0106). |
+| `default` | writes the type's default value, which `default()` makes (below). |
+
+- `eq`, `ord` and `hash` are for the reader and for the day a field is added: without them a `Float` added to a struct used as a map key is an error at each use, far from the cause; with `@derive(hash)` it is also one at the struct, naming the field. They never change how values compare, order or hash.
+- **The default** of a struct is each field's default, and of an enum its first variant, which must hold nothing (E0132 otherwise: "put such a variant first"). A field's default is decided by its type as written: `0` for the integer types, `0.0` for `Float`, `false`, `""`, empty `Bytes`, an empty `List` or `Map`, `None` for an `Option`, `()`, a tuple of its items' defaults, and for a struct or enum with `@derive(default)` its default. A field of any other type has none, and the `@derive(default)` is E0132 naming it: a type parameter (nothing says what its default is), a struct or enum without `@derive(default)`, a `Result`, an array, a function, a capability, a `dyn` value.
+- **`default()`** is a built-in function without arguments (E0107) that makes the default of the type expected where it is written: `let c: Config = default()`, a function's result, an argument, a field's value, a list's item. The type must be a struct or enum with `@derive(default)`, `Box[Int]` as well as `Config`; where it is not known, is a type parameter, or is any other type, it is E0133. To change some fields, name the default first: `let d: Config = default()` and then `{ d with port: 8080 }`. A function of the program's own named `default` is called as usual.
+- The functions are written when the modules have loaded, in the type's module, `pub` when the type is, with its type parameters and their bounds. `limen derive FILE` prints them (section 17), and the two compilers write the same ones.
+- A library cannot add a name to `@derive`: the set is the compiler's, like the attributes'.
 
 ### Type aliases
 
@@ -1506,6 +1540,7 @@ For a missing key with a default, write `m.get(k) ?? default`.
 | `assert(cond)` | panic with `assertion failed` unless `cond` is true |
 | `assert_eq(a, b)` | panic with `assertion failed: <a> != <b>` unless `a == b` |
 | `keep(x)` | `()`; `x` counts as used, so the work that made it is not optimized away (for benchmarks, section 12) |
+| `default()` | the default value of the struct or enum expected where it is written, which has `@derive(default)` (section 4, Derive) |
 | `embed("path")` | `Str`: the file's text, read when the program is compiled (below) |
 | `embed_bytes("path")` | `Bytes`: the file's contents, read when the program is compiled |
 | `embed_dir("path")` | `Map[Str, Bytes]`: every file under a directory, by its path inside it (`"css/site.css"`), read when the program is compiled |
@@ -1744,6 +1779,9 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0128 | an attribute's arguments of the wrong kind or count |
 | E0129 | an `@encode` or `@decode` function of the wrong shape, a second one for a type, two representations for one type, or a representation that holds its type |
 | E0130 | a field's key written `as "key"`, the old form of `@key("key")`, which is no longer read |
+| E0131 | a name `@derive` does not have |
+| E0132 | a `@derive` the type cannot have: a field without `==`, an order, a map key's form or a default |
+| E0133 | a `default()` whose type is not known, or has no `@derive(default)` |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -1807,6 +1845,7 @@ EBNF. `NL` is a newline, as described in section 2. `UPPER` is an `IDENT` that s
 ```
 program    = { "use" IDENT | { attr } [ "pub" ] ( fn | struct | enum | interface | alias ) | test | bench | foreign } ;
 attr       = "@" IDENT "(" literal { "," literal } ")" ;   (* no space after "@"; section 4 lists the set *)
+           | "@derive" "(" IDENT { "," IDENT } [ "," ] ")" ;   (* before a struct or an enum *)
 literal    = STRING | INT | "true" | "false" ;  (* a STRING on one line, without interpolation *)
 alias      = "type" IDENT [ generics ] "=" type ;
 foreign    = "foreign" STRING "{" { { attr } [ "pub" ] [ "blocking" ] "fn" IDENT "(" [ fnparams ] ")" [ "->" type ] ( NL | ";" ) } "}" ;
@@ -1885,7 +1924,7 @@ upat       = "_" | IDENT | tuplepat ;
 
 ## 17. Tools
 
-- **Which compiler.** Every command but `limen lsp` (`run`, `test`, `check`, `caps`, `build`, `fmt`, `doc`, `new`, `spec`, `explain`, `eval`, `mcp` and the package index commands `search`, `add` and `index entry`) runs the compiler written in Limen (`selfhost/limen.lmn`): the `limen` a release installs is that compiler, built from one generated C file with nothing but a C compiler, and `limen lsp` starts the OCaml compiler installed beside it as `limen-lsp`. Built that way (`-DLIMEN_TOOL`), it reads every argument as its own and holds every file, variable and program, with no operating-system sandbox, as code that ships with Limen. Its output, diagnostics, exit status, `--json`, C, `limen.toml` edits, `limen.lock`, formatted files, documentation and MCP answers are the OCaml compiler's, byte for byte. In a development build (`dune build`), the OCaml `limen` hands each command to a `limen-compiler` beside it or the one `LIMEN_COMPILER` names, and keeps it with none or with `LIMEN_COMPILER=ocaml`. It checks `run`'s grants before building, builds the development build kept in the cache (the same one the OCaml compiler keeps) and becomes it with `Exec.replace`, the grants, `--seed`, `--no-sandbox` and the arguments after `--` passed on; with no C compiler it interprets the program as `eval` does. `test` builds the test binary and runs each test `--run` and `--bench` select in a process of its own, `--coverage` included. The language server formats with the OCaml formatter. The MCP server runs an agent's programs (`limen_run`, `limen_test`) with the `limen` that handed it `mcp`.
+- **Which compiler.** Every command but `limen lsp` (`run`, `test`, `check`, `caps`, `derive`, `build`, `fmt`, `doc`, `new`, `spec`, `explain`, `eval`, `mcp` and the package index commands `search`, `add` and `index entry`) runs the compiler written in Limen (`selfhost/limen.lmn`): the `limen` a release installs is that compiler, built from one generated C file with nothing but a C compiler, and `limen lsp` starts the OCaml compiler installed beside it as `limen-lsp`. Built that way (`-DLIMEN_TOOL`), it reads every argument as its own and holds every file, variable and program, with no operating-system sandbox, as code that ships with Limen. Its output, diagnostics, exit status, `--json`, C, `limen.toml` edits, `limen.lock`, formatted files, documentation and MCP answers are the OCaml compiler's, byte for byte. In a development build (`dune build`), the OCaml `limen` hands each command to a `limen-compiler` beside it or the one `LIMEN_COMPILER` names, and keeps it with none or with `LIMEN_COMPILER=ocaml`. It checks `run`'s grants before building, builds the development build kept in the cache (the same one the OCaml compiler keeps) and becomes it with `Exec.replace`, the grants, `--seed`, `--no-sandbox` and the arguments after `--` passed on; with no C compiler it interprets the program as `eval` does. `test` builds the test binary and runs each test `--run` and `--bench` select in a process of its own, `--coverage` included. The language server formats with the OCaml formatter. The MCP server runs an agent's programs (`limen_run`, `limen_test`) with the `limen` that handed it `mcp`.
 - **Running.** `limen run FILE` builds the program as a development build (below) and runs it, with the grants, `--seed`, `--no-sandbox` and `-- ARGS` it was given; the build is kept in the build cache and run where it is, so running an unchanged program again starts at once. `limen test FILE` builds the tests the same way. Where there is no C compiler (`cc`, or the one `CC` names, is not on the PATH), `limen run` says so on stderr and hands the program to the self-hosted compiler's `eval` (below), which interprets its IR or refuses what it cannot run; with no self-hosted compiler either, and for `limen test`, it stops with an error. `--native` is the default and still accepted. `--interp`, which ran the OCaml interpreter until 0.9, is an error now, saying so.
 - `limen build FILE` compiles the program's C with optimisation (`-O3`), for the binary you ship. `limen build --dev`, `limen run` and `limen test` compile it without (`-O0`), which builds faster and runs slower; `limen test --bench` always builds optimised, so benchmarks measure the program you ship. Unoptimised code uses more stack per call, so very deep recursion reaches a task's stack limit sooner.
 - **Debugging.** A development build's C marks every Limen statement with `#line N "file.lmn"`, on every C line the statement becomes, and is compiled with `-g`, so lldb, gdb, the sanitizers and crash traces show Limen files and lines: `breakpoint set --file app.lmn --line 15` stops there, and a crash in C called from Limen shows the chain of Limen calls that led to it (`bt` in lldb: `wf_deep(...) at app.lmn:7`). The code the compiler adds between functions shows as `<generated>`. On macOS the debug information is collected next to the binary (`app.dSYM`, by `dsymutil`), and such a build is not taken from or put in the build cache, whose binaries' debug maps would name object files that are gone. A variable's C name is its Limen name and a number (`total_15`), in every build, so a debugger shows `total_15 = 42` rather than an anonymous slot; the compiler's own temporaries show as `t_12` and the like. `limen build --emit-c --dev` writes the marked C; an optimised build's C has no marks.
@@ -1897,6 +1936,7 @@ upat       = "_" | IDENT | tuplepat ;
 - `limen fmt FILE` prints the canonical formatting (`--write` rewrites, `--check` verifies).
 - `limen lsp` is a language server (diagnostics, hover, definition, references, rename, completion, quick fixes, outline); `limen mcp` is an MCP server exposing check, run, test, format, caps, type-at, references, rename and the spec to coding agents. Rename is refused when it is unsafe: the renamed program must check with no new errors, and the new name must refer to exactly the renamed places.
 - `limen caps FILE [--all] [--json]` lists each of the program's own functions (its modules' included) with its authority; `--all` adds those of the standard library and the dependencies, and `--json` always has them all. Functions the compiler writes, such as a JSON conversion's `json.to$1`, are never listed. It says for a capability held through a struct or enum which field holds it (`Net (via Client.net)`), and for a function with no capability whether it is `pure`, `pure if f is` (section 9) or `pure itself, runs callbacks`; `limen explain CODE` explains an error.
+- `limen derive FILE` prints what the `@derive`s of the file's own types wrote (section 4, Derive), in the order of the declarations: for each type a comment naming it and its derives, a line for each of `eq`, `ord` and `hash` saying that it is built in and nothing was written, and the `to_str` and `default` functions as Limen (`fn default() -> Config { Config { name: "", port: 0 } }`, the function `default()` calls where a `Config` is expected). The program must check first: with errors it prints them as `limen check` does and exits 1. A file without derives prints nothing. `limen caps` lists a derived `to_str` like any method, and not the default's function.
 - `limen search`, `limen add` and `limen index entry` use the package index (section 18).
 - `limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]` prints documentation built from doc comments (section 2) and signatures, as Markdown, or with `--html` as one self-contained page in the design of limen-lang.org (light and dark, nothing fetched; signatures highlighted, capability types marked). An argument that is not a file names a standard library module; `--std` documents all of them. It lists `pub` items (everything with `--all`); methods appear under their type, and methods on a type the module does not declare (such as `Str`) get their own section. Files are parsed, not type-checked.
 - `limen new DIR [--web]` writes a project to start from into DIR, which must not exist or be empty; its name is DIR's last part (letters, digits, `-` and `_`). Without `--web`: limen.toml, main.lmn with a test, and a README. With `--web`, a small website: main.lmn routes requests with `http.route` and embeds `pages/` (plain HTML inside `pages/layout.html`) and `assets/` (the stylesheet of limen-lang.org, the mark, the fonts it serves itself, a theme switch), so it needs only the `listen` grant its limen.toml gives. Both pass `limen test`.

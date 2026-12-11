@@ -26,7 +26,7 @@ isep    ::= ws "," ws | sp "\n" ws
 stsep   ::= sp (";" | "\n") ws
 
 # ---------- items ----------
-top      ::= use | (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias) | (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | test | bench | foreign
+top      ::= use | (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias) | (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum) | (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | test | bench | foreign
 use      ::= "use" sp1 ident
 # another name for a type: `type Pair[T] = (T, T)`
 alias    ::= "type" sp1 ident sp generics? sp "=" sp type
@@ -77,13 +77,15 @@ vpay     ::= ident sp "(" ws type (isep type)* (ws ",")? ws ")"
 vone     ::= ident sp "(" ws type (ws ",")? ws ")"
 
 # ---------- attributes ----------
-# Only the five the compiler knows: `@deprecated("msg")` before a
+# Only the six the compiler knows: `@deprecated("msg")` before a
 # declaration (on its line or the lines above), a field or a variant;
 # `@key("k")` before a field, each with one plain one-line
 # string; `@field(n)` before a field or a variant with at most one value,
 # with one integer and, except on a variant without a value, a kind;
 # `@encode` or `@decode`, without arguments, before a function that is not a
-# method. On a field or a variant they go before its name or after its type
+# method; `@derive(...)` before a struct or an enum, with the names of what
+# the compiler writes for it, each at most once (which a grammar does not
+# count). On a field or a variant they go before its name or after its type
 # or payload, on that line. Each at most once, in any order.
 dep      ::= "@deprecated(" fkey ")"
 key      ::= "@key(" fkey ")"
@@ -110,6 +112,8 @@ akfd     ::= ak afd? | af akd? | ad akf?
 vaf      ::= sp1 vnum
 vafd     ::= vaf ad? | ad vaf?
 conv     ::= "@encode" | "@decode"
+der      ::= "@derive(" ws dname (isep dname)* (ws ",")? ws ")"
+dname    ::= "eq" | "ord" | "hash" | "show" | "default"
 asep     ::= sp1 | sp "\n" ws
 
 # ---------- types ----------

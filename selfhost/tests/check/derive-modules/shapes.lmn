@@ -1,0 +1,15 @@
+@derive(default, show)
+pub struct Size {
+    w: Int,
+    h: Int,
+}
+
+@derive(default, show, eq)
+pub enum Kind {
+    Small,
+    Big,
+}
+
+pub fn fresh() -> Kind {
+    default()
+}

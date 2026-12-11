@@ -131,7 +131,7 @@ pub fn check_program(items: List[ast.Item], files: List[diag.Source], next_id: I
     fields_and_variants(mut cx, mut st, mut ds, all)
     no_self_containing(cx, mut st, all)
     authority(cx, mut st, all)
-    derives(cx, mut st, all)
+    derives(cx, mut st, all, items)
     let sigs = signatures(mut cx, mut st, mut ds, all)
     // the bounds of the types written in declarations
     for (bs, ps) in ds.deferred.reverse() {
@@ -414,8 +414,9 @@ fn fn_info(cx: env.Cx, st: env.State, f: Fn, pure_if: List[Str], libs: List[Str]
 // 2d. `@derive` (SPEC 4): `eq`, `ord` and `hash` are promises about the
 // type's fields, and `default` needs a default for each (E0132); `show`
 // writes `to_str`, which the type cannot also declare (E0106)
-fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
-    let tables = deriving.tables(items)
+fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item], own: List[ast.Item]) {
+    // a type of the prelude is not one `@derive(default)` could go on
+    let tables = deriving.tables(own)
     for i in items {
         match i {
             IStruct(s) if s.derive.is_some() && registered_struct(cx, s) => {
@@ -427,7 +428,7 @@ fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
                                 let note = match lack {
                                     deriving.Param(g) => "`{g}` is a type parameter, and nothing says what its default is",
                                     deriving.Underived(t) => "`{t}` has no `@derive(default)`",
-                                    deriving.Never(t) => "`{deriving.show_ty(t)}` has no default",
+                                    deriving.Hopeless(t) => "`{deriving.show_ty(t)}` has no default",
                                     _ => "`{deriving.show_ty(te)}` has no default",
                                 }
                                 st.report(diag.error("E0132", d.1, "`@derive(default)` on `{s.name}`: field `{f}` has no default").note(note))
@@ -444,7 +445,7 @@ fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
                 for d in ast.derived(e.derive) {
                     if d.0 == "default" {
                         match deriving.first_variant(e) {
-                            Err(deriving.Payload(v)) => st.report(diag.error("E0132", d.1, "`@derive(default)` on `{e.name}`: its first variant, `{v}`, holds a value").note("an enum's default is its first variant, which must hold nothing: put such a variant first")),
+                            Err(deriving.Holds(v)) => st.report(diag.error("E0132", d.1, "`@derive(default)` on `{e.name}`: its first variant, `{v}`, holds a value").note("an enum's default is its first variant, which must hold nothing: put such a variant first")),
                             _ => {},
                         }
                     } else {

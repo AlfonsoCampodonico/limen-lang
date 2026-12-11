@@ -1,0 +1,33 @@
+// E0132: what `eq`, `ord` and `hash` promise does not hold.
+@derive(eq)
+struct A {
+    f: fn() -> Int,
+}
+
+@derive(ord)
+struct B {
+    m: Map[Str, Int],
+}
+
+@derive(hash)
+struct C {
+    x: Float,
+}
+
+@derive(ord, hash)
+struct D[T] {
+    t: T,
+}
+
+@derive(ord, hash)
+enum F {
+    P(Map[Str, Int]),
+    Q(Float),
+}
+
+@derive(eq)
+enum G {
+    H(Net),
+}
+
+fn main(root: Root) {}

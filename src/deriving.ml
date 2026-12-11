@@ -61,7 +61,7 @@ let first_variant (e : enum_decl) =
    parameters in scope, [seen] the structs whose defaults this one is part
    of (a struct that holds itself is E0114). *)
 let rec default_of ?(seen = []) t ~gen sp (ty : ty_expr) : (expr, lack) result =
-  let ex d = { edesc = d; espan = sp; ety = Types.TUnit; einst = []; ecallee = None } in
+  let ex d = { edesc = d; espan = sp; ety = Types.TErr; einst = []; ecallee = None } in
   match ty.tdesc with
   | TyUnit -> Ok (ex EUnit)
   | TyName (n, []) when List.mem n gen -> Error (Param n)
@@ -111,7 +111,7 @@ let written (items : item list) : item list =
   List.iter (function IFn d -> Hashtbl.replace fns d.fn_name () | _ -> ()) items;
   let self_ty n gen sp = { tdesc = TyName (n, List.map (fun g -> { tdesc = TyName (g, []); tspan = sp }) gen); tspan = sp } in
   let one n gen bounds pub (what, sp) value =
-    let ex d = { edesc = d; espan = sp; ety = Types.TUnit; einst = []; ecallee = None } in
+    let ex d = { edesc = d; espan = sp; ety = Types.TErr; einst = []; ecallee = None } in
     match what with
     | "show" when not (Hashtbl.mem fns (n ^ "::to_str")) ->
       let self = { prm_name = "self"; prm_span = sp; prm_ty = self_ty n gen sp; prm_default = None; prm_mut = false } in
@@ -125,7 +125,7 @@ let written (items : item list) : item list =
         let value sp =
           if lacking_fields t s sp <> [] then None
           else
-            let ex d = { edesc = d; espan = sp; ety = Types.TUnit; einst = []; ecallee = None } in
+            let ex d = { edesc = d; espan = sp; ety = Types.TErr; einst = []; ecallee = None } in
             Some (ex (EStruct (s.st_name, sp, List.map (fun (f, _, ty) -> (f, sp, Result.get_ok (default_of t ~gen:s.st_gen sp ty))) s.st_fields)))
         in
         List.concat_map (fun d -> one s.st_name s.st_gen s.st_bounds s.st_pub d value) (derived s.st_derive)
@@ -133,7 +133,7 @@ let written (items : item list) : item list =
         let value sp =
           match first_variant e with
           | Ok v ->
-            let ex d = { edesc = d; espan = sp; ety = Types.TUnit; einst = []; ecallee = None } in
+            let ex d = { edesc = d; espan = sp; ety = Types.TErr; einst = []; ecallee = None } in
             Some (ex (EField (ex (EVar e.en_name), v, sp)))
           | Error _ -> None
         in
@@ -148,6 +148,7 @@ let rec show_ty (t : ty_expr) =
   | TyUnit -> "()"
   | TyName (n, args) when is_tuple_name n -> "(" ^ String.concat ", " (List.map show_ty args) ^ ")"
   | TyName (n, []) -> n
+  | TyName ("dyn", [ i ]) -> "dyn " ^ show_ty i
   | TyName (n, args) -> n ^ "[" ^ String.concat ", " (List.map show_ty args) ^ "]"
   | TyFn (ps, r) -> "fn(" ^ String.concat ", " (List.map show_ty ps) ^ ") -> " ^ show_ty r
   | TyInt n -> string_of_int n

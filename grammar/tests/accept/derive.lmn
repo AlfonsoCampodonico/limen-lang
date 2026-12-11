@@ -1,0 +1,30 @@
+// `@derive(...)` on a struct and an enum, alone and with `@deprecated`
+@derive(eq)
+struct One {
+    x: Int,
+}
+
+@derive(eq, ord, hash, show, default)
+pub struct All {
+    x: Int,
+}
+
+@deprecated("use All") @derive(show, default)
+struct Old {
+    x: Int,
+}
+
+@derive(default, eq)
+@deprecated("use Colour")
+pub enum Color {
+    Red,
+    Green(Int),
+}
+
+@derive(
+    ord,
+    hash,
+)
+enum Unit {
+    Only,
+}

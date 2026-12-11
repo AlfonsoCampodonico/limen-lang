@@ -27,6 +27,7 @@ use caps
 use cgen
 use coverage
 use derive
+use deriving
 use diag
 use disk
 use doc
@@ -431,6 +432,23 @@ fn check(cx: Ctx, file: Str) -> Int {
     for l in c_callers(f.loaded.items, f.loaded.packages) {
         cx.out.print(l)
     }
+    0
+}
+
+// `limen derive FILE`: what the `@derive`s of the file's types wrote
+// (selfhost/deriving.lmn), once the program checks.
+fn derive_cmd(cx: Ctx, file: Str) -> Int {
+    let f = match load(cx.err, cx.fs, cx.place, file, cx.git) {
+        Ok(f) => f,
+        Err(code) => {
+            return code
+        },
+    }
+    if !f.errors.is_empty() {
+        report(cx.err, f)
+        return 1
+    }
+    cx.out.write(deriving.shown(0, f.loaded.items))
     0
 }
 

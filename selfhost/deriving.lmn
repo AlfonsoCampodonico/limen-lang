@@ -22,10 +22,10 @@ pub enum Lack {
     // a struct or enum without `@derive(default)`
     Underived(Str),
     // the enum's own first variant, which holds values
-    Payload(Str),
+    Holds(Str),
     // a function, a capability, a channel, an array, a `dyn` value, a type
     // of the prelude
-    Never(ast.TyExpr),
+    Hopeless(ast.TyExpr),
     // a type whose own `@derive(default)` cannot be written, reported there
     Broken,
 }
@@ -69,7 +69,7 @@ pub fn tables(items: List[ast.Item]) -> Tables {
 pub fn first_variant(e: ast.EnumDecl) -> Result[Str, Lack] {
     match e.variants {
         [v, ..] if v.payload.is_empty() => Ok(v.name),
-        [v, ..] => Err(Payload(v.name)),
+        [v, ..] => Err(Holds(v.name)),
         [] => Err(Broken),
     }
 }
@@ -107,11 +107,11 @@ pub fn default_of(t: Tables, gen: List[Str], seen: List[Str], sp: ast.Span, ty: 
             match (t.structs.get(n), t.enums.get(n)) {
                 (Some(s), _) if has("default", s.derive) => if seen.contains(n) || !lacking_fields(t, s, [n] + seen, sp).is_empty() { Err(Broken) } else { Ok(call) },
                 (_, Some(e)) if has("default", e.derive) => if first_variant(e).is_ok() { Ok(call) } else { Err(Broken) },
-                (None, None) => Err(Never(ty)),
+                (None, None) => Err(Hopeless(ty)),
                 _ => Err(Underived(n)),
             }
         },
-        _ => Err(Never(ty)),
+        _ => Err(Hopeless(ty)),
     }
 }
 
@@ -209,6 +209,7 @@ pub fn show_ty(t: ast.TyExpr) -> Str {
         TyUnit => "()",
         TyName(n, args) if ast.is_tuple_name(n) => "(" + args.map(show_ty).join(", ") + ")",
         TyName(n, []) => n,
+        TyName("dyn", [i]) => "dyn " + show_ty(i),
         TyName(n, args) => n + "[" + args.map(show_ty).join(", ") + "]",
         TyFn(ps, r) => "fn(" + ps.map(show_ty).join(", ") + ") -> " + show_ty(r),
         TyInt(n) => "{n}",

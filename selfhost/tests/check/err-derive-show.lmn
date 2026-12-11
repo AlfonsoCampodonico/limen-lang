@@ -1,0 +1,11 @@
+// E0106: `@derive(show)` on a type that has its own `to_str`.
+@derive(show)
+struct S {
+    a: Int,
+}
+
+fn to_str(self: S) -> Str {
+    "s"
+}
+
+fn main(root: Root) {}
