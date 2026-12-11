@@ -1,0 +1,2 @@
+@derive(eq, eq)
+struct A { x: Int }

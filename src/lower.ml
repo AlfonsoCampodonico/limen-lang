@@ -506,6 +506,13 @@ and lower_call f e callee args ty =
   | EVar "map" when not_local f "map" && not (Hashtbl.mem f.g.fns "map") ->
     let xs = lower_args f args in
     tmp f ty (I.Prim ((if xs = [] then "map_new" else "map_from"), ty, xs, e.espan))
+  | EVar "default" when not_local f "default" && not (Hashtbl.mem f.g.fns "default") ->
+    (* `default()` is pointed at its type's function before a program is
+       built (Derive.expand); lowered as it was checked, it only panics, as
+       the conversions' declarations do *)
+    let r = tmp f ty (I.Panic (I.AStr "default: the compiler writes this for each type", e.espan)) in
+    f.dead <- true;
+    r
   | EVar "panic" when not_local f "panic" && not (Hashtbl.mem f.g.fns "panic") ->
     let m = lower f (List.hd args) in
     let r = tmp f ty (I.Panic (m, e.espan)) in

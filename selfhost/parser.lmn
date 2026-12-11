@@ -1425,6 +1425,8 @@ fn attr_usage(name: Str) -> Str {
         "`@field` takes an integer, and may say how protobuf writes a number: `@field(1)`, `@field(1, sint)`"
     } else if is_convert(name) {
         "`@{name}` takes no arguments"
+    } else if name == "derive" {
+        "`@derive` takes the names of what the compiler writes for the type: `@derive(eq, show)`"
     } else {
         "`@deprecated` takes one string: `@deprecated(\"message\")`"
     }
@@ -1489,6 +1491,43 @@ fn attr_int(p: Parser, a: Attr) -> Result[(Int, ast.Span, Option[(Str, ast.Span)
     }
 }
 
+// What `@derive` names (SPEC 4), each once, with where it is written:
+// unknown is E0131.
+fn attr_derive(p: Parser, a: Attr) -> Result[List[(Str, ast.Span)], ParseError] {
+    if a.args.is_empty() {
+        return Err(error("E0128", a.span, attr_usage("derive")))
+    }
+    let known = ["eq", "ord", "hash", "show", "default"]
+    let mut names: List[(Str, ast.Span)] = []
+    for t in a.args {
+        let sp = p.span_of(t)
+        match t.kind {
+            Ident(n) if names.any(|x| x.0 == n) => {
+                return Err(error("E0128", sp, "`@derive` names `{n}` twice"))
+            },
+            Ident(n) if known.contains(n) => names.push((n, sp)),
+            Ident(n) => {
+                let near = known.filter(|k| edit_distance(n, k) <= 2)
+                let e = error("E0131", sp, "`@derive` has nothing named `{n}`")
+                let e = if near.is_empty() { e } else { e.note("did you mean `{near[0]}`?") }
+                return Err(e.note("`@derive` takes `eq`, `ord`, `hash`, `show` and `default`"))
+            },
+            _ => {
+                return Err(error("E0128", sp, attr_usage("derive")))
+            },
+        }
+    }
+    Ok(names)
+}
+
+// What `@derive(...)` among `attrs` names, with the attribute's span.
+fn derive_of(p: Parser, attrs: List[Attr]) -> Result[Option[(List[(Str, ast.Span)], ast.Span)], ParseError] {
+    match attrs.find(|a| a.name == "derive") {
+        Some(a) => Ok(Some((attr_derive(p, a)?, a.span))),
+        None => Ok(None),
+    }
+}
+
 // How `@field(n, kind)` says protobuf writes the number, and where.
 fn kind_of(p: Parser, attrs: List[Attr]) -> Result[Option[(Str, ast.Span)], ParseError] {
     match attrs.find(|a| a.name == "field") {
@@ -1502,7 +1541,7 @@ fn attr_arg(p: Parser, name: Str) -> Parsed[lexer.Token] {
     let t = p.tok()
     match t.kind {
         StrLit(_) | IntLit(_) | Keyword("true" | "false") => Ok((t, p.skip())),
-        Ident(_) if name == "field" => Ok((t, p.skip())),
+        Ident(_) if name == "field" || name == "derive" => Ok((t, p.skip())),
         _ => Err(error("E0128", p.span_of(t), attr_usage(name)).note("an attribute's arguments are literals: a plain string, an integer, `true` or `false`")),
     }
 }
@@ -1545,12 +1584,12 @@ fn parse_attrs(p: Parser, given: Option[List[Attr]] = None) -> Parsed[List[Attr]
                 return Err(error("E0003", p.span_of(at), "an attribute is `@` and its name, as in `@deprecated(\"message\")`"))
             },
         }
-        let known = ["deprecated", "key", "field", "encode", "decode"]
+        let known = ["deprecated", "key", "field", "encode", "decode", "derive"]
         if !known.contains(name) {
             let near = known.filter(|k| edit_distance(name, k) <= 2)
             let e = error("E0125", both, "unknown attribute `@{name}`")
             let e = if near.is_empty() { e } else { e.note("did you mean `{near[0]}`?") }
-            return Err(e.note("the attributes are `@deprecated(\"message\")`, `@key(\"name\")`, `@field(n)`, `@encode` and `@decode`"))
+            return Err(e.note("the attributes are `@deprecated(\"message\")`, `@key(\"name\")`, `@field(n)`, `@encode`, `@decode` and `@derive(...)`"))
         }
         let q = q.skip()
         let (args, hi, q) = if q.is_sym("(") && !q.nl() {
@@ -1566,6 +1605,8 @@ fn parse_attrs(p: Parser, given: Option[List[Attr]] = None) -> Parsed[List[Attr]
             }
         } else if name == "field" {
             let _ = attr_int(p, a)?
+        } else if name == "derive" {
+            let _ = attr_derive(p, a)?
         } else {
             let _ = attr_string(p, a)?
         }
@@ -1628,6 +1669,16 @@ fn apply_attrs(p: Parser, place: Place, attrs: List[Attr]) -> Result[Applied, Pa
     for a in attrs {
         if is_convert(a.name) {
             out = { out with convert: convert_attr(place, out.convert, a)? }
+            continue
+        }
+        if a.name == "derive" {
+            // its names are `derive_of`'s
+            match place {
+                AtStruct | AtEnum => {},
+                _ => {
+                    return Err(error("E0126", a.span, "`@derive` goes on a struct or an enum"))
+                },
+            }
             continue
         }
         if a.name == "field" {
@@ -1708,12 +1759,18 @@ fn attach(p: Parser, attrs: List[Attr], item: ast.Item) -> Result[ast.Item, Pars
             Ok(IFn({ d with deprecated: a.deprecated, convert: a.convert }))
         },
         IStruct(s) => {
+            match attrs.find(|a| a.name == "derive") {
+                Some(a) if s.foreign.is_some() => {
+                    return Err(error("E0126", a.span, "`@derive` goes on a struct or an enum, not a C struct"))
+                },
+                _ => {},
+            }
             let a = apply_attrs(p, AtStruct, attrs)?
-            Ok(IStruct({ s with deprecated: a.deprecated }))
+            Ok(IStruct({ s with deprecated: a.deprecated, derive: derive_of(p, attrs)? }))
         },
         IEnum(e) => {
             let a = apply_attrs(p, AtEnum, attrs)?
-            Ok(IEnum({ e with deprecated: a.deprecated }))
+            Ok(IEnum({ e with deprecated: a.deprecated, derive: derive_of(p, attrs)? }))
         },
         IIface(i) => {
             let a = apply_attrs(p, AtIface, attrs)?
@@ -1868,6 +1925,7 @@ fn parse_struct(p: Parser) -> Parsed[ast.Item] {
         public: false,
         foreign: None,
         deprecated: None,
+        derive: None,
     }
     Ok((IStruct(d), p))
 }
@@ -1947,7 +2005,7 @@ fn parse_enum(p: Parser) -> Parsed[ast.Item] {
     let (name, p) = p.skip().expect_ident()?
     let (gs, p) = bounded_generics(p)?
     let (variants, p) = comma_list(p.need("\{")?, "\}", parse_variant)?
-    Ok((IEnum(ast.EnumDecl { name: name.text, span: name.span, generics: names(gs), variants, bounds: bounds(gs), public: false, deprecated: None }), p))
+    Ok((IEnum(ast.EnumDecl { name: name.text, span: name.span, generics: names(gs), variants, bounds: bounds(gs), public: false, deprecated: None, derive: None }), p))
 }
 
 fn parse_variant(p: Parser) -> Parsed[ast.Variant] {
@@ -2059,7 +2117,7 @@ fn foreign_struct(p: Parser, lib: Str, public: Bool) -> Parsed[ast.Item] {
         return Err(error("E0003", p.span(), "a foreign struct cannot have type parameters"))
     }
     let (fields, p) = comma_list(p.need("\{")?, "\}", typed_field)?
-    let d = ast.StructDecl { name: name.text, span: name.span, generics: [], fields, bounds: [], embeds: [], public, foreign: Some(ast.ForeignStruct { lib, types: fields.map(|f| f.ty) }), deprecated: None }
+    let d = ast.StructDecl { name: name.text, span: name.span, generics: [], fields, bounds: [], embeds: [], public, foreign: Some(ast.ForeignStruct { lib, types: fields.map(|f| f.ty) }), deprecated: None, derive: None }
     Ok((IStruct(d), p))
 }
 

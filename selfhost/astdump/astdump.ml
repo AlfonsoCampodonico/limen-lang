@@ -91,6 +91,11 @@ let bounds bs = List.iter (fun (_, ts) -> List.iter ty ts) bs
 (* an item's `@deprecated` attribute, written after the rest of it *)
 let deprecated_sp it = opt (fun (_, dsp) -> sp dsp) (Astdump.deprecated_of it)
 
+(* its `@derive`: each name, then the attribute *)
+let derive_sp = function
+  | IStruct { st_derive = Some (ns, asp); _ } | IEnum { en_derive = Some (ns, asp); _ } -> List.iter (fun (_, nsp) -> sp nsp) ns; sp asp
+  | _ -> ()
+
 let item_parts = function
   | IFn d ->
     sp d.fn_span;
@@ -125,7 +130,7 @@ let item_parts = function
     List.iter (fun (_, msp, ps, r) -> sp msp; List.iter param ps; opt ty r) i.if_methods
   | IType a -> sp a.ty_span; ty a.ty_body
 
-let item it = item_parts it; deprecated_sp it
+let item it = item_parts it; deprecated_sp it; derive_sp it
 
 let line f =
   Buffer.clear out;

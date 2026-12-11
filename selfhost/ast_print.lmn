@@ -268,9 +268,22 @@ fn item_deprecated(i: ast.Item) -> Option[(Str, ast.Span)] {
     }
 }
 
+fn item_derive(i: ast.Item) -> Option[(List[(Str, ast.Span)], ast.Span)] {
+    match i {
+        IStruct(s) => s.derive,
+        IEnum(e) => e.derive,
+        _ => None,
+    }
+}
+
+// `@derive(eq, show)`, after what it is on
+fn derive(d: Option[(List[(Str, ast.Span)], ast.Span)]) -> Str {
+    maybe(d, |x| " derive " + x.0.map(|n| n.0).join(","))
+}
+
 // An item on one line, as src/astdump.ml writes the items of a file.
 pub fn item_line(i: ast.Item) -> Str {
-    (if is_public(i) { "pub " } else { "" }) + item(i) + deprecated(item_deprecated(i))
+    (if is_public(i) { "pub " } else { "" }) + item(i) + deprecated(item_deprecated(i)) + derive(item_derive(i))
 }
 
 // The whole file, as src/astdump.ml writes it.
@@ -409,7 +422,8 @@ fn item_spans(w: Where, i: ast.Item) -> Str {
 // One line per `use` and per item, each listing the spans in it.
 pub fn spans(f: ast.File) -> List[Str] {
     let w = Where { home: 0, paths: [] }
-    f.uses.map(|u| "  " + sp(w, u.span).trim()) + f.items.map(|i| "  " + item_spans(w, i).trim())
+    // an item's `@derive` after the rest: each name, then the attribute
+    f.uses.map(|u| "  " + sp(w, u.span).trim()) + f.items.map(|i| "  " + (item_spans(w, i) + maybe(item_derive(i), |d| all(d.0, |n| sp(w, n.1)) + sp(w, d.1))).trim())
 }
 
 // The spans of one item of a loaded program, whose own file is `w.home`;

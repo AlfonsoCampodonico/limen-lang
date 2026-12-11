@@ -1,0 +1,7 @@
+// the attribute stays where it is written, its names as they are
+@derive( eq,show )
+struct A { x: Int }
+
+/// Documented.
+@deprecated("old")   @derive(default)
+enum B { X, Y }

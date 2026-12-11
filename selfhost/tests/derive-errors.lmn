@@ -1,0 +1,86 @@
+// E0132: a `@derive(default)` the type cannot have.
+struct Plain {
+    n: Int,
+}
+
+@derive(default)
+struct A[T] {
+    t: T,
+}
+
+@derive(default)
+struct B {
+    p: Plain,
+}
+
+@derive(default, eq)
+enum E {
+    X(Int),
+    Y,
+}
+
+@derive(default)
+struct Outer {
+    e: E,
+    r: Result[Int, Str],
+}
+
+@derive(default)
+struct Holds {
+    h: Net,
+    f: fn() -> Int,
+}
+
+interface Show {
+    fn to_str(self) -> Str
+}
+
+@derive(default)
+struct Dyn {
+    d: dyn Show,
+}
+
+@derive(default)
+struct Arr {
+    a: Array[Int, 3],
+}
+
+@derive(default)
+struct Tup {
+    t: (Int, Plain),
+}
+
+fn main(root: Root) {}
+// E0132: what `eq`, `ord` and `hash` promise does not hold.
+@derive(eq)
+struct PA {
+    f: fn() -> Int,
+}
+
+@derive(ord)
+struct PB {
+    m: Map[Str, Int],
+}
+
+@derive(hash)
+struct C {
+    x: Float,
+}
+
+@derive(ord, hash)
+struct D[T] {
+    t: T,
+}
+
+@derive(ord, hash)
+enum F {
+    P(Map[Str, Int]),
+    Q(Float),
+}
+
+@derive(eq)
+enum G {
+    H(Net),
+}
+
+

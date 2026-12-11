@@ -992,12 +992,13 @@ let parse_param ?(defaults = false) ~mut_ok st =
    no attribute list in the tree. *)
 type attr = { a_name : string; a_span : span; a_args : (tok * span) list }
 
-let known_attrs = [ "deprecated"; "key"; "field"; "encode"; "decode" ]
+let known_attrs = [ "deprecated"; "key"; "field"; "encode"; "decode"; "derive" ]
 
 let attr_usage = function
   | "key" -> "`@key` takes one string: `@key(\"name\")`"
   | "field" -> "`@field` takes an integer, and may say how protobuf writes a number: `@field(1)`, `@field(1, sint)`"
   | ("encode" | "decode") as n -> Printf.sprintf "`@%s` takes no arguments" n
+  | "derive" -> "`@derive` takes the names of what the compiler writes for the type: `@derive(eq, show)`"
   | _ -> "`@deprecated` takes one string: `@deprecated(\"message\")`"
 
 (* `@encode` and `@decode` mark the functions that convert a type to and
@@ -1046,6 +1047,25 @@ let attr_int a =
         (Printf.sprintf "`%s` is not a way protobuf writes a number" k)
   | _ -> attr_fatal "E0128" a.a_span (attr_usage a.a_name)
 
+(* What `@derive` can name (SPEC 4), each once: unknown is E0131. *)
+let derive_names = [ "eq"; "ord"; "hash"; "show"; "default" ]
+
+let attr_derive a =
+  if a.a_args = [] then attr_fatal "E0128" a.a_span (attr_usage "derive");
+  List.fold_left
+    (fun acc (t, sp) ->
+      match t with
+      | IDENT n when List.mem_assoc n acc -> attr_fatal "E0128" sp (Printf.sprintf "`@derive` names `%s` twice" n)
+      | IDENT n when List.mem n derive_names -> acc @ [ (n, sp) ]
+      | IDENT n ->
+        let near = List.filter (fun k -> edit_distance n k <= 2) derive_names in
+        let notes = match near with k :: _ -> [ Printf.sprintf "did you mean `%s`?" k ] | [] -> [] in
+        attr_fatal "E0131" sp
+          ~notes:(notes @ [ "`@derive` takes `eq`, `ord`, `hash`, `show` and `default`" ])
+          (Printf.sprintf "`@derive` has nothing named `%s`" n)
+      | _ -> attr_fatal "E0128" sp (attr_usage "derive"))
+    [] a.a_args
+
 (* The attributes at the current token, if any: each a known name, given
    once, with the arguments it takes. After a field or a variant they are
    [given] those before it, and end with the line: an attribute on the next
@@ -1068,7 +1088,7 @@ let parse_attrs ?given st =
         let near = List.filter (fun k -> edit_distance name k <= 2) known_attrs in
         let notes = match near with k :: _ -> [ Printf.sprintf "did you mean `%s`?" k ] | [] -> [] in
         attr_fatal "E0125" (merge at.span nt.span)
-          ~notes:(notes @ [ "the attributes are `@deprecated(\"message\")`, `@key(\"name\")`, `@field(n)`, `@encode` and `@decode`" ])
+          ~notes:(notes @ [ "the attributes are `@deprecated(\"message\")`, `@key(\"name\")`, `@field(n)`, `@encode`, `@decode` and `@derive(...)`" ])
           (Printf.sprintf "unknown attribute `@%s`" name)
       end;
       let args, hi =
@@ -1079,7 +1099,7 @@ let parse_attrs ?given st =
                 let t = advance st in
                 match t.tok with
                 | STR _ | INT _ | KW ("true" | "false") -> (t.tok, t.span)
-                | IDENT _ when name = "field" -> (t.tok, t.span)
+                | IDENT _ when name = "field" || name = "derive" -> (t.tok, t.span)
                 | _ ->
                   attr_fatal "E0128" t.span (attr_usage name)
                     ~notes:[ "an attribute's arguments are literals: a plain string, an integer, `true` or `false`" ])
@@ -1091,6 +1111,7 @@ let parse_attrs ?given st =
       let a = { a_name = name; a_span = { at.span with hi }; a_args = args } in
       if is_convert name then (if args <> [] then attr_fatal "E0128" a.a_span (attr_usage name))
       else if name = "field" then ignore (attr_int a)
+      else if name = "derive" then ignore (attr_derive a)
       else ignore (attr_string st a);
       if List.exists (fun b -> b.a_name = name) acc then
         attr_fatal "E0127" a.a_span ~notes:[ "an attribute is given at most once on one declaration" ]
@@ -1127,6 +1148,13 @@ let apply_attrs st place attrs =
   List.fold_left
     (fun (dep, key, conv) a ->
       if is_convert a.a_name then (dep, key, convert_attr place conv a)
+      else if a.a_name = "derive" then begin
+        (* its names are [derive_of]'s *)
+        (match place with
+         | PStruct | PEnum -> ()
+         | _ -> attr_fatal "E0126" a.a_span "`@derive` goes on a struct or an enum");
+        (dep, key, conv)
+      end
       else if a.a_name = "field" then begin
         (* its number is [num_of]'s *)
         (match place with
@@ -1173,6 +1201,9 @@ let num_of attrs =
 let kind_of attrs =
   Option.bind (List.find_opt (fun a -> a.a_name = "field") attrs) (fun a -> let _, _, k = attr_int a in k)
 
+(* What `@derive(...)` names, each with where it is written. *)
+let derive_of attrs = Option.map (fun a -> (attr_derive a, a.a_span)) (List.find_opt (fun a -> a.a_name = "derive") attrs)
+
 (* [item] with the meaning of the attributes written before it. *)
 let attach st attrs item =
   if attrs = [] then item
@@ -1186,8 +1217,12 @@ let attach st attrs item =
       in
       let dep, _, conv = apply_attrs st place attrs in
       IFn { d with fn_deprecated = dep; fn_convert = conv }
-    | IStruct s -> IStruct { s with st_deprecated = dep_of (apply_attrs st PStruct attrs) }
-    | IEnum e -> IEnum { e with en_deprecated = dep_of (apply_attrs st PEnum attrs) }
+    | IStruct s ->
+      (match (s.st_foreign, List.find_opt (fun a -> a.a_name = "derive") attrs) with
+       | Some _, Some a -> attr_fatal "E0126" a.a_span "`@derive` goes on a struct or an enum, not a C struct"
+       | _ -> ());
+      IStruct { s with st_deprecated = dep_of (apply_attrs st PStruct attrs); st_derive = derive_of attrs }
+    | IEnum e -> IEnum { e with en_deprecated = dep_of (apply_attrs st PEnum attrs); en_derive = derive_of attrs }
     | IIface i -> IIface { i with if_deprecated = dep_of (apply_attrs st PIface attrs) }
     | IType a -> IType { a with ty_deprecated = dep_of (apply_attrs st PAlias attrs) }
 
@@ -1331,7 +1366,7 @@ let parse_item st =
     let nums = List.rev !nums in
     IStruct
       { st_name = name; st_span = nsp; st_gen = gen; st_bounds = bounds; st_fields = fields; st_embeds = List.rev !embeds; st_keys = List.rev !keys; st_key_fields = List.rev !key_fields; st_attr_of = !attr_of;
-        st_nums = nums; st_kinds = List.rev !kinds; st_deprecated = None; st_field_deprecated = List.rev !field_dep; st_pub = false; st_foreign = None }
+        st_nums = nums; st_kinds = List.rev !kinds; st_deprecated = None; st_field_deprecated = List.rev !field_dep; st_pub = false; st_derive = None; st_foreign = None }
   | KW "enum" ->
     skip st;
     let name, nsp = expect_ident st in
@@ -1361,7 +1396,7 @@ let parse_item st =
     in
     let nums = List.rev !var_num in
     IEnum
-      { en_name = name; en_span = nsp; en_gen = gen; en_variants = variants; en_bounds = bounds; en_pub = false; en_deprecated = None;
+      { en_name = name; en_span = nsp; en_gen = gen; en_variants = variants; en_bounds = bounds; en_pub = false; en_deprecated = None; en_derive = None;
         en_attr_of = !var_attr_of; en_var_deprecated = List.rev !var_dep; en_nums = nums; en_kinds = List.rev !var_kind }
   | KW "interface" ->
     skip st;
@@ -1441,7 +1476,7 @@ let parse_foreign st =
       items :=
         IStruct
           { st_name = name; st_span = nsp; st_gen = []; st_bounds = []; st_fields = fields; st_embeds = []; st_keys = []; st_key_fields = []; st_attr_of = [];
-            st_nums = []; st_kinds = []; st_deprecated = None; st_field_deprecated = []; st_pub = pub;
+            st_nums = []; st_kinds = []; st_deprecated = None; st_field_deprecated = []; st_pub = pub; st_derive = None;
             st_foreign = Some (lib, List.map (fun (_, _, t) -> t) fields) }
         :: !items
     end

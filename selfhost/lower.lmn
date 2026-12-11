@@ -935,6 +935,15 @@ fn lower_call(mut self: Lx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr],
                         let xs = self.lower_args(args)
                         return self.tmp(ty, Prim(if xs.is_empty() { "map_new" } else { "map_from" }, ty, xs, sp))
                     },
+                    // `default()` is pointed at its type's function before
+                    // a program is built (derive.lmn's `expand`); lowered
+                    // as it was checked, it only panics, as the
+                    // conversions' declarations do
+                    "default" => {
+                        let r = self.tmp(ty, Panic(AStr("default: the compiler writes this for each type"), sp))
+                        self.set_dead()
+                        return r
+                    },
                     "panic" => {
                         let m = self.lower(args[0])
                         let r = self.tmp(ty, Panic(m, sp))

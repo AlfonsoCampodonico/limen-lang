@@ -28,6 +28,8 @@ let grammar_superset =
     "pattern-two-rests"; "pattern-tuple-named-rest"; "pattern-variant-named-rest"; "pattern-list-two-rests";
     (* `let (a | b, c) = t` reads as a call of `let` with `a | b` in it *)
     "pattern-let-or";
+    (* a grammar does not count the names of a `@derive` *)
+    "derive-name-twice";
     (* a grammar cannot compare a multi-line string's lines with its closing line *)
     "multiline-string-less-indented"; "multiline-string-less-says"; "multiline-string-join-last" ]
 
@@ -19706,6 +19708,139 @@ Err("`spec.resourceVersion`: expected a string, found a sequence")
    errs ~modules:[] "kube-no-warnings" "use kube\nfn main() {}\n" [];
    ok "as-key-explained" (List.mem_assoc "W0004" Diag.explanations && List.mem_assoc "E0130" Diag.explanations) "no explanation";
    ok "attr-explained" (List.for_all (fun c -> List.mem_assoc c Diag.explanations) [ "E0125"; "E0126"; "E0127"; "E0128" ]) "no explanation";
+   (* `@derive(...)` (SPEC 4): `eq`, `ord` and `hash` are promises the
+      compiler checks, `show` writes `to_str`, `default` a value that
+      `default()` asks for by the type expected *)
+   (let types = {|interface Show {
+    fn to_str(self) -> Str
+}
+
+@derive(eq, ord, hash, show, default)
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+@derive(eq, ord, hash, show, default)
+enum Mode {
+    Fast,
+    Slow(Int),
+}
+
+@derive(default, show)
+struct Config {
+    name: Str,
+    port: Int,
+    ratio: Float,
+    on: Bool,
+    raw: Bytes,
+    tags: List[Str],
+    env: Map[Str, Int],
+    limit: Option[Int],
+    pair: (Int, Str),
+    origin: Point,
+    mode: Mode,
+    unit: (),
+}
+
+@derive(eq, ord, show, default)
+struct Box[T: Ordered] {
+    items: List[T],
+    n: Int,
+}
+
+@derive(eq, show)
+struct Holder[T] {
+    it: T,
+}
+
+fn shown[T: Show](x: T) -> Str {
+    x.to_str()
+}
+
+fn make() -> Point {
+    default()
+}
+|} in
+    out "derive-default" (types ^ "fn main(root: Root) {\n    let out = root.stdout\n    let c: Config = default()\n    out.print(\"{c}\")\n}\n")
+      "Config { name: \"\", port: 0, ratio: 0.0, on: false, raw: bytes([]), tags: [], env: {}, limit: None, pair: (0, \"\"), origin: Point { x: 0, y: 0 }, mode: Fast, unit: () }\n";
+    out "derive-default-generic" (types ^ "fn main(root: Root) {\n    let b: Box[Int] = default()\n    let m: Mode = default()\n    root.stdout.print(\"{b} {m}\")\n}\n")
+      "Box { items: [], n: 0 } Fast\n";
+    out "derive-default-places"
+      (types ^ "fn main(root: Root) {\n    let p = make()\n    let q = { p with x: 3 }\n    let ps: List[Point] = [default(), q]\n    root.stdout.print(\"{ps} {shown(make())}\")\n}\n")
+      "[Point { x: 0, y: 0 }, Point { x: 3, y: 0 }] Point { x: 0, y: 0 }\n";
+    out "derive-show" (types ^ "fn main(root: Root) {\n    let p = Point { x: 1, y: 2 }\n    root.stdout.print(p.to_str() + \" \" + Mode.Slow(2).to_str() + \" \" + shown(Holder { it: \"a\" }))\n}\n")
+      "Point { x: 1, y: 2 } Slow(2) Holder { it: \"a\" }\n";
+    out "derive-show-dyn" (types ^ "fn main(root: Root) {\n    let xs: List[dyn Show] = [Point { x: 1, y: 2 }, Mode.Fast, Holder { it: 1 }]\n    root.stdout.print(xs.map(|x| x.to_str()).join(\"; \"))\n}\n")
+      "Point { x: 1, y: 2 }; Fast; Holder { it: 1 }\n";
+    out "derive-promises"
+      (types
+     ^ "fn main(root: Root) {\n    let (p, q) = (Point { x: 1, y: 2 }, Point { x: 1, y: 3 })\n    let mut seen: Map[Point, Mode] = map()\n    seen[p] = Fast\n    root.stdout.print(\"{p == q} {p < q} {seen.len()} {[q, p].sort()}\")\n}\n")
+      "false true 1 [Point { x: 1, y: 2 }, Point { x: 1, y: 3 }]\n";
+    errs "derive-clean" (types ^ "fn main(root: Root) {}\n") [];
+    (* what `limen derive` prints *)
+    (let src = "@derive(eq, show, default)\npub struct P[T: Ordered] {\n    xs: List[T],\n    n: Int,\n}\n\n@derive(ord)\nenum E {\n    A,\n}\n\nfn main(root: Root) {}\n" in
+     let items, ds, _ = compile "derive-shown" src in
+     let want =
+       "// @derive(eq, show, default) on P\n// eq: built in, nothing written (every part of P has `==`)\n\npub fn to_str[T: Ordered](self: P[T]) -> Str {\n    \"{self}\"\n}\n\n// `default()`, where a P is expected\npub fn default[T: Ordered]() -> P[T] {\n    P { xs: [], n: 0 }\n}\n\n// @derive(ord) on E\n// ord: built in, nothing written (every part of E has `<`)\n"
+     in
+     let got = Deriving.shown "derive-shown.lmn" items in
+     ok "derive-shown" (ds = [] && got = want) got;
+     ok "derive-shown-none" (Deriving.shown "x.lmn" (let items, _, _ = compile "derive-shown-none" "struct S {\n    x: Int,\n}\n\nfn main(root: Root) {}\n" in items) = "") "something shown"));
+   (* in a module, what is written is the module's *)
+   (let shapes = "@derive(default, show)\npub struct Size {\n    w: Int,\n    h: Int,\n}\n\n@derive(default, show, eq)\npub enum Kind {\n    Small,\n    Big,\n}\n\npub fn fresh() -> Kind {\n    default()\n}\n" in
+    out "derive-modules" ~modules:[ ("shapes", shapes) ]
+      "use shapes\n\ntype Counts = Map[Str, Int]\n\n@derive(default, show)\nstruct Win {\n    size: shapes.Size,\n    kind: shapes.Kind,\n    counts: Counts,\n}\n\nfn main(root: Root) {\n    let w: Win = default()\n    let s: shapes.Size = default()\n    root.stdout.print(w.to_str() + s.to_str() + shapes.fresh().to_str())\n}\n"
+      "Win { size: shapes.Size { w: 0, h: 0 }, kind: Small, counts: {} }shapes.Size { w: 0, h: 0 }Small\n");
+   (* a function of the program's own named `default` is the one called *)
+   out "derive-default-own" "fn default() -> Int {\n    3\n}\n\nfn main(root: Root) {\n    let n: Int = default()\n    root.stdout.print(\"{n}\")\n}\n" "3\n";
+   (* the attribute itself: E0131, E0128, E0126, E0127 *)
+   says "derive-unknown" "@derive(eq, shw)\nstruct A {\n    x: Int,\n}\nfn main() {}\n" "E0131" "did you mean `show`?";
+   says "derive-unknown-names" "@derive(clone)\nenum A {\n    X,\n}\nfn main() {}\n" "E0131" "`@derive` takes `eq`, `ord`, `hash`, `show` and `default`";
+   says "derive-name-twice" "@derive(eq, eq)\nstruct A {\n    x: Int,\n}\nfn main() {}\n" "E0128" "`@derive` names `eq` twice";
+   says "derive-empty" "@derive()\nstruct A {\n    x: Int,\n}\nfn main() {}\n" "E0128" "`@derive` takes the names";
+   says "derive-bare" "@derive\nstruct A {\n    x: Int,\n}\nfn main() {}\n" "E0128" "`@derive` takes the names";
+   says "derive-string" "@derive(\"eq\")\nstruct A {\n    x: Int,\n}\nfn main() {}\n" "E0128" "";
+   says "derive-on-fn" "@derive(eq)\nfn f() {}\nfn main() {}\n" "E0126" "`@derive` goes on a struct or an enum";
+   says "derive-on-iface" "@derive(show)\ninterface I {\n    fn f(self)\n}\nfn main() {}\n" "E0126" "";
+   says "derive-on-alias" "@derive(default)\ntype T = Int\nfn main() {}\n" "E0126" "";
+   says "derive-on-field" "struct A {\n    x: Int @derive(eq),\n}\nfn main() {}\n" "E0126" "";
+   says "derive-on-c-struct" "foreign \"m\" {\n    @derive(eq)\n    struct tm {\n        sec: Int,\n    }\n}\nfn main() {}\n" "E0126" "not a C struct";
+   says "derive-twice" "@derive(eq)\n@derive(ord)\nenum A {\n    X,\n}\nfn main() {}\n" "E0127" "`@derive` is given twice";
+   says "derive-ident-elsewhere" "@deprecated(eq)\nstruct A {\n    x: Int,\n}\nfn main() {}\n" "E0128" "";
+   (* E0132: a promise that does not hold *)
+   says "derive-eq-fn" "@derive(eq)\nstruct A {\n    f: fn() -> Int,\n}\nfn main() {}\n" "E0132" "`@derive(eq)` on `A`: field `f` cannot be compared";
+   says "derive-ord-map" "@derive(ord)\nstruct A {\n    m: Map[Str, Int],\n}\nfn main() {}\n" "E0132" "`@derive(ord)` on `A`: field `m` has no order";
+   says "derive-hash-float" "@derive(hash)\nstruct A {\n    x: Float,\n}\nfn main() {}\n" "E0132" "`Float` cannot be a map key";
+   says "derive-ord-param" "@derive(ord)\nstruct A[T] {\n    t: T,\n}\nfn main() {}\n" "E0132" "`T` is a type parameter; bound it: `[T: Ordered]`";
+   says "derive-hash-param" "@derive(hash)\nstruct A[T] {\n    t: T,\n}\nfn main() {}\n" "E0132" "`T` is a type parameter; bound it: `[T: Key]`";
+   errs "derive-eq-param" "@derive(eq)\nstruct A[T] {\n    t: T,\n}\nfn main() {}\n" [];
+   errs "derive-ord-bound" "@derive(ord, hash)\nstruct A[T: Key] {\n    t: T,\n}\nfn main() {}\n" [];
+   says "derive-enum-variant" "@derive(ord, hash)\nenum F {\n    P(Map[Str, Int]),\n    Q(Float),\n}\nfn main() {}\n" "E0132" "`@derive(ord)` on `F`: variant `P` has no order";
+   errs "derive-enum-each" "@derive(ord, hash)\nenum F {\n    P(Map[Str, Int]),\n    Q(Float),\n}\nfn main() {}\n" [ "E0132"; "E0132" ];
+   says "derive-eq-cap" "@derive(eq)\nenum G {\n    H(Net),\n}\nfn main() {}\n" "E0132" "variant `H` cannot be compared";
+   (* E0132: a default the type cannot have *)
+   says "derive-default-param" "@derive(default)\nstruct A[T] {\n    t: T,\n}\nfn main() {}\n" "E0132" "`T` is a type parameter, and nothing says what its default is";
+   says "derive-default-underived" "struct Plain {\n    n: Int,\n}\n\n@derive(default)\nstruct B {\n    p: Plain,\n}\nfn main() {}\n" "E0132" "`Plain` has no `@derive(default)`";
+   says "derive-default-payload" "@derive(default)\nenum E {\n    X(Int),\n    Y,\n}\nfn main() {}\n" "E0132" "its first variant, `X`, holds a value";
+   says "derive-default-result" "@derive(default)\nstruct O {\n    r: Result[Int, Str],\n}\nfn main() {}\n" "E0132" "`Result[Int, Str]` has no default";
+   says "derive-default-cap" "@derive(default)\nstruct O {\n    h: Net,\n}\nfn main() {}\n" "E0132" "`Net` has no default";
+   says "derive-default-fn" "@derive(default)\nstruct O {\n    f: fn() -> Int,\n}\nfn main() {}\n" "E0132" "`fn() -> Int` has no default";
+   says "derive-default-dyn" "interface Show {\n    fn to_str(self) -> Str\n}\n\n@derive(default)\nstruct O {\n    d: dyn Show,\n}\nfn main() {}\n" "E0132" "`dyn Show` has no default";
+   says "derive-default-array" "@derive(default)\nstruct O {\n    a: Array[Int, 3],\n}\nfn main() {}\n" "E0132" "field `a` has no default";
+   says "derive-default-tuple" "struct Plain {\n    n: Int,\n}\n\n@derive(default)\nstruct O {\n    t: (Int, Plain),\n}\nfn main() {}\n" "E0132" "`Plain` has no `@derive(default)`";
+   (* one broken default is reported where it is, not again where it is used *)
+   errs "derive-default-once" "@derive(default)\nenum E {\n    X(Int),\n}\n\n@derive(default)\nstruct O {\n    e: E,\n}\nfn main() {}\n" [ "E0132" ];
+   (* E0106: `show` and a `to_str` of the type's own *)
+   says "derive-show-own" "@derive(show)\nstruct S {\n    a: Int,\n}\n\nfn to_str(self: S) -> Str {\n    \"s\"\n}\nfn main() {}\n" "E0106" "`@derive(show)` writes `to_str` for `S`, which already has a method `to_str`";
+   (* E0133 and E0107: `default()` *)
+   says "default-unknown" "fn main(root: Root) {\n    let q = default()\n}\n" "E0133" "it is not known yet";
+   says "default-param" "fn gen[T]() -> T {\n    default()\n}\nfn main() {}\n" "E0133" "it is the type parameter `T`";
+   says "default-int" "fn main(root: Root) {\n    let n: Int = default()\n    root.stdout.print(\"{n}\")\n}\n" "E0133" "`default()` has no value for `Int`";
+   says "default-underived" "struct Plain {\n    n: Int,\n}\n\nfn main(root: Root) {\n    let p: Plain = default()\n    root.stdout.print(\"{p}\")\n}\n" "E0133" "`Plain` has no `@derive(default)`";
+   says "default-option" "fn main(root: Root) {\n    let r: Option[Int] = default()\n    root.stdout.print(\"{r}\")\n}\n" "E0133" "`default()` has no value for `Option[Int]`";
+   says "default-args" "@derive(default)\nstruct P {\n    n: Int,\n}\n\nfn main(root: Root) {\n    let p: P = default(1)\n    root.stdout.print(\"{p}\")\n}\n" "E0107" "`default` takes no arguments";
+   ok "derive-explained" (List.for_all (fun c -> List.mem_assoc c Diag.explanations) [ "E0131"; "E0132"; "E0133" ]) "no explanation";
    (* `@encode` and `@decode`: a type converted through its representation *)
    (let ios = {|enum IntOrString {
     Int(Int),

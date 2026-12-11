@@ -1397,8 +1397,25 @@ let expand ?json ?yaml ?toml ?(rows = []) ?proto ?grpc ?(convs = Hashtbl.create 
                   Hashtbl.replace wrappers key w;
                   point w)))))
     in
+    (* the functions `@derive(default)` wrote (Deriving) *)
+    let fns = Hashtbl.create 64 in
+    List.iter (function IFn d -> Hashtbl.replace fns d.fn_name () | _ -> ()) items;
     let visit (e : expr) =
       match e.edesc with
+      | EVar "default" when (match e.einst with [ ("$default", _) ] -> true | _ -> false) -> (
+        (* `default()`: pointed at the function of the type expected there *)
+        found := true;
+        let problem msg note = js.diags <- Diag.make "E0133" e.espan msg ~notes:[ note ] :: js.diags in
+        let say = "say the type: `let c: Config = default()`" in
+        match repr (snd (List.hd e.einst)) with
+        | TNamed (n, _) when Hashtbl.mem fns (Deriving.default_name n) -> e.edesc <- EVar (Deriving.default_name n); e.einst <- []
+        | TParam p -> problem (sprintf "`default()` needs to know the type it makes here, and it is the type parameter `%s`" p) say
+        | TVar _ | TErr -> problem "`default()` needs to know the type it makes here, and it is not known yet" say
+        | TNamed (n, _) as t when (Hashtbl.mem structs n || Hashtbl.mem enums n) && not (is_tuple_name n) && not (List.exists (function IStruct s -> s.st_name = n | IEnum en -> en.en_name = n | _ -> false) (Prelude.items ())) ->
+          problem (sprintf "`default()` has no value for `%s`: `%s` has no `@derive(default)`" (show t) n) (sprintf "add it where `%s` is declared: `@derive(default)`" n)
+        | t ->
+          problem (sprintf "`default()` has no value for `%s`" (show t))
+            "`default()` makes a struct or an enum that has `@derive(default)`; write any other value as it is")
       | EVar n when is_proto n ->
         found := true;
         convert_proto ps n e;
