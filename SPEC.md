@@ -71,7 +71,7 @@ Statements are separated by a newline or `;`. Two statements on one line without
 
 | Type | Values | Notes |
 | --- | --- | --- |
-| `Int` | 64-bit signed integers | Arithmetic wraps on overflow, the same in both backends. `x / -1` and `x % -1` wrap too instead of trapping, `abs()` of the smallest Int is itself, and `Float.to_int()` saturates (NaN gives 0). `Int64` is another name for `Int`, the same type, so it reads naturally beside `UInt64` and in foreign blocks. |
+| `Int` | 64-bit signed integers | Arithmetic wraps on overflow, the same in both backends. `x / -1` and `x % -1` wrap too instead of trapping, `abs()` of the smallest Int is itself, and `Float.to_int()` saturates (NaN gives 0). `Int64` is another name for `Int`, the same type, so it reads naturally beside `UInt64` and in foreign blocks. For integers that grow instead of wrapping, `bigint.BigInt`, and for exact decimal fractions, `decimal.Decimal` (section 19). |
 | `UInt8`, `UInt16`, `UInt32`, `UInt64` | unsigned integers of 8, 16, 32 and 64 bits | Arithmetic wraps modulo 2^bits; a shift by the width or more gives 0. An integer literal takes the type where one is expected (`let b: UInt8 = 255`, `[1, 2]` as a `List[UInt16]`, a match arm) and must fit (E0201); there is no unary minus. A UInt does not mix with `Int` or with another fixed-size type (E0201, with a note naming the conversion): convert with `n.to_uint8()` and the like, which wrap, and `u.to_int()`. For bytes, hashes and C's formats. |
 | `Int8`, `Int16`, `Int32` | signed integers of 8, 16 and 32 bits, two's complement | Every rule of the `UInt` types, with signed wrapping: `Int8` 127 + 1 is -128, and `x / -1` and `x % -1` of the smallest value wrap, as for `Int`. `>>` shifts in the sign, so a shift by the width or more gives 0, or -1 for a negative value; a negative shift count and division by zero panic, as for `Int`. A literal may be negative (`let t: Int16 = -40`) and must fit: `let b: Int8 = 128` is E0201, which names the range (-128 to 127). `-x` and `abs()` wrap at the smallest value. For samples, file formats' signed fields, protobuf's int32 and C's `int8_t` to `int32_t`. |
 | `Float` | IEEE 754 double | No fused multiply-add, so both backends give identical results. |
@@ -184,10 +184,10 @@ pub struct ObjectMeta {
 ```
 
 - The set is closed: every attribute is defined by the compiler and listed here. An unknown name is E0125, naming the closest known one, so a misspelt attribute never silently drops its meaning.
-- Arguments are literals only: a plain string on one line without interpolation, an integer, `true` or `false`, and for `@field` a kind (below). A wrong kind or count is E0128.
+- Arguments are literals only: a plain string on one line without interpolation, an integer, `true` or `false`, and for `@field` a kind (below). `@derive` alone takes names. A wrong kind or count is E0128.
 - Each attribute says where it may go; elsewhere is E0126.
 - Each is given at most once on one declaration (E0127).
-- An attribute never changes what a program computes, except through the conversions it is defined for.
+- An attribute never changes what a program computes, except through the conversions it is defined for and the functions `@derive` writes.
 
 | Attribute | On | Meaning |
 |---|---|---|
@@ -195,10 +195,44 @@ pub struct ObjectMeta {
 | `@deprecated("msg")` | a function or method, struct, enum, interface, type alias, named struct field or enum variant | the item is on its way out; the message says what to use instead |
 | `@field(n)`, `@field(n, kind)` | a named struct field, or an enum variant with at most one value | the field's or variant's number in protobuf (section 19, protobuf), and how it writes a number, `sint`, `fixed`, `sfixed` or `float`, not on a variant without a value: 1 to 536870911 and not 19000 to 19999 on a field or a variant with a value (a oneof's), 0 to 2147483647 on another variant (E0128 otherwise), unique within its struct or enum (E0124; a variant without one has its index) |
 | `@encode`, `@decode` | a function with a body that is not a method, at most one of the two | the function converts a type to (`@encode`) or from (`@decode`) its representation in json, yaml, sql and protobuf (section 19, json); no arguments |
+| `@derive(name, ...)` | a struct or an enum, not a C struct | what the compiler checks or writes for the type (Derive, below): `eq`, `ord`, `hash`, `show`, `default`, at least one, each at most once (E0128); another name is E0131 |
 
 A use of a deprecated item from another file than the one that declares it is warning W0003, "`load` is deprecated: use load_all", at the name as written: a call or a function used as a value, a type in a signature, a struct literal or pattern, a field read or set, a method call, a variant built or matched, an interface as a bound or `dyn`, an alias. Each written use is reported once. Uses inside the declaring file are not reported, so a module can keep using what it retires; `limen check --json` carries the warning like any other, and the program builds and runs the same.
 
-`limen fmt` puts an item's attributes on their own line above it, and a field's or variant's on its line after it, `@key` first, then `@field`, then `@deprecated`.
+`limen fmt` puts an item's attributes on their own line above it, each on its own, and a field's or variant's on its line after it, `@key` first, then `@field`, then `@deprecated`.
+
+### Derive
+
+Every type already has the structural operations: `==` and `!=` on any type that holds no function, capability, channel or `dyn` value, `<` and `sort()` on the ordered types, use as a map key (section 5, section 3), and printing by interpolation (section 13). No attribute turns them on, and none can change what they do. `@derive(...)` on a struct or an enum asks for what is left: a promise, checked where the type is declared, that it has one of those, and two things the compiler writes.
+
+```
+@derive(eq, ord, show, default)
+pub struct Config {
+    name: Str,
+    port: Int,
+    tags: List[Str],
+    retry: Option[Int],
+}
+
+fn main(root: Root) {
+    let c: Config = default()
+    root.stdout.print(c.to_str())      // Config { name: "", port: 0, tags: [], retry: None }
+}
+```
+
+| Name | What it does |
+|---|---|
+| `eq` | writes nothing. Every field, or every variant's values, must have `==`: no function, capability or `dyn` value in them (E0132). |
+| `ord` | writes nothing. Every field or value must be ordered; a type parameter among them needs the bound `Ordered` or `Key` (E0132). |
+| `hash` | writes nothing. Every field or value must be usable as a map key; a type parameter among them needs the bound `Key` (E0132). |
+| `show` | writes the method `fn to_str(self: T) -> Str { "{self}" }`, the text interpolation gives (section 13). The type then has a `to_str` to call, satisfies an interface that asks for one, and can be a `dyn` value of it. A type with a `to_str` of its own cannot also derive it (E0106). |
+| `default` | writes the type's default value, which `default()` makes (below). |
+
+- `eq`, `ord` and `hash` are for the reader and for the day a field is added: without them a `Float` added to a struct used as a map key is an error at each use, far from the cause; with `@derive(hash)` it is also one at the struct, naming the field. They never change how values compare, order or hash.
+- **The default** of a struct is each field's default, and of an enum its first variant, which must hold nothing (E0132 otherwise: "put such a variant first"). A field's default is decided by its type as written: `0` for the integer types, `0.0` for `Float`, `false`, `""`, empty `Bytes`, an empty `List` or `Map`, `None` for an `Option`, `()`, a tuple of its items' defaults, and for a struct or enum with `@derive(default)` its default. A field of any other type has none, and the `@derive(default)` is E0132 naming it: a type parameter (nothing says what its default is), a struct or enum without `@derive(default)`, a `Result`, an array, a function, a capability, a `dyn` value.
+- **`default()`** is a built-in function without arguments (E0107) that makes the default of the type expected where it is written: `let c: Config = default()`, a function's result, an argument, a field's value, a list's item. The type must be a struct or enum with `@derive(default)`, `Box[Int]` as well as `Config`; where it is not known, is a type parameter, or is any other type, it is E0133. To change some fields, name the default first: `let d: Config = default()` and then `{ d with port: 8080 }`. A function of the program's own named `default` is called as usual.
+- The functions are written when the modules have loaded, in the type's module, `pub` when the type is, with its type parameters and their bounds. `limen derive FILE` prints them (section 17), and the two compilers write the same ones.
+- A library cannot add a name to `@derive`: the set is the compiler's, like the attributes'.
 
 ### Type aliases
 
@@ -1506,6 +1540,7 @@ For a missing key with a default, write `m.get(k) ?? default`.
 | `assert(cond)` | panic with `assertion failed` unless `cond` is true |
 | `assert_eq(a, b)` | panic with `assertion failed: <a> != <b>` unless `a == b` |
 | `keep(x)` | `()`; `x` counts as used, so the work that made it is not optimized away (for benchmarks, section 12) |
+| `default()` | the default value of the struct or enum expected where it is written, which has `@derive(default)` (section 4, Derive) |
 | `embed("path")` | `Str`: the file's text, read when the program is compiled (below) |
 | `embed_bytes("path")` | `Bytes`: the file's contents, read when the program is compiled |
 | `embed_dir("path")` | `Map[Str, Bytes]`: every file under a directory, by its path inside it (`"css/site.css"`), read when the program is compiled |
@@ -1748,6 +1783,9 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0128 | an attribute's arguments of the wrong kind or count |
 | E0129 | an `@encode` or `@decode` function of the wrong shape, a second one for a type, two representations for one type, or a representation that holds its type |
 | E0130 | a field's key written `as "key"`, the old form of `@key("key")`, which is no longer read |
+| E0131 | a name `@derive` does not have |
+| E0132 | a `@derive` the type cannot have: a field without `==`, an order, a map key's form or a default |
+| E0133 | a `default()` whose type is not known, or has no `@derive(default)` |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -1811,6 +1849,7 @@ EBNF. `NL` is a newline, as described in section 2. `UPPER` is an `IDENT` that s
 ```
 program    = { "use" IDENT | { attr } [ "pub" ] ( fn | struct | enum | interface | alias ) | test | bench | foreign } ;
 attr       = "@" IDENT "(" literal { "," literal } ")" ;   (* no space after "@"; section 4 lists the set *)
+           | "@derive" "(" IDENT { "," IDENT } [ "," ] ")" ;   (* before a struct or an enum *)
 literal    = STRING | INT | "true" | "false" ;  (* a STRING on one line, without interpolation *)
 alias      = "type" IDENT [ generics ] "=" type ;
 foreign    = "foreign" STRING "{" { { attr } [ "pub" ] [ "blocking" ] "fn" IDENT "(" [ fnparams ] ")" [ "->" type ] ( NL | ";" ) } "}" ;
@@ -1889,7 +1928,7 @@ upat       = "_" | IDENT | tuplepat ;
 
 ## 17. Tools
 
-- **Which compiler.** Every command but `limen lsp` (`run`, `test`, `check`, `caps`, `build`, `fmt`, `doc`, `new`, `spec`, `explain`, `eval`, `mcp` and the package index commands `search`, `add` and `index entry`) runs the compiler written in Limen (`selfhost/limen.lmn`): the `limen` a release installs is that compiler, built from one generated C file with nothing but a C compiler, and `limen lsp` starts the OCaml compiler installed beside it as `limen-lsp`. Built that way (`-DLIMEN_TOOL`), it reads every argument as its own and holds every file, variable and program, with no operating-system sandbox, as code that ships with Limen. Its output, diagnostics, exit status, `--json`, C, `limen.toml` edits, `limen.lock`, formatted files, documentation and MCP answers are the OCaml compiler's, byte for byte. In a development build (`dune build`), the OCaml `limen` hands each command to a `limen-compiler` beside it or the one `LIMEN_COMPILER` names, and keeps it with none or with `LIMEN_COMPILER=ocaml`. It checks `run`'s grants before building, builds the development build kept in the cache (the same one the OCaml compiler keeps) and becomes it with `Exec.replace`, the grants, `--seed`, `--no-sandbox` and the arguments after `--` passed on; with no C compiler it interprets the program as `eval` does. `test` builds the test binary and runs each test `--run` and `--bench` select in a process of its own, `--coverage` included. The language server formats with the OCaml formatter. The MCP server runs an agent's programs (`limen_run`, `limen_test`) with the `limen` that handed it `mcp`.
+- **Which compiler.** Every command but `limen lsp` (`run`, `test`, `check`, `caps`, `derive`, `build`, `fmt`, `doc`, `new`, `spec`, `explain`, `eval`, `mcp` and the package index commands `search`, `add` and `index entry`) runs the compiler written in Limen (`selfhost/limen.lmn`): the `limen` a release installs is that compiler, built from one generated C file with nothing but a C compiler, and `limen lsp` starts the OCaml compiler installed beside it as `limen-lsp`. Built that way (`-DLIMEN_TOOL`), it reads every argument as its own and holds every file, variable and program, with no operating-system sandbox, as code that ships with Limen. Its output, diagnostics, exit status, `--json`, C, `limen.toml` edits, `limen.lock`, formatted files, documentation and MCP answers are the OCaml compiler's, byte for byte. In a development build (`dune build`), the OCaml `limen` hands each command to a `limen-compiler` beside it or the one `LIMEN_COMPILER` names, and keeps it with none or with `LIMEN_COMPILER=ocaml`. It checks `run`'s grants before building, builds the development build kept in the cache (the same one the OCaml compiler keeps) and becomes it with `Exec.replace`, the grants, `--seed`, `--no-sandbox` and the arguments after `--` passed on; with no C compiler it interprets the program as `eval` does. `test` builds the test binary and runs each test `--run` and `--bench` select in a process of its own, `--coverage` included. The language server formats with the OCaml formatter. The MCP server runs an agent's programs (`limen_run`, `limen_test`) with the `limen` that handed it `mcp`.
 - **Running.** `limen run FILE` builds the program as a development build (below) and runs it, with the grants, `--seed`, `--no-sandbox` and `-- ARGS` it was given; the build is kept in the build cache and run where it is, so running an unchanged program again starts at once. `limen test FILE` builds the tests the same way. Where there is no C compiler (`cc`, or the one `CC` names, is not on the PATH), `limen run` says so on stderr and hands the program to the self-hosted compiler's `eval` (below), which interprets its IR or refuses what it cannot run; with no self-hosted compiler either, and for `limen test`, it stops with an error. `--native` is the default and still accepted. `--interp`, which ran the OCaml interpreter until 0.9, is an error now, saying so.
 - `limen build FILE` compiles the program's C with optimisation (`-O3`), for the binary you ship. `limen build --dev`, `limen run` and `limen test` compile it without (`-O0`), which builds faster and runs slower; `limen test --bench` always builds optimised, so benchmarks measure the program you ship. Unoptimised code uses more stack per call, so very deep recursion reaches a task's stack limit sooner.
 - **Debugging.** A development build's C marks every Limen statement with `#line N "file.lmn"`, on every C line the statement becomes, and is compiled with `-g`, so lldb, gdb, the sanitizers and crash traces show Limen files and lines: `breakpoint set --file app.lmn --line 15` stops there, and a crash in C called from Limen shows the chain of Limen calls that led to it (`bt` in lldb: `wf_deep(...) at app.lmn:7`). The code the compiler adds between functions shows as `<generated>`. On macOS the debug information is collected next to the binary (`app.dSYM`, by `dsymutil`), and such a build is not taken from or put in the build cache, whose binaries' debug maps would name object files that are gone. A variable's C name is its Limen name and a number (`total_15`), in every build, so a debugger shows `total_15 = 42` rather than an anonymous slot; the compiler's own temporaries show as `t_12` and the like. `limen build --emit-c --dev` writes the marked C; an optimised build's C has no marks.
@@ -1901,6 +1940,7 @@ upat       = "_" | IDENT | tuplepat ;
 - `limen fmt FILE` prints the canonical formatting (`--write` rewrites, `--check` verifies).
 - `limen lsp` is a language server (diagnostics, hover, definition, references, rename, completion, quick fixes, outline); `limen mcp` is an MCP server exposing check, run, test, format, caps, type-at, references, rename and the spec to coding agents. Rename is refused when it is unsafe: the renamed program must check with no new errors, and the new name must refer to exactly the renamed places.
 - `limen caps FILE [--all] [--json]` lists each of the program's own functions (its modules' included) with its authority; `--all` adds those of the standard library and the dependencies, and `--json` always has them all. Functions the compiler writes, such as a JSON conversion's `json.to$1`, are never listed. It says for a capability held through a struct or enum which field holds it (`Net (via Client.net)`), and for a function with no capability whether it is `pure`, `pure if f is` (section 9) or `pure itself, runs callbacks`; `limen explain CODE` explains an error.
+- `limen derive FILE` prints what the `@derive`s of the file's own types wrote (section 4, Derive), in the order of the declarations: for each type a comment naming it and its derives, a line for each of `eq`, `ord` and `hash` saying that it is built in and nothing was written, and the `to_str` and `default` functions as Limen (`fn default() -> Config { Config { name: "", port: 0 } }`, the function `default()` calls where a `Config` is expected). The program must check first: with errors it prints them as `limen check` does and exits 1. A file without derives prints nothing. `limen caps` lists a derived `to_str` like any method, and not the default's function.
 - `limen search`, `limen add` and `limen index entry` use the package index (section 18).
 - `limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]` prints documentation built from doc comments (section 2) and signatures, as Markdown, or with `--html` as one self-contained page in the design of limen-lang.org (light and dark, nothing fetched; signatures highlighted, capability types marked). An argument that is not a file names a standard library module; `--std` documents all of them. It lists `pub` items (everything with `--all`); methods appear under their type, and methods on a type the module does not declare (such as `Str`) get their own section. Files are parsed, not type-checked.
 - `limen new DIR [--web]` writes a project to start from into DIR, which must not exist or be empty; its name is DIR's last part (letters, digits, `-` and `_`). Without `--web`: limen.toml, main.lmn with a test, and a README. With `--web`, a small website: main.lmn routes requests with `http.route` and embeds `pages/` (plain HTML inside `pages/layout.html`) and `assets/` (the stylesheet of limen-lang.org, the mark, the fonts it serves itself, a theme switch), so it needs only the `listen` grant its limen.toml gives. Both pass `limen test`.
@@ -2011,7 +2051,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 
 | Module | May take |
 | --- | --- |
-| `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack`, `collections`, `toml` | nothing: pure |
+| `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack`, `collections`, `toml`, `bigint`, `decimal` | nothing: pure |
 | `http` | `net` (Net, Conn) and `listen` (Listener, Conn); trusted with the runtime's own helper that writes a line to stderr, for a handler that panicked |
 | `time` | `clock` and `fs`, for `within` and `load_zone` alone |
 | `sql` | `fs` (the database file's directory); trusted with C (`[trust] foreign = ["sql"]`) to call SQLite |
@@ -2965,12 +3005,86 @@ fn main(root: Root) {
 }
 ```
 
+### bigint
+
+Integers of any size. An `Int` wraps at 64 bits (section 3); a `BigInt` grows instead. Limen has no operators for library types and no interface that `+` goes through, so arithmetic is methods, `a.add(b)`; comparison is not. A number has exactly one representation, written so that the order of its fields is the order of the numbers, so `==`, `!=`, `<`, `sort()`, `min()`, `distinct()` and map keys all go by value, as for an `Int`: a `BigInt` is plain data, and satisfies `Ordered` and `Key`.
+
+| Item | Meaning |
+| --- | --- |
+| `struct BigInt { size: Int, limbs: Bytes }` | how it is stored: the count of base-1,000,000,000 digits, negative for a negative number and 0 for zero, and the digits, most significant first, 4 bytes each (999,999,999 minus each digit for a negative number). Make one with the functions below; a value built by hand with other contents is not a number. `"{x}"` prints these fields: print with `x.to_str()` |
+| `from_int(n) -> BigInt`, `zero()`, `one()`, `pow10(n)` | the number `n`; 0; 1; 10 to the power `n` (a negative `n` panics) |
+| `parse(s) -> Result[BigInt, Str]` | digits after an optional `+` or `-`, and nothing else: no spaces, `_`, point or exponent. Zeros in front are read. The error names the byte: "bigint: not a digit at byte 2" |
+| `x.to_str()` | decimal, `-` before a negative number |
+| `x.to_int() -> Option[Int]` | the number as an `Int`, `None` when it does not fit: it never wraps |
+| `x.to_float()` | the nearest `Float`, as `parse_float` reads the digits; infinity past the largest |
+| `x.add(y)`, `x.sub(y)`, `x.mul(y)` | the sum, the difference and the product, exactly |
+| `x.div(y)`, `x.rem(y)`, `x.div_rem(y) -> (BigInt, BigInt)` | as `/` and `%` on `Int` (section 5): the quotient rounded toward zero, the remainder with the sign of `x`, so `q.mul(y).add(r) == x`; -7 by 2 is -3 and leaves -1. A zero `y` panics, `division by zero` |
+| `x.pow(n)` | `x` to the power `n`, by squaring; a negative `n` panics |
+| `x.neg()`, `x.abs()`, `x.sign()` (-1, 0 or 1), `x.is_zero()`, `x.is_negative()` | |
+| `x.cmp(y)` | -1, 0 or 1; what `<` and `==` say |
+
+```
+use bigint
+
+fn main(root: Root) {
+    let mut f = bigint.one()
+    for i in 1..<31 {
+        f = f.mul(bigint.from_int(i))
+    }
+    root.stdout.print(f.to_str())                         // 265252859812191058636308480000000
+    root.stdout.print("{f > bigint.pow10(30)} {f.to_int()}")    // true None
+}
+```
+
+In json, yaml, toml and sql a `BigInt` is a string of its digits, `"265252859812191058636308480000000"`, through its `@encode` and `@decode` functions (json, above): a JSON number is a `Float` to most readers, here included, and would lose digits past the 15th, so a number in its place is refused ("`n`: expected a string, found a number"), and so is a string that is not an integer ("`n`: expected an integer as text, such as \"-12345678901234567890\""). In sql and postgres it is a text column, or one Postgres reads from text, such as `numeric`.
+
+Adding, subtracting, comparing, reading and writing take time in proportion to the digits. Multiplying and dividing are the schoolbook methods (division is Knuth's Algorithm D), the digits of one number times the digits of the other: two numbers of 10,000 digits multiply in about 3 ms and divide in about 5, two of 100,000 in about half a second and two seconds, and there is nothing faster for larger ones. Numbers below 10^18 take a short path through `Int` arithmetic, a fraction of a microsecond an operation.
+
+### decimal
+
+Exact decimal numbers, for money and anything else counted in tenths and hundredths. A `Float` holds 0.1 only approximately, so `0.1 + 0.2 == 0.3` is false; a `Decimal` holds the digits themselves: an integer of any size (the unscaled number, a `bigint.BigInt`) and a scale, how many of its digits come after the point. Adding, subtracting and multiplying are exact. Dividing takes how many decimals to keep and how to round, since a quotient such as 1/3 has no end. Nothing goes through a `Float` except `from_float` and `to_float`.
+
+Arithmetic is methods, as for `bigint`: `price.mul(qty).round(2, decimal.HalfEven)`. Comparison is not. Limen compares structs field by field and has no way for a type to say otherwise, so a `Decimal` has exactly one representation for each number, written so that the order of its fields is the order of the numbers. `==`, `<`, `sort()`, `min()`, `distinct()` and map keys therefore all go by value, and `1.0 == 1.00`: equality and hashing ignore the scale a number was written with. The price is that a `Decimal` does not remember zeros at the end: `parse("1.50")` is the number 1.5, `to_str()` writes `1.5`, and `to_fixed(2)` writes `1.50`. (Keeping the written scale, as Java's `BigDecimal` does, would make `1.0 == 1.00` false and `total == decimal.from_int(10)` wrong for a total of `10.00`.)
+
+| Item | Meaning |
+| --- | --- |
+| `struct Decimal { sign: Int, exp: Int, digits: Str }` | how it is stored: -1, 0 or 1; the power of ten the number 0.DIGITS is multiplied by (negated for a negative number); and the digits from the first that is not 0 to the last (9 minus each, then `:`, for a negative number). Make one with the functions below; a value built by hand with other contents is not a number. `"{x}"` prints these fields: print with `x.to_str()` |
+| `enum Rounding` | `HalfEven` (to the nearest, a tie to the even digit: 2.5 to 2, 3.5 to 4; banker's rounding), `HalfUp` (a tie away from zero: 2.5 to 3, -2.5 to -3), `HalfDown` (a tie toward zero), `Down` (toward zero), `Up` (away from zero), `Floor` (toward negative infinity), `Ceiling` (toward positive infinity) |
+| `parse(s) -> Result[Decimal, Str]` | digits with an optional point among them, after an optional `+` or `-`, then optionally `e` or `E` and a power of ten from -10000 to 10000: `19.99`, `-0.050`, `.5`, `5.`, `1.5e3`. Every digit is kept, however many. No spaces, `_`, `NaN` or `Infinity`. The error names the byte: "decimal: not a digit at byte 1" |
+| `from_int(n)`, `from_bigint(b)`, `zero()` | a whole number |
+| `from_unscaled(unscaled: BigInt, scale: Int)` | `unscaled` with its last `scale` digits after the point: 1999 and 2 is 19.99, cents as an amount; a negative `scale` adds zeros |
+| `x.unscaled() -> BigInt`, `x.scale() -> Int` | the number as an integer and the digits after the point, the fewest that hold it: 1999 and 2 for 19.99, 15 and 1 for 1.50, 1500 and 0 for 1500 |
+| `x.to_str()` | in full, never with an exponent, without zeros at the end: `-0.05`, `1500`, `19.99`. `parse(x.to_str()) == Ok(x)` |
+| `x.to_fixed(places)` | with exactly `places` digits after the point, rounded half-even when it has more: `1.50`, `5.00`; a negative `places` panics |
+| `x.add(y)`, `x.sub(y)`, `x.mul(y)` | exactly |
+| `x.div(y, places, mode)` | the quotient with `places` digits after the point, the rest rounded by `mode`: 1 by 3 to 4 places is 0.3333. A negative `places` rounds to tens, hundreds and so on. A zero `y` panics, `division by zero` |
+| `x.round(places, mode)` | at most `places` digits after the point: 2.345 to 2 places is 2.34 half-even and 2.35 half-up; a number with no more digits than that is unchanged. This is other libraries' `quantize`, without the zeros at the end |
+| `x.neg()`, `x.abs()`, `x.sign()` (-1, 0 or 1), `x.is_zero()`, `x.is_negative()`, `x.cmp(y)` | |
+| `x.to_bigint() -> Option[BigInt]`, `x.to_int() -> Option[Int]` | a whole number, `None` when it is not whole (or does not fit an `Int`) |
+| `from_float(f) -> Option[Decimal]`, `x.to_float()` | the decimal `f.to_str()` writes, which is `f` to 15 significant digits, `None` for NaN and the infinities; and the nearest `Float` |
+
+```
+use decimal
+
+fn main(root: Root) -> Result[(), Str] {
+    let price = decimal.parse("19.99")?
+    let total = price.mul(decimal.from_int(3))                       // 59.97
+    let each = total.div(decimal.from_int(7), 2, decimal.HalfEven)   // 8.57
+    root.stdout.print("{total.to_fixed(2)} {each.to_fixed(2)} {total > each}")
+    Ok(())
+}
+```
+
+In json, yaml, toml and sql a `Decimal` is a string, `"19.99"`, through its `@encode` and `@decode` functions, written as `to_str()` writes it and read as `parse` reads it, so `"1.50"` and `"1.5E0"` are read too. It is a string and not a JSON number so that no reader on the way turns it into a `Float`: a number in its place is refused ("`total`: expected a string, found a number"), and a string that is not a decimal is "`total`: expected a decimal number as text, such as \"19.99\"". In `sql` it is a TEXT column. In `postgres` a `numeric` column already arrives as its text and a text parameter is read by the server as the column's type, so a struct field of type `Decimal` (or `Option[Decimal]`) reads a `numeric` column with `db.all` and writes one with `postgres.values`; a `numeric` that holds `NaN` or `Infinity` is an error naming the column.
+
+A `Decimal` of up to 18 digits takes about a microsecond to add and a few to multiply and divide; larger ones cost what `bigint` costs. A number's size is its digits and its distance from the point: `parse` refuses a power of ten past 10000, so a short text cannot ask for a huge number, but arithmetic does not stop a program from building one.
+
 ## 20. Not yet
 
 The core language is close to complete; what is missing is mostly around it.
 
 - Platforms: no Windows (fibers, the poller and the sandbox are macOS and Linux only); x86-64 has not run on real hardware; no cross-compilation or WebAssembly target.
-- Standard library: no time zones, decimals or big integers, no metrics or tracing, and no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`.
+- Standard library: no time zones, no metrics or tracing, and no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`.
 - Tooling: no incremental checking and no linter.
 - Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (`.deb` and tarballs), but no apt repository; no stability promise yet.
 - Language: no generators or iterators, and conversions the compiler writes only for JSON, YAML, protobuf and SQL rows.

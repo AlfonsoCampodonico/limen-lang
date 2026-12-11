@@ -405,6 +405,14 @@ of it breaks code, so it can land in a 1.x.
   equality, hashing, ordering, printing, a default), and a library should be
   able to add its own. Both compilers have to agree on what is
   generated, so the generated code is shown by a command, not hidden.
+  Done in part: `@derive(eq, ord, hash, show, default)` on a struct or
+  an enum. Equality, ordering, map keys and printing were already
+  structural on every type, so `eq`, `ord` and `hash` write nothing: they
+  are promises checked where the type is declared (E0132). `show` writes
+  `to_str`, and `default` the value `default()` makes where the type is
+  expected (E0133). `limen derive FILE` prints what was written, the same
+  from both compilers. Not done: a library adding its own derive, and
+  macros.
 - `limen lint`. Checks the type checker does not make: results and
   variables never used, a capability passed and never used, copies that
   could be borrows, needless `clone`s, a `match` that a `?` would say,
@@ -426,6 +434,10 @@ of it breaks code, so it can land in a 1.x.
   time that clocks skipped or repeated is told apart, not guessed
   (`local_in` gives `Once`, `Twice` or `Never`), and text carries its
   offset both ways (`iso_in`, `parse_iso_at`, `parse_iso_in`).
+  Done, the numbers: `bigint`, integers of any size, and `decimal`,
+  exact base-10 numbers with seven rounding modes, both in the standard
+  library with methods for arithmetic and `==` and `<` by value, and
+  strings in json, yaml, toml and sql.
 - A `toml` module, reading and writing TOML into the same conversions
   `json` and `yaml` use (`@key`, `@encode`, `@decode`). Done: `toml`,
   all of TOML 1.0, checked against toml-test's cases in both backends.

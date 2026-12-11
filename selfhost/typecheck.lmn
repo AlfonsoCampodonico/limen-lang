@@ -9,6 +9,7 @@
 use ast
 use builtins
 use checker
+use deriving
 use diag
 use env
 use exhaust
@@ -130,6 +131,7 @@ pub fn check_program(items: List[ast.Item], files: List[diag.Source], next_id: I
     fields_and_variants(mut cx, mut st, mut ds, all)
     no_self_containing(cx, mut st, all)
     authority(cx, mut st, all)
+    derives(cx, mut st, all, items)
     let sigs = signatures(mut cx, mut st, mut ds, all)
     // the bounds of the types written in declarations
     for (bs, ps) in ds.deferred.reverse() {
@@ -407,6 +409,94 @@ fn fn_info(cx: env.Cx, st: env.State, f: Fn, pure_if: List[Str], libs: List[Str]
         None => [],
     })
     FnInfo { name: f.decl.name, span: f.decl.span, caps: held.map(|h| h.0), via, callbacks, callbacks_via, shares, libs, pure_if }
+}
+
+// 2d. `@derive` (SPEC 4): `eq`, `ord` and `hash` are promises about the
+// type's fields, and `default` needs a default for each (E0132); `show`
+// writes `to_str`, which the type cannot also declare (E0106)
+fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item], own: List[ast.Item]) {
+    // a type of the prelude is not one `@derive(default)` could go on
+    let tables = deriving.tables(own)
+    for i in items {
+        match i {
+            IStruct(s) if s.derive.is_some() && registered_struct(cx, s) => {
+                let parts = (cx.sfields.get(s.name) ?? []).map(|f| ("field `{f.0}`", f.1))
+                for d in ast.derived(s.derive) {
+                    if d.0 == "default" {
+                        match deriving.lacking_fields(tables, s, [], d.1).find(|l| l.2 != deriving.Broken) {
+                            Some((f, te, lack)) => {
+                                let note = match lack {
+                                    deriving.Param(g) => "`{g}` is a type parameter, and nothing says what its default is",
+                                    deriving.Underived(t) => "`{t}` has no `@derive(default)`",
+                                    deriving.Hopeless(t) => "`{deriving.show_ty(t)}` has no default",
+                                    _ => "`{deriving.show_ty(te)}` has no default",
+                                }
+                                st.report(diag.error("E0132", d.1, "`@derive(default)` on `{s.name}`: field `{f}` has no default").note(note))
+                            },
+                            None => {},
+                        }
+                    } else {
+                        derive_promise(cx, mut st, items, s.name, d, parts)
+                    }
+                }
+            },
+            IEnum(e) if e.derive.is_some() && registered_enum(cx, e) => {
+                let parts = (cx.variants.get(e.name) ?? []).flat_map(|v| v.1.map(|t| ("variant `{v.0}`", t)))
+                for d in ast.derived(e.derive) {
+                    if d.0 == "default" {
+                        match deriving.first_variant(e) {
+                            Err(deriving.Holds(v)) => st.report(diag.error("E0132", d.1, "`@derive(default)` on `{e.name}`: its first variant, `{v}`, holds a value").note("an enum's default is its first variant, which must hold nothing: put such a variant first")),
+                            _ => {},
+                        }
+                    } else {
+                        derive_promise(cx, mut st, items, e.name, d, parts)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+// One name of the `@derive` on type `n`, other than `default`: `parts` are
+// the type's fields, or its variants' values, each as a message names it.
+fn derive_promise(cx: env.Cx, mut st: env.State, items: List[ast.Item], n: Str, d: (Str, ast.Span), parts: List[(Str, types.Ty)]) {
+    let (k, sp) = d
+    st.bounds = own_bounds(cx, n)
+    let param = |u: types.Ty, fix: Str, otherwise: Str| match st.subst.repr(u) {
+        TParam(g) => "`{g}` is a type parameter; bound it: `[{g}: {fix}]`",
+        r => "`{st.show(r)}` {otherwise}",
+    }
+    let mut found: Option[(Str, Str, Str)] = None
+    for p in parts {
+        if found.is_some() {
+            break
+        }
+        let (part, t) = p
+        if k == "eq" {
+            let why = match st.subst.refused(env.equality(), t) {
+                Some(Itself) => Some("values of type `{st.show(t)}` cannot be compared"),
+                Some(Inside(u)) => Some(st.holds_uncomparable(t, u)),
+                None => st.held(t),
+            }
+            found = why.map(|w| (part, "cannot be compared", w))
+        } else if k == "ord" {
+            found = checker.unordered(st, cx, t).map(|u| (part, "has no order", param(u, "Ordered", "has no order")))
+        } else if k == "hash" {
+            found = checker.unkeyable(st, cx, t).map(|u| (part, "cannot be a map key", param(u, "Key", "cannot be a map key")))
+        }
+    }
+    match found {
+        Some((part, what, note)) => st.report(diag.error("E0132", sp, "`@derive({k})` on `{n}`: {part} {what}").note(note)),
+        None => {},
+    }
+    if k == "show" && items.any(|i| match i {
+        IFn(f) => f.name == n + "::to_str" && f.span != sp,
+        _ => false,
+    }) {
+        st.report(diag.error("E0106", sp, "`@derive(show)` writes `to_str` for `{n}`, which already has a method `to_str`").note("keep the method or the `show`, not both"))
+    }
+    st.bounds = []
 }
 
 // 2c. the authority each struct and enum holds through its fields

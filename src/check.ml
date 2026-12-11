@@ -565,7 +565,7 @@ let visible_names ctx f =
   List.concat_map (fun s -> List.of_seq (Hashtbl.to_seq_keys s.vars)) f.scopes
   @ List.of_seq (Hashtbl.to_seq_keys ctx.fns)
   @ List.of_seq (Hashtbl.to_seq_keys ctx.owners)
-  @ [ "panic"; "channel"; "atomic"; "shared"; "assert"; "assert_eq"; "map"; "catch"; "bytes"; "bytes_of"; "keep"; "embed"; "embed_bytes"; "embed_dir" ]
+  @ [ "panic"; "channel"; "atomic"; "shared"; "assert"; "assert_eq"; "map"; "catch"; "bytes"; "bytes_of"; "keep"; "embed"; "embed_bytes"; "embed_dir"; "default" ]
 
 (* Generic functions' bounds: function -> type parameter -> interfaces. *)
 let fn_bounds : (string, (string * bound list) list) Hashtbl.t = Hashtbl.create 8
@@ -1809,6 +1809,16 @@ and check_call ?want ctx f e callee args sp =
      | _ -> err ctx "E0107" sp "`map` takes no arguments, or a list of (key, value) pairs"; check_args ctx f args);
     map_keys := (sp, k) :: !map_keys;
     TMap (k, v)
+  | EVar "default" when not (is_local f "default") && not (Hashtbl.mem ctx.fns "default") ->
+    (* `default()`: the default of the type expected here, a struct or enum
+       with `@derive(default)`. The use keeps the type, and `Derive.expand`
+       points it at the type's function once the program has checked. *)
+    (match args with
+     | [] -> ()
+     | _ -> err ctx "E0107" sp "`default` takes no arguments"; check_args ctx f args);
+    let t = fresh () in
+    callee.einst <- [ ("$default", t) ];
+    t
   | EVar "panic" when not (is_local f "panic") && not (Hashtbl.mem ctx.fns "panic") ->
     (match args with
      | [ a ] -> expect ctx f a TStr
@@ -4053,6 +4063,72 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
       match Hashtbl.find_opt ctx.sfields n with
       | Some fs -> Some fs
       | None -> Option.map (List.concat_map (fun (v, ts) -> List.map (fun t -> (v, t)) ts)) (Hashtbl.find_opt ctx.variants n));
+  (* 2d. `@derive` (SPEC 4): `eq`, `ord` and `hash` are promises about the
+     type's fields, and `default` needs a default for each (E0132); `show`
+     writes `to_str`, which the type cannot also declare (E0106) *)
+  let derive_tables = Deriving.tables items in
+  let check_derives n derives (parts : (string * ty) list) default_problem =
+    cur_bounds := own_bounds n;
+    List.iter
+      (fun (k, (sp : Span.t)) ->
+        let refuse what part note =
+          err ctx "E0132" sp (sprintf "`@derive(%s)` on `%s`: %s %s" k n part what) ~notes:[ note ]
+        in
+        let first what found note =
+          match List.find_map (fun (part, t) -> Option.map (fun u -> (part, u)) (found t)) parts with
+          | Some (part, u) -> refuse what part (note u)
+          | None -> ()
+        in
+        let param u fix otherwise =
+          match repr u with TParam g -> sprintf "`%s` is a type parameter; bound it: `[%s: %s]`" g g fix | u -> sprintf "`%s` %s" (show u) otherwise
+        in
+        match k with
+        | "eq" ->
+          first "cannot be compared"
+            (fun t ->
+              match refused equality t with
+              | Some Itself -> Some (sprintf "values of type `%s` cannot be compared" (show t))
+              | Some (Inside u) -> Some (holds_uncomparable t u)
+              | None -> held t)
+            Fun.id
+        | "ord" -> first "has no order" (unordered ctx) (fun u -> param u "Ordered" "has no order")
+        | "hash" -> first "cannot be a map key" (unkeyable ctx) (fun u -> param u "Key" "cannot be a map key")
+        | "default" -> default_problem sp
+        | "show" ->
+          if List.exists (function IFn d -> d.fn_name = n ^ "::to_str" && d.fn_span <> sp | _ -> false) user_items then
+            err ctx "E0106" sp (sprintf "`@derive(show)` writes `to_str` for `%s`, which already has a method `to_str`" n)
+              ~notes:[ "keep the method or the `show`, not both" ]
+        | _ -> ())
+      derives;
+    cur_bounds := []
+  in
+  List.iter
+    (function
+      | IStruct ({ st_derive = Some (derives, _); _ } as s) when registered ctx.structs s.st_name s ->
+        let parts = List.map (fun (f, t) -> (sprintf "field `%s`" f, t)) (Option.value ~default:[] (Hashtbl.find_opt ctx.sfields s.st_name)) in
+        check_derives s.st_name derives parts (fun sp ->
+            match List.find_opt (fun (_, _, l) -> l <> Deriving.Broken) (Deriving.lacking_fields derive_tables s sp) with
+            | Some (f, te, lack) ->
+              err ctx "E0132" sp (sprintf "`@derive(default)` on `%s`: field `%s` has no default" s.st_name f)
+                ~notes:
+                  [ (match lack with
+                     | Deriving.Param g -> sprintf "`%s` is a type parameter, and nothing says what its default is" g
+                     | Deriving.Underived t -> sprintf "`%s` has no `@derive(default)`" t
+                     | Deriving.Never t -> sprintf "`%s` has no default" (Deriving.show_ty t)
+                     | _ -> sprintf "`%s` has no default" (Deriving.show_ty te)) ]
+            | None -> ())
+      | IEnum ({ en_derive = Some (derives, _); _ } as e) when registered ctx.enums e.en_name e ->
+        let parts =
+          List.concat_map (fun (v, ts) -> List.map (fun t -> (sprintf "variant `%s`" v, t)) ts) (Option.value ~default:[] (Hashtbl.find_opt ctx.variants e.en_name))
+        in
+        check_derives e.en_name derives parts (fun sp ->
+            match Deriving.first_variant e with
+            | Error (Deriving.Payload v) ->
+              err ctx "E0132" sp (sprintf "`@derive(default)` on `%s`: its first variant, `%s`, holds a value" e.en_name v)
+                ~notes:[ "an enum's default is its first variant, which must hold nothing: put such a variant first" ]
+            | _ -> ())
+      | _ -> ())
+    items;
   (* 3. function signatures; the struct and enum types written in them are
      checked one signature at a time (those of fields and payloads were
      checked whole) *)

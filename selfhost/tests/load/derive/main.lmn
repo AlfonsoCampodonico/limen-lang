@@ -1,0 +1,17 @@
+// `@derive` in a module: its `to_str` and its default are the module's.
+use shapes
+
+type Counts = Map[Str, Int]
+
+@derive(default, show)
+struct Win {
+    size: shapes.Size,
+    kind: shapes.Kind,
+    counts: Counts,
+}
+
+fn main(root: Root) {
+    let w: Win = default()
+    let s: shapes.Size = default()
+    root.stdout.print(w.to_str() + s.to_str() + shapes.fresh().to_str())
+}

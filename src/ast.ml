@@ -226,6 +226,9 @@ type struct_decl = {
   st_deprecated : (string * span) option;
   st_field_deprecated : (string * (string * span)) list; (* field name -> message, attribute span *)
   st_pub : bool;
+  st_derive : ((string * span) list * span) option;
+      (* `@derive(eq, show)`: each name with where it is written, and the
+         attribute's span (SPEC 4) *)
   st_foreign : (string * ty_expr list) option;
       (* declared in a `foreign "lib" { struct ... }` block: a C struct passed
          by value. The library, and the field types as written. *)
@@ -239,6 +242,7 @@ type enum_decl = {
   en_bounds : bounds;
   en_pub : bool;
   en_deprecated : (string * span) option;
+  en_derive : ((string * span) list * span) option; (* as [st_derive] *)
   en_attr_of : (int * int) list; (* where each variant attribute starts, and where its variant does *)
   en_var_deprecated : (string * (string * span)) list; (* variant name -> message, attribute span *)
   en_nums : (string * (int * span)) list;
@@ -282,6 +286,9 @@ type item = IFn of fn_decl | IStruct of struct_decl | IEnum of enum_decl | IIfac
 
 (* Tuples are built-in generic structs named `#tupleN` with fields `0`, `1`, ...;
    the name cannot be written in source. *)
+(* The names a `@derive` gives, each with where it is written. *)
+let derived (d : ((string * span) list * span) option) = match d with Some (ns, _) -> ns | None -> []
+
 let tuple_name n = "#tuple" ^ string_of_int n
 let is_tuple_name s = String.length s > 6 && String.sub s 0 6 = "#tuple"
 

@@ -1,0 +1,16 @@
+// E0133 and E0107: a `default()` whose type is unknown, or has no default.
+struct Plain {
+    n: Int,
+}
+
+fn gen[T]() -> T {
+    default()
+}
+
+fn main(root: Root) {
+    let n: Int = default()
+    let p: Plain = default()
+    let r: Option[Int] = default()
+    let t: (Int, Int) = default()
+    root.stdout.print("{n} {p} {r} {t}")
+}

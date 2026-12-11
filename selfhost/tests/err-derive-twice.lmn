@@ -1,0 +1,3 @@
+@derive(eq)
+@derive(ord)
+enum A { X }

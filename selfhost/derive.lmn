@@ -37,6 +37,7 @@
 // the error where it happened). A direction without its function is E0212
 // where it is used.
 use ast
+use deriving
 use diag
 use env
 use ids
@@ -1849,9 +1850,39 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
     let is_toml = |n: Str| toml.is_some() && (n == jf(tg, "encode") || n == jf(tg, "decode"))
     let is_proto = |n: Str| proto.is_some() && (n == jf(pg, "encode") || n == jf(pg, "decode"))
     let row_module = |n: Str| rgs.with_index().find(|p| n == jf(p.1, "decode") || n == jf(p.1, "values")).map(|p| p.0)
+    // the functions `@derive(default)` wrote (deriving.lmn)
+    let mut fns: Map[Str, Bool] = map()
+    for i in items {
+        match i {
+            IFn(d) => {
+                fns[d.name] = true
+            },
+            _ => {},
+        }
+    }
     // a table test's case, then the body
     for e in items.flat_map(fn_exprs) {
         match e.desc {
+            // `default()`: pointed at the function of the type expected there
+            EVar("default") if is_default(c, e) => {
+                found = true
+                let say = "say the type: `let c: Config = default()`"
+                let t = c.state.subst.repr(c.state.insts.get(e.id).map(|x| x[0].1) ?? TErr)
+                let problem: Option[(Str, Str)] = match t {
+                    TNamed(n, _) if fns.contains(deriving.default_name(n)) => {
+                        rewrites[e.id] = EVar(deriving.default_name(n))
+                        None
+                    },
+                    TParam(p) => Some(("`default()` needs to know the type it makes here, and it is the type parameter `{p}`", say)),
+                    TVar(_) | TErr => Some(("`default()` needs to know the type it makes here, and it is not known yet", say)),
+                    TNamed(n, _) if (structs.contains(n) || enums.contains(n)) && !ast.is_tuple_name(n) && !prelude_type(c, n) => Some(("`default()` has no value for `{show(g, t)}`: `{n}` has no `@derive(default)`", "add it where `{n}` is declared: `@derive(default)`")),
+                    _ => Some(("`default()` has no value for `{show(g, t)}`", "`default()` makes a struct or an enum that has `@derive(default)`; write any other value as it is")),
+                }
+                match problem {
+                    Some((m, note)) => diags.push(diag.error("E0133", e.span, m).note(note)),
+                    None => {},
+                }
+            },
             EVar(n) if is_proto(n) => {
                 found = true
                 let x = convert_proto(pg, n, e, c, wrappers)
@@ -2034,6 +2065,23 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
         more.push(i2)
     }
     Some(Expanded { items: items + more, diags: diags + rdiags.flat_map(|d| d), next_id: next })
+}
+
+// Is the name `default` at `e` the built-in one, as the checker marked it?
+fn is_default(c: typecheck.Checked, e: ast.Expr) -> Bool {
+    match c.state.insts.get(e.id) {
+        Some([(k, _)]) => k == "$default",
+        _ => false,
+    }
+}
+
+// Is `n` a struct or an enum of the prelude?
+fn prelude_type(c: typecheck.Checked, n: Str) -> Bool {
+    c.prelude.any(|i| match i {
+        IStruct(s) => s.name == n,
+        IEnum(e) => e.name == n,
+        _ => false,
+    })
 }
 
 // What a use of `encode` or `decode` becomes, and the state after it.

@@ -9,6 +9,7 @@ usage:
   limen check FILE [--json]
   limen caps FILE [--all] [--json]
   limen eval FILE [-- ARGS...]  (run FILE by interpreting it, as the playground does)
+  limen derive FILE        (print what the `@derive`s of FILE's types write)
   limen explain CODE
   limen test FILE [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
   limen fmt FILE... [--write | --check]
@@ -551,6 +552,13 @@ let c_callers (items : Ast.item list) =
       Printf.sprintf "calls C: %s: %s" who (String.concat ", " libs))
     (List.sort compare groups)
 
+(* `limen derive FILE`: what the `@derive`s of the file's types wrote
+   (Deriving), once the program checks. *)
+let cmd_derive file =
+  let items, diags, _ = load file in
+  if Diag.errors diags <> [] then (report diags; exit 1);
+  print_string (Deriving.shown file items)
+
 let cmd_check file json =
   let items, diags, _ = load ~keep_warnings:json file in
   if json then print_endline (Diag.list_to_json diags)
@@ -685,6 +693,8 @@ let () =
     | [ file ] when List.length (List.sort_uniq compare flags) = List.length flags ->
       routed args (fun () -> cmd_caps file (List.mem "--all" flags) (List.mem "--json" flags))
     | _ -> die_usage "caps takes one FILE, and optionally --all and --json")
+  | [ "derive"; file ] as args -> routed args (fun () -> cmd_derive file)
+  | "derive" :: _ -> die_usage "derive takes one FILE"
   | [ "lsp" ] -> Lsp.serve ()
   | "eval" :: _ as args -> routed args (fun () -> die_usage "eval needs the compiler written in Limen")
   | [ "mcp" ] as args -> routed args Mcp.serve

@@ -1,0 +1,450 @@
+// Exact decimal numbers, for money and anything else counted in tenths
+// and hundredths. A `Float` holds 0.1 only approximately, so ten of them
+// do not add up to 1; a `Decimal` holds the digits themselves, an integer
+// of any size (a `bigint.BigInt`) and how many of its digits come after
+// the point, and adds, subtracts and multiplies without rounding.
+// Dividing takes how many decimals to keep and how to round, since a
+// quotient such as 1/3 has no end. Nothing here goes through a `Float`
+// except `from_float` and `to_float`.
+//
+// Limen has no operators for library types, so arithmetic is methods:
+// `price.mul(qty).round(2, decimal.HalfEven)`. Comparison is not: a
+// number has exactly one representation, written so that the order of
+// its fields is the order of the numbers, so `==`, `<`, `sort()`, `min()`
+// and map keys all go by value, and `1.0` equals `1.00`. The price of that
+// is that a Decimal does not remember trailing zeros: `parse("1.50")`
+// prints as `1.5`, and `to_fixed(2)` writes `1.50`.
+use bigint
+
+// A decimal number. Make one with `parse`, `from_int` or `from_unscaled`;
+// the fields are how it is stored, and a value built by hand with other
+// contents is not a number.
+pub struct Decimal {
+    // -1, 0 or 1.
+    sign: Int,
+    // Where the point is: the number is 0.DIGITS times 10 to this power,
+    // negated for a negative number; 0 for zero.
+    exp: Int,
+    // The digits from the first that is not 0 to the last that is not 0,
+    // empty for zero. A negative number holds 9 minus each digit and then
+    // `:`, so that text that sorts first is a number that sorts first.
+    digits: Str,
+}
+
+// How to round a number that falls between two it could become.
+pub enum Rounding {
+    // To the nearest; a tie goes to the one whose last digit is even
+    // (2.5 to 2, 3.5 to 4): banker's rounding, which does not drift upward
+    // over many sums.
+    HalfEven,
+    // To the nearest; a tie goes away from zero (2.5 to 3, -2.5 to -3), as
+    // taught at school.
+    HalfUp,
+    // To the nearest; a tie goes toward zero (2.5 to 2).
+    HalfDown,
+    // Toward zero: the extra digits are dropped.
+    Down,
+    // Away from zero.
+    Up,
+    // Toward negative infinity.
+    Floor,
+    // Toward positive infinity.
+    Ceiling,
+}
+
+// Zero.
+pub fn zero() -> Decimal {
+    Decimal { sign: 0, exp: 0, digits: "" }
+}
+
+// The Decimal equal to `n`.
+pub fn from_int(n: Int) -> Decimal {
+    build(bigint.from_int(n), 0)
+}
+
+// The Decimal equal to `n`.
+pub fn from_bigint(n: bigint.BigInt) -> Decimal {
+    build(n, 0)
+}
+
+// `unscaled` with its last `scale` digits after the point:
+// `from_unscaled(bigint.from_int(1999), 2)` is 19.99, an amount in cents
+// as an amount. A negative `scale` adds zeros instead.
+pub fn from_unscaled(unscaled: bigint.BigInt, scale: Int) -> Decimal {
+    build(unscaled, -scale)
+}
+
+// The decimal that `f.to_str()` writes, or `None` for NaN and the
+// infinities. That is `f` to 15 significant digits, not the binary
+// fraction it holds exactly: `from_float(0.1)` is 0.1.
+pub fn from_float(f: Float) -> Option[Decimal] {
+    parse(f.to_str()).ok()
+}
+
+// The number `s` writes: digits with an optional point among them, after
+// an optional `+` or `-`, and then optionally `e` or `E` and a power of
+// ten from -10000 to 10000 (`1.5e3` is 1500). There must be a digit;
+// spaces, `_`, `NaN` and `Infinity` are not read. Every digit is kept:
+// nothing is rounded. The error names the byte where it went wrong.
+pub fn parse(s: Str) -> Result[Decimal, Str] {
+    let bs = s.bytes()
+    let n = bs.len()
+    let mut i = 0
+    let neg = n > 0 && bs[0] == 45
+    if n > 0 && (bs[0] == 45 || bs[0] == 43) {
+        i = 1
+    }
+    // the digits without the point, and how many come after it
+    let mut ds = bytes([])
+    let mut after = 0
+    let mut point = false
+    while i < n && (bs[i] >= 48 && bs[i] <= 57 || bs[i] == 46 && !point) {
+        if bs[i] == 46 {
+            point = true
+        } else {
+            ds.push(bs[i])
+            if point {
+                after = after + 1
+            }
+        }
+        i = i + 1
+    }
+    if ds.is_empty() {
+        return Err(if n == 0 { "decimal: no digits in an empty string" } else { "decimal: expected a digit at byte {i}" })
+    }
+    let mut power = 0
+    if i < n && (bs[i] == 101 || bs[i] == 69) {
+        i = i + 1
+        let minus = i < n && bs[i] == 45
+        if i < n && (bs[i] == 45 || bs[i] == 43) {
+            i = i + 1
+        }
+        let from = i
+        while i < n && bs[i] >= 48 && bs[i] <= 57 {
+            if power <= 10000 {
+                power = power * 10 + bs[i] - 48
+            }
+            i = i + 1
+        }
+        if i == from {
+            return Err("decimal: expected a digit of the exponent at byte {i}")
+        }
+        if power > 10000 {
+            return Err("decimal: the exponent at byte {from} is outside -10000 to 10000")
+        }
+        if minus {
+            power = -power
+        }
+    }
+    if i < n {
+        return Err("decimal: not a digit at byte {i}")
+    }
+    // from the first digit that is not 0 to the last
+    let mut lo = 0
+    while lo < ds.len() && ds[lo] == 48 {
+        lo = lo + 1
+    }
+    let mut hi = ds.len()
+    while hi > lo && ds[hi - 1] == 48 {
+        hi = hi - 1
+    }
+    if lo == hi {
+        return Ok(zero())
+    }
+    Ok(stored(neg, ds.len() - lo - after + power, ds.slice(lo, hi).to_str()))
+}
+
+// The number as an integer and how many of its digits come after the
+// point, the fewest that hold it: 19.99 is 1999 and 2, 1500 is 1500 and 0.
+pub fn unscaled(self: Decimal) -> bigint.BigInt {
+    let (c, x) = self.parts()
+    if x > 0 {
+        c.mul(bigint.pow10(x))
+    } else {
+        c
+    }
+}
+
+// How many digits the number has after the point, without zeros at the
+// end: 2 for 19.99, 1 for 1.50, 0 for a whole number.
+pub fn scale(self: Decimal) -> Int {
+    // the digits there are, less those before the point
+    let count = if self.sign < 0 { self.digits.len() - 1 } else { self.digits.len() }
+    (count - self.sign * self.exp).max(0)
+}
+
+// The number as a BigInt, or `None` when it is not whole.
+pub fn to_bigint(self: Decimal) -> Option[bigint.BigInt] {
+    if self.scale() > 0 {
+        None
+    } else {
+        Some(self.unscaled())
+    }
+}
+
+// The number as an `Int`, or `None` when it is not whole or does not fit.
+pub fn to_int(self: Decimal) -> Option[Int] {
+    self.to_bigint().flat_map(|b| b.to_int())
+}
+
+// The nearest `Float`, as `parse_float` reads the digits.
+pub fn to_float(self: Decimal) -> Float {
+    if self.sign == 0 {
+        return 0.0
+    }
+    let text = "0.{self.plain_digits()}e{self.sign * self.exp}"
+    let f = text.parse_float() ?? 0.0
+    if self.sign < 0 {
+        -f
+    } else {
+        f
+    }
+}
+
+// The number in full, never with an exponent, without zeros at the end:
+// `-0.05`, `1500`, `19.99`.
+pub fn to_str(self: Decimal) -> Str {
+    if self.sign == 0 {
+        return "0"
+    }
+    let ds = self.plain_digits()
+    let e = self.sign * self.exp
+    let k = ds.len()
+    let lead = if self.sign < 0 { "-" } else { "" }
+    if e <= 0 {
+        lead + "0." + zeros(-e) + ds
+    } else if e >= k {
+        lead + ds + zeros(e - k)
+    } else {
+        lead + ds.slice(0, e) + "." + ds.slice(e, k)
+    }
+}
+
+// The number with exactly `places` digits after the point, rounded
+// half-even when it has more (round first for another rule):
+// `parse("1.5")` gives `1.50` for 2 places, `2` for 0. Panics when
+// `places` is negative.
+pub fn to_fixed(self: Decimal, places: Int) -> Str {
+    if places < 0 {
+        panic("decimal: to_fixed with a negative number of places ({places})")
+    }
+    let r = self.round(places, HalfEven)
+    let text = r.to_str()
+    if places == 0 {
+        return text
+    }
+    let have = r.scale()
+    if have == 0 {
+        text + "." + zeros(places)
+    } else {
+        text + zeros(places - have)
+    }
+}
+
+// -1, 0 or 1: the number's sign.
+pub fn sign(self: Decimal) -> Int {
+    self.sign
+}
+
+// Whether the number is zero.
+pub fn is_zero(self: Decimal) -> Bool {
+    self.sign == 0
+}
+
+// Whether the number is below zero.
+pub fn is_negative(self: Decimal) -> Bool {
+    self.sign < 0
+}
+
+// -1, 0 or 1 as the number is below, equal to or above `o`; what `<` and
+// `==` say.
+pub fn cmp(self: Decimal, o: Decimal) -> Int {
+    if self < o {
+        -1
+    } else if self == o {
+        0
+    } else {
+        1
+    }
+}
+
+// The number with the other sign.
+pub fn neg(self: Decimal) -> Decimal {
+    if self.sign == 0 {
+        self
+    } else {
+        stored(self.sign > 0, self.sign * self.exp, self.plain_digits())
+    }
+}
+
+// The number without its sign.
+pub fn abs(self: Decimal) -> Decimal {
+    if self.sign < 0 {
+        self.neg()
+    } else {
+        self
+    }
+}
+
+// The sum, exactly.
+pub fn add(self: Decimal, o: Decimal) -> Decimal {
+    let (a, x) = self.parts()
+    let (b, y) = o.parts()
+    if x <= y {
+        build(a.add(b.mul(bigint.pow10(y - x))), x)
+    } else {
+        build(a.mul(bigint.pow10(x - y)).add(b), y)
+    }
+}
+
+// The difference, `self` less `o`, exactly.
+pub fn sub(self: Decimal, o: Decimal) -> Decimal {
+    self.add(o.neg())
+}
+
+// The product, exactly.
+pub fn mul(self: Decimal, o: Decimal) -> Decimal {
+    let (a, x) = self.parts()
+    let (b, y) = o.parts()
+    build(a.mul(b), x + y)
+}
+
+// The quotient with `places` digits after the point, the rest rounded by
+// `mode`: 1 by 3 to 4 places is 0.3333, and 2 by 3 half-even is 0.6667. A
+// negative `places` rounds to tens, hundreds and so on. Panics when `o` is
+// zero.
+pub fn div(self: Decimal, o: Decimal, places: Int, mode: Rounding) -> Decimal {
+    if o.sign == 0 {
+        panic("division by zero")
+    }
+    let (a, x) = self.parts()
+    let (b, y) = o.parts()
+    let k = x - y + places
+    let n = if k >= 0 { div_round(a.mul(bigint.pow10(k)), b, mode) } else { div_round(a, b.mul(bigint.pow10(-k)), mode) }
+    build(n, -places)
+}
+
+// The number with at most `places` digits after the point, the rest
+// rounded by `mode`: 2.345 to 2 places is 2.34 half-even and 2.35
+// half-up. A negative `places` rounds to tens, hundreds and so on. A
+// number that already has no more digits than that is unchanged.
+pub fn round(self: Decimal, places: Int, mode: Rounding) -> Decimal {
+    let (c, x) = self.parts()
+    if x >= -places {
+        return self
+    }
+    build(div_round(c, bigint.pow10(-places - x), mode), -places)
+}
+
+// The number as text, for json, yaml, toml and sql: a string, since a
+// JSON number is a Float to most readers and would lose digits.
+@encode
+pub fn to_text(d: Decimal) -> Str {
+    d.to_str()
+}
+
+// The number a string holds, for json, yaml, toml and sql.
+@decode
+pub fn from_text(s: Str) -> Result[Decimal, Str] {
+    match parse(s) {
+        Ok(d) => Ok(d),
+        Err(_) => Err("expected a decimal number as text, such as \"19.99\""),
+    }
+}
+
+// ---------- the digits ----------
+
+// `n` divided by `d`, which is not zero, to a whole number, rounded by
+// `mode`.
+fn div_round(n: bigint.BigInt, d: bigint.BigInt, mode: Rounding) -> bigint.BigInt {
+    let (q, r) = n.div_rem(d)
+    if r.is_zero() {
+        return q
+    }
+    // the quotient lies between q and the next number away from zero
+    let neg = n.is_negative() != d.is_negative()
+    let half = r.abs().add(r.abs()).cmp(d.abs())
+    let away = match mode {
+        Down => false,
+        Up => true,
+        Floor => neg,
+        Ceiling => !neg,
+        HalfUp => half >= 0,
+        HalfDown => half > 0,
+        HalfEven => half > 0 || half == 0 && !q.rem(bigint.from_int(2)).is_zero(),
+    }
+    if !away {
+        q
+    } else if neg {
+        q.sub(bigint.one())
+    } else {
+        q.add(bigint.one())
+    }
+}
+
+// The number as `c` times 10 to the power `x`, where `c` does not end in
+// 0 (and both are 0 for zero).
+fn parts(self: Decimal) -> (bigint.BigInt, Int) {
+    if self.sign == 0 {
+        return (bigint.zero(), 0)
+    }
+    let ds = self.plain_digits()
+    // 18 digits fit an Int, which is read faster
+    let short = if ds.len() <= 18 { ds.parse_int() } else { None }
+    let c = match short {
+        Some(n) => bigint.from_int(n),
+        None => match bigint.parse(ds) {
+            Ok(c) => c,
+            Err(e) => panic("decimal: not a Decimal made by this module: {e}"),
+        },
+    }
+    (if self.sign < 0 { c.neg() } else { c }, self.sign * self.exp - ds.len())
+}
+
+// `c` times 10 to the power `x`.
+fn build(c: bigint.BigInt, x: Int) -> Decimal {
+    if c.is_zero() {
+        return zero()
+    }
+    let text = c.abs().to_str()
+    let mut hi = text.len()
+    let bs = text.bytes()
+    while bs[hi - 1] == 48 {
+        hi = hi - 1
+    }
+    stored(c.is_negative(), text.len() + x, text.slice(0, hi))
+}
+
+// The number 0.`ds` times 10 to the power `e`, negative when `neg`, as it
+// is stored; `ds` starts and ends with a digit that is not 0.
+fn stored(neg: Bool, e: Int, ds: Str) -> Decimal {
+    if neg {
+        Decimal { sign: -1, exp: -e, digits: nines(ds) + ":" }
+    } else {
+        Decimal { sign: 1, exp: e, digits: ds }
+    }
+}
+
+// The digits as written, whatever the sign.
+fn plain_digits(self: Decimal) -> Str {
+    if self.sign < 0 {
+        nines(self.digits.slice(0, self.digits.len() - 1))
+    } else {
+        self.digits
+    }
+}
+
+// Each digit of `ds` taken from 9.
+fn nines(ds: Str) -> Str {
+    let bs = ds.bytes()
+    let mut out = bytes([])
+    out.reserve(bs.len() + 1)
+    for i in 0..<bs.len() {
+        out.push(105 - bs[i])
+    }
+    out.to_str()
+}
+
+fn zeros(n: Int) -> Str {
+    bytes_of(48, n).to_str()
+}

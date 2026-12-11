@@ -88,7 +88,7 @@ fn tuples() -> List[ast.Item] {
     (2..<9).map(|n| {
         let gen = (0..<n).map(|i| "T{i}")
         let fields = gen.with_index().map(|p| ast.Field { name: "{p.0}", span: nowhere, ty: ast.TyExpr { desc: TyName(p.1, []), span: nowhere }, key: None, num: None, kind: None, deprecated: None })
-        IStruct(ast.StructDecl { name: ast.tuple_name(n), span: nowhere, generics: gen, fields, bounds: [], embeds: [], public: true, foreign: None, deprecated: None })
+        IStruct(ast.StructDecl { name: ast.tuple_name(n), span: nowhere, generics: gen, fields, bounds: [], embeds: [], public: true, foreign: None, deprecated: None, derive: None })
     })
 }
 

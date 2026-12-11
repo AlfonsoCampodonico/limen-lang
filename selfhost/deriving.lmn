@@ -1,0 +1,306 @@
+// `@derive(...)` on a struct or an enum (SPEC 4), as src/deriving.ml has
+// it: what the compiler writes for a type that asks.
+//
+// `eq`, `ord` and `hash` write nothing, since Limen compares, orders and
+// keys every value by its shape: they are promises the checker holds the
+// declaration to (E0132). `show` writes the method `to_str`, and `default`
+// a function without parameters that makes the type's default value,
+// which no program can name (`default$T`) and `default()` reaches where a
+// value of the type is expected (derive.lmn's `expand` settles which).
+// Both are written once per declaration when modules have loaded, before
+// checking (`written`, beside forwarders.lmn). A field's default is
+// decided by its type as written, `default_of`; the checker reports the
+// fields that have none with the same function. `limen derive FILE`
+// prints what is written here (`shown`).
+use ast
+use ids
+
+// Why a type has no default.
+pub enum Lack {
+    // a type parameter: nothing says what it will be
+    Param(Str),
+    // a struct or enum without `@derive(default)`
+    Underived(Str),
+    // the enum's own first variant, which holds values
+    Holds(Str),
+    // a function, a capability, a channel, an array, a `dyn` value, a type
+    // of the prelude
+    Hopeless(ast.TyExpr),
+    // a type whose own `@derive(default)` cannot be written, reported there
+    Broken,
+}
+
+// The function `default()` calls for type `n`: `default$Config`, in the
+// type's module (`shapes.default$Config`).
+pub fn default_name(n: Str) -> Str {
+    match n.last_index_of(".") {
+        Some(i) => n.slice(0, i + 1) + "default$" + n.slice(i + 1, n.len()),
+        None => "default$" + n,
+    }
+}
+
+pub fn has(what: Str, d: Option[(List[(Str, ast.Span)], ast.Span)]) -> Bool {
+    ast.derived(d).any(|x| x.0 == what)
+}
+
+pub struct Tables {
+    structs: Map[Str, ast.StructDecl],
+    enums: Map[Str, ast.EnumDecl],
+}
+
+pub fn tables(items: List[ast.Item]) -> Tables {
+    let mut structs: Map[Str, ast.StructDecl] = map()
+    let mut enums: Map[Str, ast.EnumDecl] = map()
+    for i in items {
+        match i {
+            IStruct(s) => {
+                structs[s.name] = s
+            },
+            IEnum(e) => {
+                enums[e.name] = e
+            },
+            _ => {},
+        }
+    }
+    Tables { structs, enums }
+}
+
+// The default of an enum: its first variant, which holds nothing.
+pub fn first_variant(e: ast.EnumDecl) -> Result[Str, Lack] {
+    match e.variants {
+        [v, ..] if v.payload.is_empty() => Ok(v.name),
+        [v, ..] => Err(Holds(v.name)),
+        [] => Err(Broken),
+    }
+}
+
+fn ex(sp: ast.Span, d: ast.ExprDesc) -> ast.Expr {
+    ast.Expr { desc: d, span: sp, id: 0 }
+}
+
+// The default value of a type as it is written once modules have loaded
+// (names qualified, aliases gone), every node at `sp` and not yet
+// numbered; `gen` are the type parameters in scope, `seen` the structs
+// whose defaults this one is part of (a struct that holds itself is E0114).
+pub fn default_of(t: Tables, gen: List[Str], seen: List[Str], sp: ast.Span, ty: ast.TyExpr) -> Result[ast.Expr, Lack] {
+    let fixed = ["Int", "Int64", "Int8", "Int16", "Int32", "UInt8", "UInt16", "UInt32", "UInt64"]
+    match ty.desc {
+        TyUnit => Ok(ex(sp, EUnit)),
+        TyName(n, []) if gen.contains(n) => Err(Param(n)),
+        TyName(n, []) if fixed.contains(n) => Ok(ex(sp, EInt(0))),
+        TyName("Float", []) => Ok(ex(sp, EFloat(0.0))),
+        TyName("Bool", []) => Ok(ex(sp, EBool(false))),
+        TyName("Str", []) => Ok(ex(sp, EStr([]))),
+        TyName("Bytes", []) => Ok(ex(sp, EMethod(ex(sp, EStr([])), "to_bytes", sp, []))),
+        TyName("List", [_]) => Ok(ex(sp, EList([]))),
+        TyName("Map", [_, _]) => Ok(ex(sp, ECall(ex(sp, EVar("map")), []))),
+        TyName("Option", [_]) => Ok(ex(sp, EField(ex(sp, EVar("Option")), "None", sp))),
+        TyName(n, args) if ast.is_tuple_name(n) => {
+            let mut fields: List[ast.FieldInit] = []
+            for p in args.with_index() {
+                fields.push(ast.FieldInit { name: "{p.0}", span: sp, value: default_of(t, gen, seen, sp, p.1)? })
+            }
+            Ok(ex(sp, EStruct(n, sp, fields)))
+        },
+        TyName(n, _) => {
+            let call = ex(sp, ECall(ex(sp, EVar(default_name(n))), []))
+            match (t.structs.get(n), t.enums.get(n)) {
+                (Some(s), _) if has("default", s.derive) => if seen.contains(n) || !lacking_fields(t, s, [n] + seen, sp).is_empty() { Err(Broken) } else { Ok(call) },
+                (_, Some(e)) if has("default", e.derive) => if first_variant(e).is_ok() { Ok(call) } else { Err(Broken) },
+                (None, None) => Err(Hopeless(ty)),
+                _ => Err(Underived(n)),
+            }
+        },
+        _ => Err(Hopeless(ty)),
+    }
+}
+
+// The fields of a struct that have no default, each with why.
+pub fn lacking_fields(t: Tables, s: ast.StructDecl, seen: List[Str], sp: ast.Span) -> List[(Str, ast.TyExpr, Lack)] {
+    s.fields.flat_map(|f| match default_of(t, s.generics, seen, sp, f.ty) {
+        Err(l) => [(f.name, f.ty, l)],
+        Ok(_) => [],
+    })
+}
+
+fn fn_item(name: Str, sp: ast.Span, generics: List[Str], bounds: List[ast.Bound], public: Bool, params: List[ast.Param], ret: ast.TyExpr, tail: ast.Expr) -> ast.Item {
+    IFn(ast.FnDecl { name, span: sp, generics, params, ret: Some(ret), body: ast.Block { stmts: [], tail: Some(tail), span: sp }, test: None, bench: false, virtual: false, table: None, public, bounds, foreign: None, deprecated: None, convert: None })
+}
+
+fn self_ty(n: Str, gen: List[Str], sp: ast.Span) -> ast.TyExpr {
+    ast.TyExpr { desc: TyName(n, gen.map(|g| ast.TyExpr { desc: TyName(g, []), span: sp })), span: sp }
+}
+
+// What one name of a `@derive` on type `n` writes; `value` is the type's
+// default at a span, when it has one.
+fn one(fns: Map[Str, Bool], n: Str, gen: List[Str], bounds: List[ast.Bound], public: Bool, d: (Str, ast.Span), value: fn(ast.Span) -> Option[ast.Expr]) -> List[ast.Item] {
+    let sp = d.1
+    if d.0 == "show" && !fns.contains(n + "::to_str") {
+        let me = ast.Param { name: "self", span: sp, ty: self_ty(n, gen, sp), default: None, mutable: false }
+        return [fn_item(n + "::to_str", sp, gen, bounds, public, [me], ast.TyExpr { desc: TyName("Str", []), span: sp }, ex(sp, EStr([SPExpr(ex(sp, EVar("self")))])))]
+    }
+    if d.0 == "default" {
+        return match value(sp) {
+            Some(e) => [fn_item(default_name(n), sp, gen, bounds, public, [], self_ty(n, gen, sp), e)],
+            None => [],
+        }
+    }
+    []
+}
+
+// The functions the loaded program's `@derive`s ask for, in the order of
+// the declarations and of the names in each, numbered from `next`, and the
+// next free expression id. A `show` on a type that has its own `to_str`,
+// and a `default` the type cannot have, write nothing: the checker reports
+// both (E0106, E0132).
+pub fn written(items: List[ast.Item], next: Int) -> (List[ast.Item], Int) {
+    let t = tables(items)
+    let mut fns: Map[Str, Bool] = map()
+    for i in items {
+        match i {
+            IFn(d) => {
+                fns[d.name] = true
+            },
+            _ => {},
+        }
+    }
+    let mut out: List[ast.Item] = []
+    for i in items {
+        match i {
+            IStruct(s) => {
+                let value = |sp: ast.Span| {
+                    if !lacking_fields(t, s, [], sp).is_empty() {
+                        return None
+                    }
+                    let fields = s.fields.flat_map(|f| match default_of(t, s.generics, [], sp, f.ty) {
+                        Ok(e) => [ast.FieldInit { name: f.name, span: sp, value: e }],
+                        Err(_) => [],
+                    })
+                    Some(ex(sp, EStruct(s.name, sp, fields)))
+                }
+                for d in ast.derived(s.derive) {
+                    out = out + one(fns, s.name, s.generics, s.bounds, s.public, d, value)
+                }
+            },
+            IEnum(e) => {
+                let value = |sp: ast.Span| match first_variant(e) {
+                    Ok(v) => Some(ex(sp, EField(ex(sp, EVar(e.name)), v, sp))),
+                    Err(_) => None,
+                }
+                for d in ast.derived(e.derive) {
+                    out = out + one(fns, e.name, e.generics, e.bounds, e.public, d, value)
+                }
+            },
+            _ => {},
+        }
+    }
+    let mut id = next
+    let mut numbered: List[ast.Item] = []
+    for i in out {
+        numbered.push(ids.item(i, mut id))
+    }
+    (numbered, id)
+}
+
+// ---------- `limen derive FILE` ----------
+
+pub fn show_ty(t: ast.TyExpr) -> Str {
+    match t.desc {
+        TyUnit => "()",
+        TyName(n, args) if ast.is_tuple_name(n) => "(" + args.map(show_ty).join(", ") + ")",
+        TyName(n, []) => n,
+        TyName("dyn", [i]) => "dyn " + show_ty(i),
+        TyName(n, args) => n + "[" + args.map(show_ty).join(", ") + "]",
+        TyFn(ps, r) => "fn(" + ps.map(show_ty).join(", ") + ") -> " + show_ty(r),
+        TyInt(n) => "{n}",
+        TyMut(x) => "mut " + show_ty(x),
+    }
+}
+
+// An expression `written` makes, as source.
+fn show_expr(e: ast.Expr) -> Str {
+    match e.desc {
+        EInt(n) => "{n}",
+        EFloat(_) => "0.0",
+        EBool(b) => "{b}",
+        EUnit => "()",
+        EStr([]) => "\"\"",
+        EStr(_) => "\"\{self}\"",
+        EList(_) => "[]",
+        ECall(f, _) => match f.desc {
+            EVar("map") => "map()",
+            _ => "default()",
+        },
+        EMethod(x, m, _, _) => show_expr(x) + "." + m + "()",
+        EField(x, v, _) => show_expr(x) + "." + v,
+        EVar(n) => n,
+        EStruct(n, _, fs) if ast.is_tuple_name(n) => "(" + fs.map(|f| show_expr(f.value)).join(", ") + ")",
+        EStruct(n, _, []) => n + " \{}",
+        EStruct(n, _, fs) => n + " \{ " + fs.map(|f| f.name + ": " + show_expr(f.value)).join(", ") + " }",
+        _ => "...",
+    }
+}
+
+// A function `written` makes, as source: a method by its name, the
+// default as `default`, which is how a program reaches it.
+fn show_fn(d: ast.FnDecl) -> Str {
+    let name = match d.name.index_of("::") {
+        Some(i) => d.name.slice(i + 2, d.name.len()),
+        None => "default",
+    }
+    let gen = if d.generics.is_empty() {
+        ""
+    } else {
+        "[" + d.generics.map(|g| match d.bounds.find(|b| b.name == g) {
+            Some(b) => g + ": " + b.ifaces.map(show_ty).join(" + "),
+            None => g,
+        }).join(", ") + "]"
+    }
+    let public = if d.public { "pub " } else { "" }
+    let params = d.params.map(|p| p.name + ": " + show_ty(p.ty)).join(", ")
+    let ret = d.ret.map(show_ty) ?? "()"
+    let body = d.body.tail.map(show_expr) ?? ""
+    "{public}fn {name}{gen}({params}) -> {ret} \{\n    {body}\n}"
+}
+
+// What the `@derive`s of the types declared in file number `file` wrote,
+// of the loaded and checked program `items`: `limen derive FILE` prints it.
+pub fn shown(file: Int, items: List[ast.Item]) -> Str {
+    let fn_at = |name: Str, sp: ast.Span| items.flat_map(|i| match i {
+        IFn(d) if d.name == name && d.span == sp => [d],
+        _ => [],
+    }).first()
+    let one_type = |n: Str, derive: Option[(List[(Str, ast.Span)], ast.Span)]| {
+        let ns = ast.derived(derive)
+        let head = "// @derive({ns.map(|x| x.0).join(", ")}) on {n}"
+        let built = ns.flat_map(|x| if x.0 == "eq" {
+            ["// eq: built in, nothing written (every part of {n} has `==`)"]
+        } else if x.0 == "ord" {
+            ["// ord: built in, nothing written (every part of {n} has `<`)"]
+        } else if x.0 == "hash" {
+            ["// hash: built in, nothing written (every part of {n} can be a map key)"]
+        } else {
+            []
+        })
+        let fns = ns.flat_map(|x| if x.0 == "show" {
+            match fn_at(n + "::to_str", x.1) {
+                Some(d) => [show_fn(d)],
+                None => [],
+            }
+        } else if x.0 == "default" {
+            match fn_at(default_name(n), x.1) {
+                Some(d) => ["// `default()`, where a {n} is expected\n" + show_fn(d)],
+                None => [],
+            }
+        } else {
+            []
+        })
+        ([([head] + built).join("\n")] + fns).join("\n\n")
+    }
+    let blocks = items.flat_map(|i| match i {
+        IStruct(s) if s.derive.is_some() && s.span.file == file => [one_type(s.name, s.derive)],
+        IEnum(e) if e.derive.is_some() && e.span.file == file => [one_type(e.name, e.derive)],
+        _ => [],
+    })
+    if blocks.is_empty() { "" } else { blocks.join("\n\n") + "\n" }
+}

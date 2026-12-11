@@ -162,13 +162,14 @@ compare_c() {
 }
 
 # compare_json DIR FILE: `check --json` and `caps --json` with both
-# compilers (the Limen one through `limen`), in both argument orders, and
-# `caps` as text, the program's own functions and with --all: stdout and
+# compilers (the Limen one through `limen`), in both argument orders,
+# `caps` as text, the program's own functions and with --all, and `derive`,
+# what the file's `@derive`s write: stdout and
 # exit status (the diagnostics a program prints without --json are on
 # stderr, and are compared with the other commands')
 compare_json() {
   ok=0
-  for args in "check FILE --json" "check --json FILE" "caps FILE --json" "caps --json FILE" "caps FILE" "caps --all FILE"; do
+  for args in "check FILE --json" "check --json FILE" "caps FILE --json" "caps --json FILE" "caps FILE" "caps --all FILE" "derive FILE"; do
     (cd "$1" && "$limen_abs" $(echo "$args" | sed "s|FILE|$2|")) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
     (cd "$1" && routed $(echo "$args" | sed "s|FILE|$2|")) > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
     same "$1/$2 ($args)" || ok=1
@@ -530,9 +531,9 @@ for args in "--std" "--std --all" "--std --html" "json list --all --html" "selfh
 done
 echo "$((n - bad))/$n doc command lines give the same results"
 [ "$bad" -eq 0 ] || failed=1
-# spec, explain, and run, test and new stopped by their arguments
+# spec, derive, explain, and run, test and new stopped by their arguments
 n=0 bad=0
-for args in "spec" "explain E0302" "explain e0302" "explain X1" "run" "run a b" "run examples/hello.lmn --grant" "run examples/hello.lmn --grant net=h:99999" "run examples/hello.lmn --grant fs=missing" "run examples/hello.lmn --seed x" "run examples/hello.lmn --interp" "test" "test a b" "test a --zz" "test a --run" "test a --bench-time 0s" "test a --bench-time 5q" "test a --coverage --bench" "new" "new -x" "new a b"; do
+for args in "spec" "derive" "derive a b" "derive missing.lmn" "explain E0302" "explain E0132" "explain e0302" "explain X1" "run" "run a b" "run examples/hello.lmn --grant" "run examples/hello.lmn --grant net=h:99999" "run examples/hello.lmn --grant fs=missing" "run examples/hello.lmn --seed x" "run examples/hello.lmn --interp" "test" "test a b" "test a --zz" "test a --run" "test a --bench-time 0s" "test a --bench-time 5q" "test a --coverage --bench" "new" "new -x" "new a b"; do
   n=$((n + 1))
   "$limen_abs" $args > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
   routed $args > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
@@ -551,7 +552,7 @@ for args in "new proj" "new --web proj/" "new proj" "new bad.name"; do
   fi
   case "$args" in "new --web"*) rm -rf "$out/new-w" "$out/new-g" ;; esac
 done
-echo "$((n - bad))/$n spec, explain, run, test and new command lines give the same results"
+echo "$((n - bad))/$n spec, derive, explain, run, test and new command lines give the same results"
 [ "$bad" -eq 0 ] || failed=1
 # every method, every tool, programs run and tested, every error code
 # explained, and lines that are not JSON, in one session
@@ -581,7 +582,7 @@ check "programs run the same through eval" compare_eval -- $(ls selfhost/tests/e
 # Every program of the repository with a `main` runs the same through
 # eval or is refused, but for those too slow to interpret in the time this
 # check has (the benchmarks and the long fuzzers; each finishes, slowly).
-slow="bench/fib.lmn bench/nbody.lmn bench/nbody_array.lmn bench/pipeline.lmn bench/sieve.lmn fuzz/formats.lmn fuzz/regexes.lmn"
+slow="bench/fib.lmn bench/nbody.lmn bench/nbody_array.lmn bench/pipeline.lmn bench/sieve.lmn fuzz/formats.lmn fuzz/numbers.lmn fuzz/regexes.lmn"
 corpus=$(grep -l '^fn main' $programs | grep -v '^selfhost/tests/eval/' | grep -v '^bench/agent/' | grep -vxF "$(echo $slow | tr ' ' '\n')")
 ran=0 refused=0
 check "corpus programs run the same through eval or are refused" eval_corpus -- $corpus

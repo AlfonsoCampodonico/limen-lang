@@ -1,0 +1,47 @@
+// `@derive(...)` on structs and enums: the names, alone and with the
+// other attributes, and the comments around them.
+@derive(eq)
+struct One {
+    x: Int,
+}
+
+@derive(eq, ord, hash, show, default)
+pub struct All {
+    x: Int,
+    name: Str,
+}
+
+/// A documented one.
+@deprecated("use All")
+@derive(show, default)
+struct Old {
+    x: Int,
+}
+
+@derive(default, eq)
+@deprecated("use Colour")
+enum Color {
+    Red,
+    Green(Int),
+}
+
+@derive(
+    ord,
+    hash,
+)
+struct Pair[A: Ordered + Key, B: Key] {
+    a: A,
+    b: B,
+}
+
+// a comment before the attribute
+@derive(show) // and one after it
+enum Unit {
+    Only,
+}
+
+fn main(root: Root) {
+    let a: All = default()
+    let o: Old = default()
+    root.stdout.print(a.to_str() + o.to_str() + Unit.Only.to_str())
+}

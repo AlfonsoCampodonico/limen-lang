@@ -958,7 +958,12 @@ let load ?cache:c ?(deps = []) ?root ?roots path src : item list * Diag.t list =
             (List.rev all)
         in
         (* methods promoted through struct embedding, so interfaces see them *)
-        if !errors <> [] then ([], List.rev !errors) else (items @ Embed.forwarders items, List.rev !load_warnings)
+        if !errors <> [] then ([], List.rev !errors)
+        else
+          (* what the `@derive`s ask for, before the forwarders: a derived
+             method is promoted like any other *)
+          let items = items @ Deriving.written items in
+          (items @ Embed.forwarders items, List.rev !load_warnings)
       end)
 
 (* Who calls C: (dependency, libraries) for each dependency whose modules
@@ -1009,7 +1014,7 @@ let load_and_check path src : item list * Diag.t list * Check.fn_info list =
         | _, (_ :: _ as errs) -> (items, errs @ ds, infos)
         | convs, [] -> (
         match loaded "json" with
-        | json when (json <> None || yaml <> None || toml <> None || rows <> [] || proto <> None) && Diag.errors ds = [] -> (
+        | json when Diag.errors ds = [] -> (
           match Derive.expand ?json ?yaml ?toml ~rows ?proto ?grpc ~convs items with
           | None -> (items, ds, infos)
           | Some (items, (_ :: _ as errs)) -> (items, errs @ ds, infos)

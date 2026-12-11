@@ -145,8 +145,16 @@ let item = function
 let deprecated_of = function
   | IFn d -> d.fn_deprecated | IStruct s -> s.st_deprecated | IEnum e -> e.en_deprecated | IIface i -> i.if_deprecated | IType a -> a.ty_deprecated
 
+(* `@derive(eq, show)`, after what it is on *)
+let derive_of = function IStruct s -> derived s.st_derive | IEnum e -> derived e.en_derive | _ -> []
+
 let pub_of = function IFn d -> d.fn_pub | IStruct s -> s.st_pub | IEnum e -> e.en_pub | IIface i -> i.if_pub | IType a -> a.ty_pub
 let items is =
   String.concat "\n"
-    (List.map (fun i -> (if pub_of i then "pub " else "") ^ item i ^ match deprecated_of i with Some (m, _) -> " deprecated " ^ String.escaped m | None -> "") is)
+    (List.map
+       (fun i ->
+         (if pub_of i then "pub " else "") ^ item i
+         ^ (match deprecated_of i with Some (m, _) -> " deprecated " ^ String.escaped m | None -> "")
+         ^ match derive_of i with [] -> "" | ns -> " derive " ^ String.concat "," (List.map fst ns))
+       is)
 let file (f : file) = String.concat "\n" (List.map (fun (u, _) -> "use " ^ u) f.uses) ^ "\n" ^ items f.items
