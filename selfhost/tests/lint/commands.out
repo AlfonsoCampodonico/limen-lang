@@ -1,0 +1,133 @@
+$ limen lint 
+limen: lint needs at least one FILE
+
+limen: a small language where I/O needs a capability
+
+$ limen lint --zz clean.lmn
+limen: unknown lint option --zz
+
+limen: a small language where I/O needs a capability
+
+$ limen lint --fix --all clean.lmn
+limen: lint --fix changes the program's own files only: leave out --all
+
+limen: a small language where I/O needs a capability
+
+$ limen lint missing.lmn
+limen: missing.lmn: No such file or directory
+$ limen lint clean.lmn missing.lmn
+limen: missing.lmn: No such file or directory
+$ limen lint clean.lmn result.lmn
+warning[L0002]: this `Result` is never used, so an error in it goes unseen
+  --> result.lmn:11:5
+    |
+ 11 |     work(n)
+    |     ^^^^^^^
+  = note: handle it with `?` or a `match`
+  = help: write `let _ = ...` to ignore it on purpose
+
+warning[L0002]: this `Result` is never used, so an error in it goes unseen
+  --> result.lmn:12:5
+    |
+ 12 |     if n > 1 { work(1) } else { work(2) }
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = note: handle it with `?` or a `match`
+  = help: write `let _ = ...` to ignore it on purpose
+
+2 warnings
+$ limen lint modules/main.lmn modules/helper.lmn clean.lmn
+warning[L0001]: `spare` is never used
+  --> modules/main.lmn:9:9
+   |
+ 9 |     let spare = helper.double(2)
+   |         ^^^^^
+  = help: name it `_spare`, or remove it
+
+warning[L0001]: `left_over` is never used
+  --> modules/helper.lmn:3:9
+   |
+ 3 |     let left_over = twice
+   |         ^^^^^^^^^
+  = help: name it `_left_over`, or remove it
+
+2 warnings
+$ limen lint --json clean.lmn caps.lmn
+{"diagnostics":[{"code":"L0003","severity":"warning","message":"`greet` takes the capability `clock: Clock` and never uses it","span":{"file":"caps.lmn","start":{"line":14,"col":23,"offset":266},"end":{"line":14,"col":28,"offset":271}},"notes":["remove the parameter and the argument its callers pass, or name it `_clock` to keep it"],"fix":null,"explain":"limen explain L0003"}]}
+$ limen lint --json error.lmn
+{"diagnostics":[{"code":"E0201","severity":"error","message":"expected `Int`, found `Str`","span":{"file":"error.lmn","start":{"line":5,"col":18,"offset":160},"end":{"line":5,"col":23,"offset":165}},"notes":[],"fix":null,"explain":"limen explain E0201"}]}
+$ limen lint caps.lmn error.lmn clean.lmn
+error[E0201]: expected `Int`, found `Str`
+  --> error.lmn:5:18
+   |
+ 5 |     let n: Int = "one"
+   |                  ^^^^^
+
+1 error
+$ limen lint --all modules/main.lmn
+warning[L0001]: `spare` is never used
+  --> modules/main.lmn:9:9
+   |
+ 9 |     let spare = helper.double(2)
+   |         ^^^^^
+  = help: name it `_spare`, or remove it
+
+warning[L0001]: `left_over` is never used
+  --> modules/helper.lmn:3:9
+   |
+ 3 |     let left_over = twice
+   |         ^^^^^^^^^
+  = help: name it `_left_over`, or remove it
+
+2 warnings
+$ limen lint --fix result.lmn
+warning[L0002]: this `Result` is never used, so an error in it goes unseen
+  --> result.lmn:11:5
+    |
+ 11 |     work(n)
+    |     ^^^^^^^
+  = note: handle it with `?` or a `match`
+  = help: write `let _ = ...` to ignore it on purpose
+
+warning[L0002]: this `Result` is never used, so an error in it goes unseen
+  --> result.lmn:12:5
+    |
+ 12 |     if n > 1 { work(1) } else { work(2) }
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = note: handle it with `?` or a `match`
+  = help: write `let _ = ...` to ignore it on purpose
+
+2 warnings
+$ limen lint --fix --json result.lmn
+{"diagnostics":[{"code":"L0002","severity":"warning","message":"this `Result` is never used, so an error in it goes unseen","span":{"file":"result.lmn","start":{"line":11,"col":5,"offset":206},"end":{"line":11,"col":12,"offset":213}},"notes":["handle it with `?` or a `match`"],"fix":{"message":"write `let _ = ...` to ignore it on purpose","edits":[{"span":{"file":"result.lmn","start":{"line":11,"col":5,"offset":206},"end":{"line":11,"col":5,"offset":206}},"replacement":"let _ = "}]},"explain":"limen explain L0002"},{"code":"L0002","severity":"warning","message":"this `Result` is never used, so an error in it goes unseen","span":{"file":"result.lmn","start":{"line":12,"col":5,"offset":218},"end":{"line":12,"col":42,"offset":255}},"notes":["handle it with `?` or a `match`"],"fix":{"message":"write `let _ = ...` to ignore it on purpose","edits":[{"span":{"file":"result.lmn","start":{"line":12,"col":5,"offset":218},"end":{"line":12,"col":5,"offset":218}},"replacement":"let _ = "}]},"explain":"limen explain L0002"}],"fixed":0}
+$ limen lint --fix --json overlap.lmn modules/main.lmn clean.lmn
+{"diagnostics":[],"fixed":7}
+$ limen lint overlap.lmn modules/main.lmn
+ok
+$ limen lint clean.lmn (LIMEN_COMPILER=ocaml)
+limen: lint needs the compiler written in Limen
+
+limen: a small language where I/O needs a capability
+
+// L0002: a Result nobody reads.
+fn work(n: Int) -> Result[Int, Str] {
+    if n > 0 { Ok(n) } else { Err("not positive") }
+}
+
+fn count(n: Int) -> Int {
+    n + 1
+}
+
+fn run(n: Int) -> Result[Int, Str] {
+    work(n)
+    if n > 1 { work(1) } else { work(2) }
+    // read, ignored on purpose, and not a Result
+    let _ = work(n)
+    work(n)?
+    count(n)
+    work(n)
+}
+
+fn main(root: Root) {
+    let r = run(1)
+    root.stdout.print("{r.is_ok()}")
+}

@@ -1,0 +1,12 @@
+// Nothing to report: `ok`, status 0.
+fn work(n: Int) -> Result[Int, Str] {
+    if n > 0 { Ok(n) } else { Err("not positive") }
+}
+
+fn main(root: Root) -> Result[(), Str] {
+    let n = work(1)?
+    for _ in 0..<n {
+        root.stdout.print("once")
+    }
+    Ok(())
+}

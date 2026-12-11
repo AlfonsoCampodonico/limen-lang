@@ -1,0 +1,16 @@
+warning[L0001]: `spare` is never used
+  --> main.lmn:9:9
+   |
+ 9 |     let spare = helper.double(2)
+   |         ^^^^^
+  = help: name it `_spare`, or remove it
+
+warning[L0001]: `left_over` is never used
+  --> ./helper.lmn:3:9
+   |
+ 3 |     let left_over = twice
+   |         ^^^^^^^^^
+  = help: name it `_left_over`, or remove it
+
+2 warnings
+exit 1

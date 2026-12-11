@@ -1,0 +1,18 @@
+// Fixes that overlap: `--fix` applies them a round at a time.
+fn deep(n: Int) -> Result[Result[Int, Str], Str] {
+    if n > 0 { Ok(Ok(n)) } else { Err("not positive") }
+}
+
+fn inner(n: Int) -> Result[Int, Str] {
+    // a `match` that `?` says, on a `match` that `?` says
+    let v = (deep(n)?)?
+    // an unused Result that is itself a `match` that `?` says: `let _ = `
+    // goes where the `match` starts
+    let _ = deep(n)?
+    let _unused = v
+    Ok(v)
+}
+
+fn main(root: Root) {
+    root.stdout.print("{inner(1).is_ok()}")
+}

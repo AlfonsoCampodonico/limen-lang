@@ -1,0 +1,5 @@
+pub fn double(n: Int) -> Int {
+    let twice = n * 2
+    let _left_over = twice
+    twice
+}

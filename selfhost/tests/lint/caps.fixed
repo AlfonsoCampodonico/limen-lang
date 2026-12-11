@@ -1,0 +1,39 @@
+// L0003: a capability passed and never used.
+interface Sink {
+    fn put(self, out: Stdout, s: Str)
+}
+
+struct Quiet {
+    n: Int,
+}
+
+// a method an interface asks for takes what the interface says
+fn put(self: Quiet, out: Stdout, s: Str) {
+}
+
+fn greet(out: Stdout, clock: Clock, name: Str) {
+    out.print("hello " + name)
+}
+
+fn kept(out: Stdout, _fs: Fs) {
+    out.print("kept")
+}
+
+// used as a value below: its parameters are the caller's to say
+fn handler(out: Stdout, s: Str) -> Int {
+    s.len()
+}
+
+fn apply(f: fn(Stdout, Str) -> Int, out: Stdout) -> Int {
+    f(out, "x")
+}
+
+fn show[T: Sink](x: T, out: Stdout) {
+    x.put(out, "x")
+}
+
+fn main(root: Root) {
+    greet(root.stdout, root.clock, "you")
+    kept(root.stdout, root.fs)
+    show(Quiet { n: apply(handler, root.stdout) }, root.stdout)
+}

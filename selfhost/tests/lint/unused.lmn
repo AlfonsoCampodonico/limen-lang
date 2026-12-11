@@ -1,0 +1,49 @@
+// L0001: names bound and never read.
+use list
+
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+enum Shape {
+    Circle(Int),
+    Ring(Int, Int),
+    Dot,
+}
+
+fn size(s: Shape) -> Int {
+    match s {
+        // an or-pattern's name is reported without a fix
+        Circle(r) | Ring(r, _) => 1,
+        Dot => 0,
+    }
+}
+
+fn pick(p: Point, unused_parameter: Int) -> Int {
+    let Point { x, y } = p
+    let Point { x: a, y: b } = p
+    let (first, second) = (1, 2)
+    let mut count = 0
+    let never = 3
+    let _meant = 4
+    for i in 0..<3 {
+        count = count + 1
+    }
+    let doubled = [1, 2].map(|n| 2)
+    // `_hidden` is taken, so `hidden` gets no fix
+    let _hidden = 5
+    let hidden = 6
+    x + a + first + count + doubled.len() + whole(p) + _hidden
+}
+
+fn whole(p: Point) -> Int {
+    match Some(p) {
+        Some(Point { x, y } as q) => x,
+        None => 0,
+    }
+}
+
+fn main(root: Root) {
+    root.stdout.print("{pick(Point { x: 1, y: 2 }, 0)} {size(Dot)} {list.range(0, 2).len()}")
+}

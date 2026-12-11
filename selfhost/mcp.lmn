@@ -13,6 +13,7 @@ use env
 use explain
 use fmt
 use hover
+use lint
 use loader
 use paths
 use prelude
@@ -331,6 +332,7 @@ fn tools() -> List[J] {
             ["source"],
         ),
         tool("limen_format", "Format a Limen program in the canonical style.", [source], ["source"]),
+        tool("limen_lint", "Lint a Limen program that checks: unused variables and Results, capability parameters never used, a `match` that `?` says, shadowed names. Returns \"ok\" or diagnostics as JSON, as limen_check does, with codes L0001 to L0005 and machine-applicable fixes.", [source], ["source"]),
         tool("limen_caps", "List each function and the capabilities in its signature (its authority), or `pure`.", [source], ["source"]),
         tool("limen_type_at", "The type (or signature) at a position in a Limen program. line and character are 0-based.", [source, line, character], ["source", "line", "character"]),
         tool(
@@ -371,6 +373,8 @@ fn file() -> Str {
 // capability checks, nothing fetched): its items and what the checker
 // learned, or None when it did not load, and every diagnostic.
 struct Analysis {
+    // the program as loaded, for `limen_lint`
+    loaded: Option[loader.Program],
     checked: Option[typecheck.Checked],
     program: Option[refs.Program],
     diags: List[diag.Diag],
@@ -382,7 +386,7 @@ fn analyze(sv: Server, src: Str) -> Analysis {
     let methods = std.get("methods.lmn") ?? ""
     let p = loader.load_text(sv.fs, std, sv.place, file(), src, None)
     if !p.diags.is_empty() {
-        return Analysis { checked: None, program: None, diags: p.diags, files: p.files }
+        return Analysis { loaded: None, checked: None, program: None, diags: p.diags, files: p.files }
     }
     let c = typecheck.check_program(p.items, p.files, p.next_id, methods, p.forwarders)
     let files = p.files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }, diag.Source { path: "<std>/limen.toml", text: std.get("limen.toml") ?? "" }]
@@ -392,7 +396,7 @@ fn analyze(sv: Server, src: Str) -> Analysis {
         _ => true,
     })
     let program = refs.Program { files, state: c.state, items: own, alias_uses: p.alias_uses }
-    Analysis { checked: Some(c), program: Some(program), diags: p.warnings + c.diags, files }
+    Analysis { loaded: Some(p), checked: Some(c), program: Some(program), diags: p.warnings + c.diags, files }
 }
 
 fn truncate(s: Str) -> Str {
@@ -482,6 +486,16 @@ fn call(sv: Server, name: Str, args: J) -> J {
         "limen_format" => match fmt.format(file(), src) {
             Ok(out) => ok_text(out),
             Err(d) => error_text(d),
+        },
+        // what the checker says, and when that is no error, what
+        // selfhost/lint.lmn finds; the OCaml server has the tool and no linter
+        "limen_lint" => {
+            let a = analyze(sv, src)
+            let found = match (a.loaded, a.checked) {
+                (Some(p), Some(c)) if a.diags.all(|d| d.warning) => lint.program(p, c, a.files, false),
+                _ => [],
+            }
+            if a.diags.is_empty() && found.is_empty() { ok_text("ok") } else { ok_text(diag.list_to_json(a.diags + found, a.files)) }
         },
         "limen_caps" => {
             let a = analyze(sv, src)

@@ -1,0 +1,9 @@
+warning[L0003]: `greet` takes the capability `clock: Clock` and never uses it
+  --> caps.lmn:14:23
+    |
+ 14 | fn greet(out: Stdout, clock: Clock, name: Str) {
+    |                       ^^^^^
+  = note: remove the parameter and the argument its callers pass, or name it `_clock` to keep it
+
+1 warning
+exit 1

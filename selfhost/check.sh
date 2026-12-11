@@ -579,6 +579,79 @@ check "edge cases and examples test the same through limen" compare_test_cmd -- 
 check "edge cases run the same through limen" compare_run_cmd -- $c_cases $(ls selfhost/tests/check/*.lmn | head -20)
 check "test binaries for coverage compile to the same C" compare_cov_c -- $with_tests
 check "programs run the same through eval" compare_eval -- $(ls selfhost/tests/eval/*.lmn)
+# lint: only the compiler written in Limen has it, so its cases
+# (selfhost/tests/lint, each top-level file and each directory's main.lmn)
+# are held to what is written beside them: NAME.out is what `lint
+# NAME.lmn` says (stdout and stderr, then the status), NAME.json what
+# `--json` says, and NAME.fixed each file after `lint --fix`, which must
+# check if it did before. commands.out is a run of command lines (bad
+# arguments, several programs, a file that cannot be written), and mcp.out
+# what the MCP server answers `limen_lint`. LINT_ACCEPT=1 writes them anew.
+lint_dir=selfhost/tests/lint
+lint_n=0 lint_bad=0
+lint_same() {
+  lint_n=$((lint_n + 1))
+  if [ -n "$LINT_ACCEPT" ]; then
+    cp "$2" "$3"
+  elif ! cmp -s "$2" "$3"; then
+    echo "differs: lint $1"
+    diff "$3" "$2" | head -6
+    lint_bad=$((lint_bad + 1))
+  fi
+}
+for f in $(find "$lint_dir" -name '*.lmn' | sort); do
+  d=$(dirname "$f")
+  b=$(basename "$f" .lmn)
+  [ "$d" = "$lint_dir" ] || [ "$b" = main ] || continue
+  (cd "$d" && routed lint "$b.lmn") > "$out/got" 2>&1 && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+  lint_same "$f" "$out/got" "$d/$b.out"
+  (cd "$d" && routed lint --json "$b.lmn") > "$out/got" 2>&1 || true
+  lint_same "$f --json" "$out/got" "$d/$b.json"
+  rm -rf "$out/lint"
+  mkdir "$out/lint"
+  if [ "$d" = "$lint_dir" ]; then cp "$f" "$out/lint"; else cp "$d"/*.lmn "$out/lint"; fi
+  (cd "$out/lint" && routed check "$b.lmn") > /dev/null 2>&1 && before=0 || before=$?
+  (cd "$out/lint" && routed lint --fix "$b.lmn") > /dev/null 2>&1 || true
+  for g in "$out/lint"/*.lmn; do
+    lint_same "$f --fix ($(basename "$g"))" "$g" "$d/$(basename "$g" .lmn).fixed"
+  done
+  (cd "$out/lint" && routed check "$b.lmn") > /dev/null 2>&1 && after=0 || after=$?
+  lint_n=$((lint_n + 1))
+  if [ "$before" != "$after" ]; then
+    echo "FAIL lint --fix $f: check gave $before before and $after after"
+    lint_bad=$((lint_bad + 1))
+  fi
+  # fixed once, there is nothing left to fix
+  cp -R "$out/lint" "$out/lint2"
+  (cd "$out/lint" && routed lint --fix "$b.lmn") > /dev/null 2>&1 || true
+  lint_n=$((lint_n + 1))
+  if ! diff -r "$out/lint" "$out/lint2" > /dev/null; then
+    echo "FAIL lint --fix $f: a second --fix changes the files again"
+    lint_bad=$((lint_bad + 1))
+  fi
+  rm -rf "$out/lint2"
+done
+rm -rf "$out/lint"
+mkdir "$out/lint"
+cp -R "$lint_dir"/*.lmn "$lint_dir/modules" "$out/lint"
+chmod a-w "$out/lint/result.lmn"
+(
+  cd "$out/lint"
+  for args in "" "--zz clean.lmn" "--fix --all clean.lmn" "missing.lmn" "clean.lmn missing.lmn" "clean.lmn result.lmn" "modules/main.lmn modules/helper.lmn clean.lmn" "--json clean.lmn caps.lmn" "--json error.lmn" "caps.lmn error.lmn clean.lmn" "--all modules/main.lmn" "--fix result.lmn" "--fix --json result.lmn" "--fix --json overlap.lmn modules/main.lmn clean.lmn" "overlap.lmn modules/main.lmn"; do
+    echo "\$ limen lint $args"
+    routed lint $args 2>&1 | sed -n '/^usage:/q;p'
+  done
+  echo "\$ limen lint clean.lmn (LIMEN_COMPILER=ocaml)"
+  "$limen_abs" lint clean.lmn 2>&1 | sed -n '/^usage:/q;p'
+  cat result.lmn
+) > "$out/got" 2>&1
+lint_same "command lines" "$out/got" "$lint_dir/commands.out"
+python3 "$lint_dir/requests.py" "$lint_dir/clean.lmn" "$lint_dir/result.lmn" "$lint_dir/shadow.lmn" > "$out/mcp.jsonl"
+routed mcp < "$out/mcp.jsonl" > "$out/got" 2>&1
+lint_same "limen_lint through the MCP server" "$out/got" "$lint_dir/mcp.out"
+rm -rf "$out/lint"
+echo "$((lint_n - lint_bad))/$lint_n lint results are the ones written down"
+[ "$lint_bad" -eq 0 ] || failed=1
 # Every program of the repository with a `main` runs the same through
 # eval or is refused, but for those too slow to interpret in the time this
 # check has (the benchmarks and the long fuzzers; each finishes, slowly).
