@@ -48,7 +48,9 @@ What each file does, in pipeline order:
   assignment; `embeds.lmn` reads the files `embed` names, in the package
   or under the embed roots its limen.toml declares (the loader reads
   only through the Fs it is handed, for the program; the standard
-  library's sources come built in, from `sources.lmn`); `forwarders.lmn` adds the methods
+  library's sources come built in, from `sources.lmn`); `deriving.lmn`
+  writes what the types' `@derive`s ask for (`src/deriving.ml`), which
+  `limen derive FILE` prints; `forwarders.lmn` adds the methods
   struct embedding promotes. The diagnostics are the OCaml loader's, in
   the same order.
 - The type checker is `src/check.ml` and `src/types.ml`. `types.lmn` has
@@ -141,7 +143,7 @@ What each file does, in pipeline order:
   playground uses (`run.mjs`, `wasi.mjs`), and compares it with the
   native one (`check.sh`, which `selfhost/check.sh` runs when a toolchain
   is installed).
-- `limen.lmn` is the compiler: `check FILE`, `caps FILE` and `build FILE
+- `limen.lmn` is the compiler: `check FILE`, `caps FILE`, `derive FILE` and `build FILE
   [-o OUT] [--emit-c]` as `bin/main.ml` has them, plus `build --tests` for
   the test binary of `limen test --native` (`cdump/` writes the OCaml
   compiler's C of it). The standard library and the C runtime are built

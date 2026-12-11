@@ -356,6 +356,9 @@ pub struct StructDecl {
     // declared in a `foreign "lib" { ... }` block: a C struct
     foreign: Option[ForeignStruct],
     deprecated: Option[(Str, Span)],
+    // `@derive(eq, show)`: each name with where it is written, and the
+    // attribute's span (SPEC 4)
+    derive: Option[(List[(Str, Span)], Span)],
 }
 
 // A C struct: its library, and its field types as written.
@@ -384,6 +387,16 @@ pub struct EnumDecl {
     bounds: List[Bound],
     public: Bool,
     deprecated: Option[(Str, Span)],
+    // as StructDecl's
+    derive: Option[(List[(Str, Span)], Span)],
+}
+
+// The names a `@derive` gives, each with where it is written.
+pub fn derived(d: Option[(List[(Str, Span)], Span)]) -> List[(Str, Span)] {
+    match d {
+        Some((ns, _)) => ns,
+        None => [],
+    }
 }
 
 // `fn area(self) -> Float` in an interface; `self` is left out of `params`

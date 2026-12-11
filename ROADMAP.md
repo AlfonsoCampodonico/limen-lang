@@ -405,6 +405,14 @@ of it breaks code, so it can land in a 1.x.
   equality, hashing, ordering, printing, a default), and a library should be
   able to add its own. Both compilers have to agree on what is
   generated, so the generated code is shown by a command, not hidden.
+  Done in part: `@derive(eq, ord, hash, show, default)` on a struct or
+  an enum. Equality, ordering, map keys and printing were already
+  structural on every type, so `eq`, `ord` and `hash` write nothing: they
+  are promises checked where the type is declared (E0132). `show` writes
+  `to_str`, and `default` the value `default()` makes where the type is
+  expected (E0133). `limen derive FILE` prints what was written, the same
+  from both compilers. Not done: a library adding its own derive, and
+  macros.
 - `limen lint`. Checks the type checker does not make: results and
   variables never used, a capability passed and never used, copies that
   could be borrows, needless `clone`s, a `match` that a `?` would say,

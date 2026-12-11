@@ -1,0 +1,2 @@
+@deprecated(eq)
+struct A { x: Int }

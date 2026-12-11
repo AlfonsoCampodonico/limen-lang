@@ -301,7 +301,7 @@ pub fn bounds() -> List[Str] {
 
 // The functions every program can call without declaring them.
 pub fn functions() -> List[Str] {
-    ["panic", "channel", "atomic", "shared", "assert", "assert_eq", "map", "catch", "bytes", "bytes_of", "keep", "embed", "embed_bytes", "embed_dir"]
+    ["panic", "channel", "atomic", "shared", "assert", "assert_eq", "map", "catch", "bytes", "bytes_of", "keep", "embed", "embed_bytes", "embed_dir", "default"]
 }
 
 // A name other languages use for ambient I/O: the capability Limen uses
