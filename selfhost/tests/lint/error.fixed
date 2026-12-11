@@ -1,0 +1,7 @@
+// A program that does not check is not linted: its errors, status 1,
+// and `--fix` leaves it alone.
+fn main(root: Root) {
+    let unused = 1
+    let n: Int = "one"
+    root.stdout.print("{n}")
+}

@@ -137,7 +137,7 @@ def protocol():
     call("limen_rename", source='use json\nfn main() {\n    let v = json.parse("1")\n}\n', line=2, character=18, new_name="read")
     call("limen_rename", source="interface Named {\n    fn name(self) -> Str\n}\n\nstruct Dog {\n    n: Str,\n}\n\nfn name(self: Dog) -> Str {\n    self.n\n}\n\nfn main() {\n    let d = Dog { n: \"rex\" }\n    let _ = d.name()\n}\n", line=8, character=3, new_name="title")
     call("limen_rename", source="interface Named {\n    fn name(self) -> Str\n}\n\nfn main() {\n}\n", line=1, character=7, new_name="title")
-    codes = re.findall(r'^  "([EW][0-9]+)", "', open("src/diag.ml").read(), re.M)
+    codes = re.findall(r'^  "([EWL][0-9]+)", "', open("src/diag.ml").read(), re.M)
     for code in codes:
         call("limen_explain", code=code)
     call("limen_explain", code="e0201")

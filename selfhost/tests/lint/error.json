@@ -1,0 +1,1 @@
+{"diagnostics":[{"code":"E0201","severity":"error","message":"expected `Int`, found `Str`","span":{"file":"error.lmn","start":{"line":5,"col":18,"offset":160},"end":{"line":5,"col":23,"offset":165}},"notes":[],"fix":null,"explain":"limen explain E0201"}]}

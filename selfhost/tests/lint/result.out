@@ -1,0 +1,18 @@
+warning[L0002]: this `Result` is never used, so an error in it goes unseen
+  --> result.lmn:11:5
+    |
+ 11 |     work(n)
+    |     ^^^^^^^
+  = note: handle it with `?` or a `match`
+  = help: write `let _ = ...` to ignore it on purpose
+
+warning[L0002]: this `Result` is never used, so an error in it goes unseen
+  --> result.lmn:12:5
+    |
+ 12 |     if n > 1 { work(1) } else { work(2) }
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = note: handle it with `?` or a `match`
+  = help: write `let _ = ...` to ignore it on purpose
+
+2 warnings
+exit 1

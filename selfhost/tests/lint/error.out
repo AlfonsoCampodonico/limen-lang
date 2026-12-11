@@ -1,0 +1,8 @@
+error[E0201]: expected `Int`, found `Str`
+  --> error.lmn:5:18
+   |
+ 5 |     let n: Int = "one"
+   |                  ^^^^^
+
+1 error
+exit 1

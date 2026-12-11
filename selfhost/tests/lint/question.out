@@ -1,0 +1,30 @@
+warning[L0004]: this `match` is what `?` says
+  --> question.lmn:11:13
+    |
+ 11 |     let a = match work(n) {
+    |             ^^^^^
+  = help: write `work(n)?`
+
+warning[L0004]: this `match` is what `?` says
+  --> question.lmn:18:13
+    |
+ 18 |     let b = match if n > 1 { work(n) } else { work(1) } {
+    |             ^^^^^
+  = help: write `(if n > 1 { work(n) } else { work(1) })?`
+
+warning[L0004]: this `match` is what `?` says
+  --> question.lmn:25:13
+    |
+ 25 |     let c = match work(a) {
+    |             ^^^^^
+  = note: write `...?` in its place
+
+warning[L0004]: this `match` is what `?` says
+  --> question.lmn:49:13
+    |
+ 49 |     let x = match first(xs) {
+    |             ^^^^^
+  = help: write `first(xs)?`
+
+4 warnings
+exit 1

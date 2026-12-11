@@ -1,0 +1,11 @@
+// A module beside the program is the program's own: `lint main.lmn`
+// reports it, and `--fix` rewrites it. The standard library's `json`,
+// which has names of its own to report, is not.
+use helper
+use json
+
+fn main(root: Root) {
+    let v = json.parse("[1]") ?? json.Num(0.0)
+    let _spare = helper.double(2)
+    root.stdout.print("{helper.double(1)} {json.stringify(v)}")
+}

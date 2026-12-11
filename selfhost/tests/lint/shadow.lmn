@@ -1,0 +1,39 @@
+// L0005: a name that shadows another and is not made from it.
+fn pair() -> (Int, Int) {
+    (1, 2)
+}
+
+fn total(n: Int, xs: List[Int]) -> Int {
+    // made from the old one: not reported
+    let n = n + 1
+    let xs = xs.map(|x| x * n)
+    let mut sum = 0
+    for x in xs {
+        // `x` here is the loop's own; the closure's was gone
+        sum = sum + x
+    }
+    // unrelated to the `n` above
+    let n = 10
+    let (sum, rest) = pair()
+    let found = match xs.get(0) {
+        Some(rest) => rest,
+        None => 0,
+    }
+    for n in [1, 2] {
+        sum_of(n)
+    }
+    // a closure's parameter is handed what it works on: not reported
+    let more = [1].fold(sum, |sum, v| sum + v)
+    // and `_n` says it is meant
+    let _n = 3
+    let _n = 4
+    n + sum + rest + found + more + _n
+}
+
+fn sum_of(n: Int) -> Int {
+    n
+}
+
+fn main(root: Root) {
+    root.stdout.print("{total(1, [1, 2])}")
+}

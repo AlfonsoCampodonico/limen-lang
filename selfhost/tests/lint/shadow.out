@@ -1,0 +1,30 @@
+warning[L0005]: `n` shadows the `n` of line 8, and is not made from it
+  --> shadow.lmn:16:9
+    |
+ 16 |     let n = 10
+    |         ^
+  = note: give it a name of its own; `_n` says the shadowing is meant
+
+warning[L0005]: `sum` shadows the `sum` of line 10, and is not made from it
+  --> shadow.lmn:17:10
+    |
+ 17 |     let (sum, rest) = pair()
+    |          ^^^
+  = note: give it a name of its own; `_sum` says the shadowing is meant
+
+warning[L0005]: `rest` shadows the `rest` of line 17, and is not made from it
+  --> shadow.lmn:19:14
+    |
+ 19 |         Some(rest) => rest,
+    |              ^^^^
+  = note: give it a name of its own; `_rest` says the shadowing is meant
+
+warning[L0005]: `n` shadows the `n` of line 16, and is not made from it
+  --> shadow.lmn:22:9
+    |
+ 22 |     for n in [1, 2] {
+    |         ^
+  = note: give it a name of its own; `_n` says the shadowing is meant
+
+4 warnings
+exit 1
