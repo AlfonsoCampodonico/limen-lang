@@ -582,7 +582,7 @@ check "programs run the same through eval" compare_eval -- $(ls selfhost/tests/e
 # Every program of the repository with a `main` runs the same through
 # eval or is refused, but for those too slow to interpret in the time this
 # check has (the benchmarks and the long fuzzers; each finishes, slowly).
-slow="bench/fib.lmn bench/nbody.lmn bench/nbody_array.lmn bench/pipeline.lmn bench/sieve.lmn fuzz/formats.lmn fuzz/regexes.lmn"
+slow="bench/fib.lmn bench/nbody.lmn bench/nbody_array.lmn bench/pipeline.lmn bench/sieve.lmn fuzz/formats.lmn fuzz/numbers.lmn fuzz/regexes.lmn"
 corpus=$(grep -l '^fn main' $programs | grep -v '^selfhost/tests/eval/' | grep -v '^bench/agent/' | grep -vxF "$(echo $slow | tr ' ' '\n')")
 ran=0 refused=0
 check "corpus programs run the same through eval or are refused" eval_corpus -- $corpus

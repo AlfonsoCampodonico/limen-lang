@@ -1,0 +1,577 @@
+// Integers of any size. An `Int` wraps at 64 bits; a `BigInt` grows
+// instead, so a sum, a product or a factorial is always the number it
+// should be.
+//
+// Limen has no operators for library types, so arithmetic is methods:
+// `a.add(b)`, `a.mul(b)`, `a.div(b)`. Comparison is not: a number has
+// exactly one representation, written so that the order of its fields is
+// the order of the numbers, so `==`, `<`, `sort()`, `min()` and map keys
+// all go by value, as for an `Int`.
+//
+// Adding, subtracting, comparing, reading and writing take time in
+// proportion to the digits. Multiplying and dividing are the schoolbook
+// methods, the digits of one number times the digits of the other: fine
+// up to tens of thousands of digits, slow beyond. Numbers that fit in an
+// `Int` take a short path through `Int` arithmetic.
+
+// An integer of any size. Make one with `from_int` or `parse`; the fields
+// are how it is stored, and a value built by hand with other contents is
+// not a number.
+pub struct BigInt {
+    // How many digits the number has in base 1,000,000,000: negative for
+    // a negative number, 0 for zero.
+    size: Int,
+    // Those digits, most significant first, 4 bytes each, big-endian. A
+    // negative number holds 999,999,999 minus each digit, so that bytes
+    // that sort first are numbers that sort first.
+    limbs: Bytes,
+}
+
+// Zero.
+pub fn zero() -> BigInt {
+    BigInt { size: 0, limbs: bytes([]) }
+}
+
+// One.
+pub fn one() -> BigInt {
+    from_int(1)
+}
+
+// The BigInt equal to `n`.
+pub fn from_int(n: Int) -> BigInt {
+    if n == 0 {
+        return zero()
+    }
+    // at most three limbs; taken apart before `abs`, which the smallest
+    // Int does not have
+    let neg = n < 0
+    let low = (n % 1000000000).abs()
+    let rest = n / 1000000000
+    let mid = (rest % 1000000000).abs()
+    let top = (rest / 1000000000).abs()
+    let size = if top != 0 { 3 } else if mid != 0 { 2 } else { 1 }
+    let mut b = bytes_of(0, 4 * size)
+    if size == 3 {
+        b.put_u32_be(0, if neg { 999999999 - top } else { top }.to_uint32())
+    }
+    if size >= 2 {
+        b.put_u32_be(4 * size - 8, if neg { 999999999 - mid } else { mid }.to_uint32())
+    }
+    b.put_u32_be(4 * size - 4, if neg { 999999999 - low } else { low }.to_uint32())
+    BigInt { size: if neg { -size } else { size }, limbs: b }
+}
+
+// The number `s` writes in decimal: digits, after an optional `+` or `-`.
+// Nothing else is read: no spaces, no `_`, no point or exponent. The error
+// names the byte where it went wrong.
+pub fn parse(s: Str) -> Result[BigInt, Str] {
+    let bs = s.bytes()
+    let n = bs.len()
+    let neg = n > 0 && bs[0] == 45
+    let start = if n > 0 && (bs[0] == 45 || bs[0] == 43) { 1 } else { 0 }
+    if start == n {
+        return Err(if n == 0 { "bigint: no digits in an empty string" } else { "bigint: no digits after the sign" })
+    }
+    for i in start..<n {
+        if bs[i] < 48 || bs[i] > 57 {
+            return Err("bigint: not a digit at byte {i}")
+        }
+    }
+    Ok(make(neg, limbs_of_digits(bs, start, n)))
+}
+
+// The digits `bs[lo..<hi]`, all of them `0` to `9`, as limbs, least
+// significant first.
+fn limbs_of_digits(bs: List[Int], lo: Int, hi: Int) -> List[Int] {
+    let mut m: List[Int] = []
+    let mut end = hi
+    while end > lo {
+        let from = (end - 9).max(lo)
+        let mut d = 0
+        for i in from..<end {
+            d = d * 10 + bs[i] - 48
+        }
+        m.push(d)
+        end = from
+    }
+    m
+}
+
+// 10 to the power `n`. Panics when `n` is negative.
+pub fn pow10(n: Int) -> BigInt {
+    if n < 0 {
+        panic("bigint: pow10 of a negative power ({n})")
+    }
+    let mut m: List[Int] = []
+    for i in 0..<n / 9 {
+        m.push(0)
+    }
+    let mut top = 1
+    for i in 0..<n % 9 {
+        top = top * 10
+    }
+    m.push(top)
+    make(false, m)
+}
+
+// The number as an `Int`, or `None` when it does not fit in one.
+pub fn to_int(self: BigInt) -> Option[Int] {
+    let n = self.size.abs()
+    if n > 3 {
+        return None
+    }
+    // built below zero, where the smallest Int has room
+    let lowest = -9223372036854775807 - 1
+    let m = self.mag()
+    let mut v = 0
+    let mut i = n - 1
+    while i >= 0 {
+        if v < -9223372036 {
+            return None
+        }
+        let t = v * 1000000000
+        if t < lowest + m[i] {
+            return None
+        }
+        v = t - m[i]
+        i = i - 1
+    }
+    if self.size < 0 {
+        Some(v)
+    } else if v == lowest {
+        None
+    } else {
+        Some(-v)
+    }
+}
+
+// The nearest `Float`, as `parse_float` reads the digits; a number too
+// large for one is infinity.
+pub fn to_float(self: BigInt) -> Float {
+    self.to_str().parse_float() ?? 0.0
+}
+
+// The number in decimal, with `-` before a negative one.
+pub fn to_str(self: BigInt) -> Str {
+    if self.fits() {
+        return self.small().to_str()
+    }
+    let m = self.mag()
+    let mut out = bytes([])
+    out.reserve(m.len() * 9 + 1)
+    if self.size < 0 {
+        out.push(45)
+    }
+    let mut i = m.len() - 1
+    let top = m[i].to_str().to_bytes()
+    out.push_all(top)
+    i = i - 1
+    while i >= 0 {
+        let mut d = m[i]
+        let mut div = 100000000
+        while div > 0 {
+            out.push(48 + d / div)
+            d = d % div
+            div = div / 10
+        }
+        i = i - 1
+    }
+    out.to_str()
+}
+
+// -1, 0 or 1: the number's sign.
+pub fn sign(self: BigInt) -> Int {
+    if self.size < 0 {
+        -1
+    } else if self.size > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+// Whether the number is zero.
+pub fn is_zero(self: BigInt) -> Bool {
+    self.size == 0
+}
+
+// Whether the number is below zero.
+pub fn is_negative(self: BigInt) -> Bool {
+    self.size < 0
+}
+
+// -1, 0 or 1 as the number is below, equal to or above `o`; what `<` and
+// `==` say.
+pub fn cmp(self: BigInt, o: BigInt) -> Int {
+    if self < o {
+        -1
+    } else if self == o {
+        0
+    } else {
+        1
+    }
+}
+
+// The number with the other sign.
+pub fn neg(self: BigInt) -> BigInt {
+    make(self.size > 0, self.mag())
+}
+
+// The number without its sign.
+pub fn abs(self: BigInt) -> BigInt {
+    if self.size < 0 {
+        self.neg()
+    } else {
+        self
+    }
+}
+
+// The sum.
+pub fn add(self: BigInt, o: BigInt) -> BigInt {
+    if self.fits() && o.fits() {
+        return from_int(self.small() + o.small())
+    }
+    let a = self.mag()
+    let b = o.mag()
+    if self.size < 0 == (o.size < 0) {
+        return make(self.size < 0, add_mag(a, b))
+    }
+    let c = cmp_mag(a, b)
+    if c == 0 {
+        zero()
+    } else if c > 0 {
+        make(self.size < 0, sub_mag(a, b))
+    } else {
+        make(o.size < 0, sub_mag(b, a))
+    }
+}
+
+// The difference, `self` less `o`.
+pub fn sub(self: BigInt, o: BigInt) -> BigInt {
+    self.add(o.neg())
+}
+
+// The product.
+pub fn mul(self: BigInt, o: BigInt) -> BigInt {
+    if self.size == 0 || o.size == 0 {
+        return zero()
+    }
+    if self.size.abs() == 1 && o.size.abs() == 1 {
+        return from_int(self.small() * o.small())
+    }
+    make(self.size < 0 != (o.size < 0), mul_mag(self.mag(), o.mag()))
+}
+
+// The quotient and the remainder of dividing by `o`, as `/` and `%` give
+// them for `Int`: the quotient rounded toward zero, the remainder with the
+// sign of `self`, so `q.mul(o).add(r) == self`. Panics when `o` is zero.
+pub fn div_rem(self: BigInt, o: BigInt) -> (BigInt, BigInt) {
+    if o.size == 0 {
+        panic("division by zero")
+    }
+    if self.fits() && o.fits() {
+        let a = self.small()
+        let b = o.small()
+        return (from_int(a / b), from_int(a % b))
+    }
+    let a = self.mag()
+    let b = o.mag()
+    if cmp_mag(a, b) < 0 {
+        return (zero(), self)
+    }
+    let (q, r) = if b.len() == 1 {
+        let short = div_small(a, b[0])
+        (short.0, [short.1])
+    } else {
+        div_mag(a, b)
+    }
+    (make(self.size < 0 != (o.size < 0), q), make(self.size < 0, r))
+}
+
+// The quotient, rounded toward zero as `/` rounds an `Int`: -7 by 2 is -3.
+// Panics when `o` is zero.
+pub fn div(self: BigInt, o: BigInt) -> BigInt {
+    self.div_rem(o).0
+}
+
+// The remainder, with the sign of `self` as `%` gives it for an `Int`: -7
+// by 2 leaves -1. Panics when `o` is zero.
+pub fn rem(self: BigInt, o: BigInt) -> BigInt {
+    self.div_rem(o).1
+}
+
+// The number to the power `n`, by squaring. Panics when `n` is negative.
+pub fn pow(self: BigInt, n: Int) -> BigInt {
+    if n < 0 {
+        panic("bigint: pow with a negative power ({n})")
+    }
+    let mut result = one()
+    let mut base = self
+    let mut k = n
+    while k > 0 {
+        if k & 1 == 1 {
+            result = result.mul(base)
+        }
+        k = k >> 1
+        if k > 0 {
+            base = base.mul(base)
+        }
+    }
+    result
+}
+
+// The number as text, for json, yaml, toml and sql: a string, since a
+// JSON number is a Float to most readers and would lose digits.
+@encode
+pub fn to_text(n: BigInt) -> Str {
+    n.to_str()
+}
+
+// The number a string holds, for json, yaml, toml and sql.
+@decode
+pub fn from_text(s: Str) -> Result[BigInt, Str] {
+    match parse(s) {
+        Ok(n) => Ok(n),
+        Err(_) => Err("expected an integer as text, such as \"-12345678901234567890\""),
+    }
+}
+
+// ---------- the digits ----------
+
+// Whether the number has at most two limbs, so it is below 10^18 either
+// way and `small` holds it.
+fn fits(self: BigInt) -> Bool {
+    self.size >= -2 && self.size <= 2
+}
+
+// The value of a number that `fits`.
+fn small(self: BigInt) -> Int {
+    if self.size == 0 {
+        return 0
+    }
+    if self.size > 0 {
+        let top = self.limbs.u32_be(0).to_int()
+        if self.size == 1 {
+            top
+        } else {
+            top * 1000000000 + self.limbs.u32_be(4).to_int()
+        }
+    } else {
+        let top = 999999999 - self.limbs.u32_be(0).to_int()
+        if self.size == -1 {
+            -top
+        } else {
+            -(top * 1000000000 + 999999999 - self.limbs.u32_be(4).to_int())
+        }
+    }
+}
+
+// The number's limbs without its sign, least significant first.
+fn mag(self: BigInt) -> List[Int] {
+    let neg = self.size < 0
+    let mut out: List[Int] = []
+    let mut i = self.size.abs() - 1
+    while i >= 0 {
+        let d = self.limbs.u32_be(4 * i).to_int()
+        out.push(if neg { 999999999 - d } else { d })
+        i = i - 1
+    }
+    out
+}
+
+// The number with the limbs `m`, least significant first, zeros at the
+// top or not, negative when `neg` and not zero.
+fn make(neg: Bool, m: List[Int]) -> BigInt {
+    let mut n = m.len()
+    while n > 0 && m[n - 1] == 0 {
+        n = n - 1
+    }
+    if n == 0 {
+        return zero()
+    }
+    let mut b = bytes_of(0, 4 * n)
+    for i in 0..<n {
+        let d = m[n - 1 - i]
+        b.put_u32_be(4 * i, if neg { 999999999 - d } else { d }.to_uint32())
+    }
+    BigInt { size: if neg { -n } else { n }, limbs: b }
+}
+
+fn zeros(n: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    for i in 0..<n {
+        out.push(0)
+    }
+    out
+}
+
+// How many limbs `m` has below its top zeros.
+fn used(m: List[Int]) -> Int {
+    let mut n = m.len()
+    while n > 0 && m[n - 1] == 0 {
+        n = n - 1
+    }
+    n
+}
+
+fn cmp_mag(a: List[Int], b: List[Int]) -> Int {
+    let n = used(a)
+    let k = used(b)
+    if n != k {
+        return if n < k { -1 } else { 1 }
+    }
+    let mut i = n - 1
+    while i >= 0 {
+        if a[i] != b[i] {
+            return if a[i] < b[i] { -1 } else { 1 }
+        }
+        i = i - 1
+    }
+    0
+}
+
+fn add_mag(a: List[Int], b: List[Int]) -> List[Int] {
+    let n = a.len().max(b.len())
+    let mut out: List[Int] = []
+    let mut carry = 0
+    for i in 0..<n {
+        let s = (if i < a.len() { a[i] } else { 0 }) + (if i < b.len() { b[i] } else { 0 }) + carry
+        if s >= 1000000000 {
+            out.push(s - 1000000000)
+            carry = 1
+        } else {
+            out.push(s)
+            carry = 0
+        }
+    }
+    out.push(carry)
+    out
+}
+
+// `a` less `b`, for `a` not below `b`.
+fn sub_mag(a: List[Int], b: List[Int]) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut borrow = 0
+    for i in 0..<a.len() {
+        let s = a[i] - (if i < b.len() { b[i] } else { 0 }) - borrow
+        if s < 0 {
+            out.push(s + 1000000000)
+            borrow = 1
+        } else {
+            out.push(s)
+            borrow = 0
+        }
+    }
+    out
+}
+
+// Schoolbook multiplication. A limb times a limb, plus a limb and a carry,
+// is below 10^18 and fits an Int.
+fn mul_mag(a: List[Int], b: List[Int]) -> List[Int] {
+    let n = b.len()
+    let mut r = zeros(a.len() + n)
+    for i in 0..<a.len() {
+        let x = a[i]
+        if x != 0 {
+            let mut carry = 0
+            for j in 0..<n {
+                let t = x * b[j] + r[i + j] + carry
+                carry = t / 1000000000
+                r[i + j] = t % 1000000000
+            }
+            r[i + n] = carry
+        }
+    }
+    r
+}
+
+// `a` times the limb `x`, one limb longer than `a`.
+fn mul_small(a: List[Int], x: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut carry = 0
+    for i in 0..<a.len() {
+        let t = a[i] * x + carry
+        carry = t / 1000000000
+        out.push(t % 1000000000)
+    }
+    out.push(carry)
+    out
+}
+
+// `a` divided by the limb `x`: the quotient and the remainder.
+fn div_small(a: List[Int], x: Int) -> (List[Int], Int) {
+    let mut q = zeros(a.len())
+    let mut r = 0
+    let mut i = a.len() - 1
+    while i >= 0 {
+        let t = r * 1000000000 + a[i]
+        q[i] = t / x
+        r = t % x
+        i = i - 1
+    }
+    (q, r)
+}
+
+// Long division (Knuth's Algorithm D, in base 10^9) of `a` by `b`, which
+// has at least two limbs, no zeros at the top, and is not above `a`: the
+// quotient and the remainder.
+fn div_mag(a: List[Int], b: List[Int]) -> (List[Int], List[Int]) {
+    let n = b.len()
+    let m = a.len() - n
+    // scale both so that the divisor's top limb is at least half the base,
+    // which keeps each guessed digit within two of the right one
+    let d = 1000000000 / (b[n - 1] + 1)
+    let mut u = mul_small(a, d)
+    let v = mul_small(b, d)
+    let vt = v[n - 1]
+    let vs = v[n - 2]
+    let mut q = zeros(m + 1)
+    let mut j = m
+    while j >= 0 {
+        let num = u[j + n] * 1000000000 + u[j + n - 1]
+        let mut qh = num / vt
+        let mut rh = num % vt
+        while qh >= 1000000000 || qh * vs > rh * 1000000000 + u[j + n - 2] {
+            qh = qh - 1
+            rh = rh + vt
+            if rh >= 1000000000 {
+                break
+            }
+        }
+        // take qh times the divisor away
+        let mut carry = 0
+        for i in 0..<n {
+            let p = qh * v[i] + carry
+            carry = p / 1000000000
+            let s = u[i + j] - p % 1000000000
+            if s < 0 {
+                u[i + j] = s + 1000000000
+                carry = carry + 1
+            } else {
+                u[i + j] = s
+            }
+        }
+        let top = u[j + n] - carry
+        if top < 0 {
+            // one too many: put the divisor back once
+            qh = qh - 1
+            let mut c = 0
+            for i in 0..<n {
+                let s = u[i + j] + v[i] + c
+                if s >= 1000000000 {
+                    u[i + j] = s - 1000000000
+                    c = 1
+                } else {
+                    u[i + j] = s
+                    c = 0
+                }
+            }
+            u[j + n] = top + c
+        } else {
+            u[j + n] = top
+        }
+        q[j] = qh
+        j = j - 1
+    }
+    (q, div_small(u.take(n), d).0)
+}

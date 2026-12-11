@@ -426,7 +426,10 @@ of it breaks code, so it can land in a 1.x.
 - Time and numbers. Time zones, read from the system's database (the
   sandbox already allows reading it), with local dates, offsets and
   formatting; today everything is UTC. A `Decimal` for money, and
-  integers that do not overflow.
+  integers that do not overflow. Done, the numbers: `bigint`, integers
+  of any size, and `decimal`, exact base-10 numbers with seven rounding
+  modes, both in the standard library with methods for arithmetic and
+  `==` and `<` by value, and strings in json, yaml, toml and sql.
 - A `toml` module, reading and writing TOML into the same conversions
   `json` and `yaml` use (`@key`, `@encode`, `@decode`). Done: `toml`,
   all of TOML 1.0, checked against toml-test's cases in both backends.

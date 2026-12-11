@@ -123,6 +123,9 @@ jobs:
           $L build fuzz/formats.lmn -o ff
           ./ff --seed ${{ github.run_number }} -- 200000 | tee ff.log
           grep -q ", 0 problems" ff.log
+          $L build fuzz/numbers.lmn -o fnum
+          ./fnum --seed ${{ github.run_number }} -- 100000 | tee fnum.log
+          grep -q ", 0 problems" fnum.log
           $L build fuzz/regexes.lmn -o fr
           ./fr --seed ${{ github.run_number }} -- 3000 | tee fr.log
           grep -q ", 0 problems" fr.log
