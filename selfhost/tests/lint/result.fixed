@@ -1,0 +1,23 @@
+// L0002: a Result nobody reads.
+fn work(n: Int) -> Result[Int, Str] {
+    if n > 0 { Ok(n) } else { Err("not positive") }
+}
+
+fn count(n: Int) -> Int {
+    n + 1
+}
+
+fn run(n: Int) -> Result[Int, Str] {
+    let _ = work(n)
+    let _ = if n > 1 { work(1) } else { work(2) }
+    // read, ignored on purpose, and not a Result
+    let _ = work(n)
+    work(n)?
+    count(n)
+    work(n)
+}
+
+fn main(root: Root) {
+    let r = run(1)
+    root.stdout.print("{r.is_ok()}")
+}

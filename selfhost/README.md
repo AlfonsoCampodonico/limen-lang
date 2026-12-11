@@ -150,6 +150,16 @@ What each file does, in pipeline order:
   the usage) it writes to stderr too, and a build records the C libraries
   of trusted dependencies in limen.lock as the OCaml one does (`check`
   and `caps` only read it).
+- `lint.lmn` is `limen lint`, which only this compiler has: what the
+  checker does not ask for (L0001 to L0005: a variable, a `Result` or a
+  capability parameter never used, a `match` that `?` says, a shadowed
+  name), found in the loaded program with the checker's types, in the
+  program's own files only, each with its fix when one is safe.
+  `limen.lmn` applies the fixes for `--fix` and checks the program
+  again, and `mcp.lmn` answers `limen_lint` with it. `check.sh` holds
+  it to the results written in `tests/lint/` (what it reports, as text
+  and JSON, and each file after `--fix`); `LINT_ACCEPT=1 sh
+  selfhost/check.sh` writes them anew.
 - `registry.lmn` is `src/registry.ml`: `search [WORDS...]`, `add
   NAME[@VERSION]` and `index entry [DIR]` over the package index
   (`LIMEN_INDEX`, or the hosted one cloned with git), with the same

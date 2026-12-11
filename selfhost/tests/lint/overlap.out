@@ -1,0 +1,38 @@
+warning[L0004]: this `match` is what `?` says
+  --> overlap.lmn:8:13
+   |
+ 8 |     let v = match match deep(n) {
+   |             ^^^^^
+  = help: write the value it matches, in parentheses, with `?` after it
+
+warning[L0004]: this `match` is what `?` says
+  --> overlap.lmn:8:19
+   |
+ 8 |     let v = match match deep(n) {
+   |                   ^^^^^
+  = help: write `deep(n)?`
+
+warning[L0002]: this `Result` is never used, so an error in it goes unseen
+  --> overlap.lmn:21:5
+    |
+ 21 |     match deep(n) {
+    |     ^^^^^^^^^^^^^^^
+  = note: handle it with `?` or a `match`
+  = help: write `let _ = ...` to ignore it on purpose
+
+warning[L0004]: this `match` is what `?` says
+  --> overlap.lmn:21:5
+    |
+ 21 |     match deep(n) {
+    |     ^^^^^
+  = help: write `deep(n)?`
+
+warning[L0001]: `unused` is never used
+  --> overlap.lmn:27:9
+    |
+ 27 |     let unused = v
+    |         ^^^^^^
+  = help: name it `_unused`, or remove it
+
+5 warnings
+exit 1

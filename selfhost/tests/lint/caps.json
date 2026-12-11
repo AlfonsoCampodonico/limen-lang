@@ -1,0 +1,1 @@
+{"diagnostics":[{"code":"L0003","severity":"warning","message":"`greet` takes the capability `clock: Clock` and never uses it","span":{"file":"caps.lmn","start":{"line":14,"col":23,"offset":266},"end":{"line":14,"col":28,"offset":271}},"notes":["remove the parameter and the argument its callers pass, or name it `_clock` to keep it"],"fix":null,"explain":"limen explain L0003"}]}

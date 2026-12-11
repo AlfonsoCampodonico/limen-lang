@@ -149,7 +149,7 @@ let rec split_grants = function
   | [] -> ([], [])
 
 (* Every command but `lsp` (`run`, `test`, `check`, `caps`, `build`, `fmt`,
-   `doc`, `new`, `spec`, `explain`, `mcp` and the package index commands)
+   `lint`, `doc`, `new`, `spec`, `explain`, `mcp` and the package index commands)
    runs the compiler written in Limen
    (selfhost/limen.lmn) when there is one: `limen-compiler` next to this
    executable, links resolved, or where LIMEN_COMPILER names it.

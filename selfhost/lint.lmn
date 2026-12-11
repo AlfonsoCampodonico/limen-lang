@@ -503,7 +503,9 @@ fn question(mut lt: Lint, m: ast.Expr, s: ast.Expr, arms: List[ast.Arm]) {
     let d = diag.warning("L0004", { m.span with lo: m.span.lo + word, hi: m.span.lo + word + 5 }, "this `match` is what `?` says")
     // a comment inside the match would be lost with it
     let rest = whole.slice(s.span.hi - m.span.lo, whole.len())
-    lt.diags.push(if rest.contains("//") || text == "" { d.note("write `...?` in its place") } else { d.fix(if short.contains("\n") { "write the value it matches, in parentheses, with `?` after it" } else { "write `{short}`" }, m.span, put) })
+    lt.diags.push(if rest.contains("//") || text == "" { d.note("write `...?` in its place") } else {
+        d.fix(if short.contains("\n") { "write the value it matches, in parentheses, with `?` after it" } else { "write `{short}`" }, m.span, put)
+    })
 }
 
 // The last part of a qualified name: `area` of `geo.Point::area`.
@@ -551,7 +553,9 @@ fn function(mut lt: Lint, d: ast.FnDecl, iface_methods: List[Str]) {
             Variable | Closure => {
                 let w = diag.warning("L0001", b.span, "`{b.name}` is never used")
                 let hidden = "_" + b.name
-                lt.diags.push(if b.fixable && !lt.names.contains(hidden) { if b.short { w.fix("write `{b.name}: {hidden}`, or `..` for the fields left out", b.span, "{b.name}: {hidden}") } else { w.fix("name it `{hidden}`, or remove it", b.span, hidden) } } else { w.note("name it with a `_` in front, or remove it") })
+                lt.diags.push(if b.fixable && !lt.names.contains(hidden) {
+                    if b.short { w.fix("write `{b.name}: {hidden}`, or `..` for the fields left out", b.span, "{b.name}: {hidden}") } else { w.fix("name it `{hidden}`, or remove it", b.span, hidden) }
+                } else { w.note("name it with a `_` in front, or remove it") })
             },
             Parameter => if free && b.cap != "" {
                 let w = diag.warning("L0003", b.span, "`{bare(d.name)}` takes the capability `{b.name}: {b.cap}` and never uses it")
