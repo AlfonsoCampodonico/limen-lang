@@ -924,7 +924,7 @@ let build_methods (t : ty) : (string * (unit -> ty list * ty)) list =
       m "copy" [ TStr; TStr ] (res TUnit io_err); m "touch" [ TStr ] (res TUnit io_err);
       m "set_executable" [ TStr; TBool ] (res TUnit io_err); m "read_link" [ TStr ] (res TStr io_err); revocable Fs ]
   | TCap (Stdout | Stderr) -> [ m "print" [ TStr ] TUnit; m "write" [ TStr ] TUnit ]
-  | TCap Clock -> [ m "now_ms" [] TInt; m "sleep" [ TInt ] TUnit ]
+  | TCap Clock -> [ m "now_ms" [] TInt; m "sleep" [ TInt ] TUnit; m "zone_name" [] TStr; m "zone_data" [ TStr ] (res TBytes io_err) ]
   | TCap Rand -> [ m "int" [ TInt; TInt ] TInt; m "float" [] TFloat; m "bytes" [ TInt ] TBytes ]
   | TCap Stdin -> [ m "read_line" [] (opt TStr); m "read_all" [] TStr ]
   | TCap Env -> [ m "get" [ TStr ] (opt TStr); revocable Env ]

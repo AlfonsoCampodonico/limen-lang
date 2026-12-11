@@ -310,7 +310,7 @@ let grant_args (grants : grants) =
    one worker thread, so a task that blocked its thread would stall the rest.
    [k] gets Ok (exit status, stdout, stderr) or Error. [asan] adds to
    ASAN_OPTIONS (colon-separated, as ASan takes them). *)
-let run_native ?(grants = no_grants) ?(flags = []) ?modules ?feed ?asan name src k =
+let run_native ?(grants = no_grants) ?(flags = []) ?modules ?feed ?asan ?(env = "") name src k =
   let items, ds, _ = compile ?modules name src in
   if Diag.errors ds <> [] then k (Error "does not compile") else
   let exe = exe_path name in
@@ -318,7 +318,7 @@ let run_native ?(grants = no_grants) ?(flags = []) ?modules ?feed ?asan name src
   let o = exe ^ ".out" and e = exe ^ ".err" in
   let cmd = String.concat " " (List.map Filename.quote (exe :: args)) ^ sprintf " >%s 2>%s" (Filename.quote o) (Filename.quote e) in
   let asan_opts = "detect_leaks=0" ^ match asan with Some a -> ":" ^ a | None -> "" in
-  let env = sprintf "ASAN_OPTIONS=%s LIMEN_LEAKCHECK=1 " asan_opts in
+  let env = sprintf "%sASAN_OPTIONS=%s LIMEN_LEAKCHECK=1 " env asan_opts in
   let run_cmd = match feed with None -> env ^ cmd | Some f -> sprintf "(%s) | %sLIMEN_THREADS=1 %s" f env cmd in
   native_job ~flags:sanitize items exe run_cmd (function
     | Error m -> k (Error ("C compile failed:\n" ^ m))
@@ -337,9 +337,9 @@ let run_items name items k =
 
 (* [err]: what the program writes to stderr itself, before the leak check's
    line (a server's line for a handler that panicked) *)
-let check_native name ?grants ?modules ?feed ?asan ?(err = "") src ~want_out ~want_err_prefix =
+let check_native name ?grants ?modules ?feed ?asan ?env ?(err = "") src ~want_out ~want_err_prefix =
   if native_for name then
-    run_native ?grants ?modules ?feed ?asan name src (function
+    run_native ?grants ?modules ?feed ?asan ?env name src (function
       | Error m -> ok (name ^ "/native") false m
       | Ok (code, o, e) -> (
         ok (name ^ "/native") (o = want_out) (sprintf "stdout %S, want %S (stderr %S)" o want_out e);
@@ -13465,6 +13465,328 @@ UTC: 2026-07-01T12:00:00.000+00:00 UTC false | 2026-01-15T12:00:00.000+00:00 UTC
 Err(Failed(\"time: `../etc/passwd` is not a zone name\"))\n\
 true\n\
 Err(\"time: `x` is not a TZif zone file\")\n";
+  (* known changes in zones of both hemispheres, a half-hour zone
+     (Asia/Kolkata) and a half-hour change (Australia/Lord_Howe), a day
+     that never was (Pacific/Apia, 2011-12-30), before 1970 and past 2037,
+     where the file's POSIX rule decides; from the files in test/zoneinfo,
+     so the system's database and local zone do not matter *)
+  out "time-zones-local" ~grants:{ no_grants with fs = Some (Unix.realpath zone_dir, true) } {v|use time
+
+fn at(y: Int, mo: Int, d: Int, h: Int, mi: Int) -> time.DateTime {
+    time.DateTime { year: y, month: mo, day: d, hour: h, minute: mi, second: 0, ms: 0, weekday: 0, yday: 0 }
+}
+
+fn utc(s: Str) -> Int {
+    time.parse_iso(s) ?? 0
+}
+
+fn short(t: Int) -> Str {
+    time.format(t, "%Y-%m-%dT%H:%MZ")
+}
+
+fn show(l: time.Local) -> Str {
+    match l {
+        Once(t) => "once {short(t)}",
+        Twice(a, b) => "twice {short(a)} {short(b)}",
+        Never(a, b) => "never {short(a)} {short(b)}",
+    }
+}
+
+// every half hour of `days` days from `from`: the local fields of a moment
+// must name that moment again, alone or as one of two
+fn round_trips(z: time.Zone, from: Int, days: Int) -> Str {
+    let mut t = from
+    let mut once = 0
+    let mut twice = 0
+    while t < from + time.days(days) {
+        match time.local_in(time.parts_in(t, z), z) {
+            Once(a) if a == t => {
+                once = once + 1
+            },
+            Twice(a, b) if (a == t || b == t) && a < b => {
+                twice = twice + 1
+            },
+            other => {
+                return "{z.name}: {time.iso(t)} read back as {show(other)}"
+            },
+        }
+        t = t + time.minutes(30)
+    }
+    "{z.name}: {once} once, {twice} twice"
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let fs = root.fs
+    let madrid = time.load_zone(fs, "Europe/Madrid")?
+    let dublin = time.load_zone(fs, "Europe/Dublin")?
+    let ny = time.load_zone(fs, "America/New_York")?
+    let sydney = time.load_zone(fs, "Australia/Sydney")?
+    let howe = time.load_zone(fs, "Australia/Lord_Howe")?
+    let kolkata = time.load_zone(fs, "Asia/Kolkata")?
+    let apia = time.load_zone(fs, "Pacific/Apia")?
+    // offsets and abbreviations: a half-hour zone, a half-hour change, both
+    // hemispheres, before 1970, and past 2037, where the file's rule decides
+    for (z, s) in [(howe, "2026-01-15T12:00Z"), (howe, "2026-07-01T12:00Z"), (howe, "2050-01-15T12:00Z"), (howe, "2050-07-01T12:00Z"), (kolkata, "2026-07-01T12:00Z"), (kolkata, "1943-07-01T12:00Z"), (kolkata, "1900-07-01T12:00Z"), (kolkata, "2100-07-01T12:00Z"), (dublin, "2026-01-15T12:00Z"), (dublin, "2060-07-01T12:00Z"), (dublin, "1960-07-01T12:00Z"), (apia, "2011-12-29T12:00Z"), (apia, "2011-12-31T12:00Z"), (apia, "2040-07-01T12:00Z"), (ny, "1969-07-20T20:17Z"), (ny, "1918-07-01T12:00Z"), (ny, "1880-07-01T12:00Z"), (ny, "2040-03-11T06:59Z"), (ny, "2040-03-11T07:00Z"), (sydney, "2040-10-06T15:59Z"), (sydney, "2040-10-06T16:00Z"), (sydney, "1965-01-01T00:00Z"), (madrid, "1940-07-01T12:00Z"), (madrid, "1890-07-01T12:00Z"), (madrid, "2038-03-28T01:00Z")] {
+        let t = utc(s)
+        out.print("{z.name} {s} {time.format_in(t, z, "%Y-%m-%dT%H:%M%z %Z")} {time.is_dst_in(t, z)}")
+    }
+    // local times: skipped, twice, once
+    for (z, p) in [(howe, at(2026, 4, 5, 1, 45)), (howe, at(2026, 10, 4, 2, 15)), (howe, at(2050, 4, 3, 1, 45)), (howe, at(2050, 10, 2, 2, 15)), (apia, at(2011, 12, 30, 12, 0)), (ny, at(2040, 3, 11, 2, 30)), (ny, at(2040, 11, 4, 1, 30)), (ny, at(1969, 4, 27, 2, 30)), (ny, at(1969, 10, 26, 1, 30)), (sydney, at(2040, 10, 7, 2, 30)), (sydney, at(2040, 4, 1, 2, 30)), (sydney, at(2026, 10, 4, 2, 30)), (sydney, at(2026, 4, 5, 2, 30)), (dublin, at(2026, 3, 29, 1, 30)), (dublin, at(2026, 10, 25, 1, 30)), (kolkata, at(2026, 3, 29, 1, 30)), (madrid, at(2026, 3, 29, 2, 0)), (madrid, at(2026, 3, 29, 3, 0)), (madrid, at(2026, 10, 25, 2, 0)), (madrid, at(2026, 10, 25, 3, 0)), (time.fixed_zone(-210), at(2026, 3, 29, 2, 30)), (time.utc(), at(1969, 12, 31, 23, 59))] {
+        out.print("{z.name} {time.format(time.from_parts(p), "%Y-%m-%dT%H:%M")} {show(time.local_in(p, z))} {short(time.from_parts_in(p, z))}")
+    }
+    out.print(round_trips(madrid, time.date(2026, 1, 1), 366))
+    out.print(round_trips(howe, time.date(2026, 1, 1), 366))
+    out.print(round_trips(sydney, time.date(2050, 1, 1), 366))
+    out.print(round_trips(ny, time.date(1967, 1, 1), 366))
+    out.print(round_trips(apia, time.date(2011, 12, 1), 62))
+    out.print(round_trips(kolkata, time.date(1941, 6, 1), 400))
+    // when the clocks next move
+    let mut t = time.date(2036, 6, 1)
+    let mut moves = []
+    while moves.len() < 5 {
+        match time.next_change_in(t, sydney) {
+            Some(c) => {
+                moves.push("{short(c)} {time.abbr_in(c, sydney)}")
+                t = c
+            },
+            None => { break },
+        }
+    }
+    out.print("{moves}")
+    out.print("{time.next_change_in(utc("1941-01-01T00:00Z"), kolkata).map(short)} {time.next_change_in(utc("2026-01-01T00:00Z"), kolkata)} {time.next_change_in(0, time.utc())} {time.next_change_in(0, time.fixed_zone(60))}")
+    // fixed zones
+    let plus = time.fixed_zone(330)
+    let minus = time.fixed_zone(-210)
+    let noon = utc("2026-07-01T12:00:00Z")
+    out.print("{plus.name} {minus.name} {time.utc().name} | {time.iso_in(noon, plus)} {time.iso_in(noon, minus)} {time.iso_in(noon, time.utc())} | {time.format_in(noon, minus, "%H:%M %z %Z")} {time.abbr_in(noon, time.utc())} {time.offset_in(noon, minus)} {time.is_dst_in(noon, plus)} {time.parts_in(noon, plus).minute}")
+    // text with an offset, and text on a zone's clocks
+    out.print("{time.parse_offset("Z")} {time.parse_offset("+05:30")} {time.parse_offset("-0330")} {time.parse_offset("+14")} {time.parse_offset("-00:00")}")
+    out.print("{time.parse_offset("")} {time.parse_offset("0530")} {time.parse_offset("+5")} {time.parse_offset("+24:00")} {time.parse_offset("+05:60")} {time.parse_offset("+05:30x")}")
+    out.print("{time.parse_iso_at("2026-07-01T17:30:00+05:30")} {time.parse_iso_at("2026-07-01T08:30:00.250-03:30")} {time.parse_iso_at("2026-07-01T12:00:00Z")}")
+    out.print("{time.parse_iso_at("2026-07-01T12:00:00")} {time.parse_iso_at("2026-07-01")} {time.parse_iso_at("2026-07-01T12:00:00+0x")}")
+    out.print("{time.parse_iso_at(time.iso_in(noon, howe))} {time.parse_iso_at(time.iso_at(noon, -210)) == Ok((noon, -210))} {time.parse_iso(time.iso_in(noon, howe)) == Ok(noon)}")
+    for s in ["2026-03-29T02:30", "2026-10-25T02:30:00", "2026-06-01 09:00", "2026-03-29T02:30+05:30", "2026-10-25T02:30Z", "2026-06-01", "2026-06-01T25:00"] {
+        out.print("{s}: {time.parse_iso_in(s, madrid).map(show)}")
+    }
+    Ok(())
+}
+|v}
+    {v|Australia/Lord_Howe 2026-01-15T12:00Z 2026-01-15T23:00+1100 +11 true
+Australia/Lord_Howe 2026-07-01T12:00Z 2026-07-01T22:30+1030 +1030 false
+Australia/Lord_Howe 2050-01-15T12:00Z 2050-01-15T23:00+1100 +11 true
+Australia/Lord_Howe 2050-07-01T12:00Z 2050-07-01T22:30+1030 +1030 false
+Asia/Kolkata 2026-07-01T12:00Z 2026-07-01T17:30+0530 IST false
+Asia/Kolkata 1943-07-01T12:00Z 1943-07-01T18:30+0630 +0630 true
+Asia/Kolkata 1900-07-01T12:00Z 1900-07-01T17:21+0521 MMT false
+Asia/Kolkata 2100-07-01T12:00Z 2100-07-01T17:30+0530 IST false
+Europe/Dublin 2026-01-15T12:00Z 2026-01-15T12:00+0000 GMT false
+Europe/Dublin 2060-07-01T12:00Z 2060-07-01T13:00+0100 IST true
+Europe/Dublin 1960-07-01T12:00Z 1960-07-01T13:00+0100 IST true
+Pacific/Apia 2011-12-29T12:00Z 2011-12-29T02:00-1000 -10 true
+Pacific/Apia 2011-12-31T12:00Z 2012-01-01T02:00+1400 +14 true
+Pacific/Apia 2040-07-01T12:00Z 2040-07-02T01:00+1300 +13 false
+America/New_York 1969-07-20T20:17Z 1969-07-20T16:17-0400 EDT true
+America/New_York 1918-07-01T12:00Z 1918-07-01T08:00-0400 EDT true
+America/New_York 1880-07-01T12:00Z 1880-07-01T07:04-0456 LMT false
+America/New_York 2040-03-11T06:59Z 2040-03-11T01:59-0500 EST false
+America/New_York 2040-03-11T07:00Z 2040-03-11T03:00-0400 EDT true
+Australia/Sydney 2040-10-06T15:59Z 2040-10-07T01:59+1000 AEST false
+Australia/Sydney 2040-10-06T16:00Z 2040-10-07T03:00+1100 AEDT true
+Australia/Sydney 1965-01-01T00:00Z 1965-01-01T10:00+1000 AEST false
+Europe/Madrid 1940-07-01T12:00Z 1940-07-01T13:00+0100 CET false
+Europe/Madrid 1890-07-01T12:00Z 1890-07-01T11:46-0014 LMT false
+Europe/Madrid 2038-03-28T01:00Z 2038-03-28T03:00+0200 CEST true
+Australia/Lord_Howe 2026-04-05T01:45 twice 2026-04-04T14:45Z 2026-04-04T15:15Z 2026-04-04T14:45Z
+Australia/Lord_Howe 2026-10-04T02:15 never 2026-10-03T15:45Z 2026-10-03T15:30Z 2026-10-03T15:45Z
+Australia/Lord_Howe 2050-04-03T01:45 twice 2050-04-02T14:45Z 2050-04-02T15:15Z 2050-04-02T14:45Z
+Australia/Lord_Howe 2050-10-02T02:15 never 2050-10-01T15:45Z 2050-10-01T15:30Z 2050-10-01T15:45Z
+Pacific/Apia 2011-12-30T12:00 never 2011-12-30T22:00Z 2011-12-30T10:00Z 2011-12-30T22:00Z
+America/New_York 2040-03-11T02:30 never 2040-03-11T07:30Z 2040-03-11T07:00Z 2040-03-11T07:30Z
+America/New_York 2040-11-04T01:30 twice 2040-11-04T05:30Z 2040-11-04T06:30Z 2040-11-04T05:30Z
+America/New_York 1969-04-27T02:30 never 1969-04-27T07:30Z 1969-04-27T07:00Z 1969-04-27T07:30Z
+America/New_York 1969-10-26T01:30 twice 1969-10-26T05:30Z 1969-10-26T06:30Z 1969-10-26T05:30Z
+Australia/Sydney 2040-10-07T02:30 never 2040-10-06T16:30Z 2040-10-06T16:00Z 2040-10-06T16:30Z
+Australia/Sydney 2040-04-01T02:30 twice 2040-03-31T15:30Z 2040-03-31T16:30Z 2040-03-31T15:30Z
+Australia/Sydney 2026-10-04T02:30 never 2026-10-03T16:30Z 2026-10-03T16:00Z 2026-10-03T16:30Z
+Australia/Sydney 2026-04-05T02:30 twice 2026-04-04T15:30Z 2026-04-04T16:30Z 2026-04-04T15:30Z
+Europe/Dublin 2026-03-29T01:30 never 2026-03-29T01:30Z 2026-03-29T01:00Z 2026-03-29T01:30Z
+Europe/Dublin 2026-10-25T01:30 twice 2026-10-25T00:30Z 2026-10-25T01:30Z 2026-10-25T00:30Z
+Asia/Kolkata 2026-03-29T01:30 once 2026-03-28T20:00Z 2026-03-28T20:00Z
+Europe/Madrid 2026-03-29T02:00 never 2026-03-29T01:00Z 2026-03-29T01:00Z 2026-03-29T01:00Z
+Europe/Madrid 2026-03-29T03:00 once 2026-03-29T01:00Z 2026-03-29T01:00Z
+Europe/Madrid 2026-10-25T02:00 twice 2026-10-25T00:00Z 2026-10-25T01:00Z 2026-10-25T00:00Z
+Europe/Madrid 2026-10-25T03:00 once 2026-10-25T02:00Z 2026-10-25T02:00Z
+-03:30 2026-03-29T02:30 once 2026-03-29T06:00Z 2026-03-29T06:00Z
+UTC 1969-12-31T23:59 once 1969-12-31T23:59Z 1969-12-31T23:59Z
+Europe/Madrid: 17564 once, 4 twice
+Australia/Lord_Howe: 17566 once, 2 twice
+Australia/Sydney: 17564 once, 4 twice
+America/New_York: 17564 once, 4 twice
+Pacific/Apia: 2976 once, 0 twice
+Asia/Kolkata: 19196 once, 4 twice
+["2036-10-04T16:00Z AEDT", "2037-04-04T16:00Z AEST", "2037-10-03T16:00Z AEDT", "2038-04-03T16:00Z AEST", "2038-10-02T16:00Z AEDT"]
+Some("1941-09-30T18:30Z") None None None
++05:30 -03:30 UTC | 2026-07-01T17:30:00.000+05:30 2026-07-01T08:30:00.000-03:30 2026-07-01T12:00:00.000+00:00 | 08:30 -0330 -03:30 UTC -210 false 30
+Ok(0) Ok(330) Ok(-210) Ok(840) Ok(0)
+Err("time: expected `Z` or an offset at byte 0") Err("time: expected `Z` or an offset at byte 0") Err("time: expected a two-digit offset hour at byte 1") Err("time: offset 24:00 is out of range") Err("time: offset 05:60 is out of range") Err("time: expected end of input at byte 6")
+Ok((1782907200000, 330)) Ok((1782907200250, -210)) Ok((1782907200000, 0))
+Err("time: expected `Z` or an offset at byte 19") Err("time: expected `Z` or an offset at byte 10") Err("time: expected a two-digit offset hour at byte 20")
+Ok((1782907200000, 630)) true true
+2026-03-29T02:30: Ok("never 2026-03-29T01:30Z 2026-03-29T01:00Z")
+2026-10-25T02:30:00: Ok("twice 2026-10-25T00:30Z 2026-10-25T01:30Z")
+2026-06-01 09:00: Ok("once 2026-06-01T07:00Z")
+2026-03-29T02:30+05:30: Ok("once 2026-03-28T21:00Z")
+2026-10-25T02:30Z: Ok("once 2026-10-25T02:30Z")
+2026-06-01: Ok("once 2026-05-31T22:00Z")
+2026-06-01T25:00: Err("time: 25:00:00 is not a valid time")
+|v};
+  (* fixed offsets and text with offsets need no database, and no capability *)
+  out "time-zones-fixed" {v|use time
+
+fn show(l: time.Local) -> Str {
+    match l {
+        Once(t) => "once {time.iso(t)}",
+        Twice(a, b) => "twice {time.iso(a)} {time.iso(b)}",
+        Never(a, b) => "never {time.iso(a)} {time.iso(b)}",
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let india = time.fixed_zone(330)
+    let nfld = time.fixed_zone(-210)
+    let noon = time.parse_iso("2026-07-01T12:00:00Z") ?? 0
+    out.print("{india.name} {nfld.name} {time.utc().name} {time.fixed_zone(0) == time.utc()}")
+    out.print("{time.iso_in(noon, india)} {time.iso_in(noon, nfld)} {time.iso_in(noon, time.utc())}")
+    out.print("{time.format_in(noon, nfld, "%H:%M %z %Z")} | {time.format_in(noon, time.utc(), "%H:%M %z %Z")} | {time.abbr_in(noon, india)} {time.offset_in(noon, nfld)} {time.is_dst_in(noon, india)} {time.parts_in(noon, india).minute}")
+    let p = time.DateTime { year: 2026, month: 3, day: 29, hour: 2, minute: 30, second: 0, ms: 0, weekday: 0, yday: 0 }
+    out.print("{show(time.local_in(p, nfld))} {time.iso(time.from_parts_in(p, india))} {time.next_change_in(noon, india)}")
+    out.print("{time.parse_offset("Z")} {time.parse_offset("+05:30")} {time.parse_offset("-0330")} {time.parse_offset("+14")} {time.parse_offset("-00:00")} {time.parse_offset(" z ")}")
+    out.print("{time.parse_offset("")} {time.parse_offset("0530")} {time.parse_offset("+5")} {time.parse_offset("+24:00")} {time.parse_offset("+05:60")} {time.parse_offset("+05:30x")}")
+    out.print("{time.parse_iso_at("2026-07-01T17:30:00+05:30")} {time.parse_iso_at("2026-07-01T08:30:00.250-03:30")} {time.parse_iso_at("2026-07-01T12:00:00Z")}")
+    out.print("{time.parse_iso_at("2026-07-01T12:00:00")} {time.parse_iso_at("2026-07-01")} {time.parse_iso_at("2026-07-01T12:00:00+0x")} {time.parse_iso_at("0000-01-01T00:00:00+01:00")}")
+    out.print("{time.parse_iso_at(time.iso_at(noon, -210)) == Ok((noon, -210))} {time.parse_iso_at(time.iso(noon)) == Ok((noon, 0))} {time.parse_iso(time.iso_in(noon, india)) == Ok(noon)}")
+    for s in ["2026-07-01T17:30", "2026-07-01T17:30:00Z", "2026-07-01T17:30:00-03:30", "2026-07-01", "2026-07-01T17"] {
+        out.print("{s}: {time.parse_iso_in(s, india).map(show)}")
+    }
+}
+|v}
+    {v|+05:30 -03:30 UTC true
+2026-07-01T17:30:00.000+05:30 2026-07-01T08:30:00.000-03:30 2026-07-01T12:00:00.000+00:00
+08:30 -0330 -03:30 | 12:00 +0000 UTC | +05:30 -210 false 30
+once 2026-03-29T06:00:00.000Z 2026-03-28T21:00:00.000Z None
+Ok(0) Ok(330) Ok(-210) Ok(840) Ok(0) Ok(0)
+Err("time: expected `Z` or an offset at byte 0") Err("time: expected `Z` or an offset at byte 0") Err("time: expected a two-digit offset hour at byte 1") Err("time: offset 24:00 is out of range") Err("time: offset 05:60 is out of range") Err("time: expected end of input at byte 6")
+Ok((1782907200000, 330)) Ok((1782907200250, -210)) Ok((1782907200000, 0))
+Err("time: expected `Z` or an offset at byte 19") Err("time: expected `Z` or an offset at byte 10") Err("time: expected a two-digit offset hour at byte 20") Err("time: `0000-01-01T00:00:00+01:00` is outside the years 0 to 9999 in UTC")
+true true true
+2026-07-01T17:30: Ok("once 2026-07-01T12:00:00.000Z")
+2026-07-01T17:30:00Z: Ok("once 2026-07-01T17:30:00.000Z")
+2026-07-01T17:30:00-03:30: Ok("once 2026-07-01T21:00:00.000Z")
+2026-07-01: Ok("once 2026-06-30T18:30:00.000Z")
+2026-07-01T17: Err("time: expected `:` at byte 13")
+|v};
+  (* the system's database, which a Clock reads: a name is only ever a
+     zone's name, and what Madrid gives is checked where the system has it *)
+  out "time-zones-system" {v|use time
+
+fn show(l: time.Local) -> Str {
+    match l {
+        Once(t) => "once {time.iso(t)}",
+        Twice(a, b) => "twice {time.iso(a)} {time.iso(b)}",
+        Never(a, b) => "never {time.iso(a)} {time.iso(b)}",
+    }
+}
+
+fn name(r: Result[time.Zone, IoError]) -> Str {
+    match r {
+        Ok(z) => z.name,
+        Err(e) => "{e}",
+    }
+}
+
+// a function that only has a Clock reaches the zones, and nothing else
+fn madrid(clock: Clock) -> Str {
+    let z = time.zone(clock, "Europe/Madrid") ?? { return "no zone database" }
+    let p = time.DateTime { year: 2026, month: 3, day: 29, hour: 2, minute: 30, second: 0, ms: 0, weekday: 0, yday: 0 }
+    "{z.name} {time.iso_in(time.date(2026, 7, 1), z)} {time.abbr_in(time.date(2026, 1, 1), z)} {show(time.local_in(p, z))} {show(time.local_in({ p with month: 10, day: 25 }, z))}"
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let clock = root.clock
+    // these need no database
+    out.print("{name(time.zone(clock, "UTC"))} {name(time.zone(clock, "Z"))} {name(time.zone(clock, "+05:30"))} {name(time.zone(clock, "-0330"))}")
+    // a name is a zone's name and nothing else
+    for bad in ["", "../etc/passwd", "/etc/passwd", "Europe/../../../etc/passwd", "zone.tab", "Europe/Ma drid", "+25:00"] {
+        out.print(name(time.zone(clock, bad)))
+        out.print("{clock.zone_data(bad).is_err() || bad == ""}")
+    }
+    out.print(name(time.zone(clock, "Europe/Nowhere")))
+    out.print(madrid(clock))
+    // the local zone is whatever this machine is set to
+    let local = time.local_zone(clock)
+    out.print("{local.is_ok()} {clock.zone_name() == name(local) || name(local) == "Local" || name(local) == "UTC"}")
+}
+|v}
+    ({v|UTC UTC +05:30 -03:30
+Failed("time: `` is not a zone name")
+true
+Failed("time: `../etc/passwd` is not a zone name")
+true
+Failed("time: `/etc/passwd` is not a zone name")
+true
+Failed("time: `Europe/../../../etc/passwd` is not a zone name")
+true
+Failed("time: `zone.tab` is not a zone name")
+true
+Failed("time: `Europe/Ma drid` is not a zone name")
+true
+Failed("time: `+25:00` is not a zone name")
+true
+Failed("time: no zone `Europe/Nowhere` in the system's zone database")
+|v}
+    ^ (if Sys.file_exists "/usr/share/zoneinfo/Europe/Madrid" then {v|Europe/Madrid 2026-07-01T02:00:00.000+02:00 CET never 2026-03-29T01:30:00.000Z 2026-03-29T01:00:00.000Z twice 2026-10-25T00:30:00.000Z 2026-10-25T01:30:00.000Z
+|v} else "no zone database\n")
+    ^ {v|true true
+|v});
+  (* the local zone as TZ sets it: a POSIX rule, which Linux containers
+     often give, set but empty (UTC), a name the database lacks, and names
+     of the database where the system has one *)
+  (let src = {v|use time
+
+fn main(root: Root) {
+    let out = root.stdout
+    let clock = root.clock
+    match time.local_zone(clock) {
+        Ok(z) => {
+            let p = time.DateTime { year: 2026, month: 3, day: 29, hour: 2, minute: 30, second: 0, ms: 0, weekday: 0, yday: 0 }
+            let l = match time.local_in(p, z) {
+                Once(t) => "once {time.iso(t)}",
+                Twice(a, b) => "twice {time.iso(a)} {time.iso(b)}",
+                Never(a, b) => "never {time.iso(a)} {time.iso(b)}",
+            }
+            out.print("{clock.zone_name()} | {z.name} {time.iso_in(time.date(2026, 1, 1), z)} {time.format_in(time.date(2026, 7, 1), z, "%H:%M %Z")} {l} {time.next_change_in(time.date(2026, 7, 1), z).map(time.iso)}")
+        },
+        Err(e) => out.print("{clock.zone_name()} | {e}"),
+    }
+}
+|v} in
+   let db = Sys.file_exists "/usr/share/zoneinfo/Europe/Madrid" in
+   List.iteri (fun i (tz, want) ->
+       let name = sprintf "time-zones-tz-env-%d" i in
+       if selected name && want <> "" then
+         check_native name ~env:(sprintf "TZ=%s " (Filename.quote tz)) src ~want_out:(want ^ "\n") ~want_err_prefix:None)
+     [ ("UTC0", "UTC0 | UTC0 2026-01-01T00:00:00.000+00:00 00:00 UTC once 2026-03-29T02:30:00.000Z None");
+       ("CET-1CEST,M3.5.0,M10.5.0/3", "CET-1CEST,M3.5.0,M10.5.0/3 | CET-1CEST,M3.5.0,M10.5.0/3 2026-01-01T01:00:00.000+01:00 02:00 CEST never 2026-03-29T01:30:00.000Z 2026-03-29T01:00:00.000Z Some(\"2026-10-25T01:00:00.000Z\")");
+       ("<+0330>-3:30", "<+0330>-3:30 | <+0330>-3:30 2026-01-01T03:30:00.000+03:30 03:30 +0330 once 2026-03-28T23:00:00.000Z None");
+       ("", "UTC | UTC 2026-01-01T00:00:00.000+00:00 00:00 UTC once 2026-03-29T02:30:00.000Z None");
+       ("Nowhere/Land", "Nowhere/Land | Failed(\"time: no zone `Nowhere/Land` in the system's zone database\")");
+       ("UTC", "UTC | UTC 2026-01-01T00:00:00.000+00:00 00:00 UTC once 2026-03-29T02:30:00.000Z None");
+       ("Europe/Madrid", if db then "Europe/Madrid | Europe/Madrid 2026-01-01T01:00:00.000+01:00 02:00 CEST never 2026-03-29T01:30:00.000Z 2026-03-29T01:00:00.000Z Some(\"2026-10-25T01:00:00.000Z\")" else "");
+       (":Europe/Madrid", if db then "Europe/Madrid | Europe/Madrid 2026-01-01T01:00:00.000+01:00 02:00 CEST never 2026-03-29T01:30:00.000Z 2026-03-29T01:00:00.000Z Some(\"2026-10-25T01:00:00.000Z\")" else "");
+       ("/usr/share/zoneinfo/Europe/Madrid", if db then "Europe/Madrid | Europe/Madrid 2026-01-01T01:00:00.000+01:00 02:00 CEST never 2026-03-29T01:30:00.000Z 2026-03-29T01:00:00.000Z Some(\"2026-10-25T01:00:00.000Z\")" else "") ]);
   (* found by fuzz/inflate.lmn: a damaged TZif count read as negative
      panicked *)
   out "std-time-tzif-negative-count" {|use time

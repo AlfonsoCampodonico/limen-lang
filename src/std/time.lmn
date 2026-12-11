@@ -1,8 +1,10 @@
 // Dates and times as pure functions of epoch milliseconds, the number
-// `Clock.now_ms()` returns. Everything is UTC (proleptic Gregorian calendar,
-// no leap seconds). Fixed offsets such as +01:00 are supported where noted.
-// Named zones with daylight saving rules (Europe/Madrid) come from the
-// system's zone database, read through an `Fs`: see `load_zone`.
+// `Clock.now_ms()` returns, on the proleptic Gregorian calendar without leap
+// seconds. A function without `_at` or `_in` in its name works in UTC; `_at`
+// takes a fixed offset from UTC in minutes (+60 for +01:00), and `_in` a
+// `Zone`. Named zones with daylight saving rules (Europe/Madrid) and the
+// local zone come from the system's zone database, which a `Clock` reads:
+// see `zone` and `local_zone`. After that a `Zone` is plain data.
 
 // A moment split into calendar fields.
 pub struct DateTime {
@@ -252,8 +254,43 @@ fn num_at(bs: List[Int], at: Int, n: Int) -> Option[Int] {
     Some(v)
 }
 
-fn expect(what: Str, at: Int) -> Result[Int, Str] {
+fn expect[T](what: Str, at: Int) -> Result[T, Str] {
     Err("time: expected {what} at byte {at}")
+}
+
+// [+-]hh, [+-]hhmm or [+-]hh:mm from byte `i` to the end of `bs`, in minutes.
+fn read_offset(bs: List[Int], i: Int) -> Result[Int, Str] {
+    let oh = num_at(bs, i + 1, 2) ?? { return expect("a two-digit offset hour", i + 1) }
+    let mut j = i + 3
+    if bs.get(j) == Some(58) {
+        j = j + 1
+    }
+    let om = if j == bs.len() { 0 } else {
+        num_at(bs, j, 2) ?? { return expect("two-digit offset minutes", j) }
+    }
+    if j < bs.len() {
+        j = j + 2
+    }
+    if j != bs.len() {
+        return expect("end of input", j)
+    }
+    if oh > 23 || om > 59 {
+        return Err("time: offset {pad(oh, 2)}:{pad(om, 2)} is out of range")
+    }
+    Ok(if bs[i] == 43 { oh * 60 + om } else { -(oh * 60 + om) })
+}
+
+// A UTC offset as RFC 3339 and ISO 8601 write it, in minutes: `Z`, "+02:00",
+// "-0330", "+02".
+pub fn parse_offset(s: Str) -> Result[Int, Str] {
+    let bs = s.trim().bytes()
+    if bs.len() == 1 && (bs[0] == 90 || bs[0] == 122) {
+        return Ok(0)
+    }
+    if bs.get(0) != Some(43) && bs.get(0) != Some(45) {
+        return expect("`Z` or an offset", 0)
+    }
+    read_offset(bs, 0)
 }
 
 // Parse ISO 8601 text into epoch milliseconds. Accepts a date
@@ -262,6 +299,25 @@ fn expect(what: Str, at: Int) -> Result[Int, Str] {
 // followed by `Z`, an offset (+01:00, +0100, +01) or nothing (read as UTC).
 // Fractions finer than a millisecond are dropped.
 pub fn parse_iso(s: Str) -> Result[Int, Str] {
+    let (local, off) = read_iso(s)?
+    Ok(local - minutes(off ?? 0))
+}
+
+// `parse_iso` for text that says its offset, as RFC 3339 requires: the
+// moment, and the offset in minutes it was written with (0 for `Z`), so
+// `parse_iso_at(iso_at(ms, 120))` is `Ok((ms, 120))`. Text without `Z` or
+// an offset is an error here: it names no one moment.
+pub fn parse_iso_at(s: Str) -> Result[(Int, Int), Str] {
+    let (local, off) = read_iso(s)?
+    match off {
+        Some(o) => Ok((local - minutes(o), o)),
+        None => expect("`Z` or an offset", s.trim().len()),
+    }
+}
+
+// The fields of ISO 8601 text as milliseconds, as if they were UTC, and
+// the offset in minutes the text gives, if it gives one.
+fn read_iso(s: Str) -> Result[(Int, Option[Int]), Str] {
     let bs = s.trim().bytes()
     let year = num_at(bs, 0, 4) ?? { return expect("a four-digit year", 0) }
     if bs.get(4) != Some(45) {
@@ -280,7 +336,7 @@ pub fn parse_iso(s: Str) -> Result[Int, Str] {
     }
     let base = date(year, month, day)
     if bs.len() == 10 {
-        return Ok(base)
+        return Ok((base, None))
     }
     let sep = bs[10]
     if sep != 84 && sep != 116 && sep != 32 {
@@ -316,40 +372,23 @@ pub fn parse_iso(s: Str) -> Result[Int, Str] {
     }
     let local = base + hours(hour) + minutes(minute) + seconds(second) + ms
     if i == bs.len() {
-        return Ok(local)
+        return Ok((local, None))
     }
     let z = bs[i]
     if (z == 90 || z == 122) && i + 1 == bs.len() {
-        return Ok(local)
+        return Ok((local, Some(0)))
     }
     if z != 43 && z != 45 {
         return expect("`Z`, an offset or end of input", i)
     }
-    let oh = num_at(bs, i + 1, 2) ?? { return expect("a two-digit offset hour", i + 1) }
-    let mut j = i + 3
-    if bs.get(j) == Some(58) {
-        j = j + 1
-    }
-    let om = if j == bs.len() { 0 } else {
-        num_at(bs, j, 2) ?? { return expect("two-digit offset minutes", j) }
-    }
-    if j < bs.len() {
-        j = j + 2
-    }
-    if j != bs.len() {
-        return expect("end of input", j)
-    }
-    if oh > 23 || om > 59 {
-        return Err("time: offset {pad(oh, 2)}:{pad(om, 2)} is out of range")
-    }
-    let off = minutes(oh * 60 + om)
-    let t = if z == 43 { local - off } else { local + off }
+    let off = read_offset(bs, i)?
+    let t = local - minutes(off)
     // an offset can move a time in year 9999 or 0 past what `iso` writes
     // with four digits
     if t < date(0, 1, 1) || t >= date(10000, 1, 1) {
         return Err("time: `{s.trim()}` is outside the years 0 to 9999 in UTC")
     }
-    Ok(t)
+    Ok((local, Some(off)))
 }
 
 // Runs `f` with a deadline: its result if it finishes within `ms`
@@ -369,11 +408,13 @@ pub fn within[T](clock: Clock, ms: Int, f: fn() -> Result[T, IoError]) -> Result
     }
 }
 
-// ---------- named time zones ----------
+// ---------- time zones ----------
 
-// A named time zone from the tz database: its offsets over history and the
-// rule that applies after the last listed change. Build one with
-// `load_zone` or `zone_from_tzif`; the functions that use it are pure.
+// A time zone: its offsets from UTC over history and the rule that applies
+// after the last listed change. `zone` and `local_zone` read one from the
+// system's database, `load_zone` and `zone_from_tzif` from files a program
+// brings, and `fixed_zone` and `utc` need no database; the functions that
+// use a zone are pure.
 pub struct Zone {
     name: Str,
     changes: List[Int],   // when the offset changed, epoch seconds, ascending
@@ -384,9 +425,90 @@ pub struct Zone {
     rule: Str,            // POSIX TZ rule for times after the last change, or ""
 }
 
-// Reads `name` ("Europe/Madrid") from the zone database that `fs` is
-// granted: `--grant fs=/usr/share/zoneinfo:ro`, then
-// `time.load_zone(root.fs, "Europe/Madrid")`.
+// UTC as a zone, without the database.
+pub fn utc() -> Zone {
+    fixed_zone(0)
+}
+
+// A zone that is always `offset_minutes` from UTC (+120 for +02:00), without
+// the database. Its name and abbreviation are the offset as text, "+02:00",
+// and "UTC" for 0.
+pub fn fixed_zone(offset_minutes: Int) -> Zone {
+    let name = if offset_minutes == 0 { "UTC" } else { offset_text(offset_minutes, true) }
+    Zone { name, changes: [], kinds: [], offsets: [offset_minutes * 60], dst: [false], abbrs: [name], rule: "" }
+}
+
+// The zone `name` from the system's zone database: "Europe/Madrid",
+// "America/New_York". The `Clock` is what reads it: where the clock says
+// what moment it is, the database says what that moment is called in a
+// place, so no `Fs` and no grant is needed, and nothing else on the system
+// can be read this way. "UTC", `Z` and an offset ("+02:00", "-0330") give
+// `utc()` and `fixed_zone` without the database, so they work on a system
+// that has none. A name the database lacks is an `Err`.
+pub fn zone(clock: Clock, name: Str) -> Result[Zone, IoError] {
+    if name == "UTC" || name == "Z" {
+        return Ok(utc())
+    }
+    if name.is_empty() {
+        return Err(Failed("time: `` is not a zone name"))
+    }
+    if name.starts_with("+") || name.starts_with("-") {
+        match parse_offset(name) {
+            Ok(m) => {
+                return Ok(fixed_zone(m))
+            },
+            Err(_) => (),
+        }
+    }
+    let data = clock.zone_data(name)?
+    match zone_from_tzif(name, data) {
+        Ok(z) => Ok(z),
+        Err(m) => Err(Failed(m)),
+    }
+}
+
+// The zone the system is set to: the one the `TZ` variable names when it is
+// set (a zone of the database, or a POSIX rule such as
+// "CET-1CEST,M3.5.0,M10.5.0/3" or "UTC0"; set but empty is UTC), else
+// `/etc/localtime`, and UTC on a system with neither (a bare container).
+// The zone's name is the database's ("Europe/Madrid") or the rule when the
+// system says it, else "Local".
+pub fn local_zone(clock: Clock) -> Result[Zone, IoError] {
+    let name = clock.zone_name()
+    if name == "UTC" {
+        return Ok(utc())
+    }
+    let data = match clock.zone_data("") {
+        Ok(d) => d,
+        Err(e) => {
+            return rule_zone(name) ?? Err(e)
+        },
+    }
+    if data.len() == 0 {
+        return Ok(utc())
+    }
+    match zone_from_tzif(if name.is_empty() { "Local" } else { name }, data) {
+        Ok(z) => Ok(z),
+        Err(m) => Err(Failed(m)),
+    }
+}
+
+// A zone from a POSIX TZ rule alone, as `TZ` may give one, named by it.
+fn rule_zone(rule: Str) -> Option[Result[Zone, IoError]] {
+    // an abbreviation of three or more letters, then the offset POSIX
+    // requires: "UTC0", not "UTC" or a zone's name
+    let (abbr, c) = read_abbr(Cursor { s: rule.bytes(), at: 0 })
+    let b = peek(c)
+    if abbr.len() < 3 || !((b >= 48 && b <= 57) || b == 43 || b == 45) {
+        return None
+    }
+    let r = parse_rule(rule)?
+    Some(Ok(Zone { name: rule, changes: [], kinds: [], offsets: [r.std_off], dst: [false], abbrs: [r.std_abbr], rule }))
+}
+
+// Reads `name` ("Europe/Madrid") from a zone database the program brings or
+// was granted, the directory of `fs`: `time.load_zone(fs.under("zoneinfo"),
+// "Europe/Madrid")`. For the system's own database use `zone`.
 pub fn load_zone(fs: Fs, name: Str) -> Result[Zone, IoError] {
     let ok = !name.is_empty() && !name.contains("..") && name.bytes().all(|b| (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 47 || b == 95 || b == 45 || b == 43)
     if !ok {
@@ -749,22 +871,150 @@ pub fn format_in(ms: Int, z: Zone, layout: Str) -> Str {
     format_at(ms, offset_in(ms, z), fixed + layout.slice(start, layout.len()))
 }
 
-// The moment that calendar fields name in a zone (weekday and yday are
-// ignored). A local time that happens twice when clocks go back gives the
-// earlier moment; one skipped when clocks go forward gives the moment that
-// many minutes after the change, as if the clocks had not moved yet.
-pub fn from_parts_in(p: DateTime, z: Zone) -> Int {
-    let local = from_parts(p)
+// The first change of a rule after epoch seconds t.
+fn rule_next(r: Rule, t: Int) -> Option[Int] {
+    if r.dst_abbr.is_empty() {
+        return None
+    }
+    let year = parts((t + r.std_off) * 1000).year
+    let mut best: Option[Int] = None
+    let mut y = year - 1
+    while y <= year + 1 {
+        for c in [rule_day(y, r.start) + r.start_time - r.std_off, rule_day(y, r.end) + r.end_time - r.dst_off] {
+            if c > t && c < (best ?? c + 1) {
+                best = Some(c)
+            }
+        }
+        y = y + 1
+    }
+    best
+}
+
+// The first change the zone lists or its rule gives after epoch seconds t.
+fn next_change(z: Zone, t: Int) -> Option[Int] {
+    let n = z.changes.len()
+    if n > 0 && t < z.changes[n - 1] {
+        let mut lo = 0
+        let mut hi = n - 1
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if z.changes[mid] > t {
+                hi = mid
+            } else {
+                lo = mid + 1
+            }
+        }
+        return Some(z.changes[lo])
+    }
+    match parse_rule(z.rule) {
+        Some(r) => rule_next(r, t),
+        None => None,
+    }
+}
+
+// The next moment after `ms` at which the zone's offset, abbreviation or
+// daylight saving changes: when the clocks next move. `None` when they
+// never do again (a fixed zone, or one whose rule has no daylight saving).
+pub fn next_change_in(ms: Int, z: Zone) -> Option[Int] {
+    let mut t = floor_div(ms, 1000)
+    let mut k = 0
+    // a file may list a change that changes nothing; past a few of those,
+    // give up rather than walk a damaged file's whole list
+    while k < 64 {
+        let c = next_change(z, t) ?? { return None }
+        let (o1, d1, a1) = zone_at(z, c - 1)
+        let (o2, d2, a2) = zone_at(z, c)
+        if o1 != o2 || d1 != d2 || a1 != a2 {
+            return Some(c * 1000)
+        }
+        t = c
+        k = k + 1
+    }
+    None
+}
+
+// What a date and time on the wall clocks of a zone names. Clocks that go
+// back make an hour happen twice, and clocks that go forward skip one, so
+// a local time is not always one moment: `local_in` says which it is.
+pub enum Local {
+    // The local time happened once: the moment.
+    Once(Int),
+    // Clocks went back over it, so it happened twice: the earlier moment
+    // (before the change) and the later one (after it).
+    Twice(Int, Int),
+    // Clocks went forward over it, so it never happened. The first number
+    // is the moment it would have been had the clocks not moved, which the
+    // zone calls that much later (02:30 in a 02:00 to 03:00 change is
+    // 03:30); the second is the moment of the change itself, the first
+    // moment after the skipped time (03:00).
+    Never(Int, Int),
+}
+
+fn local_ms_in(local: Int, z: Zone) -> Local {
     let before = offset_in(local - days(1), z)
     let after = offset_in(local + days(1), z)
     let a = local - minutes(before)
-    if before == after {
-        return a
-    }
     let b = local - minutes(after)
     let a_ok = offset_in(a, z) == before
     let b_ok = offset_in(b, z) == after
     if a_ok && b_ok {
-        if a < b { a } else { b }
-    } else if b_ok && !a_ok { b } else { a }
+        return if a == b { Once(a) } else if a < b { Twice(a, b) } else { Twice(b, a) }
+    }
+    if a_ok {
+        return Once(a)
+    }
+    if b_ok {
+        return Once(b)
+    }
+    // neither offset gives the local time back: a change near it skipped it
+    let mut t = floor_div(local - days(2), 1000)
+    let mut k = 0
+    while k < 16 {
+        let c = next_change(z, t) ?? { break }
+        if seconds(c) > local + days(2) {
+            break
+        }
+        let o1 = offset_in(seconds(c) - 1, z)
+        let o2 = offset_in(seconds(c), z)
+        if local >= seconds(c) + minutes(o1) && local < seconds(c) + minutes(o2) {
+            return Never(local - minutes(o1), seconds(c))
+        }
+        t = c
+        k = k + 1
+    }
+    // only a damaged zone file gets here
+    Never(a, a)
+}
+
+// What calendar fields name in a zone (weekday and yday are ignored, and
+// out-of-range fields roll over as in `from_parts`): one moment, two when
+// clocks went back over that local time, none when they went forward over
+// it. `match` on the result to decide; `from_parts_in` decides for you.
+pub fn local_in(p: DateTime, z: Zone) -> Local {
+    local_ms_in(from_parts(p), z)
+}
+
+// `parse_iso` for text on a zone's wall clocks. Text without an offset
+// ("2026-03-29T02:30") is local time in `z`, read as `local_in` reads
+// fields; text with `Z` or an offset names its moment itself, and the zone
+// is not asked.
+pub fn parse_iso_in(s: Str, z: Zone) -> Result[Local, Str] {
+    let (local, off) = read_iso(s)?
+    match off {
+        Some(o) => Ok(Once(local - minutes(o))),
+        None => Ok(local_ms_in(local, z)),
+    }
+}
+
+// The moment that calendar fields name in a zone, when one answer will do:
+// a local time that happens twice when clocks go back gives the earlier
+// moment; one skipped when clocks go forward gives the moment that many
+// minutes after the change, as if the clocks had not moved yet. `local_in`
+// tells the three cases apart.
+pub fn from_parts_in(p: DateTime, z: Zone) -> Int {
+    match local_in(p, z) {
+        Once(t) => t,
+        Twice(first, _) => first,
+        Never(shifted, _) => shifted,
+    }
 }

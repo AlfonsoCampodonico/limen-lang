@@ -425,11 +425,19 @@ of it breaks code, so it can land in a 1.x.
   matters most for the language server, which stays in OCaml past 1.0.
 - Time and numbers. Time zones, read from the system's database (the
   sandbox already allows reading it), with local dates, offsets and
-  formatting; today everything is UTC. A `Decimal` for money, and
-  integers that do not overflow. Done, the numbers: `bigint`, integers
-  of any size, and `decimal`, exact base-10 numbers with seven rounding
-  modes, both in the standard library with methods for arithmetic and
-  `==` and `<` by value, and strings in json, yaml, toml and sql.
+  formatting. A `Decimal` for money, and integers that do not overflow.
+  Done: time zones. `time.zone(clock, "Europe/Madrid")` and
+  `time.local_zone(clock)` read the system's database through the
+  `Clock`, so they need no grant and show in `limen caps`;
+  `fixed_zone` and `utc` need no database, and a `TZ` that is a POSIX
+  rule (`UTC0`, as containers often set it) is read as one. A local
+  time that clocks skipped or repeated is told apart, not guessed
+  (`local_in` gives `Once`, `Twice` or `Never`), and text carries its
+  offset both ways (`iso_in`, `parse_iso_at`, `parse_iso_in`).
+  Done, the numbers: `bigint`, integers of any size, and `decimal`,
+  exact base-10 numbers with seven rounding modes, both in the standard
+  library with methods for arithmetic and `==` and `<` by value, and
+  strings in json, yaml, toml and sql.
 - A `toml` module, reading and writing TOML into the same conversions
   `json` and `yaml` use (`@key`, `@encode`, `@decode`). Done: `toml`,
   all of TOML 1.0, checked against toml-test's cases in both backends.

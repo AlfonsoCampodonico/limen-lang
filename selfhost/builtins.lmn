@@ -214,7 +214,7 @@ fn cap_methods(c: Str, io: types.Ty) -> List[Method] {
             revocable,
         ],
         "Stdout" | "Stderr" => [m("print", [TStr], TUnit), m("write", [TStr], TUnit)],
-        "Clock" => [m("now_ms", [], TInt), m("sleep", [TInt], TUnit)],
+        "Clock" => [m("now_ms", [], TInt), m("sleep", [TInt], TUnit), m("zone_name", [], TStr), m("zone_data", [TStr], res(TBytes))],
         "Rand" => [m("int", [TInt, TInt], TInt), m("float", [], TFloat), m("bytes", [TInt], TBytes)],
         "Stdin" => [m("read_line", [], types.opt(TStr)), m("read_all", [], TStr)],
         "Env" => [m("get", [TStr], types.opt(TStr)), revocable],
