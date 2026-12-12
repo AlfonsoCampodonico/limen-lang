@@ -1,5 +1,6 @@
-// E0212: a gRPC call whose message types are not known where it is made,
-// or have no protobuf form
+// E0212: a gRPC call, or a typed message of a stream or a server call,
+// whose message types are not known where it is made, or have no protobuf
+// form
 use grpc
 
 struct Ping {
@@ -28,6 +29,36 @@ fn bare_response(c: grpc.Client) -> Result[Bare, grpc.Status] {
 
 fn unknown_response(c: grpc.Client, clock: Clock) -> Result[Int, grpc.Status] {
     let r = c.call_within(clock, 5, "/a.B/C", Ping { id: 1 })?
+    Ok(1)
+}
+
+fn send_param[T](s: grpc.Stream, x: T) -> Result[(), grpc.Status] {
+    s.send_message(x)
+}
+
+fn recv_param[T](mut s: grpc.Stream) -> Result[Option[T], grpc.Status] {
+    s.recv_message()
+}
+
+fn recv_unknown(mut s: grpc.Stream) -> Result[Int, grpc.Status] {
+    let m = s.recv_message()?
+    Ok(1)
+}
+
+fn bare_send(s: grpc.Stream) -> Result[(), grpc.Status] {
+    s.send_message(Bare { id: 1 })
+}
+
+fn server_bare_recv(mut c: grpc.ServerCall) -> Result[Option[Bare], grpc.Status] {
+    c.recv_message()
+}
+
+fn server_send_param[T](mut c: grpc.ServerCall, x: T) -> Result[(), grpc.Status] {
+    c.send_message(x)
+}
+
+fn server_recv_unknown(mut c: grpc.ServerCall) -> Result[Int, grpc.Status] {
+    let m = c.recv_message()?
     Ok(1)
 }
 

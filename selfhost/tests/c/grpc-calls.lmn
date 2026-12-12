@@ -1,6 +1,8 @@
 // gRPC calls: the compiler writes `call` and `call_within` for each pair of
-// message types, once, and shares their protobuf conversions with the
-// program's own uses of `protobuf.encode` and `decode`
+// message types, once, and a stream's and a server call's `send_message`
+// and `recv_message` for each message type, once, and shares their
+// protobuf conversions with the program's own uses of `protobuf.encode`
+// and `decode`
 use grpc
 use http
 use protobuf
@@ -42,11 +44,55 @@ fn calls(c: grpc.Client, clock: Clock) -> List[Str] {
     [show(a), show(b), "{m.map(|x| x.moods.len())}", show(d), "{raw.map(|x| x.len())}", "{back.map(|x| x.id)}"]
 }
 
+fn streams(c: grpc.Client) -> Result[List[Str], grpc.Status] {
+    let mut s = c.open("/t.S/S")?
+    defer s.end()
+    s.send_message(Ping { id: 1, note: None })?
+    s.send_message(Ping { id: 2, note: Some("again") })?
+    s.send(protobuf.encode(Pong { id: 3, tags: [] }))?
+    s.close_send()?
+    let a: Option[Pong] = s.recv_message()?
+    let b: Result[Option[Moods], grpc.Status] = s.recv_message()
+    let raw = s.recv()?
+    Ok(["{a.map(|p| p.id)}", "{b.map(|m| m.is_some())}", "{raw.map(|x| x.len())}"])
+}
+
+// the methods used as values, and through a pipe: each a closure that
+// calls the one the compiler writes
+fn values(c: grpc.Client, clock: Clock) -> Result[List[Str], grpc.Status] {
+    let mut s = c.open("/t.S/V")?
+    defer s.end()
+    let f = s.send_message
+    f(Ping { id: 4, note: None })?
+    let sent = [Ping { id: 5, note: None }, Ping { id: 6, note: None }].map(s.send_message)
+    let piped = Ping { id: 7, note: None } |> s.send_message()
+    let g = c.call
+    let r: Result[Pong, grpc.Status] = g("/t.S/G", Ping { id: 8, note: None }, [])
+    let h = c.call_within
+    let w: Result[Moods, grpc.Status] = h(clock, 50, "/t.S/H", Pong { id: 9, tags: [] }, [])
+    Ok(["{sent.len()}", "{piped.is_ok()}", "{r.map(|p| p.id)}", "{w.map(|m| m.moods.len())}"])
+}
+
+// a method serving typed messages
+fn echo(mut c: grpc.ServerCall) -> Result[(), grpc.Status] {
+    while true {
+        let next: Option[Ping] = c.recv_message()?
+        match next {
+            Some(p) => { c.send_message(Pong { id: p.id, tags: [] })? },
+            None => { break },
+        }
+    }
+    c.send_message(Moods { moods: [Calm, Busy] })
+}
+
 fn main(root: Root) -> Result[(), IoError] {
+    let _ = grpc.method("/t.S/Echo", echo)
     let c = grpc.connect_plain(root.net, "127.0.0.1:50051")?
     for l in calls(c, root.clock) {
         root.stdout.print(l)
     }
+    root.stdout.print("{streams(c).map_error(|e| e.message())}")
+    root.stdout.print("{values(c, root.clock).map_error(|e| e.message())}")
     c.close()
     Ok(())
 }

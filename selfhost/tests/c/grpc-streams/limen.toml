@@ -1,0 +1,8 @@
+# A gRPC server and its client in one program, on loopback: `limen run`
+# grants the port it listens on and the address it calls.
+[package]
+name = "grpc-streams"
+
+[grants]
+listen = ["127.0.0.1:0"]
+net = ["127.0.0.1"]

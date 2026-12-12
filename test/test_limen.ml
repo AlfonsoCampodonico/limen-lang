@@ -9847,11 +9847,35 @@ concurrent: ok 1 hello 0 ["content-type=application/grpc", "te=trailers"] | ok 2
   says "grpc-call-no-field"
     (grpc_err "fn f(c: grpc.Client) -> Result[Bare, grpc.Status] {\n    c.call(\"/a.B/C\", Ping { id: 1 })\n}")
     "E0212" "`grpc.call` cannot convert `Bare`: field `id` of `Bare` has no `@field` number";
+  (* and a stream's and a server call's `send_message` and `recv_message`
+     for the message types they are used with, under the same rules *)
+  says "grpc-send-message-param"
+    (grpc_err "fn f[T](s: grpc.Stream, x: T) -> Result[(), grpc.Status] {\n    s.send_message(x)\n}")
+    "E0212" "`grpc.Stream.send_message` needs to know the type it converts here, and it is the type parameter `T`";
+  says "grpc-recv-message-param"
+    (grpc_err "fn f[T](mut s: grpc.Stream) -> Result[Option[T], grpc.Status] {\n    s.recv_message()\n}")
+    "E0212" "`grpc.Stream.recv_message` needs to know the type it converts here, and it is the type parameter `T`";
+  says "grpc-recv-message-unknown"
+    (grpc_err "fn f(mut s: grpc.Stream) -> Result[Int, grpc.Status] {\n    let m = s.recv_message()?\n    Ok(1)\n}")
+    "E0212" "say the type: `let m: Option[Note] = s.recv_message()?`";
+  says "grpc-send-message-no-field"
+    (grpc_err "fn f(s: grpc.Stream) -> Result[(), grpc.Status] {\n    s.send_message(Bare { id: 1 })\n}")
+    "E0212" "`grpc.Stream.send_message` cannot convert `Bare`: field `id` of `Bare` has no `@field` number";
+  says "grpc-server-recv-message-no-field"
+    (grpc_err "fn f(mut c: grpc.ServerCall) -> Result[Option[Bare], grpc.Status] {\n    c.recv_message()\n}")
+    "E0212" "`grpc.ServerCall.recv_message` cannot convert `Bare`: field `id` of `Bare` has no `@field` number";
+  says "grpc-server-send-message-param"
+    (grpc_err "fn f[T](mut c: grpc.ServerCall, x: T) -> Result[(), grpc.Status] {\n    c.send_message(x)\n}")
+    "E0212" "`grpc.ServerCall.send_message` needs to know the type it converts here, and it is the type parameter `T`";
+  says "grpc-server-recv-message-unknown"
+    (grpc_err "fn f(mut c: grpc.ServerCall) -> Result[Int, grpc.Status] {\n    let m = c.recv_message()?\n    Ok(1)\n}")
+    "E0212" "say the type: `let m: Option[Note] = c.recv_message()?`";
   (* ---------- grpc: a server of the grpc module and streaming calls,
      both ends in Limen, on loopback: unary, server, client and
      bidirectional streams, metadata both ways, deadlines, a client that
      goes mid-stream, status details, a handler that panics, a message
-     over the limit, and a request that is not gRPC ---------- *)
+     over the limit, a request that is not gRPC, and typed messages both
+     ways, with one that does not decode on either side ---------- *)
   let grpc_server_src = {v|use grpc
 use http
 use http2
@@ -9940,6 +9964,25 @@ fn methods(clock: Clock, gone: Shared[Str]) -> List[grpc.Method] {
         }),
         grpc.method("/t.S/Deadline", |mut c: grpc.ServerCall| {
             c.send(protobuf.encode(Num { n: c.deadline_ms() ?? -1 }))
+        }),
+        // typed both ways: each number doubled, then their count
+        grpc.method("/t.S/Typed", |mut c: grpc.ServerCall| {
+            let mut seen = 0
+            while true {
+                let next: Option[Num] = c.recv_message()?
+                match next {
+                    Some(x) => {
+                        seen = seen + 1
+                        c.send_message(Num { n: x.n * 2 })?
+                    },
+                    None => { break },
+                }
+            }
+            c.send_message(Line { text: "{seen} seen" })
+        }),
+        // a message that is not a Num
+        grpc.method("/t.S/Junk", |mut c: grpc.ServerCall| {
+            c.send(bytes([15, 1]))
         }),
     ]
 }
@@ -10062,6 +10105,54 @@ fn exercise(c: grpc.Client, clock: Clock, net: Net, a: Str, gone: Shared[Str]) -
     let r = h.get("/t.S/Double").map_error(|e| grpc.fail(grpc.Unavailable, e.message()))?
     lines.push("not grpc: {r.status} {r.body.to_str().trim()}")
     h.close()
+    // typed: the client's messages encoded and the server's decoded by
+    // what the compiler writes, server streaming, client streaming and both
+    let mut ts = c.open("/t.S/Count")?
+    ts.send_message(Num { n: 3 })?
+    ts.close_send()?
+    let mut counted: List[Int] = []
+    while true {
+        let next: Option[Num] = ts.recv_message()?
+        match next {
+            Some(x) => { counted.push(x.n) },
+            None => { break },
+        }
+    }
+    ts.end()
+    lines.push("typed count: {counted}")
+    let mut tt = c.open("/t.S/Sum")?
+    for i in 1..<11 {
+        tt.send_message(Num { n: i })?
+    }
+    tt.close_send()?
+    let total: Option[Num] = tt.recv_message()?
+    lines.push("typed sum: {total.map(|x| x.n)}")
+    tt.end()
+    let mut tb = c.open("/t.S/Typed")?
+    let mut doubled: List[Int] = []
+    for i in [1, 2, 3] {
+        tb.send_message(Num { n: i })?
+        let back: Option[Num] = tb.recv_message()?
+        doubled.push(back.map(|x| x.n) ?? -1)
+    }
+    tb.close_send()?
+    let last: Option[Line] = tb.recv_message()?
+    let after: Result[Option[Line], grpc.Status] = tb.recv_message()
+    lines.push("typed both: {doubled} {last.map(|l| l.text)} {after.map_error(show)}")
+    tb.end()
+    // a message that does not decode: INTERNAL for the client
+    let mut tj = c.open("/t.S/Junk")?
+    tj.close_send()?
+    let junk: Result[Option[Num], grpc.Status] = tj.recv_message()
+    lines.push("typed junk: {junk.map(|o| o.map(|x| x.n)).map_error(show)}")
+    tj.end()
+    // and INVALID_ARGUMENT for the server
+    let mut tr = c.open("/t.S/Typed")?
+    tr.send(bytes([15, 1]))?
+    tr.close_send()?
+    let refused: Result[Option[Num], grpc.Status] = tr.recv_message()
+    lines.push("typed bad request: {refused.map(|o| o.map(|x| x.n)).map_error(show)}")
+    tr.end()
     // streams at once
     let rs = group g {
         for i in 1..<9 {
@@ -10125,6 +10216,11 @@ details: Err("FAILED_PRECONDITION not now: 100% [why]")
 panic: [] then UNAVAILABLE http2: the server reset the stream (INTERNAL_ERROR)
 big: [] then RESOURCE_EXHAUSTED a message of 4194305 bytes is larger than the 4194304 allowed
 not grpc: 415 not a gRPC request
+typed count: [0, 1, 2]
+typed sum: Some(55)
+typed both: [2, 4, 6] Some("3 seen") Ok(None)
+typed junk: Err("INTERNAL the response does not decode: field 1 has wire type 7, which protobuf does not have")
+typed bad request: Err("INVALID_ARGUMENT the request does not decode: field 1 has wire type 7, which protobuf does not have")
 concurrent: [0] [0, 1] [0, 1, 2] [0, 1, 2, 3] [0, 1, 2, 3, 4] [0, 1, 2, 3, 4, 5] [0, 1, 2, 3, 4, 5, 6] [0, 1, 2, 3, 4, 5, 6, 7]
 |v} in
   out "grpc-server" ~err:"http: POST /t.S/Panic: handler panicked: boom\n" ~grants:tls_grants grpc_server_src grpc_server_want;

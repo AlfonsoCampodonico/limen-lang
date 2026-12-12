@@ -1189,8 +1189,10 @@ let rec concrete t =
 (* The program with every `json.encode` and `json.decode`, every
    `yaml.encode` and `yaml.decode`, every `toml.encode` and `toml.decode`,
    and every `sql.decode`, `sql.values`, `db.all` and `db.one`, and every
-   gRPC `c.call` and `c.call_within`, pointed at its conversion and those
-   conversions added, or None when it uses none of them. [json], [yaml],
+   gRPC `c.call` and `c.call_within`, and every `send_message` and
+   `recv_message` of a gRPC stream or server call, pointed at its
+   conversion and those conversions added, or None when it uses none of
+   them. [json], [yaml],
    [toml], [rows], [proto] and [grpc] are those modules' names here, when
    loaded. *)
 let expand ?json ?yaml ?toml ?(rows = []) ?proto ?grpc ?(convs = Hashtbl.create 1) (items : item list) : (item list * Diag.t list) option =
@@ -1226,7 +1228,9 @@ let expand ?json ?yaml ?toml ?(rows = []) ?proto ?grpc ?(convs = Hashtbl.create 
     let db_module (recv : expr) =
       match repr recv.ety with TNamed (n, []) -> List.find_opt (fun st -> n = jf st "Db") rgs | _ -> None
     in
-    let grpc_client (recv : expr) = grpc <> None && proto <> None && (match repr recv.ety with TNamed (n, []) -> n = jf gs "Client" | _ -> false) in
+    (* is [recv] a grpc.Client, a grpc.Stream or a grpc.ServerCall ([kind])? *)
+    let grpc_on kind (recv : expr) = grpc <> None && proto <> None && (match repr recv.ety with TNamed (n, []) -> n = jf gs kind | _ -> false) in
+    let grpc_client = grpc_on "Client" in
     let fn_item w sp params ret body =
       IFn
         { fn_name = w; fn_span = sp; fn_gen = []; fn_params = params; fn_ret = Some ret; fn_body = body;
@@ -1397,6 +1401,59 @@ let expand ?json ?yaml ?toml ?(rows = []) ?proto ?grpc ?(convs = Hashtbl.create 
                   Hashtbl.replace wrappers key w;
                   point w)))))
     in
+    (* a typed message of a streaming call, `s.send_message(msg)` or
+       `s.recv_message()` ([m]) on a grpc.Stream or a grpc.ServerCall
+       ([kind]): pointed at `grpc.send_message$N` (or `recv_message$N`),
+       which encodes the message and sends it with `send`, or receives one
+       with `recv` and decodes it (`decoded_next` on a Stream,
+       `request_next` on a ServerCall) *)
+    let convert_stream (e : expr) (recv : expr) kind m args =
+      let st = ps in
+      let what = sprintf "grpc.%s.%s" kind m in
+      let send = m = "send_message" in
+      let note =
+        if send then "convert where the type is known"
+        else sprintf "say the type: `let m: Option[Note] = %s.recv_message()?`" (if kind = "Stream" then "s" else "c")
+      in
+      match known ~t:(match List.assoc_opt "T" e.einst with Some t -> t | None -> TErr) st e what note with
+      | None -> ()
+      | Some t -> (
+        (* the method it stands for *)
+        match List.find_map (function IFn d when d.fn_name = jf gs kind ^ "::" ^ m -> Some d | _ -> None) items with
+        | None -> ()
+        | Some d -> (
+          let key = gs.q ^ " " ^ what ^ " " ^ show t in
+          (* a `mut self` takes the receiver as a `mut` argument *)
+          let recv =
+            match recv.edesc with
+            | EMut _ -> recv
+            | _ when (List.hd d.fn_params).prm_mut -> { recv with edesc = EMut { recv with edesc = recv.edesc } }
+            | _ -> recv
+          in
+          let point w = e.edesc <- ECall ({ (var st w) with espan = e.espan }, recv :: args); e.einst <- [] in
+          match Hashtbl.find_opt wrappers key with
+          | Some w -> point w
+          | None -> (
+            match proto_wrapper st send what e t with
+            | None -> ()
+            | Some conv ->
+              let params =
+                List.map (fun p -> { p with prm_span = e.espan; prm_ty = (if p.prm_name = "msg" then written st t else p.prm_ty) }) d.fn_params
+              in
+              let body =
+                if send then block st [] (ex st (EMethod (var st "self", "send", st.sp, [ call st conv [ var st "msg" ] ])))
+                else
+                  block st []
+                    (call st (jf gs (if kind = "Stream" then "decoded_next" else "request_next")) [ ex st (EMethod (var st "self", "recv", st.sp, [])); var st conv ])
+              in
+              let ret =
+                TNamed ("Result", [ (if send then TUnit else TNamed ("Option", [ t ])); TNamed (jf gs "Status", []) ])
+              in
+              let w = jf gs (sprintf "%s$%d" m (Hashtbl.length wrappers + 1)) in
+              st.out <- fn_item w e.espan params (written st ret) body :: st.out;
+              Hashtbl.replace wrappers key w;
+              point w)))
+    in
     (* the functions `@derive(default)` wrote (Deriving) *)
     let fns = Hashtbl.create 64 in
     List.iter (function IFn d -> Hashtbl.replace fns d.fn_name () | _ -> ()) items;
@@ -1455,6 +1512,11 @@ let expand ?json ?yaml ?toml ?(rows = []) ?proto ?grpc ?(convs = Hashtbl.create 
       | EMethod (recv, (("call" | "call_within") as m), _, args) when grpc_client recv ->
         found := true;
         convert_call e recv m args;
+        js.diags <- ps.diags @ js.diags;
+        ps.diags <- []
+      | EMethod (recv, (("send_message" | "recv_message") as m), _, args) when grpc_on "Stream" recv || grpc_on "ServerCall" recv ->
+        found := true;
+        convert_stream e recv (if grpc_on "Stream" recv then "Stream" else "ServerCall") m args;
         js.diags <- ps.diags @ js.diags;
         ps.diags <- []
       | EMethod (recv, (("all" | "one") as m), _, args) when db_module recv <> None -> (

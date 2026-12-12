@@ -24,19 +24,23 @@
 // The compiler writes `call` and `call_within` for each pair of message
 // types they are used with, as it writes `protobuf.encode` and `decode`
 // (src/derive.ml): each encodes the request, calls `call_bytes` or
-// `call_bytes_within`, and decodes the response. Their bodies here never
-// run.
+// `call_bytes_within`, and decodes the response. It writes a `Stream`'s
+// and a `ServerCall`'s `send_message` and `recv_message` the same way, for
+// each message type, over `send` and `recv`. Their bodies here never run.
 //
-// A streaming call sends and receives its messages as bytes, each encoded
-// and decoded by the caller with `protobuf.encode` and `decode`:
+// A streaming call sends and receives its messages with `send_message`
+// and `recv_message`, which the compiler writes for each message type as
+// it writes `call`, or as bytes with `send` and `recv`, each encoded and
+// decoded by the caller with `protobuf.encode` and `decode`:
 //
 //   let mut s = c.open("/chat.Room/Talk")?
 //   defer s.end()
-//   s.send(protobuf.encode(Line { text: "hi" }))?
+//   s.send_message(Line { text: "hi" })?
 //   s.close_send()?
 //   while true {
-//       match s.recv()? {
-//           Some(b) => { let l: Line = protobuf.decode(b).map_error(...)? ... },
+//       let next: Option[Line] = s.recv_message()?
+//       match next {
+//           Some(l) => { ... },
 //           None => { break },
 //       }
 //   }
@@ -51,6 +55,9 @@
 //       }),
 //   ]
 //   grpc.serve_forever(http2.server(root.clock), listener, methods)
+//
+// A method of any kind reads and writes typed messages the same way, with
+// a `ServerCall`'s `recv_message` and `send_message`.
 use base64
 use hex
 use http
@@ -259,6 +266,14 @@ pub fn send(self: Stream, msg: Bytes) -> Result[(), Status] {
     self.x.send(frame(msg)).map_error(failed)
 }
 
+// Send one message of a type with a protobuf form, encoded as
+// `protobuf.encode` encodes it: `s.send_message(Line { text: "hi" })?`.
+// The compiler writes this for each type it is used with, as it writes
+// `call`; this body never runs.
+pub fn send_message[T](self: Stream, msg: T) -> Result[(), Status] {
+    panic("grpc.Stream.send_message: the compiler writes this for each type it is used with")
+}
+
 // Say there are no more messages to send. The server's messages can still
 // be received.
 pub fn close_send(self: Stream) -> Result[(), Status] {
@@ -300,6 +315,14 @@ pub fn recv(mut self: Stream) -> Result[Option[Bytes], Status] {
         }
     }
     Result.Ok(None)
+}
+
+// `recv`, the message decoded to the type the result asks for: `let l:
+// Option[Line] = s.recv_message()?`. A message that does not decode is
+// INTERNAL, as a `call`'s response is. The compiler writes this for each
+// type it is used with; this body never runs.
+pub fn recv_message[T](mut self: Stream) -> Result[Option[T], Status] {
+    panic("grpc.Stream.recv_message: the compiler writes this for each type it is used with")
 }
 
 // The metadata the server sent before its messages, once `recv` was
@@ -472,6 +495,14 @@ pub fn recv(mut self: ServerCall) -> Result[Option[Bytes], Status] {
     Result.Ok(None)
 }
 
+// `recv`, the message decoded to the type the result asks for: `let n:
+// Option[Num] = c.recv_message()?`. A message that does not decode is
+// INVALID_ARGUMENT, as `decode_request` makes it. The compiler writes this
+// for each type it is used with; this body never runs.
+pub fn recv_message[T](mut self: ServerCall) -> Result[Option[T], Status] {
+    panic("grpc.ServerCall.recv_message: the compiler writes this for each type it is used with")
+}
+
 // Send `metadata` as the response's headers, before any message. Once at
 // most; `send` sends the headers without metadata when it was not called.
 pub fn send_headers(mut self: ServerCall, metadata: List[http.Header] = []) -> Result[(), Status] {
@@ -496,6 +527,13 @@ pub fn send(mut self: ServerCall, msg: Bytes) -> Result[(), Status] {
         self.send_headers()?
     }
     self.call.send(frame(msg)).map_error(|e| status(Cancelled, e.message()))
+}
+
+// Send one message of a type with a protobuf form, encoded as
+// `protobuf.encode` encodes it. The compiler writes this for each type it
+// is used with; this body never runs.
+pub fn send_message[T](mut self: ServerCall, msg: T) -> Result[(), Status] {
+    panic("grpc.ServerCall.send_message: the compiler writes this for each type it is used with")
 }
 
 // End `c` with `st`: the head if it was not sent, then the status in the
@@ -558,6 +596,31 @@ fn decoded[T](r: Result[Bytes, Status], read: fn(Bytes) -> Result[T, Str]) -> Re
     match read(r?) {
         Result.Ok(x) => Result.Ok(x),
         Err(e) => Err(status(Internal, "the response does not decode: {e}")),
+    }
+}
+
+// What the compiler's `Stream.recv_message` ends with: the next message
+// decoded by `read`, or INTERNAL saying why it does not decode.
+fn decoded_next[T](r: Result[Option[Bytes], Status], read: fn(Bytes) -> Result[T, Str]) -> Result[Option[T], Status] {
+    match r? {
+        None => Result.Ok(None),
+        Some(b) => match read(b) {
+            Result.Ok(x) => Result.Ok(Some(x)),
+            Err(e) => Err(status(Internal, "the response does not decode: {e}")),
+        },
+    }
+}
+
+// What the compiler's `ServerCall.recv_message` ends with: the client's
+// next message decoded by `read`, or INVALID_ARGUMENT saying why it does
+// not decode, as `decode_request` has it.
+fn request_next[T](r: Result[Option[Bytes], Status], read: fn(Bytes) -> Result[T, Str]) -> Result[Option[T], Status] {
+    match r? {
+        None => Result.Ok(None),
+        Some(b) => match read(b) {
+            Result.Ok(x) => Result.Ok(Some(x)),
+            Err(e) => Err(status(InvalidArgument, "the request does not decode: {e}")),
+        },
     }
 }
 
