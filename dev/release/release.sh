@@ -9,16 +9,18 @@
 # Docker), macOS (macos.sh), each with limen built from that C (and the
 # OCaml compiler beside it as limen-lsp, for `limen lsp`), and
 # the playground's wasm (wasm.sh) into dist-release/, writes one
-# dist-release/SHA256SUMS over the eight built files, runs the macOS
-# binaries, then creates the GitHub release on the Homebrew tap,
-# bumps the tap's formula, and brings the book up to the release
+# dist-release/SHA256SUMS over the eight built files, signed as
+# SHA256SUMS.asc, runs the macOS binaries, then creates the GitHub release
+# on the Homebrew tap, bumps the tap's formula, adds the .debs to the signed
+# apt repository (apt.sh), and brings the book up to the release
 # (book.sh: the notes in its releases page, the home page's version, the
 # book rebuilt). With --dry-run it uploads and pushes nothing: it shows the
 # formula and book changes it would push.
 #
 # Needs docker (running), dune, brew's openssl@3, the wasm toolchain
-# (dev/wasm/build.sh), python3, gh signed in, and git push access to the
-# tap and the book.
+# (dev/wasm/build.sh), python3, gh signed in, git push access to the tap,
+# the apt repository and the book, and LIMEN_APT_KEY: the fingerprint of the
+# signing key, in this machine's GnuPG keyring (dev/release/apt-key.sh).
 set -e
 cd "$(dirname "$0")/../.."
 
@@ -45,12 +47,14 @@ git rev-parse -q --verify "refs/tags/$tag" >/dev/null || die "no tag $tag; tag t
   || die "HEAD is not $tag; run: git checkout $tag"
 git diff --quiet HEAD -- || die "the tree has uncommitted changes to tracked files"
 [ -s "$notes" ] || die "no release notes at $notes"
-for t in docker dune brew shasum gh git tar python3 make; do
+for t in docker dune brew shasum gh git tar python3 make gpg gpgv; do
   command -v "$t" >/dev/null || die "$t is not installed"
 done
 docker info >/dev/null 2>&1 || die "docker is not running"
 sh dev/wasm/build.sh --probe >/dev/null || die "the wasm toolchain is missing (see dev/wasm/build.sh)"
 gh auth status >/dev/null 2>&1 || die "gh is not signed in"
+[ -n "${LIMEN_APT_KEY:-}" ] || die "set LIMEN_APT_KEY to the signing key's fingerprint (dev/release/apt-key.sh)"
+sh dev/release/apt-key.sh --check "$LIMEN_APT_KEY" || die "LIMEN_APT_KEY cannot sign this release"
 if gh release view "$tag" --repo "$tap" >/dev/null 2>&1; then
   if [ -n "$dry" ]; then echo "note: $tap already has a release $tag"
   else die "$tap already has a release $tag"; fi
@@ -59,7 +63,7 @@ echo "ok: $tag at $(git rev-parse --short HEAD), notes in $notes"
 
 # Start from nothing, so a failed build can't leave last time's file to upload.
 mkdir -p "$out"
-for f in $assets SHA256SUMS; do rm -f "$out/$f"; done
+for f in $assets SHA256SUMS SHA256SUMS.asc; do rm -f "$out/$f"; done
 
 step "the compiler as C"
 sh dev/compiler-c.sh c "$out/limen-$v.c"
@@ -77,6 +81,16 @@ for f in $assets; do [ -s "$out/$f" ] || die "missing $out/$f"; done
 (cd "$out" && shasum -a 256 $assets > SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS)
 cat "$out/SHA256SUMS"
 [ "$(wc -l < "$out/SHA256SUMS")" -eq 8 ] || die "SHA256SUMS should have 8 lines"
+# Signed with the apt repository's key, so the checksums can be checked
+# against the key users already trust: gpg --verify SHA256SUMS.asc SHA256SUMS
+gpg --batch --yes --local-user "$LIMEN_APT_KEY" --armor --detach-sign \
+  --output "$out/SHA256SUMS.asc" "$out/SHA256SUMS"
+k=$(mktemp "${TMPDIR:-/tmp}/limen-key.XXXXXX")
+gpg --batch --yes --export "$LIMEN_APT_KEY" > "$k"
+gpgv --quiet --keyring "$k" "$out/SHA256SUMS.asc" "$out/SHA256SUMS" 2>/dev/null \
+  || { rm -f "$k"; die "SHA256SUMS.asc does not verify"; }
+rm -f "$k"
+echo "ok: SHA256SUMS.asc"
 
 step "macos binary"
 # The same checks as the formula's test: run a program, build one natively.
@@ -127,9 +141,15 @@ fi
 step "book, checked"
 sh dev/release/book.sh --dry-run "$v"
 
+# The apt repository too: clone, index and sign it now, so a key or remote
+# problem stops the release before anything is published.
+step "apt repository, checked"
+sh dev/release/apt.sh --dry-run "$v"
+
 if [ -n "$dry" ]; then
   step "dry run: nothing uploaded or pushed"
-  echo "would create $tap release $tag \"Limen $v\" with the 8 files and SHA256SUMS"
+  echo "would create $tap release $tag \"Limen $v\" with the 8 files, SHA256SUMS and SHA256SUMS.asc"
+  echo "would push the apt repository with limen $v"
   if [ -n "$bump" ]; then echo "would push the formula change above"; fi
   exit 0
 fi
@@ -137,15 +157,18 @@ fi
 step "github release"
 # shellcheck disable=SC2086
 (cd "$out" && gh release create "$tag" --repo "$tap" --title "Limen $v" \
-  --notes-file "notes-$v.md" $assets SHA256SUMS)
+  --notes-file "notes-$v.md" $assets SHA256SUMS SHA256SUMS.asc)
 n=$(gh release view "$tag" --repo "$tap" --json assets --jq '.assets | length')
-[ "$n" -eq 9 ] || die "the release has $n assets, expected 9"
+[ "$n" -eq 10 ] || die "the release has $n assets, expected 10"
 
 if [ -n "$bump" ]; then
   step "push formula"
   git -C "$d/tap" commit -q -am "limen $v"
   git -C "$d/tap" push -q origin HEAD
 fi
+
+step "apt repository"
+sh dev/release/apt.sh "$v"
 
 step "book"
 sh dev/release/book.sh "$v"
