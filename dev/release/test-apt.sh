@@ -16,6 +16,10 @@ d=$(mktemp -d "${TMPDIR:-/tmp}/limen-apt.XXXXXX")
 trap 'gpgconf --kill all >/dev/null 2>&1 || true; rm -rf "$d"' EXIT
 GNUPGHOME="$d/gnupg"
 export GNUPGHOME
+# apt.sh commits; CI's runners have no git identity of their own
+GIT_AUTHOR_NAME=test-apt GIT_AUTHOR_EMAIL=test-apt@example.invalid
+GIT_COMMITTER_NAME=test-apt GIT_COMMITTER_EMAIL=test-apt@example.invalid
+export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 mkdir -m 700 "$GNUPGHOME"
 
 n=0
