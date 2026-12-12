@@ -46,7 +46,8 @@ Description: small compiled language where I/O needs a capability
  programs through capabilities it was handed. Programs compile through C,
  so a C compiler is needed.
 CTL
-dpkg-deb --build --root-owner-group "$root" "/out/limen_${v}_${arch}.deb"
+# xz, not Ubuntu's zstd: apt_index.py reads it with any Python 3
+dpkg-deb -Zxz --build --root-owner-group "$root" "/out/limen_${v}_${arch}.deb"
 mkdir -p "/tmp/limen-$v/bin" && cp "$root/usr/bin/limen" "$root/usr/bin/limen-lsp" "/tmp/limen-$v/bin/" && cp /src/LICENSE-MIT /src/LICENSE-APACHE "/tmp/limen-$v/"
 tar -C /tmp -czf "/out/limen-$v-linux-$arch.tar.gz" "limen-$v"
 ls -la /out

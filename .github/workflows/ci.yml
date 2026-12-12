@@ -202,3 +202,15 @@ jobs:
 
       - name: Fixed point, check, build, run
         run: sh dev/compiler-c.sh check limen limen.c.gz
+
+  # The signed apt repository (dev/release/apt.sh), with a throwaway key and
+  # made-up packages: published, pruned, signed, and read by apt itself,
+  # which must refuse a tampered index or another key.
+  apt-repo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Publish and install from a test repository
+        run: sh dev/release/test-apt.sh

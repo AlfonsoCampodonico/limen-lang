@@ -289,7 +289,18 @@ kubeconfig.
   environment: `TMPDIR`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, and the developer
   directory `DEVELOPER_DIR` or `xcode-select` names (an app bundle or a
   directory under `/Library/Developer`).
-- A signed apt repository, so `apt upgrade` updates Limen.
+- A signed apt repository, so `apt upgrade` updates Limen. Done:
+  `dev/release/apt.sh`, which `release.sh` runs, adds a release's `.deb`s
+  to a GitHub Pages repository (limen-apt), keeps the newest five
+  versions, writes its indexes (`apt_index.py`, no dpkg needed), signs
+  them (InRelease, Release.gpg) with an Ed25519 key made by
+  `dev/release/apt-key.sh`, and checks them against the key it publishes
+  before pushing. The same key signs each release's `SHA256SUMS`
+  (`SHA256SUMS.asc`). `dev/release/test-apt.sh` publishes made-up packages
+  with a throwaway key, and on Linux has apt itself install from them and
+  refuse a tampered index or another key; CI runs it. Left: the first
+  release through it, after which the book's install script adds the
+  repository instead of installing the `.deb` directly.
 - Homebrew core, and Intel Macs.
 - One release script (done, 0.8.12): `dev/release/release.sh VERSION`
   builds all three, writes `SHA256SUMS`, checks the macOS binary, publishes
