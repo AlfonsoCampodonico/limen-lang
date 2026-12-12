@@ -1,0 +1,143 @@
+// Typed streaming calls: the compiler writes a Stream's and a ServerCall's
+// `send_message` and `recv_message` for each message type, once, over
+// `send` and `recv`. Server streaming, client streaming and both, against
+// a server in the same program, and a message that does not decode on
+// either side.
+use grpc
+use http2
+use protobuf
+
+pub struct Num {
+    n: Int @field(1),
+}
+
+pub struct Line {
+    text: Str @field(1),
+}
+
+fn methods() -> List[grpc.Method] {
+    [
+        // server streaming: n numbers counting up
+        grpc.method("/t.S/Count", |mut c: grpc.ServerCall| {
+            let first: Option[Num] = c.recv_message()?
+            let x = first ?? Num { n: 0 }
+            for i in 0..<x.n {
+                c.send_message(Num { n: i })?
+            }
+            Ok(())
+        }),
+        // client streaming: the sum
+        grpc.method("/t.S/Sum", |mut c: grpc.ServerCall| {
+            let mut total = 0
+            while true {
+                let next: Option[Num] = c.recv_message()?
+                match next {
+                    Some(x) => { total = total + x.n },
+                    None => { break },
+                }
+            }
+            c.send_message(Num { n: total })
+        }),
+        // both: each line back, upper-cased
+        grpc.method("/t.S/Shout", |mut c: grpc.ServerCall| {
+            while true {
+                let next: Option[Line] = c.recv_message()?
+                match next {
+                    Some(l) => { c.send_message(Line { text: l.text.to_upper() })? },
+                    None => { break },
+                }
+            }
+            Ok(())
+        }),
+        // a message that is not a Num
+        grpc.method("/t.S/Junk", |mut c: grpc.ServerCall| {
+            c.send(bytes([15, 1]))
+        }),
+    ]
+}
+
+fn show(s: grpc.Status) -> Str {
+    "{s.code.name()} {s.message}"
+}
+
+// Every Num the stream gives, then how it ended.
+fn nums(mut s: grpc.Stream) -> Str {
+    let mut got: List[Int] = []
+    while true {
+        let next: Result[Option[Num], grpc.Status] = s.recv_message()
+        match next {
+            Ok(Some(x)) => { got.push(x.n) },
+            Ok(None) => { break },
+            Err(e) => { return "{got} then {show(e)}" },
+        }
+    }
+    "{got}"
+}
+
+fn exercise(c: grpc.Client) -> Result[List[Str], grpc.Status] {
+    let mut lines: List[Str] = []
+    let mut s = c.open("/t.S/Count")?
+    s.send_message(Num { n: 4 })?
+    s.close_send()?
+    lines.push("count: {nums(mut s)}")
+    s.end()
+    let mut t = c.open("/t.S/Sum")?
+    for i in 1..<11 {
+        t.send_message(Num { n: i })?
+    }
+    t.close_send()?
+    lines.push("sum: {nums(mut t)}")
+    t.end()
+    let mut b = c.open("/t.S/Shout")?
+    let mut said: List[Str] = []
+    for w in ["one", "two"] {
+        b.send_message(Line { text: w })?
+        let back: Option[Line] = b.recv_message()?
+        said.push(back.map(|l| l.text) ?? "none")
+    }
+    b.close_send()?
+    let end: Result[Option[Line], grpc.Status] = b.recv_message()
+    lines.push("shout: {said} end {end.map(|o| o.is_none()).map_error(show)}")
+    b.end()
+    // the client's typed receive of what is not a Num: INTERNAL
+    let mut j = c.open("/t.S/Junk")?
+    j.close_send()?
+    lines.push("junk: {nums(mut j)}")
+    j.end()
+    // the server's typed receive of what is not a Num: INVALID_ARGUMENT
+    let mut k = c.open("/t.S/Sum")?
+    k.send(bytes([15, 1]))?
+    k.close_send()?
+    lines.push("bad request: {nums(mut k)}")
+    k.end()
+    Ok(lines)
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let a = "127.0.0.1:{l.port()}"
+    let out: Shared[List[Str]] = shared([])
+    let net = root.net
+    let server = http2.server(root.clock)
+    let _ = group g {
+        g.go(|| {
+            let _ = grpc.serve_forever(server, l, methods())
+            Ok(())
+        })
+        g.go(|| {
+            defer l.close()
+            let c = grpc.connect_plain(net, a)?
+            let lines = match exercise(c) {
+                Ok(ls) => ls,
+                Err(e) => ["failed: {e.message()}"],
+            }
+            c.close()
+            out.update(|x| x + lines)
+            Ok(())
+        })
+    }
+    for x in out.get() {
+        root.stdout.print(x)
+    }
+    Ok(())
+}

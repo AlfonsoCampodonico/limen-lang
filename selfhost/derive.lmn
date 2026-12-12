@@ -1798,8 +1798,10 @@ pub struct Expanded {
 
 // The loaded program's `items`, which checked as `c`, with every
 // `json.encode` and `json.decode`, every `yaml.encode` and `yaml.decode`,
-// every `toml.encode` and `toml.decode`, and every `sql.decode`,
-// `sql.values`, `db.all` and `db.one`, pointed at its conversion; None
+// every `toml.encode` and `toml.decode`, every `sql.decode`,
+// `sql.values`, `db.all` and `db.one`, every gRPC `c.call` and
+// `c.call_within`, and every `send_message` and `recv_message` of a gRPC
+// stream or server call, pointed at its conversion; None
 // when it uses none of them. `json`, `yaml`, `toml` and `rows` are those
 // modules' names in the program, when loaded. The items
 // are the loaded ones, not the checker's rewritten ones, so checking the
@@ -1992,6 +1994,35 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                         let callee = ast.Expr { desc: EVar(w), span: e.span, id: next }
                         next = next + 1
                         rewrites[e.id] = ECall(callee, [recv] + args)
+                    },
+                    _ => {},
+                }
+                match x.diag {
+                    Some(d) => diags.push(d),
+                    None => {},
+                }
+            },
+            EMethod(recv, m, _, args) if (m == "send_message" || m == "recv_message") && proto.is_some() && (grpc_on(c, recv, grpc, "Stream") || grpc_on(c, recv, grpc, "ServerCall")) => {
+                found = true
+                let kind = if grpc_on(c, recv, grpc, "Stream") { "Stream" } else { "ServerCall" }
+                let x = convert_stream(pg, grpc ?? "", kind, m, e, items, c, wrappers)
+                pg = x.g
+                wrappers = x.wrappers
+                match x.rewrite {
+                    Some(EVar(w)) => {
+                        let callee = ast.Expr { desc: EVar(w), span: e.span, id: next }
+                        next = next + 1
+                        // a `mut self` takes the receiver as a `mut` argument
+                        let r = match recv.desc {
+                            EMut(_) => recv,
+                            _ if stream_mut(items, grpc ?? "", kind, m) => {
+                                let r = ast.Expr { desc: EMut(recv), span: recv.span, id: next }
+                                next = next + 1
+                                r
+                            },
+                            _ => recv,
+                        }
+                        rewrites[e.id] = ECall(callee, [r] + args)
                     },
                     _ => {},
                 }
@@ -2214,13 +2245,89 @@ fn proto_wrapper(g0: Gen, encode: Bool, what: Str, e: ast.Expr, t: types.Ty, wra
 
 // Whether `recv` is a client of the grpc module (`q`).
 fn grpc_client(c: typecheck.Checked, recv: ast.Expr, q: Option[Str]) -> Bool {
+    grpc_on(c, recv, q, "Client")
+}
+
+// Whether `recv` is a `kind` (Client, Stream or ServerCall) of the grpc
+// module (`q`).
+fn grpc_on(c: typecheck.Checked, recv: ast.Expr, q: Option[Str], kind: Str) -> Bool {
     match (q, c.state.types.get(recv.id)) {
         (Some(q), Some(t)) => match deep(c.state.subst, t) {
-            TNamed(n, []) => n == q + ".Client",
+            TNamed(n, []) => n == q + "." + kind,
             _ => false,
         },
         _ => false,
     }
+}
+
+// The method `m` of the grpc module's (`q`) `kind`, as the module declares
+// it.
+fn grpc_stub(items: List[ast.Item], q: Str, kind: Str, m: Str) -> Option[ast.FnDecl] {
+    items.flat_map(|i| match i {
+        IFn(d) if d.name == q + "." + kind + "::" + m => [d],
+        _ => [],
+    }).first()
+}
+
+// Whether that method takes `mut self`.
+fn stream_mut(items: List[ast.Item], q: Str, kind: Str, m: Str) -> Bool {
+    match grpc_stub(items, q, kind, m) {
+        Some(d) => d.params.first().map(|p| p.mutable) ?? false,
+        None => false,
+    }
+}
+
+// A typed message of a streaming call `e`, `s.send_message(msg)` or
+// `s.recv_message()` (`m`) on a `kind` (Stream or ServerCall) of the grpc
+// module `q`: `grpc.send_message$N` (or `recv_message$N`) as the rewrite,
+// written once, which encodes the message and sends it with `send`, or
+// receives one with `recv` and decodes it (`decoded_next` on a Stream,
+// `request_next` on a ServerCall). Its protobuf conversion goes with
+// protobuf's, in `g0`.
+fn convert_stream(g0: Gen, q: Str, kind: Str, m: Str, e: ast.Expr, items: List[ast.Item], c: typecheck.Checked, wrappers0: Map[Str, Str]) -> Converted {
+    let mut g = { g0 with sp: e.span }
+    let mut wrappers = wrappers0
+    let what = "grpc.{kind}.{m}"
+    let send = m == "send_message"
+    let note = if send { "convert where the type is known" } else { "say the type: `let m: Option[Note] = {if kind == "Stream" { "s" } else { "c" }}.recv_message()?`" }
+    let insts = c.state.insts.get(e.id) ?? []
+    let t = match known_ty(c, insts.find(|p| p.0 == "T").map(|p| p.1) ?? TErr, e, what, note) {
+        Err(d) => { return Converted { g, wrappers, rewrite: None, diag: Some(d) } },
+        Ok(t) => t,
+    }
+    // the method it stands for
+    let d = match grpc_stub(items, q, kind, m) {
+        Some(d) => d,
+        None => { return Converted { g, wrappers, rewrite: None, diag: None } },
+    }
+    let key = q + " " + what + " " + show(g, t)
+    match wrappers.get(key) {
+        Some(w) => { return Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None } },
+        None => {},
+    }
+    let x = proto_wrapper(g, send, what, e, t, wrappers)
+    let conv = match x.rewrite {
+        Some(EVar(w)) => w,
+        _ => { return x },
+    }
+    g = x.g
+    wrappers = x.wrappers
+    let params = d.params.map(|p| {
+        let ty = if p.name == "msg" { written(g, t) ?? te(g, TyUnit) } else { p.ty }
+        { p with span: g.sp, ty }
+    })
+    let body = if send {
+        only(g, ex(g, EMethod(var(g, "self"), "send", g.sp, [call(g, conv, [var(g, "msg")])])))
+    } else {
+        let helper = if kind == "Stream" { "decoded_next" } else { "request_next" }
+        only(g, call(g, q + "." + helper, [ex(g, EMethod(var(g, "self"), "recv", g.sp, [])), var(g, conv)]))
+    }
+    let held = if send { TUnit } else { TNamed("Option", [t]) }
+    let ret = written(g, TNamed("Result", [held, TNamed(q + ".Status", [])])) ?? te(g, TyUnit)
+    let w = q + ".{m}${wrappers.len() + 1}"
+    g.out = g.out + [fn_item(g, w, params, ret, body)]
+    wrappers[key] = w
+    Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None }
 }
 
 // A gRPC call `e`, `c.call(path, req, metadata)` or `c.call_within(clock,

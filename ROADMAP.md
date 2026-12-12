@@ -279,8 +279,10 @@ kubeconfig.
   with status and message from the trailers and deadlines through `Clock`.
   Streaming calls and a server are done: `c.open` streams messages either
   way or both, on `http2`'s `Exchange`, and `grpc.serve_forever` serves a
-  list of methods, unary or streaming. A stream's messages are bytes,
-  encoded by the caller; typed streams, as `call` is typed, are next.
+  list of methods, unary or streaming. Typed streams are done: a
+  `Stream`'s and a `ServerCall`'s `send_message` and `recv_message`,
+  written by the compiler for each message type as `call` is, beside the
+  bytes `send` and `recv`.
 
 ## 0.9: installing and sharing
 
