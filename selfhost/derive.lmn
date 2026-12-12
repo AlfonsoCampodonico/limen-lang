@@ -1806,7 +1806,8 @@ pub struct Expanded {
 // modules' names in the program, when loaded. The items
 // are the loaded ones, not the checker's rewritten ones, so checking the
 // result is checking a new program; the uses keep their ids, which `c`
-// knows.
+// knows. A method used as a value is the one exception: its use is in the
+// closure the checker wrote for it, which the result keeps.
 pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: List[Str], proto: Option[Str], grpc: Option[Str], items: List[ast.Item], c: typecheck.Checked, convs: Map[Str, Conv]) -> Option[Expanded] {
     let mut structs: Map[Str, ast.StructDecl] = map()
     let mut enums: Map[Str, ast.EnumDecl] = map()
@@ -1862,8 +1863,28 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
             _ => {},
         }
     }
-    // a table test's case, then the body
-    for e in items.flat_map(fn_exprs) {
+    // a table test's case, then the body; a method used as a value is the
+    // checker's closure that calls it (`method_value`), whose call is a use
+    // too, after the value's receiver, as in OCaml's rewritten tree
+    let raw = items.flat_map(fn_exprs)
+    let mut uses: List[ast.Expr] = []
+    let mut after: Map[Int, List[ast.Expr]] = map()
+    let mut values: List[(Int, ast.ExprDesc, Int)] = []
+    for (i, e) in raw.with_index() {
+        uses.push(e)
+        match value_call(c, e) {
+            Some((form, call)) => {
+                let end = i + walk.expr(e).len() - 1
+                after[end] = [call] + (after.get(end) ?? [])
+                values.push((e.id, form, call.id))
+            },
+            None => {},
+        }
+        for x in after.get(i) ?? [] {
+            uses.push(x)
+        }
+    }
+    for e in uses {
         match e.desc {
             // `default()`: pointed at the function of the type expected there
             EVar("default") if is_default(c, e) => {
@@ -2089,6 +2110,13 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
     if !found {
         return None
     }
+    // a method value whose call was rewritten keeps the checker's closure,
+    // so that the rewrite is in the tree
+    for v in values {
+        if rewrites.contains(v.2) {
+            rewrites[v.0] = v.1
+        }
+    }
     let items = typecheck.rewrite_items({ c.state with rewrites }, items)
     let mut more: List[ast.Item] = []
     for i in g.out + y.out + tg.out + rgs.flat_map(|x| x.out) + pg.out {
@@ -2096,6 +2124,21 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
         more.push(i2)
     }
     Some(Expanded { items: items + more, diags: diags + rdiags.flat_map(|d| d), next_id: next })
+}
+
+// When the checker made `e` a method value, `{ let $recv = x; |a|
+// $recv.name(a) }`: that form and the call inside it.
+fn value_call(c: typecheck.Checked, e: ast.Expr) -> Option[(ast.ExprDesc, ast.Expr)] {
+    match c.state.rewrites.get(e.id) {
+        Some(EBlock(b)) => match (b.stmts, b.tail) {
+            ([st], Some(t)) => match (st.desc, t.desc) {
+                (SLet(_, "$recv", _, _, _), EClosure(_, call)) => Some((EBlock(b), call)),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 // Is the name `default` at `e` the built-in one, as the checker marked it?

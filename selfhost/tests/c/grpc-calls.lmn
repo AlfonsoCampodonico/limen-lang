@@ -57,6 +57,22 @@ fn streams(c: grpc.Client) -> Result[List[Str], grpc.Status] {
     Ok(["{a.map(|p| p.id)}", "{b.map(|m| m.is_some())}", "{raw.map(|x| x.len())}"])
 }
 
+// the methods used as values, and through a pipe: each a closure that
+// calls the one the compiler writes
+fn values(c: grpc.Client, clock: Clock) -> Result[List[Str], grpc.Status] {
+    let mut s = c.open("/t.S/V")?
+    defer s.end()
+    let f = s.send_message
+    f(Ping { id: 4, note: None })?
+    let sent = [Ping { id: 5, note: None }, Ping { id: 6, note: None }].map(s.send_message)
+    let piped = Ping { id: 7, note: None } |> s.send_message()
+    let g = c.call
+    let r: Result[Pong, grpc.Status] = g("/t.S/G", Ping { id: 8, note: None }, [])
+    let h = c.call_within
+    let w: Result[Moods, grpc.Status] = h(clock, 50, "/t.S/H", Pong { id: 9, tags: [] }, [])
+    Ok(["{sent.len()}", "{piped.is_ok()}", "{r.map(|p| p.id)}", "{w.map(|m| m.moods.len())}"])
+}
+
 // a method serving typed messages
 fn echo(mut c: grpc.ServerCall) -> Result[(), grpc.Status] {
     while true {
@@ -76,6 +92,7 @@ fn main(root: Root) -> Result[(), IoError] {
         root.stdout.print(l)
     }
     root.stdout.print("{streams(c).map_error(|e| e.message())}")
+    root.stdout.print("{values(c, root.clock).map_error(|e| e.message())}")
     c.close()
     Ok(())
 }

@@ -1,8 +1,8 @@
 // Typed streaming calls: the compiler writes a Stream's and a ServerCall's
 // `send_message` and `recv_message` for each message type, once, over
-// `send` and `recv`. Server streaming, client streaming and both, against
-// a server in the same program, and a message that does not decode on
-// either side.
+// `send` and `recv`. Server streaming, client streaming (sending through
+// the method as a value and through a pipe too) and both, against a server
+// in the same program, and a message that does not decode on either side.
 use grpc
 use http2
 use protobuf
@@ -81,10 +81,16 @@ fn exercise(c: grpc.Client) -> Result[List[Str], grpc.Status] {
     s.close_send()?
     lines.push("count: {nums(mut s)}")
     s.end()
+    // the method as a value and through a pipe sends as a call does
     let mut t = c.open("/t.S/Sum")?
-    for i in 1..<11 {
-        t.send_message(Num { n: i })?
+    let send = t.send_message
+    for i in 1..<6 {
+        send(Num { n: i })?
     }
+    for r in [6, 7, 8, 9].map(|n| Num { n }).map(t.send_message) {
+        r?
+    }
+    Num { n: 10 } |> t.send_message()?
     t.close_send()?
     lines.push("sum: {nums(mut t)}")
     t.end()
