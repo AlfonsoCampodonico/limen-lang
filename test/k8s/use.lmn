@@ -163,6 +163,34 @@ test "policy, autoscaling and coordination kinds" {
     assert_eq(k8s.priority_class(value: Some(1000), metadata: Some(meta("high"))).path(), "/apis/scheduling.k8s.io/v1/priorityclasses/high")
 }
 
+test "discovery and storage kinds" {
+    let port = k8s.discovery_endpoint_port(name: Some("http"), port: Some(8080), protocol: Some("TCP"))
+    let ready = k8s.endpoint(["10.0.0.7"], conditions: Some(k8s.endpoint_conditions(ready: Some(true))))
+    let slice = k8s.endpoint_slice("IPv4", endpoints: Some([ready]), metadata: Some(meta("web-1")), ports: Some([port]))
+    assert_eq(slice.api_version, Some("discovery.k8s.io/v1"))
+    assert_eq(slice.path(), "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/web-1")
+    assert_eq(json.encode(slice.ports), `[{"name":"http","port":8080,"protocol":"TCP"}]`)
+    let back: Result[k8s.EndpointSlice, Str] = json.from_value(json.to_value(slice))
+    assert_eq(back, Ok(slice))
+    let class = k8s.storage_class("ebs.csi.aws.com", metadata: Some(meta("fast")), volume_binding_mode: Some("WaitForFirstConsumer"))
+    assert_eq(class.path(), "/apis/storage.k8s.io/v1/storageclasses/fast")
+    let driver = k8s.csi_driver(k8s.csi_driver_spec(token_requests: Some([k8s.storage_token_request("vault")])), metadata: Some(meta("csi.example.test")))
+    assert_eq(driver.path(), "/apis/storage.k8s.io/v1/csidrivers/csi.example.test")
+    assert_eq(json.encode(driver.spec), `{"tokenRequests":[{"audience":"vault"}]}`)
+}
+
+test "admission webhooks, and the types they share a name with" {
+    let to = k8s.admission_service_reference("hooks", "prod", path: Some("/validate"))
+    let hook = k8s.validating_webhook(["v1"], k8s.admission_webhook_client_config(service: Some(to)), "pods.example.test", "None")
+    let config = k8s.validating_webhook_configuration(metadata: Some(meta("pods")), webhooks: Some([hook]))
+    assert_eq(config.api_version, Some("admissionregistration.k8s.io/v1"))
+    assert_eq(config.path(), "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations/pods")
+    assert_eq(json.encode(hook.client_config), `{"service":{"name":"hooks","namespace":"prod","path":"/validate"}}`)
+    // apiextensions' keep the plain names
+    let crd = k8s.webhook_client_config(service: Some(k8s.service_reference("convert", "prod")))
+    assert_eq(json.encode(crd), `{"service":{"name":"convert","namespace":"prod"}}`)
+}
+
 // a CustomResourceDefinition's schema nests schemas, and its JSON schema
 // keys are fields: $ref is `ref`, x-kubernetes-int-or-string
 // `x_kubernetes_int_or_string`
