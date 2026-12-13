@@ -2722,13 +2722,13 @@ W_RT WGroup *w_group_new_until_recv(WChan *c, int ordered) {
 static void w_group_unwatch(WGroup *g) {
   WChan *c = g->until;
   if (!c) return;
-  g->until = NULL;
   int zero = 0;
   w_mu_lock(&c->mu);
   int ours = __atomic_compare_exchange_n(&g->utok.done, &zero, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
   if (ours) w_chq_remove(&c->rq, &c->rq_t, &g->uw);
   pthread_mutex_unlock(&c->mu);
   if (!ours) while (!__atomic_load_n(&g->stopped, __ATOMIC_ACQUIRE)) sched_yield();
+  g->until = NULL;   /* only now: whoever claimed it read it */
   free(g->uw.val);
   Chan_drop(c);
 }
@@ -3026,8 +3026,12 @@ W_RT void Chan_drop(WChan *c) {
 }
 W_RT void Chan_show(WBuf *b, WChan *c, bool top) { (void)c; (void)top; buf_puts(b, "<chan>"); }
 
-W_RT void w_chq_push(WChWait **h, WChWait **t, WChWait *w) { w->next = NULL; if (*t) (*t)->next = w; else *h = w; *t = w; }
-W_RT WChWait *w_chq_pop(WChWait **h, WChWait **t) { WChWait *w = *h; if (w) { *h = w->next; if (!*h) *t = NULL; } return w; }
+W_RT void w_chq_push(WChWait **h, WChWait **t, WChWait *w) {
+  w->next = NULL; w->prev = *t; w->queued = 1;
+  if (*t) (*t)->next = w; else *h = w;
+  *t = w;
+}
+W_RT WChWait *w_chq_pop(WChWait **h, WChWait **t) { WChWait *w = *h; if (w) w_chq_remove(h, t, w); return w; }
 /* The next waiter that can still be woken: a plain one, or a select this
    call manages to claim. Stale select waiters are dropped. */
 W_RT WChWait *w_chq_pop_live(WChWait **h, WChWait **t) {
@@ -3042,14 +3046,13 @@ W_RT WChWait *w_chq_pop_live(WChWait **h, WChWait **t) {
   }
   return NULL;
 }
+/* Take w out, if it is still in: one step however many wait, since a
+   channel can be what every task of a server waits on. */
 W_RT void w_chq_remove(WChWait **h, WChWait **t, WChWait *w) {
-  WChWait *prev = NULL;
-  for (WChWait *p = *h; p; prev = p, p = p->next)
-    if (p == w) {
-      if (prev) prev->next = p->next; else *h = p->next;
-      if (*t == p) *t = prev;
-      return;
-    }
+  if (!w->queued) return;
+  w->queued = 0;
+  if (w->prev) w->prev->next = w->next; else *h = w->next;
+  if (w->next) w->next->prev = w->prev; else *t = w->prev;
 }
 
 /* Wake the task of a waiter taken off a channel, or cancel the group it
@@ -3404,7 +3407,7 @@ W_RT int w_select(WSelOp *ops, int n, int has_default, const char *where) {
       if (!tm.f || at < tm.at) { tm.at = at; tm.f = me; tm.sel = &sel; tm.idx = i; }
       continue;
     }
-    ws[i].f = me; ws[i].val = ops[i].val; ws[i].ok = 0; ws[i].sel = &sel; ws[i].idx = i; ws[i].g = NULL;
+    ws[i].f = me; ws[i].val = ops[i].val; ws[i].ok = 0; ws[i].sel = &sel; ws[i].idx = i; ws[i].g = NULL; ws[i].queued = 0;
     if (ops[i].send) w_chq_push(&ops[i].c->sq, &ops[i].c->sq_t, &ws[i]);
     else w_chq_push(&ops[i].c->rq, &ops[i].c->rq_t, &ws[i]);
   }

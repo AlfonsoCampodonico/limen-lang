@@ -1366,7 +1366,7 @@ struct WTask {
    the others then skip those waiters as stale. With g, it is not a task but
    `group g until ch.recv()`: whoever claims it cancels the group
    (w_ch_wake). */
-typedef struct WChWait { WFiber *f; void *val; int ok; struct WChWait *next; WSel *sel; int idx; WGroup *g; } WChWait;
+typedef struct WChWait { WFiber *f; void *val; int ok; struct WChWait *next; WSel *sel; int idx; WGroup *g; struct WChWait *prev; int queued; } WChWait;
 struct WGroup {
   int64_t rc; pthread_mutex_t mu; int64_t pending;
   WFiber *waiter; WSel *wtok;           /* the task joining it, and its wait token */
