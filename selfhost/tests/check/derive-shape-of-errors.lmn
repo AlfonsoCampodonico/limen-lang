@@ -1,0 +1,30 @@
+// E0133: a `shape.of()` whose type is unknown, a type parameter, or has
+// no shape.
+use shape
+
+struct Plain {
+    n: Int,
+}
+
+@derive(shape)
+struct G[T] {
+    x: T,
+}
+
+fn generic[T](x: T) -> shape.Of[T] {
+    shape.of()
+}
+
+fn inside[T](x: T) -> shape.Of[List[T]] {
+    shape.of()
+}
+
+fn main(root: Root) {
+    let a = shape.of()
+    let b: shape.Of[Plain] = shape.of()
+    let c: shape.Of[List[Plain]] = shape.of()
+    let d: shape.Of[fn(Int) -> Int] = shape.of()
+    let e: shape.Of[G[Fs]] = shape.of()
+    let f = shape.of
+    let g: shape.Of[G[Plain]] = shape.of()
+}

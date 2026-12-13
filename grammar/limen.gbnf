@@ -113,7 +113,7 @@ vaf      ::= sp1 vnum
 vafd     ::= vaf ad? | ad vaf?
 conv     ::= "@encode" | "@decode"
 der      ::= "@derive(" ws dname (isep dname)* (ws ",")? ws ")"
-dname    ::= "eq" | "ord" | "hash" | "show" | "default"
+dname    ::= "eq" | "ord" | "hash" | "show" | "default" | "shape"
 asep     ::= sp1 | sp "\n" ws
 
 # ---------- types ----------

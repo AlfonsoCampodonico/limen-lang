@@ -1,0 +1,11 @@
+// A `@derive(shape)` in a program that does not use the shape module is
+// checked, and writes nothing.
+@derive(shape, show)
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+fn main(root: Root) {
+    root.stdout.print(Point { x: 1, y: 2 }.to_str())
+}

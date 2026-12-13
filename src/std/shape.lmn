@@ -1,0 +1,367 @@
+// Shapes: what a type is made of, as a value a library can walk.
+//
+// `@derive(shape)` on a struct or an enum makes the compiler write one
+// function for it, which returns an `Of[T]`: the type's description, a
+// function from a value to a `Value`, and one back. `shape.of()` gives the
+// `Of[T]` of the type expected where it is written:
+//
+//     @derive(shape)
+//     pub struct User { name: Str, age: Option[Int] @key("years") }
+//
+//     let text = table.write(users, shape.of())
+//
+// A library takes one as an ordinary argument and needs nothing from the
+// compiler:
+//
+//     pub fn write[T](rows: List[T], s: shape.Of[T]) -> Str
+//
+// A `Value` is data and nothing else: a type that holds a capability, a
+// function, a channel or a `dyn` value cannot derive `shape`, so no
+// authority passes through one. `limen derive FILE` prints the functions.
+
+// The shape of `T`: its description, `to`, which takes a value apart, and
+// `from`, which builds one, or says what does not fit.
+pub struct Of[T] {
+    ty: Type,
+    to: fn(T) -> Value,
+    from: fn(Value) -> Result[T, Str],
+}
+
+// A type's description. The five plain types end in `Type`, since `Int`,
+// `Float`, `Bool`, `Str` and `Bytes` are a `Value`'s variants. `Fixed` names an integer type of a fixed size
+// (`"Int32"`, `"UInt8"`). `List` and `Option` hold their one item's type,
+// `Map` its key's and its value's, `Tuple` its items'. A struct has its
+// name and fields, an enum its name and variants, in declaration order.
+pub enum Type {
+    IntType,
+    FloatType,
+    BoolType,
+    StrType,
+    BytesType,
+    Fixed(Str),
+    List(List[Type]),
+    Option(List[Type]),
+    Map(List[Type]),
+    Tuple(List[Type]),
+    Struct(Str, List[Field]),
+    Enum(Str, List[Case]),
+}
+
+// A field of a struct: its name, its key (its `@key`, or its name) and
+// its type.
+pub struct Field {
+    name: Str,
+    key: Str,
+    ty: Type,
+}
+
+// A variant of an enum: its name and the types of what it holds.
+pub struct Case {
+    name: Str,
+    payload: List[Type],
+}
+
+// A value taken apart. `Null` is an Option's `None`, and its `Some(x)` is
+// `x` itself, so `Some(None)` reads back as `None`. Every integer type is
+// an `Int`. A list is `Items`, a map `Items` of `Items([key, value])`, a
+// struct or a tuple `Fields` in declaration order, an enum `Variant` with
+// the variant's index and what it holds.
+pub enum Value {
+    Null,
+    Bool(Bool),
+    Int(Int),
+    Float(Float),
+    Str(Str),
+    Bytes(Bytes),
+    Items(List[Value]),
+    Fields(List[Value]),
+    Variant(Int, List[Value]),
+}
+
+// The shape of the type expected where this is written, a struct or an
+// enum with `@derive(shape)` or a type made of them: `let s: shape.Of[User]
+// = shape.of()`, or an argument. The compiler puts the type's own function
+// in its place (E0133 where the type is not known); this body never runs.
+pub fn of[T]() -> Of[T] {
+    panic("shape.of: the compiler writes this for each type")
+}
+
+// What a `Value` is, for messages.
+pub fn kind(v: Value) -> Str {
+    match v {
+        Value.Null => "null",
+        Value.Bool(_) => "a Bool",
+        Value.Int(_) => "an Int",
+        Value.Float(_) => "a Float",
+        Value.Str(_) => "a Str",
+        Value.Bytes(_) => "Bytes",
+        Value.Items(_) => "items",
+        Value.Fields(_) => "fields",
+        Value.Variant(_, _) => "a variant",
+    }
+}
+
+// A type as Limen writes it: `List[Option[Int]]`, `User`.
+pub fn name(t: Type) -> Str {
+    match t {
+        Type.IntType => "Int",
+        Type.FloatType => "Float",
+        Type.BoolType => "Bool",
+        Type.StrType => "Str",
+        Type.BytesType => "Bytes",
+        Type.Fixed(n) => n,
+        Type.List(ts) => "List[" + ts.map(name).join(", ") + "]",
+        Type.Option(ts) => "Option[" + ts.map(name).join(", ") + "]",
+        Type.Map(ts) => "Map[" + ts.map(name).join(", ") + "]",
+        Type.Tuple(ts) => "(" + ts.map(name).join(", ") + ")",
+        Type.Struct(n, _) => n,
+        Type.Enum(n, _) => n,
+    }
+}
+
+fn wrong(want: Str, v: Value) -> Str {
+    "shape: expected {want}, found {kind(v)}"
+}
+
+pub fn int() -> Of[Int] {
+    Of {
+        ty: Type.IntType,
+        to: |x: Int| Value.Int(x),
+        from: |v: Value| match v {
+            Value.Int(n) => Ok(n),
+            _ => Err(wrong("an Int", v)),
+        },
+    }
+}
+
+pub fn float() -> Of[Float] {
+    Of {
+        ty: Type.FloatType,
+        to: |x: Float| Value.Float(x),
+        from: |v: Value| match v {
+            Value.Float(x) => Ok(x),
+            _ => Err(wrong("a Float", v)),
+        },
+    }
+}
+
+pub fn bool() -> Of[Bool] {
+    Of {
+        ty: Type.BoolType,
+        to: |x: Bool| Value.Bool(x),
+        from: |v: Value| match v {
+            Value.Bool(b) => Ok(b),
+            _ => Err(wrong("a Bool", v)),
+        },
+    }
+}
+
+pub fn str() -> Of[Str] {
+    Of {
+        ty: Type.StrType,
+        to: |x: Str| Value.Str(x),
+        from: |v: Value| match v {
+            Value.Str(s) => Ok(s),
+            _ => Err(wrong("a Str", v)),
+        },
+    }
+}
+
+pub fn bytes() -> Of[Bytes] {
+    Of {
+        ty: Type.BytesType,
+        to: |x: Bytes| Value.Bytes(x),
+        from: |v: Value| match v {
+            Value.Bytes(b) => Ok(b),
+            _ => Err(wrong("Bytes", v)),
+        },
+    }
+}
+
+// The fixed-size integers: each is an `Int` as a `Value`, and reading one
+// back refuses an `Int` the type cannot hold.
+fn sized(v: Value, what: Str, low: Int, high: Int) -> Result[Int, Str] {
+    match v {
+        Value.Int(n) if n >= low && n <= high => Ok(n),
+        Value.Int(n) => Err("shape: {n} does not fit in {what}"),
+        _ => Err(wrong("an Int", v)),
+    }
+}
+
+pub fn int8() -> Of[Int8] {
+    Of { ty: Type.Fixed("Int8"), to: |x: Int8| Value.Int(x.to_int()), from: |v: Value| Ok((sized(v, "Int8", -128, 127)?).to_int8()) }
+}
+
+pub fn int16() -> Of[Int16] {
+    Of { ty: Type.Fixed("Int16"), to: |x: Int16| Value.Int(x.to_int()), from: |v: Value| Ok((sized(v, "Int16", -32768, 32767)?).to_int16()) }
+}
+
+pub fn int32() -> Of[Int32] {
+    Of { ty: Type.Fixed("Int32"), to: |x: Int32| Value.Int(x.to_int()), from: |v: Value| Ok((sized(v, "Int32", -2147483648, 2147483647)?).to_int32()) }
+}
+
+pub fn uint8() -> Of[UInt8] {
+    Of { ty: Type.Fixed("UInt8"), to: |x: UInt8| Value.Int(x.to_int()), from: |v: Value| Ok((sized(v, "UInt8", 0, 255)?).to_uint8()) }
+}
+
+pub fn uint16() -> Of[UInt16] {
+    Of { ty: Type.Fixed("UInt16"), to: |x: UInt16| Value.Int(x.to_int()), from: |v: Value| Ok((sized(v, "UInt16", 0, 65535)?).to_uint16()) }
+}
+
+pub fn uint32() -> Of[UInt32] {
+    Of { ty: Type.Fixed("UInt32"), to: |x: UInt32| Value.Int(x.to_int()), from: |v: Value| Ok((sized(v, "UInt32", 0, 4294967295)?).to_uint32()) }
+}
+
+// A `UInt64` above the largest `Int` is the `Int` of the same bits.
+pub fn uint64() -> Of[UInt64] {
+    Of {
+        ty: Type.Fixed("UInt64"),
+        to: |x: UInt64| Value.Int(x.to_int()),
+        from: |v: Value| match v {
+            Value.Int(n) => Ok(n.to_uint64()),
+            _ => Err(wrong("an Int", v)),
+        },
+    }
+}
+
+pub fn list[T](item: Of[T]) -> Of[List[T]] {
+    Of {
+        ty: Type.List([item.ty]),
+        to: |xs: List[T]| Value.Items(xs.map(item.to)),
+        from: |v: Value| match v {
+            Value.Items(vs) => {
+                let mut out: List[T] = []
+                for x in vs {
+                    out.push((item.from)(x)?)
+                }
+                Ok(out)
+            },
+            _ => Err(wrong("items", v)),
+        },
+    }
+}
+
+pub fn option[T](item: Of[T]) -> Of[Option[T]] {
+    Of {
+        ty: Type.Option([item.ty]),
+        to: |x: Option[T]| match x {
+            Some(y) => (item.to)(y),
+            None => Value.Null,
+        },
+        from: |v: Value| match v {
+            Value.Null => Ok(None),
+            _ => Ok(Some((item.from)(v)?)),
+        },
+    }
+}
+
+// A map is its entries in order, each `Items([key, value])`.
+pub fn map_of[K: Key, V](key: Of[K], value: Of[V]) -> Of[Map[K, V]] {
+    Of {
+        ty: Type.Map([key.ty, value.ty]),
+        to: |m: Map[K, V]| Value.Items(m.entries().map(|e: (K, V)| Value.Items([(key.to)(e.0), (value.to)(e.1)]))),
+        from: |v: Value| match v {
+            Value.Items(vs) => {
+                let mut out: Map[K, V] = map()
+                for x in vs {
+                    match x {
+                        Value.Items([k, y]) => {
+                            out[(key.from)(k)?] = (value.from)(y)?
+                        },
+                        _ => {
+                            return Err(wrong("a key and a value", x))
+                        },
+                    }
+                }
+                Ok(out)
+            },
+            _ => Err(wrong("items", v)),
+        },
+    }
+}
+
+// A field of a struct's description.
+pub fn field(name: Str, key: Str, ty: Type) -> Field {
+    Field { name, key, ty }
+}
+
+// A variant of an enum's description.
+pub fn case(name: Str, payload: List[Type]) -> Case {
+    Case { name, payload }
+}
+
+// The `n` values of a struct or a tuple, or what `v` is in their place.
+pub fn fields(v: Value, n: Int) -> Result[List[Value], Str] {
+    match v {
+        Value.Fields(vs) if vs.len() == n => Ok(vs),
+        Value.Fields(vs) => Err("shape: expected {n} fields, found {vs.len()}"),
+        _ => Err(wrong("fields", v)),
+    }
+}
+
+// The index of an enum's variant and what it holds; `holds` is how many
+// values each variant of the enum holds, in declaration order.
+pub fn variant_of(v: Value, holds: List[Int]) -> Result[(Int, List[Value]), Str] {
+    match v {
+        Value.Variant(i, vs) if i >= 0 && i < holds.len() => if vs.len() == holds[i] {
+            Ok((i, vs))
+        } else {
+            Err("shape: variant {i} holds {holds[i]} values, found {vs.len()}")
+        },
+        Value.Variant(i, _) => Err("shape: no variant {i}, of {holds.len()}"),
+        _ => Err(wrong("a variant", v)),
+    }
+}
+
+// Tuples of two, three and four items: `Fields`, in order.
+pub fn tuple2[A, B](a: Of[A], b: Of[B]) -> Of[(A, B)] {
+    Of {
+        ty: Type.Tuple([a.ty, b.ty]),
+        to: |x: (A, B)| Value.Fields([(a.to)(x.0), (b.to)(x.1)]),
+        from: |v: Value| {
+            let f = fields(v, 2)?
+            Ok(((a.from)(f[0])?, (b.from)(f[1])?))
+        },
+    }
+}
+
+pub fn tuple3[A, B, C](a: Of[A], b: Of[B], c: Of[C]) -> Of[(A, B, C)] {
+    Of {
+        ty: Type.Tuple([a.ty, b.ty, c.ty]),
+        to: |x: (A, B, C)| Value.Fields([(a.to)(x.0), (b.to)(x.1), (c.to)(x.2)]),
+        from: |v: Value| {
+            let f = fields(v, 3)?
+            Ok(((a.from)(f[0])?, (b.from)(f[1])?, (c.from)(f[2])?))
+        },
+    }
+}
+
+pub fn tuple4[A, B, C, D](a: Of[A], b: Of[B], c: Of[C], d: Of[D]) -> Of[(A, B, C, D)] {
+    Of {
+        ty: Type.Tuple([a.ty, b.ty, c.ty, d.ty]),
+        to: |x: (A, B, C, D)| Value.Fields([(a.to)(x.0), (b.to)(x.1), (c.to)(x.2), (d.to)(x.3)]),
+        from: |v: Value| {
+            let f = fields(v, 4)?
+            Ok(((a.from)(f[0])?, (b.from)(f[1])?, (c.from)(f[2])?, (d.from)(f[3])?))
+        },
+    }
+}
+
+// A `Result` is the enum it is: `Ok` is variant 0, `Err` variant 1.
+pub fn result[T, E](ok: Of[T], err: Of[E]) -> Of[Result[T, E]] {
+    Of {
+        ty: Type.Enum("Result", [case("Ok", [ok.ty]), case("Err", [err.ty])]),
+        to: |x: Result[T, E]| match x {
+            Ok(y) => Value.Variant(0, [(ok.to)(y)]),
+            Err(e) => Value.Variant(1, [(err.to)(e)]),
+        },
+        from: |v: Value| {
+            let p = variant_of(v, [1, 1])?
+            if p.0 == 0 {
+                Ok(Ok((ok.from)(p.1[0])?))
+            } else {
+                Ok(Err((err.from)(p.1[0])?))
+            }
+        },
+    }
+}
