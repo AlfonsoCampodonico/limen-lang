@@ -12,13 +12,15 @@
    built from the helpers at the end of json.lmn; for a type that holds
    itself also `json.step$N`, its decoder a step at a time. Each use is pointed at a wrapper,
    `json.encode$N` or `json.decode$N`, and the program is checked again with
-   the new functions, so the interpreter and the C backend run them as any
+   the new functions, so the C backend and `limen eval` run them as any
    other code. `$` cannot be written in source, so the names are the
    compiler's own.
 
    The type must be known where `encode` or `decode` is used: a type
-   parameter is E0212, since the interpreter does not instantiate generic
-   functions. Types that have no JSON form (capabilities, functions,
+   parameter is E0212, since this pass runs on the checked program, before
+   lowering instantiates generic functions, and there the type is still a
+   name. `shape.of()` (Deriving) is the way through a generic function: a
+   `shape.Of[T]` is a value, passed like any other. Types that have no JSON form (capabilities, functions,
    channels, `Bytes`, arrays, maps without `Str` keys, `dyn` values, `()`)
    are E0212 too, naming where in the type they are.
 
@@ -44,7 +46,11 @@
    encoder, and its decoder the representation's decoder, then the
    `@decode` function (`through` in json.lmn, yaml.lmn and the row
    modules, which puts the error where it happened). A direction without
-   its function is E0212 where it is used. *)
+   its function is E0212 where it is used.
+
+   `shape.of()` and `default()` are settled here too: each use is pointed at
+   the function `@derive(shape)` or `@derive(default)` wrote for the type
+   expected there (Deriving), E0133 when there is none. *)
 open Ast
 open Types
 
@@ -1195,7 +1201,7 @@ let rec concrete t =
    them. [json], [yaml],
    [toml], [rows], [proto] and [grpc] are those modules' names here, when
    loaded. *)
-let expand ?json ?yaml ?toml ?(rows = []) ?proto ?grpc ?(convs = Hashtbl.create 1) (items : item list) : (item list * Diag.t list) option =
+let expand ?json ?yaml ?toml ?(rows = []) ?proto ?grpc ?shape ?(convs = Hashtbl.create 1) (items : item list) : (item list * Diag.t list) option =
   begin
     let structs = Hashtbl.create 16 and enums = Hashtbl.create 16 in
     (* the prelude's types too: Result is an enum like any other *)
@@ -1457,8 +1463,57 @@ let expand ?json ?yaml ?toml ?(rows = []) ?proto ?grpc ?(convs = Hashtbl.create 
     (* the functions `@derive(default)` wrote (Deriving) *)
     let fns = Hashtbl.create 64 in
     List.iter (function IFn d -> Hashtbl.replace fns d.fn_name () | _ -> ()) items;
+    (* `shape.of()` (Deriving): the types `@derive(shape)` reads, the
+       functions written for the uses whose type is made of others, by the
+       type, and those functions *)
+    let shape_tables = Deriving.tables (Prelude.items () @ items) in
+    let shape_fns : (string, string) Hashtbl.t = Hashtbl.create 8 in
+    let shape_out = ref [] in
     let visit (e : expr) =
       match e.edesc with
+      | EVar n when (match shape with Some q -> n = q ^ ".of" | None -> false) -> (
+        (* `shape.of()`: pointed at the function of the type expected there,
+           `shape$User`, or at one written here that makes the shape from
+           those, `shape.of$1` for a `List[User]` *)
+        found := true;
+        let q = Option.get shape in
+        let sp = e.espan in
+        let te d = { tdesc = d; tspan = sp } in
+        let problem msg note = js.diags <- Diag.make "E0133" sp msg ~notes:[ note ] :: js.diags in
+        let say = "say the type: `let s: shape.Of[User] = shape.of()`" in
+        let rec as_written t =
+          match repr t with
+          | TUnit -> te TyUnit
+          | TList a -> te (TyName ("List", [ as_written a ]))
+          | TMap (k, v) -> te (TyName ("Map", [ as_written k; as_written v ]))
+          | TNamed (n, args) -> te (TyName (n, List.map as_written args))
+          | t -> te (TyName (show t, []))
+        in
+        match (match e.einst with [ (_, t) ] -> repr t | _ -> TErr) with
+        | TParam p -> problem (sprintf "`shape.of()` needs to know the type it describes here, and it is the type parameter `%s`" p) say
+        | t when not (concrete t) -> problem "`shape.of()` needs to know the type it describes here, and it is not known yet" say
+        | TErr -> problem "`shape.of()` needs to know the type it describes here, and it is not known yet" say
+        | t -> (
+          match Deriving.shape_of shape_tables ~q ~params:[] sp (as_written t) with
+          | Error (Deriving.Underived u) ->
+            problem (sprintf "`shape.of()` has no shape for `%s`: `%s` has no `@derive(shape)`" (show t) u) (sprintf "add it where `%s` is declared: `@derive(shape)`" u)
+          | Error _ ->
+            problem (sprintf "`shape.of()` has no shape for `%s`" (show t))
+              "a shape is made of numbers, text, bytes, lists, maps, options, results, tuples of up to four items, and structs and enums that have `@derive(shape)`"
+          | Ok { edesc = ECall ({ edesc = EVar f; _ }, []); _ } -> e.edesc <- EVar f; e.einst <- []
+          | Ok made ->
+            let key = show t in
+            let w =
+              match Hashtbl.find_opt shape_fns key with
+              | Some w -> w
+              | None ->
+                let w = sprintf "%s.of$%d" q (Hashtbl.length shape_fns + 1) in
+                Hashtbl.replace shape_fns key w;
+                shape_out := fn_item w sp [] (te (TyName (q ^ ".Of", [ as_written t ]))) { stmts = []; tail = Some made; bspan = sp } :: !shape_out;
+                w
+            in
+            e.edesc <- EVar w;
+            e.einst <- []))
       | EVar "default" when (match e.einst with [ ("$default", _) ] -> true | _ -> false) -> (
         (* `default()`: pointed at the function of the type expected there *)
         found := true;
@@ -1561,6 +1616,6 @@ let expand ?json ?yaml ?toml ?(rows = []) ?proto ?grpc ?(convs = Hashtbl.create 
     if not !found then None
     else
       Some
-        ( items @ List.rev js.out @ List.rev ys.out @ List.rev ts.out @ List.concat_map (fun st -> List.rev st.out) rgs @ List.rev ps.out,
+        ( items @ List.rev js.out @ List.rev ys.out @ List.rev ts.out @ List.concat_map (fun st -> List.rev st.out) rgs @ List.rev ps.out @ List.rev !shape_out,
           List.rev js.diags @ List.concat_map (fun st -> List.rev st.diags) rgs )
   end

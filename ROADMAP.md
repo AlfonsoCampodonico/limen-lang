@@ -424,8 +424,13 @@ of it breaks code, so it can land in a 1.x.
   are promises checked where the type is declared (E0132). `show` writes
   `to_str`, and `default` the value `default()` makes where the type is
   expected (E0133). `limen derive FILE` prints what was written, the same
-  from both compilers. Not done: a library adding its own derive, and
-  macros.
+  from both compilers. A library adds its own conversion without a
+  derive of its own: `@derive(shape)` writes the type's shape, a
+  `shape.Of[T]` (its description, a function to a `shape.Value` and one
+  back), `shape.of()` gives it where the type is expected, and the
+  library is generic Limen over it (examples/table.lmn writes and reads
+  CSV rows of any struct). Not done: the shape of a type that holds
+  itself, attributes of a library's own on fields, and macros.
 - `limen lint`. Checks the type checker does not make: results and
   variables never used, a capability passed and never used, copies that
   could be borrows, needless `clone`s, a `match` that a `?` would say,

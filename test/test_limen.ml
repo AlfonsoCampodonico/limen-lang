@@ -20214,7 +20214,7 @@ fn make() -> Point {
    out "derive-default-own" "fn default() -> Int {\n    3\n}\n\nfn main(root: Root) {\n    let n: Int = default()\n    root.stdout.print(\"{n}\")\n}\n" "3\n";
    (* the attribute itself: E0131, E0128, E0126, E0127 *)
    says "derive-unknown" "@derive(eq, shw)\nstruct A {\n    x: Int,\n}\nfn main() {}\n" "E0131" "did you mean `show`?";
-   says "derive-unknown-names" "@derive(clone)\nenum A {\n    X,\n}\nfn main() {}\n" "E0131" "`@derive` takes `eq`, `ord`, `hash`, `show` and `default`";
+   says "derive-unknown-names" "@derive(clone)\nenum A {\n    X,\n}\nfn main() {}\n" "E0131" "`@derive` takes `eq`, `ord`, `hash`, `show`, `default` and `shape`";
    says "derive-name-twice" "@derive(eq, eq)\nstruct A {\n    x: Int,\n}\nfn main() {}\n" "E0128" "`@derive` names `eq` twice";
    says "derive-empty" "@derive()\nstruct A {\n    x: Int,\n}\nfn main() {}\n" "E0128" "`@derive` takes the names";
    says "derive-bare" "@derive\nstruct A {\n    x: Int,\n}\nfn main() {}\n" "E0128" "`@derive` takes the names";
@@ -20259,6 +20259,202 @@ fn make() -> Point {
    says "default-option" "fn main(root: Root) {\n    let r: Option[Int] = default()\n    root.stdout.print(\"{r}\")\n}\n" "E0133" "`default()` has no value for `Option[Int]`";
    says "default-args" "@derive(default)\nstruct P {\n    n: Int,\n}\n\nfn main(root: Root) {\n    let p: P = default(1)\n    root.stdout.print(\"{p}\")\n}\n" "E0107" "`default` takes no arguments";
    ok "derive-explained" (List.for_all (fun c -> List.mem_assoc c Diag.explanations) [ "E0131"; "E0132"; "E0133" ]) "no explanation";
+   (* `@derive(shape)` (SPEC 4, and `shape` in SPEC 19): the compiler
+      writes a function that gives the type's `shape.Of`, `shape.of()`
+      reaches it by the type expected, and a library is generic code over
+      it *)
+   (let types = {|use shape
+
+@derive(shape)
+pub struct User {
+    name: Str,
+    age: Option[Int] @key("years"),
+}
+
+@derive(shape, eq)
+struct Box[T] {
+    item: T,
+    n: Int32,
+}
+
+@derive(shape)
+enum Pet {
+    Cat,
+    Dog(Str, Int),
+    Fish(User),
+    Many(List[Box[User]]),
+}
+
+@derive(shape)
+struct Pair[K: Key, V] {
+    both: Map[K, V],
+    x: (K, V),
+    v: Result[V, Str],
+    f: Float,
+}
+
+@derive(shape)
+struct Empty {}
+
+@derive(shape)
+enum One {
+    Only(Empty),
+}
+
+fn round[T](x: T, s: shape.Of[T]) -> Result[T, Str] {
+    (s.from)((s.to)(x))
+}
+
+fn describe(t: shape.Type) -> Str {
+    match t {
+        shape.Struct(n, fs) => n + "(" + fs.map(|f| "{f.name}/{f.key}: {shape.name(f.ty)}").join(", ") + ")",
+        shape.Enum(n, cs) => n + "(" + cs.map(|c| c.name + "[" + c.payload.map(shape.name).join(", ") + "]").join(" | ") + ")",
+        _ => shape.name(t),
+    }
+}
+
+|} in
+    let main body = types ^ "fn main(root: Root) {\n    let out = root.stdout\n" ^ body ^ "}\n" in
+    out "derive-shape-struct"
+      (main "    let u = User { name: \"ann\", age: Some(3) }\n    let s: shape.Of[User] = shape.of()\n    out.print(\"{round(u, s)}\")\n    out.print(\"{(s.to)(u)}\")\n    out.print(describe(s.ty))\n")
+      "Ok(User { name: \"ann\", age: Some(3) })\nFields([Str(\"ann\"), Int(3)])\nUser(name/name: Str, age/years: Option[Int])\n";
+    out "derive-shape-generic"
+      (main "    let u = User { name: \"ann\", age: None }\n    out.print(\"{round([Box { item: u, n: 7 }], shape.of())}\")\n    let b: shape.Of[Box[Int]] = shape.of()\n    out.print(\"{(b.to)(Box { item: 1, n: 2 })} {describe(b.ty)}\")\n")
+      "Ok([Box { item: User { name: \"ann\", age: None }, n: 7 }])\nFields([Int(1), Int(2)]) Box(item/item: Int, n/n: Int32)\n";
+    out "derive-shape-enum"
+      (main
+         "    let u = User { name: \"ann\", age: Some(3) }\n    let pets = [Pet.Cat, Pet.Dog(\"rex\", 2), Pet.Fish(u), Pet.Many([Box { item: u, n: 1 }])]\n    let ps: shape.Of[List[Pet]] = shape.of()\n    out.print(\"{(ps.to)(pets)}\")\n    out.print(\"{(ps.from)((ps.to)(pets)) == Ok(pets)}\")\n    let pet: shape.Of[Pet] = shape.of()\n    out.print(describe(pet.ty))\n    out.print(\"{round(One.Only(Empty {}), shape.of())}\")\n")
+      "Items([Variant(0, []), Variant(1, [Str(\"rex\"), Int(2)]), Variant(2, [Fields([Str(\"ann\"), Int(3)])]), Variant(3, [Items([Fields([Fields([Str(\"ann\"), Int(3)]), Int(1)])])])])\ntrue\nPet(Cat[] | Dog[Str, Int] | Fish[User] | Many[List[Box]])\nOk(Only(Empty {  }))\n";
+    out "derive-shape-made"
+      (main
+         "    let p = Pair { both: map([(\"a\", 1)]), x: (\"b\", 2), v: Err(\"no\"), f: 1.5 }\n    out.print(\"{round(p, shape.of())}\")\n    out.print(\"{round(None, shape.option(shape.uint8()))} {round((1, true, \\\"x\\\", 2.5), shape.of())}\")\n    let again: shape.Of[List[Pet]] = shape.of()\n    out.print(shape.name(again.ty))\n")
+      "Ok(Pair { both: {\"a\": 1}, x: (\"b\", 2), v: Err(\"no\"), f: 1.5 })\nOk(None) Ok((1, true, \"x\", 2.5))\nList[Pet]\n";
+    out "derive-shape-refuses"
+      (main
+         "    let s: shape.Of[User] = shape.of()\n    let pet: shape.Of[Pet] = shape.of()\n    out.print(\"{(s.from)(shape.Int(1))}\")\n    out.print(\"{(s.from)(shape.Fields([shape.Str(\\\"bo\\\")]))}\")\n    out.print(\"{(s.from)(shape.Fields([shape.Str(\\\"bo\\\"), shape.Bool(true)]))}\")\n    out.print(\"{(pet.from)(shape.Variant(9, []))}\")\n    out.print(\"{(pet.from)(shape.Variant(1, [shape.Str(\\\"x\\\")]))}\")\n    out.print(\"{(shape.int8().from)(shape.Int(300))}\")\n")
+      "Err(\"shape: expected fields, found an Int\")\nErr(\"shape: expected 2 fields, found 1\")\nErr(\"shape: expected an Int, found a Bool\")\nErr(\"shape: no variant 9, of 4\")\nErr(\"shape: variant 1 holds 2 values, found 1\")\nErr(\"shape: 300 does not fit in Int8\")\n";
+    errs "derive-shape-clean" (main "") [];
+    (* a function that takes a shape holds no authority, and what the
+       compiler wrote is not listed *)
+    (let _, ds, infos = compile "derive-shape-caps" (main "") in
+     let text n = Check.pure_text (List.find (fun (i : Check.fn_info) -> i.name = n) infos) in
+     let written = List.filter (fun (i : Check.fn_info) -> Interp_util.find_sub i.name "shape$" 0 <> None) infos in
+     ok "derive-shape-caps" (ds = [] && text "round" = "pure itself, runs callbacks (via shape.Of.to)" && text "describe" = "pure") (text "round" ^ "; " ^ text "describe");
+     ok "derive-shape-caps-written"
+       (List.length written = 6 && List.for_all (fun (i : Check.fn_info) -> i.caps = [] && String.contains i.name '$') written)
+       (String.concat ", " (List.map (fun (i : Check.fn_info) -> i.name) written))));
+   (* what `limen derive` prints *)
+   (let src =
+      "use shape\n\n@derive(shape)\npub struct User {\n    name: Str,\n    age: Option[Int] @key(\"years\"),\n}\n\n@derive(shape)\nstruct Box[T] {\n    item: T,\n}\n\n@derive(shape)\nenum Pet {\n    Cat,\n    Dog(Str, Box[User]),\n}\n\nfn main(root: Root) {}\n"
+    in
+    let items, ds, _ = compile "derive-shape-shown" src in
+    let want =
+      {|// @derive(shape) on User
+
+// `shape.of()`, where the shape of User is expected
+pub fn shape() -> shape.Of[User] {
+    let name = shape.str()
+    let age = shape.option(shape.int())
+    shape.Of {
+        ty: shape.Struct("User", [shape.field("name", "name", name.ty), shape.field("age", "years", age.ty)]),
+        to: |x: User| shape.Fields([(name.to)(x.name), (age.to)(x.age)]),
+        from: |v: shape.Value| {
+            let f = shape.fields(v, 2)?
+            Ok(User { name: (name.from)(f[0])?, age: (age.from)(f[1])? })
+        },
+    }
+}
+
+// @derive(shape) on Box
+
+// `shape.of()`, where the shape of Box is expected
+fn shape[T](t: shape.Of[T]) -> shape.Of[Box[T]] {
+    let item = t
+    shape.Of {
+        ty: shape.Struct("Box", [shape.field("item", "item", item.ty)]),
+        to: |x: Box[T]| shape.Fields([(item.to)(x.item)]),
+        from: |v: shape.Value| {
+            let f = shape.fields(v, 1)?
+            Ok(Box { item: (item.from)(f[0])? })
+        },
+    }
+}
+
+// @derive(shape) on Pet
+
+// `shape.of()`, where the shape of Pet is expected
+fn shape() -> shape.Of[Pet] {
+    let v1_0 = shape.str()
+    let v1_1 = shape.of()
+    shape.Of {
+        ty: shape.Enum("Pet", [shape.case("Cat", []), shape.case("Dog", [v1_0.ty, v1_1.ty])]),
+        to: |x: Pet| match x {
+            Pet.Cat => shape.Variant(0, []),
+            Pet.Dog(a0, a1) => shape.Variant(1, [(v1_0.to)(a0), (v1_1.to)(a1)]),
+        },
+        from: |v: shape.Value| {
+            let p = shape.variant_of(v, [0, 2])?
+            match p.0 {
+                0 => Ok(Pet.Cat),
+                _ => Ok(Pet.Dog((v1_0.from)(p.1[0])?, (v1_1.from)(p.1[1])?)),
+            }
+        },
+    }
+}
+|}
+    in
+    let got = Deriving.shown "derive-shape-shown.lmn" items in
+    ok "derive-shape-shown" (ds = [] && got = want) got;
+    (* without the shape module nothing is written, and the type is still checked *)
+    let unused = "@derive(shape, show)\nstruct P {\n    x: Int,\n}\n\nfn main(root: Root) {\n    root.stdout.print(P { x: 1 }.to_str())\n}\n" in
+    let items, ds, _ = compile "derive-shape-unused" unused in
+    ok "derive-shape-unused"
+      (ds = [] && Interp_util.find_sub (Deriving.shown "derive-shape-unused.lmn" items) "// shape: nothing written (the program does not use the shape module)" 0 <> None)
+      (Deriving.shown "derive-shape-unused.lmn" items);
+    out "derive-shape-unused-runs" unused "P { x: 1 }\n";
+    says "derive-shape-unused-checked" "@derive(shape)\nstruct H {\n    out: Stdout,\n}\nfn main() {}\n" "E0132" "`@derive(shape)` on `H`: field `out` has no shape");
+   (* names of the type's own that the written function also uses *)
+   out "derive-shape-names"
+     "use shape\n\n@derive(shape, eq)\nstruct Odd[X, V] {\n    x: X,\n    v: V,\n    f: Int,\n    t: Str,\n    shape: Bool,\n}\n\nfn main(root: Root) {\n    let o = Odd { x: 1, v: \"v\", f: 2, t: \"t\", shape: true }\n    let s: shape.Of[Odd[Int, Str]] = shape.of()\n    root.stdout.print(\"{(s.from)((s.to)(o)) == Ok(o)} {(s.to)(o)}\")\n}\n"
+     "true Fields([Int(1), Str(\"v\"), Int(2), Str(\"t\"), Bool(true)])\n";
+   (* in a module, the shape's function is the module's, and a library in
+      another module reaches it through `shape.of()` alone *)
+   (let models = "use shape\n\n@derive(shape, eq)\npub struct Size {\n    w: Int,\n    h: Int,\n}\n\n@derive(shape, eq)\npub enum Kind {\n    Small,\n    Sized(Size),\n}\n" in
+    let lib = "use shape\n\npub fn count[T](x: T, s: shape.Of[T]) -> Int {\n    leaves((s.to)(x))\n}\n\nfn leaves(v: shape.Value) -> Int {\n    match v {\n        shape.Items(vs) | shape.Fields(vs) | shape.Variant(_, vs) => vs.map(leaves).sum(),\n        _ => 1,\n    }\n}\n" in
+    out "derive-shape-modules" ~modules:[ ("models", models); ("lib", lib) ]
+      "use shape\nuse models\nuse lib\n\n@derive(shape)\nstruct Win {\n    size: models.Size,\n    kinds: List[models.Kind],\n}\n\nfn main(root: Root) {\n    let w = Win { size: models.Size { w: 1, h: 2 }, kinds: [models.Small, models.Sized(models.Size { w: 3, h: 4 })] }\n    let s: shape.Of[Win] = shape.of()\n    root.stdout.print(\"{lib.count(w, shape.of())} {lib.count(models.Small, shape.of())} {shape.name(s.ty)}\")\n}\n"
+      "4 0 Win\n");
+   (* a module of the program's own named `shape` is the program's; the
+      standard library's is `std/shape`, and nothing is written for it *)
+   out "derive-shape-own-module" ~modules:[ ("shape", "pub fn of() -> Int {\n    7\n}\n") ]
+     "use shape\n\n@derive(shape)\nstruct P {\n    x: Int,\n}\n\nfn main(root: Root) {\n    root.stdout.print(\"{shape.of()} {P { x: 1 }}\")\n}\n" "7 P { x: 1 }\n";
+   (* E0132: a type that cannot have a shape *)
+   says "derive-shape-cap" "@derive(shape)\nstruct A {\n    f: Fs,\n}\nfn main() {}\n" "E0132" "`@derive(shape)` on `A`: field `f` has no shape";
+   says "derive-shape-cap-why" "@derive(shape)\nstruct A {\n    f: Fs,\n}\nfn main() {}\n" "E0132" "`Fs` has no shape: a shape is data";
+   says "derive-shape-fn" "@derive(shape)\nstruct A {\n    f: fn(Int) -> Int,\n}\nfn main() {}\n" "E0132" "`fn(Int) -> Int` has no shape";
+   says "derive-shape-dyn" "interface Show {\n    fn show(self) -> Str\n}\n\n@derive(shape)\nenum E {\n    X,\n    Y(Int, dyn Show),\n}\nfn main() {}\n" "E0132" "`@derive(shape)` on `E`: variant `Y` has no shape";
+   says "derive-shape-deep" "@derive(shape)\nstruct A {\n    m: Map[Str, List[Option[Net]]],\n}\nfn main() {}\n" "E0132" "`Net` has no shape";
+   says "derive-shape-arg" "@derive(shape)\nstruct G[T] {\n    x: T,\n}\n\n@derive(shape)\nstruct A {\n    g: G[Net],\n}\nfn main() {}\n" "E0132" "`@derive(shape)` on `A`: field `g` has no shape";
+   says "derive-shape-underived" "struct Plain {\n    n: Int,\n}\n\n@derive(shape)\nstruct A {\n    p: Plain,\n}\nfn main() {}\n" "E0132" "`Plain` has no `@derive(shape)`";
+   says "derive-shape-unit" "@derive(shape)\nstruct A {\n    u: (),\n}\nfn main() {}\n" "E0132" "`()` has no shape";
+   says "derive-shape-array" "@derive(shape)\nstruct A {\n    a: Array[Int, 3],\n}\nfn main() {}\n" "E0132" "field `a` has no shape";
+   says "derive-shape-tuple5" "@derive(shape)\nstruct A {\n    t: (Int, Int, Int, Int, Int),\n}\nfn main() {}\n" "E0132" "field `t` has no shape";
+   says "derive-shape-self" "@derive(shape)\nstruct Tree {\n    kids: List[Tree],\n}\nfn main() {}\n" "E0132" "`@derive(shape)` on `Tree`: field `kids` holds a `Tree` again";
+   says "derive-shape-self-why" "@derive(shape)\nstruct Tree {\n    kids: List[Tree],\n}\nfn main() {}\n" "E0132" "a type that holds itself, directly or through other types, has no shape";
+   says "derive-shape-self-enum" "@derive(shape)\nstruct G[T] {\n    x: T,\n}\n\n@derive(shape)\nenum Loop {\n    End,\n    More(G[Loop]),\n}\nfn main() {}\n" "E0132" "variant `More` holds a `Loop` again";
+   errs "derive-shape-mutual" "@derive(shape)\nstruct P {\n    q: Option[Q],\n}\n\n@derive(shape)\nstruct Q {\n    p: List[P],\n}\nfn main() {}\n" [ "E0132"; "E0132" ];
+   (* one broken shape is reported where it is, not again where it is used *)
+   errs "derive-shape-once" "@derive(shape)\nstruct Tree {\n    kids: List[Tree],\n}\n\n@derive(shape)\nstruct A {\n    f: Fs,\n}\n\n@derive(shape)\nstruct O {\n    t: Tree,\n    a: A,\n}\nfn main() {}\n" [ "E0132"; "E0132" ];
+   (* E0133: `shape.of()` *)
+   says "shape-of-unknown" "use shape\n\nfn main(root: Root) {\n    let s = shape.of()\n}\n" "E0133" "`shape.of()` needs to know the type it describes here, and it is not known yet";
+   says "shape-of-param" "use shape\n\nfn gen[T](x: T) -> shape.Of[T] {\n    shape.of()\n}\nfn main() {}\n" "E0133" "it is the type parameter `T`";
+   says "shape-of-param-inside" "use shape\n\nfn gen[T](x: T) -> shape.Of[List[T]] {\n    shape.of()\n}\nfn main() {}\n" "E0133" "it is not known yet";
+   says "shape-of-underived" "use shape\n\nstruct Plain {\n    n: Int,\n}\n\nfn main(root: Root) {\n    let s: shape.Of[List[Plain]] = shape.of()\n}\n" "E0133" "`shape.of()` has no shape for `List[Plain]`: `Plain` has no `@derive(shape)`";
+   says "shape-of-underived-fix" "use shape\n\nstruct Plain {\n    n: Int,\n}\n\nfn main(root: Root) {\n    let s: shape.Of[Plain] = shape.of()\n}\n" "E0133" "add it where `Plain` is declared: `@derive(shape)`";
+   says "shape-of-fn" "use shape\n\nfn main(root: Root) {\n    let s: shape.Of[fn(Int) -> Int] = shape.of()\n}\n" "E0133" "`shape.of()` has no shape for `fn(Int) -> Int`";
+   says "shape-of-cap" "use shape\n\n@derive(shape)\nstruct G[T] {\n    x: T,\n}\n\nfn main(root: Root) {\n    let s: shape.Of[G[Fs]] = shape.of()\n}\n" "E0133" "`shape.of()` has no shape for `G[Fs]`";
+   says "shape-of-value" "use shape\n\nfn main(root: Root) {\n    let f = shape.of\n}\n" "E0133" "it is not known yet";
+   says "shape-of-args" "use shape\n\nfn main(root: Root) {\n    let s: shape.Of[Int] = shape.of(1)\n}\n" "E0107" "";
    (* `@encode` and `@decode`: a type converted through its representation *)
    (let ios = {|enum IntOrString {
     Int(Int),

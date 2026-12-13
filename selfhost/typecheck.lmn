@@ -435,6 +435,8 @@ fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item], own: List[ast.I
                             },
                             None => {},
                         }
+                    } else if d.0 == "shape" {
+                        shape_refused(mut st, s.name, d.1, "field", deriving.shapeless_fields(tables, s, [s.name], d.1))
                     } else {
                         derive_promise(cx, mut st, items, s.name, d, parts)
                     }
@@ -448,6 +450,12 @@ fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item], own: List[ast.I
                             Err(deriving.Holds(v)) => st.report(diag.error("E0132", d.1, "`@derive(default)` on `{e.name}`: its first variant, `{v}`, holds a value").note("an enum's default is its first variant, which must hold nothing: put such a variant first")),
                             _ => {},
                         }
+                    } else if d.0 == "shape" {
+                        if e.variants.is_empty() {
+                            st.report(diag.error("E0132", d.1, "`@derive(shape)` on `{e.name}`: it has no variants").note("a shape describes a value, and this type has none"))
+                        } else {
+                            shape_refused(mut st, e.name, d.1, "variant", deriving.shapeless_variants(tables, e, [e.name], d.1))
+                        }
                     } else {
                         derive_promise(cx, mut st, items, e.name, d, parts)
                     }
@@ -455,6 +463,26 @@ fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item], own: List[ast.I
             },
             _ => {},
         }
+    }
+}
+
+// `@derive(shape)` on type `n`, whose fields (or variants, `what`) lack
+// `lacks`: E0132 naming the first without a shape, unless the reason is
+// another type's, reported there.
+fn shape_refused(mut st: env.State, n: Str, sp: ast.Span, what: Str, lacks: List[(Str, ast.TyExpr, deriving.Lack)]) {
+    match deriving.shape_problem(n, lacks) {
+        Some((part, te, lack)) => match lack {
+            deriving.Again(_) => st.report(diag.error("E0132", sp, "`@derive(shape)` on `{n}`: {what} `{part}` holds a `{n}` again").note("a type that holds itself, directly or through other types, has no shape")),
+            _ => {
+                let note = match lack {
+                    deriving.Underived(t) => "`{t}` has no `@derive(shape)`",
+                    deriving.Hopeless(t) => "`{deriving.show_ty(t)}` has no shape: a shape is data, and a function, a capability, a channel, an array, a `dyn` value, `()` and a tuple of more than four items have none",
+                    _ => "`{deriving.show_ty(te)}` has no shape",
+                }
+                st.report(diag.error("E0132", sp, "`@derive(shape)` on `{n}`: {what} `{part}` has no shape").note(note))
+            },
+        },
+        None => {},
     }
 }
 

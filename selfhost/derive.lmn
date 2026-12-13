@@ -175,6 +175,20 @@ fn quoted(g: Gen, t: types.Ty) -> Str {
     "`{show(g, t)}`"
 }
 
+// Any type as written, at `sp`, for `shape.of()`: one that cannot be
+// written (a function, a capability) is the name it shows as, which no
+// type has.
+fn as_written(g: Gen, sp: ast.Span, t: types.Ty) -> ast.TyExpr {
+    let d: ast.TyDesc = match t {
+        TUnit => TyUnit,
+        TList(a) => TyName("List", [as_written(g, sp, a)]),
+        TMap(k, v) => TyName("Map", [as_written(g, sp, k), as_written(g, sp, v)]),
+        TNamed(n, args) => TyName(n, args.map(|a| as_written(g, sp, a))),
+        _ => TyName(show(g, t), []),
+    }
+    ast.TyExpr { desc: d, span: sp }
+}
+
 // A type as written, for a generated function's parameters and result.
 fn written(g: Gen, t: types.Ty) -> Result[ast.TyExpr, Str] {
     match t {
@@ -1808,7 +1822,7 @@ pub struct Expanded {
 // result is checking a new program; the uses keep their ids, which `c`
 // knows. A method used as a value is the one exception: its use is in the
 // closure the checker wrote for it, which the result keeps.
-pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: List[Str], proto: Option[Str], grpc: Option[Str], items: List[ast.Item], c: typecheck.Checked, convs: Map[Str, Conv]) -> Option[Expanded] {
+pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: List[Str], proto: Option[Str], grpc: Option[Str], shape: Option[Str], items: List[ast.Item], c: typecheck.Checked, convs: Map[Str, Conv]) -> Option[Expanded] {
     let mut structs: Map[Str, ast.StructDecl] = map()
     let mut enums: Map[Str, ast.EnumDecl] = map()
     // the prelude's types too: Result is an enum like any other
@@ -1884,8 +1898,64 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
             uses.push(x)
         }
     }
+    // `shape.of()` (deriving.lmn): the types `@derive(shape)` reads, the
+    // functions written for the uses whose type is made of others, by the
+    // type, and those functions
+    let shape_tables = deriving.tables(items)
+    let mut shape_fns: Map[Str, Str] = map()
+    let mut shape_out: List[ast.Item] = []
     for e in uses {
         match e.desc {
+            // `shape.of()`: pointed at the function of the type expected
+            // there, `shape$User`, or at one written here that makes the
+            // shape from those, `shape.of$1` for a `List[User]`
+            EVar(n) if shape.is_some() && n == (shape ?? "") + ".of" => {
+                found = true
+                let q = shape ?? ""
+                let say = "say the type: `let s: shape.Of[User] = shape.of()`"
+                let unknown = "`shape.of()` needs to know the type it describes here, and it is not known yet"
+                let t = deep(c.state.subst, match c.state.insts.get(e.id) {
+                    Some([(_, t)]) => t,
+                    _ => TErr,
+                })
+                let problem: Option[(Str, Str)] = match t {
+                    TParam(p) => Some(("`shape.of()` needs to know the type it describes here, and it is the type parameter `{p}`", say)),
+                    _ if !concrete(t) => Some((unknown, say)),
+                    TErr => Some((unknown, say)),
+                    _ => match deriving.shape_of(shape_tables, q, [], [], e.span, as_written(g, e.span, t)) {
+                        Err(deriving.Underived(u)) => Some(("`shape.of()` has no shape for `{show(g, t)}`: `{u}` has no `@derive(shape)`", "add it where `{u}` is declared: `@derive(shape)`")),
+                        Err(_) => Some(("`shape.of()` has no shape for `{show(g, t)}`", "a shape is made of numbers, text, bytes, lists, maps, options, results, tuples of up to four items, and structs and enums that have `@derive(shape)`")),
+                        Ok(made) => {
+                            // the function of the type itself, or one made of others'
+                            let direct = match made.desc {
+                                ECall(f, []) => match f.desc {
+                                    EVar(name) => Some(name),
+                                    _ => None,
+                                },
+                                _ => None,
+                            }
+                            let key = show(g, t)
+                            let w = match (direct, shape_fns.get(key)) {
+                                (Some(name), _) => name,
+                                (_, Some(name)) => name,
+                                _ => {
+                                    let name = "{q}.of${shape_fns.len() + 1}"
+                                    shape_fns[key] = name
+                                    let ret = ast.TyExpr { desc: TyName("{q}.Of", [as_written(g, e.span, t)]), span: e.span }
+                                    shape_out.push(IFn(ast.FnDecl { name, span: e.span, generics: [], params: [], ret: Some(ret), body: ast.Block { stmts: [], tail: Some(made), span: e.span }, test: None, bench: false, virtual: false, table: None, public: false, bounds: [], foreign: None, deprecated: None, convert: None }))
+                                    name
+                                },
+                            }
+                            rewrites[e.id] = EVar(w)
+                            None
+                        },
+                    },
+                }
+                match problem {
+                    Some((m, note)) => diags.push(diag.error("E0133", e.span, m).note(note)),
+                    None => {},
+                }
+            },
             // `default()`: pointed at the function of the type expected there
             EVar("default") if is_default(c, e) => {
                 found = true
@@ -2119,7 +2189,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
     }
     let items = typecheck.rewrite_items({ c.state with rewrites }, items)
     let mut more: List[ast.Item] = []
-    for i in g.out + y.out + tg.out + rgs.flat_map(|x| x.out) + pg.out {
+    for i in g.out + y.out + tg.out + rgs.flat_map(|x| x.out) + pg.out + shape_out {
         let i2 = ids.item(i, mut next)
         more.push(i2)
     }

@@ -1,0 +1,32 @@
+// Structs to CSV and back through examples/table.lmn, a library that
+// knows nothing of `User`: `@derive(shape)` writes the type's shape, and
+// `shape.of()` hands it over.
+//   limen run examples/table_demo.lmn
+use table
+use shape
+
+@derive(shape, eq)
+struct User {
+    name: Str,
+    age: Option[Int] @key("years"),
+    score: Float,
+    admin: Bool,
+}
+
+fn main(root: Root) -> Result[(), Str] {
+    let out = root.stdout
+    let users = [
+        User { name: "Ann, the first", age: Some(41), score: 9.5, admin: true },
+        User { name: "Bo", age: None, score: 7.0, admin: false },
+    ]
+    let text = table.write(users, shape.of())?
+    out.write(text)
+    let back: List[User] = table.read(text, shape.of())?
+    out.print("{back.len()} rows, the same: {back == users}")
+    // the columns may come in any order, and a cell that does not fit says where
+    let moved: List[User] = table.read("admin,score,name,years\nfalse,1.5,Cy,7\n", shape.of())?
+    out.print("{moved}")
+    let bad: Result[List[User], Str] = table.read("name,years,score,admin\nDi,old,1.0,true\n", shape.of())
+    out.print("{bad}")
+    Ok(())
+}

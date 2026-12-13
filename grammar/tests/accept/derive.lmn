@@ -4,7 +4,7 @@ struct One {
     x: Int,
 }
 
-@derive(eq, ord, hash, show, default)
+@derive(eq, ord, hash, show, default, shape)
 pub struct All {
     x: Int,
 }

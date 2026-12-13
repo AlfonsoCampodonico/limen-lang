@@ -195,7 +195,7 @@ pub struct ObjectMeta {
 | `@deprecated("msg")` | a function or method, struct, enum, interface, type alias, named struct field or enum variant | the item is on its way out; the message says what to use instead |
 | `@field(n)`, `@field(n, kind)` | a named struct field, or an enum variant with at most one value | the field's or variant's number in protobuf (section 19, protobuf), and how it writes a number, `sint`, `fixed`, `sfixed` or `float`, not on a variant without a value: 1 to 536870911 and not 19000 to 19999 on a field or a variant with a value (a oneof's), 0 to 2147483647 on another variant (E0128 otherwise), unique within its struct or enum (E0124; a variant without one has its index) |
 | `@encode`, `@decode` | a function with a body that is not a method, at most one of the two | the function converts a type to (`@encode`) or from (`@decode`) its representation in json, yaml, sql and protobuf (section 19, json); no arguments |
-| `@derive(name, ...)` | a struct or an enum, not a C struct | what the compiler checks or writes for the type (Derive, below): `eq`, `ord`, `hash`, `show`, `default`, at least one, each at most once (E0128); another name is E0131 |
+| `@derive(name, ...)` | a struct or an enum, not a C struct | what the compiler checks or writes for the type (Derive, below): `eq`, `ord`, `hash`, `show`, `default`, `shape`, at least one, each at most once (E0128); another name is E0131 |
 
 A use of a deprecated item from another file than the one that declares it is warning W0003, "`load` is deprecated: use load_all", at the name as written: a call or a function used as a value, a type in a signature, a struct literal or pattern, a field read or set, a method call, a variant built or matched, an interface as a bound or `dyn`, an alias. Each written use is reported once. Uses inside the declaring file are not reported, so a module can keep using what it retires; `limen check --json` carries the warning like any other, and the program builds and runs the same.
 
@@ -203,7 +203,7 @@ A use of a deprecated item from another file than the one that declares it is wa
 
 ### Derive
 
-Every type already has the structural operations: `==` and `!=` on any type that holds no function, capability, channel or `dyn` value, `<` and `sort()` on the ordered types, use as a map key (section 5, section 3), and printing by interpolation (section 13). No attribute turns them on, and none can change what they do. `@derive(...)` on a struct or an enum asks for what is left: a promise, checked where the type is declared, that it has one of those, and two things the compiler writes.
+Every type already has the structural operations: `==` and `!=` on any type that holds no function, capability, channel or `dyn` value, `<` and `sort()` on the ordered types, use as a map key (section 5, section 3), and printing by interpolation (section 13). No attribute turns them on, and none can change what they do. `@derive(...)` on a struct or an enum asks for what is left: a promise, checked where the type is declared, that it has one of those, and three things the compiler writes.
 
 ```
 @derive(eq, ord, show, default)
@@ -227,12 +227,15 @@ fn main(root: Root) {
 | `hash` | writes nothing. Every field or value must be usable as a map key; a type parameter among them needs the bound `Key` (E0132). |
 | `show` | writes the method `fn to_str(self: T) -> Str { "{self}" }`, the text interpolation gives (section 13). The type then has a `to_str` to call, satisfies an interface that asks for one, and can be a `dyn` value of it. A type with a `to_str` of its own cannot also derive it (E0106). |
 | `default` | writes the type's default value, which `default()` makes (below). |
+| `shape` | writes the type's shape, a `shape.Of[T]` that `shape.of()` gives (below, and `shape` in section 19): what the type is made of, and a way to take a value apart and build one. A library converts any type through it. |
 
 - `eq`, `ord` and `hash` are for the reader and for the day a field is added: without them a `Float` added to a struct used as a map key is an error at each use, far from the cause; with `@derive(hash)` it is also one at the struct, naming the field. They never change how values compare, order or hash.
 - **The default** of a struct is each field's default, and of an enum its first variant, which must hold nothing (E0132 otherwise: "put such a variant first"). A field's default is decided by its type as written: `0` for the integer types, `0.0` for `Float`, `false`, `""`, empty `Bytes`, an empty `List` or `Map`, `None` for an `Option`, `()`, a tuple of its items' defaults, and for a struct or enum with `@derive(default)` its default. A field of any other type has none, and the `@derive(default)` is E0132 naming it: a type parameter (nothing says what its default is), a struct or enum without `@derive(default)`, a `Result`, an array, a function, a capability, a `dyn` value.
 - **`default()`** is a built-in function without arguments (E0107) that makes the default of the type expected where it is written: `let c: Config = default()`, a function's result, an argument, a field's value, a list's item. The type must be a struct or enum with `@derive(default)`, `Box[Int]` as well as `Config`; where it is not known, is a type parameter, or is any other type, it is E0133. To change some fields, name the default first: `let d: Config = default()` and then `{ d with port: 8080 }`. A function of the program's own named `default` is called as usual.
 - The functions are written when the modules have loaded, in the type's module, `pub` when the type is, with its type parameters and their bounds. `limen derive FILE` prints them (section 17), and the two compilers write the same ones.
-- A library cannot add a name to `@derive`: the set is the compiler's, like the attributes'.
+- **The shape** of a struct is its name and its fields, each with its key (its `@key`, or its name) and its type's shape; of an enum, its name and its variants in order, each with the shapes of what it holds. The function written for `User` returns a `shape.Of[User]`, and the one for `Box[T]` takes the shape of `T`: `fn shape[T](t: shape.Of[T]) -> shape.Of[Box[T]]`. Every field, and every value a variant holds, must have a shape (E0132 naming the first that has none, as `default` does): the integer types, `Float`, `Bool`, `Str`, `Bytes`, a `List`, `Map`, `Option` or `Result` of types that have one, a tuple of two to four, a type parameter, and a struct or enum with `@derive(shape)`. A function, a capability, a channel, an array, a `dyn` value, `()` and a longer tuple have none, in a field or anywhere inside its type, so a shape is data and never carries authority. A type that holds itself, directly or through other types (`struct Tree { kids: List[Tree] }`), has none yet either, and neither has an enum without variants.
+- **`shape.of()`** is the standard library's function (section 19, `shape`) that gives the shape of the type expected where it is written: `let s: shape.Of[User] = shape.of()`, or an argument, `table.write(users, shape.of())`. The type may be any that has a shape, `List[User]` and `Map[Str, (Int, User)]` as well as `User`. Where it is not known, is a type parameter (a generic function takes the `shape.Of[T]` as a parameter instead), or holds a struct or enum without `@derive(shape)`, it is E0133. The shape's function is written only in a program that uses the `shape` module, since nothing else can reach it; the declaration is checked either way.
+- A library does not add a name to `@derive`: the set is the compiler's, like the attributes'. A library that converts types (to CSV rows, to a wire format, to a form's fields) takes a `shape.Of[T]`, and one `@derive(shape)` on a type serves them all. It is ordinary generic Limen, and the compiler knows nothing of it.
 
 ### Type aliases
 
@@ -1785,8 +1788,8 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0129 | an `@encode` or `@decode` function of the wrong shape, a second one for a type, two representations for one type, or a representation that holds its type |
 | E0130 | a field's key written `as "key"`, the old form of `@key("key")`, which is no longer read |
 | E0131 | a name `@derive` does not have |
-| E0132 | a `@derive` the type cannot have: a field without `==`, an order, a map key's form or a default |
-| E0133 | a `default()` whose type is not known, or has no `@derive(default)` |
+| E0132 | a `@derive` the type cannot have: a field without `==`, an order, a map key's form, a default or a shape |
+| E0133 | a `default()` or a `shape.of()` whose type is not known, or has no `@derive(default)` or `@derive(shape)` |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -1942,7 +1945,7 @@ upat       = "_" | IDENT | tuplepat ;
 - **`lint`.** `limen lint FILE... [--fix] [--all] [--json]` checks each program as `check` does and then reports what the type checker does not ask for, as warnings with codes of their own (section 15): a variable never used (L0001), a `Result` never used (L0002), a capability parameter never used (L0003), a `match` that `?` would say (L0004), and a name that shadows another without being made from it (L0005). It reports the program's own files, the modules beside it included, and not the standard library's or a dependency's; `--all` reports those too. A name that starts with `_` is never reported, and `let _ = value` is how a `Result` is ignored on purpose: that is how a place says it means it, and there is no attribute for it. The warnings go to stderr with their count and the status is 1; with nothing to report it prints `ok`, status 0. The checker's own warnings are printed and counted with them. A program that does not check is not linted: its errors are printed as `check` prints them, status 1, and the command stops there. `--json` writes the diagnostics on stdout as `check --json` does, each with its fix when it has one. A module two of the programs share is reported once. `--fix` applies the fixes to the files and reports what is left (`fixed N in FILE` on stdout, or `"fixed": N` in the JSON); it cannot be combined with `--all`. L0001, L0002 and L0004 have fixes (`_x`, `let _ = `, `value?`); L0003 and L0005 do not, since removing a parameter changes its callers and a new name is the author's to choose. Fixes that overlap, such as a `match` inside a `match` that are both rewritten, are applied a round at a time, each round to the program as the last one left it. After each round the program is checked again; when it no longer checks, the files are put back and each fix of the round is tried alone, and only those that check are kept, so `--fix` never leaves a file that fails to check. The fixed program is checked as the program it was linted in: a module another program also uses is not checked against that one. It is the second command only the compiler written in Limen has, with `eval`; the language server does not report lints yet, and the MCP server does, as `limen_lint`.
 - `limen lsp` is a language server (diagnostics, hover, definition, references, rename, completion, quick fixes, outline); `limen mcp` is an MCP server exposing check, run, test, format, lint, caps, type-at, references, rename and the spec to coding agents. Rename is refused when it is unsafe: the renamed program must check with no new errors, and the new name must refer to exactly the renamed places.
 - `limen caps FILE [--all] [--json]` lists each of the program's own functions (its modules' included) with its authority; `--all` adds those of the standard library and the dependencies, and `--json` always has them all. Functions the compiler writes, such as a JSON conversion's `json.to$1`, are never listed. It says for a capability held through a struct or enum which field holds it (`Net (via Client.net)`), and for a function with no capability whether it is `pure`, `pure if f is` (section 9) or `pure itself, runs callbacks`; `limen explain CODE` explains an error.
-- `limen derive FILE` prints what the `@derive`s of the file's own types wrote (section 4, Derive), in the order of the declarations: for each type a comment naming it and its derives, a line for each of `eq`, `ord` and `hash` saying that it is built in and nothing was written, and the `to_str` and `default` functions as Limen (`fn default() -> Config { Config { name: "", port: 0 } }`, the function `default()` calls where a `Config` is expected). The program must check first: with errors it prints them as `limen check` does and exits 1. A file without derives prints nothing. `limen caps` lists a derived `to_str` like any method, and not the default's function.
+- `limen derive FILE` prints what the `@derive`s of the file's own types wrote (section 4, Derive), in the order of the declarations: for each type a comment naming it and its derives, a line for each of `eq`, `ord` and `hash` saying that it is built in and nothing was written, and the `to_str`, `default` and `shape` functions as Limen (`fn default() -> Config { Config { name: "", port: 0 } }`, the function `default()` calls where a `Config` is expected; `fn shape() -> shape.Of[Config] { ... }`, the one `shape.of()` calls, in which the shape of another type with `@derive(shape)` is written `shape.of()`). In a program that does not use the `shape` module, `shape` has a line saying that nothing was written. The program must check first: with errors it prints them as `limen check` does and exits 1. A file without derives prints nothing. `limen caps` lists a derived `to_str` like any method, and not the default's function or the shape's.
 - `limen search`, `limen add` and `limen index entry` use the package index (section 18).
 - `limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]` prints documentation built from doc comments (section 2) and signatures, as Markdown, or with `--html` as one self-contained page in the design of limen-lang.org (light and dark, nothing fetched; signatures highlighted, capability types marked). An argument that is not a file names a standard library module; `--std` documents all of them. It lists `pub` items (everything with `--all`); methods appear under their type, and methods on a type the module does not declare (such as `Str`) get their own section. Files are parsed, not type-checked.
 - `limen new DIR [--web]` writes a project to start from into DIR, which must not exist or be empty; its name is DIR's last part (letters, digits, `-` and `_`). Without `--web`: limen.toml, main.lmn with a test, and a README. With `--web`, a small website: main.lmn routes requests with `http.route` and embeds `pages/` (plain HTML inside `pages/layout.html`) and `assets/` (the stylesheet of limen-lang.org, the mark, the fonts it serves itself, a theme switch), so it needs only the `listen` grant its limen.toml gives. Both pass `limen test`.
@@ -2053,7 +2056,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 
 | Module | May take |
 | --- | --- |
-| `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack`, `collections`, `toml`, `bigint`, `decimal` | nothing: pure |
+| `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack`, `collections`, `toml`, `bigint`, `decimal`, `shape` | nothing: pure |
 | `http` | `net` (Net, Conn) and `listen` (Listener, Conn); trusted with the runtime's own helper that writes a line to stderr, for a handler that panicked |
 | `time` | `clock` and `fs`, for `within` and `load_zone` alone |
 | `sql` | `fs` (the database file's directory); trusted with C (`[trust] foreign = ["sql"]`) to call SQLite |
@@ -3082,6 +3085,69 @@ In json, yaml, toml and sql a `Decimal` is a string, `"19.99"`, through its `@en
 
 A `Decimal` of up to 18 digits takes about a microsecond to add and a few to multiply and divide; larger ones cost what `bigint` costs. A number's size is its digits and its distance from the point: `parse` refuses a power of ten past 10000, so a short text cannot ask for a huge number, but arithmetic does not stop a program from building one.
 
+### shape
+
+What a type is made of, as a value. `@derive(shape)` on a struct or an enum (section 4, Derive) writes a function that returns the type's `shape.Of[T]`, and `shape.of()` gives it where the type is expected. A library takes one as an ordinary argument, so a conversion the compiler does not write (CSV rows, a wire format, a form, a diff) is a generic function in Limen, and one derive on a type serves every such library.
+
+```
+use shape
+use table                      // a library: examples/table.lmn
+
+@derive(shape)
+pub struct User {
+    name: Str,
+    age: Option[Int] @key("years"),
+}
+
+fn main(root: Root) -> Result[(), Str] {
+    let users = [User { name: "Ann", age: Some(41) }, User { name: "Bo", age: None }]
+    let text = table.write(users, shape.of())?            // name,years / Ann,41 / Bo,
+    let back: List[User] = table.read(text, shape.of())?
+    root.stdout.print("{back == users}")                   // true
+    Ok(())
+}
+```
+
+The library's side, which names no type of the program's:
+
+```
+pub fn write[T](rows: List[T], s: shape.Of[T]) -> Result[Str, Str] {
+    let fields = match s.ty {
+        shape.Struct(_, fields) => fields,
+        _ => {
+            return Err("not a struct")
+        },
+    }
+    let mut lines = [fields.map(|f| f.key)]
+    for row in rows {
+        match (s.to)(row) {
+            shape.Fields(vs) => lines.push(vs.map(cell)),   // cell: a shape.Value as text
+            _ => {},
+        }
+    }
+    Ok(csv.write(lines))
+}
+```
+
+| Item | Meaning |
+| --- | --- |
+| `struct Of[T] { ty: Type, to: fn(T) -> Value, from: fn(Value) -> Result[T, Str] }` | the shape of `T`: its description; `to`, which takes a value apart; and `from`, which builds one, or says what does not fit ("shape: expected an Int, found a Bool"). The fields are functions, called as `(s.to)(x)` |
+| `of[T]() -> Of[T]` | the shape of the type expected where it is written, which the compiler puts in its place (section 4): `let s: shape.Of[User] = shape.of()`. E0133 where the type is not known, is a type parameter, or has no shape |
+| `enum Type` | a type's description: `IntType`, `FloatType`, `BoolType`, `StrType`, `BytesType`; `Fixed(Str)`, a fixed-size integer by its name, `"Int32"`; `List(List[Type])` and `Option(List[Type])` with their one item's type, `Map(List[Type])` with its key's and its value's, `Tuple(List[Type])` with its items'; `Struct(Str, List[Field])`, a struct's name and fields; `Enum(Str, List[Case])`, an enum's name and variants (a `Result` is the enum of `Ok` and `Err`). The five plain types end in `Type` because `Int`, `Float`, `Bool`, `Str` and `Bytes` are a `Value`'s variants, and a module's variants share one set of names |
+| `struct Field { name: Str, key: Str, ty: Type }` | a struct's field: its name, its key outside Limen (its `@key`, or its name) and its type |
+| `struct Case { name: Str, payload: List[Type] }` | an enum's variant: its name and the types of what it holds |
+| `enum Value` | a value taken apart: `Null`, an Option's `None` (its `Some(x)` is `x` itself, so `Some(None)` reads back as `None`); `Bool(Bool)`, `Int(Int)` (every integer type), `Float(Float)`, `Str(Str)`, `Bytes(Bytes)`; `Items(List[Value])`, a list, and a map as its entries in order, each `Items([key, value])`; `Fields(List[Value])`, a struct's or a tuple's values in declaration order; `Variant(Int, List[Value])`, an enum's variant by its index, with what it holds |
+| `int()`, `float()`, `bool()`, `str()`, `bytes()`, `int8()`, `int16()`, `int32()`, `uint8()`, `uint16()`, `uint32()`, `uint64()` | the shapes of the plain types. A fixed-size integer read back from an `Int` it cannot hold is an error ("shape: 300 does not fit in Int8"); a `UInt64` above the largest `Int` is the `Int` of the same bits |
+| `list(item)`, `option(item)`, `map_of(key, value)`, `result(ok, err)`, `tuple2(a, b)`, `tuple3(a, b, c)`, `tuple4(a, b, c, d)` | the shapes of the types made of others, from theirs: `shape.list(shape.int())` is a `shape.Of[List[Int]]`. `shape.of()` writes these calls from the type; a library can write them itself |
+| `name(t: Type) -> Str` | the type as Limen writes it: `List[Option[Int]]`, `User` |
+| `kind(v: Value) -> Str` | what a value is, for a message: "an Int", "fields" |
+| `field(name, key, ty)`, `case(name, payload)`, `fields(v, n)`, `variant_of(v, holds)` | what a derived shape is built from: a `Field` and a `Case`; the `n` values of a `Fields`, or an error; and a `Variant`'s index and values, checked against how many each variant holds |
+
+- A `Value` is data and nothing else. A type that holds a function, a capability, a channel or a `dyn` value, at any depth, cannot derive `shape` (E0132), so no authority passes through a shape, and a library that takes a `shape.Of[T]` gains none: `limen caps` shows it as `pure itself, runs callbacks (via shape.Of.to)`, the callbacks being the shape's own functions.
+- What the derive writes is ordinary Limen, which `limen derive FILE` prints: for `User` above, `let name = shape.str()` and `let age = shape.option(shape.int())`, then a `shape.Of` whose `ty` is `shape.Struct("User", [shape.field("name", "name", name.ty), shape.field("age", "years", age.ty)])`, whose `to` is `|x: User| shape.Fields([(name.to)(x.name), (age.to)(x.age)])`, and whose `from` takes the two fields back out with `shape.fields(v, 2)?` and builds `User { name: (name.from)(f[0])?, age: (age.from)(f[1])? }`. An enum's `to` is a `match` giving `shape.Variant(index, [...])`, and its `from` a `match` on the index.
+- A shape is built each time `shape.of()` runs: keep it in a variable to use it in a loop. Converting through one is slower than a conversion the compiler writes for the type, since every value passes through a `Value`: a struct of five fields written as JSON text through a shape kept in a variable took about 1.05 times as long as `json.encode` in one measurement, and about 1.35 times with `shape.of()` in the loop.
+- `json`, `yaml`, `toml`, `protobuf` and the sql modules do not use shapes: their conversions are written by the compiler for each type, as before.
+
 ## 20. Not yet
 
 The core language is close to complete; what is missing is mostly around it.
@@ -3090,7 +3156,7 @@ The core language is close to complete; what is missing is mostly around it.
 - Standard library: no time zones, no metrics or tracing, and no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`.
 - Tooling: no incremental checking and no linter.
 - Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (a signed apt repository, `.deb`s and tarballs); no stability promise yet.
-- Language: no generators or iterators, and conversions the compiler writes only for JSON, YAML, protobuf and SQL rows.
+- Language: no generators or iterators, and conversions the compiler writes only for JSON, YAML, TOML, protobuf and SQL rows; a library writes any other over a type's shape (`@derive(shape)`), which a type that holds itself does not have yet.
 - A native backend other than C: Cranelift was decided against, since native code is C compiled by the system's compiler.
 
 [ROADMAP.md](ROADMAP.md) has the details, in order.

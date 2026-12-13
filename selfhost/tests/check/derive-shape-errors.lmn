@@ -1,0 +1,86 @@
+// E0132: a `@derive(shape)` the type cannot have, since a shape is data
+// and a type that holds itself has none.
+use shape
+
+interface Show {
+    fn show(self) -> Str
+}
+
+struct Plain {
+    n: Int,
+}
+
+@derive(shape)
+struct A {
+    f: Fs,
+}
+
+@derive(shape)
+struct B {
+    f: fn(Int) -> Int,
+}
+
+@derive(shape)
+struct C {
+    p: Plain,
+}
+
+@derive(shape)
+struct Tree {
+    kids: List[Tree],
+}
+
+@derive(shape)
+struct P {
+    q: Option[Q],
+}
+
+@derive(shape)
+struct Q {
+    p: List[P],
+}
+
+@derive(shape)
+struct HoldsTree {
+    t: Tree,
+    a: A,
+}
+
+@derive(shape)
+enum E {
+    X,
+    Y(Int, dyn Show),
+}
+
+@derive(shape)
+struct U {
+    u: (),
+}
+
+@derive(shape)
+struct Five {
+    five: (Int, Int, Int, Int, Int),
+}
+
+@derive(shape)
+struct Arr {
+    xs: Array[Int, 3],
+}
+
+@derive(shape)
+struct G[T] {
+    x: T,
+}
+
+@derive(shape)
+struct Bad {
+    g: G[Net],
+}
+
+@derive(shape)
+enum Loop {
+    End,
+    More(G[Loop]),
+}
+
+fn main(root: Root) {}

@@ -1497,7 +1497,7 @@ fn attr_derive(p: Parser, a: Attr) -> Result[List[(Str, ast.Span)], ParseError] 
     if a.args.is_empty() {
         return Err(error("E0128", a.span, attr_usage("derive")))
     }
-    let known = ["eq", "ord", "hash", "show", "default"]
+    let known = ["eq", "ord", "hash", "show", "default", "shape"]
     let mut names: List[(Str, ast.Span)] = []
     for t in a.args {
         let sp = p.span_of(t)
@@ -1510,7 +1510,7 @@ fn attr_derive(p: Parser, a: Attr) -> Result[List[(Str, ast.Span)], ParseError] 
                 let near = known.filter(|k| edit_distance(n, k) <= 2)
                 let e = error("E0131", sp, "`@derive` has nothing named `{n}`")
                 let e = if near.is_empty() { e } else { e.note("did you mean `{near[0]}`?") }
-                return Err(e.note("`@derive` takes `eq`, `ord`, `hash`, `show` and `default`"))
+                return Err(e.note("`@derive` takes `eq`, `ord`, `hash`, `show`, `default` and `shape`"))
             },
             _ => {
                 return Err(error("E0128", sp, attr_usage("derive")))

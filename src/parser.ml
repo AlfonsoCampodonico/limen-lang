@@ -1048,7 +1048,7 @@ let attr_int a =
   | _ -> attr_fatal "E0128" a.a_span (attr_usage a.a_name)
 
 (* What `@derive` can name (SPEC 4), each once: unknown is E0131. *)
-let derive_names = [ "eq"; "ord"; "hash"; "show"; "default" ]
+let derive_names = [ "eq"; "ord"; "hash"; "show"; "default"; "shape" ]
 
 let attr_derive a =
   if a.a_args = [] then attr_fatal "E0128" a.a_span (attr_usage "derive");
@@ -1061,7 +1061,7 @@ let attr_derive a =
         let near = List.filter (fun k -> edit_distance n k <= 2) derive_names in
         let notes = match near with k :: _ -> [ Printf.sprintf "did you mean `%s`?" k ] | [] -> [] in
         attr_fatal "E0131" sp
-          ~notes:(notes @ [ "`@derive` takes `eq`, `ord`, `hash`, `show` and `default`" ])
+          ~notes:(notes @ [ "`@derive` takes `eq`, `ord`, `hash`, `show`, `default` and `shape`" ])
           (Printf.sprintf "`@derive` has nothing named `%s`" n)
       | _ -> attr_fatal "E0128" sp (attr_usage "derive"))
     [] a.a_args

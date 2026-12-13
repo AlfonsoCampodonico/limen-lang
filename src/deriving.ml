@@ -2,11 +2,11 @@
    for a type that asks.
 
    Limen already compares, orders, keys and prints every value by its shape,
-   so three of the five names write nothing. `eq`, `ord` and `hash` are
+   so three of the six names write nothing. `eq`, `ord` and `hash` are
    promises the checker holds the declaration to (E0132): the type has `==`,
    has `<`, can be a map key, and stays that way when a field is added.
 
-   The other two write a function, once per declaration, when modules have
+   The other three write a function, once per declaration, when modules have
    loaded and before checking, so the checker and the backends see ordinary
    code ([written], beside [Embed.forwarders]):
 
@@ -18,9 +18,20 @@
      of the type is expected, which `Derive.expand` settles once the program
      has checked.
 
-   A field's default is decided by its type as written, [default_of]; the
-   checker reports the fields that have none with the same function, so the
-   two cannot disagree. `limen derive FILE` prints what is written here. *)
+   - `shape`: a function that returns the type's `shape.Of[T]` (the
+     standard library's shape module): the type's description, a function
+     from a value to a `shape.Value`, and one back. It takes the shape of
+     each type parameter, and no program can name it (`shape$T`);
+     `shape.of()` reaches it where a `shape.Of` of the type is expected,
+     which `Derive.expand` settles too. It is written only in a program
+     that uses the shape module, which is all that can call it. A library
+     that converts types takes a `shape.Of[T]` and is ordinary generic
+     code: this is how a library has a derive of its own.
+
+   A field's default is decided by its type as written, [default_of], and
+   its shape by [shape_of]; the checker reports the fields that have none
+   with the same functions, so the two cannot disagree. `limen derive FILE`
+   prints what is written here. *)
 open Ast
 
 (* Why a type has no default. *)
@@ -29,14 +40,24 @@ type lack =
   | Underived of string (* a struct or enum without `@derive(default)` *)
   | Payload of string (* the enum's own first variant, which holds values *)
   | Never of ty_expr (* a function, a capability, a channel, an array, a `dyn` value, a type of the prelude *)
-  | Broken (* a type whose own `@derive(default)` cannot be written, reported there *)
+  | Broken (* a type whose own `@derive` cannot be written, reported there *)
+  | Again of string (* `shape`: the type holds this type, which holds it *)
 
 (* The function `default()` calls for type [n]: `default$Config`, in the
    type's module (`shapes.default$Config`). *)
-let default_name n =
+let written_name what n =
   match String.rindex_opt n '.' with
-  | Some i -> String.sub n 0 (i + 1) ^ "default$" ^ String.sub n (i + 1) (String.length n - i - 1)
-  | None -> "default$" ^ n
+  | Some i -> String.sub n 0 (i + 1) ^ what ^ "$" ^ String.sub n (i + 1) (String.length n - i - 1)
+  | None -> what ^ "$" ^ n
+
+let default_name n = written_name "default" n
+
+(* The function `shape.of()` calls for type [n]: `shape$User`, in the
+   type's module. *)
+let shape_name n = written_name "shape" n
+
+(* A type's name without its module: `User` of `models.User`. *)
+let bare n = match String.rindex_opt n '.' with Some i -> String.sub n (i + 1) (String.length n - i - 1) | None -> n
 
 let has what d = List.mem_assoc what (derived d)
 
@@ -95,9 +116,160 @@ let rec default_of ?(seen = []) t ~gen sp (ty : ty_expr) : (expr, lack) result =
 and lacking_fields ?(seen = []) t (s : struct_decl) sp =
   List.filter_map (fun (f, _, ty) -> match default_of ~seen t ~gen:s.st_gen sp ty with Error l -> Some (f, ty, l) | Ok _ -> None) s.st_fields
 
-let fn_item name sp gen bounds pub params ret tail =
+(* ---------- `shape` ---------- *)
+
+(* The shape module's function for a type without parts, and for one whose
+   parts are its type arguments. *)
+let shape_plain =
+  [ ("Int", "int"); ("Int64", "int"); ("Float", "float"); ("Bool", "bool"); ("Str", "str"); ("Bytes", "bytes"); ("Int8", "int8"); ("Int16", "int16");
+    ("Int32", "int32"); ("UInt8", "uint8"); ("UInt16", "uint16"); ("UInt32", "uint32"); ("UInt64", "uint64") ]
+
+let shape_made = [ ("List", (1, "list")); ("Option", (1, "option")); ("Map", (2, "map_of")); ("Result", (2, "result")) ]
+
+(* [name], or the first of `name_`, `name__` that is not [taken]. *)
+let rec fresh name taken = if List.mem name taken then fresh (name ^ "_") taken else name
+
+(* The shape of a type as it is written once modules have loaded: a call
+   of the shape module ([q], its name in the program) or of the function a
+   `@derive(shape)` wrote, every node at [sp]. [params] are the type
+   parameters in scope, each with the variable that holds its shape, and
+   [seen] the types this one is part of: a type that holds itself has no
+   shape (`Again`). *)
+let rec shape_of ?(seen = []) t ~q ~params sp (ty : ty_expr) : (expr, lack) result =
+  let ex d = { edesc = d; espan = sp; ety = Types.TErr; einst = []; ecallee = None } in
+  let call f args = ex (ECall (ex (EVar f), args)) in
+  let rec all = function
+    | [] -> Ok []
+    | a :: rest -> ( match shape_of ~seen t ~q ~params sp a with Error l -> Error l | Ok e -> Result.map (fun es -> e :: es) (all rest))
+  in
+  (* a struct or an enum with `@derive(shape)`, whose parts lack [lacks] *)
+  let derived n args lacks =
+    if List.mem n seen then Error (Again n)
+    else
+      let lacks = lacks () in
+      match (List.find_map (function _, _, Again m -> Some m | _ -> None) lacks, lacks) with
+      | Some m, _ -> Error (Again m)
+      | None, _ :: _ -> Error Broken
+      | None, [] -> Result.map (call (shape_name n)) (all args)
+  in
+  match ty.tdesc with
+  | TyName (n, []) when List.mem_assoc n params -> Ok (ex (EVar (List.assoc n params)))
+  | TyName (n, []) when List.mem_assoc n shape_plain -> Ok (call (q ^ "." ^ List.assoc n shape_plain) [])
+  | TyName (n, args) when (match List.assoc_opt n shape_made with Some (k, _) -> k = List.length args | None -> false) ->
+    Result.map (call (q ^ "." ^ snd (List.assoc n shape_made))) (all args)
+  | TyName (n, args) when is_tuple_name n && List.length args >= 2 && List.length args <= 4 ->
+    Result.map (call (Printf.sprintf "%s.tuple%d" q (List.length args))) (all args)
+  | TyName (n, _) when is_tuple_name n -> Error (Never ty)
+  | TyName (n, args) -> (
+    match (Hashtbl.find_opt t.structs n, Hashtbl.find_opt t.enums n) with
+    | Some s, _ when has "shape" s.st_derive -> derived n args (fun () -> shapeless_fields ~seen:(n :: seen) t s sp)
+    | _, Some e when has "shape" e.en_derive -> if e.en_variants = [] then Error Broken else derived n args (fun () -> shapeless_variants ~seen:(n :: seen) t e sp)
+    | Some { st_span; _ }, _ | _, Some { en_span = st_span; _ } -> if st_span.file = Prelude.file then Error (Never ty) else Error (Underived n)
+    | None, None -> Error (Never ty))
+  | TyUnit | TyFn _ | TyInt _ | TyMut _ -> Error (Never ty)
+
+(* The fields of a struct that have no shape, each with why. *)
+and shapeless_fields ?(seen = []) t (s : struct_decl) sp =
+  let params = List.map (fun g -> (g, g)) s.st_gen in
+  List.filter_map (fun (f, _, ty) -> match shape_of ~seen t ~q:"shape" ~params sp ty with Error l -> Some (f, ty, l) | Ok _ -> None) s.st_fields
+
+(* The variants of an enum that hold a value without a shape. *)
+and shapeless_variants ?(seen = []) t (e : enum_decl) sp =
+  let params = List.map (fun g -> (g, g)) e.en_gen in
+  List.concat_map
+    (fun (v, _, tys) -> List.filter_map (fun ty -> match shape_of ~seen t ~q:"shape" ~params sp ty with Error l -> Some (v, ty, l) | Ok _ -> None) tys)
+    e.en_variants
+
+(* What keeps type [n] from its `@derive(shape)`, of what its parts lack:
+   the first field (or variant) without a shape, with its type and why.
+   None when the reason is another type's, reported there. *)
+let shape_problem n lacks = List.find_opt (function _, _, Broken -> false | _, _, Again m -> m = n | _ -> true) lacks
+
+let self_ty n gen sp = { tdesc = TyName (n, List.map (fun g -> { tdesc = TyName (g, []); tspan = sp }) gen); tspan = sp }
+
+(* The body of the function `@derive(shape)` writes for a struct or an
+   enum that has a shape: the shape of each part, by name, then the
+   `shape.Of` made of them, and the function's parameters, a shape for
+   each type parameter. *)
+let shape_body t ~q sp n gen (decl : [ `Struct of struct_decl | `Enum of enum_decl ]) =
+  let ex d = { edesc = d; espan = sp; ety = Types.TErr; einst = []; ecallee = None } in
+  let var n = ex (EVar n) and str s = ex (EStr [ SPLit s ]) and int n = ex (EInt (Int64.of_int n)) in
+  let call f args = ex (ECall (var (q ^ "." ^ f), args)) in
+  let te d = { tdesc = d; tspan = sp } in
+  let let_ name e = { sdesc = SLet (false, name, sp, None, e); sspan = sp } in
+  let field x f = ex (EField (x, f, sp)) in
+  let part what local arg = ex (ECall (field (var local) what, [ arg ])) in
+  let try_ e = ex (ETry (e, None)) in
+  let made enum v args = ex (EMethod (var (q ^ "." ^ enum), v, sp, args)) in
+  let closure name ty body = ex (EClosure ([ (name, Some ty, sp) ], body)) in
+  let self = self_ty n gen sp and value = te (TyName (q ^ ".Value", [])) in
+  let locals =
+    match decl with
+    | `Struct s -> List.map (fun (f, _, _) -> f) s.st_fields
+    | `Enum e -> List.concat (List.mapi (fun i (_, _, tys) -> List.mapi (fun j _ -> Printf.sprintf "v%d_%d" i j) tys) e.en_variants)
+  in
+  let params = List.map (fun g -> (g, fresh (String.lowercase_ascii g) locals)) gen in
+  let shape ty = Result.get_ok (shape_of ~seen:[ n ] t ~q ~params sp ty) in
+  let x = fresh "x" locals and v = fresh "v" locals in
+  let stmts, ty, to_, from =
+    match decl with
+    | `Struct s ->
+      let f = fresh "f" locals in
+      let key name = match List.assoc_opt name s.st_keys with Some (k, _, _) -> k | None -> name in
+      ( List.map (fun (name, _, ty) -> let_ name (shape ty)) s.st_fields,
+        made "Type" "Struct" [ str (bare n); ex (EList (List.map (fun name -> call "field" [ str name; str (key name); field (var name) "ty" ]) locals)) ],
+        made "Value" "Fields" [ ex (EList (List.map (fun name -> part "to" name (field (var x) name)) locals)) ],
+        ex
+          (EBlock
+             { stmts = [ let_ f (try_ (call "fields" [ var v; int (List.length locals) ])) ];
+               tail = Some (ex (ECall (var "Ok", [ ex (EStruct (n, sp, List.mapi (fun i name -> (name, sp, try_ (part "from" name (ex (EIndex (var f, int i)))))) locals)) ])));
+               bspan = sp }) )
+    | `Enum e ->
+      let p = fresh "p" locals in
+      let local i j = Printf.sprintf "v%d_%d" i j in
+      let last = List.length e.en_variants - 1 in
+      ( List.concat (List.mapi (fun i (_, _, tys) -> List.mapi (fun j ty -> let_ (local i j) (shape ty)) tys) e.en_variants),
+        made "Type" "Enum"
+          [ str (bare n);
+            ex (EList (List.mapi (fun i (vn, _, tys) -> call "case" [ str vn; ex (EList (List.mapi (fun j _ -> field (var (local i j)) "ty") tys)) ]) e.en_variants)) ],
+        ex
+          (EMatch
+             ( var x,
+               List.mapi
+                 (fun i (vn, _, tys) ->
+                   { apat = { pdesc = PVariant (Some n, vn, List.mapi (fun j _ -> { pdesc = PBind (Printf.sprintf "a%d" j); pspan = sp }) tys); pspan = sp };
+                     aguard = None;
+                     abody = made "Value" "Variant" [ int i; ex (EList (List.mapi (fun j _ -> part "to" (local i j) (var (Printf.sprintf "a%d" j))) tys)) ] })
+                 e.en_variants )),
+        ex
+          (EBlock
+             { stmts = [ let_ p (try_ (call "variant_of" [ var v; ex (EList (List.map (fun (_, _, tys) -> int (List.length tys)) e.en_variants)) ])) ];
+               tail =
+                 Some
+                   (ex
+                      (EMatch
+                         ( field (var p) "0",
+                           List.mapi
+                             (fun i (vn, _, tys) ->
+                               let held = List.mapi (fun j _ -> try_ (part "from" (local i j) (ex (EIndex (field (var p) "1", int j))))) tys in
+                               { apat = { pdesc = (if i = last then PWild else PInt (Int64.of_int i)); pspan = sp };
+                                 aguard = None;
+                                 abody = ex (ECall (var "Ok", [ (if tys = [] then field (var n) vn else ex (EMethod (var n, vn, sp, held))) ])) })
+                             e.en_variants )));
+               bspan = sp }) )
+  in
+  let of_ = ex (EStruct (q ^ ".Of", sp, [ ("ty", sp, ty); ("to", sp, closure x self to_); ("from", sp, closure v value from) ])) in
+  let prms =
+    List.map
+      (fun (g, name) ->
+        { prm_name = name; prm_span = sp; prm_ty = te (TyName (q ^ ".Of", [ te (TyName (g, [])) ])); prm_default = None; prm_mut = false })
+      params
+  in
+  (prms, te (TyName (q ^ ".Of", [ self ])), stmts, of_)
+
+let fn_item ?(stmts = []) name sp gen bounds pub params ret tail =
   IFn
-    { fn_name = name; fn_span = sp; fn_gen = gen; fn_params = params; fn_ret = Some ret; fn_body = { stmts = []; tail = Some tail; bspan = sp };
+    { fn_name = name; fn_span = sp; fn_gen = gen; fn_params = params; fn_ret = Some ret; fn_body = { stmts; tail = Some tail; bspan = sp };
       fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_pub = pub; fn_bounds = bounds; fn_foreign = None;
       fn_deprecated = None; fn_convert = None }
 
@@ -105,18 +277,22 @@ let fn_item name sp gen bounds pub params ret tail =
    the declarations and of the names in each. A `show` on a type that has
    its own `to_str`, and a `default` the type cannot have, write nothing:
    the checker reports both (E0106, E0132). *)
-let written (items : item list) : item list =
+let written ?shape (items : item list) : item list =
   let t = tables (Prelude.items () @ items) in
   let fns = Hashtbl.create 64 in
   List.iter (function IFn d -> Hashtbl.replace fns d.fn_name () | _ -> ()) items;
-  let self_ty n gen sp = { tdesc = TyName (n, List.map (fun g -> { tdesc = TyName (g, []); tspan = sp }) gen); tspan = sp } in
-  let one n gen bounds pub (what, sp) value =
+  let one n gen bounds pub (what, sp) value shaped value_decl =
     let ex d = { edesc = d; espan = sp; ety = Types.TErr; einst = []; ecallee = None } in
     match what with
     | "show" when not (Hashtbl.mem fns (n ^ "::to_str")) ->
       let self = { prm_name = "self"; prm_span = sp; prm_ty = self_ty n gen sp; prm_default = None; prm_mut = false } in
       [ fn_item (n ^ "::to_str") sp gen bounds pub [ self ] { tdesc = TyName ("Str", []); tspan = sp } (ex (EStr [ SPExpr (ex (EVar "self")) ])) ]
     | "default" -> ( match value sp with Some e -> [ fn_item (default_name n) sp gen bounds pub [] (self_ty n gen sp) e ] | None -> [])
+    | "shape" -> (
+      (* only where the program uses the shape module: nothing else calls it *)
+      match shape with
+      | Some q when shaped sp -> let prms, ret, stmts, tail = shape_body t ~q sp n gen (value_decl ()) in [ fn_item ~stmts (shape_name n) sp gen bounds pub prms ret tail ]
+      | _ -> [])
     | _ -> []
   in
   List.concat_map
@@ -128,7 +304,8 @@ let written (items : item list) : item list =
             let ex d = { edesc = d; espan = sp; ety = Types.TErr; einst = []; ecallee = None } in
             Some (ex (EStruct (s.st_name, sp, List.map (fun (f, _, ty) -> (f, sp, Result.get_ok (default_of t ~gen:s.st_gen sp ty))) s.st_fields)))
         in
-        List.concat_map (fun d -> one s.st_name s.st_gen s.st_bounds s.st_pub d value) (derived s.st_derive)
+        let shaped sp = shapeless_fields ~seen:[ s.st_name ] t s sp = [] in
+        List.concat_map (fun d -> one s.st_name s.st_gen s.st_bounds s.st_pub d value shaped (fun () -> `Struct s)) (derived s.st_derive)
       | IEnum e ->
         let value sp =
           match first_variant e with
@@ -137,7 +314,8 @@ let written (items : item list) : item list =
             Some (ex (EField (ex (EVar e.en_name), v, sp)))
           | Error _ -> None
         in
-        List.concat_map (fun d -> one e.en_name e.en_gen e.en_bounds e.en_pub d value) (derived e.en_derive)
+        let shaped sp = e.en_variants <> [] && shapeless_variants ~seen:[ e.en_name ] t e sp = [] in
+        List.concat_map (fun d -> one e.en_name e.en_gen e.en_bounds e.en_pub d value shaped (fun () -> `Enum e)) (derived e.en_derive)
       | _ -> [])
     items
 
@@ -174,13 +352,76 @@ let rec show_expr (e : expr) =
   | EStruct (n, _, fs) -> n ^ " { " ^ String.concat ", " (List.map (fun (f, _, x) -> f ^ ": " ^ show_expr x) fs) ^ " }"
   | _ -> "..."
 
+(* A name of the loaded program as a file writes it: a variant of
+   `models.Pet` is `models.Dog`, and of `Pet`, `Pet.Dog`. *)
+let variant_src enum v = match String.rindex_opt enum '.' with Some i -> String.sub enum 0 (i + 1) ^ v | None -> enum ^ "." ^ v
+
+let str_src s =
+  let b = Buffer.create (String.length s + 2) in
+  String.iter
+    (function
+      | '\\' -> Buffer.add_string b "\\\\"
+      | '"' -> Buffer.add_string b "\\\""
+      | '{' -> Buffer.add_string b "\\{"
+      | '\n' -> Buffer.add_string b "\\n"
+      | '\t' -> Buffer.add_string b "\\t"
+      | c -> Buffer.add_char b c)
+    s;
+  "\"" ^ Buffer.contents b ^ "\""
+
+(* An expression of a `shape` function as source, its lines after the
+   first indented by [ind]. The shape of another type with
+   `@derive(shape)` is written as a program reaches it, `shape.of()` ([q]
+   is the shape module's name). *)
+let rec src q ind (e : expr) =
+  let src = src q in
+  let list es = String.concat ", " (List.map (src ind) es) in
+  let pad = ind ^ "    " in
+  match e.edesc with
+  | EInt n -> Int64.to_string n
+  | EStr [] -> "\"\""
+  | EStr [ SPLit s ] -> str_src s
+  | EVar n -> n
+  | EList es -> "[" ^ list es ^ "]"
+  | ECall (({ edesc = EField _; _ } as f), args) -> "(" ^ src ind f ^ ")(" ^ list args ^ ")"
+  | ECall ({ edesc = EVar f; _ }, _) when Interp_util.find_sub f "shape$" 0 <> None -> q ^ ".of()"
+  | ECall (f, args) -> src ind f ^ "(" ^ list args ^ ")"
+  | EMethod ({ edesc = EVar enum; _ }, v, _, args) -> variant_src enum v ^ "(" ^ list args ^ ")"
+  | EField ({ edesc = EVar n; _ }, v, _) when String.contains n '.' -> variant_src n v
+  | EField (x, f, _) -> src ind x ^ "." ^ f
+  | EIndex (x, i) -> src ind x ^ "[" ^ src ind i ^ "]"
+  | ETry (x, _) -> src ind x ^ "?"
+  | EClosure (ps, body) ->
+    "|" ^ String.concat ", " (List.map (fun (n, t, _) -> match t with Some t -> n ^ ": " ^ show_ty t | None -> n) ps) ^ "| " ^ src ind body
+  | EStruct (n, _, fs) -> n ^ " { " ^ String.concat ", " (List.map (fun (f, _, x) -> f ^ ": " ^ src ind x) fs) ^ " }"
+  | EBlock b -> "{\n" ^ String.concat "" (List.map (fun l -> pad ^ l ^ "\n") (block_src q pad b)) ^ ind ^ "}"
+  | EMatch (x, arms) ->
+    "match " ^ src ind x ^ " {\n"
+    ^ String.concat "" (List.map (fun a -> pad ^ pat_src a.apat ^ " => " ^ src pad a.abody ^ ",\n") arms)
+    ^ ind ^ "}"
+  | _ -> "..."
+
+and pat_src (p : pat) =
+  match p.pdesc with
+  | PInt n -> Int64.to_string n
+  | PBind n -> n
+  | PVariant (Some enum, v, []) -> variant_src enum v
+  | PVariant (Some enum, v, ps) -> variant_src enum v ^ "(" ^ String.concat ", " (List.map pat_src ps) ^ ")"
+  | _ -> "_"
+
+(* A block's statements and its value, one line each. *)
+and block_src q ind (b : block) =
+  List.map (fun s -> match s.sdesc with SLet (_, n, _, _, e) -> "let " ^ n ^ " = " ^ src q ind e | _ -> "...") b.stmts
+  @ match b.tail with Some e -> [ src q ind e ] | None -> []
+
 (* A function [written] makes, as source: a method by its name, the
    default as `default`, which is how a program reaches it. *)
 let show_fn (d : fn_decl) =
+  let shape = Interp_util.find_sub d.fn_name "shape$" 0 <> None in
   let name =
     match Interp_util.find_sub d.fn_name "::" 0 with
     | Some i -> String.sub d.fn_name (i + 2) (String.length d.fn_name - i - 2)
-    | None -> "default"
+    | None -> if shape then "shape" else "default"
   in
   let gen =
     if d.fn_gen = [] then ""
@@ -190,12 +431,24 @@ let show_fn (d : fn_decl) =
           (List.map (fun g -> match List.assoc_opt g d.fn_bounds with Some bs -> g ^ ": " ^ String.concat " + " (List.map show_ty bs) | None -> g) d.fn_gen)
       ^ "]"
   in
+  (* a shape's function is the shapes of its parts, then the `shape.Of`
+     made of them, a field to a line *)
+  let body =
+    match d.fn_body.tail with
+    | Some { edesc = EStruct (n, _, fs); _ } when shape ->
+      let q = String.sub n 0 (String.length n - 3) in
+      String.concat "\n    "
+        (block_src q "    " { d.fn_body with tail = None }
+        @ [ n ^ " {" ] @ List.map (fun (f, _, x) -> "    " ^ f ^ ": " ^ src q "        " x ^ ",") fs @ [ "}" ])
+    | Some e -> show_expr e
+    | None -> ""
+  in
   Printf.sprintf "%sfn %s%s(%s) -> %s {\n    %s\n}"
     (if d.fn_pub then "pub " else "")
     name gen
     (String.concat ", " (List.map (fun p -> p.prm_name ^ ": " ^ show_ty p.prm_ty) d.fn_params))
     (match d.fn_ret with Some t -> show_ty t | None -> "()")
-    (match d.fn_body.tail with Some e -> show_expr e | None -> "")
+    body
 
 (* What the `@derive`s of the types declared in [file] wrote, of the
    loaded and checked program [items]: `limen derive FILE` prints it. *)
@@ -220,6 +473,10 @@ let shown file (items : item list) =
           match k with
           | "show" -> Option.map show_fn (fn_at (n ^ "::to_str") sp)
           | "default" -> Option.map (fun d -> Printf.sprintf "// `default()`, where a %s is expected\n%s" n (show_fn d)) (fn_at (default_name n) sp)
+          | "shape" -> (
+            match fn_at (shape_name n) sp with
+            | Some d -> Some (Printf.sprintf "// `shape.of()`, where the shape of %s is expected\n%s" n (show_fn d))
+            | None -> Some "// shape: nothing written (the program does not use the shape module)")
           | _ -> None)
         ns
     in
