@@ -604,8 +604,11 @@ let listed all (i : Check.fn_info) =
        not (List.mem_assoc m !Modules.std_loaded || List.mem_assoc m !Modules.module_pkg))
 
 let cmd_caps file all json =
-  let _, diags, infos = load file in
+  let items, diags, infos = load file in
   if diags <> [] then (report diags; exit 1);
+  let packages = !Modules.packages in
+  let users = Modules.c_users items in
+  let libs (d : Package.dep) = Option.value ~default:[] (List.assoc_opt d.dname users) in
   let infos = List.filter (listed (all || json)) infos in
   let caps_str (i : Check.fn_info) = List.map Types.cap_name i.caps in
   (* a capability held through a struct or enum says where: `Net (via Client.net)` *)
@@ -622,6 +625,11 @@ let cmd_caps file all json =
         (String.concat "," (List.map Diag.jstr i.pure_if))
         (String.concat "," (List.map Diag.jstr (if List.mem Types.Foreign i.caps then i.libs else [])))
     in
+    let strs l = String.concat "," (List.map Diag.jstr l) in
+    let pkg (d : Package.dep) =
+      Printf.sprintf {|{"name":%s,"version":%s,"listed":%b,"from":[%s],"caps":[%s],"libs":[%s]}|} (Diag.jstr d.dname) (Diag.jstr (Package.version_text d))
+        d.listed (strs d.by) (strs d.caps) (strs (libs d))
+    in
     let emb (m, path, size) = Printf.sprintf {|{"module":%s,"path":%s,"bytes":%d}|} (Diag.jstr m) (Diag.jstr path) size in
     print_endline
       ("{\"functions\":[" ^ String.concat "," (List.map one infos) ^ "],\"embed_roots\":["
@@ -629,7 +637,8 @@ let cmd_caps file all json =
       ^ "],\"embeds\":["
       ^ String.concat "," (List.map emb (List.rev !Modules.embedded))
       ^ "],\"grants\":["
-      ^ String.concat "," (List.map Diag.jstr (toml_grants file)) ^ "]}")
+      ^ String.concat "," (List.map Diag.jstr (toml_grants file)) ^ "],\"packages\":["
+      ^ String.concat "," (List.map pkg packages) ^ "]}")
   end
   else begin
     let width = List.fold_left (fun w (i : Check.fn_info) -> max w (String.length i.name)) 0 infos in
@@ -649,7 +658,16 @@ let cmd_caps file all json =
       (fun (m, path, size) -> Printf.printf "embeds %s (%d bytes)%s\n" path size (if m = "" then "" else " in module " ^ m))
       (List.rev !Modules.embedded);
     (* what limen.toml grants the program, narrowing included: `grant exec=git status|log` *)
-    List.iter (fun g -> Printf.printf "grant %s\n" g) (toml_grants file)
+    List.iter (fun g -> Printf.printf "grant %s\n" g) (toml_grants file);
+    (* every package in the program, and what limen.toml lets it take *)
+    List.iter
+      (fun (d : Package.dep) ->
+        Printf.printf "package %s%s%s: %s%s\n" d.dname
+          (match Package.version_text d with "" -> "" | v -> " " ^ v)
+          (if d.listed then "" else Printf.sprintf " (from %s)" (String.concat ", " d.by))
+          (if d.caps = [] then "no capabilities" else String.concat ", " d.caps)
+          (match libs d with [] -> "" | ls -> "; calls C: " ^ String.concat ", " ls))
+      packages
   end
 
 let checked file =

@@ -1,0 +1,3 @@
+[dependencies]
+fetch = { path = "fetch" }
+socket = { path = "socket" }

@@ -35,7 +35,7 @@ pub fn check(fs: Fs, place: disk.Place, files: List[diag.Source], std_file: Int,
     let warnings = c.diags.filter(|d| d.warning)
     let mut errors = c.diags.filter(|d| !d.warning)
     if errors.is_empty() {
-        let std = std_manifest ?? package.Manifest { name: "", path: "", deps: [], grants: [], trust: [], embed_roots: [] }
+        let std = std_manifest ?? package.Manifest { name: "", path: "", deps: [], grants: [], trust: [], embed_roots: [], pkg_caps: [] }
         let numbered = { std with deps: std.deps.map(|d| { d with span: { d.span with file: std_file } }) }
         errors = enforce(files, true, numbered, std_modules, c.infos)
     }
@@ -73,6 +73,10 @@ pub fn enforce(files: List[diag.Source], std: Bool, pkg: package.Manifest, modul
         let dep = pkg.deps.find(|d| d.name == dn)
         let granted = dep.map(|d| d.caps) ?? []
         let span = dep.map(|d| d.span) ?? diag.nowhere()
+        let who = match dep {
+            Some(d) if !d.listed => "package `{dn}`, which {package.brought_by(d)},",
+            _ => "dependency `{dn}`",
+        }
         let allowed = |c: Str| match c {
             "Root" => false,
             "Foreign" => !std && pkg.trust.contains(dn),
@@ -89,7 +93,7 @@ pub fn enforce(files: List[diag.Source], std: Bool, pkg: package.Manifest, modul
                 match foreign_libs(granted) {
                     Some(ok) => match i.libs.filter(|l| !ok.contains(l)) {
                         [l, ..] => {
-                            let what = if std { "standard library module `{dn}` calls C library `{l}`, which <std>/limen.toml does not declare" } else { "dependency `{dn}` calls C library `{l}`, which limen.toml does not grant it" }
+                            let what = if std { "standard library module `{dn}` calls C library `{l}`, which <std>/limen.toml does not declare" } else { "{who} calls C library `{l}`, which limen.toml does not grant it" }
                             out.push(diag.error("E0320", span, what).note("`{i.name}` reaches `{l}` ({where(files, i.span)})").note("its caps allow C libraries {ok.join(", ")}; to allow this one, add \"foreign={l}\" to them"))
                         },
                         [] => {},
@@ -112,9 +116,10 @@ pub fn enforce(files: List[diag.Source], std: Bool, pkg: package.Manifest, modul
         let how = match c {
             "Root" => "a dependency can never take Root: pass it the narrower capability it needs",
             "Foreign" => "calling C is full trust: if you trust `{dn}` with everything the program can do, add [trust] foreign = [\"{dn}\"] to limen.toml",
+            _ if !(dep.map(|d| d.listed) ?? true) => "to allow it, add to limen.toml: [caps] {dn} = [{(granted + [grant_of(c)[0]]).map(|g| "\"" + g + "\"").join(", ")}]",
             _ => "to allow it, add \"{grant_of(c)[0]}\" to its caps",
         }
-        out.push(diag.error("E0320", span, "dependency `{dn}` uses capability `{c}`, which limen.toml does not grant it").note(takes).note(how))
+        out.push(diag.error("E0320", span, "{who} uses capability `{c}`, which limen.toml does not grant it").note(takes).note(how))
     }
     out
 }

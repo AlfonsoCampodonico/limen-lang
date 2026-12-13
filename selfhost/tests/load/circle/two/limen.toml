@@ -1,0 +1,2 @@
+[dependencies]
+one = { path = "../one" }

@@ -1786,6 +1786,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | W0001 | a renamed built-in method (`map_err`, now `map_error`) |
 | W0002 | a `match` arm, or an alternative of an or-pattern, that can never match |
 | W0003 | a use of a `@deprecated` item from another file |
+| W0005 | a package uses another one that its own limen.toml does not list (section 18) |
 | L0001-L0005 | `limen lint` (section 17), never `limen check`: a variable never used, a `Result` never used, a capability parameter never used, a `match` that `?` would say, a name that shadows another and is not made from it |
 | E0001-E0011 | lexing and parsing: bad character, unclosed string, unexpected token, missing newline, integer too large, bad escape, empty interpolation, untyped parameter, misshapen multi-line string, nested more than 256 deep (brackets, blocks, arguments, unary operators, interpolations, type arguments and sub-patterns inside one another; a chain such as `a + b + c`, `x.f().g()`, `x \|> f` or an `else if` ladder is not nesting), a chain of more than 50,000 links |
 | E0101 | unknown name (with a suggestion) |
@@ -1842,10 +1843,12 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0311 | `return` or `?` leaving a group |
 | E0312 | the function given to a `Shared` value's `update` can wait (a channel, `select`, `group`, `sleep`, stdin, a socket, a program, or another `Shared`) |
 | E0320 | a dependency takes a capability limen.toml does not grant it (in its parameters, on a channel, or through its bounds' methods), or reaches a C library its caps do not name |
-| E0321 | malformed limen.toml, an embed root that is not a directory, or a dependency's limen.toml that declares embed roots |
+| E0321 | malformed limen.toml (a dependency's too), an embed root that is not a directory, a dependency's limen.toml that declares embed roots or names a directory outside its repository, or a name in `[caps]` or `[trust]` that no package has |
 | E0322 | a git dependency could not be fetched |
-| E0323 | limen.lock does not match: a malformed line, or a dependency whose files changed |
+| E0323 | limen.lock does not match: a malformed line, a dependency whose files changed, or a package the program does not list that comes from another repository |
 | E0324 | a trusted dependency calls a C library that limen.lock did not record |
+| E0325 | the packages of the program ask for versions, or sources, of one package that do not fit together |
+| E0326 | packages that depend on each other in a circle |
 | E0330 | a foreign function signature with a type that cannot cross to C (a `mut` parameter of another type than an integer type, `Float`, `Bool`, `Handle` or a C struct, or in a callback, included), too many parameters, or a bad library name |
 | E0331 | a foreign function used as a value instead of called |
 | E0332 | a callback passed to C that is not a top-level function |
@@ -2008,7 +2011,7 @@ pub fn load(text: Str) -> Result[json.Value, Str] {
 }
 ```
 
-- `use NAME` makes module `NAME` available in this file. It looks for `NAME.lmn` next to the file, then a dependency named `NAME` in limen.toml, then the standard library. A file never imports itself.
+- `use NAME` makes module `NAME` available in this file. It looks for `NAME.lmn` next to the file, then a dependency named `NAME` in the limen.toml of the package the file belongs to, then the standard library. A file never imports itself.
 - A standard library module's `use NAME` always means the standard library's `NAME`, so no file or dependency of the program changes what the standard library does. A program can then hold a module `NAME` of its own (a file or a dependency) and the standard library's at once: its own is `NAME`, and the standard library's is named `std/NAME` wherever the program shows names, in messages, in types (`std/url.Url`) and in `limen caps`. The two never meet: natively each module's functions have C names of their own.
 - A module is a file, and belongs to the package it was found in: each file's `use NAME` means the `NAME` that file finds, so two packages can each have a private module `util.lmn`, and a program's own `json.lmn` is not what `use json` means inside a dependency. When modules of one name meet in a program, the plain name is the program's own module's, else that of the package named so, and a package's other modules are named `PKG/NAME` wherever the program shows names (`fetch/util.T`). A file two packages share is one module.
 - Refer to a module's items as `NAME.item`: functions `json.parse(s)`, types `json.Value`, struct literals `json.Field { key, value }`, variants `json.Num(1.0)` and patterns `json.Num(x)`. A function can be used as a value: `let f = json.parse`.
@@ -2037,16 +2040,19 @@ fetch = { path = "../fetch", caps = ["net"] }
 color = { git = "https://example.com/color.git", tag = "v1.2.0" }
 yaml = { git = "git@example.com:me/yaml.git", commit = "3f9c2e1d7a" }
 
+[caps]                                             # what packages that those bring may do
+socket = ["net"]
+
 [embed]                                            # what `embed` may read besides the package
 roots = ["../assets"]
 ```
 
 - `[grants]` takes `net`, `fs`, `listen`, `env`, `exec` and `foreign`, each a string or a list of strings written exactly like the text after `--grant KIND=` (`exec = ["git status|log", "make"]`; an empty argument prefix or prefixes for `*` are E0321). `limen caps` lists them, narrowing included (`grant exec=git status|log`, `"grants"` in `--json`). `fs` takes one directory, relative to limen.toml, with an optional `:ro`. Stdout, Stderr, Stdin, Clock, Rand and Signals are always granted, so listing them is an error. Flags on the command line add to these grants.
 - Grants belong to the program being run: only the limen.toml found for the main file is read for them. A dependency's own limen.toml never grants anything, so adding or updating a dependency cannot widen what the program may do. A dependency gets capabilities in exactly one way: your code passes them to it, and only of the kinds its `caps` allow. `[grants]` decides what reaches `main`; `caps` decides which of those may cross into each dependency.
-- `[embed] roots` lists directories, relative to limen.toml, whose files the program's own files may `embed` besides those of its package (section 11). Each must exist and be a directory, links followed (E0321 otherwise). Like grants, they belong to the program: a dependency embeds only its own directory's files, and a dependency whose limen.toml has an `[embed]` table is E0321, though its limen.toml is otherwise never read. Embedding reads files at compile time, not at run time, so a root grants the program nothing when it runs; it only decides what can be built into it.
+- `[embed] roots` lists directories, relative to limen.toml, whose files the program's own files may `embed` besides those of its package (section 11). Each must exist and be a directory, links followed (E0321 otherwise). Like grants, they belong to the program: a dependency embeds only its own directory's files, and a dependency whose limen.toml has an `[embed]` table is E0321. Embedding reads files at compile time, not at run time, so a root grants the program nothing when it runs; it only decides what can be built into it.
 - A dependency is a directory holding `NAME.lmn`, plus any modules that file uses from the same directory. It cannot be named `std`, which is the standard library's prefix (E0321).
 - `caps` lists what the dependency may use: `net` (Net and Conn), `listen` (Listen, Listener and Conn), `fs`, `stdout`, `stderr`, `stdin`, `clock`, `rand`, `env`, `exec`, `signals`. The default is none. No dependency can take `Root`, and `caps` cannot give `foreign` (E0321); for a dependency named in `[trust] foreign`, `"foreign=LIB"` (`"foreign=z,sqlite3"`) limits the C libraries it may reach (section 9).
-- `[trust] foreign = ["name", ...]` names the dependencies that may call C: declare foreign blocks and take `Foreign`. Calling C is full trust, since C code is outside every capability check, so it is a separate, explicit list rather than one more cap, and only the program's limen.toml can hold it. An untrusted dependency that calls C is E0320. limen.lock gets a line per trusted dependency that calls C, `foreign NAME LIB,LIB`, written on the first build; when an update makes the dependency declare a library the line does not have, the build stops (E0324) until you review it and delete the line.
+- `[trust] foreign = ["name", ...]` names the dependencies, and the packages they bring, that may call C: declare foreign blocks and take `Foreign`. Calling C is full trust, since C code is outside every capability check, so it is a separate, explicit list rather than one more cap, and only the program's limen.toml can hold it. An untrusted dependency that calls C is E0320. limen.lock gets a line per trusted dependency that calls C, `foreign NAME LIB,LIB`, written on the first build; when an update makes the dependency declare a library the line does not have, the build stops (E0324) until you review it and delete the line.
 - Limen has no ambient authority, so a function can only use a capability that reaches it as a parameter. The checker therefore knows everything a dependency can ever do from its signatures, and rejects the program (E0320) if a dependency's function takes a capability it was not granted, counting those held by the structs and enums it takes (the note names the field, `through Ctx.fs`). Granting is still only an upper bound: at run time the dependency gets exactly the capabilities you pass it, which can be narrowed with `only` and `under`.
 - A dependency is a local directory (`path`) or a git repository (`git`) at a `tag` or a `commit` (lowercase hex, at least 7 characters). The URL is `https://`, `http://`, `ssh://`, `git://`, `file://` or `user@host:path`. No registry holds the code: the URL is the name of the source, and the package index (below) only points at URLs.
 - A git dependency is fetched with the `git` command into a cache, one directory per commit: `$LIMEN_CACHE`, else `$XDG_CACHE_HOME/limen`, else `~/.cache/limen`. Fetching needs no grant because it happens in the compiler, before the program exists; `limen lsp` and `limen mcp` never fetch, and report a dependency that is not cached yet (E0322).
@@ -2056,8 +2062,28 @@ roots = ["../assets"]
   color https://example.com/color.git tag:v1.2.0 8d022128f5f177019f1e6aed46f75c93c90815f1 blake2b:5fea136b...
   ```
 
-  Every build uses the locked commit, even if the tag has moved since, and checks the cached files against the hash (E0323). To update a dependency, change its `tag` or `commit`, or delete its line; limen fetches it and rewrites the line.
-- Each dependency must be listed in the program's limen.toml, including dependencies of dependencies: a dependency's own limen.toml is not read.
+  Every git package of the program has a line, listed in limen.toml or not. Every build uses the locked commit, even if the tag has moved since, and checks the cached files against the hash (E0323). To update a dependency, change its `tag` or `commit`, or delete its line; limen fetches it and rewrites the line.
+
+### Packages with dependencies of their own
+
+A package's limen.toml lists its dependencies as a program's does, and a program that uses the package need not list them:
+
+```
+[dependencies]
+color = { git = "https://example.com/color.git", tag = "v1.2.0" }     # v1.2.0, or later and compatible
+yaml2 = { git = "https://example.com/yaml2.git", commit = "3f9c2e1" } # exactly this commit
+mine = { path = "parts/mine" }                                        # this directory
+```
+
+- **Versions.** A version is a tag `v1.2.3` (the `v` and the last numbers are optional), with an optional pre-release `-rc.1`, which comes before the version without it. `tag` asks for that version or a later **compatible** one: one with the same first number, or, while that is 0, the same second. `v1.4.0` does for `v1.2.0`, `v2.0.0` does not, nor does `v0.4.0` for `v0.3.0`. A tag that is not a version does only as itself, and a `commit` only for the same commit.
+- **Choosing.** A program has one version of each package: the latest that the program, or any package in it, asks for. The compiler starts from the program's lines, reads the limen.toml of each package at the version chosen so far, and repeats until nothing changes. No version is chosen that nobody wrote down, so a new release changes no build. A package is known by its name, and one repository has the same name however its URL is spelled (scheme, user, `.git` and a final `/` do not count).
+- **The program decides.** When the program's own line for a package has `commit` or `path`, that is what every package gets, whatever it asks for. When what is asked for does not fit together, E0325 says who asks for what, and gives such a line. Packages that depend on each other in a circle are E0326.
+- **Who may `use` what.** A package's files use the packages its own limen.toml lists, and the program's files those the program lists: a package that another one brings is E0401 in the program, with the line to add. A package that uses one it does not list still finds it when the program lists it, with warning W0005; that will be E0401 in Limen 1.0.
+- **Capabilities.** Only the program's limen.toml grants. The `caps`, `[caps]`, `[trust]` and `[grants]` of a package's own limen.toml are for building it alone, and count for nothing in a program that uses it. A package the program does not list may take no capability until `[caps] NAME = [...]` says so (the words are those of `caps`), nor call C until `[trust] foreign` names it, and is E0320 as any dependency is. A name in `[caps]` or `[trust]` that no package has is E0321, since the next package of that name would get the permission; so is one in `[caps]` that `[dependencies]` lists. When such a package comes from another repository than the one in limen.lock, the build stops (E0323) until its line is deleted there.
+- **What is read.** Of a package's limen.toml only `[package] name` and `[dependencies]` are read; tables and fields this compiler does not know are skipped there, so a package can use a later version's. When the package came from git, a `path` in it must be a directory of its own repository, links followed, and a package fetched from another host cannot ask for a `file://` URL (E0321).
+- **limen.lock** is used first: when the versions it has are still what the rule above gives, nothing else is fetched. Otherwise they are chosen again, keeping the commit of every tag it has.
+
+`limen caps` ends with a line for each package, `package socket v0.2.1 (from fetch): net`, with what limen.toml lets it take and the C libraries it calls (`"packages"` in `--json`).
 
 ### The package index
 
@@ -2073,11 +2099,11 @@ description = "Colors for terminal output"
 caps = ["stdout"]
 ```
 
-- `commit` is the commit the tag pointed at when the entry was written. `caps` are written as in limen.toml, plus `foreign` for a package that calls C. `description` and `caps` may be left out (no description, no capabilities).
+- `commit` is the commit the tag pointed at when the entry was written. `caps` are written as in limen.toml, plus `foreign` for a package that calls C. `description` and `caps` may be left out (no description, no capabilities). A field a compiler does not know is skipped.
 - The index is `https://github.com/AlfonsoCampodonico/limen-index.git`, a git repository cloned each time `limen search` or `limen add` is run; each says on stderr which index it fetches. `LIMEN_INDEX` names another: a git URL, a directory (every `.toml` file at its top) or one file. Empty is the same as unset. An index that cannot be reached is an error, never an empty result.
-- `limen search [WORDS...]` lists the packages whose name or description contains every word (ignoring case), each with its description, its latest version and its capabilities. Versions compare as numbers: a leading `v` is dropped, so `v1.10.0` is newer than `v1.2.0`.
-- `limen add NAME[@VERSION]` adds the latest version, or the one named (`color@1.2.0` or `color@v1.2.0`), to the nearest limen.toml (a new one in the current directory if there is none) as `NAME = { git = "URL", tag = "TAG", caps = [...] }`, with `caps` exactly what the index lists, and prints those capabilities: they are what you are granting. Before writing anything it fetches the tag and refuses when the tag no longer points at the indexed commit (it was moved), or when the package's code takes a capability the index does not list (the same check as E0320, with `caps` set to the index's list). It writes the checked commit to limen.lock. It never grants `foreign`: for a package that calls C it says so, and the program does not build until you add `[trust] foreign = ["NAME"]` yourself.
-- `limen index entry [DIR]`, run at the top of a package's git repository, prints the entry for the tag on the current commit: the name (limen.toml's `[package] name`, else the directory's), the URL of the `origin` remote, the tag and commit, limen.toml's `[package] description`, and the capabilities its functions take, computed from the code. It refuses uncommitted changes and an untagged commit. Publishing a version is adding that entry to the index, for example in a pull request.
+- `limen search [WORDS...]` lists the packages whose name or description contains every word (ignoring case), each with its description, its latest version and its capabilities. Versions compare as above, so `v1.10.0` is newer than `v1.2.0`.
+- `limen add NAME[@VERSION]` adds the latest version, or the one named (`color@1.2.0` or `color@v1.2.0`), to the nearest limen.toml (a new one in the current directory if there is none) as `NAME = { git = "URL", tag = "TAG", caps = [...] }`, with `caps` exactly what the index lists, and prints those capabilities: they are what you are granting. Before writing anything it fetches the tag and refuses when the tag no longer points at the indexed commit (it was moved), or when the package's code takes a capability the index does not list (the same check as E0320, with `caps` set to the index's list). It writes the checked commit to limen.lock. It never grants `foreign`: for a package that calls C it says so, and the program does not build until you add `[trust] foreign = ["NAME"]` yourself. The packages NAME brings are fetched too, at the versions the program will get, and listed; each that takes a capability gets a line in `[caps]`, which is printed as what you are granting, and one that calls C is named. When anything is wrong, neither file is written.
+- `limen index entry [DIR]`, run at the top of a package's git repository, prints the entry for the tag on the current commit: the name (limen.toml's `[package] name`, else the directory's), the URL of the `origin` remote, the tag and commit, limen.toml's `[package] description`, and the capabilities its functions take, computed from the code. It refuses uncommitted changes, an untagged commit, a `path` dependency outside the repository, and a package that uses one its limen.toml does not list (W0005). Publishing a version is adding that entry to the index, for example in a pull request.
 
 ## 19. Standard library
 

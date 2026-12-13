@@ -316,6 +316,12 @@ kubeconfig.
   `limen add` use github.com/AlfonsoCampodonico/limen-index unless
   `LIMEN_INDEX` names another, and publishing a version is a pull request
   there with what `limen index entry` prints.
+- Packages with dependencies of their own. Done: a program lists what it
+  uses, and what its packages need comes with them, each package at one
+  version, the latest anyone asks for (E0325 when that does not fit).
+  Only the program grants: `[caps]` in its limen.toml for the packages it
+  does not list. Left: `limen update`, `limen remove` and `limen deps`.
+  In 1.0 a package that uses one it does not list is an error (W0005 now).
 - The self-hosted compiler as the default for `check`, `caps` and `build`,
   shipped as one generated C file, so building Limen needs only a C
   compiler. Done: `dev/compiler-c.sh` writes the compiler as one C file
