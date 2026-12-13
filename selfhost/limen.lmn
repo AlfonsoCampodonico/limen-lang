@@ -46,6 +46,7 @@ use own
 use package
 use paths
 use phases
+use pkgcmds
 use prelude
 use pure
 use registry
@@ -76,6 +77,9 @@ usage:
   limen spec               (print the language specification)
   limen search [WORDS...]  (search the package index, or the one LIMEN_INDEX names)
   limen add NAME[@VERSION] (add a package from the index to limen.toml, with the caps it declares)
+  limen update [NAME[@VERSION]...]  (newer versions of the program's packages)
+  limen remove NAME        (take a package out of limen.toml)
+  limen deps [NAME]        (the program's packages as a tree, or who brings NAME)
   limen index entry [DIR]  (print the index entry for the package's current tag)
 
 Stdout, Stderr, Stdin, Clock, Rand and Signals are always granted. Net, Fs, Listen, Env, Exec and Foreign exist only
@@ -150,6 +154,12 @@ fn main(root: Root) -> Int {
         ["search", ..words] => registry.search(index_cx(cx, root.env), words),
         ["add", spec] => registry.add(index_cx(cx, root.env), spec),
         ["add", ..] => die_usage(err, "add takes one NAME or NAME@VERSION"),
+        ["update", ..specs] => pkgcmds.update(index_cx(cx, root.env), specs),
+        ["remove", name] => pkgcmds.remove(index_cx(cx, root.env), name),
+        ["remove", ..] => die_usage(err, "remove takes one NAME"),
+        ["deps"] => pkgcmds.deps(index_cx(cx, root.env), None),
+        ["deps", name] => pkgcmds.deps(index_cx(cx, root.env), Some(name)),
+        ["deps", ..] => die_usage(err, "deps takes at most one NAME"),
         ["index", "entry"] => registry.entry(index_cx(cx, root.env), place.absolute(place.cwd)),
         ["index", "entry", dir] => registry.entry(index_cx(cx, root.env), dir),
         ["index", ..] => die_usage(err, "index takes `entry`, and optionally the package's directory"),

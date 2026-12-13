@@ -154,6 +154,9 @@ routed() {
   LIMEN_COMPILER="$out/tsc" "$limen_abs" "$@"
 }
 
+printf '#!/bin/sh\nLIMEN_COMPILER="%s" exec "%s" "$@"\n' "$out/tsc" "$limen_abs" > "$out/limen-tsc"
+chmod +x "$out/limen-tsc"
+
 # compare_c DIR FILE: `build --emit-c` with both compilers (the Limen one
 # through `limen`): the output, the
 # diagnostics on stderr and the exit status, then the C
@@ -1096,6 +1099,16 @@ reg_case "the hosted index, unreachable" plain search
 unset LIMEN_INDEX GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
 echo "$((reg_n - reg_bad))/$reg_n package index cases give the same results"
 [ "$reg_bad" -eq 0 ] || failed=1
+# The commands that only the compiler written in Limen has for packages
+# (selfhost/pkgcmds.lmn): what they say and write is in expected.txt.
+pk=selfhost/tests/pkgcmds
+if sh $pk/run.sh "$out/limen-tsc" "$out/pkgcmds" > "$out/got" 2> "$out/got.err" && diff $pk/expected.txt "$out/got"; then
+  echo "limen update, remove and deps say and write what $pk/expected.txt has"
+else
+  echo "differs: limen update, remove and deps ($pk/expected.txt)"
+  cat "$out/got.err"
+  failed=1
+fi
 # The front-end stamp is not the default yet, and neither is its check:
 # CHECK_STAMP=1 runs it.
 if [ -n "${CHECK_STAMP:-}" ]; then

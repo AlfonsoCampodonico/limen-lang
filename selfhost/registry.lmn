@@ -47,7 +47,7 @@ pub struct Examined {
     warnings: List[diag.Diag],
 }
 
-fn modules_of(self: Examined, name: Str) -> List[(Str, Str)] {
+pub fn modules_of(self: Examined, name: Str) -> List[(Str, Str)] {
     self.packages.filter(|p| p.1 == name)
 }
 
@@ -76,7 +76,7 @@ struct Entry {
 }
 
 // A failed command: its sentence, then status 1.
-fn finish(cx: Ctx, r: Result[Bool, Str]) -> Int {
+pub fn finish(cx: Ctx, r: Result[Bool, Str]) -> Int {
     match r {
         Ok(_) => 0,
         Err(m) => {
@@ -92,7 +92,7 @@ pub fn name_ok(n: Str) -> Bool {
 }
 
 // `FILE:LINE` of byte `lo` of `src`, read from `shown`.
-fn where(shown: Str, src: Str, lo: Int) -> Str {
+pub fn where(shown: Str, src: Str, lo: Int) -> Str {
     "{shown}:{src.slice(0, lo).bytes().count(|b| b == 10) + 1}"
 }
 
@@ -287,17 +287,17 @@ fn search_in(cx: Ctx, words: List[Str]) -> Result[Bool, Str] {
 // ---------- what a package uses ----------
 
 // A TOML string, as limen.toml and the index write them.
-fn quote(s: Str) -> Str {
+pub fn quote(s: Str) -> Str {
     "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\""
 }
 
-fn list(xs: List[Str]) -> Str {
+pub fn list(xs: List[Str]) -> Str {
     "[" + xs.map(quote).join(", ") + "]"
 }
 
 // Check package `name`, one of `deps`, as a dependency of an empty program
 // that uses it and lists all of `deps` by directory.
-fn examine(cx: Ctx, deps: List[package.Dep], name: Str) -> Result[Examined, Str] {
+pub fn examine(cx: Ctx, deps: List[package.Dep], name: Str) -> Result[Examined, Str] {
     let fs = cx.fs
     let work = paths.concat(cx.tmp, "limen-package-{cx.git.rand.int(0, 1 << 30)}-{cx.git.rand.int(0, 1 << 30)}")
     gitdeps.make_dirs(fs, cx.place.locate(work))
@@ -321,7 +321,7 @@ fn in_package(mine: List[(Str, Str)], i: typecheck.FnInfo) -> Bool {
 
 // The capabilities the package's functions take, written as in limen.toml,
 // plus "foreign" when it calls C.
-fn caps_used(mine: List[(Str, Str)], infos: List[typecheck.FnInfo]) -> Result[List[Str], Str] {
+pub fn caps_used(mine: List[(Str, Str)], infos: List[typecheck.FnInfo]) -> Result[List[Str], Str] {
     let infos = infos.filter(|i| in_package(mine, i))
     match infos.find(|i| i.caps.contains("Root")) {
         Some(i) => {
@@ -339,7 +339,7 @@ fn caps_used(mine: List[(Str, Str)], infos: List[typecheck.FnInfo]) -> Result[Li
 // The package around `main` as a build loads it: its limen.toml read, its
 // embed roots checked and its git dependencies fetched; None when there is
 // no limen.toml. A problem comes back rendered.
-fn manifest(cx: Ctx, main: Str) -> Result[Option[package.Manifest], Str] {
+pub fn manifest(cx: Ctx, main: Str) -> Result[Option[package.Manifest], Str] {
     let fs = cx.fs
     let toml = match loader.find_manifest(fs, cx.place, main) {
         Some(t) => t,
@@ -468,7 +468,7 @@ fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
 // ---------- limen add ----------
 
 // `line` added at the end of table `[table]` of limen.toml's text.
-fn insert_line(table: Str, old: Str, line: Str) -> Str {
+pub fn insert_line(table: Str, old: Str, line: Str) -> Str {
     let header = "[" + table + "]"
     if old.trim() == "" {
         return header + "\n" + line + "\n"
@@ -497,7 +497,7 @@ fn insert_line(table: Str, old: Str, line: Str) -> Str {
 
 // limen.toml's text without the bytes of `span`, a key and its value, and
 // the rest of its line.
-fn remove_line(old: Str, span: ast.Span) -> Str {
+pub fn remove_line(old: Str, span: ast.Span) -> Str {
     let after = old.slice(span.hi, old.len())
     old.slice(0, span.lo) + match after.index_of("\n") {
         Some(i) => after.slice(i + 1, after.len()),

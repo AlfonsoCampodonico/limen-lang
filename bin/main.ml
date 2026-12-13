@@ -21,6 +21,9 @@ usage:
   limen spec               (print the language specification)
   limen search [WORDS...]  (search the package index, or the one LIMEN_INDEX names)
   limen add NAME[@VERSION] (add a package from the index to limen.toml, with the caps it declares)
+  limen update [NAME[@VERSION]...]  (newer versions of the program's packages)
+  limen remove NAME        (take a package out of limen.toml)
+  limen deps [NAME]        (the program's packages as a tree, or who brings NAME)
   limen index entry [DIR]  (print the index entry for the package's current tag)
 
 Stdout, Stderr, Stdin, Clock, Rand and Signals are always granted. Net, Fs, Listen, Env, Exec and Foreign exist only
@@ -742,6 +745,8 @@ let () =
     Lsp.serve ~linter:lsp_linter ()
   | "eval" :: _ as args -> routed args (fun () -> die_usage "eval needs the compiler written in Limen")
   | "lint" :: _ as args -> routed args (fun () -> die_usage "lint needs the compiler written in Limen")
+  | ("update" | "remove" | "deps") :: _ as args ->
+      routed args (fun () -> die_usage (List.hd args ^ " needs the compiler written in Limen"))
   | [ "mcp" ] as args -> routed args Mcp.serve
   | [ "spec" ] as args -> routed args (fun () -> print_string Spec_text.text)
   | "search" :: words as args -> routed args (fun () -> registry (fun () -> Registry.search words))

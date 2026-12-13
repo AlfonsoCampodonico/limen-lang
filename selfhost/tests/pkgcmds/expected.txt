@@ -1,0 +1,313 @@
+$ limen deps
+fetch v1.0.0: no capabilities
+  socket v0.1.0: net
+  color v1.2.0: net
+color v1.2.0: net
+here: no capabilities
+exit 0
+
+$ limen deps socket
+socket v0.1.0: net
+  fetch v1.0.0 asks for v0.1.0
+exit 0
+
+$ limen deps color
+color v1.2.0: net
+  limen.toml asks for v1.0.0
+  fetch v1.0.0 asks for v1.2.0
+exit 0
+
+$ limen deps nothing
+limen: the program has no package named `nothing`
+exit 1
+
+$ limen update color
+color v1.2.0 -> v1.10.0
+color v2.0.0 is out, and is not compatible with v1.10.0: limen update color@v2.0.0
+exit 0
+--- limen.toml
+# the program
+[dependencies]
+fetch = { git = "@/fetch", tag = "v1.0.0" } # gets things
+color = { tag = "v1.10.0", git = "@/color", caps = ["net"] }
+here = { path = "here" }
+
+[caps]
+socket = ["net"]
+
+[grants]
+fs = "data:ro"
+--- limen.lock
+fetch tag:v1.0.0
+color tag:v1.10.0
+socket tag:v0.1.0
+
+$ limen update
+fetch v1.0.0 -> v1.1.0
+socket v0.1.0 -> v0.1.5
+socket v0.1.5 takes fs, which limen.toml does not let it: the program does not build until you write, in [caps], socket = ["net", "fs"]
+fetch v2.0.0 is out, and is not compatible with v1.1.0: limen update fetch@v2.0.0
+color v2.0.0 is out, and is not compatible with v1.10.0: limen update color@v2.0.0
+exit 0
+--- limen.toml
+# the program
+[dependencies]
+fetch = { git = "@/fetch", tag = "v1.1.0" } # gets things
+color = { tag = "v1.10.0", git = "@/color", caps = ["net"] }
+here = { path = "here" }
+
+[caps]
+socket = ["net"]
+
+[grants]
+fs = "data:ro"
+--- limen.lock
+fetch tag:v1.1.0
+color tag:v1.10.0
+socket tag:v0.1.5
+
+$ limen update
+nothing to update
+fetch v2.0.0 is out, and is not compatible with v1.1.0: limen update fetch@v2.0.0
+color v2.0.0 is out, and is not compatible with v1.10.0: limen update color@v2.0.0
+exit 0
+
+$ limen update color@1.2.0
+color v1.10.0 -> v1.2.0
+exit 0
+--- limen.toml
+# the program
+[dependencies]
+fetch = { git = "@/fetch", tag = "v1.1.0" } # gets things
+color = { tag = "v1.2.0", git = "@/color", caps = ["net"] }
+here = { path = "here" }
+
+[caps]
+socket = ["net"]
+
+[grants]
+fs = "data:ro"
+--- limen.lock
+fetch tag:v1.1.0
+color tag:v1.2.0
+socket tag:v0.1.5
+
+$ limen update color@v3.0.0
+limen: @/color has no version v3.0.0 of `color`; it has v2.0.0, v1.11.0-rc.1, v1.10.0, v1.2.0, v1.0.0
+exit 1
+
+$ limen update color@v1.11.0-rc.1
+color v1.2.0 -> v1.11.0-rc.1
+exit 0
+--- limen.toml
+# the program
+[dependencies]
+fetch = { git = "@/fetch", tag = "v1.1.0" } # gets things
+color = { tag = "v1.11.0-rc.1", git = "@/color", caps = ["net"] }
+here = { path = "here" }
+
+[caps]
+socket = ["net"]
+
+[grants]
+fs = "data:ro"
+--- limen.lock
+fetch tag:v1.1.0
+color tag:v1.11.0-rc.1
+socket tag:v0.1.5
+
+$ limen update here
+limen: `here` is the directory @/app/here, which has no versions
+exit 1
+
+$ limen update nothing
+limen: the program has no package named `nothing`; to add one, `limen add nothing`
+exit 1
+
+$ limen update socket
+the program had these versions already; limen.toml asks for them now
+socket v0.2.0 is out, and is not compatible with v0.1.5: limen update socket@v0.2.0
+exit 0
+--- limen.toml
+# the program
+[dependencies]
+fetch = { git = "@/fetch", tag = "v1.1.0" } # gets things
+color = { tag = "v1.11.0-rc.1", git = "@/color", caps = ["net"] }
+here = { path = "here" }
+socket = { git = "@/socket", tag = "v0.1.5", caps = ["net"] }
+
+[caps]
+
+[grants]
+fs = "data:ro"
+--- limen.lock
+fetch tag:v1.1.0
+color tag:v1.11.0-rc.1
+socket tag:v0.1.5
+
+$ limen update socket@v0.2.0
+limen: error[E0325]: two versions of `socket` are needed, and they are not compatible
+  --> @/app/limen.toml:6:1
+   |
+ 6 | socket = { git = "@/socket", tag = "v0.2.0", caps = ["net"] }
+   | ^
+  = note: limen.toml asks for socket v0.2.0
+  = note: fetch v1.1.0 asks for socket v0.1.5
+  = note: a program has one version of each package: try versions of `socket` and `fetch` that agree, or choose one for everybody in limen.toml: socket = { git = "@/socket", commit = "COMMIT" }
+
+exit 1
+
+$ limen remove socket
+removed socket v0.1.5 from @/app/limen.toml; `fetch` brings it too, so it is still in the program, and may use nothing now
+socket v0.1.5 takes net, fs, which limen.toml does not let it: the program does not build until you write, in [caps], socket = ["net", "fs"]
+exit 0
+--- limen.toml
+# the program
+[dependencies]
+fetch = { git = "@/fetch", tag = "v1.1.0" } # gets things
+color = { tag = "v1.11.0-rc.1", git = "@/color", caps = ["net"] }
+here = { path = "here" }
+
+[caps]
+
+[grants]
+fs = "data:ro"
+--- limen.lock
+fetch tag:v1.1.0
+color tag:v1.11.0-rc.1
+socket tag:v0.1.5
+
+$ limen remove fetch
+removed fetch v1.1.0 from @/app/limen.toml
+socket v0.1.5 is gone
+exit 0
+--- limen.toml
+# the program
+[dependencies]
+color = { tag = "v1.11.0-rc.1", git = "@/color", caps = ["net"] }
+here = { path = "here" }
+
+[caps]
+
+[grants]
+fs = "data:ro"
+--- limen.lock
+color tag:v1.11.0-rc.1
+
+$ limen remove color
+removed color v1.11.0-rc.1 from @/app/limen.toml
+exit 0
+--- limen.toml
+# the program
+[dependencies]
+here = { path = "here" }
+
+[caps]
+
+[grants]
+fs = "data:ro"
+--- limen.lock
+
+$ limen deps
+here: no capabilities
+exit 0
+
+$ limen update
+fetch v1.0.0 -> v1.1.0
+socket v0.1.5 is new: `fetch` brings it
+socket v0.1.5 takes net, fs, which limen.toml does not let it: the program does not build until you write, in [caps], socket = ["net", "fs"]
+fetch v2.0.0 is out, and is not compatible with v1.1.0: limen update fetch@v2.0.0
+exit 0
+--- limen.toml
+[dependencies]
+fetch = { git = "@/fetch", tag = "v1.1.0" }
+color = { git = "@/color", tag = "nightly" }
+
+[trust]
+foreign = ["socket", "color"]
+--- limen.lock
+fetch tag:v1.1.0
+color tag:nightly
+socket tag:v0.1.5
+
+$ limen update color
+limen: `color` is at tag nightly, which is not a version; say which to use instead: limen update color@VERSION
+exit 1
+
+$ limen update color@v1.2.0
+color nightly -> v1.2.0
+exit 0
+--- limen.toml
+[dependencies]
+fetch = { git = "@/fetch", tag = "v1.1.0" }
+color = { git = "@/color", tag = "v1.2.0" }
+
+[trust]
+foreign = ["socket", "color"]
+--- limen.lock
+fetch tag:v1.1.0
+color tag:v1.2.0
+socket tag:v0.1.5
+
+$ limen remove color
+removed color v1.2.0 from @/app/limen.toml
+exit 0
+--- limen.toml
+[dependencies]
+fetch = { git = "@/fetch", tag = "v1.1.0" }
+
+[trust]
+foreign = ["socket"]
+--- limen.lock
+fetch tag:v1.1.0
+socket tag:v0.1.5
+
+$ limen remove fetch
+removed fetch v1.1.0 from @/app/limen.toml
+socket v0.1.5 is gone
+exit 0
+--- limen.toml
+[dependencies]
+
+[trust]
+--- limen.lock
+
+$ limen update
+fetch v1.0.0 -> v1.1.0
+socket v0.1.0 -> v0.1.5
+socket v0.1.5 takes net, fs, which limen.toml does not let it: the program does not build until you write, in [caps], socket = ["net", "fs"]
+fetch v2.0.0 is out, and is not compatible with v1.1.0: limen update fetch@v2.0.0
+exit 0
+--- limen.toml
+[dependencies]
+fetch = { git = "@/fetch", tag = "v1.1.0" }
+color = { git = "@/color", commit = "COMMIT" }
+--- limen.lock
+fetch tag:v1.1.0
+color commit:COMMIT
+socket tag:v0.1.5
+
+$ limen update color
+limen: `color` is at commit COMMIT; say which version to use instead: limen update color@VERSION
+exit 1
+
+$ limen update color@v1.2.0
+color COMMIT -> v1.2.0
+exit 0
+--- limen.toml
+[dependencies]
+fetch = { git = "@/fetch", tag = "v1.1.0" }
+color = { git = "@/color", tag = "v1.2.0" }
+--- limen.lock
+fetch tag:v1.1.0
+color tag:v1.2.0
+socket tag:v0.1.5
+
+$ limen deps
+@/app/limen.toml lists no packages
+exit 0
+
+$ limen remove color
+limen: `color` is not a dependency in @/app/limen.toml
+exit 1
+
