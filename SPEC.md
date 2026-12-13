@@ -2333,9 +2333,12 @@ HTTP/1.1, plain or over TLS. The server keeps connections alive between requests
 | `handle(conn, handler) -> Bool` | answer one request, then close |
 | `accept_forever(listener, f) -> IoError` | run `f: fn(Conn) -> Int` on each accepted connection in its own task, until accepting fails; an `interleaved` group too |
 | `serve_stream(conn, handler) -> Int` | like `serve_conn` for a handler `fn(Request, Conn) -> Result[(), IoError]` that writes its own response; an error or panic closes the connection |
-| `server(clock) -> Server`, `struct Server { clock, head_ms, body_ms, write_ms, idle_ms, conn_ms, log_panics }` | time limits for a server's connections (below), defaults 10 s, 30 s, 30 s, 60 s and 10 minutes; `0` turns one off. `log_panics` (`true`) writes a line to stderr for each handler that panics (below); `false` turns that off |
+| `server(clock) -> Server`, `struct Server { clock, head_ms, body_ms, write_ms, idle_ms, conn_ms, stop_ms, log_panics }` | time limits for a server's connections (below), defaults 10 s, 30 s, 30 s, 60 s, 10 minutes and, to stop, 25 s; `0` turns one off. `log_panics` (`true`) writes a line to stderr for each handler that panics (below); `false` turns that off |
 | `panic_line(method, path, message) -> Str` | the line a server writes to stderr when a handler panics: `http: GET /todos/7: handler panicked: index 3 is out of range for a list of length 2`, with control characters in the three parts escaped (`\n`, `\r`, `\t`, `\u001b`), so it is always one line |
 | `s.serve_forever(listener, handler)`, `s.serve(listener, count, handler)`, `s.serve_conn(conn, handler)`, `s.serve_stream(conn, handler)` | the functions of the same name, within the limits of `Server` `s` |
+| `s.serve_until(listener, stop, handler) -> Result[(), IoError]` | `s.serve_forever` until the channel `stop` closes or gives a value, then stop cleanly (below): `Ok(())` once every connection has ended, or the error if accepting failed |
+| `s.serve_stream_until(listener, stop, handler) -> Result[(), IoError]` | the same for `s.serve_stream`'s handlers |
+| `accept_until(listener, stop, clock, stop_ms, f) -> Result[(), IoError]` | `accept_forever` until `stop`, for a server of your own: `f: fn(Conn, Chan[()]) -> Int` also gets a channel that closes when the stop begins, and what still runs `stop_ms` later is cancelled |
 | `write_head(conn, status, headers)`, `write_chunk(conn, piece)`, `end_body(conn)` | write a response whose body follows in pieces (`Transfer-Encoding: chunked`) |
 | `read_request(conn)`, `write_response(conn, r)` | one message on a connection; `write_response` says the connection will close |
 
@@ -2346,6 +2349,17 @@ Limits: request heads up to 64 KiB, request bodies up to 8 MiB (read whole, chun
 A handler that panics does not stop the server: the request gets 500 (`serve_conn`, `serve`, `serve_forever`, `handle`) or its connection is closed (`serve_stream`), and the server writes `panic_line` for it to stderr, one line per panic, with the request's method and path and the panic's message. Stderr is always granted (section 9), so this takes no capability: the line goes out through the runtime's own helper, as an uncaught panic's message does. A `Server` with `log_panics = false` writes nothing; to send the message somewhere else, turn it off and catch the panic in the handler yourself (`catch(|| inner(req)) ?? ...`).
 
 Time limits come from a `Server`, `http.server(root.clock)`, whose methods serve as the functions do. Without one, a client may take as long as it likes, so one that sends a byte now and then (slowloris) holds a task forever: use a `Server` for anything that listens on a network. Its limits: `head_ms` for a request's line and headers, from when the server starts waiting for them (the first request) or from its first byte (later ones); `body_ms` for the body after the headers; `write_ms` for sending the response; `idle_ms` for a kept-alive connection waiting for its next request; `conn_ms` for the whole connection, handlers included, after which its task is cancelled. A request that runs out of time once it has started gets 408 and the connection closes; a client that sends nothing, or stays idle too long, is closed without a reply. The reads and writes use `Conn.read_within` and `write_within`, so the limits cost about nothing per request; `conn_ms` is a group with a deadline per connection. `serve_forever` runs each connection as a task that returns `()`, which the group frees as soon as it ends (section 10), so a server's memory stays flat however long it runs.
+
+A server that stops cleanly is given the channel that says when:
+
+```
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("0.0.0.0:8080")?
+    http.server(root.clock).serve_until(l, root.signals.stop_requested(), handler)
+}
+```
+
+When `stop` closes (section 10; a SIGTERM or SIGINT, above), the listener is closed, so new connections are refused. A request under way, or whose first bytes have arrived, is answered, with `Connection: close`. A kept-alive connection waiting for its next request is closed at once, and one that has sent nothing yet has a second to send its first. `serve_until` returns as soon as the last connection has ended; those left `stop_ms` after the stop are cancelled, as at a deadline, and closed. 25 s is under the 30 Kubernetes allows; `docker stop` allows 10, so set `stop_ms` lower there. A handler that writes a stream with no end of its own should capture `stop` and end it then (`stop.recv()` in its `select`), or it is cut off. As with any HTTP/1.1 server, a request sent on an idle connection just as it closes is lost, and clients send it again on a new one.
 
 ```
 use http
