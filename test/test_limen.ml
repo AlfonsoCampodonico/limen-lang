@@ -5671,6 +5671,37 @@ fn main(root: Root) -> Result[(), IoError] {
     ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
     (example "todo_api.lmn")
     "POST /todos -> 201 {\"id\":1,\"title\":\"buy milk\",\"done\":false}\nPOST /todos -> 201 {\"id\":2,\"title\":\"write the README\",\"done\":false}\nPOST /todos -> 400 {\"error\":\"a todo needs a title\"}\nGET /todos -> 200 [{\"id\":1,\"title\":\"buy milk\",\"done\":false},{\"id\":2,\"title\":\"write the README\",\"done\":false}]\nPATCH /todos/1 -> 200 {\"id\":1,\"title\":\"buy milk\",\"done\":true}\nGET /todos/1 -> 200 {\"id\":1,\"title\":\"buy milk\",\"done\":true}\nPATCH /todos/2 -> 400 {\"error\":\"`title`: expected a string, found a number\"}\nDELETE /todos/2 -> 204\nDELETE /todos/2 -> 404 {\"error\":\"no todo 2\"}\nGET /todos -> 200 [{\"id\":1,\"title\":\"buy milk\",\"done\":true}]\nGET /users -> 404 not found\n";
+  (* the observability example's demo: JSON log lines with typed fields, the
+     level changed by a request, and the metrics as a scrape sees them *)
+  out "example-observed"
+    ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
+    (example "observed.lmn")
+    {out|{"level":"info","msg":"request","method":"GET","path":"/hello/ada","status":200,"bytes":11,"ok":true}
+{"level":"info","msg":"request","method":"PUT","path":"/log-level/loud","status":400,"bytes":55,"ok":false}
+{"level":"info","msg":"request","method":"PUT","path":"/log-level/debug","status":200,"bytes":16,"ok":true}
+{"level":"debug","msg":"handling","method":"GET","path":"/hello/grace","headers":4}
+{"level":"info","msg":"request","method":"GET","path":"/hello/grace","status":200,"bytes":13,"ok":true}
+GET /hello/ada -> 200 hello, ada
+PUT /log-level/loud -> 400 log: unknown level `loud` (debug, info, warn or error)
+PUT /log-level/debug -> 200 log level debug
+GET /hello/grace -> 200 hello, grace
+GET /metrics -> 200 text/plain; version=0.0.4; charset=utf-8
+# HELP greetings_total Greetings sent.
+# TYPE greetings_total counter
+greetings_total 2
+# HELP http_requests_total HTTP requests answered, by method, route pattern and status.
+# TYPE http_requests_total counter
+http_requests_total{method="GET",route="/hello/:name",status="200"} 2
+http_requests_total{method="PUT",route="/log-level/:level",status="200"} 1
+http_requests_total{method="PUT",route="/log-level/:level",status="400"} 1
+# HELP http_request_duration_seconds Time a request's handler took to answer, in seconds.
+# TYPE http_request_duration_seconds histogram
+http_request_duration_seconds_count{method="GET",route="/hello/:name"} 2
+http_request_duration_seconds_count{method="PUT",route="/log-level/:level"} 2
+# HELP http_requests_in_flight HTTP requests being answered now.
+# TYPE http_requests_in_flight gauge
+http_requests_in_flight 0
+|out};
   (* std code is checked like user code: a json error names the byte *)
   out "std-json-errors"
     "use json\n\nfn main(root: Root) {\n    for s in [\"\\{\\\"a\\\": [1, 2.5e1, \\\"\\\\u0041\\\"]\\}\", \"[1 2]\", \"\\\"\\\\x\\\"\"] {\n        match json.parse(s) {\n            Ok(v) => root.stdout.print(json.stringify(v)),\n            Err(e) => root.stdout.print(e),\n        }\n    }\n}\n"
@@ -6762,6 +6793,350 @@ fn main(root: Root) {
 }
 |v}
     "INFO  started\nWARN  slow request=42 path=\"/a b\"\nDEBUG line\\nbreak\\ttab k=\"\" q=\"say \\\"hi\\\"\" eq=\"a=b\"\n{\"level\":\"error\",\"msg\":\"failed: \\\"x\\\"\\n\",\"n\":\"1\"}\nERROR back to text\nfalse true Ok(Warn) Err(\"log: unknown level `loud` (debug, info, warn or error)\") true error\n1970-01-01T00:00:00.000Z INFO  t\n2025-11-11T18:22:05.123Z INFO  t\n1969-12-31T23:59:59.999Z INFO  t\n2000-02-29T00:00:00.000Z INFO  t\n9999-12-31T23:59:59.999Z INFO  t\n{\"time\":\"2025-11-11T18:22:05.123Z\",\"level\":\"debug\",\"msg\":\"m\",\"a\":\"b\",\"tab\":\"x\\ty\"}\n";
+  (* typed fields are JSON numbers and booleans, in their place among the
+     text ones; a level shared through a LevelVar changes for every logger
+     made from it, in every task, and `level` goes back to one of its own *)
+  out "std-log-typed"
+    {v|use log
+
+fn worker(l: log.Logger, n: Int) {
+    l.int("worker", n).debug("working")
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let l = log.to_stdout(out)
+    // typed fields keep their place among the others, in text and in JSON
+    let req = l.field("path", "/a b").int("status", 200).float("seconds", 0.25).bool("cached", false).fields([("k", "v")]).int("n", -7)
+    req.info("served")
+    req.json().info("served")
+    l.json().float("whole", 3.0).float("big", 1.5e21).float("small", 0.0000001).float("nan", 0.0 / 0.0).float("inf", 1.0 / 0.0).float("ninf", -1.0 / 0.0).int("min", -9223372036854775807 - 1).warn("floats")
+    // a number as text stays a string, and text that looks like JSON is still text
+    l.json().field("id", "42").field("t", "true").bool("t2", true).error("strings")
+    out.print(req.render(Some(1762885325123), log.Debug, "not written, only built"))
+    out.print(l.json().bool("ok", true).render(None, log.Error, "x\ny"))
+    out.print(log.format_line(log.Json, None, log.Info, "plain", [("n", "1")]))
+
+    // a level shared between tasks: every logger made from it follows a set
+    let v = log.level_var(log.Warn)
+    let apart = log.level_var(log.Warn)
+    let shared_l = l.level_from(v).field("svc", "api")
+    let child = shared_l.int("task", 1)
+    out.print("{v.get()} {shared_l.min_level()} {shared_l.enabled(log.Info)} {l.min_level()}")
+    shared_l.info("hidden: the level is warn")
+    child.warn("shown")
+    let _ = group g {
+        g.go(|| v.set(log.Debug))
+    }
+    out.print("{v.get()} {shared_l.min_level()} {child.enabled(log.Debug)} {l.enabled(log.Debug)}")
+    let _ = group g {
+        for n in [1, 2] {
+            g.go(|| worker(child, n))
+        }
+    }
+    // a level of its own again; the shared one goes on without it
+    let fixed = child.level(log.Error)
+    v.set(log.Info)
+    fixed.warn("hidden: fixed at error")
+    child.debug("hidden: the shared level is info now")
+    child.info("shown again")
+    let copy = v
+    copy.set(log.Error)
+    out.print("{v.get()} {fixed.min_level()} {child.min_level()} {fixed.level_from(v).min_level()} {apart.get()}")
+}
+|v}
+    {out|INFO  served path="/a b" status=200 seconds=0.25 cached=false k=v n=-7
+{"level":"info","msg":"served","path":"/a b","status":200,"seconds":0.25,"cached":false,"k":"v","n":-7}
+{"level":"warn","msg":"floats","whole":3.0,"big":1.5e+21,"small":1e-07,"nan":"nan","inf":"inf","ninf":"-inf","min":-9223372036854775808}
+{"level":"error","msg":"strings","id":"42","t":"true","t2":true}
+2025-11-11T18:22:05.123Z DEBUG not written, only built path="/a b" status=200 seconds=0.25 cached=false k=v n=-7
+{"level":"error","msg":"x\ny","ok":true}
+{"level":"info","msg":"plain","n":"1"}
+Warn Warn false Info
+WARN  shown svc=api task=1
+Debug Debug true false
+DEBUG working svc=api task=1 worker=1
+DEBUG working svc=api task=1 worker=2
+INFO  shown again svc=api task=1
+Error Error Error Error Warn
+|out};
+  (* counters, gauges and histograms from eight tasks at once, the text
+     format with its escapes, and what a program gets wrong *)
+  let metrics_src = {v|use metrics
+
+fn why[T](r: Result[T, Str]) -> Str {
+    match r {
+        Ok(_) => "accepted",
+        Err(e) => e,
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let reg = metrics.registry()
+    out.print("[{reg.render()}]")
+    let jobs = reg.counter("jobs_total", "Jobs finished.")
+    let failed = reg.counter_vec("jobs_failed_total", "Jobs that failed,\nby \\reason\\ and \"queue\".", ["reason", "queue"])
+    let depth = reg.gauge("queue_depth", "")
+    let temp = reg.gauge_vec("temperature_celsius", "Temperature.", ["room"])
+    let took = reg.histogram("job_duration_seconds", "How long a job ran.", [0.1, 0.5, 1.0])
+    let sizes = reg.histogram_vec("job:size_bytes", "Sizes.", ["kind"], metrics.exponential_buckets(1.0, 10.0, 3))
+    let idle = reg.counter_vec("idle_total", "Registered, never counted.", ["a"])
+    // before anything is counted: zeros for what has no labels, no series
+    // yet for what has
+    out.write(reg.render())
+    out.print("--")
+    // many tasks, one total
+    let _ = group g {
+        for t in 0..<8 {
+            g.go(|| {
+                let mine = failed.labels(["timeout", "q{t % 2}"])
+                for _ in 0..<500 {
+                    jobs.inc()
+                    took.observe(0.25)
+                    depth.add(0.5)
+                    mine.add(2)
+                    failed.labels(["time\"out\n\\", "b"]).inc()
+                }
+            })
+        }
+    }
+    jobs.add(0)
+    depth.dec()
+    depth.inc()
+    depth.add(-0.25)
+    temp.labels(["lab"]).set(-3.5)
+    temp.labels(["attic"]).set(1.0 / 0.0)
+    temp.labels(["cellar"]).set(1e21)
+    took.observe(0.1)
+    took.observe(0.05)
+    took.observe(7.0)
+    took.observe(-1.0)
+    sizes.labels(["b"]).observe(5.0)
+    sizes.labels(["a"]).observe(5000.0)
+    sizes.labels(["a"]).observe(0.0 / 0.0)
+    out.write(reg.render())
+    out.print("--")
+    out.print("{jobs.value()} {failed.labels(["timeout", "q1"]).value()} {depth.value()} {temp.labels(["lab"]).value()} {took.count()} {took.buckets()} {took.sum()} {sizes.labels(["b"]).buckets()}")
+    out.print("{metrics.default_buckets()} {metrics.linear_buckets(0.0, 2.5, 3)} {metrics.content_type()}")
+    // what a program gets wrong panics where it is wrong
+    for bad in [
+        why(catch(|| reg.counter("jobs_total", ""))),
+        why(catch(|| reg.gauge("job_duration_seconds_sum", ""))),
+        why(catch(|| reg.gauge("job_duration_seconds", ""))),
+        why(catch(|| reg.histogram("jobs", "", [1.0]))),
+        why(catch(|| reg.histogram("x", "", [1.0, 1.0]))),
+        why(catch(|| reg.histogram("x", "", [1.0, 0.0 / 0.0]))),
+        why(catch(|| reg.histogram_vec("x", "", ["le"], []))),
+        why(catch(|| reg.counter("9lives", ""))),
+        why(catch(|| reg.counter("", ""))),
+        why(catch(|| reg.counter_vec("x", "", ["a:b"]))),
+        why(catch(|| reg.counter_vec("x", "", ["__name"]))),
+        why(catch(|| reg.counter_vec("x", "", ["a", "a"]))),
+        why(catch(|| failed.labels(["timeout"]))),
+        why(catch(|| idle.labels([]))),
+        why(catch(|| reg.gauge_vec("plain", "", []).labels(["v"]))),
+        why(catch(|| jobs.add(-1))),
+    ] {
+        out.print(bad)
+    }
+    // a refused registration left nothing behind
+    out.print("{reg.render().contains("# TYPE x ")} {reg.render().contains("# TYPE jobs histogram")} {jobs.value()}")
+    // two registries are two registries: the same name in each is two counters
+    let other = metrics.registry()
+    let other_jobs = other.counter("jobs_total", "")
+    other_jobs.inc()
+    out.print("{other_jobs.value()} {jobs.value()} {other.render().lines()}")
+}
+|v} in
+  let metrics_want = {out|[]
+# HELP jobs_total Jobs finished.
+# TYPE jobs_total counter
+jobs_total 0
+# HELP jobs_failed_total Jobs that failed,\nby \\reason\\ and "queue".
+# TYPE jobs_failed_total counter
+# TYPE queue_depth gauge
+queue_depth 0
+# HELP temperature_celsius Temperature.
+# TYPE temperature_celsius gauge
+# HELP job_duration_seconds How long a job ran.
+# TYPE job_duration_seconds histogram
+job_duration_seconds_bucket{le="0.1"} 0
+job_duration_seconds_bucket{le="0.5"} 0
+job_duration_seconds_bucket{le="1"} 0
+job_duration_seconds_bucket{le="+Inf"} 0
+job_duration_seconds_sum 0
+job_duration_seconds_count 0
+# HELP job:size_bytes Sizes.
+# TYPE job:size_bytes histogram
+# HELP idle_total Registered, never counted.
+# TYPE idle_total counter
+--
+# HELP jobs_total Jobs finished.
+# TYPE jobs_total counter
+jobs_total 4000
+# HELP jobs_failed_total Jobs that failed,\nby \\reason\\ and "queue".
+# TYPE jobs_failed_total counter
+jobs_failed_total{reason="time\"out\n\\",queue="b"} 4000
+jobs_failed_total{reason="timeout",queue="q0"} 4000
+jobs_failed_total{reason="timeout",queue="q1"} 4000
+# TYPE queue_depth gauge
+queue_depth 1999.75
+# HELP temperature_celsius Temperature.
+# TYPE temperature_celsius gauge
+temperature_celsius{room="attic"} +Inf
+temperature_celsius{room="cellar"} 1e+21
+temperature_celsius{room="lab"} -3.5
+# HELP job_duration_seconds How long a job ran.
+# TYPE job_duration_seconds histogram
+job_duration_seconds_bucket{le="0.1"} 3
+job_duration_seconds_bucket{le="0.5"} 4003
+job_duration_seconds_bucket{le="1"} 4003
+job_duration_seconds_bucket{le="+Inf"} 4004
+job_duration_seconds_sum 1006.15
+job_duration_seconds_count 4004
+# HELP job:size_bytes Sizes.
+# TYPE job:size_bytes histogram
+job:size_bytes_bucket{kind="a",le="1"} 0
+job:size_bytes_bucket{kind="a",le="10"} 0
+job:size_bytes_bucket{kind="a",le="100"} 0
+job:size_bytes_bucket{kind="a",le="+Inf"} 2
+job:size_bytes_sum{kind="a"} NaN
+job:size_bytes_count{kind="a"} 2
+job:size_bytes_bucket{kind="b",le="1"} 0
+job:size_bytes_bucket{kind="b",le="10"} 1
+job:size_bytes_bucket{kind="b",le="100"} 1
+job:size_bytes_bucket{kind="b",le="+Inf"} 1
+job:size_bytes_sum{kind="b"} 5
+job:size_bytes_count{kind="b"} 1
+# HELP idle_total Registered, never counted.
+# TYPE idle_total counter
+--
+4000 4000 1999.75 -3.5 4004 [3, 4003, 4003] 1006.15 [0, 1, 1]
+[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0] [0.0, 2.5, 5.0] text/plain; version=0.0.4; charset=utf-8
+metrics: `jobs_total` is already registered
+metrics: `job_duration_seconds_sum` cannot be registered beside `job_duration_seconds`: both would write `job_duration_seconds_sum`
+metrics: `job_duration_seconds` is already registered
+accepted
+metrics: the bounds of the histogram `x` must rise, and 1 follows 1
+metrics: the histogram `x` has a bound that is not a finite number
+metrics: the histogram `x` cannot have a label `le`, which names its buckets
+metrics: `9lives` is not a metric name (letters, digits, `_` and `:`, not starting with a digit)
+metrics: `` is not a metric name (letters, digits, `_` and `:`, not starting with a digit)
+metrics: `a:b` is not a label name for `x` (letters, digits and `_`, not starting with a digit or `__`)
+metrics: `__name` is not a label name for `x` (letters, digits and `_`, not starting with a digit or `__`)
+metrics: `x` has the label `a` twice
+metrics: `jobs_failed_total` takes 2 label values, and `labels` was given 1
+metrics: `idle_total` takes 1 label values, and `labels` was given 0
+metrics: `plain` takes no label values, and `labels` was given 1
+metrics: a counter only goes up, and `add` was given -1
+false true 4000
+1 4000 ["# TYPE jobs_total counter", "jobs_total 1"]
+|out} in
+  out "std-metrics" metrics_src metrics_want;
+  check_tsan "std-metrics" metrics_src metrics_want;
+  (* routes measured by method, pattern and status: the pattern is the
+     label, never the path a client sent; a handler that panics is a 500;
+     a request no route matches is not counted *)
+  out "std-metrics-http"
+    {v|use http
+use metrics
+
+fn req(method: Str, path: Str) -> http.Request {
+    http.Request { method, path, version: "HTTP/1.1", headers: [], body: "" }
+}
+
+// The lines that do not depend on how long a handler took.
+fn steady(text: Str) -> Str {
+    text.lines().filter(|l| !l.contains("_bucket") && !l.contains("_sum")).join("\n")
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let reg = metrics.registry()
+    let in_flight: Chan[Str] = channel(1)
+    let routes = reg.instrument(root.clock, [
+        http.on("GET /todos", |r, p| http.text(200, "list")),
+        http.on("POST /todos", |r, p| http.text(201, "made")),
+        http.on("GET /todos/:id", |r, p| match p.int("id") {
+            Some(id) => http.text(200, "todo {id}"),
+            None => http.text(404, "no such todo"),
+        }),
+        http.on("GET /boom", |r, p| panic("boom")),
+        http.on("GET /busy", |r, p| {
+            // the metrics as a request sees them while it is being answered
+            in_flight.send(reg.render().lines().find(|l| l.starts_with("http_requests_in_flight")) ?? "")
+            http.text(200, "")
+        }),
+        http.on("/any/*rest", |r, p| http.text(204, "")),
+    ]) + [reg.route(), reg.route("/internal/metrics")]
+    for (method, path) in [
+        ("GET", "/todos"),
+        ("GET", "/todos?done=1"),
+        ("HEAD", "/todos"),
+        ("POST", "/todos"),
+        ("GET", "/todos/1"),
+        ("GET", "/todos/2"),
+        ("GET", "/todos/x"),
+        ("GET", "/busy"),
+        ("BREW", "/any/pot"),
+        ("PROPFIND", "/any/a/b"),
+        ("DELETE", "/any"),
+        ("GET", "/nothing/here"),
+        ("PUT", "/todos"),
+    ] {
+        out.print("{method} {path} -> {http.route(req(method, path), routes).status}")
+    }
+    out.print("GET /boom -> {catch(|| http.route(req("GET", "/boom"), routes).status)}")
+    out.print(in_flight.recv() ?? "")
+    let scraped = http.route(req("GET", "/metrics"), routes)
+    out.print("{scraped.status} {scraped.header("content-type")} {scraped.body == reg.render()} {http.route(req("GET", "/internal/metrics"), routes).body == scraped.body} {http.route(req("POST", "/metrics"), routes).status}")
+    out.print(steady(scraped.body))
+    out.print("{catch(|| { reg.instrument(root.clock, []) ; })}")
+}
+|v}
+    {out|GET /todos -> 200
+GET /todos?done=1 -> 200
+HEAD /todos -> 200
+POST /todos -> 201
+GET /todos/1 -> 200
+GET /todos/2 -> 200
+GET /todos/x -> 404
+GET /busy -> 200
+BREW /any/pot -> 204
+PROPFIND /any/a/b -> 204
+DELETE /any -> 204
+GET /nothing/here -> 404
+PUT /todos -> 405
+GET /boom -> Err("boom")
+http_requests_in_flight 1
+200 Some("text/plain; version=0.0.4; charset=utf-8") true true 405
+# HELP http_requests_total HTTP requests answered, by method, route pattern and status.
+# TYPE http_requests_total counter
+http_requests_total{method="DELETE",route="/any/*rest",status="204"} 1
+http_requests_total{method="GET",route="/boom",status="500"} 1
+http_requests_total{method="GET",route="/busy",status="200"} 1
+http_requests_total{method="GET",route="/todos",status="200"} 2
+http_requests_total{method="GET",route="/todos/:id",status="200"} 2
+http_requests_total{method="GET",route="/todos/:id",status="404"} 1
+http_requests_total{method="HEAD",route="/todos",status="200"} 1
+http_requests_total{method="POST",route="/todos",status="201"} 1
+http_requests_total{method="other",route="/any/*rest",status="204"} 2
+# HELP http_request_duration_seconds Time a request's handler took to answer, in seconds.
+# TYPE http_request_duration_seconds histogram
+http_request_duration_seconds_count{method="DELETE",route="/any/*rest"} 1
+http_request_duration_seconds_count{method="GET",route="/boom"} 1
+http_request_duration_seconds_count{method="GET",route="/busy"} 1
+http_request_duration_seconds_count{method="GET",route="/todos"} 2
+http_request_duration_seconds_count{method="GET",route="/todos/:id"} 3
+http_request_duration_seconds_count{method="HEAD",route="/todos"} 1
+http_request_duration_seconds_count{method="POST",route="/todos"} 1
+http_request_duration_seconds_count{method="other",route="/any/*rest"} 2
+# HELP http_requests_in_flight HTTP requests being answered now.
+# TYPE http_requests_in_flight gauge
+http_requests_in_flight 0
+Err("metrics: `http_requests_total` is already registered")
+|out};
   exits "example-csvstats" ~grants:{ no_grants with args = [ "--sum"; "amount"; "--by"; "region"; "--log-level"; "error" ] }
     ~feed:"printf 'region,amount\\nnorth,10.5\\nsouth,2\\nnorth,x\\n\"we,st\",1\\nnorth,1e1\\n'"
     (example "csvstats.lmn") "region,amount\nnorth,20.50\nsouth,2.00\n\"we,st\",1.00\n" 0;
@@ -16451,6 +16826,7 @@ fn main(root: Root) {
     [
       ("example-todo-api-tests-native", "todo_api.lmn", "14 tests, 0 failed", [ "--native" ]);
       ("example-site-operator-tests-native", "site_operator.lmn", "25 tests, 0 failed", [ "--native" ]);
+      ("example-observed-tests-native", "observed.lmn", "2 tests, 0 failed", [ "--native" ]);
     ];
   (* the foreign grant is announced as full access, and `limen check` lists who calls C *)
   put "capp/limen.toml" "[package]\nname = \"capp\"\n\n[dependencies]\ncdep = { path = \"../cdep\" }\n\n[trust]\nforeign = [\"cdep\"]\n\n[grants]\nforeign = \"c\"\n";
@@ -16973,6 +17349,65 @@ fn main(root: Root) {
     ok "fn-field-caps-json" (code = 0 && Interp_util.find_sub o {|"callbacks_via":"Handlers.on_get"|} 0 <> None) (sprintf "code %d, out %S, err %S" code o e);
     Sys.remove f
   end);
+  (* a registry, its metrics and a shared log level are no capabilities:
+     the functions that take them take none, and only measuring requests
+     needs one, the Clock *)
+  (if selected "observability-caps" then begin
+    let f = Filename.temp_file "observed" ".lmn" in
+    let oc = open_out f in
+    output_string oc {v|use http
+use log
+use metrics
+
+fn count(c: metrics.Counter) {
+    c.inc()
+}
+
+fn text(reg: metrics.Registry) -> Str {
+    reg.render()
+}
+
+fn timer(reg: metrics.Registry) -> metrics.Histogram {
+    reg.histogram("job_duration_seconds", "", metrics.default_buckets())
+}
+
+fn measured(reg: metrics.Registry, clock: Clock, routes: List[http.Route]) -> List[http.Route] {
+    reg.instrument(clock, routes)
+}
+
+fn louder(v: log.LevelVar) {
+    v.set(log.Debug)
+}
+
+fn say(l: log.Logger) {
+    l.int("n", 1).info("x")
+}
+
+fn main(root: Root) {
+    let reg = metrics.registry()
+    count(reg.counter("jobs_total", ""))
+    timer(reg).observe(1.0)
+    let v = log.level_var(log.Info)
+    louder(v)
+    say(log.to_stdout(root.stdout).level_from(v))
+    root.stdout.write(text(reg))
+    let _ = measured(reg, root.clock, [])
+}
+|v};
+    close_out oc;
+    let code, o, e = limen_cli [ "caps"; f ] in
+    ok "observability-caps"
+      (code = 0 && o = {out|count     pure itself, runs callbacks (via metrics.Counter.bump)
+text      pure itself, runs callbacks (via metrics.Registry.add.collect)
+timer     pure itself, runs callbacks (via metrics.Registry.add.collect)
+measured  Clock + callbacks
+louder    pure itself, runs callbacks (via log.LevelVar.read)
+say       Stdout (via log.Logger.sink.ToStdout), Stderr (via log.Logger.sink.ToStderr), Clock (via log.Logger.clock) + callbacks
+main      Root
+|out})
+      (sprintf "code %d, out %S, err %S" code o e);
+    Sys.remove f
+  end);
   (* limen caps lists the program's own functions, its modules' included;
      --all adds the standard library's, --json has them all; the functions
      the compiler writes for a JSON conversion (`json.to$1`) never show *)
@@ -17321,7 +17756,7 @@ fn main(root: Root) {
   let listed = List.sort compare (List.map (fun (d : Package.dep) -> d.dname) manifest.deps) in
   ok "std-manifest-complete" (listed = List.sort compare (List.map fst Std_text.modules)) (String.concat ", " listed);
   ok "std-manifest-http" (List.exists (fun (d : Package.dep) -> d.dname = "http" && d.caps = [ "net"; "listen"; "clock" ]) manifest.deps) "http: net, listen, clock (server time limits)";
-  ok "std-manifest-sql" (List.exists (fun (d : Package.dep) -> d.dname = "sql" && d.caps = [ "fs"; "foreign=sqlite3" ]) manifest.deps && manifest.trust = [ "sql"; "crypto"; "protobuf"; "http"; "http2" ]) "sql: fs, sqlite3, trusted with C";
+  ok "std-manifest-sql" (List.exists (fun (d : Package.dep) -> d.dname = "sql" && d.caps = [ "fs"; "foreign=sqlite3" ]) manifest.deps && manifest.trust = [ "sql"; "crypto"; "protobuf"; "http"; "http2"; "metrics" ]) "sql: fs, sqlite3, trusted with C";
   ok "std-manifest-time" (List.exists (fun (d : Package.dep) -> d.dname = "time" && d.caps = [ "clock"; "fs" ]) manifest.deps) "time: clock (within), fs (load_zone)";
   ok "std-manifest-log" (List.exists (fun (d : Package.dep) -> d.dname = "log" && d.caps = [ "stdout"; "stderr"; "clock" ]) manifest.deps) "log: stdout, stderr, clock";
   ok "std-manifest-path" (List.exists (fun (d : Package.dep) -> d.dname = "path" && d.caps = [ "fs" ]) manifest.deps) "path: fs (walk)";
@@ -17332,8 +17767,9 @@ fn main(root: Root) {
   ok "std-manifest-crypto" (List.exists (fun (d : Package.dep) -> d.dname = "crypto" && d.caps = [ "rand" ]) manifest.deps) "crypto: rand (keys and nonces), trusted with the runtime's OpenSSL helper";
   ok "std-manifest-redis" (List.exists (fun (d : Package.dep) -> d.dname = "redis" && d.caps = [ "net" ]) manifest.deps) "redis: net";
   ok "std-manifest-http2" (List.exists (fun (d : Package.dep) -> d.dname = "http2" && d.caps = [ "net"; "listen"; "clock" ]) manifest.deps) "http2: net, listen (the server), clock (deadlines)";
+  ok "std-manifest-metrics" (List.exists (fun (d : Package.dep) -> d.dname = "metrics" && d.caps = [ "clock" ]) manifest.deps) "metrics: clock (instrument's timings), trusted with the runtime's helper for a Float's bits";
   ok "std-manifest-pure"
-    (List.for_all (fun (d : Package.dep) -> List.mem d.dname [ "http"; "sql"; "time"; "log"; "path"; "uuid"; "postgres"; "redis"; "stream"; "websocket"; "crypto"; "kube"; "http2"; "grpc" ] || d.caps = []) manifest.deps)
+    (List.for_all (fun (d : Package.dep) -> List.mem d.dname [ "http"; "sql"; "time"; "log"; "path"; "uuid"; "postgres"; "redis"; "stream"; "websocket"; "crypto"; "kube"; "http2"; "grpc"; "metrics" ] || d.caps = []) manifest.deps)
     "the others are pure";
   let real_std = !Modules.std_modules in
   let std_errs name extra src =

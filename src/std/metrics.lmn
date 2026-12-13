@@ -1,0 +1,629 @@
+// Metrics: counters, gauges and histograms that many tasks update at once,
+// kept in a registry that writes them in the Prometheus text format, with a
+// route that serves it from an `http` server and a wrapper that measures a
+// server's routes.
+//
+//     let reg = metrics.registry()
+//     let jobs = reg.counter("jobs_total", "Jobs finished.")
+//     let failed = reg.counter_vec("jobs_failed_total", "Jobs that failed, by reason.", ["reason"])
+//     let took = reg.histogram("job_duration_seconds", "How long a job ran.", metrics.default_buckets())
+//
+//     jobs.inc()
+//     failed.labels(["timeout"]).inc()
+//     took.observe(0.25)
+//     reg.render()    // the text a Prometheus server scrapes
+//
+// A registry and the metrics made from it are shared, not copied, as a
+// channel is: every copy of a `Counter` counts into the same number, from
+// any task. Updating one is a few atomic steps of the processor and takes no
+// lock; a metric with labels looks its series up by the label values first
+// (`labels`), so keep the series it gives where a value is updated often.
+//
+// None of it is a capability: a registry reaches no file and no socket, and
+// holding one grants nothing. Serving it is the program's choice, by
+// mounting `reg.route()` on a listener the program was granted.
+use http
+
+// A Float's bits, to keep one in an Atomic, which holds an Int.
+foreign "limen" {
+    fn limen_float_bits(x: Float) -> Int
+    fn limen_float_from_bits(n: Int) -> Float
+}
+
+// ---------- the registry ----------
+
+// The metrics of a program, or of a part of one, in the order they were
+// registered. Make one with `registry()`.
+pub struct Registry {
+    add: fn(Family),
+    families: fn() -> List[Family],
+}
+
+// One metric as the registry keeps it: what `render` writes about it, and
+// how to read its series.
+struct Family {
+    name: Str,
+    help: Str,
+    kind: Str,
+    labels: List[Str],
+    bounds: List[Float],
+    collect: fn() -> List[Series],
+}
+
+// One series of a metric: its label values, in the order of the metric's
+// label names, and its numbers now.
+struct Series {
+    labels: List[Str],
+    point: Point,
+}
+
+enum Point {
+    Whole(Int),
+    Real(Float),
+    // observations per bucket, the last one those above every bound, and
+    // the sum of the values observed
+    Spread(List[Int], Float),
+}
+
+// An empty registry.
+pub fn registry() -> Registry {
+    let all: Shared[List[Family]] = shared([])
+    Registry {
+        add: |f| {
+            let _ = all.update(|fs| {
+                refuse_taken(fs, f)
+                fs + [f]
+            })
+        },
+        families: || all.get(),
+    }
+}
+
+// The names a metric writes samples under.
+fn claims(f: Family) -> List[Str] {
+    if f.kind == "histogram" {
+        [f.name, f.name + "_bucket", f.name + "_sum", f.name + "_count"]
+    } else {
+        [f.name]
+    }
+}
+
+fn refuse_taken(fs: List[Family], f: Family) {
+    let wanted = claims(f)
+    for g in fs {
+        for taken in claims(g) {
+            if wanted.contains(taken) {
+                if taken == f.name && g.name == f.name {
+                    panic("metrics: `{f.name}` is already registered")
+                }
+                panic("metrics: `{f.name}` cannot be registered beside `{g.name}`: both would write `{taken}`")
+            }
+        }
+    }
+}
+
+fn is_letter(b: Int) -> Bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 95
+}
+
+// A metric name is letters, digits, `_` and `:`, not starting with a digit;
+// a label name the same without `:`, and not starting with `__`, which
+// Prometheus keeps for itself.
+fn valid_name(s: Str, colon: Bool) -> Bool {
+    let bs = s.bytes()
+    if bs.is_empty() || !(is_letter(bs[0]) || (colon && bs[0] == 58)) {
+        return false
+    }
+    bs.all(|b| is_letter(b) || (b >= 48 && b <= 57) || (colon && b == 58))
+}
+
+fn check_names(kind: Str, name: Str, labels: List[Str]) {
+    if !valid_name(name, true) {
+        panic("metrics: `{name}` is not a metric name (letters, digits, `_` and `:`, not starting with a digit)")
+    }
+    for (i, l) in labels.with_index() {
+        if !valid_name(l, false) || l.starts_with("__") {
+            panic("metrics: `{l}` is not a label name for `{name}` (letters, digits and `_`, not starting with a digit or `__`)")
+        }
+        if kind == "histogram" && l == "le" {
+            panic("metrics: the histogram `{name}` cannot have a label `le`, which names its buckets")
+        }
+        if labels.take(i).contains(l) {
+            panic("metrics: `{name}` has the label `{l}` twice")
+        }
+    }
+}
+
+// The series of a metric with labels, by their label values: a map for
+// each label name in turn, from that label's value to the maps below, and
+// at the end the series. Finding one is a map lookup per label, with
+// nothing built on the way.
+enum Node[T] {
+    Leaf(T),
+    Branch(Map[Str, Node[T]]),
+}
+
+fn find[T](node: Node[T], values: List[Str], i: Int) -> Option[T] {
+    match node {
+        Leaf(t) => Some(t),
+        Branch(m) => match m.get(values[i]) {
+            Some(below) => find(below, values, i + 1),
+            None => None,
+        },
+    }
+}
+
+// `node` with `fresh` as the series for `values`, unless it has one.
+fn put[T](node: Node[T], values: List[Str], i: Int, fresh: T) -> Node[T] {
+    match node {
+        Leaf(_) => node,
+        Branch(m) => {
+            let below = m.get(values[i]) ?? (if i + 1 == values.len() { Leaf(fresh) } else { Branch(map()) })
+            let mut m2 = m
+            m2[values[i]] = put(below, values, i + 1, fresh)
+            Branch(m2)
+        },
+    }
+}
+
+fn walk[T](node: Node[T], values: List[Str], mut out: List[(List[Str], T)]) {
+    match node {
+        Leaf(t) => out.push((values, t)),
+        Branch(m) => {
+            for (v, below) in m.entries() {
+                walk(below, values + [v], mut out)
+            }
+        },
+    }
+}
+
+// The series of a metric with `n` labels, one or more, each made by `make`
+// the first time its label values are asked for: the function that finds
+// or makes one, and the one that lists them all.
+fn series_of[T](name: Str, n: Int, make: fn() -> T) -> (fn(List[Str]) -> T, fn() -> List[(List[Str], T)]) {
+    let kids: Shared[Node[T]] = shared(Branch(map()))
+    let child = |values: List[Str]| {
+        if values.len() != n {
+            panic("metrics: `{name}` takes {n} label values, and `labels` was given {values.len()}")
+        }
+        match find(kids.get(), values, 0) {
+            Some(kid) => kid,
+            None => {
+                let fresh = make()
+                match find(kids.update(|root| put(root, values, 0, fresh)), values, 0) {
+                    Some(kid) => kid,
+                    None => fresh,
+                }
+            },
+        }
+    }
+    (child, || {
+        let mut out: List[(List[Str], T)] = []
+        walk(kids.get(), [], mut out)
+        out
+    })
+}
+
+// Register a metric whose series are made by `make` and read by `read`, and
+// return the function that gives the series for a list of label values: one
+// for each list, or the only one of a metric without labels, which is there
+// from the start.
+fn family[T](self: Registry, kind: Str, name: Str, help: Str, labels: List[Str], bounds: List[Float], make: fn() -> T, read: fn(T) -> Point) -> fn(List[Str]) -> T {
+    check_names(kind, name, labels)
+    if labels.is_empty() {
+        let only = make()
+        (self.add)(Family { name, help, kind, labels, bounds, collect: || [Series { labels: [], point: read(only) }] })
+        return |values: List[Str]| {
+            if !values.is_empty() {
+                panic("metrics: `{name}` takes no label values, and `labels` was given {values.len()}")
+            }
+            only
+        }
+    }
+    let (child, all) = series_of(name, labels.len(), make)
+    (self.add)(Family { name, help, kind, labels, bounds, collect: || all().map(|kid| Series { labels: kid.0, point: read(kid.1) }) })
+    child
+}
+
+// Add `x` to the Float whose bits `cell` holds, and return the sum: one
+// step, however many tasks add at once.
+fn add_float(cell: Atomic, x: Float) -> Float {
+    let mut old = cell.get()
+    let mut sum = limen_float_from_bits(old) + x
+    while !cell.compare_and_set(old, limen_float_bits(sum)) {
+        old = cell.get()
+        sum = limen_float_from_bits(old) + x
+    }
+    sum
+}
+
+// ---------- counters ----------
+
+// A number that only goes up: requests answered, bytes sent, errors.
+pub struct Counter {
+    bump: fn(Int) -> Int,
+}
+
+// A counter with labels: one `Counter` for each list of label values.
+pub struct CounterVec {
+    child: fn(List[Str]) -> Counter,
+}
+
+fn new_counter() -> Counter {
+    let cell = atomic(0)
+    Counter { bump: |n| cell.add(n) }
+}
+
+// Count one more.
+pub fn inc(self: Counter) {
+    let _ = (self.bump)(1)
+}
+
+// Count `n` more. A counter never goes down, so a negative `n` panics; use
+// a `Gauge` for a number that does.
+pub fn add(self: Counter, n: Int) {
+    if n < 0 {
+        panic("metrics: a counter only goes up, and `add` was given {n}")
+    }
+    let _ = (self.bump)(n)
+}
+
+// The count so far.
+pub fn value(self: Counter) -> Int {
+    (self.bump)(0)
+}
+
+// The counter for these label values, in the order of the label names it
+// was registered with, made at zero the first time they are asked for. The
+// wrong number of values panics.
+pub fn labels(self: CounterVec, values: List[Str]) -> Counter {
+    (self.child)(values)
+}
+
+// A new counter named `name`, at zero. `help` is one line saying what it
+// counts, for the people reading the metrics. By convention a counter's
+// name ends in `_total`. A name that is not a metric name, or is already
+// registered, panics.
+pub fn counter(self: Registry, name: Str, help: Str) -> Counter {
+    self.counter_vec(name, help, []).labels([])
+}
+
+// A new counter with the label names `labels`. Each list of label values
+// is a series of its own, kept for as long as the registry is, so label
+// values should come from a small fixed set (a method, a status, a route
+// pattern), never from what a client sends.
+pub fn counter_vec(self: Registry, name: Str, help: Str, labels: List[Str]) -> CounterVec {
+    CounterVec { child: self.family("counter", name, help, labels, [], new_counter, |c: Counter| Whole(c.value())) }
+}
+
+// ---------- gauges ----------
+
+// A number that goes up and down: requests in flight, a queue's length, a
+// temperature.
+pub struct Gauge {
+    change: fn(Float) -> Float,
+    put: fn(Float),
+    read: fn() -> Float,
+}
+
+// A gauge with labels: one `Gauge` for each list of label values.
+pub struct GaugeVec {
+    child: fn(List[Str]) -> Gauge,
+}
+
+fn new_gauge() -> Gauge {
+    let cell = atomic(limen_float_bits(0.0))
+    Gauge {
+        change: |d| add_float(cell, d),
+        put: |x| cell.set(limen_float_bits(x)),
+        read: || limen_float_from_bits(cell.get()),
+    }
+}
+
+// Make the gauge `x`.
+pub fn set(self: Gauge, x: Float) {
+    (self.put)(x)
+}
+
+// Add `x`, which may be negative.
+pub fn add(self: Gauge, x: Float) {
+    let _ = (self.change)(x)
+}
+
+// Add one.
+pub fn inc(self: Gauge) {
+    let _ = (self.change)(1.0)
+}
+
+// Take one away.
+pub fn dec(self: Gauge) {
+    let _ = (self.change)(-1.0)
+}
+
+// The gauge as it is now.
+pub fn value(self: Gauge) -> Float {
+    (self.read)()
+}
+
+// The gauge for these label values, as `CounterVec.labels`.
+pub fn labels(self: GaugeVec, values: List[Str]) -> Gauge {
+    (self.child)(values)
+}
+
+// A new gauge named `name`, at zero.
+pub fn gauge(self: Registry, name: Str, help: Str) -> Gauge {
+    self.gauge_vec(name, help, []).labels([])
+}
+
+// A new gauge with the label names `labels`, as `counter_vec`.
+pub fn gauge_vec(self: Registry, name: Str, help: Str, labels: List[Str]) -> GaugeVec {
+    GaugeVec { child: self.family("gauge", name, help, labels, [], new_gauge, |g: Gauge| Real(g.value())) }
+}
+
+// ---------- histograms ----------
+
+// Values counted into buckets, with their sum: how long requests took, how
+// large responses were. A bucket counts the values up to its bound, so the
+// share of requests under a tenth of a second, or an estimate of the 99th
+// percentile, can be computed from them later.
+pub struct Histogram {
+    record: fn(Float),
+    read: fn() -> (List[Int], Float),
+}
+
+// A histogram with labels: one `Histogram` for each list of label values.
+pub struct HistogramVec {
+    child: fn(List[Str]) -> Histogram,
+}
+
+fn new_histogram(bounds: List[Float]) -> Histogram {
+    let mut counts: List[Atomic] = []
+    let n = bounds.len() + 1
+    for _ in 0..<n {
+        counts.push(atomic(0))
+    }
+    let sum = atomic(limen_float_bits(0.0))
+    Histogram {
+        record: |x| {
+            // the first bucket whose bound holds `x`; NaN is in none, so it
+            // lands in the last, above every bound
+            let mut i = 0
+            while i < bounds.len() && !(x <= bounds[i]) {
+                i = i + 1
+            }
+            let _ = counts[i].add(1)
+            let _ = add_float(sum, x)
+        },
+        read: || (counts.map(|c| c.get()), limen_float_from_bits(sum.get())),
+    }
+}
+
+// Count the value `x`.
+pub fn observe(self: Histogram, x: Float) {
+    (self.record)(x)
+}
+
+// How many values were observed.
+pub fn count(self: Histogram) -> Int {
+    (self.read)().0.sum()
+}
+
+// The sum of the values observed.
+pub fn sum(self: Histogram) -> Float {
+    (self.read)().1
+}
+
+// How many of the values observed were `bound` or less, for each bound of
+// the histogram, in order. Each count includes the ones before it.
+pub fn buckets(self: Histogram) -> List[Int] {
+    let counts = (self.read)().0
+    let mut out: List[Int] = []
+    let mut seen = 0
+    for c in counts.take(counts.len() - 1) {
+        seen = seen + c
+        out.push(seen)
+    }
+    out
+}
+
+// The histogram for these label values, as `CounterVec.labels`.
+pub fn labels(self: HistogramVec, values: List[Str]) -> Histogram {
+    (self.child)(values)
+}
+
+// A new histogram named `name` whose buckets end at `bounds`, which must
+// rise and be finite; a last bucket for everything above them is always
+// there. By convention the name ends in its unit, `_seconds` or `_bytes`.
+pub fn histogram(self: Registry, name: Str, help: Str, bounds: List[Float]) -> Histogram {
+    self.histogram_vec(name, help, [], bounds).labels([])
+}
+
+// A new histogram with the label names `labels`, as `counter_vec`. `le`
+// cannot be one of them: it names the buckets.
+pub fn histogram_vec(self: Registry, name: Str, help: Str, labels: List[Str], bounds: List[Float]) -> HistogramVec {
+    for (i, b) in bounds.with_index() {
+        if b - b != 0.0 {
+            panic("metrics: the histogram `{name}` has a bound that is not a finite number")
+        }
+        if i > 0 && !(bounds[i - 1] < b) {
+            panic("metrics: the bounds of the histogram `{name}` must rise, and {number(b)} follows {number(bounds[i - 1])}")
+        }
+    }
+    HistogramVec {
+        child: self.family("histogram", name, help, labels, bounds, || new_histogram(bounds), |h: Histogram| {
+            let (counts, sum) = (h.read)()
+            Spread(counts, sum)
+        }),
+    }
+}
+
+// Bounds for a duration in seconds, from 5 ms to 10 s: the ones the
+// Prometheus client libraries use by default.
+pub fn default_buckets() -> List[Float] {
+    [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+}
+
+// `count` bounds `width` apart, the first at `start`.
+pub fn linear_buckets(start: Float, width: Float, count: Int) -> List[Float] {
+    let mut out: List[Float] = []
+    for i in 0..<count {
+        out.push(start + width * i.to_float())
+    }
+    out
+}
+
+// `count` bounds, the first at `start` and each `factor` times the one
+// before.
+pub fn exponential_buckets(start: Float, factor: Float, count: Int) -> List[Float] {
+    let mut out: List[Float] = []
+    let mut b = start
+    for _ in 0..<count {
+        out.push(b)
+        b = b * factor
+    }
+    out
+}
+
+// ---------- the text format ----------
+
+// Every metric of the registry in the Prometheus text format (version
+// 0.0.4), in the order they were registered, the series of each in the
+// order of their label values: a `# HELP` line when the metric has help, a
+// `# TYPE` line, then a line per series, and for a histogram a `_bucket`
+// line per bound with the count of values up to it (`le`), one for
+// `le="+Inf"`, a `_sum` and a `_count`. The numbers are read as the text is
+// written, not all at one moment, so a scrape during updates may count an
+// observation in a histogram's buckets whose value is not in its sum yet;
+// `_count` and the `+Inf` bucket always agree.
+pub fn render(self: Registry) -> Str {
+    let mut out: List[Str] = []
+    for f in (self.families)() {
+        if f.help != "" {
+            out.push("# HELP {f.name} {escape(f.help, false)}")
+        }
+        out.push("# TYPE {f.name} {f.kind}")
+        for s in (f.collect)().sort_by(|s| s.labels.join("\u{1}")) {
+            let pairs = f.labels.zip(s.labels)
+            match s.point {
+                Whole(n) => out.push("{f.name}{label_text(pairs)} {n}"),
+                Real(x) => out.push("{f.name}{label_text(pairs)} {number(x)}"),
+                Spread(counts, sum) => {
+                    let mut seen = 0
+                    for (i, b) in f.bounds.with_index() {
+                        seen = seen + counts[i]
+                        out.push("{f.name}_bucket{label_text(pairs + [("le", number(b))])} {seen}")
+                    }
+                    seen = seen + counts[f.bounds.len()]
+                    out.push("{f.name}_bucket{label_text(pairs + [("le", "+Inf")])} {seen}")
+                    out.push("{f.name}_sum{label_text(pairs)} {number(sum)}")
+                    out.push("{f.name}_count{label_text(pairs)} {seen}")
+                },
+            }
+        }
+    }
+    if out.is_empty() { "" } else { out.join("\n") + "\n" }
+}
+
+// `{method="GET",status="200"}`, or nothing without labels.
+fn label_text(pairs: List[(Str, Str)]) -> Str {
+    if pairs.is_empty() {
+        return ""
+    }
+    "\{" + pairs.map(|p| p.0 + "=\"" + escape(p.1, true) + "\"").join(",") + "\}"
+}
+
+// A backslash and a line break escaped, and in a label value the quote too.
+fn escape(s: Str, quote: Bool) -> Str {
+    if !s.bytes().any(|b| b == 92 || b == 10 || b == 34) {
+        return s
+    }
+    let t = s.replace("\\", "\\\\").replace("\n", "\\n")
+    if quote { t.replace("\"", "\\\"") } else { t }
+}
+
+// A number as the format writes it: `0.25`, `3` for a whole one, `1e+21`,
+// and `NaN`, `+Inf` and `-Inf`.
+fn number(x: Float) -> Str {
+    if x != x {
+        return "NaN"
+    }
+    let s = x.to_str()
+    if s == "inf" {
+        "+Inf"
+    } else if s == "-inf" {
+        "-Inf"
+    } else if s.ends_with(".0") {
+        s.slice(0, s.len() - 2)
+    } else {
+        s
+    }
+}
+
+// ---------- serving ----------
+
+// The Content-Type of `render`'s text.
+pub fn content_type() -> Str {
+    "text/plain; version=0.0.4; charset=utf-8"
+}
+
+// `render`'s text as a 200 response.
+pub fn response(self: Registry) -> http.Response {
+    http.Response { status: 200, headers: [http.Header { name: "Content-Type", value: content_type() }], body: self.render() }
+}
+
+// A route that answers GET `path` with the registry's metrics, to put in
+// the list `http.route` takes:
+//
+//     let api = routes(db) + [reg.route()]
+pub fn route(self: Registry, path: Str = "/metrics") -> http.Route {
+    http.on("GET " + path, |r, p| self.response())
+}
+
+// `routes`, each handler measured into the registry, which gets three
+// metrics: `http_requests_total`, the requests answered, by `method`,
+// `route` (the pattern's path as written, `/todos/:id`, never the path a
+// client sent) and `status`; `http_request_duration_seconds`, a histogram
+// of the time each handler took, by `method` and `route`, on `clock`; and
+// `http_requests_in_flight`, the requests being answered now. A handler
+// that panics counts as status 500, which is what the server answers. A
+// request no route matches reaches no handler and is not counted; end the
+// list with a route for `/*rest` to count those too. A method that is not
+// one of HTTP's own is counted as `other`.
+//
+// The metrics are registered here, so measuring two lists into one registry
+// panics: join the lists first.
+pub fn instrument(self: Registry, clock: Clock, routes: List[http.Route]) -> List[http.Route] {
+    let requests = self.counter_vec("http_requests_total", "HTTP requests answered, by method, route pattern and status.", ["method", "route", "status"])
+    let seconds = self.histogram_vec("http_request_duration_seconds", "Time a request's handler took to answer, in seconds.", ["method", "route"], default_buckets())
+    let in_flight = self.gauge("http_requests_in_flight", "HTTP requests being answered now.")
+    routes.map(|route| {
+        let (pattern, handler) = route
+        let path = pattern.split(" ").last() ?? pattern
+        let measured: http.Route = (pattern, |r: http.Request, p: http.Params| {
+            let method = method_label(r.method)
+            let start = clock.now_ms()
+            // what the server answers when the handler panics
+            let mut status = 500
+            in_flight.inc()
+            defer {
+                in_flight.dec()
+                requests.labels([method, path, status.to_str()]).inc()
+                seconds.labels([method, path]).observe((clock.now_ms() - start).to_float() / 1000.0)
+            }
+            let resp = handler(r, p)
+            status = resp.status
+            resp
+        })
+        measured
+    })
+}
+
+// A request's method as a label value: a client can send any token as a
+// method, and each new label value is a series kept for ever.
+fn method_label(method: Str) -> Str {
+    if ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"].contains(method) {
+        method
+    } else {
+        "other"
+    }
+}
