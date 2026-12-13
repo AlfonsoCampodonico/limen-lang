@@ -1,6 +1,6 @@
 # `if let`, `while let` and `let else`: design
 
-Status: Proposed (2026-12-13).
+Status: Accepted (2026-12-13), as proposed.
 
 ## Intent
 
