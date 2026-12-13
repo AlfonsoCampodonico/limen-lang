@@ -962,7 +962,8 @@ let load ?cache:c ?(deps = []) ?root ?roots path src : item list * Diag.t list =
         else
           (* what the `@derive`s ask for, before the forwarders: a derived
              method is promoted like any other *)
-          let items = items @ Deriving.written items in
+          let shape = List.find_map (fun m -> if is_std m && std_name m = "shape" then Some m.mname else None) all in
+          let items = items @ Deriving.written ?shape items in
           (items @ Embed.forwarders items, List.rev !load_warnings)
       end)
 
@@ -1009,13 +1010,14 @@ let load_and_check path src : item list * Diag.t list * Check.fn_info list =
         let toml = loaded "toml" in
         let proto = loaded "protobuf" in
         let grpc = loaded "grpc" in
+        let shape = loaded "shape" in
         (* the `@encode` and `@decode` functions, checked once the program has *)
         match if Diag.errors ds = [] then Derive.conversions items else (Hashtbl.create 1, []) with
         | _, (_ :: _ as errs) -> (items, errs @ ds, infos)
         | convs, [] -> (
         match loaded "json" with
         | json when Diag.errors ds = [] -> (
-          match Derive.expand ?json ?yaml ?toml ~rows ?proto ?grpc ~convs items with
+          match Derive.expand ?json ?yaml ?toml ~rows ?proto ?grpc ?shape ~convs items with
           | None -> (items, ds, infos)
           | Some (items, (_ :: _ as errs)) -> (items, errs @ ds, infos)
           | Some (items, []) -> let ds, infos = Check.check_program items in (items, ds, infos))

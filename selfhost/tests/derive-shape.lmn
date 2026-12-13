@@ -1,0 +1,80 @@
+// `@derive(shape)`: a function per type that gives its `shape.Of`, which
+// `shape.of()` reaches by the type expected, for structs, enums, type
+// parameters, `@key`, and the types made of them.
+use shape
+
+@derive(shape)
+pub struct User {
+    name: Str,
+    age: Option[Int] @key("years"),
+}
+
+@derive(shape, eq)
+struct Box[T] {
+    item: T,
+    n: Int32,
+}
+
+@derive(shape)
+enum Pet {
+    Cat,
+    Dog(Str, Int),
+    Fish(User),
+    Many(List[Box[User]]),
+}
+
+@derive(shape)
+struct Pair[K: Key, V] {
+    both: Map[K, V],
+    x: (K, V),
+    v: Result[V, Str],
+    f: Float,
+}
+
+@derive(shape)
+struct Empty {}
+
+@derive(shape)
+enum One {
+    Only(Empty),
+}
+
+fn round[T](x: T, s: shape.Of[T]) -> Result[T, Str] {
+    (s.from)((s.to)(x))
+}
+
+fn describe(t: shape.Type) -> Str {
+    match t {
+        shape.Struct(n, fs) => n + "(" + fs.map(|f| "{f.name}/{f.key}: {shape.name(f.ty)}").join(", ") + ")",
+        shape.Enum(n, cs) => n + "(" + cs.map(|c| c.name + "[" + c.payload.map(shape.name).join(", ") + "]").join(" | ") + ")",
+        _ => shape.name(t),
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let u = User { name: "ann", age: Some(3) }
+    let s: shape.Of[User] = shape.of()
+    out.print("{round(u, s)}")
+    out.print("{(s.to)(u)}")
+    out.print(describe(s.ty))
+    out.print("{round([Box { item: u, n: 7 }], shape.of())}")
+    let pets = [Pet.Cat, Pet.Dog("rex", 2), Pet.Fish(u), Pet.Many([Box { item: u, n: 1 }])]
+    let ps: shape.Of[List[Pet]] = shape.of()
+    out.print("{(ps.to)(pets)}")
+    out.print("{(ps.from)((ps.to)(pets)) == Ok(pets)}")
+    let pet: shape.Of[Pet] = shape.of()
+    out.print(describe(pet.ty))
+    let p = Pair { both: map([("a", 1)]), x: ("b", 2), v: Err("no"), f: 1.5 }
+    out.print("{round(p, shape.of())}")
+    out.print("{round(One.Only(Empty {}), shape.of())}")
+    out.print("{round(None, shape.option(shape.uint8()))} {round((1, true, "x", 2.5), shape.of())}")
+    out.print("{(s.from)(shape.Int(1))}")
+    out.print("{(s.from)(shape.Fields([shape.Str("bo")]))}")
+    out.print("{(s.from)(shape.Fields([shape.Str("bo"), shape.Bool(true)]))}")
+    out.print("{(pet.from)(shape.Variant(9, []))}")
+    out.print("{(pet.from)(shape.Variant(1, [shape.Str("x")]))}")
+    out.print("{(shape.int8().from)(shape.Int(300))}")
+    let again: shape.Of[List[Pet]] = shape.of()
+    out.print(shape.name(again.ty))
+}

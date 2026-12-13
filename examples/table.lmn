@@ -1,0 +1,109 @@
+// A CSV table of structs, written as a library would write it: nothing
+// here is known to the compiler. `write` and `read` take the rows' shape
+// (`shape.Of[T]`, which `@derive(shape)` writes and `shape.of()` gives),
+// and work for any struct whose fields are numbers, text, booleans, or an
+// Option of one. The header is the fields' keys. examples/table_demo.lmn
+// uses it.
+use csv
+use shape
+
+// The rows as CSV, a header line first.
+pub fn write[T](rows: List[T], s: shape.Of[T]) -> Result[Str, Str] {
+    let fields = columns(s.ty)?
+    let mut lines = [fields.map(|f| f.key)]
+    for row in rows {
+        match (s.to)(row) {
+            shape.Fields(vs) => {
+                let mut line: List[Str] = []
+                for v in vs {
+                    line.push(cell(v)?)
+                }
+                lines.push(line)
+            },
+            _ => {
+                return Err("table: a row is a struct")
+            },
+        }
+    }
+    Ok(csv.write(lines))
+}
+
+// The rows of CSV `text`, whose header names the fields' keys in any
+// order.
+pub fn read[T](text: Str, s: shape.Of[T]) -> Result[List[T], Str] {
+    let fields = columns(s.ty)?
+    let lines = csv.parse(text)?
+    let mut out: List[T] = []
+    match lines {
+        [] => Ok(out),
+        [header, ..rest] => {
+            let mut at: List[Int] = []
+            for f in fields {
+                match header.with_index().find(|h| h.1 == f.key) {
+                    Some((i, _)) => at.push(i),
+                    None => {
+                        return Err("table: no column `{f.key}`")
+                    },
+                }
+            }
+            for (n, line) in rest.with_index() {
+                let mut vs: List[shape.Value] = []
+                for (f, i) in fields.zip(at) {
+                    if i >= line.len() {
+                        return Err("table: row {n + 1} has no `{f.key}`")
+                    }
+                    match value(f.ty, line[i]) {
+                        Ok(v) => vs.push(v),
+                        Err(e) => {
+                            return Err("table: row {n + 1}, `{f.key}`: {e}")
+                        },
+                    }
+                }
+                out.push((s.from)(shape.Fields(vs))?)
+            }
+            Ok(out)
+        },
+    }
+}
+
+// The columns of a table of `t`: a struct's fields.
+fn columns(t: shape.Type) -> Result[List[shape.Field], Str] {
+    match t {
+        shape.Struct(_, fields) => Ok(fields),
+        _ => Err("table: `{shape.name(t)}` is not a struct"),
+    }
+}
+
+// A field's value as a cell; an Option's `None` is the empty cell.
+fn cell(v: shape.Value) -> Result[Str, Str] {
+    match v {
+        shape.Null => Ok(""),
+        shape.Bool(b) => Ok("{b}"),
+        shape.Int(n) => Ok("{n}"),
+        shape.Float(x) => Ok("{x}"),
+        shape.Str(s) => Ok(s),
+        _ => Err("table: a cell holds one value, not {shape.kind(v)}"),
+    }
+}
+
+// A cell read as a value of type `t`.
+fn value(t: shape.Type, text: Str) -> Result[shape.Value, Str] {
+    match t {
+        shape.StrType => Ok(shape.Str(text)),
+        shape.IntType | shape.Fixed(_) => match text.parse_int() {
+            Some(n) => Ok(shape.Int(n)),
+            None => Err("`{text}` is not an integer"),
+        },
+        shape.FloatType => match text.parse_float() {
+            Some(x) => Ok(shape.Float(x)),
+            None => Err("`{text}` is not a number"),
+        },
+        shape.BoolType => match text {
+            "true" => Ok(shape.Bool(true)),
+            "false" => Ok(shape.Bool(false)),
+            _ => Err("`{text}` is not true or false"),
+        },
+        shape.Option([inner]) => if text == "" { Ok(shape.Null) } else { value(inner, text) },
+        _ => Err("a `{shape.name(t)}` does not fit in a cell"),
+    }
+}

@@ -1,0 +1,8 @@
+// E0132 for a `@derive(shape)` in a program that does not use the shape
+// module: the declaration is checked all the same.
+@derive(shape)
+struct Held {
+    out: Stdout,
+}
+
+fn main(root: Root) {}

@@ -4067,7 +4067,7 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
      type's fields, and `default` needs a default for each (E0132); `show`
      writes `to_str`, which the type cannot also declare (E0106) *)
   let derive_tables = Deriving.tables items in
-  let check_derives n derives (parts : (string * ty) list) default_problem =
+  let check_derives n derives (parts : (string * ty) list) default_problem shape_lacks =
     cur_bounds := own_bounds n;
     List.iter
       (fun (k, (sp : Span.t)) ->
@@ -4094,6 +4094,22 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
         | "ord" -> first "has no order" (unordered ctx) (fun u -> param u "Ordered" "has no order")
         | "hash" -> first "cannot be a map key" (unkeyable ctx) (fun u -> param u "Key" "cannot be a map key")
         | "default" -> default_problem sp
+        | "shape" -> (
+          match shape_lacks sp with
+          | `Empty -> err ctx "E0132" sp (sprintf "`@derive(shape)` on `%s`: it has no variants" n) ~notes:[ "a shape describes a value, and this type has none" ]
+          | `Lacks (what, lacks) -> (
+            match Deriving.shape_problem n lacks with
+            | Some (part, _, Deriving.Again _) ->
+              err ctx "E0132" sp (sprintf "`@derive(shape)` on `%s`: %s `%s` holds a `%s` again" n what part n)
+                ~notes:[ "a type that holds itself, directly or through other types, has no shape" ]
+            | Some (part, te, lack) ->
+              err ctx "E0132" sp (sprintf "`@derive(shape)` on `%s`: %s `%s` has no shape" n what part)
+                ~notes:
+                  [ (match lack with
+                     | Deriving.Underived t -> sprintf "`%s` has no `@derive(shape)`" t
+                     | Deriving.Never t -> sprintf "`%s` has no shape: a shape is data, and a function, a capability, a channel, an array, a `dyn` value, `()` and a tuple of more than four items have none" (Deriving.show_ty t)
+                     | _ -> sprintf "`%s` has no shape" (Deriving.show_ty te)) ]
+            | None -> ()))
         | "show" ->
           if List.exists (function IFn d -> d.fn_name = n ^ "::to_str" && d.fn_span <> sp | _ -> false) user_items then
             err ctx "E0106" sp (sprintf "`@derive(show)` writes `to_str` for `%s`, which already has a method `to_str`" n)
@@ -4117,6 +4133,7 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
                      | Deriving.Never t -> sprintf "`%s` has no default" (Deriving.show_ty t)
                      | _ -> sprintf "`%s` has no default" (Deriving.show_ty te)) ]
             | None -> ())
+          (fun sp -> `Lacks ("field", Deriving.shapeless_fields ~seen:[ s.st_name ] derive_tables s sp))
       | IEnum ({ en_derive = Some (derives, _); _ } as e) when registered ctx.enums e.en_name e ->
         let parts =
           List.concat_map (fun (v, ts) -> List.map (fun t -> (sprintf "variant `%s`" v, t)) ts) (Option.value ~default:[] (Hashtbl.find_opt ctx.variants e.en_name))
@@ -4127,6 +4144,7 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
               err ctx "E0132" sp (sprintf "`@derive(default)` on `%s`: its first variant, `%s`, holds a value" e.en_name v)
                 ~notes:[ "an enum's default is its first variant, which must hold nothing: put such a variant first" ]
             | _ -> ())
+          (fun sp -> if e.en_variants = [] then `Empty else `Lacks ("variant", Deriving.shapeless_variants ~seen:[ e.en_name ] derive_tables e sp))
       | _ -> ())
     items;
   (* 3. function signatures; the struct and enum types written in them are
