@@ -811,7 +811,7 @@ let expand_table (it : item) : item list =
    type has. *)
 let builtin_type_names =
   [ "Int"; "Int8"; "Int16"; "Int32"; "Int64"; "UInt8"; "UInt16"; "UInt32"; "UInt64"; "Float"; "Bool"; "Str"; "Bytes"; "List"; "Map"; "Array"; "Option"; "Result"; "IoError"; "Chan"; "Atomic"; "Shared"; "Root"; "Net";
-    "Fs"; "Listen"; "Listener"; "Conn"; "Env"; "Exec"; "Foreign"; "Revoker"; "Stdout"; "Stderr"; "Stdin"; "Clock"; "Rand"; "Handle"; "Out"; "Kept" ]
+    "Fs"; "Listen"; "Listener"; "Conn"; "Env"; "Exec"; "Foreign"; "Revoker"; "UdpConn"; "UdpListener"; "UdpPeer"; "Stdout"; "Stderr"; "Stdin"; "Clock"; "Rand"; "Handle"; "Out"; "Kept" ]
 
 let check_aliases (m : modinfo) =
   List.iter

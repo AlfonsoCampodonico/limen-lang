@@ -1389,8 +1389,11 @@ fn check_grants(fs: Fs, place: disk.Place, gs: List[Str]) -> Result[List[Str], S
             },
         }
         if kind == "net" || kind == "listen" {
-            if !package.host_grant_ok(v) {
-                return Err("{kind} grant `{v}`: a port is a decimal number from 0 to 65535")
+            match package.host_grant_error(v) {
+                Some(why) => {
+                    return Err("{kind} grant {why}")
+                },
+                None => {},
             }
         } else if kind == "fs" {
             let dir = if v.ends_with(":ro") { v.slice(0, v.len() - 3) } else { v }

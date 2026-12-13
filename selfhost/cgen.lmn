@@ -2113,6 +2113,17 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
             self.tls = true
             self.io_result(ind, dst, t, "Cap_listen_on_tls({arg(0)}, {arg(1)}, {arg(2)}, {arg(3)})", "(WCap*)r_.ptr")
         },
+        ("cap_udp", TCap("Net")) => self.io_result(ind, dst, t, "Cap_net_udp({arg(0)}, {arg(1)})", "(WCap*)r_.ptr"),
+        ("cap_udp", _) => self.io_result(ind, dst, t, "Cap_listen_udp({arg(0)}, {arg(1)})", "(WCap*)r_.ptr"),
+        ("cap_send", _) => self.io_result(ind, dst, t, "Cap_udp_send({arg(0)}, {arg(1)})", "0"),
+        ("cap_recv", TCap("UdpConn")) => self.io_result(ind, dst, t, "Cap_udp_recv({arg(0)})", "r_.val"),
+        ("cap_recv_within", TCap("UdpConn")) => self.io_result(ind, dst, t, "Cap_udp_recv_within({arg(0)}, {arg(1)}, {arg(2)})", "r_.val"),
+        ("cap_recv" | "cap_recv_within", _) => {
+            let from = self.ctype(TNamed("#tuple2", [TBytes, TCap("UdpPeer")]))
+            let call = if name == "cap_recv" { "Cap_udp_recv_from({arg(0)})" } else { "Cap_udp_recv_from_within({arg(0)}, {arg(1)}, {arg(2)})" }
+            self.io_result(ind, dst, t, call, "(\{ WDatagram *d_ = (WDatagram*)r_.ptr; {from} v_ = \{ d_->data, d_->peer }; free(d_); v_; })")
+        },
+        ("cap_address", _) => self.set(ind, dst, "Cap_udp_address({arg(0)})"),
         ("cap_port", _) => self.set(ind, dst, "(int64_t)({arg(0)})->port"),
         ("cap_close", _) => {
             self.line(ind, "Cap_sock_close({arg(0)});")

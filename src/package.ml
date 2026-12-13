@@ -62,9 +62,9 @@ let cap_grants = [ "net"; "fs"; "listen"; "stdout"; "stderr"; "clock"; "rand"; "
 (* The grant that covers a capability type. *)
 let grant_of (c : Types.cap) =
   match c with
-  | Types.Net -> [ "net" ]
+  | Types.Net | UdpConn -> [ "net" ]
   | Conn -> [ "net"; "listen" ]
-  | Listen | Listener -> [ "listen" ]
+  | Listen | Listener | UdpListener | UdpPeer -> [ "listen" ]
   | Fs -> [ "fs" ]
   | Stdout -> [ "stdout" ]
   | Stderr -> [ "stderr" ]

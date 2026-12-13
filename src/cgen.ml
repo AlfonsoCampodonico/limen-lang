@@ -1280,6 +1280,18 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
     | "cap_on_tls", _ ->
       uses_tls := true;
       io_result (sprintf "Cap_listen_on_tls(%s, %s, %s, %s)" (arg 0) (arg 1) (arg 2) (arg 3)) "(WCap*)r_.ptr"
+    | "cap_udp", TCap Net -> io_result (sprintf "Cap_net_udp(%s, %s)" (arg 0) (arg 1)) "(WCap*)r_.ptr"
+    | "cap_udp", _ -> io_result (sprintf "Cap_listen_udp(%s, %s)" (arg 0) (arg 1)) "(WCap*)r_.ptr"
+    | "cap_send", _ -> io_result (sprintf "Cap_udp_send(%s, %s)" (arg 0) (arg 1)) "0"
+    | "cap_recv", TCap UdpConn -> io_result (sprintf "Cap_udp_recv(%s)" (arg 0)) "r_.val"
+    | "cap_recv_within", TCap UdpConn -> io_result (sprintf "Cap_udp_recv_within(%s, %s, %s)" (arg 0) (arg 1) (arg 2)) "r_.val"
+    | ("cap_recv" | "cap_recv_within"), _ ->
+      let from = TNamed (Ast.tuple_name 2, [ TBytes; TCap UdpPeer ]) in
+      io_result
+        (if name = "cap_recv" then sprintf "Cap_udp_recv_from(%s)" (arg 0)
+         else sprintf "Cap_udp_recv_from_within(%s, %s, %s)" (arg 0) (arg 1) (arg 2))
+        (sprintf "({ WDatagram *d_ = (WDatagram*)r_.ptr; %s v_ = { d_->data, d_->peer }; free(d_); v_; })" (ctype c from))
+    | "cap_address", _ -> set (sprintf "Cap_udp_address(%s)" (arg 0))
     | "cap_port", _ -> set (sprintf "(int64_t)(%s)->port" (arg 0))
     | "cap_close", _ -> line (sprintf "Cap_sock_close(%s);" (arg 0)); set "0"
     | "cap_read", _ -> io_result (sprintf "Cap_fs_read(%s, %s)" (arg 0) (arg 1)) "r_.val"
