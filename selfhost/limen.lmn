@@ -67,7 +67,7 @@ usage:
   limen derive FILE        (print what the `@derive`s of FILE's types write)
   limen explain CODE
   limen test FILE [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
-  limen fmt FILE... [--write | --check]
+  limen fmt FILE... [--write | --check] [--pub-fields]
   limen lint FILE... [--fix] [--all] [--json]  (what the checker does not ask for: unused names and results, a `match` that `?` says)
   limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]
   limen new DIR [--web]    (a project to start from; --web, a small website in the Limen design)
@@ -244,11 +244,11 @@ fn main(root: Root) -> Int {
         },
         ["fmt", ..rest] => {
             let mode = if rest.contains("--write") { "write" } else if rest.contains("--check") { "check" } else { "print" }
-            let files = rest.filter(|a| a != "--write" && a != "--check")
+            let files = rest.filter(|a| a != "--write" && a != "--check" && a != "--pub-fields")
             if files.is_empty() {
                 return die_usage(err, "fmt needs at least one FILE")
             }
-            fmt_cmd(cx, files, mode)
+            fmt_cmd(cx, files, mode, rest.contains("--pub-fields"))
         },
         ["lint", ..rest] => {
             let flags = rest.filter(|a| a.len() > 1 && a.starts_with("-"))
@@ -977,7 +977,7 @@ fn need_cc(err: Stderr, n: native.Setting, what: Str) -> Int {
 // stdout, written back (`write`), or with `check` the files it would change
 // listed on stderr, status 1. A file that does not parse stops it with its
 // error, status 1; one that cannot be read, with status 2.
-fn fmt_cmd(cx: Ctx, files: List[Str], mode: Str) -> Int {
+fn fmt_cmd(cx: Ctx, files: List[Str], mode: Str, mark: Bool) -> Int {
     let mut changed: List[Str] = []
     for file in files {
         let path = cx.place.locate(file)
@@ -988,7 +988,7 @@ fn fmt_cmd(cx: Ctx, files: List[Str], mode: Str) -> Int {
                 return 2
             },
         }
-        let out = match fmt.format(file, src) {
+        let out = match fmt.format(file, src, mark) {
             Ok(o) => o,
             Err(d) => {
                 cx.err.write(d)

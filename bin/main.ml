@@ -12,7 +12,7 @@ usage:
   limen derive FILE        (print what the `@derive`s of FILE's types write)
   limen explain CODE
   limen test FILE [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
-  limen fmt FILE... [--write | --check]
+  limen fmt FILE... [--write | --check] [--pub-fields]
   limen lint FILE... [--fix] [--all] [--json]  (what the checker does not ask for: unused names and results, a `match` that `?` says)
   limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]
   limen new DIR [--web]    (a project to start from; --web, a small website in the Limen design)
@@ -481,12 +481,12 @@ let cmd_test file (o : test_opts) =
   end;
   exit (if failed = 0 then 0 else 1)
 
-let cmd_fmt files mode =
+let cmd_fmt ~mark files mode =
   let changed = ref [] in
   List.iter
     (fun file ->
       let src = try In_channel.with_open_bin file In_channel.input_all with Sys_error m -> prerr_endline ("limen: " ^ m); exit 2 in
-      match Fmt.format ~file src with
+      match Fmt.format ~mark ~file src with
       | exception Diag.Fatal d -> prerr_string (Diag.render d); exit 1
       | out -> (
         match mode with
@@ -753,9 +753,10 @@ let () =
   | "new" :: rest as args -> routed args (fun () -> cmd_new rest)
   | "fmt" :: rest -> (
     let mode = if List.mem "--write" rest then `Write else if List.mem "--check" rest then `Check else `Print in
-    match List.filter (fun a -> a <> "--write" && a <> "--check") rest with
+    let mark = List.mem "--pub-fields" rest in
+    match List.filter (fun a -> a <> "--write" && a <> "--check" && a <> "--pub-fields") rest with
     | [] -> die_usage "fmt needs at least one FILE"
-    | files -> routed ("fmt" :: rest) (fun () -> cmd_fmt files mode))
+    | files -> routed ("fmt" :: rest) (fun () -> cmd_fmt ~mark files mode))
   | [ "explain"; code ] as args -> routed args @@ fun () -> (
     match Diag.explain (String.uppercase_ascii code) with
     | Some t -> print_endline (String.uppercase_ascii code ^ ": " ^ t)

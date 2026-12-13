@@ -12862,6 +12862,18 @@ fn main(root: Root) -> Result[(), IoError] {
    ok "fmt-called-field-idempotent"
      (try Fmt.format ~file:"fmt-called-field2.lmn" got = got with Diag.Fatal _ -> false) "not idempotent";
    check_fmt "fmt-called-field" src ());
+  (* `pub` before a field, and the `..` a type that may gain more ends with *)
+  (let src = "pub struct S { pub a: Int, @key(\"b\") pub b: Str, c: Int // c\n, .. }\npub enum E { A, B(Int), .. }\n" in
+   let want = "pub struct S {\n    pub a: Int,\n    pub b: Str @key(\"b\"),\n    c: Int,  // c\n    ..\n}\n\npub enum E {\n    A,\n    B(Int),\n    ..\n}\n" in
+   let got = try Fmt.format ~file:"fmt-pub-field.lmn" src with Diag.Fatal d -> "error: " ^ d.message in
+   ok "fmt-pub-field" (got = want) (sprintf "got:\n%s\nwant:\n%s" got want);
+   check_fmt "fmt-pub-field" src ());
+  (* `--pub-fields`: what a field without `pub` meant before 0.10 *)
+  (let src = "pub struct A {\n    x: Int,\n    @key(\"why\") y: Int,\n    User,\n}\n\npub struct B {\n    x: Int,\n    pub y: Int,\n}\n\nstruct C {\n    x: Int,\n}\n" in
+   let want = "pub struct A {\n    pub x: Int,\n    pub y: Int @key(\"why\"),\n    pub User,\n}\n\npub struct B {\n    x: Int,\n    pub y: Int,\n}\n\nstruct C {\n    x: Int,\n}\n" in
+   let got = try Fmt.format ~mark:true ~file:"fmt-pub-fields.lmn" src with Diag.Fatal d -> "error: " ^ d.message in
+   ok "fmt-pub-fields" (got = want) (sprintf "got:\n%s\nwant:\n%s" got want);
+   ok "fmt-pub-fields-again" (Fmt.format ~mark:true ~file:"fmt-pub-fields2.lmn" got = got) "not idempotent");
   ok "unknown-method-lists-methods"
     (let _, ds, _ = compile "unknown-method" (main_wrap "    let n = [1].size_of()") in
      List.exists (fun (d : Diag.t) -> List.exists (fun n -> String.starts_with ~prefix:"`List[Int]` has: " n) d.notes) ds)

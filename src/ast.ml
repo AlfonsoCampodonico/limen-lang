@@ -226,6 +226,13 @@ type struct_decl = {
   st_deprecated : (string * span) option;
   st_field_deprecated : (string * (string * span)) list; (* field name -> message, attribute span *)
   st_pub : bool;
+  st_pub_fields : int list;
+      (* where the name of each field written `pub name: T`, or `pub User`
+         for an embedded struct, starts: the fields other modules may name
+         (SPEC 18) *)
+  st_grows : span option;
+      (* the `..` a struct's fields end with: it may gain fields, so other
+         modules cannot build it with a literal *)
   st_derive : ((string * span) list * span) option;
       (* `@derive(eq, show)`: each name with where it is written, and the
          attribute's span (SPEC 4) *)
@@ -241,6 +248,7 @@ type enum_decl = {
   en_variants : (string * span * ty_expr list) list;
   en_bounds : bounds;
   en_pub : bool;
+  en_grows : span option; (* as [st_grows]: it may gain variants, so a `match` in another module needs a `_` *)
   en_deprecated : (string * span) option;
   en_derive : ((string * span) list * span) option; (* as [st_derive] *)
   en_attr_of : (int * int) list; (* where each variant attribute starts, and where its variant does *)
@@ -271,6 +279,9 @@ type iface_decl = {
    type, the same type wherever it is written. Expanded when modules load,
    so the checker and both backends never see one. *)
 type alias_decl = { ty_name : string; ty_span : span; ty_gen : string list; ty_body : ty_expr; ty_pub : bool; ty_deprecated : (string * span) option }
+
+(* Is the field whose name is at [fsp] written `pub`? *)
+let pub_field (s : struct_decl) (fsp : span) = List.mem fsp.lo s.st_pub_fields
 
 (* A field's key outside Limen: its `@key("key")`, or its name. *)
 let field_key (s : struct_decl) f = match List.assoc_opt f s.st_keys with Some (k, _, _) -> k | None -> f

@@ -1169,17 +1169,36 @@ fn variant_end(v: ast.Variant) -> Int {
 }
 
 fn struct_close(self: F, s: ast.StructDecl) -> Int {
-    self.closing_brace(match s.fields.last() {
-        Some(f) => field_end(f),
-        None => s.span.hi,
+    self.closing_brace(match (s.grows, s.fields.last()) {
+        (Some(g), _) => g.hi,
+        (None, Some(f)) => field_end(f),
+        (None, None) => s.span.hi,
     })
 }
 
 fn enum_close(self: F, e: ast.EnumDecl) -> Int {
-    self.closing_brace(match e.variants.last() {
-        Some(v) => variant_end(v),
-        None => e.span.hi,
+    self.closing_brace(match (e.grows, e.variants.last()) {
+        (Some(g), _) => g.hi,
+        (None, Some(v)) => variant_end(v),
+        (None, None) => e.span.hi,
     })
+}
+
+// The `..` at the end of a struct's or an enum's list, on its own line;
+// where it ends.
+fn grows(mut self: F, at: Option[ast.Span], single: Bool, prev: Int) -> Int {
+    match at {
+        Some(g) => {
+            self.leading(4, prev, g.lo)
+            self.new_line(4)
+            self.add("..")
+            if !single {
+                self.trailing(g.hi)
+            }
+            g.hi
+        },
+        None => prev,
+    }
 }
 
 fn iface_last_hi(i: ast.IfaceDecl) -> Int {
@@ -1274,14 +1293,15 @@ fn item(mut self: F, it: ast.Item) {
                 // an embedded struct is written as its type alone; a field's
                 // attributes after its type, `@key` first
                 let attrs = self.attr(key_attr(f)) + self.attr(num_attr(f.num)) + self.attr(dep_attr(f.deprecated))
-                self.add((if s.embeds.contains(f.name) { ty(f.ty) } else { f.name + ": " + ty(f.ty) }) + attrs + ",")
+                self.add(pub_kw(f.public) + (if s.embeds.contains(f.name) { ty(f.ty) } else { f.name + ": " + ty(f.ty) }) + attrs + ",")
                 let hi = field_end(f)
                 if !single {
                     self.trailing(hi)
                 }
                 prev = hi
             }
-            if s.fields.is_empty() {
+            prev = self.grows(s.grows, single, prev)
+            if s.fields.is_empty() && s.grows.is_none() {
                 self.add("\}")
             } else {
                 self.leading(4, prev, close)
@@ -1307,7 +1327,8 @@ fn item(mut self: F, it: ast.Item) {
                 }
                 prev = hi
             }
-            if e.variants.is_empty() {
+            prev = self.grows(e.grows, single, prev)
+            if e.variants.is_empty() && e.grows.is_none() {
                 self.add("\}")
             } else {
                 self.leading(4, prev, close)
@@ -1409,14 +1430,14 @@ fn foreign_struct(mut self: F, s: ast.StructDecl) -> Int {
     let close = self.struct_close(s)
     let head = pub_kw(s.public) + "struct " + s.name + " \{"
     if !self.has_newline(s.span.lo, close) {
-        self.add(head + (if s.fields.is_empty() { "\}" } else { " " + s.fields.map(|f| f.name + ": " + ty(f.ty)).join(", ") + " \}" }))
+        self.add(head + (if s.fields.is_empty() { "\}" } else { " " + s.fields.map(|f| pub_kw(f.public) + f.name + ": " + ty(f.ty)).join(", ") + " \}" }))
     } else {
         self.add(head)
         let mut prev = -1
         for f in s.fields {
             self.leading(8, prev, f.span.lo)
             self.new_line(8)
-            self.add(f.name + ": " + ty(f.ty) + ",")
+            self.add(pub_kw(f.public) + f.name + ": " + ty(f.ty) + ",")
             self.trailing(f.ty.span.hi)
             prev = f.ty.span.hi
         }
@@ -1586,10 +1607,34 @@ fn parse_migrating(src: Str) -> Result[(Str, ast.File), (Str, diag.Diag)] {
     Err((text, diag.error("E0000", diag.nowhere(), "unreachable")))
 }
 
+// `src`, which parses as `f`, with `pub` on every field of each `pub
+// struct`, which is what a field without one meant before fields could be
+// private. A struct that has a `pub` field already was written since, and
+// is left as it is.
+fn pub_fields(src: Str, f: ast.File) -> Str {
+    let at = f.items.flat_map(|it| match it {
+        IStruct(s) if s.public && !s.fields.any(|x| x.public) => s.fields.map(|x| x.span.lo),
+        _ => [],
+    }).sort()
+    let mut parts: List[Str] = []
+    let mut from = 0
+    for lo in at {
+        parts.push(src.slice(from, lo))
+        from = lo
+    }
+    parts.push(src.slice(from, src.len()))
+    parts.join("pub ")
+}
+
 // `src` formatted, or why it does not parse: the problem rendered as the
-// OCaml compiler's Diag.render writes it, naming `file`.
-pub fn format(file: Str, src: Str) -> Result[Str, Str] {
-    let (text, f) = match parse_migrating(src) {
+// OCaml compiler's Diag.render writes it, naming `file`. `mark`: with
+// `pub_fields` first.
+pub fn format(file: Str, src: Str, mark: Bool = false) -> Result[Str, Str] {
+    let parsed = match parse_migrating(src) {
+        Ok((text, f)) if mark => parse_migrating(pub_fields(text, f)),
+        r => r,
+    }
+    let (text, f) = match parsed {
         Ok(r) => r,
         Err((text, d)) => {
             return Err(d.render([diag.Source { path: file, text }]))

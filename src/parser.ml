@@ -1140,6 +1140,12 @@ let convert_attr place conv a =
   | PTest -> attr_fatal "E0126" a.a_span ~notes:[ "a test or bench is never called" ] here
   | _ -> attr_fatal "E0126" a.a_span here
 
+(* An item of a struct's or an enum's list, or the `..` that ends it and
+   says the type may gain more; [grows] is where. *)
+let growing st grows f =
+  if !grows <> None then raise (Diag.Fatal (Diag.make "E0003" (peek st).span "`..` comes last: it says the type may gain more"));
+  if is_sym st ".." then (grows := Some (advance st).span; None) else Some (f st)
+
 (* The meaning of [attrs] on [place]: the `@deprecated` message and
    attribute span, the `@key` key, its string's span and the attribute's
    span, and `@encode` or `@decode` with its span. *)
@@ -1344,9 +1350,12 @@ let parse_item st =
       Option.iter (fun (k, _) -> kinds := (f, k) :: !kinds) (kind_of attrs);
       field
     in
-    let fields =
-      comma_list st "}" (fun st ->
+    let pubs = ref [] and grows = ref None in
+    let field st =
           let attrs = parse_attrs st in
+          let public = is_kw st "pub" in
+          if public then skip st;
+          let ((_, fsp, _) as field) =
           match (cur st, next st) with
           | IDENT _, SYM ":" -> named attrs st
           | IDENT n, nxt
@@ -1361,21 +1370,28 @@ let parse_item st =
             ignore (apply_attrs st (PEmbed f) (parse_attrs ~given:attrs st));
             embeds := f :: !embeds;
             (f, te.tspan, te)
-          | _ -> named attrs st)
+          | _ -> named attrs st
+          in
+          if public then pubs := fsp.lo :: !pubs;
+          field
     in
+    let fields = List.filter_map Fun.id (comma_list st "}" (fun st -> growing st grows field)) in
     let nums = List.rev !nums in
     IStruct
       { st_name = name; st_span = nsp; st_gen = gen; st_bounds = bounds; st_fields = fields; st_embeds = List.rev !embeds; st_keys = List.rev !keys; st_key_fields = List.rev !key_fields; st_attr_of = !attr_of;
-        st_nums = nums; st_kinds = List.rev !kinds; st_deprecated = None; st_field_deprecated = List.rev !field_dep; st_pub = false; st_derive = None; st_foreign = None }
+        st_nums = nums; st_kinds = List.rev !kinds; st_deprecated = None; st_field_deprecated = List.rev !field_dep; st_pub = false;
+        st_pub_fields = List.rev !pubs; st_grows = !grows; st_derive = None; st_foreign = None }
   | KW "enum" ->
     skip st;
     let name, nsp = expect_ident st in
     let gen, bounds = split_generics (parse_bounded_generics st) in
     need_sym st "{";
     let var_attr_of = ref [] and var_dep = ref [] and var_num = ref [] and var_kind = ref [] in
-    let variants =
-      comma_list st "}" (fun st ->
+    let grows = ref None in
+    let variant st =
           let attrs = parse_attrs st in
+          if is_kw st "pub" then
+            raise (Diag.Fatal (Diag.make "E0003" (peek st).span ~notes:[ "to hide them, keep the enum in a private field of a struct" ] "a variant has no `pub`: an enum's variants are all as visible as the enum"));
           let v, vsp = expect_ident st in
           let payload = if accept_sym st "(" then comma_list st ")" parse_type else [] in
           let attrs = parse_attrs ~given:attrs st in
@@ -1392,11 +1408,12 @@ let parse_item st =
                "`@field` goes on a variant with at most one value"
            | Some n -> var_num := (v, n) :: !var_num
            | None -> ());
-          (v, vsp, payload))
+          (v, vsp, payload)
     in
+    let variants = List.filter_map Fun.id (comma_list st "}" (fun st -> growing st grows variant)) in
     let nums = List.rev !var_num in
     IEnum
-      { en_name = name; en_span = nsp; en_gen = gen; en_variants = variants; en_bounds = bounds; en_pub = false; en_deprecated = None; en_derive = None;
+      { en_name = name; en_span = nsp; en_gen = gen; en_variants = variants; en_bounds = bounds; en_pub = false; en_grows = !grows; en_deprecated = None; en_derive = None;
         en_attr_of = !var_attr_of; en_var_deprecated = List.rev !var_dep; en_nums = nums; en_kinds = List.rev !var_kind }
   | KW "interface" ->
     skip st;
@@ -1467,16 +1484,21 @@ let parse_foreign st =
       let name, nsp = expect_ident st in
       if is_sym st "[" then raise (Diag.Fatal (Diag.make "E0003" (peek st).span "a foreign struct cannot have type parameters"));
       need_sym st "{";
+      let pubs = ref [] in
       let fields =
         comma_list st "}" (fun st ->
+            if is_sym st ".." then raise (Diag.Fatal (Diag.make "E0003" (peek st).span "a C struct cannot end with `..`: its fields are the ones C gives it"));
+            let public = is_kw st "pub" in
+            if public then skip st;
             let f, fsp = expect_ident st in
             need_sym st ":";
+            if public then pubs := fsp.lo :: !pubs;
             (f, fsp, parse_type st))
       in
       items :=
         IStruct
           { st_name = name; st_span = nsp; st_gen = []; st_bounds = []; st_fields = fields; st_embeds = []; st_keys = []; st_key_fields = []; st_attr_of = [];
-            st_nums = []; st_kinds = []; st_deprecated = None; st_field_deprecated = []; st_pub = pub; st_derive = None;
+            st_nums = []; st_kinds = []; st_deprecated = None; st_field_deprecated = []; st_pub = pub; st_pub_fields = List.rev !pubs; st_grows = None; st_derive = None;
             st_foreign = Some (lib, List.map (fun (_, _, t) -> t) fields) }
         :: !items
     end

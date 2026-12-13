@@ -1,0 +1,28 @@
+use auth
+pub struct Admin { pub auth.User, pub level: Int @key("lvl"), @deprecated("no") token: Str, .. }
+pub struct Old { a: Int, @key("b") b: Str, auth.User
+    // why c
+    c: Int // and after
+}
+struct Mine { a: Int, pub b: Int }
+pub struct Only { .. }
+pub struct Later {
+    pub a: Int // the first
+
+    // what may come
+    .. // more
+    // after it
+}
+pub enum Level { Debug, Info, Warn @deprecated("x"), Error,
+  ..
+}
+pub enum Closed { A, B }
+pub enum None1 { .., }
+foreign "m" {
+    pub struct Div { pub quot: Int32, rem: Int32 }
+    pub struct Tm {
+        pub sec: Int32
+        min: Int32
+    }
+    fn f(x: Int32) -> Div
+}

@@ -333,6 +333,8 @@ pub struct Field {
     // how protobuf writes the number, the kind of `@field(n, kind)`
     kind: Option[Str],
     deprecated: Option[(Str, Span)],
+    // written `pub name: T`: other modules may name it (SPEC 18)
+    public: Bool,
 }
 
 // A field's key outside Limen: its `@key("key")`, or its name.
@@ -353,6 +355,9 @@ pub struct StructDecl {
     // each named after its type
     embeds: List[Str],
     public: Bool,
+    // the `..` its fields end with: it may gain fields, so other modules
+    // cannot build it with a literal
+    grows: Option[Span],
     // declared in a `foreign "lib" { ... }` block: a C struct
     foreign: Option[ForeignStruct],
     deprecated: Option[(Str, Span)],
@@ -386,6 +391,9 @@ pub struct EnumDecl {
     variants: List[Variant],
     bounds: List[Bound],
     public: Bool,
+    // as StructDecl's: it may gain variants, so a `match` in another module
+    // needs a `_`
+    grows: Option[Span],
     deprecated: Option[(Str, Span)],
     // as StructDecl's
     derive: Option[(List[(Str, Span)], Span)],
