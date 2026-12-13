@@ -1,0 +1,31 @@
+# opened: the checker's diagnostics
+clean.lmn: nothing
+error.lmn:
+  error E0201 5:18-5:23 expected `Int`, found `Str`
+main.lmn: nothing
+unused.lmn: nothing
+# then the lints, with them
+main.lmn:
+  warning L0001 9:9-9:14 `spare` is never used
+unused.lmn:
+  warning L0001 18:16-18:17 `r` is never used | note: name it with a `_` in front, or remove it
+  warning L0001 24:20-24:21 `y` is never used
+  warning L0001 25:26-25:27 `b` is never used
+  warning L0001 26:17-26:23 `second` is never used
+  warning L0001 28:9-28:14 `never` is never used
+  warning L0001 30:9-30:10 `i` is never used
+  warning L0001 33:31-33:32 `n` is never used
+  warning L0001 36:9-36:15 `hidden` is never used | note: name it with a `_` in front, or remove it
+  warning L0001 42:25-42:26 `y` is never used
+  warning L0001 42:32-42:33 `q` is never used
+# the quick fixes of unused.lmn
+  L0001 write `y: _y`, or `..` for the fields left out: 24:20-24:21 -> "y: _y"
+  L0001 name it `_b`, or remove it: 25:26-25:27 -> "_b"
+  L0001 name it `_second`, or remove it: 26:17-26:23 -> "_second"
+  L0001 name it `_never`, or remove it: 28:9-28:14 -> "_never"
+  L0001 name it `_i`, or remove it: 30:9-30:10 -> "_i"
+  L0001 name it `_n`, or remove it: 33:31-33:32 -> "_n"
+  L0001 write `y: _y`, or `..` for the fields left out: 42:25-42:26 -> "y: _y"
+  L0001 name it `_q`, or remove it: 42:32-42:33 -> "_q"
+# edited and not saved: the lints are withdrawn
+unused.lmn: nothing

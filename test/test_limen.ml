@@ -4888,6 +4888,94 @@ fn main(root: Root) {
     | _ -> ""
   in
   ok "lsp-quickfix-mut" (mut_text = "mut ") (J.to_string mut_actions);
+  (* lints: what `limen lint --json` says of a saved file, published after the
+     checker's diagnostics and withdrawn by an edit *)
+  let lint_st = Lsp.create () in
+  let lint_dir = Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-lsp-lint-%d" (Unix.getpid ())) in
+  (try Unix.mkdir lint_dir 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
+  let lint_path = Filename.concat lint_dir "main.lmn" in
+  let lint_uri = "file://" ^ lint_path in
+  let lint_doc = "fn main(root: Root) {\n    let spare = 1\n    root.stdout.print(\"x\")\n}\n" in
+  put_file lint_path lint_doc;
+  let lint_open ?(m = "textDocument/didOpen") u t =
+    if m = "textDocument/didOpen" then Lsp.handle lint_st (note m (J.Obj [ ("textDocument", J.Obj [ ("uri", J.String u); ("text", J.String t) ]) ]))
+    else Lsp.handle lint_st (note m (J.Obj [ ("textDocument", J.Obj [ ("uri", J.String u) ]); ("contentChanges", J.List [ J.Obj [ ("text", J.String t) ] ]) ]))
+  in
+  let codes_of msgs =
+    List.map (fun m -> match J.path m [ "params"; "diagnostics" ] with J.List ds -> List.map (fun d -> J.to_str (J.member "code" d)) ds | _ -> [ "?" ]) msgs
+  in
+  let jspan file lo hi =
+    J.Obj [ ("file", J.String file); ("start", J.Obj [ ("line", J.Int 2); ("col", J.Int 9); ("offset", J.Int lo) ]); ("end", J.Obj [ ("line", J.Int 2); ("col", J.Int 14); ("offset", J.Int hi) ]) ]
+  in
+  let jdiag ?(severity = "warning") ?fix code file lo hi =
+    J.Obj
+      [ ("code", J.String code); ("severity", J.String severity); ("message", J.String "`spare` is never used"); ("span", jspan file lo hi);
+        ("notes", J.List []);
+        ("fix", match fix with Some r -> J.Obj [ ("message", J.String "name it `_spare`, or remove it"); ("edits", J.List [ J.Obj [ ("span", jspan file lo hi); ("replacement", J.String r) ] ]) ] | None -> J.Null) ]
+  in
+  let lint_out ds = J.to_string (J.Obj [ ("diagnostics", J.List ds) ]) in
+  (* the linted file's own L codes are kept: not the checker's warnings, not another file's *)
+  let said = lint_out [ jdiag ~fix:"_spare" "L0001" lint_path 30 35; jdiag "W0001" lint_path 0 2; jdiag "L0001" "./helper.lmn" 3 4 ] in
+  ok "lsp-lint-open" (codes_of (lint_open lint_uri lint_doc) = [ [] ]) "the checker's diagnostics come first, without lints";
+  ok "lsp-lint-queued" (Lsp.next_lint lint_st = Some (lint_uri, lint_path, lint_doc) && Lsp.next_lint lint_st = None) "the saved file is put down for linting, once";
+  let published = Lsp.lint_result lint_st lint_uri lint_doc said in
+  ok "lsp-lint-published" (codes_of published = [ [ "L0001" ] ]) (String.concat "\n" (List.map J.to_string published));
+  ok "lsp-lint-severity"
+    (match published with
+     | [ m ] -> (
+       match J.path m [ "params"; "diagnostics" ] with
+       | J.List [ d ] -> J.member "severity" d = J.Int 2 && J.path d [ "range"; "start" ] = J.Obj [ ("line", J.Int 1); ("character", J.Int 8) ]
+       | _ -> false)
+     | _ -> false)
+    "a warning, at the name";
+  ok "lsp-lint-same" (Lsp.lint_result lint_st lint_uri lint_doc said = []) "the same lints are not published twice";
+  let lint_actions =
+    result
+      (Lsp.handle lint_st
+         (req "textDocument/codeAction"
+            (J.Obj
+               [ ("textDocument", J.Obj [ ("uri", J.String lint_uri) ]);
+                 ("range", J.Obj [ ("start", J.Obj [ ("line", J.Int 1); ("character", J.Int 8) ]); ("end", J.Obj [ ("line", J.Int 1); ("character", J.Int 9) ]) ]);
+                 ("context", J.Obj [ ("diagnostics", J.List []) ]) ])))
+  in
+  ok "lsp-lint-quickfix"
+    (match lint_actions with
+     | J.List [ a ] -> (
+       J.to_str (J.member "title" a) = "name it `_spare`, or remove it"
+       && match J.path a [ "edit"; "changes"; lint_uri ] with J.List [ e ] -> J.to_str (J.member "newText" e) = "_spare" | _ -> false)
+     | _ -> false)
+    (J.to_string lint_actions);
+  (* an edit withdraws the lints, and what is not saved is not linted *)
+  let edited = lint_doc ^ "// more\n" in
+  ok "lsp-lint-edit" (codes_of (lint_open ~m:"textDocument/didChange" lint_uri edited) = [ [] ] && Lsp.next_lint lint_st = None) "withdrawn, and not linted";
+  ok "lsp-lint-stale" (Lsp.lint_result lint_st lint_uri lint_doc said = []) "a lint of the text before the edit says nothing";
+  (* saved: linted again *)
+  put_file lint_path edited;
+  ignore (Lsp.handle lint_st (note "textDocument/didSave" (J.Obj [ ("textDocument", J.Obj [ ("uri", J.String lint_uri) ]) ])));
+  ok "lsp-lint-save" (Lsp.next_lint lint_st = Some (lint_uri, lint_path, edited)) "the saved text is put down for linting";
+  ok "lsp-lint-saved" (codes_of (Lsp.lint_result lint_st lint_uri edited said) = [ [ "L0001" ] ]) "published again";
+  (* output that is not lint's leaves things as they are; a program that does not check there has no lints *)
+  ok "lsp-lint-garbage" (Lsp.lint_result lint_st lint_uri edited "limen: lint needs the compiler written in Limen\n" = []) "not JSON";
+  ok "lsp-lint-errors" (codes_of (Lsp.lint_result lint_st lint_uri edited (lint_out [ jdiag ~severity:"error" "E0201" lint_path 0 2 ])) = [ [] ]) "errors there: no lints";
+  (* a program that does not check is not linted *)
+  let broken = "fn main(root: Root) {\n    let spare: Int = \"no\"\n}\n" in
+  put_file lint_path broken;
+  ok "lsp-lint-broken" (codes_of (lint_open ~m:"textDocument/didChange" lint_uri broken) = [ [ "E0201" ] ] && Lsp.next_lint lint_st = None) "not linted";
+  (* neither is a file of the standard library, written where an editor opens it, or of a dependency in the cache *)
+  let foreign dir =
+    (try Unix.mkdir dir 0o755 with Unix.Unix_error _ -> ());
+    let p = Filename.concat dir (sprintf "lint_test_%d.lmn" (Unix.getpid ())) in
+    put_file p lint_doc;
+    let quiet = codes_of (lint_open ("file://" ^ p) lint_doc) = [ [] ] && Lsp.next_lint lint_st = None in
+    Sys.remove p;
+    quiet
+  in
+  ok "lsp-lint-std" (foreign (Lsp.std_dir ())) "a standard library file is not linted";
+  let cache_was = Sys.getenv_opt "LIMEN_CACHE" in
+  Unix.putenv "LIMEN_CACHE" (Filename.concat lint_dir "cache");
+  ok "lsp-lint-dependency" (foreign (Filename.concat lint_dir "cache")) "a dependency's file is not linted";
+  Unix.putenv "LIMEN_CACHE" (Option.value cache_was ~default:"");
+  ok "lsp-lint-sync" (J.path init [ "capabilities"; "textDocumentSync"; "save" ] = J.Bool true) "the editor is asked to say when a file is saved";
   ok "lsp-unknown-method" (match Lsp.handle st (req "workspace/symbol" (J.Obj [])) with [ m ] -> J.member "error" m <> J.Null | _ -> false) "error";
   ok "lsp-shutdown" (Lsp.handle st (req "shutdown" J.Null) <> [] && st.Lsp.shutdown) "shutdown";
   ok "json-roundtrip"

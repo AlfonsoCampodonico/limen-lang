@@ -158,9 +158,12 @@ What each file does, in pipeline order:
   name), found in the loaded program with the checker's types, in the
   program's own files only, each with its fix when one is safe.
   `limen.lmn` applies the fixes for `--fix` and checks the program
-  again, and `mcp.lmn` answers `limen_lint` with it. `check.sh` holds
+  again, and `mcp.lmn` answers `limen_lint` with it. The language server
+  (OCaml, `src/lsp.ml`) runs `limen lint --json` on a saved file and
+  publishes what it reports. `check.sh` holds
   it to the results written in `tests/lint/` (what it reports, as text
-  and JSON, and each file after `--fix`); `LINT_ACCEPT=1 sh
+  and JSON, each file after `--fix`, and what the language server
+  publishes); `LINT_ACCEPT=1 sh
   selfhost/check.sh` writes them anew.
 - `registry.lmn` is `src/registry.ml`: `search [WORDS...]`, `add
   NAME[@VERSION]` and `index entry [DIR]` over the package index
