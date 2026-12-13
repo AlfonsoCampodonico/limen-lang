@@ -4,13 +4,29 @@
 // its own fields without changing anyone else's.
 //
 //     let l = log.to_stderr(root.stderr).with_clock(root.clock)
-//     let req = l.field("request", id)
+//     let req = l.int("request", id)
 //     req.field("path", path).info("served")
 //     // 2026-11-14T20:01:02.003Z INFO  served request=42 path=/index.html
 //
+// A field's value is text (`field`), a whole number (`int`), a number
+// (`float`) or a truth value (`bool`); in JSON the last three are written
+// as JSON numbers and booleans, not as strings.
+//
 // Lines get a timestamp only from a Logger given a Clock (`with_clock`), so
 // code that logs without one stays free of the time. `format_line` builds a
-// line without writing it, for tests and other destinations.
+// line without writing it, for tests and other destinations, and `render`
+// the line a Logger would write.
+//
+// The least level a Logger writes is part of its value, so a copy handed to
+// another task keeps the level it was made with. To change the level of a
+// running program, share a `LevelVar` instead: every Logger made with
+// `level_from(v)`, and every copy of one, reads the level from `v` each time
+// it logs, so `v.set(log.Debug)` in one task is seen by all of them.
+//
+//     let v = log.level_var(log.Info)
+//     let l = log.to_stderr(root.stderr).level_from(v)
+//     // ... later, from an admin route or a task watching a file:
+//     v.set(log.Debug)
 use hex
 use time
 
@@ -37,29 +53,98 @@ pub enum Sink {
 }
 
 // A logger: where it writes, the least level it writes, the format, the
-// fields every line gets, and the clock for timestamps if it has one.
+// fields every line gets, and the clock for timestamps if it has one. Make
+// one with `to_stdout` or `to_stderr`.
 pub struct Logger {
     sink: Sink,
     min: Level,
     format: Format,
+    // each field's key and its value as text
     fields: List[(Str, Str)],
     clock: Option[Clock],
+    // the positions in `fields` of the values that are numbers or booleans,
+    // which JSON writes without quotes
+    bare: List[Int],
+    // where the least level is read from at each line, for a Logger made
+    // with `level_from`; `min` otherwise
+    live: Option[fn() -> Level],
 }
 
 // A logger writing text lines of level Info and above to `out`.
 pub fn to_stdout(out: Stdout) -> Logger {
-    Logger { sink: ToStdout(out), min: Info, format: Text, fields: [], clock: None }
+    Logger { sink: ToStdout(out), min: Info, format: Text, fields: [], clock: None, bare: [], live: None }
 }
 
 // A logger writing text lines of level Info and above to `err`, where logs
 // usually go, apart from a program's output.
 pub fn to_stderr(err: Stderr) -> Logger {
-    Logger { sink: ToStderr(err), min: Info, format: Text, fields: [], clock: None }
+    Logger { sink: ToStderr(err), min: Info, format: Text, fields: [], clock: None, bare: [], live: None }
 }
 
-// The logger writing only messages of level `min` and above.
+// The logger writing only messages of level `min` and above, whatever a
+// `LevelVar` it read its level from says.
 pub fn level(self: Logger, min: Level) -> Logger {
-    { self with min }
+    { self with min, live: None }
+}
+
+// A level that tasks share and that can be changed while the program runs.
+// It is shared, not copied, as a channel is: every copy of a `LevelVar`,
+// and every Logger made from one with `level_from`, sees a `set` at once.
+// Make one with `level_var`. A Logger holds only the reading half, so code
+// handed a Logger can log at the shared level but cannot change it.
+pub struct LevelVar {
+    read: fn() -> Level,
+    write: fn(Level),
+}
+
+// A shared level, `initial` until it is set.
+pub fn level_var(initial: Level) -> LevelVar {
+    let cell = atomic(level_number(initial))
+    LevelVar { read: || level_of_number(cell.get()), write: |l| cell.set(level_number(l)) }
+}
+
+// The level as it is now.
+pub fn get(self: LevelVar) -> Level {
+    (self.read)()
+}
+
+// Change the level, for every Logger reading it, in every task.
+pub fn set(self: LevelVar, level: Level) {
+    (self.write)(level)
+}
+
+// The logger writing only messages of the level `v` holds at the time and
+// above: it reads `v` each time it logs, and so does every Logger made from
+// it, so `v.set(...)` changes them all. `level(min)` goes back to a level of
+// the Logger's own.
+pub fn level_from(self: Logger, v: LevelVar) -> Logger {
+    { self with live: Some(v.read) }
+}
+
+// The least level the logger writes, as it is now.
+pub fn min_level(self: Logger) -> Level {
+    match self.live {
+        Some(read) => read(),
+        None => self.min,
+    }
+}
+
+fn level_number(l: Level) -> Int {
+    match l {
+        Debug => 0,
+        Info => 1,
+        Warn => 2,
+        Error => 3,
+    }
+}
+
+fn level_of_number(n: Int) -> Level {
+    match n {
+        0 => Debug,
+        1 => Info,
+        2 => Warn,
+        _ => Error,
+    }
 }
 
 // The logger writing JSON lines, one object per line.
@@ -85,6 +170,37 @@ pub fn field(self: Logger, key: Str, value: Str) -> Logger {
     { self with fields }
 }
 
+// The logger adding a whole number: `key=42`, and `"key":42` in JSON.
+pub fn int(self: Logger, key: Str, value: Int) -> Logger {
+    self.number(key, value.to_str())
+}
+
+// The logger adding a number: `key=0.25`, and `"key":0.25` in JSON. JSON
+// has no NaN or infinity, so those are written as the strings `"nan"`,
+// `"inf"` and `"-inf"`.
+pub fn float(self: Logger, key: Str, value: Float) -> Logger {
+    let text = value.to_str()
+    if value != value || text == "inf" || text == "-inf" {
+        self.field(key, text)
+    } else {
+        self.number(key, text)
+    }
+}
+
+// The logger adding a truth value: `key=true`, and `"key":true` in JSON.
+pub fn bool(self: Logger, key: Str, value: Bool) -> Logger {
+    self.number(key, value.to_str())
+}
+
+// A field whose text is a JSON number or boolean as it stands.
+fn number(self: Logger, key: Str, text: Str) -> Logger {
+    let mut fields = self.fields
+    let mut bare = self.bare
+    bare.push(fields.len())
+    fields.push((key, text))
+    { self with fields, bare }
+}
+
 // The logger adding each of `fields` to every line.
 pub fn fields(self: Logger, more: List[(Str, Str)]) -> Logger {
     { self with fields: self.fields + more }
@@ -92,19 +208,26 @@ pub fn fields(self: Logger, more: List[(Str, Str)]) -> Logger {
 
 // Whether a message of `level` would be written.
 pub fn enabled(self: Logger, level: Level) -> Bool {
-    level >= self.min
+    level >= self.min_level()
+}
+
+// The line the logger would write for `msg` at `level`, without its
+// newline, whether or not it writes that level: its format and its fields,
+// with `time` (epoch milliseconds) if given.
+pub fn render(self: Logger, time: Option[Int], level: Level, msg: Str) -> Str {
+    build_line(self.format, time, level, msg, self.fields, self.bare)
 }
 
 // Write `msg` at `level`, if the logger writes that level.
 pub fn log(self: Logger, level: Level, msg: Str) {
-    if level < self.min {
+    if level < self.min_level() {
         return
     }
     let time = match self.clock {
         Some(c) => Some(c.now_ms()),
         None => None,
     }
-    let line = format_line(self.format, time, level, msg, self.fields)
+    let line = self.render(time, level, msg)
     match self.sink {
         ToStdout(out) => out.print(line),
         ToStderr(err) => err.print(line),
@@ -156,6 +279,12 @@ pub fn level_name(level: Level) -> Str {
 // line breaks and other control characters are escaped, so a line is always
 // one line, and a value with spaces, quotes or `=` in it is quoted.
 pub fn format_line(format: Format, time: Option[Int], level: Level, msg: Str, fields: List[(Str, Str)]) -> Str {
+    build_line(format, time, level, msg, fields, [])
+}
+
+// `format_line`, with the positions in `fields` of the values JSON writes
+// as they stand, in rising order.
+fn build_line(format: Format, time: Option[Int], level: Level, msg: Str, fields: List[(Str, Str)], bare: List[Int]) -> Str {
     match format {
         Text => {
             let mut parts: List[Str] = []
@@ -177,8 +306,14 @@ pub fn format_line(format: Format, time: Option[Int], level: Level, msg: Str, fi
             }
             parts.push("\"level\":" + quote(level_name(level)))
             parts.push("\"msg\":" + quote(msg))
-            for (k, v) in fields {
-                parts.push(quote(k) + ":" + quote(v))
+            let mut next = 0
+            for (i, (k, v)) in fields.with_index() {
+                if next < bare.len() && bare[next] == i {
+                    next = next + 1
+                    parts.push(quote(k) + ":" + v)
+                } else {
+                    parts.push(quote(k) + ":" + quote(v))
+                }
             }
             "\{" + parts.join(",") + "\}"
         },

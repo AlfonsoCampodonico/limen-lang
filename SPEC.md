@@ -2073,6 +2073,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `grpc` | `net`, `listen` (`serve_forever`) and `clock` (deadlines) |
 | `crypto` | `rand` (keys and nonces); trusted with the runtime's own helper, which calls OpenSSL as TLS does |
 | `protobuf` | nothing: pure; trusted with the runtime's own helper for a `Float`'s bits |
+| `metrics` | `clock`, for `instrument` alone, which times requests; trusted with the same helper for a `Float`'s bits, to keep one in an `Atomic` |
 
 A module missing from the list may take nothing. `limen caps FILE --all` shows what each std function takes. What stays trusted, and why:
 
@@ -2332,6 +2333,8 @@ fn main(root: Root) -> Result[(), IoError] {
 ```
 
 The handler is a plain function value, so it gets no capability unless a closure captures one.
+
+The `metrics` module (below) counts and times a list of routes and serves the result in the Prometheus format: `reg.instrument(clock, routes) + [reg.route()]`.
 
 A route pattern is a method, one space and a path (`"GET /todos/:id"`), or a path alone for any method. The path starts with `/`; in it `:name` matches one segment and `*name`, which must be last, matches the remaining segments joined with `/`, possibly none. `route` drops the query string, splits the path on `/`, ignores empty segments (so `/todos/` is `/todos`) and percent-decodes each one, answering 400 if an escape is malformed; literal segments are compared after decoding, and `..` is a segment like any other. Routes are tried in order and the first whose path and method match wins; a GET route also answers HEAD, and 405's `Allow` lists the methods of every route whose path matched, with HEAD when GET is there. The 404 and 405 bodies are plain text. A malformed pattern (no leading `/`, a method that is not a token, more than one space, `*name` before the end) panics in `on`, or in `route` for a tuple built by hand.
 
@@ -2954,11 +2957,11 @@ use log
 
 fn main(root: Root) {
     let l = log.to_stderr(root.stderr).with_clock(root.clock).level(log.Debug)
-    let req = l.field("request", "42")
+    let req = l.int("request", 42)
     req.field("path", "/index.html").info("served")
     // 2026-11-14T20:01:02.003Z INFO  served request=42 path=/index.html
-    req.json().warn("slow")
-    // {"time":"2026-11-14T20:01:02.004Z","level":"warn","msg":"slow","request":"42"}
+    req.float("seconds", 0.25).bool("cached", false).json().warn("slow")
+    // {"time":"2026-11-14T20:01:02.004Z","level":"warn","msg":"slow","request":42,"seconds":0.25,"cached":false}
 }
 ```
 
@@ -2967,13 +2970,106 @@ fn main(root: Root) {
 | `enum Level { Debug, Info, Warn, Error }` | in that order, so `Warn > Info` |
 | `to_stdout(out)`, `to_stderr(err)` | a Logger writing text lines of `Info` and above |
 | `l.level(min)`, `l.json()`, `l.text()`, `l.with_clock(clock)` | the Logger writing `min` and above, as JSON or text, with timestamps (UTC, ISO 8601) |
-| `l.field(key, value)`, `l.fields(pairs)` | the Logger adding fields to every line, after the ones it has |
+| `l.field(key, value)`, `l.fields(pairs)` | the Logger adding fields whose values are text to every line, after the ones it has |
+| `l.int(key, n)`, `l.float(key, x)`, `l.bool(key, b)` | the Logger adding a field whose value is an `Int`, a `Float` or a `Bool`: `status=200` in text, and in JSON a number or a boolean, `"status":200`, where `field` writes a string, `"status":"200"` |
 | `l.debug(msg)`, `l.info(msg)`, `l.warn(msg)`, `l.error(msg)`, `l.log(level, msg)` | write a line if the level is enabled |
-| `l.enabled(level)` | whether a line of that level would be written, to skip building an expensive message |
+| `l.enabled(level)`, `l.min_level()` | whether a line of that level would be written, to skip building an expensive message; the least level written, as it is now |
+| `struct LevelVar`, `level_var(initial) -> LevelVar`, `v.get()`, `v.set(level)` | a level that tasks share and that changes while the program runs (below) |
+| `l.level_from(v)` | the Logger reading its least level from the `LevelVar` `v` each time it logs |
 | `parse_level(s) -> Result[Level, Str]`, `level_name(level)` | `debug`, `info`, `warn` (or `warning`) and `error`, ignoring case, for a `--log-level` flag |
-| `format_line(format, time: Option[Int], level, msg, fields) -> Str` | the line without writing it, for tests and other destinations |
+| `l.render(time: Option[Int], level, msg) -> Str` | the line the Logger would write, with its format and fields, without writing it and whatever its level: for tests and other destinations |
+| `format_line(format, time: Option[Int], level, msg, fields) -> Str` | the same from the parts, with fields whose values are text |
 
-In text, the message's line breaks and other control characters are escaped, so a message is always one line, and a value that is empty or holds spaces, quotes or `=` is quoted. A function taking a Logger takes the capabilities it holds, so `limen caps` shows them: `Stderr (via Logger.sink.ToStderr)`.
+In text, the message's line breaks and other control characters are escaped, so a message is always one line, and a value that is empty or holds spaces, quotes or `=` is quoted. A `Float` is written as `to_str()` writes it (`0.25`, `3.0`, `1.5e+21`); JSON has no NaN or infinity, so those three are the strings `"nan"`, `"inf"` and `"-inf"`.
+
+**A level set at run time.** `l.level(min)` is part of the Logger's value, and a Logger is copied wherever it goes: a task that was handed one keeps the level it was made with, whatever anyone does to another copy later. To change the level of a running service, share the level instead. `log.level_var(log.Info)` makes a `LevelVar`, which is shared, not copied, as a channel is; every Logger made with `l.level_from(v)`, every Logger made from one of those by adding fields, and every copy a task holds reads `v` each time it logs, so one `v.set(log.Debug)`, from an admin route or a task that watches a file, is seen by all of them from the next line on.
+
+```
+let v = log.level_var(log.Info)
+let l = log.to_stderr(root.stderr).json().level_from(v)
+// handed to every connection's task, with fields of its own:
+l.int("conn", id).debug("accepted")      // not written
+v.set(log.Debug)                         // in any task
+l.int("conn", id).debug("accepted")      // written
+```
+
+Reading the level is one atomic load. `l.level(min)` on such a Logger goes back to a level of its own. A Logger holds only the reading half of the `LevelVar`: code handed a Logger logs at the shared level and cannot change it, and only code handed the `LevelVar` itself can `set` it. A `LevelVar` is no capability and needs no grant: `limen caps` shows a function taking one as `pure itself, runs callbacks (via log.LevelVar.read)`.
+
+A function taking a Logger takes the capabilities it holds, so `limen caps` shows them, `Stderr (via log.Logger.sink.ToStderr)`, with `+ callbacks`, since the Logger may read a shared level. `struct Logger` has two fields besides `sink`, `min`, `format`, `fields` and `clock`: `bare`, the positions in `fields` of the values JSON writes without quotes, and `live`, the function a `level_from` Logger reads its level with. Make a Logger with `to_stdout` or `to_stderr`, not with a literal.
+
+### metrics
+
+Counters, gauges and histograms that many tasks update at once, kept in a registry that writes them in the Prometheus text format, with a route that serves it from an `http` server and a wrapper that measures a server's routes.
+
+```
+use http
+use metrics
+
+fn main(root: Root) -> Result[(), IoError] {
+    let reg = metrics.registry()
+    let jobs = reg.counter("jobs_total", "Jobs finished.")
+    let failed = reg.counter_vec("jobs_failed_total", "Jobs that failed, by reason.", ["reason"])
+    let took = reg.histogram("job_duration_seconds", "How long a job ran.", metrics.default_buckets())
+
+    jobs.inc()
+    failed.labels(["timeout"]).inc()
+    took.observe(0.25)
+
+    let api = reg.instrument(root.clock, routes()) + [reg.route()]      // GET /metrics
+    let l = root.listen.on("127.0.0.1:8080")?
+    Err(http.server(root.clock).serve_forever(l, |r| http.route(r, api)))
+}
+```
+
+| Item | Meaning |
+| --- | --- |
+| `registry() -> Registry` | an empty registry |
+| `reg.counter(name, help) -> Counter`, `c.inc()`, `c.add(n: Int)`, `c.value() -> Int` | a number that only goes up; a negative `n` panics |
+| `reg.gauge(name, help) -> Gauge`, `g.set(x: Float)`, `g.add(x)`, `g.inc()`, `g.dec()`, `g.value() -> Float` | a number that goes up and down |
+| `reg.histogram(name, help, bounds: List[Float]) -> Histogram`, `h.observe(x: Float)` | values counted into buckets that end at `bounds`, with their sum; a bucket for everything above the last bound is always there |
+| `h.count() -> Int`, `h.sum() -> Float`, `h.buckets() -> List[Int]` | how many values were observed, their sum, and for each bound how many were that or less |
+| `reg.counter_vec(name, help, labels: List[Str]) -> CounterVec`, `reg.gauge_vec(name, help, labels)`, `reg.histogram_vec(name, help, labels, bounds)` | the same with label names: one series for each list of label values |
+| `v.labels(values: List[Str])` | the `Counter`, `Gauge` or `Histogram` for these label values, in the order of the label names, made at zero the first time they are asked for |
+| `default_buckets()`, `linear_buckets(start, width, count)`, `exponential_buckets(start, factor, count)` | bounds: 5 ms to 10 s for a duration in seconds (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10), `count` bounds `width` apart, and `count` bounds each `factor` times the one before |
+| `reg.render() -> Str` | every metric in the Prometheus text format (below) |
+| `reg.response() -> http.Response`, `content_type()` | `render`'s text as a 200 response with its Content-Type, `text/plain; version=0.0.4; charset=utf-8` |
+| `reg.route(path = "/metrics") -> http.Route` | a route answering GET `path` with `reg.response()` |
+| `reg.instrument(clock, routes) -> List[http.Route]` | `routes` with each handler measured into the registry (below) |
+
+**Shared, and cheap to update.** A registry and the metrics made from it are shared, not copied, as a channel is: every copy of a `Counter` counts into the same number, from any task, and nothing is lost when many tasks update one at once. A counter is an `Atomic`, a gauge and a histogram's sum a `Float` kept in one, and a histogram's buckets one `Atomic` each, so an update is a few atomic steps of the processor and takes no lock. `labels` finds its series with one map lookup per label and builds nothing; a series a hot path updates is better looked up once and kept, `let ok = hits.labels(["GET", "200"])`. Each list of label values is a series kept for as long as the registry is, so label values should come from a small fixed set (a method, a status, a route pattern), never from what a client sends.
+
+**Nothing new is granted.** None of these types is a capability, and none needs a grant: a registry reaches no file and no socket, and `limen caps` shows a function taking one, or a metric, as `pure itself, runs callbacks (via metrics.Counter.bump)`. They are structs of functions that share the numbers, since a struct cannot hold an `Atomic` (section 4); make them with the functions above, not with literals. Serving the metrics is the program's choice: the registry's route answers only on a listener the program was granted and mounted it on. Only `instrument` takes a capability, the `Clock` it times requests with.
+
+**Names.** A metric name is letters, digits, `_` and `:`, not starting with a digit; a label name is the same without `:`, and may not start with `__`. By convention a counter's name ends in `_total` and a name carries its unit, `_seconds` or `_bytes`. A name that is not one, a label name given twice, a histogram with a label `le`, bounds that do not rise or are not finite, a name already registered in the registry (or one a histogram's `_bucket`, `_sum` and `_count` lines would share), and `labels` given the wrong number of values are bugs in the program and panic, as a malformed pattern does in `http.on`. A registration that panics leaves the registry as it was. `help` is one line for the people reading the metrics; `""` leaves the `# HELP` line out.
+
+**The text format.** `render` writes the metrics in the order they were registered, and the series of each in the order of their label values:
+
+```
+# HELP jobs_failed_total Jobs that failed, by reason.
+# TYPE jobs_failed_total counter
+jobs_failed_total{reason="timeout"} 1
+# HELP job_duration_seconds How long a job ran.
+# TYPE job_duration_seconds histogram
+job_duration_seconds_bucket{le="0.005"} 0
+...
+job_duration_seconds_bucket{le="0.25"} 1
+...
+job_duration_seconds_bucket{le="+Inf"} 1
+job_duration_seconds_sum 0.25
+job_duration_seconds_count 1
+```
+
+A backslash and a line break are escaped in help and in label values (`\\`, `\n`), and a quote in label values (`\"`). A histogram has a `_bucket` line for each bound, counting the values up to it (so each count includes the ones before), one for `le="+Inf"`, a `_sum` and a `_count`. A whole number is written without a point (`le="1"`, not `1.0`), other numbers as `to_str()` writes them (15 significant digits), and NaN and the infinities as `NaN`, `+Inf` and `-Inf`. A metric without labels has its one series from the start, at zero; one with labels has none until `labels` is first called. The numbers are read as the text is written, not all at one moment: a scrape during updates may count an observation in a histogram's buckets whose value is not in its `_sum` yet, while `_count` and the `+Inf` bucket always agree. A value that is NaN is counted in the last bucket and makes the sum NaN.
+
+**Measuring a server.** `reg.instrument(clock, routes)` returns the routes with each handler wrapped, and registers three metrics:
+
+| Metric | What it holds |
+| --- | --- |
+| `http_requests_total{method, route, status}` | a counter of the requests answered |
+| `http_request_duration_seconds{method, route}` | a histogram, with `default_buckets()`, of the time each handler took, to the millisecond a `Clock` gives |
+| `http_requests_in_flight` | a gauge of the requests being answered now |
+
+`route` is the pattern's path as it is written, `/todos/:id`, never the path a client sent, so the number of series is the program's to decide. `method` is the request's method, or `other` for one that is not GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS, CONNECT or TRACE, since a client can send any token. A handler that panics counts as status 500, which is what the server answers, and the panic goes on to the server as before. A request no route matches reaches no handler and is not counted; end the list with a route for `/*rest` to count those too. The time is the handler's: reading the request and writing the response are not in it. The three metrics are registered by the call, so measuring two lists into one registry panics: join the lists first. `http.Server` and `http.route` are unchanged, and a route that is not passed through `instrument`, such as the registry's own, is not measured.
 
 ### path
 
@@ -3154,7 +3250,7 @@ pub fn write[T](rows: List[T], s: shape.Of[T]) -> Result[Str, Str] {
 The core language is close to complete; what is missing is mostly around it.
 
 - Platforms: no Windows (fibers, the poller and the sandbox are macOS and Linux only); x86-64 has not run on real hardware; no cross-compilation or WebAssembly target.
-- Standard library: no time zones, no metrics or tracing, and no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`.
+- Standard library: no tracing, and no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`.
 - Tooling: no incremental checking and no linter.
 - Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (a signed apt repository, `.deb`s and tarballs); no stability promise yet.
 - Language: no generators or iterators, and conversions the compiler writes only for JSON, YAML, TOML, protobuf and SQL rows; a library writes any other over a type's shape (`@derive(shape)`), which a type that holds itself does not have yet.
