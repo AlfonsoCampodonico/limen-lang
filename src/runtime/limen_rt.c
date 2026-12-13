@@ -4752,6 +4752,27 @@ W_RT WCap *Cap_exec_only_args(WCap *x, WStr *prog_s, L_Str *qs) {
   return exec_with(x, entry);
 }
 #ifndef LIMEN_WASM /* running programs: the WebAssembly build has its own (end of this file) */
+/* A program whose task was cancelled: told to stop (SIGTERM), killed if it
+   has not within 5 s, and collected either way, by a thread of its own so
+   the task unwinds at once. */
+static void *w_exec_reap(void *p) {
+  pid_t pid = (pid_t)(intptr_t)p;
+  for (int i = 0; i < 500; i++) {
+    pid_t r = waitpid(pid, NULL, WNOHANG);
+    if (r == pid || (r < 0 && errno != EINTR)) return NULL;
+    usleep(10000);
+  }
+  kill(pid, SIGKILL);
+  while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+  return NULL;
+}
+static void w_exec_stop(pid_t pid) {
+  kill(pid, SIGTERM);
+  pthread_t th;
+  if (pthread_create(&th, NULL, w_exec_reap, (void *)(intptr_t)pid) == 0) { pthread_detach(th); return; }
+  kill(pid, SIGKILL);
+  while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+}
 W_RT WIo Cap_exec_run(WCap *x, WStr *prog_s, L_Str *args) {
   if (w_revoked(x)) return io_err(1, "exec: revoked");
   if (memchr(prog_s->data, 0, (size_t)prog_s->len)) return io_err(2, "exec: the program name contains a NUL byte");
@@ -4791,6 +4812,7 @@ W_RT WIo Cap_exec_run(WCap *x, WStr *prog_s, L_Str *args) {
   if (errfd >= 0) unlink(tpl);
   int out[2] = { -1, -1 };
   char **envp = NULL; int nenvp = 0;
+  int stopped = 0;   /* the task was cancelled while the program ran */
   WIo res;
 #ifdef __APPLE__
   if (errfd < 0 || pipe(out) != 0) { res = w_errno_io(); goto done; }
@@ -4845,15 +4867,26 @@ W_RT WIo Cap_exec_run(WCap *x, WStr *prog_s, L_Str *args) {
       if (n == 0) break;
       if (errno == EINTR) continue;
       if (errno == EAGAIN || errno == EWOULDBLOCK) {
-        if (w_wait_fd(out[0], 0) < 0) fcntl(out[0], F_SETFL, fcntl(out[0], F_GETFL) & ~O_NONBLOCK);
+        int w = w_wait_fd(out[0], 0);
+        /* cancelled, and not only running a `defer` on the way out */
+        if (w == -2 && !w_current()->unwinding) { stopped = 1; break; }
+        if (w < 0) fcntl(out[0], F_SETFL, fcntl(out[0], F_GETFL) & ~O_NONBLOCK);
         continue;
       }
       break;
     }
     free(chunk);
     w_sock_release_fd(out[0]); out[0] = -1;
+    /* most programs end right after closing their output: look for that a
+       few times, then nap between looks, for one that closed it and goes on */
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    for (int i = 0; !stopped; i++) {
+      pid_t r = waitpid(pid, &status, w_current()->unwinding ? 0 : WNOHANG);
+      if (r == pid || (r < 0 && errno != EINTR)) break;
+      if (i < 100) usleep(50);
+      else if (w_nap(i < 200 ? 1 : 20) == -2) stopped = 1;
+    }
+    if (stopped) { w_exec_stop(pid); free(ob.p); goto done; }
     lseek(errfd, 0, SEEK_SET);
     WStr *e = read_fd(errfd);
     WProc *p = (WProc *)w_raw(sizeof(WProc));
@@ -4869,6 +4902,7 @@ done:
   free(envp);
   for (int64_t i = 0; i <= args->len; i++) free(argv[i]);
   free(argv);
+  if (stopped) w_cancel_unwind();
   return res;
 }
 /* `exec.replace(program, args)`: this process becomes `program`, as execve
