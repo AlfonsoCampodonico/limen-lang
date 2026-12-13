@@ -3,6 +3,10 @@
    checker's auto-fixes, document symbols and semantic tokens. Definitions, references and
    rename work across the modules the open file uses (see Refs).
    [handle] is pure request -> messages, so it can be tested without stdio.
+   Lints (`limen lint`, which only the compiler written in Limen has) are
+   that compiler's: [handle] says which documents want linting, [serve]
+   runs `limen lint --json` on them while it waits for the next message,
+   and what it reports is published after the checker's diagnostics.
    Positions: LSP lines and characters are mapped to byte offsets, which is
    exact for ASCII source. *)
 open Ast
@@ -25,10 +29,14 @@ type doc = {
   occs : Refs.occ list Lazy.t;
   sem : sem list Lazy.t;
   files : string list; (* the files its program is made of, its own included *)
+  clean : bool; (* the whole program checks, the modules it uses included *)
+  lints : Diag.t list; (* what `limen lint` reports in this text; none until it has run *)
 }
-type state = { docs : (string, doc) Hashtbl.t; mutable shutdown : bool; mutable exit : bool }
 
-let create () = { docs = Hashtbl.create 8; shutdown = false; exit = false }
+(* [lint_queue]: the documents to lint, by URI, the one asked for first at the front *)
+type state = { docs : (string, doc) Hashtbl.t; mutable lint_queue : string list; mutable shutdown : bool; mutable exit : bool }
+
+let create () = { docs = Hashtbl.create 8; lint_queue = []; shutdown = false; exit = false }
 
 (* ---------- positions ---------- *)
 
@@ -83,10 +91,17 @@ let load_program path text =
     let ds, _ = Check.check_program items in
     (Embed.user_items items, loading @ ds)
 
-let analyze path text =
+(* The program's items, the diagnostics in [path] itself, and whether the
+   whole program checks: no error in any of its files. *)
+let analyze_program path text =
+  let here = List.filter (fun (d : Diag.t) -> d.span.file = path) in
   match load_program path text with
-  | [], ds -> (None, List.filter (fun (d : Diag.t) -> d.span.file = path) ds)
-  | items, ds -> (Some items, List.filter (fun (d : Diag.t) -> d.span.file = path) ds)
+  | [], ds -> (None, here ds, false)
+  | items, ds -> (Some items, here ds, Diag.errors ds = [])
+
+let analyze path text =
+  let items, ds, _ = analyze_program path text in
+  (items, ds)
 
 let mine path items = List.filter (fun it -> (Modules.item_span it).Span.file = path) items
 
@@ -99,7 +114,7 @@ let diag_json text (d : Diag.t) =
 let publish uri doc =
   J.Obj
     [ ("jsonrpc", J.String "2.0"); ("method", J.String "textDocument/publishDiagnostics");
-      ("params", J.Obj [ ("uri", J.String uri); ("diagnostics", J.List (List.map (diag_json doc.text) doc.diags)) ]) ]
+      ("params", J.Obj [ ("uri", J.String uri); ("diagnostics", J.List (List.map (diag_json doc.text) (doc.diags @ doc.lints))) ]) ]
 
 (* ---------- walking the tree ---------- *)
 
@@ -720,7 +735,7 @@ let error id code msg =
 
 let capabilities =
   J.Obj
-    [ ("textDocumentSync", J.Int 1); ("hoverProvider", J.Bool true); ("definitionProvider", J.Bool true);
+    [ ("textDocumentSync", J.Obj [ ("openClose", J.Bool true); ("change", J.Int 1); ("save", J.Bool true) ]); ("hoverProvider", J.Bool true); ("definitionProvider", J.Bool true);
       ("completionProvider", J.Obj [ ("triggerCharacters", J.List [ J.String "." ]) ]);
       ("codeActionProvider", J.Bool true); ("documentSymbolProvider", J.Bool true); ("referencesProvider", J.Bool true);
       ("renameProvider", J.Obj [ ("prepareProvider", J.Bool true) ]);
@@ -736,14 +751,101 @@ let capabilities =
 let set_overlay st path =
   Modules.overlay := Hashtbl.fold (fun _ d acc -> if d.path = path then acc else (d.path, d.text) :: acc) st.docs []
 
+(* ---------- lints ----------
+
+   `limen lint` reads files, so a document is linted when the editor's text
+   is the saved file's: when it is opened, saved, or edited back to what is
+   saved. An edit withdraws its lints, whose places would be wrong, until
+   the next save. A program that does not check is not linted, and neither
+   is a file of the standard library or of a dependency. Since the program
+   checked here first, every dependency it uses is already in the cache,
+   and the lint fetches nothing. *)
+
+(* Where the standard library's modules are written for an editor to open. *)
+let std_dir () = Filename.concat (Filename.get_temp_dir_name ()) "limen-std"
+
+let under dir path =
+  let real p = try Unix.realpath p with Unix.Unix_error _ -> p in
+  let inside d p = d <> "" && String.starts_with ~prefix:(d ^ Filename.dir_sep) p in
+  inside dir path || inside (real dir) (real path)
+
+(* The file as saved, whatever the editor holds. *)
+let read_saved path = try Some (In_channel.with_open_bin path In_channel.input_all) with Sys_error _ -> None
+
+let lintable (d : doc) =
+  d.clean && (not (under (std_dir ()) d.path)) && (not (under (Package.cache_dir ()) d.path)) && read_saved d.path = Some d.text
+
+let want_lint st uri = if not (List.mem uri st.lint_queue) then st.lint_queue <- st.lint_queue @ [ uri ]
+
+(* The next document to lint: its URI, its path and the text the lint will
+   read. One edited or closed since it was asked for is passed over. *)
+let rec next_lint st =
+  match st.lint_queue with
+  | [] -> None
+  | uri :: rest -> (
+    st.lint_queue <- rest;
+    match Hashtbl.find_opt st.docs uri with
+    | Some d when lintable d -> Some (uri, d.path, d.text)
+    | _ -> next_lint st)
+
+(* Whether a lint of [text] still says something about the document. *)
+let lint_current st uri text = match Hashtbl.find_opt st.docs uri with Some d -> d.text = text && d.clean | None -> false
+
+(* The lints of [path] in what `limen lint --json PATH` wrote: the warnings
+   with an L code in that file, each with its fix. The checker's own
+   warnings are left out, since the checker here already gave them. None
+   when [out] is not that JSON (no `limen` to run, or one without `lint`);
+   no lints when the program does not check there. *)
+let lints_of_json path out =
+  match J.parse out with
+  | exception J.Error _ -> None
+  | j -> (
+    match J.member "diagnostics" j with
+    | J.List ds ->
+      let span s = { Span.file = path; lo = J.to_int (J.path s [ "start"; "offset" ]); hi = J.to_int (J.path s [ "end"; "offset" ]) } in
+      let here s = J.to_str (J.member "file" s) = path in
+      let lint d =
+        let code = J.to_str (J.member "code" d) and sp = J.member "span" d in
+        if not (String.starts_with ~prefix:"L" code && here sp) then None
+        else
+          let notes = match J.member "notes" d with J.List ns -> List.map J.to_str ns | _ -> [] in
+          let fix =
+            match J.path d [ "fix"; "edits" ] with
+            | J.List (_ :: _ as es) when List.for_all (fun e -> here (J.member "span" e)) es ->
+              Some
+                { Diag.fmsg = J.to_str (J.path d [ "fix"; "message" ]);
+                  edits = List.map (fun e -> { Diag.at = span (J.member "span" e); replacement = J.to_str (J.member "replacement" e) }) es }
+            | _ -> None
+          in
+          Some (Diag.make ~severity:Diag.Warning ~notes ?fix code (span sp) (J.to_str (J.member "message" d)))
+      in
+      if List.exists (fun d -> J.to_str (J.member "severity" d) = "error") ds then Some [] else Some (List.filter_map lint ds)
+    | _ -> None)
+
+(* What a lint of [text] wrote: the document's lints, published with the
+   checker's diagnostics when they are not the ones already shown. Nothing
+   when the document changed while the lint ran. *)
+let lint_result st uri text out =
+  match Hashtbl.find_opt st.docs uri with
+  | Some d when d.text = text && d.clean -> (
+    match lints_of_json d.path out with
+    | Some lints when lints <> d.lints ->
+      let d = { d with lints } in
+      Hashtbl.replace st.docs uri d;
+      [ publish uri d ]
+    | _ -> [])
+  | _ -> []
+
 (* Check the document and publish its diagnostics; then check again every
    other open document whose program uses this file, since the change may
    have broken (or fixed) what it calls, and publish theirs too (an empty
-   list clears what was shown). *)
+   list clears what was shown). The document keeps its lints while its text
+   and its program's standing are the same, and is put down for linting. *)
 let rec open_doc ?(dependents = true) st uri text =
   let path = path_of_uri uri in
   set_overlay st path;
-  let items, diags = analyze path text in
+  let items, diags, clean = analyze_program path text in
+  let lints = match Hashtbl.find_opt st.docs uri with Some d when d.text = text && clean -> d.lints | _ -> [] in
   let occs = lazy (match items with Some it -> Refs.index it | None -> []) in
   let sem = lazy (match items with Some it -> semantic_tokens path text it (Lazy.force occs) | None -> []) in
   let files =
@@ -751,8 +853,9 @@ let rec open_doc ?(dependents = true) st uri text =
     | Some it -> List.sort_uniq compare (path :: List.map (fun i -> (Modules.item_span i).Span.file) it)
     | None -> (match Hashtbl.find_opt st.docs uri with Some d -> d.files | None -> [ path ])
   in
-  let d = { path; text; items; diags; occs; sem; files } in
+  let d = { path; text; items; diags; occs; sem; files; clean; lints } in
   Hashtbl.replace st.docs uri d;
+  if dependents && lintable d then want_lint st uri;
   let others =
     if not dependents then []
     else
@@ -778,7 +881,7 @@ let uri_of_path p = if String.starts_with ~prefix:"file://" p then p else "file:
    an editor can open it. *)
 let std_file p =
   let name = String.sub p 6 (String.length p - 6) in
-  let dir = Filename.concat (Filename.get_temp_dir_name ()) "limen-std" in
+  let dir = std_dir () in
   (try Unix.mkdir dir 0o755 with Unix.Unix_error _ -> ());
   let f = Filename.concat dir name in
   let text = Option.value ~default:"" (Source.text p) in
@@ -833,6 +936,17 @@ let handle st (msg : J.t) : J.t list =
     | J.List changes when changes <> [] ->
       open_doc st (J.to_str (J.path params [ "textDocument"; "uri" ])) (J.to_str (J.member "text" (List.nth changes (List.length changes - 1))))
     | _ -> [])
+  | "textDocument/didSave" ->
+    (* what is saved can be linted: this document, and the open ones whose program uses it *)
+    let uri = J.to_str (J.path params [ "textDocument"; "uri" ]) in
+    (match Hashtbl.find_opt st.docs uri with
+     | Some d ->
+       want_lint st uri;
+       Hashtbl.fold (fun u (o : doc) acc -> if u <> uri && List.mem d.path o.files then u :: acc else acc) st.docs []
+       |> List.sort compare
+       |> List.iter (want_lint st)
+     | None -> ());
+    []
   | "textDocument/didClose" ->
     let uri = J.to_str (J.path params [ "textDocument"; "uri" ]) in
     Hashtbl.remove st.docs uri;
@@ -929,7 +1043,7 @@ let handle st (msg : J.t) : J.t list =
                      ("diagnostics", J.List [ diag_json d.text dg ]); ("isPreferred", J.Bool true);
                      ("edit", J.Obj [ ("changes", J.Obj [ (uri, J.List edits) ]) ]) ])
             | _ -> None)
-          d.diags
+          (d.diags @ d.lints)
       in
       reply (J.List actions))
   | "textDocument/documentSymbol" -> (
@@ -1014,23 +1128,96 @@ let take_message () =
       Some body
     | _ -> None
 
-(* The next message, waiting for it; None at the end of input. *)
-let rec read_message () =
-  match take_message () with
-  | Some m -> Some m
-  | None -> if fill true then read_message () else None
-
 let write_message oc (j : J.t) =
   let s = J.to_string j in
   Printf.fprintf oc "Content-Length: %d\r\n\r\n%s" (String.length s) s;
   flush oc
 
-let serve () =
+(* A `limen lint --json` that is running: the document and text it reads,
+   what it has written so far, and when it is given up on. *)
+type lint_job = { juri : string; jtext : string; pid : int; fd : Unix.file_descr; out : Buffer.t; deadline : float }
+
+(* Start [argv] with its output in a pipe and nothing else to read or write
+   to. None when it cannot be started. *)
+let start_lint argv uri text =
+  match Unix.pipe ~cloexec:true () with
+  | exception Unix.Unix_error _ -> None
+  | r, w -> (
+    let started =
+      match Unix.openfile "/dev/null" [ Unix.O_RDWR; Unix.O_CLOEXEC ] 0 with
+      | exception Unix.Unix_error _ -> None
+      | null ->
+        let pid = try Some (Unix.create_process (List.hd argv) (Array.of_list argv) null w null) with Unix.Unix_error _ -> None in
+        Unix.close null;
+        pid
+    in
+    Unix.close w;
+    match started with
+    | Some pid -> Some { juri = uri; jtext = text; pid; fd = r; out = Buffer.create 4096; deadline = Unix.gettimeofday () +. 120. }
+    | None -> Unix.close r; None)
+
+(* [linter path]: the command that lints the file at [path], `limen lint
+   --json PATH` with the compiler written in Limen; None when there is no
+   such compiler to run, and then nothing is linted. *)
+let serve ?(linter = fun (_ : string) -> (None : string list option)) () =
   (* never run git from here: a git dependency is fetched by the CLI *)
   Package.offline := true;
   set_binary_mode_in stdin true;
   set_binary_mode_out stdout true;
   let st = create () in
+  let job = ref None in
+  let reap j =
+    (try Unix.close j.fd with Unix.Unix_error _ -> ());
+    (try ignore (Unix.waitpid [] j.pid) with Unix.Unix_error _ -> ());
+    job := None
+  in
+  let stop () =
+    match !job with
+    | Some j ->
+      (try Unix.kill j.pid Sys.sigkill with Unix.Unix_error _ -> ());
+      reap j
+    | None -> ()
+  in
+  (* The next message, waiting for it; None at the end of input. The wait
+     is when lints run: one document at a time, and never while a message
+     is waiting, so a check is not held up by one. A lint whose document
+     was edited, closed or asked for again is stopped. *)
+  let rec next_message () =
+    match take_message () with
+    | Some m -> Some m
+    | None -> (
+      (match !job with
+       | Some j when (not (lint_current st j.juri j.jtext)) || List.mem j.juri st.lint_queue || Unix.gettimeofday () > j.deadline -> stop ()
+       | _ -> ());
+      while
+        Option.is_none !job
+        &&
+        match next_lint st with
+        | Some (uri, path, text) ->
+          (match linter path with Some (_ :: _ as argv) -> job := start_lint argv uri text | _ -> ());
+          true
+        | None -> false
+      do
+        ()
+      done;
+      match !job with
+      | None -> if fill true then next_message () else None
+      | Some j -> (
+        match Unix.select [ Unix.stdin; j.fd ] [] [] (max 0.01 (j.deadline -. Unix.gettimeofday ())) with
+        | exception Unix.Unix_error (Unix.EINTR, _, _) -> next_message ()
+        | ready, _, _ ->
+          if List.mem j.fd ready then begin
+            let b = Bytes.create 65536 in
+            match Unix.read j.fd b 0 65536 with
+            | 0 ->
+              reap j;
+              List.iter (write_message stdout) (lint_result st j.juri j.jtext (Buffer.contents j.out))
+            | n -> Buffer.add_subbytes j.out b 0 n
+            | exception Unix.Unix_error (Unix.EINTR, _, _) -> ()
+            | exception Unix.Unix_error _ -> stop ()
+          end;
+          if List.mem Unix.stdin ready then if fill true then next_message () else None else next_message ()))
+  in
   let run body =
     match J.parse body with
     | msg -> List.iter (write_message stdout) (handle st msg)
@@ -1046,7 +1233,7 @@ let serve () =
   in
   let rec loop () =
     if not st.exit then
-      match read_message () with
+      match next_message () with
       | None -> ()
       | Some first ->
         let batch = first :: drain [] in
@@ -1065,4 +1252,5 @@ let serve () =
     | None -> if fill false && Buffer.length inbuf > 0 then (match take_message () with Some m -> drain (m :: acc) | None -> List.rev acc) else List.rev acc
   in
   loop ();
+  stop ();
   exit (if st.shutdown then 0 else 1)

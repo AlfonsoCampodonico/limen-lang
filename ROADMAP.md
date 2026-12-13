@@ -431,7 +431,7 @@ of it breaks code, so it can land in a 1.x.
   could be borrows, needless `clone`s, a `match` that a `?` would say,
   shadowed names. Each with a fix that `--fix` applies, run by
   `limen-compiler`, and reported through the MCP server and the language
-  server. Done but for the language server: `limen lint FILE... [--fix]
+  server. Done: `limen lint FILE... [--fix]
   [--all] [--json]` in the compiler written in Limen (`selfhost/lint.lmn`),
   with L0001 to L0005 for a variable, a `Result` and a capability
   parameter never used, a `match` that `?` says and a shadowed name;
@@ -441,7 +441,10 @@ of it breaks code, so it can land in a 1.x.
   language, and the ownership pass decides what that costs), and copies
   that could be borrows, which only the ownership pass sees, in IR
   temporaries that have no place in the source to report. The language
-  server (OCaml) does not report lints yet.
+  server (OCaml) has no linter of its own: it runs `limen lint --json` on
+  a file as it is saved, after the checker's diagnostics are out, and
+  publishes the lints with them, their fixes as quick fixes. An edit
+  withdraws a file's lints until it is saved again.
 - Incremental checking. `check`, `build` and the language server keep
   what they checked for each module, keyed by its source and the
   interfaces of what it uses, and check again only what changed. It

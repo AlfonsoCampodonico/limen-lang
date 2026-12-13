@@ -585,8 +585,9 @@ check "programs run the same through eval" compare_eval -- $(ls selfhost/tests/e
 # NAME.lmn` says (stdout and stderr, then the status), NAME.json what
 # `--json` says, and NAME.fixed each file after `lint --fix`, which must
 # check if it did before. commands.out is a run of command lines (bad
-# arguments, several programs, a file that cannot be written), and mcp.out
-# what the MCP server answers `limen_lint`. LINT_ACCEPT=1 writes them anew.
+# arguments, several programs, a file that cannot be written), mcp.out
+# what the MCP server answers `limen_lint`, and lsp.out what the language
+# server publishes (lsp.py). LINT_ACCEPT=1 writes them anew.
 lint_dir=selfhost/tests/lint
 lint_n=0 lint_bad=0
 lint_same() {
@@ -649,6 +650,10 @@ lint_same "command lines" "$out/got" "$lint_dir/commands.out"
 python3 "$lint_dir/requests.py" "$lint_dir/clean.lmn" "$lint_dir/result.lmn" "$lint_dir/shadow.lmn" > "$out/mcp.jsonl"
 routed mcp < "$out/mcp.jsonl" > "$out/got" 2>&1
 lint_same "limen_lint through the MCP server" "$out/got" "$lint_dir/mcp.out"
+# the language server (this compiler's `limen lsp`) asks the compiler written
+# in Limen for the lints of a saved file, as an installed limen-lsp does
+LIMEN_COMPILER="$out/tsc" python3 "$lint_dir/lsp.py" "$limen_abs" "$lint_dir/clean.lmn" "$lint_dir/error.lmn" "$lint_dir/modules/main.lmn" "$lint_dir/unused.lmn" > "$out/got" 2>&1 || echo "exit $?" >> "$out/got"
+lint_same "lints through the language server" "$out/got" "$lint_dir/lsp.out"
 rm -rf "$out/lint"
 echo "$((lint_n - lint_bad))/$lint_n lint results are the ones written down"
 [ "$lint_bad" -eq 0 ] || failed=1

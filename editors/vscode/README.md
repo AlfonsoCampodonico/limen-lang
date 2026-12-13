@@ -3,7 +3,7 @@
 A local extension, not published to the marketplace.
 
 - **Highlighting** for `.lmn` files and for ```` ```limen ```` blocks in Markdown. Capability types (`Net`, `Fs`, `Clock` and the rest) get their own scope, `support.type.capability.limen`, so authority entering a function stands out.
-- **The language server** (`limen lsp`): errors as you type, hover, go to definition, references, rename, completion, quick fixes and semantic highlighting.
+- **The language server** (`limen lsp`): errors as you type, hover, go to definition, references, rename, completion, quick fixes and semantic highlighting. The warnings of `limen lint` (L0001 to L0005) appear when a file is opened or saved, each with its quick fix; they go away while the file has changes that are not saved.
 - Comment toggling, bracket matching, auto-closing quotes and indentation.
 
 ## Install

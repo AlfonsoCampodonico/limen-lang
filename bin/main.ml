@@ -160,19 +160,24 @@ let rec split_grants = function
    starts for `limen lsp`. selfhost/check.sh holds the two to the same output, exit
    status, --json, formatted text, MCP answers, and `run` and `test`
    results. *)
-let self_hosted () =
+let is_program p = Sys.file_exists p && not (Sys.is_directory p)
+let this_executable () = try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name
+
+(* Error: what LIMEN_COMPILER names when that is not a program. *)
+let self_hosted_named () =
   match Sys.getenv_opt "LIMEN_COMPILER" with
-  | Some "ocaml" -> None
-  | Some p when p <> "" ->
-    if Sys.file_exists p && not (Sys.is_directory p) then Some p
-    else begin
-      prerr_endline ("limen: LIMEN_COMPILER=" ^ p ^ " is not a program (set it to `ocaml` to use the compiler built into limen)");
-      exit 2
-    end
+  | Some "ocaml" -> Ok None
+  | Some p when p <> "" -> if is_program p then Ok (Some p) else Error p
   | _ ->
-    let me = try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name in
-    let p = Filename.concat (Filename.dirname me) "limen-compiler" in
-    if Sys.file_exists p then Some p else None
+    let p = Filename.concat (Filename.dirname (this_executable ())) "limen-compiler" in
+    Ok (if Sys.file_exists p then Some p else None)
+
+let self_hosted () =
+  match self_hosted_named () with
+  | Ok c -> c
+  | Error p ->
+    prerr_endline ("limen: LIMEN_COMPILER=" ^ p ^ " is not a program (set it to `ocaml` to use the compiler built into limen)");
+    exit 2
 
 (* Replace this process with [compiler] running [args]: its output, exit
    status and signals are the command's. It gets what this process would
@@ -209,6 +214,22 @@ let hand_off compiler args =
   with Unix.Unix_error (e, _, _) ->
     Printf.eprintf "limen: cannot run %s: %s\n" compiler (Unix.error_message e);
     exit 2
+
+(* The command the language server lints the file at [path] with: `limen
+   lint --json PATH` by the compiler written in Limen, the only one with
+   `lint`. That is the `limen` that started this one as `limen-lsp` (it
+   names itself in LIMEN_BIN), else the `limen` installed beside
+   `limen-lsp`, else a development build's compiler (see self_hosted).
+   None when there is none, and the server then reports no lints. *)
+let lsp_linter path =
+  let me = this_executable () in
+  let lint = [ "lint"; "--json"; path ] in
+  let beside = Filename.concat (Filename.dirname me) "limen" in
+  match Sys.getenv_opt "LIMEN_BIN" with
+  | Some p when is_program p && (try Unix.realpath p with Unix.Unix_error _ -> p) <> me -> Some (p :: lint)
+  | _ ->
+    if Filename.basename me = "limen-lsp" && is_program beside then Some (beside :: lint)
+    else (match self_hosted_named () with Ok (Some c) -> Some (compiler_argv c lint) | _ -> None)
 
 (* [args] to the compiler written in Limen if there is one, else [here ()]. *)
 let routed args here = match self_hosted () with Some c -> hand_off c args | None -> here ()
@@ -696,7 +717,11 @@ let () =
     | _ -> die_usage "caps takes one FILE, and optionally --all and --json")
   | [ "derive"; file ] as args -> routed args (fun () -> cmd_derive file)
   | "derive" :: _ -> die_usage "derive takes one FILE"
-  | [ "lsp" ] -> Lsp.serve ()
+  | [ "lsp" ] ->
+    (* what the compiler written in Limen needs of the one that starts it (see hand_off) *)
+    Unix.putenv "PWD" (Sys.getcwd ());
+    Unix.putenv "GIT_TERMINAL_PROMPT" "0";
+    Lsp.serve ~linter:lsp_linter ()
   | "eval" :: _ as args -> routed args (fun () -> die_usage "eval needs the compiler written in Limen")
   | "lint" :: _ as args -> routed args (fun () -> die_usage "lint needs the compiler written in Limen")
   | [ "mcp" ] as args -> routed args Mcp.serve
