@@ -12,6 +12,10 @@ cd "$(dirname "$0")/.."
 # stage 1 is the OCaml compiler's, whatever limen would hand builds to
 LIMEN_COMPILER=ocaml
 export LIMEN_COMPILER
+# every stage runs in full: no front-end stamp (selfhost/stamp.lmn) says
+# what an earlier build of the same sources said
+LIMEN_STAMP=off
+export LIMEN_STAMP
 dune build ./bin/main.exe
 # the stages live in the repository, so one directory holds everything the
 # compiler reads and writes
@@ -27,7 +31,7 @@ tsc() {
   shift
   "$bin" --grant "fs=$PWD" \
     --grant env=PWD --grant env=CC --grant env=PATH --grant env=HOME \
-    --grant env=LIMEN_CACHE --grant env=XDG_CACHE_HOME --grant env=DEVELOPER_DIR --grant env=LIMEN_OPENSSL \
+    --grant env=LIMEN_CACHE --grant env=LIMEN_STAMP --grant env=XDG_CACHE_HOME --grant env=DEVELOPER_DIR --grant env=LIMEN_OPENSSL \
     --grant env=LIBRARY_PATH --grant env=CPATH --grant env=C_INCLUDE_PATH --grant env=SDKROOT --grant env=MACOSX_DEPLOYMENT_TARGET \
     --grant "exec=${CC:-cc}" --grant exec=readlink --grant exec=pkg-config \
     -- "$@"

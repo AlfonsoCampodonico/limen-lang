@@ -18,6 +18,7 @@ use ids
 use package
 use parser
 use paths
+use phases
 use rename
 
 // A loaded program, or why it could not be loaded.
@@ -49,10 +50,40 @@ pub struct Program {
     forwarders: List[Str],
     // where each type alias is written, newest first (rename.State)
     alias_uses: List[(Str, ast.Span)],
+    // what the load asked of the disk besides reading `files`, in order;
+    // None when it stopped before that was all known
+    inputs: Option[List[Input]],
+}
+
+// Something a load asked of the disk and what it was told, besides the
+// files it read (`Program.files`). The front-end stamp (selfhost/stamp.lmn)
+// keeps them with a digest of each file, and a later run asks again: the
+// same answers to all of them, and the load would read and find the same.
+pub enum Input {
+    // the limen.toml `find_manifest` gave the main file
+    Toml(Option[Str]),
+    // limen.lock, read beside the limen.toml at this path
+    Lock(Str),
+    // a git dependency's directory in the cache, checked against limen.lock
+    Tree(Str),
+    // an embed root, which is a directory
+    IsDir(Str),
+    // `use NAME` in the file `from`: whether NAME.lmn beside it (`local`)
+    // is the module (`beside`); a file created there is the module from
+    // then on, before a dependency or the standard library's
+    Beside(Str, Str, Bool),
+    // whether two paths are the same file
+    Same(Str, Str, Bool),
+    // a file read that is not among the program's: its text, None when it
+    // could not be read
+    Read(Str, Option[Str]),
+    // an embed call of the module at `file`, with the directories its
+    // files may come from: the function, the path, and what it found
+    Embed(Str, Option[List[Str]], embeds.Call),
 }
 
 fn failed(files: List[diag.Source], diags: List[diag.Diag]) -> Program {
-    Program { items: [], diags, warnings: [], files, packages: [], std_modules: [], embedded: [], manifest: None, std_manifest: None, next_id: 0, forwarders: [], alias_uses: [] }
+    Program { items: [], diags, warnings: [], files, packages: [], std_modules: [], embedded: [], manifest: None, std_manifest: None, next_id: 0, forwarders: [], alias_uses: [], inputs: None }
 }
 
 // What finding modules needs, the same for the whole load.
@@ -64,6 +95,8 @@ struct Setup {
     std_names: List[Str],
     // the main package's directory
     root: Str,
+    // says how long loading takes, when asked (selfhost/phases.lmn)
+    tm: Option[phases.Timer],
 }
 
 // The modules found so far, the files read, the problems. Modules are
@@ -77,6 +110,9 @@ struct Loading {
     files: List[diag.Source],
     next_id: Int,
     errors: List[diag.Diag],
+    // what was asked of the disk (Program.inputs), and the files parsed
+    inputs: List[Input],
+    parsed: Int,
 }
 
 // Load the program whose main file is `path`, a path relative to
@@ -84,8 +120,13 @@ struct Loading {
 // standard library's sources (each file of src/std by name); `git`, the
 // means to fetch git dependencies and keep limen.lock (selfhost/gitdeps.lmn).
 pub fn load(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git: Option[gitdeps.Git]) -> Program {
+    load_timed(fs, std, place, path, git, None)
+}
+
+// `load`, saying how long its phases took when there is a Timer.
+pub fn load_timed(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer]) -> Program {
     match fs.read(place.locate(path)) {
-        Ok(text) => load_text(fs, std, place, path, text, git),
+        Ok(text) => loaded(fs, std, place, path, text, git, tm),
         Err(e) => failed([], [diag.error("E0401", diag.nowhere(), "cannot read {path}: {e}")]),
     }
 }
@@ -94,11 +135,18 @@ pub fn load(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git: Optio
 // server's program, which is nowhere on disk. Its modules and limen.toml
 // are found from `path` all the same.
 pub fn load_text(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git]) -> Program {
+    loaded(fs, std, place, path, text, git, None)
+}
+
+fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer]) -> Program {
+    let t0 = phases.now(tm)
     let mut files = [diag.Source { path, text }]
     // the package around the file, as a build loads it
     let mut manifest: Option[package.Manifest] = None
     let mut root = paths.dirname(path)
-    match find_manifest(fs, place, path) {
+    let found_toml = find_manifest(fs, place, path)
+    let mut inputs = [Toml(found_toml)]
+    match found_toml {
         Some(toml) => {
             let src = match fs.read(place.locate(toml)) {
                 Ok(src) => src,
@@ -118,6 +166,7 @@ pub fn load_text(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text:
                 if !fs.is_dir(place.locate(full)) {
                     return failed(files, [diag.error("E0321", span, "embed root `{r}` is not a directory (looked for {full})")])
                 }
+                inputs.push(IsDir(full))
             }
             // git dependencies: fetched or found in the cache and checked
             // against limen.lock, given the means to (the compiler);
@@ -138,11 +187,20 @@ pub fn load_text(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text:
                     m
                 },
             }
+            // limen.lock is read with it (the capability checks read it
+            // too), and each git dependency is checked against it
+            inputs.push(Lock(toml))
+            for d in m.deps {
+                if d.git.is_some() {
+                    inputs.push(Tree(d.dir))
+                }
+            }
             manifest = Some(m)
             root = paths.dirname(toml)
         },
         None => {},
     }
+    let t0 = phases.mark(tm, "manifest", t0)
     let std_names = std.keys().sort().filter(|n| n.ends_with(".lmn")).map(|n| n.slice(0, n.len() - 4))
     let deps = manifest.map(|m| m.deps.map(|d| (d.name, d.dir))) ?? []
     // what the standard library's modules may take, and which are trusted with C
@@ -151,23 +209,25 @@ pub fn load_text(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text:
         None => None,
     }
     let trusted = std_manifest.map(|m| m.trust) ?? []
-    let setup = Setup { place, deps, std_names, root }
+    let setup = Setup { place, deps, std_names, root, tm }
     let (f, next_id) = match parser.parse_file(text, 0, 1) {
         Ok(parsed) => parsed,
         Err(e) => {
-            return failed(files, [from_parse(e)])
+            return { failed(files, [from_parse(e)]) with inputs: Some(inputs) }
         },
     }
     let main = rename.Module { name: "", path, file: 0, items: f.items, uses: f.uses, package: None }
-    let start = Loading { mods: map(), resolved: map(), files, next_id, errors: [] }
+    let start = Loading { mods: map(), resolved: map(), files, next_id, errors: [], inputs, parsed: 1 }
     let loading = match visit(fs, std, setup, start, main) {
         Ok(l) => l,
         Err((files, d)) => {
             return failed(files, [d])
         },
     }
+    let t0 = phases.noted(tm, "parse", t0, "{loading.parsed} files")
+    let mut inputs = loading.inputs
     if !loading.errors.is_empty() {
-        return failed(loading.files, loading.errors)
+        return { failed(loading.files, loading.errors) with inputs: Some(inputs) }
     }
     // a standard library module the program has a module of the same name
     // besides is `std/NAME`
@@ -184,8 +244,12 @@ pub fn load_text(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text:
     let mut items: List[ast.Item] = []
     for m in order {
         st = check_aliases(st, m)
-        let found = embeds.read_all(fs, place, m.path, embed_dirs(m, deps, root, manifest), m.items)
-        let cx = rename.Context { module: m, mods: view(m, named, loading.resolved), own: rename.own_items(m.items), gens: [], found, trusted }
+        let dirs = embed_dirs(m, deps, root, manifest)
+        let calls = embeds.calls(fs, place, m.path, dirs, m.items)
+        for c in calls {
+            inputs.push(Embed(m.path, dirs, c))
+        }
+        let cx = rename.Context { module: m, mods: view(m, named, loading.resolved), own: rename.own_items(m.items), gens: [], found: embeds.found(calls), trusted }
         let src = loading.files[m.file].text
         for i in m.items {
             let (copies, after) = expand_table(st, src, i)
@@ -197,7 +261,7 @@ pub fn load_text(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text:
         }
     }
     if !st.errors.is_empty() {
-        return failed(loading.files, st.errors)
+        return { failed(loading.files, st.errors) with inputs: Some(inputs) }
     }
     // methods promoted through struct embedding, so interfaces see them
     // what the `@derive`s ask for, before the forwarders: a derived method
@@ -206,7 +270,8 @@ pub fn load_text(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text:
     let items = items + derived
     let (promoted, next_id) = forwarders.forwarders(items, next_id)
     let names = promoted.map(rename.item_name)
-    Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, std_modules, embedded: st.embedded, manifest, std_manifest, next_id, forwarders: names, alias_uses: st.alias_uses }
+    let _ = phases.mark(tm, "rename", t0)
+    Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, std_modules, embedded: st.embedded, manifest, std_manifest, next_id, forwarders: names, alias_uses: st.alias_uses, inputs: Some(inputs) }
 }
 
 // The modules `m` uses, by the names it uses them by.
@@ -281,24 +346,39 @@ enum Lookup {
 
 // Module `name`, used by the file at `from` (in directory `dir`; "" for
 // the standard library, whose modules use only the standard library).
-fn find_module(fs: Fs, std: Map[Str, Str], setup: Setup, from: Str, dir: Str, name: Str) -> Lookup {
+// What it asks of the disk goes to `inputs`.
+fn find_module(fs: Fs, std: Map[Str, Str], setup: Setup, from: Str, dir: Str, name: Str, mut inputs: List[Input]) -> Lookup {
     let place = setup.place
-    let read = |p: Str, from_dep: Bool| match fs.read(place.locate(p)) {
-        Ok(text) => Found(p, text, from_dep),
-        Err(_) => Unreadable(p),
-    }
     if dir == "" {
         return std_module(std, setup, name)
     }
     let local = paths.concat(dir, name + ".lmn")
-    // a file never uses itself: `use http` in http.lmn means another http
-    if dir != "" && fs.exists(place.locate(local)) && !same_file(fs, place, local, from) {
-        return read(local, false)
+    let here = beside(fs, place, local, from)
+    inputs.push(Beside(local, from, here))
+    let (p, from_dep) = if here {
+        (local, false)
+    } else {
+        match setup.deps.find(|d| d.0 == name) {
+            Some(d) => (paths.concat(d.1, name + ".lmn"), true),
+            None => {
+                return std_module(std, setup, name)
+            },
+        }
     }
-    match setup.deps.find(|d| d.0 == name) {
-        Some(d) => read(paths.concat(d.1, name + ".lmn"), true),
-        None => std_module(std, setup, name),
+    match fs.read(place.locate(p)) {
+        Ok(text) => Found(p, text, from_dep),
+        Err(_) => {
+            inputs.push(Read(p, None))
+            Unreadable(p)
+        },
     }
+}
+
+// Whether `local`, NAME.lmn beside the file `from` that uses NAME, is the
+// module: it is there, and a file never uses itself (`use http` in
+// http.lmn means another http).
+pub fn beside(fs: Fs, place: disk.Place, local: Str, from: Str) -> Bool {
+    fs.exists(place.locate(local)) && !same_file(fs, place, local, from)
 }
 
 fn std_module(std: Map[Str, Str], setup: Setup, name: Str) -> Lookup {
@@ -311,7 +391,7 @@ fn std_module(std: Map[Str, Str], setup: Setup, name: Str) -> Lookup {
     }
 }
 
-fn same_file(fs: Fs, place: disk.Place, a: Str, b: Str) -> Bool {
+pub fn same_file(fs: Fs, place: disk.Place, a: Str, b: Str) -> Bool {
     match (fs.full_path(place.locate(a)), fs.full_path(place.locate(b))) {
         (Ok(x), Ok(y)) => x == y,
         _ => false,
@@ -330,7 +410,7 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
         if (rename.is_std(m) && l.mods.contains("<std>" + name)) || (!rename.is_std(m) && l.resolved.contains(name)) {
             continue
         }
-        match find_module(fs, std, setup, m.path, dir, name) {
+        match find_module(fs, std, setup, m.path, dir, name, mut l.inputs) {
             NotFound => {
                 let looked = paths.concat(dir, name + ".lmn")
                 let d = diag.error("E0401", u.span, "cannot find module `{name}`").note("looked for {looked}, the dependencies in limen.toml and the standard library")
@@ -347,8 +427,17 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
                 }
                 // only the program declares embed roots
                 let toml = paths.concat(paths.dirname(p), "limen.toml")
-                if from_dep && !same_file(fs, setup.place, toml, paths.concat(setup.root, "limen.toml")) {
-                    match fs.read(setup.place.locate(toml)) {
+                let own_toml = from_dep && same_file(fs, setup.place, toml, paths.concat(setup.root, "limen.toml"))
+                if from_dep {
+                    l.inputs.push(Same(toml, paths.concat(setup.root, "limen.toml"), own_toml))
+                }
+                if from_dep && !own_toml {
+                    let read = fs.read(setup.place.locate(toml))
+                    l.inputs.push(Read(toml, match read {
+                        Ok(src) => Some(src),
+                        Err(_) => None,
+                    }))
+                    match read {
                         Ok(src) => match package.declares_embed(l.files.len(), src) {
                             Some(span) => {
                                 l.files.push(diag.Source { path: toml, text: src })
@@ -376,6 +465,7 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
                 let module = rename.Module { name, path: p, file, items, uses: f.uses, package }
                 l.mods[key] = module
                 l.next_id = next_id
+                l.parsed = l.parsed + 1
                 l = visit(fs, std, setup, l, module)?
             },
         }

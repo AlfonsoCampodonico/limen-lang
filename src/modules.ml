@@ -917,9 +917,11 @@ let load ?cache:c ?(deps = []) ?root ?roots path src : item list * Diag.t list =
               end)
         m.muses
     in
+    let parsed = !parse_count in
     match visit main with
     | exception Diag.Fatal d -> ([], [ d ])
     | () ->
+      Phase.mark "parse" ~note:(Printf.sprintf "%d files" (!parse_count - parsed + 1));
       if !errors <> [] then ([], List.rev !errors)
       else begin
         (* a standard library module the program has a module of the same
@@ -964,7 +966,9 @@ let load ?cache:c ?(deps = []) ?root ?roots path src : item list * Diag.t list =
              method is promoted like any other *)
           let shape = List.find_map (fun m -> if is_std m && std_name m = "shape" then Some m.mname else None) all in
           let items = items @ Deriving.written ?shape items in
-          (items @ Embed.forwarders items, List.rev !load_warnings)
+          let items = items @ Embed.forwarders items in
+          Phase.mark "rename";
+          (items, List.rev !load_warnings)
       end)
 
 (* Who calls C: (dependency, libraries) for each dependency whose modules
@@ -989,9 +993,11 @@ let c_users (items : item list) : (string * string list) list =
    and enforce the capabilities of each standard library module and each
    dependency. *)
 let load_and_check path src : item list * Diag.t list * Check.fn_info list =
+  Phase.start ();
   match Package.load path with
   | Error d -> ([], [ d ], [])
   | Ok pkg -> (
+    Phase.mark "manifest";
     let deps = match pkg with Some p -> List.map (fun (d : Package.dep) -> (d.dname, d.dir)) p.deps | None -> [] in
     let root = match pkg with Some p -> Filename.dirname p.file | None -> Filename.dirname path in
     let roots = match pkg with Some p -> List.map (fun (r, full, _) -> (r, full)) p.embed_roots | None -> [] in
@@ -1017,10 +1023,15 @@ let load_and_check path src : item list * Diag.t list * Check.fn_info list =
         | convs, [] -> (
         match loaded "json" with
         | json when Diag.errors ds = [] -> (
-          match Derive.expand ?json ?yaml ?toml ~rows ?proto ?grpc ?shape ~convs items with
+          let expanded = Derive.expand ?json ?yaml ?toml ~rows ?proto ?grpc ?shape ~convs items in
+          Phase.mark "derive";
+          match expanded with
           | None -> (items, ds, infos)
           | Some (items, (_ :: _ as errs)) -> (items, errs @ ds, infos)
-          | Some (items, []) -> let ds, infos = Check.check_program items in (items, ds, infos))
+          | Some (items, []) ->
+            Phase.check_name := "recheck";
+            let ds, infos = Fun.protect ~finally:(fun () -> Phase.check_name := "check") (fun () -> Check.check_program items) in
+            (items, ds, infos))
         | _ -> (items, ds, infos))
       in
       (* standard library modules are checked against src/std/limen.toml,
@@ -1034,4 +1045,5 @@ let load_and_check path src : item list * Diag.t list * Check.fn_info list =
         | Some p when ds = [] -> Package.check_foreign_lock p (c_users items)
         | _ -> ds
       in
+      Phase.mark "caps";
       (items, ds @ loading @ warnings, infos))

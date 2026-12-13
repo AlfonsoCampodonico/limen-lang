@@ -4247,6 +4247,7 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
     sigs;
   (* 4. main *)
   List.iter (fun (d, s) -> if d.fn_name = "main" then check_main ctx d s) sigs;
+  Phase.mark (!Phase.check_name ^ ": declarations");
   (* 5. bodies *)
   (* a table test's copy: say which case a problem comes from *)
   let check_one (d : fn_decl) s =
@@ -4271,6 +4272,7 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
     end
   in
   more ();
+  Phase.mark (!Phase.check_name ^ ": bodies");
   refuse_compared_params ctx;
   let diags =
     List.sort
@@ -4357,4 +4359,5 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
       (* forwarders only pass their arguments on; the methods they call are reported *)
       (List.filter (fun ((d : fn_decl), _) -> d.fn_test = None && d.fn_span.file <> Prelude.methods_file && d.fn_span.Span.file <> Prelude.file && not (Embed.is_forwarder d.fn_name)) sigs)
   in
+  Phase.mark (!Phase.check_name ^ ": summary");
   (diags, infos)

@@ -1,0 +1,128 @@
+// Which build of the compiler this is: a digest of everything it was built
+// from that decides what it says of a program and what it builds, that is
+// its own sources (every .lmn file of this directory), the standard
+// library and the C runtime it carries (selfhost/sources.lmn). The
+// front-end stamp (selfhost/stamp.lmn) keeps it with each entry, so an
+// entry another build wrote is never read: the standard library is not
+// among a program's inputs, and neither is the checker.
+//
+// The sources are embedded for this alone. Every .lmn file of this
+// directory must be in `own`: selfhost/check.sh fails when one is missing,
+// since a change to a file left out would not change the digest.
+use sources
+
+// The compiler's own sources, by name.
+fn own() -> List[(Str, Bytes)] {
+    [
+        ("ast.lmn", embed_bytes("ast.lmn")),
+        ("ast_print.lmn", embed_bytes("ast_print.lmn")),
+        ("builtins.lmn", embed_bytes("builtins.lmn")),
+        ("caps.lmn", embed_bytes("caps.lmn")),
+        ("cgen.lmn", embed_bytes("cgen.lmn")),
+        ("check.lmn", embed_bytes("check.lmn")),
+        ("checker.lmn", embed_bytes("checker.lmn")),
+        ("coverage.lmn", embed_bytes("coverage.lmn")),
+        ("derive.lmn", embed_bytes("derive.lmn")),
+        ("deriving.lmn", embed_bytes("deriving.lmn")),
+        ("diag.lmn", embed_bytes("diag.lmn")),
+        ("disk.lmn", embed_bytes("disk.lmn")),
+        ("doc.lmn", embed_bytes("doc.lmn")),
+        ("embeds.lmn", embed_bytes("embeds.lmn")),
+        ("env.lmn", embed_bytes("env.lmn")),
+        ("eval.lmn", embed_bytes("eval.lmn")),
+        ("eval_prims.lmn", embed_bytes("eval_prims.lmn")),
+        ("eval_value.lmn", embed_bytes("eval_value.lmn")),
+        ("exhaust.lmn", embed_bytes("exhaust.lmn")),
+        ("explain.lmn", embed_bytes("explain.lmn")),
+        ("ffi.lmn", embed_bytes("ffi.lmn")),
+        ("floats.lmn", embed_bytes("floats.lmn")),
+        ("fmt.lmn", embed_bytes("fmt.lmn")),
+        ("forwarders.lmn", embed_bytes("forwarders.lmn")),
+        ("free.lmn", embed_bytes("free.lmn")),
+        ("gitdeps.lmn", embed_bytes("gitdeps.lmn")),
+        ("hoist.lmn", embed_bytes("hoist.lmn")),
+        ("hover.lmn", embed_bytes("hover.lmn")),
+        ("identity.lmn", embed_bytes("identity.lmn")),
+        ("ids.lmn", embed_bytes("ids.lmn")),
+        ("intset.lmn", embed_bytes("intset.lmn")),
+        ("ir.lmn", embed_bytes("ir.lmn")),
+        ("ir_print.lmn", embed_bytes("ir_print.lmn")),
+        ("lexer.lmn", embed_bytes("lexer.lmn")),
+        ("limen.lmn", embed_bytes("limen.lmn")),
+        ("lint.lmn", embed_bytes("lint.lmn")),
+        ("load.lmn", embed_bytes("load.lmn")),
+        ("loader.lmn", embed_bytes("loader.lmn")),
+        ("lower.lmn", embed_bytes("lower.lmn")),
+        ("lowered.lmn", embed_bytes("lowered.lmn")),
+        ("mcp.lmn", embed_bytes("mcp.lmn")),
+        ("native.lmn", embed_bytes("native.lmn")),
+        ("ocamlhash.lmn", embed_bytes("ocamlhash.lmn")),
+        ("own.lmn", embed_bytes("own.lmn")),
+        ("package.lmn", embed_bytes("package.lmn")),
+        ("parse.lmn", embed_bytes("parse.lmn")),
+        ("parser.lmn", embed_bytes("parser.lmn")),
+        ("paths.lmn", embed_bytes("paths.lmn")),
+        ("phases.lmn", embed_bytes("phases.lmn")),
+        ("prelude.lmn", embed_bytes("prelude.lmn")),
+        ("pure.lmn", embed_bytes("pure.lmn")),
+        ("refs.lmn", embed_bytes("refs.lmn")),
+        ("registry.lmn", embed_bytes("registry.lmn")),
+        ("rename.lmn", embed_bytes("rename.lmn")),
+        ("scaffold.lmn", embed_bytes("scaffold.lmn")),
+        ("sources.lmn", embed_bytes("sources.lmn")),
+        ("stamp.lmn", embed_bytes("stamp.lmn")),
+        ("tokens.lmn", embed_bytes("tokens.lmn")),
+        ("typecheck.lmn", embed_bytes("typecheck.lmn")),
+        ("types.lmn", embed_bytes("types.lmn")),
+        ("walk.lmn", embed_bytes("walk.lmn")),
+    ]
+}
+
+// The digest, as 16 hex digits. It is not a cryptographic hash: it tells
+// builds apart, which nobody is trying to make collide, and it runs on
+// every command, so it reads eight bytes at a time.
+pub fn digest() -> Str {
+    let mut h = 0x2545f4914f6cdd1d
+    for (name, text) in own() {
+        h = mix(mix(h, name.to_bytes()), text)
+    }
+    let std = sources.std()
+    for name in std.keys().sort() {
+        h = mix(mix(h, name.to_bytes()), (std.get(name) ?? "").to_bytes())
+    }
+    for text in [sources.runtime(), sources.runtime_header(), sources.tls()] {
+        h = mix(h, text.to_bytes())
+    }
+    hex(h)
+}
+
+// `h` with `b` taken in: its length, then its bytes, eight at a time as
+// one number and the last few alone. Multiplying by an odd number loses
+// nothing, so two inputs that differ in one place never give the same
+// digest.
+fn mix(h: Int, b: Bytes) -> Int {
+    let prime = 0x100000001b3
+    let n = b.len()
+    let mut h = (h ^ n) * prime
+    let whole = n - n % 8
+    let mut i = 0
+    while i < whole {
+        h = (h ^ b.u64_le(i).to_int()) * prime
+        i = i + 8
+    }
+    while i < n {
+        h = (h ^ b[i]) * prime
+        i = i + 1
+    }
+    h
+}
+
+fn hex(h: Int) -> Str {
+    let digits = "0123456789abcdef"
+    let mut out: List[Str] = []
+    for k in 0..<16 {
+        let d = (h >> (60 - k * 4)) & 15
+        out.push(digits.slice(d, d + 1))
+    }
+    out.join("")
+}

@@ -56,14 +56,28 @@ pub fn key(span: ast.Span) -> Str {
 // cannot embed). A call that a local or an item turns out to hide is read
 // too, and its result never used.
 pub fn read_all(fs: Fs, place: disk.Place, file: Str, roots: Option[List[Str]], items: List[ast.Item]) -> Map[Str, Found] {
-    let mut found: Map[Str, Found] = map()
+    found(calls(fs, place, file, roots, items))
+}
+
+// An embed call that was read: which it is (`key`), the function and the
+// path it names, and what it found. The front-end stamp
+// (selfhost/stamp.lmn) keeps these, and reads each again to see whether
+// it still finds the same.
+pub struct Call {
+    key: Str,
+    name: Str,
+    path: Str,
+    found: Found,
+}
+
+// Each embed call in `items`, read, in the order met.
+pub fn calls(fs: Fs, place: disk.Place, file: Str, roots: Option[List[Str]], items: List[ast.Item]) -> List[Call] {
+    let mut out: List[Call] = []
     for e in items.flat_map(walk.item) {
         match e.desc {
             ECall(callee, args) => match callee.desc {
                 EVar(name) if is_embed(name) => match literal_path(args) {
-                    Some(path) => {
-                        found[key(e.span)] = read(fs, place, file, roots, name, path)
-                    },
+                    Some(path) => out.push(Call { key: key(e.span), name, path, found: read(fs, place, file, roots, name, path) }),
                     None => {},
                 },
                 _ => {},
@@ -71,10 +85,20 @@ pub fn read_all(fs: Fs, place: disk.Place, file: Str, roots: Option[List[Str]], 
             _ => {},
         }
     }
-    found
+    out
 }
 
-fn read(fs: Fs, place: disk.Place, file: Str, roots: Option[List[Str]], name: Str, path: Str) -> Found {
+// What each of `calls` found, by key.
+pub fn found(calls: List[Call]) -> Map[Str, Found] {
+    let mut by_key: Map[Str, Found] = map()
+    for c in calls {
+        by_key[c.key] = c.found
+    }
+    by_key
+}
+
+// What the embed call `name(path)` in the module at `file` finds.
+pub fn read(fs: Fs, place: disk.Place, file: Str, roots: Option[List[Str]], name: Str, path: Str) -> Found {
     let roots = match roots {
         Some(r) => r,
         None => {
