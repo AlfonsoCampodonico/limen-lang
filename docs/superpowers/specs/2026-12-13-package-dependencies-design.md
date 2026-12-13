@@ -1,6 +1,6 @@
 # Packages with dependencies of their own, design
 
-Status: waiting for approval. Nothing here is built.
+Status: approved 2026-12-13.
 
 ## Intent
 
