@@ -1088,7 +1088,7 @@ What stays in Limen's own checks, not the kernel's: which hosts and TCP ports `N
 How:
 
 - macOS: a sandbox profile (`sandbox_init`), allowing by default and denying the above. It also refuses Apple events and LaunchServices opens, so the program cannot have another application act for it. Mach services stay reachable, as for every process.
-- Linux: Landlock (kernel 5.13 or later) for files, on kernels with Landlock ABI 4 or later for TCP, and with ABI 10 (kernel 7.2) for UDP, plus a seccomp filter that, without `Net` or `Listen`, allows only Unix sockets and refuses io_uring, and without `Exec` refuses `execve`; it also refuses x32 system calls. It has been run on arm64 Linux (kernel 7.0); on x86-64 it compiles but has not been run on a real kernel.
+- Linux: Landlock (kernel 5.13 or later) for files, on kernels with Landlock ABI 4 or later for TCP, and with ABI 10 (kernel 7.2) for UDP, plus a seccomp filter that, without `Net` or `Listen`, allows only Unix sockets and refuses io_uring, and without `Exec` refuses `execve`; it also refuses x32 system calls. It has been run on arm64 Linux (kernel 7.0, and 7.3 for the UDP rules); on x86-64 it compiles but has not been run on a real kernel.
 - A system without a sandbox (another OS, a Linux kernel without Landlock or seccomp filters, an emulator) runs the program without one, silently, as before. A sandbox that exists but cannot be entered stops the program with a message naming `--no-sandbox`.
 - `limen test` runs native tests in the sandbox too (a test that takes `fs: Fs` gets its temporary directory).
 

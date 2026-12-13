@@ -14848,6 +14848,19 @@ fn main(root: Root) {
 }
 |udp}
     "6 answered; 0=0 1=1 1400=1400 9217=9217 65507=65507 true Failed(\"timed out after 30 ms\") 5=5 Failed(\"socket is closed\") Failed(\"socket is closed\")\n6 answered; 0=0 1=1 1400=1400 9217=9217 65507=65507 true Failed(\"timed out after 30 ms\") 5=5 Failed(\"socket is closed\") Failed(\"socket is closed\")\n";
+  (* `[::]` hears IPv4 too, and names its senders in IPv4 *)
+  out "udp-dual" ~grants:{ no_grants with net = [ "*/udp" ]; listen = [ "[::]/udp" ] } {udp|fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.udp("[::]:0")?
+    for host in ["127.0.0.1", "[::1]"] {
+        let c = root.net.udp("{host}:{l.port()}")?
+        c.send("hi".to_bytes())?
+        let (data, peer) = l.recv()?
+        peer.send(data)?
+        root.stdout.print("{peer.address().starts_with("{host}:")} {(c.recv()?).to_str()}")
+    }
+    Ok(())
+}
+|udp} "true hi\ntrue hi\n";
   (* two receivers, many senders, a UdpPeer in another task, close and revoke
      under a waiting task, a port nobody listens on, a deadline *)
   let udp_edges = {udp|fn msg[T](r: Result[T, IoError]) -> Str {
