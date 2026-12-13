@@ -165,6 +165,17 @@ What each file does, in pipeline order:
   and JSON, each file after `--fix`, and what the language server
   publishes); `LINT_ACCEPT=1 sh
   selfhost/check.sh` writes them anew.
+- `stamp.lmn` is the front-end stamp, which only this compiler has: what
+  `check`, `build`, `run` and `test` said of a program, kept in the build
+  cache (`front/KEY`) with every input that decided it, so a command on
+  an unchanged program neither parses nor checks it (SPEC.md section 17).
+  The loader collects the inputs as it loads (`Program.inputs`: each
+  question it asked of the disk and the answer), and the stamp asks them
+  again before it is used. `identity.lmn` says which build of the
+  compiler this is, a digest of its own sources, embedded for that: every
+  `.lmn` file of this directory must be listed there, which
+  `selfhost/check.sh` checks. `phases.lmn` is `src/phase.ml`: with
+  `LIMEN_PHASES=1`, how long each phase took, on stderr.
 - `registry.lmn` is `src/registry.ml`: `search [WORDS...]`, `add
   NAME[@VERSION]` and `index entry [DIR]` over the package index
   (`LIMEN_INDEX`, or the hosted one cloned with git), with the same
@@ -180,7 +191,7 @@ The compiler's grants, in full:
 dune build && _build/default/bin/main.exe build selfhost/limen.lmn -o tsc
 ./tsc --grant fs=/ \
   --grant env=PWD --grant env=CC --grant env=PATH --grant env=HOME \
-  --grant env=LIMEN_CACHE --grant env=XDG_CACHE_HOME --grant env=DEVELOPER_DIR --grant env=LIMEN_OPENSSL \
+  --grant env=LIMEN_CACHE --grant env=LIMEN_STAMP --grant env=XDG_CACHE_HOME --grant env=DEVELOPER_DIR --grant env=LIMEN_OPENSSL \
   --grant env=LIBRARY_PATH --grant env=CPATH --grant env=C_INCLUDE_PATH --grant env=SDKROOT --grant env=MACOSX_DEPLOYMENT_TARGET \
   --grant exec=cc --grant exec=git --grant exec=readlink --grant exec=pkg-config \
   -- build examples/hello.lmn -o hello

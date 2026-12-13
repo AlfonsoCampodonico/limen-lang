@@ -1,9 +1,14 @@
 (* Checked program -> C source -> native binary (via the system C compiler). *)
 
 let c_source ?(tests = false) items =
+  Phase.start ();
   let prog, g = Lower.lower_program ~tests items in
+  Phase.mark "lower";
   let prog = Own.program (Pure.cse prog) in
-  Cgen.program g prog
+  Phase.mark "passes";
+  let c = Cgen.program g prog in
+  Phase.mark "cgen";
+  c
 
 (* Libraries named by `foreign "lib"` blocks, linked as -l<lib>. The C
    library itself ("c") is always linked. A library outside the compiler's
