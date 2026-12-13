@@ -506,6 +506,14 @@ of it breaks code, so it can land in a 1.x.
   Stderr (a test cannot make one, since a test gets neither), exemplars
   and the OpenMetrics format, and metrics of the runtime itself (tasks,
   memory), which need built-ins in both compilers.
+- Clean shutdown: a server told to stop finishes what it is doing. Done:
+  `root.signals.stop_requested()`, a channel that closes at the first
+  SIGTERM or SIGINT, and `group g until ch.recv()`, which a channel stops
+  as a deadline does (`examples/site_operator.lmn`). Left: servers that
+  stop accepting and let requests under way finish, for `http`, `http2`,
+  `grpc` and `websocket`; a cancelled `Exec.run` that stops its program.
+  Left out for now: other signals (`SIGHUP` to read the configuration
+  again), which a `signals.on` would give.
 
 ## After 1.0
 

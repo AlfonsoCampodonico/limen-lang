@@ -27,7 +27,7 @@ let coverable (items : item list) : (string * int) list =
     | EBlock b -> block b
     | EClosure (_, body) -> go body
     | EStruct (_, _, fs) -> List.iter (fun (_, _, x) -> go x) fs
-    | EGroup (_, _, d, b) -> Option.iter (fun (c, ms) -> go c; go ms) d; block b
+    | EGroup (_, _, d, b) -> List.iter go (until_exprs d); block b
     | EDyn (x, _) -> go x
     | ESelect arms ->
       List.iter

@@ -4070,6 +4070,26 @@ test "nested deadlines" (clock: virtual Clock) {
     assert_eq(clock.now_ms() - start, 1000)
 }
 
+test "a channel stops a group" (clock: virtual Clock) {
+    let stop: Chan[()] = channel(0)
+    let got = group o {
+        o.go(|| group g until stop.recv() {
+            g.go(|| {
+                clock.sleep(50)
+                1
+            })
+            g.go(|| {
+                clock.sleep(5000)
+                2
+            })
+        })
+        clock.sleep(100)
+        stop.close()
+    }
+    assert_eq(got, [[Some(1), None]])
+    assert_eq(clock.now_ms(), 1767225600100)
+}
+
 test "within" (clock: virtual Clock) {
     let slow = time.within(clock, 100, || {
         clock.sleep(3600000)
@@ -4143,7 +4163,7 @@ test "the real clock" (clock: Clock) {
   let deadlock = "all tasks are blocked (deadlock)" in
   let want =
     [ ("an hour at once", None); ("the message comes first", None); ("the timeout comes first", None);
-      ("the timer set first rings first", None); ("a deadline cancels the slow task", None); ("nested deadlines", None);
+      ("the timer set first rings first", None); ("a deadline cancels the slow task", None); ("nested deadlines", None); ("a channel stops a group", None);
       ("within", None); ("tasks wake in order", None); ("time stands still while a task works", None);
       ("a deadlock with no timers", Some deadlock); ("for each case 10", None); ("for each case 20", None); ("the real clock", None) ]
   in
@@ -13419,6 +13439,258 @@ fn main(root: Root) {
 |} in
   out "group-deadline-stops-body" body_src "defer ran\nbody waiting [Some(1), None]\ninner []\nfast [Some(4)]\nnested [Some(1)]\ntask [None]\npanic Err(\"boom\")\n";
   check_tsan "group-deadline-stops-body" body_src "defer ran\nbody waiting [Some(1), None]\ninner []\nfast [Some(4)]\nnested [Some(1)]\ntask [None]\npanic Err(\"boom\")\n";
+  (* ---------- `group g until ch.recv()` ---------- *)
+  let recv_src = {|struct Job {
+    name: Str,
+}
+
+fn pick(out: Stdout, stop: Chan[()]) -> Chan[()] {
+    out.print("asked once")
+    stop
+}
+
+fn main(root: Root) {
+    let clock = root.clock
+    let out = root.stdout
+    // closing it cancels the tasks and the body
+    let stop: Chan[()] = channel(0)
+    let a = group g until pick(out, stop).recv() {
+        g.go(|| 1)
+        g.go(|| {
+            defer out.print("cleaned up")
+            clock.sleep(5000)
+            2
+        })
+        clock.sleep(20)
+        stop.close()
+        clock.sleep(5000)
+        out.print("never")
+    }
+    out.print("closed {a}")
+    // a closed channel stops a group before it starts
+    let b = group g until stop.recv() {
+        g.go(|| 3)
+        g.go(|| 4)
+    }
+    out.print("already {b}")
+    // a value does too, and the group takes it
+    let jobs: Chan[Job] = channel(3)
+    let c = group g until jobs.recv() {
+        g.go(|| {
+            clock.sleep(5000)
+            5
+        })
+        g.go(|| {
+            jobs.send(Job { name: "stop {1 + 1}" })
+            jobs.send(Job { name: "kept" })
+            6
+        })
+    }
+    out.print("value {c} {jobs.recv().map(|j| j.name)}")
+    jobs.send(Job { name: "waiting {3}" })
+    out.print("ready {group g until jobs.recv() { g.go(|| 7) }}")
+    // an unbuffered send meets the group as it meets a receiver
+    let meet: Chan[Str] = channel(0)
+    let d = group g until meet.recv() {
+        g.go(|| {
+            meet.send("now {4}")
+            8
+        })
+        g.go(|| {
+            clock.sleep(5000)
+            9
+        })
+    }
+    out.print("meet {d}")
+    // a group that ends first takes nothing
+    let left: Chan[Str] = channel(1)
+    let e = group g until left.recv() {
+        g.go(|| 10)
+    }
+    left.send("still here")
+    out.print("{e} {left.recv()}")
+    // it waits in line with the other receivers, and one close stops
+    // every group waiting on the channel
+    let all: Chan[()] = channel(0)
+    let f = group outer {
+        for i in 0..<3 {
+            outer.go(|| {
+                let r = group g until all.recv() {
+                    g.go(|| {
+                        clock.sleep(5000)
+                        i
+                    })
+                }
+                "{i}{r}"
+            })
+        }
+        outer.go(|| {
+            all.recv()
+            "recv"
+        })
+        clock.sleep(20)
+        all.close()
+    }
+    out.print("{f}")
+    // a deadline around it, and it around a deadline
+    let quiet: Chan[()] = channel(0)
+    let h = group g until clock.after(20) {
+        let i = group h until quiet.recv() {
+            h.go(|| {
+                clock.sleep(5000)
+                11
+            })
+        }
+        g.go(|| i.len())
+    }
+    let k = group g until quiet.recv() {
+        let i = group h until clock.after(20) {
+            h.go(|| {
+                clock.sleep(5000)
+                12
+            })
+        }
+        g.go(|| i.len())
+    }
+    out.print("nested {h} {k}")
+    // a panic in the body leaves the channel as it was
+    let m = catch(|| {
+        let x = group g until quiet.recv() {
+            g.go(|| 1)
+            panic("boom")
+        }
+        x.len()
+    })
+    quiet.close()
+    out.print("panic {m} {quiet.recv()}")
+}
+|} in
+  let recv_want =
+    "asked once\ncleaned up\nclosed [Some(1), None]\nalready [None, None]\nvalue [None, Some(6)] Some(\"kept\")\nready [None]\nmeet [Some(8), None]\n[Some(10)] Some(\"still here\")\n[\"0[None]\", \"1[None]\", \"2[None]\", \"recv\"]\nnested [] [Some(1)]\npanic Err(\"boom\") None\n"
+  in
+  out "group-until-recv" recv_src recv_want;
+  check_tsan "group-until-recv" recv_src recv_want;
+  (* the channel closes just as the group ends, again and again *)
+  let race_src = {|fn main(root: Root) {
+    let mut odd = 0
+    for i in 0..<3000 {
+        let stop: Chan[Str] = channel(1)
+        let held = [0]
+        group o {
+            o.go(|| {
+                if i % 2 == 0 {
+                    stop.close()
+                } else {
+                    stop.send("v{i}")
+                }
+            })
+            o.go(|| {
+                let r = group g until stop.recv() {
+                    g.go(|| held.len() + i)
+                    g.go(|| i)
+                }
+                assert(r.len() == 2)
+            })
+        }
+        if i % 2 == 1 {
+            odd = odd + 1
+        }
+    }
+    root.stdout.print("{odd}")
+}
+|} in
+  out "group-until-recv-race" race_src "1500\n";
+  check_tsan "group-until-recv-race" race_src "1500\n";
+  errs "group-until-not-chan" (main_wrap "    let n = 5\n    let r = group g until n.recv() {\n        g.go(|| 1)\n    }") [ "E0201" ];
+  errs "group-until-other" (main_wrap "    let c: Chan[Int] = channel(1)\n    group g until c.close() {\n    }") [ "E0003" ];
+  errs "group-until-result" (main_wrap "    let c: Chan[Int] = channel(1)\n    let r: List[Int] = group g until c.recv() {\n        g.go(|| 1)\n    }") [ "E0201" ];
+  errs "signals-not-test" "test \"t\" (s: Signals) {\n    assert(true)\n}" [ "E0306" ];
+  errs "signals-no-method" (main_wrap "    root.signals.on(1)") [ "E0105" ];
+  (* a real signal: [script] runs in sh with $p the program's process, and
+     $o its output. The program says when it is ready to be told. *)
+  let signalled name ?(tsan_too = false) ?(ignored = "") src script ~want_code ~want_out ~want_err =
+    let one suffix flags env =
+      let name = name ^ suffix in
+      if native_for name && selected name then begin
+        let items, ds, _ = compile name src in
+        if ds <> [] then ok name false (String.concat "," (codes ds)) else
+        let exe = exe_path name in
+        let q = Filename.quote in
+        let run_cmd =
+          sprintf
+            "o=%s; e=%s; : >$o; ready() { i=0; while ! grep -q \"$1\" $o && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done; }; %sperl -e '$SIG{$_}=\"DEFAULT\" for qw(INT TERM); $SIG{$_}=\"IGNORE\" for qw(%s); alarm 60; exec @ARGV' %s >$o 2>$e & p=$!; %s; wait $p 2>/dev/null"
+            (q (exe ^ ".out")) (q (exe ^ ".err")) env ignored (q exe) script
+        in
+        native_job ~flags items exe run_cmd (function
+          | Error m -> ok name false ("C compile failed:\n" ^ m)
+          | Ok code ->
+            let o = read_file (exe ^ ".out") and e = read_file (exe ^ ".err") in
+            ok name (code = want_code && o = want_out && e = want_err) (sprintf "exit %d, stdout %S, stderr %S" code o e))
+      end
+    in
+    one "" sanitize "ASAN_OPTIONS=detect_leaks=0 LIMEN_LEAKCHECK=1 ";
+    if tsan_too then one "-tsan" tsan "TSAN_OPTIONS=halt_on_error=1 LIMEN_THREADS=8 LIMEN_LEAKCHECK=1 "
+  in
+  let clean = "limen-leakcheck: 0 live\n" in
+  let stop_src = {|fn main(root: Root) {
+    let out = root.stdout
+    let stop = root.signals.stop_requested()
+    defer out.print("deferred")
+    let r = group g until stop.recv() {
+        g.go(|| {
+            defer out.print("worker out")
+            out.print("ready")
+            root.clock.sleep(60000)
+            1
+        })
+    }
+    // the same channel every time, closed for good
+    out.print("{r} {root.signals.stop_requested().recv()}")
+}
+|} in
+  let stopped = "ready\nworker out\n[None] None\ndeferred\n" in
+  signalled "signal-term" ~tsan_too:true stop_src "ready ready; kill -TERM $p" ~want_code:0 ~want_out:stopped ~want_err:clean;
+  signalled "signal-int" stop_src "ready ready; kill -INT $p" ~want_code:0 ~want_out:stopped ~want_err:clean;
+  (* nothing but the signal to wait for: not a deadlock *)
+  let waits = {|fn main(root: Root) {
+    let stop = root.signals.stop_requested()
+    root.stdout.print("ready")
+    stop.recv()
+    root.stdout.print("told")
+    select {
+        stop.recv() => root.stdout.print("again"),
+        root.clock.after(60000) => root.stdout.print("late"),
+    }
+}
+|} in
+  signalled "signal-waits" ~tsan_too:true waits "ready ready; sleep 0.3; kill -TERM $p" ~want_code:0 ~want_out:"ready\ntold\nagain\n" ~want_err:clean;
+  let stuck = {|fn main(root: Root) {
+    let stop = root.signals.stop_requested()
+    defer root.stdout.print("never")
+    root.stdout.print("ready")
+    stop.recv()
+    root.stdout.print("told")
+    root.clock.sleep(60000)
+}
+|} in
+  signalled "signal-second" stuck "ready ready; kill -TERM $p; ready told; kill -TERM $p" ~want_code:143 ~want_out:"ready\ntold\n" ~want_err:"";
+  signalled "signal-second-int" stuck "ready ready; kill -TERM $p; ready told; kill -INT $p" ~want_code:130 ~want_out:"ready\ntold\n" ~want_err:"";
+  (* a program that never asks, that asks and lets go, that closes it itself *)
+  signalled "signal-unasked"
+    "fn main(root: Root) {\n    defer root.stdout.print(\"never\")\n    root.stdout.print(\"ready\")\n    root.clock.sleep(60000)\n}\n"
+    "ready ready; kill -TERM $p" ~want_code:143 ~want_out:"ready\n" ~want_err:"";
+  signalled "signal-dropped"
+    "fn ask(s: Signals) {\n    let _ = s.stop_requested()\n}\n\nfn main(root: Root) {\n    ask(root.signals)\n    root.stdout.print(\"ready\")\n    root.clock.sleep(60000)\n}\n"
+    "ready ready; kill -TERM $p" ~want_code:143 ~want_out:"ready\n" ~want_err:"";
+  signalled "signal-closed"
+    "fn main(root: Root) {\n    let stop = root.signals.stop_requested()\n    stop.close()\n    root.stdout.print(\"ready {stop.recv()}\")\n    root.clock.sleep(60000)\n}\n"
+    "ready ready; kill -TERM $p" ~want_code:143 ~want_out:"ready None\n" ~want_err:"";
+  (* started with SIGINT ignored, as a shell's background job is: still ignored *)
+  signalled "signal-ignored" ~ignored:"INT" waits "ready ready; kill -INT $p; sleep 0.3; kill -INT $p; sleep 0.3; kill -TERM $p" ~want_code:0
+    ~want_out:"ready\ntold\nagain\n" ~want_err:clean;
+  (* never told: the channel is nobody's, and nothing is left at the end *)
+  out "signal-none" (main_wrap "    let stop = root.signals.stop_requested()\n    let r = group g until stop.recv() {\n        g.go(|| 1)\n    }\n    out.print(\"{r}\")") "[Some(1)]\n";
+  ok "signal-caps" (List.mem "signals" Limen.Package.cap_grants) "a dependency can be given it";
   out "select-several-afters" {|fn main(root: Root) {
     let clock = root.clock
     let quiet: Chan[Int] = channel(1)

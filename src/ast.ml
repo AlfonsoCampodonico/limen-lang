@@ -117,10 +117,10 @@ and expr_desc =
   | EBlock of block
   | EClosure of (string * ty_expr option * span) list * expr
   | EStruct of string * span * (string * span * expr) list
-  | EGroup of string * bool * (expr * expr) option * block
+  | EGroup of string * bool * until option * block
       (* `group g interleaved until clock.after(ms) { ... }`: whether its tasks'
-         output interleaves instead of following start order, and the
-         deadline's clock and milliseconds *)
+         output interleaves instead of following start order, and what
+         cancels them *)
   | EDyn of expr * string (* inserted by the checker: box a value as `dyn Interface` *)
   | ESelect of sel_arm list
   | EPipe of expr * expr (* `x |> f(a)`: becomes `f(x, a)` when modules load *)
@@ -137,6 +137,9 @@ and expr_desc =
       (* `mut place`, a call argument for a `mut` parameter: the callee
          changes the caller's place. Its span runs from `mut` to the end of
          the place. *)
+
+(* what cancels a group: `until clock.after(ms)`, `until ch.recv()` *)
+and until = UAfter of expr * expr | URecv of expr
 
 and str_part = SPLit of string | SPExpr of expr
 
@@ -288,6 +291,9 @@ type item = IFn of fn_decl | IStruct of struct_decl | IEnum of enum_decl | IIfac
    the name cannot be written in source. *)
 (* The names a `@derive` gives, each with where it is written. *)
 let derived (d : ((string * span) list * span) option) = match d with Some (ns, _) -> ns | None -> []
+
+(* The expressions of a group's `until`, in the order they run. *)
+let until_exprs = function Some (UAfter (clock, ms)) -> [ clock; ms ] | Some (URecv ch) -> [ ch ] | None -> []
 
 let tuple_name n = "#tuple" ^ string_of_int n
 let is_tuple_name s = String.length s > 6 && String.sub s 0 6 = "#tuple"

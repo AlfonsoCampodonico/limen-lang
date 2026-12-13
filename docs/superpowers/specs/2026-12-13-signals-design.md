@@ -1,6 +1,6 @@
 # Signals and clean shutdown: design
 
-Status: Proposed (2026-12-13). Nothing is built yet.
+Status: Accepted (2026-12-13).
 
 ## Intent
 

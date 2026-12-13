@@ -516,12 +516,16 @@ and expr_inner c ind e =
     add c ("group " ^ name ^ " ");
     if interleaved then add c "interleaved ";
     (match until with
-     | Some (clk, ms) ->
+     | Some (UAfter (clk, ms)) ->
        add c "until ";
        expr c ind clk;
        add c ".after(";
        expr c ind ms;
        add c ") "
+     | Some (URecv ch) ->
+       add c "until ";
+       expr c ind ch;
+       add c ".recv() "
      | None -> ());
     block c ind b
   | EDyn (x, _) -> expr c ind x

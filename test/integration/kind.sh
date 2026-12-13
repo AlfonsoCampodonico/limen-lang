@@ -72,6 +72,18 @@ printf '%s\n' "$log"
 echo "--- restarts: $restarts"
 echo "--- status: $(kc get staticsite hello -o jsonpath='{.status.message}')"
 echo "kind: the operator reconciled hello without a proxy"
+# told to stop, the pod ends by itself: Kubernetes would kill it after 30 s
+pod=$(kc -n limen-system get pods -l app.kubernetes.io/name=site-operator -o jsonpath='{.items[0].metadata.name}')
+kc -n limen-system logs -f "$pod" >"$tmp/last.log" 2>&1 &
+logs=$!
+sleep 1
+start=$(date +%s)
+kc -n limen-system delete pod "$pod" --timeout=60s
+took=$(($(date +%s) - start))
+wait $logs || true
+tail -n 1 "$tmp/last.log" | grep -q ' stopped$' || fail "the operator did not stop by itself: $(tail -n 3 "$tmp/last.log")"
+[ "$took" -lt 15 ] || fail "the operator's pod took $took s to stop"
+echo "kind: the operator's pod stopped in $took s"
 # outside the cluster: the kubeconfig kind writes, whose server is
 # https://127.0.0.1:PORT, read through a grant to its directory
 kind get kubeconfig --name "$cluster" >"$tmp/config"
