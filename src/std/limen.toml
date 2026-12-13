@@ -41,9 +41,10 @@ collections = { path = ".", caps = [] }
 toml = { path = ".", caps = [] }
 bigint = { path = ".", caps = [] }
 decimal = { path = ".", caps = [] }
+metrics = { path = ".", caps = ["clock"] }
 
 # Modules whose foreign blocks are part of the standard library's trusted
 # base: their C calls need no Foreign capability, so a program using them
 # only grants what the module's own functions take (sql: an Fs).
 [trust]
-foreign = ["sql", "crypto", "protobuf", "http", "http2"]
+foreign = ["sql", "crypto", "protobuf", "http", "http2", "metrics"]

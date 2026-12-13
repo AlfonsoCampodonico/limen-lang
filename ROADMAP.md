@@ -469,6 +469,20 @@ of it breaks code, so it can land in a 1.x.
   Prometheus endpoint for the http server; traces with OpenTelemetry
   over OTLP, which `grpc` and `protobuf` can already speak, carried
   across tasks and through http and grpc calls.
+  Done, logging: `log` has fields that are numbers and booleans
+  (`l.int`, `l.float`, `l.bool`), JSON numbers and booleans in JSON
+  lines, and a level tasks share, `log.level_var`, which every Logger
+  made with `level_from` reads each time it logs, so an admin route
+  changes the level of a running service. Done, metrics: the `metrics`
+  module, counters, gauges and histograms with labels, updated without
+  a lock, written in the Prometheus text format, with `reg.route()` for
+  `/metrics` and `reg.instrument(clock, routes)` for request counts,
+  durations and requests in flight by method, route pattern and status;
+  none of it a capability (`examples/observed.lmn`). Left: traces. Left
+  out for now: a Logger that writes somewhere other than Stdout and
+  Stderr (a test cannot make one, since a test gets neither), exemplars
+  and the OpenMetrics format, and metrics of the runtime itself (tasks,
+  memory), which need built-ins in both compilers.
 
 ## After 1.0
 
