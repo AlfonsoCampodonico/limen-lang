@@ -953,6 +953,19 @@ static void w_tool_init(int argc, char **argv) {
 }
 #endif
 
+#ifndef LIMEN_WASM
+/* The ports the `/udp` entries among grants name, into ports: for the
+   sandbox, which cannot tell one host from another */
+static WUdpPorts w_udp_ports(char **grants, int n, int *ports) {
+  WUdpPorts u = { 0, 0, ports };
+  for (int i = 0; i < n; i++) {
+    char h[512]; int p; bool udp;
+    if (!parse_entry(grants[i], h, sizeof h, &p, &udp) || !udp) continue;
+    if (p < 0) u.any = 1; else ports[u.n++] = p;
+  }
+  return u;
+}
+#endif
 W_RT void w_init(int argc, char **argv) {
 #ifndef LIMEN_WASM   /* WebAssembly has no sockets, no descriptor limit and no sandbox to enter */
   signal(SIGPIPE, SIG_IGN);   /* a peer closing a socket is an error value, not a crash */
@@ -1024,6 +1037,11 @@ W_RT void w_init(int argc, char **argv) {
      thread starts; --no-sandbox turns it off, for debugging */
 #ifndef LIMEN_WASM
   if (!g_no_sandbox) {
+    int *out = (int *)w_raw(sizeof(int) * (size_t)(g_nhosts + g_nlisten + 1));
+    int *in = out + g_nhosts;
+    WUdpPorts udp_out = w_udp_ports(g_hosts, g_nhosts, out), udp_in = w_udp_ports(g_listen, g_nlisten, in);
+    /* a listener answers whoever it heard from */
+    if (udp_in.any || udp_in.n > 0) udp_out.any = 1;
     /* the programs Exec may start, for the sandbox: each entry's name */
     WBuf pb; buf_init(&pb);
     for (int i = 0; i < g_nexec; i++) {
@@ -1032,13 +1050,14 @@ W_RT void w_init(int argc, char **argv) {
       buf_putn(&pb, g_exec[i], nl ? (int64_t)(nl - g_exec[i]) : (int64_t)strlen(g_exec[i]));
     }
     buf_putn(&pb, "", 1);
-    WSandboxSpec sb = { g_fs_root, g_fs_root ? (int)g_fs_ro : 0, g_nhosts > 0 || g_nlisten > 0, g_nexec > 0, pb.p };
+    WSandboxSpec sb = { g_fs_root, g_fs_root ? (int)g_fs_ro : 0, g_nhosts > 0 || g_nlisten > 0, g_nexec > 0, pb.p, udp_out, udp_in };
     char err[512];
     if (w_sandbox_enter(&sb, err, sizeof err) < 0) {
       fprintf(stderr, "limen: %s (run with --no-sandbox to go without it)\n", err);
       exit(1);
     }
     free(pb.p);
+    free(out);
   }
 #endif
 }
