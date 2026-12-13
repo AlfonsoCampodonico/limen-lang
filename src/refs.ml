@@ -183,6 +183,7 @@ let index (items : item list) : occ list =
        | _ -> ());
       List.iter x args
     | EIf (c, b, eo) -> x c; block env b; Option.iter x eo
+    | EIfLet (cs, b, eo) -> block (conds env cs) b; Option.iter x eo
     | EMatch (s, arms) ->
       x s;
       List.iter
@@ -243,6 +244,7 @@ let index (items : item list) : occ list =
           | SelSend (c, v) | SelAfter (c, v) -> x c; x v; x a.sbody
           | SelDefault -> x a.sbody)
         arms
+  and conds env cs = List.fold_left (fun env -> function CLet (_, p, e) -> expr env e; pat env p | CExpr e -> expr env e; env) env cs
   and block env b =
     let env =
       List.fold_left
@@ -260,6 +262,8 @@ let index (items : item list) : occ list =
             env
           | SLetPat (p, e) -> expr env e; pat env p
           | SForPat (p, e, b) -> expr env e; block (pat env p) b; env
+          | SWhileLet (cs, b) -> block (conds env cs) b; env
+          | SLetElse (p, e, b) -> expr env e; Option.iter (block env) b; pat env p
           | SDefer b -> block env b; env
           | SBreak | SContinue -> env)
         env b.stmts

@@ -122,6 +122,22 @@ let struct_pat_ahead ?(k = 0) st =
   | IDENT _, SYM "." -> ( match (at 2, at 3) with IDENT v, SYM "{" -> is_upper v | _ -> false)
   | _ -> false
 
+(* Whether what follows `let` is a pattern, not just a name: `(a, b)`,
+   `Point { x, .. }`, `Some(x)`, `Shape.Dot`, `[a, b]`, `0`, `A | B`,
+   `x as y`. *)
+let pattern_ahead st =
+  struct_pat_ahead st
+  ||
+  match cur st with
+  | SYM ("(" | "[" | "-") | INT _ | STR _ | KW ("true" | "false") -> true
+  | IDENT n -> (
+    match (next st, tok_at st (st.pos + 2)) with
+    | SYM "(", _ -> is_upper n
+    | SYM ".", IDENT v -> is_upper v
+    | SYM "|", _ | IDENT "as", _ -> true
+    | _ -> false)
+  | _ -> false
+
 let comma_list st close f =
   let rec go acc =
     if accept_sym st close then List.rev acc
@@ -273,6 +289,8 @@ and parse_bin st ns minp =
                 ~notes:[ "`x |> f(a)` means `f(x, a)`: the value goes in as the first argument" ]
                 "the right side of `|>` must be a function or a call, as in `x |> f`, `x |> f(a)` or `x |> list.map(g)`"));
       lhs := mk (EPipe (!lhs, rhs)) (merge (!lhs).espan rhs.espan)
+    (* `a && let P = e`: the condition goes on (parse_cond) *)
+    | Some (_, And) when ns && next st = KW "let" -> go := false
     | Some (p, op) when p > minp ->
       links := link st !links;
       skip st;
@@ -530,6 +548,11 @@ and parse_primary st ns =
     in
     let b = parse_block st in
     mk (EGroup (name, interleaved, until, b)) (merge sp b.bspan)
+  | KW "let" ->
+    raise
+      (Diag.Fatal
+         (Diag.make "E0003" sp "expected an expression, found keyword `let`"
+            ~notes:[ "`let PATTERN = EXPR` goes at the top of the condition of an `if` or a `while`, joined to the rest by `&&`" ]))
   | _ -> fail (peek st) "an expression"
 
 and str_part st = function
@@ -584,10 +607,64 @@ and parse_struct_lit st name nsp =
   in
   mk (EStruct (name, nsp, fields)) (merge nsp (last_span st))
 
+(* The condition of an `if` or a `while`: expressions and `let P = e`s joined
+   by `&&`. Without a `let` it is one expression. Each part binds tighter
+   than `&&`; plain parts next to each other are one. *)
+and parse_cond st : (expr, cond list) Either.t =
+  let first = if is_kw st "let" then None else Some (parse_expr_ns st) in
+  if first <> None && not (is_sym st "&&" && not (cur_nl st)) then Either.Left (Option.get first)
+  else begin
+    let loose sp op =
+      raise
+        (Diag.Fatal
+           (Diag.make "E0003" sp
+              (Printf.sprintf "`%s` beside a `let` in a condition needs parentheses" op)
+              ~notes:
+                [ (if op = "||" then "a condition with a `let` is joined by `&&`, so that the names are bound when the body runs: write `(a || b) && let P = e`, or `let P = (a || b)`"
+                   else "write `let P = (x |> f)`") ]))
+    in
+    (* a looser operator at the top of [e]: in parentheses its span starts
+       before its left side's *)
+    let check_tight e =
+      match e.edesc with
+      | EBin (Or, a, _) when a.espan.lo = e.espan.lo -> loose e.espan "||"
+      | EPipe (a, _) when a.espan.lo = e.espan.lo -> loose e.espan "|>"
+      | _ -> ()
+    in
+    let tight () =
+      let e = parse_bin st true 4 in
+      if is_sym st "|>" then loose (peek st).span "|>";
+      if is_sym st "||" && not (cur_nl st) then loose (peek st).span "||";
+      e
+    in
+    let part () =
+      if is_kw st "let" then begin
+        let l = advance st in
+        refuse_mut st "the names of a pattern cannot be `mut`; copy one with `let mut x = x`";
+        let p = parse_pat st in
+        need_sym st "=";
+        CLet (l.span, p, tight ())
+      end
+      else CExpr (tight ())
+    in
+    Option.iter check_tight first;
+    let parts = ref (match first with Some e -> [ CExpr e ] | None -> [ part () ]) in
+    let links = ref 0 in
+    while is_sym st "&&" && not (cur_nl st) do
+      links := link st !links;
+      skip st;
+      match (part (), !parts) with
+      | CExpr b, CExpr a :: rest -> parts := CExpr (mk (EBin (And, a, b)) (merge a.espan b.espan)) :: rest
+      | p, rest -> parts := p :: rest
+    done;
+    Either.Right (List.rev !parts)
+  end
+
 and parse_if ?(links = 0) st =
   let t = expect_kw st "if" in
-  let c = parse_expr_ns st in
+  let c = parse_cond st in
   let b = parse_block st in
+  let node els = match c with Either.Left c -> EIf (c, b, els) | Either.Right cs -> EIfLet (cs, b, els) in
   if is_kw st "else" then begin
     skip st;
     let e =
@@ -598,9 +675,9 @@ and parse_if ?(links = 0) st =
         let b2 = parse_block st in
         mk (EBlock b2) b2.bspan
     in
-    mk (EIf (c, b, Some e)) (merge t.span e.espan)
+    mk (node (Some e)) (merge t.span e.espan)
   end
-  else mk (EIf (c, b, None)) (merge t.span b.bspan)
+  else mk (node None) (merge t.span b.bspan)
 
 and parse_match st =
   let t = expect_kw st "match" in
@@ -818,32 +895,46 @@ and parse_stmt st =
   | KW "let" ->
     skip st;
     let m = if is_kw st "mut" then (skip st; true) else false in
-    if is_sym st "(" || struct_pat_ahead st then begin
-      (* `let (a, b) = e`, `let Point { x, y } = p` *)
-      let p = parse_pat st in
-      if not (irrefutable_tuple p) then
+    let no_mut (p : pat) =
+      if m then
         raise
           (Diag.Fatal
-             (Diag.make "E0003" p.pspan
-                "`let` can only take apart tuples and structs into names and `_`, as in `let (a, _) = t` or `let Point { x, .. } = p`"));
+             (Diag.make "E0003" p.pspan "the names of a pattern cannot be `mut`"
+                ~notes:[ "copy the one that changes into a variable of its own: `let mut x = x`" ]))
+    in
+    (* `else { ... }` after `let P = e` *)
+    let let_else p e =
+      no_mut p;
+      need_kw st "else";
+      let b = parse_block st in
+      mks (SLetElse (p, e, Some b)) (merge sp b.bspan)
+    in
+    if pattern_ahead st then begin
+      (* `let (a, b) = e`, `let Point { x, y } = p`, `let Some(x) = o else { ... }` *)
+      let p = parse_pat st in
       need_sym st "=";
       let e = parse_expr st in
-      mks (SLetPat (p, e)) (merge sp e.espan)
-    end
-    else if is_sym st "[" then begin
-      (* `let [a, b] = xs`: a list can have any length *)
-      let p = parse_pat st in
-      raise
-        (Diag.Fatal
-           (Diag.make "E0003" p.pspan ~notes:[ "a list can have any length, so take it apart with `match`, as in `match xs { [a, b] => ..., _ => ... }`" ]
-              "`let` cannot unpack a list: list patterns need `match`"))
+      if is_kw st "else" then let_else p e
+      else if irrefutable_tuple p then mks (SLetPat (p, e)) (merge sp e.espan)
+      else (no_mut p; mks (SLetElse (p, e, None)) (merge sp e.espan))
     end
     else
     let n, nsp = expect_ident st in
     let ann = if accept_sym st ":" then Some (parse_type st) else None in
     need_sym st "=";
     let e = parse_expr st in
-    mks (SLet (m, n, nsp, ann, e)) (merge sp e.espan)
+    if is_kw st "else" then begin
+      (* `let None = o else { ... }`: with an `else`, the name is a pattern *)
+      Option.iter
+        (fun t ->
+          raise
+            (Diag.Fatal
+               (Diag.make "E0003" t.tspan "a `let` with an `else` takes a pattern, which has no type of its own"
+                  ~notes:[ "leave the type out; the value's type is the pattern's" ])))
+        ann;
+      let_else { pdesc = (if is_upper n then PVariant (None, n, []) else if n = "_" then PWild else PBind n); pspan = nsp } e
+    end
+    else mks (SLet (m, n, nsp, ann, e)) (merge sp e.espan)
   | KW "return" ->
     skip st;
     let nt = peek st in
@@ -853,9 +944,9 @@ and parse_stmt st =
       mks (SReturn (Some e)) (merge sp e.espan)
   | KW "while" ->
     skip st;
-    let c = parse_expr_ns st in
+    let c = parse_cond st in
     let b = parse_block st in
-    mks (SWhile (c, b)) (merge sp b.bspan)
+    mks (match c with Either.Left c -> SWhile (c, b) | Either.Right cs -> SWhileLet (cs, b)) (merge sp b.bspan)
   | KW "for" when (match next st with SYM "(" -> true | _ -> false) || struct_pat_ahead ~k:1 st ->
     skip st;
     let p = parse_pat st in
@@ -887,7 +978,7 @@ and parse_stmt st =
       let s = parse_stmt st in
       (match s.sdesc with
        | SExpr e -> mks (SDefer { stmts = []; tail = Some e; bspan = e.espan }) (merge sp e.espan)
-       | SLet _ | SLetPat _ ->
+       | SLet _ | SLetPat _ | SLetElse _ ->
          raise
            (Diag.Fatal
               (Diag.make "E0003" s.sspan "a `let` after `defer` would bind a name nothing can use"

@@ -56,6 +56,7 @@ let rec expr e =
   | ETry (a, None) -> expr a ^ "?"
   | ETry (a, Some c) -> expr a ^ "?" ^ expr c
   | EIf (c, b, e) -> "if(" ^ expr c ^ ")" ^ block b ^ (match e with Some x -> "else" ^ expr x | None -> "")
+  | EIfLet (cs, b, e) -> "if(" ^ conds cs ^ ")" ^ block b ^ (match e with Some x -> "else" ^ expr x | None -> "")
   | EMatch (s, arms) -> "match(" ^ expr s ^ "){" ^ String.concat ";" (List.map (fun a -> pat a.apat ^ (match a.aguard with Some g -> " if " ^ expr g | None -> "") ^ "=>" ^ expr a.abody) arms) ^ "}"
   | EBlock b -> block b
   | EClosure (ps, b) ->
@@ -82,6 +83,8 @@ let rec expr e =
            arms)
     ^ "}"
 
+and conds cs = String.concat "&&" (List.map (function CLet (_, p, e) -> "let " ^ pat p ^ "=" ^ expr e | CExpr e -> expr e) cs)
+
 and block b =
   "{" ^ String.concat ";" (List.map stmt b.stmts) ^ (match b.tail with Some e -> "|tail " ^ expr e | None -> "") ^ "}"
 
@@ -95,6 +98,8 @@ and stmt s =
   | SFor (n, _, e, b) -> "for " ^ n ^ " in " ^ expr e ^ block b
   | SLetPat (p, e) -> "let " ^ pat p ^ "=" ^ expr e
   | SForPat (p, e, b) -> "for " ^ pat p ^ " in " ^ expr e ^ block b
+  | SWhileLet (cs, b) -> "while(" ^ conds cs ^ ")" ^ block b
+  | SLetElse (p, e, b) -> "let " ^ pat p ^ "=" ^ expr e ^ (match b with Some b -> "else" ^ block b | None -> "")
   | SBreak -> "break"
   | SContinue -> "continue"
   | SDefer b -> "defer" ^ block b

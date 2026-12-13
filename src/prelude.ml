@@ -1,6 +1,10 @@
 (* Types every program can use without declaring them. *)
 let file = "<prelude>"
 
+(* Where the parts are that the loader makes up (Modules, `if let`): in no
+   source a program has. *)
+let made = { Span.file; lo = 0; hi = 0 }
+
 let text =
   {|enum Option[T] { Some(T), None }
 enum Result[T, E] { Ok(T), Err(E) }

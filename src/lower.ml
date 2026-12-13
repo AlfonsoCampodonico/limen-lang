@@ -387,6 +387,7 @@ let rec lower f (e : expr) : I.atom =
     | EBlock b -> lower_block f b
     | EClosure (ps, body) -> lower_closure f ps body ty
     | EPipe _ -> failwith "pipes are expanded when modules load"
+    | EIfLet _ -> failwith "conditions with a `let` are expanded when modules load"
     | ESafe (base, x, rest, flat) ->
       (* `a?.b`: if a is Some(v), the rest of the chain on v (wrapped in Some
          unless it is an Option already), else None *)
@@ -1319,7 +1320,7 @@ and loop_defers f = List.filter (fun fr -> fr.dloop >= f.loop_depth) f.defers
 and lower_stmt f s =
   if not f.dead then
     match s.sdesc with
-    | SLetPat _ | SForPat _ -> failwith "destructuring is expanded when modules load"
+    | SLetPat _ | SForPat _ | SLetElse _ | SWhileLet _ -> failwith "destructuring is expanded when modules load"
     | SLet (m, n, _, _, e) ->
       let pure =
         (not m)
