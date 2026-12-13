@@ -418,6 +418,10 @@ fn parse_bin(p: Parser, ns: Bool, min: Int) -> Parsed[ast.Expr] {
             break
         } else {
             match binop(p.kind()) {
+                // `a && let P = e`: the condition goes on (parse_cond)
+                Some((_, And)) if ns && p.skip().is_kw("let") => {
+                    break
+                },
                 Some((level, op)) if level > min => {
                     links = p.link(links)?
                     let (rhs, next) = parse_bin(p.skip(), ns, level)?
@@ -681,6 +685,7 @@ fn parse_primary(p: Parser, ns: Bool) -> Parsed[ast.Expr] {
             Ok((mk(EClosure([], body), merge(start, body.span)), p))
         },
         Keyword("group") => parse_group(p),
+        Keyword("let") => Err(p.expected("an expression").note("`let PATTERN = EXPR` goes at the top of the condition of an `if` or a `while`, joined to the rest by `&&`")),
         _ => Err(p.expected("an expression")),
     }
 }
@@ -822,13 +827,99 @@ fn parse_struct_lit(p: Parser, name: Str, name_span: ast.Span) -> Parsed[ast.Exp
     Ok((mk(EStruct(name, name_span, fields), merge(name_span, p.last_span())), p))
 }
 
+// The condition of an `if` or a `while`: expressions and `let P = e`s joined
+// by `&&`. Without a `let` it is one expression. Each part binds tighter
+// than `&&`; plain parts next to each other are one.
+fn parse_cond(p: Parser) -> Parsed[List[ast.Cond]] {
+    let mut p = p
+    let mut parts: List[ast.Cond] = []
+    if !p.is_kw("let") {
+        let (first, next) = parse_expr_ns(p)?
+        if !next.is_sym("&&") || next.nl() {
+            return Ok(([CExpr(first)], next))
+        }
+        // a looser operator at the top: in parentheses its span starts
+        // before its left side's
+        match first.desc {
+            EBin(Or, a, _) if a.span.lo == first.span.lo => {
+                return Err(loose(first.span, "||"))
+            },
+            EPipe(a, _) if a.span.lo == first.span.lo => {
+                return Err(loose(first.span, "|>"))
+            },
+            _ => {},
+        }
+        parts.push(CExpr(first))
+        p = next
+    } else {
+        let (first, next) = cond_part(p)?
+        parts.push(first)
+        p = next
+    }
+    let mut links = 0
+    while p.is_sym("&&") && !p.nl() {
+        links = p.link(links)?
+        let (part, next) = cond_part(p.skip())?
+        p = next
+        match (part, parts.last()) {
+            (CExpr(b), Some(CExpr(a))) => {
+                let _ = parts.pop()
+                parts.push(CExpr(mk(EBin(And, a, b), merge(a.span, b.span))))
+            },
+            _ => parts.push(part),
+        }
+    }
+    Ok((parts, p))
+}
+
+fn cond_part(p: Parser) -> Parsed[ast.Cond] {
+    if !p.is_kw("let") {
+        let (e, p) = tight(p)?
+        return Ok((CExpr(e), p))
+    }
+    let start = p.span()
+    let p = p.skip().refuse_mut("the names of a pattern cannot be `mut`; copy one with `let mut x = x`")?
+    let (pattern, p) = parse_pat(p)?
+    let (e, p) = tight(p.need("=")?)?
+    Ok((CLet(start, pattern, e), p))
+}
+
+// A part of a condition: an expression whose operators bind tighter than
+// `&&`.
+fn tight(p: Parser) -> Parsed[ast.Expr] {
+    let (e, p) = parse_bin(p, true, 4)?
+    if p.is_sym("|>") {
+        return Err(loose(p.span(), "|>"))
+    }
+    if p.is_sym("||") && !p.nl() {
+        return Err(loose(p.span(), "||"))
+    }
+    Ok((e, p))
+}
+
+fn loose(span: ast.Span, op: Str) -> ParseError {
+    let hint = if op == "||" {
+        "a condition with a `let` is joined by `&&`, so that the names are bound when the body runs: write `(a || b) && let P = e`, or `let P = (a || b)`"
+    } else {
+        "write `let P = (x |> f)`"
+    }
+    error("E0003", span, "`{op}` beside a `let` in a condition needs parentheses").note(hint)
+}
+
+fn if_node(cond: List[ast.Cond], then: ast.Block, other: Option[ast.Expr]) -> ast.ExprDesc {
+    match cond {
+        [CExpr(c)] => EIf(c, then, other),
+        _ => EIfLet(cond, then, other),
+    }
+}
+
 // `links`: the `else if`s before this one.
 fn parse_if(p: Parser, links: Int) -> Parsed[ast.Expr] {
     let (t, p) = p.expect_kw("if")?
-    let (cond, p) = parse_expr_ns(p)?
+    let (cond, p) = parse_cond(p)?
     let (then, p) = parse_block(p)?
     if !p.is_kw("else") {
-        return Ok((mk(EIf(cond, then, None), merge(p.span_of(t), then.span)), p))
+        return Ok((mk(if_node(cond, then, None), merge(p.span_of(t), then.span)), p))
     }
     let p = p.skip()
     let (other, p) = if p.is_kw("if") {
@@ -837,7 +928,7 @@ fn parse_if(p: Parser, links: Int) -> Parsed[ast.Expr] {
         let (b, p) = parse_block(p)?
         (mk(EBlock(b), b.span), p)
     }
-    Ok((mk(EIf(cond, then, Some(other)), merge(p.span_of(t), other.span)), p))
+    Ok((mk(if_node(cond, then, Some(other)), merge(p.span_of(t), other.span)), p))
 }
 
 // `if cond` after a pattern or a select operation.
@@ -1150,6 +1241,22 @@ fn struct_pat_ahead(p: Parser, k: Int) -> Bool {
     }
 }
 
+// Whether what follows `let` is a pattern, not just a name: `(a, b)`,
+// `Point \{ x, .. }`, `Some(x)`, `Shape.Dot`, `[a, b]`, `0`, `A | B`,
+// `x as y`.
+fn pattern_ahead(p: Parser) -> Bool {
+    struct_pat_ahead(p, 0) || match p.kind() {
+        Symbol("(" | "[" | "-") | IntLit(_) | StrLit(_) | Keyword("true" | "false") => true,
+        Ident(n) => match (p.next_kind(), p.kind_at(p.pos + 2)) {
+            (Symbol("("), _) => is_upper(n),
+            (Symbol("."), Ident(v)) => is_upper(v),
+            (Symbol("|"), _) | (Ident("as"), _) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 // ---------- blocks and statements ----------
 
 fn parse_block(p: Parser) -> Parsed[ast.Block] {
@@ -1202,9 +1309,13 @@ fn parse_stmt(p: Parser) -> Parsed[ast.Stmt] {
             Ok((stmt(SReturn(Some(e)), merge(start, e.span)), p))
         },
         Keyword("while") => {
-            let (cond, p) = parse_expr_ns(p.skip())?
+            let (cond, p) = parse_cond(p.skip())?
             let (body, p) = parse_block(p)?
-            Ok((stmt(SWhile(cond, body), merge(start, body.span)), p))
+            let desc = match cond {
+                [CExpr(c)] => SWhile(c, body),
+                _ => SWhileLet(cond, body),
+            }
+            Ok((stmt(desc, merge(start, body.span)), p))
         },
         Keyword("for") => parse_for(p),
         Keyword("break") => Ok((stmt(SBreak, start), p.skip())),
@@ -1227,19 +1338,19 @@ fn parse_let(p: Parser) -> Parsed[ast.Stmt] {
     let p = p.skip()
     let mutable = p.is_kw("mut")
     let p = if mutable { p.skip() } else { p }
-    if p.is_sym("(") || struct_pat_ahead(p, 0) {
-        // `let (a, b) = e`, `let Point \{ x, y } = p`
+    if pattern_ahead(p) {
+        // `let (a, b) = e`, `let Point \{ x, y } = p`,
+        // `let Some(x) = o else \{ ... }`
         let (unpack, p) = parse_pat(p)?
-        if !irrefutable_tuple(unpack) {
-            return Err(error("E0003", unpack.span, "`let` can only take apart tuples and structs into names and `_`, as in `let (a, _) = t` or `let Point \{ x, .. } = p`"))
-        }
         let (e, p) = parse_expr(p.need("=")?)?
-        return Ok((stmt(SLetPat(unpack, e), merge(start, e.span)), p))
-    }
-    if p.is_sym("[") {
-        // `let [a, b] = xs`: a list can have any length
-        let (list, _) = parse_pat(p)?
-        return Err(error("E0003", list.span, "`let` cannot unpack a list: list patterns need `match`").note("a list can have any length, so take it apart with `match`, as in `match xs \{ [a, b] => ..., _ => ... }`"))
+        if p.is_kw("else") {
+            return parse_let_else(p, start, mutable, unpack, e)
+        }
+        if irrefutable_tuple(unpack) {
+            return Ok((stmt(SLetPat(unpack, e), merge(start, e.span)), p))
+        }
+        no_mut(mutable, unpack)?
+        return Ok((stmt(SLetElse(unpack, e, None), merge(start, e.span)), p))
     }
     let (name, p) = p.expect_ident()?
     let (ann, p) = if p.is_sym(":") {
@@ -1249,7 +1360,38 @@ fn parse_let(p: Parser) -> Parsed[ast.Stmt] {
         (None, p)
     }
     let (e, p) = parse_expr(p.need("=")?)?
-    Ok((stmt(SLet(mutable, name.text, name.span, ann, e), merge(start, e.span)), p))
+    if !p.is_kw("else") {
+        return Ok((stmt(SLet(mutable, name.text, name.span, ann, e), merge(start, e.span)), p))
+    }
+    // `let None = o else \{ ... }`: with an `else`, the name is a pattern
+    match ann {
+        Some(ty) => Err(error("E0003", ty.span, "a `let` with an `else` takes a pattern, which has no type of its own").note("leave the type out; the value's type is the pattern's")),
+        None => {
+            let desc = if is_upper(name.text) {
+                PVariant(None, name.text, [])
+            } else if name.text == "_" {
+                PWild
+            } else {
+                PBind(name.text)
+            }
+            parse_let_else(p, start, mutable, pat(desc, name.span), e)
+        },
+    }
+}
+
+fn no_mut(mutable: Bool, p: ast.Pat) -> Result[(), ParseError] {
+    if mutable {
+        Err(error("E0003", p.span, "the names of a pattern cannot be `mut`").note("copy the one that changes into a variable of its own: `let mut x = x`"))
+    } else {
+        Ok(())
+    }
+}
+
+// `else \{ ... }` after `let P = e`.
+fn parse_let_else(p: Parser, start: ast.Span, mutable: Bool, unpack: ast.Pat, e: ast.Expr) -> Parsed[ast.Stmt] {
+    no_mut(mutable, unpack)?
+    let (other, p) = parse_block(p.need_kw("else")?)?
+    Ok((stmt(SLetElse(unpack, e, Some(other)), merge(start, other.span)), p))
 }
 
 fn parse_for(p: Parser) -> Parsed[ast.Stmt] {
@@ -1284,7 +1426,7 @@ fn parse_defer(p: Parser) -> Parsed[ast.Stmt] {
     let useless_let = error("E0003", s.span, "a `let` after `defer` would bind a name nothing can use").note("wrap statements in braces: `defer \{ ... \}`")
     match s.desc {
         SExpr(e) => Ok((stmt(SDefer(ast.Block { stmts: [], tail: Some(e), span: e.span }), merge(start, e.span)), p)),
-        SLet(..) | SLetPat(..) => Err(useless_let),
+        SLet(..) | SLetPat(..) | SLetElse(..) => Err(useless_let),
         _ => Ok((stmt(SDefer(ast.Block { stmts: [s], tail: None, span: s.span }), merge(start, s.span)), p)),
     }
 }

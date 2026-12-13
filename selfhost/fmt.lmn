@@ -492,7 +492,7 @@ fn bare_trailing(bs: List[Int], e: ast.Expr) -> Bool {
 
 fn simple_expr(e: ast.Expr) -> Bool {
     match e.desc {
-        EBlock(_) | EIf(..) | EMatch(..) | EGroup(..) => false,
+        EBlock(_) | EIf(..) | EIfLet(..) | EMatch(..) | EGroup(..) => false,
         EClosure(_, b) => simple_expr(b),
         EBin(_, a, b) | EIndex(a, b) | EPipe(a, b) => simple_expr(a) && simple_expr(b),
         EUn(_, a) | ETry(a, None) | EField(a, _, _) => simple_expr(a),
@@ -509,7 +509,7 @@ fn simple_expr(e: ast.Expr) -> Bool {
 
 fn is_compound(e: ast.Expr) -> Bool {
     match e.desc {
-        EBin(..) | EPipe(..) | EIf(..) | EMatch(..) => true,
+        EBin(..) | EPipe(..) | EIf(..) | EIfLet(..) | EMatch(..) => true,
         _ => false,
     }
 }
@@ -724,7 +724,7 @@ fn expr_inner(mut self: F, ind: Int, e: ast.Expr) {
             }
         },
         EBlock(b) => self.block(ind, b),
-        EIf(..) => self.if_chain(ind, e),
+        EIf(..) | EIfLet(..) => self.if_chain(ind, e),
         EMatch(s, arms) => {
             self.add("match ")
             self.head(ind, s)
@@ -904,20 +904,63 @@ fn if_chain(mut self: F, ind: Int, e: ast.Expr) {
         EIf(cond, b, els) => {
             self.add("if ")
             self.head(ind, cond)
-            self.add(" ")
-            self.block(ind, b)
-            match els {
-                None => {},
-                Some(x) => {
-                    self.add(" else ")
-                    match x.desc {
-                        EIf(..) => self.if_chain(ind, x),
-                        _ => self.expr(ind, x),
-                    }
-                },
-            }
+            self.if_rest(ind, b, els)
+        },
+        EIfLet(cs, b, els) => {
+            self.add("if ")
+            self.conds(ind, cs)
+            self.if_rest(ind, b, els)
         },
         _ => self.expr(ind, e),
+    }
+}
+
+fn if_rest(mut self: F, ind: Int, b: ast.Block, els: Option[ast.Expr]) {
+    self.add(" ")
+    self.block(ind, b)
+    match els {
+        None => {},
+        Some(x) => {
+            self.add(" else ")
+            match x.desc {
+                EIf(..) | EIfLet(..) => self.if_chain(ind, x),
+                _ => self.expr(ind, x),
+            }
+        },
+    }
+}
+
+// A condition with a `let`. Its parts are joined by `&&`, so one that binds
+// looser keeps its parentheses, and so does the right side of a `let`.
+fn conds(mut self: F, ind: Int, cs: List[ast.Cond]) {
+    let mut prev = -1
+    for c in cs {
+        let (lo, hi) = match c {
+            CLet(at, _, e) => (at.lo, e.span.hi),
+            CExpr(e) => (e.span.lo, e.span.hi),
+        }
+        if prev >= 0 && self.comment_in(prev, lo) {
+            self.add(" &&")
+            self.break_at_comments(ind + 4, prev, lo)
+        } else if prev >= 0 {
+            self.add(" && ")
+        }
+        match c {
+            CLet(_, p, e) => {
+                self.add("let " + pat(self.src, p) + " = ")
+                self.cond_part(ind, e, prec(And) + 1)
+            },
+            CExpr(e) => self.cond_part(ind, e, prec(And)),
+        }
+        prev = hi
+    }
+}
+
+fn cond_part(mut self: F, ind: Int, e: ast.Expr, min: Int) {
+    if bare_struct(e) || bare_trailing(self.bs, e) {
+        self.head(ind, e)
+    } else {
+        self.expr(ind, e, min)
     }
 }
 
@@ -1083,6 +1126,23 @@ fn stmt(mut self: F, ind: Int, s: ast.Stmt) {
             self.head(ind, e)
             self.add(" ")
             self.block(ind, b)
+        },
+        SWhileLet(cs, b) => {
+            self.add("while ")
+            self.conds(ind, cs)
+            self.add(" ")
+            self.block(ind, b)
+        },
+        SLetElse(p, e, els) => {
+            self.add("let " + pat(self.src, p) + " = ")
+            self.expr(ind, e)
+            match els {
+                Some(b) => {
+                    self.add(" else ")
+                    self.block(ind, b)
+                },
+                None => {},
+            }
         },
         SBreak => self.add("break"),
         SContinue => self.add("continue"),

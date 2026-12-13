@@ -1233,9 +1233,6 @@ let rec changed_in above (e : expr) =
     @ List.concat_map (changed_in (own @ above)) (inside_parts (expr_kids e))
   | _ -> List.concat_map (changed_in above) (expr_kids e)
 
-(* The places assigned (`p = v`) inside [e], outside closures, with where
-   each is written: a block's statements and those of the blocks they
-   hold, then the expressions inside [e]. *)
 (* What a `match` stands for. The loader writes conditions with a `let` and
    `let ... else` as `match`es (Modules.if_let); what it makes up has the
    span [Prelude.made]. *)
@@ -1247,7 +1244,7 @@ type match_form =
   | LetOnly (* `let P = e` *)
 
 let match_form arms =
-  let made (sp : Span.t) = sp.file = Prelude.file && Prelude.made = sp in
+  let made (sp : Span.t) = sp = Prelude.made in
   match arms with
   | { apat = { pdesc = PVariant (_, _, [ { pdesc = PBind n; pspan } ]); _ }; _ } :: _ when made pspan && String.contains n '$' -> Chain
   | { abody = { edesc = EBlock { bspan; _ }; _ }; _ } :: rest when made bspan -> if rest = [] then LetOnly else LetElse
@@ -1277,6 +1274,9 @@ and chain_leaves (e : expr) =
   | EIf (_, { tail = Some x; _ }, _) | EMatch (_, { abody = x; _ } :: _) -> chain_leaves x
   | _ -> false
 
+(* The places assigned (`p = v`) inside [e], outside closures, with where
+   each is written: a block's statements and those of the blocks they
+   hold, then the expressions inside [e]. *)
 let rec block_assigns (b : block) =
   List.concat_map
     (fun s ->
@@ -2940,15 +2940,19 @@ and check_match ?want ctx f s arms sp =
       check_pat ctx f st arm.apat;
       Option.iter (fun g -> expect ctx f g TBool) arm.aguard;
       (match (want, arm.abody.edesc) with
-       | _, EBlock b when form = Condition true -> unify result (check_no_else ctx f b)
+       | _, EBlock b when form = Condition true ->
+         let t = check_no_else ctx f b in
+         arm.abody.ety <- t;
+         unify result t
        | _, EBlock b when form = LetElse && arm.apat.pspan = Prelude.made ->
          if not (block_leaves b) then begin
            err ctx "E0216" { b.bspan with lo = max b.bspan.lo (b.bspan.hi - 1) }
              "the `else` of a `let` must leave the block: what follows needs the names of the pattern"
-             ~notes:[ "end it with `return`, `break`, `continue` or `panic(...)`" ];
-           ignore (check_expr ctx f arm.abody)
-         end
-         else ( try unify result (check_expr ctx f arm.abody) with Mismatch -> ())
+             ~notes:[ "end it with `return`, `break`, `continue` or `panic(...)`" ]
+         end;
+         (* it gives no value, so it has the type of the names *)
+         ignore (check_expr ctx f arm.abody);
+         arm.abody.ety <- result
        | Some w, _ -> expect ctx f arm.abody w
        | None, _ ->
          let bt = check_expr ctx f arm.abody in
@@ -2994,12 +2998,18 @@ and check_match ?want ctx f s arms sp =
      match missing_arms ctx st (List.filter_map (fun a -> if a.aguard = None then Some a.apat else None) arms) with
      | [] -> ()
      | missing when form = LetOnly ->
-       let wrapped = match (s.edesc, s.espan) with EIf (_, _, Some _), { lo; file; _ } -> (match Source.text file with Some t -> lo < String.length t && t.[lo] = 'i' | None -> false) | _ -> false in
+       (* `let P = if a { b } else { c }`, with no parentheses around the `if` *)
+       let is_if =
+         match s.edesc with
+         | EIf (_, _, Some _) | EMatch (_, [ _; _ ]) -> (
+           match Source.text s.espan.file with Some t -> s.espan.lo + 2 <= String.length t && String.sub t s.espan.lo 2 = "if" | None -> false)
+         | _ -> false
+       in
        err ctx "E0204" (List.hd arms).apat.pspan
          (sprintf "this `let` does not cover %s" (String.concat ", " (List.map (sprintf "`%s`") missing)))
          ~notes:
            ("a `let` whose pattern can fail needs an `else` that leaves the block: `let P = e else { return }`"
-            :: (if wrapped then [ "the `else` here is the `if`'s; the `let` needs one of its own after it" ] else []))
+            :: (if is_if then [ "the `else` here is the `if`'s; the `let` needs one of its own after it" ] else []))
          ~fix:{ Diag.fmsg = "add an `else`"; edits = [ { Diag.at = { sp with lo = sp.hi }; replacement = " else { panic(\"unhandled\") }" } ] }
      | missing ->
        (* Insert new arms on their own lines just above the closing brace. *)

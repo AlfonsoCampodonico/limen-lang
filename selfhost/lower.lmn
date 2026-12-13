@@ -656,6 +656,7 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
         EBlock(b) => self.lower_block(b),
         EClosure(ps, body) => self.lower_closure(ps, body, ty),
         EPipe(..) => panic("pipes are expanded when modules load"),
+        EIfLet(..) => panic("conditions with a `let` are expanded when modules load"),
         ESafe(base, x, rest) => {
             // `a?.b`: if a is Some(v), the rest of the chain on v (wrapped in
             // Some unless it is an Option already), else None
@@ -2235,7 +2236,7 @@ fn lower_stmt(mut self: Lx, s: ast.Stmt) {
         return
     }
     match s.desc {
-        SLetPat(..) | SForPat(..) => panic("destructuring is expanded when modules load"),
+        SLetPat(..) | SForPat(..) | SLetElse(..) | SWhileLet(..) => panic("destructuring is expanded when modules load"),
         SLet(m, n, _, _, e) => {
             let pure = !m && match e.desc {
                 EClosure(..) => self.pure_closure_peek(e),

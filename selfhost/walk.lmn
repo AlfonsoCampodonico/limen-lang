@@ -58,9 +58,17 @@ fn stmt(s: ast.Stmt) -> List[ast.Expr] {
         SAssign(a, b) => [a, b],
         SReturn(e) => maybe(e),
         SWhile(c, body) | SFor(_, _, c, body) | SForPat(_, c, body) => [c] + block_kids(body),
+        SWhileLet(cs, body) => conds(cs) + block_kids(body),
+        SLetElse(_, e, other) => [e] + (other.map(block_kids) ?? []),
         SDefer(body) => block_kids(body),
         SBreak | SContinue => [],
     }
+}
+
+fn conds(cs: List[ast.Cond]) -> List[ast.Expr] {
+    cs.map(|c| match c {
+        CLet(_, _, e) | CExpr(e) => e,
+    })
 }
 
 fn maybe(e: Option[ast.Expr]) -> List[ast.Expr] {
@@ -84,6 +92,7 @@ pub fn below(e: ast.Expr) -> List[ast.Expr] {
         ECall(f, args) | EMethod(f, _, _, args) => [f] + args,
         ETry(a, context) => [a] + maybe(context),
         EIf(c, then, other) => [c] + block_kids(then) + maybe(other),
+        EIfLet(cs, then, other) => conds(cs) + block_kids(then) + maybe(other),
         EMatch(s, arms) => [s] + arms.flat_map(|a| maybe(a.guard) + [a.body]),
         EBlock(b) => block_kids(b),
         EStruct(_, _, fields) => fields.map(|f| f.value),

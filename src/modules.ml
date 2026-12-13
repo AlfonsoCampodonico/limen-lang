@@ -698,11 +698,13 @@ and if_let cs (b : block) els : expr_desc =
     let got = { pdesc = PVariant (None, "Some", [ { pdesc = PBind v; pspan = Prelude.made } ]); pspan = Prelude.made } in
     EMatch (inner, [ { apat = got; aguard = None; abody = made_expr (EVar v) }; otherwise els ])
 
+(* [b] with its value dropped. *)
+and no_value (b : block) =
+  { b with stmts = (b.stmts @ match b.tail with Some e -> [ { sdesc = SExpr e; sspan = e.espan } ] | None -> []); tail = None }
+
 and while_let (sp : Span.t) cs (b : block) : stmt_desc =
   let word = { sp with hi = sp.lo + 5 } in
-  (* the body's value is dropped, as a loop's is *)
-  let stmts = b.stmts @ match b.tail with Some e -> [ { sdesc = SExpr e; sspan = e.espan } ] | None -> [] in
-  let body = { (made_expr (EBlock { b with stmts; tail = None })) with espan = b.bspan } in
+  let body = { (made_expr (EBlock (no_value b))) with espan = b.bspan } in
   let leave () = made_expr (EBlock { stmts = [ { sdesc = SBreak; sspan = word } ]; tail = None; bspan = Prelude.made }) in
   let cond, rest = match cs with CExpr c :: rest -> (c, rest) | _ -> ({ (made_expr (EBool true)) with espan = word }, cs) in
   SWhile (cond, { stmts = []; tail = Some (nested rest body ~if_no:(fun () -> Some (leave ())) ~match_no:leave); bspan = b.bspan })
@@ -712,7 +714,7 @@ and let_else (sp : Span.t) (p : pat) (e : expr) els : stmt list =
   let mk d sp = { edesc = d; espan = sp; ety = Types.TErr; einst = []; ecallee = None } in
   let m value =
     let names = mk (EBlock { stmts = []; tail = Some value; bspan = Prelude.made }) value.espan in
-    let miss = match els with Some (b : block) -> [ otherwise (mk (EBlock b) b.bspan) ] | None -> [] in
+    let miss = match els with Some (b : block) -> [ otherwise (mk (EBlock (no_value b)) b.bspan) ] | None -> [] in
     mk (EMatch (e, { apat = p; aguard = None; abody = names } :: miss)) sp
   in
   (* the names go out in a tuple, of at most 8 items: more than 8 names are
