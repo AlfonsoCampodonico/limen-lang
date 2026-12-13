@@ -346,6 +346,9 @@ pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
                 ("package", _) => {
                     return Err(bad(k.span, "unknown or malformed key in [package]"))
                 },
+                ("dependencies", _) if k.name == "std" => {
+                    return Err(bad(k.span, "`std` names the standard library; a dependency needs another name"))
+                },
                 ("dependencies", VTable(fields)) => {
                     let dep = dependency(k.name, fields, k.span, dir)?
                     if m.deps.any(|d| d.name == dep.name) {

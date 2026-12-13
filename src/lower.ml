@@ -190,15 +190,20 @@ let is_struct g = function TNamed (n, _) -> Hashtbl.mem g.structs n | _ -> false
 (* The C name of function [name]: `wf_NAME` for the main file's, and for
    module M's `wmN_M_NAME` (`wsN_M_NAME` for the standard library's `std/M`),
    N the length of M, so no two modules' names meet in C, whatever
-   underscores their names have. *)
+   underscores their names have. A package's module the program shows as
+   `P/M` is `wpK_N_P_M_NAME`, K the length of P. *)
 let c_name name =
   let safe = String.map (fun ch -> if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch = '_' then ch else '_') in
   match String.index_opt name '.' with
   | None -> "wf_" ^ safe name
   | Some k ->
     let m = String.sub name 0 k and rest = String.sub name (k + 1) (String.length name - k - 1) in
-    let tag, m = if String.starts_with ~prefix:"std/" m then ("ws", String.sub m 4 (String.length m - 4)) else ("wm", m) in
-    sprintf "%s%d_%s_%s" tag (String.length m) m (safe rest)
+    match String.index_opt m '/' with
+    | None -> sprintf "wm%d_%s_%s" (String.length m) m (safe rest)
+    | Some k ->
+      let p = String.sub m 0 k and m = String.sub m (k + 1) (String.length m - k - 1) in
+      if p = "std" then sprintf "ws%d_%s_%s" (String.length m) m (safe rest)
+      else sprintf "wp%d_%d_%s_%s_%s" (String.length p) (String.length m) (safe p) m (safe rest)
 
 let instance g name (targs : (string * ty) list) =
   let key = name ^ "[" ^ String.concat "," (List.map (fun (_, t) -> show t) targs) ^ "]" in

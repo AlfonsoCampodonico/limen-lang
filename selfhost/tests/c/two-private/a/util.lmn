@@ -1,0 +1,11 @@
+pub struct T {
+    n: Int,
+}
+
+pub fn name() -> Str {
+    "{T { n: 1 }} of a "
+}
+
+pub fn say(out: Stdout) {
+    out.print(name())
+}

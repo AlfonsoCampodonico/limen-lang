@@ -235,6 +235,7 @@ let parse file src : t =
           | "package", "name", VStr s -> name := s
           | "package", ("version" | "description"), VStr _ -> ()
           | "package", _, _ -> raise (Bad (sp, "unknown or malformed key in [package]"))
+          | "dependencies", "std", _ -> raise (Bad (sp, "`std` names the standard library; a dependency needs another name"))
           | "dependencies", d, VTable fields ->
             let str f = match List.assoc_opt f fields with Some (VStr v) -> Some v | None -> None | Some _ -> raise (Bad (sp, "`" ^ f ^ "` is a string")) in
             let source, path =

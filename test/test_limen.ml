@@ -16520,6 +16520,62 @@ fn main(root: Root) {
     let wide = codes_with (deps "\"net\", \"fs\", \"env\", \"exec\", \"clock\"") in
     ok "kube-dep-caps/exec" (wide = []) (String.concat "; " wide)
   end;
+  (* two packages with a private module of one name have one each, and each
+     module is held to its own package's caps *)
+  if selected "modules-two-private" then begin
+    List.iter (fun d -> try Unix.mkdir (Filename.concat pdir d) 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ())
+      [ "two"; "two/a"; "two/b"; "two/lib" ];
+    let pkg p =
+      put (sprintf "two/%s/%s.lmn" p p)
+        (sprintf "use util\nuse json\n\npub fn who() -> Str {\n    util.name() + json.stringify(json.Int(1))\n}\n%s"
+           (if p = "b" then "\npub fn tell(out: Stdout) {\n    util.say(out)\n}\n" else ""));
+      put (sprintf "two/%s/util.lmn" p)
+        (sprintf "pub struct T {\n    n: Int,\n}\n\npub fn name() -> Str {\n    \"{T { n: 1 }} of %s \"\n}\n\npub fn say(out: Stdout) {\n    out.print(name())\n}\n" p)
+    in
+    pkg "a"; pkg "b";
+    (* the packages' `use json` is the standard library's, not the program's *)
+    put "two/json.lmn" "pub fn mine() -> Str {\n    \"my json\"\n}\n";
+    let src = "use json\nuse a\nuse b\n\nfn main(root: Root) {\n    b.tell(root.stdout)\n    root.stdout.print(a.who() + \" \" + b.who() + \" \" + json.mine())\n}\n" in
+    put "two/main.lmn" src;
+    let load caps_b =
+      put "two/limen.toml" (sprintf "[package]\nname = \"app\"\n[dependencies]\na = { path = \"a\", caps = [\"stdout\"] }\nb = { path = \"b\"%s }\n" caps_b);
+      Modules.load_and_check (Filename.concat pdir "two/main.lmn") src
+    in
+    let items, ds, infos = load ", caps = [\"stdout\"]" in
+    let names = List.map (fun (i : Check.fn_info) -> i.name) infos in
+    if ds <> [] then ok "modules-two-private" false (diagnostics ds)
+    else if native_enabled then
+      run_items "modules-two-private" items (function
+        | Ok (code, o, e) ->
+          ok "modules-two-private"
+            (code = 0 && o = "b/util.T { n: 1 } of b \na/util.T { n: 1 } of a 1 b/util.T { n: 1 } of b 1 my json\n")
+            (sprintf "exit %d, stdout %S, stderr %S" code o e)
+        | Error m -> ok "modules-two-private" false m);
+    ok "modules-two-private/names"
+      (List.for_all (fun n -> List.mem n names) [ "a/util.name"; "b/util.name"; "json.mine"; "std/json.stringify" ])
+      (String.concat " " names);
+    ok "modules-two-private/packages"
+      (!Modules.module_pkg = [ ("a", "a"); ("a/util", "a"); ("b", "b"); ("b/util", "b") ])
+      (String.concat " " (List.map (fun (m, p) -> m ^ "=" ^ p) !Modules.module_pkg));
+    let _, ds, _ = load "" in
+    ok "modules-two-private/caps"
+      (codes ds = [ "E0320"; "E0320" ] && List.for_all (fun (d : Diag.t) -> Interp_util.find_sub d.message "dependency `b`" 0 <> None) ds)
+      (diagnostics ds);
+    (* two dependencies in one directory share its modules: one file is one module *)
+    put "two/lib/one.lmn" "use util\n\npub fn make() -> util.T {\n    util.T { n: 7 }\n}\n";
+    put "two/lib/two.lmn" "use util\n\npub fn read(t: util.T) -> Int {\n    t.n\n}\n";
+    put "two/lib/util.lmn" "pub struct T {\n    n: Int,\n}\n";
+    put "two/limen.toml" "[package]\nname = \"app\"\n[dependencies]\none = { path = \"lib\" }\ntwo = { path = \"lib\" }\n";
+    let _, ds, _ = Modules.load_and_check (Filename.concat pdir "two/main.lmn") "use one\nuse two\n\nfn main(root: Root) {\n    root.stdout.print(\"{two.read(one.make())}\")\n}\n" in
+    ok "modules-shared-dir" (ds = []) (diagnostics ds);
+    (* a module only an editor's buffer holds, used by two files *)
+    let dir = Filename.concat pdir "two" in
+    Modules.overlay := [ (Filename.concat dir "unsaved.lmn", "pub fn n() -> Int {\n    1\n}\n"); (Filename.concat dir "other.lmn", "use unsaved\n\npub fn m() -> Int {\n    unsaved.n()\n}\n") ];
+    let _, ds = Modules.load (Filename.concat dir "main.lmn") "use unsaved\nuse other\n\nfn main(root: Root) {\n    root.stdout.print(\"{unsaved.n() + other.m()}\")\n}\n" in
+    Modules.overlay := [];
+    ok "modules-unsaved" (ds = []) (diagnostics ds)
+  end;
+  ok "pkg-named-std" (pkg_codes "[package]\nname = \"app\"\n[dependencies]\nstd = { path = \"../fetch\" }\n" = [ "E0321" ]) "std names the standard library";
   (* a dependency named like a standard library module: the program's `use
      hex` gets the dependency, url gets the standard library's hex, and each
      is checked against its own manifest *)
