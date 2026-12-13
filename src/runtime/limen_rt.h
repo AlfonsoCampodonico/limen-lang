@@ -38,6 +38,14 @@
 #include <string.h>
 #include <limits.h>
 #include <math.h>
+
+/* The length and capacity of a list. Same width as int64_t but a different C
+   type, chosen by what int64_t is (long on Linux, long long on macOS). Type-
+   based alias analysis then knows a store into a List[Int] cannot change a
+   list's len, so a loop that writes one list while reading another keeps the
+   lengths and data pointers in registers instead of reloading them on every
+   iteration. Arithmetic is unchanged: both are 64-bit signed integers. */
+typedef __typeof__(_Generic((int64_t)0, long: (long long)0, default: (long)0)) w_len_t;
 #include <unistd.h>
 #ifndef LIMEN_WASM   /* WebAssembly (WASI) starts no programs and looks up no names */
 #include <spawn.h>
@@ -472,7 +480,7 @@ static inline int64_t w_idx(int64_t i, int64_t n, const char *where) {
 
 /* ---------- lists ---------- */
 
-#define LIMEN_LIST_STRUCT(L, T) struct L { int64_t rc; int64_t len; int64_t cap; T *data; };
+#define LIMEN_LIST_STRUCT(L, T) struct L { int64_t rc; w_len_t len; w_len_t cap; T *data; };
 
 #define LIMEN_LIST_FUNCS(L, T, P)                                                              \
   static void L##_kids(void *o) { L *l = (L *)o; for (int64_t i = 0; i < l->len; i++) P##_drop(l->data[i]); } \
@@ -803,7 +811,12 @@ W_RT L_Int *Str_bytes(WStr *s);
 #define Bytes_hash Str_hash
 W_RT void Bytes_show(WBuf *b, WStr *s, bool top);
 W_RT WStr *Bytes_from_list(L_Int *l, const char *where);
-W_RT int64_t Bytes_at(WStr *s, int64_t i, const char *where);
+__attribute__((noreturn, cold)) W_RT void w_panic_bytes_index(int64_t i, int64_t len, const char *where);
+/* inline: b[i] in a loop is as cheap as a list's element */
+static inline int64_t Bytes_at(WStr *s, int64_t i, const char *where) {
+  if (__builtin_expect(i < 0 || i >= s->len, 0)) w_panic_bytes_index(i, s->len, where);
+  return (int64_t)(unsigned char)s->data[i];
+}
 W_RT WStr *Bytes_of(int64_t v, int64_t n, const char *where);
 /* Bytes that change in place, as lists do: a write first makes the bytes
    the place's own, copying them if anything else holds them (a literal and

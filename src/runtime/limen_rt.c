@@ -719,14 +719,6 @@ W_RT void Bytes_reserve(WStr **p, int64_t n, const char *where) {
   if (n > INT64_MAX - (*p)->len) w_oom();
   Bytes_own(p, (*p)->len + n);
 }
-W_RT int64_t Bytes_at(WStr *s, int64_t i, const char *where) {
-  if (i < 0 || i >= s->len) {
-    char m[LC_MSG_MAX];
-    lc_msg_bytes_index(m, sizeof m, i, s->len);
-    w_panic_c(m, where);
-  }
-  return (int64_t)(unsigned char)s->data[i];
-}
 /* The characters (UTF-8 code points) of a string, each as a string. */
 W_RT L_Str *Str_chars(WStr *s) {
   L_Str *out = L_Str_new(s->len);
