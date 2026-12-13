@@ -36,6 +36,11 @@ cd "$(dirname "$0")/.."
 # the compiler written in Limen here, unless `routed` says to
 LIMEN_COMPILER=ocaml
 export LIMEN_COMPILER
+# and the compiler written in Limen runs every command in full: its
+# front-end stamps (selfhost/stamp.lmn) are off, but where they are what is
+# checked (`stamped`, below)
+LIMEN_STAMP=off
+export LIMEN_STAMP
 dune build ./bin/main.exe ./selfhost/tokdump/tokdump.exe ./selfhost/astdump/astdump.exe ./selfhost/loaddump/loaddump.exe ./selfhost/checkdump/checkdump.exe ./selfhost/irdump/irdump.exe ./selfhost/cdump/cdump.exe
 limen=_build/default/bin/main.exe
 tokdump=$PWD/_build/default/selfhost/tokdump/tokdump.exe
@@ -137,7 +142,7 @@ fi
 tsc() {
   "$out/tsc" --grant "fs=$tsc_grant" \
     --grant env=PWD --grant env=CC --grant env=PATH --grant env=HOME \
-    --grant env=LIMEN_CACHE --grant env=XDG_CACHE_HOME --grant env=DEVELOPER_DIR --grant env=LIMEN_OPENSSL \
+    --grant env=LIMEN_CACHE --grant env=LIMEN_STAMP --grant env=LIMEN_PHASES --grant env=XDG_CACHE_HOME --grant env=DEVELOPER_DIR --grant env=LIMEN_OPENSSL \
     --grant env=LIBRARY_PATH --grant env=CPATH --grant env=C_INCLUDE_PATH --grant env=SDKROOT --grant env=MACOSX_DEPLOYMENT_TARGET \
     --grant "exec=${CC:-cc}" --grant exec=readlink --grant exec=pkg-config \
     -- "$@"
@@ -947,6 +952,305 @@ reg_case "the hosted index, unreachable" plain search
 unset LIMEN_INDEX GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
 echo "$((reg_n - reg_bad))/$reg_n package index cases give the same results"
 [ "$reg_bad" -eq 0 ] || failed=1
+# The front-end stamp is not the default yet, and neither is its check:
+# CHECK_STAMP=1 runs it.
+if [ -n "${CHECK_STAMP:-}" ]; then
+# The front-end stamp (selfhost/stamp.lmn), which only the compiler
+# written in Limen has: what a command said of a program, kept with every
+# input that decided it. A command answered from its stamp must say what
+# the command run in full says, and must not be answered from it once an
+# input has changed. LIMEN_PHASES tells which it was: a run answered from
+# its stamp prints `limen: phase stamp ... (hit ...)` and no `parse` phase.
+#
+# st_run WHO STAMP PHASES DIR ARGS...: the Limen compiler in DIR with
+# LIMEN_STAMP and LIMEN_PHASES so, the cache in $out/stamps: stdout and the
+# status in $out/WHO, stderr in $out/WHO.err, its phase lines in
+# $out/WHO.phases
+st_run() {
+  st_who=$1 st_stamp=$2 st_phases=$3 st_dir=$4
+  shift 4
+  (
+    cd "$st_dir"
+    LIMEN_STAMP=$st_stamp LIMEN_PHASES=$st_phases LIMEN_CACHE="$out/stamps"
+    export LIMEN_STAMP LIMEN_PHASES LIMEN_CACHE
+    tsc "$@"
+  ) > "$out/$st_who" 2> "$out/$st_who.all" && echo "exit 0" >> "$out/$st_who" || echo "exit $?" >> "$out/$st_who"
+  grep '^limen: phase ' "$out/$st_who.all" > "$out/$st_who.phases" || true
+  grep -v '^limen: phase ' "$out/$st_who.all" > "$out/$st_who.err" || true
+}
+# st_same LABEL: got is want, stdout, stderr and status
+st_same() {
+  if cmp -s "$out/want" "$out/got" && cmp -s "$out/want.err" "$out/got.err"; then return 0; fi
+  echo "differs: $1"
+  diff "$out/want" "$out/got" | head -6
+  diff "$out/want.err" "$out/got.err" | head -6
+  return 1
+}
+# st_hit: the last `got` was answered from its stamp, with no front end
+st_hit() {
+  grep -q '^limen: phase stamp .*(hit' "$out/got.phases" && ! grep -qE '^limen: phase (parse|check|cgen)' "$out/got.phases"
+}
+# st_full: the last `got` ran in full
+st_full() {
+  grep -q '^limen: phase parse' "$out/got.phases"
+}
+
+# stamped_check DIR FILE: `check` and `check --json` in full, then writing
+# the stamp, then with the stamp there: the same stdout, stderr and status
+# each time, and a program that checks is answered from its stamp
+stamped_check() {
+  ok=0
+  for args in "check" "check --json"; do
+    rm -rf "$out/stamps"
+    st_run want off "" "$1" $args "$2"
+    st_run got on "" "$1" $args "$2"
+    st_same "$1/$2 ($args, writing the stamp)" || ok=1
+    st_run got on 1 "$1" $args "$2"
+    st_same "$1/$2 ($args, with the stamp)" || ok=1
+    if grep -q '^exit 0$' "$out/want" && ! st_hit; then
+      echo "not answered from its stamp: $1/$2 ($args)"
+      cat "$out/got.phases"
+      ok=1
+    fi
+  done
+  rm -rf "$out/stamps"
+  return $ok
+}
+
+# stamped_build DIR FILE: `build` in full, then writing the stamp, then
+# with the stamp there: the same stdout, stderr and status, and where
+# there is a binary, the binary the build with no stamp made, found
+# without generating C
+stamped_build() {
+  ok=0
+  rm -rf "$out/stamps" "$out/sb0" "$out/sb1" "$out/sb2"
+  st_run want off "" "$1" build "$2" -o "$out/sb0"
+  rm -rf "$out/stamps"
+  st_run got on "" "$1" build "$2" -o "$out/sb1"
+  st_same "$1/$2 (build, writing the stamp)" || ok=1
+  st_run got on 1 "$1" build "$2" -o "$out/sb2"
+  st_same "$1/$2 (build, with the stamp)" || ok=1
+  if [ -f "$out/sb0" ]; then
+    if ! st_hit; then
+      echo "not built from its stamp: $1/$2"
+      cat "$out/got.phases"
+      ok=1
+    fi
+    if ! cmp -s "$out/sb0" "$out/sb1" || ! cmp -s "$out/sb1" "$out/sb2"; then
+      echo "differs: $1/$2 (the binaries)"
+      ok=1
+    fi
+  elif [ -f "$out/sb1" ] || [ -f "$out/sb2" ]; then
+    echo "differs: $1/$2 (a binary only with the stamp)"
+    ok=1
+  fi
+  rm -rf "$out/stamps" "$out/sb0" "$out/sb1" "$out/sb2"
+  return $ok
+}
+
+check "files check the same with a stamp" stamped_check -- $programs
+check "edge cases check the same with a stamp" stamped_check -- $load_cases $check_cases $c_cases
+# every program built costs a run of the C compiler, so a sample, and all
+# of them with CHECK_STAMP_ALL=1
+if [ -n "${CHECK_STAMP_ALL:-}" ]; then
+  check "files build the same with a stamp" stamped_build -- $programs $c_cases
+else
+  check "files build the same with a stamp (a sample; CHECK_STAMP_ALL=1 for all)" stamped_build -- $(echo "$programs" | awk 'NR % 25 == 1') examples/todo_api.lmn selfhost/tests/c/embed/main.lmn
+fi
+
+# Then what must not be answered from a stamp. A package with a module of
+# its own, a dependency, an embedded file and an embedded directory, and a
+# module of the standard library: after each change the command runs in
+# full and says what it says with no stamp, and the run after that is
+# answered from the stamp again.
+st=$out/st
+rm -rf "$st" "$out/stamps"
+mkdir -p "$st/app/assets" "$st/dep"
+printf '[package]\nname = "app"\n\n[dependencies]\ndep = { path = "../dep", caps = [] }\n' > "$st/app/limen.toml"
+printf '[package]\nname = "dep"\n' > "$st/dep/limen.toml"
+printf 'pub fn two() -> Int {\n    2\n}\n' > "$st/dep/dep.lmn"
+printf 'pub fn greeting() -> Str {\n    "hello"\n}\n' > "$st/app/helper.lmn"
+printf 'one\n' > "$st/app/data.txt"
+printf 'a\n' > "$st/app/assets/a.txt"
+cat > "$st/app/main.lmn" <<'LMN'
+use dep
+use helper
+use json
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(helper.greeting())
+    out.write(embed("data.txt"))
+    out.print("{embed_dir("assets").len()} {dep.two()}")
+    out.print(json.encode([1, 2]))
+}
+LMN
+st_n=0 st_bad=0
+# st_case LABEL WANT ARGS...: the command with no stamp and with stamps,
+# which must say the same; WANT is `full` or `hit`, which the run with
+# stamps must have been
+st_case() {
+  st_label=$1 st_want=$2
+  shift 2
+  st_n=$((st_n + 1))
+  mv "$out/stamps" "$out/stamps.kept" 2> /dev/null || true
+  st_run want off "" "$st/app" "$@"
+  rm -rf "$out/stamps"
+  mv "$out/stamps.kept" "$out/stamps" 2> /dev/null || true
+  st_run got on 1 "$st/app" "$@"
+  if ! st_same "the stamp: $st_label"; then
+    st_bad=$((st_bad + 1))
+  elif ! "st_$st_want"; then
+    echo "the stamp: $st_label: not $st_want"
+    cat "$out/got.phases"
+    st_bad=$((st_bad + 1))
+  fi
+}
+# st_changed LABEL: `check` and `build` each run in full once, then from
+# their stamps
+st_changed() {
+  st_case "$1 (check)" full check main.lmn
+  st_case "$1 (check again)" hit check main.lmn
+  st_case "$1 (build)" full build main.lmn -o "$out/st.bin"
+  st_case "$1 (build again)" hit build main.lmn -o "$out/st.bin"
+}
+st_changed "a new program"
+if [ "$("$out/st.bin" --no-sandbox 2>&1)" != "$(printf 'hello\none\n1 2\n[1,2]')" ]; then
+  echo "the stamp: the program built says: $("$out/st.bin" --no-sandbox 2>&1)"
+  st_bad=$((st_bad + 1))
+fi
+printf '// more\n' >> "$st/app/main.lmn"
+st_changed "the main file edited"
+printf 'pub fn greeting() -> Str {\n    "good day"\n}\n' > "$st/app/helper.lmn"
+st_changed "a module edited"
+printf 'pub fn two() -> Int {\n    3\n}\n' > "$st/dep/dep.lmn"
+st_changed "a dependency's file edited"
+printf 'two\n' > "$st/app/data.txt"
+st_changed "an embedded file edited"
+printf 'b\n' > "$st/app/assets/b.txt"
+st_changed "a file added to an embedded directory"
+printf '# a comment\n' >> "$st/app/limen.toml"
+st_changed "limen.toml edited"
+printf '[package]\nname = "dep"\nversion = "2"\n' > "$st/dep/limen.toml"
+st_changed "a dependency's limen.toml edited"
+if [ "$("$out/st.bin" --no-sandbox 2>&1)" != "$(printf 'good day\ntwo\n2 3\n[1,2]')" ]; then
+  echo "the stamp: the program built after the changes says: $("$out/st.bin" --no-sandbox 2>&1)"
+  st_bad=$((st_bad + 1))
+fi
+# a module beside the program comes before the standard library's
+printf 'pub fn encode(x: List[Int]) -> Str {\n    "mine"\n}\n' > "$st/app/json.lmn"
+st_changed "a module that shadows the standard library's"
+if [ "$("$out/st.bin" --no-sandbox 2>&1)" != "$(printf 'good day\ntwo\n2 3\nmine')" ]; then
+  echo "the stamp: the program with its own json says: $("$out/st.bin" --no-sandbox 2>&1)"
+  st_bad=$((st_bad + 1))
+fi
+rm "$st/app/json.lmn"
+st_changed "the shadowing module removed"
+# an error is answered from the stamp too, and mending it is seen
+printf 'pub fn greeting() -> Str {\n    1\n}\n' > "$st/app/helper.lmn"
+st_case "an error" full check main.lmn
+st_case "an error again" hit check main.lmn
+st_case "an error (build)" full build main.lmn -o "$out/st.bin"
+st_case "an error again (build)" hit build main.lmn -o "$out/st.bin"
+printf 'pub fn greeting() -> Str {\n    "good day"\n}\n' > "$st/app/helper.lmn"
+st_changed "the error mended"
+# limen.toml removed: the program is no package any more, and its
+# dependency is not found
+mv "$st/app/limen.toml" "$st/limen.toml.kept"
+st_case "limen.toml removed" full check main.lmn
+st_case "limen.toml removed, again" hit check main.lmn
+mv "$st/limen.toml.kept" "$st/app/limen.toml"
+st_changed "limen.toml back"
+# the flags are part of which stamp it is
+st_case "check --json after check" full check --json main.lmn
+st_case "check --json again" hit check --json main.lmn
+st_case "build --tests after build" full build --tests main.lmn -o "$out/st.bin"
+st_case "build --tests again" hit build --tests main.lmn -o "$out/st.bin"
+# and so is the environment a build depends on: another C compiler (the
+# same one under another name) is another stamp, and another binary
+st_cc=$(command -v "${CC:-cc}")
+ln -s "$st_cc" "$out/st-cc"
+st_n=$((st_n + 2))
+(
+  CC="$out/st-cc"
+  export CC
+  st_run got on 1 "$st/app" build main.lmn -o "$out/st.bin"
+  st_full || { echo "the stamp: another CC: not full"; cat "$out/got.phases"; exit 1; }
+  st_run got on 1 "$st/app" build main.lmn -o "$out/st.bin"
+  st_hit || { echo "the stamp: another CC again: not hit"; cat "$out/got.phases"; exit 1; }
+) || st_bad=$((st_bad + 1))
+st_case "the first CC again" hit build main.lmn -o "$out/st.bin"
+# a binary gone from the cache is built again, whatever the stamp says
+for f in "$out/stamps"/*; do
+  case "$(basename "$f")" in front | git | *.*) ;; *) rm -f "$f" ;; esac
+done
+st_case "the binary gone from the cache" full build main.lmn -o "$out/st.bin"
+st_case "the binary built again" hit build main.lmn -o "$out/st.bin"
+# LIMEN_CACHE=off is no cache and no stamp
+st_n=$((st_n + 1))
+(cd "$st/app" && LIMEN_STAMP=on LIMEN_PHASES=1 LIMEN_CACHE=off && export LIMEN_STAMP LIMEN_PHASES LIMEN_CACHE && tsc check main.lmn) > /dev/null 2> "$out/got.phases" || true
+if ! grep -q '^limen: phase stamp .*(off)' "$out/got.phases" || ! grep -q '^limen: phase parse' "$out/got.phases"; then
+  echo "the stamp: LIMEN_CACHE=off: a stamp was used"
+  st_bad=$((st_bad + 1))
+fi
+# an entry another build of the compiler wrote is not read: every entry
+# rewritten to name another build, the next run is in full
+st_case "before the entries are another compiler's" hit check main.lmn
+st_n=$((st_n + 1))
+if ! python3 -c '
+import sys
+head = b"13:limen front 116:"
+for path in sys.argv[1:]:
+    data = open(path, "rb").read()
+    if not data.startswith(head) or data[len(head) + 16:len(head) + 17] not in b"0123456789":
+        sys.exit(1)
+    open(path, "wb").write(head + b"0123456789abcdef" + data[len(head) + 16:])
+' "$out/stamps/front"/*; then
+  echo "the stamp: an entry does not start with the build that wrote it"
+  st_bad=$((st_bad + 1))
+fi
+st_case "entries another compiler wrote" full check main.lmn
+st_case "the entry written anew" hit check main.lmn
+# and a damaged entry is no entry
+for f in "$out/stamps/front"/*; do
+  printf 'x' > "$f"
+done
+st_case "damaged entries" full check main.lmn
+# the compiler's identity is a digest of its sources (selfhost/identity.lmn),
+# which must name every one of them
+for f in selfhost/*.lmn; do
+  st_n=$((st_n + 1))
+  if ! grep -q "(\"$(basename "$f")\", embed_bytes(\"$(basename "$f")\"))" selfhost/identity.lmn; then
+    echo "selfhost/identity.lmn does not embed $f: a change to it would leave the front-end stamps of the compiler before it standing"
+    st_bad=$((st_bad + 1))
+  fi
+done
+# With CHECK_STAMP_ALL=1, the compiler built again from sources one comment
+# longer: another build, which reads none of the first one's stamps
+if [ -n "${CHECK_STAMP_ALL:-}" ]; then
+  st_n=$((st_n + 2))
+  st_case "before another compiler" hit check main.lmn
+  rm -rf "$out/st-src"
+  mkdir -p "$out/st-src"
+  cp -R selfhost "$out/st-src/selfhost"
+  rm -rf "$out/st-src/selfhost/tests"
+  ln -s "$PWD/src" "$out/st-src/src"
+  printf '// another build\n' >> "$out/st-src/selfhost/paths.lmn"
+  "$limen" build "$out/st-src/selfhost/limen.lmn" -o "$out/tsc2"
+  mv "$out/tsc" "$out/tsc1"
+  mv "$out/tsc2" "$out/tsc"
+  st_run got on 1 "$st/app" check main.lmn
+  st_full || { echo "the stamp: another compiler read the first one's stamp"; cat "$out/got.phases"; st_bad=$((st_bad + 1)); }
+  mv "$out/tsc" "$out/tsc2"
+  mv "$out/tsc1" "$out/tsc"
+  st_run got on 1 "$st/app" check main.lmn
+  st_hit || { echo "the stamp: the first compiler's stamp is gone"; cat "$out/got.phases"; st_bad=$((st_bad + 1)); }
+  rm -rf "$out/st-src" "$out/tsc2"
+fi
+rm -rf "$st" "$out/stamps" "$out/st.bin" "$out/st-cc"
+echo "$((st_n - st_bad))/$st_n front-end stamp cases are answered from the stamp only while nothing changed"
+[ "$st_bad" -eq 0 ] || failed=1
+fi
 # the compiler built to WebAssembly, for the playground, against this one
 if sh dev/wasm/build.sh --probe; then
   if sh dev/wasm/build.sh && LIMEN_TSC="$out/tsc" sh dev/wasm/check.sh; then :; else failed=1; fi

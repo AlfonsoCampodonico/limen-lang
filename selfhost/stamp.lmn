@@ -1,0 +1,388 @@
+// The front-end stamp: what a command said about a program, kept on disk
+// with everything that decided it, so that when none of it has changed
+// `check` says the same again without parsing or checking, and `build`,
+// `run` and `test` go to the binary the build cache holds without
+// generating the C that names it.
+//
+// An entry is a file of the build cache (selfhost/native.lmn),
+//
+//     $LIMEN_CACHE (or the default cache)
+//       front/<key>
+//
+// trimmed as the binaries are: the newest 200 stay, and reading an entry
+// makes it the newest. The key is a digest of what picks the entry without
+// reading the program: which compiler build this is (`identity`), the
+// directory the Fs grants and the working directory, the command and its
+// flags, the main file as the command names it, and the environment
+// variables that decide where things are found (LIMEN_CACHE,
+// XDG_CACHE_HOME and HOME; for a build also CC, LIMEN_OPENSSL and the
+// variables the binary's key includes).
+//
+// The entry holds, first, every input of the front end with what it was:
+//
+//     file     a file that was read (each source file, limen.toml,
+//              limen.lock, a dependency's limen.toml) and a digest of its
+//              text, or that it could not be read
+//     toml     the limen.toml found for the main file, or that there was
+//              none: one created nearer the file is found instead
+//     beside   for each `use NAME`, whether NAME.lmn beside the file that
+//              uses it was the module: a file created there comes before a
+//              dependency and the standard library
+//     same     whether two paths were the same file
+//     dir      an embed root, which is a directory
+//     embed    an embed call, with a digest of what it found: the file's
+//              text, every file of an `embed_dir` with its name, or why it
+//              could not be embedded
+//     tree     a git dependency's directory in the cache and the hash
+//              limen.lock records of it
+//
+// (selfhost/loader.lmn collects them as it loads: Program.inputs.) The
+// standard library is not among them: it is built into the compiler, so
+// the compiler's identity stands for it. Then what the command said: what
+// it wrote to stdout and stderr, the status it ended with if it ended
+// there, and for a build what the build cache keeps the binary as
+// (native.Kept), with the tests `build --for-test` lists.
+//
+// A later run asks every question again: each file is read and digested,
+// each lookup made, each embedded file read. One different answer, an
+// entry that does not read back, an entry another compiler build wrote, a
+// binary that is gone or that a build would no longer make here: the
+// command runs in full and writes the entry anew. Nothing here fails a
+// command: a stamp that cannot be read or written is a stamp not used.
+//
+// Stamps are not the default yet: there is one only when LIMEN_STAMP is
+// `on`, and there is a cache the Fs reaches (LIMEN_CACHE=off turns the
+// whole cache off). Which build the compiler is, it knows from what it
+// was built from (selfhost/identity.lmn). selfhost/check.sh,
+// selfhost/bootstrap.sh and the OCaml tests set LIMEN_STAMP=off, since
+// they are there to run the compiler, not to hear what it said the last
+// time; a compiler started with grants sees the variable only when the
+// Env grants it.
+//
+// The OCaml compiler has none of this: it no longer runs `check` or
+// `build` for anyone.
+use disk
+use embeds
+use gitdeps
+use hash
+use identity
+use loader
+use native
+use paths
+use phases
+
+// What the entries start with; another number when their layout changes.
+fn magic() -> Str {
+    "limen front 1"
+}
+
+// What the stamps need of the surroundings, read once.
+pub struct Config {
+    setting: native.Setting,
+    tm: Option[phases.Timer],
+}
+
+pub fn config(env: Env, place: disk.Place, tm: Option[phases.Timer]) -> Config {
+    Config { setting: native.setting(env, place), tm }
+}
+
+// Where one command on one program keeps its stamp.
+pub struct Slot {
+    fs: Fs,
+    setting: native.Setting,
+    tm: Option[phases.Timer],
+    // the program's main file, as the command names it
+    file: Str,
+    // the entry, a path as the user would write it; None when no stamp is
+    // read or written
+    path: Option[Str],
+    // which compiler build this is
+    identity: Str,
+}
+
+// What a command said, to say again.
+pub struct Entry {
+    // what the front end wrote to stdout and stderr
+    out: Str,
+    err: Str,
+    // the status the command ended with there; None when it went on to
+    // its binary
+    ended: Option[Int],
+    // what the build cache keeps the binary as; None with `ended` None
+    // when there was nothing to build
+    kept: Option[native.Kept],
+    // what else the command needs: the tests `build --for-test` lists
+    extra: List[Str],
+}
+
+// The entry of a command that ended with `code`.
+pub fn ended(out: Str, err: Str, code: Int) -> Entry {
+    Entry { out, err, ended: Some(code), kept: None, extra: [] }
+}
+
+// The slot of `command` with `flags` on the program `file`.
+pub fn slot(self: Config, fs: Fs, command: Str, flags: List[Str], file: Str) -> Slot {
+    let n = self.setting
+    let off = Slot { fs, setting: n, tm: self.tm, file, path: None, identity: "" }
+    // not yet the default: only when asked for
+    if n.var("LIMEN_STAMP") != "on" {
+        return off
+    }
+    let dir = match n.reached_cache(fs) {
+        Some(d) => paths.concat(d, "front"),
+        None => {
+            return off
+        },
+    }
+    let id = identity.digest()
+    let place = n.place
+    let vars = ["LIMEN_CACHE", "XDG_CACHE_HOME", "HOME"] + if command == "check" { [] } else { ["CC", "LIMEN_OPENSSL"] + native.key_vars() }
+    let named = [magic(), id, place.root, place.absolute(place.cwd), command] + flags + ["", file] + vars.map(|v| v + "=" + n.var(v))
+    let key = hash.md5_hex(named.join("\0").to_bytes())
+    { off with path: Some(paths.concat(dir, key)), identity: id }
+}
+
+// A slot that keeps nothing: for a command the stamp leaves out.
+pub fn no_slot(self: Config, fs: Fs, file: Str) -> Slot {
+    Slot { fs, setting: self.setting, tm: self.tm, file, path: None, identity: "" }
+}
+
+// ---------- the entry as text ----------
+
+// Strings as one: each with its length before it, `5:hello`.
+fn pack(parts: List[Str]) -> Str {
+    parts.map(|p| "{p.len()}:{p}").join("")
+}
+
+// The strings `pack` put together; None for anything else.
+fn unpack(s: Str) -> Option[List[Str]] {
+    let b = s.to_bytes()
+    let n = b.len()
+    let mut out: List[Str] = []
+    let mut i = 0
+    while i < n {
+        let mut len = 0
+        let mut digits = 0
+        while i < n && b[i] >= 48 && b[i] <= 57 && digits < 13 {
+            len = len * 10 + (b[i] - 48)
+            i = i + 1
+            digits = digits + 1
+        }
+        if digits == 0 || digits > 12 || i >= n || b[i] != 58 || i + 1 + len > n {
+            return None
+        }
+        out.push(s.slice(i + 1, i + 1 + len))
+        i = i + 1 + len
+    }
+    Some(out)
+}
+
+fn flag(b: Bool) -> Str {
+    if b { "1" } else { "0" }
+}
+
+fn words(e: Entry) -> List[Str] {
+    let code = match e.ended {
+        Some(c) => "{c}",
+        None => "",
+    }
+    [e.out, e.err, code, pack(e.extra)] + match e.kept {
+        Some(k) => [k.key, k.context, flag(k.run), flag(k.tls), pack(k.libs)],
+        None => [],
+    }
+}
+
+fn entry_of(w: List[Str]) -> Option[Entry] {
+    if w.len() != 4 && w.len() != 9 {
+        return None
+    }
+    let extra = match unpack(w[3]) {
+        Some(x) => x,
+        None => {
+            return None
+        },
+    }
+    let ended = if w[2] == "" {
+        None
+    } else {
+        match w[2].parse_int() {
+            Some(c) => Some(c),
+            None => {
+                return None
+            },
+        }
+    }
+    let kept = if w.len() == 9 {
+        match unpack(w[8]) {
+            Some(libs) => Some(native.Kept { key: w[4], context: w[5], run: w[6] == "1", tls: w[7] == "1", libs }),
+            None => {
+                return None
+            },
+        }
+    } else {
+        None
+    }
+    Some(Entry { out: w[0], err: w[1], ended, kept, extra })
+}
+
+// ---------- the inputs ----------
+
+fn digest(text: Str) -> Str {
+    hash.md5_hex(text.to_bytes())
+}
+
+// A digest of what an embed call found.
+fn found_digest(f: embeds.Found) -> Str {
+    match f {
+        Text(t) => "text " + digest(t),
+        Files(found) => {
+            let mut h = hash.md5_new()
+            for (name, text) in found {
+                h = h.update("{name.len()}:{name}{text.len()}:".to_bytes()).update(text.to_bytes())
+            }
+            "files " + h.finish_hex()
+        },
+        Problem(m) => "problem " + digest(m),
+    }
+}
+
+// A digest of the file at `path` (as the loader names it), `-` when it
+// cannot be read.
+fn file_state(self: Slot, path: Str) -> Str {
+    match self.fs.read(self.setting.place.locate(path)) {
+        Ok(text) => digest(text),
+        Err(_) => "-",
+    }
+}
+
+// The hash limen.lock records of a git dependency's files, `-` when they
+// cannot be read.
+fn tree_state(self: Slot, dir: Str) -> Str {
+    match gitdeps.content_hash(self.fs, self.setting.place.locate(dir)) {
+        Ok(h) => h,
+        Err(_) => "-",
+    }
+}
+
+// An input as the entry keeps it: what was asked, and the answer.
+fn record(self: Slot, i: loader.Input) -> List[Str] {
+    match i {
+        Toml(t) => ["toml", flag(t.is_some()), t ?? ""],
+        Lock(toml) => {
+            let lock = paths.concat(paths.dirname(toml), "limen.lock")
+            ["file", lock, self.file_state(lock)]
+        },
+        Tree(dir) => ["tree", dir, self.tree_state(dir)],
+        IsDir(dir) => ["dir", dir],
+        Beside(local, from, here) => ["beside", local, from, flag(here)],
+        Same(a, b, same) => ["same", a, b, flag(same)],
+        Read(path, text) => ["file", path, match text {
+            Some(t) => digest(t),
+            None => "-",
+        }],
+        Embed(file, roots, c) => ["embed", file, c.name, c.path, found_digest(c.found), flag(roots.is_some())] + (roots ?? []),
+    }
+}
+
+// Whether the question a record asks has the answer it had.
+fn holds(self: Slot, r: List[Str]) -> Bool {
+    let (fs, place) = (self.fs, self.setting.place)
+    match r {
+        ["file", path, state] => self.file_state(path) == state,
+        ["toml", some, path] => {
+            let now = loader.find_manifest(fs, place, self.file)
+            flag(now.is_some()) == some && (now ?? "") == path
+        },
+        ["tree", dir, state] => self.tree_state(dir) == state,
+        ["dir", dir] => fs.is_dir(place.locate(dir)),
+        ["beside", local, from, here] => flag(loader.beside(fs, place, local, from)) == here,
+        ["same", a, b, same] => flag(loader.same_file(fs, place, a, b)) == same,
+        ["embed", file, name, path, state, rooted, ..roots] => found_digest(embeds.read(fs, place, file, if rooted == "1" { Some(roots) } else { None }, name, path)) == state,
+        _ => false,
+    }
+}
+
+// ---------- reading and writing ----------
+
+// The entry, when there is one and every input is what it was. With a
+// Timer, the `stamp` phase says which it was: off, miss, unreadable, stale
+// or hit.
+pub fn read(self: Slot) -> Option[Entry] {
+    let t0 = phases.now(self.tm)
+    let (entry, how) = self.lookup()
+    let _ = phases.noted(self.tm, "stamp", t0, how)
+    entry
+}
+
+fn lookup(self: Slot) -> (Option[Entry], Str) {
+    let none: Option[Entry] = None
+    let path = match self.path {
+        Some(p) => self.setting.in_fs(p),
+        None => {
+            return (none, "off")
+        },
+    }
+    let text = match self.fs.read(path) {
+        Ok(t) => t,
+        Err(_) => {
+            return (none, "miss")
+        },
+    }
+    let parts = unpack(text) ?? []
+    if parts.len() != 4 || parts[0] != magic() || parts[1] != self.identity {
+        return (none, "unreadable")
+    }
+    let records = match unpack(parts[2]) {
+        Some(rs) => rs,
+        None => {
+            return (none, "unreadable")
+        },
+    }
+    let entry = match entry_of(unpack(parts[3]) ?? []) {
+        Some(e) => e,
+        None => {
+            return (none, "unreadable")
+        },
+    }
+    for r in records {
+        if !self.holds(unpack(r) ?? []) {
+            return (none, "stale")
+        }
+    }
+    let _ = self.fs.touch(path)
+    (Some(entry), "hit, {records.len()} inputs")
+}
+
+// Keep `e` as what the command said of the loaded program `p`. Nothing
+// is kept of a load that stopped before its inputs were all known.
+pub fn write(self: Slot, p: loader.Program, e: Entry) {
+    let (path, inputs) = match (self.path, p.inputs) {
+        (Some(a), Some(b)) => (a, b),
+        _ => {
+            return
+        },
+    }
+    let t0 = phases.now(self.tm)
+    let (n, fs) = (self.setting, self.fs)
+    // a git dependency's files are its tree's
+    let trees = inputs.flat_map(|i| match i {
+        Tree(dir) => [dir + "/"],
+        _ => [],
+    })
+    let sources = p.files.filter(|s| !s.path.starts_with("<std>") && !trees.any(|t| s.path.starts_with(t))).map(|s| ["file", s.path, digest(s.text)])
+    let records = sources + inputs.map(|i| self.record(i))
+    let text = pack([magic(), self.identity, pack(records.map(pack)), pack(words(e))])
+    let dir = paths.dirname(path)
+    if !n.make_dirs(fs, n.in_fs(dir)) {
+        return
+    }
+    // under a name of its own, then into place in one step; a name with a
+    // dot is not an entry
+    let tmp = path + ".tmp" + digest(text).slice(0, 8)
+    if fs.write(n.in_fs(tmp), text).is_ok() && fs.rename(n.in_fs(tmp), n.in_fs(path)).is_ok() {
+        n.prune(fs, dir)
+    } else {
+        let _ = fs.remove(n.in_fs(tmp))
+    }
+    let _ = phases.noted(self.tm, "stamp", t0, "written, {records.len()} inputs")
+}

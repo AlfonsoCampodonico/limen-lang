@@ -609,6 +609,9 @@ let () = Unix.putenv "SSL_CERT_FILE" (Filename.concat tls_dir "ca.pem")
 let test_cache = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "limen-test-cache-%d" (Unix.getpid ()))
 let () =
   Unix.putenv "LIMEN_CACHE" test_cache;
+  (* and every command runs in full: no front-end stamp (selfhost/stamp.lmn)
+     answers for the compiler written in Limen *)
+  Unix.putenv "LIMEN_STAMP" "off";
   at_exit (fun () -> ignore (Sys.command (Filename.quote_command "rm" [ "-rf"; test_cache ])))
 
 let main_wrap body = "fn main(root: Root) {\n    let out = root.stdout\n" ^ body ^ "\n}\n"

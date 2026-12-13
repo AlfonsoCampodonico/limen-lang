@@ -45,12 +45,14 @@ use native
 use own
 use package
 use paths
+use phases
 use prelude
 use pure
 use registry
 use rename
 use scaffold
 use sources
+use stamp
 use typecheck
 
 fn usage() -> Str {
@@ -99,6 +101,10 @@ struct Ctx {
     // git dependencies: the Exec, the Rand and the cache; whether limen.lock
     // may be written is the command's to say
     git: gitdeps.Git,
+    // says how long each phase takes, when LIMEN_PHASES asks (selfhost/phases.lmn)
+    tm: Option[phases.Timer],
+    // where the front-end stamps are kept (selfhost/stamp.lmn)
+    stamps: stamp.Config,
 }
 
 // The program after the loader, the checker and the capability checks.
@@ -126,7 +132,8 @@ fn main(root: Root) -> Int {
     }
     let var = |name: Str| root.env.get(name) ?? ""
     let git = gitdeps.Git { exec: root.exec, rand: root.rand, limen_cache: var("LIMEN_CACHE"), xdg_cache_home: var("XDG_CACHE_HOME"), home: var("HOME"), write_lock: false }
-    let cx = Ctx { out: root.stdout, err, fs: root.fs, place, git }
+    let tm = phases.timer(root.env, err, root.clock)
+    let cx = Ctx { out: root.stdout, err, fs: root.fs, place, git, tm, stamps: stamp.config(root.env, place, tm) }
     match args {
         ["check", file] => check(cx, file),
         ["caps", ..rest] => {
@@ -325,18 +332,18 @@ fn where_am_i(fs: Fs, env: Env) -> Result[disk.Place, Str] {
 
 // Load and check `file` as the OCaml compiler's Modules.load_and_check
 // does, with the capability checks.
-fn front(fs: Fs, place: disk.Place, file: Str, git: gitdeps.Git) -> Front {
-    checked(fs, place, loader.load(fs, sources.std(), place, file, Some(git)))
+fn front(fs: Fs, place: disk.Place, file: Str, git: gitdeps.Git, tm: Option[phases.Timer]) -> Front {
+    checked(fs, place, loader.load_timed(fs, sources.std(), place, file, Some(git), tm), tm)
 }
 
 // The loaded program `p` checked, as `front` checks it.
-fn checked(fs: Fs, place: disk.Place, p: loader.Program) -> Front {
+fn checked(fs: Fs, place: disk.Place, p: loader.Program, tm: Option[phases.Timer]) -> Front {
     let std = sources.std()
     let methods = std.get("methods.lmn") ?? ""
     if !p.diags.is_empty() {
         return Front { loaded: p, checked: None, files: p.files, errors: p.diags.filter(|d| !d.warning), warnings: p.diags.filter(|d| d.warning), all: p.diags }
     }
-    let c = typecheck.check_program(p.items, p.files, p.next_id, methods, p.forwarders)
+    let c = typecheck.check_program_timed(tm, "check", p.items, p.files, p.next_id, methods, p.forwarders)
     let files = p.files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }, diag.Source { path: "<std>/limen.toml", text: std.get("limen.toml") ?? "" }]
     // `json.encode`, `json.decode`, `yaml.encode`, `yaml.decode`, toml's and the
     // sql module's row conversions get their conversions written once the
@@ -349,6 +356,7 @@ fn checked(fs: Fs, place: disk.Place, p: loader.Program) -> Front {
     // the modules that read rows into structs, in this order
     let rows = ["sql", "postgres"].flat_map(|name| p.std_modules.find(|m| m.1 == name).map(|m| [m.0]) ?? [])
     // the `@encode` and `@decode` functions, checked once the program has
+    let t1 = phases.now(tm)
     let conv = derive.conversions(p.items, c)
     if c.diags.all(|d| d.warning) && !conv.diags.is_empty() {
         let diags = conv.diags.filter(|d| !d.warning) + p.warnings + conv.diags.filter(|d| d.warning) + c.diags.filter(|d| d.warning)
@@ -356,20 +364,26 @@ fn checked(fs: Fs, place: disk.Place, p: loader.Program) -> Front {
     }
     let (p, c) = match json {
         _ if c.diags.all(|d| d.warning) => match derive.expand(json, yaml, toml, rows, proto, grpc, p.items, c, conv.convs) {
-            None => (p, c),
+            None => {
+                let _ = phases.mark(tm, "derive", t1)
+                (p, c)
+            },
             Some(x) if !x.diags.is_empty() => {
                 let diags = x.diags.filter(|d| !d.warning) + p.warnings + x.diags.filter(|d| d.warning) + c.diags.filter(|d| d.warning)
                 let p = { p with items: x.items }
                 return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags }
             },
             Some(x) => {
+                let _ = phases.mark(tm, "derive", t1)
                 let p = { p with items: x.items, next_id: x.next_id }
-                (p, typecheck.check_program(p.items, p.files, p.next_id, methods, p.forwarders))
+                (p, typecheck.check_program_timed(tm, "recheck", p.items, p.files, p.next_id, methods, p.forwarders))
             },
         },
         _ => (p, c),
     }
+    let t2 = phases.now(tm)
     let found = caps.check(fs, place, files, files.len() - 1, p.std_manifest, p.std_modules, p.manifest, p.packages, p.items, c)
+    let _ = phases.mark(tm, "caps", t2)
     // the errors, then the loading warnings, then the checker's
     let diags = found.filter(|d| !d.warning) + p.warnings + found.filter(|d| d.warning)
     Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags }
@@ -383,7 +397,7 @@ fn index_cx(cx: Ctx, env: Env) -> registry.Ctx {
     let (fs, place, git) = (cx.fs, cx.place, cx.git)
     let check = |main: Str| {
         let p = loader.load(fs, sources.std(), place, main, Some(git))
-        let f = checked(fs, place, { p with manifest: None })
+        let f = checked(fs, place, { p with manifest: None }, None)
         if !f.errors.is_empty() {
             return Err(f.errors.map(|d| d.render(f.files)).join(""))
         }
@@ -395,30 +409,30 @@ fn index_cx(cx: Ctx, env: Env) -> registry.Ctx {
 // Load `file`, saying what is wrong with it: the warnings, then (when
 // there are errors) the errors and their count, as bin/main.ml's `load`
 // and `report` print them. None when it cannot go on, with the exit code.
-fn load(err: Stderr, fs: Fs, place: disk.Place, file: Str, git: gitdeps.Git) -> Result[Front, Int] {
-    load_with(err, fs, place, file, false, git)
+fn load(err: Stderr, fs: Fs, place: disk.Place, file: Str, git: gitdeps.Git, tm: Option[phases.Timer]) -> Result[Front, Int] {
+    load_with(err, fs, place, file, false, git, tm)
 }
 
 // `load`, or with `keep` (for --json) with the warnings left in the
 // diagnostics rather than printed.
-fn load_with(err: Stderr, fs: Fs, place: disk.Place, file: Str, keep: Bool, git: gitdeps.Git) -> Result[Front, Int] {
+fn load_with(err: Stderr, fs: Fs, place: disk.Place, file: Str, keep: Bool, git: gitdeps.Git, tm: Option[phases.Timer]) -> Result[Front, Int] {
     if !fs.exists(place.locate(file)) {
         err.print("limen: {file}: No such file or directory")
         return Err(2)
     }
-    let f = front(fs, place, file, git)
+    let f = front(fs, place, file, git, tm)
     if keep {
         return Ok(f)
     }
-    for d in f.warnings {
-        err.write(d.render(f.files) + "\n")
-    }
-    // with warnings and no errors, their count closes them, as `report`
-    // closes errors
-    if f.errors.is_empty() && !f.warnings.is_empty() {
-        err.print(count(f.warnings.len(), "warning"))
-    }
+    err.write(warned(f))
     Ok(f)
+}
+
+// What `load` writes to stderr: the warnings, and with no errors their
+// count, which closes them as `report` closes errors.
+fn warned(f: Front) -> Str {
+    let ws = f.warnings.map(|d| d.render(f.files) + "\n").join("")
+    if f.errors.is_empty() && !f.warnings.is_empty() { ws + count(f.warnings.len(), "warning") + "\n" } else { ws }
 }
 
 // "1 error", "2 warnings"
@@ -429,15 +443,32 @@ fn count(n: Int, what: Str) -> Str {
 // The errors, then their count, with the warnings `load` printed: "2
 // errors, 1 warning".
 fn report(err: Stderr, f: Front) {
-    for d in f.errors {
-        err.write(d.render(f.files) + "\n")
-    }
+    err.write(reported(f))
+}
+
+// What `report` writes.
+fn reported(f: Front) -> Str {
     let w = f.warnings.len()
-    err.print(count(f.errors.len(), "error") + if w > 0 { ", " + count(w, "warning") } else { "" })
+    f.errors.map(|d| d.render(f.files) + "\n").join("") + count(f.errors.len(), "error") + (if w > 0 { ", " + count(w, "warning") } else { "" }) + "\n"
+}
+
+// What a command said the last time, said again (selfhost/stamp.lmn): its
+// output, and the status it ended with.
+fn replay(cx: Ctx, e: stamp.Entry) -> Int {
+    cx.err.write(e.err)
+    cx.out.write(e.out)
+    e.ended ?? 0
 }
 
 fn check(cx: Ctx, file: Str) -> Int {
-    let f = match load(cx.err, cx.fs, cx.place, file, cx.git) {
+    let slot = cx.stamps.slot(cx.fs, "check", [], file)
+    match slot.read() {
+        Some(e) => {
+            return replay(cx, e)
+        },
+        None => {},
+    }
+    let f = match load(cx.err, cx.fs, cx.place, file, cx.git, cx.tm) {
         Ok(f) => f,
         Err(code) => {
             return code
@@ -445,19 +476,19 @@ fn check(cx: Ctx, file: Str) -> Int {
     }
     if !f.errors.is_empty() {
         report(cx.err, f)
+        slot.write(f.loaded, stamp.ended("", warned(f) + reported(f), 1))
         return 1
     }
-    cx.out.print("ok")
-    for l in c_callers(f.loaded.items, f.loaded.packages) {
-        cx.out.print(l)
-    }
+    let said = (["ok"] + c_callers(f.loaded.items, f.loaded.packages)).map(|l| l + "\n").join("")
+    cx.out.write(said)
+    slot.write(f.loaded, stamp.ended(said, warned(f), 0))
     0
 }
 
 // `limen derive FILE`: what the `@derive`s of the file's types wrote
 // (selfhost/deriving.lmn), once the program checks.
 fn derive_cmd(cx: Ctx, file: Str) -> Int {
-    let f = match load(cx.err, cx.fs, cx.place, file, cx.git) {
+    let f = match load(cx.err, cx.fs, cx.place, file, cx.git, cx.tm) {
         Ok(f) => f,
         Err(code) => {
             return code
@@ -473,14 +504,24 @@ fn derive_cmd(cx: Ctx, file: Str) -> Int {
 
 // `check --json`: every diagnostic, warnings included, as JSON on stdout.
 fn check_json(cx: Ctx, file: Str) -> Int {
-    let f = match load_with(cx.err, cx.fs, cx.place, file, true, cx.git) {
+    let slot = cx.stamps.slot(cx.fs, "check", ["--json"], file)
+    match slot.read() {
+        Some(e) => {
+            return replay(cx, e)
+        },
+        None => {},
+    }
+    let f = match load_with(cx.err, cx.fs, cx.place, file, true, cx.git, cx.tm) {
         Ok(f) => f,
         Err(code) => {
             return code
         },
     }
-    cx.out.print(diag.list_to_json(f.all, f.files))
-    if f.errors.is_empty() { 0 } else { 1 }
+    let said = diag.list_to_json(f.all, f.files) + "\n"
+    cx.out.write(said)
+    let code = if f.errors.is_empty() { 0 } else { 1 }
+    slot.write(f.loaded, stamp.ended(said, "", code))
+    code
 }
 
 // Every part of the program that calls C, so it can be reviewed: C code
@@ -548,7 +589,7 @@ fn listed(p: loader.Program, all: Bool, i: typecheck.FnInfo) -> Bool {
 // `caps --json`: what each function can do, the embedded files and the
 // grants, as bin/main.ml's cmd_caps writes them.
 fn caps_json(cx: Ctx, file: Str) -> Int {
-    let f = match load(cx.err, cx.fs, cx.place, file, cx.git) {
+    let f = match load(cx.err, cx.fs, cx.place, file, cx.git, cx.tm) {
         Ok(f) => f,
         Err(code) => {
             return code
@@ -582,7 +623,7 @@ fn caps_json(cx: Ctx, file: Str) -> Int {
 
 fn caps_of(cx: Ctx, file: Str, all: Bool) -> Int {
     let out = cx.out
-    let f = match load(cx.err, cx.fs, cx.place, file, cx.git) {
+    let f = match load(cx.err, cx.fs, cx.place, file, cx.git, cx.tm) {
         Ok(f) => f,
         Err(code) => {
             return code
@@ -738,15 +779,32 @@ struct Built {
 // once there is something to build.
 fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: Str) -> Result[Built, Int] {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
+    let n = native.setting(env, cx.place)
+    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls() }
+    let exe = m.target ?? default_output(file)
+    // an unchanged program's build is found by its stamp, without its C
+    let slot = if stamped(m) { cx.stamps.slot(fs, "build", stamp_flags(m), file) } else { cx.stamps.no_slot(fs, file) }
+    match slot.read() {
+        Some(e) => match again(cx, builder, e, exe) {
+            Some(r) => {
+                return r
+            },
+            None => {},
+        },
+        None => {},
+    }
     // a build writes limen.lock; check and caps only read it
     let mut git = cx.git
     git.write_lock = true
-    let f = load(err, fs, cx.place, file, git)?
+    let f = load(err, fs, cx.place, file, git, cx.tm)?
     if !f.errors.is_empty() {
         if m.json {
-            out.print(diag.list_to_json(f.errors, f.files))
+            let said = diag.list_to_json(f.errors, f.files) + "\n"
+            out.write(said)
+            slot.write(f.loaded, stamp.ended(said, warned(f), 1))
         } else {
             report(err, f)
+            slot.write(f.loaded, stamp.ended("", warned(f) + reported(f), 1))
         }
         return Err(1)
     }
@@ -762,14 +820,17 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
     })
     let listed = if m.for_test { listed_tests(f.loaded.items, m) } else { [] }
     if m.for_test && listed.is_empty() {
+        slot.write(f.loaded, stamp.Entry { out: "", err: warned(f), ended: None, kept: None, extra: [] })
         return Ok(Built { path: "", listed, items: f.loaded.items, files: f.files })
     }
     if m.tests && !m.for_test && !has(|d| d.test.is_some()) {
         out.print("no tests")
+        slot.write(f.loaded, stamp.ended("no tests\n", warned(f), 0))
         return Err(0)
     }
     if !m.tests && !has(|d| d.name == "main") {
         err.print("error: no `main` function")
+        slot.write(f.loaded, stamp.ended("", warned(f) + "error: no `main` function\n", 1))
         return Err(1)
     }
     let c = match f.checked {
@@ -778,13 +839,11 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
             return Err(1)
         },
     }
-    let n = native.setting(env, cx.place)
     if need != "" && !has_cc(fs, cx.place, n) {
         return Err(need_cc(err, n, need))
     }
-    let exe = m.target ?? default_output(file)
     // a development build marks Limen lines in its C
-    let c_text = c_source(c, f.files, sources.runtime(), m.tests, m.dev, m.profile, m.coverage)
+    let c_text = c_source(c, f.files, sources.runtime(), m.tests, m.dev, m.profile, m.coverage, cx.tm)
     if m.emit_c {
         return match fs.write(cx.place.locate(exe + ".c"), c_text) {
             Ok(_) => Err(0),
@@ -794,21 +853,103 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
             },
         }
     }
-    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls() }
+    let t0 = phases.now(cx.tm)
     let made = if m.for_run {
-        builder.run_build(c_text, ffi.libs(c.items), exe, "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}")
+        builder.run_kept(c_text, ffi.libs(c.items), exe, "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}")
     } else {
-        builder.build(c_text, ffi.libs(c.items), exe).map(|_| exe)
+        builder.build_kept(c_text, ffi.libs(c.items), exe).map(|k| (exe, k))
     }
+    let _ = phases.mark(cx.tm, "cc", t0)
     match made {
-        Ok(path) => {
+        Ok((path, kept)) => {
             n.remove_c(fs, exe)
+            // a binary the cache does not keep has no stamp to find it by
+            if kept.is_some() {
+                slot.write(f.loaded, stamp.Entry { out: "", err: warned(f), ended: None, kept, extra: listed.flat_map(listed_words) })
+            }
             Ok(Built { path, listed, items: f.loaded.items, files: f.files })
         },
         Err(msg) => {
             err.write(msg)
             err.print("limen: the C compiler failed (this is a bug in limen)")
             Err(1)
+        },
+    }
+}
+
+// Whether a build like `m` has a front-end stamp (selfhost/stamp.lmn): one
+// whose binary the build cache keeps. `--emit-c` wants the C itself;
+// `--coverage` needs the program for its report; and a development build
+// at `-o` is compiled every time, to keep its debug information.
+fn stamped(m: Mode) -> Bool {
+    !m.emit_c && !m.coverage && (!m.dev || m.for_run)
+}
+
+// The flags of `m` that decide what a build says and makes, for its
+// stamp's key; where the binary goes is not one of them.
+fn stamp_flags(m: Mode) -> List[Str] {
+    let on = |b: Bool, name: Str| if b { [name] } else { [] }
+    on(m.dev, "dev") + on(m.tests, "tests") + on(m.profile, "profile") + on(m.for_run, "for-run") + on(m.for_test, "for-test") + on(m.bench, "bench") + on(m.json, "json") + match m.pattern {
+        Some(t) => ["select", t],
+        None => [],
+    }
+}
+
+// A listed test as the stamp keeps it, and back.
+fn listed_words(t: Listed) -> List[Str] {
+    ["{t.bench}", "{t.index}", "{t.takes_fs}", t.name]
+}
+
+fn listed_of(words: List[Str]) -> Option[List[Listed]] {
+    let mut out: List[Listed] = []
+    let mut i = 0
+    while i + 3 < words.len() {
+        match words[i + 1].parse_int() {
+            Some(index) => out.push(Listed { bench: words[i] == "true", index, takes_fs: words[i + 2] == "true", name: words[i + 3] }),
+            None => {
+                return None
+            },
+        }
+        i = i + 4
+    }
+    if i == words.len() { Some(out) } else { None }
+}
+
+// The build the stamp `e` remembers, done again without the front end:
+// what it said, then its status if it ended there, or its binary from the
+// build cache. None when the binary is not there any more, or is not what
+// a build would make here now: then the build runs in full, and nothing
+// has been said yet.
+fn again(cx: Ctx, builder: native.Builder, e: stamp.Entry, exe: Str) -> Option[Result[Built, Int]] {
+    let listed = match listed_of(e.extra) {
+        Some(l) => l,
+        None => {
+            return None
+        },
+    }
+    let path = match (e.ended, e.kept) {
+        (Some(_), _) | (None, None) => "",
+        (None, Some(k)) => {
+            let t0 = phases.now(cx.tm)
+            let taken = builder.take(k, exe)
+            let _ = phases.mark(cx.tm, "cc", t0)
+            match taken {
+                Some(p) => p,
+                None => {
+                    return None
+                },
+            }
+        },
+    }
+    cx.err.write(e.err)
+    cx.out.write(e.out)
+    match e.ended {
+        Some(code) => Some(Err(code)),
+        None => {
+            if path != "" {
+                builder.setting.remove_c(cx.fs, exe)
+            }
+            Some(Ok(Built { path, listed, items: [], files: [] }))
         },
     }
 }
@@ -905,7 +1046,7 @@ fn lint_cmd(cx: Ctx, files: List[Str], o: LintOpts) -> Int {
             cx.err.print("limen: {file}: No such file or directory")
             return 2
         }
-        let mut f = front(cx.fs, cx.place, file, cx.git)
+        let mut f = front(cx.fs, cx.place, file, cx.git, cx.tm)
         if !f.errors.is_empty() {
             if json {
                 cx.out.print(diag.list_to_json(f.all, f.files))
@@ -1023,7 +1164,7 @@ fn fixed_texts(cx: Ctx, f: Front, fixes: List[Fixing]) -> List[(Str, Str)] {
 fn try_fixes(cx: Ctx, file: Str, f: Front, fixes: List[Fixing]) -> Option[Front] {
     let texts = fixed_texts(cx, f, fixes)
     let written = texts.all(|t| cx.fs.write(t.0, t.1).is_ok())
-    let after = front(cx.fs, cx.place, file, cx.git)
+    let after = front(cx.fs, cx.place, file, cx.git, cx.tm)
     if written && after.errors.is_empty() {
         return Some(after)
     }
@@ -1141,7 +1282,7 @@ fn read_source(fs: Fs, path: Str, file: Str) -> Result[Str, Str] {
 // evaluator cannot run exactly it refuses, with status 2, before
 // anything runs. Its stdout, stderr and status are the program's own.
 fn eval_cmd(cx: Ctx, root: Root, file: Str, args: List[Str]) -> Int {
-    let f = match load_with(cx.err, cx.fs, cx.place, file, true, cx.git) {
+    let f = match load_with(cx.err, cx.fs, cx.place, file, true, cx.git, cx.tm) {
         Ok(f) => f,
         Err(code) => {
             return code
@@ -1183,9 +1324,15 @@ fn eval_cmd(cx: Ctx, root: Root, file: Str, args: List[Str]) -> Int {
 // The program's C, as Native.c_source makes it: lowered (as the test
 // binary, with `tests`), repeated pure calls reused, ownership placed,
 // then C generation.
-fn c_source(c: typecheck.Checked, files: List[diag.Source], runtime: Str, tests: Bool, dev: Bool, profile: Bool, coverage: Bool) -> Str {
+fn c_source(c: typecheck.Checked, files: List[diag.Source], runtime: Str, tests: Bool, dev: Bool, profile: Bool, coverage: Bool, tm: Option[phases.Timer]) -> Str {
+    let t0 = phases.now(tm)
     let (prog, ro) = lower.lower_program(c.prelude, c.items, c.cx, c.state, tests, dev, profile)
-    cgen.program(ro, files, own.program(pure.cse(prog)), runtime, coverage)
+    let t0 = phases.mark(tm, "lower", t0)
+    let prog = own.program(pure.cse(prog))
+    let t0 = phases.mark(tm, "passes", t0)
+    let text = cgen.program(ro, files, prog, runtime, coverage)
+    let _ = phases.mark(tm, "cgen", t0)
+    text
 }
 
 // ---------- run, test, new: what bin/main.ml did ----------

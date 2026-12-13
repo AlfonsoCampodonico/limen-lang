@@ -38,7 +38,7 @@ pub struct Setting {
 }
 
 pub fn setting(env: Env, place: disk.Place) -> Setting {
-    let names = ["CC", "PATH", "LIMEN_CACHE", "XDG_CACHE_HOME", "HOME", "DEVELOPER_DIR", "LIMEN_OPENSSL", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET"]
+    let names = ["CC", "PATH", "LIMEN_CACHE", "XDG_CACHE_HOME", "HOME", "DEVELOPER_DIR", "LIMEN_OPENSSL", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "LIMEN_STAMP"]
     let mut vars: Map[Str, Str] = map()
     for n in names {
         vars[n] = env.get(n) ?? ""
@@ -53,7 +53,7 @@ pub fn tls_marker() -> Str {
 
 // The path in the Fs of `path` as the user wrote it. A grant of `/`
 // reaches every absolute path.
-fn in_fs(self: Setting, path: Str) -> Str {
+pub fn in_fs(self: Setting, path: Str) -> Str {
     if self.place.root == "/" && !paths.is_relative(path) { path.slice(1, path.len()) } else { self.place.locate(path) }
 }
 
@@ -196,9 +196,71 @@ fn compiler_id(self: Builder) -> Str {
     ([first] + behind.filter(|p| known.contains(p)).map(shown)).join("|")
 }
 
+// The variables a key includes.
+pub fn key_vars() -> List[Str] {
+    ["LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "DEVELOPER_DIR"]
+}
+
+// What decides a binary besides its C: which compiler, the variables and
+// the command line.
+fn context(self: Builder, argv: List[Str]) -> Str {
+    let env = key_vars().map(|v| v + "=" + self.setting.var(v))
+    ([self.compiler_id()] + env + argv).join("\0")
+}
+
 fn cache_key(self: Builder, c_text: Str, argv: List[Str]) -> Str {
-    let env = ["LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "DEVELOPER_DIR"].map(|v| v + "=" + self.setting.var(v))
-    hash.md5_hex(([c_text, self.compiler_id()] + env + argv).join("\0").to_bytes())
+    hash.md5_hex((c_text + "\0" + self.context(argv)).to_bytes())
+}
+
+// What a finished build is kept as in the cache, so the front-end stamp
+// (selfhost/stamp.lmn) finds the binary again without the C that named it.
+pub struct Kept {
+    // the entry's name: the binary, or with `run` the development build's
+    // directory without its `.run`
+    key: Str,
+    // what besides the C decided the key (`context`): the binary is the
+    // program's only while this is the same
+    context: Str,
+    run: Bool,
+    // whether the program may use TLS, so it is linked with OpenSSL
+    tls: Bool,
+    // the foreign libraries it links
+    libs: List[Str],
+}
+
+// The binary `k` names, when it is still in the cache and still what a
+// build would make here: a development build's path, where it runs from,
+// or `exe` with the binary copied there. None means build it.
+pub fn take(self: Builder, k: Kept, exe: Str) -> Option[Str] {
+    let (n, fs) = (self.setting, self.fs)
+    let dir = match self.usable_cache() {
+        Some(d) => d,
+        None => {
+            return None
+        },
+    }
+    if k.run {
+        if self.context(["-O0", "-g", "--"] + k.libs) != k.context {
+            return None
+        }
+        let d = paths.concat(dir, k.key + ".run")
+        let program = n.in_fs(paths.concat(d, "program"))
+        if !fs.exists(program) {
+            return None
+        }
+        let _ = fs.touch(n.in_fs(paths.concat(d, "used")))
+        return Some(n.place.absolute(program))
+    }
+    let (cflags, tls_libs) = if k.tls { n.openssl(self.exec) } else { ([], []) }
+    if self.dev || self.context(n.command(false, cflags, tls_libs + link_flags(k.libs), "prog.c", "prog")) != k.context {
+        return None
+    }
+    let cached = paths.concat(dir, k.key)
+    if fs.exists(n.in_fs(cached)) && self.copy(cached, exe) {
+        let _ = fs.touch(n.in_fs(cached))
+        return Some(exe)
+    }
+    None
 }
 
 // Copy binary `from` to `to`, executable, replacing `to` in one step:
@@ -209,7 +271,7 @@ fn copy(self: Builder, from: Str, to: Str) -> Bool {
 }
 
 // Make directory `dir` (a path in the Fs) and those above it.
-fn make_dirs(self: Setting, fs: Fs, dir: Str) -> Bool {
+pub fn make_dirs(self: Setting, fs: Fs, dir: Str) -> Bool {
     if dir == "" || fs.exists(dir) {
         return true
     }
@@ -228,7 +290,7 @@ fn keep() -> Int {
 // Keep the newest binaries; a hit refreshes its time, so this drops the
 // least recently used. Names with a dot are not entries (copies on their
 // way in).
-fn prune(self: Setting, fs: Fs, dir: Str) {
+pub fn prune(self: Setting, fs: Fs, dir: Str) {
     let at = self.in_fs(dir)
     let names = match fs.list(at) {
         Ok(ns) => ns.filter(|n| !n.contains(".")),
@@ -722,8 +784,12 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
 
 // The cache directory, when the Fs reaches it.
 fn usable_cache(self: Builder) -> Option[Str] {
-    match self.setting.cache_dir(self.fs) {
-        Some(d) if paths.is_relative(self.setting.in_fs(d)) => Some(d),
+    self.setting.reached_cache(self.fs)
+}
+
+pub fn reached_cache(self: Setting, fs: Fs) -> Option[Str] {
+    match self.cache_dir(fs) {
+        Some(d) if paths.is_relative(self.in_fs(d)) => Some(d),
         _ => None,
     }
 }
@@ -770,46 +836,57 @@ fn compile(self: Builder, c_text: Str, text: Str, cflags: List[Str], all_libs: L
 }
 
 // Compile `c_text` to `exe` (a path as the user gave it), through the
-// cache. Err holds the compiler's output.
-fn compile_c(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Result[(), Str] {
+// cache. Err holds the compiler's output; Ok, what the cache keeps the
+// binary as, None when it does not keep it.
+fn compile_c(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Result[Option[Kept], Str] {
     let (n, exec, fs) = (self.setting, self.exec, self.fs)
     let (text, cflags, tls_libs) = n.prepare(exec, c_text, self.tls_text)
     let all_libs = tls_libs + link_flags(libs)
     let dir = match n.cache_dir(fs) {
         // only a cache the Fs reaches: outside it, every build compiles
         Some(d) if !paths.is_relative(n.in_fs(d)) => {
-            return self.compile(c_text, text, cflags, all_libs, exe)
+            return self.compile(c_text, text, cflags, all_libs, exe).map(|_| None)
         },
         Some(d) => d,
         None => {
-            return self.compile(c_text, text, cflags, all_libs, exe)
+            return self.compile(c_text, text, cflags, all_libs, exe).map(|_| None)
         },
     }
     // a cached program's debug map names object files that are gone, so a
     // development build links afresh and keeps its debug information
     if self.dev {
-        return self.compile(c_text, text, cflags, all_libs, exe)
+        return self.compile(c_text, text, cflags, all_libs, exe).map(|_| None)
     }
     // the key leaves out where this build's files go
     let shape = n.command(self.dev, cflags, all_libs, "prog.c", "prog")
-    let cached = paths.concat(dir, self.cache_key(text, shape))
+    let context = self.context(shape)
+    let key = hash.md5_hex((text + "\0" + context).to_bytes())
+    let kept = Kept { key, context, run: false, tls: c_text.starts_with(tls_marker()), libs }
+    let cached = paths.concat(dir, key)
     if fs.exists(n.in_fs(cached)) && self.copy(cached, exe) {
         let _ = fs.touch(n.in_fs(cached))
-        return Ok(())
+        return Ok(Some(kept))
     }
     self.compile(c_text, text, cflags, all_libs, exe)?
     if n.make_dirs(fs, n.in_fs(dir)) && self.copy(exe, cached) {
         n.prune(fs, dir)
+        return Ok(Some(kept))
     }
-    Ok(())
+    Ok(None)
 }
 
 // Compile the program's C to `exe`; `libs` are the foreign libraries it
 // links (ffi.libs). A failure most likely means a missing library: then
 // say which ones the program links.
 pub fn build(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Result[(), Str] {
+    self.build_kept(c_text, libs, exe).map(|_| ())
+}
+
+// `build`, giving what the cache keeps the binary as, None when it does
+// not keep it.
+pub fn build_kept(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Result[Option[Kept], Str] {
     match self.compile_c(c_text, libs, exe) {
-        Ok(_) => Ok(()),
+        Ok(k) => Ok(k),
         Err(m) if libs.is_empty() => Err(m),
         Err(m) => Err(m + "limen: the program links foreign libraries ({libs.join(", ")}); check that they are installed where the C compiler finds them\n"),
     }
@@ -839,20 +916,29 @@ fn run_keep() -> Int {
 }
 
 pub fn run_build(self: Builder, c_text: Str, libs: List[Str], fallback: Str, nonce: Str) -> Result[Str, Str] {
+    self.run_kept(c_text, libs, fallback, nonce).map(|r| r.0)
+}
+
+// `run_build`, giving with the program's path what the cache keeps the
+// build as, None when it was built at `fallback`.
+pub fn run_kept(self: Builder, c_text: Str, libs: List[Str], fallback: Str, nonce: Str) -> Result[(Str, Option[Kept]), Str] {
     let (n, fs) = (self.setting, self.fs)
-    let fresh = || self.build(c_text, libs, fallback).map(|_| fallback)
+    let fresh = || self.build(c_text, libs, fallback).map(|_| (fallback, None))
     let dir = match self.usable_cache() {
         Some(d) => d,
         None => {
             return fresh()
         },
     }
-    let key = self.cache_key(c_text, ["-O0", "-g", "--"] + libs) + ".run"
+    let context = self.context(["-O0", "-g", "--"] + libs)
+    let name = hash.md5_hex((c_text + "\0" + context).to_bytes())
+    let kept = Some(Kept { key: name, context, run: true, tls: false, libs })
+    let key = name + ".run"
     let d = paths.concat(dir, key)
     let exe = paths.concat(d, "program")
     if fs.exists(n.in_fs(exe)) {
         let _ = fs.touch(n.in_fs(paths.concat(d, "used")))
-        return Ok(n.place.absolute(n.in_fs(exe)))
+        return Ok((n.place.absolute(n.in_fs(exe)), kept))
     }
     let tmp = paths.concat(dir, "run-" + nonce)
     if !n.make_dirs(fs, n.in_fs(tmp)) {
@@ -870,7 +956,7 @@ pub fn run_build(self: Builder, c_text: Str, libs: List[Str], fallback: Str, non
         gitdeps.remove_all(fs, n.in_fs(tmp))
     }
     n.prune_runs(fs, dir)
-    if fs.exists(n.in_fs(exe)) { Ok(n.place.absolute(n.in_fs(exe))) } else { fresh() }
+    if fs.exists(n.in_fs(exe)) { Ok((n.place.absolute(n.in_fs(exe)), kept)) } else { fresh() }
 }
 
 // Keep the run_keep() development builds last run.

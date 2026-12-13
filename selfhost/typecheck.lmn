@@ -14,6 +14,7 @@ use diag
 use env
 use exhaust
 use ffi
+use phases
 use prelude
 use types
 
@@ -85,6 +86,14 @@ struct Decls {
 // first id free for new expressions, `methods` the text of
 // src/std/methods.lmn, `forwarders` the methods struct embedding added.
 pub fn check_program(items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str]) -> Checked {
+    check_program_timed(None, "check", items, files, next_id, methods, forwarders)
+}
+
+// `check_program`, saying how long its phases took when there is a Timer
+// (selfhost/phases.lmn): `name` is `check`, or `recheck` for the second
+// check of a program.
+pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str]) -> Checked {
+    let t0 = phases.now(tm)
     let prelude_file = files.len()
     let methods_file = prelude_file + 1
     let files = files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }]
@@ -146,6 +155,7 @@ pub fn check_program(items: List[ast.Item], files: List[diag.Source], next_id: I
             check_main(mut st, f.decl, f.sig)
         }
     }
+    let t0 = phases.mark(tm, name + ": declarations", t0)
     // the bodies; the built-in methods written in Limen only when called,
     // with those they call
     let builtin = |f: Fn| f.decl.span.file == methods_file
@@ -165,6 +175,7 @@ pub fn check_program(items: List[ast.Item], files: List[diag.Source], next_id: I
             check_one(cx, mut st, mut ds, f)
         }
     }
+    let t0 = phases.mark(tm, name + ": bodies", t0)
     refuse_compared_params(cx, mut st)
     // forwarders only pass their arguments on; the methods they call are reported
     let reported = sigs.filter(|f| f.decl.test.is_none() && f.decl.span.file != methods_file && f.decl.span.file != prelude_file && !cx.forwarders.contains(f.decl.name))
@@ -234,7 +245,9 @@ pub fn check_program(items: List[ast.Item], files: List[diag.Source], next_id: I
     }
     let infos = reported.map(|f| fn_info(cx, st, f, cond.get(f.decl.name).map(|c| c.0) ?? [], libs.get(f.decl.name) ?? []))
     let rw = st.rewrites
-    Checked { items: items.map(|i| rewritten_item(rw, i)), diags: in_order(cx, st.diags), state: st, infos, cx, prelude: pre.map(|i| rewritten_item(rw, i)) }
+    let done = Checked { items: items.map(|i| rewritten_item(rw, i)), diags: in_order(cx, st.diags), state: st, infos, cx, prelude: pre.map(|i| rewritten_item(rw, i)) }
+    let _ = phases.mark(tm, name + ": summary", t0)
+    done
 }
 
 // The type parameters in a type, added to `acc` in the order met.
