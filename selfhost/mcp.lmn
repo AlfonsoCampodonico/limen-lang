@@ -406,6 +406,11 @@ fn truncate(s: Str) -> Str {
 // `limen ARGS` on the source, in a fresh directory, with a time limit: its
 // exit status (None when it ran out of time), stdout and stderr. A shell
 // keeps the time: it starts the program, and a timer that kills it.
+// LIMEN_NEW_SESSION has that limen start a session of its own, so the whole
+// process group stops with it: the compiler and the program it runs too (the
+// process alone if it has not started its session yet). A signal that ends
+// the shell, from the terminal say, does not reach another session, so the
+// shell stops the group first.
 fn run_cli(sv: Server, args: List[Str], src: Str, timeout: Int) -> (Option[Int], Str, Str) {
     let tmp = sv.env.get("TMPDIR") ?? "/tmp"
     let dir = paths.concat(tmp, "limen-mcp-{sv.rand.int(1, 100000)}-{sv.rand.int(0, 1073741824)}")
@@ -420,10 +425,12 @@ fn run_cli(sv: Server, args: List[Str], src: Str, timeout: Int) -> (Option[Int],
     }
     let limen = sv.env.get("LIMEN_BIN") ?? "limen"
     let script = "t=$1 m=$2 o=$3 e=$4; shift 4
-\"$@\" </dev/null >\"$o\" 2>\"$e\" &
+stop() \{ kill -9 -- \"-$p\" 2>/dev/null || kill -9 \"$p\" 2>/dev/null; }
+LIMEN_NEW_SESSION=1 \"$@\" </dev/null >\"$o\" 2>\"$e\" &
 p=$!
-(sleep \"$t\"; kill -9 \"$p\" 2>/dev/null && : >\"$m\") </dev/null >/dev/null 2>&1 &
+(sleep \"$t\"; stop && : >\"$m\") </dev/null >/dev/null 2>&1 &
 k=$!
+trap 'stop; kill \"$k\" 2>/dev/null; exit 130' HUP INT TERM
 wait \"$p\"
 s=$?
 kill \"$k\" 2>/dev/null
