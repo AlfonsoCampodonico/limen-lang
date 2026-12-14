@@ -901,7 +901,7 @@ W_RT void w_dyn_kids(void *o);
 
 /* ---------- capabilities ---------- */
 
-enum { CAP_ROOT, CAP_NET, CAP_FS, CAP_STDOUT, CAP_CLOCK, CAP_LISTEN, CAP_LISTENER, CAP_CONN, CAP_RAND, CAP_STDIN, CAP_ENV, CAP_EXEC, CAP_FOREIGN, CAP_STDERR, CAP_REVOKER, CAP_SIGNALS };
+enum { CAP_ROOT, CAP_NET, CAP_FS, CAP_STDOUT, CAP_CLOCK, CAP_LISTEN, CAP_LISTENER, CAP_CONN, CAP_RAND, CAP_STDIN, CAP_ENV, CAP_EXEC, CAP_FOREIGN, CAP_STDERR, CAP_REVOKER, CAP_SIGNALS, CAP_UDP_CONN, CAP_UDP_LISTENER, CAP_UDP_PEER };
 typedef struct WCap WCap;
 /* A revocation switch (`x.revocable()`): once `off`, every capability made
    from it, narrowed from those or obtained through them, is withdrawn.
@@ -911,14 +911,15 @@ struct WCap {
   int64_t rc; int kind;
   char **hosts; int nhosts;   /* Net: allowlist entries */
   char *root; bool ro;        /* Fs: realpath of root, NULL = not granted */
-  int fd; int port;           /* Listener, Conn: the socket */
+  int fd; int port;           /* Listener, Conn, UdpConn, UdpListener: the socket */
   int64_t inflight; int closing; /* operations in progress; close requested */
   int reading, writing;          /* a task is in a read (or accept) / a write that has had to wait */
   void *tls;                     /* Listener: its SSL_CTX; Conn: its VTls (NULL for plain TCP) */
   void *client;                  /* Net, and a Conn opened through it: the VTlsClient its TLS clients use (`trusting`, `presenting`, `offering`), NULL for the default */
   char *alpn; int nalpn;         /* Listen: the protocols its TLS listeners agree on (`offering`), in ALPN's wire form, or NULL */
   WRevoke *rv;                   /* the switch that can withdraw it (Revoker: its own), or NULL */
-  WCap *rnext, *rprev;           /* Listener, Conn with a switch: in w_revocable_socks, closed at revoke */
+  void *to;                      /* UdpPeer: its WUdpTo */
+  WCap *rnext, *rprev;           /* a socket with a switch: in w_revocable_socks, closed at revoke */
 };
 W_RT WCap *cap_new(int kind);
 W_RT void w_sock_release_fd(int fd);
@@ -934,7 +935,7 @@ W_RT void Cap_show(WBuf *b, WCap *c, bool top);
 /* ---------- revocation ----------
    `x.revocable()` gives a copy of x tied to a new switch (whose parent is
    x's, so revoking x's withdraws it too) and a Revoker holding the switch.
-   Narrowing keeps the switch, and so do the Listeners and Conns obtained
+   Narrowing keeps the switch, and so do the sockets obtained
    through it; those sit in w_revocable_socks, and revoking closes the ones
    under it as close() does, waking the tasks that wait on them. */
 extern pthread_mutex_t w_rv_lock;
@@ -1003,8 +1004,10 @@ W_RT WIo io_ok(WStr *v);
 W_RT WIo io_ok_ptr(void *p);
 W_RT WIo io_err(int kind, const char *m);
 W_RT void lower_ascii(char *s);
-W_RT bool parse_entry(const char *e, char *host, size_t hn, int *port);
+W_RT bool parse_entry(const char *entry, char *host, size_t hn, int *port, bool *udp);
+W_RT bool w_entry_error(const char *e, char *m, size_t mn);
 W_RT bool net_permits(WCap *n, const char *host, int port);
+W_RT bool net_permits_udp(WCap *n, const char *host, int port);
 W_RT WCap *Cap_net_only(WCap *n, WStr *req_s);
 W_RT int parse_url(const char *u, char *host, size_t hn, int *port, int *is_https, const char **path, char *err, size_t en);
 W_RT WStr *read_fd(int fd);
@@ -1577,6 +1580,23 @@ W_RT WIo Cap_conn_read_until(WCap *c, int64_t at, int64_t ms);
 W_RT WIo Cap_conn_write_until(WCap *c, WStr *s, int64_t at, int64_t ms);
 W_RT WIo Cap_conn_read_within(WCap *c, WCap *clock, int64_t ms);
 W_RT WIo Cap_conn_write_within(WCap *c, WCap *clock, int64_t ms, WStr *s);
+
+/* ---------- UDP ----------
+   A UdpConn is a connected socket: the kernel drops what others send it. A
+   UdpListener hears from anyone, and gives each datagram with a UdpPeer,
+   the only capability to answer its sender, through the listener's socket.
+   One task at a time may wait to receive; any number may send, each
+   datagram whole. */
+typedef struct { WStr *data; WCap *peer; } WDatagram;
+W_RT WIo Cap_net_udp(WCap *n, WStr *addr);
+W_RT WIo Cap_listen_udp(WCap *l, WStr *addr);
+W_RT WIo Cap_udp_recv(WCap *c);                        /* UdpConn: r.val is the datagram */
+W_RT WIo Cap_udp_recv_within(WCap *c, WCap *clock, int64_t ms);
+W_RT WIo Cap_udp_recv_from(WCap *c);                   /* UdpListener: r.ptr is a WDatagram, the caller's to free */
+W_RT WIo Cap_udp_recv_from_within(WCap *c, WCap *clock, int64_t ms);
+W_RT WIo Cap_udp_send(WCap *c, WStr *s);               /* UdpConn or UdpPeer */
+W_RT WStr *Cap_udp_address(WCap *peer);
+W_RT void w_udp_to_free(void *to);
 
 /* ---------- TLS ----------
    On the core in limen_tls.h, pasted ahead of this header (with LIMEN_TLS

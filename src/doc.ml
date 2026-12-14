@@ -283,7 +283,7 @@ let anchor parts = String.concat "-" (List.map (String.map (fun c -> if c = ':' 
    names, strings, numbers and comments, and capabilities in ochre, the one
    colour the design keeps for them. *)
 let cap_types =
-  [ "Root"; "Net"; "Fs"; "Stdout"; "Stderr"; "Clock"; "Listen"; "Listener"; "Conn"; "Rand"; "Stdin"; "Env"; "Exec"; "Foreign"; "Revoker"; "Signals" ]
+  [ "Root"; "Net"; "Fs"; "Stdout"; "Stderr"; "Clock"; "Listen"; "Listener"; "Conn"; "Rand"; "Stdin"; "Env"; "Exec"; "Foreign"; "Revoker"; "Signals"; "UdpConn"; "UdpListener"; "UdpPeer" ]
 
 let keywords =
   [ "pub"; "fn"; "struct"; "enum"; "interface"; "let"; "mut"; "self"; "use"; "dyn"; "if"; "else"; "match"; "for"; "in"; "return"; "true"; "false" ]

@@ -1,0 +1,99 @@
+// A name's IPv4 addresses, asked of a DNS server over UDP.
+// limen run examples/dns_lookup.lmn --grant net=1.1.1.1:53/udp -- example.com
+
+fn main(root: Root) -> Result[(), IoError] {
+    let name = root.args().first() ?? "example.com"
+    // the grant names one server and UDP, so this can reach nothing else
+    let dns = root.net.udp("1.1.1.1:53")?
+    for ip in lookup(dns, root.clock, root.rand, name)? {
+        root.stdout.print(ip)
+    }
+    Ok(())
+}
+
+// Ask up to three times: a datagram, or its answer, may be lost.
+fn lookup(dns: UdpConn, clock: Clock, rand: Rand, name: Str) -> Result[List[Str], IoError] {
+    for _ in 0..<3 {
+        let id = rand.int(0, 65535)
+        dns.send(query(id, name))?
+        match dns.recv_within(clock, 2000) {
+            Ok(reply) => match addresses(reply, id) {
+                Some(found) => {
+                    return Ok(found)
+                },
+                None => {},
+            },
+            Err(_) => {},
+        }
+    }
+    Err(Failed("no answer for {name}"))
+}
+
+// One question, type A: a header of six 16-bit numbers, the name as labels
+// with their lengths, then the type and the class.
+fn query(id: Int, name: Str) -> Bytes {
+    let mut out = bytes([id / 256, id % 256, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+    for label in name.split(".") {
+        out.push(label.len())
+        out.push_all(label.to_bytes())
+    }
+    out.push_all(bytes([0, 0, 1, 0, 1]))
+    out
+}
+
+// The addresses in the answer to query `id`; None when it is malformed, or
+// answers another query.
+fn addresses(reply: Bytes, id: Int) -> Option[List[Str]] {
+    if u16(reply, 0)? != id {
+        return None
+    }
+    let answers = u16(reply, 6)?
+    // past the header and the question
+    let mut at = skip_name(reply, 12)? + 4
+    let mut found: List[Str] = []
+    for _ in 0..<answers {
+        at = skip_name(reply, at)?
+        let kind = u16(reply, at)?
+        let len = u16(reply, at + 8)?
+        at = at + 10
+        if kind == 1 && len == 4 {
+            found.push("{reply.get(at)?}.{reply.get(at + 1)?}.{reply.get(at + 2)?}.{reply.get(at + 3)?}")
+        }
+        at = at + len
+    }
+    Some(found)
+}
+
+fn u16(b: Bytes, at: Int) -> Option[Int] {
+    Some(b.get(at)? * 256 + b.get(at + 1)?)
+}
+
+// Where a name that starts at `at` ends: after its empty label, or after a
+// pointer to the rest of it elsewhere.
+fn skip_name(b: Bytes, at: Int) -> Option[Int] {
+    let mut i = at
+    while b.get(i)? != 0 {
+        if b.get(i)? >= 192 {
+            return Some(i + 2)
+        }
+        i = i + b.get(i)? + 1
+    }
+    Some(i + 1)
+}
+
+test "a question" {
+    assert_eq(query(258, "a.bc"), bytes([1, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 97, 2, 98, 99, 0, 0, 1, 0, 1]))
+}
+
+test "the addresses of an answer" {
+    let question = query(7, "a.bc")
+    let mut reply = question
+    reply[7] = 2
+    // an alias, skipped, and an address; both point at the question's name
+    reply.push_all(bytes([192, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 192, 12]))
+    reply.push_all(bytes([192, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]))
+    assert_eq(addresses(reply, 7), Some(["192.0.2.1"]))
+    assert_eq(addresses(reply, 8), None)
+    assert_eq(addresses(reply.slice(0, reply.len() - 1), 7), None)
+    assert_eq(addresses(bytes([]), 7), None)
+}

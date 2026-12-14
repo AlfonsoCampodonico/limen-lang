@@ -94,7 +94,7 @@ Statements are separated by a newline or `;`. Two statements on one line without
 | `Shared[T]` | a value tasks share, behind a lock | Created with `shared(v)`; read as snapshots, changed by `set` and `update` (section 10). |
 | `Handle` | `{ addr: Int }` | From the prelude: an opaque C pointer, for foreign functions (section 9). |
 | `FileInfo` | `{ size: Int, modified_ms: Int, is_file: Bool, is_dir: Bool }` | From the prelude; returned by `Fs.info`. |
-| `Root`, `Net`, `Fs`, `Stdout`, `Stderr`, `Clock`, `Listen`, `Listener`, `Conn`, `Rand`, `Stdin`, `Env`, `Exec`, `Foreign`, `Signals` | capabilities | Cannot be created by programs; can be passed, returned and stored in struct fields, enum payloads and collections (section 9). |
+| `Root`, `Net`, `Fs`, `Stdout`, `Stderr`, `Clock`, `Listen`, `Listener`, `Conn`, `UdpConn`, `UdpListener`, `UdpPeer`, `Rand`, `Stdin`, `Env`, `Exec`, `Foreign`, `Signals` | capabilities | Cannot be created by programs; can be passed, returned and stored in struct fields, enum payloads and collections (section 9). |
 | user `struct` and `enum` | | Optionally generic (section 4). |
 
 There is no separate character type: a character is a `Str` holding one UTF-8 code point, and its number an `Int`. `s.chars()` gives them as a `List[Str]`, `for c in s.chars() { ... }` visits them, `s.bytes()` gives the bytes (section 11), and the `unicode` module the code points, full case mapping, case folding and the normal forms NFC and NFD (section 19). One type for text keeps the API small; `len()` still counts bytes.
@@ -844,9 +844,9 @@ Memory is managed by reference counting, natively, with no garbage collector: a 
 | `root.signals` | `Signals` | always: being told to stop (section 10) |
 | `root.rand` | `Rand` | always: the operating system's secure generator; `--seed N` makes the numbers repeatable instead, the same in both backends (`bytes` included) |
 | `root.env` | `Env` | only with `--grant env=NAME` (repeatable) or `--grant env=*`; other variables read as `None` |
-| `root.net` | `Net` | only with `--grant net=HOST[:PORT]` (repeatable) or `--grant net=*` |
+| `root.net` | `Net` | only with `--grant net=HOST[:PORT]` (repeatable) or `--grant net=*`; with `/udp` after it, for UDP (section 10) |
 | `root.fs` | `Fs` | only with `--grant fs=DIR` or `--grant fs=DIR:ro` |
-| `root.listen` | `Listen` | only with `--grant listen=HOST[:PORT]` (repeatable) |
+| `root.listen` | `Listen` | only with `--grant listen=HOST[:PORT]` (repeatable); with `/udp` after it, for UDP (section 10) |
 | `root.exec` | `Exec` | only with `--grant exec=PROGRAM` (repeatable), `--grant 'exec=PROGRAM ARGS\|ARGS...'` (that program with arguments starting with one of those, below) or `--grant exec=*` |
 | `root.foreign` | `Foreign` | only with `--grant foreign=LIB` (repeatable, or several at once: `foreign=z,sqlite3`) or `--grant foreign=*`: calls into C libraries |
 
@@ -854,7 +854,7 @@ Memory is managed by reference counting, natively, with no garbage collector: a 
 
 Grants can also be written once in the `[grants]` table of the program's limen.toml (section 18), so they are not retyped every run. `limen run` applies them first and the `--grant` flags add to them; a `--grant fs=...` flag replaces the fs grant, since there is only one. A binary from `limen build` reads only its flags.
 
-An ungranted `Net`, `Fs`, `Listen` or `Exec` still exists, but every operation on it returns `Err(Denied(...))`. An ungranted `Foreign` exists too; calling a foreign function through it panics (`foreign.allows(lib)` checks first). `Listener` and `Conn` are capabilities too: you get them from `Listen.on`, `Listener.accept` and `Net.connect`.
+An ungranted `Net`, `Fs`, `Listen` or `Exec` still exists, but every operation on it returns `Err(Denied(...))`. An ungranted `Foreign` exists too; calling a foreign function through it panics (`foreign.allows(lib)` checks first). `Listener` and `Conn` are capabilities too: you get them from `Listen.on`, `Listener.accept` and `Net.connect`. So are `UdpConn`, `UdpListener` and `UdpPeer`, which come from `Net.udp`, `Listen.udp` and a received datagram.
 
 The rules:
 
@@ -884,7 +884,7 @@ off.revoke()                        // from here on, fs2 and everything made fro
 
 - `off.revoke()` withdraws the copy at once, and everything narrowed from it (`under`, `read_only`, `only`, `only_args`, `trusting`, `presenting`), in every task that holds it. Revoking twice does nothing; `off.is_revoked()` says whether it is revoked, its own switch or one it was made under.
 - After that, an operation with a `Result` gives `Err(Denied("fs: revoked"))` (`net:`, `listen:`, `exec:`); `Fs.exists` and `is_dir` give `false`, `is_read_only` gives `true`; `Env.get` gives `None`, as for a variable that is not granted; `Foreign.allows` gives `false`, and a foreign call or `foreign.copy` through it panics with `foreign: revoked`, as a call into an ungranted library does. Nothing a revoked capability did before is undone.
-- The `Listener`s and `Conn`s obtained through it (`on`, `accept`, `connect`, `connect_tls`) are closed when it is revoked, as `close()` closes them: a task waiting in `accept` or `read` wakes with `Err(Failed("listener is closed"))` or `"connection is closed"`, and so does every later use.
+- The `Listener`s and `Conn`s obtained through it (`on`, `accept`, `connect`, `connect_tls`) are closed when it is revoked, as `close()` closes them: a task waiting in `accept` or `read` wakes with `Err(Failed("listener is closed"))` or `"connection is closed"`, and so does every later use. `UdpConn`s and `UdpListener`s are closed the same way (`"socket is closed"`), and a closed listener's `UdpPeer`s no longer send.
 - A revocable capability can be made revocable again: revoking the outer switch withdraws the inner copy too, not the other way round.
 - `Revoker` is a capability: a function taking one is not pure, and it has no equality, cannot be a map key or `dyn`, and prints as `<Revoker>`. No grant gives one and none is needed: only `revocable()` makes one, and it can only take authority away, so a dependency may take a `Revoker` whatever its `caps` say. `Stdout`, `Stderr`, `Stdin`, `Clock` and `Rand` are not revocable: they are always granted and their operations have no way to fail.
 
@@ -1081,15 +1081,15 @@ What the kernel enforces:
 | --- | --- |
 | Writing files | under the `Fs` directory, unless it is read-only; the temporary directory if `Exec` is granted (Exec keeps a child's stderr there): `TMPDIR`, else on macOS the user's own, else `/tmp`; on macOS with `Exec` the user's own temporary directory (`getconf DARWIN_USER_TEMP_DIR`) too, where `xcrun` and `clang` keep their files whatever `TMPDIR` says, and nothing in it is started; `/dev/null` and the terminal |
 | Reading files | under the `Fs` directory; system locations (`/usr`, `/System`, `/Library`, `/etc`, `/dev`, Homebrew's prefix, ...: libraries, time zones, TLS certificates); the temporary directory with `Exec`. Not home directories, other users' files or anything else |
-| Network | nothing unless `Net` or `Listen` is granted; then any host |
+| Network | nothing unless `Net` or `Listen` is granted; then TCP to and from any host and port, and UDP only with a `/udp` grant: sending to the ports the `net` entries name, or to any port if one names none or if `listen` has a `/udp` entry (a listener answers whoever it hears from), and binding the ports the `listen` entries name, or any if one names none. The kernel sees ports, not hosts. On Linux this takes kernel 7.2, and a program with `Net` or `Listen` may then also send to port 53, since the C library looks names up over UDP itself; on an older kernel UDP is as open as TCP. On macOS a `listen` entry with port 0 lets the process bind any UDP port |
 | Starting programs | only if `Exec` is granted, and then (unless it is granted `*`) only the granted programs' files, resolved through `PATH` when the process starts, and programs in system locations (`/usr`, `/bin`, `/sbin`, `/System`, `/Library`, Homebrew's prefix, `/Applications/Xcode.app` and the developer directory the C compiler comes from, as `DEVELOPER_DIR` or `xcode-select` names it: the whole app bundle it is in, so an Xcode installed under another name (`Xcode-beta.app`) works too, or itself under `/Library/Developer`, and nothing when it is anywhere else; `/usr`, `/bin`, `/sbin`, `/lib`, `/opt` on Linux), which the granted programs may start in turn. Never a file under a directory the program can write (the `Fs` directory unless it is read-only, and the temporary directory), even when that directory lies inside a system location such as Homebrew's prefix, `/usr/local` or `/opt`, unless a grant names that file: on macOS nothing under those directories starts but the granted programs' own files; on Linux, where rules only add rights, a system location that holds one of those directories (or lies inside one) loses execute as a whole, so only the granted programs' files start from it. When a writable `Fs` directory holds system locations (`fs=/`, as the self-hosted compiler is granted), the OS's own program directories still start programs if only root can change them (`/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, `/usr/lib`, `/usr/libexec` and the Command Line Tools' `usr/bin` and `usr/libexec` on macOS; `/usr/bin`, `/usr/sbin`, `/usr/lib*`, `/usr/libexec`, `/bin`, `/sbin`, `/lib*` on Linux): the program is not running as root, nor on Linux with a capability that gets past file permissions (`CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER`, `CAP_SYS_ADMIN`); the directory and every directory above it, on its path as named (where a symbolic link must be root's too) and on its real path, are owned by root, writable by neither group nor others nor (through an ACL) the program; no writable directory lies inside it; and when a writable directory holds it, everything inside it is root's and writable by no one else, or it lies on a file system mounted read-only (macOS's sealed system volume). Whatever cannot be checked (an unreadable directory, another file system inside it, more than 50,000 entries) leaves it unsealed. So nothing an admin can rename (Xcode in `/Applications`) starts programs there. A started program inherits the sandbox: it can read system locations (that developer directory too) and the `Fs` directory, and list (not read) the directories above the current one, which shells need |
 
-What stays in Limen's own checks, not the kernel's: which hosts and ports `Net` and `Listen` allow (the kernel allows all networking once either is granted), which of the programs in system locations `Exec` may run and with which arguments, which variables `Env` shows, `Fs`'s refusal of `..` and absolute paths (the kernel sees only the resolved file), and everything inside the process: C code with the foreign grant can still read and corrupt the program's own memory, and through it every capability the program holds.
+What stays in Limen's own checks, not the kernel's: which hosts and TCP ports `Net` and `Listen` allow (the kernel allows all TCP once either is granted), and which hosts for UDP, which of the programs in system locations `Exec` may run and with which arguments, which variables `Env` shows, `Fs`'s refusal of `..` and absolute paths (the kernel sees only the resolved file), and everything inside the process: C code with the foreign grant can still read and corrupt the program's own memory, and through it every capability the program holds.
 
 How:
 
 - macOS: a sandbox profile (`sandbox_init`), allowing by default and denying the above. It also refuses Apple events and LaunchServices opens, so the program cannot have another application act for it. Mach services stay reachable, as for every process.
-- Linux: Landlock (kernel 5.13 or later) for files, and on kernels with Landlock ABI 4 or later for TCP too, plus a seccomp filter that, without `Net` or `Listen`, allows only Unix sockets and refuses io_uring, and without `Exec` refuses `execve`; it also refuses x32 system calls. It has been run on arm64 Linux (kernel 7.0); on x86-64 it compiles but has not been run on a real kernel.
+- Linux: Landlock (kernel 5.13 or later) for files, on kernels with Landlock ABI 4 or later for TCP, and with ABI 10 (kernel 7.2) for UDP, plus a seccomp filter that, without `Net` or `Listen`, allows only Unix sockets and refuses io_uring, and without `Exec` refuses `execve`; it also refuses x32 system calls. It has been run on arm64 Linux (kernel 7.0, and 7.3 for the UDP rules); on x86-64 it compiles but has not been run on a real kernel.
 - A system without a sandbox (another OS, a Linux kernel without Landlock or seccomp filters, an emulator) runs the program without one, silently, as before. A sandbox that exists but cannot be entered stops the program with a message naming `--no-sandbox`.
 - `limen test` runs native tests in the sandbox too (a test that takes `fs: Fs` gets its temporary directory).
 
@@ -1311,6 +1311,27 @@ fn main(root: Root) -> Result[(), IoError] {
 - `Conn.read()` waits for data and returns what arrived; `""` means the peer closed. `Conn.write(s)` sends all of `s`. Both return `Result`.
 - `close()` on a `Listener` or `Conn` makes any task waiting on it get `Err(Failed("... is closed"))`.
 - One task at a time reads a connection or accepts on a listener, and one writes a connection. A `read` or `accept` that has to wait while another task is already waiting for the same thing, or a `write` that starts while another task's write on that connection is still going, returns `Err(Failed("another task is already reading this connection"))` (or `accepting on this listener`, `writing this connection`) instead of mixing their data; a read or accept that can go on at once is not refused, and a refused write sends nothing. Both backends behave alike.
+
+### UDP
+
+```
+// --grant net=1.1.1.1:53/udp
+let dns = root.net.udp("1.1.1.1:53")?                // a UdpConn
+dns.send(query)?
+let answer = dns.recv_within(root.clock, 2000)?      // Bytes
+
+// --grant listen=0.0.0.0:514/udp
+let l = root.listen.udp("0.0.0.0:514")?              // a UdpListener
+let (data, peer) = l.recv()?                         // (Bytes, UdpPeer)
+peer.send("got {data.len()} bytes".to_bytes())?
+```
+
+- A grant is for UDP when it ends in `/udp`, and for TCP when it does not, `*` included: `net=HOST:PORT/udp`, `net=HOST/udp`, `net=*/udp`, and the same for `listen` and in `[grants]`. A program that needs both protocols has two entries. `net.only("1.1.1.1:53/udp")` narrows to UDP, and `net.only("1.1.1.1:53")` to TCP. Anything else after a `/` is refused before the program runs, as a bad port is; an `only` entry like it grants nothing.
+- `Net.udp("host:port")` gives a `UdpConn`, which speaks to one peer: the kernel drops what anyone else sends it. Connecting sends nothing, so it succeeds whether or not anybody listens there. A name is looked up as for `connect`, and the first address there is a route to is used.
+- `Listen.udp("host:port")` binds; port `0` picks a free port, which `port()` reports, and `[::]` hears IPv6 and IPv4. Each datagram comes with a `UdpPeer`, the capability to answer its sender. Nothing else makes one, so a program with only `Listen` can answer but not call. It can be kept and used from another task, and works until its listener is closed. A sender's address can be forged: before sending a peer much more than it sent, make it prove that it receives.
+- One `send` is one datagram, and one `recv` gives one, whole. An empty datagram is a datagram, not the end of anything. One too large to send (more than 65,507 bytes over IPv4) is an `Err`, and nothing is sent. Datagrams can be lost, doubled or reordered, so a program that needs an answer uses `recv_within` and asks again.
+- When nobody listens at a `UdpConn`'s port, the next `send` or `recv` may give `Err(Failed("Connection refused"))`. The socket stays usable after that, as it does after a deadline.
+- One task at a time waits to receive from a socket; a second one gets `Err(Failed("another task is already receiving on this socket"))`. Any number may send at once. `close()` makes a waiting task, and every later use, get `Err(Failed("socket is closed"))`.
 
 ### TLS
 
@@ -1613,12 +1634,13 @@ fn main(root: Root) {
 | `Signals` | `stop_requested()` | `Chan[()]`, which closes at the first SIGTERM or SIGINT (section 10) |
 | `Env` | `get(name)` | `Option[Str]`; `None` if unset or not granted |
 | `Net` | `get(url)` | `Result[HttpResponse, IoError]`: `status`, `headers` (`Map[Str, Str]`, lowercased names), `body`; http and https (section 10) |
-| `Net` | `only(host)` | `Net`; `host` is `name`, `name:port` or `*` |
+| `Net` | `only(host)` | `Net`; `host` is `name`, `name:port` or `*`, for UDP with `/udp` after it |
 | `Net` | `connect(addr)` | `Result[Conn, IoError]`; `addr` is `host:port` |
 | `Net` | `connect_tls(addr)` | `Result[Conn, IoError]`, a TLS connection whose certificate was verified for `host` |
 | `Net` | `trusting(ca)` | `Result[Net, IoError]`: the same `Net`, whose TLS connections trust only the PEM certificates in `ca` (section 10) |
 | `Net` | `presenting(cert, key)` | `Result[Net, IoError]`: the same `Net`, whose TLS connections present the PEM certificate `cert` with private key `key` when the server asks (section 10) |
 | `Net` | `offering(protocols)` | `Result[Net, IoError]`: the same `Net`, whose TLS connections offer `protocols` (`List[Str]`) by ALPN (section 10) |
+| `Net` | `udp(addr)` | `Result[UdpConn, IoError]` (section 10) |
 | `Exec` | `run(program, args)` | `Result[ProcessOutput, IoError]`: `code`, `stdout`, `stderr` (section 10) |
 | `Exec` | `replace(program, args)` | `Result[(), IoError]`: becomes `program`; returns only when it cannot be started (section 10) |
 | `Exec` | `only(program)` | `Exec`; `program` is a name or `*` |
@@ -1629,6 +1651,7 @@ fn main(root: Root) {
 | `Listen` | `on(addr)` | `Result[Listener, IoError]` |
 | `Listen` | `on_tls(addr, cert, key)` | `Result[Listener, IoError]` whose connections speak TLS; `cert` and `key` are PEM text |
 | `Listen` | `offering(protocols)` | `Result[Listen, IoError]`: the same `Listen`, whose `on_tls` listeners agree by ALPN on the first of `protocols` the client offers (section 10) |
+| `Listen` | `udp(addr)` | `Result[UdpListener, IoError]` (section 10) |
 | `Listener` | `accept()` | `Result[Conn, IoError]` |
 | `Listener` | `port()` | `Int` |
 | `Listener`, `Conn` | `close()` | `()` |
@@ -1636,6 +1659,13 @@ fn main(root: Root) {
 | `Conn` | `write(s)` | `Result[(), IoError]` |
 | `Conn` | `protocol()` | `Str`: the protocol TLS agreed on by ALPN, `""` for none (section 10) |
 | `Conn` | `read_within(clock, ms)`, `write_within(clock, ms, s)` | as `read` and `write`, but `Err(Failed("timed out after MS ms"))` once `ms` milliseconds pass while waiting on the peer; the connection stays usable. The wait is a timer in the scheduler, so it costs about nothing when data is ready |
+| `UdpConn`, `UdpPeer` | `send(data)` | `Result[(), IoError]`; `data` is `Bytes`, sent as one datagram |
+| `UdpConn` | `recv()` | `Result[Bytes, IoError]`: the next datagram |
+| `UdpListener` | `recv()` | `Result[(Bytes, UdpPeer), IoError]`: the next datagram and its sender |
+| `UdpConn`, `UdpListener` | `recv_within(clock, ms)` | as `recv`, with `read_within`'s deadline |
+| `UdpListener` | `port()` | `Int` |
+| `UdpPeer` | `address()` | `Str`: `ip:port` or `[ipv6]:port` |
+| `UdpConn`, `UdpListener` | `close()` | `()` |
 | `Fs` | `read(path)` | `Result[Str, IoError]` |
 | `Fs` | `read_at(path, offset, n)` | `Result[Bytes, IoError]`: up to `n` bytes from `offset`, fewer at the end of the file and none past it, at most 64 MB at a time; for a file larger than memory, a piece at a time (the `stream` module folds over them). The file is opened for each call, so nothing stays open |
 | `Fs` | `write(path, text)` | `Result[(), IoError]` |
@@ -2051,7 +2081,7 @@ roots = ["../assets"]
 - Grants belong to the program being run: only the limen.toml found for the main file is read for them. A dependency's own limen.toml never grants anything, so adding or updating a dependency cannot widen what the program may do. A dependency gets capabilities in exactly one way: your code passes them to it, and only of the kinds its `caps` allow. `[grants]` decides what reaches `main`; `caps` decides which of those may cross into each dependency.
 - `[embed] roots` lists directories, relative to limen.toml, whose files the program's own files may `embed` besides those of its package (section 11). Each must exist and be a directory, links followed (E0321 otherwise). Like grants, they belong to the program: a dependency embeds only its own directory's files, and a dependency whose limen.toml has an `[embed]` table is E0321. Embedding reads files at compile time, not at run time, so a root grants the program nothing when it runs; it only decides what can be built into it.
 - A dependency is a directory holding `NAME.lmn`, plus any modules that file uses from the same directory. It cannot be named `std`, which is the standard library's prefix (E0321).
-- `caps` lists what the dependency may use: `net` (Net and Conn), `listen` (Listen, Listener and Conn), `fs`, `stdout`, `stderr`, `stdin`, `clock`, `rand`, `env`, `exec`, `signals`. The default is none. No dependency can take `Root`, and `caps` cannot give `foreign` (E0321); for a dependency named in `[trust] foreign`, `"foreign=LIB"` (`"foreign=z,sqlite3"`) limits the C libraries it may reach (section 9).
+- `caps` lists what the dependency may use: `net` (Net, Conn and UdpConn), `listen` (Listen, Listener, Conn, UdpListener and UdpPeer), `fs`, `stdout`, `stderr`, `stdin`, `clock`, `rand`, `env`, `exec`, `signals`. The default is none. No dependency can take `Root`, and `caps` cannot give `foreign` (E0321); for a dependency named in `[trust] foreign`, `"foreign=LIB"` (`"foreign=z,sqlite3"`) limits the C libraries it may reach (section 9).
 - `[trust] foreign = ["name", ...]` names the dependencies, and the packages they bring, that may call C: declare foreign blocks and take `Foreign`. Calling C is full trust, since C code is outside every capability check, so it is a separate, explicit list rather than one more cap, and only the program's limen.toml can hold it. An untrusted dependency that calls C is E0320. limen.lock gets a line per trusted dependency that calls C, `foreign NAME LIB,LIB`, written on the first build; when an update makes the dependency declare a library the line does not have, the build stops (E0324) until you review it and delete the line.
 - Limen has no ambient authority, so a function can only use a capability that reaches it as a parameter. The checker therefore knows everything a dependency can ever do from its signatures, and rejects the program (E0320) if a dependency's function takes a capability it was not granted, counting those held by the structs and enums it takes (the note names the field, `through Ctx.fs`). Granting is still only an upper bound: at run time the dependency gets exactly the capabilities you pass it, which can be narrowed with `only` and `under`.
 - A dependency is a local directory (`path`) or a git repository (`git`) at a `tag` or a `commit` (lowercase hex, at least 7 characters). The URL is `https://`, `http://`, `ssh://`, `git://`, `file://` or `user@host:path`. No registry holds the code: the URL is the name of the source, and the package index (below) only points at URLs.

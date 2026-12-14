@@ -4,7 +4,7 @@ let usage =
   {|limen: a small language where I/O needs a capability
 
 usage:
-  limen run FILE [--grant net=HOST[:PORT]|*]... [--grant fs=DIR[:ro]] [--grant listen=HOST:PORT]... [--grant env=NAME|*]... [--grant exec=PROGRAM[ ARGS|ARGS...]|*]... [--grant foreign=LIB[,LIB...]|*]... [--seed N] [--no-sandbox] [-- ARGS...]
+  limen run FILE [--grant net=HOST[:PORT][/udp]|*[/udp]]... [--grant fs=DIR[:ro]] [--grant listen=HOST:PORT[/udp]]... [--grant env=NAME|*]... [--grant exec=PROGRAM[ ARGS|ARGS...]|*]... [--grant foreign=LIB[,LIB...]|*]... [--seed N] [--no-sandbox] [-- ARGS...]
   limen build FILE [-o OUT] [--dev] [--emit-c]
   limen check FILE [--json]
   limen caps FILE [--all] [--json]
