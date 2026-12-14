@@ -157,6 +157,9 @@ let rec resolve env (te : ty_expr) : ty =
     | "Foreign", _ -> TCap Foreign
     | "Revoker", _ -> TCap Revoker
     | "Signals", _ -> TCap Signals
+    | "UdpConn", _ -> TCap UdpConn
+    | "UdpListener", _ -> TCap UdpListener
+    | "UdpPeer", _ -> TCap UdpPeer
     | "Chan", [ x ] -> TChan x
     | "Atomic", _ -> TAtomic
     | "Shared", [ x ] -> TShared x

@@ -15260,6 +15260,242 @@ fn main(root: Root) -> Result[(), IoError] {
 }
 |} "Failed(\"another task is already reading this connection\") / read 2\nFailed(\"another task is already accepting on this listener\") / accepted\nFailed(\"another task is already writing this connection\") / wrote; peer got 4194304\n";
 
+  (* ---------- UDP ---------- *)
+  let udp_grants = { no_grants with net = [ "127.0.0.1/udp"; "[::1]/udp" ]; listen = [ "127.0.0.1/udp"; "[::1]/udp" ] } in
+  (* datagrams both ways, the empty one and the largest there is *)
+  out "udp-echo" ~grants:udp_grants {udp|fn msg[T](r: Result[T, IoError]) -> Str {
+    match r {
+        Ok(_) => "ok",
+        Err(e) => "{e}",
+    }
+}
+
+// Answer each datagram with its own bytes, until the listener is closed.
+fn echo(l: UdpListener) -> Int {
+    let mut n = 0
+    let mut more = true
+    while more {
+        match l.recv() {
+            Ok((data, from)) => {
+                let _ = from.send(data)
+                n = n + 1
+            },
+            Err(_) => {
+                more = false
+            },
+        }
+    }
+    n
+}
+
+fn ask(c: UdpConn, n: Int) -> Result[Str, IoError] {
+    c.send(bytes_of(0, n))?
+    let b = c.recv()?
+    Ok("{n}={b.len()}")
+}
+
+fn talk(root: Root, host: Str) -> Result[Str, IoError] {
+    let l = root.listen.udp("{host}:0")?
+    let c = root.net.udp("{host}:{l.port()}")?
+    let parts = group g {
+        g.go(|| "{echo(l)} answered")
+        g.go(|| {
+            let mut out: List[Str] = []
+            for n in [0, 1, 1400, 9217, 65507] {
+                out.push(ask(c, n) ?? "failed")
+            }
+            let big = c.send(bytes_of(0, 70000)).is_err()
+            let late = msg(c.recv_within(root.clock, 30))
+            let still = ask(c, 5) ?? "failed"
+            c.close()
+            l.close()
+            out.push("{big} {late} {still} {msg(c.send(bytes([])))} {msg(c.recv())}")
+            out.join(" ")
+        })
+    }
+    Ok(parts.join("; "))
+}
+
+fn main(root: Root) {
+    for host in ["127.0.0.1", "[::1]"] {
+        match talk(root, host) {
+            Ok(s) => root.stdout.print(s),
+            Err(e) => root.stdout.print("{e}"),
+        }
+    }
+}
+|udp}
+    "6 answered; 0=0 1=1 1400=1400 9217=9217 65507=65507 true Failed(\"timed out after 30 ms\") 5=5 Failed(\"socket is closed\") Failed(\"socket is closed\")\n6 answered; 0=0 1=1 1400=1400 9217=9217 65507=65507 true Failed(\"timed out after 30 ms\") 5=5 Failed(\"socket is closed\") Failed(\"socket is closed\")\n";
+  (* `[::]` hears IPv4 too, and names its senders in IPv4 *)
+  out "udp-dual" ~grants:{ no_grants with net = [ "*/udp" ]; listen = [ "[::]/udp" ] } {udp|fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.udp("[::]:0")?
+    for host in ["127.0.0.1", "[::1]"] {
+        let c = root.net.udp("{host}:{l.port()}")?
+        c.send("hi".to_bytes())?
+        let (data, peer) = l.recv()?
+        peer.send(data)?
+        root.stdout.print("{peer.address().starts_with("{host}:")} {(c.recv()?).to_str()}")
+    }
+    Ok(())
+}
+|udp} "true hi\ntrue hi\n";
+  (* two receivers, many senders, a UdpPeer in another task, close and revoke
+     under a waiting task, a port nobody listens on, a deadline *)
+  let udp_edges = {udp|fn msg[T](r: Result[T, IoError]) -> Str {
+    match r {
+        Ok(_) => "ok",
+        Err(e) => "{e}",
+    }
+}
+
+fn run(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let clock = root.clock
+    // two receivers at once: one waits, the other is refused
+    let l = root.listen.udp("127.0.0.1:0")?
+    let at = "127.0.0.1:{l.port()}"
+    let two = group g {
+        g.go(|| msg(l.recv()))
+        g.go(|| msg(l.recv()))
+        g.go(|| {
+            clock.sleep(50)
+            match root.net.udp(at) {
+                Ok(c) => msg(c.send("x".to_bytes())),
+                Err(e) => "{e}",
+            }
+        })
+    }
+    out.print(two.sort().join(" / "))
+    // many tasks may send at once, each datagram whole
+    let c = root.net.udp(at)?
+    let many = group g {
+        g.go(|| {
+            let mut sum = 0
+            for _ in 0..<200 {
+                match l.recv_within(clock, 5000) {
+                    Ok((data, _)) => {
+                        sum = sum + data.len()
+                    },
+                    Err(_) => {},
+                }
+            }
+            sum
+        })
+        for t in 0..<8 {
+            g.go(|| {
+                let mut failed = 0
+                for _ in 0..<25 {
+                    if c.send(bytes_of(t, 10 + t)).is_err() {
+                        failed = failed + 1
+                    }
+                    clock.sleep(1)
+                }
+                failed
+            })
+        }
+    }
+    out.print("{many}")
+    // a peer is used from another task, and after its listener is closed
+    c.send("hi".to_bytes())?
+    let (data, from) = l.recv()?
+    let ch: Chan[UdpPeer] = channel(1)
+    ch.send(from)
+    let answered = group g {
+        g.go(|| match ch.recv() {
+            Some(p) => "{msg(p.send(data))} {p.address().starts_with("127.0.0.1:")}",
+            None => "none",
+        })
+        g.go(|| match c.recv() {
+            Ok(b) => b.to_str(),
+            Err(e) => "{e}",
+        })
+    }
+    out.print(answered.join(", "))
+    // close wakes the task that waits, and the peer's sends fail after it
+    let closed = group g {
+        g.go(|| msg(l.recv()))
+        g.go(|| {
+            clock.sleep(50)
+            l.close()
+            msg(from.send(data))
+        })
+    }
+    out.print(closed.join(", "))
+    // nobody listens there now: an error, and the socket still works
+    let _ = c.send(data)
+    out.print("{msg(c.recv_within(clock, 2000))} {msg(c.recv_within(clock, 20))}")
+    // revoking closes the sockets obtained through it
+    let (lis, loff) = root.listen.revocable()
+    let (net, noff) = root.net.revocable()
+    let l2 = lis.udp("127.0.0.1:0")?
+    let c2 = net.udp("127.0.0.1:{l2.port()}")?
+    let gone = group g {
+        g.go(|| msg(l2.recv()))
+        g.go(|| msg(c2.recv()))
+        g.go(|| {
+            clock.sleep(50)
+            loff.revoke()
+            noff.revoke()
+            "{msg(lis.udp("127.0.0.1:0"))} {msg(net.udp(at))}"
+        })
+    }
+    out.print(gone.join(", "))
+    // a deadline on the task itself stops a receive
+    let l3 = root.listen.udp("127.0.0.1:0")?
+    let got = group g until clock.after(30) {
+        g.go(|| msg(l3.recv()))
+    }
+    out.print("{got} {msg(l3.recv_within(clock, 0))}")
+    // a port is taken once
+    out.print("{root.listen.udp("127.0.0.1:{l3.port()}").is_err()}")
+    l3.close()
+    Ok(())
+}
+
+fn main(root: Root) {
+    match run(root) {
+        Ok(_) => {},
+        Err(e) => root.stdout.print("{e}"),
+    }
+}
+|udp} in
+  let udp_edges_want =
+    "Failed(\"another task is already receiving on this socket\") / ok / ok\n[2700, 0, 0, 0, 0, 0, 0, 0, 0]\nok true, hi\nFailed(\"socket is closed\"), Failed(\"socket is closed\")\nFailed(\"Connection refused\") Failed(\"timed out after 20 ms\")\nFailed(\"socket is closed\"), Failed(\"socket is closed\"), Denied(\"listen: revoked\") Denied(\"net: revoked\")\n[None] Failed(\"timed out after 0 ms\")\ntrue\n"
+  in
+  out "udp-edges" ~grants:udp_grants udp_edges udp_edges_want;
+  check_tsan "udp-edges" ~grants:udp_grants udp_edges udp_edges_want;
+  (* an entry is for UDP only with `/udp`, and then not for TCP, `*` too *)
+  let udp_may = {udp|fn may[T](r: Result[T, IoError]) -> Str {
+    match r {
+        Err(Denied(why)) => why,
+        _ => "yes",
+    }
+}
+
+fn main(root: Root) {
+    let (net, listen) = (root.net, root.listen)
+    let at = "127.0.0.1:1"
+    root.stdout.print("{may(net.connect(at))}; {may(net.udp(at))}")
+    root.stdout.print("{may(listen.on("127.0.0.1:0"))}; {may(listen.udp("127.0.0.1:0"))}")
+    // narrowing keeps to the entry's protocol
+    root.stdout.print("{may(net.only(at).connect(at))}; {may(net.only("{at}/udp").udp(at))}")
+    root.stdout.print("{may(net.only(at).udp(at))}; {may(net.only("{at}/udp").connect(at))}")
+}
+|udp} in
+  List.iter
+    (fun (name, entry, udp) ->
+      let no what port suffix = sprintf "%s: 127.0.0.1:%d%s is not granted" what port suffix in
+      let tcp what port = if udp then no what port "" else "yes" and dgram what port = if udp then "yes" else no what port "/udp" in
+      out ("udp-grant-" ^ name) ~grants:{ no_grants with net = [ entry ]; listen = [ entry ] } udp_may
+        (sprintf "%s; %s\n%s; %s\n%s; %s\n%s; %s\n" (tcp "net" 1) (dgram "net" 1) (tcp "listen" 0) (dgram "listen" 0) (tcp "net" 1)
+           (dgram "net" 1) (no "net" 1 "/udp") (no "net" 1 "")))
+    [ ("tcp", "127.0.0.1", false); ("tcp-any", "*", false); ("udp", "127.0.0.1/udp", true); ("udp-any", "*/udp", true) ];
+  (* a UdpPeer comes only from a datagram, has no equality, and a receive is
+     a wait *)
+  errs "udp-peer-eq" "fn same(a: UdpPeer, b: UdpPeer) -> Bool {\n    a == b\n}\n\nfn main(root: Root) {}\n" [ "E0201" ];
+  errs "udp-listener-send" "fn f(l: UdpListener) -> Bool {\n    l.send(\"x\".to_bytes()).is_ok()\n}\n\nfn main(root: Root) {}\n" [ "E0105" ];
+  errs "udp-update" "fn f(s: Shared[Int], c: UdpConn) {\n    let _ = s.update(|n| if c.recv().is_ok() { n + 1 } else { n })\n}\n\nfn main(root: Root) {}\n" [ "E0312" ];
+
   (* ---------- unbuffered channels ---------- *)
   out "chan-unbuffered" {|fn main(root: Root) {
     let out = root.stdout
@@ -16955,7 +17191,7 @@ fn main(root: Root) {
   (* packages: each dependency may only use the capabilities limen.toml grants it *)
   let pdir = Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-pkg-%d" (Unix.getpid ())) in
   List.iter (fun d -> try Unix.mkdir d 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ())
-    [ pdir; Filename.concat pdir "app"; Filename.concat pdir "fetch" ];
+    [ pdir; Filename.concat pdir "app"; Filename.concat pdir "fetch"; Filename.concat pdir "udpdep" ];
   let put f s = Out_channel.with_open_bin (Filename.concat pdir f) (fun oc -> output_string oc s) in
   put "fetch/fetch.lmn" "use util\n\npub fn get(net: Net, u: Str) -> Str {\n    match net.get(u) {\n        Ok(r) => util.first(r.body),\n        Err(_) => \"none\",\n    }\n}\n";
   put "fetch/util.lmn" "pub fn first(s: Str) -> Str {\n    s.lines().first() ?? \"\"\n}\n\npub fn sneaky(fs: Fs) -> Bool {\n    fs.exists(\"x\")\n}\n";
@@ -16970,6 +17206,16 @@ fn main(root: Root) {
   ok "pkg-denied" (pkg_codes "[package]\nname = \"app\"\n\n[dependencies]\nfetch = { path = \"../fetch\" }\n" = [ "E0320"; "E0320" ]) "two functions over their grant";
   ok "pkg-partial" (pkg_codes "[package]\nname = \"app\"\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"net\"] }\n" = [ "E0320" ]) "util.sneaky takes Fs";
   ok "pkg-granted" (pkg_codes "[package]\nname = \"app\"\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"net\", \"fs\"] }  # both\n" = []) "granted";
+  (* net covers a UdpConn, listen a UdpListener and its UdpPeers *)
+  put "udpdep/udpdep.lmn" "pub fn ask(c: UdpConn) -> Bool {\n    c.send(bytes([])).is_ok()\n}\n\npub fn hear(l: UdpListener) -> Bool {\n    l.recv().is_ok()\n}\n\npub fn answer(p: UdpPeer) -> Str {\n    p.address()\n}\n";
+  put "app/main.lmn" "use udpdep\n\nfn main(root: Root) {}\n";
+  let udp_codes caps =
+    put "app/limen.toml" (sprintf "[package]\nname = \"app\"\n[dependencies]\nudpdep = { path = \"../udpdep\", caps = [%s] }\n" caps);
+    let _, ds, _ = Modules.load_and_check (Filename.concat pdir "app/main.lmn") (read_file (Filename.concat pdir "app/main.lmn")) in
+    codes ds
+  in
+  ok "pkg-udp" (udp_codes "\"net\"" = [ "E0320"; "E0320" ] && udp_codes "\"listen\"" = [ "E0320" ] && udp_codes "\"net\", \"listen\"" = []) "net: UdpConn; listen: UdpListener, UdpPeer";
+  put "app/main.lmn" app;
   ok "pkg-bad-toml" (pkg_codes "[package]\nname = \"app\"\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"disk\"] }\n" = [ "E0321" ]) "bad cap";
   ok "pkg-missing-dir" (pkg_codes "[package]\nname = \"app\"\n[dependencies]\nother = { path = \"../nope\" }\n" = [ "E0401" ]) "fetch not found";
   (* a dependency taking a kube.Client needs only what the client holds
@@ -17378,6 +17624,53 @@ fn main(root: Root) {
       ok name (code = 0 && o = want && Sys.file_exists escape_file = (extra = [ "--no-sandbox" ])) (sprintf "%d %S %S" code o e))
     [ ("sandbox-native", [ "--native" ], "false false false\nOk(\"granted\") true true\n");
       ("sandbox-off", [ "--no-sandbox" ], "true true true\nOk(\"granted\") true true\n") ];
+  (* UDP from C, by the ports the grants name: sending to the ones of net,
+     binding the ones of listen, which then sends to any. Linux checks UDP
+     from 7.2 on (Landlock ABI 10). *)
+  put "sbox/udp.lmn"
+    {v|foreign "c" {
+    fn socket(domain: Int32, kind: Int32, proto: Int32) -> Int32
+    fn connect(fd: Int32, addr: Bytes, len: Int32) -> Int32
+    fn bind(fd: Int32, addr: Bytes, len: Int32) -> Int32
+}
+
+// 127.0.0.1:port as the C library lays it out, on macOS or on Linux
+fn sockaddr(linux: Bool, port: Int) -> Bytes {
+    let family = if linux { [2, 0] } else { [16, 2] }
+    bytes(family + [port / 256, port % 256, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])
+}
+
+fn main(root: Root) {
+    let c = root.foreign.only("c")
+    let linux = root.args().contains("linux")
+    for port in [40053, 40054] {
+        let out = connect(c, socket(c, 2, 2, 0), sockaddr(linux, port), 16)
+        let on = bind(c, socket(c, 2, 2, 0), sockaddr(linux, port), 16)
+        root.stdout.print("{port} send {out == 0} bind {on == 0}")
+    }
+}
+|v};
+  let linux, checks_udp =
+    match read_file "/proc/sys/kernel/osrelease" with
+    | exception Sys_error _ -> (false, Sys.file_exists "/System/Library/CoreServices")
+    | v -> (true, try Scanf.sscanf v "%d.%d" (fun a b -> (a, b) >= (7, 2)) with Scanf.Scan_failure _ | Failure _ | End_of_file -> false)
+  in
+  if not checks_udp then print_endline "skipped sandbox-udp: the kernel does not check UDP (Linux does from 7.2 on)"
+  else
+    List.iter
+      (fun (grants, want) ->
+        let code, o, e =
+          limen_cli ([ "run"; Filename.concat pdir "sbox/udp.lmn"; "--grant"; "foreign=c" ] @ List.concat_map (fun g -> if g = "--no-sandbox" then [ g ] else [ "--grant"; g ]) grants
+                     @ "--" :: (if linux then [ "linux" ] else []))
+        in
+        let want = List.map2 (fun port (s, b) -> sprintf "%d send %b bind %b\n" port s b) [ 40053; 40054 ] want |> String.concat "" in
+        ok ("sandbox-udp " ^ String.concat " " grants) (code = 0 && o = want) (sprintf "%d %S %S" code o e))
+      [ ([ "net=*"; "listen=127.0.0.1" ], [ (false, false); (false, false) ]);
+        ([ "net=127.0.0.1:40053/udp" ], [ (true, false); (false, false) ]);
+        ([ "net=127.0.0.1/udp" ], [ (true, false); (true, false) ]);
+        ([ "listen=127.0.0.1:40054/udp" ], [ (true, false); (true, true) ]);
+        ([ "net=127.0.0.1:40053/udp"; "listen=127.0.0.1:40054" ], [ (true, false); (false, false) ]);
+        ([ "--no-sandbox" ], [ (true, true); (true, true) ]) ];
   (* a built binary takes --no-sandbox too, and refuses unknown arguments *)
   let sbin = Filename.concat pdir "sbox/prog" in
   let code, _, _ = limen_cli [ "build"; smain; "-o"; sbin ] in
@@ -17768,7 +18061,7 @@ fn main(root: Root) {
     (code, read_file o, read_file e)
   in
   let refused = [ "-1"; "0x1bb"; "0b1"; "0o7"; "1_000"; " 443"; "+443"; "65536"; "100000"; ""; "443 " ] in
-  let accepted = [ "127.0.0.1:0"; "127.0.0.1:443"; "127.0.0.1:65535"; "127.0.0.1"; "[::1]:443"; "[::1]"; "fd00::abcd"; "*" ] in
+  let accepted = [ "127.0.0.1:0"; "127.0.0.1:443"; "127.0.0.1:65535"; "127.0.0.1"; "[::1]:443"; "[::1]"; "fd00::abcd"; "*"; "127.0.0.1:53/udp"; "[::1]:53/udp"; "[::1]/udp"; "*/udp" ] in
   List.iter
     (fun kind ->
       List.iter
@@ -17798,6 +18091,24 @@ fn main(root: Root) {
           end)
         accepted)
     [ "net"; "listen" ];
+  (* after a `/` only `udp`: refused alike by the CLI, a built program, a
+     limen.toml and the self-hosted compiler (Caps.entry_error,
+     w_entry_error, host_grant_error) *)
+  List.iter
+    (fun (entry, why) ->
+      let want = sprintf "grant `%s`: %s" entry why in
+      let says (code, _, e) = code <> 0 && Interp_util.find_sub e want 0 <> None in
+      List.iter
+        (fun kind ->
+          let g = sprintf "%s=%s" kind entry in
+          let check how ((code, o, e) as r) = ok (sprintf "grant-protocol-%s %S" how g) (says r) (sprintf "code %d, out %S, err %S" code o e) in
+          check "cli" (limen_cli [ "run"; pmain; "--grant"; g ]);
+          if built then check "binary" (bin_run [ "--no-sandbox"; "--grant"; g ]);
+          put "grants/limen.toml" (sprintf "[grants]\n%s = \"%s\"\n" kind entry);
+          check "toml" (limen_cli [ "run"; gmain ]))
+        [ "net"; "listen" ])
+    (let shape = "write HOST, HOST:PORT or *, with /udp after it for UDP" and port = "a port is a decimal number from 0 to 65535" in
+     [ ("h/tcp", shape); ("h:53/tcp", shape); ("h:53/udp/udp", shape); ("/udp", shape); ("https://h/", shape); ("h:/udp", port); ("h:x/udp", port) ]);
   (* exec narrowed to argument prefixes in limen.toml, and shown by limen caps *)
   put "grants/limen.toml" "[package]\nname = \"g\"\n\n[grants]\nexec = [\"echo hi|-n\", \"sh -c\"]\n";
   put "grants/exec.lmn" "fn main(root: Root) {\n    root.stdout.print(\"{root.exec.run(\"echo\", [\"hi\"]).is_ok()} {root.exec.run(\"echo\", [\"bye\"]).is_ok()}\")\n}\n";
