@@ -320,7 +320,8 @@ kubeconfig.
   uses, and what its packages need comes with them, each package at one
   version, the latest anyone asks for (E0325 when that does not fit).
   Only the program grants: `[caps]` in its limen.toml for the packages it
-  does not list. Left: `limen update`, `limen remove` and `limen deps`.
+  does not list. `limen update` takes newer versions and never grants,
+  `limen remove` takes a package out, `limen deps` shows them as a tree.
   In 1.0 a package that uses one it does not list is an error (W0005 now).
 - The self-hosted compiler as the default for `check`, `caps` and `build`,
   shipped as one generated C file, so building Limen needs only a C
