@@ -465,6 +465,7 @@ let rec expr env locals (e : expr) : expr =
     | EStr parts ->
       let parts' = map_same (function SPLit _ as p -> p | SPExpr x as p -> let y = ex x in if y == x then p else SPExpr y) parts in
       if parts' == parts then e.edesc else EStr parts'
+    | EVar _ when e.espan = Prelude.made -> e.edesc (* the prelude's `Some` or `None` *)
     | EVar n ->
       if List.mem n locals then e.edesc
       else (

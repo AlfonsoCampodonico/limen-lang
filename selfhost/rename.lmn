@@ -452,7 +452,8 @@ pub fn expr(mut st: State, cx: Context, locals: List[Str], e: ast.Expr) -> ast.E
             set(e, EStr(out))
         },
         EVar(n) => {
-            if locals.contains(n) {
+            // or the prelude's `Some` or `None`
+            if locals.contains(n) || ast.is_made(e.span) {
                 return e
             }
             match cx.own.get(n) {

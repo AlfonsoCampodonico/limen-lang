@@ -931,7 +931,8 @@ fn if_rest(mut self: F, ind: Int, b: ast.Block, els: Option[ast.Expr]) {
 }
 
 // A condition with a `let`. Its parts are joined by `&&`, so one that binds
-// looser keeps its parentheses, and so does the right side of a `let`.
+// looser keeps its parentheses, and so does the right side of a `let`; those
+// the author wrote around a compound part stay.
 fn conds(mut self: F, ind: Int, cs: List[ast.Cond]) {
     let mut prev = -1
     for c in cs {
@@ -960,7 +961,7 @@ fn cond_part(mut self: F, ind: Int, e: ast.Expr, min: Int) {
     if bare_struct(e) || bare_trailing(self.bs, e) {
         self.head(ind, e)
     } else {
-        self.expr(ind, e, min)
+        self.expr(ind, e, min, true)
     }
 }
 

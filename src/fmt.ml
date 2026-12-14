@@ -560,9 +560,10 @@ and head c ind e =
   if bare_struct e || bare_trailing c e then (add c "("; expr c ind e; add c ")") else expr c ind e
 
 (* A condition with a `let`. Its parts are joined by `&&`, so one that binds
-   looser keeps its parentheses, and so does the right side of a `let`. *)
+   looser keeps its parentheses, and so does the right side of a `let`;
+   those the author wrote around a compound part stay. *)
 and conds c ind cs =
-  let part min e = if bare_struct e || bare_trailing c e then (add c "("; expr c ind e; add c ")") else expr c ind ~min e in
+  let part min e = if bare_struct e || bare_trailing c e then (add c "("; expr c ind e; add c ")") else expr c ind ~min ~keep:true e in
   let lo = function CLet (sp, _, _) -> sp.Span.lo | CExpr e -> e.espan.lo and hi = function CLet (_, _, e) | CExpr e -> e.espan.hi in
   ignore
     (List.fold_left

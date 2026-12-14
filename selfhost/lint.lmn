@@ -562,18 +562,21 @@ fn apart(a: ast.Pat, b: ast.Pat) -> Bool {
 }
 
 // The source of `e` as a part of a condition: in parentheses when its top
-// operator binds looser than `min` (2 for `||`, 4 for `&&`), or when it
-// has a `\{` that would read as the start of the body.
+// operator binds looser than `min` (2 for `||`, 4 for `&&`), when it is an
+// `if` or a `match`, or when it has a `\{` that would read as the start of
+// the body.
 fn part(lt: Lint, e: ast.Expr, min: Int) -> Str {
     let text = source(lt, e.span)
     let loose = match e.desc {
         EBin(Or, a, _) | EPipe(a, _) => a.span.lo == e.span.lo,
         EBin(And, a, _) => min > 4 && a.span.lo == e.span.lo,
+        EIf(..) | EMatch(..) => !text.starts_with("("),
         _ => false,
     }
     let braces = walk.expr(e).any(|x| match x.desc {
         EStruct(n, _, _) => !ast.is_tuple_name(n),
-        EClosure(..) => true,
+        // `f \{ |x| ... }`, not `f(|x| ...)`
+        EClosure(..) => source(lt, x.span).starts_with("\{"),
         _ => false,
     })
     if loose || (braces && !text.starts_with("(")) { "(" + text + ")" } else { text }
@@ -629,6 +632,16 @@ fn if_let(mut lt: Lint, m: ast.Expr, s: ast.Expr, arms: List[ast.Arm]) {
     lt.diags.push(d.fix(if head.contains("\n") { "write `if let`" } else { "write `{head} \{ ... \}`" }, m.span, head + " " + as_block(lt, arm.body)))
 }
 
+// Whether the name at `at` in `p` is a field's too: `x` of `Point \{ x }`.
+fn names_field(p: ast.Pat, at: ast.Span) -> Bool {
+    match p.desc {
+        PVariant(_, _, ps) | PTuple(ps) | PList(ps) | POr(ps) => ps.any(|q| names_field(q, at)),
+        PStruct(_, _, fields, _) => fields.any(|f| (f.span == at && f.pat.span == at) || names_field(f.pat, at)),
+        PAs(q, _, _) => names_field(q, at),
+        _ => false,
+    }
+}
+
 // L0006: `let x = match e \{ P(x) => x, _ => \{ return } }`. `Some(x)` and
 // `Ok(x)` alone are left as they are: `?` and `??` are often better there.
 fn let_else(mut lt: Lint, s: ast.Stmt, name: Str, e: ast.Expr) {
@@ -658,7 +671,8 @@ fn let_else(mut lt: Lint, s: ast.Stmt, name: Str, e: ast.Expr) {
     let d = diag.warning("L0006", { e.span with hi: e.span.lo + 5 }, "this `match` is what `let ... else` says")
     let text = source(lt, arm.pat.span)
     let written = source(lt, at) == inner
-    let shown = if name == inner { text } else { text.slice(0, at.lo - arm.pat.span.lo) + name + text.slice(at.hi - arm.pat.span.lo, text.len()) }
+    let put = if names_field(arm.pat, at) { inner + ": " + name } else { name }
+    let shown = if name == inner { text } else { text.slice(0, at.lo - arm.pat.span.lo) + put + text.slice(at.hi - arm.pat.span.lo, text.len()) }
     if !written || loses_comment(lt, s.span, [value.span, arm.pat.span, rest.body.span]) {
         lt.diags.push(d.note("write `let PATTERN = ... else \{ ... \}`"))
         return

@@ -55,6 +55,21 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
             }
             TStr
         },
+        // the `Some` and `None` the loader makes up, whatever else the
+        // program calls by those names
+        EVar(n) if ast.is_made(e.span) => {
+            let option = st.node(EVar("Option"), e.span)
+            st.rewrite(e, EField(option, n, e.span))
+            ctor_ty(mut st, cx, "Option", n, e.span)
+        },
+        ECall(callee, [body]) if ast.is_made(callee.span) => match st.subst.repr(check_expr(mut st, cx, fx, callee)) {
+            TFn([t], r) => {
+                let bt = check_expr(mut st, cx, fx, body)
+                st.unify_at(body.span, t, bt)
+                r
+            },
+            _ => TErr,
+        },
         EVar(n) => check_var(mut st, cx, fx, e, n, e.span),
         EList(es) => {
             let el = st.fresh()

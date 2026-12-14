@@ -1243,6 +1243,8 @@ type match_form =
   | LetElse (* `let P = e else { ... }` *)
   | LetOnly (* `let P = e` *)
 
+let made_enum () = { edesc = EVar "Option"; espan = Prelude.made; ety = TErr; einst = []; ecallee = None }
+
 let match_form arms =
   let made (sp : Span.t) = sp = Prelude.made in
   match arms with
@@ -1329,6 +1331,15 @@ and check_expr_inner ctx f e : ty =
           | None -> ()))
       parts;
     TStr
+  (* the `Some` and `None` the loader makes up, whatever else the program
+     calls by those names *)
+  | EVar n when e.espan = Prelude.made ->
+    e.edesc <- EField (made_enum (), n, e.espan);
+    ctor_ty ctx "Option" n e.espan
+  | ECall (callee, [ body ]) when callee.espan = Prelude.made -> (
+    match repr (check_expr ctx f callee) with
+    | TFn ([ t ], r) -> unify_at ctx body.espan t (check_expr ctx f body); r
+    | _ -> TErr)
   | EVar n -> check_var ctx f e n e.espan
   | EList es ->
     let el = fresh () in
@@ -1477,7 +1488,7 @@ and expect ctx f e want =
   | EMatch (s, arms), _ when match_form arms <> Condition true -> e.ety <- check_match ~want ctx f s arms e.espan
   (* a chain's body, `Some(body)` made up by the loader: the expected type
      reaches the body as it does an `if`'s *)
-  | ECall (({ edesc = EVar "Some"; espan; _ } as callee), [ body ]), TNamed ("Option", [ t ]) when espan = Prelude.made ->
+  | ECall (callee, [ body ]), TNamed ("Option", [ t ]) when callee.espan = Prelude.made ->
     (match repr (check_expr ctx f callee) with TFn (_, r) -> unify r want | _ -> ());
     expect ctx f body t;
     e.ety <- want
