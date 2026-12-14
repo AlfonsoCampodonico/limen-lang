@@ -78,7 +78,7 @@ extern int64_t w_allocs;  /* allocations ever made: `limen test --bench` reports
    capture by value, and anything another task can see is shared first), so
    on a panic the boundary frees everything still on its list, by kind:
    lists their data, maps their tables, sockets their descriptors. */
-typedef struct WHdr { struct WHdr *prev, *next; int64_t kind; void (*kids)(void *); } WHdr;
+typedef struct WHdr { struct WHdr *prev, *next; int32_t kind, size_class; void (*kids)(void *); } WHdr;
 /* kids: drops what the object refers to, without freeing the object; used
    when a panic abandons it. */
 enum { WK_BUF, WK_PLAIN, WK_LIST, WK_MAP, WK_CAP, WK_CHAN, WK_GROUP };
@@ -104,10 +104,10 @@ static inline void w_hdr_unlink(WHdr *h) {
 static inline void w_hdr_link(WHdr *list, WHdr *h) {
   h->next = list->next; h->prev = list; list->next->prev = h; list->next = h;
 }
-W_RT void *w_alloc_k(size_t n, int kind);
+W_TLS_FN void *w_alloc_k(size_t n, int kind);
 static inline void w_set_kids(void *o, void (*k)(void *)) { ((WHdr *)o - 1)->kids = k; }
 W_RT void *w_alloc(size_t n);
-W_RT void w_free(void *p);
+W_TLS_FN void w_free(void *p);
 /* Free an object whose count has reached zero: drop what it refers to
    (its kids function), then free it, by kind. Dropping a child that dies
    too does not recurse: the child is queued and the outermost call frees

@@ -3,27 +3,103 @@
    the program's pieces when the runtime is an object. */
 int64_t w_live;
 int64_t w_allocs;
-W_RT void *w_alloc_k(size_t n, int kind) {
-  WHdr *h = (WHdr *)malloc(sizeof(WHdr) + (n ? n : 1));
-  if (!h) { fputs("panic: out of memory\n", stderr); exit(1); }
-  h->prev = h->next = NULL; h->kind = kind; h->kids = NULL;
+/* The work stacks of w_share, w_eq, w_show, w_cmp and w_hash (limen_rt.h).
+   Each grows as needed and is given back when a large one empties, or when
+   the thread ends: they hang off one block of the thread's, which is also
+   the value of a pthread key, so the key's destructor frees them without
+   reading thread-local variables (not safe in a destructor on Darwin). */
+/* Small blocks are kept when freed, for the thread's next allocation of
+   their size: most programs that work on trees and lists spend more on
+   malloc and free than on anything else. A block's class is its size in
+   steps of 16 bytes, the header included, or 0 when it is too large to
+   keep. Each is an ordinary malloc block, so it does not matter which
+   thread frees it, and what a thread keeps is bounded (W_POOL_KEEP bytes of
+   each class) and given back when the thread ends. The sanitizers see every
+   allocation: with them nothing is kept. */
+#define W_POOL_CLASSES 32
+#define W_POOL_KEEP 65536
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define W_POOL_ON 0
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#define W_POOL_ON 0
+#endif
+#endif
+#ifndef W_POOL_ON
+#define W_POOL_ON 1
+#endif
+typedef struct { void (*kids)(void *); void *o; } WShareItem;
+typedef struct { WEqFn f; void *a, *b; int64_t i; } WEqItem;
+/* f == NULL: i bytes of text, on top of the text stack */
+typedef struct { WShowFn f; void *v; int64_t i, pos; } WShowItem;
+/* f == NULL: an answer found ahead of time, i (w_cmp_res) */
+typedef struct { WCmpFn f; void *a, *b; int64_t i; } WCmpItem;
+/* A fresh part, or (wait) a call waiting at part i, with h the hash before
+   that part's */
+typedef struct { WHashFn f; void *o; int64_t i; uint64_t h; int wait; } WHashItem;
+typedef struct {
+  WShareItem *sh; WEqItem *eq; WShowItem *show, *show_tmp; char *text; WCmpItem *cmp; WHashItem *hash;
+  int64_t sh_cap, eq_cap, show_cap, show_tmp_cap, text_cap, cmp_cap, hash_cap;
+  char *buf_spare; int64_t buf_spare_cap;   /* a WBuf's block, kept for the next buf_init */
+  WHdr *pool[W_POOL_CLASSES + 1]; int32_t pool_n[W_POOL_CLASSES + 1];   /* freed blocks, see w_alloc_k */
+} WStacks;
+static __thread WStacks *w_stk;
+static pthread_key_t w_stacks_key;
+static pthread_once_t w_stacks_once = PTHREAD_ONCE_INIT;
+/* w_stk still points at the block after this has freed it; nothing reads
+   it then, since the thread is ending and runs no more Limen code */
+static void w_stacks_free(void *p) {
+  WStacks *s = (WStacks *)p;
+  free(s->sh); free(s->eq); free(s->show); free(s->show_tmp); free(s->text); free(s->cmp); free(s->hash);
+  free(s->buf_spare);
+  for (int c = 1; c <= W_POOL_CLASSES; c++)
+    for (WHdr *h = s->pool[c], *n; h; h = n) { n = h->next; free(h); }
+  free(s);
+}
+static void w_stacks_key_new(void) { pthread_key_create(&w_stacks_key, w_stacks_free); }
+__attribute__((noinline)) static WStacks *w_stk_new(void) {
+  WStacks *s = (WStacks *)calloc(1, sizeof *s);
+  if (!s) w_oom();
+  pthread_once(&w_stacks_once, w_stacks_key_new);
+  pthread_setspecific(w_stacks_key, s);
+  w_stk = s;
+  return s;
+}
+static inline WStacks *w_stk_get(void) { return __builtin_expect(w_stk != NULL, 1) ? w_stk : w_stk_new(); }
+static inline size_t w_pool_class(size_t size) { return W_POOL_ON && size <= W_POOL_CLASSES * 16 ? (size + 15) / 16 : 0; }
+/* Never inlined, like everything that reads the thread's variables. */
+W_TLS_FN void *w_alloc_k(size_t n, int kind) {
+  if (n > SIZE_MAX - sizeof(WHdr)) w_oom();
+  size_t size = sizeof(WHdr) + (n ? n : 1), c = w_pool_class(size);
+  WHdr *h;
+  WStacks *s;
+  if (c && (h = (s = w_stk_get())->pool[c])) { s->pool[c] = h->next; s->pool_n[c]--; }
+  else {
+    h = (WHdr *)malloc(c ? c * 16 : size);
+    if (!h) w_oom();
+  }
+  h->prev = h->next = NULL; h->kind = kind; h->size_class = (int32_t)c; h->kids = NULL;
   __atomic_fetch_add(&w_live, 1, __ATOMIC_RELAXED);
   __atomic_fetch_add(&w_allocs, 1, __ATOMIC_RELAXED);
   if (kind != WK_BUF) {
-    WCatch **slot = w_catch_slot();
-    if (slot && *slot) w_hdr_link(&(*slot)->objs, h);
+    WWorker *w = w_self_tls;
+    if (w && w->current && w->current->catch_top) w_hdr_link(&w->current->catch_top->objs, h);
   }
   return h + 1;
 }
 /* a buffer owned by an object (list data, map tables): never on a list */
 W_RT void *w_alloc(size_t n) { return w_alloc_k(n, WK_BUF); }
-W_RT void w_free(void *p) {
-  if (!p) return;
-  WHdr *h = (WHdr *)p - 1;
+static inline void w_free_block(WHdr *h) {
   w_hdr_unlink(h);
   __atomic_fetch_sub(&w_live, 1, __ATOMIC_RELAXED);
+  int32_t c = h->size_class;
+  if (c) {
+    WStacks *s = w_stk_get();
+    if (s->pool_n[c] < W_POOL_KEEP / 16 / c) { h->next = s->pool[c]; s->pool[c] = h; s->pool_n[c]++; return; }
+  }
   free(h);
 }
+W_TLS_FN void w_free(void *p) { if (p) w_free_block((WHdr *)p - 1); }
 __thread WHdr *w_rel_queue;
 __thread int w_rel_busy;
 W_TLS_FN void w_release(void *o) {
@@ -38,55 +114,15 @@ W_TLS_FN void w_release(void *o) {
     h->next = NULL;
     void *p = h + 1;
     if (h->kids) h->kids(p);
-    if (h->kind == WK_LIST) w_free(((WListAny *)p)->data);
+    if (h->kind == WK_LIST) { void *d = ((WListAny *)p)->data; if (d) w_free_block((WHdr *)d - 1); }
     else if (h->kind == WK_MAP) {
       WMapAny *m = (WMapAny *)p;
       w_free(m->keys); w_free(m->vals); w_free(m->live); w_free(m->idx);
     }
-    w_free(p);
+    w_free_block(h);
   }
   w_rel_busy = 0;
 }
-/* The work stacks of w_share, w_eq, w_show, w_cmp and w_hash (limen_rt.h).
-   Each grows as needed and is given back when a large one empties, or when
-   the thread ends: they hang off one block of the thread's, which is also
-   the value of a pthread key, so the key's destructor frees them without
-   reading thread-local variables (not safe in a destructor on Darwin). */
-typedef struct { void (*kids)(void *); void *o; } WShareItem;
-typedef struct { WEqFn f; void *a, *b; int64_t i; } WEqItem;
-/* f == NULL: i bytes of text, on top of the text stack */
-typedef struct { WShowFn f; void *v; int64_t i, pos; } WShowItem;
-/* f == NULL: an answer found ahead of time, i (w_cmp_res) */
-typedef struct { WCmpFn f; void *a, *b; int64_t i; } WCmpItem;
-/* A fresh part, or (wait) a call waiting at part i, with h the hash before
-   that part's */
-typedef struct { WHashFn f; void *o; int64_t i; uint64_t h; int wait; } WHashItem;
-typedef struct {
-  WShareItem *sh; WEqItem *eq; WShowItem *show, *show_tmp; char *text; WCmpItem *cmp; WHashItem *hash;
-  int64_t sh_cap, eq_cap, show_cap, show_tmp_cap, text_cap, cmp_cap, hash_cap;
-  char *buf_spare; int64_t buf_spare_cap;   /* a WBuf's block, kept for the next buf_init */
-} WStacks;
-static __thread WStacks *w_stk;
-static pthread_key_t w_stacks_key;
-static pthread_once_t w_stacks_once = PTHREAD_ONCE_INIT;
-/* w_stk still points at the block after this has freed it; nothing reads
-   it then, since the thread is ending and runs no more Limen code */
-static void w_stacks_free(void *p) {
-  WStacks *s = (WStacks *)p;
-  free(s->sh); free(s->eq); free(s->show); free(s->show_tmp); free(s->text); free(s->cmp); free(s->hash);
-  free(s->buf_spare);
-  free(s);
-}
-static void w_stacks_key_new(void) { pthread_key_create(&w_stacks_key, w_stacks_free); }
-__attribute__((noinline)) static WStacks *w_stk_new(void) {
-  WStacks *s = (WStacks *)calloc(1, sizeof *s);
-  if (!s) w_oom();
-  pthread_once(&w_stacks_once, w_stacks_key_new);
-  pthread_setspecific(w_stacks_key, s);
-  w_stk = s;
-  return s;
-}
-static inline WStacks *w_stk_get(void) { return __builtin_expect(w_stk != NULL, 1) ? w_stk : w_stk_new(); }
 #define w_sh_st (w_stk_get()->sh)
 #define w_sh_cap (w_stk_get()->sh_cap)
 #define w_eq_st (w_stk_get()->eq)
@@ -299,8 +335,19 @@ W_RT void w_catch_end(WCatch *c) {
 
 /* realloc for a buffer from w_alloc */
 W_RT void *w_brealloc(void *p, size_t n) {
-  WHdr *h = (WHdr *)realloc((WHdr *)p - 1, sizeof(WHdr) + (n ? n : 1));
-  if (!h) { fputs("panic: out of memory\n", stderr); exit(1); }
+  WHdr *h = (WHdr *)p - 1;
+  if (n > SIZE_MAX - sizeof(WHdr)) w_oom();
+  size_t size = sizeof(WHdr) + (n ? n : 1), had = (size_t)h->size_class * 16;
+  if (size <= had) return p;
+  if (had && w_pool_class(size)) {
+    void *q = w_alloc(n);
+    memcpy(q, p, had - sizeof(WHdr));
+    w_free(p);
+    return q;
+  }
+  h = (WHdr *)realloc(h, size);
+  if (!h) w_oom();
+  h->size_class = 0;
   return h + 1;
 }
 W_RT void *w_raw(size_t n) {
