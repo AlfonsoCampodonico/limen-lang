@@ -566,11 +566,12 @@ of it breaks code, so it can land in a 1.x.
   hand-written C, UI events through `Kept` callbacks, and capabilities
   for what a phone grants with a permission prompt (camera, location,
   notifications, the photo library, the keychain, push).
-- HTTP/3, in three steps, each useful alone: UDP sockets as a capability
-  (DNS, metrics, syslog) with the sandbox's rules for them; QUIC over
-  them, written in Limen or through a library (OpenSSL has QUIC since 3.2,
-  its server since 3.5); then HTTP/3's frames and QPACK, reusing what
-  `hpack` and `http2` have. Proxies already speak HTTP/3 to browsers and
+- HTTP/3, in three steps, each useful alone. UDP sockets as a capability
+  (DNS, metrics, syslog), with the sandbox's rules for them, are done:
+  `Net.udp` and `Listen.udp`, under `/udp` grants. Next is QUIC over them,
+  written in Limen with the TLS handshake in OpenSSL (3.5 or later at
+  first); then HTTP/3's frames and QPACK, reusing what `hpack` and `http2`
+  have. Proxies already speak HTTP/3 to browsers and
   HTTP/2 to the servers behind them, and gRPC and Kubernetes use HTTP/2,
   so this waits.
 - MySQL.
