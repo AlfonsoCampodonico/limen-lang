@@ -38,6 +38,11 @@ fn main(root: Root) {
     }
     group g until root.clock.after(deadline - now) {
     }
+    let told = group g interleaved until stop_of(root).recv() {
+        g.go { fetch(net, url) }
+    }
+    group g until c.recv() {
+    }
     while i < n {
         i = i + 1
         if i == 3 {

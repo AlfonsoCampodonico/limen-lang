@@ -94,7 +94,7 @@ Statements are separated by a newline or `;`. Two statements on one line without
 | `Shared[T]` | a value tasks share, behind a lock | Created with `shared(v)`; read as snapshots, changed by `set` and `update` (section 10). |
 | `Handle` | `{ addr: Int }` | From the prelude: an opaque C pointer, for foreign functions (section 9). |
 | `FileInfo` | `{ size: Int, modified_ms: Int, is_file: Bool, is_dir: Bool }` | From the prelude; returned by `Fs.info`. |
-| `Root`, `Net`, `Fs`, `Stdout`, `Stderr`, `Clock`, `Listen`, `Listener`, `Conn`, `Rand`, `Stdin`, `Env`, `Exec`, `Foreign` | capabilities | Cannot be created by programs; can be passed, returned and stored in struct fields, enum payloads and collections (section 9). |
+| `Root`, `Net`, `Fs`, `Stdout`, `Stderr`, `Clock`, `Listen`, `Listener`, `Conn`, `Rand`, `Stdin`, `Env`, `Exec`, `Foreign`, `Signals` | capabilities | Cannot be created by programs; can be passed, returned and stored in struct fields, enum payloads and collections (section 9). |
 | user `struct` and `enum` | | Optionally generic (section 4). |
 
 There is no separate character type: a character is a `Str` holding one UTF-8 code point, and its number an `Int`. `s.chars()` gives them as a `List[Str]`, `for c in s.chars() { ... }` visits them, `s.bytes()` gives the bytes (section 11), and the `unicode` module the code points, full case mapping, case folding and the normal forms NFC and NFD (section 19). One type for text keeps the API small; `len()` still counts bytes.
@@ -833,7 +833,7 @@ Memory is managed by reference counting, natively, with no garbage collector: a 
 
 ## 9. Capabilities
 
-`Root` has eleven fields, each a capability, and one method:
+`Root` has twelve fields, each a capability, and one method:
 
 | Field | Type | Granted |
 | --- | --- | --- |
@@ -841,6 +841,7 @@ Memory is managed by reference counting, natively, with no garbage collector: a 
 | `root.stderr` | `Stderr` | always |
 | `root.stdin` | `Stdin` | always |
 | `root.clock` | `Clock` | always |
+| `root.signals` | `Signals` | always: being told to stop (section 10) |
 | `root.rand` | `Rand` | always: the operating system's secure generator; `--seed N` makes the numbers repeatable instead, the same in both backends (`bytes` included) |
 | `root.env` | `Env` | only with `--grant env=NAME` (repeatable) or `--grant env=*`; other variables read as `None` |
 | `root.net` | `Net` | only with `--grant net=HOST[:PORT]` (repeatable) or `--grant net=*` |
@@ -1135,7 +1136,7 @@ let _ = group g {
 - The body prints directly, like code outside any group. A task's output is held until the body has ended and every task started before it has finished; then what it holds is written, and from then on it prints directly. So the first unfinished task streams while the later ones wait their turn.
 - Groups nest: a group inside a task is ordered within that task's output.
 - A task stopped by a panic or by its group's deadline still has its output written in its turn, before the group passes the panic on. A program that ends with an uncaught panic or a deadlock first writes everything still held, innermost groups first, then the message on stderr. Nothing printed is lost.
-- `group g interleaved { body }` (with a deadline, `group g interleaved until clock.after(ms) { body }`) turns this off: its tasks print directly, as the body does, so their output interleaves in the order it happens. Use it for tasks that run until stopped or log as they go (a server's connections, watchers), where waiting for earlier tasks would hold their output back for as long as those run. The `http` module's servers use it.
+- `group g interleaved { body }` (with an `until`, `group g interleaved until clock.after(ms) { body }`) turns this off: its tasks print directly, as the body does, so their output interleaves in the order it happens. Use it for tasks that run until stopped or log as they go (a server's connections, watchers), where waiting for earlier tasks would hold their output back for as long as those run. The `http` module's servers use it.
 - Held output is limited to 4 MiB for the whole program. A print that would go past it makes its group give up order: what the group holds is written at once, in start order, and its tasks print directly from then on, as if it were `interleaved`. Reading `Stdin` does the same for every group holding the reading task's output, so a prompt shows before the program waits for the answer.
 - In every case each `print` and `write` reaches stdout whole, never mixed with another task's. Stderr, where panics and `error:` go, and where `root.stderr` writes, is never held: a line written there comes out at once, after whatever stdout output has been written out so far.
 
@@ -1261,6 +1262,30 @@ let pages = group g until clock.after(2000) {
 - A checkpoint is not an effect: a pure function stays pure (section 9), and its calls are reused and kept as before (section 14). It costs one load of a shared flag and a branch while nothing is being cancelled; a callback from C (section 9) has none, since nothing unwinds through C's frames: it stops at the first checkpoint after the foreign call returns.
 - The deadline stops the body too, the same way: if the body is waiting (on a channel, a `select`, `clock.sleep`, a socket or an inner group) it stops there, and otherwise at its next wait or checkpoint; its `defer`s run, groups it opened are cancelled and waited for, and the tasks it did not get to start are not in the list. The group then waits for its tasks and returns as usual, so the code after it runs normally. Only the group's own deadline is caught there: when the task running the body is cancelled, or an outer group's deadline passes, the body stops and the cancellation goes on outwards. A panic in the body is passed on as before.
 
+### Stopping when told to
+
+```
+fn main(root: Root) {
+    let stop = root.signals.stop_requested()
+    let _ = group g until stop.recv() {
+        for q in queues() {
+            g.go(|| work(q))
+        }
+    }
+    // told to stop, and every worker has stopped
+    flush(root.stdout)
+}
+```
+
+- `group g until ch.recv() { body }` runs the group until the channel `ch`, a `Chan` of anything, closes or gives a value. Then it does what a deadline does: the tasks still running and the body are cancelled as above, and the group's value is a `List[Option[T]]`, with `None` for each task it cancelled. A value it receives is dropped. When `ch` is closed or has a value already, no task of the group runs, as with `ms <= 0`.
+- The group waits on `ch` as a task in `recv` does: each value goes to one receiver, in the order they started to wait, and closing `ch` reaches all of them, so one `close` stops every group and task waiting on it. A group that ends first stops waiting and takes nothing.
+- For a deadline and a channel both, put one group in another: `group a until stop.recv() { let r = group b until clock.after(ms) { ... } ... }`.
+- `root.signals.stop_requested()` returns a `Chan[()]` that closes when the program is first told to stop, by SIGTERM (`kill`, a service manager, Docker, Kubernetes) or SIGINT (Ctrl-C). It is the same channel every time, and since it closes rather than giving a value, every task sees it, however many and whenever they look: `stop.recv()` in a `select` arm, or `group ... until stop.recv()`. Waiting on it is never a deadlock.
+- Only asking changes what a signal does. A program that never calls `stop_requested()` is ended by the signal at once, as before (or, as process 1 of a container, not at all: there the system ignores a signal nothing handles, and the container is killed later). So is one that asked and kept no copy of the channel, or that closed the channel itself, since nothing in it could hear.
+- Stopping is the program's to do: `main` returns when it is ready, its `defer`s run, and the exit status is what `main` gives (0, or 1 for an `Err`). A second SIGTERM or SIGINT ends the program at once, with no `defer` and no more output, and the status a shell shows for that signal, 143 or 130: so a second Ctrl-C always works. This holds for process 1 of a container too.
+- A signal the program was started ignoring stays ignored (`nohup`, a shell script's background job). Other signals are not touched: SIGHUP, SIGQUIT and the rest do what the system does by default.
+- Kubernetes sends SIGTERM and stops sending the pod new connections at the same time, so some still arrive just after; a `preStop` hook that sleeps a few seconds covers them. It kills what is left 30 seconds after the signal (`terminationGracePeriodSeconds`), `docker stop` after 10.
+
 ### Sockets
 
 ```
@@ -1331,6 +1356,7 @@ fn main(root: Root) -> Result[Int, IoError] {
 - `Exec.run(program, args)` runs `program` with the list `args`, waits for it to finish, and returns `Ok(ProcessOutput { code, stdout, stderr })` with its exit status and everything it wrote. A child killed by signal N has code 128 + N.
 - It is `Err(Denied(...))` if the program is not granted, or not with these arguments (argument prefixes, section 9), and `Err(Failed(...))` if it cannot be started (for example, not found). A non-zero exit status is not an error; check `code`.
 - Waiting for the child parks only the calling task, so a group can run several programs at once.
+- A task cancelled while its program runs (a group's deadline, section 10) stops the program: it gets SIGTERM, and SIGKILL if it is still running 5 seconds later. The task does not wait for that; it unwinds at once. Only the program itself is told, not the programs it started: a shell script that should pass it on runs its last command with `exec`, or sets a `trap`. A run in a `defer` of a cancelled task goes on to its end.
 - `Exec.replace(program, args)` makes this process `program`, as `execve` does: it gets the terminal, stdin, the exit status and the signals, and nothing of the Limen program runs again, in any task. What stdout has buffered is written first. The grants, the environment the program gets (PATH and the variables the `Env` grant names) and the search through PATH are `run`'s. It returns only when the program cannot be started: `Err(Denied(...))` or `Err(Failed(...))` as `run` gives them, never `Ok`. A native program's exit-time reports (`LIMEN_LEAKCHECK`, coverage) do not happen once it has replaced itself.
 
 ### HTTP
@@ -1584,6 +1610,7 @@ fn main(root: Root) {
 | `Rand` | `bytes(n)` | `Bytes`: `n` random bytes, for keys, tokens and UUIDs; a negative `n` panics |
 | `Stdin` | `read_line()` | `Option[Str]`, without the newline (or `\r\n`); `None` at the end of input. Waiting for input parks the task; one task reads at a time, so tasks reading together each get whole lines |
 | `Stdin` | `read_all()` | `Str`, the rest of the input |
+| `Signals` | `stop_requested()` | `Chan[()]`, which closes at the first SIGTERM or SIGINT (section 10) |
 | `Env` | `get(name)` | `Option[Str]`; `None` if unset or not granted |
 | `Net` | `get(url)` | `Result[HttpResponse, IoError]`: `status`, `headers` (`Map[Str, Str]`, lowercased names), `body`; http and https (section 10) |
 | `Net` | `only(host)` | `Net`; `host` is `name`, `name:port` or `*` |
@@ -1912,7 +1939,7 @@ primary    = INT | FLOAT | STRING | "true" | "false"
            | "match" expr_ns "{" { pattern [ "if" expr ] "=>" expr ( "," | NL ) } "}"
            | "select" "{" { selarm ( "," | NL ) } "}"
            | "|" [ cparam { "," cparam } ] "|" expr | "||" expr
-           | "group" IDENT [ "interleaved" ] [ "until" expr ] block ;   (* until clock.after(ms) *)
+           | "group" IDENT [ "interleaved" ] [ "until" expr ] block ;   (* until clock.after(ms) or ch.recv() *)
 selarm     = ( IDENT "=" expr | expr | "_" ) [ "if" expr ] "=>" expr ;
                                                 (* ch.recv(), ch.send(v) or clock.after(ms) *)
 init       = IDENT [ ":" expr ] ;
@@ -2013,11 +2040,11 @@ yaml = { git = "git@example.com:me/yaml.git", commit = "3f9c2e1d7a" }
 roots = ["../assets"]
 ```
 
-- `[grants]` takes `net`, `fs`, `listen`, `env`, `exec` and `foreign`, each a string or a list of strings written exactly like the text after `--grant KIND=` (`exec = ["git status|log", "make"]`; an empty argument prefix or prefixes for `*` are E0321). `limen caps` lists them, narrowing included (`grant exec=git status|log`, `"grants"` in `--json`). `fs` takes one directory, relative to limen.toml, with an optional `:ro`. Stdout, Stderr, Stdin, Clock and Rand are always granted, so listing them is an error. Flags on the command line add to these grants.
+- `[grants]` takes `net`, `fs`, `listen`, `env`, `exec` and `foreign`, each a string or a list of strings written exactly like the text after `--grant KIND=` (`exec = ["git status|log", "make"]`; an empty argument prefix or prefixes for `*` are E0321). `limen caps` lists them, narrowing included (`grant exec=git status|log`, `"grants"` in `--json`). `fs` takes one directory, relative to limen.toml, with an optional `:ro`. Stdout, Stderr, Stdin, Clock, Rand and Signals are always granted, so listing them is an error. Flags on the command line add to these grants.
 - Grants belong to the program being run: only the limen.toml found for the main file is read for them. A dependency's own limen.toml never grants anything, so adding or updating a dependency cannot widen what the program may do. A dependency gets capabilities in exactly one way: your code passes them to it, and only of the kinds its `caps` allow. `[grants]` decides what reaches `main`; `caps` decides which of those may cross into each dependency.
 - `[embed] roots` lists directories, relative to limen.toml, whose files the program's own files may `embed` besides those of its package (section 11). Each must exist and be a directory, links followed (E0321 otherwise). Like grants, they belong to the program: a dependency embeds only its own directory's files, and a dependency whose limen.toml has an `[embed]` table is E0321, though its limen.toml is otherwise never read. Embedding reads files at compile time, not at run time, so a root grants the program nothing when it runs; it only decides what can be built into it.
 - A dependency is a directory holding `NAME.lmn`, plus any modules that file uses from the same directory.
-- `caps` lists what the dependency may use: `net` (Net and Conn), `listen` (Listen, Listener and Conn), `fs`, `stdout`, `stderr`, `stdin`, `clock`, `rand`, `env`, `exec`. The default is none. No dependency can take `Root`, and `caps` cannot give `foreign` (E0321); for a dependency named in `[trust] foreign`, `"foreign=LIB"` (`"foreign=z,sqlite3"`) limits the C libraries it may reach (section 9).
+- `caps` lists what the dependency may use: `net` (Net and Conn), `listen` (Listen, Listener and Conn), `fs`, `stdout`, `stderr`, `stdin`, `clock`, `rand`, `env`, `exec`, `signals`. The default is none. No dependency can take `Root`, and `caps` cannot give `foreign` (E0321); for a dependency named in `[trust] foreign`, `"foreign=LIB"` (`"foreign=z,sqlite3"`) limits the C libraries it may reach (section 9).
 - `[trust] foreign = ["name", ...]` names the dependencies that may call C: declare foreign blocks and take `Foreign`. Calling C is full trust, since C code is outside every capability check, so it is a separate, explicit list rather than one more cap, and only the program's limen.toml can hold it. An untrusted dependency that calls C is E0320. limen.lock gets a line per trusted dependency that calls C, `foreign NAME LIB,LIB`, written on the first build; when an update makes the dependency declare a library the line does not have, the build stops (E0324) until you review it and delete the line.
 - Limen has no ambient authority, so a function can only use a capability that reaches it as a parameter. The checker therefore knows everything a dependency can ever do from its signatures, and rejects the program (E0320) if a dependency's function takes a capability it was not granted, counting those held by the structs and enums it takes (the note names the field, `through Ctx.fs`). Granting is still only an upper bound: at run time the dependency gets exactly the capabilities you pass it, which can be narrowed with `only` and `under`.
 - A dependency is a local directory (`path`) or a git repository (`git`) at a `tag` or a `commit` (lowercase hex, at least 7 characters). The URL is `https://`, `http://`, `ssh://`, `git://`, `file://` or `user@host:path`. No registry holds the code: the URL is the name of the source, and the package index (below) only points at URLs.
@@ -2307,9 +2334,12 @@ HTTP/1.1, plain or over TLS. The server keeps connections alive between requests
 | `handle(conn, handler) -> Bool` | answer one request, then close |
 | `accept_forever(listener, f) -> IoError` | run `f: fn(Conn) -> Int` on each accepted connection in its own task, until accepting fails; an `interleaved` group too |
 | `serve_stream(conn, handler) -> Int` | like `serve_conn` for a handler `fn(Request, Conn) -> Result[(), IoError]` that writes its own response; an error or panic closes the connection |
-| `server(clock) -> Server`, `struct Server { clock, head_ms, body_ms, write_ms, idle_ms, conn_ms, log_panics }` | time limits for a server's connections (below), defaults 10 s, 30 s, 30 s, 60 s and 10 minutes; `0` turns one off. `log_panics` (`true`) writes a line to stderr for each handler that panics (below); `false` turns that off |
+| `server(clock) -> Server`, `struct Server { clock, head_ms, body_ms, write_ms, idle_ms, conn_ms, stop_ms, log_panics }` | time limits for a server's connections (below), defaults 10 s, 30 s, 30 s, 60 s, 10 minutes and, to stop, 25 s; `0` turns one off. `log_panics` (`true`) writes a line to stderr for each handler that panics (below); `false` turns that off |
 | `panic_line(method, path, message) -> Str` | the line a server writes to stderr when a handler panics: `http: GET /todos/7: handler panicked: index 3 is out of range for a list of length 2`, with control characters in the three parts escaped (`\n`, `\r`, `\t`, `\u001b`), so it is always one line |
 | `s.serve_forever(listener, handler)`, `s.serve(listener, count, handler)`, `s.serve_conn(conn, handler)`, `s.serve_stream(conn, handler)` | the functions of the same name, within the limits of `Server` `s` |
+| `s.serve_until(listener, stop, handler) -> Result[(), IoError]` | `s.serve_forever` until the channel `stop` closes or gives a value, then stop cleanly (below): `Ok(())` once every connection has ended, or the error if accepting failed |
+| `s.serve_stream_until(listener, stop, handler) -> Result[(), IoError]` | the same for `s.serve_stream`'s handlers |
+| `accept_until(listener, stop, clock, stop_ms, f) -> Result[(), IoError]` | `accept_forever` until `stop`, for a server of your own: `f: fn(Conn, Chan[()]) -> Int` also gets a channel that closes when the stop begins, and what still runs `stop_ms` later is cancelled |
 | `write_head(conn, status, headers)`, `write_chunk(conn, piece)`, `end_body(conn)` | write a response whose body follows in pieces (`Transfer-Encoding: chunked`) |
 | `read_request(conn)`, `write_response(conn, r)` | one message on a connection; `write_response` says the connection will close |
 
@@ -2320,6 +2350,17 @@ Limits: request heads up to 64 KiB, request bodies up to 8 MiB (read whole, chun
 A handler that panics does not stop the server: the request gets 500 (`serve_conn`, `serve`, `serve_forever`, `handle`) or its connection is closed (`serve_stream`), and the server writes `panic_line` for it to stderr, one line per panic, with the request's method and path and the panic's message. Stderr is always granted (section 9), so this takes no capability: the line goes out through the runtime's own helper, as an uncaught panic's message does. A `Server` with `log_panics = false` writes nothing; to send the message somewhere else, turn it off and catch the panic in the handler yourself (`catch(|| inner(req)) ?? ...`).
 
 Time limits come from a `Server`, `http.server(root.clock)`, whose methods serve as the functions do. Without one, a client may take as long as it likes, so one that sends a byte now and then (slowloris) holds a task forever: use a `Server` for anything that listens on a network. Its limits: `head_ms` for a request's line and headers, from when the server starts waiting for them (the first request) or from its first byte (later ones); `body_ms` for the body after the headers; `write_ms` for sending the response; `idle_ms` for a kept-alive connection waiting for its next request; `conn_ms` for the whole connection, handlers included, after which its task is cancelled. A request that runs out of time once it has started gets 408 and the connection closes; a client that sends nothing, or stays idle too long, is closed without a reply. The reads and writes use `Conn.read_within` and `write_within`, so the limits cost about nothing per request; `conn_ms` is a group with a deadline per connection. `serve_forever` runs each connection as a task that returns `()`, which the group frees as soon as it ends (section 10), so a server's memory stays flat however long it runs.
+
+A server that stops cleanly is given the channel that says when:
+
+```
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("0.0.0.0:8080")?
+    http.server(root.clock).serve_until(l, root.signals.stop_requested(), handler)
+}
+```
+
+When `stop` closes (section 10; a SIGTERM or SIGINT, above), the listener is closed, so new connections are refused. A request under way, or whose first bytes have arrived, is answered, with `Connection: close`. A kept-alive connection waiting for its next request is closed at once, and one that has sent nothing yet has a second to send its first. `serve_until` returns as soon as the last connection has ended; those left `stop_ms` after the stop are cancelled, as at a deadline, and closed. 25 s is under the 30 Kubernetes allows; `docker stop` allows 10, so set `stop_ms` lower there. A handler that writes a stream with no end of its own should capture `stop` and end it then (`stop.recv()` in its `select`), or it is cut off. As with any HTTP/1.1 server, a request sent on an idle connection just as it closes is lost, and clients send it again on a new one.
 
 ```
 use http

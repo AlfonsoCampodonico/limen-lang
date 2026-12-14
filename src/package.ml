@@ -57,7 +57,7 @@ type t = {
 
 let grant_kinds = [ "net"; "fs"; "listen"; "env"; "exec"; "foreign" ]
 
-let cap_grants = [ "net"; "fs"; "listen"; "stdout"; "stderr"; "clock"; "rand"; "stdin"; "env"; "exec" ]
+let cap_grants = [ "net"; "fs"; "listen"; "stdout"; "stderr"; "clock"; "rand"; "stdin"; "env"; "exec"; "signals" ]
 
 (* The grant that covers a capability type. *)
 let grant_of (c : Types.cap) =
@@ -75,6 +75,7 @@ let grant_of (c : Types.cap) =
   | Exec -> [ "exec" ]
   | Foreign -> [ "foreign" ]
   | Revoker -> []
+  | Signals -> [ "signals" ]
   | Root -> []
 
 (* The C libraries a dependency's caps limit it to, `"foreign=z,sqlite3"`

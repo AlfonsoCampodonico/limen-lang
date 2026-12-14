@@ -98,7 +98,12 @@ let rhs = function
   | RootField (a, n) -> Printf.sprintf "rootfield %s.%s" (atom a) n
   | Panic (a, sp) -> Printf.sprintf "panic %s %s" (atom a) (span sp)
   | GroupNew (dl, il) ->
-    let until = match dl with Some (c, ms) -> Printf.sprintf " until %s %s" (atom c) (atom ms) | None -> "" in
+    let until =
+      match dl with
+      | Some (GAfter (c, ms)) -> Printf.sprintf " until %s %s" (atom c) (atom ms)
+      | Some (GRecv ch) -> " until recv " ^ atom ch
+      | None -> ""
+    in
     Printf.sprintf "groupnew interleaved=%b%s" il until
   | Spawn (g, c, t, keep) -> Printf.sprintf "spawn %s %s: %s keep=%b" (atom g) (atom c) (show t) keep
   | GroupJoin (g, t, dl) -> Printf.sprintf "groupjoin %s: %s deadline=%b" (atom g) (show t) dl

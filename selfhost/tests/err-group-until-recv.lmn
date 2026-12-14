@@ -1,0 +1,4 @@
+fn main() {
+    group g until stop.recv(5) {
+    }
+}

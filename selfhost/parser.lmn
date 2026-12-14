@@ -925,9 +925,10 @@ fn parse_group(p: Parser) -> Parsed[ast.Expr] {
     let (until, p) = if p.is_word("until") {
         let (d, p) = parse_expr_ns(p.skip())?
         match d.desc {
-            EMethod(clock, "after", _, [ms]) => (Some(ast.Deadline { clock, ms }), p),
+            EMethod(clock, "after", _, [ms]) => (Some(UAfter(clock, ms)), p),
+            EMethod(ch, "recv", _, []) => (Some(URecv(ch)), p),
             _ => {
-                return Err(error("E0003", d.span, "a group deadline is `group g until clock.after(ms) \{ ... \}`"))
+                return Err(error("E0003", d.span, "a group stops at a deadline, `group g until clock.after(ms) \{ ... \}`, or when a channel closes or gives a value, `group g until stop.recv() \{ ... \}`"))
             },
         }
     } else {

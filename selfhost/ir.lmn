@@ -104,14 +104,14 @@ pub enum Rhs {
     Format(List[IPart]),
     RootField(Atom, Str),
     Panic(Atom, ast.Span),
-    // `until clock.after(ms)`: clock, milliseconds; whether the tasks'
-    // output interleaves
-    GroupNew(Option[(Atom, Atom)], Bool),
+    // what cancels the group (borrowed); whether the tasks' output
+    // interleaves
+    GroupNew(Option[GroupUntil], Bool),
     // group (borrowed), task closure (consumed), result type, whether its
     // result goes in the group's list
     Spawn(Atom, Atom, types.Ty, Bool),
-    // wait for every task; the result list type; with a deadline (each
-    // result an Option)
+    // wait for every task; the result list type; with an `until`
+    // (each result an Option)
     GroupJoin(Atom, types.Ty, Bool),
     // channel type, capacity
     ChanNew(types.Ty, Atom, ast.Span),
@@ -145,6 +145,12 @@ pub enum Sel {
     SSend(Atom, Atom, types.Ty, Atom),
     // clock, milliseconds, enabled
     SAfter(Atom, Atom, Atom),
+}
+
+// What cancels a group: `until clock.after(ms)`, `until ch.recv()`.
+pub enum GroupUntil {
+    GAfter(Atom, Atom),
+    GRecv(Atom),
 }
 
 pub enum IPart {
@@ -281,7 +287,8 @@ pub fn borrowed(r: Rhs) -> List[Atom] {
         Panic(a, _) => [a],
         Spawn(g, ..) | GroupJoin(g, ..) => [g],
         GroupNew(None, _) => [],
-        GroupNew(Some((c, ms)), _) => [c, ms],
+        GroupNew(Some(GAfter(c, ms)), _) => [c, ms],
+        GroupNew(Some(GRecv(ch)), _) => [ch],
         ChanNew(_, cap, _) => [cap],
         ChanSend(c, _, _) => [c],
     }
