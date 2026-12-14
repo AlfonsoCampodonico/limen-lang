@@ -280,13 +280,7 @@ fn expr(mut lt: Lint, scope: Scope, e: ast.Expr) {
             exprs(mut lt, scope, fields.map(|f| f.value))
         },
         EGroup(n, _, until, b) => {
-            match until {
-                Some(d) => {
-                    expr(mut lt, scope, d.clock)
-                    expr(mut lt, scope, d.ms)
-                },
-                None => {},
-            }
+            exprs(mut lt, scope, ast.until_exprs(until))
             let inner = bind(mut lt, scope, n, e.span, Other, [], false)
             block(mut lt, inner, b)
         },

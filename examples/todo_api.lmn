@@ -260,7 +260,11 @@ fn main(root: Root) -> Result[(), IoError] {
     root.stdout.print("serving todos on {address}")
     let api = routes(db, |line| root.stderr.print(line))
     // time limits per connection, so a slow client cannot hold a task forever
-    Err(http.server(root.clock).serve_forever(l, |r| http.route(r, api)))
+    // told to stop (Ctrl-C, or a SIGTERM from what runs it), it answers the
+    // requests under way and returns
+    let served = http.server(root.clock).serve_until(l, root.signals.stop_requested(), |r| http.route(r, api))
+    db.close()
+    served
 }
 
 // ---------- tests ----------

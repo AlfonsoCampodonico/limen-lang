@@ -200,25 +200,39 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
                 update_waits(mut st, e.span, "a `group` waits for its tasks")
             }
             match until {
-                Some(dl) => {
-                    let ct = check_expr(mut st, cx, fx, dl.clock)
+                Some(URecv(ch)) => {
+                    let el = st.fresh()
+                    let ct = check_expr(mut st, cx, fx, ch)
                     match st.subst.repr(ct) {
-                        TCap("Clock") | TErr => {},
+                        TChan(_) | TErr => {},
                         TVar(_) => {
-                            st.unify_at(dl.clock.span, TCap("Clock"), ct)
+                            st.unify_at(ch.span, TChan(el), ct)
                         },
                         _ => {
-                            let d = diag.error("E0201", dl.clock.span, "`after` in a group deadline needs a `Clock`, found `{st.show(ct)}`").note("a group deadline is `group g until clock.after(ms) \{ ... }`, with the `Clock` from `root.clock`")
+                            let d = diag.error("E0201", ch.span, "`recv` after `until` needs a channel, found `{st.show(ct)}`").note("a group stops when a channel closes or gives a value: `group g until stop.recv() \{ ... }`")
                             st.report(d)
                         },
                     }
-                    expect(mut st, cx, fx, dl.ms, TInt)
+                },
+                Some(UAfter(clock, ms)) => {
+                    let ct = check_expr(mut st, cx, fx, clock)
+                    match st.subst.repr(ct) {
+                        TCap("Clock") | TErr => {},
+                        TVar(_) => {
+                            st.unify_at(clock.span, TCap("Clock"), ct)
+                        },
+                        _ => {
+                            let d = diag.error("E0201", clock.span, "`after` in a group deadline needs a `Clock`, found `{st.show(ct)}`").note("a group deadline is `group g until clock.after(ms) \{ ... }`, with the `Clock` from `root.clock`")
+                            st.report(d)
+                        },
+                    }
+                    expect(mut st, cx, fx, ms, TInt)
                 },
                 None => {},
             }
             let inside = { fx.push().bind(name, env.Var { ty: TGroup(t), mutable: false, span: e.span, kind: KGroup }) with loops: 0, in_group: fx.in_group + 1 }
             check_block(mut st, cx, inside, b)
-            // with a deadline, a task cancelled by it has no result: None
+            // with an `until`, a task cancelled by it has no result: None
             if until.is_none() { TList(t) } else { TList(types.opt(t)) }
         },
     }
@@ -2243,7 +2257,8 @@ fn waits(rt: types.Ty, name: Str) -> Option[Str] {
         (TChan(_), "send" | "recv") => Some("can wait"),
         (TShared(_), _) => Some("takes a lock another task can hold"),
         (TCap("Clock"), "sleep") | (TCap("Stdin"), _) | (TCap("Listener"), "accept") | (TCap("Conn"), "read" | "write" | "read_within" | "write_within" | "start_tls") | (TCap("Exec"), "run") => Some("can wait"),
-        (TCap("Net"), "get" | "connect" | "connect_tls") => Some("can wait"),
+        (TCap("UdpConn") | TCap("UdpListener") | TCap("UdpPeer"), "send" | "recv" | "recv_within") => Some("can wait"),
+        (TCap("Net"), "get" | "connect" | "connect_tls" | "udp") => Some("can wait"),
         _ => None,
     }
 }
@@ -2586,7 +2601,7 @@ fn expr_kids(rw: Map[Int, ast.ExprDesc], e: ast.Expr) -> List[ast.Expr] {
         EBlock(b) => walk.block_kids(b),
         EStruct(_, _, fields) => fields.map(|f| f.value),
         EWith(base, fields) => [base] + fields.map(|f| f.value),
-        EGroup(_, _, until, b) => (until.map(|d| [d.clock, d.ms]) ?? []) + walk.block_kids(b),
+        EGroup(_, _, until, b) => ast.until_exprs(until) + walk.block_kids(b),
         ESelect(arms) => arms.flat_map(|a| walk.sel_op(a.op) + (a.guard.map(|g| [g]) ?? []) + [a.body]),
     }
 }

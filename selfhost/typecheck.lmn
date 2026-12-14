@@ -1615,7 +1615,10 @@ fn expr(rw: Map[Int, ast.ExprDesc], e: ast.Expr) -> ast.Expr {
         EBlock(b) => EBlock(block(rw, b)),
         EClosure(ps, body) => EClosure(ps, x(body)),
         EStruct(n, nsp, fs) => EStruct(n, nsp, inits(fs)),
-        EGroup(n, il, until, b) => EGroup(n, il, until.map(|d| ast.Deadline { clock: x(d.clock), ms: x(d.ms) }), block(rw, b)),
+        EGroup(n, il, until, b) => EGroup(n, il, until.map(|u| match u {
+            UAfter(clock, ms) => UAfter(x(clock), x(ms)),
+            URecv(ch) => URecv(x(ch)),
+        }), block(rw, b)),
         ESelect(arms) => ESelect(arms.map(|a| {
             let op = match a.op {
                 SelRecv(b, c) => SelRecv(b, x(c)),

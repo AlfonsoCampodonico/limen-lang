@@ -49,7 +49,7 @@ let rec expr (e : expr) =
   | EClosure (ps, body) -> List.iter (fun (_, t, psp) -> sp psp; opt ty t) ps; expr body
   | EStruct (_, nsp, fields) -> sp nsp; List.iter (fun (_, fsp, x) -> sp fsp; expr x) fields
   | EWith (b, fields) -> expr b; List.iter (fun (_, fsp, x) -> sp fsp; expr x) fields
-  | EGroup (_, _, until, b) -> opt (fun (c, ms) -> expr c; expr ms) until; block b
+  | EGroup (_, _, until, b) -> List.iter expr (until_exprs until); block b
   | EDyn (x, _) -> expr x
   | ESelect arms ->
     List.iter

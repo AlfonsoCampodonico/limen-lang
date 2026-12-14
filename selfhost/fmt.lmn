@@ -822,12 +822,17 @@ fn expr_inner(mut self: F, ind: Int, e: ast.Expr) {
                 self.add("interleaved ")
             }
             match until {
-                Some(d) => {
+                Some(UAfter(clock, ms)) => {
                     self.add("until ")
-                    self.expr(ind, d.clock)
+                    self.expr(ind, clock)
                     self.add(".after(")
-                    self.expr(ind, d.ms)
+                    self.expr(ind, ms)
                     self.add(") ")
+                },
+                Some(URecv(ch)) => {
+                    self.add("until ")
+                    self.expr(ind, ch)
+                    self.add(".recv() ")
                 },
                 None => {},
             }

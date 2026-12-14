@@ -1,5 +1,5 @@
 (* Semantic types and unification. *)
-type cap = Root | Net | Fs | Stdout | Stderr | Clock | Listen | Listener | Conn | Rand | Stdin | Env | Exec | Foreign | Revoker
+type cap = Root | Net | Fs | Stdout | Stderr | Clock | Listen | Listener | Conn | Rand | Stdin | Env | Exec | Foreign | Revoker | Signals | UdpConn | UdpListener | UdpPeer
 
 type ty =
   | TInt
@@ -35,7 +35,7 @@ type ty =
 
 and tvar = Unbound of int | Link of ty
 
-let all_caps = [ Root; Net; Fs; Stdout; Stderr; Clock; Listen; Listener; Conn; Rand; Stdin; Env; Exec; Foreign; Revoker ]
+let all_caps = [ Root; Net; Fs; Stdout; Stderr; Clock; Listen; Listener; Conn; Rand; Stdin; Env; Exec; Foreign; Revoker; Signals; UdpConn; UdpListener; UdpPeer ]
 
 let cap_name = function
   | Root -> "Root"
@@ -53,6 +53,10 @@ let cap_name = function
   | Exec -> "Exec"
   | Foreign -> "Foreign"
   | Revoker -> "Revoker"
+  | Signals -> "Signals"
+  | UdpConn -> "UdpConn"
+  | UdpListener -> "UdpListener"
+  | UdpPeer -> "UdpPeer"
 
 let counter = ref 0
 

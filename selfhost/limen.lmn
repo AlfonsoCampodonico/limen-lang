@@ -46,6 +46,7 @@ use own
 use package
 use paths
 use phases
+use pkgcmds
 use prelude
 use pure
 use registry
@@ -59,7 +60,7 @@ fn usage() -> Str {
     "limen: a small language where I/O needs a capability
 
 usage:
-  limen run FILE [--grant net=HOST[:PORT]|*]... [--grant fs=DIR[:ro]] [--grant listen=HOST:PORT]... [--grant env=NAME|*]... [--grant exec=PROGRAM[ ARGS|ARGS...]|*]... [--grant foreign=LIB[,LIB...]|*]... [--seed N] [--no-sandbox] [-- ARGS...]
+  limen run FILE [--grant net=HOST[:PORT][/udp]|*[/udp]]... [--grant fs=DIR[:ro]] [--grant listen=HOST:PORT[/udp]]... [--grant env=NAME|*]... [--grant exec=PROGRAM[ ARGS|ARGS...]|*]... [--grant foreign=LIB[,LIB...]|*]... [--seed N] [--no-sandbox] [-- ARGS...]
   limen build FILE [-o OUT] [--dev] [--emit-c]
   limen check FILE [--json]
   limen caps FILE [--all] [--json]
@@ -76,9 +77,12 @@ usage:
   limen spec               (print the language specification)
   limen search [WORDS...]  (search the package index, or the one LIMEN_INDEX names)
   limen add NAME[@VERSION] (add a package from the index to limen.toml, with the caps it declares)
+  limen update [NAME[@VERSION]...]  (newer versions of the program's packages)
+  limen remove NAME        (take a package out of limen.toml)
+  limen deps [NAME]        (the program's packages as a tree, or who brings NAME)
   limen index entry [DIR]  (print the index entry for the package's current tag)
 
-Stdout, Stderr, Stdin, Clock and Rand are always granted. Net, Fs, Listen, Env, Exec and Foreign exist only
+Stdout, Stderr, Stdin, Clock, Rand and Signals are always granted. Net, Fs, Listen, Env, Exec and Foreign exist only
 when granted, by --grant or by the [grants] table of limen.toml. --seed makes Rand repeatable; arguments after -- are root.args(). The process runs in an operating-system sandbox
 limited to those grants (macOS; Linux untested); --no-sandbox turns it off, for debugging.
 run and test build the program natively (a development build, kept in the cache) and run it. Without a C
@@ -131,7 +135,7 @@ fn main(root: Root) -> Int {
         },
     }
     let var = |name: Str| root.env.get(name) ?? ""
-    let git = gitdeps.Git { exec: root.exec, rand: root.rand, limen_cache: var("LIMEN_CACHE"), xdg_cache_home: var("XDG_CACHE_HOME"), home: var("HOME"), write_lock: false }
+    let git = gitdeps.Git { exec: root.exec, rand: root.rand, limen_cache: var("LIMEN_CACHE"), xdg_cache_home: var("XDG_CACHE_HOME"), home: var("HOME"), write_lock: false, offline: false }
     let tm = phases.timer(root.env, err, root.clock)
     let cx = Ctx { out: root.stdout, err, fs: root.fs, place, git, tm, stamps: stamp.config(root.env, place, tm) }
     match args {
@@ -150,6 +154,12 @@ fn main(root: Root) -> Int {
         ["search", ..words] => registry.search(index_cx(cx, root.env), words),
         ["add", spec] => registry.add(index_cx(cx, root.env), spec),
         ["add", ..] => die_usage(err, "add takes one NAME or NAME@VERSION"),
+        ["update", ..specs] => pkgcmds.update(index_cx(cx, root.env), specs),
+        ["remove", name] => pkgcmds.remove(index_cx(cx, root.env), name),
+        ["remove", ..] => die_usage(err, "remove takes one NAME"),
+        ["deps"] => pkgcmds.deps(index_cx(cx, root.env), None),
+        ["deps", name] => pkgcmds.deps(index_cx(cx, root.env), Some(name)),
+        ["deps", ..] => die_usage(err, "deps takes at most one NAME"),
         ["index", "entry"] => registry.entry(index_cx(cx, root.env), place.absolute(place.cwd)),
         ["index", "entry", dir] => registry.entry(index_cx(cx, root.env), dir),
         ["index", ..] => die_usage(err, "index takes `entry`, and optionally the package's directory"),
@@ -402,7 +412,7 @@ fn index_cx(cx: Ctx, env: Env) -> registry.Ctx {
         if !f.errors.is_empty() {
             return Err(f.errors.map(|d| d.render(f.files)).join(""))
         }
-        Ok(registry.Examined { items: f.loaded.items, infos: f.checked.map(|c| c.infos) ?? [], packages: f.loaded.packages })
+        Ok(registry.Examined { items: f.loaded.items, infos: f.checked.map(|c| c.infos) ?? [], packages: f.loaded.packages, warnings: f.loaded.warnings })
     }
     registry.Ctx { out: cx.out, err: cx.err, fs, place, git, index: env.get("LIMEN_INDEX") ?? "", tmp: env.get("TMPDIR") ?? "/tmp", check }
 }
@@ -618,7 +628,12 @@ fn caps_json(cx: Ctx, file: Str) -> Int {
     let emb = |e: rename.Embedded| "\{\"module\":{diag.jstr(e.module)},\"path\":{diag.jstr(e.path)},\"bytes\":{e.size}}"
     let roots = (f.loaded.manifest.map(|m| m.embed_roots) ?? []).map(|r| diag.jstr(r.0))
     let grants = (f.loaded.manifest.map(|m| m.grants) ?? []).map(|g| g.0 + "=" + g.1)
-    cx.out.print("\{\"functions\":[" + infos.map(one).join(",") + "],\"embed_roots\":[" + roots.join(",") + "],\"embeds\":[" + f.loaded.embedded.map(emb).join(",") + "],\"grants\":[" + strs(grants) + "]}")
+    let users = caps.c_users(f.loaded.items, f.loaded.packages)
+    let pkgs = (f.loaded.manifest.map(|m| m.deps) ?? []).map(|d| {
+        let libs = users.find(|u| u.0 == d.name).map(|u| u.1) ?? []
+        "\{\"name\":{diag.jstr(d.name)},\"version\":{diag.jstr(package.version_text(d))},\"listed\":{d.listed},\"from\":[{strs(d.by)}],\"caps\":[{strs(d.caps)}],\"libs\":[{strs(libs)}]}"
+    })
+    cx.out.print("\{\"functions\":[" + infos.map(one).join(",") + "],\"embed_roots\":[" + roots.join(",") + "],\"embeds\":[" + f.loaded.embedded.map(emb).join(",") + "],\"grants\":[" + strs(grants) + "],\"packages\":[" + pkgs.join(",") + "]}")
     0
 }
 
@@ -654,6 +669,15 @@ fn caps_of(cx: Ctx, file: Str, all: Bool) -> Int {
     // what limen.toml grants the program, narrowing included: `grant exec=git status|log`
     for (k, v) in f.loaded.manifest.map(|m| m.grants) ?? [] {
         out.print("grant {k}={v}")
+    }
+    // every package in the program, and what limen.toml lets it take
+    let users = caps.c_users(f.loaded.items, f.loaded.packages)
+    for d in f.loaded.manifest.map(|m| m.deps) ?? [] {
+        let version = package.version_text(d)
+        let at = if version == "" { "" } else { " " + version }
+        let from = if d.listed { "" } else { " (from {d.by.join(", ")})" }
+        let libs = users.find(|u| u.0 == d.name).map(|u| "; calls C: " + u.1.join(", ")) ?? ""
+        out.print("package {d.name}{at}{from}: {if d.caps.is_empty() { "no capabilities" } else { d.caps.join(", ") }}{libs}")
     }
     0
 }
@@ -1389,8 +1413,11 @@ fn check_grants(fs: Fs, place: disk.Place, gs: List[Str]) -> Result[List[Str], S
             },
         }
         if kind == "net" || kind == "listen" {
-            if !package.host_grant_ok(v) {
-                return Err("{kind} grant `{v}`: a port is a decimal number from 0 to 65535")
+            match package.host_grant_error(v) {
+                Some(why) => {
+                    return Err("{kind} grant {why}")
+                },
+                None => {},
             }
         } else if kind == "fs" {
             let dir = if v.ends_with(":ro") { v.slice(0, v.len() - 3) } else { v }

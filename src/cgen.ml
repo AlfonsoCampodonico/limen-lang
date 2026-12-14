@@ -935,7 +935,8 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
     show_into (List.map (function I.IStr s -> `Lit s | I.IVal (x, ty) -> `Val (a x, ty) | I.IValQ (x, ty) -> `ValQ (a x, ty)) parts)
   | I.RootField (x, f) -> set (sprintf "Cap_root_field(%s, %s)" (a x) (c_string f))
   | I.GroupNew (None, il) -> set (sprintf "w_group_new(%d)" (Bool.to_int (not il)))
-  | I.GroupNew (Some (_, ms), il) -> set (sprintf "w_group_new_until(%s, %d)" (a ms) (Bool.to_int (not il)))
+  | I.GroupNew (Some (I.GAfter (_, ms)), il) -> set (sprintf "w_group_new_until(%s, %d)" (a ms) (Bool.to_int (not il)))
+  | I.GroupNew (Some (I.GRecv ch), il) -> set (sprintf "w_group_new_until_recv(%s, %d)" (a ch) (Bool.to_int (not il)))
   | I.Spawn (g, task, rt, keep) ->
     if not (List.mem rt c.task_tys) then c.task_tys <- c.task_tys @ [ rt ];
     line (sprintf "w_spawn(%s, %s, wtask_%s, sizeof(%s), %s);" (a g) (a task) (cname c rt) (ctype c rt) (if keep then "true" else "false"));
@@ -1280,6 +1281,18 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
     | "cap_on_tls", _ ->
       uses_tls := true;
       io_result (sprintf "Cap_listen_on_tls(%s, %s, %s, %s)" (arg 0) (arg 1) (arg 2) (arg 3)) "(WCap*)r_.ptr"
+    | "cap_udp", TCap Net -> io_result (sprintf "Cap_net_udp(%s, %s)" (arg 0) (arg 1)) "(WCap*)r_.ptr"
+    | "cap_udp", _ -> io_result (sprintf "Cap_listen_udp(%s, %s)" (arg 0) (arg 1)) "(WCap*)r_.ptr"
+    | "cap_send", _ -> io_result (sprintf "Cap_udp_send(%s, %s)" (arg 0) (arg 1)) "0"
+    | "cap_recv", TCap UdpConn -> io_result (sprintf "Cap_udp_recv(%s)" (arg 0)) "r_.val"
+    | "cap_recv_within", TCap UdpConn -> io_result (sprintf "Cap_udp_recv_within(%s, %s, %s)" (arg 0) (arg 1) (arg 2)) "r_.val"
+    | ("cap_recv" | "cap_recv_within"), _ ->
+      let from = TNamed (Ast.tuple_name 2, [ TBytes; TCap UdpPeer ]) in
+      io_result
+        (if name = "cap_recv" then sprintf "Cap_udp_recv_from(%s)" (arg 0)
+         else sprintf "Cap_udp_recv_from_within(%s, %s, %s)" (arg 0) (arg 1) (arg 2))
+        (sprintf "({ WDatagram *d_ = (WDatagram*)r_.ptr; %s v_ = { d_->data, d_->peer }; free(d_); v_; })" (ctype c from))
+    | "cap_address", _ -> set (sprintf "Cap_udp_address(%s)" (arg 0))
     | "cap_port", _ -> set (sprintf "(int64_t)(%s)->port" (arg 0))
     | "cap_close", _ -> line (sprintf "Cap_sock_close(%s);" (arg 0)); set "0"
     | "cap_read", _ -> io_result (sprintf "Cap_fs_read(%s, %s)" (arg 0) (arg 1)) "r_.val"
@@ -1295,6 +1308,7 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
       line "}"
     | "cap_revoke", TCap Revoker -> line (sprintf "Cap_revoke(%s);" (arg 0)); set "0"
     | "cap_is_revoked", TCap Revoker -> set (sprintf "Cap_is_revoked(%s)" (arg 0))
+    | "cap_stop_requested", TCap Signals -> ignore (cname c t); set (sprintf "w_stop_requested(sizeof(%s))" (ctype c TUnit))
     | _ ->
       ignore sp;
       failwith (sprintf "cgen: unknown primitive %s on %s" name (show rt)))
@@ -2666,12 +2680,12 @@ let program (g : Lower.gctx) (prog : I.program) : string =
       cbdefs ^ String.concat "" c.bjobs;
       "/* ---- dyn vtables ---- */"; Buffer.contents dynbuf; Buffer.contents bodies; Buffer.contents main ]
   in
-  (* Only a group with a deadline can cancel a task (the deadline cancels
+  (* Only a group with an `until` can cancel a task (it cancels
      the group, and a cancelled group's tasks are cancelled with it). In a
      program with none, every checkpoint is a load of a counter that stays
      0: say so, so the C compiler drops them from loops. *)
   let never_stops =
-    if List.exists (fun part -> contains part "w_group_new_until(") program then []
+    if List.exists (fun part -> contains part "w_group_new_until") program then []
     else [ no_checkpoints ]
   in
   let program = if !Lower.lines then List.map pin_lines program else program in

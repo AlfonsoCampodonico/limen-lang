@@ -542,8 +542,9 @@ and parse_primary st ns =
         skip st;
         let d = parse_expr_ns st in
         match d.edesc with
-        | EMethod (clk, "after", _, [ ms ]) -> Some (clk, ms)
-        | _ -> raise (Diag.Fatal (Diag.make "E0003" d.espan "a group deadline is `group g until clock.after(ms) { ... }`")))
+        | EMethod (clk, "after", _, [ ms ]) -> Some (UAfter (clk, ms))
+        | EMethod (ch, "recv", _, []) -> Some (URecv ch)
+        | _ -> raise (Diag.Fatal (Diag.make "E0003" d.espan "a group stops at a deadline, `group g until clock.after(ms) { ... }`, or when a channel closes or gives a value, `group g until stop.recv() { ... }`")))
       | _ -> None
     in
     let b = parse_block st in

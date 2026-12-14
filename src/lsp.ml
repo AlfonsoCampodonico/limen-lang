@@ -84,9 +84,40 @@ let slice text (sp : Span.t) =
    whose text changed since the last. *)
 let parses = Modules.parse_cache ()
 
+(* The packages of the program around the file at [path], from limen.lock and
+   the cache; nothing is fetched. They are worked out again only when one of
+   the files they come from changed. *)
+let packages_seen : (string, (string * string option) list * (Package.t option, Diag.t) result) Hashtbl.t = Hashtbl.create 4
+
+let packages path : (Package.t option, Diag.t) result =
+  match Package.find path with
+  | None -> Ok None
+  | Some toml -> (
+    let now f = (f, try Some (In_channel.with_open_bin f In_channel.input_all) with Sys_error _ -> None) in
+    match Hashtbl.find_opt packages_seen toml with
+    | Some (files, p) when List.for_all (fun (f, t) -> now f = (f, t)) files -> p
+    | _ ->
+      let p = Package.load path in
+      let dirs =
+        match p with
+        | Ok (Some p) -> List.map (fun (d : Package.dep) -> Filename.concat d.dir (if d.source = Package.Path then "limen.toml" else d.dname ^ ".lmn")) p.deps
+        | _ -> []
+      in
+      (* a problem may be put right anywhere, the cache included *)
+      if Result.is_ok p then
+        Hashtbl.replace packages_seen toml (List.map now (toml :: Filename.concat (Filename.dirname toml) "limen.lock" :: dirs), p);
+      p)
+
+let deps_of path = match packages path with Ok (Some p) -> p.deps | _ -> []
+
 let load_program path text =
-  match Modules.load ~cache:parses path text with
-  | [], (_ :: _ as ds) -> ([], ds)
+  match Modules.load ~cache:parses ~deps:(deps_of path) path text with
+  | [], (_ :: _ as ds) -> (
+    (* a module that is not found, when the packages could not be: say why *)
+    match packages path with
+    | Error p when List.exists (fun (d : Diag.t) -> d.code = "E0401" && d.span.file = path) ds ->
+      ([], List.map (fun (d : Diag.t) -> if d.code = "E0401" then { p with span = d.span } else d) ds)
+    | _ -> ([], ds))
   | items, loading ->
     let ds, _ = Check.check_program items in
     (Embed.user_items items, loading @ ds)
@@ -135,7 +166,7 @@ let rec walk_expr (f : expr -> unit) e =
   | EIfLet (cs, b, eo) -> List.iter (function CLet (_, _, e) | CExpr e -> w e) cs; walk_block f b; Option.iter w eo
   | EMatch (s, arms) -> w s; List.iter (fun a -> Option.iter w a.aguard; w a.abody) arms
   | EBlock b -> walk_block f b
-  | EGroup (_, _, until, b) -> Option.iter (fun (c, ms) -> w c; w ms) until; walk_block f b
+  | EGroup (_, _, until, b) -> List.iter w (until_exprs until); walk_block f b
   | EClosure (_, body) -> w body
   | EStruct (_, _, fs) -> List.iter (fun (_, _, x) -> w x) fs
   | EWith (b, fs) -> w b; List.iter (fun (_, _, x) -> w x) fs
@@ -301,8 +332,8 @@ let uses_of text =
 let module_completions path text name =
   if not (List.mem name (uses_of text)) then None
   else
-    match Modules.find_module ~deps:[] ~from:path (Filename.dirname path) name with
-    | Some (p, Some src, _) -> (
+    match Modules.find_module ~deps:(deps_of path) ~pkg:None ~from:path (Filename.dirname path) name with
+    | Some { at = p; text = Some src; _ } -> (
       match Parser.parse_file p src with
       | exception Diag.Fatal _ -> Some []
       | f ->

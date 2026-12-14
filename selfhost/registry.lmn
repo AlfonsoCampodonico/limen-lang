@@ -19,6 +19,7 @@
 // as `check` (selfhost/limen.lmn's front).
 use ast
 use caps
+use choose
 use diag
 use disk
 use gitdeps
@@ -26,6 +27,7 @@ use loader
 use package
 use paths
 use typecheck
+use versions
 
 pub fn default_index() -> Str {
     "https://github.com/AlfonsoCampodonico/limen-index.git"
@@ -36,11 +38,17 @@ fn help() -> Str {
 }
 
 // A program that uses a package, checked: its items, what each function
-// takes, and the modules that belong to each dependency.
+// takes, the modules that belong to each dependency, and what loading it
+// warned of.
 pub struct Examined {
     items: List[ast.Item],
     infos: List[typecheck.FnInfo],
     packages: List[(Str, Str)],
+    warnings: List[diag.Diag],
+}
+
+pub fn modules_of(self: Examined, name: Str) -> List[(Str, Str)] {
+    self.packages.filter(|p| p.1 == name)
 }
 
 pub struct Ctx {
@@ -68,7 +76,7 @@ struct Entry {
 }
 
 // A failed command: its sentence, then status 1.
-fn finish(cx: Ctx, r: Result[Bool, Str]) -> Int {
+pub fn finish(cx: Ctx, r: Result[Bool, Str]) -> Int {
     match r {
         Ok(_) => 0,
         Err(m) => {
@@ -84,16 +92,14 @@ pub fn name_ok(n: Str) -> Bool {
 }
 
 // `FILE:LINE` of byte `lo` of `src`, read from `shown`.
-fn where(shown: Str, src: Str, lo: Int) -> Str {
+pub fn where(shown: Str, src: Str, lo: Int) -> Str {
     "{shown}:{src.slice(0, lo).bytes().count(|b| b == 10) + 1}"
 }
 
 // ---------- reading the index ----------
 
-fn fields() -> List[Str] {
-    ["name", "git", "tag", "commit", "description", "caps"]
-}
-
+// A field this compiler does not know is skipped, so that an index can have
+// new ones.
 fn parse_index(shown: Str, src: Str) -> Result[List[Entry], Str] {
     let bad = |span: ast.Span, m: Str| where(shown, src, span.lo) + ": " + m
     let tables = package.tables(0, src).map_error(|d| bad(d.span, d.message))?
@@ -109,11 +115,6 @@ fn parse_index(shown: Str, src: Str) -> Result[List[Entry], Str] {
                 _ => Err(bad(x.span, "`{k}` is a string")),
             },
             None => Err(bad(t.span, "this entry has no `{k}`")),
-        }
-        for k in t.keys {
-            if !fields().contains(k.name) {
-                return Err(bad(k.span, "unknown field `{k.name}`; an entry has {fields().join(", ")}"))
-            }
         }
         let name = str("name")?
         let git = str("git")?
@@ -221,59 +222,13 @@ fn fetch_index(cx: Ctx, loc: Str, default: Bool, tmp: Str) -> Result[List[Entry]
 
 // ---------- versions ----------
 
-// Tags compare as versions: a leading `v` is dropped, and the parts between
-// dots compare as numbers when both are.
-fn compare_versions(a: Str, b: Str) -> Int {
-    let parts = |t: Str| {
-        let bare = if t.starts_with("v") || t.starts_with("V") { t.slice(1, t.len()) } else { t }
-        bare.split(".")
-    }
-    let (xs, ys) = (parts(a), parts(b))
-    let mut i = 0
-    while true {
-        if i >= xs.len() && i >= ys.len() {
-            return 0
-        }
-        if i >= xs.len() {
-            return -1
-        }
-        if i >= ys.len() {
-            return 1
-        }
-        let (x, y) = (xs[i], ys[i])
-        let c = match (int_of(x), int_of(y)) {
-            (Some(m), Some(n)) => if m < n { -1 } else if m > n { 1 } else { 0 },
-            _ => if x < y { -1 } else if x > y { 1 } else { 0 },
-        }
-        if c != 0 {
-            return c
-        }
-        i = i + 1
-    }
-    0
-}
-
-// OCaml's int_of_string_opt on the decimal numbers a tag holds: an optional
-// sign, then digits and `_` after the first digit.
-fn int_of(s: Str) -> Option[Int] {
-    let bs = s.bytes()
-    let start = if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 }
-    if bs.len() <= start || !(bs[start] >= 48 && bs[start] <= 57) {
-        return None
-    }
-    if !bs.skip(start).all(|c| (c >= 48 && c <= 57) || c == 95) {
-        return None
-    }
-    s.replace("_", "").replace("+", "").parse_int()
-}
-
 // The versions of `name`, newest first; equal versions keep the index's
 // order.
-fn versions(entries: List[Entry], name: Str) -> List[Entry] {
+fn versions_of(entries: List[Entry], name: Str) -> List[Entry] {
     let mut out: List[Entry] = []
     for e in entries.filter(|e| e.name == name) {
         let mut k = out.len()
-        while k > 0 && compare_versions(e.tag, out[k - 1].tag) > 0 {
+        while k > 0 && versions.compare_tags(e.tag, out[k - 1].tag) > 0 {
             k = k - 1
         }
         out = out.take(k) + [e] + out.skip(k)
@@ -308,7 +263,7 @@ fn search_in(cx: Ctx, words: List[Str]) -> Result[Bool, Str] {
     }
     let mut found: List[(Entry, List[Entry])] = []
     for n in names {
-        let all = versions(entries, n)
+        let all = versions_of(entries, n)
         let latest = all[0]
         let text = (n + " " + latest.description).to_lower()
         if words.all(|w| text.contains(w)) {
@@ -332,29 +287,21 @@ fn search_in(cx: Ctx, words: List[Str]) -> Result[Bool, Str] {
 // ---------- what a package uses ----------
 
 // A TOML string, as limen.toml and the index write them.
-fn quote(s: Str) -> Str {
+pub fn quote(s: Str) -> Str {
     "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\""
 }
 
-fn list(xs: List[Str]) -> Str {
+pub fn list(xs: List[Str]) -> Str {
     "[" + xs.map(quote).join(", ") + "]"
 }
 
-// Check package `name` in `dir` as a dependency of an empty program that
-// uses it, with `deps` the other dependencies it may use itself. Gives the
-// program and the modules that belong to the package.
-fn examine(cx: Ctx, name: Str, dir: Str, deps: List[(Str, Str)]) -> Result[(Examined, List[(Str, Str)]), Str] {
+// Check package `name`, one of `deps`, as a dependency of an empty program
+// that uses it and lists all of `deps` by directory.
+pub fn examine(cx: Ctx, deps: List[package.Dep], name: Str) -> Result[Examined, Str] {
     let fs = cx.fs
     let work = paths.concat(cx.tmp, "limen-package-{cx.git.rand.int(0, 1 << 30)}-{cx.git.rand.int(0, 1 << 30)}")
     gitdeps.make_dirs(fs, cx.place.locate(work))
-    // the dependencies as a limen.toml lists them, the first of a name only
-    let mut listed: List[(Str, Str)] = []
-    for d in [(name, dir)] + deps {
-        if !listed.any(|x| x.0 == d.0) {
-            listed.push(d)
-        }
-    }
-    let toml = "[dependencies]\n" + listed.map(|d| "{d.0} = \{ path = {quote(d.1)} \}\n").join("")
+    let toml = "[dependencies]\n" + deps.map(|d| "{d.name} = \{ path = {quote(d.dir)} \}\n").join("")
     let main = paths.concat(work, "main.lmn")
     let wrote = fs.write(cx.place.locate(paths.concat(work, "limen.toml")), toml).flat_map(|_| fs.write(cx.place.locate(main), "use {name}\n\nfn main(root: Root) \{\n}\n"))
     let got = match wrote {
@@ -362,10 +309,7 @@ fn examine(cx: Ctx, name: Str, dir: Str, deps: List[(Str, Str)]) -> Result[(Exam
         Err(e) => Err("cannot write {work}: {e}"),
     }
     gitdeps.remove_all(fs, cx.place.locate(work))
-    match got {
-        Ok(x) => Ok((x, x.packages.filter(|p| p.1 == name))),
-        Err(rendered) => Err("`{name}` does not check:\n{rendered}"),
-    }
+    got.map_error(|rendered| "`{name}` does not check:\n{rendered}")
 }
 
 fn in_package(mine: List[(Str, Str)], i: typecheck.FnInfo) -> Bool {
@@ -377,7 +321,7 @@ fn in_package(mine: List[(Str, Str)], i: typecheck.FnInfo) -> Bool {
 
 // The capabilities the package's functions take, written as in limen.toml,
 // plus "foreign" when it calls C.
-fn caps_used(mine: List[(Str, Str)], infos: List[typecheck.FnInfo]) -> Result[List[Str], Str] {
+pub fn caps_used(mine: List[(Str, Str)], infos: List[typecheck.FnInfo]) -> Result[List[Str], Str] {
     let infos = infos.filter(|i| in_package(mine, i))
     match infos.find(|i| i.caps.contains("Root")) {
         Some(i) => {
@@ -395,7 +339,7 @@ fn caps_used(mine: List[(Str, Str)], infos: List[typecheck.FnInfo]) -> Result[Li
 // The package around `main` as a build loads it: its limen.toml read, its
 // embed roots checked and its git dependencies fetched; None when there is
 // no limen.toml. A problem comes back rendered.
-fn manifest(cx: Ctx, main: Str) -> Result[Option[package.Manifest], Str] {
+pub fn manifest(cx: Ctx, main: Str) -> Result[Option[package.Manifest], Str] {
     let fs = cx.fs
     let toml = match loader.find_manifest(fs, cx.place, main) {
         Some(t) => t,
@@ -416,8 +360,8 @@ fn manifest(cx: Ctx, main: Str) -> Result[Option[package.Manifest], Str] {
             return Err(diag.error("E0321", span, "embed root `{r}` is not a directory (looked for {full})").render(files))
         }
     }
-    match cx.git.resolve(fs, cx.place, m, files) {
-        Ok(m) => Ok(Some(m)),
+    match choose.resolve(Some(cx.git), fs, cx.place, m, files, []) {
+        Ok(c) => Ok(Some(c.manifest)),
         Err((files, d)) => Err(d.render(files)),
     }
 }
@@ -491,9 +435,21 @@ fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
     let url = if url.starts_with("/") { "file://" + url } else { url }
     let url = if package.git_url_ok(url) { url } else { "" }
     // its own dependencies, as its limen.toml lists them
-    let deps = (manifest(cx, file)?).map(|m| m.deps.map(|d| (d.name, d.dir))) ?? []
-    let (x, mine) = examine(cx, name, dir, deps)?
-    let cs = caps_used(mine, x.infos)?
+    let deps = (manifest(cx, file)?).map(|m| m.deps) ?? []
+    for d in deps {
+        if d.git.is_none() && !((real_dir(cx, d.dir) ?? d.dir) + "/").starts_with(dir + "/") {
+            return Err("its dependency `{d.name}` is at {d.dir}, outside the repository, where nobody who fetches it with git has it: give it as `git`, with a `tag`")
+        }
+    }
+    let itself = package.Dep { name, dir, caps: [], span: diag.nowhere(), git: None, listed: true, by: [], needs: [] }
+    let x = examine(cx, [itself] + deps.filter(|d| d.name != name), name)?
+    match x.warnings.find(|d| d.code == "W0005") {
+        Some(d) => {
+            return Err(d.message + d.notes.map(|n| "\n" + n).join(""))
+        },
+        None => {},
+    }
+    let cs = caps_used(x.modules_of(name), x.infos)?
     let out = cx.out
     out.print("[[package]]")
     out.print("name = {quote(name)}")
@@ -511,10 +467,11 @@ fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
 
 // ---------- limen add ----------
 
-// `line` added at the end of the [dependencies] table of limen.toml's text.
-fn insert_dependency(old: Str, line: Str) -> Str {
+// `line` added at the end of table `[table]` of limen.toml's text.
+pub fn insert_line(table: Str, old: Str, line: Str) -> Str {
+    let header = "[" + table + "]"
     if old.trim() == "" {
-        return "[dependencies]\n" + line + "\n"
+        return header + "\n" + line + "\n"
     }
     let lines = old.split("\n")
     let n = lines.len()
@@ -522,10 +479,10 @@ fn insert_dependency(old: Str, line: Str) -> Str {
         let t = lines[i].trim()
         t != "" && t.starts_with("[")
     }
-    let h = match (0..<n).find(|i| lines[i].trim().starts_with("[dependencies]")) {
+    let h = match (0..<n).find(|i| lines[i].trim().starts_with(header)) {
         Some(h) => h,
         None => {
-            return old + (if old.ends_with("\n") { "" } else { "\n" }) + "\n[dependencies]\n" + line + "\n"
+            return old + (if old.ends_with("\n") { "" } else { "\n" }) + "\n" + header + "\n" + line + "\n"
         },
     }
     let mut j = h + 1
@@ -536,6 +493,41 @@ fn insert_dependency(old: Str, line: Str) -> Str {
         j = j - 1
     }
     (lines.take(j) + [line] + lines.skip(j)).join("\n")
+}
+
+// limen.toml's text without the bytes of `span`, a key and its value, and
+// the rest of its line.
+pub fn remove_line(old: Str, span: ast.Span) -> Str {
+    let after = old.slice(span.hi, old.len())
+    old.slice(0, span.lo) + match after.index_of("\n") {
+        Some(i) => after.slice(i + 1, after.len()),
+        None => "",
+    }
+}
+
+// The packages `text`, limen.toml's, gives the program, with `known` a line
+// of limen.lock for `name`; limen.lock is written with `write`.
+fn packages_with(cx: Ctx, name: Str, toml: Str, text: Str, known: gitdeps.Line, write: Bool) -> Result[List[package.Dep], Str] {
+    let m = package.parse(0, toml, text).map_error(|d| "could not add `{name}` to {toml}: {where(toml, text, d.span.lo)}: {d.message}")?
+    match choose.resolve(Some({ cx.git with write_lock: write }), cx.fs, cx.place, m, [diag.Source { path: toml, text }], [known]) {
+        Ok(c) => Ok(c.manifest.deps),
+        Err((files, d)) => Err("could not add `{name}`:\n{d.render(files)}"),
+    }
+}
+
+// The packages of `deps` that `name` leads to, itself included.
+fn reached(deps: List[package.Dep], name: Str) -> List[Str] {
+    let mut out = [name]
+    let mut i = 0
+    while i < out.len() {
+        for n in deps.find(|d| d.name == out[i]).map(|d| d.needs) ?? [] {
+            if !out.contains(n) {
+                out.push(n)
+            }
+        }
+        i = i + 1
+    }
+    out
 }
 
 pub fn add(cx: Ctx, spec: Str) -> Int {
@@ -549,7 +541,7 @@ fn add_to(cx: Ctx, spec: Str) -> Result[Bool, Str] {
         None => (spec, None),
     }
     let entries = load(cx)?
-    let all = versions(entries, name)
+    let all = versions_of(entries, name)
     if all.is_empty() {
         return Err("the index has no package named `{name}`; try `limen search {name}`")
     }
@@ -569,7 +561,7 @@ fn add_to(cx: Ctx, spec: Str) -> Result[Bool, Str] {
     let old = if fs.exists(cx.place.locate(toml)) { fs.read(cx.place.locate(toml)) ?? "" } else { "" }
     let pkg = if old == "" { None } else { manifest(cx, here)? }
     let existing = pkg.map(|p| p.deps) ?? []
-    if existing.any(|d| d.name == name) {
+    if existing.any(|d| d.name == name && d.listed) {
         return Err("`{name}` is already a dependency in {toml}; to change its version, edit its tag there")
     }
     // the tag must still point where it did when the package was indexed
@@ -578,13 +570,30 @@ fn add_to(cx: Ctx, spec: Str) -> Result[Bool, Str] {
         return Err("tag {e.tag} of {e.git} now points at commit {commit}, but the index recorded {e.commit}: the tag was moved after the package was indexed. Not adding it; ask its author or the index which commit is right")
     }
     let dir = cx.git.commit_dir(e.git, commit)
-    let (x, mine) = examine(cx, name, dir, existing.map(|d| (d.name, d.dir)))?
-    // the package at that tag may use no more than the index lists: the same
-    // check as for any dependency, with exactly those caps
     let cs = e.caps.filter(|c| c != "foreign")
     let calls_c = e.caps.contains("foreign")
-    let dep = package.Dep { name, dir, caps: cs, span: diag.nowhere(), git: Some(package.Git { url: e.git, rev: "tag:" + e.tag }) }
-    let as_listed = package.Manifest { name: "", path: toml, deps: [dep], grants: [], trust: if calls_c { [name] } else { [] }, embed_roots: [] }
+    let line = "{name} = \{ git = {quote(e.git)}, tag = {quote(e.tag)}, caps = {list(cs)} \}"
+    // a package others brought until now has its caps on its own line
+    let old = match pkg.flat_map(|p| p.pkg_caps.find(|c| c.0 == name)) {
+        Some((_, _, span)) => remove_line(old, span),
+        None => old,
+    }
+    let text = insert_line("dependencies", old, line)
+    // the packages of the program with it in, at the versions it will get
+    let hash = gitdeps.content_hash(fs, cx.place.locate(dir)).map_error(|m| "cannot fetch `{name}` from {e.git}: {m}")?
+    let known = gitdeps.Line { name, url: e.git, rev: "tag:" + e.tag, commit, hash }
+    let deps = packages_with(cx, name, toml, text, known, false)?
+    let got = match deps.find(|d| d.name == name) {
+        Some(d) => d,
+        None => {
+            return Err("could not add `{name}` to {toml}")
+        },
+    }
+    let x = examine(cx, deps.map(|d| if d.name == name { { d with dir } } else { d }), name)?
+    let mine = x.modules_of(name)
+    // the package at that tag may use no more than the index lists: the same
+    // check as for any dependency, with exactly those caps
+    let as_listed = package.Manifest { name: "", path: toml, deps: [{ got with caps: cs }], grants: [], trust: if calls_c { [name] } else { [] }, embed_roots: [], pkg_caps: [] }
     match caps.enforce([], false, as_listed, mine, x.infos) {
         [] => {},
         [d, ..] => {
@@ -593,27 +602,26 @@ fn add_to(cx: Ctx, spec: Str) -> Result[Bool, Str] {
             return Err("`{name}` {e.tag} {what}, which the index does not list (it lists {if e.caps.is_empty() { "none" } else { e.caps.join(", ") }}). The index entry does not match the code at that tag, so it was not added")
         },
     }
-    let line = "{name} = \{ git = {quote(e.git)}, tag = {quote(e.tag)}, caps = {list(cs)} \}"
-    let text = insert_dependency(old, line)
-    match package.parse(0, toml, text) {
-        Ok(_) => {},
-        Err(d) => {
-            return Err("could not add `{name}` to {toml}: {where(toml, text, d.span.lo)}: {d.message}")
-        },
+    // what it brings that was not there, and what that takes
+    let leads_to = reached(deps, name)
+    let mut brought: List[(package.Dep, List[Str])] = []
+    let mut text = text
+    for d in deps {
+        if d.listed || existing.any(|x| x.name == d.name) || !leads_to.contains(d.name) {
+            continue
+        }
+        let takes = (caps_used(x.modules_of(d.name), x.infos)?).filter(|c| c != "foreign")
+        brought.push((d, takes))
+        if !takes.is_empty() {
+            text = insert_line("caps", text, "{d.name} = {list(takes)}")
+        }
     }
-    // pin the commit that was checked, so the first build does not fetch the tag again
-    let lock = paths.concat(paths.dirname(toml), "limen.lock")
-    let kept = if fs.exists(cx.place.locate(lock)) {
-        (fs.read(cx.place.locate(lock)) ?? "").split("\n").filter(|l| l != "" && l.trim().split(" ")[0] != name)
-    } else {
-        [gitdeps.header().trim()]
-    }
-    let hash = gitdeps.content_hash(fs, cx.place.locate(dir)).map_error(|m| "cannot fetch `{name}` from {e.git}: {m}")?
-    let lock_line = "{name} {e.git} tag:{e.tag} {commit} {hash}"
-    match fs.write(cx.place.locate(lock), (kept + [lock_line]).map(|l| l + "\n").join("")).flat_map(|_| fs.write(cx.place.locate(toml), text)) {
+    // pin the commits that were checked, so the first build does not fetch them again
+    packages_with(cx, name, toml, text, known, true)?
+    match fs.write(cx.place.locate(toml), text) {
         Ok(_) => {},
         Err(err) => {
-            return Err("cannot write {err}")
+            return Err("cannot write {toml}: {err}")
         },
     }
     let out = cx.out
@@ -622,12 +630,35 @@ fn add_to(cx: Ctx, spec: Str) -> Result[Bool, Str] {
         out.print("{name} may use no capabilities: it is pure")
     } else {
         out.print("{name} may use: {cs.join(", ")}")
-        out.print("these are what you grant it; it gets each one only when your code passes it in")
+        if brought.is_empty() {
+            out.print("these are what you grant it; it gets each one only when your code passes it in")
+        }
     }
-    if calls_c {
-        let libs = caps.c_users(x.items, x.packages).find(|u| u.0 == name).map(|u| u.1) ?? []
-        out.print("{name} calls C{if libs.is_empty() { "" } else { " (" + libs.join(", ") + ")" }}. Calling C is full trust, so it was not granted:")
-        out.print("if you trust {name} with everything your program can do, add this to limen.toml yourself:\n\n[trust]\nforeign = [{quote(name)}]")
+    let version = package.version_text(got)
+    if version != e.tag {
+        out.print("the program gets {name} {version}, which {got.by.join(" and ")} asks for")
+    }
+    if !brought.is_empty() {
+        out.print("it brings {if brought.len() == 1 { "1 package" } else { "{brought.len()} packages" }}:")
+        let named = brought.map(|b| ((b.0.name + " " + package.version_text(b.0)).trim(), b.1))
+        let width = named.fold(0, |w, b| w.max(b.0.len()))
+        for (n, takes) in named {
+            let pad = (0..<width - n.len()).map(|_| " ").join("")
+            out.print("  {n}{pad}  {if takes.is_empty() { "no capabilities" } else { takes.join(", ") + ", written to [caps]" }}")
+        }
+        if !cs.is_empty() || brought.any(|b| !b.1.is_empty()) {
+            out.print("these are what you grant; each gets one only when your code, or a package you gave it to, passes it in")
+        }
+    }
+    let c_users = caps.c_users(x.items, x.packages)
+    let libs = |n: Str| c_users.find(|u| u.0 == n).map(|u| u.1) ?? []
+    let users = (if calls_c { [name] } else { [] }) + brought.map(|b| b.0.name).filter(|n| !libs(n).is_empty())
+    if !users.is_empty() {
+        for n in users {
+            let ls = libs(n)
+            out.print("{n} calls C{if ls.is_empty() { "" } else { " (" + ls.join(", ") + ")" }}. Calling C is full trust, so it was not granted:")
+        }
+        out.print("if you trust {users.join(" and ")} with everything your program can do, add this to limen.toml yourself:\n\n[trust]\nforeign = {list(users)}")
     }
     Ok(true)
 }

@@ -26,4 +26,17 @@ fn main(root: Root) {
     let ys = group g until clock.after("x") {
         g.go(|| 1)
     }
+    // and groups a channel stops
+    let zs = group g until 5.recv() {
+        g.go(|| 1)
+    }
+    let ws: List[Int] = group g until c.recv() {
+        g.go(|| 1)
+    }
+    let stop: Chan[Int] = root.signals.stop_requested()
+    root.signals.on(1)
+    let pick = |ch| group g until ch.recv() {
+        g.go(|| 1)
+    }
+    let n = pick(c)
 }

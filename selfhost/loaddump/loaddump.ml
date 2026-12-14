@@ -65,7 +65,7 @@ let rec expr (e : expr) =
   | EClosure (ps, body) -> List.iter (fun (_, t, psp) -> sp psp; opt ty t) ps; expr body
   | EStruct (_, nsp, fields) -> sp nsp; List.iter (fun (_, fsp, x) -> sp fsp; expr x) fields
   | EWith (b, fields) -> expr b; List.iter (fun (_, fsp, x) -> sp fsp; expr x) fields
-  | EGroup (_, _, until, b) -> opt (fun (c, ms) -> expr c; expr ms) until; block b
+  | EGroup (_, _, until, b) -> List.iter expr (until_exprs until); block b
   | EDyn (x, _) -> expr x
   | ESelect arms ->
     List.iter
@@ -187,7 +187,7 @@ let () =
   match Package.load path with
   | Error d -> diag d
   | Ok pkg -> (
-    let deps = match pkg with Some p -> List.map (fun (d : Package.dep) -> (d.dname, d.dir)) p.deps | None -> [] in
+    let deps = match pkg with Some p -> p.deps | None -> [] in
     let root = match pkg with Some p -> Filename.dirname p.file | None -> Filename.dirname path in
     let roots = match pkg with Some p -> List.map (fun (r, full, _) -> (r, full)) p.embed_roots | None -> [] in
     match Modules.load ~deps ~root ~roots path src with

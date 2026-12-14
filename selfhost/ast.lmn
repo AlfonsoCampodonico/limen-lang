@@ -165,7 +165,7 @@ pub enum ExprDesc {
     // `#tupleN` with fields `0`, `1`, ...
     EStruct(Str, Span, List[FieldInit]),
     // `group g interleaved until clock.after(ms) { ... }`
-    EGroup(Str, Bool, Option[Deadline], Block),
+    EGroup(Str, Bool, Option[Until], Block),
     ESelect(List[SelArm]),
     // `x |> f(a)`, kept as written; it becomes `f(x, a)` when modules load
     EPipe(Expr, Expr),
@@ -211,9 +211,20 @@ pub struct FieldInit {
 }
 
 // the deadline of a group: `until clock.after(ms)`
-pub struct Deadline {
-    clock: Expr,
-    ms: Expr,
+// What cancels a group: `until clock.after(ms)`, its clock and milliseconds,
+// or `until ch.recv()`, its channel.
+pub enum Until {
+    UAfter(Expr, Expr),
+    URecv(Expr),
+}
+
+// The expressions of a group's `until`, in the order they run.
+pub fn until_exprs(u: Option[Until]) -> List[Expr] {
+    match u {
+        Some(UAfter(clock, ms)) => [clock, ms],
+        Some(URecv(ch)) => [ch],
+        None => [],
+    }
 }
 
 pub struct Arm {

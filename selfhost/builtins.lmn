@@ -187,10 +187,14 @@ fn cap_methods(c: Str, io: types.Ty) -> List[Method] {
     // `fs.revocable()`: the same authority, and a switch that withdraws it
     let revocable = m("revocable", [], TNamed("#tuple2", [TCap(c), TCap("Revoker")]))
     match c {
-        "Net" => [m("get", [TStr], res(TNamed("HttpResponse", []))), m("only", [TStr], TCap("Net")), m("connect", [TStr], res(TCap("Conn"))), m("connect_tls", [TStr], res(TCap("Conn"))), m("trusting", [TStr], res(TCap("Net"))), m("presenting", [TStr, TStr], res(TCap("Net"))), m("offering", [TList(TStr)], res(TCap("Net"))), revocable],
-        "Listen" => [m("on", [TStr], res(TCap("Listener"))), m("on_tls", [TStr, TStr, TStr], res(TCap("Listener"))), m("offering", [TList(TStr)], res(TCap("Listen"))), revocable],
+        "Net" => [m("get", [TStr], res(TNamed("HttpResponse", []))), m("only", [TStr], TCap("Net")), m("connect", [TStr], res(TCap("Conn"))), m("connect_tls", [TStr], res(TCap("Conn"))), m("trusting", [TStr], res(TCap("Net"))), m("presenting", [TStr, TStr], res(TCap("Net"))), m("offering", [TList(TStr)], res(TCap("Net"))), m("udp", [TStr], res(TCap("UdpConn"))), revocable],
+        "Listen" => [m("on", [TStr], res(TCap("Listener"))), m("on_tls", [TStr, TStr, TStr], res(TCap("Listener"))), m("offering", [TList(TStr)], res(TCap("Listen"))), m("udp", [TStr], res(TCap("UdpListener"))), revocable],
         "Listener" => [m("accept", [], res(TCap("Conn"))), m("port", [], TInt), m("close", [], TUnit)],
         "Conn" => [m("read", [], res(TStr)), m("write", [TStr], res(TUnit)), m("read_within", [TCap("Clock"), TInt], res(TStr)), m("write_within", [TCap("Clock"), TInt, TStr], res(TUnit)), m("start_tls", [TStr], res(TUnit)), m("protocol", [], TStr), m("close", [], TUnit)],
+        "UdpConn" => [m("send", [TBytes], res(TUnit)), m("recv", [], res(TBytes)), m("recv_within", [TCap("Clock"), TInt], res(TBytes)), m("close", [], TUnit)],
+        // a datagram and its sender, whom it can be answered through
+        "UdpListener" => [m("recv", [], res(TNamed("#tuple2", [TBytes, TCap("UdpPeer")]))), m("recv_within", [TCap("Clock"), TInt], res(TNamed("#tuple2", [TBytes, TCap("UdpPeer")]))), m("port", [], TInt), m("close", [], TUnit)],
+        "UdpPeer" => [m("send", [TBytes], res(TUnit)), m("address", [], TStr)],
         "Fs" => [
             m("read", [TStr], res(TStr)),
             m("read_at", [TStr, TInt, TInt], res(TBytes)),
@@ -221,6 +225,7 @@ fn cap_methods(c: Str, io: types.Ty) -> List[Method] {
         "Exec" => [m("run", [TStr, TList(TStr)], res(TNamed("ProcessOutput", []))), m("replace", [TStr, TList(TStr)], res(TUnit)), m("only", [TStr], TCap("Exec")), m("only_args", [TStr, TList(TStr)], TCap("Exec")), revocable],
         "Foreign" => [m("only", [TStr], TCap("Foreign")), m("allows", [TStr], TBool), m("copy", [TNamed("Handle", []), TInt], TBytes), revocable],
         "Revoker" => [m("revoke", [], TUnit), m("is_revoked", [], TBool)],
+        "Signals" => [m("stop_requested", [], TChan(TUnit))],
         "Root" => [m("args", [], TList(TStr))],
         _ => [],
     }
@@ -282,15 +287,15 @@ pub fn type_name(t: types.Ty) -> Option[Str] {
 }
 
 pub fn root_fields() -> List[(Str, types.Ty)] {
-    [("net", TCap("Net")), ("fs", TCap("Fs")), ("stdout", TCap("Stdout")), ("stderr", TCap("Stderr")), ("clock", TCap("Clock")), ("listen", TCap("Listen")), ("rand", TCap("Rand")), ("stdin", TCap("Stdin")), ("env", TCap("Env")), ("exec", TCap("Exec")), ("foreign", TCap("Foreign"))]
+    [("net", TCap("Net")), ("fs", TCap("Fs")), ("stdout", TCap("Stdout")), ("stderr", TCap("Stderr")), ("clock", TCap("Clock")), ("listen", TCap("Listen")), ("rand", TCap("Rand")), ("stdin", TCap("Stdin")), ("env", TCap("Env")), ("exec", TCap("Exec")), ("foreign", TCap("Foreign")), ("signals", TCap("Signals"))]
 }
 
 pub fn type_names() -> List[Str] {
-    ["Int", "Float", "Bool", "Str", "Bytes", "List", "Array", "Chan", "Atomic", "Shared", "Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Map"]
+    ["Int", "Float", "Bool", "Str", "Bytes", "List", "Array", "Chan", "Atomic", "Shared", "Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Map"]
 }
 
 pub fn cap_names() -> List[Str] {
-    ["Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker"]
+    ["Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer"]
 }
 
 // Built-in bounds with no methods: `Ordered` (the type has `<`) and `Key`

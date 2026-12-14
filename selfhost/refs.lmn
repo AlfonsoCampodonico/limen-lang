@@ -463,12 +463,8 @@ fn expr(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], e: ast.Expr) {
         },
         EBlock(b) => block(ix, mut acc, env, b),
         EGroup(n, _, until, b) => {
-            match until {
-                Some(d) => {
-                    expr(ix, mut acc, env, d.clock)
-                    expr(ix, mut acc, env, d.ms)
-                },
-                None => {},
+            for x in ast.until_exprs(until) {
+                expr(ix, mut acc, env, x)
             }
             let env = match find_word(ix.texts, { e.span with hi: b.span.lo }, n) {
                 Some(sp) => {

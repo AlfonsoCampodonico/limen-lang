@@ -64,9 +64,14 @@ let rec expr e =
   | EStruct (n, _, fs) -> n ^ "{" ^ String.concat "," (List.map (fun (f, _, x) -> f ^ ":" ^ expr x) fs) ^ "}"
   | ESafe (b, _, rest, _) -> "safe(" ^ expr b ^ "," ^ expr rest ^ ")"
   | EWith (b, fs) -> "{" ^ expr b ^ " with " ^ String.concat "," (List.map (fun (f, _, x) -> f ^ ":" ^ expr x) fs) ^ "}"
-  | EGroup (n, il, None, b) -> "group " ^ n ^ (if il then " interleaved" else "") ^ block b
-  | EGroup (n, il, Some (c, ms), b) ->
-    "group " ^ n ^ (if il then " interleaved" else "") ^ " until " ^ expr c ^ ".after(" ^ expr ms ^ ")" ^ block b
+  | EGroup (n, il, until, b) ->
+    let until =
+      match until with
+      | None -> ""
+      | Some (UAfter (c, ms)) -> " until " ^ expr c ^ ".after(" ^ expr ms ^ ")"
+      | Some (URecv ch) -> " until " ^ expr ch ^ ".recv()"
+    in
+    "group " ^ n ^ (if il then " interleaved" else "") ^ until ^ block b
   | EDyn (x, _) -> expr x
   | ESelect arms ->
     "select{"

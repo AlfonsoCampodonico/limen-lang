@@ -142,7 +142,7 @@ pub fn expr(e: ast.Expr, mut next: Int) -> ast.Expr {
         },
         EGroup(name, interleaved, until, b) => {
             let until = match until {
-                Some(d) => Some(deadline(d, mut next)),
+                Some(u) => Some(group_until(u, mut next)),
                 None => None,
             }
             let b = block(b, mut next)
@@ -237,10 +237,15 @@ fn field_inits(fields: List[ast.FieldInit], mut next: Int) -> List[ast.FieldInit
     out
 }
 
-fn deadline(d: ast.Deadline, mut next: Int) -> ast.Deadline {
-    let clock = expr(d.clock, mut next)
-    let ms = expr(d.ms, mut next)
-    ast.Deadline { clock, ms }
+fn group_until(u: ast.Until, mut next: Int) -> ast.Until {
+    match u {
+        UAfter(clock, ms) => {
+            let c = expr(clock, mut next)
+            let m = expr(ms, mut next)
+            UAfter(c, m)
+        },
+        URecv(ch) => URecv(expr(ch, mut next)),
+    }
 }
 
 fn arm(a: ast.Arm, mut next: Int) -> ast.Arm {

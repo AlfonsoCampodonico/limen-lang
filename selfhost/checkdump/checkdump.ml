@@ -39,7 +39,7 @@ and below (e : expr) =
   | EBlock b -> block b
   | EStruct (_, _, fs) -> walk_all (List.map (fun (_, _, x) -> x) fs)
   | EWith (b, fs) -> walk b @ walk_all (List.map (fun (_, _, x) -> x) fs)
-  | EGroup (_, _, until, b) -> (match until with Some (c, ms) -> walk c @ walk ms | None -> []) @ block b
+  | EGroup (_, _, until, b) -> List.concat_map walk (until_exprs until) @ block b
   | ESelect arms ->
     List.concat_map
       (fun a ->
@@ -114,7 +114,7 @@ let () =
   match Package.load path with
   | Error d -> load_diag d
   | Ok pkg -> (
-    let deps = match pkg with Some p -> List.map (fun (d : Package.dep) -> (d.dname, d.dir)) p.deps | None -> [] in
+    let deps = match pkg with Some p -> p.deps | None -> [] in
     let root = match pkg with Some p -> Filename.dirname p.file | None -> Filename.dirname path in
     let roots = match pkg with Some p -> List.map (fun (r, full, _) -> (r, full)) p.embed_roots | None -> [] in
     match Modules.load ~deps ~root ~roots path src with

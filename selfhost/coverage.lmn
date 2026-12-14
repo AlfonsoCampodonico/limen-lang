@@ -152,12 +152,8 @@ fn expr(mut out: List[(Int, Int)], e: ast.Expr) {
             }
         },
         EGroup(_, _, d, b) => {
-            match d {
-                Some(dl) => {
-                    expr(mut out, dl.clock)
-                    expr(mut out, dl.ms)
-                },
-                None => {},
+            for x in ast.until_exprs(d) {
+                expr(mut out, x)
             }
             block(mut out, b)
         },
