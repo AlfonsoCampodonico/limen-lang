@@ -72,6 +72,9 @@ pub enum Input {
     // is the module (`beside`); a file created there is the module from
     // then on, before a dependency or the standard library's
     Beside(Str, Str, Bool),
+    // where a module's file is, through any links: it tells one module
+    // from another
+    Real(Str, Str),
     // whether two paths are the same file
     Same(Str, Str, Bool),
     // a file read that is not among the program's: its text, None when it
@@ -100,10 +103,11 @@ struct Setup {
 }
 
 // The modules found so far, the files read, the problems. Modules are
-// kept by key: the program's by name, the standard library's by "<std>"
-// and the name, so a module of each name can coexist. `resolved` is what
-// each name the program's own modules use resolved to, the first time one
-// used it: the key of the module.
+// kept by key: the standard library's by "<std>" and the name, the others
+// by their file (through any links) and name, so a file is one module
+// however many packages hold it, and each package has its own `util`.
+// `resolved` is what each `use` means: the key of the module, by `use_key`,
+// the file that says it and the name.
 struct Loading {
     mods: Map[Str, rename.Module],
     resolved: Map[Str, Str],
@@ -216,7 +220,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
             return { failed(files, [from_parse(e)]) with inputs: Some(inputs) }
         },
     }
-    let main = rename.Module { name: "", path, file: 0, items: f.items, uses: f.uses, package: None }
+    let main = rename.Module { name: "", path, file: 0, items: f.items, uses: f.uses, package: None, main: false }
     let start = Loading { mods: map(), resolved: map(), files, next_id, errors: [], inputs, parsed: 1 }
     let loading = match visit(fs, std, setup, start, main) {
         Ok(l) => l,
@@ -229,12 +233,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
     if !loading.errors.is_empty() {
         return { failed(loading.files, loading.errors) with inputs: Some(inputs) }
     }
-    // a standard library module the program has a module of the same name
-    // besides is `std/NAME`
-    let mut named: Map[Str, rename.Module] = map()
-    for (key, m) in loading.mods.entries() {
-        named[key] = if rename.is_std(m) && loading.mods.contains(m.name) { { m with name: "std/" + m.name } } else { m }
-    }
+    let named = display_names(loading.mods)
     let others = named.values().sort_by(|m| m.name)
     let packages = others.flat_map(|m| m.package.map(|p| [(m.name, p)]) ?? [])
     let std_modules = others.filter(rename.is_std).map(|m| (m.name, rename.std_name(m)))
@@ -274,12 +273,46 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
     Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, std_modules, embedded: st.embedded, manifest, std_manifest, next_id, forwarders: names, alias_uses: st.alias_uses, inputs: Some(inputs) }
 }
 
+// The modules found, by key, each with the name the program shows it by.
+// When several have one name, the plain name goes to the program's own,
+// else to the package of that name, else to the only one that is not the
+// standard library's; the others are `std/NAME` and `PKG/NAME`.
+fn display_names(mods: Map[Str, rename.Module]) -> Map[Str, rename.Module] {
+    let mut named: Map[Str, rename.Module] = map()
+    let all = mods.entries()
+    for (key, m) in all {
+        let same = all.filter(|x| x.1.name == m.name)
+        let others = same.filter(|x| !rename.is_std(x.1))
+        let plain = if same.len() == 1 {
+            true
+        } else {
+            let first = others.filter(|x| x.1.package.is_none()) + others.filter(|x| x.1.main)
+            match first + (if others.len() == 1 { others } else { [] }) {
+                [best, ..] => best.0 == key,
+                [] => false,
+            }
+        }
+        let name = if plain {
+            m.name
+        } else if rename.is_std(m) {
+            "std/" + m.name
+        } else {
+            m.package.map(|p| p + "/" + m.name) ?? m.name
+        }
+        named[key] = { m with name }
+    }
+    named
+}
+
+fn use_key(file: Str, name: Str) -> Str {
+    file + "\0" + name
+}
+
 // The modules `m` uses, by the names it uses them by.
 fn view(m: rename.Module, named: Map[Str, rename.Module], resolved: Map[Str, Str]) -> Map[Str, rename.Module] {
     let mut v: Map[Str, rename.Module] = map()
     for u in m.uses {
-        let key = if rename.is_std(m) { Some("<std>" + u.text) } else { resolved.get(u.text) }
-        match key.flat_map(|k| named.get(k)) {
+        match resolved.get(use_key(m.path, u.text)).flat_map(|k| named.get(k)) {
             Some(x) => {
                 v[u.text] = x
             },
@@ -406,8 +439,7 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
     let mut l = loading
     for u in m.uses {
         let name = u.text
-        // the standard library uses only itself
-        if (rename.is_std(m) && l.mods.contains("<std>" + name)) || (!rename.is_std(m) && l.resolved.contains(name)) {
+        if l.resolved.contains(use_key(m.path, name)) {
             continue
         }
         match find_module(fs, std, setup, m.path, dir, name, mut l.inputs) {
@@ -418,10 +450,14 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
             },
             Unreadable(p) => l.errors.push(diag.error("E0401", u.span, "cannot read module `{name}` at {p}")),
             Found(p, text, from_dep) => {
-                let key = if p.starts_with("<std>") { "<std>" + name } else { name }
-                if !rename.is_std(m) {
-                    l.resolved[name] = key
+                let key = if p.starts_with("<std>") {
+                    "<std>" + name
+                } else {
+                    let full = fs.full_path(setup.place.locate(p)) ?? p
+                    l.inputs.push(Real(p, full))
+                    use_key(full, name)
                 }
+                l.resolved[use_key(m.path, name)] = key
                 if l.mods.contains(key) {
                     continue
                 }
@@ -462,7 +498,7 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
                     _ => true,
                 })
                 let package = if from_dep { Some(name) } else if p.starts_with("<std>") { None } else { m.package }
-                let module = rename.Module { name, path: p, file, items, uses: f.uses, package }
+                let module = rename.Module { name, path: p, file, items, uses: f.uses, package, main: from_dep }
                 l.mods[key] = module
                 l.next_id = next_id
                 l.parsed = l.parsed + 1

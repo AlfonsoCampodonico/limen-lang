@@ -10,6 +10,12 @@
    is `NAME`, and the standard library's is then named `std/NAME`, in its
    items' qualified names, in messages and in `limen caps`.
 
+   A module is one file, and belongs to the package it was found in, so two
+   packages can each have a private module `util`. Each file's `use util`
+   means the one it finds. When modules of one name meet, the program's own
+   keeps the name, then the package of that name; a package's other modules
+   are then named `PKG/NAME` ([display_names]).
+
    Inside module M, an unqualified name that is one of M's items means that
    item. `m.f(...)`, `m.f`, `m.Type`, `m.Type { ... }`, `m.Variant(...)` and the
    pattern `m.Variant(...)` refer to module m, which the file must `use`. Only
@@ -22,6 +28,7 @@ type modinfo = {
   mitems : item list;
   muses : (string * span) list;
   mpkg : string option; (* the limen.toml dependency it belongs to *)
+  mmain : bool; (* the module a dependency is named after *)
 }
 
 (* module name -> dependency, for the last program loaded *)
@@ -830,6 +837,32 @@ let check_aliases (m : modinfo) =
       | _ -> ())
     m.mitems
 
+(* The modules found, by key, each with the name the program shows it by.
+   When several have one name, the plain name goes to the program's own,
+   else to the package of that name, else to the only one that is not the
+   standard library's; the others are `std/NAME` and `PKG/NAME`. *)
+let display_names (mods : (string, modinfo) Hashtbl.t) : (string, modinfo) Hashtbl.t =
+  let named = Hashtbl.create 8 in
+  Hashtbl.iter
+    (fun key (m : modinfo) ->
+      let same = Hashtbl.fold (fun k (o : modinfo) acc -> if o.mname = m.mname then (k, o) :: acc else acc) mods [] in
+      let others = List.filter (fun (_, o) -> not (is_std o)) same in
+      let first p = List.find_opt (fun (_, o) -> p o) others in
+      let plain =
+        match (same, first (fun o -> o.mpkg = None), first (fun o -> o.mmain)) with
+        | [ _ ], _, _ -> Some key
+        | _, Some (k, _), _ | _, None, Some (k, _) -> Some k
+        | _ -> ( match others with [ (k, _) ] -> Some k | _ -> None)
+      in
+      let mname =
+        if plain = Some key then m.mname
+        else if is_std m then "std/" ^ m.mname
+        else match m.mpkg with Some p -> p ^ "/" ^ m.mname | None -> m.mname
+      in
+      Hashtbl.replace named key { m with mname })
+    mods;
+  named
+
 (* ---------- entry point ---------- *)
 
 (* Load the main file at [path] (whose text is [src]) and every module it uses.
@@ -862,31 +895,30 @@ let load ?cache:c ?(deps = []) ?root ?roots path src : item list * Diag.t list =
   alias_uses := [];
   module_pkg := [];
   std_loaded := [];
-  (* modules by key: the program's by name, the standard library's by
-     "<std>" ^ name, so a module of each name can coexist *)
+  (* modules by key: the standard library's by "<std>" ^ name, the others
+     by their file (through any links) and name, so a file is one module
+     however many packages hold it, and each package has its own `util` *)
   let mods : (string, modinfo) Hashtbl.t = Hashtbl.create 8 in
-  (* what each name the program's own modules use resolved to, the first
-     time one used it: the key of the module *)
-  let resolved : (string, string) Hashtbl.t = Hashtbl.create 8 in
+  (* what each `use` means: (the file that says it, the name) -> the key *)
+  let resolved : (string * string, string) Hashtbl.t = Hashtbl.create 8 in
   let std_key name = "<std>" ^ name in
+  let file_key p name = (try Unix.realpath p with Unix.Unix_error _ -> p) ^ "\000" ^ name in
   match parse path src with
   | exception Diag.Fatal d -> ([], [ d ])
   | f -> (
-    let main = { mname = ""; mfile = path; mitems = f.items; muses = f.uses; mpkg = None } in
+    let main = { mname = ""; mfile = path; mitems = f.items; muses = f.uses; mpkg = None; mmain = false } in
     let rec visit (m : modinfo) =
       let dir = if is_std m then "" else Filename.dirname m.mfile in
       List.iter
         (fun (name, sp) ->
           (* the standard library uses only itself *)
           let found =
-            if is_std m then
-              if Hashtbl.mem mods (std_key name) then None
-              else
-                Some
-                  (match List.assoc_opt name !std_modules with
-                   | Some src -> Some ("<std>/" ^ name ^ ".lmn", Some src, false)
-                   | None -> None)
-            else if Hashtbl.mem resolved name then None
+            if Hashtbl.mem resolved (m.mfile, name) then None
+            else if is_std m then
+              Some
+                (match List.assoc_opt name !std_modules with
+                 | Some src -> Some ("<std>/" ^ name ^ ".lmn", Some src, false)
+                 | None -> None)
             else Some (find_module ~deps ~from:m.mfile dir name)
           in
           match found with
@@ -897,8 +929,8 @@ let load ?cache:c ?(deps = []) ?root ?roots path src : item list * Diag.t list =
           | Some (Some (p, None, _)) -> err "E0401" sp (Printf.sprintf "cannot read module `%s` at %s" name p)
           | Some (Some (p, Some src, from_dep)) ->
               let std = String.starts_with ~prefix:"<std>" p in
-              let key = if std then std_key name else name in
-              if not (is_std m) then Hashtbl.replace resolved name key;
+              let key = if std then std_key name else file_key p name in
+              Hashtbl.replace resolved (m.mfile, name) key;
               if not (Hashtbl.mem mods key) then begin
               (* only the program declares embed roots *)
               let real d = try Unix.realpath d with Unix.Unix_error _ -> d in
@@ -917,7 +949,7 @@ let load ?cache:c ?(deps = []) ?root ?roots path src : item list * Diag.t list =
               (* tests and main belong to the program being run, not its modules *)
               let items = List.filter (function IFn { fn_test = Some _; _ } -> false | _ -> true) f.items in
               let mpkg = if from_dep then Some name else if std then None else m.mpkg in
-              let mi = { mname = name; mfile = p; mitems = items; muses = f.uses; mpkg } in
+              let mi = { mname = name; mfile = p; mitems = items; muses = f.uses; mpkg; mmain = from_dep } in
               Hashtbl.replace mods key mi;
               visit mi
               end)
@@ -930,21 +962,15 @@ let load ?cache:c ?(deps = []) ?root ?roots path src : item list * Diag.t list =
       Phase.mark "parse" ~note:(Printf.sprintf "%d files" (!parse_count - parsed + 1));
       if !errors <> [] then ([], List.rev !errors)
       else begin
-        (* a standard library module the program has a module of the same
-           name besides is `std/NAME` *)
-        let named = Hashtbl.create 8 in
-        Hashtbl.iter
-          (fun key (m : modinfo) ->
-            let m = if is_std m && Hashtbl.mem mods m.mname then { m with mname = "std/" ^ m.mname } else m in
-            Hashtbl.replace named key m)
-          mods;
+        let named = display_names mods in
         (* each module sees the modules it uses by the names it uses them by *)
         let view (m : modinfo) =
           let v : (string, modinfo) Hashtbl.t = Hashtbl.create 8 in
           List.iter
             (fun (name, _) ->
-              let key = if is_std m then Some (std_key name) else Hashtbl.find_opt resolved name in
-              match Option.bind key (Hashtbl.find_opt named) with Some u -> Hashtbl.replace v name u | None -> ())
+              match Option.bind (Hashtbl.find_opt resolved (m.mfile, name)) (Hashtbl.find_opt named) with
+              | Some u -> Hashtbl.replace v name u
+              | None -> ())
             m.muses;
           v
         in

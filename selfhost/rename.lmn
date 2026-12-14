@@ -39,6 +39,8 @@ pub struct Module {
     uses: List[ast.Name],
     // the limen.toml dependency it belongs to
     package: Option[Str],
+    // whether it is the module that dependency is named after
+    main: Bool,
 }
 
 pub fn is_std(m: Module) -> Bool {
