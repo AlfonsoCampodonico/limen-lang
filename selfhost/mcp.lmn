@@ -405,7 +405,8 @@ fn truncate(s: Str) -> Str {
 
 // `limen ARGS` on the source, in a fresh directory, with a time limit: its
 // exit status (None when it ran out of time), stdout and stderr. A shell
-// keeps the time: it starts the program, and a timer that kills it.
+// keeps the time: it starts the program, and a timer that kills it (and that
+// takes its own `sleep` with it when the program ends first).
 // LIMEN_NEW_SESSION has that limen start a session of its own, so the whole
 // process group stops with it: the compiler and the program it runs too (the
 // process alone if it has not started its session yet). A signal that ends
@@ -428,7 +429,8 @@ fn run_cli(sv: Server, args: List[Str], src: Str, timeout: Int) -> (Option[Int],
 stop() \{ kill -9 -- \"-$p\" 2>/dev/null || kill -9 \"$p\" 2>/dev/null; }
 LIMEN_NEW_SESSION=1 \"$@\" </dev/null >\"$o\" 2>\"$e\" &
 p=$!
-(sleep \"$t\"; stop && : >\"$m\") </dev/null >/dev/null 2>&1 &
+(z=; trap '[ -z \"$z\" ] || kill \"$z\"; exit' TERM
+sleep \"$t\" & z=$!; wait \"$z\"; stop && : >\"$m\") </dev/null >/dev/null 2>&1 &
 k=$!
 trap 'stop; kill \"$k\" 2>/dev/null; exit 130' HUP INT TERM
 wait \"$p\"

@@ -1877,7 +1877,7 @@ fn main(root: Root) {
     let dir = root.args()[0]
     let r = group g until clock.after(1000) {
         g.go(|| x.run("sh", ["-c", "echo $$ > $0/a; exec sleep 60", dir]).is_ok())
-        g.go(|| x.run("sh", ["-c", "trap '' TERM; echo $$ > $0/b; while :; do sleep 1; done", dir]).is_ok())
+        g.go(|| x.run("sh", ["-c", "trap '' TERM; i=0; while [ $i -lt 300 ]; do echo >> $0/b; sleep 0.2; i=$((i+1)); done", dir]).is_ok())
         // its output closed, and still running
         g.go(|| x.run("sh", ["-c", "echo $$ > $0/c; exec sleep 60 >&- 2>&-", dir]).is_ok())
         g.go(|| x.run("sh", ["-c", "exit 3"]).map(|p| p.code) == Ok(3))
@@ -1888,12 +1888,18 @@ fn main(root: Root) {
         })
     }
     out.print("{r} {clock.now_ms() - start < 4000}")
-    // each has gone, the one that ignores SIGTERM too
-    for name in ["a", "b", "c"] {
+    // each has gone
+    for name in ["a", "c"] {
         let left = x.run("sh", ["-c", "p=$(cat $0/$1); i=0; while kill -0 $p 2>/dev/null && [ $i -lt 200 ]; do sleep 0.1; i=$((i+1)); done; echo $i", dir, name])
         let tries = left.map(|p| p.stdout.trim().parse_int() ?? 200) ?? 200
-        out.print("{name} {tries < 200} {name == "b" || tries < 40}")
+        out.print("{name} {tries < 40}")
     }
+    // and the one that ignores SIGTERM, which adds a line to its file five
+    // times a second for a minute: the macOS sandbox lets a program signal
+    // only its own children, so `kill -0` from another says nothing of it.
+    // Leaving before it has gone would leave it running.
+    let still = x.run("sh", ["-c", "n=; i=0; while m=$(wc -c < $0/b); [ \"$m\" != \"$n\" ] && [ $i -lt 20 ]; do n=$m; sleep 1.5; i=$((i+1)); done; echo $i", dir])
+    out.print("b {(still.map(|p| p.stdout.trim().parse_int() ?? 20) ?? 20) < 20}")
 }
 |} in
   let cancel_dir name =
@@ -1901,7 +1907,7 @@ fn main(root: Root) {
     (try Unix.mkdir d 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
     { sh with args = [ Unix.realpath d ]; fs = Some (Unix.realpath d, false) }
   in
-  let cancel_want = "in a defer: Ok(\"ran\\n\")\n[None, None, None, Some(true), None] true\na true true\nb true true\nc true true\n" in
+  let cancel_want = "in a defer: Ok(\"ran\\n\")\n[None, None, None, Some(true), None] true\na true\nc true\nb true\n" in
   out "exec-cancel" ~grants:(cancel_dir "exec-cancel") exec_cancel cancel_want;
   check_tsan "exec-cancel" ~grants:(cancel_dir "exec-cancel-tsan") exec_cancel cancel_want;
   (* narrowed to argument prefixes, matched word for word from the first

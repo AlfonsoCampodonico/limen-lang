@@ -2,7 +2,8 @@
 """A program or a test that never ends, sent to `limen mcp` with a time limit:
 when the answer comes, every process the call started is gone, however deep
 (the shell that keeps the time, `limen run`, the C compiler, the program).
-So it is when Ctrl-C ends the server in the middle of a call.
+So it is when the program ends by itself, and when Ctrl-C ends the server in
+the middle of a call.
 Usage: python3 test/mcp_timeout.py LIMEN_EXE"""
 import json, os, signal, subprocess, sys, threading, time
 
@@ -89,6 +90,9 @@ for tool, source in programs.items():
         if program_in(seen):
             break
     assert program_in(seen), "%s: the program never started: %r" % (tool, seen)
+reply, seen = call("limen_run", "fn main() {\n}\n", 60)
+assert reply and reply.startswith("exit 0"), reply
+ok = all_gone("a program that ends", seen) and ok
 reply, seen = call("limen_run", programs["limen_run"], 60, interrupt=True)
 assert reply is None and program_in(seen), (reply, seen)
 assert p.wait(timeout=5) != 0
