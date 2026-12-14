@@ -1348,7 +1348,7 @@ and check_expr_inner ctx f e : ty =
     TStr
   (* the `Some` and `None` the loader makes up, whatever else the program
      calls by those names *)
-  | EVar n when e.espan = Prelude.made ->
+  | EVar ("Some" | "None" as n) when e.espan = Prelude.made ->
     e.edesc <- EField (made_enum (), n, e.espan);
     ctor_ty ctx "Option" n e.espan
   | ECall (callee, [ body ]) when callee.espan = Prelude.made -> (
