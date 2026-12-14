@@ -49,17 +49,17 @@ use walk
 // conversions treat it as a leaf that goes through its representation.
 pub struct Conv {
     // the type, a struct or enum
-    ty: Str,
+    pub ty: Str,
     // its type parameters
-    gens: List[Str],
+    pub gens: List[Str],
     // its `@encode` function, `fn(T) -> R`
-    enc: Option[Str],
+    pub enc: Option[Str],
     // its `@decode` function, `fn(R) -> Result[T, Str]`
-    dec: Option[Str],
+    pub dec: Option[Str],
     // R as a function writes it, and that function's names for the type's
     // parameters, in the type's order
-    rep: ast.TyExpr,
-    pars: List[Str],
+    pub rep: ast.TyExpr,
+    pub pars: List[Str],
 }
 
 // R, for the type with these type arguments.
@@ -1569,8 +1569,8 @@ fn missing(g: Gen, e: ast.Expr, what: Str, t: types.Ty, lack: (Conv, Str), encod
 // The program's `@encode` and `@decode` functions, by the type they
 // convert, and what is wrong with them.
 pub struct Conversions {
-    convs: Map[Str, Conv],
-    diags: List[diag.Diag],
+    pub convs: Map[Str, Conv],
+    pub diags: List[diag.Diag],
 }
 
 // The `@encode` and `@decode` functions of `items` (which checked as `c`),
@@ -1805,9 +1805,9 @@ fn concrete(t: types.Ty) -> Bool {
 // at its conversion and the conversions added, the problems, and the id the
 // next expression can have.
 pub struct Expanded {
-    items: List[ast.Item],
-    diags: List[diag.Diag],
-    next_id: Int,
+    pub items: List[ast.Item],
+    pub diags: List[diag.Diag],
+    pub next_id: Int,
 }
 
 // The loaded program's `items`, which checked as `c`, with every

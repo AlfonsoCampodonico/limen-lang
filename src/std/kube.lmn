@@ -45,15 +45,15 @@ use yaml
 // again (the service account's or a kubeconfig's tokenFile, rotated) is
 // kept in it for the next request; a task that uses it holds its own copy.
 pub struct Client {
-    net: Net,
-    base: Str,
-    ns: Str,
+    pub net: Net,
+    pub base: Str,
+    pub ns: Str,
     // the file the token is read from, read again when it changes; None
     // through a proxy, or for a token that does not change
-    token_file: Option[TokenFile],
-    token: Str,
+    pub token_file: Option[TokenFile],
+    pub token: Str,
     // the token file's modified time when `token` was read
-    token_ms: Int,
+    pub token_ms: Int,
 }
 
 // The client of a kubeconfig whose user gets its credentials from an exec
@@ -61,15 +61,15 @@ pub struct Client {
 // `Client`, the plugin (with its `Exec` and `Clock`) and when the plugin's
 // credential expires, so a `Client` never holds an `Exec`.
 pub struct ExecClient {
-    client: Client,
+    pub client: Client,
     // None when the user's token came from the kubeconfig after all
-    plugin: Option[Plugin],
+    pub plugin: Option[Plugin],
     // the client's `Net` before any credential of the plugin's: the
     // kubeconfig's trust and client certificate, narrowed to the server
-    net: Net,
+    pub net: Net,
     // when the plugin's credential expires, in epoch milliseconds; 0 when
     // it gave no expiry
-    expires_ms: Int,
+    pub expires_ms: Int,
 }
 
 // A kubeconfig user's exec plugin and what it takes to run it again.
@@ -665,12 +665,12 @@ pub struct Watch {
     // the HTTP status, or for an `ERROR` event in the stream the code of its
     // Status object (410 Gone for a version too old): 2xx when the watch ran
     // and ended, or `f` stopped it
-    status: Int,
+    pub status: Int,
     // the last resourceVersion seen, from an event's object or a BOOKMARK,
     // to start the next watch from; the one given when none came
-    resource_version: Str,
+    pub resource_version: Str,
     // the Status object's message for an error, "" otherwise
-    message: Str,
+    pub message: Str,
 }
 
 // Watch `path` from `resource_version` (the latest when it is ""), with

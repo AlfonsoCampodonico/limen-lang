@@ -24,42 +24,42 @@
 // What a program takes. Build it with `spec` and the methods below; each
 // returns a new Spec.
 pub struct Spec {
-    program: Str,
-    about: Str,
-    flags: List[Flag],
-    positionals: List[Arg],
+    pub program: Str,
+    pub about: Str,
+    pub flags: List[Flag],
+    pub positionals: List[Arg],
     // the name of the arguments after the positional ones, "" for none
-    rest_name: Str,
-    rest_help: Str,
+    pub rest_name: Str,
+    pub rest_help: Str,
 }
 
 // One flag: a boolean one (`takes_value` false) or one with a value.
 pub struct Flag {
-    name: Str,
+    pub name: Str,
     // one character, or "" for none
-    short: Str,
-    help: Str,
-    takes_value: Bool,
-    value_name: Str,
-    default: Option[Str],
-    required: Bool,
+    pub short: Str,
+    pub help: Str,
+    pub takes_value: Bool,
+    pub value_name: Str,
+    pub default: Option[Str],
+    pub required: Bool,
 }
 
 // A positional argument, required, in order.
 pub struct Arg {
-    name: Str,
-    help: Str,
+    pub name: Str,
+    pub help: Str,
 }
 
 // The flags and arguments a command line gave.
 pub struct Parsed {
-    spec: Spec,
+    pub spec: Spec,
     // each flag given, with its values in order (`"true"` for a boolean one)
-    given: Map[Str, List[Str]],
+    pub given: Map[Str, List[Str]],
     // every positional argument, in order
-    args: List[Str],
+    pub args: List[Str],
     // whether `-h` or `--help` was given; the other checks are skipped then
-    help: Bool,
+    pub help: Bool,
 }
 
 // A spec for `program`, with a sentence for the help.

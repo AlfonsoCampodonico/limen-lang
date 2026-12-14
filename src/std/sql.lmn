@@ -98,7 +98,7 @@ fn open_flags(read_only: Bool) -> Int {
 // forged, and one that was closed gives an error instead of touching freed
 // memory.
 pub struct Db {
-    id: Int,
+    pub id: Int,
 }
 
 // One SQL value: a parameter, or a column of a row.
@@ -112,8 +112,8 @@ pub enum Value {
 
 // One result row: column names and values, in the order of the SELECT.
 pub struct Row {
-    columns: List[Str],
-    values: List[Value],
+    pub columns: List[Str],
+    pub values: List[Value],
 }
 
 fn fail(db: Handle, what: Str) -> IoError {

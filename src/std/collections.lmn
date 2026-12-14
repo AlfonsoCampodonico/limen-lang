@@ -18,9 +18,9 @@
 // O(log n). `heap()` orders by `<`, so the smallest comes first; `heap_by`
 // takes any order, such as `|a, b| a > b` for the largest first.
 pub struct Heap[T] {
-    items: List[T],
-    n: Int,
-    less: fn(T, T) -> Bool,
+    pub items: List[T],
+    pub n: Int,
+    pub less: fn(T, T) -> Bool,
 }
 
 // An empty heap whose `pop` gives the smallest item.
@@ -149,9 +149,9 @@ fn down[T](mut a: List[T], start: Int, n: Int, less: fn(T, T) -> Bool) {
 // As a FIFO queue, `push_back` and `pop_front`; as a stack, `push_back` and
 // `pop_back`.
 pub struct Deque[T] {
-    items: List[T],
-    head: Int,
-    n: Int,
+    pub items: List[T],
+    pub head: Int,
+    pub n: Int,
 }
 
 pub fn deque[T]() -> Deque[T] {
@@ -241,7 +241,7 @@ fn set_at[T](mut a: List[T], i: Int, x: T) {
 // Distinct values, kept in the order they were first added. `contains`, `add`
 // and `remove` take O(1) on average, as a map's keys do.
 pub struct Set[T: Key] {
-    m: Map[T, Bool],
+    pub m: Map[T, Bool],
 }
 
 pub fn set[T: Key]() -> Set[T] {

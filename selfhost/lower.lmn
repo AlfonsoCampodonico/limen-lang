@@ -31,23 +31,23 @@ use walk
 pub struct Ro {
     // whether to mark where each Limen statement starts (ir.Line), for
     // `#line` in the C of a development build
-    lines: Bool,
+    pub lines: Bool,
     // `--profile`: count calls and sample the CPU, function by function
-    profile: Bool,
-    fns: Map[Str, ast.FnDecl],
-    structs: Map[Str, ast.StructDecl],
-    enums: Map[Str, ast.EnumDecl],
+    pub profile: Bool,
+    pub fns: Map[Str, ast.FnDecl],
+    pub structs: Map[Str, ast.StructDecl],
+    pub enums: Map[Str, ast.EnumDecl],
     // variant -> its enum, when only one enum defines it
-    ctors: Map[Str, Str],
+    pub ctors: Map[Str, Str],
     // each expression's type and type arguments, by id, read through the
     // checker's final substitution
-    types: Map[Int, types.Ty],
-    insts: Map[Int, List[(Str, types.Ty)]],
+    pub types: Map[Int, types.Ty],
+    pub insts: Map[Int, List[(Str, types.Ty)]],
     // `a?.b` whose rest is an Option already
-    nested: Map[Int, Bool],
-    subst: types.Subst,
-    ifaces: Map[Str, List[env.IfaceMethod]],
-    iface_gen: Map[Str, List[Str]],
+    pub nested: Map[Int, Bool],
+    pub subst: types.Subst,
+    pub ifaces: Map[Str, List[env.IfaceMethod]],
+    pub iface_gen: Map[Str, List[Str]],
 }
 
 // A `defer` being lowered: its body, the names in scope at the defer, the
@@ -87,24 +87,24 @@ struct Job {
 }
 
 pub struct Lx {
-    ro: Ro,
+    pub ro: Ro,
     // "name[args]" -> C name
-    instances: Map[Str, Str],
-    queue: List[Job],
+    pub instances: Map[Str, Str],
+    pub queue: List[Job],
     // the next job of the queue to lower
-    next_job: Int,
-    out: List[ir.Fn],
+    pub next_job: Int,
+    pub out: List[ir.Fn],
     // lifted functions and selects
-    counter: Int,
+    pub counter: Int,
     // the last variable and guard numbers given
-    vars: Int,
-    guards: Int,
-    cur: Frame,
-    parents: List[Frame],
+    pub vars: Int,
+    pub guards: Int,
+    pub cur: Frame,
+    pub parents: List[Frame],
     // variables never reassigned that hold a pure function: a pure closure
     // literal or a top-level function. A closure that captures one is
     // still pure (fusion, pure_closure).
-    pure_fns: List[Int],
+    pub pure_fns: List[Int],
 }
 
 // What a nested block saved of the one around it.

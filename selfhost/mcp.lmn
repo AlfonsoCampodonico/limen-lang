@@ -354,14 +354,14 @@ fn tools() -> List[J] {
 // What the server works with: where it writes, the files, the programs it
 // runs, and the standard library.
 pub struct Server {
-    out: Stdout,
-    err: Stderr,
-    stdin: Stdin,
-    fs: Fs,
-    place: disk.Place,
-    exec: Exec,
-    env: Env,
-    rand: Rand,
+    pub out: Stdout,
+    pub err: Stderr,
+    pub stdin: Stdin,
+    pub fs: Fs,
+    pub place: disk.Place,
+    pub exec: Exec,
+    pub env: Env,
+    pub rand: Rand,
 }
 
 // The program's file, as an agent's tools name it.

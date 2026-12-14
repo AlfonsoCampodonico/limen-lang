@@ -1,6 +1,6 @@
 pub struct Ctx {
-    out: Stdout,
-    disk: Disk,
+    pub out: Stdout,
+    pub disk: Disk,
 }
 
 pub enum Disk {

@@ -17,8 +17,8 @@ pub enum Value {
 
 // One member of an object, in source order.
 pub struct Field {
-    key: Str,
-    value: Value,
+    pub key: Str,
+    pub value: Value,
 }
 
 pub fn field(key: Str, value: Value) -> Field {

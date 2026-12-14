@@ -21,7 +21,7 @@
 
 // One connection.
 pub struct Client {
-    conn: Conn,
+    pub conn: Conn,
 }
 
 // A reply, as Redis sends it.

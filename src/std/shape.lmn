@@ -22,9 +22,9 @@
 // The shape of `T`: its description, `to`, which takes a value apart, and
 // `from`, which builds one, or says what does not fit.
 pub struct Of[T] {
-    ty: Type,
-    to: fn(T) -> Value,
-    from: fn(Value) -> Result[T, Str],
+    pub ty: Type,
+    pub to: fn(T) -> Value,
+    pub from: fn(Value) -> Result[T, Str],
 }
 
 // A type's description. The five plain types end in `Type`, since `Int`,
@@ -50,15 +50,15 @@ pub enum Type {
 // A field of a struct: its name, its key (its `@key`, or its name) and
 // its type.
 pub struct Field {
-    name: Str,
-    key: Str,
-    ty: Type,
+    pub name: Str,
+    pub key: Str,
+    pub ty: Type,
 }
 
 // A variant of an enum: its name and the types of what it holds.
 pub struct Case {
-    name: Str,
-    payload: List[Type],
+    pub name: Str,
+    pub payload: List[Type],
 }
 
 // A value taken apart. `Null` is an Option's `None`, and its `Some(x)` is

@@ -17,29 +17,29 @@ use parser
 use sources
 
 pub struct Member {
-    name: Str,
-    sig: Str,
-    doc: Str,
+    pub name: Str,
+    pub sig: Str,
+    pub doc: Str,
 }
 
 pub struct Entry {
     // fn, struct, enum, interface, type
-    kind: Str,
-    name: Str,
-    sig: Str,
-    doc: Str,
+    pub kind: Str,
+    pub name: Str,
+    pub sig: Str,
+    pub doc: Str,
     // fields, variants or interface methods that have a doc comment
-    members: List[Member],
-    methods: List[Member],
+    pub members: List[Member],
+    pub methods: List[Member],
 }
 
 pub struct ModuleDoc {
-    name: Str,
-    doc: Str,
-    types: List[Entry],
-    fns: List[Entry],
+    pub name: Str,
+    pub doc: Str,
+    pub types: List[Entry],
+    pub fns: List[Entry],
     // methods on types declared elsewhere, such as Str
-    extra: List[(Str, List[Member])],
+    pub extra: List[(Str, List[Member])],
 }
 
 // ---------- reading comments ----------

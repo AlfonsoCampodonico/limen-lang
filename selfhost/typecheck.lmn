@@ -20,19 +20,19 @@ use types
 
 pub struct Checked {
     // the program's own items, rewritten
-    items: List[ast.Item],
+    pub items: List[ast.Item],
     // sorted by position, each once
-    diags: List[diag.Diag],
+    pub diags: List[diag.Diag],
     // what was learned of every expression
-    state: env.State,
+    pub state: env.State,
     // what each of the program's functions can do
-    infos: List[FnInfo],
+    pub infos: List[FnInfo],
     // the declarations, for the backend: interfaces' methods, fields,
     // variants
-    cx: env.Cx,
+    pub cx: env.Cx,
     // the items every program gets (selfhost/prelude.lmn), rewritten: the
     // backend compiles those the program uses
-    prelude: List[ast.Item],
+    pub prelude: List[ast.Item],
 }
 
 // What `limen caps` reports of a function: the capabilities its
@@ -41,27 +41,27 @@ pub struct Checked {
 // it calls). The package checks (selfhost/caps.lmn) hold a dependency to
 // the capabilities its limen.toml line grants.
 pub struct FnInfo {
-    name: Str,
-    span: ast.Span,
-    caps: List[Str],
+    pub name: Str,
+    pub span: ast.Span,
+    pub caps: List[Str],
     // for each capability no parameter's type writes, the path through the
     // struct or enum that holds it, `Client.net`
-    via: List[(Str, Str)],
-    callbacks: Bool,
+    pub via: List[(Str, Str)],
+    pub callbacks: Bool,
     // the path to the function a parameter holds through a field,
     // `Handlers.on_get`
-    callbacks_via: Option[Str],
+    pub callbacks_via: Option[Str],
     // it takes a channel, Atomic or Shared: state tasks share, so it is not
     // pure
-    shares: Bool,
+    pub shares: Bool,
     // the C libraries it reaches with a Foreign: its own when it is a
     // foreign function, and those of the functions it uses that take a
     // Foreign, sorted
-    libs: List[Str],
+    pub libs: List[Str],
     // its parameters of function type, when it only calls them or passes
     // them on to a function that is pure if they are: it is pure when the
     // functions it is given are
-    pure_if: List[Str],
+    pub pure_if: List[Str],
 }
 
 // A function and its signature.

@@ -31,10 +31,10 @@ use paths
 // and where the process runs. The functions that use only the Exec or only
 // the Fs take it as a parameter; those that need both are a Builder's.
 pub struct Setting {
-    vars: Map[Str, Str],
+    pub vars: Map[Str, Str],
     // where the process runs, inside the granted directory: the paths
     // given to the compiler are relative to it, or absolute
-    place: disk.Place,
+    pub place: disk.Place,
 }
 
 pub fn setting(env: Env, place: disk.Place) -> Setting {
@@ -217,15 +217,15 @@ fn cache_key(self: Builder, c_text: Str, argv: List[Str]) -> Str {
 pub struct Kept {
     // the entry's name: the binary, or with `run` the development build's
     // directory without its `.run`
-    key: Str,
+    pub key: Str,
     // what besides the C decided the key (`context`): the binary is the
     // program's only while this is the same
-    context: Str,
-    run: Bool,
+    pub context: Str,
+    pub run: Bool,
     // whether the program may use TLS, so it is linked with OpenSSL
-    tls: Bool,
+    pub tls: Bool,
     // the foreign libraries it links
-    libs: List[Str],
+    pub libs: List[Str],
 }
 
 // The binary `k` names, when it is still in the cache and still what a
@@ -323,13 +323,13 @@ fn run_cc(self: Setting, exec: Exec, argv: List[Str]) -> Result[(), Str] {
 // is the whole runtime, `header` its declarations and `tls_text` the TLS
 // core (sources.lmn).
 pub struct Builder {
-    setting: Setting,
-    exec: Exec,
-    fs: Fs,
-    dev: Bool,
-    runtime: Str,
-    header: Str,
-    tls_text: Str,
+    pub setting: Setting,
+    pub exec: Exec,
+    pub fs: Fs,
+    pub dev: Bool,
+    pub runtime: Str,
+    pub header: Str,
+    pub tls_text: Str,
 }
 
 // The flags every compile shares.

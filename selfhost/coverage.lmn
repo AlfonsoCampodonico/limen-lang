@@ -7,10 +7,10 @@ use ast
 use diag
 
 pub struct File {
-    path: Str,
-    lines: Int,
-    ran: Int,
-    missed: List[Int],
+    pub path: Str,
+    pub lines: Int,
+    pub ran: Int,
+    pub missed: List[Int],
 }
 
 // Where every statement and block value of `items`' non-test functions

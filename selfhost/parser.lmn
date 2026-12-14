@@ -16,19 +16,19 @@ use ids
 use lexer
 
 pub struct Parser {
-    toks: List[lexer.Token],
+    pub toks: List[lexer.Token],
     // the token being looked at
-    pos: Int,
+    pub pos: Int,
     // how many `?.` the file has had so far: each one names the value it
     // unwraps after its number
-    safes: Int,
+    pub safes: Int,
     // the file's number, for the spans
-    file: Int,
+    pub file: Int,
     // how deep the expressions, types and patterns being parsed are (see
     // max_depth)
-    depth: Int,
+    pub depth: Int,
     // the file's text, for a field's key
-    src: Str,
+    pub src: Str,
 }
 
 // How deep expressions, types and patterns may nest, as in src/parser.ml:
@@ -50,13 +50,13 @@ fn max_chain() -> Int {
 }
 
 pub struct ParseError {
-    code: Str,
-    message: Str,
+    pub code: Str,
+    pub message: Str,
     // more on what to write instead
-    notes: List[Str],
-    span: ast.Span,
+    pub notes: List[Str],
+    pub span: ast.Span,
     // a fix: what it does, the span it replaces and what it writes there
-    fix: Option[(Str, ast.Span, Str)],
+    pub fix: Option[(Str, ast.Span, Str)],
 }
 
 // What a parsing function returns: the thing parsed and the parser after

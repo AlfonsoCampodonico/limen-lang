@@ -9,7 +9,7 @@ use hex
 
 // A UUID: its 16 bytes, most significant first.
 pub struct Uuid {
-    bytes: Bytes,
+    pub bytes: Bytes,
 }
 
 // A random (version 4) UUID.

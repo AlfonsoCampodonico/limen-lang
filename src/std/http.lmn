@@ -16,22 +16,22 @@ foreign "limen" {
 }
 
 pub struct Header {
-    name: Str,
-    value: Str,
+    pub name: Str,
+    pub value: Str,
 }
 
 pub struct Request {
-    method: Str,
-    path: Str,
-    version: Str,   // "HTTP/1.1" or "HTTP/1.0"
-    headers: List[Header],
-    body: Str,
+    pub method: Str,
+    pub path: Str,
+    pub version: Str,   // "HTTP/1.1" or "HTTP/1.0"
+    pub headers: List[Header],
+    pub body: Str,
 }
 
 pub struct Response {
-    status: Int,
-    headers: List[Header],
-    body: Str,
+    pub status: Int,
+    pub headers: List[Header],
+    pub body: Str,
 }
 
 // The value of a header, matching its name without regard to case.
@@ -1118,13 +1118,13 @@ pub fn serve_forever(l: Listener, handler: fn(Request) -> Response) -> IoError {
 //   let s = http.server(root.clock)
 //   s.serve_forever(listener, handler)
 pub struct Server {
-    clock: Clock,
-    head_ms: Int,    // a request's line and headers, from when the server starts reading them
-    body_ms: Int,    // its body, after the headers
-    write_ms: Int,   // sending a response
-    idle_ms: Int,    // a kept-alive connection waiting for its next request
-    conn_ms: Int,    // the whole connection, handlers included
-    log_panics: Bool,  // write `panic_line` to stderr when a handler panics
+    pub clock: Clock,
+    pub head_ms: Int,    // a request's line and headers, from when the server starts reading them
+    pub body_ms: Int,    // its body, after the headers
+    pub write_ms: Int,   // sending a response
+    pub idle_ms: Int,    // a kept-alive connection waiting for its next request
+    pub conn_ms: Int,    // the whole connection, handlers included
+    pub log_panics: Bool,  // write `panic_line` to stderr when a handler panics
 }
 
 // The default limits: 10 s for the headers, 30 s for the body and for
@@ -1202,7 +1202,7 @@ pub fn serve_forever(self: Server, l: Listener, handler: fn(Request) -> Response
 // What a route's pattern captured from the path: `id` in
 // "GET /todos/:id". Values are percent-decoded.
 pub struct Params {
-    pairs: List[(Str, Str)],
+    pub pairs: List[(Str, Str)],
 }
 
 // The value captured as `:name` or `*name`.

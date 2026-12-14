@@ -67,7 +67,7 @@ use protobuf
 // One connection to a gRPC server. Several tasks may make calls on it at
 // once, each a stream of its own.
 pub struct Client {
-    h2: http2.Client,
+    pub h2: http2.Client,
 }
 
 // A call's status codes, numbered 0 to 16 as gRPC numbers them.
@@ -96,9 +96,9 @@ pub enum Code {
 // and the server's `grpc-status-details-bin`, base64-decoded (a
 // `google.rpc.Status` message, for those who want it), or no bytes.
 pub struct Status {
-    code: Code,
-    message: Str,
-    details: Bytes,
+    pub code: Code,
+    pub message: Str,
+    pub details: Bytes,
 }
 
 // ---------- codes and statuses ----------
@@ -216,14 +216,14 @@ pub fn max_message() -> Int {
 // say there is no more with `close_send`, receive with `recv` until it
 // gives None, and `end` it once done, however it went.
 pub struct Stream {
-    x: http2.Exchange,
+    pub x: http2.Exchange,
     // what came and is not yet a whole message
-    buf: Bytes,
+    pub buf: Bytes,
     // the response's head has come and was checked
-    started: Bool,
-    headers: List[http.Header],
+    pub started: Bool,
+    pub headers: List[http.Header],
     // the response's metadata after its messages, once `recv` gave None
-    trailers: List[http.Header],
+    pub trailers: List[http.Header],
 }
 
 // Start a streaming call of the method at `path`, sending `metadata` as
@@ -368,22 +368,22 @@ fn next_message(buf: Bytes) -> Result[Option[(Bytes, Bytes)], Status] {
 // A call as the server handles it: its method's path, the client's
 // metadata, its messages as they come, and the answer as it is written.
 pub struct ServerCall {
-    call: http2.Call,
-    path: Str,
-    metadata: List[http.Header],
-    buf: Bytes,
+    pub call: http2.Call,
+    pub path: Str,
+    pub metadata: List[http.Header],
+    pub buf: Bytes,
     // the response's head was sent
-    started: Bool,
+    pub started: Bool,
     // the client said it sends no more
-    done: Bool,
+    pub done: Bool,
 }
 
 // One method a server answers: the path it is called at
 // (`/package.Service/Method`) and the function that handles each call.
 // The call ends with the status the function returns: OK for `Ok(())`.
 pub struct Method {
-    path: Str,
-    run: fn(mut ServerCall) -> Result[(), Status],
+    pub path: Str,
+    pub run: fn(mut ServerCall) -> Result[(), Status],
 }
 
 // A method of any kind, its function reading the client's messages with

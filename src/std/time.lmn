@@ -8,15 +8,15 @@
 
 // A moment split into calendar fields.
 pub struct DateTime {
-    year: Int,
-    month: Int,     // 1 to 12
-    day: Int,       // 1 to 31
-    hour: Int,      // 0 to 23
-    minute: Int,
-    second: Int,
-    ms: Int,        // 0 to 999
-    weekday: Int,   // 1 (Monday) to 7 (Sunday), as in ISO 8601
-    yday: Int,      // day of the year, 1 to 366
+    pub year: Int,
+    pub month: Int,     // 1 to 12
+    pub day: Int,       // 1 to 31
+    pub hour: Int,      // 0 to 23
+    pub minute: Int,
+    pub second: Int,
+    pub ms: Int,        // 0 to 999
+    pub weekday: Int,   // 1 (Monday) to 7 (Sunday), as in ISO 8601
+    pub yday: Int,      // day of the year, 1 to 366
 }
 
 // Durations in milliseconds: `now + time.days(3)`.
@@ -416,13 +416,13 @@ pub fn within[T](clock: Clock, ms: Int, f: fn() -> Result[T, IoError]) -> Result
 // brings, and `fixed_zone` and `utc` need no database; the functions that
 // use a zone are pure.
 pub struct Zone {
-    name: Str,
-    changes: List[Int],   // when the offset changed, epoch seconds, ascending
-    kinds: List[Int],     // for each change, the index of the offset it starts
-    offsets: List[Int],   // seconds east of UTC
-    dst: List[Bool],
-    abbrs: List[Str],
-    rule: Str,            // POSIX TZ rule for times after the last change, or ""
+    pub name: Str,
+    pub changes: List[Int],   // when the offset changed, epoch seconds, ascending
+    pub kinds: List[Int],     // for each change, the index of the offset it starts
+    pub offsets: List[Int],   // seconds east of UTC
+    pub dst: List[Bool],
+    pub abbrs: List[Str],
+    pub rule: Str,            // POSIX TZ rule for times after the last change, or ""
 }
 
 // UTC as a zone, without the database.

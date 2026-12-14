@@ -20,8 +20,8 @@
 // written.
 
 pub struct Timer {
-    err: Stderr,
-    clock: Clock,
+    pub err: Stderr,
+    pub clock: Clock,
 }
 
 // The Timer, when LIMEN_PHASES asks for one.

@@ -13,12 +13,12 @@ use types
 
 // A variable: unique by `id` in a program; `name` is for reading.
 pub struct Var {
-    id: Int,
-    name: Str,
-    ty: types.Ty,
+    pub id: Int,
+    pub name: Str,
+    pub ty: types.Ty,
     // a `mut` parameter's variable in its own function, which holds a
     // pointer to the caller's place (captures and temporaries never)
-    by_ref: Bool,
+    pub by_ref: Bool,
 }
 
 pub enum Atom {
@@ -57,19 +57,19 @@ pub enum Arg {
 // One method of a `dyn` value's vtable: the C function implementing it,
 // its parameter types after self, and its result type.
 pub struct DynEntry {
-    fname: Str,
-    params: List[types.Ty],
-    ret: types.Ty,
+    pub fname: Str,
+    pub params: List[types.Ty],
+    pub ret: types.Ty,
 }
 
 // A callback passed to C: the top-level function's C name, its Limen
 // name, where it is declared, and whether it takes the call's Foreign
 // first.
 pub struct Callback {
-    cname: Str,
-    name: Str,
-    span: ast.Span,
-    takes_foreign: Bool,
+    pub cname: Str,
+    pub name: Str,
+    pub span: ast.Span,
+    pub takes_foreign: Bool,
 }
 
 pub enum Rhs {
@@ -203,36 +203,36 @@ pub fn mut_atoms(m: Mutation) -> List[Atom] {
 }
 
 pub struct Fn {
-    fname: Str,
-    params: List[Var],
+    pub fname: Str,
+    pub params: List[Var],
     // non-empty only for lifted closures
-    captures: List[Var],
-    is_closure: Bool,
+    pub captures: List[Var],
+    pub is_closure: Bool,
     // the parameters and captures the function only borrows (own.borrows):
     // the caller, or the closure, keeps their values
-    borrowed: List[Int],
-    ret: types.Ty,
-    body: List[Stmt],
+    pub borrowed: List[Int],
+    pub ret: types.Ty,
+    pub body: List[Stmt],
 }
 
 // A test or a benchmark: its C name, the root fields it takes, and for a
 // test whether it runs on virtual time.
 pub struct Test {
-    cname: Str,
-    fields: List[Str],
-    virtual: Bool,
+    pub cname: Str,
+    pub fields: List[Str],
+    pub virtual: Bool,
 }
 
 pub struct Program {
-    fns: List[Fn],
-    main: Str,
-    main_takes_root: Bool,
-    main_ret: types.Ty,
-    tests: List[Test],
-    benches: List[Test],
+    pub fns: List[Fn],
+    pub main: Str,
+    pub main_takes_root: Bool,
+    pub main_ret: types.Ty,
+    pub tests: List[Test],
+    pub benches: List[Test],
     // the checker's substitution, for the authority the program's structs
     // and enums hold (types.with_authority)
-    types: types.Subst,
+    pub types: types.Subst,
 }
 
 // The atoms of an rhs that are consumed (ownership moves).

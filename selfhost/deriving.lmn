@@ -67,8 +67,8 @@ pub fn has(what: Str, d: Option[(List[(Str, ast.Span)], ast.Span)]) -> Bool {
 }
 
 pub struct Tables {
-    structs: Map[Str, ast.StructDecl],
-    enums: Map[Str, ast.EnumDecl],
+    pub structs: Map[Str, ast.StructDecl],
+    pub enums: Map[Str, ast.EnumDecl],
 }
 
 pub fn tables(items: List[ast.Item]) -> Tables {

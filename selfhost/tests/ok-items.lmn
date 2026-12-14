@@ -4,8 +4,8 @@ use json
 use errors
 
 pub struct Pair[A, B] {
-    first: A,
-    second: B,
+    pub first: A,
+    pub second: B,
 }
 
 struct Sorted[T: Ordered] {

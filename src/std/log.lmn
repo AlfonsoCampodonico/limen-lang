@@ -56,18 +56,18 @@ pub enum Sink {
 // fields every line gets, and the clock for timestamps if it has one. Make
 // one with `to_stdout` or `to_stderr`.
 pub struct Logger {
-    sink: Sink,
-    min: Level,
-    format: Format,
+    pub sink: Sink,
+    pub min: Level,
+    pub format: Format,
     // each field's key and its value as text
-    fields: List[(Str, Str)],
-    clock: Option[Clock],
+    pub fields: List[(Str, Str)],
+    pub clock: Option[Clock],
     // the positions in `fields` of the values that are numbers or booleans,
     // which JSON writes without quotes
-    bare: List[Int],
+    pub bare: List[Int],
     // where the least level is read from at each line, for a Logger made
     // with `level_from`; `min` otherwise
-    live: Option[fn() -> Level],
+    pub live: Option[fn() -> Level],
 }
 
 // A logger writing text lines of level Info and above to `out`.
@@ -93,8 +93,8 @@ pub fn level(self: Logger, min: Level) -> Logger {
 // Make one with `level_var`. A Logger holds only the reading half, so code
 // handed a Logger can log at the shared level but cannot change it.
 pub struct LevelVar {
-    read: fn() -> Level,
-    write: fn(Level),
+    pub read: fn() -> Level,
+    pub write: fn(Level),
 }
 
 // A shared level, `initial` until it is set.

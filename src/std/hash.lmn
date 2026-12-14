@@ -102,16 +102,16 @@ pub enum Algo {
 //     }
 //     let digest = h.finish()
 pub struct Hasher {
-    algo: Algo,
+    pub algo: Algo,
     // the words after every full 64-byte block so far
-    state: List[Int],
+    pub state: List[Int],
     // the bytes after them: fewer than 64
-    pending: Bytes,
+    pub pending: Bytes,
     // how many bytes have been fed
-    length: Int,
+    pub length: Int,
     // for an HMAC, the key's outer block, hashed before the inner digest
     // when the hasher finishes; empty for a plain hash
-    outer: Bytes,
+    pub outer: Bytes,
 }
 
 // A Hasher for SHA-256.

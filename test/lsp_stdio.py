@@ -60,8 +60,8 @@ geom = """// Geometry.
 
 // A point.
 pub struct Point {
-    x: Int,
-    y: Int,
+    pub x: Int,
+    pub y: Int,
 }
 
 // Sum of the coordinates.

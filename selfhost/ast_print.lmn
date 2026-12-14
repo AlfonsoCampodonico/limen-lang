@@ -304,8 +304,8 @@ pub fn file(f: ast.File) -> Str {
 // ` lo:hi@path` (a loaded program's type alias brings its body's positions
 // from its own module).
 pub struct Where {
-    home: Int,
-    paths: List[Str],
+    pub home: Int,
+    pub paths: List[Str],
 }
 
 fn sp(w: Where, s: ast.Span) -> Str {
