@@ -68,8 +68,8 @@ typedef uint8_t W_Unit;
 /* Counted allocations: every runtime object (strings, lists, closures,
    capabilities, boxed enums) goes through w_alloc/w_free, so tests can check
    that reference counting frees everything (LIMEN_LEAKCHECK=1). */
-extern int64_t w_live;
-extern int64_t w_allocs;  /* allocations ever made: `limen test --bench` reports them per operation */
+W_RT int64_t w_live(void);
+W_RT int64_t w_allocs(void);  /* allocations ever made: `limen test --bench` reports them per operation */
 
 /* Every allocation has a header. While a panic boundary (a `catch` or a
    task) is active, each object the task allocates is linked into the
@@ -116,8 +116,6 @@ W_TLS_FN void w_free(void *p);
    can be the thread's. */
 typedef struct { int64_t rc, len, cap; void *data; } WListAny;
 typedef struct { int64_t rc, len, n, cap, icap; void *keys, *vals, *live, *idx; } WMapAny;
-extern __thread WHdr *w_rel_queue;
-extern __thread int w_rel_busy;
 W_TLS_FN void w_release(void *o);
 W_RT void w_catch_init(WCatch *c);
 W_RT void w_catch_end(WCatch *c);

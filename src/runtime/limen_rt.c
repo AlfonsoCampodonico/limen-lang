@@ -1,8 +1,6 @@
 /* Limen C runtime: the definitions, after limen_rt.h (see the note at the
    top of it). Functions are W_RT: static in a one-file build, callable from
    the program's pieces when the runtime is an object. */
-int64_t w_live;
-int64_t w_allocs;
 /* The work stacks of w_share, w_eq, w_show, w_cmp and w_hash (limen_rt.h).
    Each grows as needed and is given back when a large one empties, or when
    the thread ends: they hang off one block of the thread's, which is also
@@ -37,19 +35,49 @@ typedef struct { WCmpFn f; void *a, *b; int64_t i; } WCmpItem;
 /* A fresh part, or (wait) a call waiting at part i, with h the hash before
    that part's */
 typedef struct { WHashFn f; void *o; int64_t i; uint64_t h; int wait; } WHashItem;
-typedef struct {
+typedef struct WStacks {
   WShareItem *sh; WEqItem *eq; WShowItem *show, *show_tmp; char *text; WCmpItem *cmp; WHashItem *hash;
   int64_t sh_cap, eq_cap, show_cap, show_tmp_cap, text_cap, cmp_cap, hash_cap;
   char *buf_spare; int64_t buf_spare_cap;   /* a WBuf's block, kept for the next buf_init */
   WHdr *pool[W_POOL_CLASSES + 1]; int32_t pool_n[W_POOL_CLASSES + 1];   /* freed blocks, see w_alloc_k */
+  WHdr *rel_queue; int rel_busy;            /* w_release's */
+  WWorker *self;                            /* w_self_tls, for w_alloc_k: one thread-local read, not two */
+  int64_t live, allocs;                     /* this thread's part of w_live and w_allocs */
+  struct WStacks *prev, *next;              /* in w_stk_all */
 } WStacks;
 static __thread WStacks *w_stk;
+/* The allocations made and not yet freed, and those ever made: each thread
+   counts its own, since a shared counter would cost every allocation an
+   atomic operation, and the counts of the threads that ended are here. */
+static pthread_mutex_t w_stk_mu = PTHREAD_MUTEX_INITIALIZER;
+static WStacks *w_stk_all;
+static int64_t w_live_ended, w_allocs_ended;
+#define W_COUNT(field, n) __atomic_store_n(&(field), (field) + (n), __ATOMIC_RELAXED)   /* only its thread writes it */
+W_RT int64_t w_live(void) {
+  pthread_mutex_lock(&w_stk_mu);
+  int64_t n = w_live_ended;
+  for (WStacks *s = w_stk_all; s; s = s->next) n += __atomic_load_n(&s->live, __ATOMIC_RELAXED);
+  pthread_mutex_unlock(&w_stk_mu);
+  return n;
+}
+W_RT int64_t w_allocs(void) {
+  pthread_mutex_lock(&w_stk_mu);
+  int64_t n = w_allocs_ended;
+  for (WStacks *s = w_stk_all; s; s = s->next) n += __atomic_load_n(&s->allocs, __ATOMIC_RELAXED);
+  pthread_mutex_unlock(&w_stk_mu);
+  return n;
+}
 static pthread_key_t w_stacks_key;
 static pthread_once_t w_stacks_once = PTHREAD_ONCE_INIT;
 /* w_stk still points at the block after this has freed it; nothing reads
    it then, since the thread is ending and runs no more Limen code */
 static void w_stacks_free(void *p) {
   WStacks *s = (WStacks *)p;
+  pthread_mutex_lock(&w_stk_mu);
+  w_live_ended += s->live; w_allocs_ended += s->allocs;
+  if (s->prev) s->prev->next = s->next; else w_stk_all = s->next;
+  if (s->next) s->next->prev = s->prev;
+  pthread_mutex_unlock(&w_stk_mu);
   free(s->sh); free(s->eq); free(s->show); free(s->show_tmp); free(s->text); free(s->cmp); free(s->hash);
   free(s->buf_spare);
   for (int c = 1; c <= W_POOL_CLASSES; c++)
@@ -62,6 +90,12 @@ __attribute__((noinline)) static WStacks *w_stk_new(void) {
   if (!s) w_oom();
   pthread_once(&w_stacks_once, w_stacks_key_new);
   pthread_setspecific(w_stacks_key, s);
+  s->self = w_self_tls;
+  pthread_mutex_lock(&w_stk_mu);
+  s->next = w_stk_all;
+  if (s->next) s->next->prev = s;
+  w_stk_all = s;
+  pthread_mutex_unlock(&w_stk_mu);
   w_stk = s;
   return s;
 }
@@ -71,57 +105,53 @@ static inline size_t w_pool_class(size_t size) { return W_POOL_ON && size <= W_P
 W_TLS_FN void *w_alloc_k(size_t n, int kind) {
   if (n > SIZE_MAX - sizeof(WHdr)) w_oom();
   size_t size = sizeof(WHdr) + (n ? n : 1), c = w_pool_class(size);
+  WStacks *s = w_stk_get();
   WHdr *h;
-  WStacks *s;
-  if (c && (h = (s = w_stk_get())->pool[c])) { s->pool[c] = h->next; s->pool_n[c]--; }
+  if (c && (h = s->pool[c])) { s->pool[c] = h->next; s->pool_n[c]--; }
   else {
     h = (WHdr *)malloc(c ? c * 16 : size);
     if (!h) w_oom();
   }
   h->prev = h->next = NULL; h->kind = kind; h->size_class = (int32_t)c; h->kids = NULL;
-  __atomic_fetch_add(&w_live, 1, __ATOMIC_RELAXED);
-  __atomic_fetch_add(&w_allocs, 1, __ATOMIC_RELAXED);
+  W_COUNT(s->live, 1);
+  W_COUNT(s->allocs, 1);
   if (kind != WK_BUF) {
-    WWorker *w = w_self_tls;
+    WWorker *w = s->self;
     if (w && w->current && w->current->catch_top) w_hdr_link(&w->current->catch_top->objs, h);
   }
   return h + 1;
 }
 /* a buffer owned by an object (list data, map tables): never on a list */
 W_RT void *w_alloc(size_t n) { return w_alloc_k(n, WK_BUF); }
-static inline void w_free_block(WHdr *h) {
+static inline void w_free_block(WStacks *s, WHdr *h) {
   w_hdr_unlink(h);
-  __atomic_fetch_sub(&w_live, 1, __ATOMIC_RELAXED);
+  W_COUNT(s->live, -1);
   int32_t c = h->size_class;
-  if (c) {
-    WStacks *s = w_stk_get();
-    if (s->pool_n[c] < W_POOL_KEEP / 16 / c) { h->next = s->pool[c]; s->pool[c] = h; s->pool_n[c]++; return; }
-  }
-  free(h);
+  if (c && s->pool_n[c] < W_POOL_KEEP / 16 / c) { h->next = s->pool[c]; s->pool[c] = h; s->pool_n[c]++; }
+  else free(h);
 }
-W_TLS_FN void w_free(void *p) { if (p) w_free_block((WHdr *)p - 1); }
-__thread WHdr *w_rel_queue;
-__thread int w_rel_busy;
+static inline void w_free_buf(WStacks *s, void *p) { if (p) w_free_block(s, (WHdr *)p - 1); }
+W_TLS_FN void w_count_live(int n) { WStacks *s = w_stk_get(); W_COUNT(s->live, n); }   /* an object freed elsewhere (TLS clients) */
+W_TLS_FN void w_free(void *p) { if (p) w_free_block(w_stk_get(), (WHdr *)p - 1); }
 W_TLS_FN void w_release(void *o) {
+  WStacks *s = w_stk_get();
   WHdr *h = (WHdr *)o - 1;
   w_hdr_unlink(h);
-  h->next = w_rel_queue;
-  w_rel_queue = h;
-  if (w_rel_busy) return;
-  w_rel_busy = 1;
-  while ((h = w_rel_queue)) {
-    w_rel_queue = h->next;
+  if (s->rel_busy) { h->next = s->rel_queue; s->rel_queue = h; return; }
+  s->rel_busy = 1;
+  do {
     h->next = NULL;
     void *p = h + 1;
     if (h->kids) h->kids(p);
-    if (h->kind == WK_LIST) { void *d = ((WListAny *)p)->data; if (d) w_free_block((WHdr *)d - 1); }
+    if (h->kind == WK_LIST) w_free_buf(s, ((WListAny *)p)->data);
     else if (h->kind == WK_MAP) {
       WMapAny *m = (WMapAny *)p;
-      w_free(m->keys); w_free(m->vals); w_free(m->live); w_free(m->idx);
+      w_free_buf(s, m->keys); w_free_buf(s, m->vals); w_free_buf(s, m->live); w_free_buf(s, m->idx);
     }
-    w_free_block(h);
-  }
-  w_rel_busy = 0;
+    w_free_block(s, h);
+    if ((h = s->rel_queue)) s->rel_queue = h->next;
+  } while (h);
+  s->rel_busy = 0;
 }
 #define w_sh_st (w_stk_get()->sh)
 #define w_sh_cap (w_stk_get()->sh_cap)
@@ -373,7 +403,7 @@ W_RT void w_leakcheck(void) {
 #ifndef LIMEN_WASM
   w_stop_release();
 #endif
-  if (getenv("LIMEN_LEAKCHECK")) fprintf(stderr, "limen-leakcheck: %lld live\n", (long long)__atomic_load_n(&w_live, __ATOMIC_ACQUIRE));
+  if (getenv("LIMEN_LEAKCHECK")) fprintf(stderr, "limen-leakcheck: %lld live\n", (long long)w_live());
 }
 /* `limen test --coverage`: the test binary marks where each statement it
    runs starts (cgen.ml), as hit[i] for the place at[2i] (a file in files)
@@ -2256,7 +2286,7 @@ W_RT WWorker *w_worker_new(void) {
   w->id = __atomic_fetch_add(&w_nworkers, 0, __ATOMIC_SEQ_CST);
   __atomic_store_n(&w_workers[w->id], w, __ATOMIC_RELEASE);
   __atomic_fetch_add(&w_nworkers, 1, __ATOMIC_RELEASE);
-  w_self_tls = w;
+  w_self_tls = w; w_stk_get()->self = w;
   w_altstack();
   return w;
 }
@@ -4018,10 +4048,10 @@ W_RT void w_tls_release(WCap *c) {
 /* A Net's client context, counted among the live objects so the leak check
    sees one that is never dropped */
 W_RT void *w_tls_client_dup(void *v) { return vtls_client_dup((VTlsClient *)v); }
-W_RT void w_tls_client_drop(void *v) { if (vtls_client_drop((VTlsClient *)v)) __atomic_fetch_sub(&w_live, 1, __ATOMIC_RELAXED); }
+W_RT void w_tls_client_drop(void *v) { if (vtls_client_drop((VTlsClient *)v)) w_count_live(-1); }
 /* A Net like n (allowlist, switch) whose TLS clients use the context v */
 static WIo w_net_with_client(WCap *n, VTlsClient *v) {
-  __atomic_fetch_add(&w_live, 1, __ATOMIC_RELAXED);
+  w_count_live(1);
   WCap *c = cap_new(CAP_NET);
   c->hosts = (char **)w_raw(sizeof(char *) * (size_t)(n->nhosts + 1));
   for (int i = 0; i < n->nhosts; i++) c->hosts[i] = w_strdup(n->hosts[i]);
@@ -5404,7 +5434,7 @@ W_RT void w_run(void (*entry)(void *), void *arg) {
   w_wasm_main.entry = entry; w_wasm_main.arg = arg;
   w_main_fiber = &w_wasm_main;
   w_wasm_worker.current = &w_wasm_main;
-  w_self_tls = &w_wasm_worker;
+  w_self_tls = &w_wasm_worker; w_stk_get()->self = &w_wasm_worker;
   entry(arg);
   w_wasm_worker.current = NULL;
 }
