@@ -147,7 +147,9 @@ fn main(root: Root) -> Result[(), IoError] {
     let api = routes(l, level, metrics.registry(), root.clock)
     let listener = root.listen.on(address)?
     l.field("address", address).int("routes", api.len()).info("serving")
-    Err(http.server(root.clock).serve_forever(listener, |r| http.route(r, api)))
+    // told to stop (Ctrl-C, or a SIGTERM from what runs it), it answers the
+    // requests under way and returns
+    http.server(root.clock).serve_until(listener, root.signals.stop_requested(), |r| http.route(r, api))
 }
 
 // ---------- tests ----------

@@ -506,6 +506,15 @@ of it breaks code, so it can land in a 1.x.
   Stderr (a test cannot make one, since a test gets neither), exemplars
   and the OpenMetrics format, and metrics of the runtime itself (tasks,
   memory), which need built-ins in both compilers.
+- Clean shutdown: a server told to stop finishes what it is doing. Done:
+  `root.signals.stop_requested()`, a channel that closes at the first
+  SIGTERM or SIGINT, and `group g until ch.recv()`, which a channel stops
+  as a deadline does (`examples/site_operator.lmn`); `serve_until` in
+  `http`, which stops accepting and lets requests under way finish
+  (`examples/todo_api.lmn`). Left: the same for `http2`, `grpc` and
+  `websocket`.
+  Left out for now: other signals (`SIGHUP` to read the configuration
+  again), which a `signals.on` would give.
 - Modules in directories. `use NAME` finds only `NAME.lmn` beside the
   file, a dependency or the standard library, so a large program is one
   flat directory of files whose names may not clash. A path to a module

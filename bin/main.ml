@@ -23,7 +23,7 @@ usage:
   limen add NAME[@VERSION] (add a package from the index to limen.toml, with the caps it declares)
   limen index entry [DIR]  (print the index entry for the package's current tag)
 
-Stdout, Stderr, Stdin, Clock and Rand are always granted. Net, Fs, Listen, Env, Exec and Foreign exist only
+Stdout, Stderr, Stdin, Clock, Rand and Signals are always granted. Net, Fs, Listen, Env, Exec and Foreign exist only
 when granted, by --grant or by the [grants] table of limen.toml. --seed makes Rand repeatable; arguments after -- are root.args(). The process runs in an operating-system sandbox
 limited to those grants (macOS; Linux untested); --no-sandbox turns it off, for debugging.
 run and test build the program natively (a development build, kept in the cache) and run it. Without a C
