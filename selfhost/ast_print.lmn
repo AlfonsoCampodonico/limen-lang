@@ -137,6 +137,7 @@ pub fn expr(e: ast.Expr) -> Str {
         ETry(a, None) => expr(a) + "?",
         ETry(a, Some(c)) => expr(a) + "?" + expr(c),
         EIf(c, b, other) => "if(" + expr(c) + ")" + block(b) + (other.map(|x| "else" + expr(x)) ?? ""),
+        EIfLet(cs, b, other) => "if(" + conds(cs) + ")" + block(b) + (other.map(|x| "else" + expr(x)) ?? ""),
         EMatch(s, arms) => "match(" + expr(s) + ")\{" + arms.map(|a| pat(a.pat) + guard(a.guard) + "=>" + expr(a.body)).join(";") + "\}",
         EBlock(b) => block(b),
         EClosure(params, body) => "|" + commas(params, |p| p.name + (p.ty.map(|t| ":" + ty(t)) ?? "")) + "|" + expr(body),
@@ -154,6 +155,13 @@ pub fn expr(e: ast.Expr) -> Str {
         },
         ESelect(arms) => "select\{" + arms.map(|a| sel_op(a.op) + guard(a.guard) + "=>" + expr(a.body)).join(";") + "\}",
     }
+}
+
+fn conds(cs: List[ast.Cond]) -> Str {
+    cs.map(|c| match c {
+        CLet(_, p, e) => "let " + pat(p) + "=" + expr(e),
+        CExpr(e) => expr(e),
+    }).join("&&")
 }
 
 fn str_part(p: ast.StrPart) -> Str {
@@ -191,6 +199,8 @@ fn stmt(s: ast.Stmt) -> Str {
         SFor(n, _, e, b) => "for " + n + " in " + expr(e) + block(b),
         SLetPat(p, e) => "let " + pat(p) + "=" + expr(e),
         SForPat(p, e, b) => "for " + pat(p) + " in " + expr(e) + block(b),
+        SWhileLet(cs, b) => "while(" + conds(cs) + ")" + block(b),
+        SLetElse(p, e, b) => "let " + pat(p) + "=" + expr(e) + (b.map(|b| "else" + block(b)) ?? ""),
         SBreak => "break",
         SContinue => "continue",
         SDefer(b) => "defer" + block(b),
@@ -313,7 +323,7 @@ pub struct Where {
 }
 
 fn sp(w: Where, s: ast.Span) -> Str {
-    if s.file == w.home { " {s.lo}:{s.hi}" } else { " {s.lo}:{s.hi}@{w.paths.get(s.file) ?? ""}" }
+    if s.file == w.home { " {s.lo}:{s.hi}" } else { " {s.lo}:{s.hi}@{w.paths.get(s.file) ?? "<prelude>"}" }
 }
 
 fn all[T](xs: List[T], f: fn(T) -> Str) -> Str {
@@ -360,6 +370,7 @@ fn expr_spans(w: Where, e: ast.Expr) -> Str {
         EField(r, _, name) => expr_spans(w, r) + sp(w, name),
         ETry(a, c) => expr_spans(w, a) + maybe(c, |x| expr_spans(w, x)),
         EIf(c, b, other) => expr_spans(w, c) + block_spans(w, b) + maybe(other, |x| expr_spans(w, x)),
+        EIfLet(cs, b, other) => cond_spans(w, cs) + block_spans(w, b) + maybe(other, |x| expr_spans(w, x)),
         EMatch(s, arms) => expr_spans(w, s) + all(arms, |a| pat_spans(w, a.pat) + maybe(a.guard, |x| expr_spans(w, x)) + expr_spans(w, a.body)),
         EBlock(b) => block_spans(w, b),
         EClosure(params, body) => all(params, |p| sp(w, p.span) + maybe(p.ty, |x| ty_spans(w, x))) + expr_spans(w, body),
@@ -373,6 +384,13 @@ fn expr_spans(w: Where, e: ast.Expr) -> Str {
         EDyn(x, _) => expr_spans(w, x),
         EInt(_) | EFloat(_) | EBool(_) | EUnit | EVar(_) => "",
     }
+}
+
+fn cond_spans(w: Where, cs: List[ast.Cond]) -> Str {
+    all(cs, |c| match c {
+        CLet(at, p, e) => sp(w, at) + pat_spans(w, p) + expr_spans(w, e),
+        CExpr(e) => expr_spans(w, e),
+    })
 }
 
 fn sel_spans(w: Where, o: ast.SelOp) -> Str {
@@ -398,6 +416,8 @@ fn stmt_spans(w: Where, s: ast.Stmt) -> Str {
         SFor(_, name, e, b) => sp(w, name) + expr_spans(w, e) + block_spans(w, b),
         SLetPat(p, e) => pat_spans(w, p) + expr_spans(w, e),
         SForPat(p, e, b) => pat_spans(w, p) + expr_spans(w, e) + block_spans(w, b),
+        SWhileLet(cs, b) => cond_spans(w, cs) + block_spans(w, b),
+        SLetElse(p, e, b) => pat_spans(w, p) + expr_spans(w, e) + maybe(b, |x| block_spans(w, x)),
         SDefer(b) => block_spans(w, b),
         SBreak | SContinue => "",
     }

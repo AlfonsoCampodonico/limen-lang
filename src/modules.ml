@@ -508,6 +508,7 @@ let rec expr env locals (e : expr) : expr =
     | EStr parts ->
       let parts' = map_same (function SPLit _ as p -> p | SPExpr x as p -> let y = ex x in if y == x then p else SPExpr y) parts in
       if parts' == parts then e.edesc else EStr parts'
+    | EVar _ when e.espan = Prelude.made -> e.edesc (* the prelude's `Some` or `None` *)
     | EVar n ->
       if List.mem n locals then e.edesc
       else (
@@ -596,6 +597,7 @@ let rec expr env locals (e : expr) : expr =
       let b' = block env locals b in
       let c' = ex c in
       if c' == c && b' == b && el' == el then e.edesc else EIf (c', b', el')
+    | EIfLet (cs, b, els) -> (ex { e with edesc = if_let cs b els }).edesc
     | EMatch (s, arms) ->
       let arms' =
         map_same
@@ -691,6 +693,101 @@ and unpack (p : pat) (e : expr) : stmt list =
     in
     first :: rest
 
+(* Conditions with a `let`, and `let ... else`, become `match`es:
+
+     if let P = e { A } else { B }          match e { P => A, _ => B }
+     if let P = e && c { A } else { B }     match e { P if c => A, _ => B }
+     if let P = a && let Q = b { A }        match a { P => match b { Q => A, _ => () }, _ => () }
+     if let P = a && let Q = b { A }        match match a { P => match b { Q => Some(A), _ => None }, _ => None } {
+     else { B }                                 Some(if$1) => if$1, _ => B }
+     while let P = e { A }                  while true { match e { P => A, _ => { break } } }
+     let P = e else { B }                   let (x, y) = match e { P => { (x, y) }, _ => B }
+
+   with `B` there once however many parts the condition has. What is not in
+   the source has the span [Prelude.made]: no source has that file, so the
+   checker can tell a made-up arm, and the `Some` and `None` are the
+   prelude's in a file that has its own. *)
+and made_expr d = { edesc = d; espan = Prelude.made; ety = Types.TErr; einst = []; ecallee = None }
+
+and otherwise (body : expr) = { apat = { pdesc = PWild; pspan = Prelude.made }; aguard = None; abody = body }
+
+and and_all (c : expr) (cs : expr list) =
+  List.fold_left
+    (fun (a : expr) (b : expr) -> { edesc = EBin (And, a, b); espan = Span.merge a.espan b.espan; ety = Types.TErr; einst = []; ecallee = None })
+    c cs
+
+(* [yes] when every part holds. [no ()] is the value otherwise: what an
+   `if`'s `else` gives, and a `match`'s last arm. *)
+and nested (cs : cond list) (yes : expr) ~if_no ~match_no : expr =
+  let mk d sp = { edesc = d; espan = sp; ety = Types.TErr; einst = []; ecallee = None } in
+  let rec go = function
+    | [] -> yes
+    | CExpr c :: rest ->
+      let b = match go rest with { edesc = EBlock b; _ } -> b | x -> { stmts = []; tail = Some x; bspan = x.espan } in
+      mk (EIf (c, b, if_no ())) c.espan
+    | CLet (sp, p, e) :: rest ->
+      let body = go rest in
+      mk (EMatch (e, [ { apat = p; aguard = None; abody = body }; otherwise (match_no ()) ])) (Span.merge sp e.espan)
+  in
+  go cs
+
+and if_let cs (b : block) els : expr_desc =
+  let yes = { edesc = EBlock b; espan = b.bspan; ety = Types.TErr; einst = []; ecallee = None } in
+  let plain = List.filter_map (function CExpr c -> Some c | CLet _ -> None) in
+  match (els, cs) with
+  | None, _ -> (nested cs yes ~if_no:(fun () -> None) ~match_no:(fun () -> made_expr EUnit)).edesc
+  | Some els, CLet (_, p, e) :: rest when List.length (plain rest) = List.length rest ->
+    let guard = match plain rest with [] -> None | c :: cs -> Some (and_all c cs) in
+    EMatch (e, [ { apat = p; aguard = guard; abody = yes }; otherwise els ])
+  | Some els, _ ->
+    incr unpack_counter;
+    let v = "if$" ^ string_of_int !unpack_counter in
+    let none () = made_expr (EVar "None") in
+    let some = { (made_expr (ECall (made_expr (EVar "Some"), [ yes ]))) with espan = b.bspan } in
+    let inner = nested cs some ~if_no:(fun () -> Some (none ())) ~match_no:none in
+    let got = { pdesc = PVariant (None, "Some", [ { pdesc = PBind v; pspan = Prelude.made } ]); pspan = Prelude.made } in
+    EMatch (inner, [ { apat = got; aguard = None; abody = made_expr (EVar v) }; otherwise els ])
+
+(* [b] with its value dropped. *)
+and no_value (b : block) =
+  { b with stmts = (b.stmts @ match b.tail with Some e -> [ { sdesc = SExpr e; sspan = e.espan } ] | None -> []); tail = None }
+
+and while_let (sp : Span.t) cs (b : block) : stmt_desc =
+  let word = { sp with hi = sp.lo + 5 } in
+  let body = { (made_expr (EBlock (no_value b))) with espan = b.bspan } in
+  let leave () = made_expr (EBlock { stmts = [ { sdesc = SBreak; sspan = word } ]; tail = None; bspan = Prelude.made }) in
+  let cond, rest = match cs with CExpr c :: rest -> (c, rest) | _ -> ({ (made_expr (EBool true)) with espan = word }, cs) in
+  SWhile (cond, { stmts = []; tail = Some (nested rest body ~if_no:(fun () -> Some (leave ())) ~match_no:leave); bspan = b.bspan })
+
+and let_else (sp : Span.t) (p : pat) (e : expr) els : stmt list =
+  let word = { sp with hi = sp.lo + 3 } in
+  let mk d sp = { edesc = d; espan = sp; ety = Types.TErr; einst = []; ecallee = None } in
+  let m value =
+    let names = mk (EBlock { stmts = []; tail = Some value; bspan = Prelude.made }) value.espan in
+    let miss = match els with Some (b : block) -> [ otherwise (mk (EBlock (no_value b)) b.bspan) ] | None -> [] in
+    mk (EMatch (e, { apat = p; aguard = None; abody = names } :: miss)) sp
+  in
+  (* the names go out in a tuple, of at most 8 items: more than 8 names are
+     7 and a tuple of the rest *)
+  let rec pack = function
+    | [ (n, nsp) ] -> mk (EVar n) nsp
+    | names ->
+      let items = if List.length names <= 8 then List.map (fun x -> pack [ x ]) names else List.map (fun x -> pack [ x ]) (List.take 7 names) @ [ pack (List.drop 7 names) ] in
+      mk (EStruct (tuple_name (List.length items), word, List.mapi (fun i x -> (string_of_int i, word, x)) items)) word
+  in
+  let rec take names (from : expr) =
+    incr unpack_counter;
+    let tmp = "tuple$" ^ string_of_int !unpack_counter in
+    let item i sp = mk (EField (mk (EVar tmp) word, string_of_int i, sp)) word in
+    let name i (n, nsp) = { sdesc = SLet (false, n, nsp, None, item i nsp); sspan = word } in
+    { sdesc = SLet (false, tmp, word, None, from); sspan = sp }
+    :: (if List.length names <= 8 then List.mapi name names else List.mapi name (List.take 7 names) @ take (List.drop 7 names) (item 7 word))
+  in
+  match pat_names p with
+  | [] -> [ { sdesc = SExpr (m (mk EUnit word)); sspan = sp } ]
+  | [ (n, nsp) ] as names -> [ { sdesc = SLet (false, n, nsp, None, m (pack names)); sspan = sp } ]
+  | names -> take names (m (pack names))
+
 (* `(a, (b, _)) = e` becomes `let $assign1 = e; a = $assign1.0;
    let $assign2 = $assign1.1; b = $assign2.0`: the right side first, then
    each target, left to right. Each `let` carries the tuple's type name with
@@ -716,13 +813,15 @@ and is_tuple_assign (s : stmt) =
   match s.sdesc with SAssign ({ edesc = EStruct (n, _, _); _ }, _) -> is_tuple_name n | _ -> false
 
 and expand_stmts (ss : stmt list) : stmt list =
-  if not (List.exists (fun (s : stmt) -> match s.sdesc with SLetPat _ | SForPat _ -> true | _ -> is_tuple_assign s) ss) then ss
+  if not (List.exists (fun (s : stmt) -> match s.sdesc with SLetPat _ | SForPat _ | SLetElse _ | SWhileLet _ -> true | _ -> is_tuple_assign s) ss) then ss
   else
   List.concat_map
     (fun (s : stmt) ->
       match s.sdesc with
       | SAssign (lhs, e) when is_tuple_assign s -> assign_parts lhs e s.sspan
       | SLetPat (p, e) -> unpack p e
+      | SLetElse (p, e, els) -> let_else s.sspan p e els
+      | SWhileLet (cs, b) -> [ { s with sdesc = while_let s.sspan cs b } ]
       | SForPat (p, it, body) ->
         incr unpack_counter;
         let tmp = "item$" ^ string_of_int !unpack_counter in
@@ -761,7 +860,7 @@ and block env locals (b0 : block) : block =
             if it' == it && body' == body then s.sdesc else SFor (n, sp, it', body')
           | SBreak | SContinue -> s.sdesc
           | SDefer body -> let body' = block env !locals body in if body' == body then s.sdesc else SDefer body'
-          | SLetPat _ | SForPat _ -> s.sdesc (* already expanded *)
+          | SLetPat _ | SForPat _ | SLetElse _ | SWhileLet _ -> s.sdesc (* already expanded *)
         in
         if d == s.sdesc then s else { s with sdesc = d })
       b.stmts

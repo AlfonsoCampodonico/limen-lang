@@ -1,0 +1,191 @@
+// `if let`, `while let` and `let ... else`: what runs, how often, and how
+// each is left.
+interface Shape {
+    fn area(self) -> Int
+}
+
+struct Square {
+    side: Int,
+}
+
+struct Box {
+    w: Int,
+    h: Int,
+}
+
+fn area(self: Square) -> Int {
+    self.side * self.side
+}
+
+fn area(self: Box) -> Int {
+    self.w * self.h
+}
+
+struct Calls {
+    seen: List[Str],
+}
+
+fn say(mut c: Calls, name: Str, o: Option[Int]) -> Option[Int] {
+    c.seen.push(name)
+    o
+}
+
+fn yes(mut c: Calls, name: Str, b: Bool) -> Bool {
+    c.seen.push(name)
+    b
+}
+
+// each part once, left to right, up to the first that does not hold
+fn order(a: Option[Int], b: Option[Int], on: Bool) -> (Str, List[Str]) {
+    let mut c = Calls { seen: [] }
+    let r = if yes(mut c, "on", on) && let Some(x) = say(mut c, "a", a) && x > 0 && let Some(y) = say(mut c, "b", b) && yes(mut c, "last", y > x) {
+        c.seen.push("then")
+        "{x} {y}"
+    } else if let Some(z) = say(mut c, "c", b) {
+        c.seen.push("else if")
+        "{z}"
+    } else {
+        c.seen.push("else")
+        "none"
+    }
+    (r, c.seen)
+}
+
+// the type expected of the whole reaches the body
+fn shape(a: Option[Int], b: Option[Int]) -> dyn Shape {
+    if let Some(w) = a && let Some(h) = b { Box { w, h } } else if let Some(side) = a { Square { side } } else { Square { side: 1 } }
+}
+
+fn adder(a: Option[Int], b: Option[Int]) -> fn(Int) -> Int {
+    if let Some(x) = a && let Some(y) = b { (|n| n + x + y) } else { (|n| n) }
+}
+
+fn boxed(a: Option[Int], b: Option[Int]) -> List[Array[Int, 2]] {
+    let r: Array[Int, 2] = if let Some(x) = a && let Some(y) = b { [x, y] } else { [0, 0] }
+    [r]
+}
+
+fn half(n: Int) -> Result[Int, Str] {
+    if n % 2 == 0 { Ok(n / 2) } else { Err("{n} is odd") }
+}
+
+// `?` in a condition, in a body, in an `else`
+fn try_it(o: Option[Int], n: Int) -> Result[Int, Str] {
+    if let Some(x) = o && let 2 = half(n)? {
+        return Ok(half(x)?)
+    }
+    let Some(y) = o else {
+        half(n + 1)?
+        return Err("none")
+    }
+    Ok(y * 100)
+}
+
+fn defers(o: Option[Int], mut log: List[Str]) -> Int {
+    defer log.push("out")
+    if let Some(x) = o {
+        defer log.push("in {x}")
+        log.push("body")
+    }
+    let Some(x) = o else {
+        defer log.push("leaving")
+        return 0
+    }
+    x
+}
+
+fn drain(xs: List[Int], mut log: List[Str]) -> Int {
+    let mut xs = xs
+    let mut total = 0
+    while let Some(x) = xs.pop() {
+        defer log.push("after {x}")
+        if x < 0 {
+            continue
+        }
+        let [_, ..] = xs else {
+            log.push("last {x}")
+            break
+        }
+        if x == 7 {
+            return total
+        }
+        total = total + x
+    }
+    for (i, o) in [Some(1), None, Some(3)].with_index() {
+        let Some(v) = o else { continue }
+        total = total + v * 100 + i
+    }
+    total
+}
+
+fn nested(xs: List[Int]) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut outer = [xs, xs]
+    while let Some(inner) = outer.pop() && out.len() < 4 {
+        let mut inner = inner
+        while let Some(x) = inner.pop() && x != 2 {
+            out.push(x)
+        }
+        out.push(0)
+    }
+    out
+}
+
+fn nine(xs: List[(Int, Int)]) -> Int {
+    let [(a, b), (c, d), (e, f), (g, h), (i, j), ..rest] = xs else { return 0 }
+    ((((((((a * 10 + b) * 10 + c) * 10 + d) * 10 + e) * 10 + f) * 10 + g) * 10 + h) * 10 + i) * 10 + j + rest.len()
+}
+
+fn either(r: Result[Int, Int]) -> Int {
+    let Ok(n) | Err(n) = r
+    n
+}
+
+fn unit(o: Option[Int]) -> Str {
+    let None = o else { return "some" }
+    let _ = if let Some(_) = o {}
+    "none"
+}
+
+fn big(o: Option[Box]) -> Box {
+    let Some(b) = o else { panic("no box") }
+    b
+}
+
+fn strings(words: List[Str]) -> Str {
+    let mut out = ""
+    let mut words = words
+    while let [first, ..rest] = words {
+        out = out + first
+        words = rest
+        if let "stop" = first {
+            break
+        }
+    }
+    out
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    for on in [true, false] {
+        out.print("{order(Some(1), Some(2), on)}")
+    }
+    out.print("{order(Some(2), Some(1), true)} {order(Some(0), None, true)} {order(None, Some(5), true)}")
+    out.print("{shape(Some(2), Some(5)).area()} {shape(Some(3), None).area()} {shape(None, None).area()}")
+    out.print("{adder(Some(1), Some(2))(3)} {adder(None, Some(2))(3)} {boxed(Some(1), Some(2))} {boxed(None, None)}")
+    out.print("{try_it(Some(8), 4)} {try_it(Some(7), 4)} {try_it(Some(7), 3)} {try_it(None, 4)} {try_it(None, 3)} {try_it(Some(5), 8)}")
+    let mut log: List[Str] = []
+    out.print("{defers(Some(1), mut log)} {defers(None, mut log)} {log}")
+    let mut log: List[Str] = []
+    out.print("{drain([1, 2, -3, 4], mut log)} {drain([1, 7, 2], mut log)} {drain([], mut log)} {log}")
+    out.print("{nested([1, 2, 3, 4])} {nine([(1, 2), (3, 4), (5, 6), (7, 8), (9, 1), (2, 3)])} {nine([])}")
+    out.print("{either(Ok(1))} {either(Err(2))} {unit(None)} {unit(Some(1))} {strings(["a", "stop", "b"])} {big(Some(Box { w: 1, h: 2 })).h}")
+    out.print("{big(None).h}")
+}
+
+test "coverage" {
+    assert_eq(either(Err(2)), 2)
+    let mut log: List[Str] = []
+    assert_eq(drain([1, 2, -3, 4], mut log), 408)
+    assert_eq(strings(["a", "b"]), "ab")
+}

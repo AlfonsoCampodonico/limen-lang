@@ -163,6 +163,7 @@ let rec walk_expr (f : expr -> unit) e =
   | ENamed (_, _, a) | EMut a -> w a
   | EMethod (r, _, _, args) -> w r; List.iter w args
   | EIf (c, b, eo) -> w c; walk_block f b; Option.iter w eo
+  | EIfLet (cs, b, eo) -> List.iter (function CLet (_, _, e) | CExpr e -> w e) cs; walk_block f b; Option.iter w eo
   | EMatch (s, arms) -> w s; List.iter (fun a -> Option.iter w a.aguard; w a.abody) arms
   | EBlock b -> walk_block f b
   | EGroup (_, _, until, b) -> List.iter w (until_exprs until); walk_block f b
@@ -189,6 +190,8 @@ and walk_block f b =
       | SWhile (c, b) -> walk_expr f c; walk_block f b
       | SFor (_, _, e, b) -> walk_expr f e; walk_block f b
       | SLetPat (_, e) -> walk_expr f e
+      | SWhileLet (cs, b) -> List.iter (function CLet (_, _, e) | CExpr e -> walk_expr f e) cs; walk_block f b
+      | SLetElse (_, e, b) -> walk_expr f e; Option.iter (walk_block f) b
       | SForPat (_, e, b) -> walk_expr f e; walk_block f b
       | SDefer b -> walk_block f b
       | SBreak | SContinue -> ())

@@ -21,6 +21,16 @@ pub struct Span {
 
 // The span from the start of `a` to the end of whichever ends later, as
 // Span.merge does in the OCaml compiler.
+// Where the parts are that the loader makes up (selfhost/rename.lmn's
+// if_let): in no file.
+pub fn made() -> Span {
+    Span { file: -1, lo: 0, hi: 0 }
+}
+
+pub fn is_made(s: Span) -> Bool {
+    s.file < 0
+}
+
 pub fn merge(a: Span, b: Span) -> Span {
     { a with hi: a.hi.max(b.hi) }
 }
@@ -145,6 +155,9 @@ pub enum ExprDesc {
     // `x?`, or `x? "context"`
     ETry(Expr, Option[Expr]),
     EIf(Expr, Block, Option[Expr]),
+    // `if let P = a && b { ... } else ...`: an `if` whose condition has a
+    // `let`; it becomes `match`es when modules load
+    EIfLet(List[Cond], Block, Option[Expr]),
     EMatch(Expr, List[Arm]),
     EBlock(Block),
     EClosure(List[ClosureParam], Expr),
@@ -170,6 +183,13 @@ pub enum ExprDesc {
     // a value boxed as `dyn Interface`: never written, the checker puts it
     // where a value of a struct or enum is used as a `dyn`
     EDyn(Expr, Str),
+}
+
+// A part of a condition, joined to the next by `&&`.
+pub enum Cond {
+    // `let P = e`, with the span of its `let`
+    CLet(Span, Pat, Expr),
+    CExpr(Expr),
 }
 
 pub enum StrPart {
@@ -264,6 +284,11 @@ pub enum StmtDesc {
     SLetPat(Pat, Expr),
     // `for (k, v) in xs { ... }`
     SForPat(Pat, Expr, Block),
+    // `while let P = e { ... }`
+    SWhileLet(List[Cond], Block),
+    // `let P = e else { ... }`, and `let P = e` for a pattern SLetPat does
+    // not take
+    SLetElse(Pat, Expr, Option[Block]),
     SBreak,
     SContinue,
     SDefer(Block),
@@ -479,4 +504,39 @@ pub fn pipes_into(rhs: Expr) -> Bool {
 fn starts_with_digit(s: Str) -> Bool {
     let c = s.slice(0, 1)
     c >= "0" && c <= "9"
+}
+
+// The names `p` binds, each with where it first does, in order.
+pub fn pat_names(p: Pat) -> List[(Str, Span)] {
+    let mut out: List[(Str, Span)] = []
+    add_names(p, mut out)
+    out
+}
+
+fn add_names(p: Pat, mut out: List[(Str, Span)]) {
+    match p.desc {
+        PBind(n) => add_name(n, p.span, mut out),
+        PVariant(_, _, ps) | PTuple(ps) | PList(ps) | POr(ps) => {
+            for q in ps {
+                add_names(q, mut out)
+            }
+        },
+        PStruct(_, _, fields, _) => {
+            for f in fields {
+                add_names(f.pat, mut out)
+            }
+        },
+        PAs(q, n, span) => {
+            add_names(q, mut out)
+            add_name(n, span, mut out)
+        },
+        PRest(Some(n)) => add_name(n, { p.span with lo: p.span.hi - n.len() }, mut out),
+        PRest(None) | PWild | PInt(_) | PStr(_) | PBool(_) => {},
+    }
+}
+
+fn add_name(n: Str, span: Span, mut out: List[(Str, Span)]) {
+    if !out.any(|x| x.0 == n) {
+        out.push((n, span))
+    }
 }

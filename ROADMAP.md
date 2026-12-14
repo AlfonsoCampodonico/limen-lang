@@ -440,6 +440,17 @@ of it breaks code, so it can land in a 1.x.
   library is generic Limen over it (examples/table.lmn writes and reads
   CSV rows of any struct). Not done: the shape of a type that holds
   itself, attributes of a library's own on fields, and macros.
+- `if let`, `while let` and `let ... else`, done. A pattern that can
+  fail stands in a condition, joined to others by `&&`, or in a `let` whose
+  `else` must leave (E0216): `if let Some((_, dep)) = deps.find(...) { ... }`,
+  `while let Some(job) = jobs.pop() { ... }`, `let [name, url] =
+  line.split(" ") else { return Err(...) }`. Both compilers keep them as
+  written for `fmt` and the language server, and turn them into the
+  `match` they stand for when the program loads, so nothing after the
+  loader changed. `limen lint` reports a `match` one of them would say
+  (L0006), with a fix. Counted on the repository before: 366 `match`es
+  with a second arm that does nothing, 24 `let x = match ... { _ => { return } }`
+  and 8 loops that end when a pattern fails.
 - `limen lint`. Checks the type checker does not make: results and
   variables never used, a capability passed and never used, copies that
   could be borrows, needless `clone`s, a `match` that a `?` would say,
@@ -447,8 +458,9 @@ of it breaks code, so it can land in a 1.x.
   `limen-compiler`, and reported through the MCP server and the language
   server. Done: `limen lint FILE... [--fix]
   [--all] [--json]` in the compiler written in Limen (`selfhost/lint.lmn`),
-  with L0001 to L0005 for a variable, a `Result` and a capability
-  parameter never used, a `match` that `?` says and a shadowed name;
+  with L0001 to L0006 for a variable, a `Result` and a capability
+  parameter never used, a `match` that `?` says, a shadowed name and a
+  `match` that `if let` or `let ... else` says;
   `--fix` checks the program again after each round and keeps no fix
   that breaks it, and the MCP server has `limen_lint`. Left out: needless
   `clone`s, since Limen has no `clone` (values are copied by the
