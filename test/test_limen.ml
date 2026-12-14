@@ -1867,6 +1867,43 @@ fn main(root: Root) {
 |} in
   out "exec-group" ~grants:sh exec_group "[17, 27, 37, 47, 57, 67]\n";
   check_tsan "exec-group" ~grants:sh exec_group "[17, 27, 37, 47, 57, 67]\n";
+  (* a cancelled run stops its program: the task at once, the program by
+     SIGTERM, or by SIGKILL when it ignores that *)
+  let exec_cancel = {|fn main(root: Root) {
+    let x = root.exec
+    let clock = root.clock
+    let out = root.stdout
+    let start = clock.now_ms()
+    let dir = root.args()[0]
+    let r = group g until clock.after(1000) {
+        g.go(|| x.run("sh", ["-c", "echo $$ > $0/a; exec sleep 60", dir]).is_ok())
+        g.go(|| x.run("sh", ["-c", "trap '' TERM; echo $$ > $0/b; while :; do sleep 1; done", dir]).is_ok())
+        // its output closed, and still running
+        g.go(|| x.run("sh", ["-c", "echo $$ > $0/c; exec sleep 60 >&- 2>&-", dir]).is_ok())
+        g.go(|| x.run("sh", ["-c", "exit 3"]).map(|p| p.code) == Ok(3))
+        g.go(|| {
+            defer out.print("in a defer: {x.run("sh", ["-c", "sleep 0.1; echo ran"]).map(|p| p.stdout)}")
+            clock.sleep(60000)
+            true
+        })
+    }
+    out.print("{r} {clock.now_ms() - start < 4000}")
+    // each has gone, the one that ignores SIGTERM too
+    for name in ["a", "b", "c"] {
+        let left = x.run("sh", ["-c", "p=$(cat $0/$1); i=0; while kill -0 $p 2>/dev/null && [ $i -lt 200 ]; do sleep 0.1; i=$((i+1)); done; echo $i", dir, name])
+        let tries = left.map(|p| p.stdout.trim().parse_int() ?? 200) ?? 200
+        out.print("{name} {tries < 200} {name == "b" || tries < 40}")
+    }
+}
+|} in
+  let cancel_dir name =
+    let d = Filename.concat tmpdir name in
+    (try Unix.mkdir d 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
+    { sh with args = [ Unix.realpath d ]; fs = Some (Unix.realpath d, false) }
+  in
+  let cancel_want = "in a defer: Ok(\"ran\\n\")\n[None, None, None, Some(true), None] true\na true true\nb true true\nc true true\n" in
+  out "exec-cancel" ~grants:(cancel_dir "exec-cancel") exec_cancel cancel_want;
+  check_tsan "exec-cancel" ~grants:(cancel_dir "exec-cancel-tsan") exec_cancel cancel_want;
   (* narrowed to argument prefixes, matched word for word from the first
      argument: option injection before or instead of the granted words is
      refused, whatever follows them is not *)

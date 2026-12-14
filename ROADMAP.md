@@ -512,9 +512,34 @@ of it breaks code, so it can land in a 1.x.
   as a deadline does (`examples/site_operator.lmn`); `serve_until` in
   `http`, which stops accepting and lets requests under way finish
   (`examples/todo_api.lmn`). Left: the same for `http2`, `grpc` and
-  `websocket`; a cancelled `Exec.run` that stops its program.
+  `websocket`.
   Left out for now: other signals (`SIGHUP` to read the configuration
   again), which a `signals.on` would give.
+- Modules in directories. `use NAME` finds only `NAME.lmn` beside the
+  file, a dependency or the standard library, so a large program is one
+  flat directory of files whose names may not clash. A path to a module
+  in a subdirectory, and a name of one's own for a module
+  (`use json as j`).
+- Code for one platform. Nothing in a program says that a function, a
+  foreign block or a test is for macOS or for Linux alone. Both
+  compilers have to check the code of every platform, not only the one
+  they run on, and a capability used on one only still shows in
+  `limen caps`. Cross-compilation makes this matter.
+- Interfaces with default methods: a method written once over the others,
+  which a type may still write for itself.
+- Operators on a program's own types. `bigint` and `decimal` add with a
+  method today. Decide first whether to have them at all: `a + b` would
+  then call a function, which the reader has to know.
+- `break` and `continue` out of an outer loop, by a label.
+- A command for the whole project. `limen test` takes one file and runs
+  that file's tests, not those of the modules it uses, so testing a
+  project means naming every file. `limen test` and `limen check` with no
+  file would take everything under limen.toml, with one summary and one
+  exit status.
+- Property tests: a test whose inputs the runner makes up, from the type's
+  shape, and makes smaller when one fails, repeatable with a seed.
+- Examples in doc comments that `limen test` checks and runs, so a
+  library's documentation cannot fall behind its code.
 
 ## After 1.0
 
