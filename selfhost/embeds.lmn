@@ -50,15 +50,6 @@ pub fn key(span: ast.Span) -> Str {
     "{span.file}:{span.lo}:{span.hi}"
 }
 
-// What each embed call in `items` finds, by key. `file` is the path of
-// the module they come from and `roots` the directories its files may
-// come from, its package's first (None for the standard library, which
-// cannot embed). A call that a local or an item turns out to hide is read
-// too, and its result never used.
-pub fn read_all(fs: Fs, place: disk.Place, file: Str, roots: Option[List[Str]], items: List[ast.Item]) -> Map[Str, Found] {
-    found(calls(fs, place, file, roots, items))
-}
-
 // An embed call that was read: which it is (`key`), the function and the
 // path it names, and what it found. The front-end stamp
 // (selfhost/stamp.lmn) keeps these, and reads each again to see whether
@@ -70,9 +61,17 @@ pub struct Call {
     found: Found,
 }
 
-// Each embed call in `items`, read, in the order met.
-pub fn calls(fs: Fs, place: disk.Place, file: Str, roots: Option[List[Str]], items: List[ast.Item]) -> List[Call] {
+// Each embed call in `items`, read, in the order met. `file` is the path
+// of the module they come from, `text` its source (one that never says
+// `embed` has none, which spares most modules the walk) and `roots` the
+// directories its files may come from, its package's first (None for the
+// standard library, which cannot embed). A call that a local or an item
+// turns out to hide is read too, and its result never used.
+pub fn calls(fs: Fs, place: disk.Place, file: Str, roots: Option[List[Str]], text: Str, items: List[ast.Item]) -> List[Call] {
     let mut out: List[Call] = []
+    if !text.contains("embed") {
+        return out
+    }
     for e in items.flat_map(walk.item) {
         match e.desc {
             ECall(callee, args) => match callee.desc {

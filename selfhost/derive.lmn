@@ -1862,11 +1862,17 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
     // program has, before the written functions'
     let mut next = c.state.next_id
     let mut found = false
-    let is_json = |n: Str| json.is_some() && (n == jf(g, "encode") || n == jf(g, "decode") || n == jf(g, "to_value") || n == jf(g, "from_value"))
-    let is_yaml = |n: Str| yaml.is_some() && (n == jf(y, "encode") || n == jf(y, "decode"))
-    let is_toml = |n: Str| toml.is_some() && (n == jf(tg, "encode") || n == jf(tg, "decode"))
-    let is_proto = |n: Str| proto.is_some() && (n == jf(pg, "encode") || n == jf(pg, "decode"))
-    let row_module = |n: Str| rgs.with_index().find(|p| n == jf(p.1, "decode") || n == jf(p.1, "values")).map(|p| p.0)
+    // the functions the uses name, made once: every name in the program is
+    // compared with them
+    let named = |m: Option[Str], g: Gen, ns: List[Str]| if m.is_some() { ns.map(|n| jf(g, n)) } else { [] }
+    let json_fns = named(json, g, ["encode", "decode", "to_value", "from_value"])
+    let yaml_fns = named(yaml, y, ["encode", "decode"])
+    let toml_fns = named(toml, tg, ["encode", "decode"])
+    let proto_fns = named(proto, pg, ["encode", "decode"])
+    let row_fns = rgs.map(|r| [jf(r, "decode"), jf(r, "values")])
+    let shape_of = shape.map(|q| q + ".of")
+    let row_module = |n: Str| row_fns.with_index().find(|p| p.1.contains(n)).map(|p| p.0)
+    let has_rows = !rgs.is_empty()
     // the functions `@derive(default)` wrote (deriving.lmn)
     let mut fns: Map[Str, Bool] = map()
     for i in items {
@@ -1884,7 +1890,8 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
     let mut uses: List[ast.Expr] = []
     let mut after: Map[Int, List[ast.Expr]] = map()
     let mut values: List[(Int, ast.ExprDesc, Int)] = []
-    for (i, e) in raw.with_index() {
+    let mut i = 0
+    for e in raw {
         uses.push(e)
         match value_call(c, e) {
             Some((form, call)) => {
@@ -1894,9 +1901,12 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
             },
             None => {},
         }
-        for x in after.get(i) ?? [] {
-            uses.push(x)
+        if !after.is_empty() {
+            for x in after.get(i) ?? [] {
+                uses.push(x)
+            }
         }
+        i = i + 1
     }
     // `shape.of()` (deriving.lmn): the types `@derive(shape)` reads, the
     // functions written for the uses whose type is made of others, by the
@@ -1909,7 +1919,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
             // `shape.of()`: pointed at the function of the type expected
             // there, `shape$User`, or at one written here that makes the
             // shape from those, `shape.of$1` for a `List[User]`
-            EVar(n) if shape.is_some() && n == (shape ?? "") + ".of" => {
+            EVar(n) if shape_of == Some(n) => {
                 found = true
                 let q = shape ?? ""
                 let say = "say the type: `let s: shape.Of[User] = shape.of()`"
@@ -1976,7 +1986,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                     None => {},
                 }
             },
-            EVar(n) if is_proto(n) => {
+            EVar(n) if proto_fns.contains(n) => {
                 found = true
                 let x = convert_proto(pg, n, e, c, wrappers)
                 pg = x.g
@@ -1992,7 +2002,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                     None => {},
                 }
             },
-            EVar(n) if is_json(n) => {
+            EVar(n) if json_fns.contains(n) => {
                 found = true
                 let x = convert(g, "json", "JSON", n, e, c, wrappers)
                 g = x.g
@@ -2008,7 +2018,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                     None => {},
                 }
             },
-            EVar(n) if is_yaml(n) => {
+            EVar(n) if yaml_fns.contains(n) => {
                 found = true
                 let x = convert(y, "yaml", "YAML", n, e, c, wrappers)
                 y = x.g
@@ -2024,7 +2034,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                     None => {},
                 }
             },
-            EVar(n) if is_toml(n) => {
+            EVar(n) if toml_fns.contains(n) => {
                 found = true
                 let x = convert(tg, "toml", "TOML", n, e, c, wrappers)
                 tg = x.g
@@ -2040,7 +2050,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                     None => {},
                 }
             },
-            EVar(n) if row_module(n).is_some() => {
+            EVar(n) if has_rows && row_module(n).is_some() => {
                 found = true
                 let j = row_module(n) ?? 0
                 let mut sg = rgs[j]
@@ -2199,6 +2209,13 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
 // When the checker made `e` a method value, `{ let $recv = x; |a|
 // $recv.name(a) }`: that form and the call inside it.
 fn value_call(c: typecheck.Checked, e: ast.Expr) -> Option[(ast.ExprDesc, ast.Expr)] {
+    // only `x.name` can be one
+    match e.desc {
+        EField(..) => {},
+        _ => {
+            return None
+        },
+    }
     match c.state.rewrites.get(e.id) {
         Some(EBlock(b)) => match (b.stmts, b.tail) {
             ([st], Some(t)) => match (st.desc, t.desc) {

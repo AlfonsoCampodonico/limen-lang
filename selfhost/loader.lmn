@@ -245,12 +245,12 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
     for m in order {
         st = check_aliases(st, m)
         let dirs = embed_dirs(m, deps, root, manifest)
-        let calls = embeds.calls(fs, place, m.path, dirs, m.items)
+        let src = loading.files[m.file].text
+        let calls = embeds.calls(fs, place, m.path, dirs, src, m.items)
         for c in calls {
             inputs.push(Embed(m.path, dirs, c))
         }
         let cx = rename.Context { module: m, mods: view(m, named, loading.resolved), own: rename.own_items(m.items), gens: [], found: embeds.found(calls), trusted }
-        let src = loading.files[m.file].text
         for i in m.items {
             let (copies, after) = expand_table(st, src, i)
             st = after
