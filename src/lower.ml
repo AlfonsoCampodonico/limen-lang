@@ -156,6 +156,7 @@ let rec resolve env (te : ty_expr) : ty =
     | "Exec", _ -> TCap Exec
     | "Foreign", _ -> TCap Foreign
     | "Revoker", _ -> TCap Revoker
+    | "Signals", _ -> TCap Signals
     | "Chan", [ x ] -> TChan x
     | "Atomic", _ -> TAtomic
     | "Shared", [ x ] -> TShared x
@@ -438,9 +439,15 @@ let rec lower f (e : expr) : I.atom =
       let a = lower f x in
       mk_dyn f t (match ty with TDyn (_, args) -> (i, args) | _ -> (i, [])) a
     | EGroup (name, interleaved, until, b) ->
-      (* with a deadline, each result is an Option: None for a cancelled task *)
+      (* with an `until`, each result is an Option: None for a cancelled task *)
       let t = match (ty, until) with TList (TNamed ("Option", [ t ])), Some _ -> t | TList t, None -> t | _ -> TUnit in
-      let dl = Option.map (fun (clk, ms) -> let c = lower f clk in (c, lower f ms)) until in
+      let dl =
+        Option.map
+          (function
+           | UAfter (clk, ms) -> let c = lower f clk in I.GAfter (c, lower f ms)
+           | URecv ch -> I.GRecv (lower f ch))
+          until
+      in
       let g = fresh_var name (TGroup t) in
       emit f (I.Let (g, I.GroupNew (dl, interleaved)));
       f.scopes <- Hashtbl.create 8 :: f.scopes;

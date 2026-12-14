@@ -558,11 +558,12 @@ pub fn expr(mut st: State, cx: Context, locals: List[Str], e: ast.Expr) -> ast.E
         EGroup(g, interleaved, until, b) => {
             let b = block(mut st, cx, [g] + locals, b)
             let until = match until {
-                Some(d) => {
-                    let ms = expr(mut st, cx, locals, d.ms)
-                    let clock = expr(mut st, cx, locals, d.clock)
-                    Some(ast.Deadline { clock, ms })
+                Some(UAfter(clock, ms)) => {
+                    let m = expr(mut st, cx, locals, ms)
+                    let c = expr(mut st, cx, locals, clock)
+                    Some(UAfter(c, m))
                 },
+                Some(URecv(ch)) => Some(URecv(expr(mut st, cx, locals, ch))),
                 None => None,
             }
             set(e, EGroup(g, interleaved, until, b))

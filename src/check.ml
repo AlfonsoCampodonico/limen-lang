@@ -337,7 +337,7 @@ let does_not_fit v s bits =
   let lo, hi = fixed_range s bits in
   sprintf "%s does not fit in %s `%s`, which holds %s to %s" v (if s then "an" else "a") (show (TFixed (s, bits))) lo hi
 
-let builtin_types = [ "Int"; "Float"; "Bool"; "Str"; "Bytes"; "List"; "Array"; "Chan"; "Atomic"; "Shared"; "Root"; "Net"; "Fs"; "Stdout"; "Stderr"; "Clock"; "Listen"; "Listener"; "Conn"; "Rand"; "Stdin"; "Env"; "Exec"; "Foreign"; "Revoker"; "Map" ]
+let builtin_types = [ "Int"; "Float"; "Bool"; "Str"; "Bytes"; "List"; "Array"; "Chan"; "Atomic"; "Shared"; "Root"; "Net"; "Fs"; "Stdout"; "Stderr"; "Clock"; "Listen"; "Listener"; "Conn"; "Rand"; "Stdin"; "Env"; "Exec"; "Foreign"; "Revoker"; "Signals"; "Map" ]
 
 (* Names other languages use for ambient I/O, mapped to the capability way. *)
 let ambient =
@@ -426,6 +426,7 @@ let rec resolve ctx env (te : ty_expr) : ty =
     | "Exec" -> simple (TCap Exec)
     | "Foreign" -> simple (TCap Foreign)
     | "Revoker" -> simple (TCap Revoker)
+    | "Signals" -> simple (TCap Signals)
     | "Chan" -> if want 1 then TChan (List.hd args') else TErr
     | "Atomic" -> simple TAtomic
     | "Shared" -> if want 1 then TShared (List.hd args') else TErr
@@ -935,6 +936,7 @@ let build_methods (t : ty) : (string * (unit -> ty list * ty)) list =
   | TCap Foreign ->
     [ m "only" [ TStr ] (TCap Foreign); m "allows" [ TStr ] TBool; m "copy" [ TNamed ("Handle", []); TInt ] TBytes; revocable Foreign ]
   | TCap Revoker -> [ m "revoke" [] TUnit; m "is_revoked" [] TBool ]
+  | TCap Signals -> [ m "stop_requested" [] (TChan TUnit) ]
   | TCap Root -> [ m "args" [] (TList TStr) ]
   | TChan a -> [ ("send", fun () -> ([ a ], TUnit)); ("recv", fun () -> ([], opt a)); ("close", fun () -> ([], TUnit)) ]
   | TAtomic -> [ m "get" [] TInt; m "set" [ TInt ] TUnit; m "add" [ TInt ] TInt; m "swap" [ TInt ] TInt; m "compare_and_set" [ TInt; TInt ] TBool ]
@@ -1009,7 +1011,7 @@ let update_waits ctx sp what =
 
 let root_fields = [ ("net", TCap Net); ("fs", TCap Fs); ("stdout", TCap Stdout); ("stderr", TCap Stderr); ("clock", TCap Clock); ("listen", TCap Listen);
     ("rand", TCap Rand); ("stdin", TCap Stdin); ("env", TCap Env); ("exec", TCap Exec);
-    ("foreign", TCap Foreign) ]
+    ("foreign", TCap Foreign); ("signals", TCap Signals) ]
 
 (* ---------- expressions ---------- *)
 
@@ -1174,7 +1176,7 @@ let rec expr_kids (e : expr) =
   | EBlock b -> block_kids b
   | EStruct (_, _, fs) -> List.map (fun (_, _, x) -> x) fs
   | EWith (b, fs) -> b :: List.map (fun (_, _, x) -> x) fs
-  | EGroup (_, _, d, b) -> (match d with Some (c, ms) -> [ c; ms ] | None -> []) @ block_kids b
+  | EGroup (_, _, d, b) -> until_exprs d @ block_kids b
   | ESelect arms ->
     List.concat_map
       (fun a ->
@@ -1374,7 +1376,17 @@ and check_expr_inner ctx f e : ty =
     if !no_wait > 0 then update_waits ctx e.espan "a `group` waits for its tasks";
     let t = fresh () in
     Option.iter
-      (fun (clk, ms) ->
+      (function
+       | URecv ch ->
+         let el = fresh () in
+         (match repr (check_expr ctx f ch) with
+          | TChan _ | TErr -> ()
+          | TVar _ as ct -> unify_at ctx ch.espan (TChan el) ct
+          | ct ->
+            err ctx "E0201" ch.espan
+              ~notes:[ "a group stops when a channel closes or gives a value: `group g until stop.recv() { ... }`" ]
+              (sprintf "`recv` after `until` needs a channel, found `%s`" (show ct)))
+       | UAfter (clk, ms) ->
         (match repr (check_expr ctx f clk) with
          | TCap Clock | TErr -> ()
          | TVar _ as ct -> unify_at ctx clk.espan (TCap Clock) ct
@@ -1393,7 +1405,7 @@ and check_expr_inner ctx f e : ty =
     f.in_group <- f.in_group - 1;
     f.loops <- saved_loops;
     pop f;
-    (* with a deadline, a task cancelled by it has no result: None *)
+    (* with an `until`, a task cancelled by it has no result: None *)
     if until = None then TList t else TList (opt t)
 
 (* Check [e] against an expected type; closures get their parameter types from it. *)

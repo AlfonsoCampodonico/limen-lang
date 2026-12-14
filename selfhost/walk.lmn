@@ -88,7 +88,7 @@ pub fn below(e: ast.Expr) -> List[ast.Expr] {
         EBlock(b) => block_kids(b),
         EStruct(_, _, fields) => fields.map(|f| f.value),
         EWith(base, fields) => [base] + fields.map(|f| f.value),
-        EGroup(_, _, until, b) => (until.map(|d| [d.clock, d.ms]) ?? []) + block_kids(b),
+        EGroup(_, _, until, b) => ast.until_exprs(until) + block_kids(b),
         ESelect(arms) => arms.flat_map(|a| sel_op(a.op) + maybe(a.guard) + [a.body]),
     }
 }
