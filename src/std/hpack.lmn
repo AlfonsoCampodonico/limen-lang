@@ -18,16 +18,16 @@
 // The dynamic table of one direction, and its limits.
 pub struct Table {
     // the entries, newest first
-    pub entries: List[(Str, Str)],
+    entries: List[(Str, Str)],
     // the sum of their sizes: name and value bytes, plus 32 for each
-    pub size: Int,
+    size: Int,
     // the most `size` may be
-    pub max: Int,
+    max: Int,
     // the largest maximum a size update may set (SETTINGS_HEADER_TABLE_SIZE)
-    pub limit: Int,
+    limit: Int,
     // an encoder's change of `max` still to announce at the start of its
     // next block: the smallest it went to, then where it ended
-    pub announce: List[Int],
+    announce: List[Int],
 }
 
 // An empty table whose maximum size, and the most a size update may set,

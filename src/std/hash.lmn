@@ -89,6 +89,7 @@ pub enum Algo {
     Sha256,
     Sha1,
     Md5,
+    ..
 }
 
 // A hash in progress: the data fed to it so far, as a state of 32-bit
@@ -102,16 +103,16 @@ pub enum Algo {
 //     }
 //     let digest = h.finish()
 pub struct Hasher {
-    pub algo: Algo,
+    algo: Algo,
     // the words after every full 64-byte block so far
-    pub state: List[Int],
+    state: List[Int],
     // the bytes after them: fewer than 64
-    pub pending: Bytes,
+    pending: Bytes,
     // how many bytes have been fed
-    pub length: Int,
+    length: Int,
     // for an HMAC, the key's outer block, hashed before the inner digest
     // when the hasher finishes; empty for a plain hash
-    pub outer: Bytes,
+    outer: Bytes,
 }
 
 // A Hasher for SHA-256.

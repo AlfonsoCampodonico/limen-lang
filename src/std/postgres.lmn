@@ -29,7 +29,7 @@ use url
 
 // One connection.
 pub struct Db {
-    pub conn: Conn,
+    conn: Conn,
 }
 
 // One value: a parameter, or a column of a row. A `bool` column reads as
@@ -42,6 +42,7 @@ pub enum Value {
     Float(Float),
     Text(Str),
     Blob(Bytes),
+    ..
 }
 
 // One result row: column names and values, in the order of the SELECT.

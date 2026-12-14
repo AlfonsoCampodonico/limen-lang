@@ -26,12 +26,14 @@ pub struct Request {
     pub version: Str,   // "HTTP/1.1" or "HTTP/1.0"
     pub headers: List[Header],
     pub body: Str,
+    ..
 }
 
 pub struct Response {
     pub status: Int,
     pub headers: List[Header],
     pub body: Str,
+    ..
 }
 
 // The value of a header, matching its name without regard to case.
@@ -52,6 +54,17 @@ pub fn header(self: Request, name: Str) -> Option[Str] {
 
 pub fn header(self: Response, name: Str) -> Option[Str] {
     find_header(self.headers, name)
+}
+
+// A request, as a server reads one: to call a handler with, in a test say.
+// `request` is what sends one.
+pub fn new_request(method: Str, path: Str, headers: List[Header] = [], body: Str = "") -> Request {
+    Request { method, path, version: "HTTP/1.1", headers, body }
+}
+
+// A response with a body of `body`.
+pub fn respond(status: Int, headers: List[Header], body: Str) -> Response {
+    Response { status, headers, body }
 }
 
 // A response with a body of plain text.
@@ -1162,7 +1175,7 @@ pub fn serve_forever(l: Listener, handler: fn(Request) -> Response) -> IoError {
 //   let s = http.server(root.clock)
 //   s.serve_forever(listener, handler)
 pub struct Server {
-    pub clock: Clock,
+    clock: Clock,
     pub head_ms: Int,    // a request's line and headers, from when the server starts reading them
     pub body_ms: Int,    // its body, after the headers
     pub write_ms: Int,   // sending a response
@@ -1312,7 +1325,7 @@ pub fn serve_stream_until(self: Server, l: Listener, stop: Chan[()], handler: fn
 // What a route's pattern captured from the path: `id` in
 // "GET /todos/:id". Values are percent-decoded.
 pub struct Params {
-    pub pairs: List[(Str, Str)],
+    pairs: List[(Str, Str)],
 }
 
 // The value captured as `:name` or `*name`.

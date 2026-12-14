@@ -157,7 +157,7 @@ fn main(root: Root) -> Result[(), IoError] {
 // clock on virtual time.
 
 fn send(api: List[http.Route], method: Str, path: Str) -> http.Response {
-    http.route(http.Request { method, path, version: "HTTP/1.1", headers: [], body: "" }, api)
+    http.route(http.new_request(method, path), api)
 }
 
 test "requests are counted by route pattern and status" (clock: virtual Clock) {

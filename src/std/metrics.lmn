@@ -35,8 +35,8 @@ foreign "limen" {
 // The metrics of a program, or of a part of one, in the order they were
 // registered. Make one with `registry()`.
 pub struct Registry {
-    pub add: fn(Family),
-    pub families: fn() -> List[Family],
+    add: fn(Family),
+    families: fn() -> List[Family],
 }
 
 // One metric as the registry keeps it: what `render` writes about it, and
@@ -241,12 +241,12 @@ fn add_float(cell: Atomic, x: Float) -> Float {
 
 // A number that only goes up: requests answered, bytes sent, errors.
 pub struct Counter {
-    pub bump: fn(Int) -> Int,
+    bump: fn(Int) -> Int,
 }
 
 // A counter with labels: one `Counter` for each list of label values.
 pub struct CounterVec {
-    pub child: fn(List[Str]) -> Counter,
+    child: fn(List[Str]) -> Counter,
 }
 
 fn new_counter() -> Counter {
@@ -301,14 +301,14 @@ pub fn counter_vec(self: Registry, name: Str, help: Str, labels: List[Str]) -> C
 // A number that goes up and down: requests in flight, a queue's length, a
 // temperature.
 pub struct Gauge {
-    pub change: fn(Float) -> Float,
-    pub put: fn(Float),
-    pub read: fn() -> Float,
+    change: fn(Float) -> Float,
+    put: fn(Float),
+    read: fn() -> Float,
 }
 
 // A gauge with labels: one `Gauge` for each list of label values.
 pub struct GaugeVec {
-    pub child: fn(List[Str]) -> Gauge,
+    child: fn(List[Str]) -> Gauge,
 }
 
 fn new_gauge() -> Gauge {
@@ -367,13 +367,13 @@ pub fn gauge_vec(self: Registry, name: Str, help: Str, labels: List[Str]) -> Gau
 // share of requests under a tenth of a second, or an estimate of the 99th
 // percentile, can be computed from them later.
 pub struct Histogram {
-    pub record: fn(Float),
-    pub read: fn() -> (List[Int], Float),
+    record: fn(Float),
+    read: fn() -> (List[Int], Float),
 }
 
 // A histogram with labels: one `Histogram` for each list of label values.
 pub struct HistogramVec {
-    pub child: fn(List[Str]) -> Histogram,
+    child: fn(List[Str]) -> Histogram,
 }
 
 fn new_histogram(bounds: List[Float]) -> Histogram {
@@ -568,7 +568,7 @@ pub fn content_type() -> Str {
 
 // `render`'s text as a 200 response.
 pub fn response(self: Registry) -> http.Response {
-    http.Response { status: 200, headers: [http.Header { name: "Content-Type", value: content_type() }], body: self.render() }
+    http.respond(200, [http.Header { name: "Content-Type", value: content_type() }], self.render())
 }
 
 // A route that answers GET `path` with the registry's metrics, to put in

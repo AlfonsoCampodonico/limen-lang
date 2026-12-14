@@ -20,11 +20,11 @@
 pub struct BigInt {
     // How many digits the number has in base 1,000,000,000: negative for
     // a negative number, 0 for zero.
-    pub size: Int,
+    size: Int,
     // Those digits, most significant first, 4 bytes each, big-endian. A
     // negative number holds 999,999,999 minus each digit, so that bytes
     // that sort first are numbers that sort first.
-    pub limbs: Bytes,
+    limbs: Bytes,
 }
 
 // Zero.

@@ -21,7 +21,7 @@
 
 // One connection.
 pub struct Client {
-    pub conn: Conn,
+    conn: Conn,
 }
 
 // A reply, as Redis sends it.
@@ -36,6 +36,7 @@ pub enum Reply {
     // no value: a missing key
     Nil,
     Many(List[Reply]),
+    ..
 }
 
 // Connect to `address` (`host:port`, `redis://host:port`, or

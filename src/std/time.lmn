@@ -417,12 +417,12 @@ pub fn within[T](clock: Clock, ms: Int, f: fn() -> Result[T, IoError]) -> Result
 // use a zone are pure.
 pub struct Zone {
     pub name: Str,
-    pub changes: List[Int],   // when the offset changed, epoch seconds, ascending
-    pub kinds: List[Int],     // for each change, the index of the offset it starts
-    pub offsets: List[Int],   // seconds east of UTC
-    pub dst: List[Bool],
-    pub abbrs: List[Str],
-    pub rule: Str,            // POSIX TZ rule for times after the last change, or ""
+    changes: List[Int],   // when the offset changed, epoch seconds, ascending
+    kinds: List[Int],     // for each change, the index of the offset it starts
+    offsets: List[Int],   // seconds east of UTC
+    dst: List[Bool],
+    abbrs: List[Str],
+    rule: Str,            // POSIX TZ rule for times after the last change, or ""
 }
 
 // UTC as a zone, without the database.

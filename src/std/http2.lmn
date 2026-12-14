@@ -57,6 +57,7 @@ pub struct Response {
     pub headers: List[http.Header],
     pub body: Bytes,
     pub trailers: List[http.Header],
+    ..
 }
 
 // The value of a header, by its name in any case.
@@ -71,10 +72,10 @@ pub fn trailer(self: Response, name: Str) -> Option[Str] {
 
 // One connection to a server.
 pub struct Client {
-    pub conn: Conn,
-    pub scheme: Str,
-    pub authority: Str,
-    pub hub: Hub,
+    conn: Conn,
+    scheme: Str,
+    authority: Str,
+    hub: Hub,
 }
 
 // The state the tasks using a client share, reached through functions
@@ -356,11 +357,11 @@ fn exchange(self: Client, method: Str, path: Str, headers: List[http.Header], bo
 //   }
 //   let trailers = x.trailers()
 pub struct Exchange {
-    pub client: Client,
-    pub id: Int,
-    pub by: By,
+    client: Client,
+    id: Int,
+    by: By,
     // the time limit given to `open_within`, for its message; 0 for none
-    pub ms: Int,
+    ms: Int,
 }
 
 // Start a request with `headers` and a body to be sent with `send`. The
@@ -1133,11 +1134,17 @@ pub struct Request {
     pub headers: List[http.Header],
     pub body: Bytes,
     pub trailers: List[http.Header],
+    ..
 }
 
 // The value of a header, by its name in any case.
 pub fn header(self: Request, name: Str) -> Option[Str] {
     http.find_header(self.headers, name)
+}
+
+// A request, as a server reads one: to call a handler with, in a test say.
+pub fn new_request(method: Str, path: Str, headers: List[http.Header], body: Bytes) -> Request {
+    Request { method, path, scheme: "https", authority: http.find_header(headers, "host") ?? "", headers, body, trailers: [] }
 }
 
 // A response with a body of `body`.
@@ -1153,7 +1160,7 @@ pub fn text(status: Int, body: Str) -> Response {
 // Limits for a server's connections, with the Clock that measures them;
 // `0` turns a time limit off. Make one with `server(clock)`.
 pub struct Server {
-    pub clock: Clock,
+    clock: Clock,
     // a connection with no request on it
     pub idle_ms: Int,
     // one wait, of a handler, for more of a request's body or for the
@@ -1196,10 +1203,10 @@ fn limits_of(s: Server) -> Limits {
 // sends.
 pub struct Call {
     pub request: Request,
-    pub id: Int,
-    pub conn: Conn,
-    pub hub: ServeHub,
-    pub limits: Limits,
+    id: Int,
+    conn: Conn,
+    hub: ServeHub,
+    limits: Limits,
 }
 
 // The state the tasks of one connection share, reached through functions

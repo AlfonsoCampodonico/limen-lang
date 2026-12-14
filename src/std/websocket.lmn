@@ -27,9 +27,9 @@ use url
 
 // One end of a WebSocket.
 pub struct Socket {
-    pub conn: Conn,
+    conn: Conn,
     // a client's randomness for masking; a server does not mask
-    pub rand: Option[Rand],
+    rand: Option[Rand],
 }
 
 // A message.

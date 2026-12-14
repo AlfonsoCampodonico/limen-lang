@@ -21,14 +21,14 @@ use bigint
 // contents is not a number.
 pub struct Decimal {
     // -1, 0 or 1.
-    pub sign: Int,
+    sign: Int,
     // Where the point is: the number is 0.DIGITS times 10 to this power,
     // negated for a negative number; 0 for zero.
-    pub exp: Int,
+    exp: Int,
     // The digits from the first that is not 0 to the last that is not 0,
     // empty for zero. A negative number holds 9 minus each digit and then
     // `:`, so that text that sorts first is a number that sorts first.
-    pub digits: Str,
+    digits: Str,
 }
 
 // How to round a number that falls between two it could become.
@@ -50,6 +50,7 @@ pub enum Rounding {
     Floor,
     // Toward positive infinity.
     Ceiling,
+    ..
 }
 
 // Zero.

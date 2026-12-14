@@ -9,7 +9,7 @@ use hex
 
 // A UUID: its 16 bytes, most significant first.
 pub struct Uuid {
-    pub bytes: Bytes,
+    bytes: Bytes,
 }
 
 // A random (version 4) UUID.
@@ -111,6 +111,11 @@ pub fn parse(s: Str) -> Result[Uuid, Str] {
 pub fn to_str(self: Uuid) -> Str {
     let b = self.bytes
     [b.slice(0, 4), b.slice(4, 6), b.slice(6, 8), b.slice(8, 10), b.slice(10, 16)].map(hex.encode).join("-")
+}
+
+// Its 16 bytes, most significant first, as `from_bytes` takes them.
+pub fn to_bytes(self: Uuid) -> Bytes {
+    self.bytes
 }
 
 // The version: 4 for random, 7 for time-ordered, 0 for nil.

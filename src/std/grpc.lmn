@@ -67,7 +67,7 @@ use protobuf
 // One connection to a gRPC server. Several tasks may make calls on it at
 // once, each a stream of its own.
 pub struct Client {
-    pub h2: http2.Client,
+    h2: http2.Client,
 }
 
 // A call's status codes, numbered 0 to 16 as gRPC numbers them.
@@ -99,6 +99,7 @@ pub struct Status {
     pub code: Code,
     pub message: Str,
     pub details: Bytes,
+    ..
 }
 
 // ---------- codes and statuses ----------
@@ -216,14 +217,14 @@ pub fn max_message() -> Int {
 // say there is no more with `close_send`, receive with `recv` until it
 // gives None, and `end` it once done, however it went.
 pub struct Stream {
-    pub x: http2.Exchange,
+    x: http2.Exchange,
     // what came and is not yet a whole message
-    pub buf: Bytes,
+    buf: Bytes,
     // the response's head has come and was checked
-    pub started: Bool,
-    pub headers: List[http.Header],
+    started: Bool,
+    headers: List[http.Header],
     // the response's metadata after its messages, once `recv` gave None
-    pub trailers: List[http.Header],
+    trailers: List[http.Header],
 }
 
 // Start a streaming call of the method at `path`, sending `metadata` as
@@ -368,22 +369,22 @@ fn next_message(buf: Bytes) -> Result[Option[(Bytes, Bytes)], Status] {
 // A call as the server handles it: its method's path, the client's
 // metadata, its messages as they come, and the answer as it is written.
 pub struct ServerCall {
-    pub call: http2.Call,
+    call: http2.Call,
     pub path: Str,
     pub metadata: List[http.Header],
-    pub buf: Bytes,
+    buf: Bytes,
     // the response's head was sent
-    pub started: Bool,
+    started: Bool,
     // the client said it sends no more
-    pub done: Bool,
+    done: Bool,
 }
 
 // One method a server answers: the path it is called at
 // (`/package.Service/Method`) and the function that handles each call.
 // The call ends with the status the function returns: OK for `Ok(())`.
 pub struct Method {
-    pub path: Str,
-    pub run: fn(mut ServerCall) -> Result[(), Status],
+    path: Str,
+    run: fn(mut ServerCall) -> Result[(), Status],
 }
 
 // A method of any kind, its function reading the client's messages with

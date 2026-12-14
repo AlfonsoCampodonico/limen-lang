@@ -98,7 +98,7 @@ fn open_flags(read_only: Bool) -> Int {
 // forged, and one that was closed gives an error instead of touching freed
 // memory.
 pub struct Db {
-    pub id: Int,
+    id: Int,
 }
 
 // One SQL value: a parameter, or a column of a row.
