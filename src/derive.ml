@@ -1148,7 +1148,7 @@ let rec iter_expr f (e : expr) =
   | EBlock b -> blk b
   | EClosure (_, body) -> go body
   | EStruct (_, _, fs) -> List.iter (fun (_, _, x) -> go x) fs
-  | EGroup (_, _, d, b) -> Option.iter (fun (c, ms) -> go c; go ms) d; blk b
+  | EGroup (_, _, d, b) -> List.iter go (until_exprs d); blk b
   | EDyn (x, _) -> go x
   | ESelect arms ->
     List.iter

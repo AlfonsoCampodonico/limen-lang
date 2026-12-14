@@ -155,7 +155,8 @@ fn rhs(self: Printer, r: ir.Rhs) -> Str {
         Panic(a, sp) => "panic {atom(a)} {self.span(sp)}",
         GroupNew(dl, il) => {
             let until = match dl {
-                Some((c, ms)) => " until {atom(c)} {atom(ms)}",
+                Some(GAfter(c, ms)) => " until {atom(c)} {atom(ms)}",
+                Some(GRecv(ch)) => " until recv {atom(ch)}",
                 None => "",
             }
             "groupnew interleaved={il}{until}"

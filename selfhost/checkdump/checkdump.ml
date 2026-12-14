@@ -39,7 +39,7 @@ and below (e : expr) =
   | EBlock b -> block b
   | EStruct (_, _, fs) -> walk_all (List.map (fun (_, _, x) -> x) fs)
   | EWith (b, fs) -> walk b @ walk_all (List.map (fun (_, _, x) -> x) fs)
-  | EGroup (_, _, until, b) -> (match until with Some (c, ms) -> walk c @ walk ms | None -> []) @ block b
+  | EGroup (_, _, until, b) -> List.concat_map walk (until_exprs until) @ block b
   | ESelect arms ->
     List.concat_map
       (fun a ->

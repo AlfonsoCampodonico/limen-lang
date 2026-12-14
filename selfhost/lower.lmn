@@ -329,7 +329,7 @@ pub fn resolve(env: List[(Str, types.Ty)], te: ast.TyExpr) -> types.Ty {
 }
 
 fn is_cap(n: Str) -> Bool {
-    ["Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "UdpConn", "UdpListener", "UdpPeer"].contains(n)
+    ["Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer"].contains(n)
 }
 
 // An array's size: a number, or a type parameter that stands for one.
@@ -736,7 +736,7 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
             self.mk_dyn(t, i, args, a)
         },
         EGroup(name, interleaved, until, b) => {
-            // with a deadline, each result is an Option: None for a
+            // with an `until`, each result is an Option: None for a
             // cancelled task
             let t = match (ty, until) {
                 (TList(TNamed("Option", [t])), Some(_)) => t,
@@ -744,11 +744,12 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
                 _ => TUnit,
             }
             let dl = match until {
-                Some(d) => {
-                    let c = self.lower(d.clock)
-                    let ms = self.lower(d.ms)
-                    Some((c, ms))
+                Some(UAfter(clock, ms)) => {
+                    let c = self.lower(clock)
+                    let m = self.lower(ms)
+                    Some(GAfter(c, m))
                 },
+                Some(URecv(ch)) => Some(GRecv(self.lower(ch))),
                 None => None,
             }
             let g = self.fresh_var(name, TGroup(t))

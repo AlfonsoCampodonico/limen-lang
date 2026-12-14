@@ -193,7 +193,7 @@ let index (items : item list) : occ list =
         arms
     | EBlock b -> block env b
     | EGroup (n, _, until, b) ->
-      Option.iter (fun (c, ms) -> x c; x ms) until;
+      List.iter x (until_exprs until);
       let env =
         match find_word { e.espan with hi = b.bspan.lo } n with
         | Some sp -> add ~def:true (local sp) n sp; (n, local sp) :: env

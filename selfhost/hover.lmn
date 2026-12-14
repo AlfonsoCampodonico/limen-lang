@@ -277,12 +277,8 @@ fn expr_exprs(e: ast.Expr, mut acc: List[ast.Expr]) {
         },
         EBlock(b) => block_exprs(b, mut acc),
         EGroup(_, _, until, b) => {
-            match until {
-                Some(d) => {
-                    expr_exprs(d.clock, mut acc)
-                    expr_exprs(d.ms, mut acc)
-                },
-                None => {},
+            for x in ast.until_exprs(until) {
+                expr_exprs(x, mut acc)
             }
             block_exprs(b, mut acc)
         },

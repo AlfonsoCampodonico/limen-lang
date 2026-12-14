@@ -412,13 +412,15 @@ fn watch(log: Log, mut k: kube.Client, what: Str, events: Chan[Str], clock: Cloc
 // Wait for events, then make a pass. Events come in bursts (a rollout
 // changes a Deployment several times), so it takes all that are waiting
 // and makes one pass for them. Most passes find nothing to do and say
-// nothing.
-fn reconcile(log: Log, mut k: kube.Client, events: Chan[Str], clock: Clock) {
+// nothing. It returns once `stop` closes, between two passes, so a pass
+// under way then is finished.
+fn reconcile(log: Log, mut k: kube.Client, events: Chan[Str], stop: Chan[()], clock: Clock) {
     let mut seen = map()
     while true {
         let first = select {
             e = events.recv() => e ?? "closed",
             clock.after(60000) => "resync",
+            stop.recv() => { return },
         }
         let mut more = 0
         let mut waiting = true
@@ -463,20 +465,27 @@ fn main(root: Root) -> Result[(), IoError] {
     }
     log("watching StaticSites through {through}")
     let events: Chan[Str] = channel(64)
+    // closes at the first SIGTERM (how Kubernetes stops a pod) or SIGINT
+    let stop = root.signals.stop_requested()
     // the watchers run until stopped, so their logs go out as they happen;
     // each task has its own copy of the client
     let _ = group g interleaved {
-        for what in watched() {
-            g.go(|| {
-                let mut mine = k
-                watch(log, mut mine, what, events, clock)
-            })
-        }
+        g.go(|| {
+            let _ = group w interleaved until stop.recv() {
+                for what in watched() {
+                    w.go(|| {
+                        let mut mine = k
+                        watch(log, mut mine, what, events, clock)
+                    })
+                }
+            }
+        })
         g.go(|| {
             let mut mine = k
-            reconcile(log, mut mine, events, clock)
+            reconcile(log, mut mine, events, stop, clock)
         })
     }
+    log("stopped")
     Ok(())
 }
 

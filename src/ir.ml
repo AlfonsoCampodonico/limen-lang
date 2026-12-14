@@ -50,12 +50,12 @@ type rhs =
   | Interp of ipart list
   | RootField of atom * string
   | Panic of atom * Span.t
-  | GroupNew of (atom * atom) option * bool
-      (* `until clock.after(ms)`: clock, milliseconds; whether the tasks' output interleaves *)
+  | GroupNew of guntil option * bool
+      (* what cancels the group (borrowed); whether the tasks' output interleaves *)
   | Spawn of atom * atom * ty * bool
       (* group (borrowed), task closure (consumed), result type, whether its result goes in the group's list *)
   | GroupJoin of atom * ty * bool
-      (* wait for every task; result list type; with a deadline (each result an Option) *)
+      (* wait for every task; result list type; with an `until` (each result an Option) *)
   | ChanNew of ty * atom * Span.t (* channel type, capacity *)
   | ChanSend of atom * atom * Span.t (* channel (borrowed), value (consumed) *)
   | MkDyn of ty * string * atom * (string * ty list * ty) list
@@ -83,6 +83,9 @@ and sel_op =
   | SRecv of atom * ty * atom (* channel, element type, enabled (its guard) *)
   | SSend of atom * atom * ty * atom (* channel, value, element type, enabled *)
   | SAfter of atom * atom * atom (* clock, milliseconds, enabled: ready once that time has passed *)
+
+(* what cancels a group: `until clock.after(ms)`, `until ch.recv()` *)
+and guntil = GAfter of atom * atom | GRecv of atom
 
 and ipart = IStr of string | IVal of atom * ty | IValQ of atom * ty (* printed as inside a container *)
 
@@ -186,7 +189,8 @@ let borrowed = function
   | Panic (a, _) -> [ a ]
   | Spawn (g, _, _, _) | GroupJoin (g, _, _) -> [ g ]
   | GroupNew (None, _) -> []
-  | GroupNew (Some (c, ms), _) -> [ c; ms ]
+  | GroupNew (Some (GAfter (c, ms)), _) -> [ c; ms ]
+  | GroupNew (Some (GRecv ch), _) -> [ ch ]
   | ChanNew (_, cap, _) -> [ cap ]
   | ChanSend (c, _, _) -> [ c ]
 

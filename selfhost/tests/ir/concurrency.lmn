@@ -21,6 +21,21 @@ fn main(root: Root) {
         })
     }
     out.print("{logs.len()}")
+    let quiet: Chan[List[Str]] = channel(1)
+    let told = group g interleaved until quiet.recv() {
+        g.go(|| {
+            quiet.send(["a", "b"])
+            clock.sleep(1000)
+            1
+        })
+        g.go(|| 2)
+    }
+    out.print("{told.len()}")
+    let stop = root.signals.stop_requested()
+    let free = group g until stop.recv() {
+        g.go(|| "free")
+    }
+    out.print("{free}")
     let timed = group g until clock.after(50) {
         g.go(|| {
             clock.sleep(10)

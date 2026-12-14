@@ -901,7 +901,7 @@ W_RT void w_dyn_kids(void *o);
 
 /* ---------- capabilities ---------- */
 
-enum { CAP_ROOT, CAP_NET, CAP_FS, CAP_STDOUT, CAP_CLOCK, CAP_LISTEN, CAP_LISTENER, CAP_CONN, CAP_RAND, CAP_STDIN, CAP_ENV, CAP_EXEC, CAP_FOREIGN, CAP_STDERR, CAP_REVOKER, CAP_UDP_CONN, CAP_UDP_LISTENER, CAP_UDP_PEER };
+enum { CAP_ROOT, CAP_NET, CAP_FS, CAP_STDOUT, CAP_CLOCK, CAP_LISTEN, CAP_LISTENER, CAP_CONN, CAP_RAND, CAP_STDIN, CAP_ENV, CAP_EXEC, CAP_FOREIGN, CAP_STDERR, CAP_REVOKER, CAP_SIGNALS, CAP_UDP_CONN, CAP_UDP_LISTENER, CAP_UDP_PEER };
 typedef struct WCap WCap;
 /* A revocation switch (`x.revocable()`): once `off`, every capability made
    from it, narrowed from those or obtained through them, is withdrawn.
@@ -1364,6 +1364,12 @@ struct WTask {
   WOut out;                             /* its output, in an ordered group */
   max_align_t slot[];
 };
+/* A waiting task. A `select` puts one on every channel it waits on, all
+   pointing to one WSel; the first channel to act claims it (done 0 -> 1) and
+   the others then skip those waiters as stale. With g, it is not a task but
+   `group g until ch.recv()`: whoever claims it cancels the group
+   (w_ch_wake). */
+typedef struct WChWait { WFiber *f; void *val; int ok; struct WChWait *next; WSel *sel; int idx; WGroup *g; struct WChWait *prev; int queued; } WChWait;
 struct WGroup {
   int64_t rc; pthread_mutex_t mu; int64_t pending;
   WFiber *waiter; WSel *wtok;           /* the task joining it, and its wait token */
@@ -1376,6 +1382,9 @@ struct WGroup {
   int stopping;                         /* 1: counted in w_stopping; 2: counted and uncounted (under mu) */
   WFiber *body;                         /* the fiber running its body under the deadline, if any */
   WTimer deadline;                      /* `group g until clock.after(ms)` (pos -1 when none) */
+  struct WChan *until;                  /* `group g until ch.recv()`: the channel, while the group waits on it */
+  WChWait uw; WSel utok;                /* its place among the channel's receivers (uw.val: room for a value) */
+  int stopped;                          /* whoever claimed uw is done with the group */
   /* output, under w_out_mu: */
   WOut *parent;                         /* where the body's output goes (NULL: stdout) */
   int ordered;                          /* tasks' output in start order: not `interleaved`, not given up */
@@ -1420,6 +1429,7 @@ W_RT void w_group_cancel(WGroup *g);
 W_RT void w_group_deadline(void *p);
 W_RT WGroup *w_group_new(int ordered);
 W_RT WGroup *w_group_new_until(int64_t ms, int ordered);
+W_RT WGroup *w_group_new_until_recv(struct WChan *c, int ordered);
 W_RT void w_group_cancel(WGroup *g);
 W_RT void w_group_cleanup(WGroup *g);
 W_RT void w_group_release_tasks(WGroup *g);
@@ -1445,13 +1455,10 @@ static inline void Group_share(WGroup *g) { (void)g; }
    its value from it (or a waiting receiver is handed it), so send and recv
    meet. */
 
-/* A waiting task. A `select` puts one on every channel it waits on, all
-   pointing to one WSel; the first channel to act claims it (done 0 -> 1) and
-   the others then skip those waiters as stale. */
-typedef struct WChWait { WFiber *f; void *val; int ok; struct WChWait *next; WSel *sel; int idx; } WChWait;
 typedef struct WChan {
   int64_t rc; pthread_mutex_t mu;
   int64_t cap, len, head; size_t esz; char *buf; int closed;
+  int outside;                                          /* something outside the program closes it: counted in w_io_waiters */
   WChWait *sq, *sq_t, *rq, *rq_t;                       /* waiting senders and receivers */
   void (*edrop)(void *); void (*eshare)(void *);
 } WChan;
@@ -1468,6 +1475,10 @@ W_RT void w_chq_remove(WChWait **h, WChWait **t, WChWait *w);
 W_RT void w_chan_send(WChan *c, void *v, const char *where);
 W_RT bool w_chan_recv(WChan *c, void *out);
 W_RT void w_chan_close(WChan *c, const char *where);
+W_RT int w_chan_shut(WChan *c);
+W_RT void w_ch_wake(WChWait *w);
+W_RT WChan *w_stop_requested(size_t esz);
+W_RT void w_stop_release(void);
 
 /* ---------- releasing what a panic abandoned ---------- */
 
@@ -1484,7 +1495,7 @@ W_RT void w_catch_release(WCatch *c);
    select has a `_` arm. The first ready operation in order wins. */
 enum { W_SEL_RECV = 0, W_SEL_SEND = 1, W_SEL_AFTER = 2 };
 typedef struct WSelOp { WChan *c; int send; void *val; int ok; int on; int64_t ms; } WSelOp;
-W_RT int w_sel_try(WSelOp *op, WFiber **wake);
+W_RT int w_sel_try(WSelOp *op, WChWait **wake);
 W_RT int w_chan_cmp(const void *a, const void *b);
 W_RT int w_sel_lock(WSelOp *ops, int n, WChan **cs);
 W_RT void w_sel_unlock(WChan **cs, int k);

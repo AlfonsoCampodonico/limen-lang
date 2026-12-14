@@ -323,6 +323,9 @@ W_RT char *w_strdup(const char *c) { char *p = strdup(c); if (!p) w_oom(); retur
 W_RT char *w_strndup(const char *c, size_t n) { char *p = strndup(c, n); if (!p) w_oom(); return p; }
 W_RT void w_leakcheck(void) {
   w_kept_release();
+#ifndef LIMEN_WASM
+  w_stop_release();
+#endif
   if (getenv("LIMEN_LEAKCHECK")) fprintf(stderr, "limen-leakcheck: %lld live\n", (long long)__atomic_load_n(&w_live, __ATOMIC_ACQUIRE));
 }
 /* `limen test --coverage`: the test binary marks where each statement it
@@ -784,7 +787,7 @@ W_RT void Cap_release(WCap *c) { if (c->rv) w_rv_release(c); for (int i = 0; i <
 W_RT void Cap_drop(WCap *c) { if (w_rc_dec(&c->rc)) Cap_release(c); }
 W_RT void Cap_show(WBuf *b, WCap *c, bool top) {
   (void)top;
-  static const char *names[] = { "<Root>", "<Net>", "<Fs>", "<Stdout>", "<Clock>", "<Listen>", "<Listener>", "<Conn>", "<Rand>", "<Stdin>", "<Env>", "<Exec>", "<Foreign>", "<Stderr>", "<Revoker>", "<UdpConn>", "<UdpListener>", "<UdpPeer>" };
+  static const char *names[] = { "<Root>", "<Net>", "<Fs>", "<Stdout>", "<Clock>", "<Listen>", "<Listener>", "<Conn>", "<Rand>", "<Stdin>", "<Env>", "<Exec>", "<Foreign>", "<Stderr>", "<Revoker>", "<Signals>", "<UdpConn>", "<UdpListener>", "<UdpPeer>" };
   buf_puts(b, names[c->kind]);
 }
 pthread_mutex_t w_rv_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1102,6 +1105,7 @@ W_RT WCap *Cap_root_field(WCap *root, const char *f) {
   }
   if (strcmp(f, "rand") == 0) return cap_new(CAP_RAND);
   if (strcmp(f, "stdin") == 0) return cap_new(CAP_STDIN);
+  if (strcmp(f, "signals") == 0) return cap_new(CAP_SIGNALS);
   if (strcmp(f, "env") == 0) {
     WCap *c = cap_new(CAP_ENV);
     c->hosts = (char **)w_raw(sizeof(char *) * (size_t)(g_nenv + 1));
@@ -2722,6 +2726,47 @@ W_RT WGroup *w_group_new_until(int64_t ms, int ordered) {
   w_tm_add(&g->deadline);
   return g;
 }
+/* A group that is cancelled when c closes or gives a value. It waits on c
+   as a receiver does (g->uw); a channel that is ready already stops it
+   before it starts, as a deadline of 0 ms does. */
+W_RT WGroup *w_group_new_until_recv(WChan *c, int ordered) {
+  WGroup *g = w_group_new(ordered);
+  WSelOp op;
+  memset(&op, 0, sizeof op);
+  op.c = c; op.on = 1; op.val = w_raw(c->esz);
+  WChWait *wake = NULL;
+  w_mu_lock(&c->mu);
+  int ready = w_sel_try(&op, &wake);
+  if (!ready) {
+    Chan_share(c);
+    g->until = Chan_dup(c);
+    g->uw.val = op.val; g->uw.sel = &g->utok; g->uw.g = g;
+    w_chq_push(&c->rq, &c->rq_t, &g->uw);
+  }
+  pthread_mutex_unlock(&c->mu);
+  if (wake) w_ch_wake(wake);
+  if (ready) {
+    if (op.ok && c->edrop) c->edrop(op.val);
+    free(op.val);
+    g->cancelled = 1; g->stopping = 1; __atomic_fetch_add(&w_stopping, 1, __ATOMIC_RELAXED);
+  }
+  return g;
+}
+/* The group is done with its channel: take it off the receivers, or, when
+   it was claimed, wait for whoever claimed it to finish cancelling. */
+static void w_group_unwatch(WGroup *g) {
+  WChan *c = g->until;
+  if (!c) return;
+  int zero = 0;
+  w_mu_lock(&c->mu);
+  int ours = __atomic_compare_exchange_n(&g->utok.done, &zero, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  if (ours) w_chq_remove(&c->rq, &c->rq_t, &g->uw);
+  pthread_mutex_unlock(&c->mu);
+  if (!ours) while (!__atomic_load_n(&g->stopped, __ATOMIC_ACQUIRE)) sched_yield();
+  g->until = NULL;   /* only now: whoever claimed it read it */
+  free(g->uw.val);
+  Chan_drop(c);
+}
 /* Cancel every task still running, and every task started from now on. */
 W_RT void w_group_cancel(WGroup *g) {
   w_mu_lock(&g->mu);
@@ -2955,7 +3000,8 @@ W_RT void w_group_wait(WGroup *g, int cancellable) {
     }
   } else pthread_mutex_unlock(&g->mu);
   if (g->deadline.fire) w_tm_remove(&g->deadline);
-  /* every task has stopped and the deadline cannot fire any more: the
+  w_group_unwatch(g);
+  /* every task has stopped and nothing can cancel it any more: the
      group no longer makes checkpoints look */
   w_mu_lock(&g->mu);
   if (g->stopping == 1) { g->stopping = 2; __atomic_fetch_sub(&w_stopping, 1, __ATOMIC_RELAXED); }
@@ -3015,8 +3061,12 @@ W_RT void Chan_drop(WChan *c) {
 }
 W_RT void Chan_show(WBuf *b, WChan *c, bool top) { (void)c; (void)top; buf_puts(b, "<chan>"); }
 
-W_RT void w_chq_push(WChWait **h, WChWait **t, WChWait *w) { w->next = NULL; if (*t) (*t)->next = w; else *h = w; *t = w; }
-W_RT WChWait *w_chq_pop(WChWait **h, WChWait **t) { WChWait *w = *h; if (w) { *h = w->next; if (!*h) *t = NULL; } return w; }
+W_RT void w_chq_push(WChWait **h, WChWait **t, WChWait *w) {
+  w->next = NULL; w->prev = *t; w->queued = 1;
+  if (*t) (*t)->next = w; else *h = w;
+  *t = w;
+}
+W_RT WChWait *w_chq_pop(WChWait **h, WChWait **t) { WChWait *w = *h; if (w) w_chq_remove(h, t, w); return w; }
 /* The next waiter that can still be woken: a plain one, or a select this
    call manages to claim. Stale select waiters are dropped. */
 W_RT WChWait *w_chq_pop_live(WChWait **h, WChWait **t) {
@@ -3031,14 +3081,24 @@ W_RT WChWait *w_chq_pop_live(WChWait **h, WChWait **t) {
   }
   return NULL;
 }
+/* Take w out, if it is still in: one step however many wait, since a
+   channel can be what every task of a server waits on. */
 W_RT void w_chq_remove(WChWait **h, WChWait **t, WChWait *w) {
-  WChWait *prev = NULL;
-  for (WChWait *p = *h; p; prev = p, p = p->next)
-    if (p == w) {
-      if (prev) prev->next = p->next; else *h = p->next;
-      if (*t == p) *t = prev;
-      return;
-    }
+  if (!w->queued) return;
+  w->queued = 0;
+  if (w->prev) w->prev->next = w->next; else *h = w->next;
+  if (w->next) w->next->prev = w->prev; else *t = w->prev;
+}
+
+/* Wake the task of a waiter taken off a channel, or cancel the group it
+   stands for, dropping the value it was given. Called with no lock held;
+   once g->stopped is set the group may be gone. */
+W_RT void w_ch_wake(WChWait *w) {
+  WGroup *g = w->g;
+  if (!g) { w_wake(w->f); return; }
+  if (w->ok && g->until->edrop) g->until->edrop(w->val);
+  w_group_cancel(g);
+  __atomic_store_n(&g->stopped, 1, __ATOMIC_RELEASE);
 }
 
 W_RT void w_chan_send(WChan *c, void *v, const char *where) {
@@ -3049,7 +3109,7 @@ W_RT void w_chan_send(WChan *c, void *v, const char *where) {
   if (r) {                                       /* a receiver is waiting: hand the value over */
     memcpy(r->val, v, c->esz); r->ok = 1;
     pthread_mutex_unlock(&c->mu);
-    w_wake(r->f);
+    w_ch_wake(r);
     return;
   }
   if (c->len < c->cap) {
@@ -3116,15 +3176,24 @@ W_RT bool w_chan_recv(WChan *c, void *out) {
 }
 
 W_RT void w_chan_close(WChan *c, const char *where) {
+  if (!w_chan_shut(c)) w_panic_c("close of a closed channel", where);
+}
+/* Close c from any thread. Returns 0 if it was closed already. */
+W_RT int w_chan_shut(WChan *c) {
   w_mu_lock(&c->mu);
-  if (c->closed) { pthread_mutex_unlock(&c->mu); w_panic_c("close of a closed channel", where); }
+  if (c->closed) { pthread_mutex_unlock(&c->mu); return 0; }
   c->closed = 1;
   /* claim every waiter now, under the lock; wake them after it */
   WChWait *wake = NULL, *w;
   while ((w = w_chq_pop_live(&c->rq, &c->rq_t))) { w->ok = 0; w->next = wake; wake = w; }
   while ((w = w_chq_pop_live(&c->sq, &c->sq_t))) { w->ok = 0; w->next = wake; wake = w; }
+  int outside = c->outside;
+  c->outside = 0;
   pthread_mutex_unlock(&c->mu);
-  while (wake) { WChWait *n = wake->next; w_wake(wake->f); wake = n; }
+  while (wake) { WChWait *n = wake->next; w_ch_wake(wake); wake = n; }
+  /* after the wakes: until then its receivers are still waiting */
+  if (outside) __atomic_fetch_sub(&w_io_waiters, 1, __ATOMIC_SEQ_CST);
+  return 1;
 }
 
 #endif /* !LIMEN_WASM */
@@ -3176,16 +3245,102 @@ W_RT void w_catch_release(WCatch *c) {
   }
 }
 
-#ifndef LIMEN_WASM /* select, the poller, sockets, TLS and waiting for stdin: the WebAssembly build has its own (end of this file) */
+#ifndef LIMEN_WASM
+/* ---------- signals ----------
+   `root.signals.stop_requested()`: a channel that closes at the first
+   SIGTERM or SIGINT. The handlers are installed by the first call, so a
+   program that never asks keeps the system's defaults, and a signal the
+   program was started ignoring (nohup, a shell's background job) stays
+   ignored. The handler only counts and writes a byte; a thread reads it and
+   closes the channel. A second signal, or one nobody can hear (the program
+   closed the channel itself, or holds it no more), does what the system
+   would have done. */
+static pthread_mutex_t w_stop_mu = PTHREAD_MUTEX_INITIALIZER;
+static WChan *w_stop_ch;
+static int w_stop_pipe[2] = { -1, -1 };
+static int w_stop_seen;
+/* End the program by the signal's default action. Process 1 of a container
+   survives that, so it exits with the status a shell would report. Only
+   async-signal-safe calls: the handler uses it. */
+__attribute__((noreturn)) static void w_stop_die(int sig) {
+  signal(sig, SIG_DFL);
+  sigset_t s;
+  sigemptyset(&s);
+  sigaddset(&s, sig);
+  pthread_sigmask(SIG_UNBLOCK, &s, NULL);
+  raise(sig);
+  _exit(128 + sig);
+}
+static void w_stop_handler(int sig) {
+  int e = errno;
+  if (__atomic_exchange_n(&w_stop_seen, 1, __ATOMIC_SEQ_CST)) w_stop_die(sig);
+  unsigned char b = (unsigned char)sig;
+  ssize_t n = write(w_stop_pipe[1], &b, 1);
+  (void)n;
+  errno = e;
+}
+static void *w_stop_thread(void *arg) {
+  (void)arg;
+  unsigned char b;
+  ssize_t n;
+  while ((n = read(w_stop_pipe[0], &b, 1)) < 0 && errno == EINTR) {}
+  if (n != 1) return NULL;
+  pthread_mutex_lock(&w_stop_mu);
+  WChan *c = w_stop_ch ? Chan_dup(w_stop_ch) : NULL;
+  pthread_mutex_unlock(&w_stop_mu);
+  if (!c) return NULL;   /* main has returned: the program is ending already */
+  /* held by w_stop_ch and here alone: no task can hear it */
+  if (__atomic_load_n(&c->rc, __ATOMIC_ACQUIRE) == -2 || !w_chan_shut(c)) w_stop_die(b);
+  Chan_drop(c);
+  return NULL;
+}
+W_RT WChan *w_stop_requested(size_t esz) {
+  pthread_mutex_lock(&w_stop_mu);
+  if (!w_stop_ch) {
+    if (pipe(w_stop_pipe) != 0) {
+      pthread_mutex_unlock(&w_stop_mu);
+      w_panic_c("signals: cannot make a pipe", "stop_requested");
+    }
+    fcntl(w_stop_pipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(w_stop_pipe[1], F_SETFD, FD_CLOEXEC);
+    WChan *c = w_chan_new(0, esz, NULL, NULL, "stop_requested");
+    Chan_share(c);   /* the thread closes it; and it outlives a panic here */
+    c->outside = 1;  /* a signal can come at any time, so a task waiting on it is not deadlocked */
+    __atomic_fetch_add(&w_io_waiters, 1, __ATOMIC_SEQ_CST);
+    w_stop_ch = c;
+    pthread_t th;
+    pthread_create(&th, NULL, w_stop_thread, NULL);
+    pthread_detach(th);
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = w_stop_handler;
+    sa.sa_flags = SA_RESTART | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    static const int sigs[] = { SIGTERM, SIGINT };
+    for (int i = 0; i < 2; i++)
+      if (sigaction(sigs[i], NULL, &old) == 0 && old.sa_handler != SIG_IGN) sigaction(sigs[i], &sa, NULL);
+  }
+  WChan *c = Chan_dup(w_stop_ch);
+  pthread_mutex_unlock(&w_stop_mu);
+  return c;
+}
+/* The program is ending: let go of the channel. */
+W_RT void w_stop_release(void) {
+  pthread_mutex_lock(&w_stop_mu);
+  if (w_stop_ch) { Chan_drop(w_stop_ch); w_stop_ch = NULL; }
+  pthread_mutex_unlock(&w_stop_mu);
+}
+
+/* select, the poller, sockets, TLS and waiting for stdin: the WebAssembly build has its own (end of this file) */
 /* Try one operation with its channel locked. Returns 1 if done; *wake gets
-   a fiber to wake after unlocking. A send on a closed channel returns -1. */
-W_RT int w_sel_try(WSelOp *op, WFiber **wake) {
+   a waiter to wake (w_ch_wake) after unlocking. A send on a closed channel returns -1. */
+W_RT int w_sel_try(WSelOp *op, WChWait **wake) {
   if (op->send == W_SEL_AFTER) return op->ms <= 0;
   WChan *c = op->c;
   if (op->send) {
     if (c->closed) return -1;
     WChWait *r = w_chq_pop_live(&c->rq, &c->rq_t);
-    if (r) { memcpy(r->val, op->val, c->esz); r->ok = 1; *wake = r->f; op->ok = 1; return 1; }
+    if (r) { memcpy(r->val, op->val, c->esz); r->ok = 1; *wake = r; op->ok = 1; return 1; }
     if (c->len < c->cap) {
       memcpy(c->buf + ((c->head + c->len) % c->cap) * c->esz, op->val, c->esz);
       c->len++; op->ok = 1;
@@ -3199,14 +3354,14 @@ W_RT int w_sel_try(WSelOp *op, WFiber **wake) {
     WChWait *s = w_chq_pop_live(&c->sq, &c->sq_t);
     if (s) {
       memcpy(c->buf + ((c->head + c->len) % c->cap) * c->esz, s->val, c->esz);
-      c->len++; s->ok = 1; *wake = s->f;
+      c->len++; s->ok = 1; *wake = s;
     }
     op->ok = 1;
     return 1;
   }
   WChWait *s = w_chq_pop_live(&c->sq, &c->sq_t);
   if (s) {                                       /* unbuffered: take it from a waiting sender */
-    memcpy(op->val, s->val, c->esz); s->ok = 1; *wake = s->f; op->ok = 1;
+    memcpy(op->val, s->val, c->esz); s->ok = 1; *wake = s; op->ok = 1;
     return 1;
   }
   if (c->closed) { op->ok = 0; return 1; }
@@ -3244,12 +3399,12 @@ W_RT int w_select(WSelOp *ops, int n, int has_default, const char *where) {
   /* fast path: one channel at a time, in order */
   for (int i = 0; i < n; i++) {
     if (!ops[i].on) continue;
-    WFiber *wake = NULL;
+    WChWait *wake = NULL;
     if (ops[i].c) pthread_mutex_lock(&ops[i].c->mu);
     int r = w_sel_try(&ops[i], &wake);
     if (ops[i].c) pthread_mutex_unlock(&ops[i].c->mu);
     if (r < 0) { w_sel_drop_sends(ops, n); w_panic_c("send on a closed channel", where); }
-    if (r) { if (wake) w_wake(wake); return i; }
+    if (r) { if (wake) w_ch_wake(wake); return i; }
   }
   if (has_default) return -1;
   /* slow path: lock them all, try once more, else wait on every one */
@@ -3258,13 +3413,13 @@ W_RT int w_select(WSelOp *ops, int n, int has_default, const char *where) {
   int k = w_sel_lock(ops, n, cs);
   for (int i = 0; i < n; i++) {
     if (!ops[i].on) continue;
-    WFiber *wake = NULL;
+    WChWait *wake = NULL;
     int r = w_sel_try(&ops[i], &wake);
     if (r != 0) {
       w_sel_unlock(cs, k);
       free(cs); free(ws);
       if (r < 0) { w_sel_drop_sends(ops, n); w_panic_c("send on a closed channel", where); }
-      if (wake) w_wake(wake);
+      if (wake) w_ch_wake(wake);
       return i;
     }
   }
@@ -3287,7 +3442,7 @@ W_RT int w_select(WSelOp *ops, int n, int has_default, const char *where) {
       if (!tm.f || at < tm.at) { tm.at = at; tm.f = me; tm.sel = &sel; tm.idx = i; }
       continue;
     }
-    ws[i].f = me; ws[i].val = ops[i].val; ws[i].ok = 0; ws[i].sel = &sel; ws[i].idx = i;
+    ws[i].f = me; ws[i].val = ops[i].val; ws[i].ok = 0; ws[i].sel = &sel; ws[i].idx = i; ws[i].g = NULL; ws[i].queued = 0;
     if (ops[i].send) w_chq_push(&ops[i].c->sq, &ops[i].c->sq_t, &ws[i]);
     else w_chq_push(&ops[i].c->rq, &ops[i].c->rq_t, &ws[i]);
   }
@@ -4372,7 +4527,7 @@ W_RT void w_kept_send(int64_t i, void *v) {
   if (r) {
     memcpy(r->val, v, c->esz); r->ok = 1;
     pthread_mutex_unlock(&c->mu);
-    w_wake(r->f);
+    w_ch_wake(r);
     Chan_drop(c);
     return;
   }
@@ -4931,6 +5086,27 @@ W_RT WCap *Cap_exec_only_args(WCap *x, WStr *prog_s, L_Str *qs) {
   return exec_with(x, entry);
 }
 #ifndef LIMEN_WASM /* running programs: the WebAssembly build has its own (end of this file) */
+/* A program whose task was cancelled: told to stop (SIGTERM), killed if it
+   has not within 5 s, and collected either way, by a thread of its own so
+   the task unwinds at once. */
+static void *w_exec_reap(void *p) {
+  pid_t pid = (pid_t)(intptr_t)p;
+  for (int i = 0; i < 500; i++) {
+    pid_t r = waitpid(pid, NULL, WNOHANG);
+    if (r == pid || (r < 0 && errno != EINTR)) return NULL;
+    usleep(10000);
+  }
+  kill(pid, SIGKILL);
+  while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+  return NULL;
+}
+static void w_exec_stop(pid_t pid) {
+  kill(pid, SIGTERM);
+  pthread_t th;
+  if (pthread_create(&th, NULL, w_exec_reap, (void *)(intptr_t)pid) == 0) { pthread_detach(th); return; }
+  kill(pid, SIGKILL);
+  while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+}
 W_RT WIo Cap_exec_run(WCap *x, WStr *prog_s, L_Str *args) {
   if (w_revoked(x)) return io_err(1, "exec: revoked");
   if (memchr(prog_s->data, 0, (size_t)prog_s->len)) return io_err(2, "exec: the program name contains a NUL byte");
@@ -4970,6 +5146,7 @@ W_RT WIo Cap_exec_run(WCap *x, WStr *prog_s, L_Str *args) {
   if (errfd >= 0) unlink(tpl);
   int out[2] = { -1, -1 };
   char **envp = NULL; int nenvp = 0;
+  int stopped = 0;   /* the task was cancelled while the program ran */
   WIo res;
 #ifdef __APPLE__
   if (errfd < 0 || pipe(out) != 0) { res = w_errno_io(); goto done; }
@@ -5024,15 +5201,26 @@ W_RT WIo Cap_exec_run(WCap *x, WStr *prog_s, L_Str *args) {
       if (n == 0) break;
       if (errno == EINTR) continue;
       if (errno == EAGAIN || errno == EWOULDBLOCK) {
-        if (w_wait_fd(out[0], 0) < 0) fcntl(out[0], F_SETFL, fcntl(out[0], F_GETFL) & ~O_NONBLOCK);
+        int w = w_wait_fd(out[0], 0);
+        /* cancelled, and not only running a `defer` on the way out */
+        if (w == -2 && !w_current()->unwinding) { stopped = 1; break; }
+        if (w < 0) fcntl(out[0], F_SETFL, fcntl(out[0], F_GETFL) & ~O_NONBLOCK);
         continue;
       }
       break;
     }
     free(chunk);
     w_sock_release_fd(out[0]); out[0] = -1;
+    /* most programs end right after closing their output: look for that a
+       few times, then nap between looks, for one that closed it and goes on */
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    for (int i = 0; !stopped; i++) {
+      pid_t r = waitpid(pid, &status, w_current()->unwinding ? 0 : WNOHANG);
+      if (r == pid || (r < 0 && errno != EINTR)) break;
+      if (i < 100) usleep(50);
+      else if (w_nap(i < 200 ? 1 : 20) == -2) stopped = 1;
+    }
+    if (stopped) { w_exec_stop(pid); free(ob.p); goto done; }
     lseek(errfd, 0, SEEK_SET);
     WStr *e = read_fd(errfd);
     WProc *p = (WProc *)w_raw(sizeof(WProc));
@@ -5048,6 +5236,7 @@ done:
   free(envp);
   for (int64_t i = 0; i <= args->len; i++) free(argv[i]);
   free(argv);
+  if (stopped) w_cancel_unwind();
   return res;
 }
 /* `exec.replace(program, args)`: this process becomes `program`, as execve
@@ -5406,6 +5595,8 @@ W_RT WStr *w_crypto(int64_t op, WStr *a, WStr *b, WStr *c, WStr *d) {
 /* tasks and groups */
 W_WASM_REFUSE(WGroup *, w_group_new, (int ordered))
 W_WASM_REFUSE(WGroup *, w_group_new_until, (int64_t ms, int ordered))
+W_WASM_REFUSE(WGroup *, w_group_new_until_recv, (WChan *c, int ordered))
+W_WASM_REFUSE(WChan *, w_stop_requested, (size_t esz))
 W_WASM_REFUSE(void, w_group_cancel, (WGroup *g))
 W_WASM_REFUSE(void, w_scope_push, (WScope *sc, WGroup *g))
 W_WASM_REFUSE(void, w_scope_pop, (WScope *sc))

@@ -935,7 +935,8 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
     show_into (List.map (function I.IStr s -> `Lit s | I.IVal (x, ty) -> `Val (a x, ty) | I.IValQ (x, ty) -> `ValQ (a x, ty)) parts)
   | I.RootField (x, f) -> set (sprintf "Cap_root_field(%s, %s)" (a x) (c_string f))
   | I.GroupNew (None, il) -> set (sprintf "w_group_new(%d)" (Bool.to_int (not il)))
-  | I.GroupNew (Some (_, ms), il) -> set (sprintf "w_group_new_until(%s, %d)" (a ms) (Bool.to_int (not il)))
+  | I.GroupNew (Some (I.GAfter (_, ms)), il) -> set (sprintf "w_group_new_until(%s, %d)" (a ms) (Bool.to_int (not il)))
+  | I.GroupNew (Some (I.GRecv ch), il) -> set (sprintf "w_group_new_until_recv(%s, %d)" (a ch) (Bool.to_int (not il)))
   | I.Spawn (g, task, rt, keep) ->
     if not (List.mem rt c.task_tys) then c.task_tys <- c.task_tys @ [ rt ];
     line (sprintf "w_spawn(%s, %s, wtask_%s, sizeof(%s), %s);" (a g) (a task) (cname c rt) (ctype c rt) (if keep then "true" else "false"));
@@ -1307,6 +1308,7 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
       line "}"
     | "cap_revoke", TCap Revoker -> line (sprintf "Cap_revoke(%s);" (arg 0)); set "0"
     | "cap_is_revoked", TCap Revoker -> set (sprintf "Cap_is_revoked(%s)" (arg 0))
+    | "cap_stop_requested", TCap Signals -> ignore (cname c t); set (sprintf "w_stop_requested(sizeof(%s))" (ctype c TUnit))
     | _ ->
       ignore sp;
       failwith (sprintf "cgen: unknown primitive %s on %s" name (show rt)))
@@ -2678,12 +2680,12 @@ let program (g : Lower.gctx) (prog : I.program) : string =
       cbdefs ^ String.concat "" c.bjobs;
       "/* ---- dyn vtables ---- */"; Buffer.contents dynbuf; Buffer.contents bodies; Buffer.contents main ]
   in
-  (* Only a group with a deadline can cancel a task (the deadline cancels
+  (* Only a group with an `until` can cancel a task (it cancels
      the group, and a cancelled group's tasks are cancelled with it). In a
      program with none, every checkpoint is a load of a counter that stays
      0: say so, so the C compiler drops them from loops. *)
   let never_stops =
-    if List.exists (fun part -> contains part "w_group_new_until(") program then []
+    if List.exists (fun part -> contains part "w_group_new_until") program then []
     else [ no_checkpoints ]
   in
   let program = if !Lower.lines then List.map pin_lines program else program in
