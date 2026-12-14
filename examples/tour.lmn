@@ -181,6 +181,17 @@ fn main(root: Root) -> Int {
         }
         out.print(size)
     }
+    // `if let`, `while let` and `let ... else`: a pattern that can fail
+    let mut stack = [Some(1), None, Some(3)]
+    while let Some(top) = stack.pop() {
+        if let Some(n) = top && n > 2 {
+            out.print("popped {n}")
+        } else if let None = top {
+            out.print("popped nothing")
+        }
+    }
+    let [first, second, ..] = words else { panic("too few words") }
+    out.print("{first} {second}")
     // safe navigation: None anywhere ends the chain
     let corner: Option[Point] = Some(Point { x: 3, y: 4 })
     let nowhere: Option[Point] = None

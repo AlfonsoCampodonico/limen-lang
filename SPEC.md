@@ -569,6 +569,7 @@ Both operands must have the same type. The **ordered** types are the integer typ
 - A block `{ ... }` is an expression; its value is the last expression without `;`.
 - `if c { a } else { b }` is an expression, and both branches must have the same type. `if` without `else` has type `()`, so its block must also be `()` (E0203). `else if` chains are allowed, and `else` may start a new line.
 - `match` (section 7) is an expression.
+- `if let PATTERN = EXPR { ... }` runs its body when the pattern matches, and is an expression as `if` is; `while let` loops while it matches, and `let PATTERN = EXPR else { ... }` leaves when it does not (section 6).
 
 ### Closures
 
@@ -694,6 +695,9 @@ for x in list_or_array { ... }
 for i in 0..<n { ... }    // 0, 1, ..., n - 1
 let (a, b) = pair         // unpack a tuple
 let Point { x, y } = p    // unpack a struct (`..` for the fields left out)
+let Some(user) = found else { return }   // any pattern; `else` leaves when it fails
+if let Some(v) = cache.get(k) && v > 0 { ... }
+while let Some(job) = jobs.pop() { ... }
 (x, p) = step(p)?         // assign a tuple's items to existing variables
 for (k, v) in m.entries() { ... }
 for Todo { id, title, .. } in todos { ... }
@@ -709,6 +713,41 @@ expr
 - `for` iterates over a snapshot: changing the list inside the loop does not affect the iteration. Over a range, both bounds are evaluated once, before the first iteration.
 - `break` and `continue` only work inside loops, not across closures (E0208).
 - Only variables, fields, list or array elements, bytes of `Bytes` (`b[i] = 255`) and map entries, and paths through them such as `m[k].x` or `xs[i].tags[j]`, can be assigned (E0209). A byte of `Bytes` cannot be passed as `mut` (E0209): assign it instead.
+
+### if let, while let and let ... else
+
+A pattern that can fail (section 7) can also stand in a condition, or in a `let` with an `else`, where a `match` would need a second arm that does nothing:
+
+```
+if let Some((_, dep)) = deps.find(|d| d.0 == name) {
+    libs.push(dep)
+}
+
+let kind = if let TList(el) = t && let PInt(k) = p.desc && k > 0 {
+    Sized(el, k)
+} else if let TMap(_, v) = t {
+    Keyed(v)
+} else {
+    Other
+}
+
+while let Some(v) = jobs.recv() {
+    sum = sum + v
+}
+
+let [name, url, rev] = line.split(" ") else {
+    return Err("expected NAME URL REV")
+}
+```
+
+- **Conditions.** The condition of an `if` or a `while` is one or more parts joined by `&&`; a part is an expression or `let PATTERN = EXPR`. Parts run left to right and stop at the first that fails. The names a pattern binds are visible in the parts after it and in the body, not in the `else`. `&& cond` after a `let` is its guard; there is no `if let P = e if cond`.
+- `EXPR` is what binds tighter than `&&`: `let x = a == b && c` is `(let x = a == b) && c`. `||` and `|>` beside a `let` at the condition's top need parentheses (E0003), `(a || b) && let P = e` or `let P = (x |> f)`, since with `||` the names would not always be bound. `let` is not an expression: `(let P = e)`, `!let ...`, `f(let P = e)` and a `let` in a `match` guard are E0003. As in any condition, `{` starts the body, so a struct literal or a trailing closure in `EXPR` takes parentheses; the pattern before `=` does not: `if let Point { x: 0, y } = p { ... }`.
+- **`if let` is an expression**, as `if` is: with an `else` both branches have one type, and the type expected of the whole reaches each branch (a `dyn`, a closure); without one the body is `()` (E0203). `else if let` and `else if` mix freely.
+- **`while let`** runs its body while the whole condition holds. `break`, `continue`, `return`, `?` and `defer` behave in it as in a `while`.
+- **`let PATTERN = EXPR else { ... }`.** The names are bound from the next statement on, and not in the `else`. The `else` block must leave (E0216): its end cannot be reached, because one of its statements or its last expression is a `return`, `break` or `continue`, a call of `panic`, a block that leaves, or an `if` with an `else`, an `if let` with an `else` or a `match` all of whose branches leave. A function that always panics does not count, since its type does not say so; nor does `while true`. Here nothing in `EXPR` needs parentheses, since `else` ends it: `let Some(u) = users.find { |u| u.id == id } else { ... }`. `else` may start a new line. The names are immutable, as every pattern's are (`let mut P = e else` is E0003), and a type annotation goes on what is matched, not on the `let`. `??` stays the way to say it for `Some(x)` and `Ok(x)` alone: `let u = found ?? { return }`.
+- **`let` without `else`** takes any pattern that covers its type: `let Wrap(n) = w` when `Wrap` is the enum's only variant. One that does not, `let Some(x) = o`, is E0204, with a fix that adds `else { panic("unhandled") }`. `let NAME = e` is always a new variable, whatever the case of `NAME`; with an `else`, `let None = o else { ... }` reads `None` as the variant, as a pattern does.
+- Every pattern of section 7 works in all three forms. One that always matches is allowed, with warning W0002: `if let x = f()`, or `let Wrap(n) = w else { ... }`, whose `else` never runs.
+- They are written the way they are read: `fmt` keeps them, and the type checker, `eval` and both code generators see them as the `match` they stand for. `limen lint` reports a `match` that one of them would say (L0006).
 
 ### Tuple assignment
 
@@ -753,7 +792,7 @@ fn copy(fs: Fs, from: Str, to: Str) -> Result[(), IoError] {
 
 ## 7. Patterns
 
-Used in `match` arms:
+Used in `match` arms, and in `if let`, `while let` and `let` (section 6):
 
 | Pattern | Matches |
 | --- | --- |
@@ -1817,7 +1856,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | W0002 | a `match` arm, or an alternative of an or-pattern, that can never match |
 | W0003 | a use of a `@deprecated` item from another file |
 | W0005 | a package uses another one that its own limen.toml does not list (section 18) |
-| L0001-L0005 | `limen lint` (section 17), never `limen check`: a variable never used, a `Result` never used, a capability parameter never used, a `match` that `?` would say, a name that shadows another and is not made from it |
+| L0001-L0006 | `limen lint` (section 17), never `limen check`: a variable never used, a `Result` never used, a capability parameter never used, a `match` that `?` would say, a name that shadows another and is not made from it, a `match` that `if let` or `let ... else` would say |
 | E0001-E0011 | lexing and parsing: bad character, unclosed string, unexpected token, missing newline, integer too large, bad escape, empty interpolation, untyped parameter, misshapen multi-line string, nested more than 256 deep (brackets, blocks, arguments, unary operators, interpolations, type arguments and sub-patterns inside one another; a chain such as `a + b + c`, `x.f().g()`, `x \|> f` or an `else if` ladder is not nesting), a chain of more than 50,000 links |
 | E0101 | unknown name (with a suggestion) |
 | E0102 | unknown type, or a struct pattern naming something that is not a struct |
@@ -1863,6 +1902,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0213 | an argument whose `mut` marker does not match its parameter: `mut` where the parameter is not `mut` (or the callee has no `mut` parameters), or none where it is; for a closure or function value, the parameter as its type marks it |
 | E0214 | `mut` places of one call that overlap, or another argument of the call changing one of them |
 | E0215 | a method declared `mut self` used as a value instead of called |
+| E0216 | the `else` of a `let ... else` can reach its end instead of leaving |
 | E0301 | no longer reported: capabilities can be stored in fields (section 9) |
 | E0302 | ambient I/O name such as `print` |
 | E0303 | bad `main` signature |
@@ -1947,8 +1987,9 @@ sep        = "," | NL ;
 block      = "{" { stmt ( NL | ";" ) } [ expr ] "}" ;
 stmt       = "let" [ "mut" ] IDENT [ ":" type ] "=" expr
            | "let" tuplepat "=" expr
+           | "let" pattern "=" expr [ "else" block ]  (* a pattern that can fail needs the `else` *)
            | "return" [ expr ]
-           | "while" expr_ns block
+           | "while" cond block
            | "for" ( IDENT | tuplepat ) "in" expr_ns block
            | "break" | "continue"
            | "defer" ( block | stmt )             (* not a `let` *)
@@ -1956,6 +1997,8 @@ stmt       = "let" [ "mut" ] IDENT [ ":" type ] "=" expr
 
 expr       = unary { BINOP unary | "|>" unary } ; (* precedence: section 5; a line may start with "|>" *)
 expr_ns    = expr ;                             (* no struct literal at the top level *)
+cond       = cpart { "&&" cpart } ;              (* with no `let`, an expr_ns *)
+cpart      = "let" pattern "=" expr_ns | expr_ns ; (* binds tighter than `&&`; no `||` or `|>` beside a `let` *)
 unary      = ( "-" | "!" | "~" ) unary | postfix ;
 postfix    = primary { "(" [ args ] ")" [ trailing ] | trailing | "[" expr "]" | ( "." | "?." ) IDENT [ "(" [ args ] ")" ] [ trailing ] | ( "." | "?." ) INT | "?" [ STRING ] } ;
 trailing   = "{" [ "|" [ cparam { "," cparam } ] "|" ] { stmt ( NL | ";" ) } [ expr ] "}" ;
@@ -1968,7 +2011,7 @@ primary    = INT | FLOAT | STRING | "true" | "false"
            | "[" [ expr { sep expr } [ "," ] ] "]"
            | "{" expr "with" init { sep init } [ "," ] "}"            (* copy with changes *)
            | block
-           | "if" expr_ns block [ "else" ( block | if ) ]
+           | "if" cond block [ "else" ( block | if ) ]
            | "match" expr_ns "{" { pattern [ "if" expr ] "=>" expr ( "," | NL ) } "}"
            | "select" "{" { selarm ( "," | NL ) } "}"
            | "|" [ cparam { "," cparam } ] "|" expr | "||" expr
@@ -2005,7 +2048,7 @@ upat       = "_" | IDENT | tuplepat ;
 - **Phase times.** With `LIMEN_PHASES=1` in the environment both compilers say on stderr how long each phase of a command took, one line each, `limen: phase NAME N ms`: `manifest` (limen.toml and the dependencies), `parse` (reading and parsing every file, with their count), `rename` (the modules made one program), `check: declarations`, `check: bodies` and `check: summary` (the type checker), `derive` (writing the conversions `@derive`, `json.encode` and the like ask for) and then `recheck: declarations`, `recheck: bodies` and `recheck: summary` (the program checked again with them in it), `caps`, `lower`, `passes` and `cgen` (the IR, the passes over it, the C), and in the compiler written in Limen `cc` (the C compiler, or the build cache) and `stamp` (reading or writing the front-end stamp, with `hit`, `miss`, `stale`, `unreadable` or `off`). Without the variable nothing is printed and nothing is measured.
 - **`eval`, for the playground.** The compiler written in Limen (`selfhost/limen.lmn`) has one command the OCaml compiler does not, which `limen` hands it: `limen eval FILE [-- ARGS...]` checks the program as `check` does (errors end it with status 1) and then runs it by interpreting its IR after the passes C generation runs, so it runs where there is no C compiler, as in the playground beside the book, where the compiler is built to WebAssembly. It is one of the deliberate exceptions to everything being in both compilers; `lint` and the front-end stamp (both below) are the others. It runs a program with exactly the native build's output, panics (message and place) and exit status, or refuses it before it starts: a program that uses tasks, groups, channels, `select`, calls into C, or the Net, Fs, Listen, Env, Exec or Foreign capability gets `limen eval: FILE:LINE:COL: not available in the playground: WHAT` (WHAT is `tasks`, `channels`, `select`, `calls into C` or `the Fs capability` and so on, LINE and COL where the first such use's statement starts) on stderr and status 2. Stdout, Stderr, Stdin, Clock, Rand and `root.args()` work as natively, `--seed N` included. Its stack is the playground's, not main's 1 GB: past 1,200 nested calls it stops with `limen eval: the program ran out of stack in the playground (more than 1200 nested calls)` and status 1, which neither `catch` nor `defer` sees, as natively neither sees a stack overflow.
 - `limen fmt FILE` prints the canonical formatting (`--write` rewrites, `--check` verifies).
-- **`lint`.** `limen lint FILE... [--fix] [--all] [--json]` checks each program as `check` does and then reports what the type checker does not ask for, as warnings with codes of their own (section 15): a variable never used (L0001), a `Result` never used (L0002), a capability parameter never used (L0003), a `match` that `?` would say (L0004), and a name that shadows another without being made from it (L0005). It reports the program's own files, the modules beside it included, and not the standard library's or a dependency's; `--all` reports those too. A name that starts with `_` is never reported, and `let _ = value` is how a `Result` is ignored on purpose: that is how a place says it means it, and there is no attribute for it. The warnings go to stderr with their count and the status is 1; with nothing to report it prints `ok`, status 0. The checker's own warnings are printed and counted with them. A program that does not check is not linted: its errors are printed as `check` prints them, status 1, and the command stops there. `--json` writes the diagnostics on stdout as `check --json` does, each with its fix when it has one. A module two of the programs share is reported once. `--fix` applies the fixes to the files and reports what is left (`fixed N in FILE` on stdout, or `"fixed": N` in the JSON); it cannot be combined with `--all`. L0001, L0002 and L0004 have fixes (`_x`, `let _ = `, `value?`); L0003 and L0005 do not, since removing a parameter changes its callers and a new name is the author's to choose. Fixes that overlap, such as a `match` inside a `match` that are both rewritten, are applied a round at a time, each round to the program as the last one left it. After each round the program is checked again; when it no longer checks, the files are put back and each fix of the round is tried alone, and only those that check are kept, so `--fix` never leaves a file that fails to check. The fixed program is checked as the program it was linted in: a module another program also uses is not checked against that one. It is the second command only the compiler written in Limen has, with `eval`; the MCP server reports lints as `limen_lint`, and the language server by running this command (below).
+- **`lint`.** `limen lint FILE... [--fix] [--all] [--json]` checks each program as `check` does and then reports what the type checker does not ask for, as warnings with codes of their own (section 15): a variable never used (L0001), a `Result` never used (L0002), a capability parameter never used (L0003), a `match` that `?` would say (L0004), a name that shadows another without being made from it (L0005), and a `match` that `if let` or `let ... else` would say (L0006). It reports the program's own files, the modules beside it included, and not the standard library's or a dependency's; `--all` reports those too. A name that starts with `_` is never reported, and `let _ = value` is how a `Result` is ignored on purpose: that is how a place says it means it, and there is no attribute for it. The warnings go to stderr with their count and the status is 1; with nothing to report it prints `ok`, status 0. The checker's own warnings are printed and counted with them. A program that does not check is not linted: its errors are printed as `check` prints them, status 1, and the command stops there. `--json` writes the diagnostics on stdout as `check --json` does, each with its fix when it has one. A module two of the programs share is reported once. `--fix` applies the fixes to the files and reports what is left (`fixed N in FILE` on stdout, or `"fixed": N` in the JSON); it cannot be combined with `--all`. L0001, L0002, L0004 and L0006 have fixes (`_x`, `let _ = `, `value?`, `if let` or `let ... else`, left as a note when the rewrite would lose a comment); L0003 and L0005 do not, since removing a parameter changes its callers and a new name is the author's to choose. Fixes that overlap, such as a `match` inside a `match` that are both rewritten, are applied a round at a time, each round to the program as the last one left it. After each round the program is checked again; when it no longer checks, the files are put back and each fix of the round is tried alone, and only those that check are kept, so `--fix` never leaves a file that fails to check. The fixed program is checked as the program it was linted in: a module another program also uses is not checked against that one. It is the second command only the compiler written in Limen has, with `eval`; the MCP server reports lints as `limen_lint`, and the language server by running this command (below).
 - `limen lsp` is a language server (diagnostics, hover, definition, references, rename, completion, quick fixes, outline); `limen mcp` is an MCP server exposing check, run, test, format, lint, caps, type-at, references, rename and the spec to coding agents. Rename is refused when it is unsafe: the renamed program must check with no new errors, and the new name must refer to exactly the renamed places.
 - `limen caps FILE [--all] [--json]` lists each of the program's own functions (its modules' included) with its authority; `--all` adds those of the standard library and the dependencies, and `--json` always has them all. Functions the compiler writes, such as a JSON conversion's `json.to$1`, are never listed. It says for a capability held through a struct or enum which field holds it (`Net (via Client.net)`), and for a function with no capability whether it is `pure`, `pure if f is` (section 9) or `pure itself, runs callbacks`; `limen explain CODE` explains an error.
 - `limen derive FILE` prints what the `@derive`s of the file's own types wrote (section 4, Derive), in the order of the declarations: for each type a comment naming it and its derives, a line for each of `eq`, `ord` and `hash` saying that it is built in and nothing was written, and the `to_str`, `default` and `shape` functions as Limen (`fn default() -> Config { Config { name: "", port: 0 } }`, the function `default()` calls where a `Config` is expected; `fn shape() -> shape.Of[Config] { ... }`, the one `shape.of()` calls, in which the shape of another type with `@derive(shape)` is written `shape.of()`). In a program that does not use the `shape` module, `shape` has a line saying that nothing was written. The program must check first: with errors it prints them as `limen check` does and exits 1. A file without derives prints nothing. `limen caps` lists a derived `to_str` like any method, and not the default's function or the shape's.
