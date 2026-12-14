@@ -270,7 +270,11 @@ let fn (f : fn) : fn =
    by name alone borrows: not a closure (its parameters), a `dyn` method,
    a C callback or an entry point, which are called with values to own.
    Found for all functions together, to a fixpoint: passing a parameter on
-   to one that consumes consumes it. *)
+   to one that consumes consumes it.
+   A struct, tuple or enum a closure captures stays borrowed too, and the
+   closure retains its own: each call would otherwise retain every field,
+   whether or not it gets to the closure (the type checker passes one
+   struct of 28 fields to nearly every function). *)
 
 let can_borrow (v : var) =
   (not v.by_ref) && match v.ty with TInt | TFloat | TBool | TUnit | TFixed _ | TGroup _ -> false | _ -> true
@@ -318,9 +322,11 @@ let consumed_vars pos cand stmts =
   let use a = match a with V v when S.mem v.id cand -> out := S.add v.id !out | _ -> () in
   let target (v : var) = if S.mem v.id cand then out := S.add v.id !out in
   let call n args = List.iter2 (fun b a -> match a with ByValue x when not b -> use x | _ -> ()) (borrowed_args pos n args) args in
+  let captured = function V { ty = TNamed _; _ } -> () | a -> use a in
   let rhs = function
     | Call (n, xs) -> call n (List.map (fun x -> ByValue x) xs)
     | CallMut (n, args) -> call n args
+    | MkClosure (_, _, xs) -> List.iter captured xs
     | r -> List.iter use (consumed r)
   in
   let rec go ss =

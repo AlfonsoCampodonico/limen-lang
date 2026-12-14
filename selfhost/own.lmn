@@ -407,6 +407,10 @@ pub fn function(f: ir.Fn) -> ir.Fn {
 // a C callback or an entry point, which are called with values to own.
 // Found for all functions together, to a fixpoint: passing a parameter on
 // to one that consumes consumes it.
+// A struct, tuple or enum a closure captures stays borrowed too, and the
+// closure retains its own: each call would otherwise retain every field,
+// whether or not it gets to the closure (the type checker passes one
+// struct of 28 fields to nearly every function).
 
 fn can_borrow(v: ir.Var) -> Bool {
     !v.by_ref && match v.ty {
@@ -517,6 +521,17 @@ fn consumed_rhs(pos: Map[Str, List[Bool]], cand: List[Int], r: ir.Rhs, mut out: 
     match r {
         Call(n, xs) => call_uses(pos, cand, n, xs.map(|x| ByValue(x)), mut out),
         CallMut(n, args) => call_uses(pos, cand, n, args, mut out),
+        MkClosure(_, _, xs) => {
+            for a in xs {
+                match a {
+                    V(v) => match v.ty {
+                        TNamed(..) => {},
+                        _ => use_atom(cand, a, mut out),
+                    },
+                    _ => {},
+                }
+            }
+        },
         _ => {
             for a in ir.consumed(r) {
                 use_atom(cand, a, mut out)
