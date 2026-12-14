@@ -115,33 +115,19 @@ let parse_entry s =
           then Host (host s, None)
           else Bad)
 
-(* Why [s] is refused as a net or listen grant, if it is. *)
+(* Why [s] is refused as a net or listen grant, if it is. An entry is for
+   TCP, or with `/udp` after it for UDP; any other `/` is refused. The C
+   runtime's w_entry_error and the self-hosted host_grant_error say the
+   same, and only the runtime decides what an entry permits. *)
 let entry_error s =
-  match parse_entry s with
-  | Bad -> Some (Printf.sprintf "`%s`: a port is a decimal number from 0 to 65535" s)
-  | _ -> None
-
-let permits allowed ~host ~port =
-  List.exists
-    (fun s ->
-      match parse_entry s with
-      | Any -> true
-      | Bad -> false
-      | Host (h, p) -> h = host && (match p with None -> true | Some p -> p = port))
-    allowed
-
-let attenuate allowed req =
-  let covered =
-    match parse_entry req with
-    | Any -> List.mem "*" allowed
-    | Bad -> false
-    | Host (h, Some p) -> permits allowed ~host:h ~port:p
-    | Host (h, None) ->
-      List.exists
-        (fun s -> match parse_entry s with Any -> true | Host (h', None) -> h' = h | Host _ | Bad -> false)
-        allowed
-  in
-  if covered then [ req ] else []
+  let udp = "/udp" in
+  let host = if String.ends_with ~suffix:udp s then String.sub s 0 (String.length s - String.length udp) else s in
+  if String.contains host '/' || (host = "" && s <> "") then
+    Some (Printf.sprintf "`%s`: write HOST, HOST:PORT or *, with /udp after it for UDP" s)
+  else
+    match parse_entry host with
+    | Bad -> Some (Printf.sprintf "`%s`: a port is a decimal number from 0 to 65535" s)
+    | _ -> None
 
 (* ---------- Exec ----------
    An Exec grant, `git` or `git status|remote -v`, as an allowlist entry:

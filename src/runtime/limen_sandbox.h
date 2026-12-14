@@ -13,6 +13,10 @@
      /usr/share/zoneinfo, which on macOS is /private/var/db/timezone);
    - network: none at all unless Net or Listen is granted, and that includes
      Unix sockets, which reach other programs (Linux allows socketpair);
+     UDP only to the ports the `/udp` entries of Net name and from those of
+     Listen (which answers any port), by port and not by host. Linux checks
+     UDP from 7.2 on, and then any program with Net or Listen may also send
+     to port 53, since the C library looks names up itself;
    - signals: only to this process, and with Exec to the programs it starts;
    - /proc (Linux): only this process's own entries, unless Exec is granted;
    - programs: starting another program only if Exec is granted, and then
@@ -30,8 +34,8 @@
    cannot have another application act for it. It still reaches the system's
    Mach services, as every process does; seccomp on Linux refuses x32 system
    calls and io_uring without Net/Listen.
-   What stays in Limen, not the kernel: which hosts and ports Net and Listen
-   allow, which of the programs in system locations Exec allows and with
+   What stays in Limen, not the kernel: which hosts and TCP ports Net and
+   Listen allow, which of the programs in system locations Exec allows and with
    which arguments, which environment variables Env shows,
    Fs's refusal of `..` and absolute paths (the kernel only sees the result).
 
@@ -69,12 +73,16 @@ __attribute__((noreturn)) static void w_sb_oom(void) { fputs("panic: out of memo
 static void *w_sb_alloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) w_sb_oom(); return p; }
 static char *w_sb_strndup(const char *s, size_t n) { char *p = strndup(s, n); if (!p) w_sb_oom(); return p; }
 
+/* UDP ports the grants name: all of them when `any`. */
+typedef struct { int any; int n; const int *ports; } WUdpPorts;
 typedef struct {
   const char *fs_root; /* realpath of the Fs grant, or NULL */
   int fs_ro;
   int net;             /* Net or Listen granted */
   int exec;            /* Exec granted */
   const char *exec_progs; /* the programs it names, one per line (`*` for any), or NULL */
+  WUdpPorts udp_out;   /* with net: the ports UDP may be sent to */
+  WUdpPorts udp_in;    /* with net: the ports UDP may be bound to */
 } WSandboxSpec;
 
 /* The programs Exec may start, as files: each granted name resolved as
@@ -513,6 +521,21 @@ static void w_sb_str(WSbBuf *b, const char *s) {
 }
 static void w_sb_subpath(WSbBuf *b, const char *p) { if (p) { w_sb_put(b, " (subpath "); w_sb_str(b, p); w_sb_put(b, ")"); } }
 
+/* rules that allow op on the given UDP ports, at the end (local or remote)
+   the filter names. The profile language has no port 0 (any free port), so
+   binding to that takes every port. */
+static void w_sb_udp(WSbBuf *b, const char *op, const char *end, const WUdpPorts *p) {
+  int any = p->any;
+  for (int i = 0; i < p->n; i++) if (p->ports[i] == 0) any = 1;
+  char m[96];
+  for (int i = 0; i < (any ? 1 : p->n); i++) {
+    char port[16] = "";
+    if (!any) snprintf(port, sizeof port, " \"*:%d\"", p->ports[i]);
+    snprintf(m, sizeof m, "(allow %s (%s udp%s))\n", op, end, port);
+    w_sb_put(b, m);
+  }
+}
+
 static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
   char *tmp = s->exec ? w_sb_tmpdir() : NULL;
   /* OpenSSL's trust store may be named by the environment */
@@ -574,6 +597,13 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
   w_sb_put(&b, "(deny signal)\n(allow signal (target self))\n");
   if (s->exec) w_sb_put(&b, "(allow signal (target children))\n");
   if (!s->net) w_sb_put(&b, "(deny network*)\n");
+  else {
+    /* UDP by the granted ports; name lookups go through a system service */
+    w_sb_put(&b, "(deny network* (local udp) (remote udp))\n");
+    w_sb_udp(&b, "network-outbound", "remote", &s->udp_out);
+    w_sb_udp(&b, "network-bind", "local", &s->udp_in);
+    w_sb_udp(&b, "network-inbound", "local", &s->udp_in);
+  }
   if (!s->exec) w_sb_put(&b, "(deny process-exec*)\n(deny process-fork)\n");
   else {
     /* starting programs: the granted ones, and those in system locations
@@ -684,6 +714,8 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
 struct w_ll_ruleset_attr { uint64_t handled_access_fs; uint64_t handled_access_net; uint64_t scoped; };
 #define W_LL_NET_BIND_TCP (1ULL << 0)
 #define W_LL_NET_CONNECT_TCP (1ULL << 1)
+#define W_LL_NET_BIND_UDP (1ULL << 2)
+#define W_LL_NET_SEND_UDP (1ULL << 3)
 #define W_LL_SCOPE_ABSTRACT_UNIX (1ULL << 0)
 #define W_LL_SCOPE_SIGNAL (1ULL << 1)
 struct w_ll_path_beneath { uint64_t allowed_access; int32_t parent_fd; } __attribute__((packed));
@@ -700,6 +732,13 @@ static int w_ll_allow(int ruleset, const char *path, uint64_t access, uint64_t h
   return rc == 0 ? 0 : -1;
 }
 
+/* allow access (one right) on a port, if the ruleset handles that right */
+static int w_ll_port(int ruleset, int port, uint64_t access, uint64_t handled) {
+  if (!(access & handled)) return 0;
+  struct { uint64_t allowed_access, port; } np = { access, (uint64_t)port };
+  return syscall(__NR_landlock_add_rule, ruleset, 2 /* LANDLOCK_RULE_NET_PORT */, &np, 0) == 0 ? 0 : -1;
+}
+
 /* whether a is b, or one lies inside the other (real paths) */
 static int w_sb_overlap(const char *a, const char *b) { return w_sb_within(a, b) || w_sb_within(b, a); }
 
@@ -710,15 +749,31 @@ static int w_landlock(const WSandboxSpec *s, char *err, size_t en) {
   /* ABI 4 and later also handle TCP: with no rules, no bind and no connect.
      ABI 6 and later scope abstract Unix sockets and signals: only processes
      in this sandbox (this one, and with Exec what it starts) can be reached.
-     Pathname Unix sockets are refused by seccomp below, without Net/Listen. */
+     Pathname Unix sockets are refused by seccomp below, without Net/Listen.
+     ABI 10 and later handle UDP too: with Net or Listen, by port, unless an
+     entry covers them all. */
+  uint64_t net = (abi >= 4 && !s->net) ? (W_LL_NET_BIND_TCP | W_LL_NET_CONNECT_TCP) : 0;
+  if (abi >= 10 && !(s->net && s->udp_in.any)) net |= W_LL_NET_BIND_UDP;
+  if (abi >= 10 && !(s->net && s->udp_out.any)) net |= W_LL_NET_SEND_UDP;
   struct w_ll_ruleset_attr attr = {
     handled,
-    (abi >= 4 && !s->net) ? (W_LL_NET_BIND_TCP | W_LL_NET_CONNECT_TCP) : 0,
+    net,
     abi >= 6 ? (W_LL_SCOPE_SIGNAL | (s->net ? 0 : W_LL_SCOPE_ABSTRACT_UNIX)) : 0,
   };
   size_t attr_size = abi >= 6 ? sizeof attr : abi >= 4 ? 2 * sizeof(uint64_t) : sizeof attr.handled_access_fs;
   int rs = (int)syscall(__NR_landlock_create_ruleset, &attr, attr_size, 0);
   if (rs < 0) { snprintf(err, en, "cannot create a Landlock ruleset: %s", strerror(errno)); return -1; }
+  int bad = 0;
+  if (s->net) {
+    /* the C library's own lookups: DNS, and the connect to port 0 by which
+       it finds the route to each address. Sending from a socket that is not
+       bound takes a free port, which is a bind to port 0 */
+    bad |= w_ll_port(rs, 53, W_LL_NET_SEND_UDP, net);
+    bad |= w_ll_port(rs, 0, W_LL_NET_SEND_UDP, net);
+    bad |= w_ll_port(rs, 0, W_LL_NET_BIND_UDP, net);
+    for (int i = 0; i < s->udp_out.n; i++) bad |= w_ll_port(rs, s->udp_out.ports[i], W_LL_NET_SEND_UDP, net);
+    for (int i = 0; i < s->udp_in.n; i++) bad |= w_ll_port(rs, s->udp_in.ports[i], W_LL_NET_BIND_UDP, net);
+  }
   uint64_t rd = W_LL_READ_FILE | W_LL_READ_DIR | (s->exec ? W_LL_EXECUTE : 0);
   /* starting programs: from system locations and the granted programs'
      files, not from what the program could have written, unless Exec is
@@ -732,7 +787,6 @@ static int w_landlock(const WSandboxSpec *s, char *err, size_t en) {
      programs' files can then be started from it */
   char *rw[2] = { s->fs_ro ? NULL : w_sb_real(s->fs_root), s->exec ? w_sb_tmpdir() : NULL };
   const char *sys[] = { "/usr", "/lib", "/lib64", "/lib32", "/bin", "/sbin", "/etc", "/sys", "/opt", NULL };
-  int bad = 0;
   for (int i = 0; sys[i]; i++) {
     uint64_t acc = rd;
     char *real = no_exec ? w_sb_real(sys[i]) : NULL;

@@ -426,7 +426,7 @@ fn anchor(parts: List[Str]) -> Str {
 // names, strings, numbers and comments, and capabilities in ochre, the one
 // colour the design keeps for them.
 fn cap_types() -> List[Str] {
-    ["Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals"]
+    ["Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer"]
 }
 
 fn keywords() -> List[Str] {

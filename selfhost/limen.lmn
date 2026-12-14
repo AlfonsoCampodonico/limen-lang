@@ -60,7 +60,7 @@ fn usage() -> Str {
     "limen: a small language where I/O needs a capability
 
 usage:
-  limen run FILE [--grant net=HOST[:PORT]|*]... [--grant fs=DIR[:ro]] [--grant listen=HOST:PORT]... [--grant env=NAME|*]... [--grant exec=PROGRAM[ ARGS|ARGS...]|*]... [--grant foreign=LIB[,LIB...]|*]... [--seed N] [--no-sandbox] [-- ARGS...]
+  limen run FILE [--grant net=HOST[:PORT][/udp]|*[/udp]]... [--grant fs=DIR[:ro]] [--grant listen=HOST:PORT[/udp]]... [--grant env=NAME|*]... [--grant exec=PROGRAM[ ARGS|ARGS...]|*]... [--grant foreign=LIB[,LIB...]|*]... [--seed N] [--no-sandbox] [-- ARGS...]
   limen build FILE [-o OUT] [--dev] [--emit-c]
   limen check FILE [--json]
   limen caps FILE [--all] [--json]
@@ -1413,8 +1413,11 @@ fn check_grants(fs: Fs, place: disk.Place, gs: List[Str]) -> Result[List[Str], S
             },
         }
         if kind == "net" || kind == "listen" {
-            if !package.host_grant_ok(v) {
-                return Err("{kind} grant `{v}`: a port is a decimal number from 0 to 65535")
+            match package.host_grant_error(v) {
+                Some(why) => {
+                    return Err("{kind} grant {why}")
+                },
+                None => {},
             }
         } else if kind == "fs" {
             let dir = if v.ends_with(":ro") { v.slice(0, v.len() - 3) } else { v }
