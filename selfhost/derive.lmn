@@ -1886,27 +1886,50 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
     // a table test's case, then the body; a method used as a value is the
     // checker's closure that calls it (`method_value`), whose call is a use
     // too, after the value's receiver, as in OCaml's rewritten tree
-    let raw = items.flat_map(fn_exprs)
+    // in the tree. Only the expressions looked at below are kept, each with
+    // its place in the walk, since most are neither a use nor a value
+    let fn_names = json_fns + yaml_fns + toml_fns + proto_fns + row_fns.flat_map(|ns| ns) + (shape_of.map(|n| [n]) ?? []) + ["default"]
+    let mut raw: List[(Int, ast.Expr)] = []
+    let mut at = 0
+    for i in items {
+        let mut stack = walk.roots(i)
+        while !stack.is_empty() {
+            let e = walk.next(mut stack)
+            let keep = match e.desc {
+                EVar(n) => fn_names.contains(n),
+                EMethod(_, "call" | "call_within" | "send_message" | "recv_message" | "all" | "one", _, _) | EField(..) => true,
+                _ => false,
+            }
+            if keep {
+                raw.push((at, e))
+            }
+            at = at + 1
+        }
+    }
     let mut uses: List[ast.Expr] = []
-    let mut after: Map[Int, List[ast.Expr]] = map()
+    // the calls inside method values, each with the place of the value's
+    // last expression, after which it goes
+    let mut after: List[(Int, ast.Expr)] = []
     let mut values: List[(Int, ast.ExprDesc, Int)] = []
-    let mut i = 0
-    for e in raw {
+    for (i, e) in raw {
+        if !after.is_empty() {
+            for x in after.filter(|x| x.0 < i).sort_by(|x| x.0) {
+                uses.push(x.1)
+            }
+            after = after.filter(|x| x.0 >= i)
+        }
         uses.push(e)
         match value_call(c, e) {
             Some((form, call)) => {
-                let end = i + walk.expr(e).len() - 1
-                after[end] = [call] + (after.get(end) ?? [])
+                // of two that end at one place, the later first
+                after = [(i + walk.expr(e).len() - 1, call)] + after
                 values.push((e.id, form, call.id))
             },
             None => {},
         }
-        if !after.is_empty() {
-            for x in after.get(i) ?? [] {
-                uses.push(x)
-            }
-        }
-        i = i + 1
+    }
+    for x in after.sort_by(|x| x.0) {
+        uses.push(x.1)
     }
     // `shape.of()` (deriving.lmn): the types `@derive(shape)` reads, the
     // functions written for the uses whose type is made of others, by the
@@ -2593,11 +2616,4 @@ fn all_or_one(g: Gen, w: Str, m: Str, t: types.Ty, reader: Str) -> ast.Item {
     // that left it out still fits
     let params = { param(g, "params", values) with default: Some(ex(g, EList([]))) }
     fn_item(g, w, [param(g, "self", db), param(g, "text", str_t), params], ret, body)
-}
-
-fn fn_exprs(i: ast.Item) -> List[ast.Expr] {
-    match i {
-        IFn(d) => (d.table.map(|t| walk.expr(t.cases)) ?? []) + walk.block(d.body),
-        _ => [],
-    }
 }

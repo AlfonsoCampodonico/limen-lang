@@ -72,7 +72,13 @@ pub fn calls(fs: Fs, place: disk.Place, file: Str, roots: Option[List[Str]], tex
     if !text.contains("embed") {
         return out
     }
-    for e in items.flat_map(walk.item) {
+    // and only the functions that say it are walked
+    let says = |sp: ast.Span| text.slice(sp.lo, sp.hi).contains("embed")
+    let some = items.filter(|i| match i {
+        IFn(d) => says(d.body.span) || (d.table.map(|t| says(t.cases.span)) ?? false),
+        _ => false,
+    })
+    for e in some.flat_map(walk.item) {
         match e.desc {
             ECall(callee, args) => match callee.desc {
                 EVar(name) if is_embed(name) => match literal_path(args) {
