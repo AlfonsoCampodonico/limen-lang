@@ -2744,7 +2744,7 @@ fn main(root: Root) -> Result[(), IoError] {
     let l = root.listen.on("127.0.0.1:0")?
     let addr = "127.0.0.1:{l.port()}"
     let net = root.net.only("127.0.0.1")
-    let s = http.Server { clock, head_ms: 200, body_ms: 200, write_ms: 1000, idle_ms: 200, conn_ms: 3000, log_panics: true }
+    let s = http.Server { clock, head_ms: 200, body_ms: 200, write_ms: 1000, idle_ms: 200, conn_ms: 3000, stop_ms: 1000, log_panics: true }
     let start = clock.now_ms()
     let results = group g {
         g.go(|| "served {s.serve(l, 4, |r| http.text(200, "hi {r.path}"))}")
@@ -2756,6 +2756,175 @@ fn main(root: Root) -> Result[(), IoError] {
 }
 |v}
     "served 1\nOk(\"HTTP/1.1 408 | HTTP/1.1 408 | true true | 0\")\ntrue\n";
+  (* serve_until, told to stop: what is under way is answered and says
+     close, the rest is closed, nothing new is accepted *)
+  let until_src = {v|use http
+
+fn read_all(c: Conn) -> Str {
+    let mut got = ""
+    while true {
+        let chunk = c.read() ?? ""
+        if chunk == "" {
+            return got
+        }
+        got = got + chunk
+    }
+    got
+}
+
+// one response with a body, on a connection that stays open
+fn read_one(c: Conn, body: Str) -> Str {
+    let mut got = ""
+    while !got.ends_with(body) {
+        let chunk = c.read() ?? ""
+        if chunk == "" {
+            return "cut: {got}"
+        }
+        got = got + chunk
+    }
+    got
+}
+
+fn said(reply: Str) -> Str {
+    let end = if reply.contains("Connection: close") { "close" } else { "open" }
+    "{reply.slice(9, 12)} {end} {reply.split("\r\n\r\n").last() ?? ""}"
+}
+
+fn ask(c: Conn, path: Str) -> Result[(), IoError] {
+    c.write("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n")
+}
+
+fn finishes(root: Root, net: Net) -> Result[List[Str], IoError] {
+    let clock = root.clock
+    let l = root.listen.on("127.0.0.1:0")?
+    let addr = "127.0.0.1:{l.port()}"
+    let stop: Chan[()] = channel(0)
+    let entered: Chan[()] = channel(0)
+    let gate: Chan[()] = channel(0)
+    let got: Chan[Str] = channel(16)
+    let served = group g {
+        g.go(|| {
+            let r = http.server(clock).serve_until(l, stop, |r| {
+                if r.path == "/slow" {
+                    entered.send(())
+                    let _ = gate.recv()
+                }
+                http.text(200, "hi {r.path}")
+            })
+            "served {r}"
+        })
+        g.go(|| {
+            let r = catch(|| {
+                let idle = net.connect(addr)?
+                ask(idle, "/idle")?
+                got.send("idle {said(read_one(idle, "hi /idle"))}")
+                let quiet = net.connect(addr)?
+                let late = net.connect(addr)?
+                let half = net.connect(addr)?
+                half.write("GET /half HTTP/1.1\r\nHo")?
+                let slow = net.connect(addr)?
+                ask(slow, "/slow")?
+                entered.recv()
+                stop.close()
+                got.send("then [{read_all(idle)}]")
+                got.send("new {net.connect(addr).is_err()}")
+                ask(late, "/late")?
+                half.write("st: x\r\n\r\n")?
+                got.send("late {said(read_all(late))}")
+                got.send("half {said(read_all(half))}")
+                got.send("quiet [{read_all(quiet)}]")
+                gate.close()
+                got.send("slow {said(read_all(slow))}")
+                Ok(())
+            })
+            match r {
+                Ok(Ok(_)) => (),
+                other => got.send("{other.map(|r| r.map_error(|e: IoError| e.message()))}"),
+            }
+        })
+    }
+    got.close()
+    let mut out = []
+    while true {
+        out.push(got.recv() ?? { return Ok(out + served) })
+    }
+    Ok(out)
+}
+
+// a stop that is a value; a handler that never ends, cut at stop_ms
+fn cut(root: Root, net: Net) -> Result[List[Str], IoError] {
+    let clock = root.clock
+    let l = root.listen.on("127.0.0.1:0")?
+    let addr = "127.0.0.1:{l.port()}"
+    let stop: Chan[()] = channel(1)
+    let left: Chan[()] = channel(1)
+    let s = { http.server(clock) with stop_ms: 100 }
+    let rs = group g {
+        g.go(|| "{s.serve_until(l, stop, |r| {
+            defer left.send(())
+            stop.send(())
+            clock.sleep(600000)
+            http.text(200, "late")
+        })} {left.recv()}")
+        g.go(|| {
+            let c = net.connect(addr) ?? { return "no connection" }
+            let _ = ask(c, "/")
+            "[{read_all(c)}]"
+        })
+    }
+    Ok(rs)
+}
+
+// streams: one that hears the stop and ends by itself
+fn streams(root: Root, net: Net) -> Result[List[Str], IoError] {
+    let clock = root.clock
+    let l = root.listen.on("127.0.0.1:0")?
+    let addr = "127.0.0.1:{l.port()}"
+    let stop: Chan[()] = channel(0)
+    let rs = group g {
+        g.go(|| "{http.server(clock).serve_stream_until(l, stop, |r, c| {
+            http.write_head(c, 200, [])?
+            http.write_chunk(c, "one")?
+            stop.recv()
+            http.write_chunk(c, "bye")?
+            http.end_body(c)
+        })}")
+        g.go(|| {
+            let c = net.connect(addr) ?? { return "no connection" }
+            let _ = ask(c, "/")
+            let first = read_one(c, "one\r\n")
+            stop.close()
+            read_all(c).replace("\r\n", "|")
+        })
+    }
+    Ok(rs)
+}
+
+// accepting fails: the error, once the requests under way are done
+fn fails(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let never: Chan[()] = channel(0)
+    l.close()
+    http.server(root.clock).serve_until(l, never, |r| http.text(200, ""))
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let net = root.net.only("127.0.0.1")
+    for line in finishes(root, net)? {
+        out.print(line)
+    }
+    out.print("{cut(root, net)?}")
+    out.print("{streams(root, net)?}")
+    out.print("{fails(root).is_err()}")
+    Ok(())
+}
+|v} in
+  let until_want =
+    "idle 200 open hi /idle\nthen []\nnew true\nlate 200 close hi /late\nhalf 200 close hi /half\nquiet []\nslow 200 close hi /slow\nserved Ok(())\n[\"Ok(()) Some(())\", \"[]\"]\n[\"Ok(())\", \"3|bye|0||\"]\ntrue\n"
+  in
+  out "http-serve-until" ~grants:http_grants until_src until_want;
+  check_tsan "http-serve-until" ~grants:http_grants until_src until_want;
   (* a status line names the statuses the server itself sends *)
   out "http-reasons" {|use http
 

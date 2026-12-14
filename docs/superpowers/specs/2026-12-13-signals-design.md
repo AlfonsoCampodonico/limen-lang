@@ -144,10 +144,10 @@ When `stop` closes:
 | gRPC | As HTTP/2. A stream still open at the deadline is cut, which its client sees as `UNAVAILABLE` |
 | WebSocket | `fold_until` sends close 1001 (going away) and waits for the client's close |
 
-This is all library code. Each connection gets one more task that waits for
-`stop` or for the connection to end, so a request costs an atomic step or
-two and `serve_forever` nothing. An atomic per connection says idle or busy,
-so a request whose bytes have been read is answered, up to the deadline. One that arrives
+This is all library code. A connection waits for its next request inside
+`group ... until stop.recv()`, which costs a request two short locks on the
+channel and `serve_forever` nothing. A request whose bytes have been read is
+answered, up to the deadline. One that arrives
 just as an idle connection is closed is lost, as it is with any HTTP/1.1
 server; clients retry it on a new connection.
 
