@@ -145,8 +145,12 @@ pub fn expr(e: ast.Expr) -> Str {
         EWith(b, fields) => "\{" + expr(b) + " with " + inits(fields) + "\}",
         EGroup(n, interleaved, until, b) => {
             let mode = if interleaved { " interleaved" } else { "" }
-            let deadline = until.map(|d| " until " + expr(d.clock) + ".after(" + expr(d.ms) + ")") ?? ""
-            "group " + n + mode + deadline + block(b)
+            let stops = match until {
+                Some(UAfter(clock, ms)) => " until " + expr(clock) + ".after(" + expr(ms) + ")",
+                Some(URecv(ch)) => " until " + expr(ch) + ".recv()",
+                None => "",
+            }
+            "group " + n + mode + stops + block(b)
         },
         ESelect(arms) => "select\{" + arms.map(|a| sel_op(a.op) + guard(a.guard) + "=>" + expr(a.body)).join(";") + "\}",
     }
@@ -361,7 +365,7 @@ fn expr_spans(w: Where, e: ast.Expr) -> Str {
         EClosure(params, body) => all(params, |p| sp(w, p.span) + maybe(p.ty, |x| ty_spans(w, x))) + expr_spans(w, body),
         EStruct(_, name, fields) => sp(w, name) + all(fields, |x| init_spans(w, x)),
         EWith(b, fields) => expr_spans(w, b) + all(fields, |x| init_spans(w, x)),
-        EGroup(_, _, until, b) => maybe(until, |d| expr_spans(w, d.clock) + expr_spans(w, d.ms)) + block_spans(w, b),
+        EGroup(_, _, until, b) => all(ast.until_exprs(until), |x| expr_spans(w, x)) + block_spans(w, b),
         ESelect(arms) => all(arms, |a| sp(w, a.span) + sel_spans(w, a.op) + maybe(a.guard, |x| expr_spans(w, x)) + expr_spans(w, a.body)),
         ESafe(b, _, rest) => expr_spans(w, b) + expr_spans(w, rest),
         ENamed(_, name, x) => sp(w, name) + expr_spans(w, x),

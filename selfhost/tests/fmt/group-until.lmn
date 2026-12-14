@@ -1,0 +1,8 @@
+fn main(root: Root) {
+  let stop=root.signals.stop_requested( )
+  group g   until  stop . recv( ) { g.go(||1) }
+  let xs = group g interleaved until (root.signals.stop_requested()).recv(){
+      // told to stop
+      g.go(|| 2)
+  }
+}

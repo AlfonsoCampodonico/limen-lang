@@ -253,6 +253,50 @@ fn parse_head(text: Str) -> Result[Head, IoError] {
 // measures it, or none (the client, and servers without limits).
 type By = Option[(Clock, Int)]
 
+// A channel that closes when the server has been told to stop, or none for
+// one that never is.
+type Told = Option[Chan[()]]
+
+fn is_told(told: Told) -> Bool {
+    match told {
+        Some(stop) => select {
+            stop.recv() => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+// How long a connection that has sent nothing yet has for its first
+// request, once the server has been told to stop.
+fn first_ms() -> Int {
+    1000
+}
+
+// Wait for a request's first bytes, by `by` or until the server is told to
+// stop. Then a kept-alive connection is done, unless its next request has
+// already arrived; one that has sent nothing yet, so whose client may be
+// about to, gets `first_ms` more.
+fn first_bytes(c: Conn, by: By, limits: Option[Server], told: Told, first: Bool) -> Result[Str, IoError] {
+    let stop = told ?? { return read_by(c, by) }
+    let mut got: Option[Result[Str, IoError]] = None
+    group g until stop.recv() {
+        got = Some(read_by(c, by))
+    }
+    match (got, limits) {
+        (Some(r), _) => r,
+        (None, Some(s)) => {
+            let at = s.clock.now_ms() + if first { first_ms() } else { 0 }
+            let at = match by {
+                Some((_, t)) => at.min(t),
+                None => at,
+            }
+            read_by(c, Some((s.clock, at)))
+        },
+        (None, None) => Ok(""),
+    }
+}
+
 // The next bytes from `c`, by `by`.
 fn read_by(c: Conn, by: By) -> Result[Str, IoError] {
     match by {
@@ -938,12 +982,12 @@ pub fn handle(c: Conn, handler: fn(Request) -> Response) -> Bool {
 // HEAD requests get the headers only. Returns how many were answered.
 // No time limits: a client may take as long as it likes (see `Server`).
 pub fn serve_conn(c: Conn, handler: fn(Request) -> Response) -> Int {
-    let n = conn_loop(c, None, handler, atomic(0))
+    let n = conn_loop(c, None, None, handler, atomic(0))
     c.close()
     n
 }
 
-fn conn_loop(c: Conn, limits: Option[Server], handler: fn(Request) -> Response, answered: Atomic) -> Int {
+fn conn_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Request) -> Response, answered: Atomic) -> Int {
     let mut buf = ""
     let mut open = true
     while open {
@@ -954,7 +998,7 @@ fn conn_loop(c: Conn, limits: Option[Server], handler: fn(Request) -> Response, 
         let mut head_by = deadline(limits, |s| s.head_ms)
         if buf == "" {
             let wait_by = if first { head_by } else { deadline(limits, |s| s.idle_ms) }
-            match read_by(c, wait_by) {
+            match first_bytes(c, wait_by, limits, told, first) {
                 Ok(more) => {
                     buf = more
                     if more == "" {
@@ -973,7 +1017,7 @@ fn conn_loop(c: Conn, limits: Option[Server], handler: fn(Request) -> Response, 
                     Ok(r) => r,
                     Err(msg) => failed(req, msg, limits),
                 })
-                let keep = keeps_alive(req) && answered.get() + 1 < max_requests() && !has_token(r.headers, "Connection", "close")
+                let keep = keeps_alive(req) && answered.get() + 1 < max_requests() && !has_token(r.headers, "Connection", "close") && !is_told(told)
                 if send(c, r, keep, req.method == "HEAD", deadline(limits, |s| s.write_ms)).is_ok() {
                     let _ = answered.add(1)
                 } else {
@@ -1001,12 +1045,12 @@ fn conn_loop(c: Conn, limits: Option[Server], handler: fn(Request) -> Response, 
 // returns an error or panics closes the connection. Returns how many
 // requests were handled.
 pub fn serve_stream(c: Conn, handler: fn(Request, Conn) -> Result[(), IoError]) -> Int {
-    let n = stream_loop(c, None, handler, atomic(0))
+    let n = stream_loop(c, None, None, handler, atomic(0))
     c.close()
     n
 }
 
-fn stream_loop(c: Conn, limits: Option[Server], handler: fn(Request, Conn) -> Result[(), IoError], handled: Atomic) -> Int {
+fn stream_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Request, Conn) -> Result[(), IoError], handled: Atomic) -> Int {
     let mut buf = ""
     let mut open = true
     while open {
@@ -1017,7 +1061,7 @@ fn stream_loop(c: Conn, limits: Option[Server], handler: fn(Request, Conn) -> Re
         let mut head_by = deadline(limits, |s| s.head_ms)
         if buf == "" {
             let wait_by = if first { head_by } else { deadline(limits, |s| s.idle_ms) }
-            match read_by(c, wait_by) {
+            match first_bytes(c, wait_by, limits, told, first) {
                 Ok(more) => {
                     buf = more
                     if more == "" {
@@ -1043,7 +1087,7 @@ fn stream_loop(c: Conn, limits: Option[Server], handler: fn(Request, Conn) -> Re
                 if ok {
                     let _ = handled.add(1)
                 }
-                if !ok || !keeps_alive(req) || handled.get() >= max_requests() {
+                if !ok || !keeps_alive(req) || handled.get() >= max_requests() || is_told(told) {
                     open = false
                 }
                 buf = rest
@@ -1124,15 +1168,16 @@ pub struct Server {
     write_ms: Int,   // sending a response
     idle_ms: Int,    // a kept-alive connection waiting for its next request
     conn_ms: Int,    // the whole connection, handlers included
+    stop_ms: Int,    // `serve_until`, from being told to stop to the last connection cut off
     log_panics: Bool,  // write `panic_line` to stderr when a handler panics
 }
 
 // The default limits: 10 s for the headers, 30 s for the body and for
 // writing the response, 60 s idle between requests, 10 minutes for a
-// connection. A request that runs out of time before it is complete gets
+// connection, 25 s to stop. A request that runs out of time before it is complete gets
 // 408 and the connection is closed; an idle connection is just closed.
 pub fn server(clock: Clock) -> Server {
-    Server { clock, head_ms: 10000, body_ms: 30000, write_ms: 30000, idle_ms: 60000, conn_ms: 600000, log_panics: true }
+    Server { clock, head_ms: 10000, body_ms: 30000, write_ms: 30000, idle_ms: 60000, conn_ms: 600000, stop_ms: 25000, log_panics: true }
 }
 
 // When a phase whose limit `ms` picks must end, starting now; none
@@ -1168,13 +1213,13 @@ fn whole_conn(self: Server, c: Conn, run: fn(Atomic) -> Int) -> Int {
 
 // `serve_conn` within these limits.
 pub fn serve_conn(self: Server, c: Conn, handler: fn(Request) -> Response) -> Int {
-    self.whole_conn(c, |count| conn_loop(c, Some(self), handler, count))
+    self.whole_conn(c, |count| conn_loop(c, Some(self), None, handler, count))
 }
 
 // `serve_stream` within these limits. The handler's own writes count
 // toward the connection's limit only.
 pub fn serve_stream(self: Server, c: Conn, handler: fn(Request, Conn) -> Result[(), IoError]) -> Int {
-    self.whole_conn(c, |count| stream_loop(c, Some(self), handler, count))
+    self.whole_conn(c, |count| stream_loop(c, Some(self), None, handler, count))
 }
 
 // `serve` within these limits.
@@ -1195,6 +1240,71 @@ pub fn serve(self: Server, l: Listener, count: Int, handler: fn(Request) -> Resp
 // `serve_forever` within these limits.
 pub fn serve_forever(self: Server, l: Listener, handler: fn(Request) -> Response) -> IoError {
     accept_forever(l, |c| self.serve_conn(c, handler))
+}
+
+// ---------- stopping ----------
+
+// Accept connections until `stop` closes (or gives a value), running `f` on
+// each in its own task, then stop: close the listener and wait for the
+// tasks, cancelling those still running after `stop_ms` (0: never). `f`
+// also gets a channel that closes when the stop begins, for it to finish
+// early. `Ok` once every task has ended, or the error if accepting failed,
+// after stopping the same way.
+pub fn accept_until(l: Listener, stop: Chan[()], clock: Clock, stop_ms: Int, f: fn(Conn, Chan[()]) -> Int) -> Result[(), IoError] {
+    let told: Chan[()] = channel(0)
+    let cut: Chan[()] = channel(0)
+    let done: Chan[()] = channel(0)
+    let mut result = Ok(())
+    group all interleaved {
+        all.go(|| {
+            told.recv()
+            if stop_ms > 0 {
+                select {
+                    done.recv() => (),
+                    clock.after(stop_ms) => cut.close(),
+                }
+            }
+        })
+        group conns interleaved until cut.recv() {
+            group accepting until stop.recv() {
+                let mut open = true
+                while open {
+                    match l.accept() {
+                        Ok(c) => conns.go(|| {
+                            let _ = f(c, told)
+                        }),
+                        Err(e) => {
+                            result = Err(e)
+                            open = false
+                        },
+                    }
+                }
+            }
+            l.close()
+            told.close()
+        }
+        done.close()
+    }
+    result
+}
+
+// `serve_forever` until `stop` closes: a server that stops cleanly.
+//
+//   let stop = root.signals.stop_requested()
+//   http.server(root.clock).serve_until(listener, stop, handler)?
+//
+// Then new connections are refused, requests under way finish, with
+// `Connection: close`, and idle connections close. What is left after
+// `stop_ms` is cancelled. Returns once every connection has ended.
+pub fn serve_until(self: Server, l: Listener, stop: Chan[()], handler: fn(Request) -> Response) -> Result[(), IoError] {
+    accept_until(l, stop, self.clock, self.stop_ms, |c, told| self.whole_conn(c, |count| conn_loop(c, Some(self), Some(told), handler, count)))
+}
+
+// `serve_until` for handlers that write the response themselves, as
+// `serve_stream`'s do. One whose stream has no end of its own captures
+// `stop` too and ends it there, or is cut off after `stop_ms`.
+pub fn serve_stream_until(self: Server, l: Listener, stop: Chan[()], handler: fn(Request, Conn) -> Result[(), IoError]) -> Result[(), IoError] {
+    accept_until(l, stop, self.clock, self.stop_ms, |c, told| self.whole_conn(c, |count| stream_loop(c, Some(self), Some(told), handler, count)))
 }
 
 // ---------- routing ----------

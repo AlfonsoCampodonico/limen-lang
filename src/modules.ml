@@ -578,7 +578,13 @@ let rec expr env locals (e : expr) : expr =
       if n == n0 && fields' == fields then e.edesc else EStruct (n, sp, fields')
     | EGroup (g, il, until, b) ->
       let b' = block env (g :: locals) b in
-      let until' = opt_same (fun ((c, ms) as u) -> let ms' = ex ms in let c' = ex c in if c' == c && ms' == ms then u else (c', ms')) until in
+      let until' =
+        opt_same
+          (function
+           | UAfter (c, ms) as u -> let ms' = ex ms in let c' = ex c in if c' == c && ms' == ms then u else UAfter (c', ms')
+           | URecv ch as u -> let ch' = ex ch in if ch' == ch then u else URecv ch')
+          until
+      in
       if b' == b && until' == until then e.edesc else EGroup (g, il, until', b')
     | EWith (b, fields) ->
       let fields' = map_same (fun ((f, fsp, x) as fl) -> let y = ex x in if y == x then fl else (f, fsp, y)) fields in
@@ -811,7 +817,7 @@ let expand_table (it : item) : item list =
    type has. *)
 let builtin_type_names =
   [ "Int"; "Int8"; "Int16"; "Int32"; "Int64"; "UInt8"; "UInt16"; "UInt32"; "UInt64"; "Float"; "Bool"; "Str"; "Bytes"; "List"; "Map"; "Array"; "Option"; "Result"; "IoError"; "Chan"; "Atomic"; "Shared"; "Root"; "Net";
-    "Fs"; "Listen"; "Listener"; "Conn"; "Env"; "Exec"; "Foreign"; "Revoker"; "Stdout"; "Stderr"; "Stdin"; "Clock"; "Rand"; "Handle"; "Out"; "Kept" ]
+    "Fs"; "Listen"; "Listener"; "Conn"; "Env"; "Exec"; "Foreign"; "Revoker"; "Signals"; "Stdout"; "Stderr"; "Stdin"; "Clock"; "Rand"; "Handle"; "Out"; "Kept" ]
 
 let check_aliases (m : modinfo) =
   List.iter
