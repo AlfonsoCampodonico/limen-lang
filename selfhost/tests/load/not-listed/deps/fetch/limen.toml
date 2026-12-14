@@ -1,0 +1,9 @@
+[package]
+name = "fetch"
+license = "MIT"
+
+[dependencies]
+socket = { path = "../socket", caps = ["net"], later = "x" }
+
+[later]
+x = "what a later version has"

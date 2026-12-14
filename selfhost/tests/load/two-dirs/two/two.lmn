@@ -1,0 +1,5 @@
+use lib
+
+pub fn f() -> Int {
+    lib.f()
+}

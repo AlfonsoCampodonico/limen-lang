@@ -131,7 +131,7 @@ fn main(root: Root) -> Int {
         },
     }
     let var = |name: Str| root.env.get(name) ?? ""
-    let git = gitdeps.Git { exec: root.exec, rand: root.rand, limen_cache: var("LIMEN_CACHE"), xdg_cache_home: var("XDG_CACHE_HOME"), home: var("HOME"), write_lock: false }
+    let git = gitdeps.Git { exec: root.exec, rand: root.rand, limen_cache: var("LIMEN_CACHE"), xdg_cache_home: var("XDG_CACHE_HOME"), home: var("HOME"), write_lock: false, offline: false }
     let tm = phases.timer(root.env, err, root.clock)
     let cx = Ctx { out: root.stdout, err, fs: root.fs, place, git, tm, stamps: stamp.config(root.env, place, tm) }
     match args {
@@ -402,7 +402,7 @@ fn index_cx(cx: Ctx, env: Env) -> registry.Ctx {
         if !f.errors.is_empty() {
             return Err(f.errors.map(|d| d.render(f.files)).join(""))
         }
-        Ok(registry.Examined { items: f.loaded.items, infos: f.checked.map(|c| c.infos) ?? [], packages: f.loaded.packages })
+        Ok(registry.Examined { items: f.loaded.items, infos: f.checked.map(|c| c.infos) ?? [], packages: f.loaded.packages, warnings: f.loaded.warnings })
     }
     registry.Ctx { out: cx.out, err: cx.err, fs, place, git, index: env.get("LIMEN_INDEX") ?? "", tmp: env.get("TMPDIR") ?? "/tmp", check }
 }
@@ -618,7 +618,12 @@ fn caps_json(cx: Ctx, file: Str) -> Int {
     let emb = |e: rename.Embedded| "\{\"module\":{diag.jstr(e.module)},\"path\":{diag.jstr(e.path)},\"bytes\":{e.size}}"
     let roots = (f.loaded.manifest.map(|m| m.embed_roots) ?? []).map(|r| diag.jstr(r.0))
     let grants = (f.loaded.manifest.map(|m| m.grants) ?? []).map(|g| g.0 + "=" + g.1)
-    cx.out.print("\{\"functions\":[" + infos.map(one).join(",") + "],\"embed_roots\":[" + roots.join(",") + "],\"embeds\":[" + f.loaded.embedded.map(emb).join(",") + "],\"grants\":[" + strs(grants) + "]}")
+    let users = caps.c_users(f.loaded.items, f.loaded.packages)
+    let pkgs = (f.loaded.manifest.map(|m| m.deps) ?? []).map(|d| {
+        let libs = users.find(|u| u.0 == d.name).map(|u| u.1) ?? []
+        "\{\"name\":{diag.jstr(d.name)},\"version\":{diag.jstr(package.version_text(d))},\"listed\":{d.listed},\"from\":[{strs(d.by)}],\"caps\":[{strs(d.caps)}],\"libs\":[{strs(libs)}]}"
+    })
+    cx.out.print("\{\"functions\":[" + infos.map(one).join(",") + "],\"embed_roots\":[" + roots.join(",") + "],\"embeds\":[" + f.loaded.embedded.map(emb).join(",") + "],\"grants\":[" + strs(grants) + "],\"packages\":[" + pkgs.join(",") + "]}")
     0
 }
 
@@ -654,6 +659,15 @@ fn caps_of(cx: Ctx, file: Str, all: Bool) -> Int {
     // what limen.toml grants the program, narrowing included: `grant exec=git status|log`
     for (k, v) in f.loaded.manifest.map(|m| m.grants) ?? [] {
         out.print("grant {k}={v}")
+    }
+    // every package in the program, and what limen.toml lets it take
+    let users = caps.c_users(f.loaded.items, f.loaded.packages)
+    for d in f.loaded.manifest.map(|m| m.deps) ?? [] {
+        let version = package.version_text(d)
+        let at = if version == "" { "" } else { " " + version }
+        let from = if d.listed { "" } else { " (from {d.by.join(", ")})" }
+        let libs = users.find(|u| u.0 == d.name).map(|u| "; calls C: " + u.1.join(", ")) ?? ""
+        out.print("package {d.name}{at}{from}: {if d.caps.is_empty() { "no capabilities" } else { d.caps.join(", ") }}{libs}")
     }
     0
 }

@@ -33,7 +33,23 @@
    into the cache and fills it in. *)
 type rev = Tag of string | Commit of string
 type source = Path | Git of string * rev
-type dep = { dname : string; dir : string; caps : string list; dspan : Span.t; source : source }
+
+(* What a line of [dependencies] says, and, once [load] has chosen the
+   packages of a program, one of them: the program's own lines first, then
+   the ones only other packages ask for, by name. Those have [listed] false,
+   their [caps] from the program's [caps] table, and the line of the program
+   that brings them as [dspan]. [by] is the packages that ask for it, and
+   [needs] the names its own limen.toml lists, which its modules may use. *)
+type dep = {
+  dname : string;
+  dir : string;
+  caps : string list;
+  dspan : Span.t;
+  source : source;
+  listed : bool;
+  by : string list;
+  needs : string list;
+}
 (* [grants]: the program's own grants, as (kind, value) pairs written exactly
    like the text after `--grant KIND=`. An fs directory is made absolute
    relative to limen.toml. Only the limen.toml of the program being run is read
@@ -45,7 +61,9 @@ type dep = { dname : string; dir : string; caps : string list; dspan : Span.t; s
 (* [embed]: `roots = [...]`, directories (relative to limen.toml) whose
    files the program may `embed` besides its own package's: each as written,
    the path it names, and where. Only the program's limen.toml can declare
-   them; a dependency that tries is E0321 (Modules.load). *)
+   them; a dependency that tries is E0321. *)
+(* [pkg_caps]: the [caps] table, what the program lets the packages it does
+   not list take, those that its dependencies bring. *)
 type t = {
   pname : string;
   file : string;
@@ -53,6 +71,7 @@ type t = {
   grants : (string * string) list;
   trust : string list;
   embed_roots : (string * string * Span.t) list;
+  pkg_caps : (string * string list * Span.t) list;
 }
 
 let grant_kinds = [ "net"; "fs"; "listen"; "env"; "exec"; "foreign" ]
@@ -86,6 +105,7 @@ let foreign_libs caps =
   | fs -> Some (List.concat_map (fun c -> String.split_on_char ',' (String.sub c 8 (String.length c - 8))) fs)
 
 exception Bad of Span.t * string
+exception Bad_notes of Span.t * string * string list
 
 (* Git URLs we hand to `git clone`. No `-` at the start (it would be read as
    an option) and no `transport::address` forms, which can run commands. *)
@@ -220,67 +240,85 @@ let read file src : table list =
   close ();
   List.rev !tables
 
+(* The capability words of a dependency's `caps`, or of a line of [caps]. *)
+let check_caps name caps sp =
+  List.iter
+    (fun c ->
+      if c = "foreign" then
+        raise (Bad (sp, Printf.sprintf "`caps` cannot grant foreign: calling C is full trust; name the dependency in [trust] instead: foreign = [\"%s\"]" name))
+      else if String.starts_with ~prefix:"foreign=" c then begin
+        if List.exists (fun l -> l = "") (String.split_on_char ',' (String.sub c 8 (String.length c - 8))) then
+          raise (Bad (sp, "`foreign=` names C libraries: \"foreign=z\" or \"foreign=z,sqlite3\""))
+      end
+      else if not (List.mem c cap_grants) then
+        raise (Bad (sp, Printf.sprintf "unknown capability `%s`; use %s" c (String.concat ", " cap_grants))))
+    caps
+
+(* A line of [dependencies], in a limen.toml in [dir]. Of a package's own
+   limen.toml ([~own:false]) only where the dependency comes from counts. *)
+let dependency ?(own = true) dir d v sp : dep =
+  if d = "std" then raise (Bad (sp, "`std` names the standard library; a dependency needs another name"));
+  let fields =
+    match v with
+    | VTable fields -> fields
+    | _ -> raise (Bad (sp, "write a dependency as `name = { path = \"DIR\", caps = [...] }` or `name = { git = \"URL\", tag = \"v1.0.0\" }`"))
+  in
+  let str f = match List.assoc_opt f fields with Some (VStr v) -> Some v | None -> None | Some _ -> raise (Bad (sp, "`" ^ f ^ "` is a string")) in
+  let source, path =
+    match (str "path", str "git", str "tag", str "commit") with
+    | Some p, None, None, None -> (Path, p)
+    | None, Some url, tag, commit ->
+      if not (git_url_ok url) then
+        raise (Bad (sp, "`git` must be an https://, http://, ssh://, git:// or file:// URL, or user@host:path"));
+      let rev =
+        match (tag, commit) with
+        | Some t, None ->
+          if not (tag_ok t) then raise (Bad (sp, "bad tag"));
+          Tag t
+        | None, Some c ->
+          if not (commit_ok c) then
+            raise (Bad (sp, "`commit` is a commit hash in lowercase hex, at least 7 characters"));
+          Commit c
+        | _ -> raise (Bad (sp, "a git dependency needs exactly one of `tag` and `commit`"))
+      in
+      (Git (url, rev), "")
+    | Some _, Some _, _, _ -> raise (Bad (sp, "a dependency has `path` or `git`, not both"))
+    | None, None, _, _ -> raise (Bad (sp, "a dependency needs `path = \"DIR\"` or `git = \"URL\"` with a `tag` or `commit`"))
+    | Some _, None, _, _ -> raise (Bad (sp, "`tag` and `commit` go with `git`, not `path`"))
+  in
+  let caps = if not own then [] else match List.assoc_opt "caps" fields with Some (VArr cs) -> cs | None -> [] | Some _ -> raise (Bad (sp, "`caps` is a list of strings")) in
+  check_caps d caps sp;
+  if own then
+    List.iter
+      (fun (f, _) -> if not (List.mem f [ "path"; "git"; "tag"; "commit"; "caps" ]) then raise (Bad (sp, "unknown dependency field `" ^ f ^ "`")))
+      fields;
+  let path = if source = Path && Filename.is_relative path then Filename.concat dir path else path in
+  { dname = d; dir = path; caps; dspan = sp; source; listed = own; by = []; needs = [] }
+
 let parse file src : t =
   let tables = read file src in
-  let name = ref "" and deps = ref [] and grants = ref [] and trust = ref [] and roots = ref None in
-  let span lo hi = { Span.file; lo; hi } in
+  let name = ref "" and deps = ref [] and grants = ref [] and trust = ref [] and roots = ref None and pkg_caps = ref [] in
   let dir = Filename.dirname file in
   List.iter
     (fun tb ->
       let k = tb.tname in
-      if tb.tarray || (k <> "" && k <> "package" && k <> "dependencies" && k <> "grants" && k <> "trust" && k <> "embed") then
-        raise (Bad (tb.tspan, "unknown table " ^ (if tb.tarray then "[[" ^ k ^ "]]" else "[" ^ k ^ "]") ^ "; limen.toml has [package], [grants], [dependencies], [trust] and [embed]"));
+      if tb.tarray || (k <> "" && k <> "package" && k <> "dependencies" && k <> "grants" && k <> "trust" && k <> "caps" && k <> "embed") then
+        raise (Bad (tb.tspan, "unknown table " ^ (if tb.tarray then "[[" ^ k ^ "]]" else "[" ^ k ^ "]") ^ "; limen.toml has [package], [grants], [dependencies], [caps], [trust] and [embed]"));
       List.iter
         (fun (k, v, sp) ->
           match (tb.tname, k, v) with
           | "package", "name", VStr s -> name := s
           | "package", ("version" | "description"), VStr _ -> ()
           | "package", _, _ -> raise (Bad (sp, "unknown or malformed key in [package]"))
-          | "dependencies", "std", _ -> raise (Bad (sp, "`std` names the standard library; a dependency needs another name"))
-          | "dependencies", d, VTable fields ->
-            let str f = match List.assoc_opt f fields with Some (VStr v) -> Some v | None -> None | Some _ -> raise (Bad (sp, "`" ^ f ^ "` is a string")) in
-            let source, path =
-              match (str "path", str "git", str "tag", str "commit") with
-              | Some p, None, None, None -> (Path, p)
-              | None, Some url, tag, commit ->
-                if not (git_url_ok url) then
-                  raise (Bad (sp, "`git` must be an https://, http://, ssh://, git:// or file:// URL, or user@host:path"));
-                let rev =
-                  match (tag, commit) with
-                  | Some t, None ->
-                    if not (tag_ok t) then raise (Bad (sp, "bad tag"));
-                    Tag t
-                  | None, Some c ->
-                    if not (commit_ok c) then
-                      raise (Bad (sp, "`commit` is a commit hash in lowercase hex, at least 7 characters"));
-                    Commit c
-                  | _ -> raise (Bad (sp, "a git dependency needs exactly one of `tag` and `commit`"))
-                in
-                (Git (url, rev), "")
-              | Some _, Some _, _, _ -> raise (Bad (sp, "a dependency has `path` or `git`, not both"))
-              | None, None, _, _ -> raise (Bad (sp, "a dependency needs `path = \"DIR\"` or `git = \"URL\"` with a `tag` or `commit`"))
-              | Some _, None, _, _ -> raise (Bad (sp, "`tag` and `commit` go with `git`, not `path`"))
-            in
-            let caps = match List.assoc_opt "caps" fields with Some (VArr cs) -> cs | None -> [] | Some _ -> raise (Bad (sp, "`caps` is a list of strings")) in
-            List.iter
-              (fun c ->
-                if c = "foreign" then
-                  raise (Bad (sp, Printf.sprintf "`caps` cannot grant foreign: calling C is full trust; name the dependency in [trust] instead: foreign = [\"%s\"]" d))
-                else if String.starts_with ~prefix:"foreign=" c then begin
-                  if List.exists (fun l -> l = "") (String.split_on_char ',' (String.sub c 8 (String.length c - 8))) then
-                    raise (Bad (sp, "`foreign=` names C libraries: \"foreign=z\" or \"foreign=z,sqlite3\""))
-                end
-                else if not (List.mem c cap_grants) then
-                  raise (Bad (sp, Printf.sprintf "unknown capability `%s`; use %s" c (String.concat ", " cap_grants))))
-              caps;
-            List.iter
-              (fun (f, _) -> if not (List.mem f [ "path"; "git"; "tag"; "commit"; "caps" ]) then raise (Bad (sp, "unknown dependency field `" ^ f ^ "`")))
-              fields;
-            let path = if source = Path && Filename.is_relative path then Filename.concat dir path else path in
+          | "dependencies", d, v ->
+            let dep = dependency dir d v sp in
             if List.exists (fun d' -> d'.dname = d) !deps then raise (Bad (sp, "dependency `" ^ d ^ "` is listed twice"));
-            deps := { dname = d; dir = path; caps; dspan = sp; source } :: !deps
-          | "dependencies", _, _ ->
-            raise (Bad (sp, "write a dependency as `name = { path = \"DIR\", caps = [...] }` or `name = { git = \"URL\", tag = \"v1.0.0\" }`"))
+            deps := dep :: !deps
+          | "caps", n, VArr cs ->
+            check_caps n cs sp;
+            if List.exists (fun (n', _, _) -> n' = n) !pkg_caps then raise (Bad (sp, Printf.sprintf "`%s` is in [caps] twice" n));
+            pkg_caps := (n, cs, sp) :: !pkg_caps
+          | "caps", _, _ -> raise (Bad (sp, "write a line of [caps] as `name = [\"net\", ...]`: what a package that a dependency brings may use"))
           | "grants", g, v ->
             if not (List.mem g grant_kinds) then
               raise
@@ -322,15 +360,15 @@ let parse file src : t =
             roots := Some (List.map (fun r -> (r, (if Filename.is_relative r then Filename.concat dir r else r), sp)) rs)
           | "embed", _, _ ->
             raise (Bad (sp, "[embed] takes `roots = [\"DIR\", ...]`: directories, relative to limen.toml, whose files the program may embed"))
-          | _ -> raise (Bad (sp, "keys belong in [package], [grants], [dependencies], [trust] or [embed]")))
+          | _ -> raise (Bad (sp, "keys belong in [package], [grants], [dependencies], [caps], [trust] or [embed]")))
         tb.keys)
     tables;
   List.iter
-    (fun t ->
-      if not (List.exists (fun d -> d.dname = t) !deps) && file <> "<std>/limen.toml" then
-        raise (Bad (span 0 0, Printf.sprintf "[trust] names `%s`, which is not in [dependencies]" t)))
-    !trust;
-  { pname = !name; file; deps = List.rev !deps; grants = !grants; trust = !trust; embed_roots = Option.value ~default:[] !roots }
+    (fun (n, _, sp) ->
+      if List.exists (fun d -> d.dname = n) !deps then
+        raise (Bad (sp, Printf.sprintf "`%s` is in [dependencies]: write its caps on its line there" n)))
+    !pkg_caps;
+  { pname = !name; file; deps = List.rev !deps; grants = !grants; trust = !trust; embed_roots = Option.value ~default:[] !roots; pkg_caps = List.rev !pkg_caps }
 
 (* The embed roots must be directories, through any links (E0321 at the
    root's line otherwise). *)
@@ -341,13 +379,31 @@ let check_roots (pkg : t) =
         raise (Bad (sp, Printf.sprintf "embed root `%s` is not a directory (looked for %s)" r full)))
     pkg.embed_roots
 
-(* Whether the limen.toml text [src] (at [file]) declares embed roots:
-   the span of its [embed] table. A dependency's limen.toml is otherwise
-   never read, and one that cannot be read declares nothing. *)
-let declares_embed file src =
-  match read file src with
-  | tables -> Option.map (fun tb -> tb.tspan) (List.find_opt (fun tb -> tb.tname = "embed" && not tb.tarray) tables)
-  | exception Bad _ -> None
+(* The [dependencies] of a package's own limen.toml, [src] at [file]. The
+   rest of it counts for nothing in a program that uses the package, so what
+   this compiler does not know there is skipped; only embed roots are refused,
+   since only the program can declare them. *)
+let parse_package name file src : dep list =
+  let tables = read file src in
+  (match List.find_opt (fun tb -> tb.tname = "embed" && not tb.tarray) tables with
+   | Some tb ->
+     raise
+       (Bad_notes
+          ( tb.tspan,
+            Printf.sprintf "dependency `%s` declares embed roots in its limen.toml; only the program's own limen.toml can" name,
+            [ "a dependency embeds only files of its own directory; remove its [embed] table" ] ))
+   | None -> ());
+  List.fold_left
+    (fun deps tb ->
+      if tb.tname <> "dependencies" || tb.tarray then deps
+      else
+        List.fold_left
+          (fun deps (d, v, sp) ->
+            let dep = dependency ~own:false (Filename.dirname file) d v sp in
+            if List.exists (fun d' -> d'.dname = d) deps then raise (Bad (sp, "dependency `" ^ d ^ "` is listed twice"));
+            deps @ [ dep ])
+          deps tb.keys)
+    [] tables
 
 (* limen.toml in the directory of [main] or the nearest parent. *)
 let find main =
@@ -529,58 +585,338 @@ let read_foreign_lock path =
    E0322 (fetch), E0323 (lock). *)
 exception Lock_error of string * Span.t * string * string list
 
-let resolve (pkg : t) : t =
+(* limen.lock with [lines], and the lines for C libraries it has. *)
+let save_lock lock_path lines =
+  let text = String.concat "" (List.map (fun l -> Printf.sprintf "%s %s %s %s %s\n" l.lname l.lurl l.lrev l.lcommit l.lhash) lines) in
+  let keep = List.map (fun (n, ls) -> foreign_line n ls) (read_foreign_lock lock_path) in
+  if not (lines = [] && keep = [] && not (Sys.file_exists lock_path)) then
+    try Out_channel.with_open_bin lock_path (fun oc -> output_string oc (lock_header ^ text ^ String.concat "" keep))
+    with Sys_error m -> raise (Lock_error ("E0323", Span.dummy, "cannot write limen.lock: " ^ m, []))
+
+(* ---------- choosing the packages of a program ---------- *)
+
+(* Who asks for a package: the asker's name ("" the program), its line, and
+   the repository the asker was fetched from with its directory, when it came
+   from git. *)
+type ask = { who : string; line : dep; home : (string * string) option }
+
+let real p = try Unix.realpath p with Unix.Unix_error _ -> p
+
+let same_source a b =
+  match (a.line.source, b.line.source) with
+  | Path, Path -> real a.line.dir = real b.line.dir
+  | x, y -> x = y
+
+let commits_agree a b = String.starts_with ~prefix:a b || String.starts_with ~prefix:b a
+
+(* Whether what [got] names does for someone asking for what [want] names. *)
+let fits want got =
+  match (want.line.source, got.line.source) with
+  | Path, Path -> same_source want got
+  | Git (u, w), Git (v, g) -> (
+    Versions.repository u = Versions.repository v
+    && match (w, g) with Tag a, Tag b -> Versions.compatible a b | Commit a, Commit b -> commits_agree a b | _ -> false)
+  | _ -> false
+
+(* The one of [asks], which are all for one package, that everyone gets: the
+   program's when it names a commit or a directory, else the latest version
+   asked for. With it, whether it does for all of them. *)
+let pick asks =
+  match List.find_opt (fun a -> a.who = "" && match a.line.source with Git (_, Tag _) -> false | _ -> true) asks with
+  | Some a -> (a, true)
+  | None ->
+    let later a b =
+      match (a.line.source, b.line.source) with
+      | Git (_, Tag x), Git (_, Tag y) -> Versions.compare_tags y x > 0
+      | Git (_, Commit x), Git (_, Commit y) -> commits_agree x y && String.length y > String.length x
+      | _ -> false
+    in
+    let best = List.fold_left (fun a b -> if later a b then b else a) (List.hd asks) (List.tl asks) in
+    (best, List.for_all (fun a -> fits a best) asks)
+
+(* A package at the version being considered: where its files are, its line of
+   limen.lock when it comes from git, and what its own limen.toml lists; or
+   what is wrong with it, which matters only if it is the version chosen. *)
+type node = { ndir : string; lock : lock_line option; asks_for : ask list; problem : exn option }
+
+exception Stale
+
+let short c = String.sub c 0 (min 12 (String.length c))
+let source_text = function Path -> "" | Git (_, Tag t) -> t | Git (_, Commit c) -> short c
+let version_text (d : dep) = source_text d.source
+
+(* Choose every package of the program, fetching or finding each git one and
+   checking it against limen.lock, which is then written if it changed (with
+   [write_lock]). Errors carry their code: E0321 (a limen.toml), E0322
+   (fetch), E0323 (lock), E0325 (versions that do not fit), E0326 (a circle).
+
+   Each package gets the latest version anyone asks for. That starts from the
+   program's lines and reads the limen.toml of each package at the version
+   chosen so far, again until nothing changes. The versions in limen.lock are
+   tried first: if they are what this gives, nothing else is fetched.
+   [known]: lines as limen.lock's for packages just fetched, which are not
+   fetched again. *)
+let resolve ?(known = []) (pkg : t) : t =
   let lock_path = Filename.concat (Filename.dirname pkg.file) "limen.lock" in
-  let locked = try read_lock lock_path with Bad (sp, m) -> raise (Lock_error ("E0323", sp, m, [])) in
-  let changed = ref false in
-  let lines = ref [] in
-  let deps =
-    List.map
-      (fun d ->
-        match d.source with
-        | Path -> d
-        | Git (url, rev) ->
-          let fetch_err m = Lock_error ("E0322", d.dspan, Printf.sprintf "cannot fetch dependency `%s`: %s" d.dname m, []) in
-          let line =
-            match List.find_opt (fun l -> l.lname = d.dname && l.lurl = url && l.lrev = rev_text rev) locked with
-            | Some l ->
-              let dir = commit_dir url l.lcommit in
-              (if not (Sys.file_exists dir) then
-                 try
-                   let c = fetch d.dname url (Commit l.lcommit) in
-                   if c <> l.lcommit then raise (Fetch (Printf.sprintf "commit %s from limen.lock resolved to %s" l.lcommit c))
-                 with Fetch m -> raise (fetch_err m));
-              let h = content_hash dir in
-              if h <> l.lhash then
-                raise
-                  (Lock_error
-                     ( "E0323",
-                       d.dspan,
-                       Printf.sprintf "dependency `%s` at %s does not match limen.lock: its files hash to %s, the lock says %s" d.dname
-                         (String.sub l.lcommit 0 (min 12 (String.length l.lcommit))) h l.lhash,
-                       [ "the cached copy at " ^ dir ^ " was changed, or the repository's history was rewritten";
-                         "delete that directory to fetch it again; if it still does not match, do not trust the new contents" ] ));
-              l
-            | None ->
-              let commit = try fetch d.dname url rev with Fetch m -> raise (fetch_err m) in
-              (match rev with
-               | Commit c when not (String.starts_with ~prefix:c commit) -> raise (fetch_err (Printf.sprintf "`%s` resolved to %s" c commit))
-               | _ -> ());
-              changed := true;
-              { lname = d.dname; lurl = url; lrev = rev_text rev; lcommit = commit; lhash = content_hash (commit_dir url commit) }
-          in
-          lines := line :: !lines;
-          { d with dir = commit_dir url line.lcommit })
-      pkg.deps
+  let fail ?(notes = []) code sp m = raise (Lock_error (code, sp, m, notes)) in
+  let locked = try read_lock lock_path with Bad (sp, m) -> fail "E0323" sp m in
+  let in_file = locked in
+  let locked = locked @ known in
+  let own_toml = real pkg.file in
+  (* the span a problem of the package [a] asks for is shown at: the line
+     that asks, in whichever limen.toml *)
+  let locate name (a : ask) =
+    match a.line.source with
+    | Path -> (a.line.dir, None)
+    | Git (url, rev) ->
+      let fetch_err m = Lock_error ("E0322", a.line.dspan, Printf.sprintf "cannot fetch dependency `%s`: %s" name m, []) in
+      let line =
+        match List.find_opt (fun l -> l.lname = name && l.lurl = url && l.lrev = rev_text rev) locked with
+        | Some l ->
+          let dir = commit_dir url l.lcommit in
+          (if not (Sys.file_exists dir) then
+             try
+               let c = fetch name url (Commit l.lcommit) in
+               if c <> l.lcommit then raise (Fetch (Printf.sprintf "commit %s from limen.lock resolved to %s" l.lcommit c))
+             with Fetch m -> raise (fetch_err m));
+          let h = content_hash dir in
+          if h <> l.lhash then
+            fail "E0323" a.line.dspan
+              (Printf.sprintf "dependency `%s` at %s does not match limen.lock: its files hash to %s, the lock says %s" name (short l.lcommit) h l.lhash)
+              ~notes:
+                [ "the cached copy at " ^ dir ^ " was changed, or the repository's history was rewritten";
+                  "delete that directory to fetch it again; if it still does not match, do not trust the new contents" ];
+          l
+        | None ->
+          let commit = try fetch name url rev with Fetch m -> raise (fetch_err m) in
+          (match rev with
+           | Commit c when not (String.starts_with ~prefix:c commit) -> raise (fetch_err (Printf.sprintf "`%s` resolved to %s" c commit))
+           | _ -> ());
+          { lname = name; lurl = url; lrev = rev_text rev; lcommit = commit; lhash = content_hash (commit_dir url commit) }
+      in
+      (commit_dir url line.lcommit, Some line)
   in
-  let lines = List.rev !lines in
-  if !write_lock && (!changed || List.length lines <> List.length locked) then begin
-    let text = String.concat "" (List.map (fun l -> Printf.sprintf "%s %s %s %s %s\n" l.lname l.lurl l.lrev l.lcommit l.lhash) lines) in
-    let keep = List.map (fun (n, ls) -> foreign_line n ls) (read_foreign_lock lock_path) in
-    if not (lines = [] && keep = [] && not (Sys.file_exists lock_path)) then
-      try Out_channel.with_open_bin lock_path (fun oc -> output_string oc (lock_header ^ text ^ String.concat "" keep))
-      with Sys_error m -> raise (Lock_error ("E0323", Span.dummy, "cannot write limen.lock: " ^ m, []))
-  end;
+  (* what a package's own limen.toml lists *)
+  let read_asks name dir home =
+    let toml = Filename.concat dir "limen.toml" in
+    (* a package in the program's own directory has the program's *)
+    if real toml = own_toml then List.map (fun d -> { who = ""; line = d; home = None }) pkg.deps
+    else
+      match In_channel.with_open_bin toml In_channel.input_all with
+      | exception Sys_error _ -> []
+      | src ->
+        List.map
+          (fun line ->
+            (match (home, line.source) with
+             | Some (_, root), Path ->
+               let inside = try String.starts_with ~prefix:(Unix.realpath root ^ "/") (Unix.realpath line.dir ^ "/") with Unix.Unix_error _ -> false in
+               if not inside then
+                 fail "E0321" line.dspan
+                   (Printf.sprintf "package `%s` was fetched with git, and its dependency `%s` is not a directory of its repository" name line.dname)
+                   ~notes:[ "`path` there names a directory on the disk of whoever wrote the package; give it as `git`, with a `tag`" ]
+             | Some (url, _), Git (u, _) when String.starts_with ~prefix:"file://" u && not (String.starts_with ~prefix:"file://" url) ->
+               fail "E0321" line.dspan
+                 (Printf.sprintf "package `%s` was fetched from another host, and cannot ask for `%s` at a file:// URL" name line.dname)
+             | _ -> ());
+            { who = name; line; home })
+          (try parse_package name toml src with
+           | Bad (sp, m) -> fail "E0321" sp m
+           | Bad_notes (sp, m, notes) -> fail "E0321" sp m ~notes)
+  in
+  let nodes : (string * source * string, node) Hashtbl.t = Hashtbl.create 8 in
+  let node name (a : ask) =
+    let key = (name, a.line.source, a.line.dir) in
+    match Hashtbl.find_opt nodes key with
+    | Some n -> n
+    | None ->
+      let n =
+        match locate name a with
+        | exception (Lock_error _ as e) -> { ndir = ""; lock = None; asks_for = []; problem = Some e }
+        | dir, lock -> (
+          let home = match a.line.source with Git (url, _) -> Some (url, dir) | Path -> a.home in
+          match read_asks name dir home with
+          | exception (Lock_error _ as e) -> { ndir = dir; lock; asks_for = []; problem = Some e }
+          | asks_for -> { ndir = dir; lock; asks_for; problem = None })
+      in
+      Hashtbl.replace nodes key n;
+      n
+  in
+  let program = List.map (fun line -> { who = ""; line; home = None }) pkg.deps in
+  (* one round: every package reached from the program at the versions
+     [chosen] gives, in the order reached, each with who asks for it *)
+  let round chosen =
+    let asks : (string * ask list) list ref = ref [] in
+    let order = ref [] in
+    let asked n = Option.value ~default:[] (List.assoc_opt n !asks) in
+    let rec go = function
+      | [] -> ()
+      | batch ->
+        List.iter (fun a -> let n = a.line.dname in asks := (n, asked n @ [ a ]) :: List.remove_assoc n !asks) batch;
+        let fresh = List.sort_uniq compare (List.filter (fun n -> not (List.mem n !order)) (List.map (fun a -> a.line.dname) batch)) in
+        order := !order @ fresh;
+        go
+          (List.concat_map
+             (fun n ->
+               let a = chosen n (asked n) in
+               List.filter (fun x -> x.who <> "") (node n a).asks_for)
+             fresh)
+    in
+    go program;
+    List.map (fun n -> (n, asked n)) !order
+  in
+  let settled chosen state = List.for_all (fun (n, asks) -> match List.assoc_opt n chosen with Some c -> same_source c (fst (pick asks)) | None -> false) state in
+  let picks state = List.map (fun (n, asks) -> (n, fst (pick asks))) state in
+  (* what limen.lock has, when it has every package and still fits *)
+  let from_lock () =
+    let at_lock n asks =
+      let best = fst (pick asks) in
+      match best.line.source with
+      | Path -> best
+      | Git _ -> (
+        match List.find_opt (fun l -> l.lname = n) locked with
+        | None -> raise Stale
+        | Some l ->
+          let rev = match String.index_opt l.lrev ':' with
+            | Some i when String.sub l.lrev 0 i = "tag" -> Tag (String.sub l.lrev (i + 1) (String.length l.lrev - i - 1))
+            | Some i -> Commit (String.sub l.lrev (i + 1) (String.length l.lrev - i - 1))
+            | None -> raise Stale
+          in
+          let a = { best with line = { best.line with source = Git (l.lurl, rev) } } in
+          if fits best a then a else raise Stale)
+    in
+    let seen = ref [] in
+    match round (fun n asks -> let a = at_lock n asks in seen := (n, a) :: !seen; a) with
+    | state -> if settled !seen state then Some state else None
+    | exception Stale -> None
+  in
+  let rec from_program chosen k =
+    let seen = ref [] in
+    let state = round (fun n asks -> let a = match List.assoc_opt n chosen with Some a -> a | None -> fst (pick asks) in seen := (n, a) :: !seen; a) in
+    if settled !seen state then Ok state else if k = 0 then Error state else from_program (picks state) (k - 1)
+  in
+  let state, settled = match from_lock () with Some s -> (s, true) | None -> ( match from_program [] 100 with Ok s -> (s, true) | Error s -> (s, false)) in
+  let chosen = picks state in
+  let version n = match List.assoc_opt n chosen with Some a -> version_text a.line | None -> "" in
+  let named n = match version n with "" -> n | v -> n ^ " " ^ v in
+  (* who leads to package [n]: the first to ask for it, who first asked for
+     that one, and so on up to a package the program lists *)
+  let rec up n seen =
+    let asks = List.assoc n state in
+    if List.mem n seen || List.exists (fun a -> a.who = "") asks then [ n ] else n :: up (List.hd asks).who (n :: seen)
+  in
+  let top n = List.nth (up n []) (List.length (up n []) - 1) in
+  let span_of n = match List.find_opt (fun d -> d.dname = top n) pkg.deps with Some d -> d.dspan | None -> Span.dummy in
+  let quoted ns = List.map (fun n -> "`" ^ n ^ "`") ns in
+  List.iter
+    (fun (n, asks) ->
+      let best, ok = pick asks in
+      if not ok then begin
+        let what (a : ask) =
+          match a.line.source with
+          | Path -> Printf.sprintf "%s in the directory %s" n a.line.dir
+          | Git (_, Tag t) -> n ^ " " ^ t
+          | Git (_, Commit c) -> Printf.sprintf "%s at commit %s" n (short c)
+        in
+        let one_source =
+          List.for_all
+            (fun (a : ask) ->
+              match (a.line.source, best.line.source) with
+              | Git (u, _), Git (v, _) -> Versions.repository u = Versions.repository v
+              | Path, Path -> same_source a best
+              | _ -> false)
+            asks
+        in
+        let from (a : ask) = if one_source then "" else match a.line.source with Git (u, _) -> " from " ^ u | Path -> "" in
+        let chain (a : ask) =
+          if a.who = "" then Printf.sprintf "limen.toml asks for %s%s" (what a) (from a)
+          else
+            match up a.who [] with
+            | [] | [ _ ] -> Printf.sprintf "%s asks for %s%s" (named a.who) (what a) (from a)
+            | _ :: above -> Printf.sprintf "%s (brought by %s) asks for %s%s" (named a.who) (String.concat ", brought by " (List.map named above)) (what a) (from a)
+        in
+        let tops = List.fold_left (fun acc (a : ask) -> let t = if a.who = "" then n else top a.who in if List.mem t acc then acc else acc @ [ t ]) [] asks in
+        let pin =
+          match best.line.source with
+          | Path -> Printf.sprintf "%s = { path = \"%s\" }" n best.line.dir
+          | Git (u, _) -> Printf.sprintf "%s = { git = \"%s\", commit = \"%s\" }" n u (match (node n best).lock with Some l -> l.lcommit | None -> "...")
+        in
+        fail "E0325" (match List.hd asks with { who = ""; line; _ } -> line.dspan | a -> span_of a.who)
+          (if one_source then Printf.sprintf "two versions of `%s` are needed, and they are not compatible" n
+           else Printf.sprintf "two different packages named `%s` are needed, and a program has one package of each name" n)
+          ~notes:
+            (List.map chain asks
+            @ [ Printf.sprintf "a program has one version of each package: try %s, or choose one for everybody in limen.toml: %s"
+                  (match tops with [ t ] -> Printf.sprintf "another version of `%s`" t | ts -> Printf.sprintf "versions of %s that agree" (String.concat " and " (quoted ts)))
+                  pin ])
+      end)
+    state;
+  let problem (n, a) = match (node n a).problem with Some e -> raise e | None -> () in
+  List.iter problem chosen;
+  (* who needs whom, and a circle of them *)
+  let needs n = List.map (fun a -> a.line.dname) (List.filter (fun x -> x.who <> "") (node n (List.assoc n chosen)).asks_for) in
+  let circle ns =
+    let first = List.hd ns in
+    fail "E0326" (span_of first)
+      (Printf.sprintf "packages depend on each other in a circle: %s" (String.concat " needs " (quoted (ns @ [ first ]))))
+      ~notes:[ "a package can only use packages that do not need it: move what they share into a package of its own" ]
+  in
+  let finished = ref [] in
+  let rec walk path n =
+    if not (List.mem n !finished) then begin
+      let rec from = function [] -> None | x :: _ as l when x = n -> Some l | _ :: l -> from l in
+      (match from (List.rev path) with Some ns -> circle ns | None -> ());
+      List.iter (walk (n :: path)) (needs n);
+      finished := n :: !finished
+    end
+  in
+  List.iter (fun (n, _) -> walk [] n) chosen;
+  if not settled then
+    fail "E0326"
+      (match pkg.deps with d :: _ -> d.dspan | [] -> Span.dummy)
+      "the versions of the packages do not settle: each choice changes what the others ask for"
+      ~notes:[ "choose the version of one of them in limen.toml, with `commit`" ];
+  (* the packages: the program's own lines, then the others by name *)
+  let package n (a : ask) =
+    let nd = node n a in
+    let asks = List.assoc n state in
+    let by = List.sort_uniq compare (List.filter (( <> ) "") (List.map (fun x -> x.who) asks)) in
+    let mine = List.find_opt (fun d -> d.dname = n) pkg.deps in
+    let caps = match mine with Some d -> d.caps | None -> ( match List.find_opt (fun (m, _, _) -> m = n) pkg.pkg_caps with Some (_, cs, _) -> cs | None -> []) in
+    { dname = n; dir = nd.ndir; caps; source = a.line.source; by; listed = mine <> None;
+      dspan = (match mine with Some d -> d.dspan | None -> span_of n);
+      needs = List.map (fun a -> a.line.dname) nd.asks_for }
+  in
+  let others = List.sort compare (List.filter (fun n -> not (List.exists (fun d -> d.dname = n) pkg.deps)) (List.map fst chosen)) in
+  let deps = List.map (fun n -> package n (List.assoc n chosen)) (List.map (fun d -> d.dname) pkg.deps @ others) in
+  (* a permission nobody holds would go to the next package of that name *)
+  List.iter
+    (fun (n, _, sp) ->
+      if not (List.mem n others) then
+        fail "E0321" sp (Printf.sprintf "[caps] names `%s`, which no dependency brings" n) ~notes:[ "delete the line: it would grant the next package of that name" ])
+    pkg.pkg_caps;
+  List.iter
+    (fun n ->
+      if not (List.mem_assoc n chosen) then
+        fail "E0321" { Span.file = pkg.file; lo = 0; hi = 0 } (Printf.sprintf "[trust] names `%s`, which is not in [dependencies] and which no dependency brings" n))
+    pkg.trust;
+  let lines = List.filter_map (fun d -> (node d.dname (List.assoc d.dname chosen)).lock) deps in
+  (* a package the program does not list keeps the repository it had *)
+  List.iter
+    (fun d ->
+      match List.find_opt (fun l -> l.lname = d.dname) in_file with
+      | Some l when not d.listed ->
+        let now = match d.source with Git (u, _) -> u | Path -> d.dir in
+        if d.source = Path || Versions.repository now <> Versions.repository l.lurl then
+          fail "E0323" d.dspan
+            (Printf.sprintf "package `%s`, which %s, now comes from %s; limen.lock has it from %s" d.dname
+               (match d.by with [ b ] -> Printf.sprintf "`%s` brings" b | bs -> String.concat " and " (quoted bs) ^ " bring")
+               now l.lurl)
+            ~notes:
+              [ Printf.sprintf "what limen.toml lets `%s` do would go to other code: look at it first" d.dname;
+                Printf.sprintf "then delete the line `%s ...` from limen.lock" d.dname ]
+      | _ -> ())
+    deps;
+  if !write_lock && List.sort compare lines <> List.sort compare in_file then save_lock lock_path lines;
   { pkg with deps }
 
 (* Load the package around [main]: Ok None when there is no limen.toml. *)
@@ -603,6 +939,11 @@ let load main : (t option, Diag.t) result =
 let std_file = "<std>/limen.toml"
 let std_manifest = lazy (parse std_file Std_text.manifest)
 
+(* A dependency in a message: one the program does not list, with who does. *)
+let who (d : dep) =
+  if d.listed then Printf.sprintf "dependency `%s`" d.dname
+  else Printf.sprintf "package `%s`, which %s%s," d.dname (String.concat " and " (List.map (fun b -> "`" ^ b ^ "`") d.by)) (match d.by with [ _ ] -> " brings" | _ -> " bring")
+
 (* E0320: every function of a dependency may only take capabilities its
    package was granted. [module_pkg] maps a module name to its dependency.
    With [~std], [pkg] is the standard library's manifest and a module it does
@@ -620,7 +961,7 @@ let enforce ?(std = false) (pkg : t) (module_pkg : (string * string) list) (info
           let d =
             match List.find_opt (fun d -> d.dname = dn) pkg.deps with
             | Some d -> d
-            | None -> { dname = dn; dir = ""; caps = []; dspan = Span.dummy; source = Path }
+            | None -> { dname = dn; dir = ""; caps = []; dspan = Span.dummy; source = Path; listed = true; by = []; needs = [] }
           in
           let allowed (c : Types.cap) =
             match c with
@@ -644,7 +985,7 @@ let enforce ?(std = false) (pkg : t) (module_pkg : (string * string) list) (info
                 Some
                   (Diag.make "E0320" d.dspan
                      (if std then Printf.sprintf "standard library module `%s` calls C library `%s`, which %s does not declare" dn l std_file
-                      else Printf.sprintf "dependency `%s` calls C library `%s`, which limen.toml does not grant it" dn l)
+                      else Printf.sprintf "%s calls C library `%s`, which limen.toml does not grant it" (who d) l)
                      ~notes:
                        [ Printf.sprintf "`%s` reaches `%s` (%s)" i.name l (where i.span);
                          Printf.sprintf "its caps allow C libraries %s; to allow this one, add \"foreign=%s\" to them" (String.concat ", " ok) l ]))
@@ -663,12 +1004,14 @@ let enforce ?(std = false) (pkg : t) (module_pkg : (string * string) list) (info
             else
             Some
               (Diag.make "E0320" d.dspan
-                 (Printf.sprintf "dependency `%s` uses capability `%s`, which limen.toml does not grant it" dn (Types.cap_name c))
+                 (Printf.sprintf "%s uses capability `%s`, which limen.toml does not grant it" (who d) (Types.cap_name c))
                  ~notes:
                    [ Printf.sprintf "`%s` takes `%s`%s (%s)" i.name (Types.cap_name c) (through c) (let l, _ = Source.line_col i.span.file i.span.lo in Printf.sprintf "%s:%d" i.span.file l);
                      (if c = Types.Root then "a dependency can never take Root: pass it the narrower capability it needs"
                       else if c = Types.Foreign then
                         Printf.sprintf "calling C is full trust: if you trust `%s` with everything the program can do, add [trust] foreign = [\"%s\"] to limen.toml" dn dn
+                      else if not d.listed then
+                        Printf.sprintf "to allow it, add to limen.toml: [caps] %s = [%s]" dn (String.concat ", " (List.map (fun c -> "\"" ^ c ^ "\"") d.caps @ [ need ]))
                       else Printf.sprintf "to allow it, add %s to its caps" need) ]))))
     infos
 

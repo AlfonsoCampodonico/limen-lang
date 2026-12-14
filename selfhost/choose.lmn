@@ -1,0 +1,561 @@
+// Choosing the packages of a program, as src/package.ml's `resolve` does:
+// those its limen.toml lists and those that they bring, each package at one
+// version, the latest anyone asks for (selfhost/versions.lmn says which
+// versions do for whom). That starts from the program's lines and reads the
+// limen.toml of each package at the version chosen so far, again until
+// nothing changes. The versions in limen.lock are tried first: if they are
+// what this gives, nothing else is fetched.
+//
+// Errors are E0321 (a limen.toml), E0322 (fetch), E0323 (lock), E0325
+// (versions that do not fit) and E0326 (a circle), with the OCaml messages.
+use ast
+use diag
+use disk
+use gitdeps
+use package
+use paths
+use versions
+
+// The program's manifest with every package in `deps`, and what finding
+// them asked of the disk besides the files read, which are in `files`.
+pub struct Chosen {
+    manifest: package.Manifest,
+    files: List[diag.Source],
+    // each package's limen.toml that is not there
+    missing: List[Str],
+    // each limen.toml asked whether it is the program's own, and the answer
+    same: List[(Str, Bool)],
+}
+
+// Who asks for a package: the asker's name ("" the program), its line, and
+// the repository the asker was fetched from with its directory, when it came
+// from git.
+struct Ask {
+    who: Str,
+    line: package.Dep,
+    home: Option[(Str, Str)],
+}
+
+// A package at the version being considered: where its files are, its line
+// of limen.lock when it comes from git, and what its own limen.toml lists;
+// or what is wrong with it, which matters only if it is the version chosen.
+struct Node {
+    dir: Str,
+    lock: Option[gitdeps.Line],
+    asks: List[Ask],
+    problem: Option[diag.Diag],
+}
+
+struct Setup {
+    git: Option[gitdeps.Git],
+    place: disk.Place,
+    manifest: package.Manifest,
+    locked: List[gitdeps.Line],
+}
+
+struct Seen {
+    nodes: Map[Str, Node],
+    files: List[diag.Source],
+    missing: List[Str],
+    same: List[(Str, Bool)],
+}
+
+// Every package reached, in the order reached, with who asks for it.
+type State = List[(Str, List[Ask])]
+
+fn short(c: Str) -> Str {
+    c.slice(0, c.len().min(12))
+}
+
+// A directory's path through any links, or as it is when it is not there.
+fn real(fs: Fs, place: disk.Place, dir: Str) -> Option[Str] {
+    if !fs.is_dir(place.locate(dir)) {
+        return None
+    }
+    match fs.full_path(place.locate(paths.concat(dir, "x"))) {
+        Ok(p) => Some(paths.dirname(p)),
+        Err(_) => None,
+    }
+}
+
+fn same_dir(fs: Fs, place: disk.Place, a: Str, b: Str) -> Bool {
+    a == b || (real(fs, place, a) ?? a) == (real(fs, place, b) ?? b)
+}
+
+fn same_source(fs: Fs, cx: Setup, a: Ask, b: Ask) -> Bool {
+    match (a.line.git, b.line.git) {
+        (None, None) => same_dir(fs, cx.place, a.line.dir, b.line.dir),
+        (Some(x), Some(y)) => x.url == y.url && x.rev == y.rev,
+        _ => false,
+    }
+}
+
+fn commits_agree(a: Str, b: Str) -> Bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+// Whether what `got` names does for someone asking for what `want` names.
+fn fits(fs: Fs, cx: Setup, want: Ask, got: Ask) -> Bool {
+    match (want.line.git, got.line.git) {
+        (Some(w), Some(g)) => versions.repository(w.url) == versions.repository(g.url) && match (w.source(), g.source()) {
+            (Tag(a), Tag(b)) => versions.compatible(a, b),
+            (Commit(a), Commit(b)) => commits_agree(a, b),
+            _ => false,
+        },
+        (None, None) => same_source(fs, cx, want, got),
+        _ => false,
+    }
+}
+
+// The one of `asks`, which are all for one package, that everyone gets: the
+// program's when it names a commit or a directory, else the latest version
+// asked for. With it, whether it does for all of them.
+fn pick(fs: Fs, cx: Setup, asks: List[Ask]) -> (Ask, Bool) {
+    let decides = |a: Ask| a.who == "" && match a.line.git {
+        Some(g) => !g.rev.starts_with("tag:"),
+        None => true,
+    }
+    match asks.find(decides) {
+        Some(a) => {
+            return (a, true)
+        },
+        None => {},
+    }
+    let mut best = asks[0]
+    for a in asks.skip(1) {
+        let later = match (best.line.git, a.line.git) {
+            (Some(x), Some(y)) => match (x.source(), y.source()) {
+                (Tag(s), Tag(t)) => versions.compare_tags(t, s) > 0,
+                (Commit(c), Commit(d)) => commits_agree(c, d) && d.len() > c.len(),
+                _ => false,
+            },
+            _ => false,
+        }
+        if later {
+            best = a
+        }
+    }
+    let chosen = best
+    (chosen, asks.all(|a| fits(fs, cx, a, chosen)))
+}
+
+// Where the package `name` is that `a` asks for, fetched if need be, and its
+// line of limen.lock.
+fn locate(fs: Fs, cx: Setup, name: Str, a: Ask) -> Result[(Str, Option[gitdeps.Line]), diag.Diag] {
+    let g = match a.line.git {
+        Some(g) => g,
+        None => {
+            return Ok((a.line.dir, None))
+        },
+    }
+    let span = a.line.span
+    let fetch_err = |msg: Str| diag.error("E0322", span, "cannot fetch dependency `{name}`: {msg}")
+    let git = match cx.git {
+        Some(git) => git,
+        None => {
+            return Err(fetch_err("this loader does not fetch git dependencies"))
+        },
+    }
+    let place = cx.place
+    match cx.locked.find(|l| l.name == name && l.url == g.url && l.rev == g.rev) {
+        Some(l) => {
+            let dir = git.commit_dir(g.url, l.commit)
+            if !fs.exists(place.locate(dir)) {
+                let c = git.fetch_for(fs, place, name, g.url, "commit:" + l.commit).map_error(|m| fetch_err(m))?
+                if c != l.commit {
+                    return Err(fetch_err("commit {l.commit} from limen.lock resolved to {c}"))
+                }
+            }
+            let h = gitdeps.content_hash(fs, place.locate(dir)).map_error(|m| fetch_err(m))?
+            if h != l.hash {
+                return Err(diag.error("E0323", span, "dependency `{name}` at {short(l.commit)} does not match limen.lock: its files hash to {h}, the lock says {l.hash}").note("the cached copy at {dir} was changed, or the repository's history was rewritten").note("delete that directory to fetch it again; if it still does not match, do not trust the new contents"))
+            }
+            Ok((dir, Some(l)))
+        },
+        None => {
+            let commit = git.fetch_for(fs, place, name, g.url, g.rev).map_error(|m| fetch_err(m))?
+            match g.source() {
+                Commit(c) if !commit.starts_with(c) => {
+                    return Err(fetch_err("`{c}` resolved to {commit}"))
+                },
+                _ => {},
+            }
+            let dir = git.commit_dir(g.url, commit)
+            let hash = gitdeps.content_hash(fs, place.locate(dir)).map_error(|m| fetch_err(m))?
+            Ok((dir, Some(gitdeps.Line { name, url: g.url, rev: g.rev, commit, hash })))
+        },
+    }
+}
+
+// What the limen.toml of package `name`, in `dir`, lists.
+fn read_asks(fs: Fs, cx: Setup, mut seen: Seen, name: Str, dir: Str, home: Option[(Str, Str)]) -> Result[List[Ask], diag.Diag] {
+    let place = cx.place
+    let toml = paths.concat(dir, "limen.toml")
+    let there = fs.exists(place.locate(toml))
+    let own = there && match (fs.full_path(place.locate(toml)), fs.full_path(place.locate(cx.manifest.path))) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+    seen.same.push((toml, own))
+    if own {
+        // a package in the program's own directory has the program's
+        return Ok(cx.manifest.deps.map(|line| Ask { who: "", line, home: None }))
+    }
+    let src = match fs.read(place.locate(toml)) {
+        Ok(src) => src,
+        Err(_) => {
+            seen.missing.push(toml)
+            return Ok([])
+        },
+    }
+    let file = seen.files.len()
+    seen.files.push(diag.Source { path: toml, text: src })
+    let lines = package.parse_package(name, file, toml, src)?
+    for line in lines {
+        match (home, line.git) {
+            (Some((_, root)), None) => {
+                let inside = match (real(fs, place, root), real(fs, place, line.dir)) {
+                    (Some(r), Some(d)) => (d + "/").starts_with(r + "/"),
+                    _ => false,
+                }
+                if !inside {
+                    return Err(diag.error("E0321", line.span, "package `{name}` was fetched with git, and its dependency `{line.name}` is not a directory of its repository").note("`path` there names a directory on the disk of whoever wrote the package; give it as `git`, with a `tag`"))
+                }
+            },
+            (Some((url, _)), Some(g)) => {
+                if g.url.starts_with("file://") && !url.starts_with("file://") {
+                    return Err(diag.error("E0321", line.span, "package `{name}` was fetched from another host, and cannot ask for `{line.name}` at a file:// URL"))
+                }
+            },
+            _ => {},
+        }
+    }
+    Ok(lines.map(|line| Ask { who: name, line, home }))
+}
+
+fn node(fs: Fs, cx: Setup, mut seen: Seen, name: Str, a: Ask) -> Node {
+    let key = name + "\0" + a.line.dir + "\0" + (a.line.git.map(|g| g.url + " " + g.rev) ?? "")
+    match seen.nodes.get(key) {
+        Some(n) => {
+            return n
+        },
+        None => {},
+    }
+    let n = match locate(fs, cx, name, a) {
+        Err(d) => Node { dir: "", lock: None, asks: [], problem: Some(d) },
+        Ok((dir, lock)) => {
+            let home = match a.line.git {
+                Some(g) => Some((g.url, dir)),
+                None => a.home,
+            }
+            match read_asks(fs, cx, mut seen, name, dir, home) {
+                Ok(asks) => Node { dir, lock, asks, problem: None },
+                Err(d) => Node { dir, lock, asks: [], problem: Some(d) },
+            }
+        },
+    }
+    seen.nodes[key] = n
+    n
+}
+
+// The line of limen.lock for `name`, as what is asked for, when it still
+// does for the latest version anyone asks for; None when it does not.
+fn at_lock(fs: Fs, cx: Setup, name: Str, asks: List[Ask]) -> Option[Ask] {
+    let best = pick(fs, cx, asks).0
+    if best.line.git.is_none() {
+        return Some(best)
+    }
+    let l = cx.locked.find(|l| l.name == name)?
+    if !l.rev.contains(":") {
+        return None
+    }
+    let a = { best with line: { best.line with git: Some(package.Git { url: l.url, rev: l.rev }) } }
+    if fits(fs, cx, best, a) { Some(a) } else { None }
+}
+
+// One round: every package reached from the program at the versions `chosen`
+// has (the pick of who asks so far for one it has not), and whether that is
+// what the round gives. With `from_lock` the versions are limen.lock's, and
+// None means it has not all of them, or that one no longer fits.
+fn round(fs: Fs, cx: Setup, mut seen: Seen, chosen: Map[Str, Ask], from_lock: Bool) -> Option[(State, Bool)] {
+    let mut asks: Map[Str, List[Ask]] = map()
+    let mut order: List[Str] = []
+    let mut used: Map[Str, Ask] = map()
+    let mut batch = cx.manifest.deps.map(|line| Ask { who: "", line, home: None })
+    while !batch.is_empty() {
+        let mut fresh: List[Str] = []
+        for a in batch {
+            let n = a.line.name
+            asks[n] = (asks.get(n) ?? []) + [a]
+            if !order.contains(n) && !fresh.contains(n) {
+                fresh.push(n)
+            }
+        }
+        fresh = fresh.sort()
+        order = order + fresh
+        let mut next: List[Ask] = []
+        for n in fresh {
+            let for_it = asks.get(n) ?? []
+            let a = if from_lock { at_lock(fs, cx, n, for_it)? } else { chosen.get(n) ?? pick(fs, cx, for_it).0 }
+            used[n] = a
+            next = next + node(fs, cx, mut seen, n, a).asks.filter(|x| x.who != "")
+        }
+        batch = next
+    }
+    let state = order.map(|n| (n, asks.get(n) ?? []))
+    let settled = state.all(|s| match used.get(s.0) {
+        Some(a) => same_source(fs, cx, a, pick(fs, cx, s.1).0),
+        None => false,
+    })
+    Some((state, settled))
+}
+
+fn quoted(names: List[Str]) -> List[Str] {
+    names.map(|n| "`" + n + "`")
+}
+
+fn asks_of(state: State, n: Str) -> List[Ask] {
+    state.find(|s| s.0 == n).map(|s| s.1) ?? []
+}
+
+// Who leads to package `n`: the first to ask for it, who first asked for
+// that one, and so on up to a package the program lists.
+fn up(state: State, n: Str) -> List[Str] {
+    let mut chain = [n]
+    let mut at = n
+    while true {
+        let asks = asks_of(state, at)
+        if asks.is_empty() || asks.any(|a| a.who == "") {
+            return chain
+        }
+        at = asks[0].who
+        if chain.contains(at) {
+            return chain + [at]
+        }
+        chain.push(at)
+    }
+    chain
+}
+
+// The line of the program's limen.toml that leads to package `n`.
+fn span_of(m: package.Manifest, state: State, n: Str) -> ast.Span {
+    let chain = up(state, n)
+    let top = chain[chain.len() - 1]
+    m.deps.find(|d| d.name == top).map(|d| d.span) ?? diag.nowhere()
+}
+
+fn named(d: package.Dep) -> Str {
+    let v = package.version_text(d)
+    if v == "" { d.name } else { d.name + " " + v }
+}
+
+// E0325: nothing does for everyone who asks for `n`.
+fn conflict(fs: Fs, cx: Setup, mut seen: Seen, state: State, n: Str, asks: List[Ask], best: Ask) -> diag.Diag {
+    let version = |name: Str| match asks_of(state, name) {
+        [] => name,
+        asks => named({ pick(fs, cx, asks).0.line with name }),
+    }
+    let one_source = asks.all(|a| match (a.line.git, best.line.git) {
+        (Some(x), Some(y)) => versions.repository(x.url) == versions.repository(y.url),
+        (None, None) => same_source(fs, cx, a, best),
+        _ => false,
+    })
+    let what = |a: Ask| {
+        let from = match a.line.git {
+            Some(g) if !one_source => " from " + g.url,
+            _ => "",
+        }
+        match a.line.git {
+            None => "{n} in the directory {a.line.dir}",
+            Some(g) => match g.source() {
+                Tag(t) => "{n} {t}{from}",
+                Commit(c) => "{n} at commit {short(c)}{from}",
+            },
+        }
+    }
+    let mut d = diag.error("E0325", if asks[0].who == "" { asks[0].line.span } else { span_of(cx.manifest, state, asks[0].who) }, if one_source { "two versions of `{n}` are needed, and they are not compatible" } else { "two different packages named `{n}` are needed, and a program has one package of each name" })
+    let mut tops: List[Str] = []
+    for a in asks {
+        let chain = if a.who == "" { [n] } else { up(state, a.who) }
+        let top = chain[chain.len() - 1]
+        if !tops.contains(top) {
+            tops.push(top)
+        }
+        d = d.note(if a.who == "" {
+            "limen.toml asks for {what(a)}"
+        } else if chain.len() == 1 {
+            "{version(a.who)} asks for {what(a)}"
+        } else {
+            "{version(a.who)} (brought by {chain.skip(1).map(version).join(", brought by ")}) asks for {what(a)}"
+        })
+    }
+    let pin = match best.line.git {
+        None => "{n} = \{ path = \"{best.line.dir}\" \}",
+        Some(g) => "{n} = \{ git = \"{g.url}\", commit = \"{node(fs, cx, mut seen, n, best).lock.map(|l| l.commit) ?? "..."}\" \}",
+    }
+    let others = match tops {
+        [t] => "another version of `{t}`",
+        ts => "versions of {quoted(ts).join(" and ")} that agree",
+    }
+    d.note("a program has one version of each package: try {others}, or choose one for everybody in limen.toml: {pin}")
+}
+
+// A circle of packages that need each other, reached from `n`.
+fn circle(needs: Map[Str, List[Str]], path: List[Str], n: Str, mut finished: List[Str]) -> Option[List[Str]] {
+    if finished.contains(n) {
+        return None
+    }
+    if path.contains(n) {
+        return Some(path.skip_while(|p| p != n))
+    }
+    for m in needs.get(n) ?? [] {
+        match circle(needs, path + [n], m, mut finished) {
+            Some(c) => {
+                return Some(c)
+            },
+            None => {},
+        }
+    }
+    finished.push(n)
+    None
+}
+
+// Choose the packages of `m`. `known` has lines as limen.lock's for packages
+// just fetched, which are not fetched again. On a problem, the files with the
+// ones read added.
+pub fn resolve(git: Option[gitdeps.Git], fs: Fs, place: disk.Place, m: package.Manifest, files: List[diag.Source], known: List[gitdeps.Line]) -> Result[Chosen, (List[diag.Source], diag.Diag)] {
+    let lock_path = paths.concat(paths.dirname(m.path), "limen.lock")
+    let in_fs = place.locate(lock_path)
+    let exists = fs.exists(in_fs)
+    let text = if exists { fs.read(in_fs) ?? "" } else { "" }
+    let in_file = match gitdeps.read_lock(text, files.len()) {
+        Ok(ls) => ls,
+        Err(d) => {
+            return Err((files + [diag.Source { path: lock_path, text }], d))
+        },
+    }
+    let cx = Setup { git, place, manifest: m, locked: in_file + known }
+    let mut seen = Seen { nodes: map(), files, missing: [], same: [] }
+    let picks = |state: State| {
+        let mut out: Map[Str, Ask] = map()
+        for (n, asks) in state {
+            out[n] = pick(fs, cx, asks).0
+        }
+        out
+    }
+    let nothing: Map[Str, Ask] = map()
+    let mut found = round(fs, cx, mut seen, nothing, true)
+    let fits_lock = match found {
+        Some((_, settled)) => settled,
+        None => false,
+    }
+    if !fits_lock {
+        let mut chosen = nothing
+        for _ in 0..<101 {
+            found = round(fs, cx, mut seen, chosen, false)
+            match found {
+                Some((state, false)) => {
+                    chosen = picks(state)
+                },
+                _ => {
+                    break
+                },
+            }
+        }
+    }
+    let (state, settled) = found ?? ([], true)
+    let chosen = picks(state)
+    for (n, asks) in state {
+        let (best, ok) = pick(fs, cx, asks)
+        if !ok {
+            let d = conflict(fs, cx, mut seen, state, n, asks, best)
+            return Err((seen.files, d))
+        }
+    }
+    let mut needs: Map[Str, List[Str]] = map()
+    for (n, asks) in state {
+        let nd = node(fs, cx, mut seen, n, pick(fs, cx, asks).0)
+        match nd.problem {
+            Some(d) => {
+                return Err((seen.files, d))
+            },
+            None => {},
+        }
+        needs[n] = nd.asks.filter(|a| a.who != "").map(|a| a.line.name)
+    }
+    let mut finished: List[Str] = []
+    for (n, _) in state {
+        match circle(needs, [], n, mut finished) {
+            Some(c) => {
+                let d = diag.error("E0326", span_of(m, state, c[0]), "packages depend on each other in a circle: {quoted(c + [c[0]]).join(" needs ")}").note("a package can only use packages that do not need it: move what they share into a package of its own")
+                return Err((seen.files, d))
+            },
+            None => {},
+        }
+    }
+    if !settled {
+        let span = m.deps.get(0).map(|d| d.span) ?? diag.nowhere()
+        return Err((seen.files, diag.error("E0326", span, "the versions of the packages do not settle: each choice changes what the others ask for").note("choose the version of one of them in limen.toml, with `commit`")))
+    }
+    // the packages: the program's own lines, then the others by name
+    let others = state.map(|s| s.0).filter(|n| !m.deps.any(|d| d.name == n)).sort()
+    let mut deps: List[package.Dep] = []
+    let mut lines: List[gitdeps.Line] = []
+    for n in m.deps.map(|d| d.name) + others {
+        let asks = asks_of(state, n)
+        let a = pick(fs, cx, asks).0
+        let nd = node(fs, cx, mut seen, n, a)
+        let mut by: List[Str] = []
+        for x in asks {
+            if x.who != "" && !by.contains(x.who) {
+                by.push(x.who)
+            }
+        }
+        let mine = m.deps.find(|d| d.name == n)
+        let caps = match mine {
+            Some(d) => d.caps,
+            None => m.pkg_caps.find(|c| c.0 == n).map(|c| c.1) ?? [],
+        }
+        let span = mine.map(|d| d.span) ?? span_of(m, state, n)
+        deps.push(package.Dep { name: n, dir: nd.dir, caps, span, git: a.line.git, listed: mine.is_some(), by: by.sort(), needs: nd.asks.map(|x| x.line.name) })
+        match nd.lock {
+            Some(l) => lines.push(l),
+            None => {},
+        }
+    }
+    // a permission nobody holds would go to the next package of that name
+    for (n, _, span) in m.pkg_caps {
+        if !others.contains(n) {
+            return Err((seen.files, diag.error("E0321", span, "[caps] names `{n}`, which no dependency brings").note("delete the line: it would grant the next package of that name")))
+        }
+    }
+    for n in m.trust {
+        if !chosen.contains(n) {
+            let file = files.with_index().find(|f| f.1.path == m.path).map(|f| f.0) ?? 0
+            return Err((seen.files, diag.error("E0321", ast.Span { file, lo: 0, hi: 0 }, "[trust] names `{n}`, which is not in [dependencies] and which no dependency brings")))
+        }
+    }
+    // a package the program does not list keeps the repository it had
+    for d in deps {
+        match in_file.find(|l| l.name == d.name) {
+            Some(l) if !d.listed => {
+                let now = d.git.map(|g| g.url) ?? d.dir
+                if d.git.is_none() || versions.repository(now) != versions.repository(l.url) {
+                    let problem = diag.error("E0323", d.span, "package `{d.name}`, which {package.brought_by(d)}, now comes from {now}; limen.lock has it from {l.url}").note("what limen.toml lets `{d.name}` do would go to other code: look at it first").note("then delete the line `{d.name} ...` from limen.lock")
+                    return Err((seen.files, problem))
+                }
+            },
+            _ => {},
+        }
+    }
+    let written = |ls: List[gitdeps.Line]| ls.map(gitdeps.line_text).sort()
+    if (git.map(|g| g.write_lock) ?? false) && written(lines) != written(in_file) {
+        match gitdeps.save_lock(fs, in_fs, text, exists, lines) {
+            Ok(_) => {},
+            Err(e) => {
+                return Err((seen.files, diag.error("E0323", diag.nowhere(), "cannot write limen.lock: {e}")))
+            },
+        }
+    }
+    Ok(Chosen { manifest: { m with deps }, files: seen.files, missing: seen.missing, same: seen.same })
+}
