@@ -1545,6 +1545,48 @@ fn lacking_in(g: Gen, t: types.Ty, encode: Bool, mut seen: Map[Str, Bool]) -> Op
     None
 }
 
+// A struct inside `t` (or `t`) with a field private to another file than
+// `file`, as it is there, and the field: what the compiler writes for a file
+// is what the file could write, and a conversion reads or builds every
+// field. A type with a representation is converted by its own module's
+// functions; only its type arguments are the caller's.
+fn closed(g: Gen, file: Int, t: types.Ty, mut seen: Map[Str, Bool]) -> Option[(Str, ast.StructDecl, Str)] {
+    let k = show(g, t)
+    if seen.contains(k) {
+        return None
+    }
+    seen[k] = true
+    let parts = match t {
+        TNamed(n, args) if g.convs.contains(n) => args,
+        TNamed(n, _) if g.structs.contains(n) && !ast.is_tuple_name(n) => {
+            let s = g.structs[n]
+            match s.fields.find(|f| !ast.shows(s, file, f.name)) {
+                Some(f) => { return Some((k, s, f.name)) },
+                None => kids(g, t),
+            }
+        },
+        _ => kids(g, t),
+    }
+    for u in parts {
+        match closed(g, file, u, mut seen) {
+            Some(c) => { return Some(c) },
+            None => {},
+        }
+    }
+    None
+}
+
+// The E0212 for converting `t` (in `what`), which `closed` refuses.
+fn private_part(c: typecheck.Checked, g: Gen, e: ast.Expr, what: Str, t: types.Ty, part: (Str, ast.StructDecl, Str)) -> diag.Diag {
+    let (held, s, f) = part
+    let msg = if show(g, t) == held {
+        "`{what}` cannot convert `{held}`: its field `{f}` is private"
+    } else {
+        "`{what}` cannot convert {quoted(g, t)}: it holds `{held}`, whose field `{f}` is private"
+    }
+    diag.error("E0212", e.span, msg).note("a conversion reads or builds every field, which only code in {c.cx.path_of(s.span.file)} may; `@encode` and `@decode` functions beside `{s.name}` say how other modules convert it")
+}
+
 // The E0212 for converting `t` (in `what`) in a direction `c` has no
 // function for.
 fn missing(g: Gen, e: ast.Expr, what: Str, t: types.Ty, lack: (Conv, Str), encode: Bool) -> diag.Diag {
@@ -1924,6 +1966,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                     TErr => Some((unknown, say)),
                     _ => match deriving.shape_of(shape_tables, q, [], [], e.span, as_written(g, e.span, t)) {
                         Err(deriving.Underived(u)) => Some(("`shape.of()` has no shape for `{show(g, t)}`: `{u}` has no `@derive(shape)`", "add it where `{u}` is declared: `@derive(shape)`")),
+                        Err(deriving.Private(u, f)) => Some(("`shape.of()` has no shape for `{show(g, t)}` here: field `{f}` of `{u}` is private", "a shape reads and builds every field, which only the module that declares the type may")),
                         Err(_) => Some(("`shape.of()` has no shape for `{show(g, t)}`", "a shape is made of numbers, text, bytes, lists, maps, options, results, tuples of up to four items, and structs and enums that have `@derive(shape)`")),
                         Ok(made) => {
                             // the function of the type itself, or one made of others'
@@ -2050,7 +2093,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                 let decode = n == jf(sg, "decode")
                 let what = m + (if decode { ".decode" } else { ".values" })
                 let note = if decode { "say the type: `let t: Todo = {m}.decode(row)?`" } else { "convert where the type is known" }
-                match known(c, e, what, note) {
+                match known(sg, c, e, what, note) {
                     Err(d) => {
                         rdiags[j] = rdiags[j] + [d]
                     },
@@ -2129,7 +2172,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                 sg.sp = e.span
                 let what = "db." + m
                 let want = if m == "all" { "List[Todo]" } else { "Option[Todo]" }
-                match known(c, e, what, "say the type: `let t: {want} = db.{m}(...)?`") {
+                match known(sg, c, e, what, "say the type: `let t: {want} = db.{m}(...)?`") {
                     Err(d) => {
                         rdiags[j] = rdiags[j] + [d]
                     },
@@ -2253,7 +2296,7 @@ fn convert(g0: Gen, m: Str, holds: Str, n: Str, e: ast.Expr, c: typecheck.Checke
     } else {
         "say the type: `let t: Todo = {m}.{op}({if text_ { "s" } else { "v" }})?`"
     }
-    let t = match known(c, e, what, note) {
+    let t = match known(g, c, e, what, note) {
         Err(d) => { return Converted { g, wrappers, rewrite: None, diag: Some(d) } },
         Ok(t) => t,
     }
@@ -2309,7 +2352,7 @@ fn convert_proto(g0: Gen, n: Str, e: ast.Expr, c: typecheck.Checked, wrappers: M
     let encode = n == jf(g0, "encode")
     let what = if encode { "protobuf.encode" } else { "protobuf.decode" }
     let note = if encode { "convert where the type is known" } else { "say the type: `let p: Ping = protobuf.decode(b)?`" }
-    match known(c, e, what, note) {
+    match known(g0, c, e, what, note) {
         Err(d) => Converted { g: { g0 with sp: e.span }, wrappers, rewrite: None, diag: Some(d) },
         Ok(t) => proto_wrapper(g0, encode, what, e, t, wrappers),
     }
@@ -2404,7 +2447,7 @@ fn convert_stream(g0: Gen, q: Str, kind: Str, m: Str, e: ast.Expr, items: List[a
     let send = m == "send_message"
     let note = if send { "convert where the type is known" } else { "say the type: `let m: Option[Note] = {if kind == "Stream" { "s" } else { "c" }}.recv_message()?`" }
     let insts = c.state.insts.get(e.id) ?? []
-    let t = match known_ty(c, insts.find(|p| p.0 == "T").map(|p| p.1) ?? TErr, e, what, note) {
+    let t = match known_ty(g, c, insts.find(|p| p.0 == "T").map(|p| p.1) ?? TErr, e, what, note) {
         Err(d) => { return Converted { g, wrappers, rewrite: None, diag: Some(d) } },
         Ok(t) => t,
     }
@@ -2455,11 +2498,11 @@ fn convert_call(g0: Gen, q: Str, m: Str, e: ast.Expr, items: List[ast.Item], c: 
     let insts = c.state.insts.get(e.id) ?? []
     let arg = |n: Str| insts.find(|p| p.0 == n).map(|p| p.1) ?? TErr
     let shown = if m == "call" { "c.call(path, req)" } else { "c.call_within(clock, ms, path, req)" }
-    let req = match known_ty(c, arg("Req"), e, what, "convert where the type is known") {
+    let req = match known_ty(g, c, arg("Req"), e, what, "convert where the type is known") {
         Err(d) => { return Converted { g, wrappers, rewrite: None, diag: Some(d) } },
         Ok(t) => t,
     }
-    let resp = match known_ty(c, arg("Resp"), e, what, "say the type: `let r: Reply = {shown}?`") {
+    let resp = match known_ty(g, c, arg("Resp"), e, what, "say the type: `let r: Reply = {shown}?`") {
         Err(d) => { return Converted { g, wrappers, rewrite: None, diag: Some(d) } },
         Ok(t) => t,
     }
@@ -2505,20 +2548,25 @@ fn convert_call(g0: Gen, q: Str, m: Str, e: ast.Expr, items: List[ast.Item], c: 
     Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None }
 }
 
-// The type a use converts, or an E0212 when it is not known.
-fn known(c: typecheck.Checked, e: ast.Expr, what: Str, note: Str) -> Result[types.Ty, diag.Diag] {
+// The type a use converts, or an E0212 when it is not known or not this
+// file's to convert.
+fn known(g: Gen, c: typecheck.Checked, e: ast.Expr, what: Str, note: Str) -> Result[types.Ty, diag.Diag] {
     let t = match c.state.insts.get(e.id) {
         Some([(_, t)]) => t,
         _ => TErr,
     }
-    known_ty(c, t, e, what, note)
+    known_ty(g, c, t, e, what, note)
 }
 
 // `known`, for the type `t0` the use converts.
-fn known_ty(c: typecheck.Checked, t0: types.Ty, e: ast.Expr, what: Str, note: Str) -> Result[types.Ty, diag.Diag] {
+fn known_ty(g: Gen, c: typecheck.Checked, t0: types.Ty, e: ast.Expr, what: Str, note: Str) -> Result[types.Ty, diag.Diag] {
     let t = deep(c.state.subst, t0)
     if concrete(t) {
-        return Ok(t)
+        let mut seen: Map[Str, Bool] = map()
+        return match closed(g, e.span.file, t, mut seen) {
+            Some(part) => Err(private_part(c, g, e, what, t, part)),
+            None => Ok(t),
+        }
     }
     let it = match t {
         TParam(p) => "the type parameter `{p}`",

@@ -1,0 +1,78 @@
+// Types that may gain fields and variants.
+pub struct Request {
+    pub method: Str,
+    pub path: Str,
+    ..
+}
+
+// no function of this module makes one
+pub struct Options {
+    pub retries: Int,
+    ..
+}
+
+// private fields come first in what keeps others from building it
+pub struct Secret {
+    pub name: Str,
+    key: Str,
+    ..
+}
+
+@derive(default)
+pub struct Limits {
+    pub depth: Int,
+    ..
+}
+
+pub enum Level {
+    Debug,
+    Info,
+    Error(Str),
+    ..
+}
+
+pub enum Single {
+    Only(Int),
+    ..
+}
+
+pub enum Closed {
+    On,
+    Off,
+}
+
+pub struct Event {
+    pub level: Level,
+    pub on: Closed,
+}
+
+pub fn new_request(method: Str, path: Str) -> Request {
+    Request { method, path }
+}
+
+pub fn parse(s: Str) -> Option[Request] {
+    if s == "" { None } else { Some(new_request("GET", s)) }
+}
+
+// `..` means nothing here
+pub fn path(r: Request) -> Str {
+    let Request { method, path } = r
+    method + path
+}
+
+pub fn rank(l: Level) -> Int {
+    match l {
+        Debug => 0,
+        Info => 1,
+        Error(_) => 2,
+    }
+}
+
+pub fn rank_all(l: Level) -> Int {
+    match l {
+        Debug => 0,
+        Info => 1,
+        Error(_) => 2,
+        _ => 3,
+    }
+}

@@ -343,7 +343,7 @@ fn checked(fs: Fs, place: disk.Place, p: loader.Program, tm: Option[phases.Timer
     if !p.diags.is_empty() {
         return Front { loaded: p, checked: None, files: p.files, errors: p.diags.filter(|d| !d.warning), warnings: p.diags.filter(|d| d.warning), all: p.diags }
     }
-    let c = typecheck.check_program_timed(tm, "check", p.items, p.files, p.next_id, methods, p.forwarders)
+    let c = typecheck.check_program_timed(tm, "check", p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0))
     let files = p.files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }, diag.Source { path: "<std>/limen.toml", text: std.get("limen.toml") ?? "" }]
     // `json.encode`, `json.decode`, `yaml.encode`, `yaml.decode`, toml's and the
     // sql module's row conversions get their conversions written once the
@@ -377,7 +377,7 @@ fn checked(fs: Fs, place: disk.Place, p: loader.Program, tm: Option[phases.Timer
             Some(x) => {
                 let _ = phases.mark(tm, "derive", t1)
                 let p = { p with items: x.items, next_id: x.next_id }
-                (p, typecheck.check_program_timed(tm, "recheck", p.items, p.files, p.next_id, methods, p.forwarders))
+                (p, typecheck.check_program_timed(tm, "recheck", p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0)))
             },
         },
         _ => (p, c),

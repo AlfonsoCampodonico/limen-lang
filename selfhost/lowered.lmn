@@ -49,7 +49,7 @@ fn main(root: Root) -> Int {
         return 0
     }
     let methods = std.get("methods.lmn") ?? ""
-    let c = typecheck.check_program(p.items, p.files, p.next_id, methods, p.forwarders)
+    let c = typecheck.check_program(p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0))
     let files = p.files + [diag.Source { path: "<prelude>", text: "" }, diag.Source { path: "<builtin>", text: "" }, diag.Source { path: "<std>/limen.toml", text: "" }]
     let errors = caps.check(fs, place, files, files.len() - 1, p.std_manifest, p.std_modules, p.manifest, p.packages, p.items, c).filter(|d| !d.warning)
     if !errors.is_empty() {

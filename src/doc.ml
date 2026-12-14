@@ -119,10 +119,11 @@ let fn_attrs text (d : fn_decl) =
   let spans = List.filter_map (Option.map snd) [ d.fn_deprecated; d.fn_convert ] in
   String.concat "" (List.map (fun sp -> slice text sp ^ "\n") (List.sort (fun (a : Span.t) (b : Span.t) -> compare a.lo b.lo) spans))
 
-(* A field as `limen fmt` writes it: `name: Type`, then its attributes,
-   `@key` first; an embedded
-   struct as its type alone. *)
-let field_sig text (s : struct_decl) ((f, _, (te : ty_expr)), own) =
+(* A field as `limen fmt` writes it: `pub name: Type`, then its attributes,
+   `@key` first; an embedded struct as its type alone. *)
+let field_sig text (s : struct_decl) ((f, fsp, (te : ty_expr)), own) =
+  pub_kw (pub_field s fsp)
+  ^
   if List.mem f s.st_embeds then slice text te.tspan
   else
     let key = match own with Some (_, _, asp) -> " " ^ slice text asp | None -> "" in
@@ -135,7 +136,26 @@ let variant_sig text (e : enum_decl) v (tes : ty_expr list) =
   ^ (match List.assoc_opt v e.en_nums with Some (_, asp) -> " " ^ slice text asp | None -> "")
   ^ match List.assoc_opt v e.en_var_deprecated with Some (_, asp) -> " " ^ slice text asp | None -> ""
 
-let block_sig head lines = if lines = [] then head ^ " {}" else head ^ " {\n" ^ String.concat "" (List.map (fun l -> "    " ^ l ^ ",\n") lines) ^ "}"
+(* [rest]: the lines after the last, without a comma. *)
+let block_sig ?(rest = []) head lines =
+  if lines = [] && rest = [] then head ^ " {}"
+  else head ^ " {\n" ^ String.concat "" (List.map (fun l -> "    " ^ l ^ ",\n") lines @ List.map (fun l -> "    " ^ l ^ "\n") rest) ^ "}"
+
+(* The fields of [s] that other modules may name, or [all] of them. *)
+let shown_fields ~all (s : struct_decl) = List.filter (fun ((_, fsp, _), _) -> all || pub_field s fsp) (field_keys s)
+
+(* A struct as declared; without [all], a comment stands for its private
+   fields. *)
+let struct_sig ~all text (s : struct_decl) =
+  let fields = shown_fields ~all s in
+  let rest = (if List.length fields < List.length s.st_fields then [ "// private fields" ] else []) @ if s.st_grows <> None then [ ".." ] else [] in
+  block_sig ~rest (Printf.sprintf "%sstruct %s%s" (pub_kw s.st_pub) s.st_name (generics ~text s.st_gen s.st_bounds)) (List.map (field_sig text s) fields)
+
+let enum_sig text (e : enum_decl) =
+  block_sig
+    ~rest:(if e.en_grows <> None then [ ".." ] else [])
+    (Printf.sprintf "%senum %s%s" (pub_kw e.en_pub) e.en_name (generics ~text e.en_gen e.en_bounds))
+    (List.map (fun (v, _, tes) -> variant_sig text e v tes) e.en_variants)
 
 (* ---------- building ---------- *)
 
@@ -160,11 +180,11 @@ let of_file ?(all = false) name text (f : file) =
             (fun (((f, (fsp : Span.t), _), _) as field) ->
               (* an embedded struct is written as its type alone *)
               { m_name = f; m_sig = field_sig text s field; m_doc = doc_above text fsp.lo })
-            (field_keys s)
+            (shown_fields ~all s)
         in
         types :=
           { e_kind = "struct"; e_name = s.st_name;
-            e_sig = attr_line text s.st_deprecated ^ block_sig (Printf.sprintf "%sstruct %s%s" (pub_kw s.st_pub) s.st_name (generics ~text s.st_gen s.st_bounds)) (List.map (fun m -> m.m_sig) fields);
+            e_sig = attr_line text s.st_deprecated ^ struct_sig ~all text s;
             e_doc = doc_above text s.st_span.lo; e_members = List.filter (fun m -> m.m_doc <> "") fields; e_methods = [] }
           :: !types
       | IEnum e when shown e.en_pub ->
@@ -177,7 +197,7 @@ let of_file ?(all = false) name text (f : file) =
         in
         types :=
           { e_kind = "enum"; e_name = e.en_name;
-            e_sig = attr_line text e.en_deprecated ^ block_sig (Printf.sprintf "%senum %s%s" (pub_kw e.en_pub) e.en_name (generics ~text e.en_gen e.en_bounds)) (List.map (fun m -> m.m_sig) vs);
+            e_sig = attr_line text e.en_deprecated ^ enum_sig text e;
             e_doc = doc_above text e.en_span.lo; e_members = List.filter (fun m -> m.m_doc <> "") vs; e_methods = [] }
           :: !types
       | IIface i when shown i.if_pub ->

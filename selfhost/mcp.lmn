@@ -388,7 +388,7 @@ fn analyze(sv: Server, src: Str) -> Analysis {
     if !p.diags.is_empty() {
         return Analysis { loaded: None, checked: None, program: None, diags: p.diags, files: p.files }
     }
-    let c = typecheck.check_program(p.items, p.files, p.next_id, methods, p.forwarders)
+    let c = typecheck.check_program(p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0))
     let files = p.files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }, diag.Source { path: "<std>/limen.toml", text: std.get("limen.toml") ?? "" }]
     // the methods struct embedding added are not the program's names
     let own = c.items.filter(|it| match it {

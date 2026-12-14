@@ -679,6 +679,121 @@ let used_methods : (string, unit) Hashtbl.t = Hashtbl.create 16
    that defines them. A private method can only be called from its own file. *)
 let method_owner : (string, bool * string) Hashtbl.t = Hashtbl.create 16
 
+(* ---------- private fields ---------- *)
+
+(* The modules of the program's dependencies, set when it is loaded: a fix is
+   never offered in their files, nor in the standard library's. *)
+let outside : string list ref = ref []
+
+let module_of n = match String.rindex_opt n '.' with Some i -> String.sub n 0 i | None -> ""
+let outside_file n (sp : Span.t) = String.starts_with ~prefix:"<std>/" sp.file || List.mem (module_of n) !outside
+
+(* Whether code of another file than [s]'s is held to what [s] shows: not
+   what the compiler wrote, the conversions (`json.to$N`) and the methods
+   that forward to an embedded struct's. *)
+let from_outside (s : struct_decl) file =
+  s.st_span.file <> file && not (is_tuple_name s.st_name) && not (String.contains !cur_fn '$') && not (Embed.is_forwarder !cur_fn)
+
+let shows (s : struct_decl) file f = (not (from_outside s file)) || Embed.shows s file f
+
+(* The fields of struct [n] that the code of [file] may name, among [fs]. *)
+let shown_fields ctx n file fs =
+  match Hashtbl.find_opt ctx.structs n with
+  | Some s when from_outside s file -> List.filter (fun (f, _) -> shows s file f) fs
+  | _ -> fs
+
+(* E0402: [sp] names field [f] of struct [n], which is private to another
+   file. [via]: the member found through it, when [f] is embedded. *)
+let private_field ?via ctx n f (sp : Span.t) =
+  let s = Hashtbl.find ctx.structs n in
+  let fix =
+    match List.find_opt (fun (n, _, _) -> n = f) s.st_fields with
+    | Some (_, fsp, _) when not (outside_file n s.st_span) ->
+      Some { Diag.fmsg = sprintf "mark `%s` `pub`" f; edits = [ { Diag.at = Span.at_start fsp; replacement = "pub " } ] }
+    | _ -> None
+  in
+  let through = match via with Some m -> [ sprintf "`%s` is reached through it" m ] | None -> [] in
+  err ?fix ctx "E0402" sp (sprintf "field `%s` of `%s` is private" f n)
+    ~notes:(through @ [ sprintf "only code in %s can use it" s.st_span.file ])
+
+(* The file of the `match` whose arms are being counted, or "" to leave out
+   the variants that enums may gain: there are none to see in what the
+   compiler wrote. *)
+let match_file = ref ""
+
+(* Whether enum [n] may have variants that the `match` cannot name: it ends
+   with `..` and another module declares it. *)
+let may_gain ctx n =
+  !match_file <> "" && (match Hashtbl.find_opt ctx.enums n with Some e -> e.en_grows <> None && e.en_span.file <> !match_file | None -> false)
+
+(* The first enum inside [t] that [may_gain]. *)
+let gains_inside ctx t =
+  let seen = Hashtbl.create 8 in
+  let rec go t =
+    match repr t with
+    | TNamed (n, _) when may_gain ctx n -> Some n
+    | TNamed (n, args) when not (Hashtbl.mem seen n) ->
+      if not (is_tuple_name n) then Hashtbl.replace seen n ();
+      let held =
+        match (Hashtbl.find_opt ctx.sfields n, Hashtbl.find_opt ctx.variants n) with
+        | Some fs, _ when not (is_tuple_name n) -> List.map snd fs
+        | _, Some vs -> List.concat_map snd vs
+        | _ -> []
+      in
+      List.find_map go (args @ held)
+    | TList a -> go a
+    | _ -> None
+  in
+  go t
+
+(* The `pub` functions that make each struct, in the order their module
+   declares them: a type with private fields is built by calling one. *)
+let makers : (string, string list) Hashtbl.t = Hashtbl.create 16
+
+let list_names l =
+  match List.rev (List.map (fun n -> "`" ^ n ^ "`") l) with
+  | [] -> ""
+  | [ a ] -> a
+  | last :: rest -> String.concat ", " (List.rev rest) ^ " and " ^ last
+
+(* Whether a literal of struct [n] at [sp] may be written there; an error
+   when its private fields, or the ones it may gain, rule it out. *)
+let buildable ctx n written (sp : Span.t) =
+  let s = Hashtbl.find ctx.structs n in
+  if not (from_outside s sp.file) then true
+  else
+    let made = Option.value ~default:(if Deriving.has "default" s.st_derive then [ "default()" ] else []) (Hashtbl.find_opt makers n) in
+    match List.filter (fun (f, _, _) -> not (shows s sp.file f)) s.st_fields with
+    | _ :: _ as hidden ->
+      let names = List.map (fun (f, _, _) -> f) hidden in
+      let made = List.filteri (fun i _ -> i < 3) made in
+      err ctx "E0402" sp
+        (match names with
+         | [ f ] -> sprintf "`%s` cannot be built here: its field `%s` is private" n f
+         | _ -> sprintf "`%s` cannot be built here: its fields %s are private" n (list_names names))
+        ~notes:(match made with [] -> [] | [ _ ] -> [ list_names made ^ " makes one" ] | _ -> [ list_names made ^ " make one" ]);
+      false
+    | [] when s.st_grows <> None ->
+      let v = String.lowercase_ascii (String.sub (short n) 0 1) in
+      let copy = match written with (f, _, _) :: _ -> sprintf "change a copy: `{ %s with %s: ... }`" v f | [] -> "change a copy of one" in
+      err ctx "E0406" sp (sprintf "`%s` may gain fields, so another module cannot build it with a literal" n)
+        ~notes:
+          [ (match made with
+             | m :: _ -> sprintf "call a function that makes one, such as `%s`, or %s" m copy
+             | [] -> sprintf "call a function that makes one, or %s" copy) ];
+      false
+    | [] -> true
+
+(* The source text of an insertion before the `}` that ends at [sp]: `..`
+   after the last of [items], which end at [hi] (none: [hi] is the `{`'s end). *)
+let end_with_rest (sp : Span.t) ~empty hi =
+  let src = Option.value ~default:"" (Source.text sp.file) in
+  let close = { sp with lo = sp.hi - 1; hi = sp.hi - 1 } in
+  let between = if hi <= close.lo && close.lo <= String.length src then String.sub src hi (close.lo - hi) else "" in
+  if empty then { Diag.at = close; replacement = " .. " }
+  else if String.contains between ',' then { Diag.at = close; replacement = ".. " }
+  else { Diag.at = { sp with lo = hi; hi }; replacement = ", .." }
+
 (* Foreign functions can only be called directly, not used as values. *)
 let foreign_fns : (string, unit) Hashtbl.t = Hashtbl.create 8
 
@@ -1022,10 +1137,58 @@ let own_method ctx t name = Hashtbl.mem ctx.fns (t ^ "::" ^ name) && not (Embed.
 
 (* Where member [name] of struct [n] lives. A field access (`x.name`) looks
    for fields and methods; a call (`x.name()`) for methods only. *)
-let promote ctx ~fields n name =
-  Embed.lookup ~structs:(Hashtbl.find_opt ctx.structs)
-    ~has:(fun t -> (fields && List.mem_assoc name (Option.value ~default:[] (Hashtbl.find_opt ctx.sfields t))) || own_method ctx t name)
+let lookup_member ctx ~through ~shown ~fields n name =
+  Embed.lookup ~through ~structs:(Hashtbl.find_opt ctx.structs)
+    ~has:(fun t -> (fields && List.mem_assoc name (shown t (Option.value ~default:[] (Hashtbl.find_opt ctx.sfields t)))) || own_method ctx t name)
     n
+
+(* The same, for the code of [file]: a field private to another module is
+   passed over, as if it were not there. *)
+let promote ctx ~file ~fields n name =
+  lookup_member ctx ~fields n name ~through:(fun s f -> shows s file f) ~shown:(fun t fs -> shown_fields ctx t file fs)
+
+let ambiguity n name paths =
+  sprintf "`%s` is ambiguous in `%s`: it is reached through %s, at the same depth" name n
+    (String.concat " and " (List.map (fun p -> "`" ^ String.concat "." (p @ [ name ]) ^ "`") paths))
+
+(* What [promote] passed over: the private field that [name] is, or is
+   reached through, with the struct that declares it. *)
+let hidden ctx ~file ~fields n name =
+  match lookup_member ctx ~fields n name ~through:(fun _ _ -> true) ~shown:(fun _ fs -> fs) with
+  | Embed.Own -> Some (n, name)
+  | Embed.Path (path, _) | Embed.Ambiguous (path :: _) ->
+    let rec go n = function
+      | [] -> Some (n, name)
+      | f :: rest -> (
+        match Hashtbl.find_opt ctx.structs n with
+        | Some s when shows s file f -> (match Embed.embed_type s f with Some (t, _) -> go t rest | None -> None)
+        | _ -> Some (n, f))
+    in
+    go n path
+  | _ -> None
+
+(* Why the code of [file] cannot use the method [m] that struct [n], of type
+   [t], gets from an embedded one: a private field is on the way, or it would
+   find another than [n]'s own module does. None when it can, or when [n]
+   has no such method at all. *)
+let out_of_reach ctx ~file t n m =
+  match Hashtbl.find_opt ctx.structs n with
+  | Some s when not (own_method ctx n m) -> (
+    let view = promote ctx ~file ~fields:false n m in
+    if view <> Embed.Missing && view = promote ctx ~file:s.st_span.file ~fields:false n m then None
+    else
+      match view with
+      | Embed.Ambiguous ps -> Some (ambiguity n m ps)
+      | _ ->
+        Option.map
+          (fun (s, f) -> sprintf "`%s` has no method `%s` here: it is reached through field `%s` of `%s`, which is private" (show t) m f s)
+          (hidden ctx ~file ~fields:false n m))
+  | _ -> None
+
+let hidden_use ctx n name ~fields (sp : Span.t) =
+  match hidden ctx ~file:sp.file ~fields n name with
+  | Some (s, f) -> private_field ?via:(if f = name then None else Some name) ctx s f sp; true
+  | None -> false
 
 (* [recv] (of type [rt], already checked) followed by the embedded fields of
    [path]: the explicit form of a promoted access, `admin.User`. The added
@@ -1041,17 +1204,13 @@ let embed_path ctx (recv : expr) rt path =
       ({ edesc = EField (x, fld, { x.espan with lo = x.espan.hi }); espan = x.espan; ety = ft; einst = []; ecallee = None }, ft))
     (recv, rt) path
 
-let ambiguity n name paths =
-  sprintf "`%s` is ambiguous in `%s`: it is reached through %s, at the same depth" name n
-    (String.concat " and " (List.map (fun p -> "`" ^ String.concat "." (p @ [ name ]) ^ "`") paths))
-
 let ambiguous ctx sp n name paths =
   err ctx "E0120" sp (ambiguity n name paths)
     ~notes:[ sprintf "name the embedded struct you mean: %s" (String.concat " or " (List.map (fun p -> "`." ^ String.concat "." (p @ [ name ]) ^ "`") paths)) ]
 
 (* Does [t] have every method of bound [b], with the same types? Unifying
    the method types infers the bound's arguments where they are unknown. *)
-let satisfies ctx t ((i, args) as b : bound) : string option =
+let satisfies ctx ~file t ((i, args) as b : bound) : string option =
   let ms = iface_methods b in
   let t = repr t in
   let name = show_bound b in
@@ -1076,6 +1235,7 @@ let satisfies ctx t ((i, args) as b : bound) : string option =
       match List.find_map (fun ((j, _) as b') -> Option.map (fun x -> (j, x)) (List.assoc_opt m (iface_methods b'))) (bounds_of g) with
       | Some (j, (ps', r')) -> receiver (iface_takes_mut_self j m) (TFn (ps', r'))
       | None -> Some (sprintf "type parameter `%s` is not bounded by `%s`; add it: `[%s: %s]`" g name g name))
+    | TNamed (n, _) when out_of_reach ctx ~file t n m <> None -> out_of_reach ctx ~file t n m
     | TNamed (n, _) when Hashtbl.mem ctx.fns (n ^ "::" ^ m) -> (
       let key = n ^ "::" ^ m in
       let _, ft = instantiate (Hashtbl.find ctx.fns key) in
@@ -1086,8 +1246,8 @@ let satisfies ctx t ((i, args) as b : bound) : string option =
         (try unify p0 t with Mismatch -> ());
         receiver (mut_self key) (TFn (rest, r'))
       | _ -> Some (sprintf "its `%s` is not a method" m))
-    | TNamed (n, _) when (match promote ctx ~fields:false n m with Embed.Ambiguous _ -> true | _ -> false) -> (
-      match promote ctx ~fields:false n m with Embed.Ambiguous ps -> Some (ambiguity n m ps) | _ -> None)
+    | TNamed (n, _) when (match promote ctx ~file ~fields:false n m with Embed.Ambiguous _ -> true | _ -> false) -> (
+      match promote ctx ~file ~fields:false n m with Embed.Ambiguous ps -> Some (ambiguity n m ps) | _ -> None)
     | _ -> (
       match List.assoc_opt m (methods t) with
       | Some mk -> let ps', r' = mk () in receiver false (TFn (ps', r'))
@@ -1107,7 +1267,7 @@ let satisfies ctx t ((i, args) as b : bound) : string option =
    far whose type is now known, so `first(xs)` has its result type at once. *)
 let infer_pending ctx =
   if !to_infer <> [] then
-    to_infer := List.filter (fun (t, b) -> match repr t with TVar _ -> true | _ -> ignore (satisfies ctx t b); false) !to_infer
+    to_infer := List.filter (fun (t, b) -> match repr t with TVar _ -> true | _ -> ignore (satisfies ctx ~file:"" t b); false) !to_infer
 
 
 (* The functions `Type::name` and `module.Type::name` by their `Type::name`
@@ -1455,6 +1615,11 @@ and expect ctx f e want =
     e.ety <- t;
     unify_at ctx e.espan want t
   | EBlock b, _ -> expect_block ctx f b want; e.ety <- want
+  (* `{ default() with port: 1 }`: the base has the expected type *)
+  | EWith (base, fields), TNamed _ ->
+    let t = check_with ~want ctx f base fields e.espan in
+    e.ety <- t;
+    unify_at ctx e.espan want t
   (* the expected type reaches into a list or tuple literal when an item
      needs it: a closure whose parameters have no types, as in
      `[("GET /", |r, p| ...)]` *)
@@ -1507,7 +1672,7 @@ and coerce ctx e t ((i, _) as b) =
          | None -> sprintf "`%s` holds a function or channel, so it cannot become `dyn %s`" (show ct) bn)
         ~notes:[ "a function or channel could carry authority out of sight; pass it with a type parameter, as in `[T: " ^ bn ^ "]`" ]
     else begin
-      match satisfies ctx ct b with
+      match satisfies ctx ~file:e.espan.file ct b with
       | Some why -> err ctx "E0111" e.espan (sprintf "`%s` does not satisfy interface `%s`" (show ct) bn) ~notes:[ why ]
       | None ->
         let inner = { e with edesc = e.edesc } in
@@ -1969,22 +2134,24 @@ and check_field ctx f e recv name nsp =
 and field_of ctx f e recv t name nsp =
     let arity = method_arity ~file:nsp.file ctx t name in
     match repr t with
-    | TNamed (n, _) as rt when Hashtbl.mem ctx.sfields n && (match promote ctx ~fields:true n name with Embed.Path _ | Embed.Ambiguous _ -> true | _ -> false) -> (
+    | TNamed (n, _) as rt when Hashtbl.mem ctx.sfields n && (match promote ctx ~file:nsp.file ~fields:true n name with Embed.Path _ | Embed.Ambiguous _ -> true | _ -> false) -> (
       (* promoted from an embedded struct: `admin.name` is `admin.User.name` *)
-      match promote ctx ~fields:true n name with
+      match promote ctx ~file:nsp.file ~fields:true n name with
       | Embed.Path (path, _) ->
         let r, rt' = embed_path ctx recv rt path in
         e.edesc <- EField (r, name, nsp);
         field_of ctx f e r rt' name nsp
       | Embed.Ambiguous ps -> ambiguous ctx nsp n name ps; TErr
       | _ -> TErr)
-    | TNamed (n, args) when Hashtbl.mem ctx.sfields n && not (List.mem_assoc name (struct_fields ctx n args)) && arity <> None ->
+    | TNamed (n, args) when Hashtbl.mem ctx.sfields n && not (List.mem_assoc name (shown_fields ctx n nsp.file (struct_fields ctx n args))) && arity <> None ->
       method_value ctx f e recv t name nsp (Option.get arity)
     | TNamed (n, args) when Hashtbl.mem ctx.sfields n -> (
-      let fs = struct_fields ctx n args in
+      let all = struct_fields ctx n args in
+      let fs = shown_fields ctx n nsp.file all in
       match List.assoc_opt name fs with
       | Some ft -> deprecated_use ctx ~what:name ~key:(n ^ "." ^ name) nsp; ft
       | None when mut_method ctx t name nsp.file -> mut_value ctx name nsp
+      | None when hidden_use ctx n name ~fields:true nsp -> Option.value ~default:TErr (List.assoc_opt name all)
       | None ->
         let notes = if Hashtbl.mem ctx.fns (n ^ "::" ^ name) then [ sprintf "`%s` is a method; call it with parentheses: `.%s()`" name name ] else [] in
         did_you_mean ctx ~notes "E0103" nsp (sprintf "struct `%s` has no field `%s`" n name) name (List.map fst fs);
@@ -2225,15 +2392,16 @@ and check_method_value ?rt ctx f e recv name nsp args =
       if labelled then keep_order e written r;
       r)
     | _ -> check_args ctx f args; TErr)
-  | TNamed (n, _) when Hashtbl.mem ctx.sfields n && (match promote ctx ~fields:false n name with Embed.Path _ | Embed.Ambiguous _ -> true | _ -> false) -> (
+  | TNamed (n, _) when Hashtbl.mem ctx.sfields n && (match promote ctx ~file:nsp.file ~fields:false n name with Embed.Path _ | Embed.Ambiguous _ -> true | _ -> false) -> (
     (* promoted from an embedded struct: `admin.greet()` is `admin.User.greet()` *)
-    match promote ctx ~fields:false n name with
+    match promote ctx ~file:nsp.file ~fields:false n name with
     | Embed.Path (path, _) ->
       let r, rt' = embed_path ctx recv rt path in
       e.edesc <- EMethod (r, name, nsp, args);
       check_method_value ~rt:rt' ctx f e r name nsp args
     | Embed.Ambiguous ps -> ambiguous ctx nsp n name ps; check_args ctx f args; TErr
     | _ -> check_args ctx f args; TErr)
+  | TNamed (n, _) when Hashtbl.mem ctx.sfields n && (not (own_method ctx n name)) && hidden_use ctx n name ~fields:false nsp -> check_args ctx f args; TErr
   | TNamed (n, _) when Hashtbl.mem ctx.fns (n ^ "::" ^ name) && builtin_tname rt = None -> (
     (* a method: `fn name(self: T, ...)`, called with the receiver first *)
     deprecated_use ctx ~what:name ~key:(n ^ "::" ^ name) nsp;
@@ -2310,12 +2478,12 @@ and check_method_value ?rt ctx f e recv name nsp args =
       in
       let held_field =
         match rt with
-        | TNamed (n, _) when Hashtbl.mem ctx.sfields n -> (match List.assoc_opt name (Hashtbl.find ctx.sfields n) with Some ft -> has_fn ft | None -> false)
+        | TNamed (n, _) when Hashtbl.mem ctx.sfields n -> (match List.assoc_opt name (shown_fields ctx n nsp.file (Hashtbl.find ctx.sfields n)) with Some ft -> has_fn ft | None -> false)
         | _ -> false
       in
       let notes =
         match rt with
-        | TNamed (n, _) when Hashtbl.mem ctx.sfields n && List.mem_assoc name (Hashtbl.find ctx.sfields n) ->
+        | TNamed (n, _) when Hashtbl.mem ctx.sfields n && List.mem_assoc name (shown_fields ctx n nsp.file (Hashtbl.find ctx.sfields n)) ->
           if has_fn (List.assoc name (Hashtbl.find ctx.sfields n)) then
             [ sprintf "`%s` is a field holding a function; call it as `(%s.%s)(...)`" name (field_recv ()) name ]
           else [ sprintf "`%s` is a field; access it without parentheses" name ]
@@ -2415,10 +2583,21 @@ and check_place ctx f e =
 
 (* What cannot be changed in place even though it is a place: the target
    of an assignment ([assign]) or a `mut` argument, after it is checked. A
-   byte of Bytes is assigned to, but is not a place to pass. *)
-and check_target ?(assign = false) ctx _f (lhs : expr) =
+   byte of Bytes is assigned to, but is not a place to pass. [was]: what was
+   written, which checking rewrites when it names a method: a private field
+   may have the same name, and is what was meant. *)
+and check_target ?(assign = false) ~was ctx _f (lhs : expr) =
   match lhs.edesc with
-  | EBlock _ -> err ctx "E0209" lhs.espan "a method cannot be assigned to"
+  | EBlock _ ->
+    let private_ =
+      match was with
+      | EField (r, name, nsp) -> (
+        match repr r.ety with
+        | TNamed (n, _) when Hashtbl.mem ctx.sfields n -> hidden_use ctx n name ~fields:true nsp
+        | _ -> false)
+      | _ -> false
+    in
+    if not private_ then err ctx "E0209" lhs.espan "a method cannot be assigned to"
   | EIndex (b, _) when repr b.ety = TBytes && not assign ->
     err ctx "E0209" lhs.espan "a byte of `Bytes` cannot be passed as `mut`"
       ~notes:[ "assign it instead: `b[i] = x`" ]
@@ -2484,8 +2663,9 @@ and check_method_args ctx f key name nsp args ps =
    of exactly the parameter's type (no conversion makes a place). *)
 and check_mut_arg ctx f (a : expr) (x : expr) p =
   check_place ctx f x;
+  let was = x.edesc in
   let t = check_expr ctx f x in
-  check_target ctx f x;
+  check_target ~was ctx f x;
   (try unify p t
    with Mismatch ->
      err ctx "E0201" x.espan
@@ -2503,10 +2683,10 @@ and mut_receiver_if ctx f is_mut (recv : expr) =
       (* checked again: a table test's cases share one body, so the first
          check already wrapped it *)
       check_place ctx f x;
-      check_target ctx f x
+      check_target ~was:x.edesc ctx f x
     | _ ->
       check_place ctx f recv;
-      check_target ctx f recv;
+      check_target ~was:recv.edesc ctx f recv;
       recv.edesc <- EMut { recv with edesc = recv.edesc }
 
 (* E0214: the `mut` places of one call, [changed] (the receiver of `push`
@@ -2563,7 +2743,7 @@ and mut_overlap ctx ?changed parts =
     parts
 
 (* Can errors of type [e] become `dyn Error`? None if so, else why not. *)
-and error_conversion ctx e =
+and error_conversion ctx ~file e =
   match repr e with
   | TDyn ("Error", []) | TErr | TStr | TNamed ("IoError", _) -> None
   | TVar _ -> unify e (TDyn ("Error", [])); None
@@ -2572,7 +2752,7 @@ and error_conversion ctx e =
     | Some h -> Some h
     | None ->
     if has_fn ct || has_chan ct then Some (match holds_fn_through ct with Some h -> h | None -> sprintf "`%s` holds a function or channel" (show ct))
-    else satisfies ctx ct ("Error", []))
+    else satisfies ctx ~file ct ("Error", []))
   | t -> Some (sprintf "`%s` does not satisfy `Error`" (show t))
 
 (* The fix-it that changes the function's error type to `dyn Error`. *)
@@ -2626,7 +2806,7 @@ and check_try_ok ctx f x context sp =
     (match repr f.ret_ty with
      | TNamed ("Result", [ _; fe ]) when is_dyn_error fe || ctxd -> (
        if is_dyn_error fe then
-         match error_conversion ctx e with
+         match error_conversion ctx ~file:sp.file e with
          | None -> ()
          | Some why ->
            err ctx "E0202" sp (sprintf "`?` cannot turn an error of type `%s` into `dyn Error`" (show e))
@@ -2637,7 +2817,7 @@ and check_try_ok ctx f x context sp =
      | TNamed ("Result", [ _; fe ]) -> (
        try unify fe e
        with Mismatch ->
-         let fix = if error_conversion ctx e = None && error_conversion ctx fe = None then dyn_error_fix f else None in
+         let fix = if error_conversion ctx ~file:sp.file e = None && error_conversion ctx ~file:sp.file fe = None then dyn_error_fix f else None in
          err ctx "E0202" sp
            (sprintf "`?` would return an error of type `%s`, but this function returns errors of type `%s`"
               (show e) (show fe))
@@ -2785,6 +2965,7 @@ and check_struct_lit ctx f name nsp fields sp =
     let targs = List.map (fun _ -> fresh ()) gen in
     add_type_bounds name targs nsp;
     let env = List.combine gen targs in
+    let can = buildable ctx name fields nsp in
     let seen = Hashtbl.create 8 in
     List.iter
       (fun (fname, fsp, e) ->
@@ -2794,7 +2975,7 @@ and check_struct_lit ctx f name nsp fields sp =
         | Some ft -> deprecated_use ctx ~what:fname ~key:(name ^ "." ^ fname) fsp; expect ctx f e (subst env ft)
         | None ->
           let notes =
-            match promote ctx ~fields:true name fname with
+            match promote ctx ~file:fsp.file ~fields:true name fname with
             | Embed.Path (p, _) ->
               let top = List.hd p in
               [ sprintf "`%s` belongs to the embedded `%s`; set it there: `%s: %s { %s: ... }`" fname (String.concat "." p) top top fname ]
@@ -2802,11 +2983,11 @@ and check_struct_lit ctx f name nsp fields sp =
           in
           did_you_mean ctx ~notes "E0103" fsp
             (sprintf "struct `%s` has no field `%s`" name fname)
-            fname (List.map fst decl_fields);
+            fname (List.map fst (shown_fields ctx name fsp.file decl_fields));
           ignore (check_expr ctx f e))
       fields;
     let missing = List.filter (fun (fn, _) -> not (Hashtbl.mem seen fn)) decl_fields in
-    if missing <> [] then
+    if can && missing <> [] then
       err ctx "E0206" sp
         (sprintf "missing field%s %s in `%s`" (plural (List.length missing))
            (String.concat ", " (List.map (fun (n, _) -> "`" ^ n ^ "`") missing))
@@ -2851,8 +3032,9 @@ and check_safe ctx f e base x rest =
 
 (* `{ base with x: 1, y }`: a copy of a struct value with some fields
    replaced; the same field errors as a struct literal, minus "missing". *)
-and check_with ctx f base fields sp =
+and check_with ?want ctx f base fields sp =
   let bt = check_expr ctx f base in
+  (match (repr bt, want) with TVar _, Some w -> unify_at ctx base.espan w bt | _ -> ());
   let others () = List.iter (fun (_, _, x) -> ignore (check_expr ctx f x)) fields in
   match repr bt with
   | TNamed (name, targs) when Hashtbl.mem ctx.sfields name && not (is_tuple_name name) ->
@@ -2863,10 +3045,13 @@ and check_with ctx f base fields sp =
       (fun (fname, fsp, x) ->
         if Hashtbl.mem seen fname then err ctx "E0106" fsp (sprintf "field `%s` is set twice" fname);
         Hashtbl.replace seen fname ();
+        let shown = shown_fields ctx name fsp.file decl_fields in
         match List.assoc_opt fname decl_fields with
-        | Some ft -> deprecated_use ctx ~what:fname ~key:(name ^ "." ^ fname) fsp; expect ctx f x (subst env ft)
+        | Some ft ->
+          if List.mem_assoc fname shown then deprecated_use ctx ~what:fname ~key:(name ^ "." ^ fname) fsp else private_field ctx name fname fsp;
+          expect ctx f x (subst env ft)
         | None ->
-          did_you_mean ctx "E0103" fsp (sprintf "struct `%s` has no field `%s`" name fname) fname (List.map fst decl_fields);
+          did_you_mean ctx "E0103" fsp (sprintf "struct `%s` has no field `%s`" name fname) fname (List.map fst shown);
           ignore (check_expr ctx f x))
       fields;
     bt
@@ -2901,6 +3086,7 @@ and check_match ?want ctx f s arms sp =
   (* an arm, or an alternative in one, that the unguarded arms before it
      already cover can never run (not looked for after an error in the arms,
      whose patterns may then not fit their type) *)
+  match_file := if String.contains !cur_fn '$' then "" else sp.file;
   if List.length (Diag.errors ctx.diags) = errors_before then
   ignore
     (List.fold_left
@@ -2922,9 +3108,13 @@ and check_match ?want ctx f s arms sp =
    | [] -> err ctx "E0204" sp "`match` needs at least one arm"
    | _ -> (
      (* a guarded arm may not apply, so it covers nothing *)
-     match missing_arms ctx st (List.filter_map (fun a -> if a.aguard = None then Some a.apat else None) arms) with
+     let pats = List.filter_map (fun a -> if a.aguard = None then Some a.apat else None) arms in
+     match missing_arms ctx st pats with
      | [] -> ()
      | missing ->
+       (* what is missing without the variants an enum may gain *)
+       let gains = gains_inside ctx st in
+       let known = match gains with None -> missing | Some _ -> match_file := ""; missing_arms ctx st pats in
        (* Insert new arms on their own lines just above the closing brace. *)
        let close = sp.hi - 1 in
        let src = Option.value ~default:"" (Source.text sp.file) in
@@ -2938,9 +3128,15 @@ and check_match ?want ctx f s arms sp =
          (if own_line then "" else "\n")
          ^ String.concat "" (List.map (fun m -> sprintf "%s%s => panic(\"unhandled\"),\n" arm_indent m) missing)
        in
-       err ctx "E0204" sp
-         (sprintf "`match` does not cover %s" (String.concat ", " (List.map (sprintf "`%s`") missing)))
-         ~fix:{ Diag.fmsg = "add the missing arms"; edits = [ { Diag.at = at; replacement = text } ] }));
+       let listed = String.concat ", " (List.map (sprintf "`%s`") missing) in
+       let fix fmsg = { Diag.fmsg; edits = [ { Diag.at = at; replacement = text } ] } in
+       match gains with
+       | Some n when known = [] ->
+         err ctx "E0204" sp (sprintf "`%s` may gain variants, so this `match` needs an arm for the others" n) ~fix:(fix ("add " ^ listed))
+       | _ ->
+         err ctx "E0204" sp (sprintf "`match` does not cover %s" listed)
+           ~notes:(match gains with Some n when known <> missing -> [ sprintf "`%s` may gain variants" n ] | _ -> [])
+           ~fix:(fix "add the missing arms")));
   result
 
 and warn_unreachable ctx span msg =
@@ -3008,19 +3204,31 @@ and check_pat ctx f t p =
       let targs = List.map (fun _ -> fresh ()) gen in
       unify_at ctx p.pspan t (TNamed (name, targs));
       let env = List.combine gen targs in
+      let shown = shown_fields ctx name nsp.file decl_fields in
+      let s = Hashtbl.find ctx.structs name in
       let seen = Hashtbl.create 8 in
       List.iter
         (fun (fname, fsp, q) ->
           if Hashtbl.mem seen fname then err ctx "E0106" fsp (sprintf "field `%s` is matched twice" fname);
           Hashtbl.replace seen fname ();
           match List.assoc_opt fname decl_fields with
-          | Some ft -> deprecated_use ctx ~what:fname ~key:(name ^ "." ^ fname) fsp; check_pat ctx f (subst env ft) q
+          | Some ft ->
+            if List.mem_assoc fname shown then deprecated_use ctx ~what:fname ~key:(name ^ "." ^ fname) fsp else private_field ctx name fname fsp;
+            check_pat ctx f (subst env ft) q
           | None ->
-            did_you_mean ctx "E0103" fsp (sprintf "struct `%s` has no field `%s`" name fname) fname (List.map fst decl_fields);
+            did_you_mean ctx "E0103" fsp (sprintf "struct `%s` has no field `%s`" name fname) fname (List.map fst shown);
             check_pat ctx f TErr q)
         fields;
       let missing = List.filter (fun (fn, _) -> not (Hashtbl.mem seen fn)) decl_fields in
-      if missing <> [] && not rest then
+      let hides = List.compare_lengths shown decl_fields < 0 in
+      if (hides || (s.st_grows <> None && from_outside s nsp.file)) && not rest then
+        (* another module cannot name every field, now or later *)
+        err ctx "E0206" p.pspan
+          (sprintf "the pattern for `%s` must end with `..`: it %s" name (if hides then "has private fields" else "may gain fields"))
+          ~fix:
+            { Diag.fmsg = "add `..`";
+              edits = [ end_with_rest p.pspan ~empty:(fields = []) (List.fold_left (fun hi (_, (fsp : Span.t), (q : pat)) -> max hi (max fsp.hi q.pspan.hi)) nsp.hi fields) ] }
+      else if missing <> [] && not rest then
         err ctx "E0206" p.pspan
           (sprintf "missing field%s %s in the pattern for `%s`" (plural (List.length missing))
              (String.concat ", " (List.map (fun (n, _) -> "`" ^ n ^ "`") missing))
@@ -3171,6 +3379,7 @@ and missing_arms ctx t pats =
             List.map (fun m -> v ^ "(" ^ m ^ ")") (missing_arms ctx (subst env pt) inner)
           | _ -> if exhaustive ctx rows (List.map (subst env) payload) then [] else [ v ^ "(" ^ String.concat ", " (List.map (fun _ -> "_") payload) ^ ")" ])
         (Hashtbl.find ctx.variants n)
+      @ if may_gain ctx n then [ "_" ] else []
     | TErr | TVar _ -> []
     | _ -> [ "_" ]
 
@@ -3291,7 +3500,8 @@ and useful ~unknown ctx (rows : pat list list) (q : pat list) (tys : ty list) : 
         let named (v, _) = List.exists (fun p -> match p.pdesc with PVariant (_, v', _) -> v' = v | _ -> false) heads in
         match qh.pdesc with
         | PVariant (_, v, _) -> ( match List.assoc_opt v vs with Some payload -> one (v, payload) | None -> unknown)
-        | _ when wild qh -> if List.for_all named vs then List.exists one vs else default ()
+        (* a variant the enum may gain is one no row names *)
+        | _ when wild qh -> if List.for_all named vs && not (may_gain ctx n) then List.exists one vs else default ()
         | _ -> unknown)
       | TList el ->
         let m = list_longest ([ qh ] :: rows) in
@@ -3424,8 +3634,10 @@ and check_stmt ctx f s : bool =
   | SAssign (lhs, rhs) ->
     check_place ctx f lhs;
     let is_group = match lhs.edesc with EVar n -> (match lookup f n with Some (v, _) -> v.vkind = KGroup | None -> false) | _ -> false in
+    let was = lhs.edesc in
     let lt = if is_group then TErr else check_expr ctx f lhs in
-    check_target ~assign:true ctx f lhs;
+    check_target ~assign:true ~was ctx f lhs;
+    let lt = match lhs.edesc with EBlock _ -> TErr | _ -> lt in
     expect ctx f rhs lt;
     false
   | SExpr e -> ignore (check_expr ctx f e); false
@@ -3599,7 +3811,7 @@ let check_pending ctx =
               let shown = match fn_via t with Some p -> sprintf "`%s` (it holds a function through `%s`)" (show (repr t)) p | None -> sprintf "`%s`" (show u) in
               sprintf "%s cannot be a map key: keys are Int, Str, Bytes, Bool, and tuples, structs and enums of them" shown)
             (unkeyable ctx t)
-        | _ -> satisfies ctx t b
+        | _ -> satisfies ctx ~file:sp.file t b
       in
       match why with
       | None -> ()
@@ -3820,6 +4032,21 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
       variants = Hashtbl.create 16; owners = Hashtbl.create 16; fns = Hashtbl.create 16; diags = [] }
   in
   Hashtbl.reset method_owner;
+  Hashtbl.reset makers;
+  let declared_in = Hashtbl.create 16 in
+  List.iter (function IStruct s -> Hashtbl.replace declared_in s.st_name s.st_span.file | _ -> ()) user_items;
+  List.iter
+    (function
+      | IFn ({ fn_pub = true; fn_test = None; fn_ret = Some { tdesc = TyName (n, args); _ }; _ } as d) when not (String.contains d.fn_name ':' || String.contains d.fn_name '$') -> (
+        (* `pub fn new() -> T`, or a Result or Option of one, in T's module *)
+        let made = match (n, args) with ("Option" | "Result"), { tdesc = TyName (t, _); _ } :: _ -> t | _ -> n in
+        match Hashtbl.find_opt declared_in made with
+        | Some file when file = d.fn_span.file ->
+          let call = d.fn_name ^ if d.fn_params = [] then "()" else "(...)" in
+          Hashtbl.replace makers made (Option.value ~default:[] (Hashtbl.find_opt makers made) @ [ call ])
+        | _ -> ())
+      | _ -> ())
+    user_items;
   Hashtbl.reset Types.authority;
   Hashtbl.reset used_methods;
   Hashtbl.reset foreign_fns;
@@ -4119,6 +4346,7 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
                 ~notes:
                   [ (match lack with
                      | Deriving.Underived t -> sprintf "`%s` has no `@derive(shape)`" t
+                     | Deriving.Private (t, f) -> sprintf "field `%s` of `%s` is private: a shape reads and builds every field, which only the module that declares the type may" f t
                      | Deriving.Never t -> sprintf "`%s` has no shape: a shape is data, and a function, a capability, a channel, an array, a `dyn` value, `()` and a tuple of more than four items have none" (Deriving.show_ty t)
                      | _ -> sprintf "`%s` has no shape" (Deriving.show_ty te)) ]
             | None -> ()))

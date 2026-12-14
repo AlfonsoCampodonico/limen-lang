@@ -387,6 +387,15 @@ counts as breaking, and how editions or deprecations work after it. The
 book and SPEC.md describe 1.0 exactly.
 
 - Attributes (done): `@key`, `@deprecated`, `@encode`, `@decode` and `@field(n)`; `as "key"` removed (done): it is E0130, with a fix, and `limen fmt --write` rewrites it.
+- Private struct fields (done): a field is private to the file that
+  declares its struct unless it is written `pub`, and a `..` at the end of
+  a struct or an enum says it may gain more, so that other modules leave
+  room. Breaking: a `pub struct`'s fields were all visible. `limen check`
+  gives each use a fix that marks the field, and `limen fmt --pub-fields
+  --write` marks them all; it goes away in 1.0. The standard library keeps
+  private what a program should not depend on, and its requests, responses
+  and levels may grow. SPEC.md 18 lists which changes to a `pub` type
+  break the code that uses it, for this promise.
 - Signed integer types (done): `Int8`, `Int16` and `Int32` beside the
   `UInt` types, wrapping as two's complement and never mixed with `Int`,
   with `Int64` another name for `Int`. json, yaml, sql and protobuf convert

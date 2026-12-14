@@ -33,6 +33,9 @@ pub enum Lack {
     Broken,
     // `shape`: the type holds this type, which holds it
     Again(Str),
+    // `shape`: a struct, and its field private to another module than the
+    // one that asks
+    Private(Str, Str),
 }
 
 // The function `default()` calls for type `n`: `default$Config`, in the
@@ -193,7 +196,9 @@ fn call(sp: ast.Span, f: Str, args: List[ast.Expr]) -> ast.Expr {
 // `@derive(shape)` wrote, every node at `sp` and not yet numbered.
 // `params` are the type parameters in scope, each with the variable that
 // holds its shape, and `seen` the types this one is part of: a type that
-// holds itself has no shape (`Again`).
+// holds itself has no shape (`Again`). The file of `sp` is the one that
+// asks: a shape reads and builds every field, so it must be able to name
+// them (`Private`).
 pub fn shape_of(t: Tables, q: Str, params: List[(Str, Str)], seen: List[Str], sp: ast.Span, ty: ast.TyExpr) -> Result[ast.Expr, Lack] {
     match ty.desc {
         TyName(n, args) => {
@@ -250,6 +255,17 @@ pub fn shape_of(t: Tables, q: Str, params: List[(Str, Str)], seen: List[Str], sp
             })
             if !again.is_empty() {
                 return Err(Again(again[0]))
+            }
+            let hidden = match t.structs.get(n) {
+                Some(s) => s.fields.filter(|f| !ast.shows(s, sp.file, f.name)).map(|f| (n, f.name)),
+                None => [],
+            }
+            let private = hidden + ls.flat_map(|l| match l.2 {
+                Private(m, f) => [(m, f)],
+                _ => [],
+            })
+            if !private.is_empty() {
+                return Err(Private(private[0].0, private[0].1))
             }
             if !ls.is_empty() {
                 return Err(Broken)

@@ -5055,6 +5055,50 @@ fn main(root: Root) {
   ok "lsp-hover-field-attr" (h = "```limen\ncurrent_context: Str @key(\"current-context\") @deprecated(\"use ctx\")\n```") h;
   let h = hover_at attr_doc "f() {}" in
   ok "lsp-hover-fn-deprecated" (Interp_util.find_sub h "@deprecated(\"use g\")\nfn f" 0 <> None) h;
+  (* private fields of another module: not offered, and shown as a comment;
+     the fix that marks one `pub` edits that module's file *)
+  (let dir = Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-lsp-private-%d" (Unix.getpid ())) in
+   (try Unix.mkdir dir 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
+   let main_p = Filename.concat dir "main.lmn" and bank_p = Filename.concat dir "bank.lmn" in
+   let main_src =
+     "use bank\n\nstruct Own {\n    note: Str,\n    bank.Account,\n}\n\nfn f(a: bank.Account, o: Own) {\n    let x = a.cents\n    let y = o.note\n}\n\nfn main(root: Root) {}\n"
+   in
+   let bank_src =
+     "pub struct Person {\n    pub age: Int,\n}\n\npub fn birthday(self: Person) -> Int {\n    self.age + 1\n}\n\npub struct Account {\n    pub owner: Str,\n    cents: Int,\n    Person,\n    ..\n}\n"
+   in
+   put_file main_p main_src;
+   put_file bank_p bank_src;
+   let pst = Lsp.create () in
+   let doc_of u = ("textDocument", J.Obj [ ("uri", J.String u) ]) in
+   let muri = "file://" ^ main_p and buri = "file://" ^ bank_p in
+   List.iter
+     (fun (u, t) -> ignore (Lsp.handle pst (note "textDocument/didOpen" (J.Obj [ ("textDocument", J.Obj [ ("uri", J.String u); ("text", J.String t) ]) ]))))
+     [ (muri, main_src); (buri, bank_src) ];
+   let place sub k =
+     let l, c = at main_src sub k in
+     J.Obj [ ("line", J.Int l); ("character", J.Int c) ]
+   in
+   let ask m ps = result (Lsp.handle pst (req ("textDocument/" ^ m) (J.Obj (doc_of muri :: ps)))) in
+   let labels sub k =
+     match ask "completion" [ ("position", place sub k) ] with
+     | J.List l -> List.sort_uniq compare (List.map (fun i -> J.to_str (J.member "label" i)) l)
+     | _ -> []
+   in
+   let l = labels "a.cents" 2 in
+   ok "lsp-private-complete" (List.mem "owner" l && not (List.exists (fun x -> List.mem x l) [ "cents"; "Person"; "age"; "birthday" ])) (String.concat "," l);
+   let l = labels "o.note" 2 in
+   ok "lsp-private-complete-own" (List.mem "note" l && List.mem "owner" l && not (List.mem "cents" l)) (String.concat "," l);
+   let h = J.to_str (J.path (ask "hover" [ ("position", place "bank.Account, o" 6) ]) [ "contents"; "value" ]) in
+   ok "lsp-private-hover" (h = "```limen\npub struct Account {\n    pub owner: Str,\n    // private fields\n    ..\n}\n```") h;
+   let p = place "cents" 1 in
+   match ask "codeAction" [ ("range", J.Obj [ ("start", p); ("end", p) ]) ] with
+   | J.List [ a ] ->
+     let changes = J.path a [ "edit"; "changes" ] in
+     ok "lsp-private-fix"
+       (J.member "title" a = J.String "mark `cents` `pub`"
+        && match changes with J.Obj [ (u, J.List [ e ]) ] -> u = buri && J.to_int (J.path e [ "range"; "start"; "line" ]) = 10 && J.member "newText" e = J.String "pub " | _ -> false)
+       (J.to_string a)
+   | r -> ok "lsp-private-fix" false (J.to_string r));
   (* a check parses again only the files whose text changed; a change to a
      module rechecks the open files that use it and publishes theirs *)
   (let dir = Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-lsp-cache-%d" (Unix.getpid ())) in
@@ -6495,7 +6539,7 @@ fn main(root: Root) {
     {v|use http
 
 fn req(method: Str, path: Str) -> http.Request {
-    http.Request { method, path, version: "HTTP/1.1", headers: [], body: "" }
+    http.new_request(method, path)
 }
 
 fn main(root: Root) {
@@ -6523,7 +6567,7 @@ fn main(root: Root) {
     {v|use http
 
 fn req(method: Str, path: Str, accept: Str) -> http.Request {
-    http.Request { method, path, version: "HTTP/1.1", headers: [http.Header { name: "accept", value: accept }], body: "" }
+    http.new_request(method, path, [http.Header { name: "accept", value: accept }])
 }
 
 fn show(out: Stdout, r: http.Response) {
@@ -6546,7 +6590,7 @@ fn main(root: Root) -> Result[(), IoError] {
     show(out, http.route(req("GET", "/nope", "application/json"), routes))
     show(out, http.route(req("GET", "/nope", ""), routes))
     show(out, http.error_page(403, "Sign in to see <this>."))
-    out.print("{http.accepts_html(req("GET", "/", html))} {http.accepts_html(http.Request { method: "GET", path: "/", version: "HTTP/1.1", headers: [], body: "" })}")
+    out.print("{http.accepts_html(req("GET", "/", html))} {http.accepts_html(http.new_request("GET", "/"))}")
     let l = root.listen.on("127.0.0.1:0")?
     let url = "http://127.0.0.1:{l.port()}/boom"
     let net = root.net
@@ -7272,7 +7316,7 @@ false true 4000
 use metrics
 
 fn req(method: Str, path: Str) -> http.Request {
-    http.Request { method, path, version: "HTTP/1.1", headers: [], body: "" }
+    http.new_request(method, path)
 }
 
 // The lines that do not depend on how long a handler took.
@@ -7904,7 +7948,7 @@ fn main(root: Root) -> Result[(), IoError] {
 
 fn route(r: http.Request) -> http.Response {
     if r.path == "/split" {
-        return http.Response { status: 200, headers: [http.Header { name: "X-A", value: "1\r\nSet-Cookie: evil=1" }], body: "no" }
+        return http.respond(200, [http.Header { name: "X-A", value: "1\r\nSet-Cookie: evil=1" }], "no")
     }
     http.text(200, "{r.method} {r.path} body={r.body}")
 }
@@ -7913,11 +7957,11 @@ fn stream(r: http.Request, c: Conn) -> Result[(), IoError] {
     let bad = [http.Header { name: "X-A", value: "1\r\nSet-Cookie: evil=1" }]
     let mut log = []
     for e in [
-        http.write_response(c, http.Response { status: 200, headers: bad, body: "" }),
-        http.write_response(c, http.Response { status: 200, headers: [http.Header { name: "Bad Name", value: "1" }], body: "" }),
-        http.write_response(c, http.Response { status: 200, headers: [http.Header { name: "X-Nul", value: "a" + 0.to_char() }], body: "" }),
-        http.write_response(c, http.Response { status: 200, headers: [http.Header { name: "Content-Length", value: "1, 2" }], body: "" }),
-        http.write_response(c, http.Response { status: 2000, headers: [], body: "" }),
+        http.write_response(c, http.respond(200, bad, "")),
+        http.write_response(c, http.respond(200, [http.Header { name: "Bad Name", value: "1" }], "")),
+        http.write_response(c, http.respond(200, [http.Header { name: "X-Nul", value: "a" + 0.to_char() }], "")),
+        http.write_response(c, http.respond(200, [http.Header { name: "Content-Length", value: "1, 2" }], "")),
+        http.write_response(c, http.respond(2000, [], "")),
         http.write_head(c, 200, bad),
         http.write_head(c, 200, [http.Header { name: "Content-Length", value: "3" }]),
     ] {
@@ -13089,7 +13133,7 @@ fn main(root: Root) -> Result[(), IoError] {
      (try Fmt.format ~file:"fmt-called-field2.lmn" got = got with Diag.Fatal _ -> false) "not idempotent";
    check_fmt "fmt-called-field" src ());
   (* `pub` before a field, and the `..` a type that may gain more ends with *)
-  (let src = "pub struct S { pub a: Int, @key(\"b\") pub b: Str, c: Int // c\n, .. }\npub enum E { A, B(Int), .. }\n" in
+  (let src = "pub struct S { pub a: Int, @key(\"b\") pub b: Str,\n c: Int // c\n, .. }\npub enum E { A, B(Int), .. }\n" in
    let want = "pub struct S {\n    pub a: Int,\n    pub b: Str @key(\"b\"),\n    c: Int,  // c\n    ..\n}\n\npub enum E {\n    A,\n    B(Int),\n    ..\n}\n" in
    let got = try Fmt.format ~file:"fmt-pub-field.lmn" src with Diag.Fatal d -> "error: " ^ d.message in
    ok "fmt-pub-field" (got = want) (sprintf "got:\n%s\nwant:\n%s" got want);
@@ -16959,6 +17003,101 @@ fn main(root: Root) {
     ~modules:[ ("a", "pub fn b_c() -> Str {\n    \"a.b_c\"\n}\n"); ("a_b", "pub fn c() -> Str {\n    \"a_b.c\"\n}\n") ]
     "use a\nuse a_b\n\nfn a_b_c() -> Str {\n    \"a_b_c\"\n}\n\nfn main(root: Root) {\n    root.stdout.print(\"{a.b_c()} {a_b.c()} {a_b_c()}\")\n}\n" "a.b_c a_b.c a_b_c\n";
   errs "modules-private" ~modules "use geom\n\nfn main(root: Root) {\n    root.stdout.print(\"{geom.sq(2)}\")\n}\n" [ "E0402" ];
+  (* fields other modules cannot name, and types that may gain more *)
+  (let queue =
+     {|use json
+
+pub struct Named { pub label: Str }
+pub fn tag(self: Named) -> Str { "<{self.label}>" }
+pub struct Inner { pub depth: Int }
+pub fn deep(self: Inner) -> Int { self.depth }
+pub struct Queue { pub name: Str, items: List[Int], pub Named, Inner }
+pub struct Grows { pub a: Int, pub b: Str, .. }
+@derive(default)
+pub struct Options { pub retries: Int, .. }
+pub struct Money { cents: Int }
+pub enum Level { Debug, Warn(Int), .. }
+@encode
+pub fn cents(m: Money) -> Int { m.cents }
+@decode
+pub fn money(n: Int) -> Result[Money, Str] { Ok(Money { cents: n }) }
+pub fn new(name: Str) -> Queue { Queue { name, items: [1, 2], Named: Named { label: name }, Inner: Inner { depth: 3 } } }
+pub fn first(q: Queue) -> Int { q.items[0] }
+pub fn grows(a: Int) -> Grows { Grows { a, b: "b" } }
+pub fn level(n: Int) -> Level { if n == 0 { Debug } else { Warn(n) } }
+pub fn rank(l: Level) -> Int { match l { Debug => 0, Warn(n) => n } }
+pub fn saved(q: Queue) -> Str { json.encode(q.items) }
+|}
+   in
+   let modules = [ ("queue", queue) ] in
+   let main body = "use json\nuse queue\n\n" ^ body ^ "\nfn main(root: Root) {}\n" in
+   let f body = main ("fn f(q: queue.Queue, g: queue.Grows, l: queue.Level) {\n" ^ body ^ "\n}\n") in
+   out "private-fields" ~modules
+     {|use json
+use queue
+
+struct Bill { note: Str, total: queue.Money }
+
+fn show(l: queue.Level) -> Str { match l { Debug => "debug", Warn(n) => "warn {n}", _ => "other" } }
+
+fn main(root: Root) -> Result[(), Str] {
+    let out = root.stdout
+    let q = queue.new("a")
+    let renamed = { q with name: "b" }
+    out.print("{q.name} {renamed.name} {queue.first(renamed)} {q.label} {q.tag()}")
+    out.print("{q}")
+    out.print("{q == renamed} {q == queue.new("a")}")
+    let queue.Queue { name, .. } = renamed
+    out.print(name)
+    let g = { queue.grows(1) with b: "c" }
+    let queue.Grows { a, b, .. } = g
+    out.print("{a}{b}")
+    let o: queue.Options = { default() with retries: 3 }
+    out.print("{o.retries}")
+    out.print("{show(queue.level(0))} {show(queue.level(2))} {queue.rank(queue.level(4))}")
+    let b: Bill = json.decode("\{\"note\":\"n\",\"total\":5}")?
+    out.print(json.encode(b))
+    out.print(queue.saved(q))
+    Ok(())
+}
+|}
+     "a b 1 a <a>\nqueue.Queue { name: \"a\", items: [1, 2], Named: queue.Named { label: \"a\" }, Inner: queue.Inner { depth: 3 } }\nfalse true\nb\n1c\n3\ndebug warn 2 4\n{\"note\":\"n\",\"total\":5}\n[1,2]\n";
+   errs "private-field-read" ~modules (f "let _ = q.items") [ "E0402" ];
+   errs "private-field-read-ok" ~modules (f "let _ = q.name") [];
+   says "private-field-says" ~modules (f "let _ = q.items") "E0402" "field `items` of `queue.Queue` is private";
+   errs "private-field-promoted" ~modules (f "let _ = q.depth") [ "E0402" ];
+   says "private-field-beside-a-method"
+     ~modules:[ ("meter", "pub struct Meter { total: Int }\npub fn new() -> Meter { Meter { total: 0 } }\npub fn total(self: Meter) -> Int { self.total }\n") ]
+     "use meter\nfn main(root: Root) {\n    let mut m = meter.new()\n    m.total = 1\n    root.stdout.print(\"{m.total()}\")\n}\n" "E0402"
+     "field `total` of `meter.Meter` is private";
+   errs "private-method-promoted" ~modules (f "let _ = q.deep()") [ "E0402" ];
+   errs "private-field-with" ~modules (f "let _ = { q with items: [] }") [ "E0402" ];
+   errs "private-field-literal" ~modules (f "let _ = queue.Money { cents: 1 }") [ "E0402" ];
+   errs "private-field-pattern" ~modules (f "let queue.Queue { items, .. } = q") [ "E0402" ];
+   errs "private-field-pattern-rest" ~modules (f "let queue.Queue { name, Named: _ } = q") [ "E0206" ];
+   errs "private-field-convert" ~modules (f "let _ = json.encode(q)") [ "E0212" ];
+   says "private-field-convert-says" ~modules (f "let _ = json.encode([q])") "E0212" "it holds `queue.Queue`, whose field `items` is private";
+   errs "growing-literal" ~modules (f "let _ = queue.Grows { a: 1, b: \"b\" }") [ "E0406" ];
+   says "growing-literal-says" ~modules (f "let _ = queue.Grows { a: 1, b: \"b\" }") "E0406" "`queue.grows(...)`";
+   says "growing-literal-default" ~modules (f "let _ = queue.Options { retries: 1 }") "E0406" "`default()`";
+   errs "growing-pattern" ~modules (f "let queue.Grows { a, b } = g") [ "E0206" ];
+   errs "growing-match" ~modules (f "match l { Debug => {}, Warn(_) => {} }") [ "E0204" ];
+   errs "growing-match-rest" ~modules (f "match l { Debug => {}, Warn(_) => {}, _ => {} }") [];
+   errs "growing-match-nested" ~modules (f "match Some((l, 1)) { Some((Debug | Warn(_), _)) => {}, None => {} }") [ "E0204" ];
+   errs "growing-match-own" "enum L { A, B, .. }\nfn f(l: L) -> Int { match l { A => 0, B => 1 } }\nfn main(root: Root) {}\n" [];
+   (* the fixes leave a program that compiles *)
+   List.iter
+     (fun (name, body) ->
+       if selected name then begin
+         let src = f body in
+         let _, ds, _ = compile ~modules name src in
+         let fixed = apply_fixes src ds in
+         let _, ds', _ = compile ~modules name fixed in
+         ok name (ds <> [] && Diag.errors ds' = []) (fixed ^ "\n" ^ diagnostics ds')
+       end)
+     [ ("growing-fix-pattern", "let queue.Grows { a, b } = g");
+       ("growing-fix-match", "match l { Debug => {}, Warn(_) => {} }");
+       ("growing-fix-nested", "match Some(l) { Some(Debug | Warn(_)) => {}, None => {} }") ]);
   errs "modules-missing-member" ~modules "use geom\n\nfn main(root: Root) {\n    geom.nope()\n}\n" [ "E0403" ];
   errs "modules-not-found" "use nowhere\n\nfn main(root: Root) {}\n" [ "E0401" ];
   errs "modules-no-use" ~modules "fn main(root: Root) {\n    let p: geom.Point = geom.origin()\n}\n" [ "E0401" ];
@@ -18369,6 +18508,15 @@ main      Root
     mdtext;
   let all = Doc.markdown [ Doc.load_source ~all:true "geom" "geom.lmn" doc_src ] in
   ok "doc-all" (Interp_util.find_sub all "fn hidden() -> Int\n```\n\nPrivate.\n" 0 <> None) all;
+  (* private fields: left out, with a comment in their place *)
+  (let src = "pub struct Q {\n    pub n: Int,\n    // Where it is.\n    at: Int,\n    ..\n}\n\npub struct H {\n    at: Int,\n}\n\npub enum L {\n    A,\n    ..\n}\n" in
+   let md all = Doc.markdown [ Doc.load_source ~all "q" "q.lmn" src ] in
+   let has all s = ok "doc-private-fields" (Interp_util.find_sub (md all) s 0 <> None) (s ^ "\nnot in\n" ^ md all) in
+   has false "pub struct Q {\n    pub n: Int,\n    // private fields\n    ..\n}\n";
+   has false "pub struct H {\n    // private fields\n}\n";
+   has false "pub enum L {\n    A,\n    ..\n}\n";
+   has true "pub struct Q {\n    pub n: Int,\n    at: Int,\n    ..\n}\n";
+   ok "doc-private-fields-members" (Interp_util.find_sub (md false) "Where it is" 0 = None) (md false));
   let page = Doc.html [ md ] in
   let hp s = Interp_util.find_sub page s 0 <> None in
   ok "doc-html"

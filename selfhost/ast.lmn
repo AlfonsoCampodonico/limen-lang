@@ -348,6 +348,12 @@ pub struct Field {
     pub public: Bool,
 }
 
+// Whether the code of `file` may name field `f` of `s`: a field is private
+// to the file that declares its struct unless it is marked `pub`.
+pub fn shows(s: StructDecl, file: Int, f: Str) -> Bool {
+    s.span.file == file || s.fields.any(|x| x.name == f && x.public)
+}
+
 // A field's key outside Limen: its `@key("key")`, or its name.
 pub fn field_key(f: Field) -> Str {
     match f.key {

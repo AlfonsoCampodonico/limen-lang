@@ -161,7 +161,7 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
         EClosure(ps, body) => check_closure(mut st, cx, fx, ps, body, None),
         EStruct(name, nsp, fields) => check_struct_lit(mut st, cx, fx, name, nsp, fields, e.span),
         EPipe(..) => panic("pipes are expanded when modules load"),
-        EWith(base, fields) => check_with(mut st, cx, fx, base, fields, e.span),
+        EWith(base, fields) => check_with(mut st, cx, fx, base, fields, e.span, None),
         ESafe(base, x, rest) => check_safe(mut st, cx, fx, e, base, x, rest),
         EDyn(x, i) => {
             // checked again: the type it was boxed as
@@ -295,6 +295,12 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             let t = check_match(mut st, cx, fx, s, arms, e.span, Some(want))
             st.set_type(e, t)
         },
+        // `{ default() with port: 1 }`: the base has the expected type
+        (EWith(base, fields), TNamed(_, _)) => {
+            let t = check_with(mut st, cx, fx, base, fields, e.span, Some(want))
+            st.set_type(e, t)
+            st.unify_at(e.span, want, t)
+        },
         // `Err(x)` or `Some(x)` where a `dyn` payload is expected: the
         // expected type reaches the arguments, so `x` becomes `dyn`
         (ECall(callee, args), TNamed(_, targs)) if targs.any(|a| st.subst.has_dyn(a)) => {
@@ -414,7 +420,7 @@ fn coerce(mut st: env.State, cx: env.Cx, e: ast.Expr, t: types.Ty, b: env.Bound)
                 st.report(d)
                 return
             }
-            let why = satisfies(mut st, cx, ct, b)
+            let why = satisfies(mut st, cx, e.span.file, ct, b)
             match why {
                 Some(why) => {
                     st.report(diag.error("E0111", e.span, "`{st.show(ct)}` does not satisfy interface `{bn}`").note(why))
@@ -445,8 +451,8 @@ fn box(mut st: env.State, e: ast.Expr, b: env.Bound) {
 
 // Does `t` have every method of bound `b`, with the same types? None if
 // so, else why not. Unifying the method types infers the bound's
-// arguments where they are unknown.
-pub fn satisfies(mut st: env.State, cx: env.Cx, t: types.Ty, b: env.Bound) -> Option[Str] {
+// arguments where they are unknown. `file`: where the bound is needed.
+pub fn satisfies(mut st: env.State, cx: env.Cx, file: Int, t: types.Ty, b: env.Bound) -> Option[Str] {
     let ms = iface_methods(st, cx, b)
     let t = st.subst.repr(t)
     let name = st.show_bound(b)
@@ -479,7 +485,7 @@ pub fn satisfies(mut st: env.State, cx: env.Cx, t: types.Ty, b: env.Bound) -> Op
         if b.iface == "Error" && m.name == "cause" && !own {
             continue
         }
-        let why = method_fits(mut st, cx, t, name, b.iface, m)
+        let why = method_fits(mut st, cx, file, t, name, b.iface, m)
         if why.is_some() {
             return why
         }
@@ -527,7 +533,7 @@ fn receiver_fits(mut st: env.State, cx: env.Cx, want: types.Ty, got: types.Ty, g
 
 // Whether `t` has method `m` of interface `iface`, called `name` (as
 // shown), with its type; why not if it does not.
-fn method_fits(mut st: env.State, cx: env.Cx, t: types.Ty, name: Str, iface: Str, m: env.IfaceMethod) -> Option[Str] {
+fn method_fits(mut st: env.State, cx: env.Cx, file: Int, t: types.Ty, name: Str, iface: Str, m: env.IfaceMethod) -> Option[Str] {
     let want = TFn(m.params, m.ret)
     let key = |n: Str| n + "::" + m.name
     match t {
@@ -547,6 +553,7 @@ fn method_fits(mut st: env.State, cx: env.Cx, t: types.Ty, name: Str, iface: Str
             }
             Some("type parameter `{g}` is not bounded by `{name}`; add it: `[{g}: {name}]`")
         },
+        TNamed(n, _) if out_of_reach(st, cx, file, t, n, m.name).is_some() => out_of_reach(st, cx, file, t, n, m.name),
         TNamed(n, _) if cx.fns.contains(key(n)) => {
             let (_, ft) = instantiate(mut st, cx.fns.get(key(n)) ?? env.Sig { gen: [], params: [], ret: TErr })
             match ft {
@@ -562,7 +569,7 @@ fn method_fits(mut st: env.State, cx: env.Cx, t: types.Ty, name: Str, iface: Str
                 _ => Some("its `{m.name}` is not a method"),
             }
         },
-        TNamed(n, _) if is_ambiguous(promote(cx, false, n, m.name)) => match promote(cx, false, n, m.name) {
+        TNamed(n, _) if is_ambiguous(promote(st, cx, file, false, n, m.name)) => match promote(st, cx, file, false, n, m.name) {
             Ambiguous(paths) => Some(ambiguity(n, m.name, paths)),
             _ => None,
         },
@@ -594,7 +601,7 @@ fn infer_pending(mut st: env.State, cx: env.Cx) {
         match st.subst.repr(t) {
             TVar(_) => keep.push((t, b)),
             _ => {
-                let _ = satisfies(mut st, cx, t, b)
+                let _ = satisfies(mut st, cx, -1, t, b)
             },
         }
     }
@@ -1463,7 +1470,7 @@ fn field_of(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: ast.Ex
     let rt = st.subst.repr(t)
     match rt {
         TNamed(n, args) if cx.sfields.contains(n) => {
-            match promote(cx, true, n, name) {
+            match promote(st, cx, nsp.file, true, n, name) {
                 // promoted from an embedded struct: `admin.name` is `admin.User.name`
                 Path(path, _) => {
                     let (r, rt2) = embed_path(mut st, cx, recv, rt, path)
@@ -1476,7 +1483,8 @@ fn field_of(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: ast.Ex
                 },
                 _ => {},
             }
-            let fs = struct_fields(st, cx, n, args)
+            let all = struct_fields(st, cx, n, args)
+            let fs = st.shown_fields(cx, n, nsp.file, all)
             match fs.find(|f| f.0 == name) {
                 Some(f) => {
                     st.deprecated_use(cx, name, n + "." + name, nsp)
@@ -1488,6 +1496,10 @@ fn field_of(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: ast.Ex
                         let is_mut = mut_method(mut st, cx, nsp.file, t, name)
                         if is_mut {
                             return mut_value(mut st, name, nsp)
+                        }
+                        let private = hidden_use(mut st, cx, true, n, name, nsp)
+                        if private {
+                            return all.find(|f| f.0 == name).map(|f| f.1) ?? TErr
                         }
                         let mut d = diag.error("E0103", nsp, "struct `{n}` has no field `{name}`")
                         if cx.fns.contains(n + "::" + name) {
@@ -1720,18 +1732,24 @@ fn own_method(cx: env.Cx, t: Str, name: Str) -> Bool {
     cx.fns.contains(key) && !cx.forwarders.contains(key)
 }
 
-// Where member `name` of struct `n` lives. A field access (`x.name`)
-// looks for fields and methods; a call (`x.name()`) for methods only. The
-// struct's own come first, then the embedded structs one depth at a time;
-// two at the nearest depth that has it make it ambiguous.
-fn promote(cx: env.Cx, fields: Bool, n: Str, name: Str) -> Found {
-    let has = |t: Str| (fields && (cx.sfields.get(t) ?? []).any(|f| f.0 == name)) || own_method(cx, t, name)
+// Where member `name` of struct `n` lives, for the code of `file`. A field
+// access (`x.name`) looks for fields and methods; a call (`x.name()`) for
+// methods only. The struct's own come first, then the embedded structs one
+// depth at a time; two at the nearest depth that has it make it ambiguous.
+// A field private to another module is passed over, as if it were not there.
+fn promote(st: env.State, cx: env.Cx, file: Int, fields: Bool, n: Str, name: Str) -> Found {
+    lookup_member(cx, |s, f| st.shows(cx, s, file, f), fields, n, name)
+}
+
+// `sees(s, f)`: whether field `f` of struct `s` counts.
+fn lookup_member(cx: env.Cx, sees: fn(ast.StructDecl, Str) -> Bool, fields: Bool, n: Str, name: Str) -> Found {
+    let has = |t: Str| (fields && has_field(cx, sees, t, name)) || own_method(cx, t, name)
     if has(n) {
         return Own
     }
     let embeds_of = |at: (Str, List[Str])| match cx.structs.get(at.0) {
-        Some(s) => s.embeds.flat_map(|f| match s.fields.find(|x| x.name == f).map(|x| x.ty.desc) {
-            Some(TyName(tn, _)) if cx.structs.contains(tn) => [(tn, at.1 + [f])],
+        Some(s) => s.embeds.flat_map(|f| match embed_type(s, f) {
+            Some(tn) if cx.structs.contains(tn) && sees(s, f) => [(tn, at.1 + [f])],
             _ => [],
         }),
         None => [],
@@ -1759,6 +1777,76 @@ fn promote(cx: env.Cx, fields: Bool, n: Str, name: Str) -> Found {
         }
     }
     Missing
+}
+
+fn has_field(cx: env.Cx, sees: fn(ast.StructDecl, Str) -> Bool, t: Str, name: Str) -> Bool {
+    (cx.sfields.get(t) ?? []).any(|f| f.0 == name) && cx.structs.get(t).map(|s| sees(s, name)) ?? true
+}
+
+// The struct an embedded field holds.
+fn embed_type(s: ast.StructDecl, f: Str) -> Option[Str] {
+    match s.fields.find(|x| x.name == f).map(|x| x.ty.desc) {
+        Some(TyName(tn, _)) => Some(tn),
+        _ => None,
+    }
+}
+
+// What `promote` passed over: the private field that `name` is, or is
+// reached through, with the struct that declares it.
+fn hidden(st: env.State, cx: env.Cx, file: Int, fields: Bool, n: Str, name: Str) -> Option[(Str, Str)] {
+    let path = match lookup_member(cx, |_, _| true, fields, n, name) {
+        Own => [],
+        Path(path, _) => path,
+        Ambiguous(paths) => paths[0],
+        Missing => {
+            return None
+        },
+    }
+    let mut at = n
+    for f in path {
+        match cx.structs.get(at) {
+            Some(s) if st.shows(cx, s, file, f) => {
+                at = embed_type(s, f) ?? at
+            },
+            _ => {
+                return Some((at, f))
+            },
+        }
+    }
+    Some((at, name))
+}
+
+// Why the code of `file` cannot use the method `m` that struct `n`, of type
+// `t`, gets from an embedded one: a private field is on the way, or it would
+// find another than `n`'s own module does. None when it can, or when `n`
+// has no such method at all.
+fn out_of_reach(st: env.State, cx: env.Cx, file: Int, t: types.Ty, n: Str, m: Str) -> Option[Str] {
+    let s = match cx.structs.get(n) {
+        Some(s) if !own_method(cx, n, m) => s,
+        _ => {
+            return None
+        },
+    }
+    let view = promote(st, cx, file, false, n, m)
+    if view != Missing && view == promote(st, cx, s.span.file, false, n, m) {
+        return None
+    }
+    match view {
+        Ambiguous(paths) => Some(ambiguity(n, m, paths)),
+        _ => hidden(st, cx, file, false, n, m).map(|x| "`{st.show(t)}` has no method `{m}` here: it is reached through field `{x.1}` of `{x.0}`, which is private"),
+    }
+}
+
+// E0402 when `name` names something a private field keeps from here;
+// returns whether it does.
+fn hidden_use(mut st: env.State, cx: env.Cx, fields: Bool, n: Str, name: Str, sp: ast.Span) -> Bool {
+    match hidden(st, cx, sp.file, fields, n, name) {
+        Some((s, f)) => {
+            st.private_field(cx, if f == name { None } else { Some(name) }, s, f, sp)
+            true
+        },
+        None => false,
+    }
 }
 
 // `recv` (of type `rt`, already checked) followed by the embedded fields
@@ -1963,7 +2051,7 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
         None => {},
     }
     match rt {
-        TNamed(n, _) if cx.sfields.contains(n) => match promote(cx, false, n, name) {
+        TNamed(n, _) if cx.sfields.contains(n) => match promote(st, cx, nsp.file, false, n, name) {
             // promoted from an embedded struct: `admin.greet()` is `admin.User.greet()`
             Path(path, _) => {
                 let (r, rt2) = embed_path(mut st, cx, recv, rt, path)
@@ -1975,7 +2063,13 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
                 check_args(mut st, cx, fx, args)
                 return TErr
             },
-            _ => {},
+            _ => {
+                let private = !own_method(cx, n, name) && hidden_use(mut st, cx, false, n, name, nsp)
+                if private {
+                    check_args(mut st, cx, fx, args)
+                    return TErr
+                }
+            },
         },
         _ => {},
     }
@@ -2117,14 +2211,14 @@ fn builtin_method_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, r
             let src = cx.text_of(recv.span.file)
             let field_recv = if recv.span.hi <= src.len() { src.slice(recv.span.lo, recv.span.hi) } else { "h" }
             let held_field = match rt {
-                TNamed(n, _) => match (cx.sfields.get(n) ?? []).find(|f| f.0 == name) {
+                TNamed(n, _) => match st.shown_fields(cx, n, nsp.file, cx.sfields.get(n) ?? []).find(|f| f.0 == name) {
                     Some(f) => st.subst.has_fn(f.1),
                     None => false,
                 },
                 _ => false,
             }
             match rt {
-                TNamed(n, _) if (cx.sfields.get(n) ?? []).any(|f| f.0 == name) => {
+                TNamed(n, _) if st.shown_fields(cx, n, nsp.file, cx.sfields.get(n) ?? []).any(|f| f.0 == name) => {
                     if held_field {
                         d = d.note("`{name}` is a field holding a function; call it as `({field_recv}.{name})(...)`")
                     } else {
@@ -2378,11 +2472,22 @@ fn check_place(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) {
 
 // What cannot be changed in place even though it is a place: the target of
 // an assignment (`assign`) or a `mut` argument, after it is checked. A byte
-// of Bytes is assigned to, but is not a place to pass.
-fn check_target(mut st: env.State, lhs: ast.Expr, assign: Bool) {
+// of Bytes is assigned to, but is not a place to pass. A method's name is
+// rewritten when it is checked: a private field may have the same name, and
+// is what was meant.
+fn check_target(mut st: env.State, cx: env.Cx, lhs: ast.Expr, assign: Bool) {
     match env.form(st.rewrites, lhs) {
         EBlock(_) => {
-            st.report(diag.error("E0209", lhs.span, "a method cannot be assigned to"))
+            let private = match lhs.desc {
+                EField(r, name, nsp) => match st.subst.repr(st.type_of(r)) {
+                    TNamed(n, _) if cx.sfields.contains(n) => hidden_use(mut st, cx, true, n, name, nsp),
+                    _ => false,
+                },
+                _ => false,
+            }
+            if !private {
+                st.report(diag.error("E0209", lhs.span, "a method cannot be assigned to"))
+            }
         },
         EIndex(b, _) if st.subst.repr(st.type_of(b)) == TBytes && !assign => {
             let d = diag.error("E0209", lhs.span, "a byte of `Bytes` cannot be passed as `mut`").note("assign it instead: `b[i] = x`")
@@ -2481,7 +2586,7 @@ fn check_method_args(mut st: env.State, cx: env.Cx, fx: env.Fx, key: Str, name: 
 fn check_mut_arg(mut st: env.State, cx: env.Cx, fx: env.Fx, a: ast.Expr, x: ast.Expr, p: types.Ty) {
     check_place(mut st, cx, fx, x)
     let t = check_expr(mut st, cx, fx, x)
-    check_target(mut st, x, false)
+    check_target(mut st, cx, x, false)
     let ok = st.unify(p, t)
     if !ok {
         st.report(diag.error("E0201", x.span, "a `mut` argument must have exactly the parameter's type: expected `{st.show(p)}`, found `{st.show(t)}`"))
@@ -2504,11 +2609,11 @@ fn mut_receiver_if(mut st: env.State, cx: env.Cx, fx: env.Fx, is_mut: Bool, recv
         // check already wrapped it
         EMut(x) => {
             check_place(mut st, cx, fx, x)
-            check_target(mut st, x, false)
+            check_target(mut st, cx, x, false)
         },
         d => {
             check_place(mut st, cx, fx, recv)
-            check_target(mut st, recv, false)
+            check_target(mut st, cx, recv, false)
             let inner = st.node(d, recv.span)
             st.set_type(inner, st.type_of(recv))
             st.set_inst(inner, st.inst_of(recv))
@@ -2756,7 +2861,7 @@ fn reads(rw: Map[Int, ast.ExprDesc], n: Str, e: ast.Expr) -> Bool {
 // ---------- `?`, operators, closures, literals ----------
 
 // Can errors of type `e` become `dyn Error`? None if so, else why not.
-fn error_conversion(mut st: env.State, cx: env.Cx, e: types.Ty) -> Option[Str] {
+fn error_conversion(mut st: env.State, cx: env.Cx, file: Int, e: types.Ty) -> Option[Str] {
     match st.subst.repr(e) {
         TDyn("Error", []) | TErr | TStr | TNamed("IoError", _) => None,
         TVar(_) => {
@@ -2774,7 +2879,7 @@ fn error_conversion(mut st: env.State, cx: env.Cx, e: types.Ty) -> Option[Str] {
             if st.subst.has_fn(ct) || st.subst.has_chan(ct) {
                 return Some(st.holds_fn_through(ct) ?? "`{st.show(ct)}` holds a function or channel")
             }
-            satisfies(mut st, cx, ct, env.Bound { iface: "Error", args: [] })
+            satisfies(mut st, cx, file, ct, env.Bound { iface: "Error", args: [] })
         },
         t => Some("`{st.show(t)}` does not satisfy `Error`"),
     }
@@ -2860,7 +2965,7 @@ fn check_try_ok(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr, context:
             match st.subst.repr(fx.ret) {
                 TNamed("Result", [_, fe]) if is_dyn_error(st, fe) || ctxd => {
                     if is_dyn_error(st, fe) {
-                        let why = error_conversion(mut st, cx, e)
+                        let why = error_conversion(mut st, cx, sp.file, e)
                         match why {
                             Some(why) => {
                                 let hint = if st.held(e).is_some() || st.subst.has_fn(e) || st.subst.has_chan(e) {
@@ -2878,8 +2983,8 @@ fn check_try_ok(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr, context:
                 TNamed("Result", [_, fe]) => {
                     let ok = st.unify(fe, e)
                     if !ok {
-                        let we = error_conversion(mut st, cx, e)
-                        let wf = if we.is_none() { error_conversion(mut st, cx, fe) } else { we }
+                        let we = error_conversion(mut st, cx, sp.file, e)
+                        let wf = if we.is_none() { error_conversion(mut st, cx, sp.file, fe) } else { we }
                         let mut d = diag.error("E0202", sp, "`?` would return an error of type `{st.show(e)}`, but this function returns errors of type `{st.show(fe)}`").note("convert the error first with `.map_error(|e| ...)`, or return `dyn Error`, which any error type with a `message` method converts to")
                         if we.is_none() && wf.is_none() {
                             d = dyn_error_fix(d, fx)
@@ -3165,8 +3270,10 @@ fn check_closure(mut st: env.State, cx: env.Cx, fx: env.Fx, ps: List[ast.Closure
 
 // `field: value` pairs set once each, and every value checked: against the
 // field's type, or alone when the struct has no such field. `extra_notes`
-// says more about a field the struct does not have.
-fn check_field_inits(mut st: env.State, cx: env.Cx, fx: env.Fx, name: Str, decl: List[(Str, types.Ty)], inst: List[(Str, types.Ty)], fields: List[ast.FieldInit], extra_notes: fn(Str) -> List[Str]) -> List[Str] {
+// says more about a field the struct does not have. `copy`: for `with`,
+// which names only fields this file may (a literal that cannot be written
+// here is reported once, by `buildable`).
+fn check_field_inits(mut st: env.State, cx: env.Cx, fx: env.Fx, name: Str, decl: List[(Str, types.Ty)], inst: List[(Str, types.Ty)], fields: List[ast.FieldInit], copy: Bool, extra_notes: fn(Str) -> List[Str]) -> List[Str] {
     let mut seen: List[Str] = []
     for f in fields {
         if seen.contains(f.name) {
@@ -3176,12 +3283,16 @@ fn check_field_inits(mut st: env.State, cx: env.Cx, fx: env.Fx, name: Str, decl:
         }
         match decl.find(|x| x.0 == f.name) {
             Some((_, ft)) => {
-                st.deprecated_use(cx, f.name, name + "." + f.name, f.span)
+                if copy && !st.shown_fields(cx, name, f.span.file, decl).any(|x| x.0 == f.name) {
+                    st.private_field(cx, None, name, f.name, f.span)
+                } else {
+                    st.deprecated_use(cx, f.name, name + "." + f.name, f.span)
+                }
                 expect(mut st, cx, fx, f.value, st.subst.subst(inst, ft))
             },
             None => {
                 let d = extra_notes(f.name).fold(diag.error("E0103", f.span, "struct `{name}` has no field `{f.name}`"), |d, n| d.note(n))
-                st.did_you_mean(d, f.name, decl.map(|x| x.0))
+                st.did_you_mean(d, f.name, st.shown_fields(cx, name, f.span.file, decl).map(|x| x.0))
                 let _ = check_expr(mut st, cx, fx, f.value)
             },
         }
@@ -3208,16 +3319,17 @@ fn check_struct_lit(mut st: env.State, cx: env.Cx, fx: env.Fx, name: Str, nsp: a
     let gen = cx.structs.get(name).map(|s| s.generics) ?? []
     let targs = st.fresh_list(gen.len())
     st.add_type_bounds(cx, name, targs, nsp)
-    let embedded = |fname: Str| match promote(cx, true, name, fname) {
+    let embedded = |fname: Str| match promote(st, cx, nsp.file, true, name, fname) {
         Path(p, _) => {
             let top = p[0]
             ["`{fname}` belongs to the embedded `{p.join(".")}`; set it there: `{top}: {top} \{ {fname}: ... }`"]
         },
         _ => [],
     }
-    let seen = check_field_inits(mut st, cx, fx, name, decl, gen.zip(targs), fields, embedded)
+    let can = st.buildable(cx, name, fields, nsp)
+    let seen = check_field_inits(mut st, cx, fx, name, decl, gen.zip(targs), fields, false, embedded)
     let missing = decl.filter(|f| !seen.contains(f.0))
-    if !missing.is_empty() {
+    if can && !missing.is_empty() {
         let listed = missing.map(|f| "`" + f.0 + "`").join(", ")
         st.report(diag.error("E0206", sp, "missing field{env.plural(missing.len())} {listed} in `{name}`"))
     }
@@ -3261,12 +3373,18 @@ fn check_safe(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, base: ast.
 
 // `{ base with x: 1, y }`: a copy of a struct value with some fields
 // replaced; the same field errors as a struct literal, minus "missing".
-fn check_with(mut st: env.State, cx: env.Cx, fx: env.Fx, base: ast.Expr, fields: List[ast.FieldInit], sp: ast.Span) -> types.Ty {
+fn check_with(mut st: env.State, cx: env.Cx, fx: env.Fx, base: ast.Expr, fields: List[ast.FieldInit], sp: ast.Span, want: Option[types.Ty]) -> types.Ty {
     let bt = check_expr(mut st, cx, fx, base)
+    match (st.subst.repr(bt), want) {
+        (TVar(_), Some(w)) => {
+            st.unify_at(base.span, w, bt)
+        },
+        _ => {},
+    }
     match st.subst.repr(bt) {
         TNamed(name, targs) if cx.sfields.contains(name) && !ast.is_tuple_name(name) => {
             let gen = cx.structs.get(name).map(|s| s.generics) ?? []
-            check_field_inits(mut st, cx, fx, name, cx.sfields.get(name) ?? [], gen.zip(targs), fields, |_| [])
+            check_field_inits(mut st, cx, fx, name, cx.sfields.get(name) ?? [], gen.zip(targs), fields, true, |_| [])
             bt
         },
         TErr => {
@@ -3324,16 +3442,17 @@ fn check_match(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Expr, arms: Lis
     // an arm, or an alternative in one, that the unguarded arms before it
     // already cover can never run (not looked for after an error in the
     // arms, whose patterns may then not fit their type)
+    let file = if st.cur_fn.contains("$") { -1 } else { sp.file }
     if st.error_count() == errors_before {
         let mut before: List[List[ast.Pat]] = []
         for arm in arms {
             let alts = exhaust.alternatives(arm.pat)
-            if !exhaust.useful(cx, st.subst, true, before, [arm.pat], [scrutinee]) {
+            if !exhaust.useful(cx, st.subst, file, true, before, [arm.pat], [scrutinee]) {
                 st.report(diag.warning("W0002", arm.pat.span, "this arm can never match: the arms before it cover every value it matches"))
             } else if alts.len() > 1 {
                 let mut seen = before
                 for alt in alts {
-                    if !exhaust.useful(cx, st.subst, true, seen, [alt], [scrutinee]) {
+                    if !exhaust.useful(cx, st.subst, file, true, seen, [alt], [scrutinee]) {
                         st.report(diag.warning("W0002", alt.span, "this alternative can never match: the arms and alternatives before it cover every value it matches"))
                     }
                     seen = [[alt]] + seen
@@ -3350,7 +3469,7 @@ fn check_match(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Expr, arms: Lis
     }
     // a guarded arm may not apply, so it covers nothing
     let unguarded = arms.filter(|a| a.guard.is_none()).map(|a| a.pat)
-    let missing = exhaust.missing_arms(cx, st.subst, scrutinee, unguarded)
+    let missing = exhaust.missing_arms(cx, st.subst, file, scrutinee, unguarded)
     if missing.is_empty() {
         return result
     }
@@ -3363,7 +3482,17 @@ fn check_match(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Expr, arms: Lis
     let at = if own_line { line_start } else { close }
     let arm_indent = (if own_line { indent } else { "" }) + "    "
     let text = (if own_line { "" } else { "\n" }) + missing.map(|m| "{arm_indent}{m} => panic(\"unhandled\"),\n").join("")
-    let d = diag.error("E0204", sp, "`match` does not cover {missing.map(|m| "`" + m + "`").join(", ")}").fix("add the missing arms", { sp with lo: at, hi: at }, text)
+    let listed = missing.map(|m| "`" + m + "`").join(", ")
+    let mut seen: Map[Str, Bool] = map()
+    let gains = exhaust.gains_inside(cx, st.subst, file, scrutinee, mut seen)
+    // what is missing without the variants an enum may gain
+    let known = if gains.is_some() { exhaust.missing_arms(cx, st.subst, -1, scrutinee, unguarded) } else { missing }
+    let here = { sp with lo: at, hi: at }
+    let d = match gains {
+        Some(n) if known.is_empty() => diag.error("E0204", sp, "`{n}` may gain variants, so this `match` needs an arm for the others").fix("add " + listed, here, text),
+        Some(n) if known != missing => diag.error("E0204", sp, "`match` does not cover {listed}").note("`{n}` may gain variants").fix("add the missing arms", here, text),
+        _ => diag.error("E0204", sp, "`match` does not cover {listed}").fix("add the missing arms", here, text),
+    }
     st.report(d)
     result
 }
@@ -3493,6 +3622,7 @@ fn check_struct_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: a
     let targs = st.fresh_list(gen.len())
     st.unify_at(p.span, t, TNamed(name, targs))
     let inst = gen.zip(targs)
+    let shown = st.shown_fields(cx, name, nsp.file, decl)
     let mut fx = fx
     let mut seen: List[Str] = []
     for f in fields {
@@ -3503,22 +3633,52 @@ fn check_struct_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: a
         }
         let ft = match decl.find(|x| x.0 == f.name) {
             Some((_, ft)) => {
-                st.deprecated_use(cx, f.name, name + "." + f.name, f.span)
+                if shown.any(|x| x.0 == f.name) {
+                    st.deprecated_use(cx, f.name, name + "." + f.name, f.span)
+                } else {
+                    st.private_field(cx, None, name, f.name, f.span)
+                }
                 st.subst.subst(inst, ft)
             },
             None => {
-                st.did_you_mean(diag.error("E0103", f.span, "struct `{name}` has no field `{f.name}`"), f.name, decl.map(|x| x.0))
+                st.did_you_mean(diag.error("E0103", f.span, "struct `{name}` has no field `{f.name}`"), f.name, shown.map(|x| x.0))
                 TErr
             },
         }
         fx = check_pat(mut st, cx, fx, ft, f.pat)
     }
     let missing = decl.filter(|f| !seen.contains(f.0))
-    if !missing.is_empty() && !rest {
+    let hides = shown.len() < decl.len()
+    let grows = match cx.structs.get(name) {
+        Some(s) => s.grows.is_some() && st.from_outside(cx, s, nsp.file),
+        None => false,
+    }
+    if (hides || grows) && !rest {
+        // another module cannot name every field, now or later
+        let why = if hides { "has private fields" } else { "may gain fields" }
+        let end = fields.fold(nsp.hi, |hi, f| hi.max(f.span.hi).max(f.pat.span.hi))
+        let (at, text) = end_with_rest(cx, p.span, fields.is_empty(), end)
+        st.report(diag.error("E0206", p.span, "the pattern for `{name}` must end with `..`: it {why}").fix("add `..`", at, text))
+    } else if !missing.is_empty() && !rest {
         let listed = missing.map(|f| "`" + f.0 + "`").join(", ")
         st.report(diag.error("E0206", p.span, "missing field{env.plural(missing.len())} {listed} in the pattern for `{name}`").note("name every field, or end the pattern with `..` to match any value of the others"))
     }
     fx
+}
+
+// Where a pattern's `..` goes in, and its text: before the `}` that ends
+// `sp`, after the last of its items, which ends at `hi`.
+fn end_with_rest(cx: env.Cx, sp: ast.Span, empty: Bool, hi: Int) -> (ast.Span, Str) {
+    let src = cx.text_of(sp.file)
+    let close = { sp with lo: sp.hi - 1, hi: sp.hi - 1 }
+    let between = if hi <= close.lo && close.lo <= src.len() { src.slice(hi, close.lo) } else { "" }
+    if empty {
+        (close, " .. ")
+    } else if between.contains(",") {
+        (close, ".. ")
+    } else {
+        ({ sp with lo: hi, hi }, ", ..")
+    }
 }
 
 fn check_pats(mut st: env.State, cx: env.Cx, fx: env.Fx, ts: List[types.Ty], ps: List[ast.Pat]) -> env.Fx {
@@ -3830,8 +3990,12 @@ fn check_stmt(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Stmt) -> (Bool, 
                 let t = check_expr(mut st, cx, fx, lhs)
                 t
             }
-            check_target(mut st, lhs, true)
-            expect(mut st, cx, fx, rhs, lt)
+            check_target(mut st, cx, lhs, true)
+            let want = match env.form(st.rewrites, lhs) {
+                EBlock(_) => TErr,
+                _ => lt,
+            }
+            expect(mut st, cx, fx, rhs, want)
             (false, fx)
         },
         SExpr(e) => {

@@ -1,0 +1,73 @@
+// A conversion reads and builds every field, so it needs what a literal
+// would: each field `pub`, or the type's own `@encode` and `@decode`.
+use bank
+use json
+use protobuf
+use shape
+use sql
+use toml
+use yaml
+
+struct Report {
+    title: Str,
+    branches: Map[Str, bank.Branch],
+}
+
+@derive(shape)
+struct Fine {
+    n: Int,
+}
+
+// a field of this file is its own to convert
+struct Mine {
+    n: Int,
+    note: bank.Note,
+    price: bank.Money,
+}
+
+fn jsons(a: bank.Account, r: Report) -> Result[(), Str] {
+    let _ = json.encode(a)
+    let _ = json.to_value([a])
+    let _ = json.encode(r)
+    let _: bank.Account = json.decode("")?
+    let _: Option[bank.Holder] = json.from_value(json.Null)?
+    Ok(())
+}
+
+fn others(a: bank.Account, row: sql.Row) -> Result[(), Str] {
+    let _ = yaml.encode(a)
+    let _: bank.Branch = toml.decode("")?
+    let _: bank.Account = protobuf.decode("".to_bytes())?
+    let _ = protobuf.encode(a)
+    let _ = sql.values(a)
+    Ok(())
+}
+
+fn rows(db: sql.Db) -> Result[List[bank.Account], IoError] {
+    db.all("select 1")
+}
+
+fn represented(m: bank.Money, mine: Mine, s: bank.Sealed[Int], t: bank.Sealed[bank.Account]) -> Result[(), Str] {
+    let _ = json.encode(m)
+    let _: Mine = json.decode(json.encode(mine))?
+    let _ = yaml.encode(s)
+    let _ = yaml.encode(t)
+    Ok(())
+}
+
+fn shapes() {
+    let _: shape.Of[bank.Account] = shape.of()
+    let _: shape.Of[List[bank.Account]] = shape.of()
+    let _: shape.Of[bank.Branch] = shape.of()
+    let _: shape.Of[Fine] = shape.of()
+}
+
+fn defaults() -> bank.Account {
+    let a: bank.Account = default()
+    { a with owner: "ana" }
+}
+
+fn main(root: Root) -> Result[(), Str] {
+    root.stdout.print(bank.save(defaults()))
+    Ok(())
+}
