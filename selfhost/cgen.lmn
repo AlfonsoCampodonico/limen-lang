@@ -3477,9 +3477,13 @@ fn type_defs(mut self: Cg) -> List[Str] {
         }
     }
     // dup/drop/eq/show definitions
+    // pushed one by one: `out = out + ls` copied everything so far for
+    // each type, which was most of cgen's time on a large program
     for t in named {
         let ls = self.value_fns(t)
-        out = out + ls
+        for l in ls {
+            out.push(l)
+        }
     }
     let ls = self.cmp_defs()
     out + ls
@@ -3825,7 +3829,9 @@ fn cmp_defs(mut self: Cg) -> List[Str] {
                 out.push("    case {k}:")
                 for (i, pt) in v.1.with_index() {
                     let lines = self.hash_part(n, i + 1, pt, "v->u.v{k}.f{i}")
-                    out = out + lines
+                    for l in lines {
+                        out.push(l)
+                    }
                 }
                 out.push("      break;")
             }
@@ -3833,7 +3839,9 @@ fn cmp_defs(mut self: Cg) -> List[Str] {
         } else {
             for (i, f) in self.fields_of(t).with_index() {
                 let lines = self.hash_part(n, i, f.1, "v->f{i}")
-                out = out + lines
+                for l in lines {
+                    out.push(l)
+                }
             }
         }
         out.push("  return h;")
@@ -3863,7 +3871,9 @@ fn cmp_defs(mut self: Cg) -> List[Str] {
                     out.push("  int64_t n_ = a->len < b->len ? a->len : b->len;")
                     out.push("  for (; i < n_; i++) \{")
                     let lines = self.cmp_item(n, e, "a->data[i]", "b->data[i]", "i + 1")
-                    out = out + lines
+                    for l in lines {
+                        out.push(l)
+                    }
                     out.push("  }")
                     out.push("  return a->len == b->len ? 0 : w_cmp_res(a->len < b->len ? -1 : 1);")
                 },
@@ -3876,7 +3886,9 @@ fn cmp_defs(mut self: Cg) -> List[Str] {
                             let next = if i < v.1.len() - 1 { "{i + 1}" } else { "" }
                             out.push("  if (i <= {i}) \{")
                             let lines = self.cmp_item(n, pt, "a->u.v{k}.f{i}", "b->u.v{k}.f{i}", next)
-                            out = out + lines
+                            for l in lines {
+                                out.push(l)
+                            }
                             out.push("  }")
                         }
                         out.push("      break;")

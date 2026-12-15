@@ -25,6 +25,7 @@
 use disk
 use gitdeps
 use hash
+use par
 use paths
 
 // What a build reads of its surroundings: the variables above, read once,
@@ -209,7 +210,25 @@ fn context(self: Builder, argv: List[Str]) -> Str {
 }
 
 fn cache_key(self: Builder, c_text: Str, argv: List[Str]) -> Str {
-    hash.md5_hex((c_text + "\0" + self.context(argv)).to_bytes())
+    digest(c_text + "\0" + self.context(argv))
+}
+
+// The MD5 of `text`, as hex; past a megabyte, the MD5 of its megabytes'
+// MD5s, computed on every core: a large program's C is tens of megabytes,
+// and one MD5 over it took a tenth of a second of each rebuild.
+fn digest(text: Str) -> Str {
+    let mb = 1 << 20
+    if text.len() <= mb {
+        return hash.md5_hex(text.to_bytes())
+    }
+    let mut starts: List[Int] = []
+    let mut at = 0
+    while at < text.len() {
+        starts.push(at)
+        at = at + mb
+    }
+    let parts = par.map(starts, |a| hash.md5_hex(text.slice(a, a + mb).to_bytes()))
+    hash.md5_hex(("big\0" + parts.join("")).to_bytes())
 }
 
 // What a finished build is kept as in the cache, so the front-end stamp
@@ -560,11 +579,14 @@ enum HeaderItem {
 // Lines a to b of `lines`, joined. (skip and take would copy the rest of
 // the program's lines for each definition.)
 fn join_lines(lines: List[Str], a: Int, b: Int) -> Str {
-    let mut out = lines[a]
-    for k in a + 1..<b + 1 {
-        out = out + "\n" + lines[k]
+    if a == b {
+        return lines[a]
     }
-    out
+    let mut own: List[Str] = []
+    for k in a..<b + 1 {
+        own.push(lines[k])
+    }
+    own.join("\n")
 }
 
 pub fn split_program(text: Str) -> Option[(Str, List[Str])] {
@@ -1016,9 +1038,12 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
     let mut objs: List[Str] = []
     // the objects compiled here, and where the cache keeps each
     let mut made: List[(Str, Str)] = []
+    // the pieces' keys, on every core
+    let piece_ctx = self.context(piece_argv("piece.c", "piece.o"))
+    let keys = par.map(pieces, |text| hash.md5_hex((head + text + "\0" + piece_ctx).to_bytes()) + ".o")
     for (i, text) in pieces.with_index() {
         let source = head + text
-        let key = self.cache_key(source, piece_argv("piece.c", "piece.o")) + ".o"
+        let key = keys[i]
         match dir {
             Some(d) if fs.exists(n.in_fs(paths.concat(d, key))) => {
                 let _ = fs.touch(n.in_fs(paths.concat(d, key)))
@@ -1138,7 +1163,7 @@ fn compile_c(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Result[Op
     // the key leaves out where this build's files go
     let shape = n.command(self.dev, cflags, all_libs, "prog.c", "prog")
     let context = self.context(shape)
-    let key = hash.md5_hex((text + "\0" + context).to_bytes())
+    let key = digest(text + "\0" + context)
     let kept = Kept { key, context, run: false, tls: c_text.starts_with(tls_marker()), libs }
     let cached = paths.concat(dir, key)
     if fs.exists(n.in_fs(cached)) && self.copy(cached, exe) {

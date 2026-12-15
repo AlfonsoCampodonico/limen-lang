@@ -1113,7 +1113,7 @@ else
   cat "$out/got.err"
   failed=1
 fi
-# The front-end stamp is not the default yet, and neither is its check:
+# The front-end stamp's check is long, so it is not run by default:
 # CHECK_STAMP=1 runs it.
 if [ -n "${CHECK_STAMP:-}" ]; then
 # The front-end stamp (selfhost/stamp.lmn), which only the compiler

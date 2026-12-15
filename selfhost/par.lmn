@@ -1,0 +1,23 @@
+// A map over a list that runs on every core: the work per item of the
+// passes that go function by function (ownership, common calls), once
+// their whole-program analysis is done. The result is the same as
+// `xs.map(f)`, in the same order: a group gives its tasks' results in the
+// order they were started, and `f` sees nothing but its item.
+//
+// The items go out in a few dozen chunks rather than one task each, so a
+// task's cost (sharing what its closure captures, a fiber) is paid per
+// chunk. Short lists are mapped here, where a group would cost more than
+// it saves.
+
+pub fn map[T, U](xs: List[T], f: fn(T) -> U) -> List[U] {
+    if xs.len() < 64 {
+        return xs.map(f)
+    }
+    let size = (xs.len() + 47) / 48
+    let parts = group g {
+        for chunk in xs.chunks(size) {
+            g.go(|| chunk.map(f))
+        }
+    }
+    parts.flat_map(|p| p)
+}
