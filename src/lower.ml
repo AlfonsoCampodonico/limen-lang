@@ -17,6 +17,10 @@ type gctx = {
   mutable queue : (string * fn_decl * (string * ty) list) list;
   mutable out : I.fn list;
   mutable counter : int;
+  (* the C name of the function being lowered: its closures and lifted
+     functions are named after it *)
+  mutable job : string;
+  used : (string, unit) Hashtbl.t; (* the instances' C names *)
 }
 
 (* A `defer` being lowered: its body, the names in scope at the defer, the
@@ -209,19 +213,30 @@ let c_name name =
       if p = "std" then sprintf "ws%d_%s_%s" (String.length m) m (safe rest)
       else sprintf "wp%d_%d_%s_%s_%s" (String.length p) (String.length m) (safe p) m (safe rest)
 
+(* An instance's C name: the function's, and a digest of its type
+   arguments, so that it stays the same when the program uses another
+   instance (a split build then compiles again only the pieces that
+   changed, Native.split_program). Two digests the same take a number. *)
+let instance_name g base key =
+  let d = base ^ "_" ^ String.sub (Digest.to_hex (Digest.string key)) 0 8 in
+  let taken n = Hashtbl.mem g.used n in
+  let n = if not (taken d) then d else let rec next k = let n = sprintf "%s_%d" d k in if taken n then next (k + 1) else n in next 2 in
+  Hashtbl.replace g.used n ();
+  n
+
 let instance g name (targs : (string * ty) list) =
   let key = name ^ "[" ^ String.concat "," (List.map (fun (_, t) -> show t) targs) ^ "]" in
   match Hashtbl.find_opt g.instances key with
   | Some c -> c
   | None ->
-    let c = if targs = [] then c_name name else sprintf "%s_%d" (c_name name) (Hashtbl.length g.instances) in
+    let c = if targs = [] then c_name name else instance_name g (c_name name) key in
     Hashtbl.replace g.instances key c;
     g.queue <- g.queue @ [ (c, Hashtbl.find g.fns name, targs) ];
     c
 
 let lift g ~params ~ret ~body =
   g.counter <- g.counter + 1;
-  let name = sprintf "wf_lift%d" g.counter in
+  let name = sprintf "wl%d_%s" g.counter g.job in
   g.out <- { I.fname = name; params; captures = []; is_closure = true; borrowed = []; ret; body } :: g.out;
   name
 
@@ -1234,7 +1249,7 @@ and lower_closure f ps body ty =
   let a = lower cf body in
   emit cf (I.Return a);
   f.g.counter <- f.g.counter + 1;
-  let name = sprintf "wf_clo%d" f.g.counter in
+  let name = sprintf "wc%d_%s" f.g.counter f.g.job in
   let caps = !(cf.caps) in
   f.g.out <-
     { I.fname = name; params; captures = List.map snd caps; is_closure = true; borrowed = []; ret = rt; body = List.rev cf.buf }
@@ -1431,7 +1446,7 @@ let lower_program ?(tests = false) (user_items : item list) : I.program * gctx =
   Hashtbl.reset pure_fn_vars;
   let g =
     { fns = Hashtbl.create 16; structs = Hashtbl.create 16; enums = Hashtbl.create 16;
-      ctors = Hashtbl.create 16; instances = Hashtbl.create 16; queue = []; out = []; counter = 0 }
+      ctors = Hashtbl.create 16; instances = Hashtbl.create 16; queue = []; out = []; counter = 0; job = ""; used = Hashtbl.create 16 }
   in
   let owners = Hashtbl.create 16 in
   List.iter
@@ -1477,6 +1492,13 @@ let lower_program ?(tests = false) (user_items : item list) : I.program * gctx =
     match g.queue with
     | (c, d, env) :: rest ->
       g.queue <- rest;
+      (* numbers start again in each function, so that a change to one
+         leaves the C of the others as it was *)
+      g.job <- c;
+      g.counter <- 0;
+      var_counter := 0;
+      guard_counter := 0;
+      Hashtbl.reset pure_fn_vars;
       let f = lower_fn g c d env in
       (* lowering may have added lifted closures to g.out; read it afterwards *)
       g.out <- f :: g.out;

@@ -19,6 +19,7 @@ use diag
 use exhaust
 use ffi
 use floats
+use hash
 use hoist
 use intset
 use ir
@@ -87,6 +88,7 @@ struct Cg {
     types: List[types.Ty],
     lits: Map[Str, Str],
     lit_order: List[(Str, Str)],
+    lit_names: Map[Str, Bool],
     // C names of enums that contain themselves, boxed behind a pointer
     boxed: List[Str],
     // lists known unique inside the current loop
@@ -130,13 +132,13 @@ struct Cg {
     pure: Map[Str, pure.Info],
     // pure calls the current function keeps across a loop
     plan: pure.Plan,
-    // the last slot number given, in the whole program
+    // the last slot number given, in the current function
     slot: Int,
     // the loops of the current function met so far, in the order the
     // planner numbers them, and those whose slots are being written
     loops: Int,
     slotted: List[Int],
-    // the deadline scopes written so far, in the whole program
+    // the deadline scopes written so far, in the current function
     scopes: Int,
     tls: Bool,
     // the C functions whose first parameter is a `mut` one (a `mut self`
@@ -313,7 +315,17 @@ fn lit(mut self: Cg, s: Str) -> Str {
     match self.lits.get(s) {
         Some(n) => n,
         None => {
-            let n = "lit{self.lits.len()}"
+            // named by its text, so that a new string elsewhere in the
+            // program leaves this one's name, and the C that uses it, as
+            // they were
+            let d = "lit_" + hash.md5_hex(s.to_bytes()).slice(0, 12)
+            let mut n = d
+            let mut k = 2
+            while self.lit_names.contains(n) {
+                n = "{d}_{k}"
+                k = k + 1
+            }
+            self.lit_names[n] = true
             self.lits[s] = n
             self.lit_order.push((n, s))
             n
@@ -3149,7 +3161,9 @@ fn vols_in(acc: List[Int], ss: List[ir.Stmt]) -> List[Int] {
 
 fn fn_body(mut self: Cg, f: ir.Fn) {
     self.vols = guard_vols(f.body)
-    (self.plan, self.slot) = pure.plan(self.pure, f, self.slot)
+    // slots and deadline scopes are numbered in each function
+    (self.plan, self.slot) = pure.plan(self.pure, f, 0)
+    self.scopes = 0
     self.loops = 0
     self.slotted = []
     let sig = self.signature(f)
@@ -3955,6 +3969,7 @@ pub fn program(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime
         types: [],
         lits: map(),
         lit_order: [],
+        lit_names: map(),
         boxed: [],
         uniq: [],
         task_tys: [],

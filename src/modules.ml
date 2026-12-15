@@ -321,6 +321,13 @@ let dep_dirs : (string * string) list ref = ref []
 (* embedded files for this load: (module, path as written, size) *)
 let embedded : (string * string * int) list ref = ref []
 
+(* What each embedded file held, as a digest, by the module and path that
+   read it: with the sources the loader read (Source.table) it is all a
+   build's C is made from (Native.program_key). *)
+let embed_digests : string list ref = ref []
+
+let note_embed m path text = embed_digests := (m ^ "\000" ^ path ^ "\000" ^ Digest.to_hex (Digest.string text)) :: !embed_digests
+
 (* The directories a module's embedded files may come from: its
    dependency's, or the main package's and then its embed roots. *)
 let embed_dirs (m : modinfo) =
@@ -377,6 +384,7 @@ let embed_file (m : modinfo) name path sp : expr_desc option =
               fail (Printf.sprintf "`%s` is not UTF-8 text; use `embed_bytes(\"%s\")` for a Bytes value" path path)
             else (
               embedded := (m.mname, path, String.length text) :: !embedded;
+              note_embed m.mname path text;
               let lit = mk (EStr [ SPLit text ]) sp in
               Some (if name = "embed" then lit.edesc else EMethod (lit, "to_bytes", sp, []))))
 
@@ -432,7 +440,7 @@ let embed_dir (m : modinfo) path sp : expr_desc option =
           | Ok [] -> fail (Printf.sprintf "`%s` has no files to embed (names starting with `.` are left out)" path)
           | Ok files ->
             let files = List.rev files in
-            List.iter (fun (k, text) -> embedded := (m.mname, path ^ "/" ^ k, String.length text) :: !embedded) files;
+            List.iter (fun (k, text) -> embedded := (m.mname, path ^ "/" ^ k, String.length text) :: !embedded; note_embed m.mname (path ^ "/" ^ k) text) files;
             let pair (k, text) =
               mk (EStruct (tuple_name 2, sp, [ ("0", sp, mk (EStr [ SPLit k ]) sp); ("1", sp, mk (EMethod (mk (EStr [ SPLit text ]) sp, "to_bytes", sp, [])) sp) ])) sp
             in
@@ -1027,6 +1035,7 @@ let load ?cache:c ?(deps : Package.dep list = []) ?root ?roots path src : item l
   packages := deps;
   dep_dirs := List.map (fun (d : Package.dep) -> (d.dname, d.dir)) deps;
   embedded := [];
+  embed_digests := [];
   Hashtbl.reset cyclic;
   alias_uses := [];
   module_pkg := [];

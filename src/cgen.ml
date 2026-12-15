@@ -34,6 +34,7 @@ type ctx = {
   mutable types : ty list; (* composite types, in registration order *)
   lits : (string, string) Hashtbl.t;
   mutable lit_order : (string * string) list;
+  lit_names : (string, unit) Hashtbl.t;
   mutable boxed : string list; (* C names of boxed (recursive) enums *)
   envs : (string, I.var list) Hashtbl.t; (* closure fn -> captures *)
   mutable uniq : int list; (* list vars known unique inside the current loop *)
@@ -166,9 +167,14 @@ let lit c s =
   match Hashtbl.find_opt c.lits s with
   | Some n -> n
   | None ->
-    let n = sprintf "lit%d" (Hashtbl.length c.lits) in
+    (* named by its text, so that a new string elsewhere in the program
+       leaves this one's name, and the C that uses it, as they were *)
+    let d = "lit_" ^ String.sub (Digest.to_hex (Digest.string s)) 0 12 in
+    let taken n = Hashtbl.mem c.lit_names n in
+    let n = if not (taken d) then d else let rec next k = let n = sprintf "%s_%d" d k in if taken n then next (k + 1) else n in next 2 in
     Hashtbl.replace c.lits s n;
-    c.lit_order <- c.lit_order @ [ (n, s) ];
+    Hashtbl.replace c.lit_names n ();
+    c.lit_order <- (n, s) :: c.lit_order;
     n
 
 let where (sp : Span.t) =
@@ -1873,6 +1879,7 @@ let profile_ids : (string, int) Hashtbl.t = Hashtbl.create 64
 let fn_body c out (f : I.fn) =
   c.vols <- guard_vols f.body;
   c.plan <- Pure.plan c.pure f;
+  scope_counter := 0;
   Buffer.add_string out (signature c f ^ " {\n");
   let line s = Buffer.add_string out ("  " ^ s ^ "\n") in
   (* parameters are owned by the function (`mut` ones, and those it only
@@ -2426,7 +2433,7 @@ let program (g : Lower.gctx) (prog : I.program) : string =
   uses_tls := false;
   Hashtbl.reset flat_memo;
   let c =
-    { g; names = Hashtbl.create 32; types = []; lits = Hashtbl.create 32; lit_order = []; boxed = [];
+    { g; names = Hashtbl.create 32; types = []; lits = Hashtbl.create 32; lit_order = []; lit_names = Hashtbl.create 32; boxed = [];
       envs = Hashtbl.create 16; uniq = []; task_tys = []; inrange = []; chan_tys = []; dyns = []; cell_tys = []; cell_names = Hashtbl.create 64; vols = [];
       cmp_tys = []; sort_tys = []; sort_names = Hashtbl.create 16; hash_tys = []; csyms = []; sql_api = false; cstructs = []; cbs = []; kepts = []; bjobs = [];
       pure = Pure.analyse prog; plan = Pure.no_plan (); slotted = [] }
@@ -2676,7 +2683,7 @@ let program (g : Lower.gctx) (prog : I.program) : string =
   let lits = Buffer.create 4096 in
   List.iter
     (fun (n, s) -> Buffer.add_string lits (sprintf "static WStr %s = { 0, %d, (char*)%s };\n" n (String.length s) (c_string s)))
-    c.lit_order;
+    (List.rev c.lit_order);
   let program =
     [ "/* ---- types ---- */"; Buffer.contents types; "/* ---- literals ---- */";
       Buffer.contents lits; "/* ---- closures ---- */"; Buffer.contents envs; Buffer.contents tasks; "/* ---- functions ---- */";

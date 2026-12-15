@@ -38,7 +38,7 @@ pub struct Setting {
 }
 
 pub fn setting(env: Env, place: disk.Place) -> Setting {
-    let names = ["CC", "PATH", "LIMEN_CACHE", "XDG_CACHE_HOME", "HOME", "DEVELOPER_DIR", "LIMEN_OPENSSL", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "LIMEN_STAMP"]
+    let names = ["CC", "PATH", "LIMEN_CACHE", "XDG_CACHE_HOME", "HOME", "DEVELOPER_DIR", "LIMEN_OPENSSL", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "LIMEN_STAMP", "LIMEN_JOBS"]
     let mut vars: Map[Str, Str] = map()
     for n in names {
         vars[n] = env.get(n) ?? ""
@@ -291,12 +291,30 @@ fn keep() -> Int {
 // least recently used. Names with a dot are not entries (copies on their
 // way in).
 pub fn prune(self: Setting, fs: Fs, dir: Str) {
+    self.prune_by(fs, dir, |n| !n.contains("."), keep())
+}
+
+// Keep the newest precompiled headers and the headers they were made from,
+// as src/native.ml does: the runtime's declarations, and each version of a
+// program's own header that was built.
+fn prune_headers(self: Setting, fs: Fs, dir: Str) {
+    self.prune_by(fs, dir, |n| n.ends_with(".pch") && n.index_of(".") == Some(n.len() - 4), 40)
+    self.prune_by(fs, dir, |n| n.ends_with(".h") && n.index_of(".") == Some(n.len() - 2), 40)
+}
+
+// Keep the newest objects (pieces and the runtime), as src/native.ml does.
+fn prune_objects(self: Setting, fs: Fs, dir: Str) {
+    self.prune_by(fs, dir, |n| n.ends_with(".o") && n.index_of(".") == Some(n.len() - 2), 1000)
+}
+
+// Keep the newest `keep` entries of `dir` that `kind` picks.
+fn prune_by(self: Setting, fs: Fs, dir: Str, kind: fn(Str) -> Bool, keep: Int) {
     let at = self.in_fs(dir)
     let names = match fs.list(at) {
-        Ok(ns) => ns.filter(|n| !n.contains(".")),
+        Ok(ns) => ns.filter(kind),
         Err(_) => [],
     }
-    if names.len() <= keep() {
+    if names.len() <= keep {
         return
     }
     let known = self.stat(fs, names.map(|n| paths.concat(dir, n)))
@@ -305,7 +323,7 @@ pub fn prune(self: Setting, fs: Fs, dir: Str) {
         None => 0,
     }
     let newest_first = names.sort_by(|n| 0 - time(n))
-    for n in newest_first.skip(keep()) {
+    for n in newest_first.skip(keep) {
         let _ = fs.remove(paths.concat(at, n))
     }
 }
@@ -348,16 +366,17 @@ fn opt(self: Builder) -> List[Str] {
 //
 // As src/native.ml has it: the runtime is compiled once, as an object kept
 // in the build cache, and its declarations once, as a precompiled header
-// where the C compiler is clang; the program is cut into pieces of about
-// piece_lines() lines that compile at the same time against a shared
-// header. A small program is one piece, compiled and linked in one step.
+// where the C compiler is clang; the program is cut into pieces that
+// compile at the same time against a shared header, each piece's object
+// kept in the cache by its text. A small program is one piece, compiled
+// and linked in one step.
 
 fn piece_lines() -> Int {
     3000
 }
 
-fn pieces_max() -> Int {
-    16
+fn piece_lines_max() -> Int {
+    8192
 }
 
 // The runtime's functions are W_RT, `static` unless this says otherwise
@@ -437,6 +456,88 @@ fn word_byte(c: Int) -> Bool {
     (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
 }
 
+fn digit(c: Int) -> Bool {
+    c >= 48 && c <= 57
+}
+
+// The module a C function was written in, from its name (lower.c_name):
+// `wmN_M_...` and `wsN_M_...` are module M's, `wpK_N_P_M_...` package P's
+// module M's, `wf_...` the main module's; a closure or a lifted function
+// (`wcK_F`, `wlK_F`) is the module's of the function F it was written in.
+// The rest (a type's functions) are "~".
+pub fn module_of(name: Str) -> Str {
+    let b = name.bytes()
+    let n = b.len()
+    let digits = |from: Int| {
+        let mut j = from
+        while j < n && digit(b[j]) {
+            j = j + 1
+        }
+        j
+    }
+    let number = |from: Int, to: Int| name.slice(from, to).parse_int() ?? 0
+    let mut i = 0
+    while true {
+        if i + 2 >= n || b[i] != 119 {
+            return "~"
+        }
+        let c = b[i + 1]
+        if (c == 99 || c == 108) && digit(b[i + 2]) {
+            let j = digits(i + 2)
+            if j < n && b[j] == 95 {
+                i = j + 1
+                continue
+            }
+            return "~"
+        }
+        if c == 102 && b[i + 2] == 95 {
+            return ""
+        }
+        if (c == 109 || c == 115) && digit(b[i + 2]) {
+            let j = digits(i + 2)
+            let m = number(i + 2, j)
+            return if j + 1 + m <= n { name.slice(i, j + 1 + m) } else { "~" }
+        }
+        if c == 112 && digit(b[i + 2]) {
+            let j = digits(i + 2)
+            let k = digits(j + 1)
+            if j < n && k > j + 1 {
+                let e = k + 1 + number(i + 2, j) + 1 + number(j + 1, k)
+                return if e <= n { name.slice(i, e) } else { "~" }
+            }
+            return "~"
+        }
+        return "~"
+    }
+    "~"
+}
+
+// A number from a function's name, the same in both compilers: the first
+// six hex digits of its MD5.
+fn name_hash(name: Str) -> Int {
+    let mut h = 0
+    for c in hash.md5_hex(name.to_bytes()).slice(0, 6).bytes() {
+        h = h * 16 + (if c >= 97 { c - 87 } else { c - 48 })
+    }
+    h
+}
+
+// How a program's functions are cut into pieces, as in src/native.ml: a
+// piece holds functions of the modules in name order, each module's in the
+// order the C has them, and ends after a function whose name's hash is a
+// multiple of the second number once it has the first number of lines, or
+// at three times that. So a change to one function changes its piece, and
+// the pieces around it stay the same text, whose objects the build cache
+// keeps. The first number grows with the program in powers of two.
+fn chunking(total: Int) -> (Int, Int) {
+    let mut p = 1
+    while p * 2 <= total / 16 {
+        p = p * 2
+    }
+    let m = if p < 2048 { 2048 } else if p > piece_lines_max() { piece_lines_max() } else { p }
+    (m, if m / 128 < 1 { 1 } else { m / 128 })
+}
+
 // One item of a split program's header, as split_program collects it.
 enum HeaderItem {
     // text that stays in the header
@@ -445,13 +546,27 @@ enum HeaderItem {
     HeaderProto(Str),
     // a definition's prototype, `static`: the function's name, and it
     HeaderSig(Str, Str),
+    // a string literal: its name, and its `extern` declaration
+    HeaderLit(Str, Str),
 }
 
 // The program's C (what follows the runtime) as the header its pieces
 // share and the pieces, as split_program in src/native.ml cuts it; None
 // for a shape it does not expect, and the program compiles as one file.
 // A function no other piece names, and the header and the variables don't
-// either, stays `static` and takes its prototypes to its own piece.
+// either, stays `static` and takes its prototypes to its own piece. A
+// string literal goes, `static`, to each piece that names it, and to the
+// header only when the header names it.
+// Lines a to b of `lines`, joined. (skip and take would copy the rest of
+// the program's lines for each definition.)
+fn join_lines(lines: List[Str], a: Int, b: Int) -> Str {
+    let mut out = lines[a]
+    for k in a + 1..<b + 1 {
+        out = out + "\n" + lines[k]
+    }
+    out
+}
+
 pub fn split_program(text: Str) -> Option[(Str, List[Str])] {
     let lines = text.split("\n")
     let n = lines.len()
@@ -459,8 +574,13 @@ pub fn split_program(text: Str) -> Option[(Str, List[Str])] {
     // a piece (a function a macro defines stays static), and a definition's
     // prototype whether its function stays static
     let mut shared: List[HeaderItem] = []
-    // a moved function's name, and the pieces that name it as a bit set
+    // a moved function's name, and who names it: nobody (-1), only piece p
+    // (p), or more than one piece or the header (-2)
     let mut moved: Map[Str, Int] = map()
+    // each string literal's definition, and the pieces that name it, the
+    // newest first (-1: the header does)
+    let mut lit_defs: Map[Str, Str] = map()
+    let mut lit_users: Map[Str, List[Int]] = map()
     let mut vars: List[Str] = []
     let mut defs: List[(Int, Option[Str], Str)] = []
     let mut i = 0
@@ -480,19 +600,29 @@ pub fn split_program(text: Str) -> Option[(Str, List[Str])] {
         }
         let last = i
         i = i + 1
-        // only this item's lines: `lines.skip(start)` would copy every line
-        // after it, for every item, which made splitting a large program
-        // quadratic
-        let mut own: List[Str] = []
-        for j in start..<i {
-            own.push(lines[j])
-        }
-        let item = own.join("\n")
         if first.starts_with("static inline ") || first.starts_with("static const ") {
-            shared.push(HeaderText(item))
-        } else if first.starts_with("int main(") {
-            defs.push((last - start + 1, None, item))
-        } else if first.starts_with("static ") {
+            shared.push(HeaderText(join_lines(lines, start, last)))
+            continue
+        }
+        if first.starts_with("int main(") {
+            defs.push((last - start + 1, None, join_lines(lines, start, last)))
+            continue
+        }
+        if first.starts_with("static WStr lit_") && last == start {
+            match first.index_of(" = ") {
+                Some(k) => {
+                    // a string literal
+                    let name = first.slice(12, k)
+                    lit_defs[name] = first
+                    lit_users[name] = []
+                    shared.push(HeaderLit(name, "extern " + unstatic(first.slice(0, k)) + ";"))
+                    continue
+                },
+                None => {},
+            }
+        }
+        let item = join_lines(lines, start, last)
+        if first.starts_with("static ") {
             let signature = match first.index_of(") \{") {
                 Some(k) if !first.slice(0, k).contains(" = ") => Some(k),
                 _ => None,
@@ -502,7 +632,7 @@ pub fn split_program(text: Str) -> Option[(Str, List[Str])] {
                 // a definition
                 Some(k) => {
                     let name = name_of(first)
-                    moved[name] = 0
+                    moved[name] = -1
                     shared.push(HeaderSig(name, first.slice(0, k + 1) + ";"))
                     defs.push((last - start + 1, Some(name), item))
                 },
@@ -526,27 +656,48 @@ pub fn split_program(text: Str) -> Option[(Str, List[Str])] {
         }
     }
     let total = defs.fold(0, |a, p| a + p.0)
-    let wanted = (total + piece_lines() - 1) / piece_lines()
-    let count = if wanted < 1 { 1 } else if wanted > pieces_max() { pieces_max() } else { wanted }
     // one piece: the program as it was generated, everything still static,
     // so the C compiler may change how its functions are called
-    if count == 1 {
+    if total <= piece_lines() {
         return Some(("", [text]))
     }
-    // each definition's piece
-    let mut placed: List[(Int, Option[Str], Str)] = []
-    let mut acc = 0
-    for (k, name, t) in defs {
-        let share = acc * count / (if total < 1 { 1 } else { total })
-        placed.push((if share > count - 1 { count - 1 } else { share }, name, t))
-        acc = acc + k
+    // each definition's piece: by module, then as the C has them
+    let (min_lines, cut_every) = chunking(total)
+    let mut by_module: Map[Str, List[(Int, Option[Str], Str)]] = map()
+    for def in defs {
+        let m = match def.1 {
+            Some(f) => module_of(f),
+            None => "",
+        }
+        if by_module.contains(m) {
+            by_module[m].push(def)
+        } else {
+            by_module[m] = [def]
+        }
     }
-    // who names each moved function, a C identifier at a time: piece p is
-    // bit p, the header and the variables bit pieces_max(). The runtime's
-    // list and map macros, which the header invokes, paste names together:
+    let mut placed: List[(Int, Option[Str], Str)] = []
+    let mut p = 0
+    let mut size = 0
+    for m in by_module.keys().sort() {
+        for (k, name, t) in by_module[m] {
+            size = size + k
+            placed.push((p, name, t))
+            let cut = match name {
+                Some(f) => name_hash(f) % cut_every == 0,
+                None => false,
+            }
+            if size >= 3 * min_lines || (size >= min_lines && cut) {
+                p = p + 1
+                size = 0
+            }
+        }
+    }
+    let count = if size == 0 { p } else { p + 1 }
+    // who names each moved function and literal, a C identifier at a time:
+    // piece p, or the header and the variables (-1). The runtime's list and
+    // map macros, which the header invokes, paste names together:
     // LIMEN_LIST_FUNCS(T3, T1*, T1) calls T1_dup. So in the header a word x
     // names every moved function x_... as well.
-    let outside = 1 << pieces_max()
     let mut pasted: Map[Str, List[Str]] = map()
     for f in moved.keys() {
         let b = f.bytes()
@@ -561,28 +712,29 @@ pub fn split_program(text: Str) -> Option[(Str, List[Str])] {
             }
         }
     }
-    for (p, _, t) in placed {
-        mark_names(mut moved, mut pasted, t, 1 << p, outside)
+    for (q, _, t) in placed {
+        mark_names(mut moved, mut lit_users, mut pasted, t, q)
     }
     // a moved function's own prototypes don't count
     for e in shared {
         match e {
-            HeaderText(t) => mark_names(mut moved, mut pasted, t, outside, outside),
-            HeaderProto(t) if !moved.contains(name_of(t)) => mark_names(mut moved, mut pasted, t, outside, outside),
+            HeaderText(t) => mark_names(mut moved, mut lit_users, mut pasted, t, -1),
+            HeaderProto(t) if !moved.contains(name_of(t)) => mark_names(mut moved, mut lit_users, mut pasted, t, -1),
             _ => {},
         }
     }
-    mark_names(mut moved, mut pasted, vars.join("\n"), outside, outside)
+    mark_names(mut moved, mut lit_users, mut pasted, vars.join("\n"), -1)
     // the piece each function that stays static is in
     let mut local: Map[Str, Int] = map()
-    for (p, name, _) in placed {
+    for (q, name, _) in placed {
         match name {
-            Some(f) if (moved[f] | (1 << p)) == 1 << p => {
-                local[f] = p
+            Some(f) if moved[f] == -1 || moved[f] == q => {
+                local[f] = q
             },
             _ => {},
         }
     }
+    let in_header = |l: Str| (lit_users.get(l) ?? []).contains(-1)
     let mut header: List[Str] = []
     let mut pieces: List[List[Str]] = []
     while pieces.len() < count {
@@ -591,13 +743,18 @@ pub fn split_program(text: Str) -> Option[(Str, List[Str])] {
     for e in shared {
         match e {
             HeaderText(t) => header.push(t + "\n"),
+            HeaderLit(l, ext) => {
+                if in_header(l) {
+                    header.push(ext + "\n")
+                }
+            },
             HeaderProto(t) if !moved.contains(name_of(t)) => header.push(t + "\n"),
             HeaderProto(t) => match local.get(name_of(t)) {
-                Some(p) => pieces[p].push(t + "\n"),
+                Some(q) => pieces[q].push(t + "\n"),
                 None => header.push(unstatic(t) + "\n"),
             },
             HeaderSig(f, t) => match local.get(f) {
-                Some(p) => pieces[p].push(t + "\n"),
+                Some(q) => pieces[q].push(t + "\n"),
                 None => header.push(unstatic(t) + "\n"),
             },
         }
@@ -605,20 +762,36 @@ pub fn split_program(text: Str) -> Option[(Str, List[Str])] {
     for v in vars {
         pieces[0].push(v + "\n")
     }
-    for (p, name, t) in placed {
+    // each literal: once, in piece 0, when the header names it; else static
+    // in each piece that does
+    for e in shared {
+        match e {
+            HeaderLit(l, _) => {
+                if in_header(l) {
+                    pieces[0].push(unstatic(lit_defs[l]) + "\n")
+                } else {
+                    for q in lit_users[l].reverse() {
+                        pieces[q].push(lit_defs[l] + "\n")
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    for (q, name, t) in placed {
         let keep = match name {
             Some(f) => local.contains(f),
             None => true,
         }
-        pieces[p].push((if keep { t } else { unstatic(t) }) + "\n")
+        pieces[q].push((if keep { t } else { unstatic(t) }) + "\n")
     }
-    Some((header.join(""), pieces.map(|p| p.join(""))))
+    Some((header.join(""), pieces.map(|q| q.join(""))))
 }
 
-// Marks in `moved` the pieces that name each moved function: `t` is
-// piece code, or the header's when `bit` is `outside`, where a word also
-// names the functions `pasted` has for it.
-fn mark_names(mut moved: Map[Str, Int], mut pasted: Map[Str, List[Str]], t: Str, bit: Int, outside: Int) {
+// Marks in `moved` and `lit_users` who names each moved function and
+// literal: `t` is piece `p`'s code, or the header's when `p` is -1, where
+// a word also names the functions `pasted` has for it.
+fn mark_names(mut moved: Map[Str, Int], mut lit_users: Map[Str, List[Int]], mut pasted: Map[Str, List[Str]], t: Str, p: Int) {
     let b = t.bytes()
     let m = b.len()
     let mut j = 0
@@ -635,18 +808,35 @@ fn mark_names(mut moved: Map[Str, Int], mut pasted: Map[Str, List[Str]], t: Str,
         if b[s] <= 57 {
             continue
         }
+        if j - s > 4 && b[s] == 108 && b[s + 1] == 105 && b[s + 2] == 116 && b[s + 3] == 95 {
+            let w = t.slice(s, j)
+            match lit_users.get(w) {
+                Some(us) => {
+                    if us.is_empty() || us[0] != p {
+                        lit_users[w] = [p] + us
+                    }
+                },
+                None => {},
+            }
+            continue
+        }
         let w = t.slice(s, j)
         match moved.get(w) {
-            Some(r) if (r & bit) == 0 => {
-                moved[w] = r | bit
+            Some(r) => {
+                let q = if p == -1 { -2 } else { p }
+                if r == -1 {
+                    moved[w] = q
+                } else if r != q {
+                    moved[w] = -2
+                }
             },
-            _ => {},
+            None => {},
         }
-        if bit == outside {
+        if p == -1 {
             match pasted.get(w) {
                 Some(fs) => {
                     for f in fs {
-                        moved[f] = moved[f] | outside
+                        moved[f] = -2
                     }
                     // once is enough
                     pasted.remove(w)
@@ -657,15 +847,42 @@ fn mark_names(mut moved: Map[Str, Int], mut pasted: Map[Str, List[Str]], t: Str,
     }
 }
 
-// Run every command at once: Ok, or the output of the first that failed.
-fn run_all(self: Setting, exec: Exec, jobs: List[List[Str]]) -> Result[(), Str] {
+// How many compiles run at once: LIMEN_JOBS, or 8. (The OCaml limen sets
+// LIMEN_JOBS to one for each core when it starts this compiler.)
+fn jobs(self: Setting) -> Int {
+    match self.var("LIMEN_JOBS").parse_int() {
+        Some(k) if k > 0 => k,
+        _ => 8,
+    }
+}
+
+// Run the commands, jobs() at a time: Ok, or the output of the first that
+// failed.
+fn run_all(self: Setting, exec: Exec, cmds: List[List[Str]]) -> Result[(), Str] {
+    let next = atomic(0)
+    let width = if self.jobs() < cmds.len() { self.jobs() } else { cmds.len() }
     let results = group g {
-        for argv in jobs {
-            g.go(|| self.run_cc(exec, argv))
+        for _ in 0..<width {
+            g.go(|| {
+                let mut failed: List[Str] = []
+                while true {
+                    let k = next.add(1) - 1
+                    if k >= cmds.len() || !failed.is_empty() {
+                        break
+                    }
+                    match self.run_cc(exec, cmds[k]) {
+                        Ok(_) => {},
+                        Err(e) => failed.push(e),
+                    }
+                }
+                failed
+            })
         }
     }
     for r in results {
-        r?
+        if !r.is_empty() {
+            return Err(r[0])
+        }
     }
     Ok(())
 }
@@ -716,6 +933,20 @@ fn precompiled(self: Builder, dir: Str, decls: Str, cflags: List[Str], tmp: Str)
     pch
 }
 
+// The program's header `text` (the declarations and its own), precompiled
+// in the cache `dir` and kept by its text: the path, or None when it could
+// not be made.
+fn program_header(self: Builder, dir: Str, text: Str, cflags: List[Str], tmp: Str) -> Option[Str] {
+    let (n, exec) = (self.setting, self.exec)
+    let pch_argv = |h: Str, o: Str| [n.cc()] + self.opt() + cflags + c_flags() + ["-x", "c-header", "-o", o, h]
+    let k = self.cache_key(text, pch_argv("program.h", "program.pch"))
+    let h = paths.concat(dir, k + ".h")
+    if !self.fs.exists(n.in_fs(h)) && self.cached_file(dir, k + ".h", |out| self.write(out, text)).is_none() {
+        return None
+    }
+    self.cached_file(dir, k + ".pch", |out| n.run_cc(exec, pch_argv(h, out)).is_ok())
+}
+
 // Build `exe` from the program's shared header and pieces, with the
 // runtime as an object, as build_split in src/native.ml does. `prefix`
 // goes ahead of the runtime (the TLS defines and core, or nothing),
@@ -739,22 +970,32 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
         Some(d) => self.precompiled(d, decls, cflags, tmp),
         None => None,
     }
-    let use_pch = match pch {
-        Some(p) => ["-include-pch", p],
-        None => [],
+    // With more than one piece, the program's own header too: each piece
+    // would parse it again (about 23,000 lines for the compiler itself), so
+    // it is precompiled once with the declarations, and kept by its text, so
+    // that an edit that leaves the header as it was finds it again. Only
+    // where the declarations precompiled, so the compiler is known to load
+    // what it writes.
+    let program_pch = match (pch, dir) {
+        (Some(_), Some(d)) if pieces.len() > 1 => self.program_header(d, decls + "\n" + shared + "\n", cflags, tmp),
+        _ => None,
     }
-    let head = if pch.is_none() { decls + "\n" } else { "" }
-    let mut files: List[Str] = []
-    for (i, text) in pieces.with_index() {
-        let f = paths.concat(tmp, "piece{i}.c")
-        if !self.write(f, head + shared + "\n" + text) {
+    let use_pch = match (program_pch, pch) {
+        (Some(p), _) | (None, Some(p)) => ["-include-pch", p],
+        (None, None) => [],
+    }
+    let head = match (program_pch, pch) {
+        (Some(_), _) => "",
+        (None, Some(_)) => shared + "\n",
+        (None, None) => decls + "\n" + shared + "\n",
+    }
+    if rt_cached.is_some() && pieces.len() == 1 {
+        // one piece, the runtime ready: compile and link in one step
+        let f = paths.concat(tmp, "piece0.c")
+        if !self.write(f, head + pieces[0]) {
             return Err("limen: cannot write {f}\n")
         }
-        files.push(f)
-    }
-    if rt_cached.is_some() && files.len() == 1 {
-        // one piece, the runtime ready: compile and link in one step
-        return n.run_cc(exec, [n.cc()] + self.opt() + use_pch + cflags + c_flags() + ["-o", exe, files[0], rt_cached ?? ""] + libs + ["-lm"])
+        return n.run_cc(exec, [n.cc()] + self.opt() + use_pch + cflags + c_flags() + ["-o", exe, f, rt_cached ?? ""] + libs + ["-lm"])
     }
     let mut jobs: List[List[Str]] = []
     let rt_obj = match rt_cached {
@@ -768,16 +1009,46 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
             paths.concat(tmp, "runtime.o")
         },
     }
-    let objs = files.map(|f| f.slice(0, f.len() - 2) + ".o")
-    for (i, f) in files.with_index() {
-        jobs.push([n.cc()] + self.opt() + use_pch + cflags + c_flags() + ["-c", "-o", objs[i], f])
+    // each piece's object, kept in the cache by its text, the header's and
+    // the command that compiles it: a change to one function compiles its
+    // piece again, and the others come from the cache
+    let piece_argv = |c: Str, o: Str| [n.cc()] + self.opt() + use_pch + cflags + c_flags() + ["-c", "-o", o, c]
+    let mut objs: List[Str] = []
+    // the objects compiled here, and where the cache keeps each
+    let mut made: List[(Str, Str)] = []
+    for (i, text) in pieces.with_index() {
+        let source = head + text
+        let key = self.cache_key(source, piece_argv("piece.c", "piece.o")) + ".o"
+        match dir {
+            Some(d) if fs.exists(n.in_fs(paths.concat(d, key))) => {
+                let _ = fs.touch(n.in_fs(paths.concat(d, key)))
+                objs.push(paths.concat(d, key))
+                continue
+            },
+            _ => {},
+        }
+        let f = paths.concat(tmp, "piece{i}.c")
+        let o = paths.concat(tmp, "piece{i}.o")
+        if !self.write(f, source) {
+            return Err("limen: cannot write {f}\n")
+        }
+        jobs.push(piece_argv(f, o))
+        objs.push(o)
+        made.push((o, key))
     }
     n.run_all(exec, jobs)?
-    match (dir, rt_cached) {
-        (Some(d), None) => {
-            let _ = self.copy(rt_obj, paths.concat(d, rt_key))
+    match dir {
+        Some(d) => {
+            if rt_cached.is_none() {
+                let _ = self.copy(rt_obj, paths.concat(d, rt_key))
+            }
+            for (o, key) in made {
+                let _ = self.copy(o, paths.concat(d, key))
+            }
+            n.prune_objects(fs, d)
+            n.prune_headers(fs, d)
         },
-        _ => {},
+        None => {},
     }
     n.run_cc(exec, [n.cc()] + self.opt() + ["-o", exe, rt_obj] + objs + libs + ["-lm"])?
     // on macOS the debug information stays in the object files, which go

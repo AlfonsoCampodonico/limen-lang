@@ -867,6 +867,31 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
     if need != "" && !has_cc(fs, cx.place, n) {
         return Err(need_cc(err, n, need))
     }
+    // a build made before is found by what its C is made from, without
+    // lowering the program or generating the C (selfhost/stamp.lmn)
+    let entry = if stamped(m) && !m.emit_c { cx.stamps.program_entry(fs, f.loaded, stamp_flags(m)) } else { None }
+    let earlier = match entry {
+        Some(e) => cx.stamps.program_read(fs, e),
+        None => None,
+    }
+    match earlier {
+        Some(k) => {
+            let t0 = phases.now(cx.tm)
+            let taken = builder.take(k, exe)
+            let _ = phases.mark(cx.tm, "cc", t0)
+            match taken {
+                Some(path) => {
+                    if !m.for_run {
+                        n.remove_c(fs, exe)
+                    }
+                    slot.write(f.loaded, stamp.Entry { out: "", err: warned(f), ended: None, kept: Some(k), extra: listed.flat_map(listed_words) })
+                    return Ok(Built { path, listed, items: f.loaded.items, files: f.files })
+                },
+                None => {},
+            }
+        },
+        None => {},
+    }
     // a development build marks Limen lines in its C
     let c_text = c_source(c, f.files, sources.runtime(), m.tests, m.dev, m.profile, m.coverage, cx.tm)
     if m.emit_c {
@@ -888,6 +913,10 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
     match made {
         Ok((path, kept)) => {
             n.remove_c(fs, exe)
+            match (entry, kept) {
+                (Some(e), Some(k)) => cx.stamps.program_write(fs, e, k),
+                _ => {},
+            }
             // a binary the cache does not keep has no stamp to find it by
             if kept.is_some() {
                 slot.write(f.loaded, stamp.Entry { out: "", err: warned(f), ended: None, kept, extra: listed.flat_map(listed_words) })

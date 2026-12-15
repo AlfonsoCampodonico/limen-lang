@@ -355,6 +355,8 @@ let rec same_each_time pure l a =
         b))
 
 let plan pure (f : fn) : plan =
+  (* slots are numbered in each function *)
+  slot_counter := 0;
   let has_boundary = ref false in
   stmts_iter (function Guard _ | Scope _ -> has_boundary := true | _ -> ()) f.body;
   (* a defer or a deadline jumps back into the frame with setjmp's rules;

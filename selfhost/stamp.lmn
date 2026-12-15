@@ -388,3 +388,90 @@ pub fn write(self: Slot, p: loader.Program, e: Entry) {
     }
     let _ = phases.noted(self.tm, "stamp", t0, "written, {records.len()} inputs")
 }
+
+// ---------- a build found before its C is made ----------
+//
+// Unlike the stamp, which skips the front end, this runs after it and is
+// always on with a cache: generating the C of a large program takes
+// seconds (the compiler itself: 760,000 lines), so a build looks for its
+// binary first by what the C is made from. That is the files the load read
+// (the standard library is built in, so the compiler's identity stands for
+// it), what each embed call found, which compiler this is and how the
+// build was asked for. An entry of the cache's `programs` directory keeps
+// the binary that build made (native.Kept), and native.take hands it over
+// when it is still there and still what a build would make here: then the
+// program is neither lowered nor generated. src/native.ml keeps its own
+// entries the same way.
+
+// Where the entry is for a build like `flags` of the loaded program `p`;
+// None without a cache the Fs reaches.
+pub fn program_entry(self: Config, fs: Fs, p: loader.Program, flags: List[Str]) -> Option[Str] {
+    let n = self.setting
+    let dir = match n.reached_cache(fs) {
+        Some(d) => paths.concat(d, "programs"),
+        None => {
+            return None
+        },
+    }
+    let inputs = p.inputs ?? []
+    let mut h = hash.md5_new()
+    for part in ["limen program 1", identity.digest(), n.place.root, n.place.absolute(n.place.cwd)] + flags {
+        h = h.update("{part.len()}:{part}".to_bytes())
+    }
+    for s in p.files {
+        if !s.path.starts_with("<std>") {
+            h = h.update("file {s.path.len()}:{s.path}{digest(s.text)}".to_bytes())
+        }
+    }
+    for i in inputs {
+        let r = match i {
+            Read(path, text) => ["read", path, match text {
+                Some(t) => digest(t),
+                None => "-",
+            }],
+            Embed(file, roots, c) => ["embed", file, c.name, c.path, found_digest(c.found)] + (roots ?? []),
+            _ => [],
+        }
+        if !r.is_empty() {
+            h = h.update(pack(r).to_bytes())
+        }
+    }
+    Some(paths.concat(dir, h.finish_hex()))
+}
+
+// What the entry at `path` keeps, when it reads back.
+pub fn program_read(self: Config, fs: Fs, path: Str) -> Option[native.Kept] {
+    let at = self.setting.in_fs(path)
+    let text = match fs.read(at) {
+        Ok(t) => t,
+        Err(_) => {
+            return None
+        },
+    }
+    match unpack(text) {
+        Some([key, context, run, tls, libs]) => match unpack(libs) {
+            Some(ls) => {
+                let _ = fs.touch(at)
+                Some(native.Kept { key, context, run: run == "1", tls: tls == "1", libs: ls })
+            },
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+// Keep `k` as the binary of the build the entry at `path` is for.
+pub fn program_write(self: Config, fs: Fs, path: Str, k: native.Kept) {
+    let n = self.setting
+    let text = pack([k.key, k.context, flag(k.run), flag(k.tls), pack(k.libs)])
+    let dir = paths.dirname(path)
+    if !n.make_dirs(fs, n.in_fs(dir)) {
+        return
+    }
+    let tmp = path + ".tmp" + digest(text).slice(0, 8)
+    if fs.write(n.in_fs(tmp), text).is_ok() && fs.rename(n.in_fs(tmp), n.in_fs(path)).is_ok() {
+        n.prune(fs, dir)
+    } else {
+        let _ = fs.remove(n.in_fs(tmp))
+    }
+}
