@@ -927,11 +927,18 @@ W_RT void w_usage(const char *m) {
    ships with Limen did when the OCaml `limen` started it, and finds the
    working directory in PWD, set here from getcwd. git never stops to ask
    for a password, and LIMEN_BIN names this executable, for `limen lsp`
-   (limen-lsp beside it) and the programs the MCP server runs. */
+   (limen-lsp beside it) and the programs the MCP server runs. That server
+   sets LIMEN_NEW_SESSION for them: a session of its own puts everything this
+   process starts in one process group, which the time limit stops whole. */
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
 static void w_tool_init(int argc, char **argv) {
+  const char *session = getenv("LIMEN_NEW_SESSION");
+  if (session && strcmp(session, "1") == 0) {
+    unsetenv("LIMEN_NEW_SESSION");
+    setsid();
+  }
   g_args = argv + 1;
   g_nargs = argc - 1;
   g_no_sandbox = true;

@@ -572,6 +572,10 @@ if same "the MCP session"; then
 else
   failed=1
 fi
+# neither leaves a process behind when a program runs out of time
+for compiler in ocaml "$out/tsc"; do
+  LIMEN_COMPILER=$compiler python3 test/mcp_timeout.py "$limen_abs" || { echo "FAIL the MCP server ($compiler) leaves processes behind"; failed=1; }
+done
 check "examples and edge cases get the same MCP answers" compare_mcp -- $(ls examples/*.lmn) selfhost/tests/*.lmn
 mcp_names=0
 check "MCP edge cases get the same answers at every name" compare_mcp -- $(ls selfhost/tests/mcp/*.lmn)
