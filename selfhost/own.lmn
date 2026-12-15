@@ -649,8 +649,10 @@ pub fn borrows(p: ir.Program) -> ir.Program {
     { p with fns }
 }
 
-pub fn program(p: ir.Program) -> ir.Program {
+// With `tasks` false (limen eval, which the WebAssembly build of the
+// playground runs, where there are no tasks) the functions go one at a time.
+pub fn program(p: ir.Program, tasks: Bool = true) -> ir.Program {
     let p = borrows(p)
     // function by function, on every core
-    { p with fns: par.map(p.fns, function) }
+    { p with fns: par.map(p.fns, function, tasks) }
 }

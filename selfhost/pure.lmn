@@ -460,10 +460,11 @@ fn cse_block(pure: Map[Str, Info], clos: Map[Int, Str], avail: List[(Key, ir.Var
     out
 }
 
-pub fn cse(p: ir.Program) -> ir.Program {
+// `tasks` as in own.program.
+pub fn cse(p: ir.Program, tasks: Bool = true) -> ir.Program {
     let pure = analyse(p)
     // function by function, on every core
-    { p with fns: par.map(p.fns, |f| { f with body: cse_block(pure, closures_of(f), [], f.body) }) }
+    { p with fns: par.map(p.fns, |f| { f with body: cse_block(pure, closures_of(f), [], f.body) }, tasks) }
 }
 
 // ---------- keeping a call across a loop ----------

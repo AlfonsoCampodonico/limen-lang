@@ -7,10 +7,11 @@
 // The items go out in a few dozen chunks rather than one task each, so a
 // task's cost (sharing what its closure captures, a fiber) is paid per
 // chunk. Short lists are mapped here, where a group would cost more than
-// it saves.
+// it saves, and so is every list with `tasks` false (where there are no
+// tasks, as in the WebAssembly build).
 
-pub fn map[T, U](xs: List[T], f: fn(T) -> U) -> List[U] {
-    if xs.len() < 64 {
+pub fn map[T, U](xs: List[T], f: fn(T) -> U, tasks: Bool = true) -> List[U] {
+    if !tasks || xs.len() < 64 {
         return xs.map(f)
     }
     let size = (xs.len() + 47) / 48
