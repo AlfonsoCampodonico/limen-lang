@@ -3296,10 +3296,13 @@ fn check_closure(mut st: env.State, cx: env.Cx, fx: env.Fx, ps: List[ast.Closure
 
 // `field: value` pairs set once each, and every value checked: against the
 // field's type, or alone when the struct has no such field. `extra_notes`
-// says more about a field the struct does not have. `copy`: for `with`,
+// says more about a field the struct does not have; it is given `st` rather
+// than holding it, since a closure that held it would keep a second
+// reference to `st`'s maps, and every type recorded meanwhile would copy
+// them. `copy`: for `with`,
 // which names only fields this file may (a literal that cannot be written
 // here is reported once, by `buildable`).
-fn check_field_inits(mut st: env.State, cx: env.Cx, fx: env.Fx, name: Str, decl: List[(Str, types.Ty)], inst: List[(Str, types.Ty)], fields: List[ast.FieldInit], copy: Bool, extra_notes: fn(Str) -> List[Str]) -> List[Str] {
+fn check_field_inits(mut st: env.State, cx: env.Cx, fx: env.Fx, name: Str, decl: List[(Str, types.Ty)], inst: List[(Str, types.Ty)], fields: List[ast.FieldInit], copy: Bool, extra_notes: fn(env.State, Str) -> List[Str]) -> List[Str] {
     let mut seen: List[Str] = []
     for f in fields {
         if seen.contains(f.name) {
@@ -3317,7 +3320,7 @@ fn check_field_inits(mut st: env.State, cx: env.Cx, fx: env.Fx, name: Str, decl:
                 expect(mut st, cx, fx, f.value, st.subst.subst(inst, ft))
             },
             None => {
-                let d = extra_notes(f.name).fold(diag.error("E0103", f.span, "struct `{name}` has no field `{f.name}`"), |d, n| d.note(n))
+                let d = extra_notes(st, f.name).fold(diag.error("E0103", f.span, "struct `{name}` has no field `{f.name}`"), |d, n| d.note(n))
                 st.did_you_mean(d, f.name, st.shown_fields(cx, name, f.span.file, decl).map(|x| x.0))
                 let _ = check_expr(mut st, cx, fx, f.value)
             },
@@ -3345,7 +3348,7 @@ fn check_struct_lit(mut st: env.State, cx: env.Cx, fx: env.Fx, name: Str, nsp: a
     let gen = cx.structs.get(name).map(|s| s.generics) ?? []
     let targs = st.fresh_list(gen.len())
     st.add_type_bounds(cx, name, targs, nsp)
-    let embedded = |fname: Str| match promote(st, cx, nsp.file, true, name, fname) {
+    let embedded = |st: env.State, fname: Str| match promote(st, cx, nsp.file, true, name, fname) {
         Path(p, _) => {
             let top = p[0]
             ["`{fname}` belongs to the embedded `{p.join(".")}`; set it there: `{top}: {top} \{ {fname}: ... }`"]
@@ -3410,7 +3413,7 @@ fn check_with(mut st: env.State, cx: env.Cx, fx: env.Fx, base: ast.Expr, fields:
     match st.subst.repr(bt) {
         TNamed(name, targs) if cx.sfields.contains(name) && !ast.is_tuple_name(name) => {
             let gen = cx.structs.get(name).map(|s| s.generics) ?? []
-            check_field_inits(mut st, cx, fx, name, cx.sfields.get(name) ?? [], gen.zip(targs), fields, true, |_| [])
+            check_field_inits(mut st, cx, fx, name, cx.sfields.get(name) ?? [], gen.zip(targs), fields, true, |_, _| [])
             bt
         },
         TErr => {
