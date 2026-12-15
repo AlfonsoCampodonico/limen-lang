@@ -1,0 +1,21 @@
+use auth
+
+pub struct Admin {
+    pub auth.User,
+    User
+    pub level: Int @key("lvl"),
+    @key("t") pub token: Str
+    ..
+}
+
+pub struct Only { .. }
+
+struct Short { pub a: Int, b: Int, .., }
+
+pub enum Level { Debug, Info(Int), .. }
+
+enum Nothing { .. }
+
+foreign "m" {
+    pub struct Div { pub quot: Int32, rem: Int32 }
+}

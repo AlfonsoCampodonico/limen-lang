@@ -8,11 +8,11 @@ use http2
 use protobuf
 
 pub struct Num {
-    n: Int @field(1),
+    pub n: Int @field(1),
 }
 
 pub struct Line {
-    text: Str @field(1),
+    pub text: Str @field(1),
 }
 
 fn methods() -> List[grpc.Method] {

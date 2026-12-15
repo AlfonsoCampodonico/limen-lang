@@ -1,5 +1,5 @@
 pub struct Id {
-    n: Int,
+    pub n: Int,
 }
 
 @encode

@@ -96,9 +96,10 @@ pub enum Code {
 // and the server's `grpc-status-details-bin`, base64-decoded (a
 // `google.rpc.Status` message, for those who want it), or no bytes.
 pub struct Status {
-    code: Code,
-    message: Str,
-    details: Bytes,
+    pub code: Code,
+    pub message: Str,
+    pub details: Bytes,
+    ..
 }
 
 // ---------- codes and statuses ----------
@@ -369,8 +370,8 @@ fn next_message(buf: Bytes) -> Result[Option[(Bytes, Bytes)], Status] {
 // metadata, its messages as they come, and the answer as it is written.
 pub struct ServerCall {
     call: http2.Call,
-    path: Str,
-    metadata: List[http.Header],
+    pub path: Str,
+    pub metadata: List[http.Header],
     buf: Bytes,
     // the response's head was sent
     started: Bool,

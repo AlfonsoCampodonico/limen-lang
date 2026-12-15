@@ -78,15 +78,15 @@ pub fn io_err() -> Ty {
 // declarations are known, see `with_authority`), which every question
 // about a type's capabilities and functions needs.
 pub struct Subst {
-    links: Map[Int, Ty],
-    next: Int,
-    authority: Map[Str, List[(Str, Str)]],
+    pub links: Map[Int, Ty],
+    pub next: Int,
+    pub authority: Map[Str, List[(Str, Str)]],
     // the struct and enum types that hold a function through their own
     // fields and payloads, each with the path to the first one, `Route.run`
     // or `App.routes.run` (type arguments are not counted here; fn_path
     // walks them where the type is used); a type holding no function has
     // no entry
-    fn_holders: Map[Str, Str],
+    pub fn_holders: Map[Str, Str],
 }
 
 // A fixed-size integer type's name.
@@ -599,10 +599,10 @@ pub enum Depth {
 // written in the type (those held through a struct's fields are caps_in's,
 // which the rules about authority ask separately).
 pub struct Policy {
-    state: Depth,
-    fns: Depth,
-    dyns: Depth,
-    caps: Depth,
+    pub state: Depth,
+    pub fns: Depth,
+    pub dyns: Depth,
+    pub caps: Depth,
 }
 
 pub enum Found {

@@ -1,7 +1,7 @@
 // A module with a private method, a pub one, an enum whose variant name
 // another module's enum also has, and a method on a built-in type.
 pub struct Square {
-    side: Int,
+    pub side: Int,
 }
 
 fn secret(self: Square) -> Int {

@@ -1,0 +1,116 @@
+// What another module may do with a struct's private fields: nothing that
+// names them. Its `pub` fields, its methods, copying, comparing and printing
+// stay.
+use queue
+
+interface Greeter {
+    fn greet(self) -> Str
+}
+
+struct Outer {
+    queue.Session,
+    name: Int,
+}
+
+struct Two {
+    queue.Session,
+    queue.Account,
+}
+
+fn bump(mut n: Int) {
+    n = n + 1
+}
+
+fn hello[T: Greeter](g: T) -> Str {
+    g.greet()
+}
+
+fn reads(q: queue.Queue[Int], u: queue.User, s: queue.Session, a: queue.Account) {
+    let _ = q.items
+    let _ = q.size
+    let h = q.head        // the method, as a value
+    let _ = h()
+    let _ = q.hea         // suggests nothing private
+    let _ = u.email
+    let _ = s.User
+    let _ = s.name
+    let _ = s.greet()
+    let _ = s.email
+    let _ = a.User
+    let _ = a.name
+    let _ = a.greet()
+    let _ = a.email
+    let _ = queue.alone().n
+}
+
+fn writes(s: queue.Session) {
+    let mut q = queue.queue_of([1])
+    q.head = 2
+    q.size = 2
+    bump(mut q.head)
+    bump(mut q.size)
+    q.items.push(3)
+    let _ = { q with size: 1 }
+    let _ = { q with head: 1, sise: 2 }
+    let _ = { s with id: 2 }
+}
+
+fn builds() {
+    let _: queue.Queue[Int] = queue.Queue { items: [], head: 0, size: 0 }
+    let _ = queue.Token { handler: |x| x }
+    let _ = queue.Account { User: queue.user("ana"), level: 2 }
+    let _ = queue.User { name: "ana", email: "", age: 3 }
+}
+
+fn patterns(q: queue.Queue[Int], u: queue.User, a: queue.Account, s: queue.Session) {
+    let queue.Queue { size } = q
+    let queue.Queue { size: n, .. } = q
+    let queue.Queue { head, .. } = q
+    let queue.User {} = u
+    match a {
+        queue.Account { User: queue.User { name, }, level } => (),
+    }
+    match s {
+        queue.Session { id: 1, .. } => (),
+        _ => (),
+    }
+    match s {
+        queue.Session { id: 1, .. } => (),
+    }
+}
+
+fn interfaces(s: queue.Session, a: queue.Account, o: Outer) {
+    let _ = hello(a)
+    let _ = hello(s)
+    let d: dyn Greeter = a
+    let e: dyn Greeter = s
+    let f: dyn Greeter = o
+}
+
+fn lookup(o: Outer, t: Two) {
+    let _ = o.name
+    let _ = o.Session.id
+    let _ = o.id
+    let _ = o.greet()
+    let _ = t.name        // Account's: the other one is out of sight
+    let _ = t.greet()
+}
+
+fn stays(s: queue.Session, t: queue.Session) -> Bool {
+    let copy = s
+    let _ = "{s}"
+    let mut m = map()
+    m[s] = 1
+    s == t && copy < t && m.contains(t) && queue.same(s, t)
+}
+
+fn calls(q: queue.Queue[Int], t: queue.Token) {
+    let _ = q.items()
+    let _ = t.secret()
+    let _ = (t.handler)(1)
+    let _ = t.handler(1)
+}
+
+fn main(root: Root) -> Result[(), Str] {
+    Ok(())
+}

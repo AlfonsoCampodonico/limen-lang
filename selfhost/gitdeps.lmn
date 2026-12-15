@@ -25,27 +25,27 @@ use hash
 use paths
 
 pub struct Git {
-    exec: Exec,
-    rand: Rand,
+    pub exec: Exec,
+    pub rand: Rand,
     // LIMEN_CACHE, XDG_CACHE_HOME and HOME as the Env gives them, "" unset
-    limen_cache: Str,
-    xdg_cache_home: Str,
-    home: Str,
+    pub limen_cache: Str,
+    pub xdg_cache_home: Str,
+    pub home: Str,
     // whether this load may write limen.lock: a build may, check and caps
     // only read it
-    write_lock: Bool,
+    pub write_lock: Bool,
     // whether a dependency that is not in the cache is an error instead of a
     // fetch: the agent server never runs git
-    offline: Bool,
+    pub offline: Bool,
 }
 
 // A git dependency at its locked commit, as a line of limen.lock.
 pub struct Line {
-    name: Str,
-    url: Str,
-    rev: Str,
-    commit: Str,
-    hash: Str,
+    pub name: Str,
+    pub url: Str,
+    pub rev: Str,
+    pub commit: Str,
+    pub hash: Str,
 }
 
 pub fn header() -> Str {

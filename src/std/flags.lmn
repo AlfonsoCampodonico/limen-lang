@@ -34,7 +34,7 @@ pub struct Spec {
 }
 
 // One flag: a boolean one (`takes_value` false) or one with a value.
-pub struct Flag {
+struct Flag {
     name: Str,
     // one character, or "" for none
     short: Str,
@@ -46,7 +46,7 @@ pub struct Flag {
 }
 
 // A positional argument, required, in order.
-pub struct Arg {
+struct Arg {
     name: Str,
     help: Str,
 }
@@ -59,7 +59,7 @@ pub struct Parsed {
     // every positional argument, in order
     args: List[Str],
     // whether `-h` or `--help` was given; the other checks are skipped then
-    help: Bool,
+    pub help: Bool,
 }
 
 // A spec for `program`, with a sentence for the help.

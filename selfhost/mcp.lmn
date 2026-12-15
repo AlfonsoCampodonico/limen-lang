@@ -355,14 +355,14 @@ fn tools() -> List[J] {
 // What the server works with: where it writes, the files, the programs it
 // runs, and the standard library.
 pub struct Server {
-    out: Stdout,
-    err: Stderr,
-    stdin: Stdin,
-    fs: Fs,
-    place: disk.Place,
-    exec: Exec,
-    env: Env,
-    rand: Rand,
+    pub out: Stdout,
+    pub err: Stderr,
+    pub stdin: Stdin,
+    pub fs: Fs,
+    pub place: disk.Place,
+    pub exec: Exec,
+    pub env: Env,
+    pub rand: Rand,
 }
 
 // The program's file, as an agent's tools name it.
@@ -392,7 +392,7 @@ fn analyze(sv: Server, src: Str) -> Analysis {
     if !p.diags.is_empty() {
         return Analysis { loaded: None, checked: None, program: None, diags: p.diags, files: p.files }
     }
-    let c = typecheck.check_program(p.items, p.files, p.next_id, methods, p.forwarders)
+    let c = typecheck.check_program(p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0))
     let files = p.files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }, diag.Source { path: "<std>/limen.toml", text: std.get("limen.toml") ?? "" }]
     // the methods struct embedding added are not the program's names
     let own = c.items.filter(|it| match it {

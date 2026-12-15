@@ -9,15 +9,15 @@ let text =
   {|enum Option[T] { Some(T), None }
 enum Result[T, E] { Ok(T), Err(E) }
 enum IoError { Denied(Str), Failed(Str) }
-struct ProcessOutput { code: Int, stdout: Str, stderr: Str }
-struct HttpResponse { status: Int, headers: Map[Str, Str], body: Str }
-struct Handle { addr: Int }
-struct FileInfo { size: Int, modified_ms: Int, is_file: Bool, is_dir: Bool }
+struct ProcessOutput { pub code: Int, pub stdout: Str, pub stderr: Str }
+struct HttpResponse { pub status: Int, pub headers: Map[Str, Str], pub body: Str }
+struct Handle { pub addr: Int }
+struct FileInfo { pub size: Int, pub modified_ms: Int, pub is_file: Bool, pub is_dir: Bool, .. }
 interface Error {
     fn message(self) -> Str
     fn cause(self) -> Option[dyn Error]
 }
-struct WrappedError { context: Str, inner: dyn Error }
+struct WrappedError { pub context: Str, pub inner: dyn Error }
 fn message(self: WrappedError) -> Str { "{self.context}: {self.inner.message()}" }
 fn cause(self: WrappedError) -> Option[dyn Error] { Some(self.inner) }
 fn str_message(s: Str) -> Str { s }
@@ -37,7 +37,7 @@ let tuples =
       let n = k + 2 in
       let gen = List.init n (fun i -> "T" ^ string_of_int i) in
       Ast.IStruct
-        { st_name = Ast.tuple_name n; st_span = sp; st_gen = gen; st_bounds = []; st_pub = true; st_embeds = []; st_keys = []; st_key_fields = []; st_attr_of = []; st_nums = []; st_kinds = []; st_deprecated = None; st_field_deprecated = []; st_derive = None; st_foreign = None;
+        { st_name = Ast.tuple_name n; st_span = sp; st_gen = gen; st_bounds = []; st_pub = true; st_pub_fields = [ sp.lo ]; st_grows = None; st_embeds = []; st_keys = []; st_key_fields = []; st_attr_of = []; st_nums = []; st_kinds = []; st_deprecated = None; st_field_deprecated = []; st_derive = None; st_foreign = None;
           st_fields = List.mapi (fun i g -> (string_of_int i, sp, { Ast.tdesc = Ast.TyName (g, []); tspan = sp })) gen })
 
 (* Built-in methods of List and Map written in Limen (std/methods.lmn). They

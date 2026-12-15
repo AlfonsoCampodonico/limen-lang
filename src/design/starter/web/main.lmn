@@ -26,7 +26,7 @@ fn page(s: Site, title: Str, file: Str) -> http.Response {
     match s.pages.get(file) {
         Some(body) => {
             let html = s.layout.replace("$title", title).replace("$content", body.to_str())
-            http.Response { status: 200, headers: [http.Header { name: "Content-Type", value: "text/html; charset=utf-8" }], body: html }
+            http.respond(200, [http.Header { name: "Content-Type", value: "text/html; charset=utf-8" }], html)
         },
         None => http.error_page(404, "There is no page {file}."),
     }
@@ -46,11 +46,10 @@ fn content_type(file: Str) -> Str {
 // A file from assets/, which browsers may keep for an hour.
 fn asset(s: Site, r: http.Request, file: Str) -> http.Response {
     match s.assets.get(file) {
-        Some(data) => http.Response {
-            status: 200,
-            headers: [http.Header { name: "Content-Type", value: content_type(file) }, http.Header { name: "Cache-Control", value: "public, max-age=3600" }],
-            body: data.to_str(),
-        },
+        Some(data) => http.respond(200, [
+            http.Header { name: "Content-Type", value: content_type(file) },
+            http.Header { name: "Cache-Control", value: "public, max-age=3600" },
+        ], data.to_str()),
         None => if http.accepts_html(r) { http.error_page(404, "There is no file {file}.") } else { http.text(404, "not found\n") },
     }
 }
@@ -91,7 +90,7 @@ fn main(root: Root) -> Result[(), IoError] {
 }
 
 fn get(file: Str, accept: Str) -> http.Response {
-    let r = http.Request { method: "GET", path: file, version: "HTTP/1.1", headers: [http.Header { name: "Accept", value: accept }], body: "" }
+    let r = http.new_request("GET", file, [http.Header { name: "Accept", value: accept }])
     let s = site()
     answer(s, routes(s), r)
 }

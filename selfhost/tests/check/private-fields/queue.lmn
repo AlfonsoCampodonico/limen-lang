@@ -1,0 +1,74 @@
+// A module with private fields, used by main.lmn.
+pub struct User {
+    pub name: Str,
+    email: Str,
+}
+
+pub fn greet(self: User) -> Str {
+    "hi " + self.name
+}
+
+pub struct Account {
+    pub User,
+    pub level: Int,
+}
+
+pub struct Session {
+    User,
+    pub id: Int,
+}
+
+pub struct Queue[T] {
+    items: List[T],
+    head: Int,
+    pub size: Int,
+}
+
+pub fn queue[T]() -> Queue[T] {
+    Queue { items: [], head: 0, size: 0 }
+}
+
+pub fn queue_of[T](xs: List[T]) -> Queue[T] {
+    Queue { items: xs, head: 0, size: xs.len() }
+}
+
+// a field and a method of one name: another module sees the method
+pub fn head[T](self: Queue[T]) -> Option[T] {
+    self.items.get(self.head)
+}
+
+pub struct Token {
+    secret: Str,
+    pub handler: fn(Int) -> Int,
+}
+
+pub fn token(secret: Str) -> Result[Token, Str] {
+    Ok(Token { secret, handler: |x| x })
+}
+
+struct Alone {
+    n: Int,
+}
+
+pub fn alone() -> Alone {
+    Alone { n: 1 }
+}
+
+pub fn user(name: Str) -> User {
+    User { name, email: name + "@example.com" }
+}
+
+pub fn account(name: Str) -> Account {
+    Account { User: user(name), level: 1 }
+}
+
+pub fn session(name: Str) -> Session {
+    Session { User: user(name), id: 1 }
+}
+
+// its own module names them all
+pub fn same(a: Session, b: Session) -> Bool {
+    let User { name, email } = a.User
+    let c = { b with User: { b.User with email } }
+    name == b.name && email == b.email && c.greet() == a.greet()
+}

@@ -24,6 +24,11 @@ let embed_type (s : struct_decl) f =
   | Some (_, _, { tdesc = TyName (n, args); _ }) -> Some (n, args)
   | _ -> None
 
+(* Whether the code of [file] may name field [f] of [s]: a field is private
+   to the file that declares its struct unless it is marked `pub`. *)
+let shows (s : struct_decl) file f =
+  s.st_span.file = file || List.exists (fun (n, sp, _) -> n = f && pub_field s sp) s.st_fields
+
 type found =
   | Own (* the struct itself has it *)
   | Path of string list * string (* the embedded fields to go through, and the struct that has it *)
@@ -31,8 +36,10 @@ type found =
   | Missing
 
 (* Find a member of struct [n]. [has t] says whether struct [t] itself
-   declares the member. *)
-let lookup ~(structs : string -> struct_decl option) ~(has : string -> bool) n : found =
+   declares the member, and [through s f] whether the file that asks may go
+   through the embedded field [f] of [s]: it passes over the private ones of
+   another module. *)
+let lookup ?(through = fun (_ : struct_decl) (_ : string) -> true) ~(structs : string -> struct_decl option) ~(has : string -> bool) n : found =
   if has n then Own
   else
     let embeds_of (t, path) =
@@ -40,7 +47,7 @@ let lookup ~(structs : string -> struct_decl option) ~(has : string -> bool) n :
       | None -> []
       | Some s ->
         List.filter_map
-          (fun f -> match embed_type s f with Some (tn, _) when structs tn <> None -> Some (tn, path @ [ f ]) | _ -> None)
+          (fun f -> match embed_type s f with Some (tn, _) when structs tn <> None && through s f -> Some (tn, path @ [ f ]) | _ -> None)
           s.st_embeds
     in
     (* [seen]: the struct types at shallower depths, so a struct that embeds
@@ -191,7 +198,8 @@ let forwarders (items : item list) : item list =
         in
         List.filter_map
           (fun m ->
-            match lookup ~structs:find ~has:(fun t -> Hashtbl.mem methods (t ^ "::" ^ m)) s.st_name with
+            (* as the file that declares [s] sees its embedded structs *)
+            match lookup ~through:(fun e f -> shows e s.st_span.file f) ~structs:find ~has:(fun t -> Hashtbl.mem methods (t ^ "::" ^ m)) s.st_name with
             | Path (path, t) -> (
               match forwarder find s path (Hashtbl.find methods (t ^ "::" ^ m)) with
               | Some d ->
@@ -221,15 +229,16 @@ let rec show_ty (t : ty_expr) =
 
 (* The fields promoted onto struct [s] from the structs it embeds, with the
    struct each comes from: those a field access `x.f` reaches unambiguously.
-   [has_method t f]: whether struct [t] declares method [f]. *)
-let promoted_fields ~(structs : string -> struct_decl option) ~has_method (s : struct_decl) =
+   [has_method t f]: whether struct [t] declares method [f]; [shows s f]:
+   whether the asking file may name field [f] of [s]. *)
+let promoted_fields ~(shows : struct_decl -> string -> bool) ~(structs : string -> struct_decl option) ~has_method (s : struct_decl) =
   let rec reach seen t =
     if List.mem t seen then seen
     else match structs t with
       | None -> seen
-      | Some st -> List.fold_left (fun seen f -> match embed_type st f with Some (tn, _) -> reach seen tn | None -> seen) (seen @ [ t ]) st.st_embeds
+      | Some st -> List.fold_left (fun seen f -> match embed_type st f with Some (tn, _) when shows st f -> reach seen tn | _ -> seen) (seen @ [ t ]) st.st_embeds
   in
-  let has_field t f = match structs t with Some st -> List.exists (fun (n, _, _) -> n = f) st.st_fields | None -> false in
+  let has_field t f = match structs t with Some st -> List.exists (fun (n, _, _) -> n = f && shows st f) st.st_fields | None -> false in
   List.concat_map
     (fun t ->
       match structs t with
@@ -237,7 +246,7 @@ let promoted_fields ~(structs : string -> struct_decl option) ~has_method (s : s
       | Some st ->
         List.filter_map
           (fun (f, _, te) ->
-            match lookup ~structs ~has:(fun u -> has_field u f || has_method u f) s.st_name with
+            match lookup ~through:shows ~structs ~has:(fun u -> has_field u f || has_method u f) s.st_name with
             | Path (_, owner) when owner = t -> Some (f, te, t)
             | _ -> None)
           st.st_fields)

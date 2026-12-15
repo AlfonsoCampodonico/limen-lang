@@ -2101,7 +2101,7 @@ fn main(root: Root) {
   out "ffi-struct-libc" ~grants:libc
     {|foreign "c" {
     struct Div { quot: Int32, rem: Int32 }
-    pub struct LongDiv { quot: Int, rem: Int }
+    pub struct LongDiv { pub quot: Int, pub rem: Int }
     fn div(a: Int32, b: Int32) -> Div
     fn lldiv(a: Int, b: Int) -> LongDiv
 }
@@ -2554,7 +2554,7 @@ fn main(root: Root) {
     "a callback from C cannot wait (for a task, a channel, a timer or input)";
   (* a foreign struct from another module, named through it *)
   out "ffi-struct-module" ~grants:libc
-    ~modules:[ ("cdiv", "foreign \"c\" {\n    pub struct Div { quot: Int32, rem: Int32 }\n    pub fn div(a: Int32, b: Int32) -> Div\n}\n\npub fn half(f: Foreign, n: Int) -> Div {\n    div(f, n.to_int32(), 2)\n}\n") ]
+    ~modules:[ ("cdiv", "foreign \"c\" {\n    pub struct Div { pub quot: Int32, pub rem: Int32 }\n    pub fn div(a: Int32, b: Int32) -> Div\n}\n\npub fn half(f: Foreign, n: Int) -> Div {\n    div(f, n.to_int32(), 2)\n}\n") ]
     "use cdiv\n\nfn show(d: cdiv.Div) -> Str {\n    \"{d.quot}r{d.rem}\"\n}\n\nfn main(root: Root) {\n    let f = root.foreign\n    root.stdout.print(\"{show(cdiv.half(f, 7))} {show(cdiv.div(f, 9, 4))} {cdiv.Div { quot: 1, rem: 0 }}\")\n}\n"
     "3r1 2r1 cdiv.Div { quot: 1, rem: 0 }\n";
   (* declaration errors *)
@@ -2785,7 +2785,7 @@ fn main(root: Root) -> Result[(), IoError] {
     let l = root.listen.on("127.0.0.1:0")?
     let addr = "127.0.0.1:{l.port()}"
     let net = root.net.only("127.0.0.1")
-    let s = http.Server { clock, head_ms: 200, body_ms: 200, write_ms: 1000, idle_ms: 200, conn_ms: 3000, stop_ms: 1000, log_panics: true }
+    let s = { http.server(clock) with head_ms: 200, body_ms: 200, write_ms: 1000, idle_ms: 200, conn_ms: 3000, stop_ms: 1000 }
     let start = clock.now_ms()
     let results = group g {
         g.go(|| "served {s.serve(l, 4, |r| http.text(200, "hi {r.path}"))}")
@@ -5059,6 +5059,50 @@ fn main(root: Root) {
   ok "lsp-hover-field-attr" (h = "```limen\ncurrent_context: Str @key(\"current-context\") @deprecated(\"use ctx\")\n```") h;
   let h = hover_at attr_doc "f() {}" in
   ok "lsp-hover-fn-deprecated" (Interp_util.find_sub h "@deprecated(\"use g\")\nfn f" 0 <> None) h;
+  (* private fields of another module: not offered, and shown as a comment;
+     the fix that marks one `pub` edits that module's file *)
+  (let dir = Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-lsp-private-%d" (Unix.getpid ())) in
+   (try Unix.mkdir dir 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
+   let main_p = Filename.concat dir "main.lmn" and bank_p = Filename.concat dir "bank.lmn" in
+   let main_src =
+     "use bank\n\nstruct Own {\n    note: Str,\n    bank.Account,\n}\n\nfn f(a: bank.Account, o: Own) {\n    let x = a.cents\n    let y = o.note\n}\n\nfn main(root: Root) {}\n"
+   in
+   let bank_src =
+     "pub struct Person {\n    pub age: Int,\n}\n\npub fn birthday(self: Person) -> Int {\n    self.age + 1\n}\n\npub struct Account {\n    pub owner: Str,\n    cents: Int,\n    Person,\n    ..\n}\n"
+   in
+   put_file main_p main_src;
+   put_file bank_p bank_src;
+   let pst = Lsp.create () in
+   let doc_of u = ("textDocument", J.Obj [ ("uri", J.String u) ]) in
+   let muri = "file://" ^ main_p and buri = "file://" ^ bank_p in
+   List.iter
+     (fun (u, t) -> ignore (Lsp.handle pst (note "textDocument/didOpen" (J.Obj [ ("textDocument", J.Obj [ ("uri", J.String u); ("text", J.String t) ]) ]))))
+     [ (muri, main_src); (buri, bank_src) ];
+   let place sub k =
+     let l, c = at main_src sub k in
+     J.Obj [ ("line", J.Int l); ("character", J.Int c) ]
+   in
+   let ask m ps = result (Lsp.handle pst (req ("textDocument/" ^ m) (J.Obj (doc_of muri :: ps)))) in
+   let labels sub k =
+     match ask "completion" [ ("position", place sub k) ] with
+     | J.List l -> List.sort_uniq compare (List.map (fun i -> J.to_str (J.member "label" i)) l)
+     | _ -> []
+   in
+   let l = labels "a.cents" 2 in
+   ok "lsp-private-complete" (List.mem "owner" l && not (List.exists (fun x -> List.mem x l) [ "cents"; "Person"; "age"; "birthday" ])) (String.concat "," l);
+   let l = labels "o.note" 2 in
+   ok "lsp-private-complete-own" (List.mem "note" l && List.mem "owner" l && not (List.mem "cents" l)) (String.concat "," l);
+   let h = J.to_str (J.path (ask "hover" [ ("position", place "bank.Account, o" 6) ]) [ "contents"; "value" ]) in
+   ok "lsp-private-hover" (h = "```limen\npub struct Account {\n    pub owner: Str,\n    // private fields\n    ..\n}\n```") h;
+   let p = place "cents" 1 in
+   match ask "codeAction" [ ("range", J.Obj [ ("start", p); ("end", p) ]) ] with
+   | J.List [ a ] ->
+     let changes = J.path a [ "edit"; "changes" ] in
+     ok "lsp-private-fix"
+       (J.member "title" a = J.String "mark `cents` `pub`"
+        && match changes with J.Obj [ (u, J.List [ e ]) ] -> u = buri && J.to_int (J.path e [ "range"; "start"; "line" ]) = 10 && J.member "newText" e = J.String "pub " | _ -> false)
+       (J.to_string a)
+   | r -> ok "lsp-private-fix" false (J.to_string r));
   (* a check parses again only the files whose text changed; a change to a
      module rechecks the open files that use it and publishes theirs *)
   (let dir = Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-lsp-cache-%d" (Unix.getpid ())) in
@@ -5658,18 +5702,16 @@ fn main(root: Root) -> Result[(), IoError] {
     let out = root.stdout
     let db = sql.memory()?
     db.exec("CREATE TABLE t (x)", [])?
-    let fake = sql.Db { id: 12345 }
-    out.print("{fake.exec("DROP TABLE t", [])} {fake.close()}")
     let copy = db
     out.print("{db.close()} {copy.exec("SELECT 1", [])} {db.query("SELECT 1", [])} {db.last_id()} {db.close()}")
     let a = sql.memory()?
     let b = sql.memory()?
-    out.print("{a.id != b.id} {a.id > 0}")
     a.close()?
+    out.print("{a.exec("SELECT 1", []).is_ok()} {b.exec("SELECT 1", []).is_ok()}")
     b.close()
 }
 |v}
-    "Err(Failed(\"sql: the database is closed\")) Err(Failed(\"sql: the database is closed\"))\nOk(()) Err(Failed(\"sql: the database is closed\")) Err(Failed(\"sql: the database is closed\")) Err(Failed(\"sql: the database is closed\")) Err(Failed(\"sql: the database is closed\"))\ntrue true\n";
+    "Ok(()) Err(Failed(\"sql: the database is closed\")) Err(Failed(\"sql: the database is closed\")) Err(Failed(\"sql: the database is closed\")) Err(Failed(\"sql: the database is closed\"))\nfalse true\n";
   (* closing while other tasks use the connection waits for them *)
   let sql_close_race = {v|use sql
 
@@ -6499,7 +6541,7 @@ fn main(root: Root) {
     {v|use http
 
 fn req(method: Str, path: Str) -> http.Request {
-    http.Request { method, path, version: "HTTP/1.1", headers: [], body: "" }
+    http.new_request(method, path)
 }
 
 fn main(root: Root) {
@@ -6527,7 +6569,7 @@ fn main(root: Root) {
     {v|use http
 
 fn req(method: Str, path: Str, accept: Str) -> http.Request {
-    http.Request { method, path, version: "HTTP/1.1", headers: [http.Header { name: "accept", value: accept }], body: "" }
+    http.new_request(method, path, [http.Header { name: "accept", value: accept }])
 }
 
 fn show(out: Stdout, r: http.Response) {
@@ -6550,7 +6592,7 @@ fn main(root: Root) -> Result[(), IoError] {
     show(out, http.route(req("GET", "/nope", "application/json"), routes))
     show(out, http.route(req("GET", "/nope", ""), routes))
     show(out, http.error_page(403, "Sign in to see <this>."))
-    out.print("{http.accepts_html(req("GET", "/", html))} {http.accepts_html(http.Request { method: "GET", path: "/", version: "HTTP/1.1", headers: [], body: "" })}")
+    out.print("{http.accepts_html(req("GET", "/", html))} {http.accepts_html(http.new_request("GET", "/"))}")
     let l = root.listen.on("127.0.0.1:0")?
     let url = "http://127.0.0.1:{l.port()}/boom"
     let net = root.net
@@ -6646,7 +6688,7 @@ fn main(root: Root) {
 fn show(p: Str, s: Str) -> Str {
     match regex.compile(p) {
         Ok(r) => match r.find(s) {
-            Some(m) => "{p} on {s}: {m.text} at {m.start}..{m.end} {m.groups}",
+            Some(m) => "{p} on {s}: {m.text} at {m.start}..{m.end} {(0..<3).map(|i| m.capture(i))}",
             None => "{p} on {s}: no match",
         },
         Err(e) => e,
@@ -6671,7 +6713,9 @@ fn main(root: Root) {
     out.print(show("*a", "x"))
     let r = regex.must("(?P<y>\\d\{4\})-(?P<m>\\d\\d)")
     out.print("{r.matches("2026-11")} {r.matches("2026-11x")} {regex.must("a|ab").matches("ab")}")
-    let m = r.find("on 2026-11-11") ?? regex.Match { text: "", start: 0, end: 0, groups: [], names: [] }
+    let Some(m) = r.find("on 2026-11-11") else {
+        return
+    }
     out.print("{m.named("y")} {m.named("m")} {m.named("z")} {m.capture(5)}")
     out.print("{regex.must("\\d+").find_all("a1b22c333").map(|m| m.text)}")
     out.print("{regex.must("a*").find_all("baaac").map(|m| "{m.start}:{m.text}")}")
@@ -6692,10 +6736,10 @@ fn main(root: Root) {
     out.print("{evil.matches(s + "b")} {evil.find(s + "b").map(|m| m.end)}")
 }
 |v}
-    "a+b on xaaab: aaab at 1..5 [Some(\"aaab\")]\n(\\d+)-(\\d+)? on tel 12- or 3-4: 12- at 4..7 [Some(\"12-\"), Some(\"12\"), None]\na|ab on ab: a at 0..1 [Some(\"a\")]\n(?i)hello on say HeLLo: HeLLo at 4..9 [Some(\"HeLLo\")]\nx* on abc:  at 0..0 [Some(\"\")]\n\195\169+. on a\195\169\195\169z: \195\169\195\169z at 1..6 [Some(\"\\195\\169\\195\\169z\")]\n[^a] on a\195\169: \195\169 at 1..3 [Some(\"\\195\\169\")]\n\\bfoo\\b on foobar foo: foo at 7..10 [Some(\"foo\")]\na{2,3}? on aaaa: aa at 0..2 [Some(\"aa\")]\n(a*)*b on aaab: aaab at 0..4 [Some(\"aaab\"), Some(\"aaa\")]\nregex: missing `]` at byte 0\nregex: unmatched `)`\nregex: unsupported group syntax (no lookaround or backreferences) at byte 0\nregex: a quantifier with nothing to repeat\ntrue false true\nSome(\"2026\") Some(\"11\") None None\n[\"1\", \"22\", \"333\"]\n[\"0:\", \"1:aaa\", \"5:\"]\nfrom 11/$y $1 to 01/$y $1\nf0o\nHI THERE\n[\"a\", \"b\", \"c\", \"\"] [\"a\", \"b\", \"c\"] [\"\"]\n1\\+1=2\\? \\(yes\\)\n[\"one\", \"two\"] 0\nfalse None\n";
+    "a+b on xaaab: aaab at 1..5 [Some(\"aaab\"), None, None]\n(\\d+)-(\\d+)? on tel 12- or 3-4: 12- at 4..7 [Some(\"12-\"), Some(\"12\"), None]\na|ab on ab: a at 0..1 [Some(\"a\"), None, None]\n(?i)hello on say HeLLo: HeLLo at 4..9 [Some(\"HeLLo\"), None, None]\nx* on abc:  at 0..0 [Some(\"\"), None, None]\n\195\169+. on a\195\169\195\169z: \195\169\195\169z at 1..6 [Some(\"\\195\\169\\195\\169z\"), None, None]\n[^a] on a\195\169: \195\169 at 1..3 [Some(\"\\195\\169\"), None, None]\n\\bfoo\\b on foobar foo: foo at 7..10 [Some(\"foo\"), None, None]\na{2,3}? on aaaa: aa at 0..2 [Some(\"aa\"), None, None]\n(a*)*b on aaab: aaab at 0..4 [Some(\"aaab\"), Some(\"aaa\"), None]\nregex: missing `]` at byte 0\nregex: unmatched `)`\nregex: unsupported group syntax (no lookaround or backreferences) at byte 0\nregex: a quantifier with nothing to repeat\ntrue false true\nSome(\"2026\") Some(\"11\") None None\n[\"1\", \"22\", \"333\"]\n[\"0:\", \"1:aaa\", \"5:\"]\nfrom 11/$y $1 to 01/$y $1\nf0o\nHI THERE\n[\"a\", \"b\", \"c\", \"\"] [\"a\", \"b\", \"c\"] [\"\"]\n1\\+1=2\\? \\(yes\\)\n[\"one\", \"two\"] 0\nfalse None\n";
   out "std-logscan-example" (example "logscan.lmn")
     "09:15:02 GET  /index.html 200     5,120\n09:15:09 GET  /missing    404         0\nskipped: not a log line\n09:01:44 POST /api/orders 201 1,048,576\ntotal 1,053,696 bytes\ndue 01/12/2026, paid 30/11/2026\n[\"a\", \"b\", \"c\", \"d\"]\n";
-  panics "std-regex-must" "use regex\n\nfn main(root: Root) {\n    let r = regex.must(\"(a\")\n    root.stdout.print(r.pattern)\n}\n" "regex: missing `)`";
+  panics "std-regex-must" "use regex\n\nfn main(root: Root) {\n    let r = regex.must(\"(a\")\n    root.stdout.print(\"{r.matches(\"a\")}\")\n}\n" "regex: missing `)`";
   out "std-hex"
     {v|use hex
 
@@ -6963,7 +7007,7 @@ fn grep_spec() -> flags.Spec {
 
 fn show(args: List[Str]) -> Str {
     match grep_spec().parse(args) {
-        Ok(p) => "ok help={p.help} i={p.bool("ignore-case")} v={p.count("verbose")} max={p.int("max")} tag={p.all("tag")} ratio={p.float("ratio")} out={p.str("out")} pattern={p.arg("PATTERN")} rest={p.rest()} args={p.args}",
+        Ok(p) => "ok help={p.help} i={p.bool("ignore-case")} v={p.count("verbose")} max={p.int("max")} tag={p.all("tag")} ratio={p.float("ratio")} out={p.str("out")} pattern={p.arg("PATTERN")} rest={p.rest()}",
         Err(e) => e,
     }
 }
@@ -6998,7 +7042,7 @@ fn main(root: Root) {
     out.print("{grep_spec().parse(root.args()).map(|p| "{p.arg("PATTERN")} {p.str("out")} {p.rest()}")}")
 }
 |v}
-    "[\"-o\", \"x\", \"foo\"] -> ok help=false i=false v=0 max=Ok(0) tag=[] ratio=Err(\"flags: --ratio is not set\") out=x pattern=foo rest=[] args=[\"foo\"]\n[\"foo\", \"a.txt\", \"-iv\", \"--max=3\", \"b.txt\", \"-o\", \"out.txt\", \"--tag\", \"a\", \"--tag=b\", \"-vv\"] -> ok help=false i=true v=3 max=Ok(3) tag=[\"a\", \"b\"] ratio=Err(\"flags: --ratio is not set\") out=out.txt pattern=foo rest=[\"a.txt\", \"b.txt\"] args=[\"foo\", \"a.txt\", \"b.txt\"]\n[\"-m5\", \"-ox\", \"-r\", \"0.5\", \"--\", \"-i\", \"--max\"] -> ok help=false i=false v=0 max=Ok(5) tag=[] ratio=Ok(0.5) out=x pattern=-i rest=[\"--max\"] args=[\"-i\", \"--max\"]\n[\"-o\", \"x\", \"-\", \"-5\", \"pat\"] -> ok help=false i=false v=0 max=Ok(0) tag=[] ratio=Err(\"flags: --ratio is not set\") out=x pattern=- rest=[\"-5\", \"pat\"] args=[\"-\", \"-5\", \"pat\"]\n[\"--help\"] -> ok help=true i=false v=0 max=Ok(0) tag=[] ratio=Err(\"flags: --ratio is not set\") out= pattern= rest=[] args=[]\n[\"-h\", \"--max\", \"zz\"] -> ok help=true i=false v=0 max=Err(\"flags: --max must be a whole number, not `zz`\") tag=[] ratio=Err(\"flags: --ratio is not set\") out= pattern= rest=[] args=[]\n[\"-o\", \"x\", \"--max\", \"zz\", \"p\"] -> ok help=false i=false v=0 max=Err(\"flags: --max must be a whole number, not `zz`\") tag=[] ratio=Err(\"flags: --ratio is not set\") out=x pattern=p rest=[] args=[\"p\"]\n[\"-o\", \"x\", \"-r\", \"half\", \"p\"] -> ok help=false i=false v=0 max=Ok(0) tag=[] ratio=Err(\"flags: --ratio must be a number, not `half`\") out=x pattern=p rest=[] args=[\"p\"]\n[\"foo\"] -> flags: --out is required\n[\"-o\", \"x\"] -> flags: missing PATTERN\n[\"-o\"] -> flags: -o needs a value\n[\"--out\"] -> flags: --out needs a value\n[\"--nope\", \"x\"] -> flags: unknown flag --nope\n[\"-x\"] -> flags: unknown flag -x\n[\"-o\", \"x\", \"--verbose=yes\", \"p\"] -> flags: --verbose takes no value\nUsage: grep [options] PATTERN [FILE...]\nUsage: grep [options] PATTERN [FILE...]\n\nPrint the lines of FILE that match PATTERN.\n\nArguments:\n  PATTERN            what to look for\n  FILE...            files to read\n\nOptions:\n  -i, --ignore-case  match without regard to case\n  -v, --verbose      say more\n  -m, --max NUM      stop after NUM matching lines (default: 0)\n      --tag TAG      a tag to add\n  -r, --ratio RATIO  a ratio\n  -o, --out OUT      where to write (required)\n  -h, --help         show this help\n\nUsage: hello [options]\n\nOptions:\n      --loud\n      --help  custom help\n  -h          show this help\n\nErr(\"flags: unexpected argument `a`\")\nOk(true) Ok(true)\nOk(\"pat x [\\\"f1\\\"]\")\n";
+    "[\"-o\", \"x\", \"foo\"] -> ok help=false i=false v=0 max=Ok(0) tag=[] ratio=Err(\"flags: --ratio is not set\") out=x pattern=foo rest=[]\n[\"foo\", \"a.txt\", \"-iv\", \"--max=3\", \"b.txt\", \"-o\", \"out.txt\", \"--tag\", \"a\", \"--tag=b\", \"-vv\"] -> ok help=false i=true v=3 max=Ok(3) tag=[\"a\", \"b\"] ratio=Err(\"flags: --ratio is not set\") out=out.txt pattern=foo rest=[\"a.txt\", \"b.txt\"]\n[\"-m5\", \"-ox\", \"-r\", \"0.5\", \"--\", \"-i\", \"--max\"] -> ok help=false i=false v=0 max=Ok(5) tag=[] ratio=Ok(0.5) out=x pattern=-i rest=[\"--max\"]\n[\"-o\", \"x\", \"-\", \"-5\", \"pat\"] -> ok help=false i=false v=0 max=Ok(0) tag=[] ratio=Err(\"flags: --ratio is not set\") out=x pattern=- rest=[\"-5\", \"pat\"]\n[\"--help\"] -> ok help=true i=false v=0 max=Ok(0) tag=[] ratio=Err(\"flags: --ratio is not set\") out= pattern= rest=[]\n[\"-h\", \"--max\", \"zz\"] -> ok help=true i=false v=0 max=Err(\"flags: --max must be a whole number, not `zz`\") tag=[] ratio=Err(\"flags: --ratio is not set\") out= pattern= rest=[]\n[\"-o\", \"x\", \"--max\", \"zz\", \"p\"] -> ok help=false i=false v=0 max=Err(\"flags: --max must be a whole number, not `zz`\") tag=[] ratio=Err(\"flags: --ratio is not set\") out=x pattern=p rest=[]\n[\"-o\", \"x\", \"-r\", \"half\", \"p\"] -> ok help=false i=false v=0 max=Ok(0) tag=[] ratio=Err(\"flags: --ratio must be a number, not `half`\") out=x pattern=p rest=[]\n[\"foo\"] -> flags: --out is required\n[\"-o\", \"x\"] -> flags: missing PATTERN\n[\"-o\"] -> flags: -o needs a value\n[\"--out\"] -> flags: --out needs a value\n[\"--nope\", \"x\"] -> flags: unknown flag --nope\n[\"-x\"] -> flags: unknown flag -x\n[\"-o\", \"x\", \"--verbose=yes\", \"p\"] -> flags: --verbose takes no value\nUsage: grep [options] PATTERN [FILE...]\nUsage: grep [options] PATTERN [FILE...]\n\nPrint the lines of FILE that match PATTERN.\n\nArguments:\n  PATTERN            what to look for\n  FILE...            files to read\n\nOptions:\n  -i, --ignore-case  match without regard to case\n  -v, --verbose      say more\n  -m, --max NUM      stop after NUM matching lines (default: 0)\n      --tag TAG      a tag to add\n  -r, --ratio RATIO  a ratio\n  -o, --out OUT      where to write (required)\n  -h, --help         show this help\n\nUsage: hello [options]\n\nOptions:\n      --loud\n      --help  custom help\n  -h          show this help\n\nErr(\"flags: unexpected argument `a`\")\nOk(true) Ok(true)\nOk(\"pat x [\\\"f1\\\"]\")\n";
   out "example-checksum" ~grants:{ no_grants with args = [ "--text"; "abc" ] } (example "checksum.lmn")
     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  -\n";
   out "example-checksum-hmac" ~grants:{ no_grants with args = [ "-k"; "key"; "-a"; "sha1"; "-b"; "-t"; "The quick brown fox jumps over the lazy dog" ] } (example "checksum.lmn")
@@ -7276,7 +7320,7 @@ false true 4000
 use metrics
 
 fn req(method: Str, path: Str) -> http.Request {
-    http.Request { method, path, version: "HTTP/1.1", headers: [], body: "" }
+    http.new_request(method, path)
 }
 
 // The lines that do not depend on how long a handler took.
@@ -7416,7 +7460,7 @@ fn main(root: Root) {
     for s in ["F81D4FAE-7DEC-11D0-A765-00A0C91E6BF6", "urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf6", "\{f81d4fae-7dec-11d0-a765-00a0c91e6bf6\}", "f81d4fae7dec11d0a76500a0c91e6bf6", "f81d4fae-7dec-11d0-a765_00a0c91e6bf6", "f81d4fae-7dec-11d0-a765-00a0c91e6bfg", "nope", "urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bfx"] {
         out.print("{uuid.parse(s).map(|u| u.to_str())}")
     }
-    out.print("{uuid.nil().to_str()} {uuid.nil().version()} {uuid.from_bytes(bytes([1, 2]))} {uuid.from_bytes(uuid.nil().bytes).map(|u| u.version())}")
+    out.print("{uuid.nil().to_str()} {uuid.nil().version()} {uuid.from_bytes(bytes([1, 2]))} {uuid.from_bytes(uuid.nil().to_bytes()).map(|u| u.version())}")
     let mut m: Map[uuid.Uuid, Int] = map()
     m[a] = 1
     out.print("{m.get(a)} {[c, r].sort() == [r, c]}")
@@ -7475,7 +7519,7 @@ fn main(root: Root) {
     out.print(hash.hmac_sha256_new("Jefe".to_bytes()).update("what do ya want ".to_bytes()).update("for nothing?".to_bytes()).finish_hex())
     let base = hash.sha256_new().update("ab".to_bytes())
     let h = base.update("c".to_bytes())
-    out.print("{h.length} {h.finish_hex() == hash.sha256_hex("abc".to_bytes())} {base.finish_hex() == hash.sha256_hex("ab".to_bytes())}")
+    out.print("{h.finish_hex() == hash.sha256_hex("abc".to_bytes())} {base.finish_hex() == hash.sha256_hex("ab".to_bytes())}")
     let mut m = hash.sha256_new()
     for _ in 0..<1000 {
         m = m.update(rep(97, 1000))
@@ -7483,7 +7527,7 @@ fn main(root: Root) {
     out.print(m.finish_hex())
 }
 |v}
-    "588 0\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\na9993e364706816aba3e25717850c26c9cd0d89d\nf96b697d7cb7938d525a2f31aaf161d0\n5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843\n3 true true\ncdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0\n";
+    "588 0\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\na9993e364706816aba3e25717850c26c9cd0d89d\nf96b697d7cb7938d525a2f31aaf161d0\n5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843\ntrue true\ncdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0\n";
   (* ---------- compress: deflate, zlib and gzip ---------- *)
   let compress_dir =
     let d = Filename.concat (Sys.getcwd ()) "compressed" in
@@ -7908,7 +7952,7 @@ fn main(root: Root) -> Result[(), IoError] {
 
 fn route(r: http.Request) -> http.Response {
     if r.path == "/split" {
-        return http.Response { status: 200, headers: [http.Header { name: "X-A", value: "1\r\nSet-Cookie: evil=1" }], body: "no" }
+        return http.respond(200, [http.Header { name: "X-A", value: "1\r\nSet-Cookie: evil=1" }], "no")
     }
     http.text(200, "{r.method} {r.path} body={r.body}")
 }
@@ -7917,11 +7961,11 @@ fn stream(r: http.Request, c: Conn) -> Result[(), IoError] {
     let bad = [http.Header { name: "X-A", value: "1\r\nSet-Cookie: evil=1" }]
     let mut log = []
     for e in [
-        http.write_response(c, http.Response { status: 200, headers: bad, body: "" }),
-        http.write_response(c, http.Response { status: 200, headers: [http.Header { name: "Bad Name", value: "1" }], body: "" }),
-        http.write_response(c, http.Response { status: 200, headers: [http.Header { name: "X-Nul", value: "a" + 0.to_char() }], body: "" }),
-        http.write_response(c, http.Response { status: 200, headers: [http.Header { name: "Content-Length", value: "1, 2" }], body: "" }),
-        http.write_response(c, http.Response { status: 2000, headers: [], body: "" }),
+        http.write_response(c, http.respond(200, bad, "")),
+        http.write_response(c, http.respond(200, [http.Header { name: "Bad Name", value: "1" }], "")),
+        http.write_response(c, http.respond(200, [http.Header { name: "X-Nul", value: "a" + 0.to_char() }], "")),
+        http.write_response(c, http.respond(200, [http.Header { name: "Content-Length", value: "1, 2" }], "")),
+        http.write_response(c, http.respond(2000, [], "")),
         http.write_head(c, 200, bad),
         http.write_head(c, 200, [http.Header { name: "Content-Length", value: "3" }]),
     ] {
@@ -8390,8 +8434,8 @@ fn check(name: Str, enc: hpack.Table, dec: hpack.Table, fields: List[(Str, Str)]
     match hpack.decode(dec, hex.decode(want) ?? bytes([])) {
         Ok((fs, d)) => {
             let dec_note = if fs == fields { "ok" } else { "{fs}" }
-            let same = !encodes || (e.size == d.size && e.entries == d.entries)
-            (e, d, "{name} encode {enc_note} decode {dec_note} table {d.size} {if same { "same" } else { "differs" }}")
+            let same = !encodes || (e.size() == d.size() && e.entries() == d.entries())
+            (e, d, "{name} encode {enc_note} decode {dec_note} table {d.size()} {if same { "same" } else { "differs" }}")
         },
         Err(m) => (e, dec, "{name} encode {enc_note} decode {m}"),
     }
@@ -8407,7 +8451,7 @@ fn main(root: Root) {
     let (b2, _) = hpack.encode(hpack.resize(hpack.table(4096), 1337), [])
     out.print("C.1.1 {hex.encode(b1)} C.1.2 {hex.encode(b2)}")
     match hpack.decode(hpack.table(4096), b2) {
-        Ok((fs, t)) => out.print("C.1.2 decodes to {fs.len()} fields, max {t.max}"),
+        Ok((fs, t)) => out.print("C.1.2 decodes to {fs.len()} fields, max {t.max()}"),
         Err(m) => out.print(m),
     }
     enc = hpack.table(4096)
@@ -8485,7 +8529,7 @@ use hpack
 
 fn try(name: Str, t: hpack.Table, h: Str, max_list: Int = 262144) -> Str {
     match hpack.decode(t, hex.decode(h) ?? bytes([]), max_list: max_list) {
-        Ok((fs, d)) => "{name}: {fs} size {d.size} max {d.max}",
+        Ok((fs, d)) => "{name}: {fs} size {d.size()} max {d.max()}",
         Err(m) => "{name}: {m}",
     }
 }
@@ -8514,9 +8558,9 @@ fn main(root: Root) {
     let (_, e1) = hpack.encode(hpack.table(), [("custom-key", "custom-header")])
     let e2 = hpack.resize(hpack.resize(e1, 0), 100)
     let (b, e3) = hpack.encode(e2, [("a", "b")], huffman: false)
-    out.print("resize: {hex.encode(b)} size {e3.size} max {e3.max}")
+    out.print("resize: {hex.encode(b)} size {e3.size()} max {e3.max()}")
     match hpack.decode(hpack.table(), b) {
-        Ok((fs, d)) => out.print("decoded {fs} size {d.size} max {d.max}"),
+        Ok((fs, d)) => out.print("decoded {fs} size {d.size()} max {d.max()}"),
         Err(m) => out.print(m),
     }
     // every byte through the Huffman code, each with enough `e`s that the
@@ -9862,6 +9906,7 @@ fn rounded(n: Int, d: Int, mode: decimal.Rounding) -> Int {
         decimal.HalfUp => half >= 0,
         decimal.HalfDown => half > 0,
         decimal.HalfEven => half > 0 || half == 0 && q % 2 != 0,
+        _ => panic("a rounding mode this test does not know"),
     }
     if !away {
         q
@@ -10177,8 +10222,8 @@ fn main(root: Root) {
     for ms in [0, 1500, 99999999, 100000000, 6000000000000, 400000000000000, 9223372036854775807] {
         out.print("timeout {ms}: {grpc.timeout(ms)}")
     }
-    let s = grpc.Status { code: grpc.NotFound, message: "gone", details: bytes([]) }
-    let quiet = grpc.Status { code: grpc.Cancelled, message: "", details: bytes([]) }
+    let s = grpc.fail(grpc.NotFound, "gone")
+    let quiet = grpc.fail(grpc.Cancelled, "")
     out.print("{s.message()} | {quiet.message()} | {s.code == grpc.NotFound}")
 }
 |v} {v|frame: bytes([0, 0, 0, 0, 2, 104, 105])
@@ -10228,14 +10273,14 @@ use protobuf
 // control and takes header blocks in one HEADERS frame.
 
 pub struct Ping {
-    @field(1) id: Int,
-    @field(2) note: Str,
+    @field(1) pub id: Int,
+    @field(2) pub note: Str,
 }
 
 pub struct Pong {
-    @field(1) id: Int,
-    @field(2) text: Str,
-    @field(3) tags: List[Str],
+    @field(1) pub id: Int,
+    @field(2) pub text: Str,
+    @field(3) pub tags: List[Str],
 }
 
 fn g_frame(kind: Int, flags: Int, id: Int, p: Bytes) -> Bytes {
@@ -10578,11 +10623,11 @@ use http2
 use protobuf
 
 pub struct Num {
-    n: Int @field(1),
+    pub n: Int @field(1),
 }
 
 pub struct Line {
-    text: Str @field(1),
+    pub text: Str @field(1),
 }
 
 fn num(b: Bytes) -> Result[Num, grpc.Status] {
@@ -10653,7 +10698,7 @@ fn methods(clock: Clock, gone: Shared[Str]) -> List[grpc.Method] {
             c.send(protobuf.encode(Num { n: 1 }))
         }),
         grpc.method("/t.S/Details", |mut c: grpc.ServerCall| {
-            Err(grpc.Status { code: grpc.FailedPrecondition, message: "not now: 100%", details: "why".to_bytes() })
+            Err({ grpc.fail(grpc.FailedPrecondition, "not now: 100%") with details: "why".to_bytes() })
         }),
         grpc.method("/t.S/Panic", |mut c: grpc.ServerCall| {
             panic("boom")
@@ -13092,6 +13137,18 @@ fn main(root: Root) -> Result[(), IoError] {
    ok "fmt-called-field-idempotent"
      (try Fmt.format ~file:"fmt-called-field2.lmn" got = got with Diag.Fatal _ -> false) "not idempotent";
    check_fmt "fmt-called-field" src ());
+  (* `pub` before a field, and the `..` a type that may gain more ends with *)
+  (let src = "pub struct S { pub a: Int, @key(\"b\") pub b: Str,\n c: Int // c\n, .. }\npub enum E { A, B(Int), .. }\n" in
+   let want = "pub struct S {\n    pub a: Int,\n    pub b: Str @key(\"b\"),\n    c: Int,  // c\n    ..\n}\n\npub enum E {\n    A,\n    B(Int),\n    ..\n}\n" in
+   let got = try Fmt.format ~file:"fmt-pub-field.lmn" src with Diag.Fatal d -> "error: " ^ d.message in
+   ok "fmt-pub-field" (got = want) (sprintf "got:\n%s\nwant:\n%s" got want);
+   check_fmt "fmt-pub-field" src ());
+  (* `--pub-fields`: what a field without `pub` meant before 0.10 *)
+  (let src = "pub struct A {\n    x: Int,\n    @key(\"why\") y: Int,\n    User,\n}\n\npub struct B {\n    x: Int,\n    pub y: Int,\n}\n\nstruct C {\n    x: Int,\n}\n" in
+   let want = "pub struct A {\n    pub x: Int,\n    pub y: Int @key(\"why\"),\n    pub User,\n}\n\npub struct B {\n    x: Int,\n    pub y: Int,\n}\n\nstruct C {\n    x: Int,\n}\n" in
+   let got = try Fmt.format ~mark:true ~file:"fmt-pub-fields.lmn" src with Diag.Fatal d -> "error: " ^ d.message in
+   ok "fmt-pub-fields" (got = want) (sprintf "got:\n%s\nwant:\n%s" got want);
+   ok "fmt-pub-fields-again" (Fmt.format ~mark:true ~file:"fmt-pub-fields2.lmn" got = got) "not idempotent");
   ok "unknown-method-lists-methods"
     (let _, ds, _ = compile "unknown-method" (main_wrap "    let n = [1].size_of()") in
      List.exists (fun (d : Diag.t) -> List.exists (fun n -> String.starts_with ~prefix:"`List[Int]` has: " n) d.notes) ds)
@@ -13127,7 +13184,7 @@ fn main(root: Root) -> Result[(), IoError] {
   errs "method-arity" (pdecl ^ "fn main() {\n    let x = P { a: 1 }.g(2)\n}\n") [ "E0107" ];
   errs "method-as-function" (pdecl ^ "fn main() {\n    let x = g(P { a: 1 })\n}\n") [ "E0101" ];
   errs "method-twice" (pdecl ^ "fn g(self: P) -> Int {\n    2\n}\n\nfn main() {}\n") [ "E0106" ];
-  let geo = "pub struct V {\n    x: Int,\n}\n\npub fn len2(self: V) -> Int {\n    self.x * self.x\n}\n\npub fn make(x: Int) -> V {\n    V { x }.twice()\n}\n\nfn twice(self: V) -> V {\n    V { x: self.x * 2 }\n}\n" in
+  let geo = "pub struct V {\n    pub x: Int,\n}\n\npub fn len2(self: V) -> Int {\n    self.x * self.x\n}\n\npub fn make(x: Int) -> V {\n    V { x }.twice()\n}\n\nfn twice(self: V) -> V {\n    V { x: self.x * 2 }\n}\n" in
   out "methods-across-modules" ~modules:[ ("geo", geo) ] "use geo\n\nfn main(root: Root) {\n    root.stdout.print(\"{geo.make(3).len2()}\")\n}\n" "36\n";
   errs "methods-private" ~modules:[ ("geo", geo) ] "use geo\n\nfn main(root: Root) {\n    let v = geo.make(3).twice()\n}\n" [ "E0402" ];
 
@@ -13150,7 +13207,7 @@ fn main(root: Root) -> Result[(), IoError] {
   (* generic interfaces: arguments named in bounds, inferred from the type's methods; dyn with arguments *)
   out "iface-generic" "interface Container[T] {\n    fn get(self, i: Int) -> Option[T]\n    fn len(self) -> Int\n}\n\nstruct Bag {\n    items: List[Str],\n}\n\nfn get(self: Bag, i: Int) -> Option[Str] {\n    self.items.get(i)\n}\n\nfn len(self: Bag) -> Int {\n    self.items.len()\n}\n\nfn first[C: Container[T], T](c: C) -> Option[T] {\n    c.get(0)\n}\n\nfn count[C: Container[Int]](c: C) -> Int {\n    let mut total = 0\n    for i in 0..<c.len() {\n        total = total + (c.get(i) ?? 0)\n    }\n    total\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    let b = Bag { items: [\"a\", \"b\"] }\n    let f = first(b)\n    out.print(\"{f} {first([1, 2, 3])} {count([4, 5, 6])}\")\n    let x = first(b) ?? \"none\"\n    out.print(x.to_upper())\n    let boxes: List[dyn Container[Str]] = [b, Bag { items: [] }]\n    for c in boxes {\n        out.print(\"{c.len()} {c.get(1)}\")\n    }\n}\n"
     "Some(\"a\") Some(1) 15\nA\n2 Some(\"b\")\n0 None\n";
-  out "iface-generic-across-modules" ~modules:[ ("coll", "pub interface Container[T] {\n    fn get(self, i: Int) -> Option[T]\n    fn len(self) -> Int\n}\n\npub struct Sorted[T: Ordered] {\n    items: List[T],\n}\n\npub fn last[C: Container[T], T](c: C) -> Option[T] {\n    c.get(c.len() - 1)\n}\n\npub type Ints = Container[Int]\n") ]
+  out "iface-generic-across-modules" ~modules:[ ("coll", "pub interface Container[T] {\n    fn get(self, i: Int) -> Option[T]\n    fn len(self) -> Int\n}\n\npub struct Sorted[T: Ordered] {\n    pub items: List[T],\n}\n\npub fn last[C: Container[T], T](c: C) -> Option[T] {\n    c.get(c.len() - 1)\n}\n\npub type Ints = Container[Int]\n") ]
     "use coll\n\ntype Strs = coll.Container[Str]\ntype Pair = (Int, Int)\n\nfn total[C: coll.Ints](c: C) -> Int {\n    c.len()\n}\n\nfn firsts[C: Strs](c: C) -> Str {\n    c.get(0) ?? \"-\"\n}\n\nfn pairs[C: coll.Container[Pair]](c: C) -> Int {\n    c.len()\n}\n\nfn main(root: Root) {\n    let s: coll.Sorted[Int] = coll.Sorted { items: [1] }\n    let d: dyn coll.Container[Str] = Wrap { xs: [\"q\"] }\n    root.stdout.print(\"{coll.last([1, 2])} {total([1])} {firsts([\"z\"])} {pairs([(1, 2)])} {s.items} {d.get(0)}\")\n}\n\nstruct Wrap {\n    xs: List[Str],\n}\n\nfn get(self: Wrap, i: Int) -> Option[Str] {\n    self.xs.get(i)\n}\n\nfn len(self: Wrap) -> Int {\n    self.xs.len()\n}\n"
     "Some(2) 1 z 1 [1] Some(\"q\")\n";
   (* built-in types and capabilities satisfy generic interfaces too; a bound passed on to another call *)
@@ -17142,7 +17199,7 @@ fn main(root: Root) {
 
   (* ---------- modules ---------- *)
   let geom =
-    "// geometry\npub struct Point {\n    x: Int,\n    y: Int,\n}\n\npub enum Shape {\n    Dot(Point),\n    Box(Point, Point),\n}\n\n"
+    "// geometry\npub struct Point {\n    pub x: Int,\n    pub y: Int,\n}\n\npub enum Shape {\n    Dot(Point),\n    Box(Point, Point),\n}\n\n"
     ^ "fn sq(n: Int) -> Int {\n    n * n\n}\n\npub fn dist2(a: Point, b: Point) -> Int {\n    sq(a.x - b.x) + sq(a.y - b.y)\n}\n\n"
     ^ "pub fn origin() -> Point {\n    Point { x: 0, y: 0 }\n}\n\n"
     ^ "pub fn area(s: Shape) -> Int {\n    match s {\n        Shape.Dot(_) => 0,\n        Box(a, b) => (b.x - a.x) * (b.y - a.y),\n    }\n}\n\n"
@@ -17164,7 +17221,7 @@ fn main(root: Root) {
   (* a module of the program's own named like a standard library module: the
      program's `use hex` gets it, while url, which uses the standard
      library's hex, gets that one, named std/hex *)
-  let my_hex = "pub struct Digest {\n    text: Str,\n}\n\npub fn encode(b: Bytes) -> Str {\n    \"mine:{b.len()}\"\n}\n\npub fn digit(b: Int) -> Int {\n    -7\n}\n" in
+  let my_hex = "pub struct Digest {\n    pub text: Str,\n}\n\npub fn encode(b: Bytes) -> Str {\n    \"mine:{b.len()}\"\n}\n\npub fn digit(b: Int) -> Int {\n    -7\n}\n" in
   let shadowed = "use hex\nuse url\n\nfn main(root: Root) {\n    let d = hex.Digest { text: \"x\" }\n    root.stdout.print(\"{hex.encode(\"ab\".to_bytes())} {hex.digit(97)} {url.decode(\"%41%62\") ?? \"?\"} {d}\")\n}\n" in
   out "modules-std-shadowed" ~modules:[ ("hex", my_hex) ] shadowed "mine:2 -7 Ab hex.Digest { text: \"x\" }\n";
   if selected "modules-std-shadowed" then begin
@@ -17187,6 +17244,101 @@ fn main(root: Root) {
     ~modules:[ ("a", "pub fn b_c() -> Str {\n    \"a.b_c\"\n}\n"); ("a_b", "pub fn c() -> Str {\n    \"a_b.c\"\n}\n") ]
     "use a\nuse a_b\n\nfn a_b_c() -> Str {\n    \"a_b_c\"\n}\n\nfn main(root: Root) {\n    root.stdout.print(\"{a.b_c()} {a_b.c()} {a_b_c()}\")\n}\n" "a.b_c a_b.c a_b_c\n";
   errs "modules-private" ~modules "use geom\n\nfn main(root: Root) {\n    root.stdout.print(\"{geom.sq(2)}\")\n}\n" [ "E0402" ];
+  (* fields other modules cannot name, and types that may gain more *)
+  (let queue =
+     {|use json
+
+pub struct Named { pub label: Str }
+pub fn tag(self: Named) -> Str { "<{self.label}>" }
+pub struct Inner { pub depth: Int }
+pub fn deep(self: Inner) -> Int { self.depth }
+pub struct Queue { pub name: Str, items: List[Int], pub Named, Inner }
+pub struct Grows { pub a: Int, pub b: Str, .. }
+@derive(default)
+pub struct Options { pub retries: Int, .. }
+pub struct Money { cents: Int }
+pub enum Level { Debug, Warn(Int), .. }
+@encode
+pub fn cents(m: Money) -> Int { m.cents }
+@decode
+pub fn money(n: Int) -> Result[Money, Str] { Ok(Money { cents: n }) }
+pub fn new(name: Str) -> Queue { Queue { name, items: [1, 2], Named: Named { label: name }, Inner: Inner { depth: 3 } } }
+pub fn first(q: Queue) -> Int { q.items[0] }
+pub fn grows(a: Int) -> Grows { Grows { a, b: "b" } }
+pub fn level(n: Int) -> Level { if n == 0 { Debug } else { Warn(n) } }
+pub fn rank(l: Level) -> Int { match l { Debug => 0, Warn(n) => n } }
+pub fn saved(q: Queue) -> Str { json.encode(q.items) }
+|}
+   in
+   let modules = [ ("queue", queue) ] in
+   let main body = "use json\nuse queue\n\n" ^ body ^ "\nfn main(root: Root) {}\n" in
+   let f body = main ("fn f(q: queue.Queue, g: queue.Grows, l: queue.Level) {\n" ^ body ^ "\n}\n") in
+   out "private-fields" ~modules
+     {|use json
+use queue
+
+struct Bill { note: Str, total: queue.Money }
+
+fn show(l: queue.Level) -> Str { match l { Debug => "debug", Warn(n) => "warn {n}", _ => "other" } }
+
+fn main(root: Root) -> Result[(), Str] {
+    let out = root.stdout
+    let q = queue.new("a")
+    let renamed = { q with name: "b" }
+    out.print("{q.name} {renamed.name} {queue.first(renamed)} {q.label} {q.tag()}")
+    out.print("{q}")
+    out.print("{q == renamed} {q == queue.new("a")}")
+    let queue.Queue { name, .. } = renamed
+    out.print(name)
+    let g = { queue.grows(1) with b: "c" }
+    let queue.Grows { a, b, .. } = g
+    out.print("{a}{b}")
+    let o: queue.Options = { default() with retries: 3 }
+    out.print("{o.retries}")
+    out.print("{show(queue.level(0))} {show(queue.level(2))} {queue.rank(queue.level(4))}")
+    let b: Bill = json.decode("\{\"note\":\"n\",\"total\":5}")?
+    out.print(json.encode(b))
+    out.print(queue.saved(q))
+    Ok(())
+}
+|}
+     "a b 1 a <a>\nqueue.Queue { name: \"a\", items: [1, 2], Named: queue.Named { label: \"a\" }, Inner: queue.Inner { depth: 3 } }\nfalse true\nb\n1c\n3\ndebug warn 2 4\n{\"note\":\"n\",\"total\":5}\n[1,2]\n";
+   errs "private-field-read" ~modules (f "let _ = q.items") [ "E0402" ];
+   errs "private-field-read-ok" ~modules (f "let _ = q.name") [];
+   says "private-field-says" ~modules (f "let _ = q.items") "E0402" "field `items` of `queue.Queue` is private";
+   errs "private-field-promoted" ~modules (f "let _ = q.depth") [ "E0402" ];
+   says "private-field-beside-a-method"
+     ~modules:[ ("meter", "pub struct Meter { total: Int }\npub fn new() -> Meter { Meter { total: 0 } }\npub fn total(self: Meter) -> Int { self.total }\n") ]
+     "use meter\nfn main(root: Root) {\n    let mut m = meter.new()\n    m.total = 1\n    root.stdout.print(\"{m.total()}\")\n}\n" "E0402"
+     "field `total` of `meter.Meter` is private";
+   errs "private-method-promoted" ~modules (f "let _ = q.deep()") [ "E0402" ];
+   errs "private-field-with" ~modules (f "let _ = { q with items: [] }") [ "E0402" ];
+   errs "private-field-literal" ~modules (f "let _ = queue.Money { cents: 1 }") [ "E0402" ];
+   errs "private-field-pattern" ~modules (f "let queue.Queue { items, .. } = q") [ "E0402" ];
+   errs "private-field-pattern-rest" ~modules (f "let queue.Queue { name, Named: _ } = q") [ "E0206" ];
+   errs "private-field-convert" ~modules (f "let _ = json.encode(q)") [ "E0212" ];
+   says "private-field-convert-says" ~modules (f "let _ = json.encode([q])") "E0212" "it holds `queue.Queue`, whose field `items` is private";
+   errs "growing-literal" ~modules (f "let _ = queue.Grows { a: 1, b: \"b\" }") [ "E0406" ];
+   says "growing-literal-says" ~modules (f "let _ = queue.Grows { a: 1, b: \"b\" }") "E0406" "`queue.grows(...)`";
+   says "growing-literal-default" ~modules (f "let _ = queue.Options { retries: 1 }") "E0406" "`default()`";
+   errs "growing-pattern" ~modules (f "let queue.Grows { a, b } = g") [ "E0206" ];
+   errs "growing-match" ~modules (f "match l { Debug => {}, Warn(_) => {} }") [ "E0204" ];
+   errs "growing-match-rest" ~modules (f "match l { Debug => {}, Warn(_) => {}, _ => {} }") [];
+   errs "growing-match-nested" ~modules (f "match Some((l, 1)) { Some((Debug | Warn(_), _)) => {}, None => {} }") [ "E0204" ];
+   errs "growing-match-own" "enum L { A, B, .. }\nfn f(l: L) -> Int { match l { A => 0, B => 1 } }\nfn main(root: Root) {}\n" [];
+   (* the fixes leave a program that compiles *)
+   List.iter
+     (fun (name, body) ->
+       if selected name then begin
+         let src = f body in
+         let _, ds, _ = compile ~modules name src in
+         let fixed = apply_fixes src ds in
+         let _, ds', _ = compile ~modules name fixed in
+         ok name (ds <> [] && Diag.errors ds' = []) (fixed ^ "\n" ^ diagnostics ds')
+       end)
+     [ ("growing-fix-pattern", "let queue.Grows { a, b } = g");
+       ("growing-fix-match", "match l { Debug => {}, Warn(_) => {} }");
+       ("growing-fix-nested", "match Some(l) { Some(Debug | Warn(_)) => {}, None => {} }") ]);
   errs "modules-missing-member" ~modules "use geom\n\nfn main(root: Root) {\n    geom.nope()\n}\n" [ "E0403" ];
   errs "modules-not-found" "use nowhere\n\nfn main(root: Root) {}\n" [ "E0401" ];
   errs "modules-no-use" ~modules "fn main(root: Root) {\n    let p: geom.Point = geom.origin()\n}\n" [ "E0401" ];
@@ -17292,7 +17444,7 @@ fn main(root: Root) {
     (* two dependencies in one directory share its modules: one file is one module *)
     put "two/lib/one.lmn" "use util\n\npub fn make() -> util.T {\n    util.T { n: 7 }\n}\n";
     put "two/lib/two.lmn" "use util\n\npub fn read(t: util.T) -> Int {\n    t.n\n}\n";
-    put "two/lib/util.lmn" "pub struct T {\n    n: Int,\n}\n";
+    put "two/lib/util.lmn" "pub struct T {\n    pub n: Int,\n}\n";
     put "two/limen.toml" "[package]\nname = \"app\"\n[dependencies]\none = { path = \"lib\" }\ntwo = { path = \"lib\" }\n";
     let _, ds, _ = Modules.load_and_check (Filename.concat pdir "two/main.lmn") "use one\nuse two\n\nfn main(root: Root) {\n    root.stdout.print(\"{two.read(one.make())}\")\n}\n" in
     ok "modules-shared-dir" (ds = []) (diagnostics ds);
@@ -17332,7 +17484,7 @@ fn main(root: Root) {
   (* a dependency cannot launder authority through a struct: what its
      functions' parameters hold counts *)
   (try Unix.mkdir (Filename.concat pdir "launder") 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
-  put "launder/launder.lmn" "pub struct Ctx {\n    out: Stdout,\n    disk: Disk,\n}\n\npub enum Disk {\n    Real(Fs),\n    Fake,\n}\n\npub fn run(c: Ctx) {\n    c.out.print(\"x\")\n}\n";
+  put "launder/launder.lmn" "pub struct Ctx {\n    pub out: Stdout,\n    pub disk: Disk,\n}\n\npub enum Disk {\n    Real(Fs),\n    Fake,\n}\n\npub fn run(c: Ctx) {\n    c.out.print(\"x\")\n}\n";
   let laundered toml =
     put "app/limen.toml" toml;
     let src = "use launder\n\nfn main(root: Root) {\n    launder.run(launder.Ctx { out: root.stdout, disk: launder.Fake })\n}\n" in
@@ -18970,7 +19122,7 @@ main      Root
 
   (* limen doc: doc comments directly above items, fields, variants and interface methods *)
   let doc_src =
-    "// Geometry helpers.\n//\n// Second paragraph.\n\n// A point.\npub struct Point {\n    // Distance from the left.\n    x: Float,\n    y: Float,\n}\n\n// not a doc: a blank line follows\n\n// How far from the origin.\npub fn norm(self: Point) -> Float {\n    self.x\n}\n\npub enum Shape {\n    // A round one.\n    Circle(Float),\n    Dot,\n}\n\n// Things with an area.\npub interface Area {\n    // The area, in square units.\n    fn area(self) -> Float\n}\n\n// Shouts.\npub fn loud(self: Str) -> Str {\n    self.upper()\n}\n\n// Private.\nfn hidden() -> Int {\n    1\n}\n\npub fn pick[T: Area](xs: List[T], i: Int) -> T {\n    xs[i]\n}\n"
+    "// Geometry helpers.\n//\n// Second paragraph.\n\n// A point.\npub struct Point {\n    // Distance from the left.\n    pub x: Float,\n    pub y: Float,\n}\n\n// not a doc: a blank line follows\n\n// How far from the origin.\npub fn norm(self: Point) -> Float {\n    self.x\n}\n\npub enum Shape {\n    // A round one.\n    Circle(Float),\n    Dot,\n}\n\n// Things with an area.\npub interface Area {\n    // The area, in square units.\n    fn area(self) -> Float\n}\n\n// Shouts.\npub fn loud(self: Str) -> Str {\n    self.upper()\n}\n\n// Private.\nfn hidden() -> Int {\n    1\n}\n\npub fn pick[T: Area](xs: List[T], i: Int) -> T {\n    xs[i]\n}\n"
   in
   let md = Doc.load_source "geom" "geom.lmn" doc_src in
   let mutmd = Doc.markdown [ Doc.load_source "m" "m.lmn" "pub fn bump(mut n: Int) {\n    n = n + 1\n}\n" ] in
@@ -18987,7 +19139,7 @@ main      Root
   let depmd =
     Doc.markdown
       [ Doc.load_source "d" "d.lmn"
-          "@deprecated(\"use g\")\npub fn f() {}\n\npub struct S {\n    @key(\"k\") x: Int,\n    y: Int @key(\"why\"),\n}\n\npub enum E {\n    @deprecated(\"use B\") A,\n    B,\n}\n" ]
+          "@deprecated(\"use g\")\npub fn f() {}\n\npub struct S {\n    @key(\"k\") pub x: Int,\n    pub y: Int @key(\"why\"),\n}\n\npub enum E {\n    @deprecated(\"use B\") A,\n    B,\n}\n" ]
   in
   ok "doc-deprecated" (Interp_util.find_sub depmd "@deprecated(\"use g\")\npub fn f()" 0 <> None) depmd;
   ok "doc-key-attr" (Interp_util.find_sub depmd "x: Int @key(\"k\")" 0 <> None && Interp_util.find_sub depmd "y: Int @key(\"why\")" 0 <> None) depmd;
@@ -18998,7 +19150,7 @@ main      Root
   let has s = Interp_util.find_sub mdtext s 0 <> None in
   ok "doc-markdown"
     (has "# Module `geom`\n\nGeometry helpers.\n\nSecond paragraph.\n"
-     && has "### struct `Point`\n\n```limen\npub struct Point {\n    x: Float,\n    y: Float,\n}\n```\n\nA point.\n\n- `x`: Distance from the left.\n"
+     && has "### struct `Point`\n\n```limen\npub struct Point {\n    pub x: Float,\n    pub y: Float,\n}\n```\n\nA point.\n\n- `x`: Distance from the left.\n"
      && has "#### Methods\n\n```limen\npub fn norm(self: Point) -> Float\n```\n\nHow far from the origin.\n"
      && has "- `Circle`: A round one.\n" && has "Things with an area.\n\n- `area`: The area, in square units.\n"
      && has "## Methods on `Str`\n\n```limen\npub fn loud(self: Str) -> Str\n```\n\nShouts.\n"
@@ -19007,6 +19159,15 @@ main      Root
     mdtext;
   let all = Doc.markdown [ Doc.load_source ~all:true "geom" "geom.lmn" doc_src ] in
   ok "doc-all" (Interp_util.find_sub all "fn hidden() -> Int\n```\n\nPrivate.\n" 0 <> None) all;
+  (* private fields: left out, with a comment in their place *)
+  (let src = "pub struct Q {\n    pub n: Int,\n    // Where it is.\n    at: Int,\n    ..\n}\n\npub struct H {\n    at: Int,\n}\n\npub enum L {\n    A,\n    ..\n}\n" in
+   let md all = Doc.markdown [ Doc.load_source ~all "q" "q.lmn" src ] in
+   let has all s = ok "doc-private-fields" (Interp_util.find_sub (md all) s 0 <> None) (s ^ "\nnot in\n" ^ md all) in
+   has false "pub struct Q {\n    pub n: Int,\n    // private fields\n    ..\n}\n";
+   has false "pub struct H {\n    // private fields\n}\n";
+   has false "pub enum L {\n    A,\n    ..\n}\n";
+   has true "pub struct Q {\n    pub n: Int,\n    at: Int,\n    ..\n}\n";
+   ok "doc-private-fields-members" (Interp_util.find_sub (md false) "Where it is" 0 = None) (md false));
   let page = Doc.html [ md ] in
   let hp s = Interp_util.find_sub page s 0 <> None in
   ok "doc-html"
@@ -19174,9 +19335,9 @@ main      Root
     "fn f(o: Option[Int]) -> Int {\n    let n = o ?? { return 0 }\n    match o {\n        Some(_) => { return n },\n        None => { n = 1 },\n    }\n}\n";
 
   ok "fmt-use-pub"
-    (Fmt.format ~file:"fu.lmn" "use geom // g\npub   fn f() -> Int { 1 }\npub struct S { a: Int }\n"
-     = "use geom  // g\n\npub fn f() -> Int { 1 }\n\npub struct S {\n    a: Int,\n}\n")
-    (Fmt.format ~file:"fu.lmn" "use geom // g\npub   fn f() -> Int { 1 }\npub struct S { a: Int }\n");
+    (Fmt.format ~file:"fu.lmn" "use geom // g\npub   fn f() -> Int { 1 }\npub struct S { pub a: Int }\n"
+     = "use geom  // g\n\npub fn f() -> Int { 1 }\n\npub struct S {\n    pub a: Int,\n}\n")
+    (Fmt.format ~file:"fu.lmn" "use geom // g\npub   fn f() -> Int { 1 }\npub struct S { pub a: Int }\n");
 
   (* the formatter on the examples and benchmarks too (with their comments) *)
   List.iter
@@ -19379,7 +19540,7 @@ fn main(root: Root) {
 |}
     "41 41 n s 42 1\n41 7\n";
   let auth =
-    "pub struct User {\n    name: Str,\n}\n\npub fn greet(self: User) -> Str {\n    \"hi {self.name}\"\n}\n\nfn secret(self: User) -> Str {\n    \"s\"\n}\n"
+    "pub struct User {\n    pub name: Str,\n}\n\npub fn greet(self: User) -> Str {\n    \"hi {self.name}\"\n}\n\nfn secret(self: User) -> Str {\n    \"s\"\n}\n"
   in
   out "embed-modules" ~modules:[ ("auth", auth) ]
     {|use auth
@@ -21738,7 +21899,7 @@ true
      "use postgres\n\nstruct Row {\n    id: Int,\n    @key(\"full-name\") full_name: Str,\n}\n\nfn copy(pg: postgres.Db) -> Result[Int, IoError] {\n    let rows: List[Row] = pg.all(\"SELECT id, \\\"full-name\\\" FROM t\")?\n    let one: Option[Row] = pg.one(\"SELECT * FROM t WHERE id = $1\", [postgres.Int(1)])?\n    pg.exec(\"INSERT INTO t VALUES ($1, $2)\", postgres.values(Row { id: 2, full_name: \"b\" }))?\n    Ok(rows.len() + (one.map(|r| r.id) ?? 0))\n}\n\nfn main(root: Root) {}\n"
      [];
    out "field-key-module"
-     ~modules:[ ("kc", "pub struct Config {\n    @key(\"current-context\") current_context: Str,\n    name: Str,\n}\n") ]
+     ~modules:[ ("kc", "pub struct Config {\n    @key(\"current-context\") pub current_context: Str,\n    pub name: Str,\n}\n") ]
      {|use json
 use kc
 use yaml
@@ -21979,7 +22140,7 @@ fn make() -> Point {
       "false true 1 [Point { x: 1, y: 2 }, Point { x: 1, y: 3 }]\n";
     errs "derive-clean" (types ^ "fn main(root: Root) {}\n") [];
     (* what `limen derive` prints *)
-    (let src = "@derive(eq, show, default)\npub struct P[T: Ordered] {\n    xs: List[T],\n    n: Int,\n}\n\n@derive(ord)\nenum E {\n    A,\n}\n\nfn main(root: Root) {}\n" in
+    (let src = "@derive(eq, show, default)\npub struct P[T: Ordered] {\n    pub xs: List[T],\n    pub n: Int,\n}\n\n@derive(ord)\nenum E {\n    A,\n}\n\nfn main(root: Root) {}\n" in
      let items, ds, _ = compile "derive-shown" src in
      let want =
        "// @derive(eq, show, default) on P\n// eq: built in, nothing written (every part of P has `==`)\n\npub fn to_str[T: Ordered](self: P[T]) -> Str {\n    \"{self}\"\n}\n\n// `default()`, where a P is expected\npub fn default[T: Ordered]() -> P[T] {\n    P { xs: [], n: 0 }\n}\n\n// @derive(ord) on E\n// ord: built in, nothing written (every part of E has `<`)\n"
@@ -21988,7 +22149,7 @@ fn make() -> Point {
      ok "derive-shown" (ds = [] && got = want) got;
      ok "derive-shown-none" (Deriving.shown "x.lmn" (let items, _, _ = compile "derive-shown-none" "struct S {\n    x: Int,\n}\n\nfn main(root: Root) {}\n" in items) = "") "something shown"));
    (* in a module, what is written is the module's *)
-   (let shapes = "@derive(default, show)\npub struct Size {\n    w: Int,\n    h: Int,\n}\n\n@derive(default, show, eq)\npub enum Kind {\n    Small,\n    Big,\n}\n\npub fn fresh() -> Kind {\n    default()\n}\n" in
+   (let shapes = "@derive(default, show)\npub struct Size {\n    pub w: Int,\n    pub h: Int,\n}\n\n@derive(default, show, eq)\npub enum Kind {\n    Small,\n    Big,\n}\n\npub fn fresh() -> Kind {\n    default()\n}\n" in
     out "derive-modules" ~modules:[ ("shapes", shapes) ]
       "use shapes\n\ntype Counts = Map[Str, Int]\n\n@derive(default, show)\nstruct Win {\n    size: shapes.Size,\n    kind: shapes.Kind,\n    counts: Counts,\n}\n\nfn main(root: Root) {\n    let w: Win = default()\n    let s: shapes.Size = default()\n    root.stdout.print(w.to_str() + s.to_str() + shapes.fresh().to_str())\n}\n"
       "Win { size: shapes.Size { w: 0, h: 0 }, kind: Small, counts: {} }shapes.Size { w: 0, h: 0 }Small\n");
@@ -22049,8 +22210,8 @@ fn make() -> Point {
 
 @derive(shape)
 pub struct User {
-    name: Str,
-    age: Option[Int] @key("years"),
+    pub name: Str,
+    pub age: Option[Int] @key("years"),
 }
 
 @derive(shape, eq)
@@ -22127,7 +22288,7 @@ fn describe(t: shape.Type) -> Str {
        (String.concat ", " (List.map (fun (i : Check.fn_info) -> i.name) written))));
    (* what `limen derive` prints *)
    (let src =
-      "use shape\n\n@derive(shape)\npub struct User {\n    name: Str,\n    age: Option[Int] @key(\"years\"),\n}\n\n@derive(shape)\nstruct Box[T] {\n    item: T,\n}\n\n@derive(shape)\nenum Pet {\n    Cat,\n    Dog(Str, Box[User]),\n}\n\nfn main(root: Root) {}\n"
+      "use shape\n\n@derive(shape)\npub struct User {\n    pub name: Str,\n    pub age: Option[Int] @key(\"years\"),\n}\n\n@derive(shape)\nstruct Box[T] {\n    item: T,\n}\n\n@derive(shape)\nenum Pet {\n    Cat,\n    Dog(Str, Box[User]),\n}\n\nfn main(root: Root) {}\n"
     in
     let items, ds, _ = compile "derive-shape-shown" src in
     let want =
@@ -22201,7 +22362,7 @@ fn shape() -> shape.Of[Pet] {
      "true Fields([Int(1), Str(\"v\"), Int(2), Str(\"t\"), Bool(true)])\n";
    (* in a module, the shape's function is the module's, and a library in
       another module reaches it through `shape.of()` alone *)
-   (let models = "use shape\n\n@derive(shape, eq)\npub struct Size {\n    w: Int,\n    h: Int,\n}\n\n@derive(shape, eq)\npub enum Kind {\n    Small,\n    Sized(Size),\n}\n" in
+   (let models = "use shape\n\n@derive(shape, eq)\npub struct Size {\n    pub w: Int,\n    pub h: Int,\n}\n\n@derive(shape, eq)\npub enum Kind {\n    Small,\n    Sized(Size),\n}\n" in
     let lib = "use shape\n\npub fn count[T](x: T, s: shape.Of[T]) -> Int {\n    leaves((s.to)(x))\n}\n\nfn leaves(v: shape.Value) -> Int {\n    match v {\n        shape.Items(vs) | shape.Fields(vs) | shape.Variant(_, vs) => vs.map(leaves).sum(),\n        _ => 1,\n    }\n}\n" in
     out "derive-shape-modules" ~modules:[ ("models", models); ("lib", lib) ]
       "use shape\nuse models\nuse lib\n\n@derive(shape)\nstruct Win {\n    size: models.Size,\n    kinds: List[models.Kind],\n}\n\nfn main(root: Root) {\n    let w = Win { size: models.Size { w: 1, h: 2 }, kinds: [models.Small, models.Sized(models.Size { w: 3, h: 4 })] }\n    let s: shape.Of[Win] = shape.of()\n    root.stdout.print(\"{lib.count(w, shape.of())} {lib.count(models.Small, shape.of())} {shape.name(s.ty)}\")\n}\n"
@@ -22432,7 +22593,7 @@ fn main(root: Root) {
      out "convert-generic-place" (both ^ "\nfn main(root: Root) {\n    let e: Result[Box[Box[Int]], Str] = json.decode(\"[[1],[]]\")\n    root.stdout.print(\"{e}\")\n}\n") "Err(\"`[1]`: empty\")\n";
      says "convert-generic-missing" (box ^ "\nfn main() {\n    let x: Result[Box[Int], Str] = json.decode(\"1\")\n}\n") "E0212" "add a `@decode` function beside `Box`: `fn[T](List[T]) -> Result[Box[T], Str]`";
      (* a module's *)
-     out ~modules:[ ("lib", "pub struct Id[T] {\n    n: Int,\n}\n\n@encode\npub fn id_out[T](x: Id[T]) -> Int {\n    x.n\n}\n\n@decode\npub fn id_in[T](n: Int) -> Result[Id[T], Str] {\n    Ok(Id { n })\n}\n") ] "convert-generic-module"
+     out ~modules:[ ("lib", "pub struct Id[T] {\n    pub n: Int,\n}\n\n@encode\npub fn id_out[T](x: Id[T]) -> Int {\n    x.n\n}\n\n@decode\npub fn id_in[T](n: Int) -> Result[Id[T], Str] {\n    Ok(Id { n })\n}\n") ] "convert-generic-module"
        "use json\nuse lib\n\nstruct User {\n    id: lib.Id[User],\n}\n\nfn main(root: Root) {\n    let u = User { id: lib.Id { n: 5 } }\n    let s = json.encode(u)\n    let r: Result[User, Str] = json.decode(s)\n    root.stdout.print(\"{s} {r == Ok(u)}\")\n}\n" "{\"id\":5} true\n");
     e129 "convert-decode-error-type" "@decode\nfn d(s: Str) -> Result[Id, Int] {\n    Err(1)\n}\n" "a `@decode` function gives a struct or enum declared in its module: `fn d(v: R) -> Result[T, Str]`";
     e129 "convert-to-itself" "@encode\nfn e(x: Id) -> Id {\n    x\n}\n" "`Id` is converted to another type, and `e` gives `Id` itself";
@@ -22443,10 +22604,10 @@ fn main(root: Root) {
     e129 "convert-mut" "@encode\nfn f(mut x: Id) -> Str {\n    \"\"\n}\n" "takes one parameter";
     e129 "convert-cycle" "struct B {\n    id: Id,\n}\n\n@encode\nfn f(x: Id) -> List[B] {\n    []\n}\n" "the representation of `Id`, `List[B]`, holds `Id` again: converting it would never end";
     (* in a module the functions are `pub`: the conversions call them from json's *)
-    let lib = "pub struct Id {\n    n: Int,\n}\n\n@encode\nfn id_text(x: Id) -> Str {\n    \"{x.n}\"\n}\n" in
+    let lib = "pub struct Id {\n    pub n: Int,\n}\n\n@encode\nfn id_text(x: Id) -> Str {\n    \"{x.n}\"\n}\n" in
     says ~modules:[ ("lib", lib) ] "convert-private" "use json\nuse lib\n\nfn main() {}\n" "E0402" "`id_text` is `@encode`, so it must be `pub`";
     errs ~modules:[ ("lib", lib) ] "convert-not-own-module" "use json\nuse lib\n\n@encode\nfn t(x: lib.Id) -> Int {\n    x.n\n}\n\nfn main() {}\n" [ "E0402"; "E0129" ];
-    out ~modules:[ ("lib", "pub struct Id {\n    n: Int,\n}\n\n@encode\npub fn id_text(x: Id) -> Str {\n    \"{x.n}\"\n}\n") ] "convert-module" "use json\nuse lib\n\nfn main(root: Root) {\n    root.stdout.print(json.encode(lib.Id { n: 5 }))\n}\n" "\"5\"\n";
+    out ~modules:[ ("lib", "pub struct Id {\n    pub n: Int,\n}\n\n@encode\npub fn id_text(x: Id) -> Str {\n    \"{x.n}\"\n}\n") ] "convert-module" "use json\nuse lib\n\nfn main(root: Root) {\n    root.stdout.print(json.encode(lib.Id { n: 5 }))\n}\n" "\"5\"\n";
     (* where the attributes go, and what they take *)
     says "convert-on-field" "struct A {\n    @encode x: Int,\n}\nfn main() {}\n" "E0126" "`@encode` goes on a function";
     says "convert-on-struct" "@decode\nstruct A {\n    x: Int,\n}\nfn main() {}\n" "E0126" "`@decode` goes on a function";
@@ -22567,7 +22728,7 @@ fn main(root: Root) {
      ok "field-fmt" (got = want) (sprintf "got:\n%s\nwant:\n%s" got want);
      check_fmt "field-fmt" src ()));
    (* W0003: a use of a deprecated item from another file *)
-   (let lib = "@deprecated(\"use load_all\")\npub fn load() -> Int {\n    load() + 0\n}\npub fn load_all() -> Int {\n    load()\n}\npub struct S {\n    @deprecated(\"use y\") x: Int,\n    y: Int,\n}\n@deprecated(\"use S\")\npub struct Old { a: Int }\npub enum E {\n    @deprecated(\"use B\") A,\n    B,\n}\n@deprecated(\"use twice2\")\npub fn twice(self: S) -> Int {\n    self.y * 2\n}\npub fn twice2(self: S) -> Int {\n    self.twice()\n}\n@deprecated(\"use Int\")\npub type Num = Int\n@deprecated(\"use Shape2\")\npub interface Shape {\n    fn area(self) -> Int\n}\n" in
+   (let lib = "@deprecated(\"use load_all\")\npub fn load() -> Int {\n    load() + 0\n}\npub fn load_all() -> Int {\n    load()\n}\npub struct S {\n    @deprecated(\"use y\") pub x: Int,\n    pub y: Int,\n}\n@deprecated(\"use S\")\npub struct Old { pub a: Int }\npub enum E {\n    @deprecated(\"use B\") A,\n    B,\n}\n@deprecated(\"use twice2\")\npub fn twice(self: S) -> Int {\n    self.y * 2\n}\npub fn twice2(self: S) -> Int {\n    self.twice()\n}\n@deprecated(\"use Int\")\npub type Num = Int\n@deprecated(\"use Shape2\")\npub interface Shape {\n    fn area(self) -> Int\n}\n" in
     let modules = [ ("lib", lib) ] in
     errs ~modules "deprecated-own-file-silent" "use lib\nfn main() {}\n" [];
     errs ~modules "deprecated-fn" "use lib\nfn main() {\n    let _ = lib.load()\n}\n" [ "W0003" ];
@@ -23680,9 +23841,9 @@ Ok("a = [{}, 1]\n")
     {|use toml
 
 pub struct Todo {
-    id: Int,
-    title: Str,
-    done: Bool,
+    pub id: Int,
+    pub title: Str,
+    pub done: Bool,
 }
 
 pub enum Shape {
@@ -23692,27 +23853,27 @@ pub enum Shape {
 }
 
 pub struct Box {
-    name: Str @key("box-name"),
-    todos: List[Todo],
-    shapes: List[Shape],
-    counts: Map[Str, Int],
-    pair: (Int, Str),
-    note: Option[Str],
-    ratio: Float,
-    small: Int8,
-    big: UInt64,
-    when: Str,
-    raw: toml.Value,
-    result: Result[Int, Str],
+    pub name: Str @key("box-name"),
+    pub todos: List[Todo],
+    pub shapes: List[Shape],
+    pub counts: Map[Str, Int],
+    pub pair: (Int, Str),
+    pub note: Option[Str],
+    pub ratio: Float,
+    pub small: Int8,
+    pub big: UInt64,
+    pub when: Str,
+    pub raw: toml.Value,
+    pub result: Result[Int, Str],
 }
 
 pub struct Chain {
-    value: Int,
-    next: Option[Chain],
+    pub value: Int,
+    pub next: Option[Chain],
 }
 
 pub struct Id {
-    n: Int,
+    pub n: Int,
 }
 
 @encode
@@ -23729,7 +23890,7 @@ pub fn id_from(s: Str) -> Result[Id, Str] {
 }
 
 pub struct Ids {
-    ids: List[Id],
+    pub ids: List[Id],
 }
 
 fn main(root: Root) {
@@ -23846,13 +24007,13 @@ Ok("a = 1\n")
     {|use toml
 
 pub struct Todo {
-    id: Int,
-    title: Str,
-    done: Bool,
+    pub id: Int,
+    pub title: Str,
+    pub done: Bool,
 }
 
 pub struct Todos {
-    todos: List[Todo],
+    pub todos: List[Todo],
 }
 
 pub enum Shape {
@@ -23862,15 +24023,15 @@ pub enum Shape {
 }
 
 pub struct Shapes {
-    shapes: List[Shape],
+    pub shapes: List[Shape],
 }
 
 pub struct Item {
-    name: Str,
-    note: Option[Str],
-    count: Option[Int],
-    port: Option[UInt16],
-    at: Option[Str],
+    pub name: Str,
+    pub note: Option[Str],
+    pub count: Option[Int],
+    pub port: Option[UInt16],
+    pub at: Option[Str],
 }
 
 fn main(root: Root) {

@@ -97,11 +97,11 @@ fn only_drops(l: List[ir.Stmt]) -> Bool {
 // A counted fill loop:
 //   loop { c = i < n (or <=); if c {} else { break }; v.push(x); t = i + 1; i = t }
 pub struct Fill {
-    i: ir.Var,
-    inclusive: Bool,
-    n: ir.Atom,
-    v: ir.Var,
-    x: ir.Atom,
+    pub i: ir.Var,
+    pub inclusive: Bool,
+    pub n: ir.Atom,
+    pub v: ir.Var,
+    pub x: ir.Atom,
 }
 
 // The fill loop `body` is, if it is one: x is a scalar constant or a
@@ -149,11 +149,11 @@ pub fn fill_loop(body: List[ir.Stmt]) -> Option[Fill] {
 // step >= 0, n + step does not overflow, and n < len (or n <= len) for
 // every list.
 pub struct Versioned {
-    m: ir.Var,
-    inclusive: Bool,
-    n: ir.Atom,
-    step: ir.Atom,
-    lists: List[ir.Var],
+    pub m: ir.Var,
+    pub inclusive: Bool,
+    pub n: ir.Atom,
+    pub step: ir.Atom,
+    pub lists: List[ir.Var],
 }
 
 pub fn versionable(body: List[ir.Stmt]) -> Option[Versioned] {

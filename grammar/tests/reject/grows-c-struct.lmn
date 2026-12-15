@@ -1,0 +1,3 @@
+foreign "m" {
+    struct A { a: Int32, .. }
+}

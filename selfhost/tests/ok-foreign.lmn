@@ -15,8 +15,8 @@ foreign "c" {
         y: Int32,
     }
     pub struct Size {
-        w: Float,
-        h: Float
+        pub w: Float,
+        pub h: Float
     }
 }
 

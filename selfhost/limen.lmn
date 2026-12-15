@@ -68,7 +68,7 @@ usage:
   limen derive FILE        (print what the `@derive`s of FILE's types write)
   limen explain CODE
   limen test FILE [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
-  limen fmt FILE... [--write | --check]
+  limen fmt FILE... [--write | --check] [--pub-fields]
   limen lint FILE... [--fix] [--all] [--json]  (what the checker does not ask for: unused names and results, a `match` that `?` says)
   limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]
   limen new DIR [--web]    (a project to start from; --web, a small website in the Limen design)
@@ -254,11 +254,11 @@ fn main(root: Root) -> Int {
         },
         ["fmt", ..rest] => {
             let mode = if rest.contains("--write") { "write" } else if rest.contains("--check") { "check" } else { "print" }
-            let files = rest.filter(|a| a != "--write" && a != "--check")
+            let files = rest.filter(|a| a != "--write" && a != "--check" && a != "--pub-fields")
             if files.is_empty() {
                 return die_usage(err, "fmt needs at least one FILE")
             }
-            fmt_cmd(cx, files, mode)
+            fmt_cmd(cx, files, mode, rest.contains("--pub-fields"))
         },
         ["lint", ..rest] => {
             let flags = rest.filter(|a| a.len() > 1 && a.starts_with("-"))
@@ -353,7 +353,7 @@ fn checked(fs: Fs, place: disk.Place, p: loader.Program, tm: Option[phases.Timer
     if !p.diags.is_empty() {
         return Front { loaded: p, checked: None, files: p.files, errors: p.diags.filter(|d| !d.warning), warnings: p.diags.filter(|d| d.warning), all: p.diags }
     }
-    let c = typecheck.check_program_timed(tm, "check", p.items, p.files, p.next_id, methods, p.forwarders)
+    let c = typecheck.check_program_timed(tm, "check", p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0))
     let files = p.files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }, diag.Source { path: "<std>/limen.toml", text: std.get("limen.toml") ?? "" }]
     // `json.encode`, `json.decode`, `yaml.encode`, `yaml.decode`, toml's and the
     // sql module's row conversions get their conversions written once the
@@ -387,7 +387,7 @@ fn checked(fs: Fs, place: disk.Place, p: loader.Program, tm: Option[phases.Timer
             Some(x) => {
                 let _ = phases.mark(tm, "derive", t1)
                 let p = { p with items: x.items, next_id: x.next_id }
-                (p, typecheck.check_program_timed(tm, "recheck", p.items, p.files, p.next_id, methods, p.forwarders))
+                (p, typecheck.check_program_timed(tm, "recheck", p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0)))
             },
         },
         _ => (p, c),
@@ -1001,7 +1001,7 @@ fn need_cc(err: Stderr, n: native.Setting, what: Str) -> Int {
 // stdout, written back (`write`), or with `check` the files it would change
 // listed on stderr, status 1. A file that does not parse stops it with its
 // error, status 1; one that cannot be read, with status 2.
-fn fmt_cmd(cx: Ctx, files: List[Str], mode: Str) -> Int {
+fn fmt_cmd(cx: Ctx, files: List[Str], mode: Str, mark: Bool) -> Int {
     let mut changed: List[Str] = []
     for file in files {
         let path = cx.place.locate(file)
@@ -1012,7 +1012,7 @@ fn fmt_cmd(cx: Ctx, files: List[Str], mode: Str) -> Int {
                 return 2
             },
         }
-        let out = match fmt.format(file, src) {
+        let out = match fmt.format(file, src, mark) {
             Ok(o) => o,
             Err(d) => {
                 cx.err.write(d)

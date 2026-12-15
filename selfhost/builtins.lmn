@@ -6,9 +6,9 @@
 use types
 
 pub struct Method {
-    name: Str,
-    params: List[types.Ty],
-    result: types.Ty,
+    pub name: Str,
+    pub params: List[types.Ty],
+    pub result: types.Ty,
 }
 
 fn m(name: Str, params: List[types.Ty], result: types.Ty) -> Method {
@@ -312,9 +312,9 @@ pub fn functions() -> List[Str] {
 // A name other languages use for ambient I/O: the capability Limen uses
 // instead, and how to call it.
 pub struct Ambient {
-    name: Str,
-    cap: Str,
-    how: Str,
+    pub name: Str,
+    pub cap: Str,
+    pub how: Str,
 }
 
 pub fn ambient(name: Str) -> Option[Ambient] {

@@ -8,13 +8,13 @@ pub fn load_all() -> Int {
 }
 
 pub struct S {
-    @deprecated("use y") x: Int,
-    y: Int,
+    @deprecated("use y") pub x: Int,
+    pub y: Int,
 }
 
 @deprecated("use S")
 pub struct Old {
-    a: Int,
+    pub a: Int,
 }
 
 pub enum E {

@@ -7,9 +7,9 @@ use paths
 pub struct Place {
     // the directory paths are relative to, inside the granted one ("" for
     // the granted directory itself)
-    cwd: Str,
+    pub cwd: Str,
     // the granted directory's absolute path
-    root: Str,
+    pub root: Str,
 }
 
 // The path in the Fs for `path` as the loader writes it.

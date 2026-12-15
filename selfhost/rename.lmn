@@ -31,17 +31,17 @@ use embeds
 
 // A module of the program: the main file (named "") or one it uses.
 pub struct Module {
-    name: Str,
+    pub name: Str,
     // its path as the loader writes it: "./geo.lmn", "<std>/json.lmn"
-    path: Str,
+    pub path: Str,
     // its number in the program's file table
-    file: Int,
-    items: List[ast.Item],
-    uses: List[ast.Name],
+    pub file: Int,
+    pub items: List[ast.Item],
+    pub uses: List[ast.Name],
     // the limen.toml dependency it belongs to
-    package: Option[Str],
+    pub package: Option[Str],
     // whether it is the module that dependency is named after
-    main: Bool,
+    pub main: Bool,
 }
 
 pub fn is_std(m: Module) -> Bool {
@@ -57,44 +57,44 @@ pub fn std_name(m: Module) -> Str {
 // What renaming needs to know, the same for a whole item.
 pub struct Context {
     // the module being renamed
-    module: Module,
+    pub module: Module,
     // every module by name
-    mods: Map[Str, Module],
+    pub mods: Map[Str, Module],
     // the module's items by name, methods left out
-    own: Map[Str, ast.Item],
+    pub own: Map[Str, ast.Item],
     // the type parameters in scope
-    gens: List[Str],
+    pub gens: List[Str],
     // what each `embed` call of the module found, by embeds.key
-    found: Map[Str, embeds.Found],
+    pub found: Map[Str, embeds.Found],
     // the standard library modules whose C calls are trusted
-    trusted: List[Str],
+    pub trusted: List[Str],
 }
 
 // A file `embed` read: the module (main for the main file), the path as
 // written, and its size in bytes; `limen caps` lists them.
 pub struct Embedded {
-    module: Str,
-    path: Str,
-    size: Int,
+    pub module: Str,
+    pub path: Str,
+    pub size: Int,
 }
 
 pub struct State {
     // the problems found so far, in order
-    errors: List[diag.Diag],
+    pub errors: List[diag.Diag],
     // how many temporaries have been named, `tuple$N`, `item$N`, `$assignN`
-    temps: Int,
+    pub temps: Int,
     // the id the next expression made here gets
-    next_id: Int,
+    pub next_id: Int,
     // the aliases reported as containing themselves, each reported once
-    cyclic: List[Str],
-    embedded: List[Embedded],
+    pub cyclic: List[Str],
+    pub embedded: List[Embedded],
     // the warnings found so far, in order: W0003 for a deprecated alias,
     // which the checker never sees once it is expanded
-    warnings: List[diag.Diag],
+    pub warnings: List[diag.Diag],
     // where each alias is written, by its qualified name, newest first:
     // expanding it removes the name from the program, so finding
     // references (selfhost/refs.lmn) reads its uses from here
-    alias_uses: List[(Str, ast.Span)],
+    pub alias_uses: List[(Str, ast.Span)],
 }
 
 fn fail(mut self: State, d: diag.Diag) {

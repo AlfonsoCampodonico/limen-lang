@@ -15,12 +15,12 @@
 use types
 
 pub struct Io {
-    out: Stdout,
-    err: Stderr,
-    input: Stdin,
-    clock: Clock,
-    rand: Rand,
-    args: List[Str],
+    pub out: Stdout,
+    pub err: Stderr,
+    pub input: Stdin,
+    pub clock: Clock,
+    pub rand: Rand,
+    pub args: List[Str],
 }
 
 pub enum Value {

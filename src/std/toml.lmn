@@ -19,24 +19,24 @@ pub enum Value {
 
 // One entry of a table.
 pub struct Pair {
-    key: Str,
-    value: Value,
+    pub key: Str,
+    pub value: Value,
 }
 
 // A calendar date, as TOML writes it: `1979-05-27`.
 pub struct Date {
-    year: Int,
-    month: Int,     // 1 to 12
-    day: Int,       // 1 to 31
+    pub year: Int,
+    pub month: Int,     // 1 to 12
+    pub day: Int,       // 1 to 31
 }
 
 // A time of day: `07:32:00.999`. `nanos` is the fraction of the second in
 // nanoseconds; digits past the ninth are dropped.
 pub struct Time {
-    hour: Int,      // 0 to 23
-    minute: Int,    // 0 to 59
-    second: Int,    // 0 to 60, for a leap second
-    nanos: Int,
+    pub hour: Int,      // 0 to 23
+    pub minute: Int,    // 0 to 59
+    pub second: Int,    // 0 to 60, for a leap second
+    pub nanos: Int,
 }
 
 // TOML's four kinds of date and time, by which parts are there: an offset
@@ -44,9 +44,9 @@ pub struct Time {
 // local date-time no `offset`, a local date only `date`, and a local time
 // only `time`. `offset` is in minutes east of UTC, `-07:00` being -420.
 pub struct Datetime {
-    date: Option[Date],
-    time: Option[Time],
-    offset: Option[Int],
+    pub date: Option[Date],
+    pub time: Option[Time],
+    pub offset: Option[Int],
 }
 
 // ---------- reading values (methods on Value) ----------

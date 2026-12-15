@@ -36,12 +36,12 @@ pub enum CTy {
 }
 
 pub struct CParam {
-    name: Str,
-    cty: CTy,
-    out: Bool,
+    pub name: Str,
+    pub cty: CTy,
+    pub out: Bool,
     // declared `mut p: T`, so C gets a `T *` to a copy of the caller's
     // place, which it reads and may write
-    inout: Bool,
+    pub inout: Bool,
 }
 
 // The C signature of a foreign declaration: its library and symbol, its
@@ -49,15 +49,15 @@ pub struct CParam {
 // checked. `fixed`: for a variadic function, how many parameters come
 // before the `...`.
 pub struct CSig {
-    lib: Str,
-    sym: Str,
-    params: List[CParam],
-    ret: CTy,
-    trusted: Bool,
-    fixed: Option[Int],
+    pub lib: Str,
+    pub sym: Str,
+    pub params: List[CParam],
+    pub ret: CTy,
+    pub trusted: Bool,
+    pub fixed: Option[Int],
     // declared `blocking fn`: natively the call runs on the blocking-call
     // pool while the calling task waits
-    blocking: Bool,
+    pub blocking: Bool,
 }
 
 // What the interpreter's call stubs can pass, and so the limits of both

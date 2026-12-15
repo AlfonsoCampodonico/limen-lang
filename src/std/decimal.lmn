@@ -50,6 +50,7 @@ pub enum Rounding {
     Floor,
     // Toward positive infinity.
     Ceiling,
+    ..
 }
 
 // Zero.

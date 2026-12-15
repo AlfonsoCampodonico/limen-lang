@@ -17,29 +17,29 @@ use parser
 use sources
 
 pub struct Member {
-    name: Str,
-    sig: Str,
-    doc: Str,
+    pub name: Str,
+    pub sig: Str,
+    pub doc: Str,
 }
 
 pub struct Entry {
     // fn, struct, enum, interface, type
-    kind: Str,
-    name: Str,
-    sig: Str,
-    doc: Str,
+    pub kind: Str,
+    pub name: Str,
+    pub sig: Str,
+    pub doc: Str,
     // fields, variants or interface methods that have a doc comment
-    members: List[Member],
-    methods: List[Member],
+    pub members: List[Member],
+    pub methods: List[Member],
 }
 
 pub struct ModuleDoc {
-    name: Str,
-    doc: Str,
-    types: List[Entry],
-    fns: List[Entry],
+    pub name: Str,
+    pub doc: Str,
+    pub types: List[Entry],
+    pub fns: List[Entry],
     // methods on types declared elsewhere, such as Str
-    extra: List[(Str, List[Member])],
+    pub extra: List[(Str, List[Member])],
 }
 
 // ---------- reading comments ----------
@@ -205,28 +205,53 @@ fn attr_after(text: Str, sp: Option[ast.Span]) -> Str {
     }
 }
 
-// A field as `limen fmt` writes it: `name: Type`, then its attributes,
+// A field as `limen fmt` writes it: `pub name: Type`, then its attributes,
 // `@key` first; an embedded struct as its type alone.
-fn field_sig(text: Str, s: ast.StructDecl, f: ast.Field) -> Str {
+pub fn field_sig(text: Str, s: ast.StructDecl, f: ast.Field) -> Str {
     if s.embeds.contains(f.name) {
-        return slice(text, f.ty.span)
+        return pub_kw(f.public) + slice(text, f.ty.span)
     }
     let key = attr_after(text, f.key.map(|k| k.2))
     let num = attr_after(text, f.num.map(|n| n.1))
     let dep = attr_after(text, f.deprecated.map(|d| d.1))
-    f.name + ": " + slice(text, f.ty.span) + key + num + dep
+    pub_kw(f.public) + f.name + ": " + slice(text, f.ty.span) + key + num + dep
 }
 
-fn variant_sig(text: Str, v: ast.Variant) -> Str {
+pub fn variant_sig(text: Str, v: ast.Variant) -> Str {
     let head = if v.payload.is_empty() { v.name } else { v.name + "(" + v.payload.map(|t| slice(text, t.span)).join(", ") + ")" }
     head + attr_after(text, v.num.map(|n| n.1)) + attr_after(text, v.deprecated.map(|d| d.1))
 }
 
-fn block_sig(head: Str, lines: List[Str]) -> Str {
-    if lines.is_empty() {
+// `rest`: the lines after the last, without a comma.
+fn block_sig(head: Str, lines: List[Str], rest: List[Str] = []) -> Str {
+    if lines.is_empty() && rest.is_empty() {
         return head + " \{}"
     }
-    head + " \{\n" + lines.map(|l| "    " + l + ",\n").join("") + "}"
+    head + " \{\n" + (lines.map(|l| "    " + l + ",\n") + rest.map(|l| "    " + l + "\n")).join("") + "}"
+}
+
+// The fields of `s` that other modules may name, or `all` of them.
+fn shown_fields(s: ast.StructDecl, all: Bool) -> List[ast.Field] {
+    s.fields.filter(|f| all || f.public)
+}
+
+// A struct as declared; without `all`, a comment stands for its private
+// fields.
+// A declaration's name without the module that the loader puts before the
+// names of other modules' items: `bank.Account` is declared `Account`.
+fn declared(n: Str) -> Str {
+    n.split(".").last() ?? n
+}
+
+pub fn struct_sig(text: Str, s: ast.StructDecl, all: Bool) -> Str {
+    let fields = shown_fields(s, all)
+    let rest = (if fields.len() < s.fields.len() { ["// private fields"] } else { [] }) + (if s.grows.is_some() { [".."] } else { [] })
+    block_sig(pub_kw(s.public) + "struct " + declared(s.name) + generics(text, s.generics, s.bounds), fields.map(|f| field_sig(text, s, f)), rest)
+}
+
+pub fn enum_sig(text: Str, e: ast.EnumDecl) -> Str {
+    let rest = if e.grows.is_some() { [".."] } else { [] }
+    block_sig(pub_kw(e.public) + "enum " + declared(e.name) + generics(text, e.generics, e.bounds), e.variants.map(|v| variant_sig(text, v)), rest)
 }
 
 // ---------- building ----------
@@ -277,17 +302,15 @@ pub fn of_file(all: Bool, name: Str, text: Str, f: ast.File) -> ModuleDoc {
                 if !shown(s.public) {
                     continue
                 }
-                let fields = s.fields.map(|fd| Member { name: fd.name, sig: field_sig(text, s, fd), doc: doc_above(text, bs, fd.span.lo) })
-                let head = pub_kw(s.public) + "struct " + s.name + generics(text, s.generics, s.bounds)
-                types.push(entry("struct", s.name, attr_line(text, s.deprecated) + block_sig(head, fields.map(|m| m.sig)), doc_above(text, bs, s.span.lo), fields))
+                let fields = shown_fields(s, all).map(|fd| Member { name: fd.name, sig: field_sig(text, s, fd), doc: doc_above(text, bs, fd.span.lo) })
+                types.push(entry("struct", s.name, attr_line(text, s.deprecated) + struct_sig(text, s, all), doc_above(text, bs, s.span.lo), fields))
             },
             IEnum(e) => {
                 if !shown(e.public) {
                     continue
                 }
                 let vs = e.variants.map(|v| Member { name: v.name, sig: variant_sig(text, v), doc: doc_above(text, bs, v.span.lo) })
-                let head = pub_kw(e.public) + "enum " + e.name + generics(text, e.generics, e.bounds)
-                types.push(entry("enum", e.name, attr_line(text, e.deprecated) + block_sig(head, vs.map(|m| m.sig)), doc_above(text, bs, e.span.lo), vs))
+                types.push(entry("enum", e.name, attr_line(text, e.deprecated) + enum_sig(text, e), doc_above(text, bs, e.span.lo), vs))
             },
             IIface(i) => {
                 if !shown(i.public) {

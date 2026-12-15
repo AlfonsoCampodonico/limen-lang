@@ -150,8 +150,8 @@ pub fn relative(from: Str, to: Str) -> Result[Str, Str] {
 // One entry of a directory tree: its path from the directory walked (as
 // `Fs` takes it, the directory included) and whether it is a directory.
 pub struct Entry {
-    path: Str,
-    is_dir: Bool,
+    pub path: Str,
+    pub is_dir: Bool,
 }
 
 // Every file and directory under `dir` (`""` for the whole of `fs`),

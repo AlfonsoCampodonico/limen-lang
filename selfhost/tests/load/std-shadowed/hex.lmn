@@ -1,6 +1,6 @@
 // The program's own hex, named like a standard library module.
 pub struct Digest {
-    text: Str,
+    pub text: Str,
 }
 
 pub fn encode(b: Bytes) -> Str {

@@ -1,0 +1,27 @@
+// A shape reads and builds every field, so a type with another module's
+// private field inside has none (E0132).
+use bank
+use shape
+
+@derive(shape)
+struct Wrapper {
+    account: bank.Account,
+}
+
+@derive(shape)
+enum Maybe {
+    No,
+    Yes(List[bank.Branch]),
+}
+
+// a default is the module's to give
+@derive(default)
+struct Fine {
+    n: Int,
+    account: bank.Account,
+}
+
+fn main(root: Root) {
+    let f: Fine = default()
+    root.stdout.print("{f.n}")
+}
