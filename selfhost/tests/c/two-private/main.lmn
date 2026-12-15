@@ -1,0 +1,10 @@
+// Each package's `use util` is its own util.lmn, shown as `a/util` and
+// `b/util`; their `use json` is the standard library's, not this program's.
+use a
+use b
+use json
+
+fn main(root: Root) {
+    b.tell(root.stdout)
+    root.stdout.print("{a.who()} {b.who()} {json.mine()}")
+}

@@ -337,7 +337,7 @@ let does_not_fit v s bits =
   let lo, hi = fixed_range s bits in
   sprintf "%s does not fit in %s `%s`, which holds %s to %s" v (if s then "an" else "a") (show (TFixed (s, bits))) lo hi
 
-let builtin_types = [ "Int"; "Float"; "Bool"; "Str"; "Bytes"; "List"; "Array"; "Chan"; "Atomic"; "Shared"; "Root"; "Net"; "Fs"; "Stdout"; "Stderr"; "Clock"; "Listen"; "Listener"; "Conn"; "Rand"; "Stdin"; "Env"; "Exec"; "Foreign"; "Revoker"; "Signals"; "Map" ]
+let builtin_types = [ "Int"; "Float"; "Bool"; "Str"; "Bytes"; "List"; "Array"; "Chan"; "Atomic"; "Shared"; "Root"; "Net"; "Fs"; "Stdout"; "Stderr"; "Clock"; "Listen"; "Listener"; "Conn"; "Rand"; "Stdin"; "Env"; "Exec"; "Foreign"; "Revoker"; "Signals"; "UdpConn"; "UdpListener"; "UdpPeer"; "Map" ]
 
 (* Names other languages use for ambient I/O, mapped to the capability way. *)
 let ambient =
@@ -427,6 +427,9 @@ let rec resolve ctx env (te : ty_expr) : ty =
     | "Foreign" -> simple (TCap Foreign)
     | "Revoker" -> simple (TCap Revoker)
     | "Signals" -> simple (TCap Signals)
+    | "UdpConn" -> simple (TCap UdpConn)
+    | "UdpListener" -> simple (TCap UdpListener)
+    | "UdpPeer" -> simple (TCap UdpPeer)
     | "Chan" -> if want 1 then TChan (List.hd args') else TErr
     | "Atomic" -> simple TAtomic
     | "Shared" -> if want 1 then TShared (List.hd args') else TErr
@@ -907,14 +910,23 @@ let build_methods (t : ty) : (string * (unit -> ty list * ty)) list =
   | TNamed ("Result", [ a; e ]) ->
     [ m "is_ok" [] TBool; m "is_err" [] TBool;
       ("map_error", fun () -> let u = fresh () in ([ TFn ([ e ], u) ], res a u)) ]
-  | TCap Net -> [ m "get" [ TStr ] (res (TNamed ("HttpResponse", [])) io_err); m "only" [ TStr ] (TCap Net); m "connect" [ TStr ] (res (TCap Conn) io_err); m "connect_tls" [ TStr ] (res (TCap Conn) io_err); m "trusting" [ TStr ] (res (TCap Net) io_err); m "presenting" [ TStr; TStr ] (res (TCap Net) io_err); m "offering" [ TList TStr ] (res (TCap Net) io_err); revocable Net ]
-  | TCap Listen -> [ m "on" [ TStr ] (res (TCap Listener) io_err); m "on_tls" [ TStr; TStr; TStr ] (res (TCap Listener) io_err); m "offering" [ TList TStr ] (res (TCap Listen) io_err); revocable Listen ]
+  | TCap Net -> [ m "get" [ TStr ] (res (TNamed ("HttpResponse", [])) io_err); m "only" [ TStr ] (TCap Net); m "connect" [ TStr ] (res (TCap Conn) io_err); m "connect_tls" [ TStr ] (res (TCap Conn) io_err); m "trusting" [ TStr ] (res (TCap Net) io_err); m "presenting" [ TStr; TStr ] (res (TCap Net) io_err); m "offering" [ TList TStr ] (res (TCap Net) io_err); m "udp" [ TStr ] (res (TCap UdpConn) io_err); revocable Net ]
+  | TCap Listen -> [ m "on" [ TStr ] (res (TCap Listener) io_err); m "on_tls" [ TStr; TStr; TStr ] (res (TCap Listener) io_err); m "offering" [ TList TStr ] (res (TCap Listen) io_err); m "udp" [ TStr ] (res (TCap UdpListener) io_err); revocable Listen ]
   | TCap Listener -> [ m "accept" [] (res (TCap Conn) io_err); m "port" [] TInt; m "close" [] TUnit ]
   | TCap Conn ->
     [ m "read" [] (res TStr io_err); m "write" [ TStr ] (res TUnit io_err);
       m "read_within" [ TCap Clock; TInt ] (res TStr io_err); m "write_within" [ TCap Clock; TInt; TStr ] (res TUnit io_err);
       m "start_tls" [ TStr ] (res TUnit io_err); m "protocol" [] TStr;
       m "close" [] TUnit ]
+  | TCap UdpConn ->
+    [ m "send" [ TBytes ] (res TUnit io_err); m "recv" [] (res TBytes io_err);
+      m "recv_within" [ TCap Clock; TInt ] (res TBytes io_err); m "close" [] TUnit ]
+  | TCap UdpListener ->
+    (* a datagram and its sender, whom it can be answered through *)
+    let from = TNamed (Ast.tuple_name 2, [ TBytes; TCap UdpPeer ]) in
+    [ m "recv" [] (res from io_err); m "recv_within" [ TCap Clock; TInt ] (res from io_err);
+      m "port" [] TInt; m "close" [] TUnit ]
+  | TCap UdpPeer -> [ m "send" [ TBytes ] (res TUnit io_err); m "address" [] TStr ]
   | TCap Fs ->
     [ m "read" [ TStr ] (res TStr io_err); m "read_at" [ TStr; TInt; TInt ] (res TBytes io_err); m "write" [ TStr; TStr ] (res TUnit io_err);
       m "append" [ TStr; TStr ] (res TUnit io_err); m "list" [ TStr ] (res (TList TStr) io_err);
@@ -1002,7 +1014,8 @@ let waits rt name =
   | TChan _, ("send" | "recv") -> Some "can wait"
   | TShared _, _ -> Some "takes a lock another task can hold"
   | TCap Clock, "sleep" | TCap Stdin, _ | TCap Listener, "accept" | TCap Conn, ("read" | "write" | "read_within" | "write_within" | "start_tls") | TCap Exec, "run" -> Some "can wait"
-  | TCap Net, ("get" | "connect" | "connect_tls") -> Some "can wait"
+  | TCap (UdpConn | UdpListener | UdpPeer), ("send" | "recv" | "recv_within") -> Some "can wait"
+  | TCap Net, ("get" | "connect" | "connect_tls" | "udp") -> Some "can wait"
   | _ -> None
 
 let update_waits ctx sp what =
@@ -1172,6 +1185,7 @@ let rec expr_kids (e : expr) =
   | EMethod (r, _, _, args) -> r :: args
   | ETry (a, c) -> a :: Option.to_list c
   | EIf (c, b, els) -> (c :: block_kids b) @ Option.to_list els
+  | EIfLet _ -> [] (* expanded when modules load *)
   | EMatch (x, arms) -> x :: List.concat_map (fun a -> Option.to_list a.aguard @ [ a.abody ]) arms
   | EBlock b -> block_kids b
   | EStruct (_, _, fs) -> List.map (fun (_, _, x) -> x) fs
@@ -1195,7 +1209,7 @@ and block_kids (b : block) =
       | SAssign (a, x) -> [ a; x ]
       | SReturn x -> Option.to_list x
       | SWhile (c, b) | SFor (_, _, c, b) | SForPat (_, c, b) -> c :: block_kids b
-      | SBreak | SContinue -> []
+      | SBreak | SContinue | SLetElse _ | SWhileLet _ -> []
       | SDefer b -> block_kids b)
     b.stmts
   @ Option.to_list b.tail
@@ -1234,6 +1248,49 @@ let rec changed_in above (e : expr) =
     @ List.concat_map (changed_in (own @ above)) (inside_parts (expr_kids e))
   | _ -> List.concat_map (changed_in above) (expr_kids e)
 
+(* What a `match` stands for. The loader writes conditions with a `let` and
+   `let ... else` as `match`es (Modules.if_let); what it makes up has the
+   span [Prelude.made]. *)
+type match_form =
+  | Written
+  | Condition of bool (* `let P = e` in a condition; true: no `else`, so the value is `()` *)
+  | Chain (* the `match` around several parts with an `else` *)
+  | LetElse (* `let P = e else { ... }` *)
+  | LetOnly (* `let P = e` *)
+
+let made_enum () = { edesc = EVar "Option"; espan = Prelude.made; ety = TErr; einst = []; ecallee = None }
+
+let match_form arms =
+  let made (sp : Span.t) = sp = Prelude.made in
+  match arms with
+  | { apat = { pdesc = PVariant (_, _, [ { pdesc = PBind n; pspan } ]); _ }; _ } :: _ when made pspan && String.contains n '$' -> Chain
+  | { abody = { edesc = EBlock { bspan; _ }; _ }; _ } :: rest when made bspan -> if rest = [] then LetOnly else LetElse
+  | [ _; { apat = { pdesc = PWild; pspan }; abody; _ } ] when made pspan -> Condition (abody.edesc = EUnit && made abody.espan)
+  | _ -> Written
+
+(* Does [e], the `else` of a `let`, leave the block for sure? Asked of the
+   code as written, not of its type: a type still unknown does not mean the
+   code leaves. *)
+let rec leaves (e : expr) =
+  match e.edesc with
+  | EBlock b -> block_leaves b
+  | EIf (_, b, Some els) -> block_leaves b && leaves els
+  | EMatch (s, ([ _; other ] as arms)) when match_form arms = Chain -> chain_leaves s && leaves other.abody
+  | EMatch (_, arms) -> arms <> [] && List.for_all (fun a -> leaves a.abody) arms
+  | ECall ({ edesc = EVar "panic"; _ }, _) -> true
+  | _ -> false
+
+and block_leaves (b : block) =
+  List.exists (fun s -> match s.sdesc with SReturn _ | SBreak | SContinue -> true | SExpr e -> leaves e | _ -> false) b.stmts
+  || match b.tail with Some e -> leaves e | None -> false
+
+(* The body of a chain, inside the `Some(...)` its parts lead to. *)
+and chain_leaves (e : expr) =
+  match e.edesc with
+  | ECall (_, [ body ]) -> leaves body
+  | EIf (_, { tail = Some x; _ }, _) | EMatch (_, { abody = x; _ } :: _) -> chain_leaves x
+  | _ -> false
+
 (* The places assigned (`p = v`) inside [e], outside closures, with where
    each is written: a block's statements and those of the blocks they
    hold, then the expressions inside [e]. *)
@@ -1243,7 +1300,7 @@ let rec block_assigns (b : block) =
       match s.sdesc with
       | SAssign (a, _) -> Option.to_list (Option.map (fun p -> (a.espan, p)) (place_path a))
       | SWhile (_, b) | SFor (_, _, _, b) | SForPat (_, _, b) | SDefer b -> block_assigns b
-      | SLet _ | SExpr _ | SLetPat _ | SReturn _ | SBreak | SContinue -> [])
+      | SLet _ | SExpr _ | SLetPat _ | SLetElse _ | SWhileLet _ | SReturn _ | SBreak | SContinue -> [])
     b.stmts
 
 let rec assigned_in (e : expr) =
@@ -1289,6 +1346,15 @@ and check_expr_inner ctx f e : ty =
           | None -> ()))
       parts;
     TStr
+  (* the `Some` and `None` the loader makes up, whatever else the program
+     calls by those names *)
+  | EVar ("Some" | "None" as n) when e.espan = Prelude.made ->
+    e.edesc <- EField (made_enum (), n, e.espan);
+    ctor_ty ctx "Option" n e.espan
+  | ECall (callee, [ body ]) when callee.espan = Prelude.made -> (
+    match repr (check_expr ctx f callee) with
+    | TFn ([ t ], r) -> unify_at ctx body.espan t (check_expr ctx f body); r
+    | _ -> TErr)
   | EVar n -> check_var ctx f e n e.espan
   | EList es ->
     let el = fresh () in
@@ -1336,16 +1402,12 @@ and check_expr_inner ctx f e : ty =
   | ETry (x, c) -> check_try ctx f x c e.espan
   | EIf (c, b, els) -> (
     expect ctx f c TBool;
-    let tt = check_block ctx f b in
     match els with
-    | None -> (
-      try unify TUnit tt; TUnit
-      with Mismatch ->
-        err ctx "E0203" b.bspan
-          (sprintf "this `if` has no `else`, so its block must have type `()`, found `%s`" (show tt))
-          ~notes:[ "add an `else` branch, or end the block with a statement" ];
-        TErr)
-    | Some x -> expect ctx f x tt; tt)
+    | None -> check_no_else ctx f b
+    | Some x ->
+      let tt = check_block ctx f b in
+      expect ctx f x tt;
+      tt)
   | EMatch (s, arms) -> check_match ctx f s arms e.espan
   | ESelect arms ->
     if !no_wait > 0 then update_waits ctx e.espan "a `select` can wait";
@@ -1359,6 +1421,7 @@ and check_expr_inner ctx f e : ty =
     ignore (check_expr ctx f x);
     match repr before with TDyn _ as t -> t | _ -> TDyn (i, []))
   | EPipe _ -> failwith "pipes are expanded when modules load"
+  | EIfLet _ -> failwith "conditions with a `let` are expanded when modules load"
   | EWith (base, fields) -> check_with ctx f base fields e.espan
   | ESafe (base, x, rest, _) -> check_safe ctx f e base x rest
   | ENamed (n, nsp, x) ->
@@ -1447,7 +1510,13 @@ and expect ctx f e want =
     expect_block ctx f b want;
     expect ctx f els want;
     e.ety <- want
-  | EMatch (s, arms), _ -> e.ety <- check_match ~want ctx f s arms e.espan
+  | EMatch (s, arms), _ when match_form arms <> Condition true -> e.ety <- check_match ~want ctx f s arms e.espan
+  (* a chain's body, `Some(body)` made up by the loader: the expected type
+     reaches the body as it does an `if`'s *)
+  | ECall (callee, [ body ]), TNamed ("Option", [ t ]) when callee.espan = Prelude.made ->
+    (match repr (check_expr ctx f callee) with TFn (_, r) -> unify r want | _ -> ());
+    expect ctx f body t;
+    e.ety <- want
   (* `Err(x)` or `Some(x)` where a `dyn` payload is expected: the expected
      type reaches the arguments, so `x` becomes `dyn` *)
   | ECall (callee, args), TNamed (_, targs) when List.exists has_dyn targs ->
@@ -2882,8 +2951,23 @@ and check_with ctx f base fields sp =
     others ();
     TErr
 
+(* The block of an `if` without an `else`. *)
+and check_no_else ctx f b =
+  let tt = check_block ctx f b in
+  try unify TUnit tt; TUnit
+  with Mismatch ->
+    err ctx "E0203" b.bspan
+      (sprintf "this `if` has no `else`, so its block must have type `()`, found `%s`" (show tt))
+      ~notes:[ "add an `else` branch, or end the block with a statement" ];
+    TErr
+
 and check_match ?want ctx f s arms sp =
-  let st = check_expr ctx f s in
+  let form = match_form arms in
+  let st =
+    match (form, want) with
+    | Chain, Some w -> let t = opt w in expect ctx f s t; t
+    | _ -> check_expr ctx f s
+  in
   let errors_before = List.length (Diag.errors ctx.diags) in
   let result = match want with Some w -> w | None -> fresh () in
   List.iter
@@ -2891,9 +2975,22 @@ and check_match ?want ctx f s arms sp =
       push f;
       check_pat ctx f st arm.apat;
       Option.iter (fun g -> expect ctx f g TBool) arm.aguard;
-      (match want with
-       | Some w -> expect ctx f arm.abody w
-       | None ->
+      (match (want, arm.abody.edesc) with
+       | _, EBlock b when form = Condition true ->
+         let t = check_no_else ctx f b in
+         arm.abody.ety <- t;
+         unify result t
+       | _, EBlock b when form = LetElse && arm.apat.pspan = Prelude.made ->
+         if not (block_leaves b) then begin
+           err ctx "E0216" { b.bspan with lo = max b.bspan.lo (b.bspan.hi - 1) }
+             "the `else` of a `let` must leave the block: what follows needs the names of the pattern"
+             ~notes:[ "end it with `return`, `break`, `continue` or `panic(...)`" ]
+         end;
+         (* it gives no value, so it has the type of the names *)
+         ignore (check_expr ctx f arm.abody);
+         arm.abody.ety <- result
+       | Some w, _ -> expect ctx f arm.abody w
+       | None, _ ->
          let bt = check_expr ctx f arm.abody in
          unify_at ctx arm.abody.espan result bt);
       pop f)
@@ -2902,11 +2999,23 @@ and check_match ?want ctx f s arms sp =
      already cover can never run (not looked for after an error in the arms,
      whose patterns may then not fit their type) *)
   if List.length (Diag.errors ctx.diags) = errors_before then
+  (match (form, arms) with
+   | (Condition _ | LetElse), arm :: _ ->
+     (* the arm for the rest was made up: say so of the pattern *)
+     if not (useful ~unknown:true ctx [ [ arm.apat ] ] [ { arm.apat with pdesc = PWild } ] [ st ]) then
+       ctx.diags <-
+         Diag.make ~severity:Diag.Warning "W0002" arm.apat.pspan
+           (if form = LetElse then "this pattern always matches, so the `else` never runs" else "this pattern always matches, so the `let` decides nothing here")
+           ~notes:[ (if form = LetElse then "leave the `else` out" else "to name a value, use a `let` statement") ]
+         :: ctx.diags
+   | _ -> ());
+  if List.length (Diag.errors ctx.diags) = errors_before then
   ignore
     (List.fold_left
        (fun before arm ->
          let alts = alternatives arm.apat in
-         if not (useful ~unknown:true ctx before [ arm.apat ] [ st ]) then
+         if arm.apat.pspan = Prelude.made then ()
+         else if not (useful ~unknown:true ctx before [ arm.apat ] [ st ]) then
            warn_unreachable ctx arm.apat.pspan "this arm can never match: the arms before it cover every value it matches"
          else if List.length alts > 1 then
            ignore
@@ -2924,6 +3033,20 @@ and check_match ?want ctx f s arms sp =
      (* a guarded arm may not apply, so it covers nothing *)
      match missing_arms ctx st (List.filter_map (fun a -> if a.aguard = None then Some a.apat else None) arms) with
      | [] -> ()
+     | missing when form = LetOnly ->
+       (* `let P = if a { b } else { c }`, with no parentheses around the `if` *)
+       let is_if =
+         match s.edesc with
+         | EIf (_, _, Some _) | EMatch (_, [ _; _ ]) -> (
+           match Source.text s.espan.file with Some t -> s.espan.lo + 2 <= String.length t && String.sub t s.espan.lo 2 = "if" | None -> false)
+         | _ -> false
+       in
+       err ctx "E0204" (List.hd arms).apat.pspan
+         (sprintf "this `let` does not cover %s" (String.concat ", " (List.map (sprintf "`%s`") missing)))
+         ~notes:
+           ("a `let` whose pattern can fail needs an `else` that leaves the block: `let P = e else { return }`"
+            :: (if is_if then [ "the `else` here is the `if`'s; the `let` needs one of its own after it" ] else []))
+         ~fix:{ Diag.fmsg = "add an `else`"; edits = [ { Diag.at = { sp with lo = sp.hi }; replacement = " else { panic(\"unhandled\") }" } ] }
      | missing ->
        (* Insert new arms on their own lines just above the closing brace. *)
        let close = sp.hi - 1 in
@@ -3443,7 +3566,7 @@ and check_stmt ctx f s : bool =
     ignore (check_block ctx f b);
     f.loops <- f.loops - 1;
     false
-  | SLetPat _ | SForPat _ -> failwith "destructuring is expanded when modules load"
+  | SLetPat _ | SForPat _ | SLetElse _ | SWhileLet _ -> failwith "destructuring is expanded when modules load"
   | SFor (n, nsp, e, b) ->
     let t = check_expr ctx f e in
     let el =

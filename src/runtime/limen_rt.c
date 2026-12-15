@@ -860,11 +860,11 @@ static void w_dyn_show_k(WBuf *b, void *o, int64_t top) { WDyn *d = (WDyn *)o; d
 W_RT void Dyn_show(WBuf *b, WDyn *d, bool top) { w_show(b, w_dyn_show_k, d, top); }
 W_RT void w_dyn_kids(void *o) { WDyn *d = (WDyn *)o; d->vt->h.drop(d); }
 W_RT WCap *cap_new(int kind) { WCap *c = (WCap *)w_alloc_k(sizeof(WCap), WK_CAP); memset(c, 0, sizeof *c); c->rc = 1; c->kind = kind; c->fd = -1; return c; }
-W_RT void Cap_release(WCap *c) { if (c->rv) w_rv_release(c); for (int i = 0; i < c->nhosts; i++) free(c->hosts[i]); free(c->hosts); free(c->root); free(c->alpn); if (c->tls) w_tls_release(c); if (c->client) w_tls_client_drop(c->client); if (c->fd >= 0) w_sock_release_fd(c->fd); w_free(c); }
+W_RT void Cap_release(WCap *c) { if (c->rv) w_rv_release(c); for (int i = 0; i < c->nhosts; i++) free(c->hosts[i]); free(c->hosts); free(c->root); free(c->alpn); if (c->tls) w_tls_release(c); if (c->client) w_tls_client_drop(c->client); if (c->to) w_udp_to_free(c->to); if (c->fd >= 0) w_sock_release_fd(c->fd); w_free(c); }
 W_RT void Cap_drop(WCap *c) { if (w_rc_dec(&c->rc)) Cap_release(c); }
 W_RT void Cap_show(WBuf *b, WCap *c, bool top) {
   (void)top;
-  static const char *names[] = { "<Root>", "<Net>", "<Fs>", "<Stdout>", "<Clock>", "<Listen>", "<Listener>", "<Conn>", "<Rand>", "<Stdin>", "<Env>", "<Exec>", "<Foreign>", "<Stderr>", "<Revoker>", "<Signals>" };
+  static const char *names[] = { "<Root>", "<Net>", "<Fs>", "<Stdout>", "<Clock>", "<Listen>", "<Listener>", "<Conn>", "<Rand>", "<Stdin>", "<Env>", "<Exec>", "<Foreign>", "<Stderr>", "<Revoker>", "<Signals>", "<UdpConn>", "<UdpListener>", "<UdpPeer>" };
   buf_puts(b, names[c->kind]);
 }
 pthread_mutex_t w_rv_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -874,6 +874,8 @@ W_RT bool w_rv_off(WRevoke *r) {
   return false;
 }
 W_RT bool w_revoked(WCap *c) { return c->rv && w_rv_off(c->rv); }
+/* the kinds that hold a descriptor of their own, closed at revoke */
+static bool w_is_sock(WCap *c) { return c->kind == CAP_LISTENER || c->kind == CAP_CONN || c->kind == CAP_UDP_CONN || c->kind == CAP_UDP_LISTENER; }
 W_RT bool w_rv_under(WRevoke *r, WRevoke *top) {
   for (; r; r = r->parent) if (r == top) return true;
   return false;
@@ -882,7 +884,7 @@ W_RT void w_rv_drop(WRevoke *r) {
   while (r && w_rc_dec(&r->rc)) { WRevoke *p = r->parent; free(r); r = p; }
 }
 W_RT void w_rv_release(WCap *c) {
-  if (c->kind == CAP_LISTENER || c->kind == CAP_CONN) {
+  if (w_is_sock(c)) {
     pthread_mutex_lock(&w_rv_lock);
     if (c->rprev) c->rprev->rnext = c->rnext; else if (w_revocable_socks == c) w_revocable_socks = c->rnext;
     if (c->rnext) c->rnext->rprev = c->rprev;
@@ -897,7 +899,7 @@ W_RT void w_rv_inherit(WCap *to, WCap *from) {
   if (!from->rv) return;
   w_rc_inc(&from->rv->rc);
   to->rv = from->rv;
-  if (to->kind != CAP_LISTENER && to->kind != CAP_CONN) return;
+  if (!w_is_sock(to)) return;
   pthread_mutex_lock(&w_rv_lock);
   to->rnext = w_revocable_socks;
   if (w_revocable_socks) w_revocable_socks->rprev = to;
@@ -1002,11 +1004,18 @@ W_RT void w_usage(const char *m) {
    ships with Limen did when the OCaml `limen` started it, and finds the
    working directory in PWD, set here from getcwd. git never stops to ask
    for a password, and LIMEN_BIN names this executable, for `limen lsp`
-   (limen-lsp beside it) and the programs the MCP server runs. */
+   (limen-lsp beside it) and the programs the MCP server runs. That server
+   sets LIMEN_NEW_SESSION for them: a session of its own puts everything this
+   process starts in one process group, which the time limit stops whole. */
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
 static void w_tool_init(int argc, char **argv) {
+  const char *session = getenv("LIMEN_NEW_SESSION");
+  if (session && strcmp(session, "1") == 0) {
+    unsetenv("LIMEN_NEW_SESSION");
+    setsid();
+  }
   g_args = argv + 1;
   g_nargs = argc - 1;
   g_no_sandbox = true;
@@ -1031,6 +1040,19 @@ static void w_tool_init(int argc, char **argv) {
 }
 #endif
 
+#ifndef LIMEN_WASM
+/* The ports the `/udp` entries among grants name, into ports: for the
+   sandbox, which cannot tell one host from another */
+static WUdpPorts w_udp_ports(char **grants, int n, int *ports) {
+  WUdpPorts u = { 0, 0, ports };
+  for (int i = 0; i < n; i++) {
+    char h[512]; int p; bool udp;
+    if (!parse_entry(grants[i], h, sizeof h, &p, &udp) || !udp) continue;
+    if (p < 0) u.any = 1; else ports[u.n++] = p;
+  }
+  return u;
+}
+#endif
 W_RT void w_init(int argc, char **argv) {
 #ifndef LIMEN_WASM   /* WebAssembly has no sockets, no descriptor limit and no sandbox to enter */
   signal(SIGPIPE, SIG_IGN);   /* a peer closing a socket is an error value, not a crash */
@@ -1056,10 +1078,10 @@ W_RT void w_init(int argc, char **argv) {
     if (strncmp(g, "net=", 4) == 0 || strncmp(g, "listen=", 7) == 0) {
       /* refused as the CLI refuses it (Caps.entry_error) */
       const char *v = strchr(g, '=') + 1;
-      char h[512]; int p;
-      if (strcmp(v, "*") != 0 && !parse_entry(v, h, sizeof h, &p)) {
+      char why[600];
+      if (w_entry_error(v, why, sizeof why)) {
         char m[700];
-        snprintf(m, sizeof m, "limen: %.*s grant `%s`: a port is a decimal number from 0 to 65535", (int)(v - g - 1), g, v);
+        snprintf(m, sizeof m, "limen: %.*s grant %s", (int)(v - g - 1), g, why);
         w_usage(m);
       }
     }
@@ -1102,6 +1124,11 @@ W_RT void w_init(int argc, char **argv) {
      thread starts; --no-sandbox turns it off, for debugging */
 #ifndef LIMEN_WASM
   if (!g_no_sandbox) {
+    int *out = (int *)w_raw(sizeof(int) * (size_t)(g_nhosts + g_nlisten + 1));
+    int *in = out + g_nhosts;
+    WUdpPorts udp_out = w_udp_ports(g_hosts, g_nhosts, out), udp_in = w_udp_ports(g_listen, g_nlisten, in);
+    /* a listener answers whoever it heard from */
+    if (udp_in.any || udp_in.n > 0) udp_out.any = 1;
     /* the programs Exec may start, for the sandbox: each entry's name */
     WBuf pb; buf_init(&pb);
     for (int i = 0; i < g_nexec; i++) {
@@ -1110,13 +1137,14 @@ W_RT void w_init(int argc, char **argv) {
       buf_putn(&pb, g_exec[i], nl ? (int64_t)(nl - g_exec[i]) : (int64_t)strlen(g_exec[i]));
     }
     buf_putn(&pb, "", 1);
-    WSandboxSpec sb = { g_fs_root, g_fs_root ? (int)g_fs_ro : 0, g_nhosts > 0 || g_nlisten > 0, g_nexec > 0, pb.p };
+    WSandboxSpec sb = { g_fs_root, g_fs_root ? (int)g_fs_ro : 0, g_nhosts > 0 || g_nlisten > 0, g_nexec > 0, pb.p, udp_out, udp_in };
     char err[512];
     if (w_sandbox_enter(&sb, err, sizeof err) < 0) {
       fprintf(stderr, "limen: %s (run with --no-sandbox to go without it)\n", err);
       exit(1);
     }
     free(pb.p);
+    free(out);
   }
 #endif
 }
@@ -1248,18 +1276,29 @@ static int grant_port(const char *p, size_t n) {
   return v <= 65535 ? v : -1;
 }
 
-/* Parse "host", "host:port" or "*" into host and port (-1 = any). The port
+/* The length of e without the "/udp" that makes it an entry for UDP, and
+   whether it has one. */
+static size_t w_entry_len(const char *e, bool *udp) {
+  size_t n = strlen(e);
+  *udp = n >= 4 && strcmp(e + n - 4, "/udp") == 0;
+  return *udp ? n - 4 : n;
+}
+/* Parse "host", "host:port" or "*" into host and port (-1 = any), and
+   whether the entry is for UDP ("/udp" after it) or TCP. The port
    is what follows the last `:`; a host with a `:` in it is an IPv6 address
    and is kept in brackets, as the requests' hosts are, so `fd00::1:443` and
    `[fd00::1]:443` are the same entry, and `[fd00::1]` and `fd00::abcd` have
    no port. A port is a decimal number from 0 to 65535, digits alone; false
-   for an entry with anything else there (`-1`, `0x1bb`, ` 443`, nothing),
-   which grants nothing. Mirrors Caps.parse_entry. */
-W_RT bool parse_entry(const char *e, char *host, size_t hn, int *port) {
-  size_t n = strlen(e);
+   for an entry with anything else there (`-1`, `0x1bb`, ` 443`, nothing) or
+   another `/`, which grants nothing. Mirrors Caps.parse_entry. */
+W_RT bool parse_entry(const char *entry, char *host, size_t hn, int *port, bool *udp) {
+  size_t n = w_entry_len(entry, udp);
   size_t hl = n;
   *port = -1;
   host[0] = 0;
+  if (n >= hn || memchr(entry, '/', n) || (n == 0 && *udp)) return false;
+  char e[512];
+  snprintf(e, sizeof e, "%.*s", (int)n, entry);
   if (n > 0 && e[0] == '[') {
     const char *rb = strchr(e, ']');
     if (!rb) return false;
@@ -1295,15 +1334,29 @@ W_RT bool parse_entry(const char *e, char *host, size_t hn, int *port) {
   lower_ascii(host);
   return true;
 }
-W_RT bool net_permits(WCap *n, const char *host, int port) {
+/* Why e is refused as a net or listen grant, in m; false if it is not. The
+   compilers say the same (Caps.entry_error, host_grant_error). */
+W_RT bool w_entry_error(const char *e, char *m, size_t mn) {
+  char h[512]; int p; bool udp;
+  if (parse_entry(e, h, sizeof h, &p, &udp)) return false;
+  size_t n = w_entry_len(e, &udp);
+  if (n == 0 || memchr(e, '/', n)) snprintf(m, mn, "`%s`: write HOST, HOST:PORT or *, with /udp after it for UDP", e);
+  else snprintf(m, mn, "`%s`: a port is a decimal number from 0 to 65535", e);
+  return true;
+}
+/* Whether an entry covers host:port (or, with port -1, every port of host),
+   over UDP or over TCP. `*` is every host and port of its protocol. */
+static bool w_permits(WCap *n, const char *host, int port, bool udp) {
   for (int i = 0; i < n->nhosts; i++) {
-    if (strcmp(n->hosts[i], "*") == 0) return true;
-    char h[512]; int p;
-    if (!parse_entry(n->hosts[i], h, sizeof h, &p)) continue;
+    char h[512]; int p; bool u;
+    if (!parse_entry(n->hosts[i], h, sizeof h, &p, &u) || u != udp) continue;
+    if (p < 0 && strcmp(h, "*") == 0) return true;
     if (strcmp(h, host) == 0 && (p < 0 || p == port)) return true;
   }
   return false;
 }
+W_RT bool net_permits(WCap *n, const char *host, int port) { return w_permits(n, host, port, false); }
+W_RT bool net_permits_udp(WCap *n, const char *host, int port) { return w_permits(n, host, port, true); }
 /* ALPN's wire form of protos (`offering`): each name after a byte with its
    length, malloc'd, its length in *n; NULL with *err set when a name is
    empty or longer than 255 bytes or the whole is longer than 65535 bytes,
@@ -1346,20 +1399,9 @@ W_RT WIo Cap_listen_offering(WCap *l, L_Str *protos) {
 }
 W_RT WCap *Cap_net_only(WCap *n, WStr *req_s) {
   char *req = w_strndup(req_s->data, (size_t)req_s->len);
-  bool covered = false;
-  if (strcmp(req, "*") == 0) {
-    for (int i = 0; i < n->nhosts; i++) if (strcmp(n->hosts[i], "*") == 0) covered = true;
-  } else {
-    char h[512]; int p;
-    if (!parse_entry(req, h, sizeof h, &p)) covered = false;
-    else if (p >= 0) covered = net_permits(n, h, p);
-    else
-      for (int i = 0; i < n->nhosts; i++) {
-        char h2[512]; int p2;
-        if (strcmp(n->hosts[i], "*") == 0) { covered = true; break; }
-        if (parse_entry(n->hosts[i], h2, sizeof h2, &p2) && p2 < 0 && strcmp(h2, h) == 0) { covered = true; break; }
-      }
-  }
+  /* with no port, only an entry with none covers it */
+  char h[512]; int p; bool udp;
+  bool covered = parse_entry(req, h, sizeof h, &p, &udp) && w_permits(n, h, p, udp);
   WCap *c = cap_new(CAP_NET);
   w_rv_inherit(c, n);
   if (n->client) c->client = w_tls_client_dup(n->client);   /* it keeps the trust */
@@ -3327,13 +3369,19 @@ static void *w_stop_thread(void *arg) {
   ssize_t n;
   while ((n = read(w_stop_pipe[0], &b, 1)) < 0 && errno == EINTR) {}
   if (n != 1) return NULL;
+  /* w_stop_mu is held until this copy is dropped: the tasks the close
+     wakes can finish the program, and w_stop_release, which the leak check
+     calls, must not find the copy still held */
   pthread_mutex_lock(&w_stop_mu);
   WChan *c = w_stop_ch ? Chan_dup(w_stop_ch) : NULL;
-  pthread_mutex_unlock(&w_stop_mu);
-  if (!c) return NULL;   /* main has returned: the program is ending already */
+  if (!c) {   /* main has returned: the program is ending already */
+    pthread_mutex_unlock(&w_stop_mu);
+    return NULL;
+  }
   /* held by w_stop_ch and here alone: no task can hear it */
   if (__atomic_load_n(&c->rc, __ATOMIC_ACQUIRE) == -2 || !w_chan_shut(c)) w_stop_die(b);
   Chan_drop(c);
+  pthread_mutex_unlock(&w_stop_mu);
   return NULL;
 }
 W_RT WChan *w_stop_requested(size_t esz) {
@@ -3805,45 +3853,50 @@ W_RT struct addrinfo *w_lookup(const char *h, int port, char *err, size_t en) {
 }
 W_RT WIo w_errno_io(void) { return io_err(2, strerror(errno)); }
 
-W_RT WIo Cap_listen_on(WCap *l, WStr *addr) {
-  if (w_revoked(l)) return io_err(1, "listen: revoked");
-  char h[256]; int port;
-  if (!w_parse_addr(addr, h, sizeof h, &port)) return io_err(2, "address must be HOST:PORT");
-  if (!net_permits(l, h, port)) { char m[400]; snprintf(m, sizeof m, "listen: %s:%d is not granted", h, port); return io_err(1, m); }
-  if (h[0] == '[') {
-    /* IPv6, and IPv4 too through mapped addresses: `[::]` serves both, as
-       platforms that probe over IPv6 and forward over IPv4 need */
-    struct sockaddr_in6 s6; memset(&s6, 0, sizeof s6);
-    s6.sin6_family = AF_INET6; s6.sin6_port = htons((uint16_t)port);
-    h[strlen(h) - 1] = 0;
-    inet_pton(AF_INET6, h + 1, &s6.sin6_addr);
-    int fd = socket(AF_INET6, SOCK_STREAM, 0);
-    if (fd < 0) return w_errno_io();
-    int one = 1, zero = 0;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
-    if (bind(fd, (struct sockaddr *)&s6, sizeof s6) < 0 || listen(fd, 4096) < 0) { WIo r = w_errno_io(); close(fd); return r; }
-    w_nonblock(fd);
-    socklen_t sl = sizeof s6;
-    getsockname(fd, (struct sockaddr *)&s6, &sl);
-    WCap *c = cap_new(CAP_LISTENER);
-    c->fd = fd; c->port = ntohs(s6.sin6_port);
-    w_rv_inherit(c, l);
-    return io_ok_ptr(c);
+/* A socket of the given type bound to addr, if l grants it: *port is the
+   port it got. -1 with the error in *r. A UDP socket does not set
+   SO_REUSEADDR: on Linux that lets a second program take its port. */
+static int w_bind(WCap *l, WStr *addr, int type, int *port, WIo *r) {
+  bool udp = type == SOCK_DGRAM;
+  if (w_revoked(l)) { *r = io_err(1, "listen: revoked"); return -1; }
+  char h[256], m[400];
+  if (!w_parse_addr(addr, h, sizeof h, port)) { *r = io_err(2, "address must be HOST:PORT"); return -1; }
+  if (!(udp ? net_permits_udp(l, h, *port) : net_permits(l, h, *port))) {
+    snprintf(m, sizeof m, "listen: %s:%d%s is not granted", h, *port, udp ? "/udp" : "");
+    *r = io_err(1, m);
+    return -1;
   }
-  struct sockaddr_in sa; memset(&sa, 0, sizeof sa);
-  sa.sin_family = AF_INET; sa.sin_port = htons((uint16_t)port);
-  if (!w_resolve(h, &sa.sin_addr)) { char m[400]; snprintf(m, sizeof m, "cannot resolve %s", h); return io_err(2, m); }
-  int fd = socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0) return w_errno_io();
-  int one = 1;
-  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-  if (bind(fd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(fd, 4096) < 0) { WIo r = w_errno_io(); close(fd); return r; }
+  union { struct sockaddr a; struct sockaddr_in v4; struct sockaddr_in6 v6; } sa;
+  memset(&sa, 0, sizeof sa);
+  bool v6 = h[0] == '[';
+  socklen_t sl = v6 ? sizeof sa.v6 : sizeof sa.v4;
+  if (v6) {
+    sa.v6.sin6_family = AF_INET6; sa.v6.sin6_port = htons((uint16_t)*port);
+    h[strlen(h) - 1] = 0;
+    inet_pton(AF_INET6, h + 1, &sa.v6.sin6_addr);
+  } else {
+    sa.v4.sin_family = AF_INET; sa.v4.sin_port = htons((uint16_t)*port);
+    if (!w_resolve(h, &sa.v4.sin_addr)) { snprintf(m, sizeof m, "cannot resolve %s", h); *r = io_err(2, m); return -1; }
+  }
+  int fd = socket(v6 ? AF_INET6 : AF_INET, type, 0);
+  if (fd < 0) { *r = w_errno_io(); return -1; }
+  int one = 1, zero = 0;
+  if (!udp) setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  /* IPv6, and IPv4 too through mapped addresses: `[::]` serves both, as
+     platforms that probe over IPv6 and forward over IPv4 need */
+  if (v6) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
+  if (bind(fd, &sa.a, sl) < 0 || (!udp && listen(fd, 4096) < 0)) { *r = w_errno_io(); close(fd); return -1; }
   w_nonblock(fd);
-  socklen_t sl = sizeof sa;
-  getsockname(fd, (struct sockaddr *)&sa, &sl);
+  getsockname(fd, &sa.a, &sl);
+  *port = ntohs(v6 ? sa.v6.sin6_port : sa.v4.sin_port);
+  return fd;
+}
+W_RT WIo Cap_listen_on(WCap *l, WStr *addr) {
+  WIo r; int port;
+  int fd = w_bind(l, addr, SOCK_STREAM, &port, &r);
+  if (fd < 0) return r;
   WCap *c = cap_new(CAP_LISTENER);
-  c->fd = fd; c->port = ntohs(sa.sin_port);
+  c->fd = fd; c->port = port;
   w_rv_inherit(c, l);
   return io_ok_ptr(c);
 }
@@ -4038,6 +4091,145 @@ W_RT WIo Cap_conn_write_until(WCap *c, WStr *s, int64_t at, int64_t ms) {
   w_sock_leave(c);
   if (cancelled) w_cancel_unwind();
   return r;
+}
+
+/* ---------- UDP ---------- */
+
+/* Where a UdpPeer sends: the listener that heard from it, and its address */
+typedef struct { WCap *via; socklen_t len; union { struct sockaddr a; struct sockaddr_in v4; struct sockaddr_in6 v6; } to; } WUdpTo;
+W_RT void w_udp_to_free(void *to) { Cap_drop(((WUdpTo *)to)->via); free(to); }
+/* A UDP socket's capability. The poller runs from the start: shutdown does
+   not wake a receiver on an unconnected UDP socket, so close() relies on
+   w_fd_wake_all, which needs it. */
+static WCap *w_udp_cap(int kind, int fd, WCap *from) {
+  pthread_once(&w_poll_once, w_poll_start);
+  /* macOS sends at most 9,216 bytes at a time unless asked for more */
+  int n = 0, want = 65535; socklen_t nl = sizeof n;
+  if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &n, &nl) == 0 && n < want) setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &want, sizeof want);
+  WCap *c = cap_new(kind);
+  c->fd = fd;
+  w_rv_inherit(c, from);
+  return c;
+}
+W_RT WIo Cap_net_udp(WCap *n, WStr *addr) {
+  if (w_revoked(n)) return io_err(1, "net: revoked");
+  char h[256]; int port;
+  if (!w_parse_addr(addr, h, sizeof h, &port)) return io_err(2, "address must be HOST:PORT");
+  if (!net_permits_udp(n, h, port)) { char m[400]; snprintf(m, sizeof m, "net: %s:%d/udp is not granted", h, port); return io_err(1, m); }
+  char err[400];
+  struct addrinfo *res = w_lookup(h, port, err, sizeof err);
+  if (!res) return io_err(2, err);
+  /* the first address there is a route to: connecting sends nothing */
+  int fd = -1;
+  for (struct addrinfo *a = res; a && fd < 0; a = a->ai_next) {
+    if (a->ai_family != AF_INET && a->ai_family != AF_INET6) continue;
+    fd = socket(a->ai_family, SOCK_DGRAM, 0);
+    if (fd >= 0 && connect(fd, a->ai_addr, a->ai_addrlen) == 0) break;
+    snprintf(err, sizeof err, "%s", strerror(errno));
+    if (fd >= 0) { close(fd); fd = -1; }
+  }
+  freeaddrinfo(res);
+  if (fd < 0) return io_err(2, err);
+  w_nonblock(fd);
+  return io_ok_ptr(w_udp_cap(CAP_UDP_CONN, fd, n));
+}
+W_RT WIo Cap_listen_udp(WCap *l, WStr *addr) {
+  WIo r; int port;
+  int fd = w_bind(l, addr, SOCK_DGRAM, &port, &r);
+  if (fd < 0) return r;
+  WCap *c = w_udp_cap(CAP_UDP_LISTENER, fd, l);
+  c->port = port;
+  return io_ok_ptr(c);
+}
+/* The next datagram, whole: the buffer holds the largest there is. With
+   `from`, its sender's address. */
+static WIo w_udp_recv(WCap *c, WUdpTo *from, int64_t at, int64_t ms) {
+  int fd = w_sock_enter(c);
+  if (fd < 0) return io_err(2, "socket is closed");
+  char *buf = (char *)w_raw(65536);
+  int held = 0, cancelled = 0;
+  WIo r;
+  for (;;) {
+    if (from) from->len = sizeof from->to;
+    ssize_t n = from ? recvfrom(fd, buf, 65536, 0, &from->to.a, &from->len) : recv(fd, buf, 65536, 0);
+    int e = errno;
+    /* a closed socket reads as an empty datagram */
+    if (w_sock_closing(c)) { r = io_err(2, "socket is closed"); break; }
+    if (n >= 0) { r = io_ok(Str_from(buf, n)); break; }
+    if (e == EINTR) continue;
+    if (e != EAGAIN && e != EWOULDBLOCK) { r = io_err(2, strerror(e)); break; }
+    int wr = w_sock_claim(&c->reading, &held) ? w_wait_fd_until(fd, 0, at) : -1;
+    if (wr == -2) { cancelled = 1; break; }
+    if (wr == -4) { r = w_timed_out(ms); break; }
+    if (wr < 0) { r = io_err(2, "another task is already receiving on this socket"); break; }
+  }
+  free(buf);
+  w_sock_unclaim(&c->reading, held);
+  w_sock_leave(c);
+  if (cancelled) w_cancel_unwind();
+  return r;
+}
+static WIo w_udp_recv_from(WCap *c, int64_t at, int64_t ms) {
+  WUdpTo from;
+  WIo r = w_udp_recv(c, &from, at, ms);
+  if (r.kind != 0) return r;
+  WUdpTo *to = (WUdpTo *)w_raw(sizeof *to);
+  *to = from;
+  /* the peer keeps the listener, which another task may then hold */
+  Cap_share(c);
+  to->via = Cap_dup(c);
+  WDatagram *d = (WDatagram *)w_raw(sizeof *d);
+  d->data = r.val;
+  d->peer = cap_new(CAP_UDP_PEER);
+  d->peer->to = to;
+  return io_ok_ptr(d);
+}
+W_RT WIo Cap_udp_recv(WCap *c) { return w_udp_recv(c, NULL, 0, 0); }
+W_RT WIo Cap_udp_recv_within(WCap *c, WCap *clock, int64_t ms) { (void)clock; return w_udp_recv(c, NULL, w_deadline_ms(ms < 0 ? 0 : ms), ms); }
+W_RT WIo Cap_udp_recv_from(WCap *c) { return w_udp_recv_from(c, 0, 0); }
+W_RT WIo Cap_udp_recv_from_within(WCap *c, WCap *clock, int64_t ms) { (void)clock; return w_udp_recv_from(c, w_deadline_ms(ms < 0 ? 0 : ms), ms); }
+W_RT WIo Cap_udp_send(WCap *c, WStr *s) {
+  WUdpTo *to = (WUdpTo *)c->to;
+  WCap *sock = to ? to->via : c;
+  int fd = w_sock_enter(sock);
+  if (fd < 0) return io_err(2, "socket is closed");
+  int cancelled = 0, full = 0;
+  WIo r;
+  for (;;) {
+    ssize_t n = to ? sendto(fd, s->data, (size_t)s->len, 0, &to->to.a, to->len) : send(fd, s->data, (size_t)s->len, 0);
+    int e = errno;
+    if (n >= 0) { r = io_ok(NULL); break; }
+    if (w_sock_closing(sock)) { r = io_err(2, "socket is closed"); break; }
+    if (e == EINTR) continue;
+    int wr;
+    if (e == EAGAIN || e == EWOULDBLOCK) {
+      wr = w_wait_fd(fd, 1);
+      if (wr == -1) wr = w_nap(1);   /* another task waits to send: after it */
+    } else if (e == ENOBUFS && ++full <= 1000) {
+      wr = w_nap(1);   /* the interface's queue is full, which nothing reports the end of */
+    } else { r = io_err(2, strerror(e)); break; }
+    if (wr == -2) { cancelled = 1; break; }
+    if (wr < 0) { r = io_err(2, "cannot wait on socket"); break; }
+  }
+  w_sock_leave(sock);
+  if (cancelled) w_cancel_unwind();
+  return r;
+}
+/* `ip:port` or `[ipv6]:port`; an IPv4 sender that a `[::]` listener heard
+   from is shown as IPv4 */
+W_RT WStr *Cap_udp_address(WCap *peer) {
+  WUdpTo *to = (WUdpTo *)peer->to;
+  char ip[INET6_ADDRSTRLEN] = "", m[INET6_ADDRSTRLEN + 16];
+  if (to->to.a.sa_family == AF_INET6) {
+    struct in6_addr *a = &to->to.v6.sin6_addr;
+    bool v4 = IN6_IS_ADDR_V4MAPPED(a);
+    inet_ntop(v4 ? AF_INET : AF_INET6, v4 ? (void *)&a->s6_addr[12] : (void *)a, ip, sizeof ip);
+    snprintf(m, sizeof m, v4 ? "%s:%d" : "[%s]:%d", ip, ntohs(to->to.v6.sin6_port));
+  } else {
+    inet_ntop(AF_INET, &to->to.v4.sin_addr, ip, sizeof ip);
+    snprintf(m, sizeof m, "%s:%d", ip, ntohs(to->to.v4.sin_port));
+  }
+  return Str_from(m, (int64_t)strlen(m));
 }
 #ifdef LIMEN_TLS
 W_RT void w_tls_release(WCap *c) {
@@ -5524,6 +5716,15 @@ W_WASM_REFUSE(WIo, Cap_net_trusting, (WCap *n, WStr *pem))
 W_WASM_REFUSE(WIo, Cap_net_presenting, (WCap *n, WStr *cert, WStr *key))
 W_WASM_REFUSE(WIo, Cap_net_offering, (WCap *n, L_Str *protos))
 W_WASM_REFUSE(WIo, w_net_connect_tls, (WCap *n, WStr *addr, int offer))
+W_WASM_REFUSE(WIo, Cap_net_udp, (WCap *n, WStr *addr))
+W_WASM_REFUSE(WIo, Cap_listen_udp, (WCap *l, WStr *addr))
+W_WASM_REFUSE(WIo, Cap_udp_recv, (WCap *c))
+W_WASM_REFUSE(WIo, Cap_udp_recv_within, (WCap *c, WCap *clock, int64_t ms))
+W_WASM_REFUSE(WIo, Cap_udp_recv_from, (WCap *c))
+W_WASM_REFUSE(WIo, Cap_udp_recv_from_within, (WCap *c, WCap *clock, int64_t ms))
+W_WASM_REFUSE(WIo, Cap_udp_send, (WCap *c, WStr *s))
+W_WASM_REFUSE(WStr *, Cap_udp_address, (WCap *peer))
+W_WASM_REFUSE(void, w_udp_to_free, (void *to))
 W_WASM_REFUSE(WStr *, Cap_conn_protocol, (WCap *c))
 W_WASM_REFUSE(WIo, Cap_conn_start_tls, (WCap *c, WStr *host))
 W_WASM_REFUSE(WIo, Cap_conn_read, (WCap *c))

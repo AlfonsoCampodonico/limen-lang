@@ -154,6 +154,9 @@ routed() {
   LIMEN_COMPILER="$out/tsc" "$limen_abs" "$@"
 }
 
+printf '#!/bin/sh\nLIMEN_COMPILER="%s" exec "%s" "$@"\n' "$out/tsc" "$limen_abs" > "$out/limen-tsc"
+chmod +x "$out/limen-tsc"
+
 # compare_c DIR FILE: `build --emit-c` with both compilers (the Limen one
 # through `limen`): the output, the
 # diagnostics on stderr and the exit status, then the C
@@ -569,6 +572,10 @@ if same "the MCP session"; then
 else
   failed=1
 fi
+# neither leaves a process behind when a program runs out of time
+for compiler in ocaml "$out/tsc"; do
+  LIMEN_COMPILER=$compiler python3 test/mcp_timeout.py "$limen_abs" || { echo "FAIL the MCP server ($compiler) leaves processes behind"; failed=1; }
+done
 check "examples and edge cases get the same MCP answers" compare_mcp -- $(ls examples/*.lmn) selfhost/tests/*.lmn
 mcp_names=0
 check "MCP edge cases get the same answers at every name" compare_mcp -- $(ls selfhost/tests/mcp/*.lmn)
@@ -799,6 +806,112 @@ git_app "commit = \"$(echo "$commit" | cut -c1-7)\""
 git_case "a short commit" build main.lmn --emit-c -o out
 git_app 'commit = "deadbee"'
 git_case "a commit not there" check main.lmn
+# Packages with dependencies of their own: three levels, the later of two
+# versions, conflicts, a circle, capabilities, C and an undeclared one.
+# pkg NAME TAG LIMEN.TOML USES...: NAME released at TAG in $gw/NAME, whose
+# v() says so and what those it uses say; @ in LIMEN.TOML is $gw
+pkg() {
+  n=$1 tag=$2 toml=$3
+  shift 3
+  [ -d "$gw/$n" ] || { mkdir -p "$gw/$n" && git -C "$gw/$n" init -q; }
+  printf "$toml" | sed "s|@|file://$gw|g" > "$gw/$n/limen.toml"
+  {
+    for u in "$@"; do echo "use $u"; done
+    printf '\npub fn v() -> Str {\n    "%s %s"' "$n" "$tag"
+    for u in "$@"; do printf ' + " " + %s.v()' "$u"; done
+    printf '\n}\n'
+    cat "$gw/extra" 2> /dev/null || true
+  } > "$gw/$n/$n.lmn"
+  rm -f "$gw/extra"
+  git -C "$gw/$n" add -A
+  git -C "$gw/$n" -c user.email=check@limen -c user.name=check commit -qm "$tag"
+  git -C "$gw/$n" tag "$tag"
+}
+# pkg_app LIMEN.TOML USES...: the program for both compilers; with no USES
+# the files it has stay, limen.lock too
+pkg_app() {
+  toml=$1
+  shift
+  for who in want got; do
+    [ "$#" -eq 0 ] || rm -rf "$gw/app-$who"
+    mkdir -p "$gw/app-$who"
+    printf "$toml" | sed "s|@|file://$gw|g" > "$gw/app-$who/limen.toml"
+    [ "$#" -eq 0 ] || {
+      for u in "$@"; do echo "use $u"; done
+      printf '\nfn main(root: Root) {\n'
+      for u in "$@"; do echo "    root.stdout.print($u.v())"; done
+      echo '}'
+    } > "$gw/app-$who/main.lmn"
+  done
+}
+at() { printf '%s' "$1 = { git = \"@/$1\", tag = \"$2\" }\n"; }
+D='[dependencies]\n'
+pkg color v1.0.0 ''
+pkg color v1.4.0 ''
+pkg color v2.0.0 ''
+pkg table v1.0.0 "$D$(at color v1.0.0)" color
+pkg table v1.1.0 "$D$(at color v1.4.0)" color
+pkg table v1.2.0 ''
+pkg report v1.0.0 "$D$(at table v1.0.0)\n[later]\nx = \"y\"\n" table
+printf '\npub fn dial(net: Net) -> Bool {\n    net.connect("localhost:1").is_ok()\n}\n' > "$gw/extra"
+pkg socket v1.0.0 ''
+pkg fetch v1.0.0 "$D"'socket = { git = "@/socket", tag = "v1.0.0", caps = ["net", "a later one"], later = "x" }\n[caps]\nsocket = ["net"]\n[trust]\nforeign = ["x"]\n' socket
+printf '\nforeign "c" {\n    fn getpid() -> Int32\n}\n\npub fn pid(f: Foreign) -> Int {\n    getpid(f).to_int()\n}\n' > "$gw/extra"
+pkg cfun v1.0.0 ''
+pkg wrap v1.0.0 "$D$(at cfun v1.0.0)" cfun
+pkg ringa v1 "$D$(at ringb v1)" ringb
+pkg ringb v1 "$D$(at ringa v1)" ringa
+pkg lean v1 '' color
+pkg away v1 "$D"'mine = { path = "../../../.." }\n' mine
+pkg roots v1 '[embed]\nroots = ["x"]\n'
+pkg torn v1 "$D"'mine = { tag = "v1" }\n'
+pkg same v1 "$D"'color = { git = "@/table", tag = "v1.0.0" }\n'
+pkg_app "$D$(at report v1.0.0)" report
+git_case "three levels, checked" check main.lmn
+git_case "three levels, built" build main.lmn --emit-c -o out
+git_case "three levels, with the lock" build main.lmn --emit-c -o out
+git_case "three levels, run" run main.lmn
+pkg_app "$D$(at report v1.0.0)$(at color v1.4.0)"
+git_case "a later version from the program" run main.lmn
+pkg_app "$D$(at report v1.0.0)$(at table v1.2.0)"
+git_case "a later version that needs less" run main.lmn
+git_case "caps of a tree" caps main.lmn
+git_case "caps --json of a tree" caps --json main.lmn
+pkg_app "$D$(at report v1.0.0)$(at color v2.0.0)"
+git_case "versions that do not fit" check main.lmn
+git_case "versions that do not fit, --json" check --json main.lmn
+pkg_app "$D$(at report v1.0.0)"'color = { git = "@/color", commit = "'"$(git -C "$gw/color" rev-parse v2.0.0)"'" }\n'
+git_case "the program's commit for everybody" run main.lmn
+pkg_app "$D$(at table v1.0.0)$(at same v1)" table same
+git_case "two packages of one name" check main.lmn
+pkg_app "$D$(at ringa v1)" ringa
+git_case "a circle" check main.lmn
+pkg_app "$D$(at table v1.0.0)" color
+git_case "using a package not listed" check main.lmn
+pkg_app "$D$(at lean v1)$(at color v1.0.0)" lean
+git_case "a package that does not list what it uses" check main.lmn
+for bad in away roots torn; do
+  pkg_app "$D$(at $bad v1)" $bad
+  git_case "a package's limen.toml: $bad" check main.lmn
+done
+pkg_app "$D"'fetch = { git = "@/fetch", tag = "v1.0.0", caps = ["net"] }\n' fetch
+git_case "a capability nobody granted" check main.lmn
+pkg_app "$D"'fetch = { git = "@/fetch", tag = "v1.0.0", caps = ["net"] }\n[caps]\nsocket = ["net"]\n'
+git_case "a capability granted" run main.lmn
+git_case "caps of what it brings" caps main.lmn
+for who in want got; do sed "s|file://$gw/socket|https://example.com/socket|" "$gw/app-$who/limen.lock" > "$gw/lock" && cp "$gw/lock" "$gw/app-$who/limen.lock"; done
+git_case "a package from another repository" check main.lmn
+for bad in 'old = ["net"]' 'fetch = []' 'socket = "net"' 'socket = ["foreign"]' 'socket = ["nett"]' 'socket = []\nsocket = []' 'socket = []\n[trust]\nforeign = ["old"]'; do
+  pkg_app "$D$(at fetch v1.0.0)[caps]\n$bad\n" fetch
+  git_case "[caps] $bad" check main.lmn
+done
+pkg_app "$D$(at wrap v1.0.0)" wrap
+git_case "C nobody trusted" check main.lmn
+pkg_app "$D$(at wrap v1.0.0)"'[trust]\nforeign = ["cfun"]\n'
+git_case "C trusted" run main.lmn
+git_case "caps with C" caps main.lmn
+pkg_app "$D$(at wrap v1.0.0)"'[caps]\ncfun = ["foreign=z"]\n[trust]\nforeign = ["cfun"]\n'
+git_case "C of another library" check main.lmn
 if [ -n "$(ls "$gw/cache-got/git" | grep '^tmp-')" ]; then
   echo "git dependency: a failed fetch left $(ls "$gw/cache-got/git" | grep '^tmp-') in the cache"
   git_bad=$((git_bad + 1))
@@ -928,6 +1041,39 @@ reg_case "add one that uses more than listed" new add peek
 reg_case "add one whose tag moved" new add mover
 reg_app lib '[package]\nname = "lib"\n[grants]\nenv = ["HOME"]'
 reg_case "add one that calls C" lib add cfun
+# packages that bring others: what they take goes to [caps], C is named, a
+# package listed now takes its [caps] along, and nothing is written when the
+# versions do not fit
+for r in socket fetch wrap out lean; do
+  mkdir -p "$rw/$r"
+  rg $r init -q
+  rg $r remote add origin "file://$rw/$r"
+done
+printf 'pub fn dial(net: Net) -> Bool {\n    net.connect("localhost:1").is_ok()\n}\n' > "$rw/socket/socket.lmn"
+printf 'use color\nuse socket\n\npub fn get(net: Net) -> Bool {\n    socket.dial(net) && color.name() == ""\n}\n' > "$rw/fetch/fetch.lmn"
+printf '[dependencies]\nsocket = { git = "file://%s/socket", tag = "v1.0.0", caps = ["net"] }\ncolor = { git = "file://%s/color", tag = "v1.2.0" }\n' "$rw" "$rw" > "$rw/fetch/limen.toml"
+printf 'use cfun\n\npub fn pid(f: Foreign) -> Int {\n    cfun.pid(f)\n}\n' > "$rw/wrap/wrap.lmn"
+printf '[dependencies]\ncfun = { git = "file://%s/cfun", tag = "v0.1.0" }\n[trust]\nforeign = ["cfun"]\n' "$rw" > "$rw/wrap/limen.toml"
+printf 'pub fn f() -> Int {\n    1\n}\n' > "$rw/out/out.lmn"
+printf '[dependencies]\ncolor = { path = "../color" }\n' > "$rw/out/limen.toml"
+mkdir -p "$rw/lean/old"
+printf 'use old\n\npub fn f() -> Str {\n    old.f()\n}\n' > "$rw/lean/lean.lmn"
+printf 'use color\n\npub fn f() -> Str {\n    color.name()\n}\n' > "$rw/lean/old/old.lmn"
+printf '[dependencies]\nold = { path = "old" }\ncolor = { git = "file://%s/color", tag = "v1.2.0" }\n' "$rw" > "$rw/lean/limen.toml"
+for r in socket fetch wrap out lean; do
+  rg $r add -A
+  rg $r commit -qm one
+  rg $r tag v1.0.0
+  reg_case "entry of $r" $r index entry
+  (cd "$rw/$r" && "$limen_abs" index entry > "$rw/index/$r.toml" 2> /dev/null && echo 'later = "a field of a later version"' >> "$rw/index/$r.toml") || rm -f "$rw/index/$r.toml"
+done
+reg_app brings
+reg_case "add one that brings others" brings add fetch
+reg_case "add one that brings C" brings add wrap
+reg_case "add what another brought" brings add socket
+reg_app fits '[dependencies]\ncolor = { git = "file://'"$rw"'/color", tag = "v0.9.0" }\n'
+rg color tag v0.9.0 v1.2.0
+reg_case "add one whose versions do not fit" fits add fetch
 printf '[[package]]\nname = "x"\ngit = "ftp://x"\ntag = "v1"\ncommit = "abcdef0"\n' > "$rw/bad.toml"
 for bad in '[package]\nname = "x"\n' '[[package]]\nname = "x"\ngit = "https://x"\ntag = "v1"\n' '[[package]]\nname = "x"\nhome = "y"\n' \
   '[[package]]\nname = "X"\ngit = "https://x"\ntag = "v1"\ncommit = "abcdef0"\n' '[[package]]\nname = "x"\ngit = "https://x"\ntag = "v1"\ncommit = "abcdef0"\ncaps = ["root"]\n' \
@@ -957,6 +1103,16 @@ reg_case "the hosted index, unreachable" plain search
 unset LIMEN_INDEX GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
 echo "$((reg_n - reg_bad))/$reg_n package index cases give the same results"
 [ "$reg_bad" -eq 0 ] || failed=1
+# The commands that only the compiler written in Limen has for packages
+# (selfhost/pkgcmds.lmn): what they say and write is in expected.txt.
+pk=selfhost/tests/pkgcmds
+if sh $pk/run.sh "$out/limen-tsc" "$out/pkgcmds" > "$out/got" 2> "$out/got.err" && diff $pk/expected.txt "$out/got"; then
+  echo "limen update, remove and deps say and write what $pk/expected.txt has"
+else
+  echo "differs: limen update, remove and deps ($pk/expected.txt)"
+  cat "$out/got.err"
+  failed=1
+fi
 # The front-end stamp is not the default yet, and neither is its check:
 # CHECK_STAMP=1 runs it.
 if [ -n "${CHECK_STAMP:-}" ]; then

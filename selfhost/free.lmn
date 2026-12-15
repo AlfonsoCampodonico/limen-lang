@@ -52,6 +52,7 @@ fn fv(bound: List[Str], acc: List[Str], e: ast.Expr) -> List[Str] {
                 None => acc,
             }
         },
+        EIfLet(..) => panic("conditions with a `let` are expanded when modules load"),
         EMatch(s, arms) => arms.fold(go(acc, s), |acc, a| {
             let inner = pat_binds(a.pat, bound)
             let acc = match a.guard {
@@ -111,7 +112,7 @@ fn fv_block(bound: List[Str], acc: List[Str], b: ast.Block) -> List[Str] {
             SDefer(body) => {
                 acc = fv_block(bound, acc, body)
             },
-            SLetPat(..) | SForPat(..) => panic("destructuring is expanded when modules load"),
+            SLetPat(..) | SForPat(..) | SLetElse(..) | SWhileLet(..) => panic("destructuring is expanded when modules load"),
         }
     }
     match b.tail {
@@ -143,6 +144,7 @@ pub fn has_escape(e: ast.Expr) -> Bool {
         ENamed(_, _, a) | EMut(a) => has_escape(a),
         EMethod(r, _, _, args) => has_escape(r) || args.any(has_escape),
         EIf(c, b, other) => has_escape(c) || block_escape(b) || opt(other),
+        EIfLet(..) => panic("conditions with a `let` are expanded when modules load"),
         EMatch(s, arms) => has_escape(s) || arms.any(|a| has_escape(a.body) || opt(a.guard)),
         EBlock(b) => block_escape(b),
         EStruct(_, _, fs) => fs.any(|f| has_escape(f.value)),
@@ -164,7 +166,7 @@ fn block_escape(b: ast.Block) -> Bool {
         SAssign(l, r) => has_escape(l) || has_escape(r),
         SWhile(c, body) => has_escape(c) || block_escape(body),
         SFor(_, _, e, body) => has_escape(e) || block_escape(body),
-        SLetPat(..) | SForPat(..) => panic("destructuring is expanded when modules load"),
+        SLetPat(..) | SForPat(..) | SLetElse(..) | SWhileLet(..) => panic("destructuring is expanded when modules load"),
         SBreak | SContinue => false,
         // a deferred body cannot leave (E0115)
         SDefer(_) => false,

@@ -10,6 +10,12 @@
    is `NAME`, and the standard library's is then named `std/NAME`, in its
    items' qualified names, in messages and in `limen caps`.
 
+   A module is one file, and belongs to the package it was found in, so two
+   packages can each have a private module `util`. Each file's `use util`
+   means the one it finds. When modules of one name meet, the program's own
+   keeps the name, then the package of that name; a package's other modules
+   are then named `PKG/NAME` ([display_names]).
+
    Inside module M, an unqualified name that is one of M's items means that
    item. `m.f(...)`, `m.f`, `m.Type`, `m.Type { ... }`, `m.Variant(...)` and the
    pattern `m.Variant(...)` refer to module m, which the file must `use`. Only
@@ -22,6 +28,7 @@ type modinfo = {
   mitems : item list;
   muses : (string * span) list;
   mpkg : string option; (* the limen.toml dependency it belongs to *)
+  mmain : bool; (* the module a dependency is named after *)
 }
 
 (* module name -> dependency, for the last program loaded *)
@@ -31,6 +38,9 @@ let module_pkg : (string * string) list ref = ref []
    program gives each (`std/NAME` when the program has a module NAME of its
    own) and its name in the standard library *)
 let std_loaded : (string * string) list ref = ref []
+
+(* every package of the last program loaded, the program's own lines first *)
+let packages : Package.dep list ref = ref []
 
 let is_std (m : modinfo) = String.starts_with ~prefix:"<std>" m.mfile
 
@@ -77,19 +87,52 @@ let read_file path =
 (* Returns the path, the text, and whether it came from a dependency. *)
 let same_file a b = try Unix.realpath a = Unix.realpath b with Unix.Unix_error _ -> false
 
-let find_module ~deps ~from dir name =
+type found = {
+  at : string;
+  text : string option; (* None: it cannot be read *)
+  dep : bool; (* from a package, as its main module *)
+  undeclared : bool; (* the package that uses it does not list it, the program does *)
+}
+
+(* [pkg] is the package the file belongs to, None the program itself. A
+   package uses the ones its own limen.toml lists, then the standard
+   library; one it does not list is found through the program's list, with a
+   warning (W0005), as every package was before they had their own. *)
+let find_module ~(deps : Package.dep list) ~pkg ~from dir name =
   let local = Filename.concat dir (name ^ ".lmn") in
   (* a file never imports itself: `use http` in http.lmn means another http *)
-  if dir <> "" && (Sys.file_exists local || List.mem_assoc local !overlay) && not (same_file local from) then Some (local, read_file local, false)
+  if dir <> "" && (Sys.file_exists local || List.mem_assoc local !overlay) && not (same_file local from) then Some { at = local; text = read_file local; dep = false; undeclared = false }
   else
-    match List.assoc_opt name deps with
-    | Some d ->
-      let p = Filename.concat d (name ^ ".lmn") in
-      Some (p, read_file p, true)
-    | None -> (
-      match List.assoc_opt name !std_modules with
-      | Some src -> Some ("<std>/" ^ name ^ ".lmn", Some src, false)
-      | None -> None)
+    let named n = List.find_opt (fun (d : Package.dep) -> d.dname = n) deps in
+    let listed = match named name with Some d when d.listed -> Some d | _ -> None in
+    let mine =
+      match Option.map named pkg with
+      | None -> listed
+      | Some p -> if (match p with Some p -> List.mem name p.needs | None -> false) then named name else None
+    in
+    let from_dep undeclared (d : Package.dep) =
+      let p = Filename.concat d.dir (name ^ ".lmn") in
+      Some { at = p; text = read_file p; dep = true; undeclared }
+    in
+    match (mine, List.assoc_opt name !std_modules) with
+    | Some d, _ -> from_dep false d
+    | None, Some src -> Some { at = "<std>/" ^ name ^ ".lmn"; text = Some src; dep = false; undeclared = false }
+    | None, None -> Option.bind listed (from_dep true)
+
+(* What to say about [name], which no file or package the program [pkg] may
+   use has: another package may bring it. *)
+let brought ~(deps : Package.dep list) name =
+  match List.find_opt (fun (d : Package.dep) -> d.dname = name && not d.listed) deps with
+  | None -> []
+  | Some d ->
+    let line =
+      match d.source with
+      | Package.Path -> Printf.sprintf "%s = { path = \"%s\" }" name d.dir
+      | Git (url, Tag t) -> Printf.sprintf "%s = { git = \"%s\", tag = \"%s\" }" name url t
+      | Git (url, Commit c) -> Printf.sprintf "%s = { git = \"%s\", commit = \"%s\" }" name url c
+    in
+    [ Printf.sprintf "%s brings a package `%s`, which only a file whose own limen.toml lists it can use; add to [dependencies]: %s"
+        (String.concat " and " (List.map (fun b -> "`" ^ b ^ "`") d.by)) name line ]
 
 (* Files parsed before, by path: the text each was parsed from and the
    parse, marshalled, so each use gets its own copy (the checker changes
@@ -465,6 +508,7 @@ let rec expr env locals (e : expr) : expr =
     | EStr parts ->
       let parts' = map_same (function SPLit _ as p -> p | SPExpr x as p -> let y = ex x in if y == x then p else SPExpr y) parts in
       if parts' == parts then e.edesc else EStr parts'
+    | EVar _ when e.espan = Prelude.made -> e.edesc (* the prelude's `Some` or `None` *)
     | EVar n ->
       if List.mem n locals then e.edesc
       else (
@@ -553,6 +597,7 @@ let rec expr env locals (e : expr) : expr =
       let b' = block env locals b in
       let c' = ex c in
       if c' == c && b' == b && el' == el then e.edesc else EIf (c', b', el')
+    | EIfLet (cs, b, els) -> (ex { e with edesc = if_let cs b els }).edesc
     | EMatch (s, arms) ->
       let arms' =
         map_same
@@ -648,6 +693,101 @@ and unpack (p : pat) (e : expr) : stmt list =
     in
     first :: rest
 
+(* Conditions with a `let`, and `let ... else`, become `match`es:
+
+     if let P = e { A } else { B }          match e { P => A, _ => B }
+     if let P = e && c { A } else { B }     match e { P if c => A, _ => B }
+     if let P = a && let Q = b { A }        match a { P => match b { Q => A, _ => () }, _ => () }
+     if let P = a && let Q = b { A }        match match a { P => match b { Q => Some(A), _ => None }, _ => None } {
+     else { B }                                 Some(if$1) => if$1, _ => B }
+     while let P = e { A }                  while true { match e { P => A, _ => { break } } }
+     let P = e else { B }                   let (x, y) = match e { P => { (x, y) }, _ => B }
+
+   with `B` there once however many parts the condition has. What is not in
+   the source has the span [Prelude.made]: no source has that file, so the
+   checker can tell a made-up arm, and the `Some` and `None` are the
+   prelude's in a file that has its own. *)
+and made_expr d = { edesc = d; espan = Prelude.made; ety = Types.TErr; einst = []; ecallee = None }
+
+and otherwise (body : expr) = { apat = { pdesc = PWild; pspan = Prelude.made }; aguard = None; abody = body }
+
+and and_all (c : expr) (cs : expr list) =
+  List.fold_left
+    (fun (a : expr) (b : expr) -> { edesc = EBin (And, a, b); espan = Span.merge a.espan b.espan; ety = Types.TErr; einst = []; ecallee = None })
+    c cs
+
+(* [yes] when every part holds. [no ()] is the value otherwise: what an
+   `if`'s `else` gives, and a `match`'s last arm. *)
+and nested (cs : cond list) (yes : expr) ~if_no ~match_no : expr =
+  let mk d sp = { edesc = d; espan = sp; ety = Types.TErr; einst = []; ecallee = None } in
+  let rec go = function
+    | [] -> yes
+    | CExpr c :: rest ->
+      let b = match go rest with { edesc = EBlock b; _ } -> b | x -> { stmts = []; tail = Some x; bspan = x.espan } in
+      mk (EIf (c, b, if_no ())) c.espan
+    | CLet (sp, p, e) :: rest ->
+      let body = go rest in
+      mk (EMatch (e, [ { apat = p; aguard = None; abody = body }; otherwise (match_no ()) ])) (Span.merge sp e.espan)
+  in
+  go cs
+
+and if_let cs (b : block) els : expr_desc =
+  let yes = { edesc = EBlock b; espan = b.bspan; ety = Types.TErr; einst = []; ecallee = None } in
+  let plain = List.filter_map (function CExpr c -> Some c | CLet _ -> None) in
+  match (els, cs) with
+  | None, _ -> (nested cs yes ~if_no:(fun () -> None) ~match_no:(fun () -> made_expr EUnit)).edesc
+  | Some els, CLet (_, p, e) :: rest when List.length (plain rest) = List.length rest ->
+    let guard = match plain rest with [] -> None | c :: cs -> Some (and_all c cs) in
+    EMatch (e, [ { apat = p; aguard = guard; abody = yes }; otherwise els ])
+  | Some els, _ ->
+    incr unpack_counter;
+    let v = "if$" ^ string_of_int !unpack_counter in
+    let none () = made_expr (EVar "None") in
+    let some = { (made_expr (ECall (made_expr (EVar "Some"), [ yes ]))) with espan = b.bspan } in
+    let inner = nested cs some ~if_no:(fun () -> Some (none ())) ~match_no:none in
+    let got = { pdesc = PVariant (None, "Some", [ { pdesc = PBind v; pspan = Prelude.made } ]); pspan = Prelude.made } in
+    EMatch (inner, [ { apat = got; aguard = None; abody = made_expr (EVar v) }; otherwise els ])
+
+(* [b] with its value dropped. *)
+and no_value (b : block) =
+  { b with stmts = (b.stmts @ match b.tail with Some e -> [ { sdesc = SExpr e; sspan = e.espan } ] | None -> []); tail = None }
+
+and while_let (sp : Span.t) cs (b : block) : stmt_desc =
+  let word = { sp with hi = sp.lo + 5 } in
+  let body = { (made_expr (EBlock (no_value b))) with espan = b.bspan } in
+  let leave () = made_expr (EBlock { stmts = [ { sdesc = SBreak; sspan = word } ]; tail = None; bspan = Prelude.made }) in
+  let cond, rest = match cs with CExpr c :: rest -> (c, rest) | _ -> ({ (made_expr (EBool true)) with espan = word }, cs) in
+  SWhile (cond, { stmts = []; tail = Some (nested rest body ~if_no:(fun () -> Some (leave ())) ~match_no:leave); bspan = b.bspan })
+
+and let_else (sp : Span.t) (p : pat) (e : expr) els : stmt list =
+  let word = { sp with hi = sp.lo + 3 } in
+  let mk d sp = { edesc = d; espan = sp; ety = Types.TErr; einst = []; ecallee = None } in
+  let m value =
+    let names = mk (EBlock { stmts = []; tail = Some value; bspan = Prelude.made }) value.espan in
+    let miss = match els with Some (b : block) -> [ otherwise (mk (EBlock (no_value b)) b.bspan) ] | None -> [] in
+    mk (EMatch (e, { apat = p; aguard = None; abody = names } :: miss)) sp
+  in
+  (* the names go out in a tuple, of at most 8 items: more than 8 names are
+     7 and a tuple of the rest *)
+  let rec pack = function
+    | [ (n, nsp) ] -> mk (EVar n) nsp
+    | names ->
+      let items = if List.length names <= 8 then List.map (fun x -> pack [ x ]) names else List.map (fun x -> pack [ x ]) (List.take 7 names) @ [ pack (List.drop 7 names) ] in
+      mk (EStruct (tuple_name (List.length items), word, List.mapi (fun i x -> (string_of_int i, word, x)) items)) word
+  in
+  let rec take names (from : expr) =
+    incr unpack_counter;
+    let tmp = "tuple$" ^ string_of_int !unpack_counter in
+    let item i sp = mk (EField (mk (EVar tmp) word, string_of_int i, sp)) word in
+    let name i (n, nsp) = { sdesc = SLet (false, n, nsp, None, item i nsp); sspan = word } in
+    { sdesc = SLet (false, tmp, word, None, from); sspan = sp }
+    :: (if List.length names <= 8 then List.mapi name names else List.mapi name (List.take 7 names) @ take (List.drop 7 names) (item 7 word))
+  in
+  match pat_names p with
+  | [] -> [ { sdesc = SExpr (m (mk EUnit word)); sspan = sp } ]
+  | [ (n, nsp) ] as names -> [ { sdesc = SLet (false, n, nsp, None, m (pack names)); sspan = sp } ]
+  | names -> take names (m (pack names))
+
 (* `(a, (b, _)) = e` becomes `let $assign1 = e; a = $assign1.0;
    let $assign2 = $assign1.1; b = $assign2.0`: the right side first, then
    each target, left to right. Each `let` carries the tuple's type name with
@@ -673,13 +813,15 @@ and is_tuple_assign (s : stmt) =
   match s.sdesc with SAssign ({ edesc = EStruct (n, _, _); _ }, _) -> is_tuple_name n | _ -> false
 
 and expand_stmts (ss : stmt list) : stmt list =
-  if not (List.exists (fun (s : stmt) -> match s.sdesc with SLetPat _ | SForPat _ -> true | _ -> is_tuple_assign s) ss) then ss
+  if not (List.exists (fun (s : stmt) -> match s.sdesc with SLetPat _ | SForPat _ | SLetElse _ | SWhileLet _ -> true | _ -> is_tuple_assign s) ss) then ss
   else
   List.concat_map
     (fun (s : stmt) ->
       match s.sdesc with
       | SAssign (lhs, e) when is_tuple_assign s -> assign_parts lhs e s.sspan
       | SLetPat (p, e) -> unpack p e
+      | SLetElse (p, e, els) -> let_else s.sspan p e els
+      | SWhileLet (cs, b) -> [ { s with sdesc = while_let s.sspan cs b } ]
       | SForPat (p, it, body) ->
         incr unpack_counter;
         let tmp = "item$" ^ string_of_int !unpack_counter in
@@ -718,7 +860,7 @@ and block env locals (b0 : block) : block =
             if it' == it && body' == body then s.sdesc else SFor (n, sp, it', body')
           | SBreak | SContinue -> s.sdesc
           | SDefer body -> let body' = block env !locals body in if body' == body then s.sdesc else SDefer body'
-          | SLetPat _ | SForPat _ -> s.sdesc (* already expanded *)
+          | SLetPat _ | SForPat _ | SLetElse _ | SWhileLet _ -> s.sdesc (* already expanded *)
         in
         if d == s.sdesc then s else { s with sdesc = d })
       b.stmts
@@ -817,7 +959,7 @@ let expand_table (it : item) : item list =
    type has. *)
 let builtin_type_names =
   [ "Int"; "Int8"; "Int16"; "Int32"; "Int64"; "UInt8"; "UInt16"; "UInt32"; "UInt64"; "Float"; "Bool"; "Str"; "Bytes"; "List"; "Map"; "Array"; "Option"; "Result"; "IoError"; "Chan"; "Atomic"; "Shared"; "Root"; "Net";
-    "Fs"; "Listen"; "Listener"; "Conn"; "Env"; "Exec"; "Foreign"; "Revoker"; "Signals"; "Stdout"; "Stderr"; "Stdin"; "Clock"; "Rand"; "Handle"; "Out"; "Kept" ]
+    "Fs"; "Listen"; "Listener"; "Conn"; "Env"; "Exec"; "Foreign"; "Revoker"; "Signals"; "UdpConn"; "UdpListener"; "UdpPeer"; "Stdout"; "Stderr"; "Stdin"; "Clock"; "Rand"; "Handle"; "Out"; "Kept" ]
 
 let check_aliases (m : modinfo) =
   List.iter
@@ -830,11 +972,37 @@ let check_aliases (m : modinfo) =
       | _ -> ())
     m.mitems
 
+(* The modules found, by key, each with the name the program shows it by.
+   When several have one name, the plain name goes to the program's own,
+   else to the package of that name, else to the only one that is not the
+   standard library's; the others are `std/NAME` and `PKG/NAME`. *)
+let display_names (mods : (string, modinfo) Hashtbl.t) : (string, modinfo) Hashtbl.t =
+  let named = Hashtbl.create 8 in
+  Hashtbl.iter
+    (fun key (m : modinfo) ->
+      let same = Hashtbl.fold (fun k (o : modinfo) acc -> if o.mname = m.mname then (k, o) :: acc else acc) mods [] in
+      let others = List.filter (fun (_, o) -> not (is_std o)) same in
+      let first p = List.find_opt (fun (_, o) -> p o) others in
+      let plain =
+        match (same, first (fun o -> o.mpkg = None), first (fun o -> o.mmain)) with
+        | [ _ ], _, _ -> Some key
+        | _, Some (k, _), _ | _, None, Some (k, _) -> Some k
+        | _ -> ( match others with [ (k, _) ] -> Some k | _ -> None)
+      in
+      let mname =
+        if plain = Some key then m.mname
+        else if is_std m then "std/" ^ m.mname
+        else match m.mpkg with Some p -> p ^ "/" ^ m.mname | None -> m.mname
+      in
+      Hashtbl.replace named key { m with mname })
+    mods;
+  named
+
 (* ---------- entry point ---------- *)
 
 (* Load the main file at [path] (whose text is [src]) and every module it uses.
    Returns the flat program, or the diagnostics. *)
-let load ?cache:c ?(deps = []) ?root ?roots path src : item list * Diag.t list =
+let load ?cache:c ?(deps : Package.dep list = []) ?root ?roots path src : item list * Diag.t list =
   errors := [];
   load_warnings := [];
   cache := c;
@@ -856,68 +1024,69 @@ let load ?cache:c ?(deps = []) ?root ?roots path src : item list * Diag.t list =
            List.map (fun (r, full, _) -> (r, full)) p.embed_roots
          with _ -> [])
        | None -> []));
-  dep_dirs := deps;
+  packages := deps;
+  dep_dirs := List.map (fun (d : Package.dep) -> (d.dname, d.dir)) deps;
   embedded := [];
   Hashtbl.reset cyclic;
   alias_uses := [];
   module_pkg := [];
   std_loaded := [];
-  (* modules by key: the program's by name, the standard library's by
-     "<std>" ^ name, so a module of each name can coexist *)
+  (* modules by key: the standard library's by "<std>" ^ name, the others
+     by their file (through any links) and name, so a file is one module
+     however many packages hold it, and each package has its own `util` *)
   let mods : (string, modinfo) Hashtbl.t = Hashtbl.create 8 in
-  (* what each name the program's own modules use resolved to, the first
-     time one used it: the key of the module *)
-  let resolved : (string, string) Hashtbl.t = Hashtbl.create 8 in
+  (* what each `use` means: (the file that says it, the name) -> the key *)
+  let resolved : (string * string, string) Hashtbl.t = Hashtbl.create 8 in
+  let warned : (string * string, unit) Hashtbl.t = Hashtbl.create 4 in
   let std_key name = "<std>" ^ name in
+  let file_key p name = (try Unix.realpath p with Unix.Unix_error _ -> p) ^ "\000" ^ name in
   match parse path src with
   | exception Diag.Fatal d -> ([], [ d ])
   | f -> (
-    let main = { mname = ""; mfile = path; mitems = f.items; muses = f.uses; mpkg = None } in
+    let main = { mname = ""; mfile = path; mitems = f.items; muses = f.uses; mpkg = None; mmain = false } in
     let rec visit (m : modinfo) =
       let dir = if is_std m then "" else Filename.dirname m.mfile in
       List.iter
         (fun (name, sp) ->
           (* the standard library uses only itself *)
           let found =
-            if is_std m then
-              if Hashtbl.mem mods (std_key name) then None
-              else
-                Some
-                  (match List.assoc_opt name !std_modules with
-                   | Some src -> Some ("<std>/" ^ name ^ ".lmn", Some src, false)
-                   | None -> None)
-            else if Hashtbl.mem resolved name then None
-            else Some (find_module ~deps ~from:m.mfile dir name)
+            if Hashtbl.mem resolved (m.mfile, name) then None
+            else if is_std m then
+              Some
+                (match List.assoc_opt name !std_modules with
+                 | Some src -> Some { at = "<std>/" ^ name ^ ".lmn"; text = Some src; dep = false; undeclared = false }
+                 | None -> None)
+            else Some (find_module ~deps ~pkg:m.mpkg ~from:m.mfile dir name)
           in
           match found with
           | None -> ()
           | Some None ->
               err "E0401" sp (Printf.sprintf "cannot find module `%s`" name)
-                ~notes:[ Printf.sprintf "looked for %s, the dependencies in limen.toml and the standard library" (Filename.concat dir (name ^ ".lmn")) ]
-          | Some (Some (p, None, _)) -> err "E0401" sp (Printf.sprintf "cannot read module `%s` at %s" name p)
-          | Some (Some (p, Some src, from_dep)) ->
+                ~notes:
+                  (Printf.sprintf "looked for %s, the dependencies in limen.toml and the standard library" (Filename.concat dir (name ^ ".lmn"))
+                  :: brought ~deps name)
+          | Some (Some { at = p; text = None; _ }) -> err "E0401" sp (Printf.sprintf "cannot read module `%s` at %s" name p)
+          | Some (Some { at = p; text = Some src; dep = from_dep; undeclared }) ->
+              (match m.mpkg with
+               | Some pkg when undeclared && not (Hashtbl.mem warned (pkg, name)) ->
+                 Hashtbl.replace warned (pkg, name) ();
+                 let toml = Filename.concat (Option.value ~default:"" (List.assoc_opt pkg !dep_dirs)) "limen.toml" in
+                 load_warnings :=
+                   Diag.make ~severity:Diag.Warning "W0005" sp
+                     (Printf.sprintf "package `%s` uses `%s`, which its own limen.toml does not list" pkg name)
+                     ~notes:
+                       [ Printf.sprintf "it was found because the program lists it; that will be error E0401 in Limen 1.0: add `%s` to [dependencies] in %s" name toml ]
+                   :: !load_warnings
+               | _ -> ());
               let std = String.starts_with ~prefix:"<std>" p in
-              let key = if std then std_key name else name in
-              if not (is_std m) then Hashtbl.replace resolved name key;
+              let key = if std then std_key name else file_key p name in
+              Hashtbl.replace resolved (m.mfile, name) key;
               if not (Hashtbl.mem mods key) then begin
-              (* only the program declares embed roots *)
-              let real d = try Unix.realpath d with Unix.Unix_error _ -> d in
-              (if from_dep && real (Filename.dirname p) <> real !main_root then
-                 let toml = Filename.concat (Filename.dirname p) "limen.toml" in
-                 match read_file toml with
-                 | Some text -> (
-                   match Package.declares_embed toml text with
-                   | Some tsp ->
-                     err "E0321" tsp
-                       (Printf.sprintf "dependency `%s` declares embed roots in its limen.toml; only the program's own limen.toml can" name)
-                       ~notes:[ "a dependency embeds only files of its own directory; remove its [embed] table" ]
-                   | None -> ())
-                 | None -> ());
               let f = parse p src in
               (* tests and main belong to the program being run, not its modules *)
               let items = List.filter (function IFn { fn_test = Some _; _ } -> false | _ -> true) f.items in
               let mpkg = if from_dep then Some name else if std then None else m.mpkg in
-              let mi = { mname = name; mfile = p; mitems = items; muses = f.uses; mpkg } in
+              let mi = { mname = name; mfile = p; mitems = items; muses = f.uses; mpkg; mmain = from_dep } in
               Hashtbl.replace mods key mi;
               visit mi
               end)
@@ -930,21 +1099,15 @@ let load ?cache:c ?(deps = []) ?root ?roots path src : item list * Diag.t list =
       Phase.mark "parse" ~note:(Printf.sprintf "%d files" (!parse_count - parsed + 1));
       if !errors <> [] then ([], List.rev !errors)
       else begin
-        (* a standard library module the program has a module of the same
-           name besides is `std/NAME` *)
-        let named = Hashtbl.create 8 in
-        Hashtbl.iter
-          (fun key (m : modinfo) ->
-            let m = if is_std m && Hashtbl.mem mods m.mname then { m with mname = "std/" ^ m.mname } else m in
-            Hashtbl.replace named key m)
-          mods;
+        let named = display_names mods in
         (* each module sees the modules it uses by the names it uses them by *)
         let view (m : modinfo) =
           let v : (string, modinfo) Hashtbl.t = Hashtbl.create 8 in
           List.iter
             (fun (name, _) ->
-              let key = if is_std m then Some (std_key name) else Hashtbl.find_opt resolved name in
-              match Option.bind key (Hashtbl.find_opt named) with Some u -> Hashtbl.replace v name u | None -> ())
+              match Option.bind (Hashtbl.find_opt resolved (m.mfile, name)) (Hashtbl.find_opt named) with
+              | Some u -> Hashtbl.replace v name u
+              | None -> ())
             m.muses;
           v
         in
@@ -1004,7 +1167,7 @@ let load_and_check path src : item list * Diag.t list * Check.fn_info list =
   | Error d -> ([], [ d ], [])
   | Ok pkg -> (
     Phase.mark "manifest";
-    let deps = match pkg with Some p -> List.map (fun (d : Package.dep) -> (d.dname, d.dir)) p.deps | None -> [] in
+    let deps = match pkg with Some p -> p.deps | None -> [] in
     let root = match pkg with Some p -> Filename.dirname p.file | None -> Filename.dirname path in
     let roots = match pkg with Some p -> List.map (fun (r, full, _) -> (r, full)) p.embed_roots | None -> [] in
     match load ~deps ~root ~roots path src with

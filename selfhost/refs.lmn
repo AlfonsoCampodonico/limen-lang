@@ -448,6 +448,11 @@ fn expr(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], e: ast.Expr) {
             block(ix, mut acc, env, b)
             opt_expr(ix, mut acc, env, eo)
         },
+        EIfLet(cs, b, eo) => {
+            let inner = conds(ix, mut acc, env, cs)
+            block(ix, mut acc, inner, b)
+            opt_expr(ix, mut acc, env, eo)
+        },
         EMatch(s, arms) => {
             expr(ix, mut acc, env, s)
             for a in arms {
@@ -530,6 +535,21 @@ fn variant_of(ix: Ix, env: List[(Str, Str)], r: ast.Expr) -> Option[Str] {
     }
 }
 
+// The names a condition binds for what comes after each `let`.
+fn conds(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], cs: List[ast.Cond]) -> List[(Str, Str)] {
+    let mut env = env
+    for c in cs {
+        match c {
+            CLet(_, p, e) => {
+                expr(ix, mut acc, env, e)
+                env = pat(ix, mut acc, env, p)
+            },
+            CExpr(e) => expr(ix, mut acc, env, e),
+        }
+    }
+    env
+}
+
 fn block(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], b: ast.Block) {
     let mut env = env
     for s in b.stmts {
@@ -563,6 +583,18 @@ fn block(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], b: ast.Block) {
                 expr(ix, mut acc, env, e)
                 let inner = pat(ix, mut acc, env, p)
                 block(ix, mut acc, inner, body)
+            },
+            SWhileLet(cs, body) => {
+                let inner = conds(ix, mut acc, env, cs)
+                block(ix, mut acc, inner, body)
+            },
+            SLetElse(p, e, other) => {
+                expr(ix, mut acc, env, e)
+                match other {
+                    Some(b) => block(ix, mut acc, env, b),
+                    None => {},
+                }
+                env = pat(ix, mut acc, env, p)
             },
             SDefer(body) => block(ix, mut acc, env, body),
             SBreak | SContinue => {},

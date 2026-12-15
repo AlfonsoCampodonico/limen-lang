@@ -23,6 +23,7 @@ let coverable (items : item list) : (string * int) list =
     | EIndex (a, i) -> go a; go i
     | ETry (a, c) -> go a; Option.iter go c
     | EIf (c, b, els) -> go c; block b; Option.iter go els
+    | EIfLet (cs, b, els) -> conds cs; block b; Option.iter go els
     | EMatch (s, arms) -> go s; List.iter (fun a -> Option.iter go a.aguard; go a.abody) arms
     | EBlock b -> block b
     | EClosure (_, body) -> go body
@@ -44,6 +45,7 @@ let coverable (items : item list) : (string * int) list =
     | EWith (b, fs) -> go b; List.iter (fun (_, _, x) -> go x) fs
     | ESafe (b, _, rest, _) -> go b; go rest
     | ENamed (_, _, x) | EMut x -> go x
+  and conds cs = List.iter (function CLet (_, _, e) | CExpr e -> expr e) cs
   and block (b : block) =
     List.iter
       (fun s ->
@@ -56,6 +58,8 @@ let coverable (items : item list) : (string * int) list =
         | SReturn e -> Option.iter expr e
         | SWhile (c, b) -> expr c; block b
         | SFor (_, _, e, b) | SForPat (_, e, b) -> expr e; block b
+        | SWhileLet (cs, b) -> conds cs; block b
+        | SLetElse (_, e, b) -> expr e; Option.iter block b
         | SBreak | SContinue -> ()
         | SDefer b -> block b)
       b.stmts;

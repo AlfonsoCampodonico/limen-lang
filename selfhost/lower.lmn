@@ -329,7 +329,7 @@ pub fn resolve(env: List[(Str, types.Ty)], te: ast.TyExpr) -> types.Ty {
 }
 
 fn is_cap(n: Str) -> Bool {
-    ["Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals"].contains(n)
+    ["Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer"].contains(n)
 }
 
 // An array's size: a number, or a type parameter that stands for one.
@@ -424,7 +424,8 @@ pub fn iface_methods(ro: Ro, i: Str, args: List[types.Ty]) -> List[env.IfaceMeth
 // The C name of function `name`: `wf_NAME` for the main file's, and for
 // module M's `wmN_M_NAME` (`wsN_M_NAME` for the standard library's
 // `std/M`), N the length of M, so no two modules' names meet in C,
-// whatever underscores their names have.
+// whatever underscores their names have. A package's module the program
+// shows as `P/M` is `wpK_N_P_M_NAME`, K the length of P.
 fn c_name(name: Str) -> Str {
     let safe = |s: Str| bytes(s.bytes().map(|ch| if (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) || ch == 95 { ch } else { 95 })).to_str()
     match name.index_of(".") {
@@ -432,8 +433,11 @@ fn c_name(name: Str) -> Str {
         Some(k) => {
             let m = name.slice(0, k)
             let rest = name.slice(k + 1, name.len())
-            let (tag, m) = if m.starts_with("std/") { ("ws", m.slice(4, m.len())) } else { ("wm", m) }
-            "{tag}{m.len()}_{m}_{safe(rest)}"
+            match m.split("/") {
+                ["std", m] => "ws{m.len()}_{m}_{safe(rest)}",
+                [p, m] => "wp{p.len()}_{m.len()}_{safe(p)}_{m}_{safe(rest)}",
+                _ => "wm{m.len()}_{m}_{safe(rest)}",
+            }
         },
     }
 }
@@ -656,6 +660,7 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
         EBlock(b) => self.lower_block(b),
         EClosure(ps, body) => self.lower_closure(ps, body, ty),
         EPipe(..) => panic("pipes are expanded when modules load"),
+        EIfLet(..) => panic("conditions with a `let` are expanded when modules load"),
         ESafe(base, x, rest) => {
             // `a?.b`: if a is Some(v), the rest of the chain on v (wrapped in
             // Some unless it is an Option already), else None
@@ -2236,7 +2241,7 @@ fn lower_stmt(mut self: Lx, s: ast.Stmt) {
         return
     }
     match s.desc {
-        SLetPat(..) | SForPat(..) => panic("destructuring is expanded when modules load"),
+        SLetPat(..) | SForPat(..) | SLetElse(..) | SWhileLet(..) => panic("destructuring is expanded when modules load"),
         SLet(m, n, _, _, e) => {
             let pure = !m && match e.desc {
                 EClosure(..) => self.pure_closure_peek(e),

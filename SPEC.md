@@ -94,7 +94,7 @@ Statements are separated by a newline or `;`. Two statements on one line without
 | `Shared[T]` | a value tasks share, behind a lock | Created with `shared(v)`; read as snapshots, changed by `set` and `update` (section 10). |
 | `Handle` | `{ addr: Int }` | From the prelude: an opaque C pointer, for foreign functions (section 9). |
 | `FileInfo` | `{ size: Int, modified_ms: Int, is_file: Bool, is_dir: Bool }` | From the prelude; returned by `Fs.info`. |
-| `Root`, `Net`, `Fs`, `Stdout`, `Stderr`, `Clock`, `Listen`, `Listener`, `Conn`, `Rand`, `Stdin`, `Env`, `Exec`, `Foreign`, `Signals` | capabilities | Cannot be created by programs; can be passed, returned and stored in struct fields, enum payloads and collections (section 9). |
+| `Root`, `Net`, `Fs`, `Stdout`, `Stderr`, `Clock`, `Listen`, `Listener`, `Conn`, `UdpConn`, `UdpListener`, `UdpPeer`, `Rand`, `Stdin`, `Env`, `Exec`, `Foreign`, `Signals` | capabilities | Cannot be created by programs; can be passed, returned and stored in struct fields, enum payloads and collections (section 9). |
 | user `struct` and `enum` | | Optionally generic (section 4). |
 
 There is no separate character type: a character is a `Str` holding one UTF-8 code point, and its number an `Int`. `s.chars()` gives them as a `List[Str]`, `for c in s.chars() { ... }` visits them, `s.bytes()` gives the bytes (section 11), and the `unicode` module the code points, full case mapping, case folding and the normal forms NFC and NFD (section 19). One type for text keeps the API small; `len()` still counts bytes.
@@ -569,6 +569,7 @@ Both operands must have the same type. The **ordered** types are the integer typ
 - A block `{ ... }` is an expression; its value is the last expression without `;`.
 - `if c { a } else { b }` is an expression, and both branches must have the same type. `if` without `else` has type `()`, so its block must also be `()` (E0203). `else if` chains are allowed, and `else` may start a new line.
 - `match` (section 7) is an expression.
+- `if let PATTERN = EXPR { ... }` runs its body when the pattern matches, and is an expression as `if` is; `while let` loops while it matches, and `let PATTERN = EXPR else { ... }` leaves when it does not (section 6).
 
 ### Closures
 
@@ -694,6 +695,9 @@ for x in list_or_array { ... }
 for i in 0..<n { ... }    // 0, 1, ..., n - 1
 let (a, b) = pair         // unpack a tuple
 let Point { x, y } = p    // unpack a struct (`..` for the fields left out)
+let Some(user) = found else { return }   // any pattern; `else` leaves when it fails
+if let Some(v) = cache.get(k) && v > 0 { ... }
+while let Some(job) = jobs.pop() { ... }
 (x, p) = step(p)?         // assign a tuple's items to existing variables
 for (k, v) in m.entries() { ... }
 for Todo { id, title, .. } in todos { ... }
@@ -709,6 +713,41 @@ expr
 - `for` iterates over a snapshot: changing the list inside the loop does not affect the iteration. Over a range, both bounds are evaluated once, before the first iteration.
 - `break` and `continue` only work inside loops, not across closures (E0208).
 - Only variables, fields, list or array elements, bytes of `Bytes` (`b[i] = 255`) and map entries, and paths through them such as `m[k].x` or `xs[i].tags[j]`, can be assigned (E0209). A byte of `Bytes` cannot be passed as `mut` (E0209): assign it instead.
+
+### if let, while let and let ... else
+
+A pattern that can fail (section 7) can also stand in a condition, or in a `let` with an `else`, where a `match` would need a second arm that does nothing:
+
+```
+if let Some((_, dep)) = deps.find(|d| d.0 == name) {
+    libs.push(dep)
+}
+
+let kind = if let TList(el) = t && let PInt(k) = p.desc && k > 0 {
+    Sized(el, k)
+} else if let TMap(_, v) = t {
+    Keyed(v)
+} else {
+    Other
+}
+
+while let Some(v) = jobs.recv() {
+    sum = sum + v
+}
+
+let [name, url, rev] = line.split(" ") else {
+    return Err("expected NAME URL REV")
+}
+```
+
+- **Conditions.** The condition of an `if` or a `while` is one or more parts joined by `&&`; a part is an expression or `let PATTERN = EXPR`. Parts run left to right and stop at the first that fails. The names a pattern binds are visible in the parts after it and in the body, not in the `else`. `&& cond` after a `let` is its guard; there is no `if let P = e if cond`.
+- `EXPR` is what binds tighter than `&&`: `let x = a == b && c` is `(let x = a == b) && c`. `||` and `|>` beside a `let` at the condition's top need parentheses (E0003), `(a || b) && let P = e` or `let P = (x |> f)`, since with `||` the names would not always be bound. `let` is not an expression: `(let P = e)`, `!let ...`, `f(let P = e)` and a `let` in a `match` guard are E0003. As in any condition, `{` starts the body, so a struct literal or a trailing closure in `EXPR` takes parentheses; the pattern before `=` does not: `if let Point { x: 0, y } = p { ... }`.
+- **`if let` is an expression**, as `if` is: with an `else` both branches have one type, and the type expected of the whole reaches each branch (a `dyn`, a closure); without one the body is `()` (E0203). `else if let` and `else if` mix freely.
+- **`while let`** runs its body while the whole condition holds. `break`, `continue`, `return`, `?` and `defer` behave in it as in a `while`.
+- **`let PATTERN = EXPR else { ... }`.** The names are bound from the next statement on, and not in the `else`. The `else` block must leave (E0216): its end cannot be reached, because one of its statements or its last expression is a `return`, `break` or `continue`, a call of `panic`, a block that leaves, or an `if` with an `else`, an `if let` with an `else` or a `match` all of whose branches leave. A function that always panics does not count, since its type does not say so; nor does `while true`. Here nothing in `EXPR` needs parentheses, since `else` ends it: `let Some(u) = users.find { |u| u.id == id } else { ... }`. `else` may start a new line. The names are immutable, as every pattern's are (`let mut P = e else` is E0003), and a type annotation goes on what is matched, not on the `let`. `??` stays the way to say it for `Some(x)` and `Ok(x)` alone: `let u = found ?? { return }`.
+- **`let` without `else`** takes any pattern that covers its type: `let Wrap(n) = w` when `Wrap` is the enum's only variant. One that does not, `let Some(x) = o`, is E0204, with a fix that adds `else { panic("unhandled") }`. `let NAME = e` is always a new variable, whatever the case of `NAME`; with an `else`, `let None = o else { ... }` reads `None` as the variant, as a pattern does.
+- Every pattern of section 7 works in all three forms. One that always matches is allowed, with warning W0002: `if let x = f()`, or `let Wrap(n) = w else { ... }`, whose `else` never runs.
+- They are written the way they are read: `fmt` keeps them, and the type checker, `eval` and both code generators see them as the `match` they stand for. `limen lint` reports a `match` that one of them would say (L0006).
 
 ### Tuple assignment
 
@@ -753,7 +792,7 @@ fn copy(fs: Fs, from: Str, to: Str) -> Result[(), IoError] {
 
 ## 7. Patterns
 
-Used in `match` arms:
+Used in `match` arms, and in `if let`, `while let` and `let` (section 6):
 
 | Pattern | Matches |
 | --- | --- |
@@ -844,9 +883,9 @@ Memory is managed by reference counting, natively, with no garbage collector: a 
 | `root.signals` | `Signals` | always: being told to stop (section 10) |
 | `root.rand` | `Rand` | always: the operating system's secure generator; `--seed N` makes the numbers repeatable instead, the same in both backends (`bytes` included) |
 | `root.env` | `Env` | only with `--grant env=NAME` (repeatable) or `--grant env=*`; other variables read as `None` |
-| `root.net` | `Net` | only with `--grant net=HOST[:PORT]` (repeatable) or `--grant net=*` |
+| `root.net` | `Net` | only with `--grant net=HOST[:PORT]` (repeatable) or `--grant net=*`; with `/udp` after it, for UDP (section 10) |
 | `root.fs` | `Fs` | only with `--grant fs=DIR` or `--grant fs=DIR:ro` |
-| `root.listen` | `Listen` | only with `--grant listen=HOST[:PORT]` (repeatable) |
+| `root.listen` | `Listen` | only with `--grant listen=HOST[:PORT]` (repeatable); with `/udp` after it, for UDP (section 10) |
 | `root.exec` | `Exec` | only with `--grant exec=PROGRAM` (repeatable), `--grant 'exec=PROGRAM ARGS\|ARGS...'` (that program with arguments starting with one of those, below) or `--grant exec=*` |
 | `root.foreign` | `Foreign` | only with `--grant foreign=LIB` (repeatable, or several at once: `foreign=z,sqlite3`) or `--grant foreign=*`: calls into C libraries |
 
@@ -854,7 +893,7 @@ Memory is managed by reference counting, natively, with no garbage collector: a 
 
 Grants can also be written once in the `[grants]` table of the program's limen.toml (section 18), so they are not retyped every run. `limen run` applies them first and the `--grant` flags add to them; a `--grant fs=...` flag replaces the fs grant, since there is only one. A binary from `limen build` reads only its flags.
 
-An ungranted `Net`, `Fs`, `Listen` or `Exec` still exists, but every operation on it returns `Err(Denied(...))`. An ungranted `Foreign` exists too; calling a foreign function through it panics (`foreign.allows(lib)` checks first). `Listener` and `Conn` are capabilities too: you get them from `Listen.on`, `Listener.accept` and `Net.connect`.
+An ungranted `Net`, `Fs`, `Listen` or `Exec` still exists, but every operation on it returns `Err(Denied(...))`. An ungranted `Foreign` exists too; calling a foreign function through it panics (`foreign.allows(lib)` checks first). `Listener` and `Conn` are capabilities too: you get them from `Listen.on`, `Listener.accept` and `Net.connect`. So are `UdpConn`, `UdpListener` and `UdpPeer`, which come from `Net.udp`, `Listen.udp` and a received datagram.
 
 The rules:
 
@@ -884,7 +923,7 @@ off.revoke()                        // from here on, fs2 and everything made fro
 
 - `off.revoke()` withdraws the copy at once, and everything narrowed from it (`under`, `read_only`, `only`, `only_args`, `trusting`, `presenting`), in every task that holds it. Revoking twice does nothing; `off.is_revoked()` says whether it is revoked, its own switch or one it was made under.
 - After that, an operation with a `Result` gives `Err(Denied("fs: revoked"))` (`net:`, `listen:`, `exec:`); `Fs.exists` and `is_dir` give `false`, `is_read_only` gives `true`; `Env.get` gives `None`, as for a variable that is not granted; `Foreign.allows` gives `false`, and a foreign call or `foreign.copy` through it panics with `foreign: revoked`, as a call into an ungranted library does. Nothing a revoked capability did before is undone.
-- The `Listener`s and `Conn`s obtained through it (`on`, `accept`, `connect`, `connect_tls`) are closed when it is revoked, as `close()` closes them: a task waiting in `accept` or `read` wakes with `Err(Failed("listener is closed"))` or `"connection is closed"`, and so does every later use.
+- The `Listener`s and `Conn`s obtained through it (`on`, `accept`, `connect`, `connect_tls`) are closed when it is revoked, as `close()` closes them: a task waiting in `accept` or `read` wakes with `Err(Failed("listener is closed"))` or `"connection is closed"`, and so does every later use. `UdpConn`s and `UdpListener`s are closed the same way (`"socket is closed"`), and a closed listener's `UdpPeer`s no longer send.
 - A revocable capability can be made revocable again: revoking the outer switch withdraws the inner copy too, not the other way round.
 - `Revoker` is a capability: a function taking one is not pure, and it has no equality, cannot be a map key or `dyn`, and prints as `<Revoker>`. No grant gives one and none is needed: only `revocable()` makes one, and it can only take authority away, so a dependency may take a `Revoker` whatever its `caps` say. `Stdout`, `Stderr`, `Stdin`, `Clock` and `Rand` are not revocable: they are always granted and their operations have no way to fail.
 
@@ -1081,15 +1120,15 @@ What the kernel enforces:
 | --- | --- |
 | Writing files | under the `Fs` directory, unless it is read-only; the temporary directory if `Exec` is granted (Exec keeps a child's stderr there): `TMPDIR`, else on macOS the user's own, else `/tmp`; on macOS with `Exec` the user's own temporary directory (`getconf DARWIN_USER_TEMP_DIR`) too, where `xcrun` and `clang` keep their files whatever `TMPDIR` says, and nothing in it is started; `/dev/null` and the terminal |
 | Reading files | under the `Fs` directory; system locations (`/usr`, `/System`, `/Library`, `/etc`, `/dev`, Homebrew's prefix, ...: libraries, time zones, TLS certificates); the temporary directory with `Exec`. Not home directories, other users' files or anything else |
-| Network | nothing unless `Net` or `Listen` is granted; then any host |
+| Network | nothing unless `Net` or `Listen` is granted; then TCP to and from any host and port, and UDP only with a `/udp` grant: sending to the ports the `net` entries name, or to any port if one names none or if `listen` has a `/udp` entry (a listener answers whoever it hears from), and binding the ports the `listen` entries name, or any if one names none. The kernel sees ports, not hosts. On Linux this takes kernel 7.2, and a program with `Net` or `Listen` may then also send to port 53, since the C library looks names up over UDP itself; on an older kernel UDP is as open as TCP. On macOS a `listen` entry with port 0 lets the process bind any UDP port |
 | Starting programs | only if `Exec` is granted, and then (unless it is granted `*`) only the granted programs' files, resolved through `PATH` when the process starts, and programs in system locations (`/usr`, `/bin`, `/sbin`, `/System`, `/Library`, Homebrew's prefix, `/Applications/Xcode.app` and the developer directory the C compiler comes from, as `DEVELOPER_DIR` or `xcode-select` names it: the whole app bundle it is in, so an Xcode installed under another name (`Xcode-beta.app`) works too, or itself under `/Library/Developer`, and nothing when it is anywhere else; `/usr`, `/bin`, `/sbin`, `/lib`, `/opt` on Linux), which the granted programs may start in turn. Never a file under a directory the program can write (the `Fs` directory unless it is read-only, and the temporary directory), even when that directory lies inside a system location such as Homebrew's prefix, `/usr/local` or `/opt`, unless a grant names that file: on macOS nothing under those directories starts but the granted programs' own files; on Linux, where rules only add rights, a system location that holds one of those directories (or lies inside one) loses execute as a whole, so only the granted programs' files start from it. When a writable `Fs` directory holds system locations (`fs=/`, as the self-hosted compiler is granted), the OS's own program directories still start programs if only root can change them (`/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, `/usr/lib`, `/usr/libexec` and the Command Line Tools' `usr/bin` and `usr/libexec` on macOS; `/usr/bin`, `/usr/sbin`, `/usr/lib*`, `/usr/libexec`, `/bin`, `/sbin`, `/lib*` on Linux): the program is not running as root, nor on Linux with a capability that gets past file permissions (`CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER`, `CAP_SYS_ADMIN`); the directory and every directory above it, on its path as named (where a symbolic link must be root's too) and on its real path, are owned by root, writable by neither group nor others nor (through an ACL) the program; no writable directory lies inside it; and when a writable directory holds it, everything inside it is root's and writable by no one else, or it lies on a file system mounted read-only (macOS's sealed system volume). Whatever cannot be checked (an unreadable directory, another file system inside it, more than 50,000 entries) leaves it unsealed. So nothing an admin can rename (Xcode in `/Applications`) starts programs there. A started program inherits the sandbox: it can read system locations (that developer directory too) and the `Fs` directory, and list (not read) the directories above the current one, which shells need |
 
-What stays in Limen's own checks, not the kernel's: which hosts and ports `Net` and `Listen` allow (the kernel allows all networking once either is granted), which of the programs in system locations `Exec` may run and with which arguments, which variables `Env` shows, `Fs`'s refusal of `..` and absolute paths (the kernel sees only the resolved file), and everything inside the process: C code with the foreign grant can still read and corrupt the program's own memory, and through it every capability the program holds.
+What stays in Limen's own checks, not the kernel's: which hosts and TCP ports `Net` and `Listen` allow (the kernel allows all TCP once either is granted), and which hosts for UDP, which of the programs in system locations `Exec` may run and with which arguments, which variables `Env` shows, `Fs`'s refusal of `..` and absolute paths (the kernel sees only the resolved file), and everything inside the process: C code with the foreign grant can still read and corrupt the program's own memory, and through it every capability the program holds.
 
 How:
 
 - macOS: a sandbox profile (`sandbox_init`), allowing by default and denying the above. It also refuses Apple events and LaunchServices opens, so the program cannot have another application act for it. Mach services stay reachable, as for every process.
-- Linux: Landlock (kernel 5.13 or later) for files, and on kernels with Landlock ABI 4 or later for TCP too, plus a seccomp filter that, without `Net` or `Listen`, allows only Unix sockets and refuses io_uring, and without `Exec` refuses `execve`; it also refuses x32 system calls. It has been run on arm64 Linux (kernel 7.0); on x86-64 it compiles but has not been run on a real kernel.
+- Linux: Landlock (kernel 5.13 or later) for files, on kernels with Landlock ABI 4 or later for TCP, and with ABI 10 (kernel 7.2) for UDP, plus a seccomp filter that, without `Net` or `Listen`, allows only Unix sockets and refuses io_uring, and without `Exec` refuses `execve`; it also refuses x32 system calls. It has been run on arm64 Linux (kernel 7.0, and 7.3 for the UDP rules); on x86-64 it compiles but has not been run on a real kernel.
 - A system without a sandbox (another OS, a Linux kernel without Landlock or seccomp filters, an emulator) runs the program without one, silently, as before. A sandbox that exists but cannot be entered stops the program with a message naming `--no-sandbox`.
 - `limen test` runs native tests in the sandbox too (a test that takes `fs: Fs` gets its temporary directory).
 
@@ -1311,6 +1350,27 @@ fn main(root: Root) -> Result[(), IoError] {
 - `Conn.read()` waits for data and returns what arrived; `""` means the peer closed. `Conn.write(s)` sends all of `s`. Both return `Result`.
 - `close()` on a `Listener` or `Conn` makes any task waiting on it get `Err(Failed("... is closed"))`.
 - One task at a time reads a connection or accepts on a listener, and one writes a connection. A `read` or `accept` that has to wait while another task is already waiting for the same thing, or a `write` that starts while another task's write on that connection is still going, returns `Err(Failed("another task is already reading this connection"))` (or `accepting on this listener`, `writing this connection`) instead of mixing their data; a read or accept that can go on at once is not refused, and a refused write sends nothing. Both backends behave alike.
+
+### UDP
+
+```
+// --grant net=1.1.1.1:53/udp
+let dns = root.net.udp("1.1.1.1:53")?                // a UdpConn
+dns.send(query)?
+let answer = dns.recv_within(root.clock, 2000)?      // Bytes
+
+// --grant listen=0.0.0.0:514/udp
+let l = root.listen.udp("0.0.0.0:514")?              // a UdpListener
+let (data, peer) = l.recv()?                         // (Bytes, UdpPeer)
+peer.send("got {data.len()} bytes".to_bytes())?
+```
+
+- A grant is for UDP when it ends in `/udp`, and for TCP when it does not, `*` included: `net=HOST:PORT/udp`, `net=HOST/udp`, `net=*/udp`, and the same for `listen` and in `[grants]`. A program that needs both protocols has two entries. `net.only("1.1.1.1:53/udp")` narrows to UDP, and `net.only("1.1.1.1:53")` to TCP. Anything else after a `/` is refused before the program runs, as a bad port is; an `only` entry like it grants nothing.
+- `Net.udp("host:port")` gives a `UdpConn`, which speaks to one peer: the kernel drops what anyone else sends it. Connecting sends nothing, so it succeeds whether or not anybody listens there. A name is looked up as for `connect`, and the first address there is a route to is used.
+- `Listen.udp("host:port")` binds; port `0` picks a free port, which `port()` reports, and `[::]` hears IPv6 and IPv4. Each datagram comes with a `UdpPeer`, the capability to answer its sender. Nothing else makes one, so a program with only `Listen` can answer but not call. It can be kept and used from another task, and works until its listener is closed. A sender's address can be forged: before sending a peer much more than it sent, make it prove that it receives.
+- One `send` is one datagram, and one `recv` gives one, whole. An empty datagram is a datagram, not the end of anything. One too large to send (more than 65,507 bytes over IPv4) is an `Err`, and nothing is sent. Datagrams can be lost, doubled or reordered, so a program that needs an answer uses `recv_within` and asks again.
+- When nobody listens at a `UdpConn`'s port, the next `send` or `recv` may give `Err(Failed("Connection refused"))`. The socket stays usable after that, as it does after a deadline.
+- One task at a time waits to receive from a socket; a second one gets `Err(Failed("another task is already receiving on this socket"))`. Any number may send at once. `close()` makes a waiting task, and every later use, get `Err(Failed("socket is closed"))`.
 
 ### TLS
 
@@ -1613,12 +1673,13 @@ fn main(root: Root) {
 | `Signals` | `stop_requested()` | `Chan[()]`, which closes at the first SIGTERM or SIGINT (section 10) |
 | `Env` | `get(name)` | `Option[Str]`; `None` if unset or not granted |
 | `Net` | `get(url)` | `Result[HttpResponse, IoError]`: `status`, `headers` (`Map[Str, Str]`, lowercased names), `body`; http and https (section 10) |
-| `Net` | `only(host)` | `Net`; `host` is `name`, `name:port` or `*` |
+| `Net` | `only(host)` | `Net`; `host` is `name`, `name:port` or `*`, for UDP with `/udp` after it |
 | `Net` | `connect(addr)` | `Result[Conn, IoError]`; `addr` is `host:port` |
 | `Net` | `connect_tls(addr)` | `Result[Conn, IoError]`, a TLS connection whose certificate was verified for `host` |
 | `Net` | `trusting(ca)` | `Result[Net, IoError]`: the same `Net`, whose TLS connections trust only the PEM certificates in `ca` (section 10) |
 | `Net` | `presenting(cert, key)` | `Result[Net, IoError]`: the same `Net`, whose TLS connections present the PEM certificate `cert` with private key `key` when the server asks (section 10) |
 | `Net` | `offering(protocols)` | `Result[Net, IoError]`: the same `Net`, whose TLS connections offer `protocols` (`List[Str]`) by ALPN (section 10) |
+| `Net` | `udp(addr)` | `Result[UdpConn, IoError]` (section 10) |
 | `Exec` | `run(program, args)` | `Result[ProcessOutput, IoError]`: `code`, `stdout`, `stderr` (section 10) |
 | `Exec` | `replace(program, args)` | `Result[(), IoError]`: becomes `program`; returns only when it cannot be started (section 10) |
 | `Exec` | `only(program)` | `Exec`; `program` is a name or `*` |
@@ -1629,6 +1690,7 @@ fn main(root: Root) {
 | `Listen` | `on(addr)` | `Result[Listener, IoError]` |
 | `Listen` | `on_tls(addr, cert, key)` | `Result[Listener, IoError]` whose connections speak TLS; `cert` and `key` are PEM text |
 | `Listen` | `offering(protocols)` | `Result[Listen, IoError]`: the same `Listen`, whose `on_tls` listeners agree by ALPN on the first of `protocols` the client offers (section 10) |
+| `Listen` | `udp(addr)` | `Result[UdpListener, IoError]` (section 10) |
 | `Listener` | `accept()` | `Result[Conn, IoError]` |
 | `Listener` | `port()` | `Int` |
 | `Listener`, `Conn` | `close()` | `()` |
@@ -1636,6 +1698,13 @@ fn main(root: Root) {
 | `Conn` | `write(s)` | `Result[(), IoError]` |
 | `Conn` | `protocol()` | `Str`: the protocol TLS agreed on by ALPN, `""` for none (section 10) |
 | `Conn` | `read_within(clock, ms)`, `write_within(clock, ms, s)` | as `read` and `write`, but `Err(Failed("timed out after MS ms"))` once `ms` milliseconds pass while waiting on the peer; the connection stays usable. The wait is a timer in the scheduler, so it costs about nothing when data is ready |
+| `UdpConn`, `UdpPeer` | `send(data)` | `Result[(), IoError]`; `data` is `Bytes`, sent as one datagram |
+| `UdpConn` | `recv()` | `Result[Bytes, IoError]`: the next datagram |
+| `UdpListener` | `recv()` | `Result[(Bytes, UdpPeer), IoError]`: the next datagram and its sender |
+| `UdpConn`, `UdpListener` | `recv_within(clock, ms)` | as `recv`, with `read_within`'s deadline |
+| `UdpListener` | `port()` | `Int` |
+| `UdpPeer` | `address()` | `Str`: `ip:port` or `[ipv6]:port` |
+| `UdpConn`, `UdpListener` | `close()` | `()` |
 | `Fs` | `read(path)` | `Result[Str, IoError]` |
 | `Fs` | `read_at(path, offset, n)` | `Result[Bytes, IoError]`: up to `n` bytes from `offset`, fewer at the end of the file and none past it, at most 64 MB at a time; for a file larger than memory, a piece at a time (the `stream` module folds over them). The file is opened for each call, so nothing stays open |
 | `Fs` | `write(path, text)` | `Result[(), IoError]` |
@@ -1786,7 +1855,8 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | W0001 | a renamed built-in method (`map_err`, now `map_error`) |
 | W0002 | a `match` arm, or an alternative of an or-pattern, that can never match |
 | W0003 | a use of a `@deprecated` item from another file |
-| L0001-L0005 | `limen lint` (section 17), never `limen check`: a variable never used, a `Result` never used, a capability parameter never used, a `match` that `?` would say, a name that shadows another and is not made from it |
+| W0005 | a package uses another one that its own limen.toml does not list (section 18) |
+| L0001-L0006 | `limen lint` (section 17), never `limen check`: a variable never used, a `Result` never used, a capability parameter never used, a `match` that `?` would say, a name that shadows another and is not made from it, a `match` that `if let` or `let ... else` would say |
 | E0001-E0011 | lexing and parsing: bad character, unclosed string, unexpected token, missing newline, integer too large, bad escape, empty interpolation, untyped parameter, misshapen multi-line string, nested more than 256 deep (brackets, blocks, arguments, unary operators, interpolations, type arguments and sub-patterns inside one another; a chain such as `a + b + c`, `x.f().g()`, `x \|> f` or an `else if` ladder is not nesting), a chain of more than 50,000 links |
 | E0101 | unknown name (with a suggestion) |
 | E0102 | unknown type, or a struct pattern naming something that is not a struct |
@@ -1832,6 +1902,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0213 | an argument whose `mut` marker does not match its parameter: `mut` where the parameter is not `mut` (or the callee has no `mut` parameters), or none where it is; for a closure or function value, the parameter as its type marks it |
 | E0214 | `mut` places of one call that overlap, or another argument of the call changing one of them |
 | E0215 | a method declared `mut self` used as a value instead of called |
+| E0216 | the `else` of a `let ... else` can reach its end instead of leaving |
 | E0301 | no longer reported: capabilities can be stored in fields (section 9) |
 | E0302 | ambient I/O name such as `print` |
 | E0303 | bad `main` signature |
@@ -1842,10 +1913,12 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0311 | `return` or `?` leaving a group |
 | E0312 | the function given to a `Shared` value's `update` can wait (a channel, `select`, `group`, `sleep`, stdin, a socket, a program, or another `Shared`) |
 | E0320 | a dependency takes a capability limen.toml does not grant it (in its parameters, on a channel, or through its bounds' methods), or reaches a C library its caps do not name |
-| E0321 | malformed limen.toml, an embed root that is not a directory, or a dependency's limen.toml that declares embed roots |
+| E0321 | malformed limen.toml (a dependency's too), an embed root that is not a directory, a dependency's limen.toml that declares embed roots or names a directory outside its repository, or a name in `[caps]` or `[trust]` that no package has |
 | E0322 | a git dependency could not be fetched |
-| E0323 | limen.lock does not match: a malformed line, or a dependency whose files changed |
+| E0323 | limen.lock does not match: a malformed line, a dependency whose files changed, or a package the program does not list that comes from another repository |
 | E0324 | a trusted dependency calls a C library that limen.lock did not record |
+| E0325 | the packages of the program ask for versions, or sources, of one package that do not fit together |
+| E0326 | packages that depend on each other in a circle |
 | E0330 | a foreign function signature with a type that cannot cross to C (a `mut` parameter of another type than an integer type, `Float`, `Bool`, `Handle` or a C struct, or in a callback, included), too many parameters, or a bad library name |
 | E0331 | a foreign function used as a value instead of called |
 | E0332 | a callback passed to C that is not a top-level function |
@@ -1914,8 +1987,9 @@ sep        = "," | NL ;
 block      = "{" { stmt ( NL | ";" ) } [ expr ] "}" ;
 stmt       = "let" [ "mut" ] IDENT [ ":" type ] "=" expr
            | "let" tuplepat "=" expr
+           | "let" pattern "=" expr [ "else" block ]  (* a pattern that can fail needs the `else` *)
            | "return" [ expr ]
-           | "while" expr_ns block
+           | "while" cond block
            | "for" ( IDENT | tuplepat ) "in" expr_ns block
            | "break" | "continue"
            | "defer" ( block | stmt )             (* not a `let` *)
@@ -1923,6 +1997,8 @@ stmt       = "let" [ "mut" ] IDENT [ ":" type ] "=" expr
 
 expr       = unary { BINOP unary | "|>" unary } ; (* precedence: section 5; a line may start with "|>" *)
 expr_ns    = expr ;                             (* no struct literal at the top level *)
+cond       = cpart { "&&" cpart } ;              (* with no `let`, an expr_ns *)
+cpart      = "let" pattern "=" expr_ns | expr_ns ; (* binds tighter than `&&`; no `||` or `|>` beside a `let` *)
 unary      = ( "-" | "!" | "~" ) unary | postfix ;
 postfix    = primary { "(" [ args ] ")" [ trailing ] | trailing | "[" expr "]" | ( "." | "?." ) IDENT [ "(" [ args ] ")" ] [ trailing ] | ( "." | "?." ) INT | "?" [ STRING ] } ;
 trailing   = "{" [ "|" [ cparam { "," cparam } ] "|" ] { stmt ( NL | ";" ) } [ expr ] "}" ;
@@ -1935,7 +2011,7 @@ primary    = INT | FLOAT | STRING | "true" | "false"
            | "[" [ expr { sep expr } [ "," ] ] "]"
            | "{" expr "with" init { sep init } [ "," ] "}"            (* copy with changes *)
            | block
-           | "if" expr_ns block [ "else" ( block | if ) ]
+           | "if" cond block [ "else" ( block | if ) ]
            | "match" expr_ns "{" { pattern [ "if" expr ] "=>" expr ( "," | NL ) } "}"
            | "select" "{" { selarm ( "," | NL ) } "}"
            | "|" [ cparam { "," cparam } ] "|" expr | "||" expr
@@ -1959,7 +2035,7 @@ upat       = "_" | IDENT | tuplepat ;
 
 ## 17. Tools
 
-- **Which compiler.** Every command but `limen lsp` (`run`, `test`, `check`, `caps`, `derive`, `build`, `fmt`, `lint`, `doc`, `new`, `spec`, `explain`, `eval`, `mcp` and the package index commands `search`, `add` and `index entry`) runs the compiler written in Limen (`selfhost/limen.lmn`): the `limen` a release installs is that compiler, built from one generated C file with nothing but a C compiler, and `limen lsp` starts the OCaml compiler installed beside it as `limen-lsp`. Built that way (`-DLIMEN_TOOL`), it reads every argument as its own and holds every file, variable and program, with no operating-system sandbox, as code that ships with Limen. Its output, diagnostics, exit status, `--json`, C, `limen.toml` edits, `limen.lock`, formatted files, documentation and MCP answers are the OCaml compiler's, byte for byte. In a development build (`dune build`), the OCaml `limen` hands each command to a `limen-compiler` beside it or the one `LIMEN_COMPILER` names, and keeps it with none or with `LIMEN_COMPILER=ocaml`. It checks `run`'s grants before building, builds the development build kept in the cache (the same one the OCaml compiler keeps) and becomes it with `Exec.replace`, the grants, `--seed`, `--no-sandbox` and the arguments after `--` passed on; with no C compiler it interprets the program as `eval` does. `test` builds the test binary and runs each test `--run` and `--bench` select in a process of its own, `--coverage` included. The language server formats with the OCaml formatter, and gets its lints from the compiler written in Limen (`limen lint --json`). The MCP server runs an agent's programs (`limen_run`, `limen_test`) with the `limen` that handed it `mcp`.
+- **Which compiler.** Every command but `limen lsp` (`run`, `test`, `check`, `caps`, `derive`, `build`, `fmt`, `lint`, `doc`, `new`, `spec`, `explain`, `eval`, `mcp`, the package commands `update`, `remove` and `deps`, and the package index commands `search`, `add` and `index entry`) runs the compiler written in Limen (`selfhost/limen.lmn`): the `limen` a release installs is that compiler, built from one generated C file with nothing but a C compiler, and `limen lsp` starts the OCaml compiler installed beside it as `limen-lsp`. Built that way (`-DLIMEN_TOOL`), it reads every argument as its own and holds every file, variable and program, with no operating-system sandbox, as code that ships with Limen. Its output, diagnostics, exit status, `--json`, C, `limen.toml` edits, `limen.lock`, formatted files, documentation and MCP answers are the OCaml compiler's, byte for byte. In a development build (`dune build`), the OCaml `limen` hands each command to a `limen-compiler` beside it or the one `LIMEN_COMPILER` names, and keeps it with none or with `LIMEN_COMPILER=ocaml`. It checks `run`'s grants before building, builds the development build kept in the cache (the same one the OCaml compiler keeps) and becomes it with `Exec.replace`, the grants, `--seed`, `--no-sandbox` and the arguments after `--` passed on; with no C compiler it interprets the program as `eval` does. `test` builds the test binary and runs each test `--run` and `--bench` select in a process of its own, `--coverage` included. The language server formats with the OCaml formatter, and gets its lints from the compiler written in Limen (`limen lint --json`). The MCP server runs an agent's programs (`limen_run`, `limen_test`) with the `limen` that handed it `mcp`.
 - **Running.** `limen run FILE` builds the program as a development build (below) and runs it, with the grants, `--seed`, `--no-sandbox` and `-- ARGS` it was given; the build is kept in the build cache and run where it is, so running an unchanged program again starts at once. `limen test FILE` builds the tests the same way. Where there is no C compiler (`cc`, or the one `CC` names, is not on the PATH), `limen run` says so on stderr and hands the program to the self-hosted compiler's `eval` (below), which interprets its IR or refuses what it cannot run; with no self-hosted compiler either, and for `limen test`, it stops with an error. `--native` is the default and still accepted. `--interp`, which ran the OCaml interpreter until 0.9, is an error now, saying so.
 - `limen build FILE` compiles the program's C with optimisation (`-O3`), for the binary you ship. `limen build --dev`, `limen run` and `limen test` compile it without (`-O0`), which builds faster and runs slower; `limen test --bench` always builds optimised, so benchmarks measure the program you ship. Unoptimised code uses more stack per call, so very deep recursion reaches a task's stack limit sooner.
 - **Debugging.** A development build's C marks every Limen statement with `#line N "file.lmn"`, on every C line the statement becomes, and is compiled with `-g`, so lldb, gdb, the sanitizers and crash traces show Limen files and lines: `breakpoint set --file app.lmn --line 15` stops there, and a crash in C called from Limen shows the chain of Limen calls that led to it (`bt` in lldb: `wf_deep(...) at app.lmn:7`). The code the compiler adds between functions shows as `<generated>`. On macOS the debug information is collected next to the binary (`app.dSYM`, by `dsymutil`), and such a build is not taken from or put in the build cache, whose binaries' debug maps would name object files that are gone. A variable's C name is its Limen name and a number (`total_15`), in every build, so a debugger shows `total_15 = 42` rather than an anonymous slot; the compiler's own temporaries show as `t_12` and the like. `limen build --emit-c --dev` writes the marked C; an optimised build's C has no marks.
@@ -1972,11 +2048,12 @@ upat       = "_" | IDENT | tuplepat ;
 - **Phase times.** With `LIMEN_PHASES=1` in the environment both compilers say on stderr how long each phase of a command took, one line each, `limen: phase NAME N ms`: `manifest` (limen.toml and the dependencies), `parse` (reading and parsing every file, with their count), `rename` (the modules made one program), `check: declarations`, `check: bodies` and `check: summary` (the type checker), `derive` (writing the conversions `@derive`, `json.encode` and the like ask for) and then `recheck: declarations`, `recheck: bodies` and `recheck: summary` (the program checked again with them in it), `caps`, `lower`, `passes` and `cgen` (the IR, the passes over it, the C), and in the compiler written in Limen `cc` (the C compiler, or the build cache) and `stamp` (reading or writing the front-end stamp, with `hit`, `miss`, `stale`, `unreadable` or `off`). Without the variable nothing is printed and nothing is measured.
 - **`eval`, for the playground.** The compiler written in Limen (`selfhost/limen.lmn`) has one command the OCaml compiler does not, which `limen` hands it: `limen eval FILE [-- ARGS...]` checks the program as `check` does (errors end it with status 1) and then runs it by interpreting its IR after the passes C generation runs, so it runs where there is no C compiler, as in the playground beside the book, where the compiler is built to WebAssembly. It is one of the deliberate exceptions to everything being in both compilers; `lint` and the front-end stamp (both below) are the others. It runs a program with exactly the native build's output, panics (message and place) and exit status, or refuses it before it starts: a program that uses tasks, groups, channels, `select`, calls into C, or the Net, Fs, Listen, Env, Exec or Foreign capability gets `limen eval: FILE:LINE:COL: not available in the playground: WHAT` (WHAT is `tasks`, `channels`, `select`, `calls into C` or `the Fs capability` and so on, LINE and COL where the first such use's statement starts) on stderr and status 2. Stdout, Stderr, Stdin, Clock, Rand and `root.args()` work as natively, `--seed N` included. Its stack is the playground's, not main's 1 GB: past 1,200 nested calls it stops with `limen eval: the program ran out of stack in the playground (more than 1200 nested calls)` and status 1, which neither `catch` nor `defer` sees, as natively neither sees a stack overflow.
 - `limen fmt FILE` prints the canonical formatting (`--write` rewrites, `--check` verifies).
-- **`lint`.** `limen lint FILE... [--fix] [--all] [--json]` checks each program as `check` does and then reports what the type checker does not ask for, as warnings with codes of their own (section 15): a variable never used (L0001), a `Result` never used (L0002), a capability parameter never used (L0003), a `match` that `?` would say (L0004), and a name that shadows another without being made from it (L0005). It reports the program's own files, the modules beside it included, and not the standard library's or a dependency's; `--all` reports those too. A name that starts with `_` is never reported, and `let _ = value` is how a `Result` is ignored on purpose: that is how a place says it means it, and there is no attribute for it. The warnings go to stderr with their count and the status is 1; with nothing to report it prints `ok`, status 0. The checker's own warnings are printed and counted with them. A program that does not check is not linted: its errors are printed as `check` prints them, status 1, and the command stops there. `--json` writes the diagnostics on stdout as `check --json` does, each with its fix when it has one. A module two of the programs share is reported once. `--fix` applies the fixes to the files and reports what is left (`fixed N in FILE` on stdout, or `"fixed": N` in the JSON); it cannot be combined with `--all`. L0001, L0002 and L0004 have fixes (`_x`, `let _ = `, `value?`); L0003 and L0005 do not, since removing a parameter changes its callers and a new name is the author's to choose. Fixes that overlap, such as a `match` inside a `match` that are both rewritten, are applied a round at a time, each round to the program as the last one left it. After each round the program is checked again; when it no longer checks, the files are put back and each fix of the round is tried alone, and only those that check are kept, so `--fix` never leaves a file that fails to check. The fixed program is checked as the program it was linted in: a module another program also uses is not checked against that one. It is the second command only the compiler written in Limen has, with `eval`; the MCP server reports lints as `limen_lint`, and the language server by running this command (below).
+- **`lint`.** `limen lint FILE... [--fix] [--all] [--json]` checks each program as `check` does and then reports what the type checker does not ask for, as warnings with codes of their own (section 15): a variable never used (L0001), a `Result` never used (L0002), a capability parameter never used (L0003), a `match` that `?` would say (L0004), a name that shadows another without being made from it (L0005), and a `match` that `if let` or `let ... else` would say (L0006). It reports the program's own files, the modules beside it included, and not the standard library's or a dependency's; `--all` reports those too. A name that starts with `_` is never reported, and `let _ = value` is how a `Result` is ignored on purpose: that is how a place says it means it, and there is no attribute for it. The warnings go to stderr with their count and the status is 1; with nothing to report it prints `ok`, status 0. The checker's own warnings are printed and counted with them. A program that does not check is not linted: its errors are printed as `check` prints them, status 1, and the command stops there. `--json` writes the diagnostics on stdout as `check --json` does, each with its fix when it has one. A module two of the programs share is reported once. `--fix` applies the fixes to the files and reports what is left (`fixed N in FILE` on stdout, or `"fixed": N` in the JSON); it cannot be combined with `--all`. L0001, L0002, L0004 and L0006 have fixes (`_x`, `let _ = `, `value?`, `if let` or `let ... else`, left as a note when the rewrite would lose a comment); L0003 and L0005 do not, since removing a parameter changes its callers and a new name is the author's to choose. Fixes that overlap, such as a `match` inside a `match` that are both rewritten, are applied a round at a time, each round to the program as the last one left it. After each round the program is checked again; when it no longer checks, the files are put back and each fix of the round is tried alone, and only those that check are kept, so `--fix` never leaves a file that fails to check. The fixed program is checked as the program it was linted in: a module another program also uses is not checked against that one. It is the second command only the compiler written in Limen has, with `eval`; the MCP server reports lints as `limen_lint`, and the language server by running this command (below).
 - `limen lsp` is a language server (diagnostics, hover, definition, references, rename, completion, quick fixes, outline); `limen mcp` is an MCP server exposing check, run, test, format, lint, caps, type-at, references, rename and the spec to coding agents. Rename is refused when it is unsafe: the renamed program must check with no new errors, and the new name must refer to exactly the renamed places.
 - `limen caps FILE [--all] [--json]` lists each of the program's own functions (its modules' included) with its authority; `--all` adds those of the standard library and the dependencies, and `--json` always has them all. Functions the compiler writes, such as a JSON conversion's `json.to$1`, are never listed. It says for a capability held through a struct or enum which field holds it (`Net (via Client.net)`), and for a function with no capability whether it is `pure`, `pure if f is` (section 9) or `pure itself, runs callbacks`; `limen explain CODE` explains an error.
 - `limen derive FILE` prints what the `@derive`s of the file's own types wrote (section 4, Derive), in the order of the declarations: for each type a comment naming it and its derives, a line for each of `eq`, `ord` and `hash` saying that it is built in and nothing was written, and the `to_str`, `default` and `shape` functions as Limen (`fn default() -> Config { Config { name: "", port: 0 } }`, the function `default()` calls where a `Config` is expected; `fn shape() -> shape.Of[Config] { ... }`, the one `shape.of()` calls, in which the shape of another type with `@derive(shape)` is written `shape.of()`). In a program that does not use the `shape` module, `shape` has a line saying that nothing was written. The program must check first: with errors it prints them as `limen check` does and exits 1. A file without derives prints nothing. `limen caps` lists a derived `to_str` like any method, and not the default's function or the shape's.
 - `limen search`, `limen add` and `limen index entry` use the package index (section 18).
+- `limen update`, `limen remove` and `limen deps` change and show the program's packages (section 18).
 - `limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]` prints documentation built from doc comments (section 2) and signatures, as Markdown, or with `--html` as one self-contained page in the design of limen-lang.org (light and dark, nothing fetched; signatures highlighted, capability types marked). An argument that is not a file names a standard library module; `--std` documents all of them. It lists `pub` items (everything with `--all`); methods appear under their type, and methods on a type the module does not declare (such as `Str`) get their own section. Files are parsed, not type-checked.
 - `limen new DIR [--web]` writes a project to start from into DIR, which must not exist or be empty; its name is DIR's last part (letters, digits, `-` and `_`). Without `--web`: limen.toml, main.lmn with a test, and a README. With `--web`, a small website: main.lmn routes requests with `http.route` and embeds `pages/` (plain HTML inside `pages/layout.html`) and `assets/` (the stylesheet of limen-lang.org, the mark, the fonts it serves itself, a theme switch), so it needs only the `listen` grant its limen.toml gives. Both pass `limen test`.
 
@@ -2008,8 +2085,9 @@ pub fn load(text: Str) -> Result[json.Value, Str] {
 }
 ```
 
-- `use NAME` makes module `NAME` available in this file. It looks for `NAME.lmn` next to the file, then a dependency named `NAME` in limen.toml, then the standard library. A file never imports itself.
+- `use NAME` makes module `NAME` available in this file. It looks for `NAME.lmn` next to the file, then a dependency named `NAME` in the limen.toml of the package the file belongs to, then the standard library. A file never imports itself.
 - A standard library module's `use NAME` always means the standard library's `NAME`, so no file or dependency of the program changes what the standard library does. A program can then hold a module `NAME` of its own (a file or a dependency) and the standard library's at once: its own is `NAME`, and the standard library's is named `std/NAME` wherever the program shows names, in messages, in types (`std/url.Url`) and in `limen caps`. The two never meet: natively each module's functions have C names of their own.
+- A module is a file, and belongs to the package it was found in: each file's `use NAME` means the `NAME` that file finds, so two packages can each have a private module `util.lmn`, and a program's own `json.lmn` is not what `use json` means inside a dependency. When modules of one name meet in a program, the plain name is the program's own module's, else that of the package named so, and a package's other modules are named `PKG/NAME` wherever the program shows names (`fetch/util.T`). A file two packages share is one module.
 - Refer to a module's items as `NAME.item`: functions `json.parse(s)`, types `json.Value`, struct literals `json.Field { key, value }`, variants `json.Num(1.0)` and patterns `json.Num(x)`. A function can be used as a value: `let f = json.parse`.
 - Only items marked `pub` (`pub fn`, `pub struct`, `pub enum`) can be used from another module (E0402). Struct fields and enum variants of a `pub` type are all visible.
 - Inside a module, its own items are used unqualified. A local variable shadows a module name.
@@ -2036,16 +2114,19 @@ fetch = { path = "../fetch", caps = ["net"] }
 color = { git = "https://example.com/color.git", tag = "v1.2.0" }
 yaml = { git = "git@example.com:me/yaml.git", commit = "3f9c2e1d7a" }
 
+[caps]                                             # what packages that those bring may do
+socket = ["net"]
+
 [embed]                                            # what `embed` may read besides the package
 roots = ["../assets"]
 ```
 
 - `[grants]` takes `net`, `fs`, `listen`, `env`, `exec` and `foreign`, each a string or a list of strings written exactly like the text after `--grant KIND=` (`exec = ["git status|log", "make"]`; an empty argument prefix or prefixes for `*` are E0321). `limen caps` lists them, narrowing included (`grant exec=git status|log`, `"grants"` in `--json`). `fs` takes one directory, relative to limen.toml, with an optional `:ro`. Stdout, Stderr, Stdin, Clock, Rand and Signals are always granted, so listing them is an error. Flags on the command line add to these grants.
 - Grants belong to the program being run: only the limen.toml found for the main file is read for them. A dependency's own limen.toml never grants anything, so adding or updating a dependency cannot widen what the program may do. A dependency gets capabilities in exactly one way: your code passes them to it, and only of the kinds its `caps` allow. `[grants]` decides what reaches `main`; `caps` decides which of those may cross into each dependency.
-- `[embed] roots` lists directories, relative to limen.toml, whose files the program's own files may `embed` besides those of its package (section 11). Each must exist and be a directory, links followed (E0321 otherwise). Like grants, they belong to the program: a dependency embeds only its own directory's files, and a dependency whose limen.toml has an `[embed]` table is E0321, though its limen.toml is otherwise never read. Embedding reads files at compile time, not at run time, so a root grants the program nothing when it runs; it only decides what can be built into it.
-- A dependency is a directory holding `NAME.lmn`, plus any modules that file uses from the same directory.
-- `caps` lists what the dependency may use: `net` (Net and Conn), `listen` (Listen, Listener and Conn), `fs`, `stdout`, `stderr`, `stdin`, `clock`, `rand`, `env`, `exec`, `signals`. The default is none. No dependency can take `Root`, and `caps` cannot give `foreign` (E0321); for a dependency named in `[trust] foreign`, `"foreign=LIB"` (`"foreign=z,sqlite3"`) limits the C libraries it may reach (section 9).
-- `[trust] foreign = ["name", ...]` names the dependencies that may call C: declare foreign blocks and take `Foreign`. Calling C is full trust, since C code is outside every capability check, so it is a separate, explicit list rather than one more cap, and only the program's limen.toml can hold it. An untrusted dependency that calls C is E0320. limen.lock gets a line per trusted dependency that calls C, `foreign NAME LIB,LIB`, written on the first build; when an update makes the dependency declare a library the line does not have, the build stops (E0324) until you review it and delete the line.
+- `[embed] roots` lists directories, relative to limen.toml, whose files the program's own files may `embed` besides those of its package (section 11). Each must exist and be a directory, links followed (E0321 otherwise). Like grants, they belong to the program: a dependency embeds only its own directory's files, and a dependency whose limen.toml has an `[embed]` table is E0321. Embedding reads files at compile time, not at run time, so a root grants the program nothing when it runs; it only decides what can be built into it.
+- A dependency is a directory holding `NAME.lmn`, plus any modules that file uses from the same directory. It cannot be named `std`, which is the standard library's prefix (E0321).
+- `caps` lists what the dependency may use: `net` (Net, Conn and UdpConn), `listen` (Listen, Listener, Conn, UdpListener and UdpPeer), `fs`, `stdout`, `stderr`, `stdin`, `clock`, `rand`, `env`, `exec`, `signals`. The default is none. No dependency can take `Root`, and `caps` cannot give `foreign` (E0321); for a dependency named in `[trust] foreign`, `"foreign=LIB"` (`"foreign=z,sqlite3"`) limits the C libraries it may reach (section 9).
+- `[trust] foreign = ["name", ...]` names the dependencies, and the packages they bring, that may call C: declare foreign blocks and take `Foreign`. Calling C is full trust, since C code is outside every capability check, so it is a separate, explicit list rather than one more cap, and only the program's limen.toml can hold it. An untrusted dependency that calls C is E0320. limen.lock gets a line per trusted dependency that calls C, `foreign NAME LIB,LIB`, written on the first build; when an update makes the dependency declare a library the line does not have, the build stops (E0324) until you review it and delete the line.
 - Limen has no ambient authority, so a function can only use a capability that reaches it as a parameter. The checker therefore knows everything a dependency can ever do from its signatures, and rejects the program (E0320) if a dependency's function takes a capability it was not granted, counting those held by the structs and enums it takes (the note names the field, `through Ctx.fs`). Granting is still only an upper bound: at run time the dependency gets exactly the capabilities you pass it, which can be narrowed with `only` and `under`.
 - A dependency is a local directory (`path`) or a git repository (`git`) at a `tag` or a `commit` (lowercase hex, at least 7 characters). The URL is `https://`, `http://`, `ssh://`, `git://`, `file://` or `user@host:path`. No registry holds the code: the URL is the name of the source, and the package index (below) only points at URLs.
 - A git dependency is fetched with the `git` command into a cache, one directory per commit: `$LIMEN_CACHE`, else `$XDG_CACHE_HOME/limen`, else `~/.cache/limen`. Fetching needs no grant because it happens in the compiler, before the program exists; `limen lsp` and `limen mcp` never fetch, and report a dependency that is not cached yet (E0322).
@@ -2055,8 +2136,34 @@ roots = ["../assets"]
   color https://example.com/color.git tag:v1.2.0 8d022128f5f177019f1e6aed46f75c93c90815f1 blake2b:5fea136b...
   ```
 
-  Every build uses the locked commit, even if the tag has moved since, and checks the cached files against the hash (E0323). To update a dependency, change its `tag` or `commit`, or delete its line; limen fetches it and rewrites the line.
-- Each dependency must be listed in the program's limen.toml, including dependencies of dependencies: a dependency's own limen.toml is not read.
+  Every git package of the program has a line, listed in limen.toml or not. Every build uses the locked commit, even if the tag has moved since, and checks the cached files against the hash (E0323). To update a dependency, change its `tag` or `commit`, or delete its line; limen fetches it and rewrites the line.
+
+### Packages with dependencies of their own
+
+A package's limen.toml lists its dependencies as a program's does, and a program that uses the package need not list them:
+
+```
+[dependencies]
+color = { git = "https://example.com/color.git", tag = "v1.2.0" }     # v1.2.0, or later and compatible
+yaml2 = { git = "https://example.com/yaml2.git", commit = "3f9c2e1" } # exactly this commit
+mine = { path = "parts/mine" }                                        # this directory
+```
+
+- **Versions.** A version is a tag `v1.2.3` (the `v` and the last numbers are optional), with an optional pre-release `-rc.1`, which comes before the version without it. `tag` asks for that version or a later **compatible** one: one with the same first number, or, while that is 0, the same second. `v1.4.0` does for `v1.2.0`, `v2.0.0` does not, nor does `v0.4.0` for `v0.3.0`. A tag that is not a version does only as itself, and a `commit` only for the same commit.
+- **Choosing.** A program has one version of each package: the latest that the program, or any package in it, asks for. The compiler starts from the program's lines, reads the limen.toml of each package at the version chosen so far, and repeats until nothing changes. No version is chosen that nobody wrote down, so a new release changes no build. A package is known by its name, and one repository has the same name however its URL is spelled (scheme, user, `.git` and a final `/` do not count).
+- **The program decides.** When the program's own line for a package has `commit` or `path`, that is what every package gets, whatever it asks for. When what is asked for does not fit together, E0325 says who asks for what, and gives such a line. Packages that depend on each other in a circle are E0326.
+- **Who may `use` what.** A package's files use the packages its own limen.toml lists, and the program's files those the program lists: a package that another one brings is E0401 in the program, with the line to add. A package that uses one it does not list still finds it when the program lists it, with warning W0005; that will be E0401 in Limen 1.0.
+- **Capabilities.** Only the program's limen.toml grants. The `caps`, `[caps]`, `[trust]` and `[grants]` of a package's own limen.toml are for building it alone, and count for nothing in a program that uses it. A package the program does not list may take no capability until `[caps] NAME = [...]` says so (the words are those of `caps`), nor call C until `[trust] foreign` names it, and is E0320 as any dependency is. A name in `[caps]` or `[trust]` that no package has is E0321, since the next package of that name would get the permission; so is one in `[caps]` that `[dependencies]` lists. When such a package comes from another repository than the one in limen.lock, the build stops (E0323) until its line is deleted there.
+- **What is read.** Of a package's limen.toml only `[package] name` and `[dependencies]` are read; tables and fields this compiler does not know are skipped there, so a package can use a later version's. When the package came from git, a `path` in it must be a directory of its own repository, links followed, and a package fetched from another host cannot ask for a `file://` URL (E0321).
+- **limen.lock** is used first: when the versions it has are still what the rule above gives, nothing else is fetched. Otherwise they are chosen again, keeping the commit of every tag it has.
+
+`limen caps` ends with a line for each package, `package socket v0.2.1 (from fetch): net`, with what limen.toml lets it take and the C libraries it calls (`"packages"` in `--json`).
+
+Three commands work on the nearest limen.toml and its limen.lock. `update` and `remove` write them only when the packages fit together, change nothing else in limen.toml, and never grant: when a package takes more than it may, they say which line to write, and the program does not build until you do.
+
+- `limen update` takes every listed package that has a `tag` to its latest compatible version, and names a later one that is not compatible. `limen update NAME` takes one, and `limen update NAME@VERSION` goes to that version, compatible or not, also from a `commit`. The versions are the tags of the package's own repository (`git ls-remote`), so it need not be in an index; pre-releases are taken only by name. Naming a package that the program does not list gives it a line in `[dependencies]`, with what `[caps]` let it take. It prints each version that changed, and each package that came or went.
+- `limen remove NAME` deletes the line of NAME and, for each package that the program no longer has, its names in `[caps]` and `[trust]` and its lines in limen.lock. A package that another one still brings stays in the program, and may use nothing.
+- `limen deps` prints the packages as a tree, each with its version and what it may use, and `limen deps NAME` every way NAME comes into the program, with the version asked for there.
 
 ### The package index
 
@@ -2072,11 +2179,11 @@ description = "Colors for terminal output"
 caps = ["stdout"]
 ```
 
-- `commit` is the commit the tag pointed at when the entry was written. `caps` are written as in limen.toml, plus `foreign` for a package that calls C. `description` and `caps` may be left out (no description, no capabilities).
+- `commit` is the commit the tag pointed at when the entry was written. `caps` are written as in limen.toml, plus `foreign` for a package that calls C. `description` and `caps` may be left out (no description, no capabilities). A field a compiler does not know is skipped.
 - The index is `https://github.com/AlfonsoCampodonico/limen-index.git`, a git repository cloned each time `limen search` or `limen add` is run; each says on stderr which index it fetches. `LIMEN_INDEX` names another: a git URL, a directory (every `.toml` file at its top) or one file. Empty is the same as unset. An index that cannot be reached is an error, never an empty result.
-- `limen search [WORDS...]` lists the packages whose name or description contains every word (ignoring case), each with its description, its latest version and its capabilities. Versions compare as numbers: a leading `v` is dropped, so `v1.10.0` is newer than `v1.2.0`.
-- `limen add NAME[@VERSION]` adds the latest version, or the one named (`color@1.2.0` or `color@v1.2.0`), to the nearest limen.toml (a new one in the current directory if there is none) as `NAME = { git = "URL", tag = "TAG", caps = [...] }`, with `caps` exactly what the index lists, and prints those capabilities: they are what you are granting. Before writing anything it fetches the tag and refuses when the tag no longer points at the indexed commit (it was moved), or when the package's code takes a capability the index does not list (the same check as E0320, with `caps` set to the index's list). It writes the checked commit to limen.lock. It never grants `foreign`: for a package that calls C it says so, and the program does not build until you add `[trust] foreign = ["NAME"]` yourself.
-- `limen index entry [DIR]`, run at the top of a package's git repository, prints the entry for the tag on the current commit: the name (limen.toml's `[package] name`, else the directory's), the URL of the `origin` remote, the tag and commit, limen.toml's `[package] description`, and the capabilities its functions take, computed from the code. It refuses uncommitted changes and an untagged commit. Publishing a version is adding that entry to the index, for example in a pull request.
+- `limen search [WORDS...]` lists the packages whose name or description contains every word (ignoring case), each with its description, its latest version and its capabilities. Versions compare as above, so `v1.10.0` is newer than `v1.2.0`.
+- `limen add NAME[@VERSION]` adds the latest version, or the one named (`color@1.2.0` or `color@v1.2.0`), to the nearest limen.toml (a new one in the current directory if there is none) as `NAME = { git = "URL", tag = "TAG", caps = [...] }`, with `caps` exactly what the index lists, and prints those capabilities: they are what you are granting. Before writing anything it fetches the tag and refuses when the tag no longer points at the indexed commit (it was moved), or when the package's code takes a capability the index does not list (the same check as E0320, with `caps` set to the index's list). It writes the checked commit to limen.lock. It never grants `foreign`: for a package that calls C it says so, and the program does not build until you add `[trust] foreign = ["NAME"]` yourself. The packages NAME brings are fetched too, at the versions the program will get, and listed; each that takes a capability gets a line in `[caps]`, which is printed as what you are granting, and one that calls C is named. When anything is wrong, neither file is written.
+- `limen index entry [DIR]`, run at the top of a package's git repository, prints the entry for the tag on the current commit: the name (limen.toml's `[package] name`, else the directory's), the URL of the `origin` remote, the tag and commit, limen.toml's `[package] description`, and the capabilities its functions take, computed from the code. It refuses uncommitted changes, an untagged commit, a `path` dependency outside the repository, and a package that uses one its limen.toml does not list (W0005). Publishing a version is adding that entry to the index, for example in a pull request.
 
 ## 19. Standard library
 

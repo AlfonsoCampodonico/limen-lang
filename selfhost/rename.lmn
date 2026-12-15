@@ -11,6 +11,7 @@
 // - `x |> f(a)` becomes `f(x, a)`.
 // - `let (a, b) = e`, `for (k, v) in xs` and `(x, p) = f(p)` become plain
 //   lets, loops and assignments through a temporary.
+// - Conditions with a `let`, and `let P = e else { ... }`, become `match`es.
 // - `embed(...)`, `embed_bytes(...)` and `embed_dir(...)` become the
 //   literals the loader read for them (selfhost/embeds.lmn).
 //
@@ -39,13 +40,15 @@ pub struct Module {
     uses: List[ast.Name],
     // the limen.toml dependency it belongs to
     package: Option[Str],
+    // whether it is the module that dependency is named after
+    main: Bool,
     // its items by name, methods left out (of two with one name, the
     // first), and its variants, each to the first enum that has it
     members: Map[Str, ast.Item],
     variants: Map[Str, ast.EnumDecl],
 }
 
-pub fn new_module(name: Str, path: Str, file: Int, items: List[ast.Item], uses: List[ast.Name], package: Option[Str]) -> Module {
+pub fn new_module(name: Str, path: Str, file: Int, items: List[ast.Item], uses: List[ast.Name], package: Option[Str], main: Bool) -> Module {
     let mut members: Map[Str, ast.Item] = map()
     let mut variants: Map[Str, ast.EnumDecl] = map()
     for i in items {
@@ -63,7 +66,7 @@ pub fn new_module(name: Str, path: Str, file: Int, items: List[ast.Item], uses: 
             _ => {},
         }
     }
-    Module { name, path, file, items, uses, package, members, variants }
+    Module { name, path, file, items, uses, package, main, members, variants }
 }
 
 pub fn is_std(m: Module) -> Bool {
@@ -487,7 +490,8 @@ pub fn expr(mut st: State, cx: Context, locals: List[Str], e: ast.Expr) -> ast.E
             set(e, EStr(out))
         },
         EVar(n) => {
-            if locals.contains(n) {
+            // or the prelude's `Some` or `None`
+            if locals.contains(n) || ast.is_made(e.span) {
                 return e
             }
             match cx.own.get(n) {
@@ -557,6 +561,10 @@ pub fn expr(mut st: State, cx: Context, locals: List[Str], e: ast.Expr) -> ast.E
             let then = block(mut st, cx, locals, then)
             let c = expr(mut st, cx, locals, c)
             set(e, EIf(c, then, other))
+        },
+        EIfLet(cs, then, other) => {
+            let plain = if_let(mut st, cs, then, other)
+            expr(mut st, cx, locals, set(e, plain))
         },
         EMatch(s, arms) => {
             let mut out: List[ast.Arm] = []
@@ -937,8 +945,8 @@ pub fn block(mut st: State, cx: Context, locals: List[Str], b: ast.Block) -> ast
                 let body = block(mut st, cx, inner, body)
                 SDefer(body)
             },
-            // SLetPat and SForPat are expanded already
-            SBreak | SContinue | SLetPat(..) | SForPat(..) => s.desc,
+            // the others are expanded already
+            SBreak | SContinue | SLetPat(..) | SForPat(..) | SLetElse(..) | SWhileLet(..) => s.desc,
         }
         out.push({ s with desc })
     }
@@ -958,13 +966,14 @@ fn is_tuple_assign(s: ast.Stmt) -> Bool {
 
 fn needs_expanding(s: ast.Stmt) -> Bool {
     match s.desc {
-        SLetPat(..) | SForPat(..) => true,
+        SLetPat(..) | SForPat(..) | SLetElse(..) | SWhileLet(..) => true,
         _ => is_tuple_assign(s),
     }
 }
 
-// The statements with `let (a, b) = e`, `for (k, v) in xs { ... }` and
-// `(a, b) = e` written out in plain statements.
+// The statements with `let (a, b) = e`, `for (k, v) in xs { ... }`,
+// `(a, b) = e`, `let P = e else { ... }` and `while let` written out in
+// plain statements.
 fn expand_stmts(mut st: State, stmts: List[ast.Stmt]) -> List[ast.Stmt] {
     if !stmts.any(needs_expanding) {
         return stmts
@@ -974,6 +983,11 @@ fn expand_stmts(mut st: State, stmts: List[ast.Stmt]) -> List[ast.Stmt] {
         let more = match s.desc {
             SAssign(lhs, e) if is_tuple_assign(s) => assign_parts(mut st, lhs, e, s.span),
             SLetPat(p, e) => unpack(mut st, p, e),
+            SLetElse(p, e, other) => let_else(mut st, s.span, p, e, other),
+            SWhileLet(cs, body) => {
+                let desc = while_let(mut st, s.span, cs, body)
+                [{ s with desc }]
+            },
             // `for t in xs { let (k, v) = t; body }`
             SForPat(p, items, body) => {
                 let n = st.temp()
@@ -987,6 +1001,197 @@ fn expand_stmts(mut st: State, stmts: List[ast.Stmt]) -> List[ast.Stmt] {
         out = out + more
     }
     out
+}
+
+// Conditions with a `let`, and `let ... else`, become `match`es:
+//
+//   if let P = e { A } else { B }          match e { P => A, _ => B }
+//   if let P = e && c { A } else { B }     match e { P if c => A, _ => B }
+//   if let P = a && let Q = b { A }        match a { P => match b { Q => A, _ => () }, _ => () }
+//   if let P = a && let Q = b { A }        match match a { P => match b { Q => Some(A), _ => None }, _ => None } {
+//   else { B }                                 Some(if$1) => if$1, _ => B }
+//   while let P = e { A }                  while true { match e { P => A, _ => { break } } }
+//   let P = e else { B }                   let (x, y) = match e { P => { (x, y) }, _ => B }
+//
+// with `B` there once however many parts the condition has. What is not in
+// the source has the span ast.made(), so the checker can tell a made-up
+// arm, and the `Some` and `None` are the prelude's in a file that has its
+// own.
+fn otherwise(body: ast.Expr) -> ast.Arm {
+    ast.Arm { pat: ast.Pat { desc: PWild, span: ast.made() }, guard: None, body }
+}
+
+// What a condition gives when a part of it does not hold: nothing (an `if`
+// without an `else`), `None`, or a block that leaves the loop, whose
+// `break` is at the span.
+enum Miss {
+    MissUnit,
+    MissNone,
+    MissBreak(ast.Span),
+}
+
+fn miss(mut st: State, m: Miss) -> ast.Expr {
+    let made = ast.made()
+    match m {
+        MissUnit => st.node(EUnit, made),
+        MissNone => st.node(EVar("None"), made),
+        MissBreak(word) => st.node(EBlock(ast.Block { stmts: [ast.Stmt { desc: SBreak, span: word }], tail: None, span: made }), made),
+    }
+}
+
+// `yes` when every part holds, `m` otherwise.
+fn nested(mut st: State, cs: List[ast.Cond], yes: ast.Expr, m: Miss) -> ast.Expr {
+    let mut body = yes
+    for c in cs.reverse() {
+        match c {
+            CExpr(cond) => {
+                let then = match body.desc {
+                    EBlock(b) => b,
+                    _ => ast.Block { stmts: [], tail: Some(body), span: body.span },
+                }
+                let other = match m {
+                    MissUnit => None,
+                    _ => Some(miss(mut st, m)),
+                }
+                body = st.node(EIf(cond, then, other), cond.span)
+            },
+            CLet(at, p, e) => {
+                let none = miss(mut st, m)
+                body = st.node(EMatch(e, [ast.Arm { pat: p, guard: None, body }, otherwise(none)]), ast.merge(at, e.span))
+            },
+        }
+    }
+    body
+}
+
+// The parts of a condition when none is a `let`.
+fn plain_parts(cs: List[ast.Cond]) -> Option[List[ast.Expr]] {
+    let mut out: List[ast.Expr] = []
+    for c in cs {
+        match c {
+            CExpr(e) => out.push(e),
+            CLet(..) => {
+                return None
+            },
+        }
+    }
+    Some(out)
+}
+
+fn if_let(mut st: State, cs: List[ast.Cond], then: ast.Block, other: Option[ast.Expr]) -> ast.ExprDesc {
+    let yes = st.node(EBlock(then), then.span)
+    let els = match other {
+        Some(x) => x,
+        None => {
+            return nested(mut st, cs, yes, MissUnit).desc
+        },
+    }
+    let simple = match cs {
+        [CLet(_, p, e), ..rest] => plain_parts(rest).map(|parts| (p, e, parts)),
+        _ => None,
+    }
+    match simple {
+        Some((p, e, parts)) => {
+            let mut guard: Option[ast.Expr] = None
+            for x in parts {
+                guard = match guard {
+                    Some(g) => Some(st.node(EBin(And, g, x), ast.merge(g.span, x.span))),
+                    None => Some(x),
+                }
+            }
+            EMatch(e, [ast.Arm { pat: p, guard, body: yes }, otherwise(els)])
+        },
+        None => {
+            let made = ast.made()
+            let v = "if$" + st.temp().to_str()
+            let some = st.node(EVar("Some"), made)
+            let wrapped = st.node(ECall(some, [yes]), then.span)
+            let inner = nested(mut st, cs, wrapped, MissNone)
+            let got = ast.Pat { desc: PVariant(None, "Some", [ast.Pat { desc: PBind(v), span: made }]), span: made }
+            let var = st.node(EVar(v), made)
+            EMatch(inner, [ast.Arm { pat: got, guard: None, body: var }, otherwise(els)])
+        },
+    }
+}
+
+// `b` with its value dropped.
+fn no_value(b: ast.Block) -> ast.Block {
+    match b.tail {
+        Some(e) => { b with stmts: b.stmts + [ast.Stmt { desc: SExpr(e), span: e.span }], tail: None },
+        None => b,
+    }
+}
+
+fn while_let(mut st: State, span: ast.Span, cs: List[ast.Cond], body: ast.Block) -> ast.StmtDesc {
+    let word = { span with hi: span.lo + 5 }
+    let inner = st.node(EBlock(no_value(body)), body.span)
+    let (cond, rest) = match cs {
+        [CExpr(c), ..rest] => (c, rest),
+        _ => (st.node(EBool(true), word), cs),
+    }
+    let tail = nested(mut st, rest, inner, MissBreak(word))
+    SWhile(cond, ast.Block { stmts: [], tail: Some(tail), span: body.span })
+}
+
+fn let_else(mut st: State, span: ast.Span, p: ast.Pat, e: ast.Expr, other: Option[ast.Block]) -> List[ast.Stmt] {
+    let word = { span with hi: span.lo + 3 }
+    let names = ast.pat_names(p)
+    let value = if names.is_empty() { st.node(EUnit, word) } else { pack(mut st, names, word) }
+    let got = st.node(EBlock(ast.Block { stmts: [], tail: Some(value), span: ast.made() }), value.span)
+    let mut arms = [ast.Arm { pat: p, guard: None, body: got }]
+    match other {
+        Some(b) => {
+            let body = st.node(EBlock(no_value(b)), b.span)
+            arms.push(otherwise(body))
+        },
+        None => {},
+    }
+    let m = st.node(EMatch(e, arms), span)
+    match names {
+        [] => [ast.Stmt { desc: SExpr(m), span }],
+        [(n, nsp)] => [ast.Stmt { desc: SLet(false, n, nsp, None, m), span }],
+        _ => {
+            let mut out: List[ast.Stmt] = []
+            take(mut st, names, m, word, span, mut out)
+            out
+        },
+    }
+}
+
+// The names go out in a tuple, of at most 8 items: more than 8 names are 7
+// and a tuple of the rest.
+fn pack(mut st: State, names: List[(Str, ast.Span)], word: ast.Span) -> ast.Expr {
+    match names {
+        [(n, nsp)] => st.node(EVar(n), nsp),
+        _ => {
+            let k = if names.len() <= 8 { names.len() } else { 7 }
+            let mut items: List[ast.Expr] = []
+            for (n, nsp) in names.take(k) {
+                items.push(st.node(EVar(n), nsp))
+            }
+            if k < names.len() {
+                items.push(pack(mut st, names.skip(k), word))
+            }
+            let fields = items.with_index().map(|x| ast.FieldInit { name: x.0.to_str(), span: word, value: x.1 })
+            st.node(EStruct(ast.tuple_name(items.len()), word, fields), word)
+        },
+    }
+}
+
+fn take(mut st: State, names: List[(Str, ast.Span)], from: ast.Expr, word: ast.Span, span: ast.Span, mut out: List[ast.Stmt]) {
+    let tmp = "tuple$" + st.temp().to_str()
+    out.push(ast.Stmt { desc: SLet(false, tmp, word, None, from), span })
+    let k = if names.len() <= 8 { names.len() } else { 7 }
+    for (i, (n, nsp)) in names.take(k).with_index() {
+        let var = st.node(EVar(tmp), word)
+        let item = st.node(EField(var, i.to_str(), nsp), word)
+        out.push(ast.Stmt { desc: SLet(false, n, nsp, None, item), span: word })
+    }
+    if k < names.len() {
+        let var = st.node(EVar(tmp), word)
+        let more = st.node(EField(var, "7", word), word)
+        take(mut st, names.skip(k), more, word, span, mut out)
+    }
 }
 
 // `let (a, (b, _)) = e` as `let t = e; let a = t.0; let u = t.1;

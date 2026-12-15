@@ -57,6 +57,7 @@ let rec expr (e : expr) =
   | EField (r, _, fsp) -> expr r; sp fsp
   | ETry (a, c) -> expr a; opt expr c
   | EIf (c, b, e) -> expr c; block b; opt expr e
+  | EIfLet (cs, b, x) -> conds cs; block b; opt expr x
   | EMatch (s, arms) ->
     expr s;
     List.iter (fun a -> pat a.apat; opt expr a.aguard; expr a.abody) arms
@@ -82,6 +83,8 @@ let rec expr (e : expr) =
   | ENamed (_, nsp, x) -> sp nsp; expr x
   | EMut x -> expr x
 
+and conds cs = List.iter (function CLet (at, p, e) -> sp at; pat p; expr e | CExpr e -> expr e) cs
+
 and block b =
   sp b.bspan;
   List.iter stmt b.stmts;
@@ -98,6 +101,8 @@ and stmt s =
   | SFor (_, nsp, e, b) -> sp nsp; expr e; block b
   | SLetPat (p, e) -> pat p; expr e
   | SForPat (p, e, b) -> pat p; expr e; block b
+  | SWhileLet (cs, b) -> conds cs; block b
+  | SLetElse (p, e, b) -> pat p; expr e; opt block b
   | SBreak | SContinue -> ()
   | SDefer b -> block b
 
@@ -182,7 +187,7 @@ let () =
   match Package.load path with
   | Error d -> diag d
   | Ok pkg -> (
-    let deps = match pkg with Some p -> List.map (fun (d : Package.dep) -> (d.dname, d.dir)) p.deps | None -> [] in
+    let deps = match pkg with Some p -> p.deps | None -> [] in
     let root = match pkg with Some p -> Filename.dirname p.file | None -> Filename.dirname path in
     let roots = match pkg with Some p -> List.map (fun (r, full, _) -> (r, full)) p.embed_roots | None -> [] in
     match Modules.load ~deps ~root ~roots path src with

@@ -1,4 +1,5 @@
-// Git dependencies, as src/package.ml's `resolve` has them: each is cloned
+// Git dependencies, as src/package.ml has them (selfhost/choose.lmn says
+// which): each is cloned
 // with the `git` command into the cache, one directory per commit, without
 // its .git directory,
 //
@@ -21,7 +22,6 @@ use ast
 use diag
 use disk
 use hash
-use package
 use paths
 
 pub struct Git {
@@ -34,10 +34,13 @@ pub struct Git {
     // whether this load may write limen.lock: a build may, check and caps
     // only read it
     write_lock: Bool,
+    // whether a dependency that is not in the cache is an error instead of a
+    // fetch: the agent server never runs git
+    offline: Bool,
 }
 
 // A git dependency at its locked commit, as a line of limen.lock.
-struct Line {
+pub struct Line {
     name: Str,
     url: Str,
     rev: Str,
@@ -84,7 +87,7 @@ pub fn commit_dir(self: Git, url: Str, commit: Str) -> Str {
 
 // The git lines of limen.lock (`file` is its number among the files, for
 // the span of a malformed line).
-fn read_lock(text: Str, file: Int) -> Result[List[Line], diag.Diag] {
+pub fn read_lock(text: Str, file: Int) -> Result[List[Line], diag.Diag] {
     let mut out: List[Line] = []
     let mut lo = 0
     for l in text.split("\n") {
@@ -256,87 +259,24 @@ fn clone_into(self: Git, fs: Fs, place: disk.Place, url: Str, rev: Str, tmp: Str
     Ok(commit)
 }
 
-// ---------- resolving ----------
+// `fetch`, for the dependency `name`; offline, the error says so.
+pub fn fetch_for(self: Git, fs: Fs, place: disk.Place, name: Str, url: Str, rev: Str) -> Result[Str, Str] {
+    if self.offline {
+        return Err("`{name}` is not in the cache yet; run `limen check` on the program to fetch it")
+    }
+    self.fetch(fs, place, url, rev)
+}
 
-// Each git dependency of `m` fetched or found in the cache and checked
-// against limen.lock, which a build then writes if it changed; each one's
-// `dir` is then its directory in the cache. On a problem, the files with
-// limen.lock added when the problem is in it.
-pub fn resolve(self: Git, fs: Fs, place: disk.Place, m: package.Manifest, files: List[diag.Source]) -> Result[package.Manifest, (List[diag.Source], diag.Diag)] {
-    let lock_path = paths.concat(paths.dirname(m.path), "limen.lock")
-    let in_fs = place.locate(lock_path)
-    let exists = fs.exists(in_fs)
-    let text = if exists { fs.read(in_fs) ?? "" } else { "" }
-    let locked = match read_lock(text, files.len()) {
-        Ok(ls) => ls,
-        Err(d) => {
-            return Err((files + [diag.Source { path: lock_path, text }], d))
-        },
+pub fn line_text(l: Line) -> Str {
+    "{l.name} {l.url} {l.rev} {l.commit} {l.hash}\n"
+}
+
+// Write limen.lock (at `path` in the Fs, where `text` is if it `exists`)
+// with `lines`, and the lines for C libraries it has.
+pub fn save_lock(fs: Fs, path: Str, text: Str, exists: Bool, lines: List[Line]) -> Result[(), Str] {
+    let keep = foreign_lines(text)
+    if lines.is_empty() && keep.is_empty() && !exists {
+        return Ok(())
     }
-    let mut changed = false
-    let mut lines: List[Line] = []
-    let mut deps: List[package.Dep] = []
-    for d in m.deps {
-        let g = match d.git {
-            Some(g) => g,
-            None => {
-                deps.push(d)
-                continue
-            },
-        }
-        let fetch_err = |msg: Str| (files, diag.error("E0322", d.span, "cannot fetch dependency `{d.name}`: {msg}"))
-        let line = match locked.find(|l| l.name == d.name && l.url == g.url && l.rev == g.rev) {
-            Some(l) => {
-                let dir = self.commit_dir(g.url, l.commit)
-                if !fs.exists(place.locate(dir)) {
-                    match self.fetch(fs, place, g.url, "commit:" + l.commit) {
-                        Ok(c) => if c != l.commit {
-                            return Err(fetch_err("commit {l.commit} from limen.lock resolved to {c}"))
-                        },
-                        Err(msg) => {
-                            return Err(fetch_err(msg))
-                        },
-                    }
-                }
-                let h = content_hash(fs, place.locate(dir)).map_error(|msg| fetch_err(msg))?
-                if h != l.hash {
-                    let short = l.commit.slice(0, l.commit.len().min(12))
-                    let problem = diag.error("E0323", d.span, "dependency `{d.name}` at {short} does not match limen.lock: its files hash to {h}, the lock says {l.hash}").note("the cached copy at {dir} was changed, or the repository's history was rewritten").note("delete that directory to fetch it again; if it still does not match, do not trust the new contents")
-                    return Err((files, problem))
-                }
-                l
-            },
-            None => {
-                let commit = self.fetch(fs, place, g.url, g.rev).map_error(|msg| fetch_err(msg))?
-                if g.rev.starts_with("commit:") {
-                    let c = g.rev.slice(7, g.rev.len())
-                    if !commit.starts_with(c) {
-                        return Err(fetch_err("`{c}` resolved to {commit}"))
-                    }
-                }
-                changed = true
-                let h = content_hash(fs, place.locate(self.commit_dir(g.url, commit))).map_error(|msg| fetch_err(msg))?
-                Line { name: d.name, url: g.url, rev: g.rev, commit, hash: h }
-            },
-        }
-        lines.push(line)
-        let mut fetched = d
-        fetched.dir = self.commit_dir(g.url, line.commit)
-        deps.push(fetched)
-    }
-    if self.write_lock && (changed || lines.len() != locked.len()) {
-        let keep = foreign_lines(text)
-        if !(lines.is_empty() && keep.is_empty() && !exists) {
-            let body = lines.map(|l| "{l.name} {l.url} {l.rev} {l.commit} {l.hash}\n").join("")
-            match fs.write(in_fs, header() + body + keep.join("")) {
-                Ok(_) => {},
-                Err(e) => {
-                    return Err((files, diag.error("E0323", diag.nowhere(), "cannot write limen.lock: {e}")))
-                },
-            }
-        }
-    }
-    let mut out = m
-    out.deps = deps
-    Ok(out)
+    fs.write(path, header() + lines.map(line_text).join("") + keep.join("")).map_error(|e| "{e}")
 }

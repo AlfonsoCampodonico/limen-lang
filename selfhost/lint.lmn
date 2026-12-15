@@ -6,6 +6,7 @@
 //   L0003  a capability parameter that is never used
 //   L0004  a `match` that `?` would say
 //   L0005  a name that shadows another, bound to an unrelated value
+//   L0006  a `match` that `if let` or `let ... else` would say
 //
 // They are found in the loaded program (selfhost/loader.lmn's items, where
 // `let (a, b) = e` is already plain statements) with the types the checker
@@ -15,6 +16,7 @@
 // `lint`.
 use ast
 use builtins
+use checker
 use diag
 use env
 use loader
@@ -252,9 +254,12 @@ fn expr(mut lt: Lint, scope: Scope, e: ast.Expr) {
             block(mut lt, scope, then)
             opt_expr(mut lt, scope, other)
         },
+        // the loader has written these out as a `match`
+        EIfLet(..) => {},
         EMatch(s, arms) => {
             expr(mut lt, scope, s)
             question(mut lt, e, s, arms)
+            if_let(mut lt, e, s, arms)
             for a in arms {
                 let inner = pat(mut lt, scope, a.pat, Variable, [s])
                 opt_expr(mut lt, inner, a.guard)
@@ -302,7 +307,9 @@ fn block(mut lt: Lint, scope: Scope, b: ast.Block) {
                 if n.contains("$") {
                     lt.temps[n] = mentions(lt, e)
                 }
+                let_else(mut lt, s, n, e)
                 scope = bind(mut lt, scope, n, at, Variable, [e], shorthand(lt, n, at, e))
+                pattern_name(mut lt)
             },
             SExpr(e) => {
                 expr(mut lt, scope, e)
@@ -336,10 +343,28 @@ fn block(mut lt: Lint, scope: Scope, b: ast.Block) {
                 block(mut lt, inner, body)
             },
             SDefer(body) => block(mut lt, scope, body),
-            SBreak | SContinue => {},
+            SBreak | SContinue | SLetElse(..) | SWhileLet(..) => {},
         }
     }
     opt_expr(mut lt, scope, b.tail)
+}
+
+// `let P = e else \{ ... }` binds its names twice by now: in the pattern of
+// a `match`, and in the `let`s after it. The last one bound, if it is such
+// a `let`, is renamed as the pattern's is.
+fn pattern_name(mut lt: Lint) {
+    let k = lt.bindings.len() - 1
+    let b = lt.bindings[k]
+    if !b.listed {
+        return
+    }
+    match lt.bindings.take(k).find(|o| o.span == b.span && o.name == b.name) {
+        Some(o) => {
+            lt.bindings[k].fixable = o.fixable
+            lt.bindings[k].short = o.short
+        },
+        None => {},
+    }
 }
 
 // `let Point \{ x } = p` is `let x = tuple$1.x` by now, its name where the
@@ -500,6 +525,154 @@ fn question(mut lt: Lint, m: ast.Expr, s: ast.Expr, arms: List[ast.Arm]) {
     lt.diags.push(if rest.contains("//") || text == "" { d.note("write `...?` in its place") } else {
         d.fix(if short.contains("\n") { "write the value it matches, in parentheses, with `?` after it" } else { "write `{short}`" }, m.span, put)
     })
+}
+
+// Does `p` take a value apart? A name, a literal or a `Bool` is better said
+// by `let` or `==`.
+fn takes_apart(p: ast.Pat) -> Bool {
+    match p.desc {
+        PVariant(..) | PStruct(..) | PTuple(_) | PList(_) => true,
+        PAs(q, _, _) => takes_apart(q),
+        POr(ps) => ps.all(takes_apart),
+        _ => false,
+    }
+}
+
+// An arm for the rest that does nothing: `_ => ()`, `None => \{}`
+fn does_nothing(a: ast.Arm) -> Bool {
+    a.guard.is_none() && ast.pat_names(a.pat).is_empty() && match a.body.desc {
+        EUnit => true,
+        EBlock(b) => b.stmts.is_empty() && b.tail.is_none(),
+        _ => false,
+    }
+}
+
+// Whether no value matches both: two variants with different names.
+fn apart(a: ast.Pat, b: ast.Pat) -> Bool {
+    match (a.desc, b.desc) {
+        (PVariant(_, x, _), PVariant(_, y, _)) => x != y,
+        _ => false,
+    }
+}
+
+// The source of `e` as a part of a condition: in parentheses when its top
+// operator binds looser than `min` (2 for `||`, 4 for `&&`), when it is an
+// `if` or a `match`, or when it has a `\{` that would read as the start of
+// the body.
+fn part(lt: Lint, e: ast.Expr, min: Int) -> Str {
+    let text = source(lt, e.span)
+    let loose = match e.desc {
+        EBin(Or, a, _) | EPipe(a, _) => a.span.lo == e.span.lo,
+        EBin(And, a, _) => min > 4 && a.span.lo == e.span.lo,
+        EIf(..) | EMatch(..) => !text.starts_with("("),
+        _ => false,
+    }
+    let braces = walk.expr(e).any(|x| match x.desc {
+        EStruct(n, _, _) => !ast.is_tuple_name(n),
+        // `f \{ |x| ... }`, not `f(|x| ...)`
+        EClosure(..) => source(lt, x.span).starts_with("\{"),
+        _ => false,
+    })
+    if loose || (braces && !text.starts_with("(")) { "(" + text + ")" } else { text }
+}
+
+// The source of an arm's body as a block where the `match` was: one level
+// of indentation less, unless a string in it goes over several lines.
+fn as_block(lt: Lint, e: ast.Expr) -> Str {
+    let text = source(lt, e.span)
+    let whole = walk.expr(e).any(|x| match x.desc {
+        EStr(_) => source(lt, x.span).contains("\n"),
+        _ => false,
+    })
+    let text = if whole { text } else { text.replace("\n    ", "\n") }
+    match e.desc {
+        EBlock(_) => text,
+        _ => "\{ " + text + " \}",
+    }
+}
+
+// Whether `span` holds a comment outside `kept`, which are in order.
+fn loses_comment(lt: Lint, span: ast.Span, kept: List[ast.Span]) -> Bool {
+    let mut at = span.lo
+    for k in kept.sort_by(|k| k.lo) {
+        if source(lt, { span with lo: at, hi: k.lo }).contains("//") {
+            return true
+        }
+        at = k.hi
+    }
+    source(lt, { span with lo: at }).contains("//")
+}
+
+// L0006: a `match` of two arms, one of which does nothing.
+fn if_let(mut lt: Lint, m: ast.Expr, s: ast.Expr, arms: List[ast.Arm]) {
+    let (arm, rest) = match arms {
+        [a, b] if does_nothing(b) => (a, b),
+        [a, b] if does_nothing(a) && apart(a.pat, b.pat) => (b, a),
+        _ => {
+            return
+        },
+    }
+    if !takes_apart(arm.pat) || does_nothing(arm) || !source(lt, m.span).starts_with("match") {
+        return
+    }
+    let d = diag.warning("L0006", { m.span with hi: m.span.lo + 5 }, "this `match` is what `if let` says")
+    let guard = arm.guard.map(|g| [g]) ?? []
+    if loses_comment(lt, m.span, [s.span, arm.pat.span, arm.body.span] + guard.map(|g| g.span)) {
+        lt.diags.push(d.note("write `if let {source(lt, arm.pat.span)} = ...`, with no arm for `{source(lt, rest.pat.span)}`"))
+        return
+    }
+    let also = guard.map(|g| " && " + part(lt, g, 4)).join("")
+    let head = "if let {source(lt, arm.pat.span)} = {part(lt, s, 5)}{also}"
+    lt.diags.push(d.fix(if head.contains("\n") { "write `if let`" } else { "write `{head} \{ ... \}`" }, m.span, head + " " + as_block(lt, arm.body)))
+}
+
+// Whether the name at `at` in `p` is a field's too: `x` of `Point \{ x }`.
+fn names_field(p: ast.Pat, at: ast.Span) -> Bool {
+    match p.desc {
+        PVariant(_, _, ps) | PTuple(ps) | PList(ps) | POr(ps) => ps.any(|q| names_field(q, at)),
+        PStruct(_, _, fields, _) => fields.any(|f| (f.span == at && f.pat.span == at) || names_field(f.pat, at)),
+        PAs(q, _, _) => names_field(q, at),
+        _ => false,
+    }
+}
+
+// L0006: `let x = match e \{ P(x) => x, _ => \{ return } }`. `Some(x)` and
+// `Ok(x)` alone are left as they are: `?` and `??` are often better there.
+fn let_else(mut lt: Lint, s: ast.Stmt, name: Str, e: ast.Expr) {
+    let (value, arm, rest) = match (s.desc, e.desc) {
+        (SLet(false, _, _, None, _), EMatch(v, [a, b])) => (v, a, b),
+        _ => {
+            return
+        },
+    }
+    let (inner, at) = match ast.pat_names(arm.pat) {
+        [one] => one,
+        _ => {
+            return
+        },
+    }
+    let gives = match arm.body.desc {
+        EVar(n) => n == inner,
+        _ => false,
+    }
+    let plain = match arm.pat.desc {
+        PVariant(_, "Some" | "Ok", [q]) => !takes_apart(q),
+        _ => false,
+    }
+    if !gives || plain || name.contains("$") || !takes_apart(arm.pat) || arm.guard.is_some() || rest.guard.is_some() || !ast.pat_names(rest.pat).is_empty() || !checker.leaves(rest.body) || !source(lt, e.span).starts_with("match") {
+        return
+    }
+    let d = diag.warning("L0006", { e.span with hi: e.span.lo + 5 }, "this `match` is what `let ... else` says")
+    let text = source(lt, arm.pat.span)
+    let written = source(lt, at) == inner
+    let put = if names_field(arm.pat, at) { inner + ": " + name } else { name }
+    let shown = if name == inner { text } else { text.slice(0, at.lo - arm.pat.span.lo) + put + text.slice(at.hi - arm.pat.span.lo, text.len()) }
+    if !written || loses_comment(lt, s.span, [value.span, arm.pat.span, rest.body.span]) {
+        lt.diags.push(d.note("write `let PATTERN = ... else \{ ... \}`"))
+        return
+    }
+    let head = "let {shown} = {source(lt, value.span)} else"
+    lt.diags.push(d.fix(if head.contains("\n") { "write `let ... else`" } else { "write `{head} \{ ... \}`" }, s.span, head + " " + as_block(lt, rest.body)))
 }
 
 // The last part of a qualified name: `area` of `geo.Point::area`.

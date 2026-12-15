@@ -1,0 +1,6 @@
+use fetch
+use socket
+
+fn main(root: Root) {
+    root.stdout.print(fetch.get() + socket.name())
+}

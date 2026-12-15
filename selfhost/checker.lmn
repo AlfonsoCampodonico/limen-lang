@@ -55,6 +55,21 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
             }
             TStr
         },
+        // the `Some` and `None` the loader makes up, whatever else the
+        // program calls by those names
+        EVar(n) if ast.is_made(e.span) && (n == "Some" || n == "None") => {
+            let option = st.node(EVar("Option"), e.span)
+            st.rewrite(e, EField(option, n, e.span))
+            ctor_ty(mut st, cx, "Option", n, e.span)
+        },
+        ECall(callee, [body]) if ast.is_made(callee.span) => match st.subst.repr(check_expr(mut st, cx, fx, callee)) {
+            TFn([t], r) => {
+                let bt = check_expr(mut st, cx, fx, body)
+                st.unify_at(body.span, t, bt)
+                r
+            },
+            _ => TErr,
+        },
         EVar(n) => check_var(mut st, cx, fx, e, n, e.span),
         EList(es) => {
             let el = st.fresh()
@@ -133,18 +148,10 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
         ETry(x, context) => check_try(mut st, cx, fx, x, context, e.span),
         EIf(c, b, other) => {
             expect(mut st, cx, fx, c, TBool)
-            let tt = check_block(mut st, cx, fx, b)
             match other {
-                None => {
-                    let ok = st.unify(TUnit, tt)
-                    if ok {
-                        return TUnit
-                    }
-                    let d = diag.error("E0203", b.span, "this `if` has no `else`, so its block must have type `()`, found `{st.show(tt)}`").note("add an `else` branch, or end the block with a statement")
-                    st.report(d)
-                    TErr
-                },
+                None => check_no_else(mut st, cx, fx, b),
                 Some(x) => {
+                    let tt = check_block(mut st, cx, fx, b)
                     expect(mut st, cx, fx, x, tt)
                     tt
                 },
@@ -161,6 +168,7 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
         EClosure(ps, body) => check_closure(mut st, cx, fx, ps, body, None),
         EStruct(name, nsp, fields) => check_struct_lit(mut st, cx, fx, name, nsp, fields, e.span),
         EPipe(..) => panic("pipes are expanded when modules load"),
+        EIfLet(..) => panic("conditions with a `let` are expanded when modules load"),
         EWith(base, fields) => check_with(mut st, cx, fx, base, fields, e.span),
         ESafe(base, x, rest) => check_safe(mut st, cx, fx, e, base, x, rest),
         EDyn(x, i) => {
@@ -291,9 +299,21 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             expect(mut st, cx, fx, other, want)
             st.set_type(e, want)
         },
-        (EMatch(s, arms), _) => {
+        (EMatch(s, arms), _) if match_form(arms) != Condition(true) => {
             let t = check_match(mut st, cx, fx, s, arms, e.span, Some(want))
             st.set_type(e, t)
+        },
+        // a chain's body, `Some(body)` made up by the loader: the expected
+        // type reaches the body as it does an `if`'s
+        (ECall(callee, [body]), TNamed("Option", [t])) if ast.is_made(callee.span) => {
+            match st.subst.repr(check_expr(mut st, cx, fx, callee)) {
+                TFn(_, r) => {
+                    let _ = st.unify(r, want)
+                },
+                _ => {},
+            }
+            expect(mut st, cx, fx, body, t)
+            st.set_type(e, want)
         },
         // `Err(x)` or `Some(x)` where a `dyn` payload is expected: the
         // expected type reaches the arguments, so `x` becomes `dyn`
@@ -2237,7 +2257,8 @@ fn waits(rt: types.Ty, name: Str) -> Option[Str] {
         (TChan(_), "send" | "recv") => Some("can wait"),
         (TShared(_), _) => Some("takes a lock another task can hold"),
         (TCap("Clock"), "sleep") | (TCap("Stdin"), _) | (TCap("Listener"), "accept") | (TCap("Conn"), "read" | "write" | "read_within" | "write_within" | "start_tls") | (TCap("Exec"), "run") => Some("can wait"),
-        (TCap("Net"), "get" | "connect" | "connect_tls") => Some("can wait"),
+        (TCap("UdpConn") | TCap("UdpListener") | TCap("UdpPeer"), "send" | "recv" | "recv_within") => Some("can wait"),
+        (TCap("Net"), "get" | "connect" | "connect_tls" | "udp") => Some("can wait"),
         _ => None,
     }
 }
@@ -2575,6 +2596,7 @@ fn expr_kids(rw: Map[Int, ast.ExprDesc], e: ast.Expr) -> List[ast.Expr] {
         ECall(f, args) | EMethod(f, _, _, args) => [f] + args,
         ETry(a, context) => [a] + (context.map(|c| [c]) ?? []),
         EIf(c, then, other) => [c] + walk.block_kids(then) + (other.map(|o| [o]) ?? []),
+        EIfLet(..) => [],
         EMatch(x, arms) => [x] + arms.flat_map(|a| (a.guard.map(|g| [g]) ?? []) + [a.body]),
         EBlock(b) => walk.block_kids(b),
         EStruct(_, _, fields) => fields.map(|f| f.value),
@@ -3296,8 +3318,137 @@ fn check_values(mut st: env.State, cx: env.Cx, fx: env.Fx, fields: List[ast.Fiel
 
 // ---------- match and patterns ----------
 
+// What a `match` stands for. The loader writes conditions with a `let` and
+// `let ... else` as `match`es (selfhost/rename.lmn's if_let); what it makes
+// up has the span ast.made().
+enum MatchForm {
+    Written,
+    // `let P = e` in a condition; true: no `else`, so the value is `()`
+    Condition(Bool),
+    // the `match` around several parts with an `else`
+    Chain,
+    // `let P = e else { ... }`
+    LetElse,
+    // `let P = e`
+    LetOnly,
+}
+
+fn match_form(arms: List[ast.Arm]) -> MatchForm {
+    let chain = match arms {
+        [first, ..] => match first.pat.desc {
+            PVariant(_, _, [q]) => ast.is_made(q.span),
+            _ => false,
+        },
+        [] => false,
+    }
+    if chain {
+        return Chain
+    }
+    let names = match arms {
+        [first, ..] => match first.body.desc {
+            EBlock(b) => ast.is_made(b.span),
+            _ => false,
+        },
+        [] => false,
+    }
+    match arms {
+        [_] if names => LetOnly,
+        _ if names => LetElse,
+        [_, other] if ast.is_made(other.pat.span) => Condition(ast.is_made(other.body.span) && other.body.desc == EUnit),
+        _ => Written,
+    }
+}
+
+// Does `e`, the `else` of a `let`, leave the block for sure? Asked of the
+// code as written, not of its type: a type still unknown does not mean the
+// code leaves.
+pub fn leaves(e: ast.Expr) -> Bool {
+    match e.desc {
+        EBlock(b) => block_leaves(b),
+        EIf(_, b, Some(els)) => block_leaves(b) && leaves(els),
+        EMatch(s, [_, other]) if is_made_chain(e) => chain_leaves(s) && leaves(other.body),
+        EMatch(_, arms) => !arms.is_empty() && arms.all(|a| leaves(a.body)),
+        ECall(callee, _) => match callee.desc {
+            EVar("panic") => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_made_chain(e: ast.Expr) -> Bool {
+    match e.desc {
+        EMatch(_, arms) => match_form(arms) == Chain,
+        _ => false,
+    }
+}
+
+fn block_leaves(b: ast.Block) -> Bool {
+    b.stmts.any(|s| match s.desc {
+        SReturn(_) | SBreak | SContinue => true,
+        SExpr(e) => leaves(e),
+        _ => false,
+    }) || (b.tail.map(leaves) ?? false)
+}
+
+// The body of a chain, inside the `Some(...)` its parts lead to.
+fn chain_leaves(e: ast.Expr) -> Bool {
+    match e.desc {
+        ECall(_, [body]) => leaves(body),
+        EIf(_, b, _) => b.tail.map(chain_leaves) ?? false,
+        EMatch(_, [first, ..]) => chain_leaves(first.body),
+        _ => false,
+    }
+}
+
+// The block of an `if` without an `else`.
+fn check_no_else(mut st: env.State, cx: env.Cx, fx: env.Fx, b: ast.Block) -> types.Ty {
+    let tt = check_block(mut st, cx, fx, b)
+    let ok = st.unify(TUnit, tt)
+    if ok {
+        return TUnit
+    }
+    let d = diag.error("E0203", b.span, "this `if` has no `else`, so its block must have type `()`, found `{st.show(tt)}`").note("add an `else` branch, or end the block with a statement")
+    st.report(d)
+    TErr
+}
+
+// The body of an arm, checked as what its `match` stands for needs. `want`:
+// the type expected of the whole; `result`: the type of the arms so far.
+fn check_arm(mut st: env.State, cx: env.Cx, fx: env.Fx, form: MatchForm, arm: ast.Arm, want: Option[types.Ty], result: types.Ty) {
+    match (arm.body.desc, want) {
+        (EBlock(b), _) if form == Condition(true) => {
+            let t = check_no_else(mut st, cx, fx, b)
+            let _ = st.unify(result, t)
+            st.set_type(arm.body, t)
+        },
+        (EBlock(b), _) if form == LetElse && ast.is_made(arm.pat.span) => {
+            if !block_leaves(b) {
+                let d = diag.error("E0216", { b.span with lo: b.span.lo.max(b.span.hi - 1) }, "the `else` of a `let` must leave the block: what follows needs the names of the pattern").note("end it with `return`, `break`, `continue` or `panic(...)`")
+                st.report(d)
+            }
+            // it gives no value, so it has the type of the names
+            let _ = check_expr(mut st, cx, fx, arm.body)
+            st.set_type(arm.body, result)
+        },
+        (_, Some(w)) => expect(mut st, cx, fx, arm.body, w),
+        (_, None) => {
+            let bt = check_expr(mut st, cx, fx, arm.body)
+            st.unify_at(arm.body.span, result, bt)
+        },
+    }
+}
+
 fn check_match(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Expr, arms: List[ast.Arm], sp: ast.Span, want: Option[types.Ty]) -> types.Ty {
-    let scrutinee = check_expr(mut st, cx, fx, s)
+    let form = match_form(arms)
+    let scrutinee = match (form, want) {
+        (Chain, Some(w)) => {
+            let t = TNamed("Option", [w])
+            expect(mut st, cx, fx, s, t)
+            t
+        },
+        _ => check_expr(mut st, cx, fx, s),
+    }
     let errors_before = st.error_count()
     let result = match want {
         Some(w) => w,
@@ -3311,23 +3462,32 @@ fn check_match(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Expr, arms: Lis
             },
             None => {},
         }
-        match want {
-            Some(w) => {
-                expect(mut st, cx, inside, arm.body, w)
-            },
-            None => {
-                let bt = check_expr(mut st, cx, inside, arm.body)
-                st.unify_at(arm.body.span, result, bt)
-            },
-        }
+        check_arm(mut st, cx, inside, form, arm, want, result)
     }
     // an arm, or an alternative in one, that the unguarded arms before it
     // already cover can never run (not looked for after an error in the
     // arms, whose patterns may then not fit their type)
     if st.error_count() == errors_before {
+        match (form, arms) {
+            (Condition(_) | LetElse, [arm, ..]) => {
+                // the arm for the rest was made up: say so of the pattern
+                if !exhaust.useful(cx, st.subst, true, [[arm.pat]], [{ arm.pat with desc: PWild }], [scrutinee]) {
+                    let (message, note) = if form == LetElse {
+                        ("this pattern always matches, so the `else` never runs", "leave the `else` out")
+                    } else {
+                        ("this pattern always matches, so the `let` decides nothing here", "to name a value, use a `let` statement")
+                    }
+                    st.report(diag.warning("W0002", arm.pat.span, message).note(note))
+                }
+            },
+            _ => {},
+        }
         let mut before: List[List[ast.Pat]] = []
         for arm in arms {
             let alts = exhaust.alternatives(arm.pat)
+            if ast.is_made(arm.pat.span) {
+                continue
+            }
             if !exhaust.useful(cx, st.subst, true, before, [arm.pat], [scrutinee]) {
                 st.report(diag.warning("W0002", arm.pat.span, "this arm can never match: the arms before it cover every value it matches"))
             } else if alts.len() > 1 {
@@ -3352,6 +3512,20 @@ fn check_match(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Expr, arms: Lis
     let unguarded = arms.filter(|a| a.guard.is_none()).map(|a| a.pat)
     let missing = exhaust.missing_arms(cx, st.subst, scrutinee, unguarded)
     if missing.is_empty() {
+        return result
+    }
+    if form == LetOnly {
+        let what = missing.map(|m| "`" + m + "`").join(", ")
+        let mut d = diag.error("E0204", arms[0].pat.span, "this `let` does not cover {what}").note("a `let` whose pattern can fail needs an `else` that leaves the block: `let P = e else \{ return }`")
+        // `let P = if a \{ b } else \{ c }`, with no parentheses around the `if`
+        let is_if = match s.desc {
+            EIf(_, _, Some(_)) | EMatch(_, [_, _]) => cx.text_of(s.span.file).slice(s.span.lo, s.span.lo + 2) == "if",
+            _ => false,
+        }
+        if is_if {
+            d = d.note("the `else` here is the `if`'s; the `let` needs one of its own after it")
+        }
+        st.report(d.fix("add an `else`", { sp with lo: sp.hi }, " else \{ panic(\"unhandled\") }"))
         return result
     }
     // the new arms go on their own lines just above the closing brace
@@ -3859,7 +4033,7 @@ fn check_stmt(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Stmt) -> (Bool, 
             loop_block(mut st, cx, fx, b)
             (false, fx)
         },
-        SLetPat(..) | SForPat(..) => panic("destructuring is expanded when modules load"),
+        SLetPat(..) | SForPat(..) | SLetElse(..) | SWhileLet(..) => panic("destructuring is expanded when modules load"),
         SFor(n, nsp, e, b) => {
             let t = check_expr(mut st, cx, fx, e)
             let el = match st.subst.repr(t) {

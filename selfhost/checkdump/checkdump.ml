@@ -27,7 +27,7 @@ and walk_all es = List.concat_map walk es
 
 and below (e : expr) =
   match e.edesc with
-  | EInt _ | EFloat _ | EBool _ | EUnit | EVar _ -> []
+  | EInt _ | EFloat _ | EBool _ | EUnit | EVar _ | EIfLet _ -> []
   | EStr parts -> List.concat_map (function SPExpr x -> walk x | SPLit _ -> []) parts
   | EList es -> walk_all es
   | EBin (_, a, b) | EPipe (a, b) | EIndex (a, b) | ESafe (a, _, b, _) -> walk a @ walk b
@@ -60,7 +60,7 @@ and stmt s =
   | SReturn e -> walk_opt e
   | SWhile (c, b) | SFor (_, _, c, b) | SForPat (_, c, b) -> walk c @ block b
   | SDefer b -> block b
-  | SBreak | SContinue -> []
+  | SBreak | SContinue | SLetElse _ | SWhileLet _ -> [] (* the last two are expanded when modules load *)
 
 let item_exprs = function
   | IFn d -> (match d.fn_table with Some (_, c) -> walk c | None -> []) @ block d.fn_body
@@ -114,7 +114,7 @@ let () =
   match Package.load path with
   | Error d -> load_diag d
   | Ok pkg -> (
-    let deps = match pkg with Some p -> List.map (fun (d : Package.dep) -> (d.dname, d.dir)) p.deps | None -> [] in
+    let deps = match pkg with Some p -> p.deps | None -> [] in
     let root = match pkg with Some p -> Filename.dirname p.file | None -> Filename.dirname path in
     let roots = match pkg with Some p -> List.map (fun (r, full, _) -> (r, full)) p.embed_roots | None -> [] in
     match Modules.load ~deps ~root ~roots path src with

@@ -4,7 +4,7 @@ let usage =
   {|limen: a small language where I/O needs a capability
 
 usage:
-  limen run FILE [--grant net=HOST[:PORT]|*]... [--grant fs=DIR[:ro]] [--grant listen=HOST:PORT]... [--grant env=NAME|*]... [--grant exec=PROGRAM[ ARGS|ARGS...]|*]... [--grant foreign=LIB[,LIB...]|*]... [--seed N] [--no-sandbox] [-- ARGS...]
+  limen run FILE [--grant net=HOST[:PORT][/udp]|*[/udp]]... [--grant fs=DIR[:ro]] [--grant listen=HOST:PORT[/udp]]... [--grant env=NAME|*]... [--grant exec=PROGRAM[ ARGS|ARGS...]|*]... [--grant foreign=LIB[,LIB...]|*]... [--seed N] [--no-sandbox] [-- ARGS...]
   limen build FILE [-o OUT] [--dev] [--emit-c]
   limen check FILE [--json]
   limen caps FILE [--all] [--json]
@@ -21,6 +21,9 @@ usage:
   limen spec               (print the language specification)
   limen search [WORDS...]  (search the package index, or the one LIMEN_INDEX names)
   limen add NAME[@VERSION] (add a package from the index to limen.toml, with the caps it declares)
+  limen update [NAME[@VERSION]...]  (newer versions of the program's packages)
+  limen remove NAME        (take a package out of limen.toml)
+  limen deps [NAME]        (the program's packages as a tree, or who brings NAME)
   limen index entry [DIR]  (print the index entry for the package's current tag)
 
 Stdout, Stderr, Stdin, Clock, Rand and Signals are always granted. Net, Fs, Listen, Env, Exec and Foreign exist only
@@ -604,8 +607,11 @@ let listed all (i : Check.fn_info) =
        not (List.mem_assoc m !Modules.std_loaded || List.mem_assoc m !Modules.module_pkg))
 
 let cmd_caps file all json =
-  let _, diags, infos = load file in
+  let items, diags, infos = load file in
   if diags <> [] then (report diags; exit 1);
+  let packages = !Modules.packages in
+  let users = Modules.c_users items in
+  let libs (d : Package.dep) = Option.value ~default:[] (List.assoc_opt d.dname users) in
   let infos = List.filter (listed (all || json)) infos in
   let caps_str (i : Check.fn_info) = List.map Types.cap_name i.caps in
   (* a capability held through a struct or enum says where: `Net (via Client.net)` *)
@@ -622,6 +628,11 @@ let cmd_caps file all json =
         (String.concat "," (List.map Diag.jstr i.pure_if))
         (String.concat "," (List.map Diag.jstr (if List.mem Types.Foreign i.caps then i.libs else [])))
     in
+    let strs l = String.concat "," (List.map Diag.jstr l) in
+    let pkg (d : Package.dep) =
+      Printf.sprintf {|{"name":%s,"version":%s,"listed":%b,"from":[%s],"caps":[%s],"libs":[%s]}|} (Diag.jstr d.dname) (Diag.jstr (Package.version_text d))
+        d.listed (strs d.by) (strs d.caps) (strs (libs d))
+    in
     let emb (m, path, size) = Printf.sprintf {|{"module":%s,"path":%s,"bytes":%d}|} (Diag.jstr m) (Diag.jstr path) size in
     print_endline
       ("{\"functions\":[" ^ String.concat "," (List.map one infos) ^ "],\"embed_roots\":["
@@ -629,7 +640,8 @@ let cmd_caps file all json =
       ^ "],\"embeds\":["
       ^ String.concat "," (List.map emb (List.rev !Modules.embedded))
       ^ "],\"grants\":["
-      ^ String.concat "," (List.map Diag.jstr (toml_grants file)) ^ "]}")
+      ^ String.concat "," (List.map Diag.jstr (toml_grants file)) ^ "],\"packages\":["
+      ^ String.concat "," (List.map pkg packages) ^ "]}")
   end
   else begin
     let width = List.fold_left (fun w (i : Check.fn_info) -> max w (String.length i.name)) 0 infos in
@@ -649,7 +661,16 @@ let cmd_caps file all json =
       (fun (m, path, size) -> Printf.printf "embeds %s (%d bytes)%s\n" path size (if m = "" then "" else " in module " ^ m))
       (List.rev !Modules.embedded);
     (* what limen.toml grants the program, narrowing included: `grant exec=git status|log` *)
-    List.iter (fun g -> Printf.printf "grant %s\n" g) (toml_grants file)
+    List.iter (fun g -> Printf.printf "grant %s\n" g) (toml_grants file);
+    (* every package in the program, and what limen.toml lets it take *)
+    List.iter
+      (fun (d : Package.dep) ->
+        Printf.printf "package %s%s%s: %s%s\n" d.dname
+          (match Package.version_text d with "" -> "" | v -> " " ^ v)
+          (if d.listed then "" else Printf.sprintf " (from %s)" (String.concat ", " d.by))
+          (if d.caps = [] then "no capabilities" else String.concat ", " d.caps)
+          (match libs d with [] -> "" | ls -> "; calls C: " ^ String.concat ", " ls))
+      packages
   end
 
 let checked file =
@@ -705,7 +726,18 @@ let cmd_run_native file grant_args prog_args =
 let registry f =
   try f () with Registry.Failed m -> prerr_endline ("limen: " ^ m); exit 1
 
+(* The MCP server sets LIMEN_NEW_SESSION for the limen it runs an agent's
+   program with (src/mcp.ml, selfhost/mcp.lmn): everything started from here
+   is then one process group, which the server stops whole at its time limit.
+   The `limen` a release ships does the same in src/runtime/limen_rt.c. *)
+let new_session () =
+  if Sys.getenv_opt "LIMEN_NEW_SESSION" = Some "1" then begin
+    Unix.putenv "LIMEN_NEW_SESSION" "";
+    try ignore (Unix.setsid ()) with Unix.Unix_error _ -> ()
+  end
+
 let () =
+  new_session ();
   match List.tl (Array.to_list Sys.argv) with
   | [ "check"; file ] as args -> routed args (fun () -> cmd_check file false)
   | ([ "check"; file; "--json" ] | [ "check"; "--json"; file ]) as args -> routed args (fun () -> cmd_check file true)
@@ -724,6 +756,8 @@ let () =
     Lsp.serve ~linter:lsp_linter ()
   | "eval" :: _ as args -> routed args (fun () -> die_usage "eval needs the compiler written in Limen")
   | "lint" :: _ as args -> routed args (fun () -> die_usage "lint needs the compiler written in Limen")
+  | ("update" | "remove" | "deps") :: _ as args ->
+      routed args (fun () -> die_usage (List.hd args ^ " needs the compiler written in Limen"))
   | [ "mcp" ] as args -> routed args Mcp.serve
   | [ "spec" ] as args -> routed args (fun () -> print_string Spec_text.text)
   | "search" :: words as args -> routed args (fun () -> registry (fun () -> Registry.search words))

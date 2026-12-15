@@ -1,0 +1,7 @@
+# two dependencies in one directory: its util.lmn is one module
+[package]
+name = "app"
+
+[dependencies]
+one = { path = "lib" }
+two = { path = "lib" }

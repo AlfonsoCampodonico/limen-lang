@@ -182,6 +182,14 @@ pub fn exprs(b: ast.Block) -> List[ast.Expr] {
     acc
 }
 
+fn cond_exprs(cs: List[ast.Cond], mut acc: List[ast.Expr]) {
+    for c in cs {
+        match c {
+            CLet(_, _, e) | CExpr(e) => expr_exprs(e, mut acc),
+        }
+    }
+}
+
 fn block_exprs(b: ast.Block, mut acc: List[ast.Expr]) {
     for s in b.stmts {
         match s.desc {
@@ -206,6 +214,17 @@ fn block_exprs(b: ast.Block, mut acc: List[ast.Expr]) {
             SForPat(_, e, body) => {
                 expr_exprs(e, mut acc)
                 block_exprs(body, mut acc)
+            },
+            SWhileLet(cs, body) => {
+                cond_exprs(cs, mut acc)
+                block_exprs(body, mut acc)
+            },
+            SLetElse(_, e, other) => {
+                expr_exprs(e, mut acc)
+                match other {
+                    Some(b) => block_exprs(b, mut acc),
+                    None => {},
+                }
             },
             SDefer(body) => block_exprs(body, mut acc),
             SBreak | SContinue => {},
@@ -265,6 +284,11 @@ fn expr_exprs(e: ast.Expr, mut acc: List[ast.Expr]) {
         },
         EIf(c, b, eo) => {
             expr_exprs(c, mut acc)
+            block_exprs(b, mut acc)
+            opt_exprs(eo, mut acc)
+        },
+        EIfLet(cs, b, eo) => {
+            cond_exprs(cs, mut acc)
             block_exprs(b, mut acc)
             opt_exprs(eo, mut acc)
         },

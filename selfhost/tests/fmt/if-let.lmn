@@ -1,0 +1,25 @@
+fn f(o: Option[Int],b:Bool,xs:List[Int])->Int{
+    if let Some(x)=o&&(x>1||b)&&(b&&x<3)&&let [y,..]=xs{return x+y}else if let None=o{return 1}else if b{ return 2 }
+    if ((b||b))&&let Some(x)=(o){
+        return x
+    }
+    if let x = (b && b) && let y = (o |> g) && let Some(z) = (xs.find { |x| x > 1 }) && let P { n } = (P { n: 1 }) && (xs.map { |x| x }) == xs { return 4 }
+    if b && // first
+        let Some(x) = o && // second
+        x > 2 {
+        return x
+    }
+    while   b&&let Some(x)=o{ break }
+    let Some(x)=o else{return 0}
+    let Some(u) = xs.find { |v| v > 3 }
+        else { return 0 }
+    let [a,b2]=xs   else {
+        // why
+        panic("no")
+    }
+    let None = o else { break }
+    let Wrap(n)=w
+    let k = if let Some(x) = o { x } else { 0 }
+    let m = (if let Some(x) = o { x } else { 0 }) + 1
+    x
+}

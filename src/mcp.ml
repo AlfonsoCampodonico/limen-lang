@@ -61,7 +61,7 @@ let analyze src =
   match Package.load file with
   | Error d -> (None, [ d ], [])
   | Ok pkg -> (
-  let deps = match pkg with Some p -> List.map (fun (d : Package.dep) -> (d.dname, d.dir)) p.deps | None -> [] in
+  let deps = match pkg with Some p -> p.deps | None -> [] in
   match Modules.load ~deps file src with
   | [], (_ :: _ as ds) -> (None, ds, [])
   | items, loading ->
@@ -70,7 +70,9 @@ let analyze src =
 
 let truncate s = if String.length s > 65536 then String.sub s 0 65536 ^ "\n[output truncated]" else s
 
-(* Run `limen ARGS` on the source in a fresh directory, with a time limit. *)
+(* Run `limen ARGS` on the source in a fresh directory, with a time limit.
+   LIMEN_NEW_SESSION has that limen start a session of its own, so the whole
+   process group stops with it: the compiler and the program it runs too. *)
 let run_cli args src timeout =
   let dir = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "limen-mcp-%d-%d" (Unix.getpid ()) (Random.bits ())) in
   Unix.mkdir dir 0o700;
@@ -82,14 +84,27 @@ let run_cli args src timeout =
   let devnull = Unix.openfile "/dev/null" [ Unix.O_RDONLY ] 0 in
   let exe = Sys.executable_name in
   let argv = Array.of_list (exe :: args @ [ path ]) in
-  let pid = Unix.create_process exe argv devnull fo fe in
+  let pid = Unix.create_process_env exe argv (Array.append (Unix.environment ()) [| "LIMEN_NEW_SESSION=1" |]) devnull fo fe in
   Unix.close fo; Unix.close fe; Unix.close devnull;
+  (* the group; the process alone if it has not started its session yet *)
+  let stop () = try Unix.kill (-pid) Sys.sigkill with Unix.Unix_error _ -> ( try Unix.kill pid Sys.sigkill with Unix.Unix_error _ -> ()) in
+  (* a signal that ends the server, from the terminal say, does not reach
+     another session: it stops the group first *)
+  let quit n = stop (); Sys.set_signal n Sys.Signal_default; Unix.kill (Unix.getpid ()) n in
+  let before =
+    List.filter_map
+      (fun n ->
+        match Sys.signal n (Sys.Signal_handle quit) with
+        | Sys.Signal_ignore -> Sys.set_signal n Sys.Signal_ignore; None
+        | b -> Some (n, b))
+      [ Sys.sighup; Sys.sigint; Sys.sigterm ]
+  in
   let deadline = Unix.gettimeofday () +. float_of_int timeout in
   let rec wait () =
     match Unix.waitpid [ Unix.WNOHANG ] pid with
     | 0, _ ->
       if Unix.gettimeofday () > deadline then begin
-        (try Unix.kill pid Sys.sigkill with Unix.Unix_error _ -> ());
+        stop ();
         ignore (Unix.waitpid [] pid);
         `Timeout
       end
@@ -98,6 +113,7 @@ let run_cli args src timeout =
     | _, _ -> `Exit 1
   in
   let status = wait () in
+  List.iter (fun (n, b) -> Sys.set_signal n b) before;
   let o = truncate (In_channel.with_open_bin out In_channel.input_all) in
   let e = truncate (In_channel.with_open_bin err In_channel.input_all) in
   List.iter (fun f -> try Sys.remove f with Sys_error _ -> ()) [ path; out; err; Filename.concat dir "main"; Filename.concat dir "main.c" ];
