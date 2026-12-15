@@ -42,8 +42,13 @@ type ctx = {
   mutable chan_tys : ty list; (* element types of channels *)
   mutable dyns : (string * ty * (string * ty list * ty) list) list; (* vtables: C name, boxed type, methods *)
   mutable cell_tys : ty list; (* types of owned locals, which need a drop-through-pointer function *)
+  cell_names : (string, unit) Hashtbl.t;
+  (* the C names of cell_tys: types with the same C name share their function
+     (every closure type is `Clo`), and a lookup here, not a search of
+     cell_tys naming every type again, keeps a large program's cgen linear *)
   mutable cmp_tys : ty list; (* composite types that need a <CName>_cmp order function *)
   mutable sort_tys : ty list; (* list types that need <CName>_sort *)
+  sort_names : (string, unit) Hashtbl.t; (* the C names of sort_tys *)
   mutable hash_tys : ty list; (* composite map key types that need <CName>_hash *)
   mutable csyms : string list; (* C functions that foreign calls name *)
   mutable sql_api : bool; (* limen_sql_run or limen_sql_open is called: emit the table of SQLite functions they use *)
@@ -137,6 +142,11 @@ and ctype c t =
   | TList _ | TMap _ -> cname c t ^ "*"
   | TMut _ -> ctype_mut c t
   | _ -> cname c t (* structs, enums and arrays are C values *)
+
+(* An owned local of type [t] needs its type's drop-through-pointer function. *)
+let add_cell_ty c t =
+  let n = cname c t in
+  if not (Hashtbl.mem c.cell_names n) then (Hashtbl.replace c.cell_names n (); c.cell_tys <- t :: c.cell_tys)
 
 (* ---------- literals ---------- *)
 
@@ -1121,7 +1131,9 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
       ignore (cmp_prefix c el);
       (match el with
        | TInt | TStr | TFloat -> ()
-       | _ -> if not (List.exists (fun u -> cname c u = cname c rt) c.sort_tys) then c.sort_tys <- c.sort_tys @ [ rt ]);
+       | _ ->
+           let n = cname c rt in
+           if not (Hashtbl.mem c.sort_names n) then (Hashtbl.replace c.sort_names n (); c.sort_tys <- rt :: c.sort_tys));
       set (sprintf "%s_sort(%s)" (cname c rt) (arg 0))
     | "list_slice", _ -> set (sprintf "%s_slice(%s, %s, %s)" (cname c rt) (arg 0) (arg 1) (arg 2))
     | "list_take", _ -> set (sprintf "%s_slice(%s, 0, %s)" (cname c rt) (arg 0) (arg 1))
@@ -1332,7 +1344,7 @@ let vol c (v : I.var) = if List.mem v.id c.vols && not v.by_ref then " volatile"
 (* A `mut` parameter has no cleanup: the caller's place owns the value. *)
 let cell_decl c line (v : I.var) on =
   if owns_memory c v.ty && not v.by_ref then begin
-    if not (List.exists (fun t -> cname c t = cname c v.ty) c.cell_tys) then c.cell_tys <- c.cell_tys @ [ v.ty ];
+    add_cell_ty c v.ty;
     line (sprintf "uint8_t%s %s_o = %d;" (vol c v) (var v) (if on then 1 else 0));
     line (sprintf "WCl %s_cl __attribute__((cleanup(w_cl_run))) = { (void*)&%s, (uint8_t*)&%s_o, w_dp_%s };" (var v) (var v) (var v) (cname c v.ty))
   end
@@ -1655,7 +1667,7 @@ and stmt c out ind (s : I.stmt) =
         let k = sprintf "k%d_" sl.sid in
         line (sprintf "  %s %s; uint8_t %s_o = 0;" (ctype c sl.sty) k k);
         if owns_memory c sl.sty then begin
-          if not (List.exists (fun t -> cname c t = cname c sl.sty) c.cell_tys) then c.cell_tys <- c.cell_tys @ [ sl.sty ];
+          add_cell_ty c sl.sty;
           line (sprintf "  WCl %s_cl __attribute__((cleanup(w_cl_run))) = { (void*)&%s, (uint8_t*)&%s_o, w_dp_%s };" k k k (cname c sl.sty))
         end)
       slots;
@@ -2406,7 +2418,7 @@ and cmp_defs c p =
     c.cmp_tys;
   List.iter
     (fun t -> match t with TList e -> p (sprintf "LIMEN_LIST_SORT(%s, %s, %s)" (cname c t) (ctype c e) (cmp_prefix c e)) | _ -> ())
-    c.sort_tys
+    (List.rev c.sort_tys)
 
 (* ---------- program ---------- *)
 
@@ -2415,8 +2427,8 @@ let program (g : Lower.gctx) (prog : I.program) : string =
   Hashtbl.reset flat_memo;
   let c =
     { g; names = Hashtbl.create 32; types = []; lits = Hashtbl.create 32; lit_order = []; boxed = [];
-      envs = Hashtbl.create 16; uniq = []; task_tys = []; inrange = []; chan_tys = []; dyns = []; cell_tys = []; vols = [];
-      cmp_tys = []; sort_tys = []; hash_tys = []; csyms = []; sql_api = false; cstructs = []; cbs = []; kepts = []; bjobs = [];
+      envs = Hashtbl.create 16; uniq = []; task_tys = []; inrange = []; chan_tys = []; dyns = []; cell_tys = []; cell_names = Hashtbl.create 64; vols = [];
+      cmp_tys = []; sort_tys = []; sort_names = Hashtbl.create 16; hash_tys = []; csyms = []; sql_api = false; cstructs = []; cbs = []; kepts = []; bjobs = [];
       pure = Pure.analyse prog; plan = Pure.no_plan (); slotted = [] }
   in
   (* bodies first: this discovers every type and literal *)
@@ -2454,7 +2466,7 @@ let program (g : Lower.gctx) (prog : I.program) : string =
   (* drop-through-pointer functions for owned locals *)
   List.iter
     (fun t -> Buffer.add_string dynbuf (sprintf "static void w_dp_%s(void* p) { %s_drop(*(%s*)p); }\n" (cname c t) (cname c t) (ctype c t)))
-    c.cell_tys;
+    (List.rev c.cell_tys);
   List.iter
     (fun (key, t, ms) ->
       let ct = ctype c t and cn = cname c t in
