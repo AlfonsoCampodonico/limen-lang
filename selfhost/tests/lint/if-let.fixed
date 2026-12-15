@@ -1,0 +1,130 @@
+// L0006: a `match` that `if let` or `let ... else` would say.
+enum Shape {
+    Circle(Float),
+    Rect(Float, Float),
+    Dot,
+}
+
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+enum Place {
+    At(Point),
+    Nowhere,
+}
+
+fn log(mut to: List[Str], s: Str) {
+    to.push(s)
+}
+
+fn arms(mut to: List[Str], o: Option[Int], r: Result[Int, Str], s: Shape, b: Bool) {
+    if let Some(x) = o { log(mut to, "{x}") }
+    if let Err(e) = r {
+            log(mut to, e)
+            if let Circle(r) = s && (r > 1.0 || b) {
+                    log(mut to, "{r}")
+                    log(mut to, "two
+    lines")
+                }
+        }
+    // what is matched needs parentheses, and so does a guard with braces
+    if let Some(x) = (if b { o } else { None }) && x > 1 && b { log(mut to, "big") }
+    if let [x, ..] = [1, 2, 3].filter(|x| x > 1) && [x].any(|y| y == x) { log(mut to, "{x}") }
+    if let [x] = [1, 2].filter(|x| x > 1) && ([x].any { |y| y == x }) { log(mut to, "{x}") }
+    if let Circle(_) | Dot = s { log(mut to, "round") }
+    // a comment inside: reported, not rewritten
+    match o {
+        Some(x) => log(mut to, "{x}"),
+        // nothing to say
+        None => {},
+    }
+}
+
+fn kept(mut to: List[Str], o: Option[Int], n: Int, b: Bool, p: Point) -> Int {
+    // `==`, `if` and `let` say these
+    match b {
+        true => log(mut to, "yes"),
+        false => {},
+    }
+    match n {
+        0 => log(mut to, "zero"),
+        _ => {},
+    }
+    match p {
+        q => log(mut to, "{q.x}"),
+    }
+    // the first arm takes some of what the second would
+    match o {
+        Some(1) => {},
+        Some(x) => log(mut to, "{x}"),
+        None => {},
+    }
+    // both do something, or the other has a value
+    match o {
+        Some(x) => log(mut to, "{x}"),
+        None => log(mut to, "none"),
+    }
+    match o {
+        Some(x) => x,
+        None => 0,
+    }
+}
+
+fn takes(s: Shape, p: Place, o: Option[Int], mut to: List[Str]) -> Float {
+    let Circle(r) = s else {
+        log(mut to, "not round")
+        return 0.0
+    }
+    let At(Point { y, .. }) = p else { panic("nowhere") }
+    let At(Point { x: left, .. }) = p else { panic("nowhere") }
+    for _ in 0..<2 {
+        let [only] = [y, left] else {
+            // not one
+            continue
+        }
+        log(mut to, "{only}")
+    }
+    // a comment that would be lost, `Some(x)` alone, and an arm that stays
+    let a = match p {
+        At(Point { x, .. }) => x,
+        // no
+        Nowhere => {
+            return 1.0
+        },
+    }
+    let b = match o {
+        Some(x) => x,
+        None => {
+            return 2.0
+        },
+    }
+    let c = match p {
+        At(Point { x, .. }) => x,
+        Nowhere => 0,
+    }
+    r + (a + b + c).to_float()
+}
+
+// the names `let ... else` binds, in the pattern only
+fn names(o: Option[(Int, Int)], p: Place, x: Int) -> Int {
+    let Some((_unused, b)) = o else { return x }
+    let At(Point { x: again, y: _y }) = p else { return b }
+    let At(Point { x: _x, .. }) = p else { return again }
+    if let Some((c, d)) = o && let Some((c, _)) = Some((c, d)) {
+        return c
+    }
+    while let Some((_e, _)) = o {
+        break
+    }
+    0
+}
+
+fn main(root: Root) {
+    let mut to: List[Str] = []
+    arms(mut to, Some(2), Err("e"), Circle(2.0), true)
+    let n = kept(mut to, None, 0, true, Point { x: 1, y: 2 })
+    let f = takes(Rect(1.0, 2.0), Nowhere, None, mut to)
+    root.stdout.print("{to} {n} {f} {names(None, Nowhere, 1)}")
+}

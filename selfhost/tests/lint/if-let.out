@@ -1,0 +1,135 @@
+warning[L0006]: this `match` is what `if let` says
+  --> if-let.lmn:23:5
+    |
+ 23 |     match o {
+    |     ^^^^^
+  = help: write `if let Some(x) = o { ... }`
+
+warning[L0006]: this `match` is what `if let` says
+  --> if-let.lmn:27:5
+    |
+ 27 |     match r {
+    |     ^^^^^
+  = help: write `if let Err(e) = r { ... }`
+
+warning[L0006]: this `match` is what `if let` says
+  --> if-let.lmn:31:13
+    |
+ 31 |             match s {
+    |             ^^^^^
+  = help: write `if let Circle(r) = s && (r > 1.0 || b) { ... }`
+
+warning[L0005]: `r` shadows the `r` of line 22, and is not made from it
+  --> if-let.lmn:32:24
+    |
+ 32 |                 Circle(r) if r > 1.0 || b => {
+    |                        ^
+  = note: give it a name of its own; `_r` says the shadowing is meant
+
+warning[L0006]: this `match` is what `if let` says
+  --> if-let.lmn:42:5
+    |
+ 42 |     match if b { o } else { None } {
+    |     ^^^^^
+  = help: write `if let Some(x) = (if b { o } else { None }) && x > 1 && b { ... }`
+
+warning[L0006]: this `match` is what `if let` says
+  --> if-let.lmn:46:5
+    |
+ 46 |     match [1, 2, 3].filter(|x| x > 1) {
+    |     ^^^^^
+  = help: write `if let [x, ..] = [1, 2, 3].filter(|x| x > 1) && [x].any(|y| y == x) { ... }`
+
+warning[L0006]: this `match` is what `if let` says
+  --> if-let.lmn:50:5
+    |
+ 50 |     match [1, 2].filter(|x| x > 1) {
+    |     ^^^^^
+  = help: write `if let [x] = [1, 2].filter(|x| x > 1) && ([x].any { |y| y == x }) { ... }`
+
+warning[L0006]: this `match` is what `if let` says
+  --> if-let.lmn:54:5
+    |
+ 54 |     match s {
+    |     ^^^^^
+  = help: write `if let Circle(_) | Dot = s { ... }`
+
+warning[L0006]: this `match` is what `if let` says
+  --> if-let.lmn:59:5
+    |
+ 59 |     match o {
+    |     ^^^^^
+  = note: write `if let Some(x) = ...`, with no arm for `None`
+
+warning[L0006]: this `match` is what `let ... else` says
+  --> if-let.lmn:97:13
+    |
+ 97 |     let r = match s {
+    |             ^^^^^
+  = help: write `let Circle(r) = s else { ... }`
+
+warning[L0006]: this `match` is what `let ... else` says
+  --> if-let.lmn:104:13
+     |
+ 104 |     let y = match p {
+     |             ^^^^^
+  = help: write `let At(Point { y, .. }) = p else { ... }`
+
+warning[L0006]: this `match` is what `let ... else` says
+  --> if-let.lmn:108:16
+     |
+ 108 |     let left = match p {
+     |                ^^^^^
+  = help: write `let At(Point { x: left, .. }) = p else { ... }`
+
+warning[L0006]: this `match` is what `let ... else` says
+  --> if-let.lmn:113:20
+     |
+ 113 |         let only = match [y, left] {
+     |                    ^^^^^
+  = help: write `let [only] = [y, left] else { ... }`
+
+warning[L0006]: this `match` is what `let ... else` says
+  --> if-let.lmn:123:13
+     |
+ 123 |     let a = match p {
+     |             ^^^^^
+  = note: write `let PATTERN = ... else { ... }`
+
+warning[L0001]: `unused` is never used
+  --> if-let.lmn:145:15
+     |
+ 145 |     let Some((unused, b)) = o else { return x }
+     |               ^^^^^^
+  = help: name it `_unused`, or remove it
+
+warning[L0001]: `y` is never used
+  --> if-let.lmn:146:30
+     |
+ 146 |     let At(Point { x: again, y }) = p else { return b }
+     |                              ^
+  = help: write `y: _y`, or `..` for the fields left out
+
+warning[L0001]: `x` is never used
+  --> if-let.lmn:147:20
+     |
+ 147 |     let At(Point { x, .. }) = p else { return again }
+     |                    ^
+  = help: write `x: _x`, or `..` for the fields left out
+
+warning[L0005]: `x` shadows the `x` of line 144, and is not made from it
+  --> if-let.lmn:147:20
+     |
+ 147 |     let At(Point { x, .. }) = p else { return again }
+     |                    ^
+  = note: give it a name of its own; `_x` says the shadowing is meant
+
+warning[L0001]: `e` is never used
+  --> if-let.lmn:151:21
+     |
+ 151 |     while let Some((e, _)) = o {
+     |                     ^
+  = help: name it `_e`, or remove it
+
+19 warnings
+exit 1
