@@ -20,19 +20,19 @@ use types
 
 pub struct Checked {
     // the program's own items, rewritten
-    items: List[ast.Item],
+    pub items: List[ast.Item],
     // sorted by position, each once
-    diags: List[diag.Diag],
+    pub diags: List[diag.Diag],
     // what was learned of every expression
-    state: env.State,
+    pub state: env.State,
     // what each of the program's functions can do
-    infos: List[FnInfo],
+    pub infos: List[FnInfo],
     // the declarations, for the backend: interfaces' methods, fields,
     // variants
-    cx: env.Cx,
+    pub cx: env.Cx,
     // the items every program gets (selfhost/prelude.lmn), rewritten: the
     // backend compiles those the program uses
-    prelude: List[ast.Item],
+    pub prelude: List[ast.Item],
 }
 
 // What `limen caps` reports of a function: the capabilities its
@@ -41,27 +41,27 @@ pub struct Checked {
 // it calls). The package checks (selfhost/caps.lmn) hold a dependency to
 // the capabilities its limen.toml line grants.
 pub struct FnInfo {
-    name: Str,
-    span: ast.Span,
-    caps: List[Str],
+    pub name: Str,
+    pub span: ast.Span,
+    pub caps: List[Str],
     // for each capability no parameter's type writes, the path through the
     // struct or enum that holds it, `Client.net`
-    via: List[(Str, Str)],
-    callbacks: Bool,
+    pub via: List[(Str, Str)],
+    pub callbacks: Bool,
     // the path to the function a parameter holds through a field,
     // `Handlers.on_get`
-    callbacks_via: Option[Str],
+    pub callbacks_via: Option[Str],
     // it takes a channel, Atomic or Shared: state tasks share, so it is not
     // pure
-    shares: Bool,
+    pub shares: Bool,
     // the C libraries it reaches with a Foreign: its own when it is a
     // foreign function, and those of the functions it uses that take a
     // Foreign, sorted
-    libs: List[Str],
+    pub libs: List[Str],
     // its parameters of function type, when it only calls them or passes
     // them on to a function that is pure if they are: it is pure when the
     // functions it is given are
-    pure_if: List[Str],
+    pub pure_if: List[Str],
 }
 
 // A function and its signature.
@@ -82,23 +82,59 @@ struct Decls {
     extents: List[(Int, Int, Int)],
 }
 
+// Fill in `cx.makers`: `pub fn new() -> T`, or a Result or Option of one, in
+// T's module.
+fn makers(mut cx: env.Cx, items: List[ast.Item]) {
+    let mut declared: Map[Str, Int] = map()
+    for i in items {
+        match i {
+            IStruct(s) => {
+                declared[s.name] = s.span.file
+            },
+            _ => {},
+        }
+    }
+    for i in items {
+        let (d, ret) = match i {
+            IFn(d) if d.public && d.test.is_none() && !d.name.contains(":") && !d.name.contains("$") => match d.ret.map(|t| t.desc) {
+                Some(TyName("Option" | "Result", [t, ..])) => (d, t.desc),
+                Some(t) => (d, t),
+                None => {
+                    continue
+                },
+            },
+            _ => {
+                continue
+            },
+        }
+        match ret {
+            TyName(n, _) if declared.get(n) == Some(d.span.file) => {
+                let call = d.name + if d.params.is_empty() { "()" } else { "(...)" }
+                cx.makers[n] = (cx.makers.get(n) ?? []) + [call]
+            },
+            _ => {},
+        }
+    }
+}
+
 // `items` are the loaded program's items, `files` its files, `next_id` the
 // first id free for new expressions, `methods` the text of
-// src/std/methods.lmn, `forwarders` the methods struct embedding added.
-pub fn check_program(items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str]) -> Checked {
-    check_program_timed(None, "check", items, files, next_id, methods, forwarders)
+// src/std/methods.lmn, `forwarders` the methods struct embedding added,
+// `outside` the modules of the program's dependencies.
+pub fn check_program(items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str]) -> Checked {
+    check_program_timed(None, "check", items, files, next_id, methods, forwarders, outside)
 }
 
 // `check_program`, saying how long its phases took when there is a Timer
 // (selfhost/phases.lmn): `name` is `check`, or `recheck` for the second
 // check of a program.
-pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str]) -> Checked {
+pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str]) -> Checked {
     let t0 = phases.now(tm)
     let prelude_file = files.len()
     let methods_file = prelude_file + 1
     let files = files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }]
     let (pre, next_id) = prelude.items(prelude_file, methods, methods_file, next_id)
-    let mut cx = env.empty_cx(files, prelude_file, methods_file, forwarders)
+    let mut cx = env.empty_cx(files, prelude_file, methods_file, forwarders, outside)
     let builtin_items = pre.filter(|i| item_file(i) == methods_file)
     for tn in ["Int", "Float", "Bool", "Str", "Bytes", "List", "Map", "Option", "Result", "IoError"] {
         cx.builtin_names[tn] = prelude.method_names(builtin_items, tn)
@@ -124,6 +160,7 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
             IType(_) => {},
         }
     }
+    makers(mut cx, items)
     let mut st = env.start(next_id)
     let extents = items.flat_map(|i| match i {
         IFn(d) => [(d.span.file, d.span.lo, d.span.hi.max(d.body.span.hi))],
@@ -489,6 +526,7 @@ fn shape_refused(mut st: env.State, n: Str, sp: ast.Span, what: Str, lacks: List
             _ => {
                 let note = match lack {
                     deriving.Underived(t) => "`{t}` has no `@derive(shape)`",
+                    deriving.Private(t, f) => "field `{f}` of `{t}` is private: a shape reads and builds every field, which only the module that declares the type may",
                     deriving.Hopeless(t) => "`{deriving.show_ty(t)}` has no shape: a shape is data, and a function, a capability, a channel, an array, a `dyn` value, `()` and a tuple of more than four items have none",
                     _ => "`{deriving.show_ty(te)}` has no shape",
                 }
@@ -1512,7 +1550,7 @@ fn check_pending(cx: env.Cx, mut st: env.State, mut ds: Decls) {
                 }
                 "{shown} cannot be a map key: keys are Int, Str, Bytes, Bool, and tuples, structs and enums of them"
             }),
-            _ => checker.satisfies(mut st, cx, p.ty, p.bound),
+            _ => checker.satisfies(mut st, cx, p.span.file, p.ty, p.bound),
         }
         match why {
             Some(why) => {

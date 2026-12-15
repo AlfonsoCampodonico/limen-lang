@@ -1,7 +1,7 @@
 @derive(default, show)
 pub struct Size {
-    w: Int,
-    h: Int,
+    pub w: Int,
+    pub h: Int,
 }
 
 @derive(default, show, eq)

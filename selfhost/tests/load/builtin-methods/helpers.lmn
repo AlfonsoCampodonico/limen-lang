@@ -7,7 +7,7 @@ fn head[T](self: List[T]) -> Option[T] {
 }
 
 pub struct Q {
-    y: Int,
+    pub y: Int,
 }
 
 fn norm(self: Q) -> Int {

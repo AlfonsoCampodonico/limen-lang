@@ -40,9 +40,9 @@ pub struct Regex {
 }
 
 pub struct Match {
-    text: Str,                   // the matched text
-    start: Int,                  // byte offsets in the searched text
-    end: Int,
+    pub text: Str,                   // the matched text
+    pub start: Int,                  // byte offsets in the searched text
+    pub end: Int,
     groups: List[Option[Str]],   // index 0 is the whole match, then each group; None if it did not take part
     names: List[Str],
 }

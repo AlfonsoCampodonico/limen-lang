@@ -26,22 +26,22 @@ pub enum Short {
 }
 
 pub struct Occ {
-    key: Str,
-    name: Str,
-    span: ast.Span,
-    def: Bool,
-    short: Short,
+    pub key: Str,
+    pub name: Str,
+    pub span: ast.Span,
+    pub def: Bool,
+    pub short: Short,
 }
 
 // What the index reads: the files (spans name them by number), what the
 // checker learned of each expression, and where aliases were written.
 pub struct Program {
-    files: List[diag.Source],
-    state: env.State,
+    pub files: List[diag.Source],
+    pub state: env.State,
     // the program's items, rewritten by the checker, without the methods
     // struct embedding added
-    items: List[ast.Item],
-    alias_uses: List[(Str, ast.Span)],
+    pub items: List[ast.Item],
+    pub alias_uses: List[(Str, ast.Span)],
 }
 
 fn is_ident_byte(c: Int) -> Bool {
@@ -755,8 +755,8 @@ fn valid_ident(s: Str) -> Bool {
 }
 
 pub struct Edit {
-    at: ast.Span,
-    replacement: Str,
+    pub at: ast.Span,
+    pub replacement: Str,
 }
 
 // What `o` becomes when its symbol is renamed to `nw`.
@@ -793,8 +793,8 @@ fn new_position(edits: List[Edit], o: Occ) -> Int {
 // A program checked again: its index's input, or None when it did not
 // load, and its diagnostics.
 pub struct Reloaded {
-    program: Option[Program],
-    diags: List[diag.Diag],
+    pub program: Option[Program],
+    pub diags: List[diag.Diag],
 }
 
 // Rename the symbol at `off` in `file` to `nw`: the edits of each file, by

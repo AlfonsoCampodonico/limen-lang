@@ -1113,6 +1113,7 @@ let load ?cache:c ?(deps : Package.dep list = []) ?root ?roots path src : item l
         in
         let all = main :: List.sort (fun a b -> compare a.mname b.mname) (List.of_seq (Hashtbl.to_seq_values named)) in
         module_pkg := List.filter_map (fun m -> Option.map (fun p -> (m.mname, p)) m.mpkg) all;
+        Check.outside := List.map fst !module_pkg;
         std_loaded := List.filter_map (fun m -> if is_std m then Some (m.mname, std_name m) else None) all;
         let items =
           List.concat_map

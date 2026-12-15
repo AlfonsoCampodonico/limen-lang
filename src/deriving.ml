@@ -42,6 +42,7 @@ type lack =
   | Never of ty_expr (* a function, a capability, a channel, an array, a `dyn` value, a type of the prelude *)
   | Broken (* a type whose own `@derive` cannot be written, reported there *)
   | Again of string (* `shape`: the type holds this type, which holds it *)
+  | Private of string * string (* `shape`: a struct, and its field private to another module than the one that asks *)
 
 (* The function `default()` calls for type [n]: `default$Config`, in the
    type's module (`shapes.default$Config`). *)
@@ -134,7 +135,8 @@ let rec fresh name taken = if List.mem name taken then fresh (name ^ "_") taken 
    `@derive(shape)` wrote, every node at [sp]. [params] are the type
    parameters in scope, each with the variable that holds its shape, and
    [seen] the types this one is part of: a type that holds itself has no
-   shape (`Again`). *)
+   shape (`Again`). The file of [sp] is the one that asks: a shape reads
+   and builds every field, so it must be able to name them (`Private`). *)
 let rec shape_of ?(seen = []) t ~q ~params sp (ty : ty_expr) : (expr, lack) result =
   let ex d = { edesc = d; espan = sp; ety = Types.TErr; einst = []; ecallee = None } in
   let call f args = ex (ECall (ex (EVar f), args)) in
@@ -143,14 +145,17 @@ let rec shape_of ?(seen = []) t ~q ~params sp (ty : ty_expr) : (expr, lack) resu
     | a :: rest -> ( match shape_of ~seen t ~q ~params sp a with Error l -> Error l | Ok e -> Result.map (fun es -> e :: es) (all rest))
   in
   (* a struct or an enum with `@derive(shape)`, whose parts lack [lacks] *)
-  let derived n args lacks =
+  let derived n args hidden lacks =
     if List.mem n seen then Error (Again n)
     else
       let lacks = lacks () in
-      match (List.find_map (function _, _, Again m -> Some m | _ -> None) lacks, lacks) with
-      | Some m, _ -> Error (Again m)
-      | None, _ :: _ -> Error Broken
-      | None, [] -> Result.map (call (shape_name n)) (all args)
+      let first f = List.find_map (fun (_, _, l) -> f l) lacks in
+      match (first (function Again m -> Some m | _ -> None), hidden, first (function Private (m, f) -> Some (m, f) | _ -> None), lacks) with
+      | Some m, _, _, _ -> Error (Again m)
+      | None, Some (f, _, _), _, _ -> Error (Private (n, f))
+      | None, None, Some (m, f), _ -> Error (Private (m, f))
+      | None, None, None, _ :: _ -> Error Broken
+      | None, None, None, [] -> Result.map (call (shape_name n)) (all args)
   in
   match ty.tdesc with
   | TyName (n, []) when List.mem_assoc n params -> Ok (ex (EVar (List.assoc n params)))
@@ -162,8 +167,8 @@ let rec shape_of ?(seen = []) t ~q ~params sp (ty : ty_expr) : (expr, lack) resu
   | TyName (n, _) when is_tuple_name n -> Error (Never ty)
   | TyName (n, args) -> (
     match (Hashtbl.find_opt t.structs n, Hashtbl.find_opt t.enums n) with
-    | Some s, _ when has "shape" s.st_derive -> derived n args (fun () -> shapeless_fields ~seen:(n :: seen) t s sp)
-    | _, Some e when has "shape" e.en_derive -> if e.en_variants = [] then Error Broken else derived n args (fun () -> shapeless_variants ~seen:(n :: seen) t e sp)
+    | Some s, _ when has "shape" s.st_derive -> derived n args (List.find_opt (fun (f, _, _) -> not (Embed.shows s sp.Span.file f)) s.st_fields) (fun () -> shapeless_fields ~seen:(n :: seen) t s sp)
+    | _, Some e when has "shape" e.en_derive -> if e.en_variants = [] then Error Broken else derived n args None (fun () -> shapeless_variants ~seen:(n :: seen) t e sp)
     | Some { st_span; _ }, _ | _, Some { en_span = st_span; _ } -> if st_span.file = Prelude.file then Error (Never ty) else Error (Underived n)
     | None, None -> Error (Never ty))
   | TyUnit | TyFn _ | TyInt _ | TyMut _ -> Error (Never ty)

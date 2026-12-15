@@ -8,13 +8,13 @@ use http
 use protobuf
 
 pub struct Ping {
-    @field(1) id: Int,
-    @field(2) note: Option[Str],
+    @field(1) pub id: Int,
+    @field(2) pub note: Option[Str],
 }
 
 pub struct Pong {
-    @field(1) id: Int,
-    @field(3) tags: List[Str],
+    @field(1) pub id: Int,
+    @field(3) pub tags: List[Str],
 }
 
 pub enum Mood {
@@ -23,7 +23,7 @@ pub enum Mood {
 }
 
 pub struct Moods {
-    @field(1) moods: List[Mood],
+    @field(1) pub moods: List[Mood],
 }
 
 fn show(r: Result[Pong, grpc.Status]) -> Str {

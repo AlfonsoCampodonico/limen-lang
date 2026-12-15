@@ -55,10 +55,10 @@ pub fn key(span: ast.Span) -> Str {
 // (selfhost/stamp.lmn) keeps these, and reads each again to see whether
 // it still finds the same.
 pub struct Call {
-    key: Str,
-    name: Str,
-    path: Str,
-    found: Found,
+    pub key: Str,
+    pub name: Str,
+    pub path: Str,
+    pub found: Found,
 }
 
 // Each embed call in `items`, read, in the order met. `file` is the path

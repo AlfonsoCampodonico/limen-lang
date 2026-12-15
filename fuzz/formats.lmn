@@ -219,8 +219,8 @@ fn check_codes(r: Report, rand: Rand, s: Str) -> Int {
     }
     match uuid.parse(s) {
         Ok(u) => {
-            if u.bytes.len() != 16 || uuid.parse(u.to_str()) != Ok(u) {
-                bad = bad + problem(r, "UUID", s, "{u.bytes} printed {u.to_str()}")
+            if u.to_bytes().len() != 16 || uuid.parse(u.to_str()) != Ok(u) {
+                bad = bad + problem(r, "UUID", s, "{u.to_bytes()} printed {u.to_str()}")
             }
         },
         Err(_) => (),

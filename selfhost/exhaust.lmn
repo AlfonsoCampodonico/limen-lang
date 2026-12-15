@@ -92,25 +92,63 @@ pub fn alternatives(p: ast.Pat) -> List[ast.Pat] {
     }
 }
 
+// ---------- enums that may gain variants ----------
+
+// Whether enum `n` may have variants that a `match` in `file` cannot name:
+// it ends with `..` and another module declares it. `file` is -1 to leave
+// such variants out: there are none to see in what the compiler wrote.
+fn may_gain(cx: env.Cx, file: Int, n: Str) -> Bool {
+    match cx.enums.get(n) {
+        Some(e) => file >= 0 && e.grows.is_some() && e.span.file != file,
+        None => false,
+    }
+}
+
+// The first enum inside `t` that `may_gain`.
+pub fn gains_inside(cx: env.Cx, s: types.Subst, file: Int, t: types.Ty, mut seen: Map[Str, Bool]) -> Option[Str] {
+    let held = match s.repr(t) {
+        TNamed(n, _) if may_gain(cx, file, n) => {
+            return Some(n)
+        },
+        TNamed(n, args) if ast.is_tuple_name(n) => args,
+        TNamed(n, args) if !seen.contains(n) => {
+            seen[n] = true
+            args + (cx.sfields.get(n) ?? []).map(|f| f.1) + (cx.variants.get(n) ?? []).flat_map(|v| v.1)
+        },
+        TList(a) => [a],
+        _ => [],
+    }
+    for u in held {
+        match gains_inside(cx, s, file, u, mut seen) {
+            Some(n) => {
+                return Some(n)
+            },
+            None => {},
+        }
+    }
+    None
+}
+
 // ---------- missing arms ----------
 
 // The patterns still unmatched, as source text. Single-field payloads are
-// checked recursively; multi-field payloads only need one arm each.
-pub fn missing_arms(cx: env.Cx, s: types.Subst, t: types.Ty, pats: List[ast.Pat]) -> List[Str] {
+// checked recursively; multi-field payloads only need one arm each. `file`
+// is where the `match` is (`may_gain`).
+pub fn missing_arms(cx: env.Cx, s: types.Subst, file: Int, t: types.Ty, pats: List[ast.Pat]) -> List[Str] {
     let pats = pats.flat_map(flat)
     if pats.any(irrefutable) {
         return []
     }
     let underscores = |n: Int| (0..<n).map(|_| "_").join(", ")
     match s.repr(t) {
-        TNamed(n, _) if ast.is_tuple_name(n) || cx.sfields.contains(n) => if exhaustive(cx, s, pats.map(|p| [p]), [t]) { [] } else { ["_"] },
+        TNamed(n, _) if ast.is_tuple_name(n) || cx.sfields.contains(n) => if exhaustive(cx, s, file, pats.map(|p| [p]), [t]) { [] } else { ["_"] },
         TBool => [true, false].filter(|b| !pats.any(|p| p.desc == PBool(b))).map(|b| "{b}"),
         TList(el) => {
             // the lengths not covered: `[]`, `[_]`, ..., and `[_, .., ]`
             // for the longer ones
             let rows = pats.map(|p| [p])
             let m = list_longest(rows)
-            (0..<m + 2).filter(|l| !exhaustive(cx, s, list_rows(l, rows), (0..<l).map(|_| el))).map(|l| {
+            (0..<m + 2).filter(|l| !exhaustive(cx, s, file, list_rows(l, rows), (0..<l).map(|_| el))).map(|l| {
                 let items = (0..<l).map(|_| "_") + (if l > m { [".."] } else { [] })
                 "[" + items.join(", ") + "]"
             })
@@ -118,7 +156,7 @@ pub fn missing_arms(cx: env.Cx, s: types.Subst, t: types.Ty, pats: List[ast.Pat]
         TNamed(n, args) if cx.variants.contains(n) => {
             let gen = cx.enums.get(n).map(|e| e.generics) ?? []
             let env = gen.zip(args)
-            (cx.variants.get(n) ?? []).flat_map(|vp| {
+            let named = (cx.variants.get(n) ?? []).flat_map(|vp| {
                 let v = vp.0
                 let payload = vp.1
                 let rows = pats.flat_map(|p| match p.desc {
@@ -137,11 +175,12 @@ pub fn missing_arms(cx: env.Cx, s: types.Subst, t: types.Ty, pats: List[ast.Pat]
                             [p] => [p],
                             _ => [],
                         })
-                        missing_arms(cx, s, s.subst(env, pt), inner).map(|x| "{v}({x})")
+                        missing_arms(cx, s, file, s.subst(env, pt), inner).map(|x| "{v}({x})")
                     },
-                    _ => if exhaustive(cx, s, rows, payload.map(|p| s.subst(env, p))) { [] } else { ["{v}({underscores(payload.len())})"] },
+                    _ => if exhaustive(cx, s, file, rows, payload.map(|p| s.subst(env, p))) { [] } else { ["{v}({underscores(payload.len())})"] },
                 }
             })
+            if may_gain(cx, file, n) { named + ["_"] } else { named }
         },
         TErr | TVar(_) => [],
         _ => ["_"],
@@ -203,13 +242,13 @@ fn expand_heads(rows: List[List[ast.Pat]]) -> List[List[ast.Pat]] {
 }
 
 // Do the rows of patterns cover every value of the column types?
-pub fn exhaustive(cx: env.Cx, s: types.Subst, rows: List[List[ast.Pat]], tys: List[types.Ty]) -> Bool {
-    !useful(cx, s, false, rows, wilds(tys.len()), tys)
+pub fn exhaustive(cx: env.Cx, s: types.Subst, file: Int, rows: List[List[ast.Pat]], tys: List[types.Ty]) -> Bool {
+    !useful(cx, s, file, false, rows, wilds(tys.len()), tys)
 }
 
 // Does the row of patterns `q` match some value that none of `rows` does?
 // `unknown` is the answer where a type is not known (after an error).
-pub fn useful(cx: env.Cx, s: types.Subst, unknown: Bool, rows: List[List[ast.Pat]], q: List[ast.Pat], tys: List[types.Ty]) -> Bool {
+pub fn useful(cx: env.Cx, s: types.Subst, file: Int, unknown: Bool, rows: List[List[ast.Pat]], q: List[ast.Pat], tys: List[types.Ty]) -> Bool {
     let (qh, qr, t, rest_tys) = match (q, tys) {
         ([qh, ..qr], [t, ..rest_tys]) => (qh, qr, t, rest_tys),
         _ => {
@@ -231,10 +270,10 @@ pub fn useful(cx: env.Cx, s: types.Subst, unknown: Bool, rows: List[List[ast.Pat
     let go = |matches: fn(ast.Pat) -> Option[List[ast.Pat]], args: List[types.Ty]| {
         let n = args.len()
         if is_wild(qh) {
-            useful(cx, s, unknown, special(matches, n), wilds(n) + qr, args + rest_tys)
+            useful(cx, s, file, unknown, special(matches, n), wilds(n) + qr, args + rest_tys)
         } else {
             match matches(qh) {
-                Some(ps) if ps.len() == n => useful(cx, s, unknown, special(matches, n), ps + qr, args + rest_tys),
+                Some(ps) if ps.len() == n => useful(cx, s, file, unknown, special(matches, n), ps + qr, args + rest_tys),
                 _ => unknown,
             }
         }
@@ -243,7 +282,7 @@ pub fn useful(cx: env.Cx, s: types.Subst, unknown: Bool, rows: List[List[ast.Pat
     // start with `_` decide, since some value has a constructor no other
     // row matches (this also keeps a recursive type from being unfolded
     // forever)
-    let default = || useful(cx, s, unknown, rows.flat_map(|row| match row {
+    let default = || useful(cx, s, file, unknown, rows.flat_map(|row| match row {
         [p, ..r] if is_wild(p) => [r],
         _ => [],
     }), qr, rest_tys)
@@ -253,10 +292,10 @@ pub fn useful(cx: env.Cx, s: types.Subst, unknown: Bool, rows: List[List[ast.Pat
     })
     match qh.desc {
         POr(alts) => {
-            return alts.any(|a| useful(cx, s, unknown, rows, [a] + qr, tys))
+            return alts.any(|a| useful(cx, s, file, unknown, rows, [a] + qr, tys))
         },
         PAs(q, _, _) => {
-            return useful(cx, s, unknown, rows, [q] + qr, tys)
+            return useful(cx, s, file, unknown, rows, [q] + qr, tys)
         },
         _ => {},
     }
@@ -302,7 +341,8 @@ pub fn useful(cx: env.Cx, s: types.Subst, unknown: Bool, rows: List[List[ast.Pat
                     Some(x) => one(x.0, x.1),
                     None => unknown,
                 },
-                _ if is_wild(qh) => if vs.all(|x| named(x.0)) { vs.any(|x| one(x.0, x.1)) } else { default() },
+                // a variant the enum may gain is one no row names
+                _ if is_wild(qh) => if vs.all(|x| named(x.0)) && !may_gain(cx, file, n) { vs.any(|x| one(x.0, x.1)) } else { default() },
                 _ => unknown,
             }
         },
@@ -314,14 +354,14 @@ pub fn useful(cx: env.Cx, s: types.Subst, unknown: Bool, rows: List[List[ast.Pat
                 // the lengths up to the longest pattern, and one past it
                 // for all the longer ones
                 if lengths.all(|l| heads.any(|p| list_items(l, p).is_some())) {
-                    lengths.any(|l| useful(cx, s, unknown, list_rows(l, rows), wilds(l) + qr, items_of(l) + rest_tys))
+                    lengths.any(|l| useful(cx, s, file, unknown, list_rows(l, rows), wilds(l) + qr, items_of(l) + rest_tys))
                 } else {
                     default()
                 }
             } else {
                 match qh.desc {
                     PList(_) => lengths.any(|l| match list_items(l, qh) {
-                        Some(items) => useful(cx, s, unknown, list_rows(l, rows), items + qr, items_of(l) + rest_tys),
+                        Some(items) => useful(cx, s, file, unknown, list_rows(l, rows), items + qr, items_of(l) + rest_tys),
                         None => false,
                     }),
                     _ => unknown,
@@ -331,7 +371,7 @@ pub fn useful(cx: env.Cx, s: types.Subst, unknown: Bool, rows: List[List[ast.Pat
         TErr | TVar(_) => unknown,
         // Int, Str, Float and the like: literals never cover the type
         _ => match qh.desc {
-            PInt(_) | PStr(_) | PBool(_) => useful(cx, s, unknown, rows.flat_map(|row| match row {
+            PInt(_) | PStr(_) | PBool(_) => useful(cx, s, file, unknown, rows.flat_map(|row| match row {
                 [p, ..r] if is_wild(p) || p.desc == qh.desc => [r],
                 _ => [],
             }), qr, rest_tys),

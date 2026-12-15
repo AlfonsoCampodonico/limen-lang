@@ -20,8 +20,8 @@ pub enum Node {
 
 // One entry of a mapping.
 pub struct Pair {
-    key: Node,
-    value: Node,
+    pub key: Node,
+    pub value: Node,
 }
 
 // The one document in `s`: `Null` for a stream with none, an error for

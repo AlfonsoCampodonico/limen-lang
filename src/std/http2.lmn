@@ -53,10 +53,11 @@ foreign "limen" {
 // A response: its status, its headers (names in lower case, as HTTP/2 sends
 // them), its body, and the header fields that came after the body.
 pub struct Response {
-    status: Int,
-    headers: List[http.Header],
-    body: Bytes,
-    trailers: List[http.Header],
+    pub status: Int,
+    pub headers: List[http.Header],
+    pub body: Bytes,
+    pub trailers: List[http.Header],
+    ..
 }
 
 // The value of a header, by its name in any case.
@@ -1126,18 +1127,24 @@ fn join(frames: List[Bytes]) -> Str {
 // apart. `body` and `trailers` are empty in a `Call`'s request, whose body
 // is read with `read` or `body`.
 pub struct Request {
-    method: Str,
-    path: Str,
-    scheme: Str,
-    authority: Str,
-    headers: List[http.Header],
-    body: Bytes,
-    trailers: List[http.Header],
+    pub method: Str,
+    pub path: Str,
+    pub scheme: Str,
+    pub authority: Str,
+    pub headers: List[http.Header],
+    pub body: Bytes,
+    pub trailers: List[http.Header],
+    ..
 }
 
 // The value of a header, by its name in any case.
 pub fn header(self: Request, name: Str) -> Option[Str] {
     http.find_header(self.headers, name)
+}
+
+// A request, as a server reads one: to call a handler with, in a test say.
+pub fn new_request(method: Str, path: Str, headers: List[http.Header], body: Bytes) -> Request {
+    Request { method, path, scheme: "https", authority: http.find_header(headers, "host") ?? "", headers, body, trailers: [] }
 }
 
 // A response with a body of `body`.
@@ -1155,16 +1162,16 @@ pub fn text(status: Int, body: Str) -> Response {
 pub struct Server {
     clock: Clock,
     // a connection with no request on it
-    idle_ms: Int,
+    pub idle_ms: Int,
     // one wait, of a handler, for more of a request's body or for the
     // client to take more of the response
-    wait_ms: Int,
+    pub wait_ms: Int,
     // requests handled at once on one connection
-    max_streams: Int,
+    pub max_streams: Int,
     // the body `serve_conn` reads before it calls its handler
-    max_body: Int,
+    pub max_body: Int,
     // write `http.panic_line` to stderr when a handler panics
-    log_panics: Bool,
+    pub log_panics: Bool,
 }
 
 // The default limits: 60 s idle, 30 s for one wait, 128 requests at once on
@@ -1195,7 +1202,7 @@ fn limits_of(s: Server) -> Limits {
 // response as the handler writes it. One task may read while another
 // sends.
 pub struct Call {
-    request: Request,
+    pub request: Request,
     id: Int,
     conn: Conn,
     hub: ServeHub,

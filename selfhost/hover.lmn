@@ -6,6 +6,7 @@
 use ast
 use builtins
 use diag
+use doc
 use env
 use types
 
@@ -143,35 +144,6 @@ fn iface_method_sig(text: Str, mut_self: List[Str], m: ast.Method) -> Str {
         None => "",
     }
     "fn {m.name}({ps.join(", ")}){ret}"
-}
-
-fn field_sig(text: Str, f: ast.Field) -> Str {
-    let key = match f.key {
-        Some((_, _, asp)) => " " + doc_slice(text, asp),
-        None => "",
-    }
-    let num = match f.num {
-        Some((_, asp)) => " " + doc_slice(text, asp),
-        None => "",
-    }
-    let dep = match f.deprecated {
-        Some((_, asp)) => " " + doc_slice(text, asp),
-        None => "",
-    }
-    f.name + ": " + doc_slice(text, f.ty.span) + key + num + dep
-}
-
-fn variant_sig(text: Str, v: ast.Variant) -> Str {
-    let head = if v.payload.is_empty() { v.name } else { v.name + "(" + v.payload.map(|t| doc_slice(text, t.span)).join(", ") + ")" }
-    let num = match v.num {
-        Some((_, asp)) => " " + doc_slice(text, asp),
-        None => "",
-    }
-    let dep = match v.deprecated {
-        Some((_, asp)) => " " + doc_slice(text, asp),
-        None => "",
-    }
-    head + num + dep
 }
 
 // Every expression in `b`, outermost first, in the order Lsp.walk_block
@@ -414,15 +386,15 @@ pub fn items(files: List[diag.Source], text: Str, file: Int, st: env.State, item
                 }
             },
             IStruct(s) => {
-                acc.push((s.span, "struct " + s.name))
+                acc.push((s.span, doc.struct_sig(text, s, true)))
                 for f in s.fields {
-                    acc.push((f.span, if s.embeds.contains(f.name) { "embedded " + lsp_slice(files, text, f.ty.span) } else { field_sig(text, f) }))
+                    acc.push((f.span, if s.embeds.contains(f.name) { "embedded " + lsp_slice(files, text, f.ty.span) } else { doc.field_sig(text, s, f) }))
                 }
             },
             IEnum(e) => {
-                acc.push((e.span, "enum " + e.name))
+                acc.push((e.span, doc.enum_sig(text, e)))
                 for v in e.variants {
-                    acc.push((v.span, variant_sig(text, v)))
+                    acc.push((v.span, doc.variant_sig(text, v)))
                 }
             },
             IType(a) => acc.push((a.span, "type " + a.name + " = " + lsp_slice(files, text, a.body.span))),

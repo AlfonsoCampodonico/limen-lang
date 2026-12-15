@@ -977,6 +977,39 @@ let lacking st t encode =
   in
   go t
 
+(* A struct inside [t] (or [t]) with a field private to another file than
+   [file], and the field: what the compiler writes for a file is what the
+   file could write, and a conversion reads or builds every field. A type
+   with a representation is converted by its own module's functions; only
+   its type arguments are the caller's. *)
+let closed st file t =
+  let seen = Hashtbl.create 16 in
+  let rec go t =
+    let k = show t in
+    if Hashtbl.mem seen k then None
+    else begin
+      Hashtbl.replace seen k ();
+      match repr t with
+      | TNamed (n, args) when Hashtbl.mem st.convs n -> List.find_map go args
+      | TNamed (n, _) when Hashtbl.mem st.structs n && not (is_tuple_name n) -> (
+        let s = Hashtbl.find st.structs n in
+        match List.find_opt (fun (f, _, _) -> not (Embed.shows s file f)) s.st_fields with
+        | Some (f, _, _) -> Some (k, s, f)
+        | None -> List.find_map go (kids st t))
+      | _ -> List.find_map go (kids st t)
+    end
+  in
+  go t
+
+(* The E0212 for converting [t] (in [what]), which [closed] refuses. *)
+let private_part (e : expr) what t (held, (s : struct_decl), f) =
+  Diag.make "E0212" e.espan
+    (if show t = held then sprintf "`%s` cannot convert `%s`: its field `%s` is private" what held f
+     else sprintf "`%s` cannot convert `%s`: it holds `%s`, whose field `%s` is private" what (show t) held f)
+    ~notes:
+      [ sprintf "a conversion reads or builds every field, which only code in %s may; `@encode` and `@decode` functions beside `%s` say how other modules convert it"
+          s.st_span.file s.st_name ]
+
 (* The E0212 for converting [t] (in [what]) in a direction [c] has no
    function for. *)
 let missing (e : expr) what t ((c : conv), held) encode =
@@ -1247,11 +1280,15 @@ let expand ?json ?yaml ?toml ?(rows = []) ?proto ?grpc ?shape ?(convs = Hashtbl.
           fn_foreign = None; fn_deprecated = None; fn_convert = None }
     in
     (* the type a use converts, [t] when given or the use's one type
-       argument, or an E0212 when it is not known *)
+       argument, or an E0212 when it is not known or not this file's to
+       convert *)
     let known ?t st (e : expr) what note =
       st.sp <- e.espan;
       let t = match t with Some t -> repr t | None -> (match e.einst with [ (_, t) ] -> repr t | _ -> TErr) in
-      if concrete t then Some t
+      if concrete t then (
+        match closed st e.espan.file t with
+        | Some c -> st.diags <- private_part e what t c :: st.diags; None
+        | None -> Some t)
       else begin
         st.diags <-
           Diag.make "E0212" e.espan
@@ -1500,6 +1537,8 @@ let expand ?json ?yaml ?toml ?(rows = []) ?proto ?grpc ?shape ?(convs = Hashtbl.
           match Deriving.shape_of shape_tables ~q ~params:[] sp (as_written t) with
           | Error (Deriving.Underived u) ->
             problem (sprintf "`shape.of()` has no shape for `%s`: `%s` has no `@derive(shape)`" (show t) u) (sprintf "add it where `%s` is declared: `@derive(shape)`" u)
+          | Error (Deriving.Private (u, f)) ->
+            problem (sprintf "`shape.of()` has no shape for `%s` here: field `%s` of `%s` is private" (show t) f u) "a shape reads and builds every field, which only the module that declares the type may"
           | Error _ ->
             problem (sprintf "`shape.of()` has no shape for `%s`" (show t))
               "a shape is made of numbers, text, bytes, lists, maps, options, results, tuples of up to four items, and structs and enums that have `@derive(shape)`"

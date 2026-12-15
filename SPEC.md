@@ -93,7 +93,7 @@ Statements are separated by a newline or `;`. Two statements on one line without
 | `Atomic` | an `Int` tasks share | Created with `atomic(n)`; changed in place, atomically (section 10). |
 | `Shared[T]` | a value tasks share, behind a lock | Created with `shared(v)`; read as snapshots, changed by `set` and `update` (section 10). |
 | `Handle` | `{ addr: Int }` | From the prelude: an opaque C pointer, for foreign functions (section 9). |
-| `FileInfo` | `{ size: Int, modified_ms: Int, is_file: Bool, is_dir: Bool }` | From the prelude; returned by `Fs.info`. |
+| `FileInfo` | `{ size: Int, modified_ms: Int, is_file: Bool, is_dir: Bool, .. }` | From the prelude; returned by `Fs.info`. It may gain fields (section 18). |
 | `Root`, `Net`, `Fs`, `Stdout`, `Stderr`, `Clock`, `Listen`, `Listener`, `Conn`, `UdpConn`, `UdpListener`, `UdpPeer`, `Rand`, `Stdin`, `Env`, `Exec`, `Foreign`, `Signals` | capabilities | Cannot be created by programs; can be passed, returned and stored in struct fields, enum payloads and collections (section 9). |
 | user `struct` and `enum` | | Optionally generic (section 4). |
 
@@ -166,6 +166,7 @@ fn swap[A, B](p: Pair[A, B]) -> Pair[B, A] {
 - A type parameter written as an array's size stands for a length, inferred at each call: `fn sum[N](xs: Array[Int, N]) -> Int` takes an array of any length, and `fn first[T, N](xs: Array[T, N]) -> T` any element type too. Inside, `xs.len()` is that length. The function is compiled once per length used, like the rest of generics. A parameter cannot be both a length and a type (E0102), and it is not a value: use `xs.len()`.
 - Struct fields and enum payloads can hold capabilities: `struct Client { net: Net, base: Str }`. The authority a type holds through its fields is tracked wherever the type goes (section 9). They can hold functions too: `struct Handlers { on_get: fn(Str) -> Str }`. A function stored in a field is called with brackets, `(h.on_get)("/")`, because `h.on_get("/")` is a method call (E0105). A struct may have a field and a method of the same name: `(h.f)(x)` calls the field, `h.f(x)` the method, and `h.f` as a value is the field. A type holding a function, directly or through its fields, follows the rules for functions: it cannot become `dyn`, be a map key or be compared with `==`, and a function taking one runs callbacks (section 9). They cannot hold a channel, `Atomic` or `Shared` (E0305), which could carry shared state out of sight, however deep: not in a `List[Chan[Int]]` field either. A type argument of a generic struct or enum is what its fields hold, so the same rule applies to it wherever the type is written (`fn f(b: Box[Atomic])`), made (`Box { item: atomic(0) }`, a variant constructor) or returned by a generic function with this use's type arguments (`wrap(atomic(0))` where `fn wrap[T](x: T) -> Box[T]`). `Option`, `Result`, tuples, lists and maps hold values, so `Some(atomic(0))` and `[|| 1]` are fine.
 - Defining the same type, function, field or variant twice is error E0106.
+- A field is written `pub name: Type` to let other modules name it, and is private to its file otherwise; a `..` after the last field or variant says the type may gain more. Both matter only to other modules, so a program in one file needs neither (Private fields and Types that may grow, section 18). `pub` goes after the attributes written before the name, and `..` comes last.
 - A struct field can name its key outside Limen, for `json`, `yaml` and `sql` (section 19), with the `@key` attribute: `current_context: Str @key("current-context")`. The conversions read and write the field by its key, and their errors name it ("`current-context` is missing"); everywhere else the field is `current_context`: literals, patterns, field access, printing and `==` use its name. A field without a key is its own key, so two fields with one key, `a: Int @key("b"), b: Int`, are E0124 ("fields `a` and `b` both have the key `b`"). The old form, `current_context: Str as "current-context"` after the type on the field's line, is no longer read: it is E0130, with a fix that rewrites it as `@key`, and `limen fmt --write` rewrites every one in a file (on the next line `as` is a field named `as`).
 - Types can be recursive through an enum, a `List` or a `Map`, which hold their contents indirectly: `struct Node { value: Int, next: Option[Node] }`, `enum Tree { Leaf, Node(Tree, Tree) }`, `struct Dir { files: List[Dir] }`. A struct stores its fields inline, so one that contains itself through structs, tuples or arrays alone would be infinitely large (E0114). There is no `box`: those types are the indirection.
 
@@ -178,8 +179,8 @@ An attribute is `@` and a name, with no space between, and its arguments in brac
 pub fn load(path: Str) -> Result[Config, Str] { ... }
 
 pub struct ObjectMeta {
-    resource_version: Option[Str] @key("resourceVersion"),
-    generate_name: Option[Str] @key("generateName") @deprecated("set name"),
+    pub resource_version: Option[Str] @key("resourceVersion"),
+    pub generate_name: Option[Str] @key("generateName") @deprecated("set name"),
 }
 ```
 
@@ -208,10 +209,10 @@ Every type already has the structural operations: `==` and `!=` on any type that
 ```
 @derive(eq, ord, show, default)
 pub struct Config {
-    name: Str,
-    port: Int,
-    tags: List[Str],
-    retry: Option[Int],
+    pub name: Str,
+    pub port: Int,
+    pub tags: List[Str],
+    pub retry: Option[Int],
 }
 
 fn main(root: Root) {
@@ -231,10 +232,10 @@ fn main(root: Root) {
 
 - `eq`, `ord` and `hash` are for the reader and for the day a field is added: without them a `Float` added to a struct used as a map key is an error at each use, far from the cause; with `@derive(hash)` it is also one at the struct, naming the field. They never change how values compare, order or hash.
 - **The default** of a struct is each field's default, and of an enum its first variant, which must hold nothing (E0132 otherwise: "put such a variant first"). A field's default is decided by its type as written: `0` for the integer types, `0.0` for `Float`, `false`, `""`, empty `Bytes`, an empty `List` or `Map`, `None` for an `Option`, `()`, a tuple of its items' defaults, and for a struct or enum with `@derive(default)` its default. A field of any other type has none, and the `@derive(default)` is E0132 naming it: a type parameter (nothing says what its default is), a struct or enum without `@derive(default)`, a `Result`, an array, a function, a capability, a `dyn` value.
-- **`default()`** is a built-in function without arguments (E0107) that makes the default of the type expected where it is written: `let c: Config = default()`, a function's result, an argument, a field's value, a list's item. The type must be a struct or enum with `@derive(default)`, `Box[Int]` as well as `Config`; where it is not known, is a type parameter, or is any other type, it is E0133. To change some fields, name the default first: `let d: Config = default()` and then `{ d with port: 8080 }`. A function of the program's own named `default` is called as usual.
+- **`default()`** is a built-in function without arguments (E0107) that makes the default of the type expected where it is written: `let c: Config = default()`, a function's result, an argument, a field's value, a list's item. The type must be a struct or enum with `@derive(default)`, `Box[Int]` as well as `Config`; where it is not known, is a type parameter, or is any other type, it is E0133. To change some fields, copy it: `let c: Config = { default() with port: 8080 }`. It works in other modules too, private fields or not: deriving it is how a type's author lets them make one. A function of the program's own named `default` is called as usual.
 - The functions are written when the modules have loaded, in the type's module, `pub` when the type is, with its type parameters and their bounds. `limen derive FILE` prints them (section 17), and the two compilers write the same ones.
-- **The shape** of a struct is its name and its fields, each with its key (its `@key`, or its name) and its type's shape; of an enum, its name and its variants in order, each with the shapes of what it holds. The function written for `User` returns a `shape.Of[User]`, and the one for `Box[T]` takes the shape of `T`: `fn shape[T](t: shape.Of[T]) -> shape.Of[Box[T]]`. Every field, and every value a variant holds, must have a shape (E0132 naming the first that has none, as `default` does): the integer types, `Float`, `Bool`, `Str`, `Bytes`, a `List`, `Map`, `Option` or `Result` of types that have one, a tuple of two to four, a type parameter, and a struct or enum with `@derive(shape)`. A function, a capability, a channel, an array, a `dyn` value, `()` and a longer tuple have none, in a field or anywhere inside its type, so a shape is data and never carries authority. A type that holds itself, directly or through other types (`struct Tree { kids: List[Tree] }`), has none yet either, and neither has an enum without variants.
-- **`shape.of()`** is the standard library's function (section 19, `shape`) that gives the shape of the type expected where it is written: `let s: shape.Of[User] = shape.of()`, or an argument, `table.write(users, shape.of())`. The type may be any that has a shape, `List[User]` and `Map[Str, (Int, User)]` as well as `User`. Where it is not known, is a type parameter (a generic function takes the `shape.Of[T]` as a parameter instead), or holds a struct or enum without `@derive(shape)`, it is E0133. The shape's function is written only in a program that uses the `shape` module, since nothing else can reach it; the declaration is checked either way.
+- **The shape** of a struct is its name and its fields, each with its key (its `@key`, or its name) and its type's shape; of an enum, its name and its variants in order, each with the shapes of what it holds. The function written for `User` returns a `shape.Of[User]`, and the one for `Box[T]` takes the shape of `T`: `fn shape[T](t: shape.Of[T]) -> shape.Of[Box[T]]`. Every field, and every value a variant holds, must have a shape (E0132 naming the first that has none, as `default` does): the integer types, `Float`, `Bool`, `Str`, `Bytes`, a `List`, `Map`, `Option` or `Result` of types that have one, a tuple of two to four, a type parameter, and a struct or enum with `@derive(shape)`. A function, a capability, a channel, an array, a `dyn` value, `()` and a longer tuple have none, in a field or anywhere inside its type, so a shape is data and never carries authority. Neither has a struct with a field private to another module (section 18): a shape reads and builds every field. A type that holds itself, directly or through other types (`struct Tree { kids: List[Tree] }`), has none yet either, and neither has an enum without variants.
+- **`shape.of()`** is the standard library's function (section 19, `shape`) that gives the shape of the type expected where it is written: `let s: shape.Of[User] = shape.of()`, or an argument, `table.write(users, shape.of())`. The type may be any that has a shape, `List[User]` and `Map[Str, (Int, User)]` as well as `User`. Where it is not known, is a type parameter (a generic function takes the `shape.Of[T]` as a parameter instead), or holds a struct or enum without `@derive(shape)`, or a struct with a field private to another module, it is E0133. The shape's function is written only in a program that uses the `shape` module, since nothing else can reach it; the declaration is checked either way.
 - A library does not add a name to `@derive`: the set is the compiler's, like the attributes'. A library that converts types (to CSV rows, to a wire format, to a form's fields) takes a `shape.Of[T]`, and one `@derive(shape)` on a type serves them all. It is ordinary generic Limen, and the compiler knows nothing of it.
 
 ### Type aliases
@@ -452,7 +453,7 @@ a.greet()        // "hi, ana", the same as a.User.greet()
 - **Composition, not inheritance.** An outer method with the same name as an embedded one (`fn greet(self: Admin)`) hides it on `Admin` values, but does not replace it: `a.User.greet()` still calls `User`'s, and a method of `User` that calls `self.greet()` always calls `User`'s, because its `self` is a `User`. There is no overriding, no `super`, and an `Admin` is not a `User`: pass `a.User` where a `User` is needed.
 - Assignment goes through promotion: `a.name = "eva"` changes `a.User.name` (`a` must be `mut`).
 - Generic structs can embed and be embedded: `struct Labeled[T] { Box[T], label: Str }` promotes `Box`'s fields and its generic methods. A method written for one instantiation only (`fn f(self: Box[Int])`) is promoted for direct calls, but counts toward interfaces only when the outer struct embeds exactly that type.
-- Privacy is unchanged: a promoted method that is private to its module is still private (E0402).
+- **Privacy.** An embedded struct is a field like any other: `pub User` lets other modules name it, and reach through it. Without `pub`, they see neither `a.User` nor what it promotes, methods included, and it does not count toward interfaces there (E0402, section 18). A promoted method that is private to its module is still private.
 - Under the hood the checker rewrites `a.name` to `a.User.name`, and for interfaces adds a method `Admin::greet` that calls `self.User.greet()`; both backends see only ordinary fields and methods.
 
 ### Errors: the `Error` interface
@@ -561,7 +562,7 @@ Both operands must have the same type. The **ordered** types are the integer typ
 
 - `[1, 2, 3]` is a `List[Int]`. Where an `Array[T, N]` is expected (an annotated `let`, an argument, a field), a list literal of exactly `N` elements builds the array. A wrong count is error E0201.
 - Struct literal: `Pair { first: 1, second: "a" }`. Every field must be set (E0206). `Pair { first, second }` is shorthand for `first: first`. A struct literal cannot appear directly as the condition of `if`, `while`, `for` or `match`; wrap it in parentheses.
-- Copy with changes: `{ p with x: 3, y: 4 }` is a new struct value equal to `p` except for the fields named, as in F# and C#'s `with`. The base is any expression of a struct type (E0201 otherwise); each field must exist (E0103), appear once (E0106) and have the field's type, and the shorthand `{ p with name }` works as in a literal. The fields not named are kept, so nothing is "missing". `with` must follow the base on the same line; the fields may go on their own lines. The base is evaluated first, then the new values in order, except that a base that is just a variable is read after them, which only matters if a field expression assigns to that variable. Natively, when the base is not used afterwards (`p = { p with x: p.x + 1 }`, or a parameter returned changed), its storage is reused: the replaced fields are overwritten in place and the others are not touched; otherwise the struct is copied first.
+- Copy with changes: `{ p with x: 3, y: 4 }` is a new struct value equal to `p` except for the fields named, as in F# and C#'s `with`. The base is any expression of a struct type (E0201 otherwise), `default()` included where the type is known; each field must exist (E0103), appear once (E0106) and have the field's type, and the shorthand `{ p with name }` works as in a literal. The fields not named are kept, so nothing is "missing". `with` must follow the base on the same line; the fields may go on their own lines. The base is evaluated first, then the new values in order, except that a base that is just a variable is read after them, which only matters if a field expression assigns to that variable. Natively, when the base is not used afterwards (`p = { p with x: p.x + 1 }`, or a parameter returned changed), its storage is reused: the replaced fields are overwritten in place and the others are not touched; otherwise the struct is copied first.
 - Enum variants are built by name: `Some(3)`, `None`, `Circle(1.0)`, `Point`. A bare name means a variant of the file's own enums first, then of the prelude (`Some`, `None`, `Ok`, `Err`, `Denied`, `Failed`), then of other modules' enums, so a module's `Num` never clashes with `json.Num`, and a file that defines its own `Some` shadows the prelude's. If two enums at the nearest of those levels define the name, qualify it: `Shape.Point` or `json.Num(1.0)` (E0104). In patterns the type being matched decides, so qualifying is rarely needed there.
 
 ### Blocks, if and match
@@ -831,7 +832,7 @@ match tokens {
 }
 ```
 
-**Struct patterns.** `Point { x: 0, y }` matches a `Point` whose `x` is `0`, binding its `y`. Each field is `name: pattern`, or `name` alone for `name: name`, which binds the field to a variable of its own name. Every field must be named (E0206), unless the pattern ends with `..`, which matches any value of the fields left out: `Point { x: 0, .. }`. `..` comes last, once. A field named twice is E0106, one the struct does not have E0103 (only the struct's own fields: one promoted from an embedded struct is matched through the embedded field, `Admin { User: User { name, .. }, .. }`), and an enum's or an unknown name E0102. They nest like the other patterns, `Line { from: Point { x, .. }, to }`, and a struct of another module is named as in a type, `geo.Point { x, .. }`. A struct has one shape, so for exhaustiveness its fields are checked like a tuple's items: `Point { x: 0, .. }` and `Point { x: _, .. }` together cover every `Point`.
+**Struct patterns.** `Point { x: 0, y }` matches a `Point` whose `x` is `0`, binding its `y`. Each field is `name: pattern`, or `name` alone for `name: name`, which binds the field to a variable of its own name. Every field must be named (E0206), unless the pattern ends with `..`, which matches any value of the fields left out: `Point { x: 0, .. }`. In another module than the struct's, `..` is needed when the struct has private fields or may gain some (section 18). `..` comes last, once. A field named twice is E0106, one the struct does not have E0103 (only the struct's own fields: one promoted from an embedded struct is matched through the embedded field, `Admin { User: User { name, .. }, .. }`), and an enum's or an unknown name E0102. They nest like the other patterns, `Line { from: Point { x, .. }, to }`, and a struct of another module is named as in a type, `geo.Point { x, .. }`. A struct has one shape, so for exhaustiveness its fields are checked like a tuple's items: `Point { x: 0, .. }` and `Point { x: _, .. }` together cover every `Point`.
 
 **As-patterns.** `p as name` matches what `p` matches and binds the whole value to `name` too, next to the names `p` binds: `Some(Point { x, .. } as p) => p.y + x`, `[first, ..] as all => all.len()`. `as` takes in everything before it: `A | B as x` is `(A | B) as x`, binding `x` whichever alternative matched; to name one alternative, use parentheses, `(A as x) | B`, and then every alternative must bind `x` (E0210). `as _` is E0003; leave it out. The name is written after the pattern, as in OCaml, F# and Python, rather than with a sign before it.
 
@@ -850,7 +851,7 @@ match order {
 
 A guarded arm counts for nothing when checking that a `match` is exhaustive, since its guard may be false: above, `Some(_)` is still needed.
 
-Arms are separated by `,` or a newline. An arm's body is an expression, so a statement such as an assignment needs a block: `None => { more = false },`. Patterns nest: `Err(Failed(msg))`, `Some(Some(n))`. A `match` must be exhaustive (E0204); the error comes with an auto-fix that adds the missing arms. Matching on `Int` or `Str` needs a `_` or binding arm. Tuples are checked column by column, so `(true, _)` and `(false, _)` together are exhaustive; an or-pattern covers what its alternatives cover; lists are checked by length, so `[]` and `[_, ..]` together are exhaustive, and so are `[]`, `[x]` and `[x, y, ..rest]`; a struct pattern is checked field by field, and `p as name` covers what `p` covers.
+Arms are separated by `,` or a newline. An arm's body is an expression, so a statement such as an assignment needs a block: `None => { more = false },`. Patterns nest: `Err(Failed(msg))`, `Some(Some(n))`. A `match` must be exhaustive (E0204); the error comes with an auto-fix that adds the missing arms. An enum of another module that may gain variants also needs an arm for those, `_` or a name (section 18). Matching on `Int` or `Str` needs a `_` or binding arm. Tuples are checked column by column, so `(true, _)` and `(false, _)` together are exhaustive; an or-pattern covers what its alternatives cover; lists are checked by length, so `[]` and `[_, ..]` together are exhaustive, and so are `[]`, `[x]` and `[x, y, ..rest]`; a struct pattern is checked field by field, and `p as name` covers what `p` covers.
 
 An arm that can never match, because the unguarded arms before it already match everything it would, is reported with a warning (W0002), and so is an alternative of an or-pattern that the arms and alternatives before it cover: in `A | B => 1, B => 2` the second arm never runs.
 
@@ -1885,20 +1886,20 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0129 | an `@encode` or `@decode` function of the wrong shape, a second one for a type, two representations for one type, or a representation that holds its type |
 | E0130 | a field's key written `as "key"`, the old form of `@key("key")`, which is no longer read |
 | E0131 | a name `@derive` does not have |
-| E0132 | a `@derive` the type cannot have: a field without `==`, an order, a map key's form, a default or a shape |
-| E0133 | a `default()` or a `shape.of()` whose type is not known, or has no `@derive(default)` or `@derive(shape)` |
+| E0132 | a `@derive` the type cannot have: a field without `==`, an order, a map key's form, a default or a shape (one whose type has a field private to another module included) |
+| E0133 | a `default()` or a `shape.of()` whose type is not known, or has no `@derive(default)` or `@derive(shape)`, or a `shape.of()` of a type with a field private to another module |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
-| E0204 | non-exhaustive `match` |
+| E0204 | non-exhaustive `match`, or one without an arm for the variants another module's enum may gain |
 | E0205 | assignment to something immutable |
-| E0206 | missing struct field, in a literal or in a struct pattern without `..` |
+| E0206 | missing struct field, in a literal or in a struct pattern without `..`; a pattern for another module's struct that needs `..` |
 | E0207 | type unknown here |
 | E0208 | `break`/`continue` outside a loop |
 | E0209 | invalid assignment target |
 | E0210 | the alternatives of an or-pattern bind different names, or a name with different types |
 | E0211 | a tuple assignment whose right side is not a tuple of as many items |
-| E0212 | a type `json`, `sql` or `protobuf` converts that is not known where it is used, or has no JSON, row or protobuf form (for protobuf, a struct field without `@field`), or one converted the way its `@encode`/`@decode` functions do not go |
+| E0212 | a type `json`, `sql` or `protobuf` converts that is not known where it is used, or has no JSON, row or protobuf form (for protobuf, a struct field without `@field`), or one converted the way its `@encode`/`@decode` functions do not go, or a struct with a field private to another module |
 | E0213 | an argument whose `mut` marker does not match its parameter: `mut` where the parameter is not `mut` (or the callee has no `mut` parameters), or none where it is; for a closure or function value, the parameter as its type marks it |
 | E0214 | `mut` places of one call that overlap, or another argument of the call changing one of them |
 | E0215 | a method declared `mut self` used as a value instead of called |
@@ -1924,10 +1925,11 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0332 | a callback passed to C that is not a top-level function |
 | E0333 | a foreign function given a `Foreign` narrowed with `only` to other libraries |
 | E0401 | module not found, or a qualified name without `use` |
-| E0402 | item is not `pub` |
+| E0402 | item, field or method is not `pub` |
 | E0403 | module has no such item |
 | E0404 | module name used as a value |
 | E0405 | an embedded file outside its package (and, for the program's own files, its embed roots), missing, or not UTF-8 for `embed` |
+| E0406 | a literal of another module's struct that may gain fields |
 
 A **panic** (division by zero, a negative shift count, index out of range, a missing map key, `panic(...)`, no matching arm) stops the code that hit it:
 
@@ -1970,10 +1972,10 @@ fnparams   = fnparam { sep fnparam } [ "," ] ;
 fnparam    = [ "mut" ] IDENT ":" type ;          (* not in a test's parameters *)
 tparams    = tparam { sep tparam } [ "," ] ;
 tparam     = param | IDENT ":" "virtual" "Clock" ;             (* a clock on virtual time *)
-struct     = "struct" IDENT [ bgenerics ] "{" [ field { sep field } [ "," ] ] "}" ;
-field      = { attr } IDENT ":" type { attr }   (* the attributes after it on the type's line *)
-           | [ IDENT "." ] UPPER [ "[" typearg { "," typearg } "]" ] ;   (* an embedded struct *)
-enum       = "enum" IDENT [ bgenerics ] "{" [ variant { sep variant } [ "," ] ] "}" ;
+struct     = "struct" IDENT [ bgenerics ] "{" [ field { sep field } [ sep ".." ] [ "," ] | ".." [ "," ] ] "}" ;
+field      = { attr } [ "pub" ] IDENT ":" type { attr }   (* the attributes after it on the type's line *)
+           | [ "pub" ] [ IDENT "." ] UPPER [ "[" typearg { "," typearg } "]" ] ;   (* an embedded struct *)
+enum       = "enum" IDENT [ bgenerics ] "{" [ variant { sep variant } [ sep ".." ] [ "," ] | ".." [ "," ] ] "}" ;
 variant    = { attr } IDENT [ "(" type { "," type } ")" ] { attr } ;   (* on the variant's line *)
 type       = "dyn" bound                          (* an interface value *)
            | "(" type "," type { "," type } ")"     (* a tuple *)
@@ -2047,14 +2049,14 @@ upat       = "_" | IDENT | tuplepat ;
 - **The front-end stamp.** Not the default yet: with `LIMEN_STAMP=on` in the environment, the compiler written in Limen also remembers what a command said of a program, so that a command on a program nothing has changed in does not parse or check it again: `limen check` prints the diagnostics it printed and ends with the status it ended with, and `limen build`, `limen run` and `limen test` go to the binary in the build cache without generating the C that names it. What is remembered is a file in the build cache, `front/KEY` beside `git/` and the binaries, kept and trimmed as they are (the newest 200 stay). KEY is a digest of which build of the compiler this is, the directory it may read and the working directory, the command and its flags, the main file as it was named, and the environment a result depends on: `LIMEN_CACHE`, `XDG_CACHE_HOME` and `HOME`, and for a build `CC`, `LIMEN_OPENSSL` and the variables the binary's own key includes. The file lists every input with a digest of what it was: each source file read (the program's, its modules', a path dependency's, file by file), `limen.toml` and `limen.lock`, each dependency's `limen.toml`, each file an `embed` names and every file with its name under an `embed_dir`, the hash `limen.lock` records for each git dependency, and each place a module was looked for and not found, so a `json.lmn` created beside a program that used the standard library's `json` is seen. Before a stamp is used every one of them is read and compared again; one difference, a stamp that cannot be read, a stamp another build of the compiler wrote, or a binary that is no longer in the cache, and the command runs in full and writes the stamp anew. The standard library is not listed, since it is part of the compiler, whose build is in the key: the compiler knows its build by a digest of its own sources. A stamp is never an error: one that cannot be read or written is not used. Without `LIMEN_STAMP=on` every command runs in full, and so it does with `LIMEN_CACHE=off`, which leaves no cache to keep stamps in. The commands with a stamp are `check` (with `--json` too), `build` (with `--tests` and `--profile`), `run`, and `test --bench`; `test` without `--bench`, `build --dev`, `build --emit-c`, `--coverage`, `caps`, `derive`, `eval`, `lint`, `fmt` and `doc` always run in full. The OCaml compiler has no stamp, the third deliberate exception to everything being in both compilers: it no longer runs these commands for anyone.
 - **Phase times.** With `LIMEN_PHASES=1` in the environment both compilers say on stderr how long each phase of a command took, one line each, `limen: phase NAME N ms`: `manifest` (limen.toml and the dependencies), `parse` (reading and parsing every file, with their count), `rename` (the modules made one program), `check: declarations`, `check: bodies` and `check: summary` (the type checker), `derive` (writing the conversions `@derive`, `json.encode` and the like ask for) and then `recheck: declarations`, `recheck: bodies` and `recheck: summary` (the program checked again with them in it), `caps`, `lower`, `passes` and `cgen` (the IR, the passes over it, the C), and in the compiler written in Limen `cc` (the C compiler, or the build cache) and `stamp` (reading or writing the front-end stamp, with `hit`, `miss`, `stale`, `unreadable` or `off`). Without the variable nothing is printed and nothing is measured.
 - **`eval`, for the playground.** The compiler written in Limen (`selfhost/limen.lmn`) has one command the OCaml compiler does not, which `limen` hands it: `limen eval FILE [-- ARGS...]` checks the program as `check` does (errors end it with status 1) and then runs it by interpreting its IR after the passes C generation runs, so it runs where there is no C compiler, as in the playground beside the book, where the compiler is built to WebAssembly. It is one of the deliberate exceptions to everything being in both compilers; `lint` and the front-end stamp (both below) are the others. It runs a program with exactly the native build's output, panics (message and place) and exit status, or refuses it before it starts: a program that uses tasks, groups, channels, `select`, calls into C, or the Net, Fs, Listen, Env, Exec or Foreign capability gets `limen eval: FILE:LINE:COL: not available in the playground: WHAT` (WHAT is `tasks`, `channels`, `select`, `calls into C` or `the Fs capability` and so on, LINE and COL where the first such use's statement starts) on stderr and status 2. Stdout, Stderr, Stdin, Clock, Rand and `root.args()` work as natively, `--seed N` included. Its stack is the playground's, not main's 1 GB: past 1,200 nested calls it stops with `limen eval: the program ran out of stack in the playground (more than 1200 nested calls)` and status 1, which neither `catch` nor `defer` sees, as natively neither sees a stack overflow.
-- `limen fmt FILE` prints the canonical formatting (`--write` rewrites, `--check` verifies).
+- `limen fmt FILE` prints the canonical formatting (`--write` rewrites, `--check` verifies). `--pub-fields` also puts `pub` on every field of each `pub struct` that has none marked, for code from before fields were private (section 18); it goes away in 1.0.
 - **`lint`.** `limen lint FILE... [--fix] [--all] [--json]` checks each program as `check` does and then reports what the type checker does not ask for, as warnings with codes of their own (section 15): a variable never used (L0001), a `Result` never used (L0002), a capability parameter never used (L0003), a `match` that `?` would say (L0004), a name that shadows another without being made from it (L0005), and a `match` that `if let` or `let ... else` would say (L0006). It reports the program's own files, the modules beside it included, and not the standard library's or a dependency's; `--all` reports those too. A name that starts with `_` is never reported, and `let _ = value` is how a `Result` is ignored on purpose: that is how a place says it means it, and there is no attribute for it. The warnings go to stderr with their count and the status is 1; with nothing to report it prints `ok`, status 0. The checker's own warnings are printed and counted with them. A program that does not check is not linted: its errors are printed as `check` prints them, status 1, and the command stops there. `--json` writes the diagnostics on stdout as `check --json` does, each with its fix when it has one. A module two of the programs share is reported once. `--fix` applies the fixes to the files and reports what is left (`fixed N in FILE` on stdout, or `"fixed": N` in the JSON); it cannot be combined with `--all`. L0001, L0002, L0004 and L0006 have fixes (`_x`, `let _ = `, `value?`, `if let` or `let ... else`, left as a note when the rewrite would lose a comment); L0003 and L0005 do not, since removing a parameter changes its callers and a new name is the author's to choose. Fixes that overlap, such as a `match` inside a `match` that are both rewritten, are applied a round at a time, each round to the program as the last one left it. After each round the program is checked again; when it no longer checks, the files are put back and each fix of the round is tried alone, and only those that check are kept, so `--fix` never leaves a file that fails to check. The fixed program is checked as the program it was linted in: a module another program also uses is not checked against that one. It is the second command only the compiler written in Limen has, with `eval`; the MCP server reports lints as `limen_lint`, and the language server by running this command (below).
 - `limen lsp` is a language server (diagnostics, hover, definition, references, rename, completion, quick fixes, outline); `limen mcp` is an MCP server exposing check, run, test, format, lint, caps, type-at, references, rename and the spec to coding agents. Rename is refused when it is unsafe: the renamed program must check with no new errors, and the new name must refer to exactly the renamed places.
 - `limen caps FILE [--all] [--json]` lists each of the program's own functions (its modules' included) with its authority; `--all` adds those of the standard library and the dependencies, and `--json` always has them all. Functions the compiler writes, such as a JSON conversion's `json.to$1`, are never listed. It says for a capability held through a struct or enum which field holds it (`Net (via Client.net)`), and for a function with no capability whether it is `pure`, `pure if f is` (section 9) or `pure itself, runs callbacks`; `limen explain CODE` explains an error.
 - `limen derive FILE` prints what the `@derive`s of the file's own types wrote (section 4, Derive), in the order of the declarations: for each type a comment naming it and its derives, a line for each of `eq`, `ord` and `hash` saying that it is built in and nothing was written, and the `to_str`, `default` and `shape` functions as Limen (`fn default() -> Config { Config { name: "", port: 0 } }`, the function `default()` calls where a `Config` is expected; `fn shape() -> shape.Of[Config] { ... }`, the one `shape.of()` calls, in which the shape of another type with `@derive(shape)` is written `shape.of()`). In a program that does not use the `shape` module, `shape` has a line saying that nothing was written. The program must check first: with errors it prints them as `limen check` does and exits 1. A file without derives prints nothing. `limen caps` lists a derived `to_str` like any method, and not the default's function or the shape's.
 - `limen search`, `limen add` and `limen index entry` use the package index (section 18).
 - `limen update`, `limen remove` and `limen deps` change and show the program's packages (section 18).
-- `limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]` prints documentation built from doc comments (section 2) and signatures, as Markdown, or with `--html` as one self-contained page in the design of limen-lang.org (light and dark, nothing fetched; signatures highlighted, capability types marked). An argument that is not a file names a standard library module; `--std` documents all of them. It lists `pub` items (everything with `--all`); methods appear under their type, and methods on a type the module does not declare (such as `Str`) get their own section. Files are parsed, not type-checked.
+- `limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]` prints documentation built from doc comments (section 2) and signatures, as Markdown, or with `--html` as one self-contained page in the design of limen-lang.org (light and dark, nothing fetched; signatures highlighted, capability types marked). An argument that is not a file names a standard library module; `--std` documents all of them. It lists `pub` items and fields (everything with `--all`), with `// private fields` in place of a struct's others; methods appear under their type, and methods on a type the module does not declare (such as `Str`) get their own section. Files are parsed, not type-checked.
 - `limen new DIR [--web]` writes a project to start from into DIR, which must not exist or be empty; its name is DIR's last part (letters, digits, `-` and `_`). Without `--web`: limen.toml, main.lmn with a test, and a README. With `--web`, a small website: main.lmn routes requests with `http.route` and embeds `pages/` (plain HTML inside `pages/layout.html`) and `assets/` (the stylesheet of limen-lang.org, the mark, the fonts it serves itself, a theme switch), so it needs only the `listen` grant its limen.toml gives. Both pass `limen test`.
 
 ```limen
@@ -2063,8 +2065,8 @@ upat       = "_" | IDENT | tuplepat ;
 // A point on the plane.
 pub struct Point {
     // Distance from the left edge.
-    x: Float,
-    y: Float,
+    pub x: Float,
+    pub y: Float,
 }
 
 // How far `self` is from the origin.
@@ -2089,11 +2091,67 @@ pub fn load(text: Str) -> Result[json.Value, Str] {
 - A standard library module's `use NAME` always means the standard library's `NAME`, so no file or dependency of the program changes what the standard library does. A program can then hold a module `NAME` of its own (a file or a dependency) and the standard library's at once: its own is `NAME`, and the standard library's is named `std/NAME` wherever the program shows names, in messages, in types (`std/url.Url`) and in `limen caps`. The two never meet: natively each module's functions have C names of their own.
 - A module is a file, and belongs to the package it was found in: each file's `use NAME` means the `NAME` that file finds, so two packages can each have a private module `util.lmn`, and a program's own `json.lmn` is not what `use json` means inside a dependency. When modules of one name meet in a program, the plain name is the program's own module's, else that of the package named so, and a package's other modules are named `PKG/NAME` wherever the program shows names (`fetch/util.T`). A file two packages share is one module.
 - Refer to a module's items as `NAME.item`: functions `json.parse(s)`, types `json.Value`, struct literals `json.Field { key, value }`, variants `json.Num(1.0)` and patterns `json.Num(x)`. A function can be used as a value: `let f = json.parse`.
-- Only items marked `pub` (`pub fn`, `pub struct`, `pub enum`) can be used from another module (E0402). Struct fields and enum variants of a `pub` type are all visible.
+- Only items marked `pub` (`pub fn`, `pub struct`, `pub enum`) can be used from another module (E0402). The variants of a `pub` enum all can, and the fields of a `pub` struct only when they are `pub` too (below).
 - Inside a module, its own items are used unqualified. A local variable shadows a module name.
 - Variants are matched by name, so `match v { Num(x) => ... }` works without the module prefix when the type is known.
 - `test` blocks in a used module are not run; `limen test` runs the tests of the file you give it.
 - Modules can use each other, including in cycles. Type names print with their module: `json.Value`.
+
+### Private fields
+
+```
+pub struct Queue {
+    pub name: Str,
+    items: List[Int],
+}
+
+pub fn new(name: Str) -> Queue {
+    Queue { name, items: [] }
+}
+```
+
+A field without `pub` is private to the file that declares the struct: only the code there can name it. Elsewhere,
+
+- reading or assigning it, naming it in a pattern or a `with`, or passing it as `mut` is E0402, with a fix that marks it `pub` when the struct is in the program's own files. A name is looked up among what the file can use, so a private field never hides a method or a promoted field of the same name, and only a name found nowhere else is reported as private;
+- a literal, `queue.Queue { ... }`, is E0402 when any field is private, since it must set every field; the note names the module's functions that make one. `{ q with name: "b" }` copies a value whole, private fields included, and may change the `pub` ones;
+- a pattern must end with `..` when there are private fields (E0206, with a fix);
+- everything that names no field works as everywhere: passing and storing a value, printing it, `==`, `<`, `sort()`, using it as a map key or a `dyn` value. `limen caps` still shows the private field that holds a capability, since it says what the code can do;
+- the conversions of `json`, `yaml`, `toml`, `sql`, `postgres`, `protobuf` and `grpc` read or build every field, so a type that holds a struct with a private field is E0212, unless the struct or a type around it has `@encode` and `@decode` (section 19), which are its module's own. A module converts its own types freely. Shapes follow the same rule (section 4, Derive).
+
+### Types that may grow
+
+```
+pub struct Request {
+    pub method: Str,
+    pub path: Str,
+    ..
+}
+
+pub enum Level {
+    Debug,
+    Info,
+    ..
+}
+```
+
+A `..` after the last field or variant says that the type may gain more, so that other modules leave room for them and adding one breaks no one. In its own module it means nothing. Elsewhere,
+
+- a literal of the struct is E0406: call a function of its module that makes one, start from `default()` when it derives it, or copy one with `with`;
+- a pattern for the struct must end with `..` (E0206);
+- a `match` on the enum needs an arm for the variants it does not know, `_` or a name, wherever in the pattern the enum is: "`log.Level` may gain variants, so this `match` needs an arm for the others" (E0204, with a fix). That arm is never reported as one that cannot match (W0002) when the others name every variant of today. Building a variant and comparing with one are unchanged;
+- conversions and shapes are unchanged: data that grows is what they are for.
+
+What a module may change in a `pub` type without breaking the code that uses it:
+
+| Change | Breaks other modules |
+| --- | --- |
+| a field becomes `pub`; `..` is removed | no |
+| a new field, in a struct with a private field or `..` | no, unless it takes away `==`, an order or use as a map key, or holds a capability |
+| a new private field in a struct that had none, when others convert it | yes: give the type `@encode` and `@decode` |
+| a new field in any other struct | yes |
+| a new variant in an enum with `..` | no |
+| a new variant in any other enum; `..` added to a type | yes |
+| a field stops being `pub` | yes |
 
 ### Packages and capabilities
 
@@ -2376,9 +2434,9 @@ Protocol Buffers' binary wire format (proto3), as gRPC, etcd and many cloud APIs
 use protobuf
 
 pub struct Ping {
-    id: Int @field(1),
-    note: Option[Str] @field(2),
-    tags: List[Str] @field(3),
+    pub id: Int @field(1),
+    pub note: Option[Str] @field(2),
+    pub tags: List[Str] @field(3),
 }
 
 let b: Bytes = protobuf.encode(ping)
@@ -2426,8 +2484,8 @@ HTTP/1.1, plain or over TLS. The server keeps connections alive between requests
 | Item | Meaning |
 | --- | --- |
 | `struct Header { name, value }`, `req.header(name)`, `resp.header(name)`, `find_header(headers, name)` | headers; lookup ignores case |
-| `struct Request { method, path, version, headers, body }` | `version` is `"HTTP/1.1"` or `"HTTP/1.0"` |
-| `struct Response { status: Int, headers, body }`, `text(status, body)`, `json(status, body)`, `reason(status)` | |
+| `struct Request { method, path, version, headers, body, .. }`, `new_request(method, path, headers = [], body = "")` | `version` is `"HTTP/1.1"` or `"HTTP/1.0"`. It may gain fields, so `new_request` makes one to call a handler with, in a test say |
+| `struct Response { status: Int, headers, body, .. }`, `respond(status, headers, body)`, `text(status, body)`, `json(status, body)`, `reason(status)` | a response; `text` and `json` set its Content-Type |
 | `get(net, url)`, `post(net, url, content_type, body)`, `request(net, method, url, headers = [], body = "")` | `Result[Response, IoError]`; `http://` and `https://` URLs, read with the `url` module: the request names the path and query (`/` when there is no path), never the `#fragment`, which stays with the client; an IPv6 host is written in brackets (`http://[::1]:8080/`); a URL `url.parse` rejects is an error with its message. Chunked responses decoded, one connection per request. Unless `headers` has an Accept-Encoding, the request says `Accept-Encoding: gzip`, and a body sent with `Content-Encoding: gzip` or `deflate` is decompressed with the `compress` module (up to 64 MiB; damaged data is an error), the response then leaving out Content-Encoding and Content-Length, which describe the bytes sent |
 | `request_fold(net, method, url, headers, body, init, f)` | `Result[(Response, T), IoError]`: the body is passed to `f: fn(T, Str) -> T` piece by piece as it arrives instead of being held in memory, as it was sent (not decompressed: it asks for no encoding unless `headers` does); the response comes back with an empty body |
 | `request_lines(net, method, url, headers, body, f)` | `Result[Response, IoError]`: for a stream that may never end (a Kubernetes watch, server-sent events, a log follow), each line of a 2xx body is passed to `f: fn(Str) -> Bool` as soon as it has arrived, without its `\n` or `\r\n`; `f` returns `false` to stop, and the connection is closed. Any other status is returned with its whole body, and `f` is not called |
@@ -2441,7 +2499,7 @@ HTTP/1.1, plain or over TLS. The server keeps connections alive between requests
 | `handle(conn, handler) -> Bool` | answer one request, then close |
 | `accept_forever(listener, f) -> IoError` | run `f: fn(Conn) -> Int` on each accepted connection in its own task, until accepting fails; an `interleaved` group too |
 | `serve_stream(conn, handler) -> Int` | like `serve_conn` for a handler `fn(Request, Conn) -> Result[(), IoError]` that writes its own response; an error or panic closes the connection |
-| `server(clock) -> Server`, `struct Server { clock, head_ms, body_ms, write_ms, idle_ms, conn_ms, stop_ms, log_panics }` | time limits for a server's connections (below), defaults 10 s, 30 s, 30 s, 60 s, 10 minutes and, to stop, 25 s; `0` turns one off. `log_panics` (`true`) writes a line to stderr for each handler that panics (below); `false` turns that off |
+| `server(clock) -> Server`, `struct Server { head_ms, body_ms, write_ms, idle_ms, conn_ms, stop_ms, log_panics }` | time limits for a server's connections (below), defaults 10 s, 30 s, 30 s, 60 s, 10 minutes and, to stop, 25 s; `0` turns one off. `log_panics` (`true`) writes a line to stderr for each handler that panics (below); `false` turns that off |
 | `panic_line(method, path, message) -> Str` | the line a server writes to stderr when a handler panics: `http: GET /todos/7: handler panicked: index 3 is out of range for a list of length 2`, with control characters in the three parts escaped (`\n`, `\r`, `\t`, `\u001b`), so it is always one line |
 | `s.serve_forever(listener, handler)`, `s.serve(listener, count, handler)`, `s.serve_conn(conn, handler)`, `s.serve_stream(conn, handler)` | the functions of the same name, within the limits of `Server` `s` |
 | `s.serve_until(listener, stop, handler) -> Result[(), IoError]` | `s.serve_forever` until the channel `stop` closes or gives a value, then stop cleanly (below): `Ok(())` once every connection has ended, or the error if accepting failed |
@@ -2573,7 +2631,7 @@ Regular expressions that never backtrack: a pattern compiles to a program for a 
 | `r.replace_with(s, f)` | every match replaced by `f(match)` |
 | `r.split(s)` | the pieces between matches; an empty pattern splits into characters |
 | `escape(s)` | `s` with metacharacters escaped, to match it literally |
-| `struct Match { text, start, end, groups, names }`, `m.capture(i)`, `m.named(name)` | `start` and `end` are byte offsets; `capture(0)` is the whole match; a group that did not take part is `None` |
+| `struct Match { text, start, end }`, `m.capture(i)`, `m.named(name)` | `start` and `end` are byte offsets; `capture(0)` is the whole match; a group that did not take part is `None` |
 
 The syntax is a subset of RE2's: literals; `.` (any character but newline); classes `[abc]`, `[^a-z]`, `[\d_]`; `\d \w \s` and `\D \W \S` (ASCII); `\b \B` word edges; `^ $` (text start and end) and `\A \z`; `* + ? {n} {n,} {n,m}` (counts up to 1000), each lazy with a trailing `?`; `( )` captures, `(?: )` groups without capturing, `(?P<name> )` or `(?<name> )` name a capture, nested at most 250 deep (each capture inside another costs more at every byte searched); `|`; escapes `\n \t \r \f \v \0 \xHH` and `\` before any punctuation. Flags `(?i)` (ASCII case-insensitive), `(?m)` (`^` and `$` match at lines) and `(?s)` (`.` matches newline) apply from where they appear to the end of the pattern. Text is UTF-8: `.` and negated classes match whole characters, and a non-ASCII character is one unit for a quantifier; a byte of a pattern that does not start a well-formed character is a unit of its own, as `chars()` reads it, so `escape(s)` matches `s` whatever bytes it holds. Classes may list non-ASCII characters but not ranges of them, and a negated class cannot list them. Backreferences and lookaround are not supported, since they need backtracking. A Limen string needs `\{` for a literal brace, so `\d{4}` is written `"\\d\{4\}"`.
 
@@ -2608,7 +2666,7 @@ Calendar dates and times as pure functions of epoch milliseconds (and `within`, 
 | `seconds(n)`, `minutes(n)`, `hours(n)`, `days(n)` | durations in milliseconds: `now + time.days(3)` |
 | `add_months(ms, n)` | same time of day `n` months later, the day clamped to the month's end |
 | `is_leap_year(y)`, `days_in_month(y, m)`, `month_name(m)`, `weekday_name(d)` | |
-| `struct Zone { name, ... }` | a zone: its offsets over history and the POSIX rule for times after the last listed change |
+| `struct Zone { name }` | a zone: its offsets over history and the POSIX rule for times after the last listed change |
 | `zone(clock, name) -> Result[Zone, IoError]` | the zone `name` (`"Europe/Madrid"`) from the system's database. `"UTC"`, `"Z"` and an offset (`"+02:00"`, `"-0330"`) give `utc()` and `fixed_zone` without the database, so they work where there is none; a name the database lacks, or one that is not a zone's name, is an `Err` |
 | `local_zone(clock) -> Result[Zone, IoError]` | the zone the system is set to: the one `TZ` names when it is set (a zone of the database, or a POSIX rule such as `"UTC0"` or `"CET-1CEST,M3.5.0,M10.5.0/3"`; an `Err` when it is neither), else `/etc/localtime`, and UTC on a system with neither or with `TZ` set but empty. Its name is the database's, or the rule, when the system says it, else `"Local"` |
 | `utc()`, `fixed_zone(offset_minutes)` | zones that need no database: UTC, and one always at an offset, named and abbreviated by it (`"+02:00"`) |
@@ -2719,7 +2777,7 @@ fn main(root: Root) -> Result[(), IoError] {
 - `postgres.connect(net, rand, address, weak_login = false)` connects and logs in. `address` is `postgres://user:password@host:port/database` (`postgresql://` too; percent-escapes in the parts are decoded); the port defaults to 5432 and the database to the user's name. Logging in takes SCRAM-SHA-256 (Postgres's default since 14), and the server must prove it knows the password too: a server that skips that step is refused. `Rand` gives SCRAM's nonce. MD5 and cleartext logins send what an impostor posing as the server could reuse or read, so they are refused unless the call asks for them with `weak_login: true` (on `pool` too). A refused login is `Err(Failed("postgres: password authentication failed for user \"app\" (28P01)"))`, the server's message and its SQLSTATE code, as every server error is.
 - The connection is TLS, with the server's certificate checked against the address's host, unless the address says `?sslmode=disable`. Postgres asks for TLS inside the plain connection (an SSLRequest), and the client starts it with `conn.start_tls`; a server that does not offer TLS is an error saying to add `?sslmode=disable`. Every other `sslmode` (`require`, `verify-full`, `prefer`, ...) means TLS with the certificate checked, the only TLS Limen speaks.
 - `exec(text, params = [])`, `query`, `query_one`, `all`, `one`, `transaction` and `close` are as in `sql`, with Postgres's placeholders: `$1`, `$2`, ... take `params` in order. Without parameters a statement goes as one simple query, so `exec` may hold several statements separated by `;`; with them it goes as Parse, Bind, Execute and Sync, each value as text. `exec` returns the rows the statement changed, from the server's `INSERT 0 3`.
-- `postgres.Value` has the same variants as `sql.Value`: `Null`, `Int`, `Float`, `Text`, `Blob`. A column reads by its type: `bool` as `Int(1)` or `Int(0)`, `smallint`, `integer`, `bigint` and `oid` as `Int`, `real` and `double precision` as `Float`, `bytea` as `Blob`, and everything else (`numeric`, `text`, dates, `json`) as `Text`, the server's text for it. A struct's `Bool` field goes as the text `true` or `false`.
+- `postgres.Value` has the same variants as `sql.Value`, `Null`, `Int`, `Float`, `Text` and `Blob`, and may gain others. A column reads by its type: `bool` as `Int(1)` or `Int(0)`, `smallint`, `integer`, `bigint` and `oid` as `Int`, `real` and `double precision` as `Float`, `bytea` as `Blob`, and everything else (`numeric`, `text`, dates, `json`) as `Text`, the server's text for it. A struct's `Bool` field goes as the text `true` or `false`.
 - `postgres.decode(row)`, `db.all(text, params)`, `db.one(text, params)` and `postgres.values(x)` convert rows and structs as `sql`'s do: the compiler writes the conversion for each struct, and a row that does not fit is an `Err` naming the column and the field.
 - A `Db` is one connection, used by one task at a time: a statement is a request and its whole answer. `postgres.pool(net, rand, address, size, weak_login = false)` opens `size` connections and returns them in a `Chan[Db]`; `postgres.using(pool, |db| ...)` takes one, waiting while all are in use, runs the closure, and puts the connection back however the closure ends. A server shares the pool with every request.
 
@@ -2745,7 +2803,7 @@ k.watch("/apis/limen.dev/v1/staticsites", version, |line| ...)?
 - `k.namespace()` is the namespace from the service account, without surrounding whitespace, or the kubeconfig context's.
 - `get(path)`, `list(path)` and `delete(path)` send `GET`, `GET` and `DELETE` to `path`, which starts with `/` and may have a query. `delete(path, uid: Some(id))` deletes that very object: it sends a `DeleteOptions` whose precondition is the uid, and the server answers 409 when the object there has another (it was deleted and made again). `create(path, manager, body)` sends `POST` to a collection's `path` with `body` as JSON and `fieldManager=MANAGER` added to the query; the server answers 409 when the name is taken, where `apply` would change the object there. `apply(path, manager, body)` is server-side apply: `PATCH` with `Content-Type: application/apply-patch+yaml`, `body` as JSON, and `fieldManager=MANAGER&force=true` added to the query (`MANAGER` percent-encoded), so the fields `body` sets become the manager's, a change made to them by hand is put back, and fields it does not set are left alone. `patch_status(path, body)` sends `body` as a merge patch (`application/merge-patch+json`) to `PATH/status`. Each returns `Result[(Int, json.Value), IoError]`.
 - Every request says `Accept: application/json` and, in a pod or with a kubeconfig token (an exec plugin's included), `Authorization: Bearer TOKEN`. Every answer is `Ok((status, value))`, an error status included: a 404 or a 409 comes back as `Ok` with the server's `kind: Status` object as the value, for the caller to act on. An empty body is `json.Null`. `Err` is for what got no answer (the connection, TLS) and for a body that is not JSON, `Err(Failed("kube: GET /path: the answer (502) is not JSON: ..."))` with the first 200 bytes of it.
-- `watch(path, resource_version, f) -> Result[kube.Watch, IoError]` sends `GET` with `watch=1&resourceVersion=V&allowWatchBookmarks=true` added to the query (no `resourceVersion` when it is `""`: from now) and passes each event line, `{"type": "ADDED", "object": {...}}`, to `f: fn(Str) -> Bool` as it arrives, as `http.request_lines` does, until `f` returns `false` or the API server ends the watch. BOOKMARK events reach `f` too. It returns `kube.Watch { status, resource_version, message }`. `resource_version` is the last `object.metadata.resourceVersion` it saw, from an event or a BOOKMARK, including the event `f` stopped at (the `resource_version` given when none came), so a loop that resumes a watch takes it from there and needs no `Shared`: `let w = k.watch(path, version, f)?` then `version = w.resource_version`. `status` is the HTTP status, and an error status (410 Gone, for a version too old) sends nothing to `f`. An `ERROR` event in a 200 stream ends the watch the same way: it is not passed to `f`, nothing after it is read, and `status` is the `code` of its Status object (500 when it has none), so the API server's in-stream 410 is `status == 410` like the other; then list again and watch from the list's `metadata.resourceVersion`. `message` is the Status object's `message` for an error status or an `ERROR` event, `""` otherwise. This is a breaking change made before 1.0: `watch` returned only the status, `Result[Int, IoError]`, and passed `ERROR` events to `f`.
+- `watch(path, resource_version, f) -> Result[kube.Watch, IoError]` sends `GET` with `watch=1&resourceVersion=V&allowWatchBookmarks=true` added to the query (no `resourceVersion` when it is `""`: from now) and passes each event line, `{"type": "ADDED", "object": {...}}`, to `f: fn(Str) -> Bool` as it arrives, as `http.request_lines` does, until `f` returns `false` or the API server ends the watch. BOOKMARK events reach `f` too. It returns a `kube.Watch`, with `status`, `resource_version` and `message`. `resource_version` is the last `object.metadata.resourceVersion` it saw, from an event or a BOOKMARK, including the event `f` stopped at (the `resource_version` given when none came), so a loop that resumes a watch takes it from there and needs no `Shared`: `let w = k.watch(path, version, f)?` then `version = w.resource_version`. `status` is the HTTP status, and an error status (410 Gone, for a version too old) sends nothing to `f`. An `ERROR` event in a 200 stream ends the watch the same way: it is not passed to `f`, nothing after it is read, and `status` is the `code` of its Status object (500 when it has none), so the API server's in-stream 410 is `status == 410` like the other; then list again and watch from the list's `metadata.resourceVersion`. `message` is the Status object's `message` for an error status or an `ERROR` event, `""` otherwise. This is a breaking change made before 1.0: `watch` returned only the status, `Result[Int, IoError]`, and passed `ERROR` events to `f`.
 - The token: the kubelet rewrites it as it rotates (about hourly). Before each request the client compares the token file's `modified_ms` (`Fs.info`) with the token it read and reads the file again when it is newer, so it needs no `Clock`, and keeps what it read. After a `401` it reads the token again, keeps it, and sends the request once more, and returns that answer, a second `401` included.
 - The request methods (`get`, `list`, `create`, `delete`, `apply`, `patch_status` and `watch`) take `mut self`, so a client is declared `let mut k = ...` (or passed as a `mut` parameter, `fn sync(mut k: kube.Client)` called `sync(mut k)`): the credentials a request fetches again (a rotated token; for an `ExecClient`, the plugin's fresh credential) are kept in the client for the next one. This is a breaking change made before 1.0: they took `self` until the kubeconfig support came. `namespace()` takes `self`.
 - A `Client` holds no connection: each request opens its own. Tasks can share one by each taking its own copy, `g.go(|| { let mut mine = k; ... })`; each copy then fetches and keeps its own credentials.
@@ -2768,7 +2826,7 @@ match cache.get("todo:1")? {
 ```
 
 - `redis.connect(net, address, password = "", user = "")` connects to `address`: `host:port` or `redis://host:port` in plain TCP, `rediss://host:port` over TLS with the server's certificate checked (the port defaults to 6379). It logs in with `AUTH` when given a password (and a user, for an ACL user).
-- Methods for the common commands: `get(key) -> Option[Str]`, `set(key, value, ttl = 0)` (with `ttl`, `SET ... EX`), `del(key) -> Bool`, `exists(key) -> Bool`, `incr(key, by = 1) -> Int`, `expire(key, seconds) -> Bool`, `ttl(key) -> Int` (-1 for no expiry, -2 for no key), `publish(channel, message) -> Int` and `ping() -> Bool`. `run(words)` sends any other command, as its words, and returns the reply, a `redis.Reply`: `Simple(Str)`, `Number(Int)`, `Bulk(Str)`, `Nil`, `Many(List[Reply])`. Each word goes as its own bulk string, so keys and values may hold any bytes. An error reply (`-ERR ...`) is `Err(Failed("redis: ..."))`.
+- Methods for the common commands: `get(key) -> Option[Str]`, `set(key, value, ttl = 0)` (with `ttl`, `SET ... EX`), `del(key) -> Bool`, `exists(key) -> Bool`, `incr(key, by = 1) -> Int`, `expire(key, seconds) -> Bool`, `ttl(key) -> Int` (-1 for no expiry, -2 for no key), `publish(channel, message) -> Int` and `ping() -> Bool`. `run(words)` sends any other command, as its words, and returns the reply, a `redis.Reply` (which may gain variants, so a `match` on one needs a `_`): `Simple(Str)`, `Number(Int)`, `Bulk(Str)`, `Nil`, `Many(List[Reply])`. Each word goes as its own bulk string, so keys and values may hold any bytes. An error reply (`-ERR ...`) is `Err(Failed("redis: ..."))`.
 - A `Client` is one connection, used by one task at a time. `redis.pool(net, address, size, password = "", user = "")` and `redis.using(pool, |c| ...)` lend connections to tasks as `postgres.pool` does.
 
 ### stream
@@ -2822,7 +2880,7 @@ let e = http2.server(root.clock).serve_forever(l, |r| http2.text(200, "hello {r.
 
 - `http2.server(clock) -> Server` holds a connection's limits: `idle_ms` (60 s) with no request on it, `wait_ms` (30 s) for one wait on the client (more of a body, room to send, a write), `max_streams` (128) requests at once, and `max_body` (64 MB) for a body read whole, and `log_panics` (`true`) for the line a handler that panics writes to stderr. Change them with `with`; `0` turns a time limit off. `s.serve_conn(c, handler)`, `s.serve_calls(c, handler)` and `s.serve_forever(l, handler)` serve within them; the functions of the same names have no time limits, so use a `Server` for anything that listens on a network.
 - `http2.serve_conn(c, handler: fn(Request) -> Response) -> Int` serves one connection until the client closes it, reading each request whole, and returns how many requests it answered. The connection is one that agreed to `h2` (`Listen.offering`) or a plain one whose client speaks HTTP/2 from its first byte. `http2.serve_forever(l, handler)` does it for each connection a listener accepts and returns the error that stopped it. A handler that panics, or whose response HTTP/2 has no place for (a `Connection` header, a line break in a value), is a 500; a body over `max_body` is a 413. A handler that panics, here or in `serve_calls`, writes `http.panic_line` to stderr, as in `http`, unless the `Server`'s `log_panics` (`true` by default) is `false`.
-- `http2.Request` has `method`, `path`, `scheme`, `authority`, `headers` (lower-case names, the pseudo-headers left out, `cookie` fields joined), `body` and `trailers`; `r.header(name)` finds one. `http2.respond(status, headers, body, trailers = [])` and `http2.text(status, body)` make a `Response`, with `content-length` added when it is not given. No body is sent for HEAD, 204 or 304.
+- `http2.Request` has `method`, `path`, `scheme`, `authority`, `headers` (lower-case names, the pseudo-headers left out, `cookie` fields joined), `body` and `trailers`; `r.header(name)` finds one. `http2.respond(status, headers, body, trailers = [])` and `http2.text(status, body)` make a `Response`, with `content-length` added when it is not given, and `http2.new_request(method, path, headers, body)` a `Request` to call a handler with, in a test say; both types may gain fields. No body is sent for HEAD, 204 or 304.
 - `http2.serve_calls(c, handler: fn(Call) -> Result[(), IoError])` is for handlers that read and write as they go. `call.request` is the head; `call.read()` is the next piece of the body, `None` at its end, and gives the client room to send more; `call.body()` is the rest of it whole, and `call.trailers()` what came after it. `call.send_head(status, headers = [])`, then `call.send(data)` as often as wanted, waiting for the client's windows, then `call.finish(trailers = [])`. One task may read while another sends. A handler that returns an `Err`, panics or does not finish resets the stream (INTERNAL_ERROR).
 - A malformed request (pseudo-headers missing, repeated or out of place, upper-case or connection-specific names, a body that is not as long as its `content-length`) resets its stream; a request past `max_streams` is refused (REFUSED_STREAM, safe to send again). A frame the protocol does not allow ends the connection with GOAWAY, as do a header block over 64 KB and a client that resets 1000 more requests than it lets be answered. A connection with no request on it for `idle_ms` gets GOAWAY and is closed, whatever PINGs it sends. The server never panics on what a client sends.
 - Not supported: server push, priorities (ignored) and h2c upgrade.
@@ -2844,11 +2902,11 @@ A gRPC client and server, over `http2`, with messages in protobuf's wire format 
 use grpc
 
 pub struct HelloRequest {
-    name: Str @field(1),
+    pub name: Str @field(1),
 }
 
 pub struct HelloReply {
-    message: Str @field(1),
+    pub message: Str @field(1),
 }
 
 let c = grpc.connect(root.net, "greeter.example.com:443")?
@@ -2861,7 +2919,7 @@ c.close()
 - `c.call(path, req, metadata = []) -> Result[Resp, Status]` calls the method at `path` (`"/package.Service/Method"`) with the message `req` and waits for the one message that answers it. It is a POST with `content-type: application/grpc` and `te: trailers`, then `metadata` (a `List[http.Header]`, sent as headers; the value of a name ending in `-bin` is sent as given, base64 already), and the body framed as gRPC frames a message: a byte 0 (not compressed), the length in four bytes, big-endian, and `protobuf.encode(req)`. `Req` and `Resp` are structs with `@field` numbers, as for `protobuf.encode` and `protobuf.decode`: the compiler writes `call` for each pair of types it is used with, so both must be known where it is used, `Resp` usually from the result's type (`let r: HelloReply = c.call(path, req)?`), or the call is E0212 ("`grpc.call` needs to know the type it converts here, and it is the type parameter `T`"), as is a type with no protobuf form ("`grpc.call` cannot convert `Bare`: field `id` of `Bare` has no `@field` number"). Metadata may not take gRPC's names or HTTP/2's (a name starting with `:` or `grpc-`, `content-type`, `te`, and the connection-specific ones): such a call is `INTERNAL` before anything is sent.
 - `c.call_within(clock, ms, path, req, metadata = [])` is `call` with a deadline: the server is told it (`grpc-timeout`, in milliseconds, or a coarser unit past eight digits), and a call still waiting after `ms` milliseconds on `clock` is `DEADLINE_EXCEEDED`, its stream reset; the connection stays usable. A deadline of 0 or less is `DEADLINE_EXCEEDED` before anything is sent.
 - `c.call_bytes(path, req, metadata = []) -> Result[Bytes, Status]` and `c.call_bytes_within(clock, ms, path, req, metadata = [])` are the same with the messages as `Bytes`, encoded and decoded by the caller.
-- `grpc.Status` has `code` (a `grpc.Code`), `message` (`Str`) and `details` (`Bytes`). `grpc.Code` has gRPC's seventeen codes, numbered 0 to 16 in this order: `Ok`, `Cancelled`, `Unknown`, `InvalidArgument`, `DeadlineExceeded`, `NotFound`, `AlreadyExists`, `PermissionDenied`, `ResourceExhausted`, `FailedPrecondition`, `Aborted`, `OutOfRange`, `Unimplemented`, `Internal`, `Unavailable`, `DataLoss`, `Unauthenticated` (written `grpc.NotFound` outside the module). `code.number()` is its number, `code.name()` its name as gRPC writes it (`NOT_FOUND`), and `grpc.code_of(n)` the code numbered `n`, `Unknown` for a number gRPC does not have. `status.message()` is `grpc: NOT_FOUND: no such item` (`grpc: NOT_FOUND` with no message), so a `Status` is an `Error` (section 4).
+- `grpc.Status` has `code` (a `grpc.Code`), `message` (`Str`) and `details` (`Bytes`); it may gain fields, so make one with `grpc.fail` and add details with `with`. `grpc.Code` has gRPC's seventeen codes, numbered 0 to 16 in this order: `Ok`, `Cancelled`, `Unknown`, `InvalidArgument`, `DeadlineExceeded`, `NotFound`, `AlreadyExists`, `PermissionDenied`, `ResourceExhausted`, `FailedPrecondition`, `Aborted`, `OutOfRange`, `Unimplemented`, `Internal`, `Unavailable`, `DataLoss`, `Unauthenticated` (written `grpc.NotFound` outside the module). `code.number()` is its number, `code.name()` its name as gRPC writes it (`NOT_FOUND`), and `grpc.code_of(n)` the code numbered `n`, `Unknown` for a number gRPC does not have. `status.message()` is `grpc: NOT_FOUND: no such item` (`grpc: NOT_FOUND` with no message), so a `Status` is an `Error` (section 4).
 - How a call ends: the status comes from the trailers, or from the headers when the response has no body (trailers-only). `grpc-status` `0` is a success, with the response's message; any other is `Err(Status)` with that code (a number gRPC does not have reads as `Unknown`), the message from `grpc-message`, percent-decoded, and the details from `grpc-status-details-bin`, base64-decoded (no bytes when it is missing or not base64). A response with no `grpc-status` is `Unknown`. An HTTP status other than 200 maps as gRPC's table does: 400 `Internal`, 401 `Unauthenticated`, 403 `PermissionDenied`, 404 `Unimplemented`, 429, 502, 503 and 504 `Unavailable`, any other `Unknown`, with the message "the server answered with HTTP status N". A request that got no response (`http2`'s `Err`: the connection failed or closed, the stream was reset, the server is going away) is `Unavailable` with that error's text. A successful status whose body is not exactly one message is `Internal` saying why ("the response holds no message", "the response holds more than one message", "the response's message is cut short: 2 of 9 bytes", "the response's message is compressed, and no compression was asked for"), as is a message that does not decode ("the response does not decode: ...", protobuf's error).
 - `grpc.frame(msg)` frames a message and `grpc.unframe(body)` reads the one message of a response's body, with the errors above. `grpc.decode_message(s)` percent-decodes `grpc-message` text, keeping a `%` not followed by two hex digits as it is, and `grpc.encode_message(s)` percent-encodes it as a server sends it (every byte outside printable ASCII, and `%`). `grpc.timeout(ms)` is the `grpc-timeout` value for a deadline.
 - Streaming calls, for methods that stream either way or both: `c.open(path, metadata = []) -> Result[Stream, Status]` starts one, with the headers `call` sends, and `c.open_within(clock, ms, path, metadata = [])` with a deadline for the whole call (`grpc-timeout`; a send or receive still waiting when it passes is `DEADLINE_EXCEEDED`). `s.send(msg: Bytes)` sends one message as bytes, encoded by the caller, `s.close_send()` says there are no more, and `s.recv()` (on a `mut` stream) is the next message from the server, or `None` once the server ended the call with OK; any other status is `Err` with it, read as `call` reads one, and an HTTP status other than 200 maps as for `call`. `s.headers()` and `s.trailers()` are the server's metadata before and after its messages. `s.end()` is done with the call, cancelling it if the server has not ended it; call it once done, however the call went. A message larger than `grpc.max_message()` (4 MB) is `RESOURCE_EXHAUSTED`, a compressed one `UNIMPLEMENTED`, and a call that ends partway through a message `INTERNAL`.
@@ -3117,7 +3175,7 @@ fn main(root: Root) {
 
 | Item | Meaning |
 | --- | --- |
-| `enum Level { Debug, Info, Warn, Error }` | in that order, so `Warn > Info` |
+| `enum Level { Debug, Info, Warn, Error, .. }` | in that order, so `Warn > Info`. It may gain levels, so a `match` on one needs a `_` |
 | `to_stdout(out)`, `to_stderr(err)` | a Logger writing text lines of `Info` and above |
 | `l.level(min)`, `l.json()`, `l.text()`, `l.with_clock(clock)` | the Logger writing `min` and above, as JSON or text, with timestamps (UTC, ISO 8601) |
 | `l.field(key, value)`, `l.fields(pairs)` | the Logger adding fields whose values are text to every line, after the ones it has |
@@ -3145,7 +3203,7 @@ l.int("conn", id).debug("accepted")      // written
 
 Reading the level is one atomic load. `l.level(min)` on such a Logger goes back to a level of its own. A Logger holds only the reading half of the `LevelVar`: code handed a Logger logs at the shared level and cannot change it, and only code handed the `LevelVar` itself can `set` it. A `LevelVar` is no capability and needs no grant: `limen caps` shows a function taking one as `pure itself, runs callbacks (via log.LevelVar.read)`.
 
-A function taking a Logger takes the capabilities it holds, so `limen caps` shows them, `Stderr (via log.Logger.sink.ToStderr)`, with `+ callbacks`, since the Logger may read a shared level. `struct Logger` has two fields besides `sink`, `min`, `format`, `fields` and `clock`: `bare`, the positions in `fields` of the values JSON writes without quotes, and `live`, the function a `level_from` Logger reads its level with. Make a Logger with `to_stdout` or `to_stderr`, not with a literal.
+A function taking a Logger takes the capabilities it holds, so `limen caps` shows them, `Stderr (via log.Logger.sink.ToStderr)`, with `+ callbacks`, since the Logger may read a shared level. Make a Logger with `to_stdout` or `to_stderr`; its fields are private.
 
 ### metrics
 
@@ -3241,13 +3299,13 @@ UUIDs (RFC 9562), as 16 bytes written `f81d4fae-7dec-41d0-a765-00a0c91e6bf6`. Ve
 
 | Item | Meaning |
 | --- | --- |
-| `struct Uuid { bytes: Bytes }` | the 16 bytes, most significant first |
+| `struct Uuid` | 16 bytes, read with `to_bytes()` |
 | `v4(rand) -> Uuid`, `v7(rand, clock) -> Uuid` | a random one, and a time-ordered one |
 | `from_random(random: Bytes)`, `v7_from(ms, random: Bytes)` | the same from bytes you give (16, and 10), with the version and variant bits set; fewer bytes panic |
 | `parse(s) -> Result[Uuid, Str]` | 32 hex digits in either case, as 8-4-4-4-12 or without dashes, optionally in braces or after `urn:uuid:`; the error names the byte |
 | `u.to_str()` | lowercase, with dashes |
 | `u.version()`, `u.time_ms() -> Option[Int]` | 4, 7, or 0 for `nil()`; the time of a version 7 one |
-| `nil()`, `from_bytes(b) -> Result[Uuid, Str]` | all zeros; exactly 16 bytes |
+| `nil()`, `from_bytes(b) -> Result[Uuid, Str]`, `u.to_bytes()` | all zeros; exactly 16 bytes; those bytes, most significant first |
 
 ```
 use uuid
@@ -3264,7 +3322,7 @@ Integers of any size. An `Int` wraps at 64 bits (section 3); a `BigInt` grows in
 
 | Item | Meaning |
 | --- | --- |
-| `struct BigInt { size: Int, limbs: Bytes }` | how it is stored: the count of base-1,000,000,000 digits, negative for a negative number and 0 for zero, and the digits, most significant first, 4 bytes each (999,999,999 minus each digit for a negative number). Make one with the functions below; a value built by hand with other contents is not a number. `"{x}"` prints these fields: print with `x.to_str()` |
+| `struct BigInt` | a number, made with the functions below. Its fields are private; `"{x}"` prints them, so print with `x.to_str()` |
 | `from_int(n) -> BigInt`, `zero()`, `one()`, `pow10(n)` | the number `n`; 0; 1; 10 to the power `n` (a negative `n` panics) |
 | `parse(s) -> Result[BigInt, Str]` | digits after an optional `+` or `-`, and nothing else: no spaces, `_`, point or exponent. Zeros in front are read. The error names the byte: "bigint: not a digit at byte 2" |
 | `x.to_str()` | decimal, `-` before a negative number |
@@ -3301,8 +3359,8 @@ Arithmetic is methods, as for `bigint`: `price.mul(qty).round(2, decimal.HalfEve
 
 | Item | Meaning |
 | --- | --- |
-| `struct Decimal { sign: Int, exp: Int, digits: Str }` | how it is stored: -1, 0 or 1; the power of ten the number 0.DIGITS is multiplied by (negated for a negative number); and the digits from the first that is not 0 to the last (9 minus each, then `:`, for a negative number). Make one with the functions below; a value built by hand with other contents is not a number. `"{x}"` prints these fields: print with `x.to_str()` |
-| `enum Rounding` | `HalfEven` (to the nearest, a tie to the even digit: 2.5 to 2, 3.5 to 4; banker's rounding), `HalfUp` (a tie away from zero: 2.5 to 3, -2.5 to -3), `HalfDown` (a tie toward zero), `Down` (toward zero), `Up` (away from zero), `Floor` (toward negative infinity), `Ceiling` (toward positive infinity) |
+| `struct Decimal` | a number, made with the functions below. Its fields are private; `"{x}"` prints them, so print with `x.to_str()` |
+| `enum Rounding` | `HalfEven` (to the nearest, a tie to the even digit: 2.5 to 2, 3.5 to 4; banker's rounding), `HalfUp` (a tie away from zero: 2.5 to 3, -2.5 to -3), `HalfDown` (a tie toward zero), `Down` (toward zero), `Up` (away from zero), `Floor` (toward negative infinity), `Ceiling` (toward positive infinity). It may gain modes |
 | `parse(s) -> Result[Decimal, Str]` | digits with an optional point among them, after an optional `+` or `-`, then optionally `e` or `E` and a power of ten from -10000 to 10000: `19.99`, `-0.050`, `.5`, `5.`, `1.5e3`. Every digit is kept, however many. No spaces, `_`, `NaN` or `Infinity`. The error names the byte: "decimal: not a digit at byte 1" |
 | `from_int(n)`, `from_bigint(b)`, `zero()` | a whole number |
 | `from_unscaled(unscaled: BigInt, scale: Int)` | `unscaled` with its last `scale` digits after the point: 1999 and 2 is 19.99, cents as an amount; a negative `scale` adds zeros |
@@ -3342,8 +3400,8 @@ use table                      // a library: examples/table.lmn
 
 @derive(shape)
 pub struct User {
-    name: Str,
-    age: Option[Int] @key("years"),
+    pub name: Str,
+    pub age: Option[Int] @key("years"),
 }
 
 fn main(root: Root) -> Result[(), Str] {
@@ -3380,7 +3438,7 @@ pub fn write[T](rows: List[T], s: shape.Of[T]) -> Result[Str, Str] {
 | --- | --- |
 | `struct Of[T] { ty: Type, to: fn(T) -> Value, from: fn(Value) -> Result[T, Str] }` | the shape of `T`: its description; `to`, which takes a value apart; and `from`, which builds one, or says what does not fit ("shape: expected an Int, found a Bool"). The fields are functions, called as `(s.to)(x)` |
 | `of[T]() -> Of[T]` | the shape of the type expected where it is written, which the compiler puts in its place (section 4): `let s: shape.Of[User] = shape.of()`. E0133 where the type is not known, is a type parameter, or has no shape |
-| `enum Type` | a type's description: `IntType`, `FloatType`, `BoolType`, `StrType`, `BytesType`; `Fixed(Str)`, a fixed-size integer by its name, `"Int32"`; `List(List[Type])` and `Option(List[Type])` with their one item's type, `Map(List[Type])` with its key's and its value's, `Tuple(List[Type])` with its items'; `Struct(Str, List[Field])`, a struct's name and fields; `Enum(Str, List[Case])`, an enum's name and variants (a `Result` is the enum of `Ok` and `Err`). The five plain types end in `Type` because `Int`, `Float`, `Bool`, `Str` and `Bytes` are a `Value`'s variants, and a module's variants share one set of names |
+| `enum Type` | a type's description: `IntType`, `FloatType`, `BoolType`, `StrType`, `BytesType`; `Fixed(Str)`, a fixed-size integer by its name, `"Int32"`; `List(List[Type])` and `Option(List[Type])` with their one item's type, `Map(List[Type])` with its key's and its value's, `Tuple(List[Type])` with its items'; `Struct(Str, List[Field])`, a struct's name and fields; `Enum(Str, List[Case])`, an enum's name and variants (a `Result` is the enum of `Ok` and `Err`). The five plain types end in `Type` because `Int`, `Float`, `Bool`, `Str` and `Bytes` are a `Value`'s variants, and a module's variants share one set of names. It may gain variants, as `Value` may |
 | `struct Field { name: Str, key: Str, ty: Type }` | a struct's field: its name, its key outside Limen (its `@key`, or its name) and its type |
 | `struct Case { name: Str, payload: List[Type] }` | an enum's variant: its name and the types of what it holds |
 | `enum Value` | a value taken apart: `Null`, an Option's `None` (its `Some(x)` is `x` itself, so `Some(None)` reads back as `None`); `Bool(Bool)`, `Int(Int)` (every integer type), `Float(Float)`, `Str(Str)`, `Bytes(Bytes)`; `Items(List[Value])`, a list, and a map as its entries in order, each `Items([key, value])`; `Fields(List[Value])`, a struct's or a tuple's values in declaration order; `Variant(Int, List[Value])`, an enum's variant by its index, with what it holds |

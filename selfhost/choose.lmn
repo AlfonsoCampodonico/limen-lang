@@ -19,12 +19,12 @@ use versions
 // The program's manifest with every package in `deps`, and what finding
 // them asked of the disk besides the files read, which are in `files`.
 pub struct Chosen {
-    manifest: package.Manifest,
-    files: List[diag.Source],
+    pub manifest: package.Manifest,
+    pub files: List[diag.Source],
     // each package's limen.toml that is not there
-    missing: List[Str],
+    pub missing: List[Str],
     // each limen.toml asked whether it is the program's own, and the answer
-    same: List[(Str, Bool)],
+    pub same: List[(Str, Bool)],
 }
 
 // Who asks for a package: the asker's name ("" the program), its line, and

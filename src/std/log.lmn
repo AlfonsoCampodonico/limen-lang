@@ -37,6 +37,7 @@ pub enum Level {
     Info,
     Warn,
     Error,
+    ..
 }
 
 // How a line is written: `INFO  served path=/` or
@@ -44,10 +45,11 @@ pub enum Level {
 pub enum Format {
     Text,
     Json,
+    ..
 }
 
 // Where the lines go.
-pub enum Sink {
+enum Sink {
     ToStdout(Stdout),
     ToStderr(Stderr),
 }

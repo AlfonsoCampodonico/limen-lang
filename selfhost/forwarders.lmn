@@ -35,15 +35,17 @@ fn embed_type(s: ast.StructDecl, f: Str) -> Option[(Str, List[ast.TyExpr])] {
     }
 }
 
-// Find a member of struct `n`; `has(t)` says whether struct `t` declares it.
-fn lookup(structs: Map[Str, ast.StructDecl], has: fn(Str) -> Bool, n: Str) -> Found {
+// Find a member of struct `n`, as the code of `file` sees it: `has(t)` says
+// whether struct `t` declares it, and a private embedded field of another
+// file is passed over.
+fn lookup(structs: Map[Str, ast.StructDecl], has: fn(Str) -> Bool, n: Str, file: Int) -> Found {
     if has(n) {
         return Own
     }
     // each struct reached at this depth, with the fields that reach it
     let embeds_of = |at: (Str, List[Str])| match structs.get(at.0) {
         Some(s) => s.embeds.flat_map(|f| match embed_type(s, f) {
-            Some((t, _)) if structs.contains(t) => [(t, at.1 + [f])],
+            Some((t, _)) if structs.contains(t) && ast.shows(s, file, f) => [(t, at.1 + [f])],
             _ => [],
         }),
         None => [],
@@ -264,7 +266,7 @@ pub fn forwarders(items: List[ast.Item], next: Int) -> (List[ast.Item], Int) {
         let below = reach(structs, [], s.name).filter(|t| t != s.name)
         let names = methods.keys().filter(|k| below.any(|t| k.starts_with(t + "::"))).map(method_name).distinct().sort()
         for m in names {
-            match lookup(structs, |t| methods.contains(t + "::" + m), s.name) {
+            match lookup(structs, |t| methods.contains(t + "::" + m), s.name, s.span.file) {
                 Path(path, t) => match forwarder(structs, s, path, methods[t + "::" + m], id) {
                     Some((f, after)) => {
                         out.push(IFn(f))

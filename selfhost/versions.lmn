@@ -8,10 +8,10 @@
 // is none of that is not a version, and fits only itself.
 
 pub struct Version {
-    major: Int,
-    minor: Int,
-    patch: Int,
-    pre: List[Str],
+    pub major: Int,
+    pub minor: Int,
+    pub patch: Int,
+    pub pre: List[Str],
 }
 
 // The number `s` writes, when it is one to nine digits.

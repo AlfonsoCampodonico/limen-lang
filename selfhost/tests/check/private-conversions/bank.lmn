@@ -1,0 +1,77 @@
+// Types with private fields, which this module converts and main.lmn may not.
+use json
+use shape
+
+@derive(shape, default)
+pub struct Account {
+    pub owner: Str @field(1),
+    balance: Int @field(2),
+}
+
+// every field is `pub`, and one holds an Account
+@derive(shape)
+pub struct Branch {
+    pub name: Str @field(1),
+    pub main: Account @field(2),
+}
+
+pub enum Holder {
+    Nobody,
+    One(Account),
+}
+
+// converted through its representation, whose fields are private too
+pub struct Money {
+    cents: Int,
+}
+
+struct Cents {
+    cents: Int,
+}
+
+@encode
+pub fn cents(m: Money) -> Cents {
+    Cents { cents: m.cents }
+}
+
+@decode
+pub fn money_of(c: Cents) -> Result[Money, Str] {
+    Ok(Money { cents: c.cents })
+}
+
+pub struct Sealed[T] {
+    inner: T,
+}
+
+@encode
+pub fn open[T](s: Sealed[T]) -> T {
+    s.inner
+}
+
+@decode
+pub fn seal[T](x: T) -> Result[Sealed[T], Str] {
+    Ok(Sealed { inner: x })
+}
+
+// grows, and shows all it has
+pub struct Note {
+    pub text: Str,
+    ..
+}
+
+pub fn account(owner: Str) -> Account {
+    Account { owner, balance: 0 }
+}
+
+// its own module converts it
+pub fn save(a: Account) -> Str {
+    json.encode(a)
+}
+
+pub fn load(s: Str) -> Result[List[Account], Str] {
+    json.decode(s)
+}
+
+pub fn account_shape() -> shape.Of[Account] {
+    shape.of()
+}

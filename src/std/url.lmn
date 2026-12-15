@@ -15,18 +15,18 @@ use text
 // (`None`): `default_port(u.scheme)` gives the usual one.
 pub struct Url {
     // lowercased: `https`
-    scheme: Str,
-    user: Str,
-    password: Str,
+    pub scheme: Str,
+    pub user: Str,
+    pub password: Str,
     // without the brackets of an IPv6 address: `::1`
-    host: Str,
-    port: Option[Int],
+    pub host: Str,
+    pub port: Option[Int],
     // as written: `/docs/a%20b`
-    path: Str,
+    pub path: Str,
     // without the `?`: `q=1&q=2`
-    query: Str,
+    pub query: Str,
     // without the `#`
-    fragment: Str,
+    pub fragment: Str,
 }
 
 // The parts of `s`. An error names the byte where it went wrong: a scheme

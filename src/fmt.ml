@@ -761,13 +761,28 @@ let variant_end (e : enum_decl) v (vsp : Span.t) ts =
     [ own_attr e.en_attr_of e.en_nums v vsp; own_attr e.en_attr_of e.en_var_deprecated v vsp ]
 
 let struct_close c (s : struct_decl) =
-  closing_brace c (match List.rev (field_keys s) with field :: _ -> field_end s field | [] -> s.st_span.hi)
+  closing_brace c
+    (match (s.st_grows, List.rev (field_keys s)) with
+     | Some sp, _ -> sp.hi
+     | None, field :: _ -> field_end s field
+     | None, [] -> s.st_span.hi)
 
 let enum_close c (e : enum_decl) =
   closing_brace c
-    (match List.rev e.en_variants with
-     | (v, vsp, ts) :: _ -> variant_end e v vsp ts
-     | [] -> e.en_span.hi)
+    (match (e.en_grows, List.rev e.en_variants) with
+     | Some sp, _ -> sp.hi
+     | None, (v, vsp, ts) :: _ -> variant_end e v vsp ts
+     | None, [] -> e.en_span.hi)
+
+(* The `..` at the end of a struct's or an enum's list, on its own line. *)
+let grows c ~single prev = function
+  | None -> ()
+  | Some (sp : Span.t) ->
+    ignore (leading c 4 ~prev:!prev sp.lo);
+    new_line c 4;
+    add c "..";
+    if not single then trailing c sp.hi;
+    prev := sp.hi
 
 let iface_last_hi (i : iface_decl) =
   match List.rev i.if_methods with
@@ -862,12 +877,13 @@ let item c (it : item) =
           ^ attr (own_attr s.st_attr_of s.st_nums f fsp)
           ^ attr (own_attr s.st_attr_of s.st_field_deprecated f fsp)
         in
-        add c ((if List.mem f s.st_embeds then ty t else f ^ ": " ^ ty t) ^ attrs ^ ",");
+        add c ((if pub_field s fsp then "pub " else "") ^ (if List.mem f s.st_embeds then ty t else f ^ ": " ^ ty t) ^ attrs ^ ",");
         let hi = field_end s field in
         if not single then trailing c hi;
         prev := hi)
       (field_keys s);
-    if s.st_fields = [] then add c "}"
+    grows c ~single prev s.st_grows;
+    if s.st_fields = [] && s.st_grows = None then add c "}"
     else begin
       ignore (leading c 4 ~prev:!prev close);
       new_line c 0;
@@ -893,7 +909,8 @@ let item c (it : item) =
         if not single then trailing c hi;
         prev := hi)
       e.en_variants;
-    if e.en_variants = [] then add c "}"
+    grows c ~single prev e.en_grows;
+    if e.en_variants = [] && e.en_grows = None then add c "}"
     else begin
       ignore (leading c 4 ~prev:!prev close);
       new_line c 0;
@@ -928,8 +945,9 @@ let foreign_open c lo =
 let foreign_struct c (s : struct_decl) =
   let close = struct_close c s in
   let head = (if s.st_pub then "pub " else "") ^ "struct " ^ s.st_name ^ " {" in
+  let pub sp = if pub_field s sp then "pub " else "" in
   if not (has_newline c s.st_span.lo close) then
-    add c (head ^ (if s.st_fields = [] then "}" else " " ^ String.concat ", " (List.map (fun (f, _, t) -> f ^ ": " ^ ty t) s.st_fields) ^ " }"))
+    add c (head ^ (if s.st_fields = [] then "}" else " " ^ String.concat ", " (List.map (fun (f, fsp, t) -> pub fsp ^ f ^ ": " ^ ty t) s.st_fields) ^ " }"))
   else begin
     add c head;
     let prev = ref (-1) in
@@ -937,7 +955,7 @@ let foreign_struct c (s : struct_decl) =
       (fun (f, (fsp : Span.t), t) ->
         ignore (leading c 8 ~prev:!prev fsp.lo);
         new_line c 8;
-        add c (f ^ ": " ^ ty t ^ ",");
+        add c (pub fsp ^ f ^ ": " ^ ty t ^ ",");
         trailing c t.tspan.hi;
         prev := t.tspan.hi)
       s.st_fields;
@@ -1026,8 +1044,27 @@ let rec parse_migrating file src =
   with Diag.Fatal { code = "E0130"; fix = Some { edits = [ { at; replacement } ]; _ }; _ } ->
     parse_migrating file (String.sub src 0 at.lo ^ replacement ^ String.sub src at.hi (String.length src - at.hi))
 
-(* Format [src]; raises Diag.Fatal if it does not parse. *)
-let format ~file src =
+(* [src] with `pub` on every field of each `pub struct`, which is what a
+   field without one meant before fields could be private. A struct that has
+   a `pub` field already was written since, and is left as it is. *)
+let pub_fields file src =
+  let src, (f : file) = parse_migrating file src in
+  let at =
+    List.concat_map
+      (function
+        | IStruct s when s.st_pub && s.st_pub_fields = [] -> List.map (fun (_, (sp : Span.t), _) -> sp.lo) s.st_fields
+        | _ -> [])
+      f.items
+  in
+  List.fold_left
+    (fun src lo -> String.sub src 0 lo ^ "pub " ^ String.sub src lo (String.length src - lo))
+    src
+    (List.rev (List.sort compare at))
+
+(* Format [src]; raises Diag.Fatal if it does not parse. [mark]: with
+   [pub_fields] first. *)
+let format ?(mark = false) ~file src =
+  let src = if mark then pub_fields file src else src in
   let src, ({ uses; items } : file) = parse_migrating file src in
   let comments = List.sort compare !Lexer.comments in
   source := src;

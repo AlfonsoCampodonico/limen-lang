@@ -89,6 +89,7 @@ pub enum Algo {
     Sha256,
     Sha1,
     Md5,
+    ..
 }
 
 // A hash in progress: the data fed to it so far, as a state of 32-bit

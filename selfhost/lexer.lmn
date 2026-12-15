@@ -23,17 +23,17 @@ pub enum Kind {
 // A token and where it is: bytes `lo` up to `hi`, and whether a newline
 // came before it (the parser uses that to end statements).
 pub struct Token {
-    kind: Kind,
-    lo: Int,
-    hi: Int,
-    nl: Bool,
+    pub kind: Kind,
+    pub lo: Int,
+    pub hi: Int,
+    pub nl: Bool,
 }
 
 pub struct LexError {
-    code: Str,
-    lo: Int,
-    hi: Int,
-    message: Str,
+    pub code: Str,
+    pub lo: Int,
+    pub hi: Int,
+    pub message: Str,
 }
 
 fn is_keyword(w: Str) -> Bool {
@@ -501,9 +501,9 @@ pub fn lex(src: Str) -> Result[List[Token], LexError] {
 // A `//` comment: where it starts and ends, and its text without the
 // spaces around it. `limen fmt` puts them back.
 pub struct Comment {
-    lo: Int,
-    hi: Int,
-    text: Str,
+    pub lo: Int,
+    pub hi: Int,
+    pub text: Str,
 }
 
 // The tokens of `src` and its comments, in order, as the OCaml lexer's

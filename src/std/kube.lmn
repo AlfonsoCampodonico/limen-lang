@@ -661,16 +661,18 @@ pub fn patch_status(mut self: Client, path: Str, body: json.Value) -> Result[(In
 }
 
 // How a watch ended, from `watch`.
+@derive(default)
 pub struct Watch {
     // the HTTP status, or for an `ERROR` event in the stream the code of its
     // Status object (410 Gone for a version too old): 2xx when the watch ran
     // and ended, or `f` stopped it
-    status: Int,
+    pub status: Int,
     // the last resourceVersion seen, from an event's object or a BOOKMARK,
     // to start the next watch from; the one given when none came
-    resource_version: Str,
+    pub resource_version: Str,
     // the Status object's message for an error, "" otherwise
-    message: Str,
+    pub message: Str,
+    ..
 }
 
 // Watch `path` from `resource_version` (the latest when it is ""), with

@@ -143,8 +143,8 @@ fn closures_of(f: ir.Fn) -> Map[Int, Str] {
 // only when the functions passed there are. `cbs` is empty for a function
 // pure whatever it is passed.
 pub struct Info {
-    heavy: Bool,
-    cbs: List[Int],
+    pub heavy: Bool,
+    pub cbs: List[Int],
 }
 
 // A function's closures and function parameters, and the calls it makes
@@ -469,15 +469,15 @@ pub fn cse(p: ir.Program) -> ir.Program {
 // A kept call's result lives in a slot declared before the loop it is
 // kept across; the slot is filled the first time the call runs.
 pub struct Slot {
-    sid: Int,
-    ty: types.Ty,
+    pub sid: Int,
+    pub ty: types.Ty,
 }
 
 // The slots of a function: by loop (numbered in the order the loops start
 // in the function's text), and by the variable each call's result goes to.
 pub struct Plan {
-    at_loop: Map[Int, List[Slot]],
-    kept: Map[Int, Slot],
+    pub at_loop: Map[Int, List[Slot]],
+    pub kept: Map[Int, Slot],
 }
 
 pub fn no_plan() -> Plan {

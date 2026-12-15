@@ -1,0 +1,117 @@
+// What another module must leave room for when a type ends with `..`.
+use api
+
+fn builds() {
+    let _ = api.Request { method: "GET", path: "/" }
+    let _ = api.Request {}
+    let _ = api.Options { retries: 1 }
+    let _ = api.Secret { name: "a", key: "b" }
+    let _ = api.Limits { depth: 2 }
+    let _: api.Limits = { default() with depth: 2 }
+    let limits: api.Limits = default()
+    let _ = { limits with depth: 2 }
+    let r = api.new_request("GET", "/")
+    let _ = { r with path: "/x" }
+    let _ = api.Error("x")
+    let _: api.Level = api.Debug
+}
+
+fn patterns(r: api.Request) {
+    let api.Request { method, path } = r
+    let api.Request { method: m, .. } = r
+    let api.Request {
+        method: n,
+        path: _,
+    } = r
+}
+
+fn top(l: api.Level) -> Int {
+    match l {
+        Debug => 0,
+        Info => 1,
+        Error(_) => 2,
+    }
+}
+
+fn some_missing(l: api.Level) -> Int {
+    match l { Debug => 0, Info => 1 }
+}
+
+fn covered(l: api.Level) -> Int {
+    match l {
+        Debug => 0,
+        Info => 1,
+        Error(_) => 2,
+        _ => 3,
+    }
+}
+
+fn named(l: api.Level) -> Int {
+    match l {
+        Debug | Info | Error(_) => 2,
+        other => api.rank(other),
+    }
+}
+
+fn twice(l: api.Level) -> Int {
+    match l {
+        _ => 3,
+        Debug => 0,
+    }
+}
+
+fn nested(o: Option[api.Level], p: (api.Level, Bool), e: api.Event, ls: List[api.Level]) -> Int {
+    let a = match o {
+        Some(Debug | Info | Error(_)) => 1,
+        None => 2,
+    }
+    let b = match p {
+        (Debug, _) => 1,
+        (Info | Error(_), true) => 2,
+        (Info | Error(_), false) => 2,
+    }
+    let c = match e {
+        api.Event { level: Debug | Info | Error(_), on: On } => 1,
+        api.Event { level: _, on: Off } => 2,
+    }
+    let d = match ls {
+        [] => 0,
+        [Debug | Info | Error(_), ..] => 1,
+    }
+    a + b + c + d
+}
+
+fn guarded(l: api.Level) -> Int {
+    match l {
+        Debug | Info | Error(_) => 1,
+        _ if api.rank(l) > 2 => 2,
+    }
+}
+
+fn single(s: api.Single) -> Int {
+    match s {
+        Only(n) => n,
+    }
+}
+
+fn closed(c: api.Closed) -> Int {
+    match c {
+        On => 1,
+        Off => 2,
+        _ => 3,
+    }
+}
+
+// a test of one variant is as before
+fn tests(l: api.Level) -> Bool {
+    l == api.Debug && l < api.Info
+}
+
+fn prelude(fs: Fs) -> Result[Int, IoError] {
+    let info = fs.info("x")?
+    let FileInfo { size } = info
+    let _ = FileInfo { size, is_dir: false, modified_ms: 0 }
+    Ok(size)
+}
+
+fn main() {}

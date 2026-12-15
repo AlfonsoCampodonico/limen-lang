@@ -229,7 +229,9 @@ let fn_signature text (d : fn_decl) =
 (* `test "name"` or `bench "name"` *)
 let test_label (d : fn_decl) n = (if d.fn_bench then "bench" else "test") ^ " \"" ^ n ^ "\""
 
-let hover_items text items =
+(* [file]: the one the hover is in, which sees the private fields of its own
+   structs only. *)
+let hover_items ~file text items =
   let acc = ref [] in
   let add (sp : Span.t) s = acc := (sp, s) :: !acc in
   List.iter
@@ -282,13 +284,13 @@ let hover_items text items =
             List.iter (fun p -> add p.prm_span ((if p.prm_mut then "mut " else "") ^ p.prm_name ^ ": " ^ slice text p.prm_ty.tspan)) ps)
           i.if_methods
       | IStruct s ->
-        add s.st_span ("struct " ^ s.st_name);
+        add s.st_span (Doc.struct_sig ~all:(s.st_span.file = file) text s);
         List.iter
           (fun (((f, sp, te), _) as field) ->
             add sp (if List.mem f s.st_embeds then "embedded " ^ slice text te.tspan else Doc.field_sig text s field))
           (field_keys s)
       | IEnum e ->
-        add e.en_span ("enum " ^ e.en_name);
+        add e.en_span (Doc.enum_sig text e);
         List.iter
           (fun (v, sp, tes) ->
             add sp (Doc.variant_sig text e v tes))
@@ -404,20 +406,26 @@ let member_completions path text off =
     | Some (e, items, patched) ->
       let t = Types.repr e.ety in
       let t = match t with Types.TNamed ("Option", [ inner ]) when safe -> Types.repr inner | _ -> t in
+      (* what this file may name: the fields of its own structs, and the
+         `pub` ones of others *)
+      let shows s f = Embed.shows s path f in
+      let find_struct n = List.find_opt (fun s -> s.st_name = n) (structs items) in
+      let has_method t m = Hashtbl.mem Check.method_owner (t ^ "::" ^ m) && not (Embed.is_forwarder (t ^ "::" ^ m)) in
       let fields =
         match t with
         | Types.TCap Types.Root -> List.map (fun (f, ft) -> item 5 f (show ft)) Check.root_fields
         | _ -> (
           match struct_decl items t with
           | Some s ->
-            List.map (fun (f, _, te) -> item 5 f (slice patched te.tspan)) s.st_fields
+            List.filter_map
+              (fun (f, _, (te : ty_expr)) ->
+                let text = if te.tspan.file = path then Some patched else Source.text te.tspan.file in
+                if shows s f then Some (item 5 f (match text with Some t -> slice t te.tspan | None -> Embed.show_ty te)) else None)
+              s.st_fields
             (* and those promoted from embedded structs *)
             @ List.map
                 (fun (f, te, owner) -> item 5 f (Embed.show_ty te ^ " (from " ^ owner ^ ")"))
-                (Embed.promoted_fields
-                   ~structs:(fun n -> List.find_opt (fun s -> s.st_name = n) (structs items))
-                   ~has_method:(fun t m -> Hashtbl.mem Check.method_owner (t ^ "::" ^ m) && not (Embed.is_forwarder (t ^ "::" ^ m)))
-                   s)
+                (Embed.promoted_fields ~shows ~structs:find_struct ~has_method s)
           | None -> [])
       in
       let methods =
@@ -426,9 +434,16 @@ let member_completions path text off =
         | Types.TNamed (n, _) ->
           (* methods declared with `self: n`, in this file or another module *)
           let pre = n ^ "::" in
+          (* a method promoted through a field this file may name *)
+          let reached k =
+            (not (Embed.is_forwarder k))
+            ||
+            let m = String.sub k (String.length pre) (String.length k - String.length pre) in
+            match Embed.lookup ~through:shows ~structs:find_struct ~has:(fun u -> has_method u m) n with Embed.Path _ -> true | _ -> false
+          in
           Hashtbl.fold
             (fun k _ acc ->
-              if String.starts_with ~prefix:pre k then begin
+              if String.starts_with ~prefix:pre k && reached k then begin
                 let m = String.sub k (String.length pre) (String.length k - String.length pre) in
                 (* a method promoted from an embedded struct: the signature of the one it calls *)
                 let k' = Option.value ~default:k (Hashtbl.find_opt Embed.forwarder_of k) in
@@ -939,7 +954,7 @@ let symbol_hover d items off =
     match Refs.definition (Lazy.force d.occs) o.key with
     | Some def -> (
       let text = Option.value ~default:"" (Source.text def.sp.file) in
-      match smallest_at ~file:def.sp.file def.sp.lo (hover_items text (mine def.sp.file items)) with
+      match smallest_at ~file:def.sp.file def.sp.lo (hover_items ~file:d.path text (mine def.sp.file items)) with
       | Some (_, sg) -> Some (o.sp, sg, Doc.doc_above text def.sp.lo)
       | None -> None)
     | None -> None)
@@ -998,7 +1013,7 @@ let handle st (msg : J.t) : J.t list =
       match symbol_hover d items off with
       | Some (sp, s, doc) -> shown sp s doc
       | None -> (
-        match smallest_at ~file:d.path off (hover_items d.text items) with
+        match smallest_at ~file:d.path off (hover_items ~file:d.path d.text items) with
         | Some (sp, s) -> shown sp s ""
         | None -> reply J.Null))
     | _ -> reply J.Null)
@@ -1066,16 +1081,24 @@ let handle st (msg : J.t) : J.t list =
           (fun (dg : Diag.t) ->
             match dg.fix with
             | Some fx when dg.span.lo <= hi && lo <= dg.span.hi ->
-              let edits =
+              (* a fix may be in another file: the field to mark `pub` *)
+              let files = List.sort_uniq compare (List.map (fun (e : Diag.edit) -> e.at.file) fx.edits) in
+              let changes =
                 List.map
-                  (fun (e : Diag.edit) -> J.Obj [ ("range", srange d.text e.at); ("newText", J.String e.replacement) ])
-                  fx.edits
+                  (fun file ->
+                    let uri, text = if file = d.path then (uri, d.text) else (uri_for st file, Option.value ~default:"" (Source.text file)) in
+                    ( uri,
+                      J.List
+                        (List.filter_map
+                           (fun (e : Diag.edit) -> if e.at.file = file then Some (J.Obj [ ("range", srange text e.at); ("newText", J.String e.replacement) ]) else None)
+                           fx.edits) ))
+                  files
               in
               Some
                 (J.Obj
                    [ ("title", J.String fx.fmsg); ("kind", J.String "quickfix");
                      ("diagnostics", J.List [ diag_json d.text dg ]); ("isPreferred", J.Bool true);
-                     ("edit", J.Obj [ ("changes", J.Obj [ (uri, J.List edits) ]) ]) ])
+                     ("edit", J.Obj [ ("changes", J.Obj changes) ]) ])
             | _ -> None)
           (d.diags @ d.lints)
       in

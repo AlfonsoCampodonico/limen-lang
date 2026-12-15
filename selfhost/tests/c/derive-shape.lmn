@@ -5,8 +5,8 @@ use shape
 
 @derive(shape)
 pub struct User {
-    name: Str,
-    age: Option[Int] @key("years"),
+    pub name: Str,
+    pub age: Option[Int] @key("years"),
 }
 
 @derive(shape, eq)

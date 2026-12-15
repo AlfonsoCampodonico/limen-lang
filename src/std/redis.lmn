@@ -36,6 +36,7 @@ pub enum Reply {
     // no value: a missing key
     Nil,
     Many(List[Reply]),
+    ..
 }
 
 // Connect to `address` (`host:port`, `redis://host:port`, or

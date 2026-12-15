@@ -15,14 +15,14 @@ pub enum Shape[T: Show + Eq] {
 
 pub struct Point {
     // across
-    x: Int @key("X") @field(1),
-    y: Int,
+    pub x: Int @key("X") @field(1),
+    pub y: Int,
 }
 
 pub struct Labelled {
-    Point,
+    pub Point,
     // the label
-    label: Str,
+    pub label: Str,
 }
 
 pub interface Area {

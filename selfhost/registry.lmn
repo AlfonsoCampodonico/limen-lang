@@ -41,10 +41,10 @@ fn help() -> Str {
 // takes, the modules that belong to each dependency, and what loading it
 // warned of.
 pub struct Examined {
-    items: List[ast.Item],
-    infos: List[typecheck.FnInfo],
-    packages: List[(Str, Str)],
-    warnings: List[diag.Diag],
+    pub items: List[ast.Item],
+    pub infos: List[typecheck.FnInfo],
+    pub packages: List[(Str, Str)],
+    pub warnings: List[diag.Diag],
 }
 
 pub fn modules_of(self: Examined, name: Str) -> List[(Str, Str)] {
@@ -52,18 +52,18 @@ pub fn modules_of(self: Examined, name: Str) -> List[(Str, Str)] {
 }
 
 pub struct Ctx {
-    out: Stdout,
-    err: Stderr,
-    fs: Fs,
-    place: disk.Place,
-    git: gitdeps.Git,
+    pub out: Stdout,
+    pub err: Stderr,
+    pub fs: Fs,
+    pub place: disk.Place,
+    pub git: gitdeps.Git,
     // LIMEN_INDEX ("" unset) and the temporary directory (TMPDIR, or /tmp)
-    index: Str,
-    tmp: Str,
+    pub index: Str,
+    pub tmp: Str,
     // load and check the program at a path, as `limen check` does but
     // without its limen.toml's capability checks: the rendered errors when
     // it does not check
-    check: fn(Str) -> Result[Examined, Str],
+    pub check: fn(Str) -> Result[Examined, Str],
 }
 
 struct Entry {

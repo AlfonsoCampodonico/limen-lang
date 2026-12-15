@@ -26,34 +26,34 @@ use rename
 pub struct Program {
     // every item of every module, renamed and expanded, then the
     // forwarders struct embedding needs; empty when there are problems
-    items: List[ast.Item],
+    pub items: List[ast.Item],
     // the problems, in the order they were found
-    diags: List[diag.Diag],
+    pub diags: List[diag.Diag],
     // the warnings found while loading, in order (W0003 for an alias)
-    warnings: List[diag.Diag],
+    pub warnings: List[diag.Diag],
     // the files read, by the number spans give them
-    files: List[diag.Source],
+    pub files: List[diag.Source],
     // each module that belongs to a limen.toml dependency, with it
-    packages: List[(Str, Str)],
+    pub packages: List[(Str, Str)],
     // the standard library modules the program uses: the name the program
     // gives each (`std/NAME` when it has a module NAME of its own) and its
     // name in the standard library
-    std_modules: List[(Str, Str)],
+    pub std_modules: List[(Str, Str)],
     // the files `embed` read
-    embedded: List[rename.Embedded],
+    pub embedded: List[rename.Embedded],
     // the program's limen.toml, if it has one, and the standard
     // library's: what each dependency and each std module may take
-    manifest: Option[package.Manifest],
-    std_manifest: Option[package.Manifest],
+    pub manifest: Option[package.Manifest],
+    pub std_manifest: Option[package.Manifest],
     // the id the checker can give the next expression it makes
-    next_id: Int,
+    pub next_id: Int,
     // the methods struct embedding added (selfhost/forwarders.lmn), by name
-    forwarders: List[Str],
+    pub forwarders: List[Str],
     // where each type alias is written, newest first (rename.State)
-    alias_uses: List[(Str, ast.Span)],
+    pub alias_uses: List[(Str, ast.Span)],
     // what the load asked of the disk besides reading `files`, in order;
     // None when it stopped before that was all known
-    inputs: Option[List[Input]],
+    pub inputs: Option[List[Input]],
 }
 
 // Something a load asked of the disk and what it was told, besides the

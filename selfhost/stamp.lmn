@@ -78,8 +78,8 @@ fn magic() -> Str {
 
 // What the stamps need of the surroundings, read once.
 pub struct Config {
-    setting: native.Setting,
-    tm: Option[phases.Timer],
+    pub setting: native.Setting,
+    pub tm: Option[phases.Timer],
 }
 
 pub fn config(env: Env, place: disk.Place, tm: Option[phases.Timer]) -> Config {
@@ -88,31 +88,31 @@ pub fn config(env: Env, place: disk.Place, tm: Option[phases.Timer]) -> Config {
 
 // Where one command on one program keeps its stamp.
 pub struct Slot {
-    fs: Fs,
-    setting: native.Setting,
-    tm: Option[phases.Timer],
+    pub fs: Fs,
+    pub setting: native.Setting,
+    pub tm: Option[phases.Timer],
     // the program's main file, as the command names it
-    file: Str,
+    pub file: Str,
     // the entry, a path as the user would write it; None when no stamp is
     // read or written
-    path: Option[Str],
+    pub path: Option[Str],
     // which compiler build this is
-    identity: Str,
+    pub identity: Str,
 }
 
 // What a command said, to say again.
 pub struct Entry {
     // what the front end wrote to stdout and stderr
-    out: Str,
-    err: Str,
+    pub out: Str,
+    pub err: Str,
     // the status the command ended with there; None when it went on to
     // its binary
-    ended: Option[Int],
+    pub ended: Option[Int],
     // what the build cache keeps the binary as; None with `ended` None
     // when there was nothing to build
-    kept: Option[native.Kept],
+    pub kept: Option[native.Kept],
     // what else the command needs: the tests `build --for-test` lists
-    extra: List[Str],
+    pub extra: List[Str],
 }
 
 // The entry of a command that ended with `code`.

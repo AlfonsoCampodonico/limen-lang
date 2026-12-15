@@ -4,25 +4,25 @@
 use ast
 
 pub struct Diag {
-    code: Str,
-    span: ast.Span,
-    message: Str,
-    notes: List[Str],
+    pub code: Str,
+    pub span: ast.Span,
+    pub message: Str,
+    pub notes: List[Str],
     // a warning is reported, but does not stop a program from building
-    warning: Bool,
-    fix: Option[Fix],
+    pub warning: Bool,
+    pub fix: Option[Fix],
 }
 
 // A change that would solve the problem: what it does, and the edits.
 pub struct Fix {
-    message: Str,
-    edits: List[Edit],
+    pub message: Str,
+    pub edits: List[Edit],
 }
 
 // Replace the text at `at` with `replacement`.
 pub struct Edit {
-    at: ast.Span,
-    replacement: Str,
+    pub at: ast.Span,
+    pub replacement: Str,
 }
 
 pub fn error(code: Str, span: ast.Span, message: Str) -> Diag {
@@ -44,8 +44,8 @@ pub fn fix(self: Diag, message: Str, at: ast.Span, replacement: Str) -> Diag {
 
 // A file of the program: its path as the loader names it, and its text.
 pub struct Source {
-    path: Str,
-    text: Str,
+    pub path: Str,
+    pub text: Str,
 }
 
 // The span OCaml calls Span.dummy, for a problem with no place in any

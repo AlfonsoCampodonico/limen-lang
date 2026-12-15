@@ -284,7 +284,7 @@ fn fresh() -> sql.Db {
 }
 
 fn send(db: sql.Db, method: Str, path: Str, body: Str) -> http.Response {
-    let r = http.Request { method, path, version: "HTTP/1.1", headers: [], body }
+    let r = http.new_request(method, path, body: body)
     http.route(r, routes(db, |line| {}))
 }
 

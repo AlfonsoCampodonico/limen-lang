@@ -3,11 +3,11 @@ pub type Label = Str
 pub type Wrapped[T] = Option[Box[T]]
 
 pub struct Cell {
-    on: Bool,
+    pub on: Bool,
 }
 
 pub struct Box[T] {
-    value: T,
+    pub value: T,
 }
 
 pub interface Measured {

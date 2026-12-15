@@ -29,22 +29,22 @@ use diag
 use paths
 
 pub struct Manifest {
-    name: Str,
+    pub name: Str,
     // the path it was read from
-    path: Str,
-    deps: List[Dep],
+    pub path: Str,
+    pub deps: List[Dep],
     // the program's own grants: (kind, value) as `--grant KIND=VALUE`
     // would give them, an fs directory made relative to the manifest
-    grants: List[(Str, Str)],
+    pub grants: List[(Str, Str)],
     // the dependencies that may call C
-    trust: List[Str],
+    pub trust: List[Str],
     // the directories besides the package whose files the program may
     // embed: each as written, the path it names (relative to the
     // manifest's directory), and its line
-    embed_roots: List[(Str, Str, ast.Span)],
+    pub embed_roots: List[(Str, Str, ast.Span)],
     // the [caps] table: what the program lets the packages it does not
     // list take, those that its dependencies bring
-    pkg_caps: List[(Str, List[Str], ast.Span)],
+    pub pkg_caps: List[(Str, List[Str], ast.Span)],
 }
 
 // What a line of [dependencies] says, and, once the packages of a program
@@ -55,23 +55,23 @@ pub struct Manifest {
 // for it, and `needs` the names its own limen.toml lists, which its modules
 // may use.
 pub struct Dep {
-    name: Str,
+    pub name: Str,
     // the directory holding NAME.lmn; "" for a git dependency, which only
     // fetching puts somewhere
-    dir: Str,
-    caps: List[Str],
-    span: ast.Span,
-    git: Option[Git],
-    listed: Bool,
-    by: List[Str],
-    needs: List[Str],
+    pub dir: Str,
+    pub caps: List[Str],
+    pub span: ast.Span,
+    pub git: Option[Git],
+    pub listed: Bool,
+    pub by: List[Str],
+    pub needs: List[Str],
 }
 
 // A dependency fetched with git: the repository and the revision, written
 // as limen.lock writes it, `tag:v1.0` or `commit:0a1b2c3`.
 pub struct Git {
-    url: Str,
-    rev: Str,
+    pub url: Str,
+    pub rev: Str,
 }
 
 pub enum Revision {
@@ -120,17 +120,17 @@ pub enum Value {
 // A table of the file: its name ("" for the keys before the first header),
 // whether it was written [[name]], its header's span, and its keys.
 pub struct Table {
-    name: Str,
-    array: Bool,
-    span: ast.Span,
-    keys: List[Key],
+    pub name: Str,
+    pub array: Bool,
+    pub span: ast.Span,
+    pub keys: List[Key],
 }
 
 pub struct Key {
-    name: Str,
-    value: Value,
+    pub name: Str,
+    pub value: Value,
     // from the key to the end of its value
-    span: ast.Span,
+    pub span: ast.Span,
 }
 
 // The reader's place in the text.

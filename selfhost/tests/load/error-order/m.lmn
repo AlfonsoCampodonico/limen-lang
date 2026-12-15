@@ -7,5 +7,5 @@ fn hidden() -> Int {
 }
 
 pub struct P {
-    x: Int,
+    pub x: Int,
 }

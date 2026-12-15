@@ -16,19 +16,19 @@ use ids
 use lexer
 
 pub struct Parser {
-    toks: List[lexer.Token],
+    pub toks: List[lexer.Token],
     // the token being looked at
-    pos: Int,
+    pub pos: Int,
     // how many `?.` the file has had so far: each one names the value it
     // unwraps after its number
-    safes: Int,
+    pub safes: Int,
     // the file's number, for the spans
-    file: Int,
+    pub file: Int,
     // how deep the expressions, types and patterns being parsed are (see
     // max_depth)
-    depth: Int,
+    pub depth: Int,
     // the file's text, for a field's key
-    src: Str,
+    pub src: Str,
 }
 
 // How deep expressions, types and patterns may nest, as in src/parser.ml:
@@ -50,13 +50,13 @@ fn max_chain() -> Int {
 }
 
 pub struct ParseError {
-    code: Str,
-    message: Str,
+    pub code: Str,
+    pub message: Str,
     // more on what to write instead
-    notes: List[Str],
-    span: ast.Span,
+    pub notes: List[Str],
+    pub span: ast.Span,
     // a fix: what it does, the span it replaces and what it writes there
-    fix: Option[(Str, ast.Span, Str)],
+    pub fix: Option[(Str, ast.Span, Str)],
 }
 
 // What a parsing function returns: the thing parsed and the parser after
@@ -2054,10 +2054,37 @@ fn parse_fn(p: Parser) -> Parsed[ast.Item] {
     Ok((IFn(d), p))
 }
 
+// A struct's fields or an enum's variants after the `\{`, and the `..` that
+// may end them and says the type may gain more.
+fn growing[T](p: Parser, item: fn(Parser) -> Parsed[T]) -> Parsed[(List[T], Option[ast.Span])] {
+    let mut p = p
+    let mut items: List[T] = []
+    let mut grows: Option[ast.Span] = None
+    while !p.is_sym("\}") {
+        if grows.is_some() {
+            return Err(error("E0003", p.span(), "`..` comes last: it says the type may gain more"))
+        }
+        if p.is_sym("..") {
+            grows = Some(p.span())
+            p = p.skip()
+        } else {
+            let (x, next) = item(p)?
+            items.push(x)
+            p = next
+        }
+        if p.is_sym(",") {
+            p = p.skip()
+        } else if !p.is_sym("\}") && !p.nl() {
+            return Err(p.expected("`,` or `\}`"))
+        }
+    }
+    Ok(((items, grows), p.skip()))
+}
+
 fn parse_struct(p: Parser) -> Parsed[ast.Item] {
     let (name, p) = p.skip().expect_ident()?
     let (gs, p) = bounded_generics(p)?
-    let (fields, p) = comma_list(p.need("\{")?, "\}", struct_field)?
+    let ((fields, grows), p) = growing(p.need("\{")?, struct_field)?
     let d = ast.StructDecl {
         name: name.text,
         span: name.span,
@@ -2066,6 +2093,7 @@ fn parse_struct(p: Parser) -> Parsed[ast.Item] {
         bounds: bounds(gs),
         embeds: fields.filter(|f| f.embedded).map(|f| f.field.name),
         public: false,
+        grows,
         foreign: None,
         deprecated: None,
         derive: None,
@@ -2082,6 +2110,8 @@ struct StructField {
 // `auth.User`, `Pair[Int]`, stored as a field named `User`.
 fn struct_field(p: Parser) -> Parsed[StructField] {
     let (attrs, p) = parse_attrs(p)?
+    let public = p.is_kw("pub")
+    let p = if public { p.skip() } else { p }
     if is_symbol(p.next_kind(), ":") || !starts_embedded(p) {
         let (f, p) = typed_field(p)?
         let p = old_key(f, p)?
@@ -2090,7 +2120,7 @@ fn struct_field(p: Parser) -> Parsed[StructField] {
         let f = { f with key: a.key }
         let num = num_of(p, attrs)?
         let kind = (kind_of(p, attrs)?).map(|k| k.0)
-        return Ok((StructField { field: { f with deprecated: a.deprecated, num, kind }, embedded: false }, p))
+        return Ok((StructField { field: { f with deprecated: a.deprecated, num, kind, public }, embedded: false }, p))
     }
     let (ty, p) = parse_type(p)?
     let name = match ty.desc {
@@ -2100,7 +2130,7 @@ fn struct_field(p: Parser) -> Parsed[StructField] {
     }
     let (attrs, p) = parse_attrs(p, Some(attrs))?
     let _ = apply_attrs(p, AtEmbed(name), attrs)?
-    Ok((StructField { field: ast.Field { name, span: ty.span, ty, key: None, num: None, kind: None, deprecated: None }, embedded: true }, p))
+    Ok((StructField { field: ast.Field { name, span: ty.span, ty, key: None, num: None, kind: None, deprecated: None, public }, embedded: true }, p))
 }
 
 // `as "key"` on the field's line, the form `@key("key")` replaced, is
@@ -2141,18 +2171,21 @@ fn starts_embedded(p: Parser) -> Bool {
 fn typed_field(p: Parser) -> Parsed[ast.Field] {
     let (f, p) = p.expect_ident()?
     let (ty, p) = parse_type(p.need(":")?)?
-    Ok((ast.Field { name: f.text, span: f.span, ty, key: None, num: None, kind: None, deprecated: None }, p))
+    Ok((ast.Field { name: f.text, span: f.span, ty, key: None, num: None, kind: None, deprecated: None, public: false }, p))
 }
 
 fn parse_enum(p: Parser) -> Parsed[ast.Item] {
     let (name, p) = p.skip().expect_ident()?
     let (gs, p) = bounded_generics(p)?
-    let (variants, p) = comma_list(p.need("\{")?, "\}", parse_variant)?
-    Ok((IEnum(ast.EnumDecl { name: name.text, span: name.span, generics: names(gs), variants, bounds: bounds(gs), public: false, deprecated: None, derive: None }), p))
+    let ((variants, grows), p) = growing(p.need("\{")?, parse_variant)?
+    Ok((IEnum(ast.EnumDecl { name: name.text, span: name.span, generics: names(gs), variants, bounds: bounds(gs), public: false, grows, deprecated: None, derive: None }), p))
 }
 
 fn parse_variant(p: Parser) -> Parsed[ast.Variant] {
     let (attrs, p) = parse_attrs(p)?
+    if p.is_kw("pub") {
+        return Err(error("E0003", p.span(), "a variant has no `pub`: an enum's variants are all as visible as the enum").note("to hide them, keep the enum in a private field of a struct"))
+    }
     let (v, p) = p.expect_ident()?
     let (payload, p) = if p.is_sym("(") { comma_list(p.skip(), ")", parse_type)? } else { ([], p) }
     let (attrs, p) = parse_attrs(p, Some(attrs))?
@@ -2254,13 +2287,22 @@ fn parse_foreign(p: Parser) -> Parsed[List[ast.Item]] {
     Ok((items, p.skip()))
 }
 
+fn foreign_field(p: Parser) -> Parsed[ast.Field] {
+    if p.is_sym("..") {
+        return Err(error("E0003", p.span(), "a C struct cannot end with `..`: its fields are the ones C gives it"))
+    }
+    let public = p.is_kw("pub")
+    let (f, p) = typed_field(if public { p.skip() } else { p })?
+    Ok(({ f with public }, p))
+}
+
 fn foreign_struct(p: Parser, lib: Str, public: Bool) -> Parsed[ast.Item] {
     let (name, p) = p.skip().expect_ident()?
     if p.is_sym("[") {
         return Err(error("E0003", p.span(), "a foreign struct cannot have type parameters"))
     }
-    let (fields, p) = comma_list(p.need("\{")?, "\}", typed_field)?
-    let d = ast.StructDecl { name: name.text, span: name.span, generics: [], fields, bounds: [], embeds: [], public, foreign: Some(ast.ForeignStruct { lib, types: fields.map(|f| f.ty) }), deprecated: None, derive: None }
+    let (fields, p) = comma_list(p.need("\{")?, "\}", foreign_field)?
+    let d = ast.StructDecl { name: name.text, span: name.span, generics: [], fields, bounds: [], embeds: [], public, grows: None, foreign: Some(ast.ForeignStruct { lib, types: fields.map(|f| f.ty) }), deprecated: None, derive: None }
     Ok((IStruct(d), p))
 }
 

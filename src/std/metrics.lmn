@@ -568,7 +568,7 @@ pub fn content_type() -> Str {
 
 // `render`'s text as a 200 response.
 pub fn response(self: Registry) -> http.Response {
-    http.Response { status: 200, headers: [http.Header { name: "Content-Type", value: content_type() }], body: self.render() }
+    http.respond(200, [http.Header { name: "Content-Type", value: content_type() }], self.render())
 }
 
 // A route that answers GET `path` with the registry's metrics, to put in
