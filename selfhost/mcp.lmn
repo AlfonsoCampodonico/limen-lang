@@ -12,6 +12,7 @@ use disk
 use env
 use explain
 use fmt
+use gitdeps
 use hover
 use lint
 use loader
@@ -384,7 +385,10 @@ struct Analysis {
 fn analyze(sv: Server, src: Str) -> Analysis {
     let std = sources.std()
     let methods = std.get("methods.lmn") ?? ""
-    let p = loader.load_text(sv.fs, std, sv.place, file(), src, None)
+    let var = |name: Str| sv.env.get(name) ?? ""
+    // the packages come from limen.lock and the cache
+    let git = gitdeps.Git { exec: sv.exec, rand: sv.rand, limen_cache: var("LIMEN_CACHE"), xdg_cache_home: var("XDG_CACHE_HOME"), home: var("HOME"), write_lock: false, offline: true }
+    let p = loader.load_text(sv.fs, std, sv.place, file(), src, Some(git))
     if !p.diags.is_empty() {
         return Analysis { loaded: None, checked: None, program: None, diags: p.diags, files: p.files }
     }

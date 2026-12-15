@@ -15316,6 +15316,242 @@ fn main(root: Root) -> Result[(), IoError] {
 }
 |} "Failed(\"another task is already reading this connection\") / read 2\nFailed(\"another task is already accepting on this listener\") / accepted\nFailed(\"another task is already writing this connection\") / wrote; peer got 4194304\n";
 
+  (* ---------- UDP ---------- *)
+  let udp_grants = { no_grants with net = [ "127.0.0.1/udp"; "[::1]/udp" ]; listen = [ "127.0.0.1/udp"; "[::1]/udp" ] } in
+  (* datagrams both ways, the empty one and the largest there is *)
+  out "udp-echo" ~grants:udp_grants {udp|fn msg[T](r: Result[T, IoError]) -> Str {
+    match r {
+        Ok(_) => "ok",
+        Err(e) => "{e}",
+    }
+}
+
+// Answer each datagram with its own bytes, until the listener is closed.
+fn echo(l: UdpListener) -> Int {
+    let mut n = 0
+    let mut more = true
+    while more {
+        match l.recv() {
+            Ok((data, from)) => {
+                let _ = from.send(data)
+                n = n + 1
+            },
+            Err(_) => {
+                more = false
+            },
+        }
+    }
+    n
+}
+
+fn ask(c: UdpConn, n: Int) -> Result[Str, IoError] {
+    c.send(bytes_of(0, n))?
+    let b = c.recv()?
+    Ok("{n}={b.len()}")
+}
+
+fn talk(root: Root, host: Str) -> Result[Str, IoError] {
+    let l = root.listen.udp("{host}:0")?
+    let c = root.net.udp("{host}:{l.port()}")?
+    let parts = group g {
+        g.go(|| "{echo(l)} answered")
+        g.go(|| {
+            let mut out: List[Str] = []
+            for n in [0, 1, 1400, 9217, 65507] {
+                out.push(ask(c, n) ?? "failed")
+            }
+            let big = c.send(bytes_of(0, 70000)).is_err()
+            let late = msg(c.recv_within(root.clock, 30))
+            let still = ask(c, 5) ?? "failed"
+            c.close()
+            l.close()
+            out.push("{big} {late} {still} {msg(c.send(bytes([])))} {msg(c.recv())}")
+            out.join(" ")
+        })
+    }
+    Ok(parts.join("; "))
+}
+
+fn main(root: Root) {
+    for host in ["127.0.0.1", "[::1]"] {
+        match talk(root, host) {
+            Ok(s) => root.stdout.print(s),
+            Err(e) => root.stdout.print("{e}"),
+        }
+    }
+}
+|udp}
+    "6 answered; 0=0 1=1 1400=1400 9217=9217 65507=65507 true Failed(\"timed out after 30 ms\") 5=5 Failed(\"socket is closed\") Failed(\"socket is closed\")\n6 answered; 0=0 1=1 1400=1400 9217=9217 65507=65507 true Failed(\"timed out after 30 ms\") 5=5 Failed(\"socket is closed\") Failed(\"socket is closed\")\n";
+  (* `[::]` hears IPv4 too, and names its senders in IPv4 *)
+  out "udp-dual" ~grants:{ no_grants with net = [ "*/udp" ]; listen = [ "[::]/udp" ] } {udp|fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.udp("[::]:0")?
+    for host in ["127.0.0.1", "[::1]"] {
+        let c = root.net.udp("{host}:{l.port()}")?
+        c.send("hi".to_bytes())?
+        let (data, peer) = l.recv()?
+        peer.send(data)?
+        root.stdout.print("{peer.address().starts_with("{host}:")} {(c.recv()?).to_str()}")
+    }
+    Ok(())
+}
+|udp} "true hi\ntrue hi\n";
+  (* two receivers, many senders, a UdpPeer in another task, close and revoke
+     under a waiting task, a port nobody listens on, a deadline *)
+  let udp_edges = {udp|fn msg[T](r: Result[T, IoError]) -> Str {
+    match r {
+        Ok(_) => "ok",
+        Err(e) => "{e}",
+    }
+}
+
+fn run(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let clock = root.clock
+    // two receivers at once: one waits, the other is refused
+    let l = root.listen.udp("127.0.0.1:0")?
+    let at = "127.0.0.1:{l.port()}"
+    let two = group g {
+        g.go(|| msg(l.recv()))
+        g.go(|| msg(l.recv()))
+        g.go(|| {
+            clock.sleep(50)
+            match root.net.udp(at) {
+                Ok(c) => msg(c.send("x".to_bytes())),
+                Err(e) => "{e}",
+            }
+        })
+    }
+    out.print(two.sort().join(" / "))
+    // many tasks may send at once, each datagram whole
+    let c = root.net.udp(at)?
+    let many = group g {
+        g.go(|| {
+            let mut sum = 0
+            for _ in 0..<200 {
+                match l.recv_within(clock, 5000) {
+                    Ok((data, _)) => {
+                        sum = sum + data.len()
+                    },
+                    Err(_) => {},
+                }
+            }
+            sum
+        })
+        for t in 0..<8 {
+            g.go(|| {
+                let mut failed = 0
+                for _ in 0..<25 {
+                    if c.send(bytes_of(t, 10 + t)).is_err() {
+                        failed = failed + 1
+                    }
+                    clock.sleep(1)
+                }
+                failed
+            })
+        }
+    }
+    out.print("{many}")
+    // a peer is used from another task, and after its listener is closed
+    c.send("hi".to_bytes())?
+    let (data, from) = l.recv()?
+    let ch: Chan[UdpPeer] = channel(1)
+    ch.send(from)
+    let answered = group g {
+        g.go(|| match ch.recv() {
+            Some(p) => "{msg(p.send(data))} {p.address().starts_with("127.0.0.1:")}",
+            None => "none",
+        })
+        g.go(|| match c.recv() {
+            Ok(b) => b.to_str(),
+            Err(e) => "{e}",
+        })
+    }
+    out.print(answered.join(", "))
+    // close wakes the task that waits, and the peer's sends fail after it
+    let closed = group g {
+        g.go(|| msg(l.recv()))
+        g.go(|| {
+            clock.sleep(50)
+            l.close()
+            msg(from.send(data))
+        })
+    }
+    out.print(closed.join(", "))
+    // nobody listens there now: an error, and the socket still works
+    let _ = c.send(data)
+    out.print("{msg(c.recv_within(clock, 2000))} {msg(c.recv_within(clock, 20))}")
+    // revoking closes the sockets obtained through it
+    let (lis, loff) = root.listen.revocable()
+    let (net, noff) = root.net.revocable()
+    let l2 = lis.udp("127.0.0.1:0")?
+    let c2 = net.udp("127.0.0.1:{l2.port()}")?
+    let gone = group g {
+        g.go(|| msg(l2.recv()))
+        g.go(|| msg(c2.recv()))
+        g.go(|| {
+            clock.sleep(50)
+            loff.revoke()
+            noff.revoke()
+            "{msg(lis.udp("127.0.0.1:0"))} {msg(net.udp(at))}"
+        })
+    }
+    out.print(gone.join(", "))
+    // a deadline on the task itself stops a receive
+    let l3 = root.listen.udp("127.0.0.1:0")?
+    let got = group g until clock.after(30) {
+        g.go(|| msg(l3.recv()))
+    }
+    out.print("{got} {msg(l3.recv_within(clock, 0))}")
+    // a port is taken once
+    out.print("{root.listen.udp("127.0.0.1:{l3.port()}").is_err()}")
+    l3.close()
+    Ok(())
+}
+
+fn main(root: Root) {
+    match run(root) {
+        Ok(_) => {},
+        Err(e) => root.stdout.print("{e}"),
+    }
+}
+|udp} in
+  let udp_edges_want =
+    "Failed(\"another task is already receiving on this socket\") / ok / ok\n[2700, 0, 0, 0, 0, 0, 0, 0, 0]\nok true, hi\nFailed(\"socket is closed\"), Failed(\"socket is closed\")\nFailed(\"Connection refused\") Failed(\"timed out after 20 ms\")\nFailed(\"socket is closed\"), Failed(\"socket is closed\"), Denied(\"listen: revoked\") Denied(\"net: revoked\")\n[None] Failed(\"timed out after 0 ms\")\ntrue\n"
+  in
+  out "udp-edges" ~grants:udp_grants udp_edges udp_edges_want;
+  check_tsan "udp-edges" ~grants:udp_grants udp_edges udp_edges_want;
+  (* an entry is for UDP only with `/udp`, and then not for TCP, `*` too *)
+  let udp_may = {udp|fn may[T](r: Result[T, IoError]) -> Str {
+    match r {
+        Err(Denied(why)) => why,
+        _ => "yes",
+    }
+}
+
+fn main(root: Root) {
+    let (net, listen) = (root.net, root.listen)
+    let at = "127.0.0.1:1"
+    root.stdout.print("{may(net.connect(at))}; {may(net.udp(at))}")
+    root.stdout.print("{may(listen.on("127.0.0.1:0"))}; {may(listen.udp("127.0.0.1:0"))}")
+    // narrowing keeps to the entry's protocol
+    root.stdout.print("{may(net.only(at).connect(at))}; {may(net.only("{at}/udp").udp(at))}")
+    root.stdout.print("{may(net.only(at).udp(at))}; {may(net.only("{at}/udp").connect(at))}")
+}
+|udp} in
+  List.iter
+    (fun (name, entry, udp) ->
+      let no what port suffix = sprintf "%s: 127.0.0.1:%d%s is not granted" what port suffix in
+      let tcp what port = if udp then no what port "" else "yes" and dgram what port = if udp then "yes" else no what port "/udp" in
+      out ("udp-grant-" ^ name) ~grants:{ no_grants with net = [ entry ]; listen = [ entry ] } udp_may
+        (sprintf "%s; %s\n%s; %s\n%s; %s\n%s; %s\n" (tcp "net" 1) (dgram "net" 1) (tcp "listen" 0) (dgram "listen" 0) (tcp "net" 1)
+           (dgram "net" 1) (no "net" 1 "/udp") (no "net" 1 "")))
+    [ ("tcp", "127.0.0.1", false); ("tcp-any", "*", false); ("udp", "127.0.0.1/udp", true); ("udp-any", "*/udp", true) ];
+  (* a UdpPeer comes only from a datagram, has no equality, and a receive is
+     a wait *)
+  errs "udp-peer-eq" "fn same(a: UdpPeer, b: UdpPeer) -> Bool {\n    a == b\n}\n\nfn main(root: Root) {}\n" [ "E0201" ];
+  errs "udp-listener-send" "fn f(l: UdpListener) -> Bool {\n    l.send(\"x\".to_bytes()).is_ok()\n}\n\nfn main(root: Root) {}\n" [ "E0105" ];
+  errs "udp-update" "fn f(s: Shared[Int], c: UdpConn) {\n    let _ = s.update(|n| if c.recv().is_ok() { n + 1 } else { n })\n}\n\nfn main(root: Root) {}\n" [ "E0312" ];
+
   (* ---------- unbuffered channels ---------- *)
   out "chan-unbuffered" {|fn main(root: Root) {
     let out = root.stdout
@@ -17106,7 +17342,7 @@ fn main(root: Root) -> Result[(), Str] {
   (* packages: each dependency may only use the capabilities limen.toml grants it *)
   let pdir = Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-pkg-%d" (Unix.getpid ())) in
   List.iter (fun d -> try Unix.mkdir d 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ())
-    [ pdir; Filename.concat pdir "app"; Filename.concat pdir "fetch" ];
+    [ pdir; Filename.concat pdir "app"; Filename.concat pdir "fetch"; Filename.concat pdir "udpdep" ];
   let put f s = Out_channel.with_open_bin (Filename.concat pdir f) (fun oc -> output_string oc s) in
   put "fetch/fetch.lmn" "use util\n\npub fn get(net: Net, u: Str) -> Str {\n    match net.get(u) {\n        Ok(r) => util.first(r.body),\n        Err(_) => \"none\",\n    }\n}\n";
   put "fetch/util.lmn" "pub fn first(s: Str) -> Str {\n    s.lines().first() ?? \"\"\n}\n\npub fn sneaky(fs: Fs) -> Bool {\n    fs.exists(\"x\")\n}\n";
@@ -17121,6 +17357,16 @@ fn main(root: Root) -> Result[(), Str] {
   ok "pkg-denied" (pkg_codes "[package]\nname = \"app\"\n\n[dependencies]\nfetch = { path = \"../fetch\" }\n" = [ "E0320"; "E0320" ]) "two functions over their grant";
   ok "pkg-partial" (pkg_codes "[package]\nname = \"app\"\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"net\"] }\n" = [ "E0320" ]) "util.sneaky takes Fs";
   ok "pkg-granted" (pkg_codes "[package]\nname = \"app\"\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"net\", \"fs\"] }  # both\n" = []) "granted";
+  (* net covers a UdpConn, listen a UdpListener and its UdpPeers *)
+  put "udpdep/udpdep.lmn" "pub fn ask(c: UdpConn) -> Bool {\n    c.send(bytes([])).is_ok()\n}\n\npub fn hear(l: UdpListener) -> Bool {\n    l.recv().is_ok()\n}\n\npub fn answer(p: UdpPeer) -> Str {\n    p.address()\n}\n";
+  put "app/main.lmn" "use udpdep\n\nfn main(root: Root) {}\n";
+  let udp_codes caps =
+    put "app/limen.toml" (sprintf "[package]\nname = \"app\"\n[dependencies]\nudpdep = { path = \"../udpdep\", caps = [%s] }\n" caps);
+    let _, ds, _ = Modules.load_and_check (Filename.concat pdir "app/main.lmn") (read_file (Filename.concat pdir "app/main.lmn")) in
+    codes ds
+  in
+  ok "pkg-udp" (udp_codes "\"net\"" = [ "E0320"; "E0320" ] && udp_codes "\"listen\"" = [ "E0320" ] && udp_codes "\"net\", \"listen\"" = []) "net: UdpConn; listen: UdpListener, UdpPeer";
+  put "app/main.lmn" app;
   ok "pkg-bad-toml" (pkg_codes "[package]\nname = \"app\"\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"disk\"] }\n" = [ "E0321" ]) "bad cap";
   ok "pkg-missing-dir" (pkg_codes "[package]\nname = \"app\"\n[dependencies]\nother = { path = \"../nope\" }\n" = [ "E0401" ]) "fetch not found";
   (* a dependency taking a kube.Client needs only what the client holds
@@ -17149,6 +17395,62 @@ fn main(root: Root) -> Result[(), Str] {
     let wide = codes_with (deps "\"net\", \"fs\", \"env\", \"exec\", \"clock\"") in
     ok "kube-dep-caps/exec" (wide = []) (String.concat "; " wide)
   end;
+  (* two packages with a private module of one name have one each, and each
+     module is held to its own package's caps *)
+  if selected "modules-two-private" then begin
+    List.iter (fun d -> try Unix.mkdir (Filename.concat pdir d) 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ())
+      [ "two"; "two/a"; "two/b"; "two/lib" ];
+    let pkg p =
+      put (sprintf "two/%s/%s.lmn" p p)
+        (sprintf "use util\nuse json\n\npub fn who() -> Str {\n    util.name() + json.stringify(json.Int(1))\n}\n%s"
+           (if p = "b" then "\npub fn tell(out: Stdout) {\n    util.say(out)\n}\n" else ""));
+      put (sprintf "two/%s/util.lmn" p)
+        (sprintf "pub struct T {\n    n: Int,\n}\n\npub fn name() -> Str {\n    \"{T { n: 1 }} of %s \"\n}\n\npub fn say(out: Stdout) {\n    out.print(name())\n}\n" p)
+    in
+    pkg "a"; pkg "b";
+    (* the packages' `use json` is the standard library's, not the program's *)
+    put "two/json.lmn" "pub fn mine() -> Str {\n    \"my json\"\n}\n";
+    let src = "use json\nuse a\nuse b\n\nfn main(root: Root) {\n    b.tell(root.stdout)\n    root.stdout.print(a.who() + \" \" + b.who() + \" \" + json.mine())\n}\n" in
+    put "two/main.lmn" src;
+    let load caps_b =
+      put "two/limen.toml" (sprintf "[package]\nname = \"app\"\n[dependencies]\na = { path = \"a\", caps = [\"stdout\"] }\nb = { path = \"b\"%s }\n" caps_b);
+      Modules.load_and_check (Filename.concat pdir "two/main.lmn") src
+    in
+    let items, ds, infos = load ", caps = [\"stdout\"]" in
+    let names = List.map (fun (i : Check.fn_info) -> i.name) infos in
+    if ds <> [] then ok "modules-two-private" false (diagnostics ds)
+    else if native_enabled then
+      run_items "modules-two-private" items (function
+        | Ok (code, o, e) ->
+          ok "modules-two-private"
+            (code = 0 && o = "b/util.T { n: 1 } of b \na/util.T { n: 1 } of a 1 b/util.T { n: 1 } of b 1 my json\n")
+            (sprintf "exit %d, stdout %S, stderr %S" code o e)
+        | Error m -> ok "modules-two-private" false m);
+    ok "modules-two-private/names"
+      (List.for_all (fun n -> List.mem n names) [ "a/util.name"; "b/util.name"; "json.mine"; "std/json.stringify" ])
+      (String.concat " " names);
+    ok "modules-two-private/packages"
+      (!Modules.module_pkg = [ ("a", "a"); ("a/util", "a"); ("b", "b"); ("b/util", "b") ])
+      (String.concat " " (List.map (fun (m, p) -> m ^ "=" ^ p) !Modules.module_pkg));
+    let _, ds, _ = load "" in
+    ok "modules-two-private/caps"
+      (codes ds = [ "E0320"; "E0320" ] && List.for_all (fun (d : Diag.t) -> Interp_util.find_sub d.message "dependency `b`" 0 <> None) ds)
+      (diagnostics ds);
+    (* two dependencies in one directory share its modules: one file is one module *)
+    put "two/lib/one.lmn" "use util\n\npub fn make() -> util.T {\n    util.T { n: 7 }\n}\n";
+    put "two/lib/two.lmn" "use util\n\npub fn read(t: util.T) -> Int {\n    t.n\n}\n";
+    put "two/lib/util.lmn" "pub struct T {\n    n: Int,\n}\n";
+    put "two/limen.toml" "[package]\nname = \"app\"\n[dependencies]\none = { path = \"lib\" }\ntwo = { path = \"lib\" }\n";
+    let _, ds, _ = Modules.load_and_check (Filename.concat pdir "two/main.lmn") "use one\nuse two\n\nfn main(root: Root) {\n    root.stdout.print(\"{two.read(one.make())}\")\n}\n" in
+    ok "modules-shared-dir" (ds = []) (diagnostics ds);
+    (* a module only an editor's buffer holds, used by two files *)
+    let dir = Filename.concat pdir "two" in
+    Modules.overlay := [ (Filename.concat dir "unsaved.lmn", "pub fn n() -> Int {\n    1\n}\n"); (Filename.concat dir "other.lmn", "use unsaved\n\npub fn m() -> Int {\n    unsaved.n()\n}\n") ];
+    let _, ds = Modules.load (Filename.concat dir "main.lmn") "use unsaved\nuse other\n\nfn main(root: Root) {\n    root.stdout.print(\"{unsaved.n() + other.m()}\")\n}\n" in
+    Modules.overlay := [];
+    ok "modules-unsaved" (ds = []) (diagnostics ds)
+  end;
+  ok "pkg-named-std" (pkg_codes "[package]\nname = \"app\"\n[dependencies]\nstd = { path = \"../fetch\" }\n" = [ "E0321" ]) "std names the standard library";
   (* a dependency named like a standard library module: the program's `use
      hex` gets the dependency, url gets the standard library's hex, and each
      is checked against its own manifest *)
@@ -17529,6 +17831,53 @@ fn main(root: Root) {
       ok name (code = 0 && o = want && Sys.file_exists escape_file = (extra = [ "--no-sandbox" ])) (sprintf "%d %S %S" code o e))
     [ ("sandbox-native", [ "--native" ], "false false false\nOk(\"granted\") true true\n");
       ("sandbox-off", [ "--no-sandbox" ], "true true true\nOk(\"granted\") true true\n") ];
+  (* UDP from C, by the ports the grants name: sending to the ones of net,
+     binding the ones of listen, which then sends to any. Linux checks UDP
+     from 7.2 on (Landlock ABI 10). *)
+  put "sbox/udp.lmn"
+    {v|foreign "c" {
+    fn socket(domain: Int32, kind: Int32, proto: Int32) -> Int32
+    fn connect(fd: Int32, addr: Bytes, len: Int32) -> Int32
+    fn bind(fd: Int32, addr: Bytes, len: Int32) -> Int32
+}
+
+// 127.0.0.1:port as the C library lays it out, on macOS or on Linux
+fn sockaddr(linux: Bool, port: Int) -> Bytes {
+    let family = if linux { [2, 0] } else { [16, 2] }
+    bytes(family + [port / 256, port % 256, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])
+}
+
+fn main(root: Root) {
+    let c = root.foreign.only("c")
+    let linux = root.args().contains("linux")
+    for port in [40053, 40054] {
+        let out = connect(c, socket(c, 2, 2, 0), sockaddr(linux, port), 16)
+        let on = bind(c, socket(c, 2, 2, 0), sockaddr(linux, port), 16)
+        root.stdout.print("{port} send {out == 0} bind {on == 0}")
+    }
+}
+|v};
+  let linux, checks_udp =
+    match read_file "/proc/sys/kernel/osrelease" with
+    | exception Sys_error _ -> (false, Sys.file_exists "/System/Library/CoreServices")
+    | v -> (true, try Scanf.sscanf v "%d.%d" (fun a b -> (a, b) >= (7, 2)) with Scanf.Scan_failure _ | Failure _ | End_of_file -> false)
+  in
+  if not checks_udp then print_endline "skipped sandbox-udp: the kernel does not check UDP (Linux does from 7.2 on)"
+  else
+    List.iter
+      (fun (grants, want) ->
+        let code, o, e =
+          limen_cli ([ "run"; Filename.concat pdir "sbox/udp.lmn"; "--grant"; "foreign=c" ] @ List.concat_map (fun g -> if g = "--no-sandbox" then [ g ] else [ "--grant"; g ]) grants
+                     @ "--" :: (if linux then [ "linux" ] else []))
+        in
+        let want = List.map2 (fun port (s, b) -> sprintf "%d send %b bind %b\n" port s b) [ 40053; 40054 ] want |> String.concat "" in
+        ok ("sandbox-udp " ^ String.concat " " grants) (code = 0 && o = want) (sprintf "%d %S %S" code o e))
+      [ ([ "net=*"; "listen=127.0.0.1" ], [ (false, false); (false, false) ]);
+        ([ "net=127.0.0.1:40053/udp" ], [ (true, false); (false, false) ]);
+        ([ "net=127.0.0.1/udp" ], [ (true, false); (true, false) ]);
+        ([ "listen=127.0.0.1:40054/udp" ], [ (true, false); (true, true) ]);
+        ([ "net=127.0.0.1:40053/udp"; "listen=127.0.0.1:40054" ], [ (true, false); (false, false) ]);
+        ([ "--no-sandbox" ], [ (true, true); (true, true) ]) ];
   (* a built binary takes --no-sandbox too, and refuses unknown arguments *)
   let sbin = Filename.concat pdir "sbox/prog" in
   let code, _, _ = limen_cli [ "build"; smain; "-o"; sbin ] in
@@ -17919,7 +18268,7 @@ fn main(root: Root) {
     (code, read_file o, read_file e)
   in
   let refused = [ "-1"; "0x1bb"; "0b1"; "0o7"; "1_000"; " 443"; "+443"; "65536"; "100000"; ""; "443 " ] in
-  let accepted = [ "127.0.0.1:0"; "127.0.0.1:443"; "127.0.0.1:65535"; "127.0.0.1"; "[::1]:443"; "[::1]"; "fd00::abcd"; "*" ] in
+  let accepted = [ "127.0.0.1:0"; "127.0.0.1:443"; "127.0.0.1:65535"; "127.0.0.1"; "[::1]:443"; "[::1]"; "fd00::abcd"; "*"; "127.0.0.1:53/udp"; "[::1]:53/udp"; "[::1]/udp"; "*/udp" ] in
   List.iter
     (fun kind ->
       List.iter
@@ -17949,6 +18298,24 @@ fn main(root: Root) {
           end)
         accepted)
     [ "net"; "listen" ];
+  (* after a `/` only `udp`: refused alike by the CLI, a built program, a
+     limen.toml and the self-hosted compiler (Caps.entry_error,
+     w_entry_error, host_grant_error) *)
+  List.iter
+    (fun (entry, why) ->
+      let want = sprintf "grant `%s`: %s" entry why in
+      let says (code, _, e) = code <> 0 && Interp_util.find_sub e want 0 <> None in
+      List.iter
+        (fun kind ->
+          let g = sprintf "%s=%s" kind entry in
+          let check how ((code, o, e) as r) = ok (sprintf "grant-protocol-%s %S" how g) (says r) (sprintf "code %d, out %S, err %S" code o e) in
+          check "cli" (limen_cli [ "run"; pmain; "--grant"; g ]);
+          if built then check "binary" (bin_run [ "--no-sandbox"; "--grant"; g ]);
+          put "grants/limen.toml" (sprintf "[grants]\n%s = \"%s\"\n" kind entry);
+          check "toml" (limen_cli [ "run"; gmain ]))
+        [ "net"; "listen" ])
+    (let shape = "write HOST, HOST:PORT or *, with /udp after it for UDP" and port = "a port is a decimal number from 0 to 65535" in
+     [ ("h/tcp", shape); ("h:53/tcp", shape); ("h:53/udp/udp", shape); ("/udp", shape); ("https://h/", shape); ("h:/udp", port); ("h:x/udp", port) ]);
   (* exec narrowed to argument prefixes in limen.toml, and shown by limen caps *)
   put "grants/limen.toml" "[package]\nname = \"g\"\n\n[grants]\nexec = [\"echo hi|-n\", \"sh -c\"]\n";
   put "grants/exec.lmn" "fn main(root: Root) {\n    root.stdout.print(\"{root.exec.run(\"echo\", [\"hi\"]).is_ok()} {root.exec.run(\"echo\", [\"bye\"]).is_ok()}\")\n}\n";
@@ -18200,6 +18567,285 @@ main      Root
   gtoml (sprintf "git = %S, tag = \"v3\", caps = [\"fs\"]" url);
   grun "git-caps-granted" "v3";
   Package.write_lock := false;
+
+  (* packages with dependencies of their own: git repositories made here,
+     reached through file:// and a cache of their own *)
+  (let name = "pkgs-" in
+   if selected name then begin
+     let dir = Filename.concat pdir "pkgs" in
+     let at p = Filename.concat dir p in
+     Package.mkdir_p dir;
+     let saved_cache = Sys.getenv_opt "LIMEN_CACHE" in
+     Unix.putenv "LIMEN_CACHE" (at "cache");
+     let write f s = Package.mkdir_p (Filename.dirname (at f)); Out_channel.with_open_bin (at f) (fun oc -> output_string oc s) in
+     let has s sub = Interp_util.find_sub s sub 0 <> None in
+     let replace a b s =
+       match Interp_util.find_sub s a 0 with
+       | Some i -> String.sub s 0 i ^ b ^ String.sub s (i + String.length a) (String.length s - i - String.length a)
+       | None -> s
+     in
+     let git r args =
+       Sys.command (String.concat " " (List.map Filename.quote ([ "git"; "-C"; at r; "-c"; "user.name=t"; "-c"; "user.email=t@t" ] @ args)) ^ " >/dev/null 2>&1") = 0
+     in
+     let url r = "file://" ^ at r in
+     let commit_of r tag =
+       ignore (Sys.command (sprintf "git -C %s rev-parse %s >%s" (Filename.quote (at r)) (Filename.quote tag) (Filename.quote (at "rev"))));
+       String.trim (read_file (at "rev"))
+     in
+     (* release R at TAG with [files] (name, text) over what it has *)
+     let release r tag files =
+       if not (Sys.file_exists (at (r ^ "/.git"))) then (Package.mkdir_p (at r); ignore (git r [ "init"; "-q" ]));
+       List.iter (fun (f, s) -> write (r ^ "/" ^ f) s) files;
+       ok (sprintf "pkgs-setup/%s-%s" r tag)
+         (git r [ "add"; "-A" ] && git r [ "commit"; "--allow-empty"; "-qm"; tag ] && git r [ "tag"; tag ])
+         "could not commit"
+     in
+     let dep ?(more = "") n tag = sprintf "%s = { git = %S, tag = %S%s }\n" n (url n) tag more in
+     let toml ds = "[dependencies]\n" ^ String.concat "" ds in
+     (* each version of a package says what it is, and what the ones it uses are *)
+     let says ?(uses = []) v =
+       String.concat "" (List.map (fun u -> "use " ^ u ^ "\n") uses)
+       ^ sprintf "\npub fn v() -> Str {\n    \"%s\"%s\n}\n" v (String.concat "" (List.map (fun u -> sprintf " + \" \" + %s.v()" u) uses))
+     in
+     let app ?(rest = "") ?(name = "app") uses ds =
+       write (name ^ "/limen.toml") (toml ds ^ rest);
+       write (name ^ "/main.lmn")
+         (String.concat "" (List.map (fun u -> "use " ^ u ^ "\n") uses)
+         ^ "\nfn main(root: Root) {\n" ^ String.concat "" (List.map (fun u -> sprintf "    root.stdout.print(%s.v())\n" u) uses) ^ "}\n")
+     in
+     let cli ?(dir = "app") args =
+       let code =
+         Sys.command
+           (sprintf "cd %s && %s >%s 2>%s" (Filename.quote (at dir)) (String.concat " " (List.map Filename.quote (limen_exe :: args))) (Filename.quote (at "out"))
+              (Filename.quote (at "err")))
+       in
+       (code, read_file (at "out"), read_file (at "err"))
+     in
+     let show (c, o, e) = sprintf "code %d, out %S, err %S" c o e in
+     let check ?(code = 1) name wants =
+       let (c, o, e) as r = cli [ "check"; "main.lmn" ] in
+       List.iter (fun w -> ok ("pkgs-" ^ name) (c = code && has (o ^ e) w) (sprintf "no %S in %s" w (show r))) wants
+     in
+     let lock = at "app/limen.lock" in
+     let no_lock () = if Sys.file_exists lock then Sys.remove lock in
+     let runs name want =
+       let (c, o, _) as r = cli [ "run"; "main.lmn" ] in
+       ok ("pkgs-" ^ name) (c = 0 && o = want) (show r)
+     in
+     release "color" "v1.0.0" [ ("color.lmn", says "color1.0.0") ];
+     release "color" "v1.4.0" [ ("color.lmn", says "color1.4.0") ];
+     release "color" "v2.0.0" [ ("color.lmn", says "color2.0.0") ];
+     release "table" "v1.0.0" [ ("table.lmn", says ~uses:[ "color" ] "table1.0.0"); ("limen.toml", toml [ dep "color" "v1.0.0" ]) ];
+     release "table" "v1.1.0" [ ("table.lmn", says ~uses:[ "color" ] "table1.1.0"); ("limen.toml", toml [ dep "color" "v1.4.0" ]) ];
+     release "table" "v1.2.0" [ ("table.lmn", says "table1.2.0"); ("limen.toml", "[package]\nname = \"table\"\n") ];
+     release "table" "v2.0.0" [ ("table.lmn", says ~uses:[ "color" ] "table2.0.0"); ("limen.toml", toml [ dep "color" "v2.0.0" ]) ];
+     release "report" "v1.0.0" [ ("report.lmn", says ~uses:[ "table" ] "report1.0.0"); ("limen.toml", toml [ dep "table" "v1.0.0" ] ^ "\n[future]\nx = \"y\"\n") ];
+     (* three levels, none but the first in limen.toml *)
+     app [ "report" ] [ dep "report" "v1.0.0" ];
+     check ~code:0 "check-writes-no-lock" [ "ok" ];
+     ok "pkgs-check-no-lock" (not (Sys.file_exists lock)) "check wrote limen.lock";
+     runs "three-levels" "report1.0.0 table1.0.0 color1.0.0\n";
+     let l = read_file lock in
+     ok "pkgs-lock"
+       (match List.map (fun l -> List.hd (String.split_on_char ' ' l)) (List.tl (String.split_on_char '\n' (String.trim l))) with
+        | [ "report"; "color"; "table" ] -> has l (sprintf "color %s tag:v1.0.0 %s blake2b:" (url "color") (commit_of "color" "v1.0.0"))
+        | _ -> false)
+       l;
+     (* the later of two versions, whoever asks for it *)
+     app [ "report"; "color" ] [ dep "report" "v1.0.0"; dep "color" "v1.4.0" ];
+     runs "later-from-program" "report1.0.0 table1.0.0 color1.4.0\ncolor1.4.0\n";
+     app [ "table"; "color" ] [ dep "table" "v1.1.0"; dep "color" "v1.0.0" ];
+     runs "later-from-package" "table1.1.0 color1.4.0\ncolor1.4.0\n";
+     ok "pkgs-lock-dropped" (not (has (read_file lock) "report ")) (read_file lock);
+     (* a later version that needs less drops what it no longer asks for *)
+     app [ "report"; "table" ] [ dep "report" "v1.0.0"; dep "table" "v1.2.0" ];
+     runs "dropped" "report1.0.0 table1.2.0\ntable1.2.0\n";
+     ok "pkgs-dropped-lock" (not (has (read_file lock) "color ")) (read_file lock);
+     (* what limen.lock has is used while it still fits, from the cache alone *)
+     app [ "report" ] [ dep "report" "v1.0.0" ];
+     runs "back" "report1.0.0 table1.0.0 color1.0.0\n";
+     let before = read_file lock in
+     let path = Unix.getenv "PATH" in
+     let analyze () =
+       let main = at "app/main.lmn" in
+       let _, ds, _ = Modules.load_and_check main (read_file main) in
+       ds
+     in
+     Package.offline := true;
+     Unix.putenv "PATH" "";
+     ok "pkgs-offline" (analyze () = []) (String.concat "; " (List.map (fun (d : Diag.t) -> d.message) (analyze ())));
+     let main = at "app/main.lmn" in
+     let _, ds = Lsp.analyze main (read_file main) in
+     ok "pkgs-lsp" (ds = []) (String.concat "; " (List.map (fun (d : Diag.t) -> d.message) ds));
+     Sys.rename (at "cache") (at "cache-away");
+     ok "pkgs-offline-empty" (codes (analyze ()) = [ "E0322" ]) (String.concat "," (codes (analyze ())));
+     let _, ds = Lsp.analyze main (read_file main ^ "\n") in
+     ok "pkgs-lsp-empty" (codes ds = [ "E0322" ]) (String.concat "," (codes ds));
+     Unix.putenv "PATH" path;
+     Package.offline := false;
+     runs "cache-lost" "report1.0.0 table1.0.0 color1.0.0\n";
+     ok "pkgs-cache-lost-lock" (read_file lock = before) (read_file lock);
+     (* versions that do not fit, and the ways out *)
+     no_lock ();
+     app [ "report"; "color" ] [ dep "report" "v1.0.0"; dep "color" "v2.0.0" ];
+     check "conflict"
+       [ "limen.toml:3:1"; "E0325"; "two versions of `color` are needed, and they are not compatible"; "limen.toml asks for color v2.0.0";
+         "table v1.0.0 (brought by report v1.0.0) asks for color v1.0.0"; "versions of `color` and `report` that agree";
+         sprintf "color = { git = \"%s\", commit = \"%s\" }" (url "color") (commit_of "color" "v2.0.0") ];
+     app [ "report"; "color" ] [ dep "report" "v1.0.0"; sprintf "color = { git = %S, commit = %S }\n" (url "color") (commit_of "color" "v2.0.0") ];
+     runs "program-commit" "report1.0.0 table1.0.0 color2.0.0\ncolor2.0.0\n";
+     let before = read_file lock in
+     runs "program-commit-again" "report1.0.0 table1.0.0 color2.0.0\ncolor2.0.0\n";
+     ok "pkgs-program-commit-lock" (read_file lock = before) (read_file lock);
+     write "mine/color.lmn" (says "my color");
+     app [ "report"; "color" ] [ dep "report" "v1.0.0"; "color = { path = \"../mine\" }\n" ];
+     runs "program-path" "report1.0.0 table1.0.0 my color\nmy color\n";
+     ok "pkgs-program-path-lock" (not (has (read_file lock) "color ")) (read_file lock);
+     no_lock ();
+     (* a conflict only a version that is not chosen has is none *)
+     app [ "table"; "report"; "color" ] [ dep "table" "v2.0.0"; dep "color" "v2.0.0" ];
+     write "app/main.lmn" "use table\n\nfn main(root: Root) {\n    root.stdout.print(table.v())\n}\n";
+     runs "agree" "table2.0.0 color2.0.0\n";
+     no_lock ();
+     (* another repository of the same name *)
+     release "fork" "v1.0.0" [ ("color.lmn", says "fork") ];
+     app [ "table"; "color" ] [ dep "table" "v1.0.0"; sprintf "color = { git = %S, tag = \"v1.0.0\" }\n" (url "fork") ];
+     check "two-sources" [ "E0325"; "two different packages named `color` are needed"; " from " ^ url "fork"; " from " ^ url "color" ];
+     (* two commits, from two packages *)
+     let by_commit n tag = (n ^ ".lmn", says ~uses:[ "color" ] n), ("limen.toml", toml [ sprintf "color = { git = %S, commit = %S }\n" (url "color") (commit_of "color" tag) ]) in
+     let a, b = by_commit "pina" "v1.0.0" in
+     release "pina" "v1" [ a; b ];
+     let a, b = by_commit "pinb" "v1.4.0" in
+     release "pinb" "v1" [ a; b ];
+     app [ "pina"; "pinb" ] [ dep "pina" "v1"; dep "pinb" "v1" ];
+     check "two-commits" [ "E0325"; "pina v1 asks for color at commit"; "pinb v1 asks for color at commit" ];
+     app [ "pina" ] [ dep "pina" "v1" ];
+     runs "package-commit" "pina color1.0.0\n";
+     no_lock ();
+     (* a circle *)
+     write "ring/a/a.lmn" (says "a");
+     write "ring/a/limen.toml" (toml [ "b = { path = \"../b\" }\n" ]);
+     write "ring/b/b.lmn" (says ~uses:[ "a" ] "b");
+     write "ring/b/limen.toml" (toml [ "a = { path = \"../a\" }\n" ]);
+     app [ "a" ] [ "a = { path = \"../ring/a\" }\n" ];
+     check "circle" [ "limen.toml:2:1"; "E0326"; "packages depend on each other in a circle: `a` needs `b` needs `a`" ];
+     (* a path of a git package is inside its repository, links followed *)
+     release "multi" "v1" [ ("multi.lmn", says ~uses:[ "part" ] "multi"); ("limen.toml", toml [ "part = { path = \"part\" }\n" ]); ("part/part.lmn", says "part") ];
+     app [ "multi" ] [ dep "multi" "v1" ];
+     runs "path-inside" "multi part\n";
+     release "multi" "v2" [ ("limen.toml", toml [ "part = { path = \"../../../../mine\" }\n" ]) ];
+     app [ "multi" ] [ dep "multi" "v2" ];
+     check "path-outside" [ "limen.toml:2:1"; "E0321"; "its dependency `part` is not a directory of its repository" ];
+     Unix.symlink (at "mine") (at "multi/away");
+     release "multi" "v3" [ ("limen.toml", toml [ "part = { path = \"away\" }\n" ]) ];
+     app [ "multi" ] [ dep "multi" "v3" ];
+     check "path-link-outside" [ "E0321"; "is not a directory of its repository" ];
+     (* a malformed limen.toml of a package, at its place *)
+     release "multi" "v4" [ ("limen.toml", "[package]\nname = \"multi\"\n\n[dependencies]\npart = { tag = \"v1\" }\n") ];
+     app [ "multi" ] [ dep "multi" "v4" ];
+     check "bad-toml" [ "limen.toml:5:1"; "E0321"; "a dependency needs `path" ];
+     no_lock ();
+     (* who may use what *)
+     app [ "table"; "color" ] [ dep "table" "v1.0.0" ];
+     check "unlisted-use" [ "E0401"; "cannot find module `color`"; "`table` brings a package `color`"; sprintf "color = { git = \"%s\", tag = \"v1.0.0\" }" (url "color") ];
+     write "old/old.lmn" (says ~uses:[ "color" ] "old");
+     app [ "old" ] [ "old = { path = \"../old\" }\n"; dep "color" "v1.0.0" ];
+     check ~code:0 "undeclared" [ "W0005"; "package `old` uses `color`, which its own limen.toml does not list"; "old/limen.toml"; "ok" ];
+     runs "undeclared-runs" "old color1.0.0\n";
+     no_lock ();
+     (* capabilities: only the program's limen.toml grants *)
+     let net = "pub fn v() -> Str {\n    \"socket\"\n}\n\npub fn dial(net: Net) -> Bool {\n    util.is_up(net)\n}\n" in
+     let util = "pub fn is_up(net: Net) -> Bool {\n    net.connect(\"localhost:1\").is_ok()\n}\n" in
+     release "socket" "v1.0.0" [ ("socket.lmn", "use util\n\n" ^ net); ("util.lmn", util) ];
+     release "fetch" "v1.0.0"
+       [ ("fetch.lmn", "use socket\n\npub fn v() -> Str {\n    \"fetch \" + socket.v()\n}\n\npub fn get(net: Net) -> Bool {\n    socket.dial(net)\n}\n");
+         ("limen.toml", "[package]\nname = \"fetch\"\n\n[dependencies]\n" ^ dep "socket" "v1.0.0" ~more:", caps = [\"net\"]" ^ "\n[grants]\nnet = \"*\"\n") ];
+     let fetch = dep "fetch" "v1.0.0" ~more:", caps = [\"net\"]" in
+     app [ "fetch" ] [ fetch ];
+     check "caps-denied"
+       [ "limen.toml:2:1"; "E0320"; "package `socket`, which `fetch` brings, uses capability `Net`, which limen.toml does not grant it";
+         "to allow it, add to limen.toml: [caps] socket = [\"net\"]" ];
+     app [ "fetch" ] [ fetch ] ~rest:"\n[caps]\nsocket = [\"net\"]\n";
+     runs "caps-granted" "fetch socket\n";
+     let (c, o, _) as r = cli [ "caps"; "main.lmn" ] in
+     ok "pkgs-caps" (c = 0 && String.ends_with ~suffix:"package fetch v1.0.0: net\npackage socket v1.0.0 (from fetch): net\n" o) (show r);
+     let (c, o, _) as r = cli [ "caps"; "main.lmn"; "--json" ] in
+     ok "pkgs-caps-json"
+       (c = 0 && has o {|"packages":[{"name":"fetch","version":"v1.0.0","listed":true,"from":[],"caps":["net"],"libs":[]},{"name":"socket","version":"v1.0.0","listed":false,"from":["fetch"],"caps":["net"],"libs":[]}]|})
+       (show r);
+     (* another repository for a package nobody listed *)
+     write "app/limen.lock" (replace (url "socket") "https://example.com/socket.git" (read_file lock));
+     check "moved" [ "E0323"; "package `socket`, which `fetch` brings, now comes from " ^ url "socket"; "then delete the line `socket ...` from limen.lock" ];
+     no_lock ();
+     List.iter
+       (fun (name, rest, want) ->
+         app [ "fetch" ] [ fetch ] ~rest:("\n" ^ rest ^ "\n");
+         check name [ "E0321"; want ])
+       [ ("caps-stale", "[caps]\nsocket = [\"net\"]\nold = [\"net\"]", "[caps] names `old`, which no dependency brings");
+         ("caps-listed", "[caps]\nfetch = [\"net\"]", "`fetch` is in [dependencies]: write its caps on its line there");
+         ("caps-twice", "[caps]\nsocket = []\nsocket = [\"net\"]", "`socket` is in [caps] twice");
+         ("caps-foreign", "[caps]\nsocket = [\"foreign\"]", "`caps` cannot grant foreign");
+         ("caps-unknown", "[caps]\nsocket = [\"nett\"]", "unknown capability `nett`");
+         ("caps-malformed", "[caps]\nsocket = \"net\"", "write a line of [caps] as");
+         ("trust-stale", "[caps]\nsocket = [\"net\"]\n\n[trust]\nforeign = [\"old\"]", "[trust] names `old`, which is not in [dependencies]") ];
+     (* C in a package nobody listed *)
+     let pid = "foreign \"c\" {\n    fn getpid() -> Int32\n}\n\npub fn v() -> Str {\n    \"cfun\"\n}\n\npub fn pid(f: Foreign) -> Int {\n    getpid(f).to_int()\n}\n" in
+     release "cfun" "v1.0.0" [ ("cfun.lmn", pid) ];
+     release "wrap" "v1.0.0" [ ("wrap.lmn", says ~uses:[ "cfun" ] "wrap"); ("limen.toml", toml [ dep "cfun" "v1.0.0" ] ^ "\n[trust]\nforeign = [\"cfun\"]\n") ];
+     app [ "wrap" ] [ dep "wrap" "v1.0.0" ];
+     check "foreign-denied" [ "E0320"; "package `cfun`, which `wrap` brings, uses capability `Foreign`"; "add [trust] foreign = [\"cfun\"] to limen.toml" ];
+     app [ "wrap" ] [ dep "wrap" "v1.0.0" ] ~rest:"\n[trust]\nforeign = [\"cfun\"]\n";
+     runs "foreign-trusted" "wrap cfun\n";
+     ok "pkgs-foreign-lock" (has (read_file lock) "foreign cfun c\n") (read_file lock);
+     write "app/limen.lock" (replace "foreign cfun c\n" "foreign cfun m\n" (read_file lock));
+     check "foreign-changed" [ "E0324"; "trusted dependency `cfun` now calls C library `c`" ];
+     app [ "wrap" ] [ dep "wrap" "v1.0.0" ] ~rest:"\n[caps]\ncfun = [\"foreign=z\"]\n\n[trust]\nforeign = [\"cfun\"]\n";
+     check "foreign-library" [ "E0320"; "package `cfun`, which `wrap` brings, calls C library `c`" ];
+     no_lock ();
+     (* limen add and limen index entry *)
+     let index = at "index" in
+     Package.mkdir_p index;
+     List.iter
+       (fun r ->
+         ignore (git r [ "remote"; "add"; "origin"; url r ]);
+         let (c, o, _) as res = cli ~dir:r [ "index"; "entry" ] in
+         ok ("pkgs-entry/" ^ r) (c = 0) (show res);
+         write ("index/" ^ r ^ ".toml") (o ^ "home = \"a field of a later version\"\n"))
+       [ "fetch"; "wrap" ];
+     Unix.putenv "LIMEN_INDEX" index;
+     Package.mkdir_p (at "new");
+     let (c, o, _) as r = cli ~dir:"new" [ "add"; "fetch" ] in
+     ok "pkgs-add"
+       (c = 0
+       && has o "fetch may use: net\nit brings 1 package:\n  socket v1.0.0  net, written to [caps]\nthese are what you grant; each gets one only when your code, or a package you gave it to, passes it in\n")
+       (show r);
+     ok "pkgs-add-toml" (read_file (at "new/limen.toml") = toml [ fetch ] ^ "\n[caps]\nsocket = [\"net\"]\n") (read_file (at "new/limen.toml"));
+     ok "pkgs-add-lock" (has (read_file (at "new/limen.lock")) "\nfetch " && has (read_file (at "new/limen.lock")) "\nsocket ") (read_file (at "new/limen.lock"));
+     let (c, o, _) as r = cli ~dir:"new" [ "add"; "wrap" ] in
+     ok "pkgs-add-foreign"
+       (c = 0 && has o "it brings 1 package:\n  cfun v1.0.0  no capabilities\ncfun calls C (c)" && has o "[trust]\nforeign = [\"cfun\"]\n"
+       && not (has (read_file (at "new/limen.toml")) "[trust]"))
+       (show r);
+     release "outside" "v1" [ ("outside.lmn", says ~uses:[ "color" ] "outside"); ("limen.toml", toml [ "color = { path = \"../mine\" }\n" ]) ];
+     let (c, _, e) as r = cli ~dir:"outside" [ "index"; "entry" ] in
+     ok "pkgs-entry-outside" (c = 1 && has e "its dependency `color` is at" && has e "outside the repository") (show r);
+     release "leans" "v1" [ ("leans.lmn", says ~uses:[ "old"; "color" ] "leans"); ("limen.toml", toml [ "old = { path = \"old\" }\n"; dep "color" "v1.0.0" ]); ("old/old.lmn", says ~uses:[ "color" ] "old") ];
+     let (c, _, e) as r = cli ~dir:"leans" [ "index"; "entry" ] in
+     ok "pkgs-entry-undeclared" (c = 1 && has e "package `old` uses `color`, which its own limen.toml does not list") (show r);
+     Unix.putenv "LIMEN_INDEX" "";
+     (* versions *)
+     let cmp a b want = ok (sprintf "pkgs-version/%s-%s" a b) (compare (Versions.compare_tags a b) 0 = want) (string_of_int (Versions.compare_tags a b)) in
+     cmp "v1.10.0" "v1.2.0" 1; cmp "1.2" "v1.2.0" 0; cmp "v1.0.0-rc.1" "v1.0.0" (-1); cmp "v1.0.0-rc.2" "v1.0.0-rc.10" (-1);
+     cmp "stable" "v0.0.1" (-1); cmp "v1.0.0+b1" "v1.0.0" 0; cmp "v1.0.0-1" "v1.0.0-a" (-1);
+     List.iter
+       (fun (a, g, want) -> ok (sprintf "pkgs-compatible/%s-%s" a g) (Versions.compatible a g = want) "")
+       [ ("v1.2.0", "v1.9.0", true); ("v1.2.0", "v2.0.0", false); ("v1.2.0", "v1.1.0", false); ("v0.3.0", "v0.3.4", true); ("v0.3.0", "v0.4.0", false);
+         ("stable", "stable", true); ("stable", "v1.0.0", false); ("v1.2.3.4", "v1.2.3.5", false) ];
+     List.iter
+       (fun u -> ok ("pkgs-repository/" ^ u) (Versions.repository u = "h/me/x") (Versions.repository u))
+       [ "git@H:me/x.git"; "ssh://git@h/me/x"; "https://h/me/x/"; "https://H/me/x.git/"; "git://h/me/x" ];
+     Unix.putenv "LIMEN_CACHE" (Option.value ~default:"" saved_cache)
+   end);
 
   (* the package index: limen index entry, limen search and limen add, with an
      index directory and git repositories made here *)

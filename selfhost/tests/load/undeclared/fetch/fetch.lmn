@@ -1,0 +1,5 @@
+use socket
+
+pub fn get() -> Str {
+    "fetch " + socket.name()
+}

@@ -337,7 +337,7 @@ let does_not_fit v s bits =
   let lo, hi = fixed_range s bits in
   sprintf "%s does not fit in %s `%s`, which holds %s to %s" v (if s then "an" else "a") (show (TFixed (s, bits))) lo hi
 
-let builtin_types = [ "Int"; "Float"; "Bool"; "Str"; "Bytes"; "List"; "Array"; "Chan"; "Atomic"; "Shared"; "Root"; "Net"; "Fs"; "Stdout"; "Stderr"; "Clock"; "Listen"; "Listener"; "Conn"; "Rand"; "Stdin"; "Env"; "Exec"; "Foreign"; "Revoker"; "Signals"; "Map" ]
+let builtin_types = [ "Int"; "Float"; "Bool"; "Str"; "Bytes"; "List"; "Array"; "Chan"; "Atomic"; "Shared"; "Root"; "Net"; "Fs"; "Stdout"; "Stderr"; "Clock"; "Listen"; "Listener"; "Conn"; "Rand"; "Stdin"; "Env"; "Exec"; "Foreign"; "Revoker"; "Signals"; "UdpConn"; "UdpListener"; "UdpPeer"; "Map" ]
 
 (* Names other languages use for ambient I/O, mapped to the capability way. *)
 let ambient =
@@ -427,6 +427,9 @@ let rec resolve ctx env (te : ty_expr) : ty =
     | "Foreign" -> simple (TCap Foreign)
     | "Revoker" -> simple (TCap Revoker)
     | "Signals" -> simple (TCap Signals)
+    | "UdpConn" -> simple (TCap UdpConn)
+    | "UdpListener" -> simple (TCap UdpListener)
+    | "UdpPeer" -> simple (TCap UdpPeer)
     | "Chan" -> if want 1 then TChan (List.hd args') else TErr
     | "Atomic" -> simple TAtomic
     | "Shared" -> if want 1 then TShared (List.hd args') else TErr
@@ -1022,14 +1025,23 @@ let build_methods (t : ty) : (string * (unit -> ty list * ty)) list =
   | TNamed ("Result", [ a; e ]) ->
     [ m "is_ok" [] TBool; m "is_err" [] TBool;
       ("map_error", fun () -> let u = fresh () in ([ TFn ([ e ], u) ], res a u)) ]
-  | TCap Net -> [ m "get" [ TStr ] (res (TNamed ("HttpResponse", [])) io_err); m "only" [ TStr ] (TCap Net); m "connect" [ TStr ] (res (TCap Conn) io_err); m "connect_tls" [ TStr ] (res (TCap Conn) io_err); m "trusting" [ TStr ] (res (TCap Net) io_err); m "presenting" [ TStr; TStr ] (res (TCap Net) io_err); m "offering" [ TList TStr ] (res (TCap Net) io_err); revocable Net ]
-  | TCap Listen -> [ m "on" [ TStr ] (res (TCap Listener) io_err); m "on_tls" [ TStr; TStr; TStr ] (res (TCap Listener) io_err); m "offering" [ TList TStr ] (res (TCap Listen) io_err); revocable Listen ]
+  | TCap Net -> [ m "get" [ TStr ] (res (TNamed ("HttpResponse", [])) io_err); m "only" [ TStr ] (TCap Net); m "connect" [ TStr ] (res (TCap Conn) io_err); m "connect_tls" [ TStr ] (res (TCap Conn) io_err); m "trusting" [ TStr ] (res (TCap Net) io_err); m "presenting" [ TStr; TStr ] (res (TCap Net) io_err); m "offering" [ TList TStr ] (res (TCap Net) io_err); m "udp" [ TStr ] (res (TCap UdpConn) io_err); revocable Net ]
+  | TCap Listen -> [ m "on" [ TStr ] (res (TCap Listener) io_err); m "on_tls" [ TStr; TStr; TStr ] (res (TCap Listener) io_err); m "offering" [ TList TStr ] (res (TCap Listen) io_err); m "udp" [ TStr ] (res (TCap UdpListener) io_err); revocable Listen ]
   | TCap Listener -> [ m "accept" [] (res (TCap Conn) io_err); m "port" [] TInt; m "close" [] TUnit ]
   | TCap Conn ->
     [ m "read" [] (res TStr io_err); m "write" [ TStr ] (res TUnit io_err);
       m "read_within" [ TCap Clock; TInt ] (res TStr io_err); m "write_within" [ TCap Clock; TInt; TStr ] (res TUnit io_err);
       m "start_tls" [ TStr ] (res TUnit io_err); m "protocol" [] TStr;
       m "close" [] TUnit ]
+  | TCap UdpConn ->
+    [ m "send" [ TBytes ] (res TUnit io_err); m "recv" [] (res TBytes io_err);
+      m "recv_within" [ TCap Clock; TInt ] (res TBytes io_err); m "close" [] TUnit ]
+  | TCap UdpListener ->
+    (* a datagram and its sender, whom it can be answered through *)
+    let from = TNamed (Ast.tuple_name 2, [ TBytes; TCap UdpPeer ]) in
+    [ m "recv" [] (res from io_err); m "recv_within" [ TCap Clock; TInt ] (res from io_err);
+      m "port" [] TInt; m "close" [] TUnit ]
+  | TCap UdpPeer -> [ m "send" [ TBytes ] (res TUnit io_err); m "address" [] TStr ]
   | TCap Fs ->
     [ m "read" [ TStr ] (res TStr io_err); m "read_at" [ TStr; TInt; TInt ] (res TBytes io_err); m "write" [ TStr; TStr ] (res TUnit io_err);
       m "append" [ TStr; TStr ] (res TUnit io_err); m "list" [ TStr ] (res (TList TStr) io_err);
@@ -1117,7 +1129,8 @@ let waits rt name =
   | TChan _, ("send" | "recv") -> Some "can wait"
   | TShared _, _ -> Some "takes a lock another task can hold"
   | TCap Clock, "sleep" | TCap Stdin, _ | TCap Listener, "accept" | TCap Conn, ("read" | "write" | "read_within" | "write_within" | "start_tls") | TCap Exec, "run" -> Some "can wait"
-  | TCap Net, ("get" | "connect" | "connect_tls") -> Some "can wait"
+  | TCap (UdpConn | UdpListener | UdpPeer), ("send" | "recv" | "recv_within") -> Some "can wait"
+  | TCap Net, ("get" | "connect" | "connect_tls" | "udp") -> Some "can wait"
   | _ -> None
 
 let update_waits ctx sp what =

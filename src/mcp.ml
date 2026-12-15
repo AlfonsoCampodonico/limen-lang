@@ -61,7 +61,7 @@ let analyze src =
   match Package.load file with
   | Error d -> (None, [ d ], [])
   | Ok pkg -> (
-  let deps = match pkg with Some p -> List.map (fun (d : Package.dep) -> (d.dname, d.dir)) p.deps | None -> [] in
+  let deps = match pkg with Some p -> p.deps | None -> [] in
   match Modules.load ~deps file src with
   | [], (_ :: _ as ds) -> (None, ds, [])
   | items, loading ->

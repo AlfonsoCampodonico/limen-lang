@@ -316,6 +316,13 @@ kubeconfig.
   `limen add` use github.com/AlfonsoCampodonico/limen-index unless
   `LIMEN_INDEX` names another, and publishing a version is a pull request
   there with what `limen index entry` prints.
+- Packages with dependencies of their own. Done: a program lists what it
+  uses, and what its packages need comes with them, each package at one
+  version, the latest anyone asks for (E0325 when that does not fit).
+  Only the program grants: `[caps]` in its limen.toml for the packages it
+  does not list. `limen update` takes newer versions and never grants,
+  `limen remove` takes a package out, `limen deps` shows them as a tree.
+  In 1.0 a package that uses one it does not list is an error (W0005 now).
 - The self-hosted compiler as the default for `check`, `caps` and `build`,
   shipped as one generated C file, so building Limen needs only a C
   compiler. Done: `dev/compiler-c.sh` writes the compiler as one C file
@@ -575,11 +582,12 @@ of it breaks code, so it can land in a 1.x.
   hand-written C, UI events through `Kept` callbacks, and capabilities
   for what a phone grants with a permission prompt (camera, location,
   notifications, the photo library, the keychain, push).
-- HTTP/3, in three steps, each useful alone: UDP sockets as a capability
-  (DNS, metrics, syslog) with the sandbox's rules for them; QUIC over
-  them, written in Limen or through a library (OpenSSL has QUIC since 3.2,
-  its server since 3.5); then HTTP/3's frames and QPACK, reusing what
-  `hpack` and `http2` have. Proxies already speak HTTP/3 to browsers and
+- HTTP/3, in three steps, each useful alone. UDP sockets as a capability
+  (DNS, metrics, syslog), with the sandbox's rules for them, are done:
+  `Net.udp` and `Listen.udp`, under `/udp` grants. Next is QUIC over them,
+  written in Limen with the TLS handshake in OpenSSL (3.5 or later at
+  first); then HTTP/3's frames and QPACK, reusing what `hpack` and `http2`
+  have. Proxies already speak HTTP/3 to browsers and
   HTTP/2 to the servers behind them, and gRPC and Kubernetes use HTTP/2,
   so this waits.
 - MySQL.

@@ -1,0 +1,158 @@
+// The versions git tags name, and which repository a URL is, as
+// src/versions.ml has them: what choosing packages (selfhost/choose.lmn)
+// and the index (selfhost/registry.lmn) compare.
+//
+// A version is `v1.2.3`: the `v` is optional, and so are the last two
+// numbers (0), with an optional pre-release after a `-`, which comes before
+// the version without it. Anything after a `+` is not compared. A tag that
+// is none of that is not a version, and fits only itself.
+
+pub struct Version {
+    pub major: Int,
+    pub minor: Int,
+    pub patch: Int,
+    pub pre: List[Str],
+}
+
+// The number `s` writes, when it is one to nine digits.
+fn number(s: Str) -> Option[Int] {
+    if s == "" || s.len() > 9 || !s.bytes().all(|c| c >= 48 && c <= 57) {
+        return None
+    }
+    Some(s.bytes().fold(0, |n, c| n * 10 + (c - 48)))
+}
+
+// `s` up to the first `c`, and what is after it.
+fn cut(s: Str, c: Str) -> (Str, Option[Str]) {
+    match s.index_of(c) {
+        Some(i) => (s.slice(0, i), Some(s.slice(i + 1, s.len()))),
+        None => (s, None),
+    }
+}
+
+pub fn parse(tag: Str) -> Option[Version] {
+    let t = if tag.starts_with("v") || tag.starts_with("V") { tag.slice(1, tag.len()) } else { tag }
+    let (core, pre) = cut(cut(t, "+").0, "-")
+    let pre = pre.map(|p| p.split(".")) ?? []
+    if pre.contains("") {
+        return None
+    }
+    let mut nums: List[Int] = []
+    for p in core.split(".") {
+        nums.push(number(p)?)
+    }
+    match nums {
+        [a] => Some(Version { major: a, minor: 0, patch: 0, pre }),
+        [a, b] => Some(Version { major: a, minor: b, patch: 0, pre }),
+        [a, b, c] => Some(Version { major: a, minor: b, patch: c, pre }),
+        _ => None,
+    }
+}
+
+fn compare_ints(a: Int, b: Int) -> Int {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+fn compare_strs(a: Str, b: Str) -> Int {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+fn compare_pre(a: List[Str], b: List[Str]) -> Int {
+    for i in 0..<a.len().min(b.len()) {
+        let c = match (number(a[i]), number(b[i])) {
+            (Some(x), Some(y)) => compare_ints(x, y),
+            (Some(_), None) => -1,
+            (None, Some(_)) => 1,
+            (None, None) => compare_strs(a[i], b[i]),
+        }
+        if c != 0 {
+            return c
+        }
+    }
+    compare_ints(a.len(), b.len())
+}
+
+// Two tags, oldest first (below 0 when `a` is older); one that is not a
+// version is older than any that is.
+pub fn compare_tags(a: Str, b: Str) -> Int {
+    match (parse(a), parse(b)) {
+        (None, None) => compare_strs(a, b),
+        (None, Some(_)) => -1,
+        (Some(_), None) => 1,
+        (Some(x), Some(y)) => {
+            for c in [compare_ints(x.major, y.major), compare_ints(x.minor, y.minor), compare_ints(x.patch, y.patch)] {
+                if c != 0 {
+                    return c
+                }
+            }
+            match (x.pre, y.pre) {
+                ([], []) => 0,
+                ([], _) => 1,
+                (_, []) => -1,
+                (p, q) => compare_pre(p, q),
+            }
+        },
+    }
+}
+
+// Whether tag `got` does for someone who asks for `asked`: the same version
+// or a later one with the same first number, or, while that is 0, the same
+// second.
+pub fn compatible(asked: Str, got: Str) -> Bool {
+    match (parse(asked), parse(got)) {
+        (Some(a), Some(g)) => compare_tags(asked, got) <= 0 && a.major == g.major && (a.major > 0 || a.minor == g.minor),
+        _ => asked == got,
+    }
+}
+
+pub fn prerelease(tag: Str) -> Bool {
+    match parse(tag) {
+        Some(v) => !v.pre.is_empty(),
+        None => false,
+    }
+}
+
+// The repository a git URL names, however it is spelled: its host in lower
+// case and its path, without the scheme, the user, a final `.git` or `/`.
+pub fn repository(url: Str) -> Str {
+    let rest = match url.index_of("://") {
+        Some(i) => url.slice(i + 3, url.len()),
+        // user@host:path
+        None => match cut(url, ":") {
+            (h, Some(p)) => h + "/" + p,
+            (h, None) => h,
+        },
+    }
+    let (host, path) = match rest.index_of("/") {
+        Some(i) => (rest.slice(0, i), rest.slice(i, rest.len())),
+        None => (rest, ""),
+    }
+    let host = match host.last_index_of("@") {
+        Some(i) => host.slice(i + 1, host.len()),
+        None => host,
+    }
+    let path = trim_slashes(path)
+    let path = if path.ends_with(".git") { trim_slashes(path.slice(0, path.len() - 4)) } else { path }
+    host.to_lower() + path
+}
+
+fn trim_slashes(p: Str) -> Str {
+    let mut p = p
+    while p.ends_with("/") {
+        p = p.slice(0, p.len() - 1)
+    }
+    p
+}
+
+test "tags compare as versions" for (a, b, want) in [("v1.10.0", "v1.2.0", 1), ("1.2", "v1.2.0", 0), ("v1.0.0-rc.1", "v1.0.0", -1), ("v1.0.0-rc.2", "v1.0.0-rc.10", -1), ("stable", "v0.0.1", -1), ("v1.0.0+b1", "v1.0.0", 0), ("v1.0.0-1", "v1.0.0-a", -1), ("v1.2.3.4", "v1.0.0", -1)] {
+    assert_eq(compare_tags(a, b), want)
+    assert_eq(compare_tags(b, a), -want)
+}
+
+test "a later version does while it is compatible" for (asked, got, want) in [("v1.2.0", "v1.9.0", true), ("v1.2.0", "v2.0.0", false), ("v1.2.0", "v1.1.0", false), ("v0.3.0", "v0.3.4", true), ("v0.3.0", "v0.4.0", false), ("stable", "stable", true), ("stable", "v1.0.0", false)] {
+    assert_eq(compatible(asked, got), want)
+}
+
+test "one repository however it is spelled" for url in ["git@H:me/x.git", "ssh://git@h/me/x", "https://h/me/x/", "https://H/me/x.git/", "git://h/me/x"] {
+    assert_eq(repository(url), "h/me/x")
+}

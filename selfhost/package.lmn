@@ -12,6 +12,9 @@
 //     json = { path = "vendor/json" }
 //     fetch = { path = "../fetch", caps = ["net"] }
 //
+//     [caps]
+//     socket = ["net"]
+//
 //     [trust]
 //     foreign = ["zlib"]
 //
@@ -39,8 +42,18 @@ pub struct Manifest {
     // embed: each as written, the path it names (relative to the
     // manifest's directory), and its line
     pub embed_roots: List[(Str, Str, ast.Span)],
+    // the [caps] table: what the program lets the packages it does not
+    // list take, those that its dependencies bring
+    pub pkg_caps: List[(Str, List[Str], ast.Span)],
 }
 
+// What a line of [dependencies] says, and, once the packages of a program
+// are chosen (selfhost/choose.lmn), one of them: the program's own lines
+// first, then the ones only other packages ask for, by name. Those have
+// `listed` false, their `caps` from the program's [caps] table, and the line
+// of the program that brings them as `span`. `by` is the packages that ask
+// for it, and `needs` the names its own limen.toml lists, which its modules
+// may use.
 pub struct Dep {
     pub name: Str,
     // the directory holding NAME.lmn; "" for a git dependency, which only
@@ -49,6 +62,9 @@ pub struct Dep {
     pub caps: List[Str],
     pub span: ast.Span,
     pub git: Option[Git],
+    pub listed: Bool,
+    pub by: List[Str],
+    pub needs: List[Str],
 }
 
 // A dependency fetched with git: the repository and the revision, written
@@ -56,6 +72,31 @@ pub struct Dep {
 pub struct Git {
     pub url: Str,
     pub rev: Str,
+}
+
+pub enum Revision {
+    Tag(Str),
+    Commit(Str),
+}
+
+pub fn source(self: Git) -> Revision {
+    if self.rev.starts_with("tag:") { Tag(self.rev.slice(4, self.rev.len())) } else { Commit(self.rev.slice((self.rev.index_of(":") ?? -1) + 1, self.rev.len())) }
+}
+
+// The version of a package as it is shown: its tag, or the start of its
+// commit, or "" for a directory.
+pub fn version_text(d: Dep) -> Str {
+    match d.git.map(|g| g.source()) {
+        Some(Tag(t)) => t,
+        Some(Commit(c)) => c.slice(0, c.len().min(12)),
+        None => "",
+    }
+}
+
+// Who brings a package the program does not list: "`a` and `b` bring".
+pub fn brought_by(d: Dep) -> Str {
+    let names = d.by.map(|b| "`" + b + "`").join(" and ")
+    if d.by.len() == 1 { names + " brings" } else { names + " bring" }
 }
 
 // what [grants] can grant the program
@@ -317,27 +358,17 @@ pub fn tables(file: Int, src: Str) -> Result[List[Table], diag.Diag] {
 
 // ---------- the manifest ----------
 
-// Whether the limen.toml text `src` (file number `file`) declares embed
-// roots: the span of its [embed] table. A dependency's limen.toml is
-// otherwise never read, and one that cannot be read declares nothing.
-pub fn declares_embed(file: Int, src: Str) -> Option[ast.Span] {
-    match tables(file, src) {
-        Ok(ts) => ts.find(|t| t.name == "embed" && !t.array).map(|t| t.span),
-        Err(_) => None,
-    }
-}
-
 // The manifest in `src`, read from `path`, file number `file`.
 pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
     let dir = paths.dirname(path)
     let bad = |span: ast.Span, message: Str| diag.error("E0321", span, message)
-    let mut m = Manifest { name: "", path, deps: [], grants: [], trust: [], embed_roots: [] }
+    let mut m = Manifest { name: "", path, deps: [], grants: [], trust: [], embed_roots: [], pkg_caps: [] }
     let mut has_roots = false
     for t in tables(file, src)? {
-        let known = t.name == "" || ["package", "dependencies", "grants", "trust", "embed"].contains(t.name)
+        let known = t.name == "" || ["package", "dependencies", "grants", "trust", "caps", "embed"].contains(t.name)
         if t.array || !known {
             let header = if t.array { "[[{t.name}]]" } else { "[{t.name}]" }
-            return Err(bad(t.span, "unknown table {header}; limen.toml has [package], [grants], [dependencies], [trust] and [embed]"))
+            return Err(bad(t.span, "unknown table {header}; limen.toml has [package], [grants], [dependencies], [caps], [trust] and [embed]"))
         }
         for k in t.keys {
             m = match (t.name, k.value) {
@@ -346,15 +377,22 @@ pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
                 ("package", _) => {
                     return Err(bad(k.span, "unknown or malformed key in [package]"))
                 },
-                ("dependencies", VTable(fields)) => {
-                    let dep = dependency(k.name, fields, k.span, dir)?
+                ("dependencies", v) => {
+                    let dep = dependency(k.name, v, k.span, dir, true)?
                     if m.deps.any(|d| d.name == dep.name) {
                         return Err(bad(k.span, "dependency `{dep.name}` is listed twice"))
                     }
                     { m with deps: m.deps + [dep] }
                 },
-                ("dependencies", _) => {
-                    return Err(bad(k.span, "write a dependency as `name = \{ path = \"DIR\", caps = [...] \}` or `name = \{ git = \"URL\", tag = \"v1.0.0\" \}`"))
+                ("caps", VArr(cs)) => {
+                    check_caps(k.name, cs, k.span)?
+                    if m.pkg_caps.any(|c| c.0 == k.name) {
+                        return Err(bad(k.span, "`{k.name}` is in [caps] twice"))
+                    }
+                    { m with pkg_caps: m.pkg_caps + [(k.name, cs, k.span)] }
+                },
+                ("caps", _) => {
+                    return Err(bad(k.span, "write a line of [caps] as `name = [\"net\", ...]`: what a package that a dependency brings may use"))
                 },
                 ("grants", v) => { m with grants: m.grants + grant(k.name, v, k.span, dir, m.grants)? },
                 ("trust", VArr(names)) if k.name == "foreign" => {
@@ -391,23 +429,78 @@ pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
                     return Err(bad(k.span, "[embed] takes `roots = [\"DIR\", ...]`: directories, relative to limen.toml, whose files the program may embed"))
                 },
                 _ => {
-                    return Err(bad(k.span, "keys belong in [package], [grants], [dependencies], [trust] or [embed]"))
+                    return Err(bad(k.span, "keys belong in [package], [grants], [dependencies], [caps], [trust] or [embed]"))
                 },
             }
         }
     }
-    // the standard library's manifest trusts its own modules, not dependencies
-    for name in m.trust {
-        if !m.deps.any(|d| d.name == name) && path != "<std>/limen.toml" {
-            return Err(bad(ast.Span { file, lo: 0, hi: 0 }, "[trust] names `{name}`, which is not in [dependencies]"))
+    for (n, _, span) in m.pkg_caps {
+        if m.deps.any(|d| d.name == n) {
+            return Err(bad(span, "`{n}` is in [dependencies]: write its caps on its line there"))
         }
     }
     Ok(m)
 }
 
-// `name = { path = "DIR", caps = [...] }` or `name = { git = "URL", tag = "v1" }`
-fn dependency(name: Str, fields: List[(Str, Value)], span: ast.Span, dir: Str) -> Result[Dep, diag.Diag] {
+// The [dependencies] of a package's own limen.toml, `src` at `path`, file
+// number `file`. The rest of it counts for nothing in a program that uses
+// the package, so what this compiler does not know there is skipped; only
+// embed roots are refused, since only the program can declare them.
+pub fn parse_package(name: Str, file: Int, path: Str, src: Str) -> Result[List[Dep], diag.Diag] {
+    let all = tables(file, src)?
+    match all.find(|t| t.name == "embed" && !t.array) {
+        Some(t) => {
+            return Err(diag.error("E0321", t.span, "dependency `{name}` declares embed roots in its limen.toml; only the program's own limen.toml can").note("a dependency embeds only files of its own directory; remove its [embed] table"))
+        },
+        None => {},
+    }
+    let mut deps: List[Dep] = []
+    for t in all.filter(|t| t.name == "dependencies" && !t.array) {
+        for k in t.keys {
+            let dep = dependency(k.name, k.value, k.span, paths.dirname(path), false)?
+            if deps.any(|d| d.name == dep.name) {
+                return Err(diag.error("E0321", k.span, "dependency `{dep.name}` is listed twice"))
+            }
+            deps.push(dep)
+        }
+    }
+    Ok(deps)
+}
+
+// The capability words of a dependency's `caps`, or of a line of [caps].
+fn check_caps(name: Str, caps: List[Str], span: ast.Span) -> Result[(), diag.Diag] {
     let bad = |message: Str| diag.error("E0321", span, message)
+    for c in caps {
+        if c == "foreign" {
+            return Err(bad("`caps` cannot grant foreign: calling C is full trust; name the dependency in [trust] instead: foreign = [\"{name}\"]"))
+        }
+        if c.starts_with("foreign=") {
+            if c.slice(8, c.len()).split(",").any(|l| l == "") {
+                return Err(bad("`foreign=` names C libraries: \"foreign=z\" or \"foreign=z,sqlite3\""))
+            }
+            continue
+        }
+        if !cap_grants().contains(c) {
+            return Err(bad("unknown capability `{c}`; use {cap_grants().join(", ")}"))
+        }
+    }
+    Ok(())
+}
+
+// `name = { path = "DIR", caps = [...] }` or `name = { git = "URL", tag = "v1" }`
+// in a limen.toml in `dir`. Of a package's own limen.toml (not `own`) only
+// where the dependency comes from counts.
+fn dependency(name: Str, value: Value, span: ast.Span, dir: Str, own: Bool) -> Result[Dep, diag.Diag] {
+    let bad = |message: Str| diag.error("E0321", span, message)
+    if name == "std" {
+        return Err(bad("`std` names the standard library; a dependency needs another name"))
+    }
+    let fields = match value {
+        VTable(fields) => fields,
+        _ => {
+            return Err(bad("write a dependency as `name = \{ path = \"DIR\", caps = [...] \}` or `name = \{ git = \"URL\", tag = \"v1.0.0\" \}`"))
+        },
+    }
     // in this order, which decides which one a manifest with two bad
     // ones is told about
     let path = text_field(fields, "path", span)?
@@ -450,32 +543,19 @@ fn dependency(name: Str, fields: List[(Str, Value)], span: ast.Span, dir: Str) -
         },
     }
     let caps = match fields.find(|x| x.0 == "caps") {
-        Some((_, VArr(cs))) => cs,
-        Some(_) => {
+        Some((_, VArr(cs))) if own => cs,
+        Some(_) if own => {
             return Err(bad("`caps` is a list of strings"))
         },
-        None => [],
+        _ => [],
     }
-    for c in caps {
-        if c == "foreign" {
-            return Err(bad("`caps` cannot grant foreign: calling C is full trust; name the dependency in [trust] instead: foreign = [\"{name}\"]"))
-        }
-        if c.starts_with("foreign=") {
-            if c.slice(8, c.len()).split(",").any(|l| l == "") {
-                return Err(bad("`foreign=` names C libraries: \"foreign=z\" or \"foreign=z,sqlite3\""))
-            }
-            continue
-        }
-        if !cap_grants().contains(c) {
-            return Err(bad("unknown capability `{c}`; use {cap_grants().join(", ")}"))
-        }
-    }
+    check_caps(name, caps, span)?
     for f in fields {
-        if !["path", "git", "tag", "commit", "caps"].contains(f.0) {
+        if own && !["path", "git", "tag", "commit", "caps"].contains(f.0) {
             return Err(bad("unknown dependency field `{f.0}`"))
         }
     }
-    Ok(Dep { name, dir, caps, span, git })
+    Ok(Dep { name, dir, caps, span, git, listed: own, by: [], needs: [] })
 }
 
 // The string field `f` of a dependency, if it has one.
@@ -531,8 +611,11 @@ fn grant(kind: Str, v: Value, span: ast.Span, dir: Str, before: List[(Str, Str)]
     }
     if kind == "net" || kind == "listen" {
         for v in values {
-            if !host_grant_ok(v) {
-                return Err(bad("{kind} grant `{v}`: a port is a decimal number from 0 to 65535"))
+            match host_grant_error(v) {
+                Some(why) => {
+                    return Err(bad("{kind} grant {why}"))
+                },
+                None => {},
             }
         }
     }
@@ -544,10 +627,24 @@ fn grant_port_ok(p: Str) -> Bool {
     p != "" && p.len() <= 5 && p.bytes().all(|c| c >= 48 && c <= 57) && (p.parse_int() ?? 65536) <= 65535
 }
 
-// A net or listen grant: `*`, a host, or host:port with a decimal port; a
-// bracketed IPv6 address with or without one, or an unbracketed one whose
-// last group is not all digits (Caps.parse_entry).
-pub fn host_grant_ok(g: Str) -> Bool {
+// Why a net or listen grant is refused, if it is. An entry is for TCP, or
+// with `/udp` after it for UDP; any other `/` is refused (Caps.entry_error).
+pub fn host_grant_error(g: Str) -> Option[Str] {
+    let host = if g.ends_with("/udp") { g.slice(0, g.len() - 4) } else { g }
+    if host.contains("/") || (host == "" && g != "") {
+        return Some("`{g}`: write HOST, HOST:PORT or *, with /udp after it for UDP")
+    }
+    if host_grant_ok(host) {
+        None
+    } else {
+        Some("`{g}`: a port is a decimal number from 0 to 65535")
+    }
+}
+
+// `*`, a host, or host:port with a decimal port; a bracketed IPv6 address
+// with or without one, or an unbracketed one whose last group is not all
+// digits (Caps.parse_entry).
+fn host_grant_ok(g: Str) -> Bool {
     if g == "*" {
         return true
     }

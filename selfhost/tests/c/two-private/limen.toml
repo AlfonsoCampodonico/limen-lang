@@ -1,0 +1,8 @@
+# two packages with a private module of one name, and a module of the
+# program's own named like a standard library module they use
+[package]
+name = "app"
+
+[dependencies]
+a = { path = "a", caps = ["stdout"] }
+b = { path = "b", caps = ["stdout"] }

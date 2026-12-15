@@ -275,6 +275,7 @@ fn record(self: Slot, i: loader.Input) -> List[Str] {
         Tree(dir) => ["tree", dir, self.tree_state(dir)],
         IsDir(dir) => ["dir", dir],
         Beside(local, from, here) => ["beside", local, from, flag(here)],
+        Real(path, full) => ["real", path, full],
         Same(a, b, same) => ["same", a, b, flag(same)],
         Read(path, text) => ["file", path, match text {
             Some(t) => digest(t),
@@ -296,6 +297,7 @@ fn holds(self: Slot, r: List[Str]) -> Bool {
         ["tree", dir, state] => self.tree_state(dir) == state,
         ["dir", dir] => fs.is_dir(place.locate(dir)),
         ["beside", local, from, here] => flag(loader.beside(fs, place, local, from)) == here,
+        ["real", path, full] => (fs.full_path(place.locate(path)) ?? path) == full,
         ["same", a, b, same] => flag(loader.same_file(fs, place, a, b)) == same,
         ["embed", file, name, path, state, rooted, ..roots] => found_digest(embeds.read(fs, place, file, if rooted == "1" { Some(roots) } else { None }, name, path)) == state,
         _ => false,

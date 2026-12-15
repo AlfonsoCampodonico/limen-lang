@@ -1,0 +1,490 @@
+// `limen update [NAME[@VERSION]...]`, `limen remove NAME` and `limen deps
+// [NAME]`: changing the packages of a program, and showing them. They are in
+// Limen only. `limen add` is in selfhost/registry.lmn, and which versions a
+// program gets in selfhost/choose.lmn.
+//
+// `update` and `remove` write limen.toml and limen.lock once everything is
+// known to fit, and nothing when something is wrong. Neither ever grants: a
+// new version that takes more is named, with the line that would allow it.
+use choose
+use diag
+use gitdeps
+use loader
+use package
+use paths
+use registry
+use versions
+
+// A program's limen.toml: where it is, its text and what that says, with
+// only the packages it lists.
+struct Program {
+    toml: Str,
+    text: Str,
+    own: package.Manifest,
+}
+
+fn program(cx: registry.Ctx) -> Result[Program, Str] {
+    let cwd = cx.place.absolute(cx.place.cwd)
+    let toml = match loader.find_manifest(cx.fs, cx.place, paths.concat(cwd, "main.lmn")) {
+        Some(t) => t,
+        None => {
+            return Err("there is no limen.toml in {cwd} or above it")
+        },
+    }
+    let text = cx.fs.read(cx.place.locate(toml)).map_error(|e| "cannot read {toml}: {e}")?
+    Ok(Program { toml, text, own: parse(toml, text)? })
+}
+
+fn parse(toml: Str, text: Str) -> Result[package.Manifest, Str] {
+    package.parse(0, toml, text).map_error(|d| d.render([diag.Source { path: toml, text }]))
+}
+
+// Every package of the program whose limen.toml says `m`, whose text is
+// `text`; limen.lock is written with `write`.
+fn packages(cx: registry.Ctx, toml: Str, text: Str, m: package.Manifest, write: Bool) -> Result[package.Manifest, Str] {
+    match choose.resolve(Some({ cx.git with write_lock: write }), cx.fs, cx.place, m, [diag.Source { path: toml, text }], []) {
+        Ok(c) => Ok(c.manifest),
+        Err((files, d)) => Err(d.render(files)),
+    }
+}
+
+// The packages without what limen.toml grants them, for when a name there
+// may have no package any more; None when they do not fit together.
+fn ungranted(cx: registry.Ctx, p: Program) -> Result[List[package.Dep], Str] {
+    packages(cx, p.toml, p.text, { p.own with pkg_caps: [], trust: [] }, false).map(|m| m.deps)
+}
+
+fn named(d: package.Dep) -> Str {
+    (d.name + " " + package.version_text(d)).trim()
+}
+
+fn ticked(names: List[Str]) -> Str {
+    names.map(|n| "`" + n + "`").join(" and ")
+}
+
+// ---------- editing limen.toml ----------
+
+fn trim_end(s: Str) -> Str {
+    let t = ("|" + s).trim()
+    t.slice(1, t.len())
+}
+
+fn trim_start(s: Str) -> Str {
+    let t = (s + "|").trim()
+    t.slice(0, t.len() - 1)
+}
+
+// `text` with the revision of the dependency on the line at `lo..hi`, now
+// `old`, set to `tag`.
+fn set_tag(text: Str, lo: Int, hi: Int, old: package.Revision, tag: Str) -> Option[Str] {
+    let (key, value) = match old {
+        Tag(t) => ("tag", registry.quote(t)),
+        Commit(c) => ("commit", registry.quote(c)),
+    }
+    let line = text.slice(lo, hi)
+    let mut from = 0
+    while true {
+        // the value that follows `key =`: another field may hold the same text
+        let i = from + line.slice(from, line.len()).index_of(value)?
+        let before = trim_end(line.slice(0, i))
+        if before.ends_with("=") {
+            let name = trim_end(before.slice(0, before.len() - 1))
+            if name.ends_with(key) {
+                let start = name.len() - key.len()
+                return Some(text.slice(0, lo + start) + "tag" + line.slice(name.len(), i) + registry.quote(tag) + text.slice(lo + i + value.len(), text.len()))
+            }
+        }
+        from = i + 1
+    }
+    None
+}
+
+// `text` without `name` in [trust] foreign.
+fn untrust(text: Str, name: Str) -> Option[Str] {
+    let key = package.tables(0, text).ok()?.filter(|t| t.name == "trust").flat_map(|t| t.keys).find(|k| k.name == "foreign")?
+    let alone = match key.value {
+        VStr(_) => true,
+        VArr([_]) => true,
+        _ => false,
+    }
+    if alone {
+        return Some(registry.remove_line(text, key.span))
+    }
+    let list = text.slice(key.span.lo, key.span.hi)
+    let quoted = registry.quote(name)
+    let i = list.index_of(quoted)?
+    let before = list.slice(0, i)
+    let after = list.slice(i + quoted.len(), list.len())
+    let rest = trim_start(after)
+    let list = if rest.starts_with(",") {
+        before + trim_start(rest.slice(1, rest.len()))
+    } else {
+        let b = trim_end(before)
+        (if b.ends_with(",") { b.slice(0, b.len() - 1) } else { before }) + after
+    }
+    Some(text.slice(0, key.span.lo) + list + text.slice(key.span.hi, text.len()))
+}
+
+// `p` without the names in [caps] and [trust] that `deps` does not have, or
+// has in [dependencies]: a permission nobody holds would go to the next
+// package of that name.
+fn prune(p: Program, deps: List[package.Dep]) -> Result[Program, Str] {
+    let mut p = p
+    while true {
+        let text = match p.own.pkg_caps.find(|c| !deps.any(|d| d.name == c.0)) {
+            Some((_, _, span)) => registry.remove_line(p.text, span),
+            None => match p.own.trust.find(|n| !deps.any(|d| d.name == n)) {
+                Some(n) => match untrust(p.text, n) {
+                    Some(t) => t,
+                    None => {
+                        return Err("delete `{n}` from [trust] in {p.toml} first: no package has that name any more")
+                    },
+                },
+                None => {
+                    return Ok(p)
+                },
+            },
+        }
+        p = { p with text, own: parse(p.toml, text)? }
+    }
+    Ok(p)
+}
+
+// ---------- writing and telling ----------
+
+// Make `p` the program's limen.toml, if its packages fit: prune it, choose
+// them, check those that changed since `before` (and `look`), write
+// limen.lock and limen.toml, and say `first` and what changed.
+fn settle(cx: registry.Ctx, old: Str, before: List[package.Dep], p: Program, look: List[Str], first: List[Str]) -> Result[Bool, Str] {
+    let p = prune(p, ungranted(cx, p)?)?
+    let m = packages(cx, p.toml, p.text, p.own, false)?
+    let was = |name: Str| before.find(|d| d.name == name)
+    let changed = m.deps.filter(|d| match was(d.name) {
+        Some(b) => package.version_text(b) != package.version_text(d) || (d.git.is_none() && b.dir != d.dir),
+        None => true,
+    })
+    let mut lines = first
+    for d in changed {
+        lines.push(match was(d.name) {
+            Some(b) => "{named(b)} -> {if package.version_text(d) == "" { d.dir } else { package.version_text(d) }}",
+            None => "{named(d)} is new: {package.brought_by(d)} it",
+        })
+    }
+    for b in before {
+        if !m.deps.any(|d| d.name == b.name) {
+            lines.push("{named(b)} is gone")
+        }
+    }
+    for d in m.deps {
+        if changed.any(|c| c.name == d.name) || look.contains(d.name) {
+            lines = lines + refused(cx, m, d)?
+        }
+    }
+    let _ = packages(cx, p.toml, p.text, p.own, true)?
+    forget_foreign(cx, p)?
+    if p.text != old {
+        cx.fs.write(cx.place.locate(p.toml), p.text).map_error(|e| "cannot write {p.toml}: {e}")?
+    }
+    for l in lines {
+        cx.out.print(l)
+    }
+    Ok(!changed.is_empty() || before.any(|b| !m.deps.any(|d| d.name == b.name)))
+}
+
+// What `d` takes that limen.toml does not let it, and how to allow it.
+fn refused(cx: registry.Ctx, m: package.Manifest, d: package.Dep) -> Result[List[Str], Str] {
+    let x = registry.examine(cx, m.deps, d.name)?
+    let takes = registry.caps_used(x.modules_of(d.name), x.infos)?
+    let more = takes.filter(|c| c != "foreign" && !d.caps.contains(c))
+    let mut out: List[Str] = []
+    if !more.is_empty() {
+        let all = registry.list(d.caps + more)
+        let line = if d.listed { "on its line in [dependencies], caps = {all}" } else { "in [caps], {d.name} = {all}" }
+        out.push("{named(d)} takes {more.join(", ")}, which limen.toml does not let it: the program does not build until you write, {line}")
+    }
+    if takes.contains("foreign") && !m.trust.contains(d.name) {
+        out.push("{named(d)} calls C, which is full trust: the program does not build until you add `{d.name}` to [trust] foreign")
+    }
+    Ok(out)
+}
+
+// Delete the lines of limen.lock with the C libraries of packages that
+// limen.toml does not trust any more.
+fn forget_foreign(cx: registry.Ctx, p: Program) -> Result[(), Str] {
+    let path = cx.place.locate(paths.concat(paths.dirname(p.toml), "limen.lock"))
+    if !cx.fs.exists(path) {
+        return Ok(())
+    }
+    let text = cx.fs.read(path) ?? ""
+    let kept = text.split("\n").filter(|l| match l.trim().split(" ") {
+        ["foreign", name, ..] => p.own.trust.contains(name),
+        _ => true,
+    }).join("\n")
+    if kept == text {
+        return Ok(())
+    }
+    cx.fs.write(path, kept).map_error(|e| "cannot write limen.lock: {e}")
+}
+
+// ---------- update ----------
+
+// The tags of the repository at `url` that are versions, latest first.
+fn tags(cx: registry.Ctx, name: Str, url: Str) -> Result[List[Str], Str] {
+    let out = cx.git.git(["ls-remote", "--tags", "--", url]).map_error(|m| "cannot list the versions of `{name}` at {url}: {m}")?
+    let all = out.split("\n").flat_map(|l| match l.split("\trefs/tags/") {
+        [_, t] if !t.ends_with("^\{\}") && package.tag_ok(t) => [t],
+        _ => [],
+    })
+    let mut sorted: List[Str] = []
+    for t in all.filter(|t| versions.parse(t).is_some()) {
+        let i = sorted.partition_point(|s| versions.compare_tags(s, t) > 0)
+        sorted = sorted.take(i) + [t] + sorted.skip(i)
+    }
+    Ok(sorted)
+}
+
+// The latest of `tags`, and of `from` when they have none later.
+fn latest(tags: List[Str], from: Str) -> Str {
+    tags.fold(from, |best, t| if versions.compare_tags(t, best) > 0 { t } else { best })
+}
+
+pub fn update(cx: registry.Ctx, specs: List[Str]) -> Int {
+    registry.finish(cx, update_to(cx, specs))
+}
+
+fn update_to(cx: registry.Ctx, specs: List[Str]) -> Result[Bool, Str] {
+    let p = program(cx)?
+    // when the packages do not fit now, this may be what makes them
+    let before = ungranted(cx, p) ?? p.own.deps
+    let wanted = if specs.is_empty() {
+        p.own.deps.filter(|d| match d.git {
+            Some(g) => g.rev.starts_with("tag:"),
+            None => false,
+        }).map(|d| (d.name, None))
+    } else {
+        specs.map(|s| match s.index_of("@") {
+            Some(i) => (s.slice(0, i), Some(s.slice(i + 1, s.len()))),
+            None => (s, None),
+        })
+    }
+    let mut now = p
+    let mut notes: List[Str] = []
+    for (name, version) in wanted {
+        let d = match (now.own.deps + before).find(|d| d.name == name) {
+            Some(d) => d,
+            None => {
+                return Err("the program has no package named `{name}`; to add one, `limen add {name}`")
+            },
+        }
+        let g = match d.git {
+            Some(g) => g,
+            None => {
+                return Err("`{name}` is the directory {d.dir}, which has no versions")
+            },
+        }
+        let tag = match version {
+            Some(v) => {
+                let all = tags(cx, name, g.url)?
+                match all.find(|t| t == v || t == "v" + v) {
+                    Some(t) => t,
+                    None => {
+                        return Err("{g.url} has no version {v} of `{name}`{if all.is_empty() { "" } else { "; it has " + all.join(", ") }}")
+                    },
+                }
+            },
+            None => match g.source() {
+                Commit(c) => {
+                    return Err("`{name}` is at commit {c}; say which version to use instead: limen update {name}@VERSION")
+                },
+                Tag(t) if versions.parse(t).is_none() => {
+                    if !specs.is_empty() {
+                        return Err("`{name}` is at tag {t}, which is not a version; say which to use instead: limen update {name}@VERSION")
+                    }
+                    t
+                },
+                Tag(t) => {
+                    let all = (tags(cx, name, g.url)?).filter(|x| !versions.prerelease(x))
+                    let best = latest(all.filter(|x| versions.compatible(t, x)), t)
+                    let newest = latest(all, best)
+                    if newest != best {
+                        notes.push("{name} {newest} is out, and is not compatible with {best}: limen update {name}@{newest}")
+                    }
+                    best
+                },
+            },
+        }
+        let text = if d.listed {
+            if g.source() == Tag(tag) {
+                continue
+            }
+            match set_tag(now.text, d.span.lo, d.span.hi, g.source(), tag) {
+                Some(t) => t,
+                None => {
+                    return Err("cannot find the version of `{name}` on its line in {p.toml}; write `tag = {registry.quote(tag)}` there")
+                },
+            }
+        } else {
+            // the program asks for it itself from now on
+            let mine = now.own.pkg_caps.find(|c| c.0 == name)
+            let old = mine.map(|c| registry.remove_line(now.text, c.2)) ?? now.text
+            let caps = mine.map(|c| c.1) ?? []
+            let at = if caps.is_empty() { "" } else { ", caps = " + registry.list(caps) }
+            registry.insert_line("dependencies", old, "{name} = \{ git = {registry.quote(g.url)}, tag = {registry.quote(tag)}{at} \}")
+        }
+        now = { now with text, own: parse(p.toml, text)? }
+    }
+    let changed = settle(cx, p.text, before, now, [], [])?
+    if !changed {
+        cx.out.print(if now.text == p.text { "nothing to update" } else { "the program had these versions already; limen.toml asks for them now" })
+    }
+    for n in notes {
+        cx.out.print(n)
+    }
+    Ok(true)
+}
+
+// ---------- remove ----------
+
+pub fn remove(cx: registry.Ctx, name: Str) -> Int {
+    registry.finish(cx, remove_it(cx, name))
+}
+
+fn remove_it(cx: registry.Ctx, name: Str) -> Result[Bool, Str] {
+    let p = program(cx)?
+    let before = ungranted(cx, p) ?? p.own.deps
+    let d = match p.own.deps.find(|d| d.name == name) {
+        Some(d) => d,
+        None => {
+            return Err(match before.find(|d| d.name == name) {
+                Some(d) => "`{name}` is not in [dependencies] of {p.toml}: {package.brought_by(d)} it",
+                None => "`{name}` is not a dependency in {p.toml}",
+            })
+        },
+    }
+    let text = registry.remove_line(p.text, d.span)
+    // what it was let do was said of the program's own line
+    let text = if p.own.trust.contains(name) { untrust(text, name) ?? text } else { text }
+    let now = { p with text, own: parse(p.toml, text)? }
+    let after = ungranted(cx, now)?
+    let stays = after.find(|x| x.name == name)
+    let others = before.filter(|b| b.name != name || stays.is_some())
+    let said = "removed {named(d)} from {p.toml}" + match stays {
+        Some(x) => "; {package.brought_by(x)} it too, so it is still in the program, and may use nothing now",
+        None => "",
+    }
+    settle(cx, p.text, others, now, [name], [said])?
+    Ok(true)
+}
+
+// ---------- deps ----------
+
+pub fn deps(cx: registry.Ctx, name: Option[Str]) -> Int {
+    registry.finish(cx, show(cx, name))
+}
+
+fn line(m: package.Manifest, d: package.Dep) -> Str {
+    let c = if m.trust.contains(d.name) { "; may call C" } else { "" }
+    "{named(d)}: {if d.caps.is_empty() { "no capabilities" } else { d.caps.join(", ") }}{c}"
+}
+
+fn show(cx: registry.Ctx, name: Option[Str]) -> Result[Bool, Str] {
+    let p = program(cx)?
+    let m = packages(cx, p.toml, p.text, p.own, false)?
+    match name {
+        None => {
+            if m.deps.is_empty() {
+                cx.out.print("{p.toml} lists no packages")
+            }
+            let mut shown: List[Str] = []
+            for d in m.deps.filter(|d| d.listed) {
+                tree(cx, m, d, "", mut shown)
+            }
+        },
+        Some(n) => {
+            let d = match m.deps.find(|d| d.name == n) {
+                Some(d) => d,
+                None => {
+                    return Err("the program has no package named `{n}`")
+                },
+            }
+            cx.out.print(line(m, d))
+            for l in why(cx, p, m, n) {
+                cx.out.print("  " + l)
+            }
+        },
+    }
+    Ok(true)
+}
+
+// `d` and, below it, what it brings; what a package brings is printed the
+// first time it is there.
+fn tree(cx: registry.Ctx, m: package.Manifest, d: package.Dep, indent: Str, mut shown: List[Str]) {
+    let again = shown.contains(d.name) && !d.needs.is_empty()
+    cx.out.print(indent + line(m, d) + (if again { " (above)" } else { "" }))
+    if again {
+        return
+    }
+    shown.push(d.name)
+    for n in d.needs {
+        match m.deps.find(|x| x.name == n) {
+            Some(x) => tree(cx, m, x, indent + "  ", mut shown),
+            None => {},
+        }
+    }
+}
+
+// Every chain from limen.toml to package `name`, with the version that its
+// last one asks for; the first hundred, since they can be very many.
+fn why(cx: registry.Ctx, p: Program, m: package.Manifest, name: Str) -> List[Str] {
+    let version = |d: package.Dep| match package.version_text(d) {
+        "" => "the directory " + d.dir,
+        v => v,
+    }
+    let mut out: List[Str] = []
+    match p.own.deps.find(|d| d.name == name) {
+        Some(d) => out.push("limen.toml asks for " + version(d)),
+        None => {},
+    }
+    let asks = |x: package.Dep| {
+        let toml = paths.concat(x.dir, "limen.toml")
+        let src = cx.fs.read(cx.place.locate(toml)) ?? ""
+        (package.parse_package(x.name, 0, toml, src) ?? []).find(|d| d.name == name).map(version) ?? "it"
+    }
+    let mut chains = p.own.deps.map(|d| [d.name])
+    while !chains.is_empty() && out.len() < 100 {
+        let mut next: List[List[Str]] = []
+        for c in chains {
+            let at = match m.deps.find(|d| d.name == c[c.len() - 1]) {
+                Some(d) => d,
+                None => {
+                    continue
+                },
+            }
+            if at.needs.contains(name) && at.name != name {
+                let through = c.flat_map(|n| m.deps.filter(|d| d.name == n)).map(named)
+                out.push("{through.join(" -> ")} asks for {asks(at)}")
+            }
+            if at.name != name && next.len() < 10000 {
+                next = next + at.needs.filter(|n| n != name).map(|n| c + [n])
+            }
+        }
+        chains = next
+    }
+    if out.len() < 100 { out } else { out.take(100) + ["and more"] }
+}
+
+test "the tag of a dependency is set where it is" {
+    let line = "x = \{ git = \"file://v1\", commit = \"v1\", caps = [] \}"
+    let text = "# v1\n" + line + "\n"
+    assert_eq(set_tag(text, 5, 5 + line.len(), Commit("v1"), "v2"), Some("# v1\nx = \{ git = \"file://v1\", tag = \"v2\", caps = [] \}\n"))
+    assert_eq(set_tag("y = \{ tag=\"v1\" \}", 0, 16, Tag("v1"), "v2"), Some("y = \{ tag=\"v2\" \}"))
+    assert_eq(set_tag("y = \{ git = \"v1\" \}", 0, 18, Tag("v1"), "v2"), None)
+}
+
+test "a name leaves [trust]" for (before, after) in [("[\"a\", \"b\", \"c\"]", "[\"a\", \"c\"]"), ("[\"a\", \"b\"]", "[\"a\"]"), ("[\"b\", \"a\"]", "[\"a\"]")] {
+    assert_eq(untrust("[trust]\nforeign = {before}\n", "b"), Some("[trust]\nforeign = {after}\n"))
+}
+
+test "the only name in [trust] takes its line along" {
+    assert_eq(untrust("[trust]\nforeign = [\"b\"]\n\n[grants]\n", "b"), Some("[trust]\n\n[grants]\n"))
+}

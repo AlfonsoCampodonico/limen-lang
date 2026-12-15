@@ -1,0 +1,5 @@
+use fetch
+
+fn main(root: Root) {
+    root.stdout.print(fetch.get())
+}

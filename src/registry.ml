@@ -40,8 +40,8 @@ let where (sp : Span.t) = let l, _ = Source.line_col sp.file sp.lo in sprintf "%
 
 (* ---------- reading the index ---------- *)
 
-let fields = [ "name"; "git"; "tag"; "commit"; "description"; "caps" ]
-
+(* A field this compiler does not know is skipped, so that an index can have
+   new ones. *)
 let parse_index file src : entry list =
   let bad sp m = raise (Package.Bad (sp, m)) in
   let entries =
@@ -55,9 +55,6 @@ let parse_index file src : entry list =
           | Some (_, sp) -> bad sp (sprintf "`%s` is a string" k)
           | None -> bad tb.tspan (sprintf "this entry has no `%s`" k)
         in
-        List.iter
-          (fun (k, _, sp) -> if not (List.mem k fields) then bad sp (sprintf "unknown field `%s`; an entry has %s" k (String.concat ", " fields)))
-          tb.keys;
         let name = str "name" and git = str "git" and tag = str "tag" and commit = str "commit" in
         let sp k = match get k with Some (_, sp) -> sp | None -> tb.tspan in
         if not (name_ok name) then bad (sp "name") "a package name is lowercase letters, digits and `_`, as a module name";
@@ -129,25 +126,8 @@ let load () : entry list =
 
 (* ---------- versions ---------- *)
 
-(* Tags compare as versions: a leading `v` is dropped, and the parts between
-   dots compare as numbers when both are. *)
-let compare_versions a b =
-  let parts t =
-    let t = if t <> "" && (t.[0] = 'v' || t.[0] = 'V') then String.sub t 1 (String.length t - 1) else t in
-    String.split_on_char '.' t
-  in
-  let rec go = function
-    | [], [] -> 0
-    | [], _ -> -1
-    | _, [] -> 1
-    | x :: xs, y :: ys ->
-      let c = match (int_of_string_opt x, int_of_string_opt y) with Some i, Some j -> compare i j | _ -> compare x y in
-      if c <> 0 then c else go (xs, ys)
-  in
-  go (parts a, parts b)
-
 (* The versions of [name], newest first. *)
-let versions entries name = List.sort (fun a b -> compare_versions b.tag a.tag) (List.filter (fun e -> e.name = name) entries)
+let versions entries name = List.sort (fun a b -> Versions.compare_tags b.tag a.tag) (List.filter (fun e -> e.name = name) entries)
 
 let caps_text caps =
   let plain = List.filter (( <> ) "foreign") caps in
@@ -183,24 +163,27 @@ let search words =
 
 (* ---------- what a package uses ---------- *)
 
-(* Check package [name] in [dir] as a dependency of an empty program that
-   uses it, with [deps] the other dependencies it may use itself. Returns the
-   program, its functions' capabilities and the modules that belong to the
-   package. *)
-let examine ?(deps = []) name dir =
+(* Check package [name], one of [deps], as a dependency of an empty program
+   that uses it and lists all of [deps]. Returns the program, its functions'
+   capabilities, and what the load warned of. *)
+let examine (deps : Package.dep list) name =
   let main = Filename.concat (Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-package-%d" (Unix.getpid ()))) "main.lmn" in
   let src = sprintf "use %s\n\nfn main(root: Root) {\n}\n" name in
   let failed ds = fail "`%s` does not check:\n%s" name (String.concat "" (List.map Diag.render ds)) in
-  match Modules.load ~deps:((name, dir) :: deps) ~root:(Filename.dirname main) main src with
+  let deps = List.map (fun (d : Package.dep) -> { d with listed = true }) deps in
+  match Modules.load ~deps ~root:(Filename.dirname main) main src with
   | [], (_ :: _ as ds) -> failed ds
-  | items, _ ->
+  | items, warnings ->
     let ds, infos = Check.check_program items in
     let ds = Diag.errors ds in
     let ds =
       if ds = [] then Package.enforce ~std:true (Lazy.force Package.std_manifest) !Modules.std_loaded infos else ds
     in
     if ds <> [] then failed ds;
-    (items, infos, List.filter (fun (_, p) -> p = name) !Modules.module_pkg)
+    (items, infos, warnings)
+
+(* The modules of the program [examine] loaded that belong to [name]. *)
+let modules_of name = List.filter (fun (_, p) -> p = name) !Modules.module_pkg
 
 let in_package mine (i : Check.fn_info) =
   match String.index_opt i.name '.' with Some k -> List.mem_assoc (String.sub i.name 0 k) mine | None -> false
@@ -265,14 +248,20 @@ let entry dir =
   let url = if url <> "" && url.[0] = '/' then "file://" ^ url else url in
   let url = if Package.git_url_ok url then url else "" in
   (* its own dependencies, as its limen.toml lists them *)
-  let deps =
-    match Package.load file with
-    | Ok (Some p) -> List.map (fun (d : Package.dep) -> (d.dname, d.dir)) p.deps
-    | Ok None -> []
-    | Error d -> fail "%s" (Diag.render d)
-  in
-  let _, infos, mine = examine ~deps name dir in
-  let caps = caps_used mine infos in
+  let deps = match Package.load file with Ok (Some p) -> p.deps | Ok None -> [] | Error d -> fail "%s" (Diag.render d) in
+  List.iter
+    (fun (d : Package.dep) ->
+      let real p = try Unix.realpath p with Unix.Unix_error _ -> p in
+      if d.source = Package.Path && not (String.starts_with ~prefix:(dir ^ "/") (real d.dir ^ "/")) then
+        fail "its dependency `%s` is at %s, outside the repository, where nobody who fetches it with git has it: give it as `git`, with a `tag`" d.dname d.dir)
+    deps;
+  let needs = List.filter_map (fun (d : Package.dep) -> if d.listed then Some d.dname else None) deps in
+  let self = { Package.dname = name; dir; caps = []; dspan = Span.dummy; source = Package.Path; listed = true; by = []; needs } in
+  let _, infos, warnings = examine (self :: List.filter (fun (d : Package.dep) -> d.dname <> name) deps) name in
+  (match List.find_opt (fun (d : Diag.t) -> d.code = "W0005") warnings with
+   | Some d -> fail "%s%s" d.message (String.concat "" (List.map (fun n -> "\n" ^ n) d.notes))
+   | None -> ());
+  let caps = caps_used (modules_of name) infos in
   print_endline "[[package]]";
   printf "name = %s\n" (quote name);
   if url = "" then print_endline "# no git remote named origin: put the repository's public URL here";
@@ -285,22 +274,29 @@ let entry dir =
 
 (* ---------- limen add ---------- *)
 
-(* [line] added at the end of the [dependencies] table of limen.toml's text. *)
-let insert_dependency old line =
-  if String.trim old = "" then "[dependencies]\n" ^ line ^ "\n"
+(* [line] added at the end of table [\[table\]] of limen.toml's text. *)
+let insert_line table old line =
+  let header = "[" ^ table ^ "]" in
+  if String.trim old = "" then header ^ "\n" ^ line ^ "\n"
   else
     let lines = Array.of_list (String.split_on_char '\n' old) in
     let n = Array.length lines in
     let is_header i = let t = String.trim lines.(i) in t <> "" && t.[0] = '[' in
-    let rec find i = if i >= n then None else if String.starts_with ~prefix:"[dependencies]" (String.trim lines.(i)) then Some i else find (i + 1) in
+    let rec find i = if i >= n then None else if String.starts_with ~prefix:header (String.trim lines.(i)) then Some i else find (i + 1) in
     match find 0 with
-    | None -> old ^ (if String.ends_with ~suffix:"\n" old then "" else "\n") ^ "\n[dependencies]\n" ^ line ^ "\n"
+    | None -> old ^ (if String.ends_with ~suffix:"\n" old then "" else "\n") ^ "\n" ^ header ^ "\n" ^ line ^ "\n"
     | Some h ->
       let rec next i = if i >= n || is_header i then i else next (i + 1) in
       let j = ref (next (h + 1)) in
       while !j - 1 > h && String.trim lines.(!j - 1) = "" do decr j done;
       let before = Array.to_list (Array.sub lines 0 !j) and after = Array.to_list (Array.sub lines !j (n - !j)) in
       String.concat "\n" (before @ [ line ] @ after)
+
+(* limen.toml's text without the bytes of [sp], a key and its value, and the
+   rest of its line. *)
+let remove_line old (sp : Span.t) =
+  let stop = match String.index_from_opt old (min sp.hi (String.length old)) '\n' with Some i -> i + 1 | None -> String.length old in
+  String.sub old 0 sp.lo ^ String.sub old stop (String.length old - stop)
 
 let add spec =
   let name, version =
@@ -328,7 +324,7 @@ let add spec =
     else match Package.load here with Ok p -> p | Error d -> fail "%s" (Diag.render d)
   in
   let existing = match pkg with Some p -> p.deps | None -> [] in
-  if List.exists (fun (d : Package.dep) -> d.dname = name) existing then
+  if List.exists (fun (d : Package.dep) -> d.dname = name && d.listed) existing then
     fail "`%s` is already a dependency in %s; to change its version, edit its tag there" name toml;
   (* the tag must still point where it did when the package was indexed *)
   let commit = try Package.fetch name e.git (Package.Tag e.tag) with Package.Fetch m -> fail "cannot fetch `%s` from %s: %s" name e.git m in
@@ -337,12 +333,31 @@ let add spec =
       "tag %s of %s now points at commit %s, but the index recorded %s: the tag was moved after the package was indexed. Not adding it; ask its author or the index which commit is right"
       e.tag e.git commit e.commit;
   let dir = Package.commit_dir e.git commit in
-  let items, infos, mine = examine ~deps:(List.map (fun (d : Package.dep) -> (d.dname, d.dir)) existing) name dir in
+  let caps = List.filter (( <> ) "foreign") e.caps and calls_c = List.mem "foreign" e.caps in
+  let line = sprintf "%s = { git = %s, tag = %s, caps = %s }" name (quote e.git) (quote e.tag) (list caps) in
+  (* a package others brought until now has its caps on its own line *)
+  let old =
+    match Option.bind pkg (fun (p : Package.t) -> List.find_opt (fun (n, _, _) -> n = name) p.pkg_caps) with
+    | Some (_, _, sp) -> remove_line old sp
+    | None -> old
+  in
+  let text = insert_line "dependencies" old line in
+  (* the packages of the program with it in, at the versions it will get *)
+  let locked = { Package.lname = name; lurl = e.git; lrev = Package.rev_text (Package.Tag e.tag); lcommit = commit; lhash = Package.content_hash dir } in
+  let with_it text =
+    match Package.resolve ~known:[ locked ] (Package.parse toml text) with
+    | exception Package.Bad (sp, m) -> fail "could not add `%s` to %s: %s: %s" name toml (where sp) m
+    | exception Package.Lock_error (code, sp, m, notes) -> fail "could not add `%s`:\n%s" name (Diag.render (Diag.make ~notes code sp m))
+    | p -> p.deps
+  in
+  let deps = with_it text in
+  let got = List.find (fun (d : Package.dep) -> d.dname = name) deps in
+  let items, infos, _ = examine (List.map (fun (d : Package.dep) -> if d.dname = name then { d with dir } else d) deps) name in
+  let mine = modules_of name in
   (* the package at that tag may use no more than the index lists: the same
      check as for any dependency, with exactly those caps *)
-  let caps = List.filter (( <> ) "foreign") e.caps and calls_c = List.mem "foreign" e.caps in
-  let dep = { Package.dname = name; dir; caps; dspan = Span.dummy; source = Package.Git (e.git, Package.Tag e.tag) } in
-  let as_listed = { Package.pname = ""; file = toml; deps = [ dep ]; grants = []; trust = (if calls_c then [ name ] else []); embed_roots = [] } in
+  let dep = { got with caps } in
+  let as_listed = { Package.pname = ""; file = toml; deps = [ dep ]; grants = []; trust = (if calls_c then [ name ] else []); embed_roots = []; pkg_caps = [] } in
   (match Package.enforce as_listed mine infos with
    | [] -> ()
    | d :: _ ->
@@ -351,34 +366,51 @@ let add spec =
        name e.tag
        (if extra = [] then "fails the capability check: " ^ d.message else "uses " ^ String.concat ", " extra)
        (if e.caps = [] then "none" else String.concat ", " e.caps));
-  let line = sprintf "%s = { git = %s, tag = %s, caps = %s }" name (quote e.git) (quote e.tag) (list caps) in
-  let text = insert_dependency old line in
-  (match Package.parse toml text with
-   | exception Package.Bad (sp, m) -> fail "could not add `%s` to %s: %s: %s" name toml (where sp) m
-   | _ -> ());
-  (* pin the commit that was checked, so the first build does not fetch the tag again *)
-  let lock = Filename.concat (Filename.dirname toml) "limen.lock" in
-  let kept =
-    if Sys.file_exists lock then
-      List.filter
-        (fun l -> l <> "" && match String.split_on_char ' ' (String.trim l) with w :: _ -> w <> name | [] -> true)
-        (String.split_on_char '\n' (In_channel.with_open_bin lock In_channel.input_all))
-    else [ String.trim Package.lock_header ]
+  (* what it brings that was not there, and what that takes *)
+  let was_there n = List.exists (fun (d : Package.dep) -> d.dname = n) existing in
+  let rec reach seen = function
+    | [] -> seen
+    | n :: rest when List.mem n seen -> reach seen rest
+    | n :: rest -> reach (n :: seen) ((match List.find_opt (fun (d : Package.dep) -> d.dname = n) deps with Some d -> d.needs | None -> []) @ rest)
   in
-  let lock_line = sprintf "%s %s %s %s %s" name e.git (Package.rev_text (Package.Tag e.tag)) commit (Package.content_hash dir) in
-  (try
-     Out_channel.with_open_bin lock (fun oc -> List.iter (fun l -> output_string oc (l ^ "\n")) (kept @ [ lock_line ]));
-     Out_channel.with_open_bin toml (fun oc -> output_string oc text)
-   with Sys_error m -> fail "cannot write %s" m);
+  let reached = reach [] [ name ] in
+  let brought =
+    List.filter_map
+      (fun (d : Package.dep) ->
+        if d.listed || was_there d.dname || not (List.mem d.dname reached) then None
+        else Some (d, List.filter (( <> ) "foreign") (caps_used (modules_of d.dname) infos)))
+      deps
+  in
+  let text =
+    List.fold_left (fun text ((d : Package.dep), cs) -> if cs = [] then text else insert_line "caps" text (sprintf "%s = %s" d.dname (list cs))) text brought
+  in
+  (* pin the commits that were checked, so the first build does not fetch them again *)
+  Package.write_lock := true;
+  ignore (with_it text);
+  (try Out_channel.with_open_bin toml (fun oc -> output_string oc text) with Sys_error m -> fail "cannot write %s" m);
   printf "added %s %s (%s) to %s\n" name e.tag e.git toml;
   if caps = [] then printf "%s may use no capabilities: it is pure\n" name
   else begin
     printf "%s may use: %s\n" name (String.concat ", " caps);
-    print_endline "these are what you grant it; it gets each one only when your code passes it in"
+    if brought = [] then print_endline "these are what you grant it; it gets each one only when your code passes it in"
   end;
-  if calls_c then begin
-    let libs = Option.value ~default:[] (List.assoc_opt name (Modules.c_users items)) in
-    printf "%s calls C%s. Calling C is full trust, so it was not granted:\n" name
-      (if libs = [] then "" else " (" ^ String.concat ", " libs ^ ")");
-    printf "if you trust %s with everything your program can do, add this to limen.toml yourself:\n\n[trust]\nforeign = [%s]\n" name (quote name)
+  if Package.version_text got <> e.tag then printf "the program gets %s %s, which %s asks for\n" name (Package.version_text got) (String.concat " and " got.by);
+  if brought <> [] then begin
+    printf "it brings %s:\n" (match brought with [ _ ] -> "1 package" | l -> sprintf "%d packages" (List.length l));
+    let named = List.map (fun ((d : Package.dep), cs) -> (String.trim (d.dname ^ " " ^ Package.version_text d), cs)) brought in
+    let width = List.fold_left (fun w (n, _) -> max w (String.length n)) 0 named in
+    List.iter (fun (n, cs) -> printf "  %-*s  %s\n" width n (if cs = [] then "no capabilities" else String.concat ", " cs ^ ", written to [caps]")) named;
+    if caps <> [] || List.exists (fun (_, cs) -> cs <> []) brought then
+      print_endline "these are what you grant; each gets one only when your code, or a package you gave it to, passes it in"
+  end;
+  let libs n = Option.value ~default:[] (List.assoc_opt n (Modules.c_users items)) in
+  let users = (if calls_c then [ name ] else []) @ List.filter_map (fun ((d : Package.dep), _) -> if libs d.dname = [] then None else Some d.dname) brought in
+  if users <> [] then begin
+    List.iter
+      (fun n ->
+        printf "%s calls C%s. Calling C is full trust, so it was not granted:\n" n
+          (match libs n with [] -> "" | ls -> " (" ^ String.concat ", " ls ^ ")"))
+      users;
+    printf "if you trust %s with everything your program can do, add this to limen.toml yourself:\n\n[trust]\nforeign = %s\n" (String.concat " and " users)
+      (list users)
   end
