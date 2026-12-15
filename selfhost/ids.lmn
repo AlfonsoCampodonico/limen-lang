@@ -114,6 +114,12 @@ pub fn expr(e: ast.Expr, mut next: Int) -> ast.Expr {
             let other = opt_expr(other, mut next)
             EIf(c, then, other)
         },
+        EIfLet(cs, then, other) => {
+            let cs = conds(cs, mut next)
+            let then = block(then, mut next)
+            let other = opt_expr(other, mut next)
+            EIfLet(cs, then, other)
+        },
         EMatch(s, arms) => {
             let s = expr(s, mut next)
             let mut out: List[ast.Arm] = []
@@ -193,6 +199,23 @@ fn opt_expr(x: Option[ast.Expr], mut next: Int) -> Option[ast.Expr] {
         Some(v) => Some(expr(v, mut next)),
         None => None,
     }
+}
+
+fn conds(cs: List[ast.Cond], mut next: Int) -> List[ast.Cond] {
+    let mut out: List[ast.Cond] = []
+    for c in cs {
+        match c {
+            CLet(span, p, e) => {
+                let e = expr(e, mut next)
+                out.push(CLet(span, p, e))
+            },
+            CExpr(e) => {
+                let e = expr(e, mut next)
+                out.push(CExpr(e))
+            },
+        }
+    }
+    out
 }
 
 fn str_part(part: ast.StrPart, mut next: Int) -> ast.StrPart {
@@ -300,6 +323,19 @@ fn stmt(s: ast.Stmt, mut next: Int) -> ast.Stmt {
             let e = expr(e, mut next)
             let body = block(body, mut next)
             SForPat(p, e, body)
+        },
+        SWhileLet(cs, body) => {
+            let cs = conds(cs, mut next)
+            let body = block(body, mut next)
+            SWhileLet(cs, body)
+        },
+        SLetElse(p, e, other) => {
+            let e = expr(e, mut next)
+            let other = match other {
+                Some(b) => Some(block(b, mut next)),
+                None => None,
+            }
+            SLetElse(p, e, other)
         },
         SDefer(body) => {
             let body = block(body, mut next)

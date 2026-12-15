@@ -726,7 +726,18 @@ let cmd_run_native file grant_args prog_args =
 let registry f =
   try f () with Registry.Failed m -> prerr_endline ("limen: " ^ m); exit 1
 
+(* The MCP server sets LIMEN_NEW_SESSION for the limen it runs an agent's
+   program with (src/mcp.ml, selfhost/mcp.lmn): everything started from here
+   is then one process group, which the server stops whole at its time limit.
+   The `limen` a release ships does the same in src/runtime/limen_rt.c. *)
+let new_session () =
+  if Sys.getenv_opt "LIMEN_NEW_SESSION" = Some "1" then begin
+    Unix.putenv "LIMEN_NEW_SESSION" "";
+    try ignore (Unix.setsid ()) with Unix.Unix_error _ -> ()
+  end
+
 let () =
+  new_session ();
   match List.tl (Array.to_list Sys.argv) with
   | [ "check"; file ] as args -> routed args (fun () -> cmd_check file false)
   | ([ "check"; file; "--json" ] | [ "check"; "--json"; file ]) as args -> routed args (fun () -> cmd_check file true)

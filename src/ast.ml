@@ -69,6 +69,20 @@ let rec irrefutable (p : pat) =
   | PAs (q, _, _) -> irrefutable q
   | _ -> false
 
+(* The names [p] binds, each with where it first does, in order. *)
+let pat_names (p : pat) : (string * span) list =
+  let add acc n sp = if List.mem_assoc n acc then acc else (n, sp) :: acc in
+  let rec go acc p =
+    match p.pdesc with
+    | PBind n -> add acc n p.pspan
+    | PVariant (_, _, ps) | PTuple ps | PList ps | POr ps -> List.fold_left go acc ps
+    | PStruct (_, _, fs, _) -> List.fold_left (fun acc (_, _, q) -> go acc q) acc fs
+    | PAs (q, n, nsp) -> add (go acc q) n nsp
+    | PRest (Some n) -> add acc n { p.pspan with lo = p.pspan.hi - String.length n }
+    | PRest None | PWild | PInt _ | PStr _ | PBool _ -> acc
+  in
+  List.rev (go [] p)
+
 (* The alternatives of an or-pattern, or the pattern alone. *)
 let alternatives (p : pat) = match p.pdesc with POr ps -> ps | _ -> [ p ]
 
@@ -133,10 +147,17 @@ and expr_desc =
   | ENamed of string * span * expr
       (* `name: value`, a call argument naming its parameter; only between the
          parser and the checker, which puts arguments in parameter order *)
+  | EIfLet of cond list * block * expr option
+      (* `if let P = a && b { ... } else ...`: an `if` whose condition has a
+         `let`; expanded into `match`es when modules load *)
   | EMut of expr
       (* `mut place`, a call argument for a `mut` parameter: the callee
          changes the caller's place. Its span runs from `mut` to the end of
          the place. *)
+
+(* A part of a condition, joined to the next by `&&`: `let P = e`, with the
+   span of its `let`, or an expression. *)
+and cond = CLet of span * pat * expr | CExpr of expr
 
 (* what cancels a group: `until clock.after(ms)`, `until ch.recv()` *)
 and until = UAfter of expr * expr | URecv of expr
@@ -167,6 +188,10 @@ and stmt_desc =
   | SFor of string * span * expr * block
   | SLetPat of pat * expr (* `let (a, b) = e`; expanded into plain lets when modules load *)
   | SForPat of pat * expr * block (* `for (k, v) in xs { ... }`; expanded likewise *)
+  | SWhileLet of cond list * block (* `while let P = e { ... }`; expanded likewise *)
+  | SLetElse of pat * expr * block option
+      (* `let P = e else { ... }`, and `let P = e` for a pattern SLetPat does
+         not take; expanded likewise *)
   | SBreak
   | SContinue
   | SDefer of block (* runs when the enclosing block is left, in reverse order of the defers *)

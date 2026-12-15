@@ -274,7 +274,7 @@ let rec bare_trailing c e =
 
 let rec simple_expr e =
   match e.edesc with
-  | EBlock _ | EIf _ | EMatch _ | EGroup _ -> false
+  | EBlock _ | EIf _ | EIfLet _ | EMatch _ | EGroup _ -> false
   | EClosure (_, b) -> simple_expr b
   | EBin (_, a, b) | EIndex (a, b) | EPipe (a, b) -> simple_expr a && simple_expr b
   | EUn (_, a) | ETry (a, None) | EField (a, _, _) -> simple_expr a
@@ -302,7 +302,7 @@ let rec expr c ind ?(min = 0) ?(keep = false) e =
   in
   let kept =
     keep
-    && (match e.edesc with EBin _ | EPipe _ | EIf _ | EMatch _ -> true | _ -> false)
+    && (match e.edesc with EBin _ | EPipe _ | EIf _ | EIfLet _ | EMatch _ -> true | _ -> false)
     && wrapped_span c e.espan.lo e.espan.hi
   in
   if p < min || kept then (add c "("; expr_inner c ind e; add c ")") else expr_inner c ind e
@@ -443,7 +443,7 @@ and expr_inner c ind e =
       add c " }"
     end
   | EBlock b -> block c ind b
-  | EIf _ -> if_chain c ind e
+  | EIf _ | EIfLet _ -> if_chain c ind e
   | EMatch (s, arms) ->
     add c "match ";
     head c ind s;
@@ -563,17 +563,39 @@ and call_args c ind lo hi args =
 and head c ind e =
   if bare_struct e || bare_trailing c e then (add c "("; expr c ind e; add c ")") else expr c ind e
 
+(* A condition with a `let`. Its parts are joined by `&&`, so one that binds
+   looser keeps its parentheses, and so does the right side of a `let`;
+   those the author wrote around a compound part stay. *)
+and conds c ind cs =
+  let part min e = if bare_struct e || bare_trailing c e then (add c "("; expr c ind e; add c ")") else expr c ind ~min ~keep:true e in
+  let lo = function CLet (sp, _, _) -> sp.Span.lo | CExpr e -> e.espan.lo and hi = function CLet (_, _, e) | CExpr e -> e.espan.hi in
+  ignore
+    (List.fold_left
+       (fun prev p ->
+         (match prev with
+          | None -> ()
+          | Some q when comment_in c (hi q) (lo p) ->
+            add c " &&";
+            break_at_comments c (ind + 4) (hi q) (lo p)
+          | Some _ -> add c " && ");
+         (match p with
+          | CLet (_, p, e) -> add c ("let " ^ pat p ^ " = "); part (prec And + 1) e
+          | CExpr e -> part (prec And) e);
+         Some p)
+       None cs)
+
 and if_chain c ind e =
-  match e.edesc with
-  | EIf (cond, b, els) -> (
-    add c "if ";
-    head c ind cond;
+  let rest b els =
     add c " ";
     block c ind b;
     match els with
     | None -> ()
-    | Some ({ edesc = EIf _; _ } as x) -> add c " else "; if_chain c ind x
-    | Some x -> add c " else "; expr c ind x)
+    | Some ({ edesc = EIf _ | EIfLet _; _ } as x) -> add c " else "; if_chain c ind x
+    | Some x -> add c " else "; expr c ind x
+  in
+  match e.edesc with
+  | EIf (cond, b, els) -> add c "if "; head c ind cond; rest b els
+  | EIfLet (cs, b, els) -> add c "if "; conds c ind cs; rest b els
   | _ -> expr c ind e
 
 (* `( ... )` / `[ ... ]`: on one line, or one item per line with a trailing
@@ -681,6 +703,15 @@ and stmt c ind s =
   | SLetPat (p, e) ->
     add c ("let " ^ pat p ^ " = ");
     expr c ind e
+  | SWhileLet (cs, b) ->
+    add c "while ";
+    conds c ind cs;
+    add c " ";
+    block c ind b
+  | SLetElse (p, e, els) ->
+    add c ("let " ^ pat p ^ " = ");
+    expr c ind e;
+    Option.iter (fun b -> add c " else "; block c ind b) els
   | SForPat (p, e, b) ->
     add c ("for " ^ pat p ^ " in ");
     head c ind e;

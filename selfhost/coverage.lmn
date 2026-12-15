@@ -52,6 +52,17 @@ fn block(mut out: List[(Int, Int)], b: ast.Block) {
                 expr(mut out, e)
                 block(mut out, body)
             },
+            SWhileLet(cs, body) => {
+                conds(mut out, cs)
+                block(mut out, body)
+            },
+            SLetElse(_, e, other) => {
+                expr(mut out, e)
+                match other {
+                    Some(b) => block(mut out, b),
+                    None => {},
+                }
+            },
             SBreak | SContinue => {},
             SDefer(body) => block(mut out, body),
         }
@@ -62,6 +73,14 @@ fn block(mut out: List[(Int, Int)], b: ast.Block) {
             expr(mut out, e)
         },
         None => {},
+    }
+}
+
+fn conds(mut out: List[(Int, Int)], cs: List[ast.Cond]) {
+    for c in cs {
+        match c {
+            CLet(_, _, e) | CExpr(e) => expr(mut out, e),
+        }
     }
 }
 
@@ -111,6 +130,11 @@ fn expr(mut out: List[(Int, Int)], e: ast.Expr) {
         },
         EIf(c, b, els) => {
             expr(mut out, c)
+            block(mut out, b)
+            opt(mut out, els)
+        },
+        EIfLet(cs, b, els) => {
+            conds(mut out, cs)
             block(mut out, b)
             opt(mut out, els)
         },

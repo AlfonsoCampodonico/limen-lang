@@ -23,11 +23,9 @@ let ok name cond msg =
 (* Rejected by the parser but within the grammar's documented superset
    (keywords are not excluded from identifiers). *)
 let grammar_superset =
-  [ "tuple-let-refutable"; "select-bad-arm"; "group-until-bad"; "pipe-not-callable"; "pipe-binary-rhs"; "trailing-in-if"; "trailing-in-while";
+  [ "select-bad-arm"; "group-until-bad"; "pipe-not-callable"; "pipe-binary-rhs"; "trailing-in-if"; "trailing-in-while";
     "trailing-in-for"; "trailing-in-match";
     "pattern-two-rests"; "pattern-tuple-named-rest"; "pattern-variant-named-rest"; "pattern-list-two-rests";
-    (* `let (a | b, c) = t` reads as a call of `let` with `a | b` in it *)
-    "pattern-let-or";
     (* a grammar does not count the names of a `@derive` *)
     "derive-name-twice";
     (* a grammar cannot compare a multi-line string's lines with its closing line *)
@@ -1877,7 +1875,7 @@ fn main(root: Root) {
     let dir = root.args()[0]
     let r = group g until clock.after(1000) {
         g.go(|| x.run("sh", ["-c", "echo $$ > $0/a; exec sleep 60", dir]).is_ok())
-        g.go(|| x.run("sh", ["-c", "trap '' TERM; echo $$ > $0/b; while :; do sleep 1; done", dir]).is_ok())
+        g.go(|| x.run("sh", ["-c", "trap '' TERM; i=0; while [ $i -lt 300 ]; do echo >> $0/b; sleep 0.2; i=$((i+1)); done", dir]).is_ok())
         // its output closed, and still running
         g.go(|| x.run("sh", ["-c", "echo $$ > $0/c; exec sleep 60 >&- 2>&-", dir]).is_ok())
         g.go(|| x.run("sh", ["-c", "exit 3"]).map(|p| p.code) == Ok(3))
@@ -1888,12 +1886,18 @@ fn main(root: Root) {
         })
     }
     out.print("{r} {clock.now_ms() - start < 4000}")
-    // each has gone, the one that ignores SIGTERM too
-    for name in ["a", "b", "c"] {
+    // each has gone
+    for name in ["a", "c"] {
         let left = x.run("sh", ["-c", "p=$(cat $0/$1); i=0; while kill -0 $p 2>/dev/null && [ $i -lt 200 ]; do sleep 0.1; i=$((i+1)); done; echo $i", dir, name])
         let tries = left.map(|p| p.stdout.trim().parse_int() ?? 200) ?? 200
-        out.print("{name} {tries < 200} {name == "b" || tries < 40}")
+        out.print("{name} {tries < 40}")
     }
+    // and the one that ignores SIGTERM, which adds a line to its file five
+    // times a second for a minute: the macOS sandbox lets a program signal
+    // only its own children, so `kill -0` from another says nothing of it.
+    // Leaving before it has gone would leave it running.
+    let still = x.run("sh", ["-c", "n=; i=0; while m=$(wc -c < $0/b); [ \"$m\" != \"$n\" ] && [ $i -lt 20 ]; do n=$m; sleep 1.5; i=$((i+1)); done; echo $i", dir])
+    out.print("b {(still.map(|p| p.stdout.trim().parse_int() ?? 20) ?? 20) < 20}")
 }
 |} in
   let cancel_dir name =
@@ -1901,7 +1905,7 @@ fn main(root: Root) {
     (try Unix.mkdir d 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
     { sh with args = [ Unix.realpath d ]; fs = Some (Unix.realpath d, false) }
   in
-  let cancel_want = "in a defer: Ok(\"ran\\n\")\n[None, None, None, Some(true), None] true\na true true\nb true true\nc true true\n" in
+  let cancel_want = "in a defer: Ok(\"ran\\n\")\n[None, None, None, Some(true), None] true\na true\nc true\nb true\n" in
   out "exec-cancel" ~grants:(cancel_dir "exec-cancel") exec_cancel cancel_want;
   check_tsan "exec-cancel" ~grants:(cancel_dir "exec-cancel-tsan") exec_cancel cancel_want;
   (* narrowed to argument prefixes, matched word for word from the first
@@ -13393,7 +13397,7 @@ fn main(root: Root) -> Result[(), IoError] {
   out "defer-heap-panic" "struct Log {\n    lines: List[Str],\n}\n\nfn work(out: Stdout, n: Int) -> Int {\n    let mut name = \"start\"\n    let mut xs = [\"a\"]\n    let mut log = Log { lines: [] }\n    defer {\n        out.print(\"work {n}: {name} {xs} {log.lines.len()}\")\n        defer out.print(\"work {n}: inner defer\")\n    }\n    name = \"renamed {n}\"\n    xs.push(\"b\")\n    log.lines.push(\"one\")\n    let tmp = \"temp {n}\"\n    if n % 2 == 0 {\n        panic(\"even {tmp}\")\n    }\n    xs = [\"c\", \"d\", \"e\"]\n    name.len() + xs.len()\n}\n\nfn task(out: Stdout, i: Int) -> Int {\n    defer out.print(\"task done\")\n    let mut total = 0\n    for k in 0..<1000 {\n        defer total = total + 1\n        if k == 500 && i == 3 {\n            panic(\"task {i} failed\")\n        }\n    }\n    total\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    let mut i = 0\n    while i < 30 {\n        let r = catch(|| work(out, i))\n        if i < 4 {\n            out.print(\"{r}\")\n        }\n        i = i + 1\n    }\n    let f = |x: Int| {\n        defer out.print(\"closure {x}\")\n        x * 3\n    }\n    out.print(\"{f(4)}\")\n    let rs = catch(|| group g {\n        for i in 0..<4 {\n            g.go(|| task(out, i))\n        }\n    })\n    out.print(\"{rs}\")\n    defer out.print(\"main: deferred before the uncaught panic\")\n}\n" "work 0: renamed 0 [\"a\", \"b\"] 1\nwork 0: inner defer\nErr(\"even temp 0\")\nwork 1: renamed 1 [\"c\", \"d\", \"e\"] 1\nwork 1: inner defer\nOk(12)\nwork 2: renamed 2 [\"a\", \"b\"] 1\nwork 2: inner defer\nErr(\"even temp 2\")\nwork 3: renamed 3 [\"c\", \"d\", \"e\"] 1\nwork 3: inner defer\nOk(12)\nwork 4: renamed 4 [\"a\", \"b\"] 1\nwork 4: inner defer\nwork 5: renamed 5 [\"c\", \"d\", \"e\"] 1\nwork 5: inner defer\nwork 6: renamed 6 [\"a\", \"b\"] 1\nwork 6: inner defer\nwork 7: renamed 7 [\"c\", \"d\", \"e\"] 1\nwork 7: inner defer\nwork 8: renamed 8 [\"a\", \"b\"] 1\nwork 8: inner defer\nwork 9: renamed 9 [\"c\", \"d\", \"e\"] 1\nwork 9: inner defer\nwork 10: renamed 10 [\"a\", \"b\"] 1\nwork 10: inner defer\nwork 11: renamed 11 [\"c\", \"d\", \"e\"] 1\nwork 11: inner defer\nwork 12: renamed 12 [\"a\", \"b\"] 1\nwork 12: inner defer\nwork 13: renamed 13 [\"c\", \"d\", \"e\"] 1\nwork 13: inner defer\nwork 14: renamed 14 [\"a\", \"b\"] 1\nwork 14: inner defer\nwork 15: renamed 15 [\"c\", \"d\", \"e\"] 1\nwork 15: inner defer\nwork 16: renamed 16 [\"a\", \"b\"] 1\nwork 16: inner defer\nwork 17: renamed 17 [\"c\", \"d\", \"e\"] 1\nwork 17: inner defer\nwork 18: renamed 18 [\"a\", \"b\"] 1\nwork 18: inner defer\nwork 19: renamed 19 [\"c\", \"d\", \"e\"] 1\nwork 19: inner defer\nwork 20: renamed 20 [\"a\", \"b\"] 1\nwork 20: inner defer\nwork 21: renamed 21 [\"c\", \"d\", \"e\"] 1\nwork 21: inner defer\nwork 22: renamed 22 [\"a\", \"b\"] 1\nwork 22: inner defer\nwork 23: renamed 23 [\"c\", \"d\", \"e\"] 1\nwork 23: inner defer\nwork 24: renamed 24 [\"a\", \"b\"] 1\nwork 24: inner defer\nwork 25: renamed 25 [\"c\", \"d\", \"e\"] 1\nwork 25: inner defer\nwork 26: renamed 26 [\"a\", \"b\"] 1\nwork 26: inner defer\nwork 27: renamed 27 [\"c\", \"d\", \"e\"] 1\nwork 27: inner defer\nwork 28: renamed 28 [\"a\", \"b\"] 1\nwork 28: inner defer\nwork 29: renamed 29 [\"c\", \"d\", \"e\"] 1\nwork 29: inner defer\nclosure 4\n12\ntask done\ntask done\ntask done\ntask done\nErr(\"task 3 failed\")\nmain: deferred before the uncaught panic\n";
   check_tsan "defer-in-tasks-tsan" "fn worker(c: Chan[Int], id: Int) -> Int {\n    let mut sent = 0\n    defer c.send(-1)\n    for k in 0..<200 {\n        defer sent = sent + 1\n        c.send(k)\n        if id == 2 && k == 100 {\n            panic(\"worker {id} stops\")\n        }\n    }\n    sent\n}\n\nfn main(root: Root) {\n    let c: Chan[Int] = channel(8)\n    let r = catch(|| group g {\n        for id in 0..<4 {\n            g.go(|| worker(c, id))\n        }\n        g.go(|| {\n            let mut ends = 0\n            let mut sum = 0\n            while ends < 4 {\n                let v = c.recv() ?? -1\n                if v < 0 {\n                    ends = ends + 1\n                } else {\n                    sum = sum + v\n                }\n            }\n            sum\n        })\n    })\n    root.stdout.print(\"{r}\")\n}\n" "Err(\"worker 2 stops\")\n";
   errs "defer-cannot-leave" "fn f(xs: List[Int]) -> Result[Int, Str] {\n    for x in xs {\n        defer {\n            if x > 1 {\n                break\n            }\n        }\n        defer {\n            for y in xs {\n                if y > 2 {\n                    break\n                }\n            }\n        }\n    }\n    defer return Err(\"no\")\n    defer {\n        let n = \"3\".parse_int()?\n    }\n    Ok(1)\n}\n" [ "E0115"; "E0115"; "E0115" ];
-  exits "example-tour" (example "tour.lmn") "-- language\ncircle 12.57\n[2.25, 12.56636]\n[0, 1, 4, 9, 16] [\"h\", \"o\", \"l\", \"a\"]\nbound method 3.142\nLIMEN!\n{Point { x: 0, y: 0 }: [\"origin\", \"home\"]} {(1, 2): 2}\n[(1, \"a\"), (1, \"z\"), (2, \"b\")]\n{\"the\": 3, \"and\": 2} {\"he\": [\"the\"], \"at\": [\"cat\", \"hat\", \"bat\"], \"nd\": [\"and\"]}\n[\"cat\", \"hat\", \"bat\"] 3 [[1, 2], [2, 3]]\n[\"and\", \"the\", \"cat\", \"hat\", \"bat\"] 3 Some((4, \"hat\"))\n3 bytes: hi!\nreading settings\ncaused by: not a port: 80x\n8080\n-- defer\nin the block\ncleanup: runs first\ncleanup: runs last\nchecked 7\nchecked x\nOk(7) Err(\"not a number\")\nchecked 0\nErr(\"zero\")\n-- embedding\nhome at (5, 2) [\"(5, 2)\", \"(5, 2)\"]\n-- syntax\npipe 12\nPoint { x: 0, y: 0 } Point { x: 0, y: 5 }\nbig\nsmall\nnothing\nSome(3) -1\n..tour\n[10, 20, 30] Err(\"oops\")\n-- concurrency\na side task ran\nresults [1, 2]\nwith a deadline [Some(1), None]\nnobody sent anything\n" 3;
+  exits "example-tour" (example "tour.lmn") "-- language\ncircle 12.57\n[2.25, 12.56636]\n[0, 1, 4, 9, 16] [\"h\", \"o\", \"l\", \"a\"]\nbound method 3.142\nLIMEN!\n{Point { x: 0, y: 0 }: [\"origin\", \"home\"]} {(1, 2): 2}\n[(1, \"a\"), (1, \"z\"), (2, \"b\")]\n{\"the\": 3, \"and\": 2} {\"he\": [\"the\"], \"at\": [\"cat\", \"hat\", \"bat\"], \"nd\": [\"and\"]}\n[\"cat\", \"hat\", \"bat\"] 3 [[1, 2], [2, 3]]\n[\"and\", \"the\", \"cat\", \"hat\", \"bat\"] 3 Some((4, \"hat\"))\n3 bytes: hi!\nreading settings\ncaused by: not a port: 80x\n8080\n-- defer\nin the block\ncleanup: runs first\ncleanup: runs last\nchecked 7\nchecked x\nOk(7) Err(\"not a number\")\nchecked 0\nErr(\"zero\")\n-- embedding\nhome at (5, 2) [\"(5, 2)\", \"(5, 2)\"]\n-- syntax\npipe 12\nPoint { x: 0, y: 0 } Point { x: 0, y: 5 }\nbig\nsmall\nnothing\npopped 3\npopped nothing\nthe cat\nSome(3) -1\n..tour\n[10, 20, 30] Err(\"oops\")\n-- concurrency\na side task ran\nresults [1, 2]\nwith a deadline [Some(1), None]\nnobody sent anything\n" 3;
   out "select" (example "select.lmn") "nums done; words done; total 15 letters 3\nnothing ready | sent to c | sent to d | d Some(10)\nafter close: Some(7)\nErr(\"every arm of this `select` is turned off by its guard\")\n";
   out "select-stress" "fn produce(c: Chan[Int], n: Int) -> Int {\n    let mut i = 0\n    while i < n {\n        c.send(i)\n        i = i + 1\n    }\n    c.close()\n    0\n}\n\n// receive from all four until every one is closed\nfn consume(a: Chan[Int], b: Chan[Int], c: Chan[Int], d: Chan[Int]) -> Int {\n    let mut sum = 0\n    let mut on = [true, true, true, true]\n    while on[0] || on[1] || on[2] || on[3] {\n        select {\n            v = a.recv() if on[0] => match v {\n                Some(x) => {\n                    sum = sum + x\n                },\n                None => {\n                    on[0] = false\n                },\n            },\n            v = b.recv() if on[1] => match v {\n                Some(x) => {\n                    sum = sum + x\n                },\n                None => {\n                    on[1] = false\n                },\n            },\n            v = c.recv() if on[2] => match v {\n                Some(x) => {\n                    sum = sum + x\n                },\n                None => {\n                    on[2] = false\n                },\n            },\n            v = d.recv() if on[3] => match v {\n                Some(x) => {\n                    sum = sum + x\n                },\n                None => {\n                    on[3] = false\n                },\n            },\n        }\n    }\n    sum\n}\n\nfn drain(c: Chan[Str]) -> Int {\n    let mut n = 0\n    let mut more = true\n    while more {\n        match c.recv() {\n            Some(s) => {\n                n = n + s.len()\n            },\n            None => {\n                more = false\n            },\n        }\n    }\n    n\n}\n\nfn main(root: Root) {\n    let a: Chan[Int] = channel(1)\n    let b: Chan[Int] = channel(1)\n    let c: Chan[Int] = channel(2)\n    let d: Chan[Int] = channel(1)\n    let sums = group g {\n        g.go(|| produce(a, 500))\n        g.go(|| produce(b, 500))\n        g.go(|| produce(c, 500))\n        g.go(|| produce(d, 500))\n        g.go(|| consume(a, b, c, d))\n        g.go(|| consume(a, b, c, d))\n        g.go(|| consume(a, b, c, d))\n    }\n    root.stdout.print(\"{sums.sum()}\")\n    // select between two sends: a dispatcher feeding two workers\n    let w1: Chan[Str] = channel(1)\n    let w2: Chan[Str] = channel(1)\n    let parts = group g {\n        g.go(|| {\n                let mut i = 0\n                while i < 1000 {\n                    let msg = \"m{i}\"\n                    select {\n                        w1.send(msg) => (),\n                        w2.send(msg) => (),\n                    }\n                    i = i + 1\n                }\n                w1.close()\n                w2.close()\n                0\n            })\n        g.go(|| drain(w1))\n        g.go(|| drain(w2))\n    }\n    root.stdout.print(\"{parts.sum()}\")\n}\n" "499000\n3890\n";
   check_tsan "select-stress-tsan" "fn produce(c: Chan[Int], n: Int) -> Int {\n    let mut i = 0\n    while i < n {\n        c.send(i)\n        i = i + 1\n    }\n    c.close()\n    0\n}\n\n// receive from all four until every one is closed\nfn consume(a: Chan[Int], b: Chan[Int], c: Chan[Int], d: Chan[Int]) -> Int {\n    let mut sum = 0\n    let mut on = [true, true, true, true]\n    while on[0] || on[1] || on[2] || on[3] {\n        select {\n            v = a.recv() if on[0] => match v {\n                Some(x) => {\n                    sum = sum + x\n                },\n                None => {\n                    on[0] = false\n                },\n            },\n            v = b.recv() if on[1] => match v {\n                Some(x) => {\n                    sum = sum + x\n                },\n                None => {\n                    on[1] = false\n                },\n            },\n            v = c.recv() if on[2] => match v {\n                Some(x) => {\n                    sum = sum + x\n                },\n                None => {\n                    on[2] = false\n                },\n            },\n            v = d.recv() if on[3] => match v {\n                Some(x) => {\n                    sum = sum + x\n                },\n                None => {\n                    on[3] = false\n                },\n            },\n        }\n    }\n    sum\n}\n\nfn drain(c: Chan[Str]) -> Int {\n    let mut n = 0\n    let mut more = true\n    while more {\n        match c.recv() {\n            Some(s) => {\n                n = n + s.len()\n            },\n            None => {\n                more = false\n            },\n        }\n    }\n    n\n}\n\nfn main(root: Root) {\n    let a: Chan[Int] = channel(1)\n    let b: Chan[Int] = channel(1)\n    let c: Chan[Int] = channel(2)\n    let d: Chan[Int] = channel(1)\n    let sums = group g {\n        g.go(|| produce(a, 500))\n        g.go(|| produce(b, 500))\n        g.go(|| produce(c, 500))\n        g.go(|| produce(d, 500))\n        g.go(|| consume(a, b, c, d))\n        g.go(|| consume(a, b, c, d))\n        g.go(|| consume(a, b, c, d))\n    }\n    root.stdout.print(\"{sums.sum()}\")\n    // select between two sends: a dispatcher feeding two workers\n    let w1: Chan[Str] = channel(1)\n    let w2: Chan[Str] = channel(1)\n    let parts = group g {\n        g.go(|| {\n                let mut i = 0\n                while i < 1000 {\n                    let msg = \"m{i}\"\n                    select {\n                        w1.send(msg) => (),\n                        w2.send(msg) => (),\n                    }\n                    i = i + 1\n                }\n                w1.close()\n                w2.close()\n                0\n            })\n        g.go(|| drain(w1))\n        g.go(|| drain(w2))\n    }\n    root.stdout.print(\"{parts.sum()}\")\n}\n" "499000\n3890\n";
@@ -15892,7 +15896,7 @@ fn main(root: Root) {
   says "enum-named-prelude" "enum Option {\n    A,\n}\n\nfn main() {}\n" "E0106" "`Option` is a built-in type; name the enum something else";
   says "iface-named-builtin" "interface Str {\n    fn f(self) -> Int\n}\n\nfn main() {}\n" "E0106" "`Str` is a built-in type; name the interface something else";
   says "tuple-assign-note" (main_wrap "    let mut a = 1\n    let mut b = 2\n    let mut c = 3\n    (a, b, c) = (1, 2)") "E0211" "`(a, b, c) = value` must be a tuple of 3 items";
-  says "let-list-hint" (main_wrap "    let xs = [1, 2]\n    let [a, b] = xs") "E0003" "list patterns need `match`";
+  says "let-list-hint" (main_wrap "    let xs = [1, 2]\n    let [a, b] = xs") "E0204" "a `let` whose pattern can fail needs an `else`";
   (* a function type without `-> R` returns nothing, as a declaration without one does *)
   out "fn-type-no-result" "fn twice(f: fn(Int), x: Int) {\n    f(x)\n    f(x)\n}\n\nfn main(root: Root) {\n    twice(|x| root.stdout.print(\"{x}\"), 3)\n}\n" "3\n3\n";
   errs "fn-type-no-result-is-unit" "fn f(g: fn(Int)) -> Int {\n    g(1)\n}\n\nfn main() {}\n" [ "E0201" ];
@@ -16531,7 +16535,7 @@ fn main(root: Root) {
   panics "map-entry-missing" "struct P {\n    x: Int,\n}\n\nfn main() {\n    let mut m = map([(\"a\", P { x: 1 })])\n    m[\"b\"].x = 2\n}\n" "key \"b\" is not in the map";
   errs "map-remove-immutable" (main_wrap "    let m = map([(1, 2)])\n    m.remove(1)") [ "E0205" ];
   errs "tuple-match-not-exhaustive" "fn f(p: (Bool, Bool)) -> Int {\n    match p {\n        (true, _) => 1,\n        (false, true) => 2,\n    }\n}\n\nfn main() {}\n" [ "E0204" ];
-  errs "tuple-let-refutable" "fn main() {\n    let (1, b) = (1, 2)\n}\n" [ "E0003" ];
+  errs "tuple-let-refutable" "fn main() {\n    let (1, b) = (1, 2)\n}\n" [ "E0204" ];
 
   (* ---------- dyn ---------- *)
   out "dyn" (example "dyn.lmn")
@@ -20200,6 +20204,133 @@ fn main(root: Root) {
     (ffs ^ "fn main(root: Root) {\n    let f = root.foreign\n    root.stdout.print(\"{getpid(f) > 0} {cbrt(f, 8.0)} {f.allows(\"c\")} {f.allows(\"m\")} {f.allows(\"z\")}\")\n}\n")
     "true 2.0 true true false\n";
 
+  (* ---------- `if let`, `while let` and `let ... else` ---------- *)
+  out "if-let"
+    {|enum Shape {
+    Circle(Float),
+    Rect(Float, Float),
+    Dot,
+}
+
+enum Mine {
+    Some(Int),
+    None,
+}
+
+enum One {
+    Wrap(Int, Str),
+}
+
+struct Bad {
+    n: Int,
+}
+
+fn message(self: Bad) -> Str {
+    "bad {self.n}"
+}
+
+fn one(s: Shape) -> Str {
+    if let Circle(r) = s {
+        return "circle {r}"
+    }
+    if let Rect(w, h) = s && w == h {
+        return "square {w}"
+    } else if let Rect(w, _) = s {
+        return "rect {w}"
+    }
+    "dot"
+}
+
+fn two(a: Option[Int], b: List[Int], on: Bool) -> Str {
+    if on && let Option.Some(x) = a && let [y, ..rest] = b && x < y {
+        "{x} {y} {rest}"
+    } else {
+        "no"
+    }
+}
+
+fn chain(a: Option[Int], b: Option[Int]) -> Result[Int, dyn Error] {
+    if let Option.Some(x) = a && let Option.Some(y) = b {
+        if x > y {
+            return Ok(1000)
+        }
+        Err(Bad { n: x + y })
+    } else {
+        Ok(0)
+    }
+}
+
+fn leave(s: Shape) -> Float {
+    let Rect(w, h) = s else {
+        return -1.0
+    }
+    let Wrap(n, name) = Wrap(3, "x")
+    w * h + n.to_float() + name.len().to_float()
+}
+
+fn many(xs: List[Int]) -> Int {
+    let [a, b, c, d, e, f, g, h, i, j, ..k] = xs else { return -1 }
+    a + b * 10 + c + d + e + f + g + h + i + j * 100 + k.len() * 1000
+}
+
+fn loops() -> List[Int] {
+    let mut xs = [1, 2, 3, 4, 5, 6]
+    let mut out: List[Int] = []
+    while let Option.Some(x) = xs.pop() {
+        if x == 4 {
+            continue
+        }
+        if x == 1 {
+            break
+        }
+        out.push(x)
+    }
+    let mut n = 0
+    while n < 10 && let Option.Some(y) = out.get(n) && y != 3 {
+        n = n + 1
+    }
+    out.push(n)
+    out
+}
+
+fn shadow(x: Option[Option[Int]]) -> Int {
+    if let Option.Some(x) = x && let Option.Some(x) = x { x } else { -5 }
+}
+
+fn mine(m: Mine) -> Int {
+    let Some(n) = m else { panic("none") }
+    n
+}
+
+fn unit(o: Option[Int], mut log: List[Str]) {
+    if let Option.Some(_) = o && let [x] = log {
+        log.push(x + "!")
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{one(Circle(1.5))} {one(Rect(2.0, 2.0))} {one(Rect(2.0, 3.0))} {one(Dot)}")
+    out.print("{two(Option.Some(1), [2, 3, 4], true)} {two(Option.Some(5), [2], true)} {two(Option.None, [2], true)} {two(Option.Some(1), [2], false)}")
+    out.print("{chain(Option.Some(1), Option.Some(2)).map_error(|e| e.message())} {chain(Option.Some(3), Option.Some(2)).map_error(|e| e.message())} {chain(Option.None, Option.Some(2)).map_error(|e| e.message())}")
+    out.print("{leave(Rect(2.0, 3.0))} {leave(Dot)}")
+    out.print("{many([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])} {many([1])}")
+    out.print("{loops()} {shadow(Option.Some(Option.Some(7)))} {shadow(Option.Some(Option.None))} {mine(Some(4))}")
+    let mut log = ["a"]
+    unit(Option.Some(1), mut log)
+    out.print("{log}")
+}
+|}
+    "circle 1.5 square 2.0 rect 2.0 dot\n1 2 [3, 4] no no no\nErr(\"bad 3\") Ok(1000) Ok(0)\n10.0 -1.0\n3063 -1\n[6, 5, 3, 2, 2] 7 -5 4\n[\"a\", \"a!\"]\n";
+  errs "if-let-else-stays" "enum One {\n    Wrap(Int),\n}\n\nfn f(o: Option[Int], w: One, b: Bool) -> Int {\n    let Some(x) = o else { 1 }\n    0\n}\n\nfn main() {}\n" [ "E0216" ];
+  errs "if-let-else-leaves" "enum One {\n    Wrap(Int),\n}\n\nfn f(o: Option[Int], w: One, b: Bool) -> Int {\n    let Some(x) = o else {\n        if b { return 1 } else { panic(\"no\") }\n    }\n    0\n}\n\nfn main() {}\n" [];
+  says "if-let-uncovered" "enum One {\n    Wrap(Int),\n}\n\nfn f(o: Option[Int], w: One, b: Bool) -> Int {\n    let Some(x) = o\n    0\n}\n\nfn main() {}\n" "E0204" "does not cover `None`";
+  says "if-let-always" "enum One {\n    Wrap(Int),\n}\n\nfn f(o: Option[Int], w: One, b: Bool) -> Int {\n    if let x = o { return 1 }\n    0\n}\n\nfn main() {}\n" "W0002" "always matches";
+  says "if-let-else-never" "enum One {\n    Wrap(Int),\n}\n\nfn f(o: Option[Int], w: One, b: Bool) -> Int {\n    let Wrap(n) = w else { return 0 }\n    0\n}\n\nfn main() {}\n" "W0002" "the `else` never runs";
+  errs "if-let-or" "enum One {\n    Wrap(Int),\n}\n\nfn f(o: Option[Int], w: One, b: Bool) -> Int {\n    if b || b && let Some(x) = o { return x }\n    0\n}\n\nfn main() {}\n" [ "E0003" ];
+  errs "if-let-expression" "enum One {\n    Wrap(Int),\n}\n\nfn f(o: Option[Int], w: One, b: Bool) -> Int {\n    let y = (let Some(x) = o)\n    0\n}\n\nfn main() {}\n" [ "E0003" ];
+  errs "if-let-mut" "enum One {\n    Wrap(Int),\n}\n\nfn f(o: Option[Int], w: One, b: Bool) -> Int {\n    let mut Some(x) = o else { return 0 }\n    0\n}\n\nfn main() {}\n" [ "E0003" ];
+  ok "if-let-explained" (List.mem_assoc "E0216" Diag.explanations && List.mem_assoc "L0006" Diag.explanations) "no explanation";
   (* ---------- tuple assignment, or-patterns, `..`, list patterns, list `+`, last_index_of ---------- *)
   out "tuple-assign"
     {|fn step(n: Int) -> Result[(Int, Int), Str] {
@@ -20389,8 +20520,8 @@ fn main(root: Root) {
   errs "pattern-two-rests" "fn f(t: (Int, Int)) -> Int {\n    match t {\n        (.., ..) => 0,\n    }\n}\n" [ "E0003" ];
   errs "pattern-tuple-named-rest" "fn f(t: (Int, Int)) -> Int {\n    match t {\n        (a, ..rest) => a,\n    }\n}\n" [ "E0003" ];
   errs "pattern-variant-named-rest" "fn f(o: Option[Int]) -> Int {\n    match o {\n        Some(..rest) => 0,\n        None => 1,\n    }\n}\n" [ "E0003" ];
-  errs "pattern-let-rest" "fn main() {\n    let (a, ..) = (1, 2)\n}\n" [ "E0003" ];
-  errs "pattern-let-or" "fn main() {\n    let (a | a, b) = (1, 2)\n}\n" [ "E0003" ];
+  errs "pattern-let-rest" "fn main() {\n    let (a, ..) = (1, 2)\n}\n" [];
+  errs "pattern-let-or" "fn main() {\n    let (a | a, b) = (1, 2)\n}\n" [];
   out "list-patterns"
     {|fn describe(xs: List[Int]) -> Str {
     match xs {
@@ -22138,11 +22269,11 @@ fn describe(t: shape.Type) -> Str {
       "Items([Variant(0, []), Variant(1, [Str(\"rex\"), Int(2)]), Variant(2, [Fields([Str(\"ann\"), Int(3)])]), Variant(3, [Items([Fields([Fields([Str(\"ann\"), Int(3)]), Int(1)])])])])\ntrue\nPet(Cat[] | Dog[Str, Int] | Fish[User] | Many[List[Box]])\nOk(Only(Empty {  }))\n";
     out "derive-shape-made"
       (main
-         "    let p = Pair { both: map([(\"a\", 1)]), x: (\"b\", 2), v: Err(\"no\"), f: 1.5 }\n    out.print(\"{round(p, shape.of())}\")\n    out.print(\"{round(None, shape.option(shape.uint8()))} {round((1, true, \\\"x\\\", 2.5), shape.of())}\")\n    let again: shape.Of[List[Pet]] = shape.of()\n    out.print(shape.name(again.ty))\n")
+         "    let p = Pair { both: map([(\"a\", 1)]), x: (\"b\", 2), v: Err(\"no\"), f: 1.5 }\n    out.print(\"{round(p, shape.of())}\")\n    out.print(\"{round(None, shape.option(shape.uint8()))} {round((1, true, \"x\", 2.5), shape.of())}\")\n    let again: shape.Of[List[Pet]] = shape.of()\n    out.print(shape.name(again.ty))\n")
       "Ok(Pair { both: {\"a\": 1}, x: (\"b\", 2), v: Err(\"no\"), f: 1.5 })\nOk(None) Ok((1, true, \"x\", 2.5))\nList[Pet]\n";
     out "derive-shape-refuses"
       (main
-         "    let s: shape.Of[User] = shape.of()\n    let pet: shape.Of[Pet] = shape.of()\n    out.print(\"{(s.from)(shape.Int(1))}\")\n    out.print(\"{(s.from)(shape.Fields([shape.Str(\\\"bo\\\")]))}\")\n    out.print(\"{(s.from)(shape.Fields([shape.Str(\\\"bo\\\"), shape.Bool(true)]))}\")\n    out.print(\"{(pet.from)(shape.Variant(9, []))}\")\n    out.print(\"{(pet.from)(shape.Variant(1, [shape.Str(\\\"x\\\")]))}\")\n    out.print(\"{(shape.int8().from)(shape.Int(300))}\")\n")
+         "    let s: shape.Of[User] = shape.of()\n    let pet: shape.Of[Pet] = shape.of()\n    out.print(\"{(s.from)(shape.Int(1))}\")\n    out.print(\"{(s.from)(shape.Fields([shape.Str(\"bo\")]))}\")\n    out.print(\"{(s.from)(shape.Fields([shape.Str(\"bo\"), shape.Bool(true)]))}\")\n    out.print(\"{(pet.from)(shape.Variant(9, []))}\")\n    out.print(\"{(pet.from)(shape.Variant(1, [shape.Str(\"x\")]))}\")\n    out.print(\"{(shape.int8().from)(shape.Int(300))}\")\n")
       "Err(\"shape: expected fields, found an Int\")\nErr(\"shape: expected 2 fields, found 1\")\nErr(\"shape: expected an Int, found a Bool\")\nErr(\"shape: no variant 9, of 4\")\nErr(\"shape: variant 1 holds 2 values, found 1\")\nErr(\"shape: 300 does not fit in Int8\")\n";
     errs "derive-shape-clean" (main "") [];
     (* a function that takes a shape holds no authority, and what the

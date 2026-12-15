@@ -927,11 +927,18 @@ W_RT void w_usage(const char *m) {
    ships with Limen did when the OCaml `limen` started it, and finds the
    working directory in PWD, set here from getcwd. git never stops to ask
    for a password, and LIMEN_BIN names this executable, for `limen lsp`
-   (limen-lsp beside it) and the programs the MCP server runs. */
+   (limen-lsp beside it) and the programs the MCP server runs. That server
+   sets LIMEN_NEW_SESSION for them: a session of its own puts everything this
+   process starts in one process group, which the time limit stops whole. */
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
 static void w_tool_init(int argc, char **argv) {
+  const char *session = getenv("LIMEN_NEW_SESSION");
+  if (session && strcmp(session, "1") == 0) {
+    unsetenv("LIMEN_NEW_SESSION");
+    setsid();
+  }
   g_args = argv + 1;
   g_nargs = argc - 1;
   g_no_sandbox = true;
@@ -3285,13 +3292,19 @@ static void *w_stop_thread(void *arg) {
   ssize_t n;
   while ((n = read(w_stop_pipe[0], &b, 1)) < 0 && errno == EINTR) {}
   if (n != 1) return NULL;
+  /* w_stop_mu is held until this copy is dropped: the tasks the close
+     wakes can finish the program, and w_stop_release, which the leak check
+     calls, must not find the copy still held */
   pthread_mutex_lock(&w_stop_mu);
   WChan *c = w_stop_ch ? Chan_dup(w_stop_ch) : NULL;
-  pthread_mutex_unlock(&w_stop_mu);
-  if (!c) return NULL;   /* main has returned: the program is ending already */
+  if (!c) {   /* main has returned: the program is ending already */
+    pthread_mutex_unlock(&w_stop_mu);
+    return NULL;
+  }
   /* held by w_stop_ch and here alone: no task can hear it */
   if (__atomic_load_n(&c->rc, __ATOMIC_ACQUIRE) == -2 || !w_chan_shut(c)) w_stop_die(b);
   Chan_drop(c);
+  pthread_mutex_unlock(&w_stop_mu);
   return NULL;
 }
 W_RT WChan *w_stop_requested(size_t esz) {

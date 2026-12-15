@@ -1620,6 +1620,8 @@ fn stmt(rw: Map[Int, ast.ExprDesc], s: ast.Stmt) -> ast.Stmt {
         SFor(n, nsp, e, b) => SFor(n, nsp, x(e), block(rw, b)),
         SLetPat(p, e) => SLetPat(p, x(e)),
         SForPat(p, e, b) => SForPat(p, x(e), block(rw, b)),
+        // expanded when modules load
+        SLetElse(..) | SWhileLet(..) => s.desc,
         SDefer(b) => SDefer(block(rw, b)),
         SBreak | SContinue => s.desc,
     }
@@ -1645,6 +1647,8 @@ fn expr(rw: Map[Int, ast.ExprDesc], e: ast.Expr) -> ast.Expr {
         EIndex(a, i) => EIndex(x(a), x(i)),
         ETry(a, c) => ETry(x(a), c.map(x)),
         EIf(c, b, other) => EIf(x(c), block(rw, b), other.map(x)),
+        // expanded when modules load
+        EIfLet(..) => e.desc,
         EMatch(s, arms) => EMatch(x(s), arms.map(|a| { a with guard: a.guard.map(x), body: x(a.body) })),
         EBlock(b) => EBlock(block(rw, b)),
         EClosure(ps, body) => EClosure(ps, x(body)),

@@ -1177,6 +1177,7 @@ let rec iter_expr f (e : expr) =
   | EIndex (a, i) -> go a; go i
   | ETry (a, c) -> go a; Option.iter go c
   | EIf (c, b, els) -> go c; blk b; Option.iter go els
+  | EIfLet (cs, b, els) -> List.iter (function CLet (_, _, e) | CExpr e -> go e) cs; blk b; Option.iter go els
   | EMatch (s, arms) -> go s; List.iter (fun a -> Option.iter go a.aguard; go a.abody) arms
   | EBlock b -> blk b
   | EClosure (_, body) -> go body
@@ -1209,6 +1210,8 @@ and iter_block f (b : block) =
       | SWhile (c, b) -> iter_expr f c; iter_block f b
       | SFor (_, _, e, b) -> iter_expr f e; iter_block f b
       | SLetPat (_, e) -> iter_expr f e
+      | SWhileLet (cs, b) -> List.iter (function CLet (_, _, e) | CExpr e -> iter_expr f e) cs; iter_block f b
+      | SLetElse (_, e, b) -> iter_expr f e; Option.iter (iter_block f) b
       | SForPat (_, e, b) -> iter_expr f e; iter_block f b
       | SBreak | SContinue -> ()
       | SDefer b -> iter_block f b)

@@ -130,13 +130,22 @@ block ::= "{" ws (stmt (stsep stmt)* (sp ";")?)? ws "}"
 stmt  ::= let | return | while | for | defer | "break" | "continue" | expr (sp "=" ws expr)?
 # `defer` takes a block, or one statement other than `let`
 defer  ::= "defer" sp1 (block | return | while | for | "break" | "continue" | expr (sp "=" ws expr)?)
-let    ::= "let" sp1 ("mut" sp1)? (ident sp (":" sp type sp)? | upat sp | spat sp) "=" ws expr
+let    ::= "let" sp1 ("mut" sp1)? (ident sp (":" sp type sp)? | upat sp | spat sp) "=" ws expr | letpat
+# any pattern, with an `else` that leaves when it does not match (which the
+# grammar does not check); `else` may start a new line
+letpat ::= "let" sp1 pattern sp "=" ws expr (ws "else" sp block)?
 tpat   ::= "(" ws pattern (isep pattern)* (ws ",")? ws ")"
 # unpacking in `let` and `for`: names, `_` and nested tuples, or a struct
 # pattern (`let Point { x, y } = p`)
 upat   ::= "(" ws (ident | upat) (isep (ident | upat))* (ws ",")? ws ")"
 return ::= "return" (sp1 expr)?
-while  ::= "while" sp1 expr sp block
+while  ::= "while" sp1 cond sp block
+# a condition: an expression, or parts joined by `&&` of which one at least is
+# `let PATTERN = EXPR`; beside a `let`, `||` and `|>` need parentheses
+cond   ::= expr | (cplain sp "&&" ws)* clet (sp "&&" ws (clet | cplain))*
+clet   ::= "let" sp1 pattern sp "=" ws cplain
+cplain ::= unary (sp cbinop ws unary)*
+cbinop ::= "??" | "==" | "!=" | "<=" | ">=" | "<" | ">" | "..<" | "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>"
 for    ::= "for" sp1 (ident sp1 | upat sp | spat sp) "in" sp1 expr sp block
 
 # ---------- expressions ----------
@@ -157,7 +166,7 @@ structlit ::= (ident ".")? upper sp "{" ws (init (isep init)* (ws ",")?)? ws "}"
 init      ::= ident (sp ":" ws expr)?
 # a copy of a struct with fields replaced: `{ p with x: 1 }`; `with` is on the base's line
 withlit   ::= "{" ws expr sp1 "with" (sp1 | sp "\n" ws) init (isep init)* (ws ",")? ws "}"
-if        ::= "if" sp1 expr sp block (ws "else" (sp block | sp1 if))?
+if        ::= "if" sp1 cond sp block (ws "else" (sp block | sp1 if))?
 match     ::= "match" sp1 expr sp "{" ws (arm (isep arm)* (ws ",")?)? ws "}"
 select    ::= "select" sp "{" ws (selarm (isep selarm)* (ws ",")?)? ws "}"
 selarm    ::= (ident sp "=" ws expr | expr) (sp1 "if" sp1 expr)? sp "=>" ws expr

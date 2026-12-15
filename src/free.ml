@@ -14,6 +14,7 @@ let rec pat_binds p acc =
 let rec fv bound acc e =
   let go = fv bound in
   match e.edesc with
+  | EIfLet _ -> failwith "conditions with a `let` are expanded when modules load"
   | EVar n -> if List.mem n bound || List.mem n acc then acc else n :: acc
   | EInt _ | EFloat _ | EBool _ | EUnit -> acc
   | EGroup (n, _, until, b) ->
@@ -65,7 +66,7 @@ and fv_block bound acc b =
         | SWhile (c, body) -> (bound, fv_block bound (fv bound acc c) body)
         | SFor (n, _, e, body) -> (bound, fv_block (n :: bound) (fv bound acc e) body)
         | SDefer body -> (bound, fv_block bound acc body)
-        | SLetPat _ | SForPat _ -> failwith "destructuring is expanded when modules load")
+        | SLetPat _ | SForPat _ | SLetElse _ | SWhileLet _ -> failwith "destructuring is expanded when modules load")
       (bound, acc) b.stmts
   in
   match b.tail with Some e -> fv bound acc e | None -> acc
@@ -75,6 +76,7 @@ let expr bound e = fv bound [] e
 (* `return` or `?` at this closure's own level (not inside a nested closure). *)
 let rec has_escape e =
   match e.edesc with
+  | EIfLet _ -> failwith "conditions with a `let` are expanded when modules load"
   | ETry _ -> true
   | EClosure _ -> false
   | EVar _ | EInt _ | EFloat _ | EBool _ | EUnit -> false
@@ -111,7 +113,7 @@ and block_escape b =
       | SAssign (l, r) -> has_escape l || has_escape r
       | SWhile (c, body) -> has_escape c || block_escape body
       | SFor (_, _, e, body) -> has_escape e || block_escape body
-      | SLetPat _ | SForPat _ -> failwith "destructuring is expanded when modules load"
+      | SLetPat _ | SForPat _ | SLetElse _ | SWhileLet _ -> failwith "destructuring is expanded when modules load"
       | SBreak | SContinue -> false
       | SDefer _ -> false (* a deferred body cannot leave (E0115) *))
     b.stmts

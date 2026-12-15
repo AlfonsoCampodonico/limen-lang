@@ -1,0 +1,94 @@
+// What the checker says of `if let`, `while let` and `let ... else`.
+enum W {
+    Wrap(Int),
+}
+
+fn no_else(o: Option[Int], b: Bool) {
+    if let Some(x) = o { x }
+    if b && let Some(x) = o { x }
+    if let Some(x) = o && x > 1 { x }
+    if let Some(x) = o && let Some(y) = o { x + y }
+    let _ = if let Some(x) = o { x }
+}
+
+fn no_else_value(o: Option[Int]) -> Int {
+    let y: Int = if let Some(x) = o { x }
+    y
+}
+
+fn always(o: Option[Int]) -> Int {
+    if let x = o {}
+    if let Wrap(x) = Wrap(1) && x > 0 { return x }
+    while let Wrap(_) = Wrap(1) {}
+    while let Some(x) = o && let Wrap(y) = Wrap(x) && y > 0 {}
+    let Wrap(x) = Wrap(1) else { return 1 }
+    let z = o else { return 1 }
+    x + (z ?? 0)
+}
+
+fn not_covered(o: Option[Int], xs: List[Int], b: Bool) -> Int {
+    let Some(x) = o
+    let [c, d] = xs
+    let (Some(y), z) = (o, 1)
+    let Some(e) = if b { o } else { None }
+    let Some(f) = if let Some(g) = o { Some(g + 1) } else { None }
+    let 1 = x
+    x + y + z + c + d + e + f
+}
+
+fn stays(o: Option[Int], b: Bool) -> Int {
+    let Some(x) = o else { 3 }
+    let Some(y) = o else { if b { return 1 } }
+    let Some(z) = o else { let Some(w) = o else { return 1 } }
+    let Some(u) = o else {}
+    let Some(v) = o else {
+        while true { return 1 }
+    }
+    x + y + z + u + v
+}
+
+fn leaves(o: Option[Int], xs: List[Int], b: Bool) -> Int {
+    let Some(x) = o else { panic("a"); 3 }
+    let Some(y) = o else { return 1; "a" }
+    let Some(z) = o else { if let Some(_) = o && let [] = xs { return 1 } else { return 2 } }
+    let Some(u) = o else { if b { return 1 } else if let None = o { panic("b") } else { return 2 } }
+    let Some(v) = o else { match xs { [] => { return 1 }, _ => panic("c") } }
+    x + y + z + u + v
+}
+
+fn outside(o: Option[Int]) -> Int {
+    let Some(x) = o else { break }
+    let Some(y) = o else { continue }
+    x + y
+}
+
+fn scope(o: Option[Int]) -> Int {
+    if let Some(x) = o {} else { return x }
+    let Some(y) = o else { return y }
+    if let Some(p) = Some(p) && p > q && let Some(q) = o {}
+    let Some(z) = o else { return 1 }
+    z = 4
+    z
+}
+
+fn wrong(o: Option[Int], b: Bool) -> Int {
+    if let Ok(x) = o { return x }
+    let Ok(y) = o else { return 1 }
+    if o && let Some(x) = o { return x }
+    if let Some(x) = o && x { return x }
+    let s: Str = if let Some(x) = o && let Some(z) = o { x + z } else { "a" }
+    let t = if let Some(x) = o && b { x } else { s }
+    let u = if let Some(x) = o && let Some(_) = o { x } else { s }
+    while let Some(x) = o && x {}
+    t + u
+}
+
+fn deferred(o: Option[Int]) -> Int {
+    defer {
+        let Some(x) = o else { return 1 }
+        x
+    }
+    1
+}
+
+fn main() {}
