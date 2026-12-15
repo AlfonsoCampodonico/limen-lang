@@ -23,7 +23,7 @@ let ok name cond msg =
 (* Rejected by the parser but within the grammar's documented superset
    (keywords are not excluded from identifiers). *)
 let grammar_superset =
-  [ "select-bad-arm"; "group-until-bad"; "pipe-not-callable"; "pipe-binary-rhs"; "trailing-in-if"; "trailing-in-while";
+  [ "select-bad-arm"; "group-until-bad"; "group-until-other"; "pipe-not-callable"; "pipe-binary-rhs"; "trailing-in-if"; "trailing-in-while";
     "trailing-in-for"; "trailing-in-match";
     "pattern-two-rests"; "pattern-tuple-named-rest"; "pattern-variant-named-rest"; "pattern-list-two-rests";
     (* a grammar does not count the names of a `@derive` *)
