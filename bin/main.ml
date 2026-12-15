@@ -211,6 +211,9 @@ let compiler_argv compiler args =
 
 let hand_off compiler args =
   Unix.putenv "PWD" (Sys.getcwd ());
+  (* how many C compiles a build runs at once: one for each core, which
+     the compiler written in Limen cannot find out itself *)
+  if Sys.getenv_opt "LIMEN_JOBS" = None then Unix.putenv "LIMEN_JOBS" (string_of_int (Native.jobs ()));
   Unix.putenv "GIT_TERMINAL_PROMPT" "0";
   if args = [ "mcp" ] then Unix.putenv "LIMEN_BIN" (try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name);
   try Unix.execv compiler (Array.of_list (compiler_argv compiler args))

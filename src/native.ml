@@ -188,7 +188,6 @@ let mentions text word = find_sub text word 0 <> None
 let object_mode = "#define W_RT\n"
 
 let piece_lines = 3000
-let pieces_max = 16
 
 (* The change in brace depth over [line], outside strings, characters and
    comments. *)
@@ -209,16 +208,67 @@ let brace_delta line =
   in
   go 0 0 '\000'
 
+(* The module a C function was written in, from its name (Lower.c_name):
+   `wmN_M_...` and `wsN_M_...` are module M's, `wpK_N_P_M_...` package P's
+   module M's, `wf_...` the main module's; a closure or a lifted function
+   (`wcK_F`, `wlK_F`) is the module's of the function F it was written in.
+   The rest (a type's functions) are "~". *)
+let module_of name =
+  let n = String.length name in
+  let digits i = let rec go j = if j < n && name.[j] >= '0' && name.[j] <= '9' then go (j + 1) else j in go i in
+  let number i j = int_of_string (String.sub name i (j - i)) in
+  let rec go i =
+    if i + 2 < n && name.[i] = 'w' && (name.[i + 1] = 'c' || name.[i + 1] = 'l') && name.[i + 2] >= '0' && name.[i + 2] <= '9' then
+      let j = digits (i + 2) in
+      if j < n && name.[j] = '_' then go (j + 1) else "~"
+    else if i + 2 < n && name.[i] = 'w' && name.[i + 1] = 'f' && name.[i + 2] = '_' then ""
+    else if i + 2 < n && name.[i] = 'w' && (name.[i + 1] = 'm' || name.[i + 1] = 's') && name.[i + 2] >= '0' && name.[i + 2] <= '9' then
+      let j = digits (i + 2) in
+      let m = number (i + 2) j in
+      if j + 1 + m <= n then String.sub name i (j + 1 + m - i) else "~"
+    else if i + 2 < n && name.[i] = 'w' && name.[i + 1] = 'p' && name.[i + 2] >= '0' && name.[i + 2] <= '9' then
+      let j = digits (i + 2) in
+      let k = digits (j + 1) in
+      if j < n && k > j + 1 then
+        let e = k + 1 + number (i + 2) j + 1 + number (j + 1) k in
+        if e <= n then String.sub name i (e - i) else "~"
+      else "~"
+    else "~"
+  in
+  go 0
+
+(* A number from a function's name, the same in both compilers. *)
+let name_hash name = int_of_string ("0x" ^ String.sub (Digest.to_hex (Digest.string name)) 0 6)
+
+(* How a program's functions are cut into pieces. A piece holds functions
+   of the modules in name order, each module's in the order the C has
+   them, and ends after a function whose name's hash is a multiple of
+   [cut_every] once it has [min_lines] lines, or at [3 * min_lines]. So
+   where a piece ends depends on the names around it, not on where the
+   program starts: a change to one function changes its piece, and the
+   pieces around it stay the same text, whose objects the build cache
+   keeps. [min_lines] grows with the program in powers of two, from
+   [piece_lines] to [piece_lines_max], so a program has about 16 pieces up
+   to the largest (the compiler itself: about 60). *)
+let piece_lines_max = 8192
+
+let chunking total =
+  let rec pow2 p = if p * 2 <= total / 16 then pow2 (p * 2) else p in
+  let m = max 2048 (min piece_lines_max (pow2 1)) in
+  (m, max 1 (m / 128))
+
 (* The program's C (what follows the runtime) as the header its pieces
    share, and the pieces. Everything at the top level of generated C starts
    in the first column, and a function's signature is on its first line.
    A definition moves to one piece and leaves its prototype in the header,
    no longer `static`; so does a variable, as an `extern` declaration. A
    function no other piece names, and the header and the variables don't
-   either, stays `static` and takes its prototypes to its own piece.
-   Types, `static inline` functions and constant tables stay in the header,
-   so each piece has its own copy. None when the C has a shape this does
-   not expect: then the program compiles as one file. *)
+   either, stays `static` and takes its prototypes to its own piece. A
+   string literal goes, `static`, to each piece that names it, and to the
+   header only when the header names it. Types, `static inline` functions
+   and constant tables stay in the header, so each piece has its own copy.
+   None when the C has a shape this does not expect: then the program
+   compiles as one file. *)
 let split_program text =
   let exception Odd in
   let lines = Array.of_list (String.split_on_char '\n' text) in
@@ -227,8 +277,12 @@ let split_program text =
      function moves to a piece (a function a macro defines stays static),
      and a definition's prototype whether its function stays static *)
   let shared = ref [] and vars = Buffer.create 4096 in
-  (* a moved function's name, and the pieces that name it as a bit set *)
+  (* a moved function's name, and who names it: nobody (-1), only piece
+     p (p), or more than one piece or the header (-2) *)
   let defs = ref [] and moved = Hashtbl.create 1024 in
+  (* each string literal: its definition, and the pieces that name it,
+     the newest first (-1: the header does) *)
+  let lits = Hashtbl.create 1024 in
   let add b s = Buffer.add_string b s; Buffer.add_char b '\n' in
   let unstatic s = String.sub s 7 (String.length s - 7) in
   let word c = match c with 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> true | _ -> false in
@@ -256,6 +310,13 @@ let split_program text =
       let starts p = String.starts_with ~prefix:p first in
       if starts "static inline " || starts "static const " then shared := `Text (item ()) :: !shared
       else if starts "int main(" then defs := (last - start + 1, None, item ()) :: !defs
+      else if starts "static WStr lit_" && last = start && find_sub first " = " 0 <> None then begin
+        (* a string literal *)
+        let k = Option.get (find_sub first " = " 0) in
+        let name = String.sub first 16 (k - 16) in
+        Hashtbl.replace lits ("lit_" ^ name) (first, ref []);
+        shared := `Lit ("lit_" ^ name, "extern " ^ unstatic (String.sub first 0 k) ^ ";") :: !shared
+      end
       else if starts "static " then begin
         let signature = match find_sub first ") {" 0 with Some k when not (mentions (String.sub first 0 k) " = ") -> Some k | _ -> None in
         let assigns = find_sub first " = " 0 in
@@ -263,7 +324,7 @@ let split_program text =
         | Some k ->
           (* a definition *)
           let name = name_of first in
-          Hashtbl.replace moved name (ref 0);
+          Hashtbl.replace moved name (ref (-1));
           shared := `Sig (name, String.sub first 0 (k + 1) ^ ";") :: !shared;
           defs := (last - start + 1, Some name, item ()) :: !defs
         | None when assigns = None && last = start && String.contains first '(' && String.ends_with ~suffix:");" first ->
@@ -280,26 +341,39 @@ let split_program text =
     done;
     let shared = List.rev !shared and defs = List.rev !defs in
     let total = List.fold_left (fun a (k, _, _) -> a + k) 0 defs in
-    let count = max 1 (min pieces_max ((total + piece_lines - 1) / piece_lines)) in
     (* one piece: the program as it was generated, everything still static,
        so the C compiler may change how its functions are called (nbody
        runs twice as fast as with them external) *)
-    if count = 1 then Some ("", [ text ]) else
-    (* each definition's piece *)
-    let defs =
-      List.rev
-        (snd
-           (List.fold_left (fun (acc, l) (k, name, t) -> (acc + k, (min (count - 1) (acc * count / max 1 total), name, t) :: l)) (0, []) defs))
+    if total <= piece_lines then Some ("", [ text ]) else
+    (* each definition's piece: by module, then as the C has them *)
+    let min_lines, cut_every = chunking total in
+    let by_module =
+      List.stable_sort (fun (a, _) (b, _) -> compare a b)
+        (List.map (fun ((_, name, _) as d) -> ((match name with Some f -> module_of f | None -> ""), d)) defs)
     in
-    (* who names each moved function, a C identifier at a time: piece [p]
-       is bit [p], the header and the variables bit [pieces_max] *)
-    let outside = 1 lsl pieces_max in
+    let count, defs =
+      let p, size, acc =
+        List.fold_left
+          (fun (p, size, acc) (_, (k, name, t)) ->
+            let size = size + k in
+            let acc = (p, name, t) :: acc in
+            let ends = size >= 3 * min_lines || (size >= min_lines && match name with Some f -> name_hash f mod cut_every = 0 | None -> false) in
+            if ends then (p + 1, 0, acc) else (p, size, acc))
+          (0, 0, []) by_module
+      in
+      ((if size = 0 then p else p + 1), List.rev acc)
+    in
+    let count = max 1 count in
+    (* who names each moved function and literal, a C identifier at a
+       time: piece [p], or the header and the variables ([outside]) *)
+    let outside = -1 in
     (* The runtime's list and map macros, which the header invokes, paste
        names together: LIMEN_LIST_FUNCS(T3, T1*, T1) calls T1_dup. So in
        the header a word [x] names every moved function [x_...] as well. *)
     let pasted = Hashtbl.create 1024 in
     Hashtbl.iter (fun f _ -> String.iteri (fun k c -> if c = '_' && k > 0 then Hashtbl.add pasted (String.sub f 0 k) f) f) moved;
-    let scan bit t =
+    let mark r p = if !r = -1 then r := p else if !r <> p then r := -2 in
+    let scan p t =
       let m = String.length t in
       let j = ref 0 in
       while !j < m do
@@ -308,11 +382,15 @@ let split_program text =
           while !j < m && word t.[!j] do incr j done;
           match t.[s] with
           | '0' .. '9' -> ()
+          | 'l' when !j - s > 4 && t.[s + 1] = 'i' && t.[s + 2] = 't' && t.[s + 3] = '_' -> (
+            match Hashtbl.find_opt lits (String.sub t s (!j - s)) with
+            | Some (_, users) -> (match !users with q :: _ when q = p -> () | _ -> users := p :: !users)
+            | None -> ())
           | _ ->
             let w = String.sub t s (!j - s) in
-            (match Hashtbl.find_opt moved w with Some r -> r := !r lor bit | None -> ());
-            if bit = outside && Hashtbl.mem pasted w then begin
-              List.iter (fun f -> let r = Hashtbl.find moved f in r := !r lor outside) (Hashtbl.find_all pasted w);
+            (match Hashtbl.find_opt moved w with Some r -> mark r (if p = outside then -2 else p) | None -> ());
+            if p = outside && Hashtbl.mem pasted w then begin
+              List.iter (fun f -> Hashtbl.find moved f := -2) (Hashtbl.find_all pasted w);
               (* once is enough *)
               while Hashtbl.mem pasted w do Hashtbl.remove pasted w done
             end
@@ -320,24 +398,35 @@ let split_program text =
         else incr j
       done
     in
-    List.iter (fun (p, _, t) -> scan (1 lsl p) t) defs;
+    List.iter (fun (p, _, t) -> scan p t) defs;
     (* a moved function's own prototypes don't count *)
     List.iter (function `Text t -> scan outside t | `Proto p when not (Hashtbl.mem moved (name_of p)) -> scan outside p | _ -> ()) shared;
     scan outside (Buffer.contents vars);
     let home = Hashtbl.create 1024 in
     List.iter (fun (p, name, _) -> Option.iter (fun f -> Hashtbl.replace home f p) name) defs;
     (* the piece a function stays static in *)
-    let local f = match Hashtbl.find_opt home f with Some p when !(Hashtbl.find moved f) land lnot (1 lsl p) = 0 -> Some p | _ -> None in
+    let local f = match Hashtbl.find_opt home f with Some p when (let r = !(Hashtbl.find moved f) in r = -1 || r = p) -> Some p | _ -> None in
     let header = Buffer.create (String.length text / 4) in
     let pieces = Array.init count (fun _ -> Buffer.create (total * 40 / count)) in
     let declare f s = match local f with Some p -> add pieces.(p) s | None -> add header (unstatic s) in
+    let in_header l = match Hashtbl.find_opt lits l with Some (_, users) -> List.mem outside !users | None -> false in
     List.iter
       (function
         | `Text t -> add header t
+        | `Lit (l, ext) -> if in_header l then add header ext
         | `Sig (f, s) -> declare f s
         | `Proto p -> let f = name_of p in if Hashtbl.mem moved f then declare f p else add header p)
       shared;
     Buffer.add_buffer pieces.(0) vars;
+    (* each literal: once, in piece 0, when the header names it; else
+       static in each piece that does *)
+    List.iter
+      (function
+        | `Lit (l, _) ->
+          let def, users = Hashtbl.find lits l in
+          if in_header l then add pieces.(0) (unstatic def) else List.iter (fun p -> add pieces.(p) def) (List.rev !users)
+        | _ -> ())
+      shared;
     List.iter
       (fun (p, name, t) ->
         add pieces.(p) (match name with Some f when local f = None -> unstatic t | _ -> t))
@@ -354,21 +443,54 @@ let spawn argv log =
 
 let rec wait_pid pid = try snd (Unix.waitpid [] pid) with Unix.Unix_error (Unix.EINTR, _, _) -> wait_pid pid
 
-(* Run every command at once, each logging to its own file: Ok, or the
-   output of the first that failed. *)
-let run_all jobs =
-  let started = List.map (fun (argv, log) -> (spawn argv log, log)) jobs in
-  List.fold_left
-    (fun acc (pid, log) ->
-      match (wait_pid pid, acc) with
-      | Unix.WEXITED 0, _ -> acc
-      | _, Ok () -> Error (try In_channel.with_open_bin log In_channel.input_all with Sys_error _ -> "")
-      | _, Error _ -> acc)
-    (Ok ()) started
+(* How many compiles run at once: LIMEN_JOBS, or one for each core. *)
+let jobs () =
+  match Option.bind (Sys.getenv_opt "LIMEN_JOBS") int_of_string_opt with
+  | Some n when n > 0 -> n
+  | _ -> max 1 (Domain.recommended_domain_count ())
+
+(* Run the commands, [jobs ()] at a time, each logging to its own file:
+   Ok, or the output of the first that failed. *)
+let run_all cmds =
+  let width = jobs () in
+  let running = Hashtbl.create width in
+  let first = ref (Ok ()) in
+  (* wait for one of ours to end (Unix.wait would take other builds'
+     children too, when builds run on other threads) *)
+  let reap () =
+    let finish pid st log =
+      Hashtbl.remove running pid;
+      match (st, !first) with
+      | Unix.WEXITED 0, _ | _, Error _ -> ()
+      | _, Ok () -> first := Error (try In_channel.with_open_bin log In_channel.input_all with Sys_error _ -> "")
+    in
+    let rec poll () =
+      let ended =
+        Hashtbl.fold
+          (fun pid log found ->
+            if found then found
+            else
+              match Unix.waitpid [ Unix.WNOHANG ] pid with
+              | 0, _ -> false
+              | _, st -> finish pid st log; true
+              | exception Unix.Unix_error (Unix.EINTR, _, _) -> false)
+          (Hashtbl.copy running) false
+      in
+      if not ended then (Unix.sleepf 0.005; poll ())
+    in
+    poll ()
+  in
+  List.iter
+    (fun (argv, log) ->
+      while Hashtbl.length running >= width do reap () done;
+      if !first = Ok () then Hashtbl.replace running (spawn argv log) log)
+    cmds;
+  while Hashtbl.length running > 0 do reap () done;
+  !first
 
 (* The objects and headers a build keeps, by digest; the newest [object_keep]
    are kept. *)
-let object_keep = 400
+let object_keep = 1000
 
 (* [name] in the cache, made by [make] (given a path to write) unless it is
    there already: the path, or None when it could not be made. Writes go to
@@ -446,10 +568,12 @@ let build_split ?flags ~cflags ~libs ~prefix ~defines ~tmp (shared, pieces) exe 
   in
   let use_pch = match pch with Some p -> [ "-include-pch"; p ] | None -> [] in
   let source text = (if pch = None then decls ^ "\n" else "") ^ shared ^ "\n" ^ text in
-  let piece_files = List.mapi (fun i text -> let f = Filename.concat tmp (Printf.sprintf "piece%d.c" i) in write_file f (source text); f) pieces in
+  (* a piece's file is written when it is compiled *)
+  let piece_files = List.mapi (fun i _ -> Filename.concat tmp (Printf.sprintf "piece%d.c" i)) pieces in
   match (rt_cached, piece_files) with
   | Some rt, [ only ] ->
     (* one piece, the runtime ready: compile and link in one step *)
+    write_file only (source (List.hd pieces));
     run_cc ((cc () :: Option.value flags ~default:[ "-O3" ]) @ use_pch @ cflags @ c_flags @ [ "-o"; exe; only; rt ] @ libs @ [ "-lm" ])
   | _ ->
     let rt_job, rt_obj =
@@ -460,18 +584,41 @@ let build_split ?flags ~cflags ~libs ~prefix ~defines ~tmp (shared, pieces) exe 
         write_file c rt_text;
         ([ (obj_argv c o, Filename.concat tmp "runtime.log") ], o)
     in
-    let piece_jobs = List.mapi (fun i f -> let o = Filename.chop_suffix f ".c" ^ ".o" in ((cc () :: Option.value flags ~default:[ "-O3" ]) @ use_pch @ cflags @ c_flags @ [ "-c"; "-o"; o; f ], Printf.sprintf "%s.log" f)) piece_files in
+    (* each piece's object, kept in the cache by its text, the header's
+       and the command that compiles it: a change to one function
+       compiles its piece again, and the others come from the cache *)
+    let piece_argv c o = (cc () :: Option.value flags ~default:[ "-O3" ]) @ use_pch @ cflags @ c_flags @ [ "-c"; "-o"; o; c ] in
+    let pieces =
+      List.mapi
+        (fun i (f, text) ->
+          let o = Filename.chop_suffix f ".c" ^ ".o" in
+          let key = key (source text) (piece_argv "piece.c" "piece.o") ^ ".o" in
+          match Option.bind dir (fun d -> let p = Filename.concat d key in if Sys.file_exists p then Some p else None) with
+          | Some p ->
+            (try let now = Unix.gettimeofday () in Unix.utimes p now now with Unix.Unix_error _ -> ());
+            (p, None)
+          | None ->
+            write_file f (source text);
+            (o, Some (key, (piece_argv f o, Printf.sprintf "%s.log" f), i)))
+        (List.combine piece_files pieces)
+    in
+    let piece_jobs = List.filter_map (fun (_, j) -> Option.map (fun (_, cmd, _) -> cmd) j) pieces in
     match run_all (rt_job @ piece_jobs) with
     | Error _ as e -> e
     | Ok () ->
-      (match (dir, rt_cached) with
-       | Some d, None -> (try mkdir_p d; copy_file rt_obj (Filename.concat d rt_key) with Sys_error _ | Unix.Unix_error _ -> ())
-       | _ -> ());
+      (match dir with
+       | Some d ->
+         (try
+            mkdir_p d;
+            if rt_cached = None then copy_file rt_obj (Filename.concat d rt_key);
+            List.iter (function (o, Some (key, _, _)) -> copy_file o (Filename.concat d key) | _ -> ()) pieces
+          with Sys_error _ | Unix.Unix_error _ -> ())
+       | None -> ());
       Option.iter (fun d -> prune ~ext:"" d cache_keep; prune ~ext:".o" d object_keep) dir;
       Result.map (fun () -> keep_debug_info flags exe)
-        (run_cc (link_command ?flags ~libs (rt_obj :: List.map (fun f -> Filename.chop_suffix f ".c" ^ ".o") piece_files) exe))
+        (run_cc (link_command ?flags ~libs (rt_obj :: List.map fst pieces) exe))
 
-let compile_c ?flags ?(libs = []) c_text exe : (unit, string) result =
+let compile_c ?flags ?(libs = []) ?(kept = fun (_ : string) -> ()) c_text exe : (unit, string) result =
   let full, tls_cflags, tls_libs = prepare c_text in
   let libs = tls_libs @ link_flags libs in
   let hint = function
@@ -516,10 +663,12 @@ let compile_c ?flags ?(libs = []) c_text exe : (unit, string) result =
   | Some dir -> (
     (* the key leaves out where this build's files go *)
     let shape = command ?flags ~cflags:tls_cflags ~libs "prog.c" "prog" in
-    let cached = Filename.concat dir (cache_key full shape) in
+    let name = cache_key full shape in
+    let cached = Filename.concat dir name in
     let hit = try Sys.file_exists cached && (copy_file cached exe; true) with Sys_error _ | Unix.Unix_error _ -> false in
     if hit then begin
       (try let now = Unix.gettimeofday () in Unix.utimes cached now now with Unix.Unix_error _ -> ());
+      kept name;
       Ok ()
     end
     else
@@ -529,12 +678,88 @@ let compile_c ?flags ?(libs = []) c_text exe : (unit, string) result =
         (try
            mkdir_p dir;
            copy_file exe cached;
-           prune dir cache_keep
+           prune dir cache_keep;
+           kept name
          with Sys_error _ | Unix.Unix_error _ -> ());
         Ok ())
 
+(* ---------- a build found before its C is made ----------
+   Generating the C of a large program takes seconds (the compiler itself:
+   760,000 lines), so a build first looks for its binary by what the C is
+   made from: the sources the loader read and what each embedded file held
+   (the standard library is built in, so the compiler stands for it), which
+   compiler this is, and everything else the binary's key holds but the C
+   (the C compiler, its flags, the libraries, the variables that change
+   what it finds). An entry of the cache's `programs` directory names the
+   binary that build made; when the binary is still there the build copies
+   it, without lowering the program or generating its C. *)
+
+let programs_keep = 400
+
+(* Which build of this compiler is running: its file, size and time. *)
+let self_id =
+  lazy
+    (let p = try Unix.realpath Sys.executable_name with Unix.Unix_error _ -> Sys.executable_name in
+     try let st = Unix.stat p in Printf.sprintf "%s:%d:%d" p st.st_size (Caps.mtime_ms p) with Unix.Unix_error _ -> p ^ ":?")
+
+(* A digest of the files the front end read, but the standard library's. *)
+let inputs_digest () =
+  let files = Hashtbl.fold (fun f text acc -> if String.starts_with ~prefix:"<std>" f then acc else (f, text) :: acc) Source.table [] in
+  let files = List.sort (fun (a, _) (b, _) -> compare a b) files in
+  Digest.to_hex
+    (Digest.string
+       (String.concat "\000" (List.map (fun (f, t) -> f ^ "\000" ^ Digest.to_hex (Digest.string t)) files @ ("" :: List.sort compare !Modules.embed_digests))))
+
+(* Where the program's entry is for a build like this one; None without a
+   cache. *)
+let program_entry ~what ?(tests = false) flags libs =
+  match cache_dir () with
+  | None -> None
+  | Some dir ->
+    let env = List.map (fun v -> v ^ "=" ^ Option.value ~default:"" (Sys.getenv_opt v))
+        [ "LIBRARY_PATH"; "CPATH"; "C_INCLUDE_PATH"; "SDKROOT"; "MACOSX_DEPLOYMENT_TARGET"; "DEVELOPER_DIR" ] in
+    let parts =
+      [ "limen program 1"; what; Lazy.force self_id; inputs_digest (); string_of_bool tests; string_of_bool !Lower.lines; compiler_id () ]
+      @ env @ flags @ ("--" :: libs) @ ("--" :: Openssl_config.cflags) @ ("--" :: Openssl_config.libs)
+    in
+    Some (dir, Filename.concat (Filename.concat dir "programs") (Digest.to_hex (Digest.string (String.concat "\000" parts))))
+
+(* The cache entry an entry names, when it is still there. *)
+let entry_target (dir, entry) =
+  match In_channel.with_open_bin entry In_channel.input_all with
+  | exception Sys_error _ -> None
+  | name when name = "" || String.contains name '/' || String.contains name '\n' -> None
+  | name ->
+    let p = Filename.concat dir name in
+    if Sys.file_exists p then begin
+      (try let now = Unix.gettimeofday () in Unix.utimes entry now now; Unix.utimes p now now with Unix.Unix_error _ -> ());
+      Some p
+    end
+    else None
+
+let write_entry (dir, entry) name =
+  try
+    let d = Filename.concat dir "programs" in
+    mkdir_p d;
+    let tmp = Printf.sprintf "%s.tmp%d" entry (Unix.getpid ()) in
+    Out_channel.with_open_bin tmp (fun oc -> output_string oc name);
+    Unix.rename tmp entry;
+    prune d programs_keep
+  with Sys_error _ | Unix.Unix_error _ -> ()
+
 let build ?flags ?tests items exe =
-  match (compile_c ?flags ~libs:(Ffi.libs items) (c_source ?tests items) exe, Ffi.libs items) with
+  let entry = program_entry ~what:"build" ?tests (Option.value flags ~default:[ "-O3" ]) (link_flags (Ffi.libs items)) in
+  let early =
+    (* a development build links afresh, as compile_c says *)
+    if needs_dsym flags then false
+    else
+      match Option.bind entry entry_target with
+      | Some bin -> ( try copy_file bin exe; true with Sys_error _ | Unix.Unix_error _ -> false)
+      | None -> false
+  in
+  if early then Ok () else
+  let kept name = Option.iter (fun e -> write_entry e name) entry in
+  match (compile_c ?flags ~libs:(Ffi.libs items) ~kept (c_source ?tests items) exe, Ffi.libs items) with
   | Ok (), _ -> Ok ()
   | Error m, [] -> Error m
   | Error m, libs ->
@@ -565,11 +790,17 @@ let run_build items : (string, string) result =
   match cache_dir () with
   | None -> fresh ()
   | Some dir -> (
+    let entry = program_entry ~what:"run" dev_flags (Ffi.libs items) in
+    match Option.bind entry entry_target with
+    | Some d when Sys.file_exists (Filename.concat d "program") -> Ok (Filename.concat d "program")
+    | _ ->
     let key = cache_key (c_source items) (dev_flags @ ("--" :: Ffi.libs items)) ^ ".run" in
+    let remember () = Option.iter (fun e -> write_entry e key) entry in
     let d = Filename.concat dir key in
     let exe = Filename.concat d "program" in
     if Sys.file_exists exe then begin
       (try let now = Unix.gettimeofday () in Unix.utimes d now now with Unix.Unix_error _ -> ());
+      remember ();
       Ok exe
     end
     else
@@ -590,7 +821,7 @@ let run_build items : (string, string) result =
              in
              List.iteri (fun i (_, p) -> if i >= run_keep then Caps.remove_tree p) runs
            with Sys_error _ | Unix.Unix_error _ -> ());
-          if Sys.file_exists exe then Ok exe else fresh ()))
+          if Sys.file_exists exe then (remember (); Ok exe) else fresh ()))
 
 (* The message for a failed C compile: the compiler's output, then either
    the TLS hint (already in it) or the note that this is limen's fault. *)

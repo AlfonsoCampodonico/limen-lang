@@ -17756,14 +17756,17 @@ fn main(root: Root) -> Result[(), Str] {
   (* the build cache: the same program again is a copy of the first build
      wherever it goes, a changed program builds anew against the runtime
      object the first build kept, and LIMEN_CACHE=off never touches the
-     cache. Entries without a dot are binaries. *)
+     cache. Entries without a dot are binaries (and `programs`, where a
+     build is found by what it was built from). The objects are the
+     runtime's and the first build's one piece: the second program, the
+     runtime ready, compiles and links in one step. *)
   (let dir = Filename.concat pdir "own-cache" in
    let prog = Filename.concat pdir "cached.lmn" in
    let write text = Out_channel.with_open_bin prog (fun oc -> output_string oc text) in
    let build ?(cache = dir) out =
      Sys.command (sprintf "LIMEN_CACHE=%s %s build %s -o %s >/dev/null 2>&1" (Filename.quote cache) (Filename.quote limen_exe) (Filename.quote prog) (Filename.quote out))
    in
-   let entries () = try List.length (List.filter (fun f -> not (String.contains f '.')) (Array.to_list (Sys.readdir dir))) with Sys_error _ -> 0 in
+   let entries () = try List.length (List.filter (fun f -> not (String.contains f '.') && f <> "programs") (Array.to_list (Sys.readdir dir))) with Sys_error _ -> 0 in
    let objects () = try List.length (List.filter (fun f -> Filename.check_suffix f ".o") (Array.to_list (Sys.readdir dir))) with Sys_error _ -> 0 in
    let out n = Filename.concat pdir n in
    write "fn main(root: Root) {\n    root.stdout.print(\"cached\")\n}\n";
@@ -17778,7 +17781,7 @@ fn main(root: Root) -> Result[(), Str] {
    let n3 = entries () and o3 = objects () in
    let c4 = build ~cache:"off" (out "cached4") in
    let n4 = entries () in
-   ok "build-cache" (same && ran && n1 = 1 && n2 = 1 && c3 = 0 && n3 = 2 && o3 = 1 && c4 = 0 && n4 = 2)
+   ok "build-cache" (same && ran && n1 = 1 && n2 = 1 && c3 = 0 && n3 = 2 && o3 = 2 && c4 = 0 && n4 = 2)
      (sprintf "codes %d %d %d %d, entries %d %d %d %d, runtime objects %d, same %b, ran %b" c1 c2 c3 c4 n1 n2 n3 n4 o3 same ran));
   (* `run --native` keeps its development build in the cache, a directory
      ending .run, and runs it there: the same program again starts the same
@@ -20110,7 +20113,7 @@ fn main(root: Root) {
    if ds <> [] then ok "pure-if-fusion-ir" false (String.concat " " (codes ds))
    else
      let prog, _ = Lower.lower_program ~tests:false items in
-     let main = List.find (fun (f : Ir.fn) -> Interp_util.find_sub f.fname "main" 0 <> None) prog.fns in
+     let main = List.find (fun (f : Ir.fn) -> Interp_util.find_sub f.fname "main" 0 <> None && not (String.starts_with ~prefix:"wc" f.fname)) prog.fns in
      let loops = ref 0 in
      Pure.stmts_iter (function Ir.Loop _ -> incr loops | _ -> ()) main.body;
      (* `a` is one fused loop; `b` is two, since `shout` prints *)

@@ -23,6 +23,7 @@ use env
 use exhaust
 use ffi
 use free
+use hash
 use ir
 use types
 use walk
@@ -94,8 +95,13 @@ pub struct Lx {
     // the next job of the queue to lower
     pub next_job: Int,
     pub out: List[ir.Fn],
-    // lifted functions and selects
+    // lifted functions and selects, numbered in each function
     pub counter: Int,
+    // the C name of the function being lowered: its closures and lifted
+    // functions are named after it
+    pub job: Str,
+    // the instances' C names
+    pub used: Map[Str, Bool],
     // the last variable and guard numbers given
     pub vars: Int,
     pub guards: Int,
@@ -135,8 +141,50 @@ fn no_subst() -> types.Subst {
     types.empty()
 }
 
+// A type as types.Subst.show writes it, for a type with no variables
+// linked: what lowering and C generation see. It makes no substitution
+// and looks nothing up, since C generation asks for the names of types
+// tens of millions of times.
 pub fn show(t: types.Ty) -> Str {
-    no_subst().show(t)
+    match t {
+        TInt => "Int",
+        TFloat => "Float",
+        TBool => "Bool",
+        TStr => "Str",
+        TBytes => "Bytes",
+        TFixed(sg, n) => types.fixed_name(sg, n),
+        TUnit => "()",
+        TList(a) => "List[" + show(a) + "]",
+        TFn(ps, r) => "fn(" + show_all(ps) + ") -> " + show(r),
+        TNamed(n, args) if ast.is_tuple_name(n) => "(" + show_all(args) + ")",
+        TNamed(n, []) => n,
+        TNamed(n, args) => n + "[" + show_all(args) + "]",
+        TCap(c) => c,
+        TGroup(a) => "Group[" + show(a) + "]",
+        TArray(a, n) => "Array[" + show(a) + ", " + show(n) + "]",
+        TLen(n) => "{n}",
+        TChan(a) => "Chan[" + show(a) + "]",
+        TAtomic => "Atomic",
+        TShared(a) => "Shared[" + show(a) + "]",
+        TDyn(i, []) => "dyn " + i,
+        TDyn(i, args) => "dyn " + i + "[" + show_all(args) + "]",
+        TMap(k, v) => "Map[" + show(k) + ", " + show(v) + "]",
+        TParam(n) => n,
+        TMut(a) => "mut " + show(a),
+        TVar(_) => "_",
+        TErr => "?",
+    }
+}
+
+fn show_all(ts: List[types.Ty]) -> Str {
+    let mut out = ""
+    for (i, t) in ts.with_index() {
+        if i > 0 {
+            out = out + ", "
+        }
+        out = out + show(t)
+    }
+    out
 }
 
 // ---------- the context ----------
@@ -442,6 +490,22 @@ fn c_name(name: Str) -> Str {
     }
 }
 
+// An instance's C name: the function's, and a digest of its type
+// arguments, so that it stays the same when the program uses another
+// instance (a split build then compiles again only the pieces that
+// changed, native.split_program). Two digests the same take a number.
+fn instance_name(mut self: Lx, base: Str, key: Str) -> Str {
+    let d = base + "_" + hash.md5_hex(key.to_bytes()).slice(0, 8)
+    let mut n = d
+    let mut k = 2
+    while self.used.contains(n) {
+        n = "{d}_{k}"
+        k = k + 1
+    }
+    self.used[n] = true
+    n
+}
+
 // The C name of function `name` instantiated with `targs`, queued to be
 // lowered the first time.
 fn instance(mut self: Lx, name: Str, targs: List[(Str, types.Ty)]) -> Str {
@@ -449,7 +513,7 @@ fn instance(mut self: Lx, name: Str, targs: List[(Str, types.Ty)]) -> Str {
     match self.instances.get(key) {
         Some(c) => c,
         None => {
-            let c = if targs.is_empty() { c_name(name) } else { "{c_name(name)}_{self.instances.len()}" }
+            let c = if targs.is_empty() { c_name(name) } else { self.instance_name(c_name(name), key) }
             self.instances[key] = c
             self.queue.push(Job { cname: c, decl: self.ro.fns[name], targs })
             c
@@ -459,7 +523,7 @@ fn instance(mut self: Lx, name: Str, targs: List[(Str, types.Ty)]) -> Str {
 
 fn lift(mut self: Lx, params: List[ir.Var], ret: types.Ty, body: List[ir.Stmt]) -> Str {
     self.counter = self.counter + 1
-    let name = "wf_lift{self.counter}"
+    let name = "wl{self.counter}_{self.job}"
     self.out.push(ir.Fn { fname: name, params, captures: [], is_closure: true, borrowed: [], ret, body })
     name
 }
@@ -2086,7 +2150,7 @@ fn lower_closure(mut self: Lx, ps: List[ast.ClosureParam], body: ast.Expr, ty: t
     let a = self.lower(body)
     self.emit(Return(a))
     self.counter = self.counter + 1
-    let name = "wf_clo{self.counter}"
+    let name = "wc{self.counter}_{self.job}"
     let caps = self.cur.caps
     let fbody = self.cur.buf
     self.cur = self.parents[0]
@@ -2423,7 +2487,7 @@ pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item]
         }
     }
     let ro = Ro { lines, profile, fns, structs, enums, ctors, types: st.types, insts: st.insts, nested: st.nested, subst: st.subst, ifaces: cx.ifaces, iface_gen: cx.iface_gen }
-    let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, vars: 0, guards: 0, cur: new_frame([], TUnit), parents: [], pure_fns: [] }
+    let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", used: map(), vars: 0, guards: 0, cur: new_frame([], TUnit), parents: [], pure_fns: [] }
     let field = |p: ast.Param| match p.ty.desc {
         TyName("Fs", _) => "fs",
         _ => "clock",
@@ -2459,6 +2523,13 @@ pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item]
     while lx.next_job < lx.queue.len() {
         let job = lx.queue[lx.next_job]
         lx.next_job = lx.next_job + 1
+        // numbers start again in each function, so that a change to one
+        // leaves the C of the others as it was
+        lx.job = job.cname
+        lx.counter = 0
+        lx.vars = 0
+        lx.guards = 0
+        lx.pure_fns = []
         // lowering may add lifted closures to `out` first
         let f = lx.lower_fn(job)
         lx.out.push(f)
