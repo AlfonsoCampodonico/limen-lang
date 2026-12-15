@@ -3285,13 +3285,19 @@ static void *w_stop_thread(void *arg) {
   ssize_t n;
   while ((n = read(w_stop_pipe[0], &b, 1)) < 0 && errno == EINTR) {}
   if (n != 1) return NULL;
+  /* w_stop_mu is held until this copy is dropped: the tasks the close
+     wakes can finish the program, and w_stop_release, which the leak check
+     calls, must not find the copy still held */
   pthread_mutex_lock(&w_stop_mu);
   WChan *c = w_stop_ch ? Chan_dup(w_stop_ch) : NULL;
-  pthread_mutex_unlock(&w_stop_mu);
-  if (!c) return NULL;   /* main has returned: the program is ending already */
+  if (!c) {   /* main has returned: the program is ending already */
+    pthread_mutex_unlock(&w_stop_mu);
+    return NULL;
+  }
   /* held by w_stop_ch and here alone: no task can hear it */
   if (__atomic_load_n(&c->rc, __ATOMIC_ACQUIRE) == -2 || !w_chan_shut(c)) w_stop_die(b);
   Chan_drop(c);
+  pthread_mutex_unlock(&w_stop_mu);
   return NULL;
 }
 W_RT WChan *w_stop_requested(size_t esz) {
