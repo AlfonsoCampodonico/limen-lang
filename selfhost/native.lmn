@@ -480,7 +480,14 @@ pub fn split_program(text: Str) -> Option[(Str, List[Str])] {
         }
         let last = i
         i = i + 1
-        let item = lines.skip(start).take(last - start + 1).join("\n")
+        // only this item's lines: `lines.skip(start)` would copy every line
+        // after it, for every item, which made splitting a large program
+        // quadratic
+        let mut own: List[Str] = []
+        for j in start..<i {
+            own.push(lines[j])
+        }
+        let item = own.join("\n")
         if first.starts_with("static inline ") || first.starts_with("static const ") {
             shared.push(HeaderText(item))
         } else if first.starts_with("int main(") {
