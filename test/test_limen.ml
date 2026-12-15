@@ -2785,7 +2785,7 @@ fn main(root: Root) -> Result[(), IoError] {
     let l = root.listen.on("127.0.0.1:0")?
     let addr = "127.0.0.1:{l.port()}"
     let net = root.net.only("127.0.0.1")
-    let s = http.Server { clock, head_ms: 200, body_ms: 200, write_ms: 1000, idle_ms: 200, conn_ms: 3000, stop_ms: 1000, log_panics: true }
+    let s = { http.server(clock) with head_ms: 200, body_ms: 200, write_ms: 1000, idle_ms: 200, conn_ms: 3000, stop_ms: 1000 }
     let start = clock.now_ms()
     let results = group g {
         g.go(|| "served {s.serve(l, 4, |r| http.text(200, "hi {r.path}"))}")
@@ -5702,18 +5702,16 @@ fn main(root: Root) -> Result[(), IoError] {
     let out = root.stdout
     let db = sql.memory()?
     db.exec("CREATE TABLE t (x)", [])?
-    let fake = sql.Db { id: 12345 }
-    out.print("{fake.exec("DROP TABLE t", [])} {fake.close()}")
     let copy = db
     out.print("{db.close()} {copy.exec("SELECT 1", [])} {db.query("SELECT 1", [])} {db.last_id()} {db.close()}")
     let a = sql.memory()?
     let b = sql.memory()?
-    out.print("{a.id != b.id} {a.id > 0}")
     a.close()?
+    out.print("{a.exec("SELECT 1", []).is_ok()} {b.exec("SELECT 1", []).is_ok()}")
     b.close()
 }
 |v}
-    "Err(Failed(\"sql: the database is closed\")) Err(Failed(\"sql: the database is closed\"))\nOk(()) Err(Failed(\"sql: the database is closed\")) Err(Failed(\"sql: the database is closed\")) Err(Failed(\"sql: the database is closed\")) Err(Failed(\"sql: the database is closed\"))\ntrue true\n";
+    "Ok(()) Err(Failed(\"sql: the database is closed\")) Err(Failed(\"sql: the database is closed\")) Err(Failed(\"sql: the database is closed\")) Err(Failed(\"sql: the database is closed\"))\nfalse true\n";
   (* closing while other tasks use the connection waits for them *)
   let sql_close_race = {v|use sql
 
@@ -6690,7 +6688,7 @@ fn main(root: Root) {
 fn show(p: Str, s: Str) -> Str {
     match regex.compile(p) {
         Ok(r) => match r.find(s) {
-            Some(m) => "{p} on {s}: {m.text} at {m.start}..{m.end} {m.groups}",
+            Some(m) => "{p} on {s}: {m.text} at {m.start}..{m.end} {(0..<3).map(|i| m.capture(i))}",
             None => "{p} on {s}: no match",
         },
         Err(e) => e,
@@ -6715,7 +6713,9 @@ fn main(root: Root) {
     out.print(show("*a", "x"))
     let r = regex.must("(?P<y>\\d\{4\})-(?P<m>\\d\\d)")
     out.print("{r.matches("2026-11")} {r.matches("2026-11x")} {regex.must("a|ab").matches("ab")}")
-    let m = r.find("on 2026-11-11") ?? regex.Match { text: "", start: 0, end: 0, groups: [], names: [] }
+    let Some(m) = r.find("on 2026-11-11") else {
+        return
+    }
     out.print("{m.named("y")} {m.named("m")} {m.named("z")} {m.capture(5)}")
     out.print("{regex.must("\\d+").find_all("a1b22c333").map(|m| m.text)}")
     out.print("{regex.must("a*").find_all("baaac").map(|m| "{m.start}:{m.text}")}")
@@ -6736,10 +6736,10 @@ fn main(root: Root) {
     out.print("{evil.matches(s + "b")} {evil.find(s + "b").map(|m| m.end)}")
 }
 |v}
-    "a+b on xaaab: aaab at 1..5 [Some(\"aaab\")]\n(\\d+)-(\\d+)? on tel 12- or 3-4: 12- at 4..7 [Some(\"12-\"), Some(\"12\"), None]\na|ab on ab: a at 0..1 [Some(\"a\")]\n(?i)hello on say HeLLo: HeLLo at 4..9 [Some(\"HeLLo\")]\nx* on abc:  at 0..0 [Some(\"\")]\n\195\169+. on a\195\169\195\169z: \195\169\195\169z at 1..6 [Some(\"\\195\\169\\195\\169z\")]\n[^a] on a\195\169: \195\169 at 1..3 [Some(\"\\195\\169\")]\n\\bfoo\\b on foobar foo: foo at 7..10 [Some(\"foo\")]\na{2,3}? on aaaa: aa at 0..2 [Some(\"aa\")]\n(a*)*b on aaab: aaab at 0..4 [Some(\"aaab\"), Some(\"aaa\")]\nregex: missing `]` at byte 0\nregex: unmatched `)`\nregex: unsupported group syntax (no lookaround or backreferences) at byte 0\nregex: a quantifier with nothing to repeat\ntrue false true\nSome(\"2026\") Some(\"11\") None None\n[\"1\", \"22\", \"333\"]\n[\"0:\", \"1:aaa\", \"5:\"]\nfrom 11/$y $1 to 01/$y $1\nf0o\nHI THERE\n[\"a\", \"b\", \"c\", \"\"] [\"a\", \"b\", \"c\"] [\"\"]\n1\\+1=2\\? \\(yes\\)\n[\"one\", \"two\"] 0\nfalse None\n";
+    "a+b on xaaab: aaab at 1..5 [Some(\"aaab\"), None, None]\n(\\d+)-(\\d+)? on tel 12- or 3-4: 12- at 4..7 [Some(\"12-\"), Some(\"12\"), None]\na|ab on ab: a at 0..1 [Some(\"a\"), None, None]\n(?i)hello on say HeLLo: HeLLo at 4..9 [Some(\"HeLLo\"), None, None]\nx* on abc:  at 0..0 [Some(\"\"), None, None]\n\195\169+. on a\195\169\195\169z: \195\169\195\169z at 1..6 [Some(\"\\195\\169\\195\\169z\"), None, None]\n[^a] on a\195\169: \195\169 at 1..3 [Some(\"\\195\\169\"), None, None]\n\\bfoo\\b on foobar foo: foo at 7..10 [Some(\"foo\"), None, None]\na{2,3}? on aaaa: aa at 0..2 [Some(\"aa\"), None, None]\n(a*)*b on aaab: aaab at 0..4 [Some(\"aaab\"), Some(\"aaa\"), None]\nregex: missing `]` at byte 0\nregex: unmatched `)`\nregex: unsupported group syntax (no lookaround or backreferences) at byte 0\nregex: a quantifier with nothing to repeat\ntrue false true\nSome(\"2026\") Some(\"11\") None None\n[\"1\", \"22\", \"333\"]\n[\"0:\", \"1:aaa\", \"5:\"]\nfrom 11/$y $1 to 01/$y $1\nf0o\nHI THERE\n[\"a\", \"b\", \"c\", \"\"] [\"a\", \"b\", \"c\"] [\"\"]\n1\\+1=2\\? \\(yes\\)\n[\"one\", \"two\"] 0\nfalse None\n";
   out "std-logscan-example" (example "logscan.lmn")
     "09:15:02 GET  /index.html 200     5,120\n09:15:09 GET  /missing    404         0\nskipped: not a log line\n09:01:44 POST /api/orders 201 1,048,576\ntotal 1,053,696 bytes\ndue 01/12/2026, paid 30/11/2026\n[\"a\", \"b\", \"c\", \"d\"]\n";
-  panics "std-regex-must" "use regex\n\nfn main(root: Root) {\n    let r = regex.must(\"(a\")\n    root.stdout.print(r.pattern)\n}\n" "regex: missing `)`";
+  panics "std-regex-must" "use regex\n\nfn main(root: Root) {\n    let r = regex.must(\"(a\")\n    root.stdout.print(\"{r.matches(\"a\")}\")\n}\n" "regex: missing `)`";
   out "std-hex"
     {v|use hex
 
@@ -7007,7 +7007,7 @@ fn grep_spec() -> flags.Spec {
 
 fn show(args: List[Str]) -> Str {
     match grep_spec().parse(args) {
-        Ok(p) => "ok help={p.help} i={p.bool("ignore-case")} v={p.count("verbose")} max={p.int("max")} tag={p.all("tag")} ratio={p.float("ratio")} out={p.str("out")} pattern={p.arg("PATTERN")} rest={p.rest()} args={p.args}",
+        Ok(p) => "ok help={p.help} i={p.bool("ignore-case")} v={p.count("verbose")} max={p.int("max")} tag={p.all("tag")} ratio={p.float("ratio")} out={p.str("out")} pattern={p.arg("PATTERN")} rest={p.rest()}",
         Err(e) => e,
     }
 }
@@ -7042,7 +7042,7 @@ fn main(root: Root) {
     out.print("{grep_spec().parse(root.args()).map(|p| "{p.arg("PATTERN")} {p.str("out")} {p.rest()}")}")
 }
 |v}
-    "[\"-o\", \"x\", \"foo\"] -> ok help=false i=false v=0 max=Ok(0) tag=[] ratio=Err(\"flags: --ratio is not set\") out=x pattern=foo rest=[] args=[\"foo\"]\n[\"foo\", \"a.txt\", \"-iv\", \"--max=3\", \"b.txt\", \"-o\", \"out.txt\", \"--tag\", \"a\", \"--tag=b\", \"-vv\"] -> ok help=false i=true v=3 max=Ok(3) tag=[\"a\", \"b\"] ratio=Err(\"flags: --ratio is not set\") out=out.txt pattern=foo rest=[\"a.txt\", \"b.txt\"] args=[\"foo\", \"a.txt\", \"b.txt\"]\n[\"-m5\", \"-ox\", \"-r\", \"0.5\", \"--\", \"-i\", \"--max\"] -> ok help=false i=false v=0 max=Ok(5) tag=[] ratio=Ok(0.5) out=x pattern=-i rest=[\"--max\"] args=[\"-i\", \"--max\"]\n[\"-o\", \"x\", \"-\", \"-5\", \"pat\"] -> ok help=false i=false v=0 max=Ok(0) tag=[] ratio=Err(\"flags: --ratio is not set\") out=x pattern=- rest=[\"-5\", \"pat\"] args=[\"-\", \"-5\", \"pat\"]\n[\"--help\"] -> ok help=true i=false v=0 max=Ok(0) tag=[] ratio=Err(\"flags: --ratio is not set\") out= pattern= rest=[] args=[]\n[\"-h\", \"--max\", \"zz\"] -> ok help=true i=false v=0 max=Err(\"flags: --max must be a whole number, not `zz`\") tag=[] ratio=Err(\"flags: --ratio is not set\") out= pattern= rest=[] args=[]\n[\"-o\", \"x\", \"--max\", \"zz\", \"p\"] -> ok help=false i=false v=0 max=Err(\"flags: --max must be a whole number, not `zz`\") tag=[] ratio=Err(\"flags: --ratio is not set\") out=x pattern=p rest=[] args=[\"p\"]\n[\"-o\", \"x\", \"-r\", \"half\", \"p\"] -> ok help=false i=false v=0 max=Ok(0) tag=[] ratio=Err(\"flags: --ratio must be a number, not `half`\") out=x pattern=p rest=[] args=[\"p\"]\n[\"foo\"] -> flags: --out is required\n[\"-o\", \"x\"] -> flags: missing PATTERN\n[\"-o\"] -> flags: -o needs a value\n[\"--out\"] -> flags: --out needs a value\n[\"--nope\", \"x\"] -> flags: unknown flag --nope\n[\"-x\"] -> flags: unknown flag -x\n[\"-o\", \"x\", \"--verbose=yes\", \"p\"] -> flags: --verbose takes no value\nUsage: grep [options] PATTERN [FILE...]\nUsage: grep [options] PATTERN [FILE...]\n\nPrint the lines of FILE that match PATTERN.\n\nArguments:\n  PATTERN            what to look for\n  FILE...            files to read\n\nOptions:\n  -i, --ignore-case  match without regard to case\n  -v, --verbose      say more\n  -m, --max NUM      stop after NUM matching lines (default: 0)\n      --tag TAG      a tag to add\n  -r, --ratio RATIO  a ratio\n  -o, --out OUT      where to write (required)\n  -h, --help         show this help\n\nUsage: hello [options]\n\nOptions:\n      --loud\n      --help  custom help\n  -h          show this help\n\nErr(\"flags: unexpected argument `a`\")\nOk(true) Ok(true)\nOk(\"pat x [\\\"f1\\\"]\")\n";
+    "[\"-o\", \"x\", \"foo\"] -> ok help=false i=false v=0 max=Ok(0) tag=[] ratio=Err(\"flags: --ratio is not set\") out=x pattern=foo rest=[]\n[\"foo\", \"a.txt\", \"-iv\", \"--max=3\", \"b.txt\", \"-o\", \"out.txt\", \"--tag\", \"a\", \"--tag=b\", \"-vv\"] -> ok help=false i=true v=3 max=Ok(3) tag=[\"a\", \"b\"] ratio=Err(\"flags: --ratio is not set\") out=out.txt pattern=foo rest=[\"a.txt\", \"b.txt\"]\n[\"-m5\", \"-ox\", \"-r\", \"0.5\", \"--\", \"-i\", \"--max\"] -> ok help=false i=false v=0 max=Ok(5) tag=[] ratio=Ok(0.5) out=x pattern=-i rest=[\"--max\"]\n[\"-o\", \"x\", \"-\", \"-5\", \"pat\"] -> ok help=false i=false v=0 max=Ok(0) tag=[] ratio=Err(\"flags: --ratio is not set\") out=x pattern=- rest=[\"-5\", \"pat\"]\n[\"--help\"] -> ok help=true i=false v=0 max=Ok(0) tag=[] ratio=Err(\"flags: --ratio is not set\") out= pattern= rest=[]\n[\"-h\", \"--max\", \"zz\"] -> ok help=true i=false v=0 max=Err(\"flags: --max must be a whole number, not `zz`\") tag=[] ratio=Err(\"flags: --ratio is not set\") out= pattern= rest=[]\n[\"-o\", \"x\", \"--max\", \"zz\", \"p\"] -> ok help=false i=false v=0 max=Err(\"flags: --max must be a whole number, not `zz`\") tag=[] ratio=Err(\"flags: --ratio is not set\") out=x pattern=p rest=[]\n[\"-o\", \"x\", \"-r\", \"half\", \"p\"] -> ok help=false i=false v=0 max=Ok(0) tag=[] ratio=Err(\"flags: --ratio must be a number, not `half`\") out=x pattern=p rest=[]\n[\"foo\"] -> flags: --out is required\n[\"-o\", \"x\"] -> flags: missing PATTERN\n[\"-o\"] -> flags: -o needs a value\n[\"--out\"] -> flags: --out needs a value\n[\"--nope\", \"x\"] -> flags: unknown flag --nope\n[\"-x\"] -> flags: unknown flag -x\n[\"-o\", \"x\", \"--verbose=yes\", \"p\"] -> flags: --verbose takes no value\nUsage: grep [options] PATTERN [FILE...]\nUsage: grep [options] PATTERN [FILE...]\n\nPrint the lines of FILE that match PATTERN.\n\nArguments:\n  PATTERN            what to look for\n  FILE...            files to read\n\nOptions:\n  -i, --ignore-case  match without regard to case\n  -v, --verbose      say more\n  -m, --max NUM      stop after NUM matching lines (default: 0)\n      --tag TAG      a tag to add\n  -r, --ratio RATIO  a ratio\n  -o, --out OUT      where to write (required)\n  -h, --help         show this help\n\nUsage: hello [options]\n\nOptions:\n      --loud\n      --help  custom help\n  -h          show this help\n\nErr(\"flags: unexpected argument `a`\")\nOk(true) Ok(true)\nOk(\"pat x [\\\"f1\\\"]\")\n";
   out "example-checksum" ~grants:{ no_grants with args = [ "--text"; "abc" ] } (example "checksum.lmn")
     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  -\n";
   out "example-checksum-hmac" ~grants:{ no_grants with args = [ "-k"; "key"; "-a"; "sha1"; "-b"; "-t"; "The quick brown fox jumps over the lazy dog" ] } (example "checksum.lmn")
@@ -7460,7 +7460,7 @@ fn main(root: Root) {
     for s in ["F81D4FAE-7DEC-11D0-A765-00A0C91E6BF6", "urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf6", "\{f81d4fae-7dec-11d0-a765-00a0c91e6bf6\}", "f81d4fae7dec11d0a76500a0c91e6bf6", "f81d4fae-7dec-11d0-a765_00a0c91e6bf6", "f81d4fae-7dec-11d0-a765-00a0c91e6bfg", "nope", "urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bfx"] {
         out.print("{uuid.parse(s).map(|u| u.to_str())}")
     }
-    out.print("{uuid.nil().to_str()} {uuid.nil().version()} {uuid.from_bytes(bytes([1, 2]))} {uuid.from_bytes(uuid.nil().bytes).map(|u| u.version())}")
+    out.print("{uuid.nil().to_str()} {uuid.nil().version()} {uuid.from_bytes(bytes([1, 2]))} {uuid.from_bytes(uuid.nil().to_bytes()).map(|u| u.version())}")
     let mut m: Map[uuid.Uuid, Int] = map()
     m[a] = 1
     out.print("{m.get(a)} {[c, r].sort() == [r, c]}")
@@ -7519,7 +7519,7 @@ fn main(root: Root) {
     out.print(hash.hmac_sha256_new("Jefe".to_bytes()).update("what do ya want ".to_bytes()).update("for nothing?".to_bytes()).finish_hex())
     let base = hash.sha256_new().update("ab".to_bytes())
     let h = base.update("c".to_bytes())
-    out.print("{h.length} {h.finish_hex() == hash.sha256_hex("abc".to_bytes())} {base.finish_hex() == hash.sha256_hex("ab".to_bytes())}")
+    out.print("{h.finish_hex() == hash.sha256_hex("abc".to_bytes())} {base.finish_hex() == hash.sha256_hex("ab".to_bytes())}")
     let mut m = hash.sha256_new()
     for _ in 0..<1000 {
         m = m.update(rep(97, 1000))
@@ -7527,7 +7527,7 @@ fn main(root: Root) {
     out.print(m.finish_hex())
 }
 |v}
-    "588 0\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\na9993e364706816aba3e25717850c26c9cd0d89d\nf96b697d7cb7938d525a2f31aaf161d0\n5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843\n3 true true\ncdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0\n";
+    "588 0\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\na9993e364706816aba3e25717850c26c9cd0d89d\nf96b697d7cb7938d525a2f31aaf161d0\n5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843\ntrue true\ncdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0\n";
   (* ---------- compress: deflate, zlib and gzip ---------- *)
   let compress_dir =
     let d = Filename.concat (Sys.getcwd ()) "compressed" in
@@ -8434,8 +8434,8 @@ fn check(name: Str, enc: hpack.Table, dec: hpack.Table, fields: List[(Str, Str)]
     match hpack.decode(dec, hex.decode(want) ?? bytes([])) {
         Ok((fs, d)) => {
             let dec_note = if fs == fields { "ok" } else { "{fs}" }
-            let same = !encodes || (e.size == d.size && e.entries == d.entries)
-            (e, d, "{name} encode {enc_note} decode {dec_note} table {d.size} {if same { "same" } else { "differs" }}")
+            let same = !encodes || (e.size() == d.size() && e.entries() == d.entries())
+            (e, d, "{name} encode {enc_note} decode {dec_note} table {d.size()} {if same { "same" } else { "differs" }}")
         },
         Err(m) => (e, dec, "{name} encode {enc_note} decode {m}"),
     }
@@ -8451,7 +8451,7 @@ fn main(root: Root) {
     let (b2, _) = hpack.encode(hpack.resize(hpack.table(4096), 1337), [])
     out.print("C.1.1 {hex.encode(b1)} C.1.2 {hex.encode(b2)}")
     match hpack.decode(hpack.table(4096), b2) {
-        Ok((fs, t)) => out.print("C.1.2 decodes to {fs.len()} fields, max {t.max}"),
+        Ok((fs, t)) => out.print("C.1.2 decodes to {fs.len()} fields, max {t.max()}"),
         Err(m) => out.print(m),
     }
     enc = hpack.table(4096)
@@ -8529,7 +8529,7 @@ use hpack
 
 fn try(name: Str, t: hpack.Table, h: Str, max_list: Int = 262144) -> Str {
     match hpack.decode(t, hex.decode(h) ?? bytes([]), max_list: max_list) {
-        Ok((fs, d)) => "{name}: {fs} size {d.size} max {d.max}",
+        Ok((fs, d)) => "{name}: {fs} size {d.size()} max {d.max()}",
         Err(m) => "{name}: {m}",
     }
 }
@@ -8558,9 +8558,9 @@ fn main(root: Root) {
     let (_, e1) = hpack.encode(hpack.table(), [("custom-key", "custom-header")])
     let e2 = hpack.resize(hpack.resize(e1, 0), 100)
     let (b, e3) = hpack.encode(e2, [("a", "b")], huffman: false)
-    out.print("resize: {hex.encode(b)} size {e3.size} max {e3.max}")
+    out.print("resize: {hex.encode(b)} size {e3.size()} max {e3.max()}")
     match hpack.decode(hpack.table(), b) {
-        Ok((fs, d)) => out.print("decoded {fs} size {d.size} max {d.max}"),
+        Ok((fs, d)) => out.print("decoded {fs} size {d.size()} max {d.max()}"),
         Err(m) => out.print(m),
     }
     // every byte through the Huffman code, each with enough `e`s that the
@@ -9906,6 +9906,7 @@ fn rounded(n: Int, d: Int, mode: decimal.Rounding) -> Int {
         decimal.HalfUp => half >= 0,
         decimal.HalfDown => half > 0,
         decimal.HalfEven => half > 0 || half == 0 && q % 2 != 0,
+        _ => panic("a rounding mode this test does not know"),
     }
     if !away {
         q
@@ -10221,8 +10222,8 @@ fn main(root: Root) {
     for ms in [0, 1500, 99999999, 100000000, 6000000000000, 400000000000000, 9223372036854775807] {
         out.print("timeout {ms}: {grpc.timeout(ms)}")
     }
-    let s = grpc.Status { code: grpc.NotFound, message: "gone", details: bytes([]) }
-    let quiet = grpc.Status { code: grpc.Cancelled, message: "", details: bytes([]) }
+    let s = grpc.fail(grpc.NotFound, "gone")
+    let quiet = grpc.fail(grpc.Cancelled, "")
     out.print("{s.message()} | {quiet.message()} | {s.code == grpc.NotFound}")
 }
 |v} {v|frame: bytes([0, 0, 0, 0, 2, 104, 105])
@@ -10697,7 +10698,7 @@ fn methods(clock: Clock, gone: Shared[Str]) -> List[grpc.Method] {
             c.send(protobuf.encode(Num { n: 1 }))
         }),
         grpc.method("/t.S/Details", |mut c: grpc.ServerCall| {
-            Err(grpc.Status { code: grpc.FailedPrecondition, message: "not now: 100%", details: "why".to_bytes() })
+            Err({ grpc.fail(grpc.FailedPrecondition, "not now: 100%") with details: "why".to_bytes() })
         }),
         grpc.method("/t.S/Panic", |mut c: grpc.ServerCall| {
             panic("boom")
@@ -17443,7 +17444,7 @@ fn main(root: Root) -> Result[(), Str] {
     (* two dependencies in one directory share its modules: one file is one module *)
     put "two/lib/one.lmn" "use util\n\npub fn make() -> util.T {\n    util.T { n: 7 }\n}\n";
     put "two/lib/two.lmn" "use util\n\npub fn read(t: util.T) -> Int {\n    t.n\n}\n";
-    put "two/lib/util.lmn" "pub struct T {\n    n: Int,\n}\n";
+    put "two/lib/util.lmn" "pub struct T {\n    pub n: Int,\n}\n";
     put "two/limen.toml" "[package]\nname = \"app\"\n[dependencies]\none = { path = \"lib\" }\ntwo = { path = \"lib\" }\n";
     let _, ds, _ = Modules.load_and_check (Filename.concat pdir "two/main.lmn") "use one\nuse two\n\nfn main(root: Root) {\n    root.stdout.print(\"{two.read(one.make())}\")\n}\n" in
     ok "modules-shared-dir" (ds = []) (diagnostics ds);

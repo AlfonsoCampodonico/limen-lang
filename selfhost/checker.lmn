@@ -1833,6 +1833,10 @@ fn hidden(st: env.State, cx: env.Cx, file: Int, fields: Bool, n: Str, name: Str)
             },
         }
     }
+    // a method, when looking at fields too, is no private field
+    if fields && !(cx.sfields.get(at) ?? []).any(|x| x.0 == name) {
+        return None
+    }
     Some((at, name))
 }
 

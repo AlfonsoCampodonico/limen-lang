@@ -1167,11 +1167,14 @@ let ambiguity n name paths =
 (* What [promote] passed over: the private field that [name] is, or is
    reached through, with the struct that declares it. *)
 let hidden ctx ~file ~fields n name =
+  (* [name] in struct [n]: a method, when looking at fields too, is no
+     private field *)
+  let at n = if fields && not (List.mem_assoc name (Option.value ~default:[] (Hashtbl.find_opt ctx.sfields n))) then None else Some (n, name) in
   match lookup_member ctx ~fields n name ~through:(fun _ _ -> true) ~shown:(fun _ fs -> fs) with
-  | Embed.Own -> Some (n, name)
+  | Embed.Own -> at n
   | Embed.Path (path, _) | Embed.Ambiguous (path :: _) ->
     let rec go n = function
-      | [] -> Some (n, name)
+      | [] -> at n
       | f :: rest -> (
         match Hashtbl.find_opt ctx.structs n with
         | Some s when shows s file f -> (match Embed.embed_type s f with Some (t, _) -> go t rest | None -> None)

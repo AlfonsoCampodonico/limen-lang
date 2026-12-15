@@ -146,15 +146,19 @@ let shown_fields ~all (s : struct_decl) = List.filter (fun ((_, fsp, _), _) -> a
 
 (* A struct as declared; without [all], a comment stands for its private
    fields. *)
+(* A declaration's name without the module that the loader puts before the
+   names of other modules' items: `bank.Account` is declared `Account`. *)
+let declared n = match String.rindex_opt n '.' with Some i -> String.sub n (i + 1) (String.length n - i - 1) | None -> n
+
 let struct_sig ~all text (s : struct_decl) =
   let fields = shown_fields ~all s in
   let rest = (if List.length fields < List.length s.st_fields then [ "// private fields" ] else []) @ if s.st_grows <> None then [ ".." ] else [] in
-  block_sig ~rest (Printf.sprintf "%sstruct %s%s" (pub_kw s.st_pub) s.st_name (generics ~text s.st_gen s.st_bounds)) (List.map (field_sig text s) fields)
+  block_sig ~rest (Printf.sprintf "%sstruct %s%s" (pub_kw s.st_pub) (declared s.st_name) (generics ~text s.st_gen s.st_bounds)) (List.map (field_sig text s) fields)
 
 let enum_sig text (e : enum_decl) =
   block_sig
     ~rest:(if e.en_grows <> None then [ ".." ] else [])
-    (Printf.sprintf "%senum %s%s" (pub_kw e.en_pub) e.en_name (generics ~text e.en_gen e.en_bounds))
+    (Printf.sprintf "%senum %s%s" (pub_kw e.en_pub) (declared e.en_name) (generics ~text e.en_gen e.en_bounds))
     (List.map (fun (v, _, tes) -> variant_sig text e v tes) e.en_variants)
 
 (* ---------- building ---------- *)

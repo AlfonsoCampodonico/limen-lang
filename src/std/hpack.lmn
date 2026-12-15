@@ -36,6 +36,21 @@ pub fn table(max: Int = 4096) -> Table {
     Table { entries: [], size: 0, max, limit: max, announce: [] }
 }
 
+// The table's entries, newest first.
+pub fn entries(self: Table) -> List[(Str, Str)] {
+    self.entries
+}
+
+// The sum of the entries' sizes: name and value bytes, plus 32 for each.
+pub fn size(self: Table) -> Int {
+    self.size
+}
+
+// The most `size` may be.
+pub fn max(self: Table) -> Int {
+    self.max
+}
+
 // An encoder's table with its maximum changed to `max`, evicting what no
 // longer fits; the change is announced at the start of the next block it
 // encodes, as RFC 7541 requires when the decoder's limit has changed.

@@ -237,15 +237,21 @@ fn shown_fields(s: ast.StructDecl, all: Bool) -> List[ast.Field] {
 
 // A struct as declared; without `all`, a comment stands for its private
 // fields.
+// A declaration's name without the module that the loader puts before the
+// names of other modules' items: `bank.Account` is declared `Account`.
+fn declared(n: Str) -> Str {
+    n.split(".").last() ?? n
+}
+
 pub fn struct_sig(text: Str, s: ast.StructDecl, all: Bool) -> Str {
     let fields = shown_fields(s, all)
     let rest = (if fields.len() < s.fields.len() { ["// private fields"] } else { [] }) + (if s.grows.is_some() { [".."] } else { [] })
-    block_sig(pub_kw(s.public) + "struct " + s.name + generics(text, s.generics, s.bounds), fields.map(|f| field_sig(text, s, f)), rest)
+    block_sig(pub_kw(s.public) + "struct " + declared(s.name) + generics(text, s.generics, s.bounds), fields.map(|f| field_sig(text, s, f)), rest)
 }
 
 pub fn enum_sig(text: Str, e: ast.EnumDecl) -> Str {
     let rest = if e.grows.is_some() { [".."] } else { [] }
-    block_sig(pub_kw(e.public) + "enum " + e.name + generics(text, e.generics, e.bounds), e.variants.map(|v| variant_sig(text, v)), rest)
+    block_sig(pub_kw(e.public) + "enum " + declared(e.name) + generics(text, e.generics, e.bounds), e.variants.map(|v| variant_sig(text, v)), rest)
 }
 
 // ---------- building ----------

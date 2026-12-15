@@ -119,7 +119,7 @@ def at(loc):
 assert at(req("textDocument/definition", 9, 18)["result"]) == (guri, 13, 7), "origin"
 assert at(req("textDocument/definition", 10, 15)["result"]) == (guri, 9, 7), "total"
 assert at(req("textDocument/definition", 12, 19)["result"]) == (guri, 3, 11), "Point"
-assert at(req("textDocument/definition", 13, 30)["result"]) == (guri, 4, 4), "field x"
+assert at(req("textDocument/definition", 13, 30)["result"]) == (guri, 4, 8), "field x"
 # hover shows the declaration and its doc comment
 h = req("textDocument/hover", 10, 15)["result"]["contents"]["value"]
 assert "fn total(self: Point) -> Int" in h and "Sum of the coordinates." in h, h
