@@ -13,6 +13,7 @@
 // and `xs[i] = v` mutate in place instead of copying.
 use intset
 use ir
+use par
 use types
 
 // A statement with what is live after it, and its blocks so annotated.
@@ -650,5 +651,6 @@ pub fn borrows(p: ir.Program) -> ir.Program {
 
 pub fn program(p: ir.Program) -> ir.Program {
     let p = borrows(p)
-    { p with fns: p.fns.map(function) }
+    // function by function, on every core
+    { p with fns: par.map(p.fns, function) }
 }

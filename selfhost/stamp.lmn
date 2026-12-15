@@ -50,9 +50,9 @@
 // command runs in full and writes the entry anew. Nothing here fails a
 // command: a stamp that cannot be read or written is a stamp not used.
 //
-// Stamps are not the default yet: there is one only when LIMEN_STAMP is
-// `on`, and there is a cache the Fs reaches (LIMEN_CACHE=off turns the
-// whole cache off). Which build the compiler is, it knows from what it
+// Stamps are the default: there is one unless LIMEN_STAMP is `off`, as
+// long as there is a cache the Fs reaches (LIMEN_CACHE=off turns the whole
+// cache off). Which build the compiler is, it knows from what it
 // was built from (selfhost/identity.lmn). selfhost/check.sh,
 // selfhost/bootstrap.sh and the OCaml tests set LIMEN_STAMP=off, since
 // they are there to run the compiler, not to hear what it said the last
@@ -124,8 +124,8 @@ pub fn ended(out: Str, err: Str, code: Int) -> Entry {
 pub fn slot(self: Config, fs: Fs, command: Str, flags: List[Str], file: Str) -> Slot {
     let n = self.setting
     let off = Slot { fs, setting: n, tm: self.tm, file, path: None, identity: "" }
-    // not yet the default: only when asked for
-    if n.var("LIMEN_STAMP") != "on" {
+    // on unless turned off
+    if n.var("LIMEN_STAMP") == "off" {
         return off
     }
     let dir = match n.reached_cache(fs) {

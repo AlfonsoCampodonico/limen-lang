@@ -20,6 +20,7 @@ use floats
 use intset
 use ir
 use lower
+use par
 use types
 
 fn is_scalar(t: types.Ty) -> Bool {
@@ -461,7 +462,8 @@ fn cse_block(pure: Map[Str, Info], clos: Map[Int, Str], avail: List[(Key, ir.Var
 
 pub fn cse(p: ir.Program) -> ir.Program {
     let pure = analyse(p)
-    { p with fns: p.fns.map(|f| { f with body: cse_block(pure, closures_of(f), [], f.body) }) }
+    // function by function, on every core
+    { p with fns: par.map(p.fns, |f| { f with body: cse_block(pure, closures_of(f), [], f.body) }) }
 }
 
 // ---------- keeping a call across a loop ----------

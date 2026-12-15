@@ -180,7 +180,7 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
     derives(cx, mut st, all, items)
     let sigs = signatures(mut cx, mut st, mut ds, all)
     // the bounds of the types written in declarations
-    for (bs, ps) in ds.deferred.reverse() {
+    for (bs, ps) in ds.deferred {
         st.bounds = bs
         st.pending = ps
         check_pending(cx, mut st, mut ds)
@@ -803,7 +803,8 @@ fn resolve_bounds(cx: env.Cx, mut st: env.State, gen: List[Str], bounds: List[as
 }
 
 fn take_pending(mut st: env.State, mut ds: Decls, bounds: List[env.Bounds]) {
-    ds.deferred = [(bounds, st.pending)] + ds.deferred
+    // in the order taken: putting each first copied the list every time
+    ds.deferred.push((bounds, st.pending))
     st.pending = []
 }
 
