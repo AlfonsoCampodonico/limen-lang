@@ -139,6 +139,36 @@ let prune ?(ext = "") dir keep =
 
 let cache_keep = 200
 
+(* A header goes with its precompiled form, not by its own age: using a .pch
+   touches it, but its .h must keep the time the .pch recorded, so pruning
+   headers by age removed ones still in use, and the next build wrote them
+   again, newer than their .pch, which clang then refused. A header is
+   removed once its .pch is gone and it is older than every .pch kept (so
+   not one a build is precompiling now). *)
+let prune_headers dir keep =
+  prune ~ext:".pch" dir keep;
+  try
+    let names = Sys.readdir dir |> Array.to_list in
+    let has n = List.mem n names in
+    let pchs = List.filter (fun n -> Filename.check_suffix n ".pch") names in
+    let oldest = List.fold_left (fun m n -> match Caps.mtime_ms (Filename.concat dir n) with -1 -> m | t -> min m t) max_int pchs in
+    let oldest = if pchs = [] then 0 else oldest in
+    List.iter
+      (fun n ->
+        if Filename.check_suffix n ".h" && not (String.contains (Filename.chop_suffix n ".h") '.') then begin
+          let base = Filename.chop_suffix n ".h" in
+          let p = Filename.concat dir n in
+          if (not (has (base ^ ".pch"))) && (not (has (base ^ ".nopch"))) then
+            match Caps.mtime_ms p with -1 -> () | t -> if t < oldest then (try Sys.remove p with Sys_error _ -> ())
+        end)
+      names
+  with Sys_error _ -> ()
+
+(* In the keys of precompiled headers: 2 since pruning kept a .pch whose .h
+   it removed, so caches an older limen left are not used. *)
+let pch_version = "--limen-pch-2"
+
+
 let rec mkdir_p d =
   if not (Sys.file_exists d) then begin
     mkdir_p (Filename.dirname d);
@@ -517,6 +547,13 @@ let cached_file dir name make =
 
 let write_file path text = Out_channel.with_open_bin path (fun oc -> output_string oc text)
 
+(* The header [k].h in the cache [d], written with [text]. A .pch of the same
+   key is removed first: it recorded the old file's time, and clang refuses
+   it once the header is written again. *)
+let header d k text =
+  (try Sys.remove (Filename.concat d (k ^ ".pch")) with Sys_error _ -> ());
+  cached_file d (k ^ ".h") (fun out -> write_file out text; true) <> None
+
 (* Build [exe] from the program's [shared] header and [pieces], with the
    runtime as an object. [prefix] is what goes ahead of the runtime (the TLS
    defines and core, or nothing); [defines] what goes ahead of the
@@ -546,13 +583,13 @@ let build_split ?flags ~cflags ~libs ~prefix ~defines ~tmp (shared, pieces) exe 
     match dir with
     | None -> None
     | Some d ->
-      let k = key decls (pch_argv "decls.h" "decls.pch") in
+      let k = key decls (pch_argv "decls.h" "decls.pch" @ [ pch_version ]) in
       if Sys.file_exists (Filename.concat d (k ^ ".nopch")) then None
       else begin
         (* the header stays next to its precompiled form, which records it *)
         let h = Filename.concat d (k ^ ".h") in
         let made =
-          try mkdir_p d; if not (Sys.file_exists h) then ignore (cached_file d (k ^ ".h") (fun out -> write_file out decls; true)); Sys.file_exists h
+          try mkdir_p d; if not (Sys.file_exists h) then ignore (header d k decls); Sys.file_exists h
           with Sys_error _ | Unix.Unix_error _ -> false
         in
         let works out =
@@ -581,10 +618,10 @@ let build_split ?flags ~cflags ~libs ~prefix ~defines ~tmp (shared, pieces) exe 
     match (pch, dir, pieces) with
     | Some _, Some d, _ :: _ :: _ ->
       let text = decls ^ "\n" ^ shared ^ "\n" in
-      let k = key text (pch_argv "program.h" "program.pch") in
+      let k = key text (pch_argv "program.h" "program.pch" @ [ pch_version ]) in
       let h = Filename.concat d (k ^ ".h") in
-      if Sys.file_exists h || cached_file d (k ^ ".h") (fun out -> write_file out text; true) <> None then
-        cached_file d (k ^ ".pch") (fun out -> run_all [ (pch_argv h out, Filename.concat tmp "program-pch.log") ] = Ok ())
+      if Sys.file_exists h || header d k text then (
+        cached_file d (k ^ ".pch") (fun out -> run_all [ (pch_argv h out, Filename.concat tmp "program-pch.log") ] = Ok ()))
       else None
     | _ -> None
   in
@@ -641,7 +678,7 @@ let build_split ?flags ~cflags ~libs ~prefix ~defines ~tmp (shared, pieces) exe 
             List.iter (function (o, Some (key, _, _)) -> copy_file o (Filename.concat d key) | _ -> ()) pieces
           with Sys_error _ | Unix.Unix_error _ -> ())
        | None -> ());
-      Option.iter (fun d -> prune ~ext:"" d cache_keep; prune ~ext:".o" d object_keep; prune ~ext:".pch" d pch_keep; prune ~ext:".h" d pch_keep) dir;
+      Option.iter (fun d -> prune ~ext:"" d cache_keep; prune ~ext:".o" d object_keep; prune_headers d pch_keep) dir;
       Result.map (fun () -> keep_debug_info flags exe)
         (run_cc (link_command ?flags ~libs (rt_obj :: List.map fst pieces) exe))
 
