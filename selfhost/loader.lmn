@@ -223,7 +223,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
             return { failed(files, [from_parse(e)]) with inputs: Some(inputs) }
         },
     }
-    let main = rename.Module { name: "", path, file: 0, items: f.items, uses: f.uses, package: None, main: false }
+    let main = rename.new_module("", path, 0, f.items, f.uses, None, false)
     let start = Loading { mods: map(), resolved: map(), files, next_id, errors: [], warnings: [], warned: [], inputs, parsed: 1 }
     let loading = match visit(fs, std, setup, start, main) {
         Ok(l) => l,
@@ -247,12 +247,12 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
     for m in order {
         st = check_aliases(st, m)
         let dirs = embed_dirs(m, deps, root, manifest)
-        let calls = embeds.calls(fs, place, m.path, dirs, m.items)
+        let src = loading.files[m.file].text
+        let calls = embeds.calls(fs, place, m.path, dirs, src, m.items)
         for c in calls {
             inputs.push(Embed(m.path, dirs, c))
         }
         let cx = rename.Context { module: m, mods: view(m, named, loading.resolved), own: rename.own_items(m.items), gens: [], found: embeds.found(calls), trusted }
-        let src = loading.files[m.file].text
         for i in m.items {
             let (copies, after) = expand_table(st, src, i)
             st = after
@@ -515,7 +515,7 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
                     _ => true,
                 })
                 let package = if from_dep { Some(name) } else if p.starts_with("<std>") { None } else { m.package }
-                let module = rename.Module { name, path: p, file, items, uses: f.uses, package, main: from_dep }
+                let module = rename.new_module(name, p, file, items, f.uses, package, from_dep)
                 l.mods[key] = module
                 l.next_id = next_id
                 l.parsed = l.parsed + 1

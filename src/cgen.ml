@@ -2534,11 +2534,11 @@ let program (g : Lower.gctx) (prog : I.program) : string =
       mp "static void wbench_loop_(void (*body)(void)) {";
       mp "  int64_t n = wbench_fixed_ > 0 ? wbench_fixed_ : 1;";
       mp "  for (;;) {";
-      mp "    int64_t a0 = __atomic_load_n(&w_allocs, __ATOMIC_RELAXED);";
+      mp "    int64_t a0 = w_allocs();";
       mp "    int64_t t0 = w_mono_ns();";
       mp "    for (int64_t i = 0; i < n; i++) body();";
       mp "    int64_t ns = w_mono_ns() - t0;";
-      mp "    int64_t al = __atomic_load_n(&w_allocs, __ATOMIC_RELAXED) - a0;";
+      mp "    int64_t al = w_allocs() - a0;";
       mp "    if (wbench_fixed_ > 0 || ns >= wbench_budget_ || n >= 1000000000) {";
       mp "      fflush(stdout);";
       mp "      fprintf(stderr, \"limen-bench: %lld %lld %lld\\n\", (long long)n, (long long)ns, (long long)al);";

@@ -1,0 +1,55 @@
+// A struct, tuple or enum parameter that a closure captures stays borrowed:
+// the closure retains its own copy, so it outlives the caller's, also when
+// the closure is returned, kept in a list, or not made on every path.
+struct Conf {
+    name: Str,
+    tags: List[Str],
+}
+
+enum Mode {
+    Loud(Str),
+    Quiet,
+}
+
+fn greeter(c: Conf) -> fn(Str) -> Str {
+    |who| "{c.name} greets {who} with {c.tags}"
+}
+
+fn maybe(c: Conf, on: Bool) -> Option[fn() -> Int] {
+    if on { Some(|| c.tags.len()) } else { None }
+}
+
+fn pair(p: (Str, List[Int])) -> fn() -> Str {
+    || "{p.0}{p.1}"
+}
+
+fn moder(m: Mode) -> fn(Str) -> Str {
+    |s| match m {
+        Loud(x) => "{s}{x}",
+        Quiet => s,
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut fs: List[fn(Str) -> Str] = []
+    for i in 0..<3 {
+        let c = Conf { name: "n{i}", tags: ["t{i}", "u"] }
+        fs.push(greeter(c))
+        fs.push(moder(Loud("!{i}")))
+    }
+    for f in fs {
+        out.print(f("x"))
+    }
+    let c = Conf { name: "m", tags: ["a", "b", "c"] }
+    match maybe(c, true) {
+        Some(f) => out.print("{f()}"),
+        None => {},
+    }
+    match maybe(Conf { name: "z", tags: [] }, false) {
+        Some(f) => out.print("{f()}"),
+        None => out.print("none"),
+    }
+    out.print(pair(("p", [1, 2]))())
+    out.print(moder(Quiet)("q"))
+}

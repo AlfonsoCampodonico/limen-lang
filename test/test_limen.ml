@@ -1078,6 +1078,63 @@ fn twice[T](x: T, f: fn(T) -> T) -> T { f(f(x)) }
 |}
     ^ main_wrap {|    out.print("{halves([2, 3, 8])}")|})
     "[Ok(2), Err(\"odd\"), Ok(5)]\n";
+  (* a struct, tuple or enum parameter a closure captures stays borrowed, and
+     the closure keeps its own: it outlives the caller's copy *)
+  out "closure-captures-borrowed-param"
+    {|struct Conf {
+    name: Str,
+    tags: List[Str],
+}
+
+enum Mode {
+    Loud(Str),
+    Quiet,
+}
+
+fn greeter(c: Conf) -> fn(Str) -> Str {
+    |who| "{c.name} greets {who} with {c.tags}"
+}
+
+fn maybe(c: Conf, on: Bool) -> Option[fn() -> Int] {
+    if on { Some(|| c.tags.len()) } else { None }
+}
+
+fn pair(p: (Str, List[Int])) -> fn() -> Str {
+    || "{p.0}{p.1}"
+}
+
+fn moder(m: Mode) -> fn(Str) -> Str {
+    |s| match m {
+        Loud(x) => "{s}{x}",
+        Quiet => s,
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut fs: List[fn(Str) -> Str] = []
+    for i in 0..<3 {
+        let c = Conf { name: "n{i}", tags: ["t{i}", "u"] }
+        fs.push(greeter(c))
+        fs.push(moder(Loud("!{i}")))
+    }
+    for f in fs {
+        out.print(f("x"))
+    }
+    let c = Conf { name: "m", tags: ["a", "b", "c"] }
+    match maybe(c, true) {
+        Some(f) => out.print("{f()}"),
+        None => {},
+    }
+    match maybe(Conf { name: "z", tags: [] }, false) {
+        Some(f) => out.print("{f()}"),
+        None => out.print("none"),
+    }
+    out.print(pair(("p", [1, 2]))())
+    out.print(moder(Quiet)("q"))
+}
+|}
+    "n0 greets x with [\"t0\", \"u\"]\nx!0\nn1 greets x with [\"t1\", \"u\"]\nx!1\nn2 greets x with [\"t2\", \"u\"]\nx!2\n3\nnone\np[1, 2]\nq\n";
   (* ---------- structured concurrency ---------- *)
   let par name ?grants src want =
     out name ?grants src want;

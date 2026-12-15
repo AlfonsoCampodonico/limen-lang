@@ -23,27 +23,57 @@ pub fn block(b: ast.Block) -> List[ast.Expr] {
 // it. Through a stack of expressions still to visit rather than
 // recursion, so a long chain (`a + b + c ...`, `x.f().g()...`, `else if`)
 // costs time in proportion to its length and no stack.
-fn from(roots: List[ast.Expr]) -> List[ast.Expr] {
+fn from(tops: List[ast.Expr]) -> List[ast.Expr] {
     let mut out: List[ast.Expr] = []
-    let mut stack = roots.reverse()
-    let mut top = stack.len()
-    while top > 0 {
-        top = top - 1
-        let e = stack[top]
+    let mut stack = tops.reverse()
+    while !stack.is_empty() {
+        let e = next(mut stack)
         out.push(e)
-        let kids = below(e)
-        let mut k = kids.len()
-        while k > 0 {
-            k = k - 1
-            if top < stack.len() {
-                stack[top] = kids[k]
-            } else {
-                stack.push(kids[k])
-            }
-            top = top + 1
-        }
     }
     out
+}
+
+// `item` one expression at a time, for a pass that keeps few of them: a
+// stack that gives them in order with `next`, until it is empty.
+pub fn roots(i: ast.Item) -> List[ast.Expr] {
+    match i {
+        IFn(d) => (maybe(d.table.map(|t| t.cases)) + block_kids(d.body)).reverse(),
+        IStruct(_) | IEnum(_) | IIface(_) | IType(_) => [],
+    }
+}
+
+pub fn next(mut stack: List[ast.Expr]) -> ast.Expr {
+    let e = stack[stack.len() - 1]
+    stack.truncate(stack.len() - 1)
+    push_below(mut stack, e)
+    e
+}
+
+// Push `below(e)` on `stack`, the last first. The walk over every
+// expression of a program goes through here: no list is made for each.
+fn push_below(mut stack: List[ast.Expr], e: ast.Expr) {
+    match e.desc {
+        EInt(_) | EFloat(_) | EBool(_) | EUnit | EVar(_) => {},
+        EBin(_, a, b) | EPipe(a, b) | EIndex(a, b) | ESafe(a, _, b) => {
+            stack.push(b)
+            stack.push(a)
+        },
+        EUn(_, a) | EField(a, _, _) | ENamed(_, _, a) | EMut(a) | EClosure(_, a) | EDyn(a, _) => stack.push(a),
+        ECall(f, args) | EMethod(f, _, _, args) => {
+            push_all(mut stack, args)
+            stack.push(f)
+        },
+        EList(items) => push_all(mut stack, items),
+        _ => push_all(mut stack, below(e)),
+    }
+}
+
+fn push_all(mut stack: List[ast.Expr], es: List[ast.Expr]) {
+    let mut k = es.len()
+    while k > 0 {
+        k = k - 1
+        stack.push(es[k])
+    }
 }
 
 // The expressions directly in a block: those of its statements, with the

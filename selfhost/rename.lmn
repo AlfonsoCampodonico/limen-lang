@@ -42,6 +42,31 @@ pub struct Module {
     pub package: Option[Str],
     // whether it is the module that dependency is named after
     pub main: Bool,
+    // its items by name, methods left out (of two with one name, the
+    // first), and its variants, each to the first enum that has it
+    members: Map[Str, ast.Item],
+    variants: Map[Str, ast.EnumDecl],
+}
+
+pub fn new_module(name: Str, path: Str, file: Int, items: List[ast.Item], uses: List[ast.Name], package: Option[Str], main: Bool) -> Module {
+    let mut members: Map[Str, ast.Item] = map()
+    let mut variants: Map[Str, ast.EnumDecl] = map()
+    for i in items {
+        if !is_method(i) && !members.contains(item_name(i)) {
+            members[item_name(i)] = i
+        }
+        match i {
+            IEnum(e) => {
+                for v in e.variants {
+                    if !variants.contains(v.name) {
+                        variants[v.name] = e
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    Module { name, path, file, items, uses, package, main, members, variants }
 }
 
 pub fn is_std(m: Module) -> Bool {
@@ -173,7 +198,23 @@ pub fn qual(m: Module, name: Str) -> Str {
 // ---------- modules ----------
 
 fn uses(cx: Context, name: Str) -> Bool {
-    cx.module.uses.any(|u| u.text == name)
+    for u in cx.module.uses {
+        if u.text == name {
+            return true
+        }
+    }
+    false
+}
+
+// `cx` inside an item with the type parameters `gens`, and inside module
+// `m`. Made field by field: `{ cx with ... }` takes its base over, and
+// then every function here that `cx` goes through would copy all of it.
+fn with_gens(cx: Context, gens: List[Str]) -> Context {
+    within(cx, cx.module, cx.own, gens)
+}
+
+fn within(cx: Context, m: Module, own: Map[Str, ast.Item], gens: List[Str]) -> Context {
+    Context { module: m, mods: cx.mods, own, gens, found: cx.found, trusted: cx.trusted }
 }
 
 // The module `name` names here, if the file uses it.
@@ -188,7 +229,7 @@ fn is_module(cx: Context, locals: List[Str], name: Str) -> Bool {
 
 // Item `name` of module `m`, used from another module: it must be pub.
 fn member(mut st: State, m: Module, name: Str, span: ast.Span) -> Option[ast.Item] {
-    match m.items.find(|i| item_name(i) == name && !is_method(i)) {
+    match m.members.get(name) {
         Some(i) => {
             if !is_public(i) {
                 let d = diag.error("E0402", span, "`{name}` is private to module `{m.name}`").note("mark it `pub fn`, `pub struct` or `pub enum` in {m.path} to export it")
@@ -202,15 +243,7 @@ fn member(mut st: State, m: Module, name: Str, span: ast.Span) -> Option[ast.Ite
 
 // The enum of `m` that has variant `v`.
 fn variant_enum(m: Module, v: Str) -> Option[ast.EnumDecl] {
-    for i in m.items {
-        match i {
-            IEnum(e) if e.variants.any(|x| x.name == v) => {
-                return Some(e)
-            },
-            _ => {},
-        }
-    }
-    None
+    m.variants.get(v)
 }
 
 fn no_member(mut st: State, m: Module, name: Str, span: ast.Span) {
@@ -236,33 +269,32 @@ pub fn ty(mut st: State, cx: Context, seen: List[Str], t: ast.TyExpr) -> ast.TyE
     match t.desc {
         TyName(n, args) => {
             let args = tys(mut st, cx, seen, args)
-            let named = |name: Str| { t with desc: TyName(name, args) }
             match split_qualified(n) {
                 Some((a, b)) => match module_of(cx, a) {
                     Some(m) => {
                         let found = member(mut st, m, b, t.span)
                         match found {
                             Some(IType(alias)) => expand(mut st, cx, seen, m, alias, args, t),
-                            Some(IStruct(_) | IEnum(_) | IIface(_)) => named(qual(m, b)),
+                            Some(IStruct(_) | IEnum(_) | IIface(_)) => named(t, args, qual(m, b)),
                             _ => {
                                 no_member(mut st, m, b, t.span)
-                                named(n)
+                                named(t, args, n)
                             },
                         }
                     },
                     None => {
                         unknown_module(mut st, a, t.span)
-                        named(n)
+                        named(t, args, n)
                     },
                 },
                 None => {
                     if cx.gens.contains(n) {
-                        return named(n)
+                        return named(t, args, n)
                     }
                     match cx.own.get(n) {
                         Some(IType(alias)) => expand(mut st, cx, seen, cx.module, alias, args, t),
-                        Some(IStruct(_) | IEnum(_) | IIface(_)) => named(qual(cx.module, n)),
-                        _ => named(n),
+                        Some(IStruct(_) | IEnum(_) | IIface(_)) => named(t, args, qual(cx.module, n)),
+                        _ => named(t, args, n),
                     }
                 },
             }
@@ -275,6 +307,10 @@ pub fn ty(mut st: State, cx: Context, seen: List[Str], t: ast.TyExpr) -> ast.TyE
         TyMut(x) => { t with desc: TyMut(ty(mut st, cx, seen, x)) },
         TyUnit | TyInt(_) => t,
     }
+}
+
+fn named(t: ast.TyExpr, args: List[ast.TyExpr], name: Str) -> ast.TyExpr {
+    ast.TyExpr { desc: TyName(name, args), span: t.span }
 }
 
 // Alias `alias` of module `m`, used at `t` with `args` (already resolved):
@@ -305,7 +341,7 @@ fn expand(mut st: State, cx: Context, seen: List[Str], m: Module, alias: ast.Ali
         return bad
     }
     let own = if m.name == cx.module.name { cx.own } else { own_items(m.items) }
-    let alias_cx = { cx with module: m, own, gens: alias.generics }
+    let alias_cx = within(cx, m, own, alias.generics)
     let body = ty(mut st, alias_cx, [key] + seen, alias.body)
     let pairs = alias.generics.zip(args)
     // errors about the expanded type point where the alias is used
@@ -1255,7 +1291,7 @@ fn builtin_method_types() -> List[Str] {
 pub fn item(mut st: State, cx: Context, i: ast.Item) -> ast.Item {
     match i {
         IFn(d) => {
-            let cx = { cx with gens: d.generics }
+            let cx = with_gens(cx, d.generics)
             let mut params: List[ast.Param] = []
             for p in d.params {
                 let t = ty(mut st, cx, [], p.ty)
@@ -1282,7 +1318,7 @@ pub fn item(mut st: State, cx: Context, i: ast.Item) -> ast.Item {
             IFn({ d with name, params, bounds: bs, body, ret, foreign })
         },
         IStruct(s) => {
-            let cx = { cx with gens: s.generics }
+            let cx = with_gens(cx, s.generics)
             let foreign = match s.foreign {
                 Some(f) => {
                     let ts = types(mut st, cx, f.types)
@@ -1299,7 +1335,7 @@ pub fn item(mut st: State, cx: Context, i: ast.Item) -> ast.Item {
             IStruct({ s with name: qual(cx.module, s.name), fields, foreign, bounds: bs })
         },
         IIface(f) => {
-            let cx = { cx with gens: f.generics }
+            let cx = with_gens(cx, f.generics)
             let mut methods: List[ast.Method] = []
             for m in f.methods {
                 let ret = opt_ty(mut st, cx, m.ret)
@@ -1313,7 +1349,7 @@ pub fn item(mut st: State, cx: Context, i: ast.Item) -> ast.Item {
             IIface({ f with name: qual(cx.module, f.name), methods })
         },
         IEnum(e) => {
-            let cx = { cx with gens: e.generics }
+            let cx = with_gens(cx, e.generics)
             let bs = bounds(mut st, cx, e.bounds)
             let mut variants: List[ast.Variant] = []
             for v in e.variants {
@@ -1325,7 +1361,7 @@ pub fn item(mut st: State, cx: Context, i: ast.Item) -> ast.Item {
         // expanded where it is used, and kept, expanded, so the checker
         // checks its body even if nothing uses it
         IType(a) => {
-            let cx = { cx with gens: a.generics }
+            let cx = with_gens(cx, a.generics)
             let name = qual(cx.module, a.name)
             let body = ty(mut st, cx, [name], a.body)
             IType({ a with name, body })
