@@ -492,6 +492,11 @@ let run_all cmds =
    are kept. *)
 let object_keep = 1000
 
+(* Precompiled headers, and the headers they were made from: one for the
+   runtime's declarations, and one for each version of a program's own
+   header that was built. *)
+let pch_keep = 40
+
 (* [name] in the cache, made by [make] (given a path to write) unless it is
    there already: the path, or None when it could not be made. Writes go to
    a temporary name first, so a build never sees half a file. *)
@@ -566,8 +571,30 @@ let build_split ?flags ~cflags ~libs ~prefix ~defines ~tmp (shared, pieces) exe 
           None
       end
   in
-  let use_pch = match pch with Some p -> [ "-include-pch"; p ] | None -> [] in
-  let source text = (if pch = None then decls ^ "\n" else "") ^ shared ^ "\n" ^ text in
+  (* With more than one piece, the program's own header too: each piece
+     would parse it again (about 23,000 lines for the compiler itself), so
+     it is precompiled once with the declarations, and kept by its text, so
+     that an edit that leaves the header as it was finds it again. Only
+     where the declarations precompiled, so the compiler is known to load
+     what it writes. *)
+  let program_pch =
+    match (pch, dir, pieces) with
+    | Some _, Some d, _ :: _ :: _ ->
+      let text = decls ^ "\n" ^ shared ^ "\n" in
+      let k = key text (pch_argv "program.h" "program.pch") in
+      let h = Filename.concat d (k ^ ".h") in
+      if Sys.file_exists h || cached_file d (k ^ ".h") (fun out -> write_file out text; true) <> None then
+        cached_file d (k ^ ".pch") (fun out -> run_all [ (pch_argv h out, Filename.concat tmp "program-pch.log") ] = Ok ())
+      else None
+    | _ -> None
+  in
+  let use_pch = match (program_pch, pch) with Some p, _ | None, Some p -> [ "-include-pch"; p ] | None, None -> [] in
+  let source text =
+    match (program_pch, pch) with
+    | Some _, _ -> text
+    | None, Some _ -> shared ^ "\n" ^ text
+    | None, None -> decls ^ "\n" ^ shared ^ "\n" ^ text
+  in
   (* a piece's file is written when it is compiled *)
   let piece_files = List.mapi (fun i _ -> Filename.concat tmp (Printf.sprintf "piece%d.c" i)) pieces in
   match (rt_cached, piece_files) with
@@ -614,7 +641,7 @@ let build_split ?flags ~cflags ~libs ~prefix ~defines ~tmp (shared, pieces) exe 
             List.iter (function (o, Some (key, _, _)) -> copy_file o (Filename.concat d key) | _ -> ()) pieces
           with Sys_error _ | Unix.Unix_error _ -> ())
        | None -> ());
-      Option.iter (fun d -> prune ~ext:"" d cache_keep; prune ~ext:".o" d object_keep) dir;
+      Option.iter (fun d -> prune ~ext:"" d cache_keep; prune ~ext:".o" d object_keep; prune ~ext:".pch" d pch_keep; prune ~ext:".h" d pch_keep) dir;
       Result.map (fun () -> keep_debug_info flags exe)
         (run_cc (link_command ?flags ~libs (rt_obj :: List.map fst pieces) exe))
 

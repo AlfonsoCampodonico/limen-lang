@@ -294,6 +294,14 @@ pub fn prune(self: Setting, fs: Fs, dir: Str) {
     self.prune_by(fs, dir, |n| !n.contains("."), keep())
 }
 
+// Keep the newest precompiled headers and the headers they were made from,
+// as src/native.ml does: the runtime's declarations, and each version of a
+// program's own header that was built.
+fn prune_headers(self: Setting, fs: Fs, dir: Str) {
+    self.prune_by(fs, dir, |n| n.ends_with(".pch") && n.index_of(".") == Some(n.len() - 4), 40)
+    self.prune_by(fs, dir, |n| n.ends_with(".h") && n.index_of(".") == Some(n.len() - 2), 40)
+}
+
 // Keep the newest objects (pieces and the runtime), as src/native.ml does.
 fn prune_objects(self: Setting, fs: Fs, dir: Str) {
     self.prune_by(fs, dir, |n| n.ends_with(".o") && n.index_of(".") == Some(n.len() - 2), 1000)
@@ -925,6 +933,20 @@ fn precompiled(self: Builder, dir: Str, decls: Str, cflags: List[Str], tmp: Str)
     pch
 }
 
+// The program's header `text` (the declarations and its own), precompiled
+// in the cache `dir` and kept by its text: the path, or None when it could
+// not be made.
+fn program_header(self: Builder, dir: Str, text: Str, cflags: List[Str], tmp: Str) -> Option[Str] {
+    let (n, exec) = (self.setting, self.exec)
+    let pch_argv = |h: Str, o: Str| [n.cc()] + self.opt() + cflags + c_flags() + ["-x", "c-header", "-o", o, h]
+    let k = self.cache_key(text, pch_argv("program.h", "program.pch"))
+    let h = paths.concat(dir, k + ".h")
+    if !self.fs.exists(n.in_fs(h)) && self.cached_file(dir, k + ".h", |out| self.write(out, text)).is_none() {
+        return None
+    }
+    self.cached_file(dir, k + ".pch", |out| n.run_cc(exec, pch_argv(h, out)).is_ok())
+}
+
 // Build `exe` from the program's shared header and pieces, with the
 // runtime as an object, as build_split in src/native.ml does. `prefix`
 // goes ahead of the runtime (the TLS defines and core, or nothing),
@@ -948,15 +970,29 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
         Some(d) => self.precompiled(d, decls, cflags, tmp),
         None => None,
     }
-    let use_pch = match pch {
-        Some(p) => ["-include-pch", p],
-        None => [],
+    // With more than one piece, the program's own header too: each piece
+    // would parse it again (about 23,000 lines for the compiler itself), so
+    // it is precompiled once with the declarations, and kept by its text, so
+    // that an edit that leaves the header as it was finds it again. Only
+    // where the declarations precompiled, so the compiler is known to load
+    // what it writes.
+    let program_pch = match (pch, dir) {
+        (Some(_), Some(d)) if pieces.len() > 1 => self.program_header(d, decls + "\n" + shared + "\n", cflags, tmp),
+        _ => None,
     }
-    let head = if pch.is_none() { decls + "\n" } else { "" }
+    let use_pch = match (program_pch, pch) {
+        (Some(p), _) | (None, Some(p)) => ["-include-pch", p],
+        (None, None) => [],
+    }
+    let head = match (program_pch, pch) {
+        (Some(_), _) => "",
+        (None, Some(_)) => shared + "\n",
+        (None, None) => decls + "\n" + shared + "\n",
+    }
     if rt_cached.is_some() && pieces.len() == 1 {
         // one piece, the runtime ready: compile and link in one step
         let f = paths.concat(tmp, "piece0.c")
-        if !self.write(f, head + shared + "\n" + pieces[0]) {
+        if !self.write(f, head + pieces[0]) {
             return Err("limen: cannot write {f}\n")
         }
         return n.run_cc(exec, [n.cc()] + self.opt() + use_pch + cflags + c_flags() + ["-o", exe, f, rt_cached ?? ""] + libs + ["-lm"])
@@ -981,7 +1017,7 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
     // the objects compiled here, and where the cache keeps each
     let mut made: List[(Str, Str)] = []
     for (i, text) in pieces.with_index() {
-        let source = head + shared + "\n" + text
+        let source = head + text
         let key = self.cache_key(source, piece_argv("piece.c", "piece.o")) + ".o"
         match dir {
             Some(d) if fs.exists(n.in_fs(paths.concat(d, key))) => {
@@ -1010,6 +1046,7 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
                 let _ = self.copy(o, paths.concat(d, key))
             }
             n.prune_objects(fs, d)
+            n.prune_headers(fs, d)
         },
         None => {},
     }
