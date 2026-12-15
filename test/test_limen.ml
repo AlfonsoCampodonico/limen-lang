@@ -23,11 +23,9 @@ let ok name cond msg =
 (* Rejected by the parser but within the grammar's documented superset
    (keywords are not excluded from identifiers). *)
 let grammar_superset =
-  [ "tuple-let-refutable"; "select-bad-arm"; "group-until-bad"; "pipe-not-callable"; "pipe-binary-rhs"; "trailing-in-if"; "trailing-in-while";
+  [ "select-bad-arm"; "group-until-bad"; "pipe-not-callable"; "pipe-binary-rhs"; "trailing-in-if"; "trailing-in-while";
     "trailing-in-for"; "trailing-in-match";
     "pattern-two-rests"; "pattern-tuple-named-rest"; "pattern-variant-named-rest"; "pattern-list-two-rests";
-    (* `let (a | b, c) = t` reads as a call of `let` with `a | b` in it *)
-    "pattern-let-or";
     (* a grammar does not count the names of a `@derive` *)
     "derive-name-twice";
     (* a grammar cannot compare a multi-line string's lines with its closing line *)
@@ -15842,7 +15840,7 @@ fn main(root: Root) {
   says "enum-named-prelude" "enum Option {\n    A,\n}\n\nfn main() {}\n" "E0106" "`Option` is a built-in type; name the enum something else";
   says "iface-named-builtin" "interface Str {\n    fn f(self) -> Int\n}\n\nfn main() {}\n" "E0106" "`Str` is a built-in type; name the interface something else";
   says "tuple-assign-note" (main_wrap "    let mut a = 1\n    let mut b = 2\n    let mut c = 3\n    (a, b, c) = (1, 2)") "E0211" "`(a, b, c) = value` must be a tuple of 3 items";
-  says "let-list-hint" (main_wrap "    let xs = [1, 2]\n    let [a, b] = xs") "E0003" "list patterns need `match`";
+  says "let-list-hint" (main_wrap "    let xs = [1, 2]\n    let [a, b] = xs") "E0204" "a `let` whose pattern can fail needs an `else`";
   (* a function type without `-> R` returns nothing, as a declaration without one does *)
   out "fn-type-no-result" "fn twice(f: fn(Int), x: Int) {\n    f(x)\n    f(x)\n}\n\nfn main(root: Root) {\n    twice(|x| root.stdout.print(\"{x}\"), 3)\n}\n" "3\n3\n";
   errs "fn-type-no-result-is-unit" "fn f(g: fn(Int)) -> Int {\n    g(1)\n}\n\nfn main() {}\n" [ "E0201" ];
@@ -16481,7 +16479,7 @@ fn main(root: Root) {
   panics "map-entry-missing" "struct P {\n    x: Int,\n}\n\nfn main() {\n    let mut m = map([(\"a\", P { x: 1 })])\n    m[\"b\"].x = 2\n}\n" "key \"b\" is not in the map";
   errs "map-remove-immutable" (main_wrap "    let m = map([(1, 2)])\n    m.remove(1)") [ "E0205" ];
   errs "tuple-match-not-exhaustive" "fn f(p: (Bool, Bool)) -> Int {\n    match p {\n        (true, _) => 1,\n        (false, true) => 2,\n    }\n}\n\nfn main() {}\n" [ "E0204" ];
-  errs "tuple-let-refutable" "fn main() {\n    let (1, b) = (1, 2)\n}\n" [ "E0003" ];
+  errs "tuple-let-refutable" "fn main() {\n    let (1, b) = (1, 2)\n}\n" [ "E0204" ];
 
   (* ---------- dyn ---------- *)
   out "dyn" (example "dyn.lmn")
@@ -20362,8 +20360,8 @@ fn main(root: Root) {
   errs "pattern-two-rests" "fn f(t: (Int, Int)) -> Int {\n    match t {\n        (.., ..) => 0,\n    }\n}\n" [ "E0003" ];
   errs "pattern-tuple-named-rest" "fn f(t: (Int, Int)) -> Int {\n    match t {\n        (a, ..rest) => a,\n    }\n}\n" [ "E0003" ];
   errs "pattern-variant-named-rest" "fn f(o: Option[Int]) -> Int {\n    match o {\n        Some(..rest) => 0,\n        None => 1,\n    }\n}\n" [ "E0003" ];
-  errs "pattern-let-rest" "fn main() {\n    let (a, ..) = (1, 2)\n}\n" [ "E0003" ];
-  errs "pattern-let-or" "fn main() {\n    let (a | a, b) = (1, 2)\n}\n" [ "E0003" ];
+  errs "pattern-let-rest" "fn main() {\n    let (a, ..) = (1, 2)\n}\n" [];
+  errs "pattern-let-or" "fn main() {\n    let (a | a, b) = (1, 2)\n}\n" [];
   out "list-patterns"
     {|fn describe(xs: List[Int]) -> Str {
     match xs {
@@ -22111,11 +22109,11 @@ fn describe(t: shape.Type) -> Str {
       "Items([Variant(0, []), Variant(1, [Str(\"rex\"), Int(2)]), Variant(2, [Fields([Str(\"ann\"), Int(3)])]), Variant(3, [Items([Fields([Fields([Str(\"ann\"), Int(3)]), Int(1)])])])])\ntrue\nPet(Cat[] | Dog[Str, Int] | Fish[User] | Many[List[Box]])\nOk(Only(Empty {  }))\n";
     out "derive-shape-made"
       (main
-         "    let p = Pair { both: map([(\"a\", 1)]), x: (\"b\", 2), v: Err(\"no\"), f: 1.5 }\n    out.print(\"{round(p, shape.of())}\")\n    out.print(\"{round(None, shape.option(shape.uint8()))} {round((1, true, \\\"x\\\", 2.5), shape.of())}\")\n    let again: shape.Of[List[Pet]] = shape.of()\n    out.print(shape.name(again.ty))\n")
+         "    let p = Pair { both: map([(\"a\", 1)]), x: (\"b\", 2), v: Err(\"no\"), f: 1.5 }\n    out.print(\"{round(p, shape.of())}\")\n    out.print(\"{round(None, shape.option(shape.uint8()))} {round((1, true, \"x\", 2.5), shape.of())}\")\n    let again: shape.Of[List[Pet]] = shape.of()\n    out.print(shape.name(again.ty))\n")
       "Ok(Pair { both: {\"a\": 1}, x: (\"b\", 2), v: Err(\"no\"), f: 1.5 })\nOk(None) Ok((1, true, \"x\", 2.5))\nList[Pet]\n";
     out "derive-shape-refuses"
       (main
-         "    let s: shape.Of[User] = shape.of()\n    let pet: shape.Of[Pet] = shape.of()\n    out.print(\"{(s.from)(shape.Int(1))}\")\n    out.print(\"{(s.from)(shape.Fields([shape.Str(\\\"bo\\\")]))}\")\n    out.print(\"{(s.from)(shape.Fields([shape.Str(\\\"bo\\\"), shape.Bool(true)]))}\")\n    out.print(\"{(pet.from)(shape.Variant(9, []))}\")\n    out.print(\"{(pet.from)(shape.Variant(1, [shape.Str(\\\"x\\\")]))}\")\n    out.print(\"{(shape.int8().from)(shape.Int(300))}\")\n")
+         "    let s: shape.Of[User] = shape.of()\n    let pet: shape.Of[Pet] = shape.of()\n    out.print(\"{(s.from)(shape.Int(1))}\")\n    out.print(\"{(s.from)(shape.Fields([shape.Str(\"bo\")]))}\")\n    out.print(\"{(s.from)(shape.Fields([shape.Str(\"bo\"), shape.Bool(true)]))}\")\n    out.print(\"{(pet.from)(shape.Variant(9, []))}\")\n    out.print(\"{(pet.from)(shape.Variant(1, [shape.Str(\"x\")]))}\")\n    out.print(\"{(shape.int8().from)(shape.Int(300))}\")\n")
       "Err(\"shape: expected fields, found an Int\")\nErr(\"shape: expected 2 fields, found 1\")\nErr(\"shape: expected an Int, found a Bool\")\nErr(\"shape: no variant 9, of 4\")\nErr(\"shape: variant 1 holds 2 values, found 1\")\nErr(\"shape: 300 does not fit in Int8\")\n";
     errs "derive-shape-clean" (main "") [];
     (* a function that takes a shape holds no authority, and what the
