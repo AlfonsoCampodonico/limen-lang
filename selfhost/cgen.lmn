@@ -100,10 +100,14 @@ struct Cg {
     dyns: List[DynBox],
     // types of owned locals, which need a drop-through-pointer function
     cell_tys: List[types.Ty],
+    // the C names of cell_tys, so a new local's type is found in one lookup
+    cell_names: Map[Str, Bool],
     // composite types that need a <CName>_cmp order function
     cmp_tys: List[types.Ty],
     // list types that need <CName>_sort
     sort_tys: List[types.Ty],
+    // the C names of sort_tys
+    sort_names: Map[Str, Bool],
     // composite map key types that need <CName>_hash
     hash_tys: List[types.Ty],
     // `flat`'s answers, worked out once per type when cmp_defs starts
@@ -275,19 +279,6 @@ fn ctype(mut self: Cg, t: types.Ty) -> Str {
         // structs, enums and arrays are C values
         _ => self.cname(t),
     }
-}
-
-// Whether `t` has the C name of one of `ts`: types with the same C name
-// share their generated functions (every closure type is `Clo`).
-fn named_in(mut self: Cg, ts: List[types.Ty], t: types.Ty) -> Bool {
-    for u in ts {
-        let b = self.cname(t)
-        let a = self.cname(u)
-        if a == b {
-            return true
-        }
-    }
-    false
 }
 
 // ---------- literals ----------
@@ -1948,8 +1939,9 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
             match el {
                 TInt | TStr | TFloat => {},
                 _ => {
-                    let known = self.named_in(self.sort_tys, rt)
-                    if !known {
+                    let n = self.cname(rt)
+                    if self.sort_names.get(n).is_none() {
+                        self.sort_names[n] = true
                         self.sort_tys.push(rt)
                     }
                 },
@@ -2199,9 +2191,14 @@ fn vol(self: Cg, v: ir.Var) -> Str {
 }
 
 // Note that owned locals of type `t` need w_dp_<CName>.
+// Types with the same C name share their drop-through-pointer function
+// (every closure type is `Clo`). A map of the names, not a search of
+// cell_tys: that named every type in the list again for each local, which
+// was most of cgen's time on a large program.
 fn add_cell_ty(mut self: Cg, t: types.Ty) {
-    let known = self.named_in(self.cell_tys, t)
-    if !known {
+    let n = self.cname(t)
+    if self.cell_names.get(n).is_none() {
+        self.cell_names[n] = true
         self.cell_tys.push(t)
     }
 }
@@ -3965,8 +3962,10 @@ pub fn program(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime
         chan_tys: [],
         dyns: [],
         cell_tys: [],
+        cell_names: map(),
         cmp_tys: [],
         sort_tys: [],
+        sort_names: map(),
         hash_tys: [],
         flats: map(),
         csyms: [],
