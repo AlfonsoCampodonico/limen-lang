@@ -3023,6 +3023,136 @@ fn main(root: Root) -> Result[(), IoError] {
   in
   out "http-serve-until" ~grants:http_grants until_src until_want;
   check_tsan "http-serve-until" ~grants:http_grants until_src until_want;
+  (* http2's serve_until: told to stop, a connection sends GOAWAY and
+     refuses streams after it, what is under way finishes, the listener
+     closes, and a handler that never ends is cut off after stop_ms; a
+     WebSocket folded with fold_messages_until is closed with 1001 and the
+     client's answer ends it. *)
+  (let src = {v|use http
+use http2
+use websocket
+
+// http2: a request under way finishes, one sent after the stop is refused,
+// a new connection is refused, and the server returns once it is done
+fn h2(root: Root) -> Result[List[Str], IoError] {
+    let clock = root.clock
+    let net = root.net
+    let l = root.listen.on("127.0.0.1:0")?
+    let addr = "127.0.0.1:{l.port()}"
+    let stop: Chan[()] = channel(0)
+    let entered: Chan[()] = channel(0)
+    let gate: Chan[()] = channel(0)
+    let c = http2.connect_plain(net, addr)?
+    let rs = group g {
+        g.go(|| {
+            let r = http2.server(clock).serve_until(l, stop, |r| {
+                if r.path == "/slow" {
+                    entered.send(())
+                    let _ = gate.recv()
+                }
+                http2.text(200, "hi {r.path}")
+            })
+            "served {r}"
+        })
+        g.go(|| match c.get("/slow") {
+            Ok(r) => "slow {r.status} {r.body.to_str()}",
+            Err(e) => "slow {e}",
+        })
+        g.go(|| {
+            entered.recv()
+            stop.close()
+            // the listener is closed, then the connection told
+            let mut fresh = false
+            while !fresh {
+                fresh = net.connect(addr).is_err()
+            }
+            clock.sleep(100)
+            let late = c.get("/late").is_err()
+            gate.close()
+            "late refused {late}, new connection refused {fresh}"
+        })
+    }
+    Ok(rs)
+}
+
+// http2: a handler that never ends is cut off after stop_ms
+fn h2_cut(root: Root) -> Result[List[Str], IoError] {
+    let clock = root.clock
+    let l = root.listen.on("127.0.0.1:0")?
+    let addr = "127.0.0.1:{l.port()}"
+    let stop: Chan[()] = channel(1)
+    let c = http2.connect_plain(root.net, addr)?
+    let s = { http2.server(clock) with stop_ms: 100 }
+    let rs = group g {
+        g.go(|| "cut: served {s.serve_until(l, stop, |r| {
+            stop.send(())
+            clock.sleep(600000)
+            http2.text(200, "late")
+        })}")
+        g.go(|| "cut: request failed {c.get("/").is_err()}")
+    }
+    Ok(rs)
+}
+
+// websocket: told to stop, the server says 1001 and the client answers
+fn ws(root: Root) -> Result[List[Str], IoError] {
+    let clock = root.clock
+    let l = root.listen.on("127.0.0.1:0")?
+    let port = l.port()
+    let stop: Chan[()] = channel(0)
+    let rs = group g {
+        g.go(|| "ws: served {http.server(clock).serve_stream_until(l, stop, |r, conn| {
+            let ws = websocket.accept(r, conn)?
+            let n = websocket.fold_messages_until(ws, stop, 0, |n, m| match m {
+                websocket.Text(t) => {
+                    let _ = ws.send("echo {t}")
+                    n + 1
+                },
+                _ => n,
+            })?
+            root.stdout.print("ws: the server's socket ended after {n} messages")
+            Ok(())
+        })}")
+        g.go(|| {
+            let r = catch(|| {
+                let ws = websocket.connect(root.net, root.rand, "ws://127.0.0.1:{port}/")?
+                ws.send("hi")?
+                websocket.fold_messages(ws, [], |seen, m| {
+                    let mut s = seen
+                    match m {
+                        websocket.Text(t) => {
+                            s.push(t)
+                            stop.close()
+                        },
+                        websocket.Close(code, reason) => s.push("close {code} {reason}"),
+                        _ => (),
+                    }
+                    s
+                })
+            })
+            "ws: the client saw {r}"
+        })
+    }
+    Ok(rs)
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    for line in h2(root)? + h2_cut(root)? + ws(root)? {
+        root.stdout.print(line)
+    }
+    Ok(())
+}
+|v} in
+   let want = "ws: the server's socket ended after 1 messages\n\
+     served Ok(())\n\
+     slow 200 hi /slow\n\
+     late refused true, new connection refused true\n\
+     cut: served Ok(())\n\
+     cut: request failed true\n\
+     ws: served Ok(())\n\
+     ws: the client saw Ok(Ok([\"echo hi\", \"close 1001 going away\"]))\n" in
+   out "h2-ws-serve-until" ~grants:http_grants src want;
+   check_tsan "h2-ws-serve-until" ~grants:http_grants src want);
   (* a status line names the statuses the server itself sends *)
   out "http-reasons" {|use http
 
@@ -11919,6 +12049,107 @@ fn main(root: Root) -> Result[(), IoError] {
      step_down: Ok(()) holder= leading=false\n\
      step_down again: Ok(())\n\
      lead: Err(Failed(\"kube: lease default/op: GET answered 403: leases is forbidden\"))\n";
+  (* list_all reads page by page, and again from the start when a continue
+     token expires; follow lists, watches from the list's version, resumes
+     from the last version seen (a bookmark's too), lists again at a 410,
+     and keeps its cursor across an error, so the next call resumes
+     without listing again. *)
+  out "kube-follow" ~grants:kube_proxy_grants
+    (kube_src {v|
+fn pod(name: Str, version: Str) -> Str {
+    "\{\"kind\":\"Pod\",\"metadata\":\{\"name\":\"{name}\",\"resourceVersion\":\"{version}\"}}"
+}
+
+fn event(kind: Str, name: Str, version: Str) -> Str {
+    "\{\"type\":\"{kind}\",\"object\":{pod(name, version)}}"
+}
+
+fn page(names: List[Str], version: Str, token: Str) -> Str {
+    "\{\"kind\":\"PodList\",\"metadata\":\{\"resourceVersion\":\"{version}\",\"continue\":\"{token}\"},\"items\":[{names.map(|n| pod(n, "1")).join(",")}]}"
+}
+
+fn name_of(o: json.Value) -> Str {
+    o.get("metadata").flat_map(|m| m.get("name")).flat_map(|n| n.as_str()) ?? "?"
+}
+
+fn told(change: kube.Change) -> Str {
+    match change {
+        kube.Listed(items) => "Listed {items.map(name_of)}",
+        kube.Added(o) => "Added {name_of(o)}",
+        kube.Modified(o) => "Modified {name_of(o)}",
+        kube.Deleted(o) => "Deleted {name_of(o)}",
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let k = kube.proxy(root.net, "http://127.0.0.1:{l.port()}")
+    let once = |path: Str, status: Int, body: Str| { route("GET", path, status, body) with uses: 1 }
+    let watch = "/p?labelSelector=x&watch=1&resourceVersion="
+    let got = group g {
+        g.go(|| fake(l, 12, [
+            once("/p?labelSelector=x&limit=2&continue=t1", 200, page(["c"], "10", "")),
+            once("/p?labelSelector=x&limit=2", 200, page(["a", "b"], "10", "t1")),
+            once("/p?labelSelector=x&limit=2", 200, page(["x"], "20", "")),
+            once(watch + "10&", 200, [event("ADDED", "d", "11"), "\{\"type\":\"BOOKMARK\",\"object\":\{\"kind\":\"Pod\",\"metadata\":\{\"resourceVersion\":\"13\"}}}"].join("\n") + "\n"),
+            once(watch + "13&", 200, "\{\"type\":\"ERROR\",\"object\":{status_body(410, "Expired", "too old")}}\n"),
+            once(watch + "20&", 500, status_body(500, "InternalError", "etcd is down")),
+            once(watch + "20&", 200, [event("MODIFIED", "x", "21"), event("DELETED", "y", "22"), event("ADDED", "z", "23")].join("\n") + "\n"),
+            once("/q?limit=1&continue=t", 410, status_body(410, "Expired", "the continue token is too old")),
+            once("/q?limit=1&continue=t", 200, page(["q2"], "5", "")),
+            route("GET", "/q?limit=1", 200, page(["q1"], "5", "t")),
+            route("GET", "/r", 403, status_body(403, "Forbidden", "pods is forbidden")),
+        ], none))
+        g.go(|| {
+            let mut k = k
+            let seen = shared([])
+            let mut c = kube.cursor("/p?labelSelector=x", page: 2)
+            let f = |change: kube.Change| {
+                let _ = seen.update(|xs| xs + [told(change)])
+                match change {
+                    kube.Deleted(_) => false,
+                    _ => true,
+                }
+            }
+            let first = k.follow(mut c, f)
+            let at = c.version()
+            let second = k.follow(mut c, f)
+            let r = [
+                "first: {first} at {at}",
+                "second: {second} at {c.version()}",
+            ] + seen.get() + [
+                show(k.list_all("/q", page: 1)),
+                show(k.list_all("/r")),
+            ]
+            l.close()
+            r.join("\n")
+        })
+    }
+    root.stdout.print(got.join("\n"))
+    Ok(())
+}
+|v})
+    "GET /p?labelSelector=x&limit=2 auth=- accept=application/json type=- body=\n\
+     GET /p?labelSelector=x&limit=2&continue=t1 auth=- accept=application/json type=- body=\n\
+     GET /p?labelSelector=x&watch=1&resourceVersion=10&allowWatchBookmarks=true auth=- accept=application/json type=- body=\n\
+     GET /p?labelSelector=x&watch=1&resourceVersion=13&allowWatchBookmarks=true auth=- accept=application/json type=- body=\n\
+     GET /p?labelSelector=x&limit=2 auth=- accept=application/json type=- body=\n\
+     GET /p?labelSelector=x&watch=1&resourceVersion=20&allowWatchBookmarks=true auth=- accept=application/json type=- body=\n\
+     GET /p?labelSelector=x&watch=1&resourceVersion=20&allowWatchBookmarks=true auth=- accept=application/json type=- body=\n\
+     GET /q?limit=1 auth=- accept=application/json type=- body=\n\
+     GET /q?limit=1&continue=t auth=- accept=application/json type=- body=\n\
+     GET /q?limit=1 auth=- accept=application/json type=- body=\n\
+     GET /q?limit=1&continue=t auth=- accept=application/json type=- body=\n\
+     GET /r?limit=500 auth=- accept=application/json type=- body=\n\
+     first: Err(Failed(\"kube: watch /p?labelSelector=x: 500 etcd is down\")) at 20\n\
+     second: Ok(()) at 22\n\
+     Listed [\"a\", \"b\", \"c\"]\n\
+     Added d\n\
+     Listed [\"x\"]\n\
+     Modified x\n\
+     Deleted y\n\
+     200 {\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"5\",\"continue\":\"\"},\"items\":[{\"kind\":\"Pod\",\"metadata\":{\"name\":\"q1\",\"resourceVersion\":\"1\"}},{\"kind\":\"Pod\",\"metadata\":{\"name\":\"q2\",\"resourceVersion\":\"1\"}}]}\n\
+     403 {\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"pods is forbidden\",\"reason\":\"Forbidden\",\"code\":403}\n";
   out "kube-errors" ~grants:kube_proxy_grants
     (kube_src {v|
 fn main(root: Root) -> Result[(), IoError] {

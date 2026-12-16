@@ -295,6 +295,13 @@ kubeconfig.
   leader renewing every 2 s and exiting after 10 s without a renewal, and
   `test/integration/kind.sh` checks that one leads and the other takes over
   when it stops.
+- Listing and watching (done): `k.list_all`, a list read page by page
+  (`limit` and `continue`, read again when a token expires), and
+  `k.follow` with a `kube.cursor`, which lists, watches from the list's
+  version, resumes each watch from the last version seen and lists again
+  only at a 410, keeping its place across errors, as client-go's reflector
+  does. `examples/site_operator.lmn` follows its four collections with it
+  instead of starting each watch again from now.
 
 ## 0.9: installing and sharing
 
@@ -546,8 +553,11 @@ of it breaks code, so it can land in a 1.x.
   SIGTERM or SIGINT, and `group g until ch.recv()`, which a channel stops
   as a deadline does (`examples/site_operator.lmn`); `serve_until` in
   `http`, which stops accepting and lets requests under way finish
-  (`examples/todo_api.lmn`). Left: the same for `http2`, `grpc` and
-  `websocket`.
+  (`examples/todo_api.lmn`). The same for `http2` and `grpc` (done):
+  `serve_until` and `serve_calls_until`, which send GOAWAY, refuse new
+  streams and let those under way finish, and `grpc.serve_until`; and for
+  `websocket` (done): `fold_messages_until`, which closes with 1001 when
+  told to stop, under `http`'s `serve_stream_until`.
   Left out for now: other signals (`SIGHUP` to read the configuration
   again), which a `signals.on` would give.
 - Modules in directories. `use NAME` finds only `NAME.lmn` beside the

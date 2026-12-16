@@ -1172,12 +1172,15 @@ pub struct Server {
     pub max_body: Int,
     // write `http.panic_line` to stderr when a handler panics
     pub log_panics: Bool,
+    // `serve_until`, from being told to stop to the last connection cut off
+    pub stop_ms: Int,
 }
 
 // The default limits: 60 s idle, 30 s for one wait, 128 requests at once on
-// a connection, bodies of 64 MB, and handler panics written to stderr.
+// a connection, bodies of 64 MB, handler panics written to stderr, and
+// 25 s to stop.
 pub fn server(clock: Clock) -> Server {
-    Server { clock, idle_ms: 60000, wait_ms: 30000, max_streams: 128, max_body: 67108864, log_panics: true }
+    Server { clock, idle_ms: 60000, wait_ms: 30000, max_streams: 128, max_body: 67108864, log_panics: true, stop_ms: 25000 }
 }
 
 // What the functions without a `Server` use: no time limits.
@@ -1266,6 +1269,8 @@ struct Serving {
     // a write failed or ran out of time: the rest would not be whole frames
     broken: Bool,
     error: Str,
+    // told to stop: GOAWAY sent, new streams refused, done once none run
+    stopping: Bool,
     out: List[Bytes],
     wakes: List[Int],
     starts: List[(Int, Request)],
@@ -1279,14 +1284,14 @@ struct Serving {
 // one whose client speaks HTTP/2 from the first byte. No time limits (see
 // `Server`).
 pub fn serve_conn(c: Conn, handler: fn(Request) -> Response) -> Int {
-    run_conn(c, no_limits(), |call| answer(call, handler))
+    run_conn(c, no_limits(), None, |call| answer(call, handler))
 }
 
 // Like `serve_conn`, for handlers that read the request and write the
 // response as they go. A handler that returns an error, panics or does not
 // finish its response resets the stream (INTERNAL_ERROR).
 pub fn serve_calls(c: Conn, handler: fn(Call) -> Result[(), IoError]) -> Int {
-    run_conn(c, no_limits(), handler)
+    run_conn(c, no_limits(), None, handler)
 }
 
 // Accept connections until the listener is closed or fails, serving each
@@ -1297,17 +1302,39 @@ pub fn serve_forever(l: Listener, handler: fn(Request) -> Response) -> IoError {
 
 // `serve_conn` within these limits.
 pub fn serve_conn(self: Server, c: Conn, handler: fn(Request) -> Response) -> Int {
-    run_conn(c, limits_of(self), |call| answer(call, handler))
+    run_conn(c, limits_of(self), None, |call| answer(call, handler))
 }
 
 // `serve_calls` within these limits.
 pub fn serve_calls(self: Server, c: Conn, handler: fn(Call) -> Result[(), IoError]) -> Int {
-    run_conn(c, limits_of(self), handler)
+    run_conn(c, limits_of(self), None, handler)
 }
 
 // `serve_forever` within these limits.
 pub fn serve_forever(self: Server, l: Listener, handler: fn(Request) -> Response) -> IoError {
     http.accept_forever(l, |c| self.serve_conn(c, handler))
+}
+
+// `serve_forever` until `stop` closes: a server that stops cleanly.
+//
+//   let stop = root.signals.stop_requested()
+//   http2.server(root.clock).serve_until(listener, stop, handler)?
+//
+// Then the listener is closed, each connection is sent GOAWAY (NO_ERROR,
+// naming the last stream it took) and refuses streams that start after it
+// (REFUSED_STREAM, which a client may send again elsewhere), requests under
+// way finish, and each connection closes once its last one has. What is
+// left after `stop_ms` is cancelled. Returns once every connection has
+// ended.
+pub fn serve_until(self: Server, l: Listener, stop: Chan[()], handler: fn(Request) -> Response) -> Result[(), IoError] {
+    http.accept_until(l, stop, self.clock, self.stop_ms, |c, told| run_conn(c, limits_of(self), Some(told), |call| answer(call, handler)))
+}
+
+// `serve_until` for handlers that read and write as they go, as
+// `serve_calls`'s do. One whose stream has no end of its own captures `stop`
+// too and ends it there, or is cut off after `stop_ms`.
+pub fn serve_calls_until(self: Server, l: Listener, stop: Chan[()], handler: fn(Call) -> Result[(), IoError]) -> Result[(), IoError] {
+    http.accept_until(l, stop, self.clock, self.stop_ms, |c, told| run_conn(c, limits_of(self), Some(told), handler))
 }
 
 // Read the whole request, then send the handler's response.
@@ -1663,7 +1690,25 @@ fn field_value(v: Str) -> Bool {
 
 // ---------- a connection being served ----------
 
-fn run_conn(c: Conn, limits: Limits, handler: fn(Call) -> Result[(), IoError]) -> Int {
+// The next bytes from `c`, within `left` when the limits have a clock and
+// an idle limit; None once `told` closes, if it does first.
+fn read_until(c: Conn, limits: Limits, left: Int, told: Option[Chan[()]]) -> Result[Option[Str], IoError] {
+    let read = || match limits.clock {
+        Some(k) if limits.idle_ms > 0 => c.read_within(k, left),
+        _ => c.read(),
+    }
+    let stop = told ?? { return read().map(|m| Some(m)) }
+    let mut got: Option[Result[Str, IoError]] = None
+    group g until stop.recv() {
+        got = Some(read())
+    }
+    match got {
+        Some(r) => r.map(|m| Some(m)),
+        None => Ok(None),
+    }
+}
+
+fn run_conn(c: Conn, limits: Limits, told: Option[Chan[()]], handler: fn(Call) -> Result[(), IoError]) -> Int {
     let st: Shared[Serving] = shared(Serving {
         streams: map(),
         max_streams: limits.max_streams,
@@ -1684,6 +1729,7 @@ fn run_conn(c: Conn, limits: Limits, handler: fn(Call) -> Result[(), IoError]) -
         active: now_of(limits),
         broken: false,
         error: "",
+        stopping: false,
         out: [],
         wakes: [],
         starts: [],
@@ -1754,14 +1800,21 @@ fn run_conn(c: Conn, limits: Limits, handler: fn(Call) -> Result[(), IoError]) -
         while open {
             let before = (hub.update)(|s| s)
             let left = if before.running > 0 { limits.idle_ms } else { (before.active + limits.idle_ms - now_of(limits)).max(0) }
-            let got = match limits.clock {
-                Some(k) if limits.idle_ms > 0 => c.read_within(k, left),
-                _ => c.read(),
+            let got = if before.stopping {
+                // look again shortly whether the last stream has ended
+                match limits.clock {
+                    Some(k) => c.read_within(k, stop_poll_ms()),
+                    None => c.read(),
+                }.map(|m| Some(m))
+            } else {
+                read_until(c, limits, left, told)
             }
             let now = now_of(limits)
             let s = match got {
-                Ok(more) if more == "" => (hub.update)(|s| serve_fail(quiet(s), -1, gone())),
-                Ok(more) => (hub.update)(|s| serve_take(s, more.to_bytes())),
+                Ok(None) => (hub.update)(|s| serve_stop(quiet(s))),
+                Ok(Some(more)) if more == "" => (hub.update)(|s| serve_fail(quiet(s), -1, gone())),
+                Err(Failed(m)) if m.starts_with("timed out") && before.stopping => (hub.update)(|s| quiet(s)),
+                Ok(Some(more)) => (hub.update)(|s| serve_take(s, more.to_bytes())),
                 Err(Failed(m)) if m.starts_with("timed out") => (hub.update)(|s| if s.running > 0 || now - s.active < limits.idle_ms {
                     quiet(s)
                 } else {
@@ -1791,6 +1844,9 @@ fn run_conn(c: Conn, limits: Limits, handler: fn(Call) -> Result[(), IoError]) -
                 (hub.wake)(w)
             }
             if s.error != "" || sent.is_err() {
+                open = false
+            }
+            if s.stopping && (hub.update)(|s| s).running == 0 {
                 open = false
             }
         }
@@ -2138,8 +2194,9 @@ fn serve_block(s: Serving, id: Int, block: Bytes, end: Bool) -> Serving {
             return r
         },
     }
-    if r.running >= r.max_streams {
-        // REFUSED_STREAM: safe to send again
+    if r.running >= r.max_streams || r.stopping {
+        // REFUSED_STREAM: safe to send again (after a GOAWAY, on another
+        // connection)
         r.out.push(frame(3, 0, id, u32(7)))
         return r
     }
@@ -2235,6 +2292,22 @@ fn serve_reset(s: Serving, id: Int, code: Int, why: Str) -> Serving {
     }
     r.out.push(frame(3, 0, id, u32(code)))
     r
+}
+
+// Told to stop: GOAWAY with NO_ERROR, naming the last stream taken, so the
+// client sends no more on this connection; streams under way go on.
+fn serve_stop(s: Serving) -> Serving {
+    let mut r = s
+    if !r.stopping && r.error == "" {
+        r.stopping = true
+        r.out.push(frame(7, 0, 0, u32(r.last_id) + u32(0)))
+    }
+    r
+}
+
+// How often a stopping connection looks whether its last stream has ended.
+fn stop_poll_ms() -> Int {
+    50
 }
 
 // A connection error (see `fail`).
