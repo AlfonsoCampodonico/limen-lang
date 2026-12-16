@@ -816,6 +816,313 @@ pub fn watch(mut self: ExecClient, path: Str, resource_version: Str, f: fn(Str) 
     Ok(w)
 }
 
+// ---------- listing and following ----------
+//
+// `list_all` reads a collection page by page. `follow` keeps a program in
+// step with a collection, as client-go's reflector does: it lists it, then
+// watches from the list's version, resuming each watch where the last one
+// ended, and lists again only when that version is too old (410 Gone):
+//
+//   let mut c = kube.cursor("/apis/limen.dev/v1/staticsites")
+//   while true {
+//       match k.follow(mut c, |change| { ...; true }) {
+//           Ok(()) => break,                 // f returned false
+//           Err(e) => clock.sleep(2000),     // the next call resumes
+//       }
+//   }
+
+// `obj` with its member `key` set to `value`, added when it has none.
+fn with_member(obj: json.Value, key: Str, value: json.Value) -> json.Value {
+    match obj {
+        json.Obj(fields) => {
+            let mut out: List[json.Field] = []
+            let mut found = false
+            for f in fields {
+                if f.key == key {
+                    out.push(json.field(key, value))
+                    found = true
+                } else {
+                    out.push(f)
+                }
+            }
+            if !found {
+                out.push(json.field(key, value))
+            }
+            json.Obj(out)
+        },
+        other => other,
+    }
+}
+
+fn list_meta(v: json.Value, key: Str) -> Str {
+    v.get("metadata").flat_map(|m| m.get(key)).flat_map(|s| s.as_str()) ?? ""
+}
+
+// One page of a collection: `path` with `limit` and the `continue` token.
+fn page_path(path: Str, page: Int, token: Str) -> Str {
+    let limited = with_query(path, "limit={page}")
+    if token == "" { limited } else { "{limited}&continue={url.encode(token)}" }
+}
+
+// What the pages of a list came to so far: the first page, with every
+// page's items, or an error status to return as it is.
+enum Pages {
+    Whole(json.Value),
+    Status(Int, json.Value),
+    // the continue token expired (410): start again
+    Expired,
+}
+
+// Add a page's answer to what the pages before it gave.
+fn add_page(sofar: Option[json.Value], items: List[json.Value], code: Int, v: json.Value) -> Pages {
+    if code == 410 && sofar.is_some() {
+        return Expired
+    }
+    if code >= 300 {
+        return Status(code, v)
+    }
+    let mut all = items
+    for item in v.get("items").flat_map(|i| i.as_list()) ?? [] {
+        all.push(item)
+    }
+    let first = sofar ?? v
+    Whole(with_member(first, "items", json.Arr(all)))
+}
+
+// The token for the next page, "" after the last.
+fn next_token(v: json.Value) -> Str {
+    list_meta(v, "continue")
+}
+
+// GET a collection whole, `page` objects at a time (`limit` and
+// `continue`): one answer, the first page's with every page's items and
+// its `metadata.continue` "", its `metadata.resourceVersion` the version
+// the whole list was read at. An error status is returned as it is. When a continue
+// token expires (410) before the last page, the list is read again from the
+// start, up to three times.
+pub fn list_all(mut self: Client, path: Str, page: Int = 500) -> Result[(Int, json.Value), IoError] {
+    let mut tries = 0
+    while true {
+        let mut sofar: Option[json.Value] = None
+        let mut items: List[json.Value] = []
+        let mut token = ""
+        let mut expired = false
+        let mut more = true
+        while more {
+            let (code, v) = self.list(page_path(path, page.max(1), token))?
+            match add_page(sofar, items, code, v) {
+                Status(c, s) => { return Ok((c, s)) },
+                Expired => {
+                    expired = true
+                    more = false
+                },
+                Whole(w) => {
+                    items = w.get("items").flat_map(|i| i.as_list()) ?? []
+                    sofar = Some(w)
+                    token = next_token(v)
+                    more = token != ""
+                },
+            }
+        }
+        if !expired {
+            let whole = sofar ?? json.Obj([])
+            let meta = with_member(whole.get("metadata") ?? json.Obj([]), "continue", json.Str(""))
+            return Ok((200, with_member(whole, "metadata", meta)))
+        }
+        tries = tries + 1
+        if tries >= 3 {
+            return Err(Failed("kube: GET {path}: the list changed faster than it could be read (410 three times)"))
+        }
+    }
+    Err(Failed("kube: GET {path}"))
+}
+
+// What `follow` hands on: the whole collection after a list, then each
+// change to it.
+pub enum Change {
+    // every object, after the first list and after each list again
+    Listed(List[json.Value]),
+    Added(json.Value),
+    Modified(json.Value),
+    Deleted(json.Value),
+}
+
+// Where `follow` is in a collection: its path (with a `labelSelector` or
+// `fieldSelector` if wanted), and the version it has seen up to. The
+// fields are the module's own.
+pub struct Cursor {
+    path: Str,
+    page: Int,
+    version: Str,
+}
+
+// A cursor for the collection at `path`, before its first list. `page` is
+// how many objects each page of a list asks for.
+pub fn cursor(path: Str, page: Int = 500) -> Cursor {
+    Cursor { path, page, version: "" }
+}
+
+// The resourceVersion seen up to, "" before the first list or when the
+// next `follow` must list again.
+pub fn version(self: Cursor) -> Str {
+    self.version
+}
+
+// One line of a watch, as a Change; None for a BOOKMARK or a line that is
+// not one.
+fn change_of(line: Str) -> Option[Change] {
+    let e = json.parse(line) ?? { return None }
+    let object = e.get("object") ?? { return None }
+    match e.get("type").flat_map(|t| t.as_str()) {
+        Some("ADDED") => Some(Added(object)),
+        Some("MODIFIED") => Some(Modified(object)),
+        Some("DELETED") => Some(Deleted(object)),
+        _ => None,
+    }
+}
+
+// The resourceVersion of a change's object.
+fn version_of(change: Change) -> Option[Str] {
+    let object = match change {
+        Added(o) => o,
+        Modified(o) => o,
+        Deleted(o) => o,
+        Listed(_) => { return None },
+    }
+    match list_meta(object, "resourceVersion") {
+        "" => None,
+        v => Some(v),
+    }
+}
+
+// After a list: the Change for its items, or the error for its status, and
+// the version to watch from.
+fn listed(c: Cursor, code: Int, v: json.Value) -> Result[(Change, Str), IoError] {
+    if code >= 300 {
+        let message = status_message(v)
+        return Err(Failed(if message == "" { "kube: GET {c.path}: {code}" } else { "kube: GET {c.path}: {code} {message}" }))
+    }
+    Ok((Listed(v.get("items").flat_map(|i| i.as_list()) ?? []), list_meta(v, "resourceVersion")))
+}
+
+// After a watch ended: Ok(true) to watch again from `w.resource_version`,
+// Ok(false) to list again (410 Gone), or the error for another status.
+fn watched_again(c: Cursor, w: Watch) -> Result[Bool, IoError] {
+    if w.status == 410 {
+        return Ok(false)
+    }
+    if w.status >= 300 {
+        return Err(Failed(if w.message == "" { "kube: watch {c.path}: {w.status}" } else { "kube: watch {c.path}: {w.status} {w.message}" }))
+    }
+    Ok(true)
+}
+
+// Follow the collection at `c`: list it (`list_all`) when `c` has no
+// version, handing `f` a `Listed` with every object, then watch from that
+// version and hand `f` each `Added`, `Modified` and `Deleted` as it
+// arrives. A watch the API server ends is started again from the last
+// version seen, bookmarks included; a version too old (410 Gone) lists
+// again. Returns `Ok` when `f` returns false. A request that fails, or an
+// error status, is an `Err` and leaves `c` where it was, so calling again
+// with it resumes the watch without listing again.
+pub fn follow(mut self: Client, mut c: Cursor, f: fn(Change) -> Bool) -> Result[(), IoError] {
+    let going = shared(true)
+    while true {
+        if c.version == "" {
+            let (code, v) = self.list_all(c.path, c.page)?
+            let (change, version) = listed(c, code, v)?
+            c.version = version
+            if !f(change) {
+                return Ok(())
+            }
+        }
+        // the version of the last event handed on, kept should the watch fail
+        let last = shared(c.version)
+        let w = match self.watch(c.path, c.version, |line| match change_of(line) {
+            Some(change) => {
+                let more = f(change)
+                going.set(more)
+                match version_of(change) {
+                    Some(v) => last.set(v),
+                    None => (),
+                }
+                more
+            },
+            None => true,
+        }) {
+            Ok(w) => w,
+            Err(e) => {
+                c.version = last.get()
+                return Err(e)
+            },
+        }
+        if w.resource_version != "" {
+            c.version = w.resource_version
+        }
+        if !going.get() {
+            return Ok(())
+        }
+        if !watched_again(c, w)? {
+            c.version = ""
+        }
+    }
+    Ok(())
+}
+
+// As for `Client`.
+pub fn list_all(mut self: ExecClient, path: Str, page: Int = 500) -> Result[(Int, json.Value), IoError] {
+    self.fresh()?
+    let r = self.client.list_all(path, page)?
+    if r.0 == 401 && self.again()? {
+        return self.client.list_all(path, page)
+    }
+    Ok(r)
+}
+
+pub fn follow(mut self: ExecClient, mut c: Cursor, f: fn(Change) -> Bool) -> Result[(), IoError] {
+    let going = shared(true)
+    while true {
+        if c.version == "" {
+            let (code, v) = self.list_all(c.path, c.page)?
+            let (change, version) = listed(c, code, v)?
+            c.version = version
+            if !f(change) {
+                return Ok(())
+            }
+        }
+        // the version of the last event handed on, kept should the watch fail
+        let last = shared(c.version)
+        let w = match self.watch(c.path, c.version, |line| match change_of(line) {
+            Some(change) => {
+                let more = f(change)
+                going.set(more)
+                match version_of(change) {
+                    Some(v) => last.set(v),
+                    None => (),
+                }
+                more
+            },
+            None => true,
+        }) {
+            Ok(w) => w,
+            Err(e) => {
+                c.version = last.get()
+                return Err(e)
+            },
+        }
+        if w.resource_version != "" {
+            c.version = w.resource_version
+        }
+        if !going.get() {
+            return Ok(())
+        }
+        if !watched_again(c, w)? {
+            c.version = ""
+        }
+    }
+    Ok(())
+}
+
 // ---------- leader election ----------
 //
 // Replicas of one program take turns through a Lease

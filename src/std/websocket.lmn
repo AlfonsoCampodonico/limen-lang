@@ -257,6 +257,35 @@ pub fn fold_messages[T](ws: Socket, init: T, f: fn(T, Message) -> T, max: Int = 
     Ok(acc)
 }
 
+// `fold_messages` for a server that stops cleanly: when `stop` closes (or
+// gives a value), it starts closing with 1001, "going away", and goes on
+// until the other end answers, as it should, or closes the connection. Its
+// answer reaches `f` as `Close`, as any close does.
+//
+//   let stop = root.signals.stop_requested()
+//   http.server(root.clock).serve_stream_until(l, stop, |r, conn| {
+//       let ws = websocket.accept(r, conn)?
+//       let _ = websocket.fold_messages_until(ws, stop, (), |_, m| ...)?
+//       Ok(())
+//   })?
+//
+// One that never answers is cut off after the server's `stop_ms`.
+pub fn fold_messages_until[T](ws: Socket, stop: Chan[()], init: T, f: fn(T, Message) -> T, max: Int = 16_777_216) -> Result[T, IoError] {
+    let done: Chan[()] = channel(0)
+    let mut result: Result[T, IoError] = Err(Failed("websocket: the connection ended"))
+    let _ = group g {
+        g.go(|| select {
+            _s = stop.recv() => {
+                let _ = ws.close(1001, "going away")
+            },
+            _d = done.recv() => (),
+        })
+        result = fold_messages(ws, init, f, max)
+        done.close()
+    }
+    result
+}
+
 struct Frame {
     fin: Bool,
     opcode: Int,
