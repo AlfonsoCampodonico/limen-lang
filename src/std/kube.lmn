@@ -1451,7 +1451,9 @@ pub enum Outcome {
 pub fn work(clock: Clock, keys: Chan[Str], stop: Chan[()], workers: Int, f: fn(Str, Int) -> Outcome, base_ms: Int = 1000, max_ms: Int = 300000) {
     let jobs: Chan[(Str, Int)] = channel(0)
     let results: Chan[(Str, Outcome)] = channel(workers.max(1))
-    let _ = group g {
+    // interleaved: what `f` prints goes out as it happens, since the
+    // workers run for as long as `work` does
+    let _ = group g interleaved {
         let mut w = 0
         while w < workers.max(1) {
             g.go(|| {
