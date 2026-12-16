@@ -302,6 +302,12 @@ kubeconfig.
   only at a 410, keeping its place across errors, as client-go's reflector
   does. `examples/site_operator.lmn` follows its four collections with it
   instead of starting each watch again from now.
+- A work queue (done): `kube.work` takes the keys of what changed on a
+  channel and hands them to worker tasks, a burst as one call, a key to one
+  worker at a time, with exponential backoff for `Retry` and a delay for
+  `RequeueAfter`, as client-go's rate-limited queue and controller-runtime's
+  `Reconcile` do. `examples/site_operator.lmn` syncs one site per call with
+  two workers, instead of a pass over every site for each change.
 
 ## 0.9: installing and sharing
 
