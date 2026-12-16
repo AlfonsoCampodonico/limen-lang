@@ -868,7 +868,7 @@ fn page_path(path: Str, page: Int, token: Str) -> Str {
 // page's items, or an error status to return as it is.
 enum Pages {
     Whole(json.Value),
-    Status(Int, json.Value),
+    BadPage(Int, json.Value),
     // the continue token expired (410): start again
     Expired,
 }
@@ -879,7 +879,7 @@ fn add_page(sofar: Option[json.Value], items: List[json.Value], code: Int, v: js
         return Expired
     }
     if code >= 300 {
-        return Status(code, v)
+        return BadPage(code, v)
     }
     let mut all = items
     for item in v.get("items").flat_map(|i| i.as_list()) ?? [] {
@@ -911,7 +911,7 @@ pub fn list_all(mut self: Client, path: Str, page: Int = 500) -> Result[(Int, js
         while more {
             let (code, v) = self.list(page_path(path, page.max(1), token))?
             match add_page(sofar, items, code, v) {
-                Status(c, s) => { return Ok((c, s)) },
+                BadPage(c, s) => { return Ok((c, s)) },
                 Expired => {
                     expired = true
                     more = false

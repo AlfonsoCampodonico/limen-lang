@@ -57,19 +57,37 @@ pub fn all_stmts(ss: List[ir.Stmt]) -> List[ir.Stmt] {
     collect([], ss)
 }
 
+// Every statement in `ss` and in the blocks inside it, each before what it
+// holds, as a walk in order would give them. It keeps the blocks still to
+// walk in a list of its own, not on the stack: an `else if` chain or a match
+// of many arms nests as deep as it is long.
 fn collect(acc: List[ir.Stmt], ss: List[ir.Stmt]) -> List[ir.Stmt] {
     let mut acc = acc
-    for s in ss {
+    // the blocks under way, the innermost last, and how far each has got
+    let mut blocks: List[List[ir.Stmt]] = [ss]
+    let mut at: List[Int] = [0]
+    while !blocks.is_empty() {
+        let top = blocks.len() - 1
+        let i = at[top]
+        if i >= blocks[top].len() {
+            let _ = blocks.pop()
+            let _ = at.pop()
+            continue
+        }
+        at[top] = i + 1
+        let s = blocks[top][i]
         acc.push(s)
+        // the block walked first goes on last
         match s {
-            If(_, a, b) => {
-                acc = collect(collect(acc, a), b)
+            If(_, a, b) | Guard(_, a, b) => {
+                blocks.push(b)
+                at.push(0)
+                blocks.push(a)
+                at.push(0)
             },
             Loop(b) | Scope(_, b) => {
-                acc = collect(acc, b)
-            },
-            Guard(_, h, b) => {
-                acc = collect(collect(acc, h), b)
+                blocks.push(b)
+                at.push(0)
             },
             _ => {},
         }
@@ -502,7 +520,7 @@ struct Planner {
     clos: Map[Int, Str],
     loops: List[LoopInfo],
     kept: Map[Int, Slot],
-    // the last slot number given, in the whole program
+    // the last slot number given, in this function
     slot: Int,
 }
 

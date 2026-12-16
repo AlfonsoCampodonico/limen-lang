@@ -3413,7 +3413,7 @@ fn main(root: Root) {
   out "fs-swap-race" ~grants:(race_dir "asan") (race_src 3000) "leaks=0\n";
   check_tsan "fs-swap-race" ~grants:(race_dir "tsan") (race_src 3000) "leaks=0\n";
   (* Freeing a long chain takes constant stack: these were freed by recursion,
-     one native frame per link, and a task's 1 MB stack ran out. *)
+     one native frame per link, and a task's stack ran out. *)
   out "drop-long-chain"
     {|struct Node { value: Int, next: Option[Node] }
 struct Tree { kids: List[Tree] }
@@ -3457,7 +3457,7 @@ fn main(root: Root) {
     "[199999, 1, 200000] 299999\n";
   (* Printing, comparing, sharing and dropping (through `dyn`) a value as
      deep as it is long, inside tasks: these recursed once per node, and a
-     task's 1 MB stack ran out. *)
+     task's stack ran out. *)
   out "deep-values"
     {|enum L { Cons(Int, L), Nil }
 struct Tree { kids: List[Tree] }
@@ -3776,7 +3776,7 @@ fn main(root: Root) {
         | Error m -> ok "stack-overflow/native" false m
         | Ok (code, o, e) ->
           ok "stack-overflow/native"
-            (code = 1 && o = "" && String.starts_with ~prefix:"panic: stack overflow\n  --> a task, whose stack is 1024 KB" e)
+            (code = 1 && o = "" && String.starts_with ~prefix:"panic: stack overflow\n  --> a task, whose stack is 8192 KB" e)
             (sprintf "exit %d, stdout %S, stderr %S" code o e));
   (* NUL bytes in paths: refused alike by every operation in both backends
      (C would see a shorter path); reading a directory is an error in both *)
@@ -6213,7 +6213,7 @@ fn main(root: Root) {
 
   (* the JSON edges: a lone surrogate, a duplicate key, nesting past 512 and
      a number past 400 characters are errors, each just inside its limit is
-     not; json.decode reads through the same parser, and a task's 1 MB stack
+     not; json.decode reads through the same parser, and a task's stack
      reaches the nesting limit natively without overflowing *)
   out "json-edges"
     {v|

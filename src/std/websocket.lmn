@@ -190,6 +190,15 @@ fn frame(self: Socket, opcode: Int, payload: Bytes) -> Result[(), IoError] {
 // `f` returned last. A close from the other end is handed to `f` as
 // `Close` and answered. Pings are answered and pongs ignored.
 pub fn fold_messages[T](ws: Socket, init: T, f: fn(T, Message) -> T, max: Int = 16_777_216) -> Result[T, IoError] {
+    fold_frames(ws, None, init, f, max)
+}
+
+// `fold_messages`, and while `stop` is Some, each read also waits for it:
+// when it closes (or gives a value), this task, the one that writes, sends
+// the close (1001) and reads on for the answer. A second task writing the
+// close would collide with a send under way in `f`.
+fn fold_frames[T](ws: Socket, stop: Option[Chan[()]], init: T, f: fn(T, Message) -> T, max: Int) -> Result[T, IoError] {
+    let mut watching = stop
     let mut acc = init
     let mut buf = bytes([])
     let mut at = 0
@@ -242,7 +251,25 @@ pub fn fold_messages[T](ws: Socket, init: T, f: fn(T, Message) -> T, max: Int = 
                 }
             },
             None => {
-                let more = ws.conn.read()?
+                let mut got: Option[Result[Str, IoError]] = None
+                match watching {
+                    Some(stop) => {
+                        let _ = group g until stop.recv() {
+                            got = Some(ws.conn.read())
+                        }
+                    },
+                    None => {
+                        got = Some(ws.conn.read())
+                    },
+                }
+                let more = match got {
+                    Some(r) => r?,
+                    None => {
+                        watching = None
+                        let _ = ws.close(1001, "going away")
+                        continue
+                    },
+                }
                 if more == "" {
                     return Ok(acc)
                 }
@@ -271,19 +298,7 @@ pub fn fold_messages[T](ws: Socket, init: T, f: fn(T, Message) -> T, max: Int = 
 //
 // One that never answers is cut off after the server's `stop_ms`.
 pub fn fold_messages_until[T](ws: Socket, stop: Chan[()], init: T, f: fn(T, Message) -> T, max: Int = 16_777_216) -> Result[T, IoError] {
-    let done: Chan[()] = channel(0)
-    let mut result: Result[T, IoError] = Err(Failed("websocket: the connection ended"))
-    let _ = group g {
-        g.go(|| select {
-            _s = stop.recv() => {
-                let _ = ws.close(1001, "going away")
-            },
-            _d = done.recv() => (),
-        })
-        result = fold_messages(ws, init, f, max)
-        done.close()
-    }
-    result
+    fold_frames(ws, Some(stop), init, f, max)
 }
 
 struct Frame {
