@@ -1855,7 +1855,10 @@ int64_t w_nspinning;
 int64_t w_io_waiters;
 int64_t w_tm_count;
 int w_main_done;
-size_t w_stack_size = 1024 * 1024;
+/* reserved, not committed: a stack takes memory only as deep as it is used.
+   8 MB, as a thread gets, holds a compiler pass over a match of thousands
+   of arms (an `else if` chain as deep as it is long) */
+size_t w_stack_size = (size_t)8 * 1024 * 1024;
 int64_t w_fibers_alive;
 
 /* A fiber may resume on another thread, so the worker is never cached
