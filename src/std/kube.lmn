@@ -655,6 +655,13 @@ pub fn apply(mut self: Client, path: Str, manager: Str, body: json.Value) -> Res
     self.send("PATCH", with_query(path, query), "application/apply-patch+yaml", json.stringify(body))
 }
 
+// Replace the object at `path` with `body`, `manager` owning its fields
+// (PUT). With `metadata.resourceVersion` in `body`, only the version read:
+// a 409 when it has changed since, so read it again and decide again.
+pub fn replace(mut self: Client, path: Str, manager: Str, body: json.Value) -> Result[(Int, json.Value), IoError] {
+    self.send("PUT", with_query(path, "fieldManager={url.encode(manager)}"), "application/json", json.stringify(body))
+}
+
 // A merge patch of the object's status subresource, `PATH/status`.
 pub fn patch_status(mut self: Client, path: Str, body: json.Value) -> Result[(Int, json.Value), IoError] {
     self.send("PATCH", path + "/status", "application/merge-patch+json", json.stringify(body))
@@ -790,6 +797,10 @@ pub fn apply(mut self: ExecClient, path: Str, manager: Str, body: json.Value) ->
     self.send("PATCH", with_query(path, query), "application/apply-patch+yaml", json.stringify(body))
 }
 
+pub fn replace(mut self: ExecClient, path: Str, manager: Str, body: json.Value) -> Result[(Int, json.Value), IoError] {
+    self.send("PUT", with_query(path, "fieldManager={url.encode(manager)}"), "application/json", json.stringify(body))
+}
+
 pub fn patch_status(mut self: ExecClient, path: Str, body: json.Value) -> Result[(Int, json.Value), IoError] {
     self.send("PATCH", path + "/status", "application/merge-patch+json", json.stringify(body))
 }
@@ -803,4 +814,297 @@ pub fn watch(mut self: ExecClient, path: Str, resource_version: Str, f: fn(Str) 
         return self.client.watch(path, resource_version, f)
     }
     Ok(w)
+}
+
+// ---------- leader election ----------
+//
+// Replicas of one program take turns through a Lease
+// (coordination.k8s.io/v1): the one that holds it leads, and renews it
+// before its time is up; when it stops renewing, another takes it over once
+// the lease has run out. A replica calls `lead` every few seconds, a third of
+// the lease's duration or less, and acts only while it returns true:
+//
+//   let mut lease = kube.lease(k.namespace(), "site-operator", pod_name)
+//   while !k.lead(mut lease, clock.now_ms())? {
+//       clock.sleep(2000)
+//   }
+//
+// Whether the holder's time is up is judged by when this replica last saw
+// the Lease change, on its own clock, as client-go does: replicas whose
+// clocks disagree still take over only after the holder has stopped
+// renewing for a whole `duration_ms`. A replica that has just started waits
+// that long before taking over a lease that is held. `step_down` gives the
+// lease up at once, so the next replica need not wait.
+
+// One replica's view of a Lease, from `lease`, which `lead` and `step_down`
+// keep up to date (`mut`). The fields are the module's own.
+pub struct Lease {
+    namespace: Str,
+    name: Str,
+    identity: Str,
+    duration_ms: Int,
+    // the Lease as last read or written: its holder, its resourceVersion,
+    // when the holder got it and how often it has changed hands
+    holder: Str,
+    version: Str,
+    acquired: Str,
+    transitions: Int,
+    // the Lease's spec as last seen, and when it was seen to change, by the
+    // caller's clock (0 before the first read)
+    record: Str,
+    seen_ms: Int,
+    // whether the last `lead` made or renewed it for `identity`
+    holds: Bool,
+}
+
+// The Lease `name` in `namespace`, for the replica `identity` (unique to
+// each replica: in a pod its name, from the downward API). A holder that
+// stops renewing loses the lease `duration_ms` (whole seconds, at least one)
+// after its last renewal was seen.
+pub fn lease(namespace: Str, name: Str, identity: Str, duration_ms: Int = 15000) -> Lease {
+    Lease {
+        namespace,
+        name,
+        identity,
+        duration_ms: if duration_ms < 1000 { 1000 } else { duration_ms / 1000 * 1000 },
+        holder: "",
+        version: "",
+        acquired: "",
+        transitions: 0,
+        record: "",
+        seen_ms: 0,
+        holds: false,
+    }
+}
+
+// The replica this is, as `lease` was given it.
+pub fn identity(self: Lease) -> Str {
+    self.identity
+}
+
+// Who held the lease when it was last read, "" when no one did.
+pub fn holder(self: Lease) -> Str {
+    self.holder
+}
+
+// Whether the last `lead` made or renewed the lease for this replica.
+pub fn leading(self: Lease) -> Bool {
+    self.holds
+}
+
+// How many times the lease has changed hands, as last read.
+pub fn transitions(self: Lease) -> Int {
+    self.transitions
+}
+
+fn collection(self: Lease) -> Str {
+    "/apis/coordination.k8s.io/v1/namespaces/{url.encode(self.namespace)}/leases"
+}
+
+fn lease_path(self: Lease) -> Str {
+    "{self.collection()}/{url.encode(self.name)}"
+}
+
+fn what(self: Lease) -> Str {
+    "kube: lease {self.namespace}/{self.name}"
+}
+
+// The field manager that writes the lease.
+fn lease_manager() -> Str {
+    "limen-leader-election"
+}
+
+// A Lease's times are MicroTime: RFC 3339 with microseconds, in UTC.
+fn micro_time(ms: Int) -> Str {
+    time.format(ms, "%Y-%m-%dT%H:%M:%S.%L000Z")
+}
+
+// The Lease object to write: held by `holder` for `seconds`, renewed at
+// `now_ms`, and `version` the resourceVersion read ("" to create it).
+fn lease_body(self: Lease, holder: Str, seconds: Int, acquired: Str, transitions: Int, now_ms: Int) -> json.Value {
+    let mut meta = [json.field("name", json.Str(self.name)), json.field("namespace", json.Str(self.namespace))]
+    if self.version != "" {
+        meta.push(json.field("resourceVersion", json.Str(self.version)))
+    }
+    json.Obj([
+        json.field("apiVersion", json.Str("coordination.k8s.io/v1")),
+        json.field("kind", json.Str("Lease")),
+        json.field("metadata", json.Obj(meta)),
+        json.field("spec", json.Obj([
+            json.field("holderIdentity", json.Str(holder)),
+            json.field("leaseDurationSeconds", json.Int(seconds)),
+            json.field("acquireTime", json.Str(acquired)),
+            json.field("renewTime", json.Str(micro_time(now_ms))),
+            json.field("leaseTransitions", json.Int(transitions)),
+        ])),
+    ])
+}
+
+fn spec_str(spec: json.Value, key: Str) -> Str {
+    spec.get(key).flat_map(|v| v.as_str()) ?? ""
+}
+
+fn spec_int(spec: json.Value, key: Str) -> Int {
+    spec.get(key).flat_map(|v| v.as_int()) ?? 0
+}
+
+// An error status from the API server, as an `Err` naming the lease.
+fn lease_failed(self: Lease, method: Str, code: Int, v: json.Value) -> IoError {
+    let message = status_message(v)
+    Failed(if message == "" { "{self.what()}: {method} answered {code}" } else { "{self.what()}: {method} answered {code}: {message}" })
+}
+
+// Keep what a read or a write of the Lease gave: `v` is the object.
+fn saw(mut self: Lease, v: json.Value, now_ms: Int) {
+    let spec = v.get("spec") ?? json.Obj([])
+    let record = json.stringify(spec)
+    if record != self.record || self.seen_ms == 0 {
+        self.record = record
+        self.seen_ms = now_ms
+    }
+    self.holder = spec_str(spec, "holderIdentity")
+    self.acquired = spec_str(spec, "acquireTime")
+    self.transitions = spec_int(spec, "leaseTransitions")
+    self.version = v.get("metadata").flat_map(|m| m.get("resourceVersion")).flat_map(|r| r.as_str()) ?? ""
+}
+
+// After reading the Lease (`code`, `v`): the write to make, `POST` to make
+// it or `PUT` to take or renew it, or None when another replica holds it
+// and its time is not up.
+fn next_write(mut self: Lease, code: Int, v: json.Value, now_ms: Int) -> Result[Option[(Str, json.Value)], IoError] {
+    let seconds = self.duration_ms / 1000
+    if code == 404 {
+        self.version = ""
+        let now = micro_time(now_ms)
+        return Ok(Some(("POST", self.lease_body(self.identity, seconds, now, 0, now_ms))))
+    }
+    if code != 200 {
+        return Err(self.lease_failed("GET", code, v))
+    }
+    self.saw(v, now_ms)
+    let spec = v.get("spec") ?? json.Obj([])
+    let held_ms = match spec_int(spec, "leaseDurationSeconds") {
+        0 => self.duration_ms,
+        s => s * 1000,
+    }
+    if self.holder == self.identity {
+        let acquired = if self.acquired == "" { micro_time(now_ms) } else { self.acquired }
+        return Ok(Some(("PUT", self.lease_body(self.identity, seconds, acquired, self.transitions, now_ms))))
+    }
+    if self.holder != "" && now_ms < self.seen_ms + held_ms {
+        return Ok(None)
+    }
+    Ok(Some(("PUT", self.lease_body(self.identity, seconds, micro_time(now_ms), self.transitions + 1, now_ms))))
+}
+
+// After the write: true when it made or renewed the lease; false on a 409,
+// when another replica wrote it first.
+fn wrote(mut self: Lease, method: Str, code: Int, v: json.Value, now_ms: Int) -> Result[Bool, IoError] {
+    if code == 409 {
+        self.holds = false
+        return Ok(false)
+    }
+    if code >= 300 {
+        return Err(self.lease_failed(method, code, v))
+    }
+    self.saw(v, now_ms)
+    self.holds = self.holder == self.identity
+    Ok(self.holds)
+}
+
+// The write that gives the lease up: no holder, for one second, so the
+// next replica takes it at once. None when this replica does not hold it.
+fn release_body(self: Lease, now_ms: Int) -> Option[json.Value] {
+    if !self.holds || self.holder != self.identity {
+        return None
+    }
+    Some(self.lease_body("", 1, micro_time(now_ms), self.transitions, now_ms))
+}
+
+// After giving it up: a 409 or 404 means another replica has it already.
+fn released(mut self: Lease, code: Int, v: json.Value, now_ms: Int) -> Result[(), IoError] {
+    self.holds = false
+    if code == 409 || code == 404 {
+        return Ok(())
+    }
+    if code >= 300 {
+        return Err(self.lease_failed("PUT", code, v))
+    }
+    self.saw(v, now_ms)
+    Ok(())
+}
+
+// Lead: make the Lease when it is not there, renew it when this replica
+// holds it, and take it over when its holder's time is up; `now_ms` is the
+// caller's clock (`clock.now_ms()`). True when this replica holds it now.
+// False when another holds it, or wrote it first (a 409). An error status
+// (a 403 when the service account may not get, create or update leases) is
+// an `Err` naming the lease. A replica that gets `Err` or false while it was
+// leading has lost the lease, or may have: it stops what only the leader
+// does, or exits.
+pub fn lead(mut self: Client, mut lease: Lease, now_ms: Int) -> Result[Bool, IoError] {
+    let (code, v) = self.get(lease.lease_path())?
+    match lease.next_write(code, v, now_ms)? {
+        None => {
+            lease.holds = false
+            Ok(false)
+        },
+        Some((method, body)) => {
+            let (c, got) = if method == "POST" {
+                self.create(lease.collection(), lease_manager(), body)?
+            } else {
+                self.replace(lease.lease_path(), lease_manager(), body)?
+            }
+            lease.wrote(method, c, got, now_ms)
+        },
+    }
+}
+
+// Give the lease up, when this replica holds it: it leaves the Lease with
+// no holder, so another replica takes it at its next `lead` instead of
+// after `duration_ms`. Call it when stopping, once the leader's work has
+// stopped.
+pub fn step_down(mut self: Client, mut lease: Lease, now_ms: Int) -> Result[(), IoError] {
+    match lease.release_body(now_ms) {
+        None => {
+            lease.holds = false
+            Ok(())
+        },
+        Some(body) => {
+            let (code, v) = self.replace(lease.lease_path(), lease_manager(), body)?
+            lease.released(code, v, now_ms)
+        },
+    }
+}
+
+// As for `Client`.
+pub fn lead(mut self: ExecClient, mut lease: Lease, now_ms: Int) -> Result[Bool, IoError] {
+    let (code, v) = self.get(lease.lease_path())?
+    match lease.next_write(code, v, now_ms)? {
+        None => {
+            lease.holds = false
+            Ok(false)
+        },
+        Some((method, body)) => {
+            let (c, got) = if method == "POST" {
+                self.create(lease.collection(), lease_manager(), body)?
+            } else {
+                self.replace(lease.lease_path(), lease_manager(), body)?
+            }
+            lease.wrote(method, c, got, now_ms)
+        },
+    }
+}
+
+pub fn step_down(mut self: ExecClient, mut lease: Lease, now_ms: Int) -> Result[(), IoError] {
+    match lease.release_body(now_ms) {
+        None => {
+            lease.holds = false
+            Ok(())
+        },
+        Some(body) => {
+            let (code, v) = self.replace(lease.lease_path(), lease_manager(), body)?
+            lease.released(code, v, now_ms)
+        },
+    }
 }

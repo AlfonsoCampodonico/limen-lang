@@ -11834,6 +11834,91 @@ fn main(root: Root) -> Result[(), IoError] {
      200 {\"kind\":\"Status\"}\n\
      409 {\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"uid\",\"reason\":\"Conflict\",\"code\":409}\n\
      409 {\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"uid\",\"reason\":\"Conflict\",\"code\":409}\n";
+  (* leader election: a Lease made when it is not there, renewed by its
+     holder, left to another holder until it has gone its duration unseen
+     to change, taken over then (a 409 when another replica wrote first),
+     and given up; an error status is an Err naming the lease. `replace` is
+     a PUT carrying the field manager. *)
+  out "kube-lease" ~grants:kube_proxy_grants
+    (kube_src {v|
+fn held(holder: Str, version: Str, transitions: Int) -> Str {
+    "\{\"kind\":\"Lease\",\"metadata\":\{\"name\":\"op\",\"resourceVersion\":\"{version}\"},\"spec\":\{\"holderIdentity\":\"{holder}\",\"leaseDurationSeconds\":15,\"acquireTime\":\"2026-01-01T00:00:00.000000Z\",\"renewTime\":\"2026-01-01T00:00:0{version}.000000Z\",\"leaseTransitions\":{transitions}}}"
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let mut k = kube.proxy(root.net, "http://127.0.0.1:{l.port()}")
+    let leases = "/apis/coordination.k8s.io/v1/namespaces/default/leases"
+    let once = |method: Str, status: Int, body: Str| { route(method, leases, status, body) with uses: 1 }
+    let got = group g {
+        g.go(|| fake(l, 17, [
+            route("PUT", "/api/v1/namespaces/default/configmaps/x", 200, "\{\"kind\":\"ConfigMap\"}"),
+            once("GET", 404, status_body(404, "NotFound", "not found")),
+            once("POST", 201, held("a", "1", 0)),
+            once("GET", 200, held("a", "1", 0)),
+            once("PUT", 200, held("a", "2", 0)),
+            once("GET", 200, held("b", "3", 1)),
+            once("GET", 200, held("b", "3", 1)),
+            once("GET", 200, held("b", "3", 1)),
+            once("PUT", 409, status_body(409, "Conflict", "the object has been modified")),
+            once("GET", 200, held("b", "3", 1)),
+            once("PUT", 200, held("a", "6", 2)),
+            once("GET", 200, held("a", "6", 2)),
+            once("PUT", 409, status_body(409, "Conflict", "the object has been modified")),
+            once("GET", 200, held("a", "7", 2)),
+            once("PUT", 200, held("a", "8", 2)),
+            once("PUT", 200, held("", "9", 2)),
+            route("GET", leases, 403, status_body(403, "Forbidden", "leases is forbidden")),
+        ], none))
+        g.go(|| {
+            let mut k = k
+            let mut said = [show(k.replace("/api/v1/namespaces/default/configmaps/x?dryRun=All", "my op", json.Obj([])))]
+            let mut lease = kube.lease(k.namespace(), "op", "a")
+            let t0 = 1767225600000
+            for dt in [0, 2000, 4000, 18999, 19000, 21000, 21500, 22000] {
+                let r = k.lead(mut lease, t0 + dt)
+                said.push("lead at +{dt}: {r} holder={lease.holder()} leading={lease.leading()} transitions={lease.transitions()}")
+            }
+            said.push("step_down: {k.step_down(mut lease, t0 + 22500)} holder={lease.holder()} leading={lease.leading()}")
+            said.push("step_down again: {k.step_down(mut lease, t0 + 23000)}")
+            said.push("lead: {k.lead(mut lease, t0 + 24000)}")
+            l.close()
+            said.join("\n")
+        })
+    }
+    root.stdout.print(got.join("\n"))
+    Ok(())
+}
+|v})
+    "PUT /api/v1/namespaces/default/configmaps/x?dryRun=All&fieldManager=my%20op auth=- accept=application/json type=application/json body={}\n\
+     GET /apis/coordination.k8s.io/v1/namespaces/default/leases/op auth=- accept=application/json type=- body=\n\
+     POST /apis/coordination.k8s.io/v1/namespaces/default/leases?fieldManager=limen-leader-election auth=- accept=application/json type=application/json body={\"apiVersion\":\"coordination.k8s.io/v1\",\"kind\":\"Lease\",\"metadata\":{\"name\":\"op\",\"namespace\":\"default\"},\"spec\":{\"holderIdentity\":\"a\",\"leaseDurationSeconds\":15,\"acquireTime\":\"2026-01-01T00:00:00.000000Z\",\"renewTime\":\"2026-01-01T00:00:00.000000Z\",\"leaseTransitions\":0}}\n\
+     GET /apis/coordination.k8s.io/v1/namespaces/default/leases/op auth=- accept=application/json type=- body=\n\
+     PUT /apis/coordination.k8s.io/v1/namespaces/default/leases/op?fieldManager=limen-leader-election auth=- accept=application/json type=application/json body={\"apiVersion\":\"coordination.k8s.io/v1\",\"kind\":\"Lease\",\"metadata\":{\"name\":\"op\",\"namespace\":\"default\",\"resourceVersion\":\"1\"},\"spec\":{\"holderIdentity\":\"a\",\"leaseDurationSeconds\":15,\"acquireTime\":\"2026-01-01T00:00:00.000000Z\",\"renewTime\":\"2026-01-01T00:00:02.000000Z\",\"leaseTransitions\":0}}\n\
+     GET /apis/coordination.k8s.io/v1/namespaces/default/leases/op auth=- accept=application/json type=- body=\n\
+     GET /apis/coordination.k8s.io/v1/namespaces/default/leases/op auth=- accept=application/json type=- body=\n\
+     GET /apis/coordination.k8s.io/v1/namespaces/default/leases/op auth=- accept=application/json type=- body=\n\
+     PUT /apis/coordination.k8s.io/v1/namespaces/default/leases/op?fieldManager=limen-leader-election auth=- accept=application/json type=application/json body={\"apiVersion\":\"coordination.k8s.io/v1\",\"kind\":\"Lease\",\"metadata\":{\"name\":\"op\",\"namespace\":\"default\",\"resourceVersion\":\"3\"},\"spec\":{\"holderIdentity\":\"a\",\"leaseDurationSeconds\":15,\"acquireTime\":\"2026-01-01T00:00:19.000000Z\",\"renewTime\":\"2026-01-01T00:00:19.000000Z\",\"leaseTransitions\":2}}\n\
+     GET /apis/coordination.k8s.io/v1/namespaces/default/leases/op auth=- accept=application/json type=- body=\n\
+     PUT /apis/coordination.k8s.io/v1/namespaces/default/leases/op?fieldManager=limen-leader-election auth=- accept=application/json type=application/json body={\"apiVersion\":\"coordination.k8s.io/v1\",\"kind\":\"Lease\",\"metadata\":{\"name\":\"op\",\"namespace\":\"default\",\"resourceVersion\":\"3\"},\"spec\":{\"holderIdentity\":\"a\",\"leaseDurationSeconds\":15,\"acquireTime\":\"2026-01-01T00:00:21.000000Z\",\"renewTime\":\"2026-01-01T00:00:21.000000Z\",\"leaseTransitions\":2}}\n\
+     GET /apis/coordination.k8s.io/v1/namespaces/default/leases/op auth=- accept=application/json type=- body=\n\
+     PUT /apis/coordination.k8s.io/v1/namespaces/default/leases/op?fieldManager=limen-leader-election auth=- accept=application/json type=application/json body={\"apiVersion\":\"coordination.k8s.io/v1\",\"kind\":\"Lease\",\"metadata\":{\"name\":\"op\",\"namespace\":\"default\",\"resourceVersion\":\"6\"},\"spec\":{\"holderIdentity\":\"a\",\"leaseDurationSeconds\":15,\"acquireTime\":\"2026-01-01T00:00:00.000000Z\",\"renewTime\":\"2026-01-01T00:00:21.500000Z\",\"leaseTransitions\":2}}\n\
+     GET /apis/coordination.k8s.io/v1/namespaces/default/leases/op auth=- accept=application/json type=- body=\n\
+     PUT /apis/coordination.k8s.io/v1/namespaces/default/leases/op?fieldManager=limen-leader-election auth=- accept=application/json type=application/json body={\"apiVersion\":\"coordination.k8s.io/v1\",\"kind\":\"Lease\",\"metadata\":{\"name\":\"op\",\"namespace\":\"default\",\"resourceVersion\":\"7\"},\"spec\":{\"holderIdentity\":\"a\",\"leaseDurationSeconds\":15,\"acquireTime\":\"2026-01-01T00:00:00.000000Z\",\"renewTime\":\"2026-01-01T00:00:22.000000Z\",\"leaseTransitions\":2}}\n\
+     PUT /apis/coordination.k8s.io/v1/namespaces/default/leases/op?fieldManager=limen-leader-election auth=- accept=application/json type=application/json body={\"apiVersion\":\"coordination.k8s.io/v1\",\"kind\":\"Lease\",\"metadata\":{\"name\":\"op\",\"namespace\":\"default\",\"resourceVersion\":\"8\"},\"spec\":{\"holderIdentity\":\"\",\"leaseDurationSeconds\":1,\"acquireTime\":\"2026-01-01T00:00:22.500000Z\",\"renewTime\":\"2026-01-01T00:00:22.500000Z\",\"leaseTransitions\":2}}\n\
+     GET /apis/coordination.k8s.io/v1/namespaces/default/leases/op auth=- accept=application/json type=- body=\n\
+     200 {\"kind\":\"ConfigMap\"}\n\
+     lead at +0: Ok(true) holder=a leading=true transitions=0\n\
+     lead at +2000: Ok(true) holder=a leading=true transitions=0\n\
+     lead at +4000: Ok(false) holder=b leading=false transitions=1\n\
+     lead at +18999: Ok(false) holder=b leading=false transitions=1\n\
+     lead at +19000: Ok(false) holder=b leading=false transitions=1\n\
+     lead at +21000: Ok(true) holder=a leading=true transitions=2\n\
+     lead at +21500: Ok(false) holder=a leading=false transitions=2\n\
+     lead at +22000: Ok(true) holder=a leading=true transitions=2\n\
+     step_down: Ok(()) holder= leading=false\n\
+     step_down again: Ok(())\n\
+     lead: Err(Failed(\"kube: lease default/op: GET answered 403: leases is forbidden\"))\n";
   out "kube-errors" ~grants:kube_proxy_grants
     (kube_src {v|
 fn main(root: Root) -> Result[(), IoError] {
@@ -23205,6 +23290,8 @@ operator.yaml: Namespace limen-system
 operator.yaml: ServiceAccount site-operator
 operator.yaml: ClusterRole limen-site-operator
 operator.yaml: ClusterRoleBinding limen-site-operator
+operator.yaml: Role site-operator-lease
+operator.yaml: RoleBinding site-operator-lease
 operator.yaml: Deployment site-operator
 staticsite-crd.yaml: CustomResourceDefinition staticsites.limen.dev
 Int(1) Seq([Str("site")])
