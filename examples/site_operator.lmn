@@ -25,6 +25,13 @@
 //   kubectl apply -f examples/k8s/staticsite-crd.yaml -f examples/k8s/operator.yaml
 //   kubectl apply -f examples/k8s/hello-site.yaml
 //
+// It runs there as two replicas, and only the one holding the Lease
+// limen-system/site-operator acts: with POD_NAME set (from the downward
+// API) it waits to lead, renews the lease every 2 s while it does, gives it
+// up when stopped so the other replica takes over at once, and exits with
+// an error if it cannot renew it for 10 s, before the other could take
+// over, so Kubernetes starts it again as the follower.
+//
 // (test/integration/kind.sh does that and checks the result.) Outside the
 // cluster, with KUBERNETES_SERVICE_HOST not set, it reads the kubeconfig's
 // current context, granted the kubeconfig's directory read-only and the
@@ -464,14 +471,35 @@ fn main(root: Root) -> Result[(), IoError] {
         return Ok(())
     }
     log("watching StaticSites through {through}")
-    let events: Chan[Str] = channel(64)
     // closes at the first SIGTERM (how Kubernetes stops a pod) or SIGINT
     let stop = root.signals.stop_requested()
+    // with POD_NAME set (from the downward API, in examples/k8s/operator.yaml)
+    // it may run as several replicas, and only the one holding the lease acts
+    match root.env.get("POD_NAME") {
+        None => operate(log, k, stop, clock),
+        Some(pod) => {
+            let lease = kube.lease(k.namespace(), "site-operator", pod)
+            match follow(log, k, lease, stop, clock) {
+                Ok(()) => (),
+                Err(e) => {
+                    log("stopped: {e}")
+                    return Err(Failed(e))
+                },
+            }
+        },
+    }
+    log("stopped")
+    Ok(())
+}
+
+// Watch and reconcile until `quit` closes.
+fn operate(log: Log, k: kube.Client, quit: Chan[()], clock: Clock) {
+    let events: Chan[Str] = channel(64)
     // the watchers run until stopped, so their logs go out as they happen;
     // each task has its own copy of the client
     let _ = group g interleaved {
         g.go(|| {
-            let _ = group w interleaved until stop.recv() {
+            let _ = group w interleaved until quit.recv() {
                 for what in watched() {
                     w.go(|| {
                         let mut mine = k
@@ -482,11 +510,109 @@ fn main(root: Root) -> Result[(), IoError] {
         })
         g.go(|| {
             let mut mine = k
-            reconcile(log, mut mine, events, stop, clock)
+            reconcile(log, mut mine, events, quit, clock)
         })
     }
-    log("stopped")
-    Ok(())
+}
+
+// ---------- leading ----------
+// Replicas take turns through a Lease: one acts, the others wait to take
+// over. The leader renews the lease every `renew_ms`; another replica takes
+// it once it has gone `kube.lease`'s 15 s without a renewal. A leader that
+// cannot renew it for `give_up_ms` stops acting and exits with an error, so
+// Kubernetes starts it again as a follower, before another replica can
+// take over.
+
+fn renew_ms() -> Int {
+    2000
+}
+
+fn give_up_ms() -> Int {
+    10000
+}
+
+// Wait to lead, then operate, renewing the lease, until stopped (Ok, the
+// lease given up) or the lease is lost (Err).
+fn follow(log: Log, client: kube.Client, first: kube.Lease, stop: Chan[()], clock: Clock) -> Result[(), Str] {
+    let mut k = client
+    let mut lease = first
+    log("waiting to lead, as {lease.identity()}")
+    if !wait_to_lead(log, mut k, mut lease, stop, clock) {
+        return Ok(())
+    }
+    log("leading, as {lease.identity()} (the lease has changed hands {lease.transitions()} times)")
+    // closes when stopped or when the lease is lost: the work stops then
+    let quit: Chan[()] = channel(0)
+    let ends = group g interleaved {
+        g.go(|| {
+            let mut mine = k
+            let mut held = lease
+            let lost = keep_leading(log, mut mine, mut held, stop, clock)
+            quit.close()
+            (lost, held)
+        })
+        g.go(|| operate(log, k, quit, clock))
+    }
+    let (lost, held) = ends[0]
+    match lost {
+        Some(why) => Err(why),
+        None => {
+            let mut held = held
+            match k.step_down(mut held, clock.now_ms()) {
+                Ok(()) => log("gave up the lease"),
+                Err(e) => log("could not give up the lease: {e.message()}"),
+            }
+            Ok(())
+        },
+    }
+}
+
+// Try to lead every `renew_ms` until this replica does (true) or `stop`
+// closes (false).
+fn wait_to_lead(log: Log, mut k: kube.Client, mut lease: kube.Lease, stop: Chan[()], clock: Clock) -> Bool {
+    let mut holder = ""
+    while true {
+        match k.lead(mut lease, clock.now_ms()) {
+            Ok(true) => { return true },
+            Ok(false) => {
+                if lease.holder() != holder {
+                    holder = lease.holder()
+                    log("{holder} leads")
+                }
+            },
+            Err(e) => log("lead: {e.message()}"),
+        }
+        select {
+            clock.after(renew_ms()) => (),
+            stop.recv() => { return false },
+        }
+    }
+    false
+}
+
+// Renew the lease every `renew_ms` until `stop` closes (None) or it is
+// lost (Some, why): another replica took it, or it could not be renewed
+// for `give_up_ms`.
+fn keep_leading(log: Log, mut k: kube.Client, mut lease: kube.Lease, stop: Chan[()], clock: Clock) -> Option[Str] {
+    let mut renewed = clock.now_ms()
+    while true {
+        select {
+            clock.after(renew_ms()) => (),
+            stop.recv() => { return None },
+        }
+        let now = clock.now_ms()
+        match k.lead(mut lease, now) {
+            Ok(true) => { renewed = now },
+            Ok(false) => { return Some("lost the lease to {lease.holder()}") },
+            Err(e) => {
+                log("renewing the lease: {e.message()}")
+                if now - renewed >= give_up_ms() {
+                    return Some("could not renew the lease for {(now - renewed) / 1000} s")
+                }
+            },
+        }
+    }
+    None
 }
 
 // ---------- tests ----------

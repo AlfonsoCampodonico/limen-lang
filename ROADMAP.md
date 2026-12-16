@@ -285,6 +285,16 @@ kubeconfig.
   `Stream`'s and a `ServerCall`'s `send_message` and `recv_message`,
   written by the compiler for each message type as `call` is, beside the
   bytes `send` and `recv`.
+- Leader election, so an operator can run as several replicas and only one
+  acts. Done: `kube.lease` and `k.lead`, which make, renew or take over a
+  coordination.k8s.io/v1 Lease with `replace`, a `PUT` carrying the
+  version read (a 409 when another replica wrote first), judging the
+  holder's time on the caller's clock as client-go does, and `k.step_down`,
+  which gives it up on the way out. `examples/site_operator.lmn` runs as two
+  replicas (`examples/k8s/operator.yaml`, a Role for the one Lease), the
+  leader renewing every 2 s and exiting after 10 s without a renewal, and
+  `test/integration/kind.sh` checks that one leads and the other takes over
+  when it stops.
 
 ## 0.9: installing and sharing
 
