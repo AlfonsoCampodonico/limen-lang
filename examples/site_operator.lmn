@@ -8,12 +8,14 @@
 //
 // and writes status.readyReplicas, status.url and status.message back to
 // the site. It watches the sites and the objects it made, so a change to
-// either is acted on as it happens, and makes a pass over every site then:
-// it applies what should exist with server-side apply, so an object that
-// is already right is not touched and one changed by hand is put back.
-// With nothing happening it makes a pass every minute anyway. Deleting a
-// site deletes its objects: they name the site as their owner, and
-// Kubernetes collects them.
+// either is acted on as it happens: the change names a site, which goes
+// on a work queue (`kube.work`), and a worker syncs that site alone. It
+// applies what should exist with server-side apply, so an object that is
+// already right is not touched and one changed by hand is put back. A
+// burst of changes to one site is one sync, a site is synced by one worker
+// at a time, one that fails is tried again after a backoff, and one in
+// sync is looked at again every minute anyway. Deleting a site deletes its
+// objects: they name the site as their owner, and Kubernetes collects them.
 //
 // It runs in two ways. In the cluster, as a Deployment
 // (examples/k8s/operator.yaml), it reads its service account's token and
@@ -362,21 +364,24 @@ fn pass(log: Log, mut k: kube.Client, seen: Seen) -> Result[Seen, Str] {
 
 // ---------- watching ----------
 
-// A change to a watched collection, as the log shows it: "MODIFIED
-// Deployment default/hello", or after a list "LISTED 3 StaticSites".
-fn change_text(what: Str, change: kube.Change) -> Str {
-    let one = |kind: Str, o: json.Value| {
-        let k = str_at(o, ["kind"]) ?? "?"
-        let ns = str_at(o, ["metadata", "namespace"]) ?? "?"
-        let name = str_at(o, ["metadata", "name"]) ?? "?"
-        "{kind} {k} {ns}/{name}"
+// The sites a change to the collection `what` is about, as "namespace/name":
+// for a StaticSite its own, for an object made for one the site its label
+// names. (The items of a list carry no kind, so the collection says which.)
+fn keys_of(what: Str, change: kube.Change) -> List[Str] {
+    let sites = collection_name(what) == "staticsites"
+    let objects = match change {
+        kube.Listed(items) => items,
+        kube.Added(o) | kube.Modified(o) | kube.Deleted(o) => [o],
     }
-    match change {
-        kube.Listed(items) => "LISTED {items.len()} {collection_name(what)}",
-        kube.Added(o) => one("ADDED", o),
-        kube.Modified(o) => one("MODIFIED", o),
-        kube.Deleted(o) => one("DELETED", o),
+    let mut keys = []
+    for o in objects {
+        let name = if sites { str_at(o, ["metadata", "name"]) } else { str_at(o, ["metadata", "labels", "limen.dev/site"]) }
+        match (str_at(o, ["metadata", "namespace"]), name) {
+            (Some(ns), Some(n)) => keys.push("{ns}/{n}"),
+            _ => (),
+        }
     }
+    keys
 }
 
 // The last segment of a collection's path, without its query: "staticsites".
@@ -396,15 +401,17 @@ fn watched() -> List[Str] {
     ]
 }
 
-// Follow `what` for good (`kube.follow`), sending each change to `events`
-// as it arrives: a list first, then the watch, resumed where it ended. A
-// failed request is tried again after 2 s, from where it was, without
-// listing again; only a version too old lists again.
-fn watch(log: Log, mut k: kube.Client, what: Str, events: Chan[Str], clock: Clock) {
+// Follow `what` for good (`kube.follow`), sending the key of each site a
+// change is about to `keys` as it arrives: a list first, then the watch,
+// resumed where it ended. A failed request is tried again after 2 s, from
+// where it was, without listing again; only a version too old lists again.
+fn watch(log: Log, mut k: kube.Client, what: Str, keys: Chan[Str], clock: Clock) {
     let mut c = kube.cursor(what)
     while true {
         let r = k.follow(mut c, |change| {
-            events.send(change_text(what, change))
+            for key in keys_of(what, change) {
+                keys.send(key)
+            }
             true
         })
         match r {
@@ -417,37 +424,56 @@ fn watch(log: Log, mut k: kube.Client, what: Str, events: Chan[Str], clock: Cloc
     }
 }
 
-// Wait for events, then make a pass. Events come in bursts (a rollout
-// changes a Deployment several times), so it takes all that are waiting
-// and makes one pass for them. Most passes find nothing to do and say
-// nothing. It returns once `stop` closes, between two passes, so a pass
-// under way then is finished.
-fn reconcile(log: Log, mut k: kube.Client, events: Chan[Str], stop: Chan[()], clock: Clock) {
-    let mut seen = map()
-    while true {
-        let first = select {
-            e = events.recv() => e ?? "closed",
-            clock.after(60000) => "resync",
-            stop.recv() => { return },
-        }
-        let mut more = 0
-        let mut waiting = true
-        while waiting {
-            waiting = select {
-                e = events.recv() => e != None,
-                _ => false,
+// How often a site in sync is looked at again, should a change go unseen.
+fn resync_ms() -> Int {
+    60000
+}
+
+// The site `key` names, synced: None if it is gone.
+fn sync_key(log: Log, mut k: kube.Client, key: Str, seen: Seen) -> Result[Option[Seen], Str] {
+    let parts = key.split("/")
+    let path = "/apis/limen.dev/v1/namespaces/{parts[0]}/staticsites/{parts[1]}"
+    let r = k.get(path)
+    match r {
+        Ok((404, _)) => { return Ok(None) },
+        _ => (),
+    }
+    let (_, item) = call("GET", path, r)?
+    let s = parse_site(item)?
+    Ok(Some(sync(log, mut k, s, seen)?))
+}
+
+// Reconcile one site, as `kube.work` asks: in sync, it is looked at again
+// in a minute; failing, again after a backoff (1 s, doubling to 5 min);
+// gone, it is forgotten (Kubernetes removes its objects, which it owns).
+fn reconcile(log: Log, mut k: kube.Client, key: Str, retries: Int, seen: Shared[Seen]) -> kube.Outcome {
+    let site = "StaticSite {key}"
+    match sync_key(log, mut k, key, seen.get()) {
+        Ok(None) => {
+            if seen.get().contains(site) {
+                log("{key}: deleted; Kubernetes removes its objects")
             }
-            if waiting {
-                more = more + 1
-            }
-        }
-        // what the pass does is logged with the event that led to it
-        let after = if more > 0 { "{first}, and {more} more" } else { first }
-        let said = |line: Str| log("{line}  (after {after})")
-        match pass(said, mut k, seen) {
-            Ok(next) => { seen = next },
-            Err(e) => log("pass failed, trying again: {e}"),
-        }
+            let _ = seen.update(|m| {
+                let mut left = m
+                left.remove(site)
+                left
+            })
+            kube.Synced
+        },
+        Ok(Some(now)) => {
+            let _ = seen.update(|m| {
+                let mut all = m
+                for (key, v) in now.entries() {
+                    all[key] = v
+                }
+                all
+            })
+            kube.RequeueAfter(resync_ms())
+        },
+        Err(e) => {
+            log("{key}: failed, retry {retries + 1}: {e}")
+            kube.Retry
+        },
     }
 }
 
@@ -493,9 +519,12 @@ fn main(root: Root) -> Result[(), IoError] {
     Ok(())
 }
 
-// Watch and reconcile until `quit` closes.
+// Watch and reconcile until `quit` closes: the watchers send the key of
+// each site a change is about, and `kube.work` hands them to two workers,
+// a key to one worker at a time, a burst of changes as one.
 fn operate(log: Log, k: kube.Client, quit: Chan[()], clock: Clock) {
-    let events: Chan[Str] = channel(64)
+    let keys: Chan[Str] = channel(256)
+    let seen: Shared[Seen] = shared(map())
     // the watchers run until stopped, so their logs go out as they happen;
     // each task has its own copy of the client
     let _ = group g interleaved {
@@ -504,15 +533,15 @@ fn operate(log: Log, k: kube.Client, quit: Chan[()], clock: Clock) {
                 for what in watched() {
                     w.go(|| {
                         let mut mine = k
-                        watch(log, mut mine, what, events, clock)
+                        watch(log, mut mine, what, keys, clock)
                     })
                 }
             }
         })
-        g.go(|| {
+        g.go(|| kube.work(clock, keys, quit, 2, |key, retries| {
             let mut mine = k
-            reconcile(log, mut mine, events, quit, clock)
-        })
+            reconcile(log, mut mine, key, retries, seen)
+        }))
     }
 }
 
@@ -738,13 +767,13 @@ test "version prefers the generation" {
     assert_eq(meta_of("Deployment hello", obj([("metadata", num(1))])), Err("Deployment hello: expected an object, found a number"))
 }
 
-test "watch changes" for (change, said) in [
-    (kube.Added(obj([("kind", str("StaticSite")), ("metadata", obj([("name", str("hello")), ("namespace", str("web"))]))])), "ADDED StaticSite web/hello"),
-    (kube.Deleted(obj([("kind", str("Service"))])), "DELETED Service ?/?"),
-    (kube.Modified(obj([("kind", str("Deployment")), ("metadata", obj([("name", str("hello")), ("namespace", str("default"))]))])), "MODIFIED Deployment default/hello"),
-    (kube.Listed([obj([]), obj([])]), "LISTED 2 deployments"),
+test "keys of changes" for (what, change, keys) in [
+    ("/apis/limen.dev/v1/staticsites", kube.Added(obj([("metadata", obj([("name", str("hello")), ("namespace", str("web"))]))])), ["web/hello"]),
+    ("/apis/apps/v1/deployments?labelSelector=x", kube.Modified(obj([("metadata", obj([("name", str("hello")), ("namespace", str("default")), ("labels", obj([("limen.dev/site", str("hello"))]))]))])), ["default/hello"]),
+    ("/api/v1/services?labelSelector=x", kube.Deleted(obj([("metadata", obj([("name", str("x")), ("namespace", str("default"))]))])), []),
+    ("/apis/limen.dev/v1/staticsites", kube.Listed([obj([("metadata", obj([("name", str("a")), ("namespace", str("d"))]))]), obj([("metadata", obj([("name", str("b")), ("namespace", str("d"))]))])]), ["d/a", "d/b"]),
 ] {
-    assert_eq(change_text("/apis/apps/v1/deployments?labelSelector=x", change), said)
+    assert_eq(keys_of(what, change), keys)
 }
 
 // the answers `call` gets from the client, faked

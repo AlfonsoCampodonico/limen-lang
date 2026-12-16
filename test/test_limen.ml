@@ -12150,6 +12150,101 @@ fn main(root: Root) -> Result[(), IoError] {
      Deleted y\n\
      200 {\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"5\",\"continue\":\"\"},\"items\":[{\"kind\":\"Pod\",\"metadata\":{\"name\":\"q1\",\"resourceVersion\":\"1\"}},{\"kind\":\"Pod\",\"metadata\":{\"name\":\"q2\",\"resourceVersion\":\"1\"}}]}\n\
      403 {\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"pods is forbidden\",\"reason\":\"Forbidden\",\"code\":403}\n";
+  (* kube.work: a burst is one call per key, retries back off (10, 20, 40
+     ms), a requeue comes back after its delay, a key that arrives while a
+     worker has it goes again after, on one worker at a time, and stop lets
+     the call under way end *)
+  (let src = {v|use kube
+
+// a and b come in a burst, once each; a fails three times, waiting 10, 20
+// and 40 ms; b asks to come back after 30 ms
+fn burst(clock: Clock) -> List[Str] {
+    let keys: Chan[Str] = channel(16)
+    let stop: Chan[()] = channel(0)
+    let calls: Shared[List[Str]] = shared([])
+    for k in ["a", "b", "a", "a", "b"] {
+        keys.send(k)
+    }
+    keys.close()
+    let t0 = clock.now_ms()
+    kube.work(clock, keys, stop, 2, |key, retries| {
+        let _ = calls.update(|c| c + ["{key}#{retries}"])
+        if key == "a" && retries < 3 {
+            kube.Retry
+        } else if key == "b" && !calls.get().contains("b again") {
+            let _ = calls.update(|c| c + ["b again"])
+            kube.RequeueAfter(30)
+        } else {
+            kube.Synced
+        }
+    }, 10, 40)
+    let got = calls.get().filter(|c| c != "b again")
+    [
+        "a: {got.filter(|c| c.starts_with("a")).join(" ")}",
+        "b: {got.filter(|c| c.starts_with("b")).join(" ")}",
+        "at least 70 ms: {clock.now_ms() - t0 >= 70}",
+    ]
+}
+
+// c arrives again while a worker has it: it goes again once that call
+// ends, never on two workers at once, though there are four
+fn again(clock: Clock) -> List[Str] {
+    let keys: Chan[Str] = channel(16)
+    let stop: Chan[()] = channel(0)
+    let calls = atomic(0)
+    let busy = atomic(0)
+    let most = atomic(0)
+    keys.send("c")
+    kube.work(clock, keys, stop, 4, |key, _| {
+        let now = busy.add(1)
+        if now > most.get() {
+            most.set(now)
+        }
+        let n = calls.add(1)
+        if n == 1 {
+            keys.send("c")
+            keys.send("c")
+        } else {
+            keys.close()
+        }
+        clock.sleep(10)
+        let _ = busy.add(-1)
+        kube.Synced
+    })
+    ["c: {calls.get()} calls, at most {most.get()} at once"]
+}
+
+// once stop closes, the call under way ends and work returns; keys that
+// arrive later are left
+fn stopped(clock: Clock) -> List[Str] {
+    let keys: Chan[Str] = channel(16)
+    let stop: Chan[()] = channel(0)
+    let calls: Shared[List[Str]] = shared([])
+    keys.send("d")
+    kube.work(clock, keys, stop, 1, |key, _| {
+        stop.close()
+        keys.send("e")
+        clock.sleep(20)
+        let _ = calls.update(|c| c + ["{key} finished"])
+        kube.Retry
+    })
+    ["stopped: {calls.get().join(", ")}"]
+}
+
+fn main(root: Root) {
+    for line in burst(root.clock) + again(root.clock) + stopped(root.clock) {
+        root.stdout.print(line)
+    }
+}
+|v} in
+   let want =
+     "a: a#0 a#1 a#2 a#3\n\
+     b: b#0 b#0\n\
+     at least 70 ms: true\n\
+     c: 2 calls, at most 1 at once\n\
+     stopped: d finished\n" in
+   out "kube-work" src want;
+   check_tsan "kube-work" src want);
   out "kube-errors" ~grants:kube_proxy_grants
     (kube_src {v|
 fn main(root: Root) -> Result[(), IoError] {

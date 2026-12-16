@@ -81,8 +81,8 @@ echo "kind: $leader leads and $follower waits"
 # a status alone could hide a refused request or a restart: the log must
 # show none, and the pod must not have restarted
 log=$(kc -n limen-system logs "$leader" 2>&1) || fail "cannot read the operator's log"
-if printf '%s\n' "$log" | grep -q -e '403' -e 'pass failed'; then
-  fail "the operator's log shows a 403 or a failed pass"
+if printf '%s\n' "$log" | grep -q -e '403' -e 'failed, retry'; then
+  fail "the operator's log shows a 403 or a failed sync"
 fi
 restarts=$(kc -n limen-system get pods -l app.kubernetes.io/name=site-operator \
   -o jsonpath='{range .items[*]}{.status.containerStatuses[*].restartCount}{"\n"}{end}')

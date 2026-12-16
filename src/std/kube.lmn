@@ -1415,3 +1415,166 @@ pub fn step_down(mut self: ExecClient, mut lease: Lease, now_ms: Int) -> Result[
         },
     }
 }
+
+// ---------- work queue ----------
+
+// What reconciling a key came to, as `work`'s `f` says.
+pub enum Outcome {
+    // in sync: its backoff starts over
+    Synced,
+    // it failed: again after a backoff that doubles with each retry
+    Retry,
+    // again after these milliseconds (waiting on something), backoff reset
+    RequeueAfter(Int),
+}
+
+// Reconcile the keys that arrive on `keys` ("namespace/name"), with
+// `workers` tasks calling `f(key, retries)`, as client-go's work queue and
+// controller-runtime do it:
+//
+//   - a key waiting is not taken again: changes in a burst give one call;
+//   - a key under way is given to no other worker; arriving meanwhile, it
+//     waits until that call ends, then goes again;
+//   - `Retry` sends it again after `base_ms`, doubled for each retry since
+//     it last went well, up to `max_ms`; `retries` counts them;
+//   - `RequeueAfter(ms)` sends it again once `ms` have passed.
+//
+// Returns once `stop` closes (or gives a value), after the calls under way
+// end, or once `keys` closes and every key, retries and requeues
+// included, is through.
+//
+//   let keys: Chan[Str] = channel(64)
+//   group g interleaved until stop.recv() {
+//       g.go(|| watch(keys))      // keys.send("default/hello") per change
+//       g.go(|| kube.work(clock, keys, stop, 2, |key, retries| sync(key)))
+//   }
+pub fn work(clock: Clock, keys: Chan[Str], stop: Chan[()], workers: Int, f: fn(Str, Int) -> Outcome, base_ms: Int = 1000, max_ms: Int = 300000) {
+    let jobs: Chan[(Str, Int)] = channel(0)
+    let results: Chan[(Str, Outcome)] = channel(workers.max(1))
+    let _ = group g {
+        let mut w = 0
+        while w < workers.max(1) {
+            g.go(|| {
+                while let Some((key, n)) = jobs.recv() {
+                    results.send((key, f(key, n)))
+                }
+            })
+            w = w + 1
+        }
+        let mut ks = Keys { ready: [], waiting: map(), held: map(), later: [], retries: map() }
+        let mut open = true
+        let mut stopping = false
+        let mut going = true
+        while going {
+            due(mut ks, clock.now_ms())
+            if (stopping || !open && ks.ready.is_empty() && ks.later.is_empty()) && ks.held.is_empty() {
+                going = false
+            } else {
+                let give = !stopping && !ks.ready.is_empty()
+                let head = if give { ks.ready[0] } else { "" }
+                let mut wait = 3600000
+                for (at, _) in ks.later {
+                    wait = wait.min((at - clock.now_ms()).max(0))
+                }
+                select {
+                    r = results.recv() => match r {
+                        Some((key, o)) => finish(mut ks, key, o, clock.now_ms(), base_ms, max_ms),
+                        None => (),
+                    },
+                    // keys waiting come in before any goes out, so a burst is one call
+                    k = keys.recv() if open && !stopping => match k {
+                        Some(key) => put(mut ks, key),
+                        None => { open = false },
+                    },
+                    jobs.send((head, ks.retries.get(head) ?? 0)) if give => take(mut ks, head),
+                    _s = stop.recv() if !stopping => { stopping = true },
+                    clock.after(wait) => (),
+                }
+            }
+        }
+        jobs.close()
+    }
+}
+
+// The delay before retry number `n` (0 for the first).
+fn backoff_ms(base_ms: Int, max_ms: Int, n: Int) -> Int {
+    let mut ms = base_ms
+    let mut i = 0
+    while i < n && ms < max_ms {
+        ms = ms * 2
+        i = i + 1
+    }
+    ms.min(max_ms)
+}
+
+// What `work` holds.
+struct Keys {
+    // in order, each once
+    ready: List[Str],
+    waiting: Map[Str, Bool],
+    // under way, and whether it arrived again meanwhile
+    held: Map[Str, Bool],
+    // to send again later: when, and which
+    later: List[(Int, Str)],
+    retries: Map[Str, Int],
+}
+
+fn put(mut ks: Keys, key: Str) {
+    if ks.held.contains(key) {
+        ks.held[key] = true
+    } else if !ks.waiting.contains(key) {
+        ks.waiting[key] = true
+        ks.ready.push(key)
+    }
+}
+
+// Move what is due from `later` to `ready`.
+fn due(mut ks: Keys, now: Int) {
+    let mut keep: List[(Int, Str)] = []
+    let mut now_due: List[Str] = []
+    for (at, key) in ks.later {
+        if at <= now {
+            now_due.push(key)
+        } else {
+            keep.push((at, key))
+        }
+    }
+    ks.later = keep
+    for key in now_due {
+        put(mut ks, key)
+    }
+}
+
+// `key`, first in `ready`, went to a worker.
+fn take(mut ks: Keys, key: Str) {
+    ks.ready = ks.ready.skip(1)
+    ks.waiting.remove(key)
+    ks.held[key] = false
+}
+
+// A worker is through with `key`. A key has one time to go again at most:
+// in sync it has none, and arriving again meanwhile it goes at once.
+fn finish(mut ks: Keys, key: Str, o: Outcome, now: Int, base_ms: Int, max_ms: Int) {
+    let again = ks.held.get(key) ?? false
+    ks.held.remove(key)
+    ks.later = ks.later.filter(|l| l.1 != key)
+    match o {
+        Synced => ks.retries.remove(key),
+        Retry => {
+            let n = ks.retries.get(key) ?? 0
+            ks.retries[key] = n + 1
+            if !again {
+                ks.later.push((now + backoff_ms(base_ms, max_ms, n), key))
+            }
+        },
+        RequeueAfter(ms) => {
+            ks.retries.remove(key)
+            if !again {
+                ks.later.push((now + ms, key))
+            }
+        },
+    }
+    if again {
+        put(mut ks, key)
+    }
+}
