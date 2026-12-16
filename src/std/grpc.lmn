@@ -591,6 +591,19 @@ pub fn serve_forever(server: http2.Server, l: Listener, methods: List[Method]) -
     http.accept_forever(l, |c| serve_conn(server, c, methods))
 }
 
+// `serve_forever` until `stop` closes: a server that stops cleanly, as
+// `http2`'s `serve_calls_until` does. New calls are refused (GOAWAY, then
+// REFUSED_STREAM, so a client may make them again elsewhere), calls under
+// way finish, and what is left after the server's `stop_ms` is cancelled.
+// A streaming method with no end of its own captures `stop` too and ends
+// there. Returns once every connection has ended.
+//
+//   let stop = root.signals.stop_requested()
+//   grpc.serve_until(http2.server(root.clock), listener, stop, methods)?
+pub fn serve_until(server: http2.Server, l: Listener, stop: Chan[()], methods: List[Method]) -> Result[(), IoError] {
+    server.serve_calls_until(l, stop, handler(methods))
+}
+
 // What the compiler's `call` and `call_within` end with: the response's
 // message decoded by `read`, or INTERNAL saying why it does not decode.
 fn decoded[T](r: Result[Bytes, Status], read: fn(Bytes) -> Result[T, Str]) -> Result[T, Status] {

@@ -362,52 +362,53 @@ fn pass(log: Log, mut k: kube.Client, seen: Seen) -> Result[Seen, Str] {
 
 // ---------- watching ----------
 
-// One line of a watch stream, `{"type": "MODIFIED", "object": {...}}`, as
-// the log shows it: "MODIFIED Deployment default/hello". A BOOKMARK only
-// marks a version, so it gives nothing. (An ERROR event never gets here:
-// it ends the watch, and `watch` returns its code.)
-fn event_text(line: Str) -> Option[Str] {
-    let v = json.parse(line) ?? { return None }
-    let kind = str_at(v, ["type"]) ?? { return None }
-    if kind == "BOOKMARK" {
-        return None
+// A change to a watched collection, as the log shows it: "MODIFIED
+// Deployment default/hello", or after a list "LISTED 3 StaticSites".
+fn change_text(what: Str, change: kube.Change) -> Str {
+    let one = |kind: Str, o: json.Value| {
+        let k = str_at(o, ["kind"]) ?? "?"
+        let ns = str_at(o, ["metadata", "namespace"]) ?? "?"
+        let name = str_at(o, ["metadata", "name"]) ?? "?"
+        "{kind} {k} {ns}/{name}"
     }
-    let what = str_at(v, ["object", "kind"]) ?? "?"
-    let ns = str_at(v, ["object", "metadata", "namespace"]) ?? "?"
-    let name = str_at(v, ["object", "metadata", "name"]) ?? "?"
-    Some("{kind} {what} {ns}/{name}")
+    match change {
+        kube.Listed(items) => "LISTED {items.len()} {collection_name(what)}",
+        kube.Added(o) => one("ADDED", o),
+        kube.Modified(o) => one("MODIFIED", o),
+        kube.Deleted(o) => one("DELETED", o),
+    }
 }
 
-// What to watch: the sites, and the objects made for them, by their label.
-// The API server ends each watch after five minutes.
+// The last segment of a collection's path, without its query: "staticsites".
+fn collection_name(path: Str) -> Str {
+    let bare = path.split("?")[0]
+    bare.split("/").last() ?? bare
+}
+
+// What to follow: the sites, and the objects made for them, by their label.
 fn watched() -> List[Str] {
-    let mine = "labelSelector=app.kubernetes.io%2Fname%3Dstatic-site&timeoutSeconds=300"
+    let mine = "labelSelector=app.kubernetes.io%2Fname%3Dstatic-site"
     [
-        "/apis/limen.dev/v1/staticsites?timeoutSeconds=300",
+        "/apis/limen.dev/v1/staticsites",
         "/apis/apps/v1/deployments?{mine}",
         "/api/v1/configmaps?{mine}",
         "/api/v1/services?{mine}",
     ]
 }
 
-// Watch `what` for good, sending each event to `events` as it arrives. A
-// watch that ends is started again from now, and that begins with an ADDED
-// event for everything there, so nothing is missed.
+// Follow `what` for good (`kube.follow`), sending each change to `events`
+// as it arrives: a list first, then the watch, resumed where it ended. A
+// failed request is tried again after 2 s, from where it was, without
+// listing again; only a version too old lists again.
 fn watch(log: Log, mut k: kube.Client, what: Str, events: Chan[Str], clock: Clock) {
+    let mut c = kube.cursor(what)
     while true {
-        let r = k.watch(what, "", |line| {
-            match event_text(line) {
-                Some(e) => events.send(e),
-                None => (),
-            }
+        let r = k.follow(mut c, |change| {
+            events.send(change_text(what, change))
             true
         })
         match r {
-            Ok(w) if w.status < 300 => (),
-            Ok(w) => {
-                log("watch {what}: {w.status} {w.message}")
-                clock.sleep(2000)
-            },
+            Ok(()) => (),
             Err(e) => {
                 log("watch {what}: {e.message()}")
                 clock.sleep(2000)
@@ -737,17 +738,13 @@ test "version prefers the generation" {
     assert_eq(meta_of("Deployment hello", obj([("metadata", num(1))])), Err("Deployment hello: expected an object, found a number"))
 }
 
-fn event(kind: Str, object: json.Value) -> Str {
-    json.stringify(obj([("type", str(kind)), ("object", object)]))
-}
-
-test "watch events" for (line, said) in [
-    (event("ADDED", obj([("kind", str("StaticSite")), ("metadata", obj([("name", str("hello")), ("namespace", str("web"))]))])), Some("ADDED StaticSite web/hello")),
-    (event("BOOKMARK", obj([("kind", str("StaticSite")), ("metadata", obj([("resourceVersion", str("812"))]))])), None),
-    ("not json", None),
-    (json.stringify(obj([("object", obj([]))])), None),
+test "watch changes" for (change, said) in [
+    (kube.Added(obj([("kind", str("StaticSite")), ("metadata", obj([("name", str("hello")), ("namespace", str("web"))]))])), "ADDED StaticSite web/hello"),
+    (kube.Deleted(obj([("kind", str("Service"))])), "DELETED Service ?/?"),
+    (kube.Modified(obj([("kind", str("Deployment")), ("metadata", obj([("name", str("hello")), ("namespace", str("default"))]))])), "MODIFIED Deployment default/hello"),
+    (kube.Listed([obj([]), obj([])]), "LISTED 2 deployments"),
 ] {
-    assert_eq(event_text(line), said)
+    assert_eq(change_text("/apis/apps/v1/deployments?labelSelector=x", change), said)
 }
 
 // the answers `call` gets from the client, faked
