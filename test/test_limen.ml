@@ -23290,6 +23290,8 @@ operator.yaml: Namespace limen-system
 operator.yaml: ServiceAccount site-operator
 operator.yaml: ClusterRole limen-site-operator
 operator.yaml: ClusterRoleBinding limen-site-operator
+operator.yaml: Role site-operator-lease
+operator.yaml: RoleBinding site-operator-lease
 operator.yaml: Deployment site-operator
 staticsite-crd.yaml: CustomResourceDefinition staticsites.limen.dev
 Int(1) Seq([Str("site")])
