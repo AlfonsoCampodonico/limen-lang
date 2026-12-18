@@ -35,7 +35,7 @@ fn block(mut out: List[(Int, Int)], b: ast.Block) {
     for s in b.stmts {
         add(mut out, s.span)
         match s.desc {
-            SLet(_, _, _, _, e) | SExpr(e) | SLetPat(_, e) => expr(mut out, e),
+            SLet(_, _, _, _, e) | SExpr(e) | SLetPat(_, e) | SYield(e) => expr(mut out, e),
             SAssign(a, v) => {
                 expr(mut out, a)
                 expr(mut out, v)

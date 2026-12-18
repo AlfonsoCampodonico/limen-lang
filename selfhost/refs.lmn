@@ -560,7 +560,7 @@ fn block(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], b: ast.Block) {
                 def_of(ix, mut acc, local(nsp), n, nsp)
                 env = [(n, local(nsp))] + env
             },
-            SExpr(e) => expr(ix, mut acc, env, e),
+            SExpr(e) | SYield(e) => expr(ix, mut acc, env, e),
             SAssign(a, v) => {
                 expr(ix, mut acc, env, a)
                 expr(ix, mut acc, env, v)

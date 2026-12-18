@@ -282,6 +282,14 @@ pub fn to_list[T](self: Set[T]) -> List[T] {
     self.m.keys()
 }
 
+// The values one at a time, in the order they were first added: a `for`
+// loop or the lazy `map`, `filter`, `take` and `zip` read them.
+pub fn iter[T](self: Set[T]) -> Iter[T] {
+    for x in self.m.keys() {
+        yield x
+    }
+}
+
 // The values in either set: this one's, then the other's new ones.
 pub fn union[T](self: Set[T], other: Set[T]) -> Set[T] {
     Set { m: self.m.merge(other.m) }

@@ -981,6 +981,10 @@ and parse_stmt st =
        skip st;
        mks (if w = "break" then SBreakTo (l, nt.span) else SContinueTo (l, nt.span)) (merge sp nt.span)
      | _ -> mks (if w = "break" then SBreak else SContinue) sp)
+  | KW "yield" ->
+    skip st;
+    let e = parse_expr st in
+    mks (SYield e) (merge sp e.espan)
   | KW "defer" ->
     skip st;
     if is_sym st "{" then

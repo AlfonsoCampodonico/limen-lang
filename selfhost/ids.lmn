@@ -309,6 +309,10 @@ fn stmt(s: ast.Stmt, mut next: Int) -> ast.Stmt {
             let e = expr(e, mut next)
             SExpr(e)
         },
+        SYield(e) => {
+            let e = expr(e, mut next)
+            SYield(e)
+        },
         SReturn(e) => {
             let e = opt_expr(e, mut next)
             SReturn(e)

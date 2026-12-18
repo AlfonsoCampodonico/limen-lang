@@ -203,6 +203,7 @@ pub fn show(self: Subst, t: Ty) -> Str {
         TChan(a) => "Chan[{self.show(a)}]",
         TAtomic => "Atomic",
         TShared(a) => "Shared[{self.show(a)}]",
+        TDyn("Iter", args) => "Iter[{all(args)}]",
         TDyn(i, []) => "dyn " + i,
         TDyn(i, args) => "dyn {i}[{all(args)}]",
         TMap(k, v) => "Map[{self.show(k)}, {self.show(v)}]",
@@ -277,6 +278,8 @@ pub fn kind(self: Subst, t: Ty) -> Kind {
         TAtomic => KState("Atomic"),
         TShared(_) => KState("Shared"),
         TFn(..) => KFn,
+        // an iterator runs code it holds, as a closure does
+        TDyn("Iter", _) => KFn,
         TDyn(..) => KDyn,
         TNamed(n, _) => KNamed(n),
     }

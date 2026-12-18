@@ -95,7 +95,7 @@ and stmt s =
   match s.sdesc with
   | SLet (_, _, nsp, t, e) -> sp nsp; opt ty t; expr e
   | SAssign (a, b) -> expr a; expr b
-  | SExpr e -> expr e
+  | SExpr e | SYield e -> expr e
   | SReturn e -> opt expr e
   | SWhile (c, b) -> expr c; block b
   | SFor (_, nsp, e, b) -> sp nsp; expr e; block b

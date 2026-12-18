@@ -1,0 +1,584 @@
+// Generators, as src/gen.ml makes them: a function with `yield` in its
+// body becomes a state machine.
+//
+// Lowering writes each `yield e` as the statement `let _ = $yield(e)` (a
+// `Prim("$yield", ...)`); this pass runs on the IR of such a function,
+// before ownership, and turns it into two functions and a frame:
+//
+// - the frame, a struct `#gen_C[...]` (C the function's C name): field 0
+//   is the state, and each variable that is live across a resume point
+//   has a field of its own, an `Option` of its type;
+// - `C`, the function itself, which builds the frame with its parameters
+//   in state 0 and returns it boxed as `Iter[T]`;
+// - `wn_C`, the frame's `next(mut self) -> Option[T]`, a loop around a
+//   test of the state. Each state's code takes the variables it needs out
+//   of the frame, runs, and hands out a value (with the next state
+//   stored), jumps to another state, or ends (state -1, `None`).
+//
+// Every choice, from the order of the states to the order of the fields
+// and of the variables made, is src/gen.ml's: the two emit the same C.
+use ast
+use intset
+use ir
+use types
+
+pub fn has_yield(s: ir.Stmt) -> Bool {
+    match s {
+        Let(_, Prim("$yield", _, _, _)) => true,
+        If(_, a, b) => a.any(has_yield) || b.any(has_yield),
+        Loop(b) => b.any(has_yield),
+        Guard(_, h, b) => h.any(has_yield) || b.any(has_yield),
+        Scope(_, b) => b.any(has_yield),
+        _ => false,
+    }
+}
+
+pub fn is_generator(f: ir.Fn) -> Bool {
+    f.body.any(has_yield)
+}
+
+// The translated body: plain statements, and the jumps between states.
+enum G {
+    // as it was: no jump inside
+    P(ir.Stmt),
+    GIf(ir.Atom, List[G], List[G]),
+    // a loop with no `yield`: its break and continue are its own
+    GLoop(List[G]),
+    GGuard(Int, List[ir.Stmt], List[G]),
+    // store what state k needs, and run it
+    Goto(Int),
+    // hand out the value, and resume at state k
+    YieldTo(ir.Atom, Int),
+    // end: state -1, None
+    Done,
+}
+
+// where a list of statements goes when it ends
+enum Cont {
+    Next(Int),
+    Finish,
+}
+
+// the loop a break or continue leaves: kept as a loop, or split into
+// states (where break goes, and the loop's head)
+enum Lctx {
+    Native,
+    Split(Int, Int),
+}
+
+struct St {
+    // by state number: the variables initialized at its entry, its code
+    entries: List[List[Int]],
+    codes: List[List[G]],
+    // the state that only ends, made when first needed
+    finish: Option[Int],
+    vars: Map[Int, ir.Var],
+}
+
+fn note(mut st: St, v: ir.Var) {
+    st.vars[v.id] = v
+}
+
+// A new state, numbered now; its code is filled in once it is made.
+fn reserve(mut st: St, entry: List[Int]) -> Int {
+    let k = st.codes.len()
+    st.entries.push(entry)
+    st.codes.push([])
+    k
+}
+
+fn finish_state(mut st: St) -> Int {
+    match st.finish {
+        Some(k) => k,
+        None => {
+            let k = reserve(mut st, [])
+            st.codes[k] = [Done]
+            st.finish = Some(k)
+            k
+        },
+    }
+}
+
+fn target(mut st: St, k: Cont) -> Int {
+    match k {
+        Next(j) => j,
+        Finish => finish_state(mut st),
+    }
+}
+
+// Whether a list of statements cannot fall off its end.
+fn ends(ss: List[ir.Stmt]) -> Bool {
+    if ss.is_empty() {
+        return false
+    }
+    match ss[ss.len() - 1] {
+        Break | Continue | Return(_) => true,
+        If(_, a, b) => ends(a) && ends(b),
+        _ => false,
+    }
+}
+
+// The variables a list of statements surely initializes, seen from after
+// it: its lets and inits, and those of both branches of an if inside it.
+fn defined(ss: List[ir.Stmt]) -> List[Int] {
+    let mut acc = intset.empty()
+    for s in ss {
+        match s {
+            Let(v, _) | Init(v, _) => {
+                acc = intset.add(acc, v.id)
+            },
+            If(_, a, b) => {
+                acc = intset.union(acc, both(a, b))
+            },
+            Guard(_, _, b) | Scope(_, b) => {
+                acc = intset.union(acc, defined(b))
+            },
+            _ => {},
+        }
+    }
+    acc
+}
+
+fn both(a: List[ir.Stmt], b: List[ir.Stmt]) -> List[Int] {
+    match (ends(a), ends(b)) {
+        (true, true) => intset.empty(),
+        (true, false) => defined(b),
+        (false, true) => defined(a),
+        (false, false) => intset.inter(defined(a), defined(b)),
+    }
+}
+
+fn after(init: List[Int], s: ir.Stmt) -> List[Int] {
+    match s {
+        Let(v, _) | Init(v, _) => intset.add(init, v.id),
+        If(_, a, b) => intset.union(init, both(a, b)),
+        Guard(_, _, b) | Scope(_, b) => intset.union(init, defined(b)),
+        _ => init,
+    }
+}
+
+fn record(mut st: St, s: ir.Stmt) {
+    match s {
+        Let(v, _) | Init(v, _) | Decl(v) | Set(v, _, _) | Mutate(v, _, _) => note(mut st, v),
+        If(_, a, b) => {
+            for x in a {
+                record(mut st, x)
+            }
+            for x in b {
+                record(mut st, x)
+            }
+        },
+        Loop(b) | Scope(_, b) => {
+            for x in b {
+                record(mut st, x)
+            }
+        },
+        Guard(_, h, b) => {
+            for x in h {
+                record(mut st, x)
+            }
+            for x in b {
+                record(mut st, x)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn plain_all(mut st: St, lctx: Lctx, ss: List[ir.Stmt]) -> List[G] {
+    let mut out: List[G] = []
+    for s in ss {
+        out.push(plain(mut st, lctx, s))
+    }
+    out
+}
+
+// A statement with no `yield` in it.
+fn plain(mut st: St, lctx: Lctx, s: ir.Stmt) -> G {
+    record(mut st, s)
+    match s {
+        If(a, x, y) => {
+            let x2 = plain_all(mut st, lctx, x)
+            let y2 = plain_all(mut st, lctx, y)
+            GIf(a, x2, y2)
+        },
+        Loop(b) => GLoop(plain_all(mut st, Native, b)),
+        Break => match lctx {
+            Native => P(Break),
+            Split(b, _) => Goto(b),
+        },
+        Continue => match lctx {
+            Native => P(Continue),
+            Split(_, c) => Goto(c),
+        },
+        Return(_) => Done,
+        Guard(n, h, b) => GGuard(n, h, plain_all(mut st, lctx, b)),
+        _ => P(s),
+    }
+}
+
+// `ss`, run with `init` initialized, then going on to `k`.
+fn split(mut st: St, init: List[Int], lctx: Lctx, ss: List[ir.Stmt], k: Cont) -> List[G] {
+    let mut out: List[G] = []
+    let mut init = init
+    let mut i = 0
+    while i < ss.len() {
+        let s = ss[i]
+        let rest = ss.skip(i + 1)
+        if has_yield(s) {
+            let init2 = after(init, s)
+            let k2 = if rest.is_empty() {
+                k
+            } else {
+                let j = reserve(mut st, init2)
+                let code = split(mut st, init2, lctx, rest, k)
+                st.codes[j] = code
+                Next(j)
+            }
+            return out + split_one(mut st, init, lctx, s, k2)
+        }
+        out.push(plain(mut st, lctx, s))
+        init = after(init, s)
+        i = i + 1
+    }
+    match k {
+        Next(j) => out + [Goto(j)],
+        Finish => out + [Done],
+    }
+}
+
+// A statement with a `yield` in it, going on to `k` when it is done.
+fn split_one(mut st: St, init: List[Int], lctx: Lctx, s: ir.Stmt, k: Cont) -> List[G] {
+    record(mut st, s)
+    match s {
+        Let(_, Prim("$yield", _, [a], _)) => [YieldTo(a, target(mut st, k))],
+        If(a, x, y) => {
+            // the states of the `then` branch are numbered before the `else`'s
+            let x2 = split(mut st, init, lctx, x, k)
+            let y2 = split(mut st, init, lctx, y, k)
+            [GIf(a, x2, y2)]
+        },
+        Loop(b) => {
+            let brk = target(mut st, k)
+            let h = reserve(mut st, init)
+            let code = split(mut st, init, Split(brk, h), b, Next(h))
+            st.codes[h] = code
+            [Goto(h)]
+        },
+        _ => panic("a yield the checker refuses"),
+    }
+}
+
+// ---------- what each state reads ----------
+
+fn atom_ids(atoms: List[ir.Atom]) -> List[Int] {
+    let mut acc = intset.empty()
+    for a in atoms {
+        match ir.atom_var(a) {
+            Some(v) => {
+                acc = intset.add(acc, v.id)
+            },
+            None => {},
+        }
+    }
+    acc
+}
+
+fn stmt_reads(s: ir.Stmt) -> List[Int] {
+    match s {
+        Let(_, r) | Init(_, r) | Set(_, r, _) => atom_ids(ir.consumed(r) + ir.borrowed(r)),
+        Mutate(v, steps, m) => intset.add(atom_ids(ir.mut_atoms(m) + ir.step_atoms(steps)), v.id),
+        If(c, a, b) => intset.union(atom_ids([c]), intset.union(list_reads(a), list_reads(b))),
+        Loop(b) => list_reads(b),
+        Return(a) => atom_ids([a]),
+        Scope(g, b) => intset.union(atom_ids([g]), list_reads(b)),
+        Guard(_, h, b) => intset.union(list_reads(h), list_reads(b)),
+        Decl(_) | Break | Continue | Drop(_) | GuardEnd(_) | Line(_) => intset.empty(),
+    }
+}
+
+fn list_reads(ss: List[ir.Stmt]) -> List[Int] {
+    let mut acc = intset.empty()
+    for s in ss {
+        acc = intset.union(acc, stmt_reads(s))
+    }
+    acc
+}
+
+fn g_reads(x: G) -> List[Int] {
+    match x {
+        P(s) => stmt_reads(s),
+        GIf(c, a, b) => intset.union(atom_ids([c]), intset.union(gs_reads(a), gs_reads(b))),
+        GLoop(b) => gs_reads(b),
+        GGuard(_, h, b) => intset.union(list_reads(h), gs_reads(b)),
+        YieldTo(a, _) => atom_ids([a]),
+        Goto(_) | Done => intset.empty(),
+    }
+}
+
+fn gs_reads(xs: List[G]) -> List[Int] {
+    let mut acc = intset.empty()
+    for x in xs {
+        acc = intset.union(acc, g_reads(x))
+    }
+    acc
+}
+
+// The variables a piece of code initializes, and those it declares: one
+// declared in an earlier state is declared again where it is initialized.
+fn stmt_inits(s: ir.Stmt, mut inits: List[ir.Var], mut decls: List[ir.Var]) {
+    match s {
+        Init(v, _) => inits.push(v),
+        Decl(v) => decls.push(v),
+        If(_, a, b) => {
+            list_inits(a, mut inits, mut decls)
+            list_inits(b, mut inits, mut decls)
+        },
+        Loop(b) | Scope(_, b) | Guard(_, _, b) => list_inits(b, mut inits, mut decls),
+        _ => {},
+    }
+}
+
+fn list_inits(ss: List[ir.Stmt], mut inits: List[ir.Var], mut decls: List[ir.Var]) {
+    for s in ss {
+        stmt_inits(s, mut inits, mut decls)
+    }
+}
+
+fn gs_inits(xs: List[G], mut inits: List[ir.Var], mut decls: List[ir.Var]) {
+    for x in xs {
+        match x {
+            P(s) => stmt_inits(s, mut inits, mut decls),
+            GIf(_, a, b) => {
+                gs_inits(a, mut inits, mut decls)
+                gs_inits(b, mut inits, mut decls)
+            },
+            GLoop(b) | GGuard(_, _, b) => gs_inits(b, mut inits, mut decls),
+            YieldTo(..) | Goto(_) | Done => {},
+        }
+    }
+}
+
+fn undeclared(code: List[G]) -> List[ir.Var] {
+    let mut inits: List[ir.Var] = []
+    let mut decls: List[ir.Var] = []
+    gs_inits(code, mut inits, mut decls)
+    let mut seen = intset.empty()
+    let mut out: List[ir.Var] = []
+    for v in inits {
+        if !intset.mem(seen, v.id) && !decls.any(|d| d.id == v.id) {
+            seen = intset.add(seen, v.id)
+            out.push(v)
+        }
+    }
+    out
+}
+
+fn gs_succ(xs: List[G]) -> List[Int] {
+    let mut out: List[Int] = []
+    for x in xs {
+        match x {
+            GIf(_, a, b) => {
+                out = out + gs_succ(a) + gs_succ(b)
+            },
+            GLoop(b) | GGuard(_, _, b) => {
+                out = out + gs_succ(b)
+            },
+            Goto(k) | YieldTo(_, k) => out.push(k),
+            P(_) | Done => {},
+        }
+    }
+    out
+}
+
+// ---------- the two functions ----------
+
+fn option(t: types.Ty) -> types.Ty {
+    TNamed("Option", [t])
+}
+
+// What `transform` makes: the function, its `next`, and the frame's field
+// types in order (the state's first).
+pub struct Made {
+    pub fn_: ir.Fn,
+    pub next: ir.Fn,
+    pub fields: List[types.Ty],
+}
+
+// The variables the two functions make, numbered on from `vars`, the
+// lowering's count, as its own variables are.
+struct Out {
+    vars: Int,
+    self_: ir.Var,
+    frame: types.Ty,
+    fields: List[Int],
+    elt: types.Ty,
+    needed: List[List[Int]],
+    by_id: Map[Int, ir.Var],
+}
+
+fn fresh(mut o: Out, name: Str, ty: types.Ty) -> ir.Var {
+    o.vars = o.vars + 1
+    ir.Var { id: o.vars, name, ty, by_ref: false }
+}
+
+fn field_of(o: Out, id: Int) -> Int {
+    let mut i = 1
+    for x in o.fields {
+        if x == id {
+            return i
+        }
+        i = i + 1
+    }
+    panic("frame field")
+}
+
+fn none(mut o: Out, t: types.Ty) -> (ir.Var, ir.Stmt) {
+    let v = fresh(mut o, "none", option(t))
+    (v, Let(v, MkEnum(option(t), 1, [])))
+}
+
+fn store(mut o: Out, id: Int) -> List[ir.Stmt] {
+    let v = o.by_id[id]
+    let h = fresh(mut o, "held", option(v.ty))
+    [Let(h, MkEnum(option(v.ty), 0, [V(v)])), Mutate(o.self_, [PField(field_of(o, id))], MSet(V(h)))]
+}
+
+fn stores(mut o: Out, k: Int) -> List[ir.Stmt] {
+    let mut out: List[ir.Stmt] = []
+    for id in o.needed[k] {
+        out = out + store(mut o, id)
+    }
+    out
+}
+
+fn set_state(o: Out, k: Int) -> ir.Stmt {
+    Mutate(o.self_, [PField(0)], MSet(AInt(k)))
+}
+
+fn load(mut o: Out, id: Int) -> List[ir.Stmt] {
+    let v = o.by_id[id]
+    let h = fresh(mut o, "held", option(v.ty))
+    let (nv, mk) = none(mut o, v.ty)
+    let f = field_of(o, id)
+    [Let(h, Get(V(o.self_), o.frame, [PField(f)])), mk, Mutate(o.self_, [PField(f)], MSet(V(nv))), Let(v, Payload(V(h), option(v.ty), 0, 0))]
+}
+
+fn emit(mut o: Out, x: G) -> List[ir.Stmt] {
+    match x {
+        P(s) => [s],
+        GIf(c, a, b) => {
+            let a2 = emits(mut o, a)
+            let b2 = emits(mut o, b)
+            [If(c, a2, b2)]
+        },
+        GLoop(b) => [Loop(emits(mut o, b))],
+        GGuard(n, h, b) => [Guard(n, h, emits(mut o, b))],
+        Goto(k) => stores(mut o, k) + [set_state(o, k), Continue],
+        YieldTo(a, k) => {
+            let ss = stores(mut o, k)
+            let r = fresh(mut o, "out", option(o.elt))
+            ss + [set_state(o, k), Let(r, MkEnum(option(o.elt), 0, [a])), Return(V(r))]
+        },
+        Done => {
+            let (nv, mk) = none(mut o, o.elt)
+            [set_state(o, -1), mk, Return(V(nv))]
+        },
+    }
+}
+
+fn emits(mut o: Out, xs: List[G]) -> List[ir.Stmt] {
+    let mut out: List[ir.Stmt] = []
+    for x in xs {
+        out = out + emit(mut o, x)
+    }
+    out
+}
+
+// The states, tested in order; past the last, the generator has ended.
+fn chain(mut o: Out, codes: List[List[G]], stv: ir.Var, k: Int) -> List[ir.Stmt] {
+    if k == codes.len() {
+        let (nv, mk) = none(mut o, o.elt)
+        return [mk, Return(V(nv))]
+    }
+    let c = fresh(mut o, "at", TBool)
+    let mut loads: List[ir.Stmt] = []
+    for id in o.needed[k] {
+        loads = loads + load(mut o, id)
+    }
+    let decls = undeclared(codes[k]).map(|v| Decl(v))
+    let body = emits(mut o, codes[k])
+    let rest = chain(mut o, codes, stv, k + 1)
+    let nowhere = ast.Span { file: -1, lo: 0, hi: 0 }
+    [Let(c, Bin(Eq, TInt, V(stv), AInt(k), nowhere)), If(V(c), loads + decls + body, rest)]
+}
+
+// `f` made into a generator of `elt`, its variables numbered on from
+// `vars` (which is left at the last); `frame_name` is the frame's struct
+// and `key` the vtable's, the result type shown.
+pub fn transform(mut vars: Int, frame_name: Str, key: Str, f: ir.Fn, elt: types.Ty) -> Made {
+    let mut st = St { entries: [], codes: [], finish: None, vars: map() }
+    for p in f.params {
+        note(mut st, p)
+    }
+    let mut init0 = intset.empty()
+    for p in f.params {
+        init0 = intset.add(init0, p.id)
+    }
+    let k0 = reserve(mut st, init0)
+    let code0 = split(mut st, init0, Native, f.body, Finish)
+    st.codes[k0] = code0
+    let n = st.codes.len()
+    // live at a state's entry: what it or a state after it reads
+    let reads = st.codes.map(gs_reads)
+    let succ = st.codes.map(gs_succ)
+    let mut live = reads
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut k = n - 1
+        while k >= 0 {
+            let mut l = live[k]
+            for j in succ[k] {
+                l = intset.union(l, live[j])
+            }
+            if l != live[k] {
+                live[k] = l
+                changed = true
+            }
+            k = k - 1
+        }
+    }
+    let mut needed: List[List[Int]] = []
+    let mut held = intset.empty()
+    for k in 0..<n {
+        let x = intset.inter(st.entries[k], live[k])
+        needed.push(x)
+        held = intset.union(held, x)
+    }
+    let field_tys = [TInt] + held.map(|id| option(st.vars[id].ty))
+    let frame = TNamed(frame_name, field_tys)
+    vars = vars + 1
+    let self_ = ir.Var { id: vars, name: "self", ty: frame, by_ref: true }
+    let mut o = Out { vars, self_, frame, fields: held, elt, needed, by_id: st.vars }
+    let stv = fresh(mut o, "state", TInt)
+    let nowhere_chain = chain(mut o, st.codes, stv, 0)
+    let next_body = [Loop([Let(stv, Get(V(self_), frame, [PField(0)]))] + nowhere_chain)]
+    let next = ir.Fn { fname: "wn_" + f.fname, params: [self_], captures: [], is_closure: false, borrowed: [], ret: option(elt), body: next_body }
+    // the function itself: the frame in state 0, its parameters in it
+    let mut parts: List[(ir.Var, ir.Stmt)] = []
+    for id in held {
+        let v = st.vars[id]
+        if intset.mem(needed[0], id) {
+            let h = fresh(mut o, "held", option(v.ty))
+            parts.push((h, Let(h, MkEnum(option(v.ty), 0, [V(v)]))))
+        } else {
+            parts.push(none(mut o, v.ty))
+        }
+    }
+    let fr = fresh(mut o, "frame", frame)
+    let it = fresh(mut o, "iter", f.ret)
+    let body = parts.map(|p| p.1) + [Let(fr, MkStruct(frame, [AInt(0)] + parts.map(|p| V(p.0)))), Let(it, MkDyn(frame, key, V(fr), [ir.DynEntry { fname: next.fname, params: [], ret: option(elt) }])), Return(V(it))]
+    vars = o.vars
+    Made { fn_: { f with body }, next, fields: field_tys }
+}

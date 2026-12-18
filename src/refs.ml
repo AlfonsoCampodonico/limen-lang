@@ -251,7 +251,7 @@ let index (items : item list) : occ list =
         (fun env s ->
           match s.sdesc with
           | SLet (_, n, nsp, t, e) -> Option.iter ty t; expr env e; add ~def:true (local nsp) n nsp; (n, local nsp) :: env
-          | SExpr e -> expr env e; env
+          | SExpr e | SYield e -> expr env e; env
           | SAssign (a, v) -> expr env a; expr env v; env
           | SReturn eo -> Option.iter (expr env) eo; env
           | SWhile (c, b) -> expr env c; block env b; env
