@@ -56,6 +56,7 @@ type ctx = {
   mutable cstructs : (string * string * (string * Ffi.cty) list) list;
       (* C structs passed by value: Limen name, C name, fields *)
   mutable cbs : ((string * bool * Ffi.cty list * Ffi.cty) * (string * string * Span.t)) list;
+  mutable simds : ty list; (* the Simd types used, each a C vector type *)
   mutable kepts : Ffi.cty list list; (* the C signatures of kept callbacks, each with its trampolines *)
       (* callback wrappers: (Limen function's C name, whether it takes a
          Foreign first, parameters, result) -> (wrapper name, Limen name,
@@ -71,7 +72,15 @@ type ctx = {
 }
 
 let is_enum c = function TNamed (n, _) -> Hashtbl.mem c.g.enums n | _ -> false
-let is_scalar = function TInt | TFloat | TFloat32 | TBool | TUnit | TFixed _ -> true | _ -> false
+let is_scalar = function TInt | TFloat | TFloat32 | TBool | TUnit | TFixed _ | TSimd _ -> true | _ -> false
+
+(* A Simd type's C name, `S_f32x8`, and its lanes' C type (Bool lanes are
+   bytes holding 0 or 1). *)
+let simd_name l n =
+  let lane = match l with TInt -> "i64" | TFloat -> "f64" | TFloat32 -> "f32" | TBool -> "b8" | TFixed (s, b) -> sprintf "%s%d" (if s then "i" else "u") b | _ -> "x" in
+  sprintf "S_%sx%d" lane n
+
+let simd_lane_ctype l = match l with TInt -> "int64_t" | TFloat -> "double" | TFloat32 -> "float" | TBool -> "int8_t" | TFixed (s, b) -> sprintf "%sint%d_t" (if s then "" else "u") b | _ -> "int64_t"
 
 let rec cname c t =
   match t with
@@ -83,6 +92,9 @@ let rec cname c t =
   | TStr -> "Str"
   | TBytes -> "Bytes"
   | TFixed _ -> show t
+  | TSimd (l, n) ->
+    if not (List.mem t c.simds) then c.simds <- c.simds @ [ t ];
+    simd_name l n
   | TFn (ps, r) ->
     List.iter (fun p -> ignore (cname c p)) ps;
     ignore (cname c r);
@@ -135,6 +147,7 @@ and ctype c t =
   | TUnit -> "W_Unit"
   | TStr | TBytes -> "WStr*"
   | TFixed (s, n) -> sprintf "%sint%d_t" (if s then "" else "u") n
+  | TSimd _ -> cname c t
   | TFn _ -> "WClo*"
   | TDyn _ -> "WDyn*"
   | TCap _ -> "WCap*"
@@ -238,11 +251,15 @@ let walk c root rty steps =
         match t with
         | TList el -> (sprintf "(*%s_at(%s, %s, %s))" (cname c t) e (atom c i) (where sp), el)
         | TArray (el, TLen n) -> (sprintf "(%s).a[w_idx(%s, %d, %s)]" e (atom c i) n (where sp), el)
+        | TSimd (TBool, n) -> (sprintf "((%s)[w_idx(%s, %d, %s)] != 0)" e (atom c i) n (where sp), TBool)
+        | TSimd (el, n) -> (sprintf "(%s)[w_idx(%s, %d, %s)]" e (atom c i) n (where sp), el)
         | _ -> failwith "walk index")
       | I.PIndexU i -> (
         match t with
         | TList el -> (sprintf "(%s)->data[%s]" e (atom c i), el)
         | TArray (el, _) -> (sprintf "(%s).a[%s]" e (atom c i), el)
+        | TSimd (TBool, _) -> (sprintf "((%s)[%s] != 0)" e (atom c i), TBool)
+        | TSimd (el, _) -> (sprintf "(%s)[%s]" e (atom c i), el)
         | _ -> failwith "walk index")
       | I.PKey (k, sp) -> (
         match t with
@@ -333,7 +350,7 @@ let rec hash_prefix c t =
     end;
     n
 
-let binop c op t a b sp =
+let rec binop c op t a b sp =
   let open Ast in
   match (t, op) with
   | TInt, Add -> sprintf "(%s + %s)" a b
@@ -370,6 +387,16 @@ let binop c op t a b sp =
   | TFloat32, (Add | Sub | Mul | Div) ->
     let o = match op with Add -> "+" | Sub -> "-" | Mul -> "*" | _ -> "/" in
     sprintf "((float)%s %s (float)%s)" a o b
+  (* Simd: the vector instructions where they give each lane what the
+     scalar operator gives; lane by lane, with the scalar operator, where
+     they would not (division by zero, shift counts) *)
+  | TSimd (_, _), (Add | Sub | Mul | BitAnd | BitOr | BitXor) ->
+    let o = match op with Add -> "+" | Sub -> "-" | Mul -> "*" | BitAnd -> "&" | BitOr -> "|" | _ -> "^" in
+    sprintf "(%s %s %s)" a o b
+  | TSimd ((TFloat | TFloat32), _), Div -> sprintf "(%s / %s)" a b
+  | TSimd (l, n), (Div | Mod | Shl | Shr) ->
+    sprintf "({ %s r_; for (int i_ = 0; i_ < %d; i_++) r_[i_] = %s; r_; })" (cname c t) n
+      (binop c op l (sprintf "(%s)[i_]" a) (sprintf "(%s)[i_]" b) sp)
   | (TStr | TBytes), Add -> sprintf "Str_concat(%s, %s)" a b
   | TList _, Add -> sprintf "%s_concat(%s, %s)" (cname c t) a b
   | (TInt | TFloat | TFloat32 | TBool | TFixed _), (Lt | Le | Gt | Ge | Eq | Ne) ->
@@ -919,6 +946,7 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
   | I.MkStruct (ty, args) ->
     set (if args = [] then sprintf "(%s){0}" (cname c ty) else sprintf "(%s){ %s }" (cname c ty) (String.concat ", " (List.map a args)))
   | I.MkEnum (ty, k, args) -> set (mk_enum c ty k (List.map a args))
+  | I.MkList ((TSimd _ as ty), args) -> set (sprintf "((%s){ %s })" (cname c ty) (String.concat ", " (List.map a args)))
   | I.MkList ((TArray _ as ty), args) ->
     set (if args = [] then sprintf "(%s){0}" (cname c ty) else sprintf "(%s){ { %s } }" (cname c ty) (String.concat ", " (List.map a args)))
   | I.MkList (ty, args) ->
@@ -1013,8 +1041,38 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
       ignore el;
       set (sprintf "(%s) ? %s : %s" cond (mk_enum c t 0 [ value ]) (mk_enum c t 1 []))
     in
+    (* a Simd's lanes one by one: `body` gives lane i_ of the result *)
+    let lanes rty n body = set (sprintf "({ %s r_; for (int i_ = 0; i_ < %d; i_++) r_[i_] = %s; r_; })" (cname c rty) n body) in
+    let lane x l = match l with TBool -> sprintf "((%s)[i_] != 0)" x | _ -> sprintf "(%s)[i_]" x in
     match (name, rt) with
     | ("list_len" | "array_len"), TArray (_, TLen n) -> set (string_of_int n)
+    | "simd_splat", TSimd (_, n) -> set (sprintf "((%s){ %s })" (cname c rt) (String.concat ", " (List.init n (fun _ -> arg 0))))
+    | "simd_from_array", TSimd (_, n) -> lanes rt n (sprintf "(%s).a[i_]" (arg 0))
+    | "simd_len", TSimd (_, n) -> set (string_of_int n)
+    | "simd_to_array", TSimd (l, n) ->
+      line "{";
+      line (sprintf "  %s r_;" (ctype c t));
+      line (sprintf "  for (int i_ = 0; i_ < %d; i_++) r_.a[i_] = %s;" n (lane (arg 0) l));
+      line (sprintf "  %s = r_;" dst);
+      line "}"
+    | "simd_bitnot", TSimd _ -> set (sprintf "(~%s)" (arg 0))
+    | ("simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge"), TSimd (_, n) ->
+      let o = match name with "simd_eq" -> "==" | "simd_ne" -> "!=" | "simd_lt" -> "<" | "simd_le" -> "<=" | "simd_gt" -> ">" | _ -> ">=" in
+      lanes (TSimd (TBool, n)) n (sprintf "((%s)[i_] %s (%s)[i_])" (arg 0) o (arg 1))
+    | "simd_min", TSimd (_, n) -> lanes rt n (sprintf "((%s)[i_] < (%s)[i_] ? (%s)[i_] : (%s)[i_])" (arg 1) (arg 0) (arg 1) (arg 0))
+    | "simd_max", TSimd (_, n) -> lanes rt n (sprintf "((%s)[i_] > (%s)[i_] ? (%s)[i_] : (%s)[i_])" (arg 1) (arg 0) (arg 1) (arg 0))
+    | "simd_sqrt", TSimd (l, n) -> lanes rt n (sprintf "%s((%s)[i_])" (if l = TFloat32 then "sqrtf" else "sqrt") (arg 0))
+    | "simd_sum", TSimd (l, n) ->
+      (* lane 0 first, then each in order, with the scalar `+` *)
+      set (sprintf "({ %s s_ = 0; for (int i_ = 0; i_ < %d; i_++) s_ = %s; s_; })" (ctype c l) n (binop c Ast.Add l "s_" (sprintf "(%s)[i_]" (arg 0)) sp))
+    | ("simd_min_lane" | "simd_max_lane"), TSimd (l, n) ->
+      let o = if name = "simd_min_lane" then "<" else ">" in
+      set (sprintf "({ %s m_ = (%s)[0]; for (int i_ = 1; i_ < %d; i_++) if ((%s)[i_] %s m_) m_ = (%s)[i_]; m_; })" (ctype c l) (arg 0) n (arg 0) o (arg 0))
+    | "simd_any", TSimd (_, n) -> set (sprintf "({ bool f_ = false; for (int i_ = 0; i_ < %d; i_++) f_ |= (%s)[i_] != 0; f_; })" n (arg 0))
+    | "simd_all", TSimd (_, n) -> set (sprintf "({ bool f_ = true; for (int i_ = 0; i_ < %d; i_++) f_ &= (%s)[i_] != 0; f_; })" n (arg 0))
+    | "simd_count", TSimd (_, n) -> set (sprintf "({ int64_t k_ = 0; for (int i_ = 0; i_ < %d; i_++) k_ += (%s)[i_] != 0; k_; })" n (arg 0))
+    | "simd_not", TSimd _ -> set (sprintf "(%s ^ 1)" (arg 0))
+    | "simd_choose", TSimd (_, n) -> lanes t n (sprintf "((%s)[i_] ? (%s)[i_] : (%s)[i_])" (arg 0) (arg 1) (arg 2))
     | "array_get", TArray (el, TLen n) ->
       opt_from (sprintf "%s >= 0 && %s < %d" (arg 1) (arg 1) n) (dup_of c el (sprintf "(%s).a[%s]" (arg 0) (arg 1)))
     | "array_contains", TArray (el, TLen n) ->
@@ -1985,6 +2043,21 @@ let rec type_defs c (out : Buffer.t) =
   let lists = List.filter (function TList _ -> true | _ -> false) c.types in
   let maps = List.filter (function TMap _ -> true | _ -> false) c.types in
   let named = List.filter (function TMap _ -> false | _ -> true) (topo c) in
+  (* Simd types: C vector types, aligned only as their lanes are, so one
+     can sit anywhere a lane can (in a struct, a list's items) *)
+  List.iter
+    (fun t ->
+      match t with
+      | TSimd (l, k) ->
+        let n = cname c t and lc = simd_lane_ctype l in
+        let size = k * (match l with TInt | TFloat -> 8 | TFloat32 -> 4 | TFixed (_, b) -> b / 8 | _ -> 1) in
+        p (sprintf "typedef %s %s __attribute__((vector_size(%d), aligned(%d)));" lc n size (size / k));
+        p (sprintf "#define %s_dup(x) (x)\n#define %s_drop(x) ((void)0)\n#define %s_share(x) ((void)0)" n n n);
+        p (sprintf "static inline bool %s_eq(%s a, %s b) { for (int i_ = 0; i_ < %d; i_++) if (!(a[i_] == b[i_])) return false; return true; }" n n n k);
+        let shown = match l with TBool -> "Bool_show(b, x[i_] != 0, false)" | _ -> sprintf "%s_show(b, x[i_], false)" (cname c l) in
+        p (sprintf "static void %s_show(WBuf *b, %s x, bool top) { (void)top; buf_puts(b, \"simd([\"); for (int i_ = 0; i_ < %d; i_++) { if (i_) buf_puts(b, \", \"); %s; } buf_puts(b, \"])\"); }" n n k shown)
+      | _ -> ())
+    c.simds;
   (* forward typedefs *)
   List.iter
     (fun t ->
@@ -2263,7 +2336,7 @@ let rec type_defs c (out : Buffer.t) =
 and flat c t =
   let rec go seen t =
     match t with
-    | TInt | TFloat | TFloat32 | TStr | TBytes | TBool | TUnit | TFixed _ -> true
+    | TInt | TFloat | TFloat32 | TStr | TBytes | TBool | TUnit | TFixed _ | TSimd _ -> true
     | TList e | TArray (e, _) -> go seen e
     | TNamed _ -> (
       let n = cname c t in
@@ -2451,7 +2524,7 @@ let program (g : Lower.gctx) (prog : I.program) : string =
   let c =
     { g; names = Hashtbl.create 32; types = []; lits = Hashtbl.create 32; lit_order = []; lit_names = Hashtbl.create 32; boxed = [];
       envs = Hashtbl.create 16; uniq = []; task_tys = []; inrange = []; chan_tys = []; dyns = []; cell_tys = []; cell_names = Hashtbl.create 64; vols = [];
-      cmp_tys = []; sort_tys = []; sort_names = Hashtbl.create 16; hash_tys = []; csyms = []; sql_api = false; cstructs = []; cbs = []; kepts = []; bjobs = [];
+      cmp_tys = []; sort_tys = []; sort_names = Hashtbl.create 16; hash_tys = []; csyms = []; sql_api = false; cstructs = []; cbs = []; simds = []; kepts = []; bjobs = [];
       pure = Pure.analyse prog; plan = Pure.no_plan (); slotted = [] }
   in
   (* bodies first: this discovers every type and literal *)

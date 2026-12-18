@@ -608,6 +608,7 @@ fn rhs(mut self: Ev, mut env: Map[Int, eval_value.Value], t: types.Ty, r: ir.Rhs
         Negate(TInt, x) => Ok(VInt(0 - eval_value.int_of(atom(env, x)))),
         Negate(TFixed(_, bits), x) => Ok(VInt(eval_value.sext(0 - eval_value.int_of(atom(env, x)), bits))),
         Negate(TFloat32, x) => Ok(VFloat32(-eval_value.float32_of(atom(env, x)))),
+        Negate(TSimd(l, _), x) => Ok(VList(eval_value.list_of(atom(env, x)).map(|v| negate(l, v)))),
         Negate(_, x) => Ok(VFloat(-eval_value.float_of(atom(env, x)))),
         Flip(x) => Ok(VBool(!eval_value.bool_of(atom(env, x)))),
         CallMut(f, args) => {
@@ -743,8 +744,55 @@ fn write_back(mut env: Map[Int, eval_value.Value], places: List[(ir.Var, List[Ho
     }
 }
 
+// `-x` on one lane of a Simd
+fn negate(l: types.Ty, v: eval_value.Value) -> eval_value.Value {
+    match l {
+        TInt => VInt(0 - eval_value.int_of(v)),
+        TFixed(_, bits) => VInt(eval_value.sext(0 - eval_value.int_of(v), bits)),
+        TFloat32 => VFloat32(-eval_value.float32_of(v)),
+        _ => VFloat(-eval_value.float_of(v)),
+    }
+}
+
+// The zero of a Simd's lane type, where a sum starts.
+fn lane_zero(l: types.Ty) -> eval_value.Value {
+    match l {
+        TFixed(false, _) => VUInt(0),
+        TFloat => VFloat(0.0),
+        TFloat32 => VFloat32(0.0.to_float32()),
+        _ => VInt(0),
+    }
+}
+
+// `op` on each pair of lanes of two Simds.
+fn lanewise(self: Ev, op: ast.BinOp, l: types.Ty, a: eval_value.Value, b: eval_value.Value, sp: ast.Span) -> Result[eval_value.Value, Flow] {
+    let (xs, ys) = (eval_value.list_of(a), eval_value.list_of(b))
+    let mut out: List[eval_value.Value] = []
+    for (i, x) in xs.with_index() {
+        let y = ys[i]
+        let r = match (l, op) {
+            (TBool, BitAnd) => Ok(VBool(eval_value.bool_of(x) && eval_value.bool_of(y))),
+            (TBool, BitOr) => Ok(VBool(eval_value.bool_of(x) || eval_value.bool_of(y))),
+            (TBool, BitXor) => Ok(VBool(eval_value.bool_of(x) != eval_value.bool_of(y))),
+            _ => self.bin(op, l, x, y, sp),
+        }
+        match r {
+            Ok(v) => out.push(v),
+            Err(f) => {
+                return Err(f)
+            },
+        }
+    }
+    Ok(VList(out))
+}
+
 fn bin(self: Ev, op: ast.BinOp, ty: types.Ty, a: eval_value.Value, b: eval_value.Value, sp: ast.Span) -> Result[eval_value.Value, Flow] {
     match ty {
+        TSimd(l, _) => match op {
+            Eq => Ok(VBool(eval_value.eq(a, b))),
+            Ne => Ok(VBool(!eval_value.eq(a, b))),
+            _ => self.lanewise(op, l, a, b, sp),
+        },
         TInt => {
             let (x, y) = (eval_value.int_of(a), eval_value.int_of(b))
             match op {
@@ -958,6 +1006,16 @@ fn show_into(self: Ev, mut out: List[Str], v: eval_value.Value, t: types.Ty, top
             out.push(q.slice(1, q.len() - 1))
         },
         (TBytes, VBytes(b)) => out.push("{b}"),
+        (TSimd(e, _), VList(xs)) => {
+            out.push("simd([")
+            for (i, x) in xs.with_index() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                self.show_into(mut out, x, e, false)
+            }
+            out.push("])")
+        },
         (TList(e), VList(xs)) | (TArray(e, _), VList(xs)) => {
             out.push("[")
             for (i, x) in xs.with_index() {
@@ -1024,6 +1082,114 @@ fn cell(self: Ev, r: eval_value.Value) -> (Int, eval_value.Value) {
 }
 
 fn prim(mut self: Ev, name: Str, rt: types.Ty, t: types.Ty, args: List[eval_value.Value], sp: ast.Span) -> Result[eval_value.Value, Flow] {
+    match (name, rt) {
+        ("simd_splat", TSimd(_, n)) => {
+            let mut xs: List[eval_value.Value] = []
+            for _ in 0..<n {
+                xs.push(args[0])
+            }
+            return Ok(VList(xs))
+        },
+        ("simd_from_array", _) | ("simd_to_array", _) => {
+            return Ok(args[0])
+        },
+        ("simd_len", TSimd(_, n)) => {
+            return Ok(VInt(n))
+        },
+        ("simd_bitnot", TSimd(l, _)) => {
+            let all = match l {
+                TFixed(false, 64) => VInt(-1),
+                TFixed(false, bits) => VInt((1 << bits) - 1),
+                _ => VInt(-1),
+            }
+            return Ok(VList(eval_value.list_of(args[0]).map(|x| match self.bin(BitXor, l, x, all, sp) {
+                Ok(v) => v,
+                Err(_) => x,
+            })))
+        },
+        ("simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge", TSimd(l, _)) => {
+            let op = match name {
+                "simd_eq" => Eq,
+                "simd_ne" => Ne,
+                "simd_lt" => Lt,
+                "simd_le" => Le,
+                "simd_gt" => Gt,
+                _ => Ge,
+            }
+            return self.lanewise(op, l, args[0], args[1], sp)
+        },
+        // `w[i] < v[i] ? w[i] : v[i]`, as natively: NaN lanes as C has them
+        ("simd_min" | "simd_max", TSimd(l, _)) => {
+            let op = if name == "simd_min" { Lt } else { Gt }
+            let (vs, ws) = (eval_value.list_of(args[0]), eval_value.list_of(args[1]))
+            let mut out: List[eval_value.Value] = []
+            for (i, v) in vs.with_index() {
+                let w = ws[i]
+                let pick = match self.bin(op, l, w, v, sp) {
+                    Ok(VBool(true)) => w,
+                    _ => v,
+                }
+                out.push(pick)
+            }
+            return Ok(VList(out))
+        },
+        ("simd_sqrt", TSimd(l, _)) => {
+            return Ok(VList(eval_value.list_of(args[0]).map(|x| match l {
+                TFloat32 => VFloat32(eval_value.float32_of(x).sqrt()),
+                _ => VFloat(eval_value.float_of(x).sqrt()),
+            })))
+        },
+        // lane 0 first, then each in order, with the scalar `+`
+        ("simd_sum", TSimd(l, _)) => {
+            let mut s = lane_zero(l)
+            for x in eval_value.list_of(args[0]) {
+                match self.bin(Add, l, s, x, sp) {
+                    Ok(v) => {
+                        s = v
+                    },
+                    Err(f) => {
+                        return Err(f)
+                    },
+                }
+            }
+            return Ok(s)
+        },
+        ("simd_min_lane" | "simd_max_lane", TSimd(l, _)) => {
+            let op = if name == "simd_min_lane" { Lt } else { Gt }
+            let xs = eval_value.list_of(args[0])
+            let mut m = xs[0]
+            for x in xs.skip(1) {
+                match self.bin(op, l, x, m, sp) {
+                    Ok(VBool(true)) => {
+                        m = x
+                    },
+                    _ => {},
+                }
+            }
+            return Ok(m)
+        },
+        ("simd_any", _) => {
+            return Ok(VBool(eval_value.list_of(args[0]).any(|x| eval_value.bool_of(x))))
+        },
+        ("simd_all", _) => {
+            return Ok(VBool(eval_value.list_of(args[0]).all(|x| eval_value.bool_of(x))))
+        },
+        ("simd_count", _) => {
+            return Ok(VInt(eval_value.list_of(args[0]).filter(|x| eval_value.bool_of(x)).len()))
+        },
+        ("simd_not", _) => {
+            return Ok(VList(eval_value.list_of(args[0]).map(|x| VBool(!eval_value.bool_of(x)))))
+        },
+        ("simd_choose", _) => {
+            let (ms, xs, ys) = (eval_value.list_of(args[0]), eval_value.list_of(args[1]), eval_value.list_of(args[2]))
+            let mut out: List[eval_value.Value] = []
+            for (i, m) in ms.with_index() {
+                out.push(if eval_value.bool_of(m) { xs[i] } else { ys[i] })
+            }
+            return Ok(VList(out))
+        },
+        _ => {},
+    }
     match name {
         "map_at" => {
             let kv = args[1]

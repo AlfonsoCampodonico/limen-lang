@@ -82,6 +82,7 @@ Statements are separated by a newline or `;`. Two statements on one line without
 | `()` | the unit value `()` | Type of statements and of functions without `->`. |
 | `List[T]` | growable sequence | A value: assigning or passing it never shares mutation (section 8). |
 | `Array[T, N]` | exactly `N` elements | A value type stored inline, like a struct. `N` is an integer literal, or a type parameter that stands for one (section 4). |
+| `Simd[T, N]` | `N` lanes of `T`, worked on together | A vector for SIMD instructions, a value type like `Array`. The lane type `T` is `Int`, `Int8` to `Int32`, `UInt8` to `UInt64`, `Float`, `Float32` or `Bool`, and `N` is a literal, 2, 4, 8, 16, 32 or 64, with at most 64 bytes in all (E0102): `Simd[Float32, 16]`, `Simd[UInt8, 64]` and `Simd[Int, 8]` are the widest. Made from a list literal of exactly `N` lanes where a `Simd` is expected (`let v: Simd[Int32, 4] = [1, 2, 3, 4]`), from `splat(x)`, every lane `x`, or from an `Array[T, N]` with `simd(a)`; read with `v[i]` (lanes are not assigned one by one, E0209) and `v.to_array()`. The arithmetic and bitwise operators work lane by lane, with each lane's result what the scalar operator gives it, so it wraps, panics on division by zero and shifts as section 5 says; a scalar on the right goes in every lane (`v * 2.0`). Compiled to the C compiler's vector types for the portable target, so the machine's vector instructions where it has them; no build depends on one. Prints as `simd([1, 2, 3, 4])`. |
 | `(A, B)`, `(A, B, C)`, ... | tuples of 2 to 8 values | Written `(1, "a")`, read with `.0`, `.1`, unpacked with patterns. |
 | `Map[K, V]` | keys to values | Keys are the integer types, `Str`, `Bytes`, `Bool`, or tuples, structs and enums made of them (E0113). A value, like `List`; iterates in insertion order. |
 | `Option[T]` | `Some(T)`, `None` | From the prelude. |
@@ -571,6 +572,8 @@ The integer types are `Int` (also called `Int64`), `Int8`, `Int16`, `Int32` and 
 The bitwise operators bind as in Go: `|` and `^` with `+`, `&` and the shifts with `*`, so `x & mask == 0` is `(x & mask) == 0` and `a + b << 2` is `a + (b << 2)`. `|` between two expressions is always this operator; a closure's `|x|` and an or-pattern's `A | B` are where an expression cannot be. A shift count of 64 or more shifts every bit out: `x << 64` is `0` and `x >> 64` is `0` or `-1` by the sign of `x`; a negative count panics (`negative shift count`), the same in both backends. `>>` is arithmetic; `x.shift_right_unsigned(n)` shifts in zeros instead (section 11).
 
 Both operands must have the same type. The **ordered** types are the integer types, `Float`, `Float32`, `Str` and `Bytes` (byte order), `Bool` (`false` first), `()`, and lists, arrays, tuples, structs and enums whose items are ordered. Those compare item by item: lists and arrays lexicographically (a prefix comes first), tuples and structs field by field in declaration order, enums by variant in declaration order and then by payload, so `None` sorts after every `Some`. Maps, functions, capabilities, channels, `dyn` values and type parameters have no order (E0201), unless the type parameter has the bound `Ordered` or `Key` (section 4). On `Int`, `/` truncates toward zero, `%` takes the sign of the dividend, and division or remainder by zero panics. On `Float` and `Float32`, comparisons follow IEEE, so NaN is unequal to everything, and division by zero gives infinity. Inside a list, tuple, struct or enum, and in `sort()`, floats use a total order with NaN first, so sorting never misbehaves.
+
+On a `Simd[T, N]`, `+`, `-`, `*` and `/` take number lanes, `%`, `<<` and `>>` integer lanes, and `&`, `|` and `^` integer or `Bool` lanes; `-x` takes the lanes `-x` takes, and `~x` integer lanes. Each works lane by lane, giving lane `i` what the scalar operator gives lane `i` of each operand, so a division by zero in any lane panics, as for the scalar. The right operand may be a scalar of the lane type, which goes in every lane: `v * 2.0`, `bytes >> 4`. `==` and `!=` compare every lane and give one `Bool`. `<`, `<=`, `>` and `>=` are refused (E0201), because a vector has no single order: the methods `lt`, `le`, `gt` and `ge` compare lane by lane and give a `Simd[Bool, N]`, a mask (section 11).
 
 ### Literals and constructors
 
@@ -1658,6 +1661,17 @@ What a generator returns (section 6), and `.iter()` of a `List`, `Map` or `Set`.
 
 `len()` (always `N`), `get(i)`, `contains(x)`, `to_list()`, indexing with `a[i]`, and `for x in a`.
 
+### Simd[T, N]
+
+| Lanes | Methods |
+| --- | --- |
+| every lane type | `len()` (always `N`), `to_array()` (an `Array[T, N]`), `eq(w)`, `ne(w)` (a mask: `Simd[Bool, N]`) |
+| number lanes | `lt(w)`, `le(w)`, `gt(w)`, `ge(w)` (masks); `min(w)`, `max(w)` (lane by lane: lane `i` is `w[i]` when `w[i] < v[i]`, for `min`, else `v[i]`, so a NaN in `v` stays); `sum()` (the lanes added in order, from lane 0, with the scalar `+`: it wraps as the lane type does, and a `Float32` sum is rounded at each step); `min_lane()`, `max_lane()` (the smallest and largest lane, the first one found from lane 0) |
+| `Float`, `Float32` lanes | `sqrt()` |
+| `Bool` lanes (masks) | `any()`, `all()`, `count()` (how many are true), `not()` (each lane flipped), `choose(a, b)` (a `Simd` of `N` lanes of any type: lane `i` of `a` where lane `i` of the mask is true, else of `b`) |
+
+A sum or a minimum is in a fixed lane order, so it gives the same result everywhere, the same as `limen eval`, whatever instructions the C compiler picks.
+
 ### Option[T] and Result[T, E]
 
 `x ?? default` is the value inside `Some` or `Ok`, or `default` otherwise; `default` is evaluated only when it is needed. `??` binds tighter than arithmetic, so `counts.get(w) ?? 0 + 1` adds 1 to the count. There is no `unwrap_or`; using it is error E0105 with a fix that rewrites it. `and_then` is called `flat_map`, as on lists; `and_then` is E0105 with a fix that renames it.
@@ -1712,6 +1726,8 @@ What a generator returns (section 6), and `.iter()` of a `List`, `Map` or `Set`.
 | `map()`, `map(pairs)` | a new `Map[K, V]`, empty or from a `List[(K, V)]` |
 | `bytes(list)` | a new `Bytes` from a `List[Int]` of values 0 to 255 |
 | `bytes_of(x, n)` | a new `Bytes` of `n` bytes, each `x` (0 to 255) |
+| `splat(x)` | the `Simd[T, N]` expected where it is written, with `x` in every lane: `let zero: Simd[Float32, 8] = splat(0.0)`, `v + splat(1)`; where no `Simd` is expected, E0207 |
+| `simd(a)` | the `Array[T, N]` `a` as a `Simd[T, N]` |
 | `assert(cond)` | panic with `assertion failed` unless `cond` is true |
 | `assert_eq(a, b)` | panic with `assertion failed: <a> != <b>` unless `a == b` |
 | `keep(x)` | `()`; `x` counts as used, so the work that made it is not optimized away (for benchmarks, section 12) |
@@ -1915,6 +1931,7 @@ String interpolation and `to_str()` use these rules. At the top level a `Str` pr
 | `Bool` | `true` / `false` |
 | `()` | `()` |
 | `List`, `Array` | `[1, 2, 3]` |
+| `Simd` | `simd([1, 2, 3, 4])` |
 | struct | `Pair { first: 1, second: "a" }` |
 | enum | `None`, `Some(3)`, `Rect(2.0, 3.0)` |
 | function | `<fn>` |

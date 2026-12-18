@@ -122,6 +122,8 @@ struct Cg {
     wrappers: List[Wrapper],
     // the C signatures of kept callbacks, each with its trampolines
     kepts: List[List[ffi.CTy]],
+    // the Simd types used, each a C vector type
+    simds: List[types.Ty],
     // blocking calls' jobs, vbj<n>_: each one's struct and the function
     // that makes the call
     bjobs: List[Str],
@@ -155,8 +157,33 @@ fn show(t: types.Ty) -> Str {
 
 fn is_scalar(t: types.Ty) -> Bool {
     match t {
-        TInt | TFloat | TFloat32 | TBool | TUnit | TFixed(_, _) => true,
+        TInt | TFloat | TFloat32 | TBool | TUnit | TFixed(_, _) | TSimd(_, _) => true,
         _ => false,
+    }
+}
+
+// A Simd type's C name, `S_f32x8`, and its lanes' C type (Bool lanes are
+// bytes holding 0 or 1).
+fn simd_name(l: types.Ty, n: Int) -> Str {
+    let lane = match l {
+        TInt => "i64",
+        TFloat => "f64",
+        TFloat32 => "f32",
+        TBool => "b8",
+        TFixed(sg, b) => "{if sg { "i" } else { "u" }}{b}",
+        _ => "x",
+    }
+    "S_{lane}x{n}"
+}
+
+fn simd_lane_ctype(l: types.Ty) -> Str {
+    match l {
+        TInt => "int64_t",
+        TFloat => "double",
+        TFloat32 => "float",
+        TBool => "int8_t",
+        TFixed(sg, b) => "{if sg { "" } else { "u" }}int{b}_t",
+        _ => "int64_t",
     }
 }
 
@@ -197,6 +224,12 @@ fn cname(mut self: Cg, t: types.Ty) -> Str {
         TStr => "Str",
         TBytes => "Bytes",
         TFixed(sg, n) => types.fixed_name(sg, n),
+        TSimd(l, n) => {
+            if !self.simds.contains(t) {
+                self.simds.push(t)
+            }
+            simd_name(l, n)
+        },
         TFn(ps, r) => {
             for p in ps {
                 let _ = self.cname(p)
@@ -265,6 +298,7 @@ fn ctype(mut self: Cg, t: types.Ty) -> Str {
         TUnit => "W_Unit",
         TStr | TBytes => "WStr*",
         TFixed(sg, n) => "{if sg { "" } else { "u" }}int{n}_t",
+        TSimd(_, _) => self.cname(t),
         TFn(..) => "WClo*",
         TDyn(..) => "WDyn*",
         TCap(_) => "WCap*",
@@ -485,6 +519,14 @@ fn walk(mut self: Cg, root: Str, rty: types.Ty, steps: List[ir.Step]) -> (Str, t
                         e = "({e}).a[w_idx({ia}, {len}, {wh})]"
                         t = el
                     },
+                    TSimd(TBool, len) => {
+                        e = "(({e})[w_idx({ia}, {len}, {wh})] != 0)"
+                        t = TBool
+                    },
+                    TSimd(el, len) => {
+                        e = "({e})[w_idx({ia}, {len}, {wh})]"
+                        t = el
+                    },
                     _ => panic("walk index"),
                 }
             },
@@ -497,6 +539,14 @@ fn walk(mut self: Cg, root: Str, rty: types.Ty, steps: List[ir.Step]) -> (Str, t
                     },
                     TArray(el, _) => {
                         e = "({e}).a[{ia}]"
+                        t = el
+                    },
+                    TSimd(TBool, _) => {
+                        e = "(({e})[{ia}] != 0)"
+                        t = TBool
+                    },
+                    TSimd(el, _) => {
+                        e = "({e})[{ia}]"
                         t = el
                     },
                     _ => panic("walk index"),
@@ -727,6 +777,16 @@ fn binop(mut self: Cg, op: ast.BinOp, t: types.Ty, a: Str, b: Str, sp: ast.Span)
         (TFloat, Div) => "({a} / {b})",
         // in float, never double: each result rounded once, to single precision
         (TFloat32, Add | Sub | Mul | Div) => "((float){a} {float_op(op)} (float){b})",
+        // Simd: the vector instructions where they give each lane what the
+        // scalar operator gives; lane by lane, with the scalar operator,
+        // where they would not (division by zero, shift counts)
+        (TSimd(_, _), Add | Sub | Mul | BitAnd | BitOr | BitXor) => "({a} {arith_op(op)} {b})",
+        (TSimd(TFloat, _), Div) | (TSimd(TFloat32, _), Div) => "({a} / {b})",
+        (TSimd(l, n), Div | Mod | Shl | Shr) => {
+            let each = self.binop(op, l, "({a})[i_]", "({b})[i_]", sp)
+            let cn = self.cname(t)
+            "(\{ {cn} r_; for (int i_ = 0; i_ < {n}; i_++) r_[i_] = {each}; r_; })"
+        },
         (TStr, Add) | (TBytes, Add) => "Str_concat({a}, {b})",
         (TList(_), Add) => {
             let n = self.cname(t)
@@ -1323,6 +1383,11 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
             let e = self.mk_enum(ty, k, xs)
             self.set(ind, dst, e)
         },
+        MkList(TSimd(l, k), args) => {
+            let xs = self.atoms(args)
+            let n = self.cname(TSimd(l, k))
+            self.set(ind, dst, "(({n})\{ {xs.join(", ")} })")
+        },
         MkList(ty, args) if is_array(ty) => {
             let xs = self.atoms(args)
             let n = self.cname(ty)
@@ -1771,10 +1836,69 @@ fn blocking_call(mut self: Cg, ind: Str, dst: Str, t: types.Ty, cs: ffi.CSig, fi
 }
 
 // A built-in method on receiver type `rt`, its arguments `a` already C.
+// A Simd's lanes one by one: `body` gives lane i_ of the result.
+fn lanes(mut self: Cg, ind: Str, dst: Str, rty: types.Ty, n: Int, body: Str) {
+    let cn = self.cname(rty)
+    self.set(ind, dst, "(\{ {cn} r_; for (int i_ = 0; i_ < {n}; i_++) r_[i_] = {body}; r_; })")
+}
+
 fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, a: List[Str], sp: ast.Span) {
     let arg = |i: Int| a[i]
     match (name, rt) {
         ("list_len" | "array_len", TArray(_, TLen(n))) => self.set(ind, dst, "{n}"),
+        ("simd_splat", TSimd(_, n)) => {
+            let cn = self.cname(rt)
+            let mut xs: List[Str] = []
+            for _ in 0..<n {
+                xs.push(arg(0))
+            }
+            self.set(ind, dst, "(({cn})\{ {xs.join(", ")} })")
+        },
+        ("simd_from_array", TSimd(_, n)) => self.lanes(ind, dst, rt, n, "({arg(0)}).a[i_]"),
+        ("simd_len", TSimd(_, n)) => self.set(ind, dst, "{n}"),
+        ("simd_to_array", TSimd(l, n)) => {
+            let ct = self.ctype(t)
+            let x = match l {
+                TBool => "(({arg(0)})[i_] != 0)",
+                _ => "({arg(0)})[i_]",
+            }
+            self.line(ind, "\{")
+            self.line(ind, "  {ct} r_;")
+            self.line(ind, "  for (int i_ = 0; i_ < {n}; i_++) r_.a[i_] = {x};")
+            self.line(ind, "  {dst} = r_;")
+            self.line(ind, "}")
+        },
+        ("simd_bitnot", TSimd(_, _)) => self.set(ind, dst, "(~{arg(0)})"),
+        ("simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge", TSimd(_, n)) => {
+            let o = match name {
+                "simd_eq" => "==",
+                "simd_ne" => "!=",
+                "simd_lt" => "<",
+                "simd_le" => "<=",
+                "simd_gt" => ">",
+                _ => ">=",
+            }
+            self.lanes(ind, dst, TSimd(TBool, n), n, "(({arg(0)})[i_] {o} ({arg(1)})[i_])")
+        },
+        ("simd_min", TSimd(_, n)) => self.lanes(ind, dst, rt, n, "(({arg(1)})[i_] < ({arg(0)})[i_] ? ({arg(1)})[i_] : ({arg(0)})[i_])"),
+        ("simd_max", TSimd(_, n)) => self.lanes(ind, dst, rt, n, "(({arg(1)})[i_] > ({arg(0)})[i_] ? ({arg(1)})[i_] : ({arg(0)})[i_])"),
+        ("simd_sqrt", TSimd(l, n)) => self.lanes(ind, dst, rt, n, "{if l == TFloat32 { "sqrtf" } else { "sqrt" }}(({arg(0)})[i_])"),
+        // lane 0 first, then each in order, with the scalar `+`
+        ("simd_sum", TSimd(l, n)) => {
+            let add = self.binop(Add, l, "s_", "({arg(0)})[i_]", sp)
+            let ct = self.ctype(l)
+            self.set(ind, dst, "(\{ {ct} s_ = 0; for (int i_ = 0; i_ < {n}; i_++) s_ = {add}; s_; })")
+        },
+        ("simd_min_lane" | "simd_max_lane", TSimd(l, n)) => {
+            let o = if name == "simd_min_lane" { "<" } else { ">" }
+            let ct = self.ctype(l)
+            self.set(ind, dst, "(\{ {ct} m_ = ({arg(0)})[0]; for (int i_ = 1; i_ < {n}; i_++) if (({arg(0)})[i_] {o} m_) m_ = ({arg(0)})[i_]; m_; })")
+        },
+        ("simd_any", TSimd(_, n)) => self.set(ind, dst, "(\{ bool f_ = false; for (int i_ = 0; i_ < {n}; i_++) f_ |= ({arg(0)})[i_] != 0; f_; })"),
+        ("simd_all", TSimd(_, n)) => self.set(ind, dst, "(\{ bool f_ = true; for (int i_ = 0; i_ < {n}; i_++) f_ &= ({arg(0)})[i_] != 0; f_; })"),
+        ("simd_count", TSimd(_, n)) => self.set(ind, dst, "(\{ int64_t k_ = 0; for (int i_ = 0; i_ < {n}; i_++) k_ += ({arg(0)})[i_] != 0; k_; })"),
+        ("simd_not", TSimd(_, _)) => self.set(ind, dst, "({arg(0)} ^ 1)"),
+        ("simd_choose", TSimd(_, n)) => self.lanes(ind, dst, t, n, "(({arg(0)})[i_] ? ({arg(1)})[i_] : ({arg(2)})[i_])"),
         ("array_get", TArray(el, TLen(n))) => {
             let v = self.dup_of(el, "({arg(0)}).a[{arg(1)}]")
             self.opt_from(ind, dst, t, "{arg(1)} >= 0 && {arg(1)} < {n}", v)
@@ -3344,6 +3468,32 @@ fn type_defs(mut self: Cg) -> List[Str] {
         _ => false,
     })
     let named = self.topo()
+    // Simd types: C vector types, aligned only as their lanes are, so one
+    // can sit anywhere a lane can (in a struct, a list's items)
+    for t in self.simds {
+        match t {
+            TSimd(l, k) => {
+                let n = self.cname(t)
+                let lc = simd_lane_ctype(l)
+                let size = k * match l {
+                    TInt | TFloat => 8,
+                    TFloat32 => 4,
+                    TFixed(_, b) => b / 8,
+                    _ => 1,
+                }
+                out.push("typedef {lc} {n} __attribute__((vector_size({size}), aligned({size / k})));")
+                out.push("#define {n}_dup(x) (x)\n#define {n}_drop(x) ((void)0)\n#define {n}_share(x) ((void)0)")
+                out.push("static inline bool {n}_eq({n} a, {n} b) \{ for (int i_ = 0; i_ < {k}; i_++) if (!(a[i_] == b[i_])) return false; return true; }")
+                let ln = self.cname(l)
+                let shown = match l {
+                    TBool => "Bool_show(b, x[i_] != 0, false)",
+                    _ => "{ln}_show(b, x[i_], false)",
+                }
+                out.push("static void {n}_show(WBuf *b, {n} x, bool top) \{ (void)top; buf_puts(b, \"simd([\"); for (int i_ = 0; i_ < {k}; i_++) \{ if (i_) buf_puts(b, \", \"); {shown}; } buf_puts(b, \"])\"); }")
+            },
+            _ => {},
+        }
+    }
     // forward typedefs
     for t in lists + named {
         let n = self.cname(t)
@@ -3763,7 +3913,7 @@ fn flat_table(self: Cg, ts: List[types.Ty]) -> Map[Str, Bool] {
 
 fn flat_in(self: Cg, t: types.Ty, seen: List[Str], mut memo: Map[Str, Bool]) -> Bool {
     match t {
-        TInt | TFloat | TFloat32 | TStr | TBytes | TBool | TUnit | TFixed(_, _) => true,
+        TInt | TFloat | TFloat32 | TStr | TBytes | TBool | TUnit | TFixed(_, _) | TSimd(_, _) => true,
         TList(e) | TArray(e, _) => self.flat_in(e, seen, mut memo),
         TNamed(..) => {
             let n = show(t)
@@ -4028,6 +4178,7 @@ pub fn program(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime
         cstructs: [],
         wrappers: [],
         kepts: [],
+        simds: [],
         bjobs: [],
         vols: [],
         pure: pure.analyse(prog),

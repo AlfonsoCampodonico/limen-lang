@@ -1527,6 +1527,72 @@ fn main(root: Root) {
     "0.3 0.300000011920929 0.1 0.333333 0.333333343267441\n[-1.0, 2.25, 3.5] 1.5 -0.1 true true 0.2 [7.0, -2.0, 4.5]\n1.67772e+07 1.67772e+07 1e+10 7.0 0.547723 2.5 0\n300.0 -3.0 inf nan 9223372036854775807\n(0.1, [0.2]) true 1.67772e+07 1e-06\n";
   says "float32-mixed" "fn main(root: Root) {\n    let a: Float32 = 1.0\n    let b = 2.0\n    let c = a + b\n}\n" "E0201" "expected `Float32`, found `Float`";
   errs "float32-mod" "fn main(root: Root) {\n    let a: Float32 = 1.0\n    let c = a % a\n}\n" [ "E0201" ];
+  out "simd" {|struct P {
+    v: Simd[Float32, 4],
+    n: Int,
+}
+
+fn scale(p: P, k: Float32) -> P {
+    P { v: p.v * k, n: p.n }
+}
+
+fn dot(a: Simd[Float32, 8], b: Simd[Float32, 8]) -> Float32 {
+    (a * b).sum()
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let a: Simd[Float32, 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    let b: Simd[Float32, 8] = splat(0.5)
+    out.print("{a + b} {a * 2.0} {dot(a, b)} {a[3]} {a.len()}")
+    let x: Simd[Int32, 4] = [7, -8, 2147483647, 0]
+    let y: Simd[Int32, 4] = [2, 3, 1, 5]
+    out.print("{x + y} {x / y} {x % y} {x << y} {x >> 1} {-x} {~x} {x & y} {x.min(y)} {x.max_lane()} {x.sum()}")
+    let m = x.gt(y)
+    out.print("{m} {m.any()} {m.all()} {m.count()} {m.choose(x, y)} {m.not()} {x == x} {x != y}")
+    let u: Simd[UInt8, 16] = splat(250)
+    out.print("{u + splat(10)} {(u * 3).to_array()}")
+    let arr: Array[Int, 2] = [5, 6]
+    let v = simd(arr)
+    out.print("{v}")
+    let big: Simd[UInt64, 2] = [(-1).to_uint64(), 3]
+    let ints: Simd[Int, 4] = [1, 2, 3, 4]
+    let f: Simd[Float, 4] = [1.0, 4.0, 9.0, 0.0 / 0.0]
+    out.print("{big + splat(1)} {big >> 63} {ints * ints} {f.sqrt()} {f == f} {f.eq(f)} {f.min(splat(2.0))} {-f}")
+    let mb: Simd[Bool, 4] = [true, false, true, true]
+    let nb: Simd[Bool, 4] = splat(true)
+    out.print("{mb & nb} {mb | mb.not()} {mb ^ nb} {mb.eq(nb)} {mb[1]} {mb.to_array()}")
+    let s: Simd[Int8, 64] = splat(100)
+    out.print("{(s + s).sum()} {(s * splat(3)).max_lane()} {s.len()}")
+    let p = P { v: [1.0, 2.0, 3.0, 4.0], n: 1 }
+    let q = scale(p, 0.5)
+    out.print("{q} {p == q} {q == scale(p, 0.5)}")
+    let mut vs: List[Simd[Int16, 8]] = []
+    for i in 0..<3 {
+        vs.push(splat(i.to_int16()))
+    }
+    let mut acc: Simd[Int16, 8] = splat(0)
+    for w in vs {
+        acc = acc + w * 1000
+    }
+    out.print("{vs.len()} {acc} {(acc, 1)} {Some(acc)}")
+    let k: Simd[UInt32, 4] = [1, 2, 3, 4]
+    out.print("{k << 31} {~k} {k.to_array()} {k.lt(splat(3))}")
+}
+|}
+    "simd([1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5]) simd([2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0]) 18.0 4.0 8\nsimd([9, -5, -2147483648, 5]) simd([3, -2, 2147483647, 0]) simd([1, -2, 0, 0]) simd([28, -64, -2, 0]) simd([3, -4, 1073741823, 0]) simd([-7, 8, -2147483647, 0]) simd([-8, 7, -2147483648, -1]) simd([2, 0, 1, 0]) simd([2, -8, 1, 0]) 2147483647 2147483646\nsimd([true, false, true, false]) true false 2 simd([7, 3, 2147483647, 5]) simd([false, true, false, true]) true true\nsimd([4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4]) [238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238]\nsimd([5, 6])\nsimd([0, 4]) simd([1, 0]) simd([1, 4, 9, 16]) simd([1.0, 2.0, 3.0, nan]) false simd([true, true, true, false]) simd([1.0, 2.0, 2.0, nan]) simd([-1.0, -4.0, -9.0, nan])\nsimd([true, false, true, true]) simd([true, true, true, true]) simd([false, true, false, false]) simd([true, false, true, true]) false [true, false, true, true]\n0 44 64\nP { v: simd([0.5, 1.0, 1.5, 2.0]), n: 1 } false true\n3 simd([3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000]) (simd([3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000]), 1) Some(simd([3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000]))\nsimd([2147483648, 0, 2147483648, 0]) simd([4294967294, 4294967293, 4294967292, 4294967291]) [1, 2, 3, 4] simd([true, true, false, false])\n";
+  panics "simd-div-zero" "fn main(root: Root) {\n    let a: Simd[Int, 4] = [1, 2, 3, 4]\n    let z: Simd[Int, 4] = [1, 0, 1, 1]\n    root.stdout.print(\"{a / z}\")\n}\n" "division by zero";
+  errs "simd-bad-lane" "fn main(root: Root) {\n    let a: Simd[Str, 4] = splat(\"x\")\n}\n" [ "E0102" ];
+  says "simd-lanes" "fn main(root: Root) {\n    let a: Simd[Int, 3] = splat(1)\n}\n" "E0102" "2, 4, 8, 16, 32 or 64 lanes";
+  says "simd-too-wide" "fn main(root: Root) {\n    let a: Simd[Int, 16] = splat(1)\n}\n" "E0102" "more than the 64";
+  errs "simd-arity" "fn main(root: Root) {\n    let a: Simd[Int] = splat(1)\n}\n" [ "E0109" ];
+  says "simd-literal-count" "fn main(root: Root) {\n    let a: Simd[Int, 4] = [1, 2, 3]\n}\n" "E0201" "expected 4 lanes";
+  says "simd-splat-unknown" "fn main(root: Root) {\n    let a = splat(2)\n}\n" "E0207" "`splat` makes the `Simd` expected here";
+  says "simd-no-order" "fn main(root: Root) {\n    let a: Simd[Int, 4] = splat(1)\n    let b = a < a\n}\n" "E0201" "v.lt(w)";
+  says "simd-lane-assign" "fn main(root: Root) {\n    let mut a: Simd[Int, 4] = splat(1)\n    a[0] = 3\n}\n" "E0209" "a lane of a `Simd`";
+  errs "simd-float-mod" "fn main(root: Root) {\n    let a: Simd[Float, 2] = splat(1.0)\n    let b = a % a\n}\n" [ "E0201" ];
+  says "simd-choose-lanes" "fn main(root: Root) {\n    let a: Simd[Int, 4] = splat(1)\n    let f: Simd[Float, 2] = splat(1.0)\n    let h = a.lt(a).choose(f, f)\n}\n" "E0201" "`choose` picks between two `Simd`s of 4 lanes";
+  errs "simd-mixed-lanes" "fn main(root: Root) {\n    let a: Simd[Int32, 4] = splat(1)\n    let b: Simd[Int, 4] = splat(1)\n    let c = a + b\n}\n" [ "E0201" ];
   says "int-mixed" "fn main(root: Root) {\n    let a: Int8 = 5\n    let n = 3\n    let c = a + n\n}\n" "E0201" "convert it with `.to_int8()`";
   says "int-mixed-signs" "fn f(x: Int16) {}\n\nfn main(root: Root) {\n    let b: UInt16 = 7\n    f(b)\n}\n" "E0201" "convert it with `.to_int16()`";
   says "int-to-int" "fn f(x: Int) {}\n\nfn main(root: Root) {\n    let b: Int32 = 7\n    f(b)\n}\n" "E0201" "convert it with `.to_int()`";

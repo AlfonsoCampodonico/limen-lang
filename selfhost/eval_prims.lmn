@@ -16,7 +16,7 @@ use types
 
 // The prims eval.lmn implements itself.
 pub fn in_eval() -> List[Str] {
-    ["map_at", "atomic_new", "atomic_get", "atomic_set", "atomic_add", "atomic_swap", "atomic_compare_and_set", "shared_new", "shared_get", "shared_set", "shared_update", "keep"]
+    ["map_at", "atomic_new", "atomic_get", "atomic_set", "atomic_add", "atomic_swap", "atomic_compare_and_set", "shared_new", "shared_get", "shared_set", "shared_update", "keep", "simd_splat", "simd_from_array", "simd_len", "simd_to_array", "simd_bitnot", "simd_eq", "simd_ne", "simd_lt", "simd_le", "simd_gt", "simd_ge", "simd_min", "simd_max", "simd_sqrt", "simd_sum", "simd_min_lane", "simd_max_lane", "simd_any", "simd_all", "simd_count", "simd_not", "simd_choose"]
 }
 
 // The prims that only a refused program reaches: channels, and the

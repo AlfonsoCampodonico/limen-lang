@@ -83,6 +83,7 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
             let t = check_expr(mut st, cx, fx, a)
             match st.subst.repr(t) {
                 TInt | TFloat | TFloat32 | TFixed(true, _) | TErr => t,
+                TSimd(TInt | TFloat | TFloat32 | TFixed(true, _), _) => t,
                 TVar(_) => {
                     st.unify_at(a.span, TInt, t)
                     TInt
@@ -101,6 +102,7 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
             let t = check_expr(mut st, cx, fx, a)
             match st.subst.repr(t) {
                 TInt | TFixed(_, _) | TErr => t,
+                TSimd(TInt | TFixed(_, _), _) => t,
                 TVar(_) => {
                     st.unify_at(a.span, TInt, t)
                     TInt
@@ -135,7 +137,7 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
                 _ => {
                     expect(mut st, cx, fx, i, TInt)
                     match st.subst.repr(t) {
-                        TList(el) | TArray(el, _) => el,
+                        TList(el) | TArray(el, _) | TSimd(el, _) => el,
                         TErr => TErr,
                         _ => {
                             st.report(diag.error("E0201", a.span, "only lists, arrays and maps can be indexed, found `{st.show(t)}`"))
@@ -273,6 +275,15 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             }
             st.set_type(e, want)
         },
+        (EList(es), TSimd(el, n)) => {
+            for x in es {
+                expect(mut st, cx, fx, x, el)
+            }
+            if es.len() != n {
+                st.report(diag.error("E0201", e.span, "expected {n} lane{env.plural(n)} for `{st.show(want)}`, found {es.len()}"))
+            }
+            st.set_type(e, want)
+        },
         (EList(es), TArray(el, n)) => {
             for x in es {
                 expect(mut st, cx, fx, x, el)
@@ -334,6 +345,13 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             st.set_type(e, t)
             st.unify_at(e.span, want, t)
         },
+        // `splat(x)` and `simd(a)` where a `Simd` is expected, or a type
+        // that was wrong, and said so
+        (ECall(callee, args), TSimd(_, _)) | (ECall(callee, args), TErr) if is_simd_maker(st, callee) => {
+            let t = check_call(mut st, cx, fx, e, callee, args, e.span, Some(want))
+            st.set_type(e, t)
+            st.unify_at(e.span, want, t)
+        },
         (EBlock(b), _) => {
             expect_block(mut st, cx, fx, b, want)
             st.set_type(e, want)
@@ -379,6 +397,20 @@ fn float_left(mut st: env.State, cx: env.Cx, fx: env.Fx, a: ast.Expr, b: ast.Exp
 fn is_int_literal(st: env.State, e: ast.Expr) -> Bool {
     match env.form(st.rewrites, e) {
         EInt(_) => true,
+        _ => false,
+    }
+}
+
+fn is_simd_maker(st: env.State, e: ast.Expr) -> Bool {
+    match env.form(st.rewrites, e) {
+        EVar(n) => n == "splat" || n == "simd",
+        _ => false,
+    }
+}
+
+fn is_simd_call(st: env.State, e: ast.Expr) -> Bool {
+    match env.form(st.rewrites, e) {
+        ECall(callee, _) => is_simd_maker(st, callee),
         _ => false,
     }
 }
@@ -1163,7 +1195,7 @@ fn method_defaults(cx: env.Cx, key: Str) -> List[Option[ast.Expr]] {
 
 // The built-in functions: `assert(c)`, `channel(n)`, `map()`, ...,
 // unless a local or a function of the program has the name.
-fn builtin_call(mut st: env.State, cx: env.Cx, fx: env.Fx, n: Str, args: List[ast.Expr], sp: ast.Span) -> Option[types.Ty] {
+fn builtin_call(mut st: env.State, cx: env.Cx, fx: env.Fx, n: Str, args: List[ast.Expr], sp: ast.Span, want: Option[types.Ty]) -> Option[types.Ty] {
     if fx.is_local(n) || cx.fns.contains(n) {
         return None
     }
@@ -1275,6 +1307,70 @@ fn builtin_call(mut st: env.State, cx: env.Cx, fx: env.Fx, n: Str, args: List[as
             st.map_keys = [(sp, k)] + st.map_keys
             Some(TMap(k, v))
         },
+        // `splat(x)`: a `Simd` with x in every lane, of the type expected here
+        "splat" => {
+            let w = match want {
+                Some(t) => Some(st.subst.repr(t)),
+                None => None,
+            }
+            match (args, w) {
+                ([a], Some(TSimd(l, n))) => {
+                    expect(mut st, cx, fx, a, l)
+                    Some(TSimd(l, n))
+                },
+                // the type expected was wrong, and said so
+                ([a], Some(TErr)) => {
+                    check_expr(mut st, cx, fx, a)
+                    Some(TErr)
+                },
+                ([a], _) => {
+                    check_expr(mut st, cx, fx, a)
+                    st.report(diag.error("E0207", sp, "`splat` makes the `Simd` expected here, and none is").note("say which, as in `let v: Simd[Int32, 8] = splat(0)`"))
+                    Some(TErr)
+                },
+                _ => {
+                    wrong_count(mut st, cx, fx, args, sp, "`splat` takes 1 argument, the value of every lane")
+                    Some(TErr)
+                },
+            }
+        },
+        // `simd(a)`: the `Array[T, N]` a as a `Simd[T, N]`
+        "simd" => match args {
+            [a] => {
+                let w = match want {
+                    Some(t) => st.subst.repr(t),
+                    None => TErr,
+                }
+                match w {
+                    TSimd(l, n) => expect(mut st, cx, fx, a, TArray(l, TLen(n))),
+                    _ => {
+                        let _ = check_expr(mut st, cx, fx, a)
+                    },
+                }
+                let at = st.subst.repr(st.type_of(a))
+                match at {
+                    TArray(l, k) => {
+                        let l = st.subst.repr(l)
+                        match (env.simd_lane_bytes(l), st.subst.repr(k)) {
+                            (Some(bytes), TLen(n)) if [2, 4, 8, 16, 32, 64].contains(n) && n * bytes <= 64 => Some(TSimd(l, n)),
+                            _ => {
+                                st.report(diag.error("E0201", a.span, "`Array[{st.show(l)}, {st.show(k)}]` cannot be a `Simd`").note("a `Simd` has 2, 4, 8, 16, 32 or 64 lanes of a number type or Bool, 64 bytes at most"))
+                                Some(TErr)
+                            },
+                        }
+                    },
+                    TErr => Some(TErr),
+                    t => {
+                        st.report(diag.error("E0201", a.span, "`simd` takes an `Array`, found `{st.show(t)}`"))
+                        Some(TErr)
+                    },
+                }
+            },
+            _ => {
+                wrong_count(mut st, cx, fx, args, sp, "`simd` takes 1 argument, an `Array`")
+                Some(TErr)
+            },
+        },
         "panic" => {
             match args {
                 [a] => expect(mut st, cx, fx, a, TStr),
@@ -1308,7 +1404,7 @@ fn check_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, callee: as
             st.set_inst(callee, [("$default", t)])
             return t
         },
-        EVar(n) => match builtin_call(mut st, cx, fx, n, args, sp) {
+        EVar(n) => match builtin_call(mut st, cx, fx, n, args, sp, want) {
             Some(done) => {
                 return done
             },
@@ -2389,6 +2485,13 @@ fn builtin_method_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, r
         ("contains", TList(a)) | ("contains", TArray(a, _)) => {
             st.compared = [(nsp, a, "contains")] + st.compared
         },
+        ("choose", TSimd(TBool, n)) => match st.subst.repr(m.result) {
+            TSimd(_, k) if k == n => {},
+            TErr => {},
+            t => {
+                st.report(diag.error("E0201", nsp, "`choose` picks between two `Simd`s of {n} lanes, found `{st.show(t)}`"))
+            },
+        },
         _ => {},
     }
     m.result
@@ -2563,6 +2666,10 @@ fn check_target(mut st: env.State, cx: env.Cx, lhs: ast.Expr, assign: Bool) {
         },
         EIndex(b, _) if st.subst.repr(st.type_of(b)) == TBytes && !assign => {
             let d = diag.error("E0209", lhs.span, "a byte of `Bytes` cannot be passed as `mut`").note("assign it instead: `b[i] = x`")
+            st.report(d)
+        },
+        EIndex(b, _) if is_simd(st, st.type_of(b)) => {
+            let d = diag.error("E0209", lhs.span, "a lane of a `Simd` cannot be changed on its own").note("make a new one: `mask.choose(splat(x), v)` puts x where the mask is true")
             st.report(d)
         },
         _ => {},
@@ -3198,6 +3305,44 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: a
                 TErr
             },
         },
+        // `v op w` on Simd vectors: a scalar on the right is splatted
+        _ if op != Eq && op != Ne && is_simd(st, ta) => {
+            let lane = match st.subst.repr(ta) {
+                TSimd(l, _) => l,
+                _ => TErr,
+            }
+            let simple = match env.form(st.rewrites, b) {
+                EInt(_) | EFloat(_) | EBool(_) => true,
+                EUn(Neg, x) => match env.form(st.rewrites, x) {
+                    EInt(_) | EFloat(_) => true,
+                    _ => false,
+                },
+                _ => false,
+            }
+            if simple {
+                expect(mut st, cx, fx, b, lane)
+            } else if is_simd_call(st, b) {
+                expect(mut st, cx, fx, b, ta)
+            } else {
+                let tb = check_expr(mut st, cx, fx, b)
+                match st.subst.repr(tb) {
+                    TSimd(_, _) | TVar(_) | TErr => st.unify_at(b.span, ta, tb),
+                    _ => st.unify_at(b.span, lane, tb),
+                }
+            }
+            match op {
+                Lt | Le | Gt | Ge => {
+                    st.report(diag.error("E0201", sp, "operator `{op_name(op)}` cannot be applied to `{st.show(ta)}`").note("compare lane by lane with `v.lt(w)`, `v.le(w)`, `v.gt(w)` and `v.ge(w)`, which give a `Simd` of Bools"))
+                    TBool
+                },
+                _ => if simd_ok(op, lane) {
+                    st.subst.repr(ta)
+                } else {
+                    bad_operands(mut st, sp, op, st.subst.repr(ta))
+                    TErr
+                },
+            }
+        },
         _ => {
             // a literal on the left takes the right's type: `1 + x` with x a UInt8
             let ta = match (env.form(st.rewrites, a), st.subst.repr(ta)) {
@@ -3275,6 +3420,32 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: a
                 },
             }
         },
+    }
+}
+
+fn is_simd(st: env.State, t: types.Ty) -> Bool {
+    match st.subst.repr(t) {
+        TSimd(_, _) => true,
+        _ => false,
+    }
+}
+
+// the operators a Simd of these lanes takes
+fn simd_ok(op: ast.BinOp, lane: types.Ty) -> Bool {
+    match op {
+        Add | Sub | Mul | Div => match lane {
+            TInt | TFloat | TFloat32 | TFixed(_, _) => true,
+            _ => false,
+        },
+        Mod | Shl | Shr => match lane {
+            TInt | TFixed(_, _) => true,
+            _ => false,
+        },
+        BitAnd | BitOr | BitXor => match lane {
+            TInt | TFixed(_, _) | TBool => true,
+            _ => false,
+        },
+        _ => false,
     }
 }
 
