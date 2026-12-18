@@ -17845,6 +17845,60 @@ fn main(root: Root) {
   errs "refined-in-constructor" "type Port = Int where 1..=65535\n\nfn pick() -> Option[Port] {\n    Some(0)\n}\n\nfn main() {\n    let a: Option[Port] = Some(70000)\n    let b: Result[Port, Str] = Ok(-1)\n    let c: List[Option[Port]] = [Some(0)]\n    let d: (Port, Str) = (0, \"x\")\n    let n = 5\n    let e: Option[Port] = Some(n)\n}\n" [ "E0140"; "E0140"; "E0140"; "E0140"; "E0140"; "E0201" ];
   errs "refined-method-base-name" "type Port = Int where 1..=65535\n\nfn abs(self: Port) -> Port {\n    self\n}\n\nfn main() {}\n" [ "E0106" ];
   errs "refined-method-private" ~modules:[ ("net", "pub type Port = Int where 1..=65535\n\nfn secret(self: Port) -> Int {\n    self * 2\n}\n") ] "use net\n\nfn main(root: Root) {\n    let p: net.Port = 22\n    root.stdout.print(\"{p.secret()}\")\n}\n" [ "E0402" ];
+  (* src/regex.ml, the checker's copy of the regex module for patterns
+     of refined types, agrees with src/std/regex.lmn: on patterns made from
+     fuzz/regexes.lmn's pieces, each compiles or fails with the same
+     message, and matches the same texts *)
+  (let pieces =
+     [| "a"; "b"; "\xc3\xa9"; "."; "*"; "+"; "?"; "*?"; "+?"; "|"; "("; ")"; "(?:"; "(?P<g>"; "(?<h>"; "["; "]"; "[^"; "-"; "^"; "$"; "\\d"; "\\w";
+        "\\s"; "\\D"; "\\W"; "\\S"; "\\b"; "\\B"; "\\A"; "\\z"; "\\x"; "\\x4"; "\\x41"; "\\n"; "\\"; "{"; "}"; "{2}"; "{1,3}"; "{0,}"; "{99999}";
+        "(?i)"; "(?m)"; "(?s)"; "(?"; ","; "0"; "\x00"; "\xc3\xbf"; "\xf0\x9f\x98\x80"; "x"; "a-z"; "[a-c]"; "(a|b)"; "\\."; "w"; "o" |]
+   in
+   let seeds =
+     [ "a"; ""; "abc|abd"; "a*b+c?"; "a*?b+?c??"; "(a|b)*c"; "x{2,3}"; "x{2,}y{3}z{0,1}"; "[a-z0-9_]+@[a-z]+\\.com"; "[^\\d\\s]"; "\\bword\\b";
+       "^\\w+$"; "(?m)^line$"; "(?i)HeLLo"; "(?s)a.b"; "(?P<year>\\d{4})-(?P<month>\\d\\d)"; "(?<n>x)(?:y)"; "\\x41\\n\\t\\."; "\xc3\xa9+|[\xc3\xa9a]";
+       ".*"; "(a*)*"; "(|a)+"; "\\A\\z"; "[\\]\\-]"; "a{,3}"; "("; "["; "*"; "a{3,2}"; "\\"; "[a-z0-9]([-a-z0-9]*[a-z0-9])?"; "v[0-9]+" ]
+   in
+   let st = Random.State.make [| 1218 |] in
+   let piece () = pieces.(Random.State.int st (Array.length pieces)) in
+   let made =
+     List.init 1200 (fun _ ->
+         if Random.State.int st 3 = 0 then
+           let s = List.nth seeds (Random.State.int st (List.length seeds)) in
+           let k = Random.State.int st (String.length s + 1) in
+           String.sub s 0 k ^ piece () ^ String.sub s k (String.length s - k)
+         else String.concat "" (List.init (1 + Random.State.int st 6) (fun _ -> piece ())))
+   in
+   let pats = seeds @ made in
+   let texts =
+     [ ""; "a"; "aa"; "ab"; "abc"; "abd"; "aab"; "b"; "c"; "xx"; "xxx"; "xy"; "word"; "a word"; "line\nline"; "HeLLo"; "hello"; "a\nb"; "2026-12";
+       "\xc3\xa9"; "\xc3\xa9\xc3\xa9"; "A\n\t."; "x@y.com"; "abc@def.com"; "-]"; "1"; "_"; " "; "aaaaaaaaaaaaaaaa"; "web-1"; "v12"; "\xf0\x9f\x98\x80"; "{2}"; "\x00" ]
+   in
+   let lit s = Ast.quoted s false in
+   let src =
+     sprintf "use regex\n\nfn main(root: Root) {\n    let texts = [%s]\n    for p in [%s] {\n        match regex.compile(p) {\n            Ok(r) => root.stdout.print(texts.map(|t| if r.matches(t) { \"1\" } else { \"0\" }).join(\"\")),\n            Err(e) => root.stdout.print(e),\n        }\n    }\n}\n"
+       (String.concat ", " (List.map lit texts)) (String.concat ", " (List.map lit pats))
+   in
+   let want =
+     String.concat ""
+       (List.map
+          (fun p ->
+            (match Regex.compile p with
+             | Ok re -> String.concat "" (List.map (fun t -> if Regex.matches re t then "1" else "0") texts)
+             | Error m -> m)
+            ^ "\n")
+          pats)
+   in
+   out "regex-port-agrees" src want);
+  (* a `Str` refined by a pattern: literals checked when compiling, any
+     other value by `from` and as json decodes it *)
+  out "refined-pattern"
+    "// Refined types: a `Str` that matches a pattern, alone or with a length,\n// checked as a literal, through `from`, and as json decodes it.\nuse json\n\ntype Name = Str where len 1..=63, matches `[a-z0-9]([-a-z0-9]*[a-z0-9])?`\ntype Tag = Str where matches \"v[0-9]+\"\n\nstruct Spec {\n    name: Name,\n    tag: Option[Tag],\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    let n: Name = \"web-1\"\n    let t: Tag = \"v12\"\n    let o: Option[Tag] = Some(\"v3\")\n    out.print(\"{n} {t} {o}\")\n    out.print(\"{Name.from(\"Web\")} {Name.from(\"\")} {Name.from(\"ok\")} {Tag.from(\"v1x\")}\")\n    let s: Result[Spec, Str] = json.decode(`{\"name\": \"-bad\", \"tag\": \"v1\"}`)\n    out.print(\"{s}\")\n    let s2: Result[Spec, Str] = json.decode(`{\"name\": \"good\", \"tag\": \"x\"}`)\n    out.print(\"{s2}\")\n    let s3: Result[Spec, Str] = json.decode(`{\"name\": \"good\", \"tag\": \"v7\"}`)\n    out.print(\"{s3}\")\n}\n"
+    "web-1 v12 Some(\"v3\")\nErr(\"expected a string that matches `[a-z0-9]([-a-z0-9]*[a-z0-9])?`\") Err(\"expected a length from 1 to 63, found 0\") Ok(\"ok\") Err(\"expected a string that matches `v[0-9]+`\")\nErr(\"`name`: expected a string that matches `[a-z0-9]([-a-z0-9]*[a-z0-9])?`\")\nErr(\"`tag`: expected a string that matches `v[0-9]+`\")\nOk(Spec { name: \"good\", tag: Some(\"v7\") })\n";
+  errs "refined-pattern-errors"
+    "// Refined types with patterns: literals that do not match, and patterns\n// that are not ones or refine something other than a `Str`.\ntype Name = Str where len 1..=5, matches \"[a-z]+\"\ntype Tag = Str where matches \"v[0-9]+\"\ntype Bad = Str where matches \"[a-\"\ntype Bad2 = Int where matches \"x\"\ntype Bad3 = Str where 1..=3, matches \"x\"\ntype Bad4 = Str where matches \"(?=x)\"\n\nfn tag() -> Tag {\n    \"x1\"\n}\n\nfn main(root: Root) {\n    let a: Name = \"Web\"\n    let b: Name = \"abcdefg\"\n    let c: Tag = \"v\"\n    let d: Option[Tag] = Some(\"v2\")\n    let e: Option[Tag] = Some(\"w2\")\n}\n"
+    [ "E0141"; "E0141"; "E0141"; "E0141"; "E0140"; "E0140"; "E0140"; "E0140"; "E0140" ];
+  errs "refined-pattern-not-plain" "type T = Str where matches \"{1}\"\n\nfn main() {}\n" [ "E0003" ];
   errs "refined-literal" "type Port = Int where 1..=65535\n\nfn main() {\n    let p: Port = 0\n    let q: Port = -1\n    let r: Port = 65536\n}\n" [ "E0140"; "E0140"; "E0140" ];
   errs "refined-str-literal" "type Label = Str where len 1..=3\n\nfn main() {\n    let a: Label = \"abcd\"\n    let b: Label = \"\"\n    let c: Label = \"abc\"\n}\n" [ "E0140"; "E0140" ];
   errs "refined-list-literal" "type Port = Int where 1..=65535\n\nfn main() {\n    let xs: List[Port] = [1, 0]\n}\n" [ "E0140" ];

@@ -564,6 +564,11 @@ let refined_call q tn tsp name nsp args (e : expr) =
     e.edesc
   end
 
+(* The name a module that declares a refined type with a pattern gives
+   the standard library's regex module, which its `from` calls: one no
+   program can write, so it never meets the module's own names. *)
+let regex_use = "regex$"
+
 let rec expr env locals (e : expr) : expr =
   let ex = expr env locals in
   let d =
@@ -1126,7 +1131,22 @@ and refined_fns (a : alias_decl) (r : refine) : item list =
     e (EBlock { stmts = [ { sdesc = SLet (false, "r", sp, Some self_ty, e (ECall (e (EVar "#refine"), [ v ]))); sspan = sp } ];
                 tail = Some (e (ECall (e (EVar "Ok"), [ e (EVar "r") ]))); bspan = sp })
   in
-  let body = { stmts = []; tail = Some (e (EIf (cond, { stmts = []; tail = Some ok; bspan = sp }, Some (e (ECall (e (EVar "Err"), [ msg ])))))); bspan = sp } in
+  let block x = { stmts = []; tail = Some x; bspan = sp } in
+  let fail m = e (ECall (e (EVar "Err"), [ m ])) in
+  (* a pattern: `regex.must(p).matches(v)`, through the module's own name
+     for regex, [regex_use] *)
+  let ok =
+    match r.rf_pat with
+    | None -> ok
+    | Some (p, _) ->
+      let re = e (EMethod (e (EVar regex_use), "must", sp, [ e (EStr (if p = "" then [] else [ SPLit p ])) ])) in
+      let pmsg = e (EStr [ SPLit ("expected a string that matches `" ^ p ^ "`") ]) in
+      e (EIf (e (EMethod (re, "matches", sp, [ v ])), block ok, Some (fail pmsg)))
+  in
+  let body =
+    if conds = [] then block ok
+    else block (e (EIf (cond, block ok, Some (fail msg))))
+  in
   let fn name p pty ret body conv =
     IFn
       { fn_name = a.ty_name ^ "$" ^ name; fn_span = a.ty_span; fn_gen = []; fn_params = [ { prm_name = p; prm_span = sp; prm_ty = pty; prm_default = None; prm_mut = false } ];
@@ -1477,6 +1497,13 @@ let contracts (d : fn_decl) : item list =
    whose body starts with `let (a, b, want) = (1, 2, 3)`. Each copy is renamed
    on its own afterwards, which gives every copy fresh expression nodes. A
    bench's value is passed to `keep`. *)
+(* A module that declares a refined type with a pattern uses the standard
+   library's regex module, under [regex_use], for the type's `from`. *)
+let with_regex (items : item list) (uses : use_decl list) =
+  match List.find_map (function IType { ty_where = Some { rf_pat = Some _; rf_span; _ }; _ } -> Some rf_span | _ -> None) items with
+  | Some span when not (List.exists (fun u -> u.u_as = Some regex_use) uses) -> uses @ [ { u_path = "regex"; u_as = Some regex_use; u_span = span } ]
+  | _ -> uses
+
 let rec expand_table (it : item) : item list =
   match it with
   | IType ({ ty_where = Some r; _ } as a) -> IType a :: refined_fns a r
@@ -1658,7 +1685,7 @@ let load ?cache:c ?(deps : Package.dep list = []) ?root ?roots path src : item l
             (fun m -> if List.exists (fun u -> use_name u = m) f.uses then None else Some { u_path = m; u_as = None; u_span = span })
             [ "prop"; "shape" ]
     in
-    let main = { mname = ""; mfile = path; mitems = f.items; muses = uses; mroot; mdir; mpkg = None; mmain = false } in
+    let main = { mname = ""; mfile = path; mitems = f.items; muses = with_regex f.items uses; mroot; mdir; mpkg = None; mmain = false } in
     let rec visit (m : modinfo) =
       let dir = if is_std m then "" else Filename.dirname m.mfile in
       (* two uses that give one name to two modules *)
@@ -1721,7 +1748,7 @@ let load ?cache:c ?(deps : Package.dep list = []) ?root ?roots path src : item l
               let mpkg = if from_dep then Some path else if std then None else m.mpkg in
               let mroot = if std then "" else if from_dep then Filename.dirname p else m.mroot in
               let mdir = if std || from_dep then "" else match Filename.dirname rel with "." -> "" | d -> d in
-              let mi = { mname = rel; mfile = p; mitems = items; muses = f.uses; mroot; mdir; mpkg; mmain = from_dep } in
+              let mi = { mname = rel; mfile = p; mitems = items; muses = with_regex items f.uses; mroot; mdir; mpkg; mmain = from_dep } in
               Hashtbl.replace mods key mi;
               visit mi
               end)

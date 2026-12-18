@@ -18,6 +18,7 @@ use diag
 use fmtspec
 use env
 use exhaust
+use regex
 use types
 use walk
 
@@ -489,11 +490,26 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             SPLit(_) => true,
             SPExpr(_) => false,
         }) => {
-            let len = parts.fold(0, |k, p| match p {
-                SPLit(x) => k + x.len(),
-                SPExpr(_) => k,
-            })
+            let text = parts.map(|p| match p {
+                SPLit(x) => x,
+                SPExpr(_) => "",
+            }).join("")
+            let len = text.len()
             refined_literal(mut st, cx, e.span, n, "a string of length {len}", len)
+            // a pattern, once the length is right
+            match cx.refined.get(n) {
+                Some((_, r)) if in_range(r, len) => match r.pattern {
+                    Some((p, _)) => match regex.compile(p) {
+                        Ok(re) if !re.matches(text) => {
+                            let s = env.short(n)
+                            st.report(diag.error("E0140", e.span, "{ast.quoted(text, false)} is not a `{s}`, which matches `{p}`").note("a value that is not a literal becomes a `{s}` through `{s}.from(v)`, which checks it"))
+                        },
+                        _ => {},
+                    },
+                    None => {},
+                },
+                _ => {},
+            }
             st.set_type(e, want)
         },
         // `#refine(v)`, only in the `from` function written for a refined

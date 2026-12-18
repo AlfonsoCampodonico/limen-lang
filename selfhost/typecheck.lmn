@@ -16,6 +16,7 @@ use exhaust
 use ffi
 use phases
 use prelude
+use regex
 use types
 use walk
 
@@ -148,9 +149,21 @@ fn refined_types(mut cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
                             if !a.generics.is_empty() {
                                 st.report(diag.error("E0141", a.span, "a refined type has no type parameters, but `{env.short(a.name)}` has some"))
                             }
+                            match (b, r.pattern) {
+                                (TInt, Some(_)) | (TFixed(_, _), Some(_)) => {
+                                    let shown = st.show(b)
+                                    st.report(bad("`matches` refines a `Str`; an integer type is refined by its value: `{shown} where 1..=65535`"))
+                                },
+                                (TStr, Some((p, _))) => match regex.compile(p) {
+                                    Ok(_) => {},
+                                    Err(m) => st.report(bad("`{p}` is not a pattern: {m}").note("the pattern is a regular expression of the standard library's `regex` module")),
+                                },
+                                _ => {},
+                            }
                             match (b, r.len) {
-                                (TStr, false) => st.report(bad("a `Str` is refined by its length: `Str where len 1..=63`")),
-                                (TInt, true) | (TFixed(_, _), true) => {
+                                (TStr, false) if r.pattern.is_some() && r.lo.is_none() && r.hi.is_none() => {},
+                                (TStr, false) => st.report(bad("a `Str` is refined by its length or a pattern: `Str where len 1..=63`, `Str where matches \"[a-z]+\"`")),
+                                (TInt, true) | (TFixed(_, _), true) if r.pattern.is_none() => {
                                     let shown = st.show(b)
                                     st.report(bad("`len` refines a `Str`; an integer type is refined by its value: `{shown} where 1..=65535`"))
                                 },
