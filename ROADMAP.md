@@ -453,6 +453,13 @@ of it breaks code, so it can land in a 1.x.
   `filter`, `take` and `zip` over them, and `List`, `Map`, `Set` and
   `stream` readable the same way. Decide first: compiled to a state
   machine, or run on a fiber, which the runtime already has.
+  Done: compiled to a state machine, so it needs no fiber and runs in
+  `limen eval` as natively. A function whose body has a
+  `yield` returns an `Iter[T]` (the prelude's `interface Iter[T]`, a
+  `dyn` value), and `for` reads it; `map`, `filter`, `take` and `zip` on
+  an `Iter` are lazy, `.iter()` reads a `List`, `Map` or `Set`, and
+  `stream.lines` and `stream.chunks` read a file. E0134 for a `yield`
+  where no generator can take it.
 - Derive, and macros only if derive is not enough. The compiler writes
   conversions only for JSON, YAML, TOML, protobuf and SQL rows; a type
   should be able to ask for the others the same way (`@derive(...)`:

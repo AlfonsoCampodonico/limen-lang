@@ -84,7 +84,7 @@ pub fn block_kids(b: ast.Block) -> List[ast.Expr] {
 
 fn stmt(s: ast.Stmt) -> List[ast.Expr] {
     match s.desc {
-        SLet(_, _, _, _, e) | SExpr(e) | SLetPat(_, e) => [e],
+        SLet(_, _, _, _, e) | SExpr(e) | SLetPat(_, e) | SYield(e) => [e],
         SAssign(a, b) => [a, b],
         SReturn(e) => maybe(e),
         SWhile(c, body) | SFor(_, _, c, body) | SForPat(_, c, body) => [c] + block_kids(body),

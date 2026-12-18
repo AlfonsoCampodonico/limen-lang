@@ -315,6 +315,7 @@ fn block(mut lt: Lint, scope: Scope, b: ast.Block) {
                 expr(mut lt, scope, e)
                 unused_result(mut lt, e)
             },
+            SYield(e) => expr(mut lt, scope, e),
             SAssign(a, v) => {
                 expr(mut lt, scope, a)
                 expr(mut lt, scope, v)

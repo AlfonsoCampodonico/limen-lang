@@ -127,7 +127,7 @@ typearg ::= type | int
 
 # ---------- blocks and statements ----------
 block ::= "{" ws (stmt (stsep stmt)* (sp ";")?)? ws "}"
-stmt  ::= let | return | while | for | defer | "break" | "continue" | expr (sp "=" ws expr)?
+stmt  ::= let | return | while | for | defer | yield | "break" | "continue" | expr (sp "=" ws expr)?
 # `defer` takes a block, or one statement other than `let`
 defer  ::= "defer" sp1 (block | return | while | for | "break" | "continue" | expr (sp "=" ws expr)?)
 let    ::= "let" sp1 ("mut" sp1)? (ident sp (":" sp type sp)? | upat sp | spat sp) "=" ws expr | letpat
@@ -139,6 +139,8 @@ tpat   ::= "(" ws pattern (isep pattern)* (ws ",")? ws ")"
 # pattern (`let Point { x, y } = p`)
 upat   ::= "(" ws (ident | upat) (isep (ident | upat))* (ws ",")? ws ")"
 return ::= "return" (sp1 expr)?
+# in a generator: a function that returns `Iter[T]`
+yield  ::= "yield" sp1 expr
 while  ::= "while" sp1 cond sp block
 # a condition: an expression, or parts joined by `&&` of which one at least is
 # `let PATTERN = EXPR`; beside a `let`, `||` and `|>` need parentheses

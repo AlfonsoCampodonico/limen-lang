@@ -282,6 +282,7 @@ pub fn type_name(t: types.Ty) -> Option[Str] {
         TList(_) => Some("List"),
         TMap(..) => Some("Map"),
         TNamed(n, _) if n == "Option" || n == "Result" || n == "IoError" => Some(n),
+        TDyn("Iter", _) => Some("Iter"),
         _ => None,
     }
 }

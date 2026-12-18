@@ -857,6 +857,7 @@ and block env locals (b0 : block) : block =
             let a' = expr env !locals a in
             if a' == a && b' == b then s.sdesc else SAssign (a', b')
           | SExpr x -> let x' = expr env !locals x in if x' == x then s.sdesc else SExpr x'
+          | SYield x -> let x' = expr env !locals x in if x' == x then s.sdesc else SYield x'
           | SReturn x -> let x' = opt_same (expr env !locals) x in if x' == x then s.sdesc else SReturn x'
           | SWhile (c, body) ->
             let body' = block env !locals body in

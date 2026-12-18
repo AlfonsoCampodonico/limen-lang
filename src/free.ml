@@ -60,7 +60,7 @@ and fv_block bound acc b =
         match s.sdesc with
         | SLet (_, n, _, _, e) -> (n :: bound, fv bound acc e)
         | SAssign (l, r) -> (bound, fv bound (fv bound acc l) r)
-        | SExpr e -> (bound, fv bound acc e)
+        | SExpr e | SYield e -> (bound, fv bound acc e)
         | SReturn (Some e) -> (bound, fv bound acc e)
         | SReturn None | SBreak | SContinue -> (bound, acc)
         | SWhile (c, body) -> (bound, fv_block bound (fv bound acc c) body)
@@ -109,7 +109,7 @@ and block_escape b =
     (fun s ->
       match s.sdesc with
       | SReturn _ -> true
-      | SLet (_, _, _, _, e) | SExpr e -> has_escape e
+      | SLet (_, _, _, _, e) | SExpr e | SYield e -> has_escape e
       | SAssign (l, r) -> has_escape l || has_escape r
       | SWhile (c, body) -> has_escape c || block_escape body
       | SFor (_, _, e, body) -> has_escape e || block_escape body

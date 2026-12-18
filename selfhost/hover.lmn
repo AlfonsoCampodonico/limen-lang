@@ -165,7 +165,7 @@ fn cond_exprs(cs: List[ast.Cond], mut acc: List[ast.Expr]) {
 fn block_exprs(b: ast.Block, mut acc: List[ast.Expr]) {
     for s in b.stmts {
         match s.desc {
-            SLet(_, _, _, _, e) | SExpr(e) => expr_exprs(e, mut acc),
+            SLet(_, _, _, _, e) | SExpr(e) | SYield(e) => expr_exprs(e, mut acc),
             SAssign(a, v) => {
                 expr_exprs(a, mut acc)
                 expr_exprs(v, mut acc)

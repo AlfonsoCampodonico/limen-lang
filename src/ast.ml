@@ -195,6 +195,7 @@ and stmt_desc =
   | SBreak
   | SContinue
   | SDefer of block (* runs when the enclosing block is left, in reverse order of the defers *)
+  | SYield of expr (* `yield e`: hand out the next value of a generator (a function returning `Iter[T]`) *)
 
 and fn_decl = {
   fn_name : string;

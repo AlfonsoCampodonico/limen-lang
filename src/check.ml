@@ -105,6 +105,7 @@ type fctx = {
   mutable in_group : int; (* inside a group body: no return, no `?` *)
   mutable in_defer : int; (* inside a deferred body: nothing may leave it *)
   ret_te : ty_expr option; (* the declared result type, for fix-its *)
+  yield_ty : ty option; (* a generator: the type of what it yields (its result is `Iter` of it) *)
 }
 
 (* [via]: for each capability not written in the parameters' types, the
@@ -379,6 +380,11 @@ let rec resolve ctx env (te : ty_expr) : ty =
   | TyName ("Array", _) ->
     err ctx "E0109" te.tspan "`Array` takes an element type and a size, as in `Array[Float, 4]`"
       ~notes:[ "the size is a number, or a type parameter that stands for one: `fn sum[N](xs: Array[Int, N])`" ];
+    TErr
+  | TyName ("Iter", [ a ]) -> TDyn ("Iter", [ resolve ctx env a ])
+  | TyName ("Iter", args) ->
+    err ctx "E0109" te.tspan (sprintf "`Iter` takes 1 type argument, found %d" (List.length args))
+      ~notes:[ "write the type of the values it hands out: `Iter[Int]`" ];
     TErr
   | TyName ("dyn", [ { tdesc = TyName (i, _); tspan } ]) when List.mem i builtin_bounds ->
     err ctx "E0102" tspan (sprintf "`%s` is a built-in bound, not an interface with methods; it cannot be `dyn`" i)
@@ -944,6 +950,7 @@ let builtin_tname t =
   | TList _ -> Some "List"
   | TMap _ -> Some "Map"
   | TNamed (("Option" | "Result" | "IoError") as n, _) -> Some n
+  | TDyn ("Iter", _) -> Some "Iter"
   | _ -> None
 
 (* The fixed-size integers Bytes reads and writes at an offset, by method
@@ -1368,7 +1375,7 @@ and block_kids (b : block) =
   List.concat_map
     (fun s ->
       match s.sdesc with
-      | SLet (_, _, _, _, x) | SExpr x | SLetPat (_, x) -> [ x ]
+      | SLet (_, _, _, _, x) | SExpr x | SLetPat (_, x) | SYield x -> [ x ]
       | SAssign (a, x) -> [ a; x ]
       | SReturn x -> Option.to_list x
       | SWhile (c, b) | SFor (_, _, c, b) | SForPat (_, c, b) -> c :: block_kids b
@@ -1463,7 +1470,7 @@ let rec block_assigns (b : block) =
       match s.sdesc with
       | SAssign (a, _) -> Option.to_list (Option.map (fun p -> (a.espan, p)) (place_path a))
       | SWhile (_, b) | SFor (_, _, _, b) | SForPat (_, _, b) | SDefer b -> block_assigns b
-      | SLet _ | SExpr _ | SLetPat _ | SLetElse _ | SWhileLet _ | SReturn _ | SBreak | SContinue -> [])
+      | SLet _ | SExpr _ | SLetPat _ | SLetElse _ | SWhileLet _ | SReturn _ | SBreak | SContinue | SYield _ -> [])
     b.stmts
 
 let rec assigned_in (e : expr) =
@@ -2395,7 +2402,7 @@ and check_method_value ?rt ctx f e recv name nsp args =
     err ctx "E0207" recv.espan "the type of this value is not known here; add a type annotation";
     check_args ctx f args;
     TErr
-  | TDyn _ | TParam _ -> (
+  | (TDyn _ | TParam _) when (match rt with TDyn ("Iter", _) -> builtin_method ctx rt name nsp.file = None | _ -> true) -> (
     (* `x.m(...)` where `x: T` and `T` is bounded by interfaces that declare
        `m`, or `x: dyn I` *)
     let g, bs =
@@ -3016,7 +3023,7 @@ and check_closure ctx f ps body want =
       ps
   in
   let ret = match want_ret with Some r -> r | None -> fresh () in
-  let cf = { ret_ty = ret; scopes = scope :: f.scopes; loops = 0; genv = f.genv; in_group = 0; in_defer = 0; ret_te = None } in
+  let cf = { ret_ty = ret; scopes = scope :: f.scopes; loops = 0; genv = f.genv; in_group = 0; in_defer = 0; ret_te = None; yield_ty = None } in
   let bt = check_expr ctx cf body in
   unify_at ctx body.espan ret bt;
   TFn (pts, ret)
@@ -3767,6 +3774,11 @@ and check_stmt ctx f s : bool =
     expect ctx f rhs lt;
     false
   | SExpr e -> ignore (check_expr ctx f e); false
+  | SReturn (Some e) when f.yield_ty <> None && f.yield_ty <> Some TErr ->
+    err ctx "E0134" s.sspan "a generator's `return` takes no value: it ends the values it hands out"
+      ~notes:[ "hand the value out first with `yield`, then `return`" ];
+    ignore (check_expr ctx f e);
+    true
   | SReturn eo ->
     if f.in_defer > 0 then err ctx "E0115" s.sspan "`return` cannot leave a `defer` body"
     else if f.in_group > 0 then
@@ -3786,7 +3798,7 @@ and check_stmt ctx f s : bool =
     let t = check_expr ctx f e in
     let el =
       match repr t with
-      | TList a | TArray (a, _) -> a
+      | TList a | TArray (a, _) | TDyn ("Iter", [ a ]) -> a
       | TErr -> TErr
       | TVar _ ->
         let a = fresh () in
@@ -3794,7 +3806,7 @@ and check_stmt ctx f s : bool =
         a
       | t ->
         err ctx "E0201" e.espan
-          (sprintf "`for` can only iterate over a `List`, found `%s`" (show t))
+          (sprintf "`for` can only iterate over a `List` or an `Iter`, found `%s`" (show t))
           ~notes:(if t = TStr then [ "use `.lines()` or `.split(...)` to get a `List[Str]`" ] else []);
         TErr
     in
@@ -3804,6 +3816,19 @@ and check_stmt ctx f s : bool =
     ignore (check_block ctx f b);
     f.loops <- f.loops - 1;
     pop f;
+    false
+  | SYield e ->
+    (match f.yield_ty with
+     | None ->
+       err ctx "E0134" s.sspan "`yield` cannot hand out a value from a closure; only a function can be a generator"
+         ~notes:[ "write a function that returns `Iter[T]` and call it from the closure" ];
+       ignore (check_expr ctx f e)
+     | Some t ->
+       if f.in_defer > 0 then err ctx "E0134" s.sspan "`yield` cannot hand out a value from a `defer` body"
+       else if f.in_group > 0 then
+         err ctx "E0134" s.sspan "`yield` cannot hand out a value from inside a `group` block; every task must finish first"
+           ~notes:[ "collect what the tasks make, and yield it after the group" ];
+       expect ctx f e t);
     false
   | SBreak | SContinue ->
     if f.loops = 0 then
@@ -3988,6 +4013,37 @@ let merge_bounds a b =
       if List.mem_assoc g acc then List.map (fun (h, p) -> if h = g then (h, p @ extra) else (h, p)) acc else acc @ [ (g, extra) ])
     a b
 
+(* The `yield`s of a body outside its closures, last first: where each is,
+   and whether a `defer` before it, in a block around it, waits to run. *)
+let rec gen_yields_block deferred (b : block) acc =
+  let d = ref deferred in
+  let acc =
+    List.fold_left
+      (fun acc s ->
+        match s.sdesc with
+        | SYield x -> (s.sspan, !d) :: gen_yields_expr !d x acc
+        | SDefer b -> d := true; gen_yields_block true b acc
+        | SWhile (c, b) | SFor (_, _, c, b) | SForPat (_, c, b) -> gen_yields_block !d b (gen_yields_expr !d c acc)
+        | SLet (_, _, _, _, x) | SExpr x | SLetPat (_, x) -> gen_yields_expr !d x acc
+        | SAssign (a, x) -> gen_yields_expr !d x (gen_yields_expr !d a acc)
+        | SReturn x -> (match x with Some x -> gen_yields_expr !d x acc | None -> acc)
+        | SLetElse (_, x, b) -> (match b with Some b -> gen_yields_block !d b (gen_yields_expr !d x acc) | None -> gen_yields_expr !d x acc)
+        | SWhileLet (_, b) -> gen_yields_block !d b acc
+        | SBreak | SContinue -> acc)
+      acc b.stmts
+  in
+  match b.tail with Some x -> gen_yields_expr !d x acc | None -> acc
+
+and gen_yields_expr d (e : expr) acc =
+  match e.edesc with
+  | EClosure _ -> acc
+  | EBlock b -> gen_yields_block d b acc
+  | EIf (c, b, els) ->
+    let acc = gen_yields_block d b (gen_yields_expr d c acc) in
+    (match els with Some x -> gen_yields_expr d x acc | None -> acc)
+  | EGroup (_, _, u, b) -> gen_yields_block d b (List.fold_left (fun acc x -> gen_yields_expr d x acc) acc (until_exprs u))
+  | _ -> List.fold_left (fun acc x -> gen_yields_expr d x acc) acc (expr_kids e)
+
 let check_fn ctx (d : fn_decl) (s : fsig) =
   cur_bounds := Option.value ~default:[] (Hashtbl.find_opt fn_cur_bounds d.fn_name);
   Hashtbl.reset param_kinds;
@@ -4017,7 +4073,21 @@ let check_fn ctx (d : fn_decl) (s : fsig) =
   List.iter2
     (fun p t -> Hashtbl.replace scope.vars p.prm_name { vty = t; vmut = p.prm_mut; vspan = p.prm_span; vkind = KParam })
     d.fn_params s.ps;
-  let f = { ret_ty = s.ret; scopes = [ scope ]; loops = 0; genv; in_group = 0; in_defer = 0; ret_te = d.fn_ret } in
+  let yields = gen_yields_block false d.fn_body [] in
+  let gen = if yields = [] then None else (match repr s.ret with TDyn ("Iter", [ t ]) -> Some t | _ -> None) in
+  if yields <> [] && gen = None then begin
+    let sp = fst (List.hd (List.rev yields)) in
+    err ctx "E0134" sp
+      (sprintf "`yield` makes `%s` a generator, so it returns `Iter[T]`, not `%s`" d.fn_name (show s.ret))
+      ~notes:[ "declare what it hands out, as in `fn " ^ d.fn_name ^ "(...) -> Iter[Int]`" ]
+  end;
+  if gen <> None then begin
+    List.iter (fun (sp, deferred) -> if deferred then err ctx "E0134" sp "`yield` cannot hand out a value while a `defer` waits to run"
+      ~notes:[ "a generator may be dropped before it ends, and its `defer` would never run; run the cleanup before `yield`, or in the code that reads the values" ]) (List.rev yields);
+    List.iter2 (fun p t -> if p.prm_mut then err ctx "E0134" p.prm_span (sprintf "a generator cannot take `mut %s`: it runs after the call returns, when the caller's place is gone" p.prm_name)
+      ~notes:[ "take the value, and hand out what changes" ] else ignore t) d.fn_params s.ps
+  end;
+  let f = { ret_ty = (if gen <> None then TUnit else s.ret); scopes = [ scope ]; loops = 0; genv; in_group = 0; in_defer = 0; ret_te = d.fn_ret; yield_ty = (if yields = [] then None else Some (Option.value ~default:TErr gen)) } in
   (* a default is checked here, once, against a type that is the same at
      every call: one without the function's type parameters *)
   List.iter2
@@ -4031,6 +4101,13 @@ let check_fn ctx (d : fn_decl) (s : fsig) =
       | None -> ())
     d.fn_params s.ps;
   match repr s.ret with
+  | _ when gen <> None ->
+    let bt = check_block ctx f d.fn_body in
+    (try unify TUnit bt
+     with Mismatch ->
+       let sp = match d.fn_body.tail with Some e -> e.espan | None -> d.fn_body.bspan in
+       err ctx "E0134" sp (sprintf "a generator's body has no value, but this has type `%s`" (show bt))
+         ~notes:[ "hand it out with `yield`" ])
   | t when has_dyn t -> expect_block ctx f d.fn_body s.ret (* the body's value becomes `dyn`, branch by branch *)
   | _ when (match d.fn_body.tail with Some x -> needs_type x | None -> false)
            || (match (d.fn_body.tail, repr s.ret) with Some { edesc = EInt _ | EList _ | EUn (Neg, { edesc = EInt _; _ }); _ }, (TFixed _ | TList (TFixed _)) -> true | _ -> false) ->

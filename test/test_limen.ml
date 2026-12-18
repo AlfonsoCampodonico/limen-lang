@@ -17035,6 +17035,32 @@ fn main(root: Root) {
   errs "dyn-branch-not-satisfied" (dshape ^ "fn main() {\n    let s: dyn Shape = if true { C { r: 1.0 } } else { Bad { n: 1 } }\n}\n") [ "E0111" ];
   errs "if-branches-still-agree" "fn main() {\n    let x = if true { 1 } else { \"a\" }\n}\n" [ "E0201" ];
 
+  (* ---------- generators and iterators ---------- *)
+  out "generators" (example "generators.lmn")
+    "[1, 2, 3, 4]\n[0, 9, 36, 81]\n[(\"a\", 0), (\"b\", 1), (\"c\", 2)]\nn 0\nn 1\nn 2\nSome(0) Some(1) Some(2) Some(1)\n";
+  (* the lazy adapters run each closure only for the values pulled, and in
+     order; `take` never pulls past its count *)
+  out "iter-lazy-order"
+    (main_wrap
+       "    let mut log: List[Str] = []\n    let mut src = [1, 2, 3, 4, 5].iter().map(|x| x * 10)\n    let firsts = src.take(2).to_list()\n    out.print(\"{firsts} {src.next()}\")\n    for x in [1, 2, 3].iter().filter(|x| x != 2) {\n        log.push(\"{x}\")\n    }\n    out.print(log.join(\",\"))")
+    "[10, 20] Some(10)\n1,3\n";
+  (* owned values (strings, lists, structs) live across a `yield` and are
+     freed when the generator ends early or is dropped *)
+  out "generator-owned-state"
+    "struct P {\n    name: Str,\n    tags: List[Str],\n}\n\nfn people(n: Int) -> Iter[P] {\n    let mut tags: List[Str] = []\n    for i in 0..<n {\n        let name = \"p{i}\"\n        tags.push(name)\n        yield P { name: name.to_upper(), tags }\n    }\n}\n\nfn words(s: Str) -> Iter[Str] {\n    for w in s.split(\" \") {\n        if w == \"stop\" {\n            return\n        }\n        yield w\n    }\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    for p in people(3) {\n        out.print(\"{p.name} {p.tags}\")\n    }\n    let mut g = people(5)\n    let _ = g.next()\n    out.print(\"{words(\"a b stop c\").to_list()} {words(\"x\").to_list()}\")\n}\n"
+    "P0 [\"p0\"]\nP1 [\"p0\", \"p1\"]\nP2 [\"p0\", \"p1\", \"p2\"]\n[\"a\", \"b\"] [\"x\"]\n";
+  (* Map and Set read the same way, and a generator can take any argument *)
+  out "iter-collections"
+    "use collections\n\nfn evens(xs: List[Int]) -> Iter[Int] {\n    for x in xs {\n        if x % 2 == 0 {\n            yield x\n        }\n    }\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    let mut m: Map[Str, Int] = map()\n    m[\"x\"] = 1\n    m[\"y\"] = 2\n    for (k, v) in m.iter() {\n        out.print(\"{k}={v}\")\n    }\n    let s = collections.set_of([3, 1, 3, 2])\n    out.print(\"{s.iter().map(|x| x + 1).to_list()} {evens([1, 2, 3, 4]).zip(s.iter()).to_list()}\")\n}\n"
+    "x=1\ny=2\n[4, 2, 3] [(2, 3), (4, 1)]\n";
+  errs "yield-not-iter" "fn f() -> Int {\n    yield 1\n    2\n}\n\nfn main() {}\n" [ "E0134" ];
+  errs "yield-in-closure" "fn f() -> Iter[Int] {\n    let g = || {\n        yield 1\n    }\n    yield 2\n}\n\nfn main() {}\n" [ "E0134" ];
+  errs "yield-wrong-type" "fn f() -> Iter[Int] {\n    yield \"a\"\n}\n\nfn main() {}\n" [ "E0201" ];
+  errs "yield-return-value" "fn f() -> Iter[Int] {\n    yield 1\n    return 2\n}\n\nfn main() {}\n" [ "E0134" ];
+  errs "yield-mut-param" "fn f(mut xs: List[Int]) -> Iter[Int] {\n    xs.push(1)\n    yield 1\n}\n\nfn main() {}\n" [ "E0134" ];
+  errs "yield-after-defer" "fn f(root: Root) -> Iter[Int] {\n    defer {\n        root.stdout.print(\"x\")\n    }\n    yield 1\n}\n\nfn main() {}\n" [ "E0134" ];
+  errs "for-not-iterable" "fn main() {\n    for x in 3 {\n    }\n}\n" [ "E0201" ];
+
   (* ---------- the Error interface and `?` into `dyn Error` ---------- *)
   let perr = "struct ParseError {\n    line: Int,\n}\n\nfn message(self: ParseError) -> Str {\n    \"bad line {self.line}\"\n}\n\n" in
   out "error-dyn-try" (perr ^ {|enum Problem {

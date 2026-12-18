@@ -927,6 +927,10 @@ pub fn block(mut st: State, cx: Context, locals: List[Str], b: ast.Block) -> ast
                 let x = expr(mut st, cx, inner, x)
                 SExpr(x)
             },
+            SYield(x) => {
+                let x = expr(mut st, cx, inner, x)
+                SYield(x)
+            },
             SReturn(x) => {
                 let x = opt_expr(mut st, cx, inner, x)
                 SReturn(x)

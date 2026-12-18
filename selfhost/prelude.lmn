@@ -14,6 +14,9 @@ struct ProcessOutput \{ pub code: Int, pub stdout: Str, pub stderr: Str }
 struct HttpResponse \{ pub status: Int, pub headers: Map[Str, Str], pub body: Str }
 struct Handle \{ pub addr: Int }
 struct FileInfo \{ pub size: Int, pub modified_ms: Int, pub is_file: Bool, pub is_dir: Bool, .. }
+interface Iter[T] \{
+    fn next(mut self) -> Option[T]
+}
 interface Error \{
     fn message(self) -> Str
     fn cause(self) -> Option[dyn Error]
@@ -84,12 +87,16 @@ fn rename(i: ast.Item) -> ast.Item {
 // Tuples of 2 to 8 items: generic structs `#tupleN` with fields `0`,
 // `1`, ..., placed nowhere.
 fn tuples() -> List[ast.Item] {
+    (2..<9).map(|n| IStruct(numbered(ast.tuple_name(n), n)))
+}
+
+// A generic struct `name` of `n` fields `0`, `1`, ..., one per type
+// parameter: the tuples, and a generator's frame (gen.lmn).
+pub fn numbered(name: Str, n: Int) -> ast.StructDecl {
     let nowhere = ast.Span { file: -1, lo: 0, hi: 0 }
-    (2..<9).map(|n| {
-        let gen = (0..<n).map(|i| "T{i}")
-        let fields = gen.with_index().map(|p| ast.Field { name: "{p.0}", span: nowhere, ty: ast.TyExpr { desc: TyName(p.1, []), span: nowhere }, key: None, num: None, kind: None, deprecated: None, public: true })
-        IStruct(ast.StructDecl { name: ast.tuple_name(n), span: nowhere, generics: gen, fields, bounds: [], embeds: [], public: true, grows: None, foreign: None, deprecated: None, derive: None })
-    })
+    let gen = (0..<n).map(|i| "T{i}")
+    let fields = gen.with_index().map(|p| ast.Field { name: "{p.0}", span: nowhere, ty: ast.TyExpr { desc: TyName(p.1, []), span: nowhere }, key: None, num: None, kind: None, deprecated: None, public: true })
+    ast.StructDecl { name, span: nowhere, generics: gen, fields, bounds: [], embeds: [], public: true, grows: None, foreign: None, deprecated: None, derive: None }
 }
 
 // The names of the built-in methods written in Limen for type `tn`.

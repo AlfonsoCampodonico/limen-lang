@@ -167,6 +167,7 @@ let rec resolve env (te : ty_expr) : ty =
     | "Chan", [ x ] -> TChan x
     | "Atomic", _ -> TAtomic
     | "Shared", [ x ] -> TShared x
+    | "Iter", [ x ] -> TDyn ("Iter", [ x ])
     | "Map", [ k; v ] -> TMap (k, v)
     | _ -> ( match List.assoc_opt n env with Some t -> t | None -> TNamed (n, a)))
 
@@ -1418,6 +1419,25 @@ and lower_stmt f s =
             in_loop f (fun () -> ignore (lower_block f b)))
       in
       emit f (I.Loop stmts)
+    | SFor (n, _, e, b) when (match tyof f e with TDyn ("Iter", _) -> true | _ -> false) ->
+      (* `next` until it says None, on a copy of the iterator *)
+      let la = lower f e in
+      let lty = tyof f e in
+      let elt = match lty with TDyn (_, [ t ]) -> t | _ -> TUnit in
+      let it = fresh_var "it" lty in
+      emit f (I.Let (it, I.Atom la));
+      let stmts, _, _ =
+        in_block f (fun () ->
+            let o = tmp f (TNamed ("Option", [ elt ])) (I.CallDyn (0, [], TNamed ("Option", [ elt ]), I.ByPlace (it, []), [])) in
+            let c = tmp f TBool (I.IsTag (o, TNamed ("Option", [ elt ]), 1)) in
+            let brk, _, _ = in_block f (fun () -> emit f I.Break; f.dead <- true) in
+            emit f (I.If (c, brk, []));
+            let x = fresh_var n elt in
+            emit f (I.Let (x, I.Payload (o, TNamed ("Option", [ elt ]), 0, 0)));
+            bind f n x;
+            in_loop f (fun () -> ignore (lower_block f b)))
+      in
+      emit f (I.Loop stmts)
     | SFor (n, _, e, b) ->
       let la = lower f e in
       emit_for f la (tyof f e) e.espan (fun x ->
@@ -1426,6 +1446,11 @@ and lower_stmt f s =
     | SBreak -> run_defers f (loop_defers f); emit f I.Break; f.dead <- true
     | SContinue -> run_defers f (loop_defers f); emit f I.Continue; f.dead <- true
     | SDefer _ -> failwith "defer is lowered with its block"
+    | SYield e ->
+      (* a mark Gen splits the function at; it never reaches ownership *)
+      let a = lower f e in
+      let v = fresh_var "yielded" TUnit in
+      emit f (I.Let (v, I.Prim ("$yield", tyof f e, [ a ], s.sspan)))
 
 let lower_fn g c (d : fn_decl) env =
   let ret = match d.fn_ret with Some te -> resolve env te | None -> TUnit in
@@ -1501,7 +1526,14 @@ let lower_program ?(tests = false) (user_items : item list) : I.program * gctx =
       Hashtbl.reset pure_fn_vars;
       let f = lower_fn g c d env in
       (* lowering may have added lifted closures to g.out; read it afterwards *)
-      g.out <- f :: g.out;
+      (if Gen.is_generator f then begin
+         let elt = match f.ret with TDyn ("Iter", [ t ]) -> t | _ -> failwith "generator result" in
+         let frame_name = "#gen_" ^ c in
+         let f', next, fields = Gen.transform ~fresh:(fun n t -> fresh_var n t) ~frame_name f elt in
+         Hashtbl.replace g.structs frame_name (Prelude.numbered frame_name (List.length fields));
+         g.out <- f' :: next :: g.out
+       end
+       else g.out <- f :: g.out);
       drain ()
     | [] -> ()
   in

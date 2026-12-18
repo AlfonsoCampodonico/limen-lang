@@ -55,7 +55,7 @@ and block b = List.concat_map stmt b.stmts @ walk_opt b.tail
 
 and stmt s =
   match s.sdesc with
-  | SLet (_, _, _, _, e) | SExpr e | SLetPat (_, e) -> walk e
+  | SLet (_, _, _, _, e) | SExpr e | SLetPat (_, e) | SYield e -> walk e
   | SAssign (a, b) -> walk a @ walk b
   | SReturn e -> walk_opt e
   | SWhile (c, b) | SFor (_, _, c, b) | SForPat (_, c, b) -> walk c @ block b

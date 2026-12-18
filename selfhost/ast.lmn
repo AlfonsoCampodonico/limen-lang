@@ -292,6 +292,9 @@ pub enum StmtDesc {
     SBreak,
     SContinue,
     SDefer(Block),
+    // `yield e`: hand out the next value of a generator (a function
+    // returning `Iter[T]`)
+    SYield(Expr),
 }
 
 // ---------- items ----------

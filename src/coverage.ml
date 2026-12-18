@@ -53,7 +53,7 @@ let coverable (items : item list) : (string * int) list =
            written order, are not statements the program wrote *)
         (match s.sdesc with SLet (_, n, _, _, _) when String.starts_with ~prefix:"$" n -> () | _ -> add s.sspan);
         match s.sdesc with
-        | SLet (_, _, _, _, e) | SExpr e | SLetPat (_, e) -> expr e
+        | SLet (_, _, _, _, e) | SExpr e | SLetPat (_, e) | SYield e -> expr e
         | SAssign (a, b) -> expr a; expr b
         | SReturn e -> Option.iter expr e
         | SWhile (c, b) -> expr c; block b

@@ -1320,6 +1320,10 @@ fn parse_stmt(p: Parser) -> Parsed[ast.Stmt] {
         },
         Keyword("for") => parse_for(p),
         Keyword("break") => Ok((stmt(SBreak, start), p.skip())),
+        Keyword("yield") => {
+            let (e, p) = parse_expr(p.skip())?
+            Ok((stmt(SYield(e), merge(start, e.span)), p))
+        },
         Keyword("continue") => Ok((stmt(SContinue, start), p.skip())),
         Keyword("defer") => parse_defer(p),
         _ => {

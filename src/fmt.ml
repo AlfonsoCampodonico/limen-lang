@@ -718,6 +718,7 @@ and stmt c ind s =
     add c " ";
     block c ind b
   | SBreak -> add c "break"
+  | SYield e -> add c "yield "; expr c ind e
   | SContinue -> add c "continue"
   | SDefer { stmts = []; tail = Some e; _ } -> add c "defer "; expr c ind e
   | SDefer { stmts = [ ({ sdesc = SAssign _ | SReturn _ | SBreak | SContinue; _ } as s) ]; tail = None; _ } -> add c "defer "; stmt c ind s

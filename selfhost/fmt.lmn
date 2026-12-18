@@ -1106,6 +1106,10 @@ fn stmt(mut self: F, ind: Int, s: ast.Stmt) {
             self.expr(ind, r)
         },
         SExpr(e) => self.expr(ind, e),
+        SYield(e) => {
+            self.add("yield ")
+            self.expr(ind, e)
+        },
         SReturn(None) => self.add("return"),
         SReturn(Some(e)) => {
             self.add("return ")

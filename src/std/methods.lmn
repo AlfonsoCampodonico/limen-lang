@@ -415,3 +415,74 @@ fn err[T, E](self: Result[T, E]) -> Option[E] {
         Err(e) => Some(e),
     }
 }
+
+// ---------- Iter ----------
+// The values of a list or a map one at a time, and the lazy steps over an
+// `Iter`: each is a generator, so it reads the values it is given only as
+// the code reading it asks for them, and a `take` stops asking.
+
+fn iter[T](self: List[T]) -> Iter[T] {
+    for x in self {
+        yield x
+    }
+}
+
+// Each key with its value, in the map's order.
+fn iter[K: Key, V](self: Map[K, V]) -> Iter[(K, V)] {
+    for e in self.entries() {
+        yield e
+    }
+}
+
+fn map[T, U](self: Iter[T], f: fn(T) -> U) -> Iter[U] {
+    for x in self {
+        yield f(x)
+    }
+}
+
+fn filter[T](self: Iter[T], keep: fn(T) -> Bool) -> Iter[T] {
+    for x in self {
+        if keep(x) {
+            yield x
+        }
+    }
+}
+
+// The first `n` values at most; it never asks for one more.
+fn take[T](self: Iter[T], n: Int) -> Iter[T] {
+    let mut left = n
+    if left <= 0 {
+        return
+    }
+    for x in self {
+        yield x
+        left = left - 1
+        if left == 0 {
+            return
+        }
+    }
+}
+
+// Pairs of a value of each, until either ends.
+fn zip[T, U](self: Iter[T], other: Iter[U]) -> Iter[(T, U)] {
+    let mut rest = other
+    for x in self {
+        match rest.next() {
+            Some(y) => {
+                yield (x, y)
+            },
+            None => {
+                return
+            },
+        }
+    }
+}
+
+// Every value that is left, in a list.
+fn to_list[T](self: Iter[T]) -> List[T] {
+    let mut out: List[T] = []
+    for x in self {
+        out.push(x)
+    }
+    out
+}

@@ -204,6 +204,7 @@ fn stmt(s: ast.Stmt) -> Str {
         SBreak => "break",
         SContinue => "continue",
         SDefer(b) => "defer" + block(b),
+        SYield(e) => "yield " + expr(e),
     }
 }
 
@@ -410,7 +411,7 @@ fn stmt_spans(w: Where, s: ast.Stmt) -> Str {
     sp(w, s.span) + match s.desc {
         SLet(_, _, name, t, e) => sp(w, name) + maybe(t, |x| ty_spans(w, x)) + expr_spans(w, e),
         SAssign(a, b) => expr_spans(w, a) + expr_spans(w, b),
-        SExpr(e) => expr_spans(w, e),
+        SExpr(e) | SYield(e) => expr_spans(w, e),
         SReturn(e) => maybe(e, |x| expr_spans(w, x)),
         SWhile(c, b) => expr_spans(w, c) + block_spans(w, b),
         SFor(_, name, e, b) => sp(w, name) + expr_spans(w, e) + block_spans(w, b),

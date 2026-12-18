@@ -108,6 +108,7 @@ and stmt s =
   | SBreak -> "break"
   | SContinue -> "continue"
   | SDefer b -> "defer" ^ block b
+  | SYield e -> "yield " ^ expr e
 
 let gens gs bounds =
   String.concat "," (List.map (fun g -> g ^ (match List.assoc_opt g bounds with Some bs -> ":" ^ String.concat "+" (List.map ty bs) | None -> "")) gs)

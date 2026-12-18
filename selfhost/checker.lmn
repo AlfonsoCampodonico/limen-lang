@@ -2033,6 +2033,9 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
             check_args(mut st, cx, fx, args)
             return TErr
         },
+        // the methods written in Limen for `Iter` (`map`, `take`, ...) are
+        // a built-in type's; `next` is the interface's
+        TDyn("Iter", _) if builtin_method(mut st, cx, rt, name, nsp.file).is_some() => {},
         TDyn(..) | TParam(_) => {
             return bound_method(mut st, cx, fx, e, recv, rt, name, nsp, args)
         },
@@ -3288,7 +3291,7 @@ fn check_closure(mut st: env.State, cx: env.Cx, fx: env.Fx, ps: List[ast.Closure
             r
         },
     }
-    let inside = env.Fx { ret, scopes: [scope] + fx.scopes, loops: 0, genv: fx.genv, in_group: 0, in_defer: 0, ret_te: None }
+    let inside = env.Fx { ret, scopes: [scope] + fx.scopes, loops: 0, genv: fx.genv, in_group: 0, in_defer: 0, ret_te: None, yield_ty: None }
     let bt = check_expr(mut st, cx, inside, body)
     st.unify_at(body.span, ret, bt)
     TFn(pts, ret)
@@ -4183,6 +4186,11 @@ fn check_stmt(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Stmt) -> (Bool, 
             check_expr(mut st, cx, fx, e)
             (false, fx)
         },
+        SReturn(Some(e)) if fx.yield_ty.is_some() && fx.yield_ty != Some(TErr) => {
+            st.report(diag.error("E0134", s.span, "a generator's `return` takes no value: it ends the values it hands out").note("hand the value out first with `yield`, then `return`"))
+            check_expr(mut st, cx, fx, e)
+            (true, fx)
+        },
         SReturn(value) => {
             if fx.in_defer > 0 {
                 st.report(diag.error("E0115", s.span, "`return` cannot leave a `defer` body"))
@@ -4208,7 +4216,7 @@ fn check_stmt(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Stmt) -> (Bool, 
         SFor(n, nsp, e, b) => {
             let t = check_expr(mut st, cx, fx, e)
             let el = match st.subst.repr(t) {
-                TList(a) | TArray(a, _) => a,
+                TList(a) | TArray(a, _) | TDyn("Iter", [a]) => a,
                 TErr => TErr,
                 TVar(_) => {
                     let a = st.fresh()
@@ -4216,7 +4224,7 @@ fn check_stmt(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Stmt) -> (Bool, 
                     a
                 },
                 other => {
-                    let mut d = diag.error("E0201", e.span, "`for` can only iterate over a `List`, found `{st.show(other)}`")
+                    let mut d = diag.error("E0201", e.span, "`for` can only iterate over a `List` or an `Iter`, found `{st.show(other)}`")
                     if other == TStr {
                         d = d.note("use `.lines()` or `.split(...)` to get a `List[Str]`")
                     }
@@ -4226,6 +4234,23 @@ fn check_stmt(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Stmt) -> (Bool, 
             }
             let inside = fx.push().bind(n, env.Var { ty: el, mutable: false, span: nsp, kind: KPat })
             loop_block(mut st, cx, inside, b)
+            (false, fx)
+        },
+        SYield(e) => {
+            match fx.yield_ty {
+                None => {
+                    st.report(diag.error("E0134", s.span, "`yield` cannot hand out a value from a closure; only a function can be a generator").note("write a function that returns `Iter[T]` and call it from the closure"))
+                    let _ = check_expr(mut st, cx, fx, e)
+                },
+                Some(t) => {
+                    if fx.in_defer > 0 {
+                        st.report(diag.error("E0134", s.span, "`yield` cannot hand out a value from a `defer` body"))
+                    } else if fx.in_group > 0 {
+                        st.report(diag.error("E0134", s.span, "`yield` cannot hand out a value from inside a `group` block; every task must finish first").note("collect what the tasks make, and yield it after the group"))
+                    }
+                    expect(mut st, cx, fx, e, t)
+                },
+            }
             (false, fx)
         },
         SBreak | SContinue => {

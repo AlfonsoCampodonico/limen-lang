@@ -968,6 +968,10 @@ and parse_stmt st =
     let b = parse_block st in
     mks (SFor (n, nsp, e, b)) (merge sp b.bspan)
   | KW "break" -> skip st; mks SBreak sp
+  | KW "yield" ->
+    skip st;
+    let e = parse_expr st in
+    mks (SYield e) (merge sp e.espan)
   | KW "continue" -> skip st; mks SContinue sp
   | KW "defer" ->
     skip st;

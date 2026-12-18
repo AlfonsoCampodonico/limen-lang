@@ -184,7 +184,7 @@ and walk_block f b =
   List.iter
     (fun s ->
       match s.sdesc with
-      | SLet (_, _, _, _, e) | SExpr e -> walk_expr f e
+      | SLet (_, _, _, _, e) | SExpr e | SYield e -> walk_expr f e
       | SAssign (a, b) -> walk_expr f a; walk_expr f b
       | SReturn eo -> Option.iter (walk_expr f) eo
       | SWhile (c, b) -> walk_expr f c; walk_block f b

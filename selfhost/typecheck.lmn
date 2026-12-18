@@ -17,6 +17,7 @@ use ffi
 use phases
 use prelude
 use types
+use walk
 
 pub struct Checked {
     // the program's own items, rewritten
@@ -136,7 +137,7 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
     let (pre, next_id) = prelude.items(prelude_file, methods, methods_file, next_id)
     let mut cx = env.empty_cx(files, prelude_file, methods_file, forwarders, outside)
     let builtin_items = pre.filter(|i| item_file(i) == methods_file)
-    for tn in ["Int", "Float", "Bool", "Str", "Bytes", "List", "Map", "Option", "Result", "IoError"] {
+    for tn in ["Int", "Float", "Bool", "Str", "Bytes", "List", "Map", "Option", "Result", "IoError", "Iter"] {
         cx.builtin_names[tn] = prelude.method_names(builtin_items, tn)
     }
     // W0003: the items written `@deprecated("msg")`; an alias is expanded
@@ -1363,6 +1364,77 @@ fn one_line(src: Str, span: ast.Span) -> Str {
     words.join(" ")
 }
 
+// The `yield`s of a body outside its closures, in order: where each is,
+// and whether a `defer` before it, in a block around it, waits to run.
+fn gen_yields_block(deferred: Bool, b: ast.Block, mut acc: List[(ast.Span, Bool)]) {
+    let mut d = deferred
+    for s in b.stmts {
+        match s.desc {
+            SYield(x) => {
+                gen_yields_expr(d, x, mut acc)
+                acc.push((s.span, d))
+            },
+            SDefer(body) => {
+                d = true
+                gen_yields_block(true, body, mut acc)
+            },
+            SWhile(c, body) | SFor(_, _, c, body) | SForPat(_, c, body) => {
+                gen_yields_expr(d, c, mut acc)
+                gen_yields_block(d, body, mut acc)
+            },
+            SLet(_, _, _, _, x) | SExpr(x) | SLetPat(_, x) => gen_yields_expr(d, x, mut acc),
+            SAssign(a, x) => {
+                gen_yields_expr(d, a, mut acc)
+                gen_yields_expr(d, x, mut acc)
+            },
+            SReturn(x) => match x {
+                Some(x) => gen_yields_expr(d, x, mut acc),
+                None => {},
+            },
+            SLetElse(_, x, other) => {
+                gen_yields_expr(d, x, mut acc)
+                match other {
+                    Some(body) => gen_yields_block(d, body, mut acc),
+                    None => {},
+                }
+            },
+            SWhileLet(_, body) => gen_yields_block(d, body, mut acc),
+            SBreak | SContinue => {},
+        }
+    }
+    match b.tail {
+        Some(x) => gen_yields_expr(d, x, mut acc),
+        None => {},
+    }
+}
+
+fn gen_yields_expr(d: Bool, e: ast.Expr, mut acc: List[(ast.Span, Bool)]) {
+    match e.desc {
+        EClosure(..) => {},
+        EBlock(b) => gen_yields_block(d, b, mut acc),
+        EIf(c, b, other) => {
+            gen_yields_expr(d, c, mut acc)
+            gen_yields_block(d, b, mut acc)
+            match other {
+                Some(x) => gen_yields_expr(d, x, mut acc),
+                None => {},
+            }
+        },
+        EGroup(_, _, until, b) => {
+            for x in ast.until_exprs(until) {
+                gen_yields_expr(d, x, mut acc)
+            }
+            gen_yields_block(d, b, mut acc)
+        },
+        EIfLet(..) => {},
+        _ => {
+            for x in walk.below(e) {
+                gen_yields_expr(d, x, mut acc)
+            }
+        },
+    }
+}
+
 fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.Sig) {
     st.bounds = cx.fn_cur_bounds.get(d.name) ?? []
     st.kinds = map()
@@ -1391,7 +1463,37 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
     for (p, t) in d.params.zip(s.params) {
         scope.vars[p.name] = env.Var { ty: t, mutable: p.mutable, span: p.span, kind: KParam }
     }
-    let fx = env.Fx { ret: s.ret, scopes: [scope], loops: 0, genv, in_group: 0, in_defer: 0, ret_te: d.ret }
+    let mut yields: List[(ast.Span, Bool)] = []
+    gen_yields_block(false, d.body, mut yields)
+    let gen = if yields.is_empty() {
+        None
+    } else {
+        match st.subst.repr(s.ret) {
+            TDyn("Iter", [t]) => Some(t),
+            _ => None,
+        }
+    }
+    if !yields.is_empty() && gen.is_none() {
+        st.report(diag.error("E0134", yields[0].0, "`yield` makes `{d.name}` a generator, so it returns `Iter[T]`, not `{st.show(s.ret)}`").note("declare what it hands out, as in `fn {d.name}(...) -> Iter[Int]`"))
+    }
+    if gen.is_some() {
+        for (sp, deferred) in yields {
+            if deferred {
+                st.report(diag.error("E0134", sp, "`yield` cannot hand out a value while a `defer` waits to run").note("a generator may be dropped before it ends, and its `defer` would never run; run the cleanup before `yield`, or in the code that reads the values"))
+            }
+        }
+        for p in d.params {
+            if p.mutable {
+                st.report(diag.error("E0134", p.span, "a generator cannot take `mut {p.name}`: it runs after the call returns, when the caller's place is gone").note("take the value, and hand out what changes"))
+            }
+        }
+    }
+    let yield_ty = if yields.is_empty() {
+        None
+    } else {
+        Some(gen ?? TErr)
+    }
+    let fx = env.Fx { ret: if gen.is_some() { TUnit } else { s.ret }, scopes: [scope], loops: 0, genv, in_group: 0, in_defer: 0, ret_te: d.ret, yield_ty }
     // a default is checked here, once, against a type that is the same at
     // every call: one without the function's type parameters
     for (p, t) in d.params.zip(s.params) {
@@ -1409,6 +1511,19 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
             },
             None => {},
         }
+    }
+    if gen.is_some() {
+        let bt = checker.check_block(mut st, cx, fx, d.body)
+        if !st.unify(TUnit, bt) {
+            let sp = match d.body.tail {
+                Some(e) => e.span,
+                None => d.body.span,
+            }
+            st.report(diag.error("E0134", sp, "a generator's body has no value, but this has type `{st.show(bt)}`").note("hand it out with `yield`"))
+        }
+        check_pending(cx, mut st, mut ds)
+        out_of_fn(mut st)
+        return
     }
     if st.subst.has_dyn(s.ret) {
         // the body's value becomes `dyn`, branch by branch
@@ -1616,6 +1731,7 @@ fn stmt(rw: Map[Int, ast.ExprDesc], s: ast.Stmt) -> ast.Stmt {
         SLet(m, n, nsp, t, e) => SLet(m, n, nsp, t, x(e)),
         SAssign(a, b) => SAssign(x(a), x(b)),
         SExpr(e) => SExpr(x(e)),
+        SYield(e) => SYield(x(e)),
         SReturn(e) => SReturn(e.map(x)),
         SWhile(c, b) => SWhile(x(c), block(rw, b)),
         SFor(n, nsp, e, b) => SFor(n, nsp, x(e), block(rw, b)),

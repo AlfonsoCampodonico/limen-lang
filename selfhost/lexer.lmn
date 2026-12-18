@@ -38,7 +38,7 @@ pub struct LexError {
 
 fn is_keyword(w: Str) -> Bool {
     match w {
-        "fn" | "let" | "mut" | "if" | "else" | "match" | "for" | "in" | "while" | "return" | "struct" | "enum" | "true" | "false" | "group" | "break" | "continue" | "pub" | "use" | "interface" | "dyn" | "select" | "defer" => true,
+        "fn" | "let" | "mut" | "if" | "else" | "match" | "for" | "in" | "while" | "return" | "struct" | "enum" | "true" | "false" | "group" | "break" | "continue" | "pub" | "use" | "interface" | "dyn" | "select" | "defer" | "yield" => true,
         _ => false,
     }
 }
