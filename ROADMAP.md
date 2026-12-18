@@ -465,9 +465,12 @@ decided, and built, before it, though none breaks a program written today:
   struct holding one has a shape, and a literal inside a constructor
   (`Some(80)` as an `Option[Port]`) is checked too. A `Str` can be
   refined by a pattern of the `regex` module, `Str where matches "..."`,
-  checked as literals are. Still open: command-line flags, `limen gen`
-  writing a schema's `pattern` as one, and the standard library's own
-  signatures (ports, sizes, timeouts), which is why this is in 1.0.
+  checked as literals are. `Port.from` is a value too, so a flag is
+  checked by `p.int_as("port", Port.from)`, and the standard library
+  takes refined types where a range was checked at run time:
+  `compress.Level`, `url.Port`, and the sizes of pools, buffers, chunks
+  and worker groups. Still open: `limen gen` writing a schema's `pattern`
+  as one.
 - Formatting inside interpolation (done): `"{total:.2}"`, `"{n:>8}"`,
   `"{id:x}"`, `"{n:,}"`, `"{r:.1%}"`, checked against the value's type at
   compile time (E0150). In 1.0 because it fixes what `:` means inside a

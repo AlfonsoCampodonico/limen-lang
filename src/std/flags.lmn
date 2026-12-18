@@ -347,6 +347,38 @@ pub fn float(self: Parsed, name: Str) -> Result[Float, Str] {
     }
 }
 
+// The value of the flag `name` as a whole number, checked by `check`: a
+// refined type's `from` (`p.int_as("port", Port.from)`) or any function
+// of the same shape. Its error is the flag's: "flags: --port: expected a
+// whole number from 1 to 65535, found 0".
+pub fn int_as[T](self: Parsed, name: Str, check: fn(Int) -> Result[T, Str]) -> Result[T, Str] {
+    let n = self.int(name)?
+    match check(n) {
+        Ok(x) => Ok(x),
+        Err(e) => Err("flags: --{name}: {e}"),
+    }
+}
+
+// The value of the flag `name`, checked by `check`, as `int_as` does:
+// `p.str_as("namespace", Label.from)`. An error if it has none.
+pub fn str_as[T](self: Parsed, name: Str, check: fn(Str) -> Result[T, Str]) -> Result[T, Str] {
+    match self.get(name) {
+        Some(v) => match check(v) {
+            Ok(x) => Ok(x),
+            Err(e) => Err("flags: --{name}: {e}"),
+        },
+        None => Err("flags: --{name} is not set"),
+    }
+}
+
+// The positional argument `name`, checked by `check`: "flags: NAME: ...".
+pub fn arg_as[T](self: Parsed, name: Str, check: fn(Str) -> Result[T, Str]) -> Result[T, Str] {
+    match check(self.arg(name)) {
+        Ok(x) => Ok(x),
+        Err(e) => Err("flags: {name}: {e}"),
+    }
+}
+
 // The positional argument declared as `name`.
 pub fn arg(self: Parsed, name: Str) -> Str {
     for (i, p) in self.spec.positionals.with_index() {

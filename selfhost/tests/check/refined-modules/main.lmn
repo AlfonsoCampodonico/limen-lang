@@ -17,6 +17,8 @@ fn main(root: Root) {
     root.stdout.print("{c}")
     let d: Result[Conf, Str] = toml.decode("port = 8080\n")
     root.stdout.print("{d}")
+    let check = net.Port.from
+    root.stdout.print("{[80, 0].map(check)}")
     match p {
         22 => root.stdout.print("ssh"),
         _ => root.stdout.print("other"),

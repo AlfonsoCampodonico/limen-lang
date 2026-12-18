@@ -11,6 +11,9 @@
 use hex
 use text
 
+// A port number, 0 to 65535.
+pub type Port = Int where 0..=65535
+
 // The parts of a URL. A part that is not there is empty, and so is `port`
 // (`None`): `default_port(u.scheme)` gives the usual one.
 pub struct Url {
@@ -20,7 +23,7 @@ pub struct Url {
     pub password: Str,
     // without the brackets of an IPv6 address: `::1`
     pub host: Str,
-    pub port: Option[Int],
+    pub port: Option[Port],
     // as written: `/docs/a%20b`
     pub path: Str,
     // without the `?`: `q=1&q=2`
@@ -162,7 +165,7 @@ fn read_authority(u: Url, authority: Str, at: Int) -> Result[Url, Str] {
         if !p.all(text.is_digit) || p.len() > 5 || (port_text.parse_int() ?? 0) > 65535 {
             return Err("url: `{port_text}` is not a port number (0 to 65535) at byte {start + hostport.len() - port_text.len()}")
         }
-        out.port = port_text.parse_int()
+        out.port = Some(Port.from(port_text.parse_int() ?? 0)?)
     }
     Ok(out)
 }
@@ -219,7 +222,7 @@ pub fn params(self: Url) -> Result[List[(Str, Str)], Str] {
 
 // The usual port of a scheme: 80 for `http` and `ws`, 443 for `https`
 // and `wss`, 21 for `ftp`; `None` for others.
-pub fn default_port(scheme: Str) -> Option[Int] {
+pub fn default_port(scheme: Str) -> Option[Port] {
     match scheme.to_lower() {
         "http" | "ws" => Some(80),
         "https" | "wss" => Some(443),
