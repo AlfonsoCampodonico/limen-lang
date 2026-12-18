@@ -481,6 +481,17 @@ and parse_primary st ns =
   | STR parts ->
     skip st;
     mk (EStr (List.map (str_part st) parts)) sp
+  | IDENT name when (match next st with STR _ -> (span st.toks (st.pos + 1)).lo = sp.hi | _ -> false) ->
+    (* a tagged string, `sql"... {id}"`: a call of the tag with the text
+       and the values, as `sql(lit.template$())`; the checker makes the
+       argument a `Template` (check.ml, fill_template), and the loader
+       calls a module's `tag` when the name is a module's *)
+    skip st;
+    let ssp = cur_span st in
+    let parts = match cur st with STR p -> p | _ -> [] in
+    skip st;
+    let lit = mk (EStr (List.map (str_part st) parts)) ssp in
+    mk (ECall (mk (EVar name) sp, [ mk (EMethod (lit, "template$", ssp, [])) ssp ])) (merge sp ssp)
   | IDENT name ->
     skip st;
     if (not ns) && is_upper name && is_sym st "{" then parse_struct_lit st name sp
@@ -558,12 +569,23 @@ and parse_primary st ns =
 
 and str_part st = function
   | Lit s -> SPLit s
-  | Interp (src, off) ->
-    let toks = Lexer.lex ~base:off st.file src in
+  | Interp (src, off) -> (
+    (* `{total:.2}`: the code, then a format spec (src/fmtspec.ml) *)
+    let code, spec = match Fmtspec.split src with Some (c, s) -> (c, Some s) | None -> (src, None) in
+    if spec <> None && String.trim code = "" then
+      raise (Diag.Fatal (Diag.make "E0007" { Span.file = st.file; lo = off; hi = off + String.length code } "empty interpolation before the format spec"));
+    let toks = Lexer.lex ~base:off st.file code in
     let sub = { toks; pos = 0; file = st.file; depth = st.depth; src = st.src } in
     let e = parse_expr sub in
-    if cur sub <> EOF then fail (peek sub) "`}` to close the interpolation";
-    SPExpr e
+    if cur sub <> EOF then fail (peek sub) (if spec = None then "`}` to close the interpolation" else "`:` and a format spec, or `}`");
+    match spec with
+    | None -> SPExpr e
+    | Some (text, at) ->
+      let ssp = { Span.file = st.file; lo = off + at; hi = off + at + String.length text } in
+      (match Fmtspec.parse text with
+       | Ok _ -> ()
+       | Error msg -> raise (Diag.Fatal (Diag.make "E0150" ssp msg ~notes:[ Fmtspec.forms ])));
+      SPExpr (mk (EMethod (e, "fmt$", ssp, [ mk (EStr [ SPLit text ]) ssp ])) (Span.merge e.espan ssp)))
 
 (* At a `{`: is this `{ base with field: ... }` rather than a block? It is
    when `with` follows the base on the first line, outside any brackets, and
@@ -1375,6 +1397,20 @@ let attach st attrs item =
     | IIface i -> IIface { i with if_deprecated = dep_of (apply_attrs st PIface attrs) }
     | IType a -> IType { a with ty_deprecated = dep_of (apply_attrs st PAlias attrs) }
 
+(* A function's contracts, between its signature and its body: `requires
+   c` and `ensures c`, each a condition, any number, in any order. The two
+   words are names everywhere else. *)
+let parse_contracts st =
+  let rec go acc =
+    match cur st with
+    | IDENT (("requires" | "ensures") as w) ->
+      skip st;
+      let c = parse_expr_ns st in
+      go ((w = "ensures", c) :: acc)
+    | _ -> List.rev acc
+  in
+  go []
+
 (* A refinement after `where`: `1..=65535`, `0..`, `..<10`, `-5..=5`, or
    `len` and such a range. The ends are integer literals; at least one is
    written. *)
@@ -1482,7 +1518,7 @@ let parse_item st =
     (* the generated name cannot be written in source, so tests cannot be called *)
     IFn
       { fn_name = Printf.sprintf "%s#%d" kind !test_count; fn_span = s.span; fn_gen = []; fn_params = params; fn_ret = None;
-        fn_body = body; fn_test = Some name; fn_bench = kind = "bench"; fn_virtual = !virtual_clock; fn_table = table; fn_forall = forall; fn_pub = false; fn_bounds = [];
+        fn_body = body; fn_test = Some name; fn_bench = kind = "bench"; fn_virtual = !virtual_clock; fn_table = table; fn_forall = forall; fn_contracts = []; fn_pub = false; fn_bounds = [];
         fn_foreign = None; fn_deprecated = None; fn_convert = None }
   | KW "fn" ->
     skip st;
@@ -1491,8 +1527,9 @@ let parse_item st =
     need_sym st "(";
     let params = comma_list st ")" (fun st -> parse_param ~defaults:true ~mut_ok:true st) in
     let ret = if accept_sym st "->" then Some (parse_type st) else None in
+    let contracts = parse_contracts st in
     let body = parse_block st in
-    IFn { fn_name = name; fn_span = nsp; fn_gen = gen; fn_params = params; fn_ret = ret; fn_body = body; fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_pub = false; fn_bounds = bounds; fn_foreign = None; fn_deprecated = None; fn_convert = None }
+    IFn { fn_name = name; fn_span = nsp; fn_gen = gen; fn_params = params; fn_ret = ret; fn_body = body; fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_contracts = contracts; fn_pub = false; fn_bounds = bounds; fn_foreign = None; fn_deprecated = None; fn_convert = None }
   | KW "struct" ->
     skip st;
     let name, nsp = expect_ident st in
@@ -1745,7 +1782,7 @@ let parse_foreign st =
       items :=
         IFn
           { fn_name = name; fn_span = nsp; fn_gen = []; fn_params = params; fn_ret = ret; fn_body = body; fn_test = None; fn_bench = false; fn_virtual = false;
-            fn_table = None; fn_forall = []; fn_pub = pub; fn_bounds = []; fn_foreign = Some { flib = lib; fsym = sym; ftrusted = false; fvariadic = !variadic; fblocking = blocking };
+            fn_table = None; fn_forall = []; fn_contracts = []; fn_pub = pub; fn_bounds = []; fn_foreign = Some { flib = lib; fsym = sym; ftrusted = false; fvariadic = !variadic; fblocking = blocking };
             fn_deprecated = None; fn_convert = None }
         :: !items
     end;

@@ -1,18 +1,38 @@
 (* Registry of loaded source texts, used to turn offsets into line/column. *)
 let table : (string, string) Hashtbl.t = Hashtbl.create 8
 
-let add file text = Hashtbl.replace table file text
+(* Where each line of a file starts, made when an offset in it is first
+   asked for: code generation asks for one at every operation that can
+   panic, so counting from the start of the file each time was most of its
+   time on a large program. *)
+let starts : (string, int array) Hashtbl.t = Hashtbl.create 8
+
+let add file text = Hashtbl.replace table file text; Hashtbl.remove starts file
 let text file = Hashtbl.find_opt table file
+
+let line_starts file s =
+  match Hashtbl.find_opt starts file with
+  | Some a -> a
+  | None ->
+    let acc = ref [ 0 ] in
+    String.iteri (fun i c -> if c = '\n' then acc := (i + 1) :: !acc) s;
+    let a = Array.of_list (List.rev !acc) in
+    Hashtbl.replace starts file a;
+    a
 
 let line_col file off =
   match text file with
   | None -> (1, off + 1)
   | Some s ->
-    let line = ref 1 and col = ref 1 in
-    for i = 0 to min off (String.length s) - 1 do
-      if s.[i] = '\n' then (incr line; col := 1) else incr col
+    let o = max 0 (min off (String.length s)) in
+    let st = line_starts file s in
+    (* the last line starting at or before o *)
+    let lo = ref 0 and hi = ref (Array.length st - 1) in
+    while !lo < !hi do
+      let mid = (!lo + !hi + 1) / 2 in
+      if st.(mid) <= o then lo := mid else hi := mid - 1
     done;
-    (!line, !col)
+    (!lo + 1, o - st.(!lo) + 1)
 
 let line_text file ln =
   match text file with

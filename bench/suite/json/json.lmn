@@ -1,0 +1,35 @@
+// Build JSON documents of 2,000 and 2,001 records, then parse it and write it back
+// out 100 times. Prints the document's length and a checksum of the scores.
+use json
+
+fn document(n: Int) -> Str {
+    let mut parts = []
+    let mut i = 0
+    while i < n {
+        let tags = "[\"t{i % 7}\", \"t{i % 11}\", \"t{i % 13}\"]"
+        parts.push("\{\"id\": {i}, \"name\": \"user-{i}\", \"active\": {i % 3 == 0}, \"score\": {i * 7 % 1000}.5, \"tags\": {tags}, \"address\": \{\"city\": \"c{i % 50}\", \"zip\": \"{10000 + i}\"\}\}")
+        i = i + 1
+    }
+    "[" + parts.join(", ") + "]"
+}
+
+fn main(root: Root) {
+    // two documents, alternated, so no compiler can parse once and reuse it
+    let docs = [document(2000), document(2001)]
+    let mut total = 0.0
+    let mut size = 0
+    let mut round = 0
+    while round < 100 {
+        match json.parse(docs[round % 2]) {
+            Ok(v) => {
+                for rec in v.as_list() ?? [] {
+                    total = total + ((rec.get("score") ?? json.Null).as_num() ?? 0.0)
+                }
+                size = json.stringify(v).len() + 0 // edit-here
+            },
+            Err(e) => root.stdout.print(e),
+        }
+        round = round + 1
+    }
+    root.stdout.print("{size} {total}")
+}

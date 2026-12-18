@@ -5,8 +5,7 @@ use json
 // A pet in the store.
 pub struct Pet {
     pub id: Int,
-    // Length 1 to 63.
-    pub name: Str,
+    pub name: PetName,
     pub tag: Option[Str],
     pub status: Option[Status],
     // Who has it.
@@ -21,9 +20,11 @@ pub struct Pet {
     pub children: Option[List[Pet]],
 }
 
-pub fn pet(id: Int, name: Str, tag: Option[Str] = None, status: Option[Status] = None, owner: Option[Person] = None, attributes: Option[Map[Str, json.Value]] = None, scores: Option[Map[Str, Float]] = None, weight: Option[PetWeight] = None, contact: Option[json.Value] = None, type_: Option[Str] = None, x_extra: Option[Bool] = None, children: Option[List[Pet]] = None) -> Pet {
+pub fn pet(id: Int, name: PetName, tag: Option[Str] = None, status: Option[Status] = None, owner: Option[Person] = None, attributes: Option[Map[Str, json.Value]] = None, scores: Option[Map[Str, Float]] = None, weight: Option[PetWeight] = None, contact: Option[json.Value] = None, type_: Option[Str] = None, x_extra: Option[Bool] = None, children: Option[List[Pet]] = None) -> Pet {
     Pet { id, name, tag, status, owner, attributes, scores, weight, contact, type_, x_extra, children }
 }
+
+pub type PetName = Str where len 1..=63
 
 // a number or a string; in JSON and YAML the value itself.
 pub enum PetWeight {
@@ -65,8 +66,7 @@ pub fn person(name: Option[Str] = None, email: Option[Str] = None) -> Person {
 
 pub struct Dog {
     pub id: Int,
-    // Length 1 to 63.
-    pub name: Str,
+    pub name: DogName,
     pub tag: Option[Str],
     pub status: Option[Status],
     // Who has it.
@@ -82,9 +82,11 @@ pub struct Dog {
     pub bark: Option[Bool],
 }
 
-pub fn dog(id: Int, name: Str, tag: Option[Str] = None, status: Option[Status] = None, owner: Option[Person] = None, attributes: Option[Map[Str, json.Value]] = None, scores: Option[Map[Str, Float]] = None, weight: Option[DogWeight] = None, contact: Option[json.Value] = None, type_: Option[Str] = None, x_extra: Option[Bool] = None, children: Option[List[Pet]] = None, bark: Option[Bool] = None) -> Dog {
+pub fn dog(id: Int, name: DogName, tag: Option[Str] = None, status: Option[Status] = None, owner: Option[Person] = None, attributes: Option[Map[Str, json.Value]] = None, scores: Option[Map[Str, Float]] = None, weight: Option[DogWeight] = None, contact: Option[json.Value] = None, type_: Option[Str] = None, x_extra: Option[Bool] = None, children: Option[List[Pet]] = None, bark: Option[Bool] = None) -> Dog {
     Dog { id, name, tag, status, owner, attributes, scores, weight, contact, type_, x_extra, children, bark }
 }
+
+pub type DogName = Str where len 1..=63
 
 // a number or a string; in JSON and YAML the value itself.
 pub enum DogWeight {
@@ -140,3 +142,30 @@ pub fn id_from(v: json.Value) -> Result[Id, Str] {
         _ => Err("expected an integer or a string"),
     }
 }
+
+// A TCP port.
+pub type Port = Int where 1..=65535
+
+pub type Score = Int where 1..=100
+
+pub type Offset = Int where -10..=9
+
+pub type Floor = Int where 0..
+
+// From 0.5 to 9.
+pub type Odd = Int
+
+// From 5 to 1.
+pub type Empty = Int
+
+// From 0 to 1.
+pub type Ratio = Float
+
+// Length at least 0.
+pub type Code = Str
+
+// Pattern: ^[a-z]+$
+pub type Short = Str where len ..=8
+
+// One of 1, 2, 3. From 1 to 3.
+pub type Level = Int
