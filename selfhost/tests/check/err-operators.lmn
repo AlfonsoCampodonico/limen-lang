@@ -1,5 +1,5 @@
 // The methods operators call must have the operator's shape and be
-// pure (E0118); a type without the method has no operator (E0201).
+// pure (E0119); a type without the method has no operator (E0201).
 use decimal
 
 struct C {

@@ -15,6 +15,7 @@
 use ast
 use builtins
 use diag
+use fmtspec
 use env
 use exhaust
 use types
@@ -26,11 +27,205 @@ pub fn check_expr(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> typ
     let t = inner(mut st, cx, fx, e)
     // a call can make the type of a generic interface bound known
     match env.form(st.rewrites, e) {
-        ECall(..) | EMethod(..) => infer_pending(mut st, cx),
+        ECall(..) | EMethod(..) => {
+            infer_pending(mut st, cx)
+            fill_templates(mut st, cx)
+        },
         _ => {},
     }
     st.set_type(e, t)
     t
+}
+
+// ---------- tagged strings ----------
+
+// After a call: the tagged strings whose `V` is now known.
+fn fill_templates(mut st: env.State, cx: env.Cx) {
+    if st.templates.is_empty() {
+        return
+    }
+    let mut ready: List[(ast.Expr, types.Ty, Int)] = []
+    let mut waiting: List[(ast.Expr, types.Ty, Int)] = []
+    for p in st.templates {
+        match st.subst.repr(p.1) {
+            TVar(_) => waiting.push(p),
+            _ => ready.push(p),
+        }
+    }
+    st.templates = waiting
+    for p in ready.reverse() {
+        fill_template(mut st, cx, p.0, st.subst.repr(p.1))
+    }
+}
+
+// At the end of a function: a tagged string whose call never said what
+// its values become.
+pub fn unfilled_templates(mut st: env.State, before: Int) {
+    for p in st.templates {
+        // only in a function with no other error, which is most likely the
+        // call's own (an unknown tag, or one that takes no `Template`)
+        if st.diags.len() == before {
+            st.report(diag.error("E0151", p.0.span, "a tagged string goes to a function that takes a `Template[V]` of a known `V`").note("the tag decides what its values become: write it `fn tag(t: Template[sql.Arg]) -> Query`, not generic in `V`"))
+        }
+    }
+    st.templates = []
+}
+
+// `e`, the parser's `lit.template$()` for `t"text \{x} more"`, as the
+// `Template[V]` it stands for, `Template \{ parts: ["text ", " more"],
+// values: [x as a V] }`, by the rules of check.ml's fill_template: a
+// value is a `V` as it is, as its text when `V` is `Str`, wrapped in `V`'s
+// one variant that holds just its type, or, for an `Option`, `None` as
+// `V`'s one variant that holds nothing and `Some(u)` as `u` is. Anything
+// else is E0151.
+fn fill_template(mut st: env.State, cx: env.Cx, e: ast.Expr, v: types.Ty) {
+    let (lit, tsp) = match env.form(st.rewrites, e) {
+        EMethod(lit, _, tsp, []) => (lit, tsp),
+        _ => {
+            return
+        },
+    }
+    let parts = match env.form(st.rewrites, lit) {
+        EStr(parts) => parts,
+        _ => {
+            return
+        },
+    }
+    let shown = st.show(v)
+    let variants: Option[(Str, List[(Str, List[types.Ty])])] = match v {
+        TNamed(en, targs) if cx.enums.contains(en) => match cx.variants.get(en) {
+            Some(vs) => {
+                let inst = (cx.enums.get(en).map(|d| d.generics) ?? []).zip(targs)
+                let sub = st.subst
+                Some((en, vs.map(|x| (x.0, x.1.map(|p| sub.subst(inst, p))))))
+            },
+            None => None,
+        },
+        _ => None,
+    }
+    let mut texts: List[Str] = []
+    let mut cur = ""
+    let mut values: List[ast.Expr] = []
+    let mut count = 0
+    for part in parts {
+        match part {
+            SPLit(s) => {
+                cur = cur + s
+            },
+            SPExpr(x) => {
+                texts.push(cur)
+                cur = ""
+                let t = st.subst.repr(st.type_of(x))
+                let lifted = lift(mut st, cx, x, t, v, variants, mut count)
+                match lifted {
+                    Ok(y) => values.push(y),
+                    Err(notes) => {
+                        let forms = match variants {
+                            _ if !notes.is_empty() => [],
+                            Some(found) => {
+                                let held = found.1.flat_map(|vt| match vt.1 {
+                                    [p] => ["`{st.show(p)}`"],
+                                    _ => [],
+                                }).sort().distinct()
+                                if held.is_empty() { [] } else { ["a value can be `{shown}` itself, or of a type that one of its variants holds alone, which it is wrapped in: {held.join(", ")}, or an `Option` of one"] }
+                            },
+                            None => [],
+                        }
+                        let mut d = diag.error("E0151", x.span, "this tag takes `{shown}` values, but this value is `{st.show(t)}`")
+                        for n in notes + forms {
+                            d = d.note(n)
+                        }
+                        st.report(d)
+                        values.push(x)
+                    },
+                }
+            },
+        }
+    }
+    texts.push(cur)
+    let mut strs: List[ast.Expr] = []
+    for tx in texts {
+        let n = st.node(EStr([SPLit(tx)]), tsp)
+        st.set_type(n, TStr)
+        strs.push(n)
+    }
+    let pl = st.node(EList(strs), tsp)
+    st.set_type(pl, TList(TStr))
+    let vl = st.node(EList(values), tsp)
+    st.set_type(vl, TList(v))
+    st.rewrite(e, EStruct("Template", tsp, [ast.FieldInit { name: "parts", span: tsp, value: pl }, ast.FieldInit { name: "values", span: tsp, value: vl }]))
+}
+
+// One value `x` of type `t` as a `V`, or the notes saying why not.
+fn lift(mut st: env.State, cx: env.Cx, x: ast.Expr, t: types.Ty, v: types.Ty, variants: Option[(Str, List[(Str, List[types.Ty])])], mut count: Int) -> Result[ast.Expr, List[Str]] {
+    let same = |a: types.Ty, b: types.Ty| st.show(a) == st.show(b)
+    if same(t, v) {
+        return Ok(x)
+    }
+    if v == TStr {
+        return match st.subst.refused(env.printing(), t) {
+            None => {
+                let n = st.node(EStr([SPExpr(x)]), x.span)
+                st.set_type(n, TStr)
+                Ok(n)
+            },
+            Some(_) => Err([]),
+        }
+    }
+    let (en, vs) = match variants {
+        Some(found) => found,
+        None => {
+            return Err([])
+        },
+    }
+    let holding = |u: types.Ty| vs.filter(|vt| match vt.1 {
+        [p] => same(p, u),
+        _ => false,
+    })
+    let direct = holding(t)
+    if direct.len() == 1 {
+        return Ok(wrap(mut st, en, direct[0].0, direct[0].1[0], v, x))
+    }
+    if direct.len() > 1 {
+        let names = direct.map(|vt| "`{vt.0}`").join(", ")
+        return Err(["more than one variant of `{st.show(v)}` holds `{st.show(t)}` ({names}): say which, as in `\{{st.show(TNamed(en, []))}.{direct[0].0}(x)}`"])
+    }
+    match t {
+        TNamed("Option", [u]) => {
+            let some = holding(st.subst.repr(u))
+            let empty = vs.filter(|vt| vt.1.is_empty())
+            if some.len() == 1 && empty.len() == 1 {
+                count = count + 1
+                let y = "tpl${count}"
+                let yv = st.node(EVar(y), x.span)
+                st.set_type(yv, u)
+                let some_body = wrap(mut st, en, some[0].0, some[0].1[0], v, yv)
+                let enum_var = st.node(EVar(en), x.span)
+                let none_body = st.node(EField(enum_var, empty[0].0, x.span), x.span)
+                st.set_type(none_body, v)
+                let arms = [
+                    ast.Arm { pat: ast.Pat { desc: PVariant(None, "Some", [ast.Pat { desc: PBind(y), span: x.span }]), span: x.span }, guard: None, body: some_body },
+                    ast.Arm { pat: ast.Pat { desc: PVariant(None, "None", []), span: x.span }, guard: None, body: none_body },
+                ]
+                let m = st.node(EMatch(x, arms), x.span)
+                st.set_type(m, v)
+                Ok(m)
+            } else {
+                Err([])
+            }
+        },
+        _ => Err([]),
+    }
+}
+
+// `V.vn(x)`, typed as the checker would type it.
+fn wrap(mut st: env.State, en: Str, vn: Str, p: types.Ty, v: types.Ty, x: ast.Expr) -> ast.Expr {
+    let ev = st.node(EVar(en), x.span)
+    let callee = st.node(EField(ev, vn, x.span), x.span)
+    st.set_type(callee, TFn([p], v))
+    let c = st.node(ECall(callee, [x]), x.span)
+    st.set_type(c, v)
+    c
 }
 
 fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
@@ -42,6 +237,7 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
         EStr(parts) => {
             for part in parts {
                 match part {
+                    SPExpr(x) if is_spec(st, x) => check_spec(mut st, cx, fx, x),
                     SPExpr(x) => {
                         let t = check_expr(mut st, cx, fx, x)
                         match st.subst.refused(env.printing(), t) {
@@ -54,6 +250,28 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
                 }
             }
             TStr
+        },
+        // a tagged string's text and values, `sql"... \{id}"`: the values
+        // are checked here, and turned into the tag's `V` once the call
+        // says what it is (fill_templates)
+        EMethod(lit, "template$", _, []) if is_template_lit(st, lit) => {
+            match env.form(st.rewrites, lit) {
+                EStr(parts) => {
+                    for part in parts {
+                        match part {
+                            SPExpr(x) if is_spec(st, x) => check_spec(mut st, cx, fx, x),
+                            SPExpr(x) => {
+                                let _ = check_expr(mut st, cx, fx, x)
+                            },
+                            SPLit(_) => {},
+                        }
+                    }
+                },
+                _ => {},
+            }
+            let a = st.fresh()
+            st.templates.push((e, a, st.diags.len()))
+            TNamed("Template", [a])
         },
         // the `Some` and `None` the loader makes up, whatever else the
         // program calls by those names
@@ -2241,6 +2459,127 @@ fn method_args(mut st: env.State, cx: env.Cx, fx: env.Fx, key: Str, name: Str, n
 }
 
 // `rt`: the receiver's type, when `recv` is already checked
+fn is_template_lit(st: env.State, lit: ast.Expr) -> Bool {
+    match env.form(st.rewrites, lit) {
+        EStr(_) => true,
+        _ => false,
+    }
+}
+
+// `{v:spec}` (fmtspec.lmn), as the parser writes it: `v.fmt$("spec")`.
+fn is_spec(st: env.State, x: ast.Expr) -> Bool {
+    match env.form(st.rewrites, x) {
+        EMethod(_, "fmt$", _, [_]) => true,
+        _ => false,
+    }
+}
+
+// `{v:spec}`: `v` is checked, the spec checked against its type, and `x`
+// becomes the call that formats it, `$fmt_pad(text, ...)`, whose text is
+// `$fmt_radix(n, ...)` for an integer kind, `$fmt_float(x, ...)` for a
+// precision or `%`, and else `"{v}"`.
+fn check_spec(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr) {
+    let (v, ssp, spec) = match env.form(st.rewrites, x) {
+        EMethod(v, _, ssp, [a]) => match a.desc {
+            EStr([SPLit(spec)]) => (v, ssp, spec),
+            _ => {
+                return
+            },
+        },
+        _ => {
+            return
+        },
+    }
+    let t = check_expr(mut st, cx, fx, v)
+    let rt = st.subst.repr(t)
+    let cls = match rt {
+        TInt | TFixed(_, _) => Whole,
+        TFloat | TFloat32 => Fractional,
+        _ => Textual,
+    }
+    let sp = match fmtspec.parse(spec) {
+        Ok(sp) => sp,
+        // the parser refused it already
+        Err(_) => {
+            st.rewrite(x, env.form(st.rewrites, v))
+            st.set_type(x, TStr)
+            return
+        },
+    }
+    let lit = |mut st: env.State, d: ast.ExprDesc, ty: types.Ty| {
+        let n = st.node(d, ssp)
+        st.set_type(n, ty)
+        n
+    }
+    let call = |mut st: env.State, name: Str, args: List[ast.Expr]| {
+        // a built-in function written in Limen is checked once something
+        // calls it
+        st.used[name] = true
+        let f = st.node(EVar(name), ssp)
+        st.set_type(f, TFn(args.map(|a| st.type_of(a)), TStr))
+        let c = st.node(ECall(f, args), ssp)
+        st.set_type(c, TStr)
+        c
+    }
+    // the value as an Int or a Float, through `to_int()` or `to_float()`
+    let conv = |mut st: env.State, want: types.Ty, name: Str| {
+        if rt == want {
+            v
+        } else {
+            let m = st.node(EMethod(v, name, ssp, []), ssp)
+            let mt = check_method_value(mut st, cx, fx, m, v, name, ssp, [], Some(t))
+            st.set_type(m, mt)
+            m
+        }
+    }
+    match (rt, fmtspec.refusal(sp, cls)) {
+        (TErr, _) => {},
+        (_, Some(what)) => {
+            let part = fmtspec.part(sp, cls)
+            let lead = if part == "`{spec}`" { "" } else { part + " in " }
+            st.report(diag.error("E0150", ssp, "{lead}format spec `{spec}` needs {what}, but this value is `{st.show(t)}`").note(fmtspec.forms()))
+        },
+        (_, None) => {
+            let text = if sp.kind == "%" || sp.prec.is_some() {
+                let a = conv(mut st, TFloat, "to_float")
+                let p = lit(mut st, EInt(sp.prec ?? 0), TInt)
+                let pc = lit(mut st, EBool(sp.kind == "%"), TBool)
+                call(mut st, "$fmt_float", [a, p, pc])
+            } else if sp.kind != "" {
+                let a = conv(mut st, TInt, "to_int")
+                let u = lit(mut st, EBool(match rt {
+                    TFixed(false, _) => true,
+                    _ => false,
+                }), TBool)
+                let k = lit(mut st, EStr([SPLit(sp.kind)]), TStr)
+                call(mut st, "$fmt_radix", [a, u, k])
+            } else {
+                match st.subst.refused(env.printing(), t) {
+                    Some(Itself) => st.report(diag.error("E0201", v.span, "cannot interpolate a value of type `{st.show(t)}`")),
+                    Some(Inside(u)) => st.report(diag.error("E0201", v.span, "cannot interpolate a value of type `{st.show(t)}`").note("`{st.show(t)}` holds `{st.show(u)}`, which cannot be interpolated")),
+                    None => {},
+                }
+                lit(mut st, EStr([SPExpr(v)]), TStr)
+            }
+            let every = if sp.kind == "" || sp.kind == "%" { 3 } else { 4 }
+            let args = [
+                text,
+                lit(mut st, EBool(cls != Textual), TBool),
+                lit(mut st, EBool(sp.plus), TBool),
+                lit(mut st, EStr([SPLit(sp.sep)]), TStr),
+                lit(mut st, EInt(every), TInt),
+                lit(mut st, EBool(sp.zero), TBool),
+                lit(mut st, EStr([SPLit(sp.fill)]), TStr),
+                lit(mut st, EStr([SPLit(sp.align)]), TStr),
+                lit(mut st, EInt(sp.width), TInt),
+            ]
+            let c = call(mut st, "$fmt_pad", args)
+            st.rewrite(x, env.form(st.rewrites, c))
+        },
+    }
+    st.set_type(x, TStr)
+}
+
 fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: ast.Expr, name: Str, nsp: ast.Span, args: List[ast.Expr], rt: Option[types.Ty]) -> types.Ty {
     let rt = match rt {
         Some(t) => st.subst.repr(t),
@@ -3746,7 +4085,7 @@ fn op_node(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, m: Str, rec
 
 // The call of an operator's method `m` on `recv`, of type `rt`, which `e`
 // now is: checked as the method call, once the method is shown to be one
-// an operator may call (E0118).
+// an operator may call (E0119).
 fn op_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, sym: Str, m: Str, recv: ast.Expr, args: List[ast.Expr], rt: types.Ty) -> types.Ty {
     let n = match st.subst.repr(rt) {
         TNamed(n, _) => n,
@@ -3754,7 +4093,7 @@ fn op_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, sym: Str, m: 
     }
     match op_problem(st, cx, n + "::" + m, m, rt) {
         Some(why) => {
-            st.report(diag.error("E0118", e.span, "operator `{sym}` on `{st.show(rt)}` calls its method `{m}`, which {why}").note(op_shape(n, m)))
+            st.report(diag.error("E0119", e.span, "operator `{sym}` on `{st.show(rt)}` calls its method `{m}`, which {why}").note(op_shape(n, m)))
             check_args(mut st, cx, fx, args)
             TErr
         },

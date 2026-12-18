@@ -1650,9 +1650,127 @@ let op_shape n m =
   let others = match m with "neg" | "eq" | "lt" -> "" | _ -> " (the other operand and the result may have other types)" in
   sprintf "the operator calls %s%s, which must be pure: no `mut` parameter, and nothing it takes holds a capability, a function or a channel" shape others
 
+(* ---------- tagged strings ---------- *)
+
+(* The tagged strings checked whose call has not yet said what `V` their
+   values become: the `lit.template$()` the parser wrote, and its `V`. *)
+let pending_templates : (expr * ty * int) list ref = ref []
+
+(* [e], the parser's `lit.template$()` for `t"text {x} more"`, as the
+   `Template[V]` it stands for, `Template { parts: ["text ", " more"],
+   values: [x as a V] }`. A value of type `T` is a `V`
+   - as it is when `T` is `V`;
+   - as its text, `"{x}"`, when `V` is `Str`;
+   - wrapped in `V`'s one variant that holds just a `T`, when `V` is an enum;
+   - and for an `Option[U]`, `None` as `V`'s one variant that holds
+     nothing, and `Some(u)` wrapped as a `U` is.
+   Anything else is E0151. *)
+let fill_template ctx (e : expr) v =
+  let mk d ty sp = { edesc = d; espan = sp; ety = ty; einst = []; ecallee = None } in
+  let same a b = show (repr a) = show (repr b) in
+  let variants =
+    match repr v with
+    | TNamed (en, targs) when Hashtbl.mem ctx.enums en -> (
+      match Hashtbl.find_opt ctx.variants en with
+      | Some vs ->
+        let env = List.combine (Hashtbl.find ctx.enums en).en_gen targs in
+        Some (en, List.map (fun (n, ps) -> (n, List.map (subst env) ps)) vs)
+      | None -> None)
+    | _ -> None
+  in
+  let holding t = match variants with Some (en, vs) -> (en, List.filter (fun (_, ps) -> match ps with [ p ] -> same p t | _ -> false) vs) | None -> ("", []) in
+  let wrap en vn p (x : expr) = mk (ECall (mk (EField (mk (EVar en) TErr x.espan, vn, x.espan)) (TFn ([ p ], v)) x.espan, [ x ])) v x.espan in
+  let count = ref 0 in
+  let lift (x : expr) =
+    let t = repr x.ety in
+    if same t v then Ok x
+    else if repr v = TStr then (
+      match refused printing t with
+      | None -> Ok (mk (EStr [ SPExpr x ]) TStr x.espan)
+      | Some _ -> Error [])
+    else
+      match holding t with
+      | en, [ (vn, [ p ]) ] -> Ok (wrap en vn p x)
+      | en, ((vn, _) :: _ :: _ as several) ->
+        Error
+          [ sprintf "more than one variant of `%s` holds `%s` (%s): say which, as in `{%s.%s(x)}`" (show v) (show t)
+              (String.concat ", " (List.map (fun (n, _) -> "`" ^ n ^ "`") several)) (show (TNamed (en, []))) vn ]
+      | _ -> (
+        match (t, variants) with
+        | TNamed ("Option", [ u ]), Some (en, vs) -> (
+          let empty = List.filter (fun (_, ps) -> ps = []) vs in
+          match (holding u, empty) with
+          | (_, [ (sv, [ p ]) ]), [ (nv, []) ] ->
+            incr count;
+            let y = sprintf "tpl$%d" !count in
+            let arm pd body = { apat = { pdesc = pd; pspan = x.espan }; aguard = None; abody = body } in
+            Ok
+              (mk
+                 (EMatch
+                    ( x,
+                      [ arm (PVariant (None, "Some", [ { pdesc = PBind y; pspan = x.espan } ])) (wrap en sv p (mk (EVar y) u x.espan));
+                        arm (PVariant (None, "None", [])) (mk (EField (mk (EVar en) TErr x.espan, nv, x.espan)) v x.espan) ] ))
+                 v x.espan)
+          | _ -> Error [])
+        | _ -> Error [])
+  in
+  match e.edesc with
+  | EMethod ({ edesc = EStr parts; _ }, _, tsp, []) ->
+    let texts = ref [] and cur = Buffer.create 16 and values = ref [] in
+    List.iter
+      (function
+        | SPLit s -> Buffer.add_string cur s
+        | SPExpr x ->
+          texts := Buffer.contents cur :: !texts;
+          Buffer.clear cur;
+          (match lift x with
+           | Ok y -> values := y :: !values
+           | Error notes ->
+             let forms =
+               match variants with
+               | _ when notes <> [] -> []
+               | Some (_, vs) ->
+                 let held = List.sort_uniq compare (List.filter_map (fun (_, ps) -> match ps with [ p ] -> Some ("`" ^ show p ^ "`") | _ -> None) vs) in
+                 if held = [] then []
+                 else [ sprintf "a value can be `%s` itself, or of a type that one of its variants holds alone, which it is wrapped in: %s, or an `Option` of one" (show v) (String.concat ", " held) ]
+               | None -> []
+             in
+             err ctx "E0151" x.espan (sprintf "this tag takes `%s` values, but this value is `%s`" (show v) (show x.ety)) ~notes:(notes @ forms);
+             values := x :: !values))
+      parts;
+    texts := Buffer.contents cur :: !texts;
+    let strs = List.rev_map (fun s -> mk (EStr [ SPLit s ]) TStr tsp) !texts in
+    e.edesc <-
+      EStruct
+        ( "Template",
+          tsp,
+          [ ("parts", tsp, mk (EList strs) (TList TStr) tsp); ("values", tsp, mk (EList (List.rev !values)) (TList v) tsp) ] )
+  | _ -> ()
+
+(* After a call: the tagged strings whose `V` is now known. *)
+let fill_templates ctx =
+  if !pending_templates <> [] then begin
+    let ready, waiting = List.partition (fun (_, a, _) -> match repr a with TVar _ -> false | _ -> true) !pending_templates in
+    pending_templates := waiting;
+    List.iter (fun (e, a, _) -> fill_template ctx e a) (List.rev ready)
+  end
+
+(* At the end of a function: a tagged string whose call never said what
+   its values become. *)
+let unfilled_templates ctx before =
+  List.iter
+    (fun ((e : expr), _, _) ->
+      (* only in a function with no other error, which is most likely the
+         call's own (an unknown tag, or one that takes no `Template`) *)
+      if List.length ctx.diags = before then
+      err ctx "E0151" e.espan "a tagged string goes to a function that takes a `Template[V]` of a known `V`"
+        ~notes:[ "the tag decides what its values become: write it `fn tag(t: Template[sql.Arg]) -> Query`, not generic in `V`" ])
+    !pending_templates;
+  pending_templates := []
+
 let rec check_expr ctx f e : ty =
   let t = check_expr_inner ctx f e in
-  (match e.edesc with ECall _ | EMethod _ -> infer_pending ctx | _ -> ());
+  (match e.edesc with ECall _ | EMethod _ -> infer_pending ctx; fill_templates ctx | _ -> ());
   e.ety <- t;
   t
 
@@ -1666,6 +1784,7 @@ and check_expr_inner ctx f e : ty =
     List.iter
       (function
         | SPLit _ -> ()
+        | SPExpr ({ edesc = EMethod (v, "fmt$", ssp, [ { edesc = EStr [ SPLit spec ]; _ } ]); _ } as x) -> check_spec ctx f x v ssp spec
         | SPExpr x -> (
           let t = check_expr ctx f x in
           match refused printing t with
@@ -1676,6 +1795,19 @@ and check_expr_inner ctx f e : ty =
           | None -> ()))
       parts;
     TStr
+  | EMethod ({ edesc = EStr parts; _ }, "template$", _, []) ->
+    (* a tagged string's text and values, `sql"... {id}"`: the values are
+       checked here, and turned into the tag's `V` once the call says what
+       it is (fill_templates) *)
+    List.iter
+      (function
+        | SPLit _ -> ()
+        | SPExpr ({ edesc = EMethod (v, "fmt$", ssp, [ { edesc = EStr [ SPLit spec ]; _ } ]); _ } as x) -> check_spec ctx f x v ssp spec
+        | SPExpr x -> ignore (check_expr ctx f x))
+      parts;
+    let a = fresh () in
+    pending_templates := (e, a, List.length ctx.diags) :: !pending_templates;
+    TNamed ("Template", [ a ])
   (* the `Some` and `None` the loader makes up, whatever else the program
      calls by those names *)
   | EVar ("Some" | "None" as n) when e.espan = Prelude.made ->
@@ -2625,6 +2757,62 @@ and check_method ctx f e recv name nsp args =
   | _ -> check_method_value ctx f e recv name nsp args
 
 (* [rt]: the receiver's type, when [recv] is already checked *)
+(* `{v:spec}` (src/fmtspec.ml): [v] is checked, the spec checked against its
+   type, and [x] becomes the call that formats it, `$fmt_pad(text, ...)`,
+   whose text is `$fmt_radix(n, ...)` for an integer kind, `$fmt_float(x,
+   ...)` for a precision or `%`, and else `"{v}"`. *)
+and check_spec ctx f x v ssp spec =
+  let t = check_expr ctx f v in
+  let rt = repr t in
+  let cls = match rt with TInt | TFixed _ -> Fmtspec.Integer | TFloat | TFloat32 -> Fmtspec.Floating | _ -> Fmtspec.Other in
+  let mk d ty = { edesc = d; espan = ssp; ety = ty; einst = []; ecallee = None } in
+  let str s = mk (EStr [ SPLit s ]) TStr and int n = mk (EInt (Int64.of_int n)) TInt and bool b = mk (EBool b) TBool in
+  let call name args =
+    (* a built-in function written in Limen is checked once something calls it *)
+    Hashtbl.replace used_methods name ();
+    methods_here := name :: !methods_here;
+    mk (ECall (mk (EVar name) (TFn (List.map (fun a -> a.ety) args, TStr)), args)) TStr
+  in
+  (* the value as an Int or a Float, through `to_int()` or `to_float()` *)
+  let conv want name =
+    if rt = want then v
+    else
+      let m = mk (EMethod (v, name, ssp, [])) want in
+      m.ety <- check_method_value ~rt:t ctx f m v name ssp [];
+      m
+  in
+  (match Fmtspec.parse spec with
+   | Error _ -> x.edesc <- v.edesc (* the parser refused it already *)
+   | Ok sp -> (
+     match (rt, Fmtspec.refusal sp cls) with
+     | TErr, _ -> ()
+     | _, Some what ->
+       err ctx "E0150" ssp
+         (let part = Fmtspec.part sp cls in
+          let lead = if part = "`" ^ spec ^ "`" then "" else part ^ " in " in
+          sprintf "%sformat spec `%s` needs %s, but this value is `%s`" lead spec what (show t))
+         ~notes:[ Fmtspec.forms ]
+     | _, None ->
+       let text =
+         if sp.kind = "%" || sp.prec <> None then call "$fmt_float" [ conv TFloat "to_float"; int (Option.value ~default:0 sp.prec); bool (sp.kind = "%") ]
+         else if sp.kind <> "" then
+           call "$fmt_radix" [ conv TInt "to_int"; bool (match rt with TFixed (false, _) -> true | _ -> false); str sp.kind ]
+         else (
+           (match refused printing t with
+            | Some Itself -> err ctx "E0201" v.espan (sprintf "cannot interpolate a value of type `%s`" (show t))
+            | Some (Inside u) ->
+              err ctx "E0201" v.espan (sprintf "cannot interpolate a value of type `%s`" (show t))
+                ~notes:[ sprintf "`%s` holds `%s`, which cannot be interpolated" (show t) (show u) ]
+            | None -> ());
+           mk (EStr [ SPExpr v ]) TStr)
+       in
+       let every = if sp.kind = "" || sp.kind = "%" then 3 else 4 in
+       x.edesc <-
+         (call "$fmt_pad"
+            [ text; bool (cls <> Fmtspec.Other); bool sp.plus; str sp.sep; int every; bool sp.zero; str sp.fill; str sp.align; int sp.width ])
+           .edesc));
+  x.ety <- TStr
+
 and check_method_value ?rt ctx f e recv name nsp args =
   let rt =
     match (rt, recv.edesc) with
@@ -3346,12 +3534,12 @@ and user_bin ctx f e op m a b ta =
 
 (* The call of operator [op]'s method [m] on [recv], of type [rt], which
    [e] now is: checked as the method call, once the method is shown to be
-   one an operator may call (E0118). *)
+   one an operator may call (E0119). *)
 and op_call ctx f e sym m recv args rt =
   let n = match repr rt with TNamed (n, _) -> n | _ -> "" in
   match op_problem ctx (n ^ "::" ^ m) m rt with
   | Some why ->
-    err ctx "E0118" e.espan
+    err ctx "E0119" e.espan
       (sprintf "operator `%s` on `%s` calls its method `%s`, which %s" sym (show rt) m why)
       ~notes:[ op_shape n m ];
     check_args ctx f args;
@@ -4419,6 +4607,38 @@ and gen_yields_expr d (e : expr) acc =
   | EGroup (_, _, u, b) -> gen_yields_block d b (List.fold_left (fun acc x -> gen_yields_expr d x acc) acc (until_exprs u))
   | _ -> List.fold_left (fun acc x -> gen_yields_expr d x acc) acc (expr_kids e)
 
+(* A function's contracts only compute (SPEC 4): the conditions of
+   `f$requires` and `f$ensures` (Modules.contracts) may not read a parameter
+   that holds a capability, a function or a channel, which would let a
+   check act on the world or run code it was handed. *)
+let contract_purity ctx (d : fn_decl) (s : fsig) =
+  if String.ends_with ~suffix:"$requires" d.fn_name || String.ends_with ~suffix:"$ensures" d.fn_name then begin
+    let rec first n (e : expr) =
+      match e.edesc with
+      | EVar m when m = n -> Some e.espan
+      | EClosure (_, body) -> first n body
+      | _ -> List.find_map (first n) (expr_kids e)
+    in
+    List.iter2
+      (fun p t ->
+        let what =
+          if caps_in t [] <> [] then Some "holds a capability"
+          else if has_fn t then Some "holds a function"
+          else if has_chan t then Some "holds a channel, `Atomic` or `Shared`"
+          else None
+        in
+        match what with
+        | None -> ()
+        | Some what -> (
+          match List.find_map (first p.prm_name) (block_kids d.fn_body) with
+          | Some sp ->
+            err ctx "E0142" sp
+              (sprintf "a contract cannot read `%s`: its type `%s` %s, and a condition only computes" (if String.starts_with ~prefix:"old$" p.prm_name then "old(...)" else p.prm_name) (show t) what)
+              ~notes:[ "check what the value is, not what it does: test a plain field of it, or move the check into the body" ]
+          | None -> ()))
+      d.fn_params s.ps
+  end
+
 let check_fn ctx (d : fn_decl) (s : fsig) =
   cur_bounds := Option.value ~default:[] (Hashtbl.find_opt fn_cur_bounds d.fn_name);
   Hashtbl.reset param_kinds;
@@ -4448,6 +4668,7 @@ let check_fn ctx (d : fn_decl) (s : fsig) =
   List.iter2
     (fun p t -> Hashtbl.replace scope.vars p.prm_name { vty = t; vmut = p.prm_mut; vspan = p.prm_span; vkind = KParam })
     d.fn_params s.ps;
+  contract_purity ctx d s;
   let yields = gen_yields_block false d.fn_body [] in
   let gen = if yields = [] then None else (match repr s.ret with TDyn ("Iter", [ t ]) -> Some t | _ -> None) in
   if yields <> [] && gen = None then begin
@@ -4689,6 +4910,64 @@ let refuse_compared_params ctx =
           | _ -> ())
         (of_fn g))
     uses
+
+(* E0118: a generic function that calls itself, directly or through other
+   generic functions, with type arguments that grow at each call: `f[T]`
+   calling `f([x])` needs `f[List[T]]`, which calls `f[List[List[T]]]`, and
+   so on, a new copy of the function at each level that no build can
+   finish. As for types (E0117), each type parameter of a function is a
+   node; a use of generic `g` in `f`'s body that gives `g`'s parameter `h`
+   a type argument mentioning `f`'s parameter `p` links `(f, p)` to
+   `(g, h)`, a link that grows when the argument is not `p` alone. A
+   growing link on a cycle is the error, reported once per function, at
+   the first such use. *)
+let check_growing_calls ctx =
+  let uses = List.rev !generic_uses in
+  let links = Hashtbl.create 64 in
+  let growing =
+    List.concat_map
+      (fun (caller, sp, g, env) ->
+        List.concat_map
+          (fun (h, arg) ->
+            List.map
+              (fun p ->
+                let grows = match repr arg with TParam q -> q <> p | _ -> true in
+                Hashtbl.add links (caller, p) (g, h);
+                ((caller, p), (g, h), grows, sp, arg))
+              (params_in [] arg))
+          env)
+      uses
+    |> List.filter (fun (_, _, grows, _, _) -> grows)
+  in
+  let reaches a b =
+    let seen = Hashtbl.create 16 in
+    let rec go = function
+      | [] -> false
+      | x :: _ when x = b -> true
+      | x :: rest when Hashtbl.mem seen x -> go rest
+      | x :: rest ->
+        Hashtbl.replace seen x ();
+        go (Hashtbl.find_all links x @ rest)
+    in
+    go [ a ]
+  in
+  let name n =
+    match Interp_util.find_sub n "::" 0 with
+    | Some i -> short (String.sub n 0 i) ^ "." ^ String.sub n (i + 2) (String.length n - i - 2)
+    | None -> short n
+  in
+  let reported = Hashtbl.create 8 in
+  List.iter
+    (fun (((caller, _) as from), ((g, h) as to_), _, sp, arg) ->
+      if (not (Hashtbl.mem reported caller)) && reaches to_ from then begin
+        Hashtbl.replace reported caller ();
+        let again = if g = caller then "" else sprintf ", which calls `%s` again" (name caller) in
+        err ctx "E0118" sp
+          (sprintf "`%s` calls itself with type arguments that grow: it calls `%s` with `%s` = `%s`%s" (name caller) (name g) h (show arg) again)
+          ~notes:
+            [ "a generic function is compiled once for each list of type arguments it is called with, so each level would be a new copy, without end; call it with its own type parameters, or with fixed ones" ]
+      end)
+    growing
 
 (* What checking one function's body did beyond its own tree: its
    diagnostics and the program-wide tables it wrote, so that incremental
@@ -5240,6 +5519,7 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
   let check_one (d : fn_decl) s =
     let before = List.length ctx.diags in
     check_fn ctx d s;
+    unfilled_templates ctx before;
     match d.fn_table with
     | Some (_, c) ->
       let fresh = List.length ctx.diags - before in
@@ -5293,6 +5573,7 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
   more ();
   Phase.mark (!Phase.check_name ^ ": bodies");
   refuse_compared_params ctx;
+  check_growing_calls ctx;
   let diags =
     List.sort
       (fun (a : Diag.t) (b : Diag.t) -> compare (a.span.file, a.span.lo) (b.span.file, b.span.lo))

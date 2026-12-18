@@ -101,11 +101,11 @@ fn main(root: Root) -> Result[(), IoError] {
     let yb: Result[Port, Str] = yaml.decode(y)
     root.stdout.print("{yb == Ok(p)}")
     let db = sql.memory()?
-    db.exec("CREATE TABLE t (id TEXT, other TEXT, name TEXT)")?
-    db.exec("INSERT INTO t VALUES (?, ?, ?)", sql.values(Row { id: Id { n: 8 }, other: Some(Id { n: 9 }), name: "b" }))?
-    let rows: List[Row] = db.all("SELECT * FROM t")?
+    db.exec(sql"CREATE TABLE t (id TEXT, other TEXT, name TEXT)")?
+    db.exec(sql.raw("INSERT INTO t VALUES (?, ?, ?)", sql.values(Row { id: Id { n: 8 }, other: Some(Id { n: 9 }), name: "b" })))?
+    let rows: List[Row] = db.all(sql"SELECT * FROM t")?
     root.stdout.print("{rows}")
-    let one: Option[Row] = db.one("SELECT * FROM t")?
+    let one: Option[Row] = db.one(sql"SELECT * FROM t")?
     root.stdout.print("{one}")
     let t = Node([Leaf(C { n: 1 }), Node([Leaf(C { n: 2 })])])
     let tb: Result[Tree, Str] = json.decode(json.encode(t))

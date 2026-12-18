@@ -464,16 +464,18 @@ decided, and built, before it, though none breaks a program written today:
   refined type, `@derive(shape)` of a struct holding one, command-line
   flags, and the standard library's own signatures (ports, sizes,
   timeouts), which is why this is in 1.0.
-- Formatting inside interpolation: `"{total:.2}"`, `"{n:>8}"`,
-  `"{id:x}"`, the specs the `format` module's functions give today. In
-  1.0 because it fixes what `:` means inside a string's braces.
-- Tagged strings: a string literal handed to a function in pieces, the
-  text apart from the values, as JavaScript's tagged templates do, so
+- Formatting inside interpolation (done): `"{total:.2}"`, `"{n:>8}"`,
+  `"{id:x}"`, `"{n:,}"`, `"{r:.1%}"`, checked against the value's type at
+  compile time (E0150). In 1.0 because it fixes what `:` means inside a
+  string's braces. Not yet: widths from a variable, scientific notation.
+- Tagged strings (done): a string literal handed to a function in pieces,
+  the text apart from the values, as JavaScript's tagged templates do, so
   `sql"select * from users where id = {id}"` makes a statement with a
-  parameter and `html"<p>{name}</p>"` escapes `name`. Injection then
-  cannot be written by accident. In 1.0 because it takes a name before a
-  string as syntax, and `sql` and `http` would change their functions to
-  take one.
+  parameter and `html"<p>{name}</p>"` escapes `name` (the new `html`
+  module). The `sql` functions take only a `sql.Query`, from a tagged
+  string or from `sql.raw(text, params)` for SQL built at run time, so
+  injection cannot be written by accident. Not yet: the same for
+  `postgres`, which still takes the text and its parameters.
 
 ## Less to write, and what a service needs
 
@@ -662,7 +664,7 @@ of it breaks code, so it can land in a 1.x.
   `>`, `<=` and `>=` go through `lt` (`b.lt(a)` with `a` still evaluated
   first); a method of the wrong shape, or one that is not pure (it takes a
   capability, a function, a channel or a `mut` parameter, or has an
-  interface bound), is E0118 at the operator. `==` and `<` with no method
+  interface bound), is E0119 at the operator. `==` and `<` with no method
   stay structural, and with one, only the value itself uses it: lists,
   `sort()` and map keys still compare field by field. `bigint` gets
   `+ - * / %` and `-x`, `decimal` `+ - *` and `-x`.
@@ -698,7 +700,15 @@ of it breaks code, so it can land in a 1.x.
   comparison just made, a refinement type), it drops the check, and the
   bounds check it makes unneeded with it. No proof assistant: a condition
   it cannot show stays a check at run time. The Rattle research language
-  does the same with full proofs; only the light half is taken.
+  does the same with full proofs; only the light half is taken. Done in
+  part: `requires` and `ensures` clauses between the signature and the
+  body, `result` and `old(...)` (on `mut` parameters) in an `ensures`, a
+  catchable panic naming the values (`requires failed: i < xs.len() (i =
+  5, xs.len() = 3)`) at the caller's line or the function's; a direct
+  call drops its `requires` check when an enclosing `if`, a `for i in
+  a..<b`, the caller's own `requires` or a parameter's refined type shows
+  it, and a `requires` drops the bounds checks it covers in the body. Not
+  yet: contracts on interface methods and foreign functions.
 - A quick build and a strict one. `limen build --dev` and `run` skip
   the checks that only find mistakes and change nothing in the program
   (contracts the compiler would try to show, `limen lint`, the
@@ -719,10 +729,10 @@ of it breaks code, so it can land in a 1.x.
   struct, constructor, `path()` and list type per custom resource, a type
   per OpenAPI 3 or Swagger 2 schema, `k8s.IntOrString` for
   int-or-string, `Map[Str, T]` for `additionalProperties`, an enum with
-  `@encode` and `@decode` for a `oneOf` of scalars, and `json.Value` for
-  the rest. Next: an HTTP API's client from its paths, and `minimum` and
-  `maximum` as refinement types (`Int where 1..=10`) once those land;
-  today they are comments.
+  `@encode` and `@decode` for a `oneOf` of scalars, refined types for an
+  integer's `minimum` and `maximum` (`Int where 1..=10`) and a string's
+  lengths, and `json.Value` for the rest. Next: an HTTP API's client from
+  its paths.
 - Evaluation at compile time. Today only `embed` runs at compile time,
   and pure calls on constants are not evaluated (SPEC.md section 14).
   Zig's `comptime` and C++'s `constexpr` build lookup tables and check
@@ -755,6 +765,57 @@ of it breaks code, so it can land in a 1.x.
   Limen checks about 4 times slower than the OCaml one (0.44 s against
   0.10 s on itself). Only if compile time becomes what holds Limen back:
   it is a rewrite of both compilers' front ends.
+
+## Faster builds
+
+The goal is builds faster than Go's. bench/suite measures Limen, Go and
+Rust building the same programs, and splits Limen's time into the front
+end and the C compiler (bench/suite/RESULTS.md has the numbers). The front
+end is fast: about 1 s for 73,000 lines. Nearly all the rest is the C
+compiler, and Go is still about 5x faster on a clean build and 10x faster
+on an incremental one. So the work is in what Limen hands to the C
+compiler, and then in not handing it a C compiler at all for debug builds.
+
+- The list and map functions each type gets are `static inline` (done).
+  They were plain `static`, and gcc at -O0 compiles every one of them in
+  every piece, whether the piece uses it or not (clang skips the unused
+  ones). A 200-module program's dev build on Linux went from 91 s to
+  11 s, with release builds unchanged.
+- Cache the standard library's pieces across programs. A program that
+  uses `http` and `json` compiles them every time, where Go's build
+  cache keeps them. Pieces are already cut by module and cached by their
+  text, so this means the standard library's pieces must not depend on
+  the program around them.
+- Prefer clang for dev builds where both compilers are installed. On
+  Linux it compiles Limen's dev C about 1.6x faster than gcc, and it can
+  use the precompiled header.
+- Smaller dev C. A dev build's C is about twice the size of a release
+  build's (a `#line` for nearly every line, and checks the optimiser
+  would remove), and the size is what the C compiler pays for at -O0.
+- tcc for dev builds, as a stopgap. With a 30-line shim for the GCC
+  builtins it lacks (bench/suite/tcc), TinyCC compiles the 200-module
+  program's dev build in 4.7 s, against 11 s with gcc. Its programs run
+  about 1.3x slower than gcc -O0. But a panic that unwinds through
+  tcc-compiled frames can hang or crash the program, so it can't be the
+  default until panics stop depending on unwind tables.
+- A debug backend of our own: machine code for x86-64 and arm64
+  straight from the lowered IR, with no optimisation, for `limen run`,
+  `limen test` and `build --dev`. Release builds stay on C at -O3, which
+  keeps the run-time speed and cross-compilation. Go, Zig and Jai split
+  their builds the same way. Linking the objects stays with the system
+  linker at first. What it takes:
+  - an instruction selector and a simple register allocator (linear scan
+    or none: values live in stack slots, as at -O0) for each target;
+  - the C calling convention for calls into the runtime, which stays C,
+    compiled once and kept in the build cache as it is today;
+  - unwind tables (`.eh_frame` / compact unwind) and `cleanup`-style
+    drops, so panics unwind as they do through C; or panics that don't
+    unwind, which tcc needs too;
+  - DWARF line tables, so debuggers and crash traces still show Limen
+    files and lines, as the `#line` directives do now;
+  - object files (ELF and Mach-O) per module, cached like the pieces are.
+  Do the cheaper steps above first and measure again: if a dev build is
+  then within 2x of Go's, this can wait.
 
 ## After 1.0
 

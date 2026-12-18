@@ -218,6 +218,11 @@ and fn_decl = {
   fn_forall : param list;
       (* a property test, `for all (xs: List[Int], n: Int)`: its inputs, which the runner makes up.
          Expanded when modules load into a test that calls `prop.check` (src/std/prop.lmn). *)
+  fn_contracts : (bool * expr) list;
+      (* `requires c` (false) and `ensures c` (true) between the signature and
+         the body, in order (SPEC 4, Contracts). Expanded when modules load
+         into the functions `f$requires`, `f$ensures`, `f$post` and `f$body`
+         (Modules.contracts); none is left after. *)
   fn_pub : bool;
   fn_bounds : bounds; (* type parameter -> interfaces it must satisfy *)
   fn_foreign : foreign option; (* declared in a `foreign "lib" { ... }` block; no body *)
