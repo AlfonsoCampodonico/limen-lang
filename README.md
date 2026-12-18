@@ -144,6 +144,3 @@ your programs are yours to license however you like.
 
 Unless you say otherwise, any contribution you submit for inclusion in Limen is
 licensed the same way, with no additional terms.
-
-Limen is Latin for threshold: the line you cross only if you're let in. It was
-called Writ, then Vela, then Tessera, before it found its name.
