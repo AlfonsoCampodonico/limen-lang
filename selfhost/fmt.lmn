@@ -1724,7 +1724,7 @@ pub fn format(file: Str, src: Str, mark: Bool = false) -> Result[Str, Str] {
     for u in f.uses {
         c.leading(0, prev, u.span.lo)
         c.new_line(0)
-        c.add("use " + u.text)
+        c.add("use " + u.path + (match u.alias { Some(a) => " as " + a, None => "" }))
         c.trailing(u.span.hi)
         prev = u.span.hi
     }

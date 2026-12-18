@@ -199,17 +199,22 @@ let is_struct g = function TNamed (n, _) -> Hashtbl.mem g.structs n | _ -> false
    module M's `wmN_M_NAME` (`wsN_M_NAME` for the standard library's `std/M`),
    N the length of M, so no two modules' names meet in C, whatever
    underscores their names have. A package's module the program shows as
-   `P/M` is `wpK_N_P_M_NAME`, K the length of P. *)
+   `P/M`, or a module in the program's directory P, is `wpK_N_P_M_NAME`, K
+   the length of P; directories `a/b` are written `1a1b`. *)
 let c_name name =
   let safe = String.map (fun ch -> if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch = '_' then ch else '_') in
   match String.index_opt name '.' with
   | None -> "wf_" ^ safe name
   | Some k ->
     let m = String.sub name 0 k and rest = String.sub name (k + 1) (String.length name - k - 1) in
-    match String.index_opt m '/' with
+    match String.rindex_opt m '/' with
     | None -> sprintf "wm%d_%s_%s" (String.length m) m (safe rest)
     | Some k ->
       let p = String.sub m 0 k and m = String.sub m (k + 1) (String.length m - k - 1) in
+      (* a module deeper in, `a/b/c`: its directories, each after its
+         length (`1a1b`), which no single name can be, since none starts
+         with a digit *)
+      let p = if String.contains p '/' then String.concat "" (List.map (fun d -> sprintf "%d%s" (String.length d) d) (String.split_on_char '/' p)) else p in
       if p = "std" then sprintf "ws%d_%s_%s" (String.length m) m (safe rest)
       else sprintf "wp%d_%d_%s_%s_%s" (String.length p) (String.length m) (safe p) m (safe rest)
 

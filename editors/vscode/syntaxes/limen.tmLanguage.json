@@ -245,12 +245,18 @@
       }
     },
     "use": {
-      "match": "\\b(use)\\s+([a-z_][A-Za-z0-9_]*)",
+      "match": "\\b(use)\\s+([a-z_][A-Za-z0-9_]*(?:/[A-Za-z_][A-Za-z0-9_]*)*)(?:\\s+(as)\\s+([A-Za-z_][A-Za-z0-9_]*))?",
       "captures": {
         "1": {
           "name": "keyword.other.use.limen"
         },
         "2": {
+          "name": "entity.name.namespace.limen"
+        },
+        "3": {
+          "name": "keyword.other.use.limen"
+        },
+        "4": {
           "name": "entity.name.namespace.limen"
         }
       }

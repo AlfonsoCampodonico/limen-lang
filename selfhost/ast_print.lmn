@@ -302,7 +302,7 @@ pub fn item_line(i: ast.Item) -> Str {
 
 // The whole file, as src/astdump.ml writes it.
 pub fn file(f: ast.File) -> Str {
-    let uses = f.uses.map(|u| "use " + u.text).join("\n")
+    let uses = f.uses.map(|u| "use " + u.path + (match u.alias { Some(a) => " as " + a, None => "" })).join("\n")
     let items = f.items.map(item_line).join("\n")
     uses + "\n" + items
 }

@@ -1,0 +1,9 @@
+// `json` names two modules; a path with `/` is only a file of the package.
+use json
+use other/json
+use missing/thing
+use text as json
+
+fn main() {
+    json.parse("1")
+}

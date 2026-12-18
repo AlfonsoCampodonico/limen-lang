@@ -473,7 +473,9 @@ pub fn iface_methods(ro: Ro, i: Str, args: List[types.Ty]) -> List[env.IfaceMeth
 // module M's `wmN_M_NAME` (`wsN_M_NAME` for the standard library's
 // `std/M`), N the length of M, so no two modules' names meet in C,
 // whatever underscores their names have. A package's module the program
-// shows as `P/M` is `wpK_N_P_M_NAME`, K the length of P.
+// shows as `P/M`, or a module in the program's directory P, is
+// `wpK_N_P_M_NAME`, K the length of P; directories `a/b` are written
+// `1a1b`, which no single name can be, since none starts with a digit.
 fn c_name(name: Str) -> Str {
     let safe = |s: Str| bytes(s.bytes().map(|ch| if (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) || ch == 95 { ch } else { 95 })).to_str()
     match name.index_of(".") {
@@ -484,7 +486,12 @@ fn c_name(name: Str) -> Str {
             match m.split("/") {
                 ["std", m] => "ws{m.len()}_{m}_{safe(rest)}",
                 [p, m] => "wp{p.len()}_{m.len()}_{safe(p)}_{m}_{safe(rest)}",
-                _ => "wm{m.len()}_{m}_{safe(rest)}",
+                [m] => "wm{m.len()}_{m}_{safe(rest)}",
+                parts => {
+                    let last = parts[parts.len() - 1]
+                    let p = parts.take(parts.len() - 1).map(|d| "{d.len()}{d}").join("")
+                    "wp{p.len()}_{last.len()}_{safe(p)}_{last}_{safe(rest)}"
+                },
             }
         },
     }

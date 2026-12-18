@@ -1071,10 +1071,11 @@ let format ?(mark = false) ~file src =
   let c = { src; o = { lines = [] }; pending = comments } in
   let prev = ref (-1) in
   List.iter
-    (fun (name, (sp : Span.t)) ->
+    (fun (u : use_decl) ->
+      let sp = u.u_span in
       ignore (leading c 0 ~prev:!prev sp.lo);
       new_line c 0;
-      add c ("use " ^ name);
+      add c ("use " ^ u.u_path ^ match u.u_as with Some a -> " as " ^ a | None -> "");
       trailing c sp.hi;
       prev := sp.hi)
     uses;

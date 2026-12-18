@@ -1,0 +1,6 @@
+// a path to a module in a subdirectory, and names of the file's own
+use util/strings   // trailing comment
+use a/b/deep as   d
+use json as j
+
+fn main(root: Root) { root.stdout.print(j.encode(j.Null)) }

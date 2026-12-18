@@ -38,7 +38,8 @@ What each file does, in pipeline order:
   Floats the way OCaml's `%h` and `%g` do, for the tree dumps and for
   messages.
 - `loader.lmn` is `src/modules.ml`: it finds the modules a file uses (next
-  to it, in a limen.toml dependency, in the standard library), with
+  to it, at the package's root, in a limen.toml dependency, in the
+  standard library; `use util/strings` from the root alone), with
   `package.lmn` reading limen.toml, and makes one program of them. A
   standard library module's `use` always finds the standard library's
   module; when the program has a module of the same name besides, the

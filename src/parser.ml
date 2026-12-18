@@ -1673,7 +1673,18 @@ let parse_file file src : file =
     if is_kw st "use" then begin
       skip st;
       let m, msp = expect_ident st in
-      uses := (m, msp) :: !uses
+      (* `use util/strings`: a module in a subdirectory of the package *)
+      let rec path m (msp : Span.t) =
+        if is_sym st "/" && (not (cur_nl st)) && (match next st with IDENT _ -> true | _ -> false) then begin
+          skip st;
+          let p, psp = expect_ident st in
+          path (m ^ "/" ^ p) (Span.merge msp psp)
+        end
+        else (m, msp)
+      in
+      let m, msp = path m msp in
+      let alias = if (match cur st with IDENT "as" -> true | _ -> false) && not (cur_nl st) then (skip st; Some (fst (expect_ident st))) else None in
+      uses := { u_path = m; u_as = alias; u_span = msp } :: !uses
     end
     else if is_kw st "pub" then begin
       skip st;

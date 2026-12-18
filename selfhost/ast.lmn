@@ -486,9 +486,29 @@ pub enum Item {
     IType(AliasDecl),
 }
 
+// A `use` line: the module's path, `json` or `util/strings` (from the
+// package's root when it has a `/`), the name the file gives it with
+// `as`, and where the path is written.
+pub struct Use {
+    pub path: Str,
+    pub alias: Option[Str],
+    pub span: Span,
+}
+
+// The name a file uses a module by: its own, or the last part of the path.
+pub fn name(self: Use) -> Str {
+    match self.alias {
+        Some(a) => a,
+        None => match self.path.last_index_of("/") {
+            Some(i) => self.path.slice(i + 1, self.path.len()),
+            None => self.path,
+        },
+    }
+}
+
 // A parsed file: its `use` lines and its items.
 pub struct File {
-    pub uses: List[Name],
+    pub uses: List[Use],
     pub items: List[Item],
 }
 

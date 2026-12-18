@@ -566,11 +566,12 @@ of it breaks code, so it can land in a 1.x.
   told to stop, under `http`'s `serve_stream_until`.
   Left out for now: other signals (`SIGHUP` to read the configuration
   again), which a `signals.on` would give.
-- Modules in directories. `use NAME` finds only `NAME.lmn` beside the
-  file, a dependency or the standard library, so a large program is one
-  flat directory of files whose names may not clash. A path to a module
-  in a subdirectory, and a name of one's own for a module
-  (`use json as j`).
+- Modules in directories. Done: `use util/strings` is
+  `util/strings.lmn` from the package's root (the main file's directory,
+  or a dependency's), used as `strings`; a module in a subdirectory finds
+  the files beside it, then the root's, with a plain `use`. And a name of
+  one's own for a module, `use json as j`, where two `use` lines giving
+  one name to two modules are E0407.
 - Code for one platform. Nothing in a program says that a function, a
   foreign block or a test is for macOS or for Linux alone. Both
   compilers have to check the code of every platform, not only the one

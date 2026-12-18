@@ -2081,13 +2081,17 @@ pub fn norm(self: Point) -> Float {
 
 ```
 use json                  // json.lmn next to this file, a dependency, or the standard library
+use util/strings          // util/strings.lmn under the package's root, used as `strings`
+use text as t             // the standard library's text, used as `t`
 
 pub fn load(text: Str) -> Result[json.Value, Str] {
     json.parse(text)
 }
 ```
 
-- `use NAME` makes module `NAME` available in this file. It looks for `NAME.lmn` next to the file, then a dependency named `NAME` in the limen.toml of the package the file belongs to, then the standard library. A file never imports itself.
+- `use NAME` makes module `NAME` available in this file. It looks for `NAME.lmn` next to the file, then at the package's root, then a dependency named `NAME` in the limen.toml of the package the file belongs to, then the standard library. A file never imports itself.
+- A module can be in a subdirectory: `use util/strings` is `util/strings.lmn` from the package's root, the directory of the main file (for a dependency, of its own module), and nothing else: no dependency or standard library module has a `/` in its name. The file uses it by the last part of the path, `strings.shout(s)`. Inside `util/strings.lmn`, `use inner` finds `util/inner.lmn` beside it first, then `inner.lmn` at the root, so a module in a subdirectory reaches the root's modules with a plain `use`. The module's name in the program is its path, `util/strings.shout` in messages and in `limen caps`.
+- `use PATH as NAME` gives the module a name of the file's own: `use json as j` then `j.parse(text)`, and `use util/json as ujson` beside `use json`. The name is the file's alone; other files use the module by their own. Two `use` lines that give one name to two modules are E0407.
 - A standard library module's `use NAME` always means the standard library's `NAME`, so no file or dependency of the program changes what the standard library does. A program can then hold a module `NAME` of its own (a file or a dependency) and the standard library's at once: its own is `NAME`, and the standard library's is named `std/NAME` wherever the program shows names, in messages, in types (`std/url.Url`) and in `limen caps`. The two never meet: natively each module's functions have C names of their own.
 - A module is a file, and belongs to the package it was found in: each file's `use NAME` means the `NAME` that file finds, so two packages can each have a private module `util.lmn`, and a program's own `json.lmn` is not what `use json` means inside a dependency. When modules of one name meet in a program, the plain name is the program's own module's, else that of the package named so, and a package's other modules are named `PKG/NAME` wherever the program shows names (`fetch/util.T`). A file two packages share is one module.
 - Refer to a module's items as `NAME.item`: functions `json.parse(s)`, types `json.Value`, struct literals `json.Field { key, value }`, variants `json.Num(1.0)` and patterns `json.Num(x)`. A function can be used as a value: `let f = json.parse`.

@@ -1,0 +1,7 @@
+use util/strings
+use a/b/c as deep
+use json as j
+use text
+as
+
+fn main() {}

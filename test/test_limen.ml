@@ -96,7 +96,9 @@ let compile ?(modules = []) name src =
     else begin
       let dir = Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-mods-%d-%s" (Unix.getpid ()) name) in
       (try Unix.mkdir dir 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
-      List.iter (fun (m, s) -> put_file (Filename.concat dir (m ^ ".lmn")) s) modules;
+      (* a module in a subdirectory: `util/strings` *)
+      let rec mkdirs d = if not (Sys.file_exists d) then (mkdirs (Filename.dirname d); try Unix.mkdir d 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ()) in
+      List.iter (fun (m, s) -> let p = Filename.concat dir (m ^ ".lmn") in mkdirs (Filename.dirname p); put_file p s) modules;
       Filename.concat dir file
     end
   in
@@ -17812,6 +17814,21 @@ fn main(root: Root) -> Result[(), Str] {
   errs "modules-no-use" ~modules "fn main(root: Root) {\n    let p: geom.Point = geom.origin()\n}\n" [ "E0401" ];
   errs "modules-type-check" ~modules "use geom\n\nfn main(root: Root) {\n    let p: geom.Point = 1\n}\n" [ "E0201" ];
   errs "modules-not-value" ~modules "use geom\n\nfn main(root: Root) {\n    let g = geom\n}\n" [ "E0404" ];
+  (* modules in subdirectories, from the package's root, and names of the file's own *)
+  let subdirs =
+    [ ("util/strings", "use helpers\nuse inner\n\npub fn shout(x: Str) -> Str {\n    x.to_upper() + inner.bang() + helpers.twice(1).to_str()\n}\n");
+      ("util/inner", "pub fn bang() -> Str {\n    \"!\"\n}\n");
+      ("helpers", "pub fn twice(n: Int) -> Int {\n    n * 2\n}\n");
+      ("a/b/deep", "pub enum Level {\n    Low,\n    High,\n}\n\npub fn name(l: Level) -> Str {\n    match l {\n        Low => \"low\",\n        High => \"high\",\n    }\n}\n") ]
+  in
+  out "modules-subdir" ~modules:subdirs
+    "use util/strings\nuse util/strings as s\nuse a/b/deep as d\nuse text as t\n\nfn main(root: Root) {\n    root.stdout.print(strings.shout(\"hi\") + \" \" + s.shout(\"yo\"))\n    let l: d.Level = d.High\n    root.stdout.print(d.name(l) + \" \" + t.repeat(\"ab\", 2))\n}\n"
+    "HI!2 YO!2\nhigh abab\n";
+  says "modules-subdir-missing" ~modules:subdirs "use util/nowhere\n\nfn main(root: Root) {}\n" "E0401" "cannot find module `util/nowhere`";
+  says "modules-subdir-type" ~modules:subdirs "use a/b/deep\n\nfn main(root: Root) {\n    let l: deep.Level = 1\n}\n" "E0201" "a/b/deep.Level";
+  says "modules-as-clash" ~modules "use geom\nuse json as geom\n\nfn main(root: Root) {}\n" "E0407" "`geom` already names module `geom`";
+  errs "modules-as-same-twice" ~modules "use geom\nuse geom\n\nfn main(root: Root) {}\n" [];
+  errs "modules-as-hides-name" ~modules "use geom as g\n\nfn main(root: Root) {\n    let p = geom.origin()\n}\n" [ "E0101" ];
   (* packages: each dependency may only use the capabilities limen.toml grants it *)
   let pdir = Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-pkg-%d" (Unix.getpid ())) in
   List.iter (fun d -> try Unix.mkdir d 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ())
