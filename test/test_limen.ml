@@ -4651,18 +4651,17 @@ test "channels" {
        if (k = 0 || not (word s.[k - 1])) && (e >= String.length s || not (word s.[e])) then Some k else ident_at s name (k + 1)
    in
    (* what [name] is in the pieces: "static", "extern" (defined without
-      `static`), or "missing"; and whether the header names it *)
-   let linkage (header, pieces) name =
-     let def line =
-       line <> "" && line.[0] <> ' ' && String.ends_with ~suffix:") {" line
-       && match ident_at line name 0 with Some k -> k > 0 && k + String.length name < String.length line && line.[k + String.length name] = '(' | None -> false
-     in
+      `static`), or "missing"; and whether another piece's header (each
+      piece starts with the header items it uses) declares it *)
+   let linkage (_, pieces) name =
+     let named line = match ident_at line name 0 with Some k -> k > 0 && k + String.length name < String.length line && line.[k + String.length name] = '(' | None -> false in
+     let def line = line <> "" && line.[0] <> ' ' && String.ends_with ~suffix:") {" line && named line in
+     let proto line = line <> "" && line.[0] <> ' ' && String.ends_with ~suffix:");" line && named line in
+     let lines = List.map (String.split_on_char '\n') pieces in
      let found =
-       List.find_map
-         (fun p -> List.find_map (fun l -> if def l then Some (if String.starts_with ~prefix:"static " l then "static" else "extern") else None) (String.split_on_char '\n' p))
-         pieces
+       List.find_map (List.find_map (fun l -> if def l then Some (if String.starts_with ~prefix:"static " l then "static" else "extern") else None)) lines
      in
-     (Option.value found ~default:"missing", ident_at header name 0 <> None)
+     (Option.value found ~default:"missing", List.exists (fun ls -> not (List.exists def ls) && List.exists proto ls) lines)
    in
    let build_run name items want =
      let exe = Filename.concat tmpdir name in
@@ -5354,8 +5353,9 @@ bench "boom" {
       (o ^ e);
     let code, o2, e = run "props.lmn" props [ "test"; "--seed"; "5" ] in
     ok "cli-prop-seed" (code = 1 && o2 <> o && String.length o2 > 0) (o2 ^ e);
+    (* `run` puts the file last, so the file is what follows --seed here *)
     let code, _, e = run "props.lmn" props [ "test"; "--seed" ] in
-    ok "cli-prop-seed-value" (code = 2 && contains e "--bench-time, --run and --seed need a value") e;
+    ok "cli-prop-seed-value" (code = 2 && contains e "--seed needs an integer") e;
     let code, _, e = run "bench.lmn" "bench \"b\" for all (x: Int) {\n    x\n}\n" [ "check" ] in
     ok "cli-prop-bench" (code = 1 && contains e "a bench cannot be a property test") e;
     let code, _, e = run "untyped.lmn" "test \"t\" for all (x) {\n}\n" [ "check" ] in
@@ -19059,6 +19059,24 @@ fn main(root: Root) {
     "`Box.deep` calls itself with type arguments that grow: it calls `Box.deep` with `T` = `Box[T]`";
   errs "call-grows-value" "fn f[T](x: T, n: Int) -> Int {\n    let g = f\n    if n == 0 { 0 } else { g(Some(x), n - 1) }\n}\n\nfn main() {}\n" [ "E0118" ];
   errs "call-grows-closure" "fn f[T](x: T, n: Int) -> Int {\n    let k = |y: T| f((y, 1), n - 1)\n    if n == 0 { 0 } else { k(x) }\n}\n\nfn main() {}\n" [ "E0118" ];
+  (* through a method called on a bounded type parameter: `w.walk()` runs
+     the `walk` of whatever `W` is, and `Box.walk` gives `go` a bigger `Box`
+     each round; building it never ended *)
+  says "call-grows-bound-method"
+    ("interface Walk {\n    fn walk(self, n: Int) -> Int\n}\n\nstruct Leaf {\n    x: Int,\n}\n\nfn walk(self: Leaf, n: Int) -> Int {\n    n\n}\n\nstruct Box[T] {\n    v: T,\n}\n\n"
+     ^ "fn walk[T: Walk](self: Box[T], n: Int) -> Int {\n    go(Box { v: self }, n)\n}\n\nfn go[W: Walk](w: W, n: Int) -> Int {\n    if n == 0 { 0 } else { w.walk(n - 1) }\n}\n\n" ^ "fn main() {}\n")
+    "E0118" "`Box.walk` calls itself with type arguments that grow: it calls `go` with `W` = `Box[Box[T]]`, which calls `Box.walk` again";
+  (* `go(self)` and `go(self.v)` come back to types already made *)
+  out "call-bound-method-same"
+    ("interface Walk {\n    fn walk(self, n: Int) -> Int\n}\n\nstruct Leaf {\n    x: Int,\n}\n\nfn walk(self: Leaf, n: Int) -> Int {\n    n\n}\n\nstruct Box[T] {\n    v: T,\n}\n\n"
+     ^ "fn walk[T: Walk](self: Box[T], n: Int) -> Int {\n    if n == 0 { 0 } else { 1 + go(self, n - 1) }\n}\n\nfn go[W: Walk](w: W, n: Int) -> Int {\n    if n == 0 { 0 } else { w.walk(n - 1) }\n}\n\n"
+     ^ "fn main(root: Root) {\n    root.stdout.print(\"{go(Box { v: Leaf { x: 1 } }, 4)}\")\n}\n")
+    "2\n";
+  out "call-bound-method-smaller"
+    ("interface Walk {\n    fn walk(self, n: Int) -> Int\n}\n\nstruct Leaf {\n    x: Int,\n}\n\nfn walk(self: Leaf, n: Int) -> Int {\n    n\n}\n\nstruct Box[T] {\n    v: T,\n}\n\n"
+     ^ "fn walk[T: Walk](self: Box[T], n: Int) -> Int {\n    go(self.v, n)\n}\n\nfn go[W: Walk](w: W, n: Int) -> Int {\n    if n == 0 { 0 } else { w.walk(n - 1) }\n}\n\n"
+     ^ "fn main(root: Root) {\n    root.stdout.print(\"{go(Box { v: Box { v: Leaf { x: 1 } } }, 5)}\")\n}\n")
+    "2\n";
   (* its own parameters, swapped, fixed ones, or growing once without a
      cycle: a finite set of copies *)
   out "call-holds-fine"
@@ -19263,6 +19281,16 @@ fn main(root: Root) -> Result[(), Str] {
   ok "pkg-udp" (udp_codes "\"net\"" = [ "E0320"; "E0320" ] && udp_codes "\"listen\"" = [ "E0320" ] && udp_codes "\"net\", \"listen\"" = []) "net: UdpConn; listen: UdpListener, UdpPeer";
   put "app/main.lmn" app;
   ok "pkg-bad-toml" (pkg_codes "[package]\nname = \"app\"\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"disk\"] }\n" = [ "E0321" ]) "bad cap";
+  (* editions (SPEC.md section 20): one this compiler knows, a later year
+     (E0327), or no edition at all (E0321); a dependency's counts too *)
+  let toml extra = "[package]\nname = \"app\"\n" ^ extra ^ "\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"net\"] }\n" in
+  let edition e = pkg_codes (toml (sprintf "edition = \"%s\"\n" e)) in
+  let none = pkg_codes (toml "") in
+  ok "pkg-edition" (edition "2027" = none && edition "2031" = [ "E0327" ] && edition "27" = [ "E0321" ]) (String.concat "," (edition "2027" @ none));
+  put "fetch/limen.toml" "[package]\nname = \"fetch\"\nedition = \"2031\"\n";
+  let dep_newer = edition "2027" in
+  Sys.remove (Filename.concat pdir "fetch/limen.toml");
+  ok "pkg-edition-dep" (dep_newer = [ "E0327" ] && edition "2027" = none) (String.concat "," dep_newer);
   ok "pkg-missing-dir" (pkg_codes "[package]\nname = \"app\"\n[dependencies]\nother = { path = \"../nope\" }\n" = [ "E0401" ]) "fetch not found";
   (* a dependency taking a kube.Client needs only what the client holds
      (net, fs), not the exec and clock of a kubeconfig's exec plugin, which

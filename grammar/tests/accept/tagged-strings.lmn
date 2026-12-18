@@ -1,0 +1,19 @@
+use html
+use sql
+
+struct Person {
+    id: Int,
+    name: Str,
+}
+
+fn find(db: sql.Db, id: Int) -> Result[List[Person], IoError] {
+    db.all(sql"SELECT * FROM people WHERE id = {id}")
+}
+
+fn cell(price: Float, n: Int, name: Str) -> Str {
+    "{price:.2} {n:>8} {n:08x} {name:*^9} {price:+,.1} {price:.1%} {n:_b}"
+}
+
+fn page(name: Str, price: Float) -> html.Html {
+    html"<p>{name}</p><td>{price:.2}</td>"
+}

@@ -23,7 +23,6 @@
 // fixed-size integers, lists, options, maps, tuples, results, and structs
 // and enums with `@derive(shape)`. Numbers stay finite: no NaN and no
 // infinity.
-
 use shape
 
 // How many inputs a property is tried with.

@@ -2854,6 +2854,14 @@ fn bound_method(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: as
                 },
                 _ => {},
             }
+            // which method runs is known only once `T` is: E0118 links
+            // this call to every method of that name (env.dispatch_mark)
+            match rt {
+                TParam(_) => {
+                    st.uses_here = [(nsp, env.dispatch_mark() + name, [("self", rt)])] + st.uses_here
+                },
+                _ => {},
+            }
             let names = match cx.param_names.get(b + "::" + name) {
                 Some(ns) => Ok(ns),
                 None => Err(""),

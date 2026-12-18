@@ -959,10 +959,23 @@ fn refined_fns(a: ast.AliasDecl, r: ast.Refine) -> List[ast.Item] {
     }
     let body = if conds.is_empty() { block(ok) } else { block(e(EIf(cond, block(ok), Some(fail(msg))))) }
     let fn_item = |name: Str, p: Str, pty: ast.TyExpr, ret: ast.TyExpr, b: ast.Block, conv: Str| IFn(ast.FnDecl {
-        name: a.name + "$" + name, span: a.span, generics: [],
+        name: a.name + "$" + name,
+        span: a.span,
+        generics: [],
         params: [ast.Param { name: p, span: sp, ty: pty, default: None, mutable: false }],
-        ret: Some(ret), body: b, test: None, bench: false, virtual: false, table: None, public: true, bounds: [],
-        foreign: None, deprecated: None, convert: Some((conv, sp)), forall: [], contracts: [],
+        ret: Some(ret),
+        body: b,
+        test: None,
+        bench: false,
+        virtual: false,
+        table: None,
+        public: true,
+        bounds: [],
+        foreign: None,
+        deprecated: None,
+        convert: Some((conv, sp)),
+        forall: [],
+        contracts: [],
     })
     [
         fn_item("from", "v", a.body, ast.TyExpr { desc: TyName("Result", [self_ty, named("Str")]), span: sp }, body, "decode"),

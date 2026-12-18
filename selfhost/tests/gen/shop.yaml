@@ -4,6 +4,9 @@ servers:
   - url: https://{region}.shop.example.com/v1
     variables:
       region: {default: eu}
+security:
+  - bearerAuth: []
+  - apiKey: []
 paths:
   /items:
     get:
@@ -43,6 +46,16 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Item'}
+        "422":
+          description: Not a valid item.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Invalid'}
+        default:
+          description: An error.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
   /items/{itemId}:
     parameters:
       - name: itemId
@@ -51,6 +64,7 @@ paths:
         schema: {type: integer, minimum: 1}
     get:
       operationId: getItem
+      security: []
       description: |
         One item.
         By its id.
@@ -60,6 +74,12 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Item'}
+        "404": {description: No such item.}
+        default:
+          description: An error.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Problem'}
     delete:
       deprecated: true
       parameters:
@@ -68,6 +88,11 @@ paths:
           schema: {$ref: '#/components/schemas/Reason'}
       responses:
         "204": {description: Gone.}
+        4XX:
+          description: Refused.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Problem'}
     patch:
       operationId: renameItem
       requestBody:
@@ -83,6 +108,9 @@ paths:
   /items/{itemId}/notes/{note-id}:
     put:
       operationId: putNote
+      security:
+        - session: []
+        - oauth: [notes.write]
       parameters:
         - {name: itemId, in: path, required: true, schema: {type: integer}}
         - {name: note-id, in: path, required: true, schema: {type: string}}
@@ -97,6 +125,18 @@ paths:
       responses:
         "200": {$ref: '#/components/responses/Done'}
 components:
+  securitySchemes:
+    bearerAuth: {type: http, scheme: bearer}
+    apiKey: {type: apiKey, in: header, name: X-API-Key}
+    session: {type: apiKey, in: cookie, name: sid}
+    oauth:
+      type: oauth2
+      flows:
+        clientCredentials:
+          tokenUrl: https://shop.example.com/token
+          scopes: {notes.write: Write notes.}
+    mtls: {type: mutualTLS}
+    digest: {type: http, scheme: digest}
   parameters:
     Limit:
       name: limit
@@ -124,6 +164,10 @@ components:
       type: object
       properties:
         detail: {type: string}
+    Invalid:
+      type: object
+      properties:
+        fields: {type: array, items: {type: string}}
     Reason:
       type: string
       enum: [sold, lost]

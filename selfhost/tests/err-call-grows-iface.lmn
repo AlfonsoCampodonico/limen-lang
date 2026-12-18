@@ -1,0 +1,62 @@
+// E0118 through a method called on a bounded type parameter: `go[W]` calls
+// `w.walk()`, which runs the `walk` of whatever `W` is. `Box.walk` taking
+// `T` from inside `W` and calling `go` with a bigger `Box` grows without
+// end; calling it with `self` or with `self.v` comes back to types already
+// made, so those are fine.
+interface Walk {
+    fn walk(self, n: Int) -> Int
+}
+
+struct Leaf {
+    x: Int,
+}
+
+fn walk(self: Leaf, n: Int) -> Int {
+    n
+}
+
+struct Box[T] {
+    v: T,
+}
+
+fn walk[T: Walk](self: Box[T], n: Int) -> Int {
+    go(Box { v: self }, n)
+}
+
+fn go[W: Walk](w: W, n: Int) -> Int {
+    if n == 0 { 0 } else { w.walk(n - 1) }
+}
+
+interface Step {
+    fn step(self, n: Int) -> Int
+}
+
+struct Same[T] {
+    v: T,
+}
+
+fn step[T: Step](self: Same[T], n: Int) -> Int {
+    same(self, n)
+}
+
+fn same[S: Step](s: S, n: Int) -> Int {
+    if n == 0 { 0 } else { s.step(n - 1) }
+}
+
+interface Peel {
+    fn peel(self, n: Int) -> Int
+}
+
+struct Wrap[T] {
+    v: T,
+}
+
+fn peel[T: Peel](self: Wrap[T], n: Int) -> Int {
+    unwrap(self.v, n)
+}
+
+fn unwrap[P: Peel](p: P, n: Int) -> Int {
+    if n == 0 { 0 } else { p.peel(n - 1) }
+}
+
+fn main() {}

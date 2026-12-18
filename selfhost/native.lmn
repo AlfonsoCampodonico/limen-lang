@@ -425,6 +425,14 @@ fn piece_lines_max() -> Int {
     8192
 }
 
+// A development build's pieces stay smaller, as dev_piece_lines in
+// src/native.ml has it: each has only the header it uses, so an edit
+// recompiles a smaller piece, much sooner; a release build keeps larger
+// pieces, whose functions the C compiler can inline into each other.
+fn dev_piece_lines() -> Int {
+    4096
+}
+
 // The runtime's functions are W_RT, `static` unless this says otherwise
 // (limen_rt.h).
 fn object_mode() -> Str {
@@ -575,12 +583,12 @@ fn name_hash(name: Str) -> Int {
 // at three times that. So a change to one function changes its piece, and
 // the pieces around it stay the same text, whose objects the build cache
 // keeps. The first number grows with the program in powers of two.
-fn chunking(total: Int) -> (Int, Int) {
+fn chunking(total: Int, most: Int) -> (Int, Int) {
     let mut p = 1
     while p * 2 <= total / 16 {
         p = p * 2
     }
-    let m = if p < 2048 { 2048 } else if p > piece_lines_max() { piece_lines_max() } else { p }
+    let m = if p < 2048 { 2048 } else if p > most { most } else { p }
     (m, if m / 128 < 1 { 1 } else { m / 128 })
 }
 
@@ -616,7 +624,7 @@ fn join_lines(lines: List[Str], a: Int, b: Int) -> Str {
     own.join("\n")
 }
 
-pub fn split_program(text: Str) -> Option[(Str, List[Str])] {
+pub fn split_program(text: Str, most: Int) -> Option[(Str, List[Str])] {
     let lines = text.split("\n")
     let n = lines.len()
     // the header; a prototype waits to learn whether its function moves to
@@ -711,7 +719,7 @@ pub fn split_program(text: Str) -> Option[(Str, List[Str])] {
         return Some(("", [text]))
     }
     // each definition's piece: by module, then as the C has them
-    let (min_lines, cut_every) = chunking(total)
+    let (min_lines, cut_every) = chunking(total, most)
     let mut by_module: Map[Str, List[(Int, Option[Str], Str)]] = map()
     for def in defs {
         let m = match def.1 {
@@ -939,11 +947,19 @@ fn item_defines(t: Str) -> Option[Str] {
         return named(leading_ident(first.slice(sp, first.len()).trim()))
     }
     if first.starts_with("extern ") || first.starts_with("static const ") || first.starts_with("const ") {
+        // the name comes after the body of a struct its type spells out (a
+        // dyn vtable's)
+        let eq = first.index_of("=") ?? first.len()
+        let from = match first.slice(0, eq).last_index_of("\}") {
+            Some(k) => k + 1,
+            None => 0,
+        }
+        let rest = first.slice(from, first.len())
         let mut stop = first.len()
         for c in ["[", "=", ";", "("] {
-            match first.index_of(c) {
-                Some(k) if k < stop => {
-                    stop = k
+            match rest.index_of(c) {
+                Some(k) if from + k < stop => {
+                    stop = from + k
                 },
                 _ => {},
             }
@@ -1354,7 +1370,7 @@ fn compile(self: Builder, c_text: Str, text: Str, cflags: List[Str], all_libs: L
     let (n, fs) = (self.setting, self.fs)
     let tls = c_text.starts_with(tls_marker())
     let body = if tls { c_text.slice(tls_marker().len(), c_text.len()) } else { c_text }
-    let parts = match if body.starts_with(self.runtime) { split_program(body.slice(self.runtime.len(), body.len())) } else { None } {
+    let parts = match if body.starts_with(self.runtime) { split_program(body.slice(self.runtime.len(), body.len()), if self.dev { dev_piece_lines() } else { piece_lines_max() }) } else { None } {
         Some((_, pieces)) if pieces.len() == 1 && self.usable_cache().is_none() => None,
         p => p,
     }

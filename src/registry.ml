@@ -343,7 +343,7 @@ let add spec =
   let locked = { Package.lname = name; lurl = e.git; lrev = Package.rev_text (Package.Tag e.tag); lcommit = commit; lhash = Package.content_hash dir } in
   let with_it text =
     match Package.resolve ~known:[ locked ] (Package.parse toml text) with
-    | exception Package.Bad (sp, m) -> fail "could not add `%s` to %s: %s: %s" name toml (where sp) m
+    | exception (Package.Bad (sp, m) | Package.Too_new (sp, m)) -> fail "could not add `%s` to %s: %s: %s" name toml (where sp) m
     | exception Package.Lock_error (code, sp, m, notes) -> fail "could not add `%s`:\n%s" name (Diag.render (Diag.make ~notes code sp m))
     | p -> p.deps
   in
