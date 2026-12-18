@@ -2452,7 +2452,7 @@ fn parse_tokens(src: Str, file: Int) -> Result[ast.File, ParseError] {
         },
     }
     let mut p = Parser { toks, pos: 0, safes: 0, file, depth: 0, src }
-    let mut uses: List[ast.Name] = []
+    let mut uses: List[ast.Use] = []
     let mut items: List[ast.Item] = []
     let mut tests = 0
     while !p.at_end() {
@@ -2472,8 +2472,20 @@ fn parse_tokens(src: Str, file: Int) -> Result[ast.File, ParseError] {
         }
         if p.is_kw("use") {
             let (m, next) = p.skip().expect_ident()?
-            uses.push(m)
             p = next
+            // `use util/strings`: a module in a subdirectory of the package
+            let mut path = m.text
+            let mut span = m.span
+            while p.is_sym("/") && !p.nl() && (match p.next_kind() { Ident(_) => true, _ => false }) {
+                let (part, after) = p.skip().expect_ident()?
+                (path, span, p) = (path + "/" + part.text, ast.merge(span, part.span), after)
+            }
+            let mut alias: Option[Str] = None
+            if p.is_word("as") && !p.nl() {
+                let (a, after) = p.skip().expect_ident()?
+                (alias, p) = (Some(a.text), after)
+            }
+            uses.push(ast.Use { path, alias, span })
         } else if p.is_kw("pub") {
             let q = p.skip()
             if !starts_public_item(q) {

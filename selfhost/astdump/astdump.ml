@@ -149,7 +149,7 @@ let () =
   | f ->
     print_endline (Astdump.file f);
     print_endline "spans";
-    List.iter (fun (_, usp) -> line (fun () -> sp usp)) f.uses;
+    List.iter (fun (u : Limen.Ast.use_decl) -> line (fun () -> sp u.u_span)) f.uses;
     List.iter (fun i -> line (fun () -> item i)) f.items
   | exception Diag.Fatal d ->
     Printf.printf "ERROR %s %d %d\n" d.code d.span.lo d.span.hi;

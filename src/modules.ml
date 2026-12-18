@@ -1,5 +1,8 @@
-(* Modules: `use NAME` loads NAME.lmn (next to the importing file, then a
-   limen.toml dependency, then the standard library) and merges everything into
+(* Modules: `use NAME` loads NAME.lmn (next to the importing file, then at
+   the package's root, then a limen.toml dependency, then the standard
+   library), `use util/strings` loads util/strings.lmn from the package's
+   root and nothing else, `use PATH as NAME` gives it the file's own name,
+   and loading merges everything into
    one flat program. Every item of module M is renamed `M.item`; the main file
    keeps its names. References are rewritten scope-aware, so the checker and
    both backends see a single program with qualified names.
@@ -26,7 +29,9 @@ type modinfo = {
   mname : string; (* "" for the main file *)
   mfile : string;
   mitems : item list;
-  muses : (string * span) list;
+  muses : use_decl list;
+  mroot : string; (* the package's root: the directory of the main file, or of a package's own module; "" for the standard library *)
+  mdir : string; (* its directory under mroot: "" or "util" *)
   mpkg : string option; (* the limen.toml dependency it belongs to *)
   mmain : bool; (* the module a dependency is named after *)
 }
@@ -89,6 +94,7 @@ let same_file a b = try Unix.realpath a = Unix.realpath b with Unix.Unix_error _
 
 type found = {
   at : string;
+  rel : string; (* a file of the package: its path from the root, without .lmn (`util/strings`) *)
   text : string option; (* None: it cannot be read *)
   dep : bool; (* from a package, as its main module *)
   undeclared : bool; (* the package that uses it does not list it, the program does *)
@@ -98,10 +104,18 @@ type found = {
    package uses the ones its own limen.toml lists, then the standard
    library; one it does not list is found through the program's list, with a
    warning (W0005), as every package was before they had their own. *)
-let find_module ~(deps : Package.dep list) ~pkg ~from dir name =
-  let local = Filename.concat dir (name ^ ".lmn") in
+let find_module ~(deps : Package.dep list) ~pkg ~from ?(root = "") ?(rel = "") dir name =
+  let file d = Filename.concat d (name ^ ".lmn") in
   (* a file never imports itself: `use http` in http.lmn means another http *)
-  if dir <> "" && (Sys.file_exists local || List.mem_assoc local !overlay) && not (same_file local from) then Some { at = local; text = read_file local; dep = false; undeclared = false }
+  let usable p = (Sys.file_exists p || List.mem_assoc p !overlay) && not (same_file p from) in
+  let local p rel = Some { at = p; rel; text = read_file p; dep = false; undeclared = false } in
+  (* `use util/strings`: from the package's root, and nowhere else *)
+  if String.contains name '/' then
+    let base = if root = "" then dir else root in
+    if base <> "" && usable (file base) then local (file base) name else None
+  else if dir <> "" && usable (file dir) then local (file dir) (if rel = "" then name else rel ^ "/" ^ name)
+  (* a file in a subdirectory finds the package's root modules too *)
+  else if root <> "" && dir <> "" && root <> dir && usable (file root) then local (file root) name
   else
     let named n = List.find_opt (fun (d : Package.dep) -> d.dname = n) deps in
     let listed = match named name with Some d when d.listed -> Some d | _ -> None in
@@ -112,11 +126,11 @@ let find_module ~(deps : Package.dep list) ~pkg ~from dir name =
     in
     let from_dep undeclared (d : Package.dep) =
       let p = Filename.concat d.dir (name ^ ".lmn") in
-      Some { at = p; text = read_file p; dep = true; undeclared }
+      Some { at = p; rel = name; text = read_file p; dep = true; undeclared }
     in
     match (mine, List.assoc_opt name !std_modules) with
     | Some d, _ -> from_dep false d
-    | None, Some src -> Some { at = "<std>/" ^ name ^ ".lmn"; text = Some src; dep = false; undeclared = false }
+    | None, Some src -> Some { at = "<std>/" ^ name ^ ".lmn"; rel = name; text = Some src; dep = false; undeclared = false }
     | None, None -> Option.bind listed (from_dep true)
 
 (* What to say about [name], which no file or package the program [pkg] may
@@ -189,13 +203,13 @@ let builtin_method_types = [ "Int"; "Float"; "Bool"; "Str"; "Bytes"; "List"; "Ma
 let qual (m : modinfo) n = if m.mname = "" then n else m.mname ^ "." ^ n
 
 let module_of env a sp =
-  if List.exists (fun (u, _) -> u = a) env.self.muses then Hashtbl.find_opt env.mods a
+  if List.exists (fun u -> use_name u = a) env.self.muses then Hashtbl.find_opt env.mods a
   else begin
     ignore sp;
     None
   end
 
-let is_module env locals a = (not (List.mem a locals)) && List.exists (fun (u, _) -> u = a) env.self.muses
+let is_module env locals a = (not (List.mem a locals)) && List.exists (fun u -> use_name u = a) env.self.muses
 
 (* Look up item [n] of module [m] from another module, checking it is pub. *)
 let member _env (m : modinfo) n sp =
@@ -1052,50 +1066,70 @@ let load ?cache:c ?(deps : Package.dep list = []) ?root ?roots path src : item l
   match parse path src with
   | exception Diag.Fatal d -> ([], [ d ])
   | f -> (
-    let main = { mname = ""; mfile = path; mitems = f.items; muses = f.uses; mpkg = None; mmain = false } in
+    let main = { mname = ""; mfile = path; mitems = f.items; muses = f.uses; mroot = Filename.dirname path; mdir = ""; mpkg = None; mmain = false } in
     let rec visit (m : modinfo) =
       let dir = if is_std m then "" else Filename.dirname m.mfile in
+      (* two uses that give one name to two modules *)
+      ignore
+        (List.fold_left
+           (fun seen (u : use_decl) ->
+             let n = use_name u in
+             (match List.assoc_opt n seen with
+              | Some p when p <> u.u_path ->
+                err "E0407" u.u_span (Printf.sprintf "`%s` already names module `%s` in this file" n p)
+                  ~notes:[ Printf.sprintf "give one of them another name with `as`: `use %s as other`" u.u_path ]
+              | _ -> ());
+             if List.mem_assoc n seen then seen else (n, u.u_path) :: seen)
+           [] m.muses);
       List.iter
-        (fun (name, sp) ->
+        (fun (u : use_decl) ->
+          let name = use_name u and path = u.u_path and sp = u.u_span in
           (* the standard library uses only itself *)
           let found =
             if Hashtbl.mem resolved (m.mfile, name) then None
             else if is_std m then
               Some
-                (match List.assoc_opt name !std_modules with
-                 | Some src -> Some { at = "<std>/" ^ name ^ ".lmn"; text = Some src; dep = false; undeclared = false }
+                (match List.assoc_opt path !std_modules with
+                 | Some src -> Some { at = "<std>/" ^ path ^ ".lmn"; rel = path; text = Some src; dep = false; undeclared = false }
                  | None -> None)
-            else Some (find_module ~deps ~pkg:m.mpkg ~from:m.mfile dir name)
+            else Some (find_module ~deps ~pkg:m.mpkg ~from:m.mfile ~root:m.mroot ~rel:m.mdir dir path)
           in
           match found with
           | None -> ()
           | Some None ->
-              err "E0401" sp (Printf.sprintf "cannot find module `%s`" name)
+              if String.contains path '/' then
+                err "E0401" sp (Printf.sprintf "cannot find module `%s`" path)
+                  ~notes:[ Printf.sprintf "a path with `/` is a file of the package, from its root: looked for %s" (Filename.concat m.mroot (path ^ ".lmn")) ]
+              else
+              err "E0401" sp (Printf.sprintf "cannot find module `%s`" path)
                 ~notes:
-                  (Printf.sprintf "looked for %s, the dependencies in limen.toml and the standard library" (Filename.concat dir (name ^ ".lmn"))
-                  :: brought ~deps name)
-          | Some (Some { at = p; text = None; _ }) -> err "E0401" sp (Printf.sprintf "cannot read module `%s` at %s" name p)
-          | Some (Some { at = p; text = Some src; dep = from_dep; undeclared }) ->
+                  (Printf.sprintf "looked for %s%s, the dependencies in limen.toml and the standard library" (Filename.concat dir (path ^ ".lmn"))
+                     (if m.mroot <> "" && m.mroot <> dir then ", " ^ Filename.concat m.mroot (path ^ ".lmn") else "")
+                  :: brought ~deps path)
+          | Some (Some { at = p; text = None; _ }) -> err "E0401" sp (Printf.sprintf "cannot read module `%s` at %s" path p)
+          | Some (Some { at = p; rel; text = Some src; dep = from_dep; undeclared }) ->
               (match m.mpkg with
-               | Some pkg when undeclared && not (Hashtbl.mem warned (pkg, name)) ->
-                 Hashtbl.replace warned (pkg, name) ();
+               | Some pkg when undeclared && not (Hashtbl.mem warned (pkg, path)) ->
+                 Hashtbl.replace warned (pkg, path) ();
                  let toml = Filename.concat (Option.value ~default:"" (List.assoc_opt pkg !dep_dirs)) "limen.toml" in
                  load_warnings :=
                    Diag.make ~severity:Diag.Warning "W0005" sp
-                     (Printf.sprintf "package `%s` uses `%s`, which its own limen.toml does not list" pkg name)
+                     (Printf.sprintf "package `%s` uses `%s`, which its own limen.toml does not list" pkg path)
                      ~notes:
-                       [ Printf.sprintf "it was found because the program lists it; that will be error E0401 in Limen 1.0: add `%s` to [dependencies] in %s" name toml ]
+                       [ Printf.sprintf "it was found because the program lists it; that will be error E0401 in Limen 1.0: add `%s` to [dependencies] in %s" path toml ]
                    :: !load_warnings
                | _ -> ());
               let std = String.starts_with ~prefix:"<std>" p in
-              let key = if std then std_key name else file_key p name in
+              let key = if std then std_key path else file_key p rel in
               Hashtbl.replace resolved (m.mfile, name) key;
               if not (Hashtbl.mem mods key) then begin
               let f = parse p src in
               (* tests and main belong to the program being run, not its modules *)
               let items = List.filter (function IFn { fn_test = Some _; _ } -> false | _ -> true) f.items in
-              let mpkg = if from_dep then Some name else if std then None else m.mpkg in
-              let mi = { mname = name; mfile = p; mitems = items; muses = f.uses; mpkg; mmain = from_dep } in
+              let mpkg = if from_dep then Some path else if std then None else m.mpkg in
+              let mroot = if std then "" else if from_dep then Filename.dirname p else m.mroot in
+              let mdir = if std || from_dep then "" else match Filename.dirname rel with "." -> "" | d -> d in
+              let mi = { mname = rel; mfile = p; mitems = items; muses = f.uses; mroot; mdir; mpkg; mmain = from_dep } in
               Hashtbl.replace mods key mi;
               visit mi
               end)
@@ -1113,7 +1147,8 @@ let load ?cache:c ?(deps : Package.dep list = []) ?root ?roots path src : item l
         let view (m : modinfo) =
           let v : (string, modinfo) Hashtbl.t = Hashtbl.create 8 in
           List.iter
-            (fun (name, _) ->
+            (fun u ->
+              let name = use_name u in
               match Option.bind (Hashtbl.find_opt resolved (m.mfile, name)) (Hashtbl.find_opt named) with
               | Some u -> Hashtbl.replace v name u
               | None -> ())

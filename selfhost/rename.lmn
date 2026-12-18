@@ -37,7 +37,12 @@ pub struct Module {
     // its number in the program's file table
     pub file: Int,
     pub items: List[ast.Item],
-    pub uses: List[ast.Name],
+    pub uses: List[ast.Use],
+    // its package's root: the directory of the main file, or of a
+    // dependency's own module; "" for the standard library
+    pub root: Str,
+    // its directory under the root: "" or "util"
+    pub dir: Str,
     // the limen.toml dependency it belongs to
     pub package: Option[Str],
     // whether it is the module that dependency is named after
@@ -48,7 +53,7 @@ pub struct Module {
     variants: Map[Str, ast.EnumDecl],
 }
 
-pub fn new_module(name: Str, path: Str, file: Int, items: List[ast.Item], uses: List[ast.Name], package: Option[Str], main: Bool) -> Module {
+pub fn new_module(name: Str, path: Str, file: Int, items: List[ast.Item], uses: List[ast.Use], root: Str, dir: Str, package: Option[Str], main: Bool) -> Module {
     let mut members: Map[Str, ast.Item] = map()
     let mut variants: Map[Str, ast.EnumDecl] = map()
     for i in items {
@@ -66,7 +71,7 @@ pub fn new_module(name: Str, path: Str, file: Int, items: List[ast.Item], uses: 
             _ => {},
         }
     }
-    Module { name, path, file, items, uses, package, main, members, variants }
+    Module { name, path, file, items, uses, root, dir, package, main, members, variants }
 }
 
 pub fn is_std(m: Module) -> Bool {
@@ -199,7 +204,7 @@ pub fn qual(m: Module, name: Str) -> Str {
 
 fn uses(cx: Context, name: Str) -> Bool {
     for u in cx.module.uses {
-        if u.text == name {
+        if u.name() == name {
             return true
         }
     }

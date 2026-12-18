@@ -317,24 +317,33 @@ let item kind label detail = J.Obj [ ("label", J.String label); ("kind", J.Int k
 
 let is_ident_char c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c = '_'
 
-(* The modules the file names with `use`. *)
-let uses_of text =
+(* The modules the file names with `use`: the name it uses each by, and
+   its path (`use util/strings as s` is ("s", "util/strings")). *)
+let use_paths text =
   List.filter_map
     (fun l ->
       let l = String.trim l in
       if String.starts_with ~prefix:"use " l then
         let r = String.trim (String.sub l 4 (String.length l - 4)) in
         let n = ref 0 in
-        while !n < String.length r && is_ident_char r.[!n] do incr n done;
-        if !n > 0 then Some (String.sub r 0 !n) else None
+        while !n < String.length r && (is_ident_char r.[!n] || r.[!n] = '/') do incr n done;
+        if !n > 0 then
+          let p = String.sub r 0 !n in
+          let words = String.split_on_char ' ' (String.trim (String.sub r !n (String.length r - !n))) |> List.filter (( <> ) "") in
+          let u_as = match words with "as" :: a :: _ when a <> "" && String.for_all is_ident_char a -> Some a | _ -> None in
+          Some (Ast.use_name { u_path = p; u_as; u_span = Span.dummy }, p)
+        else None
       else None)
     (String.split_on_char '\n' text)
 
+let uses_of text = List.map fst (use_paths text)
+
 (* After `json.`: the pub functions, types and variants of module json. *)
 let module_completions path text name =
-  if not (List.mem name (uses_of text)) then None
-  else
-    match Modules.find_module ~deps:(deps_of path) ~pkg:None ~from:path (Filename.dirname path) name with
+  match List.assoc_opt name (use_paths text) with
+  | None -> None
+  | Some mpath ->
+    match Modules.find_module ~deps:(deps_of path) ~pkg:None ~from:path ~root:(Filename.dirname path) (Filename.dirname path) mpath with
     | Some { at = p; text = Some src; _ } -> (
       match Parser.parse_file p src with
       | exception Diag.Fatal _ -> Some []

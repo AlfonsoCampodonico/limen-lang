@@ -1,0 +1,11 @@
+pub enum Level {
+    Low,
+    High,
+}
+
+pub fn to_str(self: Level) -> Str {
+    match self {
+        Low => "low",
+        High => "high",
+    }
+}

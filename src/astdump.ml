@@ -167,4 +167,4 @@ let items is =
          ^ (match deprecated_of i with Some (m, _) -> " deprecated " ^ String.escaped m | None -> "")
          ^ match derive_of i with [] -> "" | ns -> " derive " ^ String.concat "," (List.map fst ns))
        is)
-let file (f : file) = String.concat "\n" (List.map (fun (u, _) -> "use " ^ u) f.uses) ^ "\n" ^ items f.items
+let file (f : file) = String.concat "\n" (List.map (fun u -> "use " ^ u.u_path ^ match u.u_as with Some a -> " as " ^ a | None -> "") f.uses) ^ "\n" ^ items f.items

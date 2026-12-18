@@ -350,5 +350,16 @@ let rec pipe_call (x : expr) (rhs : expr) : expr_desc option =
     | None -> None)
   | _ -> None
 
+(* A `use` declaration: the module's path, `json` or `util/strings` (from
+   the package's root when it has a `/`), the name the file gives it with
+   `as`, and where the path is written. *)
+type use_decl = { u_path : string; u_as : string option; u_span : span }
+
+(* The name a file uses a module by: its own, or the last part of the path. *)
+let use_name (u : use_decl) =
+  match u.u_as with
+  | Some a -> a
+  | None -> ( match String.rindex_opt u.u_path '/' with Some i -> String.sub u.u_path (i + 1) (String.length u.u_path - i - 1) | None -> u.u_path)
+
 (* A parsed file: its `use` declarations and its items. *)
-type file = { uses : (string * span) list; items : item list }
+type file = { uses : use_decl list; items : item list }
