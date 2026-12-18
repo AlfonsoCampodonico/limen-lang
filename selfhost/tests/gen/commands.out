@@ -67,3 +67,9 @@ pub struct CronTabList {
     pub metadata: Option[k8s.ListMeta],
 }
 exit 0
+$ limen gen crontab.yaml --client
+limen: --client is for an OpenAPI description; crontab.yaml holds CustomResourceDefinitions
+exit 1
+$ limen gen pets.json --client
+limen: --client needs the description's paths, and it has none
+exit 1

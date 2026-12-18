@@ -350,10 +350,13 @@ fn main(root: Root) -> Int {
             let mut schema: Option[Str] = None
             let mut target: Option[Str] = None
             let mut version: Option[Str] = None
+            let mut client = false
             let mut i = 0
             while i < rest.len() {
                 let a = rest[i]
-                if a == "-o" || a == "--version" {
+                if a == "--client" {
+                    client = true
+                } else if a == "-o" || a == "--version" {
                     if i + 1 >= rest.len() {
                         return die_usage(err, a + " needs a value")
                     }
@@ -373,7 +376,7 @@ fn main(root: Root) -> Int {
                 i = i + 1
             }
             match schema {
-                Some(f) => gen_cmd(cx, f, target, version),
+                Some(f) => gen_cmd(cx, f, target, version, client),
                 None => die_usage(err, "gen needs a SCHEMA: a CustomResourceDefinition or an OpenAPI description, in YAML or JSON"),
             }
         },
@@ -1519,7 +1522,7 @@ fn doc_cmd(cx: Ctx, srcs: List[Str], all: Bool, html: Bool, target: Option[Str])
 // A file's text, or why it cannot be read as OCaml's Sys_error says it.
 // `gen`: the types of a schema (selfhost/schemagen.lmn), on stdout or in
 // the file -o names.
-fn gen_cmd(cx: Ctx, file: Str, target: Option[Str], version: Option[Str]) -> Int {
+fn gen_cmd(cx: Ctx, file: Str, target: Option[Str], version: Option[Str], client: Bool) -> Int {
     let text = match read_source(cx.fs, cx.place.locate(file), file) {
         Ok(s) => s,
         Err(m) => {
@@ -1527,7 +1530,7 @@ fn gen_cmd(cx: Ctx, file: Str, target: Option[Str], version: Option[Str]) -> Int
             return 2
         },
     }
-    let out = match schemagen.generate(text, schemagen.Opts { file, version }) {
+    let out = match schemagen.generate(text, schemagen.Opts { file, version, client }) {
         Ok(o) => o,
         Err(m) => {
             cx.err.print("limen: " + m)

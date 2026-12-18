@@ -742,8 +742,9 @@ of it breaks code, so it can land in a 1.x.
   int-or-string, `Map[Str, T]` for `additionalProperties`, an enum with
   `@encode` and `@decode` for a `oneOf` of scalars, refined types for an
   integer's `minimum` and `maximum` (`Int where 1..=10`) and a string's
-  lengths, and `json.Value` for the rest. Next: an HTTP API's client from
-  its paths.
+  lengths, and `json.Value` for the rest; with `--client`, an HTTP API's
+  client from its paths, a method per operation. Next: the API's
+  `securitySchemes`, and typed error bodies.
 - Evaluation at compile time. Today only `embed` runs at compile time,
   and pure calls on constants are not evaluated (SPEC.md section 14).
   Zig's `comptime` and C++'s `constexpr` build lookup tables and check

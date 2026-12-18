@@ -5,7 +5,9 @@ use crds
 use crontab
 use json
 use k8s
+use legacy
 use pets
+use shop
 use swagger
 use yaml
 
@@ -80,4 +82,11 @@ test "minimum and maximum are refined types, checked as they are read" {
     assert_eq(pets.Port.from(0).is_err(), true)
     let p: pets.Port = 8080
     assert_eq(p + 1, 8081)
+}
+
+test "a client's parameters are typed as properties are" {
+    assert(shop.Limit.from(101).is_err())
+    let id: shop.ItemId = 7
+    assert_eq(id + 0, 7)
+    assert(legacy.GetUserPage.from(50).is_ok())
 }
