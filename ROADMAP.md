@@ -744,8 +744,10 @@ of it breaks code, so it can land in a 1.x.
   `@encode` and `@decode` for a `oneOf` of scalars, refined types for an
   integer's `minimum` and `maximum` (`Int where 1..=10`) and a string's
   lengths, and `json.Value` for the rest; with `--client`, an HTTP API's
-  client from its paths, a method per operation. Next: the API's
-  `securitySchemes`, and typed error bodies.
+  client from its paths, a method per operation, sending the
+  credentials its `security` names (an `Auth` per security scheme:
+  bearer, basic, API key) and decoding a documented error body into
+  `ApiError.Failed`.
 - Evaluation at compile time. Today only `embed` runs at compile time,
   and pure calls on constants are not evaluated (SPEC.md section 14).
   Zig's `comptime` and C++'s `constexpr` build lookup tables and check
