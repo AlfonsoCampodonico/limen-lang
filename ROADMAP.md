@@ -442,15 +442,20 @@ book and SPEC.md describe 1.0 exactly.
   `put_i16_le` and the rest). A foreign `mut b: Bytes` is a `void *` C
   writes into. hex, base64, uuid, hash, compress, websocket, postgres and
   redis build their bytes this way instead of through `List[Int]`.
-- Editions: how the language changes after 1.0 without breaking what
-  built on it, as Rust's editions do. A package says in limen.toml which
-  edition it is written in (`edition = "2027"`, 1.0's when it says
-  none); a new edition may change syntax or what a warning becomes, the
-  packages of different editions in one program still call each other,
-  and `limen fmt --edition` moves a package to the next. Both compilers
-  keep every edition they have shipped. The promise is written in these
-  terms, so they are decided before it: what an edition may change, what
-  only a new major version may, and how long a deprecation lasts.
+- The stability promise and editions (written): SPEC.md section 20 and
+  the book's appendix E say what 1.x keeps (the language, the standard
+  library, capabilities, limen.toml and limen.lock, diagnostic codes, the
+  commands and their `--json`, foreign blocks), what it does not (message
+  wording, new warnings, the emitted C, performance, `limen eval`), its
+  two exceptions (soundness and security fixes), how long a deprecation
+  lasts, and what an edition may and may not change. Both compilers read
+  `edition = "2027"` in limen.toml, 1.0's and the default, a package's
+  own and a dependency's, and refuse a later one (E0327). Left, all small
+  and in both compilers: the built-in methods a release adds, so a file's
+  own method of that name hides a newer one (W0006) instead of clashing
+  (E0106); `limen = "1.2"` in limen.toml, which needs each compiler to
+  know its own version; and `limen fmt --edition`, once there is a second
+  edition to move to.
 
 The syntax and the meaning of types are fixed by the promise, so these are
 decided, and built, before it, though none breaks a program written today:

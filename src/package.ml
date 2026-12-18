@@ -107,6 +107,24 @@ let foreign_libs caps =
 exception Bad of Span.t * string
 exception Bad_notes of Span.t * string * string list
 
+(* A package written for an edition newer than this compiler knows (E0327). *)
+exception Too_new of Span.t * string
+
+(* The editions this compiler checks, oldest first (SPEC.md section 20). A
+   package that names none is in the first, 1.0's. *)
+let editions = [ "2027" ]
+
+(* `edition = "..."` in [package]: one this compiler knows; a later year is
+   E0327, anything else a malformed limen.toml. *)
+let check_edition sp e =
+  if not (List.mem e editions) then begin
+    let known = String.concat " and " editions in
+    let latest = List.nth editions (List.length editions - 1) in
+    if String.length e = 4 && String.for_all (fun c -> c >= '0' && c <= '9') e && e > latest then
+      raise (Too_new (sp, Printf.sprintf "edition `%s` needs a newer Limen than this one, which knows %s" e known))
+    else raise (Bad (sp, Printf.sprintf "`%s` is not an edition; this Limen knows %s" e known))
+  end
+
 (* Git URLs we hand to `git clone`. No `-` at the start (it would be read as
    an option) and no `transport::address` forms, which can run commands. *)
 let git_url_ok u =
@@ -309,6 +327,7 @@ let parse file src : t =
           match (tb.tname, k, v) with
           | "package", "name", VStr s -> name := s
           | "package", ("version" | "description"), VStr _ -> ()
+          | "package", "edition", VStr e -> check_edition sp e
           | "package", _, _ -> raise (Bad (sp, "unknown or malformed key in [package]"))
           | "dependencies", d, v ->
             let dep = dependency dir d v sp in
@@ -393,6 +412,12 @@ let parse_package name file src : dep list =
             Printf.sprintf "dependency `%s` declares embed roots in its limen.toml; only the program's own limen.toml can" name,
             [ "a dependency embeds only files of its own directory; remove its [embed] table" ] ))
    | None -> ());
+  (* its edition counts, since its files are checked under it *)
+  List.iter
+    (fun tb ->
+      if tb.tname = "package" && not tb.tarray then
+        List.iter (fun (k, v, sp) -> match (k, v) with "edition", VStr e -> check_edition sp e | _ -> ()) tb.keys)
+    tables;
   List.fold_left
     (fun deps tb ->
       if tb.tname <> "dependencies" || tb.tarray then deps
@@ -721,7 +746,8 @@ let resolve ?(known = []) (pkg : t) : t =
             { who = name; line; home })
           (try parse_package name toml src with
            | Bad (sp, m) -> fail "E0321" sp m
-           | Bad_notes (sp, m, notes) -> fail "E0321" sp m ~notes)
+           | Bad_notes (sp, m, notes) -> fail "E0321" sp m ~notes
+           | Too_new (sp, m) -> fail "E0327" sp m)
   in
   let nodes : (string * source * string, node) Hashtbl.t = Hashtbl.create 8 in
   let node name (a : ask) =
@@ -929,6 +955,7 @@ let load main : (t option, Diag.t) result =
     | src -> (
       match parse p src with
       | exception Bad (sp, m) -> Error (Diag.make "E0321" sp m)
+      | exception Too_new (sp, m) -> Error (Diag.make "E0327" sp m)
       | pkg -> (
         match check_roots pkg with
         | exception Bad (sp, m) -> Error (Diag.make "E0321" sp m)

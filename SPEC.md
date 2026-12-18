@@ -344,7 +344,7 @@ let p = a.add(b).add(c)
 ```
 
 - `self` must be the first parameter, and its type a struct or enum declared in the program, generic or not, or one of the built-in types below (E0110).
-- A file can add methods to `Int`, `Float`, `Bool`, `Str`, `Bytes`, `List[T]`, `Map[K, V]`, `Option[T]`, `Result[T, E]` and `IoError`: `fn shout(self: Str) -> Str { self.to_upper() + "!" }` makes `"hi".shout()` work **in that file only**. Built-in types belong to no module, so this keeps two modules' helpers from clashing; such a method cannot be `pub` (E0110), and it cannot reuse the name of a built-in method (E0106). Export a plain function to share it. Methods added this way do not count toward interfaces, and capabilities, channels and arrays cannot get methods.
+- A file can add methods to `Int`, `Float`, `Bool`, `Str`, `Bytes`, `List[T]`, `Map[K, V]`, `Option[T]`, `Result[T, E]` and `IoError`: `fn shout(self: Str) -> Str { self.to_upper() + "!" }` makes `"hi".shout()` work **in that file only**. Built-in types belong to no module, so this keeps two modules' helpers from clashing; such a method cannot be `pub` (E0110), and it cannot reuse the name of a built-in method (E0106), except one newer than the file's edition, which the file's own method hides, with warning W0006 (section 20). Export a plain function to share it. Methods added this way do not count toward interfaces, and capabilities, channels and arrays cannot get methods.
 - A method named for an operator, `add`, `sub`, `mul`, `div`, `rem`, `neg`, `eq` or `lt`, is also called by that operator when it has the operator's shape and is pure: `p + q` is `p.add(q)` (section 5).
 - A method is only called with a dot: `p.add(q)`, never `add(p, q)`. Its name does not clash with a plain function or with methods of other types, so `fn area(self: Circle)` and `fn area(self: Rect)` can both exist.
 - Methods take `self` by value like any parameter; to "change" a value, return the new one, or declare it `mut self`. `fn add(mut self: Buf, x: Int) { self.items.push(x) }` changes the value it is called on, which must be a `mut` place, as for `push`: `buf.add(1)`, with no marker on the receiver. The receiver counts as a `mut` argument of the call (E0214). Such a method satisfies an interface method declared `mut self`, and no other: the `mut` markers of a method and of the interface's method must be the same, `self` included (E0111, Interfaces below).
@@ -2114,6 +2114,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | W0001 | a renamed built-in method (`map_err`, now `map_error`) |
 | W0002 | a `match` arm, or an alternative of an or-pattern, that can never match |
 | W0003 | a use of a `@deprecated` item from another file |
+| W0006 | a file's own method on a built-in type that hides a built-in method added later (section 20) |
 | L0001-L0006 | `limen lint` (section 17), never `limen check`: a variable never used, a `Result` never used, a capability parameter never used, a `match` that `?` would say, a name that shadows another and is not made from it, a `match` that `if let` or `let ... else` would say |
 | E0001-E0011 | lexing and parsing: bad character, unclosed string, unexpected token, missing newline, integer too large, bad escape, empty interpolation, untyped parameter, misshapen multi-line string, nested more than 256 deep (brackets, blocks, arguments, unary operators, interpolations, type arguments and sub-patterns inside one another; a chain such as `a + b + c`, `x.f().g()`, `x \|> f` or an `else if` ladder is not nesting), a chain of more than 50,000 links |
 | E0101 | unknown name (with a suggestion) |
@@ -2188,6 +2189,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0324 | a trusted dependency calls a C library that limen.lock did not record |
 | E0325 | the packages of the program ask for versions, or sources, of one package that do not fit together |
 | E0326 | packages that depend on each other in a circle |
+| E0327 | a package asks for an edition, or a release of Limen (`limen` in limen.toml), newer than this compiler (section 20) |
 | E0330 | a foreign function signature with a type that cannot cross to C (a `mut` parameter of another type than an integer type, `Float`, `Bool`, `Handle` or a C struct, or in a callback, included), too many parameters, or a bad library name |
 | E0331 | a foreign function used as a value instead of called |
 | E0332 | a callback passed to C that is not a top-level function |
@@ -2456,6 +2458,7 @@ socket = ["net"]
 roots = ["../assets"]
 ```
 
+- `[package]` takes `name`, and optionally `version`, `description`, `edition` (the edition the package's files are written in, `"2027"` when it names none) and `limen` (the oldest release it builds with); section 20 has the last two.
 - `[grants]` takes `net`, `fs`, `listen`, `env`, `exec` and `foreign`, each a string or a list of strings written exactly like the text after `--grant KIND=` (`exec = ["git status|log", "make"]`; an empty argument prefix or prefixes for `*` are E0321). `limen caps` lists them, narrowing included (`grant exec=git status|log`, `"grants"` in `--json`). `fs` takes one directory, relative to limen.toml, with an optional `:ro`. Stdout, Stderr, Stdin, Clock, Rand and Signals are always granted, so listing them is an error. Flags on the command line add to these grants.
 - Grants belong to the program being run: only the limen.toml found for the main file is read for them. A dependency's own limen.toml never grants anything, so adding or updating a dependency cannot widen what the program may do. A dependency gets capabilities in exactly one way: your code passes them to it, and only of the kinds its `caps` allow. `[grants]` decides what reaches `main`; `caps` decides which of those may cross into each dependency.
 - `[embed] roots` lists directories, relative to limen.toml, whose files the program's own files may `embed` besides those of its package (section 11). Each must exist and be a directory, links followed (E0321 otherwise). Like grants, they belong to the program: a dependency embeds only its own directory's files, and a dependency whose limen.toml has an `[embed]` table is E0321. Embedding reads files at compile time, not at run time, so a root grants the program nothing when it runs; it only decides what can be built into it.
@@ -3926,14 +3929,99 @@ What a property test (section 12) runs. A test with `for all` calls it; a progra
 
 - A value is made from a list of choices, each a number below some bound, drawn from the seed. Making it smaller works on the choices: deleting runs of them and lowering each toward 0, keeping a change when the value it makes still fails, so the smallest failing value is found for any type with a shape.
 
-## 20. Not yet
+## 20. Stability and editions
+
+Limen 1.0 comes with one promise: **a program that builds with 1.0 builds with every 1.x release, and does the same thing.** "Builds" means that `limen check`, `build`, `run` and `test` accept it, with the same limen.toml and limen.lock. "The same thing" means what this document says the program does. Where this document says something is unspecified, it stays unspecified. The rest of this section says what the promise covers, its few exceptions, and how the language changes anyway: through deprecations, editions, and a 2.0 that is not planned.
+
+### Versions
+
+Releases are numbered `MAJOR.MINOR.PATCH`. A minor release (1.3) may add to the language, the standard library and the tools, and may deprecate. A patch release (1.3.1) only fixes bugs, under the same promise. Only 2.0 may break what the promise covers, and there are no plans for one: the language changes through editions instead (below).
+
+Only the latest minor release gets patch releases, security fixes included. A fix is never backported to an older minor, since moving to the latest one breaks nothing.
+
+### What the promise covers
+
+- **The language.** Its syntax, its types and what a program means, as sections 2 to 16 describe them.
+- **The standard library.** Every `pub` item of every module in section 19, the prelude, and the built-in methods of section 11, with the signatures and behavior written there. A `pub` type of the standard library changes only as the table in section 18 ("Types that may grow") allows: a struct or enum written with `..` may gain fields or variants, and no other may.
+- **Capabilities.** A program never needs a grant it did not need before to keep doing what it did, and a capability never comes to allow more than it did: `only`, `under` and the `caps` of limen.toml keep their meaning.
+- **limen.toml and limen.lock.** Every table, key and lock line that 1.0 reads keeps its meaning, and a lock written by one 1.x release is read by every later one.
+- **Diagnostic codes.** A code keeps its meaning, and is never reused for another. A code may stop being reported, because the check moved to another code or the case became legal; `limen explain` still knows it, and says so ("No longer reported", like W0004).
+- **The commands.** The commands and flags of section 17, their exit statuses, and the fields that the `--json` outputs (`check`, `caps`, `lint`, `test`) document.
+- **Calling C.** Which Limen types cross to C and how (section 9), so that a foreign block that works keeps working.
+
+### What it does not cover
+
+- The wording of diagnostics, notes and fixes, and the order diagnostics come in. Tools read the code and the span, which are stable.
+- New warnings and lints. A later release may report more W and L codes. A warning never stops a build, so this breaks no one; a project that turns warnings into failures in its own CI has chosen to be told.
+- New fields in a JSON output, new keys a later release accepts in limen.toml, new commands and flags, and new tools in `limen mcp`. A reader of the JSON ignores a field it does not know.
+- The C the compiler writes, its names and layout, the flags it gives the C compiler, and the runtime's own C functions. Only foreign blocks (section 9) are an interface to C.
+- Performance: speed, memory use, binary size and build time. A release may be faster or slower, though a slower one is treated as a bug.
+- `limen eval` and the playground, which run a subset of the language and may change what they refuse.
+- Which platforms releases are built for (section 21).
+
+### Exceptions
+
+A 1.x release may refuse a program that an earlier one built, in two cases only:
+
+- **Soundness.** The compiler accepted a program that this document says is an error, or that breaks what the language guarantees (value semantics, memory safety, the capability rules). The fix refuses it.
+- **Security.** A standard library function may stop doing something unsafe it did before, such as accepting a broken TLS version or a malformed certificate.
+
+For both, the release notes name the change, `limen check` gives a fix where one can be written, and when the program is not a danger to run as it is, the change is a warning for at least one minor release before it is an error.
+
+### Adding without breaking
+
+Adding to the standard library breaks no one, by these rules. A module's new `pub` item is always named through the module (`json.parse`), so it never meets a program's own names. The prelude's types and the built-in functions are another matter, since a program's own type named like one is E0106: they gain new names only with a new edition. A new built-in method, added in a release later than the one that brought a file's edition, is hidden by a method of the same name that the file adds to that type itself (section 4, Methods): the file's own method is the one called there, with warning W0006, "`Str` now has a method `shout`; this file's own `shout` hides it", and a fix that renames it. Under the next edition the name is the built-in method's, and the clash is E0106, as it is for every method of the edition. A new method in an interface would break the types that satisfy it, so the standard library's interfaces gain none in 1.x.
+
+### Deprecation
+
+Something on its way out is deprecated: a standard library item with `@deprecated` (W0003), or a built-in method that was renamed (W0001). A deprecated item works, with its warning, in every 1.x release, under every edition that had it. A new edition may make its use an error (below), but only when the warning has been in a release for at least six months before that edition. It leaves the language completely only in a 2.0.
+
+A package's own `@deprecated` items (section 4) follow whatever its author promises; the language only reports them.
+
+### Editions
+
+An edition is a set of changes that a package takes on when it asks for them, so that the language can change without breaking what built on it. A package says which edition it is written in, in its limen.toml:
+
+```
+[package]
+name = "app"
+edition = "2027"
+limen = "1.2"
+```
+
+- **`edition`** is the edition the package's files are checked under. A package that names none is in `"2027"`, the edition of 1.0. Each package has its own: a dependency's files are checked under the edition of its own limen.toml, whatever the program's is, and the standard library under the latest. A later edition than this compiler knows is E0327, "edition `2031` needs a newer Limen than this one, which knows 2027 and 2029"; a string that is no edition at all is E0321.
+- **`limen`** is the oldest release the package builds with, `"1.2"` or `"1.2.3"`. An older compiler refuses it with E0327, "this package needs Limen 1.2 or later; this is 1.0.3", rather than failing on whatever 1.2 added. It is optional, and nothing checks that it is true: `limen` only reads it.
+- **Every edition stays.** Every 1.x compiler, both of them, checks every edition it has shipped. An edition is never dropped in 1.x, so a package never has to move.
+- **Packages of different editions work together.** Types, functions, methods and interfaces cross between packages of different editions unchanged: an edition decides how code is written in the package, never what a value is or does once it leaves it.
+- **Moving.** `limen fmt --edition` moves a package to the next edition: it applies a fix for every change the next edition makes, sets `edition` in limen.toml, and lists what it could not rewrite. A package that checks under its edition with no warnings moves without any change to how it runs.
+- **When.** An edition comes in a minor release, at most one every two years, and only when there is something to change. Its changes are listed in ROADMAP.md before it ships, and editions are named for the year they ship.
+
+What an edition may change, for the packages that ask for it:
+
+- add keywords. A word that becomes a keyword can still be written as a name, so that code of the new edition can use an item an older package named with it;
+- change syntax, when the old form has a fix that writes the new one;
+- make a warning an error (a deprecated item, W0001, W0003, W0006), or a lint a warning;
+- change what the prelude holds: what a file can name without `use`;
+- change a default that every edition can also write out, so that the old behavior stays one explicit word away.
+
+What an edition may not change:
+
+- what a program does without telling it: every change is a compile-time error under the new edition, or something `limen fmt --edition` rewrites, never a program that builds under both and runs differently;
+- the meaning of a type, or how a value of it behaves, since values cross between editions;
+- the capability rules, which hold for every package of a program alike;
+- the standard library. Every edition sees the same modules with the same items, though an edition may refuse a deprecated one;
+- limen.toml and limen.lock, which a program has only one of each of, whatever the editions of its packages.
+
+A change that needs any of these waits for 2.0.
+
+## 21. Not yet
 
 The core language is close to complete; what is missing is mostly around it.
 
 - Platforms: no Windows (fibers, the poller and the sandbox are macOS and Linux only); x86-64 has not run on real hardware; no cross-compilation or WebAssembly target.
 - Standard library: no tracing, and no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`.
 - Tooling: no incremental checking and no linter.
-- Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (a signed apt repository, `.deb`s and tarballs); no stability promise yet.
+- Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (a signed apt repository, `.deb`s and tarballs).
 - Language: conversions the compiler writes only for JSON, YAML, TOML, protobuf and SQL rows; a library writes any other over a type's shape (`@derive(shape)`), with its own words on fields (`@tag`).
 - A native backend other than C: Cranelift was decided against, since native code is C compiled by the system's compiler.
 
