@@ -1206,7 +1206,10 @@ fn contracts(mut st: rename.State, src: Str, d: ast.FnDecl, plain_calls: Bool) -
         } else if d.ret.is_none() && outs.len() == 1 {
             outs[0]
         } else {
-            let all = (match d.ret { Some(r) => [r], None => [] }) + outs
+            let all = (match d.ret {
+                Some(r) => [r],
+                None => [],
+            }) + outs
             ast.TyExpr { desc: TyName(ast.tuple_name(all.len()), all), span: sp }
         }
         if !reqs.is_empty() {

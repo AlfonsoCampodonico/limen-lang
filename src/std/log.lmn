@@ -140,7 +140,9 @@ pub fn to(write: fn(Str)) -> Logger {
 // and a new one starts (as logrotate does), and a line that cannot be
 // written is lost rather than stopping the program.
 pub fn to_file(fs: Fs, path: Str) -> Logger {
-    new_logger(ToLines(|line| { let _ = fs.append(path, line + "\n") }))
+    new_logger(ToLines(|line| {
+        let _ = fs.append(path, line + "\n")
+    }))
 }
 
 // A logger handing each message to `take` as a `Record`, its level, message

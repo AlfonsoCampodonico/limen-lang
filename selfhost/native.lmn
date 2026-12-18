@@ -1370,7 +1370,9 @@ fn compile(self: Builder, c_text: Str, text: Str, cflags: List[Str], all_libs: L
     let (n, fs) = (self.setting, self.fs)
     let tls = c_text.starts_with(tls_marker())
     let body = if tls { c_text.slice(tls_marker().len(), c_text.len()) } else { c_text }
-    let parts = match if body.starts_with(self.runtime) { split_program(body.slice(self.runtime.len(), body.len()), if self.dev { dev_piece_lines() } else { piece_lines_max() }) } else { None } {
+    let parts = match if body.starts_with(self.runtime) {
+        split_program(body.slice(self.runtime.len(), body.len()), if self.dev { dev_piece_lines() } else { piece_lines_max() })
+    } else { None } {
         Some((_, pieces)) if pieces.len() == 1 && self.usable_cache().is_none() => None,
         p => p,
     }
