@@ -199,7 +199,8 @@ fn block_exprs(b: ast.Block, mut acc: List[ast.Expr]) {
                 }
             },
             SDefer(body) => block_exprs(body, mut acc),
-            SBreak | SContinue => {},
+            SLabelled(_, _, loop) => block_exprs(ast.Block { stmts: [loop], tail: None, span: loop.span }, mut acc),
+            SBreak | SContinue | SBreakTo(..) | SContinueTo(..) => {},
         }
     }
     match b.tail {

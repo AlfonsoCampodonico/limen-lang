@@ -88,6 +88,8 @@ and stmt s =
   | SWhileLet (cs, b) -> conds cs; block b
   | SLetElse (p, e, b) -> pat p; expr e; opt block b
   | SBreak | SContinue -> ()
+  | SLabelled (_, lsp, s) -> sp lsp; stmt s
+  | SBreakTo (_, lsp) | SContinueTo (_, lsp) -> sp lsp
   | SDefer b -> block b
 
 let param p = sp p.prm_span; ty p.prm_ty
@@ -132,7 +134,7 @@ let item_parts = function
       e.en_variants
   | IIface i ->
     sp i.if_span;
-    List.iter (fun (_, msp, ps, r) -> sp msp; List.iter param ps; opt ty r) i.if_methods
+    List.iter (fun (m, msp, ps, r) -> sp msp; List.iter param ps; opt ty r; opt block (List.assoc_opt m i.if_bodies)) i.if_methods
   | IType a -> sp a.ty_span; ty a.ty_body
 
 let item it = item_parts it; deprecated_sp it; derive_sp it
@@ -149,7 +151,7 @@ let () =
   | f ->
     print_endline (Astdump.file f);
     print_endline "spans";
-    List.iter (fun (_, usp) -> line (fun () -> sp usp)) f.uses;
+    List.iter (fun (u : Limen.Ast.use_decl) -> line (fun () -> sp u.u_span)) f.uses;
     List.iter (fun i -> line (fun () -> item i)) f.items
   | exception Diag.Fatal d ->
     Printf.printf "ERROR %s %d %d\n" d.code d.span.lo d.span.hi;

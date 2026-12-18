@@ -1234,6 +1234,8 @@ fn check_self(cx: env.Cx, mut st: env.State, d: ast.FnDecl, ps: List[types.Ty]) 
     match t0 {
         TNamed(n, _) if (cx.structs.contains(n) || cx.enums.contains(n)) && !builtin(n) => {},
         TErr => {},
+        // an interface's default method
+        TParam(g) if g == "Self" && d.name.contains("$") => {},
         _ if d.span.file == cx.methods_file => {},
         t if builtins.type_name(st.subst.repr(t)).is_some() => {
             // a method on a built-in type: private to its file, and no
@@ -1400,6 +1402,7 @@ fn gen_yields_block(deferred: Bool, b: ast.Block, mut acc: List[(ast.Span, Bool)
             },
             SWhileLet(_, body) => gen_yields_block(d, body, mut acc),
             SBreak | SContinue => {},
+            SLabelled(..) | SBreakTo(..) | SContinueTo(..) => panic("labels are expanded when modules load"),
         }
     }
     match b.tail {
@@ -1562,7 +1565,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
             Some(e) => e.span,
             None => { b.span with lo: b.span.hi - 1 },
         }
-        let mut problem = diag.error("E0201", sp, "`{d.name}` returns `{st.show(s.ret)}`, but its body has type `{st.show(bt)}`")
+        let mut problem = diag.error("E0201", sp, "`{d.name.replace("$", ".")}` returns `{st.show(s.ret)}`, but its body has type `{st.show(bt)}`")
         match (st.subst.repr(s.ret), st.subst.repr(bt)) {
             (TUnit, _) => {
                 problem = problem.note("add `-> {st.show(bt)}` to the signature, or end the body with a statement")
@@ -1740,7 +1743,7 @@ fn stmt(rw: Map[Int, ast.ExprDesc], s: ast.Stmt) -> ast.Stmt {
         // expanded when modules load
         SLetElse(..) | SWhileLet(..) => s.desc,
         SDefer(b) => SDefer(block(rw, b)),
-        SBreak | SContinue => s.desc,
+        SBreak | SContinue | SLabelled(..) | SBreakTo(..) | SContinueTo(..) => s.desc,
     }
     { s with desc }
 }

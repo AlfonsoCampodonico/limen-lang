@@ -194,6 +194,11 @@ and stmt_desc =
          not take; expanded likewise *)
   | SBreak
   | SContinue
+  | SLabelled of string * span * stmt
+      (* `outer: for x in xs { ... }`: a `while` or `for` with a label, its
+         span, and the loop; expanded when modules load *)
+  | SBreakTo of string * span (* `break outer`: the label and its span; expanded likewise *)
+  | SContinueTo of string * span (* `continue outer`; expanded likewise *)
   | SDefer of block (* runs when the enclosing block is left, in reverse order of the defers *)
   | SYield of expr (* `yield e`: hand out the next value of a generator (a function returning `Iter[T]`) *)
 
@@ -300,6 +305,11 @@ type iface_decl = {
   if_gen : string list;
   if_methods : (string * span * param list * ty_expr option) list; (* `self` is left out of the params *)
   if_mut_self : string list; (* the methods declared `fn m(mut self, ...)` *)
+  if_bodies : (string * block) list;
+      (* the methods written with a body, `fn describe(self) -> Str { ... }`:
+         their default, which a type without its own uses. When modules
+         load each becomes a generic function, `Shape$describe`, and the
+         interface keeps none. *)
   if_pub : bool;
   if_deprecated : (string * span) option;
 }
@@ -351,5 +361,16 @@ let rec pipe_call (x : expr) (rhs : expr) : expr_desc option =
     | None -> None)
   | _ -> None
 
+(* A `use` declaration: the module's path, `json` or `util/strings` (from
+   the package's root when it has a `/`), the name the file gives it with
+   `as`, and where the path is written. *)
+type use_decl = { u_path : string; u_as : string option; u_span : span }
+
+(* The name a file uses a module by: its own, or the last part of the path. *)
+let use_name (u : use_decl) =
+  match u.u_as with
+  | Some a -> a
+  | None -> ( match String.rindex_opt u.u_path '/' with Some i -> String.sub u.u_path (i + 1) (String.length u.u_path - i - 1) | None -> u.u_path)
+
 (* A parsed file: its `use` declarations and its items. *)
-type file = { uses : (string * span) list; items : item list }
+type file = { uses : use_decl list; items : item list }

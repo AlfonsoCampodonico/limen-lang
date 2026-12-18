@@ -556,11 +556,20 @@ of it breaks code, so it can land in a 1.x.
   a lock, written in the Prometheus text format, with `reg.route()` for
   `/metrics` and `reg.instrument(clock, routes)` for request counts,
   durations and requests in flight by method, route pattern and status;
-  none of it a capability (`examples/observed.lmn`). Left: traces. Left
-  out for now: a Logger that writes somewhere other than Stdout and
-  Stderr (a test cannot make one, since a test gets neither), exemplars
-  and the OpenMetrics format, and metrics of the runtime itself (tasks,
-  memory), which need built-ins in both compilers.
+  none of it a capability (`examples/observed.lmn`). Done, traces: the
+  `trace` module, spans with attributes, events and a status, ids from
+  `Rand`, sampling by ratio, carried across tasks as values and across
+  services as a W3C `traceparent` (`tr.routes` and `tr.instrument` for an
+  http server, `tr.method` and `tr.unary` for a grpc one, `span.request`
+  and `span.rpc` for calls out), kept up to a bound and sent in OTLP's
+  protobuf over HTTP or gRPC (`otlp_http`, `otlp_grpc`, `export_until`),
+  checked against a collector speaking opentelemetry-proto
+  (`examples/traced.lmn`), span times in nanoseconds from
+  `Clock.now_ns()`. Left out for now: a Logger that writes
+  somewhere other than Stdout and Stderr (a test cannot make one, since a
+  test gets neither), exemplars and the OpenMetrics format, links between
+  spans, metrics and logs over OTLP, and metrics of the runtime itself
+  (tasks, memory), which need built-ins in both compilers.
 - Clean shutdown: a server told to stop finishes what it is doing. Done:
   `root.signals.stop_requested()`, a channel that closes at the first
   SIGTERM or SIGINT, and `group g until ch.recv()`, which a channel stops
@@ -573,22 +582,28 @@ of it breaks code, so it can land in a 1.x.
   told to stop, under `http`'s `serve_stream_until`.
   Left out for now: other signals (`SIGHUP` to read the configuration
   again), which a `signals.on` would give.
-- Modules in directories. `use NAME` finds only `NAME.lmn` beside the
-  file, a dependency or the standard library, so a large program is one
-  flat directory of files whose names may not clash. A path to a module
-  in a subdirectory, and a name of one's own for a module
-  (`use json as j`).
+- Modules in directories. Done: `use util/strings` is
+  `util/strings.lmn` from the package's root (the main file's directory,
+  or a dependency's), used as `strings`; a module in a subdirectory finds
+  the files beside it, then the root's, with a plain `use`. And a name of
+  one's own for a module, `use json as j`, where two `use` lines giving
+  one name to two modules are E0407.
 - Code for one platform. Nothing in a program says that a function, a
   foreign block or a test is for macOS or for Linux alone. Both
   compilers have to check the code of every platform, not only the one
   they run on, and a capability used on one only still shows in
   `limen caps`. Cross-compilation makes this matter.
 - Interfaces with default methods: a method written once over the others,
-  which a type may still write for itself.
+  which a type may still write for itself (done): an interface method with
+  a body, reached through a bound or a `dyn` value.
 - Operators on a program's own types. `bigint` and `decimal` add with a
-  method today. Decide first whether to have them at all: `a + b` would
-  then call a function, which the reader has to know.
-- `break` and `continue` out of an outer loop, by a label.
+  method today. Decided: yes, but only a fixed set (`+ - * / %`, unary
+  `-`, `==`, `<`), each the call of a method with a fixed name (`add`,
+  `sub`, `mul`, `div`, `rem`, `neg`, `eq`, `lt`), and only when that
+  method is pure, so `a + b` can never use a capability. No new symbols.
+  Not built yet.
+- `break` and `continue` out of an outer loop, by a label (done):
+  `outer: for ...`, `break outer`, `continue outer`.
 - A command for the whole project. `limen test` takes one file and runs
   that file's tests, not those of the modules it uses, so testing a
   project means naming every file. `limen test` and `limen check` with no

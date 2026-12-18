@@ -1,0 +1,5 @@
+use util/strings
+use a/b/deep as d
+use json as j
+
+fn main(root: Root) {}

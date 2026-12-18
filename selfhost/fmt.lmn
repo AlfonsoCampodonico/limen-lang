@@ -1011,7 +1011,7 @@ fn one_line_stmt(b: ast.Block) -> Option[ast.Stmt] {
     }
     let s = b.stmts[0]
     let ok = match s.desc {
-        SReturn(None) | SBreak | SContinue => true,
+        SReturn(None) | SBreak | SContinue | SBreakTo(..) | SContinueTo(..) => true,
         SReturn(Some(e)) => simple_expr(e),
         SAssign(l, r) => simple_expr(l) && simple_expr(r),
         _ => false,
@@ -1156,6 +1156,12 @@ fn stmt(mut self: F, ind: Int, s: ast.Stmt) {
         },
         SBreak => self.add("break"),
         SContinue => self.add("continue"),
+        SLabelled(l, _, loop) => {
+            self.add(l + ": ")
+            self.stmt(ind, loop)
+        },
+        SBreakTo(l, _) => self.add("break " + l),
+        SContinueTo(l, _) => self.add("continue " + l),
         SDefer(b) => {
             self.add("defer ")
             match (b.stmts, b.tail) {
@@ -1273,6 +1279,7 @@ fn grows(mut self: F, at: Option[ast.Span], single: Bool, prev: Int) -> Int {
 
 fn iface_last_hi(i: ast.IfaceDecl) -> Int {
     match i.methods.last() {
+        Some(m) if ast.default_body(i, m.name).is_some() => ast.default_body(i, m.name).map(|b| b.span.hi) ?? 0,
         Some(m) => match m.ret {
             Some(t) => t.span.hi,
             None => match m.params.last() {
@@ -1333,6 +1340,14 @@ fn item(mut self: F, it: ast.Item) {
                         Some(p) => p.ty.span.hi + 1,
                         None => m.span.hi,
                     },
+                }
+                let hi = match ast.default_body(i, m.name) {
+                    Some(b) => {
+                        self.add(" ")
+                        self.block(4, b)
+                        b.span.hi
+                    },
+                    None => hi,
                 }
                 self.trailing(hi)
                 prev = hi
@@ -1728,7 +1743,10 @@ pub fn format(file: Str, src: Str, mark: Bool = false) -> Result[Str, Str] {
     for u in f.uses {
         c.leading(0, prev, u.span.lo)
         c.new_line(0)
-        c.add("use " + u.text)
+        c.add("use " + u.path + (match u.alias {
+            Some(a) => " as " + a,
+            None => "",
+        }))
         c.trailing(u.span.hi)
         prev = u.span.hi
     }

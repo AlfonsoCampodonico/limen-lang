@@ -1,0 +1,17 @@
+// A default whose body has the wrong type, a default called on a type
+// directly (it comes only through a bound or `dyn`), and a type whose own
+// method has the wrong type.
+interface Shape {
+    fn area(self) -> Float
+    fn describe(self) -> Str { self.area() }
+}
+struct Circle { r: Float }
+fn area(self: Circle) -> Float { self.r }
+struct Bad { r: Float }
+fn area(self: Bad) -> Float { self.r }
+fn describe(self: Bad) -> Int { 1 }
+fn show[T: Shape](s: T) -> Str { s.describe() }
+fn main(root: Root) {
+    root.stdout.print(Circle { r: 1.0 }.describe())
+    root.stdout.print(show(Bad { r: 1.0 }))
+}

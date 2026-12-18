@@ -107,6 +107,9 @@ and stmt s =
   | SLetElse (p, e, b) -> "let " ^ pat p ^ "=" ^ expr e ^ (match b with Some b -> "else" ^ block b | None -> "")
   | SBreak -> "break"
   | SContinue -> "continue"
+  | SLabelled (l, _, s) -> l ^ ":" ^ stmt s
+  | SBreakTo (l, _) -> "break " ^ l
+  | SContinueTo (l, _) -> "continue " ^ l
   | SDefer b -> "defer" ^ block b
   | SYield e -> "yield " ^ expr e
 
@@ -127,7 +130,8 @@ let item = function
     ^ String.concat ";"
         (List.map
            (fun (m, _, ps, r) ->
-             m ^ "(" ^ String.concat "," ((if List.mem m i.if_mut_self then [ "mut self" ] else []) @ List.map (fun p -> (if p.prm_mut then "mut " else "") ^ p.prm_name ^ ":" ^ ty p.prm_ty) ps) ^ ")" ^ (match r with Some t -> ty t | None -> ""))
+             m ^ "(" ^ String.concat "," ((if List.mem m i.if_mut_self then [ "mut self" ] else []) @ List.map (fun p -> (if p.prm_mut then "mut " else "") ^ p.prm_name ^ ":" ^ ty p.prm_ty) ps) ^ ")" ^ (match r with Some t -> ty t | None -> "")
+             ^ match List.assoc_opt m i.if_bodies with Some b -> block b | None -> "")
            i.if_methods)
     ^ "}"
   | IFn d ->
@@ -168,4 +172,4 @@ let items is =
          ^ (match deprecated_of i with Some (m, _) -> " deprecated " ^ String.escaped m | None -> "")
          ^ match derive_of i with [] -> "" | ns -> " derive " ^ String.concat "," (List.map fst ns))
        is)
-let file (f : file) = String.concat "\n" (List.map (fun (u, _) -> "use " ^ u) f.uses) ^ "\n" ^ items f.items
+let file (f : file) = String.concat "\n" (List.map (fun u -> "use " ^ u.u_path ^ match u.u_as with Some a -> " as " ^ a | None -> "") f.uses) ^ "\n" ^ items f.items

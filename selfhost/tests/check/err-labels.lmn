@@ -1,0 +1,25 @@
+// Labels that no `break` or `continue` can reach: a name no loop around
+// has, one behind a closure, a `group` or a `defer`, and a label used
+// again by a loop inside its own.
+fn main(root: Root) {
+    let out = root.stdout
+    a: for i in [1, 2] {
+        a: for j in [3] {
+            break b
+        }
+        let f = |x: Int| {
+            for k in [x] { continue a }
+        }
+        defer {
+            while true { break a }
+        }
+        let rs = group g {
+            g.spawn(|| {
+                0
+            })
+            for k in [1] { continue a }
+        }
+        out.print("{i}")
+    }
+    continue a
+}

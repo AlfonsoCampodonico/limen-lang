@@ -1,0 +1,73 @@
+// `break` and `continue` with a label: to the loop they are in, to the
+// loop around it, two loops out, from `while`, `for` over a range and a
+// list, `for (a, b)` and `while let`, with defers and owned values dropped
+// on the way out.
+fn find(out: Stdout, grid: List[List[Int]], want: Int) -> Option[(Int, Int)] {
+    let mut found = None
+    rows: for i in 0..<grid.len() {
+        for j in 0..<grid[i].len() {
+            if grid[i][j] == want {
+                found = Some((i, j))
+                break rows
+            }
+            if grid[i][j] < 0 {
+                continue rows
+            }
+        }
+        out.print("row {i} done")
+    }
+    found
+}
+
+fn walk(out: Stdout) {
+    let mut n = 0
+    outer: while n < 6 {
+        n = n + 1
+        defer out.print("leave {n}")
+        let names = ["a", "b"]
+        middle: for (k, name) in names.with_index() {
+            let mut m = 0
+            while m < 3 {
+                m = m + 1
+                if n == 2 {
+                    continue outer
+                }
+                if n == 5 {
+                    break outer
+                }
+                if m == 2 {
+                    continue middle
+                }
+                if k == 1 {
+                    break middle
+                }
+                out.print("{n} {name} {m}")
+            }
+        }
+    }
+    out.print("n = {n}")
+}
+
+fn drain(out: Stdout, xs: List[Int]) {
+    let mut i = 0
+    items: while let Some(x) = xs.get(i) {
+        i = i + 1
+        same: for y in [x, x] {
+            if y == 3 {
+                continue items
+            }
+            if y == 9 {
+                break items
+            }
+            out.print("{y}")
+            continue same
+        }
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{find(out, [[1, 2], [-1, 7], [3, 7]], 7)}")
+    walk(out)
+    drain(out, [1, 3, 4, 9, 5])
+}

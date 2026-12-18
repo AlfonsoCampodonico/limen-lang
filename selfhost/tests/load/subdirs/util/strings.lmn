@@ -1,0 +1,7 @@
+// `inner` is beside this file; `helpers` is at the root.
+use helpers
+use inner
+
+pub fn shout(x: Str) -> Str {
+    x.to_upper() + inner.bang() + helpers.twice(1).to_str()
+}

@@ -1,0 +1,11 @@
+// A module in a subdirectory, by its path from the root, and the same
+// module under a name of the file's own.
+use util/strings
+use util/strings as s
+use a/b/deep as d
+use helpers
+use json as j
+
+fn main(root: Root) {
+    root.stdout.print(strings.shout("hi") + s.shout("yo") + d.High.to_str() + helpers.twice(2).to_str() + j.encode(j.Num(1.0)))
+}

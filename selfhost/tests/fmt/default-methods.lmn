@@ -1,0 +1,8 @@
+interface Shape{
+    fn area(self)->Float
+    // the default
+    fn describe(self)->Str{ "area {self.area()}" }
+    fn grow(mut self,by:Float){self.scale(by)
+    }
+    fn scale(mut self, by: Float)
+}

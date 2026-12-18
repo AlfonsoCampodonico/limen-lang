@@ -200,17 +200,22 @@ let is_struct g = function TNamed (n, _) -> Hashtbl.mem g.structs n | _ -> false
    module M's `wmN_M_NAME` (`wsN_M_NAME` for the standard library's `std/M`),
    N the length of M, so no two modules' names meet in C, whatever
    underscores their names have. A package's module the program shows as
-   `P/M` is `wpK_N_P_M_NAME`, K the length of P. *)
+   `P/M`, or a module in the program's directory P, is `wpK_N_P_M_NAME`, K
+   the length of P; directories `a/b` are written `1a1b`. *)
 let c_name name =
   let safe = String.map (fun ch -> if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch = '_' then ch else '_') in
   match String.index_opt name '.' with
   | None -> "wf_" ^ safe name
   | Some k ->
     let m = String.sub name 0 k and rest = String.sub name (k + 1) (String.length name - k - 1) in
-    match String.index_opt m '/' with
+    match String.rindex_opt m '/' with
     | None -> sprintf "wm%d_%s_%s" (String.length m) m (safe rest)
     | Some k ->
       let p = String.sub m 0 k and m = String.sub m (k + 1) (String.length m - k - 1) in
+      (* a module deeper in, `a/b/c`: its directories, each after its
+         length (`1a1b`), which no single name can be, since none starts
+         with a digit *)
+      let p = if String.contains p '/' then String.concat "" (List.map (fun d -> sprintf "%d%s" (String.length d) d) (String.split_on_char '/' p)) else p in
       if p = "std" then sprintf "ws%d_%s_%s" (String.length m) m (safe rest)
       else sprintf "wp%d_%d_%s_%s_%s" (String.length p) (String.length m) (safe p) m (safe rest)
 
@@ -699,10 +704,25 @@ and lower_place f e later : I.var * I.step list =
 (* Box [a] of type [t] as `dyn i`: a vtable of t's methods. *)
 and mk_dyn f t (i, args) a =
   let ms = Check.iface_methods (i, args) in
-  let entries = List.map (fun (m, (ps, r)) -> (method_fn f t m ps, ps, r)) ms in
+  let entries =
+    List.map
+      (fun (m, (ps, r)) ->
+        ((if (not (own_method f t m)) && Hashtbl.mem f.g.fns (Check.default_of i m) then default_fn f t (i, args) m else method_fn f t m ps), ps, r))
+      ms
+  in
   (* the vtable is per interface and arguments *)
   let key = if args = [] then i else show (TDyn (i, args)) in
   tmp f (TDyn (i, args)) (I.MkDyn (t, key, a, entries))
+
+(* Does [t] have a method [m] of its own, written or built in? *)
+and own_method f t m =
+  (match t with TNamed (n, _) -> Hashtbl.mem f.g.fns (n ^ "::" ^ m) | _ -> false) || List.mem_assoc m (Check.methods t)
+
+(* Interface [i]'s default method [m] for type [t]: `I$m` with `Self` = t. *)
+and default_fn f t (i, args) m =
+  let gen = Option.value ~default:[] (Hashtbl.find_opt Check.iface_gen i) in
+  let targs = ("Self", t) :: (if List.length gen = List.length args then List.combine gen args else []) in
+  instance f.g (Check.default_of i m) targs
 
 (* The function that is method [m] of type [t], receiver first. *)
 and method_fn f t m ps =
@@ -1037,6 +1057,12 @@ and lower_method f e recv name args ty =
     (* reached through an `Error` bound on a type without a `cause` *)
     let c = method_fn f rt name [] in
     tmp f ty (I.Call (c, [ lower f recv ]))
+  | _ when (match e.edesc with EMethod (_, _, nsp, _) -> Hashtbl.mem Check.default_calls nsp | _ -> false) && not (own_method f rt name) ->
+    (* through a bound whose interface has a default, on a type without its own *)
+    let nsp = match e.edesc with EMethod (_, _, nsp, _) -> nsp | _ -> assert false in
+    let i, bargs = Hashtbl.find Check.default_calls nsp in
+    let c = default_fn f rt (i, List.map (zonk f.genv) bargs) name in
+    call f c (recv :: args) ty
   | TNamed (n, _) when Hashtbl.mem f.g.fns (n ^ "::" ^ name) ->
     (* a method on a user type: a call with the receiver first *)
     let key = n ^ "::" ^ name in
@@ -1352,6 +1378,7 @@ and lower_stmt f s =
   if not f.dead then
     match s.sdesc with
     | SLetPat _ | SForPat _ | SLetElse _ | SWhileLet _ -> failwith "destructuring is expanded when modules load"
+    | SLabelled _ | SBreakTo _ | SContinueTo _ -> failwith "labels are expanded when modules load"
     | SLet (m, n, _, _, e) ->
       let pure =
         (not m)

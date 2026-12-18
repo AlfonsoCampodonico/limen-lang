@@ -34,8 +34,16 @@ pub fn item(i: ast.Item, mut next: Int) -> ast.Item {
             let d = function(d, mut next)
             IFn(d)
         },
-        // only functions hold expressions
-        IStruct(_) | IEnum(_) | IIface(_) | IType(_) => i,
+        // an interface's default methods
+        IIface(f) => {
+            let mut bodies: List[(Str, ast.Block)] = []
+            for b in f.bodies {
+                bodies.push((b.0, block(b.1, mut next)))
+            }
+            IIface({ f with bodies })
+        },
+        // only functions and interfaces hold expressions
+        IStruct(_) | IEnum(_) | IType(_) => i,
     }
 }
 
@@ -345,7 +353,8 @@ fn stmt(s: ast.Stmt, mut next: Int) -> ast.Stmt {
             let body = block(body, mut next)
             SDefer(body)
         },
-        SBreak | SContinue => s.desc,
+        SLabelled(l, lsp, inner) => SLabelled(l, lsp, stmt(inner, mut next)),
+        SBreak | SContinue | SBreakTo(..) | SContinueTo(..) => s.desc,
     }
     { s with desc }
 }

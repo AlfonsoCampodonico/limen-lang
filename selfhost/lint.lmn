@@ -344,7 +344,7 @@ fn block(mut lt: Lint, scope: Scope, b: ast.Block) {
                 block(mut lt, inner, body)
             },
             SDefer(body) => block(mut lt, scope, body),
-            SBreak | SContinue | SLetElse(..) | SWhileLet(..) => {},
+            SBreak | SContinue | SLetElse(..) | SWhileLet(..) | SLabelled(..) | SBreakTo(..) | SContinueTo(..) => {},
         }
     }
     opt_expr(mut lt, scope, b.tail)

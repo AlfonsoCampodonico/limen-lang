@@ -66,7 +66,8 @@ and fv_block bound acc b =
         | SWhile (c, body) -> (bound, fv_block bound (fv bound acc c) body)
         | SFor (n, _, e, body) -> (bound, fv_block (n :: bound) (fv bound acc e) body)
         | SDefer body -> (bound, fv_block bound acc body)
-        | SLetPat _ | SForPat _ | SLetElse _ | SWhileLet _ -> failwith "destructuring is expanded when modules load")
+        | SLetPat _ | SForPat _ | SLetElse _ | SWhileLet _ -> failwith "destructuring is expanded when modules load"
+        | SLabelled _ | SBreakTo _ | SContinueTo _ -> failwith "labels are expanded when modules load")
       (bound, acc) b.stmts
   in
   match b.tail with Some e -> fv bound acc e | None -> acc
@@ -114,6 +115,7 @@ and block_escape b =
       | SWhile (c, body) -> has_escape c || block_escape body
       | SFor (_, _, e, body) -> has_escape e || block_escape body
       | SLetPat _ | SForPat _ | SLetElse _ | SWhileLet _ -> failwith "destructuring is expanded when modules load"
+      | SLabelled _ | SBreakTo _ | SContinueTo _ -> failwith "labels are expanded when modules load"
       | SBreak | SContinue -> false
       | SDefer _ -> false (* a deferred body cannot leave (E0115) *))
     b.stmts

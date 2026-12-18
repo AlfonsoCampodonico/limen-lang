@@ -1213,7 +1213,8 @@ and iter_block f (b : block) =
       | SWhileLet (cs, b) -> List.iter (function CLet (_, _, e) | CExpr e -> iter_expr f e) cs; iter_block f b
       | SLetElse (_, e, b) -> iter_expr f e; Option.iter (iter_block f) b
       | SForPat (_, e, b) -> iter_expr f e; iter_block f b
-      | SBreak | SContinue -> ()
+      | SBreak | SContinue | SBreakTo _ | SContinueTo _ -> ()
+      | SLabelled (_, _, s) -> iter_block f { stmts = [ s ]; tail = None; bspan = s.sspan }
       | SDefer b -> iter_block f b)
     b.stmts;
   Option.iter (iter_expr f) b.tail

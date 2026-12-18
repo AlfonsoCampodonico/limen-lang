@@ -304,6 +304,19 @@ total([Circle { r: 1.0 }, Circle { r: 2.0 }])   // Circle has `area` and `name`
 ```
 
 - Inside the function, a value of type `T` has exactly the methods its bounds declare. Several bounds are joined with `+`: `[T: Shape + Named]`.
+- An interface method can have a body, its **default**: a method written once over the others, which a type that has the other methods gets without writing it, and which a type may still write for itself.
+
+```limen
+interface Shape {
+    fn area(self) -> Float
+    fn name(self) -> Str
+    fn describe(self) -> Str {
+        "{self.name()} of area {self.area()}"
+    }
+}
+```
+
+  A type satisfies `Shape` with `area` and `name`; its own `describe`, if it has one, is used instead of the default, and must have the declared type as any method must (E0111). The body is checked once, as a generic function over a `Self` bounded by the interface: `self` has the interface's methods and nothing else, so it calls the others, the default methods included, and a `mut self` default changes its receiver through `mut self` methods. A default is reached through the interface, in a function bounded by it (`fn show[T: Shape](s: T)`, `s.describe()`) or on a `dyn Shape` value; on a value of the type itself, `circle.describe()` names only the type's own methods (E0105), since nothing in the type says that it is a `Shape`. Code is still generated for each type used, so a default costs what a method of the type's own does.
 - At each call the compiler checks that the type used for `T` has every method with the same parameter and result types (E0111). Built-in types count with their built-in methods, so `Clock` satisfies `interface Ticker { fn now_ms(self) -> Int }`.
 - An interface method's parameters can be `mut`, `self` included, and a method satisfies it only with the same markers (E0111, with a note naming the parameter):
 
@@ -707,6 +720,7 @@ for Todo { id, title, .. } in todos { ... }
 m[key] = value            // insert into a map (needs mut)
 break
 continue
+outer: for row in grid { ... }   // a label, for `break outer` and `continue outer`
 defer f.close()           // runs when the enclosing block is left
 defer { ... }
 expr
@@ -715,6 +729,22 @@ expr
 - Parameters, unless declared `mut` (section 4), and pattern bindings are immutable. Use `let mut y = y` to get a mutable copy.
 - `for` iterates over a snapshot: changing the list inside the loop does not affect the iteration. Over a range, both bounds are evaluated once, before the first iteration.
 - `break` and `continue` only work inside loops, not across closures (E0208).
+- A `while` or `for` (any form: `while let`, `for (k, v) in ...`) can have a label, a name and a `:` before it on the same line: `outer: for row in grid { ... }`. `break outer` and `continue outer`, with the label on the same line, leave or continue that loop from any loop inside it, running the `defer`s and dropping the values of every block they leave, as a plain `break` does on the way out. Without a label, `break` and `continue` take the innermost loop, as before. A label is seen by the `break` and `continue` in its loop's body, but not inside a closure, `group` or `defer` there, which cannot leave the loop at all; a label no loop around has, and a label a loop around already has, are E0208. Labels are local to the loop: two loops one after the other can both be `outer`.
+
+```limen
+fn find(grid: List[List[Int]], want: Int) -> Option[(Int, Int)] {
+    let mut found = None
+    rows: for i in 0..<grid.len() {
+        for j in 0..<grid[i].len() {
+            if grid[i][j] == want {
+                found = Some((i, j))
+                break rows
+            }
+        }
+    }
+    found
+}
+```
 - Only variables, fields, list or array elements, bytes of `Bytes` (`b[i] = 255`) and map entries, and paths through them such as `m[k].x` or `xs[i].tags[j]`, can be assigned (E0209). A byte of `Bytes` cannot be passed as `mut` (E0209): assign it instead.
 
 ### if let, while let and let ... else
@@ -1715,6 +1745,7 @@ fn main(root: Root) {
 | `Stdout` | `write(s)` | `()`, writes `s` |
 | `Stderr` | `print(s)`, `write(s)` | `()`, as `Stdout` does, to standard error: at once, never held in a group's order (section 10), after what stdout has buffered so far |
 | `Clock` | `now_ms()` | `Int`, milliseconds since the Unix epoch |
+| `Clock` | `now_ns()` | `Int`, nanoseconds since the Unix epoch: the same clock as `now_ms`, as finely as the system reads it (`clock_gettime`; in the playground, the browser's `performance` clock, which browsers round to tens of microseconds or more), for timing what takes less than a millisecond. It fits an `Int` until the year 2262 |
 | `Clock` | `sleep(ms)` | `()`, waits `ms` milliseconds (section 10); returns at once if `ms <= 0` |
 | `Clock` | `zone_data(name)` | `Result[Bytes, IoError]`: the TZif file of the zone `name` (`"Europe/Madrid"`) in the system's time zone database, and for `""` that of the local zone (no bytes when the system sets none). The `time` module's `zone` and `local_zone` are built on it, and are what a program calls |
 | `Clock` | `zone_name()` | `Str`: the local zone's name as the system gives it, `""` when it does not |
@@ -1826,7 +1857,7 @@ test "gives up after five seconds" (clock: virtual Clock) {
 ```
 
 - The clock is still a `Clock`, so the test passes it to the code under test as usual. `virtual` changes only where its time comes from, and is written only there, in a test's parameters. A `bench` is timed on the real clock and cannot take one (E0306).
-- The clock starts at 2026-01-01T00:00:00Z: `clock.now_ms()` is `1767225600000` when the test starts, every run.
+- The clock starts at 2026-01-01T00:00:00Z: `clock.now_ms()` is `1767225600000` when the test starts, every run, and `clock.now_ns()` is that times a million.
 - It does not move while any task of the test can go on. When every task is waiting (on `clock.sleep`, a `clock.after` arm, a group's deadline, a channel or a group), the clock jumps to the earliest timer and that timer rings: its sleep returns, its `select` arm is chosen or its group's deadline passes. Then the woken tasks run until every task is waiting again, and the next timer rings. So a test that sleeps for an hour finishes at once, and `now_ms` afterwards is exactly an hour later.
 - Timers ring one at a time, in a fixed order: the earliest first, and of two set for the same instant, the one set first (a `sleep(5000)` started before a `select` with `clock.after(5000)` returns first, so a message it then sends wins). The next timer, even one due at the same instant, rings only once every task is waiting again. The tasks of such a test take turns on one thread in the order they become ready, so the same test does the same thing every run.
 - Work does not take time: while a task computes, writes files or calls C, the clock stands still. The same holds for a task waiting on real I/O (a socket, stdin): no timer rings until it has its data, since only the outside world can wake it. A test cannot take `Net`, `Listen` or `Stdin`, so in practice its tasks only ever wait on each other and on timers.
@@ -1948,7 +1979,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0205 | assignment to something immutable |
 | E0206 | missing struct field, in a literal or in a struct pattern without `..`; a pattern for another module's struct that needs `..` |
 | E0207 | type unknown here |
-| E0208 | `break`/`continue` outside a loop |
+| E0208 | `break`/`continue` outside a loop, or with a label no loop around has |
 | E0209 | invalid assignment target |
 | E0210 | the alternatives of an or-pattern bind different names, or a name with different types |
 | E0211 | a tuple assignment whose right side is not a tuple of as many items |
@@ -2135,13 +2166,17 @@ pub fn norm(self: Point) -> Float {
 
 ```
 use json                  // json.lmn next to this file, a dependency, or the standard library
+use util/strings          // util/strings.lmn under the package's root, used as `strings`
+use text as t             // the standard library's text, used as `t`
 
 pub fn load(text: Str) -> Result[json.Value, Str] {
     json.parse(text)
 }
 ```
 
-- `use NAME` makes module `NAME` available in this file. It looks for `NAME.lmn` next to the file, then a dependency named `NAME` in the limen.toml of the package the file belongs to, then the standard library. A file never imports itself.
+- `use NAME` makes module `NAME` available in this file. It looks for `NAME.lmn` next to the file, then at the package's root, then a dependency named `NAME` in the limen.toml of the package the file belongs to, then the standard library. A file never imports itself.
+- A module can be in a subdirectory: `use util/strings` is `util/strings.lmn` from the package's root, the directory of the main file (for a dependency, of its own module), and nothing else: no dependency or standard library module has a `/` in its name. The file uses it by the last part of the path, `strings.shout(s)`. Inside `util/strings.lmn`, `use inner` finds `util/inner.lmn` beside it first, then `inner.lmn` at the root, so a module in a subdirectory reaches the root's modules with a plain `use`. The module's name in the program is its path, `util/strings.shout` in messages and in `limen caps`.
+- `use PATH as NAME` gives the module a name of the file's own: `use json as j` then `j.parse(text)`, and `use util/json as ujson` beside `use json`. The name is the file's alone; other files use the module by their own. Two `use` lines that give one name to two modules are E0407.
 - A standard library module's `use NAME` always means the standard library's `NAME`, so no file or dependency of the program changes what the standard library does. A program can then hold a module `NAME` of its own (a file or a dependency) and the standard library's at once: its own is `NAME`, and the standard library's is named `std/NAME` wherever the program shows names, in messages, in types (`std/url.Url`) and in `limen caps`. The two never meet: natively each module's functions have C names of their own.
 - A module is a file, and belongs to the package it was found in: each file's `use NAME` means the `NAME` that file finds, so two packages can each have a private module `util.lmn`, and a program's own `json.lmn` is not what `use json` means inside a dependency. When modules of one name meet in a program, the plain name is the program's own module's, else that of the package named so, and a package's other modules are named `PKG/NAME` wherever the program shows names (`fetch/util.T`). A file two packages share is one module.
 - Refer to a module's items as `NAME.item`: functions `json.parse(s)`, types `json.Value`, struct literals `json.Field { key, value }`, variants `json.Num(1.0)` and patterns `json.Num(x)`. A function can be used as a value: `let f = json.parse`.
@@ -2322,6 +2357,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `crypto` | `rand` (keys and nonces); trusted with the runtime's own helper, which calls OpenSSL as TLS does |
 | `protobuf` | nothing: pure; trusted with the runtime's own helper for a `Float`'s bits |
 | `metrics` | `clock`, for `instrument` alone, which times requests; trusted with the same helper for a `Float`'s bits, to keep one in an `Atomic` |
+| `trace` | `clock` (a span's times), `rand` (its ids) and `net` (`otlp_http`, `otlp_grpc` and a span's `request`); nothing trusted |
 
 A module missing from the list may take nothing. `limen caps FILE --all` shows what each std function takes. What stays trusted, and why:
 
@@ -2597,6 +2633,8 @@ fn main(root: Root) -> Result[(), IoError] {
 The handler is a plain function value, so it gets no capability unless a closure captures one.
 
 The `metrics` module (below) counts and times a list of routes and serves the result in the Prometheus format: `reg.instrument(clock, routes) + [reg.route()]`.
+
+The `trace` module (below) answers each request of a list of routes in a span that continues the trace the request came with: `tr.instrument(routes)`, or `tr.routes(...)` for handlers that take their span.
 
 A route pattern is a method, one space and a path (`"GET /todos/:id"`), or a path alone for any method. The path starts with `/`; in it `:name` matches one segment and `*name`, which must be last, matches the remaining segments joined with `/`, possibly none. `route` drops the query string, splits the path on `/`, ignores empty segments (so `/todos/` is `/todos`) and percent-decodes each one, answering 400 if an escape is malformed; literal segments are compared after decoding, and `..` is a segment like any other. Routes are tried in order and the first whose path and method match wins; a GET route also answers HEAD, and 405's `Allow` lists the methods of every route whose path matched, with HEAD when GET is there. The 404 and 405 bodies are plain text. A malformed pattern (no leading `/`, a method that is not a token, more than one space, `*name` before the end) panics in `on`, or in `route` for a tuple built by hand.
 
@@ -3341,6 +3379,87 @@ A backslash and a line break are escaped in help and in label values (`\\`, `\n`
 | `http_requests_in_flight` | a gauge of the requests being answered now |
 
 `route` is the pattern's path as it is written, `/todos/:id`, never the path a client sent, so the number of series is the program's to decide. `method` is the request's method, or `other` for one that is not GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS, CONNECT or TRACE, since a client can send any token. A handler that panics counts as status 500, which is what the server answers, and the panic goes on to the server as before. A request no route matches reaches no handler and is not counted; end the list with a route for `/*rest` to count those too. The time is the handler's: reading the request and writing the response are not in it. The three metrics are registered by the call, so measuring two lists into one registry panics: join the lists first. `http.Server` and `http.route` are unchanged, and a route that is not passed through `instrument`, such as the registry's own, is not measured.
+
+### trace
+
+Traces: spans that time the steps of a piece of work, from one service to the next, sent to an OpenTelemetry collector over OTLP. A span crosses services as a W3C `traceparent` header (Trace Context, level 1), and crosses tasks as any value does, captured by the closure the task runs.
+
+```
+use http
+use trace
+
+fn main(root: Root) -> Result[(), IoError] {
+    let tr = trace.tracer(root.clock, root.rand, "shop", [trace.text("service.version", "1.0.0")])
+    let net = root.net
+    let api = tr.routes([
+        trace.on("GET /buy/:item", |r, p, span| {
+            let item = p.get("item") ?? ""
+            span.set("shop.item", item)
+            let stock = span.request(net, "GET", "http://stock:8081/stock/{item}")    // a Client span, traceparent sent
+            span.run("reserve", |s| reserve(item))                                     // an Internal span under the request's
+            http.text(200, "ok\n")
+        }),
+    ])
+    let stop = root.signals.stop_requested()
+    let l = root.listen.on("0.0.0.0:8080")?
+    let _ = group g {
+        g.go(|| http.server(root.clock).serve_until(l, stop, |r| http.route(r, api)))
+        g.go(|| {
+            tr.export_until(trace.otlp_http(net, "http://otel-collector:4318"), stop, |e| root.stderr.print("traces: {e}"))
+            Ok(())
+        })
+    }
+    Ok(())
+}
+```
+
+| Item | Meaning |
+| --- | --- |
+| `tracer(clock, rand, service, resource: List[Attr] = [], max_pending = 2048) -> Tracer` | a tracer for the service `service`, its `service.name`, with more resource attributes; ids come from `rand`, and up to `max_pending` ended spans wait to be sent |
+| `testing(clock, service = "test", max_pending = 2048) -> Tracer` | a tracer for tests, which get no `Rand`: ids are counted up from 1 (trace `00000000000000000000000000000001`, span `0000000000000002`, ...), and every trace is sampled |
+| `tr.sample(ratio: Float) -> Tracer` | the tracer keeping about `ratio` (0 to 1) of the traces it starts; a ratio outside that panics |
+| `tr.start(name) -> Span`, `tr.start_as(kind, name)` | the first span of a new trace, of kind `Internal` or `kind` |
+| `tr.start_from(headers, name) -> Span` | a `Server` span continuing the trace in `headers`' `traceparent`, or a new trace when there is none or it does not read |
+| `tr.start_under(parent: Option[SpanContext], kind, name) -> Span` | the same from a context already read, as from a queued message's headers with `extract` |
+| `s.child(name) -> Span`, `s.child_as(kind, name)` | a span under `s`, in its trace |
+| `s.run(name, f: fn(Span) -> T) -> T` | `f` run in a child span, which ends when `f` returns, or as failed (`panicked`) when it panics, the panic going on |
+| `s.set(key, Str)`, `s.set_int(key, Int)`, `s.set_float(key, Float)`, `s.set_bool(key, Bool)`, `s.attr(a: Attr)` | set an attribute, in place of one with the same key |
+| `s.event(name, attributes: List[Attr] = [])` | something that happened now |
+| `s.fail(message)`, `s.error(e)`, `s.succeed()` | the span's status: failed with `message`; failed with `e.message()` and an `exception` event with `exception.message`, for any `Error`; succeeded. The last call wins; a span never told is `Unset` |
+| `s.rename(name)` | name the span again |
+| `s.end()` | end it now and hand it to its tracer; only the first `end`, of any copy, counts |
+| `s.context() -> SpanContext`, `s.trace_id() -> Str`, `s.span_id() -> Str` | its ids, in lowercase hex (32 and 16 digits), to log beside a message |
+| `s.recording() -> Bool` | whether it records: its trace is sampled and it has not ended |
+| `s.headers() -> List[http.Header]` | `traceparent`, and `tracestate` when the trace came with one, for a request or a call's metadata |
+| `text(key, Str)`, `int(key, Int)`, `float(key, Float)`, `bool(key, Bool)` | an `Attr`: `key` and a `Value`, `Text(Str)`, `Whole(Int)`, `Number(Float)` or `Flag(Bool)`; `value.show()` is it as text |
+| `trace.on(pattern, handler: fn(http.Request, http.Params, Span) -> http.Response) -> TracedRoute`, `tr.routes(List[TracedRoute]) -> List[http.Route]` | routes whose handlers are given the request's span (below) |
+| `tr.instrument(routes: List[http.Route]) -> List[http.Route]` | the same for handlers that do not take it |
+| `s.request(net, method, url, headers = [], body = "") -> Result[http.Response, IoError]` | `http.request` in a `Client` span under `s`, which sends its `traceparent` |
+| `tr.method(path, run: fn(mut grpc.ServerCall, Span) -> Result[(), grpc.Status]) -> grpc.Method`, `tr.unary(path, run: fn(Bytes, List[http.Header], Span) -> Result[Bytes, grpc.Status])` | `grpc.method` and `grpc.unary`, each call in a `Server` span (below) |
+| `s.rpc(path) -> Span`, `s.end_call(r: Result[T, grpc.Status])` | a `Client` span for a call of the gRPC method at `path`: send its `headers()` as the call's metadata, and end it with the call's result |
+| `s.call_bytes(client, path, req, metadata = []) -> Result[Bytes, grpc.Status]` | `client.call_bytes` in such a span |
+| `parse_traceparent(Str) -> Option[SpanContext]`, `ctx.traceparent() -> Str`, `extract(headers) -> Option[SpanContext]`, `inject(ctx) -> List[http.Header]` | the header read and written by hand, for a transport of one's own |
+| `tr.take(n = 1000000) -> List[SpanData]`, `tr.pending() -> Int`, `tr.dropped() -> Int` | up to `n` ended spans, in the order they ended, taken out of the tracer; how many wait; how many were dropped |
+| `tr.encode(spans) -> Bytes` | an OTLP `ExportTraceServiceRequest` holding `spans` (below) |
+| `otlp_http(net, endpoint = "http://localhost:4318", headers = []) -> Exporter`, `otlp_grpc(net, address = "localhost:4317", tls = false, metadata = []) -> Exporter`, `exporter(send: fn(Bytes) -> Result[(), IoError])` | where spans go: OTLP over HTTP or gRPC, or a function of one's own given each request's bytes |
+| `tr.flush(exp) -> Result[Int, IoError]` | send the ended spans, `batch_size()` (512) at a time, and say how many were sent |
+| `tr.export_until(exp, stop: Chan[()], failed: fn(IoError), every_ms = 5000)` | flush every `every_ms` milliseconds until `stop` closes, then once more; errors go to `failed` |
+
+**A span is shared.** Like a metric, a `Span` and a `Tracer` are structs of functions over state that copies share, not values that copy it: an attribute set through one copy of a span is seen by every copy, from any task, and `end` ends the span once, whichever copy calls it first. So a span is passed down to the functions that do the work, as a `Logger` is, and into the tasks they start by capturing it; there is no current span kept anywhere else. What a span records after it ended is ignored, as are its own `end`s after the first. A span holds its tracer, which holds the `Clock` its times come from and, in a closure, the `Rand` its ids come from, so `limen caps` shows a function given one as taking a `Clock`; a tracer reaches no socket until `flush` is handed an exporter, which the program makes from the `Net` it was granted.
+
+**Ids and sampling.** A trace id is 16 random bytes and a span id 8, from `Rand`, written as lowercase hex. `sample(ratio)` decides when a trace starts, with `Rand`, whether it is kept: a span continuing another service's trace follows that service's choice (the `traceparent`'s sampled flag), and children follow their parent. A span of a trace not kept still has ids and sends them, marked not sampled (`-00`), but records nothing and is never handed to the tracer, so its methods cost almost nothing.
+
+**`traceparent`.** `traceparent()` writes `00-TRACE_ID-SPAN_ID-01` (`-00` when not sampled). `parse_traceparent` reads it as Trace Context says: two hex digits of version, not `ff`; version `00` is exactly four parts, a later version may have more after the fourth; a trace id of 32 and a span id of 16 lowercase hex digits, not all zeros; two hex digits of flags, whose lowest bit is sampled. Spaces around it are ignored; anything else is `None`, and a span started from it begins a new trace. `tracestate` is not read, only passed on unchanged to the spans of the trace, and dropped when longer than 512 bytes.
+
+**Servers.** `tr.routes(routes)` returns the routes with each handler run in a span of kind `Server` started by `start_from` on the request's headers, named by the method and the route's pattern as written (`GET /todos/:id`, never the path a client sent), with `http.request.method`, `http.route` (the pattern's path), `url.path` (the path without its query) and `http.response.status_code`, failed (`status 503`) when the answer is a 5xx, and failed as `panicked`, with status code 500, when the handler panics, which the server answers with 500. A 4xx is the client's error and leaves the span's status unset, as OpenTelemetry's conventions have it. `tr.method` and `tr.unary` do the same for gRPC, the span named by the method's path without its first `/` (`helloworld.Greeter/SayHello`), with `rpc.system` (`grpc`), `rpc.service`, `rpc.method` and `rpc.grpc.status_code`, and failed with the status's message when the call ends with one other than OK, or `INTERNAL` (`panicked`) when the function panics.
+
+**Clients.** `s.request` is a `Client` span named by the method, with `http.request.method`, `url.full` and `http.response.status_code`, failed when the answer is a 4xx or 5xx (`status 404`), and as `error` when there is none; a `traceparent` or `tracestate` among `headers` is replaced by the span's. `s.rpc(path)` and `s.call_bytes` name a gRPC call's span and give it attributes as `method` does.
+
+**OTLP.** `encode` writes one `ResourceSpans` with the tracer's resource (`service.name`, then the other attributes, any `service.name` among them left out) and one `ScopeSpans`, its scope named `limen.trace`, holding the spans as opentelemetry-proto's `trace/v1` has them: ids as bytes, the times in nanoseconds (the clock's `now_ns`, as `SpanData`'s `start_ns`, `end_ns` and each `Event`'s `time_ns` hold them), the kind, the attributes and events, the dropped counts, the status (code and message), the `tracestate`, and the flags (sampled, and whether the parent is remote). `otlp_http` POSTs it as `application/x-protobuf` to `endpoint` + `/v1/traces` (or to `endpoint` as it is when it ends so), as `OTEL_EXPORTER_OTLP_ENDPOINT` names a collector, with `headers`; an answer that is not a 2xx is `Err(Failed("trace: POST URL answered STATUS"))`. `otlp_grpc` calls `opentelemetry.proto.collector.trace.v1.TraceService/Export` on `address`, over plain TCP (a collector inside a cluster) or TLS, opening a connection for each export so a collector that restarts costs nothing; a status other than OK is `Err(Failed("trace: export to ADDRESS: grpc: ..."))`. Either way a collector's partial success that rejected spans is `Err(Failed("trace: the collector rejected N spans: MESSAGE"))`, and an error on the way says where it was going (`trace: POST URL: ...`), a missing grant staying `Denied`.
+
+**Bounds.** A span keeps 128 attributes and 128 events at most (`max_attributes()`, `max_events()`), as OpenTelemetry's SDKs do, and counts the rest as dropped, which the export says. A tracer keeps `max_pending` ended spans; a span that ends while that many wait is dropped and counted (`dropped()`), so a collector that is down costs that much memory and no more. `flush` sends what is waiting in batches; a batch that fails is dropped, as the SDKs drop one, and its error returned, the spans after it waiting for the next flush.
+
+Left out for now: links between spans; and metrics and logs over OTLP.
 
 ### path
 

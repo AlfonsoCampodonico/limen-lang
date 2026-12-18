@@ -60,7 +60,7 @@ and stmt s =
   | SReturn e -> walk_opt e
   | SWhile (c, b) | SFor (_, _, c, b) | SForPat (_, c, b) -> walk c @ block b
   | SDefer b -> block b
-  | SBreak | SContinue | SLetElse _ | SWhileLet _ -> [] (* the last two are expanded when modules load *)
+  | SBreak | SContinue | SLetElse _ | SWhileLet _ | SLabelled _ | SBreakTo _ | SContinueTo _ -> [] (* the last two are expanded when modules load *)
 
 let item_exprs = function
   | IFn d -> (match d.fn_table with Some (_, c) -> walk c | None -> []) @ block d.fn_body

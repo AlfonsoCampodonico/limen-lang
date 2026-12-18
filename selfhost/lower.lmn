@@ -46,6 +46,9 @@ pub struct Ro {
     // checker's final substitution
     pub types: Map[Int, types.Ty],
     pub insts: Map[Int, List[(Str, types.Ty)]],
+    // the calls through a bound whose interface has a default method:
+    // that interface and its arguments, by id
+    pub defaults: Map[Int, (Str, List[types.Ty])],
     // `a?.b` whose rest is an Option already
     pub nested: Map[Int, Bool],
     pub subst: types.Subst,
@@ -477,7 +480,9 @@ pub fn iface_methods(ro: Ro, i: Str, args: List[types.Ty]) -> List[env.IfaceMeth
 // module M's `wmN_M_NAME` (`wsN_M_NAME` for the standard library's
 // `std/M`), N the length of M, so no two modules' names meet in C,
 // whatever underscores their names have. A package's module the program
-// shows as `P/M` is `wpK_N_P_M_NAME`, K the length of P.
+// shows as `P/M`, or a module in the program's directory P, is
+// `wpK_N_P_M_NAME`, K the length of P; directories `a/b` are written
+// `1a1b`, which no single name can be, since none starts with a digit.
 fn c_name(name: Str) -> Str {
     let safe = |s: Str| bytes(s.bytes().map(|ch| if (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) || ch == 95 { ch } else { 95 })).to_str()
     match name.index_of(".") {
@@ -488,7 +493,12 @@ fn c_name(name: Str) -> Str {
             match m.split("/") {
                 ["std", m] => "ws{m.len()}_{m}_{safe(rest)}",
                 [p, m] => "wp{p.len()}_{m.len()}_{safe(p)}_{m}_{safe(rest)}",
-                _ => "wm{m.len()}_{m}_{safe(rest)}",
+                [m] => "wm{m.len()}_{m}_{safe(rest)}",
+                parts => {
+                    let last = parts[parts.len() - 1]
+                    let p = parts.take(parts.len() - 1).map(|d| "{d.len()}{d}").join("")
+                    "wp{p.len()}_{last.len()}_{safe(p)}_{last}_{safe(rest)}"
+                },
             }
         },
     }
@@ -1317,12 +1327,37 @@ fn lower_place(mut self: Lx, e: ast.Expr, later: List[ast.Expr]) -> (ir.Var, Lis
 fn mk_dyn(mut self: Lx, t: types.Ty, i: Str, args: List[types.Ty], a: ir.Atom) -> ir.Atom {
     let mut entries: List[ir.DynEntry] = []
     for m in iface_methods(self.ro, i, args) {
-        let f = self.method_fn(t, m.name, m.params)
+        let f = if !self.own_method(t, m.name) && self.ro.fns.contains(i + "$" + m.name) {
+            self.default_fn(t, i, args, m.name)
+        } else {
+            self.method_fn(t, m.name, m.params)
+        }
         entries.push(ir.DynEntry { fname: f, params: m.params, ret: m.ret })
     }
     // the vtable is per interface and arguments
     let key = if args.is_empty() { i } else { show(TDyn(i, args)) }
     self.tmp(TDyn(i, args), MkDyn(t, key, a, entries))
+}
+
+// Does `t` have a method `m` of its own, written or built in?
+fn own_method(self: Lx, t: types.Ty, m: Str) -> Bool {
+    let written = match t {
+        TNamed(n, _) => self.ro.fns.contains(n + "::" + m),
+        _ => false,
+    }
+    written || builtins.names(t).contains(m)
+}
+
+// Interface `i`'s default method `m` for type `t`: `I$m` with `Self` = t.
+fn default_fn(mut self: Lx, t: types.Ty, i: Str, args: List[types.Ty], m: Str) -> Str {
+    let gen = self.ro.iface_gen.get(i) ?? []
+    let mut targs = [("Self", t)]
+    if gen.len() == args.len() {
+        for (k, g) in gen.with_index() {
+            targs.push((g, args[k]))
+        }
+    }
+    self.instance(i + "$" + m, targs)
 }
 
 // The function that is method `m` of type `t`, receiver first.
@@ -1848,6 +1883,15 @@ fn lower_method(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args: List
         let x = self.lower(recv)
         return self.tmp(ty, Call(c, [x]))
     }
+    match self.ro.defaults.get(e.id) {
+        Some((i, bargs)) if !self.own_method(rt, name) => {
+            // through a bound whose interface has a default, on a type
+            // without its own
+            let c = self.default_fn(rt, i, bargs.map(|b| self.ro.subst.zonk(self.cur.genv, b)), name)
+            return self.call(c, [recv] + args, ty)
+        },
+        _ => {},
+    }
     match rt {
         TNamed(n, _) if self.ro.fns.contains(n + "::" + name) => {
             // a method on a user type: a call with the receiver first
@@ -2310,6 +2354,7 @@ fn lower_stmt(mut self: Lx, s: ast.Stmt) {
     }
     match s.desc {
         SLetPat(..) | SForPat(..) | SLetElse(..) | SWhileLet(..) => panic("destructuring is expanded when modules load"),
+        SLabelled(..) | SBreakTo(..) | SContinueTo(..) => panic("labels are expanded when modules load"),
         SLet(m, n, _, _, e) => {
             let pure = !m && match e.desc {
                 EClosure(..) => self.pure_closure_peek(e),
@@ -2526,7 +2571,7 @@ pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item]
             ctors[v] = first_owner[v]
         }
     }
-    let ro = Ro { lines, profile, fns, structs, enums, ctors, types: st.types, insts: st.insts, nested: st.nested, subst: st.subst, ifaces: cx.ifaces, iface_gen: cx.iface_gen }
+    let ro = Ro { lines, profile, fns, structs, enums, ctors, types: st.types, insts: st.insts, defaults: st.defaults, nested: st.nested, subst: st.subst, ifaces: cx.ifaces, iface_gen: cx.iface_gen }
     let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", used: map(), vars: 0, guards: 0, cur: new_frame([], TUnit), parents: [], pure_fns: [] }
     let field = |p: ast.Param| match p.ty.desc {
         TyName("Fs", _) => "fs",

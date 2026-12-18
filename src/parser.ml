@@ -967,12 +967,24 @@ and parse_stmt st =
     let e = parse_expr_ns st in
     let b = parse_block st in
     mks (SFor (n, nsp, e, b)) (merge sp b.bspan)
-  | KW "break" -> skip st; mks SBreak sp
+  | IDENT l when sym_is (next st) ":" && (match tok_at st (st.pos + 2) with KW ("while" | "for") -> true | _ -> false) ->
+    (* `outer: for x in xs { ... }`: a label names the loop for `break outer` *)
+    skip st;
+    skip st;
+    let s = parse_stmt st in
+    mks (SLabelled (l, sp, s)) (merge sp s.sspan)
+  | KW ("break" | "continue" as w) ->
+    skip st;
+    let nt = peek st in
+    (match nt.tok with
+     | IDENT l when not nt.nl ->
+       skip st;
+       mks (if w = "break" then SBreakTo (l, nt.span) else SContinueTo (l, nt.span)) (merge sp nt.span)
+     | _ -> mks (if w = "break" then SBreak else SContinue) sp)
   | KW "yield" ->
     skip st;
     let e = parse_expr st in
     mks (SYield e) (merge sp e.espan)
-  | KW "continue" -> skip st; mks SContinue sp
   | KW "defer" ->
     skip st;
     if is_sym st "{" then
@@ -1517,6 +1529,7 @@ let parse_item st =
     let gen = parse_generics st in
     need_sym st "{";
     let mut_self = ref [] in
+    let bodies = ref [] in
     let methods =
       comma_list st "}" (fun st ->
           ignore (apply_attrs st PIfaceMethod (parse_attrs st));
@@ -1540,9 +1553,11 @@ let parse_item st =
             else (need_sym st ")"; [])
           in
           let ret = if accept_sym st "->" then Some (parse_type st) else None in
+          (* a default: `fn describe(self) -> Str { ... }` *)
+          if is_sym st "{" then bodies := (m, parse_block st) :: !bodies;
           (m, msp, params, ret))
     in
-    IIface { if_name = name; if_span = nsp; if_gen = gen; if_methods = methods; if_mut_self = List.rev !mut_self; if_pub = false; if_deprecated = None }
+    IIface { if_name = name; if_span = nsp; if_gen = gen; if_methods = methods; if_mut_self = List.rev !mut_self; if_pub = false; if_deprecated = None; if_bodies = List.rev !bodies }
   | IDENT "type" when (match next st with IDENT _ -> true | _ -> false) ->
     (* `type` is a word only here, so it stays usable as a name elsewhere *)
     skip st;
@@ -1677,7 +1692,18 @@ let parse_file file src : file =
     if is_kw st "use" then begin
       skip st;
       let m, msp = expect_ident st in
-      uses := (m, msp) :: !uses
+      (* `use util/strings`: a module in a subdirectory of the package *)
+      let rec path m (msp : Span.t) =
+        if is_sym st "/" && (not (cur_nl st)) && (match next st with IDENT _ -> true | _ -> false) then begin
+          skip st;
+          let p, psp = expect_ident st in
+          path (m ^ "/" ^ p) (Span.merge msp psp)
+        end
+        else (m, msp)
+      in
+      let m, msp = path m msp in
+      let alias = if (match cur st with IDENT "as" -> true | _ -> false) && not (cur_nl st) then (skip st; Some (fst (expect_ident st))) else None in
+      uses := { u_path = m; u_as = alias; u_span = msp } :: !uses
     end
     else if is_kw st "pub" then begin
       skip st;
