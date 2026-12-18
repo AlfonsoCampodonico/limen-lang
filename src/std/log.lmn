@@ -1,5 +1,6 @@
 // Leveled logging: one line per message, as text or as JSON, to the
-// Stdout or Stderr the Logger holds, with key-value fields. A Logger is a
+// Stdout or Stderr the Logger holds, to a file, or to a function of the
+// program's own, with key-value fields. A Logger is a
 // value: each method returns a new one, so a part of the program can add
 // its own fields without changing anyone else's.
 //
@@ -11,6 +12,17 @@
 // A field's value is text (`field`), a whole number (`int`), a number
 // (`float`) or a truth value (`bool`); in JSON the last three are written
 // as JSON numbers and booleans, not as strings.
+//
+// A Logger can write somewhere other than Stdout and Stderr: `to_file`
+// appends its lines to a file, `to` hands each line to a function (a test's
+// list, a socket), and `to_records` hands over each message as a `Record`,
+// its level, message and fields apart, for a destination that keeps them
+// apart, such as OTLP (the `otlp` module). `tee` sends each record to a
+// second destination as well, so a service can write its lines to Stderr
+// for `kubectl logs` and send them to a collector:
+//
+//     let logs = otlp.logs(root.clock)
+//     let l = log.to_stderr(root.stderr).json().with_clock(root.clock).tee(logs.sink())
 //
 // Lines get a timestamp only from a Logger given a Clock (`with_clock`), so
 // code that logs without one stays free of the time. `format_line` builds a
@@ -52,6 +64,29 @@ pub enum Format {
 enum Sink {
     ToStdout(Stdout),
     ToStderr(Stderr),
+    // each line, without its newline
+    ToLines(fn(Str)),
+    // each message, its parts apart
+    ToRecords(fn(Record)),
+}
+
+// One message as a Logger hands it to `to_records` and `tee`: when it was
+// logged (epoch milliseconds, from the Logger's Clock if it has one), its
+// level, the message and the fields, in the order they were added.
+pub struct Record {
+    pub time: Option[Int],
+    pub level: Level,
+    pub msg: Str,
+    pub fields: List[Field],
+}
+
+// A field of a record. `value` is the field's value as text; `bare` says it
+// was given as a number or a truth value (`int`, `float`, `bool`), which
+// JSON writes without quotes.
+pub struct Field {
+    pub key: Str,
+    pub value: Str,
+    pub bare: Bool,
 }
 
 // A logger: where it writes, the least level it writes, the format, the
@@ -70,17 +105,86 @@ pub struct Logger {
     // where the least level is read from at each line, for a Logger made
     // with `level_from`; `min` otherwise
     live: Option[fn() -> Level],
+    // more destinations each message goes to, as a record
+    also: List[fn(Record)],
 }
 
 // A logger writing text lines of level Info and above to `out`.
 pub fn to_stdout(out: Stdout) -> Logger {
-    Logger { sink: ToStdout(out), min: Info, format: Text, fields: [], clock: None, bare: [], live: None }
+    new_logger(ToStdout(out))
+}
+
+fn new_logger(sink: Sink) -> Logger {
+    Logger { sink, min: Info, format: Text, fields: [], clock: None, bare: [], live: None, also: [] }
 }
 
 // A logger writing text lines of level Info and above to `err`, where logs
 // usually go, apart from a program's output.
 pub fn to_stderr(err: Stderr) -> Logger {
-    Logger { sink: ToStderr(err), min: Info, format: Text, fields: [], clock: None, bare: [], live: None }
+    new_logger(ToStderr(err))
+}
+
+// A logger handing each line it writes, without its newline, to `write`:
+// a list a test reads, a socket, a pipe. `write` is called in the task that
+// logs, so lines from many tasks can come at once; a `write` that must not
+// be called by two tasks at once should go through a channel.
+//
+//     let lines: Shared[List[Str]] = shared([])
+//     let l = log.to(|line| { let _ = lines.update(|ls| ls + [line]) })
+pub fn to(write: fn(Str)) -> Logger {
+    new_logger(ToLines(write))
+}
+
+// A logger appending each line, with its newline, to the file `path` that
+// `fs` reaches. The file is opened for each line, so it can be moved away
+// and a new one starts (as logrotate does), and a line that cannot be
+// written is lost rather than stopping the program.
+pub fn to_file(fs: Fs, path: Str) -> Logger {
+    new_logger(ToLines(|line| { let _ = fs.append(path, line + "\n") }))
+}
+
+// A logger handing each message to `take` as a `Record`, its level, message
+// and fields apart, rather than as a line: for a destination with fields of
+// its own, such as OTLP's log records. The Logger's format is not used.
+pub fn to_records(take: fn(Record)) -> Logger {
+    new_logger(ToRecords(take))
+}
+
+// The logger sending each message it writes to `take` as well, as a
+// `Record`, after writing it where it writes: lines to Stderr and records
+// to a collector, say. Only the messages the logger writes, at its level,
+// are sent.
+pub fn tee(self: Logger, take: fn(Record)) -> Logger {
+    { self with also: self.also + [take] }
+}
+
+// The line a Logger writing `format` would write for the record, without
+// its newline.
+pub fn line(self: Record, format: Format) -> Str {
+    let mut fields: List[(Str, Str)] = []
+    let mut bare: List[Int] = []
+    for (i, f) in self.fields.with_index() {
+        if f.bare {
+            bare.push(i)
+        }
+        fields.push((f.key, f.value))
+    }
+    build_line(format, self.time, self.level, self.msg, fields, bare)
+}
+
+// The record a Logger would hand over for `msg` at `level`, with `time`
+// (epoch milliseconds) if given.
+pub fn record(self: Logger, time: Option[Int], level: Level, msg: Str) -> Record {
+    let mut fields: List[Field] = []
+    let mut next = 0
+    for (i, (k, v)) in self.fields.with_index() {
+        let bare = next < self.bare.len() && self.bare[next] == i
+        if bare {
+            next = next + 1
+        }
+        fields.push(Field { key: k, value: v, bare })
+    }
+    Record { time, level, msg, fields }
 }
 
 // The logger writing only messages of level `min` and above, whatever a
@@ -229,10 +333,17 @@ pub fn log(self: Logger, level: Level, msg: Str) {
         Some(c) => Some(c.now_ms()),
         None => None,
     }
-    let line = self.render(time, level, msg)
     match self.sink {
-        ToStdout(out) => out.print(line),
-        ToStderr(err) => err.print(line),
+        ToStdout(out) => out.print(self.render(time, level, msg)),
+        ToStderr(err) => err.print(self.render(time, level, msg)),
+        ToLines(write) => write(self.render(time, level, msg)),
+        ToRecords(take) => take(self.record(time, level, msg)),
+    }
+    if !self.also.is_empty() {
+        let r = self.record(time, level, msg)
+        for take in self.also {
+            take(r)
+        }
     }
 }
 

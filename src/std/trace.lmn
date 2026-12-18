@@ -30,6 +30,15 @@
 // while it is full are dropped and counted (`dropped`), so a collector that
 // is down costs memory up to that bound and no more.
 //
+// A span can also point at spans of other traces, or of its own, that it
+// follows from without being their child (`link`): the message a consumer
+// handles, or each of the requests a batch job gathered, as OpenTelemetry's
+// links do.
+//
+// A Logger given a span (`span.logger(l)`) writes the span's `trace_id` and
+// `span_id` with each line, so a log line and its trace can be found from
+// each other.
+//
 // Times are the Clock's `now_ns`, nanoseconds since the Unix epoch, as
 // OTLP sends them. A Tracer holds the Clock and, in a closure, the Rand
 // its ids come from, so a function given one can read the time and draw
@@ -38,6 +47,7 @@
 use grpc
 use hex
 use http
+use log
 use protobuf
 
 // ---------- values ----------
@@ -124,6 +134,13 @@ pub struct SpanContext {
     pub state: Str,
 }
 
+// A pointer from a span to another span, of another trace or of its own,
+// that it is related to without being its child, with attributes saying how.
+pub struct Link {
+    pub ctx: SpanContext,
+    pub attributes: List[Attr],
+}
+
 // A span that has ended, as the tracer keeps it until it is sent. The ids
 // are hex; `parent_id` is `""` for the first span of a trace, and
 // `remote_parent` says whether the parent is another service's.
@@ -142,6 +159,8 @@ pub struct SpanData {
     pub status: Status,
     pub dropped_attributes: Int,
     pub dropped_events: Int,
+    pub links: List[Link],
+    pub dropped_links: Int,
 }
 
 // The most attributes and events a span keeps, as OpenTelemetry's SDKs
@@ -151,6 +170,10 @@ pub fn max_attributes() -> Int {
 }
 
 pub fn max_events() -> Int {
+    128
+}
+
+pub fn max_links() -> Int {
     128
 }
 
@@ -314,6 +337,19 @@ pub fn service(self: Tracer) -> Str {
     self.service
 }
 
+// The tracer's resource, as `encode` sends it: `service.name` first, then
+// its other attributes. `otlp.resource_of` gives the same to metrics and
+// logs, so all three are filed under one service.
+pub fn resource(self: Tracer) -> List[Attr] {
+    [text("service.name", self.service)] + self.resource.filter(|a| a.key != "service.name")
+}
+
+// The span's trace and its own id as an exemplar's labels, for a metric
+// updated while the span runs: `took.observe_exemplar(secs, span.exemplar())`.
+pub fn exemplar(self: Span) -> List[(Str, Str)] {
+    [("trace_id", self.ctx.trace_id), ("span_id", self.ctx.span_id)]
+}
+
 // Ended spans waiting to be sent.
 pub fn pending(self: Tracer) -> Int {
     (self.counts)().0
@@ -340,6 +376,12 @@ struct Draft {
     status: Status,
     dropped_attributes: Int,
     dropped_events: Int,
+    links: List[Link],
+    dropped_links: Int,
+}
+
+fn blank_draft(name: Str) -> Draft {
+    Draft { name, attributes: [], events: [], status: Unset, dropped_attributes: 0, dropped_events: 0, links: [], dropped_links: 0 }
 }
 
 // One step of a trace, from `start` to `end`. Its methods record nothing on
@@ -362,7 +404,7 @@ pub struct Span {
 fn new_span(t: Tracer, name: Str, kind: Kind, ctx: SpanContext, parent_id: Str, remote_parent: Bool) -> Span {
     let start_ns = t.clock.now_ns()
     if !ctx.sampled {
-        let blank = Draft { name, attributes: [], events: [], status: Unset, dropped_attributes: 0, dropped_events: 0 }
+        let blank = blank_draft(name)
         return Span {
             ctx,
             parent_id,
@@ -375,7 +417,7 @@ fn new_span(t: Tracer, name: Str, kind: Kind, ctx: SpanContext, parent_id: Str, 
             ended: || true,
         }
     }
-    let draft: Shared[Draft] = shared(Draft { name, attributes: [], events: [], status: Unset, dropped_attributes: 0, dropped_events: 0 })
+    let draft: Shared[Draft] = shared(blank_draft(name))
     let done = atomic(0)
     Span {
         ctx,
@@ -529,6 +571,49 @@ pub fn event(self: Span, name: Str, attributes: List[Attr] = []) {
     })
 }
 
+// Link the span to the span `ctx` names, with attributes saying how they
+// are related: the span of the message this one handles, say, or one of the
+// requests a batch gathered. Links past `max_links()` are dropped and
+// counted.
+//
+//     let s = tr.start_as(trace.Consumer, "process batch")
+//     for m in batch {
+//         match trace.extract(m.headers) {
+//             Some(ctx) => s.link(ctx),
+//             None => {},
+//         }
+//     }
+pub fn link(self: Span, ctx: SpanContext, attributes: List[Attr] = []) {
+    let l = Link { ctx, attributes }
+    let _ = (self.change)(|d| {
+        if d.links.len() >= max_links() {
+            { d with dropped_links: d.dropped_links + 1 }
+        } else {
+            { d with links: d.links + [l] }
+        }
+    })
+}
+
+// A span of kind `kind` starting a new trace, linked to the spans `links`
+// name: the trace of a job that gathers work from many others, or of a
+// message handled long after it was sent, which is a trace of its own but
+// points at the ones it came from.
+pub fn start_linked(self: Tracer, kind: Kind, name: Str, links: List[SpanContext]) -> Span {
+    let s = self.start_as(kind, name)
+    for ctx in links {
+        s.link(ctx)
+    }
+    s
+}
+
+// `l` with the span's `trace_id` and `span_id` as fields, so each line it
+// writes can be found from the trace and the trace from the line. A span of
+// a trace that is not sampled still has its ids, and they are written: the
+// next service may sample it.
+pub fn logger(self: Span, l: log.Logger) -> log.Logger {
+    l.field("trace_id", self.ctx.trace_id).field("span_id", self.ctx.span_id)
+}
+
 // Mark the span failed, with what went wrong. The last of `fail` and
 // `succeed` wins.
 pub fn fail(self: Span, message: Str) {
@@ -573,6 +658,8 @@ pub fn end(self: Span) {
         status: d.status,
         dropped_attributes: d.dropped_attributes,
         dropped_events: d.dropped_events,
+        links: d.links,
+        dropped_links: d.dropped_links,
     })
 }
 
@@ -797,8 +884,18 @@ struct WireSpan {
     dropped_attributes_count: Int @field(10),
     events: List[WireEvent] @field(11),
     dropped_events_count: Int @field(12),
+    links: List[WireLink] @field(13),
+    dropped_links_count: Int @field(14),
     status: WireStatus @field(15),
     flags: UInt32 @field(16, fixed),
+}
+
+struct WireLink {
+    trace_id: Bytes @field(1),
+    span_id: Bytes @field(2),
+    trace_state: Str @field(3),
+    attributes: List[KeyValue] @field(4),
+    flags: UInt32 @field(6, fixed),
 }
 
 struct WireEvent {
@@ -886,6 +983,16 @@ fn wire_span(d: SpanData) -> WireSpan {
         dropped_attributes_count: d.dropped_attributes,
         events: d.events.map(|e| WireEvent { time_unix_nano: e.time_ns, name: e.name, attributes: e.attributes.map(key_value) }),
         dropped_events_count: d.dropped_events,
+        links: d.links.map(|l| WireLink {
+            trace_id: id_bytes(l.ctx.trace_id),
+            span_id: id_bytes(l.ctx.span_id),
+            trace_state: l.ctx.state,
+            attributes: l.attributes.map(key_value),
+            // the linked span's trace flags (sampled); whether it is remote
+            // is not known
+            flags: (if l.ctx.sampled { 1 } else { 0 }).to_uint32(),
+        }),
+        dropped_links_count: d.dropped_links,
         status: WireStatus { message, code },
         flags: flags.to_uint32(),
     }
@@ -900,7 +1007,7 @@ pub fn scope_name() -> Str {
 // resource (`service.name` first, then its other attributes) and this
 // module's scope: the body `flush` sends.
 pub fn encode(self: Tracer, spans: List[SpanData]) -> Bytes {
-    let resource = Resource { attributes: ([text("service.name", self.service)] + self.resource.filter(|a| a.key != "service.name")).map(key_value) }
+    let resource = Resource { attributes: self.resource().map(key_value) }
     let req = ExportRequest {
         resource_spans: [ResourceSpans { resource, scope_spans: [ScopeSpans { scope: Scope { name: scope_name() }, spans: spans.map(wire_span) }] }],
     }

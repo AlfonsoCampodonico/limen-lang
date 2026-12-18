@@ -1,0 +1,20 @@
+// Refined types: literals out of range inside constructors and tuples, a
+// plain value in one, and a method that takes the name of its base's.
+type Port = Int where 1..=65535
+
+fn abs(self: Port) -> Port {
+    self
+}
+
+fn pick() -> Option[Port] {
+    Some(0)
+}
+
+fn main(root: Root) {
+    let a: Option[Port] = Some(70000)
+    let b: Result[Port, Str] = Ok(-1)
+    let c: List[Option[Port]] = [Some(0)]
+    let d: (Port, Str) = (0, "x")
+    let n = 5
+    let e: Option[Port] = Some(n)
+}

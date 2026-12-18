@@ -23,6 +23,7 @@ use parser
 use paths
 use phases
 use rename
+use walk
 
 // A loaded program, or why it could not be loaded.
 pub struct Program {
@@ -217,7 +218,7 @@ fn examples(src: Str, items: List[ast.Item], mut next: Int) -> Result[List[ast.I
                 },
             }
             let sp = ast.Span { file: 0, lo: tick, hi: tick + 3 }
-            let d = ast.FnDecl { name: "example#{out.len() + 1}", span: sp, generics: [], params: [], ret: None, body, test: Some(name), bench: false, virtual: false, table: None, forall: [], public: false, bounds: [], foreign: None, deprecated: None, convert: None }
+            let d = ast.FnDecl { name: "example#{out.len() + 1}", span: sp, generics: [], params: [], ret: None, body, test: Some(name), bench: false, virtual: false, table: None, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, convert: None }
             out.push(ids.item(IFn(d), mut next))
         }
         k = j + 1
@@ -320,6 +321,34 @@ fn property_uses(f: ast.File) -> List[ast.Use] {
     uses
 }
 
+// The name a module that declares a refined type with a pattern gives the
+// standard library's regex module, which its `from` calls: one no program
+// can write, so it never meets the module's own names.
+pub fn regex_use() -> Str {
+    "regex$"
+}
+
+// A module that declares a refined type with a pattern uses the standard
+// library's regex module, under `regex_use()`, for the type's `from`.
+fn with_regex(items: List[ast.Item], uses: List[ast.Use]) -> List[ast.Use] {
+    let mut span: Option[ast.Span] = None
+    for i in items {
+        match i {
+            IType(a) if span.is_none() => match a.refine {
+                Some(r) if r.pattern.is_some() => {
+                    span = Some(r.span)
+                },
+                _ => {},
+            },
+            _ => {},
+        }
+    }
+    match span {
+        Some(sp) if !uses.any(|u| u.alias == Some(regex_use())) => uses + [ast.Use { path: "regex", alias: Some(regex_use()), span: sp }],
+        _ => uses,
+    }
+}
+
 fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer]) -> Program {
     let t0 = phases.now(tm)
     let mut files = [diag.Source { path, text }]
@@ -406,7 +435,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
         },
     }
     let (main_root, main_dir) = main_place(fs, place, path, f.items)
-    let main = rename.new_module("", path, 0, f.items, property_uses(f), main_root, main_dir, None, false)
+    let main = rename.new_module("", path, 0, f.items, with_regex(f.items, property_uses(f)), main_root, main_dir, None, false)
     let start = Loading { mods: map(), resolved: map(), files, next_id, errors: [], warnings: [], warned: [], inputs, parsed: 1 }
     let loading = match visit(fs, std, setup, start, main) {
         Ok(l) => l,
@@ -435,7 +464,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
         for c in calls {
             inputs.push(Embed(m.path, dirs, c))
         }
-        let cx = rename.Context { module: m, mods: view(m, named, loading.resolved), own: rename.own_items(m.items), gens: [], found: embeds.found(calls), trusted }
+        let cx = rename.Context { module: m, mods: view(m, named, loading.resolved), own: rename.own_items(m.items), gens: [], found: embeds.found(calls), trusted, olds: [] }
         for i in m.items {
             let (copies, after) = expand_table(st, src, i)
             st = after
@@ -790,7 +819,7 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
                 let package = if from_dep { Some(path) } else if std_file { None } else { m.package }
                 let root = if std_file { "" } else if from_dep { paths.dirname(p) } else { m.root }
                 let dir = if std_file || from_dep { "" } else { paths.dirname(rel) }
-                let module = rename.new_module(rel, p, file, items, f.uses, root, if dir == "." { "" } else { dir }, package, from_dep)
+                let module = rename.new_module(rel, p, file, items, with_regex(items, f.uses), root, if dir == "." { "" } else { dir }, package, from_dep)
                 l.mods[key] = module
                 l.next_id = next_id
                 l.parsed = l.parsed + 1
@@ -847,7 +876,7 @@ fn defaults(f: ast.IfaceDecl) -> List[ast.Item] {
                 let named = |n: Str| ast.TyExpr { desc: TyName(n, []), span: m.span }
                 let this = ast.Param { name: "self", span: m.span, ty: named("Self"), default: None, mutable: f.mut_self.contains(m.name) }
                 let bound = ast.Bound { name: "Self", ifaces: [ast.TyExpr { desc: TyName(f.name, f.generics.map(named)), span: m.span }] }
-                out.push(IFn(ast.FnDecl { name: f.name + "$" + m.name, span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, virtual: false, table: None, forall: [], public: f.public, bounds: [bound], foreign: None, deprecated: None, convert: None }))
+                out.push(IFn(ast.FnDecl { name: f.name + "$" + m.name, span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, virtual: false, table: None, forall: [], contracts: [], public: f.public, bounds: [bound], foreign: None, deprecated: None, convert: None }))
             },
             None => {},
         }
@@ -891,12 +920,24 @@ fn refined_fns(a: ast.AliasDecl, r: ast.Refine) -> List[ast.Item] {
     let msg = e(EStr([SPLit("expected " + range + ", found "), SPExpr(measured)]))
     let let_r = ast.Stmt { desc: SLet(false, "r", sp, Some(self_ty), e(ECall(e(EVar("#refine")), [v]))), span: sp }
     let ok = e(EBlock(ast.Block { stmts: [let_r], tail: Some(e(ECall(e(EVar("Ok")), [e(EVar("r"))]))), span: sp }))
-    let body = ast.Block { stmts: [], tail: Some(e(EIf(cond, ast.Block { stmts: [], tail: Some(ok), span: sp }, Some(e(ECall(e(EVar("Err")), [msg])))))), span: sp }
+    let block = |x: ast.Expr| ast.Block { stmts: [], tail: Some(x), span: sp }
+    let fail = |m: ast.Expr| e(ECall(e(EVar("Err")), [m]))
+    // a pattern: `regex.must(p).matches(v)`, through the module's own name
+    // for regex, `regex_use()`
+    let ok = match r.pattern {
+        None => ok,
+        Some((p, _)) => {
+            let re = e(EMethod(e(EVar(regex_use())), "must", sp, [e(EStr(if p == "" { [] } else { [SPLit(p)] }))]))
+            let pmsg = e(EStr([SPLit("expected a string that matches `" + p + "`")]))
+            e(EIf(e(EMethod(re, "matches", sp, [v])), block(ok), Some(fail(pmsg))))
+        },
+    }
+    let body = if conds.is_empty() { block(ok) } else { block(e(EIf(cond, block(ok), Some(fail(msg))))) }
     let fn_item = |name: Str, p: Str, pty: ast.TyExpr, ret: ast.TyExpr, b: ast.Block, conv: Str| IFn(ast.FnDecl {
         name: a.name + "$" + name, span: a.span, generics: [],
         params: [ast.Param { name: p, span: sp, ty: pty, default: None, mutable: false }],
         ret: Some(ret), body: b, test: None, bench: false, virtual: false, table: None, public: true, bounds: [],
-        foreign: None, deprecated: None, convert: Some((conv, sp)), forall: [],
+        foreign: None, deprecated: None, convert: Some((conv, sp)), forall: [], contracts: [],
     })
     [
         fn_item("from", "v", a.body, ast.TyExpr { desc: TyName("Result", [self_ty, named("Str")]), span: sp }, body, "decode"),
@@ -957,7 +998,7 @@ fn property(d: ast.FnDecl) -> ast.FnDecl {
     let fail = ast.Block { stmts: [ast.Stmt { desc: SExpr(panic), span: sp }], tail: None, span: sp }
     let differs = made(EBin(Ne, made(EVar(said), sp), made(EStr([]), sp)), sp)
     let run = [ast.Stmt { desc: SLet(false, said, sp, None, check), span: sp }, ast.Stmt { desc: SExpr(made(EIf(differs, fail, None), sp)), span: sp }]
-    { d with params, forall: [], body: ast.Block { stmts: run, tail: None, span: b.span } }
+    { d with params, forall: [], contracts: [], body: ast.Block { stmts: run, tail: None, span: b.span } }
 }
 
 fn is_rand(t: ast.TyExpr) -> Bool {
@@ -983,12 +1024,239 @@ fn made(desc: ast.ExprDesc, span: ast.Span) -> ast.Expr {
     ast.Expr { desc, span, id: 0 }
 }
 
+// Contracts (SPEC 4). `fn f(ps) -> R requires c1 ensures c2 { body }`
+// becomes `f$requires` (the message of the first `requires` that fails, or
+// ""), `f$ensures` (the same for `ensures`, given `result` and `old$m`, the
+// value on entry of each `mut` parameter `m` an `old(...)` reads), `f$body`
+// (the body), `f$post` (the body, or with an `ensures` a call of `f$body`
+// checked by `f$ensures`) and `f` (with a `requires`, `f$post` checked by
+// `f$requires`; else `f$post` itself). Lower checks a direct call's
+// `requires` where it is made and calls `f$post`. Renaming reads `old(e)`
+// as `{ let m = old$m; e }`. As src/modules.ml's `contracts` does; the
+// caller numbers the new expressions.
+fn contracts(mut st: rename.State, src: Str, d: ast.FnDecl) -> List[ast.Item] {
+    let sp = d.span
+    let reqs = d.contracts.filter(|c| !c.0).map(|c| c.1)
+    let enss = d.contracts.filter(|c| c.0).map(|c| c.1)
+    let method = !d.params.is_empty() && d.params[0].name == "self"
+    let muts = d.params.filter(|p| p.mutable).map(|p| p.name)
+    // what a condition may not do
+    for c in d.contracts {
+        for x in walk.expr(c.1) {
+            match x.desc {
+                ETry(..) => st.errors.push(diag.error("E0142", x.span, "a contract cannot use `?`: a condition is a `Bool`").note("match on the value instead, or test it with `is_ok()` or `is_some()`")),
+                EMut(_) => st.errors.push(diag.error("E0142", x.span, "a contract cannot pass a `mut` place: a condition only computes")),
+                EGroup(..) | ESelect(_) => st.errors.push(diag.error("E0142", x.span, "a contract cannot run tasks: a condition only computes")),
+                _ => {},
+            }
+        }
+    }
+    for c in reqs {
+        for x in walk.expr(c) {
+            if is_old(x) {
+                st.errors.push(diag.error("E0143", x.span, "`old` is only for an `ensures`: a `requires` is checked on entry, when nothing has changed"))
+            }
+        }
+    }
+    // each `old(e)` must read a `mut` parameter, and hold no other `old`
+    let mut olds: List[Str] = []
+    for c in enss {
+        for x in walk.expr(c) {
+            match x.desc {
+                ECall(f, args) if is_old_var(f) => {
+                    if args.len() != 1 {
+                        st.errors.push(diag.error("E0143", x.span, "`old` takes one expression: `old(xs.len())`"))
+                        continue
+                    }
+                    let inner = args[0]
+                    let names = rename.old_reads(muts, inner)
+                    match walk.expr(inner).find(is_old) {
+                        Some(y) => st.errors.push(diag.error("E0143", y.span, "`old` inside `old` means nothing more: write `old(...)` once")),
+                        None => if names.is_empty() {
+                            let note = if muts.is_empty() { "this function has no `mut` parameter, so write the expression without `old`" } else { "write the expression without `old`, or read a `mut` parameter in it" }
+                            st.errors.push(diag.error("E0143", x.span, "`old(...)` only means something for a `mut` parameter: every other parameter is the same on entry and on return").note(note))
+                        },
+                    }
+                    for n in names {
+                        if !olds.contains(n) {
+                            olds.push(n)
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    if !enss.is_empty() {
+        for p in d.params {
+            if p.name == "result" {
+                st.errors.push(diag.error("E0143", p.span, "a function with an `ensures` cannot have a parameter named `result`: in the `ensures`, `result` is the value it returns").note("rename the parameter"))
+            }
+        }
+        if has_yield(d.body) {
+            st.errors.push(diag.error("E0144", enss[0].span, "a generator cannot have an `ensures`: it hands out its values after the call has returned").note("check the values where they are read, or with `requires` what the generator is given"))
+        }
+    }
+    let e = |desc: ast.ExprDesc| made(desc, sp)
+    let stmt = |desc: ast.StmtDesc| ast.Stmt { desc, span: sp }
+    let ret = d.ret ?? ast.TyExpr { desc: TyUnit, span: sp }
+    let str_ty = ast.TyExpr { desc: TyName("Str", []), span: sp }
+    let plain = |p: ast.Param| { p with mutable: false, default: None }
+    // a helper keeps the type parameters its types use, and their bounds
+    let helper = |name: Str, params: List[ast.Param], r: ast.TyExpr, body: ast.Block| {
+        let used = ([r] + params.map(|p| p.ty)).flat_map(ty_names)
+        let generics = d.generics.filter(|g| used.contains(g))
+        let bounds = d.bounds.filter(|b| generics.contains(b.name))
+        IFn({ d with name: d.name + name, generics, bounds, params, ret: Some(r), body, contracts: [], deprecated: None, convert: None })
+    }
+    // a call of a helper with the parameters, `mut` where they are, unless by value
+    let call = |name: Str, by_value: Bool, extra: List[ast.Expr]| {
+        let arg = |p: ast.Param| if p.mutable && !by_value { e(EMut(e(EVar(p.name)))) } else { e(EVar(p.name)) }
+        if method {
+            let rest = d.params.skip(1).map(arg)
+            e(EMethod(e(EVar(d.params[0].name)), d.name + name, sp, rest + extra))
+        } else {
+            e(ECall(e(EVar(d.name + name)), d.params.map(arg) + extra))
+        }
+    }
+    let checks = |kind: Str, conds: List[ast.Expr]| {
+        let mut stmts: List[ast.Stmt] = []
+        for c in conds.flat_map(conjuncts) {
+            let fail = ast.Block { stmts: [stmt(SReturn(Some(message(src, kind, c))))], tail: None, span: sp }
+            stmts.push(stmt(SExpr(e(EIf(made(EUn(Not, c), c.span), fail, None)))))
+        }
+        ast.Block { stmts, tail: Some(e(EStr([]))), span: sp }
+    }
+    let fail_unless = |var: Str, check: ast.Expr| {
+        let panic = e(ECall(e(EVar("panic")), [e(EVar(var))]))
+        let fail = ast.Block { stmts: [stmt(SExpr(panic))], tail: None, span: sp }
+        [stmt(SLet(false, var, sp, None, check)), stmt(SExpr(e(EIf(e(EBin(Ne, e(EVar(var)), e(EStr([])))), fail, None))))]
+    }
+    let mut out: List[ast.Item] = []
+    if !reqs.is_empty() {
+        out.push(helper("$requires", d.params.map(plain), str_ty, checks("requires", reqs)))
+    }
+    let mut post_body = d.body
+    if !enss.is_empty() {
+        let result = ast.Param { name: "result", span: sp, ty: ret, default: None, mutable: false }
+        let old_params = olds.map(|n| { plain(d.params.find(|p| p.name == n) ?? d.params[0]) with name: "old$" + n })
+        out.push(helper("$ensures", d.params.map(plain) + [result] + old_params, str_ty, checks("ensures", enss)))
+        out.push(helper("$body", d.params.map(|p| { p with default: None }), ret, d.body))
+        let keep = olds.map(|n| stmt(SLet(false, "old$" + n, sp, None, e(EVar(n)))))
+        let given = [e(EVar("result"))] + olds.map(|n| e(EVar("old$" + n)))
+        let stmts = keep + [stmt(SLet(false, "result", sp, None, call("$body", false, [])))] + fail_unless("ens$failed", call("$ensures", true, given))
+        post_body = ast.Block { stmts, tail: Some(e(EVar("result"))), span: sp }
+    }
+    if reqs.is_empty() {
+        out.push(IFn({ d with body: post_body, contracts: [] }))
+        return out
+    }
+    out.push(IFn({ d with name: d.name + "$post", params: d.params.map(|p| { p with default: None }), body: post_body, contracts: [], deprecated: None, convert: None }))
+    let entry = ast.Block { stmts: fail_unless("req$failed", call("$requires", true, [])), tail: Some(call("$post", false, [])), span: sp }
+    out.push(IFn({ d with body: entry, contracts: [] }))
+    out
+}
+
+fn is_old_var(f: ast.Expr) -> Bool {
+    match f.desc {
+        EVar(n) => n == "old",
+        _ => false,
+    }
+}
+
+fn is_old(x: ast.Expr) -> Bool {
+    match x.desc {
+        ECall(f, _) => is_old_var(f),
+        _ => false,
+    }
+}
+
+fn conjuncts(c: ast.Expr) -> List[ast.Expr] {
+    match c.desc {
+        EBin(And, a, b) => conjuncts(a) + conjuncts(b),
+        _ => [c],
+    }
+}
+
+fn ty_names(t: ast.TyExpr) -> List[Str] {
+    match t.desc {
+        TyName(n, args) => [n] + args.flat_map(ty_names),
+        TyFn(ps, r) => ([r] + ps).flat_map(ty_names),
+        TyMut(t) => ty_names(t),
+        TyUnit | TyInt(_) => [],
+    }
+}
+
+// Is there a `yield` in the block, outside closures?
+fn has_yield(b: ast.Block) -> Bool {
+    b.stmts.any(|s| match s.desc {
+        SYield(_) => true,
+        SWhile(_, b) | SFor(_, _, _, b) | SForPat(_, _, b) | SWhileLet(_, b) | SDefer(b) => has_yield(b),
+        SLabelled(_, _, s) => has_yield(ast.Block { stmts: [s], tail: None, span: s.span }),
+        _ => false,
+    })
+}
+
+// The values a failed condition's message shows: the operands of its
+// comparisons that are not literals, each once, those it was sure to have
+// evaluated (both sides of a false `||`; not past an `&&` or a `!`).
+fn leaves(c: ast.Expr) -> List[ast.Expr] {
+    match c.desc {
+        EBin(Eq | Ne | Lt | Le | Gt | Ge, a, b) => operand(a) + operand(b),
+        EBin(Or, a, b) => leaves(a) + leaves(b),
+        _ => [],
+    }
+}
+
+fn operand(e: ast.Expr) -> List[ast.Expr] {
+    match e.desc {
+        EInt(_) | EFloat(_) | EBool(_) | EStr(_) | EUnit => [],
+        EUn(Neg, x) => match x.desc {
+            EInt(_) | EFloat(_) => [],
+            _ => [e],
+        },
+        _ => [e],
+    }
+}
+
+// `requires failed: TEXT (a = {a}, xs.len() = {xs.len()})`
+fn message(src: Str, kind: Str, c: ast.Expr) -> ast.Expr {
+    let whole = one_line(src, c.span)
+    let mut seen: List[Str] = []
+    let mut shown: List[ast.Expr] = []
+    for l in leaves(c) {
+        let t = one_line(src, l.span)
+        if t != "" && !seen.contains(t) && t != whole {
+            seen.push(t)
+            shown.push(l)
+        }
+    }
+    let mut parts = [SPLit(kind + " failed: " + whole)]
+    if !shown.is_empty() {
+        parts.push(SPLit(" ("))
+        for (i, l) in shown.with_index() {
+            parts.push(SPLit((if i > 0 { ", " } else { "" }) + one_line(src, l.span) + " = "))
+            parts.push(SPExpr(l))
+        }
+        parts.push(SPLit(")"))
+    }
+    made(EStr(parts), c.span)
+}
+
 fn expand_table(st: rename.State, src: Str, i: ast.Item) -> (List[ast.Item], rename.State) {
     let d = match i {
         IFn(d) if !d.forall.is_empty() && d.test.is_some() => {
             let mut st = st
             let copy = ids.item(IFn(property(d)), mut st.next_id)
             return ([copy], st)
+        },
+        IFn(d) if !d.contracts.is_empty() => {
+            let mut st = st
+            let mut out: List[ast.Item] = []
+            for item in contracts(mut st, src, d) {
+                out.push(ids.item(item, mut st.next_id))
+            }
+            return (out, st)
         },
         IFn(d) => d,
         IType(a) => {

@@ -360,6 +360,10 @@ pub struct FnDecl {
     // a property test, `for all (xs: List[Int], n: Int)`: its inputs, which
     // the runner makes up; the loader writes it as a call of `prop.check`
     pub forall: List[Param],
+    // `requires c` (false) and `ensures c` (true) between the signature and
+    // the body, in order (SPEC 4, Contracts); the loader turns them into
+    // functions of their own, so none is left after it
+    pub contracts: List[(Bool, Expr)],
     pub public: Bool,
     pub bounds: List[Bound],
     pub foreign: Option[Foreign],
@@ -512,6 +516,11 @@ pub struct Refine {
     pub lo: Option[Int],
     pub hi: Option[Int],
     pub incl: Bool,
+    // `where matches "[a-z]+"`, or `where len 1..=63, matches ...`: the
+    // pattern a `Str` must match as a whole (std regex syntax), and whether
+    // it was written as a raw string. A pattern alone has no range: `len`
+    // false and both ends None.
+    pub pattern: Option[(Str, Bool)],
     pub span: Span,
 }
 
@@ -528,8 +537,38 @@ pub fn range_text(r: Refine) -> Str {
     lo + hi
 }
 
+// A string literal as the formatter writes it: raw in backquotes, or in
+// double quotes with what needs it escaped.
+pub fn quoted(s: Str, raw: Bool) -> Str {
+    if raw {
+        return "`" + s + "`"
+    }
+    let mut out = "\""
+    for c in s.split("") {
+        out = out + match c {
+            "\\" => "\\\\",
+            "\"" => "\\\"",
+            "\{" => "\\\{",
+            "\}" => "\\\}",
+            "\n" => "\\n",
+            "\t" => "\\t",
+            "\r" => "\\r",
+            "\0" => "\\0",
+            _ => c,
+        }
+    }
+    out + "\""
+}
+
 pub fn refine_text(r: Refine) -> Str {
-    (if r.len { "len " } else { "" }) + range_text(r)
+    let range = if r.lo.is_none() && r.hi.is_none() && r.pattern.is_some() { [] } else {
+        [(if r.len { "len " } else { "" }) + range_text(r)]
+    }
+    let pat = match r.pattern {
+        Some((p, raw)) => ["matches " + quoted(p, raw)],
+        None => [],
+    }
+    (range + pat).join(", ")
 }
 
 pub enum Item {

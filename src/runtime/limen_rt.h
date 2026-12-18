@@ -479,17 +479,17 @@ static inline int64_t w_idx(int64_t i, int64_t n, const char *where) {
 #define LIMEN_LIST_STRUCT(L, T) struct L { int64_t rc; int64_t len; int64_t cap; T *data; };
 
 #define LIMEN_LIST_FUNCS(L, T, P)                                                              \
-  static void L##_kids(void *o) { L *l = (L *)o; for (int64_t i = 0; i < l->len; i++) P##_drop(l->data[i]); } \
-  static L *L##_new(int64_t cap) {                                                            \
+  static inline void L##_kids(void *o) { L *l = (L *)o; for (int64_t i = 0; i < l->len; i++) P##_drop(l->data[i]); } \
+  static inline L *L##_new(int64_t cap) {                                                     \
     L *l = (L *)w_alloc_k(sizeof(L), WK_LIST);                                                \
     w_set_kids(l, L##_kids);                                                                  \
     l->rc = 1; l->len = 0; l->cap = cap > 4 ? cap : 4;                                        \
     l->data = (T *)w_alloc(w_bytes(l->cap, sizeof(T)));                                       \
     return l;                                                                                 \
   }                                                                                           \
-  static inline L *L##_dup(L *l) { w_rc_inc(&l->rc); return l; }                              \
-  static void L##_drop(L *l) { if (w_rc_dec(&l->rc)) w_release(l); }                         \
-  __attribute__((noinline, cold)) static void L##_copy(L **p) {                              \
+  static inline L *L##_dup(L *l) { w_rc_inc(&l->rc); return l; }                       \
+  static inline void L##_drop(L *l) { if (w_rc_dec(&l->rc)) w_release(l); }                  \
+  __attribute__((noinline, cold)) static inline void L##_copy(L **p) {                       \
     L *l = *p;                                                                                \
     L *c = L##_new(l->len);                                                                   \
     for (int64_t i = 0; i < l->len; i++) c->data[i] = P##_dup(l->data[i]);                   \
@@ -497,21 +497,21 @@ static inline int64_t w_idx(int64_t i, int64_t n, const char *where) {
     *p = c;                                                                                   \
     L##_drop(l);                                                                              \
   }                                                                                           \
-  static void L##_share_kids(void *o) { L *l = (L *)o; for (int64_t i = 0; i < l->len; i++) P##_share(l->data[i]); } \
-  static void L##_share(L *l) { if (w_rc_share(&l->rc)) w_share(l, L##_share_kids); }        \
+  static inline void L##_share_kids(void *o) { L *l = (L *)o; for (int64_t i = 0; i < l->len; i++) P##_share(l->data[i]); } \
+  static inline void L##_share(L *l) { if (w_rc_share(&l->rc)) w_share(l, L##_share_kids); } \
   static inline void L##_unique(L **p) { if (__builtin_expect(!w_rc_unique(&(*p)->rc), 0)) L##_copy(p); } \
-  __attribute__((noinline)) static void L##_grow(L *l) {                                     \
+  __attribute__((noinline)) static inline void L##_grow(L *l) {                              \
     if (l->cap > INT64_MAX / 2) w_oom();                                                      \
     l->cap *= 2; l->data = (T *)w_brealloc(l->data, w_bytes(l->cap, sizeof(T)));              \
   }                                                                                           \
-  static inline void L##_push_u(L **p, T v) {                                                 \
+  static inline void L##_push_u(L **p, T v) {                                          \
     L *l = *p;                                                                                \
     if (__builtin_expect(l->len == l->cap, 0)) L##_grow(l);                                   \
     l->data[l->len++] = v;                                                                    \
   }                                                                                           \
-  static inline void L##_push(L **p, T v) { L##_unique(p); L##_push_u(p, v); }                \
+  static inline void L##_push(L **p, T v) { L##_unique(p); L##_push_u(p, v); }         \
   /* keeps the first n items, dropping the rest; the room stays */                            \
-  static void L##_truncate(L **p, int64_t n, const char *where) {                             \
+  static inline void L##_truncate(L **p, int64_t n, const char *where) {                      \
     if (n < 0 || n > (*p)->len) w_panic_truncate(n, (*p)->len, where);                        \
     if (n == (*p)->len) return;                                                               \
     L##_unique(p);                                                                            \
@@ -519,18 +519,18 @@ static inline int64_t w_idx(int64_t i, int64_t n, const char *where) {
     for (int64_t i = n; i < l->len; i++) P##_drop(l->data[i]);                                \
     l->len = n;                                                                               \
   }                                                                                           \
-  static void L##_reserve(L **p, int64_t cap) {                                               \
+  static inline void L##_reserve(L **p, int64_t cap) {                                        \
     L##_unique(p);                                                                            \
     L *l = *p;                                                                                \
     if (l->cap < cap) { l->data = (T *)w_brealloc(l->data, w_bytes(cap, sizeof(T))); l->cap = cap; } \
   }                                                                                           \
-  static inline T *L##_at(L *l, int64_t i, const char *where) {                               \
+  static inline T *L##_at(L *l, int64_t i, const char *where) {                        \
     if (i < 0 || i >= l->len) w_panic_index(i, l->len, where);                                \
     return &l->data[i];                                                                       \
   }                                                                                           \
   /* from element i on; once an element is left on the stack, the rest of   \
      the list goes on after it */                                                             \
-  static bool L##_eq_k(void *pa, void *pb, int64_t i) {                                       \
+  static inline bool L##_eq_k(void *pa, void *pb, int64_t i) {                                \
     L *a = (L *)pa, *b = (L *)pb;                                                             \
     for (; i < a->len; i++) {                                                                 \
       int64_t n = w_eq_n;                                                                     \
@@ -539,8 +539,8 @@ static inline int64_t w_idx(int64_t i, int64_t n, const char *where) {
     }                                                                                         \
     return true;                                                                              \
   }                                                                                           \
-  static bool L##_eq(L *a, L *b) { return a->len == b->len && w_eq(L##_eq_k, a, b, 0); }     \
-  static void L##_show_k(WBuf *b, void *o, int64_t i) {                                       \
+  static inline bool L##_eq(L *a, L *b) { return a->len == b->len && w_eq(L##_eq_k, a, b, 0); }     \
+  static inline void L##_show_k(WBuf *b, void *o, int64_t i) {                                \
     L *l = (L *)o;                                                                            \
     if (i == 0) buf_puts(b, "[");                                                             \
     for (; i < l->len; i++) {                                                                 \
@@ -551,25 +551,25 @@ static inline int64_t w_idx(int64_t i, int64_t n, const char *where) {
     }                                                                                         \
     buf_puts(b, "]");                                                                         \
   }                                                                                           \
-  static void L##_show(WBuf *b, L *l, bool top) { (void)top; w_show(b, L##_show_k, l, 0); }  \
-  static L *L##_slice(L *l, int64_t from, int64_t to) {                                       \
+  static inline void L##_show(WBuf *b, L *l, bool top) { (void)top; w_show(b, L##_show_k, l, 0); }  \
+  static inline L *L##_slice(L *l, int64_t from, int64_t to) {                                \
     if (from < 0) from = 0; if (to > l->len) to = l->len; if (to < from) to = from;           \
     L *c = L##_new(to - from);                                                                \
     for (int64_t i = from; i < to; i++) c->data[c->len++] = P##_dup(l->data[i]);             \
     return c;                                                                                 \
   }                                                                                           \
-  static L *L##_concat(L *a, L *b) {                                                          \
+  static inline L *L##_concat(L *a, L *b) {                                                   \
     L *c = L##_new(a->len + b->len);                                                          \
     for (int64_t i = 0; i < a->len; i++) c->data[c->len++] = P##_dup(a->data[i]);           \
     for (int64_t i = 0; i < b->len; i++) c->data[c->len++] = P##_dup(b->data[i]);           \
     return c;                                                                                 \
   }                                                                                           \
-  static L *L##_reverse(L *l) {                                                               \
+  static inline L *L##_reverse(L *l) {                                                        \
     L *c = L##_new(l->len);                                                                   \
     for (int64_t i = l->len - 1; i >= 0; i--) c->data[c->len++] = P##_dup(l->data[i]);      \
     return c;                                                                                 \
   }                                                                                           \
-  static bool L##_contains(L *l, T x) {                                                       \
+  static inline bool L##_contains(L *l, T x) {                                                \
     for (int64_t i = 0; i < l->len; i++) if (P##_eq(l->data[i], x)) return true;             \
     return false;                                                                             \
   }
@@ -582,7 +582,7 @@ static inline int64_t w_idx(int64_t i, int64_t n, const char *where) {
    was. Instantiated for Int and Str after W_CHECK, below. */
 static inline void w_raw_drop(void *p) { free(*(void **)p); }
 #define LIMEN_LIST_SORT(L, T, P)                                                               \
-  static L *L##_sort(L *l) {                                                                  \
+  static inline L *L##_sort(L *l) {                                                           \
     int64_t n = l->len;                                                                       \
     T *a __attribute__((cleanup(w_raw_drop))) = (T *)w_raw(sizeof(T) * (size_t)(n ? n : 1));  \
     T *b __attribute__((cleanup(w_raw_drop))) = (T *)w_raw(sizeof(T) * (size_t)(n ? n : 1));  \
@@ -652,11 +652,11 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
   struct M { int64_t rc; int64_t len, n, cap, icap; K *keys; V *vals; uint8_t *live; int64_t *idx; };
 
 #define LIMEN_MAP_FUNCS(M, K, KN, V, VN)                                                       \
-  static void M##_kids(void *o) {                                                             \
+  static inline void M##_kids(void *o) {                                                      \
     M *m = (M *)o;                                                                            \
     for (int64_t i = 0; i < m->n; i++) if (m->live[i]) { KN##_drop(m->keys[i]); VN##_drop(m->vals[i]); } \
   }                                                                                           \
-  static M *M##_new(void) {                                                                   \
+  static inline M *M##_new(void) {                                                            \
     M *m = (M *)w_alloc_k(sizeof(M), WK_MAP);                                                 \
     w_set_kids(m, M##_kids);                                                                  \
     m->rc = 1; m->len = 0; m->n = 0; m->cap = 8; m->icap = 16;                                \
@@ -667,14 +667,14 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
     for (int64_t i = 0; i < m->icap; i++) m->idx[i] = -1;                                     \
     return m;                                                                                 \
   }                                                                                           \
-  static inline M *M##_dup(M *m) { w_rc_inc(&m->rc); return m; }                              \
-  static void M##_drop(M *m) { if (w_rc_dec(&m->rc)) w_release(m); }                         \
-  static void M##_share_kids(void *o) {                                                       \
+  static inline M *M##_dup(M *m) { w_rc_inc(&m->rc); return m; }                       \
+  static inline void M##_drop(M *m) { if (w_rc_dec(&m->rc)) w_release(m); }                  \
+  static inline void M##_share_kids(void *o) {                                                \
     M *m = (M *)o;                                                                            \
     for (int64_t i = 0; i < m->n; i++) if (m->live[i]) { KN##_share(m->keys[i]); VN##_share(m->vals[i]); } \
   }                                                                                           \
-  static void M##_share(M *m) { if (w_rc_share(&m->rc)) w_share(m, M##_share_kids); }        \
-  static int64_t M##_find(M *m, K k) {                                                        \
+  static inline void M##_share(M *m) { if (w_rc_share(&m->rc)) w_share(m, M##_share_kids); } \
+  static inline int64_t M##_find(M *m, K k) {                                                 \
     uint64_t mask = (uint64_t)m->icap - 1;                                                    \
     for (uint64_t h = KN##_hash(k) & mask;; h = (h + 1) & mask) {                             \
       int64_t j = m->idx[h];                                                                  \
@@ -683,7 +683,7 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
     }                                                                                         \
   }                                                                                           \
   /* compact the holes away and rebuild idx, sized for cap entries */                         \
-  static void M##_rehash(M *m, int64_t cap) {                                                 \
+  static inline void M##_rehash(M *m, int64_t cap) {                                          \
     int64_t w = 0;                                                                            \
     for (int64_t i = 0; i < m->n; i++)                                                        \
       if (m->live[i]) { m->keys[w] = m->keys[i]; m->vals[w] = m->vals[i]; m->live[w] = 1; w++; } \
@@ -707,7 +707,7 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
       m->idx[h] = j;                                                                          \
     }                                                                                         \
   }                                                                                           \
-  static void M##_insert_new(M *m, K k, V v) {                                                \
+  static inline void M##_insert_new(M *m, K k, V v) {                                         \
     if (m->n == m->cap) {                                                                     \
       if (m->cap > INT64_MAX / 4) w_oom();                                                    \
       M##_rehash(m, m->len * 2 < m->cap ? m->cap : m->cap * 2);                               \
@@ -719,7 +719,7 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
     while (m->idx[h] >= 0) h = (h + 1) & mask;                                                \
     m->idx[h] = j;                                                                            \
   }                                                                                           \
-  __attribute__((noinline, cold)) static void M##_copy(M **p) {                              \
+  __attribute__((noinline, cold)) static inline void M##_copy(M **p) {                       \
     M *m = *p;                                                                                \
     M *c = M##_new();                                                                         \
     for (int64_t i = 0; i < m->n; i++)                                                        \
@@ -729,7 +729,7 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
   }                                                                                           \
   static inline void M##_unique(M **p) { if (__builtin_expect(!w_rc_unique(&(*p)->rc), 0)) M##_copy(p); } \
   /* m[k] = v: consumes k and v */                                                            \
-  static void M##_put(M **p, K k, V v) {                                                      \
+  static inline void M##_put(M **p, K k, V v) {                                               \
     M##_unique(p);                                                                            \
     M *m = *p;                                                                                \
     int64_t j = M##_find(m, k);                                                               \
@@ -737,7 +737,7 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
     M##_insert_new(m, k, v);                                                                  \
   }                                                                                           \
   /* consumes k */                                                                            \
-  static void M##_remove(M **p, K k) {                                                        \
+  static inline void M##_remove(M **p, K k) {                                                 \
     M##_unique(p);                                                                            \
     M *m = *p;                                                                                \
     int64_t j = M##_find(m, k);                                                               \
@@ -745,7 +745,7 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
     KN##_drop(k);                                                                             \
   }                                                                                           \
   static inline V *M##_get(M *m, K k) { int64_t j = M##_find(m, k); return j < 0 ? NULL : &m->vals[j]; } \
-  static bool M##_eq_k(void *pa, void *pb, int64_t from) {                                    \
+  static inline bool M##_eq_k(void *pa, void *pb, int64_t from) {                             \
     M *a = (M *)pa, *b = (M *)pb;                                                             \
     (void)from;                                                                               \
     for (int64_t i = 0; i < a->n; i++)                                                        \
@@ -756,8 +756,8 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
       }                                                                                       \
     return true;                                                                              \
   }                                                                                           \
-  static bool M##_eq(M *a, M *b) { return a->len == b->len && w_eq(M##_eq_k, a, b, 0); }     \
-  static void M##_show_k(WBuf *b, void *o, int64_t from) {                                    \
+  static inline bool M##_eq(M *a, M *b) { return a->len == b->len && w_eq(M##_eq_k, a, b, 0); }     \
+  static inline void M##_show_k(WBuf *b, void *o, int64_t from) {                             \
     M *m = (M *)o;                                                                            \
     (void)from;                                                                               \
     buf_puts(b, "{");                                                                         \
@@ -770,13 +770,13 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
       }                                                                                       \
     buf_puts(b, "}");                                                                         \
   }                                                                                           \
-  static void M##_show(WBuf *b, M *m, bool top) { (void)top; w_show(b, M##_show_k, m, 0); }  \
-  static V *M##_slot(M *m, K k, const char *where) {                                         \
+  static inline void M##_show(WBuf *b, M *m, bool top) { (void)top; w_show(b, M##_show_k, m, 0); }  \
+  static inline V *M##_slot(M *m, K k, const char *where) {                                  \
     V *v = M##_get(m, k);                                                                     \
     if (!v) { WBuf kb; buf_init(&kb); KN##_show(&kb, k, false); w_panic_key(&kb, where); }   \
     return v;                                                                                 \
   }                                                                                           \
-  static V M##_at(M *m, K k, const char *where) { return VN##_dup(*M##_slot(m, k, where)); }
+  static inline V M##_at(M *m, K k, const char *where) { return VN##_dup(*M##_slot(m, k, where)); }
 
 typedef struct L_Int L_Int;
 typedef struct L_Str L_Str;
@@ -1485,6 +1485,7 @@ W_RT void w_chan_close(WChan *c, const char *where);
 W_RT int w_chan_shut(WChan *c);
 W_RT void w_ch_wake(WChWait *w);
 W_RT WChan *w_stop_requested(size_t esz);
+W_RT WChan *w_signal_on(WStr *name, size_t esz, const char *where);
 W_RT void w_stop_release(void);
 
 /* ---------- releasing what a panic abandoned ---------- */
@@ -1761,6 +1762,7 @@ W_RT WStr *w_sql_open(const void *const *api, WStr *root, WStr *name, int64_t fl
 W_RT int64_t w_bytes_int(WStr *b, int64_t at, const char *where);
 W_RT double w_bytes_float(WStr *b, int64_t at, const char *where);
 W_RT int64_t w_float_bits(double x);
+W_RT WStr *w_runtime_stats(void);
 W_RT double w_float_from_bits(int64_t n);
 /* ---------- Atomic and Shared ----------
    The shared mutable state tasks may hold besides channels. Both are shared,

@@ -34,6 +34,14 @@ fn parse_names(body: Str) -> List[Str] {   // no capabilities: cannot do I/O
 - **Floats:** digits with a fraction (`1.5`), an exponent (`1e9`, `2.5E-3`), or both. `_` is allowed. There is no leading-dot form (`.5`).
 - **Strings:** `"..."`, may span lines. Escapes: `\n \t \r \\ \" \{ \} \0`, and `\u{...}` with 1 to 6 hex digits for a Unicode character, written as its UTF-8 bytes (`"caf\u{e9}"` is `"café"`). A code point past `10ffff`, or from `d800` to `dfff` (reserved for UTF-16), is not a character. Any other escape is error E0006.
 - **Interpolation:** `{expr}` inside a string evaluates any expression, including ones with their own strings: `"{xs.join(", ")}"`. An empty `{}` is error E0007; write `\{` for a literal brace.
+- **Format specs:** `{expr:spec}` lays the value out: `"{total:.2}"`, `"{n:>8}"`, `"{id:08x}"`. The first `:` outside brackets and strings ends the expression, and the rest, up to the `}`, is the spec, which is text, not code. A spec is `[[fill]align][+][0][width][,|_][.precision][kind]`:
+  - `<`, `>` or `^` puts the text on the left, the right or in the middle of `width` code points (the odd one on the right), padded with `fill`, any one character, a space when none is given: `{name:<12}`, `{t:*^9}`. Without an align, numbers go on the right and everything else on the left. A text longer than the width is kept whole.
+  - `+` writes a sign on a number that is not negative; `0` pads a number with zeros after its sign (`{-42:05}` is `-0042`), and takes no align.
+  - `,` or `_` puts that separator between groups of three digits of the whole part (`{1234567.891:,.2}` is `1,234,567.89`); in base 2, 8 or 16 only `_` is allowed, and it groups by four (`{0xdeadbeef:_x}` is `dead_beef`).
+  - `.precision`, 0 to 30, writes a `Float` or `Float32` with exactly that many decimals, rounded as `to_fixed` rounds.
+  - The kind `x`, `X`, `o` or `b` writes an integer in base 16 (lowercase, uppercase), 8 or 2; a negative signed one with a `-` (`{-255:x}` is `-ff`), and a `UInt` as its bits (`{(-1).to_uint64():x}` is `ffffffffffffffff`). `%` writes a `Float` or `Float32` times 100 with a `%` sign, with the precision's decimals or none: `{0.4567:.1%}` is `45.7%`.
+  Width, fill and align work on any value that interpolates, on the text section 13 gives it; the rest need a number of the kind they name. A spec that does not parse, or asks a value for what it does not have (`{n:.2}` on an `Int`, `{s:x}` on a `Str`), is error E0150, found at compile time; widths and precisions from variables are not part of the language (format the value first, or use the `format` module, section 19).
+- **Tagged strings:** a name right before a string, with no space between, tags it: `sql"SELECT * FROM users WHERE id = {id}"`, `html"<p>{name}</p>"`. The string is not built into a `Str`: its literal text and its values go, apart, to the tag, which decides what each value becomes, so a value can never turn into SQL or markup. The tag is a function `fn tag(t: Template[V]) -> R` (a function named `tag` in the module the name is, or a function of that name in scope), and `t` holds `parts`, the text around the values (one more than the values), and `values`, each `{expr}` as a `V`. A value of a type that is not `V` is lifted into one: a `Str` when `V` is `Str`; else, when `V` is an enum, wrapped in its one variant that holds just that type (`{id}` is `sql.Arg.Integer(id)`), and an `Option` of such a type is wrapped when it is `Some`, and is `V`'s one variant without a payload when it is `None`. Anything else, or a type that two variants hold, is E0151, found at compile time. A value with a format spec is its formatted `Str`: `html"<td>{price:.2}</td>"`. `V` must be known from the tag's parameter (`Template[sql.Arg]`), not left generic.
 - **Raw strings:** a string between backticks is its bytes as they are, with no escapes and no interpolation: `` `{"type": "ERROR"}` `` is `"\{\"type\": \"ERROR\"\}"`. It may span lines, and goes wherever a string literal does, patterns included. A backtick cannot be in one; write `"..."` for that. An unclosed one is E0002.
 - **Multi-line strings:** `"""` at the end of a line opens one, its text is on the lines that follow, and `"""` on a line of its own closes it; code may follow the closing `"""` on that line. The closing line's indentation (its spaces and tabs, byte for byte) is taken off every line, and the line breaks right after the opening `"""` and right before the closing one are not part of the string:
   ```
@@ -96,6 +104,7 @@ Statements are separated by a newline or `;`. Two statements on one line without
 | `Shared[T]` | a value tasks share, behind a lock | Created with `shared(v)`; read as snapshots, changed by `set` and `update` (section 10). |
 | `Handle` | `{ addr: Int }` | From the prelude: an opaque C pointer, for foreign functions (section 9). |
 | `FileInfo` | `{ size: Int, modified_ms: Int, is_file: Bool, is_dir: Bool, .. }` | From the prelude; returned by `Fs.info`. It may gain fields (section 18). |
+| `Template[V]` | `{ parts: List[Str], values: List[V] }` | From the prelude; what a tagged string gives its tag (section 2). |
 | `Root`, `Net`, `Fs`, `Stdout`, `Stderr`, `Clock`, `Listen`, `Listener`, `Conn`, `UdpConn`, `UdpListener`, `UdpPeer`, `Rand`, `Stdin`, `Env`, `Exec`, `Foreign`, `Signals` | capabilities | Cannot be created by programs; can be passed, returned and stored in struct fields, enum payloads and collections (section 9). |
 | user `struct` and `enum` | | Optionally generic (section 4). |
 
@@ -165,6 +174,7 @@ fn swap[A, B](p: Pair[A, B]) -> Pair[B, A] {
 - A function with `mut` parameters is a value like any other, of a function type that marks them: `let g = roll` has type `fn(mut Int) -> Int` and is called `g(mut seed)`, and a parameter `f: fn(mut Acc, Int)` is called `f(mut acc, x)`, by the rules above. `fn(mut Int) -> Int` and `fn(Int) -> Int` are different types, and neither converts to the other (E0201). A type parameter is never `mut`, so `xs.map(roll)` is E0201: `fn(mut Int) -> Int` is not `fn(T) -> U`. A method declared `mut self` can only be called, never used as a value (E0215), like `push` and `remove`: `let f = buf.add` would hold a copy of `buf` and change only that. Call it where it is needed, or wrap the call in a closure that takes the value as `mut`: `|mut b: Buf, x: Int| b.add(x)`.
 - The body's last expression, without `;`, is the return value. `return e` returns early.
 - Generic parameters go in `[...]` after the name. They are instantiated at each use and are never written at call sites: `swap(p)`.
+- A generic function is compiled once for each list of type arguments it is used with, so a generic function that calls itself, directly or through other generic functions, does so with its own type parameters, swapped ones or fixed ones: `walk(rest)`, `swap(y, x)`, `f(1)`. One whose type arguments grow at each call, `fn f[T](x: T, n: Int)` calling `f([x], n - 1)`, or `f[T]` calling `g(Some(x))` that calls `f` back, is E0118: an `f[Int]` calls an `f[List[Int]]`, which calls an `f[List[List[Int]]]`, a new copy at each level. The error is on the first such call in the function. Calling another function once with a type that grows, `leaf([x])`, is fine.
 - A type parameter written as an array's size stands for a length, inferred at each call: `fn sum[N](xs: Array[Int, N]) -> Int` takes an array of any length, and `fn first[T, N](xs: Array[T, N]) -> T` any element type too. Inside, `xs.len()` is that length. The function is compiled once per length used, like the rest of generics. A parameter cannot be both a length and a type (E0102), and it is not a value: use `xs.len()`.
 - Struct fields and enum payloads can hold capabilities: `struct Client { net: Net, base: Str }`. The authority a type holds through its fields is tracked wherever the type goes (section 9). They can hold functions too: `struct Handlers { on_get: fn(Str) -> Str }`. A function stored in a field is called with brackets, `(h.on_get)("/")`, because `h.on_get("/")` is a method call (E0105). A struct may have a field and a method of the same name: `(h.f)(x)` calls the field, `h.f(x)` the method, and `h.f` as a value is the field. A type holding a function, directly or through its fields, follows the rules for functions: it cannot become `dyn`, be a map key or be compared with `==`, and a function taking one runs callbacks (section 9). They cannot hold a channel, `Atomic` or `Shared` (E0305), which could carry shared state out of sight, however deep: not in a `List[Chan[Int]]` field either. A type argument of a generic struct or enum is what its fields hold, so the same rule applies to it wherever the type is written (`fn f(b: Box[Atomic])`), made (`Box { item: atomic(0) }`, a variant constructor) or returned by a generic function with this use's type arguments (`wrap(atomic(0))` where `fn wrap[T](x: T) -> Box[T]`). `Option`, `Result`, tuples, lists and maps hold values, so `Some(atomic(0))` and `[|| 1]` are fine.
 - Defining the same type, function, field or variant twice is error E0106.
@@ -172,6 +182,31 @@ fn swap[A, B](p: Pair[A, B]) -> Pair[B, A] {
 - A struct field can name its key outside Limen, for `json`, `yaml` and `sql` (section 19), with the `@key` attribute: `current_context: Str @key("current-context")`. The conversions read and write the field by its key, and their errors name it ("`current-context` is missing"); everywhere else the field is `current_context`: literals, patterns, field access, printing and `==` use its name. A field without a key is its own key, so two fields with one key, `a: Int @key("b"), b: Int`, are E0124 ("fields `a` and `b` both have the key `b`"). The old form, `current_context: Str as "current-context"` after the type on the field's line, is no longer read: it is E0130, with a fix that rewrites it as `@key`, and `limen fmt --write` rewrites every one in a file (on the next line `as` is a field named `as`).
 - Types can be recursive through an enum, a `List` or a `Map`, which hold their contents indirectly: `struct Node { value: Int, next: Option[Node] }`, `enum Tree { Leaf, Node(Tree, Tree) }`, `struct Dir { files: List[Dir] }`. A struct stores its fields inline, so one that contains itself through structs, tuples or arrays alone would be infinitely large (E0114). There is no `box`: those types are the indirection.
 - A struct or enum that holds itself, directly or through other types, holds itself with its own type parameters or with fixed ones: `enum Tree[T] { Leaf(T), Node(List[Tree[T]]) }`, or `S[T]` holding `Option[S[Int]]`. One whose type arguments grow at each level, `enum Nested[T] { Leaf(T), More(Option[Nested[List[T]]]) }`, or `A[T]` holding `B[T]` that holds `A[List[T]]`, is E0117: a `Nested[Int]` holds a `Nested[List[Int]]`, which holds a `Nested[List[List[Int]]]`, a new type at each level, and the compiler makes code for each type it uses. The error is on the field or variant whose arguments grow.
+
+### Contracts
+
+A function can say what it needs and what it promises, between its signature and its body: `requires c` and `ensures c`, each followed by a condition, a `Bool`, one a line, as many as needed, in any order. The body's `{` then goes on a line of its own.
+
+```
+fn clamp(x: Int, lo: Int, hi: Int) -> Int
+    requires lo <= hi
+    ensures lo <= result && result <= hi
+{
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn push_all(mut xs: List[Int], ys: List[Int])
+    ensures xs.len() == old(xs.len()) + ys.len()
+{
+    for y in ys { xs.push(y) }
+}
+```
+
+- A `requires` reads the parameters and is checked when the function is called, before its body. An `ensures` reads the parameters, `result`, the value returned, and `old(e)`, which is `e` as it was on entry; it is checked when the function returns, however it returns. `requires` and `ensures` are words only here, so they stay usable as names.
+- A condition only computes. It may use operators, fields, built-in methods, closures and calls of functions, and read the parameters, but not one that holds a capability, a function or a channel, and it may not use `?`, pass a `mut` place or start tasks (E0142). So a check never acts on the world, and a program that holds its contracts behaves the same without them.
+- Values are copies (section 8), so only a `mut` parameter can differ on return from what it was on entry: `old(e)` must read one, and appears only in an `ensures`, not inside another `old` (E0143). A function with an `ensures` cannot have a parameter named `result` (E0143), and a generator cannot have one (E0144): its values come after the call has returned.
+- A condition that does not hold is a mistake in the program, not an error to handle, so it panics, as `assert` does, and `catch` sees it. The message names the condition and the values it compared: `requires failed: i < xs.len() (i = 5, xs.len() = 3)`. A failed `requires` is reported at the call, which broke it; a failed `ensures` at the function, which did. A condition is checked one `&&` part at a time, left to right, and the message names the part that failed. A call through a function value or an interface checks the `requires` on entry instead, and reports it at the function; so does a call of a function with a `mut` parameter.
+- The checks are always made, in every build. There is no proof assistant: where the compiler can show a `requires` holds from simple facts it drops its check, and otherwise the check stays. The facts are comparisons, between variables, their fields, the lengths of lists, strings, maps and arrays, and integer literals: the `requires` of the function being compiled, the range of each parameter whose type is refined (`i: Small`, with `type Small = Int where 0..<3`, gives `0 <= i` and `i <= 2`; a `len` refinement says it of `s.len()`), the condition of an `if` in its `then` branch, and `lo <= i` and `i < hi` in the body of `for i in lo..<hi`, each until something changes a variable it reads. A condition is shown when each of its `&&` parts is such a comparison and a fact states it, as strongly or more (`i < n` shows `i <= n`), or it compares literals, or says a length is at least 0. So `get(xs, i)` checks nothing inside `for i in 0..<xs.len()` or `if i < xs.len()`, nor when it is `get(xs, 2)` and the `requires` is `i >= 0`. Inside the body, the same facts drop the bounds check of `xs[i]`: `requires 0 <= i && i < xs.len()` makes `xs[i]` read without one.
 
 ### Attributes
 
@@ -272,16 +307,20 @@ type Port = Int where 1..=65535
 type Replicas = Int where 0..
 type Percent = UInt8 where ..=100
 type Label = Str where len 1..=63
+type Tag = Str where matches "v[0-9]+"
+type Name = Str where len 1..=63, matches `[a-z0-9]([-a-z0-9]*[a-z0-9])?`
 ```
 
-- The base is `Int`, a fixed-size integer type (`Int8` ... `UInt64`), or `Str`. An integer type is refined by its value, and `Str` by its length, written `len` (counted in bytes, as `len()` counts them). Anything else is E0141: another base, type parameters, `len` on an integer type or none on `Str`.
+- The base is `Int`, a fixed-size integer type (`Int8` ... `UInt64`), or `Str`. An integer type is refined by its value, and `Str` by its length, written `len` (counted in bytes, as `len()` counts them), by a pattern, written `matches` and a string on one line without interpolation (raw or not), or by both, the length first: `len 1..=63, matches "..."`. A pattern is a regular expression of the `regex` module (section 19), and a string is one of the type's when the pattern matches it whole, as `r.matches(s)` says: `matches "v[0-9]+"` holds `"v12"` and not `"v12x"`. Anything else is E0141: another base, type parameters, `len` or `matches` on an integer type, neither on `Str`, or a pattern `regex.compile` refuses, with its message ("`[a-` is not a pattern: regex: missing `]` at byte 0").
 - The range is `lo..=hi` (both ends included), `lo..<hi` (`hi` left out), `lo..` or `..=hi` and `..<hi` (open at one end); `..` with no end is a parse error (E0003). It must hold at least one value, and sit within the base type (`UInt8 where 0..=300` is E0141). `..=` is written only here.
-- **Literals are checked where they are written.** An integer literal, a negated one, or for `len` a plain string literal, given where a refined type is expected (a `let` with that type, an argument, a field, a function's result, an item of a `List` or array literal, a `match` arm's value) must be in range, or it is E0140: "0 is not a `Port`, which holds 1 to 65535".
-- **Any other value is checked when the program runs**, by `Port.from(v)`, which takes a value of the base type and returns `Result[Port, Str]`: `Port.from(70000)` is `Err("expected a whole number from 1 to 65535, found 70000")`. Handle it with `?`, `??` or `match` as any `Result`; a failed check is never a panic. A value of the base type where a `Port` is expected is E0201, with a note that says to check it with `Port.from(v)`. Another module writes `net.Port.from(v)`. `from` is the only function on the type itself (E0108 for others).
+- **Literals are checked where they are written.** An integer literal, a negated one, or for `len` a plain string literal, given where a refined type is expected (a `let` with that type, an argument, a field, a function's result, an item of a `List` or array literal, a `match` arm's value, or inside any of these where the type expected holds the refined one: `Some(80)` as an `Option[Port]`, `Ok(443)` as a `Result[Port, E]`, `(80, "web")` as a `(Port, Str)`) must be in range, or it is E0140: "0 is not a `Port`, which holds 1 to 65535". A string literal is checked against a pattern as well, once its length is in range: "\"Web\" is not a `Name`, which matches `[a-z0-9]...`".
+- **Any other value is checked when the program runs**, by `Port.from(v)`, which takes a value of the base type and returns `Result[Port, Str]`: `Port.from(70000)` is `Err("expected a whole number from 1 to 65535, found 70000")`, and `Tag.from("x")` is `Err("expected a string that matches `v[0-9]+`")` (the string itself is left out, as it may be a secret). Handle it with `?`, `??` or `match` as any `Result`; a failed check is never a panic. A value of the base type where a `Port` is expected is E0201, with a note that says to check it with `Port.from(v)`. Another module writes `net.Port.from(v)`. `from` is the only function on the type itself (E0108 for others).
 - **A refined value is a value of its base** at the top level: a `Port` can be passed, returned or bound where an `Int` is expected, compared with an `Int`, printed, and its base type's methods called on it. Arithmetic on it gives the base, so `p + 1` is an `Int`, and the checker does not narrow a value after an `if`: to get a `Port` back, check it with `Port.from`. Inside a container it is not widened: a `List[Port]` is not a `List[Int]` (E0201); map it to change it.
 - `json`, `yaml` and `toml` (section 19) check a refined value as they decode it, at any depth: a field, a list's item, an `Option`. A value out of range fails the decode with the same message, naming its place ("`port`: expected a whole number from 1 to 65535, found 0", "`ports[1]`: ..."). Encoding writes the base value. `sql` binds it as its base and checks it as it reads a row.
 - At run time a refined value is its base value: it costs nothing to carry. In patterns, a refined value matches the base's literals (`match p { 22 => ..., _ => ... }`).
-- `pub type` exports it, like an alias. A refined type has no methods of its own, and no `shape` yet.
+- `pub type` exports it, like an alias.
+- **Methods.** `fn privileged(self: Port) -> Bool` is a method of `Port`, as on a struct: declared in the type's module, `pub` to call it from another (E0402 otherwise). A refined value has its base's methods too, so a method cannot take one of their names (E0106: "`Port` already has a method `abs`, from its base `Int`"). A method of the base is not one of the refined type's: inside it, `self + 1` is an `Int`, and `Port.from` makes a `Port` again.
+- **Shape.** A struct or enum holding a refined value can `@derive(shape)` (section 19, `shape`): the refined value is described as its base, taken apart as its base's value, and checked as it is built, so a value out of range does not fit ("shape: expected a whole number from 1 to 65535, found 0"). `shape.of()` gives the shape of a refined type itself as well.
 
 ### Methods
 
@@ -306,6 +345,7 @@ let p = a.add(b).add(c)
 
 - `self` must be the first parameter, and its type a struct or enum declared in the program, generic or not, or one of the built-in types below (E0110).
 - A file can add methods to `Int`, `Float`, `Bool`, `Str`, `Bytes`, `List[T]`, `Map[K, V]`, `Option[T]`, `Result[T, E]` and `IoError`: `fn shout(self: Str) -> Str { self.to_upper() + "!" }` makes `"hi".shout()` work **in that file only**. Built-in types belong to no module, so this keeps two modules' helpers from clashing; such a method cannot be `pub` (E0110), and it cannot reuse the name of a built-in method (E0106). Export a plain function to share it. Methods added this way do not count toward interfaces, and capabilities, channels and arrays cannot get methods.
+- A method named for an operator, `add`, `sub`, `mul`, `div`, `rem`, `neg`, `eq` or `lt`, is also called by that operator when it has the operator's shape and is pure: `p + q` is `p.add(q)` (section 5).
 - A method is only called with a dot: `p.add(q)`, never `add(p, q)`. Its name does not clash with a plain function or with methods of other types, so `fn area(self: Circle)` and `fn area(self: Rect)` can both exist.
 - Methods take `self` by value like any parameter; to "change" a value, return the new one, or declare it `mut self`. `fn add(mut self: Buf, x: Int) { self.items.push(x) }` changes the value it is called on, which must be a `mut` place, as for `push`: `buf.add(1)`, with no marker on the receiver. The receiver counts as a `mut` argument of the call (E0214). Such a method satisfies an interface method declared `mut self`, and no other: the `mut` markers of a method and of the interface's method must be the same, `self` included (E0111, Interfaces below).
 - A method without the call is a value: `p.add` is a function that calls `add` on `p`, the same as `|q| p.add(q)`. Like a closure, it holds a copy of `p` taken when `p.add` is evaluated, so `[a, b].map(origin.add)` works and later changes to `p` do not reach it. This works for every method that can be called with a dot: user methods, `dyn` and interface-bounded methods, and built-in ones (`let say = out.print`), except `push`, `truncate`, `pop`, `remove` and methods declared `mut self`, which change their receiver (E0215). A method whose other parameters are `mut` is a value of a type that marks them: for `fn count(self: Buf, mut n: Int) -> Int`, `b.count` has type `fn(mut Int) -> Int`. (It is `p.add`, as in Go and Swift, and not `Point.add`: the value already knows its type, and `Name.x` is taken by enum variants and modules.)
@@ -597,6 +637,38 @@ The bitwise operators bind as in Go: `|` and `^` with `+`, `&` and the shifts wi
 Both operands must have the same type. The **ordered** types are the integer types, `Float`, `Float32`, `Str` and `Bytes` (byte order), `Bool` (`false` first), `()`, and lists, arrays, tuples, structs and enums whose items are ordered. Those compare item by item: lists and arrays lexicographically (a prefix comes first), tuples and structs field by field in declaration order, enums by variant in declaration order and then by payload, so `None` sorts after every `Some`. Maps, functions, capabilities, channels, `dyn` values and type parameters have no order (E0201), unless the type parameter has the bound `Ordered` or `Key` (section 4). On `Int`, `/` truncates toward zero, `%` takes the sign of the dividend, and division or remainder by zero panics. On `Float` and `Float32`, comparisons follow IEEE, so NaN is unequal to everything, and division by zero gives infinity. Inside a list, tuple, struct or enum, and in `sort()`, floats use a total order with NaN first, so sorting never misbehaves.
 
 On a `Simd[T, N]`, `+`, `-`, `*` and `/` take number lanes, `%`, `<<` and `>>` integer lanes, and `&`, `|` and `^` integer or `Bool` lanes; `-x` takes the lanes `-x` takes, and `~x` integer lanes. Each works lane by lane, giving lane `i` what the scalar operator gives lane `i` of each operand, so a division by zero in any lane panics, as for the scalar. The right operand may be a scalar of the lane type, which goes in every lane: `v * 2.0`, `bytes >> 4`. `==` and `!=` compare every lane and give one `Bool`. `<`, `<=`, `>` and `>=` are refused (E0201), because a vector has no single order: the methods `lt`, `le`, `gt` and `ge` compare lane by lane and give a `Simd[Bool, N]`, a mask (section 11).
+
+### Operators on a program's own types
+
+A struct or enum the program declares gets an operator by having the method it calls. The set is fixed, and no other symbol can be given a meaning:
+
+| Operator | Calls |
+| --- | --- |
+| `a + b`, `a - b`, `a * b`, `a / b`, `a % b` | `a.add(b)`, `a.sub(b)`, `a.mul(b)`, `a.div(b)`, `a.rem(b)` |
+| `-a` | `a.neg()` |
+| `a == b`, `a != b` | `a.eq(b)`, `!a.eq(b)` |
+| `a < b`, `a >= b` | `a.lt(b)`, `!a.lt(b)` |
+| `a > b`, `a <= b` | `b.lt(a)`, `!b.lt(a)`, with `a` still evaluated first |
+
+```
+struct Vec2 {
+    x: Float,
+    y: Float,
+}
+
+fn add(self: Vec2, o: Vec2) -> Vec2 { Vec2 { x: self.x + o.x, y: self.y + o.y } }
+fn mul(self: Vec2, k: Float) -> Vec2 { Vec2 { x: self.x * k, y: self.y * k } }
+fn neg(self: Vec2) -> Vec2 { Vec2 { x: -self.x, y: -self.y } }
+
+let p = -a + b * 2.0            // a.neg().add(b.mul(2.0))
+```
+
+- The operator is the method call, nothing more: the left operand is the receiver, so the type is known from it (`2.0 * v` is a `Float` times a `Vec2`, refused), and everything about the call (privacy, E0402; deprecation, W0003) is the method's.
+- The method has the operator's shape (E0119): `add`, `sub`, `mul`, `div` and `rem` take one value besides `self`, of any type, and give any type, so `v * 2.0` and `money / 3` can be written; `neg` takes none; `eq` and `lt` take another value of the same type and give a `Bool`.
+- The method must be **pure** (section 9), so `a + b` can never use a capability (E0119): no parameter is `mut`, nothing it takes, the operands included, holds a capability, a function, a channel, an `Atomic` or a `Shared`, and its type parameters have no bounds but `Ordered` and `Key`, whose methods it could otherwise call.
+- A type without the method has no operator: `+` on a struct with no `add` is E0201, which names the method to write. `==` and `<` are the exception, as structs and enums already compare field by field (section 5, above); a type with `eq` or `lt` compares with its own method instead, and only where it is the operand itself: `==` on a list, a tuple or a struct holding it, `sort()`, `min()`, `distinct()`, `contains()`, map keys and the bounds `Ordered` and `Key` still compare field by field. A type that wants one order everywhere writes its fields so that order is the right one, as `bigint` and `decimal` do.
+- A type parameter has no operators of this kind, even with a bound whose interface declares `add`: in `fn sum[T: Add](xs: List[T])`, write `x.add(y)`.
+- The built-in types keep their operators: a method a file adds to `Int` or `Str` (section 4) never changes what `+` does, and a `Simd`'s operators are its own (above). A refined type's operators (section 4) are its base's, whatever methods it has.
 
 ### Literals and constructors
 
@@ -1419,7 +1491,20 @@ fn main(root: Root) {
 - `root.signals.stop_requested()` returns a `Chan[()]` that closes when the program is first told to stop, by SIGTERM (`kill`, a service manager, Docker, Kubernetes) or SIGINT (Ctrl-C). It is the same channel every time, and since it closes rather than giving a value, every task sees it, however many and whenever they look: `stop.recv()` in a `select` arm, or `group ... until stop.recv()`. Waiting on it is never a deadlock.
 - Only asking changes what a signal does. A program that never calls `stop_requested()` is ended by the signal at once, as before (or, as process 1 of a container, not at all: there the system ignores a signal nothing handles, and the container is killed later). So is one that asked and kept no copy of the channel, or that closed the channel itself, since nothing in it could hear.
 - Stopping is the program's to do: `main` returns when it is ready, its `defer`s run, and the exit status is what `main` gives (0, or 1 for an `Err`). A second SIGTERM or SIGINT ends the program at once, with no `defer` and no more output, and the status a shell shows for that signal, 143 or 130: so a second Ctrl-C always works. This holds for process 1 of a container too.
-- A signal the program was started ignoring stays ignored (`nohup`, a shell script's background job). Other signals are not touched: SIGHUP, SIGQUIT and the rest do what the system does by default.
+- A signal the program was started ignoring stays ignored (`nohup`, a shell script's background job). Other signals are not touched unless asked for with `on`: SIGQUIT and the rest do what the system does by default.
+- `root.signals.on(name)` returns a `Chan[()]` that gets a `()` each time the signal `name` comes: `"SIGHUP"` (by custom, read the configuration again), `"SIGUSR1"` or `"SIGUSR2"`; any other name panics (SIGTERM and SIGINT come through `stop_requested`). Each call makes a channel of its own with room for one value, so every task that asked hears each signal; a signal that comes while the value before is still unread is heard once, as the system counts a pending signal once. The channel never closes, and waiting on it is never a deadlock. Asking installs the handler for good: from then on the signal no longer ends the program (SIGHUP's default), and a signal the program was started ignoring stays ignored, as above.
+
+```
+let reload = root.signals.on("SIGHUP")
+let stop = root.signals.stop_requested()
+let mut going = true
+while going {
+    select {
+        reload.recv() => cfg.set(read_config(fs)),
+        stop.recv() => { going = false },
+    }
+}
+```
 - Kubernetes sends SIGTERM and stops sending the pod new connections at the same time, so some still arrive just after; a `preStop` hook that sleeps a few seconds covers them. It kills what is left 30 seconds after the signal (`terminationGracePeriodSeconds`), `docker stop` after 10.
 
 ### Sockets
@@ -1798,6 +1883,7 @@ fn main(root: Root) {
 | `Stdin` | `read_line()` | `Option[Str]`, without the newline (or `\r\n`); `None` at the end of input. Waiting for input parks the task; one task reads at a time, so tasks reading together each get whole lines |
 | `Stdin` | `read_all()` | `Str`, the rest of the input |
 | `Signals` | `stop_requested()` | `Chan[()]`, which closes at the first SIGTERM or SIGINT (section 10) |
+| `Signals` | `on(name: Str)` | `Chan[()]`, which gets a `()` at each SIGHUP, SIGUSR1 or SIGUSR2 named (section 10) |
 | `Env` | `get(name)` | `Option[Str]`; `None` if unset or not granted |
 | `Net` | `get(url)` | `Result[HttpResponse, IoError]`: `status`, `headers` (`Map[Str, Str]`, lowercased names), `body`; http and https (section 10) |
 | `Net` | `only(host)` | `Net`; `host` is `name`, `name:port` or `*`, for UDP with `/udp` after it |
@@ -2043,6 +2129,8 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0114 | a struct that contains itself by value |
 | E0115 | `return`, `?`, `break` or `continue` that would leave a `defer` body |
 | E0117 | a struct or enum that holds itself with type arguments that grow at each level (`Nested[T]` holding `Nested[List[T]]`) |
+| E0118 | a generic function that calls itself with type arguments that grow at each call (`f[T]` calling `f([x])`) |
+| E0119 | an operator on a program's own type whose method has the wrong shape or is not pure (section 5) |
 | E0120 | an ambiguous name promoted from two embedded structs at the same depth |
 | E0121 | embedding something that is not a struct |
 | E0122 | a named argument that names no parameter, names one twice, comes before a positional argument, or is given to a callee without parameter names |
@@ -2059,7 +2147,12 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0133 | a `default()` or a `shape.of()` whose type is not known, or has no `@derive(default)` or `@derive(shape)`, or a `shape.of()` of a type with a field private to another module |
 | E0134 | a `yield` where no generator can take it (a function that does not return `Iter[T]`, a closure, a `defer` body, a `group`, after a `defer`), `return value` in a generator, or a generator with a `mut` parameter |
 | E0140 | a literal outside the range of the refined type expected where it is written (`let p: Port = 0`) |
-| E0141 | a refined type that is not one: a base other than `Int`, a fixed-size integer type or `Str`, type parameters, `len` on an integer or none on a `Str`, an empty range, or one outside the base type |
+| E0141 | a refined type that is not one: a base other than `Int`, a fixed-size integer type or `Str`, type parameters, `len` or `matches` on an integer or neither on a `Str`, a pattern that is not one, an empty range, or one outside the base type |
+| E0142 | a contract's condition that does more than compute: it reads a parameter holding a capability, a function or a channel, or uses `?`, a `mut` place or tasks |
+| E0143 | `old(...)` outside an `ensures`, nested, or reading no `mut` parameter; a parameter named `result` in a function with an `ensures` |
+| E0144 | an `ensures` on a generator |
+| E0150 | a format spec in an interpolation that does not parse, or asks the value for what its type does not have (`{n:.2}` on an `Int`, `{s:x}` on a `Str`) |
+| E0151 | a value in a tagged string that the tag does not take and that cannot be lifted into the type it takes, or a tag whose value type is not known |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -2130,13 +2223,14 @@ attr       = "@" IDENT "(" literal { "," literal } ")" ;   (* no space after "@"
            | "@derive" "(" IDENT { "," IDENT } [ "," ] ")" ;   (* before a struct or an enum *)
 literal    = STRING | INT | "true" | "false" ;  (* a STRING on one line, without interpolation *)
 alias      = "type" IDENT [ generics ] "=" type [ "where" refine ] ;
-refine     = [ "len" ] ( bound ( ".." | "..=" bound | "..<" bound ) | ( "..=" | "..<" ) bound ) ;   (* section 4 *)
+refine     = [ "len" ] range [ "," "matches" STRING ] | "matches" STRING ;   (* section 4; a STRING on one line, without interpolation *)
+range      = bound ( ".." | "..=" bound | "..<" bound ) | ( "..=" | "..<" ) bound ;
 bound      = [ "-" ] INT ;
 foreign    = "foreign" STRING "{" { { attr } [ "pub" ] [ "blocking" ] "fn" IDENT "(" [ fnparams ] ")" [ "->" type ] ( NL | ";" ) } "}" ;
 interface  = "interface" IDENT [ generics ] "{" { "fn" IDENT "(" [ "mut" ] "self" { "," fnparam } ")" [ "->" type ] ( "," | NL ) } "}" ;
 test       = "test" STRING [ "(" [ tparams ] ")" ] [ "for" ( IDENT | tuplepat ) "in" "[" expr { "," expr } [ "," ] "]" ] block ;
 bench      = "bench" STRING [ "(" [ params ] ")" ] block ;
-fn         = "fn" IDENT [ bgenerics ] "(" [ fnparams ] ")" [ "->" type ] block ;
+fn         = "fn" IDENT [ bgenerics ] "(" [ fnparams ] ")" [ "->" type ] { ( "requires" | "ensures" ) expr_ns } block ;
 bgenerics  = "[" IDENT [ ":" bound { "+" bound } ] { "," IDENT [ ":" bound { "+" bound } ] } "]" ;
 bound      = IDENT [ "." IDENT ] [ "[" typearg { "," typearg } "]" ] ;   (* an interface, with its arguments *)
 generics   = "[" IDENT { "," IDENT } "]" ;
@@ -2232,7 +2326,7 @@ upat       = "_" | IDENT | tuplepat ;
 - `limen search`, `limen add` and `limen index entry` use the package index (section 18).
 - `limen update`, `limen remove` and `limen deps` change and show the program's packages (section 18).
 - `limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]` prints documentation built from doc comments (section 2) and signatures, as Markdown, or with `--html` as one self-contained page in the design of limen-lang.org (light and dark, nothing fetched; signatures highlighted, capability types marked). An argument that is not a file names a standard library module; `--std` documents all of them. It lists `pub` items and fields (everything with `--all`), with `// private fields` in place of a struct's others; methods appear under their type, and methods on a type the module does not declare (such as `Str`) get their own section. Files are parsed, not type-checked.
-- **`gen`.** `limen gen SCHEMA [-o OUT] [--version V]` writes Limen types from a schema, as the `k8s` package's were written from Kubernetes's OpenAPI description, on stdout or into OUT: a file to keep with the program and generate again when the schema changes, not a step of the build. SCHEMA is YAML or JSON and holds either CustomResourceDefinitions (`apiextensions.k8s.io/v1`, any number of YAML documents) or one OpenAPI 3 description (`components.schemas`) or Swagger 2 one (`definitions`). For a CustomResourceDefinition, the version stored (or the one `--version` names) of each kind becomes a struct with `api_version`, `kind` and `metadata: Option[k8s.ObjectMeta]` and the other properties of its schema, a constructor that fills in the first two (`cron_tab(spec: Some(...))`), `path()` as the `k8s` package's kinds have it (namespaced or not, from the definition's `scope`), and a `KindList` with `items`; each object inside the schema becomes a struct named from where it is (`CronTabSpec`, `CronTabSpecEnvItem` for the items of `env`). For an OpenAPI description each schema becomes a type named by the last part of its name (`io.k8s.api.core.v1.Pod` is `Pod`), and a `$ref` names that type. An object with properties is a struct with a field per property, in the schema's order, named in snake case with `@key` when that changes the name (`cron_spec: Str @key("cronSpec")`, `group_` for `group`), `Option` unless the property is required and not nullable, and a constructor taking the required fields in order and the others by name; `additionalProperties` with a schema is `Map[Str, T]`, and `true` or `{}` `Map[Str, json.Value]`; `allOf` joins its parts; `x-kubernetes-int-or-string` and the format `int-or-string` are `k8s.IntOrString`; a `oneOf` or `anyOf` whose branches are each a different one of string, integer, number and boolean is an enum with a variant per type and its own `@encode` and `@decode`, so in JSON and YAML it is the value itself; a schema with no type, `x-kubernetes-preserve-unknown-fields`, or a `oneOf` with objects among its branches is `json.Value`. A description becomes the comment above its type or field, and what the type does not hold (the values of an `enum`, `minimum` and `maximum`, lengths, `pattern`, `format`, `default`, and a `oneOf` that only restricts an object) is on the comment's last line. A name that is taken gets a number (`ServicePort2`). The file uses `json` and `k8s` only when it needs them, and a program using `k8s` lists the package in limen.toml (section 18). A schema it cannot read, a `$ref` to no schema of the file, and a version the definition does not have are errors, status 1. It is a command only the compiler written in Limen has, as `lint` is.
+- **`gen`.** `limen gen SCHEMA [-o OUT] [--version V]` writes Limen types from a schema, as the `k8s` package's were written from Kubernetes's OpenAPI description, on stdout or into OUT: a file to keep with the program and generate again when the schema changes, not a step of the build. SCHEMA is YAML or JSON and holds either CustomResourceDefinitions (`apiextensions.k8s.io/v1`, any number of YAML documents) or one OpenAPI 3 description (`components.schemas`) or Swagger 2 one (`definitions`). For a CustomResourceDefinition, the version stored (or the one `--version` names) of each kind becomes a struct with `api_version`, `kind` and `metadata: Option[k8s.ObjectMeta]` and the other properties of its schema, a constructor that fills in the first two (`cron_tab(spec: Some(...))`), `path()` as the `k8s` package's kinds have it (namespaced or not, from the definition's `scope`), and a `KindList` with `items`; each object inside the schema becomes a struct named from where it is (`CronTabSpec`, `CronTabSpecEnvItem` for the items of `env`). For an OpenAPI description each schema becomes a type named by the last part of its name (`io.k8s.api.core.v1.Pod` is `Pod`), and a `$ref` names that type. An object with properties is a struct with a field per property, in the schema's order, named in snake case with `@key` when that changes the name (`cron_spec: Str @key("cronSpec")`, `group_` for `group`), `Option` unless the property is required and not nullable, and a constructor taking the required fields in order and the others by name; `additionalProperties` with a schema is `Map[Str, T]`, and `true` or `{}` `Map[Str, json.Value]`; `allOf` joins its parts; `x-kubernetes-int-or-string` and the format `int-or-string` are `k8s.IntOrString`; an integer with a `minimum` or `maximum` is a refined type of its own (section 4), named as a struct made there would be (`pub type CronTabSpecReplicas = Int where 1..=10`, or `Port` for a schema called `Port`), and a string with a `minLength` or `maxLength` likewise (`Str where len 1..=63`), so decoding checks them; an exclusive bound (`exclusiveMinimum: true` beside it, or a number of its own as OpenAPI 3.1 writes it) moves the range one step in, and bounds that are not whole numbers, a range with nothing in it, or an `enum` beside them leave the type plain; a `oneOf` or `anyOf` whose branches are each a different one of string, integer, number and boolean is an enum with a variant per type and its own `@encode` and `@decode`, so in JSON and YAML it is the value itself; a schema with no type, `x-kubernetes-preserve-unknown-fields`, or a `oneOf` with objects among its branches is `json.Value`. A description becomes the comment above its type or field, and what the type does not hold (the values of an `enum`, a number's `minimum` and `maximum`, the lengths of lists and maps, `pattern`, `format`, `default`, and a `oneOf` that only restricts an object) is on the comment's last line. A name that is taken gets a number (`ServicePort2`). The file uses `json` and `k8s` only when it needs them, and a program using `k8s` lists the package in limen.toml (section 18). A schema it cannot read, a `$ref` to no schema of the file, and a version the definition does not have are errors, status 1. It is a command only the compiler written in Limen has, as `lint` is.
 - `limen new DIR [--web]` writes a project to start from into DIR, which must not exist or be empty; its name is DIR's last part (letters, digits, `-` and `_`). Without `--web`: limen.toml, main.lmn with a test, and a README. With `--web`, a small website: main.lmn routes requests with `http.route` and embeds `pages/` (plain HTML inside `pages/layout.html`) and `assets/` (the stylesheet of limen-lang.org, the mark, the fonts it serves itself, a theme switch), so it needs only the `listen` grant its limen.toml gives. Both pass `limen test`.
 
 ```limen
@@ -2435,7 +2529,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `http` | `net` (Net, Conn) and `listen` (Listener, Conn); trusted with the runtime's own helper that writes a line to stderr, for a handler that panicked |
 | `time` | `clock` and `fs`, for `within` and `load_zone` alone |
 | `sql` | `fs` (the database file's directory); trusted with C (`[trust] foreign = ["sql"]`) to call SQLite |
-| `log` | `stdout`, `stderr` and `clock`: a Logger holds where it writes and, for timestamps, a clock |
+| `log` | `stdout`, `stderr`, `clock` and `fs`: a Logger holds where it writes (`to_file` an `Fs`) and, for timestamps, a clock |
 | `path` | `fs`, for `walk` alone |
 | `uuid` | `rand` and `clock`, for `v4` and `v7` alone |
 | `postgres` | `net` and `rand` (SCRAM's nonce) |
@@ -2447,8 +2541,9 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `grpc` | `net`, `listen` (`serve_forever`) and `clock` (deadlines) |
 | `crypto` | `rand` (keys and nonces); trusted with the runtime's own helper, which calls OpenSSL as TLS does |
 | `protobuf` | nothing: pure; trusted with the runtime's own helper for a `Float`'s bits |
-| `metrics` | `clock`, for `instrument` alone, which times requests; trusted with the same helper for a `Float`'s bits, to keep one in an `Atomic` |
-| `trace` | `clock` (a span's times), `rand` (its ids) and `net` (`otlp_http`, `otlp_grpc` and a span's `request`); nothing trusted |
+| `metrics` | `clock`, for `instrument` alone, which times requests; trusted with the same helper for a `Float`'s bits, to keep one in an `Atomic`, and with the runtime's own numbers (tasks, memory, CPU time, descriptors) for `runtime` |
+| `trace` | `clock` (a span's times), `rand` (its ids) and `net` (`otlp_http`, `otlp_grpc` and a span's `request`), and what a Logger holds (`stdout`, `stderr`, `fs`), for `span.logger`; nothing trusted |
+| `otlp` | `net` (`over_http`, `over_grpc`), `clock` (the times of metrics and log records), and what a Logger holds (`stdout`, `stderr`, `fs`), for `logs.logger`; nothing trusted |
 
 A module missing from the list may take nothing. `limen caps FILE --all` shows what each std function takes. What stays trusted, and why:
 
@@ -2666,7 +2761,7 @@ HTTP/1.1, plain or over TLS. The server keeps connections alive between requests
 | --- | --- |
 | `struct Header { name, value }`, `req.header(name)`, `resp.header(name)`, `find_header(headers, name)` | headers; lookup ignores case |
 | `struct Request { method, path, version, headers, body, .. }`, `new_request(method, path, headers = [], body = "")` | `version` is `"HTTP/1.1"` or `"HTTP/1.0"`. It may gain fields, so `new_request` makes one to call a handler with, in a test say |
-| `struct Response { status: Int, headers, body, .. }`, `respond(status, headers, body)`, `text(status, body)`, `json(status, body)`, `reason(status)` | a response; `text` and `json` set its Content-Type |
+| `struct Response { status: Int, headers, body, .. }`, `respond(status, headers, body)`, `text(status, body)`, `json(status, body)`, `html(status, body)`, `reason(status)` | a response; `text`, `json` and `html` set its Content-Type |
 | `get(net, url)`, `post(net, url, content_type, body)`, `request(net, method, url, headers = [], body = "")` | `Result[Response, IoError]`; `http://` and `https://` URLs, read with the `url` module: the request names the path and query (`/` when there is no path), never the `#fragment`, which stays with the client; an IPv6 host is written in brackets (`http://[::1]:8080/`); a URL `url.parse` rejects is an error with its message. Chunked responses decoded, one connection per request. Unless `headers` has an Accept-Encoding, the request says `Accept-Encoding: gzip`, and a body sent with `Content-Encoding: gzip` or `deflate` is decompressed with the `compress` module (up to 64 MiB; damaged data is an error), the response then leaving out Content-Encoding and Content-Length, which describe the bytes sent |
 | `request_fold(net, method, url, headers, body, init, f)` | `Result[(Response, T), IoError]`: the body is passed to `f: fn(T, Str) -> T` piece by piece as it arrives instead of being held in memory, as it was sent (not decompressed: it asks for no encoding unless `headers` does); the response comes back with an empty body |
 | `request_lines(net, method, url, headers, body, f)` | `Result[Response, IoError]`: for a stream that may never end (a Kubernetes watch, server-sent events, a log follow), each line of a 2xx body is passed to `f: fn(Str) -> Bool` as soon as it has arrived, without its `\n` or `\r\n`; `f` returns `false` to stop, and the connection is closed. Any other status is returned with its whole body, and `f` is not called |
@@ -2762,6 +2857,22 @@ fn numbers(r: http.Request, c: Conn) -> Result[(), IoError] {
 
 // in main: http.accept_forever(l, |c| http.serve_stream(c, numbers))
 ```
+
+### html
+
+HTML written with tagged strings (section 2), each value escaped, so text from outside the program never becomes markup. Pure functions.
+
+```
+use html
+
+let items = html.join(todos.map(|t| html"<li>{t.title}</li>"))
+let page = html"<h1>{title}</h1><ul>{items}</ul>"
+http.html(200, page.to_str())   // a response with Content-Type text/html
+```
+
+- `html"..."` is an `html.Html`. A `Str` value is escaped (`&`, `<`, `>`, `"` and `'` become character references), so it is safe in an element or a quoted attribute value; an `Int`, `Float` or `Bool` is written as interpolation writes it; an `Html` value is put in as it is, so pieces nest; an `Option` of one of those is nothing when it is `None`. The literal text is the program's own markup.
+- `Html` has a private field, so a program makes one only through a tagged string, `html.join(pieces)` (the pieces one after another), or `html.trusted(markup)`, which takes the markup as it is and is the one place to look for markup from outside the program. `h.to_str()` is the text, and `html.escape(s)` the escaping alone.
+- Escaping is for text and attribute values. A value inside `<script>` or `<style>`, in an unquoted attribute, or in a URL attribute (`href="{url}"` with a `javascript:` URL) needs checking of its own.
 
 ### list
 
@@ -2909,9 +3020,9 @@ use sql
 
 fn main(root: Root) -> Result[(), IoError] {
     let db = sql.open(root.fs, "app.db")?          // --grant fs=DIR
-    db.exec("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER)")?
-    db.exec("INSERT INTO users (name, age) VALUES (?, ?)", [sql.Text("Ada"), sql.Int(36)])?
-    for row in db.query("SELECT id, name, age FROM users WHERE age > ?", [sql.Int(30)])? {
+    db.exec(sql"CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER)")?
+    db.exec(sql"INSERT INTO users (name, age) VALUES ({"Ada"}, {36})")?
+    for row in db.query(sql"SELECT id, name, age FROM users WHERE age > {30}")? {
         root.stdout.print("{row.int("id") ?? 0} {row.text("name") ?? ""}")
     }
     db.close()
@@ -2919,17 +3030,16 @@ fn main(root: Root) -> Result[(), IoError] {
 ```
 
 - `sql.open(fs, name)` opens or creates the database file `name` under the directory `fs` grants (the name is walked from the `Fs` as every `Fs` operation is), read-only when `fs` is read-only (the file must then exist). `sql.memory()` is a fresh in-memory database. Both return `Result[Db, IoError]`: `Denied` when the path is outside the grant, `Failed` with SQLite's message otherwise.
-- `Db` is a plain value naming the connection, so `db.exec(text, params)` and `db.query(text, params)` take nothing else. It holds a random id in the runtime's handle table, not the connection's pointer, so a `Db` cannot be forged; code that holds one can change that database and nothing else. It can be passed to tasks, which share the one connection safely (SQLite serialises it). For queries that run in parallel, give tasks connections of their own. `db.close()` closes it once operations running in other tasks finish; after that every operation on it, and a second close, is `Err(Failed("sql: the database is closed"))`. One that is never closed stays open until the program exits.
-- Values go in as parameters, never into the SQL text: each `?` takes the next item of `params`, a `List[sql.Value]`, which is `sql.Null`, `sql.Int(n)`, `sql.Float(x)`, `sql.Text(s)` or `sql.Blob(bytes)`. The number of `?`s must match the list.
+- `Db` is a plain value naming the connection, so `db.exec(q)` and `db.query(q)` take nothing else. It holds a random id in the runtime's handle table, not the connection's pointer, so a `Db` cannot be forged; code that holds one can change that database and nothing else. It can be passed to tasks, which share the one connection safely (SQLite serialises it). For queries that run in parallel, give tasks connections of their own. `db.close()` closes it once operations running in other tasks finish; after that every operation on it, and a second close, is `Err(Failed("sql: the database is closed"))`. One that is never closed stays open until the program exits.
+- A statement is a `sql.Query`, its `text` and its `params`, and the functions that run one take nothing else, so values go in as parameters, never into the SQL text. A tagged string writes one (section 2): `sql"SELECT * FROM users WHERE name = {name} AND age > {age}"` is the text `SELECT * FROM users WHERE name = ? AND age > ?` with the parameters `name` and `age`. A value can be an `Int`, `Float`, `Str`, `Bytes`, `Bool` (`1` or `0`), a `sql.Value`, or an `Option` of one, NULL for `None`; another `sql.Query` is spliced in, its text and its parameters, so a query can be built from pieces (`let cond = sql"done = {false}"` then `sql"SELECT * FROM todos WHERE {cond}"`). `sql.ident(name)` is a name quoted as an identifier (`"name"`, a `"` in it doubled), for a table or column that is not known until run time: `sql"SELECT * FROM {sql.ident(table)}"`. Text built at run time goes through `sql.raw(text, params = [])`, where each `?` takes the next item of `params`, a `List[sql.Value]`, which is `sql.Null`, `sql.Int(n)`, `sql.Float(x)`, `sql.Text(s)` or `sql.Blob(bytes)`; the number of `?`s must match the list. `sql.raw` is the one way to put a `Str` into the text, so it is the one place to look for SQL injection.
 - `exec` returns the number of rows changed. With no parameters its text may hold several statements separated by `;` (a schema); with parameters it must be exactly one.
 - `query` runs one statement and returns every row as a `List[sql.Row]`; `query_one` returns the first, as an `Option`. A row holds `columns` (names) and `values`. `row.get(name)` is the `Value`; `row.int(name)`, `row.float(name)` (an integer reads as a float too), `row.text(name)` and `row.blob(name)` are `Option`s, `None` for NULL; `row.is_null(name)`. Asking for a column the row does not have, or reading one as the wrong type, panics: that is a bug in the query or the code, not a condition to handle.
-- `params` defaults to `[]` on `exec`, `query`, `query_one`, `all` and `one`: `db.exec("CREATE TABLE ...")`.
-- **Rows as structs.** `db.all(text, params)` returns every row read into a struct, `db.one(text, params)` the first as an `Option`, and `sql.decode(row)` reads one row; `sql.values(x)` is a struct's fields as parameters, in the order the struct declares them:
+- **Rows as structs.** `db.all(q)` returns every row read into a struct, `db.one(q)` the first as an `Option`, and `sql.decode(row)` reads one row; `sql.values(x)` is a struct's fields as parameters, in the order the struct declares them:
   ```
   struct User { id: Int, name: Str, age: Option[Int] }
 
-  let users: List[User] = db.all("SELECT id, name, age FROM users WHERE age > ?", [sql.Int(30)])?
-  db.exec("INSERT INTO users (id, name, age) VALUES (?, ?, ?)", sql.values(u))?
+  let users: List[User] = db.all(sql"SELECT id, name, age FROM users WHERE age > {30}")?
+  db.exec(sql.raw("INSERT INTO users (id, name, age) VALUES (?, ?, ?)", sql.values(u)))?
   ```
   Each field reads the column of its name, or of its `@key` (`full_name: Str @key("full-name")`), so a query names the columns the struct has (`SELECT *` works when they match). A field is `Int`, a fixed-size integer (`Int8` to `Int32`, `UInt8` to `UInt64`: an integer column, its value in the type's range or `Err(Failed("sql: column `a` holds 128, but `R.a` is an `Int8`, from -128 to 127"))`; a `UInt64` is stored as the `Int` of the same bits, and reads back exactly), `Float` (an integer column reads as a float too), `Str`, `Bool` (stored as `0` or `1`), `Bytes`, or an `Option` of one of those, `None` for NULL. It can also be a type with `@encode` and `@decode` (section 19, json) whose representation is one of those types, or an `Option` of one: it is stored as its representation, and its `@decode` error is the field's, `Err(Failed("sql: column `id` for `Row.id`: expected `id-N`"))`. A representation that is not a column type is E0212 ("its field `p` is a `IntOrString`, represented as `json.Value`, which is not a column type"). A column the row does not have, NULL in a field that is not an `Option`, and a value of the wrong type are `Err(Failed(...))` naming the column and the field ("no column `full-name` for `Person.full_name`"): rows come from outside the program, so unlike `row.int(name)` this does not panic. As with `json.encode`, the compiler writes the conversion for each struct it is used with, so the struct must be known where the call is (E0212); a type that is not a struct, or a field of another type, is E0212 too.
 - `db.transaction(|| { ...; Ok(v) })` runs the closure between `BEGIN` and `COMMIT`. If it returns `Err` or panics, the transaction is rolled back and the error (or the panic) goes on. Transactions do not nest: starting one inside another is an `Err`.
@@ -2959,7 +3069,7 @@ fn main(root: Root) -> Result[(), IoError] {
 
 - `postgres.connect(net, rand, address, weak_login = false)` connects and logs in. `address` is `postgres://user:password@host:port/database` (`postgresql://` too; percent-escapes in the parts are decoded); the port defaults to 5432 and the database to the user's name. Logging in takes SCRAM-SHA-256 (Postgres's default since 14), and the server must prove it knows the password too: a server that skips that step is refused. `Rand` gives SCRAM's nonce. MD5 and cleartext logins send what an impostor posing as the server could reuse or read, so they are refused unless the call asks for them with `weak_login: true` (on `pool` too). A refused login is `Err(Failed("postgres: password authentication failed for user \"app\" (28P01)"))`, the server's message and its SQLSTATE code, as every server error is.
 - The connection is TLS, with the server's certificate checked against the address's host, unless the address says `?sslmode=disable`. Postgres asks for TLS inside the plain connection (an SSLRequest), and the client starts it with `conn.start_tls`; a server that does not offer TLS is an error saying to add `?sslmode=disable`. Every other `sslmode` (`require`, `verify-full`, `prefer`, ...) means TLS with the certificate checked, the only TLS Limen speaks.
-- `exec(text, params = [])`, `query`, `query_one`, `all`, `one`, `transaction` and `close` are as in `sql`, with Postgres's placeholders: `$1`, `$2`, ... take `params` in order. Without parameters a statement goes as one simple query, so `exec` may hold several statements separated by `;`; with them it goes as Parse, Bind, Execute and Sync, each value as text. `exec` returns the rows the statement changed, from the server's `INSERT 0 3`.
+- `exec(text, params = [])`, `query`, `query_one`, `all`, `one`, `transaction` and `close` are as in `sql`, but take the text and its parameters rather than a tagged query, with Postgres's placeholders: `$1`, `$2`, ... take `params` in order. Without parameters a statement goes as one simple query, so `exec` may hold several statements separated by `;`; with them it goes as Parse, Bind, Execute and Sync, each value as text. `exec` returns the rows the statement changed, from the server's `INSERT 0 3`.
 - `postgres.Value` has the same variants as `sql.Value`, `Null`, `Int`, `Float`, `Text` and `Blob`, and may gain others. A column reads by its type: `bool` as `Int(1)` or `Int(0)`, `smallint`, `integer`, `bigint` and `oid` as `Int`, `real` and `double precision` as `Float`, `bytea` as `Blob`, and everything else (`numeric`, `text`, dates, `json`) as `Text`, the server's text for it. A struct's `Bool` field goes as the text `true` or `false`.
 - `postgres.decode(row)`, `db.all(text, params)`, `db.one(text, params)` and `postgres.values(x)` convert rows and structs as `sql`'s do: the compiler writes the conversion for each struct, and a row that does not fit is an `Err` naming the column and the field.
 - A `Db` is one connection, used by one task at a time: a statement is a request and its whole answer. `postgres.pool(net, rand, address, size, weak_login = false)` opens `size` connections and returns them in a `Chan[Db]`; `postgres.using(pool, |db| ...)` takes one, waiting while all are in use, runs the closure, and puts the connection back however the closure ends. A server shares the pool with every request.
@@ -3379,6 +3489,14 @@ fn main(root: Root) {
 | `parse_level(s) -> Result[Level, Str]`, `level_name(level)` | `debug`, `info`, `warn` (or `warning`) and `error`, ignoring case, for a `--log-level` flag |
 | `l.render(time: Option[Int], level, msg) -> Str` | the line the Logger would write, with its format and fields, without writing it and whatever its level: for tests and other destinations |
 | `format_line(format, time: Option[Int], level, msg, fields) -> Str` | the same from the parts, with fields whose values are text |
+| `to(write: fn(Str)) -> Logger` | a Logger handing each line, without its newline, to `write`: a list a test reads, a socket |
+| `to_file(fs, path) -> Logger` | a Logger appending each line to the file `path` (below) |
+| `to_records(take: fn(Record)) -> Logger` | a Logger handing each message to `take` as a `Record`, its parts apart, for a destination with fields of its own (`otlp`) |
+| `l.tee(take: fn(Record)) -> Logger` | the Logger also handing each message it writes, at its level, to `take` |
+| `struct Record { time: Option[Int], level, msg, fields: List[Field] }`, `struct Field { key, value: Str, bare: Bool }` | a message as `to_records` and `tee` hand it over; `bare` marks a field given with `int`, `float` or `bool` |
+| `rec.line(format) -> Str`, `l.record(time, level, msg) -> Record` | the line a Logger of that format would write for a record; the record a Logger would hand over |
+
+**Other destinations.** `to(write)` calls `write` in the task that logs, so lines from many tasks can come at once; a `write` that must not be called by two at once should send on a channel. `to_file(fs, path)` opens the file for each line and appends the line and its newline, so a file moved away (logrotate) is started again at the next line; a line that cannot be written is lost rather than stopping the program. `tee` keeps the Logger's own destination and adds one: `log.to_stderr(err).json().tee(logs.sink())` writes JSON lines to Stderr, for `kubectl logs`, and hands the same messages to an OTLP log buffer. A Record's `time` is epoch milliseconds from the Logger's Clock, `None` without one.
 
 In text, the message's line breaks and other control characters are escaped, so a message is always one line, and a value that is empty or holds spaces, quotes or `=` is quoted. A `Float` is written as `to_str()` writes it (`0.25`, `3.0`, `1.5e+21`); JSON has no NaN or infinity, so those three are the strings `"nan"`, `"inf"` and `"-inf"`.
 
@@ -3395,7 +3513,7 @@ l.int("conn", id).debug("accepted")      // written
 
 Reading the level is one atomic load. `l.level(min)` on such a Logger goes back to a level of its own. A Logger holds only the reading half of the `LevelVar`: code handed a Logger logs at the shared level and cannot change it, and only code handed the `LevelVar` itself can `set` it. A `LevelVar` is no capability and needs no grant: `limen caps` shows a function taking one as `pure itself, runs callbacks (via log.LevelVar.read)`.
 
-A function taking a Logger takes the capabilities it holds, so `limen caps` shows them, `Stderr (via log.Logger.sink.ToStderr)`, with `+ callbacks`, since the Logger may read a shared level. Make a Logger with `to_stdout` or `to_stderr`; its fields are private.
+A function taking a Logger takes the capabilities it holds, so `limen caps` shows them, `Stderr (via log.Logger.sink.ToStderr)`, with `+ callbacks`, since the Logger may read a shared level or hand its lines to a function. Make a Logger with `to_stdout`, `to_stderr`, `to`, `to_file` or `to_records`; its fields are private.
 
 ### metrics
 
@@ -3435,6 +3553,13 @@ fn main(root: Root) -> Result[(), IoError] {
 | `reg.response() -> http.Response`, `content_type()` | `render`'s text as a 200 response with its Content-Type, `text/plain; version=0.0.4; charset=utf-8` |
 | `reg.route(path = "/metrics") -> http.Route` | a route answering GET `path` with `reg.response()` |
 | `reg.instrument(clock, routes) -> List[http.Route]` | `routes` with each handler measured into the registry (below) |
+| `c.inc_exemplar(labels)`, `c.add_exemplar(n, labels)`, `c.exemplar() -> Option[Exemplar]` | count, and keep `labels: List[(Str, Str)]` as the counter's exemplar (below) |
+| `h.observe_exemplar(x, labels)`, `h.exemplars() -> List[Option[Exemplar]]` | observe, and keep `labels` as the exemplar of the bucket `x` falls in; each bucket's, the last for the values above every bound |
+| `reg.render_openmetrics() -> Str`, `openmetrics_content_type()` | every metric in the OpenMetrics text format, with exemplars (below) |
+| `reg.response_for(headers) -> http.Response` | the metrics in the format the request's `Accept` asks for: OpenMetrics when it names `application/openmetrics-text`, else `response()`'s; `route` answers with it |
+| `reg.gauge_fn(name, help, read: fn() -> Float)`, `reg.counter_fn(name, help, read: fn() -> Float)` | a gauge or a counter with one series, read from `read` at each scrape and each export |
+| `reg.runtime()` | the program's own metrics (below) |
+| `reg.collect() -> List[Metric]` | every metric as it is now: `Metric { name, help, kind, labels, bounds, samples: List[Sample] }`, `Sample { labels, point: Point, exemplars }`, `Point` being `Whole(Int)`, `Real(Float)` or `Spread(List[Int], Float)` (a histogram's count per bucket and sum): what `render` writes and `otlp` sends |
 
 **Shared, and cheap to update.** A registry and the metrics made from it are shared, not copied, as a channel is: every copy of a `Counter` counts into the same number, from any task, and nothing is lost when many tasks update one at once. A counter is an `Atomic`, a gauge and a histogram's sum a `Float` kept in one, and a histogram's buckets one `Atomic` each, so an update is a few atomic steps of the processor and takes no lock. `labels` finds its series with one map lookup per label and builds nothing; a series a hot path updates is better looked up once and kept, `let ok = hits.labels(["GET", "200"])`. Each list of label values is a series kept for as long as the registry is, so label values should come from a small fixed set (a method, a status, a route pattern), never from what a client sends.
 
@@ -3460,6 +3585,12 @@ job_duration_seconds_count 1
 ```
 
 A backslash and a line break are escaped in help and in label values (`\\`, `\n`), and a quote in label values (`\"`). A histogram has a `_bucket` line for each bound, counting the values up to it (so each count includes the ones before), one for `le="+Inf"`, a `_sum` and a `_count`. A whole number is written without a point (`le="1"`, not `1.0`), other numbers as `to_str()` writes them (15 significant digits), and NaN and the infinities as `NaN`, `+Inf` and `-Inf`. A metric without labels has its one series from the start, at zero; one with labels has none until `labels` is first called. The numbers are read as the text is written, not all at one moment: a scrape during updates may count an observation in a histogram's buckets whose value is not in its `_sum` yet, while `_count` and the `+Inf` bucket always agree. A value that is NaN is counted in the last bucket and makes the sum NaN.
+
+**Exemplars.** A counter or a histogram can keep the labels of one update beside a series, usually the trace it happened in, so a spike on a graph leads to a trace of a request that made it: `took.observe_exemplar(secs, span.exemplar())`, `span.exemplar()` (in `trace`) being `[("trace_id", ...), ("span_id", ...)]`. A counter keeps the last exemplar given, a histogram the last for each bucket. Label names are label names, and the names and values together are at most 128 characters (`max_exemplar_length()`), as OpenMetrics has it; more panics. Exemplars are written only by `render_openmetrics`, and sent by `otlp`.
+
+**OpenMetrics.** `render_openmetrics` writes what `render` does with OpenMetrics 1.0's differences: a counter's family is named without `_total` and its sample with it (a counter registered as `jobs_total` is `# TYPE jobs counter` and `jobs_total 3`; one registered as `jobs` gets the sample `jobs_total` too), `# TYPE` comes before `# HELP`, a quote in help is escaped, a histogram's bounds are written as floats (`le="1.0"`), an exemplar follows its sample (`jobs_total 3 # {trace_id="4bf9..."} 1`), and the text ends with `# EOF`. Prometheus asks for it, and stores exemplars, when its exemplar storage is on; `route` answers such a scrape with it, and anything else with the Prometheus text format.
+
+**The program's own metrics.** `reg.runtime()` registers, read at each scrape: `limen_tasks` (tasks running now), `limen_tasks_started_total`, `limen_heap_objects` (objects allocated and not yet freed), `limen_allocations_total`, `limen_threads` (threads running tasks), and, named as every Prometheus client names them so dashboards made for those work, `process_resident_memory_bytes`, `process_cpu_seconds_total`, `process_open_fds`, `process_max_fds` and `process_start_time_seconds`. Memory comes from `/proc/self/statm` on Linux and the task's info on macOS, open descriptors from `/proc/self/fd` or `/dev/fd`; what the system cannot say reads as 0. In WebAssembly only the allocations are counted.
 
 **Measuring a server.** `reg.instrument(clock, routes)` returns the routes with each handler wrapped, and registers three metrics:
 
@@ -3518,6 +3649,10 @@ fn main(root: Root) -> Result[(), IoError] {
 | `s.event(name, attributes: List[Attr] = [])` | something that happened now |
 | `s.fail(message)`, `s.error(e)`, `s.succeed()` | the span's status: failed with `message`; failed with `e.message()` and an `exception` event with `exception.message`, for any `Error`; succeeded. The last call wins; a span never told is `Unset` |
 | `s.rename(name)` | name the span again |
+| `s.link(ctx: SpanContext, attributes: List[Attr] = [])`, `tr.start_linked(kind, name, links: List[SpanContext]) -> Span` | point the span at another span, of another trace or of its own, that it is related to without being its child: the message a consumer handles, the requests a batch gathered; a new trace linked to `links` |
+| `s.logger(l: log.Logger) -> log.Logger` | `l` with the span's `trace_id` and `span_id` as fields, so a line and its trace can be found from each other |
+| `s.exemplar() -> List[(Str, Str)]` | the span's ids as a metric exemplar's labels |
+| `tr.resource() -> List[Attr]` | the tracer's resource as it sends it, `service.name` first |
 | `s.end()` | end it now and hand it to its tracer; only the first `end`, of any copy, counts |
 | `s.context() -> SpanContext`, `s.trace_id() -> Str`, `s.span_id() -> Str` | its ids, in lowercase hex (32 and 16 digits), to log beside a message |
 | `s.recording() -> Bool` | whether it records: its trace is sampled and it has not ended |
@@ -3546,11 +3681,58 @@ fn main(root: Root) -> Result[(), IoError] {
 
 **Clients.** `s.request` is a `Client` span named by the method, with `http.request.method`, `url.full` and `http.response.status_code`, failed when the answer is a 4xx or 5xx (`status 404`), and as `error` when there is none; a `traceparent` or `tracestate` among `headers` is replaced by the span's. `s.rpc(path)` and `s.call_bytes` name a gRPC call's span and give it attributes as `method` does.
 
-**OTLP.** `encode` writes one `ResourceSpans` with the tracer's resource (`service.name`, then the other attributes, any `service.name` among them left out) and one `ScopeSpans`, its scope named `limen.trace`, holding the spans as opentelemetry-proto's `trace/v1` has them: ids as bytes, the times in nanoseconds (the clock's `now_ns`, as `SpanData`'s `start_ns`, `end_ns` and each `Event`'s `time_ns` hold them), the kind, the attributes and events, the dropped counts, the status (code and message), the `tracestate`, and the flags (sampled, and whether the parent is remote). `otlp_http` POSTs it as `application/x-protobuf` to `endpoint` + `/v1/traces` (or to `endpoint` as it is when it ends so), as `OTEL_EXPORTER_OTLP_ENDPOINT` names a collector, with `headers`; an answer that is not a 2xx is `Err(Failed("trace: POST URL answered STATUS"))`. `otlp_grpc` calls `opentelemetry.proto.collector.trace.v1.TraceService/Export` on `address`, over plain TCP (a collector inside a cluster) or TLS, opening a connection for each export so a collector that restarts costs nothing; a status other than OK is `Err(Failed("trace: export to ADDRESS: grpc: ..."))`. Either way a collector's partial success that rejected spans is `Err(Failed("trace: the collector rejected N spans: MESSAGE"))`, and an error on the way says where it was going (`trace: POST URL: ...`), a missing grant staying `Denied`.
+**OTLP.** `encode` writes one `ResourceSpans` with the tracer's resource (`service.name`, then the other attributes, any `service.name` among them left out) and one `ScopeSpans`, its scope named `limen.trace`, holding the spans as opentelemetry-proto's `trace/v1` has them: ids as bytes, the times in nanoseconds (the clock's `now_ns`, as `SpanData`'s `start_ns`, `end_ns` and each `Event`'s `time_ns` hold them), the kind, the attributes, events and links (each with the linked span's ids, `tracestate`, attributes and sampled flag), the dropped counts, the status (code and message), the `tracestate`, and the flags (sampled, and whether the parent is remote). `otlp_http` POSTs it as `application/x-protobuf` to `endpoint` + `/v1/traces` (or to `endpoint` as it is when it ends so), as `OTEL_EXPORTER_OTLP_ENDPOINT` names a collector, with `headers`; an answer that is not a 2xx is `Err(Failed("trace: POST URL answered STATUS"))`. `otlp_grpc` calls `opentelemetry.proto.collector.trace.v1.TraceService/Export` on `address`, over plain TCP (a collector inside a cluster) or TLS, opening a connection for each export so a collector that restarts costs nothing; a status other than OK is `Err(Failed("trace: export to ADDRESS: grpc: ..."))`. Either way a collector's partial success that rejected spans is `Err(Failed("trace: the collector rejected N spans: MESSAGE"))`, and an error on the way says where it was going (`trace: POST URL: ...`), a missing grant staying `Denied`.
 
-**Bounds.** A span keeps 128 attributes and 128 events at most (`max_attributes()`, `max_events()`), as OpenTelemetry's SDKs do, and counts the rest as dropped, which the export says. A tracer keeps `max_pending` ended spans; a span that ends while that many wait is dropped and counted (`dropped()`), so a collector that is down costs that much memory and no more. `flush` sends what is waiting in batches; a batch that fails is dropped, as the SDKs drop one, and its error returned, the spans after it waiting for the next flush.
+**Bounds.** A span keeps 128 attributes, 128 events and 128 links at most (`max_attributes()`, `max_events()`, `max_links()`), as OpenTelemetry's SDKs do, and counts the rest as dropped, which the export says. A tracer keeps `max_pending` ended spans; a span that ends while that many wait is dropped and counted (`dropped()`), so a collector that is down costs that much memory and no more. `flush` sends what is waiting in batches; a batch that fails is dropped, as the SDKs drop one, and its error returned, the spans after it waiting for the next flush.
 
-Left out for now: links between spans; and metrics and logs over OTLP.
+Metrics and logs go to the same collector through `otlp` (below), and `ep.traces()` gives an `otlp` endpoint as a tracer's exporter.
+
+### otlp
+
+A registry's metrics and a Logger's messages sent to an OpenTelemetry collector over OTLP, as `trace` sends spans, over HTTP or gRPC, from one endpoint for all three.
+
+```
+use log
+use metrics
+use otlp
+use trace
+
+fn main(root: Root) {
+    let tr = trace.tracer(root.clock, root.rand, "checkout")
+    let reg = metrics.registry()
+    reg.runtime()
+    let logs = otlp.logs(root.clock)
+    let l = log.to_stderr(root.stderr).json().with_clock(root.clock).tee(logs.sink())
+    let ep = otlp.over_http(root.net, "http://otel-collector:4318")
+    let res = otlp.resource_of(tr)
+    let stop = root.signals.stop_requested()
+    let _ = group g {
+        g.go(|| otlp.metrics(reg, root.clock, res).push_until(ep, stop, |e| root.stderr.print("metrics: {e}")))
+        g.go(|| logs.export_until(ep, res, stop, |e| root.stderr.print("logs: {e}")))
+        g.go(|| tr.export_until(ep.traces(), stop, |e| root.stderr.print("traces: {e}")))
+        // ... the service itself, logging with `l` and `span.logger(l)`
+    }
+}
+```
+
+| Item | Meaning |
+| --- | --- |
+| `over_http(net, endpoint = "http://localhost:4318", headers = []) -> Endpoint` | OTLP over HTTP: each export a POST of protobuf to `endpoint` + `/v1/traces`, `/v1/metrics` or `/v1/logs` |
+| `over_grpc(net, address = "localhost:4317", tls = false, metadata = []) -> Endpoint` | OTLP over gRPC, a connection for each export, as `trace.otlp_grpc` |
+| `endpoint(send: fn(Str, Bytes) -> Result[(), IoError]) -> Endpoint` | one of one's own, given the signal (`traces`, `metrics` or `logs`) and the request's bytes |
+| `ep.traces() -> trace.Exporter`, `grpc_path(signal) -> Str` | the endpoint as a tracer's exporter; the path of a signal's export method |
+| `resource(service, attributes: List[trace.Attr] = []) -> Resource`, `resource_of(tr) -> Resource` | what the metrics and logs are of: `service.name` and more attributes; a tracer's, so all three are filed together |
+| `metrics(reg, clock, res) -> Metrics`, `m.push(ep) -> Result[Int, IoError]`, `m.push_until(ep, stop, failed, every_ms = 60000)`, `m.encode() -> Bytes` | a registry's metrics, counted from now: send every series as it is now and say how many; push every minute until `stop` closes, then once more |
+| `encode_metrics(reg, res, start_ns, now_ns) -> Bytes` | the `ExportMetricsServiceRequest` for the registry at those times |
+| `logs(clock, max_pending = 2048) -> Logs`, `b.sink() -> fn(log.Record)`, `b.logger() -> log.Logger` | a buffer of log records waiting to be sent; the function a Logger hands records to (`tee`, `log.to_records`); a Logger writing only there, with the buffer's clock |
+| `b.flush(ep, res) -> Result[Int, IoError]`, `b.export_until(ep, res, stop, failed, every_ms = 5000)` | send the records waiting, 512 at a time, and say how many; flush every five seconds until `stop` closes, then once more |
+| `b.take(n) -> List[LogData]`, `b.pending()`, `b.dropped()`, `encode_logs(res, records) -> Bytes`, `severity(level) -> Int` | records taken out, for a test; how many wait and were dropped; the `ExportLogsServiceRequest`; a level's severity number |
+
+**Metrics.** Each metric goes as opentelemetry-proto's `metrics/v1` has it, under a scope named `limen.metrics`: a counter as a monotonic cumulative `Sum` (whole numbers as integers), a gauge as a `Gauge`, a histogram as a cumulative `Histogram` with its bounds, its count per bucket, its count and its sum; each series a data point with the label names and values as attributes, counted from when `metrics` was called, and its exemplars, whose `trace_id` and `span_id` labels go as the exemplar's ids and the others as its attributes. Help is the description.
+
+**Logs.** A record goes as `logs/v1`'s `LogRecord` under a scope named `limen.log`: its time (from the Logger's Clock, else none) and the time the buffer got it, its level as a severity (DEBUG 5, INFO 9, WARN 13, ERROR 17) and its name, the message as the body, the fields as attributes (a field given with `int`, `float` or `bool` as an integer, a double or a boolean), and the trace and span ids when the record has `trace_id` and `span_id` fields holding ids, which `span.logger(l)` adds; those two are then not attributes too. A buffer keeps `max_pending` records; one that comes while that many wait is dropped and counted, so a collector that is down costs that much memory and no more. `failed` should log to Stderr, not to the buffer.
+
+**Answers.** As for `trace`: an answer that is not a 2xx, or a status other than OK, is `Err(Failed(...))` saying where it was going; a collector's partial success that rejected some is `Err(Failed("otlp: the collector rejected N data points: MESSAGE"))` (`spans`, `log records`), and a missing grant stays `Denied`. A batch that fails is dropped and its error returned.
 
 ### path
 
@@ -3591,7 +3773,7 @@ fn main(root: Root) {
 
 ### bigint
 
-Integers of any size. An `Int` wraps at 64 bits (section 3); a `BigInt` grows instead. Limen has no operators for library types and no interface that `+` goes through, so arithmetic is methods, `a.add(b)`; comparison is not. A number has exactly one representation, written so that the order of its fields is the order of the numbers, so `==`, `!=`, `<`, `sort()`, `min()`, `distinct()` and map keys all go by value, as for an `Int`: a `BigInt` is plain data, and satisfies `Ordered` and `Key`.
+Integers of any size. An `Int` wraps at 64 bits (section 3); a `BigInt` grows instead. Arithmetic is methods, `a.add(b)`, and the operators call them (section 5): `a + b * c`, `-a`, `a / b`, `a % b`. Comparison is not a method. A number has exactly one representation, written so that the order of its fields is the order of the numbers, so `==`, `!=`, `<`, `sort()`, `min()`, `distinct()` and map keys all go by value, as for an `Int`: a `BigInt` is plain data, and satisfies `Ordered` and `Key`.
 
 | Item | Meaning |
 | --- | --- |
@@ -3628,7 +3810,7 @@ Adding, subtracting, comparing, reading and writing take time in proportion to t
 
 Exact decimal numbers, for money and anything else counted in tenths and hundredths. A `Float` holds 0.1 only approximately, so `0.1 + 0.2 == 0.3` is false; a `Decimal` holds the digits themselves: an integer of any size (the unscaled number, a `bigint.BigInt`) and a scale, how many of its digits come after the point. Adding, subtracting and multiplying are exact. Dividing takes how many decimals to keep and how to round, since a quotient such as 1/3 has no end. Nothing goes through a `Float` except `from_float` and `to_float`.
 
-Arithmetic is methods, as for `bigint`: `price.mul(qty).round(2, decimal.HalfEven)`. Comparison is not. Limen compares structs field by field and has no way for a type to say otherwise, so a `Decimal` has exactly one representation for each number, written so that the order of its fields is the order of the numbers. `==`, `<`, `sort()`, `min()`, `distinct()` and map keys therefore all go by value, and `1.0 == 1.00`: equality and hashing ignore the scale a number was written with. The price is that a `Decimal` does not remember zeros at the end: `parse("1.50")` is the number 1.5, `to_str()` writes `1.5`, and `to_fixed(2)` writes `1.50`. (Keeping the written scale, as Java's `BigDecimal` does, would make `1.0 == 1.00` false and `total == decimal.from_int(10)` wrong for a total of `10.00`.)
+Arithmetic is methods, as for `bigint`, and `+`, `-`, `*` and `-x` call them (section 5): `(price * qty).round(2, decimal.HalfEven)`. `/` does not, since `div` takes how many decimals to keep and how to round (E0119): write `a.div(b, 2, decimal.HalfEven)`. Comparison is not a method. Limen compares structs field by field unless a type has `eq` and `lt` (section 5), and these would not reach a `Decimal` inside a list or a map key, so a `Decimal` has exactly one representation for each number, written so that the order of its fields is the order of the numbers. `==`, `<`, `sort()`, `min()`, `distinct()` and map keys therefore all go by value, and `1.0 == 1.00`: equality and hashing ignore the scale a number was written with. The price is that a `Decimal` does not remember zeros at the end: `parse("1.50")` is the number 1.5, `to_str()` writes `1.5`, and `to_fixed(2)` writes `1.50`. (Keeping the written scale, as Java's `BigDecimal` does, would make `1.0 == 1.00` false and `total == decimal.from_int(10)` wrong for a total of `10.00`.)
 
 | Item | Meaning |
 | --- | --- |
@@ -3716,6 +3898,7 @@ pub fn write[T](rows: List[T], s: shape.Of[T]) -> Result[Str, Str] {
 | `struct Case { name: Str, payload: List[Type] }` | an enum's variant: its name and the types of what it holds |
 | `enum Value` | a value taken apart: `Null`, an Option's `None` (its `Some(x)` is `x` itself, so `Some(None)` reads back as `None`); `Bool(Bool)`, `Int(Int)` (every integer type), `Float(Float)`, `Str(Str)`, `Bytes(Bytes)`; `Items(List[Value])`, a list, and a map as its entries in order, each `Items([key, value])`; `Fields(List[Value])`, a struct's or a tuple's values in declaration order; `Variant(Int, List[Value])`, an enum's variant by its index, with what it holds |
 | `int()`, `float()`, `bool()`, `str()`, `bytes()`, `int8()`, `int16()`, `int32()`, `uint8()`, `uint16()`, `uint32()`, `uint64()` | the shapes of the plain types. A fixed-size integer read back from an `Int` it cannot hold is an error ("shape: 300 does not fit in Int8"); a `UInt64` above the largest `Int` is the `Int` of the same bits |
+| `refined(base, check, widen)` | the shape of a refined type (section 4) from its base's: described and taken apart as the base, and built through `check`, the type's `from`, whose error becomes the shape's ("shape: expected a whole number from 1 to 65535, found 0"); `widen` gives a value's base. `shape.of()` writes it for a refined type |
 | `list(item)`, `option(item)`, `map_of(key, value)`, `result(ok, err)`, `tuple2(a, b)`, `tuple3(a, b, c)`, `tuple4(a, b, c, d)` | the shapes of the types made of others, from theirs: `shape.list(shape.int())` is a `shape.Of[List[Int]]`. `shape.of()` writes these calls from the type; a library can write them itself |
 | `name(t: Type) -> Str` | the type as Limen writes it: `List[Option[Int]]`, `User` |
 | `kind(v: Value) -> Str` | what a value is, for a message: "an Int", "fields" |

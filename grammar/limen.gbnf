@@ -30,7 +30,7 @@ top      ::= use | (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | al
 use      ::= "use" sp1 ident ("/" ident)* (sp1 "as" sp1 ident)?
 # another name for a type: `type Pair[T] = (T, T)`
 alias    ::= "type" sp1 ident sp generics? sp "=" sp type (sp "where" sp1 refine)?
-refine   ::= ("len" sp1)? (rbound sp (".." | "..=" sp rbound | "..<" sp rbound) | ("..=" | "..<") sp rbound)
+refine   ::= ("len" sp1)? (rbound sp (".." | "..=" sp rbound | "..<" sp rbound) | ("..=" | "..<") sp rbound) (sp "," sp "matches" sp1 string)? | "matches" sp1 string
 rbound   ::= ("-" sp)? int
 interface ::= "interface" sp1 ident sp generics? sp "{" ws (imethod (isep imethod)* (ws ",")?)? ws "}"
 imethod  ::= "fn" sp1 ident sp "(" ws ("mut" sp1)? "self" (isep mparam)* (ws ",")? ws ")" (sp "->" sp type)?
@@ -42,7 +42,9 @@ bench    ::= "bench" sp1 plainstr sp tparams? block
 tparams  ::= "(" ws (tparam (isep tparam)* (ws ",")?)? ws ")" sp
 # `clock: virtual Clock`: a clock on virtual time
 tparam   ::= param | ident sp ":" sp "virtual" sp1 "Clock"
-fn       ::= "fn" sp1 ident sp bgenerics? sp "(" ws (dparam (isep dparam)* (ws ",")?)? ws ")" (sp "->" sp type)? sp block
+fn       ::= "fn" sp1 ident sp bgenerics? sp "(" ws (dparam (isep dparam)* (ws ",")?)? ws ")" (sp "->" sp type)? contract* (sp block | sp "\n" ws block)
+# `requires c` and `ensures c`, on the signature's line or one a line after it
+contract ::= (sp1 | sp "\n" ws) ("requires" | "ensures") sp1 expr
 # a parameter with a default value, a constant: `sep: Str = ", "`
 # a function marked `@encode` or `@decode`, which is not a method: its first
 # parameter is not `self`

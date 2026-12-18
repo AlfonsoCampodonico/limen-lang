@@ -1,0 +1,18 @@
+Run options
+  --seed N       Make Rand repeatable.
+  --no-sandbox   Disable the operating-system sandbox for debugging.
+  -- ARGS...     Pass arguments to root.args().
+
+Capability grants
+  --grant net=HOST[:PORT][/udp]|*[/udp]
+  --grant fs=DIR[:ro]
+  --grant listen=HOST:PORT[/udp]
+  --grant env=NAME|*
+  --grant exec=PROGRAM[ ARGS|ARGS...]|*
+  --grant foreign=LIB[,LIB...]|*
+
+  Repeat --grant to add entries. You can also set grants in limen.toml.
+  Stdout, Stderr, Stdin, Clock, Rand and Signals are always available.
+
+The development build is cached. If no C compiler is available,
+run uses the interpreter.

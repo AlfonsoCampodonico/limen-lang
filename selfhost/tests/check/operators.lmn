@@ -1,0 +1,66 @@
+// Operators on a program's own types call its methods: `a + b` is
+// `a.add(b)`, `-a` is `a.neg()`, `==` and `<` go through `eq` and `lt`
+// when the type has them.
+use bigint
+
+struct V {
+    x: Int,
+    y: Int,
+}
+
+fn add(self: V, o: V) -> V {
+    V { x: self.x + o.x, y: self.y + o.y }
+}
+
+fn sub(self: V, o: V) -> V {
+    V { x: self.x - o.x, y: self.y - o.y }
+}
+
+fn mul(self: V, k: Int) -> V {
+    V { x: self.x * k, y: self.y * k }
+}
+
+fn neg(self: V) -> V {
+    V { x: -self.x, y: -self.y }
+}
+
+fn len2(self: V) -> Int {
+    self.x * self.x + self.y * self.y
+}
+
+fn eq(self: V, o: V) -> Bool {
+    self.len2() == o.len2()
+}
+
+fn lt(self: V, o: V) -> Bool {
+    self.len2() < o.len2()
+}
+
+struct Rev[T] {
+    v: T,
+}
+
+fn lt[T: Ordered](self: Rev[T], o: Rev[T]) -> Bool {
+    o.v < self.v
+}
+
+fn pick(xs: List[V], i: Int) -> V {
+    xs[i]
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let a = V { x: 1, y: 2 }
+    let b = V { x: 2, y: 1 }
+    let xs = [a, b]
+    let s = a + b * 2 - -a
+    out.print("{s} {a == b} {a != b} {a < b} {a <= b} {a > b} {a >= b}")
+    out.print("{pick(xs, 0) > pick(xs, 1)} {pick(xs, 1) <= a} {[a] == [b]}")
+    let r = Rev { v: 1 }
+    let q = Rev { v: 2 }
+    out.print("{r < q} {r > q} {r <= q} {r >= q}")
+    let n = bigint.from_int(1 << 40)
+    out.print("{(n * n + bigint.one() - n / bigint.from_int(3) % n).to_str()} {(-n).to_str()} {n > bigint.zero()}")
+    let f = |p: V, k: V| p + k
+    out.print("{f(a, b)}")
+}

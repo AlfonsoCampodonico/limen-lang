@@ -593,6 +593,15 @@ fn fill(e: ast.Expr, x: Str, base: ast.Expr) -> ast.Expr {
 }
 
 fn expr_inner(mut self: F, ind: Int, e: ast.Expr) {
+    // a tagged string, `sql"..."`: the name, then the string as written
+    match tagged(e) {
+        Some((n, s)) => {
+            self.add(n)
+            self.expr_inner(ind, s)
+            return
+        },
+        None => (),
+    }
     match e.desc {
         EInt(_) | EFloat(_) => self.add(self.bare_slice(e.span)),
         EStr(_) => {
@@ -1484,7 +1493,17 @@ fn fn_item(mut self: F, d: ast.FnDecl) {
         Some(t) => self.add(" -> " + ty(t)),
         None => {},
     }
-    self.add(" ")
+    // contracts, one a line, and the body's brace on a line of its own
+    for c in d.contracts {
+        self.new_line(4)
+        self.add(if c.0 { "ensures " } else { "requires " })
+        self.head(4, c.1)
+    }
+    if d.contracts.is_empty() {
+        self.add(" ")
+    } else {
+        self.new_line(0)
+    }
     self.block(0, d.body)
     self.trailing(d.body.span.hi)
 }
@@ -1827,4 +1846,18 @@ pub fn format(file: Str, src: Str) -> Result[Str, Str] {
         k = k + 1
     }
     Ok(out.join(""))
+}
+
+// The tag and the string of a tagged string, `sql"..."`.
+fn tagged(e: ast.Expr) -> Option[(Str, ast.Expr)] {
+    match e.desc {
+        ECall(f, args) if args.len() == 1 => match (f.desc, args[0].desc) {
+            (EVar(n), EMethod(s, "template$", _, margs)) if margs.is_empty() => match s.desc {
+                EStr(_) => Some((n, s)),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
 }

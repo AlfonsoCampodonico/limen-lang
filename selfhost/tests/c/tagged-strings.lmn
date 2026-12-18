@@ -1,0 +1,69 @@
+// Tagged strings: `sql"..."` and `html"..."`, and tags of a program's own.
+use html
+use sql
+
+enum Arg {
+    Nothing,
+    Number(Int),
+    Text(Str),
+}
+
+struct Q {
+    text: Str,
+    args: List[Arg],
+}
+
+fn q(t: Template[Arg]) -> Q {
+    Q { text: t.parts.join("?"), args: t.values }
+}
+
+fn shout(t: Template[Str]) -> Str {
+    let mut out = t.parts[0]
+    for (i, v) in t.values.with_index() {
+        out = out + v.to_upper() + t.parts[i + 1]
+    }
+    out
+}
+
+struct Todo {
+    id: Int,
+    title: Str,
+    done: Bool,
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let id = 7
+    let name = "bo"
+    let none: Option[Int] = None
+    let some: Option[Str] = Some("x")
+    let r = q"id = {id} and name = {name} and a = {none} and b = {some} and c = {Arg.Nothing}"
+    out.print("{r.text} {r.args}")
+    out.print(shout"hi {name} n={id:>4} {[1, 2]}!")
+    out.print("{q"".text.len()} {q"plain".args}")
+
+    let db = sql.memory()?
+    db.exec(sql"CREATE TABLE todos (id INTEGER PRIMARY KEY, title TEXT, done INTEGER, note TEXT)")?
+    let evil = "it's\"; DROP TABLE todos; --"
+    let note: Option[Str] = None
+    db.exec(sql"INSERT INTO todos (title, done, note) VALUES ({evil}, {false}, {note})")?
+    db.exec(sql"INSERT INTO todos (title, done, note) VALUES ({"two"}, {true}, {Some("n")})")?
+    let cond = sql"done = {true}"
+    for row in db.query(sql"SELECT id, title FROM {sql.ident("todos")} WHERE id > {0} AND {cond}")? {
+        out.print("{row.int("id") ?? 0} {row.text("title") ?? ""}")
+    }
+    let todos: List[Todo] = db.all(sql"SELECT id, title, done FROM todos ORDER BY id")?
+    out.print("{todos}")
+    let first: Option[Todo] = db.one(sql"SELECT id, title, done FROM todos WHERE note IS NULL")?
+    out.print("{first.map(|t| t.title) ?? "none"}")
+    let built = sql"x = {1} and y = {2.5} and z = {[1].len()} and w = {sql.Text("t")}"
+    out.print("{built.text} {built.params}")
+    out.print("{db.exec(sql.raw("DELETE FROM todos WHERE id = ?", [sql.Int(1)]))}")
+
+    let items = html.join(todos.map(|t| html"<li class=\"{if t.done { "done" } else { "open" }}\">{t.title}</li>"))
+    let title: Option[Str] = None
+    let page = html"<h1>{title}</h1><p>{todos.len()} items, {1.5} {true}, {3.14159:.2}</p><ul>{items}</ul>{html.trusted("<hr>")}"
+    out.print(page.to_str())
+    out.print(html.escape("a\"b'c<&>"))
+    Ok(())
+}

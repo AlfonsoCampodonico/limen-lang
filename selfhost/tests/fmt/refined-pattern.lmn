@@ -1,0 +1,3 @@
+type Name = Str where len 1..=63,   matches `[a-z]+`
+type Tag = Str where   matches "v\{1\}[0-9]+"
+pub type Empty = Str where matches ""

@@ -1,0 +1,96 @@
+// The methods operators call must have the operator's shape and be
+// pure (E0119); a type without the method has no operator (E0201).
+use decimal
+
+struct C {
+    out: Stdout,
+    n: Int,
+}
+
+fn add(self: C, o: C) -> C {
+    self
+}
+
+struct W {
+    n: Int,
+}
+
+fn add(self: W, a: W, b: W) -> W {
+    self
+}
+
+fn eq(self: W, o: Int) -> Bool {
+    true
+}
+
+fn lt(mut self: W, o: W) -> Bool {
+    false
+}
+
+fn neg(self: W, x: Int) -> W {
+    self
+}
+
+fn sub(self: W, o: W) -> Int {
+    1
+}
+
+struct F {
+    f: fn(Int) -> Int,
+}
+
+fn mul(self: F, o: F) -> F {
+    self
+}
+
+struct N {
+    n: Int,
+}
+
+fn name(self: N) -> Str {
+    "n"
+}
+
+interface Named {
+    fn name(self) -> Str
+}
+
+struct B[T] {
+    v: T,
+}
+
+fn div[T: Named](self: B[T], o: B[T]) -> B[T] {
+    self
+}
+
+struct P {
+    n: Int,
+}
+
+fn eq(self: P, o: P) -> Int {
+    1
+}
+
+fn main(root: Root) {
+    let c = C { out: root.stdout, n: 1 }
+    let w = W { n: 1 }
+    let _x = c + c
+    let _y = w + w
+    let _z = w == w
+    let _z2 = w != w
+    let mut m = w
+    let _q = m < w
+    let _q2 = m > w
+    let _r = -w
+    let _t: Str = w - w
+    let g = F { f: |i| i }
+    let _h = g * g
+    let bn = B { v: N { n: 1 } }
+    let _u = bn / bn
+    let p = P { n: 1 }
+    let _v = p == p
+    let _k = p * p
+    let _l = -p
+    let _d = decimal.zero() / decimal.zero()
+    let _e = w + 1
+}

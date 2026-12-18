@@ -1,0 +1,640 @@
+// OTLP for metrics and logs: a registry's metrics and a Logger's messages
+// sent to an OpenTelemetry collector, as `trace` sends spans, over HTTP or
+// gRPC, from one endpoint.
+//
+//     let ep = otlp.over_http(root.net, "http://otel-collector:4318")
+//     let res = otlp.resource_of(tr)    // the tracer's service and attributes
+//
+//     // metrics: every counter, gauge and histogram of `reg`, once a minute
+//     let m = otlp.metrics(reg, root.clock, res)
+//     g.go(|| m.push_until(ep, stop, |e| l.warn("metrics: {e}")))
+//
+//     // logs: what a Logger writes, kept until sent, every five seconds
+//     let logs = otlp.logs(root.clock)
+//     let l = log.to_stderr(root.stderr).with_clock(root.clock).tee(logs.sink())
+//     g.go(|| logs.export_until(ep, res, stop, |e| l.warn("logs: {e}")))
+//
+//     // traces, to the same collector
+//     g.go(|| tr.export_until(ep.traces(), stop, |e| l.warn("traces: {e}")))
+//
+// Metrics go as OTLP's cumulative sums (counters), gauges and histograms
+// with explicit bounds, each series a data point with its labels as
+// attributes and its exemplars, the start time being when `metrics` was
+// called. A log record carries its time, its level as a severity, its
+// message as the body, its fields as attributes (numbers and truth values
+// as such), and the trace and span of the line when it has `trace_id` and
+// `span_id` fields, which `span.logger(l)` adds.
+//
+// A log buffer keeps at most `max_pending` records until they are sent;
+// records that come while it is full are dropped and counted, as a tracer
+// drops spans, so a collector that is down costs memory up to that bound.
+use grpc
+use hex
+use http
+use log
+use metrics
+use protobuf
+use trace
+
+// ---------- where they go ----------
+
+// A collector: a function given the name of a signal (`traces`, `metrics`
+// or `logs`) and the bytes of an OTLP export request for it.
+pub struct Endpoint {
+    send: fn(Str, Bytes) -> Result[(), IoError],
+}
+
+// An endpoint of one's own, for a transport this module does not have, or
+// for a test that looks at what would be sent.
+pub fn endpoint(send: fn(Str, Bytes) -> Result[(), IoError]) -> Endpoint {
+    Endpoint { send }
+}
+
+// An error on the way to a collector, saying where it was going. A grant
+// that is missing stays `Denied`.
+fn about(e: IoError, what: Str) -> IoError {
+    match e {
+        Denied(m) => Denied(m),
+        Failed(m) => Failed("otlp: {what}: {m}"),
+    }
+}
+
+// What a collector answers: how many items it rejected, and why.
+struct ExportResponse {
+    partial_success: Option[PartialSuccess] @field(1),
+}
+
+struct PartialSuccess {
+    rejected: Int @field(1),
+    error_message: Str @field(2),
+}
+
+// What a collector answered, as an error when it rejected some of what it
+// was sent.
+fn read_answer(signal: Str, body: Bytes) -> Result[(), IoError] {
+    let r: ExportResponse = match protobuf.decode(body) {
+        Ok(r) => r,
+        Err(_) => { return Ok(()) },
+    }
+    let what = match signal {
+        "traces" => "spans",
+        "metrics" => "data points",
+        _ => "log records",
+    }
+    match r.partial_success {
+        Some(p) if p.rejected > 0 => Err(Failed("otlp: the collector rejected {p.rejected} {what}{if p.error_message == "" { "" } else { ": " + p.error_message }}")),
+        _ => Ok(()),
+    }
+}
+
+// OTLP over HTTP: each export a POST of protobuf to `endpoint` +
+// `/v1/traces`, `/v1/metrics` or `/v1/logs`, as
+// `OTEL_EXPORTER_OTLP_ENDPOINT` names a collector, with `headers` added,
+// for a vendor's key. `net` must allow the endpoint's host.
+pub fn over_http(net: Net, endpoint: Str = "http://localhost:4318", headers: List[http.Header] = []) -> Endpoint {
+    let base = if endpoint.ends_with("/") { endpoint.slice(0, endpoint.len() - 1) } else { endpoint }
+    let all = headers + [http.Header { name: "Content-Type", value: "application/x-protobuf" }]
+    Endpoint {
+        send: |signal, body| {
+            let url = base + "/v1/" + signal
+            let r = http.request(net, "POST", url, all, body.to_str()).map_error(|e| about(e, "POST {url}"))?
+            if r.status < 200 || r.status > 299 {
+                return Err(Failed("otlp: POST {url} answered {r.status}"))
+            }
+            read_answer(signal, r.body.to_bytes())
+        },
+    }
+}
+
+// The path of the export method of the OTLP service for `signal`:
+// `/opentelemetry.proto.collector.metrics.v1.MetricsService/Export`.
+pub fn grpc_path(signal: Str) -> Str {
+    let service = match signal {
+        "traces" => "trace.v1.TraceService",
+        "metrics" => "metrics.v1.MetricsService",
+        _ => "logs.v1.LogsService",
+    }
+    "/opentelemetry.proto.collector.{service}/Export"
+}
+
+// OTLP over gRPC to `address` (`host:port`), over plain TCP as a collector
+// inside a cluster serves it, or over TLS with `tls`. Each export opens a
+// connection and closes it, so a collector that restarts costs nothing.
+// `metadata` goes with each call.
+pub fn over_grpc(net: Net, address: Str = "localhost:4317", tls: Bool = false, metadata: List[http.Header] = []) -> Endpoint {
+    Endpoint {
+        send: |signal, body| {
+            let connected = if tls { grpc.connect(net, address) } else { grpc.connect_plain(net, address) }
+            let c = connected.map_error(|e| about(e, "export to {address}"))?
+            defer c.close()
+            match c.call_bytes(grpc_path(signal), body, metadata) {
+                Ok(answer) => read_answer(signal, answer),
+                Err(st) => Err(Failed("otlp: export to {address}: {st.message()}")),
+            }
+        },
+    }
+}
+
+// The endpoint as a tracer's exporter, so spans go to the same collector:
+// `tr.export_until(ep.traces(), stop, failed)`.
+pub fn traces(self: Endpoint) -> trace.Exporter {
+    let send = self.send
+    trace.exporter(|body| send("traces", body))
+}
+
+// ---------- the resource ----------
+
+// What the metrics and logs are of: the service (`service.name`) and more
+// attributes describing where it runs (`service.version`, `k8s.pod.name`).
+pub struct Resource {
+    pub service: Str,
+    pub attributes: List[trace.Attr],
+}
+
+// The resource of the service `service`, with `attributes`.
+pub fn resource(service: Str, attributes: List[trace.Attr] = []) -> Resource {
+    Resource { service, attributes: attributes.filter(|a| a.key != "service.name") }
+}
+
+// The resource a tracer sends its spans under, so a service's spans,
+// metrics and logs are filed together.
+pub fn resource_of(tr: trace.Tracer) -> Resource {
+    resource(tr.service(), tr.resource())
+}
+
+// ---------- the messages common to all three ----------
+//
+// opentelemetry-proto's common/v1 and resource/v1, with the fields this
+// module writes.
+
+struct WireResource {
+    attributes: List[KeyValue] @field(1),
+}
+
+struct Scope {
+    name: Str @field(1),
+}
+
+struct KeyValue {
+    key: Str @field(1),
+    value: AnyValue @field(2),
+}
+
+struct AnyValue {
+    value: Option[Any],
+}
+
+enum Any {
+    StringValue(Str) @field(1),
+    BoolValue(Bool) @field(2),
+    IntValue(Int) @field(3),
+    DoubleValue(Float) @field(4),
+}
+
+fn text_value(s: Str) -> AnyValue {
+    AnyValue { value: Some(StringValue(s)) }
+}
+
+fn key_value(a: trace.Attr) -> KeyValue {
+    let v = match a.value {
+        trace.Text(s) => StringValue(s),
+        trace.Whole(n) => IntValue(n),
+        trace.Number(x) => DoubleValue(x),
+        trace.Flag(b) => BoolValue(b),
+    }
+    KeyValue { key: a.key, value: AnyValue { value: Some(v) } }
+}
+
+fn wire_resource(r: Resource) -> WireResource {
+    WireResource { attributes: ([trace.text("service.name", r.service)] + r.attributes).map(key_value) }
+}
+
+fn label_attrs(names: List[Str], values: List[Str]) -> List[KeyValue] {
+    names.zip(values).map(|p| KeyValue { key: p.0, value: text_value(p.1) })
+}
+
+// The bytes of a hex id of `n` bytes, or none when it is not one.
+fn id_bytes(id: Str, n: Int) -> Bytes {
+    if id.len() != n * 2 {
+        return bytes([])
+    }
+    match hex.decode(id.to_lower()) {
+        Ok(b) => b,
+        Err(_) => bytes([]),
+    }
+}
+
+// ---------- metrics ----------
+//
+// opentelemetry-proto's collector/metrics/v1 and metrics/v1.
+
+struct MetricsRequest {
+    resource_metrics: List[ResourceMetrics] @field(1),
+}
+
+struct ResourceMetrics {
+    resource: WireResource @field(1),
+    scope_metrics: List[ScopeMetrics] @field(2),
+}
+
+struct ScopeMetrics {
+    scope: Scope @field(1),
+    metrics: List[WireMetric] @field(2),
+}
+
+struct WireMetric {
+    name: Str @field(1),
+    description: Str @field(2),
+    data: Option[Data],
+}
+
+enum Data {
+    GaugeData(WireGauge) @field(5),
+    SumData(WireSum) @field(7),
+    HistogramData(WireHistogram) @field(9),
+}
+
+struct WireGauge {
+    data_points: List[NumberPoint] @field(1),
+}
+
+struct WireSum {
+    data_points: List[NumberPoint] @field(1),
+    aggregation_temporality: Int @field(2),
+    is_monotonic: Bool @field(3),
+}
+
+struct WireHistogram {
+    data_points: List[HistogramPoint] @field(1),
+    aggregation_temporality: Int @field(2),
+}
+
+struct NumberPoint {
+    start_time_unix_nano: Int @field(2, sfixed),
+    time_unix_nano: Int @field(3, sfixed),
+    value: Option[Number],
+    exemplars: List[WireExemplar] @field(5),
+    attributes: List[KeyValue] @field(7),
+}
+
+enum Number {
+    AsDouble(Float) @field(4),
+    AsInt(Int) @field(6, sfixed),
+}
+
+struct HistogramPoint {
+    start_time_unix_nano: Int @field(2, sfixed),
+    time_unix_nano: Int @field(3, sfixed),
+    count: Int @field(4, sfixed),
+    sum: Option[Float] @field(5),
+    bucket_counts: List[Int] @field(6, sfixed),
+    explicit_bounds: List[Float] @field(7),
+    exemplars: List[WireExemplar] @field(8),
+    attributes: List[KeyValue] @field(9),
+}
+
+struct WireExemplar {
+    time_unix_nano: Int @field(2, sfixed),
+    value: Option[ExemplarValue],
+    span_id: Bytes @field(4),
+    trace_id: Bytes @field(5),
+    filtered_attributes: List[KeyValue] @field(7),
+}
+
+enum ExemplarValue {
+    ExemplarDouble(Float) @field(3),
+}
+
+// The scope OTLP files the metrics under.
+pub fn metrics_scope() -> Str {
+    "limen.metrics"
+}
+
+// OTLP's AGGREGATION_TEMPORALITY_CUMULATIVE: each point counts from the
+// start, as a registry's numbers do.
+fn cumulative() -> Int {
+    2
+}
+
+fn wire_exemplar(e: Option[metrics.Exemplar], now_ns: Int) -> List[WireExemplar] {
+    match e {
+        None => [],
+        Some(x) => {
+            let find = |k: Str| x.labels.filter(|p| p.0 == k).map(|p| p.1).first() ?? ""
+            [WireExemplar {
+                time_unix_nano: now_ns,
+                value: Some(ExemplarDouble(x.value)),
+                span_id: id_bytes(find("span_id"), 8),
+                trace_id: id_bytes(find("trace_id"), 16),
+                filtered_attributes: x.labels.filter(|p| p.0 != "trace_id" && p.0 != "span_id").map(|p| KeyValue { key: p.0, value: text_value(p.1) }),
+            }]
+        },
+    }
+}
+
+fn wire_metric(m: metrics.Metric, start_ns: Int, now_ns: Int) -> WireMetric {
+    let number = |s: metrics.Sample| NumberPoint {
+        start_time_unix_nano: start_ns,
+        time_unix_nano: now_ns,
+        value: Some(match s.point {
+            metrics.Whole(n) => AsInt(n),
+            metrics.Real(x) => AsDouble(x),
+            metrics.Spread(_, sum) => AsDouble(sum),
+        }),
+        exemplars: s.exemplars.map(|e| wire_exemplar(e, now_ns)).fold([], |a, b| a + b),
+        attributes: label_attrs(m.labels, s.labels),
+    }
+    let data = if m.kind == "counter" {
+        SumData(WireSum { data_points: m.samples.map(number), aggregation_temporality: cumulative(), is_monotonic: true })
+    } else if m.kind == "gauge" {
+        GaugeData(WireGauge { data_points: m.samples.map(number) })
+    } else {
+        HistogramData(WireHistogram {
+            data_points: m.samples.map(|s| {
+                let (counts, sum) = match s.point {
+                    metrics.Spread(c, x) => (c, x),
+                    metrics.Whole(n) => ([n], n.to_float()),
+                    metrics.Real(x) => ([1], x),
+                }
+                HistogramPoint {
+                    start_time_unix_nano: start_ns,
+                    time_unix_nano: now_ns,
+                    count: counts.sum(),
+                    sum: Some(sum),
+                    bucket_counts: counts,
+                    explicit_bounds: m.bounds,
+                    exemplars: s.exemplars.map(|e| wire_exemplar(e, now_ns)).fold([], |a, b| a + b),
+                    attributes: label_attrs(m.labels, s.labels),
+                }
+            }),
+            aggregation_temporality: cumulative(),
+        })
+    }
+    WireMetric { name: m.name, description: m.help, data: Some(data) }
+}
+
+// A registry's metrics as an OTLP `ExportMetricsServiceRequest`, every
+// series a data point counted from `start_ns` and read at `now_ns`
+// (nanoseconds since the Unix epoch), under `res`.
+pub fn encode_metrics(reg: metrics.Registry, res: Resource, start_ns: Int, now_ns: Int) -> Bytes {
+    let req = MetricsRequest {
+        resource_metrics: [ResourceMetrics {
+            resource: wire_resource(res),
+            scope_metrics: [ScopeMetrics { scope: Scope { name: metrics_scope() }, metrics: reg.collect().map(|m| wire_metric(m, start_ns, now_ns)) }],
+        }],
+    }
+    protobuf.encode(req)
+}
+
+// A registry's metrics, ready to be pushed to a collector: what they are
+// of, the Clock they are read by, and when they started.
+pub struct Metrics {
+    reg: metrics.Registry,
+    clock: Clock,
+    res: Resource,
+    start_ns: Int,
+}
+
+// The metrics of `reg`, of the service `res` names, to push with `push` or
+// `push_until`. Their start time is now.
+pub fn metrics(reg: metrics.Registry, clock: Clock, res: Resource) -> Metrics {
+    Metrics { reg, clock, res, start_ns: clock.now_ns() }
+}
+
+// The export request `push` would send now.
+pub fn encode(self: Metrics) -> Bytes {
+    encode_metrics(self.reg, self.res, self.start_ns, self.clock.now_ns())
+}
+
+// Send every metric's series as they are now, and say how many series were
+// sent.
+pub fn push(self: Metrics, ep: Endpoint) -> Result[Int, IoError] {
+    let all = self.reg.collect()
+    (ep.send)("metrics", self.encode())?
+    Ok(all.map(|m| m.samples.len()).sum())
+}
+
+// Push every `every_ms` milliseconds (a minute, by default, as
+// OpenTelemetry's SDKs do) until `stop` is closed, then once more. What
+// goes wrong is handed to `failed` and the pushing goes on. Run it in a
+// task of its own.
+pub fn push_until(self: Metrics, ep: Endpoint, stop: Chan[()], failed: fn(IoError), every_ms: Int = 60000) {
+    let mut going = true
+    while going {
+        select {
+            stop.recv() => { going = false },
+            self.clock.after(every_ms) => {},
+        }
+        match self.push(ep) {
+            Err(e) => failed(e),
+            _ => {},
+        }
+    }
+}
+
+// ---------- logs ----------
+//
+// opentelemetry-proto's collector/logs/v1 and logs/v1.
+
+struct LogsRequest {
+    resource_logs: List[ResourceLogs] @field(1),
+}
+
+struct ResourceLogs {
+    resource: WireResource @field(1),
+    scope_logs: List[ScopeLogs] @field(2),
+}
+
+struct ScopeLogs {
+    scope: Scope @field(1),
+    log_records: List[WireLog] @field(2),
+}
+
+struct WireLog {
+    time_unix_nano: Int @field(1, sfixed),
+    severity_number: Int @field(2),
+    severity_text: Str @field(3),
+    body: AnyValue @field(5),
+    attributes: List[KeyValue] @field(6),
+    trace_id: Bytes @field(9),
+    span_id: Bytes @field(10),
+    observed_time_unix_nano: Int @field(11, sfixed),
+}
+
+// A message kept until it is sent: the record a Logger handed over, and
+// when it was handed over, in nanoseconds since the Unix epoch.
+pub struct LogData {
+    pub record: log.Record,
+    pub observed_ns: Int,
+}
+
+// The scope OTLP files the log records under.
+pub fn logs_scope() -> Str {
+    "limen.log"
+}
+
+// OTLP's severity number for a level: DEBUG 5, INFO 9, WARN 13, ERROR 17.
+pub fn severity(level: log.Level) -> Int {
+    match level {
+        log.Debug => 5,
+        log.Info => 9,
+        log.Warn => 13,
+        log.Error => 17,
+        _ => 9,
+    }
+}
+
+// A field as an attribute: a number or a truth value as such, the rest as
+// text.
+fn field_value(f: log.Field) -> AnyValue {
+    if !f.bare {
+        return text_value(f.value)
+    }
+    match f.value.parse_int() {
+        Some(n) => { return AnyValue { value: Some(IntValue(n)) } },
+        None => {},
+    }
+    if f.value == "true" || f.value == "false" {
+        return AnyValue { value: Some(BoolValue(f.value == "true")) }
+    }
+    match f.value.parse_float() {
+        Some(x) => AnyValue { value: Some(DoubleValue(x)) },
+        None => text_value(f.value),
+    }
+}
+
+fn wire_log(d: LogData) -> WireLog {
+    let r = d.record
+    let find = |k: Str| r.fields.filter(|f| f.key == k).map(|f| f.value).last() ?? ""
+    let trace_id = id_bytes(find("trace_id"), 16)
+    let span_id = id_bytes(find("span_id"), 8)
+    // the ids that went to their own fields are not attributes too
+    let kept = r.fields.filter(|f| !((f.key == "trace_id" && trace_id.len() > 0) || (f.key == "span_id" && span_id.len() > 0)))
+    WireLog {
+        time_unix_nano: match r.time {
+            Some(ms) => ms * 1000000,
+            None => 0,
+        },
+        severity_number: severity(r.level),
+        severity_text: log.level_name(r.level).to_upper(),
+        body: text_value(r.msg),
+        attributes: kept.map(|f| KeyValue { key: f.key, value: field_value(f) }),
+        trace_id,
+        span_id,
+        observed_time_unix_nano: d.observed_ns,
+    }
+}
+
+// Log records as an OTLP `ExportLogsServiceRequest`, under `res`.
+pub fn encode_logs(res: Resource, records: List[LogData]) -> Bytes {
+    let req = LogsRequest {
+        resource_logs: [ResourceLogs { resource: wire_resource(res), scope_logs: [ScopeLogs { scope: Scope { name: logs_scope() }, log_records: records.map(wire_log) }] }],
+    }
+    protobuf.encode(req)
+}
+
+// Where a Logger's messages wait to be sent to a collector. Make one with
+// `logs`; copies share the records waiting.
+pub struct Logs {
+    clock: Clock,
+    keep: fn(LogData),
+    take_up_to: fn(Int) -> List[LogData],
+    counts: fn() -> (Int, Int),
+}
+
+// A buffer keeping at most `max_pending` records until they are sent;
+// records that come while it is full are dropped and counted.
+pub fn logs(clock: Clock, max_pending: Int = 2048) -> Logs {
+    if max_pending < 1 {
+        panic("otlp: a log buffer must keep at least one record, and `max_pending` is {max_pending}")
+    }
+    // the records waiting and, after each change, those it took out or
+    // turned away, so a change and what it did are one step
+    let q: Shared[(List[LogData], List[LogData])] = shared(([], []))
+    let dropped = atomic(0)
+    Logs {
+        clock,
+        keep: |d| {
+            let after = q.update(|st| if st.0.len() < max_pending { (st.0 + [d], []) } else { (st.0, [d]) })
+            if !after.1.is_empty() {
+                let _ = dropped.add(1)
+            }
+        },
+        take_up_to: |n| {
+            if q.get().0.is_empty() {
+                return []
+            }
+            q.update(|st| (st.0.skip(n), st.0.take(n))).1
+        },
+        counts: || (q.get().0.len(), dropped.get()),
+    }
+}
+
+// The function a Logger hands its records to, for `log.to_records` or
+// `tee`: each record is kept, with the time it came, until it is sent.
+pub fn sink(self: Logs) -> fn(log.Record) {
+    let keep = self.keep
+    let clock = self.clock
+    |r: log.Record| keep(LogData { record: r, observed_ns: clock.now_ns() })
+}
+
+// A Logger whose messages go only here, with times from the buffer's
+// Clock.
+pub fn logger(self: Logs) -> log.Logger {
+    log.to_records(self.sink()).with_clock(self.clock)
+}
+
+// Records waiting to be sent.
+pub fn pending(self: Logs) -> Int {
+    (self.counts)().0
+}
+
+// Records dropped because `max_pending` were already waiting.
+pub fn dropped(self: Logs) -> Int {
+    (self.counts)().1
+}
+
+// Up to `n` of the records waiting, in the order they came, taken out:
+// what `flush` sends, and what a test looks at.
+pub fn take(self: Logs, n: Int = 1000000) -> List[LogData] {
+    (self.take_up_to)(n)
+}
+
+// The most records one export sends.
+pub fn batch_size() -> Int {
+    512
+}
+
+// Send the records waiting, in batches of up to `batch_size()`, under
+// `res`, and say how many were sent. A batch that fails is dropped and the
+// error returned: the records after it wait for the next flush.
+pub fn flush(self: Logs, ep: Endpoint, res: Resource) -> Result[Int, IoError] {
+    let mut sent = 0
+    while true {
+        let batch = self.take(batch_size())
+        if batch.is_empty() {
+            break
+        }
+        (ep.send)("logs", encode_logs(res, batch))?
+        sent = sent + batch.len()
+    }
+    Ok(sent)
+}
+
+// Flush every `every_ms` milliseconds until `stop` is closed, then once
+// more, so the last lines of a server told to stop are sent before it
+// exits. What goes wrong is handed to `failed` (log it to Stderr, not to
+// this buffer) and the exporting goes on. Run it in a task of its own.
+pub fn export_until(self: Logs, ep: Endpoint, res: Resource, stop: Chan[()], failed: fn(IoError), every_ms: Int = 5000) {
+    let mut going = true
+    while going {
+        select {
+            stop.recv() => { going = false },
+            self.clock.after(every_ms) => {},
+        }
+        match self.flush(ep, res) {
+            Err(e) => failed(e),
+            _ => {},
+        }
+    }
+}

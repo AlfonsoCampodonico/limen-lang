@@ -218,6 +218,11 @@ and fn_decl = {
   fn_forall : param list;
       (* a property test, `for all (xs: List[Int], n: Int)`: its inputs, which the runner makes up.
          Expanded when modules load into a test that calls `prop.check` (src/std/prop.lmn). *)
+  fn_contracts : (bool * expr) list;
+      (* `requires c` (false) and `ensures c` (true) between the signature and
+         the body, in order (SPEC 4, Contracts). Expanded when modules load
+         into the functions `f$requires`, `f$ensures`, `f$post` and `f$body`
+         (Modules.contracts); none is left after. *)
   fn_pub : bool;
   fn_bounds : bounds; (* type parameter -> interfaces it must satisfy *)
   fn_foreign : foreign option; (* declared in a `foreign "lib" { ... }` block; no body *)
@@ -327,7 +332,18 @@ type iface_decl = {
    the base type (its length, for `len`) from [rf_lo] up to [rf_hi], both
    included, either end open when None. [rf_incl]: the upper end was written
    `..=` (false: `..<`, and [rf_hi] is one less than written). *)
-type refine = { rf_len : bool; rf_lo : int64 option; rf_hi : int64 option; rf_incl : bool; rf_span : span }
+type refine = {
+  rf_len : bool;
+  rf_lo : int64 option;
+  rf_hi : int64 option;
+  rf_incl : bool;
+  rf_pat : (string * bool) option;
+      (* `where matches "[a-z]+"`, or `where len 1..=63, matches ...`: the
+         pattern a `Str` must match as a whole (std regex syntax), and
+         whether it was written as a raw string. A pattern alone has no
+         range: [rf_len] false and both ends None. *)
+  rf_span : span;
+}
 
 type alias_decl = {
   ty_name : string;
@@ -351,7 +367,26 @@ let range_text (r : refine) =
     | None -> ".."
     | Some h -> if r.rf_incl then "..=" ^ n h else "..<" ^ n (Int64.add h 1L))
 
-let refine_text (r : refine) = (if r.rf_len then "len " else "") ^ range_text r
+(* A string literal as the formatter writes it: raw in backquotes, or in
+   double quotes with what needs it escaped. *)
+let quoted s raw =
+  if raw then "`" ^ s ^ "`"
+  else begin
+    let b = Buffer.create (String.length s + 2) in
+    Buffer.add_char b '"';
+    String.iter
+      (function
+        | '\\' -> Buffer.add_string b "\\\\" | '"' -> Buffer.add_string b "\\\"" | '{' -> Buffer.add_string b "\\{"
+        | '}' -> Buffer.add_string b "\\}" | '\n' -> Buffer.add_string b "\\n" | '\t' -> Buffer.add_string b "\\t"
+        | '\r' -> Buffer.add_string b "\\r" | '\000' -> Buffer.add_string b "\\0" | ch -> Buffer.add_char b ch)
+      s;
+    Buffer.add_char b '"';
+    Buffer.contents b
+  end
+
+let refine_text (r : refine) =
+  let range = if r.rf_lo = None && r.rf_hi = None && r.rf_pat <> None then [] else [ (if r.rf_len then "len " else "") ^ range_text r ] in
+  String.concat ", " (range @ match r.rf_pat with Some (p, raw) -> [ "matches " ^ quoted p raw ] | None -> [])
 
 (* Is the field whose name is at [fsp] written `pub`? *)
 let pub_field (s : struct_decl) (fsp : span) = List.mem fsp.lo s.st_pub_fields
