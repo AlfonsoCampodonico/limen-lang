@@ -1,0 +1,22 @@
+// `@tag(...)` on struct fields: the strings a library reads from the
+// shape, `shape.Field.tags` and `shape.tag`.
+use shape
+
+@derive(shape)
+struct Row {
+    name: Str @key("full-name") @tag("table.width=20"),
+    pub secret: Str @tag("table.skip", "audit"),
+    age: Int,
+}
+
+fn cols(s: shape.Of[Row]) -> List[Str] {
+    match s.ty {
+        shape.Struct(_, fs) => fs.filter(|f| shape.tag(f, "table.skip") == None).map(|f| "{f.key}:{shape.tag(f, "table.width") ?? "-"}:{f.tags}"),
+        _ => [],
+    }
+}
+
+fn main(root: Root) {
+    let s: shape.Of[Row] = shape.of()
+    root.stdout.print("{cols(s)}")
+}

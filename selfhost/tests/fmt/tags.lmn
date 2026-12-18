@@ -1,0 +1,6 @@
+// `@tag` on a field: after `@key` and `@field`, before `@deprecated`,
+// wherever it is written
+struct R {
+    @tag("table.skip")   name: Str @deprecated("d") @key("n"),
+    age: Int @deprecated("old") @tag( "a",  "b=1" ) @field(2),
+}

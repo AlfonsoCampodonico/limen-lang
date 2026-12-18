@@ -213,8 +213,9 @@ pub fn field_sig(text: Str, s: ast.StructDecl, f: ast.Field) -> Str {
     }
     let key = attr_after(text, f.key.map(|k| k.2))
     let num = attr_after(text, f.num.map(|n| n.1))
+    let tag = attr_after(text, f.tags.map(|t| t.1))
     let dep = attr_after(text, f.deprecated.map(|d| d.1))
-    pub_kw(f.public) + f.name + ": " + slice(text, f.ty.span) + key + num + dep
+    pub_kw(f.public) + f.name + ": " + slice(text, f.ty.span) + key + num + tag + dep
 }
 
 pub fn variant_sig(text: Str, v: ast.Variant) -> Str {

@@ -1223,13 +1223,17 @@ fn num_attr(n: Option[(Int, ast.Span)]) -> Option[ast.Span] {
     n.map(|x| x.1)
 }
 
+fn tag_attr(f: ast.Field) -> Option[ast.Span] {
+    f.tags.map(|t| t.1)
+}
+
 fn dep_attr(d: Option[(Str, ast.Span)]) -> Option[ast.Span] {
     d.map(|x| x.1)
 }
 
 // Where a field ends: after its attributes, or its type.
 fn field_end(f: ast.Field) -> Int {
-    after(f.ty.span.hi, [key_attr(f), num_attr(f.num), dep_attr(f.deprecated)])
+    after(f.ty.span.hi, [key_attr(f), num_attr(f.num), tag_attr(f), dep_attr(f.deprecated)])
 }
 
 fn variant_end(v: ast.Variant) -> Int {
@@ -1373,7 +1377,7 @@ fn item(mut self: F, it: ast.Item) {
                 self.new_line(4)
                 // an embedded struct is written as its type alone; a field's
                 // attributes after its type, `@key` first
-                let attrs = self.attr(key_attr(f)) + self.attr(num_attr(f.num)) + self.attr(dep_attr(f.deprecated))
+                let attrs = self.attr(key_attr(f)) + self.attr(num_attr(f.num)) + self.attr(tag_attr(f)) + self.attr(dep_attr(f.deprecated))
                 self.add(pub_kw(f.public) + (if s.embeds.contains(f.name) { ty(f.ty) } else { f.name + ": " + ty(f.ty) }) + attrs + ",")
                 let hi = field_end(f)
                 if !single {

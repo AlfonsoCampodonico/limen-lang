@@ -375,6 +375,9 @@ pub struct Field {
     pub num: Option[(Int, Span)],
     // how protobuf writes the number, the kind of `@field(n, kind)`
     pub kind: Option[Str],
+    // `@tag("a", "b")`: a library's own words for the field, which its
+    // shape carries (SPEC 4), and the attribute's span
+    pub tags: Option[(List[Str], Span)],
     pub deprecated: Option[(Str, Span)],
     // written `pub name: T`: other modules may name it (SPEC 18)
     pub public: Bool,

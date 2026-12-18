@@ -32,6 +32,10 @@ pub struct Of[T] {
 // (`"Int32"`, `"UInt8"`). `List` and `Option` hold their one item's type,
 // `Map` its key's and its value's, `Tuple` its items'. A struct has its
 // name and fields, an enum its name and variants, in declaration order.
+// `Again` names a struct or an enum that holds itself, where the
+// description reaches it inside itself: `struct Tree { kids: List[Tree] }`
+// is `Struct("Tree", [field("kids", "kids", List([Again("Tree")]))])`. It
+// is the nearest type of that name around it in the description.
 pub enum Type {
     IntType,
     FloatType,
@@ -45,15 +49,18 @@ pub enum Type {
     Tuple(List[Type]),
     Struct(Str, List[Field]),
     Enum(Str, List[Case]),
+    Again(Str),
     ..
 }
 
-// A field of a struct: its name, its key (its `@key`, or its name) and
-// its type.
+// A field of a struct: its name, its key (its `@key`, or its name), its
+// type, and its tags, the strings of its `@tag(...)`: a library's own
+// words for the field, which only libraries read (`tag`, below).
 pub struct Field {
     pub name: Str,
     pub key: Str,
     pub ty: Type,
+    pub tags: List[Str],
 }
 
 // A variant of an enum: its name and the types of what it holds.
@@ -88,6 +95,19 @@ pub fn of[T]() -> Of[T] {
     panic("shape.of: the compiler writes this for each type")
 }
 
+// The shape of a type that holds itself, where its shape is already being
+// made around it: its description is `Again(name)`, and its conversions
+// call `make` for the whole shape when a value is converted, so a shape
+// is made once for each level of the value. `@derive(shape)` writes these
+// calls.
+pub fn again[T](name: Str, make: fn() -> Of[T]) -> Of[T] {
+    Of {
+        ty: Type.Again(name),
+        to: |x: T| (make().to)(x),
+        from: |v: Value| (make().from)(v),
+    }
+}
+
 // What a `Value` is, for messages.
 pub fn kind(v: Value) -> Str {
     match v {
@@ -118,6 +138,7 @@ pub fn name(t: Type) -> Str {
         Type.Tuple(ts) => "(" + ts.map(name).join(", ") + ")",
         Type.Struct(n, _) => n,
         Type.Enum(n, _) => n,
+        Type.Again(n) => n,
     }
 }
 
@@ -284,7 +305,28 @@ pub fn map_of[K: Key, V](key: Of[K], value: Of[V]) -> Of[Map[K, V]] {
 
 // A field of a struct's description.
 pub fn field(name: Str, key: Str, ty: Type) -> Field {
-    Field { name, key, ty }
+    Field { name, key, ty, tags: [] }
+}
+
+// A field of a struct's description, with the strings of its `@tag(...)`.
+pub fn tagged(name: Str, key: Str, ty: Type, tags: List[Str]) -> Field {
+    Field { name, key, ty, tags }
+}
+
+// What a field's tags say of `word`: `Some("")` for the tag `word`,
+// `Some("12")` for `word=12`, and `None` when none of them is `word` or
+// starts with `word=`. A library names its words after itself, so that
+// two libraries' do not meet: `@tag("table.skip", "table.width=12")`.
+pub fn tag(f: Field, word: Str) -> Option[Str] {
+    for t in f.tags {
+        if t == word {
+            return Some("")
+        }
+        if t.starts_with(word + "=") {
+            return Some(t.slice(word.len() + 1, t.len()))
+        }
+    }
+    None
 }
 
 // A variant of an enum's description.

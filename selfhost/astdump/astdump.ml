@@ -120,6 +120,7 @@ let item_parts = function
         ty t;
         (match own with Some (_, ksp, asp) -> sp ksp; sp asp | None -> ());
         (match List.assoc_opt f s.st_nums with Some (_, asp) -> sp asp | None -> ());
+        (match List.assoc_opt f s.st_tags with Some (_, tsp) -> sp tsp | None -> ());
         match List.assoc_opt f s.st_field_deprecated with Some (_, dsp) -> sp dsp | None -> ())
       (field_keys s)
   | IEnum e ->

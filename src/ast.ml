@@ -258,6 +258,9 @@ type struct_decl = {
          the number, `sint`, `fixed`, `sfixed` or `float` *)
   st_deprecated : (string * span) option;
   st_field_deprecated : (string * (string * span)) list; (* field name -> message, attribute span *)
+  st_tags : (string * (string list * span)) list;
+      (* field name -> the strings of its `@tag(...)`, a library's own words
+         for it, which its shape carries (SPEC 4), and the attribute span *)
   st_pub : bool;
   st_pub_fields : int list;
       (* where the name of each field written `pub name: T`, or `pub User`

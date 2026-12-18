@@ -23206,12 +23206,46 @@ fn shape() -> shape.Of[Pet] {
    says "derive-shape-unit" "@derive(shape)\nstruct A {\n    u: (),\n}\nfn main() {}\n" "E0132" "`()` has no shape";
    says "derive-shape-array" "@derive(shape)\nstruct A {\n    a: Array[Int, 3],\n}\nfn main() {}\n" "E0132" "field `a` has no shape";
    says "derive-shape-tuple5" "@derive(shape)\nstruct A {\n    t: (Int, Int, Int, Int, Int),\n}\nfn main() {}\n" "E0132" "field `t` has no shape";
-   says "derive-shape-self" "@derive(shape)\nstruct Tree {\n    kids: List[Tree],\n}\nfn main() {}\n" "E0132" "`@derive(shape)` on `Tree`: field `kids` holds a `Tree` again";
-   says "derive-shape-self-why" "@derive(shape)\nstruct Tree {\n    kids: List[Tree],\n}\nfn main() {}\n" "E0132" "a type that holds itself, directly or through other types, has no shape";
-   says "derive-shape-self-enum" "@derive(shape)\nstruct G[T] {\n    x: T,\n}\n\n@derive(shape)\nenum Loop {\n    End,\n    More(G[Loop]),\n}\nfn main() {}\n" "E0132" "variant `More` holds a `Loop` again";
-   errs "derive-shape-mutual" "@derive(shape)\nstruct P {\n    q: Option[Q],\n}\n\n@derive(shape)\nstruct Q {\n    p: List[P],\n}\nfn main() {}\n" [ "E0132"; "E0132" ];
+   (* a type that holds itself: `Type.Again` where the description reaches
+      it inside itself, and conversions that make the shape per level *)
+   (let rec_types =
+      "use shape\n\n@derive(shape, eq)\nstruct Tree {\n    name: Str,\n    kids: List[Tree],\n}\n\n@derive(shape, eq)\nenum Json {\n    Null,\n    Num(Float),\n    Arr(List[Json]),\n    Obj(Map[Str, Json]),\n}\n\n@derive(shape, eq)\nstruct Node[T] {\n    item: T,\n    next: Option[Node[T]],\n}\n\n@derive(shape, eq)\nstruct Dir {\n    name: Str,\n    files: List[File],\n}\n\n@derive(shape, eq)\nenum File {\n    Plain(Str),\n    Sub(Dir),\n}\n\n@derive(shape, eq)\nstruct G[T] {\n    x: T,\n}\n\n@derive(shape, eq)\nenum Loop {\n    End,\n    More(G[Loop]),\n}\n\nfn round[T](x: T, s: shape.Of[T]) -> Result[T, Str] {\n    (s.from)((s.to)(x))\n}\n\nfn describe(t: shape.Type) -> Str {\n    match t {\n        shape.Struct(n, fs) => n + \"(\" + fs.map(|f| \"{f.name}: {describe(f.ty)}\").join(\", \") + \")\",\n        shape.Enum(n, cs) => n + \"<\" + cs.map(|c| c.name + \"[\" + c.payload.map(describe).join(\", \") + \"]\").join(\" | \") + \">\",\n        shape.List(ts) => \"List[\" + ts.map(describe).join(\", \") + \"]\",\n        shape.Option(ts) => \"Option[\" + ts.map(describe).join(\", \") + \"]\",\n        shape.Map(ts) => \"Map[\" + ts.map(describe).join(\", \") + \"]\",\n        shape.Again(n) => \"^\" + n,\n        _ => shape.name(t),\n    }\n}\n\n"
+    in
+    let main body = rec_types ^ "fn main(root: Root) {\n    let out = root.stdout\n" ^ body ^ "}\n" in
+    out "derive-shape-self"
+      (main "    let t = Tree { name: \"a\", kids: [Tree { name: \"b\", kids: [] }, Tree { name: \"c\", kids: [Tree { name: \"d\", kids: [] }] }] }\n    let s: shape.Of[Tree] = shape.of()\n    out.print(describe(s.ty))\n    out.print(\"{(s.to)(t)}\")\n    out.print(\"{round(t, s) == Ok(t)} {shape.name(s.ty)}\")\n    let ls: shape.Of[List[Tree]] = shape.of()\n    out.print(describe(ls.ty))\n")
+      "Tree(name: Str, kids: List[^Tree])\nFields([Str(\"a\"), Items([Fields([Str(\"b\"), Items([])]), Fields([Str(\"c\"), Items([Fields([Str(\"d\"), Items([])])])])])])\ntrue Tree\nList[Tree(name: Str, kids: List[^Tree])]\n";
+    out "derive-shape-self-enum"
+      (main "    let j = Json.Obj(map([(\"a\", Json.Arr([Json.Num(1.0), Json.Null])), (\"b\", Json.Obj(map()))]))\n    let s: shape.Of[Json] = shape.of()\n    out.print(describe(s.ty))\n    out.print(\"{round(j, s) == Ok(j)}\")\n    let l: shape.Of[Loop] = shape.of()\n    out.print(describe(l.ty))\n    out.print(\"{round(Loop.More(G { x: Loop.More(G { x: Loop.End }) }), l)}\")\n")
+      "Json<Null[] | Num[Float] | Arr[List[^Json]] | Obj[Map[Str, ^Json]]>\ntrue\nLoop<End[] | More[G(x: ^Loop)]>\nOk(More(G { x: More(G { x: End }) }))\n";
+    out "derive-shape-self-generic"
+      (main "    let n = Node { item: \"a\", next: Some(Node { item: \"b\", next: None }) }\n    let s: shape.Of[Node[Str]] = shape.of()\n    out.print(describe(s.ty))\n    out.print(\"{round(n, s)}\")\n")
+      "Node(item: Str, next: Option[^Node])\nOk(Node { item: \"a\", next: Some(Node { item: \"b\", next: None }) })\n";
+    (* through each other: each description is whole from where it starts *)
+    out "derive-shape-mutual"
+      (main "    let d = Dir { name: \"/\", files: [File.Plain(\"x\"), File.Sub(Dir { name: \"s\", files: [] })] }\n    let ds: shape.Of[Dir] = shape.of()\n    let fs: shape.Of[File] = shape.of()\n    out.print(describe(ds.ty))\n    out.print(describe(fs.ty))\n    out.print(\"{round(d, ds) == Ok(d)} {round(File.Sub(d), fs) == Ok(File.Sub(d))}\")\n")
+      "Dir(name: Str, files: List[File<Plain[Str] | Sub[^Dir]>])\nFile<Plain[Str] | Sub[Dir(name: Str, files: List[^File])]>\ntrue true\n";
+    errs "derive-shape-self-clean" (main "") []);
+   (* E0132: one that holds itself with other type arguments *)
+   says "derive-shape-grows" "@derive(shape)\nenum Nested[T] {\n    Leaf(T),\n    More(Option[Nested[List[T]]]),\n}\nfn main() {}\n" "E0132"
+     "`@derive(shape)` on `Nested`: variant `More` holds a `Nested` with other type arguments";
+   says "derive-shape-grows-why" "@derive(shape)\nstruct N[T] {\n    n: List[N[Int]],\n}\nfn main() {}\n" "E0132" "with others, each level would be a type of its own";
    (* one broken shape is reported where it is, not again where it is used *)
-   errs "derive-shape-once" "@derive(shape)\nstruct Tree {\n    kids: List[Tree],\n}\n\n@derive(shape)\nstruct A {\n    f: Fs,\n}\n\n@derive(shape)\nstruct O {\n    t: Tree,\n    a: A,\n}\nfn main() {}\n" [ "E0132"; "E0132" ];
+   errs "derive-shape-once" "@derive(shape)\nstruct Tree[T] {\n    kids: List[Tree[Option[T]]],\n}\n\n@derive(shape)\nstruct A {\n    f: Fs,\n}\n\n@derive(shape)\nstruct O {\n    t: Tree[Int],\n    a: A,\n}\nfn main() {}\n" [ "E0132"; "E0132" ];
+   (* `@tag(...)`: a library's own words for a field, carried by its shape *)
+   out "derive-shape-tags"
+     "use shape\n\n@derive(shape)\nstruct Row {\n    name: Str @key(\"full-name\") @tag(\"table.width=20\"),\n    secret: Str @tag(\"table.skip\", \"audit\"),\n    age: Int,\n}\n\nfn main(root: Root) {\n    let s: shape.Of[Row] = shape.of()\n    match s.ty {\n        shape.Struct(_, fs) => {\n            for f in fs {\n                root.stdout.print(\"{f.key} {f.tags} {shape.tag(f, \"table.skip\")} {shape.tag(f, \"table.width\")} {shape.tag(f, \"table\")}\")\n            }\n        },\n        _ => {},\n    }\n}\n"
+     "full-name [\"table.width=20\"] None Some(\"20\") None\nsecret [\"table.skip\", \"audit\"] Some(\"\") None None\nage [] None None None\n";
+   says "attr-tag-none" "struct A {\n    x: Int @tag(),\n}\nfn main() {}\n" "E0128" "`@tag` takes one or more strings";
+   says "attr-tag-empty" "struct A {\n    x: Int @tag(\"\"),\n}\nfn main() {}\n" "E0128" "a tag cannot be empty";
+   says "attr-tag-twice" "struct A {\n    x: Int @tag(\"a\", \"a\"),\n}\nfn main() {}\n" "E0128" "`@tag` gives `a` twice";
+   says "attr-tag-interp" "struct A {\n    x: Int @tag(\"a{1}\"),\n}\nfn main() {}\n" "E0128" "a tag must be a plain string";
+   says "attr-tag-int" "struct A {\n    x: Int @tag(1),\n}\nfn main() {}\n" "E0128" "`@tag` takes one or more strings";
+   says "attr-tag-given-twice" "struct A {\n    x: Int @tag(\"a\") @tag(\"b\"),\n}\nfn main() {}\n" "E0127" "`@tag` is given twice";
+   says "attr-tag-fn" "@tag(\"a\")\nfn f() {}\nfn main() {}\n" "E0126" "`@tag` goes on a struct field";
+   says "attr-tag-variant" "enum E {\n    A @tag(\"a\"),\n}\nfn main() {}\n" "E0126" "`@tag` goes on a struct field";
+   says "attr-tag-embedded" "struct U {}\nstruct A {\n    U @tag(\"a\"),\n}\nfn main() {}\n" "E0126" "give it a field name to tag it";
+   says "attr-tag-unknown" "struct A {\n    x: Int @tagg(\"a\"),\n}\nfn main() {}\n" "E0125" "did you mean `tag`?";
    (* E0133: `shape.of()` *)
    says "shape-of-unknown" "use shape\n\nfn main(root: Root) {\n    let s = shape.of()\n}\n" "E0133" "`shape.of()` needs to know the type it describes here, and it is not known yet";
    says "shape-of-param" "use shape\n\nfn gen[T](x: T) -> shape.Of[T] {\n    shape.of()\n}\nfn main() {}\n" "E0133" "it is the type parameter `T`";
