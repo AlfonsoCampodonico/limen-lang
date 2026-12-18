@@ -1453,6 +1453,21 @@ fn check_self(cx: env.Cx, mut st: env.State, d: ast.FnDecl, ps: List[types.Ty]) 
         // an interface's default method
         TParam(g) if g == "Self" && d.name.contains("$") => {},
         _ if d.span.file == cx.methods_file => {},
+        TRefined(n, b) => {
+            // a method on a refined type; it has its base's methods too, so
+            // it cannot take one of their names
+            let name = match d.name.last_index_of(":") {
+                Some(i) => d.name.slice(i + 1, d.name.len()),
+                None => d.name,
+            }
+            let clash = builtins.names(b).contains(name) || match builtins.type_name(st.subst.repr(b)) {
+                Some(bn) => cx.builtin_methods(bn).contains(name),
+                None => false,
+            }
+            if clash {
+                st.report(diag.error("E0106", d.span, "`{env.short(n)}` already has a method `{name}`, from its base `{st.show(b)}`").note("a refined value has its base's methods; give this one another name"))
+            }
+        },
         t if builtins.type_name(st.subst.repr(t)).is_some() => {
             // a method on a built-in type: private to its file, and no
             // clash with a built-in method
@@ -1468,7 +1483,7 @@ fn check_self(cx: env.Cx, mut st: env.State, d: ast.FnDecl, ps: List[types.Ty]) 
             }
         },
         t => {
-            st.report(diag.error("E0110", p.span, "methods can only be defined on struct and enum types and on Int, Float, Bool, Str, List, Map, Option, Result and IoError, not on `{st.show(t)}`").note("write a plain function that takes the value instead, and rename the parameter"))
+            st.report(diag.error("E0110", p.span, "methods can only be defined on struct, enum and refined types and on Int, Float, Bool, Str, List, Map, Option, Result and IoError, not on `{st.show(t)}`").note("write a plain function that takes the value instead, and rename the parameter"))
         },
     }
 }
@@ -1763,10 +1778,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
         _ => false,
     }
     // a refined result checks the body's literals against its range
-    let refined_ret = match st.subst.repr(s.ret) {
-        TRefined(_, _) | TList(TRefined(_, _)) => true,
-        _ => false,
-    }
+    let refined_ret = st.subst.has_refined(s.ret)
     let tail_needs = literal_uint || refined_ret || match d.body.tail {
         Some(x) => checker.needs_type(st, x),
         None => false,

@@ -460,10 +460,11 @@ decided, and built, before it, though none breaks a program written today:
   `Port.from(n) -> Result[Port, Str]`, and `json`, `yaml` and `toml`
   check what they decode. A failed check is an error value, never a
   panic; the checker does not reason about arithmetic or narrow after an
-  `if` (SPEC.md section 4). Still open: `Str` patterns, methods on a
-  refined type, `@derive(shape)` of a struct holding one, command-line
-  flags, and the standard library's own signatures (ports, sizes,
-  timeouts), which is why this is in 1.0.
+  `if` (SPEC.md section 4). A refined type has methods of its own, a
+  struct holding one has a shape, and a literal inside a constructor
+  (`Some(80)` as an `Option[Port]`) is checked too. Still open: `Str`
+  patterns, command-line flags, and the standard library's own
+  signatures (ports, sizes, timeouts), which is why this is in 1.0.
 - Formatting inside interpolation: `"{total:.2}"`, `"{n:>8}"`,
   `"{id:x}"`, the specs the `format` module's functions give today. In
   1.0 because it fixes what `:` means inside a string's braces.

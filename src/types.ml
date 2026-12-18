@@ -302,6 +302,10 @@ let has_chan t = exists (fun u -> match kind u with State _ -> true | Plain | Ca
 (* What [has_chan] found first: "channel", or the Atomic or Shared type. *)
 let chan_kind t = find_map (fun u -> match kind u with State w -> Some w | Plain | Cap _ | Func | Dyn | Named _ -> None) t
 
+(* Does [t] mention a refined type, `Port` in `Option[Port]`? A literal
+   checked against one needs the expected type to reach it. *)
+let has_refined t = exists (fun u -> match repr u with TRefined _ -> true | _ -> false) t
+
 (* Does [t] mention a `dyn` type? *)
 let has_dyn t = exists (fun u -> match kind u with Dyn -> true | Plain | Cap _ | State _ | Func | Named _ -> false) t
 

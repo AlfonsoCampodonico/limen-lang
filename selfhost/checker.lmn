@@ -300,7 +300,7 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             st.report(diag.error("E0201", e.span, "a `UInt{bits}` cannot be negative"))
             st.set_type(e, want)
         },
-        (EList(es), TList(el)) if is_uint(st, el) => {
+        (EList(es), TList(el)) if is_uint(st, el) || st.subst.has_refined(el) => {
             for x in es {
                 expect(mut st, cx, fx, x, el)
             }
@@ -370,8 +370,9 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             st.unify_at(e.span, want, t)
         },
         // `Err(x)` or `Some(x)` where a `dyn` payload is expected: the
-        // expected type reaches the arguments, so `x` becomes `dyn`
-        (ECall(callee, args), TNamed(_, targs)) if targs.any(|a| st.subst.has_dyn(a)) => {
+        // expected type reaches the arguments, so `x` becomes `dyn`; or a
+        // refined one, so `Some(80)` is checked as an `Option[Port]`
+        (ECall(callee, args), TNamed(_, targs)) if targs.any(|a| st.subst.has_dyn(a) || st.subst.has_refined(a)) => {
             let t = check_call(mut st, cx, fx, e, callee, args, e.span, Some(want))
             st.set_type(e, t)
             st.unify_at(e.span, want, t)
@@ -396,7 +397,7 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             }
             st.set_type(e, want)
         },
-        (EStruct(n, _, fields), TNamed(tn, ts)) if ast.is_tuple_name(n) && n == tn && fields.len() == ts.len() && fields.any(|x| needs_type(st, x.value)) => {
+        (EStruct(n, _, fields), TNamed(tn, ts)) if ast.is_tuple_name(n) && n == tn && fields.len() == ts.len() && (fields.any(|x| needs_type(st, x.value)) || ts.any(|t| st.subst.has_refined(t))) => {
             for (x, t) in fields.zip(ts) {
                 expect(mut st, cx, fx, x.value, t)
             }
@@ -2250,8 +2251,13 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
             },
         },
     }
-    // a refined value has its base's methods
-    let rt = unrefined(st, rt)
+    // a method declared on a refined type, `fn privileged(self: Port)`;
+    // otherwise a refined value has its base's methods
+    let own_refined = match rt {
+        TRefined(n, _) if cx.fns.contains(n + "::" + name) => Some(n + "::" + name),
+        _ => None,
+    }
+    let rt = if own_refined.is_some() { rt } else { unrefined(st, rt) }
     let mut name = name
     match rt {
         TNamed("Result", _) if name == "map_err" => {
@@ -2288,11 +2294,28 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
         },
         _ => {},
     }
-    let key = builtin_method(mut st, cx, rt, name, nsp.file)
+    let key = match own_refined {
+        Some(k) => Some(k),
+        None => builtin_method(mut st, cx, rt, name, nsp.file),
+    }
     match key {
         Some(key) => {
             // a method this file added to a built-in type: rewritten to a
-            // plain call of `Str::name` (or `mod.Str::name`), receiver first
+            // plain call of `Str::name` (or `mod.Str::name`), receiver
+            // first; a refined type's own method too, since lowering sees
+            // only its base
+            match (own_refined, rt) {
+                (Some(_), TRefined(n, _)) => {
+                    st.deprecated_use(cx, name, key, nsp)
+                    match cx.method_owner.get(key) {
+                        Some((false, file)) if file != nsp.file => {
+                            st.report(diag.error("E0402", nsp, "method `{name}` is private to the module that defines `{n}`").note("mark it `pub fn` in {cx.path_of(file)} to use it here"))
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
             let (inst, t) = instantiate(mut st, cx.fns.get(key) ?? env.Sig { gen: [], params: [], ret: TErr })
             add_bounds(mut st, cx, key, inst, nsp)
             match t {
