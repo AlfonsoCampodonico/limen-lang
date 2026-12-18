@@ -564,6 +564,16 @@ let refined_call q tn tsp name nsp args (e : expr) =
     e.edesc
   end
 
+(* `Port.from` without a call: the function written for it, as a value,
+   so it can be passed on (`p.int_as("port", Port.from)`). *)
+let refined_value q tn tsp name nsp (e : expr) =
+  if name = "from" then EVar (q ^ "$from")
+  else begin
+    err "E0108" (Span.merge tsp nsp)
+      (Printf.sprintf "`%s` is a refined type; its one function is `%s.from`, which checks a value" tn tn);
+    e.edesc
+  end
+
 (* The name a module that declares a refined type with a pattern gives
    the standard library's regex module, which its `from` calls: one no
    program can write, so it never meets the module's own names. *)
@@ -651,6 +661,13 @@ let rec expr env locals (e : expr) : expr =
       let args' = map_same ex args in
       let r' = ex r in
       if r' == r && args' == args then e.edesc else EMethod (r', name, nsp, args')
+    | EField ({ edesc = EField ({ edesc = EVar a; _ }, tn, _); espan = tsp; _ }, name, nsp)
+      when is_module env locals a
+           && (match Hashtbl.find_opt env.mods a with Some m -> (match member env m tn nsp with Some (IType { ty_where = Some _; _ }) -> true | _ -> false) | None -> false) ->
+      refined_value (qual (Hashtbl.find env.mods a) tn) tn tsp name nsp e
+    | EField ({ edesc = EVar tn; espan = tsp; _ }, name, nsp)
+      when (not (List.mem tn locals)) && (match Hashtbl.find_opt env.own tn with Some (IType { ty_where = Some _; _ }) -> true | _ -> false) ->
+      refined_value (qual env.self tn) tn tsp name nsp e
     | EField ({ edesc = EVar a; espan = asp; _ }, name, nsp) when is_module env locals a -> (
       match Hashtbl.find_opt env.mods a with
       | None -> e.edesc

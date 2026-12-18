@@ -1054,8 +1054,8 @@ fn expect_plain(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: ty
             match (st.subst.repr(want), st.subst.repr(t)) {
                 // a value of the base becomes a refined one only through its check
                 (TRefined(n, b), got) if base_of(mut st, b, got) => {
-                    let s = env.short(n)
-                    st.report(diag.error("E0201", e.span, "expected `{st.show(want)}`, found `{st.show(t)}`").note("check it with `{s}.from(v)`, which gives a `Result[{s}, Str]`"))
+                    let s = st.show(want)
+                    st.report(diag.error("E0201", e.span, "expected `{s}`, found `{st.show(t)}`").note("check it with `{s}.from(v)`, which gives a `Result[{s}, Str]`"))
                 },
                 // a refined value goes where its base is expected: a `Port` is an `Int`
                 _ => {

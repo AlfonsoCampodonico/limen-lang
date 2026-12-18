@@ -542,12 +542,12 @@ pub struct Logs {
     counts: fn() -> (Int, Int),
 }
 
+// How many records a log buffer keeps until they are sent: at least one.
+pub type Capacity = Int where 1..
+
 // A buffer keeping at most `max_pending` records until they are sent;
 // records that come while it is full are dropped and counted.
-pub fn logs(clock: Clock, max_pending: Int = 2048) -> Logs {
-    if max_pending < 1 {
-        panic("otlp: a log buffer must keep at least one record, and `max_pending` is {max_pending}")
-    }
+pub fn logs(clock: Clock, max_pending: Capacity = 2048) -> Logs {
     // the records waiting and, after each change, those it took out or
     // turned away, so a change and what it did are one step
     let q: Shared[(List[LogData], List[LogData])] = shared(([], []))

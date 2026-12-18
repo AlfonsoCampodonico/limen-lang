@@ -72,7 +72,7 @@ fn show(b: Bytes) -> Str {
 }
 
 // What is wrong with compressing `d` at `level`, if anything.
-fn round_trip(d: Bytes, level: Int) -> Option[Str] {
+fn round_trip(d: Bytes, level: compress.Level) -> Option[Str] {
     let n = d.len()
     let gz = compress.gzip(d, level)
     if compress.gunzip(gz, n) != Ok(d) {
@@ -165,7 +165,7 @@ fn main(root: Root) -> Result[(), IoError] {
     for i in 0..<n {
         let started = clock.now_ms()
         let d = data(rand)
-        let level = rand.int(0, 10)
+        let level = compress.Level.from(rand.int(0, 10)) ?? 6
         match catch(|| round_trip(d, level)) {
             Err(msg) => {
                 bad = bad + 1

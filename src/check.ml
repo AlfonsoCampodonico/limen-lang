@@ -2216,7 +2216,7 @@ and expect_plain ctx f e want =
       (* a value of the base becomes a refined one only through its check *)
       err ctx "E0201" e.espan
         (sprintf "expected `%s`, found `%s`" (show want) (show t))
-        ~notes:[ sprintf "check it with `%s.from(v)`, which gives a `Result[%s, Str]`" (short n) (short n) ]
+        ~notes:[ sprintf "check it with `%s.from(v)`, which gives a `Result[%s, Str]`" (show want) (show want) ]
     (* a refined value goes where its base is expected: a `Port` is an `Int` *)
     | _ -> unify_at ctx e.espan want (widened t want))
 

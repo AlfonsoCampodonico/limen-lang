@@ -621,8 +621,12 @@ fn message(kind: Int, body: Bytes) -> Bytes {
 
 // ---------- a pool of connections ----------
 
+// How many connections a pool keeps open: at least 1, since `using`
+// waits for one.
+pub type PoolSize = Int where 1..
+
 // `size` connections, each lent to one task at a time by `using`.
-pub fn pool(net: Net, rand: Rand, address: Str, size: Int, weak_login: Bool = false) -> Result[Chan[Db], IoError] {
+pub fn pool(net: Net, rand: Rand, address: Str, size: PoolSize, weak_login: Bool = false) -> Result[Chan[Db], IoError] {
     let c: Chan[Db] = channel(size)
     for _ in 0..<size {
         c.send(connect(net, rand, address, weak_login)?)

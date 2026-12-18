@@ -1428,6 +1428,9 @@ pub enum Outcome {
     RequeueAfter(Int),
 }
 
+// How many workers `work` runs at once: at least one.
+pub type Workers = Int where 1..
+
 // Reconcile the keys that arrive on `keys` ("namespace/name"), with
 // `workers` tasks calling `f(key, retries)`, as client-go's work queue and
 // controller-runtime do it:
@@ -1448,14 +1451,14 @@ pub enum Outcome {
 //       g.go(|| watch(keys))      // keys.send("default/hello") per change
 //       g.go(|| kube.work(clock, keys, stop, 2, |key, retries| sync(key)))
 //   }
-pub fn work(clock: Clock, keys: Chan[Str], stop: Chan[()], workers: Int, f: fn(Str, Int) -> Outcome, base_ms: Int = 1000, max_ms: Int = 300000) {
+pub fn work(clock: Clock, keys: Chan[Str], stop: Chan[()], workers: Workers, f: fn(Str, Int) -> Outcome, base_ms: Int = 1000, max_ms: Int = 300000) {
     let jobs: Chan[(Str, Int)] = channel(0)
-    let results: Chan[(Str, Outcome)] = channel(workers.max(1))
+    let results: Chan[(Str, Outcome)] = channel(workers)
     // interleaved: what `f` prints goes out as it happens, since the
     // workers run for as long as `work` does
     let _ = group g interleaved {
         let mut w = 0
-        while w < workers.max(1) {
+        while w < workers {
             g.go(|| {
                 while let Some((key, n)) = jobs.recv() {
                     results.send((key, f(key, n)))
