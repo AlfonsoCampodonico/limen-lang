@@ -563,7 +563,9 @@ let header d k text =
    files, which a build deletes, so a development build (`-g`) collects it
    next to the program with dsymutil, as clang does itself when it
    compiles and links in one step. Linux keeps it in the program. *)
-let needs_dsym flags = match flags with Some fs -> List.mem "-g" fs && Sys.file_exists "/usr/bin/dsymutil" | None -> false
+let macos = lazy (Sys.file_exists "/System/Library/CoreServices/SystemVersion.plist")
+
+let needs_dsym flags = match flags with Some fs -> List.mem "-g" fs && Lazy.force macos && Sys.file_exists "/usr/bin/dsymutil" | None -> false
 
 let keep_debug_info flags exe =
   if needs_dsym flags then ignore (Sys.command (Printf.sprintf "/usr/bin/dsymutil %s 2>/dev/null" (Filename.quote exe)))

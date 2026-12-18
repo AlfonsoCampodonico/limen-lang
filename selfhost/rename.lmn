@@ -28,6 +28,7 @@
 use ast
 use diag
 use embeds
+use walk
 
 // A module of the program: the main file (named "") or one it uses.
 pub struct Module {
@@ -98,6 +99,10 @@ pub struct Context {
     pub found: Map[Str, embeds.Found],
     // the standard library modules whose C calls are trusted
     pub trusted: List[Str],
+    // in a contract's `f$ensures`, the `mut` parameters whose values on
+    // entry it is given, as `old$m`: `old(e)` is read as `{ let m = old$m;
+    // e }` for those `e` reads (loader.contracts)
+    pub olds: List[Str],
 }
 
 // A file `embed` read: the module (main for the main file), the path as
@@ -203,6 +208,12 @@ pub fn own_items(items: List[ast.Item]) -> Map[Str, ast.Item] {
     for i in items {
         if !is_method(i) {
             own[item_name(i)] = i
+            // the functions a contract is checked by, written in loading
+            if let IFn(d) = i && !d.contracts.is_empty() {
+                for h in ["requires", "ensures", "body", "post"] {
+                    own[d.name + "$" + h] = i
+                }
+            }
         }
     }
     own
@@ -226,12 +237,31 @@ fn uses(cx: Context, name: Str) -> Bool {
 // `cx` inside an item with the type parameters `gens`, and inside module
 // `m`. Made field by field: `{ cx with ... }` takes its base over, and
 // then every function here that `cx` goes through would copy all of it.
+fn is_old_call(cx: Context, locals: List[Str], callee: ast.Expr) -> Bool {
+    match callee.desc {
+        EVar(n) => n == "old" && !cx.olds.is_empty() && !locals.contains("old"),
+        _ => false,
+    }
+}
+
+// The `mut` parameters `muts` that `e` reads, in the order it first reads them.
+pub fn old_reads(muts: List[Str], e: ast.Expr) -> List[Str] {
+    let mut names: List[Str] = []
+    for y in walk.expr(e) {
+        match y.desc {
+            EVar(n) if muts.contains(n) && !names.contains(n) => names.push(n),
+            _ => {},
+        }
+    }
+    names
+}
+
 fn with_gens(cx: Context, gens: List[Str]) -> Context {
     within(cx, cx.module, cx.own, gens)
 }
 
 fn within(cx: Context, m: Module, own: Map[Str, ast.Item], gens: List[Str]) -> Context {
-    Context { module: m, mods: cx.mods, own, gens, found: cx.found, trusted: cx.trusted }
+    Context { module: m, mods: cx.mods, own, gens, found: cx.found, trusted: cx.trusted, olds: cx.olds }
 }
 
 // The module `name` names here, if the file uses it.
@@ -542,6 +572,15 @@ pub fn expr(mut st: State, cx: Context, locals: List[Str], e: ast.Expr) -> ast.E
         EUn(o, a) => {
             let a = expr(mut st, cx, locals, a)
             set(e, EUn(o, a))
+        },
+        ECall(callee, [inner]) if is_old_call(cx, locals, callee) && !old_reads(cx.olds, inner).is_empty() => {
+            // `old(e)` in a contract's `ensures`: `e` on the values on entry
+            let mut lets: List[ast.Stmt] = []
+            for n in old_reads(cx.olds, inner) {
+                let v = st.node(EVar("old$" + n), inner.span)
+                lets.push(ast.Stmt { desc: SLet(false, n, inner.span, None, v), span: inner.span })
+            }
+            expr(mut st, cx, locals, set(e, EBlock(ast.Block { stmts: lets, tail: Some(inner), span: e.span })))
         },
         ECall(callee, args) => match embed_name(cx, locals, callee) {
             Some(name) => embed(mut st, cx, e, name, args),
@@ -1508,6 +1547,11 @@ fn assign_parts(mut st: State, lhs: ast.Expr, e: ast.Expr, span: ast.Span) -> Li
 
 // ---------- items ----------
 
+// The functions a function's contracts become (loader.contracts).
+pub fn is_contract_part(n: Str) -> Bool {
+    ["$requires", "$ensures", "$post", "$body"].any(|k| n.ends_with(k))
+}
+
 // Built-in types a file can add methods to; such a method belongs to its
 // file, so it is named after the module too.
 fn builtin_method_types() -> List[Str] {
@@ -1521,7 +1565,8 @@ pub fn item(mut st: State, cx: Context, i: ast.Item) -> ast.Item {
     st.loops = []
     match i {
         IFn(d) => {
-            let cx = with_gens(cx, d.generics)
+            let olds = if d.name.ends_with("$ensures") { d.params.filter(|p| p.name.starts_with("old$")).map(|p| p.name.slice(4, p.name.len())) } else { [] }
+            let cx = { with_gens(cx, d.generics) with olds }
             let mut params: List[ast.Param] = []
             for p in d.params {
                 let t = ty(mut st, cx, [], p.ty)
@@ -1529,7 +1574,7 @@ pub fn item(mut st: State, cx: Context, i: ast.Item) -> ast.Item {
             }
             let name = if d.test.is_some() {
                 d.name
-            } else if d.name.contains("$") {
+            } else if d.name.contains("$") && !is_contract_part(d.name) {
                 // an interface's default method
                 qual(cx.module, d.name)
             } else if is_method(i) {

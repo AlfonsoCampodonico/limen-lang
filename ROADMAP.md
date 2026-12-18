@@ -693,7 +693,15 @@ of it breaks code, so it can land in a 1.x.
   comparison just made, a refinement type), it drops the check, and the
   bounds check it makes unneeded with it. No proof assistant: a condition
   it cannot show stays a check at run time. The Rattle research language
-  does the same with full proofs; only the light half is taken.
+  does the same with full proofs; only the light half is taken. Done in
+  part: `requires` and `ensures` clauses between the signature and the
+  body, `result` and `old(...)` (on `mut` parameters) in an `ensures`, a
+  catchable panic naming the values (`requires failed: i < xs.len() (i =
+  5, xs.len() = 3)`) at the caller's line or the function's; a direct
+  call drops its `requires` check when an enclosing `if`, a `for i in
+  a..<b`, the caller's own `requires` or a parameter's refined type shows
+  it, and a `requires` drops the bounds checks it covers in the body. Not
+  yet: contracts on interface methods and foreign functions.
 - A quick build and a strict one. `limen build --dev` and `run` skip
   the checks that only find mistakes and change nothing in the program
   (contracts the compiler would try to show, `limen lint`, the
@@ -714,10 +722,10 @@ of it breaks code, so it can land in a 1.x.
   struct, constructor, `path()` and list type per custom resource, a type
   per OpenAPI 3 or Swagger 2 schema, `k8s.IntOrString` for
   int-or-string, `Map[Str, T]` for `additionalProperties`, an enum with
-  `@encode` and `@decode` for a `oneOf` of scalars, and `json.Value` for
-  the rest. Next: an HTTP API's client from its paths, and `minimum` and
-  `maximum` as refinement types (`Int where 1..=10`) once those land;
-  today they are comments.
+  `@encode` and `@decode` for a `oneOf` of scalars, refined types for an
+  integer's `minimum` and `maximum` (`Int where 1..=10`) and a string's
+  lengths, and `json.Value` for the rest. Next: an HTTP API's client from
+  its paths.
 - Evaluation at compile time. Today only `embed` runs at compile time,
   and pure calls on constants are not evaluated (SPEC.md section 14).
   Zig's `comptime` and C++'s `constexpr` build lookup tables and check

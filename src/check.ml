@@ -4464,6 +4464,38 @@ and gen_yields_expr d (e : expr) acc =
   | EGroup (_, _, u, b) -> gen_yields_block d b (List.fold_left (fun acc x -> gen_yields_expr d x acc) acc (until_exprs u))
   | _ -> List.fold_left (fun acc x -> gen_yields_expr d x acc) acc (expr_kids e)
 
+(* A function's contracts only compute (SPEC 4): the conditions of
+   `f$requires` and `f$ensures` (Modules.contracts) may not read a parameter
+   that holds a capability, a function or a channel, which would let a
+   check act on the world or run code it was handed. *)
+let contract_purity ctx (d : fn_decl) (s : fsig) =
+  if String.ends_with ~suffix:"$requires" d.fn_name || String.ends_with ~suffix:"$ensures" d.fn_name then begin
+    let rec first n (e : expr) =
+      match e.edesc with
+      | EVar m when m = n -> Some e.espan
+      | EClosure (_, body) -> first n body
+      | _ -> List.find_map (first n) (expr_kids e)
+    in
+    List.iter2
+      (fun p t ->
+        let what =
+          if caps_in t [] <> [] then Some "holds a capability"
+          else if has_fn t then Some "holds a function"
+          else if has_chan t then Some "holds a channel, `Atomic` or `Shared`"
+          else None
+        in
+        match what with
+        | None -> ()
+        | Some what -> (
+          match List.find_map (first p.prm_name) (block_kids d.fn_body) with
+          | Some sp ->
+            err ctx "E0142" sp
+              (sprintf "a contract cannot read `%s`: its type `%s` %s, and a condition only computes" (if String.starts_with ~prefix:"old$" p.prm_name then "old(...)" else p.prm_name) (show t) what)
+              ~notes:[ "check what the value is, not what it does: test a plain field of it, or move the check into the body" ]
+          | None -> ()))
+      d.fn_params s.ps
+  end
+
 let check_fn ctx (d : fn_decl) (s : fsig) =
   cur_bounds := Option.value ~default:[] (Hashtbl.find_opt fn_cur_bounds d.fn_name);
   Hashtbl.reset param_kinds;
@@ -4493,6 +4525,7 @@ let check_fn ctx (d : fn_decl) (s : fsig) =
   List.iter2
     (fun p t -> Hashtbl.replace scope.vars p.prm_name { vty = t; vmut = p.prm_mut; vspan = p.prm_span; vkind = KParam })
     d.fn_params s.ps;
+  contract_purity ctx d s;
   let yields = gen_yields_block false d.fn_body [] in
   let gen = if yields = [] then None else (match repr s.ret with TDyn ("Iter", [ t ]) -> Some t | _ -> None) in
   if yields <> [] && gen = None then begin
@@ -4734,6 +4767,64 @@ let refuse_compared_params ctx =
           | _ -> ())
         (of_fn g))
     uses
+
+(* E0118: a generic function that calls itself, directly or through other
+   generic functions, with type arguments that grow at each call: `f[T]`
+   calling `f([x])` needs `f[List[T]]`, which calls `f[List[List[T]]]`, and
+   so on, a new copy of the function at each level that no build can
+   finish. As for types (E0117), each type parameter of a function is a
+   node; a use of generic `g` in `f`'s body that gives `g`'s parameter `h`
+   a type argument mentioning `f`'s parameter `p` links `(f, p)` to
+   `(g, h)`, a link that grows when the argument is not `p` alone. A
+   growing link on a cycle is the error, reported once per function, at
+   the first such use. *)
+let check_growing_calls ctx =
+  let uses = List.rev !generic_uses in
+  let links = Hashtbl.create 64 in
+  let growing =
+    List.concat_map
+      (fun (caller, sp, g, env) ->
+        List.concat_map
+          (fun (h, arg) ->
+            List.map
+              (fun p ->
+                let grows = match repr arg with TParam q -> q <> p | _ -> true in
+                Hashtbl.add links (caller, p) (g, h);
+                ((caller, p), (g, h), grows, sp, arg))
+              (params_in [] arg))
+          env)
+      uses
+    |> List.filter (fun (_, _, grows, _, _) -> grows)
+  in
+  let reaches a b =
+    let seen = Hashtbl.create 16 in
+    let rec go = function
+      | [] -> false
+      | x :: _ when x = b -> true
+      | x :: rest when Hashtbl.mem seen x -> go rest
+      | x :: rest ->
+        Hashtbl.replace seen x ();
+        go (Hashtbl.find_all links x @ rest)
+    in
+    go [ a ]
+  in
+  let name n =
+    match Interp_util.find_sub n "::" 0 with
+    | Some i -> short (String.sub n 0 i) ^ "." ^ String.sub n (i + 2) (String.length n - i - 2)
+    | None -> short n
+  in
+  let reported = Hashtbl.create 8 in
+  List.iter
+    (fun (((caller, _) as from), ((g, h) as to_), _, sp, arg) ->
+      if (not (Hashtbl.mem reported caller)) && reaches to_ from then begin
+        Hashtbl.replace reported caller ();
+        let again = if g = caller then "" else sprintf ", which calls `%s` again" (name caller) in
+        err ctx "E0118" sp
+          (sprintf "`%s` calls itself with type arguments that grow: it calls `%s` with `%s` = `%s`%s" (name caller) (name g) h (show arg) again)
+          ~notes:
+            [ "a generic function is compiled once for each list of type arguments it is called with, so each level would be a new copy, without end; call it with its own type parameters, or with fixed ones" ]
+      end)
+    growing
 
 (* What checking one function's body did beyond its own tree: its
    diagnostics and the program-wide tables it wrote, so that incremental
@@ -5339,6 +5430,7 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
   more ();
   Phase.mark (!Phase.check_name ^ ": bodies");
   refuse_compared_params ctx;
+  check_growing_calls ctx;
   let diags =
     List.sort
       (fun (a : Diag.t) (b : Diag.t) -> compare (a.span.file, a.span.lo) (b.span.file, b.span.lo))

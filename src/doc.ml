@@ -98,7 +98,9 @@ let fn_sig text (d : fn_decl) =
   (* a variadic foreign function's `...` *)
   let ps = match d.fn_foreign with Some { fvariadic = Some k; _ } -> List.filteri (fun i _ -> i < k) ps @ [ "..." ] @ List.filteri (fun i _ -> i >= k) ps | _ -> ps in
   let ret = match d.fn_ret with Some te -> " -> " ^ slice text te.tspan | None -> "" in
-  Printf.sprintf "%sfn %s%s(%s)%s" (pub_kw d.fn_pub) d.fn_name (generics ~text d.fn_gen d.fn_bounds) (String.concat ", " ps) ret
+  (* its contracts, one a line, as written *)
+  let contracts = String.concat "" (List.map (fun (ens, (c : expr)) -> (if ens then "\n    ensures " else "\n    requires ") ^ slice text c.espan) d.fn_contracts) in
+  Printf.sprintf "%sfn %s%s(%s)%s%s" (pub_kw d.fn_pub) d.fn_name (generics ~text d.fn_gen d.fn_bounds) (String.concat ", " ps) ret contracts
 
 (* An interface method as declared; [mut_self] are the interface's methods
    that take `mut self`. *)

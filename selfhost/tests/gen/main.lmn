@@ -16,7 +16,8 @@ fn meta(name: Str) -> k8s.ObjectMeta {
 test "a custom resource is encoded with its apiVersion and kind" {
     let mut labels = map()
     labels["team"] = "web"
-    let spec = crontab.cron_tab_spec("0 3 * * *", "busybox", replicas: Some(2), max_surge: Some(k8s.port_name("25%")), labels: Some(labels))
+    let two: crontab.CronTabSpecReplicas = 2
+    let spec = crontab.cron_tab_spec("0 3 * * *", "busybox", replicas: Some(two), max_surge: Some(k8s.port_name("25%")), labels: Some(labels))
     let c = crontab.cron_tab(metadata: Some(meta("nightly")), spec: Some(spec))
     assert_eq(json.encode(c), `{"apiVersion":"stable.example.com/v1","kind":"CronTab","metadata":{"name":"nightly"},"spec":{"cronSpec":"0 3 * * *","image":"busybox","replicas":2,"maxSurge":"25%","labels":{"team":"web"}}}`)
     let back: Result[crontab.CronTab, Str] = yaml.decode(yaml.encode(c))
@@ -67,4 +68,16 @@ test "an OpenAPI schema's oneOf of scalars is the value itself" {
 test "a Swagger 2 int-or-string is k8s.IntOrString" {
     let s = swagger.service_port(80, target_port: Some(k8s.port(8080)))
     assert_eq(json.encode(s), `{"port":80,"targetPort":8080}`)
+}
+
+test "minimum and maximum are refined types, checked as they are read" {
+    let ok: Result[crontab.CronTabSpec, Str] = json.decode(`{"cronSpec": "* * * * *", "image": "x", "replicas": 10}`)
+    assert_eq(ok.map(|s| s.replicas.map(|r| r + 0)), Ok(Some(10)))
+    let bad: Result[crontab.CronTabSpec, Str] = json.decode(`{"cronSpec": "* * * * *", "image": "x", "replicas": 11}`)
+    assert_eq(bad.err(), Some("`replicas`: expected a whole number from 1 to 10, found 11"))
+    let long: Result[pets.Pet, Str] = json.decode(`{"id": 1, "name": ""}`)
+    assert(long.is_err())
+    assert_eq(pets.Port.from(0).is_err(), true)
+    let p: pets.Port = 8080
+    assert_eq(p + 1, 8081)
 }

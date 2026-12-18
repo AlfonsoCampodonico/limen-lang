@@ -14,6 +14,9 @@
 // What a schema says becomes a type as follows:
 //
 //   string, integer, number, boolean   Str, Int, Float, Bool
+//   integer with minimum / maximum     a refined type of its own,
+//                                      `type Replicas = Int where 1..=10`
+//   string with minLength / maxLength  `type Name = Str where len 1..=63`
 //   array                              List[T]
 //   object with properties             a struct: a field per property,
 //                                      `Option` unless it is required (and
@@ -28,9 +31,10 @@
 //   objects, preserve-unknown-fields)
 //
 // A description becomes the comment above its field or type, with the
-// constraints the type cannot hold (enum values, minimum and maximum,
-// lengths, pattern, default) on the comment's last line. In a CRD, oneOf
-// and anyOf beside a type only restrict it, so they are in that line too.
+// constraints the type cannot hold (enum values, a number's minimum and
+// maximum, other lengths, pattern, default) on the comment's last line. In
+// a CRD, oneOf and anyOf beside a type only restrict it, so they are in
+// that line too.
 use json
 use yaml
 
@@ -224,6 +228,12 @@ fn named(mut self: Gen, n: Str, s: json.Value) -> Result[(), Str] {
         return Ok(())
     }
     let branches = (s.get("oneOf").flat_map(|v| v.as_list()) ?? []) + (s.get("anyOf").flat_map(|v| v.as_list()) ?? [])
+    if s.get("$ref").is_none() {
+        if let Some(r) = refine(s) {
+            self.blocks.push(comment("", describe(s)) + "pub type {n} = {r}\n")
+            return Ok(())
+        }
+    }
     let slot = self.blocks.len()
     self.blocks.push("")
     let t = if type_of(s) == "" && s.get("$ref").is_none() && !branches.is_empty() { self.union(n, branches)? } else { self.ty(n, s)? }
@@ -262,6 +272,11 @@ fn ty(mut self: Gen, hint: Str, s: json.Value) -> Result[Str, Str] {
     if t == "" && props(s).is_empty() && !branches.is_empty() {
         let n = self.type_name(hint)
         return self.union(n, branches)
+    }
+    if let Some(r) = refine(s) {
+        let n = self.type_name(hint)
+        self.blocks.push("pub type {n} = {r}\n")
+        return Ok(n)
     }
     if t == "string" {
         return Ok("Str")
@@ -640,8 +655,9 @@ fn describe(s: json.Value) -> List[Str] {
     let mut lines = (s.get("description").flat_map(|d| d.as_str()) ?? "").trim().lines().map(|l| l.trim())
     let mut notes: List[Str] = []
     if let Some(vs) = s.get("enum").flat_map(|e| e.as_list()) { notes.push("One of " + vs.map(|v| json.stringify(v)).join(", ") + ".") }
-    let lo = s.get("minimum").map(|v| json.stringify(v))
-    let hi = s.get("maximum").map(|v| json.stringify(v))
+    let held = refine(s).is_some()
+    let lo = if held && type_of(s) == "integer" { None } else { s.get("minimum").map(|v| json.stringify(v)) }
+    let hi = if held && type_of(s) == "integer" { None } else { s.get("maximum").map(|v| json.stringify(v)) }
     let xlo = s.get("exclusiveMinimum") == Some(json.Bool(true))
     let xhi = s.get("exclusiveMaximum") == Some(json.Bool(true))
     match (lo, hi) {
@@ -656,7 +672,8 @@ fn describe(s: json.Value) -> List[Str] {
         (None, Some(b)) => Some("{what} at most {json.stringify(b)}."),
         (None, None) => None,
     }
-    for n in [len_note("Length", "minLength", "maxLength"), len_note("Items", "minItems", "maxItems"), len_note("Keys", "minProperties", "maxProperties")] {
+    let str_len = if held && type_of(s) == "string" { None } else { len_note("Length", "minLength", "maxLength") }
+    for n in [str_len, len_note("Items", "minItems", "maxItems"), len_note("Keys", "minProperties", "maxProperties")] {
         if let Some(x) = n { notes.push(x) }
     }
     if let Some(p) = s.get("pattern").flat_map(|p| p.as_str()) { notes.push("Pattern: " + p) }
@@ -669,6 +686,71 @@ fn describe(s: json.Value) -> List[Str] {
         lines.push(notes.join(" "))
     }
     lines
+}
+
+// The refined type that holds an integer schema's minimum and maximum
+// (`Int where 1..=10`), or a string schema's minLength and maxLength
+// (`Str where len 1..=63`); None when it has neither, or bounds no refined
+// type can hold (one that is not a whole number, or a range with no value
+// in it). An exclusive bound is `exclusiveMinimum: true` beside it
+// (OpenAPI 3.0) or a number of its own (3.1, JSON Schema).
+fn refine(s: json.Value) -> Option[Str] {
+    let t = type_of(s)
+    if s.get("enum").is_some() || s.get("x-kubernetes-int-or-string").is_some() || str_at(s, "format") == "int-or-string" {
+        return None
+    }
+    if t == "integer" {
+        let lo = bound(s, "minimum", "exclusiveMinimum", 1)?
+        let hi = bound(s, "maximum", "exclusiveMaximum", -1)?
+        return range_text(lo, hi).map(|r| "Int where " + r)
+    }
+    if t == "string" {
+        let lo = bound(s, "minLength", "", 1)?
+        let hi = bound(s, "maxLength", "", -1)?
+        // `len 0..` holds every string
+        let lo = if lo == Some(0) { None } else { lo }
+        return range_text(lo, hi).map(|r| "Str where len " + r)
+    }
+    None
+}
+
+// One end of a range: the bound at `key`, moved one step by `step` when it
+// is exclusive. Some(None) when there is none; None when it is not a
+// whole number.
+fn bound(s: json.Value, key: Str, xkey: Str, step: Int) -> Option[Option[Int]] {
+    let plain = whole_at(s, key)?
+    if xkey == "" {
+        return Some(plain)
+    }
+    let x = whole_at(s, xkey)?
+    let flag = s.get(xkey) == Some(json.Bool(true))
+    match (plain, x) {
+        (Some(a), _) if flag => Some(Some(a + step)),
+        (Some(a), Some(b)) => Some(Some(if step > 0 { a.max(b + step) } else { a.min(b + step) })),
+        (Some(a), None) => Some(Some(a)),
+        (None, Some(b)) => Some(Some(b + step)),
+        (None, None) => Some(None),
+    }
+}
+
+// The whole number at `k`: Some(None) when there is none (or a Bool, an
+// OpenAPI 3.0 exclusive flag), None when it is not a whole number.
+fn whole_at(s: json.Value, k: Str) -> Option[Option[Int]] {
+    match s.get(k) {
+        None | Some(json.Bool(_)) | Some(json.Null) => Some(None),
+        Some(json.Int(i)) => Some(Some(i)),
+        Some(json.Num(f)) => if f.to_int().to_float() == f { Some(Some(f.to_int())) } else { None },
+        Some(_) => None,
+    }
+}
+
+fn range_text(lo: Option[Int], hi: Option[Int]) -> Option[Str] {
+    match (lo, hi) {
+        (Some(a), Some(b)) => if a <= b { Some("{a}..={b}") } else { None },
+        (Some(a), None) => Some("{a}.."),
+        (None, Some(b)) => Some("..={b}"),
+        (None, None) => None,
+    }
 }
 
 fn comment(indent: Str, lines: List[Str]) -> Str {

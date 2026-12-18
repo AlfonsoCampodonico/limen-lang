@@ -280,6 +280,14 @@
           "name": "keyword.other.with.limen"
         },
         {
+          "match": "^\\s+(requires|ensures)\\b",
+          "captures": {
+            "1": {
+              "name": "keyword.other.contract.limen"
+            }
+          }
+        },
+        {
           "match": "\\b(virtual)\\b",
           "name": "storage.modifier.limen"
         },
