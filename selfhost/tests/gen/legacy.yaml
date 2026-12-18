@@ -3,10 +3,14 @@ info: {title: Legacy}
 host: api.example.com
 basePath: /v2
 schemes: [http, https]
+security:
+  - basicAuth: []
 paths:
   /users/{name}:
     get:
       operationId: getUser
+      security:
+        - key: []
       parameters:
         - {name: name, in: path, required: true, type: string}
         - {name: page, in: query, type: integer, maximum: 50}
@@ -14,6 +18,9 @@ paths:
         "200":
           description: The user.
           schema: {$ref: '#/definitions/User'}
+        "404":
+          description: No such user.
+          schema: {$ref: '#/definitions/Error'}
     post:
       operationId: putUser
       parameters:
@@ -21,7 +28,17 @@ paths:
         - {name: user, in: body, required: true, schema: {$ref: '#/definitions/User'}}
       responses:
         "204": {description: Saved.}
+        default:
+          description: An error.
+          schema: {$ref: '#/definitions/Error'}
+securityDefinitions:
+  basicAuth: {type: basic}
+  key: {type: apiKey, in: query, name: api_key}
 definitions:
+  Error:
+    type: object
+    properties:
+      message: {type: string}
   User:
     type: object
     properties:

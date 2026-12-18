@@ -11,7 +11,10 @@
 // - an OpenAPI 3 description (`components.schemas`) or a Swagger 2 one
 //   (`definitions`): a type per named schema, `$ref` naming it.
 //   With `--client`, its `paths` also give a `Client` with a method per
-//   operation, sending the request with `http` and decoding the answer.
+//   operation, sending the request with `http` and decoding the answer;
+//   an `Auth` per security scheme the description declares, sent where
+//   an operation's `security` asks for it, and `ApiError.Failed` with
+//   the decoded body of a failure the operation documents.
 //
 // What a schema says becomes a type as follows:
 //
@@ -60,7 +63,10 @@ pub fn generate(text: Str, o: Opts) -> Result[Str, Str] {
         uses_k8s: false,
         uses_http: false,
         uses_url: false,
+        uses_base64: false,
         param_types: map(),
+        bodies: [],
+        body_variants: [],
     }
     let crds = docs.filter(|d| str_at(d, "kind") == "CustomResourceDefinition")
     let mut what: List[Str] = []
@@ -98,6 +104,9 @@ pub fn generate(text: Str, o: Opts) -> Result[Str, Str] {
     }
     if g.uses_url {
         head = head + "use url\n"
+    }
+    if g.uses_base64 {
+        head = head + "use base64\n"
     }
     Ok(head + "\n" + g.blocks.filter(|b| b != "").join("\n"))
 }
@@ -145,8 +154,13 @@ struct Gen {
     uses_k8s: Bool,
     uses_http: Bool,
     uses_url: Bool,
+    uses_base64: Bool,
     // a shared parameter's type: by its $ref, or its path, place and name
     param_types: Map[Str, Str],
+    // a client's failed answers: the body types, and their variants of
+    // `ErrorBody` when there are several
+    bodies: List[Str],
+    body_variants: List[Str],
 }
 
 // ---------- CustomResourceDefinitions ----------
@@ -280,6 +294,116 @@ struct Param {
     doc: Str,
 }
 
+// A security scheme the client can send: the variant of `Auth` holding its
+// credentials, and where they go. `how` is "bearer" (a token, sent as
+// `Authorization: Bearer ...`), "basic" (a user and a password) or "key" (an
+// API key, sent in the `at` header, query parameter or cookie `key`).
+struct Scheme {
+    name: Str,
+    variant: Str,
+    how: Str,
+    at: Str,
+    key: Str,
+}
+
+// The security schemes the description declares (OpenAPI 3's
+// components.securitySchemes, Swagger 2's securityDefinitions), with those
+// the client cannot send (mutual TLS, HTTP schemes other than bearer and
+// basic) as comment lines.
+fn schemes(self: Gen, d: json.Value) -> (List[Scheme], List[Str]) {
+    let declared = match d.get("components").flat_map(|c| c.get("securitySchemes")) {
+        Some(v) => entries(v),
+        None => entries(d.get("securityDefinitions") ?? json.Null),
+    }
+    let mut out: List[Scheme] = []
+    let mut skipped: List[Str] = []
+    let mut names: Map[Str, Bool] = map()
+    for (name, raw) in declared {
+        let s = self.deref(d, raw)
+        let t = str_at(s, "type")
+        let scheme = str_at(s, "scheme").to_lower()
+        let (how, at, key) = if t == "oauth2" || t == "openIdConnect" || (t == "http" && scheme == "bearer") {
+            ("bearer", "header", "Authorization")
+        } else if t == "basic" || (t == "http" && scheme == "basic") {
+            ("basic", "header", "Authorization")
+        } else if t == "apiKey" && ["header", "query", "cookie"].contains(str_at(s, "in")) && str_at(s, "name") != "" {
+            ("key", str_at(s, "in"), str_at(s, "name"))
+        } else {
+            skipped.push(if t == "http" { "{name} (HTTP {scheme})" } else { "{name} ({t})" })
+            continue
+        }
+        let mut variant = pascal(name)
+        if variant == "" {
+            variant = "Scheme"
+        }
+        while names.contains(variant) {
+            variant = variant + "_"
+        }
+        names[variant] = true
+        out.push(Scheme { name, variant, how, at, key })
+    }
+    (out, skipped)
+}
+
+// The schemes an operation may send: those of its `security` (or the
+// description's), any of its alternatives; `security: []` is none.
+fn wanted(d: json.Value, op: json.Value, known: List[Scheme]) -> List[Str] {
+    let reqs = match op.get("security") {
+        Some(v) => v,
+        None => d.get("security") ?? json.Null,
+    }
+    let mut out: List[Str] = []
+    for r in reqs.as_list() ?? [] {
+        for e in entries(r) {
+            if known.any(|s| s.name == e.0) && !out.contains(e.0) {
+                out.push(e.0)
+            }
+        }
+    }
+    out
+}
+
+// The answers an operation documents that are not a success, in the order
+// they are matched: exact statuses, then ranges (`4XX`), then `default`;
+// each with the type of its JSON body, when it has one.
+fn failures(mut self: Gen, d: json.Value, tn: Str, op: json.Value) -> Result[List[(Str, Option[Str])], Str] {
+    let mut exact: List[(Str, Option[Str])] = []
+    let mut ranges: List[(Str, Option[Str])] = []
+    let mut rest: List[(Str, Option[Str])] = []
+    for (code, raw) in entries(op.get("responses") ?? json.Null) {
+        if code.starts_with("2") {
+            continue
+        }
+        let r = self.deref(d, raw)
+        let content = entries(r.get("content") ?? json.Null)
+        let schema = match content.find(|c| is_json(c.0)) {
+            Some(c) => c.1.get("schema"),
+            None => r.get("schema"),
+        }
+        let hint = tn + (if code == "default" { "" } else { pascal(code.to_lower()) }) + "Error"
+        let t = match schema {
+            Some(s) => Some(self.ty(hint, s)?),
+            None => None,
+        }
+        let c = code.to_upper()
+        if c == "DEFAULT" {
+            rest.push(("default", t))
+        } else if c.len() == 3 && c.ends_with("XX") {
+            ranges.push((c, t))
+        } else {
+            exact.push((c, t))
+        }
+    }
+    let all = exact + ranges + rest
+    // an answer without a body that no later one would decode is left to
+    // `Status` anyway
+    let mut last = all.len()
+    while last > 0 && all[last - 1].1.is_none() {
+        last = last - 1
+    }
+    Ok(all.take(last))
+}
+
 // A `Client` holding the network and the base URL, an `ApiError`, and a
 // method per operation of the description's paths.
 fn client(mut self: Gen, d: json.Value) -> Result[Str, Str] {
@@ -291,6 +415,8 @@ fn client(mut self: Gen, d: json.Value) -> Result[Str, Str] {
     self.uses_json = true
     let cl = self.type_name("Client")
     let err = self.type_name("ApiError")
+    let (known, skipped) = self.schemes(d)
+    let auth = if known.is_empty() { "" } else { self.type_name("Auth") }
     let ctor = self.fn_name("client")
     let send = self.fn_name("send_request")
     let text = self.fn_name("param_text")
@@ -299,20 +425,12 @@ fn client(mut self: Gen, d: json.Value) -> Result[Str, Str] {
         Some(b) => "base: Str = {quote(b)}",
         None => "base: Str",
     }
-    let mut t = "// A client for the operations of the description's paths: `{ctor}(net)`,\n// then a method per operation. `headers` go with every request (the\n// credentials the API wants, as `Authorization: Bearer ...`).\npub struct {cl} \{\n    pub net: Net,\n    pub base: Str,\n    pub headers: List[http.Header],\n}\n\n"
-    t = t + "pub fn {ctor}(net: Net, {base_param}, headers: List[http.Header] = []) -> {cl} \{\n    {cl} \{ net, base, headers }\n}\n\n"
-    t = t + "// Why a call failed: the request could not be made, the answer's status is\n// not a success (with its body), or its body is not what the description says.\npub enum {err} \{\n    Io(IoError),\n    Status(Int, Str),\n    Decode(Str),\n}\n\n"
-    t = t + "fn {send}(c: {cl}, method: Str, path: Str, query: List[(Str, Str)], headers: List[http.Header], body: Str) -> Result[http.Response, {err}] \{\n"
-    t = t + "    let q = if query.is_empty() \{ \"\" } else \{ \"?\" + url.build_query(query) }\n"
-    t = t + "    let base = if c.base.ends_with(\"/\") \{ c.base.slice(0, c.base.len() - 1) } else \{ c.base }\n"
-    t = t + "    let r = match http.request(c.net, method, base + path + q, c.headers + headers, body) \{\n        Ok(r) => r,\n        Err(e) => \{\n            return Err({err}.Io(e))\n        },\n    }\n"
-    t = t + "    if r.status < 200 || r.status > 299 \{\n        return Err({err}.Status(r.status, r.body))\n    }\n    Ok(r)\n}\n\n"
-    t = t + "// A parameter's value as the URL or a header carries it: a string as it\n// is, anything else as its JSON.\nfn {text}(v: json.Value) -> Str \{\n    match v \{\n        json.Str(s) => s,\n        _ => json.stringify(v),\n    }\n}\n"
-    self.uses_url = true
     let slot = self.blocks.len()
     self.blocks.push("")
-    let mut methods: List[Str] = []
-    let mut n = 0
+    // what each operation's failures decode to, before the methods, as
+    // `ApiError` is written from all of them
+    let mut ops: List[(Str, Str, json.Value, List[(json.Value, json.Value, Str)], List[(Str, Option[Str])])] = []
+    let mut bodies: List[Str] = []
     for p in paths {
         let item = self.deref(d, p.1)
         // the path's own parameters are each one type for all its operations
@@ -321,11 +439,116 @@ fn client(mut self: Gen, d: json.Value) -> Result[Str, Str] {
             let Some(op) = item.get(m) else {
                 continue
             }
-            methods.push(self.operation(d, cl, err, send, text, p.0, m, op, shared)?)
-            n = n + 1
+            let id = str_at(op, "operationId")
+            let fails = self.failures(d, pascal(if id != "" { id } else { m + " " + p.0 }), op)?
+            for f in fails {
+                if let Some(t) = f.1 {
+                    if !bodies.contains(t) {
+                        bodies.push(t)
+                    }
+                }
+            }
+            ops.push((p.0, m, op, shared, fails))
         }
     }
+    let body_ty = if bodies.len() == 1 { bodies[0] } else if bodies.is_empty() { "" } else { self.type_name("ErrorBody") }
+    let mut t = "// A client for the operations of the description's paths: `{ctor}(net)`,\n// then a method per operation. `headers` go with every request"
+    if auth == "" {
+        t = t + " (the\n// credentials the API wants, as `Authorization: Bearer ...`).\n"
+    } else {
+        t = t + "; of the\n// credentials in `auth`, each request sends those its operation asks for.\n"
+    }
+    t = t + "pub struct {cl} \{\n    pub net: Net,\n    pub base: Str,\n    pub headers: List[http.Header],\n"
+    if auth != "" {
+        t = t + "    pub auth: List[{auth}],\n"
+    }
+    t = t + "}\n\n"
+    let auth_param = if auth == "" { "" } else { ", auth: List[{auth}] = []" }
+    let auth_field = if auth == "" { "" } else { ", auth" }
+    t = t + "pub fn {ctor}(net: Net, {base_param}, headers: List[http.Header] = []{auth_param}) -> {cl} \{\n    {cl} \{ net, base, headers{auth_field} }\n}\n\n"
+    if auth != "" {
+        let mut doc = ["The credentials of the description's security schemes, each sent as"]
+        doc.push("its scheme says.")
+        if !skipped.is_empty() {
+            doc.push("Not here, as the client cannot send them: {skipped.join(", ")}.")
+        }
+        t = t + comment("", doc) + "pub enum {auth} \{\n"
+        for s in known {
+            let what = if s.how == "bearer" {
+                "a token, sent as `Authorization: Bearer <token>`"
+            } else if s.how == "basic" {
+                "a user and a password, sent as `Authorization: Basic ...`"
+            } else if s.at == "header" {
+                "an API key, sent as the header `{s.key}`"
+            } else if s.at == "query" {
+                "an API key, sent as the query parameter `{s.key}`"
+            } else {
+                "an API key, sent as the cookie `{s.key}`"
+            }
+            t = t + "    // {s.name}: {what}\n    {s.variant}({if s.how == "basic" { "Str, Str" } else { "Str" }}),\n"
+        }
+        t = t + "}\n\n"
+    }
+    if bodies.len() > 1 {
+        let mut vs: Map[Str, Bool] = map()
+        t = t + "// The body of a failed answer, as the operation's description says.\npub enum {body_ty} \{\n"
+        let mut vars: List[Str] = []
+        for b in bodies {
+            let mut v = pascal(b.replace(".", " ").replace("[", " ").replace("]", " ").replace(",", " "))
+            while vs.contains(v) {
+                v = v + "_"
+            }
+            vs[v] = true
+            vars.push("{body_ty}.{v}")
+            t = t + "    {v}({b}),\n"
+        }
+        t = t + "}\n\n"
+        self.body_variants = vars
+    }
+    self.bodies = bodies
+    if body_ty == "" {
+        t = t + "// Why a call failed: the request could not be made, the answer's status is\n// not a success (with its body), or its body is not what the description says.\npub enum {err} \{\n    Io(IoError),\n    Status(Int, Str),\n    Decode(Str),\n}\n\n"
+    } else {
+        t = t + "// Why a call failed: the request could not be made, the answer's status is\n// not a success, with the body its operation describes for that status\n// (`Failed`) or with the body as it came (`Status`: a status the\n// description does not give, or a body that is not what it says), or the\n// body of a success is not what the description says.\npub enum {err} \{\n    Io(IoError),\n    Failed(Int, {body_ty}),\n    Status(Int, Str),\n    Decode(Str),\n}\n\n"
+    }
+    let auth_arg = if auth == "" { "" } else { ", auth: List[Str]" }
+    t = t + "fn {send}(c: {cl}, method: Str, path: Str, query: List[(Str, Str)], headers: List[http.Header], body: Str{auth_arg}) -> Result[http.Response, {err}] \{\n"
+    let mut q_name = "query"
+    let mut h_name = "c.headers + headers"
+    if auth != "" {
+        q_name = "qs"
+        h_name = "hs"
+        t = t + "    let mut qs = query\n    let mut hs = c.headers + headers\n    for a in c.auth \{\n        match a \{\n"
+        for s in known {
+            let cond = "auth.contains({quote(s.name)})"
+            if s.how == "bearer" {
+                t = t + "            {auth}.{s.variant}(token) if {cond} => hs.push(http.Header \{ name: \"Authorization\", value: \"Bearer \" + token }),\n"
+            } else if s.how == "basic" {
+                self.uses_base64 = true
+                t = t + "            {auth}.{s.variant}(user, password) if {cond} => hs.push(http.Header \{ name: \"Authorization\", value: \"Basic \" + base64.encode_str(user + \":\" + password) }),\n"
+            } else if s.at == "header" {
+                t = t + "            {auth}.{s.variant}(key) if {cond} => hs.push(http.Header \{ name: {quote(s.key)}, value: key }),\n"
+            } else if s.at == "query" {
+                t = t + "            {auth}.{s.variant}(key) if {cond} => qs.push(({quote(s.key)}, key)),\n"
+            } else {
+                t = t + "            {auth}.{s.variant}(key) if {cond} => hs.push(http.Header \{ name: \"Cookie\", value: {quote(s.key + "=")} + key }),\n"
+            }
+        }
+        t = t + "            _ => \{},\n        }\n    }\n"
+    }
+    t = t + "    let q = if {q_name}.is_empty() \{ \"\" } else \{ \"?\" + url.build_query({q_name}) }\n"
+    t = t + "    let base = if c.base.ends_with(\"/\") \{ c.base.slice(0, c.base.len() - 1) } else \{ c.base }\n"
+    t = t + "    let r = match http.request(c.net, method, base + path + q, {h_name}, body) \{\n        Ok(r) => r,\n        Err(e) => \{\n            return Err({err}.Io(e))\n        },\n    }\n"
+    t = t + "    if r.status < 200 || r.status > 299 \{\n        return Err({err}.Status(r.status, r.body))\n    }\n    Ok(r)\n}\n\n"
+    t = t + "// A parameter's value as the URL or a header carries it: a string as it\n// is, anything else as its JSON.\nfn {text}(v: json.Value) -> Str \{\n    match v \{\n        json.Str(s) => s,\n        _ => json.stringify(v),\n    }\n}\n"
+    self.uses_url = true
+    let mut methods: List[Str] = []
+    for (path, m, op, shared, fails) in ops {
+        let w = if auth == "" { None } else { Some(wanted(d, op, known)) }
+        methods.push(self.operation(d, cl, err, send, text, path, m, op, shared, w, fails)?)
+    }
     self.blocks[slot] = t + "\n" + methods.join("\n")
+    let n = ops.len()
     Ok("a client for its {n} operation{if n == 1 { "" } else { "s" }}")
 }
 
@@ -365,7 +588,7 @@ fn deref(self: Gen, d: json.Value, v: json.Value) -> json.Value {
 }
 
 // The method for one operation.
-fn operation(mut self: Gen, d: json.Value, cl: Str, err: Str, send: Str, text: Str, path: Str, m: Str, op: json.Value, shared: List[(json.Value, json.Value, Str)]) -> Result[Str, Str] {
+fn operation(mut self: Gen, d: json.Value, cl: Str, err: Str, send: Str, text: Str, path: Str, m: Str, op: json.Value, shared: List[(json.Value, json.Value, Str)], auth: Option[List[Str]], fails: List[(Str, Option[Str])]) -> Result[Str, Str] {
     let id = str_at(op, "operationId")
     let name = self.fn_name(if id != "" { field_name(id) } else { field_name(m + " " + path) })
     let tn = pascal(if id != "" { id } else { m + " " + path })
@@ -375,7 +598,7 @@ fn operation(mut self: Gen, d: json.Value, cl: Str, err: Str, send: Str, text: S
     let mut params: List[Param] = []
     let mut used: Map[Str, Bool] = map()
     // the method's own names: its receiver and locals
-    for w in ["self", "query", "headers", "sent", "r", "v", "x", "b"] {
+    for w in ["self", "query", "headers", "sent", "r", "v", "x", "b", "s", "e"] {
         used[w] = true
     }
     let mut body_ty: Option[(Str, Str, Bool)] = None
@@ -526,15 +749,71 @@ fn operation(mut self: Gen, d: json.Value, cl: Str, err: Str, send: Str, text: S
             t = t + add_param(p, text, "headers.push(http.Header \{ name: {quote(p.key)}, value: % })")
         }
     }
-    let call = "{send}(self, {quote(m.to_upper())}, {ps}, {query}, {headers}, {body_expr})"
-    if how == "none" {
-        t = t + "    {call}?\n    Ok(())\n}\n"
-    } else if how == "text" {
-        t = t + "    let r = {call}?\n    Ok(r.body)\n}\n"
+    let auth_arg = match auth {
+        Some(w) => ", [" + w.map(|n| quote(n)).join(", ") + "]",
+        None => "",
+    }
+    let call = "{send}(self, {quote(m.to_upper())}, {ps}, {query}, {headers}, {body_expr}{auth_arg})"
+    if fails.is_empty() {
+        if how == "none" {
+            t = t + "    {call}?\n    Ok(())\n}\n"
+        } else {
+            t = t + "    let r = {call}?\n"
+        }
+    } else if how == "none" {
+        t = t + "    match {call} \{\n        Ok(_) => \{},\n        Err({err}.Status(s, b)) => \{\n{self.failed(err, fails, "            ")}        },\n        Err(e) => \{\n            return Err(e)\n        },\n    }\n    Ok(())\n}\n"
     } else {
-        t = t + "    let r = {call}?\n    let v: Result[{res}, Str] = json.decode(r.body)\n    v.map_error(|e| {err}.Decode(e))\n}\n"
+        t = t + "    let r = match {call} \{\n        Ok(r) => r,\n        Err({err}.Status(s, b)) => \{\n{self.failed(err, fails, "            ")}        },\n        Err(e) => \{\n            return Err(e)\n        },\n    }\n"
+    }
+    if how == "text" {
+        t = t + "    Ok(r.body)\n}\n"
+    } else if how == "json" {
+        t = t + "    let v: Result[{res}, Str] = json.decode(r.body)\n    v.map_error(|e| {err}.Decode(e))\n}\n"
     }
     Ok(t)
+}
+
+// The statements that turn a failed answer, status `s` and body `b`, into
+// the `ApiError` the method returns: the first of the operation's
+// documented failures that matches the status decides, `Failed` with its
+// body when it has one and the body reads as it, `Status` otherwise.
+fn failed(self: Gen, err: Str, fails: List[(Str, Option[Str])], ind: Str) -> Str {
+    let status = "{ind}return Err({err}.Status(s, b))\n"
+    if fails.len() == 1 && fails[0].0 == "default" {
+        return self.fail_body(err, fails[0].1, ind) + status
+    }
+    let mut t = ""
+    for f in fails {
+        if f.0 == "default" {
+            t = t + " else \{\n" + self.fail_body(err, f.1, ind + "    ") + "{ind}}"
+            break
+        }
+        let cond = if f.0.ends_with("XX") {
+            let lo = f.0.slice(0, 1)
+            "s >= {lo}00 && s <= {lo}99"
+        } else {
+            "s == {f.0}"
+        }
+        t = t + (if t == "" { ind } else { " else " }) + "if {cond} \{\n" + self.fail_body(err, f.1, ind + "    ") + "{ind}}"
+    }
+    t + "\n" + status
+}
+
+// One documented failure: its body decoded as `ty` and returned when it
+// reads; with none, `Status` at once.
+fn fail_body(self: Gen, err: Str, ty: Option[Str], ind: Str) -> Str {
+    let Some(t) = ty else {
+        return "{ind}return Err({err}.Status(s, b))\n"
+    }
+    let mut wrap = "x"
+    let mut i = 0
+    for b in self.bodies {
+        if b == t && i < self.body_variants.len() {
+            wrap = "{self.body_variants[i]}(x)"
+        }
+        i = i + 1
+    }
+    "{ind}let v: Result[{t}, Str] = json.decode(b)\n{ind}if let Ok(x) = v \{\n{ind}    return Err({err}.Failed(s, {wrap}))\n{ind}}\n"
 }
 
 // The statements that add a parameter: `stmt` with `%` for its text, once
@@ -830,7 +1109,7 @@ fn fn_name(mut self: Gen, want: Str) -> Str {
 
 fn builtin_type(n: Str) -> Bool {
     match n {
-        "Str" | "Int" | "Float" | "Bool" | "Bytes" | "List" | "Map" | "Option" | "Result" | "Iter" | "Array" | "Root" | "Stdout" | "Stderr" | "Stdin" | "Fs" | "Net" | "Listen" | "Env" | "Exec" | "Clock" | "Rand" | "Signals" | "Foreign" | "IoError" | "Chan" | "Atomic" | "Shared" | "Simd" => true,
+        "Str" | "Int" | "Float" | "Bool" | "Bytes" | "List" | "Map" | "Option" | "Result" | "Iter" | "Array" | "Root" | "Stdout" | "Stderr" | "Stdin" | "Fs" | "Net" | "Listen" | "Env" | "Exec" | "Clock" | "Rand" | "Signals" | "Foreign" | "IoError" | "Chan" | "Atomic" | "Shared" | "Simd" | "Error" | "WrappedError" | "ProcessOutput" | "HttpResponse" | "Handle" | "FileInfo" | "Template" => true,
         _ => n.starts_with("Int") && n.slice(3, n.len()).parse_int().is_some() || n.starts_with("UInt") || n.starts_with("Float") && n.slice(5, n.len()).parse_int().is_some(),
     }
 }
