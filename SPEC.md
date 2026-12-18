@@ -41,6 +41,7 @@ fn parse_names(body: Str) -> List[Str] {   // no capabilities: cannot do I/O
   - `.precision`, 0 to 30, writes a `Float` or `Float32` with exactly that many decimals, rounded as `to_fixed` rounds.
   - The kind `x`, `X`, `o` or `b` writes an integer in base 16 (lowercase, uppercase), 8 or 2; a negative signed one with a `-` (`{-255:x}` is `-ff`), and a `UInt` as its bits (`{(-1).to_uint64():x}` is `ffffffffffffffff`). `%` writes a `Float` or `Float32` times 100 with a `%` sign, with the precision's decimals or none: `{0.4567:.1%}` is `45.7%`.
   Width, fill and align work on any value that interpolates, on the text section 13 gives it; the rest need a number of the kind they name. A spec that does not parse, or asks a value for what it does not have (`{n:.2}` on an `Int`, `{s:x}` on a `Str`), is error E0150, found at compile time; widths and precisions from variables are not part of the language (format the value first, or use the `format` module, section 19).
+- **Tagged strings:** a name right before a string, with no space between, tags it: `sql"SELECT * FROM users WHERE id = {id}"`, `html"<p>{name}</p>"`. The string is not built into a `Str`: its literal text and its values go, apart, to the tag, which decides what each value becomes, so a value can never turn into SQL or markup. The tag is a function `fn tag(t: Template[V]) -> R` (a function named `tag` in the module the name is, or a function of that name in scope), and `t` holds `parts`, the text around the values (one more than the values), and `values`, each `{expr}` as a `V`. A value of a type that is not `V` is lifted into one: a `Str` when `V` is `Str`; else, when `V` is an enum, wrapped in its one variant that holds just that type (`{id}` is `sql.Arg.Integer(id)`), and an `Option` of such a type is wrapped when it is `Some`, and is `V`'s one variant without a payload when it is `None`. Anything else, or a type that two variants hold, is E0151, found at compile time. A value with a format spec is its formatted `Str`: `html"<td>{price:.2}</td>"`. `V` must be known from the tag's parameter (`Template[sql.Arg]`), not left generic.
 - **Raw strings:** a string between backticks is its bytes as they are, with no escapes and no interpolation: `` `{"type": "ERROR"}` `` is `"\{\"type\": \"ERROR\"\}"`. It may span lines, and goes wherever a string literal does, patterns included. A backtick cannot be in one; write `"..."` for that. An unclosed one is E0002.
 - **Multi-line strings:** `"""` at the end of a line opens one, its text is on the lines that follow, and `"""` on a line of its own closes it; code may follow the closing `"""` on that line. The closing line's indentation (its spaces and tabs, byte for byte) is taken off every line, and the line breaks right after the opening `"""` and right before the closing one are not part of the string:
   ```
@@ -103,6 +104,7 @@ Statements are separated by a newline or `;`. Two statements on one line without
 | `Shared[T]` | a value tasks share, behind a lock | Created with `shared(v)`; read as snapshots, changed by `set` and `update` (section 10). |
 | `Handle` | `{ addr: Int }` | From the prelude: an opaque C pointer, for foreign functions (section 9). |
 | `FileInfo` | `{ size: Int, modified_ms: Int, is_file: Bool, is_dir: Bool, .. }` | From the prelude; returned by `Fs.info`. It may gain fields (section 18). |
+| `Template[V]` | `{ parts: List[Str], values: List[V] }` | From the prelude; what a tagged string gives its tag (section 2). |
 | `Root`, `Net`, `Fs`, `Stdout`, `Stderr`, `Clock`, `Listen`, `Listener`, `Conn`, `UdpConn`, `UdpListener`, `UdpPeer`, `Rand`, `Stdin`, `Env`, `Exec`, `Foreign`, `Signals` | capabilities | Cannot be created by programs; can be passed, returned and stored in struct fields, enum payloads and collections (section 9). |
 | user `struct` and `enum` | | Optionally generic (section 4). |
 
@@ -2069,6 +2071,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0140 | a literal outside the range of the refined type expected where it is written (`let p: Port = 0`) |
 | E0141 | a refined type that is not one: a base other than `Int`, a fixed-size integer type or `Str`, type parameters, `len` on an integer or none on a `Str`, an empty range, or one outside the base type |
 | E0150 | a format spec in an interpolation that does not parse, or asks the value for what its type does not have (`{n:.2}` on an `Int`, `{s:x}` on a `Str`) |
+| E0151 | a value in a tagged string that the tag does not take and that cannot be lifted into the type it takes, or a tag whose value type is not known |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -2675,7 +2678,7 @@ HTTP/1.1, plain or over TLS. The server keeps connections alive between requests
 | --- | --- |
 | `struct Header { name, value }`, `req.header(name)`, `resp.header(name)`, `find_header(headers, name)` | headers; lookup ignores case |
 | `struct Request { method, path, version, headers, body, .. }`, `new_request(method, path, headers = [], body = "")` | `version` is `"HTTP/1.1"` or `"HTTP/1.0"`. It may gain fields, so `new_request` makes one to call a handler with, in a test say |
-| `struct Response { status: Int, headers, body, .. }`, `respond(status, headers, body)`, `text(status, body)`, `json(status, body)`, `reason(status)` | a response; `text` and `json` set its Content-Type |
+| `struct Response { status: Int, headers, body, .. }`, `respond(status, headers, body)`, `text(status, body)`, `json(status, body)`, `html(status, body)`, `reason(status)` | a response; `text`, `json` and `html` set its Content-Type |
 | `get(net, url)`, `post(net, url, content_type, body)`, `request(net, method, url, headers = [], body = "")` | `Result[Response, IoError]`; `http://` and `https://` URLs, read with the `url` module: the request names the path and query (`/` when there is no path), never the `#fragment`, which stays with the client; an IPv6 host is written in brackets (`http://[::1]:8080/`); a URL `url.parse` rejects is an error with its message. Chunked responses decoded, one connection per request. Unless `headers` has an Accept-Encoding, the request says `Accept-Encoding: gzip`, and a body sent with `Content-Encoding: gzip` or `deflate` is decompressed with the `compress` module (up to 64 MiB; damaged data is an error), the response then leaving out Content-Encoding and Content-Length, which describe the bytes sent |
 | `request_fold(net, method, url, headers, body, init, f)` | `Result[(Response, T), IoError]`: the body is passed to `f: fn(T, Str) -> T` piece by piece as it arrives instead of being held in memory, as it was sent (not decompressed: it asks for no encoding unless `headers` does); the response comes back with an empty body |
 | `request_lines(net, method, url, headers, body, f)` | `Result[Response, IoError]`: for a stream that may never end (a Kubernetes watch, server-sent events, a log follow), each line of a 2xx body is passed to `f: fn(Str) -> Bool` as soon as it has arrived, without its `\n` or `\r\n`; `f` returns `false` to stop, and the connection is closed. Any other status is returned with its whole body, and `f` is not called |
@@ -2771,6 +2774,22 @@ fn numbers(r: http.Request, c: Conn) -> Result[(), IoError] {
 
 // in main: http.accept_forever(l, |c| http.serve_stream(c, numbers))
 ```
+
+### html
+
+HTML written with tagged strings (section 2), each value escaped, so text from outside the program never becomes markup. Pure functions.
+
+```
+use html
+
+let items = html.join(todos.map(|t| html"<li>{t.title}</li>"))
+let page = html"<h1>{title}</h1><ul>{items}</ul>"
+http.html(200, page.to_str())   // a response with Content-Type text/html
+```
+
+- `html"..."` is an `html.Html`. A `Str` value is escaped (`&`, `<`, `>`, `"` and `'` become character references), so it is safe in an element or a quoted attribute value; an `Int`, `Float` or `Bool` is written as interpolation writes it; an `Html` value is put in as it is, so pieces nest; an `Option` of one of those is nothing when it is `None`. The literal text is the program's own markup.
+- `Html` has a private field, so a program makes one only through a tagged string, `html.join(pieces)` (the pieces one after another), or `html.trusted(markup)`, which takes the markup as it is and is the one place to look for markup from outside the program. `h.to_str()` is the text, and `html.escape(s)` the escaping alone.
+- Escaping is for text and attribute values. A value inside `<script>` or `<style>`, in an unquoted attribute, or in a URL attribute (`href="{url}"` with a `javascript:` URL) needs checking of its own.
 
 ### list
 
@@ -2918,9 +2937,9 @@ use sql
 
 fn main(root: Root) -> Result[(), IoError] {
     let db = sql.open(root.fs, "app.db")?          // --grant fs=DIR
-    db.exec("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER)")?
-    db.exec("INSERT INTO users (name, age) VALUES (?, ?)", [sql.Text("Ada"), sql.Int(36)])?
-    for row in db.query("SELECT id, name, age FROM users WHERE age > ?", [sql.Int(30)])? {
+    db.exec(sql"CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER)")?
+    db.exec(sql"INSERT INTO users (name, age) VALUES ({"Ada"}, {36})")?
+    for row in db.query(sql"SELECT id, name, age FROM users WHERE age > {30}")? {
         root.stdout.print("{row.int("id") ?? 0} {row.text("name") ?? ""}")
     }
     db.close()
@@ -2928,17 +2947,16 @@ fn main(root: Root) -> Result[(), IoError] {
 ```
 
 - `sql.open(fs, name)` opens or creates the database file `name` under the directory `fs` grants (the name is walked from the `Fs` as every `Fs` operation is), read-only when `fs` is read-only (the file must then exist). `sql.memory()` is a fresh in-memory database. Both return `Result[Db, IoError]`: `Denied` when the path is outside the grant, `Failed` with SQLite's message otherwise.
-- `Db` is a plain value naming the connection, so `db.exec(text, params)` and `db.query(text, params)` take nothing else. It holds a random id in the runtime's handle table, not the connection's pointer, so a `Db` cannot be forged; code that holds one can change that database and nothing else. It can be passed to tasks, which share the one connection safely (SQLite serialises it). For queries that run in parallel, give tasks connections of their own. `db.close()` closes it once operations running in other tasks finish; after that every operation on it, and a second close, is `Err(Failed("sql: the database is closed"))`. One that is never closed stays open until the program exits.
-- Values go in as parameters, never into the SQL text: each `?` takes the next item of `params`, a `List[sql.Value]`, which is `sql.Null`, `sql.Int(n)`, `sql.Float(x)`, `sql.Text(s)` or `sql.Blob(bytes)`. The number of `?`s must match the list.
+- `Db` is a plain value naming the connection, so `db.exec(q)` and `db.query(q)` take nothing else. It holds a random id in the runtime's handle table, not the connection's pointer, so a `Db` cannot be forged; code that holds one can change that database and nothing else. It can be passed to tasks, which share the one connection safely (SQLite serialises it). For queries that run in parallel, give tasks connections of their own. `db.close()` closes it once operations running in other tasks finish; after that every operation on it, and a second close, is `Err(Failed("sql: the database is closed"))`. One that is never closed stays open until the program exits.
+- A statement is a `sql.Query`, its `text` and its `params`, and the functions that run one take nothing else, so values go in as parameters, never into the SQL text. A tagged string writes one (section 2): `sql"SELECT * FROM users WHERE name = {name} AND age > {age}"` is the text `SELECT * FROM users WHERE name = ? AND age > ?` with the parameters `name` and `age`. A value can be an `Int`, `Float`, `Str`, `Bytes`, `Bool` (`1` or `0`), a `sql.Value`, or an `Option` of one, NULL for `None`; another `sql.Query` is spliced in, its text and its parameters, so a query can be built from pieces (`let cond = sql"done = {false}"` then `sql"SELECT * FROM todos WHERE {cond}"`). `sql.ident(name)` is a name quoted as an identifier (`"name"`, a `"` in it doubled), for a table or column that is not known until run time: `sql"SELECT * FROM {sql.ident(table)}"`. Text built at run time goes through `sql.raw(text, params = [])`, where each `?` takes the next item of `params`, a `List[sql.Value]`, which is `sql.Null`, `sql.Int(n)`, `sql.Float(x)`, `sql.Text(s)` or `sql.Blob(bytes)`; the number of `?`s must match the list. `sql.raw` is the one way to put a `Str` into the text, so it is the one place to look for SQL injection.
 - `exec` returns the number of rows changed. With no parameters its text may hold several statements separated by `;` (a schema); with parameters it must be exactly one.
 - `query` runs one statement and returns every row as a `List[sql.Row]`; `query_one` returns the first, as an `Option`. A row holds `columns` (names) and `values`. `row.get(name)` is the `Value`; `row.int(name)`, `row.float(name)` (an integer reads as a float too), `row.text(name)` and `row.blob(name)` are `Option`s, `None` for NULL; `row.is_null(name)`. Asking for a column the row does not have, or reading one as the wrong type, panics: that is a bug in the query or the code, not a condition to handle.
-- `params` defaults to `[]` on `exec`, `query`, `query_one`, `all` and `one`: `db.exec("CREATE TABLE ...")`.
-- **Rows as structs.** `db.all(text, params)` returns every row read into a struct, `db.one(text, params)` the first as an `Option`, and `sql.decode(row)` reads one row; `sql.values(x)` is a struct's fields as parameters, in the order the struct declares them:
+- **Rows as structs.** `db.all(q)` returns every row read into a struct, `db.one(q)` the first as an `Option`, and `sql.decode(row)` reads one row; `sql.values(x)` is a struct's fields as parameters, in the order the struct declares them:
   ```
   struct User { id: Int, name: Str, age: Option[Int] }
 
-  let users: List[User] = db.all("SELECT id, name, age FROM users WHERE age > ?", [sql.Int(30)])?
-  db.exec("INSERT INTO users (id, name, age) VALUES (?, ?, ?)", sql.values(u))?
+  let users: List[User] = db.all(sql"SELECT id, name, age FROM users WHERE age > {30}")?
+  db.exec(sql.raw("INSERT INTO users (id, name, age) VALUES (?, ?, ?)", sql.values(u)))?
   ```
   Each field reads the column of its name, or of its `@key` (`full_name: Str @key("full-name")`), so a query names the columns the struct has (`SELECT *` works when they match). A field is `Int`, a fixed-size integer (`Int8` to `Int32`, `UInt8` to `UInt64`: an integer column, its value in the type's range or `Err(Failed("sql: column `a` holds 128, but `R.a` is an `Int8`, from -128 to 127"))`; a `UInt64` is stored as the `Int` of the same bits, and reads back exactly), `Float` (an integer column reads as a float too), `Str`, `Bool` (stored as `0` or `1`), `Bytes`, or an `Option` of one of those, `None` for NULL. It can also be a type with `@encode` and `@decode` (section 19, json) whose representation is one of those types, or an `Option` of one: it is stored as its representation, and its `@decode` error is the field's, `Err(Failed("sql: column `id` for `Row.id`: expected `id-N`"))`. A representation that is not a column type is E0212 ("its field `p` is a `IntOrString`, represented as `json.Value`, which is not a column type"). A column the row does not have, NULL in a field that is not an `Option`, and a value of the wrong type are `Err(Failed(...))` naming the column and the field ("no column `full-name` for `Person.full_name`"): rows come from outside the program, so unlike `row.int(name)` this does not panic. As with `json.encode`, the compiler writes the conversion for each struct it is used with, so the struct must be known where the call is (E0212); a type that is not a struct, or a field of another type, is E0212 too.
 - `db.transaction(|| { ...; Ok(v) })` runs the closure between `BEGIN` and `COMMIT`. If it returns `Err` or panics, the transaction is rolled back and the error (or the panic) goes on. Transactions do not nest: starting one inside another is an `Err`.
@@ -2968,7 +2986,7 @@ fn main(root: Root) -> Result[(), IoError] {
 
 - `postgres.connect(net, rand, address, weak_login = false)` connects and logs in. `address` is `postgres://user:password@host:port/database` (`postgresql://` too; percent-escapes in the parts are decoded); the port defaults to 5432 and the database to the user's name. Logging in takes SCRAM-SHA-256 (Postgres's default since 14), and the server must prove it knows the password too: a server that skips that step is refused. `Rand` gives SCRAM's nonce. MD5 and cleartext logins send what an impostor posing as the server could reuse or read, so they are refused unless the call asks for them with `weak_login: true` (on `pool` too). A refused login is `Err(Failed("postgres: password authentication failed for user \"app\" (28P01)"))`, the server's message and its SQLSTATE code, as every server error is.
 - The connection is TLS, with the server's certificate checked against the address's host, unless the address says `?sslmode=disable`. Postgres asks for TLS inside the plain connection (an SSLRequest), and the client starts it with `conn.start_tls`; a server that does not offer TLS is an error saying to add `?sslmode=disable`. Every other `sslmode` (`require`, `verify-full`, `prefer`, ...) means TLS with the certificate checked, the only TLS Limen speaks.
-- `exec(text, params = [])`, `query`, `query_one`, `all`, `one`, `transaction` and `close` are as in `sql`, with Postgres's placeholders: `$1`, `$2`, ... take `params` in order. Without parameters a statement goes as one simple query, so `exec` may hold several statements separated by `;`; with them it goes as Parse, Bind, Execute and Sync, each value as text. `exec` returns the rows the statement changed, from the server's `INSERT 0 3`.
+- `exec(text, params = [])`, `query`, `query_one`, `all`, `one`, `transaction` and `close` are as in `sql`, but take the text and its parameters rather than a tagged query, with Postgres's placeholders: `$1`, `$2`, ... take `params` in order. Without parameters a statement goes as one simple query, so `exec` may hold several statements separated by `;`; with them it goes as Parse, Bind, Execute and Sync, each value as text. `exec` returns the rows the statement changed, from the server's `INSERT 0 3`.
 - `postgres.Value` has the same variants as `sql.Value`, `Null`, `Int`, `Float`, `Text` and `Blob`, and may gain others. A column reads by its type: `bool` as `Int(1)` or `Int(0)`, `smallint`, `integer`, `bigint` and `oid` as `Int`, `real` and `double precision` as `Float`, `bytea` as `Blob`, and everything else (`numeric`, `text`, dates, `json`) as `Text`, the server's text for it. A struct's `Bool` field goes as the text `true` or `false`.
 - `postgres.decode(row)`, `db.all(text, params)`, `db.one(text, params)` and `postgres.values(x)` convert rows and structs as `sql`'s do: the compiler writes the conversion for each struct, and a row that does not fit is an `Err` naming the column and the field.
 - A `Db` is one connection, used by one task at a time: a statement is a request and its whole answer. `postgres.pool(net, rand, address, size, weak_login = false)` opens `size` connections and returns them in a `Chan[Db]`; `postgres.using(pool, |db| ...)` takes one, waiting while all are in use, runs the closure, and puts the connection back however the closure ends. A server shares the pool with every request.

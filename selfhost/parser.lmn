@@ -650,6 +650,19 @@ fn parse_primary(p: Parser, ns: Bool) -> Parsed[ast.Expr] {
         },
         Ident(name) => {
             let p = p.skip()
+            match p.kind() {
+                // a tagged string, `sql"... \{id}"`: a call of the tag with
+                // the text and the values, as `sql(lit.template$())`; the
+                // checker makes the argument a `Template`, and the loader
+                // calls a module's `tag` when the name is a module's
+                StrLit(parts) if p.span().lo == start.hi => {
+                    let ssp = p.span()
+                    let (parts, p) = string_parts(p.skip(), parts)?
+                    let lit = mk(EStr(parts), ssp)
+                    return Ok((mk(ECall(mk(EVar(name), start), [mk(EMethod(lit, "template$", ssp, []), ssp)]), merge(start, ssp)), p))
+                },
+                _ => {},
+            }
             if !ns && is_upper(name) && p.is_sym("\{") {
                 parse_struct_lit(p, name, start)
             } else if !ns && starts_module_struct(p) {

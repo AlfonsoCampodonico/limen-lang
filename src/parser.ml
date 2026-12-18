@@ -481,6 +481,17 @@ and parse_primary st ns =
   | STR parts ->
     skip st;
     mk (EStr (List.map (str_part st) parts)) sp
+  | IDENT name when (match next st with STR _ -> (span st.toks (st.pos + 1)).lo = sp.hi | _ -> false) ->
+    (* a tagged string, `sql"... {id}"`: a call of the tag with the text
+       and the values, as `sql(lit.template$())`; the checker makes the
+       argument a `Template` (check.ml, fill_template), and the loader
+       calls a module's `tag` when the name is a module's *)
+    skip st;
+    let ssp = cur_span st in
+    let parts = match cur st with STR p -> p | _ -> [] in
+    skip st;
+    let lit = mk (EStr (List.map (str_part st) parts)) ssp in
+    mk (ECall (mk (EVar name) sp, [ mk (EMethod (lit, "template$", ssp, [])) ssp ])) (merge sp ssp)
   | IDENT name ->
     skip st;
     if (not ns) && is_upper name && is_sym st "{" then parse_struct_lit st name sp

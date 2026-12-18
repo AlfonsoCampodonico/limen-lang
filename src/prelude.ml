@@ -21,6 +21,7 @@ interface Error {
     fn cause(self) -> Option[dyn Error]
 }
 struct WrappedError { pub context: Str, pub inner: dyn Error }
+struct Template[V] { pub parts: List[Str], pub values: List[V] }
 fn message(self: WrappedError) -> Str { "{self.context}: {self.inner.message()}" }
 fn cause(self: WrappedError) -> Option[dyn Error] { Some(self.inner) }
 fn str_message(s: Str) -> Str { s }
