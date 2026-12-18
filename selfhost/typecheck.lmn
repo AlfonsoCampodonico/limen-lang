@@ -256,7 +256,10 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
     // error says what is wrong
     refined_types(mut cx, mut st, pre + items)
     let loaded = items
-    let items = items.filter(|i| keeps_refined_fn(cx, pre + loaded, i))
+    // the whole program once: made inside the filter, it was made again
+    // for every item (9 s of a 200-module program's check)
+    let everything = pre + loaded
+    let items = items.filter(|i| keeps_refined_fn(cx, everything, i))
     let extents = items.flat_map(|i| match i {
         IFn(d) => [(d.span.file, d.span.lo, d.span.hi.max(d.body.span.hi))],
         _ => [],
