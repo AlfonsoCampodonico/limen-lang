@@ -1,0 +1,26 @@
+type Small = Int where 0..<3
+type Name = Str where len 1..=8
+
+fn get(xs: List[Int], i: Int) -> Int
+    requires 0 <= i && i < 3
+{
+    xs[i]
+}
+
+fn first(s: Str, n: Int) -> Int
+    requires 0 < n && n <= 8
+{
+    n
+}
+
+fn pick(xs: List[Int], i: Small) -> Int {
+    get(xs, i)
+}
+
+fn size(s: Name) -> Int {
+    first(s, s.len())
+}
+
+fn main(root: Root) {
+    root.stdout.print("{pick([4, 5, 6], 2)} {size("abc")}")
+}

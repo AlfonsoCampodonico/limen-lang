@@ -1,0 +1,30 @@
+fn f(x: Int, out: Stdout, g: fn(Int) -> Bool, mut ys: List[Int]) -> Int
+    requires out.print("hi") == ()
+    requires g(x)
+    requires old(ys.len()) > 0
+    requires x
+    ensures result.to_str().parse_int()? > 0
+    ensures old(x) > 0
+    ensures old(old(ys.len())) > 0
+    ensures ys.len() >= old(ys.len())
+{
+    x
+}
+
+fn r(result: Int) -> Int
+    ensures result > 0
+{
+    result
+}
+
+fn gen(n: Int) -> Iter[Int]
+    requires n > 0
+    ensures true
+{
+    yield n
+}
+
+fn main(root: Root) {
+    let mut ys = [1]
+    let _ = f(1, root.stdout, |x| x > 0, mut ys)
+}
