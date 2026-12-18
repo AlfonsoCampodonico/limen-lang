@@ -36,6 +36,7 @@ type ctx = {
   lits : (string, string) Hashtbl.t;
   mutable lit_order : (string * string) list;
   lit_names : (string, unit) Hashtbl.t;
+  type_names : (string, unit) Hashtbl.t;
   mutable boxed : string list; (* C names of boxed (recursive) enums *)
   envs : (string, I.var list) Hashtbl.t; (* closure fn -> captures *)
   mutable uniq : int list; (* list vars known unique inside the current loop *)
@@ -99,6 +100,18 @@ let lane_conversion l u x =
 
 let simd_lane_ctype l = match l with TInt -> "int64_t" | TFloat -> "double" | TFloat32 -> "float" | TBool -> "int8_t" | TFixed (s, b) -> sprintf "%sint%d_t" (if s then "" else "u") b | _ -> "int64_t"
 
+(* A composite type's C name, from its text: the same in every program
+   and every build, so that a function's C does not change when another
+   part of the program brings a new type (lit_ names are made the same
+   way). Two types whose digests begin alike are told apart by the order
+   they come in, which never happens in practice. *)
+let type_name c k =
+  let d = "T" ^ String.sub (Digest.to_hex (Digest.string k)) 0 10 in
+  let taken n = Hashtbl.mem c.type_names n in
+  let n = if not (taken d) then d else let rec next i = let n = sprintf "%s_%d" d i in if taken n then next (i + 1) else n in next 2 in
+  Hashtbl.replace c.type_names n ();
+  n
+
 let rec cname c t =
   match t with
   | TInt -> "Int"
@@ -138,7 +151,7 @@ let rec cname c t =
     match Hashtbl.find_opt c.names k with
     | Some n -> n
     | None ->
-      let n = sprintf "T%d" (Hashtbl.length c.names) in
+      let n = type_name c k in
       Hashtbl.replace c.names k n;
       (* register components first so they get definitions too *)
       (match t with
@@ -2560,7 +2573,7 @@ let program (g : Lower.gctx) (prog : I.program) : string =
   uses_tls := false;
   Hashtbl.reset flat_memo;
   let c =
-    { g; names = Hashtbl.create 32; types = []; lits = Hashtbl.create 32; lit_order = []; lit_names = Hashtbl.create 32; boxed = [];
+    { g; names = Hashtbl.create 32; types = []; lits = Hashtbl.create 32; lit_order = []; lit_names = Hashtbl.create 32; type_names = Hashtbl.create 32; boxed = [];
       envs = Hashtbl.create 16; uniq = []; task_tys = []; inrange = []; chan_tys = []; dyns = []; cell_tys = []; cell_names = Hashtbl.create 64; vols = [];
       cmp_tys = []; sort_tys = []; sort_names = Hashtbl.create 16; hash_tys = []; csyms = []; sql_api = false; cstructs = []; cbs = []; simds = []; kepts = []; bjobs = [];
       pure = Pure.analyse prog; plan = Pure.no_plan (); slotted = [] }

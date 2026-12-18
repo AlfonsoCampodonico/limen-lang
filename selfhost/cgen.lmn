@@ -89,6 +89,7 @@ struct Cg {
     lits: Map[Str, Str],
     lit_order: List[(Str, Str)],
     lit_names: Map[Str, Bool],
+    type_names: Map[Str, Bool],
     // C names of enums that contain themselves, boxed behind a pointer
     boxed: List[Str],
     // lists known unique inside the current loop
@@ -294,7 +295,16 @@ fn cname(mut self: Cg, t: types.Ty) -> Str {
                 },
                 None => {},
             }
-            let n = "T{self.names.len()}"
+            // named by its text, as Cgen.type_name: a new type elsewhere
+            // in the program leaves this one's name as it was
+            let d = "T" + hash.md5_hex(k.to_bytes()).slice(0, 10)
+            let mut n = d
+            let mut i = 2
+            while self.type_names.contains(n) {
+                n = "{d}_{i}"
+                i = i + 1
+            }
+            self.type_names[n] = true
             self.names[k] = n
             let inside = match t {
                 TList(e) | TArray(e, _) => [e],
@@ -4225,6 +4235,7 @@ pub fn program(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime
         lits: map(),
         lit_order: [],
         lit_names: map(),
+        type_names: map(),
         boxed: [],
         uniq: [],
         task_tys: [],
