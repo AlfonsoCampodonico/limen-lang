@@ -714,10 +714,10 @@ of it breaks code, so it can land in a 1.x.
   struct, constructor, `path()` and list type per custom resource, a type
   per OpenAPI 3 or Swagger 2 schema, `k8s.IntOrString` for
   int-or-string, `Map[Str, T]` for `additionalProperties`, an enum with
-  `@encode` and `@decode` for a `oneOf` of scalars, and `json.Value` for
-  the rest. Next: an HTTP API's client from its paths, and `minimum` and
-  `maximum` as refinement types (`Int where 1..=10`) once those land;
-  today they are comments.
+  `@encode` and `@decode` for a `oneOf` of scalars, refined types for an
+  integer's `minimum` and `maximum` (`Int where 1..=10`) and a string's
+  lengths, and `json.Value` for the rest. Next: an HTTP API's client from
+  its paths.
 - Evaluation at compile time. Today only `embed` runs at compile time,
   and pure calls on constants are not evaluated (SPEC.md section 14).
   Zig's `comptime` and C++'s `constexpr` build lookup tables and check
