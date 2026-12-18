@@ -1,0 +1,9 @@
+// A refined type with a pattern in another module, and a module that
+// uses regex itself.
+use k8s
+use regex
+
+fn main(root: Root) {
+    let l: k8s.Label = "api"
+    root.stdout.print("{l} {k8s.Label.from("API")} {regex.must("a+").matches("aa")}")
+}

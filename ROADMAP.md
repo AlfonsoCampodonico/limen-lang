@@ -462,8 +462,10 @@ decided, and built, before it, though none breaks a program written today:
   panic; the checker does not reason about arithmetic or narrow after an
   `if` (SPEC.md section 4). A refined type has methods of its own, a
   struct holding one has a shape, and a literal inside a constructor
-  (`Some(80)` as an `Option[Port]`) is checked too. Still open: `Str`
-  patterns, command-line flags, and the standard library's own
+  (`Some(80)` as an `Option[Port]`) is checked too. A `Str` can be
+  refined by a pattern of the `regex` module, `Str where matches "..."`,
+  checked as literals are. Still open: command-line flags, `limen gen`
+  writing a schema's `pattern` as one, and the standard library's own
   signatures (ports, sizes, timeouts), which is why this is in 1.0.
 - Formatting inside interpolation (done): `"{total:.2}"`, `"{n:>8}"`,
   `"{id:x}"`, `"{n:,}"`, `"{r:.1%}"`, checked against the value's type at

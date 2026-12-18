@@ -322,6 +322,34 @@ fn property_uses(f: ast.File) -> List[ast.Use] {
     uses
 }
 
+// The name a module that declares a refined type with a pattern gives the
+// standard library's regex module, which its `from` calls: one no program
+// can write, so it never meets the module's own names.
+pub fn regex_use() -> Str {
+    "regex$"
+}
+
+// A module that declares a refined type with a pattern uses the standard
+// library's regex module, under `regex_use()`, for the type's `from`.
+fn with_regex(items: List[ast.Item], uses: List[ast.Use]) -> List[ast.Use] {
+    let mut span: Option[ast.Span] = None
+    for i in items {
+        match i {
+            IType(a) if span.is_none() => match a.refine {
+                Some(r) if r.pattern.is_some() => {
+                    span = Some(r.span)
+                },
+                _ => {},
+            },
+            _ => {},
+        }
+    }
+    match span {
+        Some(sp) if !uses.any(|u| u.alias == Some(regex_use())) => uses + [ast.Use { path: "regex", alias: Some(regex_use()), span: sp }],
+        _ => uses,
+    }
+}
+
 fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer]) -> Program {
     let t0 = phases.now(tm)
     let mut files = [diag.Source { path, text }]
@@ -408,7 +436,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
         },
     }
     let (main_root, main_dir) = main_place(fs, place, path, f.items)
-    let main = rename.new_module("", path, 0, f.items, property_uses(f), main_root, main_dir, None, false)
+    let main = rename.new_module("", path, 0, f.items, with_regex(f.items, property_uses(f)), main_root, main_dir, None, false)
     let start = Loading { mods: map(), resolved: map(), files, next_id, errors: [], warnings: [], warned: [], inputs, parsed: 1 }
     let loading = match visit(fs, std, setup, start, main) {
         Ok(l) => l,
@@ -792,7 +820,7 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
                 let package = if from_dep { Some(path) } else if std_file { None } else { m.package }
                 let root = if std_file { "" } else if from_dep { paths.dirname(p) } else { m.root }
                 let dir = if std_file || from_dep { "" } else { paths.dirname(rel) }
-                let module = rename.new_module(rel, p, file, items, f.uses, root, if dir == "." { "" } else { dir }, package, from_dep)
+                let module = rename.new_module(rel, p, file, items, with_regex(items, f.uses), root, if dir == "." { "" } else { dir }, package, from_dep)
                 l.mods[key] = module
                 l.next_id = next_id
                 l.parsed = l.parsed + 1
@@ -893,7 +921,19 @@ fn refined_fns(a: ast.AliasDecl, r: ast.Refine) -> List[ast.Item] {
     let msg = e(EStr([SPLit("expected " + range + ", found "), SPExpr(measured)]))
     let let_r = ast.Stmt { desc: SLet(false, "r", sp, Some(self_ty), e(ECall(e(EVar("#refine")), [v]))), span: sp }
     let ok = e(EBlock(ast.Block { stmts: [let_r], tail: Some(e(ECall(e(EVar("Ok")), [e(EVar("r"))]))), span: sp }))
-    let body = ast.Block { stmts: [], tail: Some(e(EIf(cond, ast.Block { stmts: [], tail: Some(ok), span: sp }, Some(e(ECall(e(EVar("Err")), [msg])))))), span: sp }
+    let block = |x: ast.Expr| ast.Block { stmts: [], tail: Some(x), span: sp }
+    let fail = |m: ast.Expr| e(ECall(e(EVar("Err")), [m]))
+    // a pattern: `regex.must(p).matches(v)`, through the module's own name
+    // for regex, `regex_use()`
+    let ok = match r.pattern {
+        None => ok,
+        Some((p, _)) => {
+            let re = e(EMethod(e(EVar(regex_use())), "must", sp, [e(EStr(if p == "" { [] } else { [SPLit(p)] }))]))
+            let pmsg = e(EStr([SPLit("expected a string that matches `" + p + "`")]))
+            e(EIf(e(EMethod(re, "matches", sp, [v])), block(ok), Some(fail(pmsg))))
+        },
+    }
+    let body = if conds.is_empty() { block(ok) } else { block(e(EIf(cond, block(ok), Some(fail(msg))))) }
     let fn_item = |name: Str, p: Str, pty: ast.TyExpr, ret: ast.TyExpr, b: ast.Block, conv: Str| IFn(ast.FnDecl {
         name: a.name + "$" + name, span: a.span, generics: [],
         params: [ast.Param { name: p, span: sp, ty: pty, default: None, mutable: false }],
