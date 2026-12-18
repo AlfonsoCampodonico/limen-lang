@@ -1,0 +1,70 @@
+// The types `limen gen` wrote for the schemas beside this file, in use:
+// objects built with the constructors, encoded and read back, their paths,
+// and a oneOf of scalars as the value itself.
+use crds
+use crontab
+use json
+use k8s
+use pets
+use swagger
+use yaml
+
+fn meta(name: Str) -> k8s.ObjectMeta {
+    k8s.object_meta(name: Some(name))
+}
+
+test "a custom resource is encoded with its apiVersion and kind" {
+    let mut labels = map()
+    labels["team"] = "web"
+    let spec = crontab.cron_tab_spec("0 3 * * *", "busybox", replicas: Some(2), max_surge: Some(k8s.port_name("25%")), labels: Some(labels))
+    let c = crontab.cron_tab(metadata: Some(meta("nightly")), spec: Some(spec))
+    assert_eq(json.encode(c), `{"apiVersion":"stable.example.com/v1","kind":"CronTab","metadata":{"name":"nightly"},"spec":{"cronSpec":"0 3 * * *","image":"busybox","replicas":2,"maxSurge":"25%","labels":{"team":"web"}}}`)
+    let back: Result[crontab.CronTab, Str] = yaml.decode(yaml.encode(c))
+    assert_eq(back, Ok(c))
+}
+
+test "what an API server returns reads back" {
+    let r: Result[crontab.CronTabList, Str] = json.decode(`{"apiVersion":"stable.example.com/v1","kind":"CronTabList","metadata":{"resourceVersion":"9"},"items":[{"metadata":{"name":"a","namespace":"jobs"},"spec":{"cronSpec":"* * * * *","image":"x","config":{"any":[1,2]},"env":[{"name":"A","value":"1"}]},"status":{"active":1}}]}`)
+    let Ok(l) = r else {
+        return assert_eq(r.err(), None)
+    }
+    assert_eq(l.items.len(), 1)
+    let c = l.items[0]
+    assert_eq(c.path(), "/apis/stable.example.com/v1/namespaces/jobs/crontabs/a")
+    let Some(spec) = c.spec else {
+        return assert(false)
+    }
+    assert_eq(spec.env, Some([crontab.cron_tab_spec_env_item("A", value: Some("1"))]))
+    assert_eq(json.stringify(spec.config ?? json.Null), `{"any":[1,2]}`)
+    assert_eq(c.status, Some(crontab.cron_tab_status(active: Some(1))))
+}
+
+test "a cluster-scoped kind has no namespace in its path" {
+    assert_eq(crds.widget(metadata: Some(meta("w"))).path(), "/apis/x.io/v1/widgets/w")
+    assert_eq(crds.gadget(metadata: Some(meta("g"))).path(), "/apis/x.io/v2/namespaces/default/gadgets/g")
+    let g = crds.gadget(spec: Some(crds.gadget_spec(group_: Some("a"), continue_: Some(true))))
+    assert_eq(json.encode(g.spec), `{"group":"a","continue":true}`)
+}
+
+test "an OpenAPI schema's oneOf of scalars is the value itself" {
+    let r: Result[pets.Pet, Str] = json.decode(`{"id": 7, "name": "Rex", "weight": 12, "contact": "a@b", "type": "dog", "x-extra": true, "status": "sold", "owner": {"name": "Ann"}}`)
+    let Ok(p) = r else {
+        return assert_eq(r.err(), None)
+    }
+    assert_eq(json.encode(p), `{"id":7,"name":"Rex","status":"sold","owner":{"name":"Ann"},"weight":12,"contact":"a@b","type":"dog","x-extra":true}`)
+    match p.weight {
+        Some(Num(n)) => assert_eq(n, 12.0),
+        _ => assert(false),
+    }
+    let id: Result[pets.Id, Str] = json.decode(`"abc"`)
+    assert_eq(id.map(|i| json.encode(i)), Ok(`"abc"`))
+    let bad: Result[pets.Id, Str] = json.decode("true")
+    assert_eq(bad.err(), Some("expected an integer or a string"))
+    let d = pets.dog(1, "Fido", bark: Some(true))
+    assert_eq(json.encode(d), `{"id":1,"name":"Fido","bark":true}`)
+}
+
+test "a Swagger 2 int-or-string is k8s.IntOrString" {
+    let s = swagger.service_port(80, target_port: Some(k8s.port(8080)))
+    assert_eq(json.encode(s), `{"port":80,"targetPort":8080}`)
+}
