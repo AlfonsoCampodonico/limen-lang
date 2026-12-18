@@ -22,12 +22,28 @@
 // None of it is a capability: a registry reaches no file and no socket, and
 // holding one grants nothing. Serving it is the program's choice, by
 // mounting `reg.route()` on a listener the program was granted.
+//
+// A counter or a histogram can keep an exemplar: the labels of one update,
+// usually the trace it happened in, so a spike on a graph leads to a trace
+// of a request that made it (`inc_exemplar`, `observe_exemplar`, and
+// `span.exemplar()` in `trace`). Exemplars are written only in the
+// OpenMetrics format (`render_openmetrics`), which `route` serves to a
+// scraper that asks for it, as Prometheus does when exemplar storage is on,
+// and in OTLP (the `otlp` module).
+//
+// `runtime(reg)` adds the metrics of the program itself: its tasks, its
+// allocations, its threads, and the process's memory, CPU time and open
+// files. `gauge_fn` and `counter_fn` add a metric read from a function at
+// each scrape.
 use http
 
-// A Float's bits, to keep one in an Atomic, which holds an Int.
+// A Float's bits, to keep one in an Atomic, which holds an Int; and the
+// runtime's own numbers, for `runtime`.
 foreign "limen" {
     fn limen_float_bits(x: Float) -> Int
     fn limen_float_from_bits(n: Int) -> Float
+    fn limen_runtime_stats() -> Bytes
+    fn limen_bytes_int(b: Bytes, at: Int) -> Int
 }
 
 // ---------- the registry ----------
@@ -47,22 +63,85 @@ struct Family {
     kind: Str,
     labels: List[Str],
     bounds: List[Float],
-    collect: fn() -> List[Series],
+    collect: fn() -> List[Sample],
+}
+
+// One metric as `collect` reads it: its name, help, kind (`counter`,
+// `gauge` or `histogram`), label names, a histogram's bounds, and its
+// series now.
+pub struct Metric {
+    pub name: Str,
+    pub help: Str,
+    pub kind: Str,
+    pub labels: List[Str],
+    pub bounds: List[Float],
+    pub samples: List[Sample],
 }
 
 // One series of a metric: its label values, in the order of the metric's
-// label names, and its numbers now.
-struct Series {
-    labels: List[Str],
-    point: Point,
+// label names, its numbers now, and its exemplars: one for a counter, one
+// for each bucket of a histogram (the last for the values above every
+// bound), none for a gauge; `None` where none was kept.
+pub struct Sample {
+    pub labels: List[Str],
+    pub point: Point,
+    pub exemplars: List[Option[Exemplar]],
 }
 
-enum Point {
+// A series' numbers.
+pub enum Point {
+    // a counter's count
     Whole(Int),
+    // a gauge's value, or a counter read from a function
     Real(Float),
-    // observations per bucket, the last one those above every bound, and
-    // the sum of the values observed
+    // a histogram's observations per bucket (not each including the ones
+    // before), the last those above every bound, and the sum of the values
+    // observed
     Spread(List[Int], Float),
+}
+
+// One update kept beside a series, to find out more about it: its labels
+// (the trace it happened in, as `span.exemplar()` gives them) and its value.
+pub struct Exemplar {
+    pub labels: List[(Str, Str)],
+    pub value: Float,
+}
+
+// The longest the labels of an exemplar may be, their names and values
+// together, in characters, as OpenMetrics has it.
+pub fn max_exemplar_length() -> Int {
+    128
+}
+
+fn check_exemplar(labels: List[(Str, Str)]) {
+    let mut n = 0
+    for (k, v) in labels {
+        if !valid_name(k, false) {
+            panic("metrics: `{k}` is not a label name for an exemplar (letters, digits and `_`, not starting with a digit)")
+        }
+        n = n + k.chars().len() + v.chars().len()
+    }
+    if n > max_exemplar_length() {
+        panic("metrics: an exemplar's labels are {n} characters, and OpenMetrics allows {max_exemplar_length()}")
+    }
+}
+
+// Places for the last exemplar of each of `n` parts of a series (one for
+// a counter, one per bucket of a histogram): the function that keeps one
+// in a part, and the one that reads them all.
+fn exemplar_cells(n: Int) -> (fn(Int, Exemplar), fn() -> List[Option[Exemplar]]) {
+    let mut none: List[Option[Exemplar]] = []
+    for _ in 0..<n {
+        none.push(None)
+    }
+    let cells: Shared[List[Option[Exemplar]]] = shared(none)
+    (|i: Int, e: Exemplar| {
+        let _ = cells.update(|xs| {
+            let mut ys = xs
+            ys[i] = Some(e)
+            ys
+        })
+    }, || cells.get())
 }
 
 // An empty registry.
@@ -208,11 +287,15 @@ fn series_of[T](name: Str, n: Int, make: fn() -> T) -> (fn(List[Str]) -> T, fn()
 // return the function that gives the series for a list of label values: one
 // for each list, or the only one of a metric without labels, which is there
 // from the start.
-fn family[T](self: Registry, kind: Str, name: Str, help: Str, labels: List[Str], bounds: List[Float], make: fn() -> T, read: fn(T) -> Point) -> fn(List[Str]) -> T {
+fn family[T](self: Registry, kind: Str, name: Str, help: Str, labels: List[Str], bounds: List[Float], make: fn() -> T, read: fn(T) -> (Point, List[Option[Exemplar]])) -> fn(List[Str]) -> T {
     check_names(kind, name, labels)
+    let sample = |values: List[Str], t: T| {
+        let (point, exemplars) = read(t)
+        Sample { labels: values, point, exemplars }
+    }
     if labels.is_empty() {
         let only = make()
-        (self.add)(Family { name, help, kind, labels, bounds, collect: || [Series { labels: [], point: read(only) }] })
+        (self.add)(Family { name, help, kind, labels, bounds, collect: || [sample([], only)] })
         return |values: List[Str]| {
             if !values.is_empty() {
                 panic("metrics: `{name}` takes no label values, and `labels` was given {values.len()}")
@@ -221,8 +304,29 @@ fn family[T](self: Registry, kind: Str, name: Str, help: Str, labels: List[Str],
         }
     }
     let (child, all) = series_of(name, labels.len(), make)
-    (self.add)(Family { name, help, kind, labels, bounds, collect: || all().map(|kid| Series { labels: kid.0, point: read(kid.1) }) })
+    (self.add)(Family { name, help, kind, labels, bounds, collect: || all().map(|kid| sample(kid.0, kid.1)) })
     child
+}
+
+// Register a metric with one series, read from `read` at each scrape.
+fn read_by(self: Registry, kind: Str, name: Str, help: Str, read: fn() -> Point) {
+    check_names(kind, name, [])
+    (self.add)(Family { name, help, kind, labels: [], bounds: [], collect: || [Sample { labels: [], point: read(), exemplars: if kind == "counter" { [None] } else { [] } }] })
+}
+
+// A gauge whose value is `read()` at each scrape and each export: the
+// length of a queue, the size of a cache, what another library counts.
+// `read` is called in the task that scrapes, so it must be safe to call
+// from any task.
+pub fn gauge_fn(self: Registry, name: Str, help: Str, read: fn() -> Float) {
+    self.read_by("gauge", name, help, || Real(read()))
+}
+
+// A counter whose count is `read()` at each scrape and each export, for a
+// count kept elsewhere that only goes up: CPU seconds, bytes another
+// library sent.
+pub fn counter_fn(self: Registry, name: Str, help: Str, read: fn() -> Float) {
+    self.read_by("counter", name, help, || Real(read()))
 }
 
 // Add `x` to the Float whose bits `cell` holds, and return the sum: one
@@ -242,6 +346,8 @@ fn add_float(cell: Atomic, x: Float) -> Float {
 // A number that only goes up: requests answered, bytes sent, errors.
 pub struct Counter {
     bump: fn(Int) -> Int,
+    mark: fn(Int, Exemplar),
+    marked: fn() -> List[Option[Exemplar]],
 }
 
 // A counter with labels: one `Counter` for each list of label values.
@@ -251,7 +357,8 @@ pub struct CounterVec {
 
 fn new_counter() -> Counter {
     let cell = atomic(0)
-    Counter { bump: |n| cell.add(n) }
+    let (mark, marked) = exemplar_cells(1)
+    Counter { bump: |n| cell.add(n), mark, marked }
 }
 
 // Count one more.
@@ -266,6 +373,26 @@ pub fn add(self: Counter, n: Int) {
         panic("metrics: a counter only goes up, and `add` was given {n}")
     }
     let _ = (self.bump)(n)
+}
+
+// Count one more, and keep `labels` as the counter's exemplar, in place of
+// the one before: `c.inc_exemplar(span.exemplar())`. Labels longer than
+// `max_exemplar_length()` together, or with a name that is not a label
+// name, panic.
+pub fn inc_exemplar(self: Counter, labels: List[(Str, Str)]) {
+    self.add_exemplar(1, labels)
+}
+
+// Count `n` more, keeping `labels` as the counter's exemplar.
+pub fn add_exemplar(self: Counter, n: Int, labels: List[(Str, Str)]) {
+    check_exemplar(labels)
+    self.add(n)
+    (self.mark)(0, Exemplar { labels, value: n.to_float() })
+}
+
+// The exemplar the counter keeps, if one was given.
+pub fn exemplar(self: Counter) -> Option[Exemplar] {
+    (self.marked)()[0]
 }
 
 // The count so far.
@@ -293,7 +420,7 @@ pub fn counter(self: Registry, name: Str, help: Str) -> Counter {
 // values should come from a small fixed set (a method, a status, a route
 // pattern), never from what a client sends.
 pub fn counter_vec(self: Registry, name: Str, help: Str, labels: List[Str]) -> CounterVec {
-    CounterVec { child: self.family("counter", name, help, labels, [], new_counter, |c: Counter| Whole(c.value())) }
+    CounterVec { child: self.family("counter", name, help, labels, [], new_counter, |c: Counter| (Whole(c.value()), [c.exemplar()])) }
 }
 
 // ---------- gauges ----------
@@ -357,7 +484,7 @@ pub fn gauge(self: Registry, name: Str, help: Str) -> Gauge {
 
 // A new gauge with the label names `labels`, as `counter_vec`.
 pub fn gauge_vec(self: Registry, name: Str, help: Str, labels: List[Str]) -> GaugeVec {
-    GaugeVec { child: self.family("gauge", name, help, labels, [], new_gauge, |g: Gauge| Real(g.value())) }
+    GaugeVec { child: self.family("gauge", name, help, labels, [], new_gauge, |g: Gauge| (Real(g.value()), [])) }
 }
 
 // ---------- histograms ----------
@@ -367,8 +494,10 @@ pub fn gauge_vec(self: Registry, name: Str, help: Str, labels: List[Str]) -> Gau
 // share of requests under a tenth of a second, or an estimate of the 99th
 // percentile, can be computed from them later.
 pub struct Histogram {
-    record: fn(Float),
+    record: fn(Float) -> Int,
     read: fn() -> (List[Int], Float),
+    mark: fn(Int, Exemplar),
+    marked: fn() -> List[Option[Exemplar]],
 }
 
 // A histogram with labels: one `Histogram` for each list of label values.
@@ -383,7 +512,10 @@ fn new_histogram(bounds: List[Float]) -> Histogram {
         counts.push(atomic(0))
     }
     let sum = atomic(limen_float_bits(0.0))
+    let (mark, marked) = exemplar_cells(n)
     Histogram {
+        mark,
+        marked,
         record: |x| {
             // the first bucket whose bound holds `x`; NaN is in none, so it
             // lands in the last, above every bound
@@ -393,6 +525,7 @@ fn new_histogram(bounds: List[Float]) -> Histogram {
             }
             let _ = counts[i].add(1)
             let _ = add_float(sum, x)
+            i
         },
         read: || (counts.map(|c| c.get()), limen_float_from_bits(sum.get())),
     }
@@ -400,7 +533,22 @@ fn new_histogram(bounds: List[Float]) -> Histogram {
 
 // Count the value `x`.
 pub fn observe(self: Histogram, x: Float) {
-    (self.record)(x)
+    let _ = (self.record)(x)
+}
+
+// Count the value `x`, and keep `labels` with it as the exemplar of the
+// bucket it falls in, in place of the one before:
+// `took.observe_exemplar(0.25, span.exemplar())`.
+pub fn observe_exemplar(self: Histogram, x: Float, labels: List[(Str, Str)]) {
+    check_exemplar(labels)
+    let i = (self.record)(x)
+    (self.mark)(i, Exemplar { labels, value: x })
+}
+
+// The exemplar each bucket keeps, the last for the values above every
+// bound; `None` for a bucket given none.
+pub fn exemplars(self: Histogram) -> List[Option[Exemplar]] {
+    (self.marked)()
 }
 
 // How many values were observed.
@@ -452,7 +600,7 @@ pub fn histogram_vec(self: Registry, name: Str, help: Str, labels: List[Str], bo
     HistogramVec {
         child: self.family("histogram", name, help, labels, bounds, || new_histogram(bounds), |h: Histogram| {
             let (counts, sum) = (h.read)()
-            Spread(counts, sum)
+            (Spread(counts, sum), h.exemplars())
         }),
     }
 }
@@ -484,6 +632,23 @@ pub fn exponential_buckets(start: Float, factor: Float, count: Int) -> List[Floa
     out
 }
 
+// ---------- reading ----------
+
+// Every metric of the registry as it is now, in the order they were
+// registered, the series of each in the order of their label values: what
+// `render` writes, and what `otlp` sends. The numbers are read one series
+// after another, not all at one moment.
+pub fn collect(self: Registry) -> List[Metric] {
+    (self.families)().map(|f| Metric {
+        name: f.name,
+        help: f.help,
+        kind: f.kind,
+        labels: f.labels,
+        bounds: f.bounds,
+        samples: (f.collect)().sort_by(|s| s.labels.join("\u{1}")),
+    })
+}
+
 // ---------- the text format ----------
 
 // Every metric of the registry in the Prometheus text format (version
@@ -497,12 +662,12 @@ pub fn exponential_buckets(start: Float, factor: Float, count: Int) -> List[Floa
 // `_count` and the `+Inf` bucket always agree.
 pub fn render(self: Registry) -> Str {
     let mut out: List[Str] = []
-    for f in (self.families)() {
+    for f in self.collect() {
         if f.help != "" {
             out.push("# HELP {f.name} {escape(f.help, false)}")
         }
         out.push("# TYPE {f.name} {f.kind}")
-        for s in (f.collect)().sort_by(|s| s.labels.join("\u{1}")) {
+        for s in f.samples {
             let pairs = f.labels.zip(s.labels)
             match s.point {
                 Whole(n) => out.push("{f.name}{label_text(pairs)} {n}"),
@@ -522,6 +687,67 @@ pub fn render(self: Registry) -> Str {
         }
     }
     if out.is_empty() { "" } else { out.join("\n") + "\n" }
+}
+
+// ---------- OpenMetrics ----------
+
+// Every metric of the registry in the OpenMetrics text format (1.0.0), with
+// the exemplars kept: what Prometheus reads when it asks for exemplars.
+// It differs from `render` in that a counter's family is named without its
+// `_total`, which its sample has (a counter named `jobs_total` is the
+// family `jobs`, with the sample `jobs_total`; one named `jobs` gets the
+// sample `jobs_total` too), an exemplar follows its sample after a `#`
+// (`jobs_total 3 # {trace_id="4bf9..."} 1`), help may hold a quote,
+// escaped, and the text ends with `# EOF`.
+pub fn render_openmetrics(self: Registry) -> Str {
+    let mut out: List[Str] = []
+    for f in self.collect() {
+        let family = if f.kind == "counter" && f.name.ends_with("_total") { f.name.slice(0, f.name.len() - 6) } else { f.name }
+        out.push("# TYPE {family} {f.kind}")
+        if f.help != "" {
+            out.push("# HELP {family} {escape(f.help, true)}")
+        }
+        for s in f.samples {
+            let pairs = f.labels.zip(s.labels)
+            let ex = |i: Int| if i < s.exemplars.len() { exemplar_text(s.exemplars[i]) } else { "" }
+            match s.point {
+                Whole(n) => out.push("{family}_total{label_text(pairs)} {n}{ex(0)}"),
+                Real(x) => {
+                    let sample = if f.kind == "counter" { family + "_total" } else { f.name }
+                    out.push("{sample}{label_text(pairs)} {number(x)}{ex(0)}")
+                },
+                Spread(counts, sum) => {
+                    let mut seen = 0
+                    for (i, b) in f.bounds.with_index() {
+                        seen = seen + counts[i]
+                        out.push("{f.name}_bucket{label_text(pairs + [("le", openmetrics_bound(b))])} {seen}{ex(i)}")
+                    }
+                    seen = seen + counts[f.bounds.len()]
+                    out.push("{f.name}_bucket{label_text(pairs + [("le", "+Inf")])} {seen}{ex(f.bounds.len())}")
+                    out.push("{f.name}_sum{label_text(pairs)} {number(sum)}")
+                    out.push("{f.name}_count{label_text(pairs)} {seen}")
+                },
+            }
+        }
+    }
+    out.push("# EOF")
+    out.join("\n") + "\n"
+}
+
+// ` # {trace_id="..."} 0.25` after a sample, or nothing.
+fn exemplar_text(e: Option[Exemplar]) -> Str {
+    match e {
+        Some(x) => " # " + (if x.labels.is_empty() { "\{\}" } else { label_text(x.labels) }) + " " + number(x.value),
+        None => "",
+    }
+}
+
+// A bucket's bound as OpenMetrics writes it: as a float always, `1.0`
+// rather than `1`, so the same bucket has the same label from every
+// client.
+fn openmetrics_bound(b: Float) -> Str {
+    let s = number(b)
+    if s.bytes().any(|c| c == 46 || c == 101 || c == 69 || c == 73 || c == 78) { s } else { s + ".0" }
 }
 
 // `{method="GET",status="200"}`, or nothing without labels.
@@ -566,17 +792,36 @@ pub fn content_type() -> Str {
     "text/plain; version=0.0.4; charset=utf-8"
 }
 
+// The Content-Type of `render_openmetrics`'s text.
+pub fn openmetrics_content_type() -> Str {
+    "application/openmetrics-text; version=1.0.0; charset=utf-8"
+}
+
 // `render`'s text as a 200 response.
 pub fn response(self: Registry) -> http.Response {
     http.respond(200, [http.Header { name: "Content-Type", value: content_type() }], self.render())
 }
 
-// A route that answers GET `path` with the registry's metrics, to put in
-// the list `http.route` takes:
+// The registry's metrics as a 200 response in the format a scrape's
+// `Accept` header asks for: OpenMetrics, with exemplars, when it names
+// `application/openmetrics-text`, as Prometheus does; the Prometheus text
+// format otherwise.
+pub fn response_for(self: Registry, headers: List[http.Header]) -> http.Response {
+    let accept = (http.find_header(headers, "accept") ?? "").to_lower()
+    if accept.contains("application/openmetrics-text") {
+        http.respond(200, [http.Header { name: "Content-Type", value: openmetrics_content_type() }], self.render_openmetrics())
+    } else {
+        self.response()
+    }
+}
+
+// A route that answers GET `path` with the registry's metrics, in the
+// format the scraper asks for (`response_for`), to put in the list
+// `http.route` takes:
 //
 //     let api = routes(db) + [reg.route()]
 pub fn route(self: Registry, path: Str = "/metrics") -> http.Route {
-    http.on("GET " + path, |r, p| self.response())
+    http.on("GET " + path, |r, p| self.response_for(r.headers))
 }
 
 // `routes`, each handler measured into the registry, which gets three
@@ -626,4 +871,68 @@ fn method_label(method: Str) -> Str {
     } else {
         "other"
     }
+}
+
+// ---------- the runtime ----------
+
+// The runtime's numbers now, in the order `limen_runtime_stats` gives them.
+struct Stats {
+    tasks_started: Int,
+    tasks_finished: Int,
+    allocations: Int,
+    allocations_total: Int,
+    threads: Int,
+    resident_bytes: Int,
+    cpu_micros: Int,
+    open_fds: Int,
+    max_fds: Int,
+    start_ms: Int,
+}
+
+fn stats() -> Stats {
+    let b = limen_runtime_stats()
+    let at = |i: Int| limen_bytes_int(b, i * 8)
+    Stats {
+        tasks_started: at(0),
+        tasks_finished: at(1),
+        allocations: at(2),
+        allocations_total: at(3),
+        threads: at(4),
+        resident_bytes: at(5),
+        cpu_micros: at(6),
+        open_fds: at(7),
+        max_fds: at(8),
+        start_ms: at(9),
+    }
+}
+
+// Register the metrics of the program itself, read at each scrape:
+//
+// - `limen_tasks`, the tasks running now, and `limen_tasks_started_total`,
+//   the tasks started since the program began (the main task is not one);
+// - `limen_heap_objects`, the objects allocated and not yet freed, and
+//   `limen_allocations_total`, those ever allocated;
+// - `limen_threads`, the threads that run tasks;
+// - `process_resident_memory_bytes`, `process_cpu_seconds_total`,
+//   `process_open_fds`, `process_max_fds` and `process_start_time_seconds`,
+//   named as every Prometheus client names them, so dashboards made for
+//   those work.
+//
+// What the system cannot say (open files where there is no `/proc` or
+// `/dev/fd`, say) reads as 0. In WebAssembly only the allocations are
+// counted.
+pub fn runtime(self: Registry) {
+    self.gauge_fn("limen_tasks", "Tasks running now.", || {
+        let s = stats()
+        (s.tasks_started - s.tasks_finished).to_float()
+    })
+    self.counter_fn("limen_tasks_started_total", "Tasks started since the program began.", || stats().tasks_started.to_float())
+    self.gauge_fn("limen_heap_objects", "Objects allocated and not yet freed.", || stats().allocations.to_float())
+    self.counter_fn("limen_allocations_total", "Objects allocated since the program began.", || stats().allocations_total.to_float())
+    self.gauge_fn("limen_threads", "Threads that run tasks.", || stats().threads.to_float())
+    self.gauge_fn("process_resident_memory_bytes", "Resident memory size in bytes.", || stats().resident_bytes.to_float())
+    self.counter_fn("process_cpu_seconds_total", "Total user and system CPU time spent in seconds.", || stats().cpu_micros.to_float() / 1000000.0)
+    self.gauge_fn("process_open_fds", "Number of open file descriptors.", || stats().open_fds.to_float())
+    self.gauge_fn("process_max_fds", "Maximum number of open file descriptors.", || stats().max_fds.to_float())
+    self.gauge_fn("process_start_time_seconds", "Start time of the process since unix epoch in seconds.", || stats().start_ms.to_float() / 1000.0)
 }

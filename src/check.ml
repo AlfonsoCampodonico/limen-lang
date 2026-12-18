@@ -1165,7 +1165,7 @@ let build_methods (t : ty) : (string * (unit -> ty list * ty)) list =
   | TCap Foreign ->
     [ m "only" [ TStr ] (TCap Foreign); m "allows" [ TStr ] TBool; m "copy" [ TNamed ("Handle", []); TInt ] TBytes; revocable Foreign ]
   | TCap Revoker -> [ m "revoke" [] TUnit; m "is_revoked" [] TBool ]
-  | TCap Signals -> [ m "stop_requested" [] (TChan TUnit) ]
+  | TCap Signals -> [ m "stop_requested" [] (TChan TUnit); m "on" [ TStr ] (TChan TUnit) ]
   | TCap Root -> [ m "args" [] (TList TStr) ]
   | TChan a -> [ ("send", fun () -> ([ a ], TUnit)); ("recv", fun () -> ([], opt a)); ("close", fun () -> ([], TUnit)) ]
   | TAtomic -> [ m "get" [] TInt; m "set" [ TInt ] TUnit; m "add" [ TInt ] TInt; m "swap" [ TInt ] TInt; m "compare_and_set" [ TInt; TInt ] TBool ]

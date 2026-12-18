@@ -622,11 +622,18 @@ of it breaks code, so it can land in a 1.x.
   protobuf over HTTP or gRPC (`otlp_http`, `otlp_grpc`, `export_until`),
   checked against a collector speaking opentelemetry-proto
   (`examples/traced.lmn`), span times in nanoseconds from
-  `Clock.now_ns()`. Left out for now: a Logger that writes
-  somewhere other than Stdout and Stderr (a test cannot make one, since a
-  test gets neither), exemplars and the OpenMetrics format, links between
-  spans, metrics and logs over OTLP, and metrics of the runtime itself
-  (tasks, memory), which need built-ins in both compilers.
+  `Clock.now_ns()`. Done, the rest: a Logger that writes elsewhere
+  (`log.to` a function, which a test can make, `to_file`, `to_records`, and
+  `tee` to a second destination); exemplars (`inc_exemplar`,
+  `observe_exemplar`, `span.exemplar()`) and the OpenMetrics format, which
+  `reg.route()` serves to a scraper that asks for it; links between spans
+  (`span.link`, `start_linked`) and a span's ids on a log line
+  (`span.logger`); metrics and logs over OTLP, HTTP or gRPC, from one
+  endpoint for all three signals (the `otlp` module), checked against an
+  OpenTelemetry collector; and metrics of the runtime itself
+  (`reg.runtime()`: tasks, heap objects, threads, and the process's memory,
+  CPU time and descriptors under the names Prometheus clients use), from a
+  runtime helper both compilers know.
 - Clean shutdown: a server told to stop finishes what it is doing. Done:
   `root.signals.stop_requested()`, a channel that closes at the first
   SIGTERM or SIGINT, and `group g until ch.recv()`, which a channel stops
@@ -637,8 +644,9 @@ of it breaks code, so it can land in a 1.x.
   streams and let those under way finish, and `grpc.serve_until`; and for
   `websocket` (done): `fold_messages_until`, which closes with 1001 when
   told to stop, under `http`'s `serve_stream_until`.
-  Left out for now: other signals (`SIGHUP` to read the configuration
-  again), which a `signals.on` would give.
+  Done, other signals: `root.signals.on("SIGHUP")` (or `SIGUSR1`,
+  `SIGUSR2`), a channel that gets a `()` at each one, for reading the
+  configuration again, in both compilers.
 - Modules in directories. Done: `use util/strings` is
   `util/strings.lmn` from the package's root (the main file's directory,
   or a dependency's), used as `strings`; a module in a subdirectory finds
