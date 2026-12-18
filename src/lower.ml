@@ -348,12 +348,59 @@ let instance_name g base key =
   Hashtbl.replace g.used n ();
   n
 
+(* A development build made of units (Native.build_units): the functions
+   this unit lowers, by their Limen name, when it is not the whole
+   program. Every other function with no type parameters is another
+   unit's: a call to it names its C function, declared from its signature
+   alone (stub: a function with no body), in [externs]. *)
+let unit_of : (string -> bool) option ref = ref None
+let roots_of : (string -> bool) option ref = ref None
+let externs : I.fn list ref = ref []
+let extern_names : string list ref = ref []
+
+(* The shared part of a development build made of units holds every
+   generic instance and the prelude's functions: a unit calls them by name
+   ([requests]: each one's key, function and type arguments). The shared
+   part has them as its own ([shared_part]) and is lowered from [part_roots]. *)
+let shared_part = ref false
+let part_roots : (string * (string * ty) list) list ref = ref []
+let requests : (string * string * (string * ty) list) list ref = ref []
+let prelude_names : (string, unit) Hashtbl.t = Hashtbl.create 64
+
+let stub ?(env = []) c (d : fn_decl) =
+  let ret = match d.fn_ret with Some te -> resolve env te | None -> TUnit in
+  let params = List.mapi (fun i (p : param) -> { I.id = i + 1; name = p.prm_name; ty = resolve env p.prm_ty; by_ref = p.prm_mut }) d.fn_params in
+  { I.fname = c; params; captures = []; is_closure = false; borrowed = []; ret; body = [] }
+
+(* An instance's C name in a build made of units: the function's and a
+   longer digest of its key, the same in every unit, with no number for a
+   clash (64 bits of digest make one unlikely). *)
+let unit_instance_name base key = base ^ "_" ^ String.sub (Digest.to_hex (Digest.string key)) 0 16
+
 let instance g name (targs : (string * ty) list) =
   let key = name ^ "[" ^ String.concat "," (List.map (fun (_, t) -> show t) targs) ^ "]" in
+  let units = !unit_of <> None in
   match Hashtbl.find_opt g.instances key with
   | Some c -> c
+  | None when units && (not !shared_part) && (targs <> [] || Hashtbl.mem prelude_names name) && (Hashtbl.find g.fns name).fn_foreign = None ->
+    (* the shared part's *)
+    let c = if targs = [] then c_name name else unit_instance_name (c_name name) key in
+    Hashtbl.replace g.instances key c;
+    externs := stub ~env:targs c (Hashtbl.find g.fns name) :: !externs;
+    requests := (key, name, targs) :: !requests;
+    c
+  | None
+    when targs = []
+         && (match !unit_of with Some mine -> not (mine name) | None -> false)
+         && (Hashtbl.find g.fns name).fn_foreign = None ->
+    (* another unit's (a foreign function is each unit's own) *)
+    let c = c_name name in
+    Hashtbl.replace g.instances key c;
+    externs := stub c (Hashtbl.find g.fns name) :: !externs;
+    extern_names := name :: !extern_names;
+    c
   | None ->
-    let c = if targs = [] then c_name name else instance_name g (c_name name) key in
+    let c = if targs = [] then c_name name else if units then unit_instance_name (c_name name) key else instance_name g (c_name name) key in
     Hashtbl.replace g.instances key c;
     g.queue <- g.queue @ [ (c, Hashtbl.find g.fns name, targs) ];
     c
@@ -1821,7 +1868,22 @@ let lower_program ?(tests = false) (user_items : item list) : I.program * gctx =
     | Some d when not tests -> Some d
     | _ -> None
   in
-  let main = match main_decl with Some _ -> instance g "main" [] | None -> "" in
+  externs := [];
+  extern_names := [];
+  requests := [];
+  Hashtbl.reset prelude_names;
+  List.iter (function IFn d -> Hashtbl.replace prelude_names d.fn_name () | _ -> ()) (Prelude.items ());
+  List.iter (fun (n, t) -> ignore (instance g n t)) !part_roots;
+  let main = match main_decl with Some _ when (match !unit_of with Some mine -> mine "main" | None -> true) -> instance g "main" [] | _ -> "" in
+  (* a unit: each of its functions with no type parameters, as written *)
+  (match !roots_of with
+   | Some mine ->
+     List.iter
+       (function
+         | IFn d when d.fn_gen = [] && d.fn_test = None && d.fn_foreign = None && mine d.fn_name && d.fn_name <> "main" -> ignore (instance g d.fn_name [])
+         | _ -> ())
+       user_items
+   | None -> ());
   let rec drain () =
     match g.queue with
     | (c, d, env) :: rest ->
@@ -1833,7 +1895,7 @@ let lower_program ?(tests = false) (user_items : item list) : I.program * gctx =
       var_counter := 0;
       guard_counter := 0;
       Hashtbl.reset pure_fn_vars;
-      let f = lower_fn g c d env in
+      let f = try lower_fn g c d env with Failure m when !unit_of <> None -> failwith (m ^ " in " ^ d.fn_name) in
       (* lowering may have added lifted closures to g.out; read it afterwards *)
       (if Gen.is_generator f then begin
          let elt = match f.ret with TDyn ("Iter", [ t ]) -> t | _ -> failwith "generator result" in
@@ -1847,6 +1909,7 @@ let lower_program ?(tests = false) (user_items : item list) : I.program * gctx =
     | [] -> ()
   in
   drain ();
-  let main_ret = match main_decl with Some { fn_ret = Some te; _ } -> resolve [] te | _ -> TUnit in
+  (* a unit without `main` names nothing of it (as the compiler in Limen) *)
+  let main_ret = match main_decl with Some { fn_ret = Some te; _ } when main <> "" -> resolve [] te | _ -> TUnit in
   let takes_root = match main_decl with Some d -> d.fn_params <> [] | None -> false in
   ({ I.fns = List.rev g.out; main; main_takes_root = takes_root; main_ret; tests = test_names; benches = bench_names }, g)

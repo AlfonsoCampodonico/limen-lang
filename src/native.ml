@@ -498,7 +498,7 @@ let piece_headers w (items : string array) (pieces : int array list array) =
    and constant tables stay in the header, so each piece has its own copy.
    None when the C has a shape this does not expect: then the program
    compiles as one file. *)
-let split_program ?most text =
+let split_program ?most ?(keep = []) text =
   let exception Odd in
   (* where each line starts; one past the end, as if a line followed *)
   let starts_at =
@@ -585,7 +585,9 @@ let split_program ?most text =
     (* one piece: the program as it was generated, everything still static,
        so the C compiler may change how its functions are called (nbody
        runs twice as fast as with them external) *)
-    if total <= piece_lines then Some ("", [ text ]) else
+    if total <= piece_lines && keep = [] then Some ("", [ text ]) else
+    (* [keep]: functions other objects call, never static *)
+    let () = List.iter (fun f -> match Hashtbl.find_opt moved f with Some r -> r := -2 | None -> ()) keep in
     (* each definition's piece: by module, then as the C has them *)
     let min_lines, cut_every = chunking ?most total in
     let by_module =
@@ -790,6 +792,40 @@ let needs_dsym flags = match flags with Some fs -> List.mem "-g" fs && Lazy.forc
 let keep_debug_info flags exe =
   if needs_dsym flags then ignore (Sys.command (Printf.sprintf "/usr/bin/dsymutil %s 2>/dev/null" (Filename.quote exe)))
 
+(* The runtime's declarations (after [defines]) precompiled in the cache
+   [dir], where the compiler can (clang): the .pch, or None. *)
+let decls_pch ?flags ~cflags ~defines ~tmp dir =
+  let key = cache_key in
+  let decls = object_mode ^ defines ^ Runtime_text.header in
+  let pch_argv h o = (cc () :: Option.value flags ~default:[ "-O3" ]) @ cflags @ c_flags @ [ "-x"; "c-header"; "-o"; o; h ] in
+  match dir with
+  | None -> None
+  | Some d ->
+    let k = key decls (pch_argv "decls.h" "decls.pch" @ [ pch_version ]) in
+    if Sys.file_exists (Filename.concat d (k ^ ".nopch")) then None
+    else begin
+      (* the header stays next to its precompiled form, which records it *)
+      let h = Filename.concat d (k ^ ".h") in
+      let made =
+        try mkdir_p d; if not (Sys.file_exists h) then ignore (header d k decls); Sys.file_exists h
+        with Sys_error _ | Unix.Unix_error _ -> false
+      in
+      let works out =
+        (* gcc writes a header file it can't load through -include-pch *)
+        let probe = Filename.concat tmp "probe.c" in
+        write_file probe "int limen_probe;\n";
+        run_all
+          [ (pch_argv h out, Filename.concat tmp "pch.log");
+          ] = Ok ()
+        && run_all [ ((cc () :: Option.value flags ~default:[ "-O3" ]) @ [ "-include-pch"; out ] @ cflags @ c_flags @ [ "-fsyntax-only"; probe ], Filename.concat tmp "probe.log") ] = Ok ()
+      in
+      match if made then cached_file d (k ^ ".pch") works else None with
+      | Some p -> Some p
+      | None ->
+        (try write_file (Filename.concat d (k ^ ".nopch")) "" with Sys_error _ -> ());
+        None
+    end
+
 let build_split ?flags ~cflags ~libs ~prefix ~defines ~tmp (shared, pieces) exe =
   let dir = cache_dir () in
   let key text argv = cache_key text argv in
@@ -801,35 +837,7 @@ let build_split ?flags ~cflags ~libs ~prefix ~defines ~tmp (shared, pieces) exe 
   (* the declarations, precompiled where the compiler can (clang) *)
   let decls = object_mode ^ defines ^ Runtime_text.header in
   let pch_argv h o = (cc () :: Option.value flags ~default:[ "-O3" ]) @ cflags @ c_flags @ [ "-x"; "c-header"; "-o"; o; h ] in
-  let pch =
-    match dir with
-    | None -> None
-    | Some d ->
-      let k = key decls (pch_argv "decls.h" "decls.pch" @ [ pch_version ]) in
-      if Sys.file_exists (Filename.concat d (k ^ ".nopch")) then None
-      else begin
-        (* the header stays next to its precompiled form, which records it *)
-        let h = Filename.concat d (k ^ ".h") in
-        let made =
-          try mkdir_p d; if not (Sys.file_exists h) then ignore (header d k decls); Sys.file_exists h
-          with Sys_error _ | Unix.Unix_error _ -> false
-        in
-        let works out =
-          (* gcc writes a header file it can't load through -include-pch *)
-          let probe = Filename.concat tmp "probe.c" in
-          write_file probe "int limen_probe;\n";
-          run_all
-            [ (pch_argv h out, Filename.concat tmp "pch.log");
-            ] = Ok ()
-          && run_all [ ((cc () :: Option.value flags ~default:[ "-O3" ]) @ [ "-include-pch"; out ] @ cflags @ c_flags @ [ "-fsyntax-only"; probe ], Filename.concat tmp "probe.log") ] = Ok ()
-        in
-        match if made then cached_file d (k ^ ".pch") works else None with
-        | Some p -> Some p
-        | None ->
-          (try write_file (Filename.concat d (k ^ ".nopch")) "" with Sys_error _ -> ());
-          None
-      end
-  in
+  let pch = decls_pch ?flags ~cflags ~defines ~tmp dir in
   (* With more than one piece, the program's own header too: each piece
      would parse it again (about 23,000 lines for the compiler itself), so
      it is precompiled once with the declarations, and kept by its text, so
@@ -934,7 +942,7 @@ let compile_c ?flags ?(libs = []) ?(kept = fun (_ : string) -> ()) c_text exe : 
   in
   let compile () =
     hint
-      (match Option.bind program (split_program ~most:(if dev then dev_piece_lines else piece_lines_max)) with
+      (match Option.bind program ((fun p -> split_program ~most:(if dev then dev_piece_lines else piece_lines_max) p)) with
        | Some (_, [ _ ]) when cache_dir () = None ->
          (* nowhere to keep the runtime: one file, which leaves out the
             parts of it this program doesn't use *)
@@ -1042,6 +1050,337 @@ let write_entry (dir, entry) name =
     prune d programs_keep
   with Sys_error _ | Unix.Unix_error _ -> ()
 
+(* ---------- a development build made of units ----------
+   Each module is a unit: its functions with no type parameters, lowered,
+   checked for ownership and written as C on their own, compiled to one
+   object that the build cache keeps. A unit calls another's functions by
+   their C names, declared from their signatures (Lower.unit_of), and
+   makes for itself, `static`, the instances of generic functions it uses.
+   A unit's object is found again by what it is made from: its module's
+   source, the program's interface (every file with the bodies of its
+   functions without type parameters left out), the compiler and the
+   flags. So an edit inside a function's body compiles one unit again,
+   and the rest of the build is the front end and the link. Ownership
+   across units is the plain convention (Own.borrows is left out: every
+   parameter owned), and purity stops at a unit's edge (Pure). *)
+
+let unit_name n = match String.index_opt n '.' with Some k -> String.sub n 0 k | None -> ""
+
+(* Every file the program was loaded from, with the bodies of its functions
+   without type parameters left out, by its digest. *)
+let interface_digest (items : Ast.item list) =
+  let bodies = Hashtbl.create 64 in
+  List.iter
+    (function
+      | Ast.IFn d when d.fn_gen = [] -> let sp = d.fn_body.bspan in Hashtbl.add bodies sp.file (sp.lo, sp.hi)
+      | _ -> ())
+    (Prelude.items () @ items);
+  let files = List.sort compare (Hashtbl.fold (fun f _ acc -> f :: acc) Source.table []) in
+  let b = Buffer.create 65536 in
+  List.iter
+    (fun f ->
+      let text = Option.value (Source.text f) ~default:"" in
+      let n = String.length text in
+      let spans = List.sort compare (List.filter (fun (lo, hi) -> 0 <= lo && lo < hi && hi <= n) (Hashtbl.find_all bodies f)) in
+      Buffer.add_string b f;
+      Buffer.add_char b '\000';
+      let at =
+        List.fold_left
+          (fun at (lo, hi) -> if lo < at then at else (Buffer.add_substring b text at (lo - at); Buffer.add_string b "{}"; hi))
+          0 spans
+      in
+      Buffer.add_substring b text at (n - at);
+      Buffer.add_char b '\000')
+    files;
+  Digest.string (Buffer.contents b)
+
+(* A unit's C: the program's C as Cgen writes it, but of the unit alone;
+   with the functions of other units it calls, and the instances it
+   requests of the shared part. With [part], the shared part's C instead:
+   those instances (each a function's key, name and type arguments) and
+   what they reach, every other function another unit's. *)
+let unit_c ?(tests = false) ?roots ?part (items : Ast.item list) u =
+  let prelude = Hashtbl.create 64 in
+  List.iter (function Ast.IFn d -> Hashtbl.replace prelude d.fn_name () | _ -> ()) (Prelude.items ());
+  let root =
+    match roots with
+    | Some rs -> let t = Hashtbl.create 64 in List.iter (fun n -> Hashtbl.replace t n ()) rs; fun n -> Hashtbl.mem t n
+    | None -> fun n -> (not (Hashtbl.mem prelude n)) && unit_name n = u
+  in
+  (match part with
+   | Some rs ->
+     Lower.unit_of := Some (fun n -> Hashtbl.mem prelude n);
+     Lower.shared_part := true;
+     Lower.part_roots := List.map (fun (_, n, t) -> (n, t)) rs
+   | None ->
+     Lower.unit_of := Some (fun n -> Hashtbl.mem prelude n || unit_name n = u);
+     Lower.roots_of := Some root);
+  Cgen.unit_mode := true;
+  Fun.protect
+    ~finally:(fun () ->
+      Lower.unit_of := None; Lower.roots_of := None; Lower.shared_part := false; Lower.part_roots := [];
+      Lower.externs := []; Lower.extern_names := []; Lower.requests := []; Cgen.unit_mode := false; Hashtbl.reset Cgen.exported)
+    (fun () ->
+      let prog, g = Lower.lower_program ~tests items in
+      Hashtbl.reset Cgen.exported;
+      List.iter (fun (f : Ir.fn) -> Hashtbl.replace Cgen.exported f.fname ()) !Lower.externs;
+      if part = None then
+        List.iter
+          (function
+            | Ast.IFn d when d.fn_gen = [] && unit_name d.fn_name = u && (roots = None || root d.fn_name) ->
+              Hashtbl.replace Cgen.exported (Lower.c_name d.fn_name) ()
+            | _ -> ())
+          items;
+      let prog = Pure.cse prog in
+      let prog = { prog with Ir.fns = List.map Own.fn prog.Ir.fns } in
+      let requests = List.sort_uniq (fun (a, _, _) (b, _, _) -> compare a b) !Lower.requests in
+      (Cgen.program g prog, List.sort_uniq compare !Lower.extern_names, requests))
+
+(* A shared-part instance's C name. *)
+let part_c_name (key, name, targs) = if targs = [] then Lower.c_name name else Lower.unit_instance_name (Lower.c_name name) key
+
+let hex s = String.concat "" (List.map (fun c -> Printf.sprintf "%02x" (Char.code c)) (List.of_seq (String.to_seq s)))
+let unhex h = String.init (String.length h / 2) (fun i -> Char.chr (int_of_string ("0x" ^ String.sub h (2 * i) 2)))
+
+(* Whether a build is made of units: a development build (-O0), unless
+   LIMEN_UNITS=0, profiling or coverage asks for the one program. *)
+let units_wanted flags =
+  match flags with
+  | Some fs -> List.mem "-O0" fs && Sys.getenv_opt "LIMEN_UNITS" <> Some "0" && not (!Cgen.profile || !Cgen.coverage)
+  | None -> false
+
+(* The objects of a build made of units, the runtime's first, each from the
+   cache or compiled now, and the libraries TLS needs (OpenSSL's when a unit
+   may use it). None when the program can't be built this way (a C compiler
+   that fails, nowhere to keep units): then it builds as one program.
+
+   A module of the standard library is much larger than what a program
+   uses of it, so its unit has only the functions the other units call
+   (its roots) and what those reach: each unit's cache entry lists the
+   functions of other units it calls, and the standard library's units are
+   lowered until no unit calls a function its unit leaves out. The roots
+   are in the key, so a program that starts calling another function of a
+   module compiles that module's unit again. *)
+let unit_objects ~flags ?(tests = false) (items : Ast.item list) : (string list * string list) option =
+  match cache_dir () with
+  | None -> None
+  | Some dir ->
+    let udir = Filename.concat dir "units" in
+    (try mkdir_p udir with Sys_error _ | Unix.Unix_error _ -> ());
+    let files = Hashtbl.create 64 in
+    List.iter (function Ast.IFn d -> Hashtbl.replace files (unit_name d.fn_name, d.fn_span.file) () | _ -> ()) (Prelude.items () @ items);
+    let own u = List.sort compare (Hashtbl.fold (fun (v, f) () acc -> if v = u then f :: acc else acc) files []) in
+    (* a library's unit: the standard library's, or a dependency's *)
+    let std u = List.mem_assoc u !Modules.module_pkg || List.exists (fun f -> String.starts_with ~prefix:"<std>" f) (own u) in
+    let units =
+      List.sort_uniq compare
+        ((if tests then [ "" ] else [])
+         @ List.filter_map (function Ast.IFn d when d.fn_gen = [] && d.fn_test = None -> Some (unit_name d.fn_name) | _ -> None) items)
+    in
+    let iface = interface_digest items in
+    let tmp = Filename.temp_dir "limen-units" "" in
+    Fun.protect ~finally:(fun () -> Caps.remove_tree tmp) (fun () ->
+    let pch = decls_pch ~flags ~cflags:[] ~defines:"" ~tmp (Some dir) in
+    let use_pch = match pch with Some p -> [ "-include-pch"; p ] | None -> [] in
+    let obj_argv c o = object_command ~flags ~cflags:use_pch c o in
+    let context =
+      String.concat "\000"
+        (("limen unit 4" :: Lazy.force self_id :: iface :: string_of_bool !Lower.lines :: string_of_bool tests :: List.sort compare !Modules.embed_digests) @ flags)
+    in
+    Phase.mark "units: interface";
+    (* with the declarations precompiled, a unit is its own part alone *)
+    let decls = if pch = None then object_mode ^ Runtime_text.header ^ "\n" else object_mode in
+    let exception Fallback in
+    (* a unit's or the part's C, ready to compile: [t], whether it may use TLS *)
+    let ready c =
+      (* a unit's C is the same with TLS or without: the runtime has it,
+         and the program links OpenSSL (Native.prepare) *)
+      let t = String.starts_with ~prefix:Cgen.tls_marker c in
+      let c = if t then String.sub c (String.length Cgen.tls_marker) (String.length c - String.length Cgen.tls_marker) else c in
+      let r = String.length Runtime_text.text in
+      if not (String.starts_with ~prefix:Runtime_text.text c) then raise Fallback;
+      (String.sub c r (String.length c - r), t && Openssl_config.found)
+    in
+    (* an object of the cache, used now: the newest, so pruning by age keeps it *)
+    let have k = let o = Filename.concat dir k in if Sys.file_exists o then ((try let now = Unix.gettimeofday () in Unix.utimes o now now with Unix.Unix_error _ -> ()); true) else false in
+    let read entry = try Some (String.split_on_char '\n' (In_channel.with_open_bin entry In_channel.input_all)) with Sys_error _ -> None in
+    try
+      (* a unit: from its entry (`Have`: its objects and whether it may use
+         TLS), or lowered now (`Text`: its objects' C and names, and its
+         entry); with the functions of other units it calls and the
+         instances it requests *)
+      let lowered = ref 0 in
+      let parse lines =
+        List.fold_right
+          (fun l (calls, reqs) ->
+            if String.starts_with ~prefix:"c " l then (String.sub l 2 (String.length l - 2) :: calls, reqs)
+            else if String.starts_with ~prefix:"i " l then (calls, (Marshal.from_string (unhex (String.sub l 2 (String.length l - 2))) 0 : string * string * (string * Types.ty) list) :: reqs)
+            else (calls, reqs))
+          lines ([], [])
+      in
+      let entry_line t objs calls reqs =
+        String.concat "\n"
+          (((if t then "tls " else "- ") ^ String.concat " " objs)
+           :: List.map (fun c -> "c " ^ c) calls
+           @ List.map (fun r -> "i " ^ hex (Marshal.to_string (r : string * string * (string * Types.ty) list) [])) reqs)
+      in
+      let from_entry entry =
+        match read entry with
+        | Some (first :: rest) -> (
+          match String.split_on_char ' ' first with
+          | t :: objs when objs <> [] && List.for_all have objs ->
+            let calls, reqs = parse rest in
+            Some (`Have (List.map (Filename.concat dir) objs, t = "tls"), calls, reqs)
+          | _ -> None)
+        | _ -> None
+      in
+      let unit_of u roots =
+        let srcs = List.map (fun f -> f ^ "\000" ^ Option.value (Source.text f) ~default:"") (own u) in
+        let k1 = cache_key (String.concat "\000" ((u :: context :: srcs) @ ("roots" :: Option.value roots ~default:[]))) [ "unit" ] in
+        let entry = Filename.concat udir k1 in
+        match from_entry entry with
+        | Some r -> r
+        | None ->
+          incr lowered;
+          let c, calls, reqs = unit_c ~tests:(tests && u = "") ?roots items u in
+          let c, t = ready c in
+          let text = decls ^ c in
+          let k2 = cache_key text (obj_argv "unit.c" "unit.o") ^ ".o" in
+          (`Text ([ (text, k2) ], t, entry, entry_line t [ k2 ] calls reqs), calls, reqs)
+      in
+      (* the shared part: every instance the units request, and what those
+         reach, split into pieces (a program's json codecs can be most of
+         its C) *)
+      let part_of reqs =
+        let keys = List.map (fun (k, _, _) -> k) reqs in
+        let k1 = cache_key (String.concat "\000" ("part" :: context :: keys)) [ "part" ] in
+        let entry = Filename.concat udir ("part-" ^ k1) in
+        match from_entry entry with
+        | Some (r, calls, _) -> (r, calls)
+        | None ->
+          incr lowered;
+          let c, calls, _ = unit_c ~part:reqs items "" in
+          let c, t = ready c in
+          let keep = List.map part_c_name reqs in
+          let pieces = match split_program ~most:dev_piece_lines ~keep c with Some (_, ps) -> ps | None -> raise Fallback in
+          let pieces = List.map (fun p -> let text = decls ^ p in (text, cache_key text (obj_argv "unit.c" "unit.o") ^ ".o")) pieces in
+          (`Text (pieces, t, entry, entry_line t (List.map snd pieces) calls []), calls)
+      in
+      (* the program's units, then the standard library's, by their roots *)
+      let done_ = Hashtbl.create 64 in
+      let wanted : (string, (string, unit) Hashtbl.t) Hashtbl.t = Hashtbl.create 16 in
+      let want calls =
+        List.iter
+          (fun n ->
+            let v = unit_name n in
+            if std v then begin
+              let t = match Hashtbl.find_opt wanted v with Some t -> t | None -> let t = Hashtbl.create 16 in Hashtbl.replace wanted v t; t in
+              Hashtbl.replace t n ()
+            end)
+          calls
+      in
+      List.iter
+        (fun u -> if not (std u) then begin let r, calls, reqs = unit_of u None in Hashtbl.replace done_ u (r, [], reqs); want calls end)
+        units;
+      let part = ref None in
+      let rec settle () =
+        let next =
+          Hashtbl.fold
+            (fun v t acc ->
+              let roots = List.sort compare (Hashtbl.fold (fun n () acc -> n :: acc) t []) in
+              match Hashtbl.find_opt done_ v with Some (_, rs, _) when rs = roots -> acc | _ -> (v, roots) :: acc)
+            wanted []
+        in
+        if next <> [] then begin
+          List.iter (fun (v, roots) -> let r, calls, reqs = unit_of v (Some roots) in Hashtbl.replace done_ v (r, roots, reqs); want calls) (List.sort compare next);
+          settle ()
+        end
+        else begin
+          (* the part, by every request; its calls may want more of a library *)
+          let reqs = Hashtbl.create 256 in
+          Hashtbl.iter (fun _ (_, _, rs) -> List.iter (fun ((k, _, _) as r) -> Hashtbl.replace reqs k r) rs) done_;
+          let reqs = List.sort compare (Hashtbl.fold (fun _ r acc -> r :: acc) reqs []) in
+          let keys = List.map (fun (k, _, _) -> k) reqs in
+          match !part with
+          | Some (ks, _) when ks = keys -> ()
+          | _ when reqs = [] -> part := None
+          | _ ->
+            let r, calls = part_of reqs in
+            part := Some (keys, r);
+            want calls;
+            settle ()
+        end
+      in
+      settle ();
+      let plan = List.sort compare (Hashtbl.fold (fun u (r, _, _) acc -> (u, r) :: acc) done_ []) in
+      let plan = plan @ (match !part with Some (_, r) -> [ ("part", r) ] | None -> []) in
+      Phase.mark "units: keys and lowering" ~note:(Printf.sprintf "%d units, %d lowered" (List.length plan) !lowered);
+      let made = ref [] and jobs = ref [] and tls = ref false and n = ref 0 in
+      let objs =
+        List.concat_map
+          (fun (_, r) ->
+            match r with
+            | `Have (os, t) -> if t then tls := true; os
+            | `Text (texts, t, entry, line) ->
+              if t then tls := true;
+              let os =
+                List.map
+                  (fun (text, k2) ->
+                    let cached = Filename.concat dir k2 in
+                    if Sys.file_exists cached then (cached, (k2, None))
+                    else begin
+                      incr n;
+                      let f = Filename.concat tmp (Printf.sprintf "unit%d.c" !n) and o = Filename.concat tmp (Printf.sprintf "unit%d.o" !n) in
+                      write_file f text;
+                      jobs := (obj_argv f o, f ^ ".log") :: !jobs;
+                      (cached, (k2, Some o))
+                    end)
+                  texts
+              in
+              made := (entry, line, List.map snd os) :: !made;
+              List.map fst os)
+          plan
+      in
+      let tls = !tls in
+      (* the runtime, compiled once *)
+      let rt_text = object_mode ^ (if tls then tls_defines ^ Tls_text.text else "") ^ Runtime_text.text in
+      let rt_argv c o = object_command ~flags ~cflags:(if tls then Openssl_config.cflags else []) c o in
+      let rt_key = cache_key rt_text (rt_argv "prog.c" "prog.o") ^ ".o" in
+      let rt = Filename.concat dir rt_key in
+      let rt_job = if Sys.file_exists rt then [] else [ (rt_argv (let c = Filename.concat tmp "runtime.c" in write_file c rt_text; c) (Filename.concat tmp "runtime.o"), Filename.concat tmp "runtime.log") ] in
+      match run_all (rt_job @ List.rev !jobs) with
+      | Error _ -> raise Fallback
+      | Ok () ->
+        Phase.mark "units: cc" ~note:(Printf.sprintf "%d compiled" (List.length !jobs));
+        (* into the cache by a rename, so that a build running beside this one never links half an object *)
+        let place o name =
+          let at = Filename.concat dir name in
+          let t = Filename.temp_file ~temp_dir:dir "unit-" ".part" in
+          copy_file o t;
+          Unix.rename t at
+        in
+        if rt_job <> [] then place (Filename.concat tmp "runtime.o") rt_key;
+        List.iter
+          (fun (entry, line, os) ->
+            List.iter (fun (k2, o) -> Option.iter (fun o -> place o k2) o) os;
+            write_file entry line)
+          !made;
+        prune ~ext:".o" dir (max object_keep (2 * List.length objs));
+        prune udir (max 4000 (4 * List.length plan));
+        Some (rt :: objs, if tls then Openssl_config.libs else [])
+    with Fallback | Sys_error _ | Unix.Unix_error _ -> None)
+
+(* A development build made of units. The objects stay in the cache, so on
+   macOS the debug information is read from them where they are, and
+   dsymutil runs only when [dsym]. *)
+let build_units ~flags ?tests ?(dsym = true) (items : Ast.item list) exe : (unit, string) result option =
+  match unit_objects ~flags ?tests items with
+  | None -> None
+  | Some (objs, tls_libs) ->
+    let r = run_cc (link_command ~flags ~libs:(tls_libs @ link_flags (Ffi.libs items)) objs exe) in
+    Phase.mark "units: link";
+    Some (Result.map (fun () -> if dsym then keep_debug_info (Some flags) exe) r)
+
 let build ?flags ?tests items exe =
   let entry = program_entry ~what:"build" ?tests (Option.value flags ~default:[ "-O3" ]) (link_flags (Ffi.libs items)) in
   let early =
@@ -1054,6 +1393,14 @@ let build ?flags ?tests items exe =
   in
   if early then Ok () else
   let kept name = Option.iter (fun e -> write_entry e name) entry in
+  let units =
+    match flags with
+    | Some fs when units_wanted flags -> build_units ~flags:fs ?tests items exe
+    | _ -> None
+  in
+  match units with
+  | Some r -> r
+  | None ->
   match (compile_c ?flags ~libs:(Ffi.libs items) ~kept (c_source ?tests items) exe, Ffi.libs items) with
   | Ok (), _ -> Ok ()
   | Error m, [] -> Error m
@@ -1089,7 +1436,19 @@ let run_build items : (string, string) result =
     match Option.bind entry entry_target with
     | Some d when Sys.file_exists (Filename.concat d "program") -> Ok (Filename.concat d "program")
     | _ ->
-    let key = cache_key (c_source items) (dev_flags @ ("--" :: Ffi.libs items)) ^ ".run" in
+    let libs = Ffi.libs items in
+    (* made of units, a run is kept by its objects, and linking them is all
+       a miss costs; the debug information stays in the cached objects *)
+    let key, make =
+      match if units_wanted (Some dev_flags) then unit_objects ~flags:dev_flags items else None with
+      | Some (objs, tls_libs) ->
+        ( cache_key (String.concat "\000" ("limen units run 1" :: objs)) (dev_flags @ ("--" :: libs)) ^ ".run",
+          fun exe ->
+            let r = run_cc (link_command ~flags:dev_flags ~libs:(tls_libs @ link_flags libs) objs exe) in
+            Phase.mark "units: link";
+            r )
+      | None -> (cache_key (c_source items) (dev_flags @ ("--" :: libs)) ^ ".run", fun exe -> build ~flags:dev_flags items exe)
+    in
     let remember () = Option.iter (fun e -> write_entry e key) entry in
     let d = Filename.concat dir key in
     let exe = Filename.concat d "program" in
@@ -1102,7 +1461,7 @@ let run_build items : (string, string) result =
       match (try mkdir_p dir; Some (Filename.temp_dir ~temp_dir:dir "run-" "") with Sys_error _ | Unix.Unix_error _ -> None) with
       | None -> fresh ()
       | Some tmp -> (
-        match build ~flags:dev_flags items (Filename.concat tmp "program") with
+        match make (Filename.concat tmp "program") with
         | Error _ as e -> (try Caps.remove_tree tmp with Sys_error _ | Unix.Unix_error _ -> ()); e
         | Ok () ->
           (* another run may have put the same build in place first *)
@@ -1123,3 +1482,4 @@ let run_build items : (string, string) result =
 let cc_failed m =
   if mentions m tls_missing then m
   else m ^ "limen: the C compiler failed (this is a bug in limen)\n"
+

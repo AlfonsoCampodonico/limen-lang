@@ -1942,6 +1942,12 @@ and stmt c out ind (s : I.stmt) =
     Buffer.add_string out (line_directive sp ^ "\n");
     if !coverage then line (sprintf "w_cov_[%d] = 1;" (cov_id sp))
 
+(* A development build made of units (Native.build_units): the functions
+   other units call, written without `static`; the C of a unit without
+   `main` has none. *)
+let exported : (string, unit) Hashtbl.t = Hashtbl.create 64
+let unit_mode = ref false
+
 let signature c (f : I.fn) =
   let ps =
     List.map
@@ -1949,7 +1955,7 @@ let signature c (f : I.fn) =
       f.params
   in
   let ps = if f.is_closure then "WClo* self_" :: ps else ps in
-  sprintf "static %s %s(%s)" (ctype c f.ret) f.fname (if ps = [] then "void" else String.concat ", " ps)
+  sprintf "%s%s %s(%s)" (if Hashtbl.mem exported f.fname then "" else "static ") (ctype c f.ret) f.fname (if ps = [] then "void" else String.concat ", " ps)
 
 (* The variables a guard needs volatile (see ctx.vols): those its deferred
    body uses, and those declared outside its guarded statements that those
@@ -2598,7 +2604,7 @@ let program (g : Lower.gctx) (prog : I.program) : string =
   if !profile then List.iteri (fun i (f : I.fn) -> Hashtbl.replace profile_ids f.fname (i + 1)) prog.fns;
   List.iter (fun f -> fn_body c bodies f) prog.fns;
   let protos = Buffer.create 4096 in
-  List.iter (fun (f : I.fn) -> Buffer.add_string protos (signature c f ^ ";\n")) prog.fns;
+  List.iter (fun (f : I.fn) -> Buffer.add_string protos (signature c f ^ ";\n")) (List.rev !Lower.externs @ prog.fns);
   if !coverage then Buffer.add_string protos (sprintf "static unsigned char w_cov_[%d];\n" (max 1 (Hashtbl.length cov_ids)));
   let envs = Buffer.create 4096 in
   List.iter
@@ -2680,7 +2686,7 @@ let program (g : Lower.gctx) (prog : I.program) : string =
            (cname c t) (ctype c t) (ctype c t) (if is_scalar t then "" else sprintf "%s_share(r);" (cname c t))))
     c.task_tys;
   let main = Buffer.create 1024 in
-  let mp s = Buffer.add_string main (s ^ "\n") in
+  let mp s = if not (!unit_mode && prog.main = "" && prog.tests = [] && prog.benches = []) then Buffer.add_string main (s ^ "\n") in
   let rt = prog.main_ret in
   if prog.tests <> [] || prog.benches <> [] then begin
     (* test binary: `PROGRAM N` runs test N (each test in its own process);
@@ -2854,7 +2860,7 @@ let program (g : Lower.gctx) (prog : I.program) : string =
      program with none, every checkpoint is a load of a counter that stays
      0: say so, so the C compiler drops them from loops. *)
   let never_stops =
-    if List.exists (fun part -> contains part "w_group_new_until") program then []
+    if !unit_mode || List.exists (fun part -> contains part "w_group_new_until") program then []
     else [ no_checkpoints ]
   in
   let program = if !Lower.lines then List.map pin_lines program else program in
