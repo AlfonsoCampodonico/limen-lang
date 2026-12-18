@@ -17,13 +17,16 @@ let () =
   let src = In_channel.with_open_bin file In_channel.input_all in
   let items, ds, _ = Modules.load_and_check file src in
   List.iter (fun d -> prerr_string (Diag.render d); prerr_newline ()) (Diag.warnings ds);
+  let count n what = Printf.sprintf "%d %s%s" n what (if n = 1 then "" else "s") in
+  let w = List.length (Diag.warnings ds) in
   match Diag.errors ds with
   | [] ->
+    (* the count of warnings, as `limen build` ends with *)
+    if w > 0 then prerr_endline (count w "warning");
     if List.exists (function Ast.IFn { fn_test = Some _; _ } -> true | _ -> false) items then
       Out_channel.with_open_bin (out ^ ".c") (fun oc -> output_string oc (Native.c_source ~tests:true items))
     else print_endline "no tests"
   | errors ->
     List.iter (fun d -> prerr_string (Diag.render d); prerr_newline ()) errors;
-    let n = List.length errors in
-    Printf.eprintf "%d error%s\n" n (if n = 1 then "" else "s");
+    prerr_endline (count (List.length errors) "error" ^ if w > 0 then ", " ^ count w "warning" else "");
     exit 1

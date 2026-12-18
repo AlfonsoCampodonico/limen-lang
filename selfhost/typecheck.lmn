@@ -617,7 +617,7 @@ fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item], own: List[ast.I
 fn shape_refused(mut st: env.State, n: Str, sp: ast.Span, what: Str, lacks: List[(Str, ast.TyExpr, deriving.Lack)]) {
     match deriving.shape_problem(n, lacks) {
         Some((part, te, lack)) => match lack {
-            deriving.Again(_) => st.report(diag.error("E0132", sp, "`@derive(shape)` on `{n}`: {what} `{part}` holds a `{n}` again").note("a type that holds itself, directly or through other types, has no shape")),
+            deriving.Again(_) => st.report(diag.error("E0132", sp, "`@derive(shape)` on `{n}`: {what} `{part}` holds a `{n}` with other type arguments").note("a type that holds itself has a shape when it holds itself with its own type parameters, as `Tree[T]` holds `List[Tree[T]]`; with others, each level would be a type of its own")),
             _ => {
                 let note = match lack {
                     deriving.Underived(t) => "`{t}` has no `@derive(shape)`",

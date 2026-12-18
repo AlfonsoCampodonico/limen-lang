@@ -4717,8 +4717,8 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
           | `Lacks (what, lacks) -> (
             match Deriving.shape_problem n lacks with
             | Some (part, _, Deriving.Again _) ->
-              err ctx "E0132" sp (sprintf "`@derive(shape)` on `%s`: %s `%s` holds a `%s` again" n what part n)
-                ~notes:[ "a type that holds itself, directly or through other types, has no shape" ]
+              err ctx "E0132" sp (sprintf "`@derive(shape)` on `%s`: %s `%s` holds a `%s` with other type arguments" n what part n)
+                ~notes:[ "a type that holds itself has a shape when it holds itself with its own type parameters, as `Tree[T]` holds `List[Tree[T]]`; with others, each level would be a type of its own" ]
             | Some (part, te, lack) ->
               err ctx "E0132" sp (sprintf "`@derive(shape)` on `%s`: %s `%s` has no shape" n what part)
                 ~notes:

@@ -1,0 +1,7 @@
+# `limen gen` cases (selfhost/check.sh): each schema here and the file
+# `limen gen` writes for it, which main.lmn's tests use.
+[package]
+name = "gen-cases"
+
+[dependencies]
+k8s = { path = "../../../packages/k8s" }
