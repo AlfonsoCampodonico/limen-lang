@@ -19252,6 +19252,16 @@ fn main(root: Root) -> Result[(), Str] {
   ok "pkg-udp" (udp_codes "\"net\"" = [ "E0320"; "E0320" ] && udp_codes "\"listen\"" = [ "E0320" ] && udp_codes "\"net\", \"listen\"" = []) "net: UdpConn; listen: UdpListener, UdpPeer";
   put "app/main.lmn" app;
   ok "pkg-bad-toml" (pkg_codes "[package]\nname = \"app\"\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"disk\"] }\n" = [ "E0321" ]) "bad cap";
+  (* editions (SPEC.md section 20): one this compiler knows, a later year
+     (E0327), or no edition at all (E0321); a dependency's counts too *)
+  let toml extra = "[package]\nname = \"app\"\n" ^ extra ^ "\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"net\"] }\n" in
+  let edition e = pkg_codes (toml (sprintf "edition = \"%s\"\n" e)) in
+  let none = pkg_codes (toml "") in
+  ok "pkg-edition" (edition "2027" = none && edition "2031" = [ "E0327" ] && edition "27" = [ "E0321" ]) (String.concat "," (edition "2027" @ none));
+  put "fetch/limen.toml" "[package]\nname = \"fetch\"\nedition = \"2031\"\n";
+  let dep_newer = edition "2027" in
+  Sys.remove (Filename.concat pdir "fetch/limen.toml");
+  ok "pkg-edition-dep" (dep_newer = [ "E0327" ] && edition "2027" = none) (String.concat "," dep_newer);
   ok "pkg-missing-dir" (pkg_codes "[package]\nname = \"app\"\n[dependencies]\nother = { path = \"../nope\" }\n" = [ "E0401" ]) "fetch not found";
   (* a dependency taking a kube.Client needs only what the client holds
      (net, fs), not the exec and clock of a kubeconfig's exec plugin, which
