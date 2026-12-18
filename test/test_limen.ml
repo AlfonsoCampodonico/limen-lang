@@ -1700,6 +1700,67 @@ fn main(root: Root) {
   errs "simd-float-mod" "fn main(root: Root) {\n    let a: Simd[Float, 2] = splat(1.0)\n    let b = a % a\n}\n" [ "E0201" ];
   says "simd-choose-lanes" "fn main(root: Root) {\n    let a: Simd[Int, 4] = splat(1)\n    let f: Simd[Float, 2] = splat(1.0)\n    let h = a.lt(a).choose(f, f)\n}\n" "E0201" "`choose` picks between two `Simd`s of 4 lanes";
   errs "simd-mixed-lanes" "fn main(root: Root) {\n    let a: Simd[Int32, 4] = splat(1)\n    let b: Simd[Int, 4] = splat(1)\n    let c = a + b\n}\n" [ "E0201" ];
+  (* ---------- operators on a program's own types: their methods ---------- *)
+  out "user-operators" {|struct V {
+    x: Int,
+    y: Int,
+}
+
+fn add(self: V, o: V) -> V {
+    V { x: self.x + o.x, y: self.y + o.y }
+}
+
+fn sub(self: V, o: V) -> V {
+    V { x: self.x - o.x, y: self.y - o.y }
+}
+
+fn mul(self: V, k: Int) -> V {
+    V { x: self.x * k, y: self.y * k }
+}
+
+fn neg(self: V) -> V {
+    V { x: -self.x, y: -self.y }
+}
+
+fn len2(self: V) -> Int {
+    self.x * self.x + self.y * self.y
+}
+
+fn eq(self: V, o: V) -> Bool {
+    self.len2() == o.len2()
+}
+
+fn lt(self: V, o: V) -> Bool {
+    self.len2() < o.len2()
+}
+
+fn noisy(out: Stdout, tag: Str, v: V) -> V {
+    out.print(tag)
+    v
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let a = V { x: 1, y: 2 }
+    let b = V { x: 2, y: 1 }
+    let c = V { x: 3, y: 3 }
+    out.print("{a + b * 2 - -a} {a == b} {a != b} {a < b} {a <= b} {a > b} {a >= b} {[a] == [b]}")
+    out.print("{c > a} {c <= a} {a < c} {a >= c}")
+    out.print("{noisy(out, "l", c) > noisy(out, "r", a)} {noisy(out, "l", a) <= noisy(out, "r", c)}")
+    let n = bigint.from_int(1 << 40)
+    out.print("{(n * n + bigint.one() - n / bigint.from_int(3) % n).to_str()} {(-n).to_str()}")
+    let d = decimal.parse("1.10") ?? decimal.zero()
+    out.print("{(d * d - d + -d).to_str()}")
+}
+
+use bigint
+use decimal
+|}
+    "V { x: 6, y: 6 } true false false true false true false\ntrue false true false\nl\nr\nl\nr\ntrue true\n1208925819614262670830252 -1099511627776\n-0.99\n";
+  says "user-op-impure" "struct C {\n    out: Stdout,\n}\n\nfn add(self: C, o: C) -> C {\n    self\n}\n\nfn main(root: Root) {\n    let c = C { out: root.stdout }\n    let d = c + c\n}\n" "E0119" "is not pure: it holds capability `Stdout`";
+  says "user-op-mut" "struct W {\n    n: Int,\n}\n\nfn lt(mut self: W, o: W) -> Bool {\n    false\n}\n\nfn main(root: Root) {\n    let mut w = W { n: 1 }\n    let b = w > w\n}\n" "E0119" "has a `mut` parameter";
+  says "user-op-shape" "struct W {\n    n: Int,\n}\n\nfn eq(self: W, o: Int) -> Bool {\n    true\n}\n\nfn main(root: Root) {\n    let w = W { n: 1 }\n    let b = w != w\n}\n" "E0119" "does not take another `W` and give a `Bool`";
+  says "user-op-missing" "struct P {\n    n: Int,\n}\n\nfn main(root: Root) {\n    let p = P { n: 1 }\n    let q = p * p\n}\n" "E0201" "`fn mul(self: P, other: P) -> P` gives it `*`";
   says "int-mixed" "fn main(root: Root) {\n    let a: Int8 = 5\n    let n = 3\n    let c = a + n\n}\n" "E0201" "convert it with `.to_int8()`";
   says "int-mixed-signs" "fn f(x: Int16) {}\n\nfn main(root: Root) {\n    let b: UInt16 = 7\n    f(b)\n}\n" "E0201" "convert it with `.to_int16()`";
   says "int-to-int" "fn f(x: Int) {}\n\nfn main(root: Root) {\n    let b: Int32 = 7\n    f(b)\n}\n" "E0201" "convert it with `.to_int()`";
@@ -4145,6 +4206,52 @@ fn main(root: Root) {
     (main_wrap
        "    outer: for i in 0..<4 {\n        for j in 0..<4 {\n            if j == 2 { continue outer }\n            if i == 3 { break outer }\n            out.print(\"{i} {j}\")\n        }\n        out.print(\"never\")\n    }\n    let mut n = 0\n    rows: while n < 10 {\n        n = n + 1\n        defer out.print(\"leave {n}\")\n        cols: for k in [1, 2, 3] {\n            for m in [1, 2] {\n                if k == 2 { continue cols }\n                if n == 2 { continue rows }\n                if n == 3 { break rows }\n                out.print(\"{n} {k} {m}\")\n            }\n        }\n    }\n    out.print(\"done {n}\")")
     "0 0\n0 1\n1 0\n1 1\n2 0\n2 1\n1 1 1\n1 1 2\n1 3 1\n1 3 2\nleave 1\nleave 2\nleave 3\ndone 3\n";
+  (* requires / ensures *)
+  let clamp = "fn clamp(x: Int, lo: Int, hi: Int) -> Int\n    requires lo <= hi\n    ensures lo <= result && result <= hi\n{\n    if x < lo { lo } else if x > hi { hi } else { x }\n}\n" in
+  out "contracts"
+    (clamp ^ "fn bad(x: Int) -> Int\n    ensures result > x\n{\n    x\n}\nfn main(root: Root) {\n    let out = root.stdout\n    out.print(\"{clamp(5, 1, 3)} {clamp(-2, 0, 9)}\")\n    out.print(\"{catch { clamp(1, 5, 3) }}\")\n    out.print(\"{catch { bad(2) }}\")\n    let f = clamp\n    out.print(\"{catch { f(1, 2, 1) }}\")\n}\n")
+    "3 0\nErr(\"requires failed: lo <= hi (lo = 5, hi = 3)\")\nErr(\"ensures failed: result > x (result = 2, x = 2)\")\nErr(\"requires failed: lo <= hi (lo = 2, hi = 1)\")\n";
+  panics "contracts-requires-panic" (clamp ^ "fn main(root: Root) {\n    root.stdout.print(\"{clamp(1, 5, 3)}\")\n}\n") "requires failed: lo <= hi (lo = 5, hi = 3)";
+  panics "contracts-ensures-panic" "fn bad(x: Int) -> Int\n    ensures result > x\n{\n    x\n}\nfn main(root: Root) {\n    root.stdout.print(\"{bad(2)}\")\n}\n" "ensures failed: result > x (result = 2, x = 2)";
+  out "contracts-mut"
+    "struct Buf {\n    items: List[Int],\n}\n\nfn add(mut self: Buf, x: Int)\n    requires x >= 0\n    ensures self.items.len() == old(self.items.len()) + 1\n{\n    self.items.push(x)\n}\n\nfn get[T](xs: List[T], i: Int = 0) -> T\n    requires 0 <= i && i < xs.len()\n{\n    xs[i]\n}\n\nfn bump(mut n: Int, by: Int)\n    ensures n == old(n) + by\n{\n    n = n + by\n}\n\nfn lose(mut xs: List[Int])\n    ensures xs.len() == old(xs.len())\n{\n    let _ = xs.pop()\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    let mut b = Buf { items: [] }\n    b.add(3)\n    b.add(4)\n    out.print(\"{b.items}\")\n    out.print(\"{get([1, 2, 3], 2)} {get([\"a\"])}\")\n    let mut n = 1\n    bump(mut n, 5)\n    out.print(\"{n}\")\n    out.print(\"{catch { get([1], 4) }}\")\n    out.print(\"{catch { let mut c = Buf { items: [] }; c.add(-1) }}\")\n    out.print(\"{catch { let mut xs = [1, 2]; lose(mut xs) }}\")\n}\n"
+    "[3, 4]\n3 a\n6\nErr(\"requires failed: i < xs.len() (i = 4, xs.len() = 1)\")\nErr(\"requires failed: x >= 0 (x = -1)\")\nErr(\"ensures failed: xs.len() == old(xs.len()) (xs.len() = 1, old(xs.len()) = 2)\")\n";
+  out "contracts-facts"
+    "fn get(xs: List[Int], i: Int) -> Int\n    requires 0 <= i && i < xs.len()\n{\n    xs[i]\n}\n\nfn sum(xs: List[Int]) -> Int {\n    let mut t = 0\n    for i in 0..<xs.len() {\n        t = t + get(xs, i)\n    }\n    t\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    let xs = [1, 2, 3]\n    out.print(\"{sum(xs)}\")\n    let mut i = 2\n    if i < xs.len() && i >= 0 {\n        i = 7\n        out.print(\"{catch { get(xs, i) }}\")\n    }\n    out.print(\"{catch { get(xs, 5) }}\")\n}\n"
+    "6\nErr(\"requires failed: i < xs.len() (i = 7, xs.len() = 3)\")\nErr(\"requires failed: i < xs.len() (i = 5, xs.len() = 3)\")\n";
+  out ~modules:[ ("util", "pub fn half(n: Int) -> Int\n    requires n % 2 == 0\n    ensures result * 2 == n\n{\n    n / 2\n}\n\npub struct Stack[T] {\n    pub items: List[T],\n}\n\npub fn pop[T](mut self: Stack[T]) -> T\n    requires self.items.len() > 0\n    ensures self.items.len() == old(self.items.len()) - 1\n{\n    match self.items.pop() {\n        Some(x) => x,\n        None => panic(\"empty\"),\n    }\n}\n") ]
+    "contracts-module"
+    "use util\n\nfn twice(f: fn(Int) -> Int, x: Int) -> Int {\n    f(f(x))\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    out.print(\"{util.half(10)} {twice(util.half, 20)}\")\n    let mut s = util.Stack { items: [1, 2] }\n    out.print(\"{s.pop()} {s.pop()}\")\n    out.print(\"{catch { let mut t = util.Stack { items: [\"x\"] }; let _ = t.pop(); t.pop() }}\")\n    out.print(\"{catch { util.half(3) }}\")\n    let g = |x: Int| util.half(x) + 1\n    out.print(\"{g(8)}\")\n}\n"
+    "5 5\n2 1\nErr(\"requires failed: self.items.len() > 0 (self.items.len() = 0)\")\nErr(\"requires failed: n % 2 == 0 (n % 2 = 1)\")\n5\n";
+  out "contracts-refined"
+    "type Small = Int where 0..<3\ntype Name = Str where len 1..=8\n\nfn get(xs: List[Int], i: Int) -> Int\n    requires 0 <= i && i < 3\n{\n    xs[i]\n}\n\nfn first(s: Str, n: Int) -> Int\n    requires 0 < n && n <= 8\n{\n    n\n}\n\nfn pick(xs: List[Int], i: Small) -> Int {\n    get(xs, i)\n}\n\nfn size(s: Name) -> Int {\n    first(s, s.len())\n}\n\nfn main(root: Root) {\n    root.stdout.print(\"{pick([4, 5, 6], 2)} {size(\"abc\")}\")\n    root.stdout.print(\"{catch { get([1], 7) }}\")\n}\n"
+    "6 3\nErr(\"requires failed: i < 3 (i = 7)\")\n";
+  (* a parameter's refined type shows the callee's `requires`: no check left *)
+  (if selected "contracts-refined-elided" then
+     let src = "type Small = Int where 0..<3\nfn get(xs: List[Int], i: Int) -> Int\n    requires 0 <= i && i < 3\n{\n    xs[i]\n}\nfn pick(xs: List[Int], i: Small) -> Int {\n    get(xs, i)\n}\nfn main(root: Root) {\n    root.stdout.print(\"{pick([4, 5, 6], 2)}\")\n}\n" in
+     let items, ds, _ = compile "contracts-refined-elided" src in
+     if ds <> [] then ok "contracts-refined-elided" false (String.concat ", " (codes ds))
+     else
+       let c = Native.c_source items in
+       (* the body of `pick`, from its definition to the closing brace *)
+       let body =
+         match Interp_util.find_sub c "wf_pick(L_Int* xs_1, int64_t i_2) {" 0 with
+         | Some i -> (match Interp_util.find_sub c "\n}\n" i with Some j -> String.sub c i (j - i) | None -> "")
+         | None -> ""
+       in
+       ok "contracts-refined-elided" (body <> "" && Interp_util.find_sub body "requires" 0 = None && Interp_util.find_sub body "wf_get_post" 0 <> None) body);
+  let contract c = "fn f(x: Int, out: Stdout, g: fn(Int) -> Bool, mut ys: List[Int]) -> Int\n" ^ c ^ "\n{\n    x\n}\nfn main(root: Root) {\n    let mut ys = [1]\n    let _ = f(1, root.stdout, |x| x > 0, mut ys)\n}\n" in
+  errs "contract-capability" (contract "    requires out.print(\"hi\") == ()") [ "E0142" ];
+  says "contract-capability-says" (contract "    requires out.print(\"hi\") == ()") "E0142" "a contract cannot read `out`";
+  errs "contract-fn-param" (contract "    requires g(x)") [ "E0142" ];
+  errs "contract-try" (contract "    ensures result.to_str().parse_int()? > 0") [ "E0142" ];
+  errs "contract-old-requires" (contract "    requires old(ys.len()) > 0") [ "E0143" ];
+  errs "contract-old-not-mut" (contract "    ensures old(x) > 0") [ "E0143" ];
+  errs "contract-old-mut" (contract "    ensures ys.len() >= old(ys.len())") [];
+  errs "contract-not-bool" (contract "    requires x") [ "E0201" ];
+  errs "contract-result-param" "fn f(result: Int) -> Int\n    ensures result > 0\n{\n    result\n}\nfn main(root: Root) {}\n" [ "E0143" ];
+  errs "contract-generator" "fn f(n: Int) -> Iter[Int]\n    requires n > 0\n    ensures true\n{\n    yield n\n}\nfn main(root: Root) {}\n" [ "E0144" ];
+  errs "contract-generator-requires" "fn f(n: Int) -> Iter[Int]\n    requires n > 0\n{\n    yield n\n}\nfn main(root: Root) {\n    for x in f(2) {\n        root.stdout.print(\"{x}\")\n    }\n}\n" [];
   out "default-methods"
     "interface Shape {\n    fn area(self) -> Float\n    fn describe(self) -> Str { \"area {self.area()}\" }\n}\nstruct Sq { s: Float }\nfn area(self: Sq) -> Float { self.s * self.s }\nstruct Odd { s: Float }\nfn area(self: Odd) -> Float { self.s }\nfn describe(self: Odd) -> Str { \"odd\" }\ninterface Counter {\n    fn get(self) -> Int\n    fn set(mut self, n: Int)\n    fn bump(mut self) { self.set(self.get() + 1) }\n}\nstruct T { n: Int }\nfn get(self: T) -> Int { self.n }\nfn set(mut self: T, n: Int) { self.n = n }\nfn show[S: Shape](s: S) -> Str { s.describe() }\nfn twice[C: Counter](mut c: C) { c.bump(); c.bump() }\nfn main(root: Root) {\n    let out = root.stdout\n    out.print(show(Sq { s: 2.0 }))\n    out.print(show(Odd { s: 2.0 }))\n    let d: dyn Shape = Sq { s: 3.0 }\n    out.print(d.describe())\n    let mut t = T { n: 1 }\n    twice(mut t)\n    out.print(\"{t.n}\")\n}\n"
     "area 4.0\nodd\narea 9.0\n3\n";
@@ -17730,6 +17837,14 @@ fn main(root: Root) {
   out "refined-module" ~modules:[ ("net", "pub type Port = Int where 1..=65535\n\npub fn show(p: Port) -> Str {\n    \"port {p}\"\n}\n") ]
     "use net\n\nfn main(root: Root) {\n    let p: net.Port = 22\n    root.stdout.print(net.show(p))\n    match net.Port.from(0) {\n        Ok(q) => root.stdout.print(\"{q}\"),\n        Err(e) => root.stdout.print(e),\n    }\n}\n"
     "port 22\nexpected a whole number from 1 to 65535, found 0\n";
+  (* a literal inside a constructor or a tuple is checked against the
+     refined type expected; a refined type has methods; and a shape *)
+  out "refined-follow"
+    "// Refined types: a literal inside a constructor or a tuple is checked\n// against the refined type expected, a refined type has methods of its\n// own, and a struct holding one has a shape.\nuse shape\n\ntype Port = Int where 1..=65535\ntype Label = Str where len 1..=3\n\nfn privileged(self: Port) -> Bool {\n    self < 1024\n}\n\nfn next(self: Port) -> Option[Port] {\n    Port.from(self + 1).ok()\n}\n\nfn pick() -> Option[Port] {\n    Some(8080)\n}\n\nfn pair() -> (Port, Label) {\n    (9000, \"web\")\n}\n\n@derive(shape, eq, show)\nstruct Svc {\n    name: Label,\n    port: Port,\n    alt: Option[Port],\n    all: List[Port],\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    let a: Option[Port] = Some(80)\n    let b: Result[Port, Str] = Ok(443)\n    let c: List[Option[Port]] = [Some(1), None]\n    out.print(\"{a} {b} {c} {pick()} {pair()}\")\n    let p: Port = 80\n    let q: Port = 65535\n    out.print(\"{p.privileged()} {p.abs()} {p.next()} {q.next()}\")\n    let s: shape.Of[Svc] = shape.of()\n    let v = Svc { name: \"web\", port: 80, alt: Some(8080), all: [1, 2] }\n    out.print(\"{(s.from)((s.to)(v))}\")\n    out.print(\"{(s.from)(shape.Fields([shape.Str(\"web\"), shape.Int(0), shape.Null, shape.Items([])]))}\")\n    out.print(\"{(s.from)(shape.Fields([shape.Str(\"webby\"), shape.Int(1), shape.Null, shape.Items([])]))}\")\n    let ps: shape.Of[Port] = shape.of()\n    out.print(\"{shape.name(ps.ty)} {(ps.from)(shape.Int(70000))}\")\n}\n"
+    "Some(80) Ok(443) [Some(1), None] Some(8080) (9000, \"web\")\ntrue 80 Some(81) None\nOk(Svc { name: \"web\", port: 80, alt: Some(8080), all: [1, 2] })\nErr(\"shape: expected a whole number from 1 to 65535, found 0\")\nErr(\"shape: expected a length from 1 to 3, found 5\")\nInt Err(\"shape: expected a whole number from 1 to 65535, found 70000\")\n";
+  errs "refined-in-constructor" "type Port = Int where 1..=65535\n\nfn pick() -> Option[Port] {\n    Some(0)\n}\n\nfn main() {\n    let a: Option[Port] = Some(70000)\n    let b: Result[Port, Str] = Ok(-1)\n    let c: List[Option[Port]] = [Some(0)]\n    let d: (Port, Str) = (0, \"x\")\n    let n = 5\n    let e: Option[Port] = Some(n)\n}\n" [ "E0140"; "E0140"; "E0140"; "E0140"; "E0140"; "E0201" ];
+  errs "refined-method-base-name" "type Port = Int where 1..=65535\n\nfn abs(self: Port) -> Port {\n    self\n}\n\nfn main() {}\n" [ "E0106" ];
+  errs "refined-method-private" ~modules:[ ("net", "pub type Port = Int where 1..=65535\n\nfn secret(self: Port) -> Int {\n    self * 2\n}\n") ] "use net\n\nfn main(root: Root) {\n    let p: net.Port = 22\n    root.stdout.print(\"{p.secret()}\")\n}\n" [ "E0402" ];
   errs "refined-literal" "type Port = Int where 1..=65535\n\nfn main() {\n    let p: Port = 0\n    let q: Port = -1\n    let r: Port = 65536\n}\n" [ "E0140"; "E0140"; "E0140" ];
   errs "refined-str-literal" "type Label = Str where len 1..=3\n\nfn main() {\n    let a: Label = \"abcd\"\n    let b: Label = \"\"\n    let c: Label = \"abc\"\n}\n" [ "E0140"; "E0140" ];
   errs "refined-list-literal" "type Port = Int where 1..=65535\n\nfn main() {\n    let xs: List[Port] = [1, 0]\n}\n" [ "E0140" ];
@@ -18391,6 +18506,22 @@ fn main(root: Root) {
   out "type-holds-itself-fine"
     "struct S[T] {\n    x: Option[S[Int]],\n    y: T,\n}\n\nenum Sw[A, B] {\n    Nil,\n    Cons(A, Sw[B, A]),\n}\n\nenum Tree[T] {\n    Leaf(T),\n    Node(List[Tree[T]]),\n}\n\nfn depth[A, B](s: Sw[A, B]) -> Int {\n    match s {\n        Nil => 0,\n        Cons(_, rest) => 1 + depth(rest),\n    }\n}\n\nfn main(root: Root) {\n    let s: S[Str] = S { x: Some(S { x: None, y: 2 }), y: \"a\" }\n    let t: Sw[Int, Str] = Cons(1, Cons(\"b\", Cons(3, Nil)))\n    let r: Tree[Int] = Node([Leaf(1), Node([])])\n    let kids = match r {\n        Node(ks) => ks.len(),\n        Leaf(_) => 0,\n    }\n    root.stdout.print(\"{s.y} {depth(t)} {kids}\")\n}\n"
     "a 3 2\n";
+  (* E0118: a generic function that calls itself with type arguments that
+     grow would need a new copy at each level; building one never ended *)
+  says "call-grows" "fn f[T](x: T, n: Int) -> Int {\n    if n == 0 {\n        return 0\n    }\n    f([x], n - 1)\n}\n\nfn main(root: Root) {\n    root.stdout.print(\"{f(1, 3)}\")\n}\n" "E0118"
+    "`f` calls itself with type arguments that grow: it calls `f` with `T` = `List[T]`";
+  says "call-grows-through" "fn a[T](x: T, n: Int) -> Int {\n    if n == 0 { 0 } else { b([x], n - 1) }\n}\n\nfn b[U](y: U, n: Int) -> Int {\n    a(y, n)\n}\n\nfn main() {}\n" "E0118"
+    "`a` calls itself with type arguments that grow: it calls `b` with `U` = `List[T]`, which calls `a` again";
+  errs "call-grows-through-once" "fn a[T](x: T, n: Int) -> Int {\n    if n == 0 { 0 } else { b([x], n - 1) }\n}\n\nfn b[U](y: U, n: Int) -> Int {\n    a(y, n)\n}\n\nfn main() {}\n" [ "E0118" ];
+  says "call-grows-method" "struct Box[T] {\n    v: T,\n}\n\nfn deep[T](self: Box[T], n: Int) -> Int {\n    if n == 0 { 0 } else { Box { v: self }.deep(n - 1) }\n}\n\nfn main() {}\n" "E0118"
+    "`Box.deep` calls itself with type arguments that grow: it calls `Box.deep` with `T` = `Box[T]`";
+  errs "call-grows-value" "fn f[T](x: T, n: Int) -> Int {\n    let g = f\n    if n == 0 { 0 } else { g(Some(x), n - 1) }\n}\n\nfn main() {}\n" [ "E0118" ];
+  errs "call-grows-closure" "fn f[T](x: T, n: Int) -> Int {\n    let k = |y: T| f((y, 1), n - 1)\n    if n == 0 { 0 } else { k(x) }\n}\n\nfn main() {}\n" [ "E0118" ];
+  (* its own parameters, swapped, fixed ones, or growing once without a
+     cycle: a finite set of copies *)
+  out "call-holds-fine"
+    "fn swap[A, B](x: A, y: B, n: Int) -> Int {\n    if n == 0 { 0 } else { 1 + swap(y, x, n - 1) }\n}\n\nfn fixed[T](x: T, n: Int) -> Int {\n    if n == 0 { 0 } else { 1 + fixed(1, n - 1) }\n}\n\nfn once[T](x: T) -> Int {\n    leaf([x, x])\n}\n\nfn leaf[T](xs: List[T]) -> Int {\n    xs.len()\n}\n\nfn main(root: Root) {\n    root.stdout.print(\"{swap(1, \"a\", 3)} {fixed(\"b\", 2)} {once(true)}\")\n}\n"
+    "3 2 2\n";
   out "struct-recursive-indirect"
     ("struct Node {\n    v: Int,\n    next: Option[Node],\n}\n\nstruct Tree {\n    v: Int,\n    kids: List[Tree],\n}\n\n"
      ^ "fn sum(t: Tree) -> Int {\n    t.kids.fold(t.v, |a, k| a + sum(k))\n}\n\n"

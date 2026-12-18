@@ -460,10 +460,11 @@ decided, and built, before it, though none breaks a program written today:
   `Port.from(n) -> Result[Port, Str]`, and `json`, `yaml` and `toml`
   check what they decode. A failed check is an error value, never a
   panic; the checker does not reason about arithmetic or narrow after an
-  `if` (SPEC.md section 4). Still open: `Str` patterns, methods on a
-  refined type, `@derive(shape)` of a struct holding one, command-line
-  flags, and the standard library's own signatures (ports, sizes,
-  timeouts), which is why this is in 1.0.
+  `if` (SPEC.md section 4). A refined type has methods of its own, a
+  struct holding one has a shape, and a literal inside a constructor
+  (`Some(80)` as an `Option[Port]`) is checked too. Still open: `Str`
+  patterns, command-line flags, and the standard library's own
+  signatures (ports, sizes, timeouts), which is why this is in 1.0.
 - Formatting inside interpolation (done): `"{total:.2}"`, `"{n:>8}"`,
   `"{id:x}"`, `"{n:,}"`, `"{r:.1%}"`, checked against the value's type at
   compile time (E0150). In 1.0 because it fixes what `:` means inside a
@@ -660,7 +661,14 @@ of it breaks code, so it can land in a 1.x.
   `-`, `==`, `<`), each the call of a method with a fixed name (`add`,
   `sub`, `mul`, `div`, `rem`, `neg`, `eq`, `lt`), and only when that
   method is pure, so `a + b` can never use a capability. No new symbols.
-  Not built yet.
+  Done: `a + b` is `a.add(b)`, `-a` is `a.neg()`, `!=` is `!a.eq(b)`, and
+  `>`, `<=` and `>=` go through `lt` (`b.lt(a)` with `a` still evaluated
+  first); a method of the wrong shape, or one that is not pure (it takes a
+  capability, a function, a channel or a `mut` parameter, or has an
+  interface bound), is E0119 at the operator. `==` and `<` with no method
+  stay structural, and with one, only the value itself uses it: lists,
+  `sort()` and map keys still compare field by field. `bigint` gets
+  `+ - * / %` and `-x`, `decimal` `+ - *` and `-x`.
 - `break` and `continue` out of an outer loop, by a label (done):
   `outer: for ...`, `break outer`, `continue outer`.
 - A command for the whole project. `limen test` takes one file and runs
@@ -693,7 +701,15 @@ of it breaks code, so it can land in a 1.x.
   comparison just made, a refinement type), it drops the check, and the
   bounds check it makes unneeded with it. No proof assistant: a condition
   it cannot show stays a check at run time. The Rattle research language
-  does the same with full proofs; only the light half is taken.
+  does the same with full proofs; only the light half is taken. Done in
+  part: `requires` and `ensures` clauses between the signature and the
+  body, `result` and `old(...)` (on `mut` parameters) in an `ensures`, a
+  catchable panic naming the values (`requires failed: i < xs.len() (i =
+  5, xs.len() = 3)`) at the caller's line or the function's; a direct
+  call drops its `requires` check when an enclosing `if`, a `for i in
+  a..<b`, the caller's own `requires` or a parameter's refined type shows
+  it, and a `requires` drops the bounds checks it covers in the body. Not
+  yet: contracts on interface methods and foreign functions.
 - A quick build and a strict one. `limen build --dev` and `run` skip
   the checks that only find mistakes and change nothing in the program
   (contracts the compiler would try to show, `limen lint`, the
@@ -751,6 +767,60 @@ of it breaks code, so it can land in a 1.x.
   Limen checks about 4 times slower than the OCaml one (0.44 s against
   0.10 s on itself). Only if compile time becomes what holds Limen back:
   it is a rewrite of both compilers' front ends.
+
+## Faster builds
+
+The goal is builds faster than Go's. bench/suite measures Limen, Go and
+Rust building the same programs, and splits Limen's time into the front
+end and the C compiler (bench/suite/RESULTS.md has the numbers). The front
+end is fast: about 1 s for 73,000 lines with the OCaml compiler
+(the compiler written in Limen, which is the one installed, is slower
+there; see the data-oriented compiler above). Nearly all the rest is the
+C compiler, and Go is still about 5x faster on a clean build and 10x faster
+on an incremental one. So the work is in what Limen hands to the C
+compiler, and then in not handing it a C compiler at all for debug builds.
+
+- The list and map functions each type gets are `static inline` (done).
+  They were plain `static`, and gcc at -O0 compiles every one of them in
+  every piece, whether the piece uses it or not (clang skips the unused
+  ones). A 200-module program's dev build on Linux went from 91 s to
+  11 s, with release builds unchanged.
+- Cache the standard library's pieces across programs. A program that
+  uses `http` and `json` compiles them every time, where Go's build
+  cache keeps them. Pieces are already cut by module and cached by their
+  text, so this means the standard library's pieces must not depend on
+  the program around them.
+- Prefer clang for dev builds where both compilers are installed. On
+  Linux it compiles Limen's dev C about 1.6x faster than gcc, and it can
+  use the precompiled header.
+- Smaller dev C. A dev build's C is about twice the size of a release
+  build's (a `#line` for nearly every line, and checks the optimiser
+  would remove), and the size is what the C compiler pays for at -O0.
+- tcc for dev builds, as a stopgap. With a 30-line shim for the GCC
+  builtins it lacks (bench/suite/tcc), TinyCC compiles the 200-module
+  program's dev build in 3.6 s, against 10.7 s with gcc, and the
+  compiler itself in 6 s against 26 s. Its programs run about 1.5x
+  slower than gcc -O0. But a panic that unwinds through
+  tcc-compiled frames can hang or crash the program, so it can't be the
+  default until panics stop depending on unwind tables.
+- A debug backend of our own: machine code for x86-64 and arm64
+  straight from the lowered IR, with no optimisation, for `limen run`,
+  `limen test` and `build --dev`. Release builds stay on C at -O3, which
+  keeps the run-time speed and cross-compilation. Go, Zig and Jai split
+  their builds the same way. Linking the objects stays with the system
+  linker at first. What it takes:
+  - an instruction selector and a simple register allocator (linear scan
+    or none: values live in stack slots, as at -O0) for each target;
+  - the C calling convention for calls into the runtime, which stays C,
+    compiled once and kept in the build cache as it is today;
+  - unwind tables (`.eh_frame` / compact unwind) and `cleanup`-style
+    drops, so panics unwind as they do through C; or panics that don't
+    unwind, which tcc needs too;
+  - DWARF line tables, so debuggers and crash traces still show Limen
+    files and lines, as the `#line` directives do now;
+  - object files (ELF and Mach-O) per module, cached like the pieces are.
+  Do the cheaper steps above first and measure again: if a dev build is
+  then within 2x of Go's, this can wait.
 
 ## After 1.0
 

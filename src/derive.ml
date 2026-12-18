@@ -266,7 +266,7 @@ let rec coders st t : string * string =
       let fn ?(gen = []) name params ret body =
         IFn
           { fn_name = name; fn_span = st.sp; fn_gen = gen; fn_params = params; fn_ret = Some ret; fn_body = body;
-            fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_pub = false; fn_bounds = [];
+            fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_contracts = []; fn_pub = false; fn_bounds = [];
             fn_foreign = None; fn_deprecated = None; fn_convert = None }
       in
       let prm n t = { prm_name = n; prm_span = st.sp; prm_ty = t; prm_default = None; prm_mut = false } in
@@ -614,7 +614,7 @@ let row_coders st t : string * string =
       let fn name params ret body =
         IFn
           { fn_name = name; fn_span = st.sp; fn_gen = []; fn_params = params; fn_ret = Some ret; fn_body = body;
-            fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_pub = false; fn_bounds = [];
+            fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_contracts = []; fn_pub = false; fn_bounds = [];
             fn_foreign = None; fn_deprecated = None; fn_convert = None }
       in
       let prm n t = { prm_name = n; prm_span = st.sp; prm_ty = t; prm_default = None; prm_mut = false } in
@@ -846,7 +846,7 @@ let rec proto_coders st t : string * string * int =
       let fn name params ret body =
         IFn
           { fn_name = name; fn_span = st.sp; fn_gen = []; fn_params = params; fn_ret = Some ret; fn_body = body;
-            fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_pub = false; fn_bounds = [];
+            fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_contracts = []; fn_pub = false; fn_bounds = [];
             fn_foreign = None; fn_deprecated = None; fn_convert = None }
       in
       let prm n t = { prm_name = n; prm_span = st.sp; prm_ty = t; prm_default = None; prm_mut = false } in
@@ -1281,7 +1281,7 @@ let expand ?json ?yaml ?toml ?(rows = []) ?proto ?grpc ?shape ?(convs = Hashtbl.
     let fn_item w sp params ret body =
       IFn
         { fn_name = w; fn_span = sp; fn_gen = []; fn_params = params; fn_ret = Some ret; fn_body = body;
-          fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_pub = false; fn_bounds = [];
+          fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_contracts = []; fn_pub = false; fn_bounds = [];
           fn_foreign = None; fn_deprecated = None; fn_convert = None }
     in
     (* the type a use converts, [t] when given or the use's one type

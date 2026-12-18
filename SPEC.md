@@ -174,6 +174,7 @@ fn swap[A, B](p: Pair[A, B]) -> Pair[B, A] {
 - A function with `mut` parameters is a value like any other, of a function type that marks them: `let g = roll` has type `fn(mut Int) -> Int` and is called `g(mut seed)`, and a parameter `f: fn(mut Acc, Int)` is called `f(mut acc, x)`, by the rules above. `fn(mut Int) -> Int` and `fn(Int) -> Int` are different types, and neither converts to the other (E0201). A type parameter is never `mut`, so `xs.map(roll)` is E0201: `fn(mut Int) -> Int` is not `fn(T) -> U`. A method declared `mut self` can only be called, never used as a value (E0215), like `push` and `remove`: `let f = buf.add` would hold a copy of `buf` and change only that. Call it where it is needed, or wrap the call in a closure that takes the value as `mut`: `|mut b: Buf, x: Int| b.add(x)`.
 - The body's last expression, without `;`, is the return value. `return e` returns early.
 - Generic parameters go in `[...]` after the name. They are instantiated at each use and are never written at call sites: `swap(p)`.
+- A generic function is compiled once for each list of type arguments it is used with, so a generic function that calls itself, directly or through other generic functions, does so with its own type parameters, swapped ones or fixed ones: `walk(rest)`, `swap(y, x)`, `f(1)`. One whose type arguments grow at each call, `fn f[T](x: T, n: Int)` calling `f([x], n - 1)`, or `f[T]` calling `g(Some(x))` that calls `f` back, is E0118: an `f[Int]` calls an `f[List[Int]]`, which calls an `f[List[List[Int]]]`, a new copy at each level. The error is on the first such call in the function. Calling another function once with a type that grows, `leaf([x])`, is fine.
 - A type parameter written as an array's size stands for a length, inferred at each call: `fn sum[N](xs: Array[Int, N]) -> Int` takes an array of any length, and `fn first[T, N](xs: Array[T, N]) -> T` any element type too. Inside, `xs.len()` is that length. The function is compiled once per length used, like the rest of generics. A parameter cannot be both a length and a type (E0102), and it is not a value: use `xs.len()`.
 - Struct fields and enum payloads can hold capabilities: `struct Client { net: Net, base: Str }`. The authority a type holds through its fields is tracked wherever the type goes (section 9). They can hold functions too: `struct Handlers { on_get: fn(Str) -> Str }`. A function stored in a field is called with brackets, `(h.on_get)("/")`, because `h.on_get("/")` is a method call (E0105). A struct may have a field and a method of the same name: `(h.f)(x)` calls the field, `h.f(x)` the method, and `h.f` as a value is the field. A type holding a function, directly or through its fields, follows the rules for functions: it cannot become `dyn`, be a map key or be compared with `==`, and a function taking one runs callbacks (section 9). They cannot hold a channel, `Atomic` or `Shared` (E0305), which could carry shared state out of sight, however deep: not in a `List[Chan[Int]]` field either. A type argument of a generic struct or enum is what its fields hold, so the same rule applies to it wherever the type is written (`fn f(b: Box[Atomic])`), made (`Box { item: atomic(0) }`, a variant constructor) or returned by a generic function with this use's type arguments (`wrap(atomic(0))` where `fn wrap[T](x: T) -> Box[T]`). `Option`, `Result`, tuples, lists and maps hold values, so `Some(atomic(0))` and `[|| 1]` are fine.
 - Defining the same type, function, field or variant twice is error E0106.
@@ -181,6 +182,31 @@ fn swap[A, B](p: Pair[A, B]) -> Pair[B, A] {
 - A struct field can name its key outside Limen, for `json`, `yaml` and `sql` (section 19), with the `@key` attribute: `current_context: Str @key("current-context")`. The conversions read and write the field by its key, and their errors name it ("`current-context` is missing"); everywhere else the field is `current_context`: literals, patterns, field access, printing and `==` use its name. A field without a key is its own key, so two fields with one key, `a: Int @key("b"), b: Int`, are E0124 ("fields `a` and `b` both have the key `b`"). The old form, `current_context: Str as "current-context"` after the type on the field's line, is no longer read: it is E0130, with a fix that rewrites it as `@key`, and `limen fmt --write` rewrites every one in a file (on the next line `as` is a field named `as`).
 - Types can be recursive through an enum, a `List` or a `Map`, which hold their contents indirectly: `struct Node { value: Int, next: Option[Node] }`, `enum Tree { Leaf, Node(Tree, Tree) }`, `struct Dir { files: List[Dir] }`. A struct stores its fields inline, so one that contains itself through structs, tuples or arrays alone would be infinitely large (E0114). There is no `box`: those types are the indirection.
 - A struct or enum that holds itself, directly or through other types, holds itself with its own type parameters or with fixed ones: `enum Tree[T] { Leaf(T), Node(List[Tree[T]]) }`, or `S[T]` holding `Option[S[Int]]`. One whose type arguments grow at each level, `enum Nested[T] { Leaf(T), More(Option[Nested[List[T]]]) }`, or `A[T]` holding `B[T]` that holds `A[List[T]]`, is E0117: a `Nested[Int]` holds a `Nested[List[Int]]`, which holds a `Nested[List[List[Int]]]`, a new type at each level, and the compiler makes code for each type it uses. The error is on the field or variant whose arguments grow.
+
+### Contracts
+
+A function can say what it needs and what it promises, between its signature and its body: `requires c` and `ensures c`, each followed by a condition, a `Bool`, one a line, as many as needed, in any order. The body's `{` then goes on a line of its own.
+
+```
+fn clamp(x: Int, lo: Int, hi: Int) -> Int
+    requires lo <= hi
+    ensures lo <= result && result <= hi
+{
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn push_all(mut xs: List[Int], ys: List[Int])
+    ensures xs.len() == old(xs.len()) + ys.len()
+{
+    for y in ys { xs.push(y) }
+}
+```
+
+- A `requires` reads the parameters and is checked when the function is called, before its body. An `ensures` reads the parameters, `result`, the value returned, and `old(e)`, which is `e` as it was on entry; it is checked when the function returns, however it returns. `requires` and `ensures` are words only here, so they stay usable as names.
+- A condition only computes. It may use operators, fields, built-in methods, closures and calls of functions, and read the parameters, but not one that holds a capability, a function or a channel, and it may not use `?`, pass a `mut` place or start tasks (E0142). So a check never acts on the world, and a program that holds its contracts behaves the same without them.
+- Values are copies (section 8), so only a `mut` parameter can differ on return from what it was on entry: `old(e)` must read one, and appears only in an `ensures`, not inside another `old` (E0143). A function with an `ensures` cannot have a parameter named `result` (E0143), and a generator cannot have one (E0144): its values come after the call has returned.
+- A condition that does not hold is a mistake in the program, not an error to handle, so it panics, as `assert` does, and `catch` sees it. The message names the condition and the values it compared: `requires failed: i < xs.len() (i = 5, xs.len() = 3)`. A failed `requires` is reported at the call, which broke it; a failed `ensures` at the function, which did. A condition is checked one `&&` part at a time, left to right, and the message names the part that failed. A call through a function value or an interface checks the `requires` on entry instead, and reports it at the function; so does a call of a function with a `mut` parameter.
+- The checks are always made, in every build. There is no proof assistant: where the compiler can show a `requires` holds from simple facts it drops its check, and otherwise the check stays. The facts are comparisons, between variables, their fields, the lengths of lists, strings, maps and arrays, and integer literals: the `requires` of the function being compiled, the range of each parameter whose type is refined (`i: Small`, with `type Small = Int where 0..<3`, gives `0 <= i` and `i <= 2`; a `len` refinement says it of `s.len()`), the condition of an `if` in its `then` branch, and `lo <= i` and `i < hi` in the body of `for i in lo..<hi`, each until something changes a variable it reads. A condition is shown when each of its `&&` parts is such a comparison and a fact states it, as strongly or more (`i < n` shows `i <= n`), or it compares literals, or says a length is at least 0. So `get(xs, i)` checks nothing inside `for i in 0..<xs.len()` or `if i < xs.len()`, nor when it is `get(xs, 2)` and the `requires` is `i >= 0`. Inside the body, the same facts drop the bounds check of `xs[i]`: `requires 0 <= i && i < xs.len()` makes `xs[i]` read without one.
 
 ### Attributes
 
@@ -285,12 +311,14 @@ type Label = Str where len 1..=63
 
 - The base is `Int`, a fixed-size integer type (`Int8` ... `UInt64`), or `Str`. An integer type is refined by its value, and `Str` by its length, written `len` (counted in bytes, as `len()` counts them). Anything else is E0141: another base, type parameters, `len` on an integer type or none on `Str`.
 - The range is `lo..=hi` (both ends included), `lo..<hi` (`hi` left out), `lo..` or `..=hi` and `..<hi` (open at one end); `..` with no end is a parse error (E0003). It must hold at least one value, and sit within the base type (`UInt8 where 0..=300` is E0141). `..=` is written only here.
-- **Literals are checked where they are written.** An integer literal, a negated one, or for `len` a plain string literal, given where a refined type is expected (a `let` with that type, an argument, a field, a function's result, an item of a `List` or array literal, a `match` arm's value) must be in range, or it is E0140: "0 is not a `Port`, which holds 1 to 65535".
+- **Literals are checked where they are written.** An integer literal, a negated one, or for `len` a plain string literal, given where a refined type is expected (a `let` with that type, an argument, a field, a function's result, an item of a `List` or array literal, a `match` arm's value, or inside any of these where the type expected holds the refined one: `Some(80)` as an `Option[Port]`, `Ok(443)` as a `Result[Port, E]`, `(80, "web")` as a `(Port, Str)`) must be in range, or it is E0140: "0 is not a `Port`, which holds 1 to 65535".
 - **Any other value is checked when the program runs**, by `Port.from(v)`, which takes a value of the base type and returns `Result[Port, Str]`: `Port.from(70000)` is `Err("expected a whole number from 1 to 65535, found 70000")`. Handle it with `?`, `??` or `match` as any `Result`; a failed check is never a panic. A value of the base type where a `Port` is expected is E0201, with a note that says to check it with `Port.from(v)`. Another module writes `net.Port.from(v)`. `from` is the only function on the type itself (E0108 for others).
 - **A refined value is a value of its base** at the top level: a `Port` can be passed, returned or bound where an `Int` is expected, compared with an `Int`, printed, and its base type's methods called on it. Arithmetic on it gives the base, so `p + 1` is an `Int`, and the checker does not narrow a value after an `if`: to get a `Port` back, check it with `Port.from`. Inside a container it is not widened: a `List[Port]` is not a `List[Int]` (E0201); map it to change it.
 - `json`, `yaml` and `toml` (section 19) check a refined value as they decode it, at any depth: a field, a list's item, an `Option`. A value out of range fails the decode with the same message, naming its place ("`port`: expected a whole number from 1 to 65535, found 0", "`ports[1]`: ..."). Encoding writes the base value. `sql` binds it as its base and checks it as it reads a row.
 - At run time a refined value is its base value: it costs nothing to carry. In patterns, a refined value matches the base's literals (`match p { 22 => ..., _ => ... }`).
-- `pub type` exports it, like an alias. A refined type has no methods of its own, and no `shape` yet.
+- `pub type` exports it, like an alias.
+- **Methods.** `fn privileged(self: Port) -> Bool` is a method of `Port`, as on a struct: declared in the type's module, `pub` to call it from another (E0402 otherwise). A refined value has its base's methods too, so a method cannot take one of their names (E0106: "`Port` already has a method `abs`, from its base `Int`"). A method of the base is not one of the refined type's: inside it, `self + 1` is an `Int`, and `Port.from` makes a `Port` again.
+- **Shape.** A struct or enum holding a refined value can `@derive(shape)` (section 19, `shape`): the refined value is described as its base, taken apart as its base's value, and checked as it is built, so a value out of range does not fit ("shape: expected a whole number from 1 to 65535, found 0"). `shape.of()` gives the shape of a refined type itself as well.
 
 ### Methods
 
@@ -315,6 +343,7 @@ let p = a.add(b).add(c)
 
 - `self` must be the first parameter, and its type a struct or enum declared in the program, generic or not, or one of the built-in types below (E0110).
 - A file can add methods to `Int`, `Float`, `Bool`, `Str`, `Bytes`, `List[T]`, `Map[K, V]`, `Option[T]`, `Result[T, E]` and `IoError`: `fn shout(self: Str) -> Str { self.to_upper() + "!" }` makes `"hi".shout()` work **in that file only**. Built-in types belong to no module, so this keeps two modules' helpers from clashing; such a method cannot be `pub` (E0110), and it cannot reuse the name of a built-in method (E0106). Export a plain function to share it. Methods added this way do not count toward interfaces, and capabilities, channels and arrays cannot get methods.
+- A method named for an operator, `add`, `sub`, `mul`, `div`, `rem`, `neg`, `eq` or `lt`, is also called by that operator when it has the operator's shape and is pure: `p + q` is `p.add(q)` (section 5).
 - A method is only called with a dot: `p.add(q)`, never `add(p, q)`. Its name does not clash with a plain function or with methods of other types, so `fn area(self: Circle)` and `fn area(self: Rect)` can both exist.
 - Methods take `self` by value like any parameter; to "change" a value, return the new one, or declare it `mut self`. `fn add(mut self: Buf, x: Int) { self.items.push(x) }` changes the value it is called on, which must be a `mut` place, as for `push`: `buf.add(1)`, with no marker on the receiver. The receiver counts as a `mut` argument of the call (E0214). Such a method satisfies an interface method declared `mut self`, and no other: the `mut` markers of a method and of the interface's method must be the same, `self` included (E0111, Interfaces below).
 - A method without the call is a value: `p.add` is a function that calls `add` on `p`, the same as `|q| p.add(q)`. Like a closure, it holds a copy of `p` taken when `p.add` is evaluated, so `[a, b].map(origin.add)` works and later changes to `p` do not reach it. This works for every method that can be called with a dot: user methods, `dyn` and interface-bounded methods, and built-in ones (`let say = out.print`), except `push`, `truncate`, `pop`, `remove` and methods declared `mut self`, which change their receiver (E0215). A method whose other parameters are `mut` is a value of a type that marks them: for `fn count(self: Buf, mut n: Int) -> Int`, `b.count` has type `fn(mut Int) -> Int`. (It is `p.add`, as in Go and Swift, and not `Point.add`: the value already knows its type, and `Name.x` is taken by enum variants and modules.)
@@ -606,6 +635,38 @@ The bitwise operators bind as in Go: `|` and `^` with `+`, `&` and the shifts wi
 Both operands must have the same type. The **ordered** types are the integer types, `Float`, `Float32`, `Str` and `Bytes` (byte order), `Bool` (`false` first), `()`, and lists, arrays, tuples, structs and enums whose items are ordered. Those compare item by item: lists and arrays lexicographically (a prefix comes first), tuples and structs field by field in declaration order, enums by variant in declaration order and then by payload, so `None` sorts after every `Some`. Maps, functions, capabilities, channels, `dyn` values and type parameters have no order (E0201), unless the type parameter has the bound `Ordered` or `Key` (section 4). On `Int`, `/` truncates toward zero, `%` takes the sign of the dividend, and division or remainder by zero panics. On `Float` and `Float32`, comparisons follow IEEE, so NaN is unequal to everything, and division by zero gives infinity. Inside a list, tuple, struct or enum, and in `sort()`, floats use a total order with NaN first, so sorting never misbehaves.
 
 On a `Simd[T, N]`, `+`, `-`, `*` and `/` take number lanes, `%`, `<<` and `>>` integer lanes, and `&`, `|` and `^` integer or `Bool` lanes; `-x` takes the lanes `-x` takes, and `~x` integer lanes. Each works lane by lane, giving lane `i` what the scalar operator gives lane `i` of each operand, so a division by zero in any lane panics, as for the scalar. The right operand may be a scalar of the lane type, which goes in every lane: `v * 2.0`, `bytes >> 4`. `==` and `!=` compare every lane and give one `Bool`. `<`, `<=`, `>` and `>=` are refused (E0201), because a vector has no single order: the methods `lt`, `le`, `gt` and `ge` compare lane by lane and give a `Simd[Bool, N]`, a mask (section 11).
+
+### Operators on a program's own types
+
+A struct or enum the program declares gets an operator by having the method it calls. The set is fixed, and no other symbol can be given a meaning:
+
+| Operator | Calls |
+| --- | --- |
+| `a + b`, `a - b`, `a * b`, `a / b`, `a % b` | `a.add(b)`, `a.sub(b)`, `a.mul(b)`, `a.div(b)`, `a.rem(b)` |
+| `-a` | `a.neg()` |
+| `a == b`, `a != b` | `a.eq(b)`, `!a.eq(b)` |
+| `a < b`, `a >= b` | `a.lt(b)`, `!a.lt(b)` |
+| `a > b`, `a <= b` | `b.lt(a)`, `!b.lt(a)`, with `a` still evaluated first |
+
+```
+struct Vec2 {
+    x: Float,
+    y: Float,
+}
+
+fn add(self: Vec2, o: Vec2) -> Vec2 { Vec2 { x: self.x + o.x, y: self.y + o.y } }
+fn mul(self: Vec2, k: Float) -> Vec2 { Vec2 { x: self.x * k, y: self.y * k } }
+fn neg(self: Vec2) -> Vec2 { Vec2 { x: -self.x, y: -self.y } }
+
+let p = -a + b * 2.0            // a.neg().add(b.mul(2.0))
+```
+
+- The operator is the method call, nothing more: the left operand is the receiver, so the type is known from it (`2.0 * v` is a `Float` times a `Vec2`, refused), and everything about the call (privacy, E0402; deprecation, W0003) is the method's.
+- The method has the operator's shape (E0119): `add`, `sub`, `mul`, `div` and `rem` take one value besides `self`, of any type, and give any type, so `v * 2.0` and `money / 3` can be written; `neg` takes none; `eq` and `lt` take another value of the same type and give a `Bool`.
+- The method must be **pure** (section 9), so `a + b` can never use a capability (E0119): no parameter is `mut`, nothing it takes, the operands included, holds a capability, a function, a channel, an `Atomic` or a `Shared`, and its type parameters have no bounds but `Ordered` and `Key`, whose methods it could otherwise call.
+- A type without the method has no operator: `+` on a struct with no `add` is E0201, which names the method to write. `==` and `<` are the exception, as structs and enums already compare field by field (section 5, above); a type with `eq` or `lt` compares with its own method instead, and only where it is the operand itself: `==` on a list, a tuple or a struct holding it, `sort()`, `min()`, `distinct()`, `contains()`, map keys and the bounds `Ordered` and `Key` still compare field by field. A type that wants one order everywhere writes its fields so that order is the right one, as `bigint` and `decimal` do.
+- A type parameter has no operators of this kind, even with a bound whose interface declares `add`: in `fn sum[T: Add](xs: List[T])`, write `x.add(y)`.
+- The built-in types keep their operators: a method a file adds to `Int` or `Str` (section 4) never changes what `+` does, and a `Simd`'s operators are its own (above). A refined type (section 4) has no methods, so its operators are its base's.
 
 ### Literals and constructors
 
@@ -2053,6 +2114,8 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0114 | a struct that contains itself by value |
 | E0115 | `return`, `?`, `break` or `continue` that would leave a `defer` body |
 | E0117 | a struct or enum that holds itself with type arguments that grow at each level (`Nested[T]` holding `Nested[List[T]]`) |
+| E0118 | a generic function that calls itself with type arguments that grow at each call (`f[T]` calling `f([x])`) |
+| E0119 | an operator on a program's own type whose method has the wrong shape or is not pure (section 5) |
 | E0120 | an ambiguous name promoted from two embedded structs at the same depth |
 | E0121 | embedding something that is not a struct |
 | E0122 | a named argument that names no parameter, names one twice, comes before a positional argument, or is given to a callee without parameter names |
@@ -2070,6 +2133,9 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0134 | a `yield` where no generator can take it (a function that does not return `Iter[T]`, a closure, a `defer` body, a `group`, after a `defer`), `return value` in a generator, or a generator with a `mut` parameter |
 | E0140 | a literal outside the range of the refined type expected where it is written (`let p: Port = 0`) |
 | E0141 | a refined type that is not one: a base other than `Int`, a fixed-size integer type or `Str`, type parameters, `len` on an integer or none on a `Str`, an empty range, or one outside the base type |
+| E0142 | a contract's condition that does more than compute: it reads a parameter holding a capability, a function or a channel, or uses `?`, a `mut` place or tasks |
+| E0143 | `old(...)` outside an `ensures`, nested, or reading no `mut` parameter; a parameter named `result` in a function with an `ensures` |
+| E0144 | an `ensures` on a generator |
 | E0150 | a format spec in an interpolation that does not parse, or asks the value for what its type does not have (`{n:.2}` on an `Int`, `{s:x}` on a `Str`) |
 | E0151 | a value in a tagged string that the tag does not take and that cannot be lifted into the type it takes, or a tag whose value type is not known |
 | E0201 | type mismatch |
@@ -2148,7 +2214,7 @@ foreign    = "foreign" STRING "{" { { attr } [ "pub" ] [ "blocking" ] "fn" IDENT
 interface  = "interface" IDENT [ generics ] "{" { "fn" IDENT "(" [ "mut" ] "self" { "," fnparam } ")" [ "->" type ] ( "," | NL ) } "}" ;
 test       = "test" STRING [ "(" [ tparams ] ")" ] [ "for" ( IDENT | tuplepat ) "in" "[" expr { "," expr } [ "," ] "]" ] block ;
 bench      = "bench" STRING [ "(" [ params ] ")" ] block ;
-fn         = "fn" IDENT [ bgenerics ] "(" [ fnparams ] ")" [ "->" type ] block ;
+fn         = "fn" IDENT [ bgenerics ] "(" [ fnparams ] ")" [ "->" type ] { ( "requires" | "ensures" ) expr_ns } block ;
 bgenerics  = "[" IDENT [ ":" bound { "+" bound } ] { "," IDENT [ ":" bound { "+" bound } ] } "]" ;
 bound      = IDENT [ "." IDENT ] [ "[" typearg { "," typearg } "]" ] ;   (* an interface, with its arguments *)
 generics   = "[" IDENT { "," IDENT } "]" ;
@@ -3618,7 +3684,7 @@ fn main(root: Root) {
 
 ### bigint
 
-Integers of any size. An `Int` wraps at 64 bits (section 3); a `BigInt` grows instead. Limen has no operators for library types and no interface that `+` goes through, so arithmetic is methods, `a.add(b)`; comparison is not. A number has exactly one representation, written so that the order of its fields is the order of the numbers, so `==`, `!=`, `<`, `sort()`, `min()`, `distinct()` and map keys all go by value, as for an `Int`: a `BigInt` is plain data, and satisfies `Ordered` and `Key`.
+Integers of any size. An `Int` wraps at 64 bits (section 3); a `BigInt` grows instead. Arithmetic is methods, `a.add(b)`, and the operators call them (section 5): `a + b * c`, `-a`, `a / b`, `a % b`. Comparison is not a method. A number has exactly one representation, written so that the order of its fields is the order of the numbers, so `==`, `!=`, `<`, `sort()`, `min()`, `distinct()` and map keys all go by value, as for an `Int`: a `BigInt` is plain data, and satisfies `Ordered` and `Key`.
 
 | Item | Meaning |
 | --- | --- |
@@ -3655,7 +3721,7 @@ Adding, subtracting, comparing, reading and writing take time in proportion to t
 
 Exact decimal numbers, for money and anything else counted in tenths and hundredths. A `Float` holds 0.1 only approximately, so `0.1 + 0.2 == 0.3` is false; a `Decimal` holds the digits themselves: an integer of any size (the unscaled number, a `bigint.BigInt`) and a scale, how many of its digits come after the point. Adding, subtracting and multiplying are exact. Dividing takes how many decimals to keep and how to round, since a quotient such as 1/3 has no end. Nothing goes through a `Float` except `from_float` and `to_float`.
 
-Arithmetic is methods, as for `bigint`: `price.mul(qty).round(2, decimal.HalfEven)`. Comparison is not. Limen compares structs field by field and has no way for a type to say otherwise, so a `Decimal` has exactly one representation for each number, written so that the order of its fields is the order of the numbers. `==`, `<`, `sort()`, `min()`, `distinct()` and map keys therefore all go by value, and `1.0 == 1.00`: equality and hashing ignore the scale a number was written with. The price is that a `Decimal` does not remember zeros at the end: `parse("1.50")` is the number 1.5, `to_str()` writes `1.5`, and `to_fixed(2)` writes `1.50`. (Keeping the written scale, as Java's `BigDecimal` does, would make `1.0 == 1.00` false and `total == decimal.from_int(10)` wrong for a total of `10.00`.)
+Arithmetic is methods, as for `bigint`, and `+`, `-`, `*` and `-x` call them (section 5): `(price * qty).round(2, decimal.HalfEven)`. `/` does not, since `div` takes how many decimals to keep and how to round (E0119): write `a.div(b, 2, decimal.HalfEven)`. Comparison is not a method. Limen compares structs field by field unless a type has `eq` and `lt` (section 5), and these would not reach a `Decimal` inside a list or a map key, so a `Decimal` has exactly one representation for each number, written so that the order of its fields is the order of the numbers. `==`, `<`, `sort()`, `min()`, `distinct()` and map keys therefore all go by value, and `1.0 == 1.00`: equality and hashing ignore the scale a number was written with. The price is that a `Decimal` does not remember zeros at the end: `parse("1.50")` is the number 1.5, `to_str()` writes `1.5`, and `to_fixed(2)` writes `1.50`. (Keeping the written scale, as Java's `BigDecimal` does, would make `1.0 == 1.00` false and `total == decimal.from_int(10)` wrong for a total of `10.00`.)
 
 | Item | Meaning |
 | --- | --- |
@@ -3743,6 +3809,7 @@ pub fn write[T](rows: List[T], s: shape.Of[T]) -> Result[Str, Str] {
 | `struct Case { name: Str, payload: List[Type] }` | an enum's variant: its name and the types of what it holds |
 | `enum Value` | a value taken apart: `Null`, an Option's `None` (its `Some(x)` is `x` itself, so `Some(None)` reads back as `None`); `Bool(Bool)`, `Int(Int)` (every integer type), `Float(Float)`, `Str(Str)`, `Bytes(Bytes)`; `Items(List[Value])`, a list, and a map as its entries in order, each `Items([key, value])`; `Fields(List[Value])`, a struct's or a tuple's values in declaration order; `Variant(Int, List[Value])`, an enum's variant by its index, with what it holds |
 | `int()`, `float()`, `bool()`, `str()`, `bytes()`, `int8()`, `int16()`, `int32()`, `uint8()`, `uint16()`, `uint32()`, `uint64()` | the shapes of the plain types. A fixed-size integer read back from an `Int` it cannot hold is an error ("shape: 300 does not fit in Int8"); a `UInt64` above the largest `Int` is the `Int` of the same bits |
+| `refined(base, check, widen)` | the shape of a refined type (section 4) from its base's: described and taken apart as the base, and built through `check`, the type's `from`, whose error becomes the shape's ("shape: expected a whole number from 1 to 65535, found 0"); `widen` gives a value's base. `shape.of()` writes it for a refined type |
 | `list(item)`, `option(item)`, `map_of(key, value)`, `result(ok, err)`, `tuple2(a, b)`, `tuple3(a, b, c)`, `tuple4(a, b, c, d)` | the shapes of the types made of others, from theirs: `shape.list(shape.int())` is a `shape.Of[List[Int]]`. `shape.of()` writes these calls from the type; a library can write them itself |
 | `name(t: Type) -> Str` | the type as Limen writes it: `List[Option[Int]]`, `User` |
 | `kind(v: Value) -> Str` | what a value is, for a message: "an Int", "fields" |

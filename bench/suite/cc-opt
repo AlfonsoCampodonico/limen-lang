@@ -1,0 +1,12 @@
+#!/bin/sh
+# cc with the optimisation level and -g replaced by $OPT (for example
+# OPT="-O1"), so a split `limen build` can be timed at levels limen itself
+# never uses. Used by cheapwins.py.
+args=""
+for a in "$@"; do
+  case "$a" in
+    -O*|-g) ;;
+    *) args="$args $(printf '%s' "$a" | sed "s/'/'\\\\''/g; s/^/'/; s/\$/'/")" ;;
+  esac
+done
+eval "exec cc $OPT $args"
