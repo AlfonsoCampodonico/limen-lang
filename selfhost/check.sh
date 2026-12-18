@@ -562,6 +562,22 @@ for args in "new proj" "new --web proj/" "new proj" "new bad.name"; do
 done
 echo "$((n - bad))/$n spec, derive, explain, run, test and new command lines give the same results"
 [ "$bad" -eq 0 ] || failed=1
+# check and test with no FILE: every file under the limen.toml at or above
+# the working directory (selfhost/tests/project/app), from there and from
+# a subdirectory, the times left out
+n=0 bad=0
+for at in . util; do
+  for args in "check" "check --json" "test" "test --json" "test --run bang" "test --run zzz" "test --bench --bench-time 3x" "test --bench --bench-time 3x --json" "test --coverage"; do
+    n=$((n + 1))
+    (cd selfhost/tests/project/app/$at && LIMEN_CACHE="$out/cache-w" "$limen_abs" $args) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+    (cd selfhost/tests/project/app/$at && LIMEN_CACHE="$out/cache-g" routed $args) > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+    times_out "$out/want"
+    times_out "$out/got"
+    same "$at: $args (the whole project)" || bad=$((bad + 1))
+  done
+done
+echo "$((n - bad))/$n project-wide check and test command lines give the same results"
+[ "$bad" -eq 0 ] || failed=1
 # every method, every tool, programs run and tested, every error code
 # explained, and lines that are not JSON, in one session
 python3 "$mcp_requests" --protocol > "$out/mcp.jsonl"

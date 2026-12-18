@@ -1100,13 +1100,14 @@ let parse_param ?(defaults = false) ~mut_ok st =
    no attribute list in the tree. *)
 type attr = { a_name : string; a_span : span; a_args : (tok * span) list }
 
-let known_attrs = [ "deprecated"; "key"; "field"; "encode"; "decode"; "derive" ]
+let known_attrs = [ "deprecated"; "key"; "field"; "tag"; "encode"; "decode"; "derive" ]
 
 let attr_usage = function
   | "key" -> "`@key` takes one string: `@key(\"name\")`"
   | "field" -> "`@field` takes an integer, and may say how protobuf writes a number: `@field(1)`, `@field(1, sint)`"
   | ("encode" | "decode") as n -> Printf.sprintf "`@%s` takes no arguments" n
   | "derive" -> "`@derive` takes the names of what the compiler writes for the type: `@derive(eq, show)`"
+  | "tag" -> "`@tag` takes one or more strings, a library's own words for the field: `@tag(\"table.skip\")`"
   | _ -> "`@deprecated` takes one string: `@deprecated(\"message\")`"
 
 (* `@encode` and `@decode` mark the functions that convert a type to and
@@ -1140,6 +1141,25 @@ let attr_string st a =
   | [ (STR [], sp) ] -> attr_fatal "E0128" sp (what ^ " cannot be empty")
   | [ (STR _, sp) ] -> attr_fatal "E0128" sp (what ^ " must be a plain string, without interpolation")
   | _ -> attr_fatal "E0128" a.a_span (attr_usage a.a_name)
+
+(* The strings `@tag` takes, each a library's own word for the field (SPEC
+   4), with the attribute's span: at least one, each on one line, plain,
+   not empty, and none twice. *)
+let attr_tags st a =
+  if a.a_args = [] then attr_fatal "E0128" a.a_span (attr_usage "tag");
+  let tags =
+    List.fold_left
+      (fun acc (t, sp) ->
+        match t with
+        | STR _ when is_multiline st sp -> attr_fatal "E0128" sp "a tag is written on one line"
+        | STR [ Lit s ] when s <> "" ->
+          if List.mem s acc then attr_fatal "E0128" sp (Printf.sprintf "`@tag` gives `%s` twice" s) else acc @ [ s ]
+        | STR [] -> attr_fatal "E0128" sp "a tag cannot be empty"
+        | STR _ -> attr_fatal "E0128" sp "a tag must be a plain string, without interpolation"
+        | _ -> attr_fatal "E0128" a.a_span (attr_usage "tag"))
+      [] a.a_args
+  in
+  (tags, a.a_span)
 
 (* The integer `@field` takes, and where it is written; and the kind after
    it, if there is one. *)
@@ -1196,7 +1216,7 @@ let parse_attrs ?given st =
         let near = List.filter (fun k -> edit_distance name k <= 2) known_attrs in
         let notes = match near with k :: _ -> [ Printf.sprintf "did you mean `%s`?" k ] | [] -> [] in
         attr_fatal "E0125" (merge at.span nt.span)
-          ~notes:(notes @ [ "the attributes are `@deprecated(\"message\")`, `@key(\"name\")`, `@field(n)`, `@encode`, `@decode` and `@derive(...)`" ])
+          ~notes:(notes @ [ "the attributes are `@deprecated(\"message\")`, `@key(\"name\")`, `@field(n)`, `@tag(\"word\")`, `@encode`, `@decode` and `@derive(...)`" ])
           (Printf.sprintf "unknown attribute `@%s`" name)
       end;
       let args, hi =
@@ -1220,6 +1240,7 @@ let parse_attrs ?given st =
       if is_convert name then (if args <> [] then attr_fatal "E0128" a.a_span (attr_usage name))
       else if name = "field" then ignore (attr_int a)
       else if name = "derive" then ignore (attr_derive a)
+      else if name = "tag" then ignore (attr_tags st a)
       else ignore (attr_string st a);
       if List.exists (fun b -> b.a_name = name) acc then
         attr_fatal "E0127" a.a_span ~notes:[ "an attribute is given at most once on one declaration" ]
@@ -1269,6 +1290,17 @@ let apply_attrs st place attrs =
          | _ -> attr_fatal "E0126" a.a_span "`@derive` goes on a struct or an enum");
         (dep, key, conv)
       end
+      else if a.a_name = "tag" then begin
+        (* its strings are [tags_of]'s *)
+        (match place with
+         | PField -> ()
+         | PEmbed ty ->
+           attr_fatal "E0126" a.a_span
+             ~notes:[ Printf.sprintf "give it a field name to tag it, as in `%s: %s @tag(\"word\")`" (String.lowercase_ascii ty) ty ]
+             "`@tag` goes on a struct field"
+         | _ -> attr_fatal "E0126" a.a_span "`@tag` goes on a struct field");
+        (dep, key, conv)
+      end
       else if a.a_name = "field" then begin
         (* its number is [num_of]'s *)
         (match place with
@@ -1314,6 +1346,9 @@ let num_of attrs =
 (* How `@field(n, kind)` says protobuf writes the number, and where. *)
 let kind_of attrs =
   Option.bind (List.find_opt (fun a -> a.a_name = "field") attrs) (fun a -> let _, _, k = attr_int a in k)
+
+(* The strings of `@tag(...)` on a field, and the attribute's span. *)
+let tags_of st attrs = Option.map (attr_tags st) (List.find_opt (fun a -> a.a_name = "tag") attrs)
 
 (* What `@derive(...)` names, each with where it is written. *)
 let derive_of attrs = Option.map (fun a -> (attr_derive a, a.a_span)) (List.find_opt (fun a -> a.a_name = "derive") attrs)
@@ -1369,9 +1404,30 @@ let parse_item st =
       { prm_name = pn; prm_span = psp; prm_ty = parse_type st; prm_default = None; prm_mut = false }
     in
     let params = if accept_sym st "(" then comma_list st ")" test_param else [] in
+    (* a property test: `for all (xs: List[Int], n: Int)`, inputs the runner makes up *)
+    let forall =
+      if is_kw st "for" && next st = IDENT "all" && tok_at st (st.pos + 2) = SYM "(" then begin
+        let ft = advance st in
+        if kind = "bench" then raise (Diag.Fatal (Diag.make "E0003" ft.span "a bench cannot be a property test: its body is one operation, timed"));
+        skip st;
+        skip st;
+        let input st =
+          refuse_mut st "a property test's inputs cannot be `mut`";
+          let pn, psp = expect_ident st in
+          if not (is_sym st ":") then
+            raise (Diag.Fatal (Diag.make "E0008" psp (Printf.sprintf "input `%s` needs a type, for example `%s: Int`: the runner makes up values of it" pn pn)));
+          skip st;
+          { prm_name = pn; prm_span = psp; prm_ty = parse_type st; prm_default = None; prm_mut = false }
+        in
+        match comma_list st ")" input with
+        | [] -> raise (Diag.Fatal (Diag.make "E0003" ft.span "a property test names at least one input, as in `for all (xs: List[Int])`"))
+        | ps -> ps
+      end
+      else []
+    in
     (* a table test: `for (a, b, want) in [(1, 2, 3), (2, 2, 4)]`, each case run on its own *)
     let table =
-      if kind = "test" && is_kw st "for" then begin
+      if kind = "test" && forall = [] && is_kw st "for" then begin
         let ft = advance st in
         let p = parse_pat st in
         if not (irrefutable_tuple p) then
@@ -1395,7 +1451,7 @@ let parse_item st =
     (* the generated name cannot be written in source, so tests cannot be called *)
     IFn
       { fn_name = Printf.sprintf "%s#%d" kind !test_count; fn_span = s.span; fn_gen = []; fn_params = params; fn_ret = None;
-        fn_body = body; fn_test = Some name; fn_bench = kind = "bench"; fn_virtual = !virtual_clock; fn_table = table; fn_pub = false; fn_bounds = [];
+        fn_body = body; fn_test = Some name; fn_bench = kind = "bench"; fn_virtual = !virtual_clock; fn_table = table; fn_forall = forall; fn_pub = false; fn_bounds = [];
         fn_foreign = None; fn_deprecated = None; fn_convert = None }
   | KW "fn" ->
     skip st;
@@ -1405,7 +1461,7 @@ let parse_item st =
     let params = comma_list st ")" (fun st -> parse_param ~defaults:true ~mut_ok:true st) in
     let ret = if accept_sym st "->" then Some (parse_type st) else None in
     let body = parse_block st in
-    IFn { fn_name = name; fn_span = nsp; fn_gen = gen; fn_params = params; fn_ret = ret; fn_body = body; fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_pub = false; fn_bounds = bounds; fn_foreign = None; fn_deprecated = None; fn_convert = None }
+    IFn { fn_name = name; fn_span = nsp; fn_gen = gen; fn_params = params; fn_ret = ret; fn_body = body; fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_pub = false; fn_bounds = bounds; fn_foreign = None; fn_deprecated = None; fn_convert = None }
   | KW "struct" ->
     skip st;
     let name, nsp = expect_ident st in
@@ -1413,7 +1469,7 @@ let parse_item st =
     need_sym st "{";
     (* a field is `name: Type`, or a bare struct type that is embedded:
        `User`, `auth.User`, `Pair[Int]`, stored as a field named `User` *)
-    let embeds = ref [] and keys = ref [] and attr_of = ref [] and key_fields = ref [] and field_dep = ref [] and nums = ref [] and kinds = ref [] in
+    let embeds = ref [] and keys = ref [] and attr_of = ref [] and key_fields = ref [] and field_dep = ref [] and nums = ref [] and kinds = ref [] and tags = ref [] in
     (* `as "key"` on the field's line, the form `@key("key")` replaced, is
        refused with a fix that rewrites it (which `limen fmt` applies). On
        the next line `as` is a field of that name. *)
@@ -1456,6 +1512,7 @@ let parse_item st =
       Option.iter (fun d -> field_dep := (f, d) :: !field_dep) dep;
       Option.iter (fun n -> nums := (f, n) :: !nums) (num_of attrs);
       Option.iter (fun (k, _) -> kinds := (f, k) :: !kinds) (kind_of attrs);
+      Option.iter (fun t -> tags := (f, t) :: !tags) (tags_of st attrs);
       field
     in
     let pubs = ref [] and grows = ref None in
@@ -1487,7 +1544,7 @@ let parse_item st =
     let nums = List.rev !nums in
     IStruct
       { st_name = name; st_span = nsp; st_gen = gen; st_bounds = bounds; st_fields = fields; st_embeds = List.rev !embeds; st_keys = List.rev !keys; st_key_fields = List.rev !key_fields; st_attr_of = !attr_of;
-        st_nums = nums; st_kinds = List.rev !kinds; st_deprecated = None; st_field_deprecated = List.rev !field_dep; st_pub = false;
+        st_nums = nums; st_kinds = List.rev !kinds; st_deprecated = None; st_field_deprecated = List.rev !field_dep; st_tags = List.rev !tags; st_pub = false;
         st_pub_fields = List.rev !pubs; st_grows = !grows; st_derive = None; st_foreign = None }
   | KW "enum" ->
     skip st;
@@ -1609,7 +1666,7 @@ let parse_foreign st =
       items :=
         IStruct
           { st_name = name; st_span = nsp; st_gen = []; st_bounds = []; st_fields = fields; st_embeds = []; st_keys = []; st_key_fields = []; st_attr_of = [];
-            st_nums = []; st_kinds = []; st_deprecated = None; st_field_deprecated = []; st_pub = pub; st_pub_fields = List.rev !pubs; st_grows = None; st_derive = None;
+            st_nums = []; st_kinds = []; st_deprecated = None; st_field_deprecated = []; st_tags = []; st_pub = pub; st_pub_fields = List.rev !pubs; st_grows = None; st_derive = None;
             st_foreign = Some (lib, List.map (fun (_, _, t) -> t) fields) }
         :: !items
     end
@@ -1655,7 +1712,7 @@ let parse_foreign st =
       items :=
         IFn
           { fn_name = name; fn_span = nsp; fn_gen = []; fn_params = params; fn_ret = ret; fn_body = body; fn_test = None; fn_bench = false; fn_virtual = false;
-            fn_table = None; fn_pub = pub; fn_bounds = []; fn_foreign = Some { flib = lib; fsym = sym; ftrusted = false; fvariadic = !variadic; fblocking = blocking };
+            fn_table = None; fn_forall = []; fn_pub = pub; fn_bounds = []; fn_foreign = Some { flib = lib; fsym = sym; ftrusted = false; fvariadic = !variadic; fblocking = blocking };
             fn_deprecated = None; fn_convert = None }
         :: !items
     end;
@@ -1718,3 +1775,14 @@ let parse_file file src : file =
   { uses = List.rev !uses; items = List.rev !items }
 
 let parse_program file src : item list = (parse_file file src).items
+
+(* An example from a doc comment (Modules.examples), as a block: [text] is
+   the part of the file [src] from byte [base] on, with the comment marks
+   blanked and the fences made `{` and `}`, so spans point into the file. *)
+let parse_example file src base text : block =
+  safe_count := 0;
+  let toks = Lexer.lex ~base file text in
+  let st = { toks; pos = 0; file; depth = 0; src } in
+  let b = parse_block st in
+  if cur st <> EOF then fail (peek st) "the end of the example";
+  b

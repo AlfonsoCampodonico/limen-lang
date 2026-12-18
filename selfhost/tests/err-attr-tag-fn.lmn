@@ -1,0 +1,4 @@
+@tag("a")
+fn f() {}
+
+fn main() {}

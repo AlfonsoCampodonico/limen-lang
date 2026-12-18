@@ -1,0 +1,11 @@
+// `limen check` and `limen test` with no FILE, from here and from util/:
+// every file of the project, as its own program (selfhost/check.sh)
+use util/strings
+
+fn main(root: Root) {
+    root.stdout.print(strings.shout("hi"))
+}
+
+test "main" {
+    assert_eq(strings.shout("a"), "A!")
+}

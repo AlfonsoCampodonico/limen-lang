@@ -1,5 +1,5 @@
-// E0132: a `@derive(shape)` the type cannot have, since a shape is data
-// and a type that holds itself has none.
+// E0132: a `@derive(shape)` the type cannot have, since a shape is data,
+// and a type that holds itself with other type arguments has none.
 use shape
 
 interface Show {
@@ -26,23 +26,23 @@ struct C {
 }
 
 @derive(shape)
-struct Tree {
-    kids: List[Tree],
+struct Tree[T] {
+    kids: List[Tree[Option[T]]],
 }
 
 @derive(shape)
-struct P {
-    q: Option[Q],
+struct P[T] {
+    q: Option[Q[T]],
 }
 
 @derive(shape)
-struct Q {
-    p: List[P],
+struct Q[T] {
+    p: List[P[Int]],
 }
 
 @derive(shape)
 struct HoldsTree {
-    t: Tree,
+    t: Tree[Int],
     a: A,
 }
 

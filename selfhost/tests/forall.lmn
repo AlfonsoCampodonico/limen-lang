@@ -1,0 +1,3 @@
+test "t" (clock: Clock) for all (a: Int, b: (Int, Str)) {
+    assert(a == a && b.0 == b.0)
+}

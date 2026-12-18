@@ -31,7 +31,8 @@ pub enum Lack {
     Hopeless(ast.TyExpr),
     // a type whose own `@derive` cannot be written, reported there
     Broken,
-    // `shape`: the type holds this type, which holds it
+    // `shape`: the type holds this type, which holds it, with type
+    // arguments other than its parameters
     Again(Str),
     // `shape`: a struct, and its field private to another module than the
     // one that asks
@@ -191,15 +192,78 @@ fn call(sp: ast.Span, f: Str, args: List[ast.Expr]) -> ast.Expr {
     ex(sp, ECall(ex(sp, EVar(f)), args))
 }
 
+// The structs and enums with `@derive(shape)` that `ty` names, anywhere in
+// it.
+fn named(t: Tables, ty: ast.TyExpr) -> List[Str] {
+    match ty.desc {
+        TyName(n, args) => {
+            let here = match (t.structs.get(n), t.enums.get(n)) {
+                (Some(s), _) if has("shape", s.derive) => [n],
+                (_, Some(e)) if has("shape", e.derive) => [n],
+                _ => [],
+            }
+            here + args.flat_map(|a| named(t, a))
+        },
+        TyFn(ps, r) => ([r] + ps).flat_map(|a| named(t, a)),
+        TyMut(a) => named(t, a),
+        _ => [],
+    }
+}
+
+// The types of the parts of a struct or an enum with `@derive(shape)`.
+fn parts(t: Tables, n: Str) -> List[ast.TyExpr] {
+    match (t.structs.get(n), t.enums.get(n)) {
+        (Some(s), _) if has("shape", s.derive) => s.fields.map(|f| f.ty),
+        (_, Some(e)) if has("shape", e.derive) => e.variants.flat_map(|v| v.payload),
+        _ => [],
+    }
+}
+
+// Whether the struct or enum `n` with `@derive(shape)` holds itself,
+// directly or through other types (`struct Tree { kids: List[Tree] }`).
+// Its shape's function then takes the types whose shapes are being made
+// around it, and where it is one of them, describes itself as
+// `Type.Again`: so a description ends, and its conversions reach the shape
+// again only when a value is converted.
+pub fn cyclic(t: Tables, n: Str) -> Bool {
+    let mut seen: Map[Str, Bool] = map()
+    let mut todo = parts(t, n).flat_map(|a| named(t, a))
+    while let Some(m) = todo.pop() {
+        if m == n {
+            return true
+        }
+        if !seen.contains(m) {
+            seen[m] = true
+            todo = todo + parts(t, m).flat_map(|a| named(t, a))
+        }
+    }
+    false
+}
+
 // The shape of a type as it is written once modules have loaded: a call
 // of the shape module (`q`, its name in the program) or of the function a
 // `@derive(shape)` wrote, every node at `sp` and not yet numbered.
 // `params` are the type parameters in scope, each with the variable that
 // holds its shape, and `seen` the types this one is part of: a type that
-// holds itself has no shape (`Again`). The file of `sp` is the one that
-// asks: a shape reads and builds every field, so it must be able to name
-// them (`Private`).
+// holds itself has a shape only when it holds itself with type arguments
+// other than its own parameters (`Again`), which would make a new type at
+// each level. A call of a type that holds itself (`cyclic`) passes `path`,
+// the types whose shapes are being made around it (`[]` where none is).
+// The file of `sp` is the one that asks: a shape reads and builds every
+// field, so it must be able to name them (`Private`).
 pub fn shape_of(t: Tables, q: Str, params: List[(Str, Str)], seen: List[Str], sp: ast.Span, ty: ast.TyExpr) -> Result[ast.Expr, Lack] {
+    shape_in(t, q, params, seen, None, sp, ty)
+}
+
+fn made(t: Tables, path: Option[ast.Expr], sp: ast.Span, n: Str, shapes: List[ast.Expr]) -> ast.Expr {
+    if cyclic(t, n) {
+        call(sp, shape_name(n), shapes + [path ?? ex(sp, EList([]))])
+    } else {
+        call(sp, shape_name(n), shapes)
+    }
+}
+
+fn shape_in(t: Tables, q: Str, params: List[(Str, Str)], seen: List[Str], path: Option[ast.Expr], sp: ast.Span, ty: ast.TyExpr) -> Result[ast.Expr, Lack] {
     match ty.desc {
         TyName(n, args) => {
             if args.is_empty() {
@@ -218,12 +282,12 @@ pub fn shape_of(t: Tables, q: Str, params: List[(Str, Str)], seen: List[Str], sp
             }
             match shape_made(n) {
                 Some((k, f)) if k == args.len() => {
-                    return Ok(call(sp, "{q}.{f}", shapes_of(t, q, params, seen, sp, args)?))
+                    return Ok(call(sp, "{q}.{f}", shapes_of(t, q, params, seen, path, sp, args)?))
                 },
                 _ => {},
             }
             if ast.is_tuple_name(n) && args.len() >= 2 && args.len() <= 4 {
-                return Ok(call(sp, "{q}.tuple{args.len()}", shapes_of(t, q, params, seen, sp, args)?))
+                return Ok(call(sp, "{q}.tuple{args.len()}", shapes_of(t, q, params, seen, path, sp, args)?))
             }
             if ast.is_tuple_name(n) {
                 return Err(Hopeless(ty))
@@ -246,6 +310,12 @@ pub fn shape_of(t: Tables, q: Str, params: List[(Str, Str)], seen: List[Str], sp
                 },
             }
             if seen.contains(n) {
+                if args.all(|a| match a.desc {
+                    TyName(g, []) => params.any(|p| p.0 == g),
+                    _ => false,
+                }) {
+                    return Ok(made(t, path, sp, n, shapes_of(t, q, params, seen, path, sp, args)?))
+                }
                 return Err(Again(n))
             }
             let ls = lacks ?? []
@@ -270,16 +340,16 @@ pub fn shape_of(t: Tables, q: Str, params: List[(Str, Str)], seen: List[Str], sp
             if !ls.is_empty() {
                 return Err(Broken)
             }
-            Ok(call(sp, shape_name(n), shapes_of(t, q, params, seen, sp, args)?))
+            Ok(made(t, path, sp, n, shapes_of(t, q, params, seen, path, sp, args)?))
         },
         _ => Err(Hopeless(ty)),
     }
 }
 
-fn shapes_of(t: Tables, q: Str, params: List[(Str, Str)], seen: List[Str], sp: ast.Span, tys: List[ast.TyExpr]) -> Result[List[ast.Expr], Lack] {
+fn shapes_of(t: Tables, q: Str, params: List[(Str, Str)], seen: List[Str], path: Option[ast.Expr], sp: ast.Span, tys: List[ast.TyExpr]) -> Result[List[ast.Expr], Lack] {
     let mut out: List[ast.Expr] = []
     for ty in tys {
-        out.push(shape_of(t, q, params, seen, sp, ty)?)
+        out.push(shape_in(t, q, params, seen, path, sp, ty)?)
     }
     Ok(out)
 }
@@ -335,7 +405,13 @@ fn shape_item(t: Tables, q: Str, sp: ast.Span, n: Str, gen: List[Str], bounds: L
         _ => [],
     }
     let params = gen.map(|g| (g, fresh(g.to_lower(), locals)))
-    let shape = |ty: ast.TyExpr| shape_of(t, q, params, [n], sp, ty) ?? ex(sp, EUnit)
+    // a type that holds itself takes the types whose shapes are made around
+    // it (`path`), and passes them on with itself (`within`)
+    let cyc = cyclic(t, n)
+    let taken = locals + params.map(|p| p.1)
+    let path = fresh("path", taken)
+    let within = fresh("within", taken)
+    let shape = |ty: ast.TyExpr| shape_in(t, q, params, [n], if cyc { Some(var(within)) } else { None }, sp, ty) ?? ex(sp, EUnit)
     let x = fresh("x", locals)
     let v = fresh("v", locals)
     let (stmts, ty, to, from) = match (s, e) {
@@ -345,10 +421,15 @@ fn shape_item(t: Tables, q: Str, sp: ast.Span, n: Str, gen: List[Str], bounds: L
                 Some((k, _, _)) => k,
                 None => fd.name,
             }
+            // a field with `@tag(...)` carries its strings
+            let described = |fd: ast.Field| match fd.tags {
+                Some((tags, _)) => call(sp, "{q}.tagged", [str(fd.name), str(key(fd)), field(var(fd.name), "ty"), ex(sp, EList(tags.map(|g| str(g))))]),
+                None => call(sp, "{q}.field", [str(fd.name), str(key(fd)), field(var(fd.name), "ty")]),
+            }
             let built = ex(sp, EStruct(n, sp, locals.with_index().map(|p| ast.FieldInit { name: p.1, span: sp, value: try_(part("from", p.1, ex(sp, EIndex(var(f), int(p.0))))) })))
             (
                 d.fields.map(|fd| let_(fd.name, shape(fd.ty))),
-                made("Type", "Struct", [str(bare(n)), ex(sp, EList(d.fields.map(|fd| call(sp, "{q}.field", [str(fd.name), str(key(fd)), field(var(fd.name), "ty")]))))]),
+                made("Type", "Struct", [str(bare(n)), ex(sp, EList(d.fields.map(described)))]),
                 made("Value", "Fields", [ex(sp, EList(locals.map(|name| part("to", name, field(var(x), name)))))]),
                 ex(sp, EBlock(ast.Block { stmts: [let_(f, try_(call(sp, "{q}.fields", [var(v), int(locals.len())])))], tail: Some(call(sp, "Ok", [built])), span: sp })),
             )
@@ -378,11 +459,20 @@ fn shape_item(t: Tables, q: Str, sp: ast.Span, n: Str, gen: List[Str], bounds: L
     }
     let of = ex(sp, EStruct("{q}.Of", sp, [ast.FieldInit { name: "ty", span: sp, value: ty }, ast.FieldInit { name: "to", span: sp, value: closure(x, me, to) }, ast.FieldInit { name: "from", span: sp, value: closure(v, te(TyName("{q}.Value", [])), from) }]))
     let prms = params.map(|p| ast.Param { name: p.1, span: sp, ty: te(TyName("{q}.Of", [te(TyName(p.0, []))])), default: None, mutable: false })
-    fn_item(shape_name(n), sp, gen, bounds, public, prms, te(TyName("{q}.Of", [me])), stmts, of)
+    if !cyc {
+        return fn_item(shape_name(n), sp, gen, bounds, public, prms, te(TyName("{q}.Of", [me])), stmts, of)
+    }
+    // where its shape is already being made, it is `Type.Again`, and its
+    // conversions make the shape again when a value is converted
+    let again = call(sp, "{q}.again", [str(bare(n)), ex(sp, EClosure([], call(sp, shape_name(n), params.map(|p| var(p.1)) + [ex(sp, EList([]))])))])
+    let stop = ast.Block { stmts: [ast.Stmt { desc: SReturn(Some(again)), span: sp }], tail: None, span: sp }
+    let strs = te(TyName("List", [te(TyName("Str", []))]))
+    let first = [ast.Stmt { desc: SExpr(ex(sp, EIf(ex(sp, EMethod(var(path), "contains", sp, [str(n)])), stop, None))), span: sp }, let_(within, ex(sp, EBin(Add, var(path), ex(sp, EList([str(n)])))))]
+    fn_item(shape_name(n), sp, gen, bounds, public, prms + [ast.Param { name: path, span: sp, ty: strs, default: None, mutable: false }], te(TyName("{q}.Of", [me])), first + stmts, of)
 }
 
 fn fn_item(name: Str, sp: ast.Span, generics: List[Str], bounds: List[ast.Bound], public: Bool, params: List[ast.Param], ret: ast.TyExpr, stmts: List[ast.Stmt], tail: ast.Expr) -> ast.Item {
-    IFn(ast.FnDecl { name, span: sp, generics, params, ret: Some(ret), body: ast.Block { stmts, tail: Some(tail), span: sp }, test: None, bench: false, virtual: false, table: None, public, bounds, foreign: None, deprecated: None, convert: None })
+    IFn(ast.FnDecl { name, span: sp, generics, params, ret: Some(ret), body: ast.Block { stmts, tail: Some(tail), span: sp }, test: None, bench: false, virtual: false, table: None, forall: [], public, bounds, foreign: None, deprecated: None, convert: None })
 }
 
 fn self_ty(n: Str, gen: List[Str], sp: ast.Span) -> ast.TyExpr {
@@ -539,6 +629,7 @@ fn src(q: Str, ind: Str, e: ast.Expr) -> Str {
             EVar(n) if n.contains("shape$") => q + ".of()",
             _ => src(q, ind, f) + "(" + list(args) + ")",
         },
+        EBin(Add, a, b) => src(q, ind, a) + " + " + src(q, ind, b),
         EMethod(x, v, _, args) => match x.desc {
             EVar(of) => variant_src(of, v) + "(" + list(args) + ")",
             _ => "...",
@@ -572,9 +663,14 @@ fn pat_src(p: ast.Pat) -> Str {
 
 // A block's statements and its value, one line each.
 fn block_src(q: Str, ind: Str, b: ast.Block) -> List[Str] {
-    b.stmts.map(|s| match s.desc {
-        SLet(_, n, _, _, e) => "let " + n + " = " + src(q, ind, e),
-        _ => "...",
+    b.stmts.flat_map(|s| match s.desc {
+        SLet(_, n, _, _, e) => ["let " + n + " = " + src(q, ind, e)],
+        SExpr(x) => match x.desc {
+            EIf(c, body, None) => ["if " + src(q, ind, c) + " \{"] + block_src(q, ind + "    ", body).map(|l| "    " + l) + ["}"],
+            _ => ["..."],
+        },
+        SReturn(Some(x)) => ["return " + src(q, ind, x)],
+        _ => ["..."],
     }) + match b.tail {
         Some(e) => [src(q, ind, e)],
         None => [],

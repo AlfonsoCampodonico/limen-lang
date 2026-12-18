@@ -84,6 +84,10 @@ let slice text (sp : Span.t) =
    whose text changed since the last. *)
 let parses = Modules.parse_cache ()
 
+(* Likewise, a check checks again only the function bodies of the modules
+   that changed, or whose program's declarations did (Check.check_incremental). *)
+let checks = Check.cache ()
+
 (* The packages of the program around the file at [path], from limen.lock and
    the cache; nothing is fetched. They are worked out again only when one of
    the files they come from changed. *)
@@ -119,7 +123,7 @@ let load_program path text =
       ([], List.map (fun (d : Diag.t) -> if d.code = "E0401" then { p with span = d.span } else d) ds)
     | _ -> ([], ds))
   | items, loading ->
-    let ds, _ = Check.check_program items in
+    let items, ds, _ = Check.check_incremental checks items in
     (Embed.user_items items, loading @ ds)
 
 (* The program's items, the diagnostics in [path] itself, and whether the

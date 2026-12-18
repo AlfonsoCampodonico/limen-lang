@@ -95,7 +95,7 @@ fn tuples() -> List[ast.Item] {
 pub fn numbered(name: Str, n: Int) -> ast.StructDecl {
     let nowhere = ast.Span { file: -1, lo: 0, hi: 0 }
     let gen = (0..<n).map(|i| "T{i}")
-    let fields = gen.with_index().map(|p| ast.Field { name: "{p.0}", span: nowhere, ty: ast.TyExpr { desc: TyName(p.1, []), span: nowhere }, key: None, num: None, kind: None, deprecated: None, public: true })
+    let fields = gen.with_index().map(|p| ast.Field { name: "{p.0}", span: nowhere, ty: ast.TyExpr { desc: TyName(p.1, []), span: nowhere }, key: None, num: None, kind: None, tags: None, deprecated: None, public: true })
     ast.StructDecl { name, span: nowhere, generics: gen, fields, bounds: [], embeds: [], public: true, grows: None, foreign: None, deprecated: None, derive: None }
 }
 

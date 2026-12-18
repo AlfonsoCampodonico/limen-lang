@@ -692,6 +692,12 @@ let add_bounds fname env sp =
    bodies are checked (and only they are compiled). *)
 let used_methods : (string, unit) Hashtbl.t = Hashtbl.create 16
 
+(* The built-in methods and the interface default methods the function being
+   checked calls, for incremental checking (check_incremental), which replays
+   them when it does not check the body again. *)
+let methods_here : string list ref = ref []
+let defaults_here : (Span.t * (string * ty list)) list ref = ref []
+
 (* Methods by `Type::name`: whether they are `pub`, and the file (module)
    that defines them. A private method can only be called from its own file. *)
 let method_owner : (string, bool * string) Hashtbl.t = Hashtbl.create 16
@@ -2352,7 +2358,7 @@ and builtin_method ctx t name file =
     (* the built-in methods written in Limen (std/methods.lmn) *)
     if own = None && Hashtbl.mem ctx.fns suffix
        && (match Hashtbl.find_opt method_owner suffix with Some (_, fl) -> fl = Prelude.methods_file | None -> false)
-    then (Hashtbl.replace used_methods suffix (); Some suffix)
+    then (Hashtbl.replace used_methods suffix (); methods_here := suffix :: !methods_here; Some suffix)
     else own
 
 and check_method ctx f e recv name nsp args =
@@ -2425,7 +2431,9 @@ and check_method_value ?rt ctx f e recv name nsp args =
     match found with
     | Some (b, (ps, r)) -> (
       (match (rt, List.find_opt (fun (bi, _) -> bi = b) bs) with
-       | TParam _, Some (_, bargs) when Hashtbl.mem ctx.fns (default_of b name) -> Hashtbl.replace default_calls nsp (b, bargs)
+       | TParam _, Some (_, bargs) when Hashtbl.mem ctx.fns (default_of b name) ->
+         Hashtbl.replace default_calls nsp (b, bargs);
+         defaults_here := (nsp, (b, bargs)) :: !defaults_here
        | _ -> ());
       let names = Option.to_result ~none:"" (Hashtbl.find_opt param_names (b ^ "::" ^ name)) in
       (* `mut self`: the receiver is a place the caller may change *)
@@ -4245,7 +4253,21 @@ let refuse_compared_params ctx =
         (of_fn g))
     uses
 
-let check_program (user_items : item list) : Diag.t list * fn_info list =
+(* What checking one function's body did beyond its own tree: its
+   diagnostics and the program-wide tables it wrote, so that incremental
+   checking can put them back without checking the body again. *)
+type effects = {
+  x_diags : Diag.t list; (* newest first, as ctx.diags holds them *)
+  x_cb : bool * (string * int) list;
+  x_refs : string list;
+  x_compares : string list option;
+  x_uses : (string * Span.t * string * (string * ty) list) list; (* newest first *)
+  x_methods : string list;
+  x_defaults : (Span.t * (string * ty list)) list;
+}
+
+let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record : fn_decl -> effects -> unit = fun _ _ -> ())
+    (user_items : item list) : Diag.t list * fn_info list =
   let ctx =
     { structs = Hashtbl.create 16; enums = Hashtbl.create 16; sfields = Hashtbl.create 16;
       variants = Hashtbl.create 16; owners = Hashtbl.create 16; fns = Hashtbl.create 16; diags = [] }
@@ -4559,8 +4581,8 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
           | `Lacks (what, lacks) -> (
             match Deriving.shape_problem n lacks with
             | Some (part, _, Deriving.Again _) ->
-              err ctx "E0132" sp (sprintf "`@derive(shape)` on `%s`: %s `%s` holds a `%s` again" n what part n)
-                ~notes:[ "a type that holds itself, directly or through other types, has no shape" ]
+              err ctx "E0132" sp (sprintf "`@derive(shape)` on `%s`: %s `%s` holds a `%s` with other type arguments" n what part n)
+                ~notes:[ "a type that holds itself has a shape when it holds itself with its own type parameters, as `Tree[T]` holds `List[Tree[T]]`; with others, each level would be a type of its own" ]
             | Some (part, te, lack) ->
               err ctx "E0132" sp (sprintf "`@derive(shape)` on `%s`: %s `%s` has no shape" n what part)
                 ~notes:
@@ -4691,13 +4713,13 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
           (List.fold_left2
              (fun seen (p : param) t ->
                match repr t with
-               | (TCap Fs | TCap Clock) as c when not (List.mem c seen) -> c :: seen
+               | (TCap Fs | TCap Clock | TCap Rand) as c when not (List.mem c seen) -> c :: seen
                | TErr -> seen
                | t ->
                  err ctx "E0306" p.prm_span
                    (if List.mem t seen then sprintf "a test can take `%s` only once" (show t)
                     else sprintf "a test cannot take `%s`" (show t))
-                   ~notes:[ "a test can take `fs: Fs` (a fresh temporary directory) and `clock: Clock`; pass anything else through an interface" ];
+                   ~notes:[ "a test can take `fs: Fs` (a fresh temporary directory), `clock: Clock` and `rand: Rand` (seeded, so a run repeats); pass anything else through an interface" ];
                  seen)
              [] d.fn_params s.ps);
       (* a bench measures real time *)
@@ -4721,7 +4743,39 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
     | _ -> ()
   in
   let builtin (d : fn_decl) = d.fn_span.file = Prelude.methods_file in
-  List.iter (fun (d, s) -> if d.fn_foreign = None && not (builtin d) then check_one d s) sigs;
+  (* a body checked before, in a module that has not changed since, is not
+     checked again: what checking it did is put back (check_incremental) *)
+  let replay (d : fn_decl) x =
+    ctx.diags <- x.x_diags @ ctx.diags;
+    Hashtbl.replace cb_uses d.fn_name x.x_cb;
+    Hashtbl.replace fn_refs d.fn_name x.x_refs;
+    Option.iter (Hashtbl.replace compares_direct d.fn_name) x.x_compares;
+    generic_uses := x.x_uses @ !generic_uses;
+    List.iter (fun m -> Hashtbl.replace used_methods m ()) x.x_methods;
+    List.iter (fun (sp, c) -> Hashtbl.replace default_calls sp c) x.x_defaults
+  in
+  let rec first n l = if n <= 0 then [] else match l with x :: r -> x :: first (n - 1) r | [] -> [] in
+  let check_user (d : fn_decl) s =
+    match reuse d with
+    | Some x -> replay d x
+    | None ->
+      let diags = List.length ctx.diags and uses = List.length !generic_uses in
+      methods_here := [];
+      defaults_here := [];
+      let compares = Hashtbl.find_opt compares_direct d.fn_name in
+      check_one d s;
+      record d
+        { x_diags = first (List.length ctx.diags - diags) ctx.diags;
+          x_cb = Option.value ~default:(false, []) (Hashtbl.find_opt cb_uses d.fn_name);
+          x_refs = Option.value ~default:[] (Hashtbl.find_opt fn_refs d.fn_name);
+          x_compares = (match (Hashtbl.find_opt compares_direct d.fn_name, compares) with
+             | Some c, Some c0 when c == c0 -> None
+             | c, _ -> c);
+          x_uses = first (List.length !generic_uses - uses) !generic_uses;
+          x_methods = !methods_here;
+          x_defaults = !defaults_here }
+  in
+  List.iter (fun (d, s) -> if d.fn_foreign = None && not (builtin d) then check_user d s) sigs;
   (* the built-in methods written in Limen that were called, and those they call *)
   let checked = Hashtbl.create 16 in
   let rec more () =
@@ -4821,3 +4875,115 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
   in
   Phase.mark (!Phase.check_name ^ ": summary");
   (diags, infos)
+
+(* ---------- incremental checking ---------- *)
+
+(* What the language server keeps between checks, for each file: the
+   function bodies last checked in it, with what checking each did, under a
+   key made of the file's text and the declarations of the whole program.
+   A module whose key is the same is not checked again: its checked
+   functions take the place of the ones just loaded, and what checking
+   them did is put back. A few keys a file, since one file belongs to the
+   program of each open document that uses it. *)
+type module_check = { mc_key : Digest.t; mc_fns : (fn_decl * effects) list }
+
+type cache = { modules : (string, module_check list) Hashtbl.t; mutable reused : int; mutable rechecked : int }
+
+let cache () = { modules = Hashtbl.create 16; reused = 0; rechecked = 0 }
+let kept_per_file = 4
+
+(* The declarations of [items], without function bodies or positions:
+   everything a body is checked against. *)
+let declarations (items : item list) =
+  let b = Buffer.create 65536 in
+  List.iter
+    (fun it ->
+      let it, file =
+        match it with
+        | IFn d -> (IFn { d with fn_body = { d.fn_body with stmts = []; tail = None } }, d.fn_span.file)
+        | IStruct s -> (it, s.st_span.file)
+        | IEnum e -> (it, e.en_span.file)
+        | IIface i -> (it, i.if_span.file)
+        | IType a -> (it, a.ty_span.file)
+      in
+      Buffer.add_string b file;
+      Buffer.add_char b '\000';
+      Buffer.add_string b (Astdump.items [ it ]);
+      Buffer.add_char b '\n')
+    items;
+  Buffer.contents b
+
+(* [check_program] for the language server: the bodies of the modules that
+   did not change are not checked again. Returns the items checked, which
+   hold the earlier checked functions in place of those of [user_items]. *)
+let check_incremental (c : cache) (user_items : item list) : item list * Diag.t list * fn_info list =
+  let decls = Digest.string (declarations user_items) in
+  let key file = Option.map (fun text -> Digest.string (decls ^ file ^ "\000" ^ Digest.string text)) (Source.text file) in
+  (* each file's functions, in order *)
+  let files = Hashtbl.create 16 and order = ref [] in
+  List.iter
+    (function
+      | IFn d when d.fn_foreign = None ->
+        let f = d.fn_span.file in
+        if not (Hashtbl.mem files f) then order := f :: !order;
+        Hashtbl.replace files f (d :: Option.value ~default:[] (Hashtbl.find_opt files f))
+      | _ -> ())
+    user_items;
+  let keys = Hashtbl.create 16 and hits = Hashtbl.create 16 in
+  List.iter
+    (fun f ->
+      let fns = List.rev (Hashtbl.find files f) in
+      Hashtbl.replace files f fns;
+      match key f with
+      | None -> ()
+      | Some k -> (
+        Hashtbl.replace keys f k;
+        let same (m : module_check) =
+          m.mc_key = k && List.length m.mc_fns = List.length fns
+          && List.for_all2 (fun ((o : fn_decl), _) (d : fn_decl) -> o.fn_name = d.fn_name && o.fn_span = d.fn_span) m.mc_fns fns
+        in
+        match List.find_opt same (Option.value ~default:[] (Hashtbl.find_opt c.modules f)) with
+        | Some m -> Hashtbl.replace hits f m
+        | None -> ()))
+    !order;
+  (* the checked functions of unchanged modules, in place of the new ones *)
+  let left = Hashtbl.create 16 in
+  Hashtbl.iter (fun f (m : module_check) -> Hashtbl.replace left f (List.map fst m.mc_fns)) hits;
+  let items =
+    List.map
+      (function
+        | IFn d as it when d.fn_foreign = None -> (
+          match Hashtbl.find_opt left d.fn_span.file with
+          | Some (o :: rest) -> Hashtbl.replace left d.fn_span.file rest; IFn o
+          | _ -> it)
+        | it -> it)
+      user_items
+  in
+  let reuse (d : fn_decl) =
+    match Hashtbl.find_opt hits d.fn_span.file with
+    | Some m -> List.assq_opt d m.mc_fns
+    | None -> None
+  in
+  let recorded = Hashtbl.create 64 in
+  let record (d : fn_decl) x = Hashtbl.replace recorded d.fn_span.file ((d, x) :: Option.value ~default:[] (Hashtbl.find_opt recorded d.fn_span.file)) in
+  let diags, infos = check_program ~reuse ~record items in
+  Hashtbl.iter
+    (fun f (fns : fn_decl list) ->
+      if Hashtbl.mem hits f then c.reused <- c.reused + 1
+      else begin
+        c.rechecked <- c.rechecked + 1;
+        match (Hashtbl.find_opt keys f, Hashtbl.find_opt recorded f) with
+        | Some k, Some done_ ->
+          let done_ = List.rev done_ in
+          (* kept only when every body was checked, in order, and what each
+             reported is in this file (a problem in another file could move) *)
+          if List.length done_ = List.length fns
+             && List.for_all2 (fun (o, x) d -> o == d && List.for_all (fun (g : Diag.t) -> g.span.file = f) x.x_diags) done_ fns
+          then begin
+            let others = List.filter (fun m -> m.mc_key <> k) (Option.value ~default:[] (Hashtbl.find_opt c.modules f)) in
+            Hashtbl.replace c.modules f ({ mc_key = k; mc_fns = done_ } :: List.filteri (fun i _ -> i < kept_per_file - 1) others)
+          end
+        | _ -> ()
+      end)
+    files;
+  (items, diags, infos)
