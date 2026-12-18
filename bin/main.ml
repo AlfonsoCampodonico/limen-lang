@@ -1,41 +1,44 @@
 open Limen
 
-let usage =
-  {|limen: a small language where I/O needs a capability
+let help_rows = String.split_on_char '\n' Help_text.commands |> List.filter ((<>) "")
 
-usage:
-  limen run FILE [--grant net=HOST[:PORT][/udp]|*[/udp]]... [--grant fs=DIR[:ro]] [--grant listen=HOST:PORT[/udp]]... [--grant env=NAME|*]... [--grant exec=PROGRAM[ ARGS|ARGS...]|*]... [--grant foreign=LIB[,LIB...]|*]... [--seed N] [--no-sandbox] [-- ARGS...]
-  limen build FILE [-o OUT] [--dev] [--emit-c]
-  limen check [FILE] [--json]  (with no FILE, every .lmn file under the limen.toml at or above this directory)
-  limen caps FILE [--all] [--json]
-  limen eval FILE [-- ARGS...]  (run FILE by interpreting it, as the playground does)
-  limen derive FILE        (print what the `@derive`s of FILE's types write)
-  limen explain CODE
-  limen test [FILE] [--run TEXT] [--bench] [--bench-time 1s|100x] [--seed N] [--json]
-  limen fmt FILE... [--write | --check] [--pub-fields]
-  limen lint FILE... [--fix] [--all] [--json]  (what the checker does not ask for: unused names and results, a `match` that `?` says)
-  limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]
-  limen gen SCHEMA [-o OUT] [--version V]  (Limen types from a CustomResourceDefinition or an OpenAPI description)
-  limen new DIR [--web]    (a project to start from; --web, a small website in the Limen design)
-  limen lsp                (language server on stdin/stdout)
-  limen mcp                (MCP server for coding agents, on stdin/stdout)
-  limen spec               (print the language specification)
-  limen search [WORDS...]  (search the package index, or the one LIMEN_INDEX names)
-  limen add NAME[@VERSION] (add a package from the index to limen.toml, with the caps it declares)
-  limen update [NAME[@VERSION]...]  (newer versions of the program's packages)
-  limen remove NAME        (take a package out of limen.toml)
-  limen deps [NAME]        (the program's packages as a tree, or who brings NAME)
-  limen index entry [DIR]  (print the index entry for the package's current tag)
+let help_style color sgr text =
+  if color then "\027[" ^ sgr ^ "m" ^ text ^ "\027[0m" else text
 
-Stdout, Stderr, Stdin, Clock, Rand and Signals are always granted. Net, Fs, Listen, Env, Exec and Foreign exist only
-when granted, by --grant or by the [grants] table of limen.toml. --seed makes Rand repeatable; arguments after -- are root.args(). The process runs in an operating-system sandbox
-limited to those grants (macOS; Linux untested); --no-sandbox turns it off, for debugging.
-run and test build the program natively (a development build, kept in the cache) and run it. Without a C
-compiler, run interprets the program's IR as `eval` does.
-|}
+let help_color () =
+  Unix.isatty Unix.stdout
+  && (match Sys.getenv_opt "TERM" with None | Some "" | Some "dumb" -> false | _ -> true)
+  && (match Sys.getenv_opt "NO_COLOR" with None | Some "" -> true | _ -> false)
+
+let usage color =
+  let style = help_style color in
+  let row line =
+    match String.split_on_char '\t' line with
+    | [ name; description; _ ] ->
+      "  " ^ style "36" name ^ String.make (13 - String.length name) ' ' ^ description ^ "\n"
+    | _ -> "\n" ^ style "1;36" line ^ "\n"
+  in
+  style "1;36" "limen" ^ ": a small language where I/O needs a capability\n\n"
+  ^ style "1" "usage:" ^ " limen COMMAND [OPTIONS]\n"
+  ^ String.concat "" (List.map row help_rows)
+  ^ "\nRun " ^ style "1" "limen COMMAND --help" ^ " for command options.\n"
+
+let command_help color name =
+  let style = help_style color in
+  let command line =
+    match String.split_on_char '\t' line with
+    | [ command; description; args ] when command = name ->
+      let args = String.map (function '\\' -> '\n' | c -> c) args in
+      let syntax = "limen " ^ name ^ (if args = "-" then "" else " " ^ args) in
+      let details = if name = "run" then "\n" ^ Help_text.run else "" in
+      Some (style "1;36" ("limen " ^ name) ^ "\n" ^ description ^ "\n\n"
+            ^ style "1" "usage:" ^ " " ^ syntax ^ "\n" ^ details)
+    | _ -> None
+  in
+  if name = "" then None else List.find_map command help_rows
 
 let die_usage msg =
-  prerr_string (if msg = "" then usage else "limen: " ^ msg ^ "\n\n" ^ usage);
+  prerr_string (if msg = "" then usage false else "limen: " ^ msg ^ "\n\n" ^ usage false);
   exit 2
 
 (* "1 error", "2 warnings" *)
@@ -969,7 +972,16 @@ let new_session () =
 
 let () =
   new_session ();
-  match List.tl (Array.to_list Sys.argv) with
+  let args = List.tl (Array.to_list Sys.argv) in
+  let name = match args with
+    | [ "index"; "entry"; ("-h" | "--help") ] | [ "index"; ("-h" | "--help") ] -> "index entry"
+    | [ name; ("-h" | "--help") ] -> name
+    | _ -> ""
+  in
+  (match command_help (name <> "" && help_color ()) name with
+   | Some help -> print_string help; exit 0
+   | None -> ());
+  match args with
   | [ "check" ] as args -> routed args (fun () -> check_project false)
   | [ "check"; "--json" ] as args -> routed args (fun () -> check_project true)
   | [ "check"; file ] as args -> routed args (fun () -> cmd_check file false)
@@ -1061,5 +1073,5 @@ let () =
       | _ -> die_usage "bad build arguments"
     in
     go None None false false rest
-  | [] | [ ("-h" | "--help" | "help") ] -> print_string usage
+  | [] | [ ("-h" | "--help" | "help") ] -> print_string (usage (help_color ()))
   | _ -> die_usage ""

@@ -3,6 +3,8 @@
  (libraries limen unix)
  (deps
   ../bin/main.exe
+  ../bin/commands.txt
+  ../bin/run-help.txt
   ffi_test.c
   (glob_files %{project_root}/examples/*.lmn)
   %{project_root}/examples/limen.toml
