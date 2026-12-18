@@ -317,7 +317,35 @@ type iface_decl = {
 (* `type Seen = Map[Str, Int]`, `type Pair[T] = (T, T)`: another name for a
    type, the same type wherever it is written. Expanded when modules load,
    so the checker and both backends never see one. *)
-type alias_decl = { ty_name : string; ty_span : span; ty_gen : string list; ty_body : ty_expr; ty_pub : bool; ty_deprecated : (string * span) option }
+(* A refinement, `where 1..=65535` or `where len 1..=63`: the values of
+   the base type (its length, for `len`) from [rf_lo] up to [rf_hi], both
+   included, either end open when None. [rf_incl]: the upper end was written
+   `..=` (false: `..<`, and [rf_hi] is one less than written). *)
+type refine = { rf_len : bool; rf_lo : int64 option; rf_hi : int64 option; rf_incl : bool; rf_span : span }
+
+type alias_decl = {
+  ty_name : string;
+  ty_span : span;
+  ty_gen : string list;
+  ty_body : ty_expr;
+  ty_pub : bool;
+  ty_deprecated : (string * span) option;
+  ty_where : refine option;
+      (* `type Port = Int where 1..=65535`: a refined type, a new type whose
+         values are the base's within the range. Not expanded when modules
+         load, unlike an alias; the checker knows it, and lowering erases it
+         to its base. *)
+}
+
+(* A refinement's range as written: `1..=65535`, `0..`, `..<10`. *)
+let range_text (r : refine) =
+  let n = Int64.to_string in
+  (match r.rf_lo with Some l -> n l | None -> "")
+  ^ (match r.rf_hi with
+    | None -> ".."
+    | Some h -> if r.rf_incl then "..=" ^ n h else "..<" ^ n (Int64.add h 1L))
+
+let refine_text (r : refine) = (if r.rf_len then "len " else "") ^ range_text r
 
 (* Is the field whose name is at [fsp] written `pub`? *)
 let pub_field (s : struct_decl) (fsp : span) = List.mem fsp.lo s.st_pub_fields

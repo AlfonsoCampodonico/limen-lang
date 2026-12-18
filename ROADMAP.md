@@ -454,16 +454,16 @@ book and SPEC.md describe 1.0 exactly.
 The syntax and the meaning of types are fixed by the promise, so these are
 decided, and built, before it, though none breaks a program written today:
 
-- Range and refinement types: `Int where 1..=65535` for a port, a
-  replica count that is never negative, a `Str` that matches a pattern,
-  checked where a value comes in (a literal at compile time, `json`,
-  `yaml`, `toml` and flags at run time) and trusted after. Ada and Liquid
-  Haskell have them; few languages for services do, and configuration is
-  where they pay. In 1.0 because the standard library would use them in
-  its own signatures (ports, sizes, timeouts), which after 1.0 would
-  break callers. Decide first: how far the checker reasons about them
-  (literals and comparisons only, or arithmetic too), and whether a
-  failed check is an error value or a panic.
+- Range and refinement types (done for integers and `Str` lengths):
+  `type Port = Int where 1..=65535` is a type of its own, a literal is
+  checked at compile time (E0140), any other value through
+  `Port.from(n) -> Result[Port, Str]`, and `json`, `yaml` and `toml`
+  check what they decode. A failed check is an error value, never a
+  panic; the checker does not reason about arithmetic or narrow after an
+  `if` (SPEC.md section 4). Still open: `Str` patterns, methods on a
+  refined type, `@derive(shape)` of a struct holding one, command-line
+  flags, and the standard library's own signatures (ports, sizes,
+  timeouts), which is why this is in 1.0.
 - Formatting inside interpolation: `"{total:.2}"`, `"{n:>8}"`,
   `"{id:x}"`, the specs the `format` module's functions give today. In
   1.0 because it fixes what `:` means inside a string's braces.

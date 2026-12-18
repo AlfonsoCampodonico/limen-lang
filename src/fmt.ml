@@ -806,8 +806,8 @@ let item c (it : item) =
   match it with
   | IType a ->
     new_line c 0;
-    add c ((if a.ty_pub then "pub " else "") ^ "type " ^ a.ty_name ^ gens a.ty_gen ^ " = " ^ ty a.ty_body);
-    trailing c a.ty_body.tspan.hi
+    add c ((if a.ty_pub then "pub " else "") ^ "type " ^ a.ty_name ^ gens a.ty_gen ^ " = " ^ ty a.ty_body ^ (match a.ty_where with Some r -> " where " ^ refine_text r | None -> ""));
+    trailing c (match a.ty_where with Some r -> r.rf_span.hi | None -> a.ty_body.tspan.hi)
   | IIface i ->
     new_line c 0;
     add c ((if i.if_pub then "pub " else "") ^ "interface " ^ i.if_name ^ gens i.if_gen ^ " {");
@@ -1044,7 +1044,7 @@ let item_span c = function
   | IStruct s -> (s.st_span.lo, struct_close c s + 1)
   | IEnum e -> (e.en_span.lo, enum_close c e + 1)
   | IIface i -> (i.if_span.lo, closing_brace c (iface_last_hi i) + 1)
-  | IType a -> (a.ty_span.lo, a.ty_body.tspan.hi)
+  | IType a -> (a.ty_span.lo, match a.ty_where with Some r -> r.rf_span.hi | None -> a.ty_body.tspan.hi)
 
 (* Parse [src], first rewriting each field key written `as "key"`, the
    form `@key("key")` replaced, by the fix its E0130 carries. *)

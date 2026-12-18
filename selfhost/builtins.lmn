@@ -60,6 +60,8 @@ pub fn mutator(name: Str, t: types.Ty) -> Bool {
 pub fn methods(t: types.Ty, u: types.Ty) -> List[Method] {
     let io = types.io_err()
     match t {
+        // a refined value has its base's methods
+        TRefined(_, b) => methods(b, u),
         TStr => [
             m("len", [], TInt),
             m("is_empty", [], TBool),

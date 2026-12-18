@@ -169,7 +169,10 @@ let rec resolve env (te : ty_expr) : ty =
     | "Shared", [ x ] -> TShared x
     | "Iter", [ x ] -> TDyn ("Iter", [ x ])
     | "Map", [ k; v ] -> TMap (k, v)
-    | _ -> ( match List.assoc_opt n env with Some t -> t | None -> TNamed (n, a)))
+    | _ -> (
+      match List.assoc_opt n env with
+      | Some t -> t
+      | None -> ( match Hashtbl.find_opt refined n with Some b -> b | None -> TNamed (n, a))))
 
 let field_types g = function
   | TNamed (n, args) ->
@@ -501,6 +504,7 @@ and ctor_value f vname ty =
 
 and lower_call f e callee args ty =
   match callee.edesc with
+  | EVar "#refine" -> lower f (List.hd args) (* a refined value is its base *)
   | EVar "assert" when not_local f "assert" && not (Hashtbl.mem f.g.fns "assert") ->
     let c = lower f (List.hd args) in
     let fail, _, _ = in_block f (fun () -> ignore (tmp f TUnit (I.Panic (I.AStr "assertion failed", e.espan))); f.dead <- true) in

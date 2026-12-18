@@ -1,0 +1,5 @@
+pub   type Port = Int  where 1..=65535 // the port
+type A = Int where ..<10
+type B = Str where len 0..
+
+fn main() {}

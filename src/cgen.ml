@@ -120,7 +120,7 @@ let rec cname c t =
        | _ -> ());
       c.types <- c.types @ [ t ];
       n)
-  | TParam _ | TVar _ | TErr | TLen _ -> failwith ("cgen: non-concrete type " ^ show t)
+  | TParam _ | TVar _ | TErr | TLen _ | TRefined _ -> failwith ("cgen: non-concrete type " ^ show t)
   | TMut a -> cname c a (* a `mut` parameter of a function type: a pointer to one *)
 
 let rec ctype_mut c = function TMut a -> ctype c a ^ "*" | t -> ctype c t

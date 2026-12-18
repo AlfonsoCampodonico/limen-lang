@@ -1039,6 +1039,8 @@ let all_params gens (args : ty_expr list) =
 let conversions (items : item list) : (string, conv) Hashtbl.t * Diag.t list =
   let structs = Hashtbl.create 16 and enums = Hashtbl.create 16 in
   List.iter (function IStruct s -> Hashtbl.replace structs s.st_name s | IEnum e -> Hashtbl.replace enums e.en_name e | _ -> ()) items;
+  (* a refined type converts through the two functions written for it *)
+  let refined = List.filter_map (function IType { ty_name; ty_where = Some _; _ } -> Some ty_name | _ -> None) items in
   let convs = Hashtbl.create 8 and order = ref [] and diags = ref [] in
   (* where each type's functions are, for the problems found once all are known *)
   let where = Hashtbl.create 8 in
@@ -1057,7 +1059,7 @@ let conversions (items : item list) : (string, conv) Hashtbl.t * Diag.t list =
         (* the struct or enum [te] names, when it is declared in this module *)
         let target (te : ty_expr) =
           match te.tdesc with
-          | TyName (n, args) when (Hashtbl.mem structs n || Hashtbl.mem enums n) && module_of n = module_of d.fn_name -> Some (n, args)
+          | TyName (n, args) when (Hashtbl.mem structs n || Hashtbl.mem enums n || List.mem n refined) && module_of n = module_of d.fn_name -> Some (n, args)
           | _ -> None
         in
         let rep_of (te : ty_expr) = try Ok (field_ty (List.map (fun g -> (g, TNamed (g, []))) d.fn_gen) te, te) with Unsupported w -> Error w in
@@ -1286,6 +1288,7 @@ let expand ?json ?yaml ?toml ?(rows = []) ?proto ?grpc ?shape ?(convs = Hashtbl.
     let known ?t st (e : expr) what note =
       st.sp <- e.espan;
       let t = match t with Some t -> repr t | None -> (match e.einst with [ (_, t) ] -> repr t | _ -> TErr) in
+      let t = named_refined t in
       if concrete t then (
         match closed st e.espan.file t with
         | Some c -> st.diags <- private_part e what t c :: st.diags; None

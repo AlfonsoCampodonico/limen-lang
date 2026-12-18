@@ -258,6 +258,26 @@ fn swap[T](p: Pair[T]) -> Pair[T] {
 - It cannot reuse the name of another type or item in its module, or of a built-in type (E0106).
 - A method declared on an alias is a method on the type it stands for: `fn total(self: Counts)` is a method on `Map[Str, Int]`, private to its file like any method on a built-in type.
 
+### Refined types
+
+`type Name = Base where range` declares a new type: the values of `Base` within `range`. Unlike an alias, it is a type of its own.
+
+```
+type Port = Int where 1..=65535
+type Replicas = Int where 0..
+type Percent = UInt8 where ..=100
+type Label = Str where len 1..=63
+```
+
+- The base is `Int`, a fixed-size integer type (`Int8` ... `UInt64`), or `Str`. An integer type is refined by its value, and `Str` by its length, written `len` (counted in bytes, as `len()` counts them). Anything else is E0141: another base, type parameters, `len` on an integer type or none on `Str`.
+- The range is `lo..=hi` (both ends included), `lo..<hi` (`hi` left out), `lo..` or `..=hi` and `..<hi` (open at one end); `..` with no end is a parse error (E0003). It must hold at least one value, and sit within the base type (`UInt8 where 0..=300` is E0141). `..=` is written only here.
+- **Literals are checked where they are written.** An integer literal, a negated one, or for `len` a plain string literal, given where a refined type is expected (a `let` with that type, an argument, a field, a function's result, an item of a `List` or array literal, a `match` arm's value) must be in range, or it is E0140: "0 is not a `Port`, which holds 1 to 65535".
+- **Any other value is checked when the program runs**, by `Port.from(v)`, which takes a value of the base type and returns `Result[Port, Str]`: `Port.from(70000)` is `Err("expected a whole number from 1 to 65535, found 70000")`. Handle it with `?`, `??` or `match` as any `Result`; a failed check is never a panic. A value of the base type where a `Port` is expected is E0201, with a note that says to check it with `Port.from(v)`. Another module writes `net.Port.from(v)`. `from` is the only function on the type itself (E0108 for others).
+- **A refined value is a value of its base** at the top level: a `Port` can be passed, returned or bound where an `Int` is expected, compared with an `Int`, printed, and its base type's methods called on it. Arithmetic on it gives the base, so `p + 1` is an `Int`, and the checker does not narrow a value after an `if`: to get a `Port` back, check it with `Port.from`. Inside a container it is not widened: a `List[Port]` is not a `List[Int]` (E0201); map it to change it.
+- `json`, `yaml` and `toml` (section 19) check a refined value as they decode it, at any depth: a field, a list's item, an `Option`. A value out of range fails the decode with the same message, naming its place ("`port`: expected a whole number from 1 to 65535, found 0", "`ports[1]`: ..."). Encoding writes the base value. `sql` binds it as its base and checks it as it reads a row.
+- At run time a refined value is its base value: it costs nothing to carry. In patterns, a refined value matches the base's literals (`match p { 22 => ..., _ => ... }`).
+- `pub type` exports it, like an alias. A refined type has no methods of its own, and no `shape` yet.
+
 ### Methods
 
 A function whose first parameter is named `self` is a method of that parameter's type, and is called with a dot:
@@ -1972,6 +1992,8 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0132 | a `@derive` the type cannot have: a field without `==`, an order, a map key's form, a default or a shape (one whose type has a field private to another module included) |
 | E0133 | a `default()` or a `shape.of()` whose type is not known, or has no `@derive(default)` or `@derive(shape)`, or a `shape.of()` of a type with a field private to another module |
 | E0134 | a `yield` where no generator can take it (a function that does not return `Iter[T]`, a closure, a `defer` body, a `group`, after a `defer`), `return value` in a generator, or a generator with a `mut` parameter |
+| E0140 | a literal outside the range of the refined type expected where it is written (`let p: Port = 0`) |
+| E0141 | a refined type that is not one: a base other than `Int`, a fixed-size integer type or `Str`, type parameters, `len` on an integer or none on a `Str`, an empty range, or one outside the base type |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -2041,7 +2063,9 @@ program    = { "use" IDENT | { attr } [ "pub" ] ( fn | struct | enum | interface
 attr       = "@" IDENT "(" literal { "," literal } ")" ;   (* no space after "@"; section 4 lists the set *)
            | "@derive" "(" IDENT { "," IDENT } [ "," ] ")" ;   (* before a struct or an enum *)
 literal    = STRING | INT | "true" | "false" ;  (* a STRING on one line, without interpolation *)
-alias      = "type" IDENT [ generics ] "=" type ;
+alias      = "type" IDENT [ generics ] "=" type [ "where" refine ] ;
+refine     = [ "len" ] ( bound ( ".." | "..=" bound | "..<" bound ) | ( "..=" | "..<" ) bound ) ;   (* section 4 *)
+bound      = [ "-" ] INT ;
 foreign    = "foreign" STRING "{" { { attr } [ "pub" ] [ "blocking" ] "fn" IDENT "(" [ fnparams ] ")" [ "->" type ] ( NL | ";" ) } "}" ;
 interface  = "interface" IDENT [ generics ] "{" { "fn" IDENT "(" [ "mut" ] "self" { "," fnparam } ")" [ "->" type ] ( "," | NL ) } "}" ;
 test       = "test" STRING [ "(" [ tparams ] ")" ] [ "for" ( IDENT | tuplepat ) "in" "[" expr { "," expr } [ "," ] "]" ] block ;

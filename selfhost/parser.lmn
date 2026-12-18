@@ -1956,6 +1956,54 @@ fn attach(p: Parser, attrs: List[Attr], item: ast.Item) -> Result[ast.Item, Pars
     }
 }
 
+// A refinement after `where`: `1..=65535`, `0..`, `..<10`, `-5..=5`, or
+// `len` and such a range. The ends are integer literals; at least one is
+// written.
+fn parse_refine(p0: Parser) -> Parsed[ast.Refine] {
+    let start = p0.span()
+    let len = p0.is_word("len")
+    let p = if len { p0.skip() } else { p0 }
+    let (lo, p) = refine_bound(p)?
+    let (hi, incl, p) = if p.is_sym("..<") {
+        match refine_bound(p.skip())? {
+            (Some(h), p) => (Some(h - 1), false, p),
+            (None, p) => {
+                return Err(p.expected("the end of the range after `..<`"))
+            },
+        }
+    } else if p.is_sym("..") {
+        let dots = p.span()
+        let p = p.skip()
+        if p.is_sym("=") && p.span().lo == dots.hi {
+            match refine_bound(p.skip())? {
+                (Some(h), p) => (Some(h), true, p),
+                (None, p) => {
+                    return Err(p.expected("the end of the range after `..=`"))
+                },
+            }
+        } else {
+            (None, true, p)
+        }
+    } else {
+        return Err(p.expected("a range, `1..=65535`, `0..` or `..<10`"))
+    }
+    let sp = merge(start, p.last_span())
+    if lo.is_none() && hi.is_none() {
+        return Err(error("E0003", sp, "a refinement's range needs at least one end: `0..` or `..=100`"))
+    }
+    Ok((ast.Refine { len, lo, hi, incl, span: sp }, p))
+}
+
+// An end of a refinement's range: an integer literal, maybe negative.
+fn refine_bound(p: Parser) -> Parsed[Option[Int]] {
+    let neg = p.is_sym("-")
+    let q = if neg { p.skip() } else { p }
+    match q.kind() {
+        IntLit(n) => Ok((Some(if neg { -n } else { n }), q.skip())),
+        _ => if neg { Err(q.expected("an integer")) } else { Ok((None, q)) },
+    }
+}
+
 fn parse_item(p: Parser, number: Int) -> Parsed[ast.Item] {
     let t = p.tok()
     match (t.kind, p.next_kind()) {
@@ -1972,7 +2020,13 @@ fn parse_item(p: Parser, number: Int) -> Parsed[ast.Item] {
             let (name, p) = p.skip().expect_ident()?
             let (generics, p) = plain_generics(p)?
             let (body, p) = parse_type(p.need("=")?)?
-            Ok((IType(ast.AliasDecl { name: name.text, span: name.span, generics, body, public: false, deprecated: None }), p))
+            let (refine, p) = if p.is_word("where") {
+                let (r, p) = parse_refine(p.skip())?
+                (Some(r), p)
+            } else {
+                (None, p)
+            }
+            Ok((IType(ast.AliasDecl { name: name.text, span: name.span, generics, body, public: false, deprecated: None, refine }), p))
         },
         _ => Err(p.unexpected(t, "an item (`fn`, `struct`, `enum`, `interface` or `type`)")),
     }

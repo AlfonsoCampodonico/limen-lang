@@ -300,7 +300,7 @@ let hover_items ~file text items =
           (fun (v, sp, tes) ->
             add sp (Doc.variant_sig text e v tes))
           e.en_variants
-      | IType a -> add a.ty_span ("type " ^ a.ty_name ^ " = " ^ slice text a.ty_body.tspan))
+      | IType a -> add a.ty_span ("type " ^ a.ty_name ^ " = " ^ slice text a.ty_body.tspan ^ (match a.ty_where with Some r -> " where " ^ refine_text r | None -> "")))
     items;
   !acc
 

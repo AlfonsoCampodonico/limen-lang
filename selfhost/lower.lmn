@@ -54,6 +54,9 @@ pub struct Ro {
     pub subst: types.Subst,
     pub ifaces: Map[Str, List[env.IfaceMethod]],
     pub iface_gen: Map[Str, List[Str]],
+    // the refined types, each with its base, which is what code sees:
+    // given to `resolve` after the type parameters
+    pub refined: List[(Str, types.Ty)],
 }
 
 // A `defer` being lowered: its body, the names in scope at the defer, the
@@ -159,6 +162,7 @@ pub fn show(t: types.Ty) -> Str {
         TBytes => "Bytes",
         TFixed(sg, n) => types.fixed_name(sg, n),
         TUnit => "()",
+        TRefined(n, _) => n,
         TList(a) => "List[" + show(a) + "]",
         TFn(ps, r) => "fn(" + show_all(ps) + ") -> " + show(r),
         TNamed(n, args) if ast.is_tuple_name(n) => "(" + show_all(args) + ")",
@@ -409,7 +413,7 @@ pub fn field_types(ro: Ro, t: types.Ty) -> List[(Str, types.Ty)] {
         TNamed(n, args) => {
             let s = ro.structs[n]
             let env = s.generics.zip(args)
-            s.fields.map(|f| (f.name, resolve(env, f.ty)))
+            s.fields.map(|f| (f.name, resolve(env + ro.refined, f.ty)))
         },
         _ => panic("field_types"),
     }
@@ -421,7 +425,7 @@ pub fn variants(ro: Ro, t: types.Ty) -> List[(Str, List[types.Ty])] {
         TNamed(n, args) => {
             let e = ro.enums[n]
             let env = e.generics.zip(args)
-            e.variants.map(|v| (v.name, v.payload.map(|p| resolve(env, p))))
+            e.variants.map(|v| (v.name, v.payload.map(|p| resolve(env + ro.refined, p))))
         },
         _ => panic("variants"),
     }
@@ -959,6 +963,8 @@ fn panic_block(mut self: Lx, msg: ir.Atom, sp: ast.Span) -> List[ir.Stmt] {
 fn lower_call(mut self: Lx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr], ty: types.Ty) -> ir.Atom {
     let sp = e.span
     match callee.desc {
+        // a refined value is its base
+        EVar("#refine") => self.lower(args[0]),
         EVar(n) => {
             let no_local = self.not_local(n)
             if no_local && !self.ro.fns.contains(n) {
@@ -1375,7 +1381,7 @@ fn method_fn(mut self: Lx, t: types.Ty, m: Str, ps: List[types.Ty]) -> Str {
         TMut(a) => a,
         _ => p,
     })
-    self.instance(key, derive_targs(d, [t] + plain))
+    self.instance(key, derive_targs(d, [t] + plain, self.ro.refined))
 }
 
 fn lower_try(mut self: Lx, x: ast.Expr, context: Option[ast.Expr]) -> ir.Atom {
@@ -1827,8 +1833,8 @@ fn or_chain(mut self: Lx, a: ir.Atom, t: types.Ty, branches: List[(ast.Pat, List
 
 // The type arguments of generic function `d` called with arguments of the
 // given concrete types.
-fn derive_targs(d: ast.FnDecl, act: List[types.Ty]) -> List[(Str, types.Ty)] {
-    let genv = d.generics.map(|g| (g, TParam(g)))
+fn derive_targs(d: ast.FnDecl, act: List[types.Ty], refined: List[(Str, types.Ty)]) -> List[(Str, types.Ty)] {
+    let genv = d.generics.map(|g| (g, TParam(g))) + refined
     let decl = d.params.map(|p| resolve(genv, p.ty))
     let found = if decl.len() == act.len() { match_all(decl, act, []) } else { [] }
     d.generics.map(|g| (g, found.find(|p| p.0 == g).map(|p| p.1) ?? TUnit))
@@ -1900,7 +1906,7 @@ fn lower_method(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args: List
             let env = self.inst_of(e)
             // reached through an interface bound, the checker only knew a
             // type parameter: read the instantiation off the actual types
-            let targs = if d.generics.all(|g| env.any(|p| p.0 == g)) { env } else { derive_targs(d, ([recv] + args).map(|x| self.tyof(x))) }
+            let targs = if d.generics.all(|g| env.any(|p| p.0 == g)) { env } else { derive_targs(d, ([recv] + args).map(|x| self.tyof(x)), self.ro.refined) }
             let c = self.instance(key, targs)
             return self.call(c, [recv] + args, ty)
         },
@@ -2519,14 +2525,14 @@ fn lower_fn(mut self: Lx, job: Job) -> ir.Fn {
     let d = job.decl
     let env = job.targs
     let ret = match d.ret {
-        Some(te) => resolve(env, te),
+        Some(te) => resolve(env + self.ro.refined, te),
         None => TUnit,
     }
     self.cur = new_frame(env, ret)
     self.parents = []
     let mut params: List[ir.Var] = []
     for p in d.params {
-        let v = self.fresh_var(p.name, resolve(env, p.ty))
+        let v = self.fresh_var(p.name, resolve(env + self.ro.refined, p.ty))
         let v = { v with by_ref: p.mutable }
         self.bind(p.name, v)
         params.push(v)
@@ -2547,6 +2553,7 @@ pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item]
     let mut enums: Map[Str, ast.EnumDecl] = map()
     let mut owners: Map[Str, Int] = map()
     let mut first_owner: Map[Str, Str] = map()
+    let mut refined: List[(Str, types.Ty)] = []
     for i in checked_prelude + user_items {
         match i {
             IFn(d) => {
@@ -2562,7 +2569,13 @@ pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item]
                     first_owner[v.name] = e.name
                 }
             },
-            IIface(_) | IType(_) => {},
+            IType(a) => match a.refine {
+                Some(_) => {
+                    refined.push((a.name, resolve([], a.body)))
+                },
+                None => {},
+            },
+            IIface(_) => {},
         }
     }
     let mut ctors: Map[Str, Str] = map()
@@ -2571,7 +2584,7 @@ pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item]
             ctors[v] = first_owner[v]
         }
     }
-    let ro = Ro { lines, profile, fns, structs, enums, ctors, types: st.types, insts: st.insts, defaults: st.defaults, nested: st.nested, subst: st.subst, ifaces: cx.ifaces, iface_gen: cx.iface_gen }
+    let ro = Ro { lines, profile, fns, structs, enums, ctors, types: st.types, insts: st.insts, defaults: st.defaults, nested: st.nested, subst: st.subst, ifaces: cx.ifaces, iface_gen: cx.iface_gen, refined }
     let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", used: map(), vars: 0, guards: 0, cur: new_frame([], TUnit), parents: [], pure_fns: [] }
     let field = |p: ast.Param| match p.ty.desc {
         TyName("Fs", _) => "fs",
@@ -2633,7 +2646,7 @@ pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item]
     }
     let main_ret = match main_decl {
         Some(d) => match d.ret {
-            Some(te) => resolve([], te),
+            Some(te) => resolve(lx.ro.refined, te),
             None => TUnit,
         },
         None => TUnit,

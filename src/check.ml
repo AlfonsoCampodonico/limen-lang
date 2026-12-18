@@ -29,6 +29,34 @@ let builtin_bounds = [ "Ordered"; "Key" ]
    methods in [ifaces] mention them as TParam. *)
 let iface_gen : (string, string list) Hashtbl.t = Hashtbl.create 8
 
+(* The refinement of each refined type, by qualified name; its base is in
+   [Types.refined]. *)
+let refines : (string, Ast.refine) Hashtbl.t = Hashtbl.create 8
+
+(* [t] with a refined type replaced by its base, as operators see it. *)
+let unrefined t = match repr t with TRefined (_, b) -> b | t -> t
+
+(* [got] as it goes where [want] is expected: a refined value where its
+   base is expected is the base. *)
+let widened got want = match (repr got, repr want) with TRefined (_, b), (TInt | TStr | TFixed _) -> b | _ -> got
+
+(* Does integer [v] lie in refinement [r]'s range? *)
+let in_range (r : Ast.refine) v =
+  (match r.rf_lo with Some l -> Int64.compare v l >= 0 | None -> true) && match r.rf_hi with Some h -> Int64.compare v h <= 0 | None -> true
+
+(* The values a refined type holds, for messages: "1 to 65535", "at least 0",
+   "lengths from 1 to 63". *)
+let range_words (r : Ast.refine) =
+  let s = Int64.to_string in
+  let core =
+    match (r.rf_lo, r.rf_hi) with
+    | Some l, Some h -> sprintf "%s to %s" (s l) (s h)
+    | Some l, None -> sprintf "at least %s" (s l)
+    | None, Some h -> sprintf "at most %s" (s h)
+    | None, None -> "any"
+  in
+  if r.rf_len then "lengths " ^ core else core
+
 (* The calls `x.m()` through a bound whose interface has a default `m`, by
    the span of `m`: that interface and its arguments. Lowering calls the
    default, `I$m`, for a type without a method `m` of its own. *)
@@ -448,6 +476,9 @@ let rec resolve ctx env (te : ty_expr) : ty =
     | "Atomic" -> simple TAtomic
     | "Shared" -> if want 1 then TShared (List.hd args') else TErr
     | "Map" -> if want 2 then TMap (List.nth args' 0, List.nth args' 1) else TErr
+    | _ when (not (List.mem_assoc n env)) && Hashtbl.mem Types.refined n ->
+      deprecated_use ctx ~what:(short n) ~key:n te.tspan;
+      simple (TRefined (n, Hashtbl.find Types.refined n))
     | _ -> (
       match List.assoc_opt n env with
       | Some t -> param_kind ctx n false te.tspan; simple t
@@ -1099,8 +1130,9 @@ let int_methods = build_methods TInt
 let float_methods = build_methods TFloat
 let bool_methods = build_methods TBool
 
-let methods (t : ty) =
+let rec methods (t : ty) =
   match t with
+  | TRefined (_, b) -> methods b (* a refined value has its base's methods *)
   | TStr -> str_methods
   | TBytes -> bytes_methods
   | TInt -> int_methods
@@ -1660,6 +1692,24 @@ and check_expr_inner ctx f e : ty =
 (* Check [e] against an expected type; closures get their parameter types from it. *)
 and expect ctx f e want =
   match (e.edesc, repr want) with
+  (* a literal where a refined type is expected is one, if it is in range *)
+  | EInt v, TRefined (n, b) ->
+    expect ctx f e b;
+    refined_literal ctx e.espan n (Int64.to_string v) (Some v);
+    e.ety <- want
+  | EUn (Neg, { edesc = EInt v; _ }), TRefined (n, b) ->
+    expect ctx f e b;
+    refined_literal ctx e.espan n ("-" ^ Int64.to_string v) (Some (Int64.neg v));
+    e.ety <- want
+  | EStr parts, TRefined (n, TStr) when List.for_all (function SPLit _ -> true | SPExpr _ -> false) parts ->
+    let len = List.fold_left (fun k p -> match p with SPLit x -> k + String.length x | SPExpr _ -> k) 0 parts in
+    refined_literal ctx e.espan n (sprintf "a string of length %d" len) (Some (Int64.of_int len));
+    e.ety <- want
+  (* `#refine(v)`, only in the `from` function written for a refined type:
+     [v], already checked, as the refined type *)
+  | ECall ({ edesc = EVar "#refine"; _ }, [ x ]), TRefined (_, b) ->
+    expect ctx f x b;
+    e.ety <- want
   (* an integer literal where a fixed-size integer is expected is one, if it fits *)
   | EInt v, TFixed (s, bits) ->
     if not (fixed_fits s bits v) then err ctx "E0201" e.espan (does_not_fit (Int64.to_string v) s bits);
@@ -1671,7 +1721,7 @@ and expect ctx f e want =
   | EUn (Neg, { edesc = EInt _; _ }), TFixed (false, bits) ->
     err ctx "E0201" e.espan (sprintf "a `UInt%d` cannot be negative" bits);
     e.ety <- want
-  | EList es, TList el when (match repr el with TFixed _ -> true | _ -> false) ->
+  | EList es, TList el when (match repr el with TFixed _ | TRefined _ -> true | _ -> false) ->
     List.iter (fun x -> expect ctx f x el) es;
     e.ety <- want
   | EList es, TArray (el, n) ->
@@ -1785,9 +1835,26 @@ and expect_plain ctx f e want =
     let t = check_closure ctx f ps body (Some want) in
     e.ety <- t;
     unify_at ctx e.espan want t
-  | _ ->
+  | _ -> (
     let t = check_expr ctx f e in
-    unify_at ctx e.espan want t
+    match (repr want, repr t) with
+    | TRefined (n, b), got when (match got with TRefined _ | TVar _ | TErr -> false | _ -> (try unify b got; true with Mismatch -> false)) ->
+      (* a value of the base becomes a refined one only through its check *)
+      err ctx "E0201" e.espan
+        (sprintf "expected `%s`, found `%s`" (show want) (show t))
+        ~notes:[ sprintf "check it with `%s.from(v)`, which gives a `Result[%s, Str]`" (short n) (short n) ]
+    (* a refined value goes where its base is expected: a `Port` is an `Int` *)
+    | _ -> unify_at ctx e.espan want (widened t want))
+
+(* A literal [shown] (its value or length [v]) given where refined type [n]
+   is expected: E0140 when it is out of range. *)
+and refined_literal ctx sp n shown v =
+  match (Hashtbl.find_opt refines n, v) with
+  | Some r, Some v when not (in_range r v) ->
+    err ctx "E0140" sp
+      (sprintf "%s is not a `%s`, which holds %s" shown (short n) (range_words r))
+      ~notes:[ sprintf "a value that is not a literal becomes a `%s` through `%s.from(v)`, which checks it" (short n) (short n) ]
+  | _ -> ()
 
 and check_var ctx f e n sp =
   match find_var f n with
@@ -2400,6 +2467,8 @@ and check_method_value ?rt ctx f e recv name nsp args =
       repr t
     | None, _ -> repr (check_expr ctx f recv)
   in
+  (* a refined value has its base's methods *)
+  let rt = unrefined rt in
   let name =
     match rt with
     | TNamed ("Result", _) when name = "map_err" ->
@@ -2943,7 +3012,9 @@ and check_try_ok ctx f x context sp =
     TErr
 
 and check_bin ctx f op a b sp =
-  let ta = check_expr ctx f a in
+  (* a refined value is its base in an operation: `p + 1` and `p < q` are
+     an `Int`'s *)
+  let ta = unrefined (check_expr ctx f a) in
   match op with
   | And | Or ->
     unify_at ctx a.espan TBool ta;
@@ -2972,7 +3043,7 @@ and check_bin ctx f op a b sp =
     let ta =
       match (a.edesc, repr ta) with
       | EInt _, TInt -> (
-        let tb = check_expr ctx f b in
+        let tb = unrefined (check_expr ctx f b) in
         match repr tb with
         | TFixed _ -> expect ctx f a tb; tb
         | _ -> unify_at ctx b.espan ta tb; ta)
@@ -3300,6 +3371,7 @@ and check_pat ctx f t p =
   match p.pdesc with
   | PWild -> ()
   | PBind n -> bind f n { vty = t; vmut = false; vspan = p.pspan; vkind = KPat }
+  | (PInt _ | PStr _) when (match repr t with TRefined _ -> true | _ -> false) -> check_pat ctx f (unrefined t) p
   | PInt v -> (
     match repr t with
     (* a fixed-size integer matches literals that fit in it *)
@@ -4133,12 +4205,13 @@ let check_fn ctx (d : fn_decl) (s : fsig) =
          ~notes:[ "hand it out with `yield`" ])
   | t when has_dyn t -> expect_block ctx f d.fn_body s.ret (* the body's value becomes `dyn`, branch by branch *)
   | _ when (match d.fn_body.tail with Some x -> needs_type x | None -> false)
+           || (match repr s.ret with TRefined _ | TList (TRefined _) -> true | _ -> false)
            || (match (d.fn_body.tail, repr s.ret) with Some { edesc = EInt _ | EList _ | EUn (Neg, { edesc = EInt _; _ }); _ }, (TFixed _ | TList (TFixed _)) -> true | _ -> false) ->
     (* a closure in the body's value takes its types from the return type *)
     expect_block ctx f d.fn_body s.ret
   | _ ->
   let bt = check_block ctx f d.fn_body in
-  try unify s.ret bt
+  try unify s.ret (widened bt s.ret)
   with Mismatch ->
     let b = d.fn_body in
     let sp = match b.tail with Some e -> e.espan | None -> { b.bspan with lo = b.bspan.hi - 1 } in
@@ -4266,6 +4339,54 @@ type effects = {
   x_defaults : (Span.t * (string * ty list)) list;
 }
 
+(* A refined type's base: an integer type, or `Str`. *)
+let refined_base (a : alias_decl) =
+  match a.ty_body.tdesc with
+  | TyName (n, []) -> (match n with "Int" | "Int64" -> Some TInt | "Str" -> Some TStr | _ -> fixed_of_name n)
+  | _ -> None
+
+(* What is wrong with a refined type's declaration (E0141), each with its
+   place, message and notes; none for one that is a refined type. Pure, so
+   the language server's incremental check drops the same functions. *)
+let refined_problems (a : alias_decl) =
+  match a.ty_where with
+  | None -> []
+  | Some r -> (
+    let bad msg notes = (r.rf_span, msg, notes) in
+    match refined_base a with
+    | None ->
+      [ ( a.ty_body.tspan,
+          (match a.ty_body.tdesc with
+           | TyName (n, []) -> sprintf "a refined type is an integer type or `Str` with a range, not `%s`" (short n)
+           | _ -> "a refined type is an integer type or `Str` with a range"),
+          [ "write `type Port = Int where 1..=65535`, or `type Label = Str where len 1..=63`" ] ) ]
+    | Some b ->
+      (if a.ty_gen <> [] then [ (a.ty_span, sprintf "a refined type has no type parameters, but `%s` has some" (short a.ty_name), []) ] else [])
+      @ (match (b, r.rf_len) with
+         | TStr, false -> [ bad "a `Str` is refined by its length: `Str where len 1..=63`" [] ]
+         | (TInt | TFixed _), true -> [ bad (sprintf "`len` refines a `Str`; an integer type is refined by its value: `%s where 1..=65535`" (show b)) [] ]
+         | _ -> [])
+      @ (match (r.rf_lo, r.rf_hi) with
+         | Some l, Some h when Int64.compare l h > 0 -> [ bad (sprintf "the range `%s` holds no values" (range_text r)) [ "write the smaller end first" ] ]
+         | _ -> [])
+      @ (match b with
+         | TFixed (sg, bits) ->
+           List.filter_map (fun v -> if fixed_fits sg bits v then None else Some (bad (does_not_fit (Int64.to_string v) sg bits) [])) (List.filter_map Fun.id [ r.rf_lo; r.rf_hi ])
+         | _ -> [])
+      @ (match r.rf_lo with Some l when r.rf_len && Int64.compare l 0L < 0 -> [ bad "a length is never negative" [] ] | _ -> []))
+
+(* A function the loader wrote for a refined type that is not one
+   (`Port$from`, `Port$to`): it is not checked, since its declaration's
+   error says what is wrong. *)
+let refined_dropped (items : item list) (d : fn_decl) =
+  d.fn_convert <> None
+  &&
+  match String.rindex_opt d.fn_name '$' with
+  | Some k when List.mem (String.sub d.fn_name (k + 1) (String.length d.fn_name - k - 1)) [ "from"; "to" ] ->
+    let t = String.sub d.fn_name 0 k in
+    List.exists (function IType ({ ty_name; ty_where = Some _; _ } as a) -> ty_name = t && refined_problems a <> [] | _ -> false) items
+  | _ -> false
+
 let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record : fn_decl -> effects -> unit = fun _ _ -> ())
     (user_items : item list) : Diag.t list * fn_info list =
   let ctx =
@@ -4306,6 +4427,8 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
   Hashtbl.reset param_defaults;
   Hashtbl.reset param_muts;
   Hashtbl.reset ifaces;
+  Hashtbl.reset refines;
+  Hashtbl.reset Types.refined;
   Hashtbl.reset default_calls;
   Hashtbl.reset iface_mut_self;
   List.iter (fun b -> Hashtbl.replace ifaces b []) builtin_bounds;
@@ -4321,6 +4444,19 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
   let deferred = ref [] in
   let take_pending bounds = deferred := (bounds, !pending) :: !deferred; pending := [] in
   let items = Prelude.items () @ user_items in
+  (* 1a'. refined types, `type Port = Int where 1..=65535`: their base is
+     an integer type, or `Str` with `len`, and their range holds values *)
+  List.iter
+    (function
+      | IType ({ ty_where = Some r; _ } as a) -> (
+        match refined_problems a with
+        | [] ->
+          Option.iter (fun b -> Hashtbl.replace Types.refined a.ty_name b) (refined_base a);
+          Hashtbl.replace refines a.ty_name r
+        | ps -> List.iter (fun (sp, msg, notes) -> err ctx "E0141" sp msg ~notes) ps)
+      | _ -> ())
+    items;
+  let items = List.filter (function IFn d -> not (refined_dropped items d) | _ -> true) items in
   let deprecate key = Option.iter (fun (msg, (asp : Span.t)) -> Hashtbl.replace deprecated key (msg, asp.file)) in
   List.iter
     (function
@@ -4923,7 +5059,7 @@ let check_incremental (c : cache) (user_items : item list) : item list * Diag.t 
   let files = Hashtbl.create 16 and order = ref [] in
   List.iter
     (function
-      | IFn d when d.fn_foreign = None ->
+      | IFn d when d.fn_foreign = None && not (refined_dropped user_items d) ->
         let f = d.fn_span.file in
         if not (Hashtbl.mem files f) then order := f :: !order;
         Hashtbl.replace files f (d :: Option.value ~default:[] (Hashtbl.find_opt files f))
@@ -4952,7 +5088,7 @@ let check_incremental (c : cache) (user_items : item list) : item list * Diag.t 
   let items =
     List.map
       (function
-        | IFn d as it when d.fn_foreign = None -> (
+        | IFn d as it when d.fn_foreign = None && not (refined_dropped user_items d) -> (
           match Hashtbl.find_opt left d.fn_span.file with
           | Some (o :: rest) -> Hashtbl.replace left d.fn_span.file rest; IFn o
           | _ -> it)

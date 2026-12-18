@@ -398,7 +398,10 @@ pub fn items(files: List[diag.Source], text: Str, file: Int, st: env.State, item
                     acc.push((v.span, doc.variant_sig(text, v)))
                 }
             },
-            IType(a) => acc.push((a.span, "type " + a.name + " = " + lsp_slice(files, text, a.body.span))),
+            IType(a) => acc.push((a.span, "type " + a.name + " = " + lsp_slice(files, text, a.body.span) + match a.refine {
+                Some(r) => " where " + ast.refine_text(r),
+                None => "",
+            })),
         }
     }
     acc

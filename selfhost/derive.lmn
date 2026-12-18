@@ -99,6 +99,9 @@ struct Gen {
     sp: ast.Span,
     structs: Map[Str, ast.StructDecl],
     enums: Map[Str, ast.EnumDecl],
+    // the refined types, which convert through the two functions written
+    // for each
+    refined: List[Str],
     // the types with `@encode` or `@decode`, by name
     convs: Map[Str, Conv],
     // a type, shown, and its number
@@ -1627,6 +1630,7 @@ pub struct Conversions {
 pub fn conversions(items: List[ast.Item], c: typecheck.Checked) -> Conversions {
     let mut structs: Map[Str, ast.StructDecl] = map()
     let mut enums: Map[Str, ast.EnumDecl] = map()
+    let mut refined: List[Str] = []
     for i in items {
         match i {
             IStruct(s) => {
@@ -1635,11 +1639,12 @@ pub fn conversions(items: List[ast.Item], c: typecheck.Checked) -> Conversions {
             IEnum(e) => {
                 enums[e.name] = e
             },
+            IType(a) if a.refine.is_some() => refined.push(a.name),
             _ => {},
         }
     }
     let span0 = ast.Span { file: 0, lo: 0, hi: 0 }
-    let g = Gen { q: "", vt: "", other: "", foreign: [], fallible: false, sp: span0, structs, enums, convs: map(), names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst }
+    let g = Gen { q: "", vt: "", other: "", foreign: [], fallible: false, sp: span0, structs, enums, refined, convs: map(), names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst }
     let mut convs: Map[Str, Conv] = map()
     let mut order: List[Str] = []
     let mut diags: List[diag.Diag] = []
@@ -1809,7 +1814,7 @@ fn param_names(args: List[ast.TyExpr]) -> List[Str] {
 // The struct or enum `te` names, when it is declared in `d`'s module.
 fn target(g: Gen, d: ast.FnDecl, te: ast.TyExpr) -> Option[(Str, List[ast.TyExpr])] {
     match te.desc {
-        TyName(n, args) if (g.structs.contains(n) || g.enums.contains(n)) && module_of(n) == module_of(d.name) => Some((n, args)),
+        TyName(n, args) if (g.structs.contains(n) || g.enums.contains(n) || g.refined.contains(n)) && module_of(n) == module_of(d.name) => Some((n, args)),
         _ => None,
     }
 }
@@ -1818,6 +1823,8 @@ fn target(g: Gen, d: ast.FnDecl, te: ast.TyExpr) -> Option[(Str, List[ast.TyExpr
 fn deep(s: types.Subst, t: types.Ty) -> types.Ty {
     let all = |ts: List[types.Ty]| ts.map(|x| deep(s, x))
     match s.repr(t) {
+        // a refined type converts as a named type through its functions
+        TRefined(n, _) => TNamed(n, []),
         TList(a) => TList(deep(s, a)),
         TChan(a) => TChan(deep(s, a)),
         TShared(a) => TShared(deep(s, a)),
@@ -1885,7 +1892,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
         None => "",
     }
     let foreign = |ms: List[(Option[Str], Str)]| ms.map(|m| qualified(m.0, m.1)).filter(|n| n != "")
-    let mut g = Gen { q: json ?? "", vt: "Value", other: qualified(yaml, "Node"), foreign: foreign([(toml, "Value")]), fallible: false, sp: span0, structs, enums, convs, names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst }
+    let mut g = Gen { q: json ?? "", vt: "Value", other: qualified(yaml, "Node"), foreign: foreign([(toml, "Value")]), fallible: false, sp: span0, structs, enums, refined: [], convs, names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst }
     // yaml's conversions are json's, over yaml.Node, in the yaml module
     let mut y = { g with q: yaml ?? "", vt: "Node", other: qualified(json, "Value") }
     // toml's too, over its own Node, a toml.Value or the null TOML lacks,
@@ -1893,7 +1900,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
     let mut tg = { g with q: toml ?? "", vt: "Node", other: qualified(toml, "Value"), foreign: foreign([(json, "Value"), (yaml, "Node")]), fallible: true }
     // the modules that read rows into structs, each writing its own
     // conversions, and their problems
-    let mut rgs = rows.map(|q| Gen { q, vt: "Value", other: "", foreign: [], fallible: false, sp: span0, structs, enums, convs, names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst })
+    let mut rgs = rows.map(|q| Gen { q, vt: "Value", other: "", foreign: [], fallible: false, sp: span0, structs, enums, refined: [], convs, names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst })
     let mut rdiags: List[List[diag.Diag]] = rows.map(|_| [])
     // protobuf's, in the protobuf module
     let mut pg = { g with q: proto ?? "", vt: "", other: "", foreign: [] }
