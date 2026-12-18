@@ -113,6 +113,7 @@ fn fv_block(bound: List[Str], acc: List[Str], b: ast.Block) -> List[Str] {
                 acc = fv_block(bound, acc, body)
             },
             SLetPat(..) | SForPat(..) | SLetElse(..) | SWhileLet(..) => panic("destructuring is expanded when modules load"),
+            SLabelled(..) | SBreakTo(..) | SContinueTo(..) => panic("labels are expanded when modules load"),
         }
     }
     match b.tail {
@@ -167,6 +168,7 @@ fn block_escape(b: ast.Block) -> Bool {
         SWhile(c, body) => has_escape(c) || block_escape(body),
         SFor(_, _, e, body) => has_escape(e) || block_escape(body),
         SLetPat(..) | SForPat(..) | SLetElse(..) | SWhileLet(..) => panic("destructuring is expanded when modules load"),
+            SLabelled(..) | SBreakTo(..) | SContinueTo(..) => panic("labels are expanded when modules load"),
         SBreak | SContinue => false,
         // a deferred body cannot leave (E0115)
         SDefer(_) => false,

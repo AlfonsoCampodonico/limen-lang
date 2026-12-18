@@ -291,6 +291,13 @@ pub enum StmtDesc {
     SLetElse(Pat, Expr, Option[Block]),
     SBreak,
     SContinue,
+    // `outer: for x in xs { ... }`: a `while` or `for` with a label, its
+    // span, and the loop; expanded when modules load
+    SLabelled(Str, Span, Stmt),
+    // `break outer`: the label and its span; expanded likewise
+    SBreakTo(Str, Span),
+    // `continue outer`; expanded likewise
+    SContinueTo(Str, Span),
     SDefer(Block),
 }
 
@@ -466,6 +473,11 @@ pub struct IfaceDecl {
     pub mut_self: List[Str],
     pub public: Bool,
     pub deprecated: Option[(Str, Span)],
+    // the methods written with a body, `fn describe(self) -> Str { ... }`:
+    // their default, which a type without its own uses. When modules load
+    // each becomes a generic function, `Shape$describe`, and the interface
+    // keeps none.
+    pub bodies: List[(Str, Block)],
 }
 
 // `type Seen = Map[Str, Int]`
@@ -573,4 +585,9 @@ fn add_name(n: Str, span: Span, mut out: List[(Str, Span)]) {
     if !out.any(|x| x.0 == n) {
         out.push((n, span))
     }
+}
+
+// Interface [i]'s default body for method [m], if it has one.
+pub fn default_body(i: IfaceDecl, m: Str) -> Option[Block] {
+    i.bodies.find(|b| b.0 == m).map(|b| b.1)
 }

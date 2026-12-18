@@ -194,7 +194,8 @@ and walk_block f b =
       | SLetElse (_, e, b) -> walk_expr f e; Option.iter (walk_block f) b
       | SForPat (_, e, b) -> walk_expr f e; walk_block f b
       | SDefer b -> walk_block f b
-      | SBreak | SContinue -> ())
+      | SLabelled (_, _, s) -> walk_block f { stmts = [ s ]; tail = None; bspan = s.sspan }
+      | SBreak | SContinue | SBreakTo _ | SContinueTo _ -> ())
     b.stmts;
   Option.iter (walk_expr f) b.tail
 

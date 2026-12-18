@@ -265,7 +265,8 @@ let index (items : item list) : occ list =
           | SWhileLet (cs, b) -> block (conds env cs) b; env
           | SLetElse (p, e, b) -> expr env e; Option.iter (block env) b; pat env p
           | SDefer b -> block env b; env
-          | SBreak | SContinue -> env)
+          | SLabelled (_, _, s) -> block env { stmts = [ s ]; tail = None; bspan = s.sspan }; env
+          | SBreak | SContinue | SBreakTo _ | SContinueTo _ -> env)
         env b.stmts
     in
     Option.iter (expr env) b.tail

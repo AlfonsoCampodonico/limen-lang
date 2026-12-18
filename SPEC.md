@@ -304,6 +304,19 @@ total([Circle { r: 1.0 }, Circle { r: 2.0 }])   // Circle has `area` and `name`
 ```
 
 - Inside the function, a value of type `T` has exactly the methods its bounds declare. Several bounds are joined with `+`: `[T: Shape + Named]`.
+- An interface method can have a body, its **default**: a method written once over the others, which a type that has the other methods gets without writing it, and which a type may still write for itself.
+
+```limen
+interface Shape {
+    fn area(self) -> Float
+    fn name(self) -> Str
+    fn describe(self) -> Str {
+        "{self.name()} of area {self.area()}"
+    }
+}
+```
+
+  A type satisfies `Shape` with `area` and `name`; its own `describe`, if it has one, is used instead of the default, and must have the declared type as any method must (E0111). The body is checked once, as a generic function over a `Self` bounded by the interface: `self` has the interface's methods and nothing else, so it calls the others, the default methods included, and a `mut self` default changes its receiver through `mut self` methods. A default is reached through the interface, in a function bounded by it (`fn show[T: Shape](s: T)`, `s.describe()`) or on a `dyn Shape` value; on a value of the type itself, `circle.describe()` names only the type's own methods (E0105), since nothing in the type says that it is a `Shape`. Code is still generated for each type used, so a default costs what a method of the type's own does.
 - At each call the compiler checks that the type used for `T` has every method with the same parameter and result types (E0111). Built-in types count with their built-in methods, so `Clock` satisfies `interface Ticker { fn now_ms(self) -> Int }`.
 - An interface method's parameters can be `mut`, `self` included, and a method satisfies it only with the same markers (E0111, with a note naming the parameter):
 
@@ -705,6 +718,7 @@ for Todo { id, title, .. } in todos { ... }
 m[key] = value            // insert into a map (needs mut)
 break
 continue
+outer: for row in grid { ... }   // a label, for `break outer` and `continue outer`
 defer f.close()           // runs when the enclosing block is left
 defer { ... }
 expr
@@ -713,6 +727,22 @@ expr
 - Parameters, unless declared `mut` (section 4), and pattern bindings are immutable. Use `let mut y = y` to get a mutable copy.
 - `for` iterates over a snapshot: changing the list inside the loop does not affect the iteration. Over a range, both bounds are evaluated once, before the first iteration.
 - `break` and `continue` only work inside loops, not across closures (E0208).
+- A `while` or `for` (any form: `while let`, `for (k, v) in ...`) can have a label, a name and a `:` before it on the same line: `outer: for row in grid { ... }`. `break outer` and `continue outer`, with the label on the same line, leave or continue that loop from any loop inside it, running the `defer`s and dropping the values of every block they leave, as a plain `break` does on the way out. Without a label, `break` and `continue` take the innermost loop, as before. A label is seen by the `break` and `continue` in its loop's body, but not inside a closure, `group` or `defer` there, which cannot leave the loop at all; a label no loop around has, and a label a loop around already has, are E0208. Labels are local to the loop: two loops one after the other can both be `outer`.
+
+```limen
+fn find(grid: List[List[Int]], want: Int) -> Option[(Int, Int)] {
+    let mut found = None
+    rows: for i in 0..<grid.len() {
+        for j in 0..<grid[i].len() {
+            if grid[i][j] == want {
+                found = Some((i, j))
+                break rows
+            }
+        }
+    }
+    found
+}
+```
 - Only variables, fields, list or array elements, bytes of `Bytes` (`b[i] = 255`) and map entries, and paths through them such as `m[k].x` or `xs[i].tags[j]`, can be assigned (E0209). A byte of `Bytes` cannot be passed as `mut` (E0209): assign it instead.
 
 ### if let, while let and let ... else
@@ -1895,7 +1925,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0205 | assignment to something immutable |
 | E0206 | missing struct field, in a literal or in a struct pattern without `..`; a pattern for another module's struct that needs `..` |
 | E0207 | type unknown here |
-| E0208 | `break`/`continue` outside a loop |
+| E0208 | `break`/`continue` outside a loop, or with a label no loop around has |
 | E0209 | invalid assignment target |
 | E0210 | the alternatives of an or-pattern bind different names, or a name with different types |
 | E0211 | a tuple assignment whose right side is not a tuple of as many items |

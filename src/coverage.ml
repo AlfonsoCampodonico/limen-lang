@@ -61,6 +61,7 @@ let coverable (items : item list) : (string * int) list =
         | SWhileLet (cs, b) -> conds cs; block b
         | SLetElse (_, e, b) -> expr e; Option.iter block b
         | SBreak | SContinue -> ()
+        | SLabelled _ | SBreakTo _ | SContinueTo _ -> () (* expanded when modules load *)
         | SDefer b -> block b)
       b.stmts;
     (* nor is the call such a block ends with *)

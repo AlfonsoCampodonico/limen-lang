@@ -1,0 +1,10 @@
+fn f(xs:List[List[Int]])->Int{
+    outer:   for row in xs{
+        inner:for x in row { if x==0 {continue outer}
+            if x<0{ break   outer }
+            while true{break inner}
+        }
+    }
+    done: while let [a,..]=xs{ break done }
+    0
+}
