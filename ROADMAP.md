@@ -441,6 +441,15 @@ book and SPEC.md describe 1.0 exactly.
   `put_i16_le` and the rest). A foreign `mut b: Bytes` is a `void *` C
   writes into. hex, base64, uuid, hash, compress, websocket, postgres and
   redis build their bytes this way instead of through `List[Int]`.
+- Editions: how the language changes after 1.0 without breaking what
+  built on it, as Rust's editions do. A package says in limen.toml which
+  edition it is written in (`edition = "2027"`, 1.0's when it says
+  none); a new edition may change syntax or what a warning becomes, the
+  packages of different editions in one program still call each other,
+  and `limen fmt --edition` moves a package to the next. Both compilers
+  keep every edition they have shipped. The promise is written in these
+  terms, so they are decided before it: what an edition may change, what
+  only a new major version may, and how long a deprecation lasts.
 
 The syntax and the meaning of types are fixed by the promise, so these are
 decided, and built, before it, though none breaks a program written today:
@@ -637,6 +646,22 @@ of it breaks code, so it can land in a 1.x.
   shape, and makes smaller when one fails, repeatable with a seed.
 - Examples in doc comments that `limen test` checks and runs, so a
   library's documentation cannot fall behind its code.
+- Contracts: `requires` and `ensures` on a function, conditions on its
+  arguments and its result (`fn get(xs: List[T], i: Int) -> T requires
+  i < xs.len()`), built on the refinement types of 1.0. Checked when the
+  function is called and when it returns, by default; where the
+  compiler can show a condition holds from simple facts (a literal, a
+  comparison just made, a refinement type), it drops the check, and the
+  bounds check it makes unneeded with it. No proof assistant: a condition
+  it cannot show stays a check at run time. The Rattle research language
+  does the same with full proofs; only the light half is taken.
+- A quick build and a strict one. `limen build --dev` and `run` skip
+  the checks that only find mistakes and change nothing in the program
+  (contracts the compiler would try to show, `limen lint`, the
+  warnings), and `limen check --strict`, for CI, runs every one and
+  fails on any. Types, ownership and capabilities are always checked:
+  the program is not built without them. Builds on incremental checking
+  above, and decide first which checks are in each half.
 - Fuzzing in `limen test`: a `fuzz` item beside `test` and `bench`,
   whose inputs the runner makes and mutates, keeping a corpus of what
   found new paths, as Go's `go test -fuzz` does. The fuzzers in `fuzz/`
@@ -667,6 +692,12 @@ of it breaks code, so it can land in a 1.x.
   needs cross-compilation (After 1.0) and goes against "Lower-level
   code" there (no raw pointers; C is the way down), which has to be
   decided again first.
+- Maybe: a data-oriented compiler, as Zig's is: the program held in
+  flat arrays indexed by integers instead of a tree of nodes, so a pass
+  reads memory in order and allocates little. The compiler written in
+  Limen checks about 4 times slower than the OCaml one (0.44 s against
+  0.10 s on itself). Only if compile time becomes what holds Limen back:
+  it is a rewrite of both compilers' front ends.
 
 ## After 1.0
 
