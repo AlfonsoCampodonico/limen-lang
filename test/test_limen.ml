@@ -4564,11 +4564,14 @@ test "a deadlock with no timers" (clock: virtual Clock) {
 test "for each case" (clock: virtual Clock) for ms in [10, 20] {
     clock.sleep(ms)
     assert_eq(clock.now_ms(), 1767225600000 + ms)
+    assert_eq(clock.now_ns(), (1767225600000 + ms) * 1000000)
 }
 
 test "the real clock" (clock: Clock) {
     assert(clock.now_ms() > 1700000000000)
     assert(clock.now_ms() != 1767225600000)
+    let (ms, ns) = (clock.now_ms(), clock.now_ns())
+    assert(ns / 1000000 >= ms && ns / 1000000 - ms < 1000)
 }
 |} in
   let items, ds, _ = compile "limen-virtual-time" virtual_src in
@@ -7816,10 +7819,10 @@ fn main(root: Root) {
         parent_id: "b7ad6b7169203331",
         remote_parent: true,
         state: "a=1",
-        start_ms: 1767225600000,
-        end_ms: 1767225600250,
+        start_ns: 1767225600000000000,
+        end_ns: 1767225600250000500,
         attributes: [trace.text("s", "v"), trace.int("i", -1), trace.float("f", 0.25), trace.bool("b", true)],
-        events: [trace.Event { name: "e", time_ms: 1767225600100, attributes: [trace.int("n", 1)] }],
+        events: [trace.Event { name: "e", time_ns: 1767225600100000000, attributes: [trace.int("n", 1)] }],
         status: trace.Errored("bad"),
         dropped_attributes: 1,
         dropped_events: 0,
@@ -7844,8 +7847,8 @@ fn main(root: Root) {
     out.print("{many.flush(failing)} {many.pending()}")
 }
 |v}
-    {out|0ad2010a170a150a0c736572766963652e6e616d6512050a0373766312b6010a0d0a0b6c696d656e2e747261636512a4010a100af7651916cd43dd8448eb211c80319c120800f067aa0ba902b71a03613d312208b7ad6b71692033312a06474554202f783002390000faed517286184180b2e0fc517286184a080a017312030a01764a100a0169120b18ffffffffffffffffff014a0e0a0166120921000000000000d03f4a070a01621202100150015a150900e1eff3517286181201651a070a016e120218017a0712036261641802850101030000
-0a6c0a170a150a0c736572766963652e6e616d6512050a0373766312510a0d0a0b6c696d656e2e747261636512400a100af7651916cd43dd8448eb211c80319c120800f067aa0ba902b72a06474554202f783001390000faed517286184180b2e0fc517286187a00850101010000
+    {out|0ad2010a170a150a0c736572766963652e6e616d6512050a0373766312b6010a0d0a0b6c696d656e2e747261636512a4010a100af7651916cd43dd8448eb211c80319c120800f067aa0ba902b71a03613d312208b7ad6b71692033312a06474554202f783002390000faed517286184174b4e0fc517286184a080a017312030a01764a100a0169120b18ffffffffffffffffff014a0e0a0166120921000000000000d03f4a070a01621202100150015a150900e1eff3517286181201651a070a016e120218017a0712036261641802850101030000
+0a6c0a170a150a0c736572766963652e6e616d6512050a0373766312510a0d0a0b6c696d656e2e747261636512400a100af7651916cd43dd8448eb211c80319c120800f067aa0ba902b72a06474554202f783001390000faed517286184174b4e0fc517286187a00850101010000
 Ok(1100) 3 0 Ok(0)
 Err(Failed("down")) 0
 |out};

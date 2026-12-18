@@ -1047,6 +1047,9 @@ extern int w_virtual;
 extern int64_t w_vnow_ns;
 W_RT void w_virtual_start(void);
 W_RT int64_t Cap_now_ms(void);
+/* Clock.now_ns(): nanoseconds since the Unix epoch, as finely as the system
+   gives them (the same moment as now_ms, a million times finer) */
+W_RT int64_t Cap_now_ns(void);
 /* the system's time zone database: Clock.zone_name() and Clock.zone_data(name) */
 W_RT WStr *Cap_zone_name(void);
 W_RT WIo Cap_zone_data(WStr *name);

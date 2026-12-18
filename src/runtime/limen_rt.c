@@ -1668,6 +1668,10 @@ W_RT int64_t Cap_now_ms(void) {
   if (w_virtual) return W_VIRTUAL_START_MS + __atomic_load_n(&w_vnow_ns, __ATOMIC_ACQUIRE) / 1000000;
   struct timeval tv; gettimeofday(&tv, NULL); return (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
 }
+W_RT int64_t Cap_now_ns(void) {
+  if (w_virtual) return W_VIRTUAL_START_MS * 1000000 + __atomic_load_n(&w_vnow_ns, __ATOMIC_ACQUIRE);
+  struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
 /* Clock.zone_data(name) and Clock.zone_name(): the system's time zone
    database, which says what a moment is called in a place, as the clock
    says what moment it is. A zone is read by its name alone, from the

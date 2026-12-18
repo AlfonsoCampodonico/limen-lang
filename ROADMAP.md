@@ -557,12 +557,12 @@ of it breaks code, so it can land in a 1.x.
   and `span.rpc` for calls out), kept up to a bound and sent in OTLP's
   protobuf over HTTP or gRPC (`otlp_http`, `otlp_grpc`, `export_until`),
   checked against a collector speaking opentelemetry-proto
-  (`examples/traced.lmn`). Left out for now: a Logger that writes
+  (`examples/traced.lmn`), span times in nanoseconds from
+  `Clock.now_ns()`. Left out for now: a Logger that writes
   somewhere other than Stdout and Stderr (a test cannot make one, since a
   test gets neither), exemplars and the OpenMetrics format, links between
   spans, metrics and logs over OTLP, and metrics of the runtime itself
-  (tasks, memory) and span times finer than a millisecond, which need
-  built-ins in both compilers.
+  (tasks, memory), which need built-ins in both compilers.
 - Clean shutdown: a server told to stop finishes what it is doing. Done:
   `root.signals.stop_requested()`, a channel that closes at the first
   SIGTERM or SIGINT, and `group g until ch.recv()`, which a channel stops
