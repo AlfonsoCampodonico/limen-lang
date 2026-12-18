@@ -310,6 +310,7 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
     }
     let t0 = phases.mark(tm, name + ": bodies", t0)
     refuse_compared_params(cx, mut st)
+    check_growing_calls(mut st)
     // forwarders only pass their arguments on; the methods they call are reported
     let reported = sigs.filter(|f| f.decl.test.is_none() && f.decl.span.file != methods_file && f.decl.span.file != prelude_file && !cx.forwarders.contains(f.decl.name))
     // pure if its function parameters are: it holds no capability and no
@@ -405,6 +406,72 @@ fn params_in(st: env.State, acc: List[Str], t: types.Ty) -> List[Str] {
             acc
         },
         _ => acc,
+    }
+}
+
+// E0118: a generic function that calls itself, directly or through other
+// generic functions, with type arguments that grow at each call: `f[T]`
+// calling `f([x])` needs `f[List[T]]`, which calls `f[List[List[T]]]`, and
+// so on, a new copy of the function at each level that no build can
+// finish. As for types (E0117), each type parameter of a function is a
+// node; a use of generic `g` in `f`'s body that gives `g`'s parameter `h` a
+// type argument mentioning `f`'s parameter `p` links `(f, p)` to `(g, h)`,
+// a link that grows when the argument is not `p` alone. A growing link on
+// a cycle is the error, reported once per function, at the first such use.
+fn check_growing_calls(mut st: env.State) {
+    let mut links: Map[Str, List[(Str, Str)]] = map()
+    let mut growing: List[((Str, Str), (Str, Str), ast.Span, types.Ty)] = []
+    for (caller, sp, g, inst) in st.generic_uses.reverse() {
+        for (h, arg) in inst {
+            for p in params_in(st, [], arg) {
+                let key = caller + " " + p
+                links[key] = (links.get(key) ?? []) + [(g, h)]
+                let grows = match st.subst.repr(arg) {
+                    TParam(q) => q != p,
+                    _ => true,
+                }
+                if grows {
+                    growing.push(((caller, p), (g, h), sp, arg))
+                }
+            }
+        }
+    }
+    let mut reported: List[Str] = []
+    for (from, to, sp, arg) in growing {
+        if !reported.contains(from.0) && calls_reach(links, to, from) {
+            reported.push(from.0)
+            let again = if to.0 == from.0 { "" } else { ", which calls `{fn_name(from.0)}` again" }
+            st.report(diag.error("E0118", sp, "`{fn_name(from.0)}` calls itself with type arguments that grow: it calls `{fn_name(to.0)}` with `{to.1}` = `{st.show(arg)}`{again}").note("a generic function is compiled once for each list of type arguments it is called with, so each level would be a new copy, without end; call it with its own type parameters, or with fixed ones"))
+        }
+    }
+}
+
+// Whether parameter `b` of a function is reached from `a` by the links.
+fn calls_reach(links: Map[Str, List[(Str, Str)]], a: (Str, Str), b: (Str, Str)) -> Bool {
+    let mut seen: Map[Str, Bool] = map()
+    let mut todo = [a]
+    let mut i = 0
+    while i < todo.len() {
+        let x = todo[i]
+        i = i + 1
+        if x == b {
+            return true
+        }
+        let key = x.0 + " " + x.1
+        if seen.get(key).is_none() {
+            seen[key] = true
+            todo = todo + (links.get(key) ?? [])
+        }
+    }
+    false
+}
+
+// A function's name as a diagnostic shows it: `walk`, or `Box.walk` for a
+// method, without its module.
+fn fn_name(n: Str) -> Str {
+    match n.index_of("::") {
+        Some(i) => env.short(n.slice(0, i)) + "." + n.slice(i + 2, n.len()),
+        None => env.short(n),
     }
 }
 

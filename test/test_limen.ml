@@ -18303,6 +18303,22 @@ fn main(root: Root) {
   out "type-holds-itself-fine"
     "struct S[T] {\n    x: Option[S[Int]],\n    y: T,\n}\n\nenum Sw[A, B] {\n    Nil,\n    Cons(A, Sw[B, A]),\n}\n\nenum Tree[T] {\n    Leaf(T),\n    Node(List[Tree[T]]),\n}\n\nfn depth[A, B](s: Sw[A, B]) -> Int {\n    match s {\n        Nil => 0,\n        Cons(_, rest) => 1 + depth(rest),\n    }\n}\n\nfn main(root: Root) {\n    let s: S[Str] = S { x: Some(S { x: None, y: 2 }), y: \"a\" }\n    let t: Sw[Int, Str] = Cons(1, Cons(\"b\", Cons(3, Nil)))\n    let r: Tree[Int] = Node([Leaf(1), Node([])])\n    let kids = match r {\n        Node(ks) => ks.len(),\n        Leaf(_) => 0,\n    }\n    root.stdout.print(\"{s.y} {depth(t)} {kids}\")\n}\n"
     "a 3 2\n";
+  (* E0118: a generic function that calls itself with type arguments that
+     grow would need a new copy at each level; building one never ended *)
+  says "call-grows" "fn f[T](x: T, n: Int) -> Int {\n    if n == 0 {\n        return 0\n    }\n    f([x], n - 1)\n}\n\nfn main(root: Root) {\n    root.stdout.print(\"{f(1, 3)}\")\n}\n" "E0118"
+    "`f` calls itself with type arguments that grow: it calls `f` with `T` = `List[T]`";
+  says "call-grows-through" "fn a[T](x: T, n: Int) -> Int {\n    if n == 0 { 0 } else { b([x], n - 1) }\n}\n\nfn b[U](y: U, n: Int) -> Int {\n    a(y, n)\n}\n\nfn main() {}\n" "E0118"
+    "`a` calls itself with type arguments that grow: it calls `b` with `U` = `List[T]`, which calls `a` again";
+  errs "call-grows-through-once" "fn a[T](x: T, n: Int) -> Int {\n    if n == 0 { 0 } else { b([x], n - 1) }\n}\n\nfn b[U](y: U, n: Int) -> Int {\n    a(y, n)\n}\n\nfn main() {}\n" [ "E0118" ];
+  says "call-grows-method" "struct Box[T] {\n    v: T,\n}\n\nfn deep[T](self: Box[T], n: Int) -> Int {\n    if n == 0 { 0 } else { Box { v: self }.deep(n - 1) }\n}\n\nfn main() {}\n" "E0118"
+    "`Box.deep` calls itself with type arguments that grow: it calls `Box.deep` with `T` = `Box[T]`";
+  errs "call-grows-value" "fn f[T](x: T, n: Int) -> Int {\n    let g = f\n    if n == 0 { 0 } else { g(Some(x), n - 1) }\n}\n\nfn main() {}\n" [ "E0118" ];
+  errs "call-grows-closure" "fn f[T](x: T, n: Int) -> Int {\n    let k = |y: T| f((y, 1), n - 1)\n    if n == 0 { 0 } else { k(x) }\n}\n\nfn main() {}\n" [ "E0118" ];
+  (* its own parameters, swapped, fixed ones, or growing once without a
+     cycle: a finite set of copies *)
+  out "call-holds-fine"
+    "fn swap[A, B](x: A, y: B, n: Int) -> Int {\n    if n == 0 { 0 } else { 1 + swap(y, x, n - 1) }\n}\n\nfn fixed[T](x: T, n: Int) -> Int {\n    if n == 0 { 0 } else { 1 + fixed(1, n - 1) }\n}\n\nfn once[T](x: T) -> Int {\n    leaf([x, x])\n}\n\nfn leaf[T](xs: List[T]) -> Int {\n    xs.len()\n}\n\nfn main(root: Root) {\n    root.stdout.print(\"{swap(1, \"a\", 3)} {fixed(\"b\", 2)} {once(true)}\")\n}\n"
+    "3 2 2\n";
   out "struct-recursive-indirect"
     ("struct Node {\n    v: Int,\n    next: Option[Node],\n}\n\nstruct Tree {\n    v: Int,\n    kids: List[Tree],\n}\n\n"
      ^ "fn sum(t: Tree) -> Int {\n    t.kids.fold(t.v, |a, k| a + sum(k))\n}\n\n"
