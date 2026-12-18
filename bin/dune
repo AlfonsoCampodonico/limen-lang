@@ -2,3 +2,18 @@
  (name main)
  (public_name limen)
  (libraries limen unix))
+
+; Both compilers embed the same help text. Each command row contains its
+; name, description and usage arguments, separated by tabs. A dash means
+; no arguments, and a backslash starts a continuation line.
+(rule
+ (targets help_text.ml)
+ (deps commands.txt run-help.txt)
+ (action
+  (with-stdout-to help_text.ml
+   (progn
+    (echo "let commands = {|")
+    (cat commands.txt)
+    (echo "|}\nlet run = {|")
+    (cat run-help.txt)
+    (echo "|}\n")))))

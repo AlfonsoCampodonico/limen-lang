@@ -1,0 +1,23 @@
+#!/bin/sh
+# A C compiler for Limen's generated C made from TinyCC (tcc 0.9.28 or a
+# newer build from its mob branch): drops the gcc/clang options tcc lacks
+# and adds shim.h, the GCC builtins the runtime uses that tcc does not have.
+# Panics unwind with _Unwind_ForcedUnwind, from libgcc_s, linked in.
+# Use: CC=bench/suite/tcc/tcc-cc limen build --dev prog.lmn
+# TCC names the tcc to run (default: tcc on the PATH).
+here=$(cd "$(dirname "$0")" && pwd)
+tcc=${TCC:-tcc}
+unwind=$(gcc -print-file-name=include 2>/dev/null)
+args=""
+link=" /usr/lib/x86_64-linux-gnu/libgcc_s.so.1"
+for a in "$@"; do
+  case "$a" in
+    # no precompiled headers: refusing them makes limen go on without
+    c-header|-include-pch) exit 1 ;;
+    -fstack-clash-protection|-fexceptions|-ffp-contract=*|-fwrapv|-O*) ;;
+    -c) link=""; args="$args -c" ;;
+    *) args="$args $(printf '%s' "$a" | sed "s/'/'\\\\''/g; s/^/'/; s/\$/'/")" ;;
+  esac
+done
+mkdir -p "$here/.inc" && [ -f "$here/.inc/unwind.h" ] || cp "$unwind/unwind.h" "$here/.inc/" 2>/dev/null
+eval "exec \"$tcc\" -D_GNU_SOURCE -include \"$here/shim.h\" -I\"$here/.inc\" $args$link"

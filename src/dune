@@ -108,7 +108,7 @@
 ; Embed the standard library modules (written in Limen).
 (rule
  (targets std_text.ml)
- (deps std/json.lmn std/list.lmn std/text.lmn std/http.lmn std/format.lmn std/time.lmn std/regex.lmn std/sql.lmn std/errors.lmn std/hex.lmn std/base64.lmn std/hash.lmn std/csv.lmn std/url.lmn std/flags.lmn std/log.lmn std/path.lmn std/uuid.lmn std/compress.lmn std/postgres.lmn std/redis.lmn std/stream.lmn std/websocket.lmn std/crypto.lmn std/unicode.lmn std/yaml.lmn std/kube.lmn std/protobuf.lmn std/hpack.lmn std/http2.lmn std/grpc.lmn std/collections.lmn std/toml.lmn std/bigint.lmn std/decimal.lmn std/shape.lmn std/metrics.lmn std/trace.lmn std/prop.lmn std/limen.toml)
+ (deps std/json.lmn std/list.lmn std/text.lmn std/http.lmn std/format.lmn std/time.lmn std/regex.lmn std/sql.lmn std/errors.lmn std/hex.lmn std/base64.lmn std/hash.lmn std/csv.lmn std/url.lmn std/flags.lmn std/log.lmn std/path.lmn std/uuid.lmn std/compress.lmn std/postgres.lmn std/redis.lmn std/stream.lmn std/websocket.lmn std/crypto.lmn std/unicode.lmn std/yaml.lmn std/kube.lmn std/protobuf.lmn std/hpack.lmn std/http2.lmn std/grpc.lmn std/collections.lmn std/toml.lmn std/bigint.lmn std/decimal.lmn std/shape.lmn std/metrics.lmn std/trace.lmn std/prop.lmn std/html.lmn std/otlp.lmn std/limen.toml)
  (action
   (with-stdout-to
    std_text.ml
@@ -192,6 +192,10 @@
     (cat std/trace.lmn)
     (echo "|xxstdxx});\n(\"prop\", {xxstdxx|")
     (cat std/prop.lmn)
+    (echo "|xxstdxx});\n(\"html\", {xxstdxx|")
+    (cat std/html.lmn)
+    (echo "|xxstdxx});\n(\"otlp\", {xxstdxx|")
+    (cat std/otlp.lmn)
     (echo "|xxstdxx}) ]\n")
     (echo "let manifest = {xxstdxx|")
     (cat std/limen.toml)

@@ -1,0 +1,57 @@
+// E0118: a generic function that calls itself, directly or through other
+// generic functions, with type arguments that grow at each call. Its own
+// parameters, swapped, fixed ones, or growing once without a cycle are fine.
+fn f[T](x: T, n: Int) -> Int {
+    if n == 0 {
+        return 0
+    }
+    f([x], n - 1)
+}
+
+fn a[T](x: T, n: Int) -> Int {
+    if n == 0 { 0 } else { b(Some(x), n - 1) }
+}
+
+fn b[U](y: U, n: Int) -> Int {
+    a((y, 1), n)
+}
+
+struct Box[T] {
+    v: T,
+}
+
+fn deep[T](self: Box[T], n: Int) -> Int {
+    if n == 0 { 0 } else { Box { v: self }.deep(n - 1) }
+}
+
+fn as_value[T](x: T, n: Int) -> Int {
+    let g = as_value
+    if n == 0 { 0 } else { g([x], n - 1) }
+}
+
+fn in_closure[T](x: T, n: Int) -> Int {
+    let k = |y: T| in_closure(Some(y), n - 1)
+    if n == 0 { 0 } else { k(x) }
+}
+
+fn walk[T](xs: List[T], n: Int) -> Int {
+    if n == 0 { 0 } else { walk(xs, n - 1) }
+}
+
+fn swap[A, B](x: A, y: B, n: Int) -> Int {
+    if n == 0 { 0 } else { swap(y, x, n - 1) }
+}
+
+fn fixed[T](x: T, n: Int) -> Int {
+    if n == 0 { 0 } else { fixed(1, n - 1) }
+}
+
+fn once[T](x: T) -> Int {
+    leaf([x])
+}
+
+fn leaf[T](x: T) -> Int {
+    0
+}
+
+fn main() {}

@@ -254,7 +254,7 @@ fn is_cap(n: Str) -> Bool {
 }
 
 fn fn_item(g: Gen, name: Str, params: List[ast.Param], ret: ast.TyExpr, body: ast.Block) -> ast.Item {
-    IFn(ast.FnDecl { name, span: g.sp, generics: [], params, ret: Some(ret), body, test: None, bench: false, virtual: false, table: None, forall: [], public: false, bounds: [], foreign: None, deprecated: None, convert: None })
+    IFn(ast.FnDecl { name, span: g.sp, generics: [], params, ret: Some(ret), body, test: None, bench: false, virtual: false, table: None, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, convert: None })
 }
 
 fn param(g: Gen, n: Str, t: ast.TyExpr) -> ast.Param {
@@ -266,7 +266,7 @@ fn value_ty(g: Gen) -> types.Ty {
 }
 
 fn fn_gen(g: Gen, name: Str, generics: List[Str], params: List[ast.Param], ret: ast.TyExpr, body: ast.Block) -> ast.Item {
-    IFn(ast.FnDecl { name, span: g.sp, generics, params, ret: Some(ret), body, test: None, bench: false, virtual: false, table: None, forall: [], public: false, bounds: [], foreign: None, deprecated: None, convert: None })
+    IFn(ast.FnDecl { name, span: g.sp, generics, params, ret: Some(ret), body, test: None, bench: false, virtual: false, table: None, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, convert: None })
 }
 
 // What a type holds, for `cyclic`: nothing for a type converted by a
@@ -2030,7 +2030,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                                     let name = "{q}.of${shape_fns.len() + 1}"
                                     shape_fns[key] = name
                                     let ret = ast.TyExpr { desc: TyName("{q}.Of", [as_written(g, e.span, t)]), span: e.span }
-                                    shape_out.push(IFn(ast.FnDecl { name, span: e.span, generics: [], params: [], ret: Some(ret), body: ast.Block { stmts: [], tail: Some(made), span: e.span }, test: None, bench: false, virtual: false, table: None, forall: [], public: false, bounds: [], foreign: None, deprecated: None, convert: None }))
+                                    shape_out.push(IFn(ast.FnDecl { name, span: e.span, generics: [], params: [], ret: Some(ret), body: ast.Block { stmts: [], tail: Some(made), span: e.span }, test: None, bench: false, virtual: false, table: None, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, convert: None }))
                                     name
                                 },
                             }
@@ -2660,18 +2660,26 @@ fn db_module(c: typecheck.Checked, recv: ast.Expr, gens: List[Gen]) -> Option[In
     }
 }
 
-// `sql.all$N(self: Db, text: Str, params: List[Value])`, or `one$N`: the
-// query's rows, read by `reader`.
+// `sql.all$N(self: Db, q: Query)` (postgres's `(self: Db, text: Str,
+// params: List[Value])`), or `one$N`: the query's rows, read by `reader`.
 fn all_or_one(g: Gen, w: Str, m: Str, t: types.Ty, reader: Str) -> ast.Item {
     let db = written(g, TNamed(jf(g, "Db"), [])) ?? te(g, TyUnit)
     let values = written(g, TList(TNamed(jf(g, "Value"), []))) ?? te(g, TyUnit)
     let str_t = te(g, TyName("Str", []))
     let query = if m == "all" { "query" } else { "query_one" }
-    let rows = try_(g, ex(g, EMethod(var(g, "self"), query, g.sp, [var(g, "text"), var(g, "params")])))
+    // sql's take a Query, a tagged string; postgres's the text and the
+    // parameters
+    let takes_query = g.structs.contains(jf(g, "Query"))
+    let args = if takes_query { [var(g, "q")] } else { [var(g, "text"), var(g, "params")] }
+    let rows = try_(g, ex(g, EMethod(var(g, "self"), query, g.sp, args)))
     let helper = if m == "all" { "rows_as" } else { "row_as" }
     let body = only(g, call(g, jf(g, helper), [rows, var(g, reader)]))
     let held = if m == "all" { TList(t) } else { TNamed("Option", [t]) }
     let ret = written(g, TNamed("Result", [held, TNamed("IoError", [])])) ?? te(g, TyUnit)
+    if takes_query {
+        let q = written(g, TNamed(jf(g, "Query"), [])) ?? te(g, TyUnit)
+        return fn_item(g, w, [param(g, "self", db), param(g, "q", q)], ret, body)
+    }
     // `params` defaults to `[]` as on the method it stands for, so a call
     // that left it out still fits
     let params = { param(g, "params", values) with default: Some(ex(g, EList([]))) }

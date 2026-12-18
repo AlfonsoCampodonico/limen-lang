@@ -50,6 +50,8 @@ static __thread WStacks *w_stk;
    counts its own, since a shared counter would cost every allocation an
    atomic operation, and the counts of the threads that ended are here. */
 static pthread_mutex_t w_stk_mu = PTHREAD_MUTEX_INITIALIZER;
+/* tasks started and finished, for w_runtime_stats */
+static int64_t w_tasks_started, w_tasks_finished;
 static WStacks *w_stk_all;
 static int64_t w_live_ended, w_allocs_ended;
 #define W_COUNT(field, n) __atomic_store_n(&(field), (field) + (n), __ATOMIC_RELAXED)   /* only its thread writes it */
@@ -1030,6 +1032,8 @@ static void w_tool_init(int argc, char **argv) {
   }
   g_args = argv + 1;
   g_nargs = argc - 1;
+  /* The CLI may style explicit help written to stdout. */
+  setenv("LIMEN_STDOUT_TTY", isatty(STDOUT_FILENO) ? "1" : "0", 1);
   g_no_sandbox = true;
   g_fs_root = w_strdup("/");
   g_env = (char **)w_realloc(g_env, sizeof(char *));
@@ -2960,6 +2964,7 @@ W_RT void w_task_entry(void *p) {
      this store and the body's end (w_group_wait) comes second sees the
      other and releases what can go. */
   __atomic_store_n(&t->out.done, 1, __ATOMIC_SEQ_CST);
+  __atomic_fetch_add(&w_tasks_finished, 1, __ATOMIC_RELAXED);
   int unlinked = 0;
   if (__atomic_load_n(&g->body_done, __ATOMIC_SEQ_CST)) {
     w_out_lock();
@@ -2992,6 +2997,7 @@ W_RT void w_task_entry(void *p) {
 W_RT void w_spawn(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool keep) {
   pthread_once(&w_pool_once, w_pool_start);
   Clo_share(fn);
+  __atomic_fetch_add(&w_tasks_started, 1, __ATOMIC_RELAXED);
   WTask *t = (WTask *)w_alloc(sizeof(WTask) + slot);
   t->fn = fn; t->run = run; t->g = g; t->pmsg = NULL; t->pwhere = NULL; t->f = NULL; t->done = 0; t->cancelled = 0; t->keep = keep; t->linked = 0;
   memset(&t->out, 0, sizeof t->out);
@@ -3433,10 +3439,115 @@ W_RT WChan *w_stop_requested(size_t esz) {
   pthread_mutex_unlock(&w_stop_mu);
   return c;
 }
-/* The program is ending: let go of the channel. */
+/* `root.signals.on(name)`: a channel that gets a () each time the signal
+   comes, for SIGHUP, SIGUSR1 and SIGUSR2. Each call makes a channel of its
+   own with room for one value: a signal that comes while the value before
+   is still unread is counted once, as the system itself counts a signal
+   that is pending. The handler of a signal is installed by the first call
+   for it, and stays: a program that never asks keeps the system's default
+   (SIGHUP ends it), and a signal the program was started ignoring (nohup)
+   stays ignored. The handler writes the signal's number to a pipe; one
+   thread reads it and hands a () to each channel for it. */
+enum { W_ON_SIGS = 3 };
+static const int w_on_sigs[W_ON_SIGS] = { SIGHUP, SIGUSR1, SIGUSR2 };
+static const char *const w_on_names[W_ON_SIGS] = { "SIGHUP", "SIGUSR1", "SIGUSR2" };
+static WChan **w_on_chs[W_ON_SIGS];
+static int64_t w_on_n[W_ON_SIGS], w_on_cap[W_ON_SIGS];
+static int w_on_installed[W_ON_SIGS];
+static int w_on_pipe[2] = { -1, -1 };
+static void w_on_handler(int sig) {
+  int e = errno;
+  unsigned char b = (unsigned char)sig;
+  ssize_t n = write(w_on_pipe[1], &b, 1);
+  (void)n;
+  errno = e;
+}
+/* Put v in c if a receiver waits or there is room; from any thread.
+   Returns 0 when it is full or closed. */
+static int w_chan_offer(WChan *c, void *v) {
+  w_mu_lock(&c->mu);
+  if (c->closed) { pthread_mutex_unlock(&c->mu); return 0; }
+  WChWait *r = w_chq_pop_live(&c->rq, &c->rq_t);
+  if (r) {
+    memcpy(r->val, v, c->esz); r->ok = 1;
+    pthread_mutex_unlock(&c->mu);
+    w_ch_wake(r);
+    return 1;
+  }
+  if (c->len < c->cap) {
+    memcpy(c->buf + ((c->head + c->len) % c->cap) * c->esz, v, c->esz);
+    c->len++;
+    pthread_mutex_unlock(&c->mu);
+    return 1;
+  }
+  pthread_mutex_unlock(&c->mu);
+  return 0;
+}
+static void *w_on_thread(void *arg) {
+  (void)arg;
+  for (;;) {
+    unsigned char b;
+    ssize_t n;
+    while ((n = read(w_on_pipe[0], &b, 1)) < 0 && errno == EINTR) {}
+    if (n != 1) return NULL;
+    pthread_mutex_lock(&w_stop_mu);
+    for (int i = 0; i < W_ON_SIGS; i++) {
+      if (w_on_sigs[i] != (int)b) continue;
+      /* a unit value: esz bytes of nothing */
+      char unit[16] = { 0 };
+      for (int64_t k = 0; k < w_on_n[i]; k++) (void)w_chan_offer(w_on_chs[i][k], unit);
+    }
+    pthread_mutex_unlock(&w_stop_mu);
+  }
+}
+W_RT WChan *w_signal_on(WStr *name, size_t esz, const char *where) {
+  int i = 0;
+  while (i < W_ON_SIGS && !((int64_t)strlen(w_on_names[i]) == name->len && memcmp(w_on_names[i], name->data, (size_t)name->len) == 0)) i++;
+  if (i == W_ON_SIGS)
+    w_panic_c("signals: `on` listens for SIGHUP, SIGUSR1 or SIGUSR2 (SIGTERM and SIGINT come through stop_requested)", where);
+  pthread_mutex_lock(&w_stop_mu);
+  if (w_on_pipe[0] < 0) {
+    if (pipe(w_on_pipe) != 0) {
+      pthread_mutex_unlock(&w_stop_mu);
+      w_panic_c("signals: cannot make a pipe", where);
+    }
+    fcntl(w_on_pipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(w_on_pipe[1], F_SETFD, FD_CLOEXEC);
+    pthread_t th;
+    pthread_create(&th, NULL, w_on_thread, NULL);
+    pthread_detach(th);
+  }
+  WChan *c = w_chan_new(1, esz, NULL, NULL, where);
+  Chan_share(c);   /* the thread sends on it */
+  c->outside = 1;  /* a signal can come at any time: a task waiting on it is not deadlocked */
+  __atomic_fetch_add(&w_io_waiters, 1, __ATOMIC_SEQ_CST);
+  if (w_on_n[i] == w_on_cap[i]) {
+    w_on_cap[i] = w_on_cap[i] ? w_on_cap[i] * 2 : 4;
+    w_on_chs[i] = (WChan **)realloc(w_on_chs[i], (size_t)w_on_cap[i] * sizeof(WChan *));
+    if (!w_on_chs[i]) w_oom();
+  }
+  w_on_chs[i][w_on_n[i]++] = c;
+  if (!w_on_installed[i]) {
+    w_on_installed[i] = 1;
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = w_on_handler;
+    sa.sa_flags = SA_RESTART | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(w_on_sigs[i], NULL, &old) == 0 && old.sa_handler != SIG_IGN) sigaction(w_on_sigs[i], &sa, NULL);
+  }
+  WChan *mine = Chan_dup(c);
+  pthread_mutex_unlock(&w_stop_mu);
+  return mine;
+}
+/* The program is ending: let go of the channels. */
 W_RT void w_stop_release(void) {
   pthread_mutex_lock(&w_stop_mu);
   if (w_stop_ch) { Chan_drop(w_stop_ch); w_stop_ch = NULL; }
+  for (int i = 0; i < W_ON_SIGS; i++) {
+    for (int64_t k = 0; k < w_on_n[i]; k++) Chan_drop(w_on_chs[i][k]);
+    w_on_n[i] = 0;
+  }
   pthread_mutex_unlock(&w_stop_mu);
 }
 
@@ -4883,6 +4994,76 @@ W_RT double w_bytes_float(WStr *b, int64_t at, const char *where) {
 }
 W_RT int64_t w_float_bits(double x) { int64_t v; memcpy(&v, &x, 8); return v; }
 W_RT double w_float_from_bits(int64_t n) { double v; memcpy(&v, &n, 8); return v; }
+
+/* ---------- the runtime's own numbers ----------
+   `limen_runtime_stats()`, for the metrics module's `runtime`: ten int64s
+   in the machine's order, read with limen_bytes_int: tasks started, tasks
+   finished, objects allocated and not yet freed, objects ever allocated,
+   threads running tasks, resident bytes, CPU time (user and system) in
+   microseconds, open descriptors, the most descriptors, and the time the
+   program started in epoch milliseconds. What the system cannot say is 0. */
+static int64_t w_start_ms;
+__attribute__((constructor)) static void w_note_start(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  w_start_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+#if defined(__APPLE__) && !defined(LIMEN_WASM)
+#include <mach/mach.h>
+#endif
+static int64_t w_resident_bytes(void) {
+#if defined(LIMEN_WASM)
+  return 0;
+#elif defined(__APPLE__)
+  mach_task_basic_info_data_t info;
+  mach_msg_type_number_t n = MACH_TASK_BASIC_INFO_COUNT;
+  if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &n) != KERN_SUCCESS) return 0;
+  return (int64_t)info.resident_size;
+#else
+  FILE *f = fopen("/proc/self/statm", "r");
+  if (!f) return 0;
+  long long size = 0, rss = 0;
+  int got = fscanf(f, "%lld %lld", &size, &rss);
+  fclose(f);
+  return got == 2 ? (int64_t)rss * (int64_t)sysconf(_SC_PAGESIZE) : 0;
+#endif
+}
+static int64_t w_open_fds(void) {
+#if defined(LIMEN_WASM)
+  return 0;
+#else
+  DIR *d = opendir("/proc/self/fd");
+  if (!d) d = opendir("/dev/fd");
+  if (!d) return 0;
+  int64_t n = 0;
+  struct dirent *e;
+  while ((e = readdir(d))) if (e->d_name[0] != '.') n++;
+  closedir(d);
+  return n > 0 ? n - 1 : 0;   /* not the one reading the directory */
+#endif
+}
+extern int w_nworkers;
+W_RT WStr *w_runtime_stats(void) {
+  int64_t v[10] = { 0 };
+  v[0] = __atomic_load_n(&w_tasks_started, __ATOMIC_RELAXED);
+  v[1] = __atomic_load_n(&w_tasks_finished, __ATOMIC_RELAXED);
+  v[2] = w_live();
+  v[3] = w_allocs();
+#ifndef LIMEN_WASM
+  v[4] = __atomic_load_n(&w_nworkers, __ATOMIC_RELAXED);
+  struct rusage ru;
+  if (getrusage(RUSAGE_SELF, &ru) == 0)
+    v[6] = (int64_t)ru.ru_utime.tv_sec * 1000000 + ru.ru_utime.tv_usec + (int64_t)ru.ru_stime.tv_sec * 1000000 + ru.ru_stime.tv_usec;
+  struct rlimit rl;
+  if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) v[8] = (int64_t)rl.rlim_cur;
+#else
+  v[4] = 1;
+#endif
+  v[5] = w_resident_bytes();
+  v[7] = w_open_fds();
+  v[9] = w_start_ms;
+  return Str_from((const char *)v, sizeof v);
+}
 W_RT WAtomic *w_atomic_new(int64_t v) {
   WAtomic *a = (WAtomic *)w_alloc_k(sizeof(WAtomic), WK_PLAIN);
   a->rc = 1;
@@ -5706,6 +5887,7 @@ W_WASM_REFUSE(WGroup *, w_group_new, (int ordered))
 W_WASM_REFUSE(WGroup *, w_group_new_until, (int64_t ms, int ordered))
 W_WASM_REFUSE(WGroup *, w_group_new_until_recv, (WChan *c, int ordered))
 W_WASM_REFUSE(WChan *, w_stop_requested, (size_t esz))
+W_WASM_REFUSE(WChan *, w_signal_on, (WStr *name, size_t esz, const char *where))
 W_WASM_REFUSE(void, w_group_cancel, (WGroup *g))
 W_WASM_REFUSE(void, w_scope_push, (WScope *sc, WGroup *g))
 W_WASM_REFUSE(void, w_scope_pop, (WScope *sc))

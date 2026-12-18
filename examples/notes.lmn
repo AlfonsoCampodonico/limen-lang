@@ -3,24 +3,25 @@
 //   limen run examples/notes.lmn --grant fs=. -- add groceries "oat milk"
 //   limen run examples/notes.lmn --grant fs=. -- list groceries
 //
-// With no arguments it runs a short demo in memory. Values always go in as
-// parameters (`?`), never pasted into the SQL text.
+// With no arguments it runs a short demo in memory. Queries are `sql"..."`
+// strings: each `{value}` goes in as a parameter, never pasted into the SQL
+// text.
 use sql
 use text
 
 fn setup(db: sql.Db) -> Result[(), IoError] {
-    db.exec("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, tag TEXT NOT NULL, body TEXT NOT NULL, stars INTEGER)
+    db.exec(sql"CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, tag TEXT NOT NULL, body TEXT NOT NULL, stars INTEGER)
         ; CREATE INDEX IF NOT EXISTS notes_tag ON notes (tag)")?
     Ok(())
 }
 
 fn add(db: sql.Db, tag: Str, body: Str) -> Result[Int, IoError] {
-    db.exec("INSERT INTO notes (tag, body) VALUES (?, ?)", [sql.Text(tag), sql.Text(body)])?
+    db.exec(sql"INSERT INTO notes (tag, body) VALUES ({tag}, {body})")?
     db.last_id()
 }
 
 fn list(db: sql.Db, out: Stdout, tag: Str) -> Result[(), IoError] {
-    let rows = db.query("SELECT id, body, stars FROM notes WHERE tag = ? ORDER BY id", [sql.Text(tag)])?
+    let rows = db.query(sql"SELECT id, body, stars FROM notes WHERE tag = {tag} ORDER BY id")?
     for row in rows {
         let stars = match row.int("stars") {
             Some(n) => " " + text.repeat("*", n),
@@ -42,12 +43,12 @@ fn demo(out: Stdout) -> Result[(), IoError] {
     let id = add(db, "films", "Paris, Texas")?
     // star a note and move the others in one transaction: all or nothing
     db.transaction(|| {
-        db.exec("UPDATE notes SET stars = ? WHERE id = ?", [sql.Int(3), sql.Int(id)])?
-        db.exec("UPDATE notes SET tag = ? WHERE tag = ?", [sql.Text("reading"), sql.Text("books")])
+        db.exec(sql"UPDATE notes SET stars = {3} WHERE id = {id}")?
+        db.exec(sql"UPDATE notes SET tag = {"reading"} WHERE tag = {"books"}")
     })?
     list(db, out, "reading")?
     list(db, out, "films")?
-    match db.query_one("SELECT count(*) AS n FROM notes")? {
+    match db.query_one(sql"SELECT count(*) AS n FROM notes")? {
         Some(row) => out.print("{row.int("n") ?? 0} notes"),
         None => (),
     }

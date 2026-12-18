@@ -1,0 +1,28 @@
+// An HTTP/1.1 server for load tests: GET / answers a short text, GET /json
+// a small JSON object written with the json module. Listens on the address
+// given as its first argument (default 127.0.0.1:8080).
+// Run: ./http --grant listen=127.0.0.1:8080 -- 127.0.0.1:8080
+use http
+use json
+
+fn route(r: http.Request) -> http.Response {
+    if r.path == "/" {
+        http.text(200, "hello, world\n")
+    } else if r.path == "/json" {
+        let v = json.Obj([
+            json.field("message", json.Str("hello, world")),
+            json.field("id", json.Int(42 + 0)), // edit-here
+            json.field("tags", json.Arr([json.Str("a"), json.Str("b")])),
+        ])
+        http.json(200, json.stringify(v))
+    } else {
+        http.text(404, "not found\n")
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let addr = root.args().first() ?? "127.0.0.1:8080"
+    let l = root.listen.on(addr)?
+    let e = http.serve_forever(l, route)
+    Err(e)
+}

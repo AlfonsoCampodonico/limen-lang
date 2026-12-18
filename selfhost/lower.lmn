@@ -57,6 +57,8 @@ pub struct Ro {
     // the refined types, each with its base, which is what code sees:
     // given to `resolve` after the type parameters
     pub refined: List[(Str, types.Ty)],
+    // and what each allows
+    pub refines: Map[Str, ast.Refine],
 }
 
 // A `defer` being lowered: its body, the names in scope at the defer, the
@@ -85,6 +87,28 @@ struct Frame {
     // innermost first
     defers: List[Deferred],
     loop_depth: Int,
+    // comparisons known to hold here, which let a contract's check or a
+    // bounds check go (SPEC 4, Contracts): the function's own `requires`,
+    // an enclosing `if`'s condition, a range `for`'s bounds; a statement
+    // that changes a variable drops those that read it first
+    facts: List[Fact],
+}
+
+// What the lowering knows holds where it is: a comparison of two terms,
+// kept as `pos - neg <= k`, a missing side being 0. A term is a variable,
+// a field of one, or the length of a built-in value: reading it again
+// gives the same value until something changes its variable. As
+// src/lower.ml's.
+enum Term {
+    TmVar(Str),
+    TmField(Term, Str),
+    TmLen(Term),
+}
+
+struct Fact {
+    pos: Option[Term],
+    neg: Option[Term],
+    k: Int,
 }
 
 // A job: an instance to lower, its C name, its declaration and type
@@ -142,7 +166,7 @@ enum Terminal {
 }
 
 fn new_frame(genv: List[(Str, types.Ty)], ret: types.Ty) -> Frame {
-    Frame { genv, scopes: [map()], buf: [], dead: false, ret, caps: [], defers: [], loop_depth: 0 }
+    Frame { genv, scopes: [map()], buf: [], dead: false, ret, caps: [], defers: [], loop_depth: 0, facts: [] }
 }
 
 fn no_subst() -> types.Subst {
@@ -230,7 +254,204 @@ fn set_dead(mut self: Lx) {
 }
 
 fn bind(mut self: Lx, n: Str, v: ir.Var) {
+    self.kill(n)
     self.cur.scopes[0][n] = v
+}
+
+// ---------- facts ----------
+
+fn term_root(t: Term) -> Str {
+    match t {
+        TmVar(n) => n,
+        TmField(a, _) | TmLen(a) => term_root(a),
+    }
+}
+
+fn fact_vars(x: Fact) -> List[Str] {
+    let mut out: List[Str] = []
+    match x.pos {
+        Some(t) => out.push(term_root(t)),
+        None => {},
+    }
+    match x.neg {
+        Some(t) => out.push(term_root(t)),
+        None => {},
+    }
+    out
+}
+
+// The variables the facts here read, each once, in order.
+fn fact_names(self: Lx) -> List[Str] {
+    self.cur.facts.flat_map(fact_vars).distinct().sort()
+}
+
+// Forget what is known about variable `n`: it changes, or a new one takes its name.
+fn kill(mut self: Lx, n: Str) {
+    if !self.cur.facts.is_empty() {
+        self.cur.facts = self.cur.facts.filter(|x| !fact_vars(x).contains(n))
+    }
+}
+
+fn min_int() -> Int {
+    -9223372036854775807 - 1
+}
+
+// Checked 64-bit arithmetic on the constants of facts: None on overflow.
+fn add64(a: Int, b: Int) -> Option[Int] {
+    let s = a + b
+    if (a >= 0) == (b >= 0) && (s >= 0) != (a >= 0) { None } else { Some(s) }
+}
+
+fn sub64(a: Int, b: Int) -> Option[Int] {
+    if b == min_int() { None } else { add64(a, -b) }
+}
+
+// `e` as a term or a constant, its parameters read as `env` says: the
+// arguments of a call, for a callee's conditions.
+fn side(self: Lx, env: List[(Str, ast.Expr)], e: ast.Expr) -> Option[(Option[Term], Int)] {
+    match e.desc {
+        EInt(c) => Some((None, c)),
+        EUn(Neg, x) => match x.desc {
+            EInt(c) if c != min_int() => Some((None, -c)),
+            _ => self.term(env, e).map(|t| (Some(t), 0)),
+        },
+        EVar(n) if env.any(|p| p.0 == n) => self.side([], env.find(|p| p.0 == n).map(|p| p.1) ?? e),
+        _ => self.term(env, e).map(|t| (Some(t), 0)),
+    }
+}
+
+fn term(self: Lx, env: List[(Str, ast.Expr)], e: ast.Expr) -> Option[Term] {
+    match e.desc {
+        EVar(n) => match env.find(|p| p.0 == n) {
+            Some(p) => self.term([], p.1),
+            None => Some(TmVar(n)),
+        },
+        EField(r, name, _) => self.term(env, r).map(|t| TmField(t, name)),
+        EMethod(r, "len", _, []) => match self.ro.subst.repr(self.ro.types.get(r.id) ?? TErr) {
+            TList(_) | TStr | TBytes | TMap(..) | TArray(..) | TRefined(_, TStr) => self.term(env, r).map(|t| TmLen(t)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// The facts `a op b` gives, a and b sides; `==` gives two.
+fn compare_facts(op: ast.BinOp, a: (Option[Term], Int), b: (Option[Term], Int)) -> List[Fact] {
+    let (ta, ca) = a
+    let (tb, cb) = b
+    // p - n <= hi - lo + d
+    let le = |p: Option[Term], n: Option[Term], hi: Int, lo: Int, d: Int| match sub64(hi, lo) {
+        Some(k) => add64(k, d).map(|k| Fact { pos: p, neg: n, k }),
+        None => None,
+    }
+    let all = match op {
+        Le => [le(ta, tb, cb, ca, 0)],
+        Lt => [le(ta, tb, cb, ca, -1)],
+        Ge => [le(tb, ta, ca, cb, 0)],
+        Gt => [le(tb, ta, ca, cb, -1)],
+        _ => [le(ta, tb, cb, ca, 0), le(tb, ta, ca, cb, 0)],
+    }
+    all.flat_map(|x| match x {
+        Some(f) => [f],
+        None => [],
+    })
+}
+
+// The facts a condition gives, each of its `&&` parts that compares two
+// terms or constants.
+fn facts_of(self: Lx, env: List[(Str, ast.Expr)], c: ast.Expr) -> List[Fact] {
+    match c.desc {
+        EBin(And, a, b) => self.facts_of(env, a) + self.facts_of(env, b),
+        EBin(Lt | Le | Gt | Ge | Eq, a, b) => match (self.side(env, a), self.side(env, b)) {
+            (Some(x), Some(y)) => match c.desc {
+                EBin(op, _, _) => compare_facts(op, x, y),
+                _ => [],
+            },
+            _ => [],
+        },
+        _ => [],
+    }
+}
+
+// Does what is known show `goal`? A goal between two constants is
+// decided; otherwise a known fact on the same terms with a bound as
+// tight, or a length's being at least 0.
+fn shows(facts: List[Fact], goal: Fact) -> Bool {
+    match (goal.pos, goal.neg) {
+        (None, None) => goal.k >= 0,
+        (None, Some(TmLen(_))) if goal.k >= 0 => true,
+        _ => facts.any(|x| x.pos == goal.pos && x.neg == goal.neg && x.k <= goal.k),
+    }
+}
+
+// Is condition `c` sure to hold? Every `&&` part must be a comparison it
+// can read, and each fact it makes shown.
+fn holds(self: Lx, facts: List[Fact], env: List[(Str, ast.Expr)], c: ast.Expr) -> Bool {
+    match c.desc {
+        EBin(And, a, b) => self.holds(facts, env, a) && self.holds(facts, env, b),
+        EBin(Lt | Le | Gt | Ge | Eq, _, _) => {
+            let goals = self.facts_of(env, c)
+            let is_eq = match c.desc {
+                EBin(Eq, _, _) => true,
+                _ => false,
+            }
+            !goals.is_empty() && (!is_eq || goals.len() == 2) && goals.all(|g| shows(facts, g))
+        },
+        _ => false,
+    }
+}
+
+// The conditions of a function `f$requires` (loader.contracts writes each
+// part as `if !(c) { return ... }`).
+// What a parameter's refined type says of it: its value, or its length,
+// in the range.
+fn param_facts(refines: Map[Str, ast.Refine], p: ast.Param) -> List[Fact] {
+    if let TyName(n, args) = p.ty.desc && args.is_empty() {
+        if let Some(r) = refines.get(n) {
+            let t = if r.len { TmLen(TmVar(p.name)) } else { TmVar(p.name) }
+            let mut out: List[Fact] = []
+            if let Some(l) = r.lo && l != min_int() {
+                out.push(Fact { pos: None, neg: Some(t), k: -l })
+            }
+            if let Some(h) = r.hi {
+                out.push(Fact { pos: Some(t), neg: None, k: h })
+            }
+            return out
+        }
+    }
+    []
+}
+
+fn requires_conds(d: ast.FnDecl) -> List[ast.Expr] {
+    d.body.stmts.flat_map(|s| match s.desc {
+        SExpr(x) => match x.desc {
+            EIf(c, _, None) => match c.desc {
+                EUn(Not, inner) => [inner],
+                _ => [],
+            },
+            _ => [],
+        },
+        _ => [],
+    })
+}
+
+// The facts of `xs` that still hold after `e` runs: those reading no
+// variable it changes.
+fn unchanged_by(self: Lx, e: ast.Expr, xs: List[Fact]) -> List[Fact] {
+    xs.filter(|x| !fact_vars(x).any(|n| self.changes(n, e)))
+}
+
+// Before a statement, or a block's last expression, drop what is known
+// about the variables it changes anywhere in it.
+fn forget_changed(mut self: Lx, e: ast.Expr) {
+    if self.cur.facts.is_empty() {
+        return
+    }
+    for n in self.fact_names() {
+        if self.changes(n, e) {
+            self.kill(n)
+        }
+    }
 }
 
 fn push_scope(mut self: Lx) {
@@ -751,7 +972,7 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
             let ca = self.lower(c)
             let r = self.fresh_var("if", ty)
             self.emit(Decl(r))
-            self.lower_if(r, ca, b, other)
+            self.lower_if(r, ca, b, other, Some(c))
             V(r)
         },
         EMatch(s, arms) => self.lower_match(e, s, arms, ty),
@@ -1080,8 +1301,7 @@ fn lower_call(mut self: Lx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr],
                     },
                     Some(_) => {
                         let targs = self.inst_of(callee)
-                        let c = self.instance(n, targs)
-                        return self.call(c, args, ty)
+                        return self.checked_call(n, targs, args, sp, ty)
                     },
                     None => {},
                 }
@@ -1104,6 +1324,37 @@ fn lower_call(mut self: Lx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr],
             self.call_value(callee, args, ty)
         },
         _ => self.call_value(callee, args, ty),
+    }
+}
+
+// A call of top-level function or method `key`. One with a `requires`
+// (loader.contracts) is checked here, where it is called, so a failure is
+// reported at the call: `key$requires` on the arguments, then a panic with
+// its message unless that is "", then `key$post`. The check is left out
+// when what is known here shows every condition. A function with a `mut`
+// parameter is called as it is and checks on entry.
+fn checked_call(mut self: Lx, key: Str, targs: List[(Str, types.Ty)], args: List[ast.Expr], sp: ast.Span, ty: types.Ty) -> ir.Atom {
+    let d = self.ro.fns[key]
+    match self.ro.fns.get(key + "$requires") {
+        Some(rd) if !d.params.any(|p| p.mutable) && rd.params.len() == args.len() => {
+            let env = rd.params.map(|p| p.name).zip(args)
+            let facts = self.cur.facts
+            let shown = requires_conds(rd).all(|c| self.holds(facts, env, c))
+            let xs = self.lower_args(args)
+            if !shown {
+                let rc = self.instance(key + "$requires", targs.filter(|t| rd.generics.contains(t.0)))
+                let m = self.tmp(TStr, Call(rc, xs))
+                let bad = self.tmp(TBool, Bin(Ne, TStr, m, AStr(""), sp))
+                let fail = self.panic_block(m, sp)
+                self.emit(If(bad, fail, []))
+            }
+            let post = self.instance(key + "$post", targs)
+            self.tmp(ty, Call(post, xs))
+        },
+        _ => {
+            let c = self.instance(key, targs)
+            self.call(c, args, ty)
+        },
     }
 }
 
@@ -1316,7 +1567,12 @@ fn access(mut self: Lx, e: ast.Expr, later: List[ast.Expr]) -> (ir.Atom, types.T
         EIndex(r, i) => {
             let (a, rt, steps) = self.access(r, [i] + later)
             let ia = self.lower_arg(i, later)
-            (a, rt, steps + [PIndex(ia, e.span)])
+            // in range by what is known here: 0 <= i < r.len()
+            let known = !self.cur.facts.is_empty() && match self.tyof(r) {
+                TList(_) | TArray(..) => self.index_known(r, i),
+                _ => false,
+            }
+            (a, rt, steps + [if known { PIndexU(ia) } else { PIndex(ia, e.span) }])
         },
         EField(r, name, _) if self.tyof(r) == TCap("Root") => {
             let a = self.lower(r)
@@ -1328,6 +1584,25 @@ fn access(mut self: Lx, e: ast.Expr, later: List[ast.Expr]) -> (ir.Atom, types.T
             (a, self.tyof(e), [])
         },
     }
+}
+
+// Is `0 <= i && i < r.len()` shown by what is known here? As src/lower.ml
+// asks it of that condition.
+fn index_known(self: Lx, r: ast.Expr, i: ast.Expr) -> Bool {
+    let facts = self.cur.facts
+    let low = match self.side([], i) {
+        Some(x) => compare_facts(Le, (None, 0), x),
+        None => [],
+    }
+    let len = match self.ro.subst.repr(self.ro.types.get(r.id) ?? TErr) {
+        TList(_) | TStr | TBytes | TMap(..) | TArray(..) => self.term([], r).map(|t| TmLen(t)),
+        _ => None,
+    }
+    let high = match (self.side([], i), len) {
+        (Some(x), Some(t)) => compare_facts(Lt, x, (Some(t), 0)),
+        _ => [],
+    }
+    !low.is_empty() && low.all(|g| shows(facts, g)) && !high.is_empty() && high.all(|g| shows(facts, g))
 }
 
 // The variable at the root of an assignable path, and the steps to the
@@ -1937,8 +2212,7 @@ fn lower_method(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args: List
             // reached through an interface bound, the checker only knew a
             // type parameter: read the instantiation off the actual types
             let targs = if d.generics.all(|g| env.any(|p| p.0 == g)) { env } else { derive_targs(d, ([recv] + args).map(|x| self.tyof(x)), self.ro.refined) }
-            let c = self.instance(key, targs)
-            return self.call(c, [recv] + args, ty)
+            return self.checked_call(key, targs, [recv] + args, e.span, ty)
         },
         _ => {},
     }
@@ -2256,11 +2530,20 @@ fn lower_block(mut self: Lx, b: ast.Block) -> ir.Atom {
 // same type writes `r` too, rather than a variable of its own copied into
 // `r` after it, so its `else` ends with its `if` and the chain's C stays
 // flat (cgen's else_chain).
-fn lower_if(mut self: Lx, r: ir.Var, ca: ir.Atom, b: ast.Block, other: Option[ast.Expr]) {
+fn lower_if(mut self: Lx, r: ir.Var, ca: ir.Atom, b: ast.Block, other: Option[ast.Expr], cond: Option[ast.Expr] = None) {
+    let known = self.cur.facts
     let saved = self.open()
+    // the condition holds in the `then` branch, unless it changed what it read
+    match cond {
+        Some(c) => {
+            self.cur.facts = self.unchanged_by(c, self.facts_of([], c)) + self.cur.facts
+        },
+        None => {},
+    }
     let a = self.lower_block_inner(b)
     self.emit(Init(r, Use(a)))
     let (s1, d1) = self.close(saved)
+    self.cur.facts = known
     let saved = self.open()
     match other {
         Some(x) => {
@@ -2271,7 +2554,7 @@ fn lower_if(mut self: Lx, r: ir.Var, ca: ir.Atom, b: ast.Block, other: Option[as
             match link {
                 Some((c2, b2, other2)) => {
                     let ca2 = self.lower(c2)
-                    self.lower_if(r, ca2, b2, other2)
+                    self.lower_if(r, ca2, b2, other2, Some(c2))
                 },
                 None => {
                     let a = self.lower(x)
@@ -2300,6 +2583,7 @@ fn lower_stmts(mut self: Lx, ss: List[ast.Stmt], tail: Option[ast.Expr]) -> ir.A
             },
             _ => {
                 self.mark(s.span)
+                self.forget_changed(ast.Expr { desc: EBlock(ast.Block { stmts: [s], tail: None, span: s.span }), span: s.span, id: -1 })
                 self.lower_stmt(s)
             },
         }
@@ -2307,6 +2591,7 @@ fn lower_stmts(mut self: Lx, ss: List[ast.Stmt], tail: Option[ast.Expr]) -> ir.A
     match tail {
         Some(e) => {
             self.mark(e.span)
+            self.forget_changed(e)
             self.lower(e)
         },
         None => AUnit,
@@ -2358,11 +2643,15 @@ fn lower_defer(mut self: Lx, d: ast.Block, rest: List[ast.Stmt], tail: Option[as
 fn lower_defer_body(mut self: Lx, fr: Deferred) {
     let saved_scopes = self.cur.scopes
     let saved_defers = self.cur.defers
+    let saved_facts = self.cur.facts
     self.cur.scopes = fr.scopes
     self.cur.defers = fr.outer
+    // it runs on the way out, where nothing known here need hold
+    self.cur.facts = []
     let _ = self.lower_block(fr.body)
     self.cur.scopes = saved_scopes
     self.cur.defers = saved_defers
+    self.cur.facts = saved_facts
 }
 
 // Leaving the given defers' blocks normally: innermost first, pop each
@@ -2483,7 +2772,21 @@ fn lower_stmt(mut self: Lx, s: ast.Stmt) {
             // i < hi, so i + 1 cannot overflow
             self.emit(Set(i, Bin(Add, TInt, V(i), AInt(1), sp), false))
             self.bind(n, x)
+            // lo <= n < hi in the body, unless the body changes what they read
+            let known = self.cur.facts
+            let var = (Some(TmVar(n)), 0)
+            let low = match self.side([], lo) {
+                Some(a) => compare_facts(Le, a, var),
+                None => [],
+            }
+            let high = match self.side([], hi) {
+                Some(a) => compare_facts(Lt, var, a),
+                None => [],
+            }
+            let body = ast.Expr { desc: EBlock(b), span: sp, id: -1 }
+            self.cur.facts = self.unchanged_by(body, low + high) + self.cur.facts
             self.in_loop_block(b)
+            self.cur.facts = known
             let (stmts, _) = self.close(saved)
             self.emit(Loop(stmts))
         },
@@ -2569,6 +2872,26 @@ fn lower_fn(mut self: Lx, job: Job) -> ir.Fn {
         self.bind(p.name, v)
         params.push(v)
     }
+    // the body of a function with a `requires` (loader.contracts) starts
+    // knowing its conditions
+    let owner = if d.name.ends_with("$body") {
+        Some(d.name.slice(0, d.name.len() - 5))
+    } else if d.name.ends_with("$post") && !self.ro.fns.contains(d.name.slice(0, d.name.len() - 5) + "$body") {
+        Some(d.name.slice(0, d.name.len() - 5))
+    } else {
+        None
+    }
+    // and its parameters' refined types
+    self.cur.facts = d.params.flat_map(|p| param_facts(self.ro.refines, p))
+    match owner {
+        Some(b) => match self.ro.fns.get(b + "$requires") {
+            Some(rd) => {
+                self.cur.facts = self.cur.facts + requires_conds(rd).flat_map(|c| self.facts_of([], c))
+            },
+            None => {},
+        },
+        None => {},
+    }
     let a = self.lower_block_inner(d.body)
     self.emit(Return(a))
     let f = ir.Fn { fname: job.cname, params, captures: [], is_closure: false, borrowed: [], ret, body: self.cur.buf }
@@ -2586,6 +2909,7 @@ pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item]
     let mut owners: Map[Str, Int] = map()
     let mut first_owner: Map[Str, Str] = map()
     let mut refined: List[(Str, types.Ty)] = []
+    let mut refines: Map[Str, ast.Refine] = map()
     for i in checked_prelude + user_items {
         match i {
             IFn(d) => {
@@ -2604,6 +2928,7 @@ pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item]
             IType(a) => match a.refine {
                 Some(_) => {
                     refined.push((a.name, resolve([], a.body)))
+                    refines[a.name] = a.refine ?? panic("refine")
                 },
                 None => {},
             },
@@ -2616,7 +2941,7 @@ pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item]
             ctors[v] = first_owner[v]
         }
     }
-    let ro = Ro { lines, profile, fns, structs, enums, ctors, types: st.types, insts: st.insts, defaults: st.defaults, nested: st.nested, subst: st.subst, ifaces: cx.ifaces, iface_gen: cx.iface_gen, refined }
+    let ro = Ro { lines, profile, fns, structs, enums, ctors, types: st.types, insts: st.insts, defaults: st.defaults, nested: st.nested, subst: st.subst, ifaces: cx.ifaces, iface_gen: cx.iface_gen, refined, refines }
     let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", used: map(), vars: 0, guards: 0, cur: new_frame([], TUnit), parents: [], pure_fns: [] }
     let field = |p: ast.Param| match p.ty.desc {
         TyName("Fs", _) => "fs",

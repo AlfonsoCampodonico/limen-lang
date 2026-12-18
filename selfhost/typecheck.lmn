@@ -16,6 +16,7 @@ use exhaust
 use ffi
 use phases
 use prelude
+use regex
 use types
 use walk
 
@@ -148,9 +149,21 @@ fn refined_types(mut cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
                             if !a.generics.is_empty() {
                                 st.report(diag.error("E0141", a.span, "a refined type has no type parameters, but `{env.short(a.name)}` has some"))
                             }
+                            match (b, r.pattern) {
+                                (TInt, Some(_)) | (TFixed(_, _), Some(_)) => {
+                                    let shown = st.show(b)
+                                    st.report(bad("`matches` refines a `Str`; an integer type is refined by its value: `{shown} where 1..=65535`"))
+                                },
+                                (TStr, Some((p, _))) => match regex.compile(p) {
+                                    Ok(_) => {},
+                                    Err(m) => st.report(bad("`{p}` is not a pattern: {m}").note("the pattern is a regular expression of the standard library's `regex` module")),
+                                },
+                                _ => {},
+                            }
                             match (b, r.len) {
-                                (TStr, false) => st.report(bad("a `Str` is refined by its length: `Str where len 1..=63`")),
-                                (TInt, true) | (TFixed(_, _), true) => {
+                                (TStr, false) if r.pattern.is_some() && r.lo.is_none() && r.hi.is_none() => {},
+                                (TStr, false) => st.report(bad("a `Str` is refined by its length or a pattern: `Str where len 1..=63`, `Str where matches \"[a-z]+\"`")),
+                                (TInt, true) | (TFixed(_, _), true) if r.pattern.is_none() => {
                                     let shown = st.show(b)
                                     st.report(bad("`len` refines a `Str`; an integer type is refined by its value: `{shown} where 1..=65535`"))
                                 },
@@ -256,7 +269,10 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
     // error says what is wrong
     refined_types(mut cx, mut st, pre + items)
     let loaded = items
-    let items = items.filter(|i| keeps_refined_fn(cx, pre + loaded, i))
+    // the whole program once: made inside the filter, it was made again
+    // for every item (9 s of a 200-module program's check)
+    let everything = pre + loaded
+    let items = items.filter(|i| keeps_refined_fn(cx, everything, i))
     let extents = items.flat_map(|i| match i {
         IFn(d) => [(d.span.file, d.span.lo, d.span.hi.max(d.body.span.hi))],
         _ => [],
@@ -310,6 +326,7 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
     }
     let t0 = phases.mark(tm, name + ": bodies", t0)
     refuse_compared_params(cx, mut st)
+    check_growing_calls(mut st)
     // forwarders only pass their arguments on; the methods they call are reported
     let reported = sigs.filter(|f| f.decl.test.is_none() && f.decl.span.file != methods_file && f.decl.span.file != prelude_file && !cx.forwarders.contains(f.decl.name))
     // pure if its function parameters are: it holds no capability and no
@@ -405,6 +422,72 @@ fn params_in(st: env.State, acc: List[Str], t: types.Ty) -> List[Str] {
             acc
         },
         _ => acc,
+    }
+}
+
+// E0118: a generic function that calls itself, directly or through other
+// generic functions, with type arguments that grow at each call: `f[T]`
+// calling `f([x])` needs `f[List[T]]`, which calls `f[List[List[T]]]`, and
+// so on, a new copy of the function at each level that no build can
+// finish. As for types (E0117), each type parameter of a function is a
+// node; a use of generic `g` in `f`'s body that gives `g`'s parameter `h` a
+// type argument mentioning `f`'s parameter `p` links `(f, p)` to `(g, h)`,
+// a link that grows when the argument is not `p` alone. A growing link on
+// a cycle is the error, reported once per function, at the first such use.
+fn check_growing_calls(mut st: env.State) {
+    let mut links: Map[Str, List[(Str, Str)]] = map()
+    let mut growing: List[((Str, Str), (Str, Str), ast.Span, types.Ty)] = []
+    for (caller, sp, g, inst) in st.generic_uses.reverse() {
+        for (h, arg) in inst {
+            for p in params_in(st, [], arg) {
+                let key = caller + " " + p
+                links[key] = (links.get(key) ?? []) + [(g, h)]
+                let grows = match st.subst.repr(arg) {
+                    TParam(q) => q != p,
+                    _ => true,
+                }
+                if grows {
+                    growing.push(((caller, p), (g, h), sp, arg))
+                }
+            }
+        }
+    }
+    let mut reported: List[Str] = []
+    for (from, to, sp, arg) in growing {
+        if !reported.contains(from.0) && calls_reach(links, to, from) {
+            reported.push(from.0)
+            let again = if to.0 == from.0 { "" } else { ", which calls `{fn_name(from.0)}` again" }
+            st.report(diag.error("E0118", sp, "`{fn_name(from.0)}` calls itself with type arguments that grow: it calls `{fn_name(to.0)}` with `{to.1}` = `{st.show(arg)}`{again}").note("a generic function is compiled once for each list of type arguments it is called with, so each level would be a new copy, without end; call it with its own type parameters, or with fixed ones"))
+        }
+    }
+}
+
+// Whether parameter `b` of a function is reached from `a` by the links.
+fn calls_reach(links: Map[Str, List[(Str, Str)]], a: (Str, Str), b: (Str, Str)) -> Bool {
+    let mut seen: Map[Str, Bool] = map()
+    let mut todo = [a]
+    let mut i = 0
+    while i < todo.len() {
+        let x = todo[i]
+        i = i + 1
+        if x == b {
+            return true
+        }
+        let key = x.0 + " " + x.1
+        if seen.get(key).is_none() {
+            seen[key] = true
+            todo = todo + (links.get(key) ?? [])
+        }
+    }
+    false
+}
+
+// A function's name as a diagnostic shows it: `walk`, or `Box.walk` for a
+// method, without its module.
+fn fn_name(n: Str) -> Str {
+    match n.index_of("::") {
+        Some(i) => env.short(n.slice(0, i)) + "." + n.slice(i + 2, n.len()),
+        None => env.short(n),
     }
 }
 
@@ -1460,6 +1543,21 @@ fn check_self(cx: env.Cx, mut st: env.State, d: ast.FnDecl, ps: List[types.Ty]) 
         // an interface's default method
         TParam(g) if g == "Self" && d.name.contains("$") => {},
         _ if d.span.file == cx.methods_file => {},
+        TRefined(n, b) => {
+            // a method on a refined type; it has its base's methods too, so
+            // it cannot take one of their names
+            let name = match d.name.last_index_of(":") {
+                Some(i) => d.name.slice(i + 1, d.name.len()),
+                None => d.name,
+            }
+            let clash = builtins.names(b).contains(name) || match builtins.type_name(st.subst.repr(b)) {
+                Some(bn) => cx.builtin_methods(bn).contains(name),
+                None => false,
+            }
+            if clash {
+                st.report(diag.error("E0106", d.span, "`{env.short(n)}` already has a method `{name}`, from its base `{st.show(b)}`").note("a refined value has its base's methods; give this one another name"))
+            }
+        },
         t if builtins.type_name(st.subst.repr(t)).is_some() => {
             // a method on a built-in type: private to its file, and no
             // clash with a built-in method
@@ -1475,7 +1573,7 @@ fn check_self(cx: env.Cx, mut st: env.State, d: ast.FnDecl, ps: List[types.Ty]) 
             }
         },
         t => {
-            st.report(diag.error("E0110", p.span, "methods can only be defined on struct and enum types and on Int, Float, Bool, Str, List, Map, Option, Result and IoError, not on `{st.show(t)}`").note("write a plain function that takes the value instead, and rename the parameter"))
+            st.report(diag.error("E0110", p.span, "methods can only be defined on struct, enum and refined types and on Int, Float, Bool, Str, List, Map, Option, Result and IoError, not on `{st.show(t)}`").note("write a plain function that takes the value instead, and rename the parameter"))
         },
     }
 }
@@ -1552,6 +1650,7 @@ fn check_main(mut st: env.State, d: ast.FnDecl, s: env.Sig) {
 fn check_one(cx: env.Cx, mut st: env.State, mut ds: Decls, f: Fn) {
     let before = st.diags.len()
     check_fn(cx, mut st, mut ds, f.decl, f.sig)
+    checker.unfilled_templates(mut st, before)
     let c = match f.decl.table {
         Some(t) => t.cases,
         None => {
@@ -1661,6 +1760,39 @@ fn gen_yields_expr(d: Bool, e: ast.Expr, mut acc: List[(ast.Span, Bool)]) {
     }
 }
 
+// A function's contracts only compute (SPEC 4): the conditions of
+// `f$requires` and `f$ensures` (loader.contracts) may not read a parameter
+// that holds a capability, a function or a channel. As src/check.ml's
+// contract_purity.
+fn contract_purity(mut st: env.State, d: ast.FnDecl, s: env.Sig) {
+    if !d.name.ends_with("$requires") && !d.name.ends_with("$ensures") {
+        return
+    }
+    let all = walk.block(d.body)
+    for (p, t) in d.params.zip(s.params) {
+        let what = if !st.subst.caps_in(t, []).is_empty() {
+            "holds a capability"
+        } else if st.subst.has_fn(t) {
+            "holds a function"
+        } else if st.subst.has_chan(t) {
+            "holds a channel, `Atomic` or `Shared`"
+        } else {
+            continue
+        }
+        let used = all.find(|x| match x.desc {
+            EVar(n) => n == p.name,
+            _ => false,
+        })
+        match used {
+            Some(x) => {
+                let name = if p.name.starts_with("old$") { "old(...)" } else { p.name }
+                st.report(diag.error("E0142", x.span, "a contract cannot read `{name}`: its type `{st.show(t)}` {what}, and a condition only computes").note("check what the value is, not what it does: test a plain field of it, or move the check into the body"))
+            },
+            None => {},
+        }
+    }
+}
+
 fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.Sig) {
     st.bounds = cx.fn_cur_bounds.get(d.name) ?? []
     st.kinds = map()
@@ -1695,6 +1827,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
     for (p, t) in d.params.zip(s.params) {
         scope.vars[p.name] = env.Var { ty: t, mutable: p.mutable, span: p.span, kind: KParam }
     }
+    contract_purity(mut st, d, s)
     let mut yields: List[(ast.Span, Bool)] = []
     gen_yields_block(false, d.body, mut yields)
     let gen = if yields.is_empty() {
@@ -1776,10 +1909,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
         _ => false,
     }
     // a refined result checks the body's literals against its range
-    let refined_ret = match st.subst.repr(s.ret) {
-        TRefined(_, _) | TList(TRefined(_, _)) => true,
-        _ => false,
-    }
+    let refined_ret = st.subst.has_refined(s.ret)
     let tail_needs = literal_uint || refined_ret || match d.body.tail {
         Some(x) => checker.needs_type(st, x),
         None => false,

@@ -1354,6 +1354,7 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
                 ("limen_bytes_int", [b, at]) => self.set(ind, dst, "w_bytes_int({b}, {at}, {self.where(sp)})"),
                 ("limen_bytes_float", [b, at]) => self.set(ind, dst, "w_bytes_float({b}, {at}, {self.where(sp)})"),
                 ("limen_float_bits", [x]) => self.set(ind, dst, "w_float_bits({x})"),
+                ("limen_runtime_stats", []) => self.set(ind, dst, "w_runtime_stats()"),
                 ("limen_float_from_bits", [n]) => self.set(ind, dst, "w_float_from_bits({n})"),
                 ("limen_eprint", [x]) => {
                     self.line(ind, "Cap_eprint({x}, true);")
@@ -2304,6 +2305,11 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
         },
         ("cap_read_within", TCap("Conn")) => self.io_result(ind, dst, t, "Cap_conn_read_within({arg(0)}, {arg(1)}, {arg(2)})", "r_.val"),
         ("cap_write_within", TCap("Conn")) => self.io_result(ind, dst, t, "Cap_conn_write_within({arg(0)}, {arg(1)}, {arg(2)}, {arg(3)})", "0"),
+        ("cap_on", TCap("Signals")) => {
+            let _ = self.cname(t)
+            let unit = self.ctype(TUnit)
+            self.set(ind, dst, "w_signal_on({arg(1)}, sizeof({unit}), {self.where(sp)})")
+        },
         ("cap_on", _) => self.io_result(ind, dst, t, "Cap_listen_on({arg(0)}, {arg(1)})", "(WCap*)r_.ptr"),
         ("cap_accept", _) => self.io_result(ind, dst, t, "Cap_accept({arg(0)})", "(WCap*)r_.ptr"),
         ("cap_connect", _) => self.io_result(ind, dst, t, "Cap_net_connect({arg(0)}, {arg(1)})", "(WCap*)r_.ptr"),

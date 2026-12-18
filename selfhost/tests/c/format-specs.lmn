@@ -1,0 +1,28 @@
+// Format specs in interpolation: widths, fills, signs, zeros, grouping,
+// precision, percent and the integer kinds, on every number type.
+fn row(name: Str, n: Int, share: Float) -> Str {
+    "{name:<8}|{n:>6}|{share:>7.1%}"
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let total = 3.14159
+    let n = 42
+    out.print("[{total:.2}] [{total:.0}] [{n:>8}] [{n:<8}] [{n:^7}] [{"ab":*^8}] [{"é":-^5}]")
+    out.print("[{n:x}] [{255:X}] [{n:08b}] [{n:o}] [{0:x}] [{-255:x}] [{0xdeadbeef:_x}] [{-9223372036854775807 - 1:x}]")
+    out.print("[{1234567:,}] [{-1234567.891:,.2}] [{1234567:_}] [{999:,}] [{n:+}] [{-42:05}] [{3.5:+08.2}]")
+    out.print("[{0.4567:.1%}] [{0.5:%}] [{1.0 / 0.0:>6.1}] [{0.0 / 0.0:.2}]")
+    let big = (-1).to_uint64()
+    let small: Int8 = -5
+    let byte: UInt8 = 200
+    let f32: Float32 = 2.5
+    out.print("[{big:x}] [{small:x}] [{byte:b}] [{byte:>5}] [{f32:.3}] [{f32:>6}] [{small:+}]")
+    out.print("[{true:>6}] [{[1, 2]:>8}] [{Some(3):<9}] [{"long text":>4}]")
+    out.print(row("alpha", 3, 0.25))
+    out.print(row("beta", 1200, 0.125))
+    let w = """
+        total: {total:>8.3}
+        hex: {n:#>6x}
+        """
+    out.print(w)
+}

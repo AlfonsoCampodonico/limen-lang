@@ -15,8 +15,10 @@
 use ast
 use builtins
 use diag
+use fmtspec
 use env
 use exhaust
+use regex
 use types
 use walk
 
@@ -26,11 +28,205 @@ pub fn check_expr(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> typ
     let t = inner(mut st, cx, fx, e)
     // a call can make the type of a generic interface bound known
     match env.form(st.rewrites, e) {
-        ECall(..) | EMethod(..) => infer_pending(mut st, cx),
+        ECall(..) | EMethod(..) => {
+            infer_pending(mut st, cx)
+            fill_templates(mut st, cx)
+        },
         _ => {},
     }
     st.set_type(e, t)
     t
+}
+
+// ---------- tagged strings ----------
+
+// After a call: the tagged strings whose `V` is now known.
+fn fill_templates(mut st: env.State, cx: env.Cx) {
+    if st.templates.is_empty() {
+        return
+    }
+    let mut ready: List[(ast.Expr, types.Ty, Int)] = []
+    let mut waiting: List[(ast.Expr, types.Ty, Int)] = []
+    for p in st.templates {
+        match st.subst.repr(p.1) {
+            TVar(_) => waiting.push(p),
+            _ => ready.push(p),
+        }
+    }
+    st.templates = waiting
+    for p in ready.reverse() {
+        fill_template(mut st, cx, p.0, st.subst.repr(p.1))
+    }
+}
+
+// At the end of a function: a tagged string whose call never said what
+// its values become.
+pub fn unfilled_templates(mut st: env.State, before: Int) {
+    for p in st.templates {
+        // only in a function with no other error, which is most likely the
+        // call's own (an unknown tag, or one that takes no `Template`)
+        if st.diags.len() == before {
+            st.report(diag.error("E0151", p.0.span, "a tagged string goes to a function that takes a `Template[V]` of a known `V`").note("the tag decides what its values become: write it `fn tag(t: Template[sql.Arg]) -> Query`, not generic in `V`"))
+        }
+    }
+    st.templates = []
+}
+
+// `e`, the parser's `lit.template$()` for `t"text \{x} more"`, as the
+// `Template[V]` it stands for, `Template \{ parts: ["text ", " more"],
+// values: [x as a V] }`, by the rules of check.ml's fill_template: a
+// value is a `V` as it is, as its text when `V` is `Str`, wrapped in `V`'s
+// one variant that holds just its type, or, for an `Option`, `None` as
+// `V`'s one variant that holds nothing and `Some(u)` as `u` is. Anything
+// else is E0151.
+fn fill_template(mut st: env.State, cx: env.Cx, e: ast.Expr, v: types.Ty) {
+    let (lit, tsp) = match env.form(st.rewrites, e) {
+        EMethod(lit, _, tsp, []) => (lit, tsp),
+        _ => {
+            return
+        },
+    }
+    let parts = match env.form(st.rewrites, lit) {
+        EStr(parts) => parts,
+        _ => {
+            return
+        },
+    }
+    let shown = st.show(v)
+    let variants: Option[(Str, List[(Str, List[types.Ty])])] = match v {
+        TNamed(en, targs) if cx.enums.contains(en) => match cx.variants.get(en) {
+            Some(vs) => {
+                let inst = (cx.enums.get(en).map(|d| d.generics) ?? []).zip(targs)
+                let sub = st.subst
+                Some((en, vs.map(|x| (x.0, x.1.map(|p| sub.subst(inst, p))))))
+            },
+            None => None,
+        },
+        _ => None,
+    }
+    let mut texts: List[Str] = []
+    let mut cur = ""
+    let mut values: List[ast.Expr] = []
+    let mut count = 0
+    for part in parts {
+        match part {
+            SPLit(s) => {
+                cur = cur + s
+            },
+            SPExpr(x) => {
+                texts.push(cur)
+                cur = ""
+                let t = st.subst.repr(st.type_of(x))
+                let lifted = lift(mut st, cx, x, t, v, variants, mut count)
+                match lifted {
+                    Ok(y) => values.push(y),
+                    Err(notes) => {
+                        let forms = match variants {
+                            _ if !notes.is_empty() => [],
+                            Some(found) => {
+                                let held = found.1.flat_map(|vt| match vt.1 {
+                                    [p] => ["`{st.show(p)}`"],
+                                    _ => [],
+                                }).sort().distinct()
+                                if held.is_empty() { [] } else { ["a value can be `{shown}` itself, or of a type that one of its variants holds alone, which it is wrapped in: {held.join(", ")}, or an `Option` of one"] }
+                            },
+                            None => [],
+                        }
+                        let mut d = diag.error("E0151", x.span, "this tag takes `{shown}` values, but this value is `{st.show(t)}`")
+                        for n in notes + forms {
+                            d = d.note(n)
+                        }
+                        st.report(d)
+                        values.push(x)
+                    },
+                }
+            },
+        }
+    }
+    texts.push(cur)
+    let mut strs: List[ast.Expr] = []
+    for tx in texts {
+        let n = st.node(EStr([SPLit(tx)]), tsp)
+        st.set_type(n, TStr)
+        strs.push(n)
+    }
+    let pl = st.node(EList(strs), tsp)
+    st.set_type(pl, TList(TStr))
+    let vl = st.node(EList(values), tsp)
+    st.set_type(vl, TList(v))
+    st.rewrite(e, EStruct("Template", tsp, [ast.FieldInit { name: "parts", span: tsp, value: pl }, ast.FieldInit { name: "values", span: tsp, value: vl }]))
+}
+
+// One value `x` of type `t` as a `V`, or the notes saying why not.
+fn lift(mut st: env.State, cx: env.Cx, x: ast.Expr, t: types.Ty, v: types.Ty, variants: Option[(Str, List[(Str, List[types.Ty])])], mut count: Int) -> Result[ast.Expr, List[Str]] {
+    let same = |a: types.Ty, b: types.Ty| st.show(a) == st.show(b)
+    if same(t, v) {
+        return Ok(x)
+    }
+    if v == TStr {
+        return match st.subst.refused(env.printing(), t) {
+            None => {
+                let n = st.node(EStr([SPExpr(x)]), x.span)
+                st.set_type(n, TStr)
+                Ok(n)
+            },
+            Some(_) => Err([]),
+        }
+    }
+    let (en, vs) = match variants {
+        Some(found) => found,
+        None => {
+            return Err([])
+        },
+    }
+    let holding = |u: types.Ty| vs.filter(|vt| match vt.1 {
+        [p] => same(p, u),
+        _ => false,
+    })
+    let direct = holding(t)
+    if direct.len() == 1 {
+        return Ok(wrap(mut st, en, direct[0].0, direct[0].1[0], v, x))
+    }
+    if direct.len() > 1 {
+        let names = direct.map(|vt| "`{vt.0}`").join(", ")
+        return Err(["more than one variant of `{st.show(v)}` holds `{st.show(t)}` ({names}): say which, as in `\{{st.show(TNamed(en, []))}.{direct[0].0}(x)}`"])
+    }
+    match t {
+        TNamed("Option", [u]) => {
+            let some = holding(st.subst.repr(u))
+            let empty = vs.filter(|vt| vt.1.is_empty())
+            if some.len() == 1 && empty.len() == 1 {
+                count = count + 1
+                let y = "tpl${count}"
+                let yv = st.node(EVar(y), x.span)
+                st.set_type(yv, u)
+                let some_body = wrap(mut st, en, some[0].0, some[0].1[0], v, yv)
+                let enum_var = st.node(EVar(en), x.span)
+                let none_body = st.node(EField(enum_var, empty[0].0, x.span), x.span)
+                st.set_type(none_body, v)
+                let arms = [
+                    ast.Arm { pat: ast.Pat { desc: PVariant(None, "Some", [ast.Pat { desc: PBind(y), span: x.span }]), span: x.span }, guard: None, body: some_body },
+                    ast.Arm { pat: ast.Pat { desc: PVariant(None, "None", []), span: x.span }, guard: None, body: none_body },
+                ]
+                let m = st.node(EMatch(x, arms), x.span)
+                st.set_type(m, v)
+                Ok(m)
+            } else {
+                Err([])
+            }
+        },
+        _ => Err([]),
+    }
+}
+
+// `V.vn(x)`, typed as the checker would type it.
+fn wrap(mut st: env.State, en: Str, vn: Str, p: types.Ty, v: types.Ty, x: ast.Expr) -> ast.Expr {
+    let ev = st.node(EVar(en), x.span)
+    let callee = st.node(EField(ev, vn, x.span), x.span)
+    st.set_type(callee, TFn([p], v))
+    let c = st.node(ECall(callee, [x]), x.span)
+    st.set_type(c, v)
+    c
 }
 
 fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
@@ -42,6 +238,7 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
         EStr(parts) => {
             for part in parts {
                 match part {
+                    SPExpr(x) if is_spec(st, x) => check_spec(mut st, cx, fx, x),
                     SPExpr(x) => {
                         let t = check_expr(mut st, cx, fx, x)
                         match st.subst.refused(env.printing(), t) {
@@ -54,6 +251,28 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
                 }
             }
             TStr
+        },
+        // a tagged string's text and values, `sql"... \{id}"`: the values
+        // are checked here, and turned into the tag's `V` once the call
+        // says what it is (fill_templates)
+        EMethod(lit, "template$", _, []) if is_template_lit(st, lit) => {
+            match env.form(st.rewrites, lit) {
+                EStr(parts) => {
+                    for part in parts {
+                        match part {
+                            SPExpr(x) if is_spec(st, x) => check_spec(mut st, cx, fx, x),
+                            SPExpr(x) => {
+                                let _ = check_expr(mut st, cx, fx, x)
+                            },
+                            SPLit(_) => {},
+                        }
+                    }
+                },
+                _ => {},
+            }
+            let a = st.fresh()
+            st.templates.push((e, a, st.diags.len()))
+            TNamed("Template", [a])
         },
         // the `Some` and `None` the loader makes up, whatever else the
         // program calls by those names
@@ -78,10 +297,15 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
             }
             TList(el)
         },
-        EBin(op, a, b) => check_bin(mut st, cx, fx, op, a, b, e.span),
+        EBin(op, a, b) => check_bin(mut st, cx, fx, e, op, a, b, e.span),
         EUn(Neg, a) => {
             let t = check_expr(mut st, cx, fx, a)
             match st.subst.repr(t) {
+                // `-x` on a program's own type is `x.neg()`
+                TNamed(_, _) if user_op(st, cx, t, "neg") => {
+                    st.rewrite(e, EMethod(a, "neg", e.span, []))
+                    op_call(mut st, cx, fx, e, "-", "neg", a, [], t)
+                },
                 TInt | TFloat | TFloat32 | TFixed(true, _) | TErr => t,
                 TSimd(TInt | TFloat | TFloat32 | TFixed(true, _), _) => t,
                 TVar(_) => {
@@ -89,7 +313,11 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
                     TInt
                 },
                 _ => {
-                    st.report(diag.error("E0201", a.span, "cannot negate a value of type `{st.show(t)}`"))
+                    let d = diag.error("E0201", a.span, "cannot negate a value of type `{st.show(t)}`")
+                    match st.subst.repr(t) {
+                        TNamed(n, _) if builtins.type_name(st.subst.repr(t)).is_none() => st.report(d.note("`{n}` has no method `neg`; {op_shape_short(n, "neg")} gives it `-`")),
+                        _ => st.report(d),
+                    }
                     TErr
                 },
             }
@@ -262,11 +490,26 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             SPLit(_) => true,
             SPExpr(_) => false,
         }) => {
-            let len = parts.fold(0, |k, p| match p {
-                SPLit(x) => k + x.len(),
-                SPExpr(_) => k,
-            })
+            let text = parts.map(|p| match p {
+                SPLit(x) => x,
+                SPExpr(_) => "",
+            }).join("")
+            let len = text.len()
             refined_literal(mut st, cx, e.span, n, "a string of length {len}", len)
+            // a pattern, once the length is right
+            match cx.refined.get(n) {
+                Some((_, r)) if in_range(r, len) => match r.pattern {
+                    Some((p, _)) => match regex.compile(p) {
+                        Ok(re) if !re.matches(text) => {
+                            let s = env.short(n)
+                            st.report(diag.error("E0140", e.span, "{ast.quoted(text, false)} is not a `{s}`, which matches `{p}`").note("a value that is not a literal becomes a `{s}` through `{s}.from(v)`, which checks it"))
+                        },
+                        _ => {},
+                    },
+                    None => {},
+                },
+                _ => {},
+            }
             st.set_type(e, want)
         },
         // `#refine(v)`, only in the `from` function written for a refined
@@ -300,7 +543,7 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             st.report(diag.error("E0201", e.span, "a `UInt{bits}` cannot be negative"))
             st.set_type(e, want)
         },
-        (EList(es), TList(el)) if is_uint(st, el) => {
+        (EList(es), TList(el)) if is_uint(st, el) || st.subst.has_refined(el) => {
             for x in es {
                 expect(mut st, cx, fx, x, el)
             }
@@ -376,8 +619,9 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             st.unify_at(e.span, want, t)
         },
         // `Err(x)` or `Some(x)` where a `dyn` payload is expected: the
-        // expected type reaches the arguments, so `x` becomes `dyn`
-        (ECall(callee, args), TNamed(_, targs)) if targs.any(|a| st.subst.has_dyn(a)) => {
+        // expected type reaches the arguments, so `x` becomes `dyn`; or a
+        // refined one, so `Some(80)` is checked as an `Option[Port]`
+        (ECall(callee, args), TNamed(_, targs)) if targs.any(|a| st.subst.has_dyn(a) || st.subst.has_refined(a)) => {
             let t = check_call(mut st, cx, fx, e, callee, args, e.span, Some(want))
             st.set_type(e, t)
             st.unify_at(e.span, want, t)
@@ -402,7 +646,7 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             }
             st.set_type(e, want)
         },
-        (EStruct(n, _, fields), TNamed(tn, ts)) if ast.is_tuple_name(n) && n == tn && fields.len() == ts.len() && fields.any(|x| needs_type(st, x.value)) => {
+        (EStruct(n, _, fields), TNamed(tn, ts)) if ast.is_tuple_name(n) && n == tn && fields.len() == ts.len() && (fields.any(|x| needs_type(st, x.value)) || ts.any(|t| st.subst.has_refined(t))) => {
             for (x, t) in fields.zip(ts) {
                 expect(mut st, cx, fx, x.value, t)
             }
@@ -2273,6 +2517,127 @@ fn method_args(mut st: env.State, cx: env.Cx, fx: env.Fx, key: Str, name: Str, n
 }
 
 // `rt`: the receiver's type, when `recv` is already checked
+fn is_template_lit(st: env.State, lit: ast.Expr) -> Bool {
+    match env.form(st.rewrites, lit) {
+        EStr(_) => true,
+        _ => false,
+    }
+}
+
+// `{v:spec}` (fmtspec.lmn), as the parser writes it: `v.fmt$("spec")`.
+fn is_spec(st: env.State, x: ast.Expr) -> Bool {
+    match env.form(st.rewrites, x) {
+        EMethod(_, "fmt$", _, [_]) => true,
+        _ => false,
+    }
+}
+
+// `{v:spec}`: `v` is checked, the spec checked against its type, and `x`
+// becomes the call that formats it, `$fmt_pad(text, ...)`, whose text is
+// `$fmt_radix(n, ...)` for an integer kind, `$fmt_float(x, ...)` for a
+// precision or `%`, and else `"{v}"`.
+fn check_spec(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr) {
+    let (v, ssp, spec) = match env.form(st.rewrites, x) {
+        EMethod(v, _, ssp, [a]) => match a.desc {
+            EStr([SPLit(spec)]) => (v, ssp, spec),
+            _ => {
+                return
+            },
+        },
+        _ => {
+            return
+        },
+    }
+    let t = check_expr(mut st, cx, fx, v)
+    let rt = st.subst.repr(t)
+    let cls = match rt {
+        TInt | TFixed(_, _) => Whole,
+        TFloat | TFloat32 => Fractional,
+        _ => Textual,
+    }
+    let sp = match fmtspec.parse(spec) {
+        Ok(sp) => sp,
+        // the parser refused it already
+        Err(_) => {
+            st.rewrite(x, env.form(st.rewrites, v))
+            st.set_type(x, TStr)
+            return
+        },
+    }
+    let lit = |mut st: env.State, d: ast.ExprDesc, ty: types.Ty| {
+        let n = st.node(d, ssp)
+        st.set_type(n, ty)
+        n
+    }
+    let call = |mut st: env.State, name: Str, args: List[ast.Expr]| {
+        // a built-in function written in Limen is checked once something
+        // calls it
+        st.used[name] = true
+        let f = st.node(EVar(name), ssp)
+        st.set_type(f, TFn(args.map(|a| st.type_of(a)), TStr))
+        let c = st.node(ECall(f, args), ssp)
+        st.set_type(c, TStr)
+        c
+    }
+    // the value as an Int or a Float, through `to_int()` or `to_float()`
+    let conv = |mut st: env.State, want: types.Ty, name: Str| {
+        if rt == want {
+            v
+        } else {
+            let m = st.node(EMethod(v, name, ssp, []), ssp)
+            let mt = check_method_value(mut st, cx, fx, m, v, name, ssp, [], Some(t))
+            st.set_type(m, mt)
+            m
+        }
+    }
+    match (rt, fmtspec.refusal(sp, cls)) {
+        (TErr, _) => {},
+        (_, Some(what)) => {
+            let part = fmtspec.part(sp, cls)
+            let lead = if part == "`{spec}`" { "" } else { part + " in " }
+            st.report(diag.error("E0150", ssp, "{lead}format spec `{spec}` needs {what}, but this value is `{st.show(t)}`").note(fmtspec.forms()))
+        },
+        (_, None) => {
+            let text = if sp.kind == "%" || sp.prec.is_some() {
+                let a = conv(mut st, TFloat, "to_float")
+                let p = lit(mut st, EInt(sp.prec ?? 0), TInt)
+                let pc = lit(mut st, EBool(sp.kind == "%"), TBool)
+                call(mut st, "$fmt_float", [a, p, pc])
+            } else if sp.kind != "" {
+                let a = conv(mut st, TInt, "to_int")
+                let u = lit(mut st, EBool(match rt {
+                    TFixed(false, _) => true,
+                    _ => false,
+                }), TBool)
+                let k = lit(mut st, EStr([SPLit(sp.kind)]), TStr)
+                call(mut st, "$fmt_radix", [a, u, k])
+            } else {
+                match st.subst.refused(env.printing(), t) {
+                    Some(Itself) => st.report(diag.error("E0201", v.span, "cannot interpolate a value of type `{st.show(t)}`")),
+                    Some(Inside(u)) => st.report(diag.error("E0201", v.span, "cannot interpolate a value of type `{st.show(t)}`").note("`{st.show(t)}` holds `{st.show(u)}`, which cannot be interpolated")),
+                    None => {},
+                }
+                lit(mut st, EStr([SPExpr(v)]), TStr)
+            }
+            let every = if sp.kind == "" || sp.kind == "%" { 3 } else { 4 }
+            let args = [
+                text,
+                lit(mut st, EBool(cls != Textual), TBool),
+                lit(mut st, EBool(sp.plus), TBool),
+                lit(mut st, EStr([SPLit(sp.sep)]), TStr),
+                lit(mut st, EInt(every), TInt),
+                lit(mut st, EBool(sp.zero), TBool),
+                lit(mut st, EStr([SPLit(sp.fill)]), TStr),
+                lit(mut st, EStr([SPLit(sp.align)]), TStr),
+                lit(mut st, EInt(sp.width), TInt),
+            ]
+            let c = call(mut st, "$fmt_pad", args)
+            st.rewrite(x, env.form(st.rewrites, c))
+        },
+    }
+    st.set_type(x, TStr)
+}
+
 fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: ast.Expr, name: Str, nsp: ast.Span, args: List[ast.Expr], rt: Option[types.Ty]) -> types.Ty {
     let rt = match rt {
         Some(t) => st.subst.repr(t),
@@ -2291,8 +2656,13 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
             },
         },
     }
-    // a refined value has its base's methods
-    let rt = unrefined(st, rt)
+    // a method declared on a refined type, `fn privileged(self: Port)`;
+    // otherwise a refined value has its base's methods
+    let own_refined = match rt {
+        TRefined(n, _) if cx.fns.contains(n + "::" + name) => Some(n + "::" + name),
+        _ => None,
+    }
+    let rt = if own_refined.is_some() { rt } else { unrefined(st, rt) }
     let mut name = name
     match rt {
         TNamed("Result", _) if name == "map_err" => {
@@ -2329,11 +2699,28 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
         },
         _ => {},
     }
-    let key = builtin_method(mut st, cx, rt, name, nsp.file)
+    let key = match own_refined {
+        Some(k) => Some(k),
+        None => builtin_method(mut st, cx, rt, name, nsp.file),
+    }
     match key {
         Some(key) => {
             // a method this file added to a built-in type: rewritten to a
-            // plain call of `Str::name` (or `mod.Str::name`), receiver first
+            // plain call of `Str::name` (or `mod.Str::name`), receiver
+            // first; a refined type's own method too, since lowering sees
+            // only its base
+            match (own_refined, rt) {
+                (Some(_), TRefined(n, _)) => {
+                    st.deprecated_use(cx, name, key, nsp)
+                    match cx.method_owner.get(key) {
+                        Some((false, file)) if file != nsp.file => {
+                            st.report(diag.error("E0402", nsp, "method `{name}` is private to the module that defines `{n}`").note("mark it `pub fn` in {cx.path_of(file)} to use it here"))
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
             let (inst, t) = instantiate(mut st, cx.fns.get(key) ?? env.Sig { gen: [], params: [], ret: TErr })
             add_bounds(mut st, cx, key, inst, nsp)
             match t {
@@ -3458,7 +3845,7 @@ fn op_name(op: ast.BinOp) -> Str {
     }
 }
 
-fn check_bin(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: ast.Expr, b: ast.Expr, sp: ast.Span) -> types.Ty {
+fn check_bin(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, op: ast.BinOp, a: ast.Expr, b: ast.Expr, sp: ast.Span) -> types.Ty {
     // the operators of a chain `x + y + z ...` on the left of this one,
     // outermost first: checked from the innermost out with a loop, in the
     // order recursion would take, so a long chain takes no stack
@@ -3481,18 +3868,24 @@ fn check_bin(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: ast.Ex
     while k > 0 {
         k = k - 1
         let (op2, a2, b2, node) = spine[k]
-        let t = check_bin_rest(mut st, cx, fx, op2, a2, b2, node.span, ta)
+        let t = check_bin_rest(mut st, cx, fx, node, op2, a2, b2, node.span, ta)
         ta = t
         st.set_type(node, t)
     }
-    check_bin_rest(mut st, cx, fx, op, a, b, sp, ta)
+    check_bin_rest(mut st, cx, fx, e, op, a, b, sp, ta)
 }
 
-// `a op b` once `a` is checked and has type `ta`.
-fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: ast.Expr, b: ast.Expr, sp: ast.Span, ta0: types.Ty) -> types.Ty {
+// `a op b`, the expression `e`, once `a` is checked and has type `ta`.
+fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, op: ast.BinOp, a: ast.Expr, b: ast.Expr, sp: ast.Span, ta0: types.Ty) -> types.Ty {
     // a refined value is its base in an operation: `p + 1` and `p < q` are
     // an `Int`'s
     let ta = unrefined(st, ta0)
+    match op_method(op) {
+        Some(m) if user_op(st, cx, ta, m) => {
+            return user_bin(mut st, cx, fx, e, op, m, a, b, ta)
+        },
+        _ => {},
+    }
     match op {
         And | Or => {
             st.unify_at(a.span, TBool, ta)
@@ -3672,7 +4065,192 @@ fn simd_ok(op: ast.BinOp, lane: types.Ty) -> Bool {
 }
 
 fn bad_operands(mut st: env.State, sp: ast.Span, op: ast.BinOp, t: types.Ty) {
-    st.report(diag.error("E0201", sp, "operator `{op_name(op)}` cannot be applied to `{st.show(t)}`"))
+    let d = diag.error("E0201", sp, "operator `{op_name(op)}` cannot be applied to `{st.show(t)}`")
+    // a program's own type gets the operator from a method
+    match (t, op_method(op)) {
+        (TNamed(n, _), Some(m)) if builtins.type_name(t).is_none() => st.report(d.note("`{n}` has no method `{m}`; {op_shape_short(n, m)} gives it `{op_name(op)}`")),
+        _ => st.report(d),
+    }
+}
+
+// ---------- operators on a program's own types ----------
+
+// The method an operator calls on a struct or enum of the program's own.
+fn op_method(op: ast.BinOp) -> Option[Str] {
+    match op {
+        Add => Some("add"),
+        Sub => Some("sub"),
+        Mul => Some("mul"),
+        Div => Some("div"),
+        Mod => Some("rem"),
+        Eq | Ne => Some("eq"),
+        Lt | Le | Gt | Ge => Some("lt"),
+        _ => None,
+    }
+}
+
+// Whether `t` is a struct or enum of the program's own with a method `m`,
+// which an operator then calls.
+fn user_op(st: env.State, cx: env.Cx, t: types.Ty, m: Str) -> Bool {
+    let t = st.subst.repr(t)
+    match t {
+        TNamed(n, _) => builtins.type_name(t).is_none() && cx.fns.contains(n + "::" + m),
+        _ => false,
+    }
+}
+
+// What keeps method `key` (`m` of a value of type `rt`) from being one an
+// operator calls: it must take one value besides `self` (none for `neg`),
+// `eq` and `lt` another of its type and give a `Bool`, and it must be
+// pure, so `a + b` can never use a capability: nothing it takes, the
+// value included, holds a capability, a function, a channel, an `Atomic`
+// or a `Shared`, no parameter is `mut`, and no type parameter has a bound
+// but `Ordered` or `Key`, whose methods it could call.
+fn op_problem(st: env.State, cx: env.Cx, key: Str, m: Str, rt: types.Ty) -> Option[Str] {
+    let s = match cx.fns.get(key) {
+        Some(s) => s,
+        None => {
+            return None
+        },
+    }
+    let ps = s.params
+    let want = if m == "neg" { 0 } else { 1 }
+    let bounds = (cx.fn_cur_bounds.get(key) ?? []).flat_map(|b| b.bounds)
+    let ts = [rt] + ps
+    if ps.len() != want + 1 {
+        return Some("takes {ps.len() - 1} argument{env.plural(ps.len() - 1)} besides `self`, not {want}")
+    }
+    if (cx.param_muts.get(key) ?? []).contains(true) {
+        return Some("has a `mut` parameter")
+    }
+    if m == "eq" || m == "lt" {
+        let same = st.show(ps[0]) == st.show(ps[1])
+        let gives_bool = match st.subst.repr(s.ret) {
+            TBool => true,
+            _ => false,
+        }
+        if !(same && gives_bool) {
+            return Some("does not take another `{st.show(ps[0])}` and give a `Bool`")
+        }
+    }
+    match st.authority_of(ts) {
+        [(c, _), ..] => Some("is not pure: it holds capability `{c}`"),
+        _ => if ts.any(|t| st.subst.has_fn(t)) {
+            Some("is not pure: it takes a function")
+        } else if ts.any(|t| st.subst.has_chan(t)) {
+            Some("is not pure: it takes a channel, an `Atomic` or a `Shared`")
+        } else if bounds.any(|b| b.iface != "Ordered" && b.iface != "Key") {
+            Some("is not pure: a type parameter has an interface bound, whose methods it may call")
+        } else {
+            None
+        },
+    }
+}
+
+// The shape an operator's method has.
+fn op_shape_short(n: Str, m: Str) -> Str {
+    if m == "neg" {
+        "`fn neg(self: {n}) -> {n}`"
+    } else if m == "eq" || m == "lt" {
+        "`fn {m}(self: {n}, other: {n}) -> Bool`"
+    } else {
+        "`fn {m}(self: {n}, other: {n}) -> {n}`"
+    }
+}
+
+fn op_shape(n: Str, m: Str) -> Str {
+    let others = if m == "neg" || m == "eq" || m == "lt" { "" } else { " (the other operand and the result may have other types)" }
+    "the operator calls {op_shape_short(n, m)}{others}, which must be pure: no `mut` parameter, and nothing it takes holds a capability, a function or a channel"
+}
+
+// `a + b` on a program's own type is `a.add(b)` (section 5): the operator
+// is rewritten into the call of its method, so the backends see a method
+// call. `!=` is `!a.eq(b)`, `>=` is `!a.lt(b)`, and `>` and `<=` swap the
+// operands, `b.lt(a)` and `!b.lt(a)`, while still running `a` first:
+// unless `a` is a variable, both go in variables first, as in
+// `{ let $l = a; let $r = b; $r.lt($l) }`. `a` is already checked, with
+// type `ta`.
+fn user_bin(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, op: ast.BinOp, m: Str, a: ast.Expr, b: ast.Expr, ta: types.Ty) -> types.Ty {
+    let sp = e.span
+    match op {
+        Add | Sub | Mul | Div | Mod | Eq | Lt => {
+            st.rewrite(e, EMethod(a, m, sp, [b]))
+            op_call(mut st, cx, fx, e, op_name(op), m, a, [b], ta)
+        },
+        Ne | Ge => {
+            let c = op_node(mut st, cx, fx, op, m, a, [b], ta, sp)
+            st.rewrite(e, EUn(Not, c))
+            TBool
+        },
+        _ => {
+            // `>` and `<=`: `b.lt(a)`
+            expect(mut st, cx, fx, b, ta)
+            match env.form(st.rewrites, a) {
+                EVar(_) if op == Gt => {
+                    st.rewrite(e, EMethod(b, m, sp, [a]))
+                    op_call(mut st, cx, fx, e, op_name(op), m, b, [a], ta)
+                },
+                EVar(_) => {
+                    let c = op_node(mut st, cx, fx, op, m, b, [a], ta, sp)
+                    st.rewrite(e, EUn(Not, c))
+                    TBool
+                },
+                _ => {
+                    let l = st.node(EVar("$l"), sp)
+                    st.set_type(l, ta)
+                    let r = st.node(EVar("$r"), sp)
+                    st.set_type(r, ta)
+                    let inside = fx.push().bind("$l", env.Var { ty: ta, mutable: false, span: a.span, kind: KLet }).bind("$r", env.Var { ty: ta, mutable: false, span: b.span, kind: KLet })
+                    let c = op_node(mut st, cx, inside, op, m, r, [l], ta, sp)
+                    let tail = if op == Gt {
+                        c
+                    } else {
+                        let n = st.node(EUn(Not, c), sp)
+                        st.set_type(n, TBool)
+                        n
+                    }
+                    let bind_l = ast.Stmt { desc: SLet(false, "$l", a.span, None, a), span: sp }
+                    let bind_r = ast.Stmt { desc: SLet(false, "$r", b.span, None, b), span: sp }
+                    st.rewrite(e, EBlock(ast.Block { stmts: [bind_l, bind_r], tail: Some(tail), span: sp }))
+                    TBool
+                },
+            }
+        },
+    }
+}
+
+// A new node, the call of `m` on `recv`, checked by `op_call`.
+fn op_node(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, m: Str, recv: ast.Expr, args: List[ast.Expr], rt: types.Ty, sp: ast.Span) -> ast.Expr {
+    let c = st.node(EMethod(recv, m, sp, args), sp)
+    let t = op_call(mut st, cx, fx, c, op_name(op), m, recv, args, rt)
+    st.set_type(c, t)
+    c
+}
+
+// The call of an operator's method `m` on `recv`, of type `rt`, which `e`
+// now is: checked as the method call, once the method is shown to be one
+// an operator may call (E0119).
+fn op_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, sym: Str, m: Str, recv: ast.Expr, args: List[ast.Expr], rt: types.Ty) -> types.Ty {
+    let n = match st.subst.repr(rt) {
+        TNamed(n, _) => n,
+        _ => "",
+    }
+    match op_problem(st, cx, n + "::" + m, m, rt) {
+        Some(why) => {
+            st.report(diag.error("E0119", e.span, "operator `{sym}` on `{st.show(rt)}` calls its method `{m}`, which {why}").note(op_shape(n, m)))
+            check_args(mut st, cx, fx, args)
+            TErr
+        },
+        None => {
+            let t = check_method_value(mut st, cx, fx, e, recv, m, e.span, args, Some(rt))
+            infer_pending(mut st, cx)
+            if m == "eq" || m == "lt" {
+                TBool
+            } else {
+                t
+            }
+        },
+    }
 }
 
 fn check_closure(mut st: env.State, cx: env.Cx, fx: env.Fx, ps: List[ast.ClosureParam], body: ast.Expr, want: Option[types.Ty]) -> types.Ty {

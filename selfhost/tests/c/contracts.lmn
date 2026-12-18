@@ -1,0 +1,42 @@
+fn get(xs: List[Int], i: Int) -> Int
+    requires 0 <= i && i < xs.len()
+{
+    xs[i]
+}
+
+fn sum(xs: List[Int]) -> Int {
+    let mut t = 0
+    for i in 0..<xs.len() {
+        t = t + get(xs, i)
+    }
+    t
+}
+
+fn main(root: Root) {
+    let xs = [1, 2, 3]
+    root.stdout.print("{sum(xs)}")
+    let i = 5
+    if i < xs.len() && i >= 0 {
+        root.stdout.print("{get(xs, i)}")
+    }
+    root.stdout.print("{get(xs, i)}")
+}
+
+struct Buf {
+    items: List[Int],
+}
+
+fn add(mut self: Buf, x: Int)
+    requires x >= 0
+    ensures self.items.len() == old(self.items.len()) + 1
+{
+    self.items.push(x)
+}
+
+fn use_buf() -> Int {
+    let mut b = Buf { items: [] }
+    b.add(1)
+    defer { b.add(2) }
+    let g = |i: Int| get([1, 2], i)
+    g(1) + b.items.len()
+}

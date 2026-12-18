@@ -264,7 +264,7 @@ fn cap_methods(c: Str, io: types.Ty) -> List[Method] {
         "Exec" => [m("run", [TStr, TList(TStr)], res(TNamed("ProcessOutput", []))), m("replace", [TStr, TList(TStr)], res(TUnit)), m("only", [TStr], TCap("Exec")), m("only_args", [TStr, TList(TStr)], TCap("Exec")), revocable],
         "Foreign" => [m("only", [TStr], TCap("Foreign")), m("allows", [TStr], TBool), m("copy", [TNamed("Handle", []), TInt], TBytes), revocable],
         "Revoker" => [m("revoke", [], TUnit), m("is_revoked", [], TBool)],
-        "Signals" => [m("stop_requested", [], TChan(TUnit))],
+        "Signals" => [m("stop_requested", [], TChan(TUnit)), m("on", [TStr], TChan(TUnit))],
         "Root" => [m("args", [], TList(TStr))],
         _ => [],
     }

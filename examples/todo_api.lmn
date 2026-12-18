@@ -34,7 +34,7 @@ struct Todo {
 // ---------- storage ----------
 
 fn setup(db: sql.Db) -> Result[(), IoError] {
-    db.exec("CREATE TABLE IF NOT EXISTS todos (id INTEGER PRIMARY KEY, title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)")?
+    db.exec(sql"CREATE TABLE IF NOT EXISTS todos (id INTEGER PRIMARY KEY, title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)")?
     Ok(())
 }
 
@@ -42,17 +42,17 @@ fn setup(db: sql.Db) -> Result[(), IoError] {
 // column name: the compiler writes the conversion.
 
 fn all(db: sql.Db) -> Result[List[Todo], IoError] {
-    db.all("SELECT id, title, done FROM todos ORDER BY id")
+    db.all(sql"SELECT id, title, done FROM todos ORDER BY id")
 }
 
 fn find(db: sql.Db, id: Int) -> Result[Option[Todo], IoError] {
-    db.one("SELECT id, title, done FROM todos WHERE id = ?", [sql.Int(id)])
+    db.one(sql"SELECT id, title, done FROM todos WHERE id = {id}")
 }
 
 // RETURNING gives the new row's id from the insert itself, so two requests
 // at once cannot see each other's id
 fn create(db: sql.Db, title: Str) -> Result[Todo, IoError] {
-    match db.one("INSERT INTO todos (title) VALUES (?) RETURNING id, title, done", [sql.Text(title)])? {
+    match db.one(sql"INSERT INTO todos (title) VALUES ({title}) RETURNING id, title, done")? {
         Some(t) => Ok(t),
         None => Err(Failed("insert returned no row")),
     }
@@ -61,12 +61,12 @@ fn create(db: sql.Db, title: Str) -> Result[Todo, IoError] {
 // One statement, so two changes at once cannot undo each other: a field
 // left out (NULL) keeps the value the row has when the update runs.
 fn change(db: sql.Db, id: Int, c: Changes) -> Result[Option[Todo], IoError] {
-    // `sql.values(c)` is the title and done, NULL where they were left out
-    db.one("UPDATE todos SET title = COALESCE(?, title), done = COALESCE(?, done) WHERE id = ? RETURNING id, title, done", sql.values(c) + [sql.Int(id)])
+    // a field left out is `None`, which goes in as NULL
+    db.one(sql"UPDATE todos SET title = COALESCE({c.title}, title), done = COALESCE({c.done}, done) WHERE id = {id} RETURNING id, title, done")
 }
 
 fn remove(db: sql.Db, id: Int) -> Result[Bool, IoError] {
-    let changed = db.exec("DELETE FROM todos WHERE id = ?", [sql.Int(id)])?
+    let changed = db.exec(sql"DELETE FROM todos WHERE id = {id}")?
     Ok(changed > 0)
 }
 

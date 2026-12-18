@@ -266,6 +266,21 @@ pub fn uint64() -> Of[UInt64] {
     }
 }
 
+// A refined type (`type Port = Int where 1..=65535`) is described as its
+// base, and taken apart as its base's value; building one checks it with
+// `check`, the type's `Port.from`, so a value out of range does not fit.
+// `widen` gives the base of a value, as `Port`'s `@encode` does.
+pub fn refined[T, B](base: Of[B], check: fn(B) -> Result[T, Str], widen: fn(T) -> B) -> Of[T] {
+    Of {
+        ty: base.ty,
+        to: |x: T| (base.to)(widen(x)),
+        from: |v: Value| match check((base.from)(v)?) {
+            Ok(x) => Ok(x),
+            Err(e) => Err("shape: {e}"),
+        },
+    }
+}
+
 // A `Simd` is `Items`, its lanes in order; reading one back refuses a
 // number of lanes other than its own. Its shape is the function of its
 // lane type, generic over the number of lanes: `simd_float32()` is the

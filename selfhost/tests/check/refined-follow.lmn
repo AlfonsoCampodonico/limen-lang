@@ -1,0 +1,49 @@
+// Refined types: a literal inside a constructor or a tuple is checked
+// against the refined type expected, a refined type has methods of its
+// own, and a struct holding one has a shape.
+use shape
+
+type Port = Int where 1..=65535
+type Label = Str where len 1..=3
+
+fn privileged(self: Port) -> Bool {
+    self < 1024
+}
+
+fn next(self: Port) -> Option[Port] {
+    Port.from(self + 1).ok()
+}
+
+fn pick() -> Option[Port] {
+    Some(8080)
+}
+
+fn pair() -> (Port, Label) {
+    (9000, "web")
+}
+
+@derive(shape, eq, show)
+struct Svc {
+    name: Label,
+    port: Port,
+    alt: Option[Port],
+    all: List[Port],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let a: Option[Port] = Some(80)
+    let b: Result[Port, Str] = Ok(443)
+    let c: List[Option[Port]] = [Some(1), None]
+    out.print("{a} {b} {c} {pick()} {pair()}")
+    let p: Port = 80
+    let q: Port = 65535
+    out.print("{p.privileged()} {p.abs()} {p.next()} {q.next()}")
+    let s: shape.Of[Svc] = shape.of()
+    let v = Svc { name: "web", port: 80, alt: Some(8080), all: [1, 2] }
+    out.print("{(s.from)((s.to)(v))}")
+    out.print("{(s.from)(shape.Fields([shape.Str("web"), shape.Int(0), shape.Null, shape.Items([])]))}")
+    out.print("{(s.from)(shape.Fields([shape.Str("webby"), shape.Int(1), shape.Null, shape.Items([])]))}")
+    let ps: shape.Of[Port] = shape.of()
+    out.print("{shape.name(ps.ty)} {(ps.from)(shape.Int(70000))}")
+}
