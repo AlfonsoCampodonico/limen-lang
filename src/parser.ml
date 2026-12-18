@@ -1375,6 +1375,37 @@ let attach st attrs item =
     | IIface i -> IIface { i with if_deprecated = dep_of (apply_attrs st PIface attrs) }
     | IType a -> IType { a with ty_deprecated = dep_of (apply_attrs st PAlias attrs) }
 
+(* A refinement after `where`: `1..=65535`, `0..`, `..<10`, `-5..=5`, or
+   `len` and such a range. The ends are integer literals; at least one is
+   written. *)
+let parse_refine st =
+  let start = cur_span st in
+  let len = match cur st with IDENT "len" -> skip st; true | _ -> false in
+  let bound () =
+    let neg = accept_sym st "-" in
+    match cur st with
+    | INT n -> skip st; Some (if neg then Int64.neg n else n)
+    | _ when neg -> fail (peek st) "an integer"
+    | _ -> None
+  in
+  let lo = bound () in
+  let hi, incl =
+    if is_sym st "..<" then (skip st; match bound () with Some h -> (Some (Int64.sub h 1L), false) | None -> fail (peek st) "the end of the range after `..<`")
+    else if is_sym st ".." then begin
+      let dots = cur_span st in
+      skip st;
+      if is_sym st "=" && (cur_span st).lo = dots.hi then begin
+        skip st;
+        match bound () with Some h -> (Some h, true) | None -> fail (peek st) "the end of the range after `..=`"
+      end
+      else (None, true)
+    end
+    else fail (peek st) "a range, `1..=65535`, `0..` or `..<10`"
+  in
+  let last = span st.toks (st.pos - 1) in
+  if lo = None && hi = None then raise (Diag.Fatal (Diag.make "E0003" (merge start last) "a refinement's range needs at least one end: `0..` or `..=100`"));
+  { rf_len = len; rf_lo = lo; rf_hi = hi; rf_incl = incl; rf_span = merge start last }
+
 let parse_item st =
   let t = peek st in
   match t.tok with
@@ -1621,7 +1652,9 @@ let parse_item st =
     let name, nsp = expect_ident st in
     let gen = parse_generics st in
     need_sym st "=";
-    IType { ty_name = name; ty_span = nsp; ty_gen = gen; ty_body = parse_type st; ty_pub = false; ty_deprecated = None }
+    let body = parse_type st in
+    let where_ = match cur st with IDENT "where" -> skip st; Some (parse_refine st) | _ -> None in
+    IType { ty_name = name; ty_span = nsp; ty_gen = gen; ty_body = body; ty_pub = false; ty_deprecated = None; ty_where = where_ }
   | _ -> fail t "an item (`fn`, `struct`, `enum`, `interface` or `type`)"
 
 (* `foreign "lib" { fn name(p: T, ...) -> R  ... }`: C functions from library

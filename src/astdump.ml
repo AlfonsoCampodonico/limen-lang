@@ -155,7 +155,7 @@ let item = function
     "enum " ^ e.en_name ^ "[" ^ gens e.en_gen e.en_bounds ^ "]{"
     ^ String.concat "," (List.map (fun (v, _, ts) -> v ^ "(" ^ String.concat "," (List.map ty ts) ^ ")" ^ num_of v e.en_nums ^ (match List.assoc_opt v e.en_kinds with Some k -> " " ^ k | None -> "") ^ dep_of v e.en_var_deprecated) e.en_variants)
     ^ (if e.en_grows <> None then ".." else "") ^ "}"
-  | IType a -> "type " ^ a.ty_name ^ "[" ^ String.concat "," a.ty_gen ^ "]=" ^ ty a.ty_body
+  | IType a -> "type " ^ a.ty_name ^ "[" ^ String.concat "," a.ty_gen ^ "]=" ^ ty a.ty_body ^ (match a.ty_where with Some r -> " where " ^ refine_text r | None -> "")
 
 (* `@deprecated("msg")`, after what it is on; a key is the same tree
    wherever its `@key` is written, so `limen fmt` may move it *)

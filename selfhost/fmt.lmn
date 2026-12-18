@@ -1325,8 +1325,8 @@ fn item(mut self: F, it: ast.Item) {
     match it {
         IType(a) => {
             self.new_line(0)
-            self.add(pub_kw(a.public) + "type " + a.name + gens(a.generics) + " = " + ty(a.body))
-            self.trailing(a.body.span.hi)
+            self.add(pub_kw(a.public) + "type " + a.name + gens(a.generics) + " = " + ty(a.body) + where_text(a))
+            self.trailing(alias_hi(a))
         },
         IIface(i) => {
             self.new_line(0)
@@ -1649,7 +1649,23 @@ fn item_span(self: F, it: ast.Item) -> (Int, Int) {
         IStruct(s) => (s.span.lo, self.struct_close(s) + 1),
         IEnum(e) => (e.span.lo, self.enum_close(e) + 1),
         IIface(i) => (i.span.lo, self.closing_brace(iface_last_hi(i)) + 1),
-        IType(a) => (a.span.lo, a.body.span.hi),
+        IType(a) => (a.span.lo, alias_hi(a)),
+    }
+}
+
+// ` where 1..=65535` after a refined type, as written.
+fn where_text(a: ast.AliasDecl) -> Str {
+    match a.refine {
+        Some(r) => " where " + ast.refine_text(r),
+        None => "",
+    }
+}
+
+// Where an alias or refined type's declaration ends.
+fn alias_hi(a: ast.AliasDecl) -> Int {
+    match a.refine {
+        Some(r) => r.span.hi,
+        None => a.body.span.hi,
     }
 }
 

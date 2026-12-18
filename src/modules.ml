@@ -253,6 +253,7 @@ let rec ty ?(seen = []) env (t : ty_expr) : ty_expr =
       match module_of env a t.tspan with
       | Some m -> (
         match member env m b t.tspan with
+        | Some (IType { ty_where = Some _; _ }) -> named (qual m b)
         | Some (IType al) -> expand ~seen env m al args t
         | Some (IStruct _ | IEnum _ | IIface _) -> named (qual m b)
         | _ -> no_member m b t.tspan; named n)
@@ -261,6 +262,7 @@ let rec ty ?(seen = []) env (t : ty_expr) : ty_expr =
       if List.mem n env.gens then named n
       else
         match Hashtbl.find_opt env.own n with
+        | Some (IType { ty_where = Some _; _ }) -> named (qual env.self n)
         | Some (IType al) -> expand ~seen env env.self al args t
         | Some (IStruct _ | IEnum _ | IIface _) -> named (qual env.self n)
         | _ -> named n))
@@ -531,6 +533,16 @@ type loop = { label : (string * Span.t) option; mutable target : bool; mutable e
    nearest closure, `group` or `defer` *)
 let loops : loop list ref = ref []
 
+(* `Port.from(v)`, for a refined type `Port` (qualified [q], written [tn]):
+   a call of the function written for it. A refined type has no other. *)
+let refined_call q tn tsp name nsp args (e : expr) =
+  if name = "from" then ECall (mk (EVar (q ^ "$from")) (Span.merge tsp nsp), args)
+  else begin
+    err "E0108" (Span.merge tsp nsp)
+      (Printf.sprintf "`%s` is a refined type; its one function is `%s.from`, which checks a value" tn tn);
+    e.edesc
+  end
+
 let rec expr env locals (e : expr) : expr =
   let ex = expr env locals in
   let d =
@@ -591,6 +603,14 @@ let rec expr env locals (e : expr) : expr =
             ignore (member env m en.en_name nsp);
             EMethod (mk (EVar (qual m en.en_name)) asp, name, nsp, args)
           | None -> no_member m name nsp; e.edesc)))
+    | EMethod ({ edesc = EField ({ edesc = EVar a; _ }, tn, _); espan = tsp; _ }, name, nsp, args)
+      when is_module env locals a
+           && (match Hashtbl.find_opt env.mods a with Some m -> (match member env m tn nsp with Some (IType { ty_where = Some _; _ }) -> true | _ -> false) | None -> false) ->
+      let m = Hashtbl.find env.mods a in
+      refined_call (qual m tn) tn tsp name nsp (List.map ex args) e
+    | EMethod ({ edesc = EVar tn; espan = tsp; _ }, name, nsp, args)
+      when (not (List.mem tn locals)) && (match Hashtbl.find_opt env.own tn with Some (IType { ty_where = Some _; _ }) -> true | _ -> false) ->
+      refined_call (qual env.self tn) tn tsp name nsp (List.map ex args) e
     | EMethod (({ edesc = EVar en; _ } as r), name, nsp, args)
       when (not (List.mem en locals)) && (match Hashtbl.find_opt env.own en with Some (IEnum _) -> true | _ -> false) ->
       EMethod ({ r with edesc = EVar (qual env.self en) }, name, nsp, List.map ex args)
@@ -1036,6 +1056,48 @@ let rename_item ?(fresh = false) mods (m : modinfo) own (it : item) : item =
     let env = { self = m; mods; own; gens = a.ty_gen; fresh } in
     IType { a with ty_name = qual m a.ty_name; ty_body = ty ~seen:[ qual m a.ty_name ] env a.ty_body }
 
+(* The two functions a refined type `type Port = Int where 1..=65535`
+   comes with, its `@decode` and `@encode` (so json, yaml, toml and sql
+   check it where a value comes in): `Port$from(v: Int) -> Result[Port, Str]`,
+   which `Port.from(v)` calls, and `Port$to(x: Port) -> Int`. Inside
+   `Port$from`, `#refine(v)` is `v` as a `Port`, which no program can write. *)
+and refined_fns (a : alias_decl) (r : refine) : item list =
+  let sp = r.rf_span in
+  let e d = { edesc = d; espan = sp; ety = Types.TErr; einst = []; ecallee = None } in
+  let named n = { tdesc = TyName (n, []); tspan = sp } in
+  let self_ty = named a.ty_name in
+  let v = e (EVar "v") in
+  let measured = if r.rf_len then e (EMethod (v, "len", sp, [])) else v in
+  let n x = e (EInt x) in
+  let conds =
+    (match r.rf_lo with Some l -> [ e (EBin (Ge, measured, n l)) ] | None -> [])
+    @ match r.rf_hi with Some h -> [ e (EBin (Le, measured, n h)) ] | None -> []
+  in
+  let cond = match conds with [ c ] -> c | [ c1; c2 ] -> e (EBin (And, c1, c2)) | _ -> e (EBool true) in
+  let s = Int64.to_string in
+  let what = if r.rf_len then "a length" else "a whole number" in
+  let range =
+    match (r.rf_lo, r.rf_hi) with
+    | Some l, Some h -> Printf.sprintf "%s from %s to %s" what (s l) (s h)
+    | Some l, None -> Printf.sprintf "%s of at least %s" what (s l)
+    | None, Some h -> Printf.sprintf "%s of at most %s" what (s h)
+    | None, None -> what
+  in
+  let msg = e (EStr [ SPLit ("expected " ^ range ^ ", found "); SPExpr measured ]) in
+  let ok =
+    e (EBlock { stmts = [ { sdesc = SLet (false, "r", sp, Some self_ty, e (ECall (e (EVar "#refine"), [ v ]))); sspan = sp } ];
+                tail = Some (e (ECall (e (EVar "Ok"), [ e (EVar "r") ]))); bspan = sp })
+  in
+  let body = { stmts = []; tail = Some (e (EIf (cond, { stmts = []; tail = Some ok; bspan = sp }, Some (e (ECall (e (EVar "Err"), [ msg ])))))); bspan = sp } in
+  let fn name p pty ret body conv =
+    IFn
+      { fn_name = a.ty_name ^ "$" ^ name; fn_span = a.ty_span; fn_gen = []; fn_params = [ { prm_name = p; prm_span = sp; prm_ty = pty; prm_default = None; prm_mut = false } ];
+        fn_ret = Some ret; fn_body = body; fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_pub = true; fn_bounds = [];
+        fn_foreign = None; fn_deprecated = None; fn_convert = Some (conv, sp); fn_forall = [] }
+  in
+  [ fn "from" "v" a.ty_body { tdesc = TyName ("Result", [ self_ty; named "Str" ]); tspan = sp } body "decode";
+    fn "to" "x" self_ty a.ty_body { stmts = []; tail = Some (e (EVar "x")); bspan = sp } "encode" ]
+
 (* Examples in doc comments, run by `limen test` as tests: a block of `//`
    lines fenced by "```" lines (bare or "```limen"; a fence naming another
    language is left alone), checked with `assert` like any test. One above an
@@ -1194,6 +1256,7 @@ let property (d : fn_decl) (inputs : param list) =
    bench's value is passed to `keep`. *)
 let rec expand_table (it : item) : item list =
   match it with
+  | IType ({ ty_where = Some r; _ } as a) -> IType a :: refined_fns a r
   | IIface ({ if_bodies = _ :: _; _ } as i) ->
     (* a default method, `fn describe(self) -> Str { ... }` in `Shape`,
        becomes `fn Shape$describe[Self: Shape](self: Self) -> Str { ... }`:

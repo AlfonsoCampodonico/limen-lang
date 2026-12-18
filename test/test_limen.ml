@@ -17634,6 +17634,30 @@ fn main(root: Root) {
   out "iter-collections"
     "use collections\n\nfn evens(xs: List[Int]) -> Iter[Int] {\n    for x in xs {\n        if x % 2 == 0 {\n            yield x\n        }\n    }\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    let mut m: Map[Str, Int] = map()\n    m[\"x\"] = 1\n    m[\"y\"] = 2\n    for (k, v) in m.iter() {\n        out.print(\"{k}={v}\")\n    }\n    let s = collections.set_of([3, 1, 3, 2])\n    out.print(\"{s.iter().map(|x| x + 1).to_list()} {evens([1, 2, 3, 4]).zip(s.iter()).to_list()}\")\n}\n"
     "x=1\ny=2\n[4, 2, 3] [(2, 3), (4, 1)]\n";
+  (* refined types: a literal checked where it is written, `T.from` for
+     any other value, and json and yaml checking each one they read *)
+  out "refined-types"
+    "use json\nuse yaml\n\ntype Port = Int where 1..=65535\ntype Replicas = Int where 0..\ntype Label = Str where len 1..=63\ntype Small = UInt8 where ..<100\n\nstruct Spec {\n    name: Label,\n    port: Port,\n    replicas: Replicas,\n    ports: List[Port],\n    small: Option[Small],\n}\n\nfn next(p: Port) -> Int {\n    p + 1\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    let p: Port = 8080\n    let n: Int = p\n    out.print(\"{p} {next(p)} {n} {p == 8080} {p < 9000} {p * 2}\")\n    match Port.from(70000) {\n        Ok(q) => out.print(\"ok {q}\"),\n        Err(e) => out.print(e),\n    }\n    let q = Port.from(443) ?? p\n    let l: Label = \"web\"\n    out.print(\"{q} {l} {l.len()} {l.to_upper()}\")\n    match q {\n        443 => out.print(\"https\"),\n        _ => out.print(\"other\"),\n    }\n    let ok: Result[Spec, Str] = json.decode(`{\"name\": \"web\", \"port\": 80, \"replicas\": 3, \"ports\": [1, 2]}`)\n    match ok {\n        Ok(s) => out.print(\"{s} {json.encode(s)}\"),\n        Err(e) => out.print(e),\n    }\n    for t in [`{\"name\": \"web\", \"port\": 0, \"replicas\": 3, \"ports\": []}`, `{\"name\": \"\", \"port\": 1, \"replicas\": 3, \"ports\": []}`, `{\"name\": \"a\", \"port\": 1, \"replicas\": -1, \"ports\": []}`, `{\"name\": \"a\", \"port\": 1, \"replicas\": 1, \"ports\": [5, 70000]}`, `{\"name\": \"a\", \"port\": 1, \"replicas\": 1, \"ports\": [], \"small\": 150}`] {\n        let r: Result[Spec, Str] = json.decode(t)\n        match r {\n            Ok(s) => out.print(\"ok {s}\"),\n            Err(e) => out.print(e),\n        }\n    }\n    let y: Result[Spec, Str] = yaml.decode(\"name: web\\nport: 99999\\nreplicas: 1\\nports: []\\n\")\n    out.print(\"{y}\")\n    let xs: List[Port] = [80, 443]\n    let one: Result[Port, Str] = json.decode(\"0\")\n    out.print(\"{xs} {xs.fold(0, |a, x| a + x)} {one}\")\n}\n"
+    "8080 8081 8080 true true 16160\nexpected a whole number from 1 to 65535, found 70000\n443 web 3 WEB\nhttps\nSpec { name: \"web\", port: 80, replicas: 3, ports: [1, 2], small: None } {\"name\":\"web\",\"port\":80,\"replicas\":3,\"ports\":[1,2]}\n`port`: expected a whole number from 1 to 65535, found 0\n`name`: expected a length from 1 to 63, found 0\n`replicas`: expected a whole number of at least 0, found -1\n`ports[1]`: expected a whole number from 1 to 65535, found 70000\n`small`: expected a whole number of at most 99, found 150\nErr(\"`port`: expected a whole number from 1 to 65535, found 99999\")\n[80, 443] 523 Err(\"expected a whole number from 1 to 65535, found 0\")\n";
+  out "refined-module" ~modules:[ ("net", "pub type Port = Int where 1..=65535\n\npub fn show(p: Port) -> Str {\n    \"port {p}\"\n}\n") ]
+    "use net\n\nfn main(root: Root) {\n    let p: net.Port = 22\n    root.stdout.print(net.show(p))\n    match net.Port.from(0) {\n        Ok(q) => root.stdout.print(\"{q}\"),\n        Err(e) => root.stdout.print(e),\n    }\n}\n"
+    "port 22\nexpected a whole number from 1 to 65535, found 0\n";
+  errs "refined-literal" "type Port = Int where 1..=65535\n\nfn main() {\n    let p: Port = 0\n    let q: Port = -1\n    let r: Port = 65536\n}\n" [ "E0140"; "E0140"; "E0140" ];
+  errs "refined-str-literal" "type Label = Str where len 1..=3\n\nfn main() {\n    let a: Label = \"abcd\"\n    let b: Label = \"\"\n    let c: Label = \"abc\"\n}\n" [ "E0140"; "E0140" ];
+  errs "refined-list-literal" "type Port = Int where 1..=65535\n\nfn main() {\n    let xs: List[Port] = [1, 0]\n}\n" [ "E0140" ];
+  errs "refined-arg-literal" "type Port = Int where 1..=65535\n\nfn f(p: Port) {}\n\nfn main() {\n    f(70000)\n}\n" [ "E0140" ];
+  says "refined-from-base" "type Port = Int where 1..=65535\n\nfn main() {\n    let n = 5\n    let p: Port = n\n}\n" "E0201" "Port.from(v)";
+  errs "refined-arith-is-base" "type Port = Int where 1..=65535\n\nfn main() {\n    let p: Port = 1\n    let q: Port = p + 1\n}\n" [ "E0201" ];
+  errs "refined-not-in-containers" "type Port = Int where 1..=65535\n\nfn main() {\n    let p: Port = 1\n    let xs: List[Int] = [p]\n}\n" [ "E0201" ];
+  errs "refined-bad-base" "type F = Float where 1..=2\n\nfn main() {}\n" [ "E0141" ];
+  errs "refined-str-needs-len" "type S = Str where 1..=2\n\nfn main() {}\n" [ "E0141" ];
+  errs "refined-int-no-len" "type S = Int where len 1..=2\n\nfn main() {}\n" [ "E0141" ];
+  errs "refined-empty-range" "type S = Int where 5..=1\n\nfn main() {}\n" [ "E0141" ];
+  errs "refined-fixed-range" "type S = UInt8 where 0..=300\n\nfn main() {}\n" [ "E0141" ];
+  errs "refined-generic" "type S[T] = Int where 0..\n\nfn main() {}\n" [ "E0141" ];
+  errs "refined-no-end" "type S = Int where ..\n\nfn main() {}\n" [ "E0003" ];
+  errs "refined-match-result" "type Port = Int where 1..=65535\n\nfn pick(b: Bool) -> Port {\n    match b {\n        true => 0,\n        false => 80,\n    }\n}\n\nfn main() {}\n" [ "E0140" ];
+  errs "refined-other-fn" "type Port = Int where 1..=65535\n\nfn main() {\n    let p = Port.parse(1)\n}\n" [ "E0108" ];
   errs "yield-not-iter" "fn f() -> Int {\n    yield 1\n    2\n}\n\nfn main() {}\n" [ "E0134" ];
   errs "yield-in-closure" "fn f() -> Iter[Int] {\n    let g = || {\n        yield 1\n    }\n    yield 2\n}\n\nfn main() {}\n" [ "E0134" ];
   errs "yield-wrong-type" "fn f() -> Iter[Int] {\n    yield \"a\"\n}\n\nfn main() {}\n" [ "E0201" ];

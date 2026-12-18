@@ -137,7 +137,7 @@ let item_parts = function
   | IIface i ->
     sp i.if_span;
     List.iter (fun (m, msp, ps, r) -> sp msp; List.iter param ps; opt ty r; opt block (List.assoc_opt m i.if_bodies)) i.if_methods
-  | IType a -> sp a.ty_span; ty a.ty_body
+  | IType a -> sp a.ty_span; ty a.ty_body; Option.iter (fun (r : refine) -> sp r.rf_span) a.ty_where
 
 let item it = item_parts it; deprecated_sp it; derive_sp it
 

@@ -118,6 +118,94 @@ fn makers(mut cx: env.Cx, items: List[ast.Item]) {
     }
 }
 
+// The refined types, `type Port = Int where 1..=65535`: their base is an
+// integer type, or `Str` with `len`, and their range holds values. Each
+// that is goes in `cx.refined`.
+fn refined_types(mut cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
+    for i in items {
+        match i {
+            IType(a) => match a.refine {
+                Some(r) => {
+                    let before = st.diags.len()
+                    let base = match a.body.desc {
+                        TyName(n, []) => match n {
+                            "Int" | "Int64" => Some(TInt),
+                            "Str" => Some(TStr),
+                            _ => types.fixed_of_name(n),
+                        },
+                        _ => None,
+                    }
+                    let bad = |m: Str| diag.error("E0141", r.span, m)
+                    match base {
+                        None => {
+                            let m = match a.body.desc {
+                                TyName(n, []) => "a refined type is an integer type or `Str` with a range, not `{env.short(n)}`",
+                                _ => "a refined type is an integer type or `Str` with a range",
+                            }
+                            st.report(diag.error("E0141", a.body.span, m).note("write `type Port = Int where 1..=65535`, or `type Label = Str where len 1..=63`"))
+                        },
+                        Some(b) => {
+                            if !a.generics.is_empty() {
+                                st.report(diag.error("E0141", a.span, "a refined type has no type parameters, but `{env.short(a.name)}` has some"))
+                            }
+                            match (b, r.len) {
+                                (TStr, false) => st.report(bad("a `Str` is refined by its length: `Str where len 1..=63`")),
+                                (TInt, true) | (TFixed(_, _), true) => {
+                                    let shown = st.show(b)
+                                    st.report(bad("`len` refines a `Str`; an integer type is refined by its value: `{shown} where 1..=65535`"))
+                                },
+                                _ => {},
+                            }
+                            match (r.lo, r.hi) {
+                                (Some(l), Some(h)) if l > h => st.report(bad("the range `{ast.range_text(r)}` holds no values").note("write the smaller end first")),
+                                _ => {},
+                            }
+                            match b {
+                                TFixed(sg, bits) => {
+                                    for v in [r.lo, r.hi] {
+                                        match v {
+                                            Some(v) if !checker.fixed_fits(sg, bits, v) => st.report(bad(checker.does_not_fit("{v}", sg, bits))),
+                                            _ => {},
+                                        }
+                                    }
+                                },
+                                _ => {},
+                            }
+                            match r.lo {
+                                Some(l) if r.len && l < 0 => st.report(bad("a length is never negative")),
+                                _ => {},
+                            }
+                            if st.diags.len() == before {
+                                cx.refined[a.name] = (b, r)
+                            }
+                        },
+                    }
+                },
+                None => {},
+            },
+            _ => {},
+        }
+    }
+}
+
+// Whether to check item `i`: not when it is a function written for a
+// refined type that is not one.
+fn keeps_refined_fn(cx: env.Cx, items: List[ast.Item], i: ast.Item) -> Bool {
+    match i {
+        IFn(d) if d.convert.is_some() => match d.name.last_index_of("$") {
+            Some(k) if ["from", "to"].contains(d.name.slice(k + 1, d.name.len())) => {
+                let t = d.name.slice(0, k)
+                cx.refined.contains(t) || !items.any(|x| match x {
+                    IType(a) => a.name == t && a.refine.is_some(),
+                    _ => false,
+                })
+            },
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
 // `items` are the loaded program's items, `files` its files, `next_id` the
 // first id free for new expressions, `methods` the text of
 // src/std/methods.lmn, `forwarders` the methods struct embedding added,
@@ -163,6 +251,12 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
     }
     makers(mut cx, items)
     let mut st = env.start(next_id)
+    // refined types, `type Port = Int where 1..=65535`; the functions
+    // written for one that is not one are not checked: its declaration's
+    // error says what is wrong
+    refined_types(mut cx, mut st, pre + items)
+    let loaded = items
+    let items = items.filter(|i| keeps_refined_fn(cx, pre + loaded, i))
     let extents = items.flat_map(|i| match i {
         IFn(d) => [(d.span.file, d.span.lo, d.span.hi.max(d.body.span.hi))],
         _ => [],
@@ -283,7 +377,7 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
     }
     let infos = reported.map(|f| fn_info(cx, st, f, cond.get(f.decl.name).map(|c| c.0) ?? [], libs.get(f.decl.name) ?? []))
     let rw = st.rewrites
-    let done = Checked { items: items.map(|i| rewritten_item(rw, i)), diags: in_order(cx, st.diags), state: st, infos, cx, prelude: pre.map(|i| rewritten_item(rw, i)) }
+    let done = Checked { items: loaded.map(|i| rewritten_item(rw, i)), diags: in_order(cx, st.diags), state: st, infos, cx, prelude: pre.map(|i| rewritten_item(rw, i)) }
     let _ = phases.mark(tm, name + ": summary", t0)
     done
 }
@@ -1546,7 +1640,12 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
         },
         _ => false,
     }
-    let tail_needs = literal_uint || match d.body.tail {
+    // a refined result checks the body's literals against its range
+    let refined_ret = match st.subst.repr(s.ret) {
+        TRefined(_, _) | TList(TRefined(_, _)) => true,
+        _ => false,
+    }
+    let tail_needs = literal_uint || refined_ret || match d.body.tail {
         Some(x) => checker.needs_type(st, x),
         None => false,
     }
@@ -1558,7 +1657,8 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
         return
     }
     let bt = checker.check_block(mut st, cx, fx, d.body)
-    let ok = st.unify(s.ret, bt)
+    let w = checker.widened(st, bt, s.ret)
+    let ok = st.unify(s.ret, w)
     if !ok {
         let b = d.body
         let sp = match b.tail {

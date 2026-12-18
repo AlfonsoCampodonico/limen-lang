@@ -215,7 +215,7 @@ let of_file ?(all = false) name text (f : file) =
       | IType a when shown a.ty_pub ->
         types :=
           { e_kind = "type"; e_name = a.ty_name;
-            e_sig = attr_line text a.ty_deprecated ^ Printf.sprintf "%stype %s%s = %s" (pub_kw a.ty_pub) a.ty_name (generics a.ty_gen []) (slice text a.ty_body.tspan);
+            e_sig = attr_line text a.ty_deprecated ^ Printf.sprintf "%stype %s%s = %s" (pub_kw a.ty_pub) a.ty_name (generics a.ty_gen []) (slice text a.ty_body.tspan) ^ (match a.ty_where with Some r -> " where " ^ refine_text r | None -> "");
             e_doc = doc_above text a.ty_span.lo; e_members = []; e_methods = [] }
           :: !types
       | _ -> ())

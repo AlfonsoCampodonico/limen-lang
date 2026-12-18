@@ -27,6 +27,10 @@ pub enum Ty {
     // two's complement for the signed ones. Int64 is Int.
     TFixed(Bool, Int),
     TUnit,
+    // `type Port = Int where 1..=65535`: a refined type, by its qualified
+    // name, with its base (Int, a fixed-size integer or Str). The checker
+    // keeps it apart from its base; lowering erases it to the base.
+    TRefined(Str, Ty),
     TList(Ty),
     TFn(List[Ty], Ty),
     // a struct or enum, the prelude's included, with its type arguments;
@@ -198,6 +202,7 @@ pub fn show(self: Subst, t: Ty) -> Str {
         TBytes => "Bytes",
         TFixed(sg, n) => fixed_name(sg, n),
         TUnit => "()",
+        TRefined(n, _) => n,
         TList(a) => "List[{self.show(a)}]",
         TFn(ps, r) => "fn({all(ps)}) -> {self.show(r)}",
         TNamed(n, args) if ast.is_tuple_name(n) => "({all(args)})",
@@ -227,7 +232,7 @@ pub fn show(self: Subst, t: Ty) -> Str {
 // it says what it holds, and every analysis below then sees inside it.
 pub fn children(self: Subst, t: Ty) -> List[Ty] {
     match self.repr(t) {
-        TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TCap(_) | TLen(_) | TAtomic | TParam(_) | TVar(_) | TErr => [],
+        TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TRefined(_, _) | TCap(_) | TLen(_) | TAtomic | TParam(_) | TVar(_) | TErr => [],
         TList(a) | TGroup(a) | TChan(a) | TShared(a) | TMut(a) => [a],
         TArray(a, n) => [a, n],
         TSimd(a, _) => [a],
@@ -281,7 +286,7 @@ pub enum Kind {
 
 pub fn kind(self: Subst, t: Ty) -> Kind {
     match self.repr(t) {
-        TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TLen(_) | TParam(_) | TVar(_) | TErr | TList(_) | TArray(..) | TSimd(..) | TMap(..) | TGroup(_) | TMut(_) => KPlain,
+        TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TRefined(_, _) | TLen(_) | TParam(_) | TVar(_) | TErr | TList(_) | TArray(..) | TSimd(..) | TMap(..) | TGroup(_) | TMut(_) => KPlain,
         TCap(c) => KCap(c),
         TChan(_) => KState("channel"),
         TAtomic => KState("Atomic"),
@@ -324,6 +329,7 @@ pub fn unify(self: Subst, a: Ty, b: Ty) -> (Bool, Subst) {
         },
         (TInt, TInt) | (TFloat, TFloat) | (TFloat32, TFloat32) | (TBool, TBool) | (TStr, TStr) | (TBytes, TBytes) | (TUnit, TUnit) => (true, s),
         (TFixed(a, m), TFixed(b, n)) if a == b && m == n => (true, s),
+        (TRefined(x, _), TRefined(y, _)) if x == y => (true, s),
         (TList(x), TList(y)) | (TGroup(x), TGroup(y)) | (TChan(x), TChan(y)) | (TShared(x), TShared(y)) => s.unify(x, y),
         (TAtomic, TAtomic) => (true, s),
         (TMut(x), TMut(y)) => s.unify(x, y),
@@ -687,6 +693,8 @@ pub fn zonk(self: Subst, env: List[(Str, Ty)], t: Ty) -> Ty {
             None => TUnit,
         },
         TVar(_) => TUnit,
+        // a refined type is its base from here on
+        TRefined(_, b) => self.zonk(env, b),
         TList(a) => TList(self.zonk(env, a)),
         TArray(a, n) => TArray(self.zonk(env, a), match self.zonk(env, n) {
             TLen(k) => TLen(k),

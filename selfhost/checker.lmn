@@ -244,6 +244,37 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
 // from it.
 pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: types.Ty) {
     match (env.form(st.rewrites, e), st.subst.repr(want)) {
+        // a literal where a refined type is expected is one, if it is in range
+        (EInt(v), TRefined(n, b)) => {
+            expect(mut st, cx, fx, e, b)
+            refined_literal(mut st, cx, e.span, n, "{v}", v)
+            st.set_type(e, want)
+        },
+        (EUn(Neg, x), TRefined(n, b)) if is_int_literal(st, x) => {
+            expect(mut st, cx, fx, e, b)
+            match env.form(st.rewrites, x) {
+                EInt(v) => refined_literal(mut st, cx, e.span, n, "-{v}", -v),
+                _ => {},
+            }
+            st.set_type(e, want)
+        },
+        (EStr(parts), TRefined(n, TStr)) if parts.all(|p| match p {
+            SPLit(_) => true,
+            SPExpr(_) => false,
+        }) => {
+            let len = parts.fold(0, |k, p| match p {
+                SPLit(x) => k + x.len(),
+                SPExpr(_) => k,
+            })
+            refined_literal(mut st, cx, e.span, n, "a string of length {len}", len)
+            st.set_type(e, want)
+        },
+        // `#refine(v)`, only in the `from` function written for a refined
+        // type: `v`, already checked, as the refined type
+        (ECall(ast.Expr { desc: EVar("#refine"), .. }, [x]), TRefined(_, b)) => {
+            expect(mut st, cx, fx, x, b)
+            st.set_type(e, want)
+        },
         // an integer literal where a fixed-size integer is expected is one, if it fits
         (EInt(v), TFixed(sg, bits)) => {
             if !fixed_fits(sg, bits, v) {
@@ -425,13 +456,74 @@ fn is_float_literal(st: env.State, e: ast.Expr) -> Bool {
 // a fixed-size integer or a Float32, which a literal can be
 fn is_uint(st: env.State, t: types.Ty) -> Bool {
     match st.subst.repr(t) {
-        TFixed(_, _) | TFloat32 => true,
+        TFixed(_, _) | TRefined(_, _) | TFloat32 => true,
         _ => false,
     }
 }
 
+fn is_refined(st: env.State, t: types.Ty) -> Bool {
+    match st.subst.repr(t) {
+        TRefined(_, _) => true,
+        _ => false,
+    }
+}
+
+// `t` with a refined type replaced by its base, as operators see it.
+pub fn unrefined(st: env.State, t: types.Ty) -> types.Ty {
+    match st.subst.repr(t) {
+        TRefined(_, b) => b,
+        _ => t,
+    }
+}
+
+// `got` as it goes where `want` is expected: a refined value where its
+// base is expected is the base.
+pub fn widened(st: env.State, got: types.Ty, want: types.Ty) -> types.Ty {
+    match (st.subst.repr(got), st.subst.repr(want)) {
+        (TRefined(_, b), TInt) | (TRefined(_, b), TStr) | (TRefined(_, b), TFixed(_, _)) => b,
+        _ => got,
+    }
+}
+
+// Does integer `v` lie in refinement `r`'s range?
+fn in_range(r: ast.Refine, v: Int) -> Bool {
+    let above = match r.lo {
+        Some(l) => v >= l,
+        None => true,
+    }
+    let below = match r.hi {
+        Some(h) => v <= h,
+        None => true,
+    }
+    above && below
+}
+
+// The values a refined type holds, for messages: "1 to 65535", "at least
+// 0", "lengths from 1 to 63".
+fn range_words(r: ast.Refine) -> Str {
+    let core = match (r.lo, r.hi) {
+        (Some(l), Some(h)) => "{l} to {h}",
+        (Some(l), None) => "at least {l}",
+        (None, Some(h)) => "at most {h}",
+        (None, None) => "any",
+    }
+    if r.len { "lengths " + core } else { core }
+}
+
+// A literal `shown` (its value or length `v`) given where refined type `n`
+// is expected: E0140 when it is out of range.
+fn refined_literal(mut st: env.State, cx: env.Cx, sp: ast.Span, n: Str, shown: Str, v: Int) {
+    match cx.refined.get(n) {
+        Some((_, r)) if !in_range(r, v) => {
+            let s = env.short(n)
+            st.report(diag.error("E0140", sp, "{shown} is not a `{s}`, which holds {range_words(r)}").note("a value that is not a literal becomes a `{s}` through `{s}.from(v)`, which checks it"))
+        },
+        _ => {},
+    }
+}
+
 // Does `v` fit in the fixed-size type of `bits`, signed when `sg`?
-fn fixed_fits(sg: Bool, bits: Int, v: Int) -> Bool {
+pub fn fixed_fits(sg: Bool, bits: Int, v: Int) -> Bool {
     if sg {
         v >= -(1 << (bits - 1)) && v < 1 << (bits - 1)
     } else {
@@ -439,7 +531,7 @@ fn fixed_fits(sg: Bool, bits: Int, v: Int) -> Bool {
     }
 }
 
-fn does_not_fit(v: Str, sg: Bool, bits: Int) -> Str {
+pub fn does_not_fit(v: Str, sg: Bool, bits: Int) -> Str {
     let (lo, hi) = types.fixed_range(sg, bits)
     "{v} does not fit in {if sg { "an" } else { "a" }} `{types.fixed_name(sg, bits)}`, which holds {lo} to {hi}"
 }
@@ -707,8 +799,27 @@ fn expect_plain(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: ty
         },
         _ => {
             let t = check_expr(mut st, cx, fx, e)
-            st.unify_at(e.span, want, t)
+            match (st.subst.repr(want), st.subst.repr(t)) {
+                // a value of the base becomes a refined one only through its check
+                (TRefined(n, b), got) if base_of(mut st, b, got) => {
+                    let s = env.short(n)
+                    st.report(diag.error("E0201", e.span, "expected `{st.show(want)}`, found `{st.show(t)}`").note("check it with `{s}.from(v)`, which gives a `Result[{s}, Str]`"))
+                },
+                // a refined value goes where its base is expected: a `Port` is an `Int`
+                _ => {
+                    let w = widened(st, t, want)
+                    st.unify_at(e.span, want, w)
+                },
+            }
         },
+    }
+}
+
+// Whether `got`, a type that is not refined, is base `b`.
+fn base_of(mut st: env.State, b: types.Ty, got: types.Ty) -> Bool {
+    match got {
+        TRefined(_, _) | TVar(_) | TErr => false,
+        _ => st.unify(b, got),
     }
 }
 
@@ -2139,6 +2250,8 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
             },
         },
     }
+    // a refined value has its base's methods
+    let rt = unrefined(st, rt)
     let mut name = name
     match rt {
         TNamed("Result", _) if name == "map_err" => {
@@ -3271,7 +3384,10 @@ fn check_bin(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: ast.Ex
 }
 
 // `a op b` once `a` is checked and has type `ta`.
-fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: ast.Expr, b: ast.Expr, sp: ast.Span, ta: types.Ty) -> types.Ty {
+fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: ast.Expr, b: ast.Expr, sp: ast.Span, ta0: types.Ty) -> types.Ty {
+    // a refined value is its base in an operation: `p + 1` and `p < q` are
+    // an `Int`'s
+    let ta = unrefined(st, ta0)
     match op {
         And | Or => {
             st.unify_at(a.span, TBool, ta)
@@ -3347,7 +3463,8 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: a
             // a literal on the left takes the right's type: `1 + x` with x a UInt8
             let ta = match (env.form(st.rewrites, a), st.subst.repr(ta)) {
                 (EInt(_), TInt) => {
-                    let tb = check_expr(mut st, cx, fx, b)
+                    let tb0 = check_expr(mut st, cx, fx, b)
+                    let tb = unrefined(st, tb0)
                     match st.subst.repr(tb) {
                         TFixed(_, _) => {
                             expect(mut st, cx, fx, a, tb)
@@ -3922,6 +4039,10 @@ fn check_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: ast.Pat)
     match p.desc {
         PWild => fx,
         PBind(n) => bind(fx, n, t, p.span),
+        PInt(_) | PStr(_) if is_refined(st, t) => {
+            let b = unrefined(st, t)
+            check_pat(mut st, cx, fx, b, p)
+        },
         PInt(v) => match st.subst.repr(t) {
             // a fixed-size integer matches literals that fit in it
             TFixed(sg, bits) => {
