@@ -3932,6 +3932,20 @@ fn main(root: Root) {
   errs "group-spawn-in-closure" (main_wrap "    let r = group g { g.go(|| { g.go(|| 1)\n 2 }) }") [ "E0310" ];
   errs "group-return" "fn f() -> Int { let r = group g { return 1 }\n 0 }\nfn main(root: Root) {}" [ "E0311" ];
   errs "group-break-outside" (main_wrap "    while true { let r = group g { break } }") [ "E0208" ];
+  errs "label-unknown" (main_wrap "    a: for i in [1] { break b }") [ "E0208" ];
+  errs "label-twice" (main_wrap "    a: for i in [1] { a: while true { break a } }") [ "E0208" ];
+  errs "label-closure" (main_wrap "    a: for i in [1] { let f = || { for j in [i] { continue a } } }") [ "E0208" ];
+  errs "label-defer" (main_wrap "    a: for i in [1] { defer { while true { break a } } }") [ "E0208" ];
+  errs "label-outside" (main_wrap "    break a") [ "E0208" ];
+  out "labels"
+    (main_wrap
+       "    outer: for i in 0..<4 {\n        for j in 0..<4 {\n            if j == 2 { continue outer }\n            if i == 3 { break outer }\n            out.print(\"{i} {j}\")\n        }\n        out.print(\"never\")\n    }\n    let mut n = 0\n    rows: while n < 10 {\n        n = n + 1\n        defer out.print(\"leave {n}\")\n        cols: for k in [1, 2, 3] {\n            for m in [1, 2] {\n                if k == 2 { continue cols }\n                if n == 2 { continue rows }\n                if n == 3 { break rows }\n                out.print(\"{n} {k} {m}\")\n            }\n        }\n    }\n    out.print(\"done {n}\")")
+    "0 0\n0 1\n1 0\n1 1\n2 0\n2 1\n1 1 1\n1 1 2\n1 3 1\n1 3 2\nleave 1\nleave 2\nleave 3\ndone 3\n";
+  out "default-methods"
+    "interface Shape {\n    fn area(self) -> Float\n    fn describe(self) -> Str { \"area {self.area()}\" }\n}\nstruct Sq { s: Float }\nfn area(self: Sq) -> Float { self.s * self.s }\nstruct Odd { s: Float }\nfn area(self: Odd) -> Float { self.s }\nfn describe(self: Odd) -> Str { \"odd\" }\ninterface Counter {\n    fn get(self) -> Int\n    fn set(mut self, n: Int)\n    fn bump(mut self) { self.set(self.get() + 1) }\n}\nstruct T { n: Int }\nfn get(self: T) -> Int { self.n }\nfn set(mut self: T, n: Int) { self.n = n }\nfn show[S: Shape](s: S) -> Str { s.describe() }\nfn twice[C: Counter](mut c: C) { c.bump(); c.bump() }\nfn main(root: Root) {\n    let out = root.stdout\n    out.print(show(Sq { s: 2.0 }))\n    out.print(show(Odd { s: 2.0 }))\n    let d: dyn Shape = Sq { s: 3.0 }\n    out.print(d.describe())\n    let mut t = T { n: 1 }\n    twice(mut t)\n    out.print(\"{t.n}\")\n}\n"
+    "area 4.0\nodd\narea 9.0\n3\n";
+  errs "default-method-direct" "interface Shape {\n    fn area(self) -> Float\n    fn describe(self) -> Str { \"x\" }\n}\nstruct Sq { s: Float }\nfn area(self: Sq) -> Float { self.s }\nfn main(root: Root) { root.stdout.print(Sq { s: 1.0 }.describe()) }\n" [ "E0105" ];
+  errs "default-method-wrong-own" "interface Shape {\n    fn area(self) -> Float\n    fn describe(self) -> Str { \"x\" }\n}\nstruct Sq { s: Float }\nfn area(self: Sq) -> Float { self.s }\nfn describe(self: Sq) -> Int { 1 }\nfn show[S: Shape](s: S) -> Str { s.describe() }\nfn main(root: Root) { root.stdout.print(show(Sq { s: 1.0 })) }\n" [ "E0111" ];
   errs "push-immutable" (main_wrap "    let xs = [1]\n    xs.push(2)") [ "E0205" ];
   errs "for-over-str" (main_wrap "    for c in \"abc\" { }") [ "E0201" ];
   errs "unknown-type" "fn f(x: Strng) {}\nfn main(root: Root) {}" [ "E0102" ];

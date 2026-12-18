@@ -1319,8 +1319,13 @@ fn parse_stmt(p: Parser) -> Parsed[ast.Stmt] {
             Ok((stmt(desc, merge(start, body.span)), p))
         },
         Keyword("for") => parse_for(p),
-        Keyword("break") => Ok((stmt(SBreak, start), p.skip())),
-        Keyword("continue") => Ok((stmt(SContinue, start), p.skip())),
+        // `outer: for x in xs { ... }`: a label names the loop for `break outer`
+        Ident(l) if is_symbol(p.next_kind(), ":") && starts_loop(p.kind_at(p.pos + 2)) => {
+            let (s, p) = parse_stmt(p.skip().skip())?
+            Ok((stmt(SLabelled(l, start, s), merge(start, s.span)), p))
+        },
+        Keyword("break") => parse_jump(p, true),
+        Keyword("continue") => parse_jump(p, false),
         Keyword("defer") => parse_defer(p),
         _ => {
             let (e, p) = parse_expr(p)?
@@ -1331,6 +1336,27 @@ fn parse_stmt(p: Parser) -> Parsed[ast.Stmt] {
                 Ok((stmt(SExpr(e), e.span), p))
             }
         },
+    }
+}
+
+fn starts_loop(k: lexer.Kind) -> Bool {
+    match k {
+        Keyword(w) => w == "while" || w == "for",
+        _ => false,
+    }
+}
+
+// `break`, `continue`, and `break outer` with a label on the same line
+fn parse_jump(p: Parser, brk: Bool) -> Parsed[ast.Stmt] {
+    let start = p.span()
+    let p = p.skip()
+    match p.kind() {
+        Ident(l) if !p.nl() => {
+            let lsp = p.span()
+            let desc = if brk { SBreakTo(l, lsp) } else { SContinueTo(l, lsp) }
+            Ok((stmt(desc, merge(start, lsp)), p.skip()))
+        },
+        _ => Ok((stmt(if brk { SBreak } else { SContinue }, start), p)),
     }
 }
 
@@ -2212,13 +2238,20 @@ fn parse_interface(p: Parser) -> Parsed[ast.Item] {
     let (generics, p) = plain_generics(p)?
     let (methods, p) = comma_list(p.need("\{")?, "\}", parse_method)?
     let mut_self = methods.filter(|m| m.1).map(|m| m.0.name)
+    let mut bodies: List[(Str, ast.Block)] = []
+    for m in methods {
+        match m.2 {
+            Some(b) => bodies.push((m.0.name, b)),
+            None => {},
+        }
+    }
     let methods = methods.map(|m| m.0)
-    Ok((IIface(ast.IfaceDecl { name: name.text, span: name.span, generics, methods, mut_self, public: false, deprecated: None }), p))
+    Ok((IIface(ast.IfaceDecl { name: name.text, span: name.span, generics, methods, mut_self, public: false, deprecated: None, bodies }), p))
 }
 
-// `fn name(self, x: T) -> R` in an interface, and whether it is written
-// `mut self`.
-fn parse_method(p: Parser) -> Parsed[(ast.Method, Bool)] {
+// `fn name(self, x: T) -> R` in an interface, whether it is written
+// `mut self`, and its default body, `{ ... }` after the signature.
+fn parse_method(p: Parser) -> Parsed[(ast.Method, Bool, Option[ast.Block])] {
     let (attrs, p) = parse_attrs(p)?
     let _ = apply_attrs(p, AtMethod, attrs)?
     if !p.is_kw("fn") {
@@ -2234,7 +2267,13 @@ fn parse_method(p: Parser) -> Parsed[(ast.Method, Bool)] {
     let p = p.skip()
     let (params, p) = if p.is_sym(",") { comma_list(p.skip(), ")", method_param)? } else { ([], p.need(")")?) }
     let (ret, p) = parse_ret(p)?
-    Ok(((ast.Method { name: name.text, span: name.span, params, ret }, mut_self), p))
+    let (body, p) = if p.is_sym("\{") {
+        let (b, p) = parse_block(p)?
+        (Some(b), p)
+    } else {
+        (None, p)
+    }
+    Ok(((ast.Method { name: name.text, span: name.span, params, ret }, mut_self, body), p))
 }
 
 fn method_param(p: Parser) -> Parsed[ast.Param] {

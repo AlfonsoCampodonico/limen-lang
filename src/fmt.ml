@@ -640,7 +640,7 @@ and block c ind ?(params = "") b =
     match (b.stmts, b.tail) with
     | [ s ], None when params = "" && not (has_newline c b.bspan.lo b.bspan.hi) -> (
       match s.sdesc with
-      | SReturn None | SBreak | SContinue -> Some s
+      | SReturn None | SBreak | SContinue | SBreakTo _ | SContinueTo _ -> Some s
       | SReturn (Some e) when simple_expr e -> Some s
       | SAssign (l, r) when simple_expr l && simple_expr r -> Some s
       | _ -> None)
@@ -719,6 +719,9 @@ and stmt c ind s =
     block c ind b
   | SBreak -> add c "break"
   | SContinue -> add c "continue"
+  | SLabelled (l, _, s) -> add c (l ^ ": "); stmt c ind s
+  | SBreakTo (l, _) -> add c ("break " ^ l)
+  | SContinueTo (l, _) -> add c ("continue " ^ l)
   | SDefer { stmts = []; tail = Some e; _ } -> add c "defer "; expr c ind e
   | SDefer { stmts = [ ({ sdesc = SAssign _ | SReturn _ | SBreak | SContinue; _ } as s) ]; tail = None; _ } -> add c "defer "; stmt c ind s
   | SDefer b -> add c "defer "; block c ind b
@@ -786,6 +789,7 @@ let grows c ~single prev = function
 
 let iface_last_hi (i : iface_decl) =
   match List.rev i.if_methods with
+  | (m, _, _, _) :: _ when List.mem_assoc m i.if_bodies -> (List.assoc m i.if_bodies).bspan.hi
   | (_, msp, ps, r) :: _ -> (
     match r with Some t -> t.tspan.hi | None -> ( match List.rev ps with p :: _ -> p.prm_ty.tspan.hi | [] -> msp.hi))
   | [] -> i.if_span.hi
@@ -815,6 +819,11 @@ let item c (it : item) =
         let params = (if List.mem m i.if_mut_self then "mut self" else "self") :: List.map (fun p -> (if p.prm_mut then "mut " else "") ^ p.prm_name ^ ": " ^ ty p.prm_ty) ps in
         add c ("fn " ^ m ^ "(" ^ String.concat ", " params ^ ")" ^ match r with Some t -> " -> " ^ ty t | None -> "");
         let hi = match r with Some t -> t.tspan.hi | None -> ( match List.rev ps with p :: _ -> p.prm_ty.tspan.hi + 1 | [] -> msp.hi) in
+        let hi =
+          match List.assoc_opt m i.if_bodies with
+          | Some b -> add c " "; block c 4 b; b.bspan.hi
+          | None -> hi
+        in
         trailing c hi;
         prev := hi)
       i.if_methods;

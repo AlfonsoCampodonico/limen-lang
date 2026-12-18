@@ -120,6 +120,18 @@ pub struct State {
     // expanding it removes the name from the program, so finding
     // references (selfhost/refs.lmn) reads its uses from here
     pub alias_uses: List[(Str, ast.Span)],
+    // the loops around the statement being renamed, innermost first, up to
+    // the nearest closure, `group` or `defer`: for `break outer`
+    pub loops: List[Loop],
+}
+
+// A loop around the statement being renamed: its label, whether a jump
+// from a loop inside it reaches it, and the labels of the loops further out
+// that jumps from inside it leave to, latest first.
+pub struct Loop {
+    pub label: Option[(Str, ast.Span)],
+    pub target: Bool,
+    pub exits: List[Str],
 }
 
 fn fail(mut self: State, d: diag.Diag) {
@@ -584,7 +596,9 @@ pub fn expr(mut st: State, cx: Context, locals: List[Str], e: ast.Expr) -> ast.E
         },
         EClosure(params, body) => {
             let inner = params.fold(locals, |acc, p| [p.name] + acc)
+            let saved = st.no_loops()
             let body = expr(mut st, cx, inner, body)
+            st.loops = saved
             let mut out: List[ast.ClosureParam] = []
             for p in params {
                 let t = opt_ty(mut st, cx, p.ty)
@@ -598,7 +612,9 @@ pub fn expr(mut st: State, cx: Context, locals: List[Str], e: ast.Expr) -> ast.E
             set(e, EStruct(n, span, fields))
         },
         EGroup(g, interleaved, until, b) => {
+            let saved = st.no_loops()
             let b = block(mut st, cx, [g] + locals, b)
+            st.loops = saved
             let until = match until {
                 Some(UAfter(clock, ms)) => {
                     let m = expr(mut st, cx, locals, ms)
@@ -911,7 +927,17 @@ pub fn block(mut st: State, cx: Context, locals: List[Str], b: ast.Block) -> ast
     let mut inner = locals
     let mut out: List[ast.Stmt] = []
     for s in stmts {
-        let desc = match s.desc {
+        let desc = stmt(mut st, cx, mut inner, None, s)
+        out.push({ s with desc })
+    }
+    let tail = opt_expr(mut st, cx, inner, b.tail)
+    { b with stmts: out, tail }
+}
+
+// A statement renamed, with the names in scope after it in `inner`;
+// `label` is the label written before a loop.
+fn stmt(mut st: State, cx: Context, mut inner: List[Str], label: Option[(Str, ast.Span)], s: ast.Stmt) -> ast.StmtDesc {
+        match s.desc {
             SLet(m, n, span, t, x) => {
                 let x = expr(mut st, cx, inner, x)
                 inner = [n] + inner
@@ -932,26 +958,151 @@ pub fn block(mut st: State, cx: Context, locals: List[Str], b: ast.Block) -> ast
                 SReturn(x)
             },
             SWhile(c, body) => {
+                st.enter_loop(label)
                 let body = block(mut st, cx, inner, body)
+                let lp = st.leave_loop()
                 let c = expr(mut st, cx, inner, c)
-                SWhile(c, body)
+                after_loop(mut st, lp, label, s.span, SWhile(c, body))
             },
             SFor(n, span, items, body) => {
+                st.enter_loop(label)
                 let body = block(mut st, cx, [n] + inner, body)
+                let lp = st.leave_loop()
                 let items = expr(mut st, cx, inner, items)
-                SFor(n, span, items, body)
+                after_loop(mut st, lp, label, s.span, SFor(n, span, items, body))
             },
+            SLabelled(l, lsp, loop) => {
+                if st.loops.any(|lp| labelled(lp, l)) {
+                    st.fail(diag.error("E0208", lsp, "a loop around this one is already labelled `{l}`").note("give this loop a label of its own"))
+                }
+                stmt(mut st, cx, mut inner, Some((l, lsp)), loop)
+            },
+            SBreakTo(l, lsp) => jump(mut st, true, l, lsp, s.span),
+            SContinueTo(l, lsp) => jump(mut st, false, l, lsp, s.span),
             SDefer(body) => {
+                let saved = st.no_loops()
                 let body = block(mut st, cx, inner, body)
+                st.loops = saved
                 SDefer(body)
             },
             // the others are expanded already
             SBreak | SContinue | SLetPat(..) | SForPat(..) | SLetElse(..) | SWhileLet(..) => s.desc,
         }
-        out.push({ s with desc })
+}
+
+// `break outer` and `continue outer` become plain jumps here. A jump to
+// the loop it is in is `break` or `continue`. A jump further out sets the
+// target loop's `label$outer` (1: break, 2: continue) and breaks; after each
+// loop it leaves, a check goes on: `if label$outer != 0 { break }` while the
+// target is further out still, and in the target's own body
+// `if label$outer == 1 { break }` and
+// `if label$outer == 2 { label$outer = 0; continue }`. The target is
+// declared, `let mut label$outer = 0`, in a block with the loop, so each
+// run of the loop starts from 0. Defers, drops and the checks of every loop
+// on the way out then work as for plain jumps.
+fn enter_loop(mut self: State, label: Option[(Str, ast.Span)]) {
+    self.loops = [Loop { label, target: false, exits: [] }] + self.loops
+}
+
+// The loop entered last, taken off.
+fn leave_loop(mut self: State) -> Loop {
+    match self.loops {
+        [lp, ..rest] => {
+            self.loops = rest
+            lp
+        },
+        [] => panic("no loop to leave"),
     }
-    let tail = opt_expr(mut st, cx, inner, b.tail)
-    { b with stmts: out, tail }
+}
+
+// A closure's, `group`'s or `defer`'s body: the loops around it are out of
+// its reach. The loops to put back after it.
+fn no_loops(mut self: State) -> List[Loop] {
+    let saved = self.loops
+    self.loops = []
+    saved
+}
+
+fn labelled(lp: Loop, l: Str) -> Bool {
+    match lp.label {
+        Some((n, _)) => n == l,
+        None => false,
+    }
+}
+
+fn made_stmt(desc: ast.StmtDesc, span: ast.Span) -> ast.Stmt {
+    ast.Stmt { desc, span }
+}
+
+fn after_loop(mut st: State, lp: Loop, label: Option[(Str, ast.Span)], span: ast.Span, d: ast.StmtDesc) -> ast.StmtDesc {
+    let mut checks: List[ast.Stmt] = []
+    let direct = match st.loops {
+        [outer, ..] => outer.label,
+        [] => None,
+    }
+    for l in lp.exits.reverse() {
+        let to_here = match direct {
+            Some((o, _)) => o == l,
+            None => false,
+        }
+        if to_here {
+            checks.push(check_label(mut st, l, Eq, 1, [made_stmt(SBreak, span)], span))
+            let flag = st.node(EVar("label$" + l), span)
+            let zero = st.node(EInt(0), span)
+            checks.push(check_label(mut st, l, Eq, 2, [made_stmt(SAssign(flag, zero), span), made_stmt(SContinue, span)], span))
+        } else {
+            checks.push(check_label(mut st, l, Ne, 0, [made_stmt(SBreak, span)], span))
+        }
+    }
+    let mut decl: List[ast.Stmt] = []
+    match label {
+        Some((l, lsp)) if lp.target => decl.push(made_stmt(SLet(true, "label$" + l, lsp, None, st.node(EInt(0), span)), span)),
+        _ => {},
+    }
+    if checks.is_empty() && decl.is_empty() {
+        return d
+    }
+    let b = ast.Block { stmts: decl + [made_stmt(d, span)] + checks, tail: None, span }
+    SExpr(st.node(EBlock(b), span))
+}
+
+// `if label$l OP k { body }`
+fn check_label(mut st: State, l: Str, op: ast.BinOp, k: Int, body: List[ast.Stmt], span: ast.Span) -> ast.Stmt {
+    let flag = st.node(EVar("label$" + l), span)
+    let n = st.node(EInt(k), span)
+    let c = st.node(EBin(op, flag, n), span)
+    let e = st.node(EIf(c, ast.Block { stmts: body, tail: None, span }, None), span)
+    made_stmt(SExpr(e), span)
+}
+
+fn jump(mut st: State, brk: Bool, l: Str, lsp: ast.Span, span: ast.Span) -> ast.StmtDesc {
+    let plain = if brk { SBreak } else { SContinue }
+    let mut k = -1
+    let mut i = 0
+    for lp in st.loops {
+        if k < 0 && labelled(lp, l) {
+            k = i
+        }
+        i = i + 1
+    }
+    if k < 0 {
+        let word = if brk { "break" } else { "continue" }
+        st.fail(diag.error("E0208", lsp, "no loop labelled `{l}` around this `{word}`").note("a label is written before its loop, `outer: for x in xs \{ ... \}`, and reaches the `break` and `continue` in that loop's body, but not in a closure, `group` or `defer` there"))
+        return plain
+    }
+    if k == 0 {
+        return plain
+    }
+    st.loops[k] = { st.loops[k] with target: true }
+    for j in 0..<k {
+        if !st.loops[j].exits.contains(l) {
+            st.loops[j] = { st.loops[j] with exits: [l] + st.loops[j].exits }
+        }
+    }
+    let flag = st.node(EVar("label$" + l), span)
+    let v = st.node(EInt(if brk { 1 } else { 2 }), span)
+    let b = ast.Block { stmts: [made_stmt(SAssign(flag, v), span), made_stmt(SBreak, span)], tail: None, span }
+    SExpr(st.node(EBlock(b), span))
 }
 
 fn is_tuple_assign(s: ast.Stmt) -> Bool {
@@ -967,6 +1118,10 @@ fn is_tuple_assign(s: ast.Stmt) -> Bool {
 fn needs_expanding(s: ast.Stmt) -> Bool {
     match s.desc {
         SLetPat(..) | SForPat(..) | SLetElse(..) | SWhileLet(..) => true,
+        SLabelled(_, _, loop) => match loop.desc {
+            SForPat(..) | SWhileLet(..) => true,
+            _ => false,
+        },
         _ => is_tuple_assign(s),
     }
 }
@@ -981,6 +1136,10 @@ fn expand_stmts(mut st: State, stmts: List[ast.Stmt]) -> List[ast.Stmt] {
     let mut out: List[ast.Stmt] = []
     for s in stmts {
         let more = match s.desc {
+            SLabelled(l, lsp, loop) => match expand_stmts(mut st, [loop]) {
+                [loop] => [{ s with desc: SLabelled(l, lsp, loop) }],
+                _ => [s],
+            },
             SAssign(lhs, e) if is_tuple_assign(s) => assign_parts(mut st, lhs, e, s.span),
             SLetPat(p, e) => unpack(mut st, p, e),
             SLetElse(p, e, other) => let_else(mut st, s.span, p, e, other),
@@ -1289,6 +1448,7 @@ fn builtin_method_types() -> List[Str] {
 // order the OCaml loader renames them, which decides the order of the
 // problems found.
 pub fn item(mut st: State, cx: Context, i: ast.Item) -> ast.Item {
+    st.loops = []
     match i {
         IFn(d) => {
             let cx = with_gens(cx, d.generics)
@@ -1299,6 +1459,9 @@ pub fn item(mut st: State, cx: Context, i: ast.Item) -> ast.Item {
             }
             let name = if d.test.is_some() {
                 d.name
+            } else if d.name.contains("$") {
+                // an interface's default method
+                qual(cx.module, d.name)
             } else if is_method(i) {
                 match params[0].ty.desc {
                     TyName(t, _) if builtin_method_types().contains(t) => qual(cx.module, t + "::" + d.name),

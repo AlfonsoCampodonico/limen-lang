@@ -91,7 +91,7 @@ fn stmt(s: ast.Stmt) -> List[ast.Expr] {
         SWhileLet(cs, body) => conds(cs) + block_kids(body),
         SLetElse(_, e, other) => [e] + (other.map(block_kids) ?? []),
         SDefer(body) => block_kids(body),
-        SBreak | SContinue => [],
+        SBreak | SContinue | SLabelled(..) | SBreakTo(..) | SContinueTo(..) => [],
     }
 }
 

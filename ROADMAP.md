@@ -577,11 +577,16 @@ of it breaks code, so it can land in a 1.x.
   they run on, and a capability used on one only still shows in
   `limen caps`. Cross-compilation makes this matter.
 - Interfaces with default methods: a method written once over the others,
-  which a type may still write for itself.
+  which a type may still write for itself (done): an interface method with
+  a body, reached through a bound or a `dyn` value.
 - Operators on a program's own types. `bigint` and `decimal` add with a
-  method today. Decide first whether to have them at all: `a + b` would
-  then call a function, which the reader has to know.
-- `break` and `continue` out of an outer loop, by a label.
+  method today. Decided: yes, but only a fixed set (`+ - * / %`, unary
+  `-`, `==`, `<`), each the call of a method with a fixed name (`add`,
+  `sub`, `mul`, `div`, `rem`, `neg`, `eq`, `lt`), and only when that
+  method is pure, so `a + b` can never use a capability. No new symbols.
+  Not built yet.
+- `break` and `continue` out of an outer loop, by a label (done):
+  `outer: for ...`, `break outer`, `continue outer`.
 - A command for the whole project. `limen test` takes one file and runs
   that file's tests, not those of the modules it uses, so testing a
   project means naming every file. `limen test` and `limen check` with no

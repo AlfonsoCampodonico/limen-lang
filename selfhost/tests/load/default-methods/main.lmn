@@ -1,0 +1,13 @@
+use geo
+
+struct Sq { s: Float }
+fn area(self: Sq) -> Float { self.s * self.s }
+
+fn mine[T: geo.Shape](x: T) -> Str { x.describe() }
+
+fn main(root: Root) {
+    root.stdout.print(geo.show(Sq { s: 2.0 }))
+    root.stdout.print(mine(Sq { s: 3.0 }))
+    let d: dyn geo.Shape = Sq { s: 1.0 }
+    root.stdout.print(d.describe())
+}

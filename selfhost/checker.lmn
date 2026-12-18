@@ -472,6 +472,11 @@ fn box(mut st: env.State, e: ast.Expr, b: env.Bound) {
 // Does `t` have every method of bound `b`, with the same types? None if
 // so, else why not. Unifying the method types infers the bound's
 // arguments where they are unknown. `file`: where the bound is needed.
+// The function that is interface `i`'s default method `m`, if it has one.
+pub fn default_of(i: Str, m: Str) -> Str {
+    i + "$" + m
+}
+
 pub fn satisfies(mut st: env.State, cx: env.Cx, file: Int, t: types.Ty, b: env.Bound) -> Option[Str] {
     let ms = iface_methods(st, cx, b)
     let t = st.subst.repr(t)
@@ -503,6 +508,10 @@ pub fn satisfies(mut st: env.State, cx: env.Cx, file: Int, t: types.Ty, b: env.B
             _ => st.builtin_names(t).contains(m.name),
         }
         if b.iface == "Error" && m.name == "cause" && !own {
+            continue
+        }
+        // the default stands in
+        if !own && cx.fns.contains(default_of(b.iface, m.name)) {
             continue
         }
         let why = method_fits(mut st, cx, file, t, name, b.iface, m)
@@ -2158,6 +2167,12 @@ fn bound_method(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: as
     }
     match found {
         Some((b, m)) => {
+            match (rt, bs.find(|x| x.iface == b)) {
+                (TParam(_), Some(x)) if cx.fns.contains(default_of(b, name)) => {
+                    st.defaults[e.id] = (b, x.args)
+                },
+                _ => {},
+            }
             let names = match cx.param_names.get(b + "::" + name) {
                 Some(ns) => Ok(ns),
                 None => Err(""),
@@ -4238,6 +4253,7 @@ fn check_stmt(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Stmt) -> (Bool, 
             }
             (true, fx)
         },
+        SLabelled(..) | SBreakTo(..) | SContinueTo(..) => panic("labels are expanded when modules load"),
         SDefer(b) => {
             // the body runs when the block is left: it sees the names in
             // scope here, and nothing in it may leave it; its value is dropped

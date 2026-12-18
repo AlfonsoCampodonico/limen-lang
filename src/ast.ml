@@ -194,6 +194,11 @@ and stmt_desc =
          not take; expanded likewise *)
   | SBreak
   | SContinue
+  | SLabelled of string * span * stmt
+      (* `outer: for x in xs { ... }`: a `while` or `for` with a label, its
+         span, and the loop; expanded when modules load *)
+  | SBreakTo of string * span (* `break outer`: the label and its span; expanded likewise *)
+  | SContinueTo of string * span (* `continue outer`; expanded likewise *)
   | SDefer of block (* runs when the enclosing block is left, in reverse order of the defers *)
 
 and fn_decl = {
@@ -299,6 +304,11 @@ type iface_decl = {
   if_gen : string list;
   if_methods : (string * span * param list * ty_expr option) list; (* `self` is left out of the params *)
   if_mut_self : string list; (* the methods declared `fn m(mut self, ...)` *)
+  if_bodies : (string * block) list;
+      (* the methods written with a body, `fn describe(self) -> Str { ... }`:
+         their default, which a type without its own uses. When modules
+         load each becomes a generic function, `Shape$describe`, and the
+         interface keeps none. *)
   if_pub : bool;
   if_deprecated : (string * span) option;
 }

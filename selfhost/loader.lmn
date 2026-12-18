@@ -242,7 +242,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
     let std_modules = others.filter(rename.is_std).map(|m| (m.name, rename.std_name(m)))
     // the modules last to first by name, then the main file
     let order = others.reverse() + [main]
-    let mut st = rename.State { errors: [], temps: 0, next_id: loading.next_id, cyclic: [], embedded: [], warnings: loading.warnings, alias_uses: [] }
+    let mut st = rename.State { errors: [], temps: 0, next_id: loading.next_id, cyclic: [], embedded: [], warnings: loading.warnings, alias_uses: [], loops: [] }
     let mut items: List[ast.Item] = []
     for m in order {
         st = check_aliases(st, m)
@@ -560,9 +560,32 @@ fn check_aliases(st: rename.State, m: rename.Module) -> rename.State {
 // copy is numbered again, so its expressions have ids of their own. A
 // bench's value is passed to `keep`, so the work that made it is not
 // optimized away. `src` is the text of the item's file.
+// A default method, `fn describe(self) -> Str { ... }` in `Shape`, becomes
+// `fn Shape$describe[Self: Shape](self: Self) -> Str { ... }`: a type that
+// has the other methods and not its own `describe` gets this one, through
+// a bound or a `dyn Shape`.
+fn defaults(f: ast.IfaceDecl) -> List[ast.Item] {
+    let mut out: List[ast.Item] = []
+    for m in f.methods {
+        match ast.default_body(f, m.name) {
+            Some(body) => {
+                let named = |n: Str| ast.TyExpr { desc: TyName(n, []), span: m.span }
+                let this = ast.Param { name: "self", span: m.span, ty: named("Self"), default: None, mutable: f.mut_self.contains(m.name) }
+                let bound = ast.Bound { name: "Self", ifaces: [ast.TyExpr { desc: TyName(f.name, f.generics.map(named)), span: m.span }] }
+                out.push(IFn(ast.FnDecl { name: f.name + "$" + m.name, span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, virtual: false, table: None, public: f.public, bounds: [bound], foreign: None, deprecated: None, convert: None }))
+            },
+            None => {},
+        }
+    }
+    out
+}
+
 fn expand_table(st: rename.State, src: Str, i: ast.Item) -> (List[ast.Item], rename.State) {
     let d = match i {
         IFn(d) => d,
+        IIface(f) if !f.bodies.is_empty() => {
+            return ([IIface({ f with bodies: [] })] + defaults(f), st)
+        },
         _ => {
             return ([i], st)
         },

@@ -107,6 +107,9 @@ and stmt s =
   | SLetElse (p, e, b) -> "let " ^ pat p ^ "=" ^ expr e ^ (match b with Some b -> "else" ^ block b | None -> "")
   | SBreak -> "break"
   | SContinue -> "continue"
+  | SLabelled (l, _, s) -> l ^ ":" ^ stmt s
+  | SBreakTo (l, _) -> "break " ^ l
+  | SContinueTo (l, _) -> "continue " ^ l
   | SDefer b -> "defer" ^ block b
 
 let gens gs bounds =
@@ -126,7 +129,8 @@ let item = function
     ^ String.concat ";"
         (List.map
            (fun (m, _, ps, r) ->
-             m ^ "(" ^ String.concat "," ((if List.mem m i.if_mut_self then [ "mut self" ] else []) @ List.map (fun p -> (if p.prm_mut then "mut " else "") ^ p.prm_name ^ ":" ^ ty p.prm_ty) ps) ^ ")" ^ (match r with Some t -> ty t | None -> ""))
+             m ^ "(" ^ String.concat "," ((if List.mem m i.if_mut_self then [ "mut self" ] else []) @ List.map (fun p -> (if p.prm_mut then "mut " else "") ^ p.prm_name ^ ":" ^ ty p.prm_ty) ps) ^ ")" ^ (match r with Some t -> ty t | None -> "")
+             ^ match List.assoc_opt m i.if_bodies with Some b -> block b | None -> "")
            i.if_methods)
     ^ "}"
   | IFn d ->

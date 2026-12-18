@@ -1,0 +1,6 @@
+pub interface Shape {
+    fn area(self) -> Float
+    fn describe(self) -> Str { "area {self.area()}" }
+}
+
+pub fn show[T: Shape](s: T) -> Str { s.describe() }

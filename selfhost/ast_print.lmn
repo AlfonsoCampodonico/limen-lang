@@ -203,6 +203,9 @@ fn stmt(s: ast.Stmt) -> Str {
         SLetElse(p, e, b) => "let " + pat(p) + "=" + expr(e) + (b.map(|b| "else" + block(b)) ?? ""),
         SBreak => "break",
         SContinue => "continue",
+        SLabelled(l, _, s) => l + ":" + stmt(s),
+        SBreakTo(l, _) => "break " + l,
+        SContinueTo(l, _) => "continue " + l,
         SDefer(b) => "defer" + block(b),
     }
 }
@@ -226,7 +229,7 @@ fn item(i: ast.Item) -> Str {
             Some(name) => test(d, name),
             None => function(d),
         },
-        IIface(f) => "interface " + f.name + "[" + f.generics.join(",") + "]\{" + f.methods.map(|m| m.name + "(" + ((if f.mut_self.contains(m.name) { ["mut self"] } else { [] }) + m.params.map(|x| params([x]))).join(",") + ")" + ret(m.ret)).join(";") + "\}",
+        IIface(f) => "interface " + f.name + "[" + f.generics.join(",") + "]\{" + f.methods.map(|m| m.name + "(" + ((if f.mut_self.contains(m.name) { ["mut self"] } else { [] }) + m.params.map(|x| params([x]))).join(",") + ")" + ret(m.ret) + (ast.default_body(f, m.name).map(block) ?? "")).join(";") + "\}",
         IStruct(s) => {
             let foreign = s.foreign.map(|f| "foreign " + escaped(f.lib) + " ") ?? ""
             let fields = commas(s.fields, |f| (if f.public { "pub " } else { "" }) + if s.embeds.contains(f.name) { "embed " + ty(f.ty) } else { f.name + ":" + ty(f.ty) + maybe(f.key, |k| " as " + escaped(k.0)) + maybe(f.num, |n| " field {n.0}") + maybe(f.kind, |k| " " + k) + deprecated(f.deprecated) })
@@ -420,6 +423,8 @@ fn stmt_spans(w: Where, s: ast.Stmt) -> Str {
         SLetElse(p, e, b) => pat_spans(w, p) + expr_spans(w, e) + maybe(b, |x| block_spans(w, x)),
         SDefer(b) => block_spans(w, b),
         SBreak | SContinue => "",
+        SLabelled(_, lsp, s) => sp(w, lsp) + stmt_spans(w, s),
+        SBreakTo(_, lsp) | SContinueTo(_, lsp) => sp(w, lsp),
     }
 }
 
@@ -436,7 +441,7 @@ fn item_spans(w: Where, i: ast.Item) -> Str {
         IFn(d) => sp(w, d.span) + all(d.params, |x| param_spans(w, x)) + maybe(d.ret, |x| ty_spans(w, x)) + bound_spans(w, d.bounds) + maybe(d.table, |t| pat_spans(w, t.pat) + expr_spans(w, t.cases)) + block_spans(w, d.body),
         IStruct(s) => sp(w, s.span) + bound_spans(w, s.bounds) + all(s.fields, |f| sp(w, f.span) + ty_spans(w, f.ty) + maybe(f.key, |k| sp(w, k.1) + sp(w, k.2)) + maybe(f.num, |n| sp(w, n.1)) + maybe(f.deprecated, |d| sp(w, d.1))),
         IEnum(e) => sp(w, e.span) + bound_spans(w, e.bounds) + all(e.variants, |v| sp(w, v.span) + all(v.payload, |x| ty_spans(w, x)) + maybe(v.num, |n| sp(w, n.1)) + maybe(v.deprecated, |d| sp(w, d.1))),
-        IIface(f) => sp(w, f.span) + all(f.methods, |m| sp(w, m.span) + all(m.params, |x| param_spans(w, x)) + maybe(m.ret, |x| ty_spans(w, x))),
+        IIface(f) => sp(w, f.span) + all(f.methods, |m| sp(w, m.span) + all(m.params, |x| param_spans(w, x)) + maybe(m.ret, |x| ty_spans(w, x)) + maybe(ast.default_body(f, m.name), |x| block_spans(w, x))),
         IType(a) => sp(w, a.span) + ty_spans(w, a.body),
     }
     // an item's `@deprecated` attribute last

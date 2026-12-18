@@ -29,6 +29,14 @@ let builtin_bounds = [ "Ordered"; "Key" ]
    methods in [ifaces] mention them as TParam. *)
 let iface_gen : (string, string list) Hashtbl.t = Hashtbl.create 8
 
+(* The calls `x.m()` through a bound whose interface has a default `m`, by
+   the span of `m`: that interface and its arguments. Lowering calls the
+   default, `I$m`, for a type without a method `m` of its own. *)
+let default_calls : (Span.t, string * ty list) Hashtbl.t = Hashtbl.create 8
+
+(* The function that is interface [i]'s default method [m], if it has one. *)
+let default_of i m = i ^ "$" ^ m
+
 (* A bound: an interface and its type arguments, `Container[Int]`. *)
 type bound = string * ty list
 
@@ -1272,7 +1280,9 @@ let satisfies ctx ~file t ((i, args) as b : bound) : string option =
   (* `cause` is optional in `Error`: a type without one has no cause *)
   let check (m, sg) =
     let own = match t with TNamed (n, _) -> Hashtbl.mem ctx.fns (n ^ "::" ^ m) || List.mem_assoc m (methods t) | TParam _ | TDyn _ -> true | _ -> List.mem_assoc m (methods t) in
-    if i = "Error" && m = "cause" && not own then None else check (m, sg)
+    if i = "Error" && m = "cause" && not own then None
+    else if (not own) && Hashtbl.mem ctx.fns (default_of i m) then None (* the default stands in *)
+    else check (m, sg)
   in
   match t with
   | TDyn (j, ja) when j = i && same_args ja -> None
@@ -1372,7 +1382,7 @@ and block_kids (b : block) =
       | SAssign (a, x) -> [ a; x ]
       | SReturn x -> Option.to_list x
       | SWhile (c, b) | SFor (_, _, c, b) | SForPat (_, c, b) -> c :: block_kids b
-      | SBreak | SContinue | SLetElse _ | SWhileLet _ -> []
+      | SBreak | SContinue | SLetElse _ | SWhileLet _ | SLabelled _ | SBreakTo _ | SContinueTo _ -> []
       | SDefer b -> block_kids b)
     b.stmts
   @ Option.to_list b.tail
@@ -1463,7 +1473,7 @@ let rec block_assigns (b : block) =
       match s.sdesc with
       | SAssign (a, _) -> Option.to_list (Option.map (fun p -> (a.espan, p)) (place_path a))
       | SWhile (_, b) | SFor (_, _, _, b) | SForPat (_, _, b) | SDefer b -> block_assigns b
-      | SLet _ | SExpr _ | SLetPat _ | SLetElse _ | SWhileLet _ | SReturn _ | SBreak | SContinue -> [])
+      | SLet _ | SExpr _ | SLetPat _ | SLetElse _ | SWhileLet _ | SReturn _ | SBreak | SContinue | SLabelled _ | SBreakTo _ | SContinueTo _ -> [])
     b.stmts
 
 let rec assigned_in (e : expr) =
@@ -2407,6 +2417,9 @@ and check_method_value ?rt ctx f e recv name nsp args =
     let found = List.find_map (fun ((bi, _) as b) -> Option.map (fun m -> (bi, m)) (List.assoc_opt name (iface_methods b))) bs in
     match found with
     | Some (b, (ps, r)) -> (
+      (match (rt, List.find_opt (fun (bi, _) -> bi = b) bs) with
+       | TParam _, Some (_, bargs) when Hashtbl.mem ctx.fns (default_of b name) -> Hashtbl.replace default_calls nsp (b, bargs)
+       | _ -> ());
       let names = Option.to_result ~none:"" (Hashtbl.find_opt param_names (b ^ "::" ^ name)) in
       (* `mut self`: the receiver is a place the caller may change *)
       mut_receiver_if ctx f (iface_takes_mut_self b name) recv;
@@ -3782,6 +3795,7 @@ and check_stmt ctx f s : bool =
     f.loops <- f.loops - 1;
     false
   | SLetPat _ | SForPat _ | SLetElse _ | SWhileLet _ -> failwith "destructuring is expanded when modules load"
+  | SLabelled _ | SBreakTo _ | SContinueTo _ -> failwith "labels are expanded when modules load"
   | SFor (n, nsp, e, b) ->
     let t = check_expr ctx f e in
     let el =
@@ -4049,7 +4063,7 @@ let check_fn ctx (d : fn_decl) (s : fsig) =
       | _ -> []
     in
     err ctx ~notes "E0201" sp
-      (sprintf "`%s` returns `%s`, but its body has type `%s`" d.fn_name (show s.ret) (show bt))
+      (sprintf "`%s` returns `%s`, but its body has type `%s`" (String.map (fun c -> if c = '$' then '.' else c) d.fn_name) (show s.ret) (show bt))
 
 (* True when [x] is the declaration registered under [name] (not a duplicate). *)
 let registered tbl name x = match Hashtbl.find_opt tbl name with Some y -> y == x | None -> false
@@ -4068,6 +4082,7 @@ let check_self ctx d ps =
     match t0 with
     | TNamed (n, _) when (Hashtbl.mem ctx.structs n || Hashtbl.mem ctx.enums n) && not (builtin n) -> ()
     | TErr -> ()
+    | TParam "Self" when String.contains d.fn_name '$' -> () (* an interface's default method *)
     | _ when d.fn_span.file = Prelude.methods_file -> ()
     | t when builtin_tname t <> None ->
       (* a method on a built-in type: private to its file, and no clash with a built-in method *)
@@ -4191,6 +4206,7 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
   Hashtbl.reset param_defaults;
   Hashtbl.reset param_muts;
   Hashtbl.reset ifaces;
+  Hashtbl.reset default_calls;
   Hashtbl.reset iface_mut_self;
   List.iter (fun b -> Hashtbl.replace ifaces b []) builtin_bounds;
   Hashtbl.reset fn_bounds;

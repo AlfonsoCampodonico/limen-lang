@@ -698,10 +698,25 @@ and lower_place f e later : I.var * I.step list =
 (* Box [a] of type [t] as `dyn i`: a vtable of t's methods. *)
 and mk_dyn f t (i, args) a =
   let ms = Check.iface_methods (i, args) in
-  let entries = List.map (fun (m, (ps, r)) -> (method_fn f t m ps, ps, r)) ms in
+  let entries =
+    List.map
+      (fun (m, (ps, r)) ->
+        ((if (not (own_method f t m)) && Hashtbl.mem f.g.fns (Check.default_of i m) then default_fn f t (i, args) m else method_fn f t m ps), ps, r))
+      ms
+  in
   (* the vtable is per interface and arguments *)
   let key = if args = [] then i else show (TDyn (i, args)) in
   tmp f (TDyn (i, args)) (I.MkDyn (t, key, a, entries))
+
+(* Does [t] have a method [m] of its own, written or built in? *)
+and own_method f t m =
+  (match t with TNamed (n, _) -> Hashtbl.mem f.g.fns (n ^ "::" ^ m) | _ -> false) || List.mem_assoc m (Check.methods t)
+
+(* Interface [i]'s default method [m] for type [t]: `I$m` with `Self` = t. *)
+and default_fn f t (i, args) m =
+  let gen = Option.value ~default:[] (Hashtbl.find_opt Check.iface_gen i) in
+  let targs = ("Self", t) :: (if List.length gen = List.length args then List.combine gen args else []) in
+  instance f.g (Check.default_of i m) targs
 
 (* The function that is method [m] of type [t], receiver first. *)
 and method_fn f t m ps =
@@ -1036,6 +1051,12 @@ and lower_method f e recv name args ty =
     (* reached through an `Error` bound on a type without a `cause` *)
     let c = method_fn f rt name [] in
     tmp f ty (I.Call (c, [ lower f recv ]))
+  | _ when (match e.edesc with EMethod (_, _, nsp, _) -> Hashtbl.mem Check.default_calls nsp | _ -> false) && not (own_method f rt name) ->
+    (* through a bound whose interface has a default, on a type without its own *)
+    let nsp = match e.edesc with EMethod (_, _, nsp, _) -> nsp | _ -> assert false in
+    let i, bargs = Hashtbl.find Check.default_calls nsp in
+    let c = default_fn f rt (i, List.map (zonk f.genv) bargs) name in
+    call f c (recv :: args) ty
   | TNamed (n, _) when Hashtbl.mem f.g.fns (n ^ "::" ^ name) ->
     (* a method on a user type: a call with the receiver first *)
     let key = n ^ "::" ^ name in
@@ -1351,6 +1372,7 @@ and lower_stmt f s =
   if not f.dead then
     match s.sdesc with
     | SLetPat _ | SForPat _ | SLetElse _ | SWhileLet _ -> failwith "destructuring is expanded when modules load"
+    | SLabelled _ | SBreakTo _ | SContinueTo _ -> failwith "labels are expanded when modules load"
     | SLet (m, n, _, _, e) ->
       let pure =
         (not m)

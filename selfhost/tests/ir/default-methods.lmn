@@ -1,0 +1,54 @@
+// Interfaces with default methods: a default over the other methods,
+// a type that writes its own, `mut self`, a generic interface, through
+// bounds and `dyn` values.
+interface Shape {
+    fn area(self) -> Float
+    fn name(self) -> Str
+    // a default, over the other methods
+    fn describe(self) -> Str {
+        "{self.name()} of area {self.area()}"
+    }
+    fn twice(self) -> Float { self.area() * 2.0 }
+}
+
+struct Circle { r: Float }
+struct Square { s: Float }
+
+fn area(self: Circle) -> Float { 3.0 * self.r * self.r }
+fn name(self: Circle) -> Str { "circle" }
+fn area(self: Square) -> Float { self.s * self.s }
+fn name(self: Square) -> Str { "square" }
+fn describe(self: Square) -> Str { "a square, side {self.s}" }
+
+interface Counter {
+    fn get(self) -> Int
+    fn set(mut self, n: Int)
+    fn bump(mut self, by: Int) { self.set(self.get() + by) }
+}
+
+struct Tally { n: Int }
+fn get(self: Tally) -> Int { self.n }
+fn set(mut self: Tally, n: Int) { self.n = n }
+
+interface Box[T] {
+    fn item(self) -> T
+    fn both(self) -> (T, T) { (self.item(), self.item()) }
+}
+struct IntBox { v: Int }
+fn item(self: IntBox) -> Int { self.v }
+
+fn show[T: Shape](s: T) -> Str { s.describe() + " / " + s.twice().to_str() }
+fn bump3[C: Counter](mut c: C) { c.bump(3) }
+fn pair[B: Box[Int]](b: B) -> (Int, Int) { b.both() }
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(show(Circle { r: 1.0 }))
+    out.print(show(Square { s: 2.0 }))
+    let shapes: List[dyn Shape] = [Circle { r: 2.0 }, Square { s: 3.0 }]
+    for s in shapes { out.print(s.describe()) }
+    let mut t = Tally { n: 1 }
+    bump3(mut t)
+    out.print("{t.n}")
+    out.print("{pair(IntBox { v: 4 })}")
+}
