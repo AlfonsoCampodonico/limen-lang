@@ -221,22 +221,26 @@ let piece_lines = 3000
 
 (* The change in brace depth over [line], outside strings, characters and
    comments. *)
-let brace_delta line =
-  let n = String.length line in
-  let rec go i d q =
-    if i >= n then d
+let brace_delta_in line lo hi =
+  let d = ref 0 and q = ref '\000' and i = ref lo in
+  while !i < hi do
+    let c = String.unsafe_get line !i in
+    if !q <> '\000' then (if c = '\\' then i := !i + 2 else (if c = !q then q := '\000'; incr i))
     else
-      let c = line.[i] in
-      if q <> '\000' then if c = '\\' then go (i + 2) d q else if c = q then go (i + 1) d '\000' else go (i + 1) d q
-      else if c = '/' && i + 1 < n && line.[i + 1] = '*' then (
-        match find_sub line "*/" (i + 2) with Some j -> go (j + 2) d q | None -> d)
-      else if c = '/' && i + 1 < n && line.[i + 1] = '/' then d
-      else if c = '"' || c = '\'' then go (i + 1) d c
-      else if c = '{' then go (i + 1) (d + 1) q
-      else if c = '}' then go (i + 1) (d - 1) q
-      else go (i + 1) d q
-  in
-  go 0 0 '\000'
+      match c with
+      | '{' -> incr d; incr i
+      | '}' -> decr d; incr i
+      | '"' | '\'' -> q := c; incr i
+      | '/' when !i + 1 < hi && line.[!i + 1] = '*' ->
+        let j = ref (!i + 2) in
+        while !j + 2 <= hi && not (line.[!j] = '*' && line.[!j + 1] = '/') do incr j done;
+        i := if !j + 2 > hi then hi else !j + 2
+      | '/' when !i + 1 < hi && line.[!i + 1] = '/' -> i := hi
+      | _ -> incr i
+  done;
+  !d
+
+let brace_delta line = brace_delta_in line 0 (String.length line)
 
 (* The module a C function was written in, from its name (Lower.c_name):
    `wmN_M_...` and `wsN_M_...` are module M's, `wpK_N_P_M_...` package P's
@@ -282,9 +286,16 @@ let name_hash name = int_of_string ("0x" ^ String.sub (Digest.to_hex (Digest.str
    to the largest (the compiler itself: about 60). *)
 let piece_lines_max = 8192
 
-let chunking total =
+(* A development build's pieces stay smaller: each has only the header it
+   uses, so an edit recompiles a piece of half the size in about a third of
+   the time (gen200: 0.45 s -> 0.17 s), for a clean build that compiles
+   more headers (7.1 s -> 8.2 s on 4 cores). A release build keeps larger
+   pieces, whose functions the C compiler can inline into each other. *)
+let dev_piece_lines = 4096
+
+let chunking ?(most = piece_lines_max) total =
   let rec pow2 p = if p * 2 <= total / 16 then pow2 (p * 2) else p in
-  let m = max 2048 (min piece_lines_max (pow2 1)) in
+  let m = max 2048 (min most (pow2 1)) in
   (m, max 1 (m / 128))
 
 (* ---------- each piece's own header ----------
@@ -298,26 +309,90 @@ let chunking total =
    with a definition's name and `_` in front (`T1_dup`, which LIMEN_LIST_FUNCS
    pastes from `T1`) counts as naming that definition too, and the other
    way round. *)
-let ident_char c = match c with 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> true | _ -> false
+let ident_char c = match c with 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> true | _ -> false [@@inline]
 
-(* The identifiers of [t], once each, outside numbers. *)
-let idents t =
-  let seen = Hashtbl.create 16 in
-  let m = String.length t in
-  let j = ref 0 and out = ref [] in
-  while !j < m do
-    if ident_char t.[!j] then begin
-      let st = !j in
-      while !j < m && ident_char t.[!j] do incr j done;
-      match t.[st] with
-      | '0' .. '9' -> ()
-      | _ ->
-        let w = String.sub t st (!j - st) in
-        if not (Hashtbl.mem seen w) then (Hashtbl.replace seen w (); out := w :: !out)
+(* Identifiers as numbers: each spelling once, found without copying it
+   out of the text it is in. *)
+module Words = struct
+  type t = {
+    mutable names : string array;
+    mutable hashes : int array;
+    mutable marks : int array;
+    mutable count : int;
+    mutable slots : int array;
+    mutable now : int;
+  }
+
+  let create () =
+    { names = Array.make 4096 ""; hashes = Array.make 4096 0; marks = Array.make 4096 0; count = 0; slots = Array.make 8192 (-1); now = 0 }
+
+  let hash s i j =
+    let h = ref 0x2bf29ce484222325 in
+    for k = i to j - 1 do h := (!h lxor Char.code (String.unsafe_get s k)) * 0x100000001b3 done;
+    !h land max_int
+
+  let same name s i len =
+    String.length name = len
+    && (let rec go k = k = len || (String.unsafe_get name k = String.unsafe_get s (i + k) && go (k + 1)) in go 0)
+
+  let rec slot w h s i len k =
+    let id = w.slots.(k) in
+    if id < 0 || (w.hashes.(id) = h && same w.names.(id) s i len) then k
+    else slot w h s i len ((k + 1) land (Array.length w.slots - 1))
+
+  let grow w =
+    let cap = 2 * Array.length w.names in
+    let ext a d = let b = Array.make cap d in Array.blit a 0 b 0 w.count; b in
+    w.names <- ext w.names "";
+    w.hashes <- ext w.hashes 0;
+    w.marks <- ext w.marks 0;
+    let mask = (2 * cap) - 1 in
+    let slots = Array.make (2 * cap) (-1) in
+    for id = 0 to w.count - 1 do
+      let rec put k = if slots.(k) < 0 then slots.(k) <- id else put ((k + 1) land mask) in
+      put (w.hashes.(id) land mask)
+    done;
+    w.slots <- slots
+
+  (* The number of [s]'s [len] characters from [i]; a new one unless
+     [add] is false, which gives -1 for a word not seen yet. *)
+  let find ?(add = true) w s i len =
+    let h = hash s i (i + len) in
+    let id = w.slots.(slot w h s i len (h land (Array.length w.slots - 1))) in
+    if id >= 0 || not add then id
+    else begin
+      if w.count = Array.length w.names then grow w;
+      let k = slot w h s i len (h land (Array.length w.slots - 1)) in
+      let id = w.count in
+      w.names.(id) <- String.sub s i len;
+      w.hashes.(id) <- h;
+      w.slots.(k) <- id;
+      w.count <- id + 1;
+      id
     end
-    else incr j
-  done;
-  !out
+
+  let name w id = w.names.(id)
+
+  (* The identifiers of [t], once each, outside numbers. *)
+  let of_text w t =
+    w.now <- w.now + 1;
+    let m = String.length t in
+    let out = ref [] in
+    let j = ref 0 in
+    while !j < m do
+      if ident_char (String.unsafe_get t !j) then begin
+        let st = !j in
+        while !j < m && ident_char (String.unsafe_get t !j) do incr j done;
+        match t.[st] with
+        | '0' .. '9' -> ()
+        | _ ->
+          let id = find w t st (!j - st) in
+          if w.marks.(id) <> w.now then (w.marks.(id) <- w.now; out := id :: !out)
+      end
+      else incr j
+    done;
+    Array.of_list !out
+end
 
 (* The identifier ending just before [i] in [s] (spaces before it skipped). *)
 let ident_before s i =
@@ -342,8 +417,13 @@ let item_defines t =
   else if (starts "struct " || starts "union " || starts "enum ") && String.contains first '{' then
     named (upto_stop (String.trim (String.sub first (String.index first ' ') (String.length first - String.index first ' '))))
   else if starts "extern " || starts "static const " || starts "const " then
-    (* a variable or a constant table: its name comes before `[`, ` =` or `;` *)
-    let stop = List.fold_left (fun m c -> match String.index_opt first c with Some k -> min m k | None -> m) (String.length first) [ '['; '='; ';'; '(' ] in
+    (* a variable or a constant table: its name comes before `[`, ` =` or
+       `;`, after the body of a struct its type spells out (a dyn vtable's) *)
+    let from =
+      let eq = Option.value (String.index_opt first '=') ~default:(String.length first) in
+      match String.rindex_from_opt first (eq - 1) '}' with Some k when eq > 0 -> k + 1 | _ -> 0
+    in
+    let stop = List.fold_left (fun m c -> match String.index_from_opt first from c with Some k -> min m k | None -> m) (String.length first) [ '['; '='; ';'; '(' ] in
     if stop < String.length first && first.[stop] = '(' then
       (* an extern function's prototype *)
       ident_before first stop
@@ -354,9 +434,10 @@ let item_defines t =
     | Some k when (match String.index_opt first '=' with Some e -> e > k | None -> true) -> ident_before first k
     | _ -> None
 
-let piece_headers (items : string array) (pieces : string array) =
+(* Each piece's header, from the identifiers of its parts. *)
+let piece_headers w (items : string array) (pieces : int array list array) =
   let n = Array.length items in
-  let words = Array.map idents items in
+  let words = Array.map (Words.of_text w) items in
   (* a name and the items that define it; a prefix (up to a `_`) of a
      defined name, and the items that define such names *)
   let defs = Hashtbl.create (2 * n) and under = Hashtbl.create (4 * n) in
@@ -365,30 +446,43 @@ let piece_headers (items : string array) (pieces : string array) =
     (fun i t ->
       match item_defines t with
       | Some d ->
-        Hashtbl.add defs d i;
-        String.iteri (fun k c -> if c = '_' && k > 0 then Hashtbl.add under (String.sub d 0 k) i) d
+        Hashtbl.add defs (Words.find w d 0 (String.length d)) i;
+        String.iteri (fun k c -> if c = '_' && k > 0 then Hashtbl.add under (Words.find w d 0 k) i) d
       | None -> always := i :: !always)
     items;
-  Array.map
-    (fun piece ->
+  (* the items a word names: those defining it, a name it is a prefix of,
+     or a prefix of it *)
+  let named = Array.make (max 1 w.count) None in
+  let names id =
+    match named.(id) with
+    | Some l -> l
+    | None ->
+      let nm = Words.name w id in
+      let l = ref (Hashtbl.find_all defs id @ Hashtbl.find_all under id) in
+      String.iteri
+        (fun k c -> if c = '_' && k > 0 then (let p = Words.find ~add:false w nm 0 k in if p >= 0 then l := Hashtbl.find_all defs p @ !l))
+        nm;
+      named.(id) <- Some !l;
+      !l
+  in
+  (* blank items are left out: how many there are changes with the program *)
+  let blank = Array.map (fun t -> String.trim t = "") items in
+  let seen = Array.make (max 1 w.count) (-1) in
+  Array.mapi
+    (fun p parts ->
       let keep = Array.make n false in
       let todo = ref [] in
       let take i = if not keep.(i) then (keep.(i) <- true; todo := i :: !todo) in
       List.iter take !always;
-      let name w =
-        List.iter take (Hashtbl.find_all defs w);
-        List.iter take (Hashtbl.find_all under w);
-        String.iteri (fun k c -> if c = '_' && k > 0 then List.iter take (Hashtbl.find_all defs (String.sub w 0 k))) w
-      in
-      List.iter name (idents piece);
+      let name id = if seen.(id) <> p then (seen.(id) <- p; List.iter take (names id)) in
+      List.iter (Array.iter name) parts;
       while !todo <> [] do
         let i = List.hd !todo in
         todo := List.tl !todo;
-        List.iter name words.(i)
+        Array.iter name words.(i)
       done;
       let b = Buffer.create 65536 in
-      (* blank items are left out: how many there are changes with the program *)
-      Array.iteri (fun i t -> if keep.(i) && String.trim t <> "" then (Buffer.add_string b t; Buffer.add_char b '\n')) items;
+      Array.iteri (fun i t -> if keep.(i) && not blank.(i) then (Buffer.add_string b t; Buffer.add_char b '\n')) items;
       Buffer.contents b)
     pieces
 
@@ -404,10 +498,22 @@ let piece_headers (items : string array) (pieces : string array) =
    and constant tables stay in the header, so each piece has its own copy.
    None when the C has a shape this does not expect: then the program
    compiles as one file. *)
-let split_program text =
+let split_program ?most text =
   let exception Odd in
-  let lines = Array.of_list (String.split_on_char '\n' text) in
-  let n = Array.length lines in
+  (* where each line starts; one past the end, as if a line followed *)
+  let starts_at =
+    let l = ref [ 0 ] and k = ref 0 in
+    (try
+       while true do
+         k := String.index_from text !k '\n' + 1;
+         l := !k :: !l
+       done
+     with Not_found | Invalid_argument _ -> ());
+    Array.of_list (List.rev ((String.length text + 1) :: !l))
+  in
+  let n = Array.length starts_at - 1 in
+  let line_end k = starts_at.(k + 1) - 1 in
+  let line k = String.sub text starts_at.(k) (line_end k - starts_at.(k)) in
   (* the header, newest first; a prototype waits to learn whether its
      function moves to a piece (a function a macro defines stays static),
      and a definition's prototype whether its function stays static *)
@@ -431,17 +537,17 @@ let split_program text =
     let i = ref 0 in
     while !i < n do
       let start = !i in
-      let first = lines.(start) in
+      let first = line start in
       let d = ref (brace_delta first) in
       while !d > 0 do
         incr i;
         if !i >= n then raise Odd;
-        d := !d + brace_delta lines.(!i)
+        d := !d + brace_delta_in text starts_at.(!i) (line_end !i)
       done;
       if !d < 0 then raise Odd;
       let last = !i in
       incr i;
-      let item () = String.concat "\n" (Array.to_list (Array.sub lines start (last - start + 1))) in
+      let item () = String.sub text starts_at.(start) (line_end last - starts_at.(start)) in
       let starts p = String.starts_with ~prefix:p first in
       if starts "static inline " || starts "static const " then shared := `Text (item ()) :: !shared
       else if starts "int main(" then defs := (last - start + 1, None, item ()) :: !defs
@@ -465,7 +571,7 @@ let split_program text =
         | None when assigns = None && last = start && String.contains first '(' && String.ends_with ~suffix:");" first ->
           (* a prototype *)
           shared := `Proto first :: !shared
-        | None when String.ends_with ~suffix:";" lines.(last) && (assigns <> None || last = start) ->
+        | None when last >= start && line_end last > starts_at.(last) && text.[line_end last - 1] = ';' && (assigns <> None || last = start) ->
           (* a variable *)
           let decl = match assigns with Some k -> String.sub first 0 k | None -> String.sub first 0 (String.length first - 1) in
           shared := `Text ("extern " ^ unstatic decl ^ ";") :: !shared;
@@ -481,9 +587,9 @@ let split_program text =
        runs twice as fast as with them external) *)
     if total <= piece_lines then Some ("", [ text ]) else
     (* each definition's piece: by module, then as the C has them *)
-    let min_lines, cut_every = chunking total in
+    let min_lines, cut_every = chunking ?most total in
     let by_module =
-      List.stable_sort (fun (a, _) (b, _) -> compare a b)
+      List.stable_sort (fun (a, _) (b, _) -> String.compare a b)
         (List.map (fun ((_, name, _) as d) -> ((match name with Some f -> module_of f | None -> ""), d)) defs)
     in
     let count, defs =
@@ -505,47 +611,50 @@ let split_program text =
     (* The runtime's list and map macros, which the header invokes, paste
        names together: LIMEN_LIST_FUNCS(T3, T1*, T1) calls T1_dup. So in
        the header a word [x] names every moved function [x_...] as well. *)
+    let w = Words.create () in
+    let id_of t = Words.find w t 0 (String.length t) in
     let pasted = Hashtbl.create 1024 in
-    Hashtbl.iter (fun f _ -> String.iteri (fun k c -> if c = '_' && k > 0 then Hashtbl.add pasted (String.sub f 0 k) f) f) moved;
+    Hashtbl.iter (fun f _ -> String.iteri (fun k c -> if c = '_' && k > 0 then Hashtbl.add pasted (Words.find w f 0 k) f) f) moved;
+    (* a word's moved function, or its literal's pieces *)
+    let moved_of = Hashtbl.create 1024 and lit_of = Hashtbl.create 1024 in
+    Hashtbl.iter (fun f r -> Hashtbl.replace moved_of (id_of f) r) moved;
+    Hashtbl.iter (fun l (_, users) -> Hashtbl.replace lit_of (id_of l) users) lits;
+    let is_lit id = let t = Words.name w id in String.length t > 4 && String.starts_with ~prefix:"lit_" t in
     let mark r p = if !r = -1 then r := p else if !r <> p then r := -2 in
-    let scan p t =
-      let m = String.length t in
-      let j = ref 0 in
-      while !j < m do
-        if word t.[!j] then begin
-          let s = !j in
-          while !j < m && word t.[!j] do incr j done;
-          match t.[s] with
-          | '0' .. '9' -> ()
-          | 'l' when !j - s > 4 && t.[s + 1] = 'i' && t.[s + 2] = 't' && t.[s + 3] = '_' -> (
-            match Hashtbl.find_opt lits (String.sub t s (!j - s)) with
-            | Some (_, users) -> (match !users with q :: _ when q = p -> () | _ -> users := p :: !users)
+    let scan p ids =
+      Array.iter
+        (fun id ->
+          if is_lit id then (
+            match Hashtbl.find_opt lit_of id with
+            | Some users -> (match !users with q :: _ when q = p -> () | _ -> users := p :: !users)
             | None -> ())
-          | _ ->
-            let w = String.sub t s (!j - s) in
-            (match Hashtbl.find_opt moved w with Some r -> mark r (if p = outside then -2 else p) | None -> ());
-            if p = outside && Hashtbl.mem pasted w then begin
-              List.iter (fun f -> Hashtbl.find moved f := -2) (Hashtbl.find_all pasted w);
+          else begin
+            (match Hashtbl.find_opt moved_of id with Some r -> mark r (if p = outside then -2 else p) | None -> ());
+            if p = outside && Hashtbl.mem pasted id then begin
+              List.iter (fun f -> Hashtbl.find moved f := -2) (Hashtbl.find_all pasted id);
               (* once is enough *)
-              while Hashtbl.mem pasted w do Hashtbl.remove pasted w done
+              while Hashtbl.mem pasted id do Hashtbl.remove pasted id done
             end
-        end
-        else incr j
-      done
+          end)
+        ids
     in
-    List.iter (fun (p, _, t) -> scan p t) defs;
+    let defs = List.map (fun (p, name, t) -> (p, name, t, Words.of_text w t)) defs in
+    List.iter (fun (p, _, _, ids) -> scan p ids) defs;
     (* a moved function's own prototypes don't count *)
-    List.iter (function `Text t -> scan outside t | `Proto p when not (Hashtbl.mem moved (name_of p)) -> scan outside p | _ -> ()) shared;
-    scan outside (Buffer.contents vars);
+    List.iter (function `Text t -> scan outside (Words.of_text w t) | `Proto p when not (Hashtbl.mem moved (name_of p)) -> scan outside (Words.of_text w p) | _ -> ()) shared;
+    scan outside (Words.of_text w (Buffer.contents vars));
     let home = Hashtbl.create 1024 in
-    List.iter (fun (p, name, _) -> Option.iter (fun f -> Hashtbl.replace home f p) name) defs;
+    List.iter (fun (p, name, _, _) -> Option.iter (fun f -> Hashtbl.replace home f p) name) defs;
     (* the piece a function stays static in *)
     let local f = match Hashtbl.find_opt home f with Some p when (let r = !(Hashtbl.find moved f) in r = -1 || r = p) -> Some p | _ -> None in
     (* the header's items, newest first *)
     let hents = ref [] in
     let hadd t = hents := t :: !hents in
     let pieces = Array.init count (fun _ -> Buffer.create (total * 40 / count)) in
-    let declare f s = match local f with Some p -> add pieces.(p) s | None -> hadd (unstatic s) in
+    (* the identifiers of each piece's parts *)
+    let parts = Array.make count [] in
+    let put p s = add pieces.(p) s; parts.(p) <- Words.of_text w s :: parts.(p) in
+    let declare f s = match local f with Some p -> put p s | None -> hadd (unstatic s) in
     let in_header l = match Hashtbl.find_opt lits l with Some (_, users) -> List.mem outside !users | None -> false in
     List.iter
       (function
@@ -555,21 +664,23 @@ let split_program text =
         | `Proto p -> let f = name_of p in if Hashtbl.mem moved f then declare f p else hadd p)
       shared;
     Buffer.add_buffer pieces.(0) vars;
+    parts.(0) <- Words.of_text w (Buffer.contents vars) :: parts.(0);
     (* each literal: once, in piece 0, when the header names it; else
        static in each piece that does *)
     List.iter
       (function
         | `Lit (l, _) ->
           let def, users = Hashtbl.find lits l in
-          if in_header l then add pieces.(0) (unstatic def) else List.iter (fun p -> add pieces.(p) def) (List.rev !users)
+          if in_header l then put 0 (unstatic def) else List.iter (fun p -> put p def) (List.rev !users)
         | _ -> ())
       shared;
     List.iter
-      (fun (p, name, t) ->
-        add pieces.(p) (match name with Some f when local f = None -> unstatic t | _ -> t))
+      (fun (p, name, t, ids) ->
+        add pieces.(p) (match name with Some f when local f = None -> unstatic t | _ -> t);
+        parts.(p) <- ids :: parts.(p))
       defs;
     let pieces = Array.map Buffer.contents pieces in
-    let heads = piece_headers (Array.of_list (List.rev !hents)) pieces in
+    let heads = piece_headers w (Array.of_list (List.rev !hents)) parts in
     Some ("", Array.to_list (Array.mapi (fun i p -> heads.(i) ^ p) pieces))
   with Odd -> None
 
@@ -743,6 +854,14 @@ let build_split ?flags ~cflags ~libs ~prefix ~defines ~tmp (shared, pieces) exe 
     | None, Some _ -> shared ^ "\n" ^ text
     | None, None -> decls ^ "\n" ^ shared ^ "\n" ^ text
   in
+  (* what a piece's source starts with, by its digest: a piece's key is
+     made from digests, without putting its source together *)
+  let before =
+    match (program_pch, pch) with
+    | Some _, _ -> "pch"
+    | None, Some _ -> "pch-decls\000" ^ Digest.string shared
+    | None, None -> "plain\000" ^ Digest.string decls ^ Digest.string shared
+  in
   (* a piece's file is written when it is compiled *)
   let piece_files = List.mapi (fun i _ -> Filename.concat tmp (Printf.sprintf "piece%d.c" i)) pieces in
   match (rt_cached, piece_files) with
@@ -767,7 +886,7 @@ let build_split ?flags ~cflags ~libs ~prefix ~defines ~tmp (shared, pieces) exe 
       List.mapi
         (fun i (f, text) ->
           let o = Filename.chop_suffix f ".c" ^ ".o" in
-          let key = key (source text) (piece_argv "piece.c" "piece.o") ^ ".o" in
+          let key = key ("limen piece 1\000" ^ before ^ Digest.string text) (piece_argv "piece.c" "piece.o") ^ ".o" in
           match Option.bind dir (fun d -> let p = Filename.concat d key in if Sys.file_exists p then Some p else None) with
           | Some p ->
             (try let now = Unix.gettimeofday () in Unix.utimes p now now with Unix.Unix_error _ -> ());
@@ -801,6 +920,7 @@ let compile_c ?flags ?(libs = []) ?(kept = fun (_ : string) -> ()) c_text exe : 
     | r -> r
   in
   let tls = uses_tls c_text in
+  let dev = List.mem "-O0" (Option.value flags ~default:[]) in
   (* the program: what follows the runtime *)
   let program =
     let t = if String.starts_with ~prefix:Cgen.tls_marker c_text then String.sub c_text (String.length Cgen.tls_marker) (String.length c_text - String.length Cgen.tls_marker) else c_text in
@@ -814,7 +934,7 @@ let compile_c ?flags ?(libs = []) ?(kept = fun (_ : string) -> ()) c_text exe : 
   in
   let compile () =
     hint
-      (match Option.bind program split_program with
+      (match Option.bind program (split_program ~most:(if dev then dev_piece_lines else piece_lines_max)) with
        | Some (_, [ _ ]) when cache_dir () = None ->
          (* nowhere to keep the runtime: one file, which leaves out the
             parts of it this program doesn't use *)

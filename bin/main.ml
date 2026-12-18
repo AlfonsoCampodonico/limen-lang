@@ -971,6 +971,10 @@ let new_session () =
   end
 
 let () =
+  (* A build's heap is mostly the program, which lives to the end: the
+     major collector need not go round it as often (gen200's rebuild: 75 ms
+     less, for a few percent more memory). OCAMLRUNPARAM still decides. *)
+  if Sys.getenv_opt "OCAMLRUNPARAM" = None then Gc.set { (Gc.get ()) with space_overhead = 200 };
   new_session ();
   let args = List.tl (Array.to_list Sys.argv) in
   let name = match args with

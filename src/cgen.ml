@@ -23,8 +23,14 @@ let tls_marker = "/* limen: uses tls */\n"
 let contains text word =
   let n = String.length text and m = String.length word in
   let rec same i j = j = m || (String.unsafe_get text (i + j) = String.unsafe_get word j && same i (j + 1)) in
-  let rec at i = i + m <= n && (same i 0 || at (i + 1)) in
-  at 0
+  (* from one place the word's first character is at to the next *)
+  let rec at i =
+    i + m <= n
+    && match String.index_from_opt text i (String.unsafe_get word 0) with
+       | Some k -> k + m <= n && (same k 0 || at (k + 1))
+       | None -> false
+  in
+  m = 0 || at 0
 
 (* Follows the runtime in a program where no task can be cancelled. *)
 let no_checkpoints = "/* no group here has a deadline, so no task is ever cancelled */\n#undef W_CHECK\n#define W_CHECK() do { } while (0)"
