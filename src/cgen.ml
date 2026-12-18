@@ -2600,7 +2600,7 @@ let program (g : Lower.gctx) (prog : I.program) : string =
   if !profile then List.iteri (fun i (f : I.fn) -> Hashtbl.replace profile_ids f.fname (i + 1)) prog.fns;
   List.iter (fun f -> fn_body c bodies f) prog.fns;
   let protos = Buffer.create 4096 in
-  List.iter (fun (f : I.fn) -> Buffer.add_string protos (signature c f ^ ";\n")) (!Lower.externs @ prog.fns);
+  List.iter (fun (f : I.fn) -> Buffer.add_string protos (signature c f ^ ";\n")) (List.rev !Lower.externs @ prog.fns);
   if !coverage then Buffer.add_string protos (sprintf "static unsigned char w_cov_[%d];\n" (max 1 (Hashtbl.length cov_ids)));
   let envs = Buffer.create 4096 in
   List.iter
@@ -2682,7 +2682,7 @@ let program (g : Lower.gctx) (prog : I.program) : string =
            (cname c t) (ctype c t) (ctype c t) (if is_scalar t then "" else sprintf "%s_share(r);" (cname c t))))
     c.task_tys;
   let main = Buffer.create 1024 in
-  let mp s = if not (!unit_mode && prog.main = "") then Buffer.add_string main (s ^ "\n") in
+  let mp s = if not (!unit_mode && prog.main = "" && prog.tests = [] && prog.benches = []) then Buffer.add_string main (s ^ "\n") in
   let rt = prog.main_ret in
   if prog.tests <> [] || prog.benches <> [] then begin
     (* test binary: `PROGRAM N` runs test N (each test in its own process);

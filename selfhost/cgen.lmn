@@ -70,6 +70,9 @@ struct Wrapper {
 
 struct Cg {
     ro: lower.Ro,
+    // a development build made of units (native.unit_objects): the
+    // functions other units call, written without `static`
+    exported: Map[Str, Bool],
     // `--profile`: each function's number, from 1 in the order the
     // functions are written; 0 is time outside them
     prof_ids: Map[Str, Int],
@@ -3305,7 +3308,7 @@ fn signature(mut self: Cg, f: ir.Fn) -> Str {
         ps.push(if v.by_ref { "{ct}* {var_name(v)}" } else { "{ct}{self.vol(v)} {var(v)}" })
     }
     let rt = self.ctype(f.ret)
-    "static {rt} {f.fname}({if ps.is_empty() { "void" } else { ps.join(", ") }})"
+    "{if self.exported.contains(f.fname) { "" } else { "static " }}{rt} {f.fname}({if ps.is_empty() { "void" } else { ps.join(", ") }})"
 }
 
 fn atom_ids(xs: List[ir.Atom]) -> List[Int] {
@@ -4222,8 +4225,21 @@ fn quoted(s: Str) -> Str {
 // `runtime` is the whole runtime (limen_sandbox.h, limen_core_inline.h,
 // limen_rt.h, limen_sql.h, limen_core.h, limen_rt.c).
 pub fn program(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime: Str, coverage: Bool) -> Str {
+    program_of(ro, files, prog, runtime, coverage, false, [], map())
+}
+
+// One unit of a development build: its functions, those in `exported`
+// without `static`, declaring `externs`, the other units' functions it
+// calls. A unit has `main` only when it is the main file's or makes the
+// test binary's.
+pub fn unit_program(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime: Str, externs: List[ir.Fn], exported: Map[Str, Bool]) -> Str {
+    program_of(ro, files, prog, runtime, false, true, externs, exported)
+}
+
+fn program_of(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime: Str, coverage: Bool, unit: Bool, extern_fns: List[ir.Fn], exported: Map[Str, Bool]) -> Str {
     let mut c = Cg {
         ro,
+        exported,
         coverage,
         cov_ids: map(),
         cov_at: [],
@@ -4281,7 +4297,7 @@ pub fn program(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime
     }
     let bodies = c.out.join("")
     let mut protos: List[Str] = []
-    for f in prog.fns {
+    for f in extern_fns + prog.fns {
         let sig = c.signature(f)
         protos.push(sig + ";\n")
     }
@@ -4375,7 +4391,7 @@ pub fn program(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime
         let n = c.cname(t)
         tasks.push("static void wtask_{n}(WTask* t) \{\n  {ct} r = (({ct} (*)(WClo*))t->fn->fn)(t->fn);\n  {share}\n  memcpy(t->slot, &r, sizeof r);\n  Clo_drop(t->fn);\n}\n")
     }
-    let main = c.main_fn(prog)
+    let main = if unit && prog.main == "" && prog.tests.is_empty() && prog.benches.is_empty() { "" } else { c.main_fn(prog) }
     // callback wrappers, after the prototypes of the functions they call
     let mut cbdefs: List[Str] = []
     for w in c.wrappers {
@@ -4409,7 +4425,7 @@ pub fn program(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime
     // program with none, every checkpoint is a load of a counter that stays
     // 0: say so, so the C compiler drops them from loops.
     let program = if ro.lines { program.map(pin_lines) } else { program }
-    let never_stops = if program.any(|part| part.contains("w_group_new_until")) { [] } else { [no_checkpoints()] }
+    let never_stops = if unit || program.any(|part| part.contains("w_group_new_until")) { [] } else { [no_checkpoints()] }
     (if c.tls { tls_marker() } else { "" }) + ([runtime] + never_stops + program).join("\n")
 }
 

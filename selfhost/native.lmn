@@ -39,7 +39,7 @@ pub struct Setting {
 }
 
 pub fn setting(env: Env, place: disk.Place) -> Setting {
-    let names = ["CC", "PATH", "LIMEN_CACHE", "XDG_CACHE_HOME", "HOME", "DEVELOPER_DIR", "LIMEN_OPENSSL", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "LIMEN_STAMP", "LIMEN_JOBS"]
+    let names = ["CC", "PATH", "LIMEN_CACHE", "XDG_CACHE_HOME", "HOME", "DEVELOPER_DIR", "LIMEN_OPENSSL", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "LIMEN_STAMP", "LIMEN_JOBS", "LIMEN_UNITS"]
     let mut vars: Map[Str, Str] = map()
     for n in names {
         vars[n] = env.get(n) ?? ""
@@ -1348,6 +1348,181 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
         let _ = exec.run("/usr/bin/dsymutil", [exe])
     }
     Ok(())
+}
+
+// ---------- development builds made of units ----------
+//
+// As unit_objects in src/native.ml: each module of the program is a unit,
+// its C written on its own (lower.lower_unit, cgen.unit_program) and
+// compiled to an object the cache keeps, found again by `key`: what the
+// unit is made from (its own files, the program's interface, the
+// compiler's flags). An edit to one module's function bodies compiles that
+// module's unit alone; the others' objects come from the cache.
+pub struct Unit {
+    pub name: Str,
+    pub key: Str,
+}
+
+// The objects of a build made of `units`, the runtime's first, each from
+// the cache or made from the C `make` gives for it (None: this program
+// can't be built this way), and the libraries TLS needs (OpenSSL's, when a
+// unit may use it). None when the program builds as one instead.
+pub fn unit_objects(self: Builder, units: List[Unit], make: fn(Str) -> Option[Str], tmp: Str) -> Option[(List[Str], List[Str])] {
+    let (n, exec, fs) = (self.setting, self.exec, self.fs)
+    let dir = self.usable_cache()?
+    let udir = paths.concat(dir, "units")
+    if !n.make_dirs(fs, n.in_fs(udir)) || !n.make_dirs(fs, n.in_fs(tmp)) {
+        return None
+    }
+    let pch = self.precompiled(dir, object_mode() + self.header, [], tmp)
+    let use_pch = match pch {
+        Some(p) => ["-include-pch", p],
+        None => [],
+    }
+    // with the declarations precompiled, a unit is its own part alone
+    let decls = if pch.is_none() { object_mode() + self.header + "\n" } else { object_mode() }
+    let obj_argv = |c: Str, o: Str| [n.cc()] + self.opt() + use_pch + c_flags() + ["-c", "-o", o, c]
+    let ctx = self.context(obj_argv("unit.c", "unit.o"))
+    // each unit: the object its entry names, while the cache has it
+    let mut objs: List[Str] = []
+    let mut missing: List[Int] = []
+    let mut tls = false
+    let entries = units.map(|u| paths.concat(udir, hash.md5_hex((u.name + "\0" + u.key + "\0" + ctx).to_bytes())))
+    for (i, e) in entries.with_index() {
+        // the entry: the object's name, then `tls` when the unit may use TLS
+        let words = match fs.read(n.in_fs(e)) {
+            Ok(t) => t.trim().split(" "),
+            Err(_) => [""],
+        }
+        let known = words[0]
+        let o = paths.concat(dir, known)
+        if known != "" && fs.exists(n.in_fs(o)) {
+            if words.len() > 1 && words[1] == "tls" {
+                tls = true
+            }
+            // used now: the newest, so pruning by age keeps it
+            let _ = fs.touch(n.in_fs(o))
+            objs.push(o)
+        } else {
+            objs.push("")
+            missing.push(i)
+        }
+    }
+    // the others' C, on every core
+    let texts = par.map(missing, |i| make(units[i].name))
+    let mut jobs: List[List[Str]] = []
+    let mut made: List[(Str, Str, Str, Str)] = []
+    for (k, i) in missing.with_index() {
+        let c = texts[k]?
+        // a unit's C is the same with TLS or without: the runtime has it,
+        // and the program links OpenSSL (prepare)
+        let t = c.starts_with(tls_marker())
+        let c = if t { c.slice(tls_marker().len(), c.len()) } else { c }
+        if t {
+            tls = true
+        }
+        if !c.starts_with(self.runtime) {
+            return None
+        }
+        let text = decls + c.slice(self.runtime.len(), c.len())
+        let key = hash.md5_hex((text + "\0" + ctx).to_bytes()) + ".o"
+        let line = if t { key + " tls" } else { key }
+        let at = paths.concat(dir, key)
+        objs[i] = at
+        if fs.exists(n.in_fs(at)) {
+            if !self.write(entries[i], line) {
+                return None
+            }
+            continue
+        }
+        let f = paths.concat(tmp, "unit{i}.c")
+        let o = paths.concat(tmp, "unit{i}.o")
+        if !self.write(f, text) {
+            return None
+        }
+        jobs.push(obj_argv(f, o))
+        made.push((o, key, entries[i], line))
+    }
+    // the runtime, compiled once
+    let (tls_cflags, tls_libs) = if tls { n.openssl(exec) } else { ([], []) }
+    let rt_argv = |c: Str, o: Str| [n.cc()] + self.opt() + tls_cflags + c_flags() + ["-c", "-o", o, c]
+    let rt_text = object_mode() + (if tls { tls_defines() + self.tls_text } else { "" }) + self.runtime
+    let rt_key = self.cache_key(rt_text, rt_argv("prog.c", "prog.o")) + ".o"
+    let rt = paths.concat(dir, rt_key)
+    let rt_made = !fs.exists(n.in_fs(rt))
+    if rt_made {
+        let c = paths.concat(tmp, "runtime.c")
+        if !self.write(c, rt_text) {
+            return None
+        }
+        jobs.push(rt_argv(c, paths.concat(tmp, "runtime.o")))
+    }
+    if n.run_all(exec, jobs).is_err() {
+        return None
+    }
+    if rt_made && !self.copy(paths.concat(tmp, "runtime.o"), rt) {
+        return None
+    }
+    for (o, key, entry, line) in made {
+        if !self.copy(o, paths.concat(dir, key)) || !self.write(entry, line) {
+            return None
+        }
+    }
+    let most = if 2 * units.len() > 1000 { 2 * units.len() } else { 1000 }
+    n.prune_by(fs, dir, |x| x.ends_with(".o") && x.index_of(".") == Some(x.len() - 2), most)
+    n.prune_by(fs, udir, |x| !x.contains("."), if 4 * units.len() > 4000 { 4 * units.len() } else { 4000 })
+    Some(([rt] + objs, tls_libs))
+}
+
+// Link a build made of units at `exe`. The objects stay in the cache, so on
+// macOS the debug information is read from them where they are, and
+// dsymutil runs only when `dsym`.
+pub fn link_units(self: Builder, objs: List[Str], tls_libs: List[Str], libs: List[Str], exe: Str, dsym: Bool) -> Result[(), Str] {
+    let n = self.setting
+    n.run_cc(self.exec, [n.cc()] + self.opt() + ["-o", exe] + objs + tls_libs + link_flags(libs) + ["-lm"])?
+    if dsym {
+        let _ = self.exec.run("/usr/bin/dsymutil", [exe])
+    }
+    Ok(())
+}
+
+// `run_kept` for a build made of units: kept by its objects, so a miss
+// costs a link.
+pub fn run_units(self: Builder, objs: List[Str], tls_libs: List[Str], libs: List[Str], fallback: Str, nonce: Str) -> Result[(Str, Option[Kept]), Str] {
+    let (n, fs) = (self.setting, self.fs)
+    let fresh = || self.link_units(objs, tls_libs, libs, fallback, false).map(|_| (fallback, None))
+    let dir = match self.usable_cache() {
+        Some(d) => d,
+        None => {
+            return fresh()
+        },
+    }
+    let context = self.context(["-O0", "-g", "--"] + libs)
+    let name = hash.md5_hex((["limen units run 1"] + objs + [context]).join("\0").to_bytes())
+    let kept = Some(Kept { key: name, context, run: true, tls: false, libs })
+    let d = paths.concat(dir, name + ".run")
+    let exe = paths.concat(d, "program")
+    if fs.exists(n.in_fs(exe)) {
+        let _ = fs.touch(n.in_fs(paths.concat(d, "used")))
+        return Ok((n.place.absolute(n.in_fs(exe)), kept))
+    }
+    let tmp = paths.concat(dir, "run-" + nonce)
+    if !n.make_dirs(fs, n.in_fs(tmp)) {
+        return fresh()
+    }
+    match self.link_units(objs, tls_libs, libs, paths.concat(tmp, "program"), false) {
+        Err(m) => {
+            gitdeps.remove_all(fs, n.in_fs(tmp))
+            return Err(m)
+        },
+        Ok(_) => {},
+    }
+    // another run may have put the same build in place first
+    if fs.rename(n.in_fs(tmp), n.in_fs(d)).is_err() {
+        gitdeps.remove_all(fs, n.in_fs(tmp))
+    }
+    n.prune_runs(fs, dir)
+    if fs.exists(n.in_fs(exe)) { Ok((n.place.absolute(n.in_fs(exe)), kept)) } else { fresh() }
 }
 
 // The cache directory, when the Fs reaches it.

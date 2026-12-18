@@ -37,6 +37,7 @@ use explain
 use fmt
 use gitdeps
 use ffi
+use hash
 use lint
 use loader
 use lower
@@ -1102,6 +1103,40 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         },
         None => {},
     }
+    // a development build is made of units, one per module, each compiled
+    // on its own and kept in the cache (native.unit_objects)
+    if m.dev && !m.emit_c && !m.profile && !m.coverage && n.var("LIMEN_UNITS") != "0" {
+        let t0 = phases.now(cx.tm)
+        let nonce = "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}"
+        let tmp = exe + ".units-" + nonce
+        let objs = builder.unit_objects(units_of(c, f.files, f.loaded, m.tests), |u| Some(unit_c(c, f.files, m.tests && u == "", u)), tmp)
+        gitdeps.remove_all(fs, cx.place.locate(tmp))
+        let t0 = phases.mark(cx.tm, "units", t0)
+        match objs {
+            Some((objs, tls_libs)) => {
+                let made = if m.for_run { builder.run_units(objs, tls_libs, ffi.libs(c.items), exe, nonce) } else { builder.link_units(objs, tls_libs, ffi.libs(c.items), exe, !m.tests).map(|_| (exe, None)) }
+                let _ = phases.mark(cx.tm, "link", t0)
+                return match made {
+                    Ok((path, kept)) => {
+                        match (entry, kept) {
+                            (Some(e), Some(k)) => cx.stamps.program_write(fs, e, k),
+                            _ => {},
+                        }
+                        if kept.is_some() {
+                            slot.write(f.loaded, stamp.Entry { out: "", err: warned(f), ended: None, kept, extra: listed.flat_map(listed_words) })
+                        }
+                        Ok(Built { path, listed, items: f.loaded.items, files: f.files })
+                    },
+                    Err(msg) => {
+                        err.write(msg)
+                        err.print("limen: the C compiler failed (this is a bug in limen)")
+                        Err(1)
+                    },
+                }
+            },
+            None => {},
+        }
+    }
     // a development build marks Limen lines in its C
     let c_text = c_source(c, f.files, sources.runtime(), m.tests, m.dev, m.profile, m.coverage, cx.tm)
     if m.emit_c {
@@ -1630,6 +1665,100 @@ fn c_source(c: typecheck.Checked, files: List[diag.Source], runtime: Str, tests:
     let text = cgen.program(ro, files, prog, runtime, coverage)
     let _ = phases.mark(tm, "cgen", t0)
     text
+}
+
+// ---------- development builds made of units ----------
+
+// The unit a function belongs to: its module, "" for the main file's.
+fn unit_name(name: Str) -> Str {
+    lower.unit_name(name)
+}
+
+// The units of a development build, each with what its C is made from
+// besides the compiler and its flags: the unit's own files, and the
+// program's interface, every file with the bodies of its functions without
+// type parameters left out (as interface_digest in src/native.ml), and the
+// other files the program read (embedded ones).
+fn units_of(c: typecheck.Checked, files: List[diag.Source], loaded: loader.Program, tests: Bool) -> List[native.Unit] {
+    let mut names: Map[Str, Bool] = map()
+    if tests {
+        names[""] = true
+    }
+    let mut own: Map[Str, Map[Int, Bool]] = map()
+    let mut bodies: Map[Int, List[(Int, Int)]] = map()
+    for i in c.prelude + c.items {
+        match i {
+            IFn(d) => {
+                let u = unit_name(d.name)
+                let mut fs = own.get(u) ?? map()
+                fs[d.span.file] = true
+                own[u] = fs
+                if d.generics.is_empty() {
+                    let sp = d.body.span
+                    bodies[sp.file] = (bodies.get(sp.file) ?? []) + [(sp.lo, sp.hi)]
+                }
+            },
+            _ => {},
+        }
+    }
+    for i in c.items {
+        match i {
+            IFn(d) if d.generics.is_empty() && d.test.is_none() => {
+                names[unit_name(d.name)] = true
+            },
+            _ => {},
+        }
+    }
+    let mut parts: List[Str] = []
+    for (k, f) in files.with_index() {
+        let text = f.text
+        let n = text.len()
+        let spans = (bodies.get(k) ?? []).filter(|s| 0 <= s.0 && s.0 < s.1 && s.1 <= n).sort_by(|s| s.0)
+        let mut b: List[Str] = [f.path, "\0"]
+        let mut at = 0
+        for (lo, hi) in spans {
+            if lo >= at {
+                b.push(text.slice(at, lo))
+                b.push("\{}")
+                at = hi
+            }
+        }
+        b.push(text.slice(at, n))
+        b.push("\0")
+        parts.push(b.join(""))
+    }
+    let read = (loaded.inputs ?? []).flat_map(|i| match i {
+        Read(p, t) => [p + "\0" + (t ?? "")],
+        _ => [],
+    })
+    let context = hash.md5_hex(("limen unit 2\0" + parts.join("") + "\0" + read.join("\0") + "\0" + (if tests { "tests" } else { "" })).to_bytes())
+    names.keys().sort().map(|u| {
+        let srcs = (own.get(u) ?? map()).keys().sort().map(|k| if k < files.len() { files[k].path + "\0" + files[k].text } else { "" })
+        native.Unit { name: u, key: context + "\0" + srcs.join("\0") }
+    })
+}
+
+// A unit's C, as unit_c in src/native.ml makes it: lowered alone, with
+// the other units' functions it calls declared, repeated pure calls
+// reused within it and ownership placed by the plain convention (every
+// parameter owned: borrowing is not known across units).
+fn unit_c(c: typecheck.Checked, files: List[diag.Source], tests: Bool, u: Str) -> Str {
+    let (prog, ro, externs) = lower.lower_unit(c.prelude, c.items, c.cx, c.state, tests, true, false, Some(u))
+    let mut exported: Map[Str, Bool] = map()
+    for f in externs {
+        exported[f.fname] = true
+    }
+    for i in c.items {
+        match i {
+            IFn(d) if d.generics.is_empty() && unit_name(d.name) == u => {
+                exported[lower.c_name(d.name)] = true
+            },
+            _ => {},
+        }
+    }
+    let prog = pure.cse(prog, false)
+    let prog = { prog with fns: prog.fns.map(own.function) }
+    cgen.unit_program(ro, files, prog, sources.runtime(), externs, exported)
 }
 
 // ---------- run, test, new: what bin/main.ml did ----------

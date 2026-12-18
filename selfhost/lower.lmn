@@ -143,6 +143,31 @@ pub struct Lx {
     // literal or a top-level function. A closure that captures one is
     // still pure (fusion, pure_closure).
     pub pure_fns: List[Int],
+    // a development build made of units (native.unit_objects): the unit
+    // this lowers, when it is not the whole program, and the prelude's
+    // functions, which each unit has its own copies of
+    pub unit: Option[Str],
+    pub prelude_fns: Map[Str, Bool],
+    // the other units' functions this one calls, declared from their
+    // signatures alone (functions with no body)
+    pub externs: List[ir.Fn],
+}
+
+// The unit a function belongs to: its module, "" for the main file's.
+pub fn unit_name(name: Str) -> Str {
+    match name.index_of(".") {
+        Some(k) => name.slice(0, k),
+        None => "",
+    }
+}
+
+// Whether this lowering makes function `name`: always, unless it is one
+// unit of a development build and `name` another unit's.
+fn mine(self: Lx, name: Str) -> Bool {
+    match self.unit {
+        Some(u) => self.prelude_fns.contains(name) || unit_name(name) == u,
+        None => true,
+    }
 }
 
 // What a nested block saved of the one around it.
@@ -716,7 +741,7 @@ pub fn iface_methods(ro: Ro, i: Str, args: List[types.Ty]) -> List[env.IfaceMeth
 // shows as `P/M`, or a module in the program's directory P, is
 // `wpK_N_P_M_NAME`, K the length of P; directories `a/b` are written
 // `1a1b`, which no single name can be, since none starts with a digit.
-fn c_name(name: Str) -> Str {
+pub fn c_name(name: Str) -> Str {
     let safe = |s: Str| bytes(s.bytes().map(|ch| if (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) || ch == 95 { ch } else { 95 })).to_str()
     match name.index_of(".") {
         None => "wf_" + safe(name),
@@ -759,6 +784,23 @@ fn instance(mut self: Lx, name: Str, targs: List[(Str, types.Ty)]) -> Str {
     let key = name + "[" + targs.map(|p| show(p.1)).join(",") + "]"
     match self.instances.get(key) {
         Some(c) => c,
+        None if targs.is_empty() && !self.mine(name) => {
+            // another unit's: its C name, declared from its signature
+            let c = c_name(name)
+            self.instances[key] = c
+            let d = self.ro.fns[name]
+            let ret = match d.ret {
+                Some(te) => resolve(self.ro.refined, te),
+                None => TUnit,
+            }
+            let mut params: List[ir.Var] = []
+            for i in 0..<d.params.len() {
+                let p = d.params[i]
+                params.push(ir.Var { id: i + 1, name: p.name, ty: resolve(self.ro.refined, p.ty), by_ref: p.mutable })
+            }
+            self.externs.push(ir.Fn { fname: c, params, captures: [], is_closure: false, borrowed: [], ret, body: [] })
+            c
+        },
         None => {
             let c = if targs.is_empty() { c_name(name) } else { self.instance_name(c_name(name), key) }
             self.instances[key] = c
@@ -2903,6 +2945,15 @@ fn lower_fn(mut self: Lx, job: Job) -> ir.Fn {
 // returned them) in the IR. With `tests`, the program is its tests and
 // benchmarks instead of `main`.
 pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item], cx: env.Cx, st: env.State, tests: Bool, lines: Bool, profile: Bool = false) -> (ir.Program, Ro) {
+    let (p, ro, _) = lower_unit(checked_prelude, user_items, cx, st, tests, lines, profile, None)
+    (p, ro)
+}
+
+// The program, or with `unit` one unit of a development build: that
+// module's functions with no type parameters, and the instances and
+// prelude functions they use, with the other units' functions it calls
+// (the third result).
+pub fn lower_unit(checked_prelude: List[ast.Item], user_items: List[ast.Item], cx: env.Cx, st: env.State, tests: Bool, lines: Bool, profile: Bool, unit: Option[Str]) -> (ir.Program, Ro, List[ir.Fn]) {
     let mut fns: Map[Str, ast.FnDecl] = map()
     let mut structs: Map[Str, ast.StructDecl] = map()
     let mut enums: Map[Str, ast.EnumDecl] = map()
@@ -2942,7 +2993,16 @@ pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item]
         }
     }
     let ro = Ro { lines, profile, fns, structs, enums, ctors, types: st.types, insts: st.insts, defaults: st.defaults, nested: st.nested, subst: st.subst, ifaces: cx.ifaces, iface_gen: cx.iface_gen, refined, refines }
-    let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", used: map(), vars: 0, guards: 0, cur: new_frame([], TUnit), parents: [], pure_fns: [] }
+    let mut prelude_fns: Map[Str, Bool] = map()
+    for i in checked_prelude {
+        match i {
+            IFn(d) => {
+                prelude_fns[d.name] = true
+            },
+            _ => {},
+        }
+    }
+    let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", used: map(), vars: 0, guards: 0, cur: new_frame([], TUnit), parents: [], pure_fns: [], unit, prelude_fns, externs: [] }
     let field = |p: ast.Param| match p.ty.desc {
         TyName("Fs", _) => "fs",
         TyName("Rand", _) => "rand",
@@ -2972,9 +3032,20 @@ pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item]
     }
     let main_decl = if tests { None } else { lx.ro.fns.get("main") }
     let mut main = ""
-    if main_decl.is_some() {
+    if main_decl.is_some() && lx.mine("main") {
         let c = lx.instance("main", [])
         main = c
+    }
+    // a unit: each of its functions with no type parameters, as written
+    if unit.is_some() {
+        for i in user_items {
+            match i {
+                IFn(d) if d.generics.is_empty() && d.test.is_none() && d.foreign.is_none() && lx.mine(d.name) && !lx.prelude_fns.contains(d.name) && d.name != "main" => {
+                    let _ = lx.instance(d.name, [])
+                },
+                _ => {},
+            }
+        }
     }
     while lx.next_job < lx.queue.len() {
         let job = lx.queue[lx.next_job]
@@ -3013,5 +3084,5 @@ pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item]
         Some(d) => !d.params.is_empty(),
         None => false,
     }
-    (ir.Program { fns: lx.out, main, main_takes_root: takes_root, main_ret, tests: test_names, benches: bench_names, types: lx.ro.subst }, lx.ro)
+    (ir.Program { fns: lx.out, main, main_takes_root: takes_root, main_ret, tests: test_names, benches: bench_names, types: lx.ro.subst }, lx.ro, lx.externs)
 }

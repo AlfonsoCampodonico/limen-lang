@@ -1807,6 +1807,7 @@ let lower_program ?(tests = false) (user_items : item list) : I.program * gctx =
     | [] -> ()
   in
   drain ();
-  let main_ret = match main_decl with Some { fn_ret = Some te; _ } -> resolve [] te | _ -> TUnit in
+  (* a unit without `main` names nothing of it (as the compiler in Limen) *)
+  let main_ret = match main_decl with Some { fn_ret = Some te; _ } when main <> "" -> resolve [] te | _ -> TUnit in
   let takes_root = match main_decl with Some d -> d.fn_params <> [] | None -> false in
   ({ I.fns = List.rev g.out; main; main_takes_root = takes_root; main_ret; tests = test_names; benches = bench_names }, g)
