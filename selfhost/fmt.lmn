@@ -1106,6 +1106,10 @@ fn stmt(mut self: F, ind: Int, s: ast.Stmt) {
             self.expr(ind, r)
         },
         SExpr(e) => self.expr(ind, e),
+        SYield(e) => {
+            self.add("yield ")
+            self.expr(ind, e)
+        },
         SReturn(None) => self.add("return"),
         SReturn(Some(e)) => {
             self.add("return ")
@@ -1742,7 +1746,10 @@ pub fn format(file: Str, src: Str, mark: Bool = false) -> Result[Str, Str] {
     for u in f.uses {
         c.leading(0, prev, u.span.lo)
         c.new_line(0)
-        c.add("use " + u.path + (match u.alias { Some(a) => " as " + a, None => "" }))
+        c.add("use " + u.path + (match u.alias {
+            Some(a) => " as " + a,
+            None => "",
+        }))
         c.trailing(u.span.hi)
         prev = u.span.hi
     }

@@ -718,6 +718,7 @@ and stmt c ind s =
     add c " ";
     block c ind b
   | SBreak -> add c "break"
+  | SYield e -> add c "yield "; expr c ind e
   | SContinue -> add c "continue"
   | SLabelled (l, _, s) -> add c (l ^ ": "); stmt c ind s
   | SBreakTo (l, _) -> add c ("break " ^ l)

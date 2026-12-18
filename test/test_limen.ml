@@ -88,6 +88,22 @@ let put_file path text =
     Unix.rename tmp path
   end
 
+(* Incremental checking (the language server's) says what a full check
+   says: the program loaded twice, checked into one cache, the second time
+   with every body put back from the first check instead of checked. *)
+let incremental_same name file src =
+  match Modules.load file src with
+  | [], _ -> ()
+  | items, _ ->
+    let c = Check.cache () in
+    let _, first, _ = Check.check_incremental c items in
+    let again, _ = Modules.load file src in
+    let _, second, _ = Check.check_incremental c again in
+    let shown ds = String.concat "; " (List.map (fun (d : Diag.t) -> sprintf "%s %s:%d %s" d.code d.span.file d.span.lo d.message) ds) in
+    let fns = List.exists (function Ast.IFn { fn_foreign = None; _ } -> true | _ -> false) items in
+    ok ("incremental-" ^ name) (first = second && (c.reused > 0 || not fns))
+      (sprintf "%d modules reused\nfirst: %s\nagain: %s" c.reused (shown first) (shown second))
+
 (* [modules]: other files (name, source) written next to the program, for `use`. *)
 let compile ?(modules = []) name src =
   let file = name ^ ".lmn" in
@@ -112,7 +128,9 @@ let compile ?(modules = []) name src =
   | _ -> (
     dump name src true;
     check_fmt name src ();
-    Modules.load_and_check file src)
+    let r = Modules.load_and_check file src in
+    incremental_same name file src;
+    r)
 
 (* [s] with every [a] in it replaced by [b]. *)
 let replace_sub s a b = if a = "" then s else String.concat b (Array.to_list (Core.split s a))
@@ -5463,7 +5481,27 @@ fn main(root: Root) {
    let p3 = published (chg uuri util_src) in
    ok "lsp-publish-dependents"
      (List.assoc_opt uuri p2 = Some [] && (match List.assoc_opt muri p2 with Some (_ :: _) -> true | _ -> false) && List.assoc_opt muri p3 = Some [])
-     (show p2 ^ " | " ^ show p3));
+     (show p2 ^ " | " ^ show p3);
+   (* a change to main's body checks main's bodies again, and only them:
+      util's are put back, as are the standard library's *)
+   ignore (chg muri main_src);
+   let reused = Lsp.checks.reused and rechecked = Lsp.checks.rechecked in
+   let p4 = published (chg muri (replace_sub main_src "util.twice(2)" "util.twice(3)")) in
+   ok "lsp-incremental-body"
+     (Lsp.checks.rechecked - rechecked = 1 && Lsp.checks.reused - reused >= 1 && List.assoc_opt muri p4 = Some [])
+     (sprintf "%d rechecked, %d reused: %s" (Lsp.checks.rechecked - rechecked) (Lsp.checks.reused - reused) (show p4));
+   (* an error in main's body is found, and gone when it is put right *)
+   let p5 = published (chg muri (replace_sub main_src "util.twice(2)" "util.twice(true)")) in
+   let p6 = published (chg muri main_src) in
+   ok "lsp-incremental-error"
+     ((match List.assoc_opt muri p5 with Some (_ :: _) -> true | _ -> false) && List.assoc_opt muri p6 = Some [])
+     (show p5 ^ " | " ^ show p6);
+   (* a change to util's declarations checks main's bodies again *)
+   let rechecked = Lsp.checks.rechecked in
+   let p7 = published (chg uuri "pub fn twice(n: Int) -> Str {\n    \"{n * 2}\"\n}\n") in
+   ok "lsp-incremental-declaration"
+     (Lsp.checks.rechecked - rechecked >= 2 && List.assoc_opt uuri p7 = Some [])
+     (sprintf "%d rechecked: %s" (Lsp.checks.rechecked - rechecked) (show p7)));
   let kl, kc = mut_pos "k)" 0 in
   let mut_actions =
     result
@@ -17480,6 +17518,32 @@ fn main(root: Root) {
     "[1.0, 7.0, 4.0, 1.5, 9.0, 0.5] [Sq { s: 4.0 }, C { r: 9.0 }] [16.0, 9.0]\n";
   errs "dyn-branch-not-satisfied" (dshape ^ "fn main() {\n    let s: dyn Shape = if true { C { r: 1.0 } } else { Bad { n: 1 } }\n}\n") [ "E0111" ];
   errs "if-branches-still-agree" "fn main() {\n    let x = if true { 1 } else { \"a\" }\n}\n" [ "E0201" ];
+
+  (* ---------- generators and iterators ---------- *)
+  out "generators" (example "generators.lmn")
+    "[1, 2, 3, 4]\n[0, 9, 36, 81]\n[(\"a\", 0), (\"b\", 1), (\"c\", 2)]\nn 0\nn 1\nn 2\nSome(0) Some(1) Some(2) Some(1)\n";
+  (* the lazy adapters run each closure only for the values pulled, and in
+     order; `take` never pulls past its count *)
+  out "iter-lazy-order"
+    (main_wrap
+       "    let mut log: List[Str] = []\n    let mut src = [1, 2, 3, 4, 5].iter().map(|x| x * 10)\n    let firsts = src.take(2).to_list()\n    out.print(\"{firsts} {src.next()}\")\n    for x in [1, 2, 3].iter().filter(|x| x != 2) {\n        log.push(\"{x}\")\n    }\n    out.print(log.join(\",\"))")
+    "[10, 20] Some(10)\n1,3\n";
+  (* owned values (strings, lists, structs) live across a `yield` and are
+     freed when the generator ends early or is dropped *)
+  out "generator-owned-state"
+    "struct P {\n    name: Str,\n    tags: List[Str],\n}\n\nfn people(n: Int) -> Iter[P] {\n    let mut tags: List[Str] = []\n    for i in 0..<n {\n        let name = \"p{i}\"\n        tags.push(name)\n        yield P { name: name.to_upper(), tags }\n    }\n}\n\nfn words(s: Str) -> Iter[Str] {\n    for w in s.split(\" \") {\n        if w == \"stop\" {\n            return\n        }\n        yield w\n    }\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    for p in people(3) {\n        out.print(\"{p.name} {p.tags}\")\n    }\n    let mut g = people(5)\n    let _ = g.next()\n    out.print(\"{words(\"a b stop c\").to_list()} {words(\"x\").to_list()}\")\n}\n"
+    "P0 [\"p0\"]\nP1 [\"p0\", \"p1\"]\nP2 [\"p0\", \"p1\", \"p2\"]\n[\"a\", \"b\"] [\"x\"]\n";
+  (* Map and Set read the same way, and a generator can take any argument *)
+  out "iter-collections"
+    "use collections\n\nfn evens(xs: List[Int]) -> Iter[Int] {\n    for x in xs {\n        if x % 2 == 0 {\n            yield x\n        }\n    }\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    let mut m: Map[Str, Int] = map()\n    m[\"x\"] = 1\n    m[\"y\"] = 2\n    for (k, v) in m.iter() {\n        out.print(\"{k}={v}\")\n    }\n    let s = collections.set_of([3, 1, 3, 2])\n    out.print(\"{s.iter().map(|x| x + 1).to_list()} {evens([1, 2, 3, 4]).zip(s.iter()).to_list()}\")\n}\n"
+    "x=1\ny=2\n[4, 2, 3] [(2, 3), (4, 1)]\n";
+  errs "yield-not-iter" "fn f() -> Int {\n    yield 1\n    2\n}\n\nfn main() {}\n" [ "E0134" ];
+  errs "yield-in-closure" "fn f() -> Iter[Int] {\n    let g = || {\n        yield 1\n    }\n    yield 2\n}\n\nfn main() {}\n" [ "E0134" ];
+  errs "yield-wrong-type" "fn f() -> Iter[Int] {\n    yield \"a\"\n}\n\nfn main() {}\n" [ "E0201" ];
+  errs "yield-return-value" "fn f() -> Iter[Int] {\n    yield 1\n    return 2\n}\n\nfn main() {}\n" [ "E0134" ];
+  errs "yield-mut-param" "fn f(mut xs: List[Int]) -> Iter[Int] {\n    xs.push(1)\n    yield 1\n}\n\nfn main() {}\n" [ "E0134" ];
+  errs "yield-after-defer" "fn f(root: Root) -> Iter[Int] {\n    defer {\n        root.stdout.print(\"x\")\n    }\n    yield 1\n}\n\nfn main() {}\n" [ "E0134" ];
+  errs "for-not-iterable" "fn main() {\n    for x in 3 {\n    }\n}\n" [ "E0201" ];
 
   (* ---------- the Error interface and `?` into `dyn Error` ---------- *)
   let perr = "struct ParseError {\n    line: Int,\n}\n\nfn message(self: ParseError) -> Str {\n    \"bad line {self.line}\"\n}\n\n" in

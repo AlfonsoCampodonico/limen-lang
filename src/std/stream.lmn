@@ -7,6 +7,14 @@
 //   let errors = stream.fold_lines(root.fs, "app.log", 0, |n, line| if line.contains("ERROR") { n + 1 } else { n })?
 //   let rows = stream.fold_gzip_lines(root.fs, "big.log.gz", [], |acc, line| ...)?
 //
+// `chunks` and `lines` hand out the same pieces as an `Iter`, read only as
+// the loop asks for them, so a `for` can stop early or a `take` can stop
+// it:
+//
+//   for line in stream.lines(root.fs, "app.log").take(10) {
+//       out.print(line?)
+//   }
+//
 // The file is read with `fs.read_at`, so nothing stays open between
 // pieces. Lines end at `\n`, and a `\r` before it is dropped; a last line
 // without a newline counts too. A gzipped file is decompressed as it is
@@ -29,6 +37,54 @@ pub fn fold_chunks[T](fs: Fs, path: Str, init: T, f: fn(T, Bytes) -> T, size: In
         at = at + chunk.len()
     }
     Ok(acc)
+}
+
+// Every chunk of `path`, as an `Iter`: each `Ok`, or one `Err`, the last.
+pub fn chunks(fs: Fs, path: Str, size: Int = 65536) -> Iter[Result[Bytes, IoError]] {
+    if size < 1 {
+        yield Err(Failed("stream: a chunk size of at least 1, not {size}"))
+        return
+    }
+    let mut at = 0
+    while true {
+        match fs.read_at(path, at, size) {
+            Ok(chunk) => {
+                if chunk.is_empty() {
+                    return
+                }
+                at = at + chunk.len()
+                yield Ok(chunk)
+            },
+            Err(e) => {
+                yield Err(e)
+                return
+            },
+        }
+    }
+}
+
+// Every line of `path`, as an `Iter`: each `Ok`, or one `Err`, the last.
+pub fn lines(fs: Fs, path: Str) -> Iter[Result[Str, IoError]] {
+    let mut rest = ""
+    for piece in chunks(fs, path) {
+        match piece {
+            Ok(chunk) => {
+                let parts = (rest + chunk.to_str()).split("\n")
+                // every part but the last ended with a newline
+                for line in parts.take(parts.len() - 1) {
+                    yield Ok(trim_cr(line))
+                }
+                rest = parts.last() ?? ""
+            },
+            Err(e) => {
+                yield Err(e)
+                return
+            },
+        }
+    }
+    if rest != "" {
+        yield Ok(trim_cr(rest))
+    }
 }
 
 // Every line of `path`.

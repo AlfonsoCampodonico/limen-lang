@@ -942,57 +942,61 @@ pub fn block(mut st: State, cx: Context, locals: List[Str], b: ast.Block) -> ast
 // A statement renamed, with the names in scope after it in `inner`;
 // `label` is the label written before a loop.
 fn stmt(mut st: State, cx: Context, mut inner: List[Str], label: Option[(Str, ast.Span)], s: ast.Stmt) -> ast.StmtDesc {
-        match s.desc {
-            SLet(m, n, span, t, x) => {
-                let x = expr(mut st, cx, inner, x)
-                inner = [n] + inner
-                let t = opt_ty(mut st, cx, t)
-                SLet(m, n, span, t, x)
-            },
-            SAssign(a, b) => {
-                let b = expr(mut st, cx, inner, b)
-                let a = expr(mut st, cx, inner, a)
-                SAssign(a, b)
-            },
-            SExpr(x) => {
-                let x = expr(mut st, cx, inner, x)
-                SExpr(x)
-            },
-            SReturn(x) => {
-                let x = opt_expr(mut st, cx, inner, x)
-                SReturn(x)
-            },
-            SWhile(c, body) => {
-                st.enter_loop(label)
-                let body = block(mut st, cx, inner, body)
-                let lp = st.leave_loop()
-                let c = expr(mut st, cx, inner, c)
-                after_loop(mut st, lp, label, s.span, SWhile(c, body))
-            },
-            SFor(n, span, items, body) => {
-                st.enter_loop(label)
-                let body = block(mut st, cx, [n] + inner, body)
-                let lp = st.leave_loop()
-                let items = expr(mut st, cx, inner, items)
-                after_loop(mut st, lp, label, s.span, SFor(n, span, items, body))
-            },
-            SLabelled(l, lsp, loop) => {
-                if st.loops.any(|lp| labelled(lp, l)) {
-                    st.fail(diag.error("E0208", lsp, "a loop around this one is already labelled `{l}`").note("give this loop a label of its own"))
-                }
-                stmt(mut st, cx, mut inner, Some((l, lsp)), loop)
-            },
-            SBreakTo(l, lsp) => jump(mut st, true, l, lsp, s.span),
-            SContinueTo(l, lsp) => jump(mut st, false, l, lsp, s.span),
-            SDefer(body) => {
-                let saved = st.no_loops()
-                let body = block(mut st, cx, inner, body)
-                st.loops = saved
-                SDefer(body)
-            },
-            // the others are expanded already
-            SBreak | SContinue | SLetPat(..) | SForPat(..) | SLetElse(..) | SWhileLet(..) => s.desc,
-        }
+    match s.desc {
+        SLet(m, n, span, t, x) => {
+            let x = expr(mut st, cx, inner, x)
+            inner = [n] + inner
+            let t = opt_ty(mut st, cx, t)
+            SLet(m, n, span, t, x)
+        },
+        SAssign(a, b) => {
+            let b = expr(mut st, cx, inner, b)
+            let a = expr(mut st, cx, inner, a)
+            SAssign(a, b)
+        },
+        SExpr(x) => {
+            let x = expr(mut st, cx, inner, x)
+            SExpr(x)
+        },
+        SYield(x) => {
+            let x = expr(mut st, cx, inner, x)
+            SYield(x)
+        },
+        SReturn(x) => {
+            let x = opt_expr(mut st, cx, inner, x)
+            SReturn(x)
+        },
+        SWhile(c, body) => {
+            st.enter_loop(label)
+            let body = block(mut st, cx, inner, body)
+            let lp = st.leave_loop()
+            let c = expr(mut st, cx, inner, c)
+            after_loop(mut st, lp, label, s.span, SWhile(c, body))
+        },
+        SFor(n, span, items, body) => {
+            st.enter_loop(label)
+            let body = block(mut st, cx, [n] + inner, body)
+            let lp = st.leave_loop()
+            let items = expr(mut st, cx, inner, items)
+            after_loop(mut st, lp, label, s.span, SFor(n, span, items, body))
+        },
+        SLabelled(l, lsp, loop) => {
+            if st.loops.any(|lp| labelled(lp, l)) {
+                st.fail(diag.error("E0208", lsp, "a loop around this one is already labelled `{l}`").note("give this loop a label of its own"))
+            }
+            stmt(mut st, cx, mut inner, Some((l, lsp)), loop)
+        },
+        SBreakTo(l, lsp) => jump(mut st, true, l, lsp, s.span),
+        SContinueTo(l, lsp) => jump(mut st, false, l, lsp, s.span),
+        SDefer(body) => {
+            let saved = st.no_loops()
+            let body = block(mut st, cx, inner, body)
+            st.loops = saved
+            SDefer(body)
+        },
+        // the others are expanded already
+        SBreak | SContinue | SLetPat(..) | SForPat(..) | SLetElse(..) | SWhileLet(..) => s.desc,
+    }
 }
 
 // `break outer` and `continue outer` become plain jumps here. A jump to

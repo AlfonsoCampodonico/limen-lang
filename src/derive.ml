@@ -1204,7 +1204,7 @@ and iter_block f (b : block) =
   List.iter
     (fun s ->
       match s.sdesc with
-      | SLet (_, _, _, _, e) | SExpr e -> iter_expr f e
+      | SLet (_, _, _, _, e) | SExpr e | SYield e -> iter_expr f e
       | SAssign (a, b) -> iter_expr f a; iter_expr f b
       | SReturn e -> Option.iter (iter_expr f) e
       | SWhile (c, b) -> iter_expr f c; iter_block f b

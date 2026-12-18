@@ -299,6 +299,9 @@ pub enum StmtDesc {
     // `continue outer`; expanded likewise
     SContinueTo(Str, Span),
     SDefer(Block),
+    // `yield e`: hand out the next value of a generator (a function
+    // returning `Iter[T]`)
+    SYield(Expr),
 }
 
 // ---------- items ----------
