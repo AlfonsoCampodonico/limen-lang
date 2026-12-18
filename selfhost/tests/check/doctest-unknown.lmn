@@ -1,0 +1,4 @@
+// ```
+// assert(missing == 1)
+// ```
+fn main() {}

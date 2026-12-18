@@ -357,6 +357,9 @@ pub struct FnDecl {
     // a test that takes `clock: virtual Clock`
     pub virtual: Bool,
     pub table: Option[Table],
+    // a property test, `for all (xs: List[Int], n: Int)`: its inputs, which
+    // the runner makes up; the loader writes it as a call of `prop.check`
+    pub forall: List[Param],
     pub public: Bool,
     pub bounds: List[Bound],
     pub foreign: Option[Foreign],
@@ -378,6 +381,9 @@ pub struct Field {
     pub num: Option[(Int, Span)],
     // how protobuf writes the number, the kind of `@field(n, kind)`
     pub kind: Option[Str],
+    // `@tag("a", "b")`: a library's own words for the field, which its
+    // shape carries (SPEC 4), and the attribute's span
+    pub tags: Option[(List[Str], Span)],
     pub deprecated: Option[(Str, Span)],
     // written `pub name: T`: other modules may name it (SPEC 18)
     pub public: Bool,

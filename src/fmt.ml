@@ -757,7 +757,7 @@ let after hi spans = List.fold_left (fun hi sp -> match sp with Some (sp : Span.
 let field_end (s : struct_decl) ((f, fsp, (t : ty_expr)), own) =
   after t.tspan.hi
     [ Option.map (fun (_, _, asp) -> asp) own;
-      own_attr s.st_attr_of s.st_nums f fsp; own_attr s.st_attr_of s.st_field_deprecated f fsp ]
+      own_attr s.st_attr_of s.st_nums f fsp; own_attr s.st_attr_of s.st_tags f fsp; own_attr s.st_attr_of s.st_field_deprecated f fsp ]
 
 let variant_end (e : enum_decl) v (vsp : Span.t) ts =
   after
@@ -841,6 +841,7 @@ let item c (it : item) =
       ^ (if d.fn_span.lo < String.length c.src && c.src.[d.fn_span.lo] = '`' then slice c d.fn_span else "\"" ^ escape name ^ "\"") ^ " ");
     let cap p = p.prm_name ^ ": " ^ (if d.fn_virtual && p.prm_ty.tdesc = TyName ("Clock", []) then "virtual " else "") ^ ty p.prm_ty in
     if d.fn_params <> [] then add c ("(" ^ String.concat ", " (List.map cap d.fn_params) ^ ") ");
+    if d.fn_forall <> [] then add c ("for all (" ^ String.concat ", " (List.map (fun p -> p.prm_name ^ ": " ^ ty p.prm_ty) d.fn_forall) ^ ") ");
     (match d.fn_table with
      | Some (p, cases) ->
        add c ("for " ^ pat p ^ " in ");
@@ -885,6 +886,7 @@ let item c (it : item) =
         let attrs =
           (match own with Some (_, _, asp) -> " " ^ slice c asp | None -> "")
           ^ attr (own_attr s.st_attr_of s.st_nums f fsp)
+          ^ attr (own_attr s.st_attr_of s.st_tags f fsp)
           ^ attr (own_attr s.st_attr_of s.st_field_deprecated f fsp)
         in
         add c ((if pub_field s fsp then "pub " else "") ^ (if List.mem f s.st_embeds then ty t else f ^ ": " ^ ty t) ^ attrs ^ ",");

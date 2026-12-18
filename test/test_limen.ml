@@ -88,6 +88,22 @@ let put_file path text =
     Unix.rename tmp path
   end
 
+(* Incremental checking (the language server's) says what a full check
+   says: the program loaded twice, checked into one cache, the second time
+   with every body put back from the first check instead of checked. *)
+let incremental_same name file src =
+  match Modules.load file src with
+  | [], _ -> ()
+  | items, _ ->
+    let c = Check.cache () in
+    let _, first, _ = Check.check_incremental c items in
+    let again, _ = Modules.load file src in
+    let _, second, _ = Check.check_incremental c again in
+    let shown ds = String.concat "; " (List.map (fun (d : Diag.t) -> sprintf "%s %s:%d %s" d.code d.span.file d.span.lo d.message) ds) in
+    let fns = List.exists (function Ast.IFn { fn_foreign = None; _ } -> true | _ -> false) items in
+    ok ("incremental-" ^ name) (first = second && (c.reused > 0 || not fns))
+      (sprintf "%d modules reused\nfirst: %s\nagain: %s" c.reused (shown first) (shown second))
+
 (* [modules]: other files (name, source) written next to the program, for `use`. *)
 let compile ?(modules = []) name src =
   let file = name ^ ".lmn" in
@@ -112,7 +128,9 @@ let compile ?(modules = []) name src =
   | _ -> (
     dump name src true;
     check_fmt name src ();
-    Modules.load_and_check file src)
+    let r = Modules.load_and_check file src in
+    incremental_same name file src;
+    r)
 
 (* [s] with every [a] in it replaced by [b]. *)
 let replace_sub s a b = if a = "" then s else String.concat b (Array.to_list (Core.split s a))
@@ -5001,6 +5019,115 @@ bench "boom" {
     let code, o, e = cli [ "test"; use ] in
     ok "k8s-package-use" (code = 0 && String.ends_with ~suffix:"11 tests, 0 failed" (String.concat "" [ untimed (String.trim o) ])) (o ^ e)
   end;
+  (* `check` and `test` with no FILE: every file under limen.toml, a file
+     with no `main` in a subdirectory loaded as the package's module *)
+  if selected "cli-prop" then begin
+    let dir = Filename.concat tmpdir "prop" in
+    let contains s sub = Interp_util.find_sub s sub 0 <> None in
+    ignore (Sys.command (sprintf "mkdir -p %s" (Filename.quote dir)));
+    let run name text args =
+      let f = Filename.concat dir name in
+      Out_channel.with_open_bin f (fun oc -> output_string oc text);
+      let o = Filename.concat dir "out" and e = Filename.concat dir "err" in
+      let code =
+        Sys.command
+          (sprintf "cd %s && LIMEN_COMPILER=ocaml %s >%s 2>%s" (Filename.quote dir)
+             (String.concat " " (List.map Filename.quote (cli_exe :: args @ [ name ]))) (Filename.quote o) (Filename.quote e))
+      in
+      (code, untimed (String.trim (read_file o)), read_file e)
+    in
+    let props =
+      "fn my_sort(xs: List[Int]) -> List[Int] {\n    xs.distinct().sort()\n}\n\n\
+       test \"reverse twice\" for all (xs: List[Int]) {\n    assert_eq(xs.reverse().reverse(), xs)\n}\n\n\
+       test \"sort keeps length\" for all (xs: List[Int]) {\n    assert_eq(my_sort(xs).len(), xs.len())\n}\n\n\
+       test \"seeded\" (rand: Rand) {\n    assert(rand.int(0, 10) < 10)\n}\n"
+    in
+    let code, o, e = run "props.lmn" props [ "test" ] in
+    ok "cli-prop-shrinks"
+      (code = 1
+      && o
+         = "ok    reverse twice\nFAIL  sort keeps length\n      property failed for xs = [0, 0] (case 24 of 100): assertion failed: 1 != 2\n      --> props.lmn:9:6\nok    seeded\n3 tests, 1 failed")
+      (o ^ e);
+    let code, o2, e = run "props.lmn" props [ "test"; "--seed"; "5" ] in
+    ok "cli-prop-seed" (code = 1 && o2 <> o && String.length o2 > 0) (o2 ^ e);
+    let code, _, e = run "props.lmn" props [ "test"; "--seed" ] in
+    ok "cli-prop-seed-value" (code = 2 && contains e "--bench-time, --run and --seed need a value") e;
+    let code, _, e = run "bench.lmn" "bench \"b\" for all (x: Int) {\n    x\n}\n" [ "check" ] in
+    ok "cli-prop-bench" (code = 1 && contains e "a bench cannot be a property test") e;
+    let code, _, e = run "untyped.lmn" "test \"t\" for all (x) {\n}\n" [ "check" ] in
+    ok "cli-prop-untyped" (code = 1 && contains e "E0008" && contains e "input `x` needs a type") e;
+    let code, _, e = run "noshape.lmn" "struct P {\n    x: Int,\n}\n\ntest \"t\" for all (p: P) {\n    assert(p.x == p.x)\n}\n" [ "check" ] in
+    ok "cli-prop-no-shape" (code = 1 && contains e "noshape.lmn:5:") e;
+    let fmt_in = "test \"t\" (clock: Clock) for all (a: Int, b: Str) {\n    assert(a == a && b == b)\n}\n" in
+    let code, o, e = run "fmt.lmn" fmt_in [ "fmt"; "--check" ] in
+    ok "cli-prop-fmt" (code = 0) (o ^ e);
+    (* examples in comments *)
+    let doc =
+      "// Joins the parts with `sep`:\n//\n// ```\n// assert_eq(join([\"a\", \"b\"], \"-\"), \"a-b\")\n// ```\n//\n\
+       // ```limen\n// assert_eq(join([\"a\"], \"-\"), \"a-\")\n// ```\n//\n// ```sh\n// not limen\n// ```\n\
+       pub fn join(parts: List[Str], sep: Str) -> Str {\n    parts.join(sep)\n}\n"
+    in
+    let code, o, e = run "doc.lmn" doc [ "test" ] in
+    ok "cli-doctest"
+      (code = 1 && o = "ok    example: join\nFAIL  example: join 2\n      assertion failed: \"a\" != \"a-\"\n      --> doc.lmn:8:4\n2 tests, 1 failed")
+      (o ^ e);
+    let code, _, e = run "open.lmn" "// ```\n// assert(true)\n\nfn main() {}\n" [ "check" ] in
+    ok "cli-doctest-open" (code = 1 && contains e "this example in a comment is not closed" && contains e "open.lmn:1:4") e;
+    let code, _, e = run "where.lmn" "// ```\n// assert(missing)\n// ```\nfn main() {}\n" [ "check" ] in
+    ok "cli-doctest-where" (code = 1 && contains e "where.lmn:2:11") e;
+    let code, o, e = run "doc.lmn" doc [ "doc"; "--html" ] in
+    ok "cli-doctest-html" (code = 0 && contains o "<pre><code>assert_eq(join([&quot;a&quot;, &quot;b&quot;], &quot;-&quot;), &quot;a-b&quot;)</code></pre>") (o ^ e)
+  end;
+  if selected "cli-project" then begin
+    let dir = Filename.concat tmpdir "project" in
+    let write rel text =
+      let p = Filename.concat dir rel in
+      ignore (Sys.command (sprintf "mkdir -p %s" (Filename.quote (Filename.dirname p))));
+      Out_channel.with_open_bin p (fun oc -> output_string oc text)
+    in
+    write "limen.toml" "[package]\nname = \"project\"\n";
+    write "main.lmn" "use util/strings\n\nfn main(root: Root) {\n    root.stdout.print(strings.shout(\"hi\"))\n}\n\ntest \"main\" {\n    assert_eq(strings.shout(\"a\"), \"A!\")\n}\n";
+    write "util/strings.lmn" "use util/more\n\npub fn shout(s: Str) -> Str {\n    more.bang(s.to_upper())\n}\n\ntest \"shout\" {\n    assert_eq(shout(\"b\"), \"B!\")\n}\n";
+    write "util/more.lmn" "pub fn bang(s: Str) -> Str {\n    s + \"!\"\n}\n\ntest \"bang\" {\n    assert_eq(bang(\"c\"), \"c!\")\n}\n";
+    (* another package, and a hidden directory: left out *)
+    write "vendor/other/limen.toml" "[package]\nname = \"other\"\n";
+    write "vendor/other/bad.lmn" "fn f() -> Int { \"no\" }\n";
+    write ".cache/bad.lmn" "fn f() -> Int { \"no\" }\n";
+    let in_dir sub args =
+      let o = Filename.concat tmpdir "project.out" and e = Filename.concat tmpdir "project.err" in
+      let code =
+        Sys.command
+          (sprintf "cd %s && LIMEN_COMPILER=ocaml %s >%s 2>%s" (Filename.quote (Filename.concat dir sub))
+             (String.concat " " (List.map Filename.quote (cli_exe :: args))) (Filename.quote o) (Filename.quote e))
+      in
+      (code, read_file o, read_file e)
+    in
+    let code, o, e = in_dir "" [ "check" ] in
+    ok "cli-project-check" (code = 0 && o = "ok (3 files)\n") (o ^ e);
+    let code, o, e = in_dir "util" [ "check" ] in
+    ok "cli-project-check-below" (code = 0 && o = "ok (3 files)\n") (o ^ e);
+    let code, o, e = in_dir "util" [ "check"; "strings.lmn" ] in
+    ok "cli-project-module-alone" (code = 0 && o = "ok\n") (o ^ e);
+    let code, o, e = in_dir "" [ "test" ] in
+    ok "cli-project-test"
+      (code = 0
+      && untimed (String.trim o)
+         = "ok    main.lmn: main\nok    util/more.lmn: bang\nok    util/strings.lmn: shout\n3 tests in 3 files, 0 failed")
+      (o ^ e);
+    let code, o, e = in_dir "util" [ "test"; "--run"; "ba"; "--json" ] in
+    let j = try Json.parse o with Json.Error _ -> Json.Null in
+    let files = match Json.member "tests" j with Json.List ts -> List.map (fun t -> Json.to_str (Json.member "file" t)) ts | _ -> [] in
+    ok "cli-project-test-json" (code = 0 && files = [ "../util/more.lmn" ] && Json.member "errors" j = Json.List []) (o ^ e);
+    write "util/broken.lmn" "fn f() -> Int {\n    \"no\"\n}\n";
+    let code, o, e = in_dir "" [ "check" ] in
+    ok "cli-project-check-error" (code = 1 && o = "" && String.ends_with ~suffix:"1 error in 1 of 4 files\n" e) (o ^ e);
+    let code, o, e = in_dir "" [ "test" ] in
+    ok "cli-project-test-error"
+      (code = 1 && Interp_util.find_sub o "FAIL  util/broken.lmn\n      1 error\n" 0 <> None && String.ends_with ~suffix:"3 tests in 4 files, 1 failed" (untimed (String.trim o)))
+      (o ^ e);
+    let code, _, e = in_dir ".." [ "test" ] in
+    ok "cli-project-none" (code = 2 && Interp_util.find_sub e "limen.toml in this directory or above it" 0 <> None) e
+  end;
   let code, o, _ = cli [ "test"; table_file; "--json"; "--run"; "one name" ] in
   let j = try Json.parse o with Json.Error _ -> Json.Null in
   let names = match Json.member "tests" j with Json.List ts -> List.map (fun t -> Json.to_str (Json.member "name" t)) ts | _ -> [] in
@@ -5449,7 +5576,27 @@ fn main(root: Root) {
    let p3 = published (chg uuri util_src) in
    ok "lsp-publish-dependents"
      (List.assoc_opt uuri p2 = Some [] && (match List.assoc_opt muri p2 with Some (_ :: _) -> true | _ -> false) && List.assoc_opt muri p3 = Some [])
-     (show p2 ^ " | " ^ show p3));
+     (show p2 ^ " | " ^ show p3);
+   (* a change to main's body checks main's bodies again, and only them:
+      util's are put back, as are the standard library's *)
+   ignore (chg muri main_src);
+   let reused = Lsp.checks.reused and rechecked = Lsp.checks.rechecked in
+   let p4 = published (chg muri (replace_sub main_src "util.twice(2)" "util.twice(3)")) in
+   ok "lsp-incremental-body"
+     (Lsp.checks.rechecked - rechecked = 1 && Lsp.checks.reused - reused >= 1 && List.assoc_opt muri p4 = Some [])
+     (sprintf "%d rechecked, %d reused: %s" (Lsp.checks.rechecked - rechecked) (Lsp.checks.reused - reused) (show p4));
+   (* an error in main's body is found, and gone when it is put right *)
+   let p5 = published (chg muri (replace_sub main_src "util.twice(2)" "util.twice(true)")) in
+   let p6 = published (chg muri main_src) in
+   ok "lsp-incremental-error"
+     ((match List.assoc_opt muri p5 with Some (_ :: _) -> true | _ -> false) && List.assoc_opt muri p6 = Some [])
+     (show p5 ^ " | " ^ show p6);
+   (* a change to util's declarations checks main's bodies again *)
+   let rechecked = Lsp.checks.rechecked in
+   let p7 = published (chg uuri "pub fn twice(n: Int) -> Str {\n    \"{n * 2}\"\n}\n") in
+   ok "lsp-incremental-declaration"
+     (Lsp.checks.rechecked - rechecked >= 2 && List.assoc_opt uuri p7 = Some [])
+     (sprintf "%d rechecked: %s" (Lsp.checks.rechecked - rechecked) (show p7)));
   let kl, kc = mut_pos "k)" 0 in
   let mut_actions =
     result
@@ -23327,12 +23474,46 @@ fn shape() -> shape.Of[Pet] {
    says "derive-shape-unit" "@derive(shape)\nstruct A {\n    u: (),\n}\nfn main() {}\n" "E0132" "`()` has no shape";
    says "derive-shape-array" "@derive(shape)\nstruct A {\n    a: Array[Int, 3],\n}\nfn main() {}\n" "E0132" "field `a` has no shape";
    says "derive-shape-tuple5" "@derive(shape)\nstruct A {\n    t: (Int, Int, Int, Int, Int),\n}\nfn main() {}\n" "E0132" "field `t` has no shape";
-   says "derive-shape-self" "@derive(shape)\nstruct Tree {\n    kids: List[Tree],\n}\nfn main() {}\n" "E0132" "`@derive(shape)` on `Tree`: field `kids` holds a `Tree` again";
-   says "derive-shape-self-why" "@derive(shape)\nstruct Tree {\n    kids: List[Tree],\n}\nfn main() {}\n" "E0132" "a type that holds itself, directly or through other types, has no shape";
-   says "derive-shape-self-enum" "@derive(shape)\nstruct G[T] {\n    x: T,\n}\n\n@derive(shape)\nenum Loop {\n    End,\n    More(G[Loop]),\n}\nfn main() {}\n" "E0132" "variant `More` holds a `Loop` again";
-   errs "derive-shape-mutual" "@derive(shape)\nstruct P {\n    q: Option[Q],\n}\n\n@derive(shape)\nstruct Q {\n    p: List[P],\n}\nfn main() {}\n" [ "E0132"; "E0132" ];
+   (* a type that holds itself: `Type.Again` where the description reaches
+      it inside itself, and conversions that make the shape per level *)
+   (let rec_types =
+      "use shape\n\n@derive(shape, eq)\nstruct Tree {\n    name: Str,\n    kids: List[Tree],\n}\n\n@derive(shape, eq)\nenum Json {\n    Null,\n    Num(Float),\n    Arr(List[Json]),\n    Obj(Map[Str, Json]),\n}\n\n@derive(shape, eq)\nstruct Node[T] {\n    item: T,\n    next: Option[Node[T]],\n}\n\n@derive(shape, eq)\nstruct Dir {\n    name: Str,\n    files: List[File],\n}\n\n@derive(shape, eq)\nenum File {\n    Plain(Str),\n    Sub(Dir),\n}\n\n@derive(shape, eq)\nstruct G[T] {\n    x: T,\n}\n\n@derive(shape, eq)\nenum Loop {\n    End,\n    More(G[Loop]),\n}\n\nfn round[T](x: T, s: shape.Of[T]) -> Result[T, Str] {\n    (s.from)((s.to)(x))\n}\n\nfn describe(t: shape.Type) -> Str {\n    match t {\n        shape.Struct(n, fs) => n + \"(\" + fs.map(|f| \"{f.name}: {describe(f.ty)}\").join(\", \") + \")\",\n        shape.Enum(n, cs) => n + \"<\" + cs.map(|c| c.name + \"[\" + c.payload.map(describe).join(\", \") + \"]\").join(\" | \") + \">\",\n        shape.List(ts) => \"List[\" + ts.map(describe).join(\", \") + \"]\",\n        shape.Option(ts) => \"Option[\" + ts.map(describe).join(\", \") + \"]\",\n        shape.Map(ts) => \"Map[\" + ts.map(describe).join(\", \") + \"]\",\n        shape.Again(n) => \"^\" + n,\n        _ => shape.name(t),\n    }\n}\n\n"
+    in
+    let main body = rec_types ^ "fn main(root: Root) {\n    let out = root.stdout\n" ^ body ^ "}\n" in
+    out "derive-shape-self"
+      (main "    let t = Tree { name: \"a\", kids: [Tree { name: \"b\", kids: [] }, Tree { name: \"c\", kids: [Tree { name: \"d\", kids: [] }] }] }\n    let s: shape.Of[Tree] = shape.of()\n    out.print(describe(s.ty))\n    out.print(\"{(s.to)(t)}\")\n    out.print(\"{round(t, s) == Ok(t)} {shape.name(s.ty)}\")\n    let ls: shape.Of[List[Tree]] = shape.of()\n    out.print(describe(ls.ty))\n")
+      "Tree(name: Str, kids: List[^Tree])\nFields([Str(\"a\"), Items([Fields([Str(\"b\"), Items([])]), Fields([Str(\"c\"), Items([Fields([Str(\"d\"), Items([])])])])])])\ntrue Tree\nList[Tree(name: Str, kids: List[^Tree])]\n";
+    out "derive-shape-self-enum"
+      (main "    let j = Json.Obj(map([(\"a\", Json.Arr([Json.Num(1.0), Json.Null])), (\"b\", Json.Obj(map()))]))\n    let s: shape.Of[Json] = shape.of()\n    out.print(describe(s.ty))\n    out.print(\"{round(j, s) == Ok(j)}\")\n    let l: shape.Of[Loop] = shape.of()\n    out.print(describe(l.ty))\n    out.print(\"{round(Loop.More(G { x: Loop.More(G { x: Loop.End }) }), l)}\")\n")
+      "Json<Null[] | Num[Float] | Arr[List[^Json]] | Obj[Map[Str, ^Json]]>\ntrue\nLoop<End[] | More[G(x: ^Loop)]>\nOk(More(G { x: More(G { x: End }) }))\n";
+    out "derive-shape-self-generic"
+      (main "    let n = Node { item: \"a\", next: Some(Node { item: \"b\", next: None }) }\n    let s: shape.Of[Node[Str]] = shape.of()\n    out.print(describe(s.ty))\n    out.print(\"{round(n, s)}\")\n")
+      "Node(item: Str, next: Option[^Node])\nOk(Node { item: \"a\", next: Some(Node { item: \"b\", next: None }) })\n";
+    (* through each other: each description is whole from where it starts *)
+    out "derive-shape-mutual"
+      (main "    let d = Dir { name: \"/\", files: [File.Plain(\"x\"), File.Sub(Dir { name: \"s\", files: [] })] }\n    let ds: shape.Of[Dir] = shape.of()\n    let fs: shape.Of[File] = shape.of()\n    out.print(describe(ds.ty))\n    out.print(describe(fs.ty))\n    out.print(\"{round(d, ds) == Ok(d)} {round(File.Sub(d), fs) == Ok(File.Sub(d))}\")\n")
+      "Dir(name: Str, files: List[File<Plain[Str] | Sub[^Dir]>])\nFile<Plain[Str] | Sub[Dir(name: Str, files: List[^File])]>\ntrue true\n";
+    errs "derive-shape-self-clean" (main "") []);
+   (* E0132: one that holds itself with other type arguments *)
+   says "derive-shape-grows" "@derive(shape)\nenum Nested[T] {\n    Leaf(T),\n    More(Option[Nested[List[T]]]),\n}\nfn main() {}\n" "E0132"
+     "`@derive(shape)` on `Nested`: variant `More` holds a `Nested` with other type arguments";
+   says "derive-shape-grows-why" "@derive(shape)\nstruct N[T] {\n    n: List[N[Int]],\n}\nfn main() {}\n" "E0132" "with others, each level would be a type of its own";
    (* one broken shape is reported where it is, not again where it is used *)
-   errs "derive-shape-once" "@derive(shape)\nstruct Tree {\n    kids: List[Tree],\n}\n\n@derive(shape)\nstruct A {\n    f: Fs,\n}\n\n@derive(shape)\nstruct O {\n    t: Tree,\n    a: A,\n}\nfn main() {}\n" [ "E0132"; "E0132" ];
+   errs "derive-shape-once" "@derive(shape)\nstruct Tree[T] {\n    kids: List[Tree[Option[T]]],\n}\n\n@derive(shape)\nstruct A {\n    f: Fs,\n}\n\n@derive(shape)\nstruct O {\n    t: Tree[Int],\n    a: A,\n}\nfn main() {}\n" [ "E0132"; "E0132" ];
+   (* `@tag(...)`: a library's own words for a field, carried by its shape *)
+   out "derive-shape-tags"
+     "use shape\n\n@derive(shape)\nstruct Row {\n    name: Str @key(\"full-name\") @tag(\"table.width=20\"),\n    secret: Str @tag(\"table.skip\", \"audit\"),\n    age: Int,\n}\n\nfn main(root: Root) {\n    let s: shape.Of[Row] = shape.of()\n    match s.ty {\n        shape.Struct(_, fs) => {\n            for f in fs {\n                root.stdout.print(\"{f.key} {f.tags} {shape.tag(f, \"table.skip\")} {shape.tag(f, \"table.width\")} {shape.tag(f, \"table\")}\")\n            }\n        },\n        _ => {},\n    }\n}\n"
+     "full-name [\"table.width=20\"] None Some(\"20\") None\nsecret [\"table.skip\", \"audit\"] Some(\"\") None None\nage [] None None None\n";
+   says "attr-tag-none" "struct A {\n    x: Int @tag(),\n}\nfn main() {}\n" "E0128" "`@tag` takes one or more strings";
+   says "attr-tag-empty" "struct A {\n    x: Int @tag(\"\"),\n}\nfn main() {}\n" "E0128" "a tag cannot be empty";
+   says "attr-tag-twice" "struct A {\n    x: Int @tag(\"a\", \"a\"),\n}\nfn main() {}\n" "E0128" "`@tag` gives `a` twice";
+   says "attr-tag-interp" "struct A {\n    x: Int @tag(\"a{1}\"),\n}\nfn main() {}\n" "E0128" "a tag must be a plain string";
+   says "attr-tag-int" "struct A {\n    x: Int @tag(1),\n}\nfn main() {}\n" "E0128" "`@tag` takes one or more strings";
+   says "attr-tag-given-twice" "struct A {\n    x: Int @tag(\"a\") @tag(\"b\"),\n}\nfn main() {}\n" "E0127" "`@tag` is given twice";
+   says "attr-tag-fn" "@tag(\"a\")\nfn f() {}\nfn main() {}\n" "E0126" "`@tag` goes on a struct field";
+   says "attr-tag-variant" "enum E {\n    A @tag(\"a\"),\n}\nfn main() {}\n" "E0126" "`@tag` goes on a struct field";
+   says "attr-tag-embedded" "struct U {}\nstruct A {\n    U @tag(\"a\"),\n}\nfn main() {}\n" "E0126" "give it a field name to tag it";
+   says "attr-tag-unknown" "struct A {\n    x: Int @tagg(\"a\"),\n}\nfn main() {}\n" "E0125" "did you mean `tag`?";
    (* E0133: `shape.of()` *)
    says "shape-of-unknown" "use shape\n\nfn main(root: Root) {\n    let s = shape.of()\n}\n" "E0133" "`shape.of()` needs to know the type it describes here, and it is not known yet";
    says "shape-of-param" "use shape\n\nfn gen[T](x: T) -> shape.Of[T] {\n    shape.of()\n}\nfn main() {}\n" "E0133" "it is the type parameter `T`";

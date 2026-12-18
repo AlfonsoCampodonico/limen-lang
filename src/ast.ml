@@ -215,6 +215,9 @@ and fn_decl = {
   fn_table : (pat * expr) option;
       (* a table test, `for PAT in [case, ...]` (the expression is that list): one isolated run per
          case. Expanded when modules load into one test per case, each keeping its own case here. *)
+  fn_forall : param list;
+      (* a property test, `for all (xs: List[Int], n: Int)`: its inputs, which the runner makes up.
+         Expanded when modules load into a test that calls `prop.check` (src/std/prop.lmn). *)
   fn_pub : bool;
   fn_bounds : bounds; (* type parameter -> interfaces it must satisfy *)
   fn_foreign : foreign option; (* declared in a `foreign "lib" { ... }` block; no body *)
@@ -259,6 +262,9 @@ type struct_decl = {
          the number, `sint`, `fixed`, `sfixed` or `float` *)
   st_deprecated : (string * span) option;
   st_field_deprecated : (string * (string * span)) list; (* field name -> message, attribute span *)
+  st_tags : (string * (string list * span)) list;
+      (* field name -> the strings of its `@tag(...)`, a library's own words
+         for it, which its shape carries (SPEC 4), and the attribute span *)
   st_pub : bool;
   st_pub_fields : int list;
       (* where the name of each field written `pub name: T`, or `pub User`

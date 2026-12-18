@@ -148,6 +148,179 @@ pub fn load_text(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text:
     loaded(fs, std, place, path, text, git, None)
 }
 
+// Examples in comments, run by `limen test` as tests: a block of `//`
+// lines fenced by "```" lines (bare or "```limen"; a fence naming another
+// language is left alone), checked with `assert` like any test. One above
+// an item is named for it, "example: join" ("example: join 2" for its
+// second), others "example". Each becomes a test whose body is the block,
+// parsed where it is written, so a mistake in one points into the comment.
+// Only the main file's examples are loaded, as only its tests run. As
+// src/modules.ml's `examples` does; numbered from `next`.
+fn examples(src: Str, items: List[ast.Item], mut next: Int) -> Result[List[ast.Item], diag.Diag] {
+    let bs = src.bytes()
+    let mut lines: List[(Int, Int)] = []
+    let mut start = 0
+    for (i, b) in bs.with_index() {
+        if b == 10 {
+            lines.push((start, i))
+            start = i + 1
+        }
+    }
+    if start < bs.len() {
+        lines.push((start, bs.len()))
+    }
+    let n = lines.len()
+    let mut seen: Map[Str, Int] = map()
+    let mut out: List[ast.Item] = []
+    let mut k = 0
+    while k < n {
+        let (lang, tick) = match example_fence(bs, lines[k]) {
+            Some(f) => f,
+            None => {
+                k = k + 1
+                continue
+            },
+        }
+        let mut j = k + 1
+        while j < n && comment_mark(bs, lines[j]).is_some() && example_fence(bs, lines[j]).is_none() {
+            j = j + 1
+        }
+        if j >= n || comment_mark(bs, lines[j]).is_none() {
+            return Err(diag.error("E0003", ast.Span { file: 0, lo: tick, hi: tick + 3 }, "this example in a comment is not closed").note("end it with a line of its own holding ```"))
+        }
+        if lang == "" || lang == "limen" {
+            let base = lines[k].0
+            let mut text: List[Str] = []
+            for m in k..<(j + 1) {
+                let (a, e) = lines[m]
+                let cr = e > a && bs[e - 1] == 13
+                if m == k || m == j {
+                    let t = example_fence(bs, lines[m]).map(|f| f.1) ?? a
+                    let rest = if cr { e - 1 - t - 1 } else { e - t - 1 }
+                    text.push(spaces(t - a) + (if m == k { "\{" } else { "\}" }) + spaces(rest) + (if cr { "\r" } else { "" }))
+                } else {
+                    let i = comment_mark(bs, lines[m]) ?? a
+                    text.push(spaces(i + 2 - a) + src.slice(i + 2, e))
+                }
+            }
+            let body = match parser.parse_example(src, base, text.join("\n"), 0) {
+                Ok(b) => b,
+                Err(e) => {
+                    return Err(from_parse(e))
+                },
+            }
+            let name = match example_item(bs, lines, j + 1, items) {
+                None => "example",
+                Some(s) => {
+                    let c = (seen.get(s) ?? 0) + 1
+                    seen[s] = c
+                    if c == 1 { "example: " + s } else { "example: {s} {c}" }
+                },
+            }
+            let sp = ast.Span { file: 0, lo: tick, hi: tick + 3 }
+            let d = ast.FnDecl { name: "example#{out.len() + 1}", span: sp, generics: [], params: [], ret: None, body, test: Some(name), bench: false, virtual: false, table: None, forall: [], public: false, bounds: [], foreign: None, deprecated: None, convert: None }
+            out.push(ids.item(IFn(d), mut next))
+        }
+        k = j + 1
+    }
+    Ok(out)
+}
+
+fn spaces(n: Int) -> Str {
+    let mut s: List[Str] = []
+    for _ in 0..<n {
+        s.push(" ")
+    }
+    s.join("")
+}
+
+// Where `//` starts on the line from `a` to `e`, when it is a comment line.
+fn comment_mark(bs: List[Int], line: (Int, Int)) -> Option[Int] {
+    let (a, e) = line
+    let mut i = a
+    while i + 1 < e && (bs[i] == 32 || bs[i] == 9) {
+        i = i + 1
+    }
+    if i + 1 < e && bs[i] == 47 && bs[i + 1] == 47 { Some(i) } else { None }
+}
+
+// On a comment line "// ```limen": the fence's language and where its
+// backticks start.
+fn example_fence(bs: List[Int], line: (Int, Int)) -> Option[(Str, Int)] {
+    let i = comment_mark(bs, line)?
+    let mut t = i + 2
+    while t < line.1 && (bs[t] == 32 || bs[t] == 9 || bs[t] == 13) {
+        t = t + 1
+    }
+    if t + 2 < line.1 && bs[t] == 96 && bs[t + 1] == 96 && bs[t + 2] == 96 {
+        return Some((bytes_text(bs, t + 3, line.1).trim(), t))
+    }
+    None
+}
+
+fn bytes_text(bs: List[Int], lo: Int, hi: Int) -> Str {
+    let mut l: List[Int] = []
+    for i in lo..<hi {
+        l.push(bs[i])
+    }
+    bytes(l).to_str()
+}
+
+// The item a comment ending before line `k` documents: the one on the
+// first line after it that is not a comment or an attribute.
+fn example_item(bs: List[Int], lines: List[(Int, Int)], k: Int, items: List[ast.Item]) -> Option[Str] {
+    let mut k = k
+    while k < lines.len() && (comment_mark(bs, lines[k]).is_some() || bytes_text(bs, lines[k].0, lines[k].1).trim().starts_with("@")) {
+        k = k + 1
+    }
+    if k >= lines.len() {
+        return None
+    }
+    let (a, b) = lines[k]
+    let on = |sp: ast.Span| sp.lo >= a && sp.lo <= b
+    for i in items {
+        let found = match i {
+            IFn(d) if on(d.span) => Some(d.test ?? d.name),
+            IStruct(s) if on(s.span) => Some(s.name),
+            IEnum(e) if on(e.span) => Some(e.name),
+            IIface(f) if on(f.span) => Some(f.name),
+            IType(t) if on(t.span) => Some(t.name),
+            _ => None,
+        }
+        if found.is_some() {
+            return found
+        }
+    }
+    None
+}
+
+// The main file's `use` lines, and `use prop` and `use shape` where it has
+// a property test and does not use them already: the test calls
+// `prop.check` with `shape.of()`.
+fn property_uses(f: ast.File) -> List[ast.Use] {
+    let mut span: Option[ast.Span] = None
+    for i in f.items {
+        match i {
+            IFn(d) if span.is_none() && !d.forall.is_empty() => {
+                span = Some(d.forall[0].span)
+            },
+            _ => {},
+        }
+    }
+    let mut uses = f.uses
+    match span {
+        Some(sp) => {
+            for m in ["prop", "shape"] {
+                if !f.uses.any(|u| u.name() == m) {
+                    uses.push(ast.Use { path: m, alias: None, span: sp })
+                }
+            }
+        },
+        None => {},
+    }
+    uses
+}
+
 fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer]) -> Program {
     let t0 = phases.now(tm)
     let mut files = [diag.Source { path, text }]
@@ -225,7 +398,16 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
             return { failed(files, [from_parse(e)]) with inputs: Some(inputs) }
         },
     }
-    let main = rename.new_module("", path, 0, f.items, f.uses, paths.dirname(path), "", None, false)
+    // the main file's examples in comments are tests of it
+    let mut next_id = next_id
+    let f = match examples(text, f.items, mut next_id) {
+        Ok(ex) => { f with items: f.items + ex },
+        Err(d) => {
+            return { failed(files, [d]) with inputs: Some(inputs) }
+        },
+    }
+    let (main_root, main_dir) = main_place(fs, place, path, f.items)
+    let main = rename.new_module("", path, 0, f.items, property_uses(f), main_root, main_dir, None, false)
     let start = Loading { mods: map(), resolved: map(), files, next_id, errors: [], warnings: [], warned: [], inputs, parsed: 1 }
     let loading = match visit(fs, std, setup, start, main) {
         Ok(l) => l,
@@ -337,6 +519,49 @@ fn from_parse(e: parser.ParseError) -> diag.Diag {
 
 // limen.toml next to the main file, or in the nearest directory above
 // it, as an absolute path.
+// The root and directory the main file `path` is loaded from, as the
+// OCaml loader's main_place: a file with no `main` cannot be a program,
+// only a module, so in a subdirectory of a package (a limen.toml above it,
+// not beside it) it is loaded as the package loads it, from the root, the
+// directory of that limen.toml, with `util` its directory. Otherwise the
+// main file is its own root.
+fn main_place(fs: Fs, place: disk.Place, path: Str, items: List[ast.Item]) -> (Str, Str) {
+    let d = paths.dirname(path)
+    let plain = (d, "")
+    let has_main = items.any(|i| match i {
+        IFn(f) => f.name == "main" && f.test.is_none(),
+        _ => false,
+    })
+    if has_main {
+        return plain
+    }
+    let t = match find_manifest(fs, place, path) {
+        Some(toml) => paths.dirname(toml),
+        None => {
+            return plain
+        },
+    }
+    if t == d {
+        return plain
+    }
+    // up from the file's directory to the root, one name at a time, taking
+    // the same steps on the path as written
+    let mut a = if d == "." { place.absolute(place.cwd) } else if paths.is_relative(d) { paths.concat(place.absolute(place.cwd), d) } else { d }
+    let mut written = d
+    let mut rel: List[Str] = []
+    while a != t {
+        let parent = paths.dirname(a)
+        if parent == a {
+            return plain
+        }
+        let b = paths.basename(a)
+        written = if written == "." { ".." } else if paths.basename(written) == b { paths.dirname(written) } else { paths.concat(written, "..") }
+        rel = [b] + rel
+        a = parent
+    }
+    (written, rel.join("/"))
+}
+
 pub fn find_manifest(fs: Fs, place: disk.Place, path: Str) -> Option[Str] {
     let exists = |p: Str| fs.exists(place.locate(p))
     let dir = paths.dirname(path)
@@ -623,7 +848,7 @@ fn defaults(f: ast.IfaceDecl) -> List[ast.Item] {
                 let named = |n: Str| ast.TyExpr { desc: TyName(n, []), span: m.span }
                 let this = ast.Param { name: "self", span: m.span, ty: named("Self"), default: None, mutable: f.mut_self.contains(m.name) }
                 let bound = ast.Bound { name: "Self", ifaces: [ast.TyExpr { desc: TyName(f.name, f.generics.map(named)), span: m.span }] }
-                out.push(IFn(ast.FnDecl { name: f.name + "$" + m.name, span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, virtual: false, table: None, public: f.public, bounds: [bound], foreign: None, deprecated: None, convert: None }))
+                out.push(IFn(ast.FnDecl { name: f.name + "$" + m.name, span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, virtual: false, table: None, forall: [], public: f.public, bounds: [bound], foreign: None, deprecated: None, convert: None }))
             },
             None => {},
         }
@@ -631,8 +856,92 @@ fn defaults(f: ast.IfaceDecl) -> List[ast.Item] {
     out
 }
 
+// A property test, `test "rev" (fs: Fs) for all (xs: List[Int], n: Int) { body }`,
+// becomes a test that takes the runner's seeded `rand: Rand` too (unless it
+// takes one already) and calls the standard library's `prop.check`
+// (src/std/prop.lmn): with a seed from that Rand, the inputs' names, their
+// shape (`shape.of()`; one input's type, or nested pairs `(A, (B, C))` for
+// several) and the body as a function of them. When `check` says something
+// failed, the test panics with what it said, at the test's name. `loaded`
+// makes a file with a property test use `prop` and `shape`. As
+// src/modules.ml's `property` does; the caller numbers the new expressions.
+fn property(d: ast.FnDecl) -> ast.FnDecl {
+    let sp = d.span
+    let inputs = d.forall
+    let input = "prop$input"
+    let said = "prop$failed"
+    let mut rand = ""
+    for p in d.params {
+        if rand == "" && is_rand(p.ty) {
+            rand = p.name
+        }
+    }
+    let mut params = d.params
+    if rand == "" {
+        rand = "rand"
+        params.push(ast.Param { name: rand, span: sp, ty: ast.TyExpr { desc: TyName("Rand", []), span: sp }, default: None, mutable: false })
+    }
+    let (t, pat) = nested(inputs, 0)
+    let unpack = if inputs.len() == 1 {
+        SLet(false, inputs[0].name, inputs[0].span, None, made(EVar(input), sp))
+    } else {
+        SLetPat(pat, made(EVar(input), sp))
+    }
+    let b = d.body
+    let mut stmts = [ast.Stmt { desc: unpack, span: sp }] + b.stmts
+    match b.tail {
+        Some(x) => stmts.push(ast.Stmt { desc: SExpr(x), span: x.span }),
+        None => {},
+    }
+    let body = ast.Block { stmts, tail: None, span: b.span }
+    let last = inputs[inputs.len() - 1]
+    let shape_sp = { inputs[0].span with hi: last.ty.span.hi }
+    let shl = made(EBin(Shl, made(EInt(1), sp), made(EInt(62), sp)), sp)
+    let seed = made(EMethod(made(EVar(rand), sp), "int", sp, [made(EInt(0), sp), shl]), sp)
+    let mut names: List[ast.Expr] = []
+    for p in inputs {
+        names.push(made(EStr([SPLit(p.name)]), sp))
+    }
+    let shape_of = made(EMethod(made(EVar("shape"), shape_sp), "of", shape_sp, []), shape_sp)
+    let closure = made(EClosure([ast.ClosureParam { name: input, ty: Some(t), span: sp }], made(EBlock(body), sp)), sp)
+    let check = made(EMethod(made(EVar("prop"), sp), "check", sp, [seed, made(EList(names), sp), shape_of, closure]), sp)
+    let panic = made(ECall(made(EVar("panic"), sp), [made(EVar(said), sp)]), sp)
+    let fail = ast.Block { stmts: [ast.Stmt { desc: SExpr(panic), span: sp }], tail: None, span: sp }
+    let differs = made(EBin(Ne, made(EVar(said), sp), made(EStr([]), sp)), sp)
+    let run = [ast.Stmt { desc: SLet(false, said, sp, None, check), span: sp }, ast.Stmt { desc: SExpr(made(EIf(differs, fail, None), sp)), span: sp }]
+    { d with params, forall: [], body: ast.Block { stmts: run, tail: None, span: b.span } }
+}
+
+fn is_rand(t: ast.TyExpr) -> Bool {
+    match t.desc {
+        TyName(n, args) => n == "Rand" && args.is_empty(),
+        _ => false,
+    }
+}
+
+// The inputs from the `k`th on, as one type and one pattern: one input's
+// own, or a pair of the first and the rest's.
+fn nested(inputs: List[ast.Param], k: Int) -> (ast.TyExpr, ast.Pat) {
+    let p = inputs[k]
+    let bind = ast.Pat { desc: PBind(p.name), span: p.span }
+    if k == inputs.len() - 1 {
+        return (p.ty, bind)
+    }
+    let (t, q) = nested(inputs, k + 1)
+    (ast.TyExpr { desc: TyName(ast.tuple_name(2), [p.ty, t]), span: p.span }, ast.Pat { desc: PTuple([bind, q]), span: p.span })
+}
+
+fn made(desc: ast.ExprDesc, span: ast.Span) -> ast.Expr {
+    ast.Expr { desc, span, id: 0 }
+}
+
 fn expand_table(st: rename.State, src: Str, i: ast.Item) -> (List[ast.Item], rename.State) {
     let d = match i {
+        IFn(d) if !d.forall.is_empty() && d.test.is_some() => {
+            let mut st = st
+            let copy = ids.item(IFn(property(d)), mut st.next_id)
+            return ([copy], st)
+        },
         IFn(d) => d,
         IIface(f) if !f.bodies.is_empty() => {
             return ([IIface({ f with bodies: [] })] + defaults(f), st)
