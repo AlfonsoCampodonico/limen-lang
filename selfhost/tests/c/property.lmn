@@ -1,0 +1,41 @@
+// Property tests: `for all (inputs)` on a test makes the inputs up from
+// their types, a hundred cases, and shrinks a failing one.
+@derive(shape)
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+fn my_sort(xs: List[Int]) -> List[Int] {
+    xs.distinct().sort()
+}
+
+fn main(root: Root) {
+    root.stdout.print("{my_sort([3, 1, 3])}")
+}
+
+test "reverse twice" for all (xs: List[Int]) {
+    assert_eq(xs.reverse().reverse(), xs)
+}
+
+test "sort keeps length" for all (xs: List[Int]) {
+    assert_eq(my_sort(xs).len(), xs.len())
+}
+
+test "points" for all (p: Point, n: Int, s: Str) {
+    assert(p.x + n < 100 || s.len() > 100)
+}
+
+test "options and maps" for all (o: Option[Str], m: Map[Str, Bool], f: Float, b: Bytes) {
+    assert(o.is_none() || o.is_some())
+    assert(m.len() >= 0 && f == f && b.len() >= 0)
+}
+
+test "with fs" (fs: Fs) for all (name: Str) {
+    let _ = fs
+    assert(name.len() >= 0)
+}
+
+test "seeded" (rand: Rand) {
+    assert(rand.int(0, 10) < 10)
+}

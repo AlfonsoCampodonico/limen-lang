@@ -1400,9 +1400,30 @@ let parse_item st =
       { prm_name = pn; prm_span = psp; prm_ty = parse_type st; prm_default = None; prm_mut = false }
     in
     let params = if accept_sym st "(" then comma_list st ")" test_param else [] in
+    (* a property test: `for all (xs: List[Int], n: Int)`, inputs the runner makes up *)
+    let forall =
+      if is_kw st "for" && next st = IDENT "all" && tok_at st (st.pos + 2) = SYM "(" then begin
+        let ft = advance st in
+        if kind = "bench" then raise (Diag.Fatal (Diag.make "E0003" ft.span "a bench cannot be a property test: its body is one operation, timed"));
+        skip st;
+        skip st;
+        let input st =
+          refuse_mut st "a property test's inputs cannot be `mut`";
+          let pn, psp = expect_ident st in
+          if not (is_sym st ":") then
+            raise (Diag.Fatal (Diag.make "E0008" psp (Printf.sprintf "input `%s` needs a type, for example `%s: Int`: the runner makes up values of it" pn pn)));
+          skip st;
+          { prm_name = pn; prm_span = psp; prm_ty = parse_type st; prm_default = None; prm_mut = false }
+        in
+        match comma_list st ")" input with
+        | [] -> raise (Diag.Fatal (Diag.make "E0003" ft.span "a property test names at least one input, as in `for all (xs: List[Int])`"))
+        | ps -> ps
+      end
+      else []
+    in
     (* a table test: `for (a, b, want) in [(1, 2, 3), (2, 2, 4)]`, each case run on its own *)
     let table =
-      if kind = "test" && is_kw st "for" then begin
+      if kind = "test" && forall = [] && is_kw st "for" then begin
         let ft = advance st in
         let p = parse_pat st in
         if not (irrefutable_tuple p) then
@@ -1426,7 +1447,7 @@ let parse_item st =
     (* the generated name cannot be written in source, so tests cannot be called *)
     IFn
       { fn_name = Printf.sprintf "%s#%d" kind !test_count; fn_span = s.span; fn_gen = []; fn_params = params; fn_ret = None;
-        fn_body = body; fn_test = Some name; fn_bench = kind = "bench"; fn_virtual = !virtual_clock; fn_table = table; fn_pub = false; fn_bounds = [];
+        fn_body = body; fn_test = Some name; fn_bench = kind = "bench"; fn_virtual = !virtual_clock; fn_table = table; fn_forall = forall; fn_pub = false; fn_bounds = [];
         fn_foreign = None; fn_deprecated = None; fn_convert = None }
   | KW "fn" ->
     skip st;
@@ -1436,7 +1457,7 @@ let parse_item st =
     let params = comma_list st ")" (fun st -> parse_param ~defaults:true ~mut_ok:true st) in
     let ret = if accept_sym st "->" then Some (parse_type st) else None in
     let body = parse_block st in
-    IFn { fn_name = name; fn_span = nsp; fn_gen = gen; fn_params = params; fn_ret = ret; fn_body = body; fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_pub = false; fn_bounds = bounds; fn_foreign = None; fn_deprecated = None; fn_convert = None }
+    IFn { fn_name = name; fn_span = nsp; fn_gen = gen; fn_params = params; fn_ret = ret; fn_body = body; fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_pub = false; fn_bounds = bounds; fn_foreign = None; fn_deprecated = None; fn_convert = None }
   | KW "struct" ->
     skip st;
     let name, nsp = expect_ident st in
@@ -1688,7 +1709,7 @@ let parse_foreign st =
       items :=
         IFn
           { fn_name = name; fn_span = nsp; fn_gen = []; fn_params = params; fn_ret = ret; fn_body = body; fn_test = None; fn_bench = false; fn_virtual = false;
-            fn_table = None; fn_pub = pub; fn_bounds = []; fn_foreign = Some { flib = lib; fsym = sym; ftrusted = false; fvariadic = !variadic; fblocking = blocking };
+            fn_table = None; fn_forall = []; fn_pub = pub; fn_bounds = []; fn_foreign = Some { flib = lib; fsym = sym; ftrusted = false; fvariadic = !variadic; fblocking = blocking };
             fn_deprecated = None; fn_convert = None }
         :: !items
     end;
@@ -1751,3 +1772,14 @@ let parse_file file src : file =
   { uses = List.rev !uses; items = List.rev !items }
 
 let parse_program file src : item list = (parse_file file src).items
+
+(* An example from a doc comment (Modules.examples), as a block: [text] is
+   the part of the file [src] from byte [base] on, with the comment marks
+   blanked and the fences made `{` and `}`, so spans point into the file. *)
+let parse_example file src base text : block =
+  safe_count := 0;
+  let toks = Lexer.lex ~base file text in
+  let st = { toks; pos = 0; file; depth = 0; src } in
+  let b = parse_block st in
+  if cur st <> EOF then fail (peek st) "the end of the example";
+  b

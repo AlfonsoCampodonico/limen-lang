@@ -1,0 +1,47 @@
+// Examples in comments: `limen test` runs each fenced block as a test.
+//
+// ```
+// assert_eq(join(["x"], ","), "x")
+// ```
+
+// Joins the parts with `sep`:
+//
+// ```
+// assert_eq(join(["a", "b"], "-"), "a-b")
+// assert_eq(join([], "-"), "")  // nothing to join
+// ```
+//
+// One that fails, on purpose:
+//
+// ```limen
+// assert_eq(join(["a"], "-"), "a-")
+// ```
+//
+// A block in another language is only text:
+//
+// ```sh
+// limen test doctests.lmn
+// ```
+pub fn join(parts: List[Str], sep: Str) -> Str {
+    parts.join(sep)
+}
+
+// A point.
+//
+//     ```
+//     let p = Point { x: 1, y: 2 }
+//     assert_eq(p.x + p.y, 3)
+//     ```
+@derive(shape)
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+fn main(root: Root) {
+    root.stdout.print(join(["a", "b"], "+"))
+}
+
+test "plain" {
+    assert(join([], "") == "")
+}

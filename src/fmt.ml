@@ -841,6 +841,7 @@ let item c (it : item) =
       ^ (if d.fn_span.lo < String.length c.src && c.src.[d.fn_span.lo] = '`' then slice c d.fn_span else "\"" ^ escape name ^ "\"") ^ " ");
     let cap p = p.prm_name ^ ": " ^ (if d.fn_virtual && p.prm_ty.tdesc = TyName ("Clock", []) then "virtual " else "") ^ ty p.prm_ty in
     if d.fn_params <> [] then add c ("(" ^ String.concat ", " (List.map cap d.fn_params) ^ ") ");
+    if d.fn_forall <> [] then add c ("for all (" ^ String.concat ", " (List.map (fun p -> p.prm_name ^ ": " ^ ty p.prm_ty) d.fn_forall) ^ ") ");
     (match d.fn_table with
      | Some (p, cases) ->
        add c ("for " ^ pat p ^ " in ");

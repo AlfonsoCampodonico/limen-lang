@@ -250,7 +250,7 @@ fn is_cap(n: Str) -> Bool {
 }
 
 fn fn_item(g: Gen, name: Str, params: List[ast.Param], ret: ast.TyExpr, body: ast.Block) -> ast.Item {
-    IFn(ast.FnDecl { name, span: g.sp, generics: [], params, ret: Some(ret), body, test: None, bench: false, virtual: false, table: None, public: false, bounds: [], foreign: None, deprecated: None, convert: None })
+    IFn(ast.FnDecl { name, span: g.sp, generics: [], params, ret: Some(ret), body, test: None, bench: false, virtual: false, table: None, forall: [], public: false, bounds: [], foreign: None, deprecated: None, convert: None })
 }
 
 fn param(g: Gen, n: Str, t: ast.TyExpr) -> ast.Param {
@@ -262,7 +262,7 @@ fn value_ty(g: Gen) -> types.Ty {
 }
 
 fn fn_gen(g: Gen, name: Str, generics: List[Str], params: List[ast.Param], ret: ast.TyExpr, body: ast.Block) -> ast.Item {
-    IFn(ast.FnDecl { name, span: g.sp, generics, params, ret: Some(ret), body, test: None, bench: false, virtual: false, table: None, public: false, bounds: [], foreign: None, deprecated: None, convert: None })
+    IFn(ast.FnDecl { name, span: g.sp, generics, params, ret: Some(ret), body, test: None, bench: false, virtual: false, table: None, forall: [], public: false, bounds: [], foreign: None, deprecated: None, convert: None })
 }
 
 // What a type holds, for `cyclic`: nothing for a type converted by a
@@ -2025,7 +2025,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                                     let name = "{q}.of${shape_fns.len() + 1}"
                                     shape_fns[key] = name
                                     let ret = ast.TyExpr { desc: TyName("{q}.Of", [as_written(g, e.span, t)]), span: e.span }
-                                    shape_out.push(IFn(ast.FnDecl { name, span: e.span, generics: [], params: [], ret: Some(ret), body: ast.Block { stmts: [], tail: Some(made), span: e.span }, test: None, bench: false, virtual: false, table: None, public: false, bounds: [], foreign: None, deprecated: None, convert: None }))
+                                    shape_out.push(IFn(ast.FnDecl { name, span: e.span, generics: [], params: [], ret: Some(ret), body: ast.Block { stmts: [], tail: Some(made), span: e.span }, test: None, bench: false, virtual: false, table: None, forall: [], public: false, bounds: [], foreign: None, deprecated: None, convert: None }))
                                     name
                                 },
                             }
