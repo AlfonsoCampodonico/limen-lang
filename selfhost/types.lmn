@@ -16,6 +16,8 @@ use ast
 pub enum Ty {
     TInt,
     TFloat,
+    // IEEE 754 single precision
+    TFloat32,
     TBool,
     TStr,
     // immutable bytes
@@ -37,6 +39,10 @@ pub enum Ty {
     // a fixed-size array: the element type and the length, a TLen, or a
     // type parameter (or variable) that stands for one
     TArray(Ty, Ty),
+    // `Simd[T, N]`: N lanes of a number type or Bool, worked on at once by
+    // the machine's vector instructions; a value type. The lane type is
+    // always a concrete scalar.
+    TSimd(Ty, Int),
     // an array's length, `3` in `Array[Int, 3]`; never a value's type
     TLen(Int),
     TChan(Ty),
@@ -186,6 +192,7 @@ pub fn show(self: Subst, t: Ty) -> Str {
     match self.repr(t) {
         TInt => "Int",
         TFloat => "Float",
+        TFloat32 => "Float32",
         TBool => "Bool",
         TStr => "Str",
         TBytes => "Bytes",
@@ -199,6 +206,7 @@ pub fn show(self: Subst, t: Ty) -> Str {
         TCap(c) => c,
         TGroup(a) => "Group[{self.show(a)}]",
         TArray(a, n) => "Array[{self.show(a)}, {self.show(n)}]",
+        TSimd(a, n) => "Simd[{self.show(a)}, {n}]",
         TLen(n) => "{n}",
         TChan(a) => "Chan[{self.show(a)}]",
         TAtomic => "Atomic",
@@ -219,9 +227,10 @@ pub fn show(self: Subst, t: Ty) -> Str {
 // it says what it holds, and every analysis below then sees inside it.
 pub fn children(self: Subst, t: Ty) -> List[Ty] {
     match self.repr(t) {
-        TInt | TFloat | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TCap(_) | TLen(_) | TAtomic | TParam(_) | TVar(_) | TErr => [],
+        TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TCap(_) | TLen(_) | TAtomic | TParam(_) | TVar(_) | TErr => [],
         TList(a) | TGroup(a) | TChan(a) | TShared(a) | TMut(a) => [a],
         TArray(a, n) => [a, n],
+        TSimd(a, _) => [a],
         TMap(k, v) => [k, v],
         TFn(ps, r) => ps + [r],
         TNamed(_, args) | TDyn(_, args) => args,
@@ -272,7 +281,7 @@ pub enum Kind {
 
 pub fn kind(self: Subst, t: Ty) -> Kind {
     match self.repr(t) {
-        TInt | TFloat | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TLen(_) | TParam(_) | TVar(_) | TErr | TList(_) | TArray(..) | TMap(..) | TGroup(_) | TMut(_) => KPlain,
+        TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TLen(_) | TParam(_) | TVar(_) | TErr | TList(_) | TArray(..) | TSimd(..) | TMap(..) | TGroup(_) | TMut(_) => KPlain,
         TCap(c) => KCap(c),
         TChan(_) => KState("channel"),
         TAtomic => KState("Atomic"),
@@ -313,13 +322,14 @@ pub fn unify(self: Subst, a: Ty, b: Ty) -> (Bool, Subst) {
             s.links[v] = t
             (true, s)
         },
-        (TInt, TInt) | (TFloat, TFloat) | (TBool, TBool) | (TStr, TStr) | (TBytes, TBytes) | (TUnit, TUnit) => (true, s),
+        (TInt, TInt) | (TFloat, TFloat) | (TFloat32, TFloat32) | (TBool, TBool) | (TStr, TStr) | (TBytes, TBytes) | (TUnit, TUnit) => (true, s),
         (TFixed(a, m), TFixed(b, n)) if a == b && m == n => (true, s),
         (TList(x), TList(y)) | (TGroup(x), TGroup(y)) | (TChan(x), TChan(y)) | (TShared(x), TShared(y)) => s.unify(x, y),
         (TAtomic, TAtomic) => (true, s),
         (TMut(x), TMut(y)) => s.unify(x, y),
         // the length first, as OCaml does
         (TArray(x, n), TArray(y, m)) => s.unify_all([n, x], [m, y]),
+        (TSimd(x, n), TSimd(y, m)) if n == m => s.unify(x, y),
         (TLen(n), TLen(m)) if n == m => (true, s),
         (TMap(k1, v1), TMap(k2, v2)) => s.unify_all([k1, v1], [k2, v2]),
         (TFn(p1, r1), TFn(p2, r2)) => {

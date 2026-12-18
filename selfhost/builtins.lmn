@@ -106,6 +106,7 @@ pub fn methods(t: types.Ty, u: types.Ty) -> List[Method] {
         TInt => [
             m("to_str", [], TStr),
             m("to_float", [], TFloat),
+            m("to_float32", [], TFloat32),
             m("abs", [], TInt),
             m("to_char", [], TStr),
             m("min", [TInt], TInt),
@@ -125,6 +126,7 @@ pub fn methods(t: types.Ty, u: types.Ty) -> List[Method] {
                 m("to_int", [], TInt),
                 m("to_str", [], TStr),
                 m("to_float", [], TFloat),
+                m("to_float32", [], TFloat32),
                 m("min", [TFixed(sg, n)], TFixed(sg, n)),
                 m("max", [TFixed(sg, n)], TFixed(sg, n)),
                 m("to_int8", [], TFixed(true, 8)),
@@ -139,7 +141,8 @@ pub fn methods(t: types.Ty, u: types.Ty) -> List[Method] {
             ]
             if sg { ms + [m("abs", [], TFixed(sg, n))] } else { ms }
         },
-        TFloat => [m("to_str", [], TStr), m("to_int", [], TInt), m("abs", [], TFloat), m("sqrt", [], TFloat), m("to_fixed", [TInt], TStr)],
+        TFloat => [m("to_str", [], TStr), m("to_int", [], TInt), m("abs", [], TFloat), m("sqrt", [], TFloat), m("to_fixed", [TInt], TStr), m("to_float32", [], TFloat32)],
+        TFloat32 => [m("to_str", [], TStr), m("to_int", [], TInt), m("to_float", [], TFloat), m("abs", [], TFloat32), m("sqrt", [], TFloat32)],
         TBool => [m("to_str", [], TStr)],
         TList(a) => [
             m("len", [], TInt),
@@ -171,6 +174,20 @@ pub fn methods(t: types.Ty, u: types.Ty) -> List[Method] {
             m("entries", [], TList(TNamed("#tuple2", [k, v]))),
         ],
         TArray(a, _) => [m("len", [], TInt), m("get", [TInt], types.opt(a)), m("to_list", [], TList(a)), m("contains", [a], TBool)],
+        TSimd(TBool, n) => {
+            let mask = TSimd(TBool, n)
+            // `mask.choose(a, b)`: a's lane where the mask is true, else
+            // b's; the call checks that a and b have the mask's lanes
+            [m("len", [], TInt), m("to_array", [], TArray(TBool, TLen(n))), m("any", [], TBool), m("all", [], TBool), m("count", [], TInt), m("not", [], mask), m("eq", [mask], mask), m("ne", [mask], mask), m("choose", [u, u], u)]
+        },
+        TSimd(a, n) => {
+            let mask = TSimd(TBool, n)
+            let ms = [m("len", [], TInt), m("to_array", [], TArray(a, TLen(n))), m("eq", [t], mask), m("ne", [t], mask), m("lt", [t], mask), m("le", [t], mask), m("gt", [t], mask), m("ge", [t], mask), m("min", [t], t), m("max", [t], t), m("sum", [], a), m("min_lane", [], a), m("max_lane", [], a)]
+            match a {
+                TFloat | TFloat32 => ms + [m("sqrt", [], t)],
+                _ => ms,
+            }
+        },
         TNamed("Option", [a]) => [m("is_some", [], TBool), m("is_none", [], TBool), m("map", [TFn([a], u)], types.opt(u))],
         TNamed("IoError", []) => [m("message", [], TStr)],
         TNamed("Result", [a, e]) => [m("is_ok", [], TBool), m("is_err", [], TBool), m("map_error", [TFn([e], u)], types.res(a, u))],
@@ -246,6 +263,7 @@ pub fn shape(t: types.Ty) -> Option[(Str, types.Ty, List[(Str, types.Ty)])] {
         TInt => Some(("Int", t, [])),
         TFixed(sg, n) => Some(("Fixed {sg} {n}", t, [])),
         TFloat => Some(("Float", t, [])),
+        TFloat32 => Some(("Float32", t, [])),
         TBool => Some(("Bool", t, [])),
         TAtomic => Some(("Atomic", t, [])),
         TCap(c) => Some(("Cap " + c, t, [])),
@@ -253,11 +271,23 @@ pub fn shape(t: types.Ty) -> Option[(Str, types.Ty, List[(Str, types.Ty)])] {
         TList(a) => Some(("List", TList(p0), [("#0", a)])),
         TMap(k, v) => Some(("Map", TMap(p0, p1), [("#0", k), ("#1", v)])),
         TArray(a, n) => Some(("Array", TArray(p0, p1), [("#0", a), ("#1", n)])),
+        TSimd(a, n) => Some(("Simd {lane_key(a)} {n}", t, [])),
         TNamed("Option", [a]) => Some(("Option", types.opt(p0), [("#0", a)])),
         TNamed("Result", [a, e]) => Some(("Result", types.res(p0, p1), [("#0", a), ("#1", e)])),
         TChan(a) => Some(("Chan", TChan(p0), [("#0", a)])),
         TShared(a) => Some(("Shared", TShared(p0), [("#0", a)])),
         _ => None,
+    }
+}
+
+fn lane_key(a: types.Ty) -> Str {
+    match a {
+        TInt => "Int",
+        TFloat => "Float",
+        TFloat32 => "Float32",
+        TBool => "Bool",
+        TFixed(sg, n) => types.fixed_name(sg, n),
+        _ => "?",
     }
 }
 
@@ -275,6 +305,7 @@ pub fn type_name(t: types.Ty) -> Option[Str] {
     match t {
         TInt => Some("Int"),
         TFloat => Some("Float"),
+        TFloat32 => Some("Float32"),
         TBool => Some("Bool"),
         TStr => Some("Str"),
         TBytes => Some("Bytes"),
@@ -292,7 +323,7 @@ pub fn root_fields() -> List[(Str, types.Ty)] {
 }
 
 pub fn type_names() -> List[Str] {
-    ["Int", "Float", "Bool", "Str", "Bytes", "List", "Array", "Chan", "Atomic", "Shared", "Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Map"]
+    ["Int", "Float", "Float32", "Bool", "Str", "Bytes", "List", "Array", "Simd", "Chan", "Atomic", "Shared", "Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Map"]
 }
 
 pub fn cap_names() -> List[Str] {
@@ -307,7 +338,7 @@ pub fn bounds() -> List[Str] {
 
 // The functions every program can call without declaring them.
 pub fn functions() -> List[Str] {
-    ["panic", "channel", "atomic", "shared", "assert", "assert_eq", "map", "catch", "bytes", "bytes_of", "keep", "embed", "embed_bytes", "embed_dir", "default"]
+    ["panic", "channel", "atomic", "shared", "assert", "assert_eq", "map", "catch", "bytes", "bytes_of", "keep", "embed", "embed_bytes", "embed_dir", "default", "splat", "simd"]
 }
 
 // A name other languages use for ambient I/O: the capability Limen uses
