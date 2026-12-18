@@ -1,0 +1,19 @@
+// Simd stores into lists, and Float32 and Simd in the codecs: checks.
+fn fill[N](mut xs: List[Int], v: Simd[Int, N]) {
+    xs.put_simd(0, v)
+}
+
+fn main(root: Root) {
+    let xs: List[Float32] = [1.0, 2.0, 3.0, 4.0]
+    let v: Simd[Float32, 4] = simd(xs, 0)
+    xs.put_simd(0, v)
+    let mut ys = [1, 2, 3, 4]
+    ys.put_simd(0, v)
+    ys.put_simd(0, 3)
+    ys.put_simd(0, splat(1))
+    let mut ns = ["a", "b"]
+    ns.put_simd(0, v)
+    let w: Simd[Int, 2] = splat(1)
+    fill(mut ys, w)
+    root.stdout.print("{ys}")
+}
