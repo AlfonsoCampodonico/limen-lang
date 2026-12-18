@@ -66,10 +66,10 @@ parallel; development builds (`limen build --dev`, `limen run --native`,
   go out before the reference index is built (on demand now), of edits
   that arrive faster than a check only the newest is checked, files whose
   text didn't change aren't parsed again, and a change rechecks the other
-  open files that use it. A change still checks the whole program: 68 ms
+  open files that use it. A change checked the whole program: 68 ms
   for the self-hosted compiler (85 ms before the parse cache), 10 ms for
-  `todo_api.lmn`. Checking only the functions an edit touches is left, for
-  when a program is large enough to need it.
+  `todo_api.lmn`. Since 1.x a change checks again only the function bodies
+  of the modules that changed (see incremental checking under 1.x).
 - A profiler and test coverage. Done: `limen build --profile` (own CPU
   time and calls per function, sampled) and `limen test --coverage`.
 
@@ -556,7 +556,22 @@ of it breaks code, so it can land in a 1.x.
   rebuild of a 60,000-line program takes 0.01 s instead of 0.5 s. It is
   only in the compiler written in Limen, a deliberate exception to
   every change going into both compilers, beside `eval` and `lint`.
-  `limen test` without `--bench` still runs in full.
+  `limen test` without `--bench` still runs in full. Done, the third:
+  the language server checks each module's function bodies again only
+  when the module's text or the program's declarations changed
+  (`Check.check_incremental`). It keeps, for each file, the functions it
+  last checked there and what checking each did (its diagnostics, and the
+  calls and comparisons the whole-program passes after the bodies read),
+  keyed by the file's text and every declaration of the program without
+  bodies or positions; an unchanged module's checked functions take the
+  place of the ones just loaded, so hover and references still see their
+  types. An edit to a body of the self-hosted compiler's main file checks
+  its bodies in 10 ms instead of 174 ms, and the whole check takes about
+  half as long; what is left is loading (copying the cached parses and
+  renaming), which a per-module cache in the loader would take next.
+  Every program test also checks the program twice into one cache and
+  expects the same diagnostics both times. `check` and `build` keep the
+  whole-program stamp.
 - Time and numbers. Time zones, read from the system's database (the
   sandbox already allows reading it), with local dates, offsets and
   formatting. A `Decimal` for money, and integers that do not overflow.

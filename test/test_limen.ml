@@ -88,6 +88,22 @@ let put_file path text =
     Unix.rename tmp path
   end
 
+(* Incremental checking (the language server's) says what a full check
+   says: the program loaded twice, checked into one cache, the second time
+   with every body put back from the first check instead of checked. *)
+let incremental_same name file src =
+  match Modules.load file src with
+  | [], _ -> ()
+  | items, _ ->
+    let c = Check.cache () in
+    let _, first, _ = Check.check_incremental c items in
+    let again, _ = Modules.load file src in
+    let _, second, _ = Check.check_incremental c again in
+    let shown ds = String.concat "; " (List.map (fun (d : Diag.t) -> sprintf "%s %s:%d %s" d.code d.span.file d.span.lo d.message) ds) in
+    let fns = List.exists (function Ast.IFn { fn_foreign = None; _ } -> true | _ -> false) items in
+    ok ("incremental-" ^ name) (first = second && (c.reused > 0 || not fns))
+      (sprintf "%d modules reused\nfirst: %s\nagain: %s" c.reused (shown first) (shown second))
+
 (* [modules]: other files (name, source) written next to the program, for `use`. *)
 let compile ?(modules = []) name src =
   let file = name ^ ".lmn" in
@@ -112,7 +128,9 @@ let compile ?(modules = []) name src =
   | _ -> (
     dump name src true;
     check_fmt name src ();
-    Modules.load_and_check file src)
+    let r = Modules.load_and_check file src in
+    incremental_same name file src;
+    r)
 
 (* [s] with every [a] in it replaced by [b]. *)
 let replace_sub s a b = if a = "" then s else String.concat b (Array.to_list (Core.split s a))
@@ -5354,7 +5372,27 @@ fn main(root: Root) {
    let p3 = published (chg uuri util_src) in
    ok "lsp-publish-dependents"
      (List.assoc_opt uuri p2 = Some [] && (match List.assoc_opt muri p2 with Some (_ :: _) -> true | _ -> false) && List.assoc_opt muri p3 = Some [])
-     (show p2 ^ " | " ^ show p3));
+     (show p2 ^ " | " ^ show p3);
+   (* a change to main's body checks main's bodies again, and only them:
+      util's are put back, as are the standard library's *)
+   ignore (chg muri main_src);
+   let reused = Lsp.checks.reused and rechecked = Lsp.checks.rechecked in
+   let p4 = published (chg muri (replace_sub main_src "util.twice(2)" "util.twice(3)")) in
+   ok "lsp-incremental-body"
+     (Lsp.checks.rechecked - rechecked = 1 && Lsp.checks.reused - reused >= 1 && List.assoc_opt muri p4 = Some [])
+     (sprintf "%d rechecked, %d reused: %s" (Lsp.checks.rechecked - rechecked) (Lsp.checks.reused - reused) (show p4));
+   (* an error in main's body is found, and gone when it is put right *)
+   let p5 = published (chg muri (replace_sub main_src "util.twice(2)" "util.twice(true)")) in
+   let p6 = published (chg muri main_src) in
+   ok "lsp-incremental-error"
+     ((match List.assoc_opt muri p5 with Some (_ :: _) -> true | _ -> false) && List.assoc_opt muri p6 = Some [])
+     (show p5 ^ " | " ^ show p6);
+   (* a change to util's declarations checks main's bodies again *)
+   let rechecked = Lsp.checks.rechecked in
+   let p7 = published (chg uuri "pub fn twice(n: Int) -> Str {\n    \"{n * 2}\"\n}\n") in
+   ok "lsp-incremental-declaration"
+     (Lsp.checks.rechecked - rechecked >= 2 && List.assoc_opt uuri p7 = Some [])
+     (sprintf "%d rechecked: %s" (Lsp.checks.rechecked - rechecked) (show p7)));
   let kl, kc = mut_pos "k)" 0 in
   let mut_actions =
     result
