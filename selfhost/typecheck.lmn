@@ -271,8 +271,9 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
     iface_methods(mut cx, mut st, mut ds, all)
     fields_and_variants(mut cx, mut st, mut ds, all)
     no_self_containing(cx, mut st, all)
+    let grows = check_growing(cx, mut st, all)
     authority(cx, mut st, all)
-    derives(cx, mut st, all, items)
+    derives(cx, mut st, all, items, grows)
     let sigs = signatures(mut cx, mut st, mut ds, all)
     // the bounds of the types written in declarations
     for (bs, ps) in ds.deferred {
@@ -559,7 +560,7 @@ fn fn_info(cx: env.Cx, st: env.State, f: Fn, pure_if: List[Str], libs: List[Str]
 // 2d. `@derive` (SPEC 4): `eq`, `ord` and `hash` are promises about the
 // type's fields, and `default` needs a default for each (E0132); `show`
 // writes `to_str`, which the type cannot also declare (E0106)
-fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item], own: List[ast.Item]) {
+fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item], own: List[ast.Item], grows: List[Str]) {
     // a type of the prelude is not one `@derive(default)` could go on
     let tables = deriving.tables(own)
     for i in items {
@@ -581,7 +582,7 @@ fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item], own: List[ast.I
                             None => {},
                         }
                     } else if d.0 == "shape" {
-                        shape_refused(mut st, s.name, d.1, "field", deriving.shapeless_fields(tables, s, [s.name], d.1))
+                        shape_refused(mut st, grows, s.name, d.1, "field", deriving.shapeless_fields(tables, s, [s.name], d.1))
                     } else {
                         derive_promise(cx, mut st, items, s.name, d, parts)
                     }
@@ -599,7 +600,7 @@ fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item], own: List[ast.I
                         if e.variants.is_empty() {
                             st.report(diag.error("E0132", d.1, "`@derive(shape)` on `{e.name}`: it has no variants").note("a shape describes a value, and this type has none"))
                         } else {
-                            shape_refused(mut st, e.name, d.1, "variant", deriving.shapeless_variants(tables, e, [e.name], d.1))
+                            shape_refused(mut st, grows, e.name, d.1, "variant", deriving.shapeless_variants(tables, e, [e.name], d.1))
                         }
                     } else {
                         derive_promise(cx, mut st, items, e.name, d, parts)
@@ -613,10 +614,12 @@ fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item], own: List[ast.I
 
 // `@derive(shape)` on type `n`, whose fields (or variants, `what`) lack
 // `lacks`: E0132 naming the first without a shape, unless the reason is
-// another type's, reported there.
-fn shape_refused(mut st: env.State, n: Str, sp: ast.Span, what: Str, lacks: List[(Str, ast.TyExpr, deriving.Lack)]) {
+// another type's, reported there, or the type holds itself with type
+// arguments that grow (`grows`, E0117).
+fn shape_refused(mut st: env.State, grows: List[Str], n: Str, sp: ast.Span, what: Str, lacks: List[(Str, ast.TyExpr, deriving.Lack)]) {
     match deriving.shape_problem(n, lacks) {
         Some((part, te, lack)) => match lack {
+            deriving.Again(_) if grows.contains(n) => {},
             deriving.Again(_) => st.report(diag.error("E0132", sp, "`@derive(shape)` on `{n}`: {what} `{part}` holds a `{n}` with other type arguments").note("a type that holds itself has a shape when it holds itself with its own type parameters, as `Tree[T]` holds `List[Tree[T]]`; with others, each level would be a type of its own")),
             _ => {
                 let note = match lack {
@@ -1100,6 +1103,125 @@ fn no_self_containing(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
             _ => {},
         }
     }
+}
+
+// E0117: a struct or enum that holds itself, directly or through other
+// types, with type arguments that grow at each level: `Nested[T]` holding
+// `Nested[List[T]]` needs `Nested[List[List[T]]]` inside that, and so on, a
+// new type at each level that no build can finish. Each type parameter is a
+// node; a type's field or variant that holds `F[.., arg, ..]` links each
+// parameter `arg` mentions to `F`'s parameter there, a link that grows when
+// `arg` is not that parameter alone. A growing link on a cycle is the error,
+// reported on the declaration that holds it. Holding itself with other
+// arguments that do not grow (`S[T]` holding `S[Int]`) is a finite set of
+// types, and fine. Returns the names reported.
+fn check_growing(cx: env.Cx, mut st: env.State, items: List[ast.Item]) -> List[Str] {
+    let mut decls: List[(Str, List[Str], List[(Str, Str, ast.Span, types.Ty)])] = []
+    for i in items {
+        match i {
+            IStruct(s) if registered_struct(cx, s) => {
+                let fs = cx.sfields.get(s.name) ?? []
+                let mut parts: List[(Str, Str, ast.Span, types.Ty)] = []
+                for f in s.fields {
+                    match fs.find(|x| x.0 == f.name) {
+                        Some(x) => parts.push(("field", f.name, f.span, x.1)),
+                        None => {},
+                    }
+                }
+                decls.push((s.name, s.generics, parts))
+            },
+            IEnum(e) if registered_enum(cx, e) => {
+                let vs = cx.variants.get(e.name) ?? []
+                let mut parts: List[(Str, Str, ast.Span, types.Ty)] = []
+                for v in e.variants {
+                    for t in vs.find(|x| x.0 == v.name).map(|x| x.1) ?? [] {
+                        parts.push(("variant", v.name, v.span, t))
+                    }
+                }
+                decls.push((e.name, e.generics, parts))
+            },
+            _ => {},
+        }
+    }
+    let sub = st.subst
+    let mut links: List[Growth] = []
+    for (d, gs, parts) in decls {
+        for (kind, part, sp, t) in parts {
+            for u in sub.fold(t, [], |acc: List[types.Ty], x| acc + [x]) {
+                match sub.repr(u) {
+                    TNamed(f, args) => match decls.find(|x| x.0 == f) {
+                        Some(fd) if fd.1.len() == args.len() => {
+                            for (h, arg) in fd.1.zip(args) {
+                                for g in gs {
+                                    let mentions = sub.find_map(arg, |x| match sub.repr(x) {
+                                        TParam(p) if p == g => Some(()),
+                                        _ => None,
+                                    })
+                                    if mentions.is_some() {
+                                        let grows = match sub.repr(arg) {
+                                            TParam(p) => p != g,
+                                            _ => true,
+                                        }
+                                        links.push(Growth { from: (d, g), to: (f, h), grows, kind, part, span: sp, held: u })
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    let mut reported: List[Str] = []
+    for (d, _, _) in decls {
+        match links.find(|l| l.from.0 == d && l.grows && growth_reaches(links, l.to, l.from)) {
+            Some(l) => {
+                let again = if l.to.0 == d { "" } else { ", which holds `{d}` again" }
+                st.report(diag.error("E0117", l.span, "`{d}` holds itself with type arguments that grow: {l.kind} `{l.part}` holds `{st.show(l.held)}`{again}").note("each level would be a new type, without end; hold it with its own type parameters, as `Tree[T]` holds `List[Tree[T]]`, or with fixed ones"))
+                reported.push(d)
+            },
+            None => {},
+        }
+    }
+    reported
+}
+
+// A link between two type parameters, (type, parameter): `from`'s type
+// holds `held`, which passes `to` a type argument that mentions `from`,
+// and `grows` when that argument is more than `from` alone.
+struct Growth {
+    from: (Str, Str),
+    to: (Str, Str),
+    grows: Bool,
+    kind: Str,
+    part: Str,
+    span: ast.Span,
+    held: types.Ty,
+}
+
+// Whether type parameter `b` is reached from `a` by the links.
+fn growth_reaches(links: List[Growth], a: (Str, Str), b: (Str, Str)) -> Bool {
+    let mut seen: List[(Str, Str)] = []
+    let mut todo = [a]
+    let mut i = 0
+    while i < todo.len() {
+        let x = todo[i]
+        i = i + 1
+        if x == b {
+            return true
+        }
+        if !seen.contains(x) {
+            seen.push(x)
+            for l in links {
+                if l.from == x {
+                    todo.push(l.to)
+                }
+            }
+        }
+    }
+    false
 }
 
 // The fields by which a value of type `t`, reached from struct `name`

@@ -515,7 +515,8 @@ of it breaks code, so it can land in a 1.x.
   `shape.Again("Tree")`, and its conversions make the shape again per
   level, so `Tree`, `Json` and `Dir`/`File` through each other all
   derive it (one that holds itself with other type arguments,
-  `Nested[List[T]]`, is E0132). A library's own words on a field are
+  `N[T]` holding `N[Int]`, is E0132; one whose arguments grow,
+  `Nested[List[T]]`, is E0117 for every type, derived or not). A library's own words on a field are
   `@tag("table.skip", "table.width=12")`, plain strings the compiler
   gives no meaning, carried in `shape.Field.tags` and read with
   `shape.tag(f, "table.width")`. Macros are not done: derive and

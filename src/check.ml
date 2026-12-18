@@ -4364,6 +4364,90 @@ let check_fn ctx (d : fn_decl) (s : fsig) =
 (* True when [x] is the declaration registered under [name] (not a duplicate). *)
 let registered tbl name x = match Hashtbl.find_opt tbl name with Some y -> y == x | None -> false
 
+(* E0117: a struct or enum that holds itself, directly or through other
+   types, with type arguments that grow at each level: `Nested[T]` holding
+   `Nested[List[T]]` needs `Nested[List[List[T]]]` inside that, and so on,
+   a new type at each level that no build can finish. Each type parameter
+   is a node; a type's field or variant that holds `F[.., arg, ..]` links
+   each parameter `arg` mentions to `F`'s parameter there, a link that grows
+   when `arg` is not that parameter alone. A growing link on a cycle is the
+   error, reported on the declaration that holds it. Holding itself with
+   other arguments that do not grow (`S[T]` holding `S[Int]`) is a finite set
+   of types, and fine. Returns the names reported. *)
+let check_growing ctx items =
+  let decls =
+    List.filter_map
+      (function
+        | IStruct s when registered ctx.structs s.st_name s ->
+          let fs = Option.value ~default:[] (Hashtbl.find_opt ctx.sfields s.st_name) in
+          Some
+            ( s.st_name,
+              s.st_gen,
+              List.filter_map (fun (f, fsp, _) -> Option.map (fun t -> ("field", f, fsp, t)) (List.assoc_opt f fs)) s.st_fields )
+        | IEnum e when registered ctx.enums e.en_name e ->
+          let vs = Option.value ~default:[] (Hashtbl.find_opt ctx.variants e.en_name) in
+          Some
+            ( e.en_name,
+              e.en_gen,
+              List.concat_map
+                (fun (v, vsp, _) -> List.map (fun t -> ("variant", v, vsp, t)) (Option.value ~default:[] (List.assoc_opt v vs)))
+                e.en_variants )
+        | _ -> None)
+      items
+  in
+  let gens_of n = List.find_map (fun (m, gs, _) -> if m = n then Some gs else None) decls in
+  (* (from, to, grows, kind, part, span, held) *)
+  let links =
+    List.concat_map
+      (fun (d, gs, parts) ->
+        List.concat_map
+          (fun (kind, part, sp, t) ->
+            let held = List.rev (fold (fun acc u -> u :: acc) [] t) in
+            List.concat_map
+              (fun u ->
+                match repr u with
+                | TNamed (f, args) -> (
+                  match gens_of f with
+                  | Some fgs when List.length fgs = List.length args ->
+                    List.concat
+                      (List.map2
+                         (fun h arg ->
+                           List.filter_map
+                             (fun g ->
+                               if find_map (fun x -> match repr x with TParam p when p = g -> Some () | _ -> None) arg <> None then
+                                 Some ((d, g), (f, h), (match repr arg with TParam p -> p <> g | _ -> true), kind, part, sp, u)
+                               else None)
+                             gs)
+                         fgs args)
+                  | _ -> [])
+                | _ -> [])
+              held)
+          parts)
+      decls
+  in
+  (* whether parameter [b] is reached from [a] by the links *)
+  let reaches a b =
+    let rec go seen = function
+      | [] -> false
+      | x :: _ when x = b -> true
+      | x :: rest when List.mem x seen -> go seen rest
+      | x :: rest -> go (x :: seen) (rest @ List.filter_map (fun (from, to_, _, _, _, _, _) -> if from = x then Some to_ else None) links)
+    in
+    go [] [ a ]
+  in
+  List.filter_map
+    (fun (d, _, _) ->
+      match List.find_opt (fun ((from, to_, grows, _, _, _, _)) -> fst from = d && grows && reaches to_ from) links with
+      | Some (_, (f, _), _, kind, part, sp, u) ->
+        let again = if f = d then "" else sprintf ", which holds `%s` again" d in
+        err ctx "E0117" sp
+          (sprintf "`%s` holds itself with type arguments that grow: %s `%s` holds `%s`%s" d kind part (show u) again)
+          ~notes:
+            [ "each level would be a new type, without end; hold it with its own type parameters, as `Tree[T]` holds `List[Tree[T]]`, or with fixed ones" ];
+        Some d
+      | None -> None)
+    decls
+
 (* E0110: `self` is only the first parameter of a method on a struct or enum
    declared in the program. *)
 let check_self ctx d ps =
@@ -4805,6 +4889,10 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
          | None -> ())
       | _ -> ())
     items;
+  (* 2b'. a struct or enum that holds itself with type arguments that grow
+     at each level (`enum Nested[T] { Leaf(T), More(Option[Nested[List[T]]]) }`)
+     would be a new type at each level, without end, so it is E0117. *)
+  let grows = check_growing ctx items in
   (* 2c. the authority each struct and enum holds through its fields *)
   Types.compute_authority
     (List.filter_map
@@ -4853,6 +4941,7 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
           | `Empty -> err ctx "E0132" sp (sprintf "`@derive(shape)` on `%s`: it has no variants" n) ~notes:[ "a shape describes a value, and this type has none" ]
           | `Lacks (what, lacks) -> (
             match Deriving.shape_problem n lacks with
+            | Some (_, _, Deriving.Again _) when List.mem n grows -> ()
             | Some (part, _, Deriving.Again _) ->
               err ctx "E0132" sp (sprintf "`@derive(shape)` on `%s`: %s `%s` holds a `%s` with other type arguments" n what part n)
                 ~notes:[ "a type that holds itself has a shape when it holds itself with its own type parameters, as `Tree[T]` holds `List[Tree[T]]`; with others, each level would be a type of its own" ]
