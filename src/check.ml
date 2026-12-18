@@ -4768,6 +4768,64 @@ let refuse_compared_params ctx =
         (of_fn g))
     uses
 
+(* E0118: a generic function that calls itself, directly or through other
+   generic functions, with type arguments that grow at each call: `f[T]`
+   calling `f([x])` needs `f[List[T]]`, which calls `f[List[List[T]]]`, and
+   so on, a new copy of the function at each level that no build can
+   finish. As for types (E0117), each type parameter of a function is a
+   node; a use of generic `g` in `f`'s body that gives `g`'s parameter `h`
+   a type argument mentioning `f`'s parameter `p` links `(f, p)` to
+   `(g, h)`, a link that grows when the argument is not `p` alone. A
+   growing link on a cycle is the error, reported once per function, at
+   the first such use. *)
+let check_growing_calls ctx =
+  let uses = List.rev !generic_uses in
+  let links = Hashtbl.create 64 in
+  let growing =
+    List.concat_map
+      (fun (caller, sp, g, env) ->
+        List.concat_map
+          (fun (h, arg) ->
+            List.map
+              (fun p ->
+                let grows = match repr arg with TParam q -> q <> p | _ -> true in
+                Hashtbl.add links (caller, p) (g, h);
+                ((caller, p), (g, h), grows, sp, arg))
+              (params_in [] arg))
+          env)
+      uses
+    |> List.filter (fun (_, _, grows, _, _) -> grows)
+  in
+  let reaches a b =
+    let seen = Hashtbl.create 16 in
+    let rec go = function
+      | [] -> false
+      | x :: _ when x = b -> true
+      | x :: rest when Hashtbl.mem seen x -> go rest
+      | x :: rest ->
+        Hashtbl.replace seen x ();
+        go (Hashtbl.find_all links x @ rest)
+    in
+    go [ a ]
+  in
+  let name n =
+    match Interp_util.find_sub n "::" 0 with
+    | Some i -> short (String.sub n 0 i) ^ "." ^ String.sub n (i + 2) (String.length n - i - 2)
+    | None -> short n
+  in
+  let reported = Hashtbl.create 8 in
+  List.iter
+    (fun (((caller, _) as from), ((g, h) as to_), _, sp, arg) ->
+      if (not (Hashtbl.mem reported caller)) && reaches to_ from then begin
+        Hashtbl.replace reported caller ();
+        let again = if g = caller then "" else sprintf ", which calls `%s` again" (name caller) in
+        err ctx "E0118" sp
+          (sprintf "`%s` calls itself with type arguments that grow: it calls `%s` with `%s` = `%s`%s" (name caller) (name g) h (show arg) again)
+          ~notes:
+            [ "a generic function is compiled once for each list of type arguments it is called with, so each level would be a new copy, without end; call it with its own type parameters, or with fixed ones" ]
+      end)
+    growing
+
 (* What checking one function's body did beyond its own tree: its
    diagnostics and the program-wide tables it wrote, so that incremental
    checking can put them back without checking the body again. *)
@@ -5372,6 +5430,7 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
   more ();
   Phase.mark (!Phase.check_name ^ ": bodies");
   refuse_compared_params ctx;
+  check_growing_calls ctx;
   let diags =
     List.sort
       (fun (a : Diag.t) (b : Diag.t) -> compare (a.span.file, a.span.lo) (b.span.file, b.span.lo))
