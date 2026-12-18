@@ -4640,18 +4640,17 @@ test "channels" {
        if (k = 0 || not (word s.[k - 1])) && (e >= String.length s || not (word s.[e])) then Some k else ident_at s name (k + 1)
    in
    (* what [name] is in the pieces: "static", "extern" (defined without
-      `static`), or "missing"; and whether the header names it *)
-   let linkage (header, pieces) name =
-     let def line =
-       line <> "" && line.[0] <> ' ' && String.ends_with ~suffix:") {" line
-       && match ident_at line name 0 with Some k -> k > 0 && k + String.length name < String.length line && line.[k + String.length name] = '(' | None -> false
-     in
+      `static`), or "missing"; and whether another piece's header (each
+      piece starts with the header items it uses) declares it *)
+   let linkage (_, pieces) name =
+     let named line = match ident_at line name 0 with Some k -> k > 0 && k + String.length name < String.length line && line.[k + String.length name] = '(' | None -> false in
+     let def line = line <> "" && line.[0] <> ' ' && String.ends_with ~suffix:") {" line && named line in
+     let proto line = line <> "" && line.[0] <> ' ' && String.ends_with ~suffix:");" line && named line in
+     let lines = List.map (String.split_on_char '\n') pieces in
      let found =
-       List.find_map
-         (fun p -> List.find_map (fun l -> if def l then Some (if String.starts_with ~prefix:"static " l then "static" else "extern") else None) (String.split_on_char '\n' p))
-         pieces
+       List.find_map (List.find_map (fun l -> if def l then Some (if String.starts_with ~prefix:"static " l then "static" else "extern") else None)) lines
      in
-     (Option.value found ~default:"missing", ident_at header name 0 <> None)
+     (Option.value found ~default:"missing", List.exists (fun ls -> not (List.exists def ls) && List.exists proto ls) lines)
    in
    let build_run name items want =
      let exe = Filename.concat tmpdir name in
