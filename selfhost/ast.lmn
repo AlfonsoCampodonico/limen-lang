@@ -354,6 +354,9 @@ pub struct FnDecl {
     // a test that takes `clock: virtual Clock`
     pub virtual: Bool,
     pub table: Option[Table],
+    // a property test, `for all (xs: List[Int], n: Int)`: its inputs, which
+    // the runner makes up; the loader writes it as a call of `prop.check`
+    pub forall: List[Param],
     pub public: Bool,
     pub bounds: List[Bound],
     pub foreign: Option[Foreign],

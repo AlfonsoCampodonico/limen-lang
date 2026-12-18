@@ -1489,7 +1489,7 @@ let lower_program ?(tests = false) (user_items : item list) : I.program * gctx =
     (Prelude.items () @ user_items);
   Hashtbl.iter (fun v ens -> match ens with [ en ] -> Hashtbl.replace g.ctors v en | _ -> ()) owners;
   let test_names =
-    let field (p : param) = match p.prm_ty.tdesc with TyName ("Fs", _) -> "fs" | _ -> "clock" in
+    let field (p : param) = match p.prm_ty.tdesc with TyName ("Fs", _) -> "fs" | TyName ("Rand", _) -> "rand" | _ -> "clock" in
     if tests then
       List.filter_map
         (function
@@ -1500,7 +1500,7 @@ let lower_program ?(tests = false) (user_items : item list) : I.program * gctx =
     else []
   in
   let bench_names =
-    let field (p : param) = match p.prm_ty.tdesc with TyName ("Fs", _) -> "fs" | _ -> "clock" in
+    let field (p : param) = match p.prm_ty.tdesc with TyName ("Fs", _) -> "fs" | TyName ("Rand", _) -> "rand" | _ -> "clock" in
     if tests then
       List.filter_map
         (function

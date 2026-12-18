@@ -2535,6 +2535,7 @@ pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item]
     let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", used: map(), vars: 0, guards: 0, cur: new_frame([], TUnit), parents: [], pure_fns: [] }
     let field = |p: ast.Param| match p.ty.desc {
         TyName("Fs", _) => "fs",
+        TyName("Rand", _) => "rand",
         _ => "clock",
     }
     let mut test_names: List[ir.Test] = []

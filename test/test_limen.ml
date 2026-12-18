@@ -4908,6 +4908,63 @@ bench "boom" {
   end;
   (* `check` and `test` with no FILE: every file under limen.toml, a file
      with no `main` in a subdirectory loaded as the package's module *)
+  if selected "cli-prop" then begin
+    let dir = Filename.concat tmpdir "prop" in
+    let contains s sub = Interp_util.find_sub s sub 0 <> None in
+    ignore (Sys.command (sprintf "mkdir -p %s" (Filename.quote dir)));
+    let run name text args =
+      let f = Filename.concat dir name in
+      Out_channel.with_open_bin f (fun oc -> output_string oc text);
+      let o = Filename.concat dir "out" and e = Filename.concat dir "err" in
+      let code =
+        Sys.command
+          (sprintf "cd %s && LIMEN_COMPILER=ocaml %s >%s 2>%s" (Filename.quote dir)
+             (String.concat " " (List.map Filename.quote (cli_exe :: args @ [ name ]))) (Filename.quote o) (Filename.quote e))
+      in
+      (code, untimed (String.trim (read_file o)), read_file e)
+    in
+    let props =
+      "fn my_sort(xs: List[Int]) -> List[Int] {\n    xs.distinct().sort()\n}\n\n\
+       test \"reverse twice\" for all (xs: List[Int]) {\n    assert_eq(xs.reverse().reverse(), xs)\n}\n\n\
+       test \"sort keeps length\" for all (xs: List[Int]) {\n    assert_eq(my_sort(xs).len(), xs.len())\n}\n\n\
+       test \"seeded\" (rand: Rand) {\n    assert(rand.int(0, 10) < 10)\n}\n"
+    in
+    let code, o, e = run "props.lmn" props [ "test" ] in
+    ok "cli-prop-shrinks"
+      (code = 1
+      && o
+         = "ok    reverse twice\nFAIL  sort keeps length\n      property failed for xs = [0, 0] (case 24 of 100): assertion failed: 1 != 2\n      --> props.lmn:9:6\nok    seeded\n3 tests, 1 failed")
+      (o ^ e);
+    let code, o2, e = run "props.lmn" props [ "test"; "--seed"; "5" ] in
+    ok "cli-prop-seed" (code = 1 && o2 <> o && String.length o2 > 0) (o2 ^ e);
+    let code, _, e = run "props.lmn" props [ "test"; "--seed" ] in
+    ok "cli-prop-seed-value" (code = 2 && contains e "--bench-time, --run and --seed need a value") e;
+    let code, _, e = run "bench.lmn" "bench \"b\" for all (x: Int) {\n    x\n}\n" [ "check" ] in
+    ok "cli-prop-bench" (code = 1 && contains e "a bench cannot be a property test") e;
+    let code, _, e = run "untyped.lmn" "test \"t\" for all (x) {\n}\n" [ "check" ] in
+    ok "cli-prop-untyped" (code = 1 && contains e "E0008" && contains e "input `x` needs a type") e;
+    let code, _, e = run "noshape.lmn" "struct P {\n    x: Int,\n}\n\ntest \"t\" for all (p: P) {\n    assert(p.x == p.x)\n}\n" [ "check" ] in
+    ok "cli-prop-no-shape" (code = 1 && contains e "noshape.lmn:5:") e;
+    let fmt_in = "test \"t\" (clock: Clock) for all (a: Int, b: Str) {\n    assert(a == a && b == b)\n}\n" in
+    let code, o, e = run "fmt.lmn" fmt_in [ "fmt"; "--check" ] in
+    ok "cli-prop-fmt" (code = 0) (o ^ e);
+    (* examples in comments *)
+    let doc =
+      "// Joins the parts with `sep`:\n//\n// ```\n// assert_eq(join([\"a\", \"b\"], \"-\"), \"a-b\")\n// ```\n//\n\
+       // ```limen\n// assert_eq(join([\"a\"], \"-\"), \"a-\")\n// ```\n//\n// ```sh\n// not limen\n// ```\n\
+       pub fn join(parts: List[Str], sep: Str) -> Str {\n    parts.join(sep)\n}\n"
+    in
+    let code, o, e = run "doc.lmn" doc [ "test" ] in
+    ok "cli-doctest"
+      (code = 1 && o = "ok    example: join\nFAIL  example: join 2\n      assertion failed: \"a\" != \"a-\"\n      --> doc.lmn:8:4\n2 tests, 1 failed")
+      (o ^ e);
+    let code, _, e = run "open.lmn" "// ```\n// assert(true)\n\nfn main() {}\n" [ "check" ] in
+    ok "cli-doctest-open" (code = 1 && contains e "this example in a comment is not closed" && contains e "open.lmn:1:4") e;
+    let code, _, e = run "where.lmn" "// ```\n// assert(missing)\n// ```\nfn main() {}\n" [ "check" ] in
+    ok "cli-doctest-where" (code = 1 && contains e "where.lmn:2:11") e;
+    let code, o, e = run "doc.lmn" doc [ "doc"; "--html" ] in
+    ok "cli-doctest-html" (code = 0 && contains o "<pre><code>assert_eq(join([&quot;a&quot;, &quot;b&quot;], &quot;-&quot;), &quot;a-b&quot;)</code></pre>") (o ^ e)
+  end;
   if selected "cli-project" then begin
     let dir = Filename.concat tmpdir "project" in
     let write rel text =

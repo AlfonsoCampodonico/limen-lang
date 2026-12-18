@@ -1775,7 +1775,7 @@ test "adds small numbers" {
 ```
 
 - `test "name" { ... }` is a top-level item. Tests get no `root`, so by default they cannot do I/O; they can use groups and channels, and fakes through interfaces.
-- A test can ask the runner for two real capabilities, by declaring them like parameters: `fs: Fs` is a fresh, empty, writable temporary directory, removed when the test ends, and `clock: Clock` is the real clock. `clock: virtual Clock` asks for a clock on virtual time instead (below). Each at most once; anything else is E0306.
+- A test can ask the runner for capabilities, by declaring them like parameters: `fs: Fs` is a fresh, empty, writable temporary directory, removed when the test ends, `clock: Clock` is the real clock, and `rand: Rand` is seeded, so it gives the same numbers every run (others with `limen test --seed N`). `clock: virtual Clock` asks for a clock on virtual time instead (below). Each at most once; anything else is E0306.
 
 ```
 test "saves the config" (fs: Fs) {
@@ -1832,6 +1832,47 @@ test "add" for (a, b, want) in [(1, 2, 3), (2, 2, 4), (-1, 1, 0)] {
 - The cases must be a list literal with at least one case (E0003), so every case is known, and named, before anything runs. To share cases between tests, write the list twice or loop inside one test.
 - Capabilities go before `for`: `test "save" (fs: Fs) for name in ["a.txt", "b.txt"] { ... }`. Each case gets its own fresh directory.
 - The body is type-checked for every case. A problem shows once; when only some cases have it, a note names the case. Two cases with the same text are E0106.
+
+### Property tests
+
+A test can state what holds for every value of some types, rather than for cases written out. The runner makes the values up:
+
+```
+test "reverse twice" for all (xs: List[Int]) {
+    assert_eq(xs.reverse().reverse(), xs)
+}
+
+test "points" (fs: Fs) for all (p: Point, name: Str) {
+    ...
+}
+```
+
+- `for all (name: Type, ...)` after the name (and the capabilities) names the inputs. Each needs a type (E0008), none can be `mut`, there is at least one, and a bench cannot be a property test (E0003). It cannot be a table test at once.
+- An input's type must have a shape (section 19, `shape`): `Int`, `Float`, `Bool`, `Str`, `Bytes`, fixed-width integers, `List`, `Map`, `Option`, `Result`, tuples, and structs and enums that `@derive(shape)`. Anything else is the error `shape.of()` gives, at the inputs.
+- The body runs for 100 inputs. They start small and grow: about the first third are small values (short lists, small numbers), the rest larger, with edge values (0, -1, the largest `Int`, empty strings, multi-byte characters) mixed in. Floats are finite.
+- When the body fails (a failed `assert`, or any panic), the runner shrinks the input: it tries smaller values (shorter lists, numbers nearer 0, earlier variants) and keeps any that still fails, until none is smaller. The test fails with the smallest failing input, written as Limen, the case it was found in and the panic's message, at the test's name: `property failed for xs = [0, 0] (case 24 of 100): assertion failed: 1 != 2`.
+- The inputs come from a seed, so a run repeats: the same inputs, the same failure. The seed is 0 unless `limen test --seed N` gives another, which also seeds every test's `rand: Rand`.
+- A property test is built as a test that takes `rand: Rand` (unless it takes one) and calls the standard library's `prop.check` (section 19), so a file with one uses `prop` and `shape` without writing it.
+
+### Examples in comments
+
+A fenced block in a `//` comment is an example, and `limen test` runs it as a test:
+
+```
+// Joins the parts with `sep`:
+//
+// ```
+// assert_eq(join(["a", "b"], "-"), "a-b")
+// ```
+pub fn join(parts: List[Str], sep: Str) -> Str {
+    parts.join(sep)
+}
+```
+
+- A block opens with a comment line holding just ```` ``` ```` (or ```` ```limen ````) and closes at the next such line; every line between is a `//` line, whose text after the `//` is the code. A fence naming another language (```` ```sh ````) is only text. A block that is not closed before the comment ends is E0003.
+- The code is a test's body: statements, checked with `assert` and `assert_eq`, with the file's items in scope, private ones too. It is parsed and type-checked where it is written, so `limen check` reports a mistake in an example at its line in the comment.
+- An example in the doc comment of an item (section 2) is named `example: NAME` for it, `example: NAME 2` for its second; any other is `example`. `--run example` runs only examples.
+- Only the file being tested has its examples run, as only its tests run; `limen test` with no FILE covers every file. `limen doc` shows a fenced block as code.
 
 ### Benchmarks
 
@@ -2288,7 +2329,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 
 | Module | May take |
 | --- | --- |
-| `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack`, `collections`, `toml`, `bigint`, `decimal`, `shape` | nothing: pure |
+| `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack`, `collections`, `toml`, `bigint`, `decimal`, `shape`, `prop` | nothing: pure |
 | `http` | `net` (Net, Conn) and `listen` (Listener, Conn); trusted with the runtime's own helper that writes a line to stderr, for a handler that panicked |
 | `time` | `clock` and `fs`, for `within` and `load_zone` alone |
 | `sql` | `fs` (the database file's directory); trusted with C (`[trust] foreign = ["sql"]`) to call SQLite |
@@ -3580,6 +3621,18 @@ pub fn write[T](rows: List[T], s: shape.Of[T]) -> Result[Str, Str] {
 - What the derive writes is ordinary Limen, which `limen derive FILE` prints: for `User` above, `let name = shape.str()` and `let age = shape.option(shape.int())`, then a `shape.Of` whose `ty` is `shape.Struct("User", [shape.field("name", "name", name.ty), shape.field("age", "years", age.ty)])`, whose `to` is `|x: User| shape.Fields([(name.to)(x.name), (age.to)(x.age)])`, and whose `from` takes the two fields back out with `shape.fields(v, 2)?` and builds `User { name: (name.from)(f[0])?, age: (age.from)(f[1])? }`. An enum's `to` is a `match` giving `shape.Variant(index, [...])`, and its `from` a `match` on the index.
 - A shape is built each time `shape.of()` runs: keep it in a variable to use it in a loop. Converting through one is slower than a conversion the compiler writes for the type, since every value passes through a `Value`: a struct of five fields written as JSON text through a shape kept in a variable took about 1.05 times as long as `json.encode` in one measurement, and about 1.35 times with `shape.of()` in the loop.
 - `json`, `yaml`, `toml`, `protobuf` and the sql modules do not use shapes: their conversions are written by the compiler for each type, as before.
+
+### prop
+
+What a property test (section 12) runs. A test with `for all` calls it; a program can too.
+
+| Item | Meaning |
+| --- | --- |
+| `check[T](seed: Int, names: List[Str], s: shape.Of[T], body: fn(T)) -> Str` | runs `body` on `cases()` values of `T` made up from `seed`, growing in size, and on a failure (a panic, caught) makes the value smaller while it still fails. Returns `""`, or what failed: `property failed for xs = [0, 0] (case 24 of 100): assertion failed: 1 != 2`, where `names` name the parts of the value (`T` is nested pairs `(A, (B, C))` for several) |
+| `cases() -> Int` | how many values `check` tries: 100 |
+| `written(t: shape.Type, v: shape.Value) -> Str` | a value as Limen writes it, `Point { x: 1, y: 0 }`, `Some("a")`, `map([("k", true)])` |
+
+- A value is made from a list of choices, each a number below some bound, drawn from the seed. Making it smaller works on the choices: deleting runs of them and lowering each toward 0, keeping a change when the value it makes still fails, so the smallest failing value is found for any type with a shape.
 
 ## 20. Not yet
 

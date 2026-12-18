@@ -67,7 +67,7 @@ usage:
   limen eval FILE [-- ARGS...]  (run FILE by interpreting it, as the playground does)
   limen derive FILE        (print what the `@derive`s of FILE's types write)
   limen explain CODE
-  limen test [FILE] [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
+  limen test [FILE] [--run TEXT] [--bench] [--bench-time 1s|100x] [--seed N] [--json]
   limen fmt FILE... [--write | --check] [--pub-fields]
   limen lint FILE... [--fix] [--all] [--json]  (what the checker does not ask for: unused names and results, a `match` that `?` says)
   limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]
@@ -1751,6 +1751,9 @@ struct TestOpts {
     pattern: Option[Str],
     json: Bool,
     coverage: Bool,
+    // what `--seed` gave: every test binary gets it, so a test's `rand: Rand`
+    // and a property test's inputs repeat
+    seed: Int,
 }
 
 // `--bench-time`: `1s`, `500ms`, `2m`, or `100x` for an exact count.
@@ -1780,7 +1783,7 @@ fn parse_bench_time(s: Str) -> Result[(Int, Int), Str] {
 fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
     let err = cx.err
     let mut file: Option[Str] = None
-    let mut o = TestOpts { bench: None, pattern: None, json: false, coverage: false }
+    let mut o = TestOpts { bench: None, pattern: None, json: false, coverage: false, seed: 0 }
     let mut i = 0
     while i < args.len() {
         let a = args[i]
@@ -1805,8 +1808,16 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
             o.json = true
         } else if a == "--coverage" {
             o.coverage = true
-        } else if a == "--bench-time" || a == "--run" {
-            return die_usage(err, "--bench-time and --run need a value")
+        } else if a == "--seed" && more {
+            o.seed = match args[i + 1].parse_int() {
+                Some(n) => n,
+                None => {
+                    return die_usage(err, "--seed needs an integer")
+                },
+            }
+            i = i + 1
+        } else if a == "--bench-time" || a == "--run" || a == "--seed" {
+            return die_usage(err, "--bench-time, --run and --seed need a value")
         } else if a.len() > 1 && a.starts_with("-") {
             return die_usage(err, "unknown test option " + a)
         } else if file.is_none() {
@@ -2092,7 +2103,7 @@ fn run_listed(cx: Ctx, root: Root, o: TestOpts, b: Built, mut ran: Map[Str, Bool
     let mut tests: List[(Str, Result[(), (Str, Str)], Int)] = []
     for t in b.listed.filter(|t| !t.bench) {
         let t0 = clock.now_ms()
-        let (code, text) = run_binary(cx, root, b.path, ["{t.index}"], t.takes_fs, o.coverage, mut ran)
+        let (code, text) = run_binary(cx, root, b.path, ["{t.index}"], t.takes_fs, o, mut ran)
         let ms = clock.now_ms() - t0
         tests.push((t.name, if code == 0 { Ok(()) } else { Err(failure(text)) }, ms))
     }
@@ -2100,7 +2111,7 @@ fn run_listed(cx: Ctx, root: Root, o: TestOpts, b: Built, mut ran: Map[Str, Bool
     let (budget, fixed) = o.bench ?? (0, 0)
     if o.bench.is_some() {
         for t in b.listed.filter(|t| t.bench) {
-            let (code, text) = run_binary(cx, root, b.path, ["bench", "{t.index}", "{budget}", "{fixed}"], t.takes_fs, o.coverage, mut ran)
+            let (code, text) = run_binary(cx, root, b.path, ["bench", "{t.index}", "{budget}", "{fixed}"], t.takes_fs, o, mut ran)
             let p = "limen-bench: "
             let r = text.split("\n").find(|l| l.starts_with(p)).map(|l| l.slice(p.len(), l.len()))
             benches.push((t.name, match r {
@@ -2118,9 +2129,10 @@ fn run_listed(cx: Ctx, root: Root, o: TestOpts, b: Built, mut ran: Map[Str, Bool
 // Run the test binary `exe` with `args` (plus an fs grant to a fresh
 // directory when the test takes Fs), its stdout passed on: its exit status
 // and stderr, without the coverage lines, which go to `ran`.
-fn run_binary(cx: Ctx, root: Root, exe: Str, args: List[Str], takes_fs: Bool, coverage: Bool, mut ran: Map[Str, Bool]) -> (Int, Str) {
+fn run_binary(cx: Ctx, root: Root, exe: Str, args: List[Str], takes_fs: Bool, o: TestOpts, mut ran: Map[Str, Bool]) -> (Int, Str) {
+    let coverage = o.coverage
     let dir = if takes_fs { Some(scratch(cx, root.env, root.rand, "limen-test-")) } else { None }
-    let grant = match dir {
+    let grant = ["--seed", "{o.seed}"] + match dir {
         Some(d) => ["--grant", "fs=" + d],
         None => [],
     }

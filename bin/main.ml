@@ -11,7 +11,7 @@ usage:
   limen eval FILE [-- ARGS...]  (run FILE by interpreting it, as the playground does)
   limen derive FILE        (print what the `@derive`s of FILE's types write)
   limen explain CODE
-  limen test [FILE] [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
+  limen test [FILE] [--run TEXT] [--bench] [--bench-time 1s|100x] [--seed N] [--json]
   limen fmt FILE... [--write | --check] [--pub-fields]
   limen lint FILE... [--fix] [--all] [--json]  (what the checker does not ask for: unused names and results, a `match` that `?` says)
   limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]
@@ -268,12 +268,17 @@ let take_coverage text =
 
 (* Run the native test binary [exe] with [args] (plus an fs grant to a fresh
    directory when [takes_fs]). Returns the exit status, stderr and seconds. *)
+(* What `--seed` gave `limen test`, passed to every test binary: a test's
+   `rand: Rand`, and a property test's inputs, come from it, so a run
+   repeats. *)
+let test_seed = ref 0
+
 let run_test_binary exe args takes_fs =
   let err = exe ^ ".err" in
   let fd = Unix.openfile err [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o600 in
   (* a test that takes Fs gets a fresh directory, removed afterwards *)
   let dir = if takes_fs then Some (Caps.test_dir ()) else None in
-  let grant = match dir with Some d -> [| "--grant"; "fs=" ^ d |] | None -> [||] in
+  let grant = Array.append [| "--seed"; string_of_int !test_seed |] (match dir with Some d -> [| "--grant"; "fs=" ^ d |] | None -> [||]) in
   let start = Unix.gettimeofday () in
   let pid = Unix.create_process exe (Array.concat [ [| exe |]; args; grant ]) Unix.stdin Unix.stdout fd in
   let _, status = Unix.waitpid [] pid in
@@ -724,7 +729,8 @@ let test_project (o : test_opts) =
         let errs = Diag.errors ds in
         if errs <> [] then begin
           if not o.json then List.iter (fun d -> let r = Diag.render d in if fresh r then (prerr_string r; prerr_newline ())) errs;
-          Some (Error (file, errs))
+          (* the JSON now, while the file's text is at hand for the lines *)
+          Some (Error (file, errs, Diag.list_to_json errs))
         end
         else
           let numbered bench =
@@ -744,7 +750,7 @@ let test_project (o : test_opts) =
   let total = Unix.gettimeofday () -. start in
   let tests = List.concat_map (function Ok (f, t, _) -> List.map (fun x -> (f, x)) t | Error _ -> []) runs in
   let benches = List.concat_map (function Ok (f, _, b) -> List.map (fun x -> (f, x)) b | Error _ -> []) runs in
-  let broken = List.filter_map (function Error (f, ds) -> Some (f, ds) | Ok _ -> None) runs in
+  let broken = List.filter_map (function Error (f, ds, j) -> Some (f, ds, j) | Ok _ -> None) runs in
   let failed =
     List.length (List.filter (fun (_, (_, r, _)) -> Result.is_error r) tests)
     + List.length (List.filter (fun (_, (_, r)) -> Result.is_error r) benches)
@@ -774,7 +780,7 @@ let test_project (o : test_opts) =
         benches
     in
     (* a file that does not check, with its diagnostics as `check --json` gives them *)
-    let errors = List.map (fun (f, ds) -> "{\"file\":" ^ to_string (String f) ^ "," ^ String.sub (Diag.list_to_json ds) 1 (String.length (Diag.list_to_json ds) - 1)) broken in
+    let errors = List.map (fun (f, _, j) -> "{\"file\":" ^ to_string (String f) ^ "," ^ String.sub j 1 (String.length j - 1)) broken in
     let body =
       to_string (Obj [ ("tests", List tests); ("benches", List benches); ("passed", Int passed); ("failed", Int failed); ("seconds", Float (micro total)) ])
     in
@@ -787,7 +793,7 @@ let test_project (o : test_opts) =
     in
     List.iter
       (function
-        | Error (f, ds) -> Printf.printf "FAIL  %s\n      %s\n" f (count (List.length ds) "error")
+        | Error (f, ds, _) -> Printf.printf "FAIL  %s\n      %s\n" f (count (List.length ds) "error")
         | Ok (f, t, _) ->
           List.iter
             (fun (name, r, secs) ->
@@ -1002,7 +1008,9 @@ let () =
       | "--run" :: p :: r -> go file { o with pattern = Some p } r
       | "--json" :: r -> go file { o with json = true } r
       | "--coverage" :: r -> go file { o with coverage = true } r
-      | ("--bench-time" | "--run") :: [] -> die_usage "--bench-time and --run need a value"
+      | "--seed" :: n :: r -> (
+        match int_of_string_opt n with Some n -> test_seed := n; go file o r | None -> die_usage "--seed needs an integer")
+      | ("--bench-time" | "--run" | "--seed") :: [] -> die_usage "--bench-time, --run and --seed need a value"
       | a :: _ when String.length a > 1 && a.[0] = '-' -> die_usage ("unknown test option " ^ a)
       | f :: r when file = None -> go (Some f) o r
       | _ :: _ -> die_usage "test takes one FILE"

@@ -608,9 +608,17 @@ of it breaks code, so it can land in a 1.x.
   file with no `main` in a subdirectory is loaded as the package's module
   (from the root), so `limen test util/strings.lmn` works on its own too.
 - Property tests: a test whose inputs the runner makes up, from the type's
-  shape, and makes smaller when one fails, repeatable with a seed.
+  shape, and makes smaller when one fails, repeatable with a seed. Done:
+  `test "rev" for all (xs: List[Int]) { ... }` runs 100 inputs made from
+  their shapes, shrinks a failing one to the smallest that still fails and
+  prints it as Limen; `limen test --seed N` picks other inputs, and a test
+  can take a seeded `rand: Rand`. The standard library's `prop` does the
+  work.
 - Examples in doc comments that `limen test` checks and runs, so a
-  library's documentation cannot fall behind its code.
+  library's documentation cannot fall behind its code. Done: a fenced
+  block in a `//` comment is a test named for the item it documents
+  (`example: join`), checked where it is written; `limen doc --html`
+  shows it as code.
 
 ## After 1.0
 

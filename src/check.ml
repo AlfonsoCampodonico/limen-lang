@@ -4613,13 +4613,13 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
           (List.fold_left2
              (fun seen (p : param) t ->
                match repr t with
-               | (TCap Fs | TCap Clock) as c when not (List.mem c seen) -> c :: seen
+               | (TCap Fs | TCap Clock | TCap Rand) as c when not (List.mem c seen) -> c :: seen
                | TErr -> seen
                | t ->
                  err ctx "E0306" p.prm_span
                    (if List.mem t seen then sprintf "a test can take `%s` only once" (show t)
                     else sprintf "a test cannot take `%s`" (show t))
-                   ~notes:[ "a test can take `fs: Fs` (a fresh temporary directory) and `clock: Clock`; pass anything else through an interface" ];
+                   ~notes:[ "a test can take `fs: Fs` (a fresh temporary directory), `clock: Clock` and `rand: Rand` (seeded, so a run repeats); pass anything else through an interface" ];
                  seen)
              [] d.fn_params s.ps);
       (* a bench measures real time *)
