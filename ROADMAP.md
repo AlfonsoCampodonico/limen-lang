@@ -325,10 +325,10 @@ kubeconfig.
   before pushing. The same key signs each release's `SHA256SUMS`
   (`SHA256SUMS.asc`). `dev/release/test-apt.sh` publishes made-up packages
   with a throwaway key, and on Linux has apt itself install from them and
-  refuse a tampered index or another key; CI runs it. Left: the first
-  release through it, after which the book's install script adds the
-  repository instead of installing the `.deb` directly.
-- Homebrew core, and Intel Macs.
+  refuse a tampered index or another key; CI runs it. 0.9.2 to 0.9.4
+  shipped through it, and the book's install script adds the repository
+  on Debian and Ubuntu and installs from it instead of the `.deb`.
+- Homebrew core.
 - One release script (done, 0.8.12): `dev/release/release.sh VERSION`
   builds all three, writes `SHA256SUMS`, checks the macOS binary, publishes
   and bumps the formula. It updates the book too (`dev/release/book.sh`):
