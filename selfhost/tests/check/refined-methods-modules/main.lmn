@@ -1,0 +1,8 @@
+// A refined type's methods in another module: a `pub` one is called, a
+// private one is E0402.
+use net
+
+fn main(root: Root) {
+    let p: net.Port = 22
+    root.stdout.print("{p.privileged()} {p.secret()}")
+}

@@ -1913,7 +1913,7 @@ and expect ctx f e want =
   | EUn (Neg, { edesc = EInt _; _ }), TFixed (false, bits) ->
     err ctx "E0201" e.espan (sprintf "a `UInt%d` cannot be negative" bits);
     e.ety <- want
-  | EList es, TList el when (match repr el with TFixed _ | TRefined _ -> true | _ -> false) ->
+  | EList es, TList el when (match repr el with TFixed _ -> true | _ -> has_refined el) ->
     List.iter (fun x -> expect ctx f x el) es;
     e.ety <- want
   | EList es, TSimd (el, n) ->
@@ -1951,8 +1951,9 @@ and expect ctx f e want =
     expect ctx f body t;
     e.ety <- want
   (* `Err(x)` or `Some(x)` where a `dyn` payload is expected: the expected
-     type reaches the arguments, so `x` becomes `dyn` *)
-  | ECall (callee, args), TNamed (_, targs) when List.exists has_dyn targs ->
+     type reaches the arguments, so `x` becomes `dyn`; or a refined one, so
+     `Some(80)` is checked as an `Option[Port]` *)
+  | ECall (callee, args), TNamed (_, targs) when List.exists (fun t -> has_dyn t || has_refined t) targs ->
     let t = check_call ~want ctx f e callee args e.espan in
     e.ety <- t;
     unify_at ctx e.espan want t
@@ -1975,7 +1976,8 @@ and expect ctx f e want =
     List.iter (fun x -> expect ctx f x el) es;
     e.ety <- want
   | EStruct (n, _, fields), TNamed (tn, ts)
-    when is_tuple_name n && n = tn && List.length fields = List.length ts && List.exists (fun (_, _, x) -> needs_type x) fields ->
+    when is_tuple_name n && n = tn && List.length fields = List.length ts
+         && (List.exists (fun (_, _, x) -> needs_type x) fields || List.exists has_refined ts) ->
     List.iter2 (fun (_, _, x) t -> expect ctx f x t) fields ts;
     e.ety <- want
   | _, TDyn (i, a) -> coerce ctx e (check_expr ctx f e) (i, a)
@@ -2754,8 +2756,10 @@ and check_method_value ?rt ctx f e recv name nsp args =
       repr t
     | None, _ -> repr (check_expr ctx f recv)
   in
-  (* a refined value has its base's methods *)
-  let rt = unrefined rt in
+  (* a method declared on a refined type, `fn privileged(self: Port)`;
+     otherwise a refined value has its base's methods *)
+  let own_refined = match rt with TRefined (n, _) when Hashtbl.mem ctx.fns (n ^ "::" ^ name) -> Some (n ^ "::" ^ name) | _ -> None in
+  let rt = if own_refined <> None then rt else unrefined rt in
   let name =
     match rt with
     | TNamed ("Result", _) when name = "map_err" ->
@@ -2821,10 +2825,20 @@ and check_method_value ?rt ctx f e recv name nsp args =
       did_you_mean ctx ~notes "E0105" nsp (sprintf "no method `%s` on `%s`" name g) name declared;
       check_args ctx f args;
       TErr)
-  | _ when builtin_method ctx rt name nsp.file <> None -> (
+  | _ when own_refined <> None || builtin_method ctx rt name nsp.file <> None -> (
     (* a method this file added to a built-in type: rewritten to a plain call
-       of `Str::name` (or `mod.Str::name`), receiver first *)
-    let key = Option.get (builtin_method ctx rt name nsp.file) in
+       of `Str::name` (or `mod.Str::name`), receiver first; a refined type's
+       own method too, since lowering sees only its base *)
+    let key = match own_refined with Some k -> k | None -> Option.get (builtin_method ctx rt name nsp.file) in
+    (match (own_refined, rt) with
+     | Some _, TRefined (n, _) -> (
+       deprecated_use ctx ~what:name ~key nsp;
+       match Hashtbl.find_opt method_owner key with
+       | Some (false, file) when file <> nsp.file ->
+         err ctx "E0402" nsp (sprintf "method `%s` is private to the module that defines `%s`" name n)
+           ~notes:[ sprintf "mark it `pub fn` in %s to use it here" file ]
+       | _ -> ())
+     | _ -> ());
     let env, t = instantiate (Hashtbl.find ctx.fns key) in
     add_bounds key env nsp;
     match t with
@@ -4563,7 +4577,7 @@ let check_fn ctx (d : fn_decl) (s : fsig) =
          ~notes:[ "hand it out with `yield`" ])
   | t when has_dyn t -> expect_block ctx f d.fn_body s.ret (* the body's value becomes `dyn`, branch by branch *)
   | _ when (match d.fn_body.tail with Some x -> needs_type x | None -> false)
-           || (match repr s.ret with TRefined _ | TList (TRefined _) -> true | _ -> false)
+           || has_refined s.ret
            || (match (d.fn_body.tail, repr s.ret) with Some { edesc = EInt _ | EFloat _ | EList _ | EUn (Neg, { edesc = EInt _ | EFloat _; _ }); _ }, (TFixed _ | TList (TFixed _) | TFloat32 | TList TFloat32) -> true | _ -> false) ->
     (* a closure in the body's value takes its types from the return type *)
     expect_block ctx f d.fn_body s.ret
@@ -4684,6 +4698,13 @@ let check_self ctx d ps =
     | TNamed (n, _) when (Hashtbl.mem ctx.structs n || Hashtbl.mem ctx.enums n) && not (builtin n) -> ()
     | TErr -> ()
     | TParam "Self" when String.contains d.fn_name '$' -> () (* an interface's default method *)
+    | TRefined (n, b) ->
+      (* a method on a refined type; it has its base's methods too, so it
+         cannot take one of their names *)
+      let name = match String.rindex_opt d.fn_name ':' with Some i -> String.sub d.fn_name (i + 1) (String.length d.fn_name - i - 1) | None -> d.fn_name in
+      if List.mem_assoc name (methods b) || (match builtin_tname b with Some bn -> List.mem name (Prelude.method_names bn) | None -> false) then
+        err ctx "E0106" d.fn_span (sprintf "`%s` already has a method `%s`, from its base `%s`" (short n) name (show b))
+          ~notes:[ "a refined value has its base's methods; give this one another name" ]
     | _ when d.fn_span.file = Prelude.methods_file -> ()
     | t when builtin_tname t <> None ->
       (* a method on a built-in type: private to its file, and no clash with a built-in method *)
@@ -4695,7 +4716,7 @@ let check_self ctx d ps =
           ~notes:[ "export a plain function instead, as in `pub fn shout(s: Str) -> Str`" ]
     | t ->
       err ctx "E0110" prm_span
-        (sprintf "methods can only be defined on struct and enum types and on Int, Float, Bool, Str, List, Map, Option, Result and IoError, not on `%s`" (show t))
+        (sprintf "methods can only be defined on struct, enum and refined types and on Int, Float, Bool, Str, List, Map, Option, Result and IoError, not on `%s`" (show t))
         ~notes:[ "write a plain function that takes the value instead, and rename the parameter" ])
   | _ -> ()
 
