@@ -287,6 +287,111 @@ let chunking total =
   let m = max 2048 (min piece_lines_max (pow2 1)) in
   (m, max 1 (m / 128))
 
+(* ---------- each piece's own header ----------
+   A piece gets only the items of the program's header that it names,
+   and those they name, in the header's order: a new type or function
+   elsewhere in the program then leaves its text, its object in the build
+   cache, as they were, and the C compiler reads far less for each piece.
+   An item says what it defines by its shape (a typedef, a struct, a
+   #define, a LIMEN_ macro's first argument, a function or prototype, a
+   variable); one whose shape says nothing goes to every piece. A name
+   with a definition's name and `_` in front (`T1_dup`, which LIMEN_LIST_FUNCS
+   pastes from `T1`) counts as naming that definition too, and the other
+   way round. *)
+let ident_char c = match c with 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> true | _ -> false
+
+(* The identifiers of [t], once each, outside numbers. *)
+let idents t =
+  let seen = Hashtbl.create 16 in
+  let m = String.length t in
+  let j = ref 0 and out = ref [] in
+  while !j < m do
+    if ident_char t.[!j] then begin
+      let st = !j in
+      while !j < m && ident_char t.[!j] do incr j done;
+      match t.[st] with
+      | '0' .. '9' -> ()
+      | _ ->
+        let w = String.sub t st (!j - st) in
+        if not (Hashtbl.mem seen w) then (Hashtbl.replace seen w (); out := w :: !out)
+    end
+    else incr j
+  done;
+  !out
+
+(* The identifier ending just before [i] in [s] (spaces before it skipped). *)
+let ident_before s i =
+  let rec skip k = if k > 0 && (s.[k - 1] = ' ' || s.[k - 1] = '*') then skip (k - 1) else k in
+  let e = skip i in
+  let rec back k = if k > 0 && ident_char s.[k - 1] then back (k - 1) else k in
+  let b = back e in
+  if b < e && not (match s.[b] with '0' .. '9' -> true | _ -> false) then Some (String.sub s b (e - b)) else None
+
+(* What a header item defines: None when its shape doesn't say. *)
+let item_defines t =
+  let first = match String.index_opt t '\n' with Some k -> String.sub t 0 k | None -> t in
+  let starts p = String.starts_with ~prefix:p first in
+  let after p = String.sub first (String.length p) (String.length first - String.length p) in
+  let upto_stop s = let n = String.length s in let rec go k = if k < n && ident_char s.[k] then go (k + 1) else k in String.sub s 0 (go 0) in
+  let named n = if n = "" then None else Some n in
+  if starts "#define " then named (upto_stop (after "#define "))
+  else if starts "LIMEN_" then (match String.index_opt first '(' with Some k -> named (upto_stop (String.trim (String.sub first (k + 1) (String.length first - k - 1)))) | None -> None)
+  else if starts "typedef " then
+    if String.contains first '(' then None
+    else (match String.rindex_opt first ';' with Some k -> ident_before first k | None -> None)
+  else if (starts "struct " || starts "union " || starts "enum ") && String.contains first '{' then
+    named (upto_stop (String.trim (String.sub first (String.index first ' ') (String.length first - String.index first ' '))))
+  else if starts "extern " || starts "static const " || starts "const " then
+    (* a variable or a constant table: its name comes before `[`, ` =` or `;` *)
+    let stop = List.fold_left (fun m c -> match String.index_opt first c with Some k -> min m k | None -> m) (String.length first) [ '['; '='; ';'; '(' ] in
+    if stop < String.length first && first.[stop] = '(' then
+      (* an extern function's prototype *)
+      ident_before first stop
+    else ident_before first stop
+  else if String.starts_with ~prefix:"/*" first || starts "#" then None
+  else
+    match String.index_opt first '(' with
+    | Some k when (match String.index_opt first '=' with Some e -> e > k | None -> true) -> ident_before first k
+    | _ -> None
+
+let piece_headers (items : string array) (pieces : string array) =
+  let n = Array.length items in
+  let words = Array.map idents items in
+  (* a name and the items that define it; a prefix (up to a `_`) of a
+     defined name, and the items that define such names *)
+  let defs = Hashtbl.create (2 * n) and under = Hashtbl.create (4 * n) in
+  let always = ref [] in
+  Array.iteri
+    (fun i t ->
+      match item_defines t with
+      | Some d ->
+        Hashtbl.add defs d i;
+        String.iteri (fun k c -> if c = '_' && k > 0 then Hashtbl.add under (String.sub d 0 k) i) d
+      | None -> always := i :: !always)
+    items;
+  Array.map
+    (fun piece ->
+      let keep = Array.make n false in
+      let todo = ref [] in
+      let take i = if not keep.(i) then (keep.(i) <- true; todo := i :: !todo) in
+      List.iter take !always;
+      let name w =
+        List.iter take (Hashtbl.find_all defs w);
+        List.iter take (Hashtbl.find_all under w);
+        String.iteri (fun k c -> if c = '_' && k > 0 then List.iter take (Hashtbl.find_all defs (String.sub w 0 k))) w
+      in
+      List.iter name (idents piece);
+      while !todo <> [] do
+        let i = List.hd !todo in
+        todo := List.tl !todo;
+        List.iter name words.(i)
+      done;
+      let b = Buffer.create 65536 in
+      (* blank items are left out: how many there are changes with the program *)
+      Array.iteri (fun i t -> if keep.(i) && String.trim t <> "" then (Buffer.add_string b t; Buffer.add_char b '\n')) items;
+      Buffer.contents b)
+    pieces
+
 (* The program's C (what follows the runtime) as the header its pieces
    share, and the pieces. Everything at the top level of generated C starts
    in the first column, and a function's signature is on its first line.
@@ -436,16 +541,18 @@ let split_program text =
     List.iter (fun (p, name, _) -> Option.iter (fun f -> Hashtbl.replace home f p) name) defs;
     (* the piece a function stays static in *)
     let local f = match Hashtbl.find_opt home f with Some p when (let r = !(Hashtbl.find moved f) in r = -1 || r = p) -> Some p | _ -> None in
-    let header = Buffer.create (String.length text / 4) in
+    (* the header's items, newest first *)
+    let hents = ref [] in
+    let hadd t = hents := t :: !hents in
     let pieces = Array.init count (fun _ -> Buffer.create (total * 40 / count)) in
-    let declare f s = match local f with Some p -> add pieces.(p) s | None -> add header (unstatic s) in
+    let declare f s = match local f with Some p -> add pieces.(p) s | None -> hadd (unstatic s) in
     let in_header l = match Hashtbl.find_opt lits l with Some (_, users) -> List.mem outside !users | None -> false in
     List.iter
       (function
-        | `Text t -> add header t
-        | `Lit (l, ext) -> if in_header l then add header ext
+        | `Text t -> hadd t
+        | `Lit (l, ext) -> if in_header l then hadd ext
         | `Sig (f, s) -> declare f s
-        | `Proto p -> let f = name_of p in if Hashtbl.mem moved f then declare f p else add header p)
+        | `Proto p -> let f = name_of p in if Hashtbl.mem moved f then declare f p else hadd p)
       shared;
     Buffer.add_buffer pieces.(0) vars;
     (* each literal: once, in piece 0, when the header names it; else
@@ -461,7 +568,9 @@ let split_program text =
       (fun (p, name, t) ->
         add pieces.(p) (match name with Some f when local f = None -> unstatic t | _ -> t))
       defs;
-    Some (Buffer.contents header, Array.to_list (Array.map Buffer.contents pieces))
+    let pieces = Array.map Buffer.contents pieces in
+    let heads = piece_headers (Array.of_list (List.rev !hents)) pieces in
+    Some ("", Array.to_list (Array.mapi (fun i p -> heads.(i) ^ p) pieces))
   with Odd -> None
 
 (* Start [argv] with its output going to [log]; the pid. *)

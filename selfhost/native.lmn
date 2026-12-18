@@ -791,20 +791,20 @@ pub fn split_program(text: Str) -> Option[(Str, List[Str])] {
     }
     for e in shared {
         match e {
-            HeaderText(t) => header.push(t + "\n"),
+            HeaderText(t) => header.push(t),
             HeaderLit(l, ext) => {
                 if in_header(l) {
-                    header.push(ext + "\n")
+                    header.push(ext)
                 }
             },
-            HeaderProto(t) if !moved.contains(name_of(t)) => header.push(t + "\n"),
+            HeaderProto(t) if !moved.contains(name_of(t)) => header.push(t),
             HeaderProto(t) => match local.get(name_of(t)) {
                 Some(q) => pieces[q].push(t + "\n"),
-                None => header.push(unstatic(t) + "\n"),
+                None => header.push(unstatic(t)),
             },
             HeaderSig(f, t) => match local.get(f) {
                 Some(q) => pieces[q].push(t + "\n"),
-                None => header.push(unstatic(t) + "\n"),
+                None => header.push(unstatic(t)),
             },
         }
     }
@@ -834,7 +834,215 @@ pub fn split_program(text: Str) -> Option[(Str, List[Str])] {
         }
         pieces[q].push((if keep { t } else { unstatic(t) }) + "\n")
     }
-    Some((header.join(""), pieces.map(|q| q.join(""))))
+    let bodies = pieces.map(|q| q.join(""))
+    let heads = piece_headers(header, bodies)
+    let mut joined: List[Str] = []
+    for (i, b) in bodies.with_index() {
+        joined.push(heads[i] + b)
+    }
+    Some(("", joined))
+}
+
+// ---------- each piece's own header ----------
+// As piece_headers in src/native.ml: a piece gets only the items of the
+// program's header that it names, and those they name, in the header's
+// order, so a new type or function elsewhere leaves its text (and its
+// object in the build cache) as it was. An item says what it defines by
+// its shape; one whose shape says nothing goes to every piece. A name
+// with a definition's name and `_` in front (`T1_dup`, pasted from `T1`)
+// names that definition too, and the other way round.
+
+// The identifiers of `t`, once each, outside numbers.
+fn idents(t: Str) -> List[Str] {
+    let b = t.bytes()
+    let m = b.len()
+    let mut seen: Map[Str, Bool] = map()
+    let mut out: List[Str] = []
+    let mut j = 0
+    while j < m {
+        if !word_byte(b[j]) {
+            j = j + 1
+            continue
+        }
+        let s = j
+        while j < m && word_byte(b[j]) {
+            j = j + 1
+        }
+        if digit(b[s]) {
+            continue
+        }
+        let w = t.slice(s, j)
+        if !seen.contains(w) {
+            seen[w] = true
+            out.push(w)
+        }
+    }
+    out
+}
+
+// The identifier ending just before `i` in `s`, spaces and `*` before it
+// skipped.
+fn ident_before(s: Str, i: Int) -> Option[Str] {
+    let b = s.bytes()
+    let mut e = i
+    while e > 0 && (b[e - 1] == 32 || b[e - 1] == 42) {
+        e = e - 1
+    }
+    let mut k = e
+    while k > 0 && word_byte(b[k - 1]) {
+        k = k - 1
+    }
+    if k < e && !digit(b[k]) { Some(s.slice(k, e)) } else { None }
+}
+
+// The identifier `s` starts with.
+fn leading_ident(s: Str) -> Str {
+    let b = s.bytes()
+    let mut k = 0
+    while k < b.len() && word_byte(b[k]) {
+        k = k + 1
+    }
+    s.slice(0, k)
+}
+
+fn named(n: Str) -> Option[Str] {
+    if n == "" { None } else { Some(n) }
+}
+
+// What a header item defines: None when its shape doesn't say.
+fn item_defines(t: Str) -> Option[Str] {
+    let first = match t.index_of("\n") {
+        Some(k) => t.slice(0, k),
+        None => t,
+    }
+    let after = |p: Str| first.slice(p.len(), first.len())
+    if first.starts_with("#define ") {
+        return named(leading_ident(after("#define ")))
+    }
+    if first.starts_with("LIMEN_") {
+        return match first.index_of("(") {
+            Some(k) => named(leading_ident(first.slice(k + 1, first.len()).trim())),
+            None => None,
+        }
+    }
+    if first.starts_with("typedef ") {
+        if first.contains("(") {
+            return None
+        }
+        return match first.last_index_of(";") {
+            Some(k) => ident_before(first, k),
+            None => None,
+        }
+    }
+    if (first.starts_with("struct ") || first.starts_with("union ") || first.starts_with("enum ")) && first.contains("\{") {
+        let sp = first.index_of(" ") ?? 0
+        return named(leading_ident(first.slice(sp, first.len()).trim()))
+    }
+    if first.starts_with("extern ") || first.starts_with("static const ") || first.starts_with("const ") {
+        let mut stop = first.len()
+        for c in ["[", "=", ";", "("] {
+            match first.index_of(c) {
+                Some(k) if k < stop => {
+                    stop = k
+                },
+                _ => {},
+            }
+        }
+        return ident_before(first, stop)
+    }
+    if first.starts_with("/*") || first.starts_with("#") {
+        return None
+    }
+    match first.index_of("(") {
+        Some(k) => {
+            let before_eq = match first.index_of("=") {
+                Some(e) => e > k,
+                None => true,
+            }
+            if before_eq { ident_before(first, k) } else { None }
+        },
+        None => None,
+    }
+}
+
+fn piece_headers(items: List[Str], pieces: List[Str]) -> List[Str] {
+    let n = items.len()
+    let words = items.map(|t| idents(t))
+    let mut defs: Map[Str, List[Int]] = map()
+    let mut under: Map[Str, List[Int]] = map()
+    let mut always: List[Int] = []
+    for (i, t) in items.with_index() {
+        match item_defines(t) {
+            Some(d) => {
+                defs[d] = (defs.get(d) ?? []) + [i]
+                let db = d.bytes()
+                let mut k = 1
+                while k < db.len() {
+                    if db[k] == 95 {
+                        let p = d.slice(0, k)
+                        under[p] = (under.get(p) ?? []) + [i]
+                    }
+                    k = k + 1
+                }
+            },
+            None => always.push(i),
+        }
+    }
+    let mut heads: List[Str] = []
+    for piece in pieces {
+        let mut keep: List[Bool] = []
+        while keep.len() < n {
+            keep.push(false)
+        }
+        let mut todo: List[Int] = []
+        for i in always {
+            if !keep[i] {
+                keep[i] = true
+                todo.push(i)
+            }
+        }
+        let mut pending = idents(piece)
+        let mut at = 0
+        while true {
+            while at < pending.len() {
+                let w = pending[at]
+                at = at + 1
+                let mut found = (defs.get(w) ?? []) + (under.get(w) ?? [])
+                let wb = w.bytes()
+                let mut k = 1
+                while k < wb.len() {
+                    if wb[k] == 95 {
+                        found = found + (defs.get(w.slice(0, k)) ?? [])
+                    }
+                    k = k + 1
+                }
+                for i in found {
+                    if !keep[i] {
+                        keep[i] = true
+                        todo.push(i)
+                    }
+                }
+            }
+            match todo.pop() {
+                Some(i) => {
+                    pending = words[i]
+                    at = 0
+                },
+                None => {
+                    break
+                },
+            }
+        }
+        // blank items are left out: how many there are changes with the program
+        let mut out: List[Str] = []
+        for (i, t) in items.with_index() {
+            if keep[i] && t.trim() != "" {
+                out.push(t + "\n")
+            }
+        }
+        heads.push(out.join(""))
+    }
+    heads
 }
 
 // Marks in `moved` and `lit_users` who names each moved function and
