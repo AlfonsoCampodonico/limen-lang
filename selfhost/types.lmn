@@ -564,6 +564,15 @@ pub fn chan_kind(self: Subst, t: Ty) -> Option[Str] {
     })
 }
 
+// Does `t` mention a refined type, `Port` in `Option[Port]`? A literal
+// checked against one needs the expected type to reach it.
+pub fn has_refined(self: Subst, t: Ty) -> Bool {
+    self.exists(t, |u| match self.repr(u) {
+        TRefined(_, _) => true,
+        _ => false,
+    })
+}
+
 // Does `t` mention a `dyn` type?
 pub fn has_dyn(self: Subst, t: Ty) -> Bool {
     self.exists(t, |u| match self.kind(u) {

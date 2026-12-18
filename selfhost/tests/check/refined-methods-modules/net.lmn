@@ -1,0 +1,9 @@
+pub type Port = Int where 1..=65535
+
+pub fn privileged(self: Port) -> Bool {
+    self < 1024
+}
+
+fn secret(self: Port) -> Int {
+    self * 2
+}

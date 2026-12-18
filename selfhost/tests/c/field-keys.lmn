@@ -27,8 +27,8 @@ struct Person {
 }
 
 fn people(db: sql.Db) -> Result[List[Person], IoError] {
-    db.exec("INSERT INTO people VALUES (?, ?, ?)", sql.values(Person { id: 1, full_name: "Ada", note: None }))?
-    db.all("SELECT * FROM people", [])
+    db.exec(sql.raw("INSERT INTO people VALUES (?, ?, ?)", sql.values(Person { id: 1, full_name: "Ada", note: None })))?
+    db.all(sql"SELECT * FROM people")
 }
 
 // the same struct through postgres: its own conversions, with the same keys

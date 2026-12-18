@@ -67,7 +67,17 @@ let item_pub = function IFn d -> d.fn_pub | IStruct s -> s.st_pub | IEnum e -> e
 (* A module's items by bare name, methods left out. *)
 let own_items (items : item list) =
   let own = Hashtbl.create 16 in
-  List.iter (fun i -> if not (is_method i) then Hashtbl.replace own (item_name i) i) items;
+  List.iter
+    (fun i ->
+      if not (is_method i) then begin
+        Hashtbl.replace own (item_name i) i;
+        (* the functions a contract is checked by, written in loading *)
+        match i with
+        | IFn { fn_contracts = _ :: _; fn_name; _ } ->
+          List.iter (fun h -> Hashtbl.replace own (fn_name ^ "$" ^ h) i) [ "requires"; "ensures"; "body"; "post" ]
+        | _ -> ()
+      end)
+    items;
   own
 
 let errors : Diag.t list ref = ref []
@@ -175,12 +185,23 @@ let parse path src =
 
 (* ---------- renaming ---------- *)
 
+(* The `mut` parameters [muts] that [e] reads, in the order it first reads them. *)
+let old_reads muts (e : expr) =
+  let names = ref [] in
+  Derive.iter_expr (fun (y : expr) -> match y.edesc with EVar n when List.mem n muts && not (List.mem n !names) -> names := !names @ [ n ] | _ -> ()) e;
+  !names
+
+
 type env = {
   self : modinfo;
   mods : (string, modinfo) Hashtbl.t;
   own : (string, item) Hashtbl.t; (* this module's items by bare name *)
   gens : string list; (* type parameters in scope *)
   fresh : bool; (* give every expression a new node, even one renaming leaves alone *)
+  olds : string list;
+      (* in a contract's `f$ensures`, the `mut` parameters whose values on
+         entry it is given, as `old$m`: `old(e)` is read as
+         `{ let m = old$m; e }` for those `e` reads (Modules.contracts) *)
 }
 
 (* Renaming keeps the parts of the tree it leaves alone, so a large program
@@ -569,6 +590,10 @@ let rec expr env locals (e : expr) : expr =
       let a' = ex a in
       if a' == a && b' == b then e.edesc else EBin (op, a', b')
     | EUn (op, a) -> let a' = ex a in if a' == a then e.edesc else EUn (op, a')
+    | ECall ({ edesc = EVar "old"; _ }, [ inner ]) when env.olds <> [] && (not (List.mem "old" locals)) && old_reads env.olds inner <> [] ->
+      (* `old(e)` in a contract's `ensures`: `e` on the values on entry *)
+      let lets = List.map (fun n -> { sdesc = SLet (false, n, inner.espan, None, mk (EVar ("old$" ^ n)) inner.espan); sspan = inner.espan }) (old_reads env.olds inner) in
+      (ex { e with edesc = EBlock { stmts = lets; tail = Some inner; bspan = e.espan } }).edesc
     | ECall ({ edesc = EVar (("embed" | "embed_bytes" | "embed_dir") as name); _ }, args)
       when (not (List.mem name locals)) && not (Hashtbl.mem env.own name) -> (
       let literal = match args with [ { edesc = EStr [ SPLit p ]; _ } ] -> Some p | [ { edesc = EStr []; _ } ] -> Some "" | _ -> None in
@@ -582,6 +607,9 @@ let rec expr env locals (e : expr) : expr =
         err "E0405" e.espan
           (Printf.sprintf "`%s` takes one argument, a string literal with the path, as in `%s(\"page.html\")`" name name);
         EStr [])
+    | ECall ({ edesc = EVar a; espan = asp; _ }, ([ { edesc = EMethod (_, "template$", _, []); _ } ] as args)) when is_module env locals a ->
+      (* `sql"..."` with `sql` a module calls its `tag` *)
+      (ex { e with edesc = EMethod (mk (EVar a) asp, "tag", asp, args) }).edesc
     | ECall (c, args) ->
       let args' = map_same ex args in
       let c' = ex c in
@@ -993,16 +1021,26 @@ and no_loops : 'a. (unit -> 'a) -> 'a = fun body ->
   | x -> loops := saved; x
   | exception ex -> loops := saved; raise ex
 
+(* The functions a function's contracts become (contracts, below). *)
+let contract_parts = [ "$requires"; "$ensures"; "$post"; "$body" ]
+
+let is_contract_part n = List.exists (fun k -> String.ends_with ~suffix:k n) contract_parts
+
 let rename_item ?(fresh = false) mods (m : modinfo) own (it : item) : item =
   loops := [];
   match it with
   | IFn d ->
-    let env = { self = m; mods; own; gens = d.fn_gen; fresh } in
+    let olds =
+      if String.ends_with ~suffix:"$ensures" d.fn_name then
+        List.filter_map (fun p -> if String.starts_with ~prefix:"old$" p.prm_name then Some (String.sub p.prm_name 4 (String.length p.prm_name - 4)) else None) d.fn_params
+      else []
+    in
+    let env = { self = m; mods; own; gens = d.fn_gen; fresh; olds } in
     let locals = List.map (fun p -> p.prm_name) d.fn_params in
     let params = List.map (fun p -> { p with prm_ty = ty env p.prm_ty }) d.fn_params in
     let name =
       if d.fn_test <> None then d.fn_name
-      else if String.contains d.fn_name '$' then qual m d.fn_name (* an interface's default method *)
+      else if String.contains d.fn_name '$' && not (is_contract_part d.fn_name) then qual m d.fn_name (* an interface's default method *)
       else if is_method it then
         match params with
         | { prm_ty = { tdesc = TyName (tn, _); _ }; _ } :: _ when List.mem tn builtin_method_types ->
@@ -1027,7 +1065,7 @@ let rename_item ?(fresh = false) mods (m : modinfo) own (it : item) : item =
               { fo with ftrusted = is_std m && List.mem (std_name m) (Lazy.force Package.std_manifest).trust })
             d.fn_foreign }
   | IStruct s ->
-    let env = { self = m; mods; own; gens = s.st_gen; fresh } in
+    let env = { self = m; mods; own; gens = s.st_gen; fresh; olds = [] } in
     IStruct
       { s with
         st_name = qual m s.st_name;
@@ -1035,7 +1073,7 @@ let rename_item ?(fresh = false) mods (m : modinfo) own (it : item) : item =
         st_foreign = Option.map (fun (l, ts) -> (l, List.map (ty env) ts)) s.st_foreign;
         st_bounds = List.map (fun (g, bs) -> (g, List.map (ty env) bs)) s.st_bounds }
   | IIface i ->
-    let env = { self = m; mods; own; gens = i.if_gen; fresh } in
+    let env = { self = m; mods; own; gens = i.if_gen; fresh; olds = [] } in
     IIface
       { i with
         if_name = qual m i.if_name;
@@ -1044,7 +1082,7 @@ let rename_item ?(fresh = false) mods (m : modinfo) own (it : item) : item =
             (fun (n, sp, ps, r) -> (n, sp, List.map (fun p -> { p with prm_ty = ty env p.prm_ty }) ps, Option.map (ty env) r))
             i.if_methods }
   | IEnum e ->
-    let env = { self = m; mods; own; gens = e.en_gen; fresh } in
+    let env = { self = m; mods; own; gens = e.en_gen; fresh; olds = [] } in
     IEnum
       { e with
         en_name = qual m e.en_name;
@@ -1053,7 +1091,7 @@ let rename_item ?(fresh = false) mods (m : modinfo) own (it : item) : item =
   | IType a ->
     (* expanded where it is used; kept, expanded, so the checker checks its
        body even if nothing uses it *)
-    let env = { self = m; mods; own; gens = a.ty_gen; fresh } in
+    let env = { self = m; mods; own; gens = a.ty_gen; fresh; olds = [] } in
     IType { a with ty_name = qual m a.ty_name; ty_body = ty ~seen:[ qual m a.ty_name ] env a.ty_body }
 
 (* The two functions a refined type `type Port = Int where 1..=65535`
@@ -1093,7 +1131,7 @@ and refined_fns (a : alias_decl) (r : refine) : item list =
     IFn
       { fn_name = a.ty_name ^ "$" ^ name; fn_span = a.ty_span; fn_gen = []; fn_params = [ { prm_name = p; prm_span = sp; prm_ty = pty; prm_default = None; prm_mut = false } ];
         fn_ret = Some ret; fn_body = body; fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_pub = true; fn_bounds = [];
-        fn_foreign = None; fn_deprecated = None; fn_convert = Some (conv, sp); fn_forall = [] }
+        fn_foreign = None; fn_deprecated = None; fn_convert = Some (conv, sp); fn_forall = []; fn_contracts = [] }
   in
   [ fn "from" "v" a.ty_body { tdesc = TyName ("Result", [ self_ty; named "Str" ]); tspan = sp } body "decode";
     fn "to" "x" self_ty a.ty_body { stmts = []; tail = Some (e (EVar "x")); bspan = sp } "encode" ]
@@ -1193,7 +1231,7 @@ let examples path (src : string) (items : item list) : item list =
              out :=
                IFn
                  { fn_name = Printf.sprintf "example#%d" (List.length !out + 1); fn_span = sp; fn_gen = []; fn_params = []; fn_ret = None; fn_body = body;
-                   fn_test = Some name; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_pub = false; fn_bounds = [];
+                   fn_test = Some name; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_contracts = []; fn_pub = false; fn_bounds = [];
                    fn_foreign = None; fn_deprecated = None; fn_convert = None }
                :: !out
            end;
@@ -1249,6 +1287,191 @@ let property (d : fn_decl) (inputs : param list) =
     fn_forall = [];
     fn_body = { stmts = [ st (SLet (false, said, sp, None, check)); st (SExpr (e (EIf (e (EBin (Ne, e (EVar said), e (EStr []))), fail, None)))) ]; tail = None; bspan = b.bspan } }
 
+(* Contracts (SPEC 4). `fn f(ps) -> R requires c1 ensures c2 { body }`
+   becomes, with p the parameters:
+
+     fn f$requires(ps) -> Str     "" when every `requires` holds, else the
+                                  message of the first that does not
+     fn f$ensures(ps, result: R, old$m: M...) -> Str   the same for `ensures`
+     fn f(ps) -> R                { panic unless f$requires(ps) is ""; f$post(ps) }
+     fn f$post(ps) -> R           { let result = f$body(ps); panic unless
+                                    f$ensures(ps, result, ...) is ""; result }
+     fn f$body(ps) -> R           { body }
+
+   leaving out what a function without one kind does not need: with no
+   `ensures` the body is f$post's, with no `requires` f is f$post. A direct
+   call of f is lowered to the f$requires check, made at the call (so a
+   failure is reported there), and a call of f$post; Lower drops the check
+   when it can show the conditions hold. Every other way of reaching f (a
+   function value, an interface) goes through f, which checks. A condition
+   is split at its top-level `&&`s, each part checked on its own, in order.
+   `old(e)` in an `ensures` is `e` as it was on entry, which only differs
+   for a `mut` parameter `m`: the wrapper keeps `old$m`, its value on entry,
+   and `old(e)` is read as `{ let m = old$m; e }`. *)
+let rec conjuncts (c : expr) = match c.edesc with EBin (And, a, b) -> conjuncts a @ conjuncts b | _ -> [ c ]
+
+(* The values a failed condition's message shows: the operands of its
+   comparisons that are not literals, each once, those it was sure to have
+   evaluated (both sides of a false `||`; not past an `&&` or a `!`, where
+   it may have stopped early or a part held). *)
+let contract_leaves (c : expr) =
+  let rec go (e : expr) =
+    match e.edesc with
+    | EBin ((Eq | Ne | Lt | Le | Gt | Ge), a, b) -> operand a @ operand b
+    | EBin (Or, a, b) -> go a @ go b
+    | _ -> []
+  and operand (e : expr) =
+    match e.edesc with EInt _ | EFloat _ | EBool _ | EStr _ | EUnit -> [] | EUn (Neg, { edesc = EInt _ | EFloat _; _ }) -> [] | _ -> [ e ]
+  in
+  let seen = Hashtbl.create 4 in
+  List.filter
+    (fun (e : expr) ->
+      let t = Source.one_line e.espan in
+      if t = "" || Hashtbl.mem seen t || t = Source.one_line c.espan then false else (Hashtbl.replace seen t (); true))
+    (go c)
+
+(* `requires failed: TEXT (a = {a}, xs.len() = {xs.len()})` *)
+let contract_message kind (c : expr) : expr =
+  let leaves = contract_leaves c in
+  let parts =
+    [ SPLit (kind ^ " failed: " ^ Source.one_line c.espan) ]
+    @ (if leaves = [] then []
+       else
+         SPLit " ("
+         :: List.concat (List.mapi (fun i (l : expr) -> [ SPLit ((if i > 0 then ", " else "") ^ Source.one_line l.espan ^ " = "); SPExpr l ]) leaves)
+         @ [ SPLit ")" ])
+  in
+  mk (EStr parts) c.espan
+
+let contracts (d : fn_decl) : item list =
+  let sp = d.fn_span in
+  let e x = mk x sp in
+  let st x = { sdesc = x; sspan = sp } in
+  let reqs = List.filter_map (fun (ens, c) -> if ens then None else Some c) d.fn_contracts in
+  let enss = List.filter_map (fun (ens, c) -> if ens then Some c else None) d.fn_contracts in
+  let method_ = match d.fn_params with { prm_name = "self"; _ } :: _ -> true | _ -> false in
+  let muts = List.filter_map (fun p -> if p.prm_mut then Some p.prm_name else None) d.fn_params in
+  (* what a condition may not do *)
+  List.iter
+    (fun (_, c) ->
+      Derive.iter_expr
+        (fun (x : expr) ->
+          match x.edesc with
+          | ETry _ -> err "E0142" x.espan "a contract cannot use `?`: a condition is a `Bool`" ~notes:[ "match on the value instead, or test it with `is_ok()` or `is_some()`" ]
+          | EMut _ -> err "E0142" x.espan "a contract cannot pass a `mut` place: a condition only computes"
+          | EGroup _ | ESelect _ -> err "E0142" x.espan "a contract cannot run tasks: a condition only computes"
+          | _ -> ())
+        c)
+    d.fn_contracts;
+  List.iter
+    (fun c ->
+      Derive.iter_expr
+        (fun (x : expr) ->
+          match x.edesc with
+          | ECall ({ edesc = EVar "old"; _ }, _) ->
+            err "E0143" x.espan "`old` is only for an `ensures`: a `requires` is checked on entry, when nothing has changed"
+          | _ -> ())
+        c)
+    reqs;
+  (* each `old(e)` must read a `mut` parameter, and hold no other `old`;
+     those it reads are kept on entry, and renaming reads `old(e)` as
+     `{ let m = old$m; e }` (rename's [olds]) *)
+  let olds = ref [] in
+  List.iter
+    (fun c ->
+      Derive.iter_expr
+        (fun (x : expr) ->
+          match x.edesc with
+          | ECall ({ edesc = EVar "old"; _ }, [ inner ]) ->
+            let names = old_reads muts inner in
+            let nested = ref None in
+            Derive.iter_expr (fun (y : expr) -> match y.edesc with ECall ({ edesc = EVar "old"; _ }, _) when !nested = None -> nested := Some y.espan | _ -> ()) inner;
+            (match !nested with
+             | Some nsp -> err "E0143" nsp "`old` inside `old` means nothing more: write `old(...)` once"
+             | None ->
+               if names = [] then
+                 err "E0143" x.espan "`old(...)` only means something for a `mut` parameter: every other parameter is the same on entry and on return"
+                   ~notes:[ (if muts = [] then "this function has no `mut` parameter, so write the expression without `old`" else "write the expression without `old`, or read a `mut` parameter in it") ]);
+            List.iter (fun n -> if not (List.mem n !olds) then olds := !olds @ [ n ]) names
+          | ECall ({ edesc = EVar "old"; _ }, _) -> err "E0143" x.espan "`old` takes one expression: `old(xs.len())`"
+          | _ -> ())
+        c)
+    enss;
+  if enss <> [] then begin
+    List.iter
+      (fun p -> if p.prm_name = "result" then err "E0143" p.prm_span "a function with an `ensures` cannot have a parameter named `result`: in the `ensures`, `result` is the value it returns" ~notes:[ "rename the parameter" ])
+      d.fn_params;
+    let rec has_yield (b : block) =
+      List.exists
+        (fun s ->
+          match s.sdesc with
+          | SYield _ -> true
+          | SWhile (_, b) | SFor (_, _, _, b) | SForPat (_, _, b) | SWhileLet (_, b) | SDefer b -> has_yield b
+          | SLabelled (_, _, s) -> has_yield { stmts = [ s ]; tail = None; bspan = s.sspan }
+          | _ -> false)
+        b.stmts
+    in
+    if has_yield d.fn_body then
+      err "E0144" (List.hd enss).espan "a generator cannot have an `ensures`: it hands out its values after the call has returned"
+        ~notes:[ "check the values where they are read, or with `requires` what the generator is given" ]
+  end;
+  (* the type parameters a helper's types use, and their bounds *)
+  let rec ty_names (t : ty_expr) =
+    match t.tdesc with TyName (n, args) -> n :: List.concat_map ty_names args | TyFn (ps, r) -> List.concat_map ty_names (r :: ps) | TyMut t -> ty_names t | TyUnit | TyInt _ -> []
+  in
+  let gens_of tys =
+    let used = List.concat_map ty_names tys in
+    let g = List.filter (fun n -> List.mem n used) d.fn_gen in
+    (g, List.filter (fun (n, _) -> List.mem n g) d.fn_bounds)
+  in
+  let unit_ty = { tdesc = TyUnit; tspan = sp } in
+  let ret = Option.value ~default:unit_ty d.fn_ret in
+  let plain p = { p with prm_mut = false; prm_default = None } in
+  let helper name params r body =
+    let gen, bounds = gens_of (r :: List.map (fun p -> p.prm_ty) params) in
+    IFn { d with fn_name = d.fn_name ^ name; fn_gen = gen; fn_bounds = bounds; fn_params = params; fn_ret = Some r; fn_body = body; fn_contracts = []; fn_deprecated = None; fn_convert = None }
+  in
+  (* a call of helper [name] with the parameters, `mut` where they are *)
+  let call ?(by_value = false) name extra =
+    let arg p = if p.prm_mut && not by_value then e (EMut (e (EVar p.prm_name))) else e (EVar p.prm_name) in
+    match d.fn_params with
+    | self :: rest when method_ -> e (EMethod (e (EVar self.prm_name), d.fn_name ^ name, sp, List.map arg rest @ extra))
+    | ps -> e (ECall (e (EVar (d.fn_name ^ name)), List.map arg ps @ extra))
+  in
+  let checks kind conds =
+    let one c = st (SExpr (e (EIf (mk (EUn (Not, c)) c.espan, { stmts = [ st (SReturn (Some (contract_message kind c))) ]; tail = None; bspan = sp }, None)))) in
+    { stmts = List.map one (List.concat_map conjuncts conds); tail = Some (e (EStr [])); bspan = sp }
+  in
+  let fail_unless msg_var check rest =
+    [ st (SLet (false, msg_var, sp, None, check));
+      st (SExpr (e (EIf (e (EBin (Ne, e (EVar msg_var), e (EStr []))), { stmts = [ st (SExpr (e (ECall (e (EVar "panic"), [ e (EVar msg_var) ])))) ]; tail = None; bspan = sp }, None)))) ]
+    @ rest
+  in
+  let str_ty = { tdesc = TyName ("Str", []); tspan = sp } in
+  let requires_fn = if reqs = [] then [] else [ helper "$requires" (List.map plain d.fn_params) str_ty (checks "requires" reqs) ] in
+  let old_param n = let p = List.find (fun p -> p.prm_name = n) d.fn_params in { (plain p) with prm_name = "old$" ^ n } in
+  let ensures_fns, post_body =
+    if enss = [] then ([], d.fn_body)
+    else
+      let result = { prm_name = "result"; prm_span = sp; prm_ty = ret; prm_default = None; prm_mut = false } in
+      let ens = helper "$ensures" (List.map plain d.fn_params @ [ result ] @ List.map old_param !olds) str_ty (checks "ensures" enss) in
+      let body = helper "$body" (List.map (fun p -> { p with prm_default = None }) d.fn_params) ret d.fn_body in
+      let keep = List.map (fun n -> st (SLet (false, "old$" ^ n, sp, None, e (EVar n)))) !olds in
+      let wrapper =
+        { stmts =
+            keep
+            @ [ st (SLet (false, "result", sp, None, call "$body" [])) ]
+            @ fail_unless "ens$failed" (call ~by_value:true "$ensures" (e (EVar "result") :: List.map (fun n -> e (EVar ("old$" ^ n))) !olds)) [];
+          tail = Some (e (EVar "result")); bspan = sp }
+      in
+      ([ ens; body ], wrapper)
+  in
+  if reqs = [] then requires_fn @ ensures_fns @ [ IFn { d with fn_body = post_body; fn_contracts = [] } ]
+  else
+    let post = IFn { d with fn_name = d.fn_name ^ "$post"; fn_params = List.map (fun p -> { p with prm_default = None }) d.fn_params; fn_body = post_body; fn_contracts = []; fn_deprecated = None; fn_convert = None } in
+    let entry = { stmts = fail_unless "req$failed" (call ~by_value:true "$requires" []) []; tail = Some (call "$post" []); bspan = sp } in
+    requires_fn @ ensures_fns @ [ post; IFn { d with fn_body = entry; fn_contracts = [] } ]
+
 (* A table test, `test "add" for (a, b, want) in [(1, 2, 3), (2, 2, 4)] { body }`,
    becomes one test per case, named by the case's text ("add (1, 2, 3)"),
    whose body starts with `let (a, b, want) = (1, 2, 3)`. Each copy is renamed
@@ -1269,13 +1492,14 @@ let rec expand_table (it : item) : item list =
           let self = { prm_name = "self"; prm_span = msp; prm_ty = named "Self"; prm_default = None; prm_mut = List.mem m i.if_mut_self } in
           IFn
             { fn_name = i.if_name ^ "$" ^ m; fn_span = msp; fn_gen = "Self" :: i.if_gen; fn_params = self :: ps; fn_ret = r; fn_body = body;
-              fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_pub = i.if_pub;
+              fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_contracts = []; fn_pub = i.if_pub;
               fn_bounds = [ ("Self", [ { tdesc = TyName (i.if_name, List.map named i.if_gen); tspan = msp } ]) ];
               fn_foreign = None; fn_deprecated = None; fn_convert = None })
         (List.assoc_opt m i.if_bodies)
     in
     IIface { i with if_bodies = [] } :: List.filter_map default i.if_methods
   | IFn ({ fn_forall = _ :: _ as inputs; fn_test = Some _; _ } as d) -> expand_table (IFn (property d inputs))
+  | IFn ({ fn_contracts = _ :: _; _ } as d) -> contracts d
   | IFn ({ fn_table = Some (p, { edesc = EList cases; _ }); fn_test = Some base; _ } as d) ->
     List.mapi
       (fun i (c : expr) ->
@@ -1536,7 +1760,7 @@ let load ?cache:c ?(deps : Package.dep list = []) ?root ?roots path src : item l
               List.concat_map
                 (fun it ->
                   (* the copies of a table test share their body until renaming makes each its own *)
-                  let fresh = match it with IFn { fn_table = Some _; _ } -> true | _ -> false in
+                  let fresh = match it with IFn { fn_table = Some _; _ } | IFn { fn_contracts = _ :: _; _ } -> true | _ -> false in
                   List.map (rename_item ~fresh mods m own) (expand_table it))
                 m.mitems)
             (List.rev all)

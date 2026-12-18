@@ -73,11 +73,14 @@ pub fn has(what: Str, d: Option[(List[(Str, ast.Span)], ast.Span)]) -> Bool {
 pub struct Tables {
     pub structs: Map[Str, ast.StructDecl],
     pub enums: Map[Str, ast.EnumDecl],
+    // the refined types, each with its base
+    pub refined: Map[Str, ast.TyExpr],
 }
 
 pub fn tables(items: List[ast.Item]) -> Tables {
     let mut structs: Map[Str, ast.StructDecl] = map()
     let mut enums: Map[Str, ast.EnumDecl] = map()
+    let mut refined: Map[Str, ast.TyExpr] = map()
     for i in items {
         match i {
             IStruct(s) => {
@@ -86,10 +89,13 @@ pub fn tables(items: List[ast.Item]) -> Tables {
             IEnum(e) => {
                 enums[e.name] = e
             },
+            IType(a) if a.refine.is_some() && a.generics.is_empty() => {
+                refined[a.name] = a.body
+            },
             _ => {},
         }
     }
-    Tables { structs, enums }
+    Tables { structs, enums, refined }
 }
 
 // The default of an enum: its first variant, which holds nothing.
@@ -293,6 +299,16 @@ fn shape_in(t: Tables, q: Str, params: List[(Str, Str)], seen: List[Str], path: 
             if ast.is_tuple_name(n) {
                 return Err(Hopeless(ty))
             }
+            // a refined type: its base's shape, checked as it is built by
+            // the functions the loader wrote for it, `Port$from` and
+            // `Port$to`
+            match t.refined.get(n) {
+                Some(b) if args.is_empty() => {
+                    let base = shape_in(t, q, params, seen, path, sp, b)?
+                    return Ok(call(sp, "{q}.refined", [base, ex(sp, EVar(n + "$from")), ex(sp, EVar(n + "$to"))]))
+                },
+                _ => {},
+            }
             // a struct or an enum with `@derive(shape)`, and what its parts lack
             let lacks: Option[List[(Str, ast.TyExpr, Lack)]] = match (t.structs.get(n), t.enums.get(n)) {
                 (Some(s), _) if has("shape", s.derive) => if seen.contains(n) { Some([]) } else { Some(shapeless_fields(t, s, [n] + seen, sp)) },
@@ -473,7 +489,7 @@ fn shape_item(t: Tables, q: Str, sp: ast.Span, n: Str, gen: List[Str], bounds: L
 }
 
 fn fn_item(name: Str, sp: ast.Span, generics: List[Str], bounds: List[ast.Bound], public: Bool, params: List[ast.Param], ret: ast.TyExpr, stmts: List[ast.Stmt], tail: ast.Expr) -> ast.Item {
-    IFn(ast.FnDecl { name, span: sp, generics, params, ret: Some(ret), body: ast.Block { stmts, tail: Some(tail), span: sp }, test: None, bench: false, virtual: false, table: None, forall: [], public, bounds, foreign: None, deprecated: None, convert: None })
+    IFn(ast.FnDecl { name, span: sp, generics, params, ret: Some(ret), body: ast.Block { stmts, tail: Some(tail), span: sp }, test: None, bench: false, virtual: false, table: None, forall: [], contracts: [], public, bounds, foreign: None, deprecated: None, convert: None })
 }
 
 fn self_ty(n: Str, gen: List[Str], sp: ast.Span) -> ast.TyExpr {

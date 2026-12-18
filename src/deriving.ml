@@ -62,11 +62,17 @@ let bare n = match String.rindex_opt n '.' with Some i -> String.sub n (i + 1) (
 
 let has what d = List.mem_assoc what (derived d)
 
-type tables = { structs : (string, struct_decl) Hashtbl.t; enums : (string, enum_decl) Hashtbl.t }
+type tables = { structs : (string, struct_decl) Hashtbl.t; enums : (string, enum_decl) Hashtbl.t; refined : (string, ty_expr) Hashtbl.t (* refined types, each with its base *) }
 
 let tables (items : item list) =
-  let t = { structs = Hashtbl.create 16; enums = Hashtbl.create 16 } in
-  List.iter (function IStruct s -> Hashtbl.replace t.structs s.st_name s | IEnum e -> Hashtbl.replace t.enums e.en_name e | _ -> ()) items;
+  let t = { structs = Hashtbl.create 16; enums = Hashtbl.create 16; refined = Hashtbl.create 4 } in
+  List.iter
+    (function
+      | IStruct s -> Hashtbl.replace t.structs s.st_name s
+      | IEnum e -> Hashtbl.replace t.enums e.en_name e
+      | IType { ty_name; ty_where = Some _; ty_body; ty_gen = []; _ } -> Hashtbl.replace t.refined ty_name ty_body
+      | _ -> ())
+    items;
   t
 
 let fixed = [ "Int"; "Int64"; "Int8"; "Int16"; "Int32"; "UInt8"; "UInt16"; "UInt32"; "UInt64" ]
@@ -214,6 +220,10 @@ let rec shape_of ?(seen = []) ?path t ~q ~params sp (ty : ty_expr) : (expr, lack
   | TyName (n, args) when is_tuple_name n && List.length args >= 2 && List.length args <= 4 ->
     Result.map (call (Printf.sprintf "%s.tuple%d" q (List.length args))) (all args)
   | TyName (n, _) when is_tuple_name n -> Error (Never ty)
+  (* a refined type: its base's shape, checked as it is built by the
+     functions the loader wrote for it, `Port$from` and `Port$to` *)
+  | TyName (n, []) when Hashtbl.mem t.refined n ->
+    Result.map (fun b -> call (q ^ ".refined") [ b; ex (EVar (n ^ "$from")); ex (EVar (n ^ "$to")) ]) (shape_of ~seen ?path t ~q ~params sp (Hashtbl.find t.refined n))
   | TyName (n, args) -> (
     match (Hashtbl.find_opt t.structs n, Hashtbl.find_opt t.enums n) with
     | Some s, _ when has "shape" s.st_derive -> derived n args (List.find_opt (fun (f, _, _) -> not (Embed.shows s sp.Span.file f)) s.st_fields) (fun () -> shapeless_fields ~seen:(n :: seen) t s sp)
@@ -350,7 +360,7 @@ let shape_body t ~q sp n gen (decl : [ `Struct of struct_decl | `Enum of enum_de
 let fn_item ?(stmts = []) name sp gen bounds pub params ret tail =
   IFn
     { fn_name = name; fn_span = sp; fn_gen = gen; fn_params = params; fn_ret = Some ret; fn_body = { stmts; tail = Some tail; bspan = sp };
-      fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_pub = pub; fn_bounds = bounds; fn_foreign = None;
+      fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_contracts = []; fn_pub = pub; fn_bounds = bounds; fn_foreign = None;
       fn_deprecated = None; fn_convert = None }
 
 (* The functions the loaded program's `@derive`s ask for, in the order of

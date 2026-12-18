@@ -27,6 +27,14 @@ type gctx = {
    loop depth there, its guard number and the defers around it. *)
 type dframe = { dbody : block; dscopes : (string, I.var) Hashtbl.t list; dloop : int; did : int; douter : dframe list }
 
+(* What the lowering knows holds where it is (Facts): a comparison of two
+   terms, kept as [pos - neg <= k], a missing side being 0. A term is a
+   variable, a field of one, or the length of a built-in value: reading it
+   again gives the same value until something changes its variable. *)
+type term = TVar of string | TField of term * string | TLen of term
+
+type fact = { pos : term option; neg : term option; k : int64 }
+
 type fctx = {
   g : gctx;
   genv : (string * ty) list;
@@ -38,6 +46,11 @@ type fctx = {
   caps : (I.var * I.var) list ref; (* captured: outer var, inner var *)
   mutable defers : dframe list; (* innermost first *)
   mutable loop_depth : int;
+  mutable facts : fact list;
+      (* comparisons known to hold here, which let a contract's check or a
+         bounds check go (SPEC 4, Contracts): the function's own `requires`,
+         an enclosing `if`'s condition, a range `for`'s bounds; a statement
+         that changes a variable drops those that read it first *)
 }
 
 let guard_counter = ref 0
@@ -49,7 +62,7 @@ let fresh_var ?(by_ref = false) name ty =
   { I.id = !var_counter; name; ty; by_ref }
 
 let new_fctx g genv ret parent =
-  { g; genv; scopes = [ Hashtbl.create 8 ]; buf = []; dead = false; ret; parent; caps = ref []; defers = []; loop_depth = 0 }
+  { g; genv; scopes = [ Hashtbl.create 8 ]; buf = []; dead = false; ret; parent; caps = ref []; defers = []; loop_depth = 0; facts = [] }
 
 let emit f s = if not f.dead then f.buf <- s :: f.buf
 
@@ -62,7 +75,106 @@ let tmp f ty rhs =
   emit f (I.Let (v, rhs));
   I.V v
 
-let bind f n v = Hashtbl.replace (List.hd f.scopes) n v
+(* ---------- facts ---------- *)
+
+let rec term_root = function TVar n -> n | TField (t, _) | TLen t -> term_root t
+
+let fact_vars (x : fact) = List.map term_root (Option.to_list x.pos @ Option.to_list x.neg)
+
+let fact_reads n (x : fact) = List.mem n (fact_vars x)
+
+let fact_names f = List.sort_uniq compare (List.concat_map fact_vars f.facts)
+
+(* Forget what is known about variable [n]: it changes, or a new one takes its name. *)
+let kill f n = if f.facts <> [] then f.facts <- List.filter (fun x -> not (fact_reads n x)) f.facts
+
+(* Checked 64-bit arithmetic on the constants of facts: None on overflow. *)
+let add64 a b = let s = Int64.add a b in if (a >= 0L) = (b >= 0L) && (s >= 0L) <> (a >= 0L) then None else Some s
+let sub64 a b = if b = Int64.min_int then None else add64 a (Int64.neg b)
+
+(* [e] as a term or a constant, its parameters read as [env] says: the
+   arguments of a call, for a callee's conditions *)
+let rec side env (e : expr) : (term option * int64) option =
+  match e.edesc with
+  | EInt c -> Some (None, c)
+  | EUn (Neg, { edesc = EInt c; _ }) when c <> Int64.min_int -> Some (None, Int64.neg c)
+  | EVar n when List.mem_assoc n env -> side [] (List.assoc n env)
+  | _ -> Option.map (fun t -> (Some t, 0L)) (term env e)
+
+and term env (e : expr) : term option =
+  match e.edesc with
+  | EVar n -> ( match List.assoc_opt n env with Some a -> term [] a | None -> Some (TVar n))
+  | EField (r, name, _) -> Option.map (fun t -> TField (t, name)) (term env r)
+  | EMethod (r, "len", _, []) -> (
+    match Types.repr r.ety with
+    | TList _ | TStr | TBytes | TMap _ | TArray _ | TRefined (_, TStr) -> Option.map (fun t -> TLen t) (term env r)
+    | _ -> None)
+  | _ -> None
+
+(* The facts a condition gives, each of its `&&` parts that compares two
+   terms or constants; `==` gives two. *)
+let rec facts_of env (c : expr) : fact list =
+  match c.edesc with
+  | EBin (And, a, b) -> facts_of env a @ facts_of env b
+  | EBin (((Lt | Le | Gt | Ge | Eq) as op), a, b) -> (
+    match (side env a, side env b) with
+    | Some (ta, ca), Some (tb, cb) ->
+      (* a <= b + d, as ta - tb <= cb - ca + d *)
+      let le p n hi lo d = Option.bind (sub64 hi lo) (fun k -> Option.map (fun k -> { pos = p; neg = n; k }) (add64 k d)) in
+      let le_ab d = le ta tb cb ca d and le_ba d = le tb ta ca cb d in
+      List.filter_map Fun.id
+        (match op with
+         | Le -> [ le_ab 0L ]
+         | Lt -> [ le_ab (-1L) ]
+         | Ge -> [ le_ba 0L ]
+         | Gt -> [ le_ba (-1L) ]
+         | _ -> [ le_ab 0L; le_ba 0L ])
+    | _ -> [])
+  | _ -> []
+
+(* Does what is known show [goal]? A goal between two constants is decided;
+   otherwise a known fact on the same terms with a bound as tight, or a
+   length's being at least 0. *)
+let shows facts (goal : fact) =
+  match (goal.pos, goal.neg) with
+  | None, None -> goal.k >= 0L
+  | None, Some (TLen _) when goal.k >= 0L -> true
+  | _ -> List.exists (fun x -> x.pos = goal.pos && x.neg = goal.neg && x.k <= goal.k) facts
+
+(* Is condition [c] (one `&&` part or more) sure to hold? Every part must be
+   a comparison it can read, and each fact it makes shown. *)
+let rec holds facts env (c : expr) =
+  match c.edesc with
+  | EBin (And, a, b) -> holds facts env a && holds facts env b
+  | EBin (op, _, _) when List.mem op [ Lt; Le; Gt; Ge; Eq ] ->
+    let goals = facts_of env c in
+    goals <> [] && (op <> Eq || List.length goals = 2) && List.for_all (shows facts) goals
+  | _ -> false
+
+(* The conditions of a function `f$requires` (Modules.contracts writes each
+   part as `if !(c) { return ... }`). *)
+let requires_conds (d : fn_decl) =
+  List.filter_map (fun s -> match s.sdesc with SExpr { edesc = EIf ({ edesc = EUn (Not, c); _ }, _, None); _ } -> Some c | _ -> None) d.fn_body.stmts
+
+(* The refined types by name (`type Port = Int where 1..=65535`), and what
+   one says of a parameter of that type: its value, or its length, in the
+   range. *)
+let refines : (string, refine) Hashtbl.t = Hashtbl.create 8
+
+let param_facts (p : param) =
+  match p.prm_ty.tdesc with
+  | TyName (n, []) -> (
+    match Hashtbl.find_opt refines n with
+    | Some r ->
+      let t = if r.rf_len then TLen (TVar p.prm_name) else TVar p.prm_name in
+      (match r.rf_lo with Some l when l <> Int64.min_int -> [ { pos = None; neg = Some t; k = Int64.neg l } ] | _ -> [])
+      @ (match r.rf_hi with Some h -> [ { pos = Some t; neg = None; k = h } ] | None -> [])
+    | None -> [])
+  | _ -> []
+
+let bind f n v =
+  kill f n;
+  Hashtbl.replace (List.hd f.scopes) n v
 
 (* Variables never reassigned that hold a pure function: a pure closure
    literal or a top-level function. A closure that captures one is still
@@ -293,6 +405,10 @@ let rec changes n (e : expr) =
      | _ -> false)
     || List.exists (changes n) (Check.expr_kids e)
 
+(* The facts of [xs] that still hold after [e] runs: those reading no
+   variable it changes. *)
+let unchanged_by (e : expr) xs = List.filter (fun x -> not (List.exists (fun n -> changes n e) (fact_vars x))) xs
+
 (* The indexes and keys of a place, left to right. *)
 let rec place_keys (e : expr) =
   match e.edesc with EField (r, _, _) -> place_keys r | EIndex (r, i) -> place_keys r @ [ i ] | _ -> []
@@ -425,7 +541,7 @@ let rec lower f (e : expr) : I.atom =
       let ca = lower f c in
       let r = fresh_var "if" ty in
       emit f (I.Decl r);
-      lower_if f r ca b els;
+      lower_if ~cond:c f r ca b els;
       I.V r
     | EMatch (s, arms) -> lower_match f e s arms ty
     | ESelect arms -> lower_select f e arms ty
@@ -600,8 +716,7 @@ and lower_call f e callee args ty =
     in
     tmp f ty (I.CallC (cs, xs, cbs, e.espan))
   | EVar n when not_local f n && Hashtbl.mem f.g.fns n ->
-    let c = instance f.g n (List.map (fun (k, t) -> (k, zonk f.genv t)) callee.einst) in
-    call f c args ty
+    checked_call f n (List.map (fun (k, t) -> (k, zonk f.genv t)) callee.einst) args e.espan ty
   | EVar n when not_local f n && Hashtbl.mem f.g.ctors n ->
     let xs = lower_args f args in
     tmp f ty (I.MkEnum (ty, tag_of f.g ty n, xs))
@@ -612,6 +727,29 @@ and lower_call f e callee args ty =
     let c = lower_arg f callee args in
     let xs = call_args f args in
     tmp f ty (I.CallClo (c, xs))
+
+(* A call of top-level function or method [key]. One with a `requires`
+   (Modules.contracts) is checked here, where it is called, so a failure is
+   reported at the call: `key$requires` on the arguments, then a panic with
+   its message unless that is "", then `key$post`. The check is left out
+   when what is known here shows every condition. A function with a `mut`
+   parameter is called as it is and checks on entry. *)
+and checked_call f key targs args sp ty =
+  let d = Hashtbl.find f.g.fns key in
+  match Hashtbl.find_opt f.g.fns (key ^ "$requires") with
+  | Some rd when (not (List.exists (fun p -> p.prm_mut) d.fn_params)) && List.length rd.fn_params = List.length args ->
+    let env = List.combine (List.map (fun p -> p.prm_name) rd.fn_params) args in
+    let shown = List.for_all (holds f.facts env) (requires_conds rd) in
+    let xs = lower_args f args in
+    if not shown then begin
+      let rc = instance f.g (key ^ "$requires") (List.filter (fun (k, _) -> List.mem k rd.fn_gen) targs) in
+      let m = tmp f TStr (I.Call (rc, xs)) in
+      let bad = tmp f TBool (I.Bin (Ne, TStr, m, I.AStr "", sp)) in
+      let fail, _, _ = in_block f (fun () -> ignore (tmp f TUnit (I.Panic (m, sp))); f.dead <- true) in
+      emit f (I.If (bad, fail, []))
+    end;
+    tmp f ty (I.Call (instance f.g (key ^ "$post") targs, xs))
+  | _ -> call f (instance f.g key targs) args ty
 
 (* Sibling expressions whose values are used together (the arguments of a
    call, the operands of an operator, the parts of a literal or of a string
@@ -696,7 +834,15 @@ and access f e later : I.atom * ty * I.step list =
   | EIndex (r, i) ->
     let a, rt, steps = access f r (i :: later) in
     let ia = lower_arg f i later in
-    (a, rt, steps @ [ I.PIndex (ia, e.espan) ])
+    (* in range by what is known here: 0 <= i < r.len() *)
+    let len = { e with edesc = EMethod (r, "len", e.espan, []); ety = TInt } in
+    let zero = { e with edesc = EInt 0L; ety = TInt } in
+    let known =
+      f.facts <> []
+      && (match tyof f r with TList _ | TArray _ -> true | _ -> false)
+      && holds f.facts [] { e with edesc = EBin (And, { e with edesc = EBin (Le, zero, i) }, { e with edesc = EBin (Lt, i, len) }); ety = TBool }
+    in
+    (a, rt, steps @ [ (if known then I.PIndexU ia else I.PIndex (ia, e.espan)) ])
   | EField (r, name, _) when tyof f r = TCap Root ->
     let a = lower f r in
     (tmp f (tyof f e) (I.RootField (a, name)), tyof f e, [])
@@ -1098,8 +1244,7 @@ and lower_method f e recv name args ty =
         derive_targs d (List.map (tyof f) (recv :: args))
       end
     in
-    let c = instance f.g key targs in
-    call f c (recv :: args) ty
+    checked_call f key targs (recv :: args) e.espan ty
   | _ ->
   let sp = e.espan in
   let branch_init r cond then_ else_ =
@@ -1317,18 +1462,24 @@ and lower_block f b =
    same type writes [r] too, rather than a variable of its own copied into
    [r] after it, so its `else` ends with its `if` and the chain's C stays
    flat (Cgen.else_chain). *)
-and lower_if f r ca b els =
+and lower_if ?cond f r ca b els =
+  let saved = f.facts in
   let s1, _, d1 =
     in_block f (fun () ->
+        (* the condition holds in the `then` branch, unless it changed what it read *)
+        (match cond with
+         | Some c -> f.facts <- unchanged_by c (facts_of [] c) @ f.facts
+         | None -> ());
         let a = lower_block_inner f b in
         emit f (I.Init (r, I.Atom a)))
   in
+  f.facts <- saved;
   let s2, _, d2 =
     in_block f (fun () ->
         match els with
         | Some ({ edesc = EIf (c, b, els); _ } as x) when tyof f x = r.ty ->
           let ca = lower f c in
-          lower_if f r ca b els
+          lower_if ~cond:c f r ca b els
         | Some x ->
           let a = lower f x in
           emit f (I.Init (r, I.Atom a))
@@ -1341,12 +1492,18 @@ and lower_block_inner f b = lower_stmts f b.stmts b.tail
 
 and lower_stmts f ss tail =
   match ss with
-  | [] -> ( match tail with Some e -> mark f e.espan; lower f e | None -> I.AUnit)
+  | [] -> ( match tail with Some e -> mark f e.espan; forget_changed f e; lower f e | None -> I.AUnit)
   | { sdesc = SDefer d; _ } :: rest when not f.dead -> lower_defer f d rest tail
   | s :: rest ->
     mark f s.sspan;
+    forget_changed f { edesc = EBlock { stmts = [ s ]; tail = None; bspan = s.sspan }; espan = s.sspan; ety = TUnit; einst = []; ecallee = None };
     lower_stmt f s;
     lower_stmts f rest tail
+
+(* Before a statement, or a block's last expression, drop what is known
+   about the variables it changes anywhere in it (a loop's body included),
+   so what is known holds wherever it is used inside. *)
+and forget_changed f (e : expr) = if f.facts <> [] then List.iter (fun n -> if changes n e then kill f n) (fact_names f)
 
 (* Where the next statement starts, in a development build. *)
 and mark f sp = if !lines then emit f (I.Line sp)
@@ -1379,12 +1536,15 @@ and lower_defer f d rest tail =
 (* The deferred body, in the scope of its defer, with only the defers
    around it still pending. *)
 and lower_defer_body f fr =
-  let saved_scopes = f.scopes and saved_defers = f.defers in
+  let saved_scopes = f.scopes and saved_defers = f.defers and saved_facts = f.facts in
   f.scopes <- fr.dscopes;
   f.defers <- fr.douter;
+  (* it runs on the way out, where nothing known here need hold *)
+  f.facts <- [];
   ignore (lower_block f fr.dbody);
   f.scopes <- saved_scopes;
-  f.defers <- saved_defers
+  f.defers <- saved_defers;
+  f.facts <- saved_facts
 
 (* Leaving the given defers' blocks normally: innermost first, pop each
    guard and run its body. *)
@@ -1467,7 +1627,14 @@ and lower_stmt f s =
             (* i < hi, so i + 1 cannot overflow *)
             emit f (I.Set (i, I.Bin (Add, TInt, I.V i, I.AInt 1L, espan), ref false));
             bind f n x;
-            in_loop f (fun () -> ignore (lower_block f b)))
+            (* lo <= n < hi in the body, unless the body changes what they read *)
+            let saved = f.facts in
+            let body = { edesc = EBlock b; espan; ety = TUnit; einst = []; ecallee = None } in
+            let var = { lo with edesc = EVar n; ety = TInt } in
+            let bounds = facts_of [] { lo with edesc = EBin (And, { lo with edesc = EBin (Le, lo, var) }, { lo with edesc = EBin (Lt, var, hi) }) } in
+            f.facts <- unchanged_by body bounds @ f.facts;
+            in_loop f (fun () -> ignore (lower_block f b));
+            f.facts <- saved)
       in
       emit f (I.Loop stmts)
     | SFor (n, _, e, b) when (match tyof f e with TDyn ("Iter", _) -> true | _ -> false) ->
@@ -1514,6 +1681,20 @@ let lower_fn g c (d : fn_decl) env =
         v)
       d.fn_params
   in
+  (* the body of a function with a `requires` (Modules.contracts) starts
+     knowing its conditions *)
+  let base suffix = if String.ends_with ~suffix d.fn_name then Some (String.sub d.fn_name 0 (String.length d.fn_name - String.length suffix)) else None in
+  let owner =
+    match (base "$body", base "$post") with
+    | Some b, _ -> Some b
+    | None, Some b when not (Hashtbl.mem g.fns (b ^ "$body")) -> Some b
+    | _ -> None
+  in
+  (* and its parameters' refined types *)
+  f.facts <- List.concat_map param_facts d.fn_params;
+  (match Option.bind owner (fun b -> Hashtbl.find_opt g.fns (b ^ "$requires")) with
+   | Some rd -> f.facts <- f.facts @ List.concat_map (facts_of []) (requires_conds rd)
+   | None -> ());
   let a = lower_block_inner f d.fn_body in
   emit f (I.Return a);
   { I.fname = c; params; captures = []; is_closure = false; borrowed = []; ret; body = List.rev f.buf }
@@ -1525,8 +1706,10 @@ let lower_program ?(tests = false) (user_items : item list) : I.program * gctx =
       ctors = Hashtbl.create 16; instances = Hashtbl.create 16; queue = []; out = []; counter = 0; job = ""; used = Hashtbl.create 16 }
   in
   let owners = Hashtbl.create 16 in
+  Hashtbl.reset refines;
   List.iter
     (function
+      | IType { ty_name; ty_where = Some r; _ } -> Hashtbl.replace refines ty_name r
       | IIface _ | IType _ -> ()
       | IFn d -> Hashtbl.replace g.fns d.fn_name d
       | IStruct s -> Hashtbl.replace g.structs s.st_name s

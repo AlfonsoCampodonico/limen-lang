@@ -1,0 +1,26 @@
+// Values a tag does not take (E0151), and tags that are not tags.
+enum Arg {
+    Nothing,
+    A(Int),
+    B(Int),
+    Text(Str),
+}
+
+struct P {
+    x: Int,
+}
+
+fn q(t: Template[Arg]) -> Int {
+    t.values.len()
+}
+
+fn plain(s: Str) -> Int {
+    s.len()
+}
+
+fn main() {
+    let p = P { x: 1 }
+    let a = q"{p} {1} {1.5} {"ok"} {Some("ok")} {Arg.A(1)} {Some(p)}"
+    let c = plain"x"
+    let d = nothere"x"
+}

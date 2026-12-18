@@ -1,0 +1,17 @@
+use util
+
+fn twice(f: fn(Int) -> Int, x: Int) -> Int {
+    f(f(x))
+}
+
+fn main(root: Root) {
+    root.stdout.print("{util.half(10)}")
+    root.stdout.print("{twice(util.half, 20)}")
+    let mut s = util.Stack { items: [1, 2] }
+    root.stdout.print("{s.pop()} {s.pop()}")
+    root.stdout.print("{catch { let mut t = util.Stack { items: [] }; t.pop() }}")
+    root.stdout.print("{catch { util.half(3) }}")
+    defer { root.stdout.print("deferred {util.half(4)}") }
+    let g = |x: Int| util.half(x) + 1
+    root.stdout.print("{g(8)}")
+}

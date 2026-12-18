@@ -12,6 +12,7 @@
 // with `.`, `?.` or `|>`, so `f\n(x)` is two statements, not a call.
 use ast
 use floats
+use fmtspec
 use ids
 use lexer
 
@@ -649,6 +650,19 @@ fn parse_primary(p: Parser, ns: Bool) -> Parsed[ast.Expr] {
         },
         Ident(name) => {
             let p = p.skip()
+            match p.kind() {
+                // a tagged string, `sql"... \{id}"`: a call of the tag with
+                // the text and the values, as `sql(lit.template$())`; the
+                // checker makes the argument a `Template`, and the loader
+                // calls a module's `tag` when the name is a module's
+                StrLit(parts) if p.span().lo == start.hi => {
+                    let ssp = p.span()
+                    let (parts, p) = string_parts(p.skip(), parts)?
+                    let lit = mk(EStr(parts), ssp)
+                    return Ok((mk(ECall(mk(EVar(name), start), [mk(EMethod(lit, "template$", ssp, []), ssp)]), merge(start, ssp)), p))
+                },
+                _ => {},
+            }
             if !ns && is_upper(name) && p.is_sym("\{") {
                 parse_struct_lit(p, name, start)
             } else if !ns && starts_module_struct(p) {
@@ -736,7 +750,16 @@ fn string_parts(p: Parser, parts: List[lexer.Part]) -> Parsed[List[ast.StrPart]]
     Ok((out, p))
 }
 
-fn interpolation(p: Parser, code: Str, at: Int) -> Parsed[ast.Expr] {
+fn interpolation(p: Parser, src: Str, at: Int) -> Parsed[ast.Expr] {
+    // `{total:.2}`: the code, then a format spec (fmtspec.lmn)
+    let found = fmtspec.split(src)
+    let code = match found {
+        Some(f) => f.0,
+        None => src,
+    }
+    if found.is_some() && code.trim() == "" {
+        return Err(error("E0007", ast.Span { file: p.file, lo: at, hi: at + code.len() }, "empty interpolation before the format spec"))
+    }
     let toks = match lexer.lex_at(code, at) {
         Ok(toks) => toks,
         Err(e) => {
@@ -746,9 +769,22 @@ fn interpolation(p: Parser, code: Str, at: Int) -> Parsed[ast.Expr] {
     // its own tokens, but the file's count of `?.`
     let (e, sub) = parse_expr(Parser { toks, pos: 0, safes: p.safes, file: p.file, depth: p.depth, src: p.src })?
     if !sub.at_end() {
-        return Err(sub.expected("`\}` to close the interpolation"))
+        return Err(sub.expected(if found.is_none() { "`\}` to close the interpolation" } else { "`:` and a format spec, or `\}`" }))
     }
-    Ok((e, { p with safes: sub.safes }))
+    match found {
+        None => Ok((e, { p with safes: sub.safes })),
+        Some(f) => {
+            let text = f.1
+            let ssp = ast.Span { file: p.file, lo: at + f.2, hi: at + f.2 + text.len() }
+            match fmtspec.parse(text) {
+                Ok(_) => {},
+                Err(m) => {
+                    return Err(error("E0150", ssp, m).note(fmtspec.forms()))
+                },
+            }
+            Ok((mk(EMethod(e, "fmt$", ssp, [mk(EStr([SPLit(text)]), ssp)]), merge(e.span, ssp)), { p with safes: sub.safes }))
+        },
+    }
 }
 
 fn lex_error(e: lexer.LexError, file: Int) -> ParseError {
@@ -2122,6 +2158,7 @@ fn parse_test(p: Parser, kind: Str, number: Int) -> Parsed[ast.FnDecl] {
         virtual: params.any(|x| x.virtual),
         table,
         forall,
+        contracts: [],
         public: false,
         bounds: [],
         foreign: None,
@@ -2129,6 +2166,21 @@ fn parse_test(p: Parser, kind: Str, number: Int) -> Parsed[ast.FnDecl] {
         convert: None,
     }
     Ok((d, p))
+}
+
+// A function's contracts, between its signature and its body: `requires
+// c` and `ensures c`, each a condition, any number, in any order. The two
+// words are names everywhere else.
+fn parse_contracts(p: Parser) -> Parsed[List[(Bool, ast.Expr)]] {
+    let mut p = p
+    let mut out: List[(Bool, ast.Expr)] = []
+    while is_ident(p.kind(), "requires") || is_ident(p.kind(), "ensures") {
+        let ensures = is_ident(p.kind(), "ensures")
+        let (c, q) = parse_expr_ns(p.skip())?
+        out.push((ensures, c))
+        p = q
+    }
+    Ok((out, p))
 }
 
 fn is_ident(k: lexer.Kind, s: Str) -> Bool {
@@ -2211,6 +2263,7 @@ fn parse_fn(p: Parser) -> Parsed[ast.Item] {
     let (gs, p) = bounded_generics(p)?
     let (params, p) = comma_list(p.need("(")?, ")", parse_fn_param)?
     let (ret, p) = parse_ret(p)?
+    let (contracts, p) = parse_contracts(p)?
     let (body, p) = parse_block(p)?
     let d = ast.FnDecl {
         name: name.text,
@@ -2224,6 +2277,7 @@ fn parse_fn(p: Parser) -> Parsed[ast.Item] {
         virtual: false,
         table: None,
         forall: [],
+        contracts,
         public: false,
         bounds: bounds(gs),
         foreign: None,
@@ -2545,6 +2599,7 @@ fn foreign_fn(p: Parser, lib: Str, public: Bool, blocking: Bool) -> Parsed[ast.I
         virtual: false,
         table: None,
         forall: [],
+        contracts: [],
         public,
         bounds: [],
         foreign: Some(ast.Foreign { lib, sym, variadic: sig.variadic, trusted: false, blocking }),

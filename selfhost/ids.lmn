@@ -62,8 +62,12 @@ fn function(d: ast.FnDecl, mut next: Int) -> ast.FnDecl {
         },
         None => None,
     }
+    let mut contracts: List[(Bool, ast.Expr)] = []
+    for c in d.contracts {
+        contracts.push((c.0, expr(c.1, mut next)))
+    }
     let body = block(d.body, mut next)
-    { d with table, body }
+    { d with table, contracts, body }
 }
 
 pub fn expr(e: ast.Expr, mut next: Int) -> ast.Expr {
