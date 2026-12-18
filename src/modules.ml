@@ -1124,6 +1124,44 @@ let display_names (mods : (string, modinfo) Hashtbl.t) : (string, modinfo) Hasht
 
 (* ---------- entry point ---------- *)
 
+(* The root and directory the main file at [path] is loaded from. A file
+   with no `main` cannot be a program, only a module, so in a subdirectory
+   of a package (a limen.toml above it, not beside it) `check` and `test`
+   load it as the package does: from the root, the directory of that
+   limen.toml, with `util` its directory. `use util/more` and a plain
+   `use` then find what they find when the program loads it. Otherwise the
+   main file is its own root. *)
+let main_place path (items : item list) =
+  let d = Filename.dirname path in
+  let plain = (d, "") in
+  if List.exists (function IFn { fn_name = "main"; fn_test = None; _ } -> true | _ -> false) items then plain
+  else
+    match Package.find path with
+    | None -> plain
+    | Some toml ->
+      let t = Filename.dirname toml in
+      if t = d then plain
+      else
+        (* up from the file's directory to the root, one name at a time,
+           taking the same steps on the path as written *)
+        let rec up a d rel =
+          if a = t then Some (d, String.concat "/" rel)
+          else
+            let parent = Filename.dirname a in
+            if parent = a then None
+            else
+              let b = Filename.basename a in
+              let d =
+                if d = "." then ".."
+                else if Filename.basename d = b then Filename.dirname d
+                else Filename.concat d ".."
+              in
+              up parent d (b :: rel)
+        in
+        let a = if d = "." then Sys.getcwd () else if Filename.is_relative d then Filename.concat (Sys.getcwd ()) d else d in
+        Option.value ~default:plain (up a d [])
+
+
 (* Load the main file at [path] (whose text is [src]) and every module it uses.
    Returns the flat program, or the diagnostics. *)
 let load ?cache:c ?(deps : Package.dep list = []) ?root ?roots path src : item list * Diag.t list =
@@ -1168,7 +1206,8 @@ let load ?cache:c ?(deps : Package.dep list = []) ?root ?roots path src : item l
   match parse path src with
   | exception Diag.Fatal d -> ([], [ d ])
   | f -> (
-    let main = { mname = ""; mfile = path; mitems = f.items; muses = f.uses; mroot = Filename.dirname path; mdir = ""; mpkg = None; mmain = false } in
+    let mroot, mdir = main_place path f.items in
+    let main = { mname = ""; mfile = path; mitems = f.items; muses = f.uses; mroot; mdir; mpkg = None; mmain = false } in
     let rec visit (m : modinfo) =
       let dir = if is_std m then "" else Filename.dirname m.mfile in
       (* two uses that give one name to two modules *)

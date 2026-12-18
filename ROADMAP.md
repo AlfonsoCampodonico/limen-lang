@@ -601,7 +601,12 @@ of it breaks code, so it can land in a 1.x.
   that file's tests, not those of the modules it uses, so testing a
   project means naming every file. `limen test` and `limen check` with no
   file would take everything under limen.toml, with one summary and one
-  exit status.
+  exit status. Done: `limen check` and `limen test` with no FILE take
+  every `.lmn` file under the nearest limen.toml (not hidden directories
+  or other packages), each as its own program, with one report, one
+  summary and one status; `--run`, `--json` and `--bench` across them. A
+  file with no `main` in a subdirectory is loaded as the package's module
+  (from the root), so `limen test util/strings.lmn` works on its own too.
 - Property tests: a test whose inputs the runner makes up, from the type's
   shape, and makes smaller when one fails, repeatable with a seed.
 - Examples in doc comments that `limen test` checks and runs, so a

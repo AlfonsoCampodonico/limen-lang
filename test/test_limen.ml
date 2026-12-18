@@ -4906,6 +4906,58 @@ bench "boom" {
     let code, o, e = cli [ "test"; use ] in
     ok "k8s-package-use" (code = 0 && String.ends_with ~suffix:"11 tests, 0 failed" (String.concat "" [ untimed (String.trim o) ])) (o ^ e)
   end;
+  (* `check` and `test` with no FILE: every file under limen.toml, a file
+     with no `main` in a subdirectory loaded as the package's module *)
+  if selected "cli-project" then begin
+    let dir = Filename.concat tmpdir "project" in
+    let write rel text =
+      let p = Filename.concat dir rel in
+      ignore (Sys.command (sprintf "mkdir -p %s" (Filename.quote (Filename.dirname p))));
+      Out_channel.with_open_bin p (fun oc -> output_string oc text)
+    in
+    write "limen.toml" "[package]\nname = \"project\"\n";
+    write "main.lmn" "use util/strings\n\nfn main(root: Root) {\n    root.stdout.print(strings.shout(\"hi\"))\n}\n\ntest \"main\" {\n    assert_eq(strings.shout(\"a\"), \"A!\")\n}\n";
+    write "util/strings.lmn" "use util/more\n\npub fn shout(s: Str) -> Str {\n    more.bang(s.to_upper())\n}\n\ntest \"shout\" {\n    assert_eq(shout(\"b\"), \"B!\")\n}\n";
+    write "util/more.lmn" "pub fn bang(s: Str) -> Str {\n    s + \"!\"\n}\n\ntest \"bang\" {\n    assert_eq(bang(\"c\"), \"c!\")\n}\n";
+    (* another package, and a hidden directory: left out *)
+    write "vendor/other/limen.toml" "[package]\nname = \"other\"\n";
+    write "vendor/other/bad.lmn" "fn f() -> Int { \"no\" }\n";
+    write ".cache/bad.lmn" "fn f() -> Int { \"no\" }\n";
+    let in_dir sub args =
+      let o = Filename.concat tmpdir "project.out" and e = Filename.concat tmpdir "project.err" in
+      let code =
+        Sys.command
+          (sprintf "cd %s && LIMEN_COMPILER=ocaml %s >%s 2>%s" (Filename.quote (Filename.concat dir sub))
+             (String.concat " " (List.map Filename.quote (cli_exe :: args))) (Filename.quote o) (Filename.quote e))
+      in
+      (code, read_file o, read_file e)
+    in
+    let code, o, e = in_dir "" [ "check" ] in
+    ok "cli-project-check" (code = 0 && o = "ok (3 files)\n") (o ^ e);
+    let code, o, e = in_dir "util" [ "check" ] in
+    ok "cli-project-check-below" (code = 0 && o = "ok (3 files)\n") (o ^ e);
+    let code, o, e = in_dir "util" [ "check"; "strings.lmn" ] in
+    ok "cli-project-module-alone" (code = 0 && o = "ok\n") (o ^ e);
+    let code, o, e = in_dir "" [ "test" ] in
+    ok "cli-project-test"
+      (code = 0
+      && untimed (String.trim o)
+         = "ok    main.lmn: main\nok    util/more.lmn: bang\nok    util/strings.lmn: shout\n3 tests in 3 files, 0 failed")
+      (o ^ e);
+    let code, o, e = in_dir "util" [ "test"; "--run"; "ba"; "--json" ] in
+    let j = try Json.parse o with Json.Error _ -> Json.Null in
+    let files = match Json.member "tests" j with Json.List ts -> List.map (fun t -> Json.to_str (Json.member "file" t)) ts | _ -> [] in
+    ok "cli-project-test-json" (code = 0 && files = [ "../util/more.lmn" ] && Json.member "errors" j = Json.List []) (o ^ e);
+    write "util/broken.lmn" "fn f() -> Int {\n    \"no\"\n}\n";
+    let code, o, e = in_dir "" [ "check" ] in
+    ok "cli-project-check-error" (code = 1 && o = "" && String.ends_with ~suffix:"1 error in 1 of 4 files\n" e) (o ^ e);
+    let code, o, e = in_dir "" [ "test" ] in
+    ok "cli-project-test-error"
+      (code = 1 && Interp_util.find_sub o "FAIL  util/broken.lmn\n      1 error\n" 0 <> None && String.ends_with ~suffix:"3 tests in 4 files, 1 failed" (untimed (String.trim o)))
+      (o ^ e);
+    let code, _, e = in_dir ".." [ "test" ] in
+    ok "cli-project-none" (code = 2 && Interp_util.find_sub e "limen.toml in this directory or above it" 0 <> None) e
+  end;
   let code, o, _ = cli [ "test"; table_file; "--json"; "--run"; "one name" ] in
   let j = try Json.parse o with Json.Error _ -> Json.Null in
   let names = match Json.member "tests" j with Json.List ts -> List.map (fun t -> Json.to_str (Json.member "name" t)) ts | _ -> [] in

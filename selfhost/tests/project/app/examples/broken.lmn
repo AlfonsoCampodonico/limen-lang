@@ -1,0 +1,5 @@
+// a file that does not check: one failure, and the others still run
+fn main(root: Root) {
+    let n: Int = "x"
+    root.stdout.print("{n}")
+}

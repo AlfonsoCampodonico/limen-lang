@@ -225,7 +225,8 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
             return { failed(files, [from_parse(e)]) with inputs: Some(inputs) }
         },
     }
-    let main = rename.new_module("", path, 0, f.items, f.uses, paths.dirname(path), "", None, false)
+    let (main_root, main_dir) = main_place(fs, place, path, f.items)
+    let main = rename.new_module("", path, 0, f.items, f.uses, main_root, main_dir, None, false)
     let start = Loading { mods: map(), resolved: map(), files, next_id, errors: [], warnings: [], warned: [], inputs, parsed: 1 }
     let loading = match visit(fs, std, setup, start, main) {
         Ok(l) => l,
@@ -337,6 +338,49 @@ fn from_parse(e: parser.ParseError) -> diag.Diag {
 
 // limen.toml next to the main file, or in the nearest directory above
 // it, as an absolute path.
+// The root and directory the main file `path` is loaded from, as the
+// OCaml loader's main_place: a file with no `main` cannot be a program,
+// only a module, so in a subdirectory of a package (a limen.toml above it,
+// not beside it) it is loaded as the package loads it, from the root, the
+// directory of that limen.toml, with `util` its directory. Otherwise the
+// main file is its own root.
+fn main_place(fs: Fs, place: disk.Place, path: Str, items: List[ast.Item]) -> (Str, Str) {
+    let d = paths.dirname(path)
+    let plain = (d, "")
+    let has_main = items.any(|i| match i {
+        IFn(f) => f.name == "main" && f.test.is_none(),
+        _ => false,
+    })
+    if has_main {
+        return plain
+    }
+    let t = match find_manifest(fs, place, path) {
+        Some(toml) => paths.dirname(toml),
+        None => {
+            return plain
+        },
+    }
+    if t == d {
+        return plain
+    }
+    // up from the file's directory to the root, one name at a time, taking
+    // the same steps on the path as written
+    let mut a = if d == "." { place.absolute(place.cwd) } else if paths.is_relative(d) { paths.concat(place.absolute(place.cwd), d) } else { d }
+    let mut written = d
+    let mut rel: List[Str] = []
+    while a != t {
+        let parent = paths.dirname(a)
+        if parent == a {
+            return plain
+        }
+        let b = paths.basename(a)
+        written = if written == "." { ".." } else if paths.basename(written) == b { paths.dirname(written) } else { paths.concat(written, "..") }
+        rel = [b] + rel
+        a = parent
+    }
+    (written, rel.join("/"))
+}
+
 pub fn find_manifest(fs: Fs, place: disk.Place, path: Str) -> Option[Str] {
     let exists = |p: Str| fs.exists(place.locate(p))
     let dir = paths.dirname(path)

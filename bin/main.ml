@@ -6,12 +6,12 @@ let usage =
 usage:
   limen run FILE [--grant net=HOST[:PORT][/udp]|*[/udp]]... [--grant fs=DIR[:ro]] [--grant listen=HOST:PORT[/udp]]... [--grant env=NAME|*]... [--grant exec=PROGRAM[ ARGS|ARGS...]|*]... [--grant foreign=LIB[,LIB...]|*]... [--seed N] [--no-sandbox] [-- ARGS...]
   limen build FILE [-o OUT] [--dev] [--emit-c]
-  limen check FILE [--json]
+  limen check [FILE] [--json]  (with no FILE, every .lmn file under the limen.toml at or above this directory)
   limen caps FILE [--all] [--json]
   limen eval FILE [-- ARGS...]  (run FILE by interpreting it, as the playground does)
   limen derive FILE        (print what the `@derive`s of FILE's types write)
   limen explain CODE
-  limen test FILE [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
+  limen test [FILE] [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
   limen fmt FILE... [--write | --check] [--pub-fields]
   limen lint FILE... [--fix] [--all] [--json]  (what the checker does not ask for: unused names and results, a `match` that `?` says)
   limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]
@@ -594,6 +594,227 @@ let cmd_check file json =
   else report diags;
   exit (if Diag.errors diags = [] then 0 else 1)
 
+(* ---------- the whole project: `check` and `test` with no FILE ---------- *)
+
+(* The .lmn files of the project around the working directory: under the
+   directory of the nearest limen.toml at or above it, in every directory
+   but those whose names start with `.` and those holding a limen.toml of
+   their own (another package), links not followed. Paths are relative to
+   the working directory (`util/strings.lmn`, `../main.lmn`), in sorted
+   order, a directory's files before the files that sort after it. None
+   when there is no limen.toml. *)
+let project_files () =
+  let rec find prefix d =
+    if Sys.file_exists (Filename.concat d "limen.toml") then Some (d, prefix)
+    else
+      let parent = Filename.dirname d in
+      if parent = d then None else find (prefix ^ "../") parent
+  in
+  match find "" (Sys.getcwd ()) with
+  | None -> None
+  | Some (dir, prefix) ->
+    let rec walk rel acc =
+      let full = if rel = "" then dir else Filename.concat dir rel in
+      let names = try List.sort compare (Array.to_list (Sys.readdir full)) with Sys_error _ -> [] in
+      List.fold_left
+        (fun acc n ->
+          if n = "" || n.[0] = '.' then acc
+          else
+            let r = if rel = "" then n else rel ^ "/" ^ n in
+            let p = Filename.concat dir r in
+            match (Unix.lstat p).st_kind with
+            | Unix.S_DIR -> if Sys.file_exists (Filename.concat p "limen.toml") then acc else walk r acc
+            | Unix.S_REG when Filename.check_suffix n ".lmn" -> (prefix ^ r) :: acc
+            | _ -> acc
+            | exception Unix.Unix_error _ -> acc)
+        acc names
+    in
+    Some (List.rev (walk "" []))
+
+(* What says whether two files' diagnostics are one: a module reached as
+   `./util/more.lmn` from one file and `util/more.lmn` from another is one
+   file. *)
+let same_key text =
+  let b = Buffer.create (String.length text) in
+  let n = String.length text in
+  let rec go i =
+    if i < n then
+      if i + 6 <= n && String.sub text i 6 = "--> ./" then (Buffer.add_string b "--> "; go (i + 6))
+      else if i + 10 <= n && String.sub text i 10 = "\"file\":\"./" then (Buffer.add_string b "\"file\":\""; go (i + 10))
+      else (Buffer.add_char b text.[i]; go (i + 1))
+  in
+  go 0;
+  Buffer.contents b
+
+let no_project what = die_usage (what ^ " needs a FILE, or a limen.toml in this directory or above it")
+
+(* Load and check one file of the project, as `check FILE` does. *)
+let load_project_file file =
+  let src =
+    try In_channel.with_open_bin file In_channel.input_all
+    with Sys_error m -> prerr_endline ("limen: " ^ m); exit 2
+  in
+  (* the program's own files only: a build finds its binary by the files
+     the loader read (Native.inputs_digest), and the last file's must not
+     be taken for this one's *)
+  let read = Hashtbl.fold (fun f _ acc -> if String.starts_with ~prefix:"<" f then acc else f :: acc) Source.table [] in
+  List.iter (Hashtbl.remove Source.table) read;
+  Modules.load_and_check file src
+
+(* `check` with no FILE: every file of the project checked as `check FILE`
+   checks it, as its own program, so a module's tests are checked too. A
+   diagnostic two files share (in a module both use) is said once. *)
+let check_project json =
+  let files = match project_files () with Some fs -> fs | None -> no_project "check" in
+  let seen = Hashtbl.create 64 in
+  let fresh text = let key = same_key text in if Hashtbl.mem seen key then false else (Hashtbl.add seen key (); true) in
+  let errors = ref 0 and warnings = ref 0 and bad = ref 0 in
+  let said = ref [] and callers = ref [] in
+  List.iter
+    (fun file ->
+      let items, ds, _ = load_project_file file in
+      let errs = Diag.errors ds in
+      if errs <> [] then incr bad;
+      if json then List.iter (fun d -> let j = Diag.to_json d in if fresh j then said := j :: !said) ds
+      else
+        List.iter
+          (fun (d : Diag.t) ->
+            let r = Diag.render d in
+            if fresh r then begin
+              prerr_string r;
+              prerr_newline ();
+              if d.severity = Diag.Error then incr errors else incr warnings
+            end)
+          (Diag.warnings ds @ errs);
+      if errs = [] then List.iter (fun l -> if not (List.mem l !callers) then callers := l :: !callers) (c_callers items))
+    files;
+  if json then print_endline ("{\"diagnostics\":[" ^ String.concat "," (List.rev !said) ^ "]}")
+  else if !bad = 0 then begin
+    if !warnings > 0 then prerr_endline (count !warnings "warning");
+    print_endline (Printf.sprintf "ok (%s)" (count (List.length files) "file"));
+    List.iter print_endline (List.rev !callers)
+  end
+  else
+    prerr_endline
+      (Printf.sprintf "%s%s in %d of %s" (count !errors "error")
+         (if !warnings > 0 then ", " ^ count !warnings "warning" else "")
+         !bad (count (List.length files) "file"));
+  exit (if !bad = 0 then 0 else 1)
+
+(* `test` with no FILE: every file of the project, each built and tested
+   as `test FILE` does, as its own program, with one report and one exit
+   status. A test is named by its file and its name (`util/more.lmn:
+   bang`); a file that does not check counts as one failure, its
+   diagnostics on stderr. *)
+let test_project (o : test_opts) =
+  Package.write_lock := true;
+  if o.coverage then die_usage "--coverage takes a FILE";
+  let files = match project_files () with Some fs -> fs | None -> no_project "test" in
+  let selected n = match o.pattern with None -> true | Some p -> Interp_util.find_sub n p 0 <> None in
+  let start = Unix.gettimeofday () in
+  let seen = Hashtbl.create 64 in
+  let fresh text = let key = same_key text in if Hashtbl.mem seen key then false else (Hashtbl.add seen key (); true) in
+  (* in file order: Error (file, diagnostics) for a file that does not
+     check, Ok (file, tests, benches) for one with something selected *)
+  let runs =
+    List.filter_map
+      (fun file ->
+        let items, ds, _ = load_project_file file in
+        List.iter (fun d -> let r = Diag.render d in if fresh r then (prerr_string r; prerr_newline ())) (Diag.warnings ds);
+        let errs = Diag.errors ds in
+        if errs <> [] then begin
+          if not o.json then List.iter (fun d -> let r = Diag.render d in if fresh r then (prerr_string r; prerr_newline ())) errs;
+          Some (Error (file, errs))
+        end
+        else
+          let numbered bench =
+            List.mapi (fun i (n, d) -> (i, n, Caps.takes_fs d))
+              (List.filter_map (function Ast.IFn ({ fn_test = Some n; fn_bench = b; _ } as d) when b = bench -> Some (n, d) | _ -> None) items)
+            |> List.filter (fun (_, n, _) -> selected n)
+          in
+          let tests = numbered false and benches = if o.bench <> None then numbered true else [] in
+          if tests = [] && benches = [] then None
+          else begin
+            need_cc "test";
+            let t, b = run_native_tests (build_tests items o.bench) tests benches o.bench in
+            Some (Ok (file, t, b))
+          end)
+      files
+  in
+  let total = Unix.gettimeofday () -. start in
+  let tests = List.concat_map (function Ok (f, t, _) -> List.map (fun x -> (f, x)) t | Error _ -> []) runs in
+  let benches = List.concat_map (function Ok (f, _, b) -> List.map (fun x -> (f, x)) b | Error _ -> []) runs in
+  let broken = List.filter_map (function Error (f, ds) -> Some (f, ds) | Ok _ -> None) runs in
+  let failed =
+    List.length (List.filter (fun (_, (_, r, _)) -> Result.is_error r) tests)
+    + List.length (List.filter (fun (_, (_, r)) -> Result.is_error r) benches)
+    + List.length broken
+  in
+  let passed = List.length tests + List.length benches + List.length broken - failed in
+  if o.json then begin
+    let open Json in
+    let micro t = Float.round (t *. 1e6) /. 1e6 in
+    let fail_fields (m, w) = [ ("ok", Bool false); ("message", String m) ] @ if w = "" then [] else [ ("where", String w) ] in
+    let tests =
+      List.map
+        (fun (f, (n, r, t)) ->
+          Obj ([ ("file", String f); ("name", String n) ] @ (match r with Ok () -> [ ("ok", Bool true) ] | Error e -> fail_fields e) @ [ ("seconds", Float (micro t)) ]))
+        tests
+    in
+    let benches =
+      List.map
+        (fun (f, (n, r)) ->
+          Obj
+            (("file", String f) :: ( "name", String n )
+            :: (match r with
+               | Ok b ->
+                 [ ("ok", Bool true); ("iterations", Int b.iters); ("ns_per_op", Float (float_of_int b.ns /. float_of_int (max 1 b.iters)));
+                   ("allocs_per_op", Int (b.allocs / max 1 b.iters)) ]
+               | Error e -> fail_fields e)))
+        benches
+    in
+    (* a file that does not check, with its diagnostics as `check --json` gives them *)
+    let errors = List.map (fun (f, ds) -> "{\"file\":" ^ to_string (String f) ^ "," ^ String.sub (Diag.list_to_json ds) 1 (String.length (Diag.list_to_json ds) - 1)) broken in
+    let body =
+      to_string (Obj [ ("tests", List tests); ("benches", List benches); ("passed", Int passed); ("failed", Int failed); ("seconds", Float (micro total)) ])
+    in
+    print_endline ("{\"errors\":[" ^ String.concat "," errors ^ "]," ^ String.sub body 1 (String.length body - 1))
+  end
+  else begin
+    let fail name (m, w) =
+      Printf.printf "FAIL  %s\n      %s\n" name m;
+      if w <> "" then Printf.printf "      --> %s\n" w
+    in
+    List.iter
+      (function
+        | Error (f, ds) -> Printf.printf "FAIL  %s\n      %s\n" f (count (List.length ds) "error")
+        | Ok (f, t, _) ->
+          List.iter
+            (fun (name, r, secs) ->
+              let name = f ^ ": " ^ name in
+              match r with Ok () -> Printf.printf "ok    %s (%s)\n" name (fmt_secs secs) | Error e -> fail name e)
+            t)
+      runs;
+    let width = List.fold_left (fun w (f, (n, _)) -> max w (String.length f + 2 + String.length n)) 0 benches in
+    List.iter
+      (fun (f, (name, r)) ->
+        let name = f ^ ": " ^ name in
+        match r with
+        | Ok b -> Printf.printf "bench %-*s %12d %12s ns/op %8d allocs/op\n" width name b.iters (ns_per_op b) (b.allocs / max 1 b.iters)
+        | Error e -> fail name e)
+      benches;
+    if runs = [] then print_endline (if o.pattern = None then "no tests" else "no tests match")
+    else begin
+      let count n what = Printf.sprintf "%d %s%s" n what (if n = 1 then "" else if what = "bench" then "es" else "s") in
+      Printf.printf "%s%s in %s, %d failed (%s)\n"
+        (count (List.length tests) "test")
+        (if benches = [] then "" else ", " ^ count (List.length benches) "bench")
+        (count (List.length runs) "file")
+        failed (fmt_secs total)
+    end
+  end;
+  exit (if failed = 0 then 0 else 1)
+
 (* `limen caps` lists the program's own functions; with --all, those of the
    standard library and the dependencies too, and with --json all of them.
    Functions the compiler writes (`json.to$4`) are never listed. A function
@@ -742,6 +963,8 @@ let new_session () =
 let () =
   new_session ();
   match List.tl (Array.to_list Sys.argv) with
+  | [ "check" ] as args -> routed args (fun () -> check_project false)
+  | [ "check"; "--json" ] as args -> routed args (fun () -> check_project true)
   | [ "check"; file ] as args -> routed args (fun () -> cmd_check file false)
   | ([ "check"; file; "--json" ] | [ "check"; "--json"; file ]) as args -> routed args (fun () -> cmd_check file true)
   | "caps" :: rest as args -> (
@@ -783,7 +1006,7 @@ let () =
       | a :: _ when String.length a > 1 && a.[0] = '-' -> die_usage ("unknown test option " ^ a)
       | f :: r when file = None -> go (Some f) o r
       | _ :: _ -> die_usage "test takes one FILE"
-      | [] -> ( match file with Some f -> cmd_test f o | None -> die_usage "test needs a FILE")
+      | [] -> ( match file with Some f -> cmd_test f o | None -> test_project o)
     in
     go None { bench = None; pattern = None; json = false; coverage = false } rest
   | "doc" :: rest -> cmd_doc ~route:routed rest
