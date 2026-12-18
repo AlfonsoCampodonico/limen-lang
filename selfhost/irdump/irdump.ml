@@ -50,6 +50,7 @@ let rec cty (c : Ffi.cty) =
   | Int -> "Int"
   | Fixed (s, n) -> (if s then "Int" else "UInt") ^ string_of_int n
   | Float -> "Float"
+  | Float32 -> "Float32"
   | Bool -> "Bool"
   | Str -> "Str"
   | Bytes -> "Bytes"

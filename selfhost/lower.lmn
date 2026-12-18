@@ -157,6 +157,7 @@ pub fn show(t: types.Ty) -> Str {
     match t {
         TInt => "Int",
         TFloat => "Float",
+        TFloat32 => "Float32",
         TBool => "Bool",
         TStr => "Str",
         TBytes => "Bytes",
@@ -171,6 +172,7 @@ pub fn show(t: types.Ty) -> Str {
         TCap(c) => c,
         TGroup(a) => "Group[" + show(a) + "]",
         TArray(a, n) => "Array[" + show(a) + ", " + show(n) + "]",
+        TSimd(a, n) => "Simd[" + show(a) + ", {n}]",
         TLen(n) => "{n}",
         TChan(a) => "Chan[" + show(a) + "]",
         TAtomic => "Atomic",
@@ -360,6 +362,10 @@ pub fn resolve(env: List[(Str, types.Ty)], te: ast.TyExpr) -> types.Ty {
             TyName(g, _) => TArray(resolve(env, elt), assoc(g) ?? TUnit),
             _ => TUnit,
         },
+        TyName("Simd", [elt, size]) if is_int_size(size) => match size.desc {
+            TyInt(n) => TSimd(resolve(env, elt), n),
+            _ => TUnit,
+        },
         TyName("dyn", [target]) if is_named(target) => match target.desc {
             TyName(i, args) => TDyn(i, args.map(|a| resolve(env, a))),
             _ => TUnit,
@@ -369,6 +375,7 @@ pub fn resolve(env: List[(Str, types.Ty)], te: ast.TyExpr) -> types.Ty {
             match (n, a) {
                 ("Int", _) => TInt,
                 ("Float", _) => TFloat,
+                ("Float32", _) => TFloat32,
                 ("Bool", _) => TBool,
                 ("Str", _) => TStr,
                 ("Bytes", _) => TBytes,
@@ -396,6 +403,13 @@ fn is_len(env: List[(Str, types.Ty)], size: ast.TyExpr) -> Bool {
     match size.desc {
         TyInt(_) => true,
         TyName(g, []) => env.any(|p| p.0 == g),
+        _ => false,
+    }
+}
+
+fn is_int_size(size: ast.TyExpr) -> Bool {
+    match size.desc {
+        TyInt(_) => true,
         _ => false,
     }
 }
@@ -619,6 +633,8 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
     let sp = e.span
     match e.desc {
         EInt(n) => AInt(n),
+        // a Float32 literal: a variable of that type, so C rounds it once
+        EFloat(x) if ty == TFloat32 => self.tmp(TFloat32, Use(AFloat(x))),
         EFloat(x) => AFloat(x),
         EBool(b) => ABool(b),
         EUnit => AUnit,
@@ -695,6 +711,12 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
         EBin(op, a, b) => {
             let x = self.lower_arg(a, [b])
             let y = self.lower(b)
+            // `v * 2.0`: the scalar goes in every lane first
+            let y = match (self.tyof(a), self.tyof(b)) {
+                (TSimd(..), TSimd(..)) => y,
+                (TSimd(l, n), _) => self.tmp(TSimd(l, n), Prim("simd_splat", TSimd(l, n), [y], sp)),
+                _ => y,
+            }
             self.tmp(ty, Bin(op, self.tyof(a), x, y, sp))
         },
         EUn(Neg, a) => {
@@ -711,6 +733,7 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
             match self.tyof(a) {
                 TFixed(true, n) => self.tmp(TFixed(true, n), Bin(BitXor, TFixed(true, n), x, AInt(-1), sp)),
                 TFixed(false, n) => self.tmp(TFixed(false, n), Bin(BitXor, TFixed(false, n), x, AInt(if n == 64 { -1 } else { (1 << n) - 1 }), sp)),
+                TSimd(l, n) => self.tmp(TSimd(l, n), Prim("simd_bitnot", TSimd(l, n), [x], sp)),
                 _ => self.tmp(TInt, Bin(BitXor, TInt, x, AInt(-1), sp)),
             }
         },
@@ -1020,6 +1043,14 @@ fn lower_call(mut self: Lx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr],
                     "bytes_of" => {
                         let xs = self.lower_args(args)
                         return self.tmp(ty, Prim("bytes_of", TBytes, xs, sp))
+                    },
+                    "splat" => {
+                        let x = self.lower(args[0])
+                        return self.tmp(ty, Prim("simd_splat", ty, [x], sp))
+                    },
+                    "simd" => {
+                        let x = self.lower(args[0])
+                        return self.tmp(ty, Prim("simd_from_array", ty, [x], sp))
                     },
                     "map" => {
                         let xs = self.lower_args(args)
@@ -1974,10 +2005,12 @@ fn lower_method(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args: List
                 TFixed(_, _) => "fixed_",
                 TInt => "int_",
                 TFloat => "float_",
+                TFloat32 => "float32_",
                 TBool => "bool_",
                 TList(_) => "list_",
                 TMap(..) => "map_",
                 TArray(..) => "array_",
+                TSimd(..) => "simd_",
                 TChan(_) => "chan_",
                 TAtomic => "atomic_",
                 TShared(_) => "shared_",

@@ -75,12 +75,14 @@ Statements are separated by a newline or `;`. Two statements on one line without
 | `UInt8`, `UInt16`, `UInt32`, `UInt64` | unsigned integers of 8, 16, 32 and 64 bits | Arithmetic wraps modulo 2^bits; a shift by the width or more gives 0. An integer literal takes the type where one is expected (`let b: UInt8 = 255`, `[1, 2]` as a `List[UInt16]`, a match arm) and must fit (E0201); there is no unary minus. A UInt does not mix with `Int` or with another fixed-size type (E0201, with a note naming the conversion): convert with `n.to_uint8()` and the like, which wrap, and `u.to_int()`. For bytes, hashes and C's formats. |
 | `Int8`, `Int16`, `Int32` | signed integers of 8, 16 and 32 bits, two's complement | Every rule of the `UInt` types, with signed wrapping: `Int8` 127 + 1 is -128, and `x / -1` and `x % -1` of the smallest value wrap, as for `Int`. `>>` shifts in the sign, so a shift by the width or more gives 0, or -1 for a negative value; a negative shift count and division by zero panic, as for `Int`. A literal may be negative (`let t: Int16 = -40`) and must fit: `let b: Int8 = 128` is E0201, which names the range (-128 to 127). `-x` and `abs()` wrap at the smallest value. For samples, file formats' signed fields, protobuf's int32 and C's `int8_t` to `int32_t`. |
 | `Float` | IEEE 754 double | No fused multiply-add, so both backends give identical results. |
+| `Float32` | IEEE 754 single | Each result is rounded once to single precision, never computed wider, so both backends agree. A float literal takes the type where one is expected (`let x: Float32 = 0.1`, `[1.5, 2.0]` as a `List[Float32]`, `x * 2.0`): it is read as a `Float` and rounded to the nearest `Float32`. It does not mix with `Float` (E0201, with a note naming the conversion): `x.to_float()` is exact, `f.to_float32()` rounds to the nearest (past the largest, an infinity), and every integer type has `to_float32()`. It prints with 6 significant digits (`0.1`, `0.333333`, `1.67772e+07`), and one decimal for a whole number under 10^7 (`3.0`). For SIMD lanes (`Simd[Float32, 8]`), graphics and machine-learning data, and C's `float`. |
 | `Bool` | `true`, `false` | |
 | `Str` | immutable byte strings | `len()` counts bytes. |
 | `Bytes` | binary data | Built with `bytes([104, 105])`, `bytes_of(0, n)` or `s.to_bytes()`; prints as `bytes([104, 105])`. A value like `List`: `b[i] = x`, `push` and the other changes (section 11) change a `mut` place in place, copying only when the bytes are shared. |
 | `()` | the unit value `()` | Type of statements and of functions without `->`. |
 | `List[T]` | growable sequence | A value: assigning or passing it never shares mutation (section 8). |
 | `Array[T, N]` | exactly `N` elements | A value type stored inline, like a struct. `N` is an integer literal, or a type parameter that stands for one (section 4). |
+| `Simd[T, N]` | `N` lanes of `T`, worked on together | A vector for SIMD instructions, a value type like `Array`. The lane type `T` is `Int`, `Int8` to `Int32`, `UInt8` to `UInt64`, `Float`, `Float32` or `Bool`, and `N` is a literal, 2, 4, 8, 16, 32 or 64, with at most 64 bytes in all (E0102): `Simd[Float32, 16]`, `Simd[UInt8, 64]` and `Simd[Int, 8]` are the widest. Made from a list literal of exactly `N` lanes where a `Simd` is expected (`let v: Simd[Int32, 4] = [1, 2, 3, 4]`), from `splat(x)`, every lane `x`, or from an `Array[T, N]` with `simd(a)`; read with `v[i]` (lanes are not assigned one by one, E0209) and `v.to_array()`. The arithmetic and bitwise operators work lane by lane, with each lane's result what the scalar operator gives it, so it wraps, panics on division by zero and shifts as section 5 says; a scalar on the right goes in every lane (`v * 2.0`). Compiled to the C compiler's vector types for the portable target, so the machine's vector instructions where it has them; no build depends on one. Prints as `simd([1, 2, 3, 4])`. |
 | `(A, B)`, `(A, B, C)`, ... | tuples of 2 to 8 values | Written `(1, "a")`, read with `.0`, `.1`, unpacked with patterns. |
 | `Map[K, V]` | keys to values | Keys are the integer types, `Str`, `Bytes`, `Bool`, or tuples, structs and enums made of them (E0113). A value, like `List`; iterates in insertion order. |
 | `Option[T]` | `Some(T)`, `None` | From the prelude. |
@@ -574,14 +576,14 @@ From loosest to tightest. All binary operators are left-associative.
 
 | Operator | Operands | Result |
 | --- | --- | --- |
-| `+` | an integer type, `Float`, `Str`, `Bytes`, `List[T]` (concatenation) | same type |
-| `-` `*` `/` | an integer type, `Float` | same type |
+| `+` | an integer type, `Float`, `Float32`, `Str`, `Bytes`, `List[T]` (concatenation) | same type |
+| `-` `*` `/` | an integer type, `Float`, `Float32` | same type |
 | `%` | an integer type | same type |
 | `<` `<=` `>` `>=` | any ordered type (below) | `Bool` |
 | `==` `!=` | any type except functions, channels, `Atomic`s, `Shared`s, `dyn` values and capabilities, and values holding any of them however deep, such as `List[Atomic]` or `Option[fn() -> Int]` (E0201, as for the built-ins that compare, such as `contains`); structural equality | `Bool` |
 | `&&` `\|\|` | `Bool`, short-circuit | `Bool` |
 | `..<` | `Int` | `List[Int]`: `lo..<hi` counts up from `lo`, stopping before `hi` |
-| `-x` | `Int`, `Int8`, `Int16`, `Int32`, `Float` (not the `UInt` types) | same type |
+| `-x` | `Int`, `Int8`, `Int16`, `Int32`, `Float`, `Float32` (not the `UInt` types) | same type |
 | `!x` | `Bool` | `Bool` |
 | `&` `\|` `^` | an integer type: bitwise and, or, exclusive or | same type |
 | `<<` `>>` | an integer type: shift left, shift right (keeping the sign of a signed type, shifting in zeros for a `UInt` type) | same type |
@@ -591,7 +593,9 @@ The integer types are `Int` (also called `Int64`), `Int8`, `Int16`, `Int32` and 
 
 The bitwise operators bind as in Go: `|` and `^` with `+`, `&` and the shifts with `*`, so `x & mask == 0` is `(x & mask) == 0` and `a + b << 2` is `a + (b << 2)`. `|` between two expressions is always this operator; a closure's `|x|` and an or-pattern's `A | B` are where an expression cannot be. A shift count of 64 or more shifts every bit out: `x << 64` is `0` and `x >> 64` is `0` or `-1` by the sign of `x`; a negative count panics (`negative shift count`), the same in both backends. `>>` is arithmetic; `x.shift_right_unsigned(n)` shifts in zeros instead (section 11).
 
-Both operands must have the same type. The **ordered** types are the integer types, `Float`, `Str` and `Bytes` (byte order), `Bool` (`false` first), `()`, and lists, arrays, tuples, structs and enums whose items are ordered. Those compare item by item: lists and arrays lexicographically (a prefix comes first), tuples and structs field by field in declaration order, enums by variant in declaration order and then by payload, so `None` sorts after every `Some`. Maps, functions, capabilities, channels, `dyn` values and type parameters have no order (E0201), unless the type parameter has the bound `Ordered` or `Key` (section 4). On `Int`, `/` truncates toward zero, `%` takes the sign of the dividend, and division or remainder by zero panics. On `Float`, comparisons follow IEEE, so NaN is unequal to everything, and division by zero gives infinity. Inside a list, tuple, struct or enum, and in `sort()`, floats use a total order with NaN first, so sorting never misbehaves.
+Both operands must have the same type. The **ordered** types are the integer types, `Float`, `Float32`, `Str` and `Bytes` (byte order), `Bool` (`false` first), `()`, and lists, arrays, tuples, structs and enums whose items are ordered. Those compare item by item: lists and arrays lexicographically (a prefix comes first), tuples and structs field by field in declaration order, enums by variant in declaration order and then by payload, so `None` sorts after every `Some`. Maps, functions, capabilities, channels, `dyn` values and type parameters have no order (E0201), unless the type parameter has the bound `Ordered` or `Key` (section 4). On `Int`, `/` truncates toward zero, `%` takes the sign of the dividend, and division or remainder by zero panics. On `Float` and `Float32`, comparisons follow IEEE, so NaN is unequal to everything, and division by zero gives infinity. Inside a list, tuple, struct or enum, and in `sort()`, floats use a total order with NaN first, so sorting never misbehaves.
+
+On a `Simd[T, N]`, `+`, `-`, `*` and `/` take number lanes, `%`, `<<` and `>>` integer lanes, and `&`, `|` and `^` integer or `Bool` lanes; `-x` takes the lanes `-x` takes, and `~x` integer lanes. Each works lane by lane, giving lane `i` what the scalar operator gives lane `i` of each operand, so a division by zero in any lane panics, as for the scalar. The right operand may be a scalar of the lane type, which goes in every lane: `v * 2.0`, `bytes >> 4`. `==` and `!=` compare every lane and give one `Bool`. `<`, `<=`, `>` and `>=` are refused (E0201), because a vector has no single order: the methods `lt`, `le`, `gt` and `ge` compare lane by lane and give a `Simd[Bool, N]`, a mask (section 11).
 
 ### Literals and constructors
 
@@ -1069,6 +1073,7 @@ The types that cross the boundary:
 | `Int8`, `Int16`, `Int32` | `int8_t`, `int16_t`, `int32_t` (C `int`) | the Limen types of the same width (section 3): an `Int` argument is converted by the caller (`n.to_int32()`), and a literal must fit |
 | `UInt8`, `UInt16`, `UInt32`, `UInt64` | `uint8_t` to `uint64_t` | the same, unsigned |
 | `Float` | `double` | |
+| `Float32` | `float` | after `...`, it goes as `double`, as C's promotions have it |
 | `Bool` | `int` | 0 is `false`; any other value is `true` |
 | `Str` | `const char *` | the string's bytes followed by a NUL; pass the length yourself if C wants it (`s.len()`) |
 | `Bytes` | `const void *` | the bytes; pass the length yourself |
@@ -1585,13 +1590,14 @@ A read or a `put_` that does not fit inside the bytes panics with `4 bytes at of
 
 `+` concatenates, `==` and `<` compare byte by byte, and `Bytes` can be a map key. Building with `push` and `push_all` costs as much as the bytes built, where `+` in a loop copies everything each time. Capabilities still read and write `Str`; convert with `to_bytes()` and `to_str()`, which cost nothing when the bytes are held once.
 
-### Int, Float, Bool
+### Int, Float, Float32, Bool
 
 | Type | Methods |
 | --- | --- |
-| `Int` | `to_int8()`, `to_int16()`, `to_int32()`, `to_uint8()`, `to_uint16()`, `to_uint32()`, `to_uint64()` (wrapping: `(-1).to_uint8()` is `255`, `200.to_int8()` is `-56`), `to_str()`, `to_float()`, `abs()`, `min(n)`, `max(n)`, `to_char()` (the UTF-8 text of a code point, `65.to_char()` is `"A"`; invalid code points give U+FFFD), `shift_right_unsigned(n)` (`>>` shifting in zeros instead of the sign: `(-1).shift_right_unsigned(60)` is `15`; a count of 64 or more gives `0`, a negative one panics) |
-| `Int8` to `Int32`, `UInt8` to `UInt64` | `to_int()` (a `UInt64` past the largest `Int` wraps to a negative one; a signed value keeps its sign), `to_float()` (the nearest `Float`, ties to even, as IEEE 754 rounds: `(2^63 + 1025).to_float()` is `9223372036854777856.0`), `to_str()`, `to_int8()` to `to_int32()` and `to_uint8()` to `to_uint64()` (wrapping: `(-1).to_int8().to_uint16()` is `65535`), `min(n)`, `max(n)`, `rotate_left(n)`, `rotate_right(n)` (the bits, by `n` modulo the width); and on `Int8` to `Int32`, `abs()` (wrapping: the smallest value's is itself) |
-| `Float` | `to_str()`, `to_int()` (truncates; NaN gives 0), `abs()`, `sqrt()`, `to_fixed(d)` (exactly `d` decimals, 0 to 30, rounded as C's printf rounds: `3.14159.to_fixed(2)` is `"3.14"`; NaN and infinities give `nan`, `inf`, `-inf`) |
+| `Int` | `to_int8()`, `to_int16()`, `to_int32()`, `to_uint8()`, `to_uint16()`, `to_uint32()`, `to_uint64()` (wrapping: `(-1).to_uint8()` is `255`, `200.to_int8()` is `-56`), `to_str()`, `to_float()`, `to_float32()`, `abs()`, `min(n)`, `max(n)`, `to_char()` (the UTF-8 text of a code point, `65.to_char()` is `"A"`; invalid code points give U+FFFD), `shift_right_unsigned(n)` (`>>` shifting in zeros instead of the sign: `(-1).shift_right_unsigned(60)` is `15`; a count of 64 or more gives `0`, a negative one panics) |
+| `Int8` to `Int32`, `UInt8` to `UInt64` | `to_int()` (a `UInt64` past the largest `Int` wraps to a negative one; a signed value keeps its sign), `to_float()` (the nearest `Float`, ties to even, as IEEE 754 rounds: `(2^63 + 1025).to_float()` is `9223372036854777856.0`), `to_float32()` (the nearest `Float32`, the same way), `to_str()`, `to_int8()` to `to_int32()` and `to_uint8()` to `to_uint64()` (wrapping: `(-1).to_int8().to_uint16()` is `65535`), `min(n)`, `max(n)`, `rotate_left(n)`, `rotate_right(n)` (the bits, by `n` modulo the width); and on `Int8` to `Int32`, `abs()` (wrapping: the smallest value's is itself) |
+| `Float` | `to_str()`, `to_int()` (truncates; NaN gives 0), `abs()`, `sqrt()`, `to_fixed(d)` (exactly `d` decimals, 0 to 30, rounded as C's printf rounds: `3.14159.to_fixed(2)` is `"3.14"`; NaN and infinities give `nan`, `inf`, `-inf`), `to_float32()` (the nearest `Float32`) |
+| `Float32` | `to_str()`, `to_float()` (exact), `to_int()` (truncates; NaN gives 0, out of range saturates), `abs()`, `sqrt()` (correctly rounded, as IEEE 754 has it) |
 | `Bool` | `to_str()` |
 
 ### List[T]
@@ -1678,6 +1684,17 @@ What a generator returns (section 6), and `.iter()` of a `List`, `Map` or `Set`.
 
 `len()` (always `N`), `get(i)`, `contains(x)`, `to_list()`, indexing with `a[i]`, and `for x in a`.
 
+### Simd[T, N]
+
+| Lanes | Methods |
+| --- | --- |
+| every lane type | `len()` (always `N`), `to_array()` (an `Array[T, N]`), `eq(w)`, `ne(w)` (a mask: `Simd[Bool, N]`) |
+| number lanes | `lt(w)`, `le(w)`, `gt(w)`, `ge(w)` (masks); `min(w)`, `max(w)` (lane by lane: lane `i` is `w[i]` when `w[i] < v[i]`, for `min`, else `v[i]`, so a NaN in `v` stays); `sum()` (the lanes added in order, from lane 0, with the scalar `+`: it wraps as the lane type does, and a `Float32` sum is rounded at each step); `min_lane()`, `max_lane()` (the smallest and largest lane, the first one found from lane 0) |
+| `Float`, `Float32` lanes | `sqrt()` |
+| `Bool` lanes (masks) | `any()`, `all()`, `count()` (how many are true), `not()` (each lane flipped), `choose(a, b)` (a `Simd` of `N` lanes of any type: lane `i` of `a` where lane `i` of the mask is true, else of `b`) |
+
+A sum or a minimum is in a fixed lane order, so it gives the same result everywhere, the same as `limen eval`, whatever instructions the C compiler picks.
+
 ### Option[T] and Result[T, E]
 
 `x ?? default` is the value inside `Some` or `Ok`, or `default` otherwise; `default` is evaluated only when it is needed. `??` binds tighter than arithmetic, so `counts.get(w) ?? 0 + 1` adds 1 to the count. There is no `unwrap_or`; using it is error E0105 with a fix that rewrites it. `and_then` is called `flat_map`, as on lists; `and_then` is E0105 with a fix that renames it.
@@ -1732,6 +1749,8 @@ What a generator returns (section 6), and `.iter()` of a `List`, `Map` or `Set`.
 | `map()`, `map(pairs)` | a new `Map[K, V]`, empty or from a `List[(K, V)]` |
 | `bytes(list)` | a new `Bytes` from a `List[Int]` of values 0 to 255 |
 | `bytes_of(x, n)` | a new `Bytes` of `n` bytes, each `x` (0 to 255) |
+| `splat(x)` | the `Simd[T, N]` expected where it is written, with `x` in every lane: `let zero: Simd[Float32, 8] = splat(0.0)`, `v + splat(1)`; where no `Simd` is expected, E0207 |
+| `simd(a)` | the `Array[T, N]` `a` as a `Simd[T, N]` |
 | `assert(cond)` | panic with `assertion failed` unless `cond` is true |
 | `assert_eq(a, b)` | panic with `assertion failed: <a> != <b>` unless `a == b` |
 | `keep(x)` | `()`; `x` counts as used, so the work that made it is not optimized away (for benchmarks, section 12) |
@@ -1977,6 +1996,7 @@ String interpolation and `to_str()` use these rules. At the top level a `Str` pr
 | `Bool` | `true` / `false` |
 | `()` | `()` |
 | `List`, `Array` | `[1, 2, 3]` |
+| `Simd` | `simd([1, 2, 3, 4])` |
 | struct | `Pair { first: 1, second: "a" }` |
 | enum | `None`, `Some(3)`, `Rect(2.0, 3.0)` |
 | function | `<fn>` |

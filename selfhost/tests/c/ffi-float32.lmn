@@ -1,0 +1,20 @@
+// Float32 crosses to C as float: arguments, results, mut parameters, and
+// after `...` as double.
+foreign "m" {
+    fn sqrtf(x: Float32) -> Float32
+    fn frexpf(x: Float32, mut e: Int32) -> Float32
+    fn fminf(a: Float32, b: Float32) -> Float32
+}
+
+foreign "c" {
+    fn printf(format: Str, ..., x: Float32, y: Float32) -> Int32
+}
+
+fn main(root: Root) {
+    let f = root.foreign
+    let out = root.stdout
+    let mut e: Int32 = 0
+    let m = frexpf(f, 12.0, mut e)
+    out.print("{sqrtf(f, 2.0)} {m} {e} {fminf(f, 0.5, -0.25)}")
+    let _ = printf(f, "%.3f %.1f\n", 0.1, 2.5)
+}

@@ -277,7 +277,7 @@ let fn (f : fn) : fn =
    struct of 28 fields to nearly every function). *)
 
 let can_borrow (v : var) =
-  (not v.by_ref) && match v.ty with TInt | TFloat | TBool | TUnit | TFixed _ | TGroup _ -> false | _ -> true
+  (not v.by_ref) && match v.ty with TInt | TFloat | TFloat32 | TBool | TUnit | TFixed _ | TGroup _ -> false | _ -> true
 
 (* the functions called with values to own, by C name *)
 let called_owning (p : program) =

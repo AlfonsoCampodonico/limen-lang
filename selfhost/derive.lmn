@@ -197,6 +197,7 @@ fn written(g: Gen, t: types.Ty) -> Result[ast.TyExpr, Str] {
     match t {
         TInt => Ok(te(g, TyName("Int", []))),
         TFloat => Ok(te(g, TyName("Float", []))),
+        TFloat32 => Ok(te(g, TyName("Float32", []))),
         TBool => Ok(te(g, TyName("Bool", []))),
         TStr => Ok(te(g, TyName("Str", []))),
         TBytes => Ok(te(g, TyName("Bytes", []))),
@@ -226,6 +227,7 @@ fn field_ty(env: List[(Str, types.Ty)], t: ast.TyExpr) -> Result[types.Ty, Str] 
         TyName("Int", []) | TyName("Int64", []) => Ok(TInt),
         TyName(n, []) if types.fixed_of_name(n).is_some() => Ok(types.fixed_of_name(n) ?? TErr),
         TyName("Float", []) => Ok(TFloat),
+        TyName("Float32", []) => Ok(TFloat32),
         TyName("Bool", []) => Ok(TBool),
         TyName("Str", []) => Ok(TStr),
         TyName("Bytes", []) => Ok(TBytes),

@@ -359,6 +359,8 @@ let int_conversion want got =
   match (repr want, repr got) with
   | (TFixed _ as w), (TInt | TFixed _) -> [ sprintf "convert it with `.to_%s()`" (String.lowercase_ascii (show w)) ]
   | TInt, TFixed _ -> [ "convert it with `.to_int()`" ]
+  | TFloat32, TFloat -> [ "convert it with `.to_float32()`" ]
+  | TFloat, TFloat32 -> [ "convert it with `.to_float()`" ]
   | _ -> []
 
 let unify_at ctx span want got =
@@ -374,7 +376,16 @@ let does_not_fit v s bits =
   let lo, hi = fixed_range s bits in
   sprintf "%s does not fit in %s `%s`, which holds %s to %s" v (if s then "an" else "a") (show (TFixed (s, bits))) lo hi
 
-let builtin_types = [ "Int"; "Float"; "Bool"; "Str"; "Bytes"; "List"; "Array"; "Chan"; "Atomic"; "Shared"; "Root"; "Net"; "Fs"; "Stdout"; "Stderr"; "Clock"; "Listen"; "Listener"; "Conn"; "Rand"; "Stdin"; "Env"; "Exec"; "Foreign"; "Revoker"; "Signals"; "UdpConn"; "UdpListener"; "UdpPeer"; "Map" ]
+(* The bytes a `Simd` lane of type [t] takes, if [t] can be one. *)
+let simd_lane_bytes t =
+  match repr t with
+  | TInt | TFloat -> Some 8
+  | TFloat32 -> Some 4
+  | TFixed (_, bits) -> Some (bits / 8)
+  | TBool -> Some 1
+  | _ -> None
+
+let builtin_types = [ "Int"; "Float"; "Float32"; "Bool"; "Str"; "Bytes"; "List"; "Array"; "Simd"; "Chan"; "Atomic"; "Shared"; "Root"; "Net"; "Fs"; "Stdout"; "Stderr"; "Clock"; "Listen"; "Listener"; "Conn"; "Rand"; "Stdin"; "Env"; "Exec"; "Foreign"; "Revoker"; "Signals"; "UdpConn"; "UdpListener"; "UdpPeer"; "Map" ]
 
 (* Names other languages use for ambient I/O, mapped to the capability way. *)
 let ambient =
@@ -413,6 +424,29 @@ let rec resolve ctx env (te : ty_expr) : ty =
     (* generic over the length: `fn sum[N](xs: Array[Int, N])` *)
     param_kind ctx g true tspan;
     TArray (resolve ctx env elt, List.assoc g env)
+  | TyName ("Simd", [ elt; { tdesc = TyInt n; _ } ]) -> (
+    let lane = resolve ctx env elt in
+    match simd_lane_bytes lane with
+    | None when repr lane = TErr -> TErr
+    | None ->
+      err ctx "E0102" elt.tspan (sprintf "a `Simd` lane is a number type or Bool, not `%s`" (show lane))
+        ~notes:[ "Int, Int8 to Int32, UInt8 to UInt64, Float, Float32 or Bool" ];
+      TErr
+    | Some bytes ->
+      if not (List.mem n [ 2; 4; 8; 16; 32; 64 ]) then begin
+        err ctx "E0102" te.tspan (sprintf "a `Simd` has 2, 4, 8, 16, 32 or 64 lanes, not %d" n);
+        TErr
+      end
+      else if n * bytes > 64 then begin
+        err ctx "E0102" te.tspan
+          (sprintf "`Simd[%s, %d]` is %d bytes, more than the 64 of the widest vector register" (show lane) n (n * bytes))
+          ~notes:[ sprintf "`Simd[%s, %d]` is the widest" (show lane) (64 / bytes) ];
+        TErr
+      end
+      else TSimd (lane, n))
+  | TyName ("Simd", _) ->
+    err ctx "E0109" te.tspan "`Simd` takes a lane type and a number of lanes, as in `Simd[Float32, 8]`";
+    TErr
   | TyName ("Array", _) ->
     err ctx "E0109" te.tspan "`Array` takes an element type and a size, as in `Array[Float, 4]`"
       ~notes:[ "the size is a number, or a type parameter that stands for one: `fn sum[N](xs: Array[Int, N])`" ];
@@ -447,6 +481,7 @@ let rec resolve ctx env (te : ty_expr) : ty =
     match n with
     | "Int" -> simple TInt
     | "Float" -> simple TFloat
+    | "Float32" -> simple TFloat32
     | "Bool" -> simple TBool
     | "Str" -> simple TStr
     | "Bytes" -> simple TBytes
@@ -614,7 +649,7 @@ let visible_names ctx f =
   List.concat_map (fun s -> List.of_seq (Hashtbl.to_seq_keys s.vars)) f.scopes
   @ List.of_seq (Hashtbl.to_seq_keys ctx.fns)
   @ List.of_seq (Hashtbl.to_seq_keys ctx.owners)
-  @ [ "panic"; "channel"; "atomic"; "shared"; "assert"; "assert_eq"; "map"; "catch"; "bytes"; "bytes_of"; "keep"; "embed"; "embed_bytes"; "embed_dir"; "default" ]
+  @ [ "panic"; "channel"; "atomic"; "shared"; "assert"; "assert_eq"; "map"; "catch"; "bytes"; "bytes_of"; "keep"; "embed"; "embed_bytes"; "embed_dir"; "default"; "splat"; "simd" ]
 
 (* Generic functions' bounds: function -> type parameter -> interfaces. *)
 let fn_bounds : (string, (string * bound list) list) Hashtbl.t = Hashtbl.create 8
@@ -988,6 +1023,7 @@ let builtin_tname t =
   match repr t with
   | TInt -> Some "Int"
   | TFloat -> Some "Float"
+  | TFloat32 -> Some "Float32"
   | TBool -> Some "Bool"
   | TStr -> Some "Str"
   | TBytes -> Some "Bytes"
@@ -1040,20 +1076,21 @@ let build_methods (t : ty) : (string * (unit -> ty list * ty)) list =
       m "reserve" [ TInt ] TUnit ]
     @ List.concat_map (fun (n, t) -> [ m n [ TInt ] t; m ("put_" ^ n) [ TInt; t ] TUnit ]) bytes_fixed
   | TInt ->
-    [ m "to_str" [] TStr; m "to_float" [] TFloat; m "abs" [] TInt; m "to_char" [] TStr; m "min" [ TInt ] TInt;
+    [ m "to_str" [] TStr; m "to_float" [] TFloat; m "to_float32" [] TFloat32; m "abs" [] TInt; m "to_char" [] TStr; m "min" [ TInt ] TInt;
       m "max" [ TInt ] TInt; m "shift_right_unsigned" [ TInt ] TInt;
       (* to a fixed-size type, keeping the low bits: wraps *)
       m "to_int8" [] (TFixed (true, 8)); m "to_int16" [] (TFixed (true, 16)); m "to_int32" [] (TFixed (true, 32));
       m "to_uint8" [] (TFixed (false, 8)); m "to_uint16" [] (TFixed (false, 16)); m "to_uint32" [] (TFixed (false, 32));
       m "to_uint64" [] (TFixed (false, 64)) ]
   | TFixed (s, _) ->
-    [ m "to_int" [] TInt; m "to_str" [] TStr; m "to_float" [] TFloat; m "min" [ t ] t; m "max" [ t ] t;
+    [ m "to_int" [] TInt; m "to_str" [] TStr; m "to_float" [] TFloat; m "to_float32" [] TFloat32; m "min" [ t ] t; m "max" [ t ] t;
       m "to_int8" [] (TFixed (true, 8)); m "to_int16" [] (TFixed (true, 16)); m "to_int32" [] (TFixed (true, 32));
       m "to_uint8" [] (TFixed (false, 8)); m "to_uint16" [] (TFixed (false, 16)); m "to_uint32" [] (TFixed (false, 32));
       m "to_uint64" [] (TFixed (false, 64)); m "rotate_left" [ TInt ] t; m "rotate_right" [ TInt ] t ]
     @ if s then [ m "abs" [] t ] else []
   | TFloat -> [ m "to_str" [] TStr; m "to_int" [] TInt; m "abs" [] TFloat; m "sqrt" [] TFloat;
-      m "to_fixed" [ TInt ] TStr ]
+      m "to_fixed" [ TInt ] TStr; m "to_float32" [] TFloat32 ]
+  | TFloat32 -> [ m "to_str" [] TStr; m "to_int" [] TInt; m "to_float" [] TFloat; m "abs" [] TFloat32; m "sqrt" [] TFloat32 ]
   | TBool -> [ m "to_str" [] TStr ]
   (* the types of a type with parameters are built only for the method asked for *)
   | TList a ->
@@ -1070,6 +1107,19 @@ let build_methods (t : ty) : (string * (unit -> ty list * ty)) list =
       ("entries", fun () -> ([], TList (TNamed (Ast.tuple_name 2, [ k; v ])))) ]
   | TArray (a, _) ->
     [ ("len", fun () -> ([], TInt)); ("get", fun () -> ([ TInt ], opt a)); ("to_list", fun () -> ([], TList a)); ("contains", fun () -> ([ a ], TBool)) ]
+  | TSimd (TBool, n) ->
+    let mask = TSimd (TBool, n) in
+    [ m "len" [] TInt; m "to_array" [] (TArray (TBool, TLen n)); m "any" [] TBool; m "all" [] TBool; m "count" [] TInt;
+      m "not" [] mask; m "eq" [ mask ] mask; m "ne" [ mask ] mask;
+      (* `mask.choose(a, b)`: a's lane where the mask is true, else b's;
+         the call checks that a and b have the mask's lanes *)
+      ("choose", fun () -> let u = fresh () in ([ u; u ], u)) ]
+  | TSimd (a, n) ->
+    let mask = TSimd (TBool, n) in
+    [ m "len" [] TInt; m "to_array" [] (TArray (a, TLen n));
+      m "eq" [ t ] mask; m "ne" [ t ] mask; m "lt" [ t ] mask; m "le" [ t ] mask; m "gt" [ t ] mask; m "ge" [ t ] mask;
+      m "min" [ t ] t; m "max" [ t ] t; m "sum" [] a; m "min_lane" [] a; m "max_lane" [] a ]
+    @ (match a with TFloat | TFloat32 -> [ m "sqrt" [] t ] | _ -> [])
   | TNamed ("Option", [ a ]) ->
     [ ("is_some", fun () -> ([], TBool)); ("is_none", fun () -> ([], TBool));
       ("map", fun () -> let u = fresh () in ([ TFn ([ a ], u) ], opt u)) ]
@@ -1148,7 +1198,7 @@ let unordered ctx t : ty option =
   let seen = Hashtbl.create 8 in
   let rec go t =
     match repr t with
-    | TInt | TFloat | TStr | TBytes | TBool | TUnit | TFixed _ | TVar _ | TErr -> None
+    | TInt | TFloat | TFloat32 | TStr | TBytes | TBool | TUnit | TFixed _ | TVar _ | TErr -> None
     | TParam g when bounded g "Ordered" -> None
     | TList a | TArray (a, _) -> go a
     | TNamed (n, args) as nt -> (
@@ -1582,7 +1632,8 @@ and check_expr_inner ctx f e : ty =
   | EUn (Neg, a) -> (
     let t = check_expr ctx f a in
     match repr t with
-    | TInt | TFloat | TFixed (true, _) | TErr -> t
+    | TInt | TFloat | TFloat32 | TFixed (true, _) | TErr -> t
+    | TSimd ((TInt | TFloat | TFloat32 | TFixed (true, _)), _) -> t
     | TVar _ -> unify_at ctx a.espan TInt t; TInt
     | _ ->
       err ctx "E0201" a.espan (sprintf "cannot negate a value of type `%s`" (show t));
@@ -1592,6 +1643,7 @@ and check_expr_inner ctx f e : ty =
     let t = check_expr ctx f a in
     match repr t with
     | TInt | TFixed _ | TErr -> t
+    | TSimd ((TInt | TFixed _), _) -> t
     | TVar _ -> unify_at ctx a.espan TInt t; TInt
     | _ ->
       err ctx "E0201" a.espan (sprintf "operator `~` cannot be applied to `%s`" (show t));
@@ -1612,7 +1664,7 @@ and check_expr_inner ctx f e : ty =
     | _ ->
     expect ctx f i TInt;
     match repr t with
-    | TList el | TArray (el, _) -> el
+    | TList el | TArray (el, _) | TSimd (el, _) -> el
     | TErr -> TErr
     | _ ->
       err ctx "E0201" a.espan (sprintf "only lists, arrays and maps can be indexed, found `%s`" (show t));
@@ -1718,11 +1770,24 @@ and expect ctx f e want =
     if Int64.compare v (Int64.shift_left 1L (bits - 1)) > 0 then err ctx "E0201" e.espan (does_not_fit ("-" ^ Int64.to_string v) true bits);
     x.ety <- want;
     e.ety <- want
+  (* a float literal where a Float32 is expected is one, rounded to the nearest *)
+  | EFloat _, TFloat32 -> e.ety <- want
+  | EUn (Neg, ({ edesc = EFloat _; _ } as x)), TFloat32 ->
+    x.ety <- want;
+    e.ety <- want
+  | EList es, TList el when (match repr el with TFloat32 -> true | _ -> false) ->
+    List.iter (fun x -> expect ctx f x el) es;
+    e.ety <- want
   | EUn (Neg, { edesc = EInt _; _ }), TFixed (false, bits) ->
     err ctx "E0201" e.espan (sprintf "a `UInt%d` cannot be negative" bits);
     e.ety <- want
   | EList es, TList el when (match repr el with TFixed _ | TRefined _ -> true | _ -> false) ->
     List.iter (fun x -> expect ctx f x el) es;
+    e.ety <- want
+  | EList es, TSimd (el, n) ->
+    List.iter (fun x -> expect ctx f x el) es;
+    if List.length es <> n then
+      err ctx "E0201" e.espan (sprintf "expected %d lane%s for `%s`, found %d" n (plural n) (show want) (List.length es));
     e.ety <- want
   | EList es, TArray (el, n) ->
     List.iter (fun x -> expect ctx f x el) es;
@@ -1756,6 +1821,12 @@ and expect ctx f e want =
   (* `Err(x)` or `Some(x)` where a `dyn` payload is expected: the expected
      type reaches the arguments, so `x` becomes `dyn` *)
   | ECall (callee, args), TNamed (_, targs) when List.exists has_dyn targs ->
+    let t = check_call ~want ctx f e callee args e.espan in
+    e.ety <- t;
+    unify_at ctx e.espan want t
+  (* `splat(x)` and `simd(a)` where a `Simd` is expected, or a type that
+     was wrong, and said so *)
+  | ECall (({ edesc = EVar ("splat" | "simd"); _ } as callee), args), (TSimd _ | TErr) ->
     let t = check_call ~want ctx f e callee args e.espan in
     e.ety <- t;
     unify_at ctx e.espan want t
@@ -2158,6 +2229,34 @@ and check_call ?want ctx f e callee args sp =
     let t = fresh () in
     callee.einst <- [ ("$default", t) ];
     t
+  | EVar "splat" when not (is_local f "splat") && not (Hashtbl.mem ctx.fns "splat") -> (
+    (* `splat(x)`: a `Simd` with x in every lane, of the type expected here *)
+    match (args, Option.map repr want) with
+    | [ a ], Some (TSimd (l, _) as w) -> expect ctx f a l; w
+    (* the type expected was wrong, and said so *)
+    | [ a ], Some TErr -> ignore (check_expr ctx f a); TErr
+    | [ a ], _ ->
+      ignore (check_expr ctx f a);
+      err ctx "E0207" sp "`splat` makes the `Simd` expected here, and none is"
+        ~notes:[ "say which, as in `let v: Simd[Int32, 8] = splat(0)`" ];
+      TErr
+    | _ -> err ctx "E0107" sp "`splat` takes 1 argument, the value of every lane"; check_args ctx f args; TErr)
+  | EVar "simd" when not (is_local f "simd") && not (Hashtbl.mem ctx.fns "simd") -> (
+    (* `simd(a)`: the `Array[T, N]` a as a `Simd[T, N]` *)
+    match args with
+    | [ a ] -> (
+      (match Option.map repr want with Some (TSimd (l, n)) -> expect ctx f a (TArray (l, TLen n)) | _ -> ignore (check_expr ctx f a));
+      match repr a.ety with
+      | TArray (l, n) -> (
+        match (simd_lane_bytes l, repr n) with
+        | Some bytes, TLen n when List.mem n [ 2; 4; 8; 16; 32; 64 ] && n * bytes <= 64 -> TSimd (repr l, n)
+        | _ ->
+          err ctx "E0201" a.espan (sprintf "`Array[%s, %s]` cannot be a `Simd`" (show l) (show n))
+            ~notes:[ "a `Simd` has 2, 4, 8, 16, 32 or 64 lanes of a number type or Bool, 64 bytes at most" ];
+          TErr)
+      | TErr -> TErr
+      | t -> err ctx "E0201" a.espan (sprintf "`simd` takes an `Array`, found `%s`" (show t)); TErr)
+    | _ -> err ctx "E0107" sp "`simd` takes 1 argument, an `Array`"; check_args ctx f args; TErr)
   | EVar "panic" when not (is_local f "panic") && not (Hashtbl.mem ctx.fns "panic") ->
     (match args with
      | [ a ] -> expect ctx f a TStr
@@ -2722,6 +2821,11 @@ and check_method_value ?rt ctx f e recv name nsp args =
            err ctx "E0201" nsp (sprintf "`List[%s]` cannot be sorted: %s has no order" (show a) shown)
              ~notes:[ "numbers, strings, Bool, and lists, tuples, structs and enums of them are ordered; to sort by a key use `xs.sort_by(key)`, for another order `list.sort_by(xs, less)`" ])
        | "contains", (TList a | TArray (a, _)) -> compared := (nsp, a, "contains") :: !compared
+       | "choose", TSimd (TBool, n) -> (
+         match repr r with
+         | TSimd (_, k) when k = n -> ()
+         | TErr -> ()
+         | t -> err ctx "E0201" nsp (sprintf "`choose` picks between two `Simd`s of %d lanes, found `%s`" n (show t)))
        | _ -> ());
       r)
 
@@ -2770,6 +2874,9 @@ and check_target ?(assign = false) ~was ctx _f (lhs : expr) =
   | EIndex (b, _) when repr b.ety = TBytes && not assign ->
     err ctx "E0209" lhs.espan "a byte of `Bytes` cannot be passed as `mut`"
       ~notes:[ "assign it instead: `b[i] = x`" ]
+  | EIndex (b, _) when (match repr b.ety with TSimd _ -> true | _ -> false) ->
+    err ctx "E0209" lhs.espan "a lane of a `Simd` cannot be changed on its own"
+      ~notes:[ "make a new one: `mask.choose(splat(x), v)` puts x where the mask is true" ]
   | _ -> ()
 
 (* The arguments of a call to a function or method declared with `fn`, in
@@ -3047,6 +3154,22 @@ and check_bin ctx f op a b sp =
         match repr tb with
         | TFixed _ -> expect ctx f a tb; tb
         | _ -> unify_at ctx b.espan ta tb; ta)
+      | (EFloat _ | EUn (Neg, { edesc = EFloat _; _ })), TFloat -> (
+        let tb = check_expr ctx f b in
+        match repr tb with
+        | TFloat32 -> expect ctx f a tb; tb
+        | _ -> unify_at ctx b.espan ta tb; ta)
+      (* a `Simd` and a scalar of its lane type on the right, which goes in
+         every lane: `v * 2.0` *)
+      | _, TSimd (l, _) when op <> Eq && op <> Ne -> (
+        match b.edesc with
+        | EInt _ | EFloat _ | EBool _ | EUn (Neg, { edesc = EInt _ | EFloat _; _ }) -> expect ctx f b l; ta
+        | ECall ({ edesc = EVar ("splat" | "simd"); _ }, _) -> expect ctx f b ta; ta
+        | _ -> (
+          let tb = check_expr ctx f b in
+          match repr tb with
+          | TSimd _ | TVar _ | TErr -> unify_at ctx b.espan ta tb; ta
+          | _ -> unify_at ctx b.espan l tb; ta))
       | _ -> expect ctx f b ta; ta
     in
     let t = repr ta in
@@ -3059,9 +3182,23 @@ and check_bin ctx f op a b sp =
     let bad () =
       err ctx "E0201" sp (sprintf "operator `%s` cannot be applied to `%s`" name (show t))
     in
+    let simd_ok = function
+      | TSimd (l, _) -> (
+        match (op, l) with
+        | (Add | Sub | Mul | Div), (TInt | TFloat | TFloat32 | TFixed _) -> true
+        | (Mod | Shl | Shr), (TInt | TFixed _) -> true
+        | (BitAnd | BitOr | BitXor), (TInt | TFixed _ | TBool) -> true
+        | _ -> false)
+      | _ -> false
+    in
     match op with
-    | Add -> (match t with TInt | TFloat | TStr | TBytes | TFixed _ | TList _ | TErr | TVar _ -> t | _ -> bad (); TErr)
-    | Sub | Mul | Div -> (match t with TInt | TFloat | TFixed _ | TErr | TVar _ -> t | _ -> bad (); TErr)
+    | (Lt | Le | Gt | Ge) when (match t with TSimd _ -> true | _ -> false) ->
+      err ctx "E0201" sp (sprintf "operator `%s` cannot be applied to `%s`" name (show t))
+        ~notes:[ "compare lane by lane with `v.lt(w)`, `v.le(w)`, `v.gt(w)` and `v.ge(w)`, which give a `Simd` of Bools" ];
+      TBool
+    | _ when simd_ok t -> t
+    | Add -> (match t with TInt | TFloat | TFloat32 | TStr | TBytes | TFixed _ | TList _ | TErr | TVar _ -> t | _ -> bad (); TErr)
+    | Sub | Mul | Div -> (match t with TInt | TFloat | TFloat32 | TFixed _ | TErr | TVar _ -> t | _ -> bad (); TErr)
     | Mod | BitAnd | BitOr | BitXor -> (match t with TInt | TFixed _ | TErr | TVar _ -> t | _ -> bad (); TErr)
     | Shl | Shr -> (match t with TInt | TFixed _ | TErr | TVar _ -> t | _ -> bad (); TErr)
     | Lt | Le | Gt | Ge -> (match unordered ctx t with None -> () | Some _ -> bad ()); TBool
@@ -4206,7 +4343,7 @@ let check_fn ctx (d : fn_decl) (s : fsig) =
   | t when has_dyn t -> expect_block ctx f d.fn_body s.ret (* the body's value becomes `dyn`, branch by branch *)
   | _ when (match d.fn_body.tail with Some x -> needs_type x | None -> false)
            || (match repr s.ret with TRefined _ | TList (TRefined _) -> true | _ -> false)
-           || (match (d.fn_body.tail, repr s.ret) with Some { edesc = EInt _ | EList _ | EUn (Neg, { edesc = EInt _; _ }); _ }, (TFixed _ | TList (TFixed _)) -> true | _ -> false) ->
+           || (match (d.fn_body.tail, repr s.ret) with Some { edesc = EInt _ | EFloat _ | EList _ | EUn (Neg, { edesc = EInt _ | EFloat _; _ }); _ }, (TFixed _ | TList (TFixed _) | TFloat32 | TList TFloat32) -> true | _ -> false) ->
     (* a closure in the body's value takes its types from the return type *)
     expect_block ctx f d.fn_body s.ret
   | _ ->

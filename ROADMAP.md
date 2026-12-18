@@ -729,7 +729,12 @@ of it breaks code, so it can land in a 1.x.
   this needs a way to keep a value made in an arena from outliving it.
 - SIMD: vector types of fixed width (`Vec[Float32, 8]`), with the
   arithmetic on them compiled to the machine's vector instructions, as
-  Zig's `@Vector` does, for hashing, parsing and compression.
+  Zig's `@Vector` does, for hashing, parsing and compression. Done:
+  `Simd[T, N]` with the operators lane by lane, masks, `choose` and
+  reductions, and a `Float32` type for its lanes (SPEC.md sections 3, 5
+  and 11). Still to come: loads from and stores to `Bytes` and lists,
+  shuffles, conversions between lane types, a length generic over `N`,
+  and `Float32` and `Simd` in `@derive(shape)` and so in the codecs.
 - Builds without the runtime: no heap, no fibers and no poller, for
   microcontrollers, with volatile reads and writes of device registers
   and inline assembly. Rust's `no_std` is the model. Last, because it

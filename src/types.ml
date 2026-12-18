@@ -4,6 +4,7 @@ type cap = Root | Net | Fs | Stdout | Stderr | Clock | Listen | Listener | Conn 
 type ty =
   | TInt
   | TFloat
+  | TFloat32 (* IEEE 754 single precision *)
   | TBool
   | TStr
   | TBytes (* immutable bytes; natively a WStr *)
@@ -24,6 +25,10 @@ type ty =
   | TArray of ty * ty
       (* fixed-size array, a value type: the element and the length, a TLen, or
          a type parameter (or variable) standing for one until it is instantiated *)
+  | TSimd of ty * int
+      (* `Simd[T, N]`: N lanes of a number type or Bool, worked on at once
+         by the machine's vector instructions; a value type. The lane type
+         is always a concrete scalar. *)
   | TLen of int (* an array's length, `3` in `Array[Int, 3]`; never a value's type *)
   | TChan of ty (* channel between tasks *)
   | TAtomic (* an Int tasks share, changed atomically *)
@@ -96,6 +101,7 @@ let rec show t =
   match repr t with
   | TInt -> "Int"
   | TFloat -> "Float"
+  | TFloat32 -> "Float32"
   | TBool -> "Bool"
   | TStr -> "Str"
   | TBytes -> "Bytes"
@@ -110,6 +116,7 @@ let rec show t =
   | TCap c -> cap_name c
   | TGroup a -> "Group[" ^ show a ^ "]"
   | TArray (a, n) -> "Array[" ^ show a ^ ", " ^ show n ^ "]"
+  | TSimd (a, n) -> "Simd[" ^ show a ^ ", " ^ string_of_int n ^ "]"
   | TLen n -> string_of_int n
   | TChan a -> "Chan[" ^ show a ^ "]"
   | TAtomic -> "Atomic"
@@ -129,9 +136,10 @@ let rec show t =
    inside it. *)
 let children t =
   match repr t with
-  | TInt | TFloat | TBool | TStr | TBytes | TFixed _ | TUnit | TRefined _ | TCap _ | TLen _ | TAtomic | TParam _ | TVar _ | TErr -> []
+  | TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed _ | TUnit | TRefined _ | TCap _ | TLen _ | TAtomic | TParam _ | TVar _ | TErr -> []
   | TList a | TGroup a | TChan a | TShared a | TMut a -> [ a ]
   | TArray (a, n) -> [ a; n ]
+  | TSimd (a, _) -> [ a ]
   | TMap (k, v) -> [ k; v ]
   | TFn (ps, r) -> ps @ [ r ]
   | TNamed (_, args) | TDyn (_, args) -> args
@@ -157,7 +165,7 @@ type kind =
 
 let kind t =
   match repr t with
-  | TInt | TFloat | TBool | TStr | TBytes | TFixed _ | TUnit | TRefined _ | TLen _ | TParam _ | TVar _ | TErr | TList _ | TArray _ | TMap _ | TGroup _ | TMut _ -> Plain
+  | TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed _ | TUnit | TRefined _ | TLen _ | TParam _ | TVar _ | TErr | TList _ | TArray _ | TSimd _ | TMap _ | TGroup _ | TMut _ -> Plain
   | TCap c -> Cap c
   | TChan _ -> State "channel"
   | TAtomic -> State "Atomic"
@@ -180,11 +188,12 @@ let rec unify a b =
   | TVar _, TMut _ | TMut _, TVar _ -> raise Mismatch
   | TVar r, t | t, TVar r -> if occurs r t then raise Mismatch else r := Link t
   | TMut x, TMut y -> unify x y
-  | TInt, TInt | TFloat, TFloat | TBool, TBool | TStr, TStr | TBytes, TBytes | TUnit, TUnit -> ()
+  | TInt, TInt | TFloat, TFloat | TFloat32, TFloat32 | TBool, TBool | TStr, TStr | TBytes, TBytes | TUnit, TUnit -> ()
   | TFixed (s, m), TFixed (t, n) when s = t && m = n -> ()
   | TRefined (x, _), TRefined (y, _) when x = y -> ()
   | TList x, TList y | TGroup x, TGroup y -> unify x y
   | TArray (x, n), TArray (y, m) -> unify n m; unify x y
+  | TSimd (x, n), TSimd (y, m) when n = m -> unify x y
   | TLen n, TLen m when n = m -> ()
   | TChan x, TChan y | TShared x, TShared y -> unify x y
   | TAtomic, TAtomic -> ()

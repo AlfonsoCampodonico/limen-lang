@@ -534,6 +534,7 @@ W_RT void buf_escaped(WBuf *b, WStr *s) {
 
 /* Float's total order (lc_float_cmp), used by sort. */
 W_RT int Float_cmp(double a, double b) { return lc_float_cmp(a, b); }
+W_RT int Float32_cmp(float a, float b) { return lc_float_cmp((double)a, (double)b); }
 
 /* x in decimal, ending just before end; returns where it starts */
 static char *w_utoa(char *end, uint64_t x) {
@@ -559,6 +560,7 @@ W_RT void UInt_show(WBuf *b, uint64_t x, bool top) {
   buf_putn(b, p, (int64_t)(e - p));
 }
 W_RT void Float_show(WBuf *b, double x, bool top) { (void)top; char t[LC_FLOAT_MAX]; fmt_float(t, sizeof t, x); buf_puts(b, t); }
+W_RT void Float32_show(WBuf *b, float x, bool top) { (void)top; char t[LC_FLOAT_MAX]; lc_fmt_float32(t, sizeof t, x); buf_puts(b, t); }
 W_RT void Bool_show(WBuf *b, bool x, bool top) { (void)top; buf_puts(b, x ? "true" : "false"); }
 W_RT void Unit_show(WBuf *b, W_Unit x, bool top) { (void)x; (void)top; buf_puts(b, "()"); }
 W_RT void Str_show(WBuf *b, WStr *s, bool top) { if (top) buf_putn(b, s->data, s->len); else buf_escaped(b, s); }
