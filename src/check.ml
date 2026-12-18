@@ -1165,7 +1165,7 @@ let build_methods (t : ty) : (string * (unit -> ty list * ty)) list =
   | TCap Foreign ->
     [ m "only" [ TStr ] (TCap Foreign); m "allows" [ TStr ] TBool; m "copy" [ TNamed ("Handle", []); TInt ] TBytes; revocable Foreign ]
   | TCap Revoker -> [ m "revoke" [] TUnit; m "is_revoked" [] TBool ]
-  | TCap Signals -> [ m "stop_requested" [] (TChan TUnit) ]
+  | TCap Signals -> [ m "stop_requested" [] (TChan TUnit); m "on" [ TStr ] (TChan TUnit) ]
   | TCap Root -> [ m "args" [] (TList TStr) ]
   | TChan a -> [ ("send", fun () -> ([ a ], TUnit)); ("recv", fun () -> ([], opt a)); ("close", fun () -> ([], TUnit)) ]
   | TAtomic -> [ m "get" [] TInt; m "set" [ TInt ] TUnit; m "add" [ TInt ] TInt; m "swap" [ TInt ] TInt; m "compare_and_set" [ TInt; TInt ] TBool ]
@@ -1957,8 +1957,19 @@ and expect ctx f e want =
     refined_literal ctx e.espan n ("-" ^ Int64.to_string v) (Some (Int64.neg v));
     e.ety <- want
   | EStr parts, TRefined (n, TStr) when List.for_all (function SPLit _ -> true | SPExpr _ -> false) parts ->
-    let len = List.fold_left (fun k p -> match p with SPLit x -> k + String.length x | SPExpr _ -> k) 0 parts in
+    let text = String.concat "" (List.map (function SPLit x -> x | SPExpr _ -> "") parts) in
+    let len = String.length text in
     refined_literal ctx e.espan n (sprintf "a string of length %d" len) (Some (Int64.of_int len));
+    (* a pattern, once the length is right *)
+    (match Hashtbl.find_opt refines n with
+     | Some ({ rf_pat = Some (p, _); _ } as r) when in_range r (Int64.of_int len) -> (
+       match Regex.compile p with
+       | Ok re when not (Regex.matches re text) ->
+         err ctx "E0140" e.espan
+           (sprintf "%s is not a `%s`, which matches `%s`" (quoted text false) (short n) p)
+           ~notes:[ sprintf "a value that is not a literal becomes a `%s` through `%s.from(v)`, which checks it" (short n) (short n) ]
+       | _ -> ())
+     | _ -> ());
     e.ety <- want
   (* `#refine(v)`, only in the `from` function written for a refined type:
      [v], already checked, as the refined type *)
@@ -5026,9 +5037,17 @@ let refined_problems (a : alias_decl) =
           [ "write `type Port = Int where 1..=65535`, or `type Label = Str where len 1..=63`" ] ) ]
     | Some b ->
       (if a.ty_gen <> [] then [ (a.ty_span, sprintf "a refined type has no type parameters, but `%s` has some" (short a.ty_name), []) ] else [])
+      @ (match (b, r.rf_pat) with
+         | (TInt | TFixed _), Some _ -> [ bad (sprintf "`matches` refines a `Str`; an integer type is refined by its value: `%s where 1..=65535`" (show b)) [] ]
+         | TStr, Some (p, _) -> (
+           match Regex.compile p with
+           | Ok _ -> []
+           | Error m -> [ bad (sprintf "`%s` is not a pattern: %s" p m) [ "the pattern is a regular expression of the standard library's `regex` module" ] ])
+         | _ -> [])
       @ (match (b, r.rf_len) with
-         | TStr, false -> [ bad "a `Str` is refined by its length: `Str where len 1..=63`" [] ]
-         | (TInt | TFixed _), true -> [ bad (sprintf "`len` refines a `Str`; an integer type is refined by its value: `%s where 1..=65535`" (show b)) [] ]
+         | TStr, false when r.rf_pat <> None && r.rf_lo = None && r.rf_hi = None -> []
+         | TStr, false -> [ bad "a `Str` is refined by its length or a pattern: `Str where len 1..=63`, `Str where matches \"[a-z]+\"`" [] ]
+         | (TInt | TFixed _), true when r.rf_pat = None -> [ bad (sprintf "`len` refines a `Str`; an integer type is refined by its value: `%s where 1..=65535`" (show b)) [] ]
          | _ -> [])
       @ (match (r.rf_lo, r.rf_hi) with
          | Some l, Some h when Int64.compare l h > 0 -> [ bad (sprintf "the range `%s` holds no values" (range_text r)) [ "write the smaller end first" ] ]

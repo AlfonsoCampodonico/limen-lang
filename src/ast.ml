@@ -332,7 +332,18 @@ type iface_decl = {
    the base type (its length, for `len`) from [rf_lo] up to [rf_hi], both
    included, either end open when None. [rf_incl]: the upper end was written
    `..=` (false: `..<`, and [rf_hi] is one less than written). *)
-type refine = { rf_len : bool; rf_lo : int64 option; rf_hi : int64 option; rf_incl : bool; rf_span : span }
+type refine = {
+  rf_len : bool;
+  rf_lo : int64 option;
+  rf_hi : int64 option;
+  rf_incl : bool;
+  rf_pat : (string * bool) option;
+      (* `where matches "[a-z]+"`, or `where len 1..=63, matches ...`: the
+         pattern a `Str` must match as a whole (std regex syntax), and
+         whether it was written as a raw string. A pattern alone has no
+         range: [rf_len] false and both ends None. *)
+  rf_span : span;
+}
 
 type alias_decl = {
   ty_name : string;
@@ -356,7 +367,26 @@ let range_text (r : refine) =
     | None -> ".."
     | Some h -> if r.rf_incl then "..=" ^ n h else "..<" ^ n (Int64.add h 1L))
 
-let refine_text (r : refine) = (if r.rf_len then "len " else "") ^ range_text r
+(* A string literal as the formatter writes it: raw in backquotes, or in
+   double quotes with what needs it escaped. *)
+let quoted s raw =
+  if raw then "`" ^ s ^ "`"
+  else begin
+    let b = Buffer.create (String.length s + 2) in
+    Buffer.add_char b '"';
+    String.iter
+      (function
+        | '\\' -> Buffer.add_string b "\\\\" | '"' -> Buffer.add_string b "\\\"" | '{' -> Buffer.add_string b "\\{"
+        | '}' -> Buffer.add_string b "\\}" | '\n' -> Buffer.add_string b "\\n" | '\t' -> Buffer.add_string b "\\t"
+        | '\r' -> Buffer.add_string b "\\r" | '\000' -> Buffer.add_string b "\\0" | ch -> Buffer.add_char b ch)
+      s;
+    Buffer.add_char b '"';
+    Buffer.contents b
+  end
+
+let refine_text (r : refine) =
+  let range = if r.rf_lo = None && r.rf_hi = None && r.rf_pat <> None then [] else [ (if r.rf_len then "len " else "") ^ range_text r ] in
+  String.concat ", " (range @ match r.rf_pat with Some (p, raw) -> [ "matches " ^ quoted p raw ] | None -> [])
 
 (* Is the field whose name is at [fsp] written `pub`? *)
 let pub_field (s : struct_decl) (fsp : span) = List.mem fsp.lo s.st_pub_fields

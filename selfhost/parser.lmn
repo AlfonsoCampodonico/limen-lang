@@ -2057,6 +2057,10 @@ fn attach(p: Parser, attrs: List[Attr], item: ast.Item) -> Result[ast.Item, Pars
 // written.
 fn parse_refine(p0: Parser) -> Parsed[ast.Refine] {
     let start = p0.span()
+    if p0.is_word("matches") {
+        let (pat, p) = refine_pattern(p0)?
+        return Ok((ast.Refine { len: false, lo: None, hi: None, incl: true, pattern: Some(pat), span: merge(start, p.last_span()) }, p))
+    }
     let len = p0.is_word("len")
     let p = if len { p0.skip() } else { p0 }
     let (lo, p) = refine_bound(p)?
@@ -2087,7 +2091,32 @@ fn parse_refine(p0: Parser) -> Parsed[ast.Refine] {
     if lo.is_none() && hi.is_none() {
         return Err(error("E0003", sp, "a refinement's range needs at least one end: `0..` or `..=100`"))
     }
-    Ok((ast.Refine { len, lo, hi, incl, span: sp }, p))
+    // `, matches "..."` after a range
+    let (pattern, p) = match p.next_kind() {
+        Ident(w) if w == "matches" && p.is_sym(",") => {
+            let (pat, p) = refine_pattern(p.skip())?
+            (Some(pat), p)
+        },
+        _ => (None, p),
+    }
+    Ok((ast.Refine { len, lo, hi, incl, pattern, span: merge(start, p.last_span()) }, p))
+}
+
+// `matches "..."`: a pattern on one line, without interpolation, in double
+// quotes or raw, and whether it is raw
+fn refine_pattern(p0: Parser) -> Parsed[(Str, Bool)] {
+    let p = p0.skip()
+    let t = p.tok()
+    let sp = p.span_of(t)
+    let multiline = t.lo + 3 <= p.src.len() && p.src.slice(t.lo, t.lo + 3) == "\"\"\""
+    let raw = p.src.slice(t.lo, t.lo + 1) == "`"
+    match t.kind {
+        StrLit(_) if multiline => Err(error("E0003", sp, "a refinement's pattern is written on one line")),
+        StrLit([]) => Ok((("", raw), p.skip())),
+        StrLit([Lit(s)]) => Ok(((s, raw), p.skip())),
+        StrLit(_) => Err(error("E0003", sp, "a refinement's pattern is a plain string, without interpolation")),
+        _ => Err(p.expected("a pattern, a string after `matches`")),
+    }
 }
 
 // An end of a refinement's range: an integer literal, maybe negative.

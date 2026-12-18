@@ -7804,6 +7804,63 @@ DEBUG working svc=api task=1 worker=2
 INFO  shown again svc=api task=1
 Error Error Error Error Warn
 |out};
+  (* a Logger writing somewhere other than Stdout and Stderr: to a
+     function, as records, to a file, and to a second place with `tee` *)
+  (let dir = Filename.concat tmpdir "log-targets" in
+   (try Unix.mkdir dir 0o755 with Unix.Unix_error _ -> ());
+   out "std-log-targets" ~grants:{ no_grants with fs = Some (dir, false) }
+    {v|use log
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    // lines to a function of the program's own
+    let lines: Shared[List[Str]] = shared([])
+    let l = log.to(|line| { let _ = lines.update(|ls| ls + [line]) })
+    l.int("n", 3).info("to a function")
+    l.debug("below the level")
+    l.json().bool("ok", true).warn("json too")
+    out.print("{lines.get()}")
+    // records: the parts apart, the typed fields marked
+    let recs: Shared[List[log.Record]] = shared([])
+    let r = log.to_records(|rec| { let _ = recs.update(|rs| rs + [rec]) }).level(log.Debug).field("s", "a b").float("f", 0.5)
+    r.debug("a record")
+    r.with_clock(root.clock).info("timed")
+    for rec in recs.get() {
+        out.print("{rec.time.is_some()} {rec.level} {rec.msg} {rec.fields.map(|f| "{f.key}={f.value}/{f.bare}")}")
+    }
+    out.print(recs.get()[0].line(log.Json))
+    out.print(recs.get()[0].line(log.Text))
+    // tee: written where the logger writes, and handed over too, at its level only
+    let teed: Shared[List[Str]] = shared([])
+    let t = log.to_stdout(out).tee(|rec| { let _ = teed.update(|ts| ts + [rec.msg]) }).tee(|rec| { let _ = teed.update(|ts| ts + ["2:" + rec.msg]) })
+    t.info("shown and teed")
+    t.debug("neither")
+    out.print("{teed.get()}")
+    out.print(log.to_stdout(out).int("k", 1).field("t", "x").record(Some(5), log.Error, "built").line(log.Json))
+    // a file, appended to a line at a time
+    let _ = root.fs.remove("app.log")
+    let f = log.to_file(root.fs, "app.log").json()
+    f.info("one")
+    f.int("n", 2).error("two")
+    out.print((root.fs.read("app.log")?).trim())
+    // a line that cannot be written is lost, and the program goes on
+    log.to_file(root.fs.read_only(), "nope.log").info("lost")
+    out.print("{root.fs.exists("nope.log")}")
+    Ok(())
+}
+|v}
+    {out|["INFO  to a function n=3", "{\"level\":\"warn\",\"msg\":\"json too\",\"ok\":true}"]
+false Debug a record ["s=a b/false", "f=0.5/true"]
+true Info timed ["s=a b/false", "f=0.5/true"]
+{"level":"debug","msg":"a record","s":"a b","f":0.5}
+DEBUG a record s="a b" f=0.5
+INFO  shown and teed
+["shown and teed", "2:shown and teed"]
+{"time":"1970-01-01T00:00:00.005Z","level":"error","msg":"built","k":1,"t":"x"}
+{"level":"info","msg":"one"}
+{"level":"error","msg":"two","n":2}
+false
+|out});
   (* counters, gauges and histograms from eight tasks at once, the text
      format with its escapes, and what a program gets wrong *)
   let metrics_src = {v|use metrics
@@ -7978,6 +8035,159 @@ false true 4000
 1 4000 ["# TYPE jobs_total counter", "jobs_total 1"]
 |out} in
   out "std-metrics" metrics_src metrics_want;
+  (* exemplars and the OpenMetrics format, served when a scrape asks for
+     it; metrics read from functions; and the program's own metrics *)
+  out "std-metrics-openmetrics" {v|use http
+use metrics
+
+fn main(root: Root) {
+    let out = root.stdout
+    let reg = metrics.registry()
+    let jobs = reg.counter_vec("jobs_total", "Jobs done, \"by\" kind.", ["kind"])
+    jobs.labels(["a"]).inc_exemplar([("trace_id", "0af7651916cd43dd8448eb211c80319c")])
+    jobs.labels(["a"]).add_exemplar(2, [])
+    jobs.labels(["b"]).add(5)
+    let plain = reg.counter("events", "")
+    plain.inc()
+    let took = reg.histogram("took_seconds", "How long.", [0.1, 1.0, 2.5])
+    took.observe_exemplar(0.05, [("trace_id", "1"), ("span_id", "2")])
+    took.observe(0.5)
+    took.observe_exemplar(7.0, [("id", "x")])
+    took.observe_exemplar(0.07, [("trace_id", "3")])
+    reg.gauge("temp", "Temperature.").set(-1.5)
+    let depth = shared(3)
+    reg.gauge_fn("queue_depth", "Jobs waiting.", || depth.get().to_float())
+    reg.counter_fn("cpu_seconds_total", "CPU time.", || 1.25)
+    let _ = depth.set(4)
+    out.print(reg.render_openmetrics())
+    out.print(reg.render())
+    out.print("{jobs.labels(["a"]).exemplar().map(|e| "{e.labels} {e.value}")} {plain.exemplar().is_none()} {took.exemplars().map(|e| e.map(|x| x.value))}")
+    // the format a scrape asks for
+    let om = reg.response_for([http.Header { name: "Accept", value: "application/openmetrics-text;version=1.0.0,text/plain;version=0.0.4;q=0.5" }])
+    let prom = reg.response_for([http.Header { name: "Accept", value: "text/plain" }])
+    out.print("{http.find_header(om.headers, "content-type")} {om.body.ends_with("# EOF\n")} {http.find_header(prom.headers, "content-type")} {prom.body == reg.render()}")
+    out.print("{metrics.openmetrics_content_type()} {metrics.max_exemplar_length()}")
+    // what read_by and collect give
+    for m in reg.collect() {
+        out.print("{m.name} {m.kind} {m.labels} {m.bounds} {m.samples.map(|s| "{s.labels} {s.point} {s.exemplars.len()}")}")
+    }
+    // an empty registry is only its end
+    out.print(metrics.registry().render_openmetrics())
+    // the program's own metrics: their names and kinds, and numbers that make sense
+    let rt = metrics.registry()
+    rt.runtime()
+    let _ = group g {
+        for i in 0..<3 {
+            g.go(|| i)
+        }
+    }
+    for m in rt.collect() {
+        let v = match m.samples[0].point {
+            metrics.Real(x) => x,
+            _ => -1.0,
+        }
+        let sane = if m.name == "limen_tasks" { v == 0.0 } else if m.name == "limen_tasks_started_total" { v == 3.0 } else if m.name == "process_start_time_seconds" { v > 1700000000.0 } else { v >= 0.0 }
+        out.print("{m.name} {m.kind} {sane}")
+    }
+    let s = rt.render_openmetrics()
+    out.print("{s.contains("# TYPE process_cpu_seconds counter")} {s.contains("process_cpu_seconds_total ")}")
+}
+|v}
+    {out|# TYPE jobs counter
+# HELP jobs Jobs done, \"by\" kind.
+jobs_total{kind="a"} 3 # {} 2
+jobs_total{kind="b"} 5
+# TYPE events counter
+events_total 1
+# TYPE took_seconds histogram
+# HELP took_seconds How long.
+took_seconds_bucket{le="0.1"} 2 # {trace_id="3"} 0.07
+took_seconds_bucket{le="1.0"} 3
+took_seconds_bucket{le="2.5"} 3
+took_seconds_bucket{le="+Inf"} 4 # {id="x"} 7
+took_seconds_sum 7.62
+took_seconds_count 4
+# TYPE temp gauge
+# HELP temp Temperature.
+temp -1.5
+# TYPE queue_depth gauge
+# HELP queue_depth Jobs waiting.
+queue_depth 4
+# TYPE cpu_seconds counter
+# HELP cpu_seconds CPU time.
+cpu_seconds_total 1.25
+# EOF
+
+# HELP jobs_total Jobs done, "by" kind.
+# TYPE jobs_total counter
+jobs_total{kind="a"} 3
+jobs_total{kind="b"} 5
+# TYPE events counter
+events 1
+# HELP took_seconds How long.
+# TYPE took_seconds histogram
+took_seconds_bucket{le="0.1"} 2
+took_seconds_bucket{le="1"} 3
+took_seconds_bucket{le="2.5"} 3
+took_seconds_bucket{le="+Inf"} 4
+took_seconds_sum 7.62
+took_seconds_count 4
+# HELP temp Temperature.
+# TYPE temp gauge
+temp -1.5
+# HELP queue_depth Jobs waiting.
+# TYPE queue_depth gauge
+queue_depth 4
+# HELP cpu_seconds_total CPU time.
+# TYPE cpu_seconds_total counter
+cpu_seconds_total 1.25
+
+Some("[] 2.0") true [Some(0.07), None, None, Some(7.0)]
+Some("application/openmetrics-text; version=1.0.0; charset=utf-8") true Some("text/plain; version=0.0.4; charset=utf-8") true
+application/openmetrics-text; version=1.0.0; charset=utf-8 128
+jobs_total counter ["kind"] [] ["[\"a\"] Whole(3) 1", "[\"b\"] Whole(5) 1"]
+events counter [] [] ["[] Whole(1) 1"]
+took_seconds histogram [] [0.1, 1.0, 2.5] ["[] Spread([2, 1, 0, 1], 7.62) 4"]
+temp gauge [] [] ["[] Real(-1.5) 0"]
+queue_depth gauge [] [] ["[] Real(4.0) 0"]
+cpu_seconds_total counter [] [] ["[] Real(1.25) 1"]
+# EOF
+
+limen_tasks gauge true
+limen_tasks_started_total counter true
+limen_heap_objects gauge true
+limen_allocations_total counter true
+limen_threads gauge true
+process_resident_memory_bytes gauge true
+process_cpu_seconds_total counter true
+process_open_fds gauge true
+process_max_fds gauge true
+process_start_time_seconds gauge true
+true true
+|out};
+  out "std-metrics-exemplar-bounds" {v|use metrics
+
+fn main(root: Root) {
+    let reg = metrics.registry()
+    let c = reg.counter("c_total", "")
+    let mut long = ""
+    for _ in 0..<121 {
+        long = long + "x"
+    }
+    let r = catch { c.inc_exemplar([("trace_id", long)]) }
+    root.stdout.print("{r}")
+    let r2 = catch { c.inc_exemplar([("bad-name", "x")]) }
+    root.stdout.print("{r2}")
+    root.stdout.print("{c.value()}")
+    let r3 = catch { reg.gauge_fn("c_total", "", || 1.0) }
+    root.stdout.print("{r3}")
+}
+|v}
+    {out|Err("metrics: an exemplar's labels are 129 characters, and OpenMetrics allows 128")
+Err("metrics: `bad-name` is not a label name for an exemplar (letters, digits and `_`, not starting with a digit)")
+0
+Err("metrics: `c_total` is already registered")
+|out};
   check_tsan "std-metrics" metrics_src metrics_want;
   (* routes measured by method, pattern and status: the pattern is the
      label, never the path a client sent; a handler that panics is a 500;
@@ -8265,6 +8475,8 @@ fn main(root: Root) {
         status: trace.Errored("bad"),
         dropped_attributes: 1,
         dropped_events: 0,
+        links: [],
+        dropped_links: 0,
     }
     let svc = trace.testing(root.clock, "svc")
     out.print(hex.encode(svc.encode([d])))
@@ -8290,6 +8502,128 @@ fn main(root: Root) {
 0a6c0a170a150a0c736572766963652e6e616d6512050a0373766312510a0d0a0b6c696d656e2e747261636512400a100af7651916cd43dd8448eb211c80319c120800f067aa0ba902b72a06474554202f783001390000faed517286184174b4e0fc517286187a00850101010000
 Ok(1100) 3 0 Ok(0)
 Err(Failed("down")) 0
+|out};
+  (* links between spans, bounded as attributes are; a span's ids on a log
+     line and as an exemplar; and OTLP's bytes for a link, as an
+     OpenTelemetry collector (0.142) reads them *)
+  out "std-trace-links" {v|use hex
+use http
+use log
+use trace
+
+fn main(root: Root) {
+    let out = root.stdout
+    let tr = trace.testing(root.clock, "svc")
+    // a consumer's span pointing at the spans of the messages it handled
+    let a = tr.start("produce a")
+    let b = tr.start("produce b")
+    let sent = trace.inject(b.context())
+    let s = tr.start_linked(trace.Consumer, "batch", [a.context()])
+    match trace.extract(sent) {
+        Some(ctx) => s.link(ctx, [trace.int("messages", 2)]),
+        None => {},
+    }
+    let kid = s.child("step")
+    kid.link(s.context())
+    kid.end()
+    a.end()
+    b.end()
+    // past max_links, links are dropped and counted
+    for i in 0..<130 {
+        s.link(a.context())
+    }
+    s.end()
+    s.link(a.context())
+    for d in tr.take().sort_by(|d| d.span_id) {
+        out.print("{d.name} links={d.links.map(|l| "{l.ctx.trace_id}/{l.ctx.span_id}/{l.ctx.sampled}{l.attributes.map(|x| " " + x.key + "=" + x.value.show()).join("")}").take(3)} n={d.links.len()} dropped={d.dropped_links}")
+    }
+    // a span's ids on a log line, and as an exemplar's labels
+    let lines: Shared[List[Str]] = shared([])
+    let l = s.logger(log.to(|line| { let _ = lines.update(|ls| ls + [line]) }))
+    l.info("handled")
+    l.json().info("handled")
+    out.print("{lines.get()}")
+    out.print("{s.exemplar()}")
+    let r = trace.tracer(root.clock, root.rand, "api", [trace.text("service.name", "ignored"), trace.text("k8s.pod.name", "p")])
+    out.print("{r.resource().map(|x| x.key + "=" + x.value.show())}")
+    // OTLP's bytes for a span with a link: field 13, and 14 for those dropped
+    let one = tr.start("one")
+    one.link(trace.SpanContext { trace_id: "0af7651916cd43dd8448eb211c80319c", span_id: "b7ad6b7169203331", sampled: true, state: "a=1" }, [trace.text("k", "v")])
+    one.end()
+    let d = tr.take()[0]
+    out.print(hex.encode(tr.encode([{ d with start_ns: 1767225600000000000, end_ns: 1767225600250000500, dropped_links: 3 }])))
+}
+|v}
+    {out|produce a links=[] n=0 dropped=0
+produce b links=[] n=0 dropped=0
+batch links=["00000000000000000000000000000001/0000000000000002/true", "00000000000000000000000000000003/0000000000000004/true messages=2", "00000000000000000000000000000001/0000000000000002/true"] n=128 dropped=4
+step links=["00000000000000000000000000000005/0000000000000006/true"] n=1 dropped=0
+["INFO  handled trace_id=00000000000000000000000000000005 span_id=0000000000000006", "{\"level\":\"info\",\"msg\":\"handled\",\"trace_id\":\"00000000000000000000000000000005\",\"span_id\":\"0000000000000006\"}"]
+[("trace_id", "00000000000000000000000000000005"), ("span_id", "0000000000000006")]
+["service.name=api", "k8s.pod.name=p"]
+0a9e010a170a150a0c736572766963652e6e616d6512050a037376631282010a0d0a0b6c696d656e2e747261636512710a1000000000000000000000000000000008120800000000000000092a036f6e653001390000faed517286184174b4e0fc517286186a300a100af7651916cd43dd8448eb211c80319c1208b7ad6b71692033311a03613d3122080a016b12030a0176350100000070037a00850101010000
+|out};
+  (* metrics and logs over OTLP: the bytes, as an OpenTelemetry collector
+     (0.142) reads them, a log buffer fed by `tee`, bounded and flushed in
+     batches, and one endpoint for all three signals *)
+  out "std-otlp" {v|use hex
+use log
+use metrics
+use otlp
+use trace
+
+fn main(root: Root) {
+    let out = root.stdout
+    let res = otlp.resource("svc", [trace.text("service.name", "dropped"), trace.int("replicas", 3)])
+    // a registry's metrics in OTLP: a sum with an exemplar, a gauge, a histogram
+    let reg = metrics.registry()
+    reg.counter_vec("jobs_total", "Jobs.", ["kind"]).labels(["a"]).inc_exemplar([("trace_id", "0af7651916cd43dd8448eb211c80319c"), ("span_id", "b7ad6b7169203331"), ("route", "/x")])
+    reg.gauge("temp", "").set(1.5)
+    let h = reg.histogram("took_seconds", "How long.", [0.5])
+    h.observe(0.25)
+    h.observe(2.0)
+    reg.counter_fn("cpu_seconds_total", "", || 0.5)
+    out.print(hex.encode(otlp.encode_metrics(reg, res, 1767225600000000000, 1767225660000000000)))
+    // log records: severity, body, typed attributes, the span's ids apart
+    let rec = log.to_stdout(out).field("trace_id", "0af7651916cd43dd8448eb211c80319c").field("span_id", "b7ad6b7169203331").int("n", 7).float("f", 0.5).bool("ok", true).field("s", "x").record(Some(1767225600123), log.Warn, "slow")
+    let plain = log.to_stdout(out).field("trace_id", "not an id").record(None, log.Debug, "no time")
+    out.print(hex.encode(otlp.encode_logs(res, [otlp.LogData { record: rec, observed_ns: 1767225600200000000 }, otlp.LogData { record: plain, observed_ns: 5 }])))
+    out.print("{otlp.severity(log.Debug)} {otlp.severity(log.Error)} {otlp.grpc_path("traces")} {otlp.grpc_path("metrics")} {otlp.grpc_path("logs")}")
+    // a buffer: what a Logger tees to it, in batches, and what a full one drops
+    let sent: Shared[List[Str]] = shared([])
+    let ep = otlp.endpoint(|signal, body| {
+        let _ = sent.update(|l| l + ["{signal} {body.len() > 0}"])
+        Ok(())
+    })
+    let logs = otlp.logs(root.clock, max_pending: 600)
+    let l = log.to(|line| {}).level(log.Warn).tee(logs.sink())
+    for i in 0..<601 {
+        l.int("i", i).warn("w")
+    }
+    l.info("not written, not sent")
+    out.print("{logs.pending()} {logs.dropped()} {logs.take(1).map(|d| d.record.fields[0].value)} {logs.pending()}")
+    out.print("{logs.flush(ep, res)} {logs.pending()} {sent.get()}")
+    logs.logger().error("only here")
+    let failing = otlp.endpoint(|signal, body| Err(Failed("down")))
+    out.print("{logs.flush(failing, res)} {logs.pending()}")
+    // metrics pushed, and spans through the same endpoint
+    let m = otlp.metrics(reg, root.clock, res)
+    out.print("{m.push(ep)} {m.encode().len() > 0}")
+    let tr = trace.testing(root.clock, "svc")
+    tr.start("s").end()
+    out.print("{tr.flush(ep.traces())} {sent.get().last()}")
+    out.print("{otlp.resource_of(tr).service} {otlp.resource_of(trace.testing(root.clock, "t")).attributes.len()}")
+}
+|v}
+    {out|0a82030a270a150a0c736572766963652e6e616d6512050a037376630a0e0a087265706c696361731202180312d6020a0f0a0d6c696d656e2e6d6574726963731282010a0a6a6f62735f746f74616c12054a6f62732e3a6d0a67110000faed5172861819005841e65f7286182a3d11005841e65f72861819000000000000f03f2208b7ad6b71692033312a100af7651916cd43dd8448eb211c80319c3a0d0a05726f75746512040a022f783101000000000000003a0b0a046b696e6412030a01611002180112250a0474656d702a1d0a1b110000faed5172861819005841e65f72861821000000000000f83f125f0a0c746f6f6b5f7365636f6e64731209486f77206c6f6e672e4a440a40110000faed5172861819005841e65f7286182102000000000000002900000000000002403210010000000000000001000000000000003a08000000000000e03f100212360a116370755f7365636f6e64735f746f74616c3a210a1b110000faed5172861819005841e65f72861821000000000000e03f10021801
+0ade010a270a150a0c736572766963652e6e616d6512050a037376630a0e0a087265706c696361731202180312b2010a0b0a096c696d656e2e6c6f67126b09c0d44ef551728618100d1a045741524e2a060a04736c6f7732070a016e12021807320e0a0166120921000000000000e03f32080a026f6b1202100132080a017312030a01784a100af7651916cd43dd8448eb211c80319c5208b7ad6b71692033315900c2e5f951728618123610051a0544454255472a090a076e6f2074696d6532170a0874726163655f6964120b0a096e6f7420616e206964590500000000000000
+5 17 /opentelemetry.proto.collector.trace.v1.TraceService/Export /opentelemetry.proto.collector.metrics.v1.MetricsService/Export /opentelemetry.proto.collector.logs.v1.LogsService/Export
+600 1 ["0"] 599
+Ok(599) 0 ["logs true", "logs true"]
+Err(Failed("down")) 0
+Ok(4) true
+Ok(1) Some("traces true")
+svc 0
 |out};
   (* a trace across an http server and a grpc one: the server spans
      continue the client's, with their attributes and statuses *)
@@ -15116,7 +15450,10 @@ fn main(root: Root) {
   errs "group-until-other" (main_wrap "    let c: Chan[Int] = channel(1)\n    group g until c.close() {\n    }") [ "E0003" ];
   errs "group-until-result" (main_wrap "    let c: Chan[Int] = channel(1)\n    let r: List[Int] = group g until c.recv() {\n        g.go(|| 1)\n    }") [ "E0201" ];
   errs "signals-not-test" "test \"t\" (s: Signals) {\n    assert(true)\n}" [ "E0306" ];
-  errs "signals-no-method" (main_wrap "    root.signals.on(1)") [ "E0105" ];
+  errs "signals-no-method" (main_wrap "    root.signals.off(1)") [ "E0105" ];
+  errs "signals-on-name" (main_wrap "    let _ = root.signals.on(1)") [ "E0201" ];
+  panics "signals-on-unknown" (main_wrap "    let _ = root.signals.on(\"SIGKILL\")")
+    "signals: `on` listens for SIGHUP, SIGUSR1 or SIGUSR2 (SIGTERM and SIGINT come through stop_requested)";
   (* a real signal: [script] runs in sh with $p the program's process, and
      $o its output. The program says when it is ready to be told. *)
   let signalled name ?(tsan_too = false) ?(ignored = "") src script ~want_code ~want_out ~want_err =
@@ -15199,6 +15536,57 @@ fn main(root: Root) {
   (* started with SIGINT ignored, as a shell's background job is: still ignored *)
   signalled "signal-ignored" ~ignored:"INT" waits "ready ready; kill -INT $p; sleep 0.3; kill -INT $p; sleep 0.3; kill -TERM $p" ~want_code:0
     ~want_out:"ready\ntold\nagain\n" ~want_err:clean;
+  (* `on`: a value at each SIGHUP, SIGUSR1 or SIGUSR2, on every channel
+     asked for, two signals before a read heard once *)
+  let on_src = {|fn main(root: Root) {
+    let out = root.stdout
+    let hup = root.signals.on("SIGHUP")
+    let usr = root.signals.on("SIGUSR1")
+    let also = root.signals.on("SIGHUP")
+    let stop = root.signals.stop_requested()
+    out.print("ready")
+    root.clock.sleep(500)
+    hup.recv()
+    out.print("hup")
+    also.recv()
+    out.print("also")
+    select {
+        hup.recv() => out.print("a third"),
+        root.clock.after(300) => out.print("two at once were one"),
+    }
+    out.print("waiting")
+    usr.recv()
+    out.print("usr1")
+    stop.recv()
+    out.print("stopped")
+}
+|} in
+  signalled "signal-on" ~tsan_too:true on_src
+    "ready ready; kill -HUP $p; kill -HUP $p; ready waiting; kill -USR1 $p; ready usr1; kill -TERM $p"
+    ~want_code:0 ~want_out:"ready\nhup\nalso\ntwo at once were one\nwaiting\nusr1\nstopped\n" ~want_err:clean;
+  (* only waiting for a signal: not a deadlock; and a signal not asked for
+     still does what the system does *)
+  let on_waits = {|fn main(root: Root) {
+    let hup = root.signals.on("SIGHUP")
+    root.stdout.print("ready")
+    hup.recv()
+    root.stdout.print("reloaded")
+    root.clock.sleep(60000)
+}
+|} in
+  signalled "signal-on-waits" on_waits "ready ready; kill -HUP $p; ready reloaded; kill -USR2 $p" ~want_code:140 ~want_out:"ready\nreloaded\n" ~want_err:"";
+  (* started with SIGHUP ignored, as under nohup: still ignored *)
+  let on_ignored = {|fn main(root: Root) {
+    let hup = root.signals.on("SIGHUP")
+    let stop = root.signals.stop_requested()
+    root.stdout.print("ready")
+    select {
+        hup.recv() => root.stdout.print("heard"),
+        stop.recv() => root.stdout.print("stopped"),
+    }
+}
+|} in
+  signalled "signal-on-ignored" ~ignored:"HUP" on_ignored "ready ready; kill -HUP $p; sleep 0.3; kill -TERM $p" ~want_code:0 ~want_out:"ready\nstopped\n" ~want_err:clean;
   (* never told: the channel is nobody's, and nothing is left at the end *)
   out "signal-none" (main_wrap "    let stop = root.signals.stop_requested()\n    let r = group g until stop.recv() {\n        g.go(|| 1)\n    }\n    out.print(\"{r}\")") "[Some(1)]\n";
   ok "signal-caps" (List.mem "signals" Limen.Package.cap_grants) "a dependency can be given it";
@@ -17845,6 +18233,60 @@ fn main(root: Root) {
   errs "refined-in-constructor" "type Port = Int where 1..=65535\n\nfn pick() -> Option[Port] {\n    Some(0)\n}\n\nfn main() {\n    let a: Option[Port] = Some(70000)\n    let b: Result[Port, Str] = Ok(-1)\n    let c: List[Option[Port]] = [Some(0)]\n    let d: (Port, Str) = (0, \"x\")\n    let n = 5\n    let e: Option[Port] = Some(n)\n}\n" [ "E0140"; "E0140"; "E0140"; "E0140"; "E0140"; "E0201" ];
   errs "refined-method-base-name" "type Port = Int where 1..=65535\n\nfn abs(self: Port) -> Port {\n    self\n}\n\nfn main() {}\n" [ "E0106" ];
   errs "refined-method-private" ~modules:[ ("net", "pub type Port = Int where 1..=65535\n\nfn secret(self: Port) -> Int {\n    self * 2\n}\n") ] "use net\n\nfn main(root: Root) {\n    let p: net.Port = 22\n    root.stdout.print(\"{p.secret()}\")\n}\n" [ "E0402" ];
+  (* src/regex.ml, the checker's copy of the regex module for patterns
+     of refined types, agrees with src/std/regex.lmn: on patterns made from
+     fuzz/regexes.lmn's pieces, each compiles or fails with the same
+     message, and matches the same texts *)
+  (let pieces =
+     [| "a"; "b"; "\xc3\xa9"; "."; "*"; "+"; "?"; "*?"; "+?"; "|"; "("; ")"; "(?:"; "(?P<g>"; "(?<h>"; "["; "]"; "[^"; "-"; "^"; "$"; "\\d"; "\\w";
+        "\\s"; "\\D"; "\\W"; "\\S"; "\\b"; "\\B"; "\\A"; "\\z"; "\\x"; "\\x4"; "\\x41"; "\\n"; "\\"; "{"; "}"; "{2}"; "{1,3}"; "{0,}"; "{99999}";
+        "(?i)"; "(?m)"; "(?s)"; "(?"; ","; "0"; "\x00"; "\xc3\xbf"; "\xf0\x9f\x98\x80"; "x"; "a-z"; "[a-c]"; "(a|b)"; "\\."; "w"; "o" |]
+   in
+   let seeds =
+     [ "a"; ""; "abc|abd"; "a*b+c?"; "a*?b+?c??"; "(a|b)*c"; "x{2,3}"; "x{2,}y{3}z{0,1}"; "[a-z0-9_]+@[a-z]+\\.com"; "[^\\d\\s]"; "\\bword\\b";
+       "^\\w+$"; "(?m)^line$"; "(?i)HeLLo"; "(?s)a.b"; "(?P<year>\\d{4})-(?P<month>\\d\\d)"; "(?<n>x)(?:y)"; "\\x41\\n\\t\\."; "\xc3\xa9+|[\xc3\xa9a]";
+       ".*"; "(a*)*"; "(|a)+"; "\\A\\z"; "[\\]\\-]"; "a{,3}"; "("; "["; "*"; "a{3,2}"; "\\"; "[a-z0-9]([-a-z0-9]*[a-z0-9])?"; "v[0-9]+" ]
+   in
+   let st = Random.State.make [| 1218 |] in
+   let piece () = pieces.(Random.State.int st (Array.length pieces)) in
+   let made =
+     List.init 1200 (fun _ ->
+         if Random.State.int st 3 = 0 then
+           let s = List.nth seeds (Random.State.int st (List.length seeds)) in
+           let k = Random.State.int st (String.length s + 1) in
+           String.sub s 0 k ^ piece () ^ String.sub s k (String.length s - k)
+         else String.concat "" (List.init (1 + Random.State.int st 6) (fun _ -> piece ())))
+   in
+   let pats = seeds @ made in
+   let texts =
+     [ ""; "a"; "aa"; "ab"; "abc"; "abd"; "aab"; "b"; "c"; "xx"; "xxx"; "xy"; "word"; "a word"; "line\nline"; "HeLLo"; "hello"; "a\nb"; "2026-12";
+       "\xc3\xa9"; "\xc3\xa9\xc3\xa9"; "A\n\t."; "x@y.com"; "abc@def.com"; "-]"; "1"; "_"; " "; "aaaaaaaaaaaaaaaa"; "web-1"; "v12"; "\xf0\x9f\x98\x80"; "{2}"; "\x00" ]
+   in
+   let lit s = Ast.quoted s false in
+   let src =
+     sprintf "use regex\n\nfn main(root: Root) {\n    let texts = [%s]\n    for p in [%s] {\n        match regex.compile(p) {\n            Ok(r) => root.stdout.print(texts.map(|t| if r.matches(t) { \"1\" } else { \"0\" }).join(\"\")),\n            Err(e) => root.stdout.print(e),\n        }\n    }\n}\n"
+       (String.concat ", " (List.map lit texts)) (String.concat ", " (List.map lit pats))
+   in
+   let want =
+     String.concat ""
+       (List.map
+          (fun p ->
+            (match Regex.compile p with
+             | Ok re -> String.concat "" (List.map (fun t -> if Regex.matches re t then "1" else "0") texts)
+             | Error m -> m)
+            ^ "\n")
+          pats)
+   in
+   out "regex-port-agrees" src want);
+  (* a `Str` refined by a pattern: literals checked when compiling, any
+     other value by `from` and as json decodes it *)
+  out "refined-pattern"
+    "// Refined types: a `Str` that matches a pattern, alone or with a length,\n// checked as a literal, through `from`, and as json decodes it.\nuse json\n\ntype Name = Str where len 1..=63, matches `[a-z0-9]([-a-z0-9]*[a-z0-9])?`\ntype Tag = Str where matches \"v[0-9]+\"\n\nstruct Spec {\n    name: Name,\n    tag: Option[Tag],\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    let n: Name = \"web-1\"\n    let t: Tag = \"v12\"\n    let o: Option[Tag] = Some(\"v3\")\n    out.print(\"{n} {t} {o}\")\n    out.print(\"{Name.from(\"Web\")} {Name.from(\"\")} {Name.from(\"ok\")} {Tag.from(\"v1x\")}\")\n    let s: Result[Spec, Str] = json.decode(`{\"name\": \"-bad\", \"tag\": \"v1\"}`)\n    out.print(\"{s}\")\n    let s2: Result[Spec, Str] = json.decode(`{\"name\": \"good\", \"tag\": \"x\"}`)\n    out.print(\"{s2}\")\n    let s3: Result[Spec, Str] = json.decode(`{\"name\": \"good\", \"tag\": \"v7\"}`)\n    out.print(\"{s3}\")\n}\n"
+    "web-1 v12 Some(\"v3\")\nErr(\"expected a string that matches `[a-z0-9]([-a-z0-9]*[a-z0-9])?`\") Err(\"expected a length from 1 to 63, found 0\") Ok(\"ok\") Err(\"expected a string that matches `v[0-9]+`\")\nErr(\"`name`: expected a string that matches `[a-z0-9]([-a-z0-9]*[a-z0-9])?`\")\nErr(\"`tag`: expected a string that matches `v[0-9]+`\")\nOk(Spec { name: \"good\", tag: Some(\"v7\") })\n";
+  errs "refined-pattern-errors"
+    "// Refined types with patterns: literals that do not match, and patterns\n// that are not ones or refine something other than a `Str`.\ntype Name = Str where len 1..=5, matches \"[a-z]+\"\ntype Tag = Str where matches \"v[0-9]+\"\ntype Bad = Str where matches \"[a-\"\ntype Bad2 = Int where matches \"x\"\ntype Bad3 = Str where 1..=3, matches \"x\"\ntype Bad4 = Str where matches \"(?=x)\"\n\nfn tag() -> Tag {\n    \"x1\"\n}\n\nfn main(root: Root) {\n    let a: Name = \"Web\"\n    let b: Name = \"abcdefg\"\n    let c: Tag = \"v\"\n    let d: Option[Tag] = Some(\"v2\")\n    let e: Option[Tag] = Some(\"w2\")\n}\n"
+    [ "E0141"; "E0141"; "E0141"; "E0141"; "E0140"; "E0140"; "E0140"; "E0140"; "E0140" ];
+  errs "refined-pattern-not-plain" "type T = Str where matches \"{1}\"\n\nfn main() {}\n" [ "E0003" ];
   errs "refined-literal" "type Port = Int where 1..=65535\n\nfn main() {\n    let p: Port = 0\n    let q: Port = -1\n    let r: Port = 65536\n}\n" [ "E0140"; "E0140"; "E0140" ];
   errs "refined-str-literal" "type Label = Str where len 1..=3\n\nfn main() {\n    let a: Label = \"abcd\"\n    let b: Label = \"\"\n    let c: Label = \"abc\"\n}\n" [ "E0140"; "E0140" ];
   errs "refined-list-literal" "type Port = Int where 1..=65535\n\nfn main() {\n    let xs: List[Port] = [1, 0]\n}\n" [ "E0140" ];
@@ -20392,7 +20834,7 @@ main      Root
   ok "std-manifest-http" (List.exists (fun (d : Package.dep) -> d.dname = "http" && d.caps = [ "net"; "listen"; "clock" ]) manifest.deps) "http: net, listen, clock (server time limits)";
   ok "std-manifest-sql" (List.exists (fun (d : Package.dep) -> d.dname = "sql" && d.caps = [ "fs"; "foreign=sqlite3" ]) manifest.deps && manifest.trust = [ "sql"; "crypto"; "protobuf"; "http"; "http2"; "metrics" ]) "sql: fs, sqlite3, trusted with C";
   ok "std-manifest-time" (List.exists (fun (d : Package.dep) -> d.dname = "time" && d.caps = [ "clock"; "fs" ]) manifest.deps) "time: clock (within), fs (load_zone)";
-  ok "std-manifest-log" (List.exists (fun (d : Package.dep) -> d.dname = "log" && d.caps = [ "stdout"; "stderr"; "clock" ]) manifest.deps) "log: stdout, stderr, clock";
+  ok "std-manifest-log" (List.exists (fun (d : Package.dep) -> d.dname = "log" && d.caps = [ "stdout"; "stderr"; "clock"; "fs" ]) manifest.deps) "log: stdout, stderr, clock, fs (to_file)";
   ok "std-manifest-path" (List.exists (fun (d : Package.dep) -> d.dname = "path" && d.caps = [ "fs" ]) manifest.deps) "path: fs (walk)";
   ok "std-manifest-uuid" (List.exists (fun (d : Package.dep) -> d.dname = "uuid" && d.caps = [ "rand"; "clock" ]) manifest.deps) "uuid: rand, clock";
   ok "std-manifest-postgres" (List.exists (fun (d : Package.dep) -> d.dname = "postgres" && d.caps = [ "net"; "rand" ]) manifest.deps) "postgres: net, rand (SCRAM's nonce)";
@@ -20402,9 +20844,10 @@ main      Root
   ok "std-manifest-redis" (List.exists (fun (d : Package.dep) -> d.dname = "redis" && d.caps = [ "net" ]) manifest.deps) "redis: net";
   ok "std-manifest-http2" (List.exists (fun (d : Package.dep) -> d.dname = "http2" && d.caps = [ "net"; "listen"; "clock" ]) manifest.deps) "http2: net, listen (the server), clock (deadlines)";
   ok "std-manifest-metrics" (List.exists (fun (d : Package.dep) -> d.dname = "metrics" && d.caps = [ "clock" ]) manifest.deps) "metrics: clock (instrument's timings), trusted with the runtime's helper for a Float's bits";
-  ok "std-manifest-trace" (List.exists (fun (d : Package.dep) -> d.dname = "trace" && d.caps = [ "net"; "clock"; "rand" ]) manifest.deps) "trace: net (OTLP exporters, traced requests), clock (span times), rand (ids)";
+  ok "std-manifest-trace" (List.exists (fun (d : Package.dep) -> d.dname = "trace" && d.caps = [ "net"; "clock"; "rand"; "stdout"; "stderr"; "fs" ]) manifest.deps) "trace: net (OTLP exporters, traced requests), clock (span times), rand (ids), and a Logger's (span.logger)";
+  ok "std-manifest-otlp" (List.exists (fun (d : Package.dep) -> d.dname = "otlp" && d.caps = [ "net"; "clock"; "stdout"; "stderr"; "fs" ]) manifest.deps) "otlp: net (exporters), clock (times), and a Logger's (logs.logger)";
   ok "std-manifest-pure"
-    (List.for_all (fun (d : Package.dep) -> List.mem d.dname [ "http"; "sql"; "time"; "log"; "path"; "uuid"; "postgres"; "redis"; "stream"; "websocket"; "crypto"; "kube"; "http2"; "grpc"; "metrics"; "trace" ] || d.caps = []) manifest.deps)
+    (List.for_all (fun (d : Package.dep) -> List.mem d.dname [ "http"; "sql"; "time"; "log"; "path"; "uuid"; "postgres"; "redis"; "stream"; "websocket"; "crypto"; "kube"; "http2"; "grpc"; "metrics"; "trace"; "otlp" ] || d.caps = []) manifest.deps)
     "the others are pure";
   let real_std = !Modules.std_modules in
   let std_errs name extra src =

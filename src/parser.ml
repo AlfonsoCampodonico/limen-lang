@@ -1414,8 +1414,28 @@ let parse_contracts st =
 (* A refinement after `where`: `1..=65535`, `0..`, `..<10`, `-5..=5`, or
    `len` and such a range. The ends are integer literals; at least one is
    written. *)
-let parse_refine st =
+let rec parse_refine st =
   let start = cur_span st in
+  match cur st with
+  | IDENT "matches" ->
+    let pat = refine_pattern st in
+    let last = span st.toks (st.pos - 1) in
+    { rf_len = false; rf_lo = None; rf_hi = None; rf_incl = true; rf_pat = Some pat; rf_span = merge start last }
+  | _ -> refine_range st start
+
+(* `matches "..."`: a pattern on one line, without interpolation, in
+   double quotes or raw *)
+and refine_pattern st =
+  skip st;
+  let t = peek st in
+  match t.tok with
+  | STR _ when is_multiline st t.span -> raise (Diag.Fatal (Diag.make "E0003" t.span "a refinement's pattern is written on one line"))
+  | STR [] -> skip st; ("", st.src.[t.span.lo] = '`')
+  | STR [ Lit p ] -> skip st; (p, st.src.[t.span.lo] = '`')
+  | STR _ -> raise (Diag.Fatal (Diag.make "E0003" t.span "a refinement's pattern is a plain string, without interpolation"))
+  | _ -> fail t "a pattern, a string after `matches`"
+
+and refine_range st start =
   let len = match cur st with IDENT "len" -> skip st; true | _ -> false in
   let bound () =
     let neg = accept_sym st "-" in
@@ -1440,7 +1460,10 @@ let parse_refine st =
   in
   let last = span st.toks (st.pos - 1) in
   if lo = None && hi = None then raise (Diag.Fatal (Diag.make "E0003" (merge start last) "a refinement's range needs at least one end: `0..` or `..=100`"));
-  { rf_len = len; rf_lo = lo; rf_hi = hi; rf_incl = incl; rf_span = merge start last }
+  (* `, matches "..."` after a range *)
+  let pat = if is_sym st "," && (match next st with IDENT "matches" -> true | _ -> false) then (skip st; Some (refine_pattern st)) else None in
+  let last = span st.toks (st.pos - 1) in
+  { rf_len = len; rf_lo = lo; rf_hi = hi; rf_incl = incl; rf_pat = pat; rf_span = merge start last }
 
 let parse_item st =
   let t = peek st in

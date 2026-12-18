@@ -307,12 +307,14 @@ type Port = Int where 1..=65535
 type Replicas = Int where 0..
 type Percent = UInt8 where ..=100
 type Label = Str where len 1..=63
+type Tag = Str where matches "v[0-9]+"
+type Name = Str where len 1..=63, matches `[a-z0-9]([-a-z0-9]*[a-z0-9])?`
 ```
 
-- The base is `Int`, a fixed-size integer type (`Int8` ... `UInt64`), or `Str`. An integer type is refined by its value, and `Str` by its length, written `len` (counted in bytes, as `len()` counts them). Anything else is E0141: another base, type parameters, `len` on an integer type or none on `Str`.
+- The base is `Int`, a fixed-size integer type (`Int8` ... `UInt64`), or `Str`. An integer type is refined by its value, and `Str` by its length, written `len` (counted in bytes, as `len()` counts them), by a pattern, written `matches` and a string on one line without interpolation (raw or not), or by both, the length first: `len 1..=63, matches "..."`. A pattern is a regular expression of the `regex` module (section 19), and a string is one of the type's when the pattern matches it whole, as `r.matches(s)` says: `matches "v[0-9]+"` holds `"v12"` and not `"v12x"`. Anything else is E0141: another base, type parameters, `len` or `matches` on an integer type, neither on `Str`, or a pattern `regex.compile` refuses, with its message ("`[a-` is not a pattern: regex: missing `]` at byte 0").
 - The range is `lo..=hi` (both ends included), `lo..<hi` (`hi` left out), `lo..` or `..=hi` and `..<hi` (open at one end); `..` with no end is a parse error (E0003). It must hold at least one value, and sit within the base type (`UInt8 where 0..=300` is E0141). `..=` is written only here.
-- **Literals are checked where they are written.** An integer literal, a negated one, or for `len` a plain string literal, given where a refined type is expected (a `let` with that type, an argument, a field, a function's result, an item of a `List` or array literal, a `match` arm's value, or inside any of these where the type expected holds the refined one: `Some(80)` as an `Option[Port]`, `Ok(443)` as a `Result[Port, E]`, `(80, "web")` as a `(Port, Str)`) must be in range, or it is E0140: "0 is not a `Port`, which holds 1 to 65535".
-- **Any other value is checked when the program runs**, by `Port.from(v)`, which takes a value of the base type and returns `Result[Port, Str]`: `Port.from(70000)` is `Err("expected a whole number from 1 to 65535, found 70000")`. Handle it with `?`, `??` or `match` as any `Result`; a failed check is never a panic. A value of the base type where a `Port` is expected is E0201, with a note that says to check it with `Port.from(v)`. Another module writes `net.Port.from(v)`. `from` is the only function on the type itself (E0108 for others).
+- **Literals are checked where they are written.** An integer literal, a negated one, or for `len` a plain string literal, given where a refined type is expected (a `let` with that type, an argument, a field, a function's result, an item of a `List` or array literal, a `match` arm's value, or inside any of these where the type expected holds the refined one: `Some(80)` as an `Option[Port]`, `Ok(443)` as a `Result[Port, E]`, `(80, "web")` as a `(Port, Str)`) must be in range, or it is E0140: "0 is not a `Port`, which holds 1 to 65535". A string literal is checked against a pattern as well, once its length is in range: "\"Web\" is not a `Name`, which matches `[a-z0-9]...`".
+- **Any other value is checked when the program runs**, by `Port.from(v)`, which takes a value of the base type and returns `Result[Port, Str]`: `Port.from(70000)` is `Err("expected a whole number from 1 to 65535, found 70000")`, and `Tag.from("x")` is `Err("expected a string that matches `v[0-9]+`")` (the string itself is left out, as it may be a secret). Handle it with `?`, `??` or `match` as any `Result`; a failed check is never a panic. A value of the base type where a `Port` is expected is E0201, with a note that says to check it with `Port.from(v)`. Another module writes `net.Port.from(v)`. `from` is the only function on the type itself (E0108 for others).
 - **A refined value is a value of its base** at the top level: a `Port` can be passed, returned or bound where an `Int` is expected, compared with an `Int`, printed, and its base type's methods called on it. Arithmetic on it gives the base, so `p + 1` is an `Int`, and the checker does not narrow a value after an `if`: to get a `Port` back, check it with `Port.from`. Inside a container it is not widened: a `List[Port]` is not a `List[Int]` (E0201); map it to change it.
 - `json`, `yaml` and `toml` (section 19) check a refined value as they decode it, at any depth: a field, a list's item, an `Option`. A value out of range fails the decode with the same message, naming its place ("`port`: expected a whole number from 1 to 65535, found 0", "`ports[1]`: ..."). Encoding writes the base value. `sql` binds it as its base and checks it as it reads a row.
 - At run time a refined value is its base value: it costs nothing to carry. In patterns, a refined value matches the base's literals (`match p { 22 => ..., _ => ... }`).
@@ -666,7 +668,7 @@ let p = -a + b * 2.0            // a.neg().add(b.mul(2.0))
 - The method must be **pure** (section 9), so `a + b` can never use a capability (E0119): no parameter is `mut`, nothing it takes, the operands included, holds a capability, a function, a channel, an `Atomic` or a `Shared`, and its type parameters have no bounds but `Ordered` and `Key`, whose methods it could otherwise call.
 - A type without the method has no operator: `+` on a struct with no `add` is E0201, which names the method to write. `==` and `<` are the exception, as structs and enums already compare field by field (section 5, above); a type with `eq` or `lt` compares with its own method instead, and only where it is the operand itself: `==` on a list, a tuple or a struct holding it, `sort()`, `min()`, `distinct()`, `contains()`, map keys and the bounds `Ordered` and `Key` still compare field by field. A type that wants one order everywhere writes its fields so that order is the right one, as `bigint` and `decimal` do.
 - A type parameter has no operators of this kind, even with a bound whose interface declares `add`: in `fn sum[T: Add](xs: List[T])`, write `x.add(y)`.
-- The built-in types keep their operators: a method a file adds to `Int` or `Str` (section 4) never changes what `+` does, and a `Simd`'s operators are its own (above). A refined type (section 4) has no methods, so its operators are its base's.
+- The built-in types keep their operators: a method a file adds to `Int` or `Str` (section 4) never changes what `+` does, and a `Simd`'s operators are its own (above). A refined type's operators (section 4) are its base's, whatever methods it has.
 
 ### Literals and constructors
 
@@ -1489,7 +1491,20 @@ fn main(root: Root) {
 - `root.signals.stop_requested()` returns a `Chan[()]` that closes when the program is first told to stop, by SIGTERM (`kill`, a service manager, Docker, Kubernetes) or SIGINT (Ctrl-C). It is the same channel every time, and since it closes rather than giving a value, every task sees it, however many and whenever they look: `stop.recv()` in a `select` arm, or `group ... until stop.recv()`. Waiting on it is never a deadlock.
 - Only asking changes what a signal does. A program that never calls `stop_requested()` is ended by the signal at once, as before (or, as process 1 of a container, not at all: there the system ignores a signal nothing handles, and the container is killed later). So is one that asked and kept no copy of the channel, or that closed the channel itself, since nothing in it could hear.
 - Stopping is the program's to do: `main` returns when it is ready, its `defer`s run, and the exit status is what `main` gives (0, or 1 for an `Err`). A second SIGTERM or SIGINT ends the program at once, with no `defer` and no more output, and the status a shell shows for that signal, 143 or 130: so a second Ctrl-C always works. This holds for process 1 of a container too.
-- A signal the program was started ignoring stays ignored (`nohup`, a shell script's background job). Other signals are not touched: SIGHUP, SIGQUIT and the rest do what the system does by default.
+- A signal the program was started ignoring stays ignored (`nohup`, a shell script's background job). Other signals are not touched unless asked for with `on`: SIGQUIT and the rest do what the system does by default.
+- `root.signals.on(name)` returns a `Chan[()]` that gets a `()` each time the signal `name` comes: `"SIGHUP"` (by custom, read the configuration again), `"SIGUSR1"` or `"SIGUSR2"`; any other name panics (SIGTERM and SIGINT come through `stop_requested`). Each call makes a channel of its own with room for one value, so every task that asked hears each signal; a signal that comes while the value before is still unread is heard once, as the system counts a pending signal once. The channel never closes, and waiting on it is never a deadlock. Asking installs the handler for good: from then on the signal no longer ends the program (SIGHUP's default), and a signal the program was started ignoring stays ignored, as above.
+
+```
+let reload = root.signals.on("SIGHUP")
+let stop = root.signals.stop_requested()
+let mut going = true
+while going {
+    select {
+        reload.recv() => cfg.set(read_config(fs)),
+        stop.recv() => { going = false },
+    }
+}
+```
 - Kubernetes sends SIGTERM and stops sending the pod new connections at the same time, so some still arrive just after; a `preStop` hook that sleeps a few seconds covers them. It kills what is left 30 seconds after the signal (`terminationGracePeriodSeconds`), `docker stop` after 10.
 
 ### Sockets
@@ -1868,6 +1883,7 @@ fn main(root: Root) {
 | `Stdin` | `read_line()` | `Option[Str]`, without the newline (or `\r\n`); `None` at the end of input. Waiting for input parks the task; one task reads at a time, so tasks reading together each get whole lines |
 | `Stdin` | `read_all()` | `Str`, the rest of the input |
 | `Signals` | `stop_requested()` | `Chan[()]`, which closes at the first SIGTERM or SIGINT (section 10) |
+| `Signals` | `on(name: Str)` | `Chan[()]`, which gets a `()` at each SIGHUP, SIGUSR1 or SIGUSR2 named (section 10) |
 | `Env` | `get(name)` | `Option[Str]`; `None` if unset or not granted |
 | `Net` | `get(url)` | `Result[HttpResponse, IoError]`: `status`, `headers` (`Map[Str, Str]`, lowercased names), `body`; http and https (section 10) |
 | `Net` | `only(host)` | `Net`; `host` is `name`, `name:port` or `*`, for UDP with `/udp` after it |
@@ -2132,7 +2148,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0133 | a `default()` or a `shape.of()` whose type is not known, or has no `@derive(default)` or `@derive(shape)`, or a `shape.of()` of a type with a field private to another module |
 | E0134 | a `yield` where no generator can take it (a function that does not return `Iter[T]`, a closure, a `defer` body, a `group`, after a `defer`), `return value` in a generator, or a generator with a `mut` parameter |
 | E0140 | a literal outside the range of the refined type expected where it is written (`let p: Port = 0`) |
-| E0141 | a refined type that is not one: a base other than `Int`, a fixed-size integer type or `Str`, type parameters, `len` on an integer or none on a `Str`, an empty range, or one outside the base type |
+| E0141 | a refined type that is not one: a base other than `Int`, a fixed-size integer type or `Str`, type parameters, `len` or `matches` on an integer or neither on a `Str`, a pattern that is not one, an empty range, or one outside the base type |
 | E0142 | a contract's condition that does more than compute: it reads a parameter holding a capability, a function or a channel, or uses `?`, a `mut` place or tasks |
 | E0143 | `old(...)` outside an `ensures`, nested, or reading no `mut` parameter; a parameter named `result` in a function with an `ensures` |
 | E0144 | an `ensures` on a generator |
@@ -2208,7 +2224,8 @@ attr       = "@" IDENT "(" literal { "," literal } ")" ;   (* no space after "@"
            | "@derive" "(" IDENT { "," IDENT } [ "," ] ")" ;   (* before a struct or an enum *)
 literal    = STRING | INT | "true" | "false" ;  (* a STRING on one line, without interpolation *)
 alias      = "type" IDENT [ generics ] "=" type [ "where" refine ] ;
-refine     = [ "len" ] ( bound ( ".." | "..=" bound | "..<" bound ) | ( "..=" | "..<" ) bound ) ;   (* section 4 *)
+refine     = [ "len" ] range [ "," "matches" STRING ] | "matches" STRING ;   (* section 4; a STRING on one line, without interpolation *)
+range      = bound ( ".." | "..=" bound | "..<" bound ) | ( "..=" | "..<" ) bound ;
 bound      = [ "-" ] INT ;
 foreign    = "foreign" STRING "{" { { attr } [ "pub" ] [ "blocking" ] "fn" IDENT "(" [ fnparams ] ")" [ "->" type ] ( NL | ";" ) } "}" ;
 interface  = "interface" IDENT [ generics ] "{" { "fn" IDENT "(" [ "mut" ] "self" { "," fnparam } ")" [ "->" type ] ( "," | NL ) } "}" ;
@@ -2513,7 +2530,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `http` | `net` (Net, Conn) and `listen` (Listener, Conn); trusted with the runtime's own helper that writes a line to stderr, for a handler that panicked |
 | `time` | `clock` and `fs`, for `within` and `load_zone` alone |
 | `sql` | `fs` (the database file's directory); trusted with C (`[trust] foreign = ["sql"]`) to call SQLite |
-| `log` | `stdout`, `stderr` and `clock`: a Logger holds where it writes and, for timestamps, a clock |
+| `log` | `stdout`, `stderr`, `clock` and `fs`: a Logger holds where it writes (`to_file` an `Fs`) and, for timestamps, a clock |
 | `path` | `fs`, for `walk` alone |
 | `uuid` | `rand` and `clock`, for `v4` and `v7` alone |
 | `postgres` | `net` and `rand` (SCRAM's nonce) |
@@ -2525,8 +2542,9 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `grpc` | `net`, `listen` (`serve_forever`) and `clock` (deadlines) |
 | `crypto` | `rand` (keys and nonces); trusted with the runtime's own helper, which calls OpenSSL as TLS does |
 | `protobuf` | nothing: pure; trusted with the runtime's own helper for a `Float`'s bits |
-| `metrics` | `clock`, for `instrument` alone, which times requests; trusted with the same helper for a `Float`'s bits, to keep one in an `Atomic` |
-| `trace` | `clock` (a span's times), `rand` (its ids) and `net` (`otlp_http`, `otlp_grpc` and a span's `request`); nothing trusted |
+| `metrics` | `clock`, for `instrument` alone, which times requests; trusted with the same helper for a `Float`'s bits, to keep one in an `Atomic`, and with the runtime's own numbers (tasks, memory, CPU time, descriptors) for `runtime` |
+| `trace` | `clock` (a span's times), `rand` (its ids) and `net` (`otlp_http`, `otlp_grpc` and a span's `request`), and what a Logger holds (`stdout`, `stderr`, `fs`), for `span.logger`; nothing trusted |
+| `otlp` | `net` (`over_http`, `over_grpc`), `clock` (the times of metrics and log records), and what a Logger holds (`stdout`, `stderr`, `fs`), for `logs.logger`; nothing trusted |
 
 A module missing from the list may take nothing. `limen caps FILE --all` shows what each std function takes. What stays trusted, and why:
 
@@ -3472,6 +3490,14 @@ fn main(root: Root) {
 | `parse_level(s) -> Result[Level, Str]`, `level_name(level)` | `debug`, `info`, `warn` (or `warning`) and `error`, ignoring case, for a `--log-level` flag |
 | `l.render(time: Option[Int], level, msg) -> Str` | the line the Logger would write, with its format and fields, without writing it and whatever its level: for tests and other destinations |
 | `format_line(format, time: Option[Int], level, msg, fields) -> Str` | the same from the parts, with fields whose values are text |
+| `to(write: fn(Str)) -> Logger` | a Logger handing each line, without its newline, to `write`: a list a test reads, a socket |
+| `to_file(fs, path) -> Logger` | a Logger appending each line to the file `path` (below) |
+| `to_records(take: fn(Record)) -> Logger` | a Logger handing each message to `take` as a `Record`, its parts apart, for a destination with fields of its own (`otlp`) |
+| `l.tee(take: fn(Record)) -> Logger` | the Logger also handing each message it writes, at its level, to `take` |
+| `struct Record { time: Option[Int], level, msg, fields: List[Field] }`, `struct Field { key, value: Str, bare: Bool }` | a message as `to_records` and `tee` hand it over; `bare` marks a field given with `int`, `float` or `bool` |
+| `rec.line(format) -> Str`, `l.record(time, level, msg) -> Record` | the line a Logger of that format would write for a record; the record a Logger would hand over |
+
+**Other destinations.** `to(write)` calls `write` in the task that logs, so lines from many tasks can come at once; a `write` that must not be called by two at once should send on a channel. `to_file(fs, path)` opens the file for each line and appends the line and its newline, so a file moved away (logrotate) is started again at the next line; a line that cannot be written is lost rather than stopping the program. `tee` keeps the Logger's own destination and adds one: `log.to_stderr(err).json().tee(logs.sink())` writes JSON lines to Stderr, for `kubectl logs`, and hands the same messages to an OTLP log buffer. A Record's `time` is epoch milliseconds from the Logger's Clock, `None` without one.
 
 In text, the message's line breaks and other control characters are escaped, so a message is always one line, and a value that is empty or holds spaces, quotes or `=` is quoted. A `Float` is written as `to_str()` writes it (`0.25`, `3.0`, `1.5e+21`); JSON has no NaN or infinity, so those three are the strings `"nan"`, `"inf"` and `"-inf"`.
 
@@ -3488,7 +3514,7 @@ l.int("conn", id).debug("accepted")      // written
 
 Reading the level is one atomic load. `l.level(min)` on such a Logger goes back to a level of its own. A Logger holds only the reading half of the `LevelVar`: code handed a Logger logs at the shared level and cannot change it, and only code handed the `LevelVar` itself can `set` it. A `LevelVar` is no capability and needs no grant: `limen caps` shows a function taking one as `pure itself, runs callbacks (via log.LevelVar.read)`.
 
-A function taking a Logger takes the capabilities it holds, so `limen caps` shows them, `Stderr (via log.Logger.sink.ToStderr)`, with `+ callbacks`, since the Logger may read a shared level. Make a Logger with `to_stdout` or `to_stderr`; its fields are private.
+A function taking a Logger takes the capabilities it holds, so `limen caps` shows them, `Stderr (via log.Logger.sink.ToStderr)`, with `+ callbacks`, since the Logger may read a shared level or hand its lines to a function. Make a Logger with `to_stdout`, `to_stderr`, `to`, `to_file` or `to_records`; its fields are private.
 
 ### metrics
 
@@ -3528,6 +3554,13 @@ fn main(root: Root) -> Result[(), IoError] {
 | `reg.response() -> http.Response`, `content_type()` | `render`'s text as a 200 response with its Content-Type, `text/plain; version=0.0.4; charset=utf-8` |
 | `reg.route(path = "/metrics") -> http.Route` | a route answering GET `path` with `reg.response()` |
 | `reg.instrument(clock, routes) -> List[http.Route]` | `routes` with each handler measured into the registry (below) |
+| `c.inc_exemplar(labels)`, `c.add_exemplar(n, labels)`, `c.exemplar() -> Option[Exemplar]` | count, and keep `labels: List[(Str, Str)]` as the counter's exemplar (below) |
+| `h.observe_exemplar(x, labels)`, `h.exemplars() -> List[Option[Exemplar]]` | observe, and keep `labels` as the exemplar of the bucket `x` falls in; each bucket's, the last for the values above every bound |
+| `reg.render_openmetrics() -> Str`, `openmetrics_content_type()` | every metric in the OpenMetrics text format, with exemplars (below) |
+| `reg.response_for(headers) -> http.Response` | the metrics in the format the request's `Accept` asks for: OpenMetrics when it names `application/openmetrics-text`, else `response()`'s; `route` answers with it |
+| `reg.gauge_fn(name, help, read: fn() -> Float)`, `reg.counter_fn(name, help, read: fn() -> Float)` | a gauge or a counter with one series, read from `read` at each scrape and each export |
+| `reg.runtime()` | the program's own metrics (below) |
+| `reg.collect() -> List[Metric]` | every metric as it is now: `Metric { name, help, kind, labels, bounds, samples: List[Sample] }`, `Sample { labels, point: Point, exemplars }`, `Point` being `Whole(Int)`, `Real(Float)` or `Spread(List[Int], Float)` (a histogram's count per bucket and sum): what `render` writes and `otlp` sends |
 
 **Shared, and cheap to update.** A registry and the metrics made from it are shared, not copied, as a channel is: every copy of a `Counter` counts into the same number, from any task, and nothing is lost when many tasks update one at once. A counter is an `Atomic`, a gauge and a histogram's sum a `Float` kept in one, and a histogram's buckets one `Atomic` each, so an update is a few atomic steps of the processor and takes no lock. `labels` finds its series with one map lookup per label and builds nothing; a series a hot path updates is better looked up once and kept, `let ok = hits.labels(["GET", "200"])`. Each list of label values is a series kept for as long as the registry is, so label values should come from a small fixed set (a method, a status, a route pattern), never from what a client sends.
 
@@ -3553,6 +3586,12 @@ job_duration_seconds_count 1
 ```
 
 A backslash and a line break are escaped in help and in label values (`\\`, `\n`), and a quote in label values (`\"`). A histogram has a `_bucket` line for each bound, counting the values up to it (so each count includes the ones before), one for `le="+Inf"`, a `_sum` and a `_count`. A whole number is written without a point (`le="1"`, not `1.0`), other numbers as `to_str()` writes them (15 significant digits), and NaN and the infinities as `NaN`, `+Inf` and `-Inf`. A metric without labels has its one series from the start, at zero; one with labels has none until `labels` is first called. The numbers are read as the text is written, not all at one moment: a scrape during updates may count an observation in a histogram's buckets whose value is not in its `_sum` yet, while `_count` and the `+Inf` bucket always agree. A value that is NaN is counted in the last bucket and makes the sum NaN.
+
+**Exemplars.** A counter or a histogram can keep the labels of one update beside a series, usually the trace it happened in, so a spike on a graph leads to a trace of a request that made it: `took.observe_exemplar(secs, span.exemplar())`, `span.exemplar()` (in `trace`) being `[("trace_id", ...), ("span_id", ...)]`. A counter keeps the last exemplar given, a histogram the last for each bucket. Label names are label names, and the names and values together are at most 128 characters (`max_exemplar_length()`), as OpenMetrics has it; more panics. Exemplars are written only by `render_openmetrics`, and sent by `otlp`.
+
+**OpenMetrics.** `render_openmetrics` writes what `render` does with OpenMetrics 1.0's differences: a counter's family is named without `_total` and its sample with it (a counter registered as `jobs_total` is `# TYPE jobs counter` and `jobs_total 3`; one registered as `jobs` gets the sample `jobs_total` too), `# TYPE` comes before `# HELP`, a quote in help is escaped, a histogram's bounds are written as floats (`le="1.0"`), an exemplar follows its sample (`jobs_total 3 # {trace_id="4bf9..."} 1`), and the text ends with `# EOF`. Prometheus asks for it, and stores exemplars, when its exemplar storage is on; `route` answers such a scrape with it, and anything else with the Prometheus text format.
+
+**The program's own metrics.** `reg.runtime()` registers, read at each scrape: `limen_tasks` (tasks running now), `limen_tasks_started_total`, `limen_heap_objects` (objects allocated and not yet freed), `limen_allocations_total`, `limen_threads` (threads running tasks), and, named as every Prometheus client names them so dashboards made for those work, `process_resident_memory_bytes`, `process_cpu_seconds_total`, `process_open_fds`, `process_max_fds` and `process_start_time_seconds`. Memory comes from `/proc/self/statm` on Linux and the task's info on macOS, open descriptors from `/proc/self/fd` or `/dev/fd`; what the system cannot say reads as 0. In WebAssembly only the allocations are counted.
 
 **Measuring a server.** `reg.instrument(clock, routes)` returns the routes with each handler wrapped, and registers three metrics:
 
@@ -3611,6 +3650,10 @@ fn main(root: Root) -> Result[(), IoError] {
 | `s.event(name, attributes: List[Attr] = [])` | something that happened now |
 | `s.fail(message)`, `s.error(e)`, `s.succeed()` | the span's status: failed with `message`; failed with `e.message()` and an `exception` event with `exception.message`, for any `Error`; succeeded. The last call wins; a span never told is `Unset` |
 | `s.rename(name)` | name the span again |
+| `s.link(ctx: SpanContext, attributes: List[Attr] = [])`, `tr.start_linked(kind, name, links: List[SpanContext]) -> Span` | point the span at another span, of another trace or of its own, that it is related to without being its child: the message a consumer handles, the requests a batch gathered; a new trace linked to `links` |
+| `s.logger(l: log.Logger) -> log.Logger` | `l` with the span's `trace_id` and `span_id` as fields, so a line and its trace can be found from each other |
+| `s.exemplar() -> List[(Str, Str)]` | the span's ids as a metric exemplar's labels |
+| `tr.resource() -> List[Attr]` | the tracer's resource as it sends it, `service.name` first |
 | `s.end()` | end it now and hand it to its tracer; only the first `end`, of any copy, counts |
 | `s.context() -> SpanContext`, `s.trace_id() -> Str`, `s.span_id() -> Str` | its ids, in lowercase hex (32 and 16 digits), to log beside a message |
 | `s.recording() -> Bool` | whether it records: its trace is sampled and it has not ended |
@@ -3639,11 +3682,58 @@ fn main(root: Root) -> Result[(), IoError] {
 
 **Clients.** `s.request` is a `Client` span named by the method, with `http.request.method`, `url.full` and `http.response.status_code`, failed when the answer is a 4xx or 5xx (`status 404`), and as `error` when there is none; a `traceparent` or `tracestate` among `headers` is replaced by the span's. `s.rpc(path)` and `s.call_bytes` name a gRPC call's span and give it attributes as `method` does.
 
-**OTLP.** `encode` writes one `ResourceSpans` with the tracer's resource (`service.name`, then the other attributes, any `service.name` among them left out) and one `ScopeSpans`, its scope named `limen.trace`, holding the spans as opentelemetry-proto's `trace/v1` has them: ids as bytes, the times in nanoseconds (the clock's `now_ns`, as `SpanData`'s `start_ns`, `end_ns` and each `Event`'s `time_ns` hold them), the kind, the attributes and events, the dropped counts, the status (code and message), the `tracestate`, and the flags (sampled, and whether the parent is remote). `otlp_http` POSTs it as `application/x-protobuf` to `endpoint` + `/v1/traces` (or to `endpoint` as it is when it ends so), as `OTEL_EXPORTER_OTLP_ENDPOINT` names a collector, with `headers`; an answer that is not a 2xx is `Err(Failed("trace: POST URL answered STATUS"))`. `otlp_grpc` calls `opentelemetry.proto.collector.trace.v1.TraceService/Export` on `address`, over plain TCP (a collector inside a cluster) or TLS, opening a connection for each export so a collector that restarts costs nothing; a status other than OK is `Err(Failed("trace: export to ADDRESS: grpc: ..."))`. Either way a collector's partial success that rejected spans is `Err(Failed("trace: the collector rejected N spans: MESSAGE"))`, and an error on the way says where it was going (`trace: POST URL: ...`), a missing grant staying `Denied`.
+**OTLP.** `encode` writes one `ResourceSpans` with the tracer's resource (`service.name`, then the other attributes, any `service.name` among them left out) and one `ScopeSpans`, its scope named `limen.trace`, holding the spans as opentelemetry-proto's `trace/v1` has them: ids as bytes, the times in nanoseconds (the clock's `now_ns`, as `SpanData`'s `start_ns`, `end_ns` and each `Event`'s `time_ns` hold them), the kind, the attributes, events and links (each with the linked span's ids, `tracestate`, attributes and sampled flag), the dropped counts, the status (code and message), the `tracestate`, and the flags (sampled, and whether the parent is remote). `otlp_http` POSTs it as `application/x-protobuf` to `endpoint` + `/v1/traces` (or to `endpoint` as it is when it ends so), as `OTEL_EXPORTER_OTLP_ENDPOINT` names a collector, with `headers`; an answer that is not a 2xx is `Err(Failed("trace: POST URL answered STATUS"))`. `otlp_grpc` calls `opentelemetry.proto.collector.trace.v1.TraceService/Export` on `address`, over plain TCP (a collector inside a cluster) or TLS, opening a connection for each export so a collector that restarts costs nothing; a status other than OK is `Err(Failed("trace: export to ADDRESS: grpc: ..."))`. Either way a collector's partial success that rejected spans is `Err(Failed("trace: the collector rejected N spans: MESSAGE"))`, and an error on the way says where it was going (`trace: POST URL: ...`), a missing grant staying `Denied`.
 
-**Bounds.** A span keeps 128 attributes and 128 events at most (`max_attributes()`, `max_events()`), as OpenTelemetry's SDKs do, and counts the rest as dropped, which the export says. A tracer keeps `max_pending` ended spans; a span that ends while that many wait is dropped and counted (`dropped()`), so a collector that is down costs that much memory and no more. `flush` sends what is waiting in batches; a batch that fails is dropped, as the SDKs drop one, and its error returned, the spans after it waiting for the next flush.
+**Bounds.** A span keeps 128 attributes, 128 events and 128 links at most (`max_attributes()`, `max_events()`, `max_links()`), as OpenTelemetry's SDKs do, and counts the rest as dropped, which the export says. A tracer keeps `max_pending` ended spans; a span that ends while that many wait is dropped and counted (`dropped()`), so a collector that is down costs that much memory and no more. `flush` sends what is waiting in batches; a batch that fails is dropped, as the SDKs drop one, and its error returned, the spans after it waiting for the next flush.
 
-Left out for now: links between spans; and metrics and logs over OTLP.
+Metrics and logs go to the same collector through `otlp` (below), and `ep.traces()` gives an `otlp` endpoint as a tracer's exporter.
+
+### otlp
+
+A registry's metrics and a Logger's messages sent to an OpenTelemetry collector over OTLP, as `trace` sends spans, over HTTP or gRPC, from one endpoint for all three.
+
+```
+use log
+use metrics
+use otlp
+use trace
+
+fn main(root: Root) {
+    let tr = trace.tracer(root.clock, root.rand, "checkout")
+    let reg = metrics.registry()
+    reg.runtime()
+    let logs = otlp.logs(root.clock)
+    let l = log.to_stderr(root.stderr).json().with_clock(root.clock).tee(logs.sink())
+    let ep = otlp.over_http(root.net, "http://otel-collector:4318")
+    let res = otlp.resource_of(tr)
+    let stop = root.signals.stop_requested()
+    let _ = group g {
+        g.go(|| otlp.metrics(reg, root.clock, res).push_until(ep, stop, |e| root.stderr.print("metrics: {e}")))
+        g.go(|| logs.export_until(ep, res, stop, |e| root.stderr.print("logs: {e}")))
+        g.go(|| tr.export_until(ep.traces(), stop, |e| root.stderr.print("traces: {e}")))
+        // ... the service itself, logging with `l` and `span.logger(l)`
+    }
+}
+```
+
+| Item | Meaning |
+| --- | --- |
+| `over_http(net, endpoint = "http://localhost:4318", headers = []) -> Endpoint` | OTLP over HTTP: each export a POST of protobuf to `endpoint` + `/v1/traces`, `/v1/metrics` or `/v1/logs` |
+| `over_grpc(net, address = "localhost:4317", tls = false, metadata = []) -> Endpoint` | OTLP over gRPC, a connection for each export, as `trace.otlp_grpc` |
+| `endpoint(send: fn(Str, Bytes) -> Result[(), IoError]) -> Endpoint` | one of one's own, given the signal (`traces`, `metrics` or `logs`) and the request's bytes |
+| `ep.traces() -> trace.Exporter`, `grpc_path(signal) -> Str` | the endpoint as a tracer's exporter; the path of a signal's export method |
+| `resource(service, attributes: List[trace.Attr] = []) -> Resource`, `resource_of(tr) -> Resource` | what the metrics and logs are of: `service.name` and more attributes; a tracer's, so all three are filed together |
+| `metrics(reg, clock, res) -> Metrics`, `m.push(ep) -> Result[Int, IoError]`, `m.push_until(ep, stop, failed, every_ms = 60000)`, `m.encode() -> Bytes` | a registry's metrics, counted from now: send every series as it is now and say how many; push every minute until `stop` closes, then once more |
+| `encode_metrics(reg, res, start_ns, now_ns) -> Bytes` | the `ExportMetricsServiceRequest` for the registry at those times |
+| `logs(clock, max_pending = 2048) -> Logs`, `b.sink() -> fn(log.Record)`, `b.logger() -> log.Logger` | a buffer of log records waiting to be sent; the function a Logger hands records to (`tee`, `log.to_records`); a Logger writing only there, with the buffer's clock |
+| `b.flush(ep, res) -> Result[Int, IoError]`, `b.export_until(ep, res, stop, failed, every_ms = 5000)` | send the records waiting, 512 at a time, and say how many; flush every five seconds until `stop` closes, then once more |
+| `b.take(n) -> List[LogData]`, `b.pending()`, `b.dropped()`, `encode_logs(res, records) -> Bytes`, `severity(level) -> Int` | records taken out, for a test; how many wait and were dropped; the `ExportLogsServiceRequest`; a level's severity number |
+
+**Metrics.** Each metric goes as opentelemetry-proto's `metrics/v1` has it, under a scope named `limen.metrics`: a counter as a monotonic cumulative `Sum` (whole numbers as integers), a gauge as a `Gauge`, a histogram as a cumulative `Histogram` with its bounds, its count per bucket, its count and its sum; each series a data point with the label names and values as attributes, counted from when `metrics` was called, and its exemplars, whose `trace_id` and `span_id` labels go as the exemplar's ids and the others as its attributes. Help is the description.
+
+**Logs.** A record goes as `logs/v1`'s `LogRecord` under a scope named `limen.log`: its time (from the Logger's Clock, else none) and the time the buffer got it, its level as a severity (DEBUG 5, INFO 9, WARN 13, ERROR 17) and its name, the message as the body, the fields as attributes (a field given with `int`, `float` or `bool` as an integer, a double or a boolean), and the trace and span ids when the record has `trace_id` and `span_id` fields holding ids, which `span.logger(l)` adds; those two are then not attributes too. A buffer keeps `max_pending` records; one that comes while that many wait is dropped and counted, so a collector that is down costs that much memory and no more. `failed` should log to Stderr, not to the buffer.
+
+**Answers.** As for `trace`: an answer that is not a 2xx, or a status other than OK, is `Err(Failed(...))` saying where it was going; a collector's partial success that rejected some is `Err(Failed("otlp: the collector rejected N data points: MESSAGE"))` (`spans`, `log records`), and a missing grant stays `Denied`. A batch that fails is dropped and its error returned.
 
 ### path
 

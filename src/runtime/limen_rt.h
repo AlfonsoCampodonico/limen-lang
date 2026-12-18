@@ -1485,6 +1485,7 @@ W_RT void w_chan_close(WChan *c, const char *where);
 W_RT int w_chan_shut(WChan *c);
 W_RT void w_ch_wake(WChWait *w);
 W_RT WChan *w_stop_requested(size_t esz);
+W_RT WChan *w_signal_on(WStr *name, size_t esz, const char *where);
 W_RT void w_stop_release(void);
 
 /* ---------- releasing what a panic abandoned ---------- */
@@ -1761,6 +1762,7 @@ W_RT WStr *w_sql_open(const void *const *api, WStr *root, WStr *name, int64_t fl
 W_RT int64_t w_bytes_int(WStr *b, int64_t at, const char *where);
 W_RT double w_bytes_float(WStr *b, int64_t at, const char *where);
 W_RT int64_t w_float_bits(double x);
+W_RT WStr *w_runtime_stats(void);
 W_RT double w_float_from_bits(int64_t n);
 /* ---------- Atomic and Shared ----------
    The shared mutable state tasks may hold besides channels. Both are shared,

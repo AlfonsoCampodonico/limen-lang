@@ -22,7 +22,7 @@ hash = { path = ".", caps = [] }
 csv = { path = ".", caps = [] }
 url = { path = ".", caps = [] }
 flags = { path = ".", caps = [] }
-log = { path = ".", caps = ["stdout", "stderr", "clock"] }
+log = { path = ".", caps = ["stdout", "stderr", "clock", "fs"] }
 path = { path = ".", caps = ["fs"] }
 uuid = { path = ".", caps = ["rand", "clock"] }
 compress = { path = ".", caps = [] }
@@ -44,7 +44,8 @@ bigint = { path = ".", caps = [] }
 decimal = { path = ".", caps = [] }
 shape = { path = ".", caps = [] }
 metrics = { path = ".", caps = ["clock"] }
-trace = { path = ".", caps = ["net", "clock", "rand"] }
+trace = { path = ".", caps = ["net", "clock", "rand", "stdout", "stderr", "fs"] }
+otlp = { path = ".", caps = ["net", "clock", "stdout", "stderr", "fs"] }
 prop = { path = ".", caps = [] }
 
 # Modules whose foreign blocks are part of the standard library's trusted

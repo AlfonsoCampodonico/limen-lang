@@ -1,0 +1,26 @@
+// Refined types: a `Str` that matches a pattern, alone or with a length,
+// checked as a literal, through `from`, and as json decodes it.
+use json
+
+type Name = Str where len 1..=63, matches `[a-z0-9]([-a-z0-9]*[a-z0-9])?`
+type Tag = Str where matches "v[0-9]+"
+
+struct Spec {
+    name: Name,
+    tag: Option[Tag],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let n: Name = "web-1"
+    let t: Tag = "v12"
+    let o: Option[Tag] = Some("v3")
+    out.print("{n} {t} {o}")
+    out.print("{Name.from("Web")} {Name.from("")} {Name.from("ok")} {Tag.from("v1x")}")
+    let s: Result[Spec, Str] = json.decode(`{"name": "-bad", "tag": "v1"}`)
+    out.print("{s}")
+    let s2: Result[Spec, Str] = json.decode(`{"name": "good", "tag": "x"}`)
+    out.print("{s2}")
+    let s3: Result[Spec, Str] = json.decode(`{"name": "good", "tag": "v7"}`)
+    out.print("{s3}")
+}
