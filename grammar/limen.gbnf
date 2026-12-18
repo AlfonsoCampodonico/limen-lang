@@ -40,7 +40,9 @@ bench    ::= "bench" sp1 plainstr sp tparams? block
 tparams  ::= "(" ws (tparam (isep tparam)* (ws ",")?)? ws ")" sp
 # `clock: virtual Clock`: a clock on virtual time
 tparam   ::= param | ident sp ":" sp "virtual" sp1 "Clock"
-fn       ::= "fn" sp1 ident sp bgenerics? sp "(" ws (dparam (isep dparam)* (ws ",")?)? ws ")" (sp "->" sp type)? sp block
+fn       ::= "fn" sp1 ident sp bgenerics? sp "(" ws (dparam (isep dparam)* (ws ",")?)? ws ")" (sp "->" sp type)? contract* (sp block | sp "\n" ws block)
+# `requires c` and `ensures c`, on the signature's line or one a line after it
+contract ::= (sp1 | sp "\n" ws) ("requires" | "ensures") sp1 expr
 # a parameter with a default value, a constant: `sep: Str = ", "`
 # a function marked `@encode` or `@decode`, which is not a method: its first
 # parameter is not `self`

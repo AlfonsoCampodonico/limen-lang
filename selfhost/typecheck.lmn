@@ -1438,6 +1438,39 @@ fn gen_yields_expr(d: Bool, e: ast.Expr, mut acc: List[(ast.Span, Bool)]) {
     }
 }
 
+// A function's contracts only compute (SPEC 4): the conditions of
+// `f$requires` and `f$ensures` (loader.contracts) may not read a parameter
+// that holds a capability, a function or a channel. As src/check.ml's
+// contract_purity.
+fn contract_purity(mut st: env.State, d: ast.FnDecl, s: env.Sig) {
+    if !d.name.ends_with("$requires") && !d.name.ends_with("$ensures") {
+        return
+    }
+    let all = walk.block(d.body)
+    for (p, t) in d.params.zip(s.params) {
+        let what = if !st.subst.caps_in(t, []).is_empty() {
+            "holds a capability"
+        } else if st.subst.has_fn(t) {
+            "holds a function"
+        } else if st.subst.has_chan(t) {
+            "holds a channel, `Atomic` or `Shared`"
+        } else {
+            continue
+        }
+        let used = all.find(|x| match x.desc {
+            EVar(n) => n == p.name,
+            _ => false,
+        })
+        match used {
+            Some(x) => {
+                let name = if p.name.starts_with("old$") { "old(...)" } else { p.name }
+                st.report(diag.error("E0142", x.span, "a contract cannot read `{name}`: its type `{st.show(t)}` {what}, and a condition only computes").note("check what the value is, not what it does: test a plain field of it, or move the check into the body"))
+            },
+            None => {},
+        }
+    }
+}
+
 fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.Sig) {
     st.bounds = cx.fn_cur_bounds.get(d.name) ?? []
     st.kinds = map()
@@ -1466,6 +1499,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
     for (p, t) in d.params.zip(s.params) {
         scope.vars[p.name] = env.Var { ty: t, mutable: p.mutable, span: p.span, kind: KParam }
     }
+    contract_purity(mut st, d, s)
     let mut yields: List[(ast.Span, Bool)] = []
     gen_yields_block(false, d.body, mut yields)
     let gen = if yields.is_empty() {

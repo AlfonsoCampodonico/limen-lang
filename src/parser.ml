@@ -1375,6 +1375,20 @@ let attach st attrs item =
     | IIface i -> IIface { i with if_deprecated = dep_of (apply_attrs st PIface attrs) }
     | IType a -> IType { a with ty_deprecated = dep_of (apply_attrs st PAlias attrs) }
 
+(* A function's contracts, between its signature and its body: `requires
+   c` and `ensures c`, each a condition, any number, in any order. The two
+   words are names everywhere else. *)
+let parse_contracts st =
+  let rec go acc =
+    match cur st with
+    | IDENT (("requires" | "ensures") as w) ->
+      skip st;
+      let c = parse_expr_ns st in
+      go ((w = "ensures", c) :: acc)
+    | _ -> List.rev acc
+  in
+  go []
+
 let parse_item st =
   let t = peek st in
   match t.tok with
@@ -1451,7 +1465,7 @@ let parse_item st =
     (* the generated name cannot be written in source, so tests cannot be called *)
     IFn
       { fn_name = Printf.sprintf "%s#%d" kind !test_count; fn_span = s.span; fn_gen = []; fn_params = params; fn_ret = None;
-        fn_body = body; fn_test = Some name; fn_bench = kind = "bench"; fn_virtual = !virtual_clock; fn_table = table; fn_forall = forall; fn_pub = false; fn_bounds = [];
+        fn_body = body; fn_test = Some name; fn_bench = kind = "bench"; fn_virtual = !virtual_clock; fn_table = table; fn_forall = forall; fn_contracts = []; fn_pub = false; fn_bounds = [];
         fn_foreign = None; fn_deprecated = None; fn_convert = None }
   | KW "fn" ->
     skip st;
@@ -1460,8 +1474,9 @@ let parse_item st =
     need_sym st "(";
     let params = comma_list st ")" (fun st -> parse_param ~defaults:true ~mut_ok:true st) in
     let ret = if accept_sym st "->" then Some (parse_type st) else None in
+    let contracts = parse_contracts st in
     let body = parse_block st in
-    IFn { fn_name = name; fn_span = nsp; fn_gen = gen; fn_params = params; fn_ret = ret; fn_body = body; fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_pub = false; fn_bounds = bounds; fn_foreign = None; fn_deprecated = None; fn_convert = None }
+    IFn { fn_name = name; fn_span = nsp; fn_gen = gen; fn_params = params; fn_ret = ret; fn_body = body; fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_contracts = contracts; fn_pub = false; fn_bounds = bounds; fn_foreign = None; fn_deprecated = None; fn_convert = None }
   | KW "struct" ->
     skip st;
     let name, nsp = expect_ident st in
@@ -1712,7 +1727,7 @@ let parse_foreign st =
       items :=
         IFn
           { fn_name = name; fn_span = nsp; fn_gen = []; fn_params = params; fn_ret = ret; fn_body = body; fn_test = None; fn_bench = false; fn_virtual = false;
-            fn_table = None; fn_forall = []; fn_pub = pub; fn_bounds = []; fn_foreign = Some { flib = lib; fsym = sym; ftrusted = false; fvariadic = !variadic; fblocking = blocking };
+            fn_table = None; fn_forall = []; fn_contracts = []; fn_pub = pub; fn_bounds = []; fn_foreign = Some { flib = lib; fsym = sym; ftrusted = false; fvariadic = !variadic; fblocking = blocking };
             fn_deprecated = None; fn_convert = None }
         :: !items
     end;

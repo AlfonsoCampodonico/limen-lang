@@ -170,6 +170,31 @@ fn swap[A, B](p: Pair[A, B]) -> Pair[B, A] {
 - A struct field can name its key outside Limen, for `json`, `yaml` and `sql` (section 19), with the `@key` attribute: `current_context: Str @key("current-context")`. The conversions read and write the field by its key, and their errors name it ("`current-context` is missing"); everywhere else the field is `current_context`: literals, patterns, field access, printing and `==` use its name. A field without a key is its own key, so two fields with one key, `a: Int @key("b"), b: Int`, are E0124 ("fields `a` and `b` both have the key `b`"). The old form, `current_context: Str as "current-context"` after the type on the field's line, is no longer read: it is E0130, with a fix that rewrites it as `@key`, and `limen fmt --write` rewrites every one in a file (on the next line `as` is a field named `as`).
 - Types can be recursive through an enum, a `List` or a `Map`, which hold their contents indirectly: `struct Node { value: Int, next: Option[Node] }`, `enum Tree { Leaf, Node(Tree, Tree) }`, `struct Dir { files: List[Dir] }`. A struct stores its fields inline, so one that contains itself through structs, tuples or arrays alone would be infinitely large (E0114). There is no `box`: those types are the indirection.
 
+### Contracts
+
+A function can say what it needs and what it promises, between its signature and its body: `requires c` and `ensures c`, each followed by a condition, a `Bool`, one a line, as many as needed, in any order. The body's `{` then goes on a line of its own.
+
+```
+fn clamp(x: Int, lo: Int, hi: Int) -> Int
+    requires lo <= hi
+    ensures lo <= result && result <= hi
+{
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn push_all(mut xs: List[Int], ys: List[Int])
+    ensures xs.len() == old(xs.len()) + ys.len()
+{
+    for y in ys { xs.push(y) }
+}
+```
+
+- A `requires` reads the parameters and is checked when the function is called, before its body. An `ensures` reads the parameters, `result`, the value returned, and `old(e)`, which is `e` as it was on entry; it is checked when the function returns, however it returns. `requires` and `ensures` are words only here, so they stay usable as names.
+- A condition only computes. It may use operators, fields, built-in methods, closures and calls of functions, and read the parameters, but not one that holds a capability, a function or a channel, and it may not use `?`, pass a `mut` place or start tasks (E0142). So a check never acts on the world, and a program that holds its contracts behaves the same without them.
+- Values are copies (section 8), so only a `mut` parameter can differ on return from what it was on entry: `old(e)` must read one, and appears only in an `ensures`, not inside another `old` (E0143). A function with an `ensures` cannot have a parameter named `result` (E0143), and a generator cannot have one (E0144): its values come after the call has returned.
+- A condition that does not hold is a mistake in the program, not an error to handle, so it panics, as `assert` does, and `catch` sees it. The message names the condition and the values it compared: `requires failed: i < xs.len() (i = 5, xs.len() = 3)`. A failed `requires` is reported at the call, which broke it; a failed `ensures` at the function, which did. A condition is checked one `&&` part at a time, left to right, and the message names the part that failed. A call through a function value or an interface checks the `requires` on entry instead, and reports it at the function; so does a call of a function with a `mut` parameter.
+- The checks are always made, in every build. There is no proof assistant: where the compiler can show a `requires` holds from simple facts it drops its check, and otherwise the check stays. The facts are comparisons, between variables, their fields, the lengths of lists, strings, maps and arrays, and integer literals: the `requires` of the function being compiled, the condition of an `if` in its `then` branch, and `lo <= i` and `i < hi` in the body of `for i in lo..<hi`, each until something changes a variable it reads. A condition is shown when each of its `&&` parts is such a comparison and a fact states it, as strongly or more (`i < n` shows `i <= n`), or it compares literals, or says a length is at least 0. So `get(xs, i)` checks nothing inside `for i in 0..<xs.len()` or `if i < xs.len()`, nor when it is `get(xs, 2)` and the `requires` is `i >= 0`. Inside the body, the same facts drop the bounds check of `xs[i]`: `requires 0 <= i && i < xs.len()` makes `xs[i]` read without one.
+
 ### Attributes
 
 An attribute is `@` and a name, with no space between, and its arguments in brackets. On an item it goes before it, on the same line or the lines above (above `pub`). On a struct field or an enum variant it goes after the type, or after the variant and its payload, on that line: an attribute on the next line is the next field's. It may also go before the name, the older place; `limen fmt` moves it. Those before and after are one list, so one given on both sides is E0127.
@@ -2017,6 +2042,9 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0132 | a `@derive` the type cannot have: a field without `==`, an order, a map key's form, a default or a shape (one whose type has a field private to another module included) |
 | E0133 | a `default()` or a `shape.of()` whose type is not known, or has no `@derive(default)` or `@derive(shape)`, or a `shape.of()` of a type with a field private to another module |
 | E0134 | a `yield` where no generator can take it (a function that does not return `Iter[T]`, a closure, a `defer` body, a `group`, after a `defer`), `return value` in a generator, or a generator with a `mut` parameter |
+| E0142 | a contract's condition that does more than compute: it reads a parameter holding a capability, a function or a channel, or uses `?`, a `mut` place or tasks |
+| E0143 | `old(...)` outside an `ensures`, nested, or reading no `mut` parameter; a parameter named `result` in a function with an `ensures` |
+| E0144 | an `ensures` on a generator |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -2091,7 +2119,7 @@ foreign    = "foreign" STRING "{" { { attr } [ "pub" ] [ "blocking" ] "fn" IDENT
 interface  = "interface" IDENT [ generics ] "{" { "fn" IDENT "(" [ "mut" ] "self" { "," fnparam } ")" [ "->" type ] ( "," | NL ) } "}" ;
 test       = "test" STRING [ "(" [ tparams ] ")" ] [ "for" ( IDENT | tuplepat ) "in" "[" expr { "," expr } [ "," ] "]" ] block ;
 bench      = "bench" STRING [ "(" [ params ] ")" ] block ;
-fn         = "fn" IDENT [ bgenerics ] "(" [ fnparams ] ")" [ "->" type ] block ;
+fn         = "fn" IDENT [ bgenerics ] "(" [ fnparams ] ")" [ "->" type ] { ( "requires" | "ensures" ) expr_ns } block ;
 bgenerics  = "[" IDENT [ ":" bound { "+" bound } ] { "," IDENT [ ":" bound { "+" bound } ] } "]" ;
 bound      = IDENT [ "." IDENT ] [ "[" typearg { "," typearg } "]" ] ;   (* an interface, with its arguments *)
 generics   = "[" IDENT { "," IDENT } "]" ;

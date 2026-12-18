@@ -360,6 +360,10 @@ pub struct FnDecl {
     // a property test, `for all (xs: List[Int], n: Int)`: its inputs, which
     // the runner makes up; the loader writes it as a call of `prop.check`
     pub forall: List[Param],
+    // `requires c` (false) and `ensures c` (true) between the signature and
+    // the body, in order (SPEC 4, Contracts); the loader turns them into
+    // functions of their own, so none is left after it
+    pub contracts: List[(Bool, Expr)],
     pub public: Bool,
     pub bounds: List[Bound],
     pub foreign: Option[Foreign],

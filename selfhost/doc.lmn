@@ -161,7 +161,9 @@ fn fn_sig(text: Str, d: ast.FnDecl) -> Str {
         Some(t) => " -> " + slice(text, t.span),
         None => "",
     }
-    pub_kw(d.public) + "fn " + d.name + generics(text, d.generics, d.bounds) + "(" + ps.join(", ") + ")" + ret
+    // its contracts, one a line, as written
+    let contracts = d.contracts.map(|c| (if c.0 { "\n    ensures " } else { "\n    requires " }) + slice(text, c.1.span)).join("")
+    pub_kw(d.public) + "fn " + d.name + generics(text, d.generics, d.bounds) + "(" + ps.join(", ") + ")" + ret + contracts
 }
 
 // An interface method as declared; `mut_self` are the interface's methods

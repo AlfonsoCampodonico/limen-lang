@@ -1,0 +1,18 @@
+fn clamp(x:Int,lo:Int,hi:Int)->Int
+  requires lo<=hi
+        ensures lo <= result&&result <= hi
+{
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn add(mut self: Buf, x: Int) requires x >= 0 {
+    self.items.push(x)
+}
+
+fn get[T](xs: List[T], i: Int) -> T
+    // a comment between clauses
+    requires 0 <= i
+    requires i < xs.len()
+{
+    xs[i]
+}

@@ -148,7 +148,9 @@ let item = function
     ^ gens d.fn_gen d.fn_bounds
     ^ "]("
     ^ String.concat "," (List.map (fun p -> (if p.prm_mut then "mut " else "") ^ p.prm_name ^ ":" ^ ty p.prm_ty ^ match p.prm_default with Some e -> "=" ^ expr e | None -> "") d.fn_params)
-    ^ ")" ^ (match d.fn_ret with Some t -> ty t | None -> "") ^ block d.fn_body
+    ^ ")" ^ (match d.fn_ret with Some t -> ty t | None -> "")
+    ^ String.concat "" (List.map (fun (ens, c) -> (if ens then " ensures " else " requires ") ^ expr c) d.fn_contracts)
+    ^ block d.fn_body
     ^ (match d.fn_convert with Some (k, _) -> " " ^ k | None -> "")
   | IStruct s -> (match s.st_foreign with Some (l, _) -> "foreign " ^ String.escaped l ^ " " | None -> "") ^ "struct " ^ s.st_name ^ "[" ^ gens s.st_gen s.st_bounds ^ "]{" ^ String.concat "," (List.map (fun ((f, fsp, t), own) -> (if pub_field s fsp then "pub " else "") ^ if List.mem f s.st_embeds then "embed " ^ ty t else f ^ ":" ^ ty t ^ (match own with Some (k, _, _) -> " as " ^ String.escaped k | None -> "") ^ num_of f s.st_nums ^ (match List.assoc_opt f s.st_kinds with Some k -> " " ^ k | None -> "") ^ (match List.assoc_opt f s.st_tags with Some (ts, _) -> " tag " ^ String.concat "," (List.map String.escaped ts) | None -> "") ^ dep_of f s.st_field_deprecated) (field_keys s)) ^ (if s.st_grows <> None then ".." else "") ^ "}"
   | IEnum e ->

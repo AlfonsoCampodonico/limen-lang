@@ -866,7 +866,14 @@ let item c (it : item) =
     end
     else add c ("(" ^ String.concat ", " params ^ ")");
     (match d.fn_ret with Some t -> add c (" -> " ^ ty t) | None -> ());
-    add c " ";
+    (* contracts, one a line, and the body's brace on a line of its own *)
+    List.iter
+      (fun (ens, e) ->
+        new_line c 4;
+        add c (if ens then "ensures " else "requires ");
+        head c 4 e)
+      d.fn_contracts;
+    if d.fn_contracts = [] then add c " " else new_line c 0;
     block c 0 d.fn_body;
     trailing c d.fn_body.bspan.hi
   | IStruct s ->

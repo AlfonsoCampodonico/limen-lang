@@ -1484,7 +1484,17 @@ fn fn_item(mut self: F, d: ast.FnDecl) {
         Some(t) => self.add(" -> " + ty(t)),
         None => {},
     }
-    self.add(" ")
+    // contracts, one a line, and the body's brace on a line of its own
+    for c in d.contracts {
+        self.new_line(4)
+        self.add(if c.0 { "ensures " } else { "requires " })
+        self.head(4, c.1)
+    }
+    if d.contracts.is_empty() {
+        self.add(" ")
+    } else {
+        self.new_line(0)
+    }
     self.block(0, d.body)
     self.trailing(d.body.span.hi)
 }

@@ -111,6 +111,7 @@ let item_parts = function
     bounds d.fn_bounds;
     opt (fun (p, e) -> pat p; expr e) d.fn_table;
     List.iter param d.fn_forall;
+    List.iter (fun (_, c) -> expr c) d.fn_contracts;
     block d.fn_body
   | IStruct s ->
     sp s.st_span;

@@ -2068,6 +2068,7 @@ fn parse_test(p: Parser, kind: Str, number: Int) -> Parsed[ast.FnDecl] {
         virtual: params.any(|x| x.virtual),
         table,
         forall,
+        contracts: [],
         public: false,
         bounds: [],
         foreign: None,
@@ -2075,6 +2076,21 @@ fn parse_test(p: Parser, kind: Str, number: Int) -> Parsed[ast.FnDecl] {
         convert: None,
     }
     Ok((d, p))
+}
+
+// A function's contracts, between its signature and its body: `requires
+// c` and `ensures c`, each a condition, any number, in any order. The two
+// words are names everywhere else.
+fn parse_contracts(p: Parser) -> Parsed[List[(Bool, ast.Expr)]] {
+    let mut p = p
+    let mut out: List[(Bool, ast.Expr)] = []
+    while is_ident(p.kind(), "requires") || is_ident(p.kind(), "ensures") {
+        let ensures = is_ident(p.kind(), "ensures")
+        let (c, q) = parse_expr_ns(p.skip())?
+        out.push((ensures, c))
+        p = q
+    }
+    Ok((out, p))
 }
 
 fn is_ident(k: lexer.Kind, s: Str) -> Bool {
@@ -2157,6 +2173,7 @@ fn parse_fn(p: Parser) -> Parsed[ast.Item] {
     let (gs, p) = bounded_generics(p)?
     let (params, p) = comma_list(p.need("(")?, ")", parse_fn_param)?
     let (ret, p) = parse_ret(p)?
+    let (contracts, p) = parse_contracts(p)?
     let (body, p) = parse_block(p)?
     let d = ast.FnDecl {
         name: name.text,
@@ -2170,6 +2187,7 @@ fn parse_fn(p: Parser) -> Parsed[ast.Item] {
         virtual: false,
         table: None,
         forall: [],
+        contracts,
         public: false,
         bounds: bounds(gs),
         foreign: None,
@@ -2491,6 +2509,7 @@ fn foreign_fn(p: Parser, lib: Str, public: Bool, blocking: Bool) -> Parsed[ast.I
         virtual: false,
         table: None,
         forall: [],
+        contracts: [],
         public,
         bounds: [],
         foreign: Some(ast.Foreign { lib, sym, variadic: sig.variadic, trusted: false, blocking }),
