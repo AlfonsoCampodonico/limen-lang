@@ -237,7 +237,10 @@ fn item(i: ast.Item) -> Str {
             foreign + "struct " + s.name + "[" + generics(s.generics, s.bounds) + "]\{" + fields + (if s.grows.is_some() { ".." } else { "" }) + "\}"
         },
         IEnum(e) => "enum " + e.name + "[" + generics(e.generics, e.bounds) + "]\{" + commas(e.variants, |v| v.name + "(" + commas(v.payload, ty) + ")" + maybe(v.num, |n| " field {n.0}") + maybe(v.kind, |k| " " + k) + deprecated(v.deprecated)) + (if e.grows.is_some() { ".." } else { "" }) + "\}",
-        IType(a) => "type " + a.name + "[" + a.generics.join(",") + "]=" + ty(a.body),
+        IType(a) => "type " + a.name + "[" + a.generics.join(",") + "]=" + ty(a.body) + match a.refine {
+            Some(r) => " where " + ast.refine_text(r),
+            None => "",
+        },
     }
 }
 
@@ -448,7 +451,7 @@ fn item_spans(w: Where, i: ast.Item) -> Str {
         IStruct(s) => sp(w, s.span) + bound_spans(w, s.bounds) + all(s.fields, |f| sp(w, f.span) + ty_spans(w, f.ty) + maybe(f.key, |k| sp(w, k.1) + sp(w, k.2)) + maybe(f.num, |n| sp(w, n.1)) + maybe(f.tags, |t| sp(w, t.1)) + maybe(f.deprecated, |d| sp(w, d.1))),
         IEnum(e) => sp(w, e.span) + bound_spans(w, e.bounds) + all(e.variants, |v| sp(w, v.span) + all(v.payload, |x| ty_spans(w, x)) + maybe(v.num, |n| sp(w, n.1)) + maybe(v.deprecated, |d| sp(w, d.1))),
         IIface(f) => sp(w, f.span) + all(f.methods, |m| sp(w, m.span) + all(m.params, |x| param_spans(w, x)) + maybe(m.ret, |x| ty_spans(w, x)) + maybe(ast.default_body(f, m.name), |x| block_spans(w, x))),
-        IType(a) => sp(w, a.span) + ty_spans(w, a.body),
+        IType(a) => sp(w, a.span) + ty_spans(w, a.body) + maybe(a.refine, |r| sp(w, r.span)),
     }
     // an item's `@deprecated` attribute last
     spans + maybe(item_deprecated(i), |d| sp(w, d.1))

@@ -29,7 +29,9 @@ stsep   ::= sp (";" | "\n") ws
 top      ::= use | (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias) | (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum) | (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | test | bench | foreign
 use      ::= "use" sp1 ident ("/" ident)* (sp1 "as" sp1 ident)?
 # another name for a type: `type Pair[T] = (T, T)`
-alias    ::= "type" sp1 ident sp generics? sp "=" sp type
+alias    ::= "type" sp1 ident sp generics? sp "=" sp type (sp "where" sp1 refine)?
+refine   ::= ("len" sp1)? (rbound sp (".." | "..=" sp rbound | "..<" sp rbound) | ("..=" | "..<") sp rbound)
+rbound   ::= ("-" sp)? int
 interface ::= "interface" sp1 ident sp generics? sp "{" ws (imethod (isep imethod)* (ws ",")?)? ws "}"
 imethod  ::= "fn" sp1 ident sp "(" ws ("mut" sp1)? "self" (isep mparam)* (ws ",")? ws ")" (sp "->" sp type)?
 # a parameter that may be `mut`, in an interface method or a foreign function

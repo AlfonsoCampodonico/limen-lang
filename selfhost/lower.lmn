@@ -54,6 +54,11 @@ pub struct Ro {
     pub subst: types.Subst,
     pub ifaces: Map[Str, List[env.IfaceMethod]],
     pub iface_gen: Map[Str, List[Str]],
+    // the refined types, each with its base, which is what code sees:
+    // given to `resolve` after the type parameters
+    pub refined: List[(Str, types.Ty)],
+    // and what each allows
+    pub refines: Map[Str, ast.Refine],
 }
 
 // A `defer` being lowered: its body, the names in scope at the defer, the
@@ -176,11 +181,13 @@ pub fn show(t: types.Ty) -> Str {
     match t {
         TInt => "Int",
         TFloat => "Float",
+        TFloat32 => "Float32",
         TBool => "Bool",
         TStr => "Str",
         TBytes => "Bytes",
         TFixed(sg, n) => types.fixed_name(sg, n),
         TUnit => "()",
+        TRefined(n, _) => n,
         TList(a) => "List[" + show(a) + "]",
         TFn(ps, r) => "fn(" + show_all(ps) + ") -> " + show(r),
         TNamed(n, args) if ast.is_tuple_name(n) => "(" + show_all(args) + ")",
@@ -189,6 +196,7 @@ pub fn show(t: types.Ty) -> Str {
         TCap(c) => c,
         TGroup(a) => "Group[" + show(a) + "]",
         TArray(a, n) => "Array[" + show(a) + ", " + show(n) + "]",
+        TSimd(a, n) => "Simd[" + show(a) + ", {n}]",
         TLen(n) => "{n}",
         TChan(a) => "Chan[" + show(a) + "]",
         TAtomic => "Atomic",
@@ -320,7 +328,7 @@ fn term(self: Lx, env: List[(Str, ast.Expr)], e: ast.Expr) -> Option[Term] {
         },
         EField(r, name, _) => self.term(env, r).map(|t| TmField(t, name)),
         EMethod(r, "len", _, []) => match self.ro.subst.repr(self.ro.types.get(r.id) ?? TErr) {
-            TList(_) | TStr | TBytes | TMap(..) | TArray(..) => self.term(env, r).map(|t| TmLen(t)),
+            TList(_) | TStr | TBytes | TMap(..) | TArray(..) | TRefined(_, TStr) => self.term(env, r).map(|t| TmLen(t)),
             _ => None,
         },
         _ => None,
@@ -395,6 +403,25 @@ fn holds(self: Lx, facts: List[Fact], env: List[(Str, ast.Expr)], c: ast.Expr) -
 
 // The conditions of a function `f$requires` (loader.contracts writes each
 // part as `if !(c) { return ... }`).
+// What a parameter's refined type says of it: its value, or its length,
+// in the range.
+fn param_facts(refines: Map[Str, ast.Refine], p: ast.Param) -> List[Fact] {
+    if let TyName(n, args) = p.ty.desc && args.is_empty() {
+        if let Some(r) = refines.get(n) {
+            let t = if r.len { TmLen(TmVar(p.name)) } else { TmVar(p.name) }
+            let mut out: List[Fact] = []
+            if let Some(l) = r.lo && l != min_int() {
+                out.push(Fact { pos: None, neg: Some(t), k: -l })
+            }
+            if let Some(h) = r.hi {
+                out.push(Fact { pos: Some(t), neg: None, k: h })
+            }
+            return out
+        }
+    }
+    []
+}
+
 fn requires_conds(d: ast.FnDecl) -> List[ast.Expr] {
     d.body.stmts.flat_map(|s| match s.desc {
         SExpr(x) => match x.desc {
@@ -556,6 +583,10 @@ pub fn resolve(env: List[(Str, types.Ty)], te: ast.TyExpr) -> types.Ty {
             TyName(g, _) => TArray(resolve(env, elt), assoc(g) ?? TUnit),
             _ => TUnit,
         },
+        TyName("Simd", [elt, size]) if is_int_size(size) => match size.desc {
+            TyInt(n) => TSimd(resolve(env, elt), n),
+            _ => TUnit,
+        },
         TyName("dyn", [target]) if is_named(target) => match target.desc {
             TyName(i, args) => TDyn(i, args.map(|a| resolve(env, a))),
             _ => TUnit,
@@ -565,6 +596,7 @@ pub fn resolve(env: List[(Str, types.Ty)], te: ast.TyExpr) -> types.Ty {
             match (n, a) {
                 ("Int", _) => TInt,
                 ("Float", _) => TFloat,
+                ("Float32", _) => TFloat32,
                 ("Bool", _) => TBool,
                 ("Str", _) => TStr,
                 ("Bytes", _) => TBytes,
@@ -596,6 +628,13 @@ fn is_len(env: List[(Str, types.Ty)], size: ast.TyExpr) -> Bool {
     }
 }
 
+fn is_int_size(size: ast.TyExpr) -> Bool {
+    match size.desc {
+        TyInt(_) => true,
+        _ => false,
+    }
+}
+
 fn is_named(te: ast.TyExpr) -> Bool {
     match te.desc {
         TyName(..) => true,
@@ -609,7 +648,7 @@ pub fn field_types(ro: Ro, t: types.Ty) -> List[(Str, types.Ty)] {
         TNamed(n, args) => {
             let s = ro.structs[n]
             let env = s.generics.zip(args)
-            s.fields.map(|f| (f.name, resolve(env, f.ty)))
+            s.fields.map(|f| (f.name, resolve(env + ro.refined, f.ty)))
         },
         _ => panic("field_types"),
     }
@@ -621,7 +660,7 @@ pub fn variants(ro: Ro, t: types.Ty) -> List[(Str, List[types.Ty])] {
         TNamed(n, args) => {
             let e = ro.enums[n]
             let env = e.generics.zip(args)
-            e.variants.map(|v| (v.name, v.payload.map(|p| resolve(env, p))))
+            e.variants.map(|v| (v.name, v.payload.map(|p| resolve(env + ro.refined, p))))
         },
         _ => panic("variants"),
     }
@@ -815,6 +854,8 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
     let sp = e.span
     match e.desc {
         EInt(n) => AInt(n),
+        // a Float32 literal: a variable of that type, so C rounds it once
+        EFloat(x) if ty == TFloat32 => self.tmp(TFloat32, Use(AFloat(x))),
         EFloat(x) => AFloat(x),
         EBool(b) => ABool(b),
         EUnit => AUnit,
@@ -891,6 +932,12 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
         EBin(op, a, b) => {
             let x = self.lower_arg(a, [b])
             let y = self.lower(b)
+            // `v * 2.0`: the scalar goes in every lane first
+            let y = match (self.tyof(a), self.tyof(b)) {
+                (TSimd(..), TSimd(..)) => y,
+                (TSimd(l, n), _) => self.tmp(TSimd(l, n), Prim("simd_splat", TSimd(l, n), [y], sp)),
+                _ => y,
+            }
             self.tmp(ty, Bin(op, self.tyof(a), x, y, sp))
         },
         EUn(Neg, a) => {
@@ -907,6 +954,7 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
             match self.tyof(a) {
                 TFixed(true, n) => self.tmp(TFixed(true, n), Bin(BitXor, TFixed(true, n), x, AInt(-1), sp)),
                 TFixed(false, n) => self.tmp(TFixed(false, n), Bin(BitXor, TFixed(false, n), x, AInt(if n == 64 { -1 } else { (1 << n) - 1 }), sp)),
+                TSimd(l, n) => self.tmp(TSimd(l, n), Prim("simd_bitnot", TSimd(l, n), [x], sp)),
                 _ => self.tmp(TInt, Bin(BitXor, TInt, x, AInt(-1), sp)),
             }
         },
@@ -1159,6 +1207,8 @@ fn panic_block(mut self: Lx, msg: ir.Atom, sp: ast.Span) -> List[ir.Stmt] {
 fn lower_call(mut self: Lx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr], ty: types.Ty) -> ir.Atom {
     let sp = e.span
     match callee.desc {
+        // a refined value is its base
+        EVar("#refine") => self.lower(args[0]),
         EVar(n) => {
             let no_local = self.not_local(n)
             if no_local && !self.ro.fns.contains(n) {
@@ -1214,6 +1264,14 @@ fn lower_call(mut self: Lx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr],
                     "bytes_of" => {
                         let xs = self.lower_args(args)
                         return self.tmp(ty, Prim("bytes_of", TBytes, xs, sp))
+                    },
+                    "splat" => {
+                        let x = self.lower(args[0])
+                        return self.tmp(ty, Prim("simd_splat", ty, [x], sp))
+                    },
+                    "simd" => {
+                        let x = self.lower(args[0])
+                        return self.tmp(ty, Prim("simd_from_array", ty, [x], sp))
                     },
                     "map" => {
                         let xs = self.lower_args(args)
@@ -1629,7 +1687,7 @@ fn method_fn(mut self: Lx, t: types.Ty, m: Str, ps: List[types.Ty]) -> Str {
         TMut(a) => a,
         _ => p,
     })
-    self.instance(key, derive_targs(d, [t] + plain))
+    self.instance(key, derive_targs(d, [t] + plain, self.ro.refined))
 }
 
 fn lower_try(mut self: Lx, x: ast.Expr, context: Option[ast.Expr]) -> ir.Atom {
@@ -2081,8 +2139,8 @@ fn or_chain(mut self: Lx, a: ir.Atom, t: types.Ty, branches: List[(ast.Pat, List
 
 // The type arguments of generic function `d` called with arguments of the
 // given concrete types.
-fn derive_targs(d: ast.FnDecl, act: List[types.Ty]) -> List[(Str, types.Ty)] {
-    let genv = d.generics.map(|g| (g, TParam(g)))
+fn derive_targs(d: ast.FnDecl, act: List[types.Ty], refined: List[(Str, types.Ty)]) -> List[(Str, types.Ty)] {
+    let genv = d.generics.map(|g| (g, TParam(g))) + refined
     let decl = d.params.map(|p| resolve(genv, p.ty))
     let found = if decl.len() == act.len() { match_all(decl, act, []) } else { [] }
     d.generics.map(|g| (g, found.find(|p| p.0 == g).map(|p| p.1) ?? TUnit))
@@ -2154,7 +2212,7 @@ fn lower_method(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args: List
             let env = self.inst_of(e)
             // reached through an interface bound, the checker only knew a
             // type parameter: read the instantiation off the actual types
-            let targs = if d.generics.all(|g| env.any(|p| p.0 == g)) { env } else { derive_targs(d, ([recv] + args).map(|x| self.tyof(x))) }
+            let targs = if d.generics.all(|g| env.any(|p| p.0 == g)) { env } else { derive_targs(d, ([recv] + args).map(|x| self.tyof(x)), self.ro.refined) }
             return self.checked_call(key, targs, [recv] + args, e.span, ty)
         },
         _ => {},
@@ -2221,10 +2279,12 @@ fn lower_method(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args: List
                 TFixed(_, _) => "fixed_",
                 TInt => "int_",
                 TFloat => "float_",
+                TFloat32 => "float32_",
                 TBool => "bool_",
                 TList(_) => "list_",
                 TMap(..) => "map_",
                 TArray(..) => "array_",
+                TSimd(..) => "simd_",
                 TChan(_) => "chan_",
                 TAtomic => "atomic_",
                 TShared(_) => "shared_",
@@ -2801,14 +2861,14 @@ fn lower_fn(mut self: Lx, job: Job) -> ir.Fn {
     let d = job.decl
     let env = job.targs
     let ret = match d.ret {
-        Some(te) => resolve(env, te),
+        Some(te) => resolve(env + self.ro.refined, te),
         None => TUnit,
     }
     self.cur = new_frame(env, ret)
     self.parents = []
     let mut params: List[ir.Var] = []
     for p in d.params {
-        let v = self.fresh_var(p.name, resolve(env, p.ty))
+        let v = self.fresh_var(p.name, resolve(env + self.ro.refined, p.ty))
         let v = { v with by_ref: p.mutable }
         self.bind(p.name, v)
         params.push(v)
@@ -2822,10 +2882,12 @@ fn lower_fn(mut self: Lx, job: Job) -> ir.Fn {
     } else {
         None
     }
+    // and its parameters' refined types
+    self.cur.facts = d.params.flat_map(|p| param_facts(self.ro.refines, p))
     match owner {
         Some(b) => match self.ro.fns.get(b + "$requires") {
             Some(rd) => {
-                self.cur.facts = requires_conds(rd).flat_map(|c| self.facts_of([], c))
+                self.cur.facts = self.cur.facts + requires_conds(rd).flat_map(|c| self.facts_of([], c))
             },
             None => {},
         },
@@ -2847,6 +2909,8 @@ pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item]
     let mut enums: Map[Str, ast.EnumDecl] = map()
     let mut owners: Map[Str, Int] = map()
     let mut first_owner: Map[Str, Str] = map()
+    let mut refined: List[(Str, types.Ty)] = []
+    let mut refines: Map[Str, ast.Refine] = map()
     for i in checked_prelude + user_items {
         match i {
             IFn(d) => {
@@ -2862,7 +2926,14 @@ pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item]
                     first_owner[v.name] = e.name
                 }
             },
-            IIface(_) | IType(_) => {},
+            IType(a) => match a.refine {
+                Some(_) => {
+                    refined.push((a.name, resolve([], a.body)))
+                    refines[a.name] = a.refine ?? panic("refine")
+                },
+                None => {},
+            },
+            IIface(_) => {},
         }
     }
     let mut ctors: Map[Str, Str] = map()
@@ -2871,7 +2942,7 @@ pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item]
             ctors[v] = first_owner[v]
         }
     }
-    let ro = Ro { lines, profile, fns, structs, enums, ctors, types: st.types, insts: st.insts, defaults: st.defaults, nested: st.nested, subst: st.subst, ifaces: cx.ifaces, iface_gen: cx.iface_gen }
+    let ro = Ro { lines, profile, fns, structs, enums, ctors, types: st.types, insts: st.insts, defaults: st.defaults, nested: st.nested, subst: st.subst, ifaces: cx.ifaces, iface_gen: cx.iface_gen, refined, refines }
     let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", used: map(), vars: 0, guards: 0, cur: new_frame([], TUnit), parents: [], pure_fns: [] }
     let field = |p: ast.Param| match p.ty.desc {
         TyName("Fs", _) => "fs",
@@ -2934,7 +3005,7 @@ pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item]
     }
     let main_ret = match main_decl {
         Some(d) => match d.ret {
-            Some(te) => resolve([], te),
+            Some(te) => resolve(lx.ro.refined, te),
             None => TUnit,
         },
         None => TUnit,

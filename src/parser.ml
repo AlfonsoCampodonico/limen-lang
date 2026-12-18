@@ -481,6 +481,17 @@ and parse_primary st ns =
   | STR parts ->
     skip st;
     mk (EStr (List.map (str_part st) parts)) sp
+  | IDENT name when (match next st with STR _ -> (span st.toks (st.pos + 1)).lo = sp.hi | _ -> false) ->
+    (* a tagged string, `sql"... {id}"`: a call of the tag with the text
+       and the values, as `sql(lit.template$())`; the checker makes the
+       argument a `Template` (check.ml, fill_template), and the loader
+       calls a module's `tag` when the name is a module's *)
+    skip st;
+    let ssp = cur_span st in
+    let parts = match cur st with STR p -> p | _ -> [] in
+    skip st;
+    let lit = mk (EStr (List.map (str_part st) parts)) ssp in
+    mk (ECall (mk (EVar name) sp, [ mk (EMethod (lit, "template$", ssp, [])) ssp ])) (merge sp ssp)
   | IDENT name ->
     skip st;
     if (not ns) && is_upper name && is_sym st "{" then parse_struct_lit st name sp
@@ -558,12 +569,23 @@ and parse_primary st ns =
 
 and str_part st = function
   | Lit s -> SPLit s
-  | Interp (src, off) ->
-    let toks = Lexer.lex ~base:off st.file src in
+  | Interp (src, off) -> (
+    (* `{total:.2}`: the code, then a format spec (src/fmtspec.ml) *)
+    let code, spec = match Fmtspec.split src with Some (c, s) -> (c, Some s) | None -> (src, None) in
+    if spec <> None && String.trim code = "" then
+      raise (Diag.Fatal (Diag.make "E0007" { Span.file = st.file; lo = off; hi = off + String.length code } "empty interpolation before the format spec"));
+    let toks = Lexer.lex ~base:off st.file code in
     let sub = { toks; pos = 0; file = st.file; depth = st.depth; src = st.src } in
     let e = parse_expr sub in
-    if cur sub <> EOF then fail (peek sub) "`}` to close the interpolation";
-    SPExpr e
+    if cur sub <> EOF then fail (peek sub) (if spec = None then "`}` to close the interpolation" else "`:` and a format spec, or `}`");
+    match spec with
+    | None -> SPExpr e
+    | Some (text, at) ->
+      let ssp = { Span.file = st.file; lo = off + at; hi = off + at + String.length text } in
+      (match Fmtspec.parse text with
+       | Ok _ -> ()
+       | Error msg -> raise (Diag.Fatal (Diag.make "E0150" ssp msg ~notes:[ Fmtspec.forms ])));
+      SPExpr (mk (EMethod (e, "fmt$", ssp, [ mk (EStr [ SPLit text ]) ssp ])) (Span.merge e.espan ssp)))
 
 (* At a `{`: is this `{ base with field: ... }` rather than a block? It is
    when `with` follows the base on the first line, outside any brackets, and
@@ -1389,6 +1411,37 @@ let parse_contracts st =
   in
   go []
 
+(* A refinement after `where`: `1..=65535`, `0..`, `..<10`, `-5..=5`, or
+   `len` and such a range. The ends are integer literals; at least one is
+   written. *)
+let parse_refine st =
+  let start = cur_span st in
+  let len = match cur st with IDENT "len" -> skip st; true | _ -> false in
+  let bound () =
+    let neg = accept_sym st "-" in
+    match cur st with
+    | INT n -> skip st; Some (if neg then Int64.neg n else n)
+    | _ when neg -> fail (peek st) "an integer"
+    | _ -> None
+  in
+  let lo = bound () in
+  let hi, incl =
+    if is_sym st "..<" then (skip st; match bound () with Some h -> (Some (Int64.sub h 1L), false) | None -> fail (peek st) "the end of the range after `..<`")
+    else if is_sym st ".." then begin
+      let dots = cur_span st in
+      skip st;
+      if is_sym st "=" && (cur_span st).lo = dots.hi then begin
+        skip st;
+        match bound () with Some h -> (Some h, true) | None -> fail (peek st) "the end of the range after `..=`"
+      end
+      else (None, true)
+    end
+    else fail (peek st) "a range, `1..=65535`, `0..` or `..<10`"
+  in
+  let last = span st.toks (st.pos - 1) in
+  if lo = None && hi = None then raise (Diag.Fatal (Diag.make "E0003" (merge start last) "a refinement's range needs at least one end: `0..` or `..=100`"));
+  { rf_len = len; rf_lo = lo; rf_hi = hi; rf_incl = incl; rf_span = merge start last }
+
 let parse_item st =
   let t = peek st in
   match t.tok with
@@ -1636,7 +1689,9 @@ let parse_item st =
     let name, nsp = expect_ident st in
     let gen = parse_generics st in
     need_sym st "=";
-    IType { ty_name = name; ty_span = nsp; ty_gen = gen; ty_body = parse_type st; ty_pub = false; ty_deprecated = None }
+    let body = parse_type st in
+    let where_ = match cur st with IDENT "where" -> skip st; Some (parse_refine st) | _ -> None in
+    IType { ty_name = name; ty_span = nsp; ty_gen = gen; ty_body = body; ty_pub = false; ty_deprecated = None; ty_where = where_ }
   | _ -> fail t "an item (`fn`, `struct`, `enum`, `interface` or `type`)"
 
 (* `foreign "lib" { fn name(p: T, ...) -> R  ... }`: C functions from library

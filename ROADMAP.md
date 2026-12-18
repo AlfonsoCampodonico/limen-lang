@@ -454,26 +454,28 @@ book and SPEC.md describe 1.0 exactly.
 The syntax and the meaning of types are fixed by the promise, so these are
 decided, and built, before it, though none breaks a program written today:
 
-- Range and refinement types: `Int where 1..=65535` for a port, a
-  replica count that is never negative, a `Str` that matches a pattern,
-  checked where a value comes in (a literal at compile time, `json`,
-  `yaml`, `toml` and flags at run time) and trusted after. Ada and Liquid
-  Haskell have them; few languages for services do, and configuration is
-  where they pay. In 1.0 because the standard library would use them in
-  its own signatures (ports, sizes, timeouts), which after 1.0 would
-  break callers. Decide first: how far the checker reasons about them
-  (literals and comparisons only, or arithmetic too), and whether a
-  failed check is an error value or a panic.
-- Formatting inside interpolation: `"{total:.2}"`, `"{n:>8}"`,
-  `"{id:x}"`, the specs the `format` module's functions give today. In
-  1.0 because it fixes what `:` means inside a string's braces.
-- Tagged strings: a string literal handed to a function in pieces, the
-  text apart from the values, as JavaScript's tagged templates do, so
+- Range and refinement types (done for integers and `Str` lengths):
+  `type Port = Int where 1..=65535` is a type of its own, a literal is
+  checked at compile time (E0140), any other value through
+  `Port.from(n) -> Result[Port, Str]`, and `json`, `yaml` and `toml`
+  check what they decode. A failed check is an error value, never a
+  panic; the checker does not reason about arithmetic or narrow after an
+  `if` (SPEC.md section 4). Still open: `Str` patterns, methods on a
+  refined type, `@derive(shape)` of a struct holding one, command-line
+  flags, and the standard library's own signatures (ports, sizes,
+  timeouts), which is why this is in 1.0.
+- Formatting inside interpolation (done): `"{total:.2}"`, `"{n:>8}"`,
+  `"{id:x}"`, `"{n:,}"`, `"{r:.1%}"`, checked against the value's type at
+  compile time (E0150). In 1.0 because it fixes what `:` means inside a
+  string's braces. Not yet: widths from a variable, scientific notation.
+- Tagged strings (done): a string literal handed to a function in pieces,
+  the text apart from the values, as JavaScript's tagged templates do, so
   `sql"select * from users where id = {id}"` makes a statement with a
-  parameter and `html"<p>{name}</p>"` escapes `name`. Injection then
-  cannot be written by accident. In 1.0 because it takes a name before a
-  string as syntax, and `sql` and `http` would change their functions to
-  take one.
+  parameter and `html"<p>{name}</p>"` escapes `name` (the new `html`
+  module). The `sql` functions take only a `sql.Query`, from a tagged
+  string or from `sql.raw(text, params)` for SQL built at run time, so
+  injection cannot be written by accident. Not yet: the same for
+  `postgres`, which still takes the text and its parameters.
 
 ## Less to write, and what a service needs
 
@@ -515,7 +517,8 @@ of it breaks code, so it can land in a 1.x.
   `shape.Again("Tree")`, and its conversions make the shape again per
   level, so `Tree`, `Json` and `Dir`/`File` through each other all
   derive it (one that holds itself with other type arguments,
-  `Nested[List[T]]`, is E0132). A library's own words on a field are
+  `N[T]` holding `N[Int]`, is E0132; one whose arguments grow,
+  `Nested[List[T]]`, is E0117 for every type, derived or not). A library's own words on a field are
   `@tag("table.skip", "table.width=12")`, plain strings the compiler
   gives no meaning, carried in `shape.Field.tags` and read with
   `shape.tag(f, "table.width")`. Macros are not done: derive and
@@ -696,9 +699,9 @@ of it breaks code, so it can land in a 1.x.
   catchable panic naming the values (`requires failed: i < xs.len() (i =
   5, xs.len() = 3)`) at the caller's line or the function's; a direct
   call drops its `requires` check when an enclosing `if`, a `for i in
-  a..<b` or the caller's own `requires` shows it, and a `requires` drops
-  the bounds checks it covers in the body. Not yet: facts from refinement
-  types, and contracts on interface methods and foreign functions.
+  a..<b`, the caller's own `requires` or a parameter's refined type shows
+  it, and a `requires` drops the bounds checks it covers in the body. Not
+  yet: contracts on interface methods and foreign functions.
 - A quick build and a strict one. `limen build --dev` and `run` skip
   the checks that only find mistakes and change nothing in the program
   (contracts the compiler would try to show, `limen lint`, the
@@ -737,7 +740,12 @@ of it breaks code, so it can land in a 1.x.
   this needs a way to keep a value made in an arena from outliving it.
 - SIMD: vector types of fixed width (`Vec[Float32, 8]`), with the
   arithmetic on them compiled to the machine's vector instructions, as
-  Zig's `@Vector` does, for hashing, parsing and compression.
+  Zig's `@Vector` does, for hashing, parsing and compression. Done:
+  `Simd[T, N]` with the operators lane by lane, masks, `choose` and
+  reductions, and a `Float32` type for its lanes (SPEC.md sections 3, 5
+  and 11). Still to come: loads from and stores to `Bytes` and lists,
+  shuffles, conversions between lane types, a length generic over `N`,
+  and `Float32` and `Simd` in `@derive(shape)` and so in the codecs.
 - Builds without the runtime: no heap, no fibers and no poller, for
   microcontrollers, with volatile reads and writes of device registers
   and inline assembly. Rust's `no_std` is the model. Last, because it

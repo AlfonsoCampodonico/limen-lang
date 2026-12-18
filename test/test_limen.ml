@@ -653,7 +653,7 @@ let () =
   out "closures-in-tuples"
     "fn pick() -> List[(Str, fn(Int) -> Int)] {\n    [(\"inc\", |x| x + 1), (\"neg\", |x| -x)]\n}\n\nfn main(root: Root) {\n    let t: (Str, fn(Str) -> Int) = (\"len\", |s| s.len())\n    for (n, f) in pick() {\n        root.stdout.print(\"{n} {f(t.1(\"ab\"))}\")\n    }\n}\n"
     "inc 3\nneg -2\n";
-  out "sql-rows" "use sql\n\nstruct Todo {\n    id: Int,\n    title: Str,\n    done: Bool,\n    note: Option[Str],\n    score: Float,\n}\n\nfn main(root: Root) -> Result[(), IoError] {\n    let db = sql.memory()?\n    db.exec(\"CREATE TABLE todos (id INTEGER PRIMARY KEY, title TEXT, done INTEGER, note TEXT, score REAL)\", [])?\n    let t = Todo { id: 1, title: \"write\", done: false, note: None, score: 2.5 }\n    db.exec(\"INSERT INTO todos VALUES (?, ?, ?, ?, ?)\", sql.values(t))?\n    db.exec(\"INSERT INTO todos VALUES (?, ?, ?, ?, ?)\", sql.values(Todo { id: 2, title: \"ship\", done: true, note: Some(\"soon\"), score: 3.0 }))?\n    let all: List[Todo] = db.all(\"SELECT * FROM todos ORDER BY id\", [])?\n    for x in all {\n        root.stdout.print(\"{x.id} {x.title} {x.done} {x.note ?? \"-\"} {x.score}\")\n    }\n    let one: Option[Todo] = db.one(\"SELECT * FROM todos WHERE id = ?\", [sql.Int(2)])?\n    root.stdout.print(\"{one.map(|t| t.title) ?? \"none\"}\")\n    let none: Option[Todo] = db.one(\"SELECT * FROM todos WHERE id = 9\", [])?\n    root.stdout.print(\"{none.is_none()}\")\n    for row in db.query(\"SELECT * FROM todos\", [])? {\n        let t: Todo = sql.decode(row)?\n        root.stdout.print(t.title)\n    }\n    let bad: Result[List[Todo], IoError] = db.all(\"SELECT id, title FROM todos\", [])\n    root.stdout.print(\"{bad}\")\n    let nul: Result[List[Todo], IoError] = db.all(\"SELECT id, NULL AS title, done, note, score FROM todos\", [])\n    root.stdout.print(\"{nul}\")\n    let wrong: Result[List[Todo], IoError] = db.all(\"SELECT id, title, 'x' AS done, note, score FROM todos\", [])\n    root.stdout.print(\"{wrong}\")\n    Ok(())\n}\n"
+  out "sql-rows" "use sql\n\nstruct Todo {\n    id: Int,\n    title: Str,\n    done: Bool,\n    note: Option[Str],\n    score: Float,\n}\n\nfn main(root: Root) -> Result[(), IoError] {\n    let db = sql.memory()?\n    db.exec(sql\"CREATE TABLE todos (id INTEGER PRIMARY KEY, title TEXT, done INTEGER, note TEXT, score REAL)\")?\n    let t = Todo { id: 1, title: \"write\", done: false, note: None, score: 2.5 }\n    db.exec(sql.raw(\"INSERT INTO todos VALUES (?, ?, ?, ?, ?)\", sql.values(t)))?\n    db.exec(sql.raw(\"INSERT INTO todos VALUES (?, ?, ?, ?, ?)\", sql.values(Todo { id: 2, title: \"ship\", done: true, note: Some(\"soon\"), score: 3.0 })))?\n    let all: List[Todo] = db.all(sql\"SELECT * FROM todos ORDER BY id\")?\n    for x in all {\n        root.stdout.print(\"{x.id} {x.title} {x.done} {x.note ?? \"-\"} {x.score}\")\n    }\n    let one: Option[Todo] = db.one(sql\"SELECT * FROM todos WHERE id = {2}\")?\n    root.stdout.print(\"{one.map(|t| t.title) ?? \"none\"}\")\n    let none: Option[Todo] = db.one(sql\"SELECT * FROM todos WHERE id = 9\")?\n    root.stdout.print(\"{none.is_none()}\")\n    for row in db.query(sql\"SELECT * FROM todos\")? {\n        let t: Todo = sql.decode(row)?\n        root.stdout.print(t.title)\n    }\n    let bad: Result[List[Todo], IoError] = db.all(sql\"SELECT id, title FROM todos\")\n    root.stdout.print(\"{bad}\")\n    let nul: Result[List[Todo], IoError] = db.all(sql\"SELECT id, NULL AS title, done, note, score FROM todos\")\n    root.stdout.print(\"{nul}\")\n    let wrong: Result[List[Todo], IoError] = db.all(sql\"SELECT id, title, 'x' AS done, note, score FROM todos\")\n    root.stdout.print(\"{wrong}\")\n    Ok(())\n}\n"
     "1 write false - 2.5\n2 ship true soon 3.0\nship\ntrue\nwrite\nship\nErr(Failed(\"sql: no column `done` for `Todo.done`; the row has id, title\"))\nErr(Failed(\"sql: column `title` is NULL, but `Todo.title` is not an Option\"))\nErr(Failed(\"sql: column `done` holds text, but `Todo.done` is a `Bool` (stored as 0 or 1)\"))\n";
   (* the fixed-size integers in json, yaml, protobuf and sql: numbers, refused
      out of range; a UInt64 past the largest Int is a Float in json and yaml *)
@@ -753,20 +753,20 @@ struct R {
 
 fn main(root: Root) -> Result[(), IoError] {
     let db = sql.memory()?
-    db.exec("CREATE TABLE r (a INTEGER, b INTEGER, c INTEGER, d INTEGER, e INTEGER)", [])?
-    db.exec("INSERT INTO r VALUES (?, ?, ?, ?, ?)", sql.values(R { a: -128, b: 65535, c: -2147483648, d: (-1).to_uint64(), e: None }))?
-    let all: List[R] = db.all("SELECT * FROM r", [])?
+    db.exec(sql"CREATE TABLE r (a INTEGER, b INTEGER, c INTEGER, d INTEGER, e INTEGER)")?
+    db.exec(sql.raw("INSERT INTO r VALUES (?, ?, ?, ?, ?)", sql.values(R { a: -128, b: 65535, c: -2147483648, d: (-1).to_uint64(), e: None })))?
+    let all: List[R] = db.all(sql"SELECT * FROM r")?
     for x in all {
         root.stdout.print("{x.a} {x.b} {x.c} {x.d} {x.e}")
     }
-    let bad: Result[List[R], IoError] = db.all("SELECT 128 AS a, b, c, d, e FROM r", [])
+    let bad: Result[List[R], IoError] = db.all(sql"SELECT 128 AS a, b, c, d, e FROM r")
     root.stdout.print("{bad}")
-    let bad2: Result[List[R], IoError] = db.all("SELECT a, b, c, d, 'x' AS e FROM r", [])
+    let bad2: Result[List[R], IoError] = db.all(sql"SELECT a, b, c, d, 'x' AS e FROM r")
     root.stdout.print("{bad2}")
     Ok(())
 }
 |} "-128 65535 -2147483648 18446744073709551615 None\nErr(Failed(\"sql: column `a` holds 128, but `R.a` is an `Int8`, from -128 to 127\"))\nErr(Failed(\"sql: column `e` holds text, but `R.e` is a `UInt8`\"))\n";
-  errs "sql-rows-generic" "use sql\n\nfn get[T](db: sql.Db) -> Result[List[T], IoError] {\n    db.all(\"SELECT 1\", [])\n}\n\nfn main(root: Root) {}\n" [ "E0212" ];
+  errs "sql-rows-generic" "use sql\n\nfn get[T](db: sql.Db) -> Result[List[T], IoError] {\n    db.all(sql\"SELECT 1\")\n}\n\nfn main(root: Root) {}\n" [ "E0212" ];
   errs "sql-rows-not-struct" "use sql\n\nfn get(r: sql.Row) -> Result[(Int, Str), IoError] {\n    sql.decode(r)\n}\n\nfn main(root: Root) {}\n" [ "E0212" ];
   out "arith" (main_wrap "    out.print(\"{1 + 2 * 3} {7 / 2} {7 % 3} {2.5 * 2.0} {-(4)}\")") "7 3 1 5.0 -4\n";
   out "strings"
@@ -1516,6 +1516,190 @@ fn main(root: Root) {
   says "int-too-big" "fn main(root: Root) {\n    let a: Int8 = 128\n}\n" "E0201" "128 does not fit in an `Int8`, which holds -128 to 127";
   says "int-too-small" "fn main(root: Root) {\n    let a: Int16 = -32769\n}\n" "E0201" "-32769 does not fit in an `Int16`, which holds -32768 to 32767";
   out "int-edges" "fn main(root: Root) {\n    let a: Int32 = -2147483648\n    let b: Int16 = -32768\n    let c: Int8 = -128\n    root.stdout.print(\"{a} {b} {c}\")\n}\n" "-2147483648 -32768 -128\n";
+  (* ---------- format specs in interpolation ---------- *)
+  out "format-specs" {|fn main(root: Root) {
+    let n = 42
+    let x = -1234567.891
+    let b: UInt8 = 200
+    let f: Float32 = 2.5
+    root.stdout.print("[{3.14159:.2}] [{n:>6}] [{n:<6}] [{n:^6}] [{"ab":*^6}] [{n:x}] [{255:X}] [{n:08b}] [{n:o}]")
+    root.stdout.print("[{x:,.2}] [{1234567:_}] [{n:+}] [{-42:05}] [{0.4567:.1%}] [{(-1).to_uint64():x}] [{b:b}] [{f:.3}] [{true:>5}]")
+}
+|} "[3.14] [    42] [42    ] [  42  ] [**ab**] [2a] [FF] [00101010] [52]\n[-1,234,567.89] [1_234_567] [+42] [-0042] [45.7%] [ffffffffffffffff] [11001000] [2.500] [ true]\n";
+  says "format-spec-type" "fn main(root: Root) {\n    let n = 1\n    root.stdout.print(\"{n:.2}\")\n}\n" "E0150" "a precision in format spec `.2` needs a `Float` or a `Float32`, but this value is `Int`";
+  says "format-spec-kind" "fn main(root: Root) {\n    root.stdout.print(\"{\"s\":x}\")\n}\n" "E0150" "format spec `x` needs an integer, but this value is `Str`";
+  says "format-spec-syntax" "fn main(root: Root) {\n    root.stdout.print(\"{1:.2f}\")\n}\n" "E0150" "`.2f` is not a format spec";
+  says "format-spec-empty-code" "fn main(root: Root) {\n    root.stdout.print(\"{:x}\")\n}\n" "E0007" "empty interpolation before the format spec";
+  (* ---------- tagged strings: sql"...", html"..." and a program's own tags ---------- *)
+  out "tagged-strings" {|// Tagged strings: `sql"..."` and `html"..."`, and tags of a program's own.
+use html
+use sql
+
+enum Arg {
+    Nothing,
+    Number(Int),
+    Text(Str),
+}
+
+struct Q {
+    text: Str,
+    args: List[Arg],
+}
+
+fn q(t: Template[Arg]) -> Q {
+    Q { text: t.parts.join("?"), args: t.values }
+}
+
+fn shout(t: Template[Str]) -> Str {
+    let mut out = t.parts[0]
+    for (i, v) in t.values.with_index() {
+        out = out + v.to_upper() + t.parts[i + 1]
+    }
+    out
+}
+
+struct Todo {
+    id: Int,
+    title: Str,
+    done: Bool,
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let id = 7
+    let name = "bo"
+    let none: Option[Int] = None
+    let some: Option[Str] = Some("x")
+    let r = q"id = {id} and name = {name} and a = {none} and b = {some} and c = {Arg.Nothing}"
+    out.print("{r.text} {r.args}")
+    out.print(shout"hi {name} n={id:>4} {[1, 2]}!")
+    out.print("{q"".text.len()} {q"plain".args}")
+
+    let db = sql.memory()?
+    db.exec(sql"CREATE TABLE todos (id INTEGER PRIMARY KEY, title TEXT, done INTEGER, note TEXT)")?
+    let evil = "it's\"; DROP TABLE todos; --"
+    let note: Option[Str] = None
+    db.exec(sql"INSERT INTO todos (title, done, note) VALUES ({evil}, {false}, {note})")?
+    db.exec(sql"INSERT INTO todos (title, done, note) VALUES ({"two"}, {true}, {Some("n")})")?
+    let cond = sql"done = {true}"
+    for row in db.query(sql"SELECT id, title FROM {sql.ident("todos")} WHERE id > {0} AND {cond}")? {
+        out.print("{row.int("id") ?? 0} {row.text("title") ?? ""}")
+    }
+    let todos: List[Todo] = db.all(sql"SELECT id, title, done FROM todos ORDER BY id")?
+    out.print("{todos}")
+    let first: Option[Todo] = db.one(sql"SELECT id, title, done FROM todos WHERE note IS NULL")?
+    out.print("{first.map(|t| t.title) ?? "none"}")
+    let built = sql"x = {1} and y = {2.5} and z = {[1].len()} and w = {sql.Text("t")}"
+    out.print("{built.text} {built.params}")
+    out.print("{db.exec(sql.raw("DELETE FROM todos WHERE id = ?", [sql.Int(1)]))}")
+
+    let items = html.join(todos.map(|t| html"<li class=\"{if t.done { "done" } else { "open" }}\">{t.title}</li>"))
+    let title: Option[Str] = None
+    let page = html"<h1>{title}</h1><p>{todos.len()} items, {1.5} {true}, {3.14159:.2}</p><ul>{items}</ul>{html.trusted("<hr>")}"
+    out.print(page.to_str())
+    out.print(html.escape("a\"b'c<&>"))
+    Ok(())
+}
+|} "id = ? and name = ? and a = ? and b = ? and c = ? [Number(7), Text(\"bo\"), Nothing, Text(\"x\"), Nothing]\nhi BO n=   7 [1, 2]!\n0 []\n2 two\n[Todo { id: 1, title: \"it's\\\"; DROP TABLE todos; --\", done: false }, Todo { id: 2, title: \"two\", done: true }]\nit's\"; DROP TABLE todos; --\nx = ? and y = ? and z = ? and w = ? [Int(1), Float(2.5), Int(1), Text(\"t\")]\nOk(1)\n<h1></h1><p>2 items, 1.5 true, 3.14</p><ul><li class=\"open\">it&#39;s&quot;; DROP TABLE todos; --</li><li class=\"done\">two</li></ul><hr>\na&quot;b&#39;c&lt;&amp;&gt;\n";
+  says "tagged-string-value" "enum Arg {\n    Nothing,\n    Number(Int),\n}\n\nfn q(t: Template[Arg]) -> Int {\n    t.values.len()\n}\n\nfn main() {\n    let a = q\"{1.5}\"\n}\n" "E0151" "this tag takes `Arg` values, but this value is `Float`";
+  says "tagged-string-two-variants" "enum Arg {\n    A(Int),\n    B(Int),\n}\n\nfn q(t: Template[Arg]) -> Int {\n    t.values.len()\n}\n\nfn main() {\n    let a = q\"{1}\"\n}\n" "E0151" "this tag takes `Arg` values, but this value is `Int`";
+  says "tagged-string-generic" "fn g[V](t: Template[V]) -> Int {\n    t.values.len()\n}\n\nfn main() {\n    let b = g\"{1}\"\n}\n" "E0151" "a tagged string goes to a function that takes a `Template[V]` of a known `V`";
+  says "tagged-string-sql-text" "use sql\n\nfn f(db: sql.Db, name: Str) {\n    let r = db.exec(\"DELETE FROM t WHERE name = '{name}'\")\n}\n\nfn main() {}\n" "E0201" "expected `sql.Query`, found `Str`";
+  (* ---------- Float32: single precision, each result rounded once ---------- *)
+  out "float32" {|fn half(x: Float32) -> Float32 {
+    x / 2.0
+}
+
+fn third() -> Float32 {
+    let one: Float32 = 1.0
+    one / 3.0
+}
+
+fn main(root: Root) {
+    let a: Float32 = 0.1
+    let b: Float32 = 0.2
+    let c = a + b
+    root.stdout.print("{c} {c.to_float()} {(0.1).to_float32()} {third()} {third().to_float()}")
+    let xs: List[Float32] = [3.5, -1.0, 2.25]
+    root.stdout.print("{xs.sort()} {half(3.0)} {-a} {a < b} {a == 0.1} {2.0 * a} {xs.map(|x| x * 2.0)}")
+    let big: Float32 = 16777217.0
+    root.stdout.print("{big} {big + 1.0} {(1.0e10).to_float32()} {(7).to_float32()} {c.sqrt()} {(-2.5).to_float32().abs()} {c.to_int()}")
+    let u: UInt8 = 200
+    let n: Int16 = -3
+    root.stdout.print("{u.to_float32() * 1.5} {n.to_float32()} {(1.0e39).to_float32()} {(0.0 / 0.0).to_float32()} {(1.0e39).to_float32().to_int()}")
+    let p = (a, [b])
+    root.stdout.print("{p} {p == (a, [b])} {(16777216.0).to_float32()} {(0.000001).to_float32()}")
+}
+|}
+    "0.3 0.300000011920929 0.1 0.333333 0.333333343267441\n[-1.0, 2.25, 3.5] 1.5 -0.1 true true 0.2 [7.0, -2.0, 4.5]\n1.67772e+07 1.67772e+07 1e+10 7.0 0.547723 2.5 0\n300.0 -3.0 inf nan 9223372036854775807\n(0.1, [0.2]) true 1.67772e+07 1e-06\n";
+  says "float32-mixed" "fn main(root: Root) {\n    let a: Float32 = 1.0\n    let b = 2.0\n    let c = a + b\n}\n" "E0201" "expected `Float32`, found `Float`";
+  errs "float32-mod" "fn main(root: Root) {\n    let a: Float32 = 1.0\n    let c = a % a\n}\n" [ "E0201" ];
+  out "simd" {|struct P {
+    v: Simd[Float32, 4],
+    n: Int,
+}
+
+fn scale(p: P, k: Float32) -> P {
+    P { v: p.v * k, n: p.n }
+}
+
+fn dot(a: Simd[Float32, 8], b: Simd[Float32, 8]) -> Float32 {
+    (a * b).sum()
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let a: Simd[Float32, 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    let b: Simd[Float32, 8] = splat(0.5)
+    out.print("{a + b} {a * 2.0} {dot(a, b)} {a[3]} {a.len()}")
+    let x: Simd[Int32, 4] = [7, -8, 2147483647, 0]
+    let y: Simd[Int32, 4] = [2, 3, 1, 5]
+    out.print("{x + y} {x / y} {x % y} {x << y} {x >> 1} {-x} {~x} {x & y} {x.min(y)} {x.max_lane()} {x.sum()}")
+    let m = x.gt(y)
+    out.print("{m} {m.any()} {m.all()} {m.count()} {m.choose(x, y)} {m.not()} {x == x} {x != y}")
+    let u: Simd[UInt8, 16] = splat(250)
+    out.print("{u + splat(10)} {(u * 3).to_array()}")
+    let arr: Array[Int, 2] = [5, 6]
+    let v = simd(arr)
+    out.print("{v}")
+    let big: Simd[UInt64, 2] = [(-1).to_uint64(), 3]
+    let ints: Simd[Int, 4] = [1, 2, 3, 4]
+    let f: Simd[Float, 4] = [1.0, 4.0, 9.0, 0.0 / 0.0]
+    out.print("{big + splat(1)} {big >> 63} {ints * ints} {f.sqrt()} {f == f} {f.eq(f)} {f.min(splat(2.0))} {-f}")
+    let mb: Simd[Bool, 4] = [true, false, true, true]
+    let nb: Simd[Bool, 4] = splat(true)
+    out.print("{mb & nb} {mb | mb.not()} {mb ^ nb} {mb.eq(nb)} {mb[1]} {mb.to_array()}")
+    let s: Simd[Int8, 64] = splat(100)
+    out.print("{(s + s).sum()} {(s * splat(3)).max_lane()} {s.len()}")
+    let p = P { v: [1.0, 2.0, 3.0, 4.0], n: 1 }
+    let q = scale(p, 0.5)
+    out.print("{q} {p == q} {q == scale(p, 0.5)}")
+    let mut vs: List[Simd[Int16, 8]] = []
+    for i in 0..<3 {
+        vs.push(splat(i.to_int16()))
+    }
+    let mut acc: Simd[Int16, 8] = splat(0)
+    for w in vs {
+        acc = acc + w * 1000
+    }
+    out.print("{vs.len()} {acc} {(acc, 1)} {Some(acc)}")
+    let k: Simd[UInt32, 4] = [1, 2, 3, 4]
+    out.print("{k << 31} {~k} {k.to_array()} {k.lt(splat(3))}")
+}
+|}
+    "simd([1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5]) simd([2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0]) 18.0 4.0 8\nsimd([9, -5, -2147483648, 5]) simd([3, -2, 2147483647, 0]) simd([1, -2, 0, 0]) simd([28, -64, -2, 0]) simd([3, -4, 1073741823, 0]) simd([-7, 8, -2147483647, 0]) simd([-8, 7, -2147483648, -1]) simd([2, 0, 1, 0]) simd([2, -8, 1, 0]) 2147483647 2147483646\nsimd([true, false, true, false]) true false 2 simd([7, 3, 2147483647, 5]) simd([false, true, false, true]) true true\nsimd([4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4]) [238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238]\nsimd([5, 6])\nsimd([0, 4]) simd([1, 0]) simd([1, 4, 9, 16]) simd([1.0, 2.0, 3.0, nan]) false simd([true, true, true, false]) simd([1.0, 2.0, 2.0, nan]) simd([-1.0, -4.0, -9.0, nan])\nsimd([true, false, true, true]) simd([true, true, true, true]) simd([false, true, false, false]) simd([true, false, true, true]) false [true, false, true, true]\n0 44 64\nP { v: simd([0.5, 1.0, 1.5, 2.0]), n: 1 } false true\n3 simd([3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000]) (simd([3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000]), 1) Some(simd([3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000]))\nsimd([2147483648, 0, 2147483648, 0]) simd([4294967294, 4294967293, 4294967292, 4294967291]) [1, 2, 3, 4] simd([true, true, false, false])\n";
+  panics "simd-div-zero" "fn main(root: Root) {\n    let a: Simd[Int, 4] = [1, 2, 3, 4]\n    let z: Simd[Int, 4] = [1, 0, 1, 1]\n    root.stdout.print(\"{a / z}\")\n}\n" "division by zero";
+  errs "simd-bad-lane" "fn main(root: Root) {\n    let a: Simd[Str, 4] = splat(\"x\")\n}\n" [ "E0102" ];
+  says "simd-lanes" "fn main(root: Root) {\n    let a: Simd[Int, 3] = splat(1)\n}\n" "E0102" "2, 4, 8, 16, 32 or 64 lanes";
+  says "simd-too-wide" "fn main(root: Root) {\n    let a: Simd[Int, 16] = splat(1)\n}\n" "E0102" "more than the 64";
+  errs "simd-arity" "fn main(root: Root) {\n    let a: Simd[Int] = splat(1)\n}\n" [ "E0109" ];
+  says "simd-literal-count" "fn main(root: Root) {\n    let a: Simd[Int, 4] = [1, 2, 3]\n}\n" "E0201" "expected 4 lanes";
+  says "simd-splat-unknown" "fn main(root: Root) {\n    let a = splat(2)\n}\n" "E0207" "`splat` makes the `Simd` expected here";
+  says "simd-no-order" "fn main(root: Root) {\n    let a: Simd[Int, 4] = splat(1)\n    let b = a < a\n}\n" "E0201" "v.lt(w)";
+  says "simd-lane-assign" "fn main(root: Root) {\n    let mut a: Simd[Int, 4] = splat(1)\n    a[0] = 3\n}\n" "E0209" "a lane of a `Simd`";
+  errs "simd-float-mod" "fn main(root: Root) {\n    let a: Simd[Float, 2] = splat(1.0)\n    let b = a % a\n}\n" [ "E0201" ];
+  says "simd-choose-lanes" "fn main(root: Root) {\n    let a: Simd[Int, 4] = splat(1)\n    let f: Simd[Float, 2] = splat(1.0)\n    let h = a.lt(a).choose(f, f)\n}\n" "E0201" "`choose` picks between two `Simd`s of 4 lanes";
+  errs "simd-mixed-lanes" "fn main(root: Root) {\n    let a: Simd[Int32, 4] = splat(1)\n    let b: Simd[Int, 4] = splat(1)\n    let c = a + b\n}\n" [ "E0201" ];
   says "int-mixed" "fn main(root: Root) {\n    let a: Int8 = 5\n    let n = 3\n    let c = a + n\n}\n" "E0201" "convert it with `.to_int8()`";
   says "int-mixed-signs" "fn f(x: Int16) {}\n\nfn main(root: Root) {\n    let b: UInt16 = 7\n    f(b)\n}\n" "E0201" "convert it with `.to_int16()`";
   says "int-to-int" "fn f(x: Int) {}\n\nfn main(root: Root) {\n    let b: Int32 = 7\n    f(b)\n}\n" "E0201" "convert it with `.to_int()`";
@@ -3978,6 +4162,23 @@ fn main(root: Root) {
     "contracts-module"
     "use util\n\nfn twice(f: fn(Int) -> Int, x: Int) -> Int {\n    f(f(x))\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    out.print(\"{util.half(10)} {twice(util.half, 20)}\")\n    let mut s = util.Stack { items: [1, 2] }\n    out.print(\"{s.pop()} {s.pop()}\")\n    out.print(\"{catch { let mut t = util.Stack { items: [\"x\"] }; let _ = t.pop(); t.pop() }}\")\n    out.print(\"{catch { util.half(3) }}\")\n    let g = |x: Int| util.half(x) + 1\n    out.print(\"{g(8)}\")\n}\n"
     "5 5\n2 1\nErr(\"requires failed: self.items.len() > 0 (self.items.len() = 0)\")\nErr(\"requires failed: n % 2 == 0 (n % 2 = 1)\")\n5\n";
+  out "contracts-refined"
+    "type Small = Int where 0..<3\ntype Name = Str where len 1..=8\n\nfn get(xs: List[Int], i: Int) -> Int\n    requires 0 <= i && i < 3\n{\n    xs[i]\n}\n\nfn first(s: Str, n: Int) -> Int\n    requires 0 < n && n <= 8\n{\n    n\n}\n\nfn pick(xs: List[Int], i: Small) -> Int {\n    get(xs, i)\n}\n\nfn size(s: Name) -> Int {\n    first(s, s.len())\n}\n\nfn main(root: Root) {\n    root.stdout.print(\"{pick([4, 5, 6], 2)} {size(\"abc\")}\")\n    root.stdout.print(\"{catch { get([1], 7) }}\")\n}\n"
+    "6 3\nErr(\"requires failed: i < 3 (i = 7)\")\n";
+  (* a parameter's refined type shows the callee's `requires`: no check left *)
+  (if selected "contracts-refined-elided" then
+     let src = "type Small = Int where 0..<3\nfn get(xs: List[Int], i: Int) -> Int\n    requires 0 <= i && i < 3\n{\n    xs[i]\n}\nfn pick(xs: List[Int], i: Small) -> Int {\n    get(xs, i)\n}\nfn main(root: Root) {\n    root.stdout.print(\"{pick([4, 5, 6], 2)}\")\n}\n" in
+     let items, ds, _ = compile "contracts-refined-elided" src in
+     if ds <> [] then ok "contracts-refined-elided" false (String.concat ", " (codes ds))
+     else
+       let c = Native.c_source items in
+       (* the body of `pick`, from its definition to the closing brace *)
+       let body =
+         match Interp_util.find_sub c "wf_pick(L_Int* xs_1, int64_t i_2) {" 0 with
+         | Some i -> (match Interp_util.find_sub c "\n}\n" i with Some j -> String.sub c i (j - i) | None -> "")
+         | None -> ""
+       in
+       ok "contracts-refined-elided" (body <> "" && Interp_util.find_sub body "requires" 0 = None && Interp_util.find_sub body "wf_get_post" 0 <> None) body);
   let contract c = "fn f(x: Int, out: Stdout, g: fn(Int) -> Bool, mut ys: List[Int]) -> Int\n" ^ c ^ "\n{\n    x\n}\nfn main(root: Root) {\n    let mut ys = [1]\n    let _ = f(1, root.stdout, |x| x > 0, mut ys)\n}\n" in
   errs "contract-capability" (contract "    requires out.print(\"hi\") == ()") [ "E0142" ];
   says "contract-capability-says" (contract "    requires out.print(\"hi\") == ()") "E0142" "a contract cannot read `out`";
@@ -5875,26 +6076,25 @@ fn main(root: Root) -> Result[(), IoError] {
 fn main(root: Root) -> Result[(), IoError] {
     let out = root.stdout
     let db = sql.memory()?
-    db.exec("CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER, score REAL, photo BLOB)", [])?
+    db.exec(sql"CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER, score REAL, photo BLOB)")?
     let names = ["Ada", "Grace", "it's; DROP TABLE people; --", "é 😀"]
     for i in 0..<names.len() {
         let n = names[i]
-        let changed = db.exec("INSERT INTO people (name, age, score, photo) VALUES (?, ?, ?, ?)",
-            [sql.Text(n), if i == 1 { sql.Null } else { sql.Int(30 + i) }, sql.Float(i.to_float() / 2.0), sql.Blob(bytes([i, 0, 255]))])?
+        let changed = db.exec(sql.raw("INSERT INTO people (name, age, score, photo) VALUES (?, ?, ?, ?)", [sql.Text(n), if i == 1 { sql.Null } else { sql.Int(30 + i) }, sql.Float(i.to_float() / 2.0), sql.Blob(bytes([i, 0, 255]))]))?
         out.print("{changed} {db.last_id()?}")
     }
-    for row in db.query("SELECT id, name, age, score, photo FROM people WHERE id >= ? ORDER BY id", [sql.Int(2)])? {
+    for row in db.query(sql.raw("SELECT id, name, age, score, photo FROM people WHERE id >= ? ORDER BY id", [sql.Int(2)]))? {
         out.print("{row.int("id") ?? -1} {row.text("name") ?? "?"} {row.int("age")} {row.float("score") ?? 0.0} {row.blob("photo")} {row.is_null("age")}")
     }
-    let one = db.query_one("SELECT count(*) AS n, sum(age) AS total, max(score) AS top FROM people", [])?
+    let one = db.query_one(sql"SELECT count(*) AS n, sum(age) AS total, max(score) AS top FROM people")?
     match one {
         Some(r) => out.print("{r.int("n")} {r.int("total")} {r.float("top")} {r.float("n")} {r.columns}"),
         None => out.print("none"),
     }
-    out.print("{db.query_one("SELECT name FROM people WHERE name = ?", [sql.Text("nobody")])?}")
-    out.print("{db.exec("UPDATE people SET age = age + 1 WHERE age IS NOT NULL", [])?}")
-    out.print("{db.exec("CREATE TABLE a (x); CREATE TABLE b (y); INSERT INTO a VALUES (1), (2)", [])?}")
-    let r = db.query("SELECT x, NULL AS missing, 'hi' || ? AS greeting FROM a", [sql.Text("!")])?
+    out.print("{db.query_one(sql.raw("SELECT name FROM people WHERE name = ?", [sql.Text("nobody")]))?}")
+    out.print("{db.exec(sql"UPDATE people SET age = age + 1 WHERE age IS NOT NULL")?}")
+    out.print("{db.exec(sql"CREATE TABLE a (x); CREATE TABLE b (y); INSERT INTO a VALUES (1), (2)")?}")
+    let r = db.query(sql.raw("SELECT x, NULL AS missing, 'hi' || ? AS greeting FROM a", [sql.Text("!")]))?
     out.print("{r[1].get("x")} {r[1].get("missing")} {r[1].get("greeting")} {r.len()}")
     db.close()
 }
@@ -5909,18 +6109,18 @@ fn main(root: Root) {
     let out = root.stdout
     match sql.memory() {
         Ok(db) => {
-            out.print("{db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT UNIQUE)", [])}")
-            out.print("{db.exec("INSERT INTO t (name) VALUES (?)", [sql.Text("a")])}")
-            out.print("{db.exec("INSERT INTO t (name) VALUES (?)", [sql.Text("a")])}")
-            out.print("{db.exec("SELEC 1", [])}")
-            out.print("{db.query("SELECT * FROM nowhere", [])}")
-            out.print("{db.query("SELECT ?", [])}")
-            out.print("{db.query("SELECT ?", [sql.Int(1), sql.Int(2)])}")
-            out.print("{db.exec("INSERT INTO t (name) VALUES (?); DELETE FROM t", [sql.Text("b")])}")
-            out.print("{db.exec("  ", [sql.Int(1)])}")
-            out.print("{db.exec("ATTACH DATABASE '/tmp/limen-sql-attach.db' AS other", [])}")
-            out.print("{db.exec("VACUUM INTO '/tmp/limen-sql-vacuum.db'", [])}")
-            match db.query("SELECT name FROM t", []) {
+            out.print("{db.exec(sql"CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT UNIQUE)")}")
+            out.print("{db.exec(sql.raw("INSERT INTO t (name) VALUES (?)", [sql.Text("a")]))}")
+            out.print("{db.exec(sql.raw("INSERT INTO t (name) VALUES (?)", [sql.Text("a")]))}")
+            out.print("{db.exec(sql"SELEC 1")}")
+            out.print("{db.query(sql"SELECT * FROM nowhere")}")
+            out.print("{db.query(sql"SELECT ?")}")
+            out.print("{db.query(sql.raw("SELECT ?", [sql.Int(1), sql.Int(2)]))}")
+            out.print("{db.exec(sql.raw("INSERT INTO t (name) VALUES (?); DELETE FROM t", [sql.Text("b")]))}")
+            out.print("{db.exec(sql.raw("  ", [sql.Int(1)]))}")
+            out.print("{db.exec(sql"ATTACH DATABASE '/tmp/limen-sql-attach.db' AS other")}")
+            out.print("{db.exec(sql"VACUUM INTO '/tmp/limen-sql-vacuum.db'")}")
+            match db.query(sql"SELECT name FROM t") {
                 Ok(rows) => {
                     out.print("{rows}")
                     out.print("{catch(|| rows[0].int("name"))}")
@@ -5940,7 +6140,7 @@ fn main(root: Root) {
   let sql_tx = {v|use sql
 
 fn count(db: sql.Db) -> Int {
-    match db.query_one("SELECT count(*) AS n FROM t", []) {
+    match db.query_one(sql"SELECT count(*) AS n FROM t") {
         Ok(Some(r)) => r.int("n") ?? -1,
         _ => -1,
     }
@@ -5949,21 +6149,21 @@ fn count(db: sql.Db) -> Int {
 fn main(root: Root) -> Result[(), IoError] {
     let out = root.stdout
     let db = sql.memory()?
-    db.exec("CREATE TABLE t (x INTEGER NOT NULL)", [])?
+    db.exec(sql"CREATE TABLE t (x INTEGER NOT NULL)")?
     let a = db.transaction(|| {
-        db.exec("INSERT INTO t VALUES (?)", [sql.Int(1)])?
-        db.exec("INSERT INTO t VALUES (?)", [sql.Int(2)])?
+        db.exec(sql.raw("INSERT INTO t VALUES (?)", [sql.Int(1)]))?
+        db.exec(sql.raw("INSERT INTO t VALUES (?)", [sql.Int(2)]))?
         Ok("committed")
     })
     out.print("{a} {count(db)}")
     let b = db.transaction(|| {
-        db.exec("INSERT INTO t VALUES (?)", [sql.Int(3)])?
-        db.exec("INSERT INTO t VALUES (?)", [sql.Null])?
+        db.exec(sql.raw("INSERT INTO t VALUES (?)", [sql.Int(3)]))?
+        db.exec(sql.raw("INSERT INTO t VALUES (?)", [sql.Null]))?
         Ok("not reached")
     })
     out.print("{b} {count(db)}")
     let c = catch(|| db.transaction(|| {
-        db.exec("INSERT INTO t VALUES (?)", [sql.Int(4)])?
+        db.exec(sql.raw("INSERT INTO t VALUES (?)", [sql.Int(4)]))?
         if count(db) == 3 { panic("boom") }
         Ok(0)
     }))
@@ -5986,13 +6186,13 @@ fn main(root: Root) -> Result[(), IoError] {
     let fs = root.fs
     fs.remove("notes.db")
     let db = sql.open(fs, "notes.db")?
-    db.exec("CREATE TABLE notes (body TEXT)", [])?
-    db.exec("INSERT INTO notes VALUES (?)", [sql.Text("saved")])?
+    db.exec(sql"CREATE TABLE notes (body TEXT)")?
+    db.exec(sql.raw("INSERT INTO notes VALUES (?)", [sql.Text("saved")]))?
     db.close()?
     out.print("{fs.exists("notes.db")}")
     let ro = sql.open(fs.read_only(), "notes.db")?
-    out.print("{ro.query("SELECT body FROM notes", [])?[0].text("body")}")
-    out.print("{ro.exec("INSERT INTO notes VALUES (?)", [sql.Text("no")])}")
+    out.print("{ro.query(sql"SELECT body FROM notes")?[0].text("body")}")
+    out.print("{ro.exec(sql.raw("INSERT INTO notes VALUES (?)", [sql.Text("no")]))}")
     ro.close()?
     out.print("{sql.open(fs.read_only(), "missing.db").is_err()}")
     out.print("{sql.open(fs, "../escape.db")}")
@@ -6013,16 +6213,16 @@ fn main(root: Root) -> Result[(), IoError] {
     let fs = root.fs
     let clock = root.clock
     let holder = sql.open(fs, "busy.db")?
-    holder.exec("CREATE TABLE IF NOT EXISTS t (x)", [])?
-    holder.exec("BEGIN IMMEDIATE", [])?
+    holder.exec(sql"CREATE TABLE IF NOT EXISTS t (x)")?
+    holder.exec(sql"BEGIN IMMEDIATE")?
     let other = sql.open(fs, "busy.db")?
     let start = clock.now_ms()
     let r = group g until clock.after(50) {
-        g.go(|| other.exec("INSERT INTO t VALUES (?)", [sql.Int(1)]).is_ok())
+        g.go(|| other.exec(sql.raw("INSERT INTO t VALUES (?)", [sql.Int(1)])).is_ok())
     }
     let quick = clock.now_ms() - start < 2000
-    holder.exec("COMMIT", [])?
-    let after = other.exec("INSERT INTO t VALUES (?)", [sql.Int(2)])
+    holder.exec(sql"COMMIT")?
+    let after = other.exec(sql.raw("INSERT INTO t VALUES (?)", [sql.Int(2)]))
     root.stdout.print("{r} {quick} {after}")
     other.close()?
     holder.close()?
@@ -6037,7 +6237,7 @@ fn main(root: Root) -> Result[(), IoError] {
   List.iter (fun (link, target) -> (try Unix.unlink (Filename.concat sqlreal link) with Unix.Unix_error _ -> ()); Unix.symlink target (Filename.concat sqlreal link))
     [ ("evil.db-journal", outside); ("broken.db-wal", "/limen-no-such-dir/x"); ("fine.db-shm", "fine-target"); ("walout.db-wal", outside); ("shmout.db-shm", outside) ];
   out "sql-sidecar-links" ~grants:{ sqlg with fs = Some (sqlreal, false) }
-    "use sql\n\nfn main(root: Root) {\n    for name in [\"evil.db\", \"broken.db\", \"fine.db\", \"walout.db\", \"shmout.db\"] {\n        root.stdout.print(\"{sql.open(root.fs, name).is_err()}\")\n    }\n    match sql.open(root.fs, \"evil.db\") {\n        Err(Denied(m)) => root.stdout.print(m.slice(0, 50)),\n        _ => root.stdout.print(\"opened\"),\n    }\n    match sql.open(root.fs, \"fine.db\") {\n        Ok(db) => root.stdout.print(\"{db.exec(\"CREATE TABLE IF NOT EXISTS t (x)\", [])} {db.close()}\"),\n        Err(e) => root.stdout.print(\"{e}\"),\n    }\n    let gone = root.fs.remove(\"fine.db\").is_ok()\n}\n"
+    "use sql\n\nfn main(root: Root) {\n    for name in [\"evil.db\", \"broken.db\", \"fine.db\", \"walout.db\", \"shmout.db\"] {\n        root.stdout.print(\"{sql.open(root.fs, name).is_err()}\")\n    }\n    match sql.open(root.fs, \"evil.db\") {\n        Err(Denied(m)) => root.stdout.print(m.slice(0, 50)),\n        _ => root.stdout.print(\"opened\"),\n    }\n    match sql.open(root.fs, \"fine.db\") {\n        Ok(db) => root.stdout.print(\"{db.exec(sql\"CREATE TABLE IF NOT EXISTS t (x)\")} {db.close()}\"),\n        Err(e) => root.stdout.print(\"{e}\"),\n    }\n    let gone = root.fs.remove(\"fine.db\").is_ok()\n}\n"
     "true\ntrue\ntrue\ntrue\ntrue\nsql: refusing to open `evil.db`: `evil.db-journal`\nDenied(\"sql: refusing to open `fine.db`: `fine.db-shm` is a symbolic link\")\n";
   ok "sql-sidecar-untouched" (read_file outside = "keep") (read_file outside);
   (* what SQLite itself refuses: a side file made a link after open is not followed, and the link's target is left alone *)
@@ -6055,9 +6255,9 @@ fn main(root: Root) -> Result[(), IoError] {
         fs.remove(f)
     }
     let a = sql.open(fs, "swap.db")?
-    a.query("PRAGMA journal_mode=WAL")?
-    a.exec("CREATE TABLE t (x)")?
-    a.exec("INSERT INTO t VALUES (1)")?
+    a.query(sql"PRAGMA journal_mode=WAL")?
+    a.exec(sql"CREATE TABLE t (x)")?
+    a.exec(sql"INSERT INTO t VALUES (1)")?
     a.close()?
     // macOS leaves these behind
     fs.remove("swap.db-wal")
@@ -6066,7 +6266,7 @@ fn main(root: Root) -> Result[(), IoError] {
     let db = sql.open(fs, "swap.db")?
     let made = vt_symlink(root.foreign, "swap-victim", fs.full_path("swap.db-wal")?)
     out.print("link {made}")
-    out.print("{db.exec("INSERT INTO t VALUES (2)")}")
+    out.print("{db.exec(sql"INSERT INTO t VALUES (2)")}")
     out.print(fs.read("swap-victim")?)
     db.close()
     for f in ["swap.db", "swap.db-wal", "swap.db-shm", "swap-victim"] {
@@ -6085,13 +6285,13 @@ fn main(root: Root) -> Result[(), IoError] {
 fn main(root: Root) -> Result[(), IoError] {
     let out = root.stdout
     let db = sql.memory()?
-    db.exec("CREATE TABLE t (x)", [])?
+    db.exec(sql"CREATE TABLE t (x)")?
     let copy = db
-    out.print("{db.close()} {copy.exec("SELECT 1", [])} {db.query("SELECT 1", [])} {db.last_id()} {db.close()}")
+    out.print("{db.close()} {copy.exec(sql"SELECT 1")} {db.query(sql"SELECT 1")} {db.last_id()} {db.close()}")
     let a = sql.memory()?
     let b = sql.memory()?
     a.close()?
-    out.print("{a.exec("SELECT 1", []).is_ok()} {b.exec("SELECT 1", []).is_ok()}")
+    out.print("{a.exec(sql"SELECT 1").is_ok()} {b.exec(sql"SELECT 1").is_ok()}")
     b.close()
 }
 |v}
@@ -6101,13 +6301,13 @@ fn main(root: Root) -> Result[(), IoError] {
 
 fn main(root: Root) -> Result[(), IoError] {
     let db = sql.memory()?
-    db.exec("CREATE TABLE t (n INTEGER)", [])?
+    db.exec(sql"CREATE TABLE t (n INTEGER)")?
     let results = group g {
         for i in 0..<8 {
             g.go(|| {
                 let mut ok = 0
                 for n in 0..<50 {
-                    if db.exec("INSERT INTO t VALUES (?)", [sql.Int(n)]).is_ok() {
+                    if db.exec(sql.raw("INSERT INTO t VALUES (?)", [sql.Int(n)])).is_ok() {
                         ok = ok + 1
                     }
                 }
@@ -6121,7 +6321,7 @@ fn main(root: Root) -> Result[(), IoError] {
             }
         })
     }
-    root.stdout.print("{results.len()} {results[8]} {db.exec("SELECT 1", [])}")
+    root.stdout.print("{results.len()} {results[8]} {db.exec(sql"SELECT 1")}")
     Ok(())
 }
 |v} in
@@ -6143,17 +6343,17 @@ fn main(root: Root) -> Result[(), IoError] {
     let f = root.foreign
     fs.remove("held.db")
     let a = sql.open(fs, "held.db")?
-    a.exec("CREATE TABLE t (x)")?
+    a.exec(sql"CREATE TABLE t (x)")?
     let path = fs.full_path("held.db")?
     // SQLite's RESERVED byte, 0x40000001
     let reserved = 1073741825
-    a.exec("BEGIN IMMEDIATE")?
+    a.exec(sql"BEGIN IMMEDIATE")?
     let before = vt_lock_held(f, path, reserved)
     let b = sql.open(fs, "held.db")?
-    b.query("SELECT COUNT(*) AS n FROM t")?
+    b.query(sql"SELECT COUNT(*) AS n FROM t")?
     b.close()?
     let after = vt_lock_held(f, path, reserved)
-    a.exec("COMMIT")?
+    a.exec(sql"COMMIT")?
     root.stdout.print("{before} {after} {vt_lock_held(f, path, reserved)}")
     a.close()?
     fs.remove("held.db")
@@ -6169,7 +6369,7 @@ fn main(root: Root) -> Result[(), IoError] {
   let sql_wal = {v|use sql
 
 fn count(db: sql.Db) -> Int {
-    match db.query("SELECT COUNT(*) AS n FROM t") {
+    match db.query(sql"SELECT COUNT(*) AS n FROM t") {
         Ok(rows) => rows[0].int("n") ?? -1,
         Err(_) => -1,
     }
@@ -6182,22 +6382,22 @@ fn main(root: Root) -> Result[(), IoError] {
         fs.remove(f)
     }
     let a = sql.open(fs, "wal.db")?
-    a.exec("PRAGMA journal_mode = WAL")?
-    a.exec("PRAGMA wal_autocheckpoint = 0")?
-    a.exec("CREATE TABLE t (x)")?
-    a.exec("CREATE TABLE big (b BLOB)")?
+    a.exec(sql"PRAGMA journal_mode = WAL")?
+    a.exec(sql"PRAGMA wal_autocheckpoint = 0")?
+    a.exec(sql"CREATE TABLE t (x)")?
+    a.exec(sql"CREATE TABLE big (b BLOB)")?
     // more frames than the -shm's first 32 KB region indexes (4062)
-    a.exec("INSERT INTO big SELECT zeroblob(3000) FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 4200) SELECT x FROM c)")?
-    a.exec("INSERT INTO t VALUES (1)")?
-    let mode = a.query("PRAGMA journal_mode")?[0].text("journal_mode") ?? "?"
+    a.exec(sql"INSERT INTO big SELECT zeroblob(3000) FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 4200) SELECT x FROM c)")?
+    a.exec(sql"INSERT INTO t VALUES (1)")?
+    let mode = a.query(sql"PRAGMA journal_mode")?[0].text("journal_mode") ?? "?"
     let b = sql.open(fs, "wal.db")?
-    let blobs = b.query("SELECT COUNT(*) AS n FROM big")?[0].int("n") ?? -1
+    let blobs = b.query(sql"SELECT COUNT(*) AS n FROM big")?[0].int("n") ?? -1
     // a reads from a snapshot while b writes: rollback mode would make b wait out the busy timeout
-    a.exec("BEGIN")?
+    a.exec(sql"BEGIN")?
     let before = count(a)
-    let wrote = b.exec("INSERT INTO t VALUES (?)", [sql.Int(2)])
+    let wrote = b.exec(sql.raw("INSERT INTO t VALUES (?)", [sql.Int(2)]))
     let during = count(a)
-    a.exec("COMMIT")?
+    a.exec(sql"COMMIT")?
     let after = count(a)
     let ro = sql.open(fs.read_only(), "wal.db")?
     out.print("{mode} {fs.exists("wal.db-wal")} {fs.exists("wal.db-shm")} {blobs} {before} {wrote} {during} {after} {count(ro)}")
@@ -6235,7 +6435,7 @@ fn main(root: Root) -> Result[(), IoError] {
 
 fn main(root: Root) -> Result[(), IoError] {
     let db = sql.open(root.fs, "ro-file.db")?
-    root.stdout.print("{db.query("SELECT 1 AS one")?[0].int("one")} {db.exec("CREATE TABLE t (x)")}")
+    root.stdout.print("{db.query(sql"SELECT 1 AS one")?[0].int("one")} {db.exec(sql"CREATE TABLE t (x)")}")
     db.close()
 }
 |v}
@@ -6252,20 +6452,20 @@ fn main(root: Root) -> Result[(), IoError] {
     let clock = root.clock
     let start = clock.now_ms()
     let shared = sql.memory()?
-    shared.exec("CREATE TABLE t (task INTEGER, n INTEGER)", [])?
+    shared.exec(sql"CREATE TABLE t (task INTEGER, n INTEGER)")?
     let counts = group g {
         for task in 0..<8 {
             g.go(|| {
                 let own = sql.memory()
                 let mut i = 0
                 while i < 50 {
-                    shared.exec("INSERT INTO t (task, n) VALUES (?, ?)", [sql.Int(task), sql.Int(i)])
+                    shared.exec(sql.raw("INSERT INTO t (task, n) VALUES (?, ?)", [sql.Int(task), sql.Int(i)]))
                     i = i + 1
                 }
-                let mine = shared.query("SELECT COUNT(*) AS c FROM t WHERE task = ?", [sql.Int(task)])
+                let mine = shared.query(sql.raw("SELECT COUNT(*) AS c FROM t WHERE task = ?", [sql.Int(task)]))
                 let squares = match own {
                     Ok(db) => {
-                        let s = db.query("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 20000) SELECT SUM(x * x) AS s FROM c", [])
+                        let s = db.query(sql"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 20000) SELECT SUM(x * x) AS s FROM c")
                         db.close()
                         s.map(|rows| rows[0].int("s") ?? 0) ?? -1
                     },
@@ -6276,17 +6476,17 @@ fn main(root: Root) -> Result[(), IoError] {
         }
     }
     out.print("{counts.map(|p| p.0)} {counts.all(|p| p.1 == 2666866670000)}")
-    let total = shared.query("SELECT COUNT(*) AS c, SUM(n) AS s FROM t", [])?
+    let total = shared.query(sql"SELECT COUNT(*) AS c, SUM(n) AS s FROM t")?
     out.print("{total[0].int("c") ?? 0} {total[0].int("s") ?? 0}")
     // one slow statement per connection: one waiting for the connection
     // when cancelled would still run once it got it
     let other = sql.memory()?
     let slow = group g until clock.after(50) {
-        g.go(|| shared.query("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000000) SELECT COUNT(*) AS n FROM c", []).is_ok())
-        g.go(|| other.exec("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000000) SELECT COUNT(*) FROM c", []).is_ok())
+        g.go(|| shared.query(sql"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000000) SELECT COUNT(*) AS n FROM c").is_ok())
+        g.go(|| other.exec(sql"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000000) SELECT COUNT(*) FROM c").is_ok())
     }
-    let after = shared.query("SELECT COUNT(*) AS c FROM t", [])?
-    let one = other.query("SELECT 1 AS one", [])?
+    let after = shared.query(sql"SELECT COUNT(*) AS c FROM t")?
+    let one = other.query(sql"SELECT 1 AS one")?
     // a billion rows would take minutes: the cancelled queries stopped
     out.print("{slow} {after[0].int("c") ?? 0} {one[0].int("one") ?? 0} {clock.now_ms() - start < 30000}")
     other.close()?
@@ -6300,13 +6500,13 @@ fn main(root: Root) -> Result[(), IoError] {
 
 fn main(root: Root) -> Result[(), IoError] {
     let db = sql.memory()?
-    db.exec("CREATE TABLE t (task INTEGER, n INTEGER)", [])?
+    db.exec(sql"CREATE TABLE t (task INTEGER, n INTEGER)")?
     let done = group g {
         for task in 0..<6 {
             g.go(|| {
                 let mut ok = 0
                 for n in 0..<20 {
-                    if db.exec("INSERT INTO t VALUES (?, ?)", [sql.Int(task), sql.Int(n)]).is_ok() {
+                    if db.exec(sql.raw("INSERT INTO t VALUES (?, ?)", [sql.Int(task), sql.Int(n)])).is_ok() {
                         ok = ok + 1
                     }
                 }
@@ -6314,7 +6514,7 @@ fn main(root: Root) -> Result[(), IoError] {
             })
         }
     }
-    let r = db.query_one("SELECT count(*) AS c, sum(n) AS s FROM t", [])?
+    let r = db.query_one(sql"SELECT count(*) AS c, sum(n) AS s FROM t")?
     root.stdout.print("{done} {r}")
     db.close()
 }
@@ -10731,20 +10931,20 @@ fn main(root: Root) -> Result[(), IoError] {
     out.print("{from_toml == Ok(inv)} {toml_number.err()}")
     // sql: text columns, read back as the same numbers
     let db = sql.memory()?
-    db.exec("CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance TEXT, atoms TEXT, \"credit-limit\" TEXT)", [])?
+    db.exec(sql"CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance TEXT, atoms TEXT, \"credit-limit\" TEXT)")?
     let rich = Account { id: 1, balance: d("1000000000000000000000.01"), atoms, limit: Some(d("500.00")) }
     let poor = Account { id: 2, balance: d("-0.05"), atoms: bigint.zero(), limit: None }
-    db.exec("INSERT INTO accounts VALUES (?, ?, ?, ?)", sql.values(rich))?
-    db.exec("INSERT INTO accounts VALUES (?, ?, ?, ?)", sql.values(poor))?
-    let all: List[Account] = db.all("SELECT * FROM accounts ORDER BY id", [])?
+    db.exec(sql.raw("INSERT INTO accounts VALUES (?, ?, ?, ?)", sql.values(rich)))?
+    db.exec(sql.raw("INSERT INTO accounts VALUES (?, ?, ?, ?)", sql.values(poor)))?
+    let all: List[Account] = db.all(sql"SELECT * FROM accounts ORDER BY id")?
     out.print("{all == [rich, poor]} {sql.values(rich)}")
-    db.exec("INSERT INTO accounts VALUES (3, 'ten', '1', NULL)", [])?
-    db.exec("INSERT INTO accounts VALUES (5, '1', '1.5', NULL)", [])?
+    db.exec(sql"INSERT INTO accounts VALUES (3, 'ten', '1', NULL)")?
+    db.exec(sql"INSERT INTO accounts VALUES (5, '1', '1.5', NULL)")?
     for id in [3, 5] {
-        let one: Result[Option[Account], IoError] = db.one("SELECT * FROM accounts WHERE id = ?", [sql.Int(id)])
+        let one: Result[Option[Account], IoError] = db.one(sql.raw("SELECT * FROM accounts WHERE id = ?", [sql.Int(id)]))
         out.print("{one.err()}")
     }
-    let sum: List[Account] = db.all("SELECT * FROM accounts WHERE id < 3 ORDER BY id", [])?
+    let sum: List[Account] = db.all(sql"SELECT * FROM accounts WHERE id < 3 ORDER BY id")?
     out.print("{sum.fold(decimal.zero(), |acc, a| acc.add(a.balance)).to_fixed(2)}")
     Ok(())
 }
@@ -17568,6 +17768,30 @@ fn main(root: Root) {
   out "iter-collections"
     "use collections\n\nfn evens(xs: List[Int]) -> Iter[Int] {\n    for x in xs {\n        if x % 2 == 0 {\n            yield x\n        }\n    }\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    let mut m: Map[Str, Int] = map()\n    m[\"x\"] = 1\n    m[\"y\"] = 2\n    for (k, v) in m.iter() {\n        out.print(\"{k}={v}\")\n    }\n    let s = collections.set_of([3, 1, 3, 2])\n    out.print(\"{s.iter().map(|x| x + 1).to_list()} {evens([1, 2, 3, 4]).zip(s.iter()).to_list()}\")\n}\n"
     "x=1\ny=2\n[4, 2, 3] [(2, 3), (4, 1)]\n";
+  (* refined types: a literal checked where it is written, `T.from` for
+     any other value, and json and yaml checking each one they read *)
+  out "refined-types"
+    "use json\nuse yaml\n\ntype Port = Int where 1..=65535\ntype Replicas = Int where 0..\ntype Label = Str where len 1..=63\ntype Small = UInt8 where ..<100\n\nstruct Spec {\n    name: Label,\n    port: Port,\n    replicas: Replicas,\n    ports: List[Port],\n    small: Option[Small],\n}\n\nfn next(p: Port) -> Int {\n    p + 1\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    let p: Port = 8080\n    let n: Int = p\n    out.print(\"{p} {next(p)} {n} {p == 8080} {p < 9000} {p * 2}\")\n    match Port.from(70000) {\n        Ok(q) => out.print(\"ok {q}\"),\n        Err(e) => out.print(e),\n    }\n    let q = Port.from(443) ?? p\n    let l: Label = \"web\"\n    out.print(\"{q} {l} {l.len()} {l.to_upper()}\")\n    match q {\n        443 => out.print(\"https\"),\n        _ => out.print(\"other\"),\n    }\n    let ok: Result[Spec, Str] = json.decode(`{\"name\": \"web\", \"port\": 80, \"replicas\": 3, \"ports\": [1, 2]}`)\n    match ok {\n        Ok(s) => out.print(\"{s} {json.encode(s)}\"),\n        Err(e) => out.print(e),\n    }\n    for t in [`{\"name\": \"web\", \"port\": 0, \"replicas\": 3, \"ports\": []}`, `{\"name\": \"\", \"port\": 1, \"replicas\": 3, \"ports\": []}`, `{\"name\": \"a\", \"port\": 1, \"replicas\": -1, \"ports\": []}`, `{\"name\": \"a\", \"port\": 1, \"replicas\": 1, \"ports\": [5, 70000]}`, `{\"name\": \"a\", \"port\": 1, \"replicas\": 1, \"ports\": [], \"small\": 150}`] {\n        let r: Result[Spec, Str] = json.decode(t)\n        match r {\n            Ok(s) => out.print(\"ok {s}\"),\n            Err(e) => out.print(e),\n        }\n    }\n    let y: Result[Spec, Str] = yaml.decode(\"name: web\\nport: 99999\\nreplicas: 1\\nports: []\\n\")\n    out.print(\"{y}\")\n    let xs: List[Port] = [80, 443]\n    let one: Result[Port, Str] = json.decode(\"0\")\n    out.print(\"{xs} {xs.fold(0, |a, x| a + x)} {one}\")\n}\n"
+    "8080 8081 8080 true true 16160\nexpected a whole number from 1 to 65535, found 70000\n443 web 3 WEB\nhttps\nSpec { name: \"web\", port: 80, replicas: 3, ports: [1, 2], small: None } {\"name\":\"web\",\"port\":80,\"replicas\":3,\"ports\":[1,2]}\n`port`: expected a whole number from 1 to 65535, found 0\n`name`: expected a length from 1 to 63, found 0\n`replicas`: expected a whole number of at least 0, found -1\n`ports[1]`: expected a whole number from 1 to 65535, found 70000\n`small`: expected a whole number of at most 99, found 150\nErr(\"`port`: expected a whole number from 1 to 65535, found 99999\")\n[80, 443] 523 Err(\"expected a whole number from 1 to 65535, found 0\")\n";
+  out "refined-module" ~modules:[ ("net", "pub type Port = Int where 1..=65535\n\npub fn show(p: Port) -> Str {\n    \"port {p}\"\n}\n") ]
+    "use net\n\nfn main(root: Root) {\n    let p: net.Port = 22\n    root.stdout.print(net.show(p))\n    match net.Port.from(0) {\n        Ok(q) => root.stdout.print(\"{q}\"),\n        Err(e) => root.stdout.print(e),\n    }\n}\n"
+    "port 22\nexpected a whole number from 1 to 65535, found 0\n";
+  errs "refined-literal" "type Port = Int where 1..=65535\n\nfn main() {\n    let p: Port = 0\n    let q: Port = -1\n    let r: Port = 65536\n}\n" [ "E0140"; "E0140"; "E0140" ];
+  errs "refined-str-literal" "type Label = Str where len 1..=3\n\nfn main() {\n    let a: Label = \"abcd\"\n    let b: Label = \"\"\n    let c: Label = \"abc\"\n}\n" [ "E0140"; "E0140" ];
+  errs "refined-list-literal" "type Port = Int where 1..=65535\n\nfn main() {\n    let xs: List[Port] = [1, 0]\n}\n" [ "E0140" ];
+  errs "refined-arg-literal" "type Port = Int where 1..=65535\n\nfn f(p: Port) {}\n\nfn main() {\n    f(70000)\n}\n" [ "E0140" ];
+  says "refined-from-base" "type Port = Int where 1..=65535\n\nfn main() {\n    let n = 5\n    let p: Port = n\n}\n" "E0201" "Port.from(v)";
+  errs "refined-arith-is-base" "type Port = Int where 1..=65535\n\nfn main() {\n    let p: Port = 1\n    let q: Port = p + 1\n}\n" [ "E0201" ];
+  errs "refined-not-in-containers" "type Port = Int where 1..=65535\n\nfn main() {\n    let p: Port = 1\n    let xs: List[Int] = [p]\n}\n" [ "E0201" ];
+  errs "refined-bad-base" "type F = Float where 1..=2\n\nfn main() {}\n" [ "E0141" ];
+  errs "refined-str-needs-len" "type S = Str where 1..=2\n\nfn main() {}\n" [ "E0141" ];
+  errs "refined-int-no-len" "type S = Int where len 1..=2\n\nfn main() {}\n" [ "E0141" ];
+  errs "refined-empty-range" "type S = Int where 5..=1\n\nfn main() {}\n" [ "E0141" ];
+  errs "refined-fixed-range" "type S = UInt8 where 0..=300\n\nfn main() {}\n" [ "E0141" ];
+  errs "refined-generic" "type S[T] = Int where 0..\n\nfn main() {}\n" [ "E0141" ];
+  errs "refined-no-end" "type S = Int where ..\n\nfn main() {}\n" [ "E0003" ];
+  errs "refined-match-result" "type Port = Int where 1..=65535\n\nfn pick(b: Bool) -> Port {\n    match b {\n        true => 0,\n        false => 80,\n    }\n}\n\nfn main() {}\n" [ "E0140" ];
+  errs "refined-other-fn" "type Port = Int where 1..=65535\n\nfn main() {\n    let p = Port.parse(1)\n}\n" [ "E0108" ];
   errs "yield-not-iter" "fn f() -> Int {\n    yield 1\n    2\n}\n\nfn main() {}\n" [ "E0134" ];
   errs "yield-in-closure" "fn f() -> Iter[Int] {\n    let g = || {\n        yield 1\n    }\n    yield 2\n}\n\nfn main() {}\n" [ "E0134" ];
   errs "yield-wrong-type" "fn f() -> Iter[Int] {\n    yield \"a\"\n}\n\nfn main() {}\n" [ "E0201" ];
@@ -18198,6 +18422,21 @@ fn main(root: Root) {
   errs "struct-contains-itself" "struct Pair {\n    a: Int,\n    rest: Wrap,\n}\n\nstruct Wrap {\n    p: Pair,\n}\n\nfn main() {}\n" [ "E0114"; "E0114" ];
   errs "struct-contains-itself-generic" "struct Holder[A] {\n    x: A,\n}\n\nstruct T {\n    h: Holder[(Int, T)],\n}\n\nfn main() {}\n" [ "E0114" ];
   errs "struct-contains-itself-array" "struct G {\n    cells: Array[G, 2],\n}\n\nfn main() {}\n" [ "E0114" ];
+  (* E0117: a type that holds itself with type arguments that grow would be a
+     new type at each level; building one never ended *)
+  says "type-grows" "enum Nested[T] {\n    Leaf(T),\n    More(Option[Nested[List[T]]]),\n}\n\nfn main(root: Root) {\n    let n: Nested[Int] = Leaf(1)\n}\n" "E0117"
+    "`Nested` holds itself with type arguments that grow: variant `More` holds `Nested[List[T]]`";
+  errs "type-grows-unused" "enum Nested[T] {\n    Leaf(T),\n    More(Option[Nested[List[T]]]),\n}\n\nfn main() {}\n" [ "E0117" ];
+  says "type-grows-through" "struct A[T] {\n    b: Option[B[T]],\n}\n\nstruct B[T] {\n    a: Option[A[List[T]]],\n}\n\nfn main() {}\n" "E0117"
+    "`B` holds itself with type arguments that grow: field `a` holds `A[List[T]]`, which holds `B` again";
+  errs "type-grows-through-once" "struct A[T] {\n    b: Option[B[T]],\n}\n\nstruct B[T] {\n    a: Option[A[List[T]]],\n}\n\nfn main() {}\n" [ "E0117" ];
+  says "type-grows-tuple" "enum Pair[T] {\n    End,\n    Two(Map[Str, Pair[(T, Int)]]),\n}\n\nfn main() {}\n" "E0117" "variant `Two` holds `Pair[(T, Int)]`";
+  errs "type-grows-second-param" "enum P[A, B] {\n    End,\n    More(A, Option[P[B, List[A]]]),\n}\n\nfn main() {}\n" [ "E0117" ];
+  errs "type-grows-by-value" "struct Big[T] {\n    me: Big[(T, T)],\n}\n\nfn main() {}\n" [ "E0114"; "E0117" ];
+  (* its own parameters, swapped, or fixed ones: a finite set of types *)
+  out "type-holds-itself-fine"
+    "struct S[T] {\n    x: Option[S[Int]],\n    y: T,\n}\n\nenum Sw[A, B] {\n    Nil,\n    Cons(A, Sw[B, A]),\n}\n\nenum Tree[T] {\n    Leaf(T),\n    Node(List[Tree[T]]),\n}\n\nfn depth[A, B](s: Sw[A, B]) -> Int {\n    match s {\n        Nil => 0,\n        Cons(_, rest) => 1 + depth(rest),\n    }\n}\n\nfn main(root: Root) {\n    let s: S[Str] = S { x: Some(S { x: None, y: 2 }), y: \"a\" }\n    let t: Sw[Int, Str] = Cons(1, Cons(\"b\", Cons(3, Nil)))\n    let r: Tree[Int] = Node([Leaf(1), Node([])])\n    let kids = match r {\n        Node(ks) => ks.len(),\n        Leaf(_) => 0,\n    }\n    root.stdout.print(\"{s.y} {depth(t)} {kids}\")\n}\n"
+    "a 3 2\n";
   out "struct-recursive-indirect"
     ("struct Node {\n    v: Int,\n    next: Option[Node],\n}\n\nstruct Tree {\n    v: Int,\n    kids: List[Tree],\n}\n\n"
      ^ "fn sum(t: Tree) -> Int {\n    t.kids.fold(t.v, |a, k| a + sum(k))\n}\n\n"
@@ -22891,25 +23130,25 @@ struct Row {
 
 fn main(root: Root) -> Result[(), IoError] {
     let db = sql.memory()?
-    db.exec("CREATE TABLE t (id INTEGER, \"full-name\" TEXT, \"Note Text\" TEXT)", [])?
-    db.exec("INSERT INTO t VALUES (?, ?, ?)", sql.values(Row { id: 1, full_name: "Ada", note: Some("n") }))?
-    let all: List[Row] = db.all("SELECT * FROM t", [])?
+    db.exec(sql"CREATE TABLE t (id INTEGER, \"full-name\" TEXT, \"Note Text\" TEXT)")?
+    db.exec(sql.raw("INSERT INTO t VALUES (?, ?, ?)", sql.values(Row { id: 1, full_name: "Ada", note: Some("n") })))?
+    let all: List[Row] = db.all(sql"SELECT * FROM t")?
     for r in all {
         root.stdout.print("{r.id} {r.full_name} {r.note ?? "-"}")
     }
-    for row in db.query("SELECT * FROM t", [])? {
+    for row in db.query(sql"SELECT * FROM t")? {
         let r: Row = sql.decode(row)?
         root.stdout.print(r.full_name)
     }
-    let bad: Result[List[Row], IoError] = db.all("SELECT id FROM t", [])
+    let bad: Result[List[Row], IoError] = db.all(sql"SELECT id FROM t")
     root.stdout.print("{bad}")
-    let nul: Result[List[Row], IoError] = db.all("SELECT id, NULL AS \"full-name\", NULL AS \"Note Text\" FROM t", [])
+    let nul: Result[List[Row], IoError] = db.all(sql"SELECT id, NULL AS \"full-name\", NULL AS \"Note Text\" FROM t")
     root.stdout.print("{nul}")
-    let wrong: Result[List[Row], IoError] = db.all("SELECT id, 5 AS \"full-name\", 'x' AS \"Note Text\" FROM t", [])
+    let wrong: Result[List[Row], IoError] = db.all(sql"SELECT id, 5 AS \"full-name\", 'x' AS \"Note Text\" FROM t")
     root.stdout.print("{wrong}")
-    let one: Option[Row] = db.one("SELECT * FROM t WHERE id = ?", [sql.Int(1)])?
+    let one: Option[Row] = db.one(sql.raw("SELECT * FROM t WHERE id = ?", [sql.Int(1)]))?
     root.stdout.print("{one.map(|r| r.full_name) ?? "none"}")
-    let none: Option[Row] = db.one("SELECT * FROM t WHERE id = 9", [])?
+    let none: Option[Row] = db.one(sql"SELECT * FROM t WHERE id = 9")?
     root.stdout.print("{none.is_none()}")
     Ok(())
 }
@@ -23430,12 +23669,14 @@ fn shape() -> shape.Of[Pet] {
       (main "    let d = Dir { name: \"/\", files: [File.Plain(\"x\"), File.Sub(Dir { name: \"s\", files: [] })] }\n    let ds: shape.Of[Dir] = shape.of()\n    let fs: shape.Of[File] = shape.of()\n    out.print(describe(ds.ty))\n    out.print(describe(fs.ty))\n    out.print(\"{round(d, ds) == Ok(d)} {round(File.Sub(d), fs) == Ok(File.Sub(d))}\")\n")
       "Dir(name: Str, files: List[File<Plain[Str] | Sub[^Dir]>])\nFile<Plain[Str] | Sub[Dir(name: Str, files: List[^File])]>\ntrue true\n";
     errs "derive-shape-self-clean" (main "") []);
+   (* E0117, not E0132 too, for one whose type arguments grow *)
+   errs "derive-shape-grows" "@derive(shape)\nenum Nested[T] {\n    Leaf(T),\n    More(Option[Nested[List[T]]]),\n}\nfn main() {}\n" [ "E0117" ];
    (* E0132: one that holds itself with other type arguments *)
-   says "derive-shape-grows" "@derive(shape)\nenum Nested[T] {\n    Leaf(T),\n    More(Option[Nested[List[T]]]),\n}\nfn main() {}\n" "E0132"
+   says "derive-shape-other-args" "@derive(shape)\nenum Nested[T] {\n    Leaf(T),\n    More(Option[Nested[Int]]),\n}\nfn main() {}\n" "E0132"
      "`@derive(shape)` on `Nested`: variant `More` holds a `Nested` with other type arguments";
    says "derive-shape-grows-why" "@derive(shape)\nstruct N[T] {\n    n: List[N[Int]],\n}\nfn main() {}\n" "E0132" "with others, each level would be a type of its own";
    (* one broken shape is reported where it is, not again where it is used *)
-   errs "derive-shape-once" "@derive(shape)\nstruct Tree[T] {\n    kids: List[Tree[Option[T]]],\n}\n\n@derive(shape)\nstruct A {\n    f: Fs,\n}\n\n@derive(shape)\nstruct O {\n    t: Tree[Int],\n    a: A,\n}\nfn main() {}\n" [ "E0132"; "E0132" ];
+   errs "derive-shape-once" "@derive(shape)\nstruct Tree[T] {\n    kids: List[Tree[Int]],\n}\n\n@derive(shape)\nstruct A {\n    f: Fs,\n}\n\n@derive(shape)\nstruct O {\n    t: Tree[Int],\n    a: A,\n}\nfn main() {}\n" [ "E0132"; "E0132" ];
    (* `@tag(...)`: a library's own words for a field, carried by its shape *)
    out "derive-shape-tags"
      "use shape\n\n@derive(shape)\nstruct Row {\n    name: Str @key(\"full-name\") @tag(\"table.width=20\"),\n    secret: Str @tag(\"table.skip\", \"audit\"),\n    age: Int,\n}\n\nfn main(root: Root) {\n    let s: shape.Of[Row] = shape.of()\n    match s.ty {\n        shape.Struct(_, fs) => {\n            for f in fs {\n                root.stdout.print(\"{f.key} {f.tags} {shape.tag(f, \"table.skip\")} {shape.tag(f, \"table.width\")} {shape.tag(f, \"table\")}\")\n            }\n        },\n        _ => {},\n    }\n}\n"
@@ -23560,15 +23801,15 @@ struct Row {
 
 fn main(root: Root) -> Result[(), IoError] {
     let db = sql.memory()?
-    db.exec("CREATE TABLE t (id TEXT, other TEXT, name TEXT)")?
-    db.exec("INSERT INTO t VALUES (?, ?, ?)", sql.values(Row { id: Id { n: 7 }, other: None, name: "a" }))?
-    db.exec("INSERT INTO t VALUES (?, ?, ?)", sql.values(Row { id: Id { n: 8 }, other: Some(Id { n: 9 }), name: "b" }))?
-    db.exec("INSERT INTO t VALUES ('x', NULL, 'c')")?
-    let rows: List[Row] = db.all("SELECT * FROM t WHERE name != 'c' ORDER BY name")?
+    db.exec(sql"CREATE TABLE t (id TEXT, other TEXT, name TEXT)")?
+    db.exec(sql.raw("INSERT INTO t VALUES (?, ?, ?)", sql.values(Row { id: Id { n: 7 }, other: None, name: "a" })))?
+    db.exec(sql.raw("INSERT INTO t VALUES (?, ?, ?)", sql.values(Row { id: Id { n: 8 }, other: Some(Id { n: 9 }), name: "b" })))?
+    db.exec(sql"INSERT INTO t VALUES ('x', NULL, 'c')")?
+    let rows: List[Row] = db.all(sql"SELECT * FROM t WHERE name != 'c' ORDER BY name")?
     root.stdout.print("{rows}")
-    let raw = db.query("SELECT other FROM t WHERE name = 'b'")?
+    let raw = db.query(sql"SELECT other FROM t WHERE name = 'b'")?
     root.stdout.print("{raw[0].values}")
-    let bad: Result[Option[Row], IoError] = db.one("SELECT * FROM t WHERE name = 'c'")
+    let bad: Result[Option[Row], IoError] = db.one(sql"SELECT * FROM t WHERE name = 'c'")
     root.stdout.print("{bad}")
     Ok(())
 }
@@ -23632,7 +23873,7 @@ fn main(root: Root) {
     says "convert-no-decode" (enc_only ^ "fn main() {\n    let x: Result[Id, Str] = json.decode(\"1\")\n}\n") "E0212" "`json.decode` cannot convert `Id`: it has no `@decode` function";
     says "convert-no-decode-note" (enc_only ^ "fn main() {\n    let x: Result[Id, Str] = json.decode(\"1\")\n}\n") "E0212" "add a `@decode` function beside `Id`: `fn(Str) -> Result[Id, Str]`";
     says "convert-no-decode-inside" (enc_only ^ "fn main() {\n    let x: Result[List[Id], Str] = json.decode(\"1\")\n}\n") "E0212" "it holds `Id`, which has no `@decode` function";
-    says "convert-no-decode-sql" (enc_only ^ "fn f(db: sql.Db) {\n    let x: Result[List[Row], IoError] = db.all(\"\")\n}\n\nfn main() {}\n") "E0212" "`db.all` cannot convert `Row`: it holds `Id`, which has no `@decode` function";
+    says "convert-no-decode-sql" (enc_only ^ "fn f(db: sql.Db) {\n    let x: Result[List[Row], IoError] = db.all(sql\"\")\n}\n\nfn main() {}\n") "E0212" "`db.all` cannot convert `Row`: it holds `Id`, which has no `@decode` function";
     says "convert-no-encode" ("use json\n\nstruct Id {\n    n: Int,\n}\n\n@decode\nfn id_from(n: Int) -> Result[Id, Str] {\n    Ok(Id { n })\n}\n\nfn main() {\n    let _ = json.encode(Id { n: 1 })\n}\n") "E0212" "add an `@encode` function beside `Id`: `fn(Id) -> Int`";
     (* a representation the format has no form for *)
     says "convert-rep-bytes" ("use json\n\nstruct B {\n    n: Int,\n}\n\n@encode\nfn b_bytes(x: B) -> Bytes {\n    \"\".to_bytes()\n}\n\nfn main() {\n    let _ = json.encode(B { n: 1 })\n}\n") "E0212" "it holds `Bytes` through the representation of `B`, which has no JSON form";

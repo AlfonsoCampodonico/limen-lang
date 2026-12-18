@@ -29,6 +29,34 @@ let builtin_bounds = [ "Ordered"; "Key" ]
    methods in [ifaces] mention them as TParam. *)
 let iface_gen : (string, string list) Hashtbl.t = Hashtbl.create 8
 
+(* The refinement of each refined type, by qualified name; its base is in
+   [Types.refined]. *)
+let refines : (string, Ast.refine) Hashtbl.t = Hashtbl.create 8
+
+(* [t] with a refined type replaced by its base, as operators see it. *)
+let unrefined t = match repr t with TRefined (_, b) -> b | t -> t
+
+(* [got] as it goes where [want] is expected: a refined value where its
+   base is expected is the base. *)
+let widened got want = match (repr got, repr want) with TRefined (_, b), (TInt | TStr | TFixed _) -> b | _ -> got
+
+(* Does integer [v] lie in refinement [r]'s range? *)
+let in_range (r : Ast.refine) v =
+  (match r.rf_lo with Some l -> Int64.compare v l >= 0 | None -> true) && match r.rf_hi with Some h -> Int64.compare v h <= 0 | None -> true
+
+(* The values a refined type holds, for messages: "1 to 65535", "at least 0",
+   "lengths from 1 to 63". *)
+let range_words (r : Ast.refine) =
+  let s = Int64.to_string in
+  let core =
+    match (r.rf_lo, r.rf_hi) with
+    | Some l, Some h -> sprintf "%s to %s" (s l) (s h)
+    | Some l, None -> sprintf "at least %s" (s l)
+    | None, Some h -> sprintf "at most %s" (s h)
+    | None, None -> "any"
+  in
+  if r.rf_len then "lengths " ^ core else core
+
 (* The calls `x.m()` through a bound whose interface has a default `m`, by
    the span of `m`: that interface and its arguments. Lowering calls the
    default, `I$m`, for a type without a method `m` of its own. *)
@@ -331,6 +359,8 @@ let int_conversion want got =
   match (repr want, repr got) with
   | (TFixed _ as w), (TInt | TFixed _) -> [ sprintf "convert it with `.to_%s()`" (String.lowercase_ascii (show w)) ]
   | TInt, TFixed _ -> [ "convert it with `.to_int()`" ]
+  | TFloat32, TFloat -> [ "convert it with `.to_float32()`" ]
+  | TFloat, TFloat32 -> [ "convert it with `.to_float()`" ]
   | _ -> []
 
 let unify_at ctx span want got =
@@ -346,7 +376,16 @@ let does_not_fit v s bits =
   let lo, hi = fixed_range s bits in
   sprintf "%s does not fit in %s `%s`, which holds %s to %s" v (if s then "an" else "a") (show (TFixed (s, bits))) lo hi
 
-let builtin_types = [ "Int"; "Float"; "Bool"; "Str"; "Bytes"; "List"; "Array"; "Chan"; "Atomic"; "Shared"; "Root"; "Net"; "Fs"; "Stdout"; "Stderr"; "Clock"; "Listen"; "Listener"; "Conn"; "Rand"; "Stdin"; "Env"; "Exec"; "Foreign"; "Revoker"; "Signals"; "UdpConn"; "UdpListener"; "UdpPeer"; "Map" ]
+(* The bytes a `Simd` lane of type [t] takes, if [t] can be one. *)
+let simd_lane_bytes t =
+  match repr t with
+  | TInt | TFloat -> Some 8
+  | TFloat32 -> Some 4
+  | TFixed (_, bits) -> Some (bits / 8)
+  | TBool -> Some 1
+  | _ -> None
+
+let builtin_types = [ "Int"; "Float"; "Float32"; "Bool"; "Str"; "Bytes"; "List"; "Array"; "Simd"; "Chan"; "Atomic"; "Shared"; "Root"; "Net"; "Fs"; "Stdout"; "Stderr"; "Clock"; "Listen"; "Listener"; "Conn"; "Rand"; "Stdin"; "Env"; "Exec"; "Foreign"; "Revoker"; "Signals"; "UdpConn"; "UdpListener"; "UdpPeer"; "Map" ]
 
 (* Names other languages use for ambient I/O, mapped to the capability way. *)
 let ambient =
@@ -385,6 +424,29 @@ let rec resolve ctx env (te : ty_expr) : ty =
     (* generic over the length: `fn sum[N](xs: Array[Int, N])` *)
     param_kind ctx g true tspan;
     TArray (resolve ctx env elt, List.assoc g env)
+  | TyName ("Simd", [ elt; { tdesc = TyInt n; _ } ]) -> (
+    let lane = resolve ctx env elt in
+    match simd_lane_bytes lane with
+    | None when repr lane = TErr -> TErr
+    | None ->
+      err ctx "E0102" elt.tspan (sprintf "a `Simd` lane is a number type or Bool, not `%s`" (show lane))
+        ~notes:[ "Int, Int8 to Int32, UInt8 to UInt64, Float, Float32 or Bool" ];
+      TErr
+    | Some bytes ->
+      if not (List.mem n [ 2; 4; 8; 16; 32; 64 ]) then begin
+        err ctx "E0102" te.tspan (sprintf "a `Simd` has 2, 4, 8, 16, 32 or 64 lanes, not %d" n);
+        TErr
+      end
+      else if n * bytes > 64 then begin
+        err ctx "E0102" te.tspan
+          (sprintf "`Simd[%s, %d]` is %d bytes, more than the 64 of the widest vector register" (show lane) n (n * bytes))
+          ~notes:[ sprintf "`Simd[%s, %d]` is the widest" (show lane) (64 / bytes) ];
+        TErr
+      end
+      else TSimd (lane, n))
+  | TyName ("Simd", _) ->
+    err ctx "E0109" te.tspan "`Simd` takes a lane type and a number of lanes, as in `Simd[Float32, 8]`";
+    TErr
   | TyName ("Array", _) ->
     err ctx "E0109" te.tspan "`Array` takes an element type and a size, as in `Array[Float, 4]`"
       ~notes:[ "the size is a number, or a type parameter that stands for one: `fn sum[N](xs: Array[Int, N])`" ];
@@ -419,6 +481,7 @@ let rec resolve ctx env (te : ty_expr) : ty =
     match n with
     | "Int" -> simple TInt
     | "Float" -> simple TFloat
+    | "Float32" -> simple TFloat32
     | "Bool" -> simple TBool
     | "Str" -> simple TStr
     | "Bytes" -> simple TBytes
@@ -448,6 +511,9 @@ let rec resolve ctx env (te : ty_expr) : ty =
     | "Atomic" -> simple TAtomic
     | "Shared" -> if want 1 then TShared (List.hd args') else TErr
     | "Map" -> if want 2 then TMap (List.nth args' 0, List.nth args' 1) else TErr
+    | _ when (not (List.mem_assoc n env)) && Hashtbl.mem Types.refined n ->
+      deprecated_use ctx ~what:(short n) ~key:n te.tspan;
+      simple (TRefined (n, Hashtbl.find Types.refined n))
     | _ -> (
       match List.assoc_opt n env with
       | Some t -> param_kind ctx n false te.tspan; simple t
@@ -583,7 +649,7 @@ let visible_names ctx f =
   List.concat_map (fun s -> List.of_seq (Hashtbl.to_seq_keys s.vars)) f.scopes
   @ List.of_seq (Hashtbl.to_seq_keys ctx.fns)
   @ List.of_seq (Hashtbl.to_seq_keys ctx.owners)
-  @ [ "panic"; "channel"; "atomic"; "shared"; "assert"; "assert_eq"; "map"; "catch"; "bytes"; "bytes_of"; "keep"; "embed"; "embed_bytes"; "embed_dir"; "default" ]
+  @ [ "panic"; "channel"; "atomic"; "shared"; "assert"; "assert_eq"; "map"; "catch"; "bytes"; "bytes_of"; "keep"; "embed"; "embed_bytes"; "embed_dir"; "default"; "splat"; "simd" ]
 
 (* Generic functions' bounds: function -> type parameter -> interfaces. *)
 let fn_bounds : (string, (string * bound list) list) Hashtbl.t = Hashtbl.create 8
@@ -957,6 +1023,7 @@ let builtin_tname t =
   match repr t with
   | TInt -> Some "Int"
   | TFloat -> Some "Float"
+  | TFloat32 -> Some "Float32"
   | TBool -> Some "Bool"
   | TStr -> Some "Str"
   | TBytes -> Some "Bytes"
@@ -1009,20 +1076,21 @@ let build_methods (t : ty) : (string * (unit -> ty list * ty)) list =
       m "reserve" [ TInt ] TUnit ]
     @ List.concat_map (fun (n, t) -> [ m n [ TInt ] t; m ("put_" ^ n) [ TInt; t ] TUnit ]) bytes_fixed
   | TInt ->
-    [ m "to_str" [] TStr; m "to_float" [] TFloat; m "abs" [] TInt; m "to_char" [] TStr; m "min" [ TInt ] TInt;
+    [ m "to_str" [] TStr; m "to_float" [] TFloat; m "to_float32" [] TFloat32; m "abs" [] TInt; m "to_char" [] TStr; m "min" [ TInt ] TInt;
       m "max" [ TInt ] TInt; m "shift_right_unsigned" [ TInt ] TInt;
       (* to a fixed-size type, keeping the low bits: wraps *)
       m "to_int8" [] (TFixed (true, 8)); m "to_int16" [] (TFixed (true, 16)); m "to_int32" [] (TFixed (true, 32));
       m "to_uint8" [] (TFixed (false, 8)); m "to_uint16" [] (TFixed (false, 16)); m "to_uint32" [] (TFixed (false, 32));
       m "to_uint64" [] (TFixed (false, 64)) ]
   | TFixed (s, _) ->
-    [ m "to_int" [] TInt; m "to_str" [] TStr; m "to_float" [] TFloat; m "min" [ t ] t; m "max" [ t ] t;
+    [ m "to_int" [] TInt; m "to_str" [] TStr; m "to_float" [] TFloat; m "to_float32" [] TFloat32; m "min" [ t ] t; m "max" [ t ] t;
       m "to_int8" [] (TFixed (true, 8)); m "to_int16" [] (TFixed (true, 16)); m "to_int32" [] (TFixed (true, 32));
       m "to_uint8" [] (TFixed (false, 8)); m "to_uint16" [] (TFixed (false, 16)); m "to_uint32" [] (TFixed (false, 32));
       m "to_uint64" [] (TFixed (false, 64)); m "rotate_left" [ TInt ] t; m "rotate_right" [ TInt ] t ]
     @ if s then [ m "abs" [] t ] else []
   | TFloat -> [ m "to_str" [] TStr; m "to_int" [] TInt; m "abs" [] TFloat; m "sqrt" [] TFloat;
-      m "to_fixed" [ TInt ] TStr ]
+      m "to_fixed" [ TInt ] TStr; m "to_float32" [] TFloat32 ]
+  | TFloat32 -> [ m "to_str" [] TStr; m "to_int" [] TInt; m "to_float" [] TFloat; m "abs" [] TFloat32; m "sqrt" [] TFloat32 ]
   | TBool -> [ m "to_str" [] TStr ]
   (* the types of a type with parameters are built only for the method asked for *)
   | TList a ->
@@ -1039,6 +1107,19 @@ let build_methods (t : ty) : (string * (unit -> ty list * ty)) list =
       ("entries", fun () -> ([], TList (TNamed (Ast.tuple_name 2, [ k; v ])))) ]
   | TArray (a, _) ->
     [ ("len", fun () -> ([], TInt)); ("get", fun () -> ([ TInt ], opt a)); ("to_list", fun () -> ([], TList a)); ("contains", fun () -> ([ a ], TBool)) ]
+  | TSimd (TBool, n) ->
+    let mask = TSimd (TBool, n) in
+    [ m "len" [] TInt; m "to_array" [] (TArray (TBool, TLen n)); m "any" [] TBool; m "all" [] TBool; m "count" [] TInt;
+      m "not" [] mask; m "eq" [ mask ] mask; m "ne" [ mask ] mask;
+      (* `mask.choose(a, b)`: a's lane where the mask is true, else b's;
+         the call checks that a and b have the mask's lanes *)
+      ("choose", fun () -> let u = fresh () in ([ u; u ], u)) ]
+  | TSimd (a, n) ->
+    let mask = TSimd (TBool, n) in
+    [ m "len" [] TInt; m "to_array" [] (TArray (a, TLen n));
+      m "eq" [ t ] mask; m "ne" [ t ] mask; m "lt" [ t ] mask; m "le" [ t ] mask; m "gt" [ t ] mask; m "ge" [ t ] mask;
+      m "min" [ t ] t; m "max" [ t ] t; m "sum" [] a; m "min_lane" [] a; m "max_lane" [] a ]
+    @ (match a with TFloat | TFloat32 -> [ m "sqrt" [] t ] | _ -> [])
   | TNamed ("Option", [ a ]) ->
     [ ("is_some", fun () -> ([], TBool)); ("is_none", fun () -> ([], TBool));
       ("map", fun () -> let u = fresh () in ([ TFn ([ a ], u) ], opt u)) ]
@@ -1099,8 +1180,9 @@ let int_methods = build_methods TInt
 let float_methods = build_methods TFloat
 let bool_methods = build_methods TBool
 
-let methods (t : ty) =
+let rec methods (t : ty) =
   match t with
+  | TRefined (_, b) -> methods b (* a refined value has its base's methods *)
   | TStr -> str_methods
   | TBytes -> bytes_methods
   | TInt -> int_methods
@@ -1116,7 +1198,7 @@ let unordered ctx t : ty option =
   let seen = Hashtbl.create 8 in
   let rec go t =
     match repr t with
-    | TInt | TFloat | TStr | TBytes | TBool | TUnit | TFixed _ | TVar _ | TErr -> None
+    | TInt | TFloat | TFloat32 | TStr | TBytes | TBool | TUnit | TFixed _ | TVar _ | TErr -> None
     | TParam g when bounded g "Ordered" -> None
     | TList a | TArray (a, _) -> go a
     | TNamed (n, args) as nt -> (
@@ -1506,9 +1588,127 @@ let rec place_indexes (e : expr) =
 (* Does [e] read variable [n] outside closures? *)
 let rec reads n (e : expr) = (match e.edesc with EVar m -> m = n | _ -> false) || List.exists (reads n) (expr_kids e)
 
+(* ---------- tagged strings ---------- *)
+
+(* The tagged strings checked whose call has not yet said what `V` their
+   values become: the `lit.template$()` the parser wrote, and its `V`. *)
+let pending_templates : (expr * ty * int) list ref = ref []
+
+(* [e], the parser's `lit.template$()` for `t"text {x} more"`, as the
+   `Template[V]` it stands for, `Template { parts: ["text ", " more"],
+   values: [x as a V] }`. A value of type `T` is a `V`
+   - as it is when `T` is `V`;
+   - as its text, `"{x}"`, when `V` is `Str`;
+   - wrapped in `V`'s one variant that holds just a `T`, when `V` is an enum;
+   - and for an `Option[U]`, `None` as `V`'s one variant that holds
+     nothing, and `Some(u)` wrapped as a `U` is.
+   Anything else is E0151. *)
+let fill_template ctx (e : expr) v =
+  let mk d ty sp = { edesc = d; espan = sp; ety = ty; einst = []; ecallee = None } in
+  let same a b = show (repr a) = show (repr b) in
+  let variants =
+    match repr v with
+    | TNamed (en, targs) when Hashtbl.mem ctx.enums en -> (
+      match Hashtbl.find_opt ctx.variants en with
+      | Some vs ->
+        let env = List.combine (Hashtbl.find ctx.enums en).en_gen targs in
+        Some (en, List.map (fun (n, ps) -> (n, List.map (subst env) ps)) vs)
+      | None -> None)
+    | _ -> None
+  in
+  let holding t = match variants with Some (en, vs) -> (en, List.filter (fun (_, ps) -> match ps with [ p ] -> same p t | _ -> false) vs) | None -> ("", []) in
+  let wrap en vn p (x : expr) = mk (ECall (mk (EField (mk (EVar en) TErr x.espan, vn, x.espan)) (TFn ([ p ], v)) x.espan, [ x ])) v x.espan in
+  let count = ref 0 in
+  let lift (x : expr) =
+    let t = repr x.ety in
+    if same t v then Ok x
+    else if repr v = TStr then (
+      match refused printing t with
+      | None -> Ok (mk (EStr [ SPExpr x ]) TStr x.espan)
+      | Some _ -> Error [])
+    else
+      match holding t with
+      | en, [ (vn, [ p ]) ] -> Ok (wrap en vn p x)
+      | en, ((vn, _) :: _ :: _ as several) ->
+        Error
+          [ sprintf "more than one variant of `%s` holds `%s` (%s): say which, as in `{%s.%s(x)}`" (show v) (show t)
+              (String.concat ", " (List.map (fun (n, _) -> "`" ^ n ^ "`") several)) (show (TNamed (en, []))) vn ]
+      | _ -> (
+        match (t, variants) with
+        | TNamed ("Option", [ u ]), Some (en, vs) -> (
+          let empty = List.filter (fun (_, ps) -> ps = []) vs in
+          match (holding u, empty) with
+          | (_, [ (sv, [ p ]) ]), [ (nv, []) ] ->
+            incr count;
+            let y = sprintf "tpl$%d" !count in
+            let arm pd body = { apat = { pdesc = pd; pspan = x.espan }; aguard = None; abody = body } in
+            Ok
+              (mk
+                 (EMatch
+                    ( x,
+                      [ arm (PVariant (None, "Some", [ { pdesc = PBind y; pspan = x.espan } ])) (wrap en sv p (mk (EVar y) u x.espan));
+                        arm (PVariant (None, "None", [])) (mk (EField (mk (EVar en) TErr x.espan, nv, x.espan)) v x.espan) ] ))
+                 v x.espan)
+          | _ -> Error [])
+        | _ -> Error [])
+  in
+  match e.edesc with
+  | EMethod ({ edesc = EStr parts; _ }, _, tsp, []) ->
+    let texts = ref [] and cur = Buffer.create 16 and values = ref [] in
+    List.iter
+      (function
+        | SPLit s -> Buffer.add_string cur s
+        | SPExpr x ->
+          texts := Buffer.contents cur :: !texts;
+          Buffer.clear cur;
+          (match lift x with
+           | Ok y -> values := y :: !values
+           | Error notes ->
+             let forms =
+               match variants with
+               | _ when notes <> [] -> []
+               | Some (_, vs) ->
+                 let held = List.sort_uniq compare (List.filter_map (fun (_, ps) -> match ps with [ p ] -> Some ("`" ^ show p ^ "`") | _ -> None) vs) in
+                 if held = [] then []
+                 else [ sprintf "a value can be `%s` itself, or of a type that one of its variants holds alone, which it is wrapped in: %s, or an `Option` of one" (show v) (String.concat ", " held) ]
+               | None -> []
+             in
+             err ctx "E0151" x.espan (sprintf "this tag takes `%s` values, but this value is `%s`" (show v) (show x.ety)) ~notes:(notes @ forms);
+             values := x :: !values))
+      parts;
+    texts := Buffer.contents cur :: !texts;
+    let strs = List.rev_map (fun s -> mk (EStr [ SPLit s ]) TStr tsp) !texts in
+    e.edesc <-
+      EStruct
+        ( "Template",
+          tsp,
+          [ ("parts", tsp, mk (EList strs) (TList TStr) tsp); ("values", tsp, mk (EList (List.rev !values)) (TList v) tsp) ] )
+  | _ -> ()
+
+(* After a call: the tagged strings whose `V` is now known. *)
+let fill_templates ctx =
+  if !pending_templates <> [] then begin
+    let ready, waiting = List.partition (fun (_, a, _) -> match repr a with TVar _ -> false | _ -> true) !pending_templates in
+    pending_templates := waiting;
+    List.iter (fun (e, a, _) -> fill_template ctx e a) (List.rev ready)
+  end
+
+(* At the end of a function: a tagged string whose call never said what
+   its values become. *)
+let unfilled_templates ctx before =
+  List.iter
+    (fun ((e : expr), _, _) ->
+      (* only in a function with no other error, which is most likely the
+         call's own (an unknown tag, or one that takes no `Template`) *)
+      if List.length ctx.diags = before then
+      err ctx "E0151" e.espan "a tagged string goes to a function that takes a `Template[V]` of a known `V`"
+        ~notes:[ "the tag decides what its values become: write it `fn tag(t: Template[sql.Arg]) -> Query`, not generic in `V`" ])
+    !pending_templates;
+  pending_templates := []
+
 let rec check_expr ctx f e : ty =
   let t = check_expr_inner ctx f e in
-  (match e.edesc with ECall _ | EMethod _ -> infer_pending ctx | _ -> ());
+  (match e.edesc with ECall _ | EMethod _ -> infer_pending ctx; fill_templates ctx | _ -> ());
   e.ety <- t;
   t
 
@@ -1522,6 +1722,7 @@ and check_expr_inner ctx f e : ty =
     List.iter
       (function
         | SPLit _ -> ()
+        | SPExpr ({ edesc = EMethod (v, "fmt$", ssp, [ { edesc = EStr [ SPLit spec ]; _ } ]); _ } as x) -> check_spec ctx f x v ssp spec
         | SPExpr x -> (
           let t = check_expr ctx f x in
           match refused printing t with
@@ -1532,6 +1733,19 @@ and check_expr_inner ctx f e : ty =
           | None -> ()))
       parts;
     TStr
+  | EMethod ({ edesc = EStr parts; _ }, "template$", _, []) ->
+    (* a tagged string's text and values, `sql"... {id}"`: the values are
+       checked here, and turned into the tag's `V` once the call says what
+       it is (fill_templates) *)
+    List.iter
+      (function
+        | SPLit _ -> ()
+        | SPExpr ({ edesc = EMethod (v, "fmt$", ssp, [ { edesc = EStr [ SPLit spec ]; _ } ]); _ } as x) -> check_spec ctx f x v ssp spec
+        | SPExpr x -> ignore (check_expr ctx f x))
+      parts;
+    let a = fresh () in
+    pending_templates := (e, a, List.length ctx.diags) :: !pending_templates;
+    TNamed ("Template", [ a ])
   (* the `Some` and `None` the loader makes up, whatever else the program
      calls by those names *)
   | EVar ("Some" | "None" as n) when e.espan = Prelude.made ->
@@ -1550,7 +1764,8 @@ and check_expr_inner ctx f e : ty =
   | EUn (Neg, a) -> (
     let t = check_expr ctx f a in
     match repr t with
-    | TInt | TFloat | TFixed (true, _) | TErr -> t
+    | TInt | TFloat | TFloat32 | TFixed (true, _) | TErr -> t
+    | TSimd ((TInt | TFloat | TFloat32 | TFixed (true, _)), _) -> t
     | TVar _ -> unify_at ctx a.espan TInt t; TInt
     | _ ->
       err ctx "E0201" a.espan (sprintf "cannot negate a value of type `%s`" (show t));
@@ -1560,6 +1775,7 @@ and check_expr_inner ctx f e : ty =
     let t = check_expr ctx f a in
     match repr t with
     | TInt | TFixed _ | TErr -> t
+    | TSimd ((TInt | TFixed _), _) -> t
     | TVar _ -> unify_at ctx a.espan TInt t; TInt
     | _ ->
       err ctx "E0201" a.espan (sprintf "operator `~` cannot be applied to `%s`" (show t));
@@ -1580,7 +1796,7 @@ and check_expr_inner ctx f e : ty =
     | _ ->
     expect ctx f i TInt;
     match repr t with
-    | TList el | TArray (el, _) -> el
+    | TList el | TArray (el, _) | TSimd (el, _) -> el
     | TErr -> TErr
     | _ ->
       err ctx "E0201" a.espan (sprintf "only lists, arrays and maps can be indexed, found `%s`" (show t));
@@ -1660,6 +1876,24 @@ and check_expr_inner ctx f e : ty =
 (* Check [e] against an expected type; closures get their parameter types from it. *)
 and expect ctx f e want =
   match (e.edesc, repr want) with
+  (* a literal where a refined type is expected is one, if it is in range *)
+  | EInt v, TRefined (n, b) ->
+    expect ctx f e b;
+    refined_literal ctx e.espan n (Int64.to_string v) (Some v);
+    e.ety <- want
+  | EUn (Neg, { edesc = EInt v; _ }), TRefined (n, b) ->
+    expect ctx f e b;
+    refined_literal ctx e.espan n ("-" ^ Int64.to_string v) (Some (Int64.neg v));
+    e.ety <- want
+  | EStr parts, TRefined (n, TStr) when List.for_all (function SPLit _ -> true | SPExpr _ -> false) parts ->
+    let len = List.fold_left (fun k p -> match p with SPLit x -> k + String.length x | SPExpr _ -> k) 0 parts in
+    refined_literal ctx e.espan n (sprintf "a string of length %d" len) (Some (Int64.of_int len));
+    e.ety <- want
+  (* `#refine(v)`, only in the `from` function written for a refined type:
+     [v], already checked, as the refined type *)
+  | ECall ({ edesc = EVar "#refine"; _ }, [ x ]), TRefined (_, b) ->
+    expect ctx f x b;
+    e.ety <- want
   (* an integer literal where a fixed-size integer is expected is one, if it fits *)
   | EInt v, TFixed (s, bits) ->
     if not (fixed_fits s bits v) then err ctx "E0201" e.espan (does_not_fit (Int64.to_string v) s bits);
@@ -1668,11 +1902,24 @@ and expect ctx f e want =
     if Int64.compare v (Int64.shift_left 1L (bits - 1)) > 0 then err ctx "E0201" e.espan (does_not_fit ("-" ^ Int64.to_string v) true bits);
     x.ety <- want;
     e.ety <- want
+  (* a float literal where a Float32 is expected is one, rounded to the nearest *)
+  | EFloat _, TFloat32 -> e.ety <- want
+  | EUn (Neg, ({ edesc = EFloat _; _ } as x)), TFloat32 ->
+    x.ety <- want;
+    e.ety <- want
+  | EList es, TList el when (match repr el with TFloat32 -> true | _ -> false) ->
+    List.iter (fun x -> expect ctx f x el) es;
+    e.ety <- want
   | EUn (Neg, { edesc = EInt _; _ }), TFixed (false, bits) ->
     err ctx "E0201" e.espan (sprintf "a `UInt%d` cannot be negative" bits);
     e.ety <- want
-  | EList es, TList el when (match repr el with TFixed _ -> true | _ -> false) ->
+  | EList es, TList el when (match repr el with TFixed _ | TRefined _ -> true | _ -> false) ->
     List.iter (fun x -> expect ctx f x el) es;
+    e.ety <- want
+  | EList es, TSimd (el, n) ->
+    List.iter (fun x -> expect ctx f x el) es;
+    if List.length es <> n then
+      err ctx "E0201" e.espan (sprintf "expected %d lane%s for `%s`, found %d" n (plural n) (show want) (List.length es));
     e.ety <- want
   | EList es, TArray (el, n) ->
     List.iter (fun x -> expect ctx f x el) es;
@@ -1706,6 +1953,12 @@ and expect ctx f e want =
   (* `Err(x)` or `Some(x)` where a `dyn` payload is expected: the expected
      type reaches the arguments, so `x` becomes `dyn` *)
   | ECall (callee, args), TNamed (_, targs) when List.exists has_dyn targs ->
+    let t = check_call ~want ctx f e callee args e.espan in
+    e.ety <- t;
+    unify_at ctx e.espan want t
+  (* `splat(x)` and `simd(a)` where a `Simd` is expected, or a type that
+     was wrong, and said so *)
+  | ECall (({ edesc = EVar ("splat" | "simd"); _ } as callee), args), (TSimd _ | TErr) ->
     let t = check_call ~want ctx f e callee args e.espan in
     e.ety <- t;
     unify_at ctx e.espan want t
@@ -1785,9 +2038,26 @@ and expect_plain ctx f e want =
     let t = check_closure ctx f ps body (Some want) in
     e.ety <- t;
     unify_at ctx e.espan want t
-  | _ ->
+  | _ -> (
     let t = check_expr ctx f e in
-    unify_at ctx e.espan want t
+    match (repr want, repr t) with
+    | TRefined (n, b), got when (match got with TRefined _ | TVar _ | TErr -> false | _ -> (try unify b got; true with Mismatch -> false)) ->
+      (* a value of the base becomes a refined one only through its check *)
+      err ctx "E0201" e.espan
+        (sprintf "expected `%s`, found `%s`" (show want) (show t))
+        ~notes:[ sprintf "check it with `%s.from(v)`, which gives a `Result[%s, Str]`" (short n) (short n) ]
+    (* a refined value goes where its base is expected: a `Port` is an `Int` *)
+    | _ -> unify_at ctx e.espan want (widened t want))
+
+(* A literal [shown] (its value or length [v]) given where refined type [n]
+   is expected: E0140 when it is out of range. *)
+and refined_literal ctx sp n shown v =
+  match (Hashtbl.find_opt refines n, v) with
+  | Some r, Some v when not (in_range r v) ->
+    err ctx "E0140" sp
+      (sprintf "%s is not a `%s`, which holds %s" shown (short n) (range_words r))
+      ~notes:[ sprintf "a value that is not a literal becomes a `%s` through `%s.from(v)`, which checks it" (short n) (short n) ]
+  | _ -> ()
 
 and check_var ctx f e n sp =
   match find_var f n with
@@ -2091,6 +2361,34 @@ and check_call ?want ctx f e callee args sp =
     let t = fresh () in
     callee.einst <- [ ("$default", t) ];
     t
+  | EVar "splat" when not (is_local f "splat") && not (Hashtbl.mem ctx.fns "splat") -> (
+    (* `splat(x)`: a `Simd` with x in every lane, of the type expected here *)
+    match (args, Option.map repr want) with
+    | [ a ], Some (TSimd (l, _) as w) -> expect ctx f a l; w
+    (* the type expected was wrong, and said so *)
+    | [ a ], Some TErr -> ignore (check_expr ctx f a); TErr
+    | [ a ], _ ->
+      ignore (check_expr ctx f a);
+      err ctx "E0207" sp "`splat` makes the `Simd` expected here, and none is"
+        ~notes:[ "say which, as in `let v: Simd[Int32, 8] = splat(0)`" ];
+      TErr
+    | _ -> err ctx "E0107" sp "`splat` takes 1 argument, the value of every lane"; check_args ctx f args; TErr)
+  | EVar "simd" when not (is_local f "simd") && not (Hashtbl.mem ctx.fns "simd") -> (
+    (* `simd(a)`: the `Array[T, N]` a as a `Simd[T, N]` *)
+    match args with
+    | [ a ] -> (
+      (match Option.map repr want with Some (TSimd (l, n)) -> expect ctx f a (TArray (l, TLen n)) | _ -> ignore (check_expr ctx f a));
+      match repr a.ety with
+      | TArray (l, n) -> (
+        match (simd_lane_bytes l, repr n) with
+        | Some bytes, TLen n when List.mem n [ 2; 4; 8; 16; 32; 64 ] && n * bytes <= 64 -> TSimd (repr l, n)
+        | _ ->
+          err ctx "E0201" a.espan (sprintf "`Array[%s, %s]` cannot be a `Simd`" (show l) (show n))
+            ~notes:[ "a `Simd` has 2, 4, 8, 16, 32 or 64 lanes of a number type or Bool, 64 bytes at most" ];
+          TErr)
+      | TErr -> TErr
+      | t -> err ctx "E0201" a.espan (sprintf "`simd` takes an `Array`, found `%s`" (show t)); TErr)
+    | _ -> err ctx "E0107" sp "`simd` takes 1 argument, an `Array`"; check_args ctx f args; TErr)
   | EVar "panic" when not (is_local f "panic") && not (Hashtbl.mem ctx.fns "panic") ->
     (match args with
      | [ a ] -> expect ctx f a TStr
@@ -2388,6 +2686,62 @@ and check_method ctx f e recv name nsp args =
   | _ -> check_method_value ctx f e recv name nsp args
 
 (* [rt]: the receiver's type, when [recv] is already checked *)
+(* `{v:spec}` (src/fmtspec.ml): [v] is checked, the spec checked against its
+   type, and [x] becomes the call that formats it, `$fmt_pad(text, ...)`,
+   whose text is `$fmt_radix(n, ...)` for an integer kind, `$fmt_float(x,
+   ...)` for a precision or `%`, and else `"{v}"`. *)
+and check_spec ctx f x v ssp spec =
+  let t = check_expr ctx f v in
+  let rt = repr t in
+  let cls = match rt with TInt | TFixed _ -> Fmtspec.Integer | TFloat | TFloat32 -> Fmtspec.Floating | _ -> Fmtspec.Other in
+  let mk d ty = { edesc = d; espan = ssp; ety = ty; einst = []; ecallee = None } in
+  let str s = mk (EStr [ SPLit s ]) TStr and int n = mk (EInt (Int64.of_int n)) TInt and bool b = mk (EBool b) TBool in
+  let call name args =
+    (* a built-in function written in Limen is checked once something calls it *)
+    Hashtbl.replace used_methods name ();
+    methods_here := name :: !methods_here;
+    mk (ECall (mk (EVar name) (TFn (List.map (fun a -> a.ety) args, TStr)), args)) TStr
+  in
+  (* the value as an Int or a Float, through `to_int()` or `to_float()` *)
+  let conv want name =
+    if rt = want then v
+    else
+      let m = mk (EMethod (v, name, ssp, [])) want in
+      m.ety <- check_method_value ~rt:t ctx f m v name ssp [];
+      m
+  in
+  (match Fmtspec.parse spec with
+   | Error _ -> x.edesc <- v.edesc (* the parser refused it already *)
+   | Ok sp -> (
+     match (rt, Fmtspec.refusal sp cls) with
+     | TErr, _ -> ()
+     | _, Some what ->
+       err ctx "E0150" ssp
+         (let part = Fmtspec.part sp cls in
+          let lead = if part = "`" ^ spec ^ "`" then "" else part ^ " in " in
+          sprintf "%sformat spec `%s` needs %s, but this value is `%s`" lead spec what (show t))
+         ~notes:[ Fmtspec.forms ]
+     | _, None ->
+       let text =
+         if sp.kind = "%" || sp.prec <> None then call "$fmt_float" [ conv TFloat "to_float"; int (Option.value ~default:0 sp.prec); bool (sp.kind = "%") ]
+         else if sp.kind <> "" then
+           call "$fmt_radix" [ conv TInt "to_int"; bool (match rt with TFixed (false, _) -> true | _ -> false); str sp.kind ]
+         else (
+           (match refused printing t with
+            | Some Itself -> err ctx "E0201" v.espan (sprintf "cannot interpolate a value of type `%s`" (show t))
+            | Some (Inside u) ->
+              err ctx "E0201" v.espan (sprintf "cannot interpolate a value of type `%s`" (show t))
+                ~notes:[ sprintf "`%s` holds `%s`, which cannot be interpolated" (show t) (show u) ]
+            | None -> ());
+           mk (EStr [ SPExpr v ]) TStr)
+       in
+       let every = if sp.kind = "" || sp.kind = "%" then 3 else 4 in
+       x.edesc <-
+         (call "$fmt_pad"
+            [ text; bool (cls <> Fmtspec.Other); bool sp.plus; str sp.sep; int every; bool sp.zero; str sp.fill; str sp.align; int sp.width ])
+           .edesc));
+  x.ety <- TStr
+
 and check_method_value ?rt ctx f e recv name nsp args =
   let rt =
     match (rt, recv.edesc) with
@@ -2400,6 +2754,8 @@ and check_method_value ?rt ctx f e recv name nsp args =
       repr t
     | None, _ -> repr (check_expr ctx f recv)
   in
+  (* a refined value has its base's methods *)
+  let rt = unrefined rt in
   let name =
     match rt with
     | TNamed ("Result", _) when name = "map_err" ->
@@ -2653,6 +3009,11 @@ and check_method_value ?rt ctx f e recv name nsp args =
            err ctx "E0201" nsp (sprintf "`List[%s]` cannot be sorted: %s has no order" (show a) shown)
              ~notes:[ "numbers, strings, Bool, and lists, tuples, structs and enums of them are ordered; to sort by a key use `xs.sort_by(key)`, for another order `list.sort_by(xs, less)`" ])
        | "contains", (TList a | TArray (a, _)) -> compared := (nsp, a, "contains") :: !compared
+       | "choose", TSimd (TBool, n) -> (
+         match repr r with
+         | TSimd (_, k) when k = n -> ()
+         | TErr -> ()
+         | t -> err ctx "E0201" nsp (sprintf "`choose` picks between two `Simd`s of %d lanes, found `%s`" n (show t)))
        | _ -> ());
       r)
 
@@ -2701,6 +3062,9 @@ and check_target ?(assign = false) ~was ctx _f (lhs : expr) =
   | EIndex (b, _) when repr b.ety = TBytes && not assign ->
     err ctx "E0209" lhs.espan "a byte of `Bytes` cannot be passed as `mut`"
       ~notes:[ "assign it instead: `b[i] = x`" ]
+  | EIndex (b, _) when (match repr b.ety with TSimd _ -> true | _ -> false) ->
+    err ctx "E0209" lhs.espan "a lane of a `Simd` cannot be changed on its own"
+      ~notes:[ "make a new one: `mask.choose(splat(x), v)` puts x where the mask is true" ]
   | _ -> ()
 
 (* The arguments of a call to a function or method declared with `fn`, in
@@ -2943,7 +3307,9 @@ and check_try_ok ctx f x context sp =
     TErr
 
 and check_bin ctx f op a b sp =
-  let ta = check_expr ctx f a in
+  (* a refined value is its base in an operation: `p + 1` and `p < q` are
+     an `Int`'s *)
+  let ta = unrefined (check_expr ctx f a) in
   match op with
   | And | Or ->
     unify_at ctx a.espan TBool ta;
@@ -2972,10 +3338,26 @@ and check_bin ctx f op a b sp =
     let ta =
       match (a.edesc, repr ta) with
       | EInt _, TInt -> (
-        let tb = check_expr ctx f b in
+        let tb = unrefined (check_expr ctx f b) in
         match repr tb with
         | TFixed _ -> expect ctx f a tb; tb
         | _ -> unify_at ctx b.espan ta tb; ta)
+      | (EFloat _ | EUn (Neg, { edesc = EFloat _; _ })), TFloat -> (
+        let tb = check_expr ctx f b in
+        match repr tb with
+        | TFloat32 -> expect ctx f a tb; tb
+        | _ -> unify_at ctx b.espan ta tb; ta)
+      (* a `Simd` and a scalar of its lane type on the right, which goes in
+         every lane: `v * 2.0` *)
+      | _, TSimd (l, _) when op <> Eq && op <> Ne -> (
+        match b.edesc with
+        | EInt _ | EFloat _ | EBool _ | EUn (Neg, { edesc = EInt _ | EFloat _; _ }) -> expect ctx f b l; ta
+        | ECall ({ edesc = EVar ("splat" | "simd"); _ }, _) -> expect ctx f b ta; ta
+        | _ -> (
+          let tb = check_expr ctx f b in
+          match repr tb with
+          | TSimd _ | TVar _ | TErr -> unify_at ctx b.espan ta tb; ta
+          | _ -> unify_at ctx b.espan l tb; ta))
       | _ -> expect ctx f b ta; ta
     in
     let t = repr ta in
@@ -2988,9 +3370,23 @@ and check_bin ctx f op a b sp =
     let bad () =
       err ctx "E0201" sp (sprintf "operator `%s` cannot be applied to `%s`" name (show t))
     in
+    let simd_ok = function
+      | TSimd (l, _) -> (
+        match (op, l) with
+        | (Add | Sub | Mul | Div), (TInt | TFloat | TFloat32 | TFixed _) -> true
+        | (Mod | Shl | Shr), (TInt | TFixed _) -> true
+        | (BitAnd | BitOr | BitXor), (TInt | TFixed _ | TBool) -> true
+        | _ -> false)
+      | _ -> false
+    in
     match op with
-    | Add -> (match t with TInt | TFloat | TStr | TBytes | TFixed _ | TList _ | TErr | TVar _ -> t | _ -> bad (); TErr)
-    | Sub | Mul | Div -> (match t with TInt | TFloat | TFixed _ | TErr | TVar _ -> t | _ -> bad (); TErr)
+    | (Lt | Le | Gt | Ge) when (match t with TSimd _ -> true | _ -> false) ->
+      err ctx "E0201" sp (sprintf "operator `%s` cannot be applied to `%s`" name (show t))
+        ~notes:[ "compare lane by lane with `v.lt(w)`, `v.le(w)`, `v.gt(w)` and `v.ge(w)`, which give a `Simd` of Bools" ];
+      TBool
+    | _ when simd_ok t -> t
+    | Add -> (match t with TInt | TFloat | TFloat32 | TStr | TBytes | TFixed _ | TList _ | TErr | TVar _ -> t | _ -> bad (); TErr)
+    | Sub | Mul | Div -> (match t with TInt | TFloat | TFloat32 | TFixed _ | TErr | TVar _ -> t | _ -> bad (); TErr)
     | Mod | BitAnd | BitOr | BitXor -> (match t with TInt | TFixed _ | TErr | TVar _ -> t | _ -> bad (); TErr)
     | Shl | Shr -> (match t with TInt | TFixed _ | TErr | TVar _ -> t | _ -> bad (); TErr)
     | Lt | Le | Gt | Ge -> (match unordered ctx t with None -> () | Some _ -> bad ()); TBool
@@ -3300,6 +3696,7 @@ and check_pat ctx f t p =
   match p.pdesc with
   | PWild -> ()
   | PBind n -> bind f n { vty = t; vmut = false; vspan = p.pspan; vkind = KPat }
+  | (PInt _ | PStr _) when (match repr t with TRefined _ -> true | _ -> false) -> check_pat ctx f (unrefined t) p
   | PInt v -> (
     match repr t with
     (* a fixed-size integer matches literals that fit in it *)
@@ -4166,12 +4563,13 @@ let check_fn ctx (d : fn_decl) (s : fsig) =
          ~notes:[ "hand it out with `yield`" ])
   | t when has_dyn t -> expect_block ctx f d.fn_body s.ret (* the body's value becomes `dyn`, branch by branch *)
   | _ when (match d.fn_body.tail with Some x -> needs_type x | None -> false)
-           || (match (d.fn_body.tail, repr s.ret) with Some { edesc = EInt _ | EList _ | EUn (Neg, { edesc = EInt _; _ }); _ }, (TFixed _ | TList (TFixed _)) -> true | _ -> false) ->
+           || (match repr s.ret with TRefined _ | TList (TRefined _) -> true | _ -> false)
+           || (match (d.fn_body.tail, repr s.ret) with Some { edesc = EInt _ | EFloat _ | EList _ | EUn (Neg, { edesc = EInt _ | EFloat _; _ }); _ }, (TFixed _ | TList (TFixed _) | TFloat32 | TList TFloat32) -> true | _ -> false) ->
     (* a closure in the body's value takes its types from the return type *)
     expect_block ctx f d.fn_body s.ret
   | _ ->
   let bt = check_block ctx f d.fn_body in
-  try unify s.ret bt
+  try unify s.ret (widened bt s.ret)
   with Mismatch ->
     let b = d.fn_body in
     let sp = match b.tail with Some e -> e.espan | None -> { b.bspan with lo = b.bspan.hi - 1 } in
@@ -4186,6 +4584,90 @@ let check_fn ctx (d : fn_decl) (s : fsig) =
 
 (* True when [x] is the declaration registered under [name] (not a duplicate). *)
 let registered tbl name x = match Hashtbl.find_opt tbl name with Some y -> y == x | None -> false
+
+(* E0117: a struct or enum that holds itself, directly or through other
+   types, with type arguments that grow at each level: `Nested[T]` holding
+   `Nested[List[T]]` needs `Nested[List[List[T]]]` inside that, and so on,
+   a new type at each level that no build can finish. Each type parameter
+   is a node; a type's field or variant that holds `F[.., arg, ..]` links
+   each parameter `arg` mentions to `F`'s parameter there, a link that grows
+   when `arg` is not that parameter alone. A growing link on a cycle is the
+   error, reported on the declaration that holds it. Holding itself with
+   other arguments that do not grow (`S[T]` holding `S[Int]`) is a finite set
+   of types, and fine. Returns the names reported. *)
+let check_growing ctx items =
+  let decls =
+    List.filter_map
+      (function
+        | IStruct s when registered ctx.structs s.st_name s ->
+          let fs = Option.value ~default:[] (Hashtbl.find_opt ctx.sfields s.st_name) in
+          Some
+            ( s.st_name,
+              s.st_gen,
+              List.filter_map (fun (f, fsp, _) -> Option.map (fun t -> ("field", f, fsp, t)) (List.assoc_opt f fs)) s.st_fields )
+        | IEnum e when registered ctx.enums e.en_name e ->
+          let vs = Option.value ~default:[] (Hashtbl.find_opt ctx.variants e.en_name) in
+          Some
+            ( e.en_name,
+              e.en_gen,
+              List.concat_map
+                (fun (v, vsp, _) -> List.map (fun t -> ("variant", v, vsp, t)) (Option.value ~default:[] (List.assoc_opt v vs)))
+                e.en_variants )
+        | _ -> None)
+      items
+  in
+  let gens_of n = List.find_map (fun (m, gs, _) -> if m = n then Some gs else None) decls in
+  (* (from, to, grows, kind, part, span, held) *)
+  let links =
+    List.concat_map
+      (fun (d, gs, parts) ->
+        List.concat_map
+          (fun (kind, part, sp, t) ->
+            let held = List.rev (fold (fun acc u -> u :: acc) [] t) in
+            List.concat_map
+              (fun u ->
+                match repr u with
+                | TNamed (f, args) -> (
+                  match gens_of f with
+                  | Some fgs when List.length fgs = List.length args ->
+                    List.concat
+                      (List.map2
+                         (fun h arg ->
+                           List.filter_map
+                             (fun g ->
+                               if find_map (fun x -> match repr x with TParam p when p = g -> Some () | _ -> None) arg <> None then
+                                 Some ((d, g), (f, h), (match repr arg with TParam p -> p <> g | _ -> true), kind, part, sp, u)
+                               else None)
+                             gs)
+                         fgs args)
+                  | _ -> [])
+                | _ -> [])
+              held)
+          parts)
+      decls
+  in
+  (* whether parameter [b] is reached from [a] by the links *)
+  let reaches a b =
+    let rec go seen = function
+      | [] -> false
+      | x :: _ when x = b -> true
+      | x :: rest when List.mem x seen -> go seen rest
+      | x :: rest -> go (x :: seen) (rest @ List.filter_map (fun (from, to_, _, _, _, _, _) -> if from = x then Some to_ else None) links)
+    in
+    go [] [ a ]
+  in
+  List.filter_map
+    (fun (d, _, _) ->
+      match List.find_opt (fun ((from, to_, grows, _, _, _, _)) -> fst from = d && grows && reaches to_ from) links with
+      | Some (_, (f, _), _, kind, part, sp, u) ->
+        let again = if f = d then "" else sprintf ", which holds `%s` again" d in
+        err ctx "E0117" sp
+          (sprintf "`%s` holds itself with type arguments that grow: %s `%s` holds `%s`%s" d kind part (show u) again)
+          ~notes:
+            [ "each level would be a new type, without end; hold it with its own type parameters, as `Tree[T]` holds `List[Tree[T]]`, or with fixed ones" ];
+        Some d
+      | None -> None)
+    decls
 
 (* E0110: `self` is only the first parameter of a method on a struct or enum
    declared in the program. *)
@@ -4299,6 +4781,54 @@ type effects = {
   x_defaults : (Span.t * (string * ty list)) list;
 }
 
+(* A refined type's base: an integer type, or `Str`. *)
+let refined_base (a : alias_decl) =
+  match a.ty_body.tdesc with
+  | TyName (n, []) -> (match n with "Int" | "Int64" -> Some TInt | "Str" -> Some TStr | _ -> fixed_of_name n)
+  | _ -> None
+
+(* What is wrong with a refined type's declaration (E0141), each with its
+   place, message and notes; none for one that is a refined type. Pure, so
+   the language server's incremental check drops the same functions. *)
+let refined_problems (a : alias_decl) =
+  match a.ty_where with
+  | None -> []
+  | Some r -> (
+    let bad msg notes = (r.rf_span, msg, notes) in
+    match refined_base a with
+    | None ->
+      [ ( a.ty_body.tspan,
+          (match a.ty_body.tdesc with
+           | TyName (n, []) -> sprintf "a refined type is an integer type or `Str` with a range, not `%s`" (short n)
+           | _ -> "a refined type is an integer type or `Str` with a range"),
+          [ "write `type Port = Int where 1..=65535`, or `type Label = Str where len 1..=63`" ] ) ]
+    | Some b ->
+      (if a.ty_gen <> [] then [ (a.ty_span, sprintf "a refined type has no type parameters, but `%s` has some" (short a.ty_name), []) ] else [])
+      @ (match (b, r.rf_len) with
+         | TStr, false -> [ bad "a `Str` is refined by its length: `Str where len 1..=63`" [] ]
+         | (TInt | TFixed _), true -> [ bad (sprintf "`len` refines a `Str`; an integer type is refined by its value: `%s where 1..=65535`" (show b)) [] ]
+         | _ -> [])
+      @ (match (r.rf_lo, r.rf_hi) with
+         | Some l, Some h when Int64.compare l h > 0 -> [ bad (sprintf "the range `%s` holds no values" (range_text r)) [ "write the smaller end first" ] ]
+         | _ -> [])
+      @ (match b with
+         | TFixed (sg, bits) ->
+           List.filter_map (fun v -> if fixed_fits sg bits v then None else Some (bad (does_not_fit (Int64.to_string v) sg bits) [])) (List.filter_map Fun.id [ r.rf_lo; r.rf_hi ])
+         | _ -> [])
+      @ (match r.rf_lo with Some l when r.rf_len && Int64.compare l 0L < 0 -> [ bad "a length is never negative" [] ] | _ -> []))
+
+(* A function the loader wrote for a refined type that is not one
+   (`Port$from`, `Port$to`): it is not checked, since its declaration's
+   error says what is wrong. *)
+let refined_dropped (items : item list) (d : fn_decl) =
+  d.fn_convert <> None
+  &&
+  match String.rindex_opt d.fn_name '$' with
+  | Some k when List.mem (String.sub d.fn_name (k + 1) (String.length d.fn_name - k - 1)) [ "from"; "to" ] ->
+    let t = String.sub d.fn_name 0 k in
+    List.exists (function IType ({ ty_name; ty_where = Some _; _ } as a) -> ty_name = t && refined_problems a <> [] | _ -> false) items
+  | _ -> false
+
 let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record : fn_decl -> effects -> unit = fun _ _ -> ())
     (user_items : item list) : Diag.t list * fn_info list =
   let ctx =
@@ -4339,6 +4869,8 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
   Hashtbl.reset param_defaults;
   Hashtbl.reset param_muts;
   Hashtbl.reset ifaces;
+  Hashtbl.reset refines;
+  Hashtbl.reset Types.refined;
   Hashtbl.reset default_calls;
   Hashtbl.reset iface_mut_self;
   List.iter (fun b -> Hashtbl.replace ifaces b []) builtin_bounds;
@@ -4354,6 +4886,19 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
   let deferred = ref [] in
   let take_pending bounds = deferred := (bounds, !pending) :: !deferred; pending := [] in
   let items = Prelude.items () @ user_items in
+  (* 1a'. refined types, `type Port = Int where 1..=65535`: their base is
+     an integer type, or `Str` with `len`, and their range holds values *)
+  List.iter
+    (function
+      | IType ({ ty_where = Some r; _ } as a) -> (
+        match refined_problems a with
+        | [] ->
+          Option.iter (fun b -> Hashtbl.replace Types.refined a.ty_name b) (refined_base a);
+          Hashtbl.replace refines a.ty_name r
+        | ps -> List.iter (fun (sp, msg, notes) -> err ctx "E0141" sp msg ~notes) ps)
+      | _ -> ())
+    items;
+  let items = List.filter (function IFn d -> not (refined_dropped items d) | _ -> true) items in
   let deprecate key = Option.iter (fun (msg, (asp : Span.t)) -> Hashtbl.replace deprecated key (msg, asp.file)) in
   List.iter
     (function
@@ -4565,6 +5110,10 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
          | None -> ())
       | _ -> ())
     items;
+  (* 2b'. a struct or enum that holds itself with type arguments that grow
+     at each level (`enum Nested[T] { Leaf(T), More(Option[Nested[List[T]]]) }`)
+     would be a new type at each level, without end, so it is E0117. *)
+  let grows = check_growing ctx items in
   (* 2c. the authority each struct and enum holds through its fields *)
   Types.compute_authority
     (List.filter_map
@@ -4613,6 +5162,7 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
           | `Empty -> err ctx "E0132" sp (sprintf "`@derive(shape)` on `%s`: it has no variants" n) ~notes:[ "a shape describes a value, and this type has none" ]
           | `Lacks (what, lacks) -> (
             match Deriving.shape_problem n lacks with
+            | Some (_, _, Deriving.Again _) when List.mem n grows -> ()
             | Some (part, _, Deriving.Again _) ->
               err ctx "E0132" sp (sprintf "`@derive(shape)` on `%s`: %s `%s` holds a `%s` with other type arguments" n what part n)
                 ~notes:[ "a type that holds itself has a shape when it holds itself with its own type parameters, as `Tree[T]` holds `List[Tree[T]]`; with others, each level would be a type of its own" ]
@@ -4768,6 +5318,7 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
   let check_one (d : fn_decl) s =
     let before = List.length ctx.diags in
     check_fn ctx d s;
+    unfilled_templates ctx before;
     match d.fn_table with
     | Some (_, c) ->
       let fresh = List.length ctx.diags - before in
@@ -4956,7 +5507,7 @@ let check_incremental (c : cache) (user_items : item list) : item list * Diag.t 
   let files = Hashtbl.create 16 and order = ref [] in
   List.iter
     (function
-      | IFn d when d.fn_foreign = None ->
+      | IFn d when d.fn_foreign = None && not (refined_dropped user_items d) ->
         let f = d.fn_span.file in
         if not (Hashtbl.mem files f) then order := f :: !order;
         Hashtbl.replace files f (d :: Option.value ~default:[] (Hashtbl.find_opt files f))
@@ -4985,7 +5536,7 @@ let check_incremental (c : cache) (user_items : item list) : item list * Diag.t 
   let items =
     List.map
       (function
-        | IFn d as it when d.fn_foreign = None -> (
+        | IFn d as it when d.fn_foreign = None && not (refined_dropped user_items d) -> (
           match Hashtbl.find_opt left d.fn_span.file with
           | Some (o :: rest) -> Hashtbl.replace left d.fn_span.file rest; IFn o
           | _ -> it)

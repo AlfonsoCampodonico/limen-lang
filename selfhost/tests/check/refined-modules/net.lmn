@@ -1,0 +1,7 @@
+pub type Port = Int where 1..=65535
+type Private = Int where 0..
+
+pub fn describe(p: Port) -> Str {
+    let x: Private = 3
+    "port {p} {x}"
+}

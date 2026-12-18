@@ -26,6 +26,7 @@ pub struct Io {
 pub enum Value {
     VInt(Int),
     VFloat(Float),
+    VFloat32(Float32),
     VBool(Bool),
     VUnit,
     VText(Str),
@@ -60,6 +61,13 @@ pub fn float_of(v: Value) -> Float {
     match v {
         VFloat(x) => x,
         _ => panic("eval: not a Float"),
+    }
+}
+
+pub fn float32_of(v: Value) -> Float32 {
+    match v {
+        VFloat32(x) => x,
+        _ => panic("eval: not a Float32"),
     }
 }
 
@@ -147,6 +155,7 @@ pub fn eq(a: Value, b: Value) -> Bool {
         // an unsigned value can be a VInt (an integer literal): the bits count
         (VInt(x), VInt(y)) | (VUInt(x), VUInt(y)) | (VInt(x), VUInt(y)) | (VUInt(x), VInt(y)) => x == y,
         (VFloat(x), VFloat(y)) => x == y,
+        (VFloat32(x), VFloat32(y)) => x == y,
         (VBool(x), VBool(y)) => x == y,
         (VUnit, VUnit) => true,
         (VText(x), VText(y)) => x == y,
@@ -191,6 +200,7 @@ pub fn cmp(a: Value, b: Value) -> Int {
             let (p, q) = (u64(x), u64(y))
             if p < q { -1 } else if p > q { 1 } else { 0 }
         },
+        (VFloat32(x), VFloat32(y)) => cmp(VFloat(x.to_float()), VFloat(y.to_float())),
         (VFloat(x), VFloat(y)) => {
             if x != x {
                 if y != y { 0 } else { -1 }

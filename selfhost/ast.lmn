@@ -501,6 +501,39 @@ pub struct AliasDecl {
     pub body: TyExpr,
     pub public: Bool,
     pub deprecated: Option[(Str, Span)],
+    // `type Port = Int where 1..=65535`: a refined type, a new type whose
+    // values are the base's within the range; not expanded when modules
+    // load, unlike an alias, and erased to its base by lowering
+    pub refine: Option[Refine],
+}
+
+// A refinement, `where 1..=65535` or `where len 1..=63`: the values of
+// the base type (its length, for `len`) from `lo` up to `hi`, both
+// included, either end open when None. `incl`: the upper end was written
+// `..=` (false: `..<`, and `hi` is one less than written).
+pub struct Refine {
+    pub len: Bool,
+    pub lo: Option[Int],
+    pub hi: Option[Int],
+    pub incl: Bool,
+    pub span: Span,
+}
+
+// A refinement's range as written: `1..=65535`, `0..`, `..<10`.
+pub fn range_text(r: Refine) -> Str {
+    let lo = match r.lo {
+        Some(l) => "{l}",
+        None => "",
+    }
+    let hi = match r.hi {
+        None => "..",
+        Some(h) => if r.incl { "..={h}" } else { "..<{h + 1}" },
+    }
+    lo + hi
+}
+
+pub fn refine_text(r: Refine) -> Str {
+    (if r.len { "len " } else { "" }) + range_text(r)
 }
 
 pub enum Item {

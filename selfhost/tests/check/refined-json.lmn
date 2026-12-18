@@ -1,0 +1,12 @@
+// A refined type at the top of json.decode and inside a list.
+use json
+
+type Port = Int where 1..=65535
+
+fn main(root: Root) {
+    let p: Result[Port, Str] = json.decode("0")
+    root.stdout.print("{p}")
+    let q: Result[List[Port], Str] = json.decode("[1, 2]")
+    root.stdout.print("{q}")
+    root.stdout.print(json.encode(q ?? []))
+}

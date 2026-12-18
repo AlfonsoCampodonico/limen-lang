@@ -806,7 +806,7 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
 // ---------- items ----------
 
 fn builtin_type_names() -> List[Str] {
-    ["Int", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float", "Bool", "Str", "Bytes", "List", "Map", "Array", "Option", "Result", "IoError", "Chan", "Atomic", "Shared", "Root", "Net", "Fs", "Listen", "Listener", "Conn", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Stdout", "Stderr", "Stdin", "Clock", "Rand", "Handle", "Out", "Kept"]
+    ["Int", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float", "Float32", "Bool", "Str", "Bytes", "List", "Map", "Array", "Simd", "Option", "Result", "IoError", "Chan", "Atomic", "Shared", "Root", "Net", "Fs", "Listen", "Listener", "Conn", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Stdout", "Stderr", "Stdin", "Clock", "Rand", "Handle", "Out", "Kept"]
 }
 
 // An alias may not take the name of another item of its module or of a
@@ -855,6 +855,55 @@ fn defaults(f: ast.IfaceDecl) -> List[ast.Item] {
         }
     }
     out
+}
+
+// The two functions a refined type `type Port = Int where 1..=65535`
+// comes with, its `@decode` and `@encode` (so json, yaml, toml and sql
+// check it where a value comes in): `Port$from(v: Int) -> Result[Port, Str]`,
+// which `Port.from(v)` calls, and `Port$to(x: Port) -> Int`. Inside
+// `Port$from`, `#refine(v)` is `v` as a `Port`, which no program can write.
+fn refined_fns(a: ast.AliasDecl, r: ast.Refine) -> List[ast.Item] {
+    let sp = r.span
+    let e = |d: ast.ExprDesc| ast.Expr { desc: d, span: sp, id: 0 }
+    let named = |n: Str| ast.TyExpr { desc: TyName(n, []), span: sp }
+    let self_ty = named(a.name)
+    let v = e(EVar("v"))
+    let measured = if r.len { e(EMethod(v, "len", sp, [])) } else { v }
+    let mut conds: List[ast.Expr] = []
+    match r.lo {
+        Some(l) => conds.push(e(EBin(Ge, measured, e(EInt(l))))),
+        None => {},
+    }
+    match r.hi {
+        Some(h) => conds.push(e(EBin(Le, measured, e(EInt(h))))),
+        None => {},
+    }
+    let cond = match conds {
+        [c] => c,
+        [c1, c2] => e(EBin(And, c1, c2)),
+        _ => e(EBool(true)),
+    }
+    let what = if r.len { "a length" } else { "a whole number" }
+    let range = match (r.lo, r.hi) {
+        (Some(l), Some(h)) => "{what} from {l} to {h}",
+        (Some(l), None) => "{what} of at least {l}",
+        (None, Some(h)) => "{what} of at most {h}",
+        (None, None) => what,
+    }
+    let msg = e(EStr([SPLit("expected " + range + ", found "), SPExpr(measured)]))
+    let let_r = ast.Stmt { desc: SLet(false, "r", sp, Some(self_ty), e(ECall(e(EVar("#refine")), [v]))), span: sp }
+    let ok = e(EBlock(ast.Block { stmts: [let_r], tail: Some(e(ECall(e(EVar("Ok")), [e(EVar("r"))]))), span: sp }))
+    let body = ast.Block { stmts: [], tail: Some(e(EIf(cond, ast.Block { stmts: [], tail: Some(ok), span: sp }, Some(e(ECall(e(EVar("Err")), [msg])))))), span: sp }
+    let fn_item = |name: Str, p: Str, pty: ast.TyExpr, ret: ast.TyExpr, b: ast.Block, conv: Str| IFn(ast.FnDecl {
+        name: a.name + "$" + name, span: a.span, generics: [],
+        params: [ast.Param { name: p, span: sp, ty: pty, default: None, mutable: false }],
+        ret: Some(ret), body: b, test: None, bench: false, virtual: false, table: None, public: true, bounds: [],
+        foreign: None, deprecated: None, convert: Some((conv, sp)), forall: [], contracts: [],
+    })
+    [
+        fn_item("from", "v", a.body, ast.TyExpr { desc: TyName("Result", [self_ty, named("Str")]), span: sp }, body, "decode"),
+        fn_item("to", "x", self_ty, a.body, ast.Block { stmts: [], tail: Some(e(EVar("x"))), span: sp }, "encode"),
+    ]
 }
 
 // A property test, `test "rev" (fs: Fs) for all (xs: List[Int], n: Int) { body }`,
@@ -1171,6 +1220,19 @@ fn expand_table(st: rename.State, src: Str, i: ast.Item) -> (List[ast.Item], ren
             return (out, st)
         },
         IFn(d) => d,
+        IType(a) => {
+            let mut st = st
+            let mut out = [i]
+            match a.refine {
+                Some(r) => {
+                    for f in refined_fns(a, r) {
+                        out.push(ids.item(f, mut st.next_id))
+                    }
+                },
+                None => {},
+            }
+            return (out, st)
+        },
         IIface(f) if !f.bodies.is_empty() => {
             return ([IIface({ f with bodies: [] })] + defaults(f), st)
         },

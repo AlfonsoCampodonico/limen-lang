@@ -321,6 +321,7 @@ pub fn ty(mut st: State, cx: Context, seen: List[Str], t: ast.TyExpr) -> ast.TyE
                     Some(m) => {
                         let found = member(mut st, m, b, t.span)
                         match found {
+                            Some(IType(alias)) if alias.refine.is_some() => named(t, args, qual(m, b)),
                             Some(IType(alias)) => expand(mut st, cx, seen, m, alias, args, t),
                             Some(IStruct(_) | IEnum(_) | IIface(_)) => named(t, args, qual(m, b)),
                             _ => {
@@ -339,6 +340,7 @@ pub fn ty(mut st: State, cx: Context, seen: List[Str], t: ast.TyExpr) -> ast.TyE
                         return named(t, args, n)
                     }
                     match cx.own.get(n) {
+                        Some(IType(alias)) if alias.refine.is_some() => named(t, args, qual(cx.module, n)),
                         Some(IType(alias)) => expand(mut st, cx, seen, cx.module, alias, args, t),
                         Some(IStruct(_) | IEnum(_) | IIface(_)) => named(t, args, qual(cx.module, n)),
                         _ => named(t, args, n),
@@ -582,6 +584,8 @@ pub fn expr(mut st: State, cx: Context, locals: List[Str], e: ast.Expr) -> ast.E
         },
         ECall(callee, args) => match embed_name(cx, locals, callee) {
             Some(name) => embed(mut st, cx, e, name, args),
+            // `sql"..."` with `sql` a module calls its `tag`
+            None if is_template_call(cx, locals, callee, args) => method(mut st, cx, locals, e, callee, "tag", callee.span, args),
             None => {
                 let args = exprs(mut st, cx, locals, args)
                 let callee = expr(mut st, cx, locals, callee)
@@ -784,10 +788,67 @@ fn own_enum(cx: Context, locals: List[Str], name: Str) -> Bool {
     }
 }
 
+fn own_refined(cx: Context, n: Str) -> Bool {
+    match cx.own.get(n) {
+        Some(IType(a)) => a.refine.is_some(),
+        _ => false,
+    }
+}
+
+// A tagged string whose tag names a module: `sql"..."`.
+fn is_template_call(cx: Context, locals: List[Str], callee: ast.Expr, args: List[ast.Expr]) -> Bool {
+    match (callee.desc, args) {
+        (EVar(a), [x]) => match x.desc {
+            EMethod(_, "template$", _, []) => is_module(cx, locals, a),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn module_refined(cx: Context, a: Str, n: Str) -> Bool {
+    match cx.mods.get(a) {
+        Some(m) => m.items.any(|i| match i {
+            IType(t) => t.name == n && t.refine.is_some(),
+            _ => false,
+        }),
+        None => false,
+    }
+}
+
+// `Port.from(v)`, for a refined type `Port` (qualified `q`, written `tn`):
+// a call of the function written for it. A refined type has no other.
+fn refined_call(mut st: State, e: ast.Expr, q: Str, tn: Str, tsp: ast.Span, name: Str, nsp: ast.Span, args: List[ast.Expr]) -> ast.Expr {
+    let span = ast.merge(tsp, nsp)
+    if name == "from" {
+        let callee = st.node(EVar(q + "$from"), span)
+        set(e, ECall(callee, args))
+    } else {
+        st.fail(diag.error("E0108", span, "`{tn}` is a refined type; its one function is `{tn}.from`, which checks a value"))
+        e
+    }
+}
+
 // `r.name(args)`: a function or a variant of a module when `r` names
 // one, a variant of an enum of this module when `r` names that.
 fn method(mut st: State, cx: Context, locals: List[Str], e: ast.Expr, r: ast.Expr, name: Str, nsp: ast.Span, args: List[ast.Expr]) -> ast.Expr {
     match r.desc {
+        // `net.Port.from(v)`, for a refined type of a module
+        EField(ast.Expr { desc: EVar(a), .. }, tn, _) if is_module(cx, locals, a) && module_refined(cx, a, tn) => {
+            let args = exprs(mut st, cx, locals, args)
+            match cx.mods.get(a) {
+                Some(m) => {
+                    let _ = member(mut st, m, tn, nsp)
+                    refined_call(mut st, e, qual(m, tn), tn, r.span, name, nsp, args)
+                },
+                None => e,
+            }
+        },
+        // `Port.from(v)`, for a refined type of this module
+        EVar(tn) if !locals.contains(tn) && own_refined(cx, tn) => {
+            let args = exprs(mut st, cx, locals, args)
+            refined_call(mut st, e, qual(cx.module, tn), tn, r.span, name, nsp, args)
+        },
         EVar(a) if is_module(cx, locals, a) => {
             let args = exprs(mut st, cx, locals, args)
             let m = match cx.mods.get(a) {

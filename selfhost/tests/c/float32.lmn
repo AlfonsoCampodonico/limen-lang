@@ -1,0 +1,26 @@
+// Float32: single precision, each result rounded once, literals that
+// take the type, conversions, printing and order.
+fn half(x: Float32) -> Float32 {
+    x / 2.0
+}
+
+fn third() -> Float32 {
+    let one: Float32 = 1.0
+    one / 3.0
+}
+
+fn main(root: Root) {
+    let a: Float32 = 0.1
+    let b: Float32 = 0.2
+    let c = a + b
+    root.stdout.print("{c} {c.to_float()} {(0.1).to_float32()} {third()} {third().to_float()}")
+    let xs: List[Float32] = [3.5, -1.0, 2.25]
+    root.stdout.print("{xs.sort()} {half(3.0)} {-a} {a < b} {a == 0.1} {2.0 * a} {xs.map(|x| x * 2.0)}")
+    let big: Float32 = 16777217.0
+    root.stdout.print("{big} {big + 1.0} {(1.0e10).to_float32()} {(7).to_float32()} {c.sqrt()} {(-2.5).to_float32().abs()} {c.to_int()}")
+    let u: UInt8 = 200
+    let n: Int16 = -3
+    root.stdout.print("{u.to_float32() * 1.5} {n.to_float32()} {(1.0e39).to_float32()} {(0.0 / 0.0).to_float32()} {(1.0e39).to_float32().to_int()}")
+    let p = (a, [b])
+    root.stdout.print("{p} {p == (a, [b])} {(16777216.0).to_float32()} {(0.000001).to_float32()}")
+}

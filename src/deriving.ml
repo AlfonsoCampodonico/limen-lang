@@ -89,6 +89,7 @@ let rec default_of ?(seen = []) t ~gen sp (ty : ty_expr) : (expr, lack) result =
   | TyName (n, []) when List.mem n gen -> Error (Param n)
   | TyName (n, []) when List.mem n fixed -> Ok (ex (EInt 0L))
   | TyName ("Float", []) -> Ok (ex (EFloat 0.0))
+  | TyName ("Float32", []) -> Ok (ex (EFloat 0.0))
   | TyName ("Bool", []) -> Ok (ex (EBool false))
   | TyName ("Str", []) -> Ok (ex (EStr []))
   | TyName ("Bytes", []) -> Ok (ex (EMethod (ex (EStr []), "to_bytes", sp, [])))
