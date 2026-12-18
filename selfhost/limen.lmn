@@ -79,8 +79,7 @@ fn usage(color: Bool) -> Str {
     for line in help_rows() {
         match line.split("\t") {
             [name, description, _] => {
-                out = out + "  " + help_style(color, "36", name) +
-                    text.repeat(" ", 13 - name.len()) + description + "\n"
+                out = out + "  " + help_style(color, "36", name) + text.repeat(" ", 13 - name.len()) + description + "\n"
             },
             _ => { out = out + "\n" + heading(line) + "\n" },
         }
@@ -98,8 +97,7 @@ fn command_help(color: Bool, name: Str) -> Option[Str] {
                 let title = "limen " + name
                 let syntax = title + if args == "-" { "" } else { " " + args.split("\\").join("\n") }
                 let details = if name == "run" { "\n" + embed("../bin/run-help.txt") } else { "" }
-                return Some(help_style(color, "1;36", title) + "\n" + description + "\n\n" +
-                    help_style(color, "1", "usage:") + " " + syntax + "\n" + details)
+                return Some(help_style(color, "1;36", title) + "\n" + description + "\n\n" + help_style(color, "1", "usage:") + " " + syntax + "\n" + details)
             },
             _ => {},
         }

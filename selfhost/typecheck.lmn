@@ -1088,7 +1088,10 @@ fn register_types(mut cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
             IFn(d) => {
                 // `I$m$via$requires`: does a condition read `self`?
                 if d.name.contains("$via") && (d.name.ends_with("$requires") || d.name.ends_with("$ensures")) {
-                    if walk.block(d.body).any(|x| match x.desc { EVar(n) => n == "self", _ => false }) {
+                    if walk.block(d.body).any(|x| match x.desc {
+                        EVar(n) => n == "self",
+                        _ => false,
+                    }) {
                         cx.self_contracts[d.name.slice(0, d.name.index_of("$") ?? 0)] = true
                     }
                 }

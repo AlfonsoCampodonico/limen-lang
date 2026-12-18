@@ -990,7 +990,7 @@ fn wire_span(d: SpanData) -> WireSpan {
             attributes: l.attributes.map(key_value),
             // the linked span's trace flags (sampled); whether it is remote
             // is not known
-            flags: (if l.ctx.sampled { 1 } else { 0 }).to_uint32(),
+            flags: if l.ctx.sampled { 1 } else { 0 }.to_uint32(),
         }),
         dropped_links_count: d.dropped_links,
         status: WireStatus { message, code },
