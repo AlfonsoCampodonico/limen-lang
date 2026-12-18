@@ -19049,6 +19049,24 @@ fn main(root: Root) {
     "`Box.deep` calls itself with type arguments that grow: it calls `Box.deep` with `T` = `Box[T]`";
   errs "call-grows-value" "fn f[T](x: T, n: Int) -> Int {\n    let g = f\n    if n == 0 { 0 } else { g(Some(x), n - 1) }\n}\n\nfn main() {}\n" [ "E0118" ];
   errs "call-grows-closure" "fn f[T](x: T, n: Int) -> Int {\n    let k = |y: T| f((y, 1), n - 1)\n    if n == 0 { 0 } else { k(x) }\n}\n\nfn main() {}\n" [ "E0118" ];
+  (* through a method called on a bounded type parameter: `w.walk()` runs
+     the `walk` of whatever `W` is, and `Box.walk` gives `go` a bigger `Box`
+     each round; building it never ended *)
+  says "call-grows-bound-method"
+    ("interface Walk {\n    fn walk(self, n: Int) -> Int\n}\n\nstruct Leaf {\n    x: Int,\n}\n\nfn walk(self: Leaf, n: Int) -> Int {\n    n\n}\n\nstruct Box[T] {\n    v: T,\n}\n\n"
+     ^ "fn walk[T: Walk](self: Box[T], n: Int) -> Int {\n    go(Box { v: self }, n)\n}\n\nfn go[W: Walk](w: W, n: Int) -> Int {\n    if n == 0 { 0 } else { w.walk(n - 1) }\n}\n\n" ^ "fn main() {}\n")
+    "E0118" "`Box.walk` calls itself with type arguments that grow: it calls `go` with `W` = `Box[Box[T]]`, which calls `Box.walk` again";
+  (* `go(self)` and `go(self.v)` come back to types already made *)
+  out "call-bound-method-same"
+    ("interface Walk {\n    fn walk(self, n: Int) -> Int\n}\n\nstruct Leaf {\n    x: Int,\n}\n\nfn walk(self: Leaf, n: Int) -> Int {\n    n\n}\n\nstruct Box[T] {\n    v: T,\n}\n\n"
+     ^ "fn walk[T: Walk](self: Box[T], n: Int) -> Int {\n    if n == 0 { 0 } else { 1 + go(self, n - 1) }\n}\n\nfn go[W: Walk](w: W, n: Int) -> Int {\n    if n == 0 { 0 } else { w.walk(n - 1) }\n}\n\n"
+     ^ "fn main(root: Root) {\n    root.stdout.print(\"{go(Box { v: Leaf { x: 1 } }, 4)}\")\n}\n")
+    "2\n";
+  out "call-bound-method-smaller"
+    ("interface Walk {\n    fn walk(self, n: Int) -> Int\n}\n\nstruct Leaf {\n    x: Int,\n}\n\nfn walk(self: Leaf, n: Int) -> Int {\n    n\n}\n\nstruct Box[T] {\n    v: T,\n}\n\n"
+     ^ "fn walk[T: Walk](self: Box[T], n: Int) -> Int {\n    go(self.v, n)\n}\n\nfn go[W: Walk](w: W, n: Int) -> Int {\n    if n == 0 { 0 } else { w.walk(n - 1) }\n}\n\n"
+     ^ "fn main(root: Root) {\n    root.stdout.print(\"{go(Box { v: Box { v: Leaf { x: 1 } } }, 5)}\")\n}\n")
+    "2\n";
   (* its own parameters, swapped, fixed ones, or growing once without a
      cycle: a finite set of copies *)
   out "call-holds-fine"

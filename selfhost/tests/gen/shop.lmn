@@ -29,34 +29,78 @@ pub fn problem(detail: Option[Str] = None) -> Problem {
     Problem { detail }
 }
 
+pub struct Invalid {
+    pub fields: Option[List[Str]],
+}
+
+pub fn invalid(fields: Option[List[Str]] = None) -> Invalid {
+    Invalid { fields }
+}
+
 // One of "sold", "lost".
 pub type Reason = Str
 
 // A client for the operations of the description's paths: `client(net)`,
-// then a method per operation. `headers` go with every request (the
-// credentials the API wants, as `Authorization: Bearer ...`).
+// then a method per operation. `headers` go with every request; of the
+// credentials in `auth`, each request sends those its operation asks for.
 pub struct Client {
     pub net: Net,
     pub base: Str,
     pub headers: List[http.Header],
+    pub auth: List[Auth],
 }
 
-pub fn client(net: Net, base: Str = "https://eu.shop.example.com/v1", headers: List[http.Header] = []) -> Client {
-    Client { net, base, headers }
+pub fn client(net: Net, base: Str = "https://eu.shop.example.com/v1", headers: List[http.Header] = [], auth: List[Auth] = []) -> Client {
+    Client { net, base, headers, auth }
+}
+
+// The credentials of the description's security schemes, each sent as
+// its scheme says.
+// Not here, as the client cannot send them: mtls (mutualTLS), digest (HTTP digest).
+pub enum Auth {
+    // bearerAuth: a token, sent as `Authorization: Bearer <token>`
+    BearerAuth(Str),
+    // apiKey: an API key, sent as the header `X-API-Key`
+    ApiKey(Str),
+    // session: an API key, sent as the cookie `sid`
+    Session(Str),
+    // oauth: a token, sent as `Authorization: Bearer <token>`
+    Oauth(Str),
+}
+
+// The body of a failed answer, as the operation's description says.
+pub enum ErrorBody {
+    Problem(Problem),
+    Invalid(Invalid),
 }
 
 // Why a call failed: the request could not be made, the answer's status is
-// not a success (with its body), or its body is not what the description says.
+// not a success, with the body its operation describes for that status
+// (`Failed`) or with the body as it came (`Status`: a status the
+// description does not give, or a body that is not what it says), or the
+// body of a success is not what the description says.
 pub enum ApiError {
     Io(IoError),
+    Failed(Int, ErrorBody),
     Status(Int, Str),
     Decode(Str),
 }
 
-fn send_request(c: Client, method: Str, path: Str, query: List[(Str, Str)], headers: List[http.Header], body: Str) -> Result[http.Response, ApiError] {
-    let q = if query.is_empty() { "" } else { "?" + url.build_query(query) }
+fn send_request(c: Client, method: Str, path: Str, query: List[(Str, Str)], headers: List[http.Header], body: Str, auth: List[Str]) -> Result[http.Response, ApiError] {
+    let mut qs = query
+    let mut hs = c.headers + headers
+    for a in c.auth {
+        match a {
+            Auth.BearerAuth(token) if auth.contains("bearerAuth") => hs.push(http.Header { name: "Authorization", value: "Bearer " + token }),
+            Auth.ApiKey(key) if auth.contains("apiKey") => hs.push(http.Header { name: "X-API-Key", value: key }),
+            Auth.Session(key) if auth.contains("session") => hs.push(http.Header { name: "Cookie", value: "sid=" + key }),
+            Auth.Oauth(token) if auth.contains("oauth") => hs.push(http.Header { name: "Authorization", value: "Bearer " + token }),
+            _ => {},
+        }
+    }
+    let q = if qs.is_empty() { "" } else { "?" + url.build_query(qs) }
     let base = if c.base.ends_with("/") { c.base.slice(0, c.base.len() - 1) } else { c.base }
-    let r = match http.request(c.net, method, base + path + q, c.headers + headers, body) {
+    let r = match http.request(c.net, method, base + path + q, hs, body) {
         Ok(r) => r,
         Err(e) => {
             return Err(ApiError.Io(e))
@@ -92,14 +136,45 @@ pub fn list_items(self: Client, x_request_id: Str, limit: Option[Limit] = None, 
     }
     let mut headers = [http.Header { name: "Accept", value: "application/json" }]
     headers.push(http.Header { name: "X-Request-Id", value: x_request_id })
-    let r = send_request(self, "GET", "/items", query, headers, "")?
+    let r = match send_request(self, "GET", "/items", query, headers, "", ["bearerAuth", "apiKey"]) {
+        Ok(r) => r,
+        Err(ApiError.Status(s, b)) => {
+            let v: Result[Problem, Str] = json.decode(b)
+            if let Ok(x) = v {
+                return Err(ApiError.Failed(s, ErrorBody.Problem(x)))
+            }
+            return Err(ApiError.Status(s, b))
+        },
+        Err(e) => {
+            return Err(e)
+        },
+    }
     let v: Result[List[Item], Str] = json.decode(r.body)
     v.map_error(|e| ApiError.Decode(e))
 }
 
 // POST /items
 pub fn create_item(self: Client, body: NewItem) -> Result[Item, ApiError] {
-    let r = send_request(self, "POST", "/items", [], [http.Header { name: "Accept", value: "application/json" }, http.Header { name: "Content-Type", value: "application/json" }], json.encode(body))?
+    let r = match send_request(self, "POST", "/items", [], [http.Header { name: "Accept", value: "application/json" }, http.Header { name: "Content-Type", value: "application/json" }], json.encode(body), ["bearerAuth", "apiKey"]) {
+        Ok(r) => r,
+        Err(ApiError.Status(s, b)) => {
+            if s == 422 {
+                let v: Result[Invalid, Str] = json.decode(b)
+                if let Ok(x) = v {
+                    return Err(ApiError.Failed(s, ErrorBody.Invalid(x)))
+                }
+            } else {
+                let v: Result[Problem, Str] = json.decode(b)
+                if let Ok(x) = v {
+                    return Err(ApiError.Failed(s, ErrorBody.Problem(x)))
+                }
+            }
+            return Err(ApiError.Status(s, b))
+        },
+        Err(e) => {
+            return Err(e)
+        },
+    }
     let v: Result[Item, Str] = json.decode(r.body)
     v.map_error(|e| ApiError.Decode(e))
 }
@@ -109,7 +184,23 @@ pub fn create_item(self: Client, body: NewItem) -> Result[Item, ApiError] {
 // One item.
 // By its id.
 pub fn get_item(self: Client, item_id: ItemId) -> Result[Item, ApiError] {
-    let r = send_request(self, "GET", "/items/" + url.encode(param_text(json.to_value(item_id))), [], [http.Header { name: "Accept", value: "application/json" }], "")?
+    let r = match send_request(self, "GET", "/items/" + url.encode(param_text(json.to_value(item_id))), [], [http.Header { name: "Accept", value: "application/json" }], "", []) {
+        Ok(r) => r,
+        Err(ApiError.Status(s, b)) => {
+            if s == 404 {
+                return Err(ApiError.Status(s, b))
+            } else {
+                let v: Result[Problem, Str] = json.decode(b)
+                if let Ok(x) = v {
+                    return Err(ApiError.Failed(s, ErrorBody.Problem(x)))
+                }
+            }
+            return Err(ApiError.Status(s, b))
+        },
+        Err(e) => {
+            return Err(e)
+        },
+    }
     let v: Result[Item, Str] = json.decode(r.body)
     v.map_error(|e| ApiError.Decode(e))
 }
@@ -121,7 +212,21 @@ pub fn delete_items_item_id(self: Client, item_id: ItemId, reason: Option[Reason
     if let Some(v) = reason {
         query.push(("reason", param_text(json.to_value(v))))
     }
-    send_request(self, "DELETE", "/items/" + url.encode(param_text(json.to_value(item_id))), query, [], "")?
+    match send_request(self, "DELETE", "/items/" + url.encode(param_text(json.to_value(item_id))), query, [], "", ["bearerAuth", "apiKey"]) {
+        Ok(_) => {},
+        Err(ApiError.Status(s, b)) => {
+            if s >= 400 && s <= 499 {
+                let v: Result[Problem, Str] = json.decode(b)
+                if let Ok(x) = v {
+                    return Err(ApiError.Failed(s, ErrorBody.Problem(x)))
+                }
+            }
+            return Err(ApiError.Status(s, b))
+        },
+        Err(e) => {
+            return Err(e)
+        },
+    }
     Ok(())
 }
 
@@ -131,7 +236,7 @@ pub fn rename_item(self: Client, item_id: ItemId, body: Option[Str] = None) -> R
         Some(b) => b,
         None => "",
     }
-    let r = send_request(self, "PATCH", "/items/" + url.encode(param_text(json.to_value(item_id))), [], [http.Header { name: "Content-Type", value: "text/plain" }], sent)?
+    let r = send_request(self, "PATCH", "/items/" + url.encode(param_text(json.to_value(item_id))), [], [http.Header { name: "Content-Type", value: "text/plain" }], sent, ["bearerAuth", "apiKey"])?
     Ok(r.body)
 }
 
@@ -145,7 +250,7 @@ pub fn put_note(self: Client, item_id: Int, note_id: Str, body: Option[Bool] = N
         Some(b) => json.encode(b),
         None => "",
     }
-    let r = send_request(self, "PUT", "/items/" + url.encode(item_id.to_str()) + "/notes/" + url.encode(note_id), query, [http.Header { name: "Accept", value: "application/json" }, http.Header { name: "Content-Type", value: "application/json" }], sent)?
+    let r = send_request(self, "PUT", "/items/" + url.encode(item_id.to_str()) + "/notes/" + url.encode(note_id), query, [http.Header { name: "Accept", value: "application/json" }, http.Header { name: "Content-Type", value: "application/json" }], sent, ["session", "oauth"])?
     let v: Result[PutNoteResponse, Str] = json.decode(r.body)
     v.map_error(|e| ApiError.Decode(e))
 }

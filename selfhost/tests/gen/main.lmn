@@ -90,3 +90,13 @@ test "a client's parameters are typed as properties are" {
     assert_eq(id + 0, 7)
     assert(legacy.GetUserPage.from(50).is_ok())
 }
+
+test "a client holds the credentials of the description's security schemes" {
+    let a = [legacy.BasicAuth("ann", "secret"), legacy.Key("k")]
+    assert_eq(a.len(), 2)
+    let e = legacy.Failed(404, legacy.error_type(message: Some("no such user")))
+    match e {
+        Failed(s, x) => assert_eq((s, x.message), (404, Some("no such user"))),
+        _ => assert(false),
+    }
+}
