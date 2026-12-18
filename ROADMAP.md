@@ -12,7 +12,7 @@ then harden it, then promise not to break it.
 This file is the plan. The design doc keeps the reasons and the history of
 what was done; its older lists of what was missing point here.
 
-Updated 2026-12-05, after 0.9.0.
+Updated 2026-12-18, after 0.9.0.
 
 ## 0.4: a server you can leave running (done, 0.4.0)
 
@@ -613,6 +613,77 @@ of it breaks code, so it can land in a 1.x.
   shape, and makes smaller when one fails, repeatable with a seed.
 - Examples in doc comments that `limen test` checks and runs, so a
   library's documentation cannot fall behind its code.
+
+## Ideas from other languages
+
+Candidates for Kubernetes, web and embedded work, taken from what other
+languages do well, listed 2026-12-18. None is decided or ordered yet; each
+needs a decision before it is built, as the operators did.
+
+Already in Limen, so not listed: pipes (`|>`, SPEC.md section 5),
+exhaustive `match` with guards, or-patterns, list, struct and as-patterns
+(section 7), `?` with context (`x? "reading config"`) and the `errors`
+module's chain, structured concurrency (`group`, `group g until`, with
+cancellation at checkpoints, section 10), `select` with `clock.after`
+timeouts, named arguments and default values, and `bench` with
+`limen test --bench`.
+
+Correctness:
+
+- Range and refinement types: `Int where 1..=65535` for a port, a
+  replica count that is never negative, a `Str` that matches a pattern,
+  checked where a value comes in (a literal at compile time, `json`,
+  `yaml`, `toml` and flags at run time) and trusted after. Ada and Liquid
+  Haskell have them; few languages for services do, and configuration is
+  where they pay. Decide first: how far the checker reasons about them
+  (literals and comparisons only, or arithmetic too), and whether a
+  failed check is an error value or a panic.
+
+Performance and embedded:
+
+- Evaluation at compile time. Today only `embed` runs at compile time,
+  and pure calls on constants are not evaluated (SPEC.md section 14).
+  Zig's `comptime` and C++'s `constexpr` build lookup tables and check
+  configuration while building. A pure function, which can use no
+  capability, is already safe to run in the compiler; `limen eval`
+  interprets IR, so both compilers have a way to run it. Decide first:
+  which calls are run (marked, or every pure call on constants), and the
+  limits on time and memory.
+- Arenas: memory for one request or one reconcile, freed at once when it
+  ends instead of value by value, as Zig and Odin do. Cheap for web
+  handlers and predictable on small machines. Limen counts references, so
+  this needs a way to keep a value made in an arena from outliving it.
+- Builds without the runtime: no heap, no fibers and no poller, for
+  microcontrollers, with volatile reads and writes of device registers
+  and inline assembly. Rust's `no_std` is the model. This goes against
+  "Lower-level code" under After 1.0 (no raw pointers; C is the way
+  down), and needs cross-compilation, so it waits on both and on a
+  decision about that line.
+- SIMD: vector types of fixed width (`Vec[Float32, 8]`), with the
+  arithmetic on them compiled to the machine's vector instructions, as
+  Zig's `@Vector` does, for hashing, parsing and compression.
+
+Ergonomics:
+
+- Formatting inside interpolation: `"{total:.2}"`, `"{n:>8}"`,
+  `"{id:x}"`, the specs the `format` module's functions give today.
+- Tagged strings: a string literal handed to a function in pieces, the
+  text apart from the values, as JavaScript's tagged templates do, so
+  `sql"select * from users where id = {id}"` makes a statement with a
+  parameter and `html"<p>{name}</p>"` escapes `name`. Injection then
+  cannot be written by accident.
+
+Tooling:
+
+- Fuzzing in `limen test`: a `fuzz` item beside `test` and `bench`,
+  whose inputs the runner makes and mutates, keeping a corpus of what
+  found new paths, as Go's `go test -fuzz` does. The fuzzers in `fuzz/`
+  are programs of their own today. It builds on the property tests above.
+- Code from a schema: a command that writes typed Limen structs from a
+  CustomResourceDefinition or an OpenAPI description, as the `k8s`
+  package was generated from Kubernetes's. An operator's own resources
+  get the same typed objects as the built-in ones, and an HTTP API its
+  client.
 
 ## After 1.0
 
