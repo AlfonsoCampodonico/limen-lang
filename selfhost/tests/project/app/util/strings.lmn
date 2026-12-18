@@ -1,0 +1,10 @@
+// a module in a subdirectory, with no `main`: tested as the package loads it
+use util/more
+
+pub fn shout(s: Str) -> Str {
+    more.bang(s.to_upper())
+}
+
+test "shout" {
+    assert_eq(shout("b"), "B!")
+}

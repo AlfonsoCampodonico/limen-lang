@@ -290,17 +290,29 @@ let escape s =
     s;
   Buffer.contents b
 
-(* Doc text: paragraphs split at blank lines, `code` spans. *)
+(* Doc text: paragraphs split at blank lines, `code` spans, fenced blocks. *)
 let prose s =
   let inline l =
     let parts = String.split_on_char '`' l in
     String.concat "" (List.mapi (fun i x -> if i mod 2 = 1 then "<code>" ^ escape x ^ "</code>" else escape x) parts)
   in
-  let paras = ref [] and cur = ref [] in
-  let flush () = if !cur <> [] then (paras := String.concat " " (List.rev !cur) :: !paras; cur := []) in
-  List.iter (fun l -> if String.trim l = "" then flush () else cur := String.trim l :: !cur) (String.split_on_char '\n' s);
+  let out = ref [] and cur = ref [] and code = ref None in
+  let flush () = if !cur <> [] then (out := ("<p>" ^ inline (String.concat " " (List.rev !cur)) ^ "</p>\n") :: !out; cur := []) in
+  let fence l = let t = String.trim l in String.length t >= 3 && String.sub t 0 3 = "```" in
+  let close () =
+    Option.iter (fun ls -> out := ("<pre><code>" ^ escape (String.concat "\n" (List.rev ls)) ^ "</code></pre>\n") :: !out) !code;
+    code := None
+  in
+  (* a fenced block, as an example (Modules.examples) is, stays as written *)
+  List.iter
+    (fun l ->
+      match !code with
+      | Some ls -> if fence l then close () else code := Some (l :: ls)
+      | None -> if fence l then (flush (); code := Some []) else if String.trim l = "" then flush () else cur := String.trim l :: !cur)
+    (String.split_on_char '\n' s);
   flush ();
-  String.concat "" (List.rev_map (fun x -> "<p>" ^ inline x ^ "</p>\n") !paras)
+  close ();
+  String.concat "" (List.rev !out)
 
 let anchor parts = String.concat "-" (List.map (String.map (fun c -> if c = ':' || c = ' ' then '-' else c)) parts)
 

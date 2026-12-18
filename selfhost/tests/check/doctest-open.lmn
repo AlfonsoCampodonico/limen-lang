@@ -1,0 +1,6 @@
+// Not closed:
+//
+// ```
+// assert(true)
+
+fn main() {}

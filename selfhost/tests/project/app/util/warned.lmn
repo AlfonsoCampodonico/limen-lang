@@ -1,0 +1,5 @@
+// a warning in a module two files use is said once
+@deprecated("use more.bang")
+pub fn old_bang(s: Str) -> Str {
+    s + "!"
+}

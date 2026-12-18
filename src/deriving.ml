@@ -349,7 +349,7 @@ let shape_body t ~q sp n gen (decl : [ `Struct of struct_decl | `Enum of enum_de
 let fn_item ?(stmts = []) name sp gen bounds pub params ret tail =
   IFn
     { fn_name = name; fn_span = sp; fn_gen = gen; fn_params = params; fn_ret = Some ret; fn_body = { stmts; tail = Some tail; bspan = sp };
-      fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_pub = pub; fn_bounds = bounds; fn_foreign = None;
+      fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_pub = pub; fn_bounds = bounds; fn_foreign = None;
       fn_deprecated = None; fn_convert = None }
 
 (* The functions the loaded program's `@derive`s ask for, in the order of

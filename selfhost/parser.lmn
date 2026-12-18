@@ -2051,7 +2051,10 @@ fn parse_test(p: Parser, kind: Str, number: Int) -> Parsed[ast.FnDecl] {
     // the capabilities the runner hands the test: `(fs: Fs, clock: Clock)`;
     // `clock: virtual Clock` asks for a clock on virtual time
     let (params, p) = if p.is_sym("(") { comma_list(p.skip(), ")", test_param)? } else { ([], p) }
-    let (table, p) = if kind == "test" && p.is_kw("for") { parse_table(p)? } else { (None, p) }
+    // a property test: `for all (xs: List[Int], n: Int)`, inputs the runner makes up
+    let is_forall = p.is_kw("for") && is_ident(p.next_kind(), "all") && is_symbol(p.kind_at(p.pos + 2), "(")
+    let (forall, p) = if is_forall { parse_forall(p, kind)? } else { ([], p) }
+    let (table, p) = if kind == "test" && forall.is_empty() && p.is_kw("for") { parse_table(p)? } else { (None, p) }
     let (body, p) = parse_block(p)?
     let d = ast.FnDecl {
         name: "{kind}#{number}",
@@ -2064,6 +2067,7 @@ fn parse_test(p: Parser, kind: Str, number: Int) -> Parsed[ast.FnDecl] {
         bench: kind == "bench",
         virtual: params.any(|x| x.virtual),
         table,
+        forall,
         public: false,
         bounds: [],
         foreign: None,
@@ -2071,6 +2075,36 @@ fn parse_test(p: Parser, kind: Str, number: Int) -> Parsed[ast.FnDecl] {
         convert: None,
     }
     Ok((d, p))
+}
+
+fn is_ident(k: lexer.Kind, s: Str) -> Bool {
+    match k {
+        Ident(w) => w == s,
+        _ => false,
+    }
+}
+
+// A property test's inputs: `for all (xs: List[Int], n: Int)`.
+fn parse_forall(p: Parser, kind: Str) -> Parsed[List[ast.Param]] {
+    let start = p.span()
+    if kind == "bench" {
+        return Err(error("E0003", start, "a bench cannot be a property test: its body is one operation, timed"))
+    }
+    let (inputs, p) = comma_list(p.skip().skip().skip(), ")", forall_input)?
+    if inputs.is_empty() {
+        return Err(error("E0003", start, "a property test names at least one input, as in `for all (xs: List[Int])`"))
+    }
+    Ok((inputs, p))
+}
+
+fn forall_input(p: Parser) -> Parsed[ast.Param] {
+    let p = p.refuse_mut("a property test's inputs cannot be `mut`")?
+    let (name, p) = p.expect_ident()?
+    if !p.is_sym(":") {
+        return Err(error("E0008", name.span, "input `{name.text}` needs a type, for example `{name.text}: Int`: the runner makes up values of it"))
+    }
+    let (ty, p) = parse_type(p.skip())?
+    Ok((ast.Param { name: name.text, span: name.span, ty, default: None, mutable: false }, p))
 }
 
 // A test's parameter, and whether it asked for virtual time.
@@ -2135,6 +2169,7 @@ fn parse_fn(p: Parser) -> Parsed[ast.Item] {
         bench: false,
         virtual: false,
         table: None,
+        forall: [],
         public: false,
         bounds: bounds(gs),
         foreign: None,
@@ -2455,6 +2490,7 @@ fn foreign_fn(p: Parser, lib: Str, public: Bool, blocking: Bool) -> Parsed[ast.I
         bench: false,
         virtual: false,
         table: None,
+        forall: [],
         public,
         bounds: [],
         foreign: Some(ast.Foreign { lib, sym, variadic: sig.variadic, trusted: false, blocking }),
@@ -2531,6 +2567,24 @@ fn starts_foreign(p: Parser) -> Bool {
         StrLit(_) => p.is_word("foreign"),
         _ => false,
     }
+}
+
+// An example from a doc comment (loader.lmn's examples), as a block:
+// `text` is the part of file number `file`, `src`, from byte `base` on,
+// with the comment marks blanked and the fences made `{` and `}`, so spans
+// point into the file. Its expressions are numbered by the caller.
+pub fn parse_example(src: Str, base: Int, text: Str, file: Int) -> Result[ast.Block, ParseError] {
+    let toks = match lexer.lex_at(text, base) {
+        Ok(toks) => toks,
+        Err(e) => {
+            return Err(lex_error(e, file))
+        },
+    }
+    let (b, p) = parse_block(Parser { toks, pos: 0, safes: 0, file, depth: 0, src })?
+    if !p.at_end() {
+        return Err(p.expected("the end of the example"))
+    }
+    Ok(b)
 }
 
 // Parse a whole file on its own: its `use` lines and its items.

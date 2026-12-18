@@ -4924,6 +4924,115 @@ bench "boom" {
     let code, o, e = cli [ "test"; use ] in
     ok "k8s-package-use" (code = 0 && String.ends_with ~suffix:"11 tests, 0 failed" (String.concat "" [ untimed (String.trim o) ])) (o ^ e)
   end;
+  (* `check` and `test` with no FILE: every file under limen.toml, a file
+     with no `main` in a subdirectory loaded as the package's module *)
+  if selected "cli-prop" then begin
+    let dir = Filename.concat tmpdir "prop" in
+    let contains s sub = Interp_util.find_sub s sub 0 <> None in
+    ignore (Sys.command (sprintf "mkdir -p %s" (Filename.quote dir)));
+    let run name text args =
+      let f = Filename.concat dir name in
+      Out_channel.with_open_bin f (fun oc -> output_string oc text);
+      let o = Filename.concat dir "out" and e = Filename.concat dir "err" in
+      let code =
+        Sys.command
+          (sprintf "cd %s && LIMEN_COMPILER=ocaml %s >%s 2>%s" (Filename.quote dir)
+             (String.concat " " (List.map Filename.quote (cli_exe :: args @ [ name ]))) (Filename.quote o) (Filename.quote e))
+      in
+      (code, untimed (String.trim (read_file o)), read_file e)
+    in
+    let props =
+      "fn my_sort(xs: List[Int]) -> List[Int] {\n    xs.distinct().sort()\n}\n\n\
+       test \"reverse twice\" for all (xs: List[Int]) {\n    assert_eq(xs.reverse().reverse(), xs)\n}\n\n\
+       test \"sort keeps length\" for all (xs: List[Int]) {\n    assert_eq(my_sort(xs).len(), xs.len())\n}\n\n\
+       test \"seeded\" (rand: Rand) {\n    assert(rand.int(0, 10) < 10)\n}\n"
+    in
+    let code, o, e = run "props.lmn" props [ "test" ] in
+    ok "cli-prop-shrinks"
+      (code = 1
+      && o
+         = "ok    reverse twice\nFAIL  sort keeps length\n      property failed for xs = [0, 0] (case 24 of 100): assertion failed: 1 != 2\n      --> props.lmn:9:6\nok    seeded\n3 tests, 1 failed")
+      (o ^ e);
+    let code, o2, e = run "props.lmn" props [ "test"; "--seed"; "5" ] in
+    ok "cli-prop-seed" (code = 1 && o2 <> o && String.length o2 > 0) (o2 ^ e);
+    let code, _, e = run "props.lmn" props [ "test"; "--seed" ] in
+    ok "cli-prop-seed-value" (code = 2 && contains e "--bench-time, --run and --seed need a value") e;
+    let code, _, e = run "bench.lmn" "bench \"b\" for all (x: Int) {\n    x\n}\n" [ "check" ] in
+    ok "cli-prop-bench" (code = 1 && contains e "a bench cannot be a property test") e;
+    let code, _, e = run "untyped.lmn" "test \"t\" for all (x) {\n}\n" [ "check" ] in
+    ok "cli-prop-untyped" (code = 1 && contains e "E0008" && contains e "input `x` needs a type") e;
+    let code, _, e = run "noshape.lmn" "struct P {\n    x: Int,\n}\n\ntest \"t\" for all (p: P) {\n    assert(p.x == p.x)\n}\n" [ "check" ] in
+    ok "cli-prop-no-shape" (code = 1 && contains e "noshape.lmn:5:") e;
+    let fmt_in = "test \"t\" (clock: Clock) for all (a: Int, b: Str) {\n    assert(a == a && b == b)\n}\n" in
+    let code, o, e = run "fmt.lmn" fmt_in [ "fmt"; "--check" ] in
+    ok "cli-prop-fmt" (code = 0) (o ^ e);
+    (* examples in comments *)
+    let doc =
+      "// Joins the parts with `sep`:\n//\n// ```\n// assert_eq(join([\"a\", \"b\"], \"-\"), \"a-b\")\n// ```\n//\n\
+       // ```limen\n// assert_eq(join([\"a\"], \"-\"), \"a-\")\n// ```\n//\n// ```sh\n// not limen\n// ```\n\
+       pub fn join(parts: List[Str], sep: Str) -> Str {\n    parts.join(sep)\n}\n"
+    in
+    let code, o, e = run "doc.lmn" doc [ "test" ] in
+    ok "cli-doctest"
+      (code = 1 && o = "ok    example: join\nFAIL  example: join 2\n      assertion failed: \"a\" != \"a-\"\n      --> doc.lmn:8:4\n2 tests, 1 failed")
+      (o ^ e);
+    let code, _, e = run "open.lmn" "// ```\n// assert(true)\n\nfn main() {}\n" [ "check" ] in
+    ok "cli-doctest-open" (code = 1 && contains e "this example in a comment is not closed" && contains e "open.lmn:1:4") e;
+    let code, _, e = run "where.lmn" "// ```\n// assert(missing)\n// ```\nfn main() {}\n" [ "check" ] in
+    ok "cli-doctest-where" (code = 1 && contains e "where.lmn:2:11") e;
+    let code, o, e = run "doc.lmn" doc [ "doc"; "--html" ] in
+    ok "cli-doctest-html" (code = 0 && contains o "<pre><code>assert_eq(join([&quot;a&quot;, &quot;b&quot;], &quot;-&quot;), &quot;a-b&quot;)</code></pre>") (o ^ e)
+  end;
+  if selected "cli-project" then begin
+    let dir = Filename.concat tmpdir "project" in
+    let write rel text =
+      let p = Filename.concat dir rel in
+      ignore (Sys.command (sprintf "mkdir -p %s" (Filename.quote (Filename.dirname p))));
+      Out_channel.with_open_bin p (fun oc -> output_string oc text)
+    in
+    write "limen.toml" "[package]\nname = \"project\"\n";
+    write "main.lmn" "use util/strings\n\nfn main(root: Root) {\n    root.stdout.print(strings.shout(\"hi\"))\n}\n\ntest \"main\" {\n    assert_eq(strings.shout(\"a\"), \"A!\")\n}\n";
+    write "util/strings.lmn" "use util/more\n\npub fn shout(s: Str) -> Str {\n    more.bang(s.to_upper())\n}\n\ntest \"shout\" {\n    assert_eq(shout(\"b\"), \"B!\")\n}\n";
+    write "util/more.lmn" "pub fn bang(s: Str) -> Str {\n    s + \"!\"\n}\n\ntest \"bang\" {\n    assert_eq(bang(\"c\"), \"c!\")\n}\n";
+    (* another package, and a hidden directory: left out *)
+    write "vendor/other/limen.toml" "[package]\nname = \"other\"\n";
+    write "vendor/other/bad.lmn" "fn f() -> Int { \"no\" }\n";
+    write ".cache/bad.lmn" "fn f() -> Int { \"no\" }\n";
+    let in_dir sub args =
+      let o = Filename.concat tmpdir "project.out" and e = Filename.concat tmpdir "project.err" in
+      let code =
+        Sys.command
+          (sprintf "cd %s && LIMEN_COMPILER=ocaml %s >%s 2>%s" (Filename.quote (Filename.concat dir sub))
+             (String.concat " " (List.map Filename.quote (cli_exe :: args))) (Filename.quote o) (Filename.quote e))
+      in
+      (code, read_file o, read_file e)
+    in
+    let code, o, e = in_dir "" [ "check" ] in
+    ok "cli-project-check" (code = 0 && o = "ok (3 files)\n") (o ^ e);
+    let code, o, e = in_dir "util" [ "check" ] in
+    ok "cli-project-check-below" (code = 0 && o = "ok (3 files)\n") (o ^ e);
+    let code, o, e = in_dir "util" [ "check"; "strings.lmn" ] in
+    ok "cli-project-module-alone" (code = 0 && o = "ok\n") (o ^ e);
+    let code, o, e = in_dir "" [ "test" ] in
+    ok "cli-project-test"
+      (code = 0
+      && untimed (String.trim o)
+         = "ok    main.lmn: main\nok    util/more.lmn: bang\nok    util/strings.lmn: shout\n3 tests in 3 files, 0 failed")
+      (o ^ e);
+    let code, o, e = in_dir "util" [ "test"; "--run"; "ba"; "--json" ] in
+    let j = try Json.parse o with Json.Error _ -> Json.Null in
+    let files = match Json.member "tests" j with Json.List ts -> List.map (fun t -> Json.to_str (Json.member "file" t)) ts | _ -> [] in
+    ok "cli-project-test-json" (code = 0 && files = [ "../util/more.lmn" ] && Json.member "errors" j = Json.List []) (o ^ e);
+    write "util/broken.lmn" "fn f() -> Int {\n    \"no\"\n}\n";
+    let code, o, e = in_dir "" [ "check" ] in
+    ok "cli-project-check-error" (code = 1 && o = "" && String.ends_with ~suffix:"1 error in 1 of 4 files\n" e) (o ^ e);
+    let code, o, e = in_dir "" [ "test" ] in
+    ok "cli-project-test-error"
+      (code = 1 && Interp_util.find_sub o "FAIL  util/broken.lmn\n      1 error\n" 0 <> None && String.ends_with ~suffix:"3 tests in 4 files, 1 failed" (untimed (String.trim o)))
+      (o ^ e);
+    let code, _, e = in_dir ".." [ "test" ] in
+    ok "cli-project-none" (code = 2 && Interp_util.find_sub e "limen.toml in this directory or above it" 0 <> None) e
+  end;
   let code, o, _ = cli [ "test"; table_file; "--json"; "--run"; "one name" ] in
   let j = try Json.parse o with Json.Error _ -> Json.Null in
   let names = match Json.member "tests" j with Json.List ts -> List.map (fun t -> Json.to_str (Json.member "name" t)) ts | _ -> [] in
