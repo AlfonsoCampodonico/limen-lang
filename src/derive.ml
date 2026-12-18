@@ -115,6 +115,7 @@ let rec written st t =
   match repr t with
   | TInt -> te st (TyName ("Int", []))
   | TFloat -> te st (TyName ("Float", []))
+  | TFloat32 -> te st (TyName ("Float32", []))
   | TBool -> te st (TyName ("Bool", []))
   | TStr -> te st (TyName ("Str", []))
   | TBytes -> te st (TyName ("Bytes", []))
@@ -135,6 +136,7 @@ let rec field_ty env (t : ty_expr) =
   | TyName (("Int" | "Int64"), []) -> TInt
   | TyName (n, []) when fixed_of_name n <> None -> Option.get (fixed_of_name n)
   | TyName ("Float", []) -> TFloat
+  | TyName ("Float32", []) -> TFloat32
   | TyName ("Bool", []) -> TBool
   | TyName ("Str", []) -> TStr
   | TyName ("Bytes", []) -> TBytes

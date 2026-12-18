@@ -4,6 +4,7 @@ type cap = Root | Net | Fs | Stdout | Stderr | Clock | Listen | Listener | Conn 
 type ty =
   | TInt
   | TFloat
+  | TFloat32 (* IEEE 754 single precision *)
   | TBool
   | TStr
   | TBytes (* immutable bytes; natively a WStr *)
@@ -92,6 +93,7 @@ let rec show t =
   match repr t with
   | TInt -> "Int"
   | TFloat -> "Float"
+  | TFloat32 -> "Float32"
   | TBool -> "Bool"
   | TStr -> "Str"
   | TBytes -> "Bytes"
@@ -124,7 +126,7 @@ let rec show t =
    inside it. *)
 let children t =
   match repr t with
-  | TInt | TFloat | TBool | TStr | TBytes | TFixed _ | TUnit | TCap _ | TLen _ | TAtomic | TParam _ | TVar _ | TErr -> []
+  | TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed _ | TUnit | TCap _ | TLen _ | TAtomic | TParam _ | TVar _ | TErr -> []
   | TList a | TGroup a | TChan a | TShared a | TMut a -> [ a ]
   | TArray (a, n) -> [ a; n ]
   | TMap (k, v) -> [ k; v ]
@@ -152,7 +154,7 @@ type kind =
 
 let kind t =
   match repr t with
-  | TInt | TFloat | TBool | TStr | TBytes | TFixed _ | TUnit | TLen _ | TParam _ | TVar _ | TErr | TList _ | TArray _ | TMap _ | TGroup _ | TMut _ -> Plain
+  | TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed _ | TUnit | TLen _ | TParam _ | TVar _ | TErr | TList _ | TArray _ | TMap _ | TGroup _ | TMut _ -> Plain
   | TCap c -> Cap c
   | TChan _ -> State "channel"
   | TAtomic -> State "Atomic"
@@ -175,7 +177,7 @@ let rec unify a b =
   | TVar _, TMut _ | TMut _, TVar _ -> raise Mismatch
   | TVar r, t | t, TVar r -> if occurs r t then raise Mismatch else r := Link t
   | TMut x, TMut y -> unify x y
-  | TInt, TInt | TFloat, TFloat | TBool, TBool | TStr, TStr | TBytes, TBytes | TUnit, TUnit -> ()
+  | TInt, TInt | TFloat, TFloat | TFloat32, TFloat32 | TBool, TBool | TStr, TStr | TBytes, TBytes | TUnit, TUnit -> ()
   | TFixed (s, m), TFixed (t, n) when s = t && m = n -> ()
   | TList x, TList y | TGroup x, TGroup y -> unify x y
   | TArray (x, n), TArray (y, m) -> unify n m; unify x y

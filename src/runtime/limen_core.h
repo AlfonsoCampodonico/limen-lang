@@ -175,6 +175,17 @@ LC_FN size_t lc_fmt_float(char *out, size_t cap, double x) {
   return lc_written(k, cap);
 }
 
+/* Float32.to_str and a Float32 in interpolation: as a Float prints, at
+   single precision's 6 significant digits, and with one decimal for a whole
+   number under 1e7 (every Float32 from 2^24 up is whole). */
+LC_FN size_t lc_fmt_float32(char *out, size_t cap, float x) {
+  int k;
+  if (isnan(x)) k = snprintf(out, cap, "nan");
+  else if (x == floorf(x) && fabsf(x) < 1e7f) k = snprintf(out, cap, "%.1f", (double)x);
+  else k = snprintf(out, cap, "%.6g", (double)x);
+  return lc_written(k, cap);
+}
+
 /* Float.to_fixed: nan, inf or -inf, else d decimals (clamped to 0..30)
    rounded as printf does. LC_FIXED_MAX bytes always hold it: -DBL_MAX with
    30 decimals is 341 bytes. Returns the length written, which a smaller

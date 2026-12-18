@@ -139,6 +139,7 @@ let rec resolve env (te : ty_expr) : ty =
     match (n, a) with
     | "Int", _ -> TInt
     | "Float", _ -> TFloat
+    | "Float32", _ -> TFloat32
     | "Bool", _ -> TBool
     | "Str", _ -> TStr
     | "Bytes", _ -> TBytes
@@ -298,6 +299,8 @@ let rec lower f (e : expr) : I.atom =
     let ty = tyof f e in
     match e.edesc with
     | EInt n -> I.AInt n
+    (* a Float32 literal: a variable of that type, so C rounds it once *)
+    | EFloat x when ty = TFloat32 -> tmp f TFloat32 (I.Atom (I.AFloat x))
     | EFloat x -> I.AFloat x
     | EBool b -> I.ABool b
     | EUnit -> I.AUnit
@@ -1179,6 +1182,7 @@ and lower_method f e recv name args ty =
       | TFixed _ -> "fixed_"
       | TInt -> "int_"
       | TFloat -> "float_"
+      | TFloat32 -> "float32_"
       | TBool -> "bool_"
       | TList _ -> "list_"
       | TMap _ -> "map_"

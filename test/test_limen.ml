@@ -1498,6 +1498,35 @@ fn main(root: Root) {
   says "int-too-big" "fn main(root: Root) {\n    let a: Int8 = 128\n}\n" "E0201" "128 does not fit in an `Int8`, which holds -128 to 127";
   says "int-too-small" "fn main(root: Root) {\n    let a: Int16 = -32769\n}\n" "E0201" "-32769 does not fit in an `Int16`, which holds -32768 to 32767";
   out "int-edges" "fn main(root: Root) {\n    let a: Int32 = -2147483648\n    let b: Int16 = -32768\n    let c: Int8 = -128\n    root.stdout.print(\"{a} {b} {c}\")\n}\n" "-2147483648 -32768 -128\n";
+  (* ---------- Float32: single precision, each result rounded once ---------- *)
+  out "float32" {|fn half(x: Float32) -> Float32 {
+    x / 2.0
+}
+
+fn third() -> Float32 {
+    let one: Float32 = 1.0
+    one / 3.0
+}
+
+fn main(root: Root) {
+    let a: Float32 = 0.1
+    let b: Float32 = 0.2
+    let c = a + b
+    root.stdout.print("{c} {c.to_float()} {(0.1).to_float32()} {third()} {third().to_float()}")
+    let xs: List[Float32] = [3.5, -1.0, 2.25]
+    root.stdout.print("{xs.sort()} {half(3.0)} {-a} {a < b} {a == 0.1} {2.0 * a} {xs.map(|x| x * 2.0)}")
+    let big: Float32 = 16777217.0
+    root.stdout.print("{big} {big + 1.0} {(1.0e10).to_float32()} {(7).to_float32()} {c.sqrt()} {(-2.5).to_float32().abs()} {c.to_int()}")
+    let u: UInt8 = 200
+    let n: Int16 = -3
+    root.stdout.print("{u.to_float32() * 1.5} {n.to_float32()} {(1.0e39).to_float32()} {(0.0 / 0.0).to_float32()} {(1.0e39).to_float32().to_int()}")
+    let p = (a, [b])
+    root.stdout.print("{p} {p == (a, [b])} {(16777216.0).to_float32()} {(0.000001).to_float32()}")
+}
+|}
+    "0.3 0.300000011920929 0.1 0.333333 0.333333343267441\n[-1.0, 2.25, 3.5] 1.5 -0.1 true true 0.2 [7.0, -2.0, 4.5]\n1.67772e+07 1.67772e+07 1e+10 7.0 0.547723 2.5 0\n300.0 -3.0 inf nan 9223372036854775807\n(0.1, [0.2]) true 1.67772e+07 1e-06\n";
+  says "float32-mixed" "fn main(root: Root) {\n    let a: Float32 = 1.0\n    let b = 2.0\n    let c = a + b\n}\n" "E0201" "expected `Float32`, found `Float`";
+  errs "float32-mod" "fn main(root: Root) {\n    let a: Float32 = 1.0\n    let c = a % a\n}\n" [ "E0201" ];
   says "int-mixed" "fn main(root: Root) {\n    let a: Int8 = 5\n    let n = 3\n    let c = a + n\n}\n" "E0201" "convert it with `.to_int8()`";
   says "int-mixed-signs" "fn f(x: Int16) {}\n\nfn main(root: Root) {\n    let b: UInt16 = 7\n    f(b)\n}\n" "E0201" "convert it with `.to_int16()`";
   says "int-to-int" "fn f(x: Int) {}\n\nfn main(root: Root) {\n    let b: Int32 = 7\n    f(b)\n}\n" "E0201" "convert it with `.to_int()`";

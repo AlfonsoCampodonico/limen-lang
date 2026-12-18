@@ -115,6 +115,7 @@ pub fn default_of(t: Tables, gen: List[Str], seen: List[Str], sp: ast.Span, ty: 
         TyName(n, []) if gen.contains(n) => Err(Param(n)),
         TyName(n, []) if fixed.contains(n) => Ok(ex(sp, EInt(0))),
         TyName("Float", []) => Ok(ex(sp, EFloat(0.0))),
+        TyName("Float32", []) => Ok(ex(sp, EFloat(0.0))),
         TyName("Bool", []) => Ok(ex(sp, EBool(false))),
         TyName("Str", []) => Ok(ex(sp, EStr([]))),
         TyName("Bytes", []) => Ok(ex(sp, EMethod(ex(sp, EStr([])), "to_bytes", sp, []))),

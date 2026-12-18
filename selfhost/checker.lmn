@@ -82,7 +82,7 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
         EUn(Neg, a) => {
             let t = check_expr(mut st, cx, fx, a)
             match st.subst.repr(t) {
-                TInt | TFloat | TFixed(true, _) | TErr => t,
+                TInt | TFloat | TFloat32 | TFixed(true, _) | TErr => t,
                 TVar(_) => {
                     st.unify_at(a.span, TInt, t)
                     TInt
@@ -257,6 +257,12 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             st.set_type(x, want)
             st.set_type(e, want)
         },
+        // a float literal where a Float32 is expected is one, rounded to the nearest
+        (EFloat(_), TFloat32) => st.set_type(e, want),
+        (EUn(Neg, x), TFloat32) if is_float_literal(st, x) => {
+            st.set_type(x, want)
+            st.set_type(e, want)
+        },
         (EUn(Neg, x), TFixed(false, bits)) if is_int_literal(st, x) => {
             st.report(diag.error("E0201", e.span, "a `UInt{bits}` cannot be negative"))
             st.set_type(e, want)
@@ -355,6 +361,21 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
     }
 }
 
+// `0.5 * x` with x a Float32: the literal takes the right's type
+fn float_left(mut st: env.State, cx: env.Cx, fx: env.Fx, a: ast.Expr, b: ast.Expr, ta: types.Ty) -> types.Ty {
+    let tb = check_expr(mut st, cx, fx, b)
+    match st.subst.repr(tb) {
+        TFloat32 => {
+            expect(mut st, cx, fx, a, tb)
+            tb
+        },
+        _ => {
+            st.unify_at(b.span, ta, tb)
+            ta
+        },
+    }
+}
+
 fn is_int_literal(st: env.State, e: ast.Expr) -> Bool {
     match env.form(st.rewrites, e) {
         EInt(_) => true,
@@ -362,9 +383,17 @@ fn is_int_literal(st: env.State, e: ast.Expr) -> Bool {
     }
 }
 
+fn is_float_literal(st: env.State, e: ast.Expr) -> Bool {
+    match env.form(st.rewrites, e) {
+        EFloat(_) => true,
+        _ => false,
+    }
+}
+
+// a fixed-size integer or a Float32, which a literal can be
 fn is_uint(st: env.State, t: types.Ty) -> Bool {
     match st.subst.repr(t) {
-        TFixed(_, _) => true,
+        TFixed(_, _) | TFloat32 => true,
         _ => false,
     }
 }
@@ -2444,7 +2473,7 @@ fn first_in_way(st: env.State, cx: env.Cx, t: types.Ty, keys: Bool, seen: List[S
     let rt = st.subst.repr(t)
     match rt {
         TInt | TStr | TBytes | TBool | TFixed(_, _) | TVar(_) | TErr => (None, seen),
-        TFloat | TUnit if !keys => (None, seen),
+        TFloat | TFloat32 | TUnit if !keys => (None, seen),
         TParam(g) if bounded(st, g, if keys { "Key" } else { "Ordered" }) => (None, seen),
         TList(a) | TArray(a, _) if !keys => first_in_way(st, cx, a, keys, seen),
         TNamed(n, args) => {
@@ -3185,6 +3214,8 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: a
                         },
                     }
                 },
+                (EFloat(_), TFloat) => float_left(mut st, cx, fx, a, b, ta),
+                (EUn(Neg, x), TFloat) if is_float_literal(st, x) => float_left(mut st, cx, fx, a, b, ta),
                 _ => {
                     expect(mut st, cx, fx, b, ta)
                     ta
@@ -3193,14 +3224,14 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: a
             let t = st.subst.repr(ta)
             match op {
                 Add => match t {
-                    TInt | TFloat | TStr | TBytes | TFixed(_, _) | TList(_) | TErr | TVar(_) => t,
+                    TInt | TFloat | TFloat32 | TStr | TBytes | TFixed(_, _) | TList(_) | TErr | TVar(_) => t,
                     _ => {
                         bad_operands(mut st, sp, op, t)
                         TErr
                     },
                 },
                 Sub | Mul | Div => match t {
-                    TInt | TFloat | TFixed(_, _) | TErr | TVar(_) => t,
+                    TInt | TFloat | TFloat32 | TFixed(_, _) | TErr | TVar(_) => t,
                     _ => {
                         bad_operands(mut st, sp, op, t)
                         TErr

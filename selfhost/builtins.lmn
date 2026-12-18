@@ -106,6 +106,7 @@ pub fn methods(t: types.Ty, u: types.Ty) -> List[Method] {
         TInt => [
             m("to_str", [], TStr),
             m("to_float", [], TFloat),
+            m("to_float32", [], TFloat32),
             m("abs", [], TInt),
             m("to_char", [], TStr),
             m("min", [TInt], TInt),
@@ -125,6 +126,7 @@ pub fn methods(t: types.Ty, u: types.Ty) -> List[Method] {
                 m("to_int", [], TInt),
                 m("to_str", [], TStr),
                 m("to_float", [], TFloat),
+                m("to_float32", [], TFloat32),
                 m("min", [TFixed(sg, n)], TFixed(sg, n)),
                 m("max", [TFixed(sg, n)], TFixed(sg, n)),
                 m("to_int8", [], TFixed(true, 8)),
@@ -139,7 +141,8 @@ pub fn methods(t: types.Ty, u: types.Ty) -> List[Method] {
             ]
             if sg { ms + [m("abs", [], TFixed(sg, n))] } else { ms }
         },
-        TFloat => [m("to_str", [], TStr), m("to_int", [], TInt), m("abs", [], TFloat), m("sqrt", [], TFloat), m("to_fixed", [TInt], TStr)],
+        TFloat => [m("to_str", [], TStr), m("to_int", [], TInt), m("abs", [], TFloat), m("sqrt", [], TFloat), m("to_fixed", [TInt], TStr), m("to_float32", [], TFloat32)],
+        TFloat32 => [m("to_str", [], TStr), m("to_int", [], TInt), m("to_float", [], TFloat), m("abs", [], TFloat32), m("sqrt", [], TFloat32)],
         TBool => [m("to_str", [], TStr)],
         TList(a) => [
             m("len", [], TInt),
@@ -246,6 +249,7 @@ pub fn shape(t: types.Ty) -> Option[(Str, types.Ty, List[(Str, types.Ty)])] {
         TInt => Some(("Int", t, [])),
         TFixed(sg, n) => Some(("Fixed {sg} {n}", t, [])),
         TFloat => Some(("Float", t, [])),
+        TFloat32 => Some(("Float32", t, [])),
         TBool => Some(("Bool", t, [])),
         TAtomic => Some(("Atomic", t, [])),
         TCap(c) => Some(("Cap " + c, t, [])),
@@ -275,6 +279,7 @@ pub fn type_name(t: types.Ty) -> Option[Str] {
     match t {
         TInt => Some("Int"),
         TFloat => Some("Float"),
+        TFloat32 => Some("Float32"),
         TBool => Some("Bool"),
         TStr => Some("Str"),
         TBytes => Some("Bytes"),
@@ -292,7 +297,7 @@ pub fn root_fields() -> List[(Str, types.Ty)] {
 }
 
 pub fn type_names() -> List[Str] {
-    ["Int", "Float", "Bool", "Str", "Bytes", "List", "Array", "Chan", "Atomic", "Shared", "Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Map"]
+    ["Int", "Float", "Float32", "Bool", "Str", "Bytes", "List", "Array", "Chan", "Atomic", "Shared", "Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Map"]
 }
 
 pub fn cap_names() -> List[Str] {

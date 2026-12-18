@@ -71,12 +71,13 @@ type ctx = {
 }
 
 let is_enum c = function TNamed (n, _) -> Hashtbl.mem c.g.enums n | _ -> false
-let is_scalar = function TInt | TFloat | TBool | TUnit | TFixed _ -> true | _ -> false
+let is_scalar = function TInt | TFloat | TFloat32 | TBool | TUnit | TFixed _ -> true | _ -> false
 
 let rec cname c t =
   match t with
   | TInt -> "Int"
   | TFloat -> "Float"
+  | TFloat32 -> "Float32"
   | TBool -> "Bool"
   | TUnit -> "Unit"
   | TStr -> "Str"
@@ -129,6 +130,7 @@ and ctype c t =
   match t with
   | TInt -> "int64_t"
   | TFloat -> "double"
+  | TFloat32 -> "float"
   | TBool -> "bool"
   | TUnit -> "W_Unit"
   | TStr | TBytes -> "WStr*"
@@ -292,6 +294,7 @@ let rec cmp_prefix c t =
   match t with
   | TInt -> "Int"
   | TFloat -> "Float"
+  | TFloat32 -> "Float32"
   | TStr -> "Str"
   | TBytes -> "Bytes"
   | TBool -> "Bool"
@@ -363,9 +366,13 @@ let binop c op t a b sp =
   | TFloat, Sub -> sprintf "(%s - %s)" a b
   | TFloat, Mul -> sprintf "(%s * %s)" a b
   | TFloat, Div -> sprintf "(%s / %s)" a b
+  (* in float, never double: each result rounded once, to single precision *)
+  | TFloat32, (Add | Sub | Mul | Div) ->
+    let o = match op with Add -> "+" | Sub -> "-" | Mul -> "*" | _ -> "/" in
+    sprintf "((float)%s %s (float)%s)" a o b
   | (TStr | TBytes), Add -> sprintf "Str_concat(%s, %s)" a b
   | TList _, Add -> sprintf "%s_concat(%s, %s)" (cname c t) a b
-  | (TInt | TFloat | TBool | TFixed _), (Lt | Le | Gt | Ge | Eq | Ne) ->
+  | (TInt | TFloat | TFloat32 | TBool | TFixed _), (Lt | Le | Gt | Ge | Eq | Ne) ->
     let o = match op with Lt -> "<" | Le -> "<=" | Gt -> ">" | Ge -> ">=" | Eq -> "==" | _ -> "!=" in
     sprintf "(%s %s %s)" a o b
   | TStr, (Lt | Le | Gt | Ge) ->
@@ -412,6 +419,7 @@ let vararg_ctype c (t : Ffi.cty) =
   match t with
   | Ffi.Bool | Ffi.Fixed (_, (8 | 16)) | Ffi.Fixed (true, 32) -> "int"
   | Ffi.Fixed (false, 32) -> "unsigned int"
+  | Ffi.Float32 -> "double"
   | t -> ffi_ctype c t
 
 (* A Limen value [v] as the C value of boundary type [t]. In the variadic
@@ -421,7 +429,7 @@ let vararg_ctype c (t : Ffi.cty) =
 let ffi_arg c ?(variadic = false) (t : Ffi.cty) v wh =
   match t with
   | Ffi.Int -> if variadic then sprintf "(int64_t)%s" v else v
-  | Ffi.Float -> if variadic then sprintf "(double)%s" v else v
+  | Ffi.Float | Ffi.Float32 -> if variadic then sprintf "(double)%s" v else v
   | Ffi.Fixed _ -> if variadic then sprintf "(%s)%s" (vararg_ctype c t) v else v
   | Ffi.Bool -> sprintf "(%s(%s ? 1 : 0))" (if variadic then "(int)" else "") v
   | Ffi.Str -> sprintf "(const char *)(%s)->data" v
@@ -444,7 +452,7 @@ let ffi_result c (t : Ffi.cty) e =
   let hd = cname c Ffi.handle_ty in
   let one t e =
     match t with
-    | Ffi.Int | Ffi.Fixed _ | Ffi.Float -> e
+    | Ffi.Int | Ffi.Fixed _ | Ffi.Float | Ffi.Float32 -> e
     | Ffi.Bool -> sprintf "(%s != 0)" e
     | Ffi.Str -> sprintf "w_ffi_str(%s)" e
     | Ffi.Handle -> sprintf "(%s){ (int64_t)(intptr_t)%s }" hd e
@@ -642,6 +650,7 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
   | I.Bin (op, ty, x, y, sp) -> set (binop c op ty (a x) (a y) sp)
   | I.Neg (TInt, x) -> set (sprintf "(int64_t)(0 - (uint64_t)%s)" (a x))
   | I.Neg (TFixed (_, n), x) -> set (sprintf "(int%d_t)(0 - (uint64_t)%s)" n (a x))
+  | I.Neg (TFloat32, x) -> set (sprintf "(-(float)%s)" (a x))
   | I.Neg (_, x) -> set (sprintf "(-%s)" (a x))
   | I.Not x -> set (sprintf "(!%s)" (a x))
   | I.Call (f, args) -> set (sprintf "%s(%s)" f (String.concat ", " (List.map a args)))
@@ -1136,7 +1145,7 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
     | "list_sort", TList el ->
       ignore (cmp_prefix c el);
       (match el with
-       | TInt | TStr | TFloat -> ()
+       | TInt | TStr | TFloat | TFloat32 -> ()
        | _ ->
            let n = cname c rt in
            if not (Hashtbl.mem c.sort_names n) then (Hashtbl.replace c.sort_names n (); c.sort_tys <- rt :: c.sort_tys));
@@ -1193,7 +1202,12 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
     | "int_to_char", _ -> set (sprintf "Int_to_char(%s)" (arg 0))
     | "int_min", _ -> set (sprintf "(%s < %s ? %s : %s)" (arg 0) (arg 1) (arg 0) (arg 1))
     | "int_max", _ -> set (sprintf "(%s > %s ? %s : %s)" (arg 0) (arg 1) (arg 0) (arg 1))
-    | ("int_to_str" | "float_to_str" | "bool_to_str"), _ -> show_into [ `Val (arg 0, rt) ]
+    | ("int_to_str" | "float_to_str" | "float32_to_str" | "bool_to_str"), _ -> show_into [ `Val (arg 0, rt) ]
+    | ("int_to_float32" | "fixed_to_float32" | "float_to_float32"), _ -> set (sprintf "(float)%s" (arg 0))
+    | "float32_to_float", _ -> set (sprintf "(double)%s" (arg 0))
+    | "float32_to_int", _ -> set (sprintf "w_f2i((double)%s)" (arg 0))
+    | "float32_abs", _ -> set (sprintf "fabsf(%s)" (arg 0))
+    | "float32_sqrt", _ -> set (sprintf "sqrtf(%s)" (arg 0))
     | "int_to_float", _ -> set (sprintf "(double)%s" (arg 0))
     | "int_abs", _ -> set (sprintf "w_abs(%s)" (arg 0))
     | "int_shift_right_unsigned", _ -> set (sprintf "w_ushr(%s, %s, %s)" (arg 0) (arg 1) (where sp))
@@ -1481,7 +1495,7 @@ let int_test = function
 let int_chain (ss : I.stmt list) =
   (* what comes around the next test writes no C: a development build's
      line mark, or the end of a scalar such as the last test's flag *)
-  let quiet = function I.Line _ | I.Drop { ty = TInt | TFloat | TBool | TUnit | TFixed _; _ } -> true | _ -> false in
+  let quiet = function I.Line _ | I.Drop { ty = TInt | TFloat | TFloat32 | TBool | TUnit | TFixed _; _ } -> true | _ -> false in
   let rec go (x : I.var) acc ss =
     match List.filter (fun s -> not (quiet s)) ss with
     | [ l; I.If (I.V t', a, b) ] -> (
@@ -2065,7 +2079,8 @@ let rec type_defs c (out : Buffer.t) =
       match t with
       | TList e ->
         p (sprintf "LIMEN_LIST_FUNCS(%s, %s, %s)" (cname c t) (ctype c e) (cname c e));
-        if e = TFloat then p (sprintf "LIMEN_LIST_SORT(%s, double, Float)" (cname c t))
+        if e = TFloat then p (sprintf "LIMEN_LIST_SORT(%s, double, Float)" (cname c t));
+        if e = TFloat32 then p (sprintf "LIMEN_LIST_SORT(%s, float, Float32)" (cname c t))
       | _ -> ())
     (List.stable_sort (fun a b -> compare (depth a) (depth b)) lists);
   List.iter (fun t -> match t with TMap (k, _) -> ignore (hash_prefix c k) | _ -> ()) maps;
@@ -2248,7 +2263,7 @@ let rec type_defs c (out : Buffer.t) =
 and flat c t =
   let rec go seen t =
     match t with
-    | TInt | TFloat | TStr | TBytes | TBool | TUnit | TFixed _ -> true
+    | TInt | TFloat | TFloat32 | TStr | TBytes | TBool | TUnit | TFixed _ -> true
     | TList e | TArray (e, _) -> go seen e
     | TNamed _ -> (
       let n = cname c t in

@@ -16,6 +16,8 @@ use ast
 pub enum Ty {
     TInt,
     TFloat,
+    // IEEE 754 single precision
+    TFloat32,
     TBool,
     TStr,
     // immutable bytes
@@ -186,6 +188,7 @@ pub fn show(self: Subst, t: Ty) -> Str {
     match self.repr(t) {
         TInt => "Int",
         TFloat => "Float",
+        TFloat32 => "Float32",
         TBool => "Bool",
         TStr => "Str",
         TBytes => "Bytes",
@@ -219,7 +222,7 @@ pub fn show(self: Subst, t: Ty) -> Str {
 // it says what it holds, and every analysis below then sees inside it.
 pub fn children(self: Subst, t: Ty) -> List[Ty] {
     match self.repr(t) {
-        TInt | TFloat | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TCap(_) | TLen(_) | TAtomic | TParam(_) | TVar(_) | TErr => [],
+        TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TCap(_) | TLen(_) | TAtomic | TParam(_) | TVar(_) | TErr => [],
         TList(a) | TGroup(a) | TChan(a) | TShared(a) | TMut(a) => [a],
         TArray(a, n) => [a, n],
         TMap(k, v) => [k, v],
@@ -272,7 +275,7 @@ pub enum Kind {
 
 pub fn kind(self: Subst, t: Ty) -> Kind {
     match self.repr(t) {
-        TInt | TFloat | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TLen(_) | TParam(_) | TVar(_) | TErr | TList(_) | TArray(..) | TMap(..) | TGroup(_) | TMut(_) => KPlain,
+        TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TLen(_) | TParam(_) | TVar(_) | TErr | TList(_) | TArray(..) | TMap(..) | TGroup(_) | TMut(_) => KPlain,
         TCap(c) => KCap(c),
         TChan(_) => KState("channel"),
         TAtomic => KState("Atomic"),
@@ -313,7 +316,7 @@ pub fn unify(self: Subst, a: Ty, b: Ty) -> (Bool, Subst) {
             s.links[v] = t
             (true, s)
         },
-        (TInt, TInt) | (TFloat, TFloat) | (TBool, TBool) | (TStr, TStr) | (TBytes, TBytes) | (TUnit, TUnit) => (true, s),
+        (TInt, TInt) | (TFloat, TFloat) | (TFloat32, TFloat32) | (TBool, TBool) | (TStr, TStr) | (TBytes, TBytes) | (TUnit, TUnit) => (true, s),
         (TFixed(a, m), TFixed(b, n)) if a == b && m == n => (true, s),
         (TList(x), TList(y)) | (TGroup(x), TGroup(y)) | (TChan(x), TChan(y)) | (TShared(x), TShared(y)) => s.unify(x, y),
         (TAtomic, TAtomic) => (true, s),

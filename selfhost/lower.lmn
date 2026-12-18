@@ -154,6 +154,7 @@ pub fn show(t: types.Ty) -> Str {
     match t {
         TInt => "Int",
         TFloat => "Float",
+        TFloat32 => "Float32",
         TBool => "Bool",
         TStr => "Str",
         TBytes => "Bytes",
@@ -365,6 +366,7 @@ pub fn resolve(env: List[(Str, types.Ty)], te: ast.TyExpr) -> types.Ty {
             match (n, a) {
                 ("Int", _) => TInt,
                 ("Float", _) => TFloat,
+                ("Float32", _) => TFloat32,
                 ("Bool", _) => TBool,
                 ("Str", _) => TStr,
                 ("Bytes", _) => TBytes,
@@ -615,6 +617,8 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
     let sp = e.span
     match e.desc {
         EInt(n) => AInt(n),
+        // a Float32 literal: a variable of that type, so C rounds it once
+        EFloat(x) if ty == TFloat32 => self.tmp(TFloat32, Use(AFloat(x))),
         EFloat(x) => AFloat(x),
         EBool(b) => ABool(b),
         EUnit => AUnit,
@@ -1968,6 +1972,7 @@ fn lower_method(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args: List
                 TFixed(_, _) => "fixed_",
                 TInt => "int_",
                 TFloat => "float_",
+                TFloat32 => "float32_",
                 TBool => "bool_",
                 TList(_) => "list_",
                 TMap(..) => "map_",
