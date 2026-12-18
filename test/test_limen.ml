@@ -6166,6 +6166,28 @@ http_request_duration_seconds_count{method="PUT",route="/log-level/:level"} 2
 # TYPE http_requests_in_flight gauge
 http_requests_in_flight 0
 |out};
+  (* the tracing example's demo: two services and a client, and the spans
+     both recorded as one tree per request *)
+  out "example-traced"
+    ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
+    (example "traced.lmn")
+    {out|GET /buy/apple -> 200 one apple, 2 left
+GET /buy/pear -> 409 no pear left
+GET /buy/kiwi -> 404 no kiwi here
+trace a
+  shop GET /buy/:item (Server, span b) http.request.method=GET http.route=/buy/:item url.path=/buy/apple http.response.status_code=200
+    shop GET (Client, span c) http.request.method=GET http.response.status_code=200
+      stock GET /stock/:item (Server, span d) http.request.method=GET http.route=/stock/:item url.path=/stock/apple shop.item=apple http.response.status_code=200
+    shop reserve (Internal, span e) shop.left=2
+trace f
+  shop GET /buy/:item (Server, span g) event: sold out http.request.method=GET http.route=/buy/:item url.path=/buy/pear http.response.status_code=409
+    shop GET (Client, span h) http.request.method=GET http.response.status_code=200
+      stock GET /stock/:item (Server, span i) http.request.method=GET http.route=/stock/:item url.path=/stock/pear shop.item=pear http.response.status_code=200
+trace j
+  shop GET /buy/:item (Server, span k) http.request.method=GET http.route=/buy/:item url.path=/buy/kiwi http.response.status_code=404
+    shop GET (Client, span l) error: status 404 http.request.method=GET http.response.status_code=404
+      stock GET /stock/:item (Server, span m) http.request.method=GET http.route=/stock/:item url.path=/stock/kiwi shop.item=kiwi http.response.status_code=404
+|out};
   (* std code is checked like user code: a json error names the byte *)
   out "std-json-errors"
     "use json\n\nfn main(root: Root) {\n    for s in [\"\\{\\\"a\\\": [1, 2.5e1, \\\"\\\\u0041\\\"]\\}\", \"[1 2]\", \"\\\"\\\\x\\\"\"] {\n        match json.parse(s) {\n            Ok(v) => root.stdout.print(json.stringify(v)),\n            Err(e) => root.stdout.print(e),\n        }\n    }\n}\n"
@@ -7602,6 +7624,302 @@ http_request_duration_seconds_count{method="other",route="/any/*rest"} 2
 # TYPE http_requests_in_flight gauge
 http_requests_in_flight 0
 Err("metrics: `http_requests_total` is already registered")
+|out};
+  (* the trace module: spans, their attributes, events and status, ids
+     counted by `testing`, traceparent read and written, sampling and the
+     bounds; no tasks, so `limen eval` runs it too *)
+  out "std-trace" {v|use http
+use trace
+
+fn line(d: trace.SpanData) -> Str {
+    let attrs = d.attributes.sort_by(|a| a.key).map(|a| "{a.key}={a.value.show()}").join(" ")
+    let events = d.events.map(|e| "{e.name}({e.attributes.map(|a| a.key + "=" + a.value.show()).join(",")})").join(" ")
+    "{d.name} {d.kind} trace={d.trace_id} span={d.span_id} parent={d.parent_id} remote={d.remote_parent} state={d.state} {d.status} [{attrs}] [{events}] dropped={d.dropped_attributes}/{d.dropped_events}"
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let tr = trace.testing(root.clock, "svc")
+    // a trace: a root, a child set from many tasks, a run, an event
+    let s = tr.start("root")
+    s.set("a", "x")
+    s.set_int("n", 1)
+    s.set_int("n", 2)
+    s.set_float("f", 0.5)
+    s.set_bool("b", false)
+    s.attr(trace.text("t", "y"))
+    let kid = s.child_as(trace.Consumer, "kid")
+    let same = kid
+    same.set_int("k", 1)
+    kid.event("got", [trace.int("size", 3), trace.bool("ok", true)])
+    kid.rename("kid renamed")
+    kid.succeed()
+    kid.end()
+    let n = s.run("step", |c| {
+        c.fail("first")
+        c.succeed()
+        7
+    })
+    let caught = catch {
+        s.run("boom", |c| {
+            if n == 7 {
+                panic("no")
+            }
+            0
+        })
+    }
+    s.error("bad input")
+    s.end()
+    s.set("late", "ignored")
+    s.end()
+    out.print("{n} {caught} {s.recording()} {tr.pending()}")
+    let spans = tr.take()
+    for d in spans.sort_by(|d| d.span_id) {
+        out.print(line(d))
+    }
+    // headers, and a trace continued from them
+    let next = tr.start_from(s.headers() + [http.Header { name: "tracestate", value: "a=1" }], "remote")
+    out.print("{next.headers().map(|h| h.name + ": " + h.value)}")
+    next.end()
+    let unknown = tr.start_from([http.Header { name: "traceparent", value: "junk" }], "fresh")
+    unknown.end()
+    for d in tr.take() {
+        out.print(line(d))
+    }
+    // bounds: attributes and events past 128 are dropped and counted
+    let big = tr.start("big")
+    for i in 0..<130 {
+        big.set_int("k{i}", i)
+        big.event("e{i}")
+    }
+    big.set_int("k0", -1)
+    big.end()
+    let b = tr.take()[0]
+    out.print("{b.attributes.len()} {b.events.len()} {b.dropped_attributes} {b.dropped_events} {b.attributes.last().map(|a| a.key)}")
+    // a full tracer drops whole spans
+    let small = trace.testing(root.clock, max_pending: 2)
+    for i in 0..<5 {
+        small.start("s{i}").end()
+    }
+    out.print("{small.pending()} {small.dropped()} {small.take(1).map(|d| d.name)} {small.pending()}")
+    // sampling nothing: ids still go out, marked not sampled, and children follow
+    let none = trace.testing(root.clock).sample(0.0)
+    let u = none.start("u")
+    let uk = u.child("uk")
+    uk.set("a", "b")
+    uk.end()
+    u.end()
+    out.print("{u.headers()[0].value} {uk.headers()[0].value} {u.recording()} {none.pending()}")
+    let follow = trace.testing(root.clock).start_from([http.Header { name: "traceparent", value: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00" }], "f")
+    out.print("{follow.context().traceparent()} {follow.recording()}")
+    // traceparent as Trace Context reads it
+    for tp in [
+        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+        " 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-02 ",
+        "cc-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-what-comes-later",
+        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-later",
+        "ff-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+        "00-0AF7651916CD43DD8448EB211C80319C-b7ad6b7169203331-01",
+        "00-00000000000000000000000000000000-b7ad6b7169203331-01",
+        "00-0af7651916cd43dd8448eb211c80319c-0000000000000000-01",
+        "00-0af7651916cd43dd8448eb211c80319-b7ad6b7169203331-01",
+        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-1",
+        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-0g",
+        "",
+    ] {
+        out.print("{tp.trim()} -> {trace.parse_traceparent(tp).map(|c| "{c.trace_id} {c.span_id} {c.sampled}")}")
+    }
+}
+|v}
+    {out|7 Err("no") false 4
+root Internal trace=00000000000000000000000000000001 span=0000000000000002 parent= remote=false state= Errored("bad input") [a=x b=false f=0.5 n=2 t=y] [exception(exception.message=bad input)] dropped=0/0
+kid renamed Consumer trace=00000000000000000000000000000001 span=0000000000000003 parent=0000000000000002 remote=false state= Succeeded [k=1] [got(size=3,ok=true)] dropped=0/0
+step Internal trace=00000000000000000000000000000001 span=0000000000000004 parent=0000000000000002 remote=false state= Succeeded [] [] dropped=0/0
+boom Internal trace=00000000000000000000000000000001 span=0000000000000005 parent=0000000000000002 remote=false state= Errored("panicked") [] [] dropped=0/0
+["traceparent: 00-00000000000000000000000000000001-0000000000000006-01", "tracestate: a=1"]
+remote Server trace=00000000000000000000000000000001 span=0000000000000006 parent=0000000000000002 remote=true state=a=1 Unset [] [] dropped=0/0
+fresh Server trace=00000000000000000000000000000007 span=0000000000000008 parent= remote=false state= Unset [] [] dropped=0/0
+128 128 2 2 Some("k127")
+2 3 ["s0"] 1
+00-00000000000000000000000000000001-0000000000000002-00 00-00000000000000000000000000000001-0000000000000003-00 false 0
+00-0af7651916cd43dd8448eb211c80319c-0000000000000001-00 false
+00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01 -> Some("0af7651916cd43dd8448eb211c80319c b7ad6b7169203331 true")
+00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-02 -> Some("0af7651916cd43dd8448eb211c80319c b7ad6b7169203331 false")
+cc-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-what-comes-later -> Some("0af7651916cd43dd8448eb211c80319c b7ad6b7169203331 true")
+00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-later -> None
+ff-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01 -> None
+00-0AF7651916CD43DD8448EB211C80319C-b7ad6b7169203331-01 -> None
+00-00000000000000000000000000000000-b7ad6b7169203331-01 -> None
+00-0af7651916cd43dd8448eb211c80319c-0000000000000000-01 -> None
+00-0af7651916cd43dd8448eb211c80319-b7ad6b7169203331-01 -> None
+00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-1 -> None
+00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-0g -> None
+ -> None
+|out};
+  (* one span from many tasks: attributes from all of them, ended once *)
+  let trace_tasks_src = {v|use trace
+
+fn main(root: Root) {
+    let tr = trace.testing(root.clock, "svc")
+    let s = tr.start("root")
+    // many tasks set attributes on one span, start spans under it and end
+    // them; the span ends once, from whichever task gets there first
+    let _ = group g {
+        for i in 0..<8 {
+            g.go(|| {
+                s.set_int("k{i}", i)
+                s.child("task {i}").end()
+            })
+        }
+    }
+    let _ = group g {
+        for i in 0..<8 {
+            g.go(|| s.end())
+        }
+    }
+    s.set("late", "ignored")
+    let spans = tr.take()
+    let root_span = spans.filter(|d| d.name == "root")
+    root.stdout.print("{spans.len()} {root_span.len()} {spans.filter(|d| d.parent_id == s.span_id()).len()} {tr.pending()}")
+    root.stdout.print(root_span[0].attributes.sort_by(|a| a.key).map(|a| "{a.key}={a.value.show()}").join(" "))
+}
+|v} in
+  out "std-trace-tasks" trace_tasks_src "9 1 8 0\nk0=0 k1=1 k2=2 k3=3 k4=4 k5=5 k6=6 k7=7\n";
+  check_tsan "std-trace-tasks" trace_tasks_src "9 1 8 0\nk0=0 k1=1 k2=2 k3=3 k4=4 k5=5 k6=6 k7=7\n";
+  (* OTLP's bytes, the same as opentelemetry-proto's own protobuf library
+     writes for the same span, and flush in batches through an exporter *)
+  out "std-trace-otlp" {v|use hex
+use trace
+
+fn main(root: Root) {
+    let out = root.stdout
+    // OTLP's bytes for a span written out in full
+    let d = trace.SpanData {
+        name: "GET /x",
+        kind: trace.Server,
+        trace_id: "0af7651916cd43dd8448eb211c80319c",
+        span_id: "00f067aa0ba902b7",
+        parent_id: "b7ad6b7169203331",
+        remote_parent: true,
+        state: "a=1",
+        start_ms: 1767225600000,
+        end_ms: 1767225600250,
+        attributes: [trace.text("s", "v"), trace.int("i", -1), trace.float("f", 0.25), trace.bool("b", true)],
+        events: [trace.Event { name: "e", time_ms: 1767225600100, attributes: [trace.int("n", 1)] }],
+        status: trace.Errored("bad"),
+        dropped_attributes: 1,
+        dropped_events: 0,
+    }
+    let svc = trace.testing(root.clock, "svc")
+    out.print(hex.encode(svc.encode([d])))
+    out.print(hex.encode(svc.encode([{ d with parent_id: "", remote_parent: false, state: "", status: trace.Unset, attributes: [], events: [], dropped_attributes: 0, kind: trace.Internal }])))
+    // flush through an exporter of one's own: batches of 512
+    let sizes: Shared[List[Int]] = shared([])
+    let many = trace.testing(root.clock, max_pending: 2000)
+    for i in 0..<1100 {
+        many.start("s").end()
+    }
+    let exp = trace.exporter(|body| {
+        let _ = sizes.update(|l| l + [body.len()])
+        Ok(())
+    })
+    out.print("{many.flush(exp)} {sizes.get().len()} {many.pending()} {many.flush(exp)}")
+    let failing = trace.exporter(|body| Err(Failed("down")))
+    many.start("lost").end()
+    many.start("lost too").end()
+    out.print("{many.flush(failing)} {many.pending()}")
+}
+|v}
+    {out|0ad2010a170a150a0c736572766963652e6e616d6512050a0373766312b6010a0d0a0b6c696d656e2e747261636512a4010a100af7651916cd43dd8448eb211c80319c120800f067aa0ba902b71a03613d312208b7ad6b71692033312a06474554202f783002390000faed517286184180b2e0fc517286184a080a017312030a01764a100a0169120b18ffffffffffffffffff014a0e0a0166120921000000000000d03f4a070a01621202100150015a150900e1eff3517286181201651a070a016e120218017a0712036261641802850101030000
+0a6c0a170a150a0c736572766963652e6e616d6512050a0373766312510a0d0a0b6c696d656e2e747261636512400a100af7651916cd43dd8448eb211c80319c120800f067aa0ba902b72a06474554202f783001390000faed517286184180b2e0fc517286187a00850101010000
+Ok(1100) 3 0 Ok(0)
+Err(Failed("down")) 0
+|out};
+  (* a trace across an http server and a grpc one: the server spans
+     continue the client's, with their attributes and statuses *)
+  out "std-trace-wire" ~err:"http: GET /boom: handler panicked: boom
+" ~grants:{ no_grants with listen = [ "127.0.0.1:0" ]; net = [ "127.0.0.1" ] }
+    {v|use grpc
+use http
+use http2
+use trace
+
+fn show(out: Stdout, tr: trace.Tracer) {
+    for d in tr.take() {
+        let attrs = d.attributes.filter(|a| a.key != "url.full").map(|a| "{a.key}={a.value.show()}").join(" ")
+        out.print("{tr.service()} {d.kind} {d.name} t={d.trace_id.slice(28, 32)} s={d.span_id.slice(12, 16)} p={d.parent_id} remote={d.remote_parent} {d.status} [{attrs}] events={d.events.map(|e| e.name)}")
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let back = trace.testing(root.clock, "back")
+    let front = trace.testing(root.clock, "front")
+    // http
+    let l = root.listen.on("127.0.0.1:0")?
+    let port = l.port()
+    let api = back.routes([
+        trace.on("GET /stock/:item", |r, p, span| {
+            span.set("item", p.get("item") ?? "")
+            http.text(200, "3")
+        }),
+    ]) + back.instrument([http.on("GET /boom", |r, p| panic("boom")), http.on("GET /teapot", |r, p| http.text(503, "no"))])
+    let gl = root.listen.on("127.0.0.1:0")?
+    let gport = gl.port()
+    let methods = [back.unary("/shop.Stock/Count", |req, md, span| {
+        span.set("n", req.len().to_str())
+        if req.len() == 0 { Err(grpc.fail(grpc.NotFound, "no item")) } else { Ok(req) }
+    })]
+    let net = root.net
+    let _ = group g {
+        g.go(|| {
+            let _ = http.serve_forever(l, |r| http.route(r, api))
+        })
+        g.go(|| {
+            let _ = grpc.serve_forever(http2.server(root.clock), gl, methods)
+        })
+        g.go(|| {
+            let s = front.start_as(trace.Server, "GET /buy")
+            let base = "http://127.0.0.1:{port}"
+            match s.request(net, "GET", base + "/stock/apple") {
+                Ok(r) => out.print("stock {r.status} {r.body}"),
+                Err(e) => out.print("stock {e}"),
+            }
+            let _ = s.request(net, "GET", base + "/boom")
+            let _ = s.request(net, "GET", base + "/teapot")
+            match grpc.connect_plain(net, "127.0.0.1:{gport}") {
+                Ok(c) => {
+                    out.print("grpc {s.call_bytes(c, "/shop.Stock/Count", "ab".to_bytes())}")
+                    out.print("grpc {s.call_bytes(c, "/shop.Stock/Count", bytes([]))}")
+                    c.close()
+                },
+                Err(e) => out.print("grpc connect {e}"),
+            }
+            s.end()
+            l.close()
+            gl.close()
+        })
+    }
+    show(out, back)
+    show(out, front)
+
+    Ok(())
+}
+|v}
+    {out|stock 200 3
+grpc Ok(bytes([97, 98]))
+grpc Err(grpc.Status { code: NotFound, message: "no item", details: bytes([]) })
+back Server GET /stock/:item t=0001 s=0001 p=0000000000000003 remote=true Unset [http.request.method=GET http.route=/stock/:item url.path=/stock/apple item=apple http.response.status_code=200] events=[]
+back Server GET /boom t=0001 s=0002 p=0000000000000004 remote=true Errored("panicked") [http.request.method=GET http.route=/boom url.path=/boom http.response.status_code=500] events=[]
+back Server GET /teapot t=0001 s=0003 p=0000000000000005 remote=true Errored("status 503") [http.request.method=GET http.route=/teapot url.path=/teapot http.response.status_code=503] events=[]
+back Server shop.Stock/Count t=0001 s=0004 p=0000000000000006 remote=true Unset [rpc.system=grpc rpc.service=shop.Stock rpc.method=Count n=2 rpc.grpc.status_code=0] events=[]
+back Server shop.Stock/Count t=0001 s=0005 p=0000000000000007 remote=true Errored("grpc: NOT_FOUND: no item") [rpc.system=grpc rpc.service=shop.Stock rpc.method=Count n=0 rpc.grpc.status_code=5] events=[]
+front Client GET t=0001 s=0003 p=0000000000000002 remote=false Unset [http.request.method=GET http.response.status_code=200] events=[]
+front Client GET t=0001 s=0004 p=0000000000000002 remote=false Errored("status 500") [http.request.method=GET http.response.status_code=500] events=[]
+front Client GET t=0001 s=0005 p=0000000000000002 remote=false Errored("status 503") [http.request.method=GET http.response.status_code=503] events=[]
+front Client shop.Stock/Count t=0001 s=0006 p=0000000000000002 remote=false Unset [rpc.system=grpc rpc.service=shop.Stock rpc.method=Count rpc.grpc.status_code=0] events=[]
+front Client shop.Stock/Count t=0001 s=0007 p=0000000000000002 remote=false Errored("grpc: NOT_FOUND: no item") [rpc.system=grpc rpc.service=shop.Stock rpc.method=Count rpc.grpc.status_code=5] events=[]
+front Server GET /buy t=0001 s=0002 p= remote=false Unset [] events=[]
 |out};
   exits "example-csvstats" ~grants:{ no_grants with args = [ "--sum"; "amount"; "--by"; "region"; "--log-level"; "error" ] }
     ~feed:"printf 'region,amount\\nnorth,10.5\\nsouth,2\\nnorth,x\\n\"we,st\",1\\nnorth,1e1\\n'"
@@ -19539,8 +19857,9 @@ main      Root
   ok "std-manifest-redis" (List.exists (fun (d : Package.dep) -> d.dname = "redis" && d.caps = [ "net" ]) manifest.deps) "redis: net";
   ok "std-manifest-http2" (List.exists (fun (d : Package.dep) -> d.dname = "http2" && d.caps = [ "net"; "listen"; "clock" ]) manifest.deps) "http2: net, listen (the server), clock (deadlines)";
   ok "std-manifest-metrics" (List.exists (fun (d : Package.dep) -> d.dname = "metrics" && d.caps = [ "clock" ]) manifest.deps) "metrics: clock (instrument's timings), trusted with the runtime's helper for a Float's bits";
+  ok "std-manifest-trace" (List.exists (fun (d : Package.dep) -> d.dname = "trace" && d.caps = [ "net"; "clock"; "rand" ]) manifest.deps) "trace: net (OTLP exporters, traced requests), clock (span times), rand (ids)";
   ok "std-manifest-pure"
-    (List.for_all (fun (d : Package.dep) -> List.mem d.dname [ "http"; "sql"; "time"; "log"; "path"; "uuid"; "postgres"; "redis"; "stream"; "websocket"; "crypto"; "kube"; "http2"; "grpc"; "metrics" ] || d.caps = []) manifest.deps)
+    (List.for_all (fun (d : Package.dep) -> List.mem d.dname [ "http"; "sql"; "time"; "log"; "path"; "uuid"; "postgres"; "redis"; "stream"; "websocket"; "crypto"; "kube"; "http2"; "grpc"; "metrics"; "trace" ] || d.caps = []) manifest.deps)
     "the others are pure";
   let real_std = !Modules.std_modules in
   let std_errs name extra src =

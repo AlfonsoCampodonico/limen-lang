@@ -2272,6 +2272,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `crypto` | `rand` (keys and nonces); trusted with the runtime's own helper, which calls OpenSSL as TLS does |
 | `protobuf` | nothing: pure; trusted with the runtime's own helper for a `Float`'s bits |
 | `metrics` | `clock`, for `instrument` alone, which times requests; trusted with the same helper for a `Float`'s bits, to keep one in an `Atomic` |
+| `trace` | `clock` (a span's times), `rand` (its ids) and `net` (`otlp_http`, `otlp_grpc` and a span's `request`); nothing trusted |
 
 A module missing from the list may take nothing. `limen caps FILE --all` shows what each std function takes. What stays trusted, and why:
 
@@ -2547,6 +2548,8 @@ fn main(root: Root) -> Result[(), IoError] {
 The handler is a plain function value, so it gets no capability unless a closure captures one.
 
 The `metrics` module (below) counts and times a list of routes and serves the result in the Prometheus format: `reg.instrument(clock, routes) + [reg.route()]`.
+
+The `trace` module (below) answers each request of a list of routes in a span that continues the trace the request came with: `tr.instrument(routes)`, or `tr.routes(...)` for handlers that take their span.
 
 A route pattern is a method, one space and a path (`"GET /todos/:id"`), or a path alone for any method. The path starts with `/`; in it `:name` matches one segment and `*name`, which must be last, matches the remaining segments joined with `/`, possibly none. `route` drops the query string, splits the path on `/`, ignores empty segments (so `/todos/` is `/todos`) and percent-decodes each one, answering 400 if an escape is malformed; literal segments are compared after decoding, and `..` is a segment like any other. Routes are tried in order and the first whose path and method match wins; a GET route also answers HEAD, and 405's `Allow` lists the methods of every route whose path matched, with HEAD when GET is there. The 404 and 405 bodies are plain text. A malformed pattern (no leading `/`, a method that is not a token, more than one space, `*name` before the end) panics in `on`, or in `route` for a tuple built by hand.
 
@@ -3289,6 +3292,87 @@ A backslash and a line break are escaped in help and in label values (`\\`, `\n`
 | `http_requests_in_flight` | a gauge of the requests being answered now |
 
 `route` is the pattern's path as it is written, `/todos/:id`, never the path a client sent, so the number of series is the program's to decide. `method` is the request's method, or `other` for one that is not GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS, CONNECT or TRACE, since a client can send any token. A handler that panics counts as status 500, which is what the server answers, and the panic goes on to the server as before. A request no route matches reaches no handler and is not counted; end the list with a route for `/*rest` to count those too. The time is the handler's: reading the request and writing the response are not in it. The three metrics are registered by the call, so measuring two lists into one registry panics: join the lists first. `http.Server` and `http.route` are unchanged, and a route that is not passed through `instrument`, such as the registry's own, is not measured.
+
+### trace
+
+Traces: spans that time the steps of a piece of work, from one service to the next, sent to an OpenTelemetry collector over OTLP. A span crosses services as a W3C `traceparent` header (Trace Context, level 1), and crosses tasks as any value does, captured by the closure the task runs.
+
+```
+use http
+use trace
+
+fn main(root: Root) -> Result[(), IoError] {
+    let tr = trace.tracer(root.clock, root.rand, "shop", [trace.text("service.version", "1.0.0")])
+    let net = root.net
+    let api = tr.routes([
+        trace.on("GET /buy/:item", |r, p, span| {
+            let item = p.get("item") ?? ""
+            span.set("shop.item", item)
+            let stock = span.request(net, "GET", "http://stock:8081/stock/{item}")    // a Client span, traceparent sent
+            span.run("reserve", |s| reserve(item))                                     // an Internal span under the request's
+            http.text(200, "ok\n")
+        }),
+    ])
+    let stop = root.signals.stop_requested()
+    let l = root.listen.on("0.0.0.0:8080")?
+    let _ = group g {
+        g.go(|| http.server(root.clock).serve_until(l, stop, |r| http.route(r, api)))
+        g.go(|| {
+            tr.export_until(trace.otlp_http(net, "http://otel-collector:4318"), stop, |e| root.stderr.print("traces: {e}"))
+            Ok(())
+        })
+    }
+    Ok(())
+}
+```
+
+| Item | Meaning |
+| --- | --- |
+| `tracer(clock, rand, service, resource: List[Attr] = [], max_pending = 2048) -> Tracer` | a tracer for the service `service`, its `service.name`, with more resource attributes; ids come from `rand`, and up to `max_pending` ended spans wait to be sent |
+| `testing(clock, service = "test", max_pending = 2048) -> Tracer` | a tracer for tests, which get no `Rand`: ids are counted up from 1 (trace `00000000000000000000000000000001`, span `0000000000000002`, ...), and every trace is sampled |
+| `tr.sample(ratio: Float) -> Tracer` | the tracer keeping about `ratio` (0 to 1) of the traces it starts; a ratio outside that panics |
+| `tr.start(name) -> Span`, `tr.start_as(kind, name)` | the first span of a new trace, of kind `Internal` or `kind` |
+| `tr.start_from(headers, name) -> Span` | a `Server` span continuing the trace in `headers`' `traceparent`, or a new trace when there is none or it does not read |
+| `tr.start_under(parent: Option[SpanContext], kind, name) -> Span` | the same from a context already read, as from a queued message's headers with `extract` |
+| `s.child(name) -> Span`, `s.child_as(kind, name)` | a span under `s`, in its trace |
+| `s.run(name, f: fn(Span) -> T) -> T` | `f` run in a child span, which ends when `f` returns, or as failed (`panicked`) when it panics, the panic going on |
+| `s.set(key, Str)`, `s.set_int(key, Int)`, `s.set_float(key, Float)`, `s.set_bool(key, Bool)`, `s.attr(a: Attr)` | set an attribute, in place of one with the same key |
+| `s.event(name, attributes: List[Attr] = [])` | something that happened now |
+| `s.fail(message)`, `s.error(e)`, `s.succeed()` | the span's status: failed with `message`; failed with `e.message()` and an `exception` event with `exception.message`, for any `Error`; succeeded. The last call wins; a span never told is `Unset` |
+| `s.rename(name)` | name the span again |
+| `s.end()` | end it now and hand it to its tracer; only the first `end`, of any copy, counts |
+| `s.context() -> SpanContext`, `s.trace_id() -> Str`, `s.span_id() -> Str` | its ids, in lowercase hex (32 and 16 digits), to log beside a message |
+| `s.recording() -> Bool` | whether it records: its trace is sampled and it has not ended |
+| `s.headers() -> List[http.Header]` | `traceparent`, and `tracestate` when the trace came with one, for a request or a call's metadata |
+| `text(key, Str)`, `int(key, Int)`, `float(key, Float)`, `bool(key, Bool)` | an `Attr`: `key` and a `Value`, `Text(Str)`, `Whole(Int)`, `Number(Float)` or `Flag(Bool)`; `value.show()` is it as text |
+| `trace.on(pattern, handler: fn(http.Request, http.Params, Span) -> http.Response) -> TracedRoute`, `tr.routes(List[TracedRoute]) -> List[http.Route]` | routes whose handlers are given the request's span (below) |
+| `tr.instrument(routes: List[http.Route]) -> List[http.Route]` | the same for handlers that do not take it |
+| `s.request(net, method, url, headers = [], body = "") -> Result[http.Response, IoError]` | `http.request` in a `Client` span under `s`, which sends its `traceparent` |
+| `tr.method(path, run: fn(mut grpc.ServerCall, Span) -> Result[(), grpc.Status]) -> grpc.Method`, `tr.unary(path, run: fn(Bytes, List[http.Header], Span) -> Result[Bytes, grpc.Status])` | `grpc.method` and `grpc.unary`, each call in a `Server` span (below) |
+| `s.rpc(path) -> Span`, `s.end_call(r: Result[T, grpc.Status])` | a `Client` span for a call of the gRPC method at `path`: send its `headers()` as the call's metadata, and end it with the call's result |
+| `s.call_bytes(client, path, req, metadata = []) -> Result[Bytes, grpc.Status]` | `client.call_bytes` in such a span |
+| `parse_traceparent(Str) -> Option[SpanContext]`, `ctx.traceparent() -> Str`, `extract(headers) -> Option[SpanContext]`, `inject(ctx) -> List[http.Header]` | the header read and written by hand, for a transport of one's own |
+| `tr.take(n = 1000000) -> List[SpanData]`, `tr.pending() -> Int`, `tr.dropped() -> Int` | up to `n` ended spans, in the order they ended, taken out of the tracer; how many wait; how many were dropped |
+| `tr.encode(spans) -> Bytes` | an OTLP `ExportTraceServiceRequest` holding `spans` (below) |
+| `otlp_http(net, endpoint = "http://localhost:4318", headers = []) -> Exporter`, `otlp_grpc(net, address = "localhost:4317", tls = false, metadata = []) -> Exporter`, `exporter(send: fn(Bytes) -> Result[(), IoError])` | where spans go: OTLP over HTTP or gRPC, or a function of one's own given each request's bytes |
+| `tr.flush(exp) -> Result[Int, IoError]` | send the ended spans, `batch_size()` (512) at a time, and say how many were sent |
+| `tr.export_until(exp, stop: Chan[()], failed: fn(IoError), every_ms = 5000)` | flush every `every_ms` milliseconds until `stop` closes, then once more; errors go to `failed` |
+
+**A span is shared.** Like a metric, a `Span` and a `Tracer` are structs of functions over state that copies share, not values that copy it: an attribute set through one copy of a span is seen by every copy, from any task, and `end` ends the span once, whichever copy calls it first. So a span is passed down to the functions that do the work, as a `Logger` is, and into the tasks they start by capturing it; there is no current span kept anywhere else. What a span records after it ended is ignored, as are its own `end`s after the first. A span holds its tracer, which holds the `Clock` its times come from and, in a closure, the `Rand` its ids come from, so `limen caps` shows a function given one as taking a `Clock`; a tracer reaches no socket until `flush` is handed an exporter, which the program makes from the `Net` it was granted.
+
+**Ids and sampling.** A trace id is 16 random bytes and a span id 8, from `Rand`, written as lowercase hex. `sample(ratio)` decides when a trace starts, with `Rand`, whether it is kept: a span continuing another service's trace follows that service's choice (the `traceparent`'s sampled flag), and children follow their parent. A span of a trace not kept still has ids and sends them, marked not sampled (`-00`), but records nothing and is never handed to the tracer, so its methods cost almost nothing.
+
+**`traceparent`.** `traceparent()` writes `00-TRACE_ID-SPAN_ID-01` (`-00` when not sampled). `parse_traceparent` reads it as Trace Context says: two hex digits of version, not `ff`; version `00` is exactly four parts, a later version may have more after the fourth; a trace id of 32 and a span id of 16 lowercase hex digits, not all zeros; two hex digits of flags, whose lowest bit is sampled. Spaces around it are ignored; anything else is `None`, and a span started from it begins a new trace. `tracestate` is not read, only passed on unchanged to the spans of the trace, and dropped when longer than 512 bytes.
+
+**Servers.** `tr.routes(routes)` returns the routes with each handler run in a span of kind `Server` started by `start_from` on the request's headers, named by the method and the route's pattern as written (`GET /todos/:id`, never the path a client sent), with `http.request.method`, `http.route` (the pattern's path), `url.path` (the path without its query) and `http.response.status_code`, failed (`status 503`) when the answer is a 5xx, and failed as `panicked`, with status code 500, when the handler panics, which the server answers with 500. A 4xx is the client's error and leaves the span's status unset, as OpenTelemetry's conventions have it. `tr.method` and `tr.unary` do the same for gRPC, the span named by the method's path without its first `/` (`helloworld.Greeter/SayHello`), with `rpc.system` (`grpc`), `rpc.service`, `rpc.method` and `rpc.grpc.status_code`, and failed with the status's message when the call ends with one other than OK, or `INTERNAL` (`panicked`) when the function panics.
+
+**Clients.** `s.request` is a `Client` span named by the method, with `http.request.method`, `url.full` and `http.response.status_code`, failed when the answer is a 4xx or 5xx (`status 404`), and as `error` when there is none; a `traceparent` or `tracestate` among `headers` is replaced by the span's. `s.rpc(path)` and `s.call_bytes` name a gRPC call's span and give it attributes as `method` does.
+
+**OTLP.** `encode` writes one `ResourceSpans` with the tracer's resource (`service.name`, then the other attributes, any `service.name` among them left out) and one `ScopeSpans`, its scope named `limen.trace`, holding the spans as opentelemetry-proto's `trace/v1` has them: ids as bytes, the times in nanoseconds (the clock's milliseconds times a million), the kind, the attributes and events, the dropped counts, the status (code and message), the `tracestate`, and the flags (sampled, and whether the parent is remote). `otlp_http` POSTs it as `application/x-protobuf` to `endpoint` + `/v1/traces` (or to `endpoint` as it is when it ends so), as `OTEL_EXPORTER_OTLP_ENDPOINT` names a collector, with `headers`; an answer that is not a 2xx is `Err(Failed("trace: POST URL answered STATUS"))`. `otlp_grpc` calls `opentelemetry.proto.collector.trace.v1.TraceService/Export` on `address`, over plain TCP (a collector inside a cluster) or TLS, opening a connection for each export so a collector that restarts costs nothing; a status other than OK is `Err(Failed("trace: export to ADDRESS: grpc: ..."))`. Either way a collector's partial success that rejected spans is `Err(Failed("trace: the collector rejected N spans: MESSAGE"))`, and an error on the way says where it was going (`trace: POST URL: ...`), a missing grant staying `Denied`.
+
+**Bounds.** A span keeps 128 attributes and 128 events at most (`max_attributes()`, `max_events()`), as OpenTelemetry's SDKs do, and counts the rest as dropped, which the export says. A tracer keeps `max_pending` ended spans; a span that ends while that many wait is dropped and counted (`dropped()`), so a collector that is down costs that much memory and no more. `flush` sends what is waiting in batches; a batch that fails is dropped, as the SDKs drop one, and its error returned, the spans after it waiting for the next flush.
+
+Left out for now: times finer than the `Clock`'s millisecond, which need a built-in in both compilers; links between spans; and metrics and logs over OTLP.
 
 ### path
 

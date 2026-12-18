@@ -1,0 +1,1023 @@
+// Traces: spans that time the steps of a piece of work, from one service
+// to the next, sent to an OpenTelemetry collector over OTLP.
+//
+//     let tr = trace.tracer(root.clock, root.rand, "checkout")
+//     let span = tr.start("load cart")
+//     span.set("cart.id", id)
+//     let items = span.run("query", |s| db_items(db, id))   // a child span
+//     span.end()
+//
+//     // a task of its own sends what has ended, every five seconds
+//     let exp = trace.otlp_http(root.net, "http://otel-collector:4318")
+//     g.go(|| tr.export_until(exp, stop, |e| l.warn("traces: {e}")))
+//
+// A span is a value that names its trace, its own id and its parent's: the
+// span of a request is passed to the functions that work on it, as a
+// Logger is, and into the tasks they start, by capturing it. Copies of a
+// span are the same span: an attribute set through one is seen by all,
+// from any task, and `end` ends it once, whichever copy calls it.
+//
+// Across services a span travels as a W3C `traceparent` header: `headers()`
+// gives it for a request or a gRPC call, `start_from` continues the trace
+// a request or a call came with, and `instrument`, `routes`, `unary` and
+// `method` do that for every route of an `http` server or method of a
+// `grpc` one. `request`, `rpc` and `call_bytes` time an outgoing request
+// or call and send the header with it.
+//
+// A tracer keeps the spans that have ended, up to `max_pending`, until
+// `flush` or `export_until` sends them, in OTLP's protobuf over HTTP
+// (`otlp_http`, port 4318) or gRPC (`otlp_grpc`, port 4317). Spans that end
+// while it is full are dropped and counted (`dropped`), so a collector that
+// is down costs memory up to that bound and no more.
+//
+// Times are the Clock's, in milliseconds. A Tracer holds the Clock and, in
+// a closure, the Rand its ids come from, so a function given one can read
+// the time and draw ids, and nothing else; `testing` makes one whose ids
+// are counted instead, for tests, which get no Rand.
+use grpc
+use hex
+use http
+use protobuf
+
+// ---------- values ----------
+
+// An attribute's value: text, a whole number, a number or a truth value,
+// as OTLP has them.
+pub enum Value {
+    Text(Str),
+    Whole(Int),
+    Number(Float),
+    Flag(Bool),
+}
+
+// A key and its value, on a span, an event or the resource.
+pub struct Attr {
+    pub key: Str,
+    pub value: Value,
+}
+
+// An attribute that is text: `trace.text("db.system", "postgresql")`.
+pub fn text(key: Str, value: Str) -> Attr {
+    Attr { key, value: Text(value) }
+}
+
+// An attribute that is a whole number.
+pub fn int(key: Str, value: Int) -> Attr {
+    Attr { key, value: Whole(value) }
+}
+
+// An attribute that is a number.
+pub fn float(key: Str, value: Float) -> Attr {
+    Attr { key, value: Number(value) }
+}
+
+// An attribute that is true or false.
+pub fn bool(key: Str, value: Bool) -> Attr {
+    Attr { key, value: Flag(value) }
+}
+
+// The value as text: `200`, `0.25`, `true`, or the text itself.
+pub fn show(self: Value) -> Str {
+    match self {
+        Text(s) => s,
+        Whole(n) => n.to_str(),
+        Number(x) => x.to_str(),
+        Flag(b) => b.to_str(),
+    }
+}
+
+// What a span stands for, as OTLP names it: work inside the program
+// (`Internal`), a request it answers (`Server`) or makes (`Client`), or a
+// message it sends (`Producer`) or handles (`Consumer`).
+pub enum Kind {
+    Internal,
+    Server,
+    Client,
+    Producer,
+    Consumer,
+}
+
+// How a span ended: not said (`Unset`, most spans), said to have
+// succeeded, or failed, with what went wrong.
+pub enum Status {
+    Unset,
+    Succeeded,
+    Errored(Str),
+}
+
+// Something that happened at one moment of a span, with attributes:
+// a retry, an exception, a message received.
+pub struct Event {
+    pub name: Str,
+    pub time_ms: Int,
+    pub attributes: List[Attr],
+}
+
+// What identifies a span to other services: its trace's id (32 hex
+// digits), its own (16), whether the trace is sampled, and the
+// `tracestate` it came with, passed on as it is.
+pub struct SpanContext {
+    pub trace_id: Str,
+    pub span_id: Str,
+    pub sampled: Bool,
+    pub state: Str,
+}
+
+// A span that has ended, as the tracer keeps it until it is sent. The ids
+// are hex; `parent_id` is `""` for the first span of a trace, and
+// `remote_parent` says whether the parent is another service's.
+pub struct SpanData {
+    pub name: Str,
+    pub kind: Kind,
+    pub trace_id: Str,
+    pub span_id: Str,
+    pub parent_id: Str,
+    pub remote_parent: Bool,
+    pub state: Str,
+    pub start_ms: Int,
+    pub end_ms: Int,
+    pub attributes: List[Attr],
+    pub events: List[Event],
+    pub status: Status,
+    pub dropped_attributes: Int,
+    pub dropped_events: Int,
+}
+
+// The most attributes and events a span keeps, as OpenTelemetry's SDKs
+// have it by default; more are dropped and counted.
+pub fn max_attributes() -> Int {
+    128
+}
+
+pub fn max_events() -> Int {
+    128
+}
+
+// ---------- traceparent ----------
+
+fn is_hex(s: Str) -> Bool {
+    s.bytes().all(|b| (b >= 48 && b <= 57) || (b >= 97 && b <= 102))
+}
+
+fn all_zero(s: Str) -> Bool {
+    s.bytes().all(|b| b == 48)
+}
+
+// The `traceparent` header for a span: `00-TRACE-SPAN-01`, or `-00` at the
+// end when the trace is not sampled.
+pub fn traceparent(self: SpanContext) -> Str {
+    "00-{self.trace_id}-{self.span_id}-{if self.sampled { "01" } else { "00" }}"
+}
+
+// A `traceparent` header read, as W3C Trace Context has it: version 00 is
+// four parts exactly, a later version may have more after them, `ff` is
+// no version, and ids of zeros or with capital letters are refused.
+// `state` is `""`: it comes in a header of its own.
+pub fn parse_traceparent(value: Str) -> Option[SpanContext] {
+    let parts = value.trim().split("-")
+    if parts.len() < 4 {
+        return None
+    }
+    let (version, tid, sid, flags) = (parts[0], parts[1], parts[2], parts[3])
+    if version.len() != 2 || !is_hex(version) || version == "ff" || (version == "00" && parts.len() != 4) {
+        return None
+    }
+    if tid.len() != 32 || !is_hex(tid) || all_zero(tid) || sid.len() != 16 || !is_hex(sid) || all_zero(sid) {
+        return None
+    }
+    if flags.len() != 2 || !is_hex(flags) {
+        return None
+    }
+    Some(SpanContext { trace_id: tid, span_id: sid, sampled: hex.digit(flags.bytes()[1]) % 2 == 1, state: "" })
+}
+
+// The span context a request or a call came with: its `traceparent`, and
+// its `tracestate` when it has one of a sane length. None when there is no
+// `traceparent`, or it does not read.
+pub fn extract(headers: List[http.Header]) -> Option[SpanContext] {
+    let ctx = parse_traceparent(http.find_header(headers, "traceparent") ?? "")?
+    let state = (http.find_header(headers, "tracestate") ?? "").trim()
+    Some({ ctx with state: if state.len() <= 512 { state } else { "" } })
+}
+
+// The headers that carry `ctx` to another service: `traceparent`, and
+// `tracestate` when it has one.
+pub fn inject(ctx: SpanContext) -> List[http.Header] {
+    let tp = http.Header { name: "traceparent", value: ctx.traceparent() }
+    if ctx.state == "" { [tp] } else { [tp, http.Header { name: "tracestate", value: ctx.state }] }
+}
+
+// ---------- the tracer ----------
+
+// Where spans start and where they wait, once ended, to be sent. Make one
+// with `tracer`, or `testing` in tests. Copies share the spans waiting.
+pub struct Tracer {
+    clock: Clock,
+    service: Str,
+    resource: List[Attr],
+    ratio: Float,
+    // `n` fresh random bytes as hex
+    ids: fn(Int) -> Str,
+    // a number in [0, 1), to sample by
+    chance: fn() -> Float,
+    // keep an ended span, or count it dropped
+    keep: fn(SpanData),
+    // up to `n` of the spans kept, taken out
+    take_up_to: fn(Int) -> List[SpanData],
+    // spans waiting, and spans dropped so far
+    counts: fn() -> (Int, Int),
+}
+
+// The queue a tracer keeps ended spans in, and the closures over it. The
+// shared pair is the spans waiting and, after each change, the spans that
+// change took out or turned away, so a change and what it did are one step.
+fn queue(max_pending: Int) -> (fn(SpanData), fn(Int) -> List[SpanData], fn() -> (Int, Int)) {
+    if max_pending < 1 {
+        panic("trace: a tracer must keep at least one span, and `max_pending` is {max_pending}")
+    }
+    let q: Shared[(List[SpanData], List[SpanData])] = shared(([], []))
+    let dropped = atomic(0)
+    let keep = |d: SpanData| {
+        let after = q.update(|st| if st.0.len() < max_pending { (st.0 + [d], []) } else { (st.0, [d]) })
+        if !after.1.is_empty() {
+            let _ = dropped.add(1)
+        }
+    }
+    let take = |n: Int| {
+        if q.get().0.is_empty() {
+            return []
+        }
+        q.update(|st| (st.0.skip(n), st.0.take(n))).1
+    }
+    (keep, take, || (q.get().0.len(), dropped.get()))
+}
+
+// A tracer for the service `service` (its `service.name`), with more
+// resource attributes describing where it runs (`service.version`,
+// `k8s.pod.name`, ...). Its ids come from `rand`, the system's secure
+// generator, as W3C Trace Context asks. It keeps at most `max_pending`
+// ended spans until they are sent.
+pub fn tracer(clock: Clock, rand: Rand, service: Str, resource: List[Attr] = [], max_pending: Int = 2048) -> Tracer {
+    let (keep, take_up_to, counts) = queue(max_pending)
+    Tracer {
+        clock,
+        service,
+        resource,
+        ratio: 1.0,
+        ids: |n| hex.encode(rand.bytes(n)),
+        chance: || rand.float(),
+        keep,
+        take_up_to,
+        counts,
+    }
+}
+
+// A tracer for tests: its ids are counted up from 1 instead of drawn, so
+// spans come out the same every run, and every trace is sampled. Tests get
+// no Rand; a program should use `tracer`.
+pub fn testing(clock: Clock, service: Str = "test", max_pending: Int = 2048) -> Tracer {
+    let (keep, take_up_to, counts) = queue(max_pending)
+    let next = atomic(0)
+    Tracer {
+        clock,
+        service,
+        resource: [],
+        ratio: 1.0,
+        ids: |n| {
+            let id = next.add(1)
+            let mut b = bytes_of(0, n)
+            b.put_i64_be(n - 8, id)
+            hex.encode(b)
+        },
+        chance: || 0.0,
+        keep,
+        take_up_to,
+        counts,
+    }
+}
+
+// The tracer, keeping only about `ratio` of the traces it starts: each
+// trace is kept or not as a whole, at its first span, and a span that
+// continues another service's trace follows that service's choice. Spans
+// of traces not kept still carry their ids to other services, marked not
+// sampled, but record nothing and are never sent.
+pub fn sample(self: Tracer, ratio: Float) -> Tracer {
+    if !(ratio >= 0.0 && ratio <= 1.0) {
+        panic("trace: a sample ratio is from 0 to 1, and `sample` was given {ratio}")
+    }
+    { self with ratio }
+}
+
+// The service the tracer's spans are of.
+pub fn service(self: Tracer) -> Str {
+    self.service
+}
+
+// Ended spans waiting to be sent.
+pub fn pending(self: Tracer) -> Int {
+    (self.counts)().0
+}
+
+// Ended spans dropped because `max_pending` were already waiting.
+pub fn dropped(self: Tracer) -> Int {
+    (self.counts)().1
+}
+
+// Up to `n` of the ended spans, in the order they ended, taken out of the
+// tracer: what `flush` sends, and what a test looks at.
+pub fn take(self: Tracer, n: Int = 1000000) -> List[SpanData] {
+    (self.take_up_to)(n)
+}
+
+// ---------- spans ----------
+
+// What a span has recorded so far.
+struct Draft {
+    name: Str,
+    attributes: List[Attr],
+    events: List[Event],
+    status: Status,
+    dropped_attributes: Int,
+    dropped_events: Int,
+}
+
+// One step of a trace, from `start` to `end`. Its methods record nothing on
+// a span whose trace is not sampled, or once it has ended.
+pub struct Span {
+    ctx: SpanContext,
+    parent_id: Str,
+    remote_parent: Bool,
+    kind: Kind,
+    start_ms: Int,
+    tracer: Tracer,
+    // change what it has recorded, as one step, and return the result
+    change: fn(fn(Draft) -> Draft) -> Draft,
+    // true the first time it is called: the span ends then
+    finish: fn() -> Bool,
+    // whether it has ended
+    ended: fn() -> Bool,
+}
+
+fn new_span(t: Tracer, name: Str, kind: Kind, ctx: SpanContext, parent_id: Str, remote_parent: Bool) -> Span {
+    let start_ms = t.clock.now_ms()
+    if !ctx.sampled {
+        let blank = Draft { name, attributes: [], events: [], status: Unset, dropped_attributes: 0, dropped_events: 0 }
+        return Span {
+            ctx,
+            parent_id,
+            remote_parent,
+            kind,
+            start_ms,
+            tracer: t,
+            change: |f| blank,
+            finish: || false,
+            ended: || true,
+        }
+    }
+    let draft: Shared[Draft] = shared(Draft { name, attributes: [], events: [], status: Unset, dropped_attributes: 0, dropped_events: 0 })
+    let done = atomic(0)
+    Span {
+        ctx,
+        parent_id,
+        remote_parent,
+        kind,
+        start_ms,
+        tracer: t,
+        change: |f| if done.get() == 0 { draft.update(f) } else { draft.get() },
+        finish: || done.compare_and_set(0, 1),
+        ended: || done.get() == 1,
+    }
+}
+
+// The first span of a new trace, of kind Internal, kept or not as
+// `sample` says.
+pub fn start(self: Tracer, name: Str) -> Span {
+    self.start_as(Internal, name)
+}
+
+// `start`, for a span of another kind: `tr.start_as(trace.Consumer, "job")`.
+pub fn start_as(self: Tracer, kind: Kind, name: Str) -> Span {
+    let ctx = SpanContext { trace_id: (self.ids)(16), span_id: (self.ids)(8), sampled: (self.chance)() < self.ratio, state: "" }
+    new_span(self, name, kind, ctx, "", false)
+}
+
+// A span of kind `kind` continuing the trace `parent` names, which another
+// service sent (a message's headers read with `extract`, say); a new trace
+// when there is none.
+pub fn start_under(self: Tracer, parent: Option[SpanContext], kind: Kind, name: Str) -> Span {
+    match parent {
+        Some(p) => new_span(self, name, kind, { p with span_id: (self.ids)(8) }, p.span_id, true),
+        None => self.start_as(kind, name),
+    }
+}
+
+// A span of kind Server continuing the trace a request or a call came
+// with, in its `traceparent` header; a new trace when it has none, or one
+// that does not read.
+pub fn start_from(self: Tracer, headers: List[http.Header], name: Str) -> Span {
+    self.start_under(extract(headers), Server, name)
+}
+
+// A span of kind Internal under this one, in the same trace.
+pub fn child(self: Span, name: Str) -> Span {
+    self.child_as(Internal, name)
+}
+
+// `child`, for a span of another kind.
+pub fn child_as(self: Span, kind: Kind, name: Str) -> Span {
+    new_span(self.tracer, name, kind, { self.ctx with span_id: (self.tracer.ids)(8) }, self.ctx.span_id, false)
+}
+
+// `f` run in a span under this one, which ends when `f` returns. If `f`
+// panics, the span ends as failed and the panic goes on.
+pub fn run[T](self: Span, name: Str, f: fn(Span) -> T) -> T {
+    let s = self.child(name)
+    let mut returned = false
+    defer {
+        if !returned {
+            s.fail("panicked")
+        }
+        s.end()
+    }
+    let out = f(s)
+    returned = true
+    out
+}
+
+// What other services need to continue the trace.
+pub fn context(self: Span) -> SpanContext {
+    self.ctx
+}
+
+// The trace's id, 32 hex digits, to put in a log line beside the message
+// so the two can be found from each other.
+pub fn trace_id(self: Span) -> Str {
+    self.ctx.trace_id
+}
+
+// The span's own id, 16 hex digits.
+pub fn span_id(self: Span) -> Str {
+    self.ctx.span_id
+}
+
+// Whether the span records what it is told: its trace is sampled and it
+// has not ended.
+pub fn recording(self: Span) -> Bool {
+    !(self.ended)()
+}
+
+// The headers that carry the span to the service a request or a call goes
+// to, for `http.request` or as gRPC metadata.
+pub fn headers(self: Span) -> List[http.Header] {
+    inject(self.ctx)
+}
+
+fn put_attr(d: Draft, a: Attr) -> Draft {
+    if d.attributes.any(|b| b.key == a.key) {
+        return { d with attributes: d.attributes.map(|b| if b.key == a.key { a } else { b }) }
+    }
+    if d.attributes.len() >= max_attributes() {
+        return { d with dropped_attributes: d.dropped_attributes + 1 }
+    }
+    { d with attributes: d.attributes + [a] }
+}
+
+// Set the attribute `a`, in place of one with the same key, which keeps
+// its place.
+pub fn attr(self: Span, a: Attr) {
+    let _ = (self.change)(|d| put_attr(d, a))
+}
+
+// Set the attribute `key` to the text `value`.
+pub fn set(self: Span, key: Str, value: Str) {
+    self.attr(text(key, value))
+}
+
+// Set the attribute `key` to the whole number `value`.
+pub fn set_int(self: Span, key: Str, value: Int) {
+    self.attr(int(key, value))
+}
+
+// Set the attribute `key` to the number `value`.
+pub fn set_float(self: Span, key: Str, value: Float) {
+    self.attr(float(key, value))
+}
+
+// Set the attribute `key` to `value`.
+pub fn set_bool(self: Span, key: Str, value: Bool) {
+    self.attr(bool(key, value))
+}
+
+// Name the span again, when what it stands for is known only later.
+pub fn rename(self: Span, name: Str) {
+    let _ = (self.change)(|d| { d with name })
+}
+
+// Record that `name` happened now, with `attributes`.
+pub fn event(self: Span, name: Str, attributes: List[Attr] = []) {
+    if !self.recording() {
+        return
+    }
+    let e = Event { name, time_ms: self.tracer.clock.now_ms(), attributes }
+    let _ = (self.change)(|d| {
+        if d.events.len() >= max_events() {
+            { d with dropped_events: d.dropped_events + 1 }
+        } else {
+            { d with events: d.events + [e] }
+        }
+    })
+}
+
+// Mark the span failed, with what went wrong. The last of `fail` and
+// `succeed` wins.
+pub fn fail(self: Span, message: Str) {
+    let _ = (self.change)(|d| { d with status: Errored(message) })
+}
+
+// Mark the span failed with the error `e`, which is also recorded as an
+// `exception` event, as OpenTelemetry records errors.
+pub fn error[E: Error](self: Span, e: E) {
+    let m = e.message()
+    self.event("exception", [text("exception.message", m)])
+    self.fail(m)
+}
+
+// Mark the span succeeded, which a span need not be: most are left unset.
+pub fn succeed(self: Span) {
+    let _ = (self.change)(|d| { d with status: Succeeded })
+}
+
+// End the span now, handing it to the tracer to be sent. Only the first
+// `end` of a span counts, from whichever copy.
+pub fn end(self: Span) {
+    if !self.ctx.sampled {
+        return
+    }
+    let d = (self.change)(|d| d)
+    if !(self.finish)() {
+        return
+    }
+    (self.tracer.keep)(SpanData {
+        name: d.name,
+        kind: self.kind,
+        trace_id: self.ctx.trace_id,
+        span_id: self.ctx.span_id,
+        parent_id: self.parent_id,
+        remote_parent: self.remote_parent,
+        state: self.ctx.state,
+        start_ms: self.start_ms,
+        end_ms: self.tracer.clock.now_ms(),
+        attributes: d.attributes,
+        events: d.events,
+        status: d.status,
+        dropped_attributes: d.dropped_attributes,
+        dropped_events: d.dropped_events,
+    })
+}
+
+// ---------- http ----------
+
+// The path of a request without its query, as `url.path` has it.
+fn path_only(path: Str) -> Str {
+    path.split("?")[0]
+}
+
+// A route whose handler is also given the request's span: `trace.on("GET
+// /todos/:id", |r, p, span| ...)`, made into an `http.Route` by `routes`.
+pub struct TracedRoute {
+    pattern: Str,
+    handler: fn(http.Request, http.Params, Span) -> http.Response,
+}
+
+// A traced route, its pattern checked now as `http.on` checks it.
+pub fn on(pattern: Str, handler: fn(http.Request, http.Params, Span) -> http.Response) -> TracedRoute {
+    let _ = http.on(pattern, |r, p| http.text(500, ""))
+    TracedRoute { pattern, handler }
+}
+
+// The routes of an http server, each request answered in a span of kind
+// Server that continues the trace the request came with: named by its
+// method and the route's pattern (`GET /todos/:id`), with OpenTelemetry's
+// attributes for it (`http.request.method`, `http.route`, `url.path`,
+// `http.response.status_code`), and failed when the answer is a 5xx or
+// the handler panics, which the server answers with 500.
+pub fn routes(self: Tracer, routes: List[TracedRoute]) -> List[http.Route] {
+    routes.map(|tr| {
+        let route_path = tr.pattern.split(" ").last() ?? tr.pattern
+        let handler = tr.handler
+        let traced: http.Route = (tr.pattern, |r: http.Request, p: http.Params| {
+            let span = self.start_from(r.headers, "{r.method} {route_path}")
+            span.set("http.request.method", r.method)
+            span.set("http.route", route_path)
+            span.set("url.path", path_only(r.path))
+            // what the server answers when the handler panics
+            let mut status = 500
+            let mut answered = false
+            defer {
+                span.set_int("http.response.status_code", status)
+                if status >= 500 {
+                    span.fail(if status == 500 && !answered { "panicked" } else { "status {status}" })
+                }
+                span.end()
+            }
+            let resp = handler(r, p, span)
+            answered = true
+            status = resp.status
+            resp
+        })
+        traced
+    })
+}
+
+// `routes`, for handlers that do not need their span.
+pub fn instrument(self: Tracer, routes: List[http.Route]) -> List[http.Route] {
+    self.routes(routes.map(|route| {
+        let (pattern, handler) = route
+        TracedRoute { pattern, handler: |r, p, s| handler(r, p) }
+    }))
+}
+
+// `http.request` timed in a span of kind Client under this one, which
+// sends its `traceparent` with it: named by the method, with
+// `http.request.method`, `url.full` and `http.response.status_code`, and
+// failed when there is no answer or it is a 4xx or 5xx.
+pub fn request(self: Span, net: Net, method: Str, url: Str, headers: List[http.Header] = [], body: Str = "") -> Result[http.Response, IoError] {
+    let s = self.child_as(Client, method)
+    s.set("http.request.method", method)
+    s.set("url.full", url)
+    defer s.end()
+    let r = http.request(net, method, url, headers.filter(|h| h.name.to_lower() != "traceparent" && h.name.to_lower() != "tracestate") + s.headers(), body)
+    match r {
+        Ok(resp) => {
+            s.set_int("http.response.status_code", resp.status)
+            if resp.status >= 400 {
+                s.fail("status {resp.status}")
+            }
+        },
+        Err(e) => s.error(e),
+    }
+    r
+}
+
+// ---------- grpc ----------
+
+fn rpc_attrs(s: Span, path: Str) {
+    let parts = path.split("/").filter(|p| p != "")
+    s.set("rpc.system", "grpc")
+    if parts.len() == 2 {
+        s.set("rpc.service", parts[0])
+        s.set("rpc.method", parts[1])
+    }
+}
+
+fn rpc_end(s: Span, r: Result[(), grpc.Status]) {
+    match r {
+        Err(st) => {
+            s.set_int("rpc.grpc.status_code", st.code.number())
+            s.fail(st.message())
+        },
+        _ => s.set_int("rpc.grpc.status_code", 0),
+    }
+}
+
+// The name of a span for the gRPC method at `path`: the path without its
+// first `/`, `package.Service/Method`.
+fn rpc_name(path: Str) -> Str {
+    if path.starts_with("/") { path.slice(1, path.len()) } else { path }
+}
+
+// `grpc.method`, each call handled in a span of kind Server that continues
+// the trace the call came with: named `package.Service/Method`, with
+// `rpc.system`, `rpc.service`, `rpc.method` and `rpc.grpc.status_code`,
+// and failed when the call ends with a status other than OK.
+pub fn method(self: Tracer, path: Str, run: fn(mut grpc.ServerCall, Span) -> Result[(), grpc.Status]) -> grpc.Method {
+    grpc.method(path, |mut c: grpc.ServerCall| {
+        let s = self.start_from(c.metadata, rpc_name(path))
+        rpc_attrs(s, path)
+        let mut r: Result[(), grpc.Status] = Err(grpc.fail(grpc.Internal, "panicked"))
+        defer {
+            rpc_end(s, r)
+            s.end()
+        }
+        r = run(mut c, s)
+        r
+    })
+}
+
+// `grpc.unary`, traced as `method`.
+pub fn unary(self: Tracer, path: Str, run: fn(Bytes, List[http.Header], Span) -> Result[Bytes, grpc.Status]) -> grpc.Method {
+    self.method(path, |mut c: grpc.ServerCall, s: Span| {
+        let req = match c.recv()? {
+            Some(b) => b,
+            None => {
+                return Err(grpc.fail(grpc.Internal, "the request holds no message"))
+            },
+        }
+        match c.recv()? {
+            Some(_) => {
+                return Err(grpc.fail(grpc.Internal, "the request holds more than one message"))
+            },
+            None => {},
+        }
+        let resp = run(req, c.metadata, s)?
+        c.send(resp)
+    })
+}
+
+// A span of kind Client under this one for a call of the gRPC method at
+// `path`, named and with attributes as `method` gives a server's: send its
+// `headers()` as the call's metadata, and end it with `end_call`.
+//
+//     let c = span.rpc(path)
+//     let r: Result[HelloReply, grpc.Status] = client.call(path, req, c.headers())
+//     c.end_call(r)
+pub fn rpc(self: Span, path: Str) -> Span {
+    let s = self.child_as(Client, rpc_name(path))
+    rpc_attrs(s, path)
+    s
+}
+
+// End a span `rpc` started, with the call's result: failed when its status
+// is not OK.
+pub fn end_call[T](self: Span, r: Result[T, grpc.Status]) {
+    match r {
+        Err(st) => rpc_end(self, Err(st)),
+        _ => rpc_end(self, Result.Ok(())),
+    }
+    self.end()
+}
+
+// `client.call_bytes` timed in a span `rpc` starts, which sends its
+// `traceparent` as metadata.
+pub fn call_bytes(self: Span, client: grpc.Client, path: Str, req: Bytes, metadata: List[http.Header] = []) -> Result[Bytes, grpc.Status] {
+    let s = self.rpc(path)
+    let r = client.call_bytes(path, req, metadata.filter(|h| h.name.to_lower() != "traceparent" && h.name.to_lower() != "tracestate") + s.headers())
+    s.end_call(r)
+    r
+}
+
+// ---------- OTLP ----------
+//
+// The messages of opentelemetry-proto's trace service (collector/trace/v1,
+// trace/v1, resource/v1, common/v1), with the fields this module writes.
+
+struct ExportRequest {
+    resource_spans: List[ResourceSpans] @field(1),
+}
+
+struct ResourceSpans {
+    resource: Resource @field(1),
+    scope_spans: List[ScopeSpans] @field(2),
+}
+
+struct Resource {
+    attributes: List[KeyValue] @field(1),
+}
+
+struct ScopeSpans {
+    scope: Scope @field(1),
+    spans: List[WireSpan] @field(2),
+}
+
+struct Scope {
+    name: Str @field(1),
+}
+
+struct WireSpan {
+    trace_id: Bytes @field(1),
+    span_id: Bytes @field(2),
+    trace_state: Str @field(3),
+    parent_span_id: Bytes @field(4),
+    name: Str @field(5),
+    kind: Int @field(6),
+    start_time_unix_nano: Int @field(7, sfixed),
+    end_time_unix_nano: Int @field(8, sfixed),
+    attributes: List[KeyValue] @field(9),
+    dropped_attributes_count: Int @field(10),
+    events: List[WireEvent] @field(11),
+    dropped_events_count: Int @field(12),
+    status: WireStatus @field(15),
+    flags: UInt32 @field(16, fixed),
+}
+
+struct WireEvent {
+    time_unix_nano: Int @field(1, sfixed),
+    name: Str @field(2),
+    attributes: List[KeyValue] @field(3),
+}
+
+struct WireStatus {
+    message: Str @field(2),
+    code: Int @field(3),
+}
+
+struct KeyValue {
+    key: Str @field(1),
+    value: AnyValue @field(2),
+}
+
+struct AnyValue {
+    value: Option[Any],
+}
+
+enum Any {
+    StringValue(Str) @field(1),
+    BoolValue(Bool) @field(2),
+    IntValue(Int) @field(3),
+    DoubleValue(Float) @field(4),
+}
+
+struct ExportResponse {
+    partial_success: Option[PartialSuccess] @field(1),
+}
+
+struct PartialSuccess {
+    rejected_spans: Int @field(1),
+    error_message: Str @field(2),
+}
+
+fn key_value(a: Attr) -> KeyValue {
+    let v = match a.value {
+        Text(s) => StringValue(s),
+        Whole(n) => IntValue(n),
+        Number(x) => DoubleValue(x),
+        Flag(b) => BoolValue(b),
+    }
+    KeyValue { key: a.key, value: AnyValue { value: Some(v) } }
+}
+
+fn id_bytes(id: Str) -> Bytes {
+    match hex.decode(id) {
+        Ok(b) => b,
+        Err(_) => bytes([]),
+    }
+}
+
+fn kind_number(k: Kind) -> Int {
+    match k {
+        Internal => 1,
+        Server => 2,
+        Client => 3,
+        Producer => 4,
+        Consumer => 5,
+    }
+}
+
+fn wire_span(d: SpanData) -> WireSpan {
+    let (code, message) = match d.status {
+        Unset => (0, ""),
+        Succeeded => (1, ""),
+        Errored(m) => (2, m),
+    }
+    // the trace flags (sampled), and that whether the parent is remote is
+    // known, and whether it is
+    let flags = 257 + (if d.remote_parent { 512 } else { 0 })
+    WireSpan {
+        trace_id: id_bytes(d.trace_id),
+        span_id: id_bytes(d.span_id),
+        trace_state: d.state,
+        parent_span_id: id_bytes(d.parent_id),
+        name: d.name,
+        kind: kind_number(d.kind),
+        start_time_unix_nano: d.start_ms * 1000000,
+        end_time_unix_nano: d.end_ms * 1000000,
+        attributes: d.attributes.map(key_value),
+        dropped_attributes_count: d.dropped_attributes,
+        events: d.events.map(|e| WireEvent { time_unix_nano: e.time_ms * 1000000, name: e.name, attributes: e.attributes.map(key_value) }),
+        dropped_events_count: d.dropped_events,
+        status: WireStatus { message, code },
+        flags: flags.to_uint32(),
+    }
+}
+
+// The scope OTLP files the spans under: the library that made them.
+pub fn scope_name() -> Str {
+    "limen.trace"
+}
+
+// An OTLP `ExportTraceServiceRequest` holding `spans`, under the tracer's
+// resource (`service.name` first, then its other attributes) and this
+// module's scope: the body `flush` sends.
+pub fn encode(self: Tracer, spans: List[SpanData]) -> Bytes {
+    let resource = Resource { attributes: ([text("service.name", self.service)] + self.resource.filter(|a| a.key != "service.name")).map(key_value) }
+    let req = ExportRequest {
+        resource_spans: [ResourceSpans { resource, scope_spans: [ScopeSpans { scope: Scope { name: scope_name() }, spans: spans.map(wire_span) }] }],
+    }
+    protobuf.encode(req)
+}
+
+// An error on the way to a collector, saying where it was going. A grant
+// that is missing stays `Denied`.
+fn about(e: IoError, what: Str) -> IoError {
+    match e {
+        Denied(m) => Denied(m),
+        Failed(m) => Failed("trace: {what}: {m}"),
+    }
+}
+
+// What a collector answered, as an error when it rejected spans.
+fn read_answer(body: Bytes) -> Result[(), IoError] {
+    let r: ExportResponse = match protobuf.decode(body) {
+        Ok(r) => r,
+        Err(_) => { return Ok(()) },
+    }
+    match r.partial_success {
+        Some(p) if p.rejected_spans > 0 => Err(Failed("trace: the collector rejected {p.rejected_spans} spans{if p.error_message == "" { "" } else { ": " + p.error_message }}")),
+        _ => Ok(()),
+    }
+}
+
+// Where a tracer's spans are sent: a function given the bytes of an OTLP
+// export request.
+pub struct Exporter {
+    send: fn(Bytes) -> Result[(), IoError],
+}
+
+// An exporter of one's own, for a transport this module does not have, or
+// for a test that looks at what would be sent.
+pub fn exporter(send: fn(Bytes) -> Result[(), IoError]) -> Exporter {
+    Exporter { send }
+}
+
+// OTLP over HTTP: each export a POST of protobuf to `endpoint` +
+// `/v1/traces` (or to `endpoint` itself when it ends so), as
+// `OTEL_EXPORTER_OTLP_ENDPOINT` names a collector, with `headers` added,
+// for a vendor's key. `net` must allow the endpoint's host.
+pub fn otlp_http(net: Net, endpoint: Str = "http://localhost:4318", headers: List[http.Header] = []) -> Exporter {
+    let base = if endpoint.ends_with("/") { endpoint.slice(0, endpoint.len() - 1) } else { endpoint }
+    let url = if base.ends_with("/v1/traces") { base } else { base + "/v1/traces" }
+    let all = headers + [http.Header { name: "Content-Type", value: "application/x-protobuf" }]
+    Exporter {
+        send: |body| {
+            let r = http.request(net, "POST", url, all, body.to_str()).map_error(|e| about(e, "POST {url}"))?
+            if r.status < 200 || r.status > 299 {
+                return Err(Failed("trace: POST {url} answered {r.status}"))
+            }
+            read_answer(r.body.to_bytes())
+        },
+    }
+}
+
+// The path of the OTLP trace service's one method.
+pub fn grpc_path() -> Str {
+    "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
+}
+
+// OTLP over gRPC to `address` (`host:port`), over plain TCP as a collector
+// inside a cluster serves it, or over TLS with `tls`. Each export opens a
+// connection and closes it, so a collector that restarts costs nothing.
+// `metadata` goes with each call.
+pub fn otlp_grpc(net: Net, address: Str = "localhost:4317", tls: Bool = false, metadata: List[http.Header] = []) -> Exporter {
+    Exporter {
+        send: |body| {
+            let connected = if tls { grpc.connect(net, address) } else { grpc.connect_plain(net, address) }
+            let c = connected.map_error(|e| about(e, "export to {address}"))?
+            defer c.close()
+            match c.call_bytes(grpc_path(), body, metadata) {
+                Ok(answer) => read_answer(answer),
+                Err(st) => Err(Failed("trace: export to {address}: {st.message()}")),
+            }
+        },
+    }
+}
+
+// The most spans one export sends.
+pub fn batch_size() -> Int {
+    512
+}
+
+// Send the spans that have ended, in batches of up to `batch_size()`, and
+// say how many were sent. A batch that fails is dropped, as OpenTelemetry's
+// SDKs drop one, and the error returned: the spans after it wait for the
+// next flush.
+pub fn flush(self: Tracer, exp: Exporter) -> Result[Int, IoError] {
+    let mut sent = 0
+    while true {
+        let batch = self.take(batch_size())
+        if batch.is_empty() {
+            break
+        }
+        (exp.send)(self.encode(batch))?
+        sent = sent + batch.len()
+    }
+    Ok(sent)
+}
+
+// Flush every `every_ms` milliseconds until `stop` is closed, then once
+// more, so the spans of a server told to stop are sent before it exits.
+// What goes wrong is handed to `failed` and the exporting goes on. Run it
+// in a task of its own.
+pub fn export_until(self: Tracer, exp: Exporter, stop: Chan[()], failed: fn(IoError), every_ms: Int = 5000) {
+    let clock = self.clock
+    let mut going = true
+    while going {
+        select {
+            stop.recv() => { going = false },
+            clock.after(every_ms) => {},
+        }
+        match self.flush(exp) {
+            Err(e) => failed(e),
+            _ => {},
+        }
+    }
+}
