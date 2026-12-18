@@ -593,6 +593,15 @@ fn fill(e: ast.Expr, x: Str, base: ast.Expr) -> ast.Expr {
 }
 
 fn expr_inner(mut self: F, ind: Int, e: ast.Expr) {
+    // a tagged string, `sql"..."`: the name, then the string as written
+    match tagged(e) {
+        Some((n, s)) => {
+            self.add(n)
+            self.expr_inner(ind, s)
+            return
+        },
+        None => (),
+    }
     match e.desc {
         EInt(_) | EFloat(_) => self.add(self.bare_slice(e.span)),
         EStr(_) => {
@@ -1850,4 +1859,18 @@ pub fn format(file: Str, src: Str, mark: Bool = false) -> Result[Str, Str] {
         k = k + 1
     }
     Ok(out.join(""))
+}
+
+// The tag and the string of a tagged string, `sql"..."`.
+fn tagged(e: ast.Expr) -> Option[(Str, ast.Expr)] {
+    match e.desc {
+        ECall(f, args) if args.len() == 1 => match (f.desc, args[0].desc) {
+            (EVar(n), EMethod(s, "template$", _, margs)) if margs.is_empty() => match s.desc {
+                EStr(_) => Some((n, s)),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
 }

@@ -72,6 +72,12 @@ pub fn text(status: Int, body: Str) -> Response {
     Response { status, headers: [Header { name: "Content-Type", value: "text/plain; charset=utf-8" }], body }
 }
 
+// A response with an HTML body: `http.html(200, page.to_str())` for a page
+// written with `html"..."`.
+pub fn html(status: Int, body: Str) -> Response {
+    Response { status, headers: [Header { name: "Content-Type", value: "text/html; charset=utf-8" }], body }
+}
+
 // A response with a JSON body (already serialized).
 pub fn json(status: Int, body: Str) -> Response {
     Response { status, headers: [Header { name: "Content-Type", value: "application/json" }], body }

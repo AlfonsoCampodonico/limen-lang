@@ -481,6 +481,17 @@ and parse_primary st ns =
   | STR parts ->
     skip st;
     mk (EStr (List.map (str_part st) parts)) sp
+  | IDENT name when (match next st with STR _ -> (span st.toks (st.pos + 1)).lo = sp.hi | _ -> false) ->
+    (* a tagged string, `sql"... {id}"`: a call of the tag with the text
+       and the values, as `sql(lit.template$())`; the checker makes the
+       argument a `Template` (check.ml, fill_template), and the loader
+       calls a module's `tag` when the name is a module's *)
+    skip st;
+    let ssp = cur_span st in
+    let parts = match cur st with STR p -> p | _ -> [] in
+    skip st;
+    let lit = mk (EStr (List.map (str_part st) parts)) ssp in
+    mk (ECall (mk (EVar name) sp, [ mk (EMethod (lit, "template$", ssp, [])) ssp ])) (merge sp ssp)
   | IDENT name ->
     skip st;
     if (not ns) && is_upper name && is_sym st "{" then parse_struct_lit st name sp
@@ -558,12 +569,23 @@ and parse_primary st ns =
 
 and str_part st = function
   | Lit s -> SPLit s
-  | Interp (src, off) ->
-    let toks = Lexer.lex ~base:off st.file src in
+  | Interp (src, off) -> (
+    (* `{total:.2}`: the code, then a format spec (src/fmtspec.ml) *)
+    let code, spec = match Fmtspec.split src with Some (c, s) -> (c, Some s) | None -> (src, None) in
+    if spec <> None && String.trim code = "" then
+      raise (Diag.Fatal (Diag.make "E0007" { Span.file = st.file; lo = off; hi = off + String.length code } "empty interpolation before the format spec"));
+    let toks = Lexer.lex ~base:off st.file code in
     let sub = { toks; pos = 0; file = st.file; depth = st.depth; src = st.src } in
     let e = parse_expr sub in
-    if cur sub <> EOF then fail (peek sub) "`}` to close the interpolation";
-    SPExpr e
+    if cur sub <> EOF then fail (peek sub) (if spec = None then "`}` to close the interpolation" else "`:` and a format spec, or `}`");
+    match spec with
+    | None -> SPExpr e
+    | Some (text, at) ->
+      let ssp = { Span.file = st.file; lo = off + at; hi = off + at + String.length text } in
+      (match Fmtspec.parse text with
+       | Ok _ -> ()
+       | Error msg -> raise (Diag.Fatal (Diag.make "E0150" ssp msg ~notes:[ Fmtspec.forms ])));
+      SPExpr (mk (EMethod (e, "fmt$", ssp, [ mk (EStr [ SPLit text ]) ssp ])) (Span.merge e.espan ssp)))
 
 (* At a `{`: is this `{ base with field: ... }` rather than a block? It is
    when `with` follows the base on the first line, outside any brackets, and

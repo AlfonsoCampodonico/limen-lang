@@ -49,8 +49,8 @@ struct W {
 }
 
 fn rows(db: sql.Db) {
-    let a: Result[List[Row], IoError] = db.all("")
-    let b: Result[Option[Row], IoError] = db.one("")
+    let a: Result[List[Row], IoError] = db.all(sql"")
+    let b: Result[Option[Row], IoError] = db.one(sql"")
 }
 
 fn main(root: Root) {

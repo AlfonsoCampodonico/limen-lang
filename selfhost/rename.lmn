@@ -545,6 +545,8 @@ pub fn expr(mut st: State, cx: Context, locals: List[Str], e: ast.Expr) -> ast.E
         },
         ECall(callee, args) => match embed_name(cx, locals, callee) {
             Some(name) => embed(mut st, cx, e, name, args),
+            // `sql"..."` with `sql` a module calls its `tag`
+            None if is_template_call(cx, locals, callee, args) => method(mut st, cx, locals, e, callee, "tag", callee.span, args),
             None => {
                 let args = exprs(mut st, cx, locals, args)
                 let callee = expr(mut st, cx, locals, callee)
@@ -750,6 +752,17 @@ fn own_enum(cx: Context, locals: List[Str], name: Str) -> Bool {
 fn own_refined(cx: Context, n: Str) -> Bool {
     match cx.own.get(n) {
         Some(IType(a)) => a.refine.is_some(),
+        _ => false,
+    }
+}
+
+// A tagged string whose tag names a module: `sql"..."`.
+fn is_template_call(cx: Context, locals: List[Str], callee: ast.Expr, args: List[ast.Expr]) -> Bool {
+    match (callee.desc, args) {
+        (EVar(a), [x]) => match x.desc {
+            EMethod(_, "template$", _, []) => is_module(cx, locals, a),
+            _ => false,
+        },
         _ => false,
     }
 }
