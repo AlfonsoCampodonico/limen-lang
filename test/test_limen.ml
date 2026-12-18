@@ -18169,6 +18169,21 @@ fn main(root: Root) {
   errs "struct-contains-itself" "struct Pair {\n    a: Int,\n    rest: Wrap,\n}\n\nstruct Wrap {\n    p: Pair,\n}\n\nfn main() {}\n" [ "E0114"; "E0114" ];
   errs "struct-contains-itself-generic" "struct Holder[A] {\n    x: A,\n}\n\nstruct T {\n    h: Holder[(Int, T)],\n}\n\nfn main() {}\n" [ "E0114" ];
   errs "struct-contains-itself-array" "struct G {\n    cells: Array[G, 2],\n}\n\nfn main() {}\n" [ "E0114" ];
+  (* E0117: a type that holds itself with type arguments that grow would be a
+     new type at each level; building one never ended *)
+  says "type-grows" "enum Nested[T] {\n    Leaf(T),\n    More(Option[Nested[List[T]]]),\n}\n\nfn main(root: Root) {\n    let n: Nested[Int] = Leaf(1)\n}\n" "E0117"
+    "`Nested` holds itself with type arguments that grow: variant `More` holds `Nested[List[T]]`";
+  errs "type-grows-unused" "enum Nested[T] {\n    Leaf(T),\n    More(Option[Nested[List[T]]]),\n}\n\nfn main() {}\n" [ "E0117" ];
+  says "type-grows-through" "struct A[T] {\n    b: Option[B[T]],\n}\n\nstruct B[T] {\n    a: Option[A[List[T]]],\n}\n\nfn main() {}\n" "E0117"
+    "`B` holds itself with type arguments that grow: field `a` holds `A[List[T]]`, which holds `B` again";
+  errs "type-grows-through-once" "struct A[T] {\n    b: Option[B[T]],\n}\n\nstruct B[T] {\n    a: Option[A[List[T]]],\n}\n\nfn main() {}\n" [ "E0117" ];
+  says "type-grows-tuple" "enum Pair[T] {\n    End,\n    Two(Map[Str, Pair[(T, Int)]]),\n}\n\nfn main() {}\n" "E0117" "variant `Two` holds `Pair[(T, Int)]`";
+  errs "type-grows-second-param" "enum P[A, B] {\n    End,\n    More(A, Option[P[B, List[A]]]),\n}\n\nfn main() {}\n" [ "E0117" ];
+  errs "type-grows-by-value" "struct Big[T] {\n    me: Big[(T, T)],\n}\n\nfn main() {}\n" [ "E0114"; "E0117" ];
+  (* its own parameters, swapped, or fixed ones: a finite set of types *)
+  out "type-holds-itself-fine"
+    "struct S[T] {\n    x: Option[S[Int]],\n    y: T,\n}\n\nenum Sw[A, B] {\n    Nil,\n    Cons(A, Sw[B, A]),\n}\n\nenum Tree[T] {\n    Leaf(T),\n    Node(List[Tree[T]]),\n}\n\nfn depth[A, B](s: Sw[A, B]) -> Int {\n    match s {\n        Nil => 0,\n        Cons(_, rest) => 1 + depth(rest),\n    }\n}\n\nfn main(root: Root) {\n    let s: S[Str] = S { x: Some(S { x: None, y: 2 }), y: \"a\" }\n    let t: Sw[Int, Str] = Cons(1, Cons(\"b\", Cons(3, Nil)))\n    let r: Tree[Int] = Node([Leaf(1), Node([])])\n    let kids = match r {\n        Node(ks) => ks.len(),\n        Leaf(_) => 0,\n    }\n    root.stdout.print(\"{s.y} {depth(t)} {kids}\")\n}\n"
+    "a 3 2\n";
   out "struct-recursive-indirect"
     ("struct Node {\n    v: Int,\n    next: Option[Node],\n}\n\nstruct Tree {\n    v: Int,\n    kids: List[Tree],\n}\n\n"
      ^ "fn sum(t: Tree) -> Int {\n    t.kids.fold(t.v, |a, k| a + sum(k))\n}\n\n"
@@ -23401,12 +23416,14 @@ fn shape() -> shape.Of[Pet] {
       (main "    let d = Dir { name: \"/\", files: [File.Plain(\"x\"), File.Sub(Dir { name: \"s\", files: [] })] }\n    let ds: shape.Of[Dir] = shape.of()\n    let fs: shape.Of[File] = shape.of()\n    out.print(describe(ds.ty))\n    out.print(describe(fs.ty))\n    out.print(\"{round(d, ds) == Ok(d)} {round(File.Sub(d), fs) == Ok(File.Sub(d))}\")\n")
       "Dir(name: Str, files: List[File<Plain[Str] | Sub[^Dir]>])\nFile<Plain[Str] | Sub[Dir(name: Str, files: List[^File])]>\ntrue true\n";
     errs "derive-shape-self-clean" (main "") []);
+   (* E0117, not E0132 too, for one whose type arguments grow *)
+   errs "derive-shape-grows" "@derive(shape)\nenum Nested[T] {\n    Leaf(T),\n    More(Option[Nested[List[T]]]),\n}\nfn main() {}\n" [ "E0117" ];
    (* E0132: one that holds itself with other type arguments *)
-   says "derive-shape-grows" "@derive(shape)\nenum Nested[T] {\n    Leaf(T),\n    More(Option[Nested[List[T]]]),\n}\nfn main() {}\n" "E0132"
+   says "derive-shape-other-args" "@derive(shape)\nenum Nested[T] {\n    Leaf(T),\n    More(Option[Nested[Int]]),\n}\nfn main() {}\n" "E0132"
      "`@derive(shape)` on `Nested`: variant `More` holds a `Nested` with other type arguments";
    says "derive-shape-grows-why" "@derive(shape)\nstruct N[T] {\n    n: List[N[Int]],\n}\nfn main() {}\n" "E0132" "with others, each level would be a type of its own";
    (* one broken shape is reported where it is, not again where it is used *)
-   errs "derive-shape-once" "@derive(shape)\nstruct Tree[T] {\n    kids: List[Tree[Option[T]]],\n}\n\n@derive(shape)\nstruct A {\n    f: Fs,\n}\n\n@derive(shape)\nstruct O {\n    t: Tree[Int],\n    a: A,\n}\nfn main() {}\n" [ "E0132"; "E0132" ];
+   errs "derive-shape-once" "@derive(shape)\nstruct Tree[T] {\n    kids: List[Tree[Int]],\n}\n\n@derive(shape)\nstruct A {\n    f: Fs,\n}\n\n@derive(shape)\nstruct O {\n    t: Tree[Int],\n    a: A,\n}\nfn main() {}\n" [ "E0132"; "E0132" ];
    (* `@tag(...)`: a library's own words for a field, carried by its shape *)
    out "derive-shape-tags"
      "use shape\n\n@derive(shape)\nstruct Row {\n    name: Str @key(\"full-name\") @tag(\"table.width=20\"),\n    secret: Str @tag(\"table.skip\", \"audit\"),\n    age: Int,\n}\n\nfn main(root: Root) {\n    let s: shape.Of[Row] = shape.of()\n    match s.ty {\n        shape.Struct(_, fs) => {\n            for f in fs {\n                root.stdout.print(\"{f.key} {f.tags} {shape.tag(f, \"table.skip\")} {shape.tag(f, \"table.width\")} {shape.tag(f, \"table\")}\")\n            }\n        },\n        _ => {},\n    }\n}\n"

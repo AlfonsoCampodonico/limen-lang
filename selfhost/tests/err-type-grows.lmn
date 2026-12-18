@@ -1,0 +1,43 @@
+// E0117: a struct or enum that holds itself with type arguments that grow
+// at each level, directly or through another type. Holding itself with its
+// own parameters, swapped, or fixed ones is fine.
+enum Nested[T] {
+    Leaf(T),
+    More(Option[Nested[List[T]]]),
+}
+
+struct A[T] {
+    b: Option[B[T]],
+}
+
+struct B[T] {
+    a: Option[A[List[T]]],
+}
+
+enum Pair[T] {
+    End,
+    Two(Map[Str, Pair[(T, Int)]]),
+}
+
+enum P[X, Y] {
+    Stop,
+    Go(X, Option[P[Y, List[X]]]),
+}
+
+struct S[T] {
+    x: Option[S[Int]],
+    y: T,
+}
+
+enum Sw[X, Y] {
+    Nil,
+    Cons(X, Sw[Y, X]),
+}
+
+@derive(shape)
+enum Grows[T] {
+    Leaf(T),
+    More(List[Grows[Option[T]]]),
+}
+
+fn main() {}
