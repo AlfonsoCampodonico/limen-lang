@@ -1644,16 +1644,20 @@ let expand ?json ?yaml ?toml ?(rows = []) ?proto ?grpc ?shape ?(convs = Hashtbl.
               let prm n t = { prm_name = n; prm_span = e.espan; prm_ty = t; prm_default = None; prm_mut = false } in
               let db = TNamed (jf st "Db", []) and values = TList (TNamed (jf st "Value", [])) in
               let query = if m = "all" then "query" else "query_one" in
-              let rows = try_ st (ex st (EMethod (var st "self", query, st.sp, [ var st "text"; var st "params" ]))) in
+              (* sql's take a Query, a tagged string; postgres's the text and the parameters *)
+              let takes_query = Hashtbl.mem st.structs (jf st "Query") in
+              let args = if takes_query then [ var st "q" ] else [ var st "text"; var st "params" ] in
+              let rows = try_ st (ex st (EMethod (var st "self", query, st.sp, args))) in
               let body = block st [] (call st (jf st (if m = "all" then "rows_as" else "row_as")) [ rows; var st reader ]) in
               let ret = TNamed ("Result", [ (if m = "all" then TList t else TNamed ("Option", [ t ])); TNamed ("IoError", []) ]) in
-              st.out <-
-                fn_item w e.espan
+              let params =
+                if takes_query then [ prm "self" (written st db); prm "q" (written st (TNamed (jf st "Query", []))) ]
+                else
                   [ prm "self" (written st db); prm "text" (written st TStr);
                     (* as the method it stands for, so a call that left it out still fits *)
                     { (prm "params" (written st values)) with prm_default = Some (ex st (EList [])) } ]
-                  (written st ret) body
-                :: st.out;
+              in
+              st.out <- fn_item w e.espan params (written st ret) body :: st.out;
               Hashtbl.replace wrappers key w;
               point w
             with Unsupported inner -> no_form st e what t inner "SQL")))

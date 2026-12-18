@@ -1,13 +1,18 @@
 // SQL databases through SQLite (the system's libsqlite3), with parameters
-// bound by SQLite itself, never pasted into the SQL text.
+// bound by SQLite itself, never pasted into the SQL text. A statement is a
+// `Query`, written as a tagged string: each value in braces becomes a `?`
+// and a parameter, so a value can never become SQL.
 //
 //   let db = sql.open(root.fs, "app.db")?      // --grant fs=DIR
-//   db.exec("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT)")?
-//   db.exec("INSERT INTO users (name) VALUES (?)", [sql.Text("Ada")])?
-//   for row in db.query("SELECT id, name FROM users WHERE id > ?", [sql.Int(0)])? {
+//   db.exec(sql"CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT)")?
+//   db.exec(sql"INSERT INTO users (name) VALUES ({name})")?
+//   for row in db.query(sql"SELECT id, name FROM users WHERE id > {min}")? {
 //       out.print("{row.int("id") ?? 0} {row.text("name") ?? "?"}")
 //   }
 //   db.close()
+//
+// SQL text made at run time goes through `sql.raw(text, params)`, which is
+// easy to find in a review.
 //
 // The module calls SQLite itself: src/std/limen.toml trusts it with C, so a
 // program needs no foreign grant to use it, only the Fs for the database's
@@ -108,6 +113,90 @@ pub enum Value {
     Float(Float),
     Text(Str),
     Blob(Bytes),
+}
+
+// A statement and its parameters, each `?` in `text` taking the next one.
+// Write one as a tagged string, `sql"... {x}"`, or with `raw`.
+pub struct Query {
+    pub text: Str,
+    pub params: List[Value],
+}
+
+// What a tagged string's value can be: a parameter, of each type SQLite
+// stores (a `Bool` is 1 or 0), a `Value` read from a row, or a `Query`,
+// whose text and parameters are put in its place. A program does not name
+// these: the compiler wraps each value in the one that holds its type, and
+// an `Option` of one in it, or in `Absent` when it is `None` (SQL's NULL).
+pub enum Arg {
+    Absent,
+    Integer(Int),
+    Real(Float),
+    String(Str),
+    Binary(Bytes),
+    Boolean(Bool),
+    Column(Value),
+    Sql(Query),
+}
+
+// The query a tagged string writes, `sql"SELECT * FROM t WHERE id = {id}"`:
+// its text with a `?` for each value, and the values as its parameters; a
+// `Query` value is spliced in, text and parameters.
+pub fn tag(t: Template[Arg]) -> Query {
+    let mut text: List[Str] = [t.parts[0]]
+    let mut params: List[Value] = []
+    for (i, v) in t.values.with_index() {
+        match v {
+            Sql(q) => {
+                text.push(q.text)
+                for p in q.params {
+                    params.push(p)
+                }
+            },
+            Absent => {
+                text.push("?")
+                params.push(Null)
+            },
+            Integer(n) => {
+                text.push("?")
+                params.push(Int(n))
+            },
+            Real(x) => {
+                text.push("?")
+                params.push(Float(x))
+            },
+            String(s) => {
+                text.push("?")
+                params.push(Text(s))
+            },
+            Binary(b) => {
+                text.push("?")
+                params.push(Blob(b))
+            },
+            Boolean(b) => {
+                text.push("?")
+                params.push(Int(if b { 1 } else { 0 }))
+            },
+            Column(x) => {
+                text.push("?")
+                params.push(x)
+            },
+        }
+        text.push(t.parts[i + 1])
+    }
+    Query { text: text.join(""), params }
+}
+
+// A query from text made at run time, with its parameters: the way to
+// build SQL a tagged string cannot write. Nothing checks `text`, so never
+// put a value from outside the program into it; pass it in `params`.
+pub fn raw(text: Str, params: List[Value] = []) -> Query {
+    Query { text, params }
+}
+
+// A table or column name, quoted as SQLite reads one (`"` doubled inside),
+// to splice into a tagged string: `sql"SELECT * FROM {sql.ident(table)}"`.
+pub fn ident(name: Str) -> Query {
+    Query { text: "\"" + name.replace("\"", "\"\"") + "\"", params: [] }
 }
 
 // One result row: column names and values, in the order of the SELECT.
@@ -311,27 +400,27 @@ fn run(db: Handle, text: Str, params: List[Value], mode: Int, what: Str) -> Resu
 // Run SQL that returns no rows; the result is how many rows it changed.
 // With no parameters the text may hold several statements, separated by `;`
 // (a schema, say). With parameters it must be exactly one statement, and
-// each `?` takes the next value of `params`.
+// each `?` takes the next of its parameters.
 //
 // A task cancelled while its SQL runs stops it: the statement gives up at
 // its next step, or within a thousand of SQLite's instructions inside one,
 // and the task waits for that before it unwinds. Other tasks' statements on
 // the same connection go on.
-pub fn exec(self: Db, text: Str, params: List[Value] = []) -> Result[Int, IoError] {
-    let mode = if params.is_empty() { all_mode() } else { once_mode() }
-    let ran = self.using(|db| run(db, text, params, mode, "exec"))?
+pub fn exec(self: Db, q: Query) -> Result[Int, IoError] {
+    let mode = if q.params.is_empty() { all_mode() } else { once_mode() }
+    let ran = self.using(|db| run(db, q.text, q.params, mode, "exec"))?
     Ok(ran.changes)
 }
 
 // Run one statement and collect every row it returns.
-pub fn query(self: Db, text: Str, params: List[Value] = []) -> Result[List[Row], IoError] {
-    let ran = self.using(|db| run(db, text, params, rows_mode(), "query"))?
+pub fn query(self: Db, q: Query) -> Result[List[Row], IoError] {
+    let ran = self.using(|db| run(db, q.text, q.params, rows_mode(), "query"))?
     Ok(ran.rows)
 }
 
 // The first row, if any: for queries that look one thing up.
-pub fn query_one(self: Db, text: Str, params: List[Value] = []) -> Result[Option[Row], IoError] {
-    let rows = self.query(text, params)?
+pub fn query_one(self: Db, q: Query) -> Result[Option[Row], IoError] {
+    let rows = self.query(q)?
     if rows.is_empty() { Ok(None) } else { Ok(Some(rows[0])) }
 }
 
@@ -346,30 +435,30 @@ pub fn transaction[T](self: Db, body: fn() -> Result[T, IoError]) -> Result[T, I
     if !self.using(|db| Ok(sqlite3_get_autocommit(db)))? {
         return Err(Failed("sql: a transaction is already open on this connection"))
     }
-    self.exec("BEGIN")?
+    self.exec(raw("BEGIN"))?
     // a cancellation passes every `catch`: roll back then too
     let mut settled = false
     defer if !settled {
-        let _ = self.exec("ROLLBACK")
+        let _ = self.exec(raw("ROLLBACK"))
     }
     let r = catch(body)
     settled = true
     match r {
         Ok(Ok(v)) => {
-            match self.exec("COMMIT") {
+            match self.exec(raw("COMMIT")) {
                 Ok(_) => Ok(v),
                 Err(e) => {
-                    self.exec("ROLLBACK")
+                    self.exec(raw("ROLLBACK"))
                     Err(e)
                 },
             }
         },
         Ok(Err(e)) => {
-            self.exec("ROLLBACK")
+            self.exec(raw("ROLLBACK"))
             Err(e)
         },
         Err(msg) => {
-            self.exec("ROLLBACK")
+            self.exec(raw("ROLLBACK"))
             panic(msg)
         },
     }
@@ -441,12 +530,12 @@ pub fn is_null(self: Row, name: Str) -> Bool {
 
 // ---------- structs as rows ----------
 //
-// `sql.decode(row)`, `db.all(text, params)`, `db.one(text, params)` and
-// `sql.values(x)` convert between rows and your own structs:
+// `sql.decode(row)`, `db.all(q)`, `db.one(q)` and `sql.values(x)` convert
+// between rows and your own structs:
 //
 //   struct Todo { id: Int, title: Str, done: Bool }
-//   let todos: List[Todo] = db.all("SELECT id, title, done FROM todos")?
-//   db.exec("INSERT INTO todos (id, title, done) VALUES (?, ?, ?)", sql.values(t))?
+//   let todos: List[Todo] = db.all(sql"SELECT id, title, done FROM todos")?
+//   db.exec(sql.raw("INSERT INTO todos (id, title, done) VALUES (?, ?, ?)", sql.values(t)))?
 //
 // The compiler writes the conversion for each struct they are used with
 // (src/derive.ml): each field reads the column of the same name, and
@@ -461,12 +550,12 @@ pub fn decode[T](row: Row) -> Result[T, IoError] {
 }
 
 // Every row the query returns, each read as a `T`.
-pub fn all[T](self: Db, text: Str, params: List[Value] = []) -> Result[List[T], IoError] {
+pub fn all[T](self: Db, q: Query) -> Result[List[T], IoError] {
     panic("sql.all: the compiler writes this for each struct it is used with")
 }
 
 // The first row the query returns, if any, read as a `T`.
-pub fn one[T](self: Db, text: Str, params: List[Value] = []) -> Result[Option[T], IoError] {
+pub fn one[T](self: Db, q: Query) -> Result[Option[T], IoError] {
     panic("sql.one: the compiler writes this for each struct it is used with")
 }
 

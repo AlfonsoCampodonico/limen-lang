@@ -1,0 +1,71 @@
+// HTML written with a tagged string, which escapes each value, so text
+// from outside the program cannot become markup:
+//
+//   let items = html.join(todos.map(|t| html"<li>{t.title}</li>"))
+//   let page = html"<h1>{title}</h1><ul>{items}</ul>"
+//   http.html(200, page.to_str())
+//
+// A `Str` value is escaped (`&`, `<`, `>`, `"` and `'`), numbers and
+// `Bool`s are written as interpolation writes them, and an `Html` value,
+// made by another tagged string, `join` or `trusted`, is put in as it is.
+// The literal text of the string is markup, written by the program.
+
+// Markup that is safe to send: made by a tagged string, `join` or
+// `trusted`, never from a plain `Str` by accident. `to_str()` gives the
+// text.
+pub struct Html {
+    markup: Str,
+}
+
+// What a tagged string's value can be. A program does not name these: the
+// compiler wraps each value in the one that holds its type, and an
+// `Option` of one in it, or in `Nothing` when it is `None` (written as
+// nothing).
+pub enum Arg {
+    Nothing,
+    Text(Str),
+    Number(Int),
+    Real(Float),
+    Flag(Bool),
+    Markup(Html),
+}
+
+// The markup a tagged string writes, `html"<p>{name}</p>"`: its text as it
+// is, and each value escaped, or as it is when it is `Html`.
+pub fn tag(t: Template[Arg]) -> Html {
+    let mut out: List[Str] = [t.parts[0]]
+    for (i, v) in t.values.with_index() {
+        out.push(match v {
+            Nothing => "",
+            Text(s) => escape(s),
+            Number(n) => "{n}",
+            Real(x) => "{x}",
+            Flag(b) => "{b}",
+            Markup(h) => h.markup,
+        })
+        out.push(t.parts[i + 1])
+    }
+    Html { markup: out.join("") }
+}
+
+// `s` with `&`, `<`, `>`, `"` and `'` written as character references, so
+// it reads as text in an element or a quoted attribute value.
+pub fn escape(s: Str) -> Str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+// The pieces one after another: a list of items, the rows of a table.
+pub fn join(pieces: List[Html]) -> Html {
+    Html { markup: pieces.map(|h| h.markup).join("") }
+}
+
+// `markup` as it is, trusted to be safe: for HTML the program holds, such
+// as an embedded file. Never pass it text from outside the program.
+pub fn trusted(markup: Str) -> Html {
+    Html { markup }
+}
+
+// The markup's text.
+pub fn to_str(self: Html) -> Str {
+    self.markup
+}

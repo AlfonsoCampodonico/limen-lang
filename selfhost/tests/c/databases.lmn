@@ -10,7 +10,7 @@ struct Todo {
 
 // the same struct through both databases: each gets its own conversions
 fn copy(lite: sql.Db, pg: postgres.Db) -> Result[Int, IoError] {
-    let todos: List[Todo] = lite.all("SELECT id, title, done FROM todos")?
+    let todos: List[Todo] = lite.all(sql"SELECT id, title, done FROM todos")?
     for t in todos {
         pg.exec("INSERT INTO todos (id, title, done) VALUES ($1, $2, $3)", postgres.values(t))?
     }
@@ -31,7 +31,7 @@ fn cached(c: redis.Client, key: Str) -> Result[Str, IoError] {
 
 fn main(root: Root) -> Result[(), IoError] {
     let lite = sql.memory()?
-    lite.exec("CREATE TABLE todos (id INTEGER, title TEXT, done INTEGER)")?
+    lite.exec(sql"CREATE TABLE todos (id INTEGER, title TEXT, done INTEGER)")?
     let pool = postgres.pool(root.net, root.rand, "postgres://app:secret@127.0.0.1:55433/app", 2)?
     let n = postgres.using(pool, |pg| copy(lite, pg))?
     let c = redis.connect(root.net, "127.0.0.1:56380")?

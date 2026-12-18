@@ -1588,9 +1588,127 @@ let rec place_indexes (e : expr) =
 (* Does [e] read variable [n] outside closures? *)
 let rec reads n (e : expr) = (match e.edesc with EVar m -> m = n | _ -> false) || List.exists (reads n) (expr_kids e)
 
+(* ---------- tagged strings ---------- *)
+
+(* The tagged strings checked whose call has not yet said what `V` their
+   values become: the `lit.template$()` the parser wrote, and its `V`. *)
+let pending_templates : (expr * ty * int) list ref = ref []
+
+(* [e], the parser's `lit.template$()` for `t"text {x} more"`, as the
+   `Template[V]` it stands for, `Template { parts: ["text ", " more"],
+   values: [x as a V] }`. A value of type `T` is a `V`
+   - as it is when `T` is `V`;
+   - as its text, `"{x}"`, when `V` is `Str`;
+   - wrapped in `V`'s one variant that holds just a `T`, when `V` is an enum;
+   - and for an `Option[U]`, `None` as `V`'s one variant that holds
+     nothing, and `Some(u)` wrapped as a `U` is.
+   Anything else is E0151. *)
+let fill_template ctx (e : expr) v =
+  let mk d ty sp = { edesc = d; espan = sp; ety = ty; einst = []; ecallee = None } in
+  let same a b = show (repr a) = show (repr b) in
+  let variants =
+    match repr v with
+    | TNamed (en, targs) when Hashtbl.mem ctx.enums en -> (
+      match Hashtbl.find_opt ctx.variants en with
+      | Some vs ->
+        let env = List.combine (Hashtbl.find ctx.enums en).en_gen targs in
+        Some (en, List.map (fun (n, ps) -> (n, List.map (subst env) ps)) vs)
+      | None -> None)
+    | _ -> None
+  in
+  let holding t = match variants with Some (en, vs) -> (en, List.filter (fun (_, ps) -> match ps with [ p ] -> same p t | _ -> false) vs) | None -> ("", []) in
+  let wrap en vn p (x : expr) = mk (ECall (mk (EField (mk (EVar en) TErr x.espan, vn, x.espan)) (TFn ([ p ], v)) x.espan, [ x ])) v x.espan in
+  let count = ref 0 in
+  let lift (x : expr) =
+    let t = repr x.ety in
+    if same t v then Ok x
+    else if repr v = TStr then (
+      match refused printing t with
+      | None -> Ok (mk (EStr [ SPExpr x ]) TStr x.espan)
+      | Some _ -> Error [])
+    else
+      match holding t with
+      | en, [ (vn, [ p ]) ] -> Ok (wrap en vn p x)
+      | en, ((vn, _) :: _ :: _ as several) ->
+        Error
+          [ sprintf "more than one variant of `%s` holds `%s` (%s): say which, as in `{%s.%s(x)}`" (show v) (show t)
+              (String.concat ", " (List.map (fun (n, _) -> "`" ^ n ^ "`") several)) (show (TNamed (en, []))) vn ]
+      | _ -> (
+        match (t, variants) with
+        | TNamed ("Option", [ u ]), Some (en, vs) -> (
+          let empty = List.filter (fun (_, ps) -> ps = []) vs in
+          match (holding u, empty) with
+          | (_, [ (sv, [ p ]) ]), [ (nv, []) ] ->
+            incr count;
+            let y = sprintf "tpl$%d" !count in
+            let arm pd body = { apat = { pdesc = pd; pspan = x.espan }; aguard = None; abody = body } in
+            Ok
+              (mk
+                 (EMatch
+                    ( x,
+                      [ arm (PVariant (None, "Some", [ { pdesc = PBind y; pspan = x.espan } ])) (wrap en sv p (mk (EVar y) u x.espan));
+                        arm (PVariant (None, "None", [])) (mk (EField (mk (EVar en) TErr x.espan, nv, x.espan)) v x.espan) ] ))
+                 v x.espan)
+          | _ -> Error [])
+        | _ -> Error [])
+  in
+  match e.edesc with
+  | EMethod ({ edesc = EStr parts; _ }, _, tsp, []) ->
+    let texts = ref [] and cur = Buffer.create 16 and values = ref [] in
+    List.iter
+      (function
+        | SPLit s -> Buffer.add_string cur s
+        | SPExpr x ->
+          texts := Buffer.contents cur :: !texts;
+          Buffer.clear cur;
+          (match lift x with
+           | Ok y -> values := y :: !values
+           | Error notes ->
+             let forms =
+               match variants with
+               | _ when notes <> [] -> []
+               | Some (_, vs) ->
+                 let held = List.sort_uniq compare (List.filter_map (fun (_, ps) -> match ps with [ p ] -> Some ("`" ^ show p ^ "`") | _ -> None) vs) in
+                 if held = [] then []
+                 else [ sprintf "a value can be `%s` itself, or of a type that one of its variants holds alone, which it is wrapped in: %s, or an `Option` of one" (show v) (String.concat ", " held) ]
+               | None -> []
+             in
+             err ctx "E0151" x.espan (sprintf "this tag takes `%s` values, but this value is `%s`" (show v) (show x.ety)) ~notes:(notes @ forms);
+             values := x :: !values))
+      parts;
+    texts := Buffer.contents cur :: !texts;
+    let strs = List.rev_map (fun s -> mk (EStr [ SPLit s ]) TStr tsp) !texts in
+    e.edesc <-
+      EStruct
+        ( "Template",
+          tsp,
+          [ ("parts", tsp, mk (EList strs) (TList TStr) tsp); ("values", tsp, mk (EList (List.rev !values)) (TList v) tsp) ] )
+  | _ -> ()
+
+(* After a call: the tagged strings whose `V` is now known. *)
+let fill_templates ctx =
+  if !pending_templates <> [] then begin
+    let ready, waiting = List.partition (fun (_, a, _) -> match repr a with TVar _ -> false | _ -> true) !pending_templates in
+    pending_templates := waiting;
+    List.iter (fun (e, a, _) -> fill_template ctx e a) (List.rev ready)
+  end
+
+(* At the end of a function: a tagged string whose call never said what
+   its values become. *)
+let unfilled_templates ctx before =
+  List.iter
+    (fun ((e : expr), _, _) ->
+      (* only in a function with no other error, which is most likely the
+         call's own (an unknown tag, or one that takes no `Template`) *)
+      if List.length ctx.diags = before then
+      err ctx "E0151" e.espan "a tagged string goes to a function that takes a `Template[V]` of a known `V`"
+        ~notes:[ "the tag decides what its values become: write it `fn tag(t: Template[sql.Arg]) -> Query`, not generic in `V`" ])
+    !pending_templates;
+  pending_templates := []
+
 let rec check_expr ctx f e : ty =
   let t = check_expr_inner ctx f e in
-  (match e.edesc with ECall _ | EMethod _ -> infer_pending ctx | _ -> ());
+  (match e.edesc with ECall _ | EMethod _ -> infer_pending ctx; fill_templates ctx | _ -> ());
   e.ety <- t;
   t
 
@@ -1604,6 +1722,7 @@ and check_expr_inner ctx f e : ty =
     List.iter
       (function
         | SPLit _ -> ()
+        | SPExpr ({ edesc = EMethod (v, "fmt$", ssp, [ { edesc = EStr [ SPLit spec ]; _ } ]); _ } as x) -> check_spec ctx f x v ssp spec
         | SPExpr x -> (
           let t = check_expr ctx f x in
           match refused printing t with
@@ -1614,6 +1733,19 @@ and check_expr_inner ctx f e : ty =
           | None -> ()))
       parts;
     TStr
+  | EMethod ({ edesc = EStr parts; _ }, "template$", _, []) ->
+    (* a tagged string's text and values, `sql"... {id}"`: the values are
+       checked here, and turned into the tag's `V` once the call says what
+       it is (fill_templates) *)
+    List.iter
+      (function
+        | SPLit _ -> ()
+        | SPExpr ({ edesc = EMethod (v, "fmt$", ssp, [ { edesc = EStr [ SPLit spec ]; _ } ]); _ } as x) -> check_spec ctx f x v ssp spec
+        | SPExpr x -> ignore (check_expr ctx f x))
+      parts;
+    let a = fresh () in
+    pending_templates := (e, a, List.length ctx.diags) :: !pending_templates;
+    TNamed ("Template", [ a ])
   (* the `Some` and `None` the loader makes up, whatever else the program
      calls by those names *)
   | EVar ("Some" | "None" as n) when e.espan = Prelude.made ->
@@ -2554,6 +2686,62 @@ and check_method ctx f e recv name nsp args =
   | _ -> check_method_value ctx f e recv name nsp args
 
 (* [rt]: the receiver's type, when [recv] is already checked *)
+(* `{v:spec}` (src/fmtspec.ml): [v] is checked, the spec checked against its
+   type, and [x] becomes the call that formats it, `$fmt_pad(text, ...)`,
+   whose text is `$fmt_radix(n, ...)` for an integer kind, `$fmt_float(x,
+   ...)` for a precision or `%`, and else `"{v}"`. *)
+and check_spec ctx f x v ssp spec =
+  let t = check_expr ctx f v in
+  let rt = repr t in
+  let cls = match rt with TInt | TFixed _ -> Fmtspec.Integer | TFloat | TFloat32 -> Fmtspec.Floating | _ -> Fmtspec.Other in
+  let mk d ty = { edesc = d; espan = ssp; ety = ty; einst = []; ecallee = None } in
+  let str s = mk (EStr [ SPLit s ]) TStr and int n = mk (EInt (Int64.of_int n)) TInt and bool b = mk (EBool b) TBool in
+  let call name args =
+    (* a built-in function written in Limen is checked once something calls it *)
+    Hashtbl.replace used_methods name ();
+    methods_here := name :: !methods_here;
+    mk (ECall (mk (EVar name) (TFn (List.map (fun a -> a.ety) args, TStr)), args)) TStr
+  in
+  (* the value as an Int or a Float, through `to_int()` or `to_float()` *)
+  let conv want name =
+    if rt = want then v
+    else
+      let m = mk (EMethod (v, name, ssp, [])) want in
+      m.ety <- check_method_value ~rt:t ctx f m v name ssp [];
+      m
+  in
+  (match Fmtspec.parse spec with
+   | Error _ -> x.edesc <- v.edesc (* the parser refused it already *)
+   | Ok sp -> (
+     match (rt, Fmtspec.refusal sp cls) with
+     | TErr, _ -> ()
+     | _, Some what ->
+       err ctx "E0150" ssp
+         (let part = Fmtspec.part sp cls in
+          let lead = if part = "`" ^ spec ^ "`" then "" else part ^ " in " in
+          sprintf "%sformat spec `%s` needs %s, but this value is `%s`" lead spec what (show t))
+         ~notes:[ Fmtspec.forms ]
+     | _, None ->
+       let text =
+         if sp.kind = "%" || sp.prec <> None then call "$fmt_float" [ conv TFloat "to_float"; int (Option.value ~default:0 sp.prec); bool (sp.kind = "%") ]
+         else if sp.kind <> "" then
+           call "$fmt_radix" [ conv TInt "to_int"; bool (match rt with TFixed (false, _) -> true | _ -> false); str sp.kind ]
+         else (
+           (match refused printing t with
+            | Some Itself -> err ctx "E0201" v.espan (sprintf "cannot interpolate a value of type `%s`" (show t))
+            | Some (Inside u) ->
+              err ctx "E0201" v.espan (sprintf "cannot interpolate a value of type `%s`" (show t))
+                ~notes:[ sprintf "`%s` holds `%s`, which cannot be interpolated" (show t) (show u) ]
+            | None -> ());
+           mk (EStr [ SPExpr v ]) TStr)
+       in
+       let every = if sp.kind = "" || sp.kind = "%" then 3 else 4 in
+       x.edesc <-
+         (call "$fmt_pad"
+            [ text; bool (cls <> Fmtspec.Other); bool sp.plus; str sp.sep; int every; bool sp.zero; str sp.fill; str sp.align; int sp.width ])
+           .edesc));
+  x.ety <- TStr
+
 and check_method_value ?rt ctx f e recv name nsp args =
   let rt =
     match (rt, recv.edesc) with
@@ -5097,6 +5285,7 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
   let check_one (d : fn_decl) s =
     let before = List.length ctx.diags in
     check_fn ctx d s;
+    unfilled_templates ctx before;
     match d.fn_table with
     | Some (_, c) ->
       let fresh = List.length ctx.diags - before in

@@ -309,6 +309,10 @@ let rec expr c ind ?(min = 0) ?(keep = false) e =
 
 and expr_inner c ind e =
   match e.edesc with
+  (* a tagged string, `sql"..."`: the name, then the string as written *)
+  | ECall ({ edesc = EVar n; _ }, [ { edesc = EMethod (({ edesc = EStr _; _ } as s), "template$", _, []); _ } ]) ->
+    add c n;
+    expr_inner c ind s
   | EStr _ when is_multiline c (bare_span c e.espan) ->
     let sp = bare_span c e.espan in
     add c (multiline c (current_indent c) sp.lo (slice c sp))

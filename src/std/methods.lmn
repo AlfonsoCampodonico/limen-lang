@@ -486,3 +486,111 @@ fn to_list[T](self: Iter[T]) -> List[T] {
     }
     out
 }
+
+// ---------- Format specs ----------
+// What `"{x:spec}"` calls (src/fmtspec.ml). These are not methods: the
+// compiler names them `$fmt_pad` and so on, which no program can write.
+
+// `n` in base 2, 8 or 16, for `kind` "b", "o", "x" or "X". `unsigned`
+// reads a negative `n` as its 64 bits, a UInt64 past the largest Int.
+fn fmt_radix(n: Int, unsigned: Bool, kind: Str) -> Str {
+    let shift = if kind == "b" { 1 } else if kind == "o" { 3 } else { 4 }
+    let digits = if kind == "X" { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    let negative = !unsigned && n < 0
+    // the smallest Int is its own negation, which as 64 bits is right
+    let mut v = if negative { 0 - n } else { n }
+    if v == 0 {
+        return "0"
+    }
+    let mask = (1 << shift) - 1
+    let mut out: List[Str] = []
+    while v != 0 {
+        let d = v & mask
+        out.push(digits.slice(d, d + 1))
+        v = v.shift_right_unsigned(shift)
+    }
+    let sign = if negative { "-" } else { "" }
+    sign + out.reverse().join("")
+}
+
+// `x` with `prec` decimals; `percent` multiplies it by 100 and adds `%`.
+fn fmt_float(x: Float, prec: Int, percent: Bool) -> Str {
+    if percent { (x * 100.0).to_fixed(prec) + "%" } else { x.to_fixed(prec) }
+}
+
+// `text` laid out as a spec says: for a `number`, a `+` before one that is
+// not negative (`plus`) and `sep` between groups of `every` digits; then
+// zeros after the sign (`zero`), or `fill` to `width` code points, on the
+// side `align` says (numbers on the right, others on the left, when it is
+// empty; `^` centres, with the odd one on the right).
+//
+// The helpers are closures: a function here cannot call another by name.
+fn fmt_pad(text: Str, number: Bool, plus: Bool, sep: Str, every: Int, zero: Bool, fill: Str, align: Str, width: Int) -> Str {
+    // how many code points `s` holds: continuation bytes do not count
+    let width_of = |s: Str| {
+        let mut n = 0
+        for b in s.bytes() {
+            if b < 128 || b >= 192 {
+                n = n + 1
+            }
+        }
+        n
+    }
+    let repeat = |s: Str, n: Int| {
+        let mut out: List[Str] = []
+        let mut i = 0
+        while i < n {
+            out.push(s)
+            i = i + 1
+        }
+        out.join("")
+    }
+    // `sep` between groups of `every` digits of the whole part, the digits
+    // `body` starts with
+    let grouped = |body: Str| {
+        let bs = body.bytes()
+        let mut k = 0
+        while k < bs.len() && ((bs[k] >= 48 && bs[k] <= 57) || (bs[k] >= 97 && bs[k] <= 102) || (bs[k] >= 65 && bs[k] <= 70)) {
+            k = k + 1
+        }
+        let mut out: List[Str] = []
+        let mut i = 0
+        while i < k {
+            if i > 0 && (k - i) % every == 0 {
+                out.push(sep)
+            }
+            out.push(body.slice(i, i + 1))
+            i = i + 1
+        }
+        out.join("") + body.slice(k, body.len())
+    }
+    let mut sign = ""
+    let mut body = text
+    if number {
+        if body.starts_with("-") {
+            sign = "-"
+            body = body.slice(1, body.len())
+        } else if plus {
+            sign = "+"
+        }
+    }
+    if sep != "" {
+        body = grouped(body)
+    }
+    if zero {
+        return sign + repeat("0", width - width_of(sign) - width_of(body)) + body
+    }
+    let s = sign + body
+    let n = width - width_of(s)
+    if n <= 0 {
+        return s
+    }
+    let side = if align != "" { align } else if number { ">" } else { "<" }
+    if side == "<" {
+        s + repeat(fill, n)
+    } else if side == ">" {
+        repeat(fill, n) + s
+    } else {
+        repeat(fill, n / 2) + s + repeat(fill, n - n / 2)
+    }
+}
