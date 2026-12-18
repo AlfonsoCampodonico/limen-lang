@@ -1440,6 +1440,9 @@ fn test_item(mut self: F, d: ast.FnDecl, name: Str) {
         let cap = |p: ast.Param| p.name + ": " + (if d.virtual && is_clock(p.ty) { "virtual " } else { "" }) + ty(p.ty)
         self.add("(" + d.params.map(cap).join(", ") + ") ")
     }
+    if !d.forall.is_empty() {
+        self.add("for all (" + d.forall.map(|p| p.name + ": " + ty(p.ty)).join(", ") + ") ")
+    }
     match d.table {
         Some(t) => {
             self.add("for " + pat(self.src, t.pat) + " in ")

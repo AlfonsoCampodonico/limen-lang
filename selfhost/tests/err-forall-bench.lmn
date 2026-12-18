@@ -1,0 +1,3 @@
+bench "b" for all (x: Int) {
+    x
+}

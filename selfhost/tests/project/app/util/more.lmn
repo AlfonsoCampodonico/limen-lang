@@ -1,0 +1,17 @@
+use util/warned
+
+pub fn bang(s: Str) -> Str {
+    warned.old_bang(s)
+}
+
+test "bang" {
+    assert_eq(bang("c"), "c!")
+}
+
+test "bang fails" {
+    assert_eq(bang("c"), "c")
+}
+
+bench "bang" {
+    bang("x")
+}

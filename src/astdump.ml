@@ -121,10 +121,12 @@ let num_of n nums = match List.assoc_opt n nums with Some (k, _) -> " field " ^ 
 let dep_of n deps = match List.assoc_opt n deps with Some (m, _) -> " deprecated " ^ String.escaped m | None -> ""
 
 let item = function
-  | IFn { fn_test = Some n; fn_body; fn_params; fn_bench; fn_virtual; fn_table; _ } ->
+  | IFn { fn_test = Some n; fn_body; fn_params; fn_bench; fn_virtual; fn_table; fn_forall; _ } ->
     (if fn_bench then "bench " else "test ") ^ String.escaped n ^ (if fn_virtual then " virtual" else "") ^ "("
     ^ String.concat "," (List.map (fun p -> p.prm_name ^ ":" ^ ty p.prm_ty) fn_params)
-    ^ ")" ^ (match fn_table with Some (p, e) -> "for " ^ pat p ^ " in " ^ expr e | None -> "") ^ block fn_body
+    ^ ")"
+    ^ (if fn_forall = [] then "" else "for all(" ^ String.concat "," (List.map (fun p -> p.prm_name ^ ":" ^ ty p.prm_ty) fn_forall) ^ ")")
+    ^ (match fn_table with Some (p, e) -> "for " ^ pat p ^ " in " ^ expr e | None -> "") ^ block fn_body
   | IIface i ->
     "interface " ^ i.if_name ^ "[" ^ String.concat "," i.if_gen ^ "]{"
     ^ String.concat ";"
