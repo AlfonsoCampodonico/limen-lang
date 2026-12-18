@@ -1588,6 +1588,68 @@ let rec place_indexes (e : expr) =
 (* Does [e] read variable [n] outside closures? *)
 let rec reads n (e : expr) = (match e.edesc with EVar m -> m = n | _ -> false) || List.exists (reads n) (expr_kids e)
 
+(* ---------- operators on a program's own types ---------- *)
+
+(* The method an operator calls on a struct or enum of the program's own. *)
+let op_method = function
+  | Add -> Some "add" | Sub -> Some "sub" | Mul -> Some "mul" | Div -> Some "div" | Mod -> Some "rem"
+  | Eq | Ne -> Some "eq" | Lt | Le | Gt | Ge -> Some "lt"
+  | And | Or | Else | Range | BitAnd | BitOr | BitXor | Shl | Shr -> None
+
+let op_symbol = function
+  | Add -> "+" | Sub -> "-" | Mul -> "*" | Div -> "/" | Mod -> "%" | Eq -> "==" | Ne -> "!="
+  | Lt -> "<" | Le -> "<=" | Gt -> ">" | Ge -> ">=" | And -> "&&" | Or -> "||" | Else -> "??" | Range -> "..<"
+  | BitAnd -> "&" | BitOr -> "|" | BitXor -> "^" | Shl -> "<<" | Shr -> ">>"
+
+(* Whether [t] is a struct or enum of the program's own with a method [m],
+   which an operator then calls. *)
+let user_op ctx t m =
+  match repr t with
+  | TNamed (n, _) -> builtin_tname t = None && Hashtbl.mem ctx.fns (n ^ "::" ^ m)
+  | _ -> false
+
+(* What keeps method [key] ([m] of a value of type [rt]) from being one an
+   operator calls: it must take one value besides `self` (none for `neg`),
+   `eq` and `lt` another of its type and give a `Bool`, and it must be
+   pure, so `a + b` can never use a capability: nothing it takes, the
+   value included, holds a capability, a function, a channel, an `Atomic`
+   or a `Shared`, no parameter is `mut`, and no type parameter has a bound
+   but `Ordered` or `Key`, whose methods it could call. *)
+let op_problem ctx key m rt =
+  match Hashtbl.find_opt ctx.fns key with
+  | None -> None
+  | Some s ->
+    let ps = s.ps in
+    let want = if m = "neg" then 0 else 1 in
+    let bounds = List.concat_map snd (Option.value ~default:[] (Hashtbl.find_opt fn_cur_bounds key)) in
+    let ts = rt :: ps in
+    if List.length ps <> want + 1 then
+      Some (sprintf "takes %d argument%s besides `self`, not %d" (List.length ps - 1) (plural (List.length ps - 1)) want)
+    else if List.mem true (Option.value ~default:[] (Hashtbl.find_opt param_muts key)) then Some "has a `mut` parameter"
+    else if (m = "eq" || m = "lt") && not (show (List.nth ps 0) = show (List.nth ps 1) && repr s.ret = TBool) then
+      Some (sprintf "does not take another `%s` and give a `Bool`" (show (List.nth ps 0)))
+    else
+      match authority_of ts with
+      | (c, _) :: _ -> Some (sprintf "is not pure: it holds capability `%s`" (cap_name c))
+      | [] ->
+        if List.exists has_fn ts then Some "is not pure: it takes a function"
+        else if List.exists has_chan ts then Some "is not pure: it takes a channel, an `Atomic` or a `Shared`"
+        else if List.exists (fun (i, _) -> i <> "Ordered" && i <> "Key") bounds then
+          Some "is not pure: a type parameter has an interface bound, whose methods it may call"
+        else None
+
+(* The shape an operator's method has. *)
+let op_shape_short n m =
+  match m with
+  | "neg" -> sprintf "`fn neg(self: %s) -> %s`" n n
+  | "eq" | "lt" -> sprintf "`fn %s(self: %s, other: %s) -> Bool`" m n n
+  | _ -> sprintf "`fn %s(self: %s, other: %s) -> %s`" m n n n
+
+let op_shape n m =
+  let shape = op_shape_short n m in
+  let others = match m with "neg" | "eq" | "lt" -> "" | _ -> " (the other operand and the result may have other types)" in
+  sprintf "the operator calls %s%s, which must be pure: no `mut` parameter, and nothing it takes holds a capability, a function or a channel" shape others
+
 let rec check_expr ctx f e : ty =
   let t = check_expr_inner ctx f e in
   (match e.edesc with ECall _ | EMethod _ -> infer_pending ctx | _ -> ());
@@ -1628,15 +1690,24 @@ and check_expr_inner ctx f e : ty =
     let el = fresh () in
     List.iter (fun x -> expect ctx f x el) es;
     TList el
-  | EBin (op, a, b) -> check_bin ctx f op a b e.espan
+  | EBin (op, a, b) -> check_bin ctx f e op a b e.espan
   | EUn (Neg, a) -> (
     let t = check_expr ctx f a in
     match repr t with
+    | TNamed _ when user_op ctx t "neg" ->
+      (* `-x` on a program's own type is `x.neg()` *)
+      e.edesc <- EMethod (a, "neg", e.espan, []);
+      op_call ctx f e "-" "neg" a [] t
     | TInt | TFloat | TFloat32 | TFixed (true, _) | TErr -> t
     | TSimd ((TInt | TFloat | TFloat32 | TFixed (true, _)), _) -> t
     | TVar _ -> unify_at ctx a.espan TInt t; TInt
     | _ ->
-      err ctx "E0201" a.espan (sprintf "cannot negate a value of type `%s`" (show t));
+      let notes =
+        match repr t with
+        | TNamed (n, _) when builtin_tname t = None -> [ sprintf "`%s` has no method `neg`; %s gives it `-`" n (op_shape_short n "neg") ]
+        | _ -> []
+      in
+      err ctx "E0201" a.espan (sprintf "cannot negate a value of type `%s`" (show t)) ~notes;
       TErr)
   | EUn (Not, a) -> expect ctx f a TBool; TBool
   | EUn (BitNot, a) -> (
@@ -3118,10 +3189,13 @@ and check_try_ok ctx f x context sp =
     err ctx "E0202" x.espan (sprintf "`?` needs a `Result` or `Option`, found `%s`" (show t));
     TErr
 
-and check_bin ctx f op a b sp =
+and check_bin ctx f e op a b sp =
   (* a refined value is its base in an operation: `p + 1` and `p < q` are
      an `Int`'s *)
   let ta = unrefined (check_expr ctx f a) in
+  match op_method op with
+  | Some m when user_op ctx ta m -> user_bin ctx f e op m a b ta
+  | _ ->
   match op with
   | And | Or ->
     unify_at ctx a.espan TBool ta;
@@ -3180,7 +3254,14 @@ and check_bin ctx f op a b sp =
       | BitAnd -> "&" | BitOr -> "|" | BitXor -> "^" | Shl -> "<<" | Shr -> ">>"
     in
     let bad () =
-      err ctx "E0201" sp (sprintf "operator `%s` cannot be applied to `%s`" name (show t))
+      (* a program's own type gets the operator from a method *)
+      let notes =
+        match (t, op_method op) with
+        | TNamed (n, _), Some m when builtin_tname t = None ->
+          [ sprintf "`%s` has no method `%s`; %s gives it `%s`" n m (op_shape_short n m) name ]
+        | _ -> []
+      in
+      err ctx "E0201" sp (sprintf "operator `%s` cannot be applied to `%s`" name (show t)) ~notes
     in
     let simd_ok = function
       | TSimd (l, _) -> (
@@ -3217,6 +3298,68 @@ and check_bin ctx f op a b sp =
              ~notes:[ h ^ ", and capabilities cannot be compared" ]
          | None -> ()));
       TBool)
+
+(* `a + b` on a program's own type is `a.add(b)` (section 5): the operator
+   is rewritten into the call of its method, so the backends see a method
+   call. `!=` is `!a.eq(b)`, `>=` is `!a.lt(b)`, and `>` and `<=` swap
+   the operands, `b.lt(a)` and `!b.lt(a)`, while still running `a` first:
+   unless `a` is a variable, both go in variables first, as in
+   `{ let $l = a; let $r = b; $r.lt($l) }`. [a] is already checked, with
+   type [ta]. *)
+and user_bin ctx f e op m a b ta =
+  let sp = e.espan in
+  let mk d = { edesc = d; espan = sp; ety = TErr; einst = []; ecallee = None } in
+  let call recv args rt =
+    let c = mk (EMethod (recv, m, sp, args)) in
+    let t = op_call ctx f c (op_symbol op) m recv args rt in
+    c.ety <- t;
+    c
+  in
+  match op with
+  | Add | Sub | Mul | Div | Mod | Eq | Lt ->
+    e.edesc <- EMethod (a, m, sp, [ b ]);
+    op_call ctx f e (op_symbol op) m a [ b ] ta
+  | Ne | Ge ->
+    e.edesc <- EUn (Not, call a [ b ] ta);
+    TBool
+  | _ -> (
+    (* `>` and `<=`: `b.lt(a)` *)
+    expect ctx f b ta;
+    match a.edesc with
+    | EVar _ when op = Gt ->
+      e.edesc <- EMethod (b, m, sp, [ a ]);
+      op_call ctx f e (op_symbol op) m b [ a ] ta
+    | EVar _ ->
+      e.edesc <- EUn (Not, call b [ a ] ta);
+      TBool
+    | _ ->
+      let var n = { (mk (EVar n)) with ety = ta } in
+      push f;
+      bind f "$l" { vty = ta; vmut = false; vspan = a.espan; vkind = KLet };
+      bind f "$r" { vty = ta; vmut = false; vspan = b.espan; vkind = KLet };
+      let c = call (var "$r") [ var "$l" ] ta in
+      pop f;
+      let tail = if op = Gt then c else { (mk (EUn (Not, c))) with ety = TBool } in
+      let bind n x = { sdesc = SLet (false, n, x.espan, None, x); sspan = sp } in
+      e.edesc <- EBlock { stmts = [ bind "$l" a; bind "$r" b ]; tail = Some tail; bspan = sp };
+      TBool)
+
+(* The call of operator [op]'s method [m] on [recv], of type [rt], which
+   [e] now is: checked as the method call, once the method is shown to be
+   one an operator may call (E0118). *)
+and op_call ctx f e sym m recv args rt =
+  let n = match repr rt with TNamed (n, _) -> n | _ -> "" in
+  match op_problem ctx (n ^ "::" ^ m) m rt with
+  | Some why ->
+    err ctx "E0118" e.espan
+      (sprintf "operator `%s` on `%s` calls its method `%s`, which %s" sym (show rt) m why)
+      ~notes:[ op_shape n m ];
+    check_args ctx f args;
+    TErr
+  | None ->
+    let t = check_method_value ~rt ctx f e recv m e.espan args in
+    infer_pending ctx;
+    if m = "eq" || m = "lt" then TBool else t
 
 and check_closure ctx f ps body want =
   let want_ps, want_ret =

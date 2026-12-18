@@ -78,10 +78,15 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
             }
             TList(el)
         },
-        EBin(op, a, b) => check_bin(mut st, cx, fx, op, a, b, e.span),
+        EBin(op, a, b) => check_bin(mut st, cx, fx, e, op, a, b, e.span),
         EUn(Neg, a) => {
             let t = check_expr(mut st, cx, fx, a)
             match st.subst.repr(t) {
+                // `-x` on a program's own type is `x.neg()`
+                TNamed(_, _) if user_op(st, cx, t, "neg") => {
+                    st.rewrite(e, EMethod(a, "neg", e.span, []))
+                    op_call(mut st, cx, fx, e, "-", "neg", a, [], t)
+                },
                 TInt | TFloat | TFloat32 | TFixed(true, _) | TErr => t,
                 TSimd(TInt | TFloat | TFloat32 | TFixed(true, _), _) => t,
                 TVar(_) => {
@@ -89,7 +94,11 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
                     TInt
                 },
                 _ => {
-                    st.report(diag.error("E0201", a.span, "cannot negate a value of type `{st.show(t)}`"))
+                    let d = diag.error("E0201", a.span, "cannot negate a value of type `{st.show(t)}`")
+                    match st.subst.repr(t) {
+                        TNamed(n, _) if builtins.type_name(st.subst.repr(t)).is_none() => st.report(d.note("`{n}` has no method `neg`; {op_shape_short(n, "neg")} gives it `-`")),
+                        _ => st.report(d),
+                    }
                     TErr
                 },
             }
@@ -3353,7 +3362,7 @@ fn op_name(op: ast.BinOp) -> Str {
     }
 }
 
-fn check_bin(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: ast.Expr, b: ast.Expr, sp: ast.Span) -> types.Ty {
+fn check_bin(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, op: ast.BinOp, a: ast.Expr, b: ast.Expr, sp: ast.Span) -> types.Ty {
     // the operators of a chain `x + y + z ...` on the left of this one,
     // outermost first: checked from the innermost out with a loop, in the
     // order recursion would take, so a long chain takes no stack
@@ -3376,18 +3385,24 @@ fn check_bin(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: ast.Ex
     while k > 0 {
         k = k - 1
         let (op2, a2, b2, node) = spine[k]
-        let t = check_bin_rest(mut st, cx, fx, op2, a2, b2, node.span, ta)
+        let t = check_bin_rest(mut st, cx, fx, node, op2, a2, b2, node.span, ta)
         ta = t
         st.set_type(node, t)
     }
-    check_bin_rest(mut st, cx, fx, op, a, b, sp, ta)
+    check_bin_rest(mut st, cx, fx, e, op, a, b, sp, ta)
 }
 
-// `a op b` once `a` is checked and has type `ta`.
-fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: ast.Expr, b: ast.Expr, sp: ast.Span, ta0: types.Ty) -> types.Ty {
+// `a op b`, the expression `e`, once `a` is checked and has type `ta`.
+fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, op: ast.BinOp, a: ast.Expr, b: ast.Expr, sp: ast.Span, ta0: types.Ty) -> types.Ty {
     // a refined value is its base in an operation: `p + 1` and `p < q` are
     // an `Int`'s
     let ta = unrefined(st, ta0)
+    match op_method(op) {
+        Some(m) if user_op(st, cx, ta, m) => {
+            return user_bin(mut st, cx, fx, e, op, m, a, b, ta)
+        },
+        _ => {},
+    }
     match op {
         And | Or => {
             st.unify_at(a.span, TBool, ta)
@@ -3567,7 +3582,192 @@ fn simd_ok(op: ast.BinOp, lane: types.Ty) -> Bool {
 }
 
 fn bad_operands(mut st: env.State, sp: ast.Span, op: ast.BinOp, t: types.Ty) {
-    st.report(diag.error("E0201", sp, "operator `{op_name(op)}` cannot be applied to `{st.show(t)}`"))
+    let d = diag.error("E0201", sp, "operator `{op_name(op)}` cannot be applied to `{st.show(t)}`")
+    // a program's own type gets the operator from a method
+    match (t, op_method(op)) {
+        (TNamed(n, _), Some(m)) if builtins.type_name(t).is_none() => st.report(d.note("`{n}` has no method `{m}`; {op_shape_short(n, m)} gives it `{op_name(op)}`")),
+        _ => st.report(d),
+    }
+}
+
+// ---------- operators on a program's own types ----------
+
+// The method an operator calls on a struct or enum of the program's own.
+fn op_method(op: ast.BinOp) -> Option[Str] {
+    match op {
+        Add => Some("add"),
+        Sub => Some("sub"),
+        Mul => Some("mul"),
+        Div => Some("div"),
+        Mod => Some("rem"),
+        Eq | Ne => Some("eq"),
+        Lt | Le | Gt | Ge => Some("lt"),
+        _ => None,
+    }
+}
+
+// Whether `t` is a struct or enum of the program's own with a method `m`,
+// which an operator then calls.
+fn user_op(st: env.State, cx: env.Cx, t: types.Ty, m: Str) -> Bool {
+    let t = st.subst.repr(t)
+    match t {
+        TNamed(n, _) => builtins.type_name(t).is_none() && cx.fns.contains(n + "::" + m),
+        _ => false,
+    }
+}
+
+// What keeps method `key` (`m` of a value of type `rt`) from being one an
+// operator calls: it must take one value besides `self` (none for `neg`),
+// `eq` and `lt` another of its type and give a `Bool`, and it must be
+// pure, so `a + b` can never use a capability: nothing it takes, the
+// value included, holds a capability, a function, a channel, an `Atomic`
+// or a `Shared`, no parameter is `mut`, and no type parameter has a bound
+// but `Ordered` or `Key`, whose methods it could call.
+fn op_problem(st: env.State, cx: env.Cx, key: Str, m: Str, rt: types.Ty) -> Option[Str] {
+    let s = match cx.fns.get(key) {
+        Some(s) => s,
+        None => {
+            return None
+        },
+    }
+    let ps = s.params
+    let want = if m == "neg" { 0 } else { 1 }
+    let bounds = (cx.fn_cur_bounds.get(key) ?? []).flat_map(|b| b.bounds)
+    let ts = [rt] + ps
+    if ps.len() != want + 1 {
+        return Some("takes {ps.len() - 1} argument{env.plural(ps.len() - 1)} besides `self`, not {want}")
+    }
+    if (cx.param_muts.get(key) ?? []).contains(true) {
+        return Some("has a `mut` parameter")
+    }
+    if m == "eq" || m == "lt" {
+        let same = st.show(ps[0]) == st.show(ps[1])
+        let gives_bool = match st.subst.repr(s.ret) {
+            TBool => true,
+            _ => false,
+        }
+        if !(same && gives_bool) {
+            return Some("does not take another `{st.show(ps[0])}` and give a `Bool`")
+        }
+    }
+    match st.authority_of(ts) {
+        [(c, _), ..] => Some("is not pure: it holds capability `{c}`"),
+        _ => if ts.any(|t| st.subst.has_fn(t)) {
+            Some("is not pure: it takes a function")
+        } else if ts.any(|t| st.subst.has_chan(t)) {
+            Some("is not pure: it takes a channel, an `Atomic` or a `Shared`")
+        } else if bounds.any(|b| b.iface != "Ordered" && b.iface != "Key") {
+            Some("is not pure: a type parameter has an interface bound, whose methods it may call")
+        } else {
+            None
+        },
+    }
+}
+
+// The shape an operator's method has.
+fn op_shape_short(n: Str, m: Str) -> Str {
+    if m == "neg" {
+        "`fn neg(self: {n}) -> {n}`"
+    } else if m == "eq" || m == "lt" {
+        "`fn {m}(self: {n}, other: {n}) -> Bool`"
+    } else {
+        "`fn {m}(self: {n}, other: {n}) -> {n}`"
+    }
+}
+
+fn op_shape(n: Str, m: Str) -> Str {
+    let others = if m == "neg" || m == "eq" || m == "lt" { "" } else { " (the other operand and the result may have other types)" }
+    "the operator calls {op_shape_short(n, m)}{others}, which must be pure: no `mut` parameter, and nothing it takes holds a capability, a function or a channel"
+}
+
+// `a + b` on a program's own type is `a.add(b)` (section 5): the operator
+// is rewritten into the call of its method, so the backends see a method
+// call. `!=` is `!a.eq(b)`, `>=` is `!a.lt(b)`, and `>` and `<=` swap the
+// operands, `b.lt(a)` and `!b.lt(a)`, while still running `a` first:
+// unless `a` is a variable, both go in variables first, as in
+// `{ let $l = a; let $r = b; $r.lt($l) }`. `a` is already checked, with
+// type `ta`.
+fn user_bin(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, op: ast.BinOp, m: Str, a: ast.Expr, b: ast.Expr, ta: types.Ty) -> types.Ty {
+    let sp = e.span
+    match op {
+        Add | Sub | Mul | Div | Mod | Eq | Lt => {
+            st.rewrite(e, EMethod(a, m, sp, [b]))
+            op_call(mut st, cx, fx, e, op_name(op), m, a, [b], ta)
+        },
+        Ne | Ge => {
+            let c = op_node(mut st, cx, fx, op, m, a, [b], ta, sp)
+            st.rewrite(e, EUn(Not, c))
+            TBool
+        },
+        _ => {
+            // `>` and `<=`: `b.lt(a)`
+            expect(mut st, cx, fx, b, ta)
+            match env.form(st.rewrites, a) {
+                EVar(_) if op == Gt => {
+                    st.rewrite(e, EMethod(b, m, sp, [a]))
+                    op_call(mut st, cx, fx, e, op_name(op), m, b, [a], ta)
+                },
+                EVar(_) => {
+                    let c = op_node(mut st, cx, fx, op, m, b, [a], ta, sp)
+                    st.rewrite(e, EUn(Not, c))
+                    TBool
+                },
+                _ => {
+                    let l = st.node(EVar("$l"), sp)
+                    st.set_type(l, ta)
+                    let r = st.node(EVar("$r"), sp)
+                    st.set_type(r, ta)
+                    let inside = fx.push().bind("$l", env.Var { ty: ta, mutable: false, span: a.span, kind: KLet }).bind("$r", env.Var { ty: ta, mutable: false, span: b.span, kind: KLet })
+                    let c = op_node(mut st, cx, inside, op, m, r, [l], ta, sp)
+                    let tail = if op == Gt {
+                        c
+                    } else {
+                        let n = st.node(EUn(Not, c), sp)
+                        st.set_type(n, TBool)
+                        n
+                    }
+                    let bind_l = ast.Stmt { desc: SLet(false, "$l", a.span, None, a), span: sp }
+                    let bind_r = ast.Stmt { desc: SLet(false, "$r", b.span, None, b), span: sp }
+                    st.rewrite(e, EBlock(ast.Block { stmts: [bind_l, bind_r], tail: Some(tail), span: sp }))
+                    TBool
+                },
+            }
+        },
+    }
+}
+
+// A new node, the call of `m` on `recv`, checked by `op_call`.
+fn op_node(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, m: Str, recv: ast.Expr, args: List[ast.Expr], rt: types.Ty, sp: ast.Span) -> ast.Expr {
+    let c = st.node(EMethod(recv, m, sp, args), sp)
+    let t = op_call(mut st, cx, fx, c, op_name(op), m, recv, args, rt)
+    st.set_type(c, t)
+    c
+}
+
+// The call of an operator's method `m` on `recv`, of type `rt`, which `e`
+// now is: checked as the method call, once the method is shown to be one
+// an operator may call (E0118).
+fn op_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, sym: Str, m: Str, recv: ast.Expr, args: List[ast.Expr], rt: types.Ty) -> types.Ty {
+    let n = match st.subst.repr(rt) {
+        TNamed(n, _) => n,
+        _ => "",
+    }
+    match op_problem(st, cx, n + "::" + m, m, rt) {
+        Some(why) => {
+            st.report(diag.error("E0118", e.span, "operator `{sym}` on `{st.show(rt)}` calls its method `{m}`, which {why}").note(op_shape(n, m)))
+            check_args(mut st, cx, fx, args)
+            TErr
+        },
+        None => {
+            let t = check_method_value(mut st, cx, fx, e, recv, m, e.span, args, Some(rt))
+            infer_pending(mut st, cx)
+            if m == "eq" || m == "lt" {
+                TBool
+            } else {
+                t
+            }
+        },
+    }
 }
 
 fn check_closure(mut st: env.State, cx: env.Cx, fx: env.Fx, ps: List[ast.ClosureParam], body: ast.Expr, want: Option[types.Ty]) -> types.Ty {

@@ -306,6 +306,7 @@ let p = a.add(b).add(c)
 
 - `self` must be the first parameter, and its type a struct or enum declared in the program, generic or not, or one of the built-in types below (E0110).
 - A file can add methods to `Int`, `Float`, `Bool`, `Str`, `Bytes`, `List[T]`, `Map[K, V]`, `Option[T]`, `Result[T, E]` and `IoError`: `fn shout(self: Str) -> Str { self.to_upper() + "!" }` makes `"hi".shout()` work **in that file only**. Built-in types belong to no module, so this keeps two modules' helpers from clashing; such a method cannot be `pub` (E0110), and it cannot reuse the name of a built-in method (E0106). Export a plain function to share it. Methods added this way do not count toward interfaces, and capabilities, channels and arrays cannot get methods.
+- A method named for an operator, `add`, `sub`, `mul`, `div`, `rem`, `neg`, `eq` or `lt`, is also called by that operator when it has the operator's shape and is pure: `p + q` is `p.add(q)` (section 5).
 - A method is only called with a dot: `p.add(q)`, never `add(p, q)`. Its name does not clash with a plain function or with methods of other types, so `fn area(self: Circle)` and `fn area(self: Rect)` can both exist.
 - Methods take `self` by value like any parameter; to "change" a value, return the new one, or declare it `mut self`. `fn add(mut self: Buf, x: Int) { self.items.push(x) }` changes the value it is called on, which must be a `mut` place, as for `push`: `buf.add(1)`, with no marker on the receiver. The receiver counts as a `mut` argument of the call (E0214). Such a method satisfies an interface method declared `mut self`, and no other: the `mut` markers of a method and of the interface's method must be the same, `self` included (E0111, Interfaces below).
 - A method without the call is a value: `p.add` is a function that calls `add` on `p`, the same as `|q| p.add(q)`. Like a closure, it holds a copy of `p` taken when `p.add` is evaluated, so `[a, b].map(origin.add)` works and later changes to `p` do not reach it. This works for every method that can be called with a dot: user methods, `dyn` and interface-bounded methods, and built-in ones (`let say = out.print`), except `push`, `truncate`, `pop`, `remove` and methods declared `mut self`, which change their receiver (E0215). A method whose other parameters are `mut` is a value of a type that marks them: for `fn count(self: Buf, mut n: Int) -> Int`, `b.count` has type `fn(mut Int) -> Int`. (It is `p.add`, as in Go and Swift, and not `Point.add`: the value already knows its type, and `Name.x` is taken by enum variants and modules.)
@@ -597,6 +598,38 @@ The bitwise operators bind as in Go: `|` and `^` with `+`, `&` and the shifts wi
 Both operands must have the same type. The **ordered** types are the integer types, `Float`, `Float32`, `Str` and `Bytes` (byte order), `Bool` (`false` first), `()`, and lists, arrays, tuples, structs and enums whose items are ordered. Those compare item by item: lists and arrays lexicographically (a prefix comes first), tuples and structs field by field in declaration order, enums by variant in declaration order and then by payload, so `None` sorts after every `Some`. Maps, functions, capabilities, channels, `dyn` values and type parameters have no order (E0201), unless the type parameter has the bound `Ordered` or `Key` (section 4). On `Int`, `/` truncates toward zero, `%` takes the sign of the dividend, and division or remainder by zero panics. On `Float` and `Float32`, comparisons follow IEEE, so NaN is unequal to everything, and division by zero gives infinity. Inside a list, tuple, struct or enum, and in `sort()`, floats use a total order with NaN first, so sorting never misbehaves.
 
 On a `Simd[T, N]`, `+`, `-`, `*` and `/` take number lanes, `%`, `<<` and `>>` integer lanes, and `&`, `|` and `^` integer or `Bool` lanes; `-x` takes the lanes `-x` takes, and `~x` integer lanes. Each works lane by lane, giving lane `i` what the scalar operator gives lane `i` of each operand, so a division by zero in any lane panics, as for the scalar. The right operand may be a scalar of the lane type, which goes in every lane: `v * 2.0`, `bytes >> 4`. `==` and `!=` compare every lane and give one `Bool`. `<`, `<=`, `>` and `>=` are refused (E0201), because a vector has no single order: the methods `lt`, `le`, `gt` and `ge` compare lane by lane and give a `Simd[Bool, N]`, a mask (section 11).
+
+### Operators on a program's own types
+
+A struct or enum the program declares gets an operator by having the method it calls. The set is fixed, and no other symbol can be given a meaning:
+
+| Operator | Calls |
+| --- | --- |
+| `a + b`, `a - b`, `a * b`, `a / b`, `a % b` | `a.add(b)`, `a.sub(b)`, `a.mul(b)`, `a.div(b)`, `a.rem(b)` |
+| `-a` | `a.neg()` |
+| `a == b`, `a != b` | `a.eq(b)`, `!a.eq(b)` |
+| `a < b`, `a >= b` | `a.lt(b)`, `!a.lt(b)` |
+| `a > b`, `a <= b` | `b.lt(a)`, `!b.lt(a)`, with `a` still evaluated first |
+
+```
+struct Vec2 {
+    x: Float,
+    y: Float,
+}
+
+fn add(self: Vec2, o: Vec2) -> Vec2 { Vec2 { x: self.x + o.x, y: self.y + o.y } }
+fn mul(self: Vec2, k: Float) -> Vec2 { Vec2 { x: self.x * k, y: self.y * k } }
+fn neg(self: Vec2) -> Vec2 { Vec2 { x: -self.x, y: -self.y } }
+
+let p = -a + b * 2.0            // a.neg().add(b.mul(2.0))
+```
+
+- The operator is the method call, nothing more: the left operand is the receiver, so the type is known from it (`2.0 * v` is a `Float` times a `Vec2`, refused), and everything about the call (privacy, E0402; deprecation, W0003) is the method's.
+- The method has the operator's shape (E0118): `add`, `sub`, `mul`, `div` and `rem` take one value besides `self`, of any type, and give any type, so `v * 2.0` and `money / 3` can be written; `neg` takes none; `eq` and `lt` take another value of the same type and give a `Bool`.
+- The method must be **pure** (section 9), so `a + b` can never use a capability (E0118): no parameter is `mut`, nothing it takes, the operands included, holds a capability, a function, a channel, an `Atomic` or a `Shared`, and its type parameters have no bounds but `Ordered` and `Key`, whose methods it could otherwise call.
+- A type without the method has no operator: `+` on a struct with no `add` is E0201, which names the method to write. `==` and `<` are the exception, as structs and enums already compare field by field (section 5, above); a type with `eq` or `lt` compares with its own method instead, and only where it is the operand itself: `==` on a list, a tuple or a struct holding it, `sort()`, `min()`, `distinct()`, `contains()`, map keys and the bounds `Ordered` and `Key` still compare field by field. A type that wants one order everywhere writes its fields so that order is the right one, as `bigint` and `decimal` do.
+- A type parameter has no operators of this kind, even with a bound whose interface declares `add`: in `fn sum[T: Add](xs: List[T])`, write `x.add(y)`.
+- The built-in types keep their operators: a method a file adds to `Int` or `Str` (section 4) never changes what `+` does, and a `Simd`'s operators are its own (above). A refined type (section 4) has no methods, so its operators are its base's.
 
 ### Literals and constructors
 
@@ -2044,6 +2077,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0114 | a struct that contains itself by value |
 | E0115 | `return`, `?`, `break` or `continue` that would leave a `defer` body |
 | E0117 | a struct or enum that holds itself with type arguments that grow at each level (`Nested[T]` holding `Nested[List[T]]`) |
+| E0118 | an operator on a program's own type whose method has the wrong shape or is not pure (section 5) |
 | E0120 | an ambiguous name promoted from two embedded structs at the same depth |
 | E0121 | embedding something that is not a struct |
 | E0122 | a named argument that names no parameter, names one twice, comes before a positional argument, or is given to a callee without parameter names |
@@ -3592,7 +3626,7 @@ fn main(root: Root) {
 
 ### bigint
 
-Integers of any size. An `Int` wraps at 64 bits (section 3); a `BigInt` grows instead. Limen has no operators for library types and no interface that `+` goes through, so arithmetic is methods, `a.add(b)`; comparison is not. A number has exactly one representation, written so that the order of its fields is the order of the numbers, so `==`, `!=`, `<`, `sort()`, `min()`, `distinct()` and map keys all go by value, as for an `Int`: a `BigInt` is plain data, and satisfies `Ordered` and `Key`.
+Integers of any size. An `Int` wraps at 64 bits (section 3); a `BigInt` grows instead. Arithmetic is methods, `a.add(b)`, and the operators call them (section 5): `a + b * c`, `-a`, `a / b`, `a % b`. Comparison is not a method. A number has exactly one representation, written so that the order of its fields is the order of the numbers, so `==`, `!=`, `<`, `sort()`, `min()`, `distinct()` and map keys all go by value, as for an `Int`: a `BigInt` is plain data, and satisfies `Ordered` and `Key`.
 
 | Item | Meaning |
 | --- | --- |
@@ -3629,7 +3663,7 @@ Adding, subtracting, comparing, reading and writing take time in proportion to t
 
 Exact decimal numbers, for money and anything else counted in tenths and hundredths. A `Float` holds 0.1 only approximately, so `0.1 + 0.2 == 0.3` is false; a `Decimal` holds the digits themselves: an integer of any size (the unscaled number, a `bigint.BigInt`) and a scale, how many of its digits come after the point. Adding, subtracting and multiplying are exact. Dividing takes how many decimals to keep and how to round, since a quotient such as 1/3 has no end. Nothing goes through a `Float` except `from_float` and `to_float`.
 
-Arithmetic is methods, as for `bigint`: `price.mul(qty).round(2, decimal.HalfEven)`. Comparison is not. Limen compares structs field by field and has no way for a type to say otherwise, so a `Decimal` has exactly one representation for each number, written so that the order of its fields is the order of the numbers. `==`, `<`, `sort()`, `min()`, `distinct()` and map keys therefore all go by value, and `1.0 == 1.00`: equality and hashing ignore the scale a number was written with. The price is that a `Decimal` does not remember zeros at the end: `parse("1.50")` is the number 1.5, `to_str()` writes `1.5`, and `to_fixed(2)` writes `1.50`. (Keeping the written scale, as Java's `BigDecimal` does, would make `1.0 == 1.00` false and `total == decimal.from_int(10)` wrong for a total of `10.00`.)
+Arithmetic is methods, as for `bigint`, and `+`, `-`, `*` and `-x` call them (section 5): `(price * qty).round(2, decimal.HalfEven)`. `/` does not, since `div` takes how many decimals to keep and how to round (E0118): write `a.div(b, 2, decimal.HalfEven)`. Comparison is not a method. Limen compares structs field by field unless a type has `eq` and `lt` (section 5), and these would not reach a `Decimal` inside a list or a map key, so a `Decimal` has exactly one representation for each number, written so that the order of its fields is the order of the numbers. `==`, `<`, `sort()`, `min()`, `distinct()` and map keys therefore all go by value, and `1.0 == 1.00`: equality and hashing ignore the scale a number was written with. The price is that a `Decimal` does not remember zeros at the end: `parse("1.50")` is the number 1.5, `to_str()` writes `1.5`, and `to_fixed(2)` writes `1.50`. (Keeping the written scale, as Java's `BigDecimal` does, would make `1.0 == 1.00` false and `total == decimal.from_int(10)` wrong for a total of `10.00`.)
 
 | Item | Meaning |
 | --- | --- |
