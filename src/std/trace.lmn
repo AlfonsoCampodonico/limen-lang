@@ -252,13 +252,13 @@ pub struct Tracer {
     counts: fn() -> (Int, Int),
 }
 
+// How many ended spans a tracer keeps until they are sent: at least one.
+pub type Capacity = Int where 1..
+
 // The queue a tracer keeps ended spans in, and the closures over it. The
 // shared pair is the spans waiting and, after each change, the spans that
 // change took out or turned away, so a change and what it did are one step.
-fn queue(max_pending: Int) -> (fn(SpanData), fn(Int) -> List[SpanData], fn() -> (Int, Int)) {
-    if max_pending < 1 {
-        panic("trace: a tracer must keep at least one span, and `max_pending` is {max_pending}")
-    }
+fn queue(max_pending: Capacity) -> (fn(SpanData), fn(Int) -> List[SpanData], fn() -> (Int, Int)) {
     let q: Shared[(List[SpanData], List[SpanData])] = shared(([], []))
     let dropped = atomic(0)
     let keep = |d: SpanData| {
@@ -281,7 +281,7 @@ fn queue(max_pending: Int) -> (fn(SpanData), fn(Int) -> List[SpanData], fn() -> 
 // `k8s.pod.name`, ...). Its ids come from `rand`, the system's secure
 // generator, as W3C Trace Context asks. It keeps at most `max_pending`
 // ended spans until they are sent.
-pub fn tracer(clock: Clock, rand: Rand, service: Str, resource: List[Attr] = [], max_pending: Int = 2048) -> Tracer {
+pub fn tracer(clock: Clock, rand: Rand, service: Str, resource: List[Attr] = [], max_pending: Capacity = 2048) -> Tracer {
     let (keep, take_up_to, counts) = queue(max_pending)
     Tracer {
         clock,
@@ -299,7 +299,7 @@ pub fn tracer(clock: Clock, rand: Rand, service: Str, resource: List[Attr] = [],
 // A tracer for tests: its ids are counted up from 1 instead of drawn, so
 // spans come out the same every run, and every trace is sampled. Tests get
 // no Rand; a program should use `tracer`.
-pub fn testing(clock: Clock, service: Str = "test", max_pending: Int = 2048) -> Tracer {
+pub fn testing(clock: Clock, service: Str = "test", max_pending: Capacity = 2048) -> Tracer {
     let (keep, take_up_to, counts) = queue(max_pending)
     let next = atomic(0)
     Tracer {

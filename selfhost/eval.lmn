@@ -479,7 +479,7 @@ fn atom(env: Map[Int, eval_value.Value], a: ir.Atom) -> eval_value.Value {
 // writes, little-endian, as natively.
 fn bytes_args(env: Map[Int, eval_value.Value], n: Str, xs: List[ir.Atom]) -> List[eval_value.Value] {
     let vs = atoms(env, xs)
-    if n != "put_simd" {
+    if n != "put_simd" || xs.is_empty() {
         return vs
     }
     match ir.atom_ty(xs[xs.len() - 1]) {

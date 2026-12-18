@@ -17,6 +17,12 @@ let iface_mut_self : (string, unit) Hashtbl.t = Hashtbl.create 8
 
 let iface_takes_mut_self i m = Hashtbl.mem iface_mut_self (i ^ "::" ^ m)
 
+(* The interfaces whose contracts (SPEC 4) read `self`, so call the
+   methods of the value they are checked on: a type that holds a
+   capability, a function or a channel cannot be used for one (E0142),
+   since its methods could then act on the world from a check. *)
+let iface_self_contracts : (string, unit) Hashtbl.t = Hashtbl.create 8
+
 (* A function type's parameters without their `mut` marks, and the marks. *)
 let unmut ps = List.map (fun p -> match repr p with TMut t -> t | _ -> p) ps
 let mut_flags ps = List.map (fun p -> match repr p with TMut _ -> true | _ -> false) ps
@@ -61,6 +67,19 @@ let range_words (r : Ast.refine) =
    the span of `m`: that interface and its arguments. Lowering calls the
    default, `I$m`, for a type without a method `m` of its own. *)
 let default_calls : (Span.t, string * ty list) Hashtbl.t = Hashtbl.create 8
+
+(* The calls through an interface bound or a `dyn` value of a method the
+   interface gives contracts (SPEC 4), by the span of the method's name:
+   the interface and its arguments. Lowering calls the method's
+   `I$m$via` (Modules.expand_table) there, which checks them. *)
+let iface_calls : (Span.t, string * ty list) Hashtbl.t = Hashtbl.create 8
+
+let via_of i m = i ^ "$" ^ m ^ "$via"
+
+(* Inside `I$m$via` and its parts the method is called as it is. *)
+let in_via name =
+  let rec go i = i + 4 <= String.length name && (String.sub name i 4 = "$via" || go (i + 1)) in
+  go 0
 
 (* The function that is interface [i]'s default method [m], if it has one. *)
 let default_of i m = i ^ "$" ^ m
@@ -743,6 +762,12 @@ let uses_here : (Span.t * string * (string * ty) list) list ref = ref []
 let compares_direct : (string, string list) Hashtbl.t = Hashtbl.create 16
 let generic_uses : (string * Span.t * string * (string * ty) list) list ref = ref []
 
+(* A use whose name starts with this is `x.m(...)` on a value of a bounded
+   type parameter, `"?m"`, with the receiver's type as `self`: the method
+   that runs is chosen by the type argument, so E0118 links it to each
+   method `m` whose receiver could be that type. *)
+let dispatch_mark = "?"
+
 (* How the function being checked uses its parameters of function type:
    called, passed on to a function at a parameter (`passes`), or anything
    else (`escaped`: stored, returned, captured by a closure, sent). *)
@@ -818,6 +843,7 @@ let used_methods : (string, unit) Hashtbl.t = Hashtbl.create 16
    them when it does not check the body again. *)
 let methods_here : string list ref = ref []
 let defaults_here : (Span.t * (string * ty list)) list ref = ref []
+let ifaces_here : (Span.t * (string * ty list)) list ref = ref []
 
 (* Methods by `Type::name`: whether they are `pub`, and the file (module)
    that defines them. A private method can only be called from its own file. *)
@@ -2212,7 +2238,7 @@ and expect_plain ctx f e want =
       (* a value of the base becomes a refined one only through its check *)
       err ctx "E0201" e.espan
         (sprintf "expected `%s`, found `%s`" (show want) (show t))
-        ~notes:[ sprintf "check it with `%s.from(v)`, which gives a `Result[%s, Str]`" (short n) (short n) ]
+        ~notes:[ sprintf "check it with `%s.from(v)`, which gives a `Result[%s, Str]`" (show want) (show want) ]
     (* a refined value goes where its base is expected: a `Port` is an `Int` *)
     | _ -> unify_at ctx e.espan want (widened t want))
 
@@ -2975,6 +3001,14 @@ and check_method_value ?rt ctx f e recv name nsp args =
          Hashtbl.replace default_calls nsp (b, bargs);
          defaults_here := (nsp, (b, bargs)) :: !defaults_here
        | _ -> ());
+      (match List.find_opt (fun (bi, _) -> bi = b) bs with
+       | Some (_, bargs) when Hashtbl.mem ctx.fns (via_of b name) && not (in_via !cur_fn) ->
+         Hashtbl.replace iface_calls nsp (b, bargs);
+         ifaces_here := (nsp, (b, bargs)) :: !ifaces_here
+       | _ -> ());
+      (* which method runs is known only once `T` is: E0118 links this
+         call to every method of that name (see [dispatch_mark]) *)
+      (match rt with TParam _ -> uses_here := (nsp, dispatch_mark ^ name, [ ("self", rt) ]) :: !uses_here | _ -> ());
       let names = Option.to_result ~none:"" (Hashtbl.find_opt param_names (b ^ "::" ^ name)) in
       (* `mut self`: the receiver is a place the caller may change *)
       mut_receiver_if ctx f (iface_takes_mut_self b name) recv;
@@ -4698,7 +4732,28 @@ let check_pending ctx =
               let shown = match fn_via t with Some p -> sprintf "`%s` (it holds a function through `%s`)" (show (repr t)) p | None -> sprintf "`%s`" (show u) in
               sprintf "%s cannot be a map key: keys are Int, Str, Bytes, Bool, and tuples, structs and enums of them" shown)
             (unkeyable ctx t)
-        | _ -> satisfies ctx ~file:sp.file t b
+        | _ -> (
+          match satisfies ctx ~file:sp.file t b with
+          | None when Hashtbl.mem iface_self_contracts i -> (
+            (* its contracts call the value's methods, which must only compute *)
+            let t = repr t in
+            let what =
+              match held t with
+              | Some h -> Some h
+              | None ->
+                if has_fn t then Some (sprintf "`%s` holds a function" (show t))
+                else if has_chan t then Some (sprintf "`%s` holds a channel, `Atomic` or `Shared`" (show t))
+                else None
+            in
+            match what with
+            | Some h ->
+              Hashtbl.replace reported_bounds key ();
+              err ctx "E0142" sp
+                (sprintf "`%s` cannot be used for `%s`, required of `%s`: %s, and the interface's contracts call its methods" (show t) (show_bound b) g h)
+                ~notes:[ "a contract only computes, so the value it reads holds no capability, function or channel" ];
+              None
+            | None -> None)
+          | why -> why)
       in
       match why with
       | None -> ()
@@ -5103,56 +5158,154 @@ let refuse_compared_params ctx =
    finish. As for types (E0117), each type parameter of a function is a
    node; a use of generic `g` in `f`'s body that gives `g`'s parameter `h`
    a type argument mentioning `f`'s parameter `p` links `(f, p)` to
-   `(g, h)`, a link that grows when the argument is not `p` alone. A
-   growing link on a cycle is the error, reported once per function, at
-   the first such use. *)
+   `(g, h)`, weighed by how deep `p` sits in the argument: 0 for `p`
+   itself, 1 for `List[p]`, and so on.
+
+   A method call on a value of a bounded type parameter, `w.walk()` with
+   `w: W`, runs the `walk` of whatever type `W` stands for, so it links
+   `(f, W)` to each method `walk` whose receiver could be that type, and
+   such a link can shrink: `fn walk[T](self: Box[T])` takes `T` from
+   inside `W` (`W` = `Box[T]`), weight -1. A cycle whose weights add up to
+   more than 0 makes each round bigger than the last, without end: `go[W]`
+   calling `w.walk()`, whose `walk` on `Box[T]` calls `go(Box { v: self })`
+   (-1, then +2). One that adds up to 0 or less comes back to types already
+   made (`go(self)`: -1, +1). The error is reported once per function, at
+   the first link that grows on such a cycle. *)
+
+(* A type as a constructor and its parts, to walk two types side by side. *)
+let type_parts t =
+  match repr t with
+  | TList a -> ("List", [ a ])
+  | TChan a -> ("Chan", [ a ])
+  | TGroup a -> ("Group", [ a ])
+  | TArray (a, n) -> ("Array", [ a; n ])
+  | TSimd (a, n) -> ("Simd", [ a; n ])
+  | TMap (k, v) -> ("Map", [ k; v ])
+  | TFn (ps, r) -> (sprintf "fn%d" (List.length ps), ps @ [ r ])
+  | TMut a -> ("mut", [ a ])
+  | TNamed (n, xs) -> (n, xs)
+  | TDyn (i, xs) -> ("dyn " ^ i, xs)
+  | t -> (show t, [])
+
+(* How deep each `TParam p` sits in a type: 0 for the type itself. *)
+let rec param_depths p t =
+  match repr t with
+  | TParam q -> if q = p then [ 0 ] else []
+  | t -> List.concat_map (fun x -> List.map succ (param_depths p x)) (snd (type_parts t))
+
+(* The links a method with receiver type [s] (its own parameters) makes
+   from a call whose receiver has type [r] (the caller's): `(h, p, w)` for
+   each parameter `h` of the method that the caller's parameter `p` gives
+   a type to, `w` levels deeper (less than 0: `h` is a part of `p`). None
+   when no type matches both. *)
+let rec receiver_links s r =
+  match (repr s, repr r) with
+  | TParam h, r -> Some (List.concat_map (fun p -> List.map (fun d -> (h, p, d)) (param_depths p r)) (params_in [] r))
+  | s, TParam p -> Some (List.concat_map (fun h -> List.map (fun d -> (h, p, -d)) (param_depths h s)) (params_in [] s))
+  | s, r ->
+    let (a, xs), (b, ys) = (type_parts s, type_parts r) in
+    if a <> b || List.length xs <> List.length ys then None
+    else
+      List.fold_left2
+        (fun acc x y -> match (acc, receiver_links x y) with Some l, Some m -> Some (l @ m) | _ -> None)
+        (Some []) xs ys
+
 let check_growing_calls ctx =
   let uses = List.rev !generic_uses in
-  let links = Hashtbl.create 64 in
-  let growing =
+  let mlen = String.length dispatch_mark in
+  let methods_named m =
+    Hashtbl.fold
+      (fun k (s : fsig) acc ->
+        if String.ends_with ~suffix:("::" ^ m) k && s.gen <> [] then match s.ps with self :: _ -> (k, self) :: acc | [] -> acc else acc)
+      ctx.fns []
+    |> List.sort compare
+  in
+  (* (from, to, weight, where, the argument) *)
+  let edges =
     List.concat_map
       (fun (caller, sp, g, env) ->
-        List.concat_map
-          (fun (h, arg) ->
-            List.map
-              (fun p ->
-                let grows = match repr arg with TParam q -> q <> p | _ -> true in
-                Hashtbl.add links (caller, p) (g, h);
-                ((caller, p), (g, h), grows, sp, arg))
-              (params_in [] arg))
-          env)
+        if String.length g > mlen && String.sub g 0 mlen = dispatch_mark then
+          match env with
+          | [ (_, r) ] ->
+            List.concat_map
+              (fun (k, self) ->
+                match receiver_links self r with
+                | Some l -> List.map (fun (h, p, w) -> ((caller, p), (k, h), w, sp, r)) l
+                | None -> [])
+              (methods_named (String.sub g mlen (String.length g - mlen)))
+          | _ -> []
+        else
+          List.concat_map
+            (fun (h, arg) ->
+              List.map
+                (fun p -> ((caller, p), (g, h), List.fold_left max 0 (param_depths p arg), sp, arg))
+                (params_in [] arg))
+            env)
       uses
-    |> List.filter (fun (_, _, grows, _, _) -> grows)
   in
-  let reaches a b =
+  let out = Hashtbl.create 64 and into = Hashtbl.create 64 in
+  List.iter (fun (a, b, w, _, _) -> Hashtbl.add out a (b, w); Hashtbl.add into b a) edges;
+  let closure next a =
     let seen = Hashtbl.create 16 in
     let rec go = function
-      | [] -> false
-      | x :: _ when x = b -> true
+      | [] -> ()
       | x :: rest when Hashtbl.mem seen x -> go rest
       | x :: rest ->
         Hashtbl.replace seen x ();
-        go (Hashtbl.find_all links x @ rest)
+        go (next x @ rest)
     in
-    go [ a ]
+    go [ a ];
+    seen
+  in
+  (* whether the cycles through [a] can add up to more than 0: longest
+     paths among the nodes that both reach [a] and are reached from it,
+     still growing after one round per node *)
+  let grows_forever a =
+    let fwd = closure (fun x -> List.map fst (Hashtbl.find_all out x)) a in
+    let back = closure (Hashtbl.find_all into) a in
+    let scc = Hashtbl.fold (fun x () acc -> if Hashtbl.mem back x then x :: acc else acc) fwd [] in
+    let inside = List.filter (fun (x, y, _, _, _) -> Hashtbl.mem fwd x && Hashtbl.mem back x && Hashtbl.mem fwd y && Hashtbl.mem back y) edges in
+    let dist = Hashtbl.create 16 in
+    List.iter (fun x -> Hashtbl.replace dist x 0) scc;
+    let relax () =
+      List.fold_left
+        (fun changed (x, y, w, _, _) ->
+          let d = Hashtbl.find dist x + w in
+          if d > Hashtbl.find dist y then (Hashtbl.replace dist y d; true) else changed)
+        false inside
+    in
+    let rec rounds n = if n = 0 then relax () else relax () && rounds (n - 1) in
+    rounds (List.length scc)
   in
   let name n =
+    let n = if String.length n > mlen && String.sub n 0 mlen = dispatch_mark then String.sub n mlen (String.length n - mlen) else n in
     match Interp_util.find_sub n "::" 0 with
     | Some i -> short (String.sub n 0 i) ^ "." ^ String.sub n (i + 2) (String.length n - i - 2)
     | None -> short n
   in
   let reported = Hashtbl.create 8 in
+  let checked = Hashtbl.create 8 in
   List.iter
-    (fun (((caller, _) as from), ((g, h) as to_), _, sp, arg) ->
-      if (not (Hashtbl.mem reported caller)) && reaches to_ from then begin
-        Hashtbl.replace reported caller ();
-        let again = if g = caller then "" else sprintf ", which calls `%s` again" (name caller) in
-        err ctx "E0118" sp
-          (sprintf "`%s` calls itself with type arguments that grow: it calls `%s` with `%s` = `%s`%s" (name caller) (name g) h (show arg) again)
-          ~notes:
-            [ "a generic function is compiled once for each list of type arguments it is called with, so each level would be a new copy, without end; call it with its own type parameters, or with fixed ones" ]
+    (fun (((caller, _) as from), (g, h), w, sp, arg) ->
+      if w > 0 && not (Hashtbl.mem reported caller) then begin
+        let forever =
+          match Hashtbl.find_opt checked from with
+          | Some b -> b
+          | None ->
+            let b = grows_forever from in
+            Hashtbl.replace checked from b;
+            b
+        in
+        if forever && Hashtbl.mem (closure (fun x -> List.map fst (Hashtbl.find_all out x)) (g, h)) from then begin
+          Hashtbl.replace reported caller ();
+          let again = if g = caller then "" else sprintf ", which calls `%s` again" (name caller) in
+          err ctx "E0118" sp
+            (sprintf "`%s` calls itself with type arguments that grow: it calls `%s` with `%s` = `%s`%s" (name caller) (name g) h (show arg) again)
+            ~notes:
+              [ "a generic function is compiled once for each list of type arguments it is called with, so each level would be a new copy, without end; call it with its own type parameters, or with fixed ones" ]
+        end
       end)
-    growing
+    edges
 
 (* What checking one function's body did beyond its own tree: its
    diagnostics and the program-wide tables it wrote, so that incremental
@@ -5165,6 +5318,7 @@ type effects = {
   x_uses : (string * Span.t * string * (string * ty) list) list; (* newest first *)
   x_methods : string list;
   x_defaults : (Span.t * (string * ty list)) list;
+  x_ifaces : (Span.t * (string * ty list)) list;
 }
 
 (* A refined type's base: an integer type, or `Str`. *)
@@ -5266,7 +5420,9 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
   Hashtbl.reset refines;
   Hashtbl.reset Types.refined;
   Hashtbl.reset default_calls;
+  Hashtbl.reset iface_calls;
   Hashtbl.reset iface_mut_self;
+  Hashtbl.reset iface_self_contracts;
   List.iter (fun b -> Hashtbl.replace ifaces b []) builtin_bounds;
   Hashtbl.reset fn_bounds;
   Hashtbl.reset fn_cur_bounds;
@@ -5350,6 +5506,11 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
           Hashtbl.replace ifaces i.if_name [];
           Hashtbl.replace iface_gen i.if_name i.if_gen
         end
+      | IFn d when in_via d.fn_name && (String.ends_with ~suffix:"$requires" d.fn_name || String.ends_with ~suffix:"$ensures" d.fn_name) ->
+        (* `I$m$via$requires`: does a condition read `self`? *)
+        let rec reads (e : expr) = (match e.edesc with EVar "self" -> true | _ -> false) || List.exists reads (expr_kids e) in
+        if List.exists reads (block_kids d.fn_body) then
+          Hashtbl.replace iface_self_contracts (String.sub d.fn_name 0 (String.index d.fn_name '$')) ()
       | IFn _ | IType _ -> ())
     items;
   (* 1b. bounds on the type parameters of structs and enums, before the
@@ -5734,7 +5895,8 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
     Option.iter (Hashtbl.replace compares_direct d.fn_name) x.x_compares;
     generic_uses := x.x_uses @ !generic_uses;
     List.iter (fun m -> Hashtbl.replace used_methods m ()) x.x_methods;
-    List.iter (fun (sp, c) -> Hashtbl.replace default_calls sp c) x.x_defaults
+    List.iter (fun (sp, c) -> Hashtbl.replace default_calls sp c) x.x_defaults;
+    List.iter (fun (sp, c) -> Hashtbl.replace iface_calls sp c) x.x_ifaces
   in
   let rec first n l = if n <= 0 then [] else match l with x :: r -> x :: first (n - 1) r | [] -> [] in
   let check_user (d : fn_decl) s =
@@ -5744,6 +5906,7 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
       let diags = List.length ctx.diags and uses = List.length !generic_uses in
       methods_here := [];
       defaults_here := [];
+      ifaces_here := [];
       let compares = Hashtbl.find_opt compares_direct d.fn_name in
       check_one d s;
       record d
@@ -5755,7 +5918,8 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
              | c, _ -> c);
           x_uses = first (List.length !generic_uses - uses) !generic_uses;
           x_methods = !methods_here;
-          x_defaults = !defaults_here }
+          x_defaults = !defaults_here;
+          x_ifaces = !ifaces_here }
   in
   List.iter (fun (d, s) -> if d.fn_foreign = None && not (builtin d) then check_user d s) sigs;
   (* the built-in methods written in Limen that were called, and those they call *)

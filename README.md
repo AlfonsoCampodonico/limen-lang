@@ -1,11 +1,36 @@
 # Limen
 
-Limen is a small compiled language where code can only do what it was handed.
+**Code an AI writes can only do what you hand it.**
 
-There is no global `print`, `open` or `http.get`. A program starts with one
-value, `root`, which holds everything it was granted, and passes narrower
-pieces of it to the functions that need them. So a function's signature tells
-you everything it can do, and the compiler checks it.
+[![CI](https://github.com/AlfonsoCampodonico/limen-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/AlfonsoCampodonico/limen-lang/actions/workflows/ci.yml)
+[![License: MIT or Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue)](#license)
+[![The Limen Book](https://img.shields.io/badge/docs-the%20Limen%20Book-orange)](https://book.limen-lang.org)
+
+Limen is a compiled language with no global `print`, `open` or `http.get`.
+A function can only touch the files, network, clock or output it was passed,
+so its signature is the full list of what it can do, and the compiler holds
+it to that. That goes for your code, for every dependency, and for the code
+an agent wrote while you weren't looking.
+
+<p align="center"><img src="docs/demo/demo.svg" alt="limen run prints 8 words; limen caps lists what each function can reach; limen check refuses a dependency that takes the network without being granted it" width="820"></p>
+
+## Try it
+
+```bash
+curl -fsSL https://limen-lang.org/install | sh
+limen new hello && limen run hello/main.lmn
+```
+
+macOS on Apple silicon (through Homebrew when you have it) and Linux on x86-64
+and arm64 (a `.deb` on Debian 12+ and Ubuntu 22.04+). Limen compiles through
+C, so you also need a C compiler. Or skip installing and use the
+[playground](https://book.limen-lang.org/play), which runs the compiler in your
+browser.
+
+## How it works
+
+A program starts with one value, `root`, holding everything it was granted,
+and passes narrower pieces of it to the functions that need them.
 
 ```limen
 fn main(root: Root) -> Result[(), IoError] {
@@ -41,45 +66,77 @@ count_words  pure
 report       Stdout
 ```
 
-## Install
+Three things follow from that:
 
-```bash
-curl -fsSL https://limen-lang.org/install | sh
-```
+- **A function can't reach what it wasn't given.** `count_words` above has no
+  way to open a socket: there is no `root` in scope and no global to call.
+  For it to phone home, its signature has to change to take a `Net`, and
+  every caller has to hand one over. That shows up in review.
+- **Dependencies declare what they may receive.** Each one in `limen.toml`
+  lists its capabilities, and a package that takes more doesn't build:
 
-That's macOS on Apple silicon (through Homebrew when you have it) and Linux on
-x86-64 and arm64 (a `.deb` on Debian 12+ and Ubuntu 22.04+). Limen compiles
-programs through C, so you also need a C compiler.
+  ```console
+  $ limen check main.lmn
+  error[E0320]: dependency `summarize` uses capability `Net`, which limen.toml does not grant it
+    --> ./limen.toml:5:1
+     |
+   5 | summarize = { path = "../summarize", caps = [] }
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = note: `summarize.summarize` takes `Net` (./../summarize/summarize.lmn:1)
+    = note: to allow it, add "net" to its caps
+  ```
+
+- **Grants narrow and stack.** `fs.under("data").read_only()`,
+  `net.only("api.example.com")`, revocable handles, and an operating-system
+  sandbox built from the same grants, so C code called through the foreign
+  function interface stays inside them too.
 
 ## Learn it
 
-- [The Limen Book](https://book.limen-lang.org): the language, one chapter at a
-  time, every example run by the real compiler.
-- The playground beside the book runs Limen in your browser: the
-  self-hosted compiler built to WebAssembly checks the program and
-  `limen eval` runs it, with nothing sent to a server.
-- [SPEC.md](SPEC.md): the full reference, written so that a person
-  or a model can learn the whole language from it.
+- [The Limen Book](https://book.limen-lang.org) teaches the language a chapter
+  at a time, with every example run by the real compiler.
+- [SPEC.md](SPEC.md) is the full reference, written so that a person or a
+  model can learn the whole language from it.
+- [`examples/`](examples) has programs to read, from `hello.lmn` to a
+  Kubernetes operator with leader election (`site_operator.lmn`).
 
-## What's in the box
+## What else is in it
 
-- **Capabilities all the way down.** Narrow them before you pass them on
-  (`fs.under("data").read_only()`, `net.only("api.example.com")`), revoke them,
-  and list what every function can reach with `limen caps`.
-- **Dependencies you can trust.** Each one in `limen.toml` lists the
-  capabilities it may receive, and the compiler checks every function it
-  exports against that list.
-- **Native code through C.** Single-threaded it runs level with C on the
-  benchmarks in `bench/` (fib 0.93x, a filter/map/fold pipeline 0.99x, a
-  sieve 1.01x, measured on an Apple silicon Mac). `limen run` keeps the
-  development build, so running an unchanged program again starts at once.
-- **Structured concurrency.** Tasks live inside a `group` and never outlive it.
-  Deadlines cancel what's left, panics come back to the caller, and channels,
-  atomics and shared values are safe by construction.
-- **A sandbox underneath.** Every program also runs in an operating-system
-  sandbox built from the same grants, so C code stays inside them too.
-- **Written in itself.** `selfhost/` is a Limen compiler in Limen. It builds
-  itself to the same C as the original compiler, byte for byte.
+**Fast native code.** Single-threaded, Limen runs level with C on the
+benchmarks in `bench/`. Small programs build faster than Go or Rust from
+cold, because only the parts of the standard library a program uses get
+compiled ([bench/suite](bench/suite/RESULTS.md) has the numbers, including
+where Go is still ahead).
+
+**Types that catch more.**
+
+- Refined types: `type Port = Int where 1..=65535`,
+  `type Label = Str where len 1..=63, matches "[a-z0-9-]+"`, checked at
+  compile time for literals and when decoding JSON, YAML and TOML.
+- Contracts: `requires` and `ensures` on functions.
+- Tagged strings: `sql"... where id = {id}"` makes a parameterized query and
+  `html"<p>{name}</p>"` escapes, so injection can't be written by accident.
+- `@derive(eq, ord, show, default, shape)`, operators on your own types
+  (`a + b` is `a.add(b)`), generators with `yield` and lazy iterators, and
+  `Simd[T, N]` vectors.
+
+**Structured concurrency.** Tasks live inside a `group` and never outlive it.
+Deadlines cancel what's left, panics come back to the caller, and channels,
+atomics and shared values are safe by construction.
+
+**Batteries for services.** HTTP/1 and HTTP/2, gRPC, WebSockets, Postgres,
+Redis and SQL, JSON, YAML, TOML and protobuf, logs, metrics and traces over
+OTLP, and a `kube` client with watches, work queues and leader election.
+`limen gen` writes typed Limen from an OpenAPI description or a Kubernetes
+CRD, with an HTTP client if you ask for one.
+
+**Tooling.** One `limen` command builds, runs, tests (including property
+tests and examples in doc comments), formats, lints, documents and serves a
+language server. `limen check` and `limen test` with no file cover the whole
+project.
+
+**Written in itself.** `selfhost/` is a Limen compiler in Limen that builds
+itself to the same C as the original compiler, byte for byte.
 
 ## Build from source
 
@@ -90,40 +147,12 @@ dune build
 dune exec ./test/test_limen.exe
 ```
 
-The tests run every program natively under AddressSanitizer, and through
-`limen eval` where it can run them, and the concurrent ones under ThreadSanitizer too.
-`sh selfhost/check.sh` compares the two compilers at every stage, and
-`sh selfhost/bootstrap.sh` builds the self-hosted compiler with itself.
-`dev/linux/run.sh` runs the whole suite in a Linux container.
-
-## Release
-
-Tag the release commit, check the tag out, and write the notes to
-`dist-release/notes-VERSION.md`. Then:
-
-```bash
-dev/release/release.sh --dry-run 0.9.0
-dev/release/release.sh 0.9.0
-```
-
-It builds the Linux `.deb`s and tarballs (Docker), the macOS tarball and
-the playground's wasm into `dist-release/`, writes one `SHA256SUMS` over
-them and signs it (`SHA256SUMS.asc`), checks that the macOS binary runs and
-builds a program, creates the GitHub release on the Homebrew tap, pushes
-the formula bump and adds the `.deb`s to the signed apt repository
-(`dev/release/apt.sh`). `--dry-run` stops before uploading or pushing and
-shows the formula change. It needs Docker running, `gh` signed in,
-Homebrew's `openssl@3`, the wasm toolchain (`dev/wasm/build.sh`), and the
-signing key in your GnuPG keyring with its fingerprint in `LIMEN_APT_KEY`.
-
-The key is made once, with `dev/release/apt-key.sh`, which prints how to
-back it up and when to extend it. The apt repository is
-[limen-apt](https://github.com/AlfonsoCampodonico/limen-apt), served by
-GitHub Pages; each release replaces its one commit. `dev/release/linux.sh`, `macos.sh` and
-`wasm.sh` still build one platform each. The book's release page and
-playground are updated by hand.
-
-## Layout
+The tests run every program natively under AddressSanitizer (the concurrent
+ones under ThreadSanitizer too) and through `limen eval` where they can.
+`sh selfhost/check.sh` compares the two compilers at every stage,
+`sh selfhost/bootstrap.sh` builds the self-hosted compiler with itself, and
+`dev/linux/run.sh` runs the whole suite in a Linux container. Releasing is
+described in [dev/release/README.md](dev/release/README.md).
 
 | Path | What's there |
 | --- | --- |
@@ -133,14 +162,14 @@ playground are updated by hand.
 | `editors/vscode/` | highlighting and the language server for VS Code |
 | `examples/`, `bench/` | programs to read, and the benchmarks |
 
-What's still missing is in [ROADMAP.md](ROADMAP.md).
+What's still missing is in [ROADMAP.md](ROADMAP.md). Issues and pull requests
+are welcome, and if the idea is interesting to you, a star helps other people
+find it.
 
-## Licence
+## License
 
 Limen is licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE)
 or the [MIT license](LICENSE-MIT), at your option. That covers the runtime and
-the standard library too, which end up inside every program Limen builds, so
-your programs are yours to license however you like.
-
-Unless you say otherwise, any contribution you submit for inclusion in Limen is
-licensed the same way, with no additional terms.
+standard library too, which end up inside every program Limen builds, so your
+programs are yours to license however you like. Unless you say otherwise, any
+contribution you submit is licensed the same way, with no additional terms.

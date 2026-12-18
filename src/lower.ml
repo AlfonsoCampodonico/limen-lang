@@ -714,19 +714,69 @@ and lower_call f e callee args ty =
     (* a callback is a top-level function (the checker made sure): C calls
        its compiled code through a wrapper, so it is not lowered as a value *)
     let kinds = (if cs.trusted then [] else [ Ffi.Unit ]) @ List.filter_map (fun (p : Ffi.param) -> if p.out then None else Some p.cty) cs.params in
-    let xs, cbs, _ =
+    let xs, cbs, _, given =
       List.fold_left2
-        (fun (xs, cbs, rest) (a : expr) k ->
+        (fun (xs, cbs, rest, given) (a : expr) k ->
           let rest = List.tl rest in
           match (k, a.edesc) with
           | Ffi.Fn (ps, _), EVar m ->
             let d = Hashtbl.find f.g.fns m in
-            (xs, cbs @ [ (instance f.g m [], m, d.fn_span, List.length d.fn_params > List.length ps) ], rest)
-          | _, EMut p -> (xs @ [ mut_arg f p ], cbs, rest)
-          | _ -> (xs @ [ I.ByValue (lower_arg f a rest) ], cbs, rest))
-        ([], [], args) args kinds
+            (xs, cbs @ [ (instance f.g m [], m, d.fn_span, List.length d.fn_params > List.length ps) ], rest, given @ [ (a, None) ])
+          | _, EMut p -> let x = mut_arg f p in (xs @ [ x ], cbs, rest, given @ [ (a, Some x) ])
+          | _ -> let x = I.ByValue (lower_arg f a rest) in (xs @ [ x ], cbs, rest, given @ [ (a, Some x) ]))
+        ([], [], args, []) args kinds
     in
-    tmp f ty (I.CallC (cs, xs, cbs, e.espan))
+    let rd = Hashtbl.find_opt f.g.fns (n ^ "$requires") and ed = Hashtbl.find_opt f.g.fns (n ^ "$ensures") in
+    if rd = None && ed = None then tmp f ty (I.CallC (cs, xs, cbs, e.espan))
+    else begin
+      (* its contracts (Modules.contracts): `n$requires` on what the call
+         passes, before it, reported here; `n$ensures` on that and the
+         result after it, reported at the declaration. A `mut` place is
+         read before the call and after it. Each takes the declared
+         parameters but the `Out`s and callbacks, which the call passes
+         in order after the `Foreign` *)
+      let decl = Hashtbl.find f.g.fns n in
+      let passed = List.filter (fun (p : param) -> match p.prm_ty.tdesc with TyName ("Out", _) -> false | _ -> true) decl.fn_params in
+      let given = if cs.trusted then given else List.tl given in
+      let kept = List.filter_map (fun ((p : param), (a, x)) -> Option.map (fun x -> (p, (a, x))) x) (List.combine passed given) in
+      let read (a : expr) x =
+        match (a.edesc, x) with
+        | EMut _, I.ByPlace (v, []) -> tmp f v.ty (I.Atom (I.V v))
+        | EMut p, I.ByPlace (v, steps) -> tmp f (tyof f p) (I.Get (I.V v, v.ty, steps))
+        | _, I.ByValue x -> x
+        | _, I.ByPlace (v, _) -> I.V v
+      in
+      let values () = List.map (fun (_, (a, x)) -> read a x) kept in
+      let check helper extra sp =
+        let vs = values () in
+        let c = instance f.g (n ^ helper) [] in
+        let m = tmp f TStr (I.Call (c, vs @ extra)) in
+        let bad = tmp f TBool (I.Bin (Ne, TStr, m, I.AStr "", sp)) in
+        let fail, _, _ = in_block f (fun () -> ignore (tmp f TUnit (I.Panic (m, sp))); f.dead <- true) in
+        emit f (I.If (bad, fail, []))
+      in
+      (match rd with
+       | Some rd ->
+         let env = List.map (fun ((p : param), (a, _)) -> (p.prm_name, match a.edesc with EMut x -> x | _ -> a)) kept in
+         if not (List.for_all (holds f.facts env) (requires_conds rd)) then check "$requires" [] e.espan
+       | None -> ());
+      (* `old(e)`'s values: the `mut` places, before the call *)
+      let olds =
+        match ed with
+        | Some ed ->
+          List.filter_map
+            (fun (q : param) ->
+              if String.starts_with ~prefix:"old$" q.prm_name then
+                let name = String.sub q.prm_name 4 (String.length q.prm_name - 4) in
+                List.find_map (fun ((p : param), (a, x)) -> if p.prm_name = name then Some (read a x) else None) kept
+              else None)
+            ed.fn_params
+        | None -> []
+      in
+      let r = tmp f ty (I.CallC (cs, xs, cbs, e.espan)) in
+      if ed <> None then check "$ensures" (r :: olds) decl.fn_span;
+      r
+    end
   | EVar n when not_local f n && Hashtbl.mem f.g.fns n ->
     checked_call f n (List.map (fun (k, t) -> (k, zonk f.genv t)) callee.einst) args e.espan ty
   | EVar n when not_local f n && Hashtbl.mem f.g.ctors n ->
@@ -1222,6 +1272,17 @@ and derive_targs d act =
 and lower_method f e recv name args ty =
   let rt = tyof f recv in
   match rt with
+  | _ when (match e.edesc with EMethod (_, _, nsp, _) -> Hashtbl.mem Check.iface_calls nsp | _ -> false) ->
+    (* through an interface whose method has contracts: a call of its
+       `I$m$via` (Modules.expand_table), which checks them around the
+       method, the `requires` here at the call. A `mut self` receiver is
+       already the `mut` place the checker made it. *)
+    let nsp = match e.edesc with EMethod (_, _, nsp, _) -> nsp | _ -> assert false in
+    let i, bargs = Hashtbl.find Check.iface_calls nsp in
+    let gen = Option.value ~default:[] (Hashtbl.find_opt Check.iface_gen i) in
+    let bargs = List.map (zonk f.genv) bargs in
+    let targs = ("Self", rt) :: (if List.length gen = List.length bargs then List.combine gen bargs else []) in
+    checked_call f (Check.via_of i name) targs (recv :: args) e.espan ty
   | TDyn (i, targs) ->
     (* through the vtable *)
     let ms = Check.iface_methods (i, targs) in

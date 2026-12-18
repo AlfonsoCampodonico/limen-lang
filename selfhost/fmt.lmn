@@ -1290,9 +1290,22 @@ fn grows(mut self: F, at: Option[ast.Span], single: Bool, prev: Int) -> Int {
     }
 }
 
+// The end of the last of a method's contracts, or `hi`.
+fn contracts_hi(cs: List[(Bool, ast.Expr)], hi: Int) -> Int {
+    cs.fold(hi, |h, c| h.max(c.1.span.hi))
+}
+
+fn method_contracts(i: ast.IfaceDecl, m: Str) -> List[(Bool, ast.Expr)] {
+    match i.contracts.find(|c| c.0 == m) {
+        Some(c) => c.1,
+        None => [],
+    }
+}
+
 fn iface_last_hi(i: ast.IfaceDecl) -> Int {
     match i.methods.last() {
         Some(m) if ast.default_body(i, m.name).is_some() => ast.default_body(i, m.name).map(|b| b.span.hi) ?? 0,
+        Some(m) if !method_contracts(i, m.name).is_empty() => contracts_hi(method_contracts(i, m.name), 0),
         Some(m) => match m.ret {
             Some(t) => t.span.hi,
             None => match m.params.last() {
@@ -1354,9 +1367,16 @@ fn item(mut self: F, it: ast.Item) {
                         None => m.span.hi,
                     },
                 }
+                let cs = method_contracts(i, m.name)
+                self.contract_lines(8, cs)
+                let hi = contracts_hi(cs, hi)
                 let hi = match ast.default_body(i, m.name) {
                     Some(b) => {
-                        self.add(" ")
+                        if cs.is_empty() {
+                            self.add(" ")
+                        } else {
+                            self.new_line(4)
+                        }
                         self.block(4, b)
                         b.span.hi
                     },
@@ -1509,6 +1529,16 @@ fn fn_item(mut self: F, d: ast.FnDecl) {
 }
 
 // A declaration of a `foreign "lib" { ... }` block.
+// A contract's clauses, one a line under the signature (an interface
+// method's or a foreign function's), at `ind`.
+fn contract_lines(mut self: F, ind: Int, cs: List[(Bool, ast.Expr)]) {
+    for c in cs {
+        self.new_line(ind)
+        self.add(if c.0 { "ensures " } else { "requires " })
+        self.head(ind, c.1)
+    }
+}
+
 fn foreign_sig(d: ast.FnDecl, fo: ast.Foreign) -> Str {
     let params = d.params.map(param_sig)
     // a variadic function's `...` goes back among its parameters
@@ -1644,6 +1674,7 @@ fn foreign_block(mut self: F, lib: Str, ds: List[ast.Item]) -> Int {
             IFn(d) => match d.foreign {
                 Some(fo) => {
                     self.add(foreign_sig(d, fo))
+                    self.contract_lines(8, d.contracts)
                     d.body.span.hi
                 },
                 None => prev,

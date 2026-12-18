@@ -75,6 +75,21 @@ let own_items (items : item list) =
         match i with
         | IFn { fn_contracts = _ :: _; fn_name; _ } ->
           List.iter (fun h -> Hashtbl.replace own (fn_name ^ "$" ^ h) i) [ "requires"; "ensures"; "body"; "post" ]
+        | IIface { if_contracts; if_name; if_span; if_pub; _ } ->
+          (* and those of an interface method's contracts (expand_table),
+             functions that do not exist yet: each stands for itself *)
+          let fn name =
+            IFn
+              { fn_name = name; fn_span = if_span; fn_gen = []; fn_params = []; fn_ret = None; fn_body = { stmts = []; tail = None; bspan = if_span };
+                fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_contracts = []; fn_pub = if_pub; fn_bounds = [];
+                fn_foreign = None; fn_deprecated = None; fn_convert = None }
+          in
+          List.iter
+            (fun (m, _) ->
+              let via = if_name ^ "$" ^ m ^ "$via" in
+              Hashtbl.replace own via (fn via);
+              List.iter (fun h -> Hashtbl.replace own (via ^ "$" ^ h) (fn (via ^ "$" ^ h))) [ "requires"; "ensures"; "body"; "post" ])
+            if_contracts
         | _ -> ()
       end)
     items;
@@ -564,6 +579,16 @@ let refined_call q tn tsp name nsp args (e : expr) =
     e.edesc
   end
 
+(* `Port.from` without a call: the function written for it, as a value,
+   so it can be passed on (`p.int_as("port", Port.from)`). *)
+let refined_value q tn tsp name nsp (e : expr) =
+  if name = "from" then EVar (q ^ "$from")
+  else begin
+    err "E0108" (Span.merge tsp nsp)
+      (Printf.sprintf "`%s` is a refined type; its one function is `%s.from`, which checks a value" tn tn);
+    e.edesc
+  end
+
 (* The name a module that declares a refined type with a pattern gives
    the standard library's regex module, which its `from` calls: one no
    program can write, so it never meets the module's own names. *)
@@ -651,6 +676,13 @@ let rec expr env locals (e : expr) : expr =
       let args' = map_same ex args in
       let r' = ex r in
       if r' == r && args' == args then e.edesc else EMethod (r', name, nsp, args')
+    | EField ({ edesc = EField ({ edesc = EVar a; _ }, tn, _); espan = tsp; _ }, name, nsp)
+      when is_module env locals a
+           && (match Hashtbl.find_opt env.mods a with Some m -> (match member env m tn nsp with Some (IType { ty_where = Some _; _ }) -> true | _ -> false) | None -> false) ->
+      refined_value (qual (Hashtbl.find env.mods a) tn) tn tsp name nsp e
+    | EField ({ edesc = EVar tn; espan = tsp; _ }, name, nsp)
+      when (not (List.mem tn locals)) && (match Hashtbl.find_opt env.own tn with Some (IType { ty_where = Some _; _ }) -> true | _ -> false) ->
+      refined_value (qual env.self tn) tn tsp name nsp e
     | EField ({ edesc = EVar a; espan = asp; _ }, name, nsp) when is_module env locals a -> (
       match Hashtbl.find_opt env.mods a with
       | None -> e.edesc
@@ -1045,7 +1077,8 @@ let rename_item ?(fresh = false) mods (m : modinfo) own (it : item) : item =
     let params = List.map (fun p -> { p with prm_ty = ty env p.prm_ty }) d.fn_params in
     let name =
       if d.fn_test <> None then d.fn_name
-      else if String.contains d.fn_name '$' && not (is_contract_part d.fn_name) then qual m d.fn_name (* an interface's default method *)
+      else if String.contains d.fn_name '$' && ((not (is_contract_part d.fn_name)) || Check.in_via d.fn_name) then
+        qual m d.fn_name (* an interface's default method, or a part of its contracts' `I$m$via` *)
       else if is_method it then
         match params with
         | { prm_ty = { tdesc = TyName (tn, _); _ }; _ } :: _ when List.mem tn builtin_method_types ->
@@ -1363,13 +1396,13 @@ let contract_message kind (c : expr) : expr =
   in
   mk (EStr parts) c.espan
 
-let contracts (d : fn_decl) : item list =
+let contracts ?(plain_calls = false) (d : fn_decl) : item list =
   let sp = d.fn_span in
   let e x = mk x sp in
   let st x = { sdesc = x; sspan = sp } in
   let reqs = List.filter_map (fun (ens, c) -> if ens then None else Some c) d.fn_contracts in
   let enss = List.filter_map (fun (ens, c) -> if ens then Some c else None) d.fn_contracts in
-  let method_ = match d.fn_params with { prm_name = "self"; _ } :: _ -> true | _ -> false in
+  let method_ = (not plain_calls) && match d.fn_params with { prm_name = "self"; _ } :: _ -> true | _ -> false in
   let muts = List.filter_map (fun p -> if p.prm_mut then Some p.prm_name else None) d.fn_params in
   (* what a condition may not do *)
   List.iter
@@ -1440,8 +1473,13 @@ let contracts (d : fn_decl) : item list =
     match t.tdesc with TyName (n, args) -> n :: List.concat_map ty_names args | TyFn (ps, r) -> List.concat_map ty_names (r :: ps) | TyMut t -> ty_names t | TyUnit | TyInt _ -> []
   in
   let gens_of tys =
-    let used = List.concat_map ty_names tys in
-    let g = List.filter (fun n -> List.mem n used) d.fn_gen in
+    (* and those the bounds of those name, as `T` in `Self: Store[T]` *)
+    let rec close used =
+      let g = List.filter (fun n -> List.mem n used) d.fn_gen in
+      let more = List.concat_map (fun (n, bs) -> if List.mem n g then List.concat_map ty_names bs else []) d.fn_bounds in
+      if List.for_all (fun n -> List.mem n used) more then g else close (used @ more)
+    in
+    let g = close (List.concat_map ty_names tys) in
     (g, List.filter (fun (n, _) -> List.mem n g) d.fn_bounds)
   in
   let unit_ty = { tdesc = TyUnit; tspan = sp } in
@@ -1449,7 +1487,7 @@ let contracts (d : fn_decl) : item list =
   let plain p = { p with prm_mut = false; prm_default = None } in
   let helper name params r body =
     let gen, bounds = gens_of (r :: List.map (fun p -> p.prm_ty) params) in
-    IFn { d with fn_name = d.fn_name ^ name; fn_gen = gen; fn_bounds = bounds; fn_params = params; fn_ret = Some r; fn_body = body; fn_contracts = []; fn_deprecated = None; fn_convert = None }
+    IFn { d with fn_name = d.fn_name ^ name; fn_gen = gen; fn_bounds = bounds; fn_params = params; fn_ret = Some r; fn_body = body; fn_contracts = []; fn_deprecated = None; fn_convert = None; fn_foreign = None }
   in
   (* a call of helper [name] with the parameters, `mut` where they are *)
   let call ?(by_value = false) name extra =
@@ -1468,8 +1506,47 @@ let contracts (d : fn_decl) : item list =
     @ rest
   in
   let str_ty = { tdesc = TyName ("Str", []); tspan = sp } in
-  let requires_fn = if reqs = [] then [] else [ helper "$requires" (List.map plain d.fn_params) str_ty (checks "requires" reqs) ] in
   let old_param n = let p = List.find (fun p -> p.prm_name = n) d.fn_params in { (plain p) with prm_name = "old$" ^ n } in
+  if d.fn_foreign <> None then begin
+    (* A foreign function has no body to wrap: it keeps its declaration,
+       and gets `f$requires` and `f$ensures` alone, which Lower calls
+       around each call of it. They take the parameters a call passes and
+       a condition can read: not the `Foreign`, which is passed but not
+       declared, not an `Out`, which has no value until C returns (it is
+       in `result`), and not a callback, which is a function. *)
+    let skipped p = match p.prm_ty.tdesc with TyName ("Out", _) -> Some "an `Out` parameter has no value before C writes it: read it from `result`" | TyFn _ -> Some "a callback is a function, which a condition cannot read" | _ -> None in
+    List.iter
+      (fun (_, c) ->
+        Derive.iter_expr
+          (fun (x : expr) ->
+            match x.edesc with
+            | EVar n -> (
+              match List.find_opt (fun p -> p.prm_name = n) d.fn_params with
+              | Some p -> Option.iter (fun why -> err "E0142" x.espan (Printf.sprintf "a contract cannot read `%s`: %s" n why)) (skipped p)
+              | None -> ())
+            | _ -> ())
+          c)
+      d.fn_contracts;
+    let ps = List.filter (fun p -> skipped p = None) d.fn_params in
+    let outs = List.filter_map (fun p -> match p.prm_ty.tdesc with TyName ("Out", [ t ]) -> Some t | _ -> None) d.fn_params in
+    (* what a call gives: the result, then each `Out` (SPEC 9) *)
+    let ret =
+      match (d.fn_ret, outs) with
+      | r, [] -> Option.value ~default:unit_ty r
+      | None, [ t ] -> t
+      | r, ts -> let all = Option.to_list r @ ts in { tdesc = TyName (tuple_name (List.length all), all); tspan = sp }
+    in
+    let requires_fn = if reqs = [] then [] else [ helper "$requires" (List.map plain ps) str_ty (checks "requires" reqs) ] in
+    let ensures_fn =
+      if enss = [] then []
+      else
+        let result = { prm_name = "result"; prm_span = sp; prm_ty = ret; prm_default = None; prm_mut = false } in
+        [ helper "$ensures" (List.map plain ps @ [ result ] @ List.map old_param !olds) str_ty (checks "ensures" enss) ]
+    in
+    requires_fn @ ensures_fn @ [ IFn { d with fn_contracts = [] } ]
+  end
+  else
+  let requires_fn = if reqs = [] then [] else [ helper "$requires" (List.map plain d.fn_params) str_ty (checks "requires" reqs) ] in
   let ensures_fns, post_body =
     if enss = [] then ([], d.fn_body)
     else
@@ -1507,7 +1584,7 @@ let with_regex (items : item list) (uses : use_decl list) =
 let rec expand_table (it : item) : item list =
   match it with
   | IType ({ ty_where = Some r; _ } as a) -> IType a :: refined_fns a r
-  | IIface ({ if_bodies = _ :: _; _ } as i) ->
+  | IIface ({ if_bodies = _ :: _; _ } as i) | IIface ({ if_contracts = _ :: _; _ } as i) ->
     (* a default method, `fn describe(self) -> Str { ... }` in `Shape`,
        becomes `fn Shape$describe[Self: Shape](self: Self) -> Str { ... }`:
        a type that has the other methods and not its own `describe` gets
@@ -1524,7 +1601,28 @@ let rec expand_table (it : item) : item list =
               fn_foreign = None; fn_deprecated = None; fn_convert = None })
         (List.assoc_opt m i.if_bodies)
     in
-    IIface { i with if_bodies = [] } :: List.filter_map default i.if_methods
+    (* a method with contracts, `fn area(self) -> Float ensures result >=
+       0.0` in `Shape`, becomes `fn Shape$area$via[Self: Shape](self: Self)
+       -> Float ensures result >= 0.0 { self.area() }`, its contracts
+       expanded as any function's; a call of `area` through the interface
+       calls it instead (Check.iface_calls), so the interface's contracts
+       hold around whichever method runs, the type's own contracts as well *)
+    let via (m, msp, ps, r) =
+      Option.map
+        (fun cs ->
+          let named n = { tdesc = TyName (n, []); tspan = msp } in
+          let e x = mk x msp in
+          let self = { prm_name = "self"; prm_span = msp; prm_ty = named "Self"; prm_default = None; prm_mut = List.mem m i.if_mut_self } in
+          let arg p = if p.prm_mut then e (EMut (e (EVar p.prm_name))) else e (EVar p.prm_name) in
+          let body = { stmts = []; tail = Some (e (EMethod (e (EVar "self"), m, msp, List.map arg ps))); bspan = msp } in
+          contracts ~plain_calls:true
+            { fn_name = i.if_name ^ "$" ^ m ^ "$via"; fn_span = msp; fn_gen = "Self" :: i.if_gen; fn_params = self :: ps; fn_ret = r; fn_body = body;
+              fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_contracts = cs; fn_pub = i.if_pub;
+              fn_bounds = [ ("Self", [ { tdesc = TyName (i.if_name, List.map named i.if_gen); tspan = msp } ]) ];
+              fn_foreign = None; fn_deprecated = None; fn_convert = None })
+        (List.assoc_opt m i.if_contracts)
+    in
+    (IIface { i with if_bodies = []; if_contracts = [] } :: List.filter_map default i.if_methods) @ List.concat (List.filter_map via i.if_methods)
   | IFn ({ fn_forall = _ :: _ as inputs; fn_test = Some _; _ } as d) -> expand_table (IFn (property d inputs))
   | IFn ({ fn_contracts = _ :: _; _ } as d) -> contracts d
   | IFn ({ fn_table = Some (p, { edesc = EList cases; _ }); fn_test = Some base; _ } as d) ->

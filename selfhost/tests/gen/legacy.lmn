@@ -3,6 +3,15 @@
 use json
 use http
 use url
+use base64
+
+pub struct ErrorType {
+    pub message: Option[Str],
+}
+
+pub fn error_type(message: Option[Str] = None) -> ErrorType {
+    ErrorType { message }
+}
 
 pub struct User {
     pub name: Option[Str],
@@ -13,30 +22,53 @@ pub fn user(name: Option[Str] = None) -> User {
 }
 
 // A client for the operations of the description's paths: `client(net)`,
-// then a method per operation. `headers` go with every request (the
-// credentials the API wants, as `Authorization: Bearer ...`).
+// then a method per operation. `headers` go with every request; of the
+// credentials in `auth`, each request sends those its operation asks for.
 pub struct Client {
     pub net: Net,
     pub base: Str,
     pub headers: List[http.Header],
+    pub auth: List[Auth],
 }
 
-pub fn client(net: Net, base: Str = "https://api.example.com/v2", headers: List[http.Header] = []) -> Client {
-    Client { net, base, headers }
+pub fn client(net: Net, base: Str = "https://api.example.com/v2", headers: List[http.Header] = [], auth: List[Auth] = []) -> Client {
+    Client { net, base, headers, auth }
+}
+
+// The credentials of the description's security schemes, each sent as
+// its scheme says.
+pub enum Auth {
+    // basicAuth: a user and a password, sent as `Authorization: Basic ...`
+    BasicAuth(Str, Str),
+    // key: an API key, sent as the query parameter `api_key`
+    Key(Str),
 }
 
 // Why a call failed: the request could not be made, the answer's status is
-// not a success (with its body), or its body is not what the description says.
+// not a success, with the body its operation describes for that status
+// (`Failed`) or with the body as it came (`Status`: a status the
+// description does not give, or a body that is not what it says), or the
+// body of a success is not what the description says.
 pub enum ApiError {
     Io(IoError),
+    Failed(Int, ErrorType),
     Status(Int, Str),
     Decode(Str),
 }
 
-fn send_request(c: Client, method: Str, path: Str, query: List[(Str, Str)], headers: List[http.Header], body: Str) -> Result[http.Response, ApiError] {
-    let q = if query.is_empty() { "" } else { "?" + url.build_query(query) }
+fn send_request(c: Client, method: Str, path: Str, query: List[(Str, Str)], headers: List[http.Header], body: Str, auth: List[Str]) -> Result[http.Response, ApiError] {
+    let mut qs = query
+    let mut hs = c.headers + headers
+    for a in c.auth {
+        match a {
+            Auth.BasicAuth(user, password) if auth.contains("basicAuth") => hs.push(http.Header { name: "Authorization", value: "Basic " + base64.encode_str(user + ":" + password) }),
+            Auth.Key(key) if auth.contains("key") => qs.push(("api_key", key)),
+            _ => {},
+        }
+    }
+    let q = if qs.is_empty() { "" } else { "?" + url.build_query(qs) }
     let base = if c.base.ends_with("/") { c.base.slice(0, c.base.len() - 1) } else { c.base }
-    let r = match http.request(c.net, method, base + path + q, c.headers + headers, body) {
+    let r = match http.request(c.net, method, base + path + q, hs, body) {
         Ok(r) => r,
         Err(e) => {
             return Err(ApiError.Io(e))
@@ -63,14 +95,40 @@ pub fn get_user(self: Client, name: Str, page: Option[GetUserPage] = None) -> Re
     if let Some(v) = page {
         query.push(("page", param_text(json.to_value(v))))
     }
-    let r = send_request(self, "GET", "/users/" + url.encode(name), query, [http.Header { name: "Accept", value: "application/json" }], "")?
+    let r = match send_request(self, "GET", "/users/" + url.encode(name), query, [http.Header { name: "Accept", value: "application/json" }], "", ["key"]) {
+        Ok(r) => r,
+        Err(ApiError.Status(s, b)) => {
+            if s == 404 {
+                let v: Result[ErrorType, Str] = json.decode(b)
+                if let Ok(x) = v {
+                    return Err(ApiError.Failed(s, x))
+                }
+            }
+            return Err(ApiError.Status(s, b))
+        },
+        Err(e) => {
+            return Err(e)
+        },
+    }
     let v: Result[User, Str] = json.decode(r.body)
     v.map_error(|e| ApiError.Decode(e))
 }
 
 // POST /users/{name}
 pub fn put_user(self: Client, name: Str, body: User) -> Result[(), ApiError] {
-    send_request(self, "POST", "/users/" + url.encode(name), [], [http.Header { name: "Content-Type", value: "application/json" }], json.encode(body))?
+    match send_request(self, "POST", "/users/" + url.encode(name), [], [http.Header { name: "Content-Type", value: "application/json" }], json.encode(body), ["basicAuth"]) {
+        Ok(_) => {},
+        Err(ApiError.Status(s, b)) => {
+            let v: Result[ErrorType, Str] = json.decode(b)
+            if let Ok(x) = v {
+                return Err(ApiError.Failed(s, x))
+            }
+            return Err(ApiError.Status(s, b))
+        },
+        Err(e) => {
+            return Err(e)
+        },
+    }
     Ok(())
 }
 

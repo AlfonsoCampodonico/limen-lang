@@ -1678,6 +1678,7 @@ let parse_item st =
     need_sym st "{";
     let mut_self = ref [] in
     let bodies = ref [] in
+    let contracts = ref [] in
     let methods =
       comma_list st "}" (fun st ->
           ignore (apply_attrs st PIfaceMethod (parse_attrs st));
@@ -1701,11 +1702,12 @@ let parse_item st =
             else (need_sym st ")"; [])
           in
           let ret = if accept_sym st "->" then Some (parse_type st) else None in
+          (match parse_contracts st with [] -> () | cs -> contracts := (m, cs) :: !contracts);
           (* a default: `fn describe(self) -> Str { ... }` *)
           if is_sym st "{" then bodies := (m, parse_block st) :: !bodies;
           (m, msp, params, ret))
     in
-    IIface { if_name = name; if_span = nsp; if_gen = gen; if_methods = methods; if_mut_self = List.rev !mut_self; if_pub = false; if_deprecated = None; if_bodies = List.rev !bodies }
+    IIface { if_name = name; if_span = nsp; if_gen = gen; if_methods = methods; if_mut_self = List.rev !mut_self; if_pub = false; if_deprecated = None; if_bodies = List.rev !bodies; if_contracts = List.rev !contracts }
   | IDENT "type" when (match next st with IDENT _ -> true | _ -> false) ->
     (* `type` is a word only here, so it stays usable as a name elsewhere *)
     skip st;
@@ -1799,13 +1801,15 @@ let parse_foreign st =
           | _ -> raise (Diag.Fatal (Diag.make "E0003" t.span "the C function is named by a plain string, as in `= \"printf\"`"))
         else (name, hi)
       in
+      let contracts = parse_contracts st in
+      let hi = List.fold_left (fun hi (_, (c : expr)) -> max hi c.espan.hi) hi contracts in
       if is_sym st "{" then
         raise (Diag.Fatal (Diag.make "E0003" (peek st).span "a foreign function has no body: its code is in the C library"));
       let body = { stmts = []; tail = None; bspan = { nsp with hi } } in
       items :=
         IFn
           { fn_name = name; fn_span = nsp; fn_gen = []; fn_params = params; fn_ret = ret; fn_body = body; fn_test = None; fn_bench = false; fn_virtual = false;
-            fn_table = None; fn_forall = []; fn_contracts = []; fn_pub = pub; fn_bounds = []; fn_foreign = Some { flib = lib; fsym = sym; ftrusted = false; fvariadic = !variadic; fblocking = blocking };
+            fn_table = None; fn_forall = []; fn_contracts = contracts; fn_pub = pub; fn_bounds = []; fn_foreign = Some { flib = lib; fsym = sym; ftrusted = false; fvariadic = !variadic; fblocking = blocking };
             fn_deprecated = None; fn_convert = None }
         :: !items
     end;

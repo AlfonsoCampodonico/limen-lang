@@ -326,7 +326,7 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
     }
     let t0 = phases.mark(tm, name + ": bodies", t0)
     refuse_compared_params(cx, mut st)
-    check_growing_calls(mut st)
+    check_growing_calls(cx, mut st)
     // forwarders only pass their arguments on; the methods they call are reported
     let reported = sigs.filter(|f| f.decl.test.is_none() && f.decl.span.file != methods_file && f.decl.span.file != prelude_file && !cx.forwarders.contains(f.decl.name))
     // pure if its function parameters are: it holds no capability and no
@@ -432,54 +432,194 @@ fn params_in(st: env.State, acc: List[Str], t: types.Ty) -> List[Str] {
 // finish. As for types (E0117), each type parameter of a function is a
 // node; a use of generic `g` in `f`'s body that gives `g`'s parameter `h` a
 // type argument mentioning `f`'s parameter `p` links `(f, p)` to `(g, h)`,
-// a link that grows when the argument is not `p` alone. A growing link on
-// a cycle is the error, reported once per function, at the first such use.
-fn check_growing_calls(mut st: env.State) {
-    let mut links: Map[Str, List[(Str, Str)]] = map()
-    let mut growing: List[((Str, Str), (Str, Str), ast.Span, types.Ty)] = []
+// weighed by how deep `p` sits in the argument: 0 for `p` itself, 1 for
+// `List[p]`, and so on.
+//
+// A method call on a value of a bounded type parameter, `w.walk()` with
+// `w: W`, runs the `walk` of whatever type `W` stands for, so it links
+// `(f, W)` to each method `walk` whose receiver could be that type, and
+// such a link can shrink: `fn walk[T](self: Box[T])` takes `T` from inside
+// `W` (`W` = `Box[T]`), weight -1. A cycle whose weights add up to more
+// than 0 makes each round bigger than the last, without end: `go[W]`
+// calling `w.walk()`, whose `walk` on `Box[T]` calls `go(Box { v: self })`
+// (-1, then +2). One that adds up to 0 or less comes back to types already
+// made (`go(self)`: -1, +1). The error is reported once per function, at
+// the first link that grows on such a cycle.
+fn check_growing_calls(cx: env.Cx, mut st: env.State) {
+    let mark = env.dispatch_mark()
+    // (from, to, weight, where, the argument)
+    let mut edges: List[((Str, Str), (Str, Str), Int, ast.Span, types.Ty)] = []
     for (caller, sp, g, inst) in st.generic_uses.reverse() {
-        for (h, arg) in inst {
-            for p in params_in(st, [], arg) {
-                let key = caller + " " + p
-                links[key] = (links.get(key) ?? []) + [(g, h)]
-                let grows = match st.subst.repr(arg) {
-                    TParam(q) => q != p,
-                    _ => true,
+        if g.starts_with(mark) && g.len() > mark.len() {
+            let m = g.slice(mark.len(), g.len())
+            for (_, r) in inst {
+                for k in env.keys_in_order(cx.fns).filter(|k| k.ends_with("::" + m)) {
+                    let s = cx.fns[k]
+                    if !s.gen.is_empty() && !s.params.is_empty() {
+                        match receiver_links(st, s.params[0], r) {
+                            Some(l) => {
+                                for (h, p, w) in l {
+                                    edges.push(((caller, p), (k, h), w, sp, r))
+                                }
+                            },
+                            None => {},
+                        }
+                    }
                 }
-                if grows {
-                    growing.push(((caller, p), (g, h), sp, arg))
+            }
+        } else {
+            for (h, arg) in inst {
+                for p in params_in(st, [], arg) {
+                    let w = param_depths(st, p, arg).fold(0, |a, d| a.max(d))
+                    edges.push(((caller, p), (g, h), w, sp, arg))
                 }
             }
         }
     }
+    let mut out: Map[Str, List[((Str, Str), Int)]] = map()
+    let mut into: Map[Str, List[(Str, Str)]] = map()
+    for (a, b, w, _, _) in edges {
+        let ka = a.0 + " " + a.1
+        let kb = b.0 + " " + b.1
+        out[ka] = (out.get(ka) ?? []) + [(b, w)]
+        into[kb] = (into.get(kb) ?? []) + [a]
+    }
     let mut reported: List[Str] = []
-    for (from, to, sp, arg) in growing {
-        if !reported.contains(from.0) && calls_reach(links, to, from) {
-            reported.push(from.0)
-            let again = if to.0 == from.0 { "" } else { ", which calls `{fn_name(from.0)}` again" }
-            st.report(diag.error("E0118", sp, "`{fn_name(from.0)}` calls itself with type arguments that grow: it calls `{fn_name(to.0)}` with `{to.1}` = `{st.show(arg)}`{again}").note("a generic function is compiled once for each list of type arguments it is called with, so each level would be a new copy, without end; call it with its own type parameters, or with fixed ones"))
+    let mut checked: Map[Str, Bool] = map()
+    for (from, to, w, sp, arg) in edges {
+        if w > 0 && !reported.contains(from.0) {
+            let kf = from.0 + " " + from.1
+            let forever = match checked.get(kf) {
+                Some(b) => b,
+                None => {
+                    let b = grows_forever(edges, out, into, from)
+                    checked[kf] = b
+                    b
+                },
+            }
+            if forever && links_reach(out, into, to, true).get(kf).is_some() {
+                reported.push(from.0)
+                let again = if to.0 == from.0 { "" } else { ", which calls `{fn_name(from.0)}` again" }
+                st.report(diag.error("E0118", sp, "`{fn_name(from.0)}` calls itself with type arguments that grow: it calls `{fn_name(to.0)}` with `{to.1}` = `{st.show(arg)}`{again}").note("a generic function is compiled once for each list of type arguments it is called with, so each level would be a new copy, without end; call it with its own type parameters, or with fixed ones"))
+            }
         }
     }
 }
 
-// Whether parameter `b` of a function is reached from `a` by the links.
-fn calls_reach(links: Map[Str, List[(Str, Str)]], a: (Str, Str), b: (Str, Str)) -> Bool {
+// The parameters reached from `a` by the links, forward or (`fwd` false)
+// backward, `a` included, by key.
+fn links_reach(out: Map[Str, List[((Str, Str), Int)]], into: Map[Str, List[(Str, Str)]], a: (Str, Str), fwd: Bool) -> Map[Str, Bool] {
     let mut seen: Map[Str, Bool] = map()
     let mut todo = [a]
     let mut i = 0
     while i < todo.len() {
         let x = todo[i]
         i = i + 1
-        if x == b {
-            return true
-        }
         let key = x.0 + " " + x.1
         if seen.get(key).is_none() {
             seen[key] = true
-            todo = todo + (links.get(key) ?? [])
+            if fwd {
+                todo = todo + (out.get(key) ?? []).map(|e| e.0)
+            } else {
+                todo = todo + (into.get(key) ?? [])
+            }
         }
     }
-    false
+    seen
+}
+
+// Whether the cycles through `a` can add up to more than 0: longest paths
+// among the parameters that both reach `a` and are reached from it, still
+// growing after one round per parameter.
+fn grows_forever(edges: List[((Str, Str), (Str, Str), Int, ast.Span, types.Ty)], out: Map[Str, List[((Str, Str), Int)]], into: Map[Str, List[(Str, Str)]], a: (Str, Str)) -> Bool {
+    let fwd = links_reach(out, into, a, true)
+    let back = links_reach(out, into, a, false)
+    let within = |k: Str| fwd.get(k).is_some() && back.get(k).is_some()
+    let mut inside: List[(Str, Str, Int)] = []
+    let mut dist: Map[Str, Int] = map()
+    for (x, y, w, _, _) in edges {
+        let kx = x.0 + " " + x.1
+        let ky = y.0 + " " + y.1
+        if within(kx) && within(ky) {
+            inside.push((kx, ky, w))
+            dist[kx] = 0
+            dist[ky] = 0
+        }
+    }
+    let mut n = dist.len()
+    while n >= 0 {
+        let mut changed = false
+        for (kx, ky, w) in inside {
+            let d = dist[kx] + w
+            if d > dist[ky] {
+                dist[ky] = d
+                changed = true
+            }
+        }
+        if !changed {
+            return false
+        }
+        n = n - 1
+    }
+    true
+}
+
+// A type as a constructor and its parts, to walk two types side by side.
+fn type_parts(st: env.State, t: types.Ty) -> (Str, List[types.Ty]) {
+    match st.subst.repr(t) {
+        TList(a) => ("List", [a]),
+        TChan(a) => ("Chan", [a]),
+        TGroup(a) => ("Group", [a]),
+        TArray(a, n) => ("Array", [a, n]),
+        TSimd(a, n) => ("Simd", [a, n]),
+        TMap(k, v) => ("Map", [k, v]),
+        TFn(ps, r) => ("fn{ps.len()}", ps + [r]),
+        TMut(a) => ("mut", [a]),
+        TNamed(n, xs) => (n, xs),
+        TDyn(i, xs) => ("dyn " + i, xs),
+        u => (st.show(u), []),
+    }
+}
+
+// How deep each `TParam(p)` sits in a type: 0 for the type itself.
+fn param_depths(st: env.State, p: Str, t: types.Ty) -> List[Int] {
+    match st.subst.repr(t) {
+        TParam(q) => if q == p { [0] } else { [] },
+        u => type_parts(st, u).1.flat_map(|x| param_depths(st, p, x).map(|d| d + 1)),
+    }
+}
+
+// The links a method with receiver type `s` (its own parameters) makes
+// from a call whose receiver has type `r` (the caller's): `(h, p, w)` for
+// each parameter `h` of the method that the caller's parameter `p` gives a
+// type to, `w` levels deeper (less than 0: `h` is a part of `p`). None
+// when no type matches both.
+fn receiver_links(st: env.State, s: types.Ty, r: types.Ty) -> Option[List[(Str, Str, Int)]] {
+    match (st.subst.repr(s), st.subst.repr(r)) {
+        (TParam(h), r2) => Some(params_in(st, [], r2).flat_map(|p| param_depths(st, p, r2).map(|d| (h, p, d)))),
+        (s2, TParam(p)) => Some(params_in(st, [], s2).flat_map(|h| param_depths(st, h, s2).map(|d| (h, p, 0 - d)))),
+        (s2, r2) => {
+            let (a, xs) = type_parts(st, s2)
+            let (b, ys) = type_parts(st, r2)
+            if a != b || xs.len() != ys.len() {
+                return None
+            }
+            let mut acc: List[(Str, Str, Int)] = []
+            let mut i = 0
+            while i < xs.len() {
+                match receiver_links(st, xs[i], ys[i]) {
+                    Some(l) => {
+                        acc = acc + l
+                    },
+                    None => {
+                        return None
+                    },
+                }
+                i = i + 1
+            }
+            Some(acc)
+        },
+    }
 }
 
 // A function's name as a diagnostic shows it: `walk`, or `Box.walk` for a
@@ -945,7 +1085,15 @@ fn register_types(mut cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
                     cx.iface_gen[f.name] = f.generics
                 }
             },
-            IFn(_) | IType(_) => {},
+            IFn(d) => {
+                // `I$m$via$requires`: does a condition read `self`?
+                if d.name.contains("$via") && (d.name.ends_with("$requires") || d.name.ends_with("$ensures")) {
+                    if walk.block(d.body).any(|x| match x.desc { EVar(n) => n == "self", _ => false }) {
+                        cx.self_contracts[d.name.slice(0, d.name.index_of("$") ?? 0)] = true
+                    }
+                }
+            },
+            IType(_) => {},
         }
     }
 }
@@ -2056,7 +2204,31 @@ fn check_pending(cx: env.Cx, mut st: env.State, mut ds: Decls) {
                 }
                 "{shown} cannot be a map key: keys are Int, Str, Bytes, Bool, and tuples, structs and enums of them"
             }),
-            _ => checker.satisfies(mut st, cx, p.span.file, p.ty, p.bound),
+            _ => match checker.satisfies(mut st, cx, p.span.file, p.ty, p.bound) {
+                None if cx.self_contracts.contains(i) => {
+                    // its contracts call the value's methods, which must only compute
+                    let t = st.subst.repr(p.ty)
+                    let what = match st.held(t) {
+                        Some(h) => Some(h),
+                        None => if st.subst.has_fn(t) {
+                            Some("`{st.show(t)}` holds a function")
+                        } else if st.subst.has_chan(t) {
+                            Some("`{st.show(t)}` holds a channel, `Atomic` or `Shared`")
+                        } else {
+                            None
+                        },
+                    }
+                    match what {
+                        Some(h) => {
+                            ds = { ds with reported: ds.reported + [key] }
+                            st.report(diag.error("E0142", p.span, "`{st.show(t)}` cannot be used for `{st.show_bound(p.bound)}`, required of `{p.param}`: {h}, and the interface's contracts call its methods").note("a contract only computes, so the value it reads holds no capability, function or channel"))
+                        },
+                        None => {},
+                    }
+                    None
+                },
+                why => why,
+            },
         }
         match why {
             Some(why) => {

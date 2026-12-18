@@ -228,8 +228,12 @@ fn line_end(b: Bytes, at: Int) -> Option[Int] {
 
 // ---------- a pool of connections ----------
 
+// How many connections a pool keeps open: at least 1, since `using`
+// waits for one.
+pub type PoolSize = Int where 1..
+
 // `size` connections, each lent to one task at a time by `using`.
-pub fn pool(net: Net, address: Str, size: Int, password: Str = "", user: Str = "") -> Result[Chan[Client], IoError] {
+pub fn pool(net: Net, address: Str, size: PoolSize, password: Str = "", user: Str = "") -> Result[Chan[Client], IoError] {
     let c: Chan[Client] = channel(size)
     for _ in 0..<size {
         c.send(connect(net, address, password, user)?)
