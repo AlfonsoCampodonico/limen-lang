@@ -731,13 +731,13 @@ of it breaks code, so it can land in a 1.x.
   Interface methods and foreign functions take them too: an interface's
   hold around every call through it, the type's own as well, and a
   foreign function's are checked around the C call.
-- A quick build and a strict one. `limen build --dev` and `run` skip
-  the checks that only find mistakes and change nothing in the program
-  (contracts the compiler would try to show, `limen lint`, the
-  warnings), and `limen check --strict`, for CI, runs every one and
-  fails on any. Types, ownership and capabilities are always checked:
-  the program is not built without them. Builds on incremental checking
-  above, and decide first which checks are in each half.
+- A quick build and a strict one. Done: `limen build --dev`, `run` and
+  `test` print no warnings, and `limen check --strict [FILE]`, for CI,
+  runs the checker's warnings and `limen lint`'s rules over the file or
+  the project and fails on any. A new lint, L0007, reports a call whose
+  literal arguments break its `requires`. Types, ownership, capabilities
+  and every error are checked in both: a program with an error is never
+  built.
 - Fuzzing in `limen test`: a `fuzz` item beside `test` and `bench`,
   whose inputs the runner makes and mutates, keeping a corpus of what
   found new paths, as Go's `go test -fuzz` does. The fuzzers in `fuzz/`

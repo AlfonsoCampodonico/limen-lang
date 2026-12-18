@@ -128,6 +128,85 @@ $ limen lint clean.lmn (LIMEN_COMPILER=ocaml)
 limen: lint needs the compiler written in Limen
 
 limen: a small language where I/O needs a capability
+$ limen check --strict clean.lmn
+ok (1 file)
+exit 0
+$ limen check --strict result.lmn
+warning[L0002]: this `Result` is never used, so an error in it goes unseen
+  --> result.lmn:11:5
+    |
+ 11 |     work(n)
+    |     ^^^^^^^
+  = note: handle it with `?` or a `match`
+  = help: write `let _ = ...` to ignore it on purpose
+
+warning[L0002]: this `Result` is never used, so an error in it goes unseen
+  --> result.lmn:12:5
+    |
+ 12 |     if n > 1 { work(1) } else { work(2) }
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = note: handle it with `?` or a `match`
+  = help: write `let _ = ...` to ignore it on purpose
+
+2 warnings in 1 of 1 file (--strict fails on warnings and lints)
+exit 1
+$ limen check --strict --json caps.lmn
+{"diagnostics":[{"code":"L0003","severity":"warning","message":"`greet` takes the capability `clock: Clock` and never uses it","span":{"file":"caps.lmn","start":{"line":14,"col":23,"offset":266},"end":{"line":14,"col":28,"offset":271}},"notes":["remove the parameter and the argument its callers pass, or name it `_clock` to keep it"],"fix":null,"explain":"limen explain L0003"}]}
+exit 1
+$ limen check --strict error.lmn
+error[E0201]: expected `Int`, found `Str`
+  --> error.lmn:5:18
+   |
+ 5 |     let n: Int = "one"
+   |                  ^^^^^
+
+1 error in 1 of 1 file
+exit 1
+$ limen check --strict contract.lmn
+warning[L0007]: this call breaks `pick`'s `requires i < xs.len()`
+  --> contract.lmn:26:25
+    |
+ 26 |     root.stdout.print("{pick([1, 2, 3], 5)}")
+    |                         ^^^^^^^^^^^^^^^^^^
+  = note: it panics with `requires failed` whenever it runs
+
+warning[L0007]: this call breaks `pick`'s `requires i >= 0`
+  --> contract.lmn:28:25
+    |
+ 28 |     root.stdout.print("{pick([1, 2, 3], -1)}")
+    |                         ^^^^^^^^^^^^^^^^^^^
+  = note: it panics with `requires failed` whenever it runs
+
+warning[L0007]: this call breaks `port`'s `requires 1 <= p`
+  --> contract.lmn:32:25
+    |
+ 32 |     root.stdout.print("{port(0)}")
+    |                         ^^^^^^^
+  = note: it panics with `requires failed` whenever it runs
+
+warning[L0007]: this call breaks `short`'s `requires s.len() <= 4`
+  --> contract.lmn:35:23
+    |
+ 35 |     root.stdout.print(short("hello"))
+    |                       ^^^^^^^^^^^^^^
+  = note: it panics with `requires failed` whenever it runs
+
+4 warnings in 1 of 1 file (--strict fails on warnings and lints)
+exit 1
+$ limen check --strict clean.lmn result.lmn
+limen: check takes at most one FILE
+
+limen: a small language where I/O needs a capability
+
+$ limen check --zz --strict clean.lmn
+limen: unknown check option --zz
+
+limen: a small language where I/O needs a capability
+
+$ limen check --strict clean.lmn (LIMEN_COMPILER=ocaml)
+limen: check --strict needs the compiler written in Limen (it runs limen lint's rules)
+
+limen: a small language where I/O needs a capability
 
 // L0002: a Result nobody reads.
 fn work(n: Int) -> Result[Int, Str] {

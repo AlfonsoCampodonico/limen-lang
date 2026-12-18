@@ -19709,6 +19709,11 @@ fn main(root: Root) -> Result[(), Str] {
   put "warned.lmn" "fn main() {\n    let n = match 1 {\n        _ => 1,\n        2 => 2,\n    }\n}\n";
   let code, o, e = limen_cli [ "check"; wmain ] in
   ok "warnings-count" (code = 0 && o = "ok\n" && String.ends_with ~suffix:"\n1 warning\n" e) (sprintf "code %d, out %S, err %S" code o e);
+  (* a development build prints no warnings: they are check's *)
+  let code, o, e = limen_cli [ "build"; "--dev"; wmain; "-o"; Filename.concat pdir "warned" ] in
+  ok "warnings-not-in-dev-build" (code = 0 && o = "" && e = "") (sprintf "code %d, out %S, err %S" code o e);
+  let code, _, e = limen_cli [ "build"; "--emit-c"; wmain; "-o"; Filename.concat pdir "warned" ] in
+  ok "warnings-in-build" (code = 0 && String.ends_with ~suffix:"\n1 warning\n" e) (sprintf "code %d, err %S" code e);
   put "warned.lmn" "fn main() {\n    let n = match 1 {\n        _ => 1,\n        2 => 2,\n    }\n    let s: Int = \"x\"\n}\n";
   let code, _, e = limen_cli [ "check"; wmain ] in
   ok "errors-and-warnings-count" (code = 1 && String.ends_with ~suffix:"\n1 error, 1 warning\n" e) (sprintf "code %d, err %S" code e);

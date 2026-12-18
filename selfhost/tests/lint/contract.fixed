@@ -1,0 +1,37 @@
+// L0007: arguments written at a call that make a `requires` false
+
+fn pick(xs: List[Int], i: Int) -> Int
+    requires i >= 0
+    requires i < xs.len()
+{
+    xs[i]
+}
+
+fn port(p: Int) -> Int
+    requires 1 <= p && p <= 65535
+{
+    p
+}
+
+fn short(s: Str) -> Str
+    requires s.len() <= 4
+{
+    s
+}
+
+fn main(root: Root) {
+    let xs = [1, 2, 3]
+    root.stdout.print("{pick([1, 2, 3], 1)}")
+    // reported: 5 is past the end of the list written here
+    root.stdout.print("{pick([1, 2, 3], 5)}")
+    // reported: -1 < 0
+    root.stdout.print("{pick([1, 2, 3], -1)}")
+    // not judged: `xs` is a variable
+    root.stdout.print("{pick(xs, 7)}")
+    // reported: 0 is not a port
+    root.stdout.print("{port(0)}")
+    root.stdout.print("{port(8080)}")
+    // reported: five bytes
+    root.stdout.print(short("hello"))
+    root.stdout.print(short("hi"))
+}

@@ -172,9 +172,22 @@ fn main(root: Root) -> Int {
     let tm = phases.timer(root.env, err, root.clock)
     let cx = Ctx { out: root.stdout, err, fs: root.fs, place, git, tm, stamps: stamp.config(root.env, place, tm) }
     match args {
-        ["check"] => check_project(cx, false),
-        ["check", "--json"] => check_project(cx, true),
-        ["check", file] => check(cx, file),
+        ["check"] => check_project(cx, None, false, false),
+        ["check", "--json"] => check_project(cx, None, true, false),
+        ["check", file] if file != "--strict" => check(cx, file),
+        ["check", ..rest] if rest.contains("--strict") => {
+            let files = rest.filter(|a| a != "--strict" && a != "--json")
+            match rest.find(|a| a.starts_with("-") && a != "--strict" && a != "--json") {
+                Some(a) => {
+                    return die_usage(err, "unknown check option " + a)
+                },
+                None => {},
+            }
+            if files.len() > 1 {
+                return die_usage(err, "check takes at most one FILE")
+            }
+            check_project(cx, files.get(0), rest.contains("--json"), true)
+        },
         ["caps", ..rest] => {
             let flags = rest.filter(|a| a == "--all" || a == "--json")
             let files = rest.filter(|a| a != "--all" && a != "--json")
@@ -629,11 +642,19 @@ fn no_project(err: Stderr, what: Str) -> Int {
 // `check` with no FILE: every file of the project checked as `check FILE`
 // checks it, as its own program, so a module's tests are checked too. A
 // diagnostic two files share (in a module both use) is said once.
-fn check_project(cx: Ctx, json: Bool) -> Int {
-    let files = match project_files(cx) {
-        Some(fs) => fs,
-        None => {
-            return no_project(cx.err, "check")
+//
+// With `strict` (`check --strict`, for CI), `file` alone or the project,
+// every check that only finds mistakes runs too, and any of them fails the
+// command: the checker's warnings and `limen lint`'s default rules count as
+// errors.
+fn check_project(cx: Ctx, file: Option[Str], json: Bool, strict: Bool) -> Int {
+    let files = match file {
+        Some(f) => [f],
+        None => match project_files(cx) {
+            Some(fs) => fs,
+            None => {
+                return no_project(cx.err, "check")
+            },
         },
     }
     let mut seen: Map[Str, Bool] = map()
@@ -648,11 +669,12 @@ fn check_project(cx: Ctx, json: Bool) -> Int {
             return 2
         }
         let f = front(cx.fs, cx.place, file, cx.git, cx.tm)
-        if !f.errors.is_empty() {
+        let lints = if strict && f.errors.is_empty() { lints_of(f, false) } else { [] }
+        if !f.errors.is_empty() || strict && !(f.warnings + lints).is_empty() {
             bad = bad + 1
         }
         if json {
-            for d in f.all {
+            for d in f.all + lints {
                 let j = d.to_json(f.files)
                 if !seen.contains(same_key(j)) {
                     seen[same_key(j)] = true
@@ -660,7 +682,7 @@ fn check_project(cx: Ctx, json: Bool) -> Int {
                 }
             }
         } else {
-            for d in f.warnings + f.errors {
+            for d in f.warnings + lints + f.errors {
                 let r = d.render(f.files)
                 if !seen.contains(same_key(r)) {
                     seen[same_key(r)] = true
@@ -692,7 +714,8 @@ fn check_project(cx: Ctx, json: Bool) -> Int {
             cx.out.print(l)
         }
     } else {
-        cx.err.print(count(errors, "error") + (if warnings > 0 { ", " + count(warnings, "warning") } else { "" }) + " in {bad} of {count(files.len(), "file")}")
+        let said = if errors == 0 { count(warnings, "warning") } else { count(errors, "error") + (if warnings > 0 { ", " + count(warnings, "warning") } else { "" }) }
+        cx.err.print(said + " in {bad} of {count(files.len(), "file")}" + (if strict && warnings > 0 { " (--strict fails on warnings and lints)" } else { "" }))
     }
     if bad == 0 { 0 } else { 1 }
 }
@@ -1022,7 +1045,14 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
     // a build writes limen.lock; check and caps only read it
     let mut git = cx.git
     git.write_lock = true
-    let f = load(err, fs, cx.place, file, git, cx.tm)?
+    // a development build (`build --dev`, `run`, `test`) skips what only
+    // finds mistakes: the warnings are for `check`, `check --strict` and
+    // the editor
+    let mut f = load_with(err, fs, cx.place, file, m.dev, git, cx.tm)?
+    if m.dev {
+        f.warnings = []
+        f.all = f.errors
+    }
     built_front(cx, exec, env, rand, file, m, need, slot, f)
 }
 

@@ -907,8 +907,12 @@ let cmd_caps file all json =
       packages
   end
 
-let checked file =
-  let items, diags, _ = load file in
+(* A development build ([dev]: `build --dev`, `run`) skips what only finds
+   mistakes: the warnings are for `check`, `check --strict` and the editor. *)
+let checked ?(dev = false) file =
+  let items, diags, _ =
+    if dev then (fun (items, ds, infos) -> (items, Diag.errors ds, infos)) (load ~keep_warnings:true file) else load file
+  in
   if diags <> [] then (report diags; exit 1);
   if not (List.exists (function Ast.IFn d -> d.fn_name = "main" | _ -> false) items) then begin
     prerr_endline "error: no `main` function";
@@ -918,7 +922,7 @@ let checked file =
 
 let cmd_build file out dev emit_c =
   Package.write_lock := true;
-  let items = checked file in
+  let items = checked ~dev file in
   let out = match out with Some o -> o | None -> Filename.remove_extension (Filename.basename file) in
   (* a development build marks Limen lines in its C *)
   Lower.lines := dev;
@@ -939,7 +943,7 @@ let cmd_run_native file grant_args prog_args =
   let last_fs = List.fold_left (fun acc g -> if is_fs g then Some g else acc) None grant_args in
   let grant_args = List.filter (fun g -> not (is_fs g)) grant_args @ Option.to_list last_fs in
   let exe =
-    let items = checked file in
+    let items = checked ~dev:true file in
     Lower.lines := true;
     match Native.run_build items with Ok exe -> exe | Error m -> prerr_string (Native.cc_failed m); exit 1
   in
@@ -986,6 +990,8 @@ let () =
    | Some help -> print_string help; exit 0
    | None -> ());
   match args with
+  | "check" :: rest as args when List.mem "--strict" rest ->
+    routed args (fun () -> die_usage "check --strict needs the compiler written in Limen (it runs limen lint's rules)")
   | [ "check" ] as args -> routed args (fun () -> check_project false)
   | [ "check"; "--json" ] as args -> routed args (fun () -> check_project true)
   | [ "check"; file ] as args -> routed args (fun () -> cmd_check file false)

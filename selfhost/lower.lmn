@@ -1347,7 +1347,9 @@ fn checked_call(mut self: Lx, key: Str, targs: List[(Str, types.Ty)], args: List
         Some(rd) if !d.params.any(|p| p.mutable) && rd.params.len() == args.len() => {
             let env = rd.params.map(|p| p.name).zip(args)
             let facts = self.cur.facts
-            let shown = requires_conds(rd).all(|c| self.holds(facts, env, c))
+            // a development build (`lines`) skips proving: the check is
+            // always made, which the program cannot tell from a proof
+            let shown = !self.ro.lines && requires_conds(rd).all(|c| self.holds(facts, env, c))
             let xs = self.lower_args(args)
             if !shown {
                 let rc = self.instance(key + "$requires", targs.filter(|t| rd.generics.contains(t.0)))
@@ -1580,7 +1582,7 @@ fn lower_foreign(mut self: Lx, d: ast.FnDecl, args: List[ast.Expr], ty: types.Ty
                 _ => k.1,
             }))
             let facts = self.cur.facts
-            if !requires_conds(rd).all(|c| self.holds(facts, env, c)) {
+            if self.ro.lines || !requires_conds(rd).all(|c| self.holds(facts, env, c)) {
                 self.contract_check(d.name + "$requires", kept, [], sp)
             }
         },

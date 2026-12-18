@@ -758,7 +758,7 @@ and lower_call f e callee args ty =
       (match rd with
        | Some rd ->
          let env = List.map (fun ((p : param), (a, _)) -> (p.prm_name, match a.edesc with EMut x -> x | _ -> a)) kept in
-         if not (List.for_all (holds f.facts env) (requires_conds rd)) then check "$requires" [] e.espan
+         if !lines || not (List.for_all (holds f.facts env) (requires_conds rd)) then check "$requires" [] e.espan
        | None -> ());
       (* `old(e)`'s values: the `mut` places, before the call *)
       let olds =
@@ -801,7 +801,9 @@ and checked_call f key targs args sp ty =
   match Hashtbl.find_opt f.g.fns (key ^ "$requires") with
   | Some rd when (not (List.exists (fun p -> p.prm_mut) d.fn_params)) && List.length rd.fn_params = List.length args ->
     let env = List.combine (List.map (fun p -> p.prm_name) rd.fn_params) args in
-    let shown = List.for_all (holds f.facts env) (requires_conds rd) in
+    (* a development build ([lines]) skips proving: the check is always made,
+       which the program cannot tell from a proof *)
+    let shown = (not !lines) && List.for_all (holds f.facts env) (requires_conds rd) in
     let xs = lower_args f args in
     if not shown then begin
       let rc = instance f.g (key ^ "$requires") (List.filter (fun (k, _) -> List.mem k rd.fn_gen) targs) in
