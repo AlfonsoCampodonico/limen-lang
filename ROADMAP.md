@@ -756,8 +756,10 @@ of it breaks code, so it can land in a 1.x.
 The goal is builds faster than Go's. bench/suite measures Limen, Go and
 Rust building the same programs, and splits Limen's time into the front
 end and the C compiler (bench/suite/RESULTS.md has the numbers). The front
-end is fast: about 1 s for 73,000 lines. Nearly all the rest is the C
-compiler, and Go is still about 5x faster on a clean build and 10x faster
+end is fast: about 1 s for 73,000 lines with the OCaml compiler
+(the compiler written in Limen, which is the one installed, is slower
+there; see the data-oriented compiler above). Nearly all the rest is the
+C compiler, and Go is still about 5x faster on a clean build and 10x faster
 on an incremental one. So the work is in what Limen hands to the C
 compiler, and then in not handing it a C compiler at all for debug builds.
 
@@ -779,8 +781,9 @@ compiler, and then in not handing it a C compiler at all for debug builds.
   would remove), and the size is what the C compiler pays for at -O0.
 - tcc for dev builds, as a stopgap. With a 30-line shim for the GCC
   builtins it lacks (bench/suite/tcc), TinyCC compiles the 200-module
-  program's dev build in 4.7 s, against 11 s with gcc. Its programs run
-  about 1.3x slower than gcc -O0. But a panic that unwinds through
+  program's dev build in 3.6 s, against 10.7 s with gcc, and the
+  compiler itself in 6 s against 26 s. Its programs run about 1.5x
+  slower than gcc -O0. But a panic that unwinds through
   tcc-compiled frames can hang or crash the program, so it can't be the
   default until panics stop depending on unwind tables.
 - A debug backend of our own: machine code for x86-64 and arm64
