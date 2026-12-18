@@ -28,8 +28,8 @@ pub struct CronTabSpec {
     // Pattern: ^(\d+|\*)(/\d+)?(\s+(\d+|\*)(/\d+)?){4}$
     pub cron_spec: Str @key("cronSpec"),
     pub image: Str,
-    // From 1 to 10. Default: 1.
-    pub replicas: Option[Int],
+    // Default: 1.
+    pub replicas: Option[CronTabSpecReplicas],
     // One of "Allow", "Forbid", "Replace".
     pub concurrency_policy: Option[Str] @key("concurrencyPolicy"),
     pub max_surge: Option[k8s.IntOrString] @key("maxSurge"),
@@ -41,9 +41,11 @@ pub struct CronTabSpec {
     pub timeout: Option[CronTabSpecTimeout],
 }
 
-pub fn cron_tab_spec(cron_spec: Str, image: Str, replicas: Option[Int] = None, concurrency_policy: Option[Str] = None, max_surge: Option[k8s.IntOrString] = None, labels: Option[Map[Str, Str]] = None, env: Option[List[CronTabSpecEnvItem]] = None, config: Option[json.Value] = None, timeout: Option[CronTabSpecTimeout] = None) -> CronTabSpec {
+pub fn cron_tab_spec(cron_spec: Str, image: Str, replicas: Option[CronTabSpecReplicas] = None, concurrency_policy: Option[Str] = None, max_surge: Option[k8s.IntOrString] = None, labels: Option[Map[Str, Str]] = None, env: Option[List[CronTabSpecEnvItem]] = None, config: Option[json.Value] = None, timeout: Option[CronTabSpecTimeout] = None) -> CronTabSpec {
     CronTabSpec { cron_spec, image, replicas, concurrency_policy, max_surge, labels, env, config, timeout }
 }
+
+pub type CronTabSpecReplicas = Int where 1..=10
 
 pub struct CronTabSpecEnvItem {
     pub name: Str,
