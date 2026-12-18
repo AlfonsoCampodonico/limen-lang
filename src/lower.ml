@@ -244,7 +244,8 @@ let rec resolve env (te : ty_expr) : ty =
   | TyMut t -> TMut (resolve env t)
   | TyInt _ -> TUnit
   | TyName ("Array", [ elt; { tdesc = TyInt n; _ } ]) -> TArray (resolve env elt, TLen n)
-  | TyName ("Simd", [ elt; { tdesc = TyInt n; _ } ]) -> TSimd (resolve env elt, n)
+  | TyName ("Simd", [ elt; { tdesc = TyInt n; _ } ]) -> TSimd (resolve env elt, TLen n)
+  | TyName ("Simd", [ elt; { tdesc = TyName (g, []); _ } ]) when List.mem_assoc g env -> TSimd (resolve env elt, List.assoc g env)
   | TyName ("Array", [ elt; { tdesc = TyName (g, []); _ } ]) when List.mem_assoc g env -> TArray (resolve env elt, List.assoc g env)
   | TyName ("dyn", [ { tdesc = TyName (i, args); _ } ]) -> TDyn (i, List.map (resolve env) args)
   | TyName (n, args) -> (
@@ -675,9 +676,14 @@ and lower_call f e callee args ty =
   | EVar "splat" when not_local f "splat" && not (Hashtbl.mem f.g.fns "splat") ->
     let x = lower f (List.hd args) in
     tmp f ty (I.Prim ("simd_splat", ty, [ x ], e.espan))
-  | EVar "simd" when not_local f "simd" && not (Hashtbl.mem f.g.fns "simd") ->
-    let x = lower f (List.hd args) in
-    tmp f ty (I.Prim ("simd_from_array", ty, [ x ], e.espan))
+  | EVar "simd" when not_local f "simd" && not (Hashtbl.mem f.g.fns "simd") -> (
+    match args with
+    | [ src; at ] ->
+      let xs = lower_args f [ src; at ] in
+      tmp f ty (I.Prim ((if tyof f src = TBytes then "simd_load_bytes" else "simd_load_list"), ty, xs, e.espan))
+    | _ ->
+      let x = lower f (List.hd args) in
+      tmp f ty (I.Prim ("simd_from_array", ty, [ x ], e.espan)))
   | EVar "map" when not_local f "map" && not (Hashtbl.mem f.g.fns "map") ->
     let xs = lower_args f args in
     tmp f ty (I.Prim ((if xs = [] then "map_new" else "map_from"), ty, xs, e.espan))
@@ -1197,7 +1203,7 @@ and derive_targs d act =
     match (decl, act) with
     | TParam g, t -> if not (List.mem_assoc g !found) then found := (g, t) :: !found
     | TList a, TList b | TChan a, TChan b | TShared a, TShared b -> m a b
-    | TArray (a, n), TArray (b, k) -> m a b; m n k
+    | TArray (a, n), TArray (b, k) | TSimd (a, n), TSimd (b, k) -> m a b; m n k
     | TNamed (_, xs), TNamed (_, ys) when List.length xs = List.length ys -> List.iter2 m xs ys
     | TFn (xs, r1), TFn (ys, r2) when List.length xs = List.length ys -> List.iter2 m xs ys; m r1 r2
     | _ -> ()

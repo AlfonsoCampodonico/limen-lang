@@ -377,6 +377,16 @@ LC_FN size_t lc_msg_bytes_span(char *out, size_t cap, int64_t at, int64_t n, int
   int k = snprintf(out, cap, "%lld bytes at offset %lld are out of range for bytes of length %lld", (long long)n, (long long)at, (long long)len);
   return k < 0 ? 0 : (size_t)k;
 }
+/* A Simd read of n items of a list at offset at. */
+LC_FN size_t lc_msg_list_span(char *out, size_t cap, int64_t at, int64_t n, int64_t len) {
+  int k = snprintf(out, cap, "%lld items at offset %lld are out of range for a list of length %lld", (long long)n, (long long)at, (long long)len);
+  return k < 0 ? 0 : (size_t)k;
+}
+/* A shuffle's lane index: of one Simd of n lanes, or of two (shuffle_with). */
+LC_FN size_t lc_msg_simd_lane(char *out, size_t cap, int64_t i, int64_t n, int two) {
+  int k = snprintf(out, cap, two ? "lane %lld is out of range for two Simds of %lld lanes" : "lane %lld is out of range for a Simd of %lld lanes", (long long)i, (long long)n);
+  return k < 0 ? 0 : (size_t)k;
+}
 LC_FN size_t lc_msg_bytes_truncate(char *out, size_t cap, int64_t n, int64_t len) {
   int k = snprintf(out, cap, "cannot truncate bytes of length %lld to %lld", (long long)len, (long long)n);
   return k < 0 ? 0 : (size_t)k;

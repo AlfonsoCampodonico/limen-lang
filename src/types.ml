@@ -25,10 +25,11 @@ type ty =
   | TArray of ty * ty
       (* fixed-size array, a value type: the element and the length, a TLen, or
          a type parameter (or variable) standing for one until it is instantiated *)
-  | TSimd of ty * int
+  | TSimd of ty * ty
       (* `Simd[T, N]`: N lanes of a number type or Bool, worked on at once
          by the machine's vector instructions; a value type. The lane type
-         is always a concrete scalar. *)
+         is always a concrete scalar; the number of lanes is a TLen, or a
+         type parameter (or variable) standing for one, as an array's is. *)
   | TLen of int (* an array's length, `3` in `Array[Int, 3]`; never a value's type *)
   | TChan of ty (* channel between tasks *)
   | TAtomic (* an Int tasks share, changed atomically *)
@@ -116,7 +117,7 @@ let rec show t =
   | TCap c -> cap_name c
   | TGroup a -> "Group[" ^ show a ^ "]"
   | TArray (a, n) -> "Array[" ^ show a ^ ", " ^ show n ^ "]"
-  | TSimd (a, n) -> "Simd[" ^ show a ^ ", " ^ string_of_int n ^ "]"
+  | TSimd (a, n) -> "Simd[" ^ show a ^ ", " ^ show n ^ "]"
   | TLen n -> string_of_int n
   | TChan a -> "Chan[" ^ show a ^ "]"
   | TAtomic -> "Atomic"
@@ -139,7 +140,7 @@ let children t =
   | TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed _ | TUnit | TRefined _ | TCap _ | TLen _ | TAtomic | TParam _ | TVar _ | TErr -> []
   | TList a | TGroup a | TChan a | TShared a | TMut a -> [ a ]
   | TArray (a, n) -> [ a; n ]
-  | TSimd (a, _) -> [ a ]
+  | TSimd (a, n) -> [ a; n ]
   | TMap (k, v) -> [ k; v ]
   | TFn (ps, r) -> ps @ [ r ]
   | TNamed (_, args) | TDyn (_, args) -> args
@@ -193,7 +194,7 @@ let rec unify a b =
   | TRefined (x, _), TRefined (y, _) when x = y -> ()
   | TList x, TList y | TGroup x, TGroup y -> unify x y
   | TArray (x, n), TArray (y, m) -> unify n m; unify x y
-  | TSimd (x, n), TSimd (y, m) when n = m -> unify x y
+  | TSimd (x, n), TSimd (y, m) -> unify n m; unify x y
   | TLen n, TLen m when n = m -> ()
   | TChan x, TChan y | TShared x, TShared y -> unify x y
   | TAtomic, TAtomic -> ()
@@ -214,6 +215,7 @@ let rec subst env t =
   | TParam n -> ( match List.assoc_opt n env with Some t' -> t' | None -> t)
   | TList a -> TList (subst env a)
   | TArray (a, n) -> TArray (subst env a, subst env n)
+  | TSimd (a, n) -> TSimd (subst env a, subst env n)
   | TDyn (i, xs) -> TDyn (i, List.map (subst env) xs)
   | TChan a -> TChan (subst env a)
   | TShared a -> TShared (subst env a)
@@ -379,6 +381,7 @@ let rec named_refined t =
   | TRefined (n, _) -> TNamed (n, [])
   | TList a -> TList (named_refined a)
   | TArray (a, n) -> TArray (named_refined a, n)
+  | TSimd (a, n) -> TSimd (named_refined a, n)
   | TDyn (i, xs) -> TDyn (i, List.map named_refined xs)
   | TChan a -> TChan (named_refined a)
   | TShared a -> TShared (named_refined a)
@@ -403,6 +406,7 @@ let rec zonk env t =
   | TRefined (_, b) -> zonk env b (* a refined type is its base from here on *)
   | TList a -> TList (zonk env a)
   | TArray (a, n) -> TArray (zonk env a, (match zonk env n with TLen _ as l -> l | _ -> TLen 0))
+  | TSimd (a, n) -> TSimd (zonk env a, (match zonk env n with TLen _ as l -> l | _ -> TLen 2))
   | TDyn (i, xs) -> TDyn (i, List.map (zonk env) xs)
   | TChan a -> TChan (zonk env a)
   | TShared a -> TShared (zonk env a)

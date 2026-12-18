@@ -112,6 +112,24 @@ let add_type_bounds n args sp =
    length (true) or as a type (false). One cannot be both. *)
 let param_kinds : (string, bool) Hashtbl.t = Hashtbl.create 8
 
+(* Type parameters of the function being resolved used as a `Simd`'s
+   number of lanes, each with the bytes of the widest lane its signature
+   gives them: a call checks that so many lanes of that width fit in 64
+   bytes, and the body cannot make a wider `Simd` of them. *)
+let param_lanes : (string, int) Hashtbl.t = Hashtbl.create 8
+
+(* Set while a body is checked: a `Simd[T, N]` written there must fit the
+   signature's (see [param_lanes]). *)
+let lanes_frozen = ref false
+
+(* [param_lanes] of each generic function, after its signature. *)
+let fn_lanes : (string, (string * int) list) Hashtbl.t = Hashtbl.create 8
+
+(* Calls of functions generic over a `Simd`'s lanes, to check once the
+   types are known: (where, the length passed, the widest lane's bytes,
+   the function, its parameter). *)
+let lanes_pending : (Span.t * ty * int * string * string) list ref = ref []
+
 
 
 type var_kind = KLet | KParam | KPat | KGroup
@@ -385,6 +403,32 @@ let simd_lane_bytes t =
   | TBool -> Some 1
   | _ -> None
 
+let simd_counts = [ 2; 4; 8; 16; 32; 64 ]
+
+(* Why `Simd[lane, n]` cannot be, if it cannot: a message and its notes.
+   [n] is a number, or a type parameter of the function, which fits when
+   its signature has a `Simd` of as many lanes at least as wide. *)
+let simd_unfit lane n =
+  match (simd_lane_bytes lane, repr n) with
+  | Some bytes, TLen n ->
+    if not (List.mem n simd_counts) then Some (sprintf "a `Simd` has 2, 4, 8, 16, 32 or 64 lanes, not %d" n, [])
+    else if n * bytes > 64 then
+      Some
+        ( sprintf "`Simd[%s, %d]` is %d bytes, more than the 64 of the widest vector register" (show lane) n (n * bytes),
+          [ sprintf "`Simd[%s, %d]` is the widest" (show lane) (64 / bytes) ] )
+    else None
+  | Some bytes, TParam g -> (
+    let note = sprintf "a call checks that `%s` lanes of the signature's widest fit in 64 bytes: give the signature a `Simd[%s, %s]`" g (show lane) g in
+    match Hashtbl.find_opt param_lanes g with
+    | Some b when bytes <= b -> None
+    | Some b ->
+      Some (sprintf "`Simd[%s, %s]` could be more than 64 bytes: the signature's `Simd`s of `%s` lanes have lanes of %d byte%s" (show lane) g g b (if b = 1 then "" else "s"), [ note ])
+    | None -> Some (sprintf "`Simd[%s, %s]` needs a `Simd` of `%s` lanes in the signature, which says how many `%s` can be" (show lane) g g g, [ note ]))
+  | _ -> None
+
+(* Do two numbers of lanes say the same? *)
+let same_lanes a b = match (repr a, repr b) with TLen x, TLen y -> x = y | TParam x, TParam y -> x = y | x, y -> x == y
+
 let builtin_types = [ "Int"; "Float"; "Float32"; "Bool"; "Str"; "Bytes"; "List"; "Array"; "Simd"; "Chan"; "Atomic"; "Shared"; "Root"; "Net"; "Fs"; "Stdout"; "Stderr"; "Clock"; "Listen"; "Listener"; "Conn"; "Rand"; "Stdin"; "Env"; "Exec"; "Foreign"; "Revoker"; "Signals"; "UdpConn"; "UdpListener"; "UdpPeer"; "Map" ]
 
 (* Names other languages use for ambient I/O, mapped to the capability way. *)
@@ -424,26 +468,33 @@ let rec resolve ctx env (te : ty_expr) : ty =
     (* generic over the length: `fn sum[N](xs: Array[Int, N])` *)
     param_kind ctx g true tspan;
     TArray (resolve ctx env elt, List.assoc g env)
-  | TyName ("Simd", [ elt; { tdesc = TyInt n; _ } ]) -> (
+  | TyName ("Simd", [ elt; ({ tdesc = TyInt _ | TyName (_, []); _ } as size) ])
+    when (match size.tdesc with TyInt _ -> true | TyName (g, _) -> List.mem_assoc g env | _ -> false) -> (
     let lane = resolve ctx env elt in
+    let n =
+      match size.tdesc with
+      | TyName (g, _) ->
+        (* generic over the lanes: `fn sum[N](v: Simd[Float32, N])` *)
+        param_kind ctx g true size.tspan;
+        List.assoc g env
+      | TyInt n -> TLen n
+      | _ -> TErr
+    in
     match simd_lane_bytes lane with
     | None when repr lane = TErr -> TErr
     | None ->
       err ctx "E0102" elt.tspan (sprintf "a `Simd` lane is a number type or Bool, not `%s`" (show lane))
         ~notes:[ "Int, Int8 to Int32, UInt8 to UInt64, Float, Float32 or Bool" ];
       TErr
-    | Some bytes ->
-      if not (List.mem n [ 2; 4; 8; 16; 32; 64 ]) then begin
-        err ctx "E0102" te.tspan (sprintf "a `Simd` has 2, 4, 8, 16, 32 or 64 lanes, not %d" n);
-        TErr
-      end
-      else if n * bytes > 64 then begin
-        err ctx "E0102" te.tspan
-          (sprintf "`Simd[%s, %d]` is %d bytes, more than the 64 of the widest vector register" (show lane) n (n * bytes))
-          ~notes:[ sprintf "`Simd[%s, %d]` is the widest" (show lane) (64 / bytes) ];
-        TErr
-      end
-      else TSimd (lane, n))
+    | Some bytes -> (
+      (match repr n with
+       | TParam g when not !lanes_frozen ->
+         (* the signature: say how wide its lanes are *)
+         Hashtbl.replace param_lanes g (max bytes (Option.value ~default:0 (Hashtbl.find_opt param_lanes g)))
+       | _ -> ());
+      match simd_unfit lane n with
+      | Some (msg, notes) -> err ctx "E0102" te.tspan msg ~notes; TErr
+      | None -> TSimd (repr lane, n)))
   | TyName ("Simd", _) ->
     err ctx "E0109" te.tspan "`Simd` takes a lane type and a number of lanes, as in `Simd[Float32, 8]`";
     TErr
@@ -715,7 +766,7 @@ let rec params_in acc t =
   match repr t with
   | TParam g -> if List.mem g acc then acc else acc @ [ g ]
   | TList a | TChan a | TGroup a -> params_in acc a
-  | TArray (a, n) -> params_in (params_in acc a) n
+  | TArray (a, n) | TSimd (a, n) -> params_in (params_in acc a) n
   | TMap (k, v) -> params_in (params_in acc k) v
   | TFn (ps, r) -> params_in (List.fold_left params_in acc ps) r
   | TMut a -> params_in acc a
@@ -728,6 +779,7 @@ let rec resolved t =
   | TChan a -> TChan (resolved a)
   | TGroup a -> TGroup (resolved a)
   | TArray (a, n) -> TArray (resolved a, resolved n)
+  | TSimd (a, n) -> TSimd (resolved a, resolved n)
   | TMap (k, v) -> TMap (resolved k, resolved v)
   | TFn (ps, r) -> TFn (List.map resolved ps, resolved r)
   | TMut a -> TMut (resolved a)
@@ -737,6 +789,9 @@ let rec resolved t =
 
 let add_bounds fname env sp =
   if env <> [] then uses_here := (sp, fname, env) :: !uses_here;
+  (match Hashtbl.find_opt fn_lanes fname with
+   | Some ls -> List.iter (fun (g, b) -> match List.assoc_opt g env with Some t -> lanes_pending := (sp, t, b, fname, g) :: !lanes_pending | None -> ()) ls
+   | None -> ());
   if !cur_fn <> "" && not (List.mem fname !refs_here) then refs_here := fname :: !refs_here;
   match Hashtbl.find_opt fn_bounds fname with
   | None -> ()
@@ -1046,7 +1101,7 @@ let bytes_fixed =
     [ (false, 8); (true, 8); (false, 16); (true, 16); (false, 32); (true, 32); (false, 64); (true, 64) ]
 
 (* The methods of Bytes that change it in place, as `push` changes a list. *)
-let bytes_mutators = [ "push"; "push_all"; "truncate"; "clear"; "reserve" ] @ List.map (fun (n, _) -> "put_" ^ n) bytes_fixed
+let bytes_mutators = [ "push"; "push_all"; "truncate"; "clear"; "reserve"; "put_simd" ] @ List.map (fun (n, _) -> "put_" ^ n) bytes_fixed
 
 (* Whether built-in method [m] of a value of type [t] changes its receiver. *)
 let mutator m t =
@@ -1054,6 +1109,19 @@ let mutator m t =
   | ("push" | "truncate"), TList _ | "remove", TMap _ -> true
   | m, TBytes -> List.mem m bytes_mutators
   | _ -> false
+
+(* The conversions of a `Simd`'s number lanes, by method name. *)
+let simd_conversions =
+  [ ("to_int", TInt); ("to_int8", TFixed (true, 8)); ("to_int16", TFixed (true, 16)); ("to_int32", TFixed (true, 32));
+    ("to_uint8", TFixed (false, 8)); ("to_uint16", TFixed (false, 16)); ("to_uint32", TFixed (false, 32)); ("to_uint64", TFixed (false, 64));
+    ("to_float", TFloat); ("to_float32", TFloat32) ]
+
+(* `v.shuffle(idx)`: lane i is v's lane idx[i], so the result has as many
+   lanes as idx has items; `a.shuffle_with(b, idx)` picks from a's lanes
+   then b's. The call checks the result's lanes. *)
+let simd_shuffles t lane =
+  [ ("shuffle", fun () -> let k = fresh () in ([ TArray (TInt, k) ], TSimd (lane, k)));
+    ("shuffle_with", fun () -> let k = fresh () in ([ t; TArray (TInt, k) ], TSimd (lane, k))) ]
 
 let build_methods (t : ty) : (string * (unit -> ty list * ty)) list =
   let m name ps r = (name, fun () -> (ps, r)) in
@@ -1075,6 +1143,8 @@ let build_methods (t : ty) : (string * (unit -> ty list * ty)) list =
       m "push" [ TInt ] TUnit; m "push_all" [ TBytes ] TUnit; m "truncate" [ TInt ] TUnit; m "clear" [] TUnit;
       m "reserve" [ TInt ] TUnit ]
     @ List.concat_map (fun (n, t) -> [ m n [ TInt ] t; m ("put_" ^ n) [ TInt; t ] TUnit ]) bytes_fixed
+    (* `b.put_simd(at, v)`: the call checks that v is a `Simd` *)
+    @ [ ("put_simd", fun () -> let u = fresh () in ([ TInt; u ], TUnit)) ]
   | TInt ->
     [ m "to_str" [] TStr; m "to_float" [] TFloat; m "to_float32" [] TFloat32; m "abs" [] TInt; m "to_char" [] TStr; m "min" [ TInt ] TInt;
       m "max" [ TInt ] TInt; m "shift_right_unsigned" [ TInt ] TInt;
@@ -1109,17 +1179,21 @@ let build_methods (t : ty) : (string * (unit -> ty list * ty)) list =
     [ ("len", fun () -> ([], TInt)); ("get", fun () -> ([ TInt ], opt a)); ("to_list", fun () -> ([], TList a)); ("contains", fun () -> ([ a ], TBool)) ]
   | TSimd (TBool, n) ->
     let mask = TSimd (TBool, n) in
-    [ m "len" [] TInt; m "to_array" [] (TArray (TBool, TLen n)); m "any" [] TBool; m "all" [] TBool; m "count" [] TInt;
+    [ m "len" [] TInt; m "to_array" [] (TArray (TBool, n)); m "any" [] TBool; m "all" [] TBool; m "count" [] TInt;
       m "not" [] mask; m "eq" [ mask ] mask; m "ne" [ mask ] mask;
       (* `mask.choose(a, b)`: a's lane where the mask is true, else b's;
          the call checks that a and b have the mask's lanes *)
       ("choose", fun () -> let u = fresh () in ([ u; u ], u)) ]
+    @ simd_shuffles t TBool
   | TSimd (a, n) ->
     let mask = TSimd (TBool, n) in
-    [ m "len" [] TInt; m "to_array" [] (TArray (a, TLen n));
+    [ m "len" [] TInt; m "to_array" [] (TArray (a, n));
       m "eq" [ t ] mask; m "ne" [ t ] mask; m "lt" [ t ] mask; m "le" [ t ] mask; m "gt" [ t ] mask; m "ge" [ t ] mask;
       m "min" [ t ] t; m "max" [ t ] t; m "sum" [] a; m "min_lane" [] a; m "max_lane" [] a ]
     @ (match a with TFloat | TFloat32 -> [ m "sqrt" [] t ] | _ -> [])
+    @ simd_shuffles t a
+    (* lane by lane, each lane what the scalar conversion gives it *)
+    @ List.filter_map (fun (name, u) -> if u = a then None else Some (m name [] (TSimd (u, n)))) simd_conversions
   | TNamed ("Option", [ a ]) ->
     [ ("is_some", fun () -> ([], TBool)); ("is_none", fun () -> ([], TBool));
       ("map", fun () -> let u = fresh () in ([ TFn ([ a ], u) ], opt u)) ]
@@ -2000,8 +2074,13 @@ and expect ctx f e want =
     e.ety <- want
   | EList es, TSimd (el, n) ->
     List.iter (fun x -> expect ctx f x el) es;
-    if List.length es <> n then
-      err ctx "E0201" e.espan (sprintf "expected %d lane%s for `%s`, found %d" n (plural n) (show want) (List.length es));
+    (match repr n with
+     | TLen n when List.length es <> n ->
+       err ctx "E0201" e.espan (sprintf "expected %d lane%s for `%s`, found %d" n (plural n) (show want) (List.length es))
+     | TLen _ | TErr -> ()
+     | _ ->
+       err ctx "E0201" e.espan (sprintf "a list of %d lanes cannot be a `%s`: it has %s lanes, whatever number that is" (List.length es) (show want) (show n))
+         ~notes:[ "make it with `splat(x)`, or `simd(xs, at)` from a list" ]);
     e.ety <- want
   | EList es, TArray (el, n) ->
     List.iter (fun x -> expect ctx f x el) es;
@@ -2072,6 +2151,8 @@ and needs_type (e : expr) =
   | EClosure (ps, _) -> List.exists (fun (_, t, _) -> t = None) ps
   | EList es -> List.exists needs_type es
   | EStruct (n, _, fields) when is_tuple_name n -> List.exists (fun (_, _, x) -> needs_type x) fields
+  (* `splat(x)` and `simd(src, at)` make the `Simd` expected *)
+  | ECall ({ edesc = EVar ("splat" | "simd"); _ }, _) -> true
   | _ -> false
 
 (* A value used where `dyn I` is expected: box it if its type satisfies I. *)
@@ -2458,21 +2539,36 @@ and check_call ?want ctx f e callee args sp =
       TErr
     | _ -> err ctx "E0107" sp "`splat` takes 1 argument, the value of every lane"; check_args ctx f args; TErr)
   | EVar "simd" when not (is_local f "simd") && not (Hashtbl.mem ctx.fns "simd") -> (
-    (* `simd(a)`: the `Array[T, N]` a as a `Simd[T, N]` *)
     match args with
     | [ a ] -> (
-      (match Option.map repr want with Some (TSimd (l, n)) -> expect ctx f a (TArray (l, TLen n)) | _ -> ignore (check_expr ctx f a));
+      (* `simd(a)`: the `Array[T, N]` a as a `Simd[T, N]` *)
+      (match Option.map repr want with Some (TSimd (l, n)) -> expect ctx f a (TArray (l, n)) | _ -> ignore (check_expr ctx f a));
       match repr a.ety with
+      | _ when Option.map repr want = Some TErr -> TErr
       | TArray (l, n) -> (
-        match (simd_lane_bytes l, repr n) with
-        | Some bytes, TLen n when List.mem n [ 2; 4; 8; 16; 32; 64 ] && n * bytes <= 64 -> TSimd (repr l, n)
+        match (simd_lane_bytes l, simd_unfit l n, repr n) with
+        | Some _, None, (TLen _ | TParam _) -> TSimd (repr l, n)
         | _ ->
           err ctx "E0201" a.espan (sprintf "`Array[%s, %s]` cannot be a `Simd`" (show l) (show n))
             ~notes:[ "a `Simd` has 2, 4, 8, 16, 32 or 64 lanes of a number type or Bool, 64 bytes at most" ];
           TErr)
       | TErr -> TErr
       | t -> err ctx "E0201" a.espan (sprintf "`simd` takes an `Array`, found `%s`" (show t)); TErr)
-    | _ -> err ctx "E0107" sp "`simd` takes 1 argument, an `Array`"; check_args ctx f args; TErr)
+    | [ src; at ] -> (
+      (* `simd(src, at)`: the `Simd` expected here, read from `Bytes` (its
+         lanes little-endian) or a `List` of its lanes, from `at` on *)
+      let ts = check_expr ctx f src in
+      expect ctx f at TInt;
+      match (Option.map repr want, repr ts) with
+      | _, TErr | Some TErr, _ -> TErr
+      | Some (TSimd _ as w), TBytes -> w
+      | Some (TSimd (l, _) as w), TList _ -> unify_at ctx src.espan (TList l) ts; w
+      | _, (TBytes | TList _) ->
+        err ctx "E0207" sp "`simd(src, at)` reads the `Simd` expected here, and none is"
+          ~notes:[ "say which, as in `let v: Simd[UInt8, 16] = simd(b, 0)`" ];
+        TErr
+      | _, t -> err ctx "E0201" src.espan (sprintf "`simd(src, at)` reads from `Bytes` or a `List`, found `%s`" (show t)); TErr)
+    | _ -> err ctx "E0107" sp "`simd` takes an `Array`, or `Bytes` or a `List` and where to read from"; check_args ctx f args; TErr)
   | EVar "panic" when not (is_local f "panic") && not (Hashtbl.mem ctx.fns "panic") ->
     (match args with
      | [ a ] -> expect ctx f a TStr
@@ -3107,9 +3203,37 @@ and check_method_value ?rt ctx f e recv name nsp args =
        | "contains", (TList a | TArray (a, _)) -> compared := (nsp, a, "contains") :: !compared
        | "choose", TSimd (TBool, n) -> (
          match repr r with
-         | TSimd (_, k) when k = n -> ()
+         | TSimd (_, k) when same_lanes k n -> ()
          | TErr -> ()
-         | t -> err ctx "E0201" nsp (sprintf "`choose` picks between two `Simd`s of %d lanes, found `%s`" n (show t)))
+         | t -> err ctx "E0201" nsp (sprintf "`choose` picks between two `Simd`s of %s lanes, found `%s`" (show n) (show t)))
+       | ("shuffle" | "shuffle_with"), TSimd (l, n) -> (
+         (* the result's lanes, then the indices that are written as numbers *)
+         let idx = List.nth args (List.length args - 1) in
+         (match repr r with
+          | TSimd (_, k) when same_lanes k n -> ()
+          | TSimd (_, k) -> (match simd_unfit l k with Some (msg, notes) -> err ctx "E0201" idx.espan msg ~notes | None -> ())
+          | _ -> ());
+         match (repr n, idx.edesc) with
+         | TLen n, EList es ->
+           let top = if name = "shuffle" then n else 2 * n in
+           List.iter
+             (fun (x : expr) ->
+               let v = match x.edesc with EInt v -> Some v | EUn (Neg, { edesc = EInt v; _ }) -> Some (Int64.neg v) | _ -> None in
+               match v with
+               | Some v when Int64.compare v 0L < 0 || Int64.compare v (Int64.of_int top) >= 0 ->
+                 err ctx "E0201" x.espan
+                   (if name = "shuffle" then sprintf "lane %Ld is out of range for a `Simd` of %d lanes" v n
+                    else sprintf "lane %Ld is out of range: `shuffle_with` picks from 0 to %d, the lanes of both" v (top - 1))
+               | _ -> ())
+             es
+         | _ -> ())
+       | name, TSimd (_, n) when List.mem_assoc name simd_conversions -> (
+         match simd_unfit (List.assoc name simd_conversions) n with Some (msg, notes) -> err ctx "E0201" nsp msg ~notes | None -> ())
+       | "put_simd", TBytes -> (
+         match List.map (fun (a : expr) -> repr a.ety) args with
+         | [ _; (TSimd _ | TErr) ] -> ()
+         | [ _; t ] -> err ctx "E0201" (List.nth args 1).espan (sprintf "`put_simd` writes a `Simd`, found `%s`" (show t))
+         | _ -> ())
        | _ -> ());
       r)
 
@@ -4504,6 +4628,23 @@ let check_pending ctx =
                   :: match t with TParam g -> [ sprintf "a type parameter can be a key with the bound `[%s: Key]`" g ] | _ -> []))
     !map_keys;
   map_keys := [];
+  (* calls of functions generic over a `Simd`'s lanes: the lanes passed fit *)
+  List.iter
+    (fun (sp, t, b, fname, g) ->
+      let shown = sprintf "`%s` makes `Simd`s of `%s` lanes up to %d byte%s each" fname g b (if b = 1 then "" else "s") in
+      match repr t with
+      | TLen n when not (List.mem n simd_counts) ->
+        err ctx "E0201" sp (sprintf "`%s` is a number of `Simd` lanes in `%s`, and %d is not 2, 4, 8, 16, 32 or 64" g fname n)
+      | TLen n when n * b > 64 -> err ctx "E0201" sp (sprintf "%s, and %d of them are %d bytes, more than 64" shown n (n * b))
+      | TParam h -> (
+        match Hashtbl.find_opt param_lanes h with
+        | Some b' when b' >= b -> ()
+        | _ ->
+          err ctx "E0201" sp (sprintf "%s, and `%s` could be too many for that" shown h)
+            ~notes:[ sprintf "give this function's signature a `Simd` of `%s` lanes of %d byte%s, so that its calls check it" h b (if b = 1 then "" else "s") ])
+      | _ -> ())
+    (List.rev !lanes_pending);
+  lanes_pending := [];
   List.iter (fun (sp, t, name) -> refuse_compare ctx sp name t) (List.rev !compared);
   if !cur_fn <> "" then begin
     (* a generic function's result made with this use's type arguments:
@@ -4666,8 +4807,11 @@ let contract_purity ctx (d : fn_decl) (s : fsig) =
 
 let check_fn ctx (d : fn_decl) (s : fsig) =
   cur_bounds := Option.value ~default:[] (Hashtbl.find_opt fn_cur_bounds d.fn_name);
-  Hashtbl.reset param_kinds;
+  Hashtbl.reset param_kinds; Hashtbl.reset param_lanes;
   List.iter (fun (g, k) -> Hashtbl.replace param_kinds g k) (Option.value ~default:[] (Hashtbl.find_opt fn_kinds d.fn_name));
+  List.iter (fun (g, b) -> Hashtbl.replace param_lanes g b) (Option.value ~default:[] (Hashtbl.find_opt fn_lanes d.fn_name));
+  lanes_frozen := true;
+  lanes_pending := [];
   pending := [];
   to_infer := [];
   map_keys := [];
@@ -4684,6 +4828,7 @@ let check_fn ctx (d : fn_decl) (s : fsig) =
   foreign_known := [];
   Fun.protect ~finally:(fun () ->
       check_pending ctx;
+      lanes_frozen := false;
       Hashtbl.replace cb_uses d.fn_name (!cb_escaped, List.rev !cb_passes);
       Hashtbl.replace fn_refs d.fn_name (List.rev !refs_here);
       cb_params := [];
@@ -5118,6 +5263,9 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
   Hashtbl.reset fn_bounds;
   Hashtbl.reset fn_cur_bounds;
   Hashtbl.reset fn_kinds;
+  Hashtbl.reset fn_lanes;
+  lanes_pending := [];
+  lanes_frozen := false;
   Hashtbl.reset iface_gen;
   Hashtbl.reset type_bounds;
   Hashtbl.reset deprecated;
@@ -5241,7 +5389,7 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
   List.iter
     (function
       | IType a ->
-        Hashtbl.reset param_kinds;
+        Hashtbl.reset param_kinds; Hashtbl.reset param_lanes;
         (match a.ty_body.tdesc with
          | TyName (i, args) when Hashtbl.mem ifaces i && not (List.mem i builtin_bounds) ->
            (* another name for an interface with its arguments, used as a bound: `type Ints = Container[Int]` *)
@@ -5251,7 +5399,7 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
         pending := []
       | IStruct s when not (registered ctx.structs s.st_name s) -> ()
       | IStruct s ->
-        Hashtbl.reset param_kinds;
+        Hashtbl.reset param_kinds; Hashtbl.reset param_lanes;
         (if s.st_foreign <> None then match Ffi.struct_fields s with Ok _ -> () | Error es -> List.iter (fun (sp, m) -> err ctx "E0330" sp m) es);
         let env = List.map (fun g -> (g, TParam g)) s.st_gen in
         let seen = Hashtbl.create 8 in
@@ -5297,7 +5445,7 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
         take_pending (own_bounds s.st_name)
       | IEnum e ->
         if registered ctx.enums e.en_name e then begin
-          Hashtbl.reset param_kinds;
+          Hashtbl.reset param_kinds; Hashtbl.reset param_lanes;
           let env = List.map (fun g -> (g, TParam g)) e.en_gen in
           let vs =
             List.filter_map
@@ -5461,7 +5609,7 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
     List.filter_map
       (function
         | IFn d ->
-          Hashtbl.reset param_kinds;
+          Hashtbl.reset param_kinds; Hashtbl.reset param_lanes;
           let env = List.map (fun g -> (g, TParam g)) d.fn_gen in
           let ps, ret =
             match d.fn_foreign with
@@ -5502,6 +5650,7 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
           let all = merge_bounds declared (implied_bounds ctx d.fn_gen ps) in
           Hashtbl.replace fn_cur_bounds d.fn_name all;
           Hashtbl.replace fn_kinds d.fn_name (List.of_seq (Hashtbl.to_seq param_kinds));
+          if Hashtbl.length param_lanes > 0 then Hashtbl.replace fn_lanes d.fn_name (List.sort compare (List.of_seq (Hashtbl.to_seq param_lanes)));
           take_pending all;
           check_stored ctx;
           (* a clash with a built-in method written in Limen is reported by check_self *)

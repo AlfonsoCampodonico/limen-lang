@@ -553,8 +553,14 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             for x in es {
                 expect(mut st, cx, fx, x, el)
             }
-            if es.len() != n {
-                st.report(diag.error("E0201", e.span, "expected {n} lane{env.plural(n)} for `{st.show(want)}`, found {es.len()}"))
+            match st.subst.repr(n) {
+                TLen(n) => if es.len() != n {
+                    st.report(diag.error("E0201", e.span, "expected {n} lane{env.plural(n)} for `{st.show(want)}`, found {es.len()}"))
+                },
+                TErr => {},
+                _ => {
+                    st.report(diag.error("E0201", e.span, "a list of {es.len()} lanes cannot be a `{st.show(want)}`: it has {st.show(n)} lanes, whatever number that is").note("make it with `splat(x)`, or `simd(xs, at)` from a list"))
+                },
             }
             st.set_type(e, want)
         },
@@ -787,6 +793,8 @@ pub fn needs_type(st: env.State, e: ast.Expr) -> Bool {
         EClosure(ps, _) => ps.any(|p| p.ty.is_none()),
         EList(es) => es.any(|x| needs_type(st, x)),
         EStruct(n, _, fields) if ast.is_tuple_name(n) => fields.any(|x| needs_type(st, x.value)),
+        // `splat(x)` and `simd(src, at)` make the `Simd` expected
+        ECall(callee, _) => is_simd_maker(st, callee),
         _ => false,
     }
 }
@@ -1225,6 +1233,14 @@ pub fn refuse_compare(mut st: env.State, sp: ast.Span, name: Str, t: types.Ty) {
 fn add_bounds(mut st: env.State, cx: env.Cx, name: Str, inst: List[(Str, types.Ty)], sp: ast.Span) {
     if !inst.is_empty() {
         st.uses_here = [(sp, name, inst)] + st.uses_here
+    }
+    for (g, b) in cx.fn_lanes.get(name) ?? [] {
+        match inst.find(|p| p.0 == g) {
+            Some((_, t)) => {
+                st.lanes_pending = [(sp, t, b, name, g)] + st.lanes_pending
+            },
+            None => {},
+        }
     }
     if st.cur_fn != "" && !st.refs_here.contains(name) {
         st.refs_here = [name] + st.refs_here
@@ -1689,42 +1705,67 @@ fn builtin_call(mut st: env.State, cx: env.Cx, fx: env.Fx, n: Str, args: List[as
                 },
             }
         },
-        // `simd(a)`: the `Array[T, N]` a as a `Simd[T, N]`
-        "simd" => match args {
-            [a] => {
-                let w = match want {
-                    Some(t) => st.subst.repr(t),
-                    None => TErr,
-                }
-                match w {
-                    TSimd(l, n) => expect(mut st, cx, fx, a, TArray(l, TLen(n))),
-                    _ => {
-                        let _ = check_expr(mut st, cx, fx, a)
-                    },
-                }
-                let at = st.subst.repr(st.type_of(a))
-                match at {
-                    TArray(l, k) => {
-                        let l = st.subst.repr(l)
-                        match (env.simd_lane_bytes(l), st.subst.repr(k)) {
-                            (Some(bytes), TLen(n)) if [2, 4, 8, 16, 32, 64].contains(n) && n * bytes <= 64 => Some(TSimd(l, n)),
-                            _ => {
-                                st.report(diag.error("E0201", a.span, "`Array[{st.show(l)}, {st.show(k)}]` cannot be a `Simd`").note("a `Simd` has 2, 4, 8, 16, 32 or 64 lanes of a number type or Bool, 64 bytes at most"))
-                                Some(TErr)
-                            },
-                        }
-                    },
-                    TErr => Some(TErr),
-                    t => {
-                        st.report(diag.error("E0201", a.span, "`simd` takes an `Array`, found `{st.show(t)}`"))
-                        Some(TErr)
-                    },
-                }
-            },
-            _ => {
-                wrong_count(mut st, cx, fx, args, sp, "`simd` takes 1 argument, an `Array`")
-                Some(TErr)
-            },
+        "simd" => {
+            let w = match want {
+                Some(t) => Some(st.subst.repr(t)),
+                None => None,
+            }
+            match args {
+                // `simd(a)`: the `Array[T, N]` a as a `Simd[T, N]`
+                [a] => {
+                    match w {
+                        Some(TSimd(l, n)) => expect(mut st, cx, fx, a, TArray(l, n)),
+                        _ => {
+                            let _ = check_expr(mut st, cx, fx, a)
+                        },
+                    }
+                    let at = st.subst.repr(st.type_of(a))
+                    match (w, at) {
+                        (Some(TErr), _) => Some(TErr),
+                        (_, TArray(l, k)) => {
+                            let l = st.subst.repr(l)
+                            match (env.simd_lane_bytes(l), st.simd_unfit(l, k), st.subst.repr(k)) {
+                                (Some(_), None, TLen(_)) | (Some(_), None, TParam(_)) => Some(TSimd(l, k)),
+                                _ => {
+                                    st.report(diag.error("E0201", a.span, "`Array[{st.show(l)}, {st.show(k)}]` cannot be a `Simd`").note("a `Simd` has 2, 4, 8, 16, 32 or 64 lanes of a number type or Bool, 64 bytes at most"))
+                                    Some(TErr)
+                                },
+                            }
+                        },
+                        (_, TErr) => Some(TErr),
+                        (_, t) => {
+                            st.report(diag.error("E0201", a.span, "`simd` takes an `Array`, found `{st.show(t)}`"))
+                            Some(TErr)
+                        },
+                    }
+                },
+                // `simd(src, at)`: the `Simd` expected here, read from `Bytes`
+                // (its lanes little-endian) or a `List` of its lanes, from `at` on
+                [src, at] => {
+                    let ts = st.subst.repr(check_expr(mut st, cx, fx, src))
+                    expect(mut st, cx, fx, at, TInt)
+                    match (w, ts) {
+                        (_, TErr) | (Some(TErr), _) => Some(TErr),
+                        (Some(TSimd(l, n)), TBytes) => Some(TSimd(l, n)),
+                        (Some(TSimd(l, n)), TList(_)) => {
+                            st.unify_at(src.span, TList(l), ts)
+                            Some(TSimd(l, n))
+                        },
+                        (_, TBytes) | (_, TList(_)) => {
+                            st.report(diag.error("E0207", sp, "`simd(src, at)` reads the `Simd` expected here, and none is").note("say which, as in `let v: Simd[UInt8, 16] = simd(b, 0)`"))
+                            Some(TErr)
+                        },
+                        (_, t) => {
+                            st.report(diag.error("E0201", src.span, "`simd(src, at)` reads from `Bytes` or a `List`, found `{st.show(t)}`"))
+                            Some(TErr)
+                        },
+                    }
+                },
+                _ => {
+                    wrong_count(mut st, cx, fx, args, sp, "`simd` takes an `Array`, or `Bytes` or a `List` and where to read from")
+                    Some(TErr)
+                },
+            }
         },
         "panic" => {
             match args {
@@ -2986,11 +3027,75 @@ fn builtin_method_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, r
             st.compared = [(nsp, a, "contains")] + st.compared
         },
         ("choose", TSimd(TBool, n)) => match st.subst.repr(m.result) {
-            TSimd(_, k) if k == n => {},
+            TSimd(_, k) if st.same_lanes(k, n) => {},
             TErr => {},
             t => {
-                st.report(diag.error("E0201", nsp, "`choose` picks between two `Simd`s of {n} lanes, found `{st.show(t)}`"))
+                st.report(diag.error("E0201", nsp, "`choose` picks between two `Simd`s of {st.show(n)} lanes, found `{st.show(t)}`"))
             },
+        },
+        ("shuffle", TSimd(l, n)) | ("shuffle_with", TSimd(l, n)) => {
+            // the result's lanes, then the indices that are written as numbers
+            let idx = args[args.len() - 1]
+            match st.subst.repr(m.result) {
+                TSimd(_, k) if st.same_lanes(k, n) => {},
+                TSimd(_, k) => match st.simd_unfit(l, k) {
+                    Some((msg, notes)) => {
+                        let mut d = diag.error("E0201", idx.span, msg)
+                        for x in notes {
+                            d = d.note(x)
+                        }
+                        st.report(d)
+                    },
+                    None => {},
+                },
+                _ => {},
+            }
+            match (st.subst.repr(n), env.form(st.rewrites, idx)) {
+                (TLen(n), EList(es)) => {
+                    let top = if name == "shuffle" { n } else { 2 * n }
+                    for x in es {
+                        let v = match env.form(st.rewrites, x) {
+                            EInt(v) => Some(v),
+                            EUn(Neg, y) => match env.form(st.rewrites, y) {
+                                EInt(v) => Some(0 - v),
+                                _ => None,
+                            },
+                            _ => None,
+                        }
+                        match v {
+                            Some(v) if v < 0 || v >= top => {
+                                let msg = if name == "shuffle" {
+                                    "lane {v} is out of range for a `Simd` of {n} lanes"
+                                } else {
+                                    "lane {v} is out of range: `shuffle_with` picks from 0 to {top - 1}, the lanes of both"
+                                }
+                                st.report(diag.error("E0201", x.span, msg))
+                            },
+                            _ => {},
+                        }
+                    }
+                },
+                _ => {},
+            }
+        },
+        (_, TSimd(_, n)) if builtins.simd_conversion(name).is_some() => {
+            match st.simd_unfit(builtins.simd_conversion(name) ?? TErr, n) {
+                Some((msg, notes)) => {
+                    let mut d = diag.error("E0201", nsp, msg)
+                    for x in notes {
+                        d = d.note(x)
+                    }
+                    st.report(d)
+                },
+                None => {},
+            }
+        },
+        ("put_simd", TBytes) => match args.map(|a| st.subst.repr(st.type_of(a))) {
+            [_, TSimd(_, _)] | [_, TErr] => {},
+            [_, t] => {
+                st.report(diag.error("E0201", args[1].span, "`put_simd` writes a `Simd`, found `{st.show(t)}`"))
+            },
+            _ => {},
         },
         _ => {},
     }

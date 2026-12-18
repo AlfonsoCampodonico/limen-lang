@@ -16,7 +16,7 @@ use types
 
 // The prims eval.lmn implements itself.
 pub fn in_eval() -> List[Str] {
-    ["map_at", "atomic_new", "atomic_get", "atomic_set", "atomic_add", "atomic_swap", "atomic_compare_and_set", "shared_new", "shared_get", "shared_set", "shared_update", "keep", "simd_splat", "simd_from_array", "simd_len", "simd_to_array", "simd_bitnot", "simd_eq", "simd_ne", "simd_lt", "simd_le", "simd_gt", "simd_ge", "simd_min", "simd_max", "simd_sqrt", "simd_sum", "simd_min_lane", "simd_max_lane", "simd_any", "simd_all", "simd_count", "simd_not", "simd_choose"]
+    ["map_at", "atomic_new", "atomic_get", "atomic_set", "atomic_add", "atomic_swap", "atomic_compare_and_set", "shared_new", "shared_get", "shared_set", "shared_update", "keep", "simd_splat", "simd_from_array", "simd_len", "simd_to_array", "simd_bitnot", "simd_eq", "simd_ne", "simd_lt", "simd_le", "simd_gt", "simd_ge", "simd_min", "simd_max", "simd_sqrt", "simd_sum", "simd_min_lane", "simd_max_lane", "simd_any", "simd_all", "simd_count", "simd_not", "simd_choose", "simd_load_bytes", "simd_load_list", "simd_shuffle", "simd_shuffle_with"] + builtins.simd_conversions().map(|c| "simd_" + c.0)
 }
 
 // The prims that only a refused program reaches: channels, and the
@@ -119,6 +119,12 @@ pub fn bytes_fault(b: Bytes, name: Str, args: List[eval_value.Value]) -> Option[
             let k = eval_value.int_of(args[0])
             if k < 0 { Some("byte count {k} is negative") } else { None }
         },
+        // the `Simd` already as its bytes (eval.lmn)
+        "put_simd" => {
+            let at = eval_value.int_of(args[0])
+            let size = eval_value.bytes_of(args[1]).len()
+            if at < 0 || at > n - size { Some("{size} bytes at offset {at} are out of range for bytes of length {n}") } else { None }
+        },
         _ if name.starts_with("put_") => {
             let at = eval_value.int_of(args[0])
             let size = match builtins.bytes_fixed().find(|f| "put_" + f.0 == name) {
@@ -145,6 +151,12 @@ pub fn bytes_change(b: Bytes, name: Str, args: List[eval_value.Value]) -> Bytes 
         "truncate" => b.truncate(x(0)),
         "clear" => b.clear(),
         "reserve" => b.reserve(x(0)),
+        "put_simd" => {
+            let at = x(0)
+            for (j, y) in eval_value.bytes_of(args[1]).to_list().with_index() {
+                b[at + j] = y
+            }
+        },
         "put_u8" => b.put_u8(x(0), x(1).to_uint8()),
         "put_i8" => b.put_i8(x(0), x(1).to_int8()),
         "put_u16_be" => b.put_u16_be(x(0), x(1).to_uint16()),
@@ -342,5 +354,174 @@ pub fn call(name: Str, rt: types.Ty, args: List[eval_value.Value], io: eval_valu
         "cap_read_line" => Ok(eval_value.opt(io.input.read_line().map(|s| VText(s)))),
         "cap_read_all" => Ok(VText(io.input.read_all())),
         _ => panic("eval: unknown primitive " + name),
+    }
+}
+
+// ---------- Simd lanes in Bytes ----------
+
+// The bytes a `Simd` lane of type `l` takes in memory.
+pub fn lane_size(l: types.Ty) -> Int {
+    match l {
+        TInt | TFloat => 8,
+        TFloat32 => 4,
+        TFixed(_, b) => b / 8,
+        _ => 1,
+    }
+}
+
+// The IEEE 754 bits of `x` with `mbits` bits of fraction and an exponent
+// biased by `bias`: 52 and 1023 for a Float, 23 and 127 for a Float32 (`x`
+// one exactly). Limen has no access to a Float's bits, so this takes it
+// apart with arithmetic that is exact: scaling by two. A NaN is the quiet
+// one with no sign.
+fn float_bits(x: Float, mbits: Int, bias: Int) -> Int {
+    let top = 2 * bias + 1
+    if x != x {
+        return (top << mbits) | (1 << (mbits - 1))
+    }
+    let ebits = if mbits == 52 { 11 } else { 8 }
+    let negative = x < 0.0 || (x == 0.0 && 1.0 / x < 0.0)
+    let sign = if negative { 1 << (mbits + ebits) } else { 0 }
+    let a = x.abs()
+    if a == 0.0 {
+        return sign
+    }
+    if a == a * 2.0 {
+        return sign | (top << mbits)
+    }
+    // the smallest normal number, 2^(1 - bias)
+    let mut least = 1.0
+    for _ in 0..<(bias - 1) {
+        least = least / 2.0
+    }
+    if a < least {
+        let mut m = a
+        for _ in 0..<(bias - 1 + mbits) {
+            m = m * 2.0
+        }
+        return sign | m.to_int()
+    }
+    let mut m = a
+    let mut e = 0
+    while m >= 2.0 {
+        m = m / 2.0
+        e = e + 1
+    }
+    while m < 1.0 {
+        m = m * 2.0
+        e = e - 1
+    }
+    let mut f = m - 1.0
+    for _ in 0..<mbits {
+        f = f * 2.0
+    }
+    sign | ((e + bias) << mbits) | f.to_int()
+}
+
+// The number of the IEEE 754 bits `n` (see float_bits).
+fn float_of_bits(n: Int, mbits: Int, bias: Int) -> Float {
+    let ebits = if mbits == 52 { 11 } else { 8 }
+    let top = (1 << ebits) - 1
+    let negative = ((n >> (mbits + ebits)) & 1) == 1
+    let e = (n >> mbits) & top
+    let frac = n & ((1 << mbits) - 1)
+    let v = if e == top {
+        if frac == 0 { 1.0 / 0.0 } else { 0.0 / 0.0 }
+    } else {
+        let mut v = if e == 0 { frac.to_float() } else { (frac + (1 << mbits)).to_float() }
+        let mut k = (if e == 0 { 1 } else { e }) - bias - mbits
+        while k > 0 {
+            v = v * 2.0
+            k = k - 1
+        }
+        while k < 0 {
+            v = v / 2.0
+            k = k + 1
+        }
+        v
+    }
+    if negative { 0.0 - v } else { v }
+}
+
+// A lane's bits, as many as it takes, the low ones first.
+fn lane_bits(l: types.Ty, v: eval_value.Value) -> Int {
+    match l {
+        TBool => if eval_value.bool_of(v) { 1 } else { 0 },
+        TFloat => float_bits(eval_value.float_of(v), 52, 1023),
+        TFloat32 => float_bits(eval_value.float32_of(v).to_float(), 23, 127),
+        _ => eval_value.int_of(v),
+    }
+}
+
+// The lanes `xs` of type `l` as memory holds them: little-endian.
+pub fn simd_bytes(l: types.Ty, xs: List[eval_value.Value]) -> Bytes {
+    let size = lane_size(l)
+    let mut b = bytes_of(0, xs.len() * size)
+    for (i, x) in xs.with_index() {
+        let bits = lane_bits(l, x)
+        for j in 0..<size {
+            b[i * size + j] = (bits >> (8 * j)) & 255
+        }
+    }
+    b
+}
+
+// `n` lanes of type `l` from `b` at `at` (in range): a Bool lane is a byte
+// that is not 0.
+pub fn simd_of_bytes(l: types.Ty, n: Int, b: Bytes, at: Int) -> eval_value.Value {
+    let size = lane_size(l)
+    let mut xs: List[eval_value.Value] = []
+    for i in 0..<n {
+        let mut bits = 0
+        for j in 0..<size {
+            bits = bits | (b[at + i * size + j] << (8 * j))
+        }
+        xs.push(match l {
+            TBool => VBool(bits != 0),
+            TInt => VInt(bits),
+            TFloat => VFloat(float_of_bits(bits, 52, 1023)),
+            TFloat32 => VFloat32(float_of_bits(bits, 23, 127).to_float32()),
+            TFixed(true, w) => VInt(eval_value.sext(bits, w)),
+            TFixed(false, w) => VUInt(eval_value.wrap(bits, w)),
+            _ => VInt(bits),
+        })
+    }
+    VList(xs)
+}
+
+// A number lane `v` of type `l` as type `u`, as the scalar conversion
+// gives it (a float to a fixed-size integer goes through `to_int()`), as
+// natively.
+pub fn convert_lane(l: types.Ty, u: types.Ty, v: eval_value.Value) -> eval_value.Value {
+    let unsigned = match l {
+        TFixed(false, _) => true,
+        _ => false,
+    }
+    let float = match l {
+        TFloat => Some(eval_value.float_of(v)),
+        TFloat32 => Some(eval_value.float32_of(v).to_float()),
+        _ => None,
+    }
+    match u {
+        TFloat32 => VFloat32(match l {
+            TFloat => eval_value.float_of(v).to_float32(),
+            TFloat32 => eval_value.float32_of(v),
+            _ => if unsigned { eval_value.u64(eval_value.int_of(v)).to_float32() } else { eval_value.int_of(v).to_float32() },
+        }),
+        TFloat => VFloat(match float {
+            Some(f) => f,
+            None => if unsigned { eval_value.u64(eval_value.int_of(v)).to_float() } else { eval_value.int_of(v).to_float() },
+        }),
+        _ => {
+            let n = match float {
+                Some(f) => f.to_int(),
+                None => eval_value.int_of(v),
+            }
+            match u {
+                TFixed(true, w) => VInt(eval_value.sext(n, w)),
+                TFixed(false, w) => VUInt(eval_value.wrap(n, w)),
+                _ => VInt(n),
+            }
+        },
     }
 }

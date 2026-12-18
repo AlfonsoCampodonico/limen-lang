@@ -45,8 +45,9 @@ pub enum Ty {
     TArray(Ty, Ty),
     // `Simd[T, N]`: N lanes of a number type or Bool, worked on at once by
     // the machine's vector instructions; a value type. The lane type is
-    // always a concrete scalar.
-    TSimd(Ty, Int),
+    // always a concrete scalar; the number of lanes is a TLen, or a type
+    // parameter (or variable) standing for one, as an array's is.
+    TSimd(Ty, Ty),
     // an array's length, `3` in `Array[Int, 3]`; never a value's type
     TLen(Int),
     TChan(Ty),
@@ -211,7 +212,7 @@ pub fn show(self: Subst, t: Ty) -> Str {
         TCap(c) => c,
         TGroup(a) => "Group[{self.show(a)}]",
         TArray(a, n) => "Array[{self.show(a)}, {self.show(n)}]",
-        TSimd(a, n) => "Simd[{self.show(a)}, {n}]",
+        TSimd(a, n) => "Simd[{self.show(a)}, {self.show(n)}]",
         TLen(n) => "{n}",
         TChan(a) => "Chan[{self.show(a)}]",
         TAtomic => "Atomic",
@@ -235,7 +236,7 @@ pub fn children(self: Subst, t: Ty) -> List[Ty] {
         TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TRefined(_, _) | TCap(_) | TLen(_) | TAtomic | TParam(_) | TVar(_) | TErr => [],
         TList(a) | TGroup(a) | TChan(a) | TShared(a) | TMut(a) => [a],
         TArray(a, n) => [a, n],
-        TSimd(a, _) => [a],
+        TSimd(a, n) => [a, n],
         TMap(k, v) => [k, v],
         TFn(ps, r) => ps + [r],
         TNamed(_, args) | TDyn(_, args) => args,
@@ -335,7 +336,7 @@ pub fn unify(self: Subst, a: Ty, b: Ty) -> (Bool, Subst) {
         (TMut(x), TMut(y)) => s.unify(x, y),
         // the length first, as OCaml does
         (TArray(x, n), TArray(y, m)) => s.unify_all([n, x], [m, y]),
-        (TSimd(x, n), TSimd(y, m)) if n == m => s.unify(x, y),
+        (TSimd(x, n), TSimd(y, m)) => s.unify_all([n, x], [m, y]),
         (TLen(n), TLen(m)) if n == m => (true, s),
         (TMap(k1, v1), TMap(k2, v2)) => s.unify_all([k1, v1], [k2, v2]),
         (TFn(p1, r1), TFn(p2, r2)) => {
@@ -395,6 +396,11 @@ fn subst_changed(self: Subst, env: List[(Str, Ty)], t: Ty) -> Option[Ty] {
             let a2 = self.subst_changed(env, a)
             let n2 = self.subst_changed(env, n)
             if a2.is_none() && n2.is_none() { None } else { Some(TArray(a2 ?? a, n2 ?? n)) }
+        },
+        TSimd(a, n) => {
+            let a2 = self.subst_changed(env, a)
+            let n2 = self.subst_changed(env, n)
+            if a2.is_none() && n2.is_none() { None } else { Some(TSimd(a2 ?? a, n2 ?? n)) }
         },
         TDyn(i, xs) => match self.subst_all(env, xs) {
             Some(ys) => Some(TDyn(i, ys)),
@@ -708,6 +714,10 @@ pub fn zonk(self: Subst, env: List[(Str, Ty)], t: Ty) -> Ty {
         TArray(a, n) => TArray(self.zonk(env, a), match self.zonk(env, n) {
             TLen(k) => TLen(k),
             _ => TLen(0),
+        }),
+        TSimd(a, n) => TSimd(self.zonk(env, a), match self.zonk(env, n) {
+            TLen(k) => TLen(k),
+            _ => TLen(2),
         }),
         TDyn(i, xs) => TDyn(i, all(xs)),
         TChan(a) => TChan(self.zonk(env, a)),

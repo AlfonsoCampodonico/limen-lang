@@ -165,7 +165,7 @@ fn value_of(mut src: Source, t: shape.Type, size: Int) -> shape.Value {
     let inner = (size / 2).max(1)
     match t {
         shape.IntType => shape.Int(int_of(mut src, size)),
-        shape.FloatType => shape.Float(float_of(mut src, size)),
+        shape.FloatType | shape.Float32Type => shape.Float(float_of(mut src, size)),
         shape.BoolType => shape.Bool(draw(mut src, 2) == 1),
         shape.StrType => shape.Str(str_of(mut src, size)),
         shape.BytesType => shape.Bytes(bytes_from(mut src, size)),
@@ -177,6 +177,13 @@ fn value_of(mut src: Source, t: shape.Type, size: Int) -> shape.Value {
                 items.push(value_of(mut src, ts[0], inner))
             }
             shape.Items(items)
+        },
+        shape.Simd(ts, n) => {
+            let mut lanes: List[shape.Value] = []
+            for _ in 0..<n {
+                lanes.push(value_of(mut src, ts[0], size))
+            }
+            shape.Items(lanes)
         },
         shape.Option(ts) => if draw(mut src, 4) == 0 { shape.Null } else { value_of(mut src, ts[0], size) },
         shape.Map(ts) => {

@@ -740,6 +740,16 @@ __attribute__((noreturn)) W_RT void w_panic_bytes_span(int64_t at, int64_t n, in
   lc_msg_bytes_span(m, sizeof m, at, n, len);
   w_panic_c(m, where);
 }
+__attribute__((noreturn)) W_RT void w_panic_list_span(int64_t at, int64_t n, int64_t len, const char *where) {
+  char m[LC_MSG_MAX];
+  lc_msg_list_span(m, sizeof m, at, n, len);
+  w_panic_c(m, where);
+}
+__attribute__((noreturn)) W_RT void w_panic_simd_lane(int64_t i, int64_t n, int two, const char *where) {
+  char m[LC_MSG_MAX];
+  lc_msg_simd_lane(m, sizeof m, i, n, two);
+  w_panic_c(m, where);
+}
 __attribute__((noreturn)) W_RT void w_panic_bytes_count(int64_t n, const char *where) {
   char m[LC_MSG_MAX];
   lc_msg_bytes_count(m, sizeof m, n);

@@ -1228,7 +1228,7 @@ let rec concrete t =
   match repr t with
   | TParam _ | TVar _ -> false
   | TList a | TChan a | TShared a | TGroup a -> concrete a
-  | TMap (a, b) | TArray (a, b) -> concrete a && concrete b
+  | TMap (a, b) | TArray (a, b) | TSimd (a, b) -> concrete a && concrete b
   | TNamed (_, args) | TDyn (_, args) -> List.for_all concrete args
   | TFn (ps, r) -> List.for_all concrete ps && concrete r
   | _ -> true
@@ -1533,6 +1533,7 @@ let expand ?json ?yaml ?toml ?(rows = []) ?proto ?grpc ?shape ?(convs = Hashtbl.
           | TList a -> te (TyName ("List", [ as_written a ]))
           | TMap (k, v) -> te (TyName ("Map", [ as_written k; as_written v ]))
           | TNamed (n, args) -> te (TyName (n, List.map as_written args))
+          | TSimd (l, n) -> te (TyName ("Simd", [ as_written l; (match repr n with TLen k -> te (TyInt k) | n -> te (TyName (show n, []))) ]))
           | t -> te (TyName (show t, []))
         in
         match (match e.einst with [ (_, t) ] -> repr t | _ -> TErr) with

@@ -816,6 +816,8 @@ W_RT WStr *Bytes_of(int64_t v, int64_t n, const char *where);
 __attribute__((noreturn)) W_RT void w_panic_byte(int64_t v, const char *where);
 __attribute__((noreturn)) W_RT void w_panic_bytes_index(int64_t i, int64_t len, const char *where);
 __attribute__((noreturn)) W_RT void w_panic_bytes_span(int64_t at, int64_t n, int64_t len, const char *where);
+__attribute__((noreturn)) W_RT void w_panic_list_span(int64_t at, int64_t n, int64_t len, const char *where);
+__attribute__((noreturn)) W_RT void w_panic_simd_lane(int64_t i, int64_t n, int two, const char *where);
 __attribute__((noreturn)) W_RT void w_panic_bytes_count(int64_t n, const char *where);
 W_RT void Bytes_make(WStr **p, int64_t need);
 static inline void Bytes_own(WStr **p, int64_t need) {
@@ -857,6 +859,22 @@ static inline void w_bytes_wr(WStr **p, int64_t at, uint64_t x, int n, bool be, 
   if (be) for (int i = n - 1; i >= 0; i--) { q[i] = (unsigned char)x; x >>= 8; }
   else for (int i = 0; i < n; i++) { q[i] = (unsigned char)x; x >>= 8; }
 }
+/* A Simd's n bytes at an offset, in the machine's order: little-endian
+   on every target Limen builds for, so lane i is bytes at + i*size on. */
+static inline const unsigned char *w_simd_rd(WStr *b, int64_t at, int64_t n, const char *where) {
+  if (at < 0 || at > b->len - n) w_panic_bytes_span(at, n, b->len, where);
+  return (const unsigned char *)b->data + at;
+}
+static inline unsigned char *w_simd_wr(WStr **p, int64_t at, int64_t n, const char *where) {
+  if (at < 0 || at > (*p)->len - n) w_panic_bytes_span(at, n, (*p)->len, where);
+  Bytes_own(p, (*p)->len);
+  return (unsigned char *)(*p)->data + at;
+}
+#define Bytes_put_simd(p, at, v, where)                                     \
+  do {                                                                      \
+    __typeof__(v) v_ = (v);                                                 \
+    memcpy(w_simd_wr((p), (at), (int64_t)sizeof v_, (where)), &v_, sizeof v_); \
+  } while (0)
 #define W_BYTES_FIXED(name, T, n, be)                                                                                  \
   static inline T Bytes_##name(WStr *b, int64_t at, const char *where) { return (T)w_bytes_rd(b, at, n, be, where); } \
   static inline void Bytes_put_##name(WStr **p, int64_t at, T x, const char *where) { w_bytes_wr(p, at, (uint64_t)x, n, be, where); }

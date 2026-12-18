@@ -196,7 +196,7 @@ pub fn show(t: types.Ty) -> Str {
         TCap(c) => c,
         TGroup(a) => "Group[" + show(a) + "]",
         TArray(a, n) => "Array[" + show(a) + ", " + show(n) + "]",
-        TSimd(a, n) => "Simd[" + show(a) + ", {n}]",
+        TSimd(a, n) => "Simd[" + show(a) + ", " + show(n) + "]",
         TLen(n) => "{n}",
         TChan(a) => "Chan[" + show(a) + "]",
         TAtomic => "Atomic",
@@ -583,8 +583,9 @@ pub fn resolve(env: List[(Str, types.Ty)], te: ast.TyExpr) -> types.Ty {
             TyName(g, _) => TArray(resolve(env, elt), assoc(g) ?? TUnit),
             _ => TUnit,
         },
-        TyName("Simd", [elt, size]) if is_int_size(size) => match size.desc {
-            TyInt(n) => TSimd(resolve(env, elt), n),
+        TyName("Simd", [elt, size]) if is_len(env, size) => match size.desc {
+            TyInt(n) => TSimd(resolve(env, elt), TLen(n)),
+            TyName(g, _) => TSimd(resolve(env, elt), assoc(g) ?? TUnit),
             _ => TUnit,
         },
         TyName("dyn", [target]) if is_named(target) => match target.desc {
@@ -624,13 +625,6 @@ fn is_len(env: List[(Str, types.Ty)], size: ast.TyExpr) -> Bool {
     match size.desc {
         TyInt(_) => true,
         TyName(g, []) => env.any(|p| p.0 == g),
-        _ => false,
-    }
-}
-
-fn is_int_size(size: ast.TyExpr) -> Bool {
-    match size.desc {
-        TyInt(_) => true,
         _ => false,
     }
 }
@@ -1270,6 +1264,11 @@ fn lower_call(mut self: Lx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr],
                         return self.tmp(ty, Prim("simd_splat", ty, [x], sp))
                     },
                     "simd" => {
+                        if args.len() == 2 {
+                            let xs = self.lower_args(args)
+                            let name = if self.tyof(args[0]) == TBytes { "simd_load_bytes" } else { "simd_load_list" }
+                            return self.tmp(ty, Prim(name, ty, xs, sp))
+                        }
                         let x = self.lower(args[0])
                         return self.tmp(ty, Prim("simd_from_array", ty, [x], sp))
                     },
@@ -2152,7 +2151,7 @@ fn match_targs(decl: types.Ty, act: types.Ty, found: List[(Str, types.Ty)]) -> L
     match (decl, act) {
         (TParam(g), t) => if found.any(|p| p.0 == g) { found } else { [(g, t)] + found },
         (TList(a), TList(b)) | (TChan(a), TChan(b)) | (TShared(a), TShared(b)) => match_targs(a, b, found),
-        (TArray(a, n), TArray(b, k)) => match_targs(n, k, match_targs(a, b, found)),
+        (TArray(a, n), TArray(b, k)) | (TSimd(a, n), TSimd(b, k)) => match_targs(n, k, match_targs(a, b, found)),
         (TNamed(_, xs), TNamed(_, ys)) if xs.len() == ys.len() => match_all(xs, ys, found),
         (TFn(xs, r1), TFn(ys, r2)) if xs.len() == ys.len() => match_targs(r1, r2, match_all(xs, ys, found)),
         _ => found,
