@@ -55,6 +55,9 @@ let methods =
        (function
          | Ast.IFn ({ fn_params = { prm_name = "self"; prm_ty = { tdesc = TyName (tn, _); _ }; _ } :: _; _ } as d) ->
            Ast.IFn { d with fn_name = tn ^ "::" ^ d.fn_name }
+         (* a function that is not a method is a helper the compiler calls,
+            by a name programs cannot write: `$fmt_pad` *)
+         | Ast.IFn d -> Ast.IFn { d with fn_name = "$" ^ d.fn_name }
          | it -> it)
        (Parser.parse_program methods_file Methods_text.text))
 

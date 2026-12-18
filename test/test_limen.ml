@@ -1516,6 +1516,20 @@ fn main(root: Root) {
   says "int-too-big" "fn main(root: Root) {\n    let a: Int8 = 128\n}\n" "E0201" "128 does not fit in an `Int8`, which holds -128 to 127";
   says "int-too-small" "fn main(root: Root) {\n    let a: Int16 = -32769\n}\n" "E0201" "-32769 does not fit in an `Int16`, which holds -32768 to 32767";
   out "int-edges" "fn main(root: Root) {\n    let a: Int32 = -2147483648\n    let b: Int16 = -32768\n    let c: Int8 = -128\n    root.stdout.print(\"{a} {b} {c}\")\n}\n" "-2147483648 -32768 -128\n";
+  (* ---------- format specs in interpolation ---------- *)
+  out "format-specs" {|fn main(root: Root) {
+    let n = 42
+    let x = -1234567.891
+    let b: UInt8 = 200
+    let f: Float32 = 2.5
+    root.stdout.print("[{3.14159:.2}] [{n:>6}] [{n:<6}] [{n:^6}] [{"ab":*^6}] [{n:x}] [{255:X}] [{n:08b}] [{n:o}]")
+    root.stdout.print("[{x:,.2}] [{1234567:_}] [{n:+}] [{-42:05}] [{0.4567:.1%}] [{(-1).to_uint64():x}] [{b:b}] [{f:.3}] [{true:>5}]")
+}
+|} "[3.14] [    42] [42    ] [  42  ] [**ab**] [2a] [FF] [00101010] [52]\n[-1,234,567.89] [1_234_567] [+42] [-0042] [45.7%] [ffffffffffffffff] [11001000] [2.500] [ true]\n";
+  says "format-spec-type" "fn main(root: Root) {\n    let n = 1\n    root.stdout.print(\"{n:.2}\")\n}\n" "E0150" "a precision in format spec `.2` needs a `Float` or a `Float32`, but this value is `Int`";
+  says "format-spec-kind" "fn main(root: Root) {\n    root.stdout.print(\"{\"s\":x}\")\n}\n" "E0150" "format spec `x` needs an integer, but this value is `Str`";
+  says "format-spec-syntax" "fn main(root: Root) {\n    root.stdout.print(\"{1:.2f}\")\n}\n" "E0150" "`.2f` is not a format spec";
+  says "format-spec-empty-code" "fn main(root: Root) {\n    root.stdout.print(\"{:x}\")\n}\n" "E0007" "empty interpolation before the format spec";
   (* ---------- Float32: single precision, each result rounded once ---------- *)
   out "float32" {|fn half(x: Float32) -> Float32 {
     x / 2.0

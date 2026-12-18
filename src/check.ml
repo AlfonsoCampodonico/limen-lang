@@ -1604,6 +1604,7 @@ and check_expr_inner ctx f e : ty =
     List.iter
       (function
         | SPLit _ -> ()
+        | SPExpr ({ edesc = EMethod (v, "fmt$", ssp, [ { edesc = EStr [ SPLit spec ]; _ } ]); _ } as x) -> check_spec ctx f x v ssp spec
         | SPExpr x -> (
           let t = check_expr ctx f x in
           match refused printing t with
@@ -2554,6 +2555,62 @@ and check_method ctx f e recv name nsp args =
   | _ -> check_method_value ctx f e recv name nsp args
 
 (* [rt]: the receiver's type, when [recv] is already checked *)
+(* `{v:spec}` (src/fmtspec.ml): [v] is checked, the spec checked against its
+   type, and [x] becomes the call that formats it, `$fmt_pad(text, ...)`,
+   whose text is `$fmt_radix(n, ...)` for an integer kind, `$fmt_float(x,
+   ...)` for a precision or `%`, and else `"{v}"`. *)
+and check_spec ctx f x v ssp spec =
+  let t = check_expr ctx f v in
+  let rt = repr t in
+  let cls = match rt with TInt | TFixed _ -> Fmtspec.Integer | TFloat | TFloat32 -> Fmtspec.Floating | _ -> Fmtspec.Other in
+  let mk d ty = { edesc = d; espan = ssp; ety = ty; einst = []; ecallee = None } in
+  let str s = mk (EStr [ SPLit s ]) TStr and int n = mk (EInt (Int64.of_int n)) TInt and bool b = mk (EBool b) TBool in
+  let call name args =
+    (* a built-in function written in Limen is checked once something calls it *)
+    Hashtbl.replace used_methods name ();
+    methods_here := name :: !methods_here;
+    mk (ECall (mk (EVar name) (TFn (List.map (fun a -> a.ety) args, TStr)), args)) TStr
+  in
+  (* the value as an Int or a Float, through `to_int()` or `to_float()` *)
+  let conv want name =
+    if rt = want then v
+    else
+      let m = mk (EMethod (v, name, ssp, [])) want in
+      m.ety <- check_method_value ~rt:t ctx f m v name ssp [];
+      m
+  in
+  (match Fmtspec.parse spec with
+   | Error _ -> x.edesc <- v.edesc (* the parser refused it already *)
+   | Ok sp -> (
+     match (rt, Fmtspec.refusal sp cls) with
+     | TErr, _ -> ()
+     | _, Some what ->
+       err ctx "E0150" ssp
+         (let part = Fmtspec.part sp cls in
+          let lead = if part = "`" ^ spec ^ "`" then "" else part ^ " in " in
+          sprintf "%sformat spec `%s` needs %s, but this value is `%s`" lead spec what (show t))
+         ~notes:[ Fmtspec.forms ]
+     | _, None ->
+       let text =
+         if sp.kind = "%" || sp.prec <> None then call "$fmt_float" [ conv TFloat "to_float"; int (Option.value ~default:0 sp.prec); bool (sp.kind = "%") ]
+         else if sp.kind <> "" then
+           call "$fmt_radix" [ conv TInt "to_int"; bool (match rt with TFixed (false, _) -> true | _ -> false); str sp.kind ]
+         else (
+           (match refused printing t with
+            | Some Itself -> err ctx "E0201" v.espan (sprintf "cannot interpolate a value of type `%s`" (show t))
+            | Some (Inside u) ->
+              err ctx "E0201" v.espan (sprintf "cannot interpolate a value of type `%s`" (show t))
+                ~notes:[ sprintf "`%s` holds `%s`, which cannot be interpolated" (show t) (show u) ]
+            | None -> ());
+           mk (EStr [ SPExpr v ]) TStr)
+       in
+       let every = if sp.kind = "" || sp.kind = "%" then 3 else 4 in
+       x.edesc <-
+         (call "$fmt_pad"
+            [ text; bool (cls <> Fmtspec.Other); bool sp.plus; str sp.sep; int every; bool sp.zero; str sp.fill; str sp.align; int sp.width ])
+           .edesc));
+  x.ety <- TStr
+
 and check_method_value ?rt ctx f e recv name nsp args =
   let rt =
     match (rt, recv.edesc) with

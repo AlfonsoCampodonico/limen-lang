@@ -1,0 +1,14 @@
+// Format specs that do not fit the value's type (E0150).
+struct P {
+    x: Int,
+}
+
+fn main(root: Root) {
+    let n = 42
+    let s = "x"
+    let f: Float32 = 1.5
+    let u: UInt8 = 3
+    root.stdout.print("{n:.2} {s:x} {1.5:x} {s:+} {n:%} {f:b} {u:.1} {P { x: 1 }:,} {s:08} {[1]:.1%}")
+    // fine: width, fill and align work on anything that prints
+    root.stdout.print("{P { x: 1 }:>12} {s:~^9} {f:+.2} {u:_b}")
+}

@@ -12,6 +12,7 @@
 // with `.`, `?.` or `|>`, so `f\n(x)` is two statements, not a call.
 use ast
 use floats
+use fmtspec
 use ids
 use lexer
 
@@ -736,7 +737,16 @@ fn string_parts(p: Parser, parts: List[lexer.Part]) -> Parsed[List[ast.StrPart]]
     Ok((out, p))
 }
 
-fn interpolation(p: Parser, code: Str, at: Int) -> Parsed[ast.Expr] {
+fn interpolation(p: Parser, src: Str, at: Int) -> Parsed[ast.Expr] {
+    // `{total:.2}`: the code, then a format spec (fmtspec.lmn)
+    let found = fmtspec.split(src)
+    let code = match found {
+        Some(f) => f.0,
+        None => src,
+    }
+    if found.is_some() && code.trim() == "" {
+        return Err(error("E0007", ast.Span { file: p.file, lo: at, hi: at + code.len() }, "empty interpolation before the format spec"))
+    }
     let toks = match lexer.lex_at(code, at) {
         Ok(toks) => toks,
         Err(e) => {
@@ -746,9 +756,22 @@ fn interpolation(p: Parser, code: Str, at: Int) -> Parsed[ast.Expr] {
     // its own tokens, but the file's count of `?.`
     let (e, sub) = parse_expr(Parser { toks, pos: 0, safes: p.safes, file: p.file, depth: p.depth, src: p.src })?
     if !sub.at_end() {
-        return Err(sub.expected("`\}` to close the interpolation"))
+        return Err(sub.expected(if found.is_none() { "`\}` to close the interpolation" } else { "`:` and a format spec, or `\}`" }))
     }
-    Ok((e, { p with safes: sub.safes }))
+    match found {
+        None => Ok((e, { p with safes: sub.safes })),
+        Some(f) => {
+            let text = f.1
+            let ssp = ast.Span { file: p.file, lo: at + f.2, hi: at + f.2 + text.len() }
+            match fmtspec.parse(text) {
+                Ok(_) => {},
+                Err(m) => {
+                    return Err(error("E0150", ssp, m).note(fmtspec.forms()))
+                },
+            }
+            Ok((mk(EMethod(e, "fmt$", ssp, [mk(EStr([SPLit(text)]), ssp)]), merge(e.span, ssp)), { p with safes: sub.safes }))
+        },
+    }
 }
 
 fn lex_error(e: lexer.LexError, file: Int) -> ParseError {

@@ -464,9 +464,10 @@ decided, and built, before it, though none breaks a program written today:
   refined type, `@derive(shape)` of a struct holding one, command-line
   flags, and the standard library's own signatures (ports, sizes,
   timeouts), which is why this is in 1.0.
-- Formatting inside interpolation: `"{total:.2}"`, `"{n:>8}"`,
-  `"{id:x}"`, the specs the `format` module's functions give today. In
-  1.0 because it fixes what `:` means inside a string's braces.
+- Formatting inside interpolation (done): `"{total:.2}"`, `"{n:>8}"`,
+  `"{id:x}"`, `"{n:,}"`, `"{r:.1%}"`, checked against the value's type at
+  compile time (E0150). In 1.0 because it fixes what `:` means inside a
+  string's braces. Not yet: widths from a variable, scientific notation.
 - Tagged strings: a string literal handed to a function in pieces, the
   text apart from the values, as JavaScript's tagged templates do, so
   `sql"select * from users where id = {id}"` makes a statement with a

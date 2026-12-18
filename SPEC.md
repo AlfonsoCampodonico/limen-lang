@@ -34,6 +34,13 @@ fn parse_names(body: Str) -> List[Str] {   // no capabilities: cannot do I/O
 - **Floats:** digits with a fraction (`1.5`), an exponent (`1e9`, `2.5E-3`), or both. `_` is allowed. There is no leading-dot form (`.5`).
 - **Strings:** `"..."`, may span lines. Escapes: `\n \t \r \\ \" \{ \} \0`, and `\u{...}` with 1 to 6 hex digits for a Unicode character, written as its UTF-8 bytes (`"caf\u{e9}"` is `"café"`). A code point past `10ffff`, or from `d800` to `dfff` (reserved for UTF-16), is not a character. Any other escape is error E0006.
 - **Interpolation:** `{expr}` inside a string evaluates any expression, including ones with their own strings: `"{xs.join(", ")}"`. An empty `{}` is error E0007; write `\{` for a literal brace.
+- **Format specs:** `{expr:spec}` lays the value out: `"{total:.2}"`, `"{n:>8}"`, `"{id:08x}"`. The first `:` outside brackets and strings ends the expression, and the rest, up to the `}`, is the spec, which is text, not code. A spec is `[[fill]align][+][0][width][,|_][.precision][kind]`:
+  - `<`, `>` or `^` puts the text on the left, the right or in the middle of `width` code points (the odd one on the right), padded with `fill`, any one character, a space when none is given: `{name:<12}`, `{t:*^9}`. Without an align, numbers go on the right and everything else on the left. A text longer than the width is kept whole.
+  - `+` writes a sign on a number that is not negative; `0` pads a number with zeros after its sign (`{-42:05}` is `-0042`), and takes no align.
+  - `,` or `_` puts that separator between groups of three digits of the whole part (`{1234567.891:,.2}` is `1,234,567.89`); in base 2, 8 or 16 only `_` is allowed, and it groups by four (`{0xdeadbeef:_x}` is `dead_beef`).
+  - `.precision`, 0 to 30, writes a `Float` or `Float32` with exactly that many decimals, rounded as `to_fixed` rounds.
+  - The kind `x`, `X`, `o` or `b` writes an integer in base 16 (lowercase, uppercase), 8 or 2; a negative signed one with a `-` (`{-255:x}` is `-ff`), and a `UInt` as its bits (`{(-1).to_uint64():x}` is `ffffffffffffffff`). `%` writes a `Float` or `Float32` times 100 with a `%` sign, with the precision's decimals or none: `{0.4567:.1%}` is `45.7%`.
+  Width, fill and align work on any value that interpolates, on the text section 13 gives it; the rest need a number of the kind they name. A spec that does not parse, or asks a value for what it does not have (`{n:.2}` on an `Int`, `{s:x}` on a `Str`), is error E0150, found at compile time; widths and precisions from variables are not part of the language (format the value first, or use the `format` module, section 19).
 - **Raw strings:** a string between backticks is its bytes as they are, with no escapes and no interpolation: `` `{"type": "ERROR"}` `` is `"\{\"type\": \"ERROR\"\}"`. It may span lines, and goes wherever a string literal does, patterns included. A backtick cannot be in one; write `"..."` for that. An unclosed one is E0002.
 - **Multi-line strings:** `"""` at the end of a line opens one, its text is on the lines that follow, and `"""` on a line of its own closes it; code may follow the closing `"""` on that line. The closing line's indentation (its spaces and tabs, byte for byte) is taken off every line, and the line breaks right after the opening `"""` and right before the closing one are not part of the string:
   ```
@@ -2061,6 +2068,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0134 | a `yield` where no generator can take it (a function that does not return `Iter[T]`, a closure, a `defer` body, a `group`, after a `defer`), `return value` in a generator, or a generator with a `mut` parameter |
 | E0140 | a literal outside the range of the refined type expected where it is written (`let p: Port = 0`) |
 | E0141 | a refined type that is not one: a base other than `Int`, a fixed-size integer type or `Str`, type parameters, `len` on an integer or none on a `Str`, an empty range, or one outside the base type |
+| E0150 | a format spec in an interpolation that does not parse, or asks the value for what its type does not have (`{n:.2}` on an `Int`, `{s:x}` on a `Str`) |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
