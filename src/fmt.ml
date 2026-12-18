@@ -792,9 +792,20 @@ let grows c ~single prev = function
     if not single then trailing c sp.hi;
     prev := sp.hi
 
+(* A contract's clauses, one a line under the signature (an interface
+   method's or a foreign function's), at [ind]. *)
+let contract_lines c ind cs =
+  List.iter
+    (fun (ens, (e : expr)) ->
+      new_line c ind;
+      add c (if ens then "ensures " else "requires ");
+      head c ind e)
+    cs
+
 let iface_last_hi (i : iface_decl) =
   match List.rev i.if_methods with
   | (m, _, _, _) :: _ when List.mem_assoc m i.if_bodies -> (List.assoc m i.if_bodies).bspan.hi
+  | (m, _, _, _) :: _ when List.mem_assoc m i.if_contracts -> List.fold_left (fun hi (_, (e : expr)) -> max hi e.espan.hi) 0 (List.assoc m i.if_contracts)
   | (_, msp, ps, r) :: _ -> (
     match r with Some t -> t.tspan.hi | None -> ( match List.rev ps with p :: _ -> p.prm_ty.tspan.hi | [] -> msp.hi))
   | [] -> i.if_span.hi
@@ -824,9 +835,12 @@ let item c (it : item) =
         let params = (if List.mem m i.if_mut_self then "mut self" else "self") :: List.map (fun p -> (if p.prm_mut then "mut " else "") ^ p.prm_name ^ ": " ^ ty p.prm_ty) ps in
         add c ("fn " ^ m ^ "(" ^ String.concat ", " params ^ ")" ^ match r with Some t -> " -> " ^ ty t | None -> "");
         let hi = match r with Some t -> t.tspan.hi | None -> ( match List.rev ps with p :: _ -> p.prm_ty.tspan.hi + 1 | [] -> msp.hi) in
+        let cs = Option.value ~default:[] (List.assoc_opt m i.if_contracts) in
+        contract_lines c 8 cs;
+        let hi = List.fold_left (fun hi (_, (e : expr)) -> max hi e.espan.hi) hi cs in
         let hi =
           match List.assoc_opt m i.if_bodies with
-          | Some b -> add c " "; block c 4 b; b.bspan.hi
+          | Some b -> if cs = [] then add c " " else new_line c 4; block c 4 b; b.bspan.hi
           | None -> hi
         in
         trailing c hi;
@@ -1038,7 +1052,7 @@ let foreign_block c lib (ds : item list) =
       new_line c 4;
       let hi =
         match it with
-        | IFn d -> add c (foreign_sig d); d.fn_body.bspan.hi
+        | IFn d -> add c (foreign_sig d); contract_lines c 8 d.fn_contracts; d.fn_body.bspan.hi
         | IStruct s -> foreign_struct c s
         | _ -> !prev
       in

@@ -168,13 +168,18 @@ fn fn_sig(text: Str, d: ast.FnDecl) -> Str {
 
 // An interface method as declared; `mut_self` are the interface's methods
 // that take `mut self`.
-fn iface_method_sig(text: Str, mut_self: List[Str], m: ast.Method) -> Str {
+fn iface_method_sig(text: Str, mut_self: List[Str], m: ast.Method, contracts: List[(Str, List[(Bool, ast.Expr)])]) -> Str {
     let me = if mut_self.contains(m.name) { "mut self" } else { "self" }
     let ret = match m.ret {
         Some(t) => " -> " + slice(text, t.span),
         None => "",
     }
-    "fn " + m.name + "(" + ([me] + m.params.map(|p| param_sig(text, p))).join(", ") + ")" + ret
+    // its contracts, one a line under it, as written
+    let cs = match contracts.find(|c| c.0 == m.name) {
+        Some(c) => c.1.map(|c| (if c.0 { "\n        ensures " } else { "\n        requires " }) + slice(text, c.1.span)).join(""),
+        None => "",
+    }
+    "fn " + m.name + "(" + ([me] + m.params.map(|p| param_sig(text, p))).join(", ") + ")" + ret + cs
 }
 
 // An item's `@deprecated(...)` as written, on its own line above it.
@@ -319,7 +324,7 @@ pub fn of_file(all: Bool, name: Str, text: Str, f: ast.File) -> ModuleDoc {
                 if !shown(i.public) {
                     continue
                 }
-                let ms = i.methods.map(|m| Member { name: m.name, sig: iface_method_sig(text, i.mut_self, m), doc: doc_above(text, bs, m.span.lo) })
+                let ms = i.methods.map(|m| Member { name: m.name, sig: iface_method_sig(text, i.mut_self, m, i.contracts), doc: doc_above(text, bs, m.span.lo) })
                 let head = pub_kw(i.public) + "interface " + i.name + generics("", i.generics, [])
                 types.push(entry("interface", i.name, attr_line(text, i.deprecated) + block_sig(head, ms.map(|m| m.sig)), doc_above(text, bs, i.span.lo), ms))
             },

@@ -884,6 +884,31 @@ fn defaults(f: ast.IfaceDecl) -> List[ast.Item] {
     out
 }
 
+// A method with contracts, `fn area(self) -> Float ensures result >= 0.0`
+// in `Shape`, becomes `fn Shape$area$via[Self: Shape](self: Self) -> Float
+// ensures result >= 0.0 { self.area() }`, its contracts expanded as any
+// function's; a call of `area` through the interface calls it instead, so
+// the interface's contracts hold around whichever method runs, the type's
+// own contracts as well.
+fn vias(f: ast.IfaceDecl) -> List[ast.FnDecl] {
+    let mut out: List[ast.FnDecl] = []
+    for m in f.methods {
+        match f.contracts.find(|c| c.0 == m.name) {
+            Some(cs) => {
+                let named = |n: Str| ast.TyExpr { desc: TyName(n, []), span: m.span }
+                let e = |d: ast.ExprDesc| made(d, m.span)
+                let this = ast.Param { name: "self", span: m.span, ty: named("Self"), default: None, mutable: f.mut_self.contains(m.name) }
+                let bound = ast.Bound { name: "Self", ifaces: [ast.TyExpr { desc: TyName(f.name, f.generics.map(named)), span: m.span }] }
+                let args = m.params.map(|p| if p.mutable { e(EMut(e(EVar(p.name)))) } else { e(EVar(p.name)) })
+                let body = ast.Block { stmts: [], tail: Some(e(EMethod(e(EVar("self")), m.name, m.span, args))), span: m.span }
+                out.push(ast.FnDecl { name: f.name + "$" + m.name + "$via", span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, virtual: false, table: None, forall: [], contracts: cs.1, public: f.public, bounds: [bound], foreign: None, deprecated: None, convert: None })
+            },
+            None => {},
+        }
+    }
+    out
+}
+
 // The two functions a refined type `type Port = Int where 1..=65535`
 // comes with, its `@decode` and `@encode` (so json, yaml, toml and sql
 // check it where a value comes in): `Port$from(v: Int) -> Result[Port, Str]`,
@@ -1034,11 +1059,11 @@ fn made(desc: ast.ExprDesc, span: ast.Span) -> ast.Expr {
 // `requires` where it is made and calls `f$post`. Renaming reads `old(e)`
 // as `{ let m = old$m; e }`. As src/modules.ml's `contracts` does; the
 // caller numbers the new expressions.
-fn contracts(mut st: rename.State, src: Str, d: ast.FnDecl) -> List[ast.Item] {
+fn contracts(mut st: rename.State, src: Str, d: ast.FnDecl, plain_calls: Bool) -> List[ast.Item] {
     let sp = d.span
     let reqs = d.contracts.filter(|c| !c.0).map(|c| c.1)
     let enss = d.contracts.filter(|c| c.0).map(|c| c.1)
-    let method = !d.params.is_empty() && d.params[0].name == "self"
+    let method = !plain_calls && !d.params.is_empty() && d.params[0].name == "self"
     let muts = d.params.filter(|p| p.mutable).map(|p| p.name)
     // what a condition may not do
     for c in d.contracts {
@@ -1104,10 +1129,9 @@ fn contracts(mut st: rename.State, src: Str, d: ast.FnDecl) -> List[ast.Item] {
     let plain = |p: ast.Param| { p with mutable: false, default: None }
     // a helper keeps the type parameters its types use, and their bounds
     let helper = |name: Str, params: List[ast.Param], r: ast.TyExpr, body: ast.Block| {
-        let used = ([r] + params.map(|p| p.ty)).flat_map(ty_names)
-        let generics = d.generics.filter(|g| used.contains(g))
+        let generics = helper_generics(d, ([r] + params.map(|p| p.ty)).flat_map(ty_names))
         let bounds = d.bounds.filter(|b| generics.contains(b.name))
-        IFn({ d with name: d.name + name, generics, bounds, params, ret: Some(r), body, contracts: [], deprecated: None, convert: None })
+        IFn({ d with name: d.name + name, generics, bounds, params, ret: Some(r), body, contracts: [], deprecated: None, convert: None, foreign: None })
     }
     // a call of a helper with the parameters, `mut` where they are, unless by value
     let call = |name: Str, by_value: Bool, extra: List[ast.Expr]| {
@@ -1133,14 +1157,62 @@ fn contracts(mut st: rename.State, src: Str, d: ast.FnDecl) -> List[ast.Item] {
         [stmt(SLet(false, var, sp, None, check)), stmt(SExpr(e(EIf(e(EBin(Ne, e(EVar(var)), e(EStr([])))), fail, None))))]
     }
     let mut out: List[ast.Item] = []
+    let old_param = |n: Str| { plain(d.params.find(|p| p.name == n) ?? d.params[0]) with name: "old$" + n }
+    if d.foreign.is_some() {
+        // A foreign function has no body to wrap: it keeps its declaration,
+        // and gets `f$requires` and `f$ensures` alone, which Lower calls
+        // around each call of it. They take the parameters a call passes
+        // and a condition can read: not the `Foreign`, which is passed but
+        // not declared, not an `Out`, which has no value until C returns
+        // (it is in `result`), and not a callback, which is a function.
+        for c in d.contracts {
+            for x in walk.expr(c.1) {
+                match x.desc {
+                    EVar(n) => match d.params.find(|p| p.name == n) {
+                        Some(p) => match skipped_param(p) {
+                            Some(why) => st.errors.push(diag.error("E0142", x.span, "a contract cannot read `{n}`: {why}")),
+                            None => {},
+                        },
+                        None => {},
+                    },
+                    _ => {},
+                }
+            }
+        }
+        let ps = d.params.filter(|p| skipped_param(p).is_none())
+        let mut outs: List[ast.TyExpr] = []
+        for p in d.params {
+            match p.ty.desc {
+                TyName(n, args) if n == "Out" && args.len() == 1 => outs.push(args[0]),
+                _ => {},
+            }
+        }
+        // what a call gives: the result, then each `Out` (SPEC 9)
+        let result_ty = if outs.is_empty() {
+            ret
+        } else if d.ret.is_none() && outs.len() == 1 {
+            outs[0]
+        } else {
+            let all = (match d.ret { Some(r) => [r], None => [] }) + outs
+            ast.TyExpr { desc: TyName(ast.tuple_name(all.len()), all), span: sp }
+        }
+        if !reqs.is_empty() {
+            out.push(helper("$requires", ps.map(plain), str_ty, checks("requires", reqs)))
+        }
+        if !enss.is_empty() {
+            let result = ast.Param { name: "result", span: sp, ty: result_ty, default: None, mutable: false }
+            out.push(helper("$ensures", ps.map(plain) + [result] + olds.map(old_param), str_ty, checks("ensures", enss)))
+        }
+        out.push(IFn({ d with contracts: [] }))
+        return out
+    }
     if !reqs.is_empty() {
         out.push(helper("$requires", d.params.map(plain), str_ty, checks("requires", reqs)))
     }
     let mut post_body = d.body
     if !enss.is_empty() {
         let result = ast.Param { name: "result", span: sp, ty: ret, default: None, mutable: false }
-        let old_params = olds.map(|n| { plain(d.params.find(|p| p.name == n) ?? d.params[0]) with name: "old$" + n })
-        out.push(helper("$ensures", d.params.map(plain) + [result] + old_params, str_ty, checks("ensures", enss)))
+        out.push(helper("$ensures", d.params.map(plain) + [result] + olds.map(old_param), str_ty, checks("ensures", enss)))
         out.push(helper("$body", d.params.map(|p| { p with default: None }), ret, d.body))
         let keep = olds.map(|n| stmt(SLet(false, "old$" + n, sp, None, e(EVar(n)))))
         let given = [e(EVar("result"))] + olds.map(|n| e(EVar("old$" + n)))
@@ -1155,6 +1227,27 @@ fn contracts(mut st: rename.State, src: Str, d: ast.FnDecl) -> List[ast.Item] {
     let entry = ast.Block { stmts: fail_unless("req$failed", call("$requires", true, [])), tail: Some(call("$post", false, [])), span: sp }
     out.push(IFn({ d with body: entry, contracts: [] }))
     out
+}
+
+// The type parameters of `d` a contract's helper keeps: those its types
+// use, `used`, and those the bounds of those name, as `T` in
+// `Self: Store[T]`.
+fn helper_generics(d: ast.FnDecl, used: List[Str]) -> List[Str] {
+    let g = d.generics.filter(|n| used.contains(n))
+    let more = d.bounds.filter(|b| g.contains(b.name)).flat_map(|b| b.ifaces.flat_map(ty_names))
+    if more.all(|n| used.contains(n)) {
+        return g
+    }
+    helper_generics(d, used + more)
+}
+
+// Why a foreign function's contract cannot read parameter `p`, if it cannot.
+fn skipped_param(p: ast.Param) -> Option[Str] {
+    match p.ty.desc {
+        TyName(n, _) if n == "Out" => Some("an `Out` parameter has no value before C writes it: read it from `result`"),
+        TyFn(..) => Some("a callback is a function, which a condition cannot read"),
+        _ => None,
+    }
 }
 
 fn is_old_var(f: ast.Expr) -> Bool {
@@ -1253,7 +1346,7 @@ fn expand_table(st: rename.State, src: Str, i: ast.Item) -> (List[ast.Item], ren
         IFn(d) if !d.contracts.is_empty() => {
             let mut st = st
             let mut out: List[ast.Item] = []
-            for item in contracts(mut st, src, d) {
+            for item in contracts(mut st, src, d, false) {
                 out.push(ids.item(item, mut st.next_id))
             }
             return (out, st)
@@ -1272,8 +1365,15 @@ fn expand_table(st: rename.State, src: Str, i: ast.Item) -> (List[ast.Item], ren
             }
             return (out, st)
         },
-        IIface(f) if !f.bodies.is_empty() => {
-            return ([IIface({ f with bodies: [] })] + defaults(f), st)
+        IIface(f) if !f.bodies.is_empty() || !f.contracts.is_empty() => {
+            let mut st = st
+            let mut out = [IIface({ f with bodies: [], contracts: [] })] + defaults(f)
+            for v in vias(f) {
+                for item in contracts(mut st, src, v, true) {
+                    out.push(ids.item(item, mut st.next_id))
+                }
+            }
+            return (out, st)
         },
         _ => {
             return ([i], st)

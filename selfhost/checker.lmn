@@ -878,6 +878,12 @@ fn box(mut st: env.State, e: ast.Expr, b: env.Bound) {
 // so, else why not. Unifying the method types infers the bound's
 // arguments where they are unknown. `file`: where the bound is needed.
 // The function that is interface `i`'s default method `m`, if it has one.
+// The function that checks interface `i`'s contracts on method `m`
+// (loader.vias).
+pub fn via_of(i: Str, m: Str) -> Str {
+    i + "$" + m + "$via"
+}
+
 pub fn default_of(i: Str, m: Str) -> Str {
     i + "$" + m
 }
@@ -2839,6 +2845,12 @@ fn bound_method(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: as
             match (rt, bs.find(|x| x.iface == b)) {
                 (TParam(_), Some(x)) if cx.fns.contains(default_of(b, name)) => {
                     st.defaults[e.id] = (b, x.args)
+                },
+                _ => {},
+            }
+            match bs.find(|x| x.iface == b) {
+                Some(x) if cx.fns.contains(via_of(b, name)) && !st.cur_fn.contains("$via") => {
+                    st.vias[e.id] = (b, x.args)
                 },
                 _ => {},
             }

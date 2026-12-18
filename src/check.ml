@@ -17,6 +17,12 @@ let iface_mut_self : (string, unit) Hashtbl.t = Hashtbl.create 8
 
 let iface_takes_mut_self i m = Hashtbl.mem iface_mut_self (i ^ "::" ^ m)
 
+(* The interfaces whose contracts (SPEC 4) read `self`, so call the
+   methods of the value they are checked on: a type that holds a
+   capability, a function or a channel cannot be used for one (E0142),
+   since its methods could then act on the world from a check. *)
+let iface_self_contracts : (string, unit) Hashtbl.t = Hashtbl.create 8
+
 (* A function type's parameters without their `mut` marks, and the marks. *)
 let unmut ps = List.map (fun p -> match repr p with TMut t -> t | _ -> p) ps
 let mut_flags ps = List.map (fun p -> match repr p with TMut _ -> true | _ -> false) ps
@@ -61,6 +67,19 @@ let range_words (r : Ast.refine) =
    the span of `m`: that interface and its arguments. Lowering calls the
    default, `I$m`, for a type without a method `m` of its own. *)
 let default_calls : (Span.t, string * ty list) Hashtbl.t = Hashtbl.create 8
+
+(* The calls through an interface bound or a `dyn` value of a method the
+   interface gives contracts (SPEC 4), by the span of the method's name:
+   the interface and its arguments. Lowering calls the method's
+   `I$m$via` (Modules.expand_table) there, which checks them. *)
+let iface_calls : (Span.t, string * ty list) Hashtbl.t = Hashtbl.create 8
+
+let via_of i m = i ^ "$" ^ m ^ "$via"
+
+(* Inside `I$m$via` and its parts the method is called as it is. *)
+let in_via name =
+  let rec go i = i + 4 <= String.length name && (String.sub name i 4 = "$via" || go (i + 1)) in
+  go 0
 
 (* The function that is interface [i]'s default method [m], if it has one. *)
 let default_of i m = i ^ "$" ^ m
@@ -818,6 +837,7 @@ let used_methods : (string, unit) Hashtbl.t = Hashtbl.create 16
    them when it does not check the body again. *)
 let methods_here : string list ref = ref []
 let defaults_here : (Span.t * (string * ty list)) list ref = ref []
+let ifaces_here : (Span.t * (string * ty list)) list ref = ref []
 
 (* Methods by `Type::name`: whether they are `pub`, and the file (module)
    that defines them. A private method can only be called from its own file. *)
@@ -2973,6 +2993,11 @@ and check_method_value ?rt ctx f e recv name nsp args =
          Hashtbl.replace default_calls nsp (b, bargs);
          defaults_here := (nsp, (b, bargs)) :: !defaults_here
        | _ -> ());
+      (match List.find_opt (fun (bi, _) -> bi = b) bs with
+       | Some (_, bargs) when Hashtbl.mem ctx.fns (via_of b name) && not (in_via !cur_fn) ->
+         Hashtbl.replace iface_calls nsp (b, bargs);
+         ifaces_here := (nsp, (b, bargs)) :: !ifaces_here
+       | _ -> ());
       let names = Option.to_result ~none:"" (Hashtbl.find_opt param_names (b ^ "::" ^ name)) in
       (* `mut self`: the receiver is a place the caller may change *)
       mut_receiver_if ctx f (iface_takes_mut_self b name) recv;
@@ -4690,7 +4715,28 @@ let check_pending ctx =
               let shown = match fn_via t with Some p -> sprintf "`%s` (it holds a function through `%s`)" (show (repr t)) p | None -> sprintf "`%s`" (show u) in
               sprintf "%s cannot be a map key: keys are Int, Str, Bytes, Bool, and tuples, structs and enums of them" shown)
             (unkeyable ctx t)
-        | _ -> satisfies ctx ~file:sp.file t b
+        | _ -> (
+          match satisfies ctx ~file:sp.file t b with
+          | None when Hashtbl.mem iface_self_contracts i -> (
+            (* its contracts call the value's methods, which must only compute *)
+            let t = repr t in
+            let what =
+              match held t with
+              | Some h -> Some h
+              | None ->
+                if has_fn t then Some (sprintf "`%s` holds a function" (show t))
+                else if has_chan t then Some (sprintf "`%s` holds a channel, `Atomic` or `Shared`" (show t))
+                else None
+            in
+            match what with
+            | Some h ->
+              Hashtbl.replace reported_bounds key ();
+              err ctx "E0142" sp
+                (sprintf "`%s` cannot be used for `%s`, required of `%s`: %s, and the interface's contracts call its methods" (show t) (show_bound b) g h)
+                ~notes:[ "a contract only computes, so the value it reads holds no capability, function or channel" ];
+              None
+            | None -> None)
+          | why -> why)
       in
       match why with
       | None -> ()
@@ -5157,6 +5203,7 @@ type effects = {
   x_uses : (string * Span.t * string * (string * ty) list) list; (* newest first *)
   x_methods : string list;
   x_defaults : (Span.t * (string * ty list)) list;
+  x_ifaces : (Span.t * (string * ty list)) list;
 }
 
 (* A refined type's base: an integer type, or `Str`. *)
@@ -5258,7 +5305,9 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
   Hashtbl.reset refines;
   Hashtbl.reset Types.refined;
   Hashtbl.reset default_calls;
+  Hashtbl.reset iface_calls;
   Hashtbl.reset iface_mut_self;
+  Hashtbl.reset iface_self_contracts;
   List.iter (fun b -> Hashtbl.replace ifaces b []) builtin_bounds;
   Hashtbl.reset fn_bounds;
   Hashtbl.reset fn_cur_bounds;
@@ -5342,6 +5391,11 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
           Hashtbl.replace ifaces i.if_name [];
           Hashtbl.replace iface_gen i.if_name i.if_gen
         end
+      | IFn d when in_via d.fn_name && (String.ends_with ~suffix:"$requires" d.fn_name || String.ends_with ~suffix:"$ensures" d.fn_name) ->
+        (* `I$m$via$requires`: does a condition read `self`? *)
+        let rec reads (e : expr) = (match e.edesc with EVar "self" -> true | _ -> false) || List.exists reads (expr_kids e) in
+        if List.exists reads (block_kids d.fn_body) then
+          Hashtbl.replace iface_self_contracts (String.sub d.fn_name 0 (String.index d.fn_name '$')) ()
       | IFn _ | IType _ -> ())
     items;
   (* 1b. bounds on the type parameters of structs and enums, before the
@@ -5726,7 +5780,8 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
     Option.iter (Hashtbl.replace compares_direct d.fn_name) x.x_compares;
     generic_uses := x.x_uses @ !generic_uses;
     List.iter (fun m -> Hashtbl.replace used_methods m ()) x.x_methods;
-    List.iter (fun (sp, c) -> Hashtbl.replace default_calls sp c) x.x_defaults
+    List.iter (fun (sp, c) -> Hashtbl.replace default_calls sp c) x.x_defaults;
+    List.iter (fun (sp, c) -> Hashtbl.replace iface_calls sp c) x.x_ifaces
   in
   let rec first n l = if n <= 0 then [] else match l with x :: r -> x :: first (n - 1) r | [] -> [] in
   let check_user (d : fn_decl) s =
@@ -5736,6 +5791,7 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
       let diags = List.length ctx.diags and uses = List.length !generic_uses in
       methods_here := [];
       defaults_here := [];
+      ifaces_here := [];
       let compares = Hashtbl.find_opt compares_direct d.fn_name in
       check_one d s;
       record d
@@ -5747,7 +5803,8 @@ let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record 
              | c, _ -> c);
           x_uses = first (List.length !generic_uses - uses) !generic_uses;
           x_methods = !methods_here;
-          x_defaults = !defaults_here }
+          x_defaults = !defaults_here;
+          x_ifaces = !ifaces_here }
   in
   List.iter (fun (d, s) -> if d.fn_foreign = None && not (builtin d) then check_user d s) sigs;
   (* the built-in methods written in Limen that were called, and those they call *)

@@ -1,0 +1,78 @@
+interface Shape {
+    fn area(self) -> Float
+        ensures result >= 0.0
+    fn scale(mut self, k: Float)
+        requires k > 0.0
+        ensures self.area() >= old(self.area()) || k < 1.0
+    fn name(self) -> Str
+    fn describe(self) -> Str
+        ensures result.len() > 0
+    {
+        "{self.name()} {self.area()}"
+    }
+}
+
+interface Store[T] {
+    fn get(self, i: Int) -> T
+        requires 0 <= i && i < self.size()
+    fn size(self) -> Int
+        ensures result >= 0
+}
+
+struct Sq {
+    s: Float,
+}
+
+fn area(self: Sq) -> Float { self.s * self.s }
+
+fn scale(mut self: Sq, k: Float)
+    requires k < 100.0
+{
+    self.s = self.s * k
+}
+
+fn name(self: Sq) -> Str { "sq" }
+
+struct Ints {
+    xs: List[Int],
+}
+
+fn get(self: Ints, i: Int) -> Int { self.xs[i] }
+
+fn size(self: Ints) -> Int { self.xs.len() }
+
+fn total[T: Shape](xs: List[T]) -> Float {
+    xs.map(|s| s.area()).fold(0.0, |a, b| a + b)
+}
+
+fn grow[T: Shape](mut x: T, k: Float) {
+    x.scale(k)
+}
+
+fn first[S: Store[T], T](s: S) -> T {
+    s.get(0)
+}
+
+fn all[S: Store[Int]](s: S) -> Int {
+    let mut t = 0
+    for i in 0..<s.size() {
+        t = t + s.get(i)
+    }
+    t
+}
+
+fn main(root: Root) {
+    let d: dyn Shape = Sq { s: 2.0 }
+    root.stdout.print("{total([Sq { s: 1.0 }, Sq { s: 2.0 }])} {d.describe()}")
+    let mut s = Sq { s: 1.0 }
+    grow(mut s, 3.0)
+    root.stdout.print("{s.s}")
+    // the type's own requires holds too
+    root.stdout.print("{catch { let mut t = Sq { s: 1.0 }; grow(mut t, 200.0) }}")
+    let ints = Ints { xs: [4, 5] }
+    root.stdout.print("{first(ints)} {all(ints)}")
+    let empty = Ints { xs: [] }
+    root.stdout.print("{catch { first(empty) }}")
+    let mut u = Sq { s: 1.0 }
+    grow(mut u, -1.0)
+}

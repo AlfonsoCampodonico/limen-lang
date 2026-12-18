@@ -2476,19 +2476,24 @@ fn parse_interface(p: Parser) -> Parsed[ast.Item] {
     let (methods, p) = comma_list(p.need("\{")?, "\}", parse_method)?
     let mut_self = methods.filter(|m| m.1).map(|m| m.0.name)
     let mut bodies: List[(Str, ast.Block)] = []
+    let mut contracts: List[(Str, List[(Bool, ast.Expr)])] = []
     for m in methods {
         match m.2 {
             Some(b) => bodies.push((m.0.name, b)),
             None => {},
         }
+        if !m.3.is_empty() {
+            contracts.push((m.0.name, m.3))
+        }
     }
     let methods = methods.map(|m| m.0)
-    Ok((IIface(ast.IfaceDecl { name: name.text, span: name.span, generics, methods, mut_self, public: false, deprecated: None, bodies }), p))
+    Ok((IIface(ast.IfaceDecl { name: name.text, span: name.span, generics, methods, mut_self, public: false, deprecated: None, bodies, contracts }), p))
 }
 
 // `fn name(self, x: T) -> R` in an interface, whether it is written
-// `mut self`, and its default body, `{ ... }` after the signature.
-fn parse_method(p: Parser) -> Parsed[(ast.Method, Bool, Option[ast.Block])] {
+// `mut self`, its contracts, and its default body, `{ ... }` after the
+// signature.
+fn parse_method(p: Parser) -> Parsed[(ast.Method, Bool, Option[ast.Block], List[(Bool, ast.Expr)])] {
     let (attrs, p) = parse_attrs(p)?
     let _ = apply_attrs(p, AtMethod, attrs)?
     if !p.is_kw("fn") {
@@ -2504,13 +2509,14 @@ fn parse_method(p: Parser) -> Parsed[(ast.Method, Bool, Option[ast.Block])] {
     let p = p.skip()
     let (params, p) = if p.is_sym(",") { comma_list(p.skip(), ")", method_param)? } else { ([], p.need(")")?) }
     let (ret, p) = parse_ret(p)?
+    let (contracts, p) = parse_contracts(p)?
     let (body, p) = if p.is_sym("\{") {
         let (b, p) = parse_block(p)?
         (Some(b), p)
     } else {
         (None, p)
     }
-    Ok(((ast.Method { name: name.text, span: name.span, params, ret }, mut_self, body), p))
+    Ok(((ast.Method { name: name.text, span: name.span, params, ret }, mut_self, body, contracts), p))
 }
 
 fn method_param(p: Parser) -> Parsed[ast.Param] {
@@ -2613,6 +2619,8 @@ fn foreign_fn(p: Parser, lib: Str, public: Bool, blocking: Bool) -> Parsed[ast.I
     } else {
         (name.text, hi, p)
     }
+    let (contracts, p) = parse_contracts(p)?
+    let hi = contracts.fold(hi, |h, c| h.max(c.1.span.hi))
     if p.is_sym("\{") {
         return Err(error("E0003", p.span(), "a foreign function has no body: its code is in the C library"))
     }
@@ -2628,7 +2636,7 @@ fn foreign_fn(p: Parser, lib: Str, public: Bool, blocking: Bool) -> Parsed[ast.I
         virtual: false,
         table: None,
         forall: [],
-        contracts: [],
+        contracts,
         public,
         bounds: [],
         foreign: Some(ast.Foreign { lib, sym, variadic: sig.variadic, trusted: false, blocking }),
