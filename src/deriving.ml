@@ -41,7 +41,7 @@ type lack =
   | Payload of string (* the enum's own first variant, which holds values *)
   | Never of ty_expr (* a function, a capability, a channel, an array, a `dyn` value, a type of the prelude *)
   | Broken (* a type whose own `@derive` cannot be written, reported there *)
-  | Again of string (* `shape`: the type holds this type, which holds it *)
+  | Again of string (* `shape`: the type holds this type, which holds it, with type arguments other than its parameters *)
   | Private of string * string (* `shape`: a struct, and its field private to another module than the one that asks *)
 
 (* The function `default()` calls for type [n]: `default$Config`, in the
@@ -89,6 +89,7 @@ let rec default_of ?(seen = []) t ~gen sp (ty : ty_expr) : (expr, lack) result =
   | TyName (n, []) when List.mem n gen -> Error (Param n)
   | TyName (n, []) when List.mem n fixed -> Ok (ex (EInt 0L))
   | TyName ("Float", []) -> Ok (ex (EFloat 0.0))
+  | TyName ("Float32", []) -> Ok (ex (EFloat 0.0))
   | TyName ("Bool", []) -> Ok (ex (EBool false))
   | TyName ("Str", []) -> Ok (ex (EStr []))
   | TyName ("Bytes", []) -> Ok (ex (EMethod (ex (EStr []), "to_bytes", sp, [])))
@@ -130,23 +131,71 @@ let shape_made = [ ("List", (1, "list")); ("Option", (1, "option")); ("Map", (2,
 (* [name], or the first of `name_`, `name__` that is not [taken]. *)
 let rec fresh name taken = if List.mem name taken then fresh (name ^ "_") taken else name
 
+(* The structs and enums with `@derive(shape)` that [ty] names, anywhere
+   in it. *)
+let rec named t (ty : ty_expr) =
+  match ty.tdesc with
+  | TyName (n, args) ->
+    let here =
+      match (Hashtbl.find_opt t.structs n, Hashtbl.find_opt t.enums n) with
+      | Some s, _ when has "shape" s.st_derive -> [ n ]
+      | _, Some e when has "shape" e.en_derive -> [ n ]
+      | _ -> []
+    in
+    here @ List.concat_map (named t) args
+  | TyFn (ps, r) -> List.concat_map (named t) (r :: ps)
+  | TyMut a -> named t a
+  | TyUnit | TyInt _ -> []
+
+(* The types of the parts of a struct or an enum with `@derive(shape)`. *)
+let parts t n =
+  match (Hashtbl.find_opt t.structs n, Hashtbl.find_opt t.enums n) with
+  | Some s, _ when has "shape" s.st_derive -> List.map (fun (_, _, ty) -> ty) s.st_fields
+  | _, Some e when has "shape" e.en_derive -> List.concat_map (fun (_, _, tys) -> tys) e.en_variants
+  | _ -> []
+
+(* Whether the struct or enum [n] with `@derive(shape)` holds itself,
+   directly or through other types (`struct Tree { kids: List[Tree] }`).
+   Its shape's function then takes the types whose shapes are being made
+   around it, and where it is one of them, describes itself as
+   `Type.Again`: so a description ends, and its conversions reach the
+   shape again only when a value is converted. *)
+let cyclic t n =
+  let seen = Hashtbl.create 8 in
+  let rec reaches = function
+    | [] -> false
+    | m :: _ when m = n -> true
+    | m :: rest when Hashtbl.mem seen m -> reaches rest
+    | m :: rest ->
+      Hashtbl.replace seen m ();
+      reaches (List.concat_map (named t) (parts t m) @ rest)
+  in
+  reaches (List.concat_map (named t) (parts t n))
+
 (* The shape of a type as it is written once modules have loaded: a call
    of the shape module ([q], its name in the program) or of the function a
    `@derive(shape)` wrote, every node at [sp]. [params] are the type
    parameters in scope, each with the variable that holds its shape, and
    [seen] the types this one is part of: a type that holds itself has no
-   shape (`Again`). The file of [sp] is the one that asks: a shape reads
-   and builds every field, so it must be able to name them (`Private`). *)
-let rec shape_of ?(seen = []) t ~q ~params sp (ty : ty_expr) : (expr, lack) result =
+   shape only when it holds itself with type arguments other than its
+   own parameters (`Again`), which would make a new type at each level.
+   A call of a type that holds itself ([cyclic]) passes [path], the types
+   whose shapes are being made around it (`[]` where none is). The file of
+   [sp] is the one that asks: a shape reads and builds every field, so it
+   must be able to name them (`Private`). *)
+let rec shape_of ?(seen = []) ?path t ~q ~params sp (ty : ty_expr) : (expr, lack) result =
   let ex d = { edesc = d; espan = sp; ety = Types.TErr; einst = []; ecallee = None } in
   let call f args = ex (ECall (ex (EVar f), args)) in
   let rec all = function
     | [] -> Ok []
-    | a :: rest -> ( match shape_of ~seen t ~q ~params sp a with Error l -> Error l | Ok e -> Result.map (fun es -> e :: es) (all rest))
+    | a :: rest -> ( match shape_of ~seen ?path t ~q ~params sp a with Error l -> Error l | Ok e -> Result.map (fun es -> e :: es) (all rest))
   in
+  let made n shapes = call (shape_name n) (if cyclic t n then shapes @ [ (match path with Some p -> p | None -> ex (EList [])) ] else shapes) in
   (* a struct or an enum with `@derive(shape)`, whose parts lack [lacks] *)
   let derived n args hidden lacks =
-    if List.mem n seen then Error (Again n)
+    if List.mem n seen then
+      if List.for_all (fun (a : ty_expr) -> match a.tdesc with TyName (g, []) -> List.mem_assoc g params | _ -> false) args then Result.map (made n) (all args)
+      else Error (Again n)
     else
       let lacks = lacks () in
       let first f = List.find_map (fun (_, _, l) -> f l) lacks in
@@ -155,7 +204,7 @@ let rec shape_of ?(seen = []) t ~q ~params sp (ty : ty_expr) : (expr, lack) resu
       | None, Some (f, _, _), _, _ -> Error (Private (n, f))
       | None, None, Some (m, f), _ -> Error (Private (m, f))
       | None, None, None, _ :: _ -> Error Broken
-      | None, None, None, [] -> Result.map (call (shape_name n)) (all args)
+      | None, None, None, [] -> Result.map (made n) (all args)
   in
   match ty.tdesc with
   | TyName (n, []) when List.mem_assoc n params -> Ok (ex (EVar (List.assoc n params)))
@@ -214,15 +263,26 @@ let shape_body t ~q sp n gen (decl : [ `Struct of struct_decl | `Enum of enum_de
     | `Enum e -> List.concat (List.mapi (fun i (_, _, tys) -> List.mapi (fun j _ -> Printf.sprintf "v%d_%d" i j) tys) e.en_variants)
   in
   let params = List.map (fun g -> (g, fresh (String.lowercase_ascii g) locals)) gen in
-  let shape ty = Result.get_ok (shape_of ~seen:[ n ] t ~q ~params sp ty) in
+  (* a type that holds itself takes the types whose shapes are made around
+     it ([path]), and passes them on with itself ([within]) *)
+  let cyc = cyclic t n in
+  let taken = locals @ List.map snd params in
+  let path = fresh "path" taken and within = fresh "within" taken in
+  let shape ty = Result.get_ok (shape_of ~seen:[ n ] ?path:(if cyc then Some (var within) else None) t ~q ~params sp ty) in
   let x = fresh "x" locals and v = fresh "v" locals in
   let stmts, ty, to_, from =
     match decl with
     | `Struct s ->
       let f = fresh "f" locals in
       let key name = match List.assoc_opt name s.st_keys with Some (k, _, _) -> k | None -> name in
+      (* a field with `@tag(...)` carries its strings *)
+      let described name =
+        match List.assoc_opt name s.st_tags with
+        | Some (tags, _) -> call "tagged" [ str name; str (key name); field (var name) "ty"; ex (EList (List.map str tags)) ]
+        | None -> call "field" [ str name; str (key name); field (var name) "ty" ]
+      in
       ( List.map (fun (name, _, ty) -> let_ name (shape ty)) s.st_fields,
-        made "Type" "Struct" [ str (bare n); ex (EList (List.map (fun name -> call "field" [ str name; str (key name); field (var name) "ty" ]) locals)) ],
+        made "Type" "Struct" [ str (bare n); ex (EList (List.map described locals)) ],
         made "Value" "Fields" [ ex (EList (List.map (fun name -> part "to" name (field (var x) name)) locals)) ],
         ex
           (EBlock
@@ -270,12 +330,27 @@ let shape_body t ~q sp n gen (decl : [ `Struct of struct_decl | `Enum of enum_de
         { prm_name = name; prm_span = sp; prm_ty = te (TyName (q ^ ".Of", [ te (TyName (g, [])) ])); prm_default = None; prm_mut = false })
       params
   in
+  let strs = te (TyName ("List", [ te (TyName ("Str", [])) ])) in
+  let prms, stmts =
+    if not cyc then (prms, stmts)
+    else
+      (* where its shape is already being made, it is `Type.Again`, and its
+         conversions make the shape again when a value is converted *)
+      let again =
+        ex (ECall (var (q ^ ".again"), [ str (bare n); ex (EClosure ([], ex (ECall (var (shape_name n), List.map (fun (_, p) -> var p) params @ [ ex (EList []) ])))) ]))
+      in
+      let stop = { stmts = [ { sdesc = SReturn (Some again); sspan = sp } ]; tail = None; bspan = sp } in
+      ( prms @ [ { prm_name = path; prm_span = sp; prm_ty = strs; prm_default = None; prm_mut = false } ],
+        { sdesc = SExpr (ex (EIf (ex (EMethod (var path, "contains", sp, [ str n ])), stop, None))); sspan = sp }
+        :: let_ within (ex (EBin (Add, var path, ex (EList [ str n ]))))
+        :: stmts )
+  in
   (prms, te (TyName (q ^ ".Of", [ self ])), stmts, of_)
 
 let fn_item ?(stmts = []) name sp gen bounds pub params ret tail =
   IFn
     { fn_name = name; fn_span = sp; fn_gen = gen; fn_params = params; fn_ret = Some ret; fn_body = { stmts; tail = Some tail; bspan = sp };
-      fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_pub = pub; fn_bounds = bounds; fn_foreign = None;
+      fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_pub = pub; fn_bounds = bounds; fn_foreign = None;
       fn_deprecated = None; fn_convert = None }
 
 (* The functions the loaded program's `@derive`s ask for, in the order of
@@ -391,6 +466,7 @@ let rec src q ind (e : expr) =
   | ECall (({ edesc = EField _; _ } as f), args) -> "(" ^ src ind f ^ ")(" ^ list args ^ ")"
   | ECall ({ edesc = EVar f; _ }, _) when Interp_util.find_sub f "shape$" 0 <> None -> q ^ ".of()"
   | ECall (f, args) -> src ind f ^ "(" ^ list args ^ ")"
+  | EBin (Add, a, b) -> src ind a ^ " + " ^ src ind b
   | EMethod ({ edesc = EVar enum; _ }, v, _, args) -> variant_src enum v ^ "(" ^ list args ^ ")"
   | EField ({ edesc = EVar n; _ }, v, _) when String.contains n '.' -> variant_src n v
   | EField (x, f, _) -> src ind x ^ "." ^ f
@@ -416,7 +492,14 @@ and pat_src (p : pat) =
 
 (* A block's statements and its value, one line each. *)
 and block_src q ind (b : block) =
-  List.map (fun s -> match s.sdesc with SLet (_, n, _, _, e) -> "let " ^ n ^ " = " ^ src q ind e | _ -> "...") b.stmts
+  List.concat_map
+    (fun s ->
+      match s.sdesc with
+      | SLet (_, n, _, _, e) -> [ "let " ^ n ^ " = " ^ src q ind e ]
+      | SExpr { edesc = EIf (c, b, None); _ } -> [ "if " ^ src q ind c ^ " {" ] @ List.map (fun l -> "    " ^ l) (block_src q (ind ^ "    ") b) @ [ "}" ]
+      | SReturn (Some e) -> [ "return " ^ src q ind e ]
+      | _ -> [ "..." ])
+    b.stmts
   @ match b.tail with Some e -> [ src q ind e ] | None -> []
 
 (* A function [written] makes, as source: a method by its name, the

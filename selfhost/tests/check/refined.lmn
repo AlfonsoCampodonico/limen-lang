@@ -1,0 +1,22 @@
+// Refined types: literals checked where written, `.from` checked when run,
+// widening to the base at the top level, and arithmetic giving the base.
+type Port = Int where 1..=65535
+type Label = Str where len 1..=63
+
+fn serve(p: Port) -> Int {
+    p + 1
+}
+
+fn main(root: Root) {
+    let p: Port = 8080
+    let n: Int = p
+    root.stdout.print("port {p} next {serve(p)} n {n}")
+    match Port.from(70000) {
+        Ok(q) => root.stdout.print("ok {q}"),
+        Err(e) => root.stdout.print("err {e}"),
+    }
+    let q = Port.from(443) ?? p
+    root.stdout.print("q {q} {q == p} {q < p}")
+    let l: Label = "web"
+    root.stdout.print("{l} {l.len()}")
+}

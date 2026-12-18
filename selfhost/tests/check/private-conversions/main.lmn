@@ -44,7 +44,7 @@ fn others(a: bank.Account, row: sql.Row) -> Result[(), Str] {
 }
 
 fn rows(db: sql.Db) -> Result[List[bank.Account], IoError] {
-    db.all("select 1")
+    db.all(sql"select 1")
 }
 
 fn represented(m: bank.Money, mine: Mine, s: bank.Sealed[Int], t: bank.Sealed[bank.Account]) -> Result[(), Str] {

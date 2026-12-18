@@ -309,6 +309,10 @@ let rec expr c ind ?(min = 0) ?(keep = false) e =
 
 and expr_inner c ind e =
   match e.edesc with
+  (* a tagged string, `sql"..."`: the name, then the string as written *)
+  | ECall ({ edesc = EVar n; _ }, [ { edesc = EMethod (({ edesc = EStr _; _ } as s), "template$", _, []); _ } ]) ->
+    add c n;
+    expr_inner c ind s
   | EStr _ when is_multiline c (bare_span c e.espan) ->
     let sp = bare_span c e.espan in
     add c (multiline c (current_indent c) sp.lo (slice c sp))
@@ -757,7 +761,7 @@ let after hi spans = List.fold_left (fun hi sp -> match sp with Some (sp : Span.
 let field_end (s : struct_decl) ((f, fsp, (t : ty_expr)), own) =
   after t.tspan.hi
     [ Option.map (fun (_, _, asp) -> asp) own;
-      own_attr s.st_attr_of s.st_nums f fsp; own_attr s.st_attr_of s.st_field_deprecated f fsp ]
+      own_attr s.st_attr_of s.st_nums f fsp; own_attr s.st_attr_of s.st_tags f fsp; own_attr s.st_attr_of s.st_field_deprecated f fsp ]
 
 let variant_end (e : enum_decl) v (vsp : Span.t) ts =
   after
@@ -806,8 +810,8 @@ let item c (it : item) =
   match it with
   | IType a ->
     new_line c 0;
-    add c ((if a.ty_pub then "pub " else "") ^ "type " ^ a.ty_name ^ gens a.ty_gen ^ " = " ^ ty a.ty_body);
-    trailing c a.ty_body.tspan.hi
+    add c ((if a.ty_pub then "pub " else "") ^ "type " ^ a.ty_name ^ gens a.ty_gen ^ " = " ^ ty a.ty_body ^ (match a.ty_where with Some r -> " where " ^ refine_text r | None -> ""));
+    trailing c (match a.ty_where with Some r -> r.rf_span.hi | None -> a.ty_body.tspan.hi)
   | IIface i ->
     new_line c 0;
     add c ((if i.if_pub then "pub " else "") ^ "interface " ^ i.if_name ^ gens i.if_gen ^ " {");
@@ -841,6 +845,7 @@ let item c (it : item) =
       ^ (if d.fn_span.lo < String.length c.src && c.src.[d.fn_span.lo] = '`' then slice c d.fn_span else "\"" ^ escape name ^ "\"") ^ " ");
     let cap p = p.prm_name ^ ": " ^ (if d.fn_virtual && p.prm_ty.tdesc = TyName ("Clock", []) then "virtual " else "") ^ ty p.prm_ty in
     if d.fn_params <> [] then add c ("(" ^ String.concat ", " (List.map cap d.fn_params) ^ ") ");
+    if d.fn_forall <> [] then add c ("for all (" ^ String.concat ", " (List.map (fun p -> p.prm_name ^ ": " ^ ty p.prm_ty) d.fn_forall) ^ ") ");
     (match d.fn_table with
      | Some (p, cases) ->
        add c ("for " ^ pat p ^ " in ");
@@ -885,6 +890,7 @@ let item c (it : item) =
         let attrs =
           (match own with Some (_, _, asp) -> " " ^ slice c asp | None -> "")
           ^ attr (own_attr s.st_attr_of s.st_nums f fsp)
+          ^ attr (own_attr s.st_attr_of s.st_tags f fsp)
           ^ attr (own_attr s.st_attr_of s.st_field_deprecated f fsp)
         in
         add c ((if pub_field s fsp then "pub " else "") ^ (if List.mem f s.st_embeds then ty t else f ^ ": " ^ ty t) ^ attrs ^ ",");
@@ -1044,7 +1050,7 @@ let item_span c = function
   | IStruct s -> (s.st_span.lo, struct_close c s + 1)
   | IEnum e -> (e.en_span.lo, enum_close c e + 1)
   | IIface i -> (i.if_span.lo, closing_brace c (iface_last_hi i) + 1)
-  | IType a -> (a.ty_span.lo, a.ty_body.tspan.hi)
+  | IType a -> (a.ty_span.lo, match a.ty_where with Some r -> r.rf_span.hi | None -> a.ty_body.tspan.hi)
 
 (* Parse [src], first rewriting each field key written `as "key"`, the
    form `@key("key")` replaced, by the fix its E0130 carries. *)

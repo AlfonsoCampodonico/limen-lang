@@ -1,0 +1,381 @@
+// Property tests: inputs made up from their types' shapes, and made
+// smaller when one fails.
+//
+//     test "reversing twice gives the list back" for all (xs: List[Int]) {
+//         assert_eq(xs.reverse().reverse(), xs)
+//     }
+//
+// is a property test (SPEC section 12). The compiler writes it as a test
+// that calls `check` with the shape of its inputs (`shape.of()`) and its
+// body as a function of them. `check` tries the body with `cases()`
+// inputs, small ones first. When one makes it panic, it looks for a
+// smaller input that still does, and says which:
+//
+//     property failed for xs = [0, 1] (case 7 of 100): assertion failed: ...
+//
+// An input is made from a list of choices, numbers each below a bound, so
+// making it smaller needs nothing of its type: fewer choices, and smaller
+// ones, make a shorter list, a smaller number, an earlier variant, an
+// empty string. The choices come from a generator seeded by the test (its
+// `Rand`, which `limen test` seeds, `--seed N`), so a run repeats.
+//
+// Every type `shape.of()` describes can be an input: the plain types, the
+// fixed-size integers, lists, options, maps, tuples, results, and structs
+// and enums with `@derive(shape)`. Numbers stay finite: no NaN and no
+// infinity.
+
+use shape
+
+// How many inputs a property is tried with.
+pub fn cases() -> Int {
+    100
+}
+
+// How many inputs `check` tries while making a failing one smaller.
+fn shrink_budget() -> Int {
+    2000
+}
+
+// Where an input's choices come from: drawn from `state`, or the ones
+// `replay` holds, for an input being made smaller, past whose end every
+// choice is 0, the smallest. `made` is every choice taken, in order.
+struct Source {
+    replay: Option[List[Int]],
+    state: Int,
+    made: List[Int],
+}
+
+// splitmix64's step and mix, on Int's wrapping arithmetic.
+fn mix(z: Int) -> Int {
+    let a = (z ^ z.shift_right_unsigned(30)) * -4658895280553007687
+    let b = (a ^ a.shift_right_unsigned(27)) * -7723592293110705685
+    b ^ b.shift_right_unsigned(31)
+}
+
+// A choice from 0 up to but not including `n` (at least 1).
+fn draw(mut src: Source, n: Int) -> Int {
+    let i = src.made.len()
+    let v = match src.replay {
+        Some(r) => if i < r.len() { r[i].min(n - 1).max(0) } else { 0 },
+        None => {
+            src.state = src.state + -7046029254386353131
+            mix(src.state).shift_right_unsigned(1) % n
+        },
+    }
+    src.made.push(v)
+    v
+}
+
+// 0, -1, 1, -2, 2, ...: smaller choices, smaller numbers.
+fn zigzag(c: Int) -> Int {
+    if c % 2 == 0 { c / 2 } else { -(c + 1) / 2 }
+}
+
+// Mostly small numbers, sometimes large ones: the first choice picks
+// how large, so a smaller first choice keeps the number as large as the
+// smaller bound allows, and making it smaller goes on from there.
+fn int_of(mut src: Source, size: Int) -> Int {
+    let bound = match draw(mut src, 8) {
+        5 => 1 << 16,
+        6 => 1 << 32,
+        7 => (1 << 62) - 1,
+        _ => size,
+    }
+    zigzag(draw(mut src, 2 * bound + 1))
+}
+
+// A fixed-size integer type's values, as an `Int`: `bits` wide, signed or not.
+fn fixed_of(mut src: Source, name: Str, size: Int) -> Int {
+    let (bits, signed) = match name {
+        "Int8" => (8, true),
+        "Int16" => (16, true),
+        "Int32" => (32, true),
+        "UInt8" => (8, false),
+        "UInt16" => (16, false),
+        "UInt32" => (32, false),
+        _ => (64, false),
+    }
+    let n = int_of(mut src, size)
+    if bits == 64 {
+        return n.abs()
+    }
+    let span = 1 << bits
+    if signed {
+        let half = span / 2
+        let m = (n + half) % span
+        (if m < 0 { m + span } else { m }) - half
+    } else {
+        let m = n % span
+        if m < 0 { -m } else { m }
+    }
+}
+
+fn float_of(mut src: Source, size: Int) -> Float {
+    match draw(mut src, 4) {
+        0 => zigzag(draw(mut src, 2 * size + 1)).to_float(),
+        1 => zigzag(draw(mut src, 200001)).to_float() / 1000.0,
+        2 => zigzag(draw(mut src, 1 << 52)).to_float() * 1024.0,
+        _ => match draw(mut src, 5) {
+            0 => 0.0,
+            1 => 0.1,
+            2 => -1.5,
+            3 => 1.0e300,
+            _ => 5.0e-324,
+        },
+    }
+}
+
+// The characters a string is made of: smaller choices first, so a string
+// made smaller is made of `a`s.
+fn plain_chars() -> Str {
+    "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ !\"#$%&'()*+,-./:;<=>?@[\\]^_`\{|}~"
+}
+
+fn other_chars() -> List[Str] {
+    ["\n", "\t", "é", "ß", "€", "✓", "日", "😀", "\u{0}"]
+}
+
+fn str_of(mut src: Source, size: Int) -> Str {
+    let n = draw(mut src, size + 1)
+    let plain = plain_chars()
+    let others = other_chars()
+    let mut out = ""
+    for _ in 0..<n {
+        if draw(mut src, 8) < 7 {
+            let k = draw(mut src, plain.len())
+            out = out + plain.slice(k, k + 1)
+        } else {
+            out = out + others[draw(mut src, others.len())]
+        }
+    }
+    out
+}
+
+fn bytes_from(mut src: Source, size: Int) -> Bytes {
+    let n = draw(mut src, size + 1)
+    let mut b = bytes([])
+    for _ in 0..<n {
+        b.push(draw(mut src, 256))
+    }
+    b
+}
+
+// A value of type `t`, its lists and strings at most `size` long.
+fn value_of(mut src: Source, t: shape.Type, size: Int) -> shape.Value {
+    let inner = (size / 2).max(1)
+    match t {
+        shape.IntType => shape.Int(int_of(mut src, size)),
+        shape.FloatType => shape.Float(float_of(mut src, size)),
+        shape.BoolType => shape.Bool(draw(mut src, 2) == 1),
+        shape.StrType => shape.Str(str_of(mut src, size)),
+        shape.BytesType => shape.Bytes(bytes_from(mut src, size)),
+        shape.Fixed(name) => shape.Int(fixed_of(mut src, name, size)),
+        shape.List(ts) => {
+            let n = draw(mut src, size + 1)
+            let mut items: List[shape.Value] = []
+            for _ in 0..<n {
+                items.push(value_of(mut src, ts[0], inner))
+            }
+            shape.Items(items)
+        },
+        shape.Option(ts) => if draw(mut src, 4) == 0 { shape.Null } else { value_of(mut src, ts[0], size) },
+        shape.Map(ts) => {
+            let n = draw(mut src, size + 1)
+            let mut items: List[shape.Value] = []
+            for _ in 0..<n {
+                let k = value_of(mut src, ts[0], inner)
+                let v = value_of(mut src, ts[1], inner)
+                items.push(shape.Items([k, v]))
+            }
+            shape.Items(items)
+        },
+        shape.Tuple(ts) => shape.Fields(values_of(mut src, ts, size)),
+        shape.Struct(_, fields) => shape.Fields(values_of(mut src, fields.map(|f| f.ty), inner)),
+        shape.Enum(_, cases) => {
+            if cases.is_empty() {
+                return shape.Variant(0, [])
+            }
+            let i = draw(mut src, cases.len())
+            shape.Variant(i, values_of(mut src, cases[i].payload, inner))
+        },
+        _ => shape.Null,
+    }
+}
+
+fn values_of(mut src: Source, ts: List[shape.Type], size: Int) -> List[shape.Value] {
+    let mut out: List[shape.Value] = []
+    for t in ts {
+        out.push(value_of(mut src, t, size))
+    }
+    out
+}
+
+// What one run of the body says: the choices its input took, the input,
+// and the panic's message when it panicked.
+struct Run {
+    made: List[Int],
+    input: shape.Value,
+    failed: Option[Str],
+}
+
+fn run[T](s: shape.Of[T], body: fn(T), source: Source, size: Int) -> Run {
+    let mut src = source
+    let v = value_of(mut src, s.ty, size)
+    let failed = match (s.from)(v) {
+        Ok(x) => match catch(|| body(x)) {
+            Ok(_) => None,
+            Err(m) => Some(m),
+        },
+        // an input the type refuses (a map with a key twice): not a failure
+        Err(_) => None,
+    }
+    Run { made: src.made, input: v, failed }
+}
+
+// Whether choices `a` make a smaller input than `b`: fewer, or as many
+// and smaller at the first that differs.
+fn smaller(a: List[Int], b: List[Int]) -> Bool {
+    a.len() < b.len() || (a.len() == b.len() && a < b)
+}
+
+// Try the body with the input the choices `c` make; the run when it
+// still fails with a smaller input than `best`.
+fn try_smaller[T](s: shape.Of[T], body: fn(T), c: List[Int], size: Int, best: List[Int]) -> Option[Run] {
+    let r = run(s, body, Source { replay: Some(c), state: 0, made: [] }, size)
+    if r.failed.is_some() && smaller(r.made, best) { Some(r) } else { None }
+}
+
+fn with_at(c: List[Int], i: Int, v: Int) -> List[Int] {
+    c.take(i) + [v] + c.skip(i + 1)
+}
+
+// The failing run `first` made as small as the budget allows: runs of
+// choices left out, then each choice lowered, again while either helps.
+fn shrink[T](s: shape.Of[T], body: fn(T), first: Run, size: Int) -> Run {
+    let mut best = first
+    let mut tries = 0
+    let mut better = true
+    while better && tries < shrink_budget() {
+        better = false
+        for k in [8, 4, 2, 1] {
+            let mut i = 0
+            while i + k <= best.made.len() && tries < shrink_budget() {
+                tries = tries + 1
+                match try_smaller(s, body, best.made.take(i) + best.made.skip(i + k), size, best.made) {
+                    Some(r) => {
+                        best = r
+                        better = true
+                    },
+                    None => {
+                        i = i + 1
+                    },
+                }
+            }
+        }
+        let mut i = 0
+        while i < best.made.len() && tries < shrink_budget() {
+            let c = best.made[i]
+            if c > 0 {
+                tries = tries + 1
+                match try_smaller(s, body, with_at(best.made, i, 0), size, best.made) {
+                    Some(r) => {
+                        best = r
+                        better = true
+                    },
+                    None => {
+                        // the smallest choice that still fails, between one that
+                        // does not (lo) and one that does (hi)
+                        let mut lo = 0
+                        let mut hi = c
+                        while lo + 1 < hi && tries < shrink_budget() {
+                            let mid = lo + (hi - lo) / 2
+                            tries = tries + 1
+                            match try_smaller(s, body, with_at(best.made, i, mid), size, best.made) {
+                                Some(r) => {
+                                    best = r
+                                    better = true
+                                    hi = mid
+                                },
+                                None => {
+                                    lo = mid
+                                },
+                            }
+                        }
+                    },
+                }
+            }
+            i = i + 1
+        }
+    }
+    best
+}
+
+// Try `body` with `cases()` inputs of the type `s` describes, made from
+// `seed`, smaller ones first. "" when it never panics; otherwise what
+// failed, for the test to panic with: the smallest input found, each part
+// by its name in `names` (the inputs are one value, or nested pairs
+// `(a, (b, c))` for several), and the panic's message.
+pub fn check[T](seed: Int, names: List[Str], s: shape.Of[T], body: fn(T)) -> Str {
+    for i in 0..<cases() {
+        let size = (i / 3 + 1).min(30)
+        let r = run(s, body, Source { replay: None, state: mix(seed + i), made: [] }, size)
+        match r.failed {
+            Some(_) => {
+                let best = shrink(s, body, r, size)
+                let said = described(names, s.ty, best.input)
+                return "property failed for {said} (case {i + 1} of {cases()}): {best.failed ?? ""}"
+            },
+            None => {},
+        }
+    }
+    ""
+}
+
+// `xs = [1, 2], n = 3`: each input by its name, from the nested pairs
+// that hold several.
+fn described(names: List[Str], t: shape.Type, v: shape.Value) -> Str {
+    if names.len() <= 1 {
+        let name = names.get(0) ?? "input"
+        return "{name} = {written(t, v)}"
+    }
+    match (t, v) {
+        (shape.Tuple([a, b]), shape.Fields([x, y])) => "{names[0]} = {written(a, x)}, " + described(names.skip(1), b, y),
+        _ => "{names.join(", ")} = {written(t, v)}",
+    }
+}
+
+// A value as Limen writes it: `"a\n"`, `[1, 2]`, `Some(3)`, `Point { x: 1, y: 2 }`.
+pub fn written(t: shape.Type, v: shape.Value) -> Str {
+    match (t, v) {
+        (shape.Option(_), shape.Null) => "None",
+        (shape.Option(ts), _) => "Some({written(ts[0], v)})",
+        (_, shape.Int(n)) => "{n}",
+        (_, shape.Float(x)) => "{x}",
+        (_, shape.Bool(b)) => "{b}",
+        (_, shape.Str(s)) => {
+            // a string inside a list prints quoted and escaped
+            let q = "{[s]}"
+            q.slice(1, q.len() - 1)
+        },
+        (_, shape.Bytes(b)) => {
+            let mut xs: List[Int] = []
+            for i in 0..<b.len() {
+                xs.push(b[i])
+            }
+            "bytes({xs})"
+        },
+        (shape.List(ts), shape.Items(xs)) => "[" + xs.map(|x| written(ts[0], x)).join(", ") + "]",
+        (shape.Map(ts), shape.Items(xs)) => "map([" + xs.map(|kv| match kv {
+            shape.Items([k, x]) => "(" + written(ts[0], k) + ", " + written(ts[1], x) + ")",
+            _ => "?",
+        }).join(", ") + "])",
+        (shape.Tuple(ts), shape.Fields(xs)) => "(" + ts.zip(xs).map(|p| written(p.0, p.1)).join(", ") + ")",
+        (shape.Struct(name, fields), shape.Fields(xs)) => name + " \{ " + fields.zip(xs).map(|p| p.0.name + ": " + written(p.0.ty, p.1)).join(", ") + " }",
+        (shape.Enum(_, cases), shape.Variant(i, xs)) => match cases.get(i) {
+            Some(c) if xs.is_empty() => c.name,
+            Some(c) => c.name + "(" + c.payload.zip(xs).map(|p| written(p.0, p.1)).join(", ") + ")",
+            None => "?",
+        },
+        _ => "?",
+    }
+}

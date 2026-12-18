@@ -253,6 +253,7 @@ let rec ty ?(seen = []) env (t : ty_expr) : ty_expr =
       match module_of env a t.tspan with
       | Some m -> (
         match member env m b t.tspan with
+        | Some (IType { ty_where = Some _; _ }) -> named (qual m b)
         | Some (IType al) -> expand ~seen env m al args t
         | Some (IStruct _ | IEnum _ | IIface _) -> named (qual m b)
         | _ -> no_member m b t.tspan; named n)
@@ -261,6 +262,7 @@ let rec ty ?(seen = []) env (t : ty_expr) : ty_expr =
       if List.mem n env.gens then named n
       else
         match Hashtbl.find_opt env.own n with
+        | Some (IType { ty_where = Some _; _ }) -> named (qual env.self n)
         | Some (IType al) -> expand ~seen env env.self al args t
         | Some (IStruct _ | IEnum _ | IIface _) -> named (qual env.self n)
         | _ -> named n))
@@ -531,6 +533,16 @@ type loop = { label : (string * Span.t) option; mutable target : bool; mutable e
    nearest closure, `group` or `defer` *)
 let loops : loop list ref = ref []
 
+(* `Port.from(v)`, for a refined type `Port` (qualified [q], written [tn]):
+   a call of the function written for it. A refined type has no other. *)
+let refined_call q tn tsp name nsp args (e : expr) =
+  if name = "from" then ECall (mk (EVar (q ^ "$from")) (Span.merge tsp nsp), args)
+  else begin
+    err "E0108" (Span.merge tsp nsp)
+      (Printf.sprintf "`%s` is a refined type; its one function is `%s.from`, which checks a value" tn tn);
+    e.edesc
+  end
+
 let rec expr env locals (e : expr) : expr =
   let ex = expr env locals in
   let d =
@@ -570,6 +582,9 @@ let rec expr env locals (e : expr) : expr =
         err "E0405" e.espan
           (Printf.sprintf "`%s` takes one argument, a string literal with the path, as in `%s(\"page.html\")`" name name);
         EStr [])
+    | ECall ({ edesc = EVar a; espan = asp; _ }, ([ { edesc = EMethod (_, "template$", _, []); _ } ] as args)) when is_module env locals a ->
+      (* `sql"..."` with `sql` a module calls its `tag` *)
+      (ex { e with edesc = EMethod (mk (EVar a) asp, "tag", asp, args) }).edesc
     | ECall (c, args) ->
       let args' = map_same ex args in
       let c' = ex c in
@@ -591,6 +606,14 @@ let rec expr env locals (e : expr) : expr =
             ignore (member env m en.en_name nsp);
             EMethod (mk (EVar (qual m en.en_name)) asp, name, nsp, args)
           | None -> no_member m name nsp; e.edesc)))
+    | EMethod ({ edesc = EField ({ edesc = EVar a; _ }, tn, _); espan = tsp; _ }, name, nsp, args)
+      when is_module env locals a
+           && (match Hashtbl.find_opt env.mods a with Some m -> (match member env m tn nsp with Some (IType { ty_where = Some _; _ }) -> true | _ -> false) | None -> false) ->
+      let m = Hashtbl.find env.mods a in
+      refined_call (qual m tn) tn tsp name nsp (List.map ex args) e
+    | EMethod ({ edesc = EVar tn; espan = tsp; _ }, name, nsp, args)
+      when (not (List.mem tn locals)) && (match Hashtbl.find_opt env.own tn with Some (IType { ty_where = Some _; _ }) -> true | _ -> false) ->
+      refined_call (qual env.self tn) tn tsp name nsp (List.map ex args) e
     | EMethod (({ edesc = EVar en; _ } as r), name, nsp, args)
       when (not (List.mem en locals)) && (match Hashtbl.find_opt env.own en with Some (IEnum _) -> true | _ -> false) ->
       EMethod ({ r with edesc = EVar (qual env.self en) }, name, nsp, List.map ex args)
@@ -1036,6 +1059,199 @@ let rename_item ?(fresh = false) mods (m : modinfo) own (it : item) : item =
     let env = { self = m; mods; own; gens = a.ty_gen; fresh } in
     IType { a with ty_name = qual m a.ty_name; ty_body = ty ~seen:[ qual m a.ty_name ] env a.ty_body }
 
+(* The two functions a refined type `type Port = Int where 1..=65535`
+   comes with, its `@decode` and `@encode` (so json, yaml, toml and sql
+   check it where a value comes in): `Port$from(v: Int) -> Result[Port, Str]`,
+   which `Port.from(v)` calls, and `Port$to(x: Port) -> Int`. Inside
+   `Port$from`, `#refine(v)` is `v` as a `Port`, which no program can write. *)
+and refined_fns (a : alias_decl) (r : refine) : item list =
+  let sp = r.rf_span in
+  let e d = { edesc = d; espan = sp; ety = Types.TErr; einst = []; ecallee = None } in
+  let named n = { tdesc = TyName (n, []); tspan = sp } in
+  let self_ty = named a.ty_name in
+  let v = e (EVar "v") in
+  let measured = if r.rf_len then e (EMethod (v, "len", sp, [])) else v in
+  let n x = e (EInt x) in
+  let conds =
+    (match r.rf_lo with Some l -> [ e (EBin (Ge, measured, n l)) ] | None -> [])
+    @ match r.rf_hi with Some h -> [ e (EBin (Le, measured, n h)) ] | None -> []
+  in
+  let cond = match conds with [ c ] -> c | [ c1; c2 ] -> e (EBin (And, c1, c2)) | _ -> e (EBool true) in
+  let s = Int64.to_string in
+  let what = if r.rf_len then "a length" else "a whole number" in
+  let range =
+    match (r.rf_lo, r.rf_hi) with
+    | Some l, Some h -> Printf.sprintf "%s from %s to %s" what (s l) (s h)
+    | Some l, None -> Printf.sprintf "%s of at least %s" what (s l)
+    | None, Some h -> Printf.sprintf "%s of at most %s" what (s h)
+    | None, None -> what
+  in
+  let msg = e (EStr [ SPLit ("expected " ^ range ^ ", found "); SPExpr measured ]) in
+  let ok =
+    e (EBlock { stmts = [ { sdesc = SLet (false, "r", sp, Some self_ty, e (ECall (e (EVar "#refine"), [ v ]))); sspan = sp } ];
+                tail = Some (e (ECall (e (EVar "Ok"), [ e (EVar "r") ]))); bspan = sp })
+  in
+  let body = { stmts = []; tail = Some (e (EIf (cond, { stmts = []; tail = Some ok; bspan = sp }, Some (e (ECall (e (EVar "Err"), [ msg ])))))); bspan = sp } in
+  let fn name p pty ret body conv =
+    IFn
+      { fn_name = a.ty_name ^ "$" ^ name; fn_span = a.ty_span; fn_gen = []; fn_params = [ { prm_name = p; prm_span = sp; prm_ty = pty; prm_default = None; prm_mut = false } ];
+        fn_ret = Some ret; fn_body = body; fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_pub = true; fn_bounds = [];
+        fn_foreign = None; fn_deprecated = None; fn_convert = Some (conv, sp); fn_forall = [] }
+  in
+  [ fn "from" "v" a.ty_body { tdesc = TyName ("Result", [ self_ty; named "Str" ]); tspan = sp } body "decode";
+    fn "to" "x" self_ty a.ty_body { stmts = []; tail = Some (e (EVar "x")); bspan = sp } "encode" ]
+
+(* Examples in doc comments, run by `limen test` as tests: a block of `//`
+   lines fenced by "```" lines (bare or "```limen"; a fence naming another
+   language is left alone), checked with `assert` like any test. One above an
+   item is named for it, "example: join" ("example: join 2" for its second),
+   others "example". Each becomes a test whose body is the block, parsed
+   where it is written, so a mistake in one points into the comment. Only the
+   main file's examples are loaded, as only its tests run. *)
+let examples path (src : string) (items : item list) : item list =
+  let lines =
+    let rec go i acc =
+      match String.index_from_opt src i '\n' with
+      | Some j -> go (j + 1) ((i, j) :: acc)
+      | None -> List.rev (if i < String.length src then (i, String.length src) :: acc else acc)
+    in
+    Array.of_list (go 0 [])
+  in
+  let n = Array.length lines in
+  let text k = let a, b = lines.(k) in String.sub src a (b - a) in
+  let marks k = (* where `//` starts on line k, when it is a comment line *)
+    let a, b = lines.(k) in
+    let rec go i = if i + 1 < b && (src.[i] = ' ' || src.[i] = '\t') then go (i + 1) else i in
+    let i = go a in
+    if i + 1 < b && src.[i] = '/' && src.[i + 1] = '/' then Some i else None
+  in
+  let fence k =
+    match marks k with
+    | None -> None
+    | Some i ->
+      let _, b = lines.(k) in
+      let rest = String.trim (String.sub src (i + 2) (b - i - 2)) in
+      if String.length rest >= 3 && String.sub rest 0 3 = "```" then
+        Some (String.trim (String.sub rest 3 (String.length rest - 3)), String.index_from src i '`')
+      else None
+  in
+  let name_at k =
+    let rec skip k =
+      if k < n && (marks k <> None || (let t = String.trim (text k) in String.length t > 0 && t.[0] = '@')) then skip (k + 1) else k
+    in
+    let k = skip k in
+    if k >= n then None
+    else
+      let a, b = lines.(k) in
+      let on (sp : Span.t) = sp.lo >= a && sp.lo <= b in
+      List.find_map
+        (function
+          | IFn d when on d.fn_span -> Some (match d.fn_test with Some t -> t | None -> d.fn_name)
+          | IStruct s when on s.st_span -> Some s.st_name
+          | IEnum e when on e.en_span -> Some e.en_name
+          | IIface i when on i.if_span -> Some i.if_name
+          | IType t when on t.ty_span -> Some t.ty_name
+          | _ -> None)
+        items
+  in
+  let seen = Hashtbl.create 4 in
+  let out = ref [] in
+  let rec scan k =
+    if k < n then
+      match fence k with
+      | None -> scan (k + 1)
+      | Some (lang, tick) ->
+        let rec close j = if j >= n || marks j = None then None else if fence j <> None then Some j else close (j + 1) in
+        (match close (k + 1) with
+         | None ->
+           raise
+             (Diag.Fatal
+                (Diag.make "E0003" Span.{ file = path; lo = tick; hi = tick + 3 } "this example in a comment is not closed"
+                   ~notes:[ "end it with a line of its own holding ```" ]))
+         | Some j ->
+           if lang = "" || lang = "limen" then begin
+             let base = fst lines.(k) and hi = snd lines.(j) in
+             let b = Bytes.of_string (String.sub src base (hi - base)) in
+             let blank l = Bytes.set b (l - base) ' ' in
+             for m = k to j do
+               let a, e = lines.(m) in
+               let i = Option.get (marks m) in
+               if m = k || m = j then begin
+                 for l = a to e - 1 do if src.[l] <> '\r' then blank l done;
+                 let t = Option.get (Option.map snd (fence m)) in
+                 Bytes.set b (t - base) (if m = k then '{' else '}')
+               end
+               else for l = a to i + 1 do blank l done
+             done;
+             let body = Parser.parse_example path src base (Bytes.to_string b) in
+             let name =
+               match name_at (j + 1) with
+               | None -> "example"
+               | Some s ->
+                 let c = 1 + Option.value ~default:0 (Hashtbl.find_opt seen s) in
+                 Hashtbl.replace seen s c;
+                 if c = 1 then "example: " ^ s else Printf.sprintf "example: %s %d" s c
+             in
+             let sp = Span.{ file = path; lo = tick; hi = tick + 3 } in
+             out :=
+               IFn
+                 { fn_name = Printf.sprintf "example#%d" (List.length !out + 1); fn_span = sp; fn_gen = []; fn_params = []; fn_ret = None; fn_body = body;
+                   fn_test = Some name; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_pub = false; fn_bounds = [];
+                   fn_foreign = None; fn_deprecated = None; fn_convert = None }
+               :: !out
+           end;
+           scan (j + 1))
+  in
+  scan 0;
+  List.rev !out
+
+(* A property test, `test "rev" (fs: Fs) for all (xs: List[Int], n: Int) { body }`,
+   becomes a test that takes the runner's seeded `rand: Rand` too (unless
+   it takes one already) and calls the standard library's `prop.check`
+   (src/std/prop.lmn): with a seed from that Rand, the inputs' names, their
+   shape (`shape.of()`; one input's type, or nested pairs `(A, (B, C))` for
+   several) and the body as a function of them. When `check` says
+   something failed, the test panics with what it said, at the test's name.
+   [load] makes a file with a property test use `prop` and `shape`. *)
+let property (d : fn_decl) (inputs : param list) =
+  let sp = d.fn_span in
+  let e x = mk x sp in
+  let st x = { sdesc = x; sspan = sp } in
+  let bind (p : param) = { pdesc = PBind p.prm_name; pspan = p.prm_span } in
+  let rec nest = function
+    | [ p ] -> (p.prm_ty, bind p)
+    | p :: rest ->
+      let t, q = nest rest in
+      ({ tdesc = TyName (tuple_name 2, [ p.prm_ty; t ]); tspan = p.prm_span }, { pdesc = PTuple [ bind p; q ]; pspan = p.prm_span })
+    | [] -> invalid_arg "property"
+  in
+  let t, pat = nest inputs in
+  let input = "prop$input" and said = "prop$failed" in
+  let takes_rand = List.exists (fun p -> match p.prm_ty.tdesc with TyName ("Rand", []) -> true | _ -> false) d.fn_params in
+  let rand = match List.find_opt (fun p -> match p.prm_ty.tdesc with TyName ("Rand", []) -> true | _ -> false) d.fn_params with Some p -> p.prm_name | None -> "rand" in
+  let params =
+    if takes_rand then d.fn_params
+    else d.fn_params @ [ { prm_name = rand; prm_span = sp; prm_ty = { tdesc = TyName ("Rand", []); tspan = sp }; prm_default = None; prm_mut = false } ]
+  in
+  let unpack =
+    match inputs with
+    | [ p ] -> SLet (false, p.prm_name, p.prm_span, None, e (EVar input))
+    | _ -> SLetPat (pat, e (EVar input))
+  in
+  let b = d.fn_body in
+  let body = { stmts = st unpack :: b.stmts @ (match b.tail with Some x -> [ { sdesc = SExpr x; sspan = x.espan } ] | None -> []); tail = None; bspan = b.bspan } in
+  let first = List.hd inputs and last = List.nth inputs (List.length inputs - 1) in
+  let shape_sp = Span.{ first.prm_span with hi = last.prm_ty.tspan.hi } in
+  let seed = e (EMethod (e (EVar rand), "int", sp, [ e (EInt 0L); e (EBin (Shl, e (EInt 1L), e (EInt 62L))) ])) in
+  let names = e (EList (List.map (fun (p : param) -> e (EStr [ SPLit p.prm_name ])) inputs)) in
+  let shape_of = mk (EMethod (mk (EVar "shape") shape_sp, "of", shape_sp, [])) shape_sp in
+  let check = e (EMethod (e (EVar "prop"), "check", sp, [ seed; names; shape_of; e (EClosure ([ (input, Some t, sp) ], e (EBlock body))) ])) in
+  let fail = { stmts = [ st (SExpr (e (ECall (e (EVar "panic"), [ e (EVar said) ])))) ]; tail = None; bspan = sp } in
+  { d with
+    fn_params = params;
+    fn_forall = [];
+    fn_body = { stmts = [ st (SLet (false, said, sp, None, check)); st (SExpr (e (EIf (e (EBin (Ne, e (EVar said), e (EStr []))), fail, None)))) ]; tail = None; bspan = b.bspan } }
+
 (* A table test, `test "add" for (a, b, want) in [(1, 2, 3), (2, 2, 4)] { body }`,
    becomes one test per case, named by the case's text ("add (1, 2, 3)"),
    whose body starts with `let (a, b, want) = (1, 2, 3)`. Each copy is renamed
@@ -1043,6 +1259,7 @@ let rename_item ?(fresh = false) mods (m : modinfo) own (it : item) : item =
    bench's value is passed to `keep`. *)
 let rec expand_table (it : item) : item list =
   match it with
+  | IType ({ ty_where = Some r; _ } as a) -> IType a :: refined_fns a r
   | IIface ({ if_bodies = _ :: _; _ } as i) ->
     (* a default method, `fn describe(self) -> Str { ... }` in `Shape`,
        becomes `fn Shape$describe[Self: Shape](self: Self) -> Str { ... }`:
@@ -1055,12 +1272,13 @@ let rec expand_table (it : item) : item list =
           let self = { prm_name = "self"; prm_span = msp; prm_ty = named "Self"; prm_default = None; prm_mut = List.mem m i.if_mut_self } in
           IFn
             { fn_name = i.if_name ^ "$" ^ m; fn_span = msp; fn_gen = "Self" :: i.if_gen; fn_params = self :: ps; fn_ret = r; fn_body = body;
-              fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_pub = i.if_pub;
+              fn_test = None; fn_bench = false; fn_virtual = false; fn_table = None; fn_forall = []; fn_pub = i.if_pub;
               fn_bounds = [ ("Self", [ { tdesc = TyName (i.if_name, List.map named i.if_gen); tspan = msp } ]) ];
               fn_foreign = None; fn_deprecated = None; fn_convert = None })
         (List.assoc_opt m i.if_bodies)
     in
     IIface { i with if_bodies = [] } :: List.filter_map default i.if_methods
+  | IFn ({ fn_forall = _ :: _ as inputs; fn_test = Some _; _ } as d) -> expand_table (IFn (property d inputs))
   | IFn ({ fn_table = Some (p, { edesc = EList cases; _ }); fn_test = Some base; _ } as d) ->
     List.mapi
       (fun i (c : expr) ->
@@ -1083,7 +1301,7 @@ let rec expand_table (it : item) : item list =
 (* An alias may not take a name another item of its module or a built-in
    type has. *)
 let builtin_type_names =
-  [ "Int"; "Int8"; "Int16"; "Int32"; "Int64"; "UInt8"; "UInt16"; "UInt32"; "UInt64"; "Float"; "Bool"; "Str"; "Bytes"; "List"; "Map"; "Array"; "Option"; "Result"; "IoError"; "Chan"; "Atomic"; "Shared"; "Root"; "Net";
+  [ "Int"; "Int8"; "Int16"; "Int32"; "Int64"; "UInt8"; "UInt16"; "UInt32"; "UInt64"; "Float"; "Float32"; "Bool"; "Str"; "Bytes"; "List"; "Map"; "Array"; "Simd"; "Option"; "Result"; "IoError"; "Chan"; "Atomic"; "Shared"; "Root"; "Net";
     "Fs"; "Listen"; "Listener"; "Conn"; "Env"; "Exec"; "Foreign"; "Revoker"; "Signals"; "UdpConn"; "UdpListener"; "UdpPeer"; "Stdout"; "Stderr"; "Stdin"; "Clock"; "Rand"; "Handle"; "Out"; "Kept" ]
 
 let check_aliases (m : modinfo) =
@@ -1124,6 +1342,44 @@ let display_names (mods : (string, modinfo) Hashtbl.t) : (string, modinfo) Hasht
   named
 
 (* ---------- entry point ---------- *)
+
+(* The root and directory the main file at [path] is loaded from. A file
+   with no `main` cannot be a program, only a module, so in a subdirectory
+   of a package (a limen.toml above it, not beside it) `check` and `test`
+   load it as the package does: from the root, the directory of that
+   limen.toml, with `util` its directory. `use util/more` and a plain
+   `use` then find what they find when the program loads it. Otherwise the
+   main file is its own root. *)
+let main_place path (items : item list) =
+  let d = Filename.dirname path in
+  let plain = (d, "") in
+  if List.exists (function IFn { fn_name = "main"; fn_test = None; _ } -> true | _ -> false) items then plain
+  else
+    match Package.find path with
+    | None -> plain
+    | Some toml ->
+      let t = Filename.dirname toml in
+      if t = d then plain
+      else
+        (* up from the file's directory to the root, one name at a time,
+           taking the same steps on the path as written *)
+        let rec up a d rel =
+          if a = t then Some (d, String.concat "/" rel)
+          else
+            let parent = Filename.dirname a in
+            if parent = a then None
+            else
+              let b = Filename.basename a in
+              let d =
+                if d = "." then ".."
+                else if Filename.basename d = b then Filename.dirname d
+                else Filename.concat d ".."
+              in
+              up parent d (b :: rel)
+        in
+        let a = if d = "." then Sys.getcwd () else if Filename.is_relative d then Filename.concat (Sys.getcwd ()) d else d in
+        Option.value ~default:plain (up a d [])
+
 
 (* Load the main file at [path] (whose text is [src]) and every module it uses.
    Returns the flat program, or the diagnostics. *)
@@ -1166,10 +1422,22 @@ let load ?cache:c ?(deps : Package.dep list = []) ?root ?roots path src : item l
   let warned : (string * string, unit) Hashtbl.t = Hashtbl.create 4 in
   let std_key name = "<std>" ^ name in
   let file_key p name = (try Unix.realpath p with Unix.Unix_error _ -> p) ^ "\000" ^ name in
-  match parse path src with
+  (* the main file's examples in comments are tests of it *)
+  match (let f = parse path src in { f with items = f.items @ examples path src f.items }) with
   | exception Diag.Fatal d -> ([], [ d ])
   | f -> (
-    let main = { mname = ""; mfile = path; mitems = f.items; muses = f.uses; mroot = Filename.dirname path; mdir = ""; mpkg = None; mmain = false } in
+    let mroot, mdir = main_place path f.items in
+    (* a property test calls `prop.check` with `shape.of()`: the file uses both *)
+    let uses =
+      if not (List.exists (function IFn { fn_forall = _ :: _; _ } -> true | _ -> false) f.items) then f.uses
+      else
+        let span = List.find_map (function IFn { fn_forall = p :: _; _ } -> Some p.prm_span | _ -> None) f.items |> Option.get in
+        f.uses
+        @ List.filter_map
+            (fun m -> if List.exists (fun u -> use_name u = m) f.uses then None else Some { u_path = m; u_as = None; u_span = span })
+            [ "prop"; "shape" ]
+    in
+    let main = { mname = ""; mfile = path; mitems = f.items; muses = uses; mroot; mdir; mpkg = None; mmain = false } in
     let rec visit (m : modinfo) =
       let dir = if is_std m then "" else Filename.dirname m.mfile in
       (* two uses that give one name to two modules *)

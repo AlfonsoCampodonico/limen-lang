@@ -215,6 +215,9 @@ and fn_decl = {
   fn_table : (pat * expr) option;
       (* a table test, `for PAT in [case, ...]` (the expression is that list): one isolated run per
          case. Expanded when modules load into one test per case, each keeping its own case here. *)
+  fn_forall : param list;
+      (* a property test, `for all (xs: List[Int], n: Int)`: its inputs, which the runner makes up.
+         Expanded when modules load into a test that calls `prop.check` (src/std/prop.lmn). *)
   fn_pub : bool;
   fn_bounds : bounds; (* type parameter -> interfaces it must satisfy *)
   fn_foreign : foreign option; (* declared in a `foreign "lib" { ... }` block; no body *)
@@ -259,6 +262,9 @@ type struct_decl = {
          the number, `sint`, `fixed`, `sfixed` or `float` *)
   st_deprecated : (string * span) option;
   st_field_deprecated : (string * (string * span)) list; (* field name -> message, attribute span *)
+  st_tags : (string * (string list * span)) list;
+      (* field name -> the strings of its `@tag(...)`, a library's own words
+         for it, which its shape carries (SPEC 4), and the attribute span *)
   st_pub : bool;
   st_pub_fields : int list;
       (* where the name of each field written `pub name: T`, or `pub User`
@@ -317,7 +323,35 @@ type iface_decl = {
 (* `type Seen = Map[Str, Int]`, `type Pair[T] = (T, T)`: another name for a
    type, the same type wherever it is written. Expanded when modules load,
    so the checker and both backends never see one. *)
-type alias_decl = { ty_name : string; ty_span : span; ty_gen : string list; ty_body : ty_expr; ty_pub : bool; ty_deprecated : (string * span) option }
+(* A refinement, `where 1..=65535` or `where len 1..=63`: the values of
+   the base type (its length, for `len`) from [rf_lo] up to [rf_hi], both
+   included, either end open when None. [rf_incl]: the upper end was written
+   `..=` (false: `..<`, and [rf_hi] is one less than written). *)
+type refine = { rf_len : bool; rf_lo : int64 option; rf_hi : int64 option; rf_incl : bool; rf_span : span }
+
+type alias_decl = {
+  ty_name : string;
+  ty_span : span;
+  ty_gen : string list;
+  ty_body : ty_expr;
+  ty_pub : bool;
+  ty_deprecated : (string * span) option;
+  ty_where : refine option;
+      (* `type Port = Int where 1..=65535`: a refined type, a new type whose
+         values are the base's within the range. Not expanded when modules
+         load, unlike an alias; the checker knows it, and lowering erases it
+         to its base. *)
+}
+
+(* A refinement's range as written: `1..=65535`, `0..`, `..<10`. *)
+let range_text (r : refine) =
+  let n = Int64.to_string in
+  (match r.rf_lo with Some l -> n l | None -> "")
+  ^ (match r.rf_hi with
+    | None -> ".."
+    | Some h -> if r.rf_incl then "..=" ^ n h else "..<" ^ n (Int64.add h 1L))
+
+let refine_text (r : refine) = (if r.rf_len then "len " else "") ^ range_text r
 
 (* Is the field whose name is at [fsp] written `pub`? *)
 let pub_field (s : struct_decl) (fsp : span) = List.mem fsp.lo s.st_pub_fields

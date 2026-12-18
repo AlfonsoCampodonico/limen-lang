@@ -1,0 +1,15 @@
+// A literal in a function's match arm is checked against the refined result.
+use json
+type Port = Int where 1..=65535
+struct C { port: Port }
+fn pick(b: Bool) -> Port {
+    match b {
+        true => 0,
+        false => 80,
+    }
+}
+fn main(root: Root) {
+    let c: Result[C, Str] = json.decode(`{"port": 0}`)
+    root.stdout.print("{c} {pick(true)}")
+    let s: Port = if true { 99999 } else { 1 }
+}

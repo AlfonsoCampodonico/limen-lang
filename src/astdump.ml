@@ -121,10 +121,12 @@ let num_of n nums = match List.assoc_opt n nums with Some (k, _) -> " field " ^ 
 let dep_of n deps = match List.assoc_opt n deps with Some (m, _) -> " deprecated " ^ String.escaped m | None -> ""
 
 let item = function
-  | IFn { fn_test = Some n; fn_body; fn_params; fn_bench; fn_virtual; fn_table; _ } ->
+  | IFn { fn_test = Some n; fn_body; fn_params; fn_bench; fn_virtual; fn_table; fn_forall; _ } ->
     (if fn_bench then "bench " else "test ") ^ String.escaped n ^ (if fn_virtual then " virtual" else "") ^ "("
     ^ String.concat "," (List.map (fun p -> p.prm_name ^ ":" ^ ty p.prm_ty) fn_params)
-    ^ ")" ^ (match fn_table with Some (p, e) -> "for " ^ pat p ^ " in " ^ expr e | None -> "") ^ block fn_body
+    ^ ")"
+    ^ (if fn_forall = [] then "" else "for all(" ^ String.concat "," (List.map (fun p -> p.prm_name ^ ":" ^ ty p.prm_ty) fn_forall) ^ ")")
+    ^ (match fn_table with Some (p, e) -> "for " ^ pat p ^ " in " ^ expr e | None -> "") ^ block fn_body
   | IIface i ->
     "interface " ^ i.if_name ^ "[" ^ String.concat "," i.if_gen ^ "]{"
     ^ String.concat ";"
@@ -148,12 +150,12 @@ let item = function
     ^ String.concat "," (List.map (fun p -> (if p.prm_mut then "mut " else "") ^ p.prm_name ^ ":" ^ ty p.prm_ty ^ match p.prm_default with Some e -> "=" ^ expr e | None -> "") d.fn_params)
     ^ ")" ^ (match d.fn_ret with Some t -> ty t | None -> "") ^ block d.fn_body
     ^ (match d.fn_convert with Some (k, _) -> " " ^ k | None -> "")
-  | IStruct s -> (match s.st_foreign with Some (l, _) -> "foreign " ^ String.escaped l ^ " " | None -> "") ^ "struct " ^ s.st_name ^ "[" ^ gens s.st_gen s.st_bounds ^ "]{" ^ String.concat "," (List.map (fun ((f, fsp, t), own) -> (if pub_field s fsp then "pub " else "") ^ if List.mem f s.st_embeds then "embed " ^ ty t else f ^ ":" ^ ty t ^ (match own with Some (k, _, _) -> " as " ^ String.escaped k | None -> "") ^ num_of f s.st_nums ^ (match List.assoc_opt f s.st_kinds with Some k -> " " ^ k | None -> "") ^ dep_of f s.st_field_deprecated) (field_keys s)) ^ (if s.st_grows <> None then ".." else "") ^ "}"
+  | IStruct s -> (match s.st_foreign with Some (l, _) -> "foreign " ^ String.escaped l ^ " " | None -> "") ^ "struct " ^ s.st_name ^ "[" ^ gens s.st_gen s.st_bounds ^ "]{" ^ String.concat "," (List.map (fun ((f, fsp, t), own) -> (if pub_field s fsp then "pub " else "") ^ if List.mem f s.st_embeds then "embed " ^ ty t else f ^ ":" ^ ty t ^ (match own with Some (k, _, _) -> " as " ^ String.escaped k | None -> "") ^ num_of f s.st_nums ^ (match List.assoc_opt f s.st_kinds with Some k -> " " ^ k | None -> "") ^ (match List.assoc_opt f s.st_tags with Some (ts, _) -> " tag " ^ String.concat "," (List.map String.escaped ts) | None -> "") ^ dep_of f s.st_field_deprecated) (field_keys s)) ^ (if s.st_grows <> None then ".." else "") ^ "}"
   | IEnum e ->
     "enum " ^ e.en_name ^ "[" ^ gens e.en_gen e.en_bounds ^ "]{"
     ^ String.concat "," (List.map (fun (v, _, ts) -> v ^ "(" ^ String.concat "," (List.map ty ts) ^ ")" ^ num_of v e.en_nums ^ (match List.assoc_opt v e.en_kinds with Some k -> " " ^ k | None -> "") ^ dep_of v e.en_var_deprecated) e.en_variants)
     ^ (if e.en_grows <> None then ".." else "") ^ "}"
-  | IType a -> "type " ^ a.ty_name ^ "[" ^ String.concat "," a.ty_gen ^ "]=" ^ ty a.ty_body
+  | IType a -> "type " ^ a.ty_name ^ "[" ^ String.concat "," a.ty_gen ^ "]=" ^ ty a.ty_body ^ (match a.ty_where with Some r -> " where " ^ refine_text r | None -> "")
 
 (* `@deprecated("msg")`, after what it is on; a key is the same tree
    wherever its `@key` is written, so `limen fmt` may move it *)

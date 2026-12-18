@@ -213,8 +213,9 @@ pub fn field_sig(text: Str, s: ast.StructDecl, f: ast.Field) -> Str {
     }
     let key = attr_after(text, f.key.map(|k| k.2))
     let num = attr_after(text, f.num.map(|n| n.1))
+    let tag = attr_after(text, f.tags.map(|t| t.1))
     let dep = attr_after(text, f.deprecated.map(|d| d.1))
-    pub_kw(f.public) + f.name + ": " + slice(text, f.ty.span) + key + num + dep
+    pub_kw(f.public) + f.name + ": " + slice(text, f.ty.span) + key + num + tag + dep
 }
 
 pub fn variant_sig(text: Str, v: ast.Variant) -> Str {
@@ -324,7 +325,10 @@ pub fn of_file(all: Bool, name: Str, text: Str, f: ast.File) -> ModuleDoc {
                 if !shown(a.public) {
                     continue
                 }
-                let sig = attr_line(text, a.deprecated) + pub_kw(a.public) + "type " + a.name + generics("", a.generics, []) + " = " + slice(text, a.body.span)
+                let sig = attr_line(text, a.deprecated) + pub_kw(a.public) + "type " + a.name + generics("", a.generics, []) + " = " + slice(text, a.body.span) + match a.refine {
+                    Some(r) => " where " + ast.refine_text(r),
+                    None => "",
+                }
                 types.push(entry("type", a.name, sig, doc_above(text, bs, a.span.lo), []))
             },
         }
@@ -420,25 +424,47 @@ pub fn escape(s: Str) -> Str {
     s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
 }
 
-// Doc text: paragraphs split at blank lines, `code` spans.
+// Doc text: paragraphs split at blank lines, `code` spans, fenced blocks.
 fn prose(s: Str) -> Str {
     let inline = |l: Str| l.split("`").with_index().map(|x| if x.0 % 2 == 1 { "<code>" + escape(x.1) + "</code>" } else { escape(x.1) }).join("")
-    let mut paras: List[Str] = []
+    let mut out: List[Str] = []
     let mut cur: List[Str] = []
+    // a fenced block, as an example (loader.lmn's examples) is, stays as written
+    let mut code: Option[List[Str]] = None
     for l in s.split("\n") {
-        if l.trim() == "" {
-            if !cur.is_empty() {
-                paras.push(cur.join(" "))
-                cur = []
-            }
-        } else {
-            cur.push(l.trim())
+        let fence = l.trim().starts_with("```")
+        match code {
+            Some(ls) => {
+                if fence {
+                    out.push("<pre><code>" + escape(ls.join("\n")) + "</code></pre>\n")
+                    code = None
+                } else {
+                    code = Some(ls + [l])
+                }
+            },
+            None => {
+                if fence || l.trim() == "" {
+                    if !cur.is_empty() {
+                        out.push("<p>" + inline(cur.join(" ")) + "</p>\n")
+                        cur = []
+                    }
+                    if fence {
+                        code = Some([])
+                    }
+                } else {
+                    cur.push(l.trim())
+                }
+            },
         }
     }
     if !cur.is_empty() {
-        paras.push(cur.join(" "))
+        out.push("<p>" + inline(cur.join(" ")) + "</p>\n")
     }
-    paras.map(|x| "<p>" + inline(x) + "</p>\n").join("")
+    match code {
+        Some(ls) => out.push("<pre><code>" + escape(ls.join("\n")) + "</code></pre>\n"),
+        None => {},
+    }
+    out.join("")
 }
 
 fn anchor(parts: List[Str]) -> Str {
@@ -633,7 +659,7 @@ pub fn html(mods: List[ModuleDoc]) -> Str {
 // Modules.std_modules (std_text.ml, which src/dune writes), the order
 // `--std` documents them in.
 pub fn std_names() -> List[Str] {
-    ["json", "list", "text", "http", "format", "time", "regex", "sql", "errors", "hex", "base64", "hash", "csv", "url", "flags", "log", "path", "uuid", "compress", "postgres", "redis", "stream", "websocket", "crypto", "unicode", "yaml", "kube", "protobuf", "hpack", "http2", "grpc", "collections", "toml", "bigint", "decimal", "shape", "metrics", "trace"]
+    ["json", "list", "text", "http", "format", "time", "regex", "sql", "errors", "hex", "base64", "hash", "csv", "url", "flags", "log", "path", "uuid", "compress", "postgres", "redis", "stream", "websocket", "crypto", "unicode", "yaml", "kube", "protobuf", "hpack", "http2", "grpc", "collections", "toml", "bigint", "decimal", "shape", "metrics", "trace", "prop", "html"]
 }
 
 // Why a module cannot be documented: a file that cannot be read (status

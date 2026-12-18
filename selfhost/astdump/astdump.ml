@@ -110,6 +110,7 @@ let item_parts = function
     opt ty d.fn_ret;
     bounds d.fn_bounds;
     opt (fun (p, e) -> pat p; expr e) d.fn_table;
+    List.iter param d.fn_forall;
     block d.fn_body
   | IStruct s ->
     sp s.st_span;
@@ -120,6 +121,7 @@ let item_parts = function
         ty t;
         (match own with Some (_, ksp, asp) -> sp ksp; sp asp | None -> ());
         (match List.assoc_opt f s.st_nums with Some (_, asp) -> sp asp | None -> ());
+        (match List.assoc_opt f s.st_tags with Some (_, tsp) -> sp tsp | None -> ());
         match List.assoc_opt f s.st_field_deprecated with Some (_, dsp) -> sp dsp | None -> ())
       (field_keys s)
   | IEnum e ->
@@ -135,7 +137,7 @@ let item_parts = function
   | IIface i ->
     sp i.if_span;
     List.iter (fun (m, msp, ps, r) -> sp msp; List.iter param ps; opt ty r; opt block (List.assoc_opt m i.if_bodies)) i.if_methods
-  | IType a -> sp a.ty_span; ty a.ty_body
+  | IType a -> sp a.ty_span; ty a.ty_body; Option.iter (fun (r : refine) -> sp r.rf_span) a.ty_where
 
 let item it = item_parts it; deprecated_sp it; derive_sp it
 

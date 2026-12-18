@@ -22,6 +22,7 @@ interface Error \{
     fn cause(self) -> Option[dyn Error]
 }
 struct WrappedError \{ pub context: Str, pub inner: dyn Error }
+struct Template[V] \{ pub parts: List[Str], pub values: List[V] }
 fn message(self: WrappedError) -> Str \{ \"\{self.context}: \{self.inner.message()}\" }
 fn cause(self: WrappedError) -> Option[dyn Error] \{ Some(self.inner) }
 fn str_message(s: Str) -> Str \{ s }
@@ -46,7 +47,7 @@ pub fn methods_name() -> Str {
 pub fn items(file: Int, methods: Str, methods_file: Int, next: Int) -> (List[ast.Item], Int) {
     let (own, next) = parse(text(), file, next)
     let (builtin, next) = parse(methods, methods_file, next)
-    (own.map(rename) + tuples() + builtin.map(as_method), next)
+    (own.map(rename) + tuples() + builtin.map(as_builtin), next)
 }
 
 fn parse(src: Str, file: Int, next: Int) -> (List[ast.Item], Int) {
@@ -68,6 +69,15 @@ fn as_method(i: ast.Item) -> ast.Item {
             _ => i,
         },
         _ => i,
+    }
+}
+
+// In src/std/methods.lmn, a function that is not a method is a helper the
+// compiler calls, by a name programs cannot write: `$fmt_pad`.
+fn as_builtin(i: ast.Item) -> ast.Item {
+    match as_method(i) {
+        IFn(d) if !d.name.contains("::") => IFn({ d with name: "$" + d.name }),
+        other => other,
     }
 }
 
@@ -95,7 +105,7 @@ fn tuples() -> List[ast.Item] {
 pub fn numbered(name: Str, n: Int) -> ast.StructDecl {
     let nowhere = ast.Span { file: -1, lo: 0, hi: 0 }
     let gen = (0..<n).map(|i| "T{i}")
-    let fields = gen.with_index().map(|p| ast.Field { name: "{p.0}", span: nowhere, ty: ast.TyExpr { desc: TyName(p.1, []), span: nowhere }, key: None, num: None, kind: None, deprecated: None, public: true })
+    let fields = gen.with_index().map(|p| ast.Field { name: "{p.0}", span: nowhere, ty: ast.TyExpr { desc: TyName(p.1, []), span: nowhere }, key: None, num: None, kind: None, tags: None, deprecated: None, public: true })
     ast.StructDecl { name, span: nowhere, generics: gen, fields, bounds: [], embeds: [], public: true, grows: None, foreign: None, deprecated: None, derive: None }
 }
 

@@ -1,0 +1,8 @@
+// A tag generic in its values does not say what they become (E0151).
+fn g[V](t: Template[V]) -> Int {
+    t.values.len()
+}
+
+fn main() {
+    let b = g"{1}"
+}

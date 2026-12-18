@@ -66,10 +66,10 @@ parallel; development builds (`limen build --dev`, `limen run --native`,
   go out before the reference index is built (on demand now), of edits
   that arrive faster than a check only the newest is checked, files whose
   text didn't change aren't parsed again, and a change rechecks the other
-  open files that use it. A change still checks the whole program: 68 ms
+  open files that use it. A change checked the whole program: 68 ms
   for the self-hosted compiler (85 ms before the parse cache), 10 ms for
-  `todo_api.lmn`. Checking only the functions an edit touches is left, for
-  when a program is large enough to need it.
+  `todo_api.lmn`. Since 1.x a change checks again only the function bodies
+  of the modules that changed (see incremental checking under 1.x).
 - A profiler and test coverage. Done: `limen build --profile` (own CPU
   time and calls per function, sampled) and `limen test --coverage`.
 
@@ -441,30 +441,41 @@ book and SPEC.md describe 1.0 exactly.
   `put_i16_le` and the rest). A foreign `mut b: Bytes` is a `void *` C
   writes into. hex, base64, uuid, hash, compress, websocket, postgres and
   redis build their bytes this way instead of through `List[Int]`.
+- Editions: how the language changes after 1.0 without breaking what
+  built on it, as Rust's editions do. A package says in limen.toml which
+  edition it is written in (`edition = "2027"`, 1.0's when it says
+  none); a new edition may change syntax or what a warning becomes, the
+  packages of different editions in one program still call each other,
+  and `limen fmt --edition` moves a package to the next. Both compilers
+  keep every edition they have shipped. The promise is written in these
+  terms, so they are decided before it: what an edition may change, what
+  only a new major version may, and how long a deprecation lasts.
 
 The syntax and the meaning of types are fixed by the promise, so these are
 decided, and built, before it, though none breaks a program written today:
 
-- Range and refinement types: `Int where 1..=65535` for a port, a
-  replica count that is never negative, a `Str` that matches a pattern,
-  checked where a value comes in (a literal at compile time, `json`,
-  `yaml`, `toml` and flags at run time) and trusted after. Ada and Liquid
-  Haskell have them; few languages for services do, and configuration is
-  where they pay. In 1.0 because the standard library would use them in
-  its own signatures (ports, sizes, timeouts), which after 1.0 would
-  break callers. Decide first: how far the checker reasons about them
-  (literals and comparisons only, or arithmetic too), and whether a
-  failed check is an error value or a panic.
-- Formatting inside interpolation: `"{total:.2}"`, `"{n:>8}"`,
-  `"{id:x}"`, the specs the `format` module's functions give today. In
-  1.0 because it fixes what `:` means inside a string's braces.
-- Tagged strings: a string literal handed to a function in pieces, the
-  text apart from the values, as JavaScript's tagged templates do, so
+- Range and refinement types (done for integers and `Str` lengths):
+  `type Port = Int where 1..=65535` is a type of its own, a literal is
+  checked at compile time (E0140), any other value through
+  `Port.from(n) -> Result[Port, Str]`, and `json`, `yaml` and `toml`
+  check what they decode. A failed check is an error value, never a
+  panic; the checker does not reason about arithmetic or narrow after an
+  `if` (SPEC.md section 4). Still open: `Str` patterns, methods on a
+  refined type, `@derive(shape)` of a struct holding one, command-line
+  flags, and the standard library's own signatures (ports, sizes,
+  timeouts), which is why this is in 1.0.
+- Formatting inside interpolation (done): `"{total:.2}"`, `"{n:>8}"`,
+  `"{id:x}"`, `"{n:,}"`, `"{r:.1%}"`, checked against the value's type at
+  compile time (E0150). In 1.0 because it fixes what `:` means inside a
+  string's braces. Not yet: widths from a variable, scientific notation.
+- Tagged strings (done): a string literal handed to a function in pieces,
+  the text apart from the values, as JavaScript's tagged templates do, so
   `sql"select * from users where id = {id}"` makes a statement with a
-  parameter and `html"<p>{name}</p>"` escapes `name`. Injection then
-  cannot be written by accident. In 1.0 because it takes a name before a
-  string as syntax, and `sql` and `http` would change their functions to
-  take one.
+  parameter and `html"<p>{name}</p>"` escapes `name` (the new `html`
+  module). The `sql` functions take only a `sql.Query`, from a tagged
+  string or from `sql.raw(text, params)` for SQL built at run time, so
+  injection cannot be written by accident. Not yet: the same for
+  `postgres`, which still takes the text and its parameters.
 
 ## Less to write, and what a service needs
 
@@ -501,8 +512,17 @@ of it breaks code, so it can land in a 1.x.
   `shape.Of[T]` (its description, a function to a `shape.Value` and one
   back), `shape.of()` gives it where the type is expected, and the
   library is generic Limen over it (examples/table.lmn writes and reads
-  CSV rows of any struct). Not done: the shape of a type that holds
-  itself, attributes of a library's own on fields, and macros.
+  CSV rows of any struct). A type that holds itself has a shape too:
+  where its description reaches it inside itself it is
+  `shape.Again("Tree")`, and its conversions make the shape again per
+  level, so `Tree`, `Json` and `Dir`/`File` through each other all
+  derive it (one that holds itself with other type arguments,
+  `N[T]` holding `N[Int]`, is E0132; one whose arguments grow,
+  `Nested[List[T]]`, is E0117 for every type, derived or not). A library's own words on a field are
+  `@tag("table.skip", "table.width=12")`, plain strings the compiler
+  gives no meaning, carried in `shape.Field.tags` and read with
+  `shape.tag(f, "table.width")`. Macros are not done: derive and
+  shapes have covered every case so far.
 - `if let`, `while let` and `let ... else`, done. A pattern that can
   fail stands in a condition, joined to others by `&&`, or in a `let` whose
   `else` must leave (E0216): `if let Some((_, dep)) = deps.find(...) { ... }`,
@@ -547,7 +567,22 @@ of it breaks code, so it can land in a 1.x.
   rebuild of a 60,000-line program takes 0.01 s instead of 0.5 s. It is
   only in the compiler written in Limen, a deliberate exception to
   every change going into both compilers, beside `eval` and `lint`.
-  `limen test` without `--bench` still runs in full.
+  `limen test` without `--bench` still runs in full. Done, the third:
+  the language server checks each module's function bodies again only
+  when the module's text or the program's declarations changed
+  (`Check.check_incremental`). It keeps, for each file, the functions it
+  last checked there and what checking each did (its diagnostics, and the
+  calls and comparisons the whole-program passes after the bodies read),
+  keyed by the file's text and every declaration of the program without
+  bodies or positions; an unchanged module's checked functions take the
+  place of the ones just loaded, so hover and references still see their
+  types. An edit to a body of the self-hosted compiler's main file checks
+  its bodies in 10 ms instead of 174 ms, and the whole check takes about
+  half as long; what is left is loading (copying the cached parses and
+  renaming), which a per-module cache in the loader would take next.
+  Every program test also checks the program twice into one cache and
+  expects the same diagnostics both times. `check` and `build` keep the
+  whole-program stamp.
 - Time and numbers. Time zones, read from the system's database (the
   sandbox already allows reading it), with local dates, offsets and
   formatting. A `Decimal` for money, and integers that do not overflow.
@@ -632,11 +667,40 @@ of it breaks code, so it can land in a 1.x.
   that file's tests, not those of the modules it uses, so testing a
   project means naming every file. `limen test` and `limen check` with no
   file would take everything under limen.toml, with one summary and one
-  exit status.
+  exit status. Done: `limen check` and `limen test` with no FILE take
+  every `.lmn` file under the nearest limen.toml (not hidden directories
+  or other packages), each as its own program, with one report, one
+  summary and one status; `--run`, `--json` and `--bench` across them. A
+  file with no `main` in a subdirectory is loaded as the package's module
+  (from the root), so `limen test util/strings.lmn` works on its own too.
 - Property tests: a test whose inputs the runner makes up, from the type's
-  shape, and makes smaller when one fails, repeatable with a seed.
+  shape, and makes smaller when one fails, repeatable with a seed. Done:
+  `test "rev" for all (xs: List[Int]) { ... }` runs 100 inputs made from
+  their shapes, shrinks a failing one to the smallest that still fails and
+  prints it as Limen; `limen test --seed N` picks other inputs, and a test
+  can take a seeded `rand: Rand`. The standard library's `prop` does the
+  work.
 - Examples in doc comments that `limen test` checks and runs, so a
-  library's documentation cannot fall behind its code.
+  library's documentation cannot fall behind its code. Done: a fenced
+  block in a `//` comment is a test named for the item it documents
+  (`example: join`), checked where it is written; `limen doc --html`
+  shows it as code.
+- Contracts: `requires` and `ensures` on a function, conditions on its
+  arguments and its result (`fn get(xs: List[T], i: Int) -> T requires
+  i < xs.len()`), built on the refinement types of 1.0. Checked when the
+  function is called and when it returns, by default; where the
+  compiler can show a condition holds from simple facts (a literal, a
+  comparison just made, a refinement type), it drops the check, and the
+  bounds check it makes unneeded with it. No proof assistant: a condition
+  it cannot show stays a check at run time. The Rattle research language
+  does the same with full proofs; only the light half is taken.
+- A quick build and a strict one. `limen build --dev` and `run` skip
+  the checks that only find mistakes and change nothing in the program
+  (contracts the compiler would try to show, `limen lint`, the
+  warnings), and `limen check --strict`, for CI, runs every one and
+  fails on any. Types, ownership and capabilities are always checked:
+  the program is not built without them. Builds on incremental checking
+  above, and decide first which checks are in each half.
 - Fuzzing in `limen test`: a `fuzz` item beside `test` and `bench`,
   whose inputs the runner makes and mutates, keeping a corpus of what
   found new paths, as Go's `go test -fuzz` does. The fuzzers in `fuzz/`
@@ -645,7 +709,15 @@ of it breaks code, so it can land in a 1.x.
   CustomResourceDefinition or an OpenAPI description, as the `k8s`
   package was generated from Kubernetes's. An operator's own resources
   get the same typed objects as the built-in ones, and an HTTP API its
-  client.
+  client. Done for the types: `limen gen SCHEMA [-o OUT] [--version V]`
+  (SPEC.md section 17) writes a file to keep with the program, with a
+  struct, constructor, `path()` and list type per custom resource, a type
+  per OpenAPI 3 or Swagger 2 schema, `k8s.IntOrString` for
+  int-or-string, `Map[Str, T]` for `additionalProperties`, an enum with
+  `@encode` and `@decode` for a `oneOf` of scalars, and `json.Value` for
+  the rest. Next: an HTTP API's client from its paths, and `minimum` and
+  `maximum` as refinement types (`Int where 1..=10`) once those land;
+  today they are comments.
 - Evaluation at compile time. Today only `embed` runs at compile time,
   and pure calls on constants are not evaluated (SPEC.md section 14).
   Zig's `comptime` and C++'s `constexpr` build lookup tables and check
@@ -660,13 +732,24 @@ of it breaks code, so it can land in a 1.x.
   this needs a way to keep a value made in an arena from outliving it.
 - SIMD: vector types of fixed width (`Vec[Float32, 8]`), with the
   arithmetic on them compiled to the machine's vector instructions, as
-  Zig's `@Vector` does, for hashing, parsing and compression.
+  Zig's `@Vector` does, for hashing, parsing and compression. Done:
+  `Simd[T, N]` with the operators lane by lane, masks, `choose` and
+  reductions, and a `Float32` type for its lanes (SPEC.md sections 3, 5
+  and 11). Still to come: loads from and stores to `Bytes` and lists,
+  shuffles, conversions between lane types, a length generic over `N`,
+  and `Float32` and `Simd` in `@derive(shape)` and so in the codecs.
 - Builds without the runtime: no heap, no fibers and no poller, for
   microcontrollers, with volatile reads and writes of device registers
   and inline assembly. Rust's `no_std` is the model. Last, because it
   needs cross-compilation (After 1.0) and goes against "Lower-level
   code" there (no raw pointers; C is the way down), which has to be
   decided again first.
+- Maybe: a data-oriented compiler, as Zig's is: the program held in
+  flat arrays indexed by integers instead of a tree of nodes, so a pass
+  reads memory in order and allocates little. The compiler written in
+  Limen checks about 4 times slower than the OCaml one (0.44 s against
+  0.10 s on itself). Only if compile time becomes what holds Limen back:
+  it is a rewrite of both compilers' front ends.
 
 ## Faster builds
 

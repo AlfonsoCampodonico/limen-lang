@@ -415,7 +415,7 @@ pub fn function(f: ir.Fn) -> ir.Fn {
 
 fn can_borrow(v: ir.Var) -> Bool {
     !v.by_ref && match v.ty {
-        TInt | TFloat | TBool | TUnit | TFixed(..) | TGroup(_) => false,
+        TInt | TFloat | TFloat32 | TBool | TUnit | TFixed(..) | TGroup(_) => false,
         _ => true,
     }
 }

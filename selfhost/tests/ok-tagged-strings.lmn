@@ -1,0 +1,10 @@
+fn main() {
+    let a = sql"SELECT * FROM t WHERE id = {id} AND {cond}"
+    let b = html"<p>{name}</p>{html"<b>{x:.2}</b>"}"
+    let c = db.query(sql"x = {f(1, "s")}")
+    let d = sql""
+    let e = q"""
+        {total}
+        """
+    let f = [t"a", t"b"]
+}

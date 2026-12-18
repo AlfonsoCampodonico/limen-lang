@@ -562,6 +562,22 @@ for args in "new proj" "new --web proj/" "new proj" "new bad.name"; do
 done
 echo "$((n - bad))/$n spec, derive, explain, run, test and new command lines give the same results"
 [ "$bad" -eq 0 ] || failed=1
+# check and test with no FILE: every file under the limen.toml at or above
+# the working directory (selfhost/tests/project/app), from there and from
+# a subdirectory, the times left out
+n=0 bad=0
+for at in . util; do
+  for args in "check" "check --json" "test" "test --json" "test --run bang" "test --run zzz" "test --bench --bench-time 3x" "test --bench --bench-time 3x --json" "test --coverage"; do
+    n=$((n + 1))
+    (cd selfhost/tests/project/app/$at && LIMEN_CACHE="$out/cache-w" "$limen_abs" $args) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
+    (cd selfhost/tests/project/app/$at && LIMEN_CACHE="$out/cache-g" routed $args) > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
+    times_out "$out/want"
+    times_out "$out/got"
+    same "$at: $args (the whole project)" || bad=$((bad + 1))
+  done
+done
+echo "$((n - bad))/$n project-wide check and test command lines give the same results"
+[ "$bad" -eq 0 ] || failed=1
 # every method, every tool, programs run and tested, every error code
 # explained, and lines that are not JSON, in one session
 python3 "$mcp_requests" --protocol > "$out/mcp.jsonl"
@@ -669,6 +685,38 @@ lint_same "lints through the language server" "$out/got" "$lint_dir/lsp.out"
 rm -rf "$out/lint"
 echo "$((lint_n - lint_bad))/$lint_n lint results are the ones written down"
 [ "$lint_bad" -eq 0 ] || failed=1
+# gen: only the compiler written in Limen has it. Each schema of
+# selfhost/tests/gen gives the file written beside it, main.lmn's tests pass
+# with those files, and its command lines say what commands.out says
+# (GEN_ACCEPT=1 writes what they give instead).
+gen_dir=selfhost/tests/gen
+gen_n=0 gen_bad=0
+gen_same() {
+  gen_n=$((gen_n + 1))
+  if [ -n "$GEN_ACCEPT" ]; then
+    cp "$2" "$3"
+  elif ! cmp -s "$2" "$3"; then
+    echo "differs: gen $1"
+    diff "$3" "$2" | head -6
+    gen_bad=$((gen_bad + 1))
+  fi
+}
+for f in "$gen_dir"/*.yaml "$gen_dir"/*.json; do
+  b=$(basename "$f")
+  want="$gen_dir/${b%.*}.lmn"
+  [ -f "$want" ] || continue
+  (cd "$gen_dir" && routed gen "$b") > "$out/got" 2>&1 || echo "exit $?" >> "$out/got"
+  gen_same "$b" "$out/got" "$want"
+done
+gen_n=$((gen_n + 1))
+(cd "$gen_dir" && routed test main.lmn) > "$out/got" 2>&1 || { echo "FAIL gen: the tests of $gen_dir/main.lmn"; cat "$out/got"; gen_bad=$((gen_bad + 1)); }
+mkdir -p "$out/genbin"
+ln -sf "$out/limen-tsc" "$out/genbin/limen"
+(cd "$gen_dir" && PATH="$out/genbin:$PATH" sh commands.sh) > "$out/got" 2>&1
+gen_same "command lines" "$out/got" "$gen_dir/commands.out"
+rm -rf "$out/genbin"
+echo "$((gen_n - gen_bad))/$gen_n gen results are the ones written down"
+[ "$gen_bad" -eq 0 ] || failed=1
 # Every program of the repository with a `main` runs the same through
 # eval or is refused, but for those too slow to interpret in the time this
 # check has (the benchmarks and the long fuzzers; each finishes, slowly).

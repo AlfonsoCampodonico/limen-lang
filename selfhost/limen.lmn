@@ -52,6 +52,7 @@ use pure
 use registry
 use rename
 use scaffold
+use schemagen
 use sources
 use stamp
 use typecheck
@@ -62,15 +63,16 @@ fn usage() -> Str {
 usage:
   limen run FILE [--grant net=HOST[:PORT][/udp]|*[/udp]]... [--grant fs=DIR[:ro]] [--grant listen=HOST:PORT[/udp]]... [--grant env=NAME|*]... [--grant exec=PROGRAM[ ARGS|ARGS...]|*]... [--grant foreign=LIB[,LIB...]|*]... [--seed N] [--no-sandbox] [-- ARGS...]
   limen build FILE [-o OUT] [--dev] [--emit-c]
-  limen check FILE [--json]
+  limen check [FILE] [--json]  (with no FILE, every .lmn file under the limen.toml at or above this directory)
   limen caps FILE [--all] [--json]
   limen eval FILE [-- ARGS...]  (run FILE by interpreting it, as the playground does)
   limen derive FILE        (print what the `@derive`s of FILE's types write)
   limen explain CODE
-  limen test FILE [--run TEXT] [--bench] [--bench-time 1s|100x] [--json]
+  limen test [FILE] [--run TEXT] [--bench] [--bench-time 1s|100x] [--seed N] [--json]
   limen fmt FILE... [--write | --check] [--pub-fields]
   limen lint FILE... [--fix] [--all] [--json]  (what the checker does not ask for: unused names and results, a `match` that `?` says)
   limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]
+  limen gen SCHEMA [-o OUT] [--version V]  (Limen types from a CustomResourceDefinition or an OpenAPI description)
   limen new DIR [--web]    (a project to start from; --web, a small website in the Limen design)
   limen lsp                (language server on stdin/stdout)
   limen mcp                (MCP server for coding agents, on stdin/stdout)
@@ -139,6 +141,8 @@ fn main(root: Root) -> Int {
     let tm = phases.timer(root.env, err, root.clock)
     let cx = Ctx { out: root.stdout, err, fs: root.fs, place, git, tm, stamps: stamp.config(root.env, place, tm) }
     match args {
+        ["check"] => check_project(cx, false),
+        ["check", "--json"] => check_project(cx, true),
         ["check", file] => check(cx, file),
         ["caps", ..rest] => {
             let flags = rest.filter(|a| a == "--all" || a == "--json")
@@ -310,6 +314,37 @@ fn main(root: Root) -> Int {
                 return die_usage(err, "doc needs a FILE, a standard library module name, or --std")
             }
             doc_cmd(cx, srcs, all, html, target)
+        },
+        ["gen", ..rest] => {
+            let mut schema: Option[Str] = None
+            let mut target: Option[Str] = None
+            let mut version: Option[Str] = None
+            let mut i = 0
+            while i < rest.len() {
+                let a = rest[i]
+                if a == "-o" || a == "--version" {
+                    if i + 1 >= rest.len() {
+                        return die_usage(err, a + " needs a value")
+                    }
+                    if a == "-o" {
+                        target = Some(rest[i + 1])
+                    } else {
+                        version = Some(rest[i + 1])
+                    }
+                    i = i + 1
+                } else if a.len() > 1 && a.starts_with("-") {
+                    return die_usage(err, "unknown gen option " + a)
+                } else if schema.is_some() {
+                    return die_usage(err, "gen takes one SCHEMA")
+                } else {
+                    schema = Some(a)
+                }
+                i = i + 1
+            }
+            match schema {
+                Some(f) => gen_cmd(cx, f, target, version),
+                None => die_usage(err, "gen needs a SCHEMA: a CustomResourceDefinition or an OpenAPI description, in YAML or JSON"),
+            }
         },
         [] | ["-h"] | ["--help"] | ["help"] => {
             cx.out.write(usage())
@@ -494,6 +529,133 @@ fn check(cx: Ctx, file: Str) -> Int {
     cx.out.write(said)
     slot.write(f.loaded, stamp.ended(said, warned(f), 0))
     0
+}
+
+// ---------- the whole project: `check` and `test` with no FILE ----------
+
+// The .lmn files of the project around the working directory, as
+// bin/main.ml's project_files finds them: under the directory of the
+// nearest limen.toml at or above it, in every directory but those whose
+// names start with `.` and those holding a limen.toml of their own
+// (another package), links not followed. Paths are relative to the working
+// directory, in sorted order. None when there is no limen.toml.
+fn project_files(cx: Ctx) -> Option[List[Str]] {
+    let mut d = cx.place.absolute(cx.place.cwd)
+    let mut prefix = ""
+    while !cx.fs.exists(cx.place.locate(paths.concat(d, "limen.toml"))) {
+        let parent = paths.dirname(d)
+        if parent == d {
+            return None
+        }
+        d = parent
+        prefix = prefix + "../"
+    }
+    let mut found: List[Str] = []
+    walk_project(cx, d, "", prefix, mut found)
+    Some(found)
+}
+
+fn walk_project(cx: Ctx, dir: Str, rel: Str, prefix: Str, mut found: List[Str]) {
+    let full = if rel == "" { dir } else { paths.concat(dir, rel) }
+    for n in cx.fs.list(cx.place.locate(full)) ?? [] {
+        if n == "" || n.starts_with(".") {
+            continue
+        }
+        let r = if rel == "" { n } else { rel + "/" + n }
+        let p = cx.place.locate(paths.concat(dir, r))
+        if cx.fs.read_link(p).is_ok() {
+            continue
+        }
+        if cx.fs.is_dir(p) {
+            if !cx.fs.exists(paths.concat(p, "limen.toml")) {
+                walk_project(cx, dir, r, prefix, mut found)
+            }
+        } else if n.ends_with(".lmn") {
+            found.push(prefix + r)
+        }
+    }
+}
+
+// What says whether two files' diagnostics are one, as bin/main.ml's
+// same_key: a module reached as `./util/more.lmn` from one file and
+// `util/more.lmn` from another is one file.
+fn same_key(text: Str) -> Str {
+    text.replace("--> ./", "--> ").replace("\"file\":\"./", "\"file\":\"")
+}
+
+fn no_project(err: Stderr, what: Str) -> Int {
+    die_usage(err, what + " needs a FILE, or a limen.toml in this directory or above it")
+}
+
+// `check` with no FILE: every file of the project checked as `check FILE`
+// checks it, as its own program, so a module's tests are checked too. A
+// diagnostic two files share (in a module both use) is said once.
+fn check_project(cx: Ctx, json: Bool) -> Int {
+    let files = match project_files(cx) {
+        Some(fs) => fs,
+        None => {
+            return no_project(cx.err, "check")
+        },
+    }
+    let mut seen: Map[Str, Bool] = map()
+    let mut errors = 0
+    let mut warnings = 0
+    let mut bad = 0
+    let mut said: List[Str] = []
+    let mut callers: List[Str] = []
+    for file in files {
+        if !cx.fs.exists(cx.place.locate(file)) {
+            cx.err.print("limen: {file}: No such file or directory")
+            return 2
+        }
+        let f = front(cx.fs, cx.place, file, cx.git, cx.tm)
+        if !f.errors.is_empty() {
+            bad = bad + 1
+        }
+        if json {
+            for d in f.all {
+                let j = d.to_json(f.files)
+                if !seen.contains(same_key(j)) {
+                    seen[same_key(j)] = true
+                    said.push(j)
+                }
+            }
+        } else {
+            for d in f.warnings + f.errors {
+                let r = d.render(f.files)
+                if !seen.contains(same_key(r)) {
+                    seen[same_key(r)] = true
+                    cx.err.write(r + "\n")
+                    if d.warning {
+                        warnings = warnings + 1
+                    } else {
+                        errors = errors + 1
+                    }
+                }
+            }
+        }
+        if f.errors.is_empty() {
+            for l in c_callers(f.loaded.items, f.loaded.packages) {
+                if !callers.contains(l) {
+                    callers.push(l)
+                }
+            }
+        }
+    }
+    if json {
+        cx.out.print("\{\"diagnostics\":[" + said.join(",") + "]}")
+    } else if bad == 0 {
+        if warnings > 0 {
+            cx.err.print(count(warnings, "warning"))
+        }
+        cx.out.print("ok ({count(files.len(), "file")})")
+        for l in callers {
+            cx.out.print(l)
+        }
+    } else {
+        cx.err.print(count(errors, "error") + (if warnings > 0 { ", " + count(warnings, "warning") } else { "" }) + " in {bad} of {count(files.len(), "file")}")
+    }
+    if bad == 0 { 0 } else { 1 }
 }
 
 // `limen derive FILE`: what the `@derive`s of the file's types wrote
@@ -822,6 +984,15 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
     let mut git = cx.git
     git.write_lock = true
     let f = load(err, fs, cx.place, file, git, cx.tm)?
+    built_front(cx, exec, env, rand, file, m, need, slot, f)
+}
+
+// `built` once `file` is loaded and checked as `f`, its stamp `slot`.
+fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: Str, slot: stamp.Slot, f: Front) -> Result[Built, Int] {
+    let (out, err, fs) = (cx.out, cx.err, cx.fs)
+    let n = native.setting(env, cx.place)
+    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls() }
+    let exe = m.target ?? default_output(file)
     if !f.errors.is_empty() {
         if m.json {
             let said = diag.list_to_json(f.errors, f.files) + "\n"
@@ -1319,6 +1490,38 @@ fn doc_cmd(cx: Ctx, srcs: List[Str], all: Bool, html: Bool, target: Option[Str])
 }
 
 // A file's text, or why it cannot be read as OCaml's Sys_error says it.
+// `gen`: the types of a schema (selfhost/schemagen.lmn), on stdout or in
+// the file -o names.
+fn gen_cmd(cx: Ctx, file: Str, target: Option[Str], version: Option[Str]) -> Int {
+    let text = match read_source(cx.fs, cx.place.locate(file), file) {
+        Ok(s) => s,
+        Err(m) => {
+            cx.err.print("limen: " + m)
+            return 2
+        },
+    }
+    let out = match schemagen.generate(text, schemagen.Opts { file, version }) {
+        Ok(o) => o,
+        Err(m) => {
+            cx.err.print("limen: " + m)
+            return 1
+        },
+    }
+    match target {
+        None => {
+            cx.out.write(out)
+            0
+        },
+        Some(t) => match cx.fs.write(cx.place.locate(t), out) {
+            Ok(_) => 0,
+            Err(_) => {
+                cx.err.print("limen: {t}: Permission denied")
+                2
+            },
+        },
+    }
+}
+
 fn read_source(fs: Fs, path: Str, file: Str) -> Result[Str, Str] {
     if fs.is_dir(path) {
         return Err("Is a directory")
@@ -1613,6 +1816,9 @@ struct TestOpts {
     pattern: Option[Str],
     json: Bool,
     coverage: Bool,
+    // what `--seed` gave: every test binary gets it, so a test's `rand: Rand`
+    // and a property test's inputs repeat
+    seed: Int,
 }
 
 // `--bench-time`: `1s`, `500ms`, `2m`, or `100x` for an exact count.
@@ -1642,7 +1848,7 @@ fn parse_bench_time(s: Str) -> Result[(Int, Int), Str] {
 fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
     let err = cx.err
     let mut file: Option[Str] = None
-    let mut o = TestOpts { bench: None, pattern: None, json: false, coverage: false }
+    let mut o = TestOpts { bench: None, pattern: None, json: false, coverage: false, seed: 0 }
     let mut i = 0
     while i < args.len() {
         let a = args[i]
@@ -1667,8 +1873,16 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
             o.json = true
         } else if a == "--coverage" {
             o.coverage = true
-        } else if a == "--bench-time" || a == "--run" {
-            return die_usage(err, "--bench-time and --run need a value")
+        } else if a == "--seed" && more {
+            o.seed = match args[i + 1].parse_int() {
+                Some(n) => n,
+                None => {
+                    return die_usage(err, "--seed needs an integer")
+                },
+            }
+            i = i + 1
+        } else if a == "--bench-time" || a == "--run" || a == "--seed" {
+            return die_usage(err, "--bench-time, --run and --seed need a value")
         } else if a.len() > 1 && a.starts_with("-") {
             return die_usage(err, "unknown test option " + a)
         } else if file.is_none() {
@@ -1680,8 +1894,120 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
     }
     match file {
         Some(f) => test_cmd(cx, root, f, o),
-        None => die_usage(err, "test needs a FILE"),
+        None => test_project(cx, root, o),
     }
+}
+
+// `test` with no FILE: every file of the project, each built and tested
+// as `test FILE` does, as its own program, with one report and one exit
+// status, as bin/main.ml's test_project. A test is named by its file and
+// its name (`util/more.lmn: bang`); a file that does not check counts as
+// one failure, its diagnostics on stderr.
+fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
+    if o.coverage {
+        return die_usage(cx.err, "--coverage takes a FILE")
+    }
+    let files = match project_files(cx) {
+        Some(fs) => fs,
+        None => {
+            return no_project(cx.err, "test")
+        },
+    }
+    let (out, err, clock) = (cx.out, cx.err, root.clock)
+    let start = clock.now_ms()
+    let mut seen: Map[Str, Bool] = map()
+    let mut git = cx.git
+    git.write_lock = true
+    // in file order, each file that does not check, or has something selected
+    let mut broken: List[(Str, List[diag.Diag], List[diag.Source])] = []
+    let mut order: List[(Str, Bool)] = []
+    let mut tests: List[(Str, (Str, Result[(), (Str, Str)], Int))] = []
+    let mut benches: List[(Str, (Str, Result[BenchResult, (Str, Str)]))] = []
+    for file in files {
+        if !cx.fs.exists(cx.place.locate(file)) {
+            err.print("limen: {file}: No such file or directory")
+            return 2
+        }
+        let f = front(cx.fs, cx.place, file, git, cx.tm)
+        for d in f.warnings {
+            let r = d.render(f.files)
+            if !seen.contains(same_key(r)) {
+                seen[same_key(r)] = true
+                err.write(r + "\n")
+            }
+        }
+        if !f.errors.is_empty() {
+            if !o.json {
+                for d in f.errors {
+                    let r = d.render(f.files)
+                    if !seen.contains(same_key(r)) {
+                        seen[same_key(r)] = true
+                        err.write(r + "\n")
+                    }
+                }
+            }
+            broken.push((file, f.errors, f.files))
+            order.push((file, false))
+            continue
+        }
+        let dir = scratch(cx, root.env, root.rand, "limen-native-")
+        let m = Mode { target: Some(dir + "/program"), dev: o.bench.is_none(), emit_c: false, tests: true, profile: false, coverage: false, for_run: false, for_test: true, bench: o.bench.is_some(), pattern: o.pattern, json: o.json }
+        if listed_tests(f.loaded.items, m).is_empty() {
+            remove_tree(cx.fs, cx.place.locate(dir))
+            continue
+        }
+        let built = built_front({ cx with git }, root.exec, root.env, root.rand, file, m, "test", cx.stamps.no_slot(cx.fs, file), f)
+        let code = match built {
+            Ok(b) => {
+                let mut ran: Map[Str, Bool] = map()
+                let (ts, bs) = run_listed(cx, root, o, b, mut ran)
+                for t in ts {
+                    tests.push((file, t))
+                }
+                for t in bs {
+                    benches.push((file, t))
+                }
+                order.push((file, true))
+                0
+            },
+            Err(code) => code,
+        }
+        remove_tree(cx.fs, cx.place.locate(dir))
+        if code != 0 {
+            return code
+        }
+    }
+    let total = clock.now_ms() - start
+    let failed = tests.count(|t| t.1.1.is_err()) + benches.count(|t| t.1.1.is_err()) + broken.len()
+    let passed = tests.len() + benches.len() + broken.len() - failed
+    let secs = |ms: Int| "{ms.to_float() / 1000.0}"
+    if o.json {
+        let es = broken.map(|b| "\{\"file\":{diag.jstr(b.0)}," + diag.list_to_json(b.1, b.2).slice(1, diag.list_to_json(b.1, b.2).len()))
+        let ts = tests.map(|t| test_json(t.0, t.1))
+        let bs = benches.map(|t| bench_json(t.0, t.1))
+        out.print("\{\"errors\":[{es.join(",")}],\"tests\":[{ts.join(",")}],\"benches\":[{bs.join(",")}],\"passed\":{passed},\"failed\":{failed},\"seconds\":{secs(total)}}")
+    } else {
+        for (file, ok) in order {
+            if ok {
+                for t in tests.filter(|t| t.0 == file) {
+                    say_test(out, file, t.1)
+                }
+            } else {
+                let n = broken.find(|b| b.0 == file).map(|b| b.1.len()) ?? 0
+                out.write("FAIL  {file}\n      {count(n, "error")}\n")
+            }
+        }
+        let width = benches.fold(0, |w, t| w.max(t.0.len() + 2 + t.1.0.len()))
+        for t in benches {
+            say_bench(out, width, t.0, t.1)
+        }
+        if order.is_empty() {
+            out.print(if o.pattern.is_none() { "no tests" } else { "no tests match" })
+        } else {
+            out.write("{count_of(tests.len(), "test")}{if benches.is_empty() { "" } else { ", " + count_of(benches.len(), "bench") }} in {count(order.len(), "file")}, {failed} failed ({fmt_ms(total)})\n")
+        }
+    }
+    if failed == 0 { 0 } else { 1 }
 }
 
 // How a test or benchmark ended: its message and where, from the panic it
@@ -1746,10 +2072,103 @@ fn run_tests(cx: Ctx, root: Root, o: TestOpts, b: Built, start: Int) -> Int {
         return 0
     }
     let mut ran: Map[Str, Bool] = map()
+    let (tests, benches) = run_listed(cx, root, o, b, mut ran)
+    let total = clock.now_ms() - start
+    let failed = tests.count(|t| t.1.is_err()) + benches.count(|t| t.1.is_err())
+    let passed = tests.len() + benches.len() - failed
+    let report = if o.coverage { Some(coverage.report(b.items, b.files, ran)) } else { None }
+    let secs = |ms: Int| "{ms.to_float() / 1000.0}"
+    if o.json {
+        let ts = tests.map(|t| test_json("", t))
+        let bs = benches.map(|t| bench_json("", t))
+        let cov_json = match report {
+            Some(r) => ",\"coverage\":" + coverage.to_json(r),
+            None => "",
+        }
+        out.print("\{\"tests\":[{ts.join(",")}],\"benches\":[{bs.join(",")}],\"passed\":{passed},\"failed\":{failed},\"seconds\":{secs(total)}{cov_json}}")
+    } else {
+        for t in tests {
+            say_test(out, "", t)
+        }
+        let width = benches.fold(0, |w, t| w.max(t.0.len()))
+        for t in benches {
+            say_bench(out, width, "", t)
+        }
+        out.write("{count_of(tests.len(), "test")}{if benches.is_empty() { "" } else { ", " + count_of(benches.len(), "bench") }}, {failed} failed ({fmt_ms(total)})\n")
+        match report {
+            Some(r) => out.write(coverage.to_text(r)),
+            None => {},
+        }
+    }
+    if failed == 0 { 0 } else { 1 }
+}
+
+// "1 test", "2 benches"
+fn count_of(n: Int, what: Str) -> Str {
+    "{n} {what}{if n == 1 { "" } else if what == "bench" { "es" } else { "s" }}"
+}
+
+// A test's result as JSON; `file` is its file in a run of the whole
+// project, else "".
+fn test_json(file: Str, t: (Str, Result[(), (Str, Str)], Int)) -> Str {
+    let secs = |ms: Int| "{ms.to_float() / 1000.0}"
+    "\{" + file_field(file) + "\"name\":{diag.jstr(t.0)}" + match t.1 {
+        Ok(_) => ",\"ok\":true",
+        Err(e) => fail_json(e),
+    } + ",\"seconds\":{secs(t.2)}}"
+}
+
+fn bench_json(file: Str, t: (Str, Result[BenchResult, (Str, Str)])) -> Str {
+    "\{" + file_field(file) + "\"name\":{diag.jstr(t.0)}" + match t.1 {
+        Ok(r) => ",\"ok\":true,\"iterations\":{r.iters},\"ns_per_op\":{r.ns.to_float() / r.iters.max(1).to_float()},\"allocs_per_op\":{r.allocs / r.iters.max(1)}",
+        Err(e) => fail_json(e),
+    } + "}"
+}
+
+fn file_field(file: Str) -> Str {
+    if file == "" { "" } else { "\"file\":{diag.jstr(file)}," }
+}
+
+fn fail_json(e: (Str, Str)) -> Str {
+    ",\"ok\":false,\"message\":{diag.jstr(e.0)}" + if e.1 == "" { "" } else { ",\"where\":{diag.jstr(e.1)}" }
+}
+
+// A test's line of the report, its name after `file: ` in a run of the
+// whole project.
+fn say_test(out: Stdout, file: Str, t: (Str, Result[(), (Str, Str)], Int)) {
+    let (name, r, ms) = t
+    let name = if file == "" { name } else { file + ": " + name }
+    match r {
+        Ok(_) => out.write("ok    {name} ({fmt_ms(ms)})\n"),
+        Err(e) => say_fail(out, name, e),
+    }
+}
+
+fn say_bench(out: Stdout, width: Int, file: Str, t: (Str, Result[BenchResult, (Str, Str)])) {
+    let (name, r) = t
+    let name = if file == "" { name } else { file + ": " + name }
+    match r {
+        Ok(x) => out.write("bench {name}{spaces(width - name.len())} {pad_left("{x.iters}", 12)} {pad_left(ns_per_op(x), 12)} ns/op {pad_left("{x.allocs / x.iters.max(1)}", 8)} allocs/op\n"),
+        Err(e) => say_fail(out, name, e),
+    }
+}
+
+fn say_fail(out: Stdout, name: Str, e: (Str, Str)) {
+    out.write("FAIL  {name}\n      {e.0}\n")
+    if e.1 != "" {
+        out.write("      --> {e.1}\n")
+    }
+}
+
+// Run the tests `b` lists, and with --bench its benchmarks, each in a
+// process of its own: each test's name, result and milliseconds, and each
+// benchmark's name and result.
+fn run_listed(cx: Ctx, root: Root, o: TestOpts, b: Built, mut ran: Map[Str, Bool]) -> (List[(Str, Result[(), (Str, Str)], Int)], List[(Str, Result[BenchResult, (Str, Str)])]) {
+    let clock = root.clock
     let mut tests: List[(Str, Result[(), (Str, Str)], Int)] = []
     for t in b.listed.filter(|t| !t.bench) {
         let t0 = clock.now_ms()
-        let (code, text) = run_binary(cx, root, b.path, ["{t.index}"], t.takes_fs, o.coverage, mut ran)
+        let (code, text) = run_binary(cx, root, b.path, ["{t.index}"], t.takes_fs, o, mut ran)
         let ms = clock.now_ms() - t0
         tests.push((t.name, if code == 0 { Ok(()) } else { Err(failure(text)) }, ms))
     }
@@ -1757,7 +2176,7 @@ fn run_tests(cx: Ctx, root: Root, o: TestOpts, b: Built, start: Int) -> Int {
     let (budget, fixed) = o.bench ?? (0, 0)
     if o.bench.is_some() {
         for t in b.listed.filter(|t| t.bench) {
-            let (code, text) = run_binary(cx, root, b.path, ["bench", "{t.index}", "{budget}", "{fixed}"], t.takes_fs, o.coverage, mut ran)
+            let (code, text) = run_binary(cx, root, b.path, ["bench", "{t.index}", "{budget}", "{fixed}"], t.takes_fs, o, mut ran)
             let p = "limen-bench: "
             let r = text.split("\n").find(|l| l.starts_with(p)).map(|l| l.slice(p.len(), l.len()))
             benches.push((t.name, match r {
@@ -1769,62 +2188,16 @@ fn run_tests(cx: Ctx, root: Root, o: TestOpts, b: Built, start: Int) -> Int {
             }))
         }
     }
-    let total = clock.now_ms() - start
-    let failed = tests.count(|t| t.1.is_err()) + benches.count(|t| t.1.is_err())
-    let passed = tests.len() + benches.len() - failed
-    let report = if o.coverage { Some(coverage.report(b.items, b.files, ran)) } else { None }
-    let secs = |ms: Int| "{ms.to_float() / 1000.0}"
-    if o.json {
-        let fail_fields = |e: (Str, Str)| ",\"ok\":false,\"message\":{diag.jstr(e.0)}" + if e.1 == "" { "" } else { ",\"where\":{diag.jstr(e.1)}" }
-        let ts = tests.map(|t| "\{\"name\":{diag.jstr(t.0)}" + match t.1 {
-            Ok(_) => ",\"ok\":true",
-            Err(e) => fail_fields(e),
-        } + ",\"seconds\":{secs(t.2)}}")
-        let bs = benches.map(|t| "\{\"name\":{diag.jstr(t.0)}" + match t.1 {
-            Ok(r) => ",\"ok\":true,\"iterations\":{r.iters},\"ns_per_op\":{r.ns.to_float() / r.iters.max(1).to_float()},\"allocs_per_op\":{r.allocs / r.iters.max(1)}",
-            Err(e) => fail_fields(e),
-        } + "}")
-        let cov_json = match report {
-            Some(r) => ",\"coverage\":" + coverage.to_json(r),
-            None => "",
-        }
-        out.print("\{\"tests\":[{ts.join(",")}],\"benches\":[{bs.join(",")}],\"passed\":{passed},\"failed\":{failed},\"seconds\":{secs(total)}{cov_json}}")
-    } else {
-        let fail = |name: Str, e: (Str, Str)| {
-            out.write("FAIL  {name}\n      {e.0}\n")
-            if e.1 != "" {
-                out.write("      --> {e.1}\n")
-            }
-        }
-        for (name, r, ms) in tests {
-            match r {
-                Ok(_) => out.write("ok    {name} ({fmt_ms(ms)})\n"),
-                Err(e) => fail(name, e),
-            }
-        }
-        let width = benches.fold(0, |w, t| w.max(t.0.len()))
-        for (name, r) in benches {
-            match r {
-                Ok(x) => out.write("bench {name}{spaces(width - name.len())} {pad_left("{x.iters}", 12)} {pad_left(ns_per_op(x), 12)} ns/op {pad_left("{x.allocs / x.iters.max(1)}", 8)} allocs/op\n"),
-                Err(e) => fail(name, e),
-            }
-        }
-        let count_of = |n: Int, what: Str| "{n} {what}{if n == 1 { "" } else if what == "bench" { "es" } else { "s" }}"
-        out.write("{count_of(tests.len(), "test")}{if benches.is_empty() { "" } else { ", " + count_of(benches.len(), "bench") }}, {failed} failed ({fmt_ms(total)})\n")
-        match report {
-            Some(r) => out.write(coverage.to_text(r)),
-            None => {},
-        }
-    }
-    if failed == 0 { 0 } else { 1 }
+    (tests, benches)
 }
 
 // Run the test binary `exe` with `args` (plus an fs grant to a fresh
 // directory when the test takes Fs), its stdout passed on: its exit status
 // and stderr, without the coverage lines, which go to `ran`.
-fn run_binary(cx: Ctx, root: Root, exe: Str, args: List[Str], takes_fs: Bool, coverage: Bool, mut ran: Map[Str, Bool]) -> (Int, Str) {
+fn run_binary(cx: Ctx, root: Root, exe: Str, args: List[Str], takes_fs: Bool, o: TestOpts, mut ran: Map[Str, Bool]) -> (Int, Str) {
+    let coverage = o.coverage
     let dir = if takes_fs { Some(scratch(cx, root.env, root.rand, "limen-test-")) } else { None }
-    let grant = match dir {
+    let grant = ["--seed", "{o.seed}"] + match dir {
         Some(d) => ["--grant", "fs=" + d],
         None => [],
     }

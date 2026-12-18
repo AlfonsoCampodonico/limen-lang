@@ -1,0 +1,16 @@
+swagger: "2.0"
+info: {title: Mini}
+definitions:
+  io.k8s.api.core.v1.ServicePort:
+    type: object
+    required: [port]
+    properties:
+      port: {type: integer, format: int32}
+      targetPort: {$ref: '#/definitions/io.k8s.apimachinery.pkg.util.intstr.IntOrString'}
+  io.k8s.apimachinery.pkg.util.intstr.IntOrString:
+    type: string
+    format: int-or-string
+  io.k8s.api.discovery.v1.ServicePort:
+    type: object
+    properties:
+      name: {type: string}

@@ -21,6 +21,7 @@ interface Error {
     fn cause(self) -> Option[dyn Error]
 }
 struct WrappedError { pub context: Str, pub inner: dyn Error }
+struct Template[V] { pub parts: List[Str], pub values: List[V] }
 fn message(self: WrappedError) -> Str { "{self.context}: {self.inner.message()}" }
 fn cause(self: WrappedError) -> Option[dyn Error] { Some(self.inner) }
 fn str_message(s: Str) -> Str { s }
@@ -38,7 +39,7 @@ let hidden = [ ("str_message", "$Str::message"); ("ioerror_message", "$IoError::
 let numbered name n =
       let sp = Span.dummy in
       let gen = List.init n (fun i -> "T" ^ string_of_int i) in
-        { Ast.st_name = name; st_span = sp; st_gen = gen; st_bounds = []; st_pub = true; st_pub_fields = [ sp.lo ]; st_grows = None; st_embeds = []; st_keys = []; st_key_fields = []; st_attr_of = []; st_nums = []; st_kinds = []; st_deprecated = None; st_field_deprecated = []; st_derive = None; st_foreign = None;
+        { Ast.st_name = name; st_span = sp; st_gen = gen; st_bounds = []; st_pub = true; st_pub_fields = [ sp.lo ]; st_grows = None; st_embeds = []; st_keys = []; st_key_fields = []; st_attr_of = []; st_nums = []; st_kinds = []; st_deprecated = None; st_field_deprecated = []; st_tags = []; st_derive = None; st_foreign = None;
           st_fields = List.mapi (fun i g -> (string_of_int i, sp, { Ast.tdesc = Ast.TyName (g, []); tspan = sp })) gen }
 
 (* Tuples of 2 to 8 items: generic structs with fields `0`, `1`, ... *)
@@ -55,6 +56,9 @@ let methods =
        (function
          | Ast.IFn ({ fn_params = { prm_name = "self"; prm_ty = { tdesc = TyName (tn, _); _ }; _ } :: _; _ } as d) ->
            Ast.IFn { d with fn_name = tn ^ "::" ^ d.fn_name }
+         (* a function that is not a method is a helper the compiler calls,
+            by a name programs cannot write: `$fmt_pad` *)
+         | Ast.IFn d -> Ast.IFn { d with fn_name = "$" ^ d.fn_name }
          | it -> it)
        (Parser.parse_program methods_file Methods_text.text))
 
