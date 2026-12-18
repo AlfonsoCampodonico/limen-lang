@@ -133,6 +133,7 @@ let item = function
         (List.map
            (fun (m, _, ps, r) ->
              m ^ "(" ^ String.concat "," ((if List.mem m i.if_mut_self then [ "mut self" ] else []) @ List.map (fun p -> (if p.prm_mut then "mut " else "") ^ p.prm_name ^ ":" ^ ty p.prm_ty) ps) ^ ")" ^ (match r with Some t -> ty t | None -> "")
+             ^ String.concat "" (List.map (fun (ens, c) -> (if ens then " ensures " else " requires ") ^ expr c) (Option.value ~default:[] (List.assoc_opt m i.if_contracts)))
              ^ match List.assoc_opt m i.if_bodies with Some b -> block b | None -> "")
            i.if_methods)
     ^ "}"

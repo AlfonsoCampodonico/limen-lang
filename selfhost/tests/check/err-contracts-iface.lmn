@@ -1,0 +1,30 @@
+interface Sized {
+    fn size(self) -> Int
+    fn take(self, n: Int) -> Int
+        requires n <= self.size()
+}
+
+interface Plain {
+    fn get(self) -> Int
+        ensures result > 0
+}
+
+struct Loud {
+    out: Stdout,
+}
+
+fn size(self: Loud) -> Int { 3 }
+
+fn take(self: Loud, n: Int) -> Int { n }
+
+fn get(self: Loud) -> Int { 1 }
+
+fn pick[T: Sized](x: T) -> Int { x.take(2) }
+
+fn plain[T: Plain](x: T) -> Int { x.get() }
+
+fn main(root: Root) {
+    root.stdout.print("{pick(Loud { out: root.stdout })}")
+    // Plain's contract does not read `self`
+    root.stdout.print("{plain(Loud { out: root.stdout })}")
+}

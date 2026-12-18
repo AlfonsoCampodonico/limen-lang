@@ -1,0 +1,26 @@
+interface Shape {
+    fn area(self) -> Float
+        ensures result >= 0.0
+    fn scale(mut self, k: Float)
+        requires k > 0.0
+        ensures self.area() >= old(self.area()) || k < 1.0
+}
+
+struct Sq {
+    s: Float,
+}
+
+fn area(self: Sq) -> Float { self.s * self.s }
+
+fn scale(mut self: Sq, k: Float) { self.s = self.s * k }
+
+fn grow[T: Shape](mut x: T, k: Float) -> Float {
+    x.scale(k)
+    x.area()
+}
+
+fn main(root: Root) {
+    let mut s = Sq { s: 1.0 }
+    let d: dyn Shape = Sq { s: 2.0 }
+    root.stdout.print("{grow(mut s, 2.0)} {d.area()}")
+}

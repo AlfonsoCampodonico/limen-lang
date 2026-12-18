@@ -321,6 +321,12 @@ type iface_decl = {
          their default, which a type without its own uses. When modules
          load each becomes a generic function, `Shape$describe`, and the
          interface keeps none. *)
+  if_contracts : (string * (bool * expr) list) list;
+      (* the methods written with `requires` or `ensures` (SPEC 4,
+         Contracts): their conditions, as [fn_contracts]. When modules load
+         each becomes a generic function, `Shape$area$via`, with those
+         contracts, that calls the method; a call through the interface
+         calls it instead (Check.iface_calls), and the interface keeps none. *)
   if_pub : bool;
   if_deprecated : (string * span) option;
 }

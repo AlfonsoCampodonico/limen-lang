@@ -33,7 +33,7 @@ alias    ::= "type" sp1 ident sp generics? sp "=" sp type (sp "where" sp1 refine
 refine   ::= ("len" sp1)? (rbound sp (".." | "..=" sp rbound | "..<" sp rbound) | ("..=" | "..<") sp rbound) (sp "," sp "matches" sp1 string)? | "matches" sp1 string
 rbound   ::= ("-" sp)? int
 interface ::= "interface" sp1 ident sp generics? sp "{" ws (imethod (isep imethod)* (ws ",")?)? ws "}"
-imethod  ::= "fn" sp1 ident sp "(" ws ("mut" sp1)? "self" (isep mparam)* (ws ",")? ws ")" (sp "->" sp type)?
+imethod  ::= "fn" sp1 ident sp "(" ws ("mut" sp1)? "self" (isep mparam)* (ws ",")? ws ")" (sp "->" sp type)? contract*
 # a parameter that may be `mut`, in an interface method or a foreign function
 # (after `...` too, which the checker refuses, E0330)
 mparam   ::= ("mut" sp1)? param
@@ -58,7 +58,7 @@ dvalue   ::= "-"? (float | int) | plainstr | "true" | "false" | "None" | "(" ws 
 # `blocking fn` runs the call off the task's thread.
 foreign  ::= "foreign" sp1 plainstr sp "{" ws (fitem (stsep fitem)* stsep?)? ws "}"
 fitem    ::= (dep asep)? ("pub" sp1)? (("blocking" sp1)? ffn | fstruct)
-ffn      ::= "fn" sp1 ident sp "(" ws fparams? ws ")" (sp "->" sp type)? (sp "=" sp plainstr)?
+ffn      ::= "fn" sp1 ident sp "(" ws fparams? ws ")" (sp "->" sp type)? (sp "=" sp plainstr)? contract*
 fparams  ::= (mparam isep)* "..." (isep mparam)* (ws ",")? | mparam (isep mparam)* (ws ",")?
 fstruct  ::= "struct" sp1 ident sp "{" ws (cfield (isep cfield)* (ws ",")?)? ws "}"
 cfield   ::= ("pub" sp1)? param

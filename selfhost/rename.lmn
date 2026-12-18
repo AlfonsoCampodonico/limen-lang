@@ -214,6 +214,18 @@ pub fn own_items(items: List[ast.Item]) -> Map[Str, ast.Item] {
                     own[d.name + "$" + h] = i
                 }
             }
+            // and those of an interface method's contracts (loader.vias),
+            // functions that do not exist yet: each stands for itself
+            if let IIface(f) = i {
+                let stub = |name: Str| IFn(ast.FnDecl { name, span: f.span, generics: [], params: [], ret: None, body: ast.Block { stmts: [], tail: None, span: f.span }, test: None, bench: false, virtual: false, table: None, forall: [], contracts: [], public: f.public, bounds: [], foreign: None, deprecated: None, convert: None })
+                for c in f.contracts {
+                    let via = f.name + "$" + c.0 + "$via"
+                    own[via] = stub(via)
+                    for h in ["requires", "ensures", "body", "post"] {
+                        own[via + "$" + h] = stub(via + "$" + h)
+                    }
+                }
+            }
         }
     }
     own
@@ -1573,6 +1585,11 @@ pub fn is_contract_part(n: Str) -> Bool {
     ["$requires", "$ensures", "$post", "$body"].any(|k| n.ends_with(k))
 }
 
+// Is `n` an interface method's `I$m$via` (loader.vias), or a part of it?
+pub fn in_via(n: Str) -> Bool {
+    n.contains("$via")
+}
+
 // Built-in types a file can add methods to; such a method belongs to its
 // file, so it is named after the module too.
 fn builtin_method_types() -> List[Str] {
@@ -1595,8 +1612,9 @@ pub fn item(mut st: State, cx: Context, i: ast.Item) -> ast.Item {
             }
             let name = if d.test.is_some() {
                 d.name
-            } else if d.name.contains("$") && !is_contract_part(d.name) {
-                // an interface's default method
+            } else if d.name.contains("$") && (!is_contract_part(d.name) || in_via(d.name)) {
+                // an interface's default method, or a part of its
+                // contracts' `I$m$via`
                 qual(cx.module, d.name)
             } else if is_method(i) {
                 match params[0].ty.desc {

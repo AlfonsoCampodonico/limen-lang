@@ -727,8 +727,10 @@ of it breaks code, so it can land in a 1.x.
   5, xs.len() = 3)`) at the caller's line or the function's; a direct
   call drops its `requires` check when an enclosing `if`, a `for i in
   a..<b`, the caller's own `requires` or a parameter's refined type shows
-  it, and a `requires` drops the bounds checks it covers in the body. Not
-  yet: contracts on interface methods and foreign functions.
+  it, and a `requires` drops the bounds checks it covers in the body.
+  Interface methods and foreign functions take them too: an interface's
+  hold around every call through it, the type's own as well, and a
+  foreign function's are checked around the C call.
 - A quick build and a strict one. `limen build --dev` and `run` skip
   the checks that only find mistakes and change nothing in the program
   (contracts the compiler would try to show, `limen lint`, the

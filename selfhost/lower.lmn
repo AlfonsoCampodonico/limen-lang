@@ -49,6 +49,7 @@ pub struct Ro {
     // the calls through a bound whose interface has a default method:
     // that interface and its arguments, by id
     pub defaults: Map[Int, (Str, List[types.Ty])],
+    pub vias: Map[Int, (Str, List[types.Ty])],
     // `a?.b` whose rest is an Option already
     pub nested: Map[Int, Bool],
     pub subst: types.Subst,
@@ -1518,6 +1519,8 @@ fn lower_foreign(mut self: Lx, d: ast.FnDecl, args: List[ast.Expr], ty: types.Ty
     let kinds = (if cs.trusted { [] } else { [Unit] }) + cs.params.filter(|p| !p.out).map(|p| p.cty)
     let mut xs: List[ir.Arg] = []
     let mut cbs: List[ir.Callback] = []
+    // each argument, and what it was lowered to (none for a callback)
+    let mut given: List[(ast.Expr, Option[ir.Arg])] = []
     let mut j = 0
     for (a, k) in args.zip(kinds) {
         j = j + 1
@@ -1526,18 +1529,105 @@ fn lower_foreign(mut self: Lx, d: ast.FnDecl, args: List[ast.Expr], ty: types.Ty
                 let cd = self.ro.fns[m]
                 let c = self.instance(m, [])
                 cbs.push(ir.Callback { cname: c, name: m, span: cd.span, takes_foreign: cd.params.len() > ps.len() })
+                given.push((a, None))
             },
             (_, EMut(p)) => {
                 let x = self.mut_arg(p)
                 xs.push(x)
+                given.push((a, Some(x)))
             },
             _ => {
                 let x = self.lower_arg(a, args.skip(j))
                 xs.push(ByValue(x))
+                given.push((a, Some(ByValue(x))))
             },
         }
     }
-    self.tmp(ty, CallC(cs, xs, cbs, sp))
+    let rd = self.ro.fns.get(d.name + "$requires")
+    let ed = self.ro.fns.get(d.name + "$ensures")
+    if rd.is_none() && ed.is_none() {
+        return self.tmp(ty, CallC(cs, xs, cbs, sp))
+    }
+    // its contracts (loader.contracts): `f$requires` on what the call
+    // passes, before it, reported here; `f$ensures` on that and the result
+    // after it, reported at the declaration. A `mut` place is read before
+    // the call and after it. Each takes the declared parameters but the
+    // `Out`s and callbacks, which the call passes in order after the
+    // `Foreign`.
+    let passed = d.params.filter(|p| match p.ty.desc {
+        TyName(n, _) => n != "Out",
+        _ => true,
+    })
+    let given = if cs.trusted { given } else { given.skip(1) }
+    let mut kept: List[(ast.Param, ast.Expr, ir.Arg)] = []
+    for (p, g) in passed.zip(given) {
+        match g.1 {
+            Some(x) => kept.push((p, g.0, x)),
+            None => {},
+        }
+    }
+    match rd {
+        Some(rd) => {
+            let env = kept.map(|k| (k.0.name, match k.1.desc {
+                EMut(x) => x,
+                _ => k.1,
+            }))
+            let facts = self.cur.facts
+            if !requires_conds(rd).all(|c| self.holds(facts, env, c)) {
+                self.contract_check(d.name + "$requires", kept, [], sp)
+            }
+        },
+        None => {},
+    }
+    // `old(e)`'s values: the `mut` places, before the call
+    let mut olds: List[ir.Atom] = []
+    match ed {
+        Some(ed) => {
+            for q in ed.params {
+                if q.name.starts_with("old$") {
+                    let name = q.name.slice(4, q.name.len())
+                    match kept.find(|k| k.0.name == name) {
+                        Some(k) => {
+                            let x = self.read_arg(k.1, k.2)
+                            olds.push(x)
+                        },
+                        None => {},
+                    }
+                }
+            }
+        },
+        None => {},
+    }
+    let r = self.tmp(ty, CallC(cs, xs, cbs, sp))
+    if ed.is_some() {
+        self.contract_check(d.name + "$ensures", kept, [r] + olds, d.span)
+    }
+    r
+}
+
+// The value a foreign call's argument has now: a `mut` place read again.
+fn read_arg(mut self: Lx, a: ast.Expr, x: ir.Arg) -> ir.Atom {
+    match (a.desc, x) {
+        (EMut(_), ByPlace(v, [])) => self.tmp(v.ty, Use(V(v))),
+        (EMut(p), ByPlace(v, steps)) => self.tmp(self.tyof(p), Get(V(v), v.ty, steps)),
+        (_, ByValue(y)) => y,
+        (_, ByPlace(v, _)) => V(v),
+    }
+}
+
+// A foreign function's contract helper `helper` called on the arguments
+// kept and `extra`, and a panic at `sp` with its message unless that is "".
+fn contract_check(mut self: Lx, helper: Str, kept: List[(ast.Param, ast.Expr, ir.Arg)], extra: List[ir.Atom], sp: ast.Span) {
+    let mut values: List[ir.Atom] = []
+    for k in kept {
+        let x = self.read_arg(k.1, k.2)
+        values.push(x)
+    }
+    let c = self.instance(helper, [])
+    let m = self.tmp(TStr, Call(c, values + extra))
+    let bad = self.tmp(TBool, Bin(Ne, TStr, m, AStr(""), sp))
+    let fail = self.panic_block(m, sp)
+    self.emit(If(bad, fail, []))
 }
 
 // A chain of field and index reads, so `a[i].x` is one Get, not two
@@ -2164,6 +2254,19 @@ fn match_all(xs: List[types.Ty], ys: List[types.Ty], found: List[(Str, types.Ty)
 
 fn lower_method(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args: List[ast.Expr], ty: types.Ty) -> ir.Atom {
     let rt = self.tyof(recv)
+    match self.ro.vias.get(e.id) {
+        Some((i, bargs)) => {
+            // through an interface whose method has contracts: a call of
+            // its `I$m$via` (loader.vias), which checks them around the
+            // method, the `requires` here at the call. A `mut self`
+            // receiver is already the `mut` place the checker made it.
+            let gen = self.ro.iface_gen.get(i) ?? []
+            let bargs = bargs.map(|b| self.ro.subst.zonk(self.cur.genv, b))
+            let targs = [("Self", rt)] + (if gen.len() == bargs.len() { gen.zip(bargs) } else { [] })
+            return self.checked_call(i + "$" + name + "$via", targs, [recv] + args, e.span, ty)
+        },
+        None => {},
+    }
     match rt {
         TDyn(i, targs) => {
             // through the vtable
@@ -2941,7 +3044,7 @@ pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item]
             ctors[v] = first_owner[v]
         }
     }
-    let ro = Ro { lines, profile, fns, structs, enums, ctors, types: st.types, insts: st.insts, defaults: st.defaults, nested: st.nested, subst: st.subst, ifaces: cx.ifaces, iface_gen: cx.iface_gen, refined, refines }
+    let ro = Ro { lines, profile, fns, structs, enums, ctors, types: st.types, insts: st.insts, defaults: st.defaults, vias: st.vias, nested: st.nested, subst: st.subst, ifaces: cx.ifaces, iface_gen: cx.iface_gen, refined, refines }
     let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", used: map(), vars: 0, guards: 0, cur: new_frame([], TUnit), parents: [], pure_fns: [] }
     let field = |p: ast.Param| match p.ty.desc {
         TyName("Fs", _) => "fs",

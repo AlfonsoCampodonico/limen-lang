@@ -1,0 +1,16 @@
+interface Shape {
+    fn area(self) -> Float
+       ensures result >= 0.0
+    fn scale(mut self, k: Float) requires k>0.0
+    fn describe(self) -> Str
+      ensures result.len() > 0
+    {
+        "x"
+    }
+}
+
+foreign "c" {
+    fn abs(n: Int32) -> Int32
+            requires n != -2147483648.to_int32()
+    pub fn labs(n: Int) -> Int ensures result >= 0
+}
