@@ -7,6 +7,7 @@
 //   L0004  a `match` that `?` would say
 //   L0005  a name that shadows another, bound to an unrelated value
 //   L0006  a `match` that `if let` or `let ... else` would say
+//   L0007  a call whose arguments make its `requires` false
 //
 // They are found in the loaded program (selfhost/loader.lmn's items, where
 // `let (a, b) = e` is already plain statements) with the types the checker
@@ -67,6 +68,9 @@ struct Lint {
     values: Map[Str, Bool],
     // L0003 found, by function, until `values` is complete
     caps: List[(Str, diag.Diag)],
+    // the functions with a `requires`: their parameters' names and the
+    // conditions (L0007)
+    requires: Map[Str, (List[Str], List[ast.Expr])],
 }
 
 // The names in scope, newest first, each with its binding's index.
@@ -240,7 +244,10 @@ fn expr(mut lt: Lint, scope: Scope, e: ast.Expr) {
         ECall(f, args) => {
             // a function called is not a function used as a value
             match f.desc {
-                EVar(n) => use_name(mut lt, scope, n, false),
+                EVar(n) => {
+                    use_name(mut lt, scope, n, false)
+                    broken_contract(mut lt, n, args, e.span)
+                },
                 _ => expr(mut lt, scope, f),
             }
             exprs(mut lt, scope, args)
@@ -396,6 +403,105 @@ fn source(lt: Lint, sp: ast.Span) -> Str {
         return ""
     }
     text.slice(sp.lo, sp.hi)
+}
+
+// L0007: a call of a function with a `requires` that the arguments
+// written at the call make false, so the call panics whenever it runs.
+// Only what the arguments say alone is used: Int literals, and the
+// lengths of list and string literals; a condition reading anything else
+// is not judged.
+fn broken_contract(mut lt: Lint, name: Str, args: List[ast.Expr], sp: ast.Span) {
+    let (params, conds) = match lt.requires.get(name) {
+        Some(r) => r,
+        None => {
+            return
+        },
+    }
+    if params.len() != args.len() {
+        return
+    }
+    let mut env: Map[Str, ast.Expr] = map()
+    for (p, a) in params.zip(args) {
+        env[p] = a
+    }
+    for c in conds {
+        if truth(env, c) == Some(false) {
+            let text = source(lt, c.span)
+            lt.diags.push(diag.warning("L0007", sp, "this call breaks `{bare(name)}`'s `requires {text}`").note("it panics with `requires failed` whenever it runs"))
+            return
+        }
+    }
+}
+
+// What condition `e` of a `requires` is, its parameters given by `env`,
+// when the arguments say.
+fn truth(env: Map[Str, ast.Expr], e: ast.Expr) -> Option[Bool] {
+    match e.desc {
+        EBool(b) => Some(b),
+        EUn(Not, a) => truth(env, a).map(|b| !b),
+        EBin(And, a, b) => match (truth(env, a), truth(env, b)) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        },
+        EBin(Or, a, b) => match (truth(env, a), truth(env, b)) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        },
+        EBin(op, a, b) => {
+            let x = number(env, a)?
+            let y = number(env, b)?
+            match op {
+                Eq => Some(x == y),
+                Ne => Some(x != y),
+                Lt => Some(x < y),
+                Le => Some(x <= y),
+                Gt => Some(x > y),
+                Ge => Some(x >= y),
+                _ => None,
+            }
+        },
+        _ => None,
+    }
+}
+
+// The Int that `e` is, its parameters given by `env` (an argument itself
+// is read with no parameters), when the arguments say.
+fn number(env: Map[Str, ast.Expr], e: ast.Expr) -> Option[Int] {
+    let none: Map[Str, ast.Expr] = map()
+    match e.desc {
+        EInt(k) => Some(k),
+        EVar(n) => number(none, env.get(n)?),
+        EUn(Neg, a) => number(env, a).map(|k| -k),
+        EBin(Add, a, b) => Some(number(env, a)? + number(env, b)?),
+        EBin(Sub, a, b) => Some(number(env, a)? - number(env, b)?),
+        EMethod(r, "len", _, []) => {
+            let x = match r.desc {
+                EVar(n) => env.get(n)?,
+                _ => r,
+            }
+            match x.desc {
+                EList(items) => Some(items.len()),
+                EStr(parts) => {
+                    let mut n = 0
+                    for part in parts {
+                        match part {
+                            SPLit(t) => {
+                                n = n + t.len()
+                            },
+                            SPExpr(_) => {
+                                return None
+                            },
+                        }
+                    }
+                    Some(n)
+                },
+                _ => None,
+            }
+        },
+        _ => None,
+    }
 }
 
 // L0002: a statement whose value is a `Result` nobody reads.
@@ -775,7 +881,23 @@ pub fn program(p: loader.Program, c: typecheck.Checked, files: List[diag.Source]
         IIface(i) => i.methods.map(|m| m.name),
         _ => [],
     })
-    let mut lt = Lint { files, state: c.state, bindings: [], diags: [], temps: map(), names: map(), values: map(), caps: [] }
+    let mut requires: Map[Str, (List[Str], List[ast.Expr])] = map()
+    for it in p.items {
+        if let IFn(d) = it && d.name.ends_with("$requires") && d.generics.is_empty() {
+            let conds = d.body.stmts.flat_map(|s| match s.desc {
+                SExpr(x) => match x.desc {
+                    EIf(c, _, None) => match c.desc {
+                        EUn(Not, inner) => [inner],
+                        _ => [],
+                    },
+                    _ => [],
+                },
+                _ => [],
+            })
+            requires[d.name.slice(0, d.name.len() - 9)] = (d.params.map(|q| q.name), conds)
+        }
+    }
+    let mut lt = Lint { files, state: c.state, bindings: [], diags: [], temps: map(), names: map(), values: map(), caps: [], requires }
     for it in p.items {
         match it {
             IFn(d) => if (own.get(d.span.file) ?? false) && !d.name.contains("$") && !p.forwarders.contains(d.name) {

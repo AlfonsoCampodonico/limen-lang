@@ -1,0 +1,30 @@
+warning[L0007]: this call breaks `pick`'s `requires i < xs.len()`
+  --> contract.lmn:26:25
+    |
+ 26 |     root.stdout.print("{pick([1, 2, 3], 5)}")
+    |                         ^^^^^^^^^^^^^^^^^^
+  = note: it panics with `requires failed` whenever it runs
+
+warning[L0007]: this call breaks `pick`'s `requires i >= 0`
+  --> contract.lmn:28:25
+    |
+ 28 |     root.stdout.print("{pick([1, 2, 3], -1)}")
+    |                         ^^^^^^^^^^^^^^^^^^^
+  = note: it panics with `requires failed` whenever it runs
+
+warning[L0007]: this call breaks `port`'s `requires 1 <= p`
+  --> contract.lmn:32:25
+    |
+ 32 |     root.stdout.print("{port(0)}")
+    |                         ^^^^^^^
+  = note: it panics with `requires failed` whenever it runs
+
+warning[L0007]: this call breaks `short`'s `requires s.len() <= 4`
+  --> contract.lmn:35:23
+    |
+ 35 |     root.stdout.print(short("hello"))
+    |                       ^^^^^^^^^^^^^^
+  = note: it panics with `requires failed` whenever it runs
+
+4 warnings
+exit 1
