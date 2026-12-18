@@ -22,7 +22,8 @@ let tls_marker = "/* limen: uses tls */\n"
 (* Whether [text] contains [word]. *)
 let contains text word =
   let n = String.length text and m = String.length word in
-  let rec at i = i + m <= n && (String.sub text i m = word || at (i + 1)) in
+  let rec same i j = j = m || (String.unsafe_get text (i + j) = String.unsafe_get word j && same i (j + 1)) in
+  let rec at i = i + m <= n && (same i 0 || at (i + 1)) in
   at 0
 
 (* Follows the runtime in a program where no task can be cancelled. *)
