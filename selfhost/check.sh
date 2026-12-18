@@ -705,7 +705,9 @@ for f in "$gen_dir"/*.yaml "$gen_dir"/*.json; do
   b=$(basename "$f")
   want="$gen_dir/${b%.*}.lmn"
   [ -f "$want" ] || continue
-  (cd "$gen_dir" && routed gen "$b") > "$out/got" 2>&1 || echo "exit $?" >> "$out/got"
+  # these two hold paths, and give their client too
+  case $b in shop.yaml | legacy.yaml) flags=--client ;; *) flags= ;; esac
+  (cd "$gen_dir" && routed gen "$b" $flags) > "$out/got" 2>&1 || echo "exit $?" >> "$out/got"
   gen_same "$b" "$out/got" "$want"
 done
 gen_n=$((gen_n + 1))

@@ -1,0 +1,129 @@
+openapi: 3.0.3
+info: {title: Shop, version: "1.0"}
+servers:
+  - url: https://{region}.shop.example.com/v1
+    variables:
+      region: {default: eu}
+paths:
+  /items:
+    get:
+      operationId: listItems
+      summary: Lists the items.
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - name: tag
+          in: query
+          description: Only items with all of these tags.
+          schema: {type: array, items: {type: string}}
+        - name: X-Request-Id
+          in: header
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: The items.
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/Item'}}
+        default:
+          description: An error.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Problem'}
+    post:
+      operationId: createItem
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/NewItem'}
+      responses:
+        "201":
+          description: Made.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Item'}
+  /items/{itemId}:
+    parameters:
+      - name: itemId
+        in: path
+        required: true
+        schema: {type: integer, minimum: 1}
+    get:
+      operationId: getItem
+      description: |
+        One item.
+        By its id.
+      responses:
+        "200":
+          description: The item.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Item'}
+    delete:
+      deprecated: true
+      parameters:
+        - name: reason
+          in: query
+          schema: {$ref: '#/components/schemas/Reason'}
+      responses:
+        "204": {description: Gone.}
+    patch:
+      operationId: renameItem
+      requestBody:
+        content:
+          text/plain:
+            schema: {type: string}
+      responses:
+        "200":
+          description: The new name.
+          content:
+            text/plain:
+              schema: {type: string}
+  /items/{itemId}/notes/{note-id}:
+    put:
+      operationId: putNote
+      parameters:
+        - {name: itemId, in: path, required: true, schema: {type: integer}}
+        - {name: note-id, in: path, required: true, schema: {type: string}}
+        - {name: body, in: query, schema: {type: boolean}}
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                text: {type: string}
+      responses:
+        "200": {$ref: '#/components/responses/Done'}
+components:
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      schema: {type: integer, minimum: 1, maximum: 100}
+  responses:
+    Done:
+      description: Done.
+      content:
+        application/json:
+          schema: {type: object, properties: {ok: {type: boolean}}}
+  schemas:
+    Item:
+      type: object
+      required: [id, name]
+      properties:
+        id: {type: integer}
+        name: {type: string}
+    NewItem:
+      type: object
+      required: [name]
+      properties:
+        name: {type: string}
+    Problem:
+      type: object
+      properties:
+        detail: {type: string}
+    Reason:
+      type: string
+      enum: [sold, lost]

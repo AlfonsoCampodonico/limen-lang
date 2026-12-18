@@ -1,0 +1,28 @@
+swagger: "2.0"
+info: {title: Legacy}
+host: api.example.com
+basePath: /v2
+schemes: [http, https]
+paths:
+  /users/{name}:
+    get:
+      operationId: getUser
+      parameters:
+        - {name: name, in: path, required: true, type: string}
+        - {name: page, in: query, type: integer, maximum: 50}
+      responses:
+        "200":
+          description: The user.
+          schema: {$ref: '#/definitions/User'}
+    post:
+      operationId: putUser
+      parameters:
+        - {name: name, in: path, required: true, type: string}
+        - {name: user, in: body, required: true, schema: {$ref: '#/definitions/User'}}
+      responses:
+        "204": {description: Saved.}
+definitions:
+  User:
+    type: object
+    properties:
+      name: {type: string}
