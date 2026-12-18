@@ -1326,6 +1326,10 @@ fn parse_stmt(p: Parser) -> Parsed[ast.Stmt] {
         },
         Keyword("break") => parse_jump(p, true),
         Keyword("continue") => parse_jump(p, false),
+        Keyword("yield") => {
+            let (e, p) = parse_expr(p.skip())?
+            Ok((stmt(SYield(e), merge(start, e.span)), p))
+        },
         Keyword("defer") => parse_defer(p),
         _ => {
             let (e, p) = parse_expr(p)?
@@ -2576,7 +2580,10 @@ fn parse_tokens(src: Str, file: Int) -> Result[ast.File, ParseError] {
             // `use util/strings`: a module in a subdirectory of the package
             let mut path = m.text
             let mut span = m.span
-            while p.is_sym("/") && !p.nl() && (match p.next_kind() { Ident(_) => true, _ => false }) {
+            while p.is_sym("/") && !p.nl() && (match p.next_kind() {
+                Ident(_) => true,
+                _ => false,
+            }) {
                 let (part, after) = p.skip().expect_ident()?
                 (path, span, p) = (path + "/" + part.text, ast.merge(span, part.span), after)
             }

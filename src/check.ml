@@ -113,6 +113,7 @@ type fctx = {
   mutable in_group : int; (* inside a group body: no return, no `?` *)
   mutable in_defer : int; (* inside a deferred body: nothing may leave it *)
   ret_te : ty_expr option; (* the declared result type, for fix-its *)
+  yield_ty : ty option; (* a generator: the type of what it yields (its result is `Iter` of it) *)
 }
 
 (* [via]: for each capability not written in the parameters' types, the
@@ -387,6 +388,11 @@ let rec resolve ctx env (te : ty_expr) : ty =
   | TyName ("Array", _) ->
     err ctx "E0109" te.tspan "`Array` takes an element type and a size, as in `Array[Float, 4]`"
       ~notes:[ "the size is a number, or a type parameter that stands for one: `fn sum[N](xs: Array[Int, N])`" ];
+    TErr
+  | TyName ("Iter", [ a ]) -> TDyn ("Iter", [ resolve ctx env a ])
+  | TyName ("Iter", args) ->
+    err ctx "E0109" te.tspan (sprintf "`Iter` takes 1 type argument, found %d" (List.length args))
+      ~notes:[ "write the type of the values it hands out: `Iter[Int]`" ];
     TErr
   | TyName ("dyn", [ { tdesc = TyName (i, _); tspan } ]) when List.mem i builtin_bounds ->
     err ctx "E0102" tspan (sprintf "`%s` is a built-in bound, not an interface with methods; it cannot be `dyn`" i)
@@ -686,6 +692,12 @@ let add_bounds fname env sp =
    bodies are checked (and only they are compiled). *)
 let used_methods : (string, unit) Hashtbl.t = Hashtbl.create 16
 
+(* The built-in methods and the interface default methods the function being
+   checked calls, for incremental checking (check_incremental), which replays
+   them when it does not check the body again. *)
+let methods_here : string list ref = ref []
+let defaults_here : (Span.t * (string * ty list)) list ref = ref []
+
 (* Methods by `Type::name`: whether they are `pub`, and the file (module)
    that defines them. A private method can only be called from its own file. *)
 let method_owner : (string, bool * string) Hashtbl.t = Hashtbl.create 16
@@ -952,6 +964,7 @@ let builtin_tname t =
   | TList _ -> Some "List"
   | TMap _ -> Some "Map"
   | TNamed (("Option" | "Result" | "IoError") as n, _) -> Some n
+  | TDyn ("Iter", _) -> Some "Iter"
   | _ -> None
 
 (* The fixed-size integers Bytes reads and writes at an offset, by method
@@ -1378,7 +1391,7 @@ and block_kids (b : block) =
   List.concat_map
     (fun s ->
       match s.sdesc with
-      | SLet (_, _, _, _, x) | SExpr x | SLetPat (_, x) -> [ x ]
+      | SLet (_, _, _, _, x) | SExpr x | SLetPat (_, x) | SYield x -> [ x ]
       | SAssign (a, x) -> [ a; x ]
       | SReturn x -> Option.to_list x
       | SWhile (c, b) | SFor (_, _, c, b) | SForPat (_, c, b) -> c :: block_kids b
@@ -1473,7 +1486,7 @@ let rec block_assigns (b : block) =
       match s.sdesc with
       | SAssign (a, _) -> Option.to_list (Option.map (fun p -> (a.espan, p)) (place_path a))
       | SWhile (_, b) | SFor (_, _, _, b) | SForPat (_, _, b) | SDefer b -> block_assigns b
-      | SLet _ | SExpr _ | SLetPat _ | SLetElse _ | SWhileLet _ | SReturn _ | SBreak | SContinue | SLabelled _ | SBreakTo _ | SContinueTo _ -> [])
+      | SLet _ | SExpr _ | SLetPat _ | SLetElse _ | SWhileLet _ | SReturn _ | SBreak | SContinue | SLabelled _ | SBreakTo _ | SContinueTo _ | SYield _ -> [])
     b.stmts
 
 let rec assigned_in (e : expr) =
@@ -2345,7 +2358,7 @@ and builtin_method ctx t name file =
     (* the built-in methods written in Limen (std/methods.lmn) *)
     if own = None && Hashtbl.mem ctx.fns suffix
        && (match Hashtbl.find_opt method_owner suffix with Some (_, fl) -> fl = Prelude.methods_file | None -> false)
-    then (Hashtbl.replace used_methods suffix (); Some suffix)
+    then (Hashtbl.replace used_methods suffix (); methods_here := suffix :: !methods_here; Some suffix)
     else own
 
 and check_method ctx f e recv name nsp args =
@@ -2405,7 +2418,7 @@ and check_method_value ?rt ctx f e recv name nsp args =
     err ctx "E0207" recv.espan "the type of this value is not known here; add a type annotation";
     check_args ctx f args;
     TErr
-  | TDyn _ | TParam _ -> (
+  | (TDyn _ | TParam _) when (match rt with TDyn ("Iter", _) -> builtin_method ctx rt name nsp.file = None | _ -> true) -> (
     (* `x.m(...)` where `x: T` and `T` is bounded by interfaces that declare
        `m`, or `x: dyn I` *)
     let g, bs =
@@ -2418,7 +2431,9 @@ and check_method_value ?rt ctx f e recv name nsp args =
     match found with
     | Some (b, (ps, r)) -> (
       (match (rt, List.find_opt (fun (bi, _) -> bi = b) bs) with
-       | TParam _, Some (_, bargs) when Hashtbl.mem ctx.fns (default_of b name) -> Hashtbl.replace default_calls nsp (b, bargs)
+       | TParam _, Some (_, bargs) when Hashtbl.mem ctx.fns (default_of b name) ->
+         Hashtbl.replace default_calls nsp (b, bargs);
+         defaults_here := (nsp, (b, bargs)) :: !defaults_here
        | _ -> ());
       let names = Option.to_result ~none:"" (Hashtbl.find_opt param_names (b ^ "::" ^ name)) in
       (* `mut self`: the receiver is a place the caller may change *)
@@ -3029,7 +3044,7 @@ and check_closure ctx f ps body want =
       ps
   in
   let ret = match want_ret with Some r -> r | None -> fresh () in
-  let cf = { ret_ty = ret; scopes = scope :: f.scopes; loops = 0; genv = f.genv; in_group = 0; in_defer = 0; ret_te = None } in
+  let cf = { ret_ty = ret; scopes = scope :: f.scopes; loops = 0; genv = f.genv; in_group = 0; in_defer = 0; ret_te = None; yield_ty = None } in
   let bt = check_expr ctx cf body in
   unify_at ctx body.espan ret bt;
   TFn (pts, ret)
@@ -3780,6 +3795,11 @@ and check_stmt ctx f s : bool =
     expect ctx f rhs lt;
     false
   | SExpr e -> ignore (check_expr ctx f e); false
+  | SReturn (Some e) when f.yield_ty <> None && f.yield_ty <> Some TErr ->
+    err ctx "E0134" s.sspan "a generator's `return` takes no value: it ends the values it hands out"
+      ~notes:[ "hand the value out first with `yield`, then `return`" ];
+    ignore (check_expr ctx f e);
+    true
   | SReturn eo ->
     if f.in_defer > 0 then err ctx "E0115" s.sspan "`return` cannot leave a `defer` body"
     else if f.in_group > 0 then
@@ -3800,7 +3820,7 @@ and check_stmt ctx f s : bool =
     let t = check_expr ctx f e in
     let el =
       match repr t with
-      | TList a | TArray (a, _) -> a
+      | TList a | TArray (a, _) | TDyn ("Iter", [ a ]) -> a
       | TErr -> TErr
       | TVar _ ->
         let a = fresh () in
@@ -3808,7 +3828,7 @@ and check_stmt ctx f s : bool =
         a
       | t ->
         err ctx "E0201" e.espan
-          (sprintf "`for` can only iterate over a `List`, found `%s`" (show t))
+          (sprintf "`for` can only iterate over a `List` or an `Iter`, found `%s`" (show t))
           ~notes:(if t = TStr then [ "use `.lines()` or `.split(...)` to get a `List[Str]`" ] else []);
         TErr
     in
@@ -3818,6 +3838,19 @@ and check_stmt ctx f s : bool =
     ignore (check_block ctx f b);
     f.loops <- f.loops - 1;
     pop f;
+    false
+  | SYield e ->
+    (match f.yield_ty with
+     | None ->
+       err ctx "E0134" s.sspan "`yield` cannot hand out a value from a closure; only a function can be a generator"
+         ~notes:[ "write a function that returns `Iter[T]` and call it from the closure" ];
+       ignore (check_expr ctx f e)
+     | Some t ->
+       if f.in_defer > 0 then err ctx "E0134" s.sspan "`yield` cannot hand out a value from a `defer` body"
+       else if f.in_group > 0 then
+         err ctx "E0134" s.sspan "`yield` cannot hand out a value from inside a `group` block; every task must finish first"
+           ~notes:[ "collect what the tasks make, and yield it after the group" ];
+       expect ctx f e t);
     false
   | SBreak | SContinue ->
     if f.loops = 0 then
@@ -4002,6 +4035,38 @@ let merge_bounds a b =
       if List.mem_assoc g acc then List.map (fun (h, p) -> if h = g then (h, p @ extra) else (h, p)) acc else acc @ [ (g, extra) ])
     a b
 
+(* The `yield`s of a body outside its closures, last first: where each is,
+   and whether a `defer` before it, in a block around it, waits to run. *)
+let rec gen_yields_block deferred (b : block) acc =
+  let d = ref deferred in
+  let acc =
+    List.fold_left
+      (fun acc s ->
+        match s.sdesc with
+        | SYield x -> (s.sspan, !d) :: gen_yields_expr !d x acc
+        | SDefer b -> d := true; gen_yields_block true b acc
+        | SWhile (c, b) | SFor (_, _, c, b) | SForPat (_, c, b) -> gen_yields_block !d b (gen_yields_expr !d c acc)
+        | SLet (_, _, _, _, x) | SExpr x | SLetPat (_, x) -> gen_yields_expr !d x acc
+        | SAssign (a, x) -> gen_yields_expr !d x (gen_yields_expr !d a acc)
+        | SReturn x -> (match x with Some x -> gen_yields_expr !d x acc | None -> acc)
+        | SLetElse (_, x, b) -> (match b with Some b -> gen_yields_block !d b (gen_yields_expr !d x acc) | None -> gen_yields_expr !d x acc)
+        | SWhileLet (_, b) -> gen_yields_block !d b acc
+        | SBreak | SContinue -> acc
+        | SLabelled _ | SBreakTo _ | SContinueTo _ -> failwith "labels are expanded when modules load")
+      acc b.stmts
+  in
+  match b.tail with Some x -> gen_yields_expr !d x acc | None -> acc
+
+and gen_yields_expr d (e : expr) acc =
+  match e.edesc with
+  | EClosure _ -> acc
+  | EBlock b -> gen_yields_block d b acc
+  | EIf (c, b, els) ->
+    let acc = gen_yields_block d b (gen_yields_expr d c acc) in
+    (match els with Some x -> gen_yields_expr d x acc | None -> acc)
+  | EGroup (_, _, u, b) -> gen_yields_block d b (List.fold_left (fun acc x -> gen_yields_expr d x acc) acc (until_exprs u))
+  | _ -> List.fold_left (fun acc x -> gen_yields_expr d x acc) acc (expr_kids e)
+
 let check_fn ctx (d : fn_decl) (s : fsig) =
   cur_bounds := Option.value ~default:[] (Hashtbl.find_opt fn_cur_bounds d.fn_name);
   Hashtbl.reset param_kinds;
@@ -4031,7 +4096,21 @@ let check_fn ctx (d : fn_decl) (s : fsig) =
   List.iter2
     (fun p t -> Hashtbl.replace scope.vars p.prm_name { vty = t; vmut = p.prm_mut; vspan = p.prm_span; vkind = KParam })
     d.fn_params s.ps;
-  let f = { ret_ty = s.ret; scopes = [ scope ]; loops = 0; genv; in_group = 0; in_defer = 0; ret_te = d.fn_ret } in
+  let yields = gen_yields_block false d.fn_body [] in
+  let gen = if yields = [] then None else (match repr s.ret with TDyn ("Iter", [ t ]) -> Some t | _ -> None) in
+  if yields <> [] && gen = None then begin
+    let sp = fst (List.hd (List.rev yields)) in
+    err ctx "E0134" sp
+      (sprintf "`yield` makes `%s` a generator, so it returns `Iter[T]`, not `%s`" d.fn_name (show s.ret))
+      ~notes:[ "declare what it hands out, as in `fn " ^ d.fn_name ^ "(...) -> Iter[Int]`" ]
+  end;
+  if gen <> None then begin
+    List.iter (fun (sp, deferred) -> if deferred then err ctx "E0134" sp "`yield` cannot hand out a value while a `defer` waits to run"
+      ~notes:[ "a generator may be dropped before it ends, and its `defer` would never run; run the cleanup before `yield`, or in the code that reads the values" ]) (List.rev yields);
+    List.iter2 (fun p t -> if p.prm_mut then err ctx "E0134" p.prm_span (sprintf "a generator cannot take `mut %s`: it runs after the call returns, when the caller's place is gone" p.prm_name)
+      ~notes:[ "take the value, and hand out what changes" ] else ignore t) d.fn_params s.ps
+  end;
+  let f = { ret_ty = (if gen <> None then TUnit else s.ret); scopes = [ scope ]; loops = 0; genv; in_group = 0; in_defer = 0; ret_te = d.fn_ret; yield_ty = (if yields = [] then None else Some (Option.value ~default:TErr gen)) } in
   (* a default is checked here, once, against a type that is the same at
      every call: one without the function's type parameters *)
   List.iter2
@@ -4045,6 +4124,13 @@ let check_fn ctx (d : fn_decl) (s : fsig) =
       | None -> ())
     d.fn_params s.ps;
   match repr s.ret with
+  | _ when gen <> None ->
+    let bt = check_block ctx f d.fn_body in
+    (try unify TUnit bt
+     with Mismatch ->
+       let sp = match d.fn_body.tail with Some e -> e.espan | None -> d.fn_body.bspan in
+       err ctx "E0134" sp (sprintf "a generator's body has no value, but this has type `%s`" (show bt))
+         ~notes:[ "hand it out with `yield`" ])
   | t when has_dyn t -> expect_block ctx f d.fn_body s.ret (* the body's value becomes `dyn`, branch by branch *)
   | _ when (match d.fn_body.tail with Some x -> needs_type x | None -> false)
            || (match (d.fn_body.tail, repr s.ret) with Some { edesc = EInt _ | EList _ | EUn (Neg, { edesc = EInt _; _ }); _ }, (TFixed _ | TList (TFixed _)) -> true | _ -> false) ->
@@ -4167,7 +4253,21 @@ let refuse_compared_params ctx =
         (of_fn g))
     uses
 
-let check_program (user_items : item list) : Diag.t list * fn_info list =
+(* What checking one function's body did beyond its own tree: its
+   diagnostics and the program-wide tables it wrote, so that incremental
+   checking can put them back without checking the body again. *)
+type effects = {
+  x_diags : Diag.t list; (* newest first, as ctx.diags holds them *)
+  x_cb : bool * (string * int) list;
+  x_refs : string list;
+  x_compares : string list option;
+  x_uses : (string * Span.t * string * (string * ty) list) list; (* newest first *)
+  x_methods : string list;
+  x_defaults : (Span.t * (string * ty list)) list;
+}
+
+let check_program ?(reuse : fn_decl -> effects option = fun _ -> None) ?(record : fn_decl -> effects -> unit = fun _ _ -> ())
+    (user_items : item list) : Diag.t list * fn_info list =
   let ctx =
     { structs = Hashtbl.create 16; enums = Hashtbl.create 16; sfields = Hashtbl.create 16;
       variants = Hashtbl.create 16; owners = Hashtbl.create 16; fns = Hashtbl.create 16; diags = [] }
@@ -4643,7 +4743,39 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
     | _ -> ()
   in
   let builtin (d : fn_decl) = d.fn_span.file = Prelude.methods_file in
-  List.iter (fun (d, s) -> if d.fn_foreign = None && not (builtin d) then check_one d s) sigs;
+  (* a body checked before, in a module that has not changed since, is not
+     checked again: what checking it did is put back (check_incremental) *)
+  let replay (d : fn_decl) x =
+    ctx.diags <- x.x_diags @ ctx.diags;
+    Hashtbl.replace cb_uses d.fn_name x.x_cb;
+    Hashtbl.replace fn_refs d.fn_name x.x_refs;
+    Option.iter (Hashtbl.replace compares_direct d.fn_name) x.x_compares;
+    generic_uses := x.x_uses @ !generic_uses;
+    List.iter (fun m -> Hashtbl.replace used_methods m ()) x.x_methods;
+    List.iter (fun (sp, c) -> Hashtbl.replace default_calls sp c) x.x_defaults
+  in
+  let rec first n l = if n <= 0 then [] else match l with x :: r -> x :: first (n - 1) r | [] -> [] in
+  let check_user (d : fn_decl) s =
+    match reuse d with
+    | Some x -> replay d x
+    | None ->
+      let diags = List.length ctx.diags and uses = List.length !generic_uses in
+      methods_here := [];
+      defaults_here := [];
+      let compares = Hashtbl.find_opt compares_direct d.fn_name in
+      check_one d s;
+      record d
+        { x_diags = first (List.length ctx.diags - diags) ctx.diags;
+          x_cb = Option.value ~default:(false, []) (Hashtbl.find_opt cb_uses d.fn_name);
+          x_refs = Option.value ~default:[] (Hashtbl.find_opt fn_refs d.fn_name);
+          x_compares = (match (Hashtbl.find_opt compares_direct d.fn_name, compares) with
+             | Some c, Some c0 when c == c0 -> None
+             | c, _ -> c);
+          x_uses = first (List.length !generic_uses - uses) !generic_uses;
+          x_methods = !methods_here;
+          x_defaults = !defaults_here }
+  in
+  List.iter (fun (d, s) -> if d.fn_foreign = None && not (builtin d) then check_user d s) sigs;
   (* the built-in methods written in Limen that were called, and those they call *)
   let checked = Hashtbl.create 16 in
   let rec more () =
@@ -4743,3 +4875,115 @@ let check_program (user_items : item list) : Diag.t list * fn_info list =
   in
   Phase.mark (!Phase.check_name ^ ": summary");
   (diags, infos)
+
+(* ---------- incremental checking ---------- *)
+
+(* What the language server keeps between checks, for each file: the
+   function bodies last checked in it, with what checking each did, under a
+   key made of the file's text and the declarations of the whole program.
+   A module whose key is the same is not checked again: its checked
+   functions take the place of the ones just loaded, and what checking
+   them did is put back. A few keys a file, since one file belongs to the
+   program of each open document that uses it. *)
+type module_check = { mc_key : Digest.t; mc_fns : (fn_decl * effects) list }
+
+type cache = { modules : (string, module_check list) Hashtbl.t; mutable reused : int; mutable rechecked : int }
+
+let cache () = { modules = Hashtbl.create 16; reused = 0; rechecked = 0 }
+let kept_per_file = 4
+
+(* The declarations of [items], without function bodies or positions:
+   everything a body is checked against. *)
+let declarations (items : item list) =
+  let b = Buffer.create 65536 in
+  List.iter
+    (fun it ->
+      let it, file =
+        match it with
+        | IFn d -> (IFn { d with fn_body = { d.fn_body with stmts = []; tail = None } }, d.fn_span.file)
+        | IStruct s -> (it, s.st_span.file)
+        | IEnum e -> (it, e.en_span.file)
+        | IIface i -> (it, i.if_span.file)
+        | IType a -> (it, a.ty_span.file)
+      in
+      Buffer.add_string b file;
+      Buffer.add_char b '\000';
+      Buffer.add_string b (Astdump.items [ it ]);
+      Buffer.add_char b '\n')
+    items;
+  Buffer.contents b
+
+(* [check_program] for the language server: the bodies of the modules that
+   did not change are not checked again. Returns the items checked, which
+   hold the earlier checked functions in place of those of [user_items]. *)
+let check_incremental (c : cache) (user_items : item list) : item list * Diag.t list * fn_info list =
+  let decls = Digest.string (declarations user_items) in
+  let key file = Option.map (fun text -> Digest.string (decls ^ file ^ "\000" ^ Digest.string text)) (Source.text file) in
+  (* each file's functions, in order *)
+  let files = Hashtbl.create 16 and order = ref [] in
+  List.iter
+    (function
+      | IFn d when d.fn_foreign = None ->
+        let f = d.fn_span.file in
+        if not (Hashtbl.mem files f) then order := f :: !order;
+        Hashtbl.replace files f (d :: Option.value ~default:[] (Hashtbl.find_opt files f))
+      | _ -> ())
+    user_items;
+  let keys = Hashtbl.create 16 and hits = Hashtbl.create 16 in
+  List.iter
+    (fun f ->
+      let fns = List.rev (Hashtbl.find files f) in
+      Hashtbl.replace files f fns;
+      match key f with
+      | None -> ()
+      | Some k -> (
+        Hashtbl.replace keys f k;
+        let same (m : module_check) =
+          m.mc_key = k && List.length m.mc_fns = List.length fns
+          && List.for_all2 (fun ((o : fn_decl), _) (d : fn_decl) -> o.fn_name = d.fn_name && o.fn_span = d.fn_span) m.mc_fns fns
+        in
+        match List.find_opt same (Option.value ~default:[] (Hashtbl.find_opt c.modules f)) with
+        | Some m -> Hashtbl.replace hits f m
+        | None -> ()))
+    !order;
+  (* the checked functions of unchanged modules, in place of the new ones *)
+  let left = Hashtbl.create 16 in
+  Hashtbl.iter (fun f (m : module_check) -> Hashtbl.replace left f (List.map fst m.mc_fns)) hits;
+  let items =
+    List.map
+      (function
+        | IFn d as it when d.fn_foreign = None -> (
+          match Hashtbl.find_opt left d.fn_span.file with
+          | Some (o :: rest) -> Hashtbl.replace left d.fn_span.file rest; IFn o
+          | _ -> it)
+        | it -> it)
+      user_items
+  in
+  let reuse (d : fn_decl) =
+    match Hashtbl.find_opt hits d.fn_span.file with
+    | Some m -> List.assq_opt d m.mc_fns
+    | None -> None
+  in
+  let recorded = Hashtbl.create 64 in
+  let record (d : fn_decl) x = Hashtbl.replace recorded d.fn_span.file ((d, x) :: Option.value ~default:[] (Hashtbl.find_opt recorded d.fn_span.file)) in
+  let diags, infos = check_program ~reuse ~record items in
+  Hashtbl.iter
+    (fun f (fns : fn_decl list) ->
+      if Hashtbl.mem hits f then c.reused <- c.reused + 1
+      else begin
+        c.rechecked <- c.rechecked + 1;
+        match (Hashtbl.find_opt keys f, Hashtbl.find_opt recorded f) with
+        | Some k, Some done_ ->
+          let done_ = List.rev done_ in
+          (* kept only when every body was checked, in order, and what each
+             reported is in this file (a problem in another file could move) *)
+          if List.length done_ = List.length fns
+             && List.for_all2 (fun (o, x) d -> o == d && List.for_all (fun (g : Diag.t) -> g.span.file = f) x.x_diags) done_ fns
+          then begin
+            let others = List.filter (fun m -> m.mc_key <> k) (Option.value ~default:[] (Hashtbl.find_opt c.modules f)) in
+            Hashtbl.replace c.modules f ({ mc_key = k; mc_fns = done_ } :: List.filteri (fun i _ -> i < kept_per_file - 1) others)
+          end
+        | _ -> ()
+      end)
+    files;
+  (items, diags, infos)

@@ -109,6 +109,7 @@ let rec show t =
   | TChan a -> "Chan[" ^ show a ^ "]"
   | TAtomic -> "Atomic"
   | TShared a -> "Shared[" ^ show a ^ "]"
+  | TDyn ("Iter", args) -> "Iter[" ^ String.concat ", " (List.map show args) ^ "]"
   | TDyn (i, []) -> "dyn " ^ i
   | TDyn (i, args) -> "dyn " ^ i ^ "[" ^ String.concat ", " (List.map show args) ^ "]"
   | TMap (k, v) -> "Map[" ^ show k ^ ", " ^ show v ^ "]"
@@ -157,6 +158,7 @@ let kind t =
   | TAtomic -> State "Atomic"
   | TShared _ -> State "Shared"
   | TFn _ -> Func
+  | TDyn ("Iter", _) -> Func (* an iterator runs code it holds, as a closure does *)
   | TDyn _ -> Dyn
   | TNamed (n, _) -> Named n
 

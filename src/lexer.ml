@@ -35,7 +35,7 @@ let token t i = { tok = t.toks.(i); span = span t i; nl = nl_before t i }
 
 let keywords =
   [ "fn"; "let"; "mut"; "if"; "else"; "match"; "for"; "in"; "while"; "return"; "struct";
-    "enum"; "true"; "false"; "group"; "break"; "continue"; "pub"; "use"; "interface"; "dyn"; "select"; "defer" ]
+    "enum"; "true"; "false"; "group"; "break"; "continue"; "pub"; "use"; "interface"; "dyn"; "select"; "defer"; "yield" ]
 
 let syms2 = [ "->"; "=>"; "=="; "!="; "<="; ">="; "&&"; "||"; "??"; "|>"; ".."; "<<"; ">>" ]
 let syms1 = "(){}[],:;.|+-*/%!?=<>&^~@"

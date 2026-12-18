@@ -1,0 +1,55 @@
+// Generators: a function whose body uses `yield` returns an `Iter[T]`,
+// and runs only as far as its reader asks. `for` reads an `Iter` the way
+// it reads a `List`, and `map`, `filter`, `take` and `zip` on an `Iter`
+// are lazy: nothing runs until a value is pulled.
+
+enum Tree {
+    Leaf,
+    Node(Tree, Int, Tree),
+}
+
+// The values of a tree, smallest first, one at a time.
+fn walk(t: Tree) -> Iter[Int] {
+    match t {
+        Leaf => {},
+        Node(l, v, r) => {
+            for x in walk(l) {
+                yield x
+            }
+            yield v
+            for x in walk(r) {
+                yield x
+            }
+        },
+    }
+}
+
+// 0, 1, 2, ... without end: a reader takes as many as it needs.
+fn naturals() -> Iter[Int] {
+    let mut i = 0
+    while true {
+        yield i
+        i = i + 1
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let t = Node(Node(Leaf, 1, Leaf), 2, Node(Node(Leaf, 3, Leaf), 4, Leaf))
+    out.print("{walk(t).to_list()}")
+    let squares = naturals().filter(|x| x % 3 == 0).map(|x| x * x).take(4).to_list()
+    out.print("{squares}")
+    let pairs = ["a", "b", "c"].iter().zip(naturals()).to_list()
+    out.print("{pairs}")
+    for x in naturals() {
+        if x > 2 {
+            break
+        }
+        out.print("n {x}")
+    }
+    // an iterator is a value: a copy reads on from where the original was
+    let mut a = naturals()
+    let first = a.next()
+    let mut b = a
+    out.print("{first} {a.next()} {a.next()} {b.next()}")
+}

@@ -708,6 +708,8 @@ xs.push(4)                // also needs mut
 return value
 while cond { ... }
 for x in list_or_array { ... }
+for x in an_iter { ... }   // an `Iter[T]`: a generator's values, or `.iter()` of a collection
+yield value               // in a generator: hand out the next value
 for i in 0..<n { ... }    // 0, 1, ..., n - 1
 let (a, b) = pair         // unpack a tuple
 let Point { x, y } = p    // unpack a struct (`..` for the fields left out)
@@ -822,6 +824,41 @@ fn copy(fs: Fs, from: Str, to: Str) -> Result[(), IoError] {
 - The body cannot leave: no `return`, no `?`, and no `break` or `continue` for a loop outside it (E0115). Its value is discarded.
 - A panic inside a deferred body replaces the one that was leaving the block, if any.
 - In a native build, the variables a deferred body reads, and those declared before the `defer` that the code after it changes, are kept in memory rather than registers, so after a panic the body sees their latest values. Everything else compiles as usual; a cleanup `defer` costs nothing measurable in a hot loop.
+
+### Generators: `yield` and `Iter[T]`
+
+A function whose body has a `yield`, outside its closures, is a generator: it returns an `Iter[T]` and hands out its values one at a time, running only as far as the code reading it asks. A tree walk, a paginated API or a tokenizer needs no channel, task or callback:
+
+```
+fn walk(t: Tree) -> Iter[Int] {
+    match t {
+        Leaf => {},
+        Node(l, v, r) => {
+            for x in walk(l) { yield x }
+            yield v
+            for x in walk(r) { yield x }
+        },
+    }
+}
+
+fn naturals() -> Iter[Int] {
+    let mut i = 0
+    while true {
+        yield i
+        i = i + 1
+    }
+}
+
+let firsts = naturals().filter(|x| x % 3 == 0).map(|x| x * x).take(4).to_list()   // [0, 9, 36, 81]
+for x in walk(tree) { ... }
+```
+
+- `Iter[T]` is the prelude's interface `interface Iter[T] { fn next(mut self) -> Option[T] }`, used as a `dyn` value: `next()` runs the generator to its next `yield` and returns `Some` of the value, or `None` once the body has ended (and on every call after). Any `dyn Iter[T]`-shaped value of your own (a struct with `fn next(mut self: S) -> Option[T]`) is an `Iter[T]` as well.
+- `for x in it` reads an `Iter` until `None`; `break` stops reading, and what was not read never runs. `map`, `filter`, `take`, `zip` and `to_list` on an `Iter` (section 11) are lazy except `to_list`: nothing runs until a value is pulled. `take(n)` never pulls more than `n`.
+- `.iter()` reads a `List`, a `Map` (its entries, `(K, V)`, in insertion order) and a `Set` (`collections`) the same way, and `stream.lines` and `stream.chunks` read a file. `List.map` and the other list methods stay eager and return lists.
+- An `Iter` is a value, as everything is: `let b = a` copies where `a` had got to, and each reads on separately. Like a closure, it can hold a capability, so it has none of `==`, an order or a printed form beyond its type, and it is not sendable.
+- `yield e` is a statement; `e` has type `T`. The body has no value of its own: it ends at its last statement, or at `return` with no value, and then the `Iter` gives `None`. `return value` in a generator is E0134, as is a `yield` in a function that does not return `Iter[T]`, in a closure, in a `defer` body, inside a `group`, or after a `defer` in a block around it (a generator can be dropped before it ends, and that deferred code would never run), and a `mut` parameter (the caller's place is gone by the time the body runs).
+- A generator compiles to a state machine, in both compilers and `eval`: its variables live in a struct between values, and `next()` resumes where the last `yield` left. No stack is switched, so it needs no task or fiber and runs in `limen eval` too, and a value it holds is freed when the `Iter` is dropped, read to the end or not.
 
 ## 7. Patterns
 
@@ -1601,6 +1638,21 @@ Strings compare byte by byte, so `c >= "a" && c <= "z"` tests a one-byte string,
 
 For a missing key with a default, write `m.get(k) ?? default`.
 
+### Iter[T]
+
+What a generator returns (section 6), and `.iter()` of a `List`, `Map` or `Set`. Every method but `next` and `to_list` is lazy: it returns a new `Iter` and runs nothing until a value is pulled.
+
+| Method | Result |
+| --- | --- |
+| `next()` | `Option[T]`, the next value, or `None` at the end (needs `mut`) |
+| `map(f)` | `Iter[U]`, `f(x)` for each value, with `f: fn(T) -> U` |
+| `filter(p)` | `Iter[T]`, the values for which `p(x)` holds |
+| `take(n)` | `Iter[T]`, the first `n` values; never pulls the `n + 1`th |
+| `zip(other)` | `Iter[(T, U)]`, pairs, until either ends |
+| `to_list()` | `List[T]`, every value, in order |
+
+`xs.iter()` reads a `List[T]`, `m.iter()` a `Map[K, V]` as `(K, V)` entries in insertion order, and `s.iter()` a `collections.Set[T]` in the order values were first added.
+
 ### Array[T, N]
 
 `len()` (always `N`), `get(i)`, `contains(x)`, `to_list()`, indexing with `a[i]`, and `for x in a`.
@@ -1921,6 +1973,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0131 | a name `@derive` does not have |
 | E0132 | a `@derive` the type cannot have: a field without `==`, an order, a map key's form, a default or a shape (one whose type has a field private to another module included) |
 | E0133 | a `default()` or a `shape.of()` whose type is not known, or has no `@derive(default)` or `@derive(shape)`, or a `shape.of()` of a type with a field private to another module |
+| E0134 | a `yield` where no generator can take it (a function that does not return `Iter[T]`, a closure, a `defer` body, a `group`, after a `defer`), `return value` in a generator, or a generator with a `mut` parameter |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -2028,6 +2081,7 @@ stmt       = "let" [ "mut" ] IDENT [ ":" type ] "=" expr
            | "for" ( IDENT | tuplepat ) "in" expr_ns block
            | "break" | "continue"
            | "defer" ( block | stmt )             (* not a `let` *)
+           | "yield" expr                         (* in a generator, section 6 *)
            | expr [ "=" expr ] ;                 (* a tuple of targets on the left: `(a, b) = e` *)
 
 expr       = unary { BINOP unary | "|>" unary } ; (* precedence: section 5; a line may start with "|>" *)
@@ -2639,7 +2693,7 @@ h.pop()     // Some(1)
 
 - `Heap[T]` is a priority queue: `push` and `pop` take O(log n), `peek`, `len` and `is_empty` O(1). `collections.heap()` (for an `Ordered` `T`) pops the smallest item first; `collections.heap_by(less)` pops first the item that `less(a, b)` says goes before every other, so `heap_by(|a, b| a > b)` pops the largest first and `heap_by(|a: Task, b: Task| a.due < b.due)` orders structs by a field. `collections.heap_of(xs)` builds a smallest-first heap of `xs` in O(n). `h.pop()` and `h.peek()` are `None` when it is empty; `h.to_list()` is the items in the order `pop` would give them, the heap unchanged. Items that compare equal pop in no set order.
 - `Deque[T]` is a queue open at both ends, a ring buffer that doubles when full: `push_back`, `push_front`, `pop_front` and `pop_back` take O(1) (amortized), and `get(i)` (the item `i` places from the front) O(1). Used as a FIFO queue it is `push_back` and `pop_front`. `collections.deque()` is empty and `collections.deque_of(xs)` holds `xs`, front first. `front()`, `back()`, `get(i)` and both pops are `None` past either end; `to_list()` is the items front first.
-- `Set[T]` (for a `Key` `T`, as a map's keys) holds distinct values in the order they were first added: `add`, `remove` and `contains` take O(1) on average. `collections.set()` is empty and `collections.set_of(xs)` holds the distinct items of `xs`. `a.union(b)` is `a`'s values then `b`'s new ones, `a.intersect(b)` and `a.difference(b)` keep `a`'s order, and `a.is_subset(b)` says whether every value of `a` is in `b`. `to_list()` is the values in order; removing a value that is not there does nothing.
+- `Set[T]` (for a `Key` `T`, as a map's keys) holds distinct values in the order they were first added: `add`, `remove` and `contains` take O(1) on average. `collections.set()` is empty and `collections.set_of(xs)` holds the distinct items of `xs`. `a.union(b)` is `a`'s values then `b`'s new ones, `a.intersect(b)` and `a.difference(b)` keep `a`'s order, and `a.is_subset(b)` says whether every value of `a` is in `b`. `to_list()` is the values in order and `iter()` reads them one at a time (an `Iter[T]`, section 6); removing a value that is not there does nothing.
 - A heap and a deque keep the room they grew to, as a list keeps its capacity.
 
 ### format
@@ -2875,7 +2929,7 @@ match cache.get("todo:1")? {
 
 ### stream
 
-Files larger than memory, a piece at a time, in constant memory. Each function folds: it hands every piece to `f` with what `f` returned for the piece before, from `init`, and returns what `f` returned last (or the reading error). The file is read with `fs.read_at`, so nothing stays open between pieces.
+Files larger than memory, a piece at a time, in constant memory. `lines` and `chunks` return an `Iter` (section 6) that a `for` loop or `take`, `filter` and `map` read; the others fold: it hands every piece to `f` with what `f` returned for the piece before, from `init`, and returns what `f` returned last (or the reading error). The file is read with `fs.read_at`, so nothing stays open between pieces.
 
 ```
 let errors = stream.fold_lines(root.fs, "app.log", 0, |n, line| if line.contains("ERROR") { n + 1 } else { n })?
@@ -2888,6 +2942,8 @@ let total = stream.fold_gzip_lines(root.fs, "big.log.gz", 0, |sum, line| sum + l
 | `fold_lines(fs, path, init, f)` | every line: `f: fn(T, Str) -> T`. Lines end at `\n`, a `\r` before it is dropped, and a last line without a newline counts too |
 | `fold_gzip_chunks(fs, path, init, f)`, `fold_gzip_lines(fs, path, init, f)` | the same over what a gzip file holds, decompressed as it is read (`compress.fold_gunzip`), every member's checksum checked. A 132 MB log, 18 MB gzipped, goes through in 2.1 s with 9.6 MB of memory, natively |
 | `each_line(fs, path, f)` | runs `f: fn(Str)` on every line, for its effect |
+| `lines(fs, path)` | `Iter[Result[Str, IoError]]`: each line as `Ok`, split as `fold_lines` does; a reading error is the last value. Only the lines read are read from the file: `stream.lines(fs, p).take(10)` reads the start |
+| `chunks(fs, path, size = 65536)` | `Iter[Result[Bytes, IoError]]`: each chunk of `size` bytes as `Ok`, as `fold_chunks` reads them |
 
 ### http2
 
@@ -3590,7 +3646,7 @@ The core language is close to complete; what is missing is mostly around it.
 - Standard library: no tracing, and no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`.
 - Tooling: no incremental checking and no linter.
 - Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (a signed apt repository, `.deb`s and tarballs); no stability promise yet.
-- Language: no generators or iterators, and conversions the compiler writes only for JSON, YAML, TOML, protobuf and SQL rows; a library writes any other over a type's shape (`@derive(shape)`), with its own words on fields (`@tag`).
+- Language: conversions the compiler writes only for JSON, YAML, TOML, protobuf and SQL rows; a library writes any other over a type's shape (`@derive(shape)`), with its own words on fields (`@tag`).
 - A native backend other than C: Cranelift was decided against, since native code is C compiled by the system's compiler.
 
 [ROADMAP.md](ROADMAP.md) has the details, in order.

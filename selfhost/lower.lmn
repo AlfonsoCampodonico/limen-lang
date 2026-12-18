@@ -23,8 +23,10 @@ use env
 use exhaust
 use ffi
 use free
+use gen
 use hash
 use ir
+use prelude
 use types
 use walk
 
@@ -169,6 +171,7 @@ pub fn show(t: types.Ty) -> Str {
         TChan(a) => "Chan[" + show(a) + "]",
         TAtomic => "Atomic",
         TShared(a) => "Shared[" + show(a) + "]",
+        TDyn("Iter", args) => "Iter[" + show_all(args) + "]",
         TDyn(i, []) => "dyn " + i,
         TDyn(i, args) => "dyn " + i + "[" + show_all(args) + "]",
         TMap(k, v) => "Map[" + show(k) + ", " + show(v) + "]",
@@ -371,6 +374,7 @@ pub fn resolve(env: List[(Str, types.Ty)], te: ast.TyExpr) -> types.Ty {
                 ("Chan", [x]) => TChan(x),
                 ("Atomic", _) => TAtomic,
                 ("Shared", [x]) => TShared(x),
+                ("Iter", [x]) => TDyn("Iter", [x]),
                 ("Map", [k, v]) => TMap(k, v),
                 _ if is_cap(n) => TCap(n),
                 _ => assoc(n) ?? TNamed(n, a),
@@ -2445,6 +2449,29 @@ fn lower_stmt(mut self: Lx, s: ast.Stmt) {
             let (stmts, _) = self.close(saved)
             self.emit(Loop(stmts))
         },
+        SFor(n, _, e, b) if is_iter(self.tyof(e)) => {
+            // `next` until it says None, on a copy of the iterator
+            let la = self.lower(e)
+            let lty = self.tyof(e)
+            let elt = match lty {
+                TDyn(_, [t]) => t,
+                _ => TUnit,
+            }
+            let ot = TNamed("Option", [elt])
+            let it = self.fresh_var("it", lty)
+            self.emit(Let(it, Use(la)))
+            let saved = self.open()
+            let o = self.tmp(ot, CallDyn(0, [], ot, ByPlace(it, []), []))
+            let c = self.tmp(TBool, IsTag(o, ot, 1))
+            let brk = self.break_block()
+            self.emit(If(c, brk, []))
+            let x = self.fresh_var(n, elt)
+            self.emit(Let(x, Payload(o, ot, 0, 0)))
+            self.bind(n, x)
+            self.in_loop_block(b)
+            let (stmts, _) = self.close(saved)
+            self.emit(Loop(stmts))
+        },
         SFor(n, _, e, b) => {
             let la = self.lower(e)
             let (x, saved) = self.for_start(la, self.tyof(e), e.span)
@@ -2463,6 +2490,19 @@ fn lower_stmt(mut self: Lx, s: ast.Stmt) {
             self.set_dead()
         },
         SDefer(_) => panic("defer is lowered with its block"),
+        SYield(e) => {
+            // a mark gen.lmn splits the function at; it never reaches ownership
+            let a = self.lower(e)
+            let v = self.fresh_var("yielded", TUnit)
+            self.emit(Let(v, Prim("$yield", self.tyof(e), [a], s.span)))
+        },
+    }
+}
+
+fn is_iter(t: types.Ty) -> Bool {
+    match t {
+        TDyn("Iter", _) => true,
+        _ => false,
     }
 }
 
@@ -2577,7 +2617,19 @@ pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item]
         lx.pure_fns = []
         // lowering may add lifted closures to `out` first
         let f = lx.lower_fn(job)
-        lx.out.push(f)
+        if gen.is_generator(f) {
+            let elt = match f.ret {
+                TDyn("Iter", [t]) => t,
+                _ => panic("generator result"),
+            }
+            let frame_name = "#gen_" + job.cname
+            let made = gen.transform(mut lx.vars, frame_name, show(f.ret), f, elt)
+            lx.ro.structs[frame_name] = prelude.numbered(frame_name, made.fields.len())
+            lx.out.push(made.next)
+            lx.out.push(made.fn_)
+        } else {
+            lx.out.push(f)
+        }
     }
     let main_ret = match main_decl {
         Some(d) => match d.ret {

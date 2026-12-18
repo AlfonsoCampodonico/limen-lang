@@ -200,6 +200,7 @@ and stmt_desc =
   | SBreakTo of string * span (* `break outer`: the label and its span; expanded likewise *)
   | SContinueTo of string * span (* `continue outer`; expanded likewise *)
   | SDefer of block (* runs when the enclosing block is left, in reverse order of the defers *)
+  | SYield of expr (* `yield e`: hand out the next value of a generator (a function returning `Iter[T]`) *)
 
 and fn_decl = {
   fn_name : string;
