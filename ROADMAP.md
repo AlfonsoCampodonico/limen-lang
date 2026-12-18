@@ -668,6 +668,57 @@ of it breaks code, so it can land in a 1.x.
   code" there (no raw pointers; C is the way down), which has to be
   decided again first.
 
+## Faster builds
+
+The goal is builds faster than Go's. bench/suite measures Limen, Go and
+Rust building the same programs, and splits Limen's time into the front
+end and the C compiler (bench/suite/RESULTS.md has the numbers). The front
+end is fast: about 1 s for 73,000 lines. Nearly all the rest is the C
+compiler, and Go is still about 5x faster on a clean build and 10x faster
+on an incremental one. So the work is in what Limen hands to the C
+compiler, and then in not handing it a C compiler at all for debug builds.
+
+- The list and map functions each type gets are `static inline` (done).
+  They were plain `static`, and gcc at -O0 compiles every one of them in
+  every piece, whether the piece uses it or not (clang skips the unused
+  ones). A 200-module program's dev build on Linux went from 91 s to
+  11 s, with release builds unchanged.
+- Cache the standard library's pieces across programs. A program that
+  uses `http` and `json` compiles them every time, where Go's build
+  cache keeps them. Pieces are already cut by module and cached by their
+  text, so this means the standard library's pieces must not depend on
+  the program around them.
+- Prefer clang for dev builds where both compilers are installed. On
+  Linux it compiles Limen's dev C about 1.6x faster than gcc, and it can
+  use the precompiled header.
+- Smaller dev C. A dev build's C is about twice the size of a release
+  build's (a `#line` for nearly every line, and checks the optimiser
+  would remove), and the size is what the C compiler pays for at -O0.
+- tcc for dev builds, as a stopgap. With a 30-line shim for the GCC
+  builtins it lacks (bench/suite/tcc), TinyCC compiles the 200-module
+  program's dev build in 4.7 s, against 11 s with gcc. Its programs run
+  about 1.3x slower than gcc -O0. But a panic that unwinds through
+  tcc-compiled frames can hang or crash the program, so it can't be the
+  default until panics stop depending on unwind tables.
+- A debug backend of our own: machine code for x86-64 and arm64
+  straight from the lowered IR, with no optimisation, for `limen run`,
+  `limen test` and `build --dev`. Release builds stay on C at -O3, which
+  keeps the run-time speed and cross-compilation. Go, Zig and Jai split
+  their builds the same way. Linking the objects stays with the system
+  linker at first. What it takes:
+  - an instruction selector and a simple register allocator (linear scan
+    or none: values live in stack slots, as at -O0) for each target;
+  - the C calling convention for calls into the runtime, which stays C,
+    compiled once and kept in the build cache as it is today;
+  - unwind tables (`.eh_frame` / compact unwind) and `cleanup`-style
+    drops, so panics unwind as they do through C; or panics that don't
+    unwind, which tcc needs too;
+  - DWARF line tables, so debuggers and crash traces still show Limen
+    files and lines, as the `#line` directives do now;
+  - object files (ELF and Mach-O) per module, cached like the pieces are.
+  Do the cheaper steps above first and measure again: if a dev build is
+  then within 2x of Go's, this can wait.
+
 ## After 1.0
 
 - Windows. Fibers, the poller and the sandbox are macOS and Linux only.
