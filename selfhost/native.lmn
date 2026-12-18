@@ -624,7 +624,8 @@ fn join_lines(lines: List[Str], a: Int, b: Int) -> Str {
     own.join("\n")
 }
 
-pub fn split_program(text: Str, most: Int) -> Option[(Str, List[Str])] {
+// `keep`: functions other objects call, never static.
+pub fn split_program(text: Str, most: Int, keep: List[Str] = []) -> Option[(Str, List[Str])] {
     let lines = text.split("\n")
     let n = lines.len()
     // the header; a prototype waits to learn whether its function moves to
@@ -715,8 +716,13 @@ pub fn split_program(text: Str, most: Int) -> Option[(Str, List[Str])] {
     let total = defs.fold(0, |a, p| a + p.0)
     // one piece: the program as it was generated, everything still static,
     // so the C compiler may change how its functions are called
-    if total <= piece_lines() {
+    if total <= piece_lines() && keep.is_empty() {
         return Some(("", [text]))
+    }
+    for f in keep {
+        if moved.contains(f) {
+            moved[f] = -2
+        }
     }
     // each definition's piece: by module, then as the C has them
     let (min_lines, cut_every) = chunking(total, most)
@@ -749,7 +755,7 @@ pub fn split_program(text: Str, most: Int) -> Option[(Str, List[Str])] {
             }
         }
     }
-    let count = if size == 0 { p } else { p + 1 }
+    let count = if size == 0 && p > 0 { p } else { p + 1 }
     // who names each moved function and literal, a C identifier at a time:
     // piece p, or the header and the variables (-1). The runtime's list and
     // map macros, which the header invokes, paste names together:
@@ -1361,13 +1367,126 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
 pub struct Unit {
     pub name: Str,
     pub key: Str,
+    // a library's unit (the standard library's or a dependency's): it has
+    // only the functions other units call, its roots, and what they reach
+    pub lib: Bool,
+}
+
+// A unit's C, the functions of other units it calls, and the instances of
+// the shared part it requests (lower.encode_request), as unit_c in
+// src/native.ml gives them.
+pub struct UnitC {
+    pub c: Str,
+    pub calls: List[Str],
+    pub requests: List[Str],
+}
+
+// A unit or the shared part: its objects, from the cache (`texts` empty)
+// or to compile from `texts` (each one's C and object name), whether it
+// may use TLS, its entry and what the entry says.
+struct Got {
+    objs: List[Str],
+    texts: List[(Str, Str)],
+    tls: Bool,
+    entry: Str,
+    line: Str,
+    calls: List[Str],
+    requests: List[Str],
+}
+
+// A unit's entry: `tls` or `-` and its objects, then the functions of
+// other units it calls (`c NAME`) and the instances it requests (`i
+// REQUEST`).
+fn unit_line(t: Bool, keys: List[Str], calls: List[Str], requests: List[Str]) -> Str {
+    ([(if t { "tls" } else { "-" }) + " " + keys.join(" ")] + calls.map(|c| "c " + c) + requests.map(|r| "i " + r)).join("\n")
+}
+
+// The unit a function of the program belongs to: its module, "" for the
+// main file's (lower.unit_name).
+fn unit_of_fn(name: Str) -> Str {
+    match name.index_of(".") {
+        Some(k) => name.slice(0, k),
+        None => "",
+    }
+}
+
+// A unit (or the shared part) as its entry left it, while the cache has
+// its objects.
+fn unit_entry(self: Builder, dir: Str, entry: Str) -> Option[Got] {
+    let (n, fs) = (self.setting, self.fs)
+    let lines = match fs.read(n.in_fs(entry)) {
+        Ok(t) => t.split("\n"),
+        Err(_) => [],
+    }
+    if lines.is_empty() {
+        return None
+    }
+    let words = lines[0].split(" ")
+    if words.len() < 2 {
+        return None
+    }
+    let objs = words.skip(1).map(|k| paths.concat(dir, k))
+    for o in objs {
+        if !fs.exists(n.in_fs(o)) {
+            return None
+        }
+    }
+    for o in objs {
+        // used now: the newest, so pruning by age keeps it
+        let _ = fs.touch(n.in_fs(o))
+    }
+    let mut calls: List[Str] = []
+    let mut requests: List[Str] = []
+    for l in lines.skip(1) {
+        if l.starts_with("c ") {
+            calls.push(l.slice(2, l.len()))
+        } else if l.starts_with("i ") {
+            requests.push(l.slice(2, l.len()))
+        }
+    }
+    Some(Got { objs, texts: [], tls: words[0] == "tls", entry, line: "", calls, requests })
+}
+
+// A unit's C, or the part's split into pieces (keeping the functions its
+// `requests` name), ready to compile.
+fn unit_got(self: Builder, made: UnitC, entry: Str, split: Bool, decls: Str, ctx: Str, dir: Str) -> Option[Got] {
+    // a unit's C is the same with TLS or without: the runtime has it,
+    // and the program links OpenSSL (prepare)
+    let c = made.c
+    let t = c.starts_with(tls_marker())
+    let c = if t { c.slice(tls_marker().len(), c.len()) } else { c }
+    if !c.starts_with(self.runtime) {
+        return None
+    }
+    let c = c.slice(self.runtime.len(), c.len())
+    let pieces = if split {
+        let keep = made.requests
+        match split_program(c, dev_piece_lines(), keep) {
+            Some((_, ps)) => ps,
+            None => {
+                return None
+            },
+        }
+    } else {
+        [c]
+    }
+    let texts = pieces.map(|p| {
+        let text = decls + p
+        (text, hash.md5_hex((text + "\0" + ctx).to_bytes()) + ".o")
+    })
+    let objs = texts.map(|x| paths.concat(dir, x.1))
+    let line = unit_line(t, texts.map(|x| x.1), made.calls, if split { [] } else { made.requests })
+    Some(Got { objs, texts, tls: t, entry, line, calls: made.calls, requests: if split { [] } else { made.requests } })
 }
 
 // The objects of a build made of `units`, the runtime's first, each from
-// the cache or made from the C `make` gives for it (None: this program
-// can't be built this way), and the libraries TLS needs (OpenSSL's, when a
-// unit may use it). None when the program builds as one instead.
-pub fn unit_objects(self: Builder, units: List[Unit], make: fn(Str) -> Option[Str], tmp: Str) -> Option[(List[Str], List[Str])] {
+// the cache or made from the C `make` gives for it, with its roots for a
+// library's unit (None: this program can't be built this way), and the
+// libraries TLS needs (OpenSSL's, when a unit may use it). The generic
+// instances and the prelude's functions are the shared part's, whose C
+// `part` gives from the units' requests, split into pieces. None when the
+// program builds as one instead. As unit_objects in src/native.ml.
+pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str, Option[List[Str]]) -> Option[UnitC], part: fn(List[Str]) -> Option[UnitC], tmp: Str) -> Option[(List[Str], List[Str])] {
     let (n, exec, fs) = (self.setting, self.exec, self.fs)
     let dir = self.usable_cache()?
     let udir = paths.concat(dir, "units")
@@ -1383,65 +1502,137 @@ pub fn unit_objects(self: Builder, units: List[Unit], make: fn(Str) -> Option[St
     let decls = if pch.is_none() { object_mode() + self.header + "\n" } else { object_mode() }
     let obj_argv = |c: Str, o: Str| [n.cc()] + self.opt() + use_pch + c_flags() + ["-c", "-o", o, c]
     let ctx = self.context(obj_argv("unit.c", "unit.o"))
-    // each unit: the object its entry names, while the cache has it
-    let mut objs: List[Str] = []
-    let mut missing: List[Int] = []
-    let mut tls = false
-    let entries = units.map(|u| paths.concat(udir, hash.md5_hex((u.name + "\0" + u.key + "\0" + ctx).to_bytes())))
-    for (i, e) in entries.with_index() {
-        // the entry: the object's name, then `tls` when the unit may use TLS
-        let words = match fs.read(n.in_fs(e)) {
-            Ok(t) => t.trim().split(" "),
-            Err(_) => [""],
-        }
-        let known = words[0]
-        let o = paths.concat(dir, known)
-        if known != "" && fs.exists(n.in_fs(o)) {
-            if words.len() > 1 && words[1] == "tls" {
-                tls = true
-            }
-            // used now: the newest, so pruning by age keeps it
-            let _ = fs.touch(n.in_fs(o))
-            objs.push(o)
-        } else {
-            objs.push("")
-            missing.push(i)
+    let mut by_name: Map[Str, Unit] = map()
+    for u in units {
+        by_name[u.name] = u
+    }
+    // each unit built, with its roots, and the roots the units want of
+    // each library's unit
+    let mut done: Map[Str, Got] = map()
+    let mut done_roots: Map[Str, List[Str]] = map()
+    let mut wanted: Map[Str, Map[Str, Bool]] = map()
+    let mut users: List[(Str, Option[List[Str]])] = []
+    for u in units {
+        if !u.lib {
+            users.push((u.name, None))
         }
     }
-    // the others' C, on every core
-    let texts = par.map(missing, |i| make(units[i].name))
-    let mut jobs: List[List[Str]] = []
-    let mut made: List[(Str, Str, Str, Str)] = []
-    for (k, i) in missing.with_index() {
-        let c = texts[k]?
-        // a unit's C is the same with TLS or without: the runtime has it,
-        // and the program links OpenSSL (prepare)
-        let t = c.starts_with(tls_marker())
-        let c = if t { c.slice(tls_marker().len(), c.len()) } else { c }
-        if t {
-            tls = true
-        }
-        if !c.starts_with(self.runtime) {
-            return None
-        }
-        let text = decls + c.slice(self.runtime.len(), c.len())
-        let key = hash.md5_hex((text + "\0" + ctx).to_bytes()) + ".o"
-        let line = if t { key + " tls" } else { key }
-        let at = paths.concat(dir, key)
-        objs[i] = at
-        if fs.exists(n.in_fs(at)) {
-            if !self.write(entries[i], line) {
-                return None
+    let mut round = users
+    let mut part_keys: List[Str] = []
+    let mut the_part: Option[Got] = None
+    while true {
+        if !round.is_empty() {
+            // each unit of the round: from its entry, or lowered now on every core
+            let mut missing: List[(Str, Option[List[Str]], Str)] = []
+            for (name, roots) in round {
+                let u = by_name.get(name)?
+                let key = match roots {
+                    Some(rs) => u.key + "\0roots\0" + rs.join("\0"),
+                    None => u.key,
+                }
+                let entry = paths.concat(udir, hash.md5_hex((name + "\0" + key + "\0" + ctx).to_bytes()))
+                match self.unit_entry(dir, entry) {
+                    Some(g) => {
+                        done[name] = g
+                    },
+                    None => missing.push((name, roots, entry)),
+                }
+                done_roots[name] = roots ?? []
             }
+            let texts = par.map(missing, |m| make(m.0, m.1))
+            for (k, m) in missing.with_index() {
+                let g = self.unit_got(texts[k]?, m.2, false, decls, ctx, dir)?
+                done[m.0] = g
+            }
+            for name in round.map(|r| r.0) {
+                for call in done[name].calls {
+                    let v = unit_of_fn(call)
+                    if (by_name.get(v)?).lib {
+                        let mut t = wanted.get(v) ?? map()
+                        t[call] = true
+                        wanted[v] = t
+                    }
+                }
+            }
+        }
+        // the libraries' units whose roots grew
+        let mut next: List[(Str, Option[List[Str]])] = []
+        for v in wanted.keys().sort() {
+            let roots = wanted[v].keys().sort()
+            if !done.contains(v) || done_roots[v] != roots {
+                next.push((v, Some(roots)))
+            }
+        }
+        if !next.is_empty() {
+            round = next
             continue
         }
-        let f = paths.concat(tmp, "unit{i}.c")
-        let o = paths.concat(tmp, "unit{i}.o")
-        if !self.write(f, text) {
-            return None
+        round = []
+        // the part, by every request; its calls may want more of a library
+        let mut all: Map[Str, Bool] = map()
+        for name in done.keys() {
+            for r in done[name].requests {
+                all[r] = true
+            }
         }
-        jobs.push(obj_argv(f, o))
-        made.push((o, key, entries[i], line))
+        let requests = all.keys().sort()
+        let keys = requests.map(|r| r.slice(0, r.index_of("\t") ?? r.len()))
+        if keys.is_empty() {
+            the_part = None
+            break
+        }
+        if keys == part_keys {
+            break
+        }
+        let entry = paths.concat(udir, "part-" + hash.md5_hex(("part\0" + program + "\0" + keys.join("\0") + "\0" + ctx).to_bytes()))
+        let g = match self.unit_entry(dir, entry) {
+            Some(g) => g,
+            None => {
+                // its requests are the names of the functions to keep
+                self.unit_got(part(requests)?, entry, true, decls, ctx, dir)?
+            },
+        }
+        part_keys = keys
+        for call in g.calls {
+            let v = unit_of_fn(call)
+            if (by_name.get(v)?).lib {
+                let mut t = wanted.get(v) ?? map()
+                t[call] = true
+                wanted[v] = t
+            }
+        }
+        the_part = Some(g)
+    }
+    let mut plan: List[Got] = done.keys().sort().map(|k| done[k])
+    match the_part {
+        Some(g) => plan.push(g),
+        None => {},
+    }
+    // what is not in the cache, compiled
+    let mut objs: List[Str] = []
+    let mut jobs: List[List[Str]] = []
+    let mut made: List[(Str, Str)] = []
+    let mut tls = false
+    let mut i = 0
+    for g in plan {
+        if g.tls {
+            tls = true
+        }
+        objs = objs + g.objs
+        for (text, key) in g.texts {
+            let at = paths.concat(dir, key)
+            if fs.exists(n.in_fs(at)) {
+                continue
+            }
+            i = i + 1
+            let f = paths.concat(tmp, "unit{i}.c")
+            let o = paths.concat(tmp, "unit{i}.o")
+            if !self.write(f, text) {
+                return None
+            }
+            jobs.push(obj_argv(f, o))
+            made.push((o, key))
+        }
     }
     // the runtime, compiled once
     let (tls_cflags, tls_libs) = if tls { n.openssl(exec) } else { ([], []) }
@@ -1455,7 +1646,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], make: fn(Str) -> Option[St
         if !self.write(c, rt_text) {
             return None
         }
-        jobs.push(rt_argv(c, paths.concat(tmp, "runtime.o")))
+        jobs = [rt_argv(c, paths.concat(tmp, "runtime.o"))] + jobs
     }
     if n.run_all(exec, jobs).is_err() {
         return None
@@ -1463,14 +1654,19 @@ pub fn unit_objects(self: Builder, units: List[Unit], make: fn(Str) -> Option[St
     if rt_made && !self.copy(paths.concat(tmp, "runtime.o"), rt) {
         return None
     }
-    for (o, key, entry, line) in made {
-        if !self.copy(o, paths.concat(dir, key)) || !self.write(entry, line) {
+    for (o, key) in made {
+        if !self.copy(o, paths.concat(dir, key)) {
             return None
         }
     }
-    let most = if 2 * units.len() > 1000 { 2 * units.len() } else { 1000 }
+    for g in plan {
+        if !g.texts.is_empty() && !self.write(g.entry, g.line) {
+            return None
+        }
+    }
+    let most = if 2 * objs.len() > 1000 { 2 * objs.len() } else { 1000 }
     n.prune_by(fs, dir, |x| x.ends_with(".o") && x.index_of(".") == Some(x.len() - 2), most)
-    n.prune_by(fs, udir, |x| !x.contains("."), if 4 * units.len() > 4000 { 4 * units.len() } else { 4000 })
+    n.prune_by(fs, udir, |x| !x.contains("."), if 4 * plan.len() > 4000 { 4 * plan.len() } else { 4000 })
     Some(([rt] + objs, tls_libs))
 }
 

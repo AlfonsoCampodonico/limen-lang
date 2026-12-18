@@ -152,6 +152,13 @@ pub struct Lx {
     // the other units' functions this one calls, declared from their
     // signatures alone (functions with no body)
     pub externs: List[ir.Fn],
+    // their Limen names
+    pub extern_names: List[Str],
+    // the shared part holds every generic instance and the prelude's
+    // functions: a unit calls them by name (`requests`: each one's key,
+    // function and type arguments); the shared part has them as its own
+    pub shared_part: Bool,
+    pub requests: List[(Str, Str, List[(Str, types.Ty)])],
 }
 
 // The unit a function belongs to: its module, "" for the main file's.
@@ -166,6 +173,7 @@ pub fn unit_name(name: Str) -> Str {
 // unit of a development build and `name` another unit's.
 fn mine(self: Lx, name: Str) -> Bool {
     match self.unit {
+        Some(_) if self.shared_part => self.prelude_fns.contains(name),
         Some(u) => self.prelude_fns.contains(name) || unit_name(name) == u,
         None => true,
     }
@@ -779,31 +787,56 @@ fn instance_name(mut self: Lx, base: Str, key: Str) -> Str {
     n
 }
 
+// An instance's C name in a build made of units: the function's and a
+// longer digest of its key, the same in every unit, with no number for a
+// clash (64 bits of digest make one unlikely).
+pub fn unit_instance_name(base: Str, key: Str) -> Str {
+    base + "_" + hash.md5_hex(key.to_bytes()).slice(0, 16)
+}
+
+// Function `name` declared from its signature alone (a function with no
+// body), instantiated with `targs`.
+fn stub(self: Lx, c: Str, name: Str, targs: List[(Str, types.Ty)]) -> ir.Fn {
+    let d = self.ro.fns[name]
+    let env = targs + self.ro.refined
+    let ret = match d.ret {
+        Some(te) => resolve(env, te),
+        None => TUnit,
+    }
+    let mut params: List[ir.Var] = []
+    for i in 0..<d.params.len() {
+        let p = d.params[i]
+        params.push(ir.Var { id: i + 1, name: p.name, ty: resolve(env, p.ty), by_ref: p.mutable })
+    }
+    ir.Fn { fname: c, params, captures: [], is_closure: false, borrowed: [], ret, body: [] }
+}
+
 // The C name of function `name` instantiated with `targs`, queued to be
 // lowered the first time.
 fn instance(mut self: Lx, name: Str, targs: List[(Str, types.Ty)]) -> Str {
     let key = name + "[" + targs.map(|p| show(p.1)).join(",") + "]"
+    let units = self.unit.is_some()
     match self.instances.get(key) {
         Some(c) => c,
-        None if targs.is_empty() && !self.mine(name) => {
-            // another unit's: its C name, declared from its signature
+        None if units && !self.shared_part && (!targs.is_empty() || self.prelude_fns.contains(name)) && self.ro.fns[name].foreign.is_none() => {
+            // the shared part's
+            let c = if targs.is_empty() { c_name(name) } else { unit_instance_name(c_name(name), key) }
+            self.instances[key] = c
+            self.externs.push(self.stub(c, name, targs))
+            self.requests.push((key, name, targs))
+            c
+        },
+        None if targs.is_empty() && !self.mine(name) && self.ro.fns[name].foreign.is_none() => {
+            // another unit's: its C name, declared from its signature (a
+            // foreign function is each unit's own)
             let c = c_name(name)
             self.instances[key] = c
-            let d = self.ro.fns[name]
-            let ret = match d.ret {
-                Some(te) => resolve(self.ro.refined, te),
-                None => TUnit,
-            }
-            let mut params: List[ir.Var] = []
-            for i in 0..<d.params.len() {
-                let p = d.params[i]
-                params.push(ir.Var { id: i + 1, name: p.name, ty: resolve(self.ro.refined, p.ty), by_ref: p.mutable })
-            }
-            self.externs.push(ir.Fn { fname: c, params, captures: [], is_closure: false, borrowed: [], ret, body: [] })
+            self.externs.push(self.stub(c, name, []))
+            self.extern_names.push(name)
             c
         },
         None => {
-            let c = if targs.is_empty() { c_name(name) } else { self.instance_name(c_name(name), key) }
+            let c = if targs.is_empty() { c_name(name) } else if units { unit_instance_name(c_name(name), key) } else { self.instance_name(c_name(name), key) }
             self.instances[key] = c
             self.queue.push(Job { cname: c, decl: self.ro.fns[name], targs })
             c
@@ -3059,11 +3092,26 @@ pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item]
     (p, ro)
 }
 
+// What a unit of a development build uses of the others: the functions of
+// other units it calls, declared from their signatures (`externs`, and by
+// their Limen names, `calls`), and the instances of the shared part it
+// requests (each one's key, function and type arguments).
+pub struct Uses {
+    pub externs: List[ir.Fn],
+    pub calls: List[Str],
+    pub requests: List[(Str, Str, List[(Str, types.Ty)])],
+}
+
 // The program, or with `unit` one unit of a development build: that
 // module's functions with no type parameters, and the instances and
 // prelude functions they use, with the other units' functions it calls
 // (the third result).
-pub fn lower_unit(checked_prelude: List[ast.Item], user_items: List[ast.Item], cx: env.Cx, st: env.State, tests: Bool, lines: Bool, profile: Bool, unit: Option[Str]) -> (ir.Program, Ro, List[ir.Fn]) {
+//
+// A unit of the standard library or a dependency has only its `roots` (the
+// functions other units call) and what they reach. With `part`, the
+// shared part: those instances (each one's key, function and type
+// arguments) and what they reach, every other function another unit's.
+pub fn lower_unit(checked_prelude: List[ast.Item], user_items: List[ast.Item], cx: env.Cx, st: env.State, tests: Bool, lines: Bool, profile: Bool, unit: Option[Str], roots: Option[List[Str]] = None, part: Option[List[(Str, Str, List[(Str, types.Ty)])]] = None) -> (ir.Program, Ro, Uses) {
     let mut fns: Map[Str, ast.FnDecl] = map()
     let mut structs: Map[Str, ast.StructDecl] = map()
     let mut enums: Map[Str, ast.EnumDecl] = map()
@@ -3112,7 +3160,7 @@ pub fn lower_unit(checked_prelude: List[ast.Item], user_items: List[ast.Item], c
             _ => {},
         }
     }
-    let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", used: map(), vars: 0, guards: 0, cur: new_frame([], TUnit), parents: [], pure_fns: [], unit, prelude_fns, externs: [] }
+    let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", used: map(), vars: 0, guards: 0, cur: new_frame([], TUnit), parents: [], pure_fns: [], unit, prelude_fns, externs: [], extern_names: [], shared_part: part.is_some(), requests: [] }
     let field = |p: ast.Param| match p.ty.desc {
         TyName("Fs", _) => "fs",
         TyName("Rand", _) => "rand",
@@ -3140,6 +3188,9 @@ pub fn lower_unit(checked_prelude: List[ast.Item], user_items: List[ast.Item], c
             }
         }
     }
+    for (_, name, targs) in part ?? [] {
+        let _ = lx.instance(name, targs)
+    }
     let main_decl = if tests { None } else { lx.ro.fns.get("main") }
     let mut main = ""
     if main_decl.is_some() && lx.mine("main") {
@@ -3147,10 +3198,14 @@ pub fn lower_unit(checked_prelude: List[ast.Item], user_items: List[ast.Item], c
         main = c
     }
     // a unit: each of its functions with no type parameters, as written
-    if unit.is_some() {
+    let mut root: Map[Str, Bool] = map()
+    for r in roots ?? [] {
+        root[r] = true
+    }
+    if unit.is_some() && part.is_none() {
         for i in user_items {
             match i {
-                IFn(d) if d.generics.is_empty() && d.test.is_none() && d.foreign.is_none() && lx.mine(d.name) && !lx.prelude_fns.contains(d.name) && d.name != "main" => {
+                IFn(d) if d.generics.is_empty() && d.test.is_none() && d.foreign.is_none() && (if roots.is_some() { root.contains(d.name) } else { lx.mine(d.name) && !lx.prelude_fns.contains(d.name) }) && d.name != "main" => {
                     let _ = lx.instance(d.name, [])
                 },
                 _ => {},
@@ -3194,5 +3249,148 @@ pub fn lower_unit(checked_prelude: List[ast.Item], user_items: List[ast.Item], c
         Some(d) => !d.params.is_empty(),
         None => false,
     }
-    (ir.Program { fns: lx.out, main, main_takes_root: takes_root, main_ret, tests: test_names, benches: bench_names, types: lx.ro.subst }, lx.ro, lx.externs)
+    (ir.Program { fns: lx.out, main, main_takes_root: takes_root, main_ret, tests: test_names, benches: bench_names, types: lx.ro.subst }, lx.ro, Uses { externs: lx.externs, calls: lx.extern_names, requests: lx.requests })
+}
+
+// A type as text that decode_ty reads back: the cache entry of a unit of
+// a development build keeps the type arguments of the instances it
+// requests this way, for the shared part.
+pub fn encode_ty(t: types.Ty) -> Str {
+    let name = |n: Str| "{n.len()}:" + n
+    let all = |ts: List[types.Ty]| "{ts.len()};" + ts.map(encode_ty).join("")
+    match t {
+        TInt => "i",
+        TFloat => "f",
+        TFloat32 => "g",
+        TBool => "b",
+        TStr => "s",
+        TBytes => "y",
+        TFixed(sg, n) => (if sg { "x1" } else { "x0" }) + "{n};",
+        TUnit => "u",
+        TRefined(n, b) => "r" + name(n) + encode_ty(b),
+        TList(a) => "l" + encode_ty(a),
+        TFn(ps, r) => "F" + all(ps) + encode_ty(r),
+        TNamed(n, args) => "N" + name(n) + all(args),
+        TCap(c) => "c" + name(c),
+        TGroup(a) => "G" + encode_ty(a),
+        TArray(a, n) => "A" + encode_ty(a) + encode_ty(n),
+        TSimd(a, n) => "V" + encode_ty(a) + encode_ty(n),
+        TLen(n) => "L{n};",
+        TChan(a) => "C" + encode_ty(a),
+        TAtomic => "a",
+        TShared(a) => "H" + encode_ty(a),
+        TMap(k, v) => "M" + encode_ty(k) + encode_ty(v),
+        TDyn(i, args) => "D" + name(i) + all(args),
+        TParam(n) => "P" + name(n),
+        TMut(a) => "m" + encode_ty(a),
+        TVar(n) => "v{n};",
+        TErr => "e",
+    }
+}
+
+// The number at `at` in `s`, up to its `;`, and `at` moved past it.
+fn decode_int(s: Str, mut at: Int) -> Int {
+    let rest = s.slice(at, s.len())
+    let k = rest.index_of(";") ?? 0
+    at = at + k + 1
+    rest.slice(0, k).parse_int() ?? 0
+}
+
+fn decode_name(s: Str, mut at: Int) -> Str {
+    let rest = s.slice(at, s.len())
+    let k = rest.index_of(":") ?? 0
+    let n = rest.slice(0, k).parse_int() ?? 0
+    at = at + k + 1 + n
+    rest.slice(k + 1, k + 1 + n)
+}
+
+fn decode_all(s: Str, mut at: Int) -> List[types.Ty] {
+    let mut out: List[types.Ty] = []
+    let n = decode_int(s, mut at)
+    for _ in 0..<n {
+        let t = decode_ty(s, mut at)
+        out.push(t)
+    }
+    out
+}
+
+// The type encode_ty wrote at `at` in `s`, and `at` moved past it.
+pub fn decode_ty(s: Str, mut at: Int) -> types.Ty {
+    let c = s.slice(at, at + 1)
+    at = at + 1
+    match c {
+        "i" => TInt,
+        "f" => TFloat,
+        "g" => TFloat32,
+        "b" => TBool,
+        "s" => TStr,
+        "y" => TBytes,
+        "x" => {
+            let sg = s.slice(at, at + 1) == "1"
+            at = at + 1
+            TFixed(sg, decode_int(s, mut at))
+        },
+        "u" => TUnit,
+        "r" => {
+            let n = decode_name(s, mut at)
+            TRefined(n, decode_ty(s, mut at))
+        },
+        "l" => TList(decode_ty(s, mut at)),
+        "F" => {
+            let ps = decode_all(s, mut at)
+            TFn(ps, decode_ty(s, mut at))
+        },
+        "N" => {
+            let n = decode_name(s, mut at)
+            TNamed(n, decode_all(s, mut at))
+        },
+        "c" => TCap(decode_name(s, mut at)),
+        "G" => TGroup(decode_ty(s, mut at)),
+        "A" => {
+            let a = decode_ty(s, mut at)
+            TArray(a, decode_ty(s, mut at))
+        },
+        "V" => {
+            let a = decode_ty(s, mut at)
+            TSimd(a, decode_ty(s, mut at))
+        },
+        "L" => TLen(decode_int(s, mut at)),
+        "C" => TChan(decode_ty(s, mut at)),
+        "a" => TAtomic,
+        "H" => TShared(decode_ty(s, mut at)),
+        "M" => {
+            let k = decode_ty(s, mut at)
+            TMap(k, decode_ty(s, mut at))
+        },
+        "D" => {
+            let n = decode_name(s, mut at)
+            TDyn(n, decode_all(s, mut at))
+        },
+        "P" => TParam(decode_name(s, mut at)),
+        "m" => TMut(decode_ty(s, mut at)),
+        "v" => TVar(decode_int(s, mut at)),
+        _ => TErr,
+    }
+}
+
+// A request of a unit (Uses.requests) as one line of text, and back.
+pub fn encode_request(r: (Str, Str, List[(Str, types.Ty)])) -> Str {
+    let (key, name, targs) = r
+    key + "\t" + name + "\t" + targs.map(|p| "{p.0.len()}:" + p.0 + encode_ty(p.1)).join("")
+}
+
+pub fn decode_request(line: Str) -> Option[(Str, Str, List[(Str, types.Ty)])] {
+    let parts = line.split("\t")
+    if parts.len() != 3 {
+        return None
+    }
+    let s = parts[2]
+    let mut at = 0
+    let mut targs: List[(Str, types.Ty)] = []
+    while at < s.len() {
+        let n = decode_name(s, mut at)
+        let t = decode_ty(s, mut at)
+        targs.push((n, t))
+    }
+    Some((parts[0], parts[1], targs))
 }
