@@ -52,6 +52,7 @@ use pure
 use registry
 use rename
 use scaffold
+use schemagen
 use sources
 use stamp
 use typecheck
@@ -71,6 +72,7 @@ usage:
   limen fmt FILE... [--write | --check] [--pub-fields]
   limen lint FILE... [--fix] [--all] [--json]  (what the checker does not ask for: unused names and results, a `match` that `?` says)
   limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]
+  limen gen SCHEMA [-o OUT] [--version V]  (Limen types from a CustomResourceDefinition or an OpenAPI description)
   limen new DIR [--web]    (a project to start from; --web, a small website in the Limen design)
   limen lsp                (language server on stdin/stdout)
   limen mcp                (MCP server for coding agents, on stdin/stdout)
@@ -310,6 +312,37 @@ fn main(root: Root) -> Int {
                 return die_usage(err, "doc needs a FILE, a standard library module name, or --std")
             }
             doc_cmd(cx, srcs, all, html, target)
+        },
+        ["gen", ..rest] => {
+            let mut schema: Option[Str] = None
+            let mut target: Option[Str] = None
+            let mut version: Option[Str] = None
+            let mut i = 0
+            while i < rest.len() {
+                let a = rest[i]
+                if a == "-o" || a == "--version" {
+                    if i + 1 >= rest.len() {
+                        return die_usage(err, a + " needs a value")
+                    }
+                    if a == "-o" {
+                        target = Some(rest[i + 1])
+                    } else {
+                        version = Some(rest[i + 1])
+                    }
+                    i = i + 1
+                } else if a.len() > 1 && a.starts_with("-") {
+                    return die_usage(err, "unknown gen option " + a)
+                } else if schema.is_some() {
+                    return die_usage(err, "gen takes one SCHEMA")
+                } else {
+                    schema = Some(a)
+                }
+                i = i + 1
+            }
+            match schema {
+                Some(f) => gen_cmd(cx, f, target, version),
+                None => die_usage(err, "gen needs a SCHEMA: a CustomResourceDefinition or an OpenAPI description, in YAML or JSON"),
+            }
         },
         [] | ["-h"] | ["--help"] | ["help"] => {
             cx.out.write(usage())
@@ -1319,6 +1352,38 @@ fn doc_cmd(cx: Ctx, srcs: List[Str], all: Bool, html: Bool, target: Option[Str])
 }
 
 // A file's text, or why it cannot be read as OCaml's Sys_error says it.
+// `gen`: the types of a schema (selfhost/schemagen.lmn), on stdout or in
+// the file -o names.
+fn gen_cmd(cx: Ctx, file: Str, target: Option[Str], version: Option[Str]) -> Int {
+    let text = match read_source(cx.fs, cx.place.locate(file), file) {
+        Ok(s) => s,
+        Err(m) => {
+            cx.err.print("limen: " + m)
+            return 2
+        },
+    }
+    let out = match schemagen.generate(text, schemagen.Opts { file, version }) {
+        Ok(o) => o,
+        Err(m) => {
+            cx.err.print("limen: " + m)
+            return 1
+        },
+    }
+    match target {
+        None => {
+            cx.out.write(out)
+            0
+        },
+        Some(t) => match cx.fs.write(cx.place.locate(t), out) {
+            Ok(_) => 0,
+            Err(_) => {
+                cx.err.print("limen: {t}: Permission denied")
+                2
+            },
+        },
+    }
+}
+
 fn read_source(fs: Fs, path: Str, file: Str) -> Result[Str, Str] {
     if fs.is_dir(path) {
         return Err("Is a directory")

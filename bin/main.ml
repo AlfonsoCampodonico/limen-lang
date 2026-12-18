@@ -15,6 +15,7 @@ usage:
   limen fmt FILE... [--write | --check] [--pub-fields]
   limen lint FILE... [--fix] [--all] [--json]  (what the checker does not ask for: unused names and results, a `match` that `?` says)
   limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]
+  limen gen SCHEMA [-o OUT] [--version V]  (Limen types from a CustomResourceDefinition or an OpenAPI description)
   limen new DIR [--web]    (a project to start from; --web, a small website in the Limen design)
   limen lsp                (language server on stdin/stdout)
   limen mcp                (MCP server for coding agents, on stdin/stdout)
@@ -759,6 +760,7 @@ let () =
     Lsp.serve ~linter:lsp_linter ()
   | "eval" :: _ as args -> routed args (fun () -> die_usage "eval needs the compiler written in Limen")
   | "lint" :: _ as args -> routed args (fun () -> die_usage "lint needs the compiler written in Limen")
+  | "gen" :: _ as args -> routed args (fun () -> die_usage "gen needs the compiler written in Limen")
   | ("update" | "remove" | "deps") :: _ as args ->
       routed args (fun () -> die_usage (List.hd args ^ " needs the compiler written in Limen"))
   | [ "mcp" ] as args -> routed args Mcp.serve

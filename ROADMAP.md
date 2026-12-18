@@ -645,7 +645,15 @@ of it breaks code, so it can land in a 1.x.
   CustomResourceDefinition or an OpenAPI description, as the `k8s`
   package was generated from Kubernetes's. An operator's own resources
   get the same typed objects as the built-in ones, and an HTTP API its
-  client.
+  client. Done for the types: `limen gen SCHEMA [-o OUT] [--version V]`
+  (SPEC.md section 17) writes a file to keep with the program, with a
+  struct, constructor, `path()` and list type per custom resource, a type
+  per OpenAPI 3 or Swagger 2 schema, `k8s.IntOrString` for
+  int-or-string, `Map[Str, T]` for `additionalProperties`, an enum with
+  `@encode` and `@decode` for a `oneOf` of scalars, and `json.Value` for
+  the rest. Next: an HTTP API's client from its paths, and `minimum` and
+  `maximum` as refinement types (`Int where 1..=10`) once those land;
+  today they are comments.
 - Evaluation at compile time. Today only `embed` runs at compile time,
   and pure calls on constants are not evaluated (SPEC.md section 14).
   Zig's `comptime` and C++'s `constexpr` build lookup tables and check
