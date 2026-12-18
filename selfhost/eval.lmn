@@ -394,7 +394,7 @@ fn stmt(mut self: Ev, mut env: Map[Int, eval_value.Value], s: ir.Stmt) -> Flow {
                 MPush(x) => LPush(atom(env, x)),
                 MPut(k, x) => LPut(atom(env, k), atom(env, x)),
                 MRemove(k) => LRemove(atom(env, k)),
-                MBytes(n, xs, _) => LBytes(n, atoms(env, xs)),
+                MBytes(n, xs, _) => LBytes(n, bytes_args(env, n, xs)),
                 MTruncate(k, _) => LTruncate(eval_value.int_of(atom(env, k))),
             }
             match self.place(env, v, steps) {
@@ -413,7 +413,7 @@ fn stmt(mut self: Ev, mut env: Map[Int, eval_value.Value], s: ir.Stmt) -> Flow {
                         },
                         MBytes(n, xs, sp) => {
                             let fault = match self.get(env, env[v.id], steps) {
-                                Ok(cur) => eval_prims.bytes_fault(eval_value.bytes_of(cur), n, atoms(env, xs)),
+                                Ok(cur) => eval_prims.bytes_fault(eval_value.bytes_of(cur), n, bytes_args(env, n, xs)),
                                 Err(_) => None,
                             }
                             match fault {
@@ -458,6 +458,16 @@ fn atom(env: Map[Int, eval_value.Value], a: ir.Atom) -> eval_value.Value {
         ABool(b) => VBool(b),
         AUnit => VUnit,
         AStr(s) => VText(s),
+    }
+}
+
+// A change to Bytes's arguments: `put_simd`'s `Simd` as the bytes it
+// writes, little-endian, as natively.
+fn bytes_args(env: Map[Int, eval_value.Value], n: Str, xs: List[ir.Atom]) -> List[eval_value.Value] {
+    let vs = atoms(env, xs)
+    match (n, ir.atom_ty(xs[xs.len() - 1])) {
+        ("put_simd", TSimd(l, _)) => [vs[0], VBytes(eval_prims.simd_bytes(l, eval_value.list_of(vs[1])))],
+        _ => vs,
     }
 }
 
@@ -1083,7 +1093,7 @@ fn cell(self: Ev, r: eval_value.Value) -> (Int, eval_value.Value) {
 
 fn prim(mut self: Ev, name: Str, rt: types.Ty, t: types.Ty, args: List[eval_value.Value], sp: ast.Span) -> Result[eval_value.Value, Flow] {
     match (name, rt) {
-        ("simd_splat", TSimd(_, n)) => {
+        ("simd_splat", TSimd(_, TLen(n))) => {
             let mut xs: List[eval_value.Value] = []
             for _ in 0..<n {
                 xs.push(args[0])
@@ -1093,7 +1103,7 @@ fn prim(mut self: Ev, name: Str, rt: types.Ty, t: types.Ty, args: List[eval_valu
         ("simd_from_array", _) | ("simd_to_array", _) => {
             return Ok(args[0])
         },
-        ("simd_len", TSimd(_, n)) => {
+        ("simd_len", TSimd(_, TLen(n))) => {
             return Ok(VInt(n))
         },
         ("simd_bitnot", TSimd(l, _)) => {
@@ -1187,6 +1197,45 @@ fn prim(mut self: Ev, name: Str, rt: types.Ty, t: types.Ty, args: List[eval_valu
                 out.push(if eval_value.bool_of(m) { xs[i] } else { ys[i] })
             }
             return Ok(VList(out))
+        },
+        // `simd(b, at)`: lanes little-endian from Bytes
+        ("simd_load_bytes", TSimd(l, TLen(n))) => {
+            let b = eval_value.bytes_of(args[0])
+            let at = eval_value.int_of(args[1])
+            let size = n * eval_prims.lane_size(l)
+            if at < 0 || at > b.len() - size {
+                return Err(self.panic_at("{size} bytes at offset {at} are out of range for bytes of length {b.len()}", sp))
+            }
+            return Ok(eval_prims.simd_of_bytes(l, n, b, at))
+        },
+        ("simd_load_list", TSimd(_, TLen(n))) => {
+            let xs = eval_value.list_of(args[0])
+            let at = eval_value.int_of(args[1])
+            if at < 0 || at > xs.len() - n {
+                return Err(self.panic_at("{n} items at offset {at} are out of range for a list of length {xs.len()}", sp))
+            }
+            return Ok(VList(xs.skip(at).take(n)))
+        },
+        ("simd_shuffle" | "simd_shuffle_with", TSimd(_, TLen(n))) => {
+            let two = name == "simd_shuffle_with"
+            let from = if two { eval_value.list_of(args[0]) + eval_value.list_of(args[1]) } else { eval_value.list_of(args[0]) }
+            let mut out: List[eval_value.Value] = []
+            for k in eval_value.list_of(args[if two { 2 } else { 1 }]) {
+                let k = eval_value.int_of(k)
+                if k < 0 || k >= from.len() {
+                    let msg = if two { "lane {k} is out of range for two Simds of {n} lanes" } else { "lane {k} is out of range for a Simd of {n} lanes" }
+                    return Err(self.panic_at(msg, sp))
+                }
+                out.push(from[k])
+            }
+            return Ok(VList(out))
+        },
+        (_, TSimd(l, _)) if name.starts_with("simd_to_") => {
+            let u = match t {
+                TSimd(u, _) => u,
+                _ => l,
+            }
+            return Ok(VList(eval_value.list_of(args[0]).map(|x| eval_prims.convert_lane(l, u, x))))
         },
         _ => {},
     }

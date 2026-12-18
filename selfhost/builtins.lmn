@@ -40,7 +40,7 @@ pub fn is_bytes_read(n: Str) -> Bool {
 
 // The methods of Bytes that change it in place, as `push` changes a list.
 pub fn bytes_mutators() -> List[Str] {
-    ["push", "push_all", "truncate", "clear", "reserve"] + bytes_fixed().map(|f| "put_" + f.0)
+    ["push", "push_all", "truncate", "clear", "reserve", "put_simd"] + bytes_fixed().map(|f| "put_" + f.0)
 }
 
 // Whether built-in method `name` of a value of type `t` changes its
@@ -57,6 +57,22 @@ pub fn mutator(name: Str, t: types.Ty) -> Bool {
 // The built-in methods of `t` (its outermost part known). `u` is a new
 // type variable, for the methods whose result type is still to be found
 // (`xs.map(f)`, `xs.fold(init, f)`).
+// The conversions of a `Simd`'s number lanes, by method name.
+pub fn simd_conversions() -> List[(Str, types.Ty)] {
+    [("to_int", TInt), ("to_int8", TFixed(true, 8)), ("to_int16", TFixed(true, 16)), ("to_int32", TFixed(true, 32)), ("to_uint8", TFixed(false, 8)), ("to_uint16", TFixed(false, 16)), ("to_uint32", TFixed(false, 32)), ("to_uint64", TFixed(false, 64)), ("to_float", TFloat), ("to_float32", TFloat32)]
+}
+
+pub fn simd_conversion(name: Str) -> Option[types.Ty] {
+    simd_conversions().find(|c| c.0 == name).map(|c| c.1)
+}
+
+// `v.shuffle(idx)`: lane i is v's lane idx[i], so the result has as many
+// lanes as idx has items; `a.shuffle_with(b, idx)` picks from a's lanes
+// then b's. The call checks the result's lanes.
+fn simd_shuffles(t: types.Ty, lane: types.Ty, u: types.Ty) -> List[Method] {
+    [m("shuffle", [TArray(TInt, u)], TSimd(lane, u)), m("shuffle_with", [t, TArray(TInt, u)], TSimd(lane, u))]
+}
+
 pub fn methods(t: types.Ty, u: types.Ty) -> List[Method] {
     let io = types.io_err()
     match t {
@@ -103,6 +119,8 @@ pub fn methods(t: types.Ty, u: types.Ty) -> List[Method] {
                 ms.push(m(f.0, [TInt], f.1))
                 ms.push(m("put_" + f.0, [TInt, f.1], TUnit))
             }
+            // `b.put_simd(at, v)`: the call checks that v is a `Simd`
+            ms.push(m("put_simd", [TInt, u], TUnit))
             ms
         },
         TInt => [
@@ -180,15 +198,17 @@ pub fn methods(t: types.Ty, u: types.Ty) -> List[Method] {
             let mask = TSimd(TBool, n)
             // `mask.choose(a, b)`: a's lane where the mask is true, else
             // b's; the call checks that a and b have the mask's lanes
-            [m("len", [], TInt), m("to_array", [], TArray(TBool, TLen(n))), m("any", [], TBool), m("all", [], TBool), m("count", [], TInt), m("not", [], mask), m("eq", [mask], mask), m("ne", [mask], mask), m("choose", [u, u], u)]
+            [m("len", [], TInt), m("to_array", [], TArray(TBool, n)), m("any", [], TBool), m("all", [], TBool), m("count", [], TInt), m("not", [], mask), m("eq", [mask], mask), m("ne", [mask], mask), m("choose", [u, u], u)] + simd_shuffles(t, TBool, u)
         },
         TSimd(a, n) => {
             let mask = TSimd(TBool, n)
-            let ms = [m("len", [], TInt), m("to_array", [], TArray(a, TLen(n))), m("eq", [t], mask), m("ne", [t], mask), m("lt", [t], mask), m("le", [t], mask), m("gt", [t], mask), m("ge", [t], mask), m("min", [t], t), m("max", [t], t), m("sum", [], a), m("min_lane", [], a), m("max_lane", [], a)]
-            match a {
+            let ms = [m("len", [], TInt), m("to_array", [], TArray(a, n)), m("eq", [t], mask), m("ne", [t], mask), m("lt", [t], mask), m("le", [t], mask), m("gt", [t], mask), m("ge", [t], mask), m("min", [t], t), m("max", [t], t), m("sum", [], a), m("min_lane", [], a), m("max_lane", [], a)]
+            let ms = match a {
                 TFloat | TFloat32 => ms + [m("sqrt", [], t)],
                 _ => ms,
             }
+            // lane by lane, each lane what the scalar conversion gives it
+            ms + simd_shuffles(t, a, u) + simd_conversions().flat_map(|c| if c.1 == a { [] } else { [m(c.0, [], TSimd(c.1, n))] })
         },
         TNamed("Option", [a]) => [m("is_some", [], TBool), m("is_none", [], TBool), m("map", [TFn([a], u)], types.opt(u))],
         TNamed("IoError", []) => [m("message", [], TStr)],
@@ -273,7 +293,7 @@ pub fn shape(t: types.Ty) -> Option[(Str, types.Ty, List[(Str, types.Ty)])] {
         TList(a) => Some(("List", TList(p0), [("#0", a)])),
         TMap(k, v) => Some(("Map", TMap(p0, p1), [("#0", k), ("#1", v)])),
         TArray(a, n) => Some(("Array", TArray(p0, p1), [("#0", a), ("#1", n)])),
-        TSimd(a, n) => Some(("Simd {lane_key(a)} {n}", t, [])),
+        TSimd(a, n) => Some(("Simd {lane_key(a)}", TSimd(a, p1), [("#1", n)])),
         TNamed("Option", [a]) => Some(("Option", types.opt(p0), [("#0", a)])),
         TNamed("Result", [a, e]) => Some(("Result", types.res(p0, p1), [("#0", a), ("#1", e)])),
         TChan(a) => Some(("Chan", TChan(p0), [("#0", a)])),

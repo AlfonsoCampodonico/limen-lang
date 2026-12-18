@@ -123,7 +123,7 @@ and lacking_fields ?(seen = []) t (s : struct_decl) sp =
 (* The shape module's function for a type without parts, and for one whose
    parts are its type arguments. *)
 let shape_plain =
-  [ ("Int", "int"); ("Int64", "int"); ("Float", "float"); ("Bool", "bool"); ("Str", "str"); ("Bytes", "bytes"); ("Int8", "int8"); ("Int16", "int16");
+  [ ("Int", "int"); ("Int64", "int"); ("Float", "float"); ("Float32", "float32"); ("Bool", "bool"); ("Str", "str"); ("Bytes", "bytes"); ("Int8", "int8"); ("Int16", "int16");
     ("Int32", "int32"); ("UInt8", "uint8"); ("UInt16", "uint16"); ("UInt32", "uint32"); ("UInt64", "uint64") ]
 
 let shape_made = [ ("List", (1, "list")); ("Option", (1, "option")); ("Map", (2, "map_of")); ("Result", (2, "result")) ]
@@ -209,6 +209,9 @@ let rec shape_of ?(seen = []) ?path t ~q ~params sp (ty : ty_expr) : (expr, lack
   match ty.tdesc with
   | TyName (n, []) when List.mem_assoc n params -> Ok (ex (EVar (List.assoc n params)))
   | TyName (n, []) when List.mem_assoc n shape_plain -> Ok (call (q ^ "." ^ List.assoc n shape_plain) [])
+  (* a `Simd`: its lane type's function, for every number of lanes *)
+  | TyName ("Simd", [ { tdesc = TyName (l, []); _ }; _ ]) when List.mem_assoc l shape_plain && l <> "Str" && l <> "Bytes" ->
+    Ok (call (q ^ ".simd_" ^ List.assoc l shape_plain) [])
   | TyName (n, args) when (match List.assoc_opt n shape_made with Some (k, _) -> k = List.length args | None -> false) ->
     Result.map (call (q ^ "." ^ snd (List.assoc n shape_made))) (all args)
   | TyName (n, args) when is_tuple_name n && List.length args >= 2 && List.length args <= 4 ->

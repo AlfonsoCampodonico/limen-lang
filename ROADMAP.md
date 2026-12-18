@@ -733,9 +733,11 @@ of it breaks code, so it can land in a 1.x.
   Zig's `@Vector` does, for hashing, parsing and compression. Done:
   `Simd[T, N]` with the operators lane by lane, masks, `choose` and
   reductions, and a `Float32` type for its lanes (SPEC.md sections 3, 5
-  and 11). Still to come: loads from and stores to `Bytes` and lists,
-  shuffles, conversions between lane types, a length generic over `N`,
-  and `Float32` and `Simd` in `@derive(shape)` and so in the codecs.
+  and 11), loads with `simd(src, at)` from `Bytes` and lists, stores
+  with `b.put_simd(at, v)`, `shuffle` and `shuffle_with`, conversions
+  between lane types, a length generic over `N`, and `Float32` and
+  `Simd` in `@derive(shape)`. Still to come: stores into lists, and
+  `Float32` and `Simd` in the json, yaml and toml codecs.
 - Builds without the runtime: no heap, no fibers and no poller, for
   microcontrollers, with volatile reads and writes of device registers
   and inline assembly. Rust's `no_std` is the model. Last, because it

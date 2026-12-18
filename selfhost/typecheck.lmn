@@ -388,7 +388,7 @@ fn params_in(st: env.State, acc: List[Str], t: types.Ty) -> List[Str] {
     match st.subst.repr(t) {
         TParam(g) => if acc.contains(g) { acc } else { acc + [g] },
         TList(a) | TChan(a) | TGroup(a) => params_in(st, acc, a),
-        TArray(a, n) => params_in(st, params_in(st, acc, a), n),
+        TArray(a, n) | TSimd(a, n) => params_in(st, params_in(st, acc, a), n),
         TMap(k, v) => params_in(st, params_in(st, acc, k), v),
         TFn(ps, r) => {
             let mut acc = acc
@@ -976,6 +976,7 @@ fn fields_and_variants(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: 
         match i {
             IType(a) => {
                 st.kinds = map()
+                st.lanes = map()
                 let genv = generic_env(a.generics)
                 match a.body.desc {
                     // another name for an interface with its arguments, used
@@ -992,6 +993,7 @@ fn fields_and_variants(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: 
             },
             IStruct(s) if registered_struct(cx, s) => {
                 st.kinds = map()
+                st.lanes = map()
                 if s.foreign.is_some() {
                     match ffi.struct_fields(s) {
                         Err(es) => {
@@ -1052,6 +1054,7 @@ fn fields_and_variants(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: 
             },
             IEnum(e) if registered_enum(cx, e) => {
                 st.kinds = map()
+                st.lanes = map()
                 let genv = generic_env(e.generics)
                 let mut vs: List[(Str, List[types.Ty])] = []
                 for v in e.variants {
@@ -1326,6 +1329,7 @@ fn signatures(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[ast.
             },
         }
         st.kinds = map()
+        st.lanes = map()
         let genv = generic_env(d.generics)
         let mut ps: List[types.Ty] = []
         let mut ret = TUnit
@@ -1396,6 +1400,9 @@ fn signatures(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[ast.
         let all = merge_bounds(declared, implied_bounds(cx, st, d.generics, ps))
         cx.fn_cur_bounds[d.name] = all
         cx.fn_kinds[d.name] = st.kinds.entries()
+        if st.lanes.len() > 0 {
+            cx.fn_lanes[d.name] = st.lanes.entries().sort_by(|x| x.0)
+        }
         take_pending(mut st, mut ds, all)
         st.check_stored(cx)
         // a clash with a built-in method written in Limen is reported by check_self
@@ -1657,9 +1664,15 @@ fn gen_yields_expr(d: Bool, e: ast.Expr, mut acc: List[(ast.Span, Bool)]) {
 fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.Sig) {
     st.bounds = cx.fn_cur_bounds.get(d.name) ?? []
     st.kinds = map()
+    st.lanes = map()
     for (g, k) in cx.fn_kinds.get(d.name) ?? [] {
         st.kinds[g] = k
     }
+    for (g, b) in cx.fn_lanes.get(d.name) ?? [] {
+        st.lanes[g] = b
+    }
+    st.lanes_frozen = true
+    st.lanes_pending = []
     st.pending = []
     st.to_infer = []
     st.map_keys = []
@@ -1808,6 +1821,7 @@ fn out_of_fn(mut st: env.State) {
     st.fn_refs[st.cur_fn] = st.refs_here.reverse()
     st.cb_params = []
     st.cur_fn = ""
+    st.lanes_frozen = false
 }
 
 // The checks left for when the function's types are known: the key types
@@ -1835,6 +1849,27 @@ fn check_pending(cx: env.Cx, mut st: env.State, mut ds: Decls) {
         }
     }
     st.map_keys = []
+    // calls of functions generic over a `Simd`'s lanes: the lanes passed fit
+    for (sp, t, b, fname, g) in st.lanes_pending.reverse() {
+        let s = if b == 1 { "" } else { "s" }
+        let shown = "`{fname}` makes `Simd`s of `{g}` lanes up to {b} byte{s} each"
+        match st.subst.repr(t) {
+            TLen(n) if !env.simd_counts().contains(n) => {
+                st.report(diag.error("E0201", sp, "`{g}` is a number of `Simd` lanes in `{fname}`, and {n} is not 2, 4, 8, 16, 32 or 64"))
+            },
+            TLen(n) if n * b > 64 => {
+                st.report(diag.error("E0201", sp, "{shown}, and {n} of them are {n * b} bytes, more than 64"))
+            },
+            TParam(h) => match st.lanes.get(h) {
+                Some(b2) if b2 >= b => {},
+                _ => {
+                    st.report(diag.error("E0201", sp, "{shown}, and `{h}` could be too many for that").note("give this function's signature a `Simd` of `{h}` lanes of {b} byte{s}, so that its calls check it"))
+                },
+            },
+            _ => {},
+        }
+    }
+    st.lanes_pending = []
     for (sp, t, name) in st.compared.reverse() {
         checker.refuse_compare(mut st, sp, name, t)
     }

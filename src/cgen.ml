@@ -80,6 +80,22 @@ let simd_name l n =
   let lane = match l with TInt -> "i64" | TFloat -> "f64" | TFloat32 -> "f32" | TBool -> "b8" | TFixed (s, b) -> sprintf "%s%d" (if s then "i" else "u") b | _ -> "x" in
   sprintf "S_%sx%d" lane n
 
+let simd_lane_size l = match l with TInt | TFloat -> 8 | TFloat32 -> 4 | TFixed (_, b) -> b / 8 | _ -> 1
+
+(* A number lane [x] of type [l] as type [u]: what the scalar conversion
+   gives (a float to a fixed-size integer goes through `to_int()`). *)
+let lane_conversion l u x =
+  let fixed s b = sprintf "%sint%d_t" (if s then "" else "u") b in
+  match (u, l) with
+  | TFloat32, _ -> sprintf "(float)%s" x
+  | TFloat, TFixed (false, _) -> sprintf "w_u2f(%s)" x
+  | TFloat, _ -> sprintf "(double)%s" x
+  | TInt, (TFloat | TFloat32) -> sprintf "w_f2i((double)%s)" x
+  | TInt, _ -> sprintf "(int64_t)(%s)" x
+  | TFixed (s, b), (TFloat | TFloat32) -> sprintf "(%s)(w_f2i((double)%s))" (fixed s b) x
+  | TFixed (s, b), _ -> sprintf "(%s)(%s)" (fixed s b) x
+  | _ -> x
+
 let simd_lane_ctype l = match l with TInt -> "int64_t" | TFloat -> "double" | TFloat32 -> "float" | TBool -> "int8_t" | TFixed (s, b) -> sprintf "%sint%d_t" (if s then "" else "u") b | _ -> "int64_t"
 
 let rec cname c t =
@@ -92,7 +108,7 @@ let rec cname c t =
   | TStr -> "Str"
   | TBytes -> "Bytes"
   | TFixed _ -> show t
-  | TSimd (l, n) ->
+  | TSimd (l, TLen n) ->
     if not (List.mem t c.simds) then c.simds <- c.simds @ [ t ];
     simd_name l n
   | TFn (ps, r) ->
@@ -251,8 +267,8 @@ let walk c root rty steps =
         match t with
         | TList el -> (sprintf "(*%s_at(%s, %s, %s))" (cname c t) e (atom c i) (where sp), el)
         | TArray (el, TLen n) -> (sprintf "(%s).a[w_idx(%s, %d, %s)]" e (atom c i) n (where sp), el)
-        | TSimd (TBool, n) -> (sprintf "((%s)[w_idx(%s, %d, %s)] != 0)" e (atom c i) n (where sp), TBool)
-        | TSimd (el, n) -> (sprintf "(%s)[w_idx(%s, %d, %s)]" e (atom c i) n (where sp), el)
+        | TSimd (TBool, TLen n) -> (sprintf "((%s)[w_idx(%s, %d, %s)] != 0)" e (atom c i) n (where sp), TBool)
+        | TSimd (el, TLen n) -> (sprintf "(%s)[w_idx(%s, %d, %s)]" e (atom c i) n (where sp), el)
         | _ -> failwith "walk index")
       | I.PIndexU i -> (
         match t with
@@ -394,7 +410,7 @@ let rec binop c op t a b sp =
     let o = match op with Add -> "+" | Sub -> "-" | Mul -> "*" | BitAnd -> "&" | BitOr -> "|" | _ -> "^" in
     sprintf "(%s %s %s)" a o b
   | TSimd ((TFloat | TFloat32), _), Div -> sprintf "(%s / %s)" a b
-  | TSimd (l, n), (Div | Mod | Shl | Shr) ->
+  | TSimd (l, TLen n), (Div | Mod | Shl | Shr) ->
     sprintf "({ %s r_; for (int i_ = 0; i_ < %d; i_++) r_[i_] = %s; r_; })" (cname c t) n
       (binop c op l (sprintf "(%s)[i_]" a) (sprintf "(%s)[i_]" b) sp)
   | (TStr | TBytes), Add -> sprintf "Str_concat(%s, %s)" a b
@@ -1046,33 +1062,52 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
     let lane x l = match l with TBool -> sprintf "((%s)[i_] != 0)" x | _ -> sprintf "(%s)[i_]" x in
     match (name, rt) with
     | ("list_len" | "array_len"), TArray (_, TLen n) -> set (string_of_int n)
-    | "simd_splat", TSimd (_, n) -> set (sprintf "((%s){ %s })" (cname c rt) (String.concat ", " (List.init n (fun _ -> arg 0))))
-    | "simd_from_array", TSimd (_, n) -> lanes rt n (sprintf "(%s).a[i_]" (arg 0))
-    | "simd_len", TSimd (_, n) -> set (string_of_int n)
-    | "simd_to_array", TSimd (l, n) ->
+    | "simd_splat", TSimd (_, TLen n) -> set (sprintf "((%s){ %s })" (cname c rt) (String.concat ", " (List.init n (fun _ -> arg 0))))
+    | "simd_from_array", TSimd (_, TLen n) -> lanes rt n (sprintf "(%s).a[i_]" (arg 0))
+    | "simd_len", TSimd (_, TLen n) -> set (string_of_int n)
+    | "simd_to_array", TSimd (l, TLen n) ->
       line "{";
       line (sprintf "  %s r_;" (ctype c t));
       line (sprintf "  for (int i_ = 0; i_ < %d; i_++) r_.a[i_] = %s;" n (lane (arg 0) l));
       line (sprintf "  %s = r_;" dst);
       line "}"
     | "simd_bitnot", TSimd _ -> set (sprintf "(~%s)" (arg 0))
-    | ("simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge"), TSimd (_, n) ->
+    | ("simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge"), TSimd (_, TLen n) ->
       let o = match name with "simd_eq" -> "==" | "simd_ne" -> "!=" | "simd_lt" -> "<" | "simd_le" -> "<=" | "simd_gt" -> ">" | _ -> ">=" in
-      lanes (TSimd (TBool, n)) n (sprintf "((%s)[i_] %s (%s)[i_])" (arg 0) o (arg 1))
-    | "simd_min", TSimd (_, n) -> lanes rt n (sprintf "((%s)[i_] < (%s)[i_] ? (%s)[i_] : (%s)[i_])" (arg 1) (arg 0) (arg 1) (arg 0))
-    | "simd_max", TSimd (_, n) -> lanes rt n (sprintf "((%s)[i_] > (%s)[i_] ? (%s)[i_] : (%s)[i_])" (arg 1) (arg 0) (arg 1) (arg 0))
-    | "simd_sqrt", TSimd (l, n) -> lanes rt n (sprintf "%s((%s)[i_])" (if l = TFloat32 then "sqrtf" else "sqrt") (arg 0))
-    | "simd_sum", TSimd (l, n) ->
+      lanes (TSimd (TBool, TLen n)) n (sprintf "((%s)[i_] %s (%s)[i_])" (arg 0) o (arg 1))
+    | "simd_min", TSimd (_, TLen n) -> lanes rt n (sprintf "((%s)[i_] < (%s)[i_] ? (%s)[i_] : (%s)[i_])" (arg 1) (arg 0) (arg 1) (arg 0))
+    | "simd_max", TSimd (_, TLen n) -> lanes rt n (sprintf "((%s)[i_] > (%s)[i_] ? (%s)[i_] : (%s)[i_])" (arg 1) (arg 0) (arg 1) (arg 0))
+    | "simd_sqrt", TSimd (l, TLen n) -> lanes rt n (sprintf "%s((%s)[i_])" (if l = TFloat32 then "sqrtf" else "sqrt") (arg 0))
+    | "simd_sum", TSimd (l, TLen n) ->
       (* lane 0 first, then each in order, with the scalar `+` *)
       set (sprintf "({ %s s_ = 0; for (int i_ = 0; i_ < %d; i_++) s_ = %s; s_; })" (ctype c l) n (binop c Ast.Add l "s_" (sprintf "(%s)[i_]" (arg 0)) sp))
-    | ("simd_min_lane" | "simd_max_lane"), TSimd (l, n) ->
+    | ("simd_min_lane" | "simd_max_lane"), TSimd (l, TLen n) ->
       let o = if name = "simd_min_lane" then "<" else ">" in
       set (sprintf "({ %s m_ = (%s)[0]; for (int i_ = 1; i_ < %d; i_++) if ((%s)[i_] %s m_) m_ = (%s)[i_]; m_; })" (ctype c l) (arg 0) n (arg 0) o (arg 0))
-    | "simd_any", TSimd (_, n) -> set (sprintf "({ bool f_ = false; for (int i_ = 0; i_ < %d; i_++) f_ |= (%s)[i_] != 0; f_; })" n (arg 0))
-    | "simd_all", TSimd (_, n) -> set (sprintf "({ bool f_ = true; for (int i_ = 0; i_ < %d; i_++) f_ &= (%s)[i_] != 0; f_; })" n (arg 0))
-    | "simd_count", TSimd (_, n) -> set (sprintf "({ int64_t k_ = 0; for (int i_ = 0; i_ < %d; i_++) k_ += (%s)[i_] != 0; k_; })" n (arg 0))
+    | "simd_any", TSimd (_, TLen n) -> set (sprintf "({ bool f_ = false; for (int i_ = 0; i_ < %d; i_++) f_ |= (%s)[i_] != 0; f_; })" n (arg 0))
+    | "simd_all", TSimd (_, TLen n) -> set (sprintf "({ bool f_ = true; for (int i_ = 0; i_ < %d; i_++) f_ &= (%s)[i_] != 0; f_; })" n (arg 0))
+    | "simd_count", TSimd (_, TLen n) -> set (sprintf "({ int64_t k_ = 0; for (int i_ = 0; i_ < %d; i_++) k_ += (%s)[i_] != 0; k_; })" n (arg 0))
     | "simd_not", TSimd _ -> set (sprintf "(%s ^ 1)" (arg 0))
-    | "simd_choose", TSimd (_, n) -> lanes t n (sprintf "((%s)[i_] ? (%s)[i_] : (%s)[i_])" (arg 0) (arg 1) (arg 2))
+    | "simd_choose", TSimd (_, TLen n) -> lanes t n (sprintf "((%s)[i_] ? (%s)[i_] : (%s)[i_])" (arg 0) (arg 1) (arg 2))
+    | "simd_load_bytes", TSimd (TBool, TLen n) ->
+      set (sprintf "({ const unsigned char *q_ = w_simd_rd(%s, %s, %d, %s); %s r_; for (int i_ = 0; i_ < %d; i_++) r_[i_] = q_[i_] != 0; r_; })"
+             (arg 0) (arg 1) n (where sp) (cname c rt) n)
+    | "simd_load_bytes", TSimd (l, TLen n) ->
+      let size = n * simd_lane_size l in
+      set (sprintf "({ %s r_; memcpy(&r_, w_simd_rd(%s, %s, %d, %s), %d); r_; })" (cname c rt) (arg 0) (arg 1) size (where sp) size)
+    | "simd_load_list", TSimd (_, TLen n) ->
+      set (sprintf "({ int64_t a_ = %s; if (a_ < 0 || a_ > (%s)->len - %d) w_panic_list_span(a_, %d, (%s)->len, %s); %s r_; for (int i_ = 0; i_ < %d; i_++) r_[i_] = (%s)->data[a_ + i_]; r_; })"
+             (arg 1) (arg 0) n n (arg 0) (where sp) (cname c rt) n (arg 0))
+    | ("simd_shuffle" | "simd_shuffle_with"), TSimd (_, TLen n) ->
+      let m = match t with TSimd (_, TLen m) -> m | _ -> n in
+      let two = name = "simd_shuffle_with" in
+      let idx = arg (if two then 2 else 1) in
+      let pick = if two then sprintf "(k_ < %d ? (%s)[k_] : (%s)[k_ - %d])" n (arg 0) (arg 1) n else sprintf "(%s)[k_]" (arg 0) in
+      set (sprintf "({ %s r_; for (int i_ = 0; i_ < %d; i_++) { int64_t k_ = (%s).a[i_]; if ((uint64_t)k_ >= %du) w_panic_simd_lane(k_, %d, %d, %s); r_[i_] = %s; } r_; })"
+             (cname c t) m idx (if two then 2 * n else n) n (if two then 1 else 0) (where sp) pick)
+    | name, TSimd (l, TLen n) when String.length name > 5 && List.mem_assoc (String.sub name 5 (String.length name - 5)) Check.simd_conversions ->
+      let u = List.assoc (String.sub name 5 (String.length name - 5)) Check.simd_conversions in
+      lanes t n (lane_conversion l u (sprintf "(%s)[i_]" (arg 0)))
     | "array_get", TArray (el, TLen n) ->
       opt_from (sprintf "%s >= 0 && %s < %d" (arg 1) (arg 1) n) (dup_of c el (sprintf "(%s).a[%s]" (arg 0) (arg 1)))
     | "array_contains", TArray (el, TLen n) ->
@@ -2048,7 +2083,7 @@ let rec type_defs c (out : Buffer.t) =
   List.iter
     (fun t ->
       match t with
-      | TSimd (l, k) ->
+      | TSimd (l, TLen k) ->
         let n = cname c t and lc = simd_lane_ctype l in
         let size = k * (match l with TInt | TFloat -> 8 | TFloat32 -> 4 | TFixed (_, b) -> b / 8 | _ -> 1) in
         p (sprintf "typedef %s %s __attribute__((vector_size(%d), aligned(%d)));" lc n size (size / k));

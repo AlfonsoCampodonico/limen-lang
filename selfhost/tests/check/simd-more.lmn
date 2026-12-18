@@ -1,0 +1,48 @@
+// Simd checks: generic lanes, shuffles, loads, stores and conversions.
+fn widen[N](v: Simd[Int8, N]) -> Simd[Int, N] {
+    v.to_int()
+}
+
+fn count[N](a: Array[Int, N]) -> Simd[Int, N] {
+    simd(a)
+}
+
+fn wider[N](v: Simd[Int8, N]) -> Simd[Int8, N] {
+    let w: Simd[Int, N] = splat(0)
+    v
+}
+
+fn unbounded[N](a: Array[Int, N]) -> Int {
+    let v: Simd[Int, N] = simd(a)
+    v.sum()
+}
+
+fn passes[M](v: Simd[Int8, M], w: Simd[Int16, M]) -> Int {
+    widen(v).sum() + count([1, 2]).sum()
+}
+
+fn lit[N](v: Simd[Int, N]) -> Simd[Int, N] {
+    let w: Simd[Int, N] = [1, 2]
+    v + w
+}
+
+fn main(root: Root) {
+    let a: Simd[Int8, 16] = splat(1)
+    let x: Array[Int, 3] = [1, 2, 3]
+    root.stdout.print("{widen(a)} {count(x)}")
+    let b: Simd[Int32, 16] = splat(1)
+    let c = b.to_int()
+    let d: Simd[Int32, 4] = splat(1)
+    let e = d.shuffle([0, 1, 2])
+    let f = d.shuffle([0, 4, -1])
+    let g = d.shuffle_with(d, [8, 0])
+    let z = simd([1, 2], 0)
+    let s: Simd[Int, 2] = simd("x", 0)
+    let xs = [1, 2]
+    let t: Simd[Int32, 2] = simd(xs, 0)
+    let mut bs = bytes_of(0, 4)
+    bs.put_simd(0, 3)
+    let m: Simd[Bool, 4] = d.eq(d)
+    let h = m.choose(c, c)
+    let k = simd(bs, 0, 1)
+}

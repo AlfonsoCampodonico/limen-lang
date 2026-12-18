@@ -158,6 +158,7 @@ fn shape_plain(n: Str) -> Option[Str] {
     match n {
         "Int" | "Int64" => Some("int"),
         "Float" => Some("float"),
+        "Float32" => Some("float32"),
         "Bool" => Some("bool"),
         "Str" => Some("str"),
         "Bytes" => Some("bytes"),
@@ -280,6 +281,19 @@ fn shape_in(t: Tables, q: Str, params: List[(Str, Str)], seen: List[Str], path: 
                     },
                     None => {},
                 }
+            }
+            // a `Simd`: its lane type's function, for every number of lanes
+            match (n, args) {
+                ("Simd", [l, _]) => match l.desc {
+                    TyName(ln, []) if ln != "Str" && ln != "Bytes" => match shape_plain(ln) {
+                        Some(f) => {
+                            return Ok(call(sp, "{q}.simd_{f}", []))
+                        },
+                        None => {},
+                    },
+                    _ => {},
+                },
+                _ => {},
             }
             match shape_made(n) {
                 Some((k, f)) if k == args.len() => {

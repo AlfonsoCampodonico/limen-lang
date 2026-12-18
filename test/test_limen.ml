@@ -1611,6 +1611,97 @@ fn main(root: Root) {
   errs "simd-float-mod" "fn main(root: Root) {\n    let a: Simd[Float, 2] = splat(1.0)\n    let b = a % a\n}\n" [ "E0201" ];
   says "simd-choose-lanes" "fn main(root: Root) {\n    let a: Simd[Int, 4] = splat(1)\n    let f: Simd[Float, 2] = splat(1.0)\n    let h = a.lt(a).choose(f, f)\n}\n" "E0201" "`choose` picks between two `Simd`s of 4 lanes";
   errs "simd-mixed-lanes" "fn main(root: Root) {\n    let a: Simd[Int32, 4] = splat(1)\n    let b: Simd[Int, 4] = splat(1)\n    let c = a + b\n}\n" [ "E0201" ];
+  out "simd-more" {|// Simd[T, N], more: functions generic over the number of lanes, loads
+// from Bytes and lists, stores to Bytes, shuffles, conversions between
+// lane types, and Float32 and Simd shapes.
+use shape
+
+@derive(shape)
+struct Frame {
+    pos: Simd[Float32, 4],
+    mask: Simd[Bool, 2],
+    gain: Float32,
+    raw: Simd[UInt8, 16],
+}
+
+fn dot[N](a: Simd[Float32, N], b: Simd[Float32, N]) -> Float32 {
+    (a * b).sum()
+}
+
+fn widen[N](v: Simd[Int, N], w: Simd[Int8, N]) -> Simd[Int, N] {
+    v + w.to_int()
+}
+
+fn window[N](xs: List[Int], at: Int) -> Simd[Int, N] {
+    simd(xs, at)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let a: Simd[Float32, 4] = [1.0, 2.0, 3.0, 4.0]
+    let b: Simd[Float32, 8] = splat(0.5)
+    out.print("{dot(a, a)} {dot(b, b)}")
+    let mut buf = bytes_of(0, 20)
+    let v: Simd[UInt32, 4] = [1, 258, 65536, 4294967295]
+    buf.put_simd(2, v)
+    let neg: Simd[Int16, 2] = [-2, 300]
+    buf.put_simd(16, neg)
+    out.print("{buf}")
+    let w: Simd[UInt32, 4] = simd(buf, 2)
+    let h: Simd[UInt16, 8] = simd(buf, 2)
+    let m: Simd[Bool, 4] = simd(buf, 2)
+    let back: Simd[Int16, 2] = simd(buf, 16)
+    out.print("{w} {h} {m} {back}")
+    let xs = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    let l: Simd[Int, 4] = simd(xs, 5)
+    let i8: Simd[Int8, 4] = [-1, 2, -3, 4]
+    out.print("{l} {l.shuffle([3, 2, 1, 0])} {l.shuffle([0, 0])} {l.shuffle_with(l * 10, [0, 4, 1, 5, 2, 6, 3, 7])} {widen(l, i8)}")
+    let k: Array[Int, 4] = [1, 1, 3, 0]
+    let mb: Simd[Bool, 4] = [true, false, true, false]
+    let w2: Simd[Int, 2] = window(xs, 0)
+    let w8: Simd[Int, 8] = window(xs, 1)
+    out.print("{l.shuffle(k)} {mb.shuffle(k)} {w2} {w8.sum()}")
+    let f: Simd[Float32, 4] = [1.5, -2.5, 3.0e10, (0.0 / 0.0).to_float32()]
+    out.print("{f.to_int()} {f.to_int32()} {f.to_uint8()} {f.to_float()} {l.to_float32()} {l.to_uint8()}")
+    let big: Simd[UInt64, 2] = [(-1).to_uint64(), 7]
+    out.print("{big.to_float()} {big.to_int8()} {big.to_float32()} {i8.to_uint16()} {i8.to_float()}")
+    let s: shape.Of[Frame] = shape.of()
+    out.print(shape.name(s.ty))
+    match s.ty {
+        shape.Struct(_, fs) => out.print(fs.map(|x| "{x.name}: {shape.name(x.ty)}").join(", ")),
+        _ => {},
+    }
+    let fr = Frame { pos: [1.0, 2.5, -3.0, 0.1], mask: [true, false], gain: 0.1, raw: splat(7) }
+    match (s.from)((s.to)(fr)) {
+        Ok(g) => out.print("{g} {g == fr}"),
+        Err(e) => out.print(e),
+    }
+    let short = shape.Fields([shape.Items([shape.Float(1.0)]), shape.Items([]), shape.Float(1.0), shape.Items([])])
+    match (s.from)(short) {
+        Ok(g) => out.print("{g}"),
+        Err(e) => out.print(e),
+    }
+}
+|}
+    "30.0 2.0\nbytes([0, 0, 1, 0, 0, 0, 2, 1, 0, 0, 0, 0, 1, 0, 255, 255, 254, 255, 44, 1])\nsimd([1, 258, 65536, 4294901759]) simd([1, 0, 258, 0, 0, 1, 65535, 65534]) simd([true, false, false, false]) simd([-2, 300])\nsimd([6, 7, 8, 9]) simd([9, 8, 7, 6]) simd([6, 6]) simd([6, 60, 7, 70, 8, 80, 9, 90]) simd([5, 9, 5, 13])\nsimd([7, 7, 9, 6]) simd([false, false, false, true]) simd([1, 2]) 44\nsimd([1, -2, 30000001024, 0]) simd([1, -2, -64770048, 0]) simd([1, 254, 0, 0]) simd([1.5, -2.5, 30000001024.0, nan]) simd([6.0, 7.0, 8.0, 9.0]) simd([6, 7, 8, 9])\nsimd([1.84467440737096e+19, 7.0]) simd([-1, 7]) simd([1.84467e+19, 7.0]) simd([65535, 2, 65533, 4]) simd([-1.0, 2.0, -3.0, 4.0])\nFrame\npos: Simd[Float32, 4], mask: Simd[Bool, 2], gain: Float32, raw: Simd[UInt8, 16]\nFrame { pos: simd([1.0, 2.5, -3.0, 0.1]), mask: simd([true, false]), gain: 0.1, raw: simd([7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]) } true\nshape: expected 4 lanes, found 1\n";
+  panics "simd-load-bytes-range" "fn main(root: Root) {\n    let b = bytes_of(0, 10)\n    let v: Simd[UInt32, 4] = simd(b, 0)\n    root.stdout.print(\"{v}\")\n}\n" "16 bytes at offset 0 are out of range for bytes of length 10";
+  panics "simd-store-range" "fn main(root: Root) {\n    let mut b = bytes_of(0, 10)\n    let v: Simd[UInt8, 4] = splat(1)\n    b.put_simd(7, v)\n}\n" "4 bytes at offset 7 are out of range for bytes of length 10";
+  panics "simd-load-list-range" "fn main(root: Root) {\n    let xs = [1, 2, 3]\n    let v: Simd[Int, 2] = simd(xs, -1)\n    root.stdout.print(\"{v}\")\n}\n" "2 items at offset -1 are out of range for a list of length 3";
+  panics "simd-shuffle-range" "fn main(root: Root) {\n    let v: Simd[Int, 4] = [1, 2, 3, 4]\n    let k: Array[Int, 2] = [0, 4]\n    root.stdout.print(\"{v.shuffle(k)}\")\n}\n" "lane 4 is out of range for a Simd of 4 lanes";
+  panics "simd-shuffle-with-range" "fn main(root: Root) {\n    let v: Simd[Int, 2] = [1, 2]\n    let k: Array[Int, 2] = [3, 4]\n    root.stdout.print(\"{v.shuffle_with(v, k)}\")\n}\n" "lane 4 is out of range for two Simds of 2 lanes";
+  says "simd-generic-too-wide" "fn widen[N](v: Simd[Int8, N]) -> Simd[Int, N] {\n    v.to_int()\n}\n\nfn main(root: Root) {\n    let a: Simd[Int8, 16] = splat(1)\n    root.stdout.print(\"{widen(a)}\")\n}\n" "E0201" "16 of them are 128 bytes";
+  says "simd-generic-count" "fn f[N](a: Array[Int, N]) -> Simd[Int, N] {\n    simd(a)\n}\n\nfn main(root: Root) {\n    let a: Array[Int, 3] = [1, 2, 3]\n    root.stdout.print(\"{f(a)}\")\n}\n" "E0201" "3 is not 2, 4, 8, 16, 32 or 64";
+  says "simd-generic-body-wider" "fn f[N](v: Simd[Int8, N]) -> Simd[Int8, N] {\n    let w: Simd[Int, N] = splat(0)\n    v\n}\n\nfn main(root: Root) {\n}\n" "E0102" "could be more than 64 bytes";
+  says "simd-generic-unbounded" "fn f[N](a: Array[Int, N]) -> Int {\n    let v: Simd[Int, N] = simd(a)\n    v.sum()\n}\n\nfn main(root: Root) {\n}\n" "E0102" "needs a `Simd` of `N` lanes in the signature";
+  says "simd-generic-passes" "fn f[N](v: Simd[Int, N]) -> Simd[Int, N] {\n    v\n}\n\nfn g[M](v: Simd[Int8, M], w: Simd[Int16, M]) -> Int {\n    f(w.to_int()).sum()\n}\n\nfn main(root: Root) {\n}\n" "E0201" "`M` could be too many for that";
+  says "simd-convert-too-wide" "fn main(root: Root) {\n    let a: Simd[Int32, 16] = splat(1)\n    let b = a.to_int()\n}\n" "E0201" "`Simd[Int, 16]` is 128 bytes";
+  says "simd-shuffle-count" "fn main(root: Root) {\n    let a: Simd[Int32, 4] = splat(1)\n    let b = a.shuffle([0, 1, 2])\n}\n" "E0201" "not 3";
+  says "simd-shuffle-literal" "fn main(root: Root) {\n    let a: Simd[Int32, 4] = splat(1)\n    let b = a.shuffle([0, 4])\n}\n" "E0201" "lane 4 is out of range for a `Simd` of 4 lanes";
+  says "simd-shuffle-with-literal" "fn main(root: Root) {\n    let a: Simd[Int32, 4] = splat(1)\n    let b = a.shuffle_with(a, [8, 0])\n}\n" "E0201" "picks from 0 to 7";
+  says "simd-load-unknown" "fn main(root: Root) {\n    let z = simd([1, 2], 0)\n}\n" "E0207" "`simd(src, at)` reads the `Simd` expected here";
+  says "simd-load-str" "fn main(root: Root) {\n    let s: Simd[Int, 2] = simd(\"x\", 0)\n}\n" "E0201" "reads from `Bytes` or a `List`";
+  says "simd-load-list-lanes" "fn main(root: Root) {\n    let xs = [1, 2]\n    let s: Simd[Int32, 2] = simd(xs, 0)\n}\n" "E0201" "expected `List[Int32]`";
+  says "simd-store-not-simd" "fn main(root: Root) {\n    let mut b = bytes_of(0, 4)\n    b.put_simd(0, 3)\n}\n" "E0201" "`put_simd` writes a `Simd`";
   says "int-mixed" "fn main(root: Root) {\n    let a: Int8 = 5\n    let n = 3\n    let c = a + n\n}\n" "E0201" "convert it with `.to_int8()`";
   says "int-mixed-signs" "fn f(x: Int16) {}\n\nfn main(root: Root) {\n    let b: UInt16 = 7\n    f(b)\n}\n" "E0201" "convert it with `.to_int16()`";
   says "int-to-int" "fn f(x: Int) {}\n\nfn main(root: Root) {\n    let b: Int32 = 7\n    f(b)\n}\n" "E0201" "convert it with `.to_int()`";

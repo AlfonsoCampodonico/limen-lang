@@ -187,6 +187,8 @@ fn as_written(g: Gen, sp: ast.Span, t: types.Ty) -> ast.TyExpr {
         TList(a) => TyName("List", [as_written(g, sp, a)]),
         TMap(k, v) => TyName("Map", [as_written(g, sp, k), as_written(g, sp, v)]),
         TNamed(n, args) => TyName(n, args.map(|a| as_written(g, sp, a))),
+        TSimd(l, TLen(k)) => TyName("Simd", [as_written(g, sp, l), ast.TyExpr { desc: TyInt(k), span: sp }]),
+        TSimd(l, n) => TyName("Simd", [as_written(g, sp, l), ast.TyExpr { desc: TyName(show(g, n), []), span: sp }]),
         _ => TyName(show(g, t), []),
     }
     ast.TyExpr { desc: d, span: sp }
@@ -1833,6 +1835,7 @@ fn deep(s: types.Subst, t: types.Ty) -> types.Ty {
         TGroup(a) => TGroup(deep(s, a)),
         TMap(a, b) => TMap(deep(s, a), deep(s, b)),
         TArray(a, b) => TArray(deep(s, a), deep(s, b)),
+        TSimd(a, b) => TSimd(deep(s, a), b),
         TNamed(n, args) => TNamed(n, all(args)),
         TDyn(n, args) => TDyn(n, all(args)),
         TFn(ps, r) => TFn(all(ps), deep(s, r)),
@@ -1845,7 +1848,7 @@ fn concrete(t: types.Ty) -> Bool {
     match t {
         TParam(_) | TVar(_) => false,
         TList(a) | TChan(a) | TShared(a) | TGroup(a) => concrete(a),
-        TMap(a, b) | TArray(a, b) => concrete(a) && concrete(b),
+        TMap(a, b) | TArray(a, b) | TSimd(a, b) => concrete(a) && concrete(b),
         TNamed(_, args) | TDyn(_, args) => args.all(concrete),
         TFn(ps, r) => ps.all(concrete) && concrete(r),
         _ => true,

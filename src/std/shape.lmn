@@ -28,8 +28,10 @@ pub struct Of[T] {
 }
 
 // A type's description. The five plain types end in `Type`, since `Int`,
-// `Float`, `Bool`, `Str` and `Bytes` are a `Value`'s variants. `Fixed` names an integer type of a fixed size
-// (`"Int32"`, `"UInt8"`). `List` and `Option` hold their one item's type,
+// `Float`, `Bool`, `Str` and `Bytes` are a `Value`'s variants, and so does
+// `Float32Type`. `Fixed` names an integer type of a fixed size
+// (`"Int32"`, `"UInt8"`). `Simd` holds its lane's type and its number of
+// lanes. `List` and `Option` hold their one item's type,
 // `Map` its key's and its value's, `Tuple` its items'. A struct has its
 // name and fields, an enum its name and variants, in declaration order.
 // `Again` names a struct or an enum that holds itself, where the
@@ -42,7 +44,9 @@ pub enum Type {
     BoolType,
     StrType,
     BytesType,
+    Float32Type,
     Fixed(Str),
+    Simd(List[Type], Int),
     List(List[Type]),
     Option(List[Type]),
     Map(List[Type]),
@@ -71,7 +75,7 @@ pub struct Case {
 
 // A value taken apart. `Null` is an Option's `None`, and its `Some(x)` is
 // `x` itself, so `Some(None)` reads back as `None`. Every integer type is
-// an `Int`. A list is `Items`, a map `Items` of `Items([key, value])`, a
+// an `Int`, and a `Float32` a `Float`. A list or a `Simd` is `Items`, a map `Items` of `Items([key, value])`, a
 // struct or a tuple `Fields` in declaration order, an enum `Variant` with
 // the variant's index and what it holds.
 pub enum Value {
@@ -131,7 +135,9 @@ pub fn name(t: Type) -> Str {
         Type.BoolType => "Bool",
         Type.StrType => "Str",
         Type.BytesType => "Bytes",
+        Type.Float32Type => "Float32",
         Type.Fixed(n) => n,
+        Type.Simd(ts, n) => "Simd[" + ts.map(name).join(", ") + ", {n}]",
         Type.List(ts) => "List[" + ts.map(name).join(", ") + "]",
         Type.Option(ts) => "Option[" + ts.map(name).join(", ") + "]",
         Type.Map(ts) => "Map[" + ts.map(name).join(", ") + "]",
@@ -163,6 +169,19 @@ pub fn float() -> Of[Float] {
         to: |x: Float| Value.Float(x),
         from: |v: Value| match v {
             Value.Float(x) => Ok(x),
+            _ => Err(wrong("a Float", v)),
+        },
+    }
+}
+
+// A `Float32` is the `Float` of the same value; reading one back rounds a
+// `Float` to the nearest `Float32`.
+pub fn float32() -> Of[Float32] {
+    Of {
+        ty: Type.Float32Type,
+        to: |x: Float32| Value.Float(x.to_float()),
+        from: |v: Value| match v {
+            Value.Float(x) => Ok(x.to_float32()),
             _ => Err(wrong("a Float", v)),
         },
     }
@@ -245,6 +264,116 @@ pub fn uint64() -> Of[UInt64] {
             _ => Err(wrong("an Int", v)),
         },
     }
+}
+
+// A `Simd` is `Items`, its lanes in order; reading one back refuses a
+// number of lanes other than its own. Its shape is the function of its
+// lane type, generic over the number of lanes: `simd_float32()` is the
+// shape of every `Simd[Float32, N]`.
+fn lanes[T, V](lane: Of[T], n: Int, items: fn(V) -> List[T], make: fn(List[T]) -> V) -> Of[V] {
+    Of {
+        ty: Type.Simd([lane.ty], n),
+        to: |x: V| Value.Items(items(x).map(lane.to)),
+        from: |v: Value| match v {
+            Value.Items(vs) if vs.len() == n => {
+                let mut out: List[T] = []
+                for x in vs {
+                    out.push((lane.from)(x)?)
+                }
+                Ok(make(out))
+            },
+            Value.Items(vs) => Err("shape: expected {n} lanes, found {vs.len()}"),
+            _ => Err(wrong("items", v)),
+        },
+    }
+}
+
+pub fn simd_int[N]() -> Of[Simd[Int, N]] {
+    let zero: Simd[Int, N] = splat(0)
+    lanes(int(), zero.len(), |v: Simd[Int, N]| v.to_array().to_list(), |xs: List[Int]| {
+        let v: Simd[Int, N] = simd(xs, 0)
+        v
+    })
+}
+
+pub fn simd_int8[N]() -> Of[Simd[Int8, N]] {
+    let zero: Simd[Int8, N] = splat(0)
+    lanes(int8(), zero.len(), |v: Simd[Int8, N]| v.to_array().to_list(), |xs: List[Int8]| {
+        let v: Simd[Int8, N] = simd(xs, 0)
+        v
+    })
+}
+
+pub fn simd_int16[N]() -> Of[Simd[Int16, N]] {
+    let zero: Simd[Int16, N] = splat(0)
+    lanes(int16(), zero.len(), |v: Simd[Int16, N]| v.to_array().to_list(), |xs: List[Int16]| {
+        let v: Simd[Int16, N] = simd(xs, 0)
+        v
+    })
+}
+
+pub fn simd_int32[N]() -> Of[Simd[Int32, N]] {
+    let zero: Simd[Int32, N] = splat(0)
+    lanes(int32(), zero.len(), |v: Simd[Int32, N]| v.to_array().to_list(), |xs: List[Int32]| {
+        let v: Simd[Int32, N] = simd(xs, 0)
+        v
+    })
+}
+
+pub fn simd_uint8[N]() -> Of[Simd[UInt8, N]] {
+    let zero: Simd[UInt8, N] = splat(0)
+    lanes(uint8(), zero.len(), |v: Simd[UInt8, N]| v.to_array().to_list(), |xs: List[UInt8]| {
+        let v: Simd[UInt8, N] = simd(xs, 0)
+        v
+    })
+}
+
+pub fn simd_uint16[N]() -> Of[Simd[UInt16, N]] {
+    let zero: Simd[UInt16, N] = splat(0)
+    lanes(uint16(), zero.len(), |v: Simd[UInt16, N]| v.to_array().to_list(), |xs: List[UInt16]| {
+        let v: Simd[UInt16, N] = simd(xs, 0)
+        v
+    })
+}
+
+pub fn simd_uint32[N]() -> Of[Simd[UInt32, N]] {
+    let zero: Simd[UInt32, N] = splat(0)
+    lanes(uint32(), zero.len(), |v: Simd[UInt32, N]| v.to_array().to_list(), |xs: List[UInt32]| {
+        let v: Simd[UInt32, N] = simd(xs, 0)
+        v
+    })
+}
+
+pub fn simd_uint64[N]() -> Of[Simd[UInt64, N]] {
+    let zero: Simd[UInt64, N] = splat(0)
+    lanes(uint64(), zero.len(), |v: Simd[UInt64, N]| v.to_array().to_list(), |xs: List[UInt64]| {
+        let v: Simd[UInt64, N] = simd(xs, 0)
+        v
+    })
+}
+
+pub fn simd_float[N]() -> Of[Simd[Float, N]] {
+    let zero: Simd[Float, N] = splat(0.0)
+    lanes(float(), zero.len(), |v: Simd[Float, N]| v.to_array().to_list(), |xs: List[Float]| {
+        let v: Simd[Float, N] = simd(xs, 0)
+        v
+    })
+}
+
+pub fn simd_float32[N]() -> Of[Simd[Float32, N]] {
+    let zero: Simd[Float32, N] = splat(0.0)
+    lanes(float32(), zero.len(), |v: Simd[Float32, N]| v.to_array().to_list(), |xs: List[Float32]| {
+        let v: Simd[Float32, N] = simd(xs, 0)
+        v
+    })
+}
+
+pub fn simd_bool[N]() -> Of[Simd[Bool, N]] {
+    let zero: Simd[Bool, N] = splat(false)
+    lanes(bool(), zero.len(), |v: Simd[Bool, N]| v.to_array().to_list(), |xs: List[Bool]| {
+        let v: Simd[Bool, N] = simd(xs, 0)
+        v
+    })
 }
 
 pub fn list[T](item: Of[T]) -> Of[List[T]] {
