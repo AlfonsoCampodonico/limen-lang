@@ -348,10 +348,29 @@ let instance_name g base key =
   Hashtbl.replace g.used n ();
   n
 
+(* A development build made of units (Native.build_units): the functions
+   this unit lowers, by their Limen name, when it is not the whole
+   program. Every other function with no type parameters is another
+   unit's: a call to it names its C function, declared from its signature
+   alone (stub: a function with no body), in [externs]. *)
+let unit_of : (string -> bool) option ref = ref None
+let roots_of : (string -> bool) option ref = ref None
+let externs : I.fn list ref = ref []
+
+let stub c (d : fn_decl) =
+  let ret = match d.fn_ret with Some te -> resolve [] te | None -> TUnit in
+  let params = List.mapi (fun i (p : param) -> { I.id = i + 1; name = p.prm_name; ty = resolve [] p.prm_ty; by_ref = p.prm_mut }) d.fn_params in
+  { I.fname = c; params; captures = []; is_closure = false; borrowed = []; ret; body = [] }
+
 let instance g name (targs : (string * ty) list) =
   let key = name ^ "[" ^ String.concat "," (List.map (fun (_, t) -> show t) targs) ^ "]" in
   match Hashtbl.find_opt g.instances key with
   | Some c -> c
+  | None when targs = [] && (match !unit_of with Some mine -> not (mine name) | None -> false) ->
+    let c = c_name name in
+    Hashtbl.replace g.instances key c;
+    externs := stub c (Hashtbl.find g.fns name) :: !externs;
+    c
   | None ->
     let c = if targs = [] then c_name name else instance_name g (c_name name) key in
     Hashtbl.replace g.instances key c;
@@ -1752,7 +1771,17 @@ let lower_program ?(tests = false) (user_items : item list) : I.program * gctx =
     | Some d when not tests -> Some d
     | _ -> None
   in
-  let main = match main_decl with Some _ -> instance g "main" [] | None -> "" in
+  externs := [];
+  let main = match main_decl with Some _ when (match !unit_of with Some mine -> mine "main" | None -> true) -> instance g "main" [] | _ -> "" in
+  (* a unit: each of its functions with no type parameters, as written *)
+  (match !roots_of with
+   | Some mine ->
+     List.iter
+       (function
+         | IFn d when d.fn_gen = [] && d.fn_test = None && d.fn_foreign = None && mine d.fn_name && d.fn_name <> "main" -> ignore (instance g d.fn_name [])
+         | _ -> ())
+       user_items
+   | None -> ());
   let rec drain () =
     match g.queue with
     | (c, d, env) :: rest ->
@@ -1764,7 +1793,7 @@ let lower_program ?(tests = false) (user_items : item list) : I.program * gctx =
       var_counter := 0;
       guard_counter := 0;
       Hashtbl.reset pure_fn_vars;
-      let f = lower_fn g c d env in
+      let f = try lower_fn g c d env with Failure m when !unit_of <> None -> failwith (m ^ " in " ^ d.fn_name) in
       (* lowering may have added lifted closures to g.out; read it afterwards *)
       (if Gen.is_generator f then begin
          let elt = match f.ret with TDyn ("Iter", [ t ]) -> t | _ -> failwith "generator result" in

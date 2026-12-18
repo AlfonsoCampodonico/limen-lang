@@ -1042,6 +1042,155 @@ let write_entry (dir, entry) name =
     prune d programs_keep
   with Sys_error _ | Unix.Unix_error _ -> ()
 
+(* ---------- a development build made of units ----------
+   Each module is a unit: its functions with no type parameters, lowered,
+   checked for ownership and written as C on their own, compiled to one
+   object that the build cache keeps. A unit calls another's functions by
+   their C names, declared from their signatures (Lower.unit_of), and
+   makes for itself, `static`, the instances of generic functions it uses.
+   A unit's object is found again by what it is made from: its module's
+   source, the program's interface (every file with the bodies of its
+   functions without type parameters left out), the compiler and the
+   flags. So an edit inside a function's body compiles one unit again,
+   and the rest of the build is the front end and the link. Ownership
+   across units is the plain convention (Own.borrows is left out: every
+   parameter owned), and purity stops at a unit's edge (Pure). *)
+
+let unit_name n = match String.index_opt n '.' with Some k -> String.sub n 0 k | None -> ""
+
+(* Every file the program was loaded from, with the bodies of its functions
+   without type parameters left out, by its digest. *)
+let interface_digest (items : Ast.item list) =
+  let bodies = Hashtbl.create 64 in
+  List.iter
+    (function
+      | Ast.IFn d when d.fn_gen = [] -> let sp = d.fn_body.bspan in Hashtbl.add bodies sp.file (sp.lo, sp.hi)
+      | _ -> ())
+    (Prelude.items () @ items);
+  let files = List.sort compare (Hashtbl.fold (fun f _ acc -> f :: acc) Source.table []) in
+  let b = Buffer.create 65536 in
+  List.iter
+    (fun f ->
+      let text = Option.value (Source.text f) ~default:"" in
+      let n = String.length text in
+      let spans = List.sort compare (List.filter (fun (lo, hi) -> 0 <= lo && lo < hi && hi <= n) (Hashtbl.find_all bodies f)) in
+      Buffer.add_string b f;
+      Buffer.add_char b '\000';
+      let at =
+        List.fold_left
+          (fun at (lo, hi) -> if lo < at then at else (Buffer.add_substring b text at (lo - at); Buffer.add_string b "{}"; hi))
+          0 spans
+      in
+      Buffer.add_substring b text at (n - at);
+      Buffer.add_char b '\000')
+    files;
+  Digest.string (Buffer.contents b)
+
+(* A unit's C: the program's C as Cgen writes it, but of the unit alone. *)
+let unit_c (items : Ast.item list) u =
+  (* the prelude's functions are each unit's own, `static`, like instances *)
+  let prelude = Hashtbl.create 64 in
+  List.iter (function Ast.IFn d -> Hashtbl.replace prelude d.fn_name () | _ -> ()) (Prelude.items ());
+  Lower.unit_of := Some (fun n -> Hashtbl.mem prelude n || unit_name n = u);
+  Lower.roots_of := Some (fun n -> (not (Hashtbl.mem prelude n)) && unit_name n = u);
+  Cgen.unit_mode := true;
+  Fun.protect
+    ~finally:(fun () -> Lower.unit_of := None; Lower.roots_of := None; Lower.externs := []; Cgen.unit_mode := false; Hashtbl.reset Cgen.exported)
+    (fun () ->
+      let prog, g = Lower.lower_program items in
+      Hashtbl.reset Cgen.exported;
+      List.iter (fun (f : Ir.fn) -> Hashtbl.replace Cgen.exported f.fname ()) !Lower.externs;
+      List.iter
+        (function Ast.IFn d when d.fn_gen = [] && unit_name d.fn_name = u -> Hashtbl.replace Cgen.exported (Lower.c_name d.fn_name) () | _ -> ())
+        items;
+      let prog = Pure.cse prog in
+      let prog = { prog with Ir.fns = List.map Own.fn prog.Ir.fns } in
+      Cgen.program g prog)
+
+(* None when the program can't be built this way (TLS, a C compiler that
+   fails, nowhere to keep units): then it builds as one program. *)
+let build_units ~flags (items : Ast.item list) exe : (unit, string) result option =
+  match cache_dir () with
+  | None -> None
+  | Some dir ->
+    let udir = Filename.concat dir "units" in
+    (try mkdir_p udir with Sys_error _ | Unix.Unix_error _ -> ());
+    let units =
+      List.sort_uniq compare
+        (List.filter_map (function Ast.IFn d when d.fn_gen = [] && d.fn_test = None -> Some (unit_name d.fn_name) | _ -> None) items)
+    in
+    let files = Hashtbl.create 64 in
+    List.iter (function Ast.IFn d -> Hashtbl.replace files (unit_name d.fn_name, d.fn_span.file) () | _ -> ()) (Prelude.items () @ items);
+    let iface = interface_digest items in
+    let libs = link_flags (Ffi.libs items) in
+    let obj_argv c o = object_command ~flags ~cflags:[] c o in
+    let context = String.concat "\000" ("limen unit 1" :: iface :: string_of_bool !Lower.lines :: flags) in
+    Phase.mark "units: interface";
+    let decls = object_mode ^ Runtime_text.header in
+    let tmp = Filename.temp_dir "limen-units" "" in
+    Fun.protect ~finally:(fun () -> Caps.remove_tree tmp) (fun () ->
+    (* each unit: its object, from the cache or to compile *)
+    let exception Fallback in
+    try
+      let plan =
+        List.map
+          (fun u ->
+            let own = List.sort compare (Hashtbl.fold (fun (v, f) () acc -> if v = u then f :: acc else acc) files []) in
+            let srcs = List.map (fun f -> f ^ "\000" ^ Option.value (Source.text f) ~default:"") own in
+            let k1 = cache_key (String.concat "\000" (u :: context :: srcs)) [ "unit" ] in
+            let entry = Filename.concat udir k1 in
+            let known = try Some (String.trim (In_channel.with_open_bin entry In_channel.input_all)) with Sys_error _ -> None in
+            match Option.map (Filename.concat dir) known with
+            | Some o when Sys.file_exists o -> (u, `Have o)
+            | _ -> (u, `Make entry))
+          units
+      in
+      Phase.mark "units: keys" ~note:(Printf.sprintf "%d units, %d to make" (List.length units) (List.length (List.filter (function _, `Make _ -> true | _ -> false) plan)));
+      let made = ref [] and jobs = ref [] in
+      let objs =
+        List.mapi
+          (fun i (u, p) ->
+            match p with
+            | `Have o -> o
+            | `Make entry ->
+              let c = unit_c items u in
+              if !Cgen.uses_tls then raise Fallback;
+              let r = String.length Runtime_text.text in
+              if not (String.starts_with ~prefix:Runtime_text.text c) then raise Fallback;
+              let text = decls ^ "\n" ^ String.sub c r (String.length c - r) in
+              let k2 = cache_key text (obj_argv "unit.c" "unit.o") ^ ".o" in
+              let cached = Filename.concat dir k2 in
+              if Sys.file_exists cached then (made := (entry, k2, None) :: !made; cached)
+              else begin
+                let f = Filename.concat tmp (Printf.sprintf "unit%d.c" i) and o = Filename.concat tmp (Printf.sprintf "unit%d.o" i) in
+                write_file f text;
+                jobs := (obj_argv f o, f ^ ".log") :: !jobs;
+                made := (entry, k2, Some o) :: !made;
+                o
+              end)
+          plan
+      in
+      Phase.mark "units: lower and cgen";
+      (* the runtime, compiled once *)
+      let rt_text = object_mode ^ Runtime_text.text in
+      let rt_key = cache_key rt_text (obj_argv "prog.c" "prog.o") ^ ".o" in
+      let rt = Filename.concat dir rt_key in
+      let rt_job = if Sys.file_exists rt then [] else [ (obj_argv (let c = Filename.concat tmp "runtime.c" in write_file c rt_text; c) (Filename.concat tmp "runtime.o"), Filename.concat tmp "runtime.log") ] in
+      match run_all (rt_job @ List.rev !jobs) with
+      | Error _ -> raise Fallback
+      | Ok () ->
+        Phase.mark "units: cc";
+        if rt_job <> [] then copy_file (Filename.concat tmp "runtime.o") rt;
+        List.iter
+          (fun (entry, k2, o) ->
+            Option.iter (fun o -> copy_file o (Filename.concat dir k2)) o;
+            write_file entry k2)
+          !made;
+        let r = run_cc (link_command ~flags ~libs (rt :: objs) exe) in
+        Phase.mark "units: link";
+        Some (Result.map (fun () -> keep_debug_info (Some flags) exe) r)
+    with Fallback -> None)
+
 let build ?flags ?tests items exe =
   let entry = program_entry ~what:"build" ?tests (Option.value flags ~default:[ "-O3" ]) (link_flags (Ffi.libs items)) in
   let early =
@@ -1054,6 +1203,14 @@ let build ?flags ?tests items exe =
   in
   if early then Ok () else
   let kept name = Option.iter (fun e -> write_entry e name) entry in
+  let units =
+    match flags with
+    | Some fs when List.mem "-O0" fs && tests <> Some true && Sys.getenv_opt "LIMEN_UNITS" = Some "1" && not (!Cgen.profile || !Cgen.coverage) -> build_units ~flags:fs items exe
+    | _ -> None
+  in
+  match units with
+  | Some r -> r
+  | None ->
   match (compile_c ?flags ~libs:(Ffi.libs items) ~kept (c_source ?tests items) exe, Ffi.libs items) with
   | Ok (), _ -> Ok ()
   | Error m, [] -> Error m
@@ -1123,3 +1280,4 @@ let run_build items : (string, string) result =
 let cc_failed m =
   if mentions m tls_missing then m
   else m ^ "limen: the C compiler failed (this is a bug in limen)\n"
+
