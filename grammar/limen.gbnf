@@ -167,7 +167,7 @@ exprs   ::= expr (isep expr)* (ws ",")?
 # a named argument: `retries: 3`
 arg     ::= (ident sp ":" ws)? ("mut" sp1)? expr
 
-primary ::= float | int | string | ident | structlit | withlit | "(" ws ")" | "(" ws expr ws ")" | "(" ws expr (isep expr)+ (ws ",")? ws ")" | "[" ws exprs? ws "]" | block | if | match | select | closure | group
+primary ::= float | int | string | tagged | ident | structlit | withlit | "(" ws ")" | "(" ws expr ws ")" | "(" ws expr (isep expr)+ (ws ",")? ws ")" | "[" ws exprs? ws "]" | block | if | match | select | closure | group
 structlit ::= (ident ".")? upper sp "{" ws (init (isep init)* (ws ",")?)? ws "}"
 init      ::= ident (sp ":" ws expr)?
 # a copy of a struct with fields replaced: `{ p with x: 1 }`; `with` is on the base's line
@@ -232,4 +232,9 @@ ucode   ::= hex | hex hex | hex hex hex | ucode4 | ucode5 | ucode6
 ucode4  ::= [0-9a-cA-Ce-fE-F] hex hex hex | [dD] [0-7] hex hex
 ucode5  ::= [1-9a-fA-F] hex hex hex hex | "0" ucode4
 ucode6  ::= "10" hex hex hex hex | "0" ucode5
-interp  ::= "{" ws expr ws "}"
+interp  ::= "{" ws expr ws (":" fspec)? "}"
+# a format spec, `[[fill]align][+][0][width][,|_][.precision][kind]`:
+# `{total:.2}`, `{n:>8}`, `{id:08x}`, `{t:*^9}`
+fspec   ::= ([^}\n]? [<>^])? "+"? "0"? [0-9]* [,_]? ("." [0-9]+)? [xXob%]?
+# a tagged string, a name right before a string: `sql"SELECT * FROM t WHERE id = {id}"`
+tagged  ::= ident string

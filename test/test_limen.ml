@@ -5343,8 +5343,9 @@ bench "boom" {
       (o ^ e);
     let code, o2, e = run "props.lmn" props [ "test"; "--seed"; "5" ] in
     ok "cli-prop-seed" (code = 1 && o2 <> o && String.length o2 > 0) (o2 ^ e);
+    (* `run` puts the file last, so the file is what follows --seed here *)
     let code, _, e = run "props.lmn" props [ "test"; "--seed" ] in
-    ok "cli-prop-seed-value" (code = 2 && contains e "--bench-time, --run and --seed need a value") e;
+    ok "cli-prop-seed-value" (code = 2 && contains e "--seed needs an integer") e;
     let code, _, e = run "bench.lmn" "bench \"b\" for all (x: Int) {\n    x\n}\n" [ "check" ] in
     ok "cli-prop-bench" (code = 1 && contains e "a bench cannot be a property test") e;
     let code, _, e = run "untyped.lmn" "test \"t\" for all (x) {\n}\n" [ "check" ] in
