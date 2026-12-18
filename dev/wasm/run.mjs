@@ -82,7 +82,14 @@ function run({ root, files, dir, args, stdinFd, outFd, errFd }) {
         }
       }
     },
-    now: () => BigInt(Date.now()) * 1000000n,
+    // nanoseconds since the epoch, finer than Date.now()'s milliseconds:
+    // performance's clock is a double of milliseconds, good to a fraction
+    // of a microsecond (browsers round it coarser), for Clock.now_ns
+    now: () => {
+      const ms = performance.timeOrigin + performance.now();
+      const whole = Math.floor(ms);
+      return BigInt(whole) * 1000000n + BigInt(Math.floor((ms - whole) * 1e6));
+    },
     random: (buf) => randomFillSync(buf),
   });
   const instance = new WebAssembly.Instance(module, wasi.imports);
