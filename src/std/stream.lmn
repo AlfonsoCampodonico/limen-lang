@@ -21,11 +21,11 @@
 // read, with every member's checksum checked.
 use compress
 
+// How many bytes a chunk holds: at least 1.
+pub type ChunkSize = Int where 1..
+
 // Every chunk of `path`, `size` bytes each (the last may be shorter).
-pub fn fold_chunks[T](fs: Fs, path: Str, init: T, f: fn(T, Bytes) -> T, size: Int = 65536) -> Result[T, IoError] {
-    if size < 1 {
-        return Err(Failed("stream: a chunk size of at least 1, not {size}"))
-    }
+pub fn fold_chunks[T](fs: Fs, path: Str, init: T, f: fn(T, Bytes) -> T, size: ChunkSize = 65536) -> Result[T, IoError] {
     let mut acc = init
     let mut at = 0
     while true {
@@ -40,11 +40,7 @@ pub fn fold_chunks[T](fs: Fs, path: Str, init: T, f: fn(T, Bytes) -> T, size: In
 }
 
 // Every chunk of `path`, as an `Iter`: each `Ok`, or one `Err`, the last.
-pub fn chunks(fs: Fs, path: Str, size: Int = 65536) -> Iter[Result[Bytes, IoError]] {
-    if size < 1 {
-        yield Err(Failed("stream: a chunk size of at least 1, not {size}"))
-        return
-    }
+pub fn chunks(fs: Fs, path: Str, size: ChunkSize = 65536) -> Iter[Result[Bytes, IoError]] {
     let mut at = 0
     while true {
         match fs.read_at(path, at, size) {

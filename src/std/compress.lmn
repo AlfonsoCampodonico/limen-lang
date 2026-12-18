@@ -14,9 +14,12 @@
 // each block with the codes that make it smallest: Huffman codes made for
 // the block, the fixed ones, or none (stored).
 
+// A compression level: 0 stores, 1 is fastest, 9 compresses most.
+pub type Level = Int where 0..=9
+
 // `data` in the gzip format at `level` (0 to 9), as `gzip -c` writes it,
 // with no file name or time in the header.
-pub fn gzip(data: Bytes, level: Int) -> Bytes {
+pub fn gzip(data: Bytes, level: Level) -> Bytes {
     let body = deflate(data, level)
     let flag = if level == 9 { 2 } else if level == 1 { 4 } else { 0 }
     let crc = crc32(data)
@@ -189,7 +192,7 @@ pub fn fold_gunzip[T](more: fn(Int) -> Result[Bytes, Str], init: T, f: fn(T, Byt
 
 // `data` in the zlib format at `level` (0 to 9): a two-byte header, the
 // deflate stream, and an Adler-32 checksum.
-pub fn zlib(data: Bytes, level: Int) -> Bytes {
+pub fn zlib(data: Bytes, level: Level) -> Bytes {
     let body = deflate(data, level)
     let flevel = if level < 2 { 0 } else if level < 6 { 1 } else if level == 6 { 2 } else { 3 }
     let flg = flevel << 6
@@ -237,10 +240,7 @@ pub fn unzlib(data: Bytes, max: Int) -> Result[Bytes, Str] {
 
 // `data` as a raw deflate stream at `level` (0 to 9), with no header or
 // checksum.
-pub fn deflate(data: Bytes, level: Int) -> Bytes {
-    if level < 0 || level > 9 {
-        panic("compress: level {level} is not 0 to 9")
-    }
+pub fn deflate(data: Bytes, level: Level) -> Bytes {
     if level == 0 {
         return stored(data)
     }

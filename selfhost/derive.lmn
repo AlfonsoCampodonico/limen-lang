@@ -207,6 +207,7 @@ fn written(g: Gen, t: types.Ty) -> Result[ast.TyExpr, Str] {
         TUnit => Ok(te(g, TyUnit)),
         TList(a) => Ok(te(g, TyName("List", [written(g, a)?]))),
         TMap(k, v) => Ok(te(g, TyName("Map", [written(g, k)?, written(g, v)?]))),
+        TSimd(l, TLen(k)) => Ok(te(g, TyName("Simd", [written(g, l)?, te(g, TyInt(k))]))),
         TNamed(n, args) => Ok(te(g, TyName(n, written_all(g, args)?))),
         _ => Err(show(g, t)),
     }
@@ -235,6 +236,7 @@ fn field_ty(env: List[(Str, types.Ty)], t: ast.TyExpr) -> Result[types.Ty, Str] 
         TyName("Bytes", []) => Ok(TBytes),
         TyName("List", [a]) => Ok(TList(field_ty(env, a)?)),
         TyName("Map", [k, v]) => Ok(TMap(field_ty(env, k)?, field_ty(env, v)?)),
+        TyName("Simd", [l, n]) if lanes_of(env, n).is_some() => Ok(TSimd(field_ty(env, l)?, lanes_of(env, n) ?? TErr)),
         TyName(n, _) if is_cap(n) => Err("`{n}`"),
         TyName(n, _) if ["Array", "dyn", "Chan", "Atomic", "Shared", "Group"].contains(n) => Err("`{n}`"),
         TyName(n, args) => {
@@ -246,6 +248,16 @@ fn field_ty(env: List[(Str, types.Ty)], t: ast.TyExpr) -> Result[types.Ty, Str] 
         },
         TyFn(..) | TyMut(_) => Err("a function"),
         TyInt(_) => Err("a number"),
+    }
+}
+
+// A `Simd`'s number of lanes as written in a field: a number, or a type
+// parameter of the declaration.
+fn lanes_of(env: List[(Str, types.Ty)], n: ast.TyExpr) -> Option[types.Ty] {
+    match n.desc {
+        TyInt(k) => Some(TLen(k)),
+        TyName(p, []) => env.find(|e| e.0 == p).map(|e| e.1),
+        _ => None,
     }
 }
 
@@ -279,6 +291,7 @@ fn kids(g: Gen, t: types.Ty) -> List[types.Ty] {
         TNamed("Option", [a]) => [a],
         TList(a) => [a],
         TMap(_, a) => [a],
+        TSimd(a, _) => [a],
         TNamed(n, args) if ast.is_tuple_name(n) => args,
         TNamed(n, args) if g.structs.contains(n) => {
             let sd = g.structs[n]
@@ -440,7 +453,7 @@ fn coders(g: Gen, t: types.Ty) -> Result[((Str, Str), Gen), Fail] {
         None => {},
     }
     match t {
-        TInt | TFloat | TStr | TBool | TFixed(..) => { return Ok((names_of(g, t), g)) },
+        TInt | TFloat | TFloat32 | TStr | TBool | TFixed(..) => { return Ok((names_of(g, t), g)) },
         TNamed(n, []) if n == jf(g, g.vt) => { return Ok((names_of(g, t), g)) },
         TNamed(n, []) if g.other != "" && n == g.other => {
             if g.vt == "Node" {
@@ -510,6 +523,7 @@ fn names_of(g: Gen, t: types.Ty) -> (Str, Str) {
             (jf(g, "of_{name}"), jf(g, "from_{name}"))
         },
         TFloat => (jf(g, "of_float"), jf(g, "from_float")),
+        TFloat32 => (jf(g, "of_float32"), jf(g, "from_float32")),
         TStr => (jf(g, "of_str"), jf(g, "from_str")),
         TBool => (jf(g, "of_bool"), jf(g, "from_bool")),
         TNamed(n, []) if n == jf(g, g.vt) => (jf(g, "of_value"), jf(g, "from_itself")),
@@ -723,6 +737,33 @@ fn bodies(g: Gen, t: types.Ty) -> Result[((ast.Block, ast.Block, Option[ast.Bloc
             let build = |es: List[ast.Expr]| ex(g, EStruct(n, g.sp, es.with_index().map(|p| ast.FieldInit { name: "{p.0}", span: g.sp, value: p.1 })))
             let step = if self_ { Some(only(g, items_then(g, v, at, args, ok(g, build(ds(g, args.len())))))) } else { None }
             Ok(((only(g, enc), ast.Block { stmts: [s], tail: Some(ok(g, build(es))), span: g.sp }, step), g))
+        },
+        // an array of its lanes, exactly as many as it has: lanes are
+        // numbers or Bools, so it never holds itself
+        TSimd(l, n) => {
+            let count = match n {
+                TLen(c) => c,
+                _ => { return Err(unsupported(g, "a `Simd` whose number of lanes is a type parameter")) },
+            }
+            let g = need(g, [l])?
+            let mut lanes: List[types.Ty] = []
+            for _ in 0..<count {
+                lanes.push(l)
+            }
+            let mut parts: List[ast.Expr] = []
+            for (i, a) in lanes.with_index() {
+                let xi = ex(g, EIndex(x, num(g, i)))
+                parts.push(if pl { enc_of(g, a, xi) } else { put_of(g, a, xi) })
+            }
+            let enc = if pl { call(g, jf(g, "of_list"), [ex(g, EList(parts))]) } else { call(g, jf(g, "put_items"), [ex(g, EList(parts))]) }
+            let (s, es) = items_of(g, v, at, lanes)
+            // the lanes as a list literal where the Simd is expected
+            let wt = match written(g, t) {
+                Ok(w) => w,
+                Err(w) => { return Err(unsupported(g, w)) },
+            }
+            let r = ast.Stmt { desc: SLet(false, "r", g.sp, Some(wt), ex(g, EList(es))), span: g.sp }
+            Ok(((only(g, enc), ast.Block { stmts: [s, r], tail: Some(ok(g, var(g, "r"))), span: g.sp }, None), g))
         },
         TNamed(n, args) if g.structs.contains(n) => {
             let sd = g.structs[n]
@@ -2640,11 +2681,11 @@ fn no_form(g: Gen, e: ast.Expr, what: Str, t: types.Ty, inner: Str, holds: Str) 
     let note = if holds == "SQL" {
         "a row is read into a struct whose fields are Int, a fixed-size integer, Float, Str, Bool, Bytes, or an Option of one of those"
     } else if holds == "YAML" {
-        "YAML holds Int, the fixed-size integers, Float, Str, Bool, yaml.Node, Option, List, Map with Str keys, tuples, and structs and enums of those"
+        "YAML holds Int, the fixed-size integers, Float, Float32, Str, Bool, yaml.Node, Option, List, Map with Str keys, tuples, Simd, and structs and enums of those"
     } else if holds == "TOML" {
-        "TOML holds Int, the fixed-size integers, Float, Str, Bool, toml.Value, Option, List, Map with Str keys, tuples, and structs and enums of those"
+        "TOML holds Int, the fixed-size integers, Float, Float32, Str, Bool, toml.Value, Option, List, Map with Str keys, tuples, Simd, and structs and enums of those"
     } else {
-        "JSON holds Int, the fixed-size integers, Float, Str, Bool, json.Value, Option, List, Map with Str keys, tuples, and structs and enums of those"
+        "JSON holds Int, the fixed-size integers, Float, Float32, Str, Bool, json.Value, Option, List, Map with Str keys, tuples, Simd, and structs and enums of those"
     }
     diag.error("E0212", e.span, msg).note(note)
 }

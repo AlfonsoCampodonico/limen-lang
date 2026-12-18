@@ -86,9 +86,9 @@ warning[L0006]: this `match` is what `if let` says
   = help: write `if let Some(n) = t.s.slice(i, j).parse_int() { ... }`
 
 warning[L0006]: this `match` is what `if let` says
-  --> <std>/json.lmn:802:9
+  --> <std>/json.lmn:815:9
      |
- 802 |         match f {
+ 815 |         match f {
      |         ^^^^^
   = help: write `if let Some(x) = f { ... }`
 

@@ -1,0 +1,14 @@
+interface Sized {
+    fn size(self) -> Int
+    fn take(self, n: Int) -> Int
+        ensures result == old(n)
+}
+
+foreign "c" {
+    fn strtol(s: Str, end: Out[Handle], base: Int32) -> Int
+        requires end.addr == 0
+    fn qsort(base: Handle, n: Int, size: Int, cmp: fn(Handle, Handle) -> Int32)
+        requires cmp(base, base) == 0.to_int32()
+}
+
+fn main(root: Root) {}

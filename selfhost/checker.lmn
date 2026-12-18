@@ -878,6 +878,12 @@ fn box(mut st: env.State, e: ast.Expr, b: env.Bound) {
 // so, else why not. Unifying the method types infers the bound's
 // arguments where they are unknown. `file`: where the bound is needed.
 // The function that is interface `i`'s default method `m`, if it has one.
+// The function that checks interface `i`'s contracts on method `m`
+// (loader.vias).
+pub fn via_of(i: Str, m: Str) -> Str {
+    i + "$" + m + "$via"
+}
+
 pub fn default_of(i: Str, m: Str) -> Str {
     i + "$" + m
 }
@@ -1054,8 +1060,8 @@ fn expect_plain(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: ty
             match (st.subst.repr(want), st.subst.repr(t)) {
                 // a value of the base becomes a refined one only through its check
                 (TRefined(n, b), got) if base_of(mut st, b, got) => {
-                    let s = env.short(n)
-                    st.report(diag.error("E0201", e.span, "expected `{st.show(want)}`, found `{st.show(t)}`").note("check it with `{s}.from(v)`, which gives a `Result[{s}, Str]`"))
+                    let s = st.show(want)
+                    st.report(diag.error("E0201", e.span, "expected `{s}`, found `{st.show(t)}`").note("check it with `{s}.from(v)`, which gives a `Result[{s}, Str]`"))
                 },
                 // a refined value goes where its base is expected: a `Port` is an `Int`
                 _ => {
@@ -2842,6 +2848,12 @@ fn bound_method(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: as
                 },
                 _ => {},
             }
+            match bs.find(|x| x.iface == b) {
+                Some(x) if cx.fns.contains(via_of(b, name)) && !st.cur_fn.contains("$via") => {
+                    st.vias[e.id] = (b, x.args)
+                },
+                _ => {},
+            }
             // which method runs is known only once `T` is: E0118 links
             // this call to every method of that name (env.dispatch_mark)
             match rt {
@@ -3105,9 +3117,23 @@ fn builtin_method_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, r
             },
             _ => {},
         },
+        // on a list, the number of lanes must be known to write them
+        ("put_simd", TList(_)) => match args.map(|a| st.subst.repr(st.type_of(a))) {
+            [_, TSimd(_, n)] if is_var(st.subst.repr(n)) => {
+                st.report(diag.error("E0207", args[1].span, "`put_simd` writes a `Simd` whose number of lanes is not known here; say it: `let v: Simd[Int, 4] = splat(1)`"))
+            },
+            _ => {},
+        },
         _ => {},
     }
     m.result
+}
+
+fn is_var(t: types.Ty) -> Bool {
+    match t {
+        TVar(_) => true,
+        _ => false,
+    }
 }
 
 // E0312: inside a closure literal given to `Shared.update`, which runs

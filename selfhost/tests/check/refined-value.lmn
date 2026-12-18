@@ -1,0 +1,38 @@
+// A refined type's `from` without the call is a function value, so a
+// flag's value is checked by it; the standard library takes refined
+// types where it checked a range when the program ran.
+use compress
+use flags
+use url
+
+type Port = Int where 1..=65535
+type Label = Str where len 1..=63, matches "[a-z0-9-]+"
+
+fn apply[T](n: Int, check: fn(Int) -> Result[T, Str]) -> Result[T, Str] {
+    check(n)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let f = Port.from
+    out.print("{f(0)} {apply(80, Port.from)} {["a", "B"].map(Label.from)}")
+    let spec = flags.spec("serve", "Serve.")
+        .option("port", "p", "where to listen").default("8080")
+        .option("namespace", "n").default("default")
+        .positional("NAME")
+    for args in [["web"], ["--port", "0", "web"], ["-n", "Bad", "web"], ["-p", "443", "Web"]] {
+        match spec.parse(args) {
+            Ok(p) => {
+                let port: Result[Port, Str] = p.int_as("port", Port.from)
+                let ns = p.str_as("namespace", Label.from)
+                let name = p.arg_as("NAME", Label.from)
+                out.print("{port} {ns} {name}")
+            },
+            Err(e) => out.print(e),
+        }
+    }
+    let level: compress.Level = 9
+    let d = "hello hello hello".to_bytes()
+    out.print("{compress.gunzip(compress.gzip(d, level), 100).map(|b| b.to_str())} {compress.Level.from(10)}")
+    out.print("{url.parse("http://a:8080/x").map(|u| u.port)} {url.default_port("https")}")
+}

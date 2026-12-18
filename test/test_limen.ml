@@ -1791,6 +1791,89 @@ fn main(root: Root) {
   says "simd-load-str" "fn main(root: Root) {\n    let s: Simd[Int, 2] = simd(\"x\", 0)\n}\n" "E0201" "reads from `Bytes` or a `List`";
   says "simd-load-list-lanes" "fn main(root: Root) {\n    let xs = [1, 2]\n    let s: Simd[Int32, 2] = simd(xs, 0)\n}\n" "E0201" "expected `List[Int32]`";
   says "simd-store-not-simd" "fn main(root: Root) {\n    let mut b = bytes_of(0, 4)\n    b.put_simd(0, 3)\n}\n" "E0201" "`put_simd` writes a `Simd`";
+  out "simd-codecs" {|// Simd stores into lists, and Float32 and Simd in the json, yaml and toml
+// codecs.
+use json
+use toml
+use yaml
+
+struct Sample {
+    name: Str,
+    gain: Float32,
+    third: Float32,
+    pos: Simd[Float32, 4],
+    mask: Simd[Bool, 2],
+    raw: List[Simd[UInt8, 4]],
+    off: Option[Simd[Int, 2]],
+}
+
+enum Tree {
+    Leaf(Simd[Int32, 2]),
+    Node(List[Tree]),
+}
+
+fn fill[N](mut xs: List[Int], at: Int, v: Simd[Int, N]) {
+    xs.put_simd(at, v)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut xs: List[Float32] = [1.0, 2.0, 3.0, 4.0, 5.0]
+    let kept = xs
+    let v: Simd[Float32, 4] = simd(xs, 0)
+    xs.put_simd(1, v * 2.0)
+    out.print("{xs} {kept}")
+    let mut flags = [true, false, false, false]
+    let m: Simd[Bool, 2] = [true, true]
+    flags.put_simd(2, m)
+    let mut grid = [[0, 0, 0, 0], [0, 0, 0, 0]]
+    let w: Simd[Int, 2] = [7, 8]
+    grid[1].put_simd(1, w)
+    fill(mut grid[0], 2, w + 1)
+    out.print("{flags} {grid}")
+    let u: Simd[UInt8, 4] = [1, 2, 3, 255]
+    let o: Simd[Int, 2] = [5, -6]
+    let s = Sample { name: "a", gain: 0.1, third: 1.0.to_float32() / 3.0, pos: [1.0, 2.5, -3.0, 1e30], mask: [true, false], raw: [u], off: Some(o) }
+    let j = json.encode(s)
+    out.print(j)
+    let from_json: Result[Sample, Str] = json.decode(j)
+    match from_json {
+        Ok(t) => out.print("{t.gain} {t.third == s.third} {t.pos} {t.mask} {t.raw} {t.off}"),
+        Err(e) => out.print(e),
+    }
+    let y = yaml.encode(s)
+    out.print(y)
+    let from_yaml: Result[Sample, Str] = yaml.decode(y)
+    out.print("{from_yaml.map(|t| t.pos)} {from_yaml.map(|t| t.third == s.third)}")
+    match toml.encode(s) {
+        Ok(t) => {
+            out.print(t)
+            let from_toml: Result[Sample, Str] = toml.decode(t)
+            out.print("{from_toml.map(|t| t.pos)} {from_toml.map(|t| t.third == s.third)}")
+        },
+        Err(e) => out.print(e),
+    }
+    let too_big: Result[Sample, Str] = json.decode("\{\"name\":\"a\",\"gain\":1e300,\"third\":1,\"pos\":[1,2,3,4],\"mask\":[true,false],\"raw\":[]}")
+    let short: Result[Sample, Str] = json.decode("\{\"name\":\"a\",\"gain\":1,\"third\":1,\"pos\":[1,2,3],\"mask\":[true,false],\"raw\":[]}")
+    let lane: Result[Sample, Str] = yaml.decode("name: a\ngain: 1\nthird: 1\npos: [1, 2, 3, 4]\nmask: [true, false]\nraw: [[1, 2, 3, 256]]\n")
+    let inf: Result[Sample, Str] = yaml.decode("name: a\ngain: .inf\nthird: 1\npos: [1, 2, 3, 4]\nmask: [true, false]\nraw: []\n")
+    out.print("{too_big.map(|t| t.gain)}\n{short.map(|t| t.gain)}\n{lane.map(|t| t.gain)}\n{inf.map(|t| t.gain)}")
+    let one: Simd[Int32, 2] = [1, 2]
+    let two: Simd[Int32, 2] = [3, 4]
+    let tree = Tree.Node([Tree.Leaf(one), Tree.Node([Tree.Leaf(two)])])
+    let tj = json.encode(tree)
+    let back: Result[Tree, Str] = json.decode(tj)
+    out.print("{tj} {back.map(|t| json.encode(t) == tj)}")
+    let f: Float32 = 16777216.0
+    let lanes: Simd[Float32, 2] = [0.333333, 1.0e-7]
+    out.print("{json.encode(f)} {json.encode(lanes)} {yaml.encode(lanes).trim()}")
+}
+|}
+    "[1.0, 2.0, 4.0, 6.0, 8.0] [1.0, 2.0, 3.0, 4.0, 5.0]\n[true, false, true, true] [[0, 0, 8, 9], [0, 7, 8, 0]]\n{\"name\":\"a\",\"gain\":0.1,\"third\":0.3333333432674408,\"pos\":[1,2.5,-3,1e+30],\"mask\":[true,false],\"raw\":[[1,2,3,255]],\"off\":[5,-6]}\n0.1 true simd([1.0, 2.5, -3.0, 1e+30]) simd([true, false]) [simd([1, 2, 3, 255])] Some(simd([5, -6]))\nname: a\ngain: 0.1\nthird: 0.3333333432674408\npos:\n  - 1.0\n  - 2.5\n  - -3.0\n  - 1e+30\nmask:\n  - true\n  - false\nraw:\n  - - 1\n    - 2\n    - 3\n    - 255\n\"off\":\n  - 5\n  - -6\n\nOk(simd([1.0, 2.5, -3.0, 1e+30])) Ok(true)\nname = \"a\"\ngain = 0.1\nthird = 0.3333333432674408\npos = [1.0, 2.5, -3.0, 1e+30]\nmask = [true, false]\nraw = [[1, 2, 3, 255]]\noff = [5, -6]\n\nOk(simd([1.0, 2.5, -3.0, 1e+30])) Ok(true)\nErr(\"`gain`: expected a number within Float32's range, found 1e+300\")\nErr(\"`pos`: expected an array of 4 items, found an array\")\nErr(\"`raw[0][3]`: expected a whole number from 0 to 255, found 256\")\nOk(inf)\n{\"Node\":[{\"Leaf\":[1,2]},{\"Node\":[{\"Leaf\":[3,4]}]}]} Ok(true)\n16777216 [0.333333,1e-07] - 0.333333\n- 1e-07\n";
+  panics "simd-list-store-range" "fn main(root: Root) {\n    let mut xs = [1, 2, 3]\n    let v: Simd[Int, 2] = splat(1)\n    xs.put_simd(2, v)\n}\n" "2 items at offset 2 are out of range for a list of length 3";
+  says "simd-list-store-lanes" "fn main(root: Root) {\n    let mut xs = [1, 2, 3]\n    let v: Simd[Int32, 2] = splat(1)\n    xs.put_simd(0, v)\n}\n" "E0201" "expected `Simd[Int, 2]`, found `Simd[Int32, 2]`";
+  says "simd-list-store-unknown" "fn main(root: Root) {\n    let mut xs = [1, 2, 3]\n    xs.put_simd(0, splat(1))\n}\n" "E0207" "whose number of lanes is not known here";
+  errs "simd-list-store-mut" "fn main(root: Root) {\n    let xs = [1, 2, 3]\n    let v: Simd[Int, 2] = splat(1)\n    xs.put_simd(0, v)\n}\n" [ "E0205" ];
   (* ---------- operators on a program's own types: their methods ---------- *)
   out "user-operators" {|struct V {
     x: Int,
@@ -4343,6 +4426,17 @@ fn main(root: Root) {
   errs "contract-result-param" "fn f(result: Int) -> Int\n    ensures result > 0\n{\n    result\n}\nfn main(root: Root) {}\n" [ "E0143" ];
   errs "contract-generator" "fn f(n: Int) -> Iter[Int]\n    requires n > 0\n    ensures true\n{\n    yield n\n}\nfn main(root: Root) {}\n" [ "E0144" ];
   errs "contract-generator-requires" "fn f(n: Int) -> Iter[Int]\n    requires n > 0\n{\n    yield n\n}\nfn main(root: Root) {\n    for x in f(2) {\n        root.stdout.print(\"{x}\")\n    }\n}\n" [];
+  (* contracts on interface methods: both the interface's and the type's own *)
+  out "contracts-iface" "interface Shape {\n    fn area(self) -> Float\n        ensures result >= 0.0\n    fn scale(mut self, k: Float)\n        requires k > 0.0\n        ensures self.area() >= old(self.area()) || k < 1.0\n    fn name(self) -> Str\n    fn describe(self) -> Str\n        ensures result.len() > 0\n    {\n        \"{self.name()} {self.area()}\"\n    }\n}\n\ninterface Store[T] {\n    fn get(self, i: Int) -> T\n        requires 0 <= i && i < self.size()\n    fn size(self) -> Int\n        ensures result >= 0\n}\n\nstruct Sq {\n    s: Float,\n}\n\nfn area(self: Sq) -> Float { self.s * self.s }\n\nfn scale(mut self: Sq, k: Float)\n    requires k < 100.0\n{\n    self.s = self.s * k\n}\n\nfn name(self: Sq) -> Str { \"sq\" }\n\nstruct Ints {\n    xs: List[Int],\n}\n\nfn get(self: Ints, i: Int) -> Int { self.xs[i] }\n\nfn size(self: Ints) -> Int { self.xs.len() }\n\nstruct Neg {}\n\nfn area(self: Neg) -> Float { -1.0 }\n\nfn scale(mut self: Neg, k: Float) {}\n\nfn name(self: Neg) -> Str { \"neg\" }\n\nfn total[T: Shape](xs: List[T]) -> Float {\n    xs.map(|s| s.area()).fold(0.0, |a, b| a + b)\n}\n\nfn grow[T: Shape](mut x: T, k: Float) {\n    x.scale(k)\n}\n\nfn first[S: Store[T], T](s: S) -> T {\n    s.get(0)\n}\n\nfn all[S: Store[Int]](s: S) -> Int {\n    let mut t = 0\n    for i in 0..<s.size() {\n        t = t + s.get(i)\n    }\n    t\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    let d: dyn Shape = Sq { s: 2.0 }\n    out.print(\"{total([Sq { s: 1.0 }, Sq { s: 2.0 }])} {d.describe()}\")\n    let mut s = Sq { s: 1.0 }\n    grow(mut s, 3.0)\n    out.print(\"{s.s}\")\n    // the type's own requires holds too\n    out.print(\"{catch { let mut t = Sq { s: 1.0 }; grow(mut t, 200.0) }}\")\n    let ints = Ints { xs: [4, 5] }\n    out.print(\"{first(ints)} {all(ints)}\")\n    let empty = Ints { xs: [] }\n    out.print(\"{catch { first(empty) }}\")\n    out.print(\"{catch { let mut u = Sq { s: 1.0 }; grow(mut u, -1.0) }}\")\n    let neg: dyn Shape = Neg {}\n    out.print(\"{catch { neg.area() }}\")\n    out.print(\"{Neg {}.area()}\")\n}\n"
+    "5.0 sq 4.0\n3.0\nErr(\"requires failed: k < 100.0 (k = 200.0)\")\n4 9\nErr(\"requires failed: i < self.size() (i = 0, self.size() = 0)\")\nErr(\"requires failed: k > 0.0 (k = -1.0)\")\nErr(\"ensures failed: result >= 0.0 (result = -1.0)\")\n-1.0\n";
+  panics "contracts-iface-requires-panic" "interface Sized {\n    fn size(self) -> Int\n    fn take(self, n: Int) -> Int\n        requires n <= self.size()\n}\nstruct B { n: Int }\nfn size(self: B) -> Int { self.n }\nfn take(self: B, n: Int) -> Int { n }\nfn pick[T: Sized](x: T, n: Int) -> Int { x.take(n) }\nfn main(root: Root) {\n    root.stdout.print(\"{pick(B { n: 1 }, 3)}\")\n}\n" "requires failed: n <= self.size() (n = 3, self.size() = 1)";
+  out ~modules:[ ("shapes", "pub interface Shape {\n    fn area(self) -> Float\n        ensures result >= 0.0\n}\n\npub fn total[T: Shape](xs: List[T]) -> Float {\n    xs.map(|s| s.area()).fold(0.0, |a, b| a + b)\n}\n") ] "contracts-iface-module" "use shapes\n\nstruct Sq {\n    s: Float,\n}\n\nfn area(self: Sq) -> Float { self.s * self.s }\n\nfn main(root: Root) {\n    root.stdout.print(\"{shapes.total([Sq { s: 1.0 }])}\")\n}\n" "1.0\n";
+  errs "contract-iface-capability" "interface Sized {\n    fn size(self) -> Int\n    fn take(self, n: Int) -> Int\n        requires n <= self.size()\n}\n\ninterface Plain {\n    fn get(self) -> Int\n        ensures result > 0\n}\n\nstruct Loud {\n    out: Stdout,\n}\n\nfn size(self: Loud) -> Int { 3 }\n\nfn take(self: Loud, n: Int) -> Int { n }\n\nfn get(self: Loud) -> Int { 1 }\n\nfn pick[T: Sized](x: T) -> Int { x.take(2) }\n\nfn plain[T: Plain](x: T) -> Int { x.get() }\n\nfn main(root: Root) {\n    root.stdout.print(\"{pick(Loud { out: root.stdout })}\")\n    // Plain's contract does not read `self`\n    root.stdout.print(\"{plain(Loud { out: root.stdout })}\")\n}\n" [ "E0142" ];
+  says "contract-iface-capability-says" "interface Sized {\n    fn size(self) -> Int\n    fn take(self, n: Int) -> Int\n        requires n <= self.size()\n}\n\ninterface Plain {\n    fn get(self) -> Int\n        ensures result > 0\n}\n\nstruct Loud {\n    out: Stdout,\n}\n\nfn size(self: Loud) -> Int { 3 }\n\nfn take(self: Loud, n: Int) -> Int { n }\n\nfn get(self: Loud) -> Int { 1 }\n\nfn pick[T: Sized](x: T) -> Int { x.take(2) }\n\nfn plain[T: Plain](x: T) -> Int { x.get() }\n\nfn main(root: Root) {\n    root.stdout.print(\"{pick(Loud { out: root.stdout })}\")\n    // Plain's contract does not read `self`\n    root.stdout.print(\"{plain(Loud { out: root.stdout })}\")\n}\n" "E0142" "`Loud` cannot be used for `Sized`";
+  (* contracts on foreign functions, checked around the C call *)
+  out ~grants:{ no_grants with foreign = [ "c" ] } "contracts-foreign" "foreign \"c\" {\n    fn abs(n: Int32) -> Int32\n        requires n != -2147483648.to_int32()\n        ensures result >= 0.to_int32()\n    fn labs(n: Int) -> Int\n        ensures result == n\n    fn frexp(x: Float, mut exp: Int32) -> Float\n        ensures x == 0.0 || exp != old(exp)\n    fn strtol(s: Str, end: Out[Handle], base: Int32) -> Int\n        requires 2 <= base.to_int() && base.to_int() <= 36\n        ensures result.0 >= 0\n}\n\nfn main(root: Root) {\n    let f = root.foreign\n    root.stdout.print(\"{abs(f, -5.to_int32())}\")\n    let mut e: Int32 = 0.to_int32()\n    let m = frexp(f, 8.0, mut e)\n    root.stdout.print(\"{m} {e}\")\n    let (n, _) = strtol(f, \"42\", 10.to_int32())\n    root.stdout.print(\"{n}\")\n    root.stdout.print(\"{catch { strtol(f, \"42\", 1.to_int32()) }}\")\n    root.stdout.print(\"{labs(f, 3)}\")\n    root.stdout.print(\"{catch { labs(f, -3) }}\")\n}\n"
+    "5\n0.5 4\n42\nErr(\"requires failed: 2 <= base.to_int() (base.to_int() = 1)\")\n3\nErr(\"ensures failed: result == n (result = 3, n = -3)\")\n";
+  errs "contract-foreign-out" "interface Sized {\n    fn size(self) -> Int\n    fn take(self, n: Int) -> Int\n        ensures result == old(n)\n}\n\nforeign \"c\" {\n    fn strtol(s: Str, end: Out[Handle], base: Int32) -> Int\n        requires end.addr == 0\n    fn qsort(base: Handle, n: Int, size: Int, cmp: fn(Handle, Handle) -> Int32)\n        requires cmp(base, base) == 0.to_int32()\n}\n\nfn main(root: Root) {}\n" [ "E0143"; "E0142"; "E0142" ];
   out "default-methods"
     "interface Shape {\n    fn area(self) -> Float\n    fn describe(self) -> Str { \"area {self.area()}\" }\n}\nstruct Sq { s: Float }\nfn area(self: Sq) -> Float { self.s * self.s }\nstruct Odd { s: Float }\nfn area(self: Odd) -> Float { self.s }\nfn describe(self: Odd) -> Str { \"odd\" }\ninterface Counter {\n    fn get(self) -> Int\n    fn set(mut self, n: Int)\n    fn bump(mut self) { self.set(self.get() + 1) }\n}\nstruct T { n: Int }\nfn get(self: T) -> Int { self.n }\nfn set(mut self: T, n: Int) { self.n = n }\nfn show[S: Shape](s: S) -> Str { s.describe() }\nfn twice[C: Counter](mut c: C) { c.bump(); c.bump() }\nfn main(root: Root) {\n    let out = root.stdout\n    out.print(show(Sq { s: 2.0 }))\n    out.print(show(Odd { s: 2.0 }))\n    let d: dyn Shape = Sq { s: 3.0 }\n    out.print(d.describe())\n    let mut t = T { n: 1 }\n    twice(mut t)\n    out.print(\"{t.n}\")\n}\n"
     "area 4.0\nodd\narea 9.0\n3\n";
@@ -4640,18 +4734,17 @@ test "channels" {
        if (k = 0 || not (word s.[k - 1])) && (e >= String.length s || not (word s.[e])) then Some k else ident_at s name (k + 1)
    in
    (* what [name] is in the pieces: "static", "extern" (defined without
-      `static`), or "missing"; and whether the header names it *)
-   let linkage (header, pieces) name =
-     let def line =
-       line <> "" && line.[0] <> ' ' && String.ends_with ~suffix:") {" line
-       && match ident_at line name 0 with Some k -> k > 0 && k + String.length name < String.length line && line.[k + String.length name] = '(' | None -> false
-     in
+      `static`), or "missing"; and whether another piece's header (each
+      piece starts with the header items it uses) declares it *)
+   let linkage (_, pieces) name =
+     let named line = match ident_at line name 0 with Some k -> k > 0 && k + String.length name < String.length line && line.[k + String.length name] = '(' | None -> false in
+     let def line = line <> "" && line.[0] <> ' ' && String.ends_with ~suffix:") {" line && named line in
+     let proto line = line <> "" && line.[0] <> ' ' && String.ends_with ~suffix:");" line && named line in
+     let lines = List.map (String.split_on_char '\n') pieces in
      let found =
-       List.find_map
-         (fun p -> List.find_map (fun l -> if def l then Some (if String.starts_with ~prefix:"static " l then "static" else "extern") else None) (String.split_on_char '\n' p))
-         pieces
+       List.find_map (List.find_map (fun l -> if def l then Some (if String.starts_with ~prefix:"static " l then "static" else "extern") else None)) lines
      in
-     (Option.value found ~default:"missing", ident_at header name 0 <> None)
+     (Option.value found ~default:"missing", List.exists (fun ls -> not (List.exists def ls) && List.exists proto ls) lines)
    in
    let build_run name items want =
      let exe = Filename.concat tmpdir name in
@@ -5343,8 +5436,9 @@ bench "boom" {
       (o ^ e);
     let code, o2, e = run "props.lmn" props [ "test"; "--seed"; "5" ] in
     ok "cli-prop-seed" (code = 1 && o2 <> o && String.length o2 > 0) (o2 ^ e);
+    (* `run` puts the file last, so the file is what follows --seed here *)
     let code, _, e = run "props.lmn" props [ "test"; "--seed" ] in
-    ok "cli-prop-seed-value" (code = 2 && contains e "--bench-time, --run and --seed need a value") e;
+    ok "cli-prop-seed-value" (code = 2 && contains e "--seed needs an integer") e;
     let code, _, e = run "bench.lmn" "bench \"b\" for all (x: Int) {\n    x\n}\n" [ "check" ] in
     ok "cli-prop-bench" (code = 1 && contains e "a bench cannot be a property test") e;
     let code, _, e = run "untyped.lmn" "test \"t\" for all (x) {\n}\n" [ "check" ] in
@@ -8961,7 +9055,8 @@ fn main(root: Root) {
     // the most output allowed
     out.print("{compress.gunzip(text_gz, 5123)} {compress.gunzip(text_gz, 5124).is_ok()} {compress.unzlib(h("TEXT_ZLIB"), 100)}")
     // what this compressor writes, pinned in both backends
-    for level in [0, 1, 6, 9] {
+    let pinned: List[compress.Level] = [0, 1, 6, 9]
+    for level in pinned {
         let g = compress.gzip(text, level)
         out.print("gzip {level}: {g.len()} {hash.sha256_hex(g).slice(0, 16)} {compress.gunzip(g, 6000) == Ok(text)}")
     }
@@ -8972,8 +9067,9 @@ fn main(root: Root) {
     let inputs = [bytes([]), "a".to_bytes(), "abcabcabcabcabcabcabcabc".to_bytes(), bytes((0..<1000).map(|_| 0)), random, text, long]
     let mut sizes: List[Str] = []
     let mut right = 0
+    let levels: List[compress.Level] = [0, 1, 3, 4, 6, 9]
     for d in inputs {
-        for level in [0, 1, 3, 4, 6, 9] {
+        for level in levels {
             let raw = compress.deflate(d, level)
             if compress.inflate(raw, d.len()) == Ok(d) && compress.unzlib(compress.zlib(d, level), d.len()) == Ok(d) {
                 right = right + 1
@@ -9028,13 +9124,17 @@ fn main(root: Root) {
   in
   out "std-compress" compress_src
     "true true true\ntrue Ok(bytes([])) true\nErr(\"compress: the data is larger than the maximum of 5123 bytes\") true Err(\"compress: the data is larger than the maximum of 100 bytes\")\ngzip 0: 5147 d587bdfbc753f75c true\ngzip 1: 1510 ad6ed8a277066f5e true\ngzip 6: 1403 811e1ec02ef2b465 true\ngzip 9: 1403 13d47647f130d4b2 true\nzlib: 1391 1a27ffa6d9da2692 true\n42/42 0:2 1:3 24:6 1000:10 400:405 5124:1385 40000:633\n891568578 0 300286872 1\n1391/1391 prefixes refused\nErr(\"compress: not gzip data\")\nErr(\"compress: the data is cut off\")\nErr(\"compress: the gzip data's CRC-32 does not match\")\nErr(\"compress: the gzip data's length does not match\")\nErr(\"compress: bytes after the end of the gzip data, at byte 1391\")\nErr(\"compress: gzip compression method 9 is not deflate\")\nErr(\"compress: reserved gzip header flags are set\")\nErr(\"compress: not zlib data\")\nErr(\"compress: zlib data with a preset dictionary is not supported\")\nErr(\"compress: the zlib data's Adler-32 does not match\")\nErr(\"compress: a block of the reserved type 3\")\nErr(\"compress: a stored block's length does not match its complement\")\nErr(\"compress: bytes after the end of the deflate data, at byte 6\")\nErr(\"compress: bytes after the end of the deflate data, at byte 2\")\ntrue Err(\"compress: the data is larger than the maximum of 100000 bytes\")\n";
-  panics "std-compress-level" "use compress\n\nfn main(root: Root) {\n    root.stdout.print(\"{compress.gzip(bytes([]), 10)}\")\n}\n" "compress: level 10 is not 0 to 9";
+  (* a level is a refined type: a literal out of range is refused where it
+     is written, and any other level is checked by `compress.Level.from` *)
+  errs "std-compress-level" "use compress\n\nfn main(root: Root) {\n    root.stdout.print(\"{compress.gzip(bytes([]), 10)}\")\n}\n" [ "E0140" ];
+  out "std-compress-level-from" "use compress\n\nfn main(root: Root) {\n    let n = 12\n    root.stdout.print(\"{compress.Level.from(n).map(|l| compress.gzip(bytes([]), l).len())} {compress.Level.from(1).map(|l| compress.gzip(bytes([]), l).len())}\")\n}\n"
+    "Err(\"expected a whole number from 0 to 9, found 12\") Ok(20)\n";
   (* what this compressor writes, read back by the system's gzip and by zlib *)
   if selected "std-compress-system" then begin
     let text = fixture "text.txt" in
     let src =
       replace_all "TEXT" (hex_of text)
-        "use compress\nuse hex\n\nfn main(root: Root) {\n    let text = hex.decode(\"TEXT\") ?? bytes([])\n    for level in [0, 1, 6, 9] {\n        root.stdout.print(hex.encode(compress.gzip(text, level)))\n    }\n    root.stdout.print(hex.encode(compress.zlib(text, 9)))\n}\n"
+        "use compress\nuse hex\n\nfn main(root: Root) {\n    let text = hex.decode(\"TEXT\") ?? bytes([])\n    let levels: List[compress.Level] = [0, 1, 6, 9]\n    for level in levels {\n        root.stdout.print(hex.encode(compress.gzip(text, level)))\n    }\n    root.stdout.print(hex.encode(compress.zlib(text, 9)))\n}\n"
     in
     match eval_now "std-compress-system" src with
     | `Failed e -> ok "std-compress-system" false e
@@ -18314,6 +18414,16 @@ fn main(root: Root) {
   out "refined-module" ~modules:[ ("net", "pub type Port = Int where 1..=65535\n\npub fn show(p: Port) -> Str {\n    \"port {p}\"\n}\n") ]
     "use net\n\nfn main(root: Root) {\n    let p: net.Port = 22\n    root.stdout.print(net.show(p))\n    match net.Port.from(0) {\n        Ok(q) => root.stdout.print(\"{q}\"),\n        Err(e) => root.stdout.print(e),\n    }\n}\n"
     "port 22\nexpected a whole number from 1 to 65535, found 0\n";
+  (* `Port.from` without the call is a function value: flags check a
+     value with it, and std takes refined types (compress.Level, url.Port) *)
+  out "refined-value"
+    "// A refined type's `from` without the call is a function value, so a\n// flag's value is checked by it; the standard library takes refined\n// types where it checked a range when the program ran.\nuse compress\nuse flags\nuse url\n\ntype Port = Int where 1..=65535\ntype Label = Str where len 1..=63, matches \"[a-z0-9-]+\"\n\nfn apply[T](n: Int, check: fn(Int) -> Result[T, Str]) -> Result[T, Str] {\n    check(n)\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    let f = Port.from\n    out.print(\"{f(0)} {apply(80, Port.from)} {[\"a\", \"B\"].map(Label.from)}\")\n    let spec = flags.spec(\"serve\", \"Serve.\")\n        .option(\"port\", \"p\", \"where to listen\").default(\"8080\")\n        .option(\"namespace\", \"n\").default(\"default\")\n        .positional(\"NAME\")\n    for args in [[\"web\"], [\"--port\", \"0\", \"web\"], [\"-n\", \"Bad\", \"web\"], [\"-p\", \"443\", \"Web\"]] {\n        match spec.parse(args) {\n            Ok(p) => {\n                let port: Result[Port, Str] = p.int_as(\"port\", Port.from)\n                let ns = p.str_as(\"namespace\", Label.from)\n                let name = p.arg_as(\"NAME\", Label.from)\n                out.print(\"{port} {ns} {name}\")\n            },\n            Err(e) => out.print(e),\n        }\n    }\n    let level: compress.Level = 9\n    let d = \"hello hello hello\".to_bytes()\n    out.print(\"{compress.gunzip(compress.gzip(d, level), 100).map(|b| b.to_str())} {compress.Level.from(10)}\")\n    out.print(\"{url.parse(\"http://a:8080/x\").map(|u| u.port)} {url.default_port(\"https\")}\")\n}\n"
+    "Err(\"expected a whole number from 1 to 65535, found 0\") Ok(80) [Ok(\"a\"), Err(\"expected a string that matches `[a-z0-9-]+`\")]\nOk(8080) Ok(\"default\") Ok(\"web\")\nErr(\"flags: --port: expected a whole number from 1 to 65535, found 0\") Ok(\"default\") Ok(\"web\")\nOk(8080) Err(\"flags: --namespace: expected a string that matches `[a-z0-9-]+`\") Ok(\"web\")\nOk(443) Ok(\"default\") Err(\"flags: NAME: expected a string that matches `[a-z0-9-]+`\")\nOk(\"hello hello hello\") Err(\"expected a whole number from 0 to 9, found 10\")\nOk(Some(8080)) Some(443)\n";
+  out "refined-value-module" ~modules:[ ("net", "pub type Port = Int where 1..=65535\n") ]
+    "use net\n\nfn main(root: Root) {\n    let check = net.Port.from\n    root.stdout.print(\"{[80, 0].map(check)}\")\n}\n"
+    "[Ok(80), Err(\"expected a whole number from 1 to 65535, found 0\")]\n";
+  errs "refined-value-other" "type Port = Int where 1..=65535\n\nfn main() {\n    let f = Port.into\n}\n" [ "E0108" ];
+  errs "refined-std-level" "// A literal given to the standard library's refined parameters is\n// checked, and any other value needs the type's `from`.\nuse compress\n\nfn main() {\n    let d = compress.gzip(\"x\".to_bytes(), 12)\n    let n = 3\n    let e = compress.zlib(\"x\".to_bytes(), n)\n}\n" [ "E0140"; "E0201" ];
   (* a literal inside a constructor or a tuple is checked against the
      refined type expected; a refined type has methods; and a shape *)
   out "refined-follow"
@@ -19270,6 +19380,16 @@ fn main(root: Root) -> Result[(), Str] {
   ok "pkg-udp" (udp_codes "\"net\"" = [ "E0320"; "E0320" ] && udp_codes "\"listen\"" = [ "E0320" ] && udp_codes "\"net\", \"listen\"" = []) "net: UdpConn; listen: UdpListener, UdpPeer";
   put "app/main.lmn" app;
   ok "pkg-bad-toml" (pkg_codes "[package]\nname = \"app\"\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"disk\"] }\n" = [ "E0321" ]) "bad cap";
+  (* editions (SPEC.md section 20): one this compiler knows, a later year
+     (E0327), or no edition at all (E0321); a dependency's counts too *)
+  let toml extra = "[package]\nname = \"app\"\n" ^ extra ^ "\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"net\"] }\n" in
+  let edition e = pkg_codes (toml (sprintf "edition = \"%s\"\n" e)) in
+  let none = pkg_codes (toml "") in
+  ok "pkg-edition" (edition "2027" = none && edition "2031" = [ "E0327" ] && edition "27" = [ "E0321" ]) (String.concat "," (edition "2027" @ none));
+  put "fetch/limen.toml" "[package]\nname = \"fetch\"\nedition = \"2031\"\n";
+  let dep_newer = edition "2027" in
+  Sys.remove (Filename.concat pdir "fetch/limen.toml");
+  ok "pkg-edition-dep" (dep_newer = [ "E0327" ] && edition "2027" = none) (String.concat "," dep_newer);
   ok "pkg-missing-dir" (pkg_codes "[package]\nname = \"app\"\n[dependencies]\nother = { path = \"../nope\" }\n" = [ "E0401" ]) "fetch not found";
   (* a dependency taking a kube.Client needs only what the client holds
      (net, fs), not the exec and clock of a kubeconfig's exec plugin, which

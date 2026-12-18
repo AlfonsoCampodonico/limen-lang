@@ -442,15 +442,20 @@ book and SPEC.md describe 1.0 exactly.
   `put_i16_le` and the rest). A foreign `mut b: Bytes` is a `void *` C
   writes into. hex, base64, uuid, hash, compress, websocket, postgres and
   redis build their bytes this way instead of through `List[Int]`.
-- Editions: how the language changes after 1.0 without breaking what
-  built on it, as Rust's editions do. A package says in limen.toml which
-  edition it is written in (`edition = "2027"`, 1.0's when it says
-  none); a new edition may change syntax or what a warning becomes, the
-  packages of different editions in one program still call each other,
-  and `limen fmt --edition` moves a package to the next. Both compilers
-  keep every edition they have shipped. The promise is written in these
-  terms, so they are decided before it: what an edition may change, what
-  only a new major version may, and how long a deprecation lasts.
+- The stability promise and editions (written): SPEC.md section 20 and
+  the book's appendix E say what 1.x keeps (the language, the standard
+  library, capabilities, limen.toml and limen.lock, diagnostic codes, the
+  commands and their `--json`, foreign blocks), what it does not (message
+  wording, new warnings, the emitted C, performance, `limen eval`), its
+  two exceptions (soundness and security fixes), how long a deprecation
+  lasts, and what an edition may and may not change. Both compilers read
+  `edition = "2027"` in limen.toml, 1.0's and the default, a package's
+  own and a dependency's, and refuse a later one (E0327). Left, all small
+  and in both compilers: the built-in methods a release adds, so a file's
+  own method of that name hides a newer one (W0006) instead of clashing
+  (E0106); `limen = "1.2"` in limen.toml, which needs each compiler to
+  know its own version; and `limen fmt --edition`, once there is a second
+  edition to move to.
 
 The syntax and the meaning of types are fixed by the promise, so these are
 decided, and built, before it, though none breaks a program written today:
@@ -465,9 +470,12 @@ decided, and built, before it, though none breaks a program written today:
   struct holding one has a shape, and a literal inside a constructor
   (`Some(80)` as an `Option[Port]`) is checked too. A `Str` can be
   refined by a pattern of the `regex` module, `Str where matches "..."`,
-  checked as literals are. Still open: command-line flags, `limen gen`
-  writing a schema's `pattern` as one, and the standard library's own
-  signatures (ports, sizes, timeouts), which is why this is in 1.0.
+  checked as literals are. `Port.from` is a value too, so a flag is
+  checked by `p.int_as("port", Port.from)`, and the standard library
+  takes refined types where a range was checked at run time:
+  `compress.Level`, `url.Port`, and the sizes of pools, buffers, chunks
+  and worker groups. Still open: `limen gen` writing a schema's `pattern`
+  as one.
 - Formatting inside interpolation (done): `"{total:.2}"`, `"{n:>8}"`,
   `"{id:x}"`, `"{n:,}"`, `"{r:.1%}"`, checked against the value's type at
   compile time (E0150). In 1.0 because it fixes what `:` means inside a
@@ -719,8 +727,10 @@ of it breaks code, so it can land in a 1.x.
   5, xs.len() = 3)`) at the caller's line or the function's; a direct
   call drops its `requires` check when an enclosing `if`, a `for i in
   a..<b`, the caller's own `requires` or a parameter's refined type shows
-  it, and a `requires` drops the bounds checks it covers in the body. Not
-  yet: contracts on interface methods and foreign functions.
+  it, and a `requires` drops the bounds checks it covers in the body.
+  Interface methods and foreign functions take them too: an interface's
+  hold around every call through it, the type's own as well, and a
+  foreign function's are checked around the C call.
 - A quick build and a strict one. `limen build --dev` and `run` skip
   the checks that only find mistakes and change nothing in the program
   (contracts the compiler would try to show, `limen lint`, the
@@ -766,10 +776,10 @@ of it breaks code, so it can land in a 1.x.
   `Simd[T, N]` with the operators lane by lane, masks, `choose` and
   reductions, and a `Float32` type for its lanes (SPEC.md sections 3, 5
   and 11), loads with `simd(src, at)` from `Bytes` and lists, stores
-  with `b.put_simd(at, v)`, `shuffle` and `shuffle_with`, conversions
-  between lane types, a length generic over `N`, and `Float32` and
-  `Simd` in `@derive(shape)`. Still to come: stores into lists, and
-  `Float32` and `Simd` in the json, yaml and toml codecs.
+  with `put_simd(at, v)` into `Bytes` and lists, `shuffle` and
+  `shuffle_with`, conversions between lane types, a length generic over
+  `N`, and `Float32` and `Simd` in `@derive(shape)` and in the json,
+  yaml and toml codecs (a `Simd` as an array of its lanes).
 - Builds without the runtime: no heap, no fibers and no poller, for
   microcontrollers, with volatile reads and writes of device registers
   and inline assembly. Rust's `no_std` is the model. Last, because it

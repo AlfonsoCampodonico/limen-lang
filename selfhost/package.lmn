@@ -4,6 +4,7 @@
 //
 //     [package]
 //     name = "app"
+//     edition = "2027"
 //
 //     [grants]
 //     fs = "data:ro"
@@ -23,7 +24,8 @@
 //
 // Only the subset of TOML a manifest needs is read: tables, strings,
 // string arrays and inline tables. Every problem is E0321, at the place in
-// the file, with the OCaml reader's message.
+// the file, with the OCaml reader's message, except an edition newer than
+// this compiler knows (E0327).
 use ast
 use diag
 use paths
@@ -374,6 +376,10 @@ pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
             m = match (t.name, k.value) {
                 ("package", VStr(s)) if k.name == "name" => { m with name: s },
                 ("package", VStr(_)) if k.name == "version" || k.name == "description" => m,
+                ("package", VStr(e)) if k.name == "edition" => {
+                    check_edition(e, k.span)?
+                    m
+                },
                 ("package", _) => {
                     return Err(bad(k.span, "unknown or malformed key in [package]"))
                 },
@@ -454,6 +460,15 @@ pub fn parse_package(name: Str, file: Int, path: Str, src: Str) -> Result[List[D
         },
         None => {},
     }
+    // its edition counts, since its files are checked under it
+    for t in all.filter(|t| t.name == "package" && !t.array) {
+        for k in t.keys {
+            match k.value {
+                VStr(e) if k.name == "edition" => check_edition(e, k.span)?,
+                _ => {},
+            }
+        }
+    }
     let mut deps: List[Dep] = []
     for t in all.filter(|t| t.name == "dependencies" && !t.array) {
         for k in t.keys {
@@ -465,6 +480,27 @@ pub fn parse_package(name: Str, file: Int, path: Str, src: Str) -> Result[List[D
         }
     }
     Ok(deps)
+}
+
+// The editions this compiler checks, oldest first (SPEC.md section 20). A
+// package that names none is in the first, 1.0's.
+pub fn editions() -> List[Str] {
+    ["2027"]
+}
+
+// `edition = "..."` in [package]: one this compiler knows; a later year is
+// E0327, anything else a malformed limen.toml (E0321).
+fn check_edition(e: Str, span: ast.Span) -> Result[(), diag.Diag] {
+    let known = editions()
+    if known.contains(e) {
+        return Ok(())
+    }
+    let all = known.join(" and ")
+    let latest = known.last() ?? ""
+    if e.len() == 4 && e.bytes().all(|c| c >= 48 && c <= 57) && e > latest {
+        return Err(diag.error("E0327", span, "edition `{e}` needs a newer Limen than this one, which knows {all}"))
+    }
+    Err(diag.error("E0321", span, "`{e}` is not an edition; this Limen knows {all}"))
 }
 
 // The capability words of a dependency's `caps`, or of a line of [caps].

@@ -1,0 +1,8 @@
+pub interface Shape {
+    fn area(self) -> Float
+        ensures result >= 0.0
+}
+
+pub fn total[T: Shape](xs: List[T]) -> Float {
+    xs.map(|s| s.area()).fold(0.0, |a, b| a + b)
+}

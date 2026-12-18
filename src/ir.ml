@@ -121,6 +121,7 @@ and mutation =
   | MRemove of atom (* map: key *)
   | MBytes of string * atom list * Span.t
   | MTruncate of atom * Span.t (* list: keep the first n items *)
+  | MSimd of atom * atom * Span.t (* list: a Simd's lanes written from an index *)
       (* Bytes: a method that changes them (`push`, `put_u32_be`, ...) or
          "set" for `b[i] = x`, with its arguments, which it borrows *)
 
@@ -137,7 +138,7 @@ let place_roots = function
 let arg_values args = List.filter_map (function ByValue a -> Some a | ByPlace _ -> None) args
 let arg_borrows args = List.concat_map (function ByValue _ -> [] | ByPlace (v, steps) -> V v :: step_atoms steps) args
 
-let mut_atoms = function MSet a | MPush a | MRemove a | MTruncate (a, _) -> [ a ] | MPut (k, v) -> [ k; v ] | MBytes (_, xs, _) -> xs
+let mut_atoms = function MSet a | MPush a | MRemove a | MTruncate (a, _) -> [ a ] | MPut (k, v) | MSimd (k, v, _) -> [ k; v ] | MBytes (_, xs, _) -> xs
 
 type fn = {
   fname : string;

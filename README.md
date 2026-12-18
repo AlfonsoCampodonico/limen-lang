@@ -1,11 +1,36 @@
 # Limen
 
-A small compiled language where code can only do what it was handed.
+**Code an AI writes can only do what you hand it.**
 
-There is no global `print`, `open` or `http.get`. A program starts with one
-value, `root`, holding everything it was granted, and passes narrower pieces
-of it to the functions that need them. A function's signature tells you
-everything it can do, and the compiler checks it.
+[![CI](https://github.com/AlfonsoCampodonico/limen-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/AlfonsoCampodonico/limen-lang/actions/workflows/ci.yml)
+[![License: MIT or Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue)](#license)
+[![The Limen Book](https://img.shields.io/badge/docs-the%20Limen%20Book-orange)](https://book.limen-lang.org)
+
+Limen is a compiled language with no global `print`, `open` or `http.get`.
+A function can only touch the files, network, clock or output it was passed,
+so its signature is the full list of what it can do, and the compiler holds
+it to that. That goes for your code, for every dependency, and for the code
+an agent wrote while you weren't looking.
+
+<p align="center"><img src="docs/demo/demo.svg" alt="limen run prints 8 words; limen caps lists what each function can reach; limen check refuses a dependency that takes the network without being granted it" width="820"></p>
+
+## Try it
+
+```bash
+curl -fsSL https://limen-lang.org/install | sh
+limen new hello && limen run hello/main.lmn
+```
+
+macOS on Apple silicon (through Homebrew when you have it) and Linux on x86-64
+and arm64 (a `.deb` on Debian 12+ and Ubuntu 22.04+). Limen compiles through
+C, so you also need a C compiler. Or skip installing and use the
+[playground](https://book.limen-lang.org/play), which runs the compiler in your
+browser.
+
+## How it works
+
+A program starts with one value, `root`, holding everything it was granted,
+and passes narrower pieces of it to the functions that need them.
 
 ```limen
 fn main(root: Root) -> Result[(), IoError] {
@@ -41,33 +66,41 @@ count_words  pure
 report       Stdout
 ```
 
-## Install
+Three things follow from that:
 
-```bash
-curl -fsSL https://limen-lang.org/install | sh
-```
+- **A function can't reach what it wasn't given.** `count_words` above has no
+  way to open a socket: there is no `root` in scope and no global to call.
+  For it to phone home, its signature has to change to take a `Net`, and
+  every caller has to hand one over. That shows up in review.
+- **Dependencies declare what they may receive.** Each one in `limen.toml`
+  lists its capabilities, and a package that takes more doesn't build:
 
-macOS on Apple silicon (through Homebrew when you have it) and Linux on x86-64
-and arm64 (a `.deb` on Debian 12+ and Ubuntu 22.04+). Limen compiles through
-C, so you also need a C compiler. The latest release is 0.9.5; 1.0 is next.
+  ```console
+  $ limen check main.lmn
+  error[E0320]: dependency `summarize` uses capability `Net`, which limen.toml does not grant it
+    --> ./limen.toml:5:1
+     |
+   5 | summarize = { path = "../summarize", caps = [] }
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = note: `summarize.summarize` takes `Net` (./../summarize/summarize.lmn:1)
+    = note: to allow it, add "net" to its caps
+  ```
+
+- **Grants narrow and stack.** `fs.under("data").read_only()`,
+  `net.only("api.example.com")`, revocable handles, and an operating-system
+  sandbox built from the same grants, so C code called through the foreign
+  function interface stays inside them too.
 
 ## Learn it
 
 - [The Limen Book](https://book.limen-lang.org) teaches the language a chapter
-  at a time, with every example run by the real compiler. Its playground runs
-  Limen in your browser.
-- [SPEC.md](SPEC.md) is the full reference.
+  at a time, with every example run by the real compiler.
+- [SPEC.md](SPEC.md) is the full reference, written so that a person or a
+  model can learn the whole language from it.
 - [`examples/`](examples) has programs to read, from `hello.lmn` to a
-  Kubernetes operator (`site_operator.lmn`).
+  Kubernetes operator with leader election (`site_operator.lmn`).
 
-## Why Limen
-
-**Capabilities.** Narrow them before you pass them on
-(`fs.under("data").read_only()`, `net.only("api.example.com")`), revoke them,
-and see what every function can reach with `limen caps`. Each dependency in
-`limen.toml` lists the capabilities it may receive, and the compiler holds it
-to that. Programs also run in an operating-system sandbox built from the same
-grants, so foreign C code stays inside them too.
+## What else is in it
 
 **Fast native code.** Single-threaded, Limen runs level with C on the
 benchmarks in `bench/`. Small programs build faster than Go or Rust from
@@ -129,7 +162,9 @@ described in [dev/release/README.md](dev/release/README.md).
 | `editors/vscode/` | highlighting and the language server for VS Code |
 | `examples/`, `bench/` | programs to read, and the benchmarks |
 
-What's still missing is in [ROADMAP.md](ROADMAP.md).
+What's still missing is in [ROADMAP.md](ROADMAP.md). Issues and pull requests
+are welcome, and if the idea is interesting to you, a star helps other people
+find it.
 
 ## License
 

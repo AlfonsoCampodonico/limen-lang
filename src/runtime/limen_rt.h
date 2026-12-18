@@ -875,6 +875,15 @@ static inline unsigned char *w_simd_wr(WStr **p, int64_t at, int64_t n, const ch
     __typeof__(v) v_ = (v);                                                 \
     memcpy(w_simd_wr((p), (at), (int64_t)sizeof v_, (where)), &v_, sizeof v_); \
   } while (0)
+/* `xs.put_simd(at, v)` on a list made unique: its n items from at are
+   v's lanes, all checked before any is written. */
+#define W_LIST_PUT_SIMD(l, at, v, n, where)                                 \
+  do {                                                                      \
+    __typeof__(v) v_ = (v);                                                 \
+    int64_t a_ = (at);                                                      \
+    if (a_ < 0 || a_ > (l)->len - (n)) w_panic_list_span(a_, (n), (l)->len, (where)); \
+    for (int i_ = 0; i_ < (n); i_++) (l)->data[a_ + i_] = v_[i_];           \
+  } while (0)
 #define W_BYTES_FIXED(name, T, n, be)                                                                                  \
   static inline T Bytes_##name(WStr *b, int64_t at, const char *where) { return (T)w_bytes_rd(b, at, n, be, where); } \
   static inline void Bytes_put_##name(WStr **p, int64_t at, T x, const char *where) { w_bytes_wr(p, at, (uint64_t)x, n, be, where); }

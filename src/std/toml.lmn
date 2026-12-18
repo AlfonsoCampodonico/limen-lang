@@ -1471,6 +1471,19 @@ fn of_float(x: Float) -> Node {
     Is(Float(x))
 }
 
+// A Float32 is a number: its 6-digit text when that reads back as the
+// same Float32 (0.1 is 0.1), else the Float it is exactly.
+fn of_float32(x: Float32) -> Node {
+    Is(Float(float32_number(x)))
+}
+
+fn float32_number(x: Float32) -> Float {
+    match x.to_str().parse_float() {
+        Some(f) if f.to_float32() == x => f,
+        _ => x.to_float(),
+    }
+}
+
 fn of_str(x: Str) -> Node {
     Is(Str(x))
 }
@@ -1940,6 +1953,16 @@ fn from_float(n: Node, at: Str) -> Result[Float, Str] {
         Some(x) => Ok(x),
         None => Err(wrong(at, "a number", n)),
     }
+}
+
+// the nearest Float32; a finite number past its largest is an error
+fn from_float32(n: Node, at: Str) -> Result[Float32, Str] {
+    let x = from_float(n, at)?
+    let y = x.to_float32()
+    if x - x == 0.0 && y - y != 0.0 {
+        return Err(outside(at, "a number within Float32's range", x.to_str()))
+    }
+    Ok(y)
 }
 
 // A date-time read into a `Str` is its text, as `datetime_text` writes it.

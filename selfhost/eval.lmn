@@ -56,6 +56,8 @@ enum Leaf {
     LBytes(Str, List[eval_value.Value]),
     // a list's first n items, already checked
     LTruncate(Int),
+    // a list's items from an index, a Simd's lanes
+    LSimd(Int, List[eval_value.Value]),
 }
 
 struct Ev {
@@ -396,6 +398,7 @@ fn stmt(mut self: Ev, mut env: Map[Int, eval_value.Value], s: ir.Stmt) -> Flow {
                 MRemove(k) => LRemove(atom(env, k)),
                 MBytes(n, xs, _) => LBytes(n, bytes_args(env, n, xs)),
                 MTruncate(k, _) => LTruncate(eval_value.int_of(atom(env, k))),
+                MSimd(k, x, _) => LSimd(eval_value.int_of(atom(env, k)), eval_value.list_of(atom(env, x))),
             }
             match self.place(env, v, steps) {
                 Ok(hops) => {
@@ -409,6 +412,17 @@ fn stmt(mut self: Ev, mut env: Map[Int, eval_value.Value], s: ir.Stmt) -> Flow {
                             let k = eval_value.int_of(atom(env, k))
                             if k < 0 || k > n {
                                 return self.panic_at("cannot truncate a list of length {n} to {k}", sp)
+                            }
+                        },
+                        MSimd(k, x, sp) => {
+                            let len = match self.get(env, env[v.id], steps) {
+                                Ok(cur) => eval_value.list_of(cur).len(),
+                                Err(_) => 0,
+                            }
+                            let at = eval_value.int_of(atom(env, k))
+                            let n = eval_value.list_of(atom(env, x)).len()
+                            if at < 0 || at > len - n {
+                                return self.panic_at("{n} items at offset {at} are out of range for a list of length {len}", sp)
                             }
                         },
                         MBytes(n, xs, sp) => {
@@ -465,8 +479,11 @@ fn atom(env: Map[Int, eval_value.Value], a: ir.Atom) -> eval_value.Value {
 // writes, little-endian, as natively.
 fn bytes_args(env: Map[Int, eval_value.Value], n: Str, xs: List[ir.Atom]) -> List[eval_value.Value] {
     let vs = atoms(env, xs)
-    match (n, ir.atom_ty(xs[xs.len() - 1])) {
-        ("put_simd", TSimd(l, _)) => [vs[0], VBytes(eval_prims.simd_bytes(l, eval_value.list_of(vs[1])))],
+    if n != "put_simd" || xs.is_empty() {
+        return vs
+    }
+    match ir.atom_ty(xs[xs.len() - 1]) {
+        TSimd(l, _) => [vs[0], VBytes(eval_prims.simd_bytes(l, eval_value.list_of(vs[1])))],
         _ => vs,
     }
 }
@@ -543,6 +560,10 @@ fn set_at(v: eval_value.Value, hops: List[Hop], i: Int, leaf: Leaf) -> eval_valu
             },
             LBytes(n, args) => VBytes(eval_prims.bytes_change(eval_value.bytes_of(v), n, args)),
             LTruncate(k) => VList(eval_value.list_of(v).take(k)),
+            LSimd(at, lanes) => {
+                let xs = eval_value.list_of(v)
+                VList(xs.take(at) + lanes + xs.skip(at + lanes.len()))
+            },
         }
     }
     match (hops[i], v) {

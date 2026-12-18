@@ -491,6 +491,12 @@ pub struct IfaceDecl {
     // each becomes a generic function, `Shape$describe`, and the interface
     // keeps none.
     pub bodies: List[(Str, Block)],
+    // the methods written with `requires` or `ensures` (SPEC 4,
+    // Contracts): their conditions, as a function's. When modules load
+    // each becomes a generic function, `Shape$area$via`, with those
+    // contracts, that calls the method; a call through the interface calls
+    // it instead, and the interface keeps none.
+    pub contracts: List[(Str, List[(Bool, Expr)])],
 }
 
 // `type Seen = Map[Str, Int]`

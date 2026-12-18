@@ -1085,7 +1085,15 @@ fn register_types(mut cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
                     cx.iface_gen[f.name] = f.generics
                 }
             },
-            IFn(_) | IType(_) => {},
+            IFn(d) => {
+                // `I$m$via$requires`: does a condition read `self`?
+                if d.name.contains("$via") && (d.name.ends_with("$requires") || d.name.ends_with("$ensures")) {
+                    if walk.block(d.body).any(|x| match x.desc { EVar(n) => n == "self", _ => false }) {
+                        cx.self_contracts[d.name.slice(0, d.name.index_of("$") ?? 0)] = true
+                    }
+                }
+            },
+            IType(_) => {},
         }
     }
 }
@@ -2196,7 +2204,31 @@ fn check_pending(cx: env.Cx, mut st: env.State, mut ds: Decls) {
                 }
                 "{shown} cannot be a map key: keys are Int, Str, Bytes, Bool, and tuples, structs and enums of them"
             }),
-            _ => checker.satisfies(mut st, cx, p.span.file, p.ty, p.bound),
+            _ => match checker.satisfies(mut st, cx, p.span.file, p.ty, p.bound) {
+                None if cx.self_contracts.contains(i) => {
+                    // its contracts call the value's methods, which must only compute
+                    let t = st.subst.repr(p.ty)
+                    let what = match st.held(t) {
+                        Some(h) => Some(h),
+                        None => if st.subst.has_fn(t) {
+                            Some("`{st.show(t)}` holds a function")
+                        } else if st.subst.has_chan(t) {
+                            Some("`{st.show(t)}` holds a channel, `Atomic` or `Shared`")
+                        } else {
+                            None
+                        },
+                    }
+                    match what {
+                        Some(h) => {
+                            ds = { ds with reported: ds.reported + [key] }
+                            st.report(diag.error("E0142", p.span, "`{st.show(t)}` cannot be used for `{st.show_bound(p.bound)}`, required of `{p.param}`: {h}, and the interface's contracts call its methods").note("a contract only computes, so the value it reads holds no capability, function or channel"))
+                        },
+                        None => {},
+                    }
+                    None
+                },
+                why => why,
+            },
         }
         match why {
             Some(why) => {

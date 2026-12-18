@@ -198,12 +198,14 @@ pub enum Mutation {
     MBytes(Str, List[Atom], ast.Span),
     // a list: keep the first n items
     MTruncate(Atom, ast.Span),
+    // a list: a Simd's lanes written from an index
+    MSimd(Atom, Atom, ast.Span),
 }
 
 pub fn mut_atoms(m: Mutation) -> List[Atom] {
     match m {
         MSet(a) | MPush(a) | MRemove(a) | MTruncate(a, _) => [a],
-        MPut(k, v) => [k, v],
+        MPut(k, v) | MSimd(k, v, _) => [k, v],
         MBytes(_, xs, _) => xs,
     }
 }
