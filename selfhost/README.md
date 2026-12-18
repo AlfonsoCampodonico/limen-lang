@@ -166,6 +166,13 @@ What each file does, in pipeline order:
   and JSON, each file after `--fix`, and what the language server
   publishes); `LINT_ACCEPT=1 sh
   selfhost/check.sh` writes them anew.
+- `schemagen.lmn` is `limen gen`, which only this compiler has: Limen
+  types from a CustomResourceDefinition or an OpenAPI 3 or Swagger 2
+  description (SPEC.md section 17), as text for the program to keep.
+  `check.sh` holds it to the files written in `tests/gen/` (one per
+  schema there), runs the tests of `tests/gen/main.lmn` on them, and
+  compares its command lines with `tests/gen/commands.out`;
+  `GEN_ACCEPT=1 sh selfhost/check.sh` writes them anew.
 - `stamp.lmn` is the front-end stamp, which only this compiler has: what
   `check`, `build`, `run` and `test` said of a program, kept in the build
   cache (`front/KEY`) with every input that decided it, so a command on
