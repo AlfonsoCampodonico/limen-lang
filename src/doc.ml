@@ -128,8 +128,9 @@ let field_sig text (s : struct_decl) ((f, fsp, (te : ty_expr)), own) =
   else
     let key = match own with Some (_, _, asp) -> " " ^ slice text asp | None -> "" in
     let num = match List.assoc_opt f s.st_nums with Some (_, asp) -> " " ^ slice text asp | None -> "" in
+    let tag = match List.assoc_opt f s.st_tags with Some (_, asp) -> " " ^ slice text asp | None -> "" in
     let dep = match List.assoc_opt f s.st_field_deprecated with Some (_, asp) -> " " ^ slice text asp | None -> "" in
-    f ^ ": " ^ slice text te.tspan ^ key ^ num ^ dep
+    f ^ ": " ^ slice text te.tspan ^ key ^ num ^ tag ^ dep
 
 let variant_sig text (e : enum_decl) v (tes : ty_expr list) =
   (if tes = [] then v else v ^ "(" ^ String.concat ", " (List.map (fun (te : ty_expr) -> slice text te.tspan) tes) ^ ")")

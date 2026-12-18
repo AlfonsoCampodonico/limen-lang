@@ -757,7 +757,7 @@ let after hi spans = List.fold_left (fun hi sp -> match sp with Some (sp : Span.
 let field_end (s : struct_decl) ((f, fsp, (t : ty_expr)), own) =
   after t.tspan.hi
     [ Option.map (fun (_, _, asp) -> asp) own;
-      own_attr s.st_attr_of s.st_nums f fsp; own_attr s.st_attr_of s.st_field_deprecated f fsp ]
+      own_attr s.st_attr_of s.st_nums f fsp; own_attr s.st_attr_of s.st_tags f fsp; own_attr s.st_attr_of s.st_field_deprecated f fsp ]
 
 let variant_end (e : enum_decl) v (vsp : Span.t) ts =
   after
@@ -886,6 +886,7 @@ let item c (it : item) =
         let attrs =
           (match own with Some (_, _, asp) -> " " ^ slice c asp | None -> "")
           ^ attr (own_attr s.st_attr_of s.st_nums f fsp)
+          ^ attr (own_attr s.st_attr_of s.st_tags f fsp)
           ^ attr (own_attr s.st_attr_of s.st_field_deprecated f fsp)
         in
         add c ((if pub_field s fsp then "pub " else "") ^ (if List.mem f s.st_embeds then ty t else f ^ ": " ^ ty t) ^ attrs ^ ",");

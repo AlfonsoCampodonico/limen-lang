@@ -510,8 +510,16 @@ of it breaks code, so it can land in a 1.x.
   `shape.Of[T]` (its description, a function to a `shape.Value` and one
   back), `shape.of()` gives it where the type is expected, and the
   library is generic Limen over it (examples/table.lmn writes and reads
-  CSV rows of any struct). Not done: the shape of a type that holds
-  itself, attributes of a library's own on fields, and macros.
+  CSV rows of any struct). A type that holds itself has a shape too:
+  where its description reaches it inside itself it is
+  `shape.Again("Tree")`, and its conversions make the shape again per
+  level, so `Tree`, `Json` and `Dir`/`File` through each other all
+  derive it (one that holds itself with other type arguments,
+  `Nested[List[T]]`, is E0132). A library's own words on a field are
+  `@tag("table.skip", "table.width=12")`, plain strings the compiler
+  gives no meaning, carried in `shape.Field.tags` and read with
+  `shape.tag(f, "table.width")`. Macros are not done: derive and
+  shapes have covered every case so far.
 - `if let`, `while let` and `let ... else`, done. A pattern that can
   fail stands in a condition, joined to others by `&&`, or in a `let` whose
   `else` must leave (E0216): `if let Some((_, dep)) = deps.find(...) { ... }`,
