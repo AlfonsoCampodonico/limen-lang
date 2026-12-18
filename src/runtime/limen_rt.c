@@ -1020,6 +1020,8 @@ static void w_tool_init(int argc, char **argv) {
   }
   g_args = argv + 1;
   g_nargs = argc - 1;
+  /* The CLI may style explicit help written to stdout. */
+  setenv("LIMEN_STDOUT_TTY", isatty(STDOUT_FILENO) ? "1" : "0", 1);
   g_no_sandbox = true;
   g_fs_root = w_strdup("/");
   g_env = (char **)w_realloc(g_env, sizeof(char *));

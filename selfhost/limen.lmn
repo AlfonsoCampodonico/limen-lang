@@ -55,45 +55,60 @@ use scaffold
 use schemagen
 use sources
 use stamp
+use text
 use typecheck
 
-fn usage() -> Str {
-    "limen: a small language where I/O needs a capability
+fn help_rows() -> List[Str] {
+    embed("../bin/commands.txt").split("\n").filter(|line| line != "")
+}
 
-usage:
-  limen run FILE [--grant net=HOST[:PORT][/udp]|*[/udp]]... [--grant fs=DIR[:ro]] [--grant listen=HOST:PORT[/udp]]... [--grant env=NAME|*]... [--grant exec=PROGRAM[ ARGS|ARGS...]|*]... [--grant foreign=LIB[,LIB...]|*]... [--seed N] [--no-sandbox] [-- ARGS...]
-  limen build FILE [-o OUT] [--dev] [--emit-c]
-  limen check [FILE] [--json]  (with no FILE, every .lmn file under the limen.toml at or above this directory)
-  limen caps FILE [--all] [--json]
-  limen eval FILE [-- ARGS...]  (run FILE by interpreting it, as the playground does)
-  limen derive FILE        (print what the `@derive`s of FILE's types write)
-  limen explain CODE
-  limen test [FILE] [--run TEXT] [--bench] [--bench-time 1s|100x] [--seed N] [--json]
-  limen fmt FILE... [--write | --check] [--pub-fields]
-  limen lint FILE... [--fix] [--all] [--json]  (what the checker does not ask for: unused names and results, a `match` that `?` says)
-  limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]
-  limen gen SCHEMA [-o OUT] [--version V]  (Limen types from a CustomResourceDefinition or an OpenAPI description)
-  limen new DIR [--web]    (a project to start from; --web, a small website in the Limen design)
-  limen lsp                (language server on stdin/stdout)
-  limen mcp                (MCP server for coding agents, on stdin/stdout)
-  limen spec               (print the language specification)
-  limen search [WORDS...]  (search the package index, or the one LIMEN_INDEX names)
-  limen add NAME[@VERSION] (add a package from the index to limen.toml, with the caps it declares)
-  limen update [NAME[@VERSION]...]  (newer versions of the program's packages)
-  limen remove NAME        (take a package out of limen.toml)
-  limen deps [NAME]        (the program's packages as a tree, or who brings NAME)
-  limen index entry [DIR]  (print the index entry for the package's current tag)
+fn help_style(color: Bool, sgr: Str, value: Str) -> Str {
+    if color { "\u{1b}[" + sgr + "m" + value + "\u{1b}[0m" } else { value }
+}
 
-Stdout, Stderr, Stdin, Clock, Rand and Signals are always granted. Net, Fs, Listen, Env, Exec and Foreign exist only
-when granted, by --grant or by the [grants] table of limen.toml. --seed makes Rand repeatable; arguments after -- are root.args(). The process runs in an operating-system sandbox
-limited to those grants (macOS; Linux untested); --no-sandbox turns it off, for debugging.
-run and test build the program natively (a development build, kept in the cache) and run it. Without a C
-compiler, run interprets the program's IR as `eval` does.
-"
+fn help_color(env: Env) -> Bool {
+    let term = env.get("TERM") ?? ""
+    let terminal = env.get("LIMEN_STDOUT_TTY") == Some("1") && term != "" && term != "dumb"
+    terminal && (env.get("NO_COLOR") ?? "") == ""
+}
+
+fn usage(color: Bool) -> Str {
+    let heading = |name: Str| help_style(color, "1;36", name)
+    let title = heading("limen") + ": a small language where I/O needs a capability\n\n"
+    let mut out = title + help_style(color, "1", "usage:") + " limen COMMAND [OPTIONS]\n"
+    for line in help_rows() {
+        match line.split("\t") {
+            [name, description, _] => {
+                out = out + "  " + help_style(color, "36", name) +
+                    text.repeat(" ", 13 - name.len()) + description + "\n"
+            },
+            _ => { out = out + "\n" + heading(line) + "\n" },
+        }
+    }
+    out + "\nRun " + help_style(color, "1", "limen COMMAND --help") + " for command options.\n"
+}
+
+fn command_help(color: Bool, name: Str) -> Option[Str] {
+    if name == "" {
+        return None
+    }
+    for line in help_rows() {
+        match line.split("\t") {
+            [command, description, args] if command == name => {
+                let title = "limen " + name
+                let syntax = title + if args == "-" { "" } else { " " + args.split("\\").join("\n") }
+                let details = if name == "run" { "\n" + embed("../bin/run-help.txt") } else { "" }
+                return Some(help_style(color, "1;36", title) + "\n" + description + "\n\n" +
+                    help_style(color, "1", "usage:") + " " + syntax + "\n" + details)
+            },
+            _ => {},
+        }
+    }
+    None
 }
 
 fn die_usage(err: Stderr, msg: Str) -> Int {
-    err.write(if msg == "" { usage() } else { "limen: " + msg + "\n\n" + usage() })
+    err.write(if msg == "" { usage(false) } else { "limen: " + msg + "\n\n" + usage(false) })
     2
 }
 
@@ -129,6 +144,22 @@ struct Front {
 fn main(root: Root) -> Int {
     let err = root.stderr
     let args = root.args()
+    match args {
+        [] | ["-h"] | ["--help"] | ["help"] => {
+            root.stdout.write(usage(help_color(root.env)))
+            return 0
+        },
+        _ => {},
+    }
+    let name = match args {
+        ["index", "entry", "-h"] | ["index", "entry", "--help"] | ["index", "-h"] | ["index", "--help"] => "index entry",
+        [name, "-h"] | [name, "--help"] => name,
+        _ => "",
+    }
+    if let Some(help) = command_help(name != "" && help_color(root.env), name) {
+        root.stdout.write(help)
+        return 0
+    }
     let place = match where_am_i(root.fs, root.env) {
         Ok(p) => p,
         Err(m) => {
@@ -345,10 +376,6 @@ fn main(root: Root) -> Int {
                 Some(f) => gen_cmd(cx, f, target, version),
                 None => die_usage(err, "gen needs a SCHEMA: a CustomResourceDefinition or an OpenAPI description, in YAML or JSON"),
             }
-        },
-        [] | ["-h"] | ["--help"] | ["help"] => {
-            cx.out.write(usage())
-            0
         },
         _ => die_usage(err, ""),
     }
