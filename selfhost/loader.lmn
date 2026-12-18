@@ -118,7 +118,6 @@ struct Loading {
     files: List[diag.Source],
     next_id: Int,
     errors: List[diag.Diag],
-    // W0005, once for a package and the one it uses
     warnings: List[diag.Diag],
     warned: List[(Str, Str)],
     // what was asked of the disk (Program.inputs), and the files parsed
@@ -642,9 +641,9 @@ enum Lookup {
 // Module `name`, used by the file at `from` (in directory `dir`; "" for
 // the standard library, whose modules use only the standard library) of
 // package `pkg`, None the program itself. A package uses the ones its own
-// limen.toml lists, then the standard library; one it does not list is found
-// through the program's list, with a warning (W0005), as every package was
-// before they had their own.
+// limen.toml lists, then the standard library. One it does not list but the
+// program does is still found, so that the loader can refuse it with E0401
+// saying which line is missing.
 // A path with a `/`, `util/strings`, is a file of the package, from its
 // `root`, and nothing else; a bare name is NAME.lmn beside the file (in
 // `rel` under the root), then at the root, then a package's or the
@@ -788,7 +787,7 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
                     Some(pkg) if undeclared && !l.warned.contains((pkg, path)) => {
                         l.warned.push((pkg, path))
                         let toml = paths.concat(setup.deps.find(|d| d.name == pkg).map(|d| d.dir) ?? "", "limen.toml")
-                        l.warnings.push(diag.warning("W0005", u.span, "package `{pkg}` uses `{path}`, which its own limen.toml does not list").note("it was found because the program lists it; that will be error E0401 in Limen 1.0: add `{path}` to [dependencies] in {toml}"))
+                        l.errors.push(diag.error("E0401", u.span, "package `{pkg}` uses `{path}`, which its own limen.toml does not list").note("a package uses only what its own limen.toml lists, even when the program lists it too: add `{path}` to [dependencies] in {toml}"))
                     },
                     _ => {},
                 }

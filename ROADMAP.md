@@ -345,7 +345,8 @@ kubeconfig.
   Only the program grants: `[caps]` in its limen.toml for the packages it
   does not list. `limen update` takes newer versions and never grants,
   `limen remove` takes a package out, `limen deps` shows them as a tree.
-  In 1.0 a package that uses one it does not list is an error (W0005 now).
+  A package that uses one it does not list is E0401 (done; it was
+  warning W0005 before 1.0).
 - The self-hosted compiler as the default for `check`, `caps` and `build`,
   shipped as one generated C file, so building Limen needs only a C
   compiler. Done: `dev/compiler-c.sh` writes the compiler as one C file
@@ -421,8 +422,8 @@ book and SPEC.md describe 1.0 exactly.
   declares its struct unless it is written `pub`, and a `..` at the end of
   a struct or an enum says it may gain more, so that other modules leave
   room. Breaking: a `pub struct`'s fields were all visible. `limen check`
-  gives each use a fix that marks the field, and `limen fmt --pub-fields
-  --write` marks them all; it goes away in 1.0. The standard library keeps
+  gives each use a fix that marks the field (`limen fmt --pub-fields`,
+  which marked them all, is gone, done for 1.0). The standard library keeps
   private what a program should not depend on, and its requests, responses
   and levels may grow. SPEC.md 18 lists which changes to a `pub` type
   break the code that uses it, for this promise.

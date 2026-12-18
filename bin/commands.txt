@@ -6,7 +6,7 @@ eval	Run a program in the interpreter.	FILE [-- ARGS...]
 Check and test
 check	Check a file or the current project.	[FILE] [--json]
 test	Run tests or benchmarks.	[FILE] [--run TEXT] [--bench] [--bench-time 1s|100x]\       [--coverage] [--seed N] [--json]
-fmt	Format source files.	FILE... [--write | --check] [--pub-fields]
+fmt	Format source files.	FILE... [--write | --check]
 lint	Find or fix lint issues.	FILE... [--fix] [--all] [--json]
 caps	Inspect the capabilities a program uses.	FILE [--all] [--json]
 Manage packages

@@ -496,12 +496,12 @@ let cmd_test file (o : test_opts) =
   end;
   exit (if failed = 0 then 0 else 1)
 
-let cmd_fmt ~mark files mode =
+let cmd_fmt files mode =
   let changed = ref [] in
   List.iter
     (fun file ->
       let src = try In_channel.with_open_bin file In_channel.input_all with Sys_error m -> prerr_endline ("limen: " ^ m); exit 2 in
-      match Fmt.format ~mark ~file src with
+      match Fmt.format ~file src with
       | exception Diag.Fatal d -> prerr_string (Diag.render d); exit 1
       | out -> (
         match mode with
@@ -1035,10 +1035,13 @@ let () =
   | "new" :: rest as args -> routed args (fun () -> cmd_new rest)
   | "fmt" :: rest -> (
     let mode = if List.mem "--write" rest then `Write else if List.mem "--check" rest then `Check else `Print in
-    let mark = List.mem "--pub-fields" rest in
-    match List.filter (fun a -> a <> "--write" && a <> "--check" && a <> "--pub-fields") rest with
+    if List.mem "--pub-fields" rest then die_usage "--pub-fields is gone since Limen 1.0: limen check gives a fix that marks each field a use needs as pub";
+    (match List.find_opt (fun a -> String.length a > 1 && a.[0] = '-' && a <> "--write" && a <> "--check") rest with
+     | Some a -> die_usage ("unknown fmt option " ^ a)
+     | None -> ());
+    match List.filter (fun a -> a <> "--write" && a <> "--check") rest with
     | [] -> die_usage "fmt needs at least one FILE"
-    | files -> routed ("fmt" :: rest) (fun () -> cmd_fmt ~mark files mode))
+    | files -> routed ("fmt" :: rest) (fun () -> cmd_fmt files mode))
   | [ "explain"; code ] as args -> routed args @@ fun () -> (
     match Diag.explain (String.uppercase_ascii code) with
     | Some t -> print_endline (String.uppercase_ascii code ^ ": " ^ t)

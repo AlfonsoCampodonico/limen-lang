@@ -1067,27 +1067,8 @@ let rec parse_migrating file src =
   with Diag.Fatal { code = "E0130"; fix = Some { edits = [ { at; replacement } ]; _ }; _ } ->
     parse_migrating file (String.sub src 0 at.lo ^ replacement ^ String.sub src at.hi (String.length src - at.hi))
 
-(* [src] with `pub` on every field of each `pub struct`, which is what a
-   field without one meant before fields could be private. A struct that has
-   a `pub` field already was written since, and is left as it is. *)
-let pub_fields file src =
-  let src, (f : file) = parse_migrating file src in
-  let at =
-    List.concat_map
-      (function
-        | IStruct s when s.st_pub && s.st_pub_fields = [] -> List.map (fun (_, (sp : Span.t), _) -> sp.lo) s.st_fields
-        | _ -> [])
-      f.items
-  in
-  List.fold_left
-    (fun src lo -> String.sub src 0 lo ^ "pub " ^ String.sub src lo (String.length src - lo))
-    src
-    (List.rev (List.sort compare at))
-
-(* Format [src]; raises Diag.Fatal if it does not parse. [mark]: with
-   [pub_fields] first. *)
-let format ?(mark = false) ~file src =
-  let src = if mark then pub_fields file src else src in
+(* Format [src]; raises Diag.Fatal if it does not parse. *)
+let format ~file src =
   let src, ({ uses; items } : file) = parse_migrating file src in
   let comments = List.sort compare !Lexer.comments in
   source := src;
