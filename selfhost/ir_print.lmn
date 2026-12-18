@@ -189,6 +189,7 @@ fn mutation(self: Printer, m: ir.Mutation) -> Str {
         MRemove(k) => "remove {atom(k)}",
         MBytes(n, xs, sp) => "bytes {n}({atoms(xs)}) {self.span(sp)}",
         MTruncate(n, sp) => "truncate {atom(n)} {self.span(sp)}",
+        MSimd(k, x, sp) => "simd {atom(k)} {atom(x)} {self.span(sp)}",
     }
 }
 

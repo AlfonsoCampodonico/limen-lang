@@ -1760,6 +1760,10 @@ and stmt c out ind (s : I.stmt) =
      | I.MPut (k, x) -> line (sprintf "  %s_put(%s, %s, %s);" (cname c t) p (atom c k) (atom c x))
      | I.MRemove k -> line (sprintf "  %s_remove(%s, %s);" (cname c t) p (atom c k))
      | I.MTruncate (n, sp) -> line (sprintf "  %s_truncate(%s, %s, %s);" (cname c t) p (atom c n) (where sp))
+     | I.MSimd (k, x, sp) ->
+       let n = match I.atom_ty x with TSimd (_, TLen n) -> n | _ -> failwith "put_simd: lanes" in
+       line (sprintf "  %s_unique(%s);" (cname c t) p);
+       line (sprintf "  W_LIST_PUT_SIMD(*%s, %s, %s, %d, %s);" p (atom c k) (atom c x) n (where sp))
      | I.MBytes (n, xs, sp) ->
        (* the arguments are borrowed: a retained one is passed as it is,
           a moved one is released after *)

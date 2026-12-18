@@ -1791,6 +1791,89 @@ fn main(root: Root) {
   says "simd-load-str" "fn main(root: Root) {\n    let s: Simd[Int, 2] = simd(\"x\", 0)\n}\n" "E0201" "reads from `Bytes` or a `List`";
   says "simd-load-list-lanes" "fn main(root: Root) {\n    let xs = [1, 2]\n    let s: Simd[Int32, 2] = simd(xs, 0)\n}\n" "E0201" "expected `List[Int32]`";
   says "simd-store-not-simd" "fn main(root: Root) {\n    let mut b = bytes_of(0, 4)\n    b.put_simd(0, 3)\n}\n" "E0201" "`put_simd` writes a `Simd`";
+  out "simd-codecs" {|// Simd stores into lists, and Float32 and Simd in the json, yaml and toml
+// codecs.
+use json
+use toml
+use yaml
+
+struct Sample {
+    name: Str,
+    gain: Float32,
+    third: Float32,
+    pos: Simd[Float32, 4],
+    mask: Simd[Bool, 2],
+    raw: List[Simd[UInt8, 4]],
+    off: Option[Simd[Int, 2]],
+}
+
+enum Tree {
+    Leaf(Simd[Int32, 2]),
+    Node(List[Tree]),
+}
+
+fn fill[N](mut xs: List[Int], at: Int, v: Simd[Int, N]) {
+    xs.put_simd(at, v)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut xs: List[Float32] = [1.0, 2.0, 3.0, 4.0, 5.0]
+    let kept = xs
+    let v: Simd[Float32, 4] = simd(xs, 0)
+    xs.put_simd(1, v * 2.0)
+    out.print("{xs} {kept}")
+    let mut flags = [true, false, false, false]
+    let m: Simd[Bool, 2] = [true, true]
+    flags.put_simd(2, m)
+    let mut grid = [[0, 0, 0, 0], [0, 0, 0, 0]]
+    let w: Simd[Int, 2] = [7, 8]
+    grid[1].put_simd(1, w)
+    fill(mut grid[0], 2, w + 1)
+    out.print("{flags} {grid}")
+    let u: Simd[UInt8, 4] = [1, 2, 3, 255]
+    let o: Simd[Int, 2] = [5, -6]
+    let s = Sample { name: "a", gain: 0.1, third: 1.0.to_float32() / 3.0, pos: [1.0, 2.5, -3.0, 1e30], mask: [true, false], raw: [u], off: Some(o) }
+    let j = json.encode(s)
+    out.print(j)
+    let from_json: Result[Sample, Str] = json.decode(j)
+    match from_json {
+        Ok(t) => out.print("{t.gain} {t.third == s.third} {t.pos} {t.mask} {t.raw} {t.off}"),
+        Err(e) => out.print(e),
+    }
+    let y = yaml.encode(s)
+    out.print(y)
+    let from_yaml: Result[Sample, Str] = yaml.decode(y)
+    out.print("{from_yaml.map(|t| t.pos)} {from_yaml.map(|t| t.third == s.third)}")
+    match toml.encode(s) {
+        Ok(t) => {
+            out.print(t)
+            let from_toml: Result[Sample, Str] = toml.decode(t)
+            out.print("{from_toml.map(|t| t.pos)} {from_toml.map(|t| t.third == s.third)}")
+        },
+        Err(e) => out.print(e),
+    }
+    let too_big: Result[Sample, Str] = json.decode("\{\"name\":\"a\",\"gain\":1e300,\"third\":1,\"pos\":[1,2,3,4],\"mask\":[true,false],\"raw\":[]}")
+    let short: Result[Sample, Str] = json.decode("\{\"name\":\"a\",\"gain\":1,\"third\":1,\"pos\":[1,2,3],\"mask\":[true,false],\"raw\":[]}")
+    let lane: Result[Sample, Str] = yaml.decode("name: a\ngain: 1\nthird: 1\npos: [1, 2, 3, 4]\nmask: [true, false]\nraw: [[1, 2, 3, 256]]\n")
+    let inf: Result[Sample, Str] = yaml.decode("name: a\ngain: .inf\nthird: 1\npos: [1, 2, 3, 4]\nmask: [true, false]\nraw: []\n")
+    out.print("{too_big.map(|t| t.gain)}\n{short.map(|t| t.gain)}\n{lane.map(|t| t.gain)}\n{inf.map(|t| t.gain)}")
+    let one: Simd[Int32, 2] = [1, 2]
+    let two: Simd[Int32, 2] = [3, 4]
+    let tree = Tree.Node([Tree.Leaf(one), Tree.Node([Tree.Leaf(two)])])
+    let tj = json.encode(tree)
+    let back: Result[Tree, Str] = json.decode(tj)
+    out.print("{tj} {back.map(|t| json.encode(t) == tj)}")
+    let f: Float32 = 16777216.0
+    let lanes: Simd[Float32, 2] = [0.333333, 1.0e-7]
+    out.print("{json.encode(f)} {json.encode(lanes)} {yaml.encode(lanes).trim()}")
+}
+|}
+    "[1.0, 2.0, 4.0, 6.0, 8.0] [1.0, 2.0, 3.0, 4.0, 5.0]\n[true, false, true, true] [[0, 0, 8, 9], [0, 7, 8, 0]]\n{\"name\":\"a\",\"gain\":0.1,\"third\":0.3333333432674408,\"pos\":[1,2.5,-3,1e+30],\"mask\":[true,false],\"raw\":[[1,2,3,255]],\"off\":[5,-6]}\n0.1 true simd([1.0, 2.5, -3.0, 1e+30]) simd([true, false]) [simd([1, 2, 3, 255])] Some(simd([5, -6]))\nname: a\ngain: 0.1\nthird: 0.3333333432674408\npos:\n  - 1.0\n  - 2.5\n  - -3.0\n  - 1e+30\nmask:\n  - true\n  - false\nraw:\n  - - 1\n    - 2\n    - 3\n    - 255\n\"off\":\n  - 5\n  - -6\n\nOk(simd([1.0, 2.5, -3.0, 1e+30])) Ok(true)\nname = \"a\"\ngain = 0.1\nthird = 0.3333333432674408\npos = [1.0, 2.5, -3.0, 1e+30]\nmask = [true, false]\nraw = [[1, 2, 3, 255]]\noff = [5, -6]\n\nOk(simd([1.0, 2.5, -3.0, 1e+30])) Ok(true)\nErr(\"`gain`: expected a number within Float32's range, found 1e+300\")\nErr(\"`pos`: expected an array of 4 items, found an array\")\nErr(\"`raw[0][3]`: expected a whole number from 0 to 255, found 256\")\nOk(inf)\n{\"Node\":[{\"Leaf\":[1,2]},{\"Node\":[{\"Leaf\":[3,4]}]}]} Ok(true)\n16777216 [0.333333,1e-07] - 0.333333\n- 1e-07\n";
+  panics "simd-list-store-range" "fn main(root: Root) {\n    let mut xs = [1, 2, 3]\n    let v: Simd[Int, 2] = splat(1)\n    xs.put_simd(2, v)\n}\n" "2 items at offset 2 are out of range for a list of length 3";
+  says "simd-list-store-lanes" "fn main(root: Root) {\n    let mut xs = [1, 2, 3]\n    let v: Simd[Int32, 2] = splat(1)\n    xs.put_simd(0, v)\n}\n" "E0201" "expected `Simd[Int, 2]`, found `Simd[Int32, 2]`";
+  says "simd-list-store-unknown" "fn main(root: Root) {\n    let mut xs = [1, 2, 3]\n    xs.put_simd(0, splat(1))\n}\n" "E0207" "whose number of lanes is not known here";
+  errs "simd-list-store-mut" "fn main(root: Root) {\n    let xs = [1, 2, 3]\n    let v: Simd[Int, 2] = splat(1)\n    xs.put_simd(0, v)\n}\n" [ "E0205" ];
   (* ---------- operators on a program's own types: their methods ---------- *)
   out "user-operators" {|struct V {
     x: Int,

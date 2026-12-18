@@ -1106,7 +1106,7 @@ let bytes_mutators = [ "push"; "push_all"; "truncate"; "clear"; "reserve"; "put_
 (* Whether built-in method [m] of a value of type [t] changes its receiver. *)
 let mutator m t =
   match (m, t) with
-  | ("push" | "truncate"), TList _ | "remove", TMap _ -> true
+  | ("push" | "truncate" | "put_simd"), TList _ | "remove", TMap _ -> true
   | m, TBytes -> List.mem m bytes_mutators
   | _ -> false
 
@@ -1165,7 +1165,9 @@ let build_methods (t : ty) : (string * (unit -> ty list * ty)) list =
   (* the types of a type with parameters are built only for the method asked for *)
   | TList a ->
     [ ("len", fun () -> ([], TInt)); ("is_empty", fun () -> ([], TBool)); ("get", fun () -> ([ TInt ], opt a)); ("first", fun () -> ([], opt a));
-      ("last", fun () -> ([], opt a)); ("push", fun () -> ([ a ], TUnit)); ("truncate", fun () -> ([ TInt ], TUnit)); ("contains", fun () -> ([ a ], TBool));
+      ("last", fun () -> ([], opt a)); ("push", fun () -> ([ a ], TUnit)); ("truncate", fun () -> ([ TInt ], TUnit));
+      (* `xs.put_simd(at, v)`: v is a `Simd` of the list's items *)
+      ("put_simd", fun () -> ([ TInt; TSimd (a, fresh ()) ], TUnit)); ("contains", fun () -> ([ a ], TBool));
       ("reverse", fun () -> ([], TList a)); ("sort", fun () -> ([], TList a)); ("take", fun () -> ([ TInt ], TList a));
       ("skip", fun () -> ([ TInt ], TList a)); ("filter", fun () -> ([ TFn ([ a ], TBool) ], TList a));
       ("map", fun () -> let u = fresh () in ([ TFn ([ a ], u) ], TList u));
@@ -3233,6 +3235,12 @@ and check_method_value ?rt ctx f e recv name nsp args =
          match List.map (fun (a : expr) -> repr a.ety) args with
          | [ _; (TSimd _ | TErr) ] -> ()
          | [ _; t ] -> err ctx "E0201" (List.nth args 1).espan (sprintf "`put_simd` writes a `Simd`, found `%s`" (show t))
+         | _ -> ())
+       (* on a list, the number of lanes must be known to write them *)
+       | "put_simd", TList _ -> (
+         match List.map (fun (a : expr) -> repr a.ety) args with
+         | [ _; TSimd (_, n) ] when (match repr n with TVar _ -> true | _ -> false) ->
+           err ctx "E0207" (List.nth args 1).espan "`put_simd` writes a `Simd` whose number of lanes is not known here; say it: `let v: Simd[Int, 4] = splat(1)`"
          | _ -> ())
        | _ -> ());
       r)

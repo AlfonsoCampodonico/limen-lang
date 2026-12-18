@@ -128,6 +128,7 @@ let mutation = function
   | MRemove k -> "remove " ^ atom k
   | MBytes (n, xs, sp) -> Printf.sprintf "bytes %s(%s) %s" n (atoms xs) (span sp)
   | MTruncate (n, sp) -> Printf.sprintf "truncate %s %s" (atom n) (span sp)
+  | MSimd (k, x, sp) -> Printf.sprintf "simd %s %s %s" (atom k) (atom x) (span sp)
 
 (* The plan of the function being printed, and the lists unique in the
    loops around, as Cgen keeps them in c.plan and c.uniq. *)

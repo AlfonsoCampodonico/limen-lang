@@ -520,6 +520,12 @@ let rec lower f (e : expr) : I.atom =
       let x = lower f a in
       emit f (I.Mutate (v, steps, I.MTruncate (x, e.espan)));
       I.AUnit
+    | EMethod (recv, "put_simd", _, [ a; s ]) when (match tyof f recv with TList _ -> true | _ -> false) ->
+      let v, steps = lower_place f recv [ a; s ] in
+      let at = lower f a in
+      let x = lower f s in
+      emit f (I.Mutate (v, steps, I.MSimd (at, x, e.espan)));
+      I.AUnit
     | EMethod (recv, (("go" | "#go") as go), _, [ task ]) when (match tyof f recv with TGroup _ -> true | _ -> false) ->
       let g = lower f recv in
       let c = lower f task in

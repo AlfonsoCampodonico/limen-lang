@@ -764,10 +764,10 @@ of it breaks code, so it can land in a 1.x.
   `Simd[T, N]` with the operators lane by lane, masks, `choose` and
   reductions, and a `Float32` type for its lanes (SPEC.md sections 3, 5
   and 11), loads with `simd(src, at)` from `Bytes` and lists, stores
-  with `b.put_simd(at, v)`, `shuffle` and `shuffle_with`, conversions
-  between lane types, a length generic over `N`, and `Float32` and
-  `Simd` in `@derive(shape)`. Still to come: stores into lists, and
-  `Float32` and `Simd` in the json, yaml and toml codecs.
+  with `put_simd(at, v)` into `Bytes` and lists, `shuffle` and
+  `shuffle_with`, conversions between lane types, a length generic over
+  `N`, and `Float32` and `Simd` in `@derive(shape)` and in the json,
+  yaml and toml codecs (a `Simd` as an array of its lanes).
 - Builds without the runtime: no heap, no fibers and no poller, for
   microcontrollers, with volatile reads and writes of device registers
   and inline assembly. Rust's `no_std` is the model. Last, because it

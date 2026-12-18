@@ -123,6 +123,9 @@ let rec written st t =
   | TUnit -> te st TyUnit
   | TList a -> te st (TyName ("List", [ written st a ]))
   | TMap (k, v) -> te st (TyName ("Map", [ written st k; written st v ]))
+  | TSimd (l, n) when (match repr n with TLen _ -> true | _ -> false) ->
+    let k = match repr n with TLen k -> k | _ -> 0 in
+    te st (TyName ("Simd", [ written st l; te st (TyInt k) ]))
   | TNamed (n, args) -> te st (TyName (n, List.map (written st) args))
   | t -> raise (Unsupported (show t))
 
@@ -142,6 +145,8 @@ let rec field_ty env (t : ty_expr) =
   | TyName ("Bytes", []) -> TBytes
   | TyName ("List", [ a ]) -> TList (field_ty env a)
   | TyName ("Map", [ k; v ]) -> TMap (field_ty env k, field_ty env v)
+  | TyName ("Simd", [ l; { tdesc = TyInt k; _ } ]) -> TSimd (field_ty env l, TLen k)
+  | TyName ("Simd", [ l; { tdesc = TyName (g, []); _ } ]) when List.mem_assoc g env -> TSimd (field_ty env l, List.assoc g env)
   | TyName (n, _) when List.exists (fun c -> cap_name c = n) all_caps -> raise (Unsupported (sprintf "`%s`" n))
   | TyName (("Array" | "dyn" | "Chan" | "Atomic" | "Shared" | "Group") as n, _) -> raise (Unsupported (sprintf "`%s`" n))
   | TyName (n, args) -> TNamed (n, List.map (field_ty env) args)
@@ -158,7 +163,7 @@ let kids st t =
     match repr t with
     | TNamed (n, args) when Hashtbl.mem st.convs n -> [ (Hashtbl.find st.convs n).c_rep args ]
     | TNamed (n, []) when n = jf st st.vt || (st.other <> "" && n = st.other) || List.mem n st.foreign -> []
-    | TNamed ("Option", [ a ]) | TList a | TMap (_, a) -> [ a ]
+    | TNamed ("Option", [ a ]) | TList a | TMap (_, a) | TSimd (a, _) -> [ a ]
     | TNamed (n, args) when is_tuple_name n -> args
     | TNamed (n, args) when Hashtbl.mem st.structs n ->
       let sd = Hashtbl.find st.structs n in
@@ -246,6 +251,7 @@ let rec coders st t : string * string =
   | TInt -> (jf st "of_int", jf st "from_int")
   | TFixed _ as t -> (jf st ("of_" ^ String.lowercase_ascii (show t)), jf st ("from_" ^ String.lowercase_ascii (show t)))
   | TFloat -> (jf st "of_float", jf st "from_float")
+  | TFloat32 -> (jf st "of_float32", jf st "from_float32")
   | TStr -> (jf st "of_str", jf st "from_str")
   | TBool -> (jf st "of_bool", jf st "from_bool")
   | TNamed (n, []) when n = jf st st.vt -> (jf st "of_value", jf st "from_itself")
@@ -405,6 +411,18 @@ and bodies st t : block * block * block option =
     let s, es = items_of (List.length args) v at args in
     let build es = ex st (EStruct (n, st.sp, List.mapi (fun i e -> (string_of_int i, st.sp, e)) es)) in
     (only enc, block st [ s ] (ok (build es)), if self then Some (only (items_then v at args (ok (build (ds (List.length args)))))) else None)
+  | TSimd (l, n) ->
+    (* an array of its lanes, exactly as many as it has: lanes are
+       numbers or Bools, so it never holds itself *)
+    let k = match repr n with TLen k -> k | _ -> raise (Unsupported "a `Simd` whose number of lanes is a type parameter") in
+    need [ l ];
+    let lanes = List.init k (fun _ -> l) in
+    let lane i = ex st (EIndex (x, int i)) in
+    let enc = if pl then list_of (List.mapi (fun i a -> enc_of a (lane i)) lanes) else call st (jf st "put_items") [ ex st (EList (List.mapi (fun i a -> put_of a (lane i)) lanes)) ] in
+    let s, es = items_of k v at lanes in
+    (* the lanes as a list literal where the Simd is expected *)
+    let r = { sdesc = SLet (false, "r", st.sp, Some (written st t), ex st (EList es)); sspan = st.sp } in
+    (only enc, block st [ s; r ] (ok (var st "r")), None)
   | TNamed (n, args) when Hashtbl.mem st.structs n ->
     let sd = Hashtbl.find st.structs n in
     let env = List.combine sd.st_gen args in
@@ -1313,9 +1331,9 @@ let expand ?json ?yaml ?toml ?(rows = []) ?proto ?grpc ?shape ?(convs = Hashtbl.
            else sprintf "`%s` cannot convert `%s`: it holds %s, which has no %s form" what (show t) inner holds)
           ~notes:
             [ (if holds = "SQL" then "a row is read into a struct whose fields are Int, a fixed-size integer, Float, Str, Bool, Bytes, or an Option of one of those"
-               else if holds = "YAML" then "YAML holds Int, the fixed-size integers, Float, Str, Bool, yaml.Node, Option, List, Map with Str keys, tuples, and structs and enums of those"
-               else if holds = "TOML" then "TOML holds Int, the fixed-size integers, Float, Str, Bool, toml.Value, Option, List, Map with Str keys, tuples, and structs and enums of those"
-               else "JSON holds Int, the fixed-size integers, Float, Str, Bool, json.Value, Option, List, Map with Str keys, tuples, and structs and enums of those") ]
+               else if holds = "YAML" then "YAML holds Int, the fixed-size integers, Float, Float32, Str, Bool, yaml.Node, Option, List, Map with Str keys, tuples, Simd, and structs and enums of those"
+               else if holds = "TOML" then "TOML holds Int, the fixed-size integers, Float, Float32, Str, Bool, toml.Value, Option, List, Map with Str keys, tuples, Simd, and structs and enums of those"
+               else "JSON holds Int, the fixed-size integers, Float, Float32, Str, Bool, json.Value, Option, List, Map with Str keys, tuples, Simd, and structs and enums of those") ]
         :: st.diags
     in
     (* a use of `encode` or `decode` of json (or yaml: [m], [holds]) *)

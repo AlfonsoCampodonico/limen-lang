@@ -1140,6 +1140,13 @@ fn lower_method_expr(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args:
         self.emit(Mutate(v, steps, MTruncate(x, e.span)))
         return AUnit
     }
+    if name == "put_simd" && args.len() == 2 && is_list(rt) {
+        let (v, steps) = self.lower_place(recv, args)
+        let at = self.lower(args[0])
+        let x = self.lower(args[1])
+        self.emit(Mutate(v, steps, MSimd(at, x, e.span)))
+        return AUnit
+    }
     let on_group = match rt {
         TGroup(_) => true,
         _ => false,
