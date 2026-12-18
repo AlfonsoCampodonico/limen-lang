@@ -118,6 +118,94 @@ fn makers(mut cx: env.Cx, items: List[ast.Item]) {
     }
 }
 
+// The refined types, `type Port = Int where 1..=65535`: their base is an
+// integer type, or `Str` with `len`, and their range holds values. Each
+// that is goes in `cx.refined`.
+fn refined_types(mut cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
+    for i in items {
+        match i {
+            IType(a) => match a.refine {
+                Some(r) => {
+                    let before = st.diags.len()
+                    let base = match a.body.desc {
+                        TyName(n, []) => match n {
+                            "Int" | "Int64" => Some(TInt),
+                            "Str" => Some(TStr),
+                            _ => types.fixed_of_name(n),
+                        },
+                        _ => None,
+                    }
+                    let bad = |m: Str| diag.error("E0141", r.span, m)
+                    match base {
+                        None => {
+                            let m = match a.body.desc {
+                                TyName(n, []) => "a refined type is an integer type or `Str` with a range, not `{env.short(n)}`",
+                                _ => "a refined type is an integer type or `Str` with a range",
+                            }
+                            st.report(diag.error("E0141", a.body.span, m).note("write `type Port = Int where 1..=65535`, or `type Label = Str where len 1..=63`"))
+                        },
+                        Some(b) => {
+                            if !a.generics.is_empty() {
+                                st.report(diag.error("E0141", a.span, "a refined type has no type parameters, but `{env.short(a.name)}` has some"))
+                            }
+                            match (b, r.len) {
+                                (TStr, false) => st.report(bad("a `Str` is refined by its length: `Str where len 1..=63`")),
+                                (TInt, true) | (TFixed(_, _), true) => {
+                                    let shown = st.show(b)
+                                    st.report(bad("`len` refines a `Str`; an integer type is refined by its value: `{shown} where 1..=65535`"))
+                                },
+                                _ => {},
+                            }
+                            match (r.lo, r.hi) {
+                                (Some(l), Some(h)) if l > h => st.report(bad("the range `{ast.range_text(r)}` holds no values").note("write the smaller end first")),
+                                _ => {},
+                            }
+                            match b {
+                                TFixed(sg, bits) => {
+                                    for v in [r.lo, r.hi] {
+                                        match v {
+                                            Some(v) if !checker.fixed_fits(sg, bits, v) => st.report(bad(checker.does_not_fit("{v}", sg, bits))),
+                                            _ => {},
+                                        }
+                                    }
+                                },
+                                _ => {},
+                            }
+                            match r.lo {
+                                Some(l) if r.len && l < 0 => st.report(bad("a length is never negative")),
+                                _ => {},
+                            }
+                            if st.diags.len() == before {
+                                cx.refined[a.name] = (b, r)
+                            }
+                        },
+                    }
+                },
+                None => {},
+            },
+            _ => {},
+        }
+    }
+}
+
+// Whether to check item `i`: not when it is a function written for a
+// refined type that is not one.
+fn keeps_refined_fn(cx: env.Cx, items: List[ast.Item], i: ast.Item) -> Bool {
+    match i {
+        IFn(d) if d.convert.is_some() => match d.name.last_index_of("$") {
+            Some(k) if ["from", "to"].contains(d.name.slice(k + 1, d.name.len())) => {
+                let t = d.name.slice(0, k)
+                cx.refined.contains(t) || !items.any(|x| match x {
+                    IType(a) => a.name == t && a.refine.is_some(),
+                    _ => false,
+                })
+            },
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
 // `items` are the loaded program's items, `files` its files, `next_id` the
 // first id free for new expressions, `methods` the text of
 // src/std/methods.lmn, `forwarders` the methods struct embedding added,
@@ -163,6 +251,12 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
     }
     makers(mut cx, items)
     let mut st = env.start(next_id)
+    // refined types, `type Port = Int where 1..=65535`; the functions
+    // written for one that is not one are not checked: its declaration's
+    // error says what is wrong
+    refined_types(mut cx, mut st, pre + items)
+    let loaded = items
+    let items = items.filter(|i| keeps_refined_fn(cx, pre + loaded, i))
     let extents = items.flat_map(|i| match i {
         IFn(d) => [(d.span.file, d.span.lo, d.span.hi.max(d.body.span.hi))],
         _ => [],
@@ -177,8 +271,9 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
     iface_methods(mut cx, mut st, mut ds, all)
     fields_and_variants(mut cx, mut st, mut ds, all)
     no_self_containing(cx, mut st, all)
+    let grows = check_growing(cx, mut st, all)
     authority(cx, mut st, all)
-    derives(cx, mut st, all, items)
+    derives(cx, mut st, all, items, grows)
     let sigs = signatures(mut cx, mut st, mut ds, all)
     // the bounds of the types written in declarations
     for (bs, ps) in ds.deferred {
@@ -283,7 +378,7 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
     }
     let infos = reported.map(|f| fn_info(cx, st, f, cond.get(f.decl.name).map(|c| c.0) ?? [], libs.get(f.decl.name) ?? []))
     let rw = st.rewrites
-    let done = Checked { items: items.map(|i| rewritten_item(rw, i)), diags: in_order(cx, st.diags), state: st, infos, cx, prelude: pre.map(|i| rewritten_item(rw, i)) }
+    let done = Checked { items: loaded.map(|i| rewritten_item(rw, i)), diags: in_order(cx, st.diags), state: st, infos, cx, prelude: pre.map(|i| rewritten_item(rw, i)) }
     let _ = phases.mark(tm, name + ": summary", t0)
     done
 }
@@ -465,7 +560,7 @@ fn fn_info(cx: env.Cx, st: env.State, f: Fn, pure_if: List[Str], libs: List[Str]
 // 2d. `@derive` (SPEC 4): `eq`, `ord` and `hash` are promises about the
 // type's fields, and `default` needs a default for each (E0132); `show`
 // writes `to_str`, which the type cannot also declare (E0106)
-fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item], own: List[ast.Item]) {
+fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item], own: List[ast.Item], grows: List[Str]) {
     // a type of the prelude is not one `@derive(default)` could go on
     let tables = deriving.tables(own)
     for i in items {
@@ -487,7 +582,7 @@ fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item], own: List[ast.I
                             None => {},
                         }
                     } else if d.0 == "shape" {
-                        shape_refused(mut st, s.name, d.1, "field", deriving.shapeless_fields(tables, s, [s.name], d.1))
+                        shape_refused(mut st, grows, s.name, d.1, "field", deriving.shapeless_fields(tables, s, [s.name], d.1))
                     } else {
                         derive_promise(cx, mut st, items, s.name, d, parts)
                     }
@@ -505,7 +600,7 @@ fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item], own: List[ast.I
                         if e.variants.is_empty() {
                             st.report(diag.error("E0132", d.1, "`@derive(shape)` on `{e.name}`: it has no variants").note("a shape describes a value, and this type has none"))
                         } else {
-                            shape_refused(mut st, e.name, d.1, "variant", deriving.shapeless_variants(tables, e, [e.name], d.1))
+                            shape_refused(mut st, grows, e.name, d.1, "variant", deriving.shapeless_variants(tables, e, [e.name], d.1))
                         }
                     } else {
                         derive_promise(cx, mut st, items, e.name, d, parts)
@@ -519,11 +614,13 @@ fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item], own: List[ast.I
 
 // `@derive(shape)` on type `n`, whose fields (or variants, `what`) lack
 // `lacks`: E0132 naming the first without a shape, unless the reason is
-// another type's, reported there.
-fn shape_refused(mut st: env.State, n: Str, sp: ast.Span, what: Str, lacks: List[(Str, ast.TyExpr, deriving.Lack)]) {
+// another type's, reported there, or the type holds itself with type
+// arguments that grow (`grows`, E0117).
+fn shape_refused(mut st: env.State, grows: List[Str], n: Str, sp: ast.Span, what: Str, lacks: List[(Str, ast.TyExpr, deriving.Lack)]) {
     match deriving.shape_problem(n, lacks) {
         Some((part, te, lack)) => match lack {
-            deriving.Again(_) => st.report(diag.error("E0132", sp, "`@derive(shape)` on `{n}`: {what} `{part}` holds a `{n}` again").note("a type that holds itself, directly or through other types, has no shape")),
+            deriving.Again(_) if grows.contains(n) => {},
+            deriving.Again(_) => st.report(diag.error("E0132", sp, "`@derive(shape)` on `{n}`: {what} `{part}` holds a `{n}` with other type arguments").note("a type that holds itself has a shape when it holds itself with its own type parameters, as `Tree[T]` holds `List[Tree[T]]`; with others, each level would be a type of its own")),
             _ => {
                 let note = match lack {
                     deriving.Underived(t) => "`{t}` has no `@derive(shape)`",
@@ -1008,6 +1105,125 @@ fn no_self_containing(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
     }
 }
 
+// E0117: a struct or enum that holds itself, directly or through other
+// types, with type arguments that grow at each level: `Nested[T]` holding
+// `Nested[List[T]]` needs `Nested[List[List[T]]]` inside that, and so on, a
+// new type at each level that no build can finish. Each type parameter is a
+// node; a type's field or variant that holds `F[.., arg, ..]` links each
+// parameter `arg` mentions to `F`'s parameter there, a link that grows when
+// `arg` is not that parameter alone. A growing link on a cycle is the error,
+// reported on the declaration that holds it. Holding itself with other
+// arguments that do not grow (`S[T]` holding `S[Int]`) is a finite set of
+// types, and fine. Returns the names reported.
+fn check_growing(cx: env.Cx, mut st: env.State, items: List[ast.Item]) -> List[Str] {
+    let mut decls: List[(Str, List[Str], List[(Str, Str, ast.Span, types.Ty)])] = []
+    for i in items {
+        match i {
+            IStruct(s) if registered_struct(cx, s) => {
+                let fs = cx.sfields.get(s.name) ?? []
+                let mut parts: List[(Str, Str, ast.Span, types.Ty)] = []
+                for f in s.fields {
+                    match fs.find(|x| x.0 == f.name) {
+                        Some(x) => parts.push(("field", f.name, f.span, x.1)),
+                        None => {},
+                    }
+                }
+                decls.push((s.name, s.generics, parts))
+            },
+            IEnum(e) if registered_enum(cx, e) => {
+                let vs = cx.variants.get(e.name) ?? []
+                let mut parts: List[(Str, Str, ast.Span, types.Ty)] = []
+                for v in e.variants {
+                    for t in vs.find(|x| x.0 == v.name).map(|x| x.1) ?? [] {
+                        parts.push(("variant", v.name, v.span, t))
+                    }
+                }
+                decls.push((e.name, e.generics, parts))
+            },
+            _ => {},
+        }
+    }
+    let sub = st.subst
+    let mut links: List[Growth] = []
+    for (d, gs, parts) in decls {
+        for (kind, part, sp, t) in parts {
+            for u in sub.fold(t, [], |acc: List[types.Ty], x| acc + [x]) {
+                match sub.repr(u) {
+                    TNamed(f, args) => match decls.find(|x| x.0 == f) {
+                        Some(fd) if fd.1.len() == args.len() => {
+                            for (h, arg) in fd.1.zip(args) {
+                                for g in gs {
+                                    let mentions = sub.find_map(arg, |x| match sub.repr(x) {
+                                        TParam(p) if p == g => Some(()),
+                                        _ => None,
+                                    })
+                                    if mentions.is_some() {
+                                        let grows = match sub.repr(arg) {
+                                            TParam(p) => p != g,
+                                            _ => true,
+                                        }
+                                        links.push(Growth { from: (d, g), to: (f, h), grows, kind, part, span: sp, held: u })
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    let mut reported: List[Str] = []
+    for (d, _, _) in decls {
+        match links.find(|l| l.from.0 == d && l.grows && growth_reaches(links, l.to, l.from)) {
+            Some(l) => {
+                let again = if l.to.0 == d { "" } else { ", which holds `{d}` again" }
+                st.report(diag.error("E0117", l.span, "`{d}` holds itself with type arguments that grow: {l.kind} `{l.part}` holds `{st.show(l.held)}`{again}").note("each level would be a new type, without end; hold it with its own type parameters, as `Tree[T]` holds `List[Tree[T]]`, or with fixed ones"))
+                reported.push(d)
+            },
+            None => {},
+        }
+    }
+    reported
+}
+
+// A link between two type parameters, (type, parameter): `from`'s type
+// holds `held`, which passes `to` a type argument that mentions `from`,
+// and `grows` when that argument is more than `from` alone.
+struct Growth {
+    from: (Str, Str),
+    to: (Str, Str),
+    grows: Bool,
+    kind: Str,
+    part: Str,
+    span: ast.Span,
+    held: types.Ty,
+}
+
+// Whether type parameter `b` is reached from `a` by the links.
+fn growth_reaches(links: List[Growth], a: (Str, Str), b: (Str, Str)) -> Bool {
+    let mut seen: List[(Str, Str)] = []
+    let mut todo = [a]
+    let mut i = 0
+    while i < todo.len() {
+        let x = todo[i]
+        i = i + 1
+        if x == b {
+            return true
+        }
+        if !seen.contains(x) {
+            seen.push(x)
+            for l in links {
+                if l.from == x {
+                    todo.push(l.to)
+                }
+            }
+        }
+    }
+    false
+}
+
 // The fields by which a value of type `t`, reached from struct `name`
 // through `path`, holds `name` again; `seen` the types already entered.
 fn reaches(cx: env.Cx, st: env.State, name: Str, path: List[Str], t: types.Ty, seen: List[Str]) -> (Option[List[Str]], List[Str]) {
@@ -1284,11 +1500,11 @@ fn test_params(mut st: env.State, sigs: List[Fn]) {
             for (p, t) in d.params.zip(f.sig.params) {
                 let t = st.subst.repr(t)
                 match t {
-                    TCap("Fs") | TCap("Clock") if !seen.contains(t) => seen.push(t),
+                    TCap("Fs") | TCap("Clock") | TCap("Rand") if !seen.contains(t) => seen.push(t),
                     TErr => {},
                     _ => {
                         let message = if seen.contains(t) { "a test can take `{st.show(t)}` only once" } else { "a test cannot take `{st.show(t)}`" }
-                        st.report(diag.error("E0306", p.span, message).note("a test can take `fs: Fs` (a fresh temporary directory) and `clock: Clock`; pass anything else through an interface"))
+                        st.report(diag.error("E0306", p.span, message).note("a test can take `fs: Fs` (a fresh temporary directory), `clock: Clock` and `rand: Rand` (seeded, so a run repeats); pass anything else through an interface"))
                     },
                 }
             }
@@ -1536,17 +1752,22 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
         return
     }
     let literal_uint = match (d.body.tail, st.subst.repr(s.ret)) {
-        (Some(x), TFixed(_, _)) | (Some(x), TList(TFixed(_, _))) => match x.desc {
-            EInt(_) | EList(_) => true,
+        (Some(x), TFixed(_, _)) | (Some(x), TList(TFixed(_, _))) | (Some(x), TFloat32) | (Some(x), TList(TFloat32)) => match x.desc {
+            EInt(_) | EFloat(_) | EList(_) => true,
             EUn(Neg, y) => match y.desc {
-                EInt(_) => true,
+                EInt(_) | EFloat(_) => true,
                 _ => false,
             },
             _ => false,
         },
         _ => false,
     }
-    let tail_needs = literal_uint || match d.body.tail {
+    // a refined result checks the body's literals against its range
+    let refined_ret = match st.subst.repr(s.ret) {
+        TRefined(_, _) | TList(TRefined(_, _)) => true,
+        _ => false,
+    }
+    let tail_needs = literal_uint || refined_ret || match d.body.tail {
         Some(x) => checker.needs_type(st, x),
         None => false,
     }
@@ -1558,7 +1779,8 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
         return
     }
     let bt = checker.check_block(mut st, cx, fx, d.body)
-    let ok = st.unify(s.ret, bt)
+    let w = checker.widened(st, bt, s.ret)
+    let ok = st.unify(s.ret, w)
     if !ok {
         let b = d.body
         let sp = match b.tail {

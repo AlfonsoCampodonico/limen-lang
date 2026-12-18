@@ -82,7 +82,8 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
         EUn(Neg, a) => {
             let t = check_expr(mut st, cx, fx, a)
             match st.subst.repr(t) {
-                TInt | TFloat | TFixed(true, _) | TErr => t,
+                TInt | TFloat | TFloat32 | TFixed(true, _) | TErr => t,
+                TSimd(TInt | TFloat | TFloat32 | TFixed(true, _), _) => t,
                 TVar(_) => {
                     st.unify_at(a.span, TInt, t)
                     TInt
@@ -101,6 +102,7 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
             let t = check_expr(mut st, cx, fx, a)
             match st.subst.repr(t) {
                 TInt | TFixed(_, _) | TErr => t,
+                TSimd(TInt | TFixed(_, _), _) => t,
                 TVar(_) => {
                     st.unify_at(a.span, TInt, t)
                     TInt
@@ -135,7 +137,7 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
                 _ => {
                     expect(mut st, cx, fx, i, TInt)
                     match st.subst.repr(t) {
-                        TList(el) | TArray(el, _) => el,
+                        TList(el) | TArray(el, _) | TSimd(el, _) => el,
                         TErr => TErr,
                         _ => {
                             st.report(diag.error("E0201", a.span, "only lists, arrays and maps can be indexed, found `{st.show(t)}`"))
@@ -242,6 +244,37 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
 // from it.
 pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: types.Ty) {
     match (env.form(st.rewrites, e), st.subst.repr(want)) {
+        // a literal where a refined type is expected is one, if it is in range
+        (EInt(v), TRefined(n, b)) => {
+            expect(mut st, cx, fx, e, b)
+            refined_literal(mut st, cx, e.span, n, "{v}", v)
+            st.set_type(e, want)
+        },
+        (EUn(Neg, x), TRefined(n, b)) if is_int_literal(st, x) => {
+            expect(mut st, cx, fx, e, b)
+            match env.form(st.rewrites, x) {
+                EInt(v) => refined_literal(mut st, cx, e.span, n, "-{v}", -v),
+                _ => {},
+            }
+            st.set_type(e, want)
+        },
+        (EStr(parts), TRefined(n, TStr)) if parts.all(|p| match p {
+            SPLit(_) => true,
+            SPExpr(_) => false,
+        }) => {
+            let len = parts.fold(0, |k, p| match p {
+                SPLit(x) => k + x.len(),
+                SPExpr(_) => k,
+            })
+            refined_literal(mut st, cx, e.span, n, "a string of length {len}", len)
+            st.set_type(e, want)
+        },
+        // `#refine(v)`, only in the `from` function written for a refined
+        // type: `v`, already checked, as the refined type
+        (ECall(ast.Expr { desc: EVar("#refine"), .. }, [x]), TRefined(_, b)) => {
+            expect(mut st, cx, fx, x, b)
+            st.set_type(e, want)
+        },
         // an integer literal where a fixed-size integer is expected is one, if it fits
         (EInt(v), TFixed(sg, bits)) => {
             if !fixed_fits(sg, bits, v) {
@@ -257,6 +290,12 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             st.set_type(x, want)
             st.set_type(e, want)
         },
+        // a float literal where a Float32 is expected is one, rounded to the nearest
+        (EFloat(_), TFloat32) => st.set_type(e, want),
+        (EUn(Neg, x), TFloat32) if is_float_literal(st, x) => {
+            st.set_type(x, want)
+            st.set_type(e, want)
+        },
         (EUn(Neg, x), TFixed(false, bits)) if is_int_literal(st, x) => {
             st.report(diag.error("E0201", e.span, "a `UInt{bits}` cannot be negative"))
             st.set_type(e, want)
@@ -264,6 +303,15 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
         (EList(es), TList(el)) if is_uint(st, el) => {
             for x in es {
                 expect(mut st, cx, fx, x, el)
+            }
+            st.set_type(e, want)
+        },
+        (EList(es), TSimd(el, n)) => {
+            for x in es {
+                expect(mut st, cx, fx, x, el)
+            }
+            if es.len() != n {
+                st.report(diag.error("E0201", e.span, "expected {n} lane{env.plural(n)} for `{st.show(want)}`, found {es.len()}"))
             }
             st.set_type(e, want)
         },
@@ -328,6 +376,13 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             st.set_type(e, t)
             st.unify_at(e.span, want, t)
         },
+        // `splat(x)` and `simd(a)` where a `Simd` is expected, or a type
+        // that was wrong, and said so
+        (ECall(callee, args), TSimd(_, _)) | (ECall(callee, args), TErr) if is_simd_maker(st, callee) => {
+            let t = check_call(mut st, cx, fx, e, callee, args, e.span, Some(want))
+            st.set_type(e, t)
+            st.unify_at(e.span, want, t)
+        },
         (EBlock(b), _) => {
             expect_block(mut st, cx, fx, b, want)
             st.set_type(e, want)
@@ -355,6 +410,21 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
     }
 }
 
+// `0.5 * x` with x a Float32: the literal takes the right's type
+fn float_left(mut st: env.State, cx: env.Cx, fx: env.Fx, a: ast.Expr, b: ast.Expr, ta: types.Ty) -> types.Ty {
+    let tb = check_expr(mut st, cx, fx, b)
+    match st.subst.repr(tb) {
+        TFloat32 => {
+            expect(mut st, cx, fx, a, tb)
+            tb
+        },
+        _ => {
+            st.unify_at(b.span, ta, tb)
+            ta
+        },
+    }
+}
+
 fn is_int_literal(st: env.State, e: ast.Expr) -> Bool {
     match env.form(st.rewrites, e) {
         EInt(_) => true,
@@ -362,15 +432,98 @@ fn is_int_literal(st: env.State, e: ast.Expr) -> Bool {
     }
 }
 
-fn is_uint(st: env.State, t: types.Ty) -> Bool {
-    match st.subst.repr(t) {
-        TFixed(_, _) => true,
+fn is_simd_maker(st: env.State, e: ast.Expr) -> Bool {
+    match env.form(st.rewrites, e) {
+        EVar(n) => n == "splat" || n == "simd",
         _ => false,
     }
 }
 
+fn is_simd_call(st: env.State, e: ast.Expr) -> Bool {
+    match env.form(st.rewrites, e) {
+        ECall(callee, _) => is_simd_maker(st, callee),
+        _ => false,
+    }
+}
+
+fn is_float_literal(st: env.State, e: ast.Expr) -> Bool {
+    match env.form(st.rewrites, e) {
+        EFloat(_) => true,
+        _ => false,
+    }
+}
+
+// a fixed-size integer or a Float32, which a literal can be
+fn is_uint(st: env.State, t: types.Ty) -> Bool {
+    match st.subst.repr(t) {
+        TFixed(_, _) | TRefined(_, _) | TFloat32 => true,
+        _ => false,
+    }
+}
+
+fn is_refined(st: env.State, t: types.Ty) -> Bool {
+    match st.subst.repr(t) {
+        TRefined(_, _) => true,
+        _ => false,
+    }
+}
+
+// `t` with a refined type replaced by its base, as operators see it.
+pub fn unrefined(st: env.State, t: types.Ty) -> types.Ty {
+    match st.subst.repr(t) {
+        TRefined(_, b) => b,
+        _ => t,
+    }
+}
+
+// `got` as it goes where `want` is expected: a refined value where its
+// base is expected is the base.
+pub fn widened(st: env.State, got: types.Ty, want: types.Ty) -> types.Ty {
+    match (st.subst.repr(got), st.subst.repr(want)) {
+        (TRefined(_, b), TInt) | (TRefined(_, b), TStr) | (TRefined(_, b), TFixed(_, _)) => b,
+        _ => got,
+    }
+}
+
+// Does integer `v` lie in refinement `r`'s range?
+fn in_range(r: ast.Refine, v: Int) -> Bool {
+    let above = match r.lo {
+        Some(l) => v >= l,
+        None => true,
+    }
+    let below = match r.hi {
+        Some(h) => v <= h,
+        None => true,
+    }
+    above && below
+}
+
+// The values a refined type holds, for messages: "1 to 65535", "at least
+// 0", "lengths from 1 to 63".
+fn range_words(r: ast.Refine) -> Str {
+    let core = match (r.lo, r.hi) {
+        (Some(l), Some(h)) => "{l} to {h}",
+        (Some(l), None) => "at least {l}",
+        (None, Some(h)) => "at most {h}",
+        (None, None) => "any",
+    }
+    if r.len { "lengths " + core } else { core }
+}
+
+// A literal `shown` (its value or length `v`) given where refined type `n`
+// is expected: E0140 when it is out of range.
+fn refined_literal(mut st: env.State, cx: env.Cx, sp: ast.Span, n: Str, shown: Str, v: Int) {
+    match cx.refined.get(n) {
+        Some((_, r)) if !in_range(r, v) => {
+            let s = env.short(n)
+            st.report(diag.error("E0140", sp, "{shown} is not a `{s}`, which holds {range_words(r)}").note("a value that is not a literal becomes a `{s}` through `{s}.from(v)`, which checks it"))
+        },
+        _ => {},
+    }
+}
+
 // Does `v` fit in the fixed-size type of `bits`, signed when `sg`?
-fn fixed_fits(sg: Bool, bits: Int, v: Int) -> Bool {
+pub fn fixed_fits(sg: Bool, bits: Int, v: Int) -> Bool {
     if sg {
         v >= -(1 << (bits - 1)) && v < 1 << (bits - 1)
     } else {
@@ -378,7 +531,7 @@ fn fixed_fits(sg: Bool, bits: Int, v: Int) -> Bool {
     }
 }
 
-fn does_not_fit(v: Str, sg: Bool, bits: Int) -> Str {
+pub fn does_not_fit(v: Str, sg: Bool, bits: Int) -> Str {
     let (lo, hi) = types.fixed_range(sg, bits)
     "{v} does not fit in {if sg { "an" } else { "a" }} `{types.fixed_name(sg, bits)}`, which holds {lo} to {hi}"
 }
@@ -646,8 +799,27 @@ fn expect_plain(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: ty
         },
         _ => {
             let t = check_expr(mut st, cx, fx, e)
-            st.unify_at(e.span, want, t)
+            match (st.subst.repr(want), st.subst.repr(t)) {
+                // a value of the base becomes a refined one only through its check
+                (TRefined(n, b), got) if base_of(mut st, b, got) => {
+                    let s = env.short(n)
+                    st.report(diag.error("E0201", e.span, "expected `{st.show(want)}`, found `{st.show(t)}`").note("check it with `{s}.from(v)`, which gives a `Result[{s}, Str]`"))
+                },
+                // a refined value goes where its base is expected: a `Port` is an `Int`
+                _ => {
+                    let w = widened(st, t, want)
+                    st.unify_at(e.span, want, w)
+                },
+            }
         },
+    }
+}
+
+// Whether `got`, a type that is not refined, is base `b`.
+fn base_of(mut st: env.State, b: types.Ty, got: types.Ty) -> Bool {
+    match got {
+        TRefined(_, _) | TVar(_) | TErr => false,
+        _ => st.unify(b, got),
     }
 }
 
@@ -1134,7 +1306,7 @@ fn method_defaults(cx: env.Cx, key: Str) -> List[Option[ast.Expr]] {
 
 // The built-in functions: `assert(c)`, `channel(n)`, `map()`, ...,
 // unless a local or a function of the program has the name.
-fn builtin_call(mut st: env.State, cx: env.Cx, fx: env.Fx, n: Str, args: List[ast.Expr], sp: ast.Span) -> Option[types.Ty] {
+fn builtin_call(mut st: env.State, cx: env.Cx, fx: env.Fx, n: Str, args: List[ast.Expr], sp: ast.Span, want: Option[types.Ty]) -> Option[types.Ty] {
     if fx.is_local(n) || cx.fns.contains(n) {
         return None
     }
@@ -1246,6 +1418,70 @@ fn builtin_call(mut st: env.State, cx: env.Cx, fx: env.Fx, n: Str, args: List[as
             st.map_keys = [(sp, k)] + st.map_keys
             Some(TMap(k, v))
         },
+        // `splat(x)`: a `Simd` with x in every lane, of the type expected here
+        "splat" => {
+            let w = match want {
+                Some(t) => Some(st.subst.repr(t)),
+                None => None,
+            }
+            match (args, w) {
+                ([a], Some(TSimd(l, n))) => {
+                    expect(mut st, cx, fx, a, l)
+                    Some(TSimd(l, n))
+                },
+                // the type expected was wrong, and said so
+                ([a], Some(TErr)) => {
+                    check_expr(mut st, cx, fx, a)
+                    Some(TErr)
+                },
+                ([a], _) => {
+                    check_expr(mut st, cx, fx, a)
+                    st.report(diag.error("E0207", sp, "`splat` makes the `Simd` expected here, and none is").note("say which, as in `let v: Simd[Int32, 8] = splat(0)`"))
+                    Some(TErr)
+                },
+                _ => {
+                    wrong_count(mut st, cx, fx, args, sp, "`splat` takes 1 argument, the value of every lane")
+                    Some(TErr)
+                },
+            }
+        },
+        // `simd(a)`: the `Array[T, N]` a as a `Simd[T, N]`
+        "simd" => match args {
+            [a] => {
+                let w = match want {
+                    Some(t) => st.subst.repr(t),
+                    None => TErr,
+                }
+                match w {
+                    TSimd(l, n) => expect(mut st, cx, fx, a, TArray(l, TLen(n))),
+                    _ => {
+                        let _ = check_expr(mut st, cx, fx, a)
+                    },
+                }
+                let at = st.subst.repr(st.type_of(a))
+                match at {
+                    TArray(l, k) => {
+                        let l = st.subst.repr(l)
+                        match (env.simd_lane_bytes(l), st.subst.repr(k)) {
+                            (Some(bytes), TLen(n)) if [2, 4, 8, 16, 32, 64].contains(n) && n * bytes <= 64 => Some(TSimd(l, n)),
+                            _ => {
+                                st.report(diag.error("E0201", a.span, "`Array[{st.show(l)}, {st.show(k)}]` cannot be a `Simd`").note("a `Simd` has 2, 4, 8, 16, 32 or 64 lanes of a number type or Bool, 64 bytes at most"))
+                                Some(TErr)
+                            },
+                        }
+                    },
+                    TErr => Some(TErr),
+                    t => {
+                        st.report(diag.error("E0201", a.span, "`simd` takes an `Array`, found `{st.show(t)}`"))
+                        Some(TErr)
+                    },
+                }
+            },
+            _ => {
+                wrong_count(mut st, cx, fx, args, sp, "`simd` takes 1 argument, an `Array`")
+                Some(TErr)
+            },
+        },
         "panic" => {
             match args {
                 [a] => expect(mut st, cx, fx, a, TStr),
@@ -1279,7 +1515,7 @@ fn check_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, callee: as
             st.set_inst(callee, [("$default", t)])
             return t
         },
-        EVar(n) => match builtin_call(mut st, cx, fx, n, args, sp) {
+        EVar(n) => match builtin_call(mut st, cx, fx, n, args, sp, want) {
             Some(done) => {
                 return done
             },
@@ -2014,6 +2250,8 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
             },
         },
     }
+    // a refined value has its base's methods
+    let rt = unrefined(st, rt)
     let mut name = name
     match rt {
         TNamed("Result", _) if name == "map_err" => {
@@ -2360,6 +2598,13 @@ fn builtin_method_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, r
         ("contains", TList(a)) | ("contains", TArray(a, _)) => {
             st.compared = [(nsp, a, "contains")] + st.compared
         },
+        ("choose", TSimd(TBool, n)) => match st.subst.repr(m.result) {
+            TSimd(_, k) if k == n => {},
+            TErr => {},
+            t => {
+                st.report(diag.error("E0201", nsp, "`choose` picks between two `Simd`s of {n} lanes, found `{st.show(t)}`"))
+            },
+        },
         _ => {},
     }
     m.result
@@ -2444,7 +2689,7 @@ fn first_in_way(st: env.State, cx: env.Cx, t: types.Ty, keys: Bool, seen: List[S
     let rt = st.subst.repr(t)
     match rt {
         TInt | TStr | TBytes | TBool | TFixed(_, _) | TVar(_) | TErr => (None, seen),
-        TFloat | TUnit if !keys => (None, seen),
+        TFloat | TFloat32 | TUnit if !keys => (None, seen),
         TParam(g) if bounded(st, g, if keys { "Key" } else { "Ordered" }) => (None, seen),
         TList(a) | TArray(a, _) if !keys => first_in_way(st, cx, a, keys, seen),
         TNamed(n, args) => {
@@ -2534,6 +2779,10 @@ fn check_target(mut st: env.State, cx: env.Cx, lhs: ast.Expr, assign: Bool) {
         },
         EIndex(b, _) if st.subst.repr(st.type_of(b)) == TBytes && !assign => {
             let d = diag.error("E0209", lhs.span, "a byte of `Bytes` cannot be passed as `mut`").note("assign it instead: `b[i] = x`")
+            st.report(d)
+        },
+        EIndex(b, _) if is_simd(st, st.type_of(b)) => {
+            let d = diag.error("E0209", lhs.span, "a lane of a `Simd` cannot be changed on its own").note("make a new one: `mask.choose(splat(x), v)` puts x where the mask is true")
             st.report(d)
         },
         _ => {},
@@ -3135,7 +3384,10 @@ fn check_bin(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: ast.Ex
 }
 
 // `a op b` once `a` is checked and has type `ta`.
-fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: ast.Expr, b: ast.Expr, sp: ast.Span, ta: types.Ty) -> types.Ty {
+fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: ast.Expr, b: ast.Expr, sp: ast.Span, ta0: types.Ty) -> types.Ty {
+    // a refined value is its base in an operation: `p + 1` and `p < q` are
+    // an `Int`'s
+    let ta = unrefined(st, ta0)
     match op {
         And | Or => {
             st.unify_at(a.span, TBool, ta)
@@ -3169,11 +3421,50 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: a
                 TErr
             },
         },
+        // `v op w` on Simd vectors: a scalar on the right is splatted
+        _ if op != Eq && op != Ne && is_simd(st, ta) => {
+            let lane = match st.subst.repr(ta) {
+                TSimd(l, _) => l,
+                _ => TErr,
+            }
+            let simple = match env.form(st.rewrites, b) {
+                EInt(_) | EFloat(_) | EBool(_) => true,
+                EUn(Neg, x) => match env.form(st.rewrites, x) {
+                    EInt(_) | EFloat(_) => true,
+                    _ => false,
+                },
+                _ => false,
+            }
+            if simple {
+                expect(mut st, cx, fx, b, lane)
+            } else if is_simd_call(st, b) {
+                expect(mut st, cx, fx, b, ta)
+            } else {
+                let tb = check_expr(mut st, cx, fx, b)
+                match st.subst.repr(tb) {
+                    TSimd(_, _) | TVar(_) | TErr => st.unify_at(b.span, ta, tb),
+                    _ => st.unify_at(b.span, lane, tb),
+                }
+            }
+            match op {
+                Lt | Le | Gt | Ge => {
+                    st.report(diag.error("E0201", sp, "operator `{op_name(op)}` cannot be applied to `{st.show(ta)}`").note("compare lane by lane with `v.lt(w)`, `v.le(w)`, `v.gt(w)` and `v.ge(w)`, which give a `Simd` of Bools"))
+                    TBool
+                },
+                _ => if simd_ok(op, lane) {
+                    st.subst.repr(ta)
+                } else {
+                    bad_operands(mut st, sp, op, st.subst.repr(ta))
+                    TErr
+                },
+            }
+        },
         _ => {
             // a literal on the left takes the right's type: `1 + x` with x a UInt8
             let ta = match (env.form(st.rewrites, a), st.subst.repr(ta)) {
                 (EInt(_), TInt) => {
-                    let tb = check_expr(mut st, cx, fx, b)
+                    let tb0 = check_expr(mut st, cx, fx, b)
+                    let tb = unrefined(st, tb0)
                     match st.subst.repr(tb) {
                         TFixed(_, _) => {
                             expect(mut st, cx, fx, a, tb)
@@ -3185,6 +3476,8 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: a
                         },
                     }
                 },
+                (EFloat(_), TFloat) => float_left(mut st, cx, fx, a, b, ta),
+                (EUn(Neg, x), TFloat) if is_float_literal(st, x) => float_left(mut st, cx, fx, a, b, ta),
                 _ => {
                     expect(mut st, cx, fx, b, ta)
                     ta
@@ -3193,14 +3486,14 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: a
             let t = st.subst.repr(ta)
             match op {
                 Add => match t {
-                    TInt | TFloat | TStr | TBytes | TFixed(_, _) | TList(_) | TErr | TVar(_) => t,
+                    TInt | TFloat | TFloat32 | TStr | TBytes | TFixed(_, _) | TList(_) | TErr | TVar(_) => t,
                     _ => {
                         bad_operands(mut st, sp, op, t)
                         TErr
                     },
                 },
                 Sub | Mul | Div => match t {
-                    TInt | TFloat | TFixed(_, _) | TErr | TVar(_) => t,
+                    TInt | TFloat | TFloat32 | TFixed(_, _) | TErr | TVar(_) => t,
                     _ => {
                         bad_operands(mut st, sp, op, t)
                         TErr
@@ -3244,6 +3537,32 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: a
                 },
             }
         },
+    }
+}
+
+fn is_simd(st: env.State, t: types.Ty) -> Bool {
+    match st.subst.repr(t) {
+        TSimd(_, _) => true,
+        _ => false,
+    }
+}
+
+// the operators a Simd of these lanes takes
+fn simd_ok(op: ast.BinOp, lane: types.Ty) -> Bool {
+    match op {
+        Add | Sub | Mul | Div => match lane {
+            TInt | TFloat | TFloat32 | TFixed(_, _) => true,
+            _ => false,
+        },
+        Mod | Shl | Shr => match lane {
+            TInt | TFixed(_, _) => true,
+            _ => false,
+        },
+        BitAnd | BitOr | BitXor => match lane {
+            TInt | TFixed(_, _) | TBool => true,
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -3720,6 +4039,10 @@ fn check_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: ast.Pat)
     match p.desc {
         PWild => fx,
         PBind(n) => bind(fx, n, t, p.span),
+        PInt(_) | PStr(_) if is_refined(st, t) => {
+            let b = unrefined(st, t)
+            check_pat(mut st, cx, fx, b, p)
+        },
         PInt(v) => match st.subst.repr(t) {
             // a fixed-size integer matches literals that fit in it
             TFixed(sg, bits) => {

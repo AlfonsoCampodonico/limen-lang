@@ -38,7 +38,7 @@ let hidden = [ ("str_message", "$Str::message"); ("ioerror_message", "$IoError::
 let numbered name n =
       let sp = Span.dummy in
       let gen = List.init n (fun i -> "T" ^ string_of_int i) in
-        { Ast.st_name = name; st_span = sp; st_gen = gen; st_bounds = []; st_pub = true; st_pub_fields = [ sp.lo ]; st_grows = None; st_embeds = []; st_keys = []; st_key_fields = []; st_attr_of = []; st_nums = []; st_kinds = []; st_deprecated = None; st_field_deprecated = []; st_derive = None; st_foreign = None;
+        { Ast.st_name = name; st_span = sp; st_gen = gen; st_bounds = []; st_pub = true; st_pub_fields = [ sp.lo ]; st_grows = None; st_embeds = []; st_keys = []; st_key_fields = []; st_attr_of = []; st_nums = []; st_kinds = []; st_deprecated = None; st_field_deprecated = []; st_tags = []; st_derive = None; st_foreign = None;
           st_fields = List.mapi (fun i g -> (string_of_int i, sp, { Ast.tdesc = Ast.TyName (g, []); tspan = sp })) gen }
 
 (* Tuples of 2 to 8 items: generic structs with fields `0`, `1`, ... *)

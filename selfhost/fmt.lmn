@@ -1227,13 +1227,17 @@ fn num_attr(n: Option[(Int, ast.Span)]) -> Option[ast.Span] {
     n.map(|x| x.1)
 }
 
+fn tag_attr(f: ast.Field) -> Option[ast.Span] {
+    f.tags.map(|t| t.1)
+}
+
 fn dep_attr(d: Option[(Str, ast.Span)]) -> Option[ast.Span] {
     d.map(|x| x.1)
 }
 
 // Where a field ends: after its attributes, or its type.
 fn field_end(f: ast.Field) -> Int {
-    after(f.ty.span.hi, [key_attr(f), num_attr(f.num), dep_attr(f.deprecated)])
+    after(f.ty.span.hi, [key_attr(f), num_attr(f.num), tag_attr(f), dep_attr(f.deprecated)])
 }
 
 fn variant_end(v: ast.Variant) -> Int {
@@ -1321,8 +1325,8 @@ fn item(mut self: F, it: ast.Item) {
     match it {
         IType(a) => {
             self.new_line(0)
-            self.add(pub_kw(a.public) + "type " + a.name + gens(a.generics) + " = " + ty(a.body))
-            self.trailing(a.body.span.hi)
+            self.add(pub_kw(a.public) + "type " + a.name + gens(a.generics) + " = " + ty(a.body) + where_text(a))
+            self.trailing(alias_hi(a))
         },
         IIface(i) => {
             self.new_line(0)
@@ -1377,7 +1381,7 @@ fn item(mut self: F, it: ast.Item) {
                 self.new_line(4)
                 // an embedded struct is written as its type alone; a field's
                 // attributes after its type, `@key` first
-                let attrs = self.attr(key_attr(f)) + self.attr(num_attr(f.num)) + self.attr(dep_attr(f.deprecated))
+                let attrs = self.attr(key_attr(f)) + self.attr(num_attr(f.num)) + self.attr(tag_attr(f)) + self.attr(dep_attr(f.deprecated))
                 self.add(pub_kw(f.public) + (if s.embeds.contains(f.name) { ty(f.ty) } else { f.name + ": " + ty(f.ty) }) + attrs + ",")
                 let hi = field_end(f)
                 if !single {
@@ -1439,6 +1443,9 @@ fn test_item(mut self: F, d: ast.FnDecl, name: Str) {
     if !d.params.is_empty() {
         let cap = |p: ast.Param| p.name + ": " + (if d.virtual && is_clock(p.ty) { "virtual " } else { "" }) + ty(p.ty)
         self.add("(" + d.params.map(cap).join(", ") + ") ")
+    }
+    if !d.forall.is_empty() {
+        self.add("for all (" + d.forall.map(|p| p.name + ": " + ty(p.ty)).join(", ") + ") ")
     }
     match d.table {
         Some(t) => {
@@ -1642,7 +1649,23 @@ fn item_span(self: F, it: ast.Item) -> (Int, Int) {
         IStruct(s) => (s.span.lo, self.struct_close(s) + 1),
         IEnum(e) => (e.span.lo, self.enum_close(e) + 1),
         IIface(i) => (i.span.lo, self.closing_brace(iface_last_hi(i)) + 1),
-        IType(a) => (a.span.lo, a.body.span.hi),
+        IType(a) => (a.span.lo, alias_hi(a)),
+    }
+}
+
+// ` where 1..=65535` after a refined type, as written.
+fn where_text(a: ast.AliasDecl) -> Str {
+    match a.refine {
+        Some(r) => " where " + ast.refine_text(r),
+        None => "",
+    }
+}
+
+// Where an alias or refined type's declaration ends.
+fn alias_hi(a: ast.AliasDecl) -> Int {
+    match a.refine {
+        Some(r) => r.span.hi,
+        None => a.body.span.hi,
     }
 }
 

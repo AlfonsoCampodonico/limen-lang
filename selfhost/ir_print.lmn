@@ -85,6 +85,7 @@ fn cty(c: ffi.CTy) -> Str {
         Int => "Int",
         Fixed(sg, n) => types.fixed_name(sg, n),
         Float => "Float",
+        Float32 => "Float32",
         Bool => "Bool",
         Str => "Str",
         Bytes => "Bytes",

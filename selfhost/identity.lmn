@@ -69,6 +69,7 @@ fn own() -> List[(Str, Bytes)] {
         ("registry.lmn", embed_bytes("registry.lmn")),
         ("rename.lmn", embed_bytes("rename.lmn")),
         ("scaffold.lmn", embed_bytes("scaffold.lmn")),
+        ("schemagen.lmn", embed_bytes("schemagen.lmn")),
         ("sources.lmn", embed_bytes("sources.lmn")),
         ("stamp.lmn", embed_bytes("stamp.lmn")),
         ("tokens.lmn", embed_bytes("tokens.lmn")),

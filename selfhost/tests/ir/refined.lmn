@@ -1,0 +1,33 @@
+// Refined types decoded from json: every value is checked as it is read.
+use json
+
+type Port = Int where 1..=65535
+type Replicas = Int where 0..
+type Label = Str where len 1..=63
+type Small = UInt8 where ..<100
+
+struct Spec {
+    name: Label,
+    port: Port,
+    replicas: Replicas,
+    ports: List[Port],
+    s: Option[Small],
+}
+
+fn main(root: Root) {
+    let good: Result[Spec, Str] = json.decode(`{"name": "web", "port": 80, "replicas": 3, "ports": [1, 2]}`)
+    match good {
+        Ok(s) => root.stdout.print("{s} {json.encode(s)}"),
+        Err(e) => root.stdout.print("err {e}"),
+    }
+    for t in [`{"name": "web", "port": 0, "replicas": 3, "ports": []}`, `{"name": "", "port": 1, "replicas": 3, "ports": []}`, `{"name": "a", "port": 1, "replicas": -1, "ports": []}`, `{"name": "a", "port": 1, "replicas": 1, "ports": [5, 70000]}`, `{"name": "a", "port": 1, "replicas": 1, "ports": [], "s": 150}`] {
+        let r: Result[Spec, Str] = json.decode(t)
+        match r {
+            Ok(s) => root.stdout.print("ok {s}"),
+            Err(e) => root.stdout.print("err {e}"),
+        }
+    }
+    let xs: List[Port] = [80, 443]
+    let total = xs.fold(0, |a, p| a + p)
+    root.stdout.print("{xs} {total}")
+}

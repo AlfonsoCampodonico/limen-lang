@@ -1,0 +1,7 @@
+struct NoShape {
+    x: Int,
+}
+
+test "no shape" for all (v: NoShape) {
+    assert(v.x == v.x)
+}

@@ -88,6 +88,22 @@ let put_file path text =
     Unix.rename tmp path
   end
 
+(* Incremental checking (the language server's) says what a full check
+   says: the program loaded twice, checked into one cache, the second time
+   with every body put back from the first check instead of checked. *)
+let incremental_same name file src =
+  match Modules.load file src with
+  | [], _ -> ()
+  | items, _ ->
+    let c = Check.cache () in
+    let _, first, _ = Check.check_incremental c items in
+    let again, _ = Modules.load file src in
+    let _, second, _ = Check.check_incremental c again in
+    let shown ds = String.concat "; " (List.map (fun (d : Diag.t) -> sprintf "%s %s:%d %s" d.code d.span.file d.span.lo d.message) ds) in
+    let fns = List.exists (function Ast.IFn { fn_foreign = None; _ } -> true | _ -> false) items in
+    ok ("incremental-" ^ name) (first = second && (c.reused > 0 || not fns))
+      (sprintf "%d modules reused\nfirst: %s\nagain: %s" c.reused (shown first) (shown second))
+
 (* [modules]: other files (name, source) written next to the program, for `use`. *)
 let compile ?(modules = []) name src =
   let file = name ^ ".lmn" in
@@ -112,7 +128,9 @@ let compile ?(modules = []) name src =
   | _ -> (
     dump name src true;
     check_fmt name src ();
-    Modules.load_and_check file src)
+    let r = Modules.load_and_check file src in
+    incremental_same name file src;
+    r)
 
 (* [s] with every [a] in it replaced by [b]. *)
 let replace_sub s a b = if a = "" then s else String.concat b (Array.to_list (Core.split s a))
@@ -1498,6 +1516,101 @@ fn main(root: Root) {
   says "int-too-big" "fn main(root: Root) {\n    let a: Int8 = 128\n}\n" "E0201" "128 does not fit in an `Int8`, which holds -128 to 127";
   says "int-too-small" "fn main(root: Root) {\n    let a: Int16 = -32769\n}\n" "E0201" "-32769 does not fit in an `Int16`, which holds -32768 to 32767";
   out "int-edges" "fn main(root: Root) {\n    let a: Int32 = -2147483648\n    let b: Int16 = -32768\n    let c: Int8 = -128\n    root.stdout.print(\"{a} {b} {c}\")\n}\n" "-2147483648 -32768 -128\n";
+  (* ---------- Float32: single precision, each result rounded once ---------- *)
+  out "float32" {|fn half(x: Float32) -> Float32 {
+    x / 2.0
+}
+
+fn third() -> Float32 {
+    let one: Float32 = 1.0
+    one / 3.0
+}
+
+fn main(root: Root) {
+    let a: Float32 = 0.1
+    let b: Float32 = 0.2
+    let c = a + b
+    root.stdout.print("{c} {c.to_float()} {(0.1).to_float32()} {third()} {third().to_float()}")
+    let xs: List[Float32] = [3.5, -1.0, 2.25]
+    root.stdout.print("{xs.sort()} {half(3.0)} {-a} {a < b} {a == 0.1} {2.0 * a} {xs.map(|x| x * 2.0)}")
+    let big: Float32 = 16777217.0
+    root.stdout.print("{big} {big + 1.0} {(1.0e10).to_float32()} {(7).to_float32()} {c.sqrt()} {(-2.5).to_float32().abs()} {c.to_int()}")
+    let u: UInt8 = 200
+    let n: Int16 = -3
+    root.stdout.print("{u.to_float32() * 1.5} {n.to_float32()} {(1.0e39).to_float32()} {(0.0 / 0.0).to_float32()} {(1.0e39).to_float32().to_int()}")
+    let p = (a, [b])
+    root.stdout.print("{p} {p == (a, [b])} {(16777216.0).to_float32()} {(0.000001).to_float32()}")
+}
+|}
+    "0.3 0.300000011920929 0.1 0.333333 0.333333343267441\n[-1.0, 2.25, 3.5] 1.5 -0.1 true true 0.2 [7.0, -2.0, 4.5]\n1.67772e+07 1.67772e+07 1e+10 7.0 0.547723 2.5 0\n300.0 -3.0 inf nan 9223372036854775807\n(0.1, [0.2]) true 1.67772e+07 1e-06\n";
+  says "float32-mixed" "fn main(root: Root) {\n    let a: Float32 = 1.0\n    let b = 2.0\n    let c = a + b\n}\n" "E0201" "expected `Float32`, found `Float`";
+  errs "float32-mod" "fn main(root: Root) {\n    let a: Float32 = 1.0\n    let c = a % a\n}\n" [ "E0201" ];
+  out "simd" {|struct P {
+    v: Simd[Float32, 4],
+    n: Int,
+}
+
+fn scale(p: P, k: Float32) -> P {
+    P { v: p.v * k, n: p.n }
+}
+
+fn dot(a: Simd[Float32, 8], b: Simd[Float32, 8]) -> Float32 {
+    (a * b).sum()
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let a: Simd[Float32, 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    let b: Simd[Float32, 8] = splat(0.5)
+    out.print("{a + b} {a * 2.0} {dot(a, b)} {a[3]} {a.len()}")
+    let x: Simd[Int32, 4] = [7, -8, 2147483647, 0]
+    let y: Simd[Int32, 4] = [2, 3, 1, 5]
+    out.print("{x + y} {x / y} {x % y} {x << y} {x >> 1} {-x} {~x} {x & y} {x.min(y)} {x.max_lane()} {x.sum()}")
+    let m = x.gt(y)
+    out.print("{m} {m.any()} {m.all()} {m.count()} {m.choose(x, y)} {m.not()} {x == x} {x != y}")
+    let u: Simd[UInt8, 16] = splat(250)
+    out.print("{u + splat(10)} {(u * 3).to_array()}")
+    let arr: Array[Int, 2] = [5, 6]
+    let v = simd(arr)
+    out.print("{v}")
+    let big: Simd[UInt64, 2] = [(-1).to_uint64(), 3]
+    let ints: Simd[Int, 4] = [1, 2, 3, 4]
+    let f: Simd[Float, 4] = [1.0, 4.0, 9.0, 0.0 / 0.0]
+    out.print("{big + splat(1)} {big >> 63} {ints * ints} {f.sqrt()} {f == f} {f.eq(f)} {f.min(splat(2.0))} {-f}")
+    let mb: Simd[Bool, 4] = [true, false, true, true]
+    let nb: Simd[Bool, 4] = splat(true)
+    out.print("{mb & nb} {mb | mb.not()} {mb ^ nb} {mb.eq(nb)} {mb[1]} {mb.to_array()}")
+    let s: Simd[Int8, 64] = splat(100)
+    out.print("{(s + s).sum()} {(s * splat(3)).max_lane()} {s.len()}")
+    let p = P { v: [1.0, 2.0, 3.0, 4.0], n: 1 }
+    let q = scale(p, 0.5)
+    out.print("{q} {p == q} {q == scale(p, 0.5)}")
+    let mut vs: List[Simd[Int16, 8]] = []
+    for i in 0..<3 {
+        vs.push(splat(i.to_int16()))
+    }
+    let mut acc: Simd[Int16, 8] = splat(0)
+    for w in vs {
+        acc = acc + w * 1000
+    }
+    out.print("{vs.len()} {acc} {(acc, 1)} {Some(acc)}")
+    let k: Simd[UInt32, 4] = [1, 2, 3, 4]
+    out.print("{k << 31} {~k} {k.to_array()} {k.lt(splat(3))}")
+}
+|}
+    "simd([1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5]) simd([2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0]) 18.0 4.0 8\nsimd([9, -5, -2147483648, 5]) simd([3, -2, 2147483647, 0]) simd([1, -2, 0, 0]) simd([28, -64, -2, 0]) simd([3, -4, 1073741823, 0]) simd([-7, 8, -2147483647, 0]) simd([-8, 7, -2147483648, -1]) simd([2, 0, 1, 0]) simd([2, -8, 1, 0]) 2147483647 2147483646\nsimd([true, false, true, false]) true false 2 simd([7, 3, 2147483647, 5]) simd([false, true, false, true]) true true\nsimd([4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4]) [238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238]\nsimd([5, 6])\nsimd([0, 4]) simd([1, 0]) simd([1, 4, 9, 16]) simd([1.0, 2.0, 3.0, nan]) false simd([true, true, true, false]) simd([1.0, 2.0, 2.0, nan]) simd([-1.0, -4.0, -9.0, nan])\nsimd([true, false, true, true]) simd([true, true, true, true]) simd([false, true, false, false]) simd([true, false, true, true]) false [true, false, true, true]\n0 44 64\nP { v: simd([0.5, 1.0, 1.5, 2.0]), n: 1 } false true\n3 simd([3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000]) (simd([3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000]), 1) Some(simd([3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000]))\nsimd([2147483648, 0, 2147483648, 0]) simd([4294967294, 4294967293, 4294967292, 4294967291]) [1, 2, 3, 4] simd([true, true, false, false])\n";
+  panics "simd-div-zero" "fn main(root: Root) {\n    let a: Simd[Int, 4] = [1, 2, 3, 4]\n    let z: Simd[Int, 4] = [1, 0, 1, 1]\n    root.stdout.print(\"{a / z}\")\n}\n" "division by zero";
+  errs "simd-bad-lane" "fn main(root: Root) {\n    let a: Simd[Str, 4] = splat(\"x\")\n}\n" [ "E0102" ];
+  says "simd-lanes" "fn main(root: Root) {\n    let a: Simd[Int, 3] = splat(1)\n}\n" "E0102" "2, 4, 8, 16, 32 or 64 lanes";
+  says "simd-too-wide" "fn main(root: Root) {\n    let a: Simd[Int, 16] = splat(1)\n}\n" "E0102" "more than the 64";
+  errs "simd-arity" "fn main(root: Root) {\n    let a: Simd[Int] = splat(1)\n}\n" [ "E0109" ];
+  says "simd-literal-count" "fn main(root: Root) {\n    let a: Simd[Int, 4] = [1, 2, 3]\n}\n" "E0201" "expected 4 lanes";
+  says "simd-splat-unknown" "fn main(root: Root) {\n    let a = splat(2)\n}\n" "E0207" "`splat` makes the `Simd` expected here";
+  says "simd-no-order" "fn main(root: Root) {\n    let a: Simd[Int, 4] = splat(1)\n    let b = a < a\n}\n" "E0201" "v.lt(w)";
+  says "simd-lane-assign" "fn main(root: Root) {\n    let mut a: Simd[Int, 4] = splat(1)\n    a[0] = 3\n}\n" "E0209" "a lane of a `Simd`";
+  errs "simd-float-mod" "fn main(root: Root) {\n    let a: Simd[Float, 2] = splat(1.0)\n    let b = a % a\n}\n" [ "E0201" ];
+  says "simd-choose-lanes" "fn main(root: Root) {\n    let a: Simd[Int, 4] = splat(1)\n    let f: Simd[Float, 2] = splat(1.0)\n    let h = a.lt(a).choose(f, f)\n}\n" "E0201" "`choose` picks between two `Simd`s of 4 lanes";
+  errs "simd-mixed-lanes" "fn main(root: Root) {\n    let a: Simd[Int32, 4] = splat(1)\n    let b: Simd[Int, 4] = splat(1)\n    let c = a + b\n}\n" [ "E0201" ];
   says "int-mixed" "fn main(root: Root) {\n    let a: Int8 = 5\n    let n = 3\n    let c = a + n\n}\n" "E0201" "convert it with `.to_int8()`";
   says "int-mixed-signs" "fn f(x: Int16) {}\n\nfn main(root: Root) {\n    let b: UInt16 = 7\n    f(b)\n}\n" "E0201" "convert it with `.to_int16()`";
   says "int-to-int" "fn f(x: Int) {}\n\nfn main(root: Root) {\n    let b: Int32 = 7\n    f(b)\n}\n" "E0201" "convert it with `.to_int()`";
@@ -4773,7 +4886,7 @@ bench "boom" {
         ok ("cli-routed " ^ String.concat " " args) (code = 7 && o = handed args) (sprintf "%d %S" code o))
       [ [ "check"; "a.lmn" ]; [ "check"; "--json"; "a.lmn" ]; [ "caps"; "a.lmn"; "--json" ]; [ "build"; "a.lmn"; "-o"; "out"; "--emit-c" ]; [ "fmt"; "a.lmn" ]; [ "fmt"; "--check"; "a.lmn"; "b.lmn" ]; [ "fmt"; "a.lmn"; "--write" ]; [ "doc"; "a.lmn" ]; [ "doc"; "--std"; "--html"; "-o"; "out.html" ]; [ "doc"; "json"; "--all" ];
         [ "search" ]; [ "search"; "two"; "words" ]; [ "add"; "color@1.2.0" ]; [ "index"; "entry" ]; [ "index"; "entry"; "dir" ];
-        [ "explain"; "E0201" ]; [ "spec" ]; [ "new"; "proj" ]; [ "new"; "--web"; "proj" ]; [ "eval"; "a.lmn" ] ];
+        [ "explain"; "E0201" ]; [ "spec" ]; [ "new"; "proj" ]; [ "new"; "--web"; "proj" ]; [ "eval"; "a.lmn" ]; [ "gen"; "crd.yaml"; "-o"; "crd.lmn" ] ];
     let code, o, _ = routed via [ "mcp" ] in
     let want = sprintf "PWD=%s GIT_TERMINAL_PROMPT=0\nLIMEN_BIN=%s\n%s %s\n" dir (Unix.realpath cli_exe) (String.sub grants 0 (String.length grants - 3)) "--grant exec=/bin/sh -- mcp" in
     ok "cli-routed mcp" (code = 7 && o = want) (sprintf "%d %S" code o);
@@ -4800,6 +4913,8 @@ bench "boom" {
     Out_channel.with_open_bin (Filename.concat dir "a.lmn") (fun oc -> output_string oc "fn main() {}\n");
     let code, o, _ = routed "LIMEN_COMPILER=ocaml" [ "check"; "a.lmn" ] in
     ok "cli-routed-ocaml" (code = 0 && o = "ok\n") o;
+    let code, _, e = routed "LIMEN_COMPILER=ocaml" [ "gen"; "crd.yaml" ] in
+    ok "cli-routed-ocaml-gen" (code = 2 && String.starts_with ~prefix:"limen: gen needs the compiler written in Limen" e) e;
     let code, _, e = routed "LIMEN_COMPILER=/no/such/compiler" [ "check"; "a.lmn" ] in
     ok "cli-routed-missing" (code = 2 && e = "limen: LIMEN_COMPILER=/no/such/compiler is not a program (set it to `ocaml` to use the compiler built into limen)\n") e;
     (* installed: limen-compiler next to limen, found through a link to limen
@@ -4905,6 +5020,115 @@ bench "boom" {
     ok "k8s-package-checks" (code = 0) (o ^ e);
     let code, o, e = cli [ "test"; use ] in
     ok "k8s-package-use" (code = 0 && String.ends_with ~suffix:"11 tests, 0 failed" (String.concat "" [ untimed (String.trim o) ])) (o ^ e)
+  end;
+  (* `check` and `test` with no FILE: every file under limen.toml, a file
+     with no `main` in a subdirectory loaded as the package's module *)
+  if selected "cli-prop" then begin
+    let dir = Filename.concat tmpdir "prop" in
+    let contains s sub = Interp_util.find_sub s sub 0 <> None in
+    ignore (Sys.command (sprintf "mkdir -p %s" (Filename.quote dir)));
+    let run name text args =
+      let f = Filename.concat dir name in
+      Out_channel.with_open_bin f (fun oc -> output_string oc text);
+      let o = Filename.concat dir "out" and e = Filename.concat dir "err" in
+      let code =
+        Sys.command
+          (sprintf "cd %s && LIMEN_COMPILER=ocaml %s >%s 2>%s" (Filename.quote dir)
+             (String.concat " " (List.map Filename.quote (cli_exe :: args @ [ name ]))) (Filename.quote o) (Filename.quote e))
+      in
+      (code, untimed (String.trim (read_file o)), read_file e)
+    in
+    let props =
+      "fn my_sort(xs: List[Int]) -> List[Int] {\n    xs.distinct().sort()\n}\n\n\
+       test \"reverse twice\" for all (xs: List[Int]) {\n    assert_eq(xs.reverse().reverse(), xs)\n}\n\n\
+       test \"sort keeps length\" for all (xs: List[Int]) {\n    assert_eq(my_sort(xs).len(), xs.len())\n}\n\n\
+       test \"seeded\" (rand: Rand) {\n    assert(rand.int(0, 10) < 10)\n}\n"
+    in
+    let code, o, e = run "props.lmn" props [ "test" ] in
+    ok "cli-prop-shrinks"
+      (code = 1
+      && o
+         = "ok    reverse twice\nFAIL  sort keeps length\n      property failed for xs = [0, 0] (case 24 of 100): assertion failed: 1 != 2\n      --> props.lmn:9:6\nok    seeded\n3 tests, 1 failed")
+      (o ^ e);
+    let code, o2, e = run "props.lmn" props [ "test"; "--seed"; "5" ] in
+    ok "cli-prop-seed" (code = 1 && o2 <> o && String.length o2 > 0) (o2 ^ e);
+    let code, _, e = run "props.lmn" props [ "test"; "--seed" ] in
+    ok "cli-prop-seed-value" (code = 2 && contains e "--bench-time, --run and --seed need a value") e;
+    let code, _, e = run "bench.lmn" "bench \"b\" for all (x: Int) {\n    x\n}\n" [ "check" ] in
+    ok "cli-prop-bench" (code = 1 && contains e "a bench cannot be a property test") e;
+    let code, _, e = run "untyped.lmn" "test \"t\" for all (x) {\n}\n" [ "check" ] in
+    ok "cli-prop-untyped" (code = 1 && contains e "E0008" && contains e "input `x` needs a type") e;
+    let code, _, e = run "noshape.lmn" "struct P {\n    x: Int,\n}\n\ntest \"t\" for all (p: P) {\n    assert(p.x == p.x)\n}\n" [ "check" ] in
+    ok "cli-prop-no-shape" (code = 1 && contains e "noshape.lmn:5:") e;
+    let fmt_in = "test \"t\" (clock: Clock) for all (a: Int, b: Str) {\n    assert(a == a && b == b)\n}\n" in
+    let code, o, e = run "fmt.lmn" fmt_in [ "fmt"; "--check" ] in
+    ok "cli-prop-fmt" (code = 0) (o ^ e);
+    (* examples in comments *)
+    let doc =
+      "// Joins the parts with `sep`:\n//\n// ```\n// assert_eq(join([\"a\", \"b\"], \"-\"), \"a-b\")\n// ```\n//\n\
+       // ```limen\n// assert_eq(join([\"a\"], \"-\"), \"a-\")\n// ```\n//\n// ```sh\n// not limen\n// ```\n\
+       pub fn join(parts: List[Str], sep: Str) -> Str {\n    parts.join(sep)\n}\n"
+    in
+    let code, o, e = run "doc.lmn" doc [ "test" ] in
+    ok "cli-doctest"
+      (code = 1 && o = "ok    example: join\nFAIL  example: join 2\n      assertion failed: \"a\" != \"a-\"\n      --> doc.lmn:8:4\n2 tests, 1 failed")
+      (o ^ e);
+    let code, _, e = run "open.lmn" "// ```\n// assert(true)\n\nfn main() {}\n" [ "check" ] in
+    ok "cli-doctest-open" (code = 1 && contains e "this example in a comment is not closed" && contains e "open.lmn:1:4") e;
+    let code, _, e = run "where.lmn" "// ```\n// assert(missing)\n// ```\nfn main() {}\n" [ "check" ] in
+    ok "cli-doctest-where" (code = 1 && contains e "where.lmn:2:11") e;
+    let code, o, e = run "doc.lmn" doc [ "doc"; "--html" ] in
+    ok "cli-doctest-html" (code = 0 && contains o "<pre><code>assert_eq(join([&quot;a&quot;, &quot;b&quot;], &quot;-&quot;), &quot;a-b&quot;)</code></pre>") (o ^ e)
+  end;
+  if selected "cli-project" then begin
+    let dir = Filename.concat tmpdir "project" in
+    let write rel text =
+      let p = Filename.concat dir rel in
+      ignore (Sys.command (sprintf "mkdir -p %s" (Filename.quote (Filename.dirname p))));
+      Out_channel.with_open_bin p (fun oc -> output_string oc text)
+    in
+    write "limen.toml" "[package]\nname = \"project\"\n";
+    write "main.lmn" "use util/strings\n\nfn main(root: Root) {\n    root.stdout.print(strings.shout(\"hi\"))\n}\n\ntest \"main\" {\n    assert_eq(strings.shout(\"a\"), \"A!\")\n}\n";
+    write "util/strings.lmn" "use util/more\n\npub fn shout(s: Str) -> Str {\n    more.bang(s.to_upper())\n}\n\ntest \"shout\" {\n    assert_eq(shout(\"b\"), \"B!\")\n}\n";
+    write "util/more.lmn" "pub fn bang(s: Str) -> Str {\n    s + \"!\"\n}\n\ntest \"bang\" {\n    assert_eq(bang(\"c\"), \"c!\")\n}\n";
+    (* another package, and a hidden directory: left out *)
+    write "vendor/other/limen.toml" "[package]\nname = \"other\"\n";
+    write "vendor/other/bad.lmn" "fn f() -> Int { \"no\" }\n";
+    write ".cache/bad.lmn" "fn f() -> Int { \"no\" }\n";
+    let in_dir sub args =
+      let o = Filename.concat tmpdir "project.out" and e = Filename.concat tmpdir "project.err" in
+      let code =
+        Sys.command
+          (sprintf "cd %s && LIMEN_COMPILER=ocaml %s >%s 2>%s" (Filename.quote (Filename.concat dir sub))
+             (String.concat " " (List.map Filename.quote (cli_exe :: args))) (Filename.quote o) (Filename.quote e))
+      in
+      (code, read_file o, read_file e)
+    in
+    let code, o, e = in_dir "" [ "check" ] in
+    ok "cli-project-check" (code = 0 && o = "ok (3 files)\n") (o ^ e);
+    let code, o, e = in_dir "util" [ "check" ] in
+    ok "cli-project-check-below" (code = 0 && o = "ok (3 files)\n") (o ^ e);
+    let code, o, e = in_dir "util" [ "check"; "strings.lmn" ] in
+    ok "cli-project-module-alone" (code = 0 && o = "ok\n") (o ^ e);
+    let code, o, e = in_dir "" [ "test" ] in
+    ok "cli-project-test"
+      (code = 0
+      && untimed (String.trim o)
+         = "ok    main.lmn: main\nok    util/more.lmn: bang\nok    util/strings.lmn: shout\n3 tests in 3 files, 0 failed")
+      (o ^ e);
+    let code, o, e = in_dir "util" [ "test"; "--run"; "ba"; "--json" ] in
+    let j = try Json.parse o with Json.Error _ -> Json.Null in
+    let files = match Json.member "tests" j with Json.List ts -> List.map (fun t -> Json.to_str (Json.member "file" t)) ts | _ -> [] in
+    ok "cli-project-test-json" (code = 0 && files = [ "../util/more.lmn" ] && Json.member "errors" j = Json.List []) (o ^ e);
+    write "util/broken.lmn" "fn f() -> Int {\n    \"no\"\n}\n";
+    let code, o, e = in_dir "" [ "check" ] in
+    ok "cli-project-check-error" (code = 1 && o = "" && String.ends_with ~suffix:"1 error in 1 of 4 files\n" e) (o ^ e);
+    let code, o, e = in_dir "" [ "test" ] in
+    ok "cli-project-test-error"
+      (code = 1 && Interp_util.find_sub o "FAIL  util/broken.lmn\n      1 error\n" 0 <> None && String.ends_with ~suffix:"3 tests in 4 files, 1 failed" (untimed (String.trim o)))
+      (o ^ e);
+    let code, _, e = in_dir ".." [ "test" ] in
+    ok "cli-project-none" (code = 2 && Interp_util.find_sub e "limen.toml in this directory or above it" 0 <> None) e
   end;
   let code, o, _ = cli [ "test"; table_file; "--json"; "--run"; "one name" ] in
   let j = try Json.parse o with Json.Error _ -> Json.Null in
@@ -5354,7 +5578,27 @@ fn main(root: Root) {
    let p3 = published (chg uuri util_src) in
    ok "lsp-publish-dependents"
      (List.assoc_opt uuri p2 = Some [] && (match List.assoc_opt muri p2 with Some (_ :: _) -> true | _ -> false) && List.assoc_opt muri p3 = Some [])
-     (show p2 ^ " | " ^ show p3));
+     (show p2 ^ " | " ^ show p3);
+   (* a change to main's body checks main's bodies again, and only them:
+      util's are put back, as are the standard library's *)
+   ignore (chg muri main_src);
+   let reused = Lsp.checks.reused and rechecked = Lsp.checks.rechecked in
+   let p4 = published (chg muri (replace_sub main_src "util.twice(2)" "util.twice(3)")) in
+   ok "lsp-incremental-body"
+     (Lsp.checks.rechecked - rechecked = 1 && Lsp.checks.reused - reused >= 1 && List.assoc_opt muri p4 = Some [])
+     (sprintf "%d rechecked, %d reused: %s" (Lsp.checks.rechecked - rechecked) (Lsp.checks.reused - reused) (show p4));
+   (* an error in main's body is found, and gone when it is put right *)
+   let p5 = published (chg muri (replace_sub main_src "util.twice(2)" "util.twice(true)")) in
+   let p6 = published (chg muri main_src) in
+   ok "lsp-incremental-error"
+     ((match List.assoc_opt muri p5 with Some (_ :: _) -> true | _ -> false) && List.assoc_opt muri p6 = Some [])
+     (show p5 ^ " | " ^ show p6);
+   (* a change to util's declarations checks main's bodies again *)
+   let rechecked = Lsp.checks.rechecked in
+   let p7 = published (chg uuri "pub fn twice(n: Int) -> Str {\n    \"{n * 2}\"\n}\n") in
+   ok "lsp-incremental-declaration"
+     (Lsp.checks.rechecked - rechecked >= 2 && List.assoc_opt uuri p7 = Some [])
+     (sprintf "%d rechecked: %s" (Lsp.checks.rechecked - rechecked) (show p7)));
   let kl, kc = mut_pos "k)" 0 in
   let mut_actions =
     result
@@ -17390,6 +17634,30 @@ fn main(root: Root) {
   out "iter-collections"
     "use collections\n\nfn evens(xs: List[Int]) -> Iter[Int] {\n    for x in xs {\n        if x % 2 == 0 {\n            yield x\n        }\n    }\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    let mut m: Map[Str, Int] = map()\n    m[\"x\"] = 1\n    m[\"y\"] = 2\n    for (k, v) in m.iter() {\n        out.print(\"{k}={v}\")\n    }\n    let s = collections.set_of([3, 1, 3, 2])\n    out.print(\"{s.iter().map(|x| x + 1).to_list()} {evens([1, 2, 3, 4]).zip(s.iter()).to_list()}\")\n}\n"
     "x=1\ny=2\n[4, 2, 3] [(2, 3), (4, 1)]\n";
+  (* refined types: a literal checked where it is written, `T.from` for
+     any other value, and json and yaml checking each one they read *)
+  out "refined-types"
+    "use json\nuse yaml\n\ntype Port = Int where 1..=65535\ntype Replicas = Int where 0..\ntype Label = Str where len 1..=63\ntype Small = UInt8 where ..<100\n\nstruct Spec {\n    name: Label,\n    port: Port,\n    replicas: Replicas,\n    ports: List[Port],\n    small: Option[Small],\n}\n\nfn next(p: Port) -> Int {\n    p + 1\n}\n\nfn main(root: Root) {\n    let out = root.stdout\n    let p: Port = 8080\n    let n: Int = p\n    out.print(\"{p} {next(p)} {n} {p == 8080} {p < 9000} {p * 2}\")\n    match Port.from(70000) {\n        Ok(q) => out.print(\"ok {q}\"),\n        Err(e) => out.print(e),\n    }\n    let q = Port.from(443) ?? p\n    let l: Label = \"web\"\n    out.print(\"{q} {l} {l.len()} {l.to_upper()}\")\n    match q {\n        443 => out.print(\"https\"),\n        _ => out.print(\"other\"),\n    }\n    let ok: Result[Spec, Str] = json.decode(`{\"name\": \"web\", \"port\": 80, \"replicas\": 3, \"ports\": [1, 2]}`)\n    match ok {\n        Ok(s) => out.print(\"{s} {json.encode(s)}\"),\n        Err(e) => out.print(e),\n    }\n    for t in [`{\"name\": \"web\", \"port\": 0, \"replicas\": 3, \"ports\": []}`, `{\"name\": \"\", \"port\": 1, \"replicas\": 3, \"ports\": []}`, `{\"name\": \"a\", \"port\": 1, \"replicas\": -1, \"ports\": []}`, `{\"name\": \"a\", \"port\": 1, \"replicas\": 1, \"ports\": [5, 70000]}`, `{\"name\": \"a\", \"port\": 1, \"replicas\": 1, \"ports\": [], \"small\": 150}`] {\n        let r: Result[Spec, Str] = json.decode(t)\n        match r {\n            Ok(s) => out.print(\"ok {s}\"),\n            Err(e) => out.print(e),\n        }\n    }\n    let y: Result[Spec, Str] = yaml.decode(\"name: web\\nport: 99999\\nreplicas: 1\\nports: []\\n\")\n    out.print(\"{y}\")\n    let xs: List[Port] = [80, 443]\n    let one: Result[Port, Str] = json.decode(\"0\")\n    out.print(\"{xs} {xs.fold(0, |a, x| a + x)} {one}\")\n}\n"
+    "8080 8081 8080 true true 16160\nexpected a whole number from 1 to 65535, found 70000\n443 web 3 WEB\nhttps\nSpec { name: \"web\", port: 80, replicas: 3, ports: [1, 2], small: None } {\"name\":\"web\",\"port\":80,\"replicas\":3,\"ports\":[1,2]}\n`port`: expected a whole number from 1 to 65535, found 0\n`name`: expected a length from 1 to 63, found 0\n`replicas`: expected a whole number of at least 0, found -1\n`ports[1]`: expected a whole number from 1 to 65535, found 70000\n`small`: expected a whole number of at most 99, found 150\nErr(\"`port`: expected a whole number from 1 to 65535, found 99999\")\n[80, 443] 523 Err(\"expected a whole number from 1 to 65535, found 0\")\n";
+  out "refined-module" ~modules:[ ("net", "pub type Port = Int where 1..=65535\n\npub fn show(p: Port) -> Str {\n    \"port {p}\"\n}\n") ]
+    "use net\n\nfn main(root: Root) {\n    let p: net.Port = 22\n    root.stdout.print(net.show(p))\n    match net.Port.from(0) {\n        Ok(q) => root.stdout.print(\"{q}\"),\n        Err(e) => root.stdout.print(e),\n    }\n}\n"
+    "port 22\nexpected a whole number from 1 to 65535, found 0\n";
+  errs "refined-literal" "type Port = Int where 1..=65535\n\nfn main() {\n    let p: Port = 0\n    let q: Port = -1\n    let r: Port = 65536\n}\n" [ "E0140"; "E0140"; "E0140" ];
+  errs "refined-str-literal" "type Label = Str where len 1..=3\n\nfn main() {\n    let a: Label = \"abcd\"\n    let b: Label = \"\"\n    let c: Label = \"abc\"\n}\n" [ "E0140"; "E0140" ];
+  errs "refined-list-literal" "type Port = Int where 1..=65535\n\nfn main() {\n    let xs: List[Port] = [1, 0]\n}\n" [ "E0140" ];
+  errs "refined-arg-literal" "type Port = Int where 1..=65535\n\nfn f(p: Port) {}\n\nfn main() {\n    f(70000)\n}\n" [ "E0140" ];
+  says "refined-from-base" "type Port = Int where 1..=65535\n\nfn main() {\n    let n = 5\n    let p: Port = n\n}\n" "E0201" "Port.from(v)";
+  errs "refined-arith-is-base" "type Port = Int where 1..=65535\n\nfn main() {\n    let p: Port = 1\n    let q: Port = p + 1\n}\n" [ "E0201" ];
+  errs "refined-not-in-containers" "type Port = Int where 1..=65535\n\nfn main() {\n    let p: Port = 1\n    let xs: List[Int] = [p]\n}\n" [ "E0201" ];
+  errs "refined-bad-base" "type F = Float where 1..=2\n\nfn main() {}\n" [ "E0141" ];
+  errs "refined-str-needs-len" "type S = Str where 1..=2\n\nfn main() {}\n" [ "E0141" ];
+  errs "refined-int-no-len" "type S = Int where len 1..=2\n\nfn main() {}\n" [ "E0141" ];
+  errs "refined-empty-range" "type S = Int where 5..=1\n\nfn main() {}\n" [ "E0141" ];
+  errs "refined-fixed-range" "type S = UInt8 where 0..=300\n\nfn main() {}\n" [ "E0141" ];
+  errs "refined-generic" "type S[T] = Int where 0..\n\nfn main() {}\n" [ "E0141" ];
+  errs "refined-no-end" "type S = Int where ..\n\nfn main() {}\n" [ "E0003" ];
+  errs "refined-match-result" "type Port = Int where 1..=65535\n\nfn pick(b: Bool) -> Port {\n    match b {\n        true => 0,\n        false => 80,\n    }\n}\n\nfn main() {}\n" [ "E0140" ];
+  errs "refined-other-fn" "type Port = Int where 1..=65535\n\nfn main() {\n    let p = Port.parse(1)\n}\n" [ "E0108" ];
   errs "yield-not-iter" "fn f() -> Int {\n    yield 1\n    2\n}\n\nfn main() {}\n" [ "E0134" ];
   errs "yield-in-closure" "fn f() -> Iter[Int] {\n    let g = || {\n        yield 1\n    }\n    yield 2\n}\n\nfn main() {}\n" [ "E0134" ];
   errs "yield-wrong-type" "fn f() -> Iter[Int] {\n    yield \"a\"\n}\n\nfn main() {}\n" [ "E0201" ];
@@ -18020,6 +18288,21 @@ fn main(root: Root) {
   errs "struct-contains-itself" "struct Pair {\n    a: Int,\n    rest: Wrap,\n}\n\nstruct Wrap {\n    p: Pair,\n}\n\nfn main() {}\n" [ "E0114"; "E0114" ];
   errs "struct-contains-itself-generic" "struct Holder[A] {\n    x: A,\n}\n\nstruct T {\n    h: Holder[(Int, T)],\n}\n\nfn main() {}\n" [ "E0114" ];
   errs "struct-contains-itself-array" "struct G {\n    cells: Array[G, 2],\n}\n\nfn main() {}\n" [ "E0114" ];
+  (* E0117: a type that holds itself with type arguments that grow would be a
+     new type at each level; building one never ended *)
+  says "type-grows" "enum Nested[T] {\n    Leaf(T),\n    More(Option[Nested[List[T]]]),\n}\n\nfn main(root: Root) {\n    let n: Nested[Int] = Leaf(1)\n}\n" "E0117"
+    "`Nested` holds itself with type arguments that grow: variant `More` holds `Nested[List[T]]`";
+  errs "type-grows-unused" "enum Nested[T] {\n    Leaf(T),\n    More(Option[Nested[List[T]]]),\n}\n\nfn main() {}\n" [ "E0117" ];
+  says "type-grows-through" "struct A[T] {\n    b: Option[B[T]],\n}\n\nstruct B[T] {\n    a: Option[A[List[T]]],\n}\n\nfn main() {}\n" "E0117"
+    "`B` holds itself with type arguments that grow: field `a` holds `A[List[T]]`, which holds `B` again";
+  errs "type-grows-through-once" "struct A[T] {\n    b: Option[B[T]],\n}\n\nstruct B[T] {\n    a: Option[A[List[T]]],\n}\n\nfn main() {}\n" [ "E0117" ];
+  says "type-grows-tuple" "enum Pair[T] {\n    End,\n    Two(Map[Str, Pair[(T, Int)]]),\n}\n\nfn main() {}\n" "E0117" "variant `Two` holds `Pair[(T, Int)]`";
+  errs "type-grows-second-param" "enum P[A, B] {\n    End,\n    More(A, Option[P[B, List[A]]]),\n}\n\nfn main() {}\n" [ "E0117" ];
+  errs "type-grows-by-value" "struct Big[T] {\n    me: Big[(T, T)],\n}\n\nfn main() {}\n" [ "E0114"; "E0117" ];
+  (* its own parameters, swapped, or fixed ones: a finite set of types *)
+  out "type-holds-itself-fine"
+    "struct S[T] {\n    x: Option[S[Int]],\n    y: T,\n}\n\nenum Sw[A, B] {\n    Nil,\n    Cons(A, Sw[B, A]),\n}\n\nenum Tree[T] {\n    Leaf(T),\n    Node(List[Tree[T]]),\n}\n\nfn depth[A, B](s: Sw[A, B]) -> Int {\n    match s {\n        Nil => 0,\n        Cons(_, rest) => 1 + depth(rest),\n    }\n}\n\nfn main(root: Root) {\n    let s: S[Str] = S { x: Some(S { x: None, y: 2 }), y: \"a\" }\n    let t: Sw[Int, Str] = Cons(1, Cons(\"b\", Cons(3, Nil)))\n    let r: Tree[Int] = Node([Leaf(1), Node([])])\n    let kids = match r {\n        Node(ks) => ks.len(),\n        Leaf(_) => 0,\n    }\n    root.stdout.print(\"{s.y} {depth(t)} {kids}\")\n}\n"
+    "a 3 2\n";
   out "struct-recursive-indirect"
     ("struct Node {\n    v: Int,\n    next: Option[Node],\n}\n\nstruct Tree {\n    v: Int,\n    kids: List[Tree],\n}\n\n"
      ^ "fn sum(t: Tree) -> Int {\n    t.kids.fold(t.v, |a, k| a + sum(k))\n}\n\n"
@@ -23232,12 +23515,48 @@ fn shape() -> shape.Of[Pet] {
    says "derive-shape-unit" "@derive(shape)\nstruct A {\n    u: (),\n}\nfn main() {}\n" "E0132" "`()` has no shape";
    says "derive-shape-array" "@derive(shape)\nstruct A {\n    a: Array[Int, 3],\n}\nfn main() {}\n" "E0132" "field `a` has no shape";
    says "derive-shape-tuple5" "@derive(shape)\nstruct A {\n    t: (Int, Int, Int, Int, Int),\n}\nfn main() {}\n" "E0132" "field `t` has no shape";
-   says "derive-shape-self" "@derive(shape)\nstruct Tree {\n    kids: List[Tree],\n}\nfn main() {}\n" "E0132" "`@derive(shape)` on `Tree`: field `kids` holds a `Tree` again";
-   says "derive-shape-self-why" "@derive(shape)\nstruct Tree {\n    kids: List[Tree],\n}\nfn main() {}\n" "E0132" "a type that holds itself, directly or through other types, has no shape";
-   says "derive-shape-self-enum" "@derive(shape)\nstruct G[T] {\n    x: T,\n}\n\n@derive(shape)\nenum Loop {\n    End,\n    More(G[Loop]),\n}\nfn main() {}\n" "E0132" "variant `More` holds a `Loop` again";
-   errs "derive-shape-mutual" "@derive(shape)\nstruct P {\n    q: Option[Q],\n}\n\n@derive(shape)\nstruct Q {\n    p: List[P],\n}\nfn main() {}\n" [ "E0132"; "E0132" ];
+   (* a type that holds itself: `Type.Again` where the description reaches
+      it inside itself, and conversions that make the shape per level *)
+   (let rec_types =
+      "use shape\n\n@derive(shape, eq)\nstruct Tree {\n    name: Str,\n    kids: List[Tree],\n}\n\n@derive(shape, eq)\nenum Json {\n    Null,\n    Num(Float),\n    Arr(List[Json]),\n    Obj(Map[Str, Json]),\n}\n\n@derive(shape, eq)\nstruct Node[T] {\n    item: T,\n    next: Option[Node[T]],\n}\n\n@derive(shape, eq)\nstruct Dir {\n    name: Str,\n    files: List[File],\n}\n\n@derive(shape, eq)\nenum File {\n    Plain(Str),\n    Sub(Dir),\n}\n\n@derive(shape, eq)\nstruct G[T] {\n    x: T,\n}\n\n@derive(shape, eq)\nenum Loop {\n    End,\n    More(G[Loop]),\n}\n\nfn round[T](x: T, s: shape.Of[T]) -> Result[T, Str] {\n    (s.from)((s.to)(x))\n}\n\nfn describe(t: shape.Type) -> Str {\n    match t {\n        shape.Struct(n, fs) => n + \"(\" + fs.map(|f| \"{f.name}: {describe(f.ty)}\").join(\", \") + \")\",\n        shape.Enum(n, cs) => n + \"<\" + cs.map(|c| c.name + \"[\" + c.payload.map(describe).join(\", \") + \"]\").join(\" | \") + \">\",\n        shape.List(ts) => \"List[\" + ts.map(describe).join(\", \") + \"]\",\n        shape.Option(ts) => \"Option[\" + ts.map(describe).join(\", \") + \"]\",\n        shape.Map(ts) => \"Map[\" + ts.map(describe).join(\", \") + \"]\",\n        shape.Again(n) => \"^\" + n,\n        _ => shape.name(t),\n    }\n}\n\n"
+    in
+    let main body = rec_types ^ "fn main(root: Root) {\n    let out = root.stdout\n" ^ body ^ "}\n" in
+    out "derive-shape-self"
+      (main "    let t = Tree { name: \"a\", kids: [Tree { name: \"b\", kids: [] }, Tree { name: \"c\", kids: [Tree { name: \"d\", kids: [] }] }] }\n    let s: shape.Of[Tree] = shape.of()\n    out.print(describe(s.ty))\n    out.print(\"{(s.to)(t)}\")\n    out.print(\"{round(t, s) == Ok(t)} {shape.name(s.ty)}\")\n    let ls: shape.Of[List[Tree]] = shape.of()\n    out.print(describe(ls.ty))\n")
+      "Tree(name: Str, kids: List[^Tree])\nFields([Str(\"a\"), Items([Fields([Str(\"b\"), Items([])]), Fields([Str(\"c\"), Items([Fields([Str(\"d\"), Items([])])])])])])\ntrue Tree\nList[Tree(name: Str, kids: List[^Tree])]\n";
+    out "derive-shape-self-enum"
+      (main "    let j = Json.Obj(map([(\"a\", Json.Arr([Json.Num(1.0), Json.Null])), (\"b\", Json.Obj(map()))]))\n    let s: shape.Of[Json] = shape.of()\n    out.print(describe(s.ty))\n    out.print(\"{round(j, s) == Ok(j)}\")\n    let l: shape.Of[Loop] = shape.of()\n    out.print(describe(l.ty))\n    out.print(\"{round(Loop.More(G { x: Loop.More(G { x: Loop.End }) }), l)}\")\n")
+      "Json<Null[] | Num[Float] | Arr[List[^Json]] | Obj[Map[Str, ^Json]]>\ntrue\nLoop<End[] | More[G(x: ^Loop)]>\nOk(More(G { x: More(G { x: End }) }))\n";
+    out "derive-shape-self-generic"
+      (main "    let n = Node { item: \"a\", next: Some(Node { item: \"b\", next: None }) }\n    let s: shape.Of[Node[Str]] = shape.of()\n    out.print(describe(s.ty))\n    out.print(\"{round(n, s)}\")\n")
+      "Node(item: Str, next: Option[^Node])\nOk(Node { item: \"a\", next: Some(Node { item: \"b\", next: None }) })\n";
+    (* through each other: each description is whole from where it starts *)
+    out "derive-shape-mutual"
+      (main "    let d = Dir { name: \"/\", files: [File.Plain(\"x\"), File.Sub(Dir { name: \"s\", files: [] })] }\n    let ds: shape.Of[Dir] = shape.of()\n    let fs: shape.Of[File] = shape.of()\n    out.print(describe(ds.ty))\n    out.print(describe(fs.ty))\n    out.print(\"{round(d, ds) == Ok(d)} {round(File.Sub(d), fs) == Ok(File.Sub(d))}\")\n")
+      "Dir(name: Str, files: List[File<Plain[Str] | Sub[^Dir]>])\nFile<Plain[Str] | Sub[Dir(name: Str, files: List[^File])]>\ntrue true\n";
+    errs "derive-shape-self-clean" (main "") []);
+   (* E0117, not E0132 too, for one whose type arguments grow *)
+   errs "derive-shape-grows" "@derive(shape)\nenum Nested[T] {\n    Leaf(T),\n    More(Option[Nested[List[T]]]),\n}\nfn main() {}\n" [ "E0117" ];
+   (* E0132: one that holds itself with other type arguments *)
+   says "derive-shape-other-args" "@derive(shape)\nenum Nested[T] {\n    Leaf(T),\n    More(Option[Nested[Int]]),\n}\nfn main() {}\n" "E0132"
+     "`@derive(shape)` on `Nested`: variant `More` holds a `Nested` with other type arguments";
+   says "derive-shape-grows-why" "@derive(shape)\nstruct N[T] {\n    n: List[N[Int]],\n}\nfn main() {}\n" "E0132" "with others, each level would be a type of its own";
    (* one broken shape is reported where it is, not again where it is used *)
-   errs "derive-shape-once" "@derive(shape)\nstruct Tree {\n    kids: List[Tree],\n}\n\n@derive(shape)\nstruct A {\n    f: Fs,\n}\n\n@derive(shape)\nstruct O {\n    t: Tree,\n    a: A,\n}\nfn main() {}\n" [ "E0132"; "E0132" ];
+   errs "derive-shape-once" "@derive(shape)\nstruct Tree[T] {\n    kids: List[Tree[Int]],\n}\n\n@derive(shape)\nstruct A {\n    f: Fs,\n}\n\n@derive(shape)\nstruct O {\n    t: Tree[Int],\n    a: A,\n}\nfn main() {}\n" [ "E0132"; "E0132" ];
+   (* `@tag(...)`: a library's own words for a field, carried by its shape *)
+   out "derive-shape-tags"
+     "use shape\n\n@derive(shape)\nstruct Row {\n    name: Str @key(\"full-name\") @tag(\"table.width=20\"),\n    secret: Str @tag(\"table.skip\", \"audit\"),\n    age: Int,\n}\n\nfn main(root: Root) {\n    let s: shape.Of[Row] = shape.of()\n    match s.ty {\n        shape.Struct(_, fs) => {\n            for f in fs {\n                root.stdout.print(\"{f.key} {f.tags} {shape.tag(f, \"table.skip\")} {shape.tag(f, \"table.width\")} {shape.tag(f, \"table\")}\")\n            }\n        },\n        _ => {},\n    }\n}\n"
+     "full-name [\"table.width=20\"] None Some(\"20\") None\nsecret [\"table.skip\", \"audit\"] Some(\"\") None None\nage [] None None None\n";
+   says "attr-tag-none" "struct A {\n    x: Int @tag(),\n}\nfn main() {}\n" "E0128" "`@tag` takes one or more strings";
+   says "attr-tag-empty" "struct A {\n    x: Int @tag(\"\"),\n}\nfn main() {}\n" "E0128" "a tag cannot be empty";
+   says "attr-tag-twice" "struct A {\n    x: Int @tag(\"a\", \"a\"),\n}\nfn main() {}\n" "E0128" "`@tag` gives `a` twice";
+   says "attr-tag-interp" "struct A {\n    x: Int @tag(\"a{1}\"),\n}\nfn main() {}\n" "E0128" "a tag must be a plain string";
+   says "attr-tag-int" "struct A {\n    x: Int @tag(1),\n}\nfn main() {}\n" "E0128" "`@tag` takes one or more strings";
+   says "attr-tag-given-twice" "struct A {\n    x: Int @tag(\"a\") @tag(\"b\"),\n}\nfn main() {}\n" "E0127" "`@tag` is given twice";
+   says "attr-tag-fn" "@tag(\"a\")\nfn f() {}\nfn main() {}\n" "E0126" "`@tag` goes on a struct field";
+   says "attr-tag-variant" "enum E {\n    A @tag(\"a\"),\n}\nfn main() {}\n" "E0126" "`@tag` goes on a struct field";
+   says "attr-tag-embedded" "struct U {}\nstruct A {\n    U @tag(\"a\"),\n}\nfn main() {}\n" "E0126" "give it a field name to tag it";
+   says "attr-tag-unknown" "struct A {\n    x: Int @tagg(\"a\"),\n}\nfn main() {}\n" "E0125" "did you mean `tag`?";
    (* E0133: `shape.of()` *)
    says "shape-of-unknown" "use shape\n\nfn main(root: Root) {\n    let s = shape.of()\n}\n" "E0133" "`shape.of()` needs to know the type it describes here, and it is not known yet";
    says "shape-of-param" "use shape\n\nfn gen[T](x: T) -> shape.Of[T] {\n    shape.of()\n}\nfn main() {}\n" "E0133" "it is the type parameter `T`";

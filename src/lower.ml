@@ -132,6 +132,7 @@ let rec resolve env (te : ty_expr) : ty =
   | TyMut t -> TMut (resolve env t)
   | TyInt _ -> TUnit
   | TyName ("Array", [ elt; { tdesc = TyInt n; _ } ]) -> TArray (resolve env elt, TLen n)
+  | TyName ("Simd", [ elt; { tdesc = TyInt n; _ } ]) -> TSimd (resolve env elt, n)
   | TyName ("Array", [ elt; { tdesc = TyName (g, []); _ } ]) when List.mem_assoc g env -> TArray (resolve env elt, List.assoc g env)
   | TyName ("dyn", [ { tdesc = TyName (i, args); _ } ]) -> TDyn (i, List.map (resolve env) args)
   | TyName (n, args) -> (
@@ -139,6 +140,7 @@ let rec resolve env (te : ty_expr) : ty =
     match (n, a) with
     | "Int", _ -> TInt
     | "Float", _ -> TFloat
+    | "Float32", _ -> TFloat32
     | "Bool", _ -> TBool
     | "Str", _ -> TStr
     | "Bytes", _ -> TBytes
@@ -169,7 +171,10 @@ let rec resolve env (te : ty_expr) : ty =
     | "Shared", [ x ] -> TShared x
     | "Iter", [ x ] -> TDyn ("Iter", [ x ])
     | "Map", [ k; v ] -> TMap (k, v)
-    | _ -> ( match List.assoc_opt n env with Some t -> t | None -> TNamed (n, a)))
+    | _ -> (
+      match List.assoc_opt n env with
+      | Some t -> t
+      | None -> ( match Hashtbl.find_opt refined n with Some b -> b | None -> TNamed (n, a))))
 
 let field_types g = function
   | TNamed (n, args) ->
@@ -298,6 +303,8 @@ let rec lower f (e : expr) : I.atom =
     let ty = tyof f e in
     match e.edesc with
     | EInt n -> I.AInt n
+    (* a Float32 literal: a variable of that type, so C rounds it once *)
+    | EFloat x when ty = TFloat32 -> tmp f TFloat32 (I.Atom (I.AFloat x))
     | EFloat x -> I.AFloat x
     | EBool b -> I.ABool b
     | EUnit -> I.AUnit
@@ -347,6 +354,13 @@ let rec lower f (e : expr) : I.atom =
     | EBin (op, a, b) ->
       let x = lower_arg f a [ b ] in
       let y = lower f b in
+      (* `v * 2.0`: the scalar goes in every lane first *)
+      let y =
+        match (tyof f a, tyof f b) with
+        | TSimd _, TSimd _ -> y
+        | (TSimd _ as st), _ -> tmp f st (I.Prim ("simd_splat", st, [ y ], e.espan))
+        | _ -> y
+      in
       tmp f ty (I.Bin (op, tyof f a, x, y, e.espan))
     | EUn (Neg, a) ->
       let x = lower f a in
@@ -360,6 +374,7 @@ let rec lower f (e : expr) : I.atom =
       match tyof f a with
       | TFixed (true, _) as t -> tmp f t (I.Bin (BitXor, t, x, I.AInt (-1L), e.espan))
       | TFixed (false, n) as t -> tmp f t (I.Bin (BitXor, t, x, I.AInt (if n = 64 then -1L else Int64.sub (Int64.shift_left 1L n) 1L), e.espan))
+      | TSimd _ as t -> tmp f t (I.Prim ("simd_bitnot", t, [ x ], e.espan))
       | _ -> tmp f TInt (I.Bin (BitXor, TInt, x, I.AInt (-1L), e.espan)))
     | ECall (callee, args) -> lower_call f e callee args ty
     | ENamed _ -> failwith "internal: the checker puts named arguments in order"
@@ -501,6 +516,7 @@ and ctor_value f vname ty =
 
 and lower_call f e callee args ty =
   match callee.edesc with
+  | EVar "#refine" -> lower f (List.hd args) (* a refined value is its base *)
   | EVar "assert" when not_local f "assert" && not (Hashtbl.mem f.g.fns "assert") ->
     let c = lower f (List.hd args) in
     let fail, _, _ = in_block f (fun () -> ignore (tmp f TUnit (I.Panic (I.AStr "assertion failed", e.espan))); f.dead <- true) in
@@ -540,6 +556,12 @@ and lower_call f e callee args ty =
   | EVar "bytes_of" when not_local f "bytes_of" && not (Hashtbl.mem f.g.fns "bytes_of") ->
     let xs = lower_args f args in
     tmp f ty (I.Prim ("bytes_of", TBytes, xs, e.espan))
+  | EVar "splat" when not_local f "splat" && not (Hashtbl.mem f.g.fns "splat") ->
+    let x = lower f (List.hd args) in
+    tmp f ty (I.Prim ("simd_splat", ty, [ x ], e.espan))
+  | EVar "simd" when not_local f "simd" && not (Hashtbl.mem f.g.fns "simd") ->
+    let x = lower f (List.hd args) in
+    tmp f ty (I.Prim ("simd_from_array", ty, [ x ], e.espan))
   | EVar "map" when not_local f "map" && not (Hashtbl.mem f.g.fns "map") ->
     let xs = lower_args f args in
     tmp f ty (I.Prim ((if xs = [] then "map_new" else "map_from"), ty, xs, e.espan))
@@ -1179,10 +1201,12 @@ and lower_method f e recv name args ty =
       | TFixed _ -> "fixed_"
       | TInt -> "int_"
       | TFloat -> "float_"
+      | TFloat32 -> "float32_"
       | TBool -> "bool_"
       | TList _ -> "list_"
       | TMap _ -> "map_"
       | TArray _ -> "array_"
+      | TSimd _ -> "simd_"
       | TChan _ -> "chan_"
       | TAtomic -> "atomic_"
       | TShared _ -> "shared_"
@@ -1514,7 +1538,7 @@ let lower_program ?(tests = false) (user_items : item list) : I.program * gctx =
     (Prelude.items () @ user_items);
   Hashtbl.iter (fun v ens -> match ens with [ en ] -> Hashtbl.replace g.ctors v en | _ -> ()) owners;
   let test_names =
-    let field (p : param) = match p.prm_ty.tdesc with TyName ("Fs", _) -> "fs" | _ -> "clock" in
+    let field (p : param) = match p.prm_ty.tdesc with TyName ("Fs", _) -> "fs" | TyName ("Rand", _) -> "rand" | _ -> "clock" in
     if tests then
       List.filter_map
         (function
@@ -1525,7 +1549,7 @@ let lower_program ?(tests = false) (user_items : item list) : I.program * gctx =
     else []
   in
   let bench_names =
-    let field (p : param) = match p.prm_ty.tdesc with TyName ("Fs", _) -> "fs" | _ -> "clock" in
+    let field (p : param) = match p.prm_ty.tdesc with TyName ("Fs", _) -> "fs" | TyName ("Rand", _) -> "rand" | _ -> "clock" in
     if tests then
       List.filter_map
         (function

@@ -1,0 +1,24 @@
+use net
+use yaml
+use toml
+
+struct Conf {
+    port: net.Port,
+}
+
+fn main(root: Root) {
+    let p: net.Port = 22
+    root.stdout.print(net.describe(p))
+    match net.Port.from(0) {
+        Ok(q) => root.stdout.print("ok {q}"),
+        Err(e) => root.stdout.print("err {e}"),
+    }
+    let c: Result[Conf, Str] = yaml.decode("port: 0\n")
+    root.stdout.print("{c}")
+    let d: Result[Conf, Str] = toml.decode("port = 8080\n")
+    root.stdout.print("{d}")
+    match p {
+        22 => root.stdout.print("ssh"),
+        _ => root.stdout.print("other"),
+    }
+}

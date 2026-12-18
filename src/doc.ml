@@ -128,8 +128,9 @@ let field_sig text (s : struct_decl) ((f, fsp, (te : ty_expr)), own) =
   else
     let key = match own with Some (_, _, asp) -> " " ^ slice text asp | None -> "" in
     let num = match List.assoc_opt f s.st_nums with Some (_, asp) -> " " ^ slice text asp | None -> "" in
+    let tag = match List.assoc_opt f s.st_tags with Some (_, asp) -> " " ^ slice text asp | None -> "" in
     let dep = match List.assoc_opt f s.st_field_deprecated with Some (_, asp) -> " " ^ slice text asp | None -> "" in
-    f ^ ": " ^ slice text te.tspan ^ key ^ num ^ dep
+    f ^ ": " ^ slice text te.tspan ^ key ^ num ^ tag ^ dep
 
 let variant_sig text (e : enum_decl) v (tes : ty_expr list) =
   (if tes = [] then v else v ^ "(" ^ String.concat ", " (List.map (fun (te : ty_expr) -> slice text te.tspan) tes) ^ ")")
@@ -214,7 +215,7 @@ let of_file ?(all = false) name text (f : file) =
       | IType a when shown a.ty_pub ->
         types :=
           { e_kind = "type"; e_name = a.ty_name;
-            e_sig = attr_line text a.ty_deprecated ^ Printf.sprintf "%stype %s%s = %s" (pub_kw a.ty_pub) a.ty_name (generics a.ty_gen []) (slice text a.ty_body.tspan);
+            e_sig = attr_line text a.ty_deprecated ^ Printf.sprintf "%stype %s%s = %s" (pub_kw a.ty_pub) a.ty_name (generics a.ty_gen []) (slice text a.ty_body.tspan) ^ (match a.ty_where with Some r -> " where " ^ refine_text r | None -> "");
             e_doc = doc_above text a.ty_span.lo; e_members = []; e_methods = [] }
           :: !types
       | _ -> ())
@@ -289,17 +290,29 @@ let escape s =
     s;
   Buffer.contents b
 
-(* Doc text: paragraphs split at blank lines, `code` spans. *)
+(* Doc text: paragraphs split at blank lines, `code` spans, fenced blocks. *)
 let prose s =
   let inline l =
     let parts = String.split_on_char '`' l in
     String.concat "" (List.mapi (fun i x -> if i mod 2 = 1 then "<code>" ^ escape x ^ "</code>" else escape x) parts)
   in
-  let paras = ref [] and cur = ref [] in
-  let flush () = if !cur <> [] then (paras := String.concat " " (List.rev !cur) :: !paras; cur := []) in
-  List.iter (fun l -> if String.trim l = "" then flush () else cur := String.trim l :: !cur) (String.split_on_char '\n' s);
+  let out = ref [] and cur = ref [] and code = ref None in
+  let flush () = if !cur <> [] then (out := ("<p>" ^ inline (String.concat " " (List.rev !cur)) ^ "</p>\n") :: !out; cur := []) in
+  let fence l = let t = String.trim l in String.length t >= 3 && String.sub t 0 3 = "```" in
+  let close () =
+    Option.iter (fun ls -> out := ("<pre><code>" ^ escape (String.concat "\n" (List.rev ls)) ^ "</code></pre>\n") :: !out) !code;
+    code := None
+  in
+  (* a fenced block, as an example (Modules.examples) is, stays as written *)
+  List.iter
+    (fun l ->
+      match !code with
+      | Some ls -> if fence l then close () else code := Some (l :: ls)
+      | None -> if fence l then (flush (); code := Some []) else if String.trim l = "" then flush () else cur := String.trim l :: !cur)
+    (String.split_on_char '\n' s);
   flush ();
-  String.concat "" (List.rev_map (fun x -> "<p>" ^ inline x ^ "</p>\n") !paras)
+  close ();
+  String.concat "" (List.rev !out)
 
 let anchor parts = String.concat "-" (List.map (String.map (fun c -> if c = ':' || c = ' ' then '-' else c)) parts)
 

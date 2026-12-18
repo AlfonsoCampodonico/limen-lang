@@ -396,6 +396,12 @@ static inline uint64_t w_hash(WHashFn f, void *o) {
 #define Int16_show(b, x, t) Int_show(b, (int64_t)(x), t)
 #define Int32_show(b, x, t) Int_show(b, (int64_t)(x), t)
 #define Float_share(x) ((void)0)
+#define Float32_dup(x) (x)
+#define Float32_drop(x) ((void)0)
+#define Float32_share(x) ((void)0)
+#define Float32_eq(a, b) ((a) == (b))
+W_RT int Float32_cmp(float a, float b);
+W_RT void Float32_show(WBuf *b, float x, bool top);
 #define Bool_share(x) ((void)0)
 #define Unit_share(x) ((void)0)
 W_RT int Float_cmp(double a, double b);
