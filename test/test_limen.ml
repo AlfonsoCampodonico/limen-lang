@@ -1700,6 +1700,67 @@ fn main(root: Root) {
   errs "simd-float-mod" "fn main(root: Root) {\n    let a: Simd[Float, 2] = splat(1.0)\n    let b = a % a\n}\n" [ "E0201" ];
   says "simd-choose-lanes" "fn main(root: Root) {\n    let a: Simd[Int, 4] = splat(1)\n    let f: Simd[Float, 2] = splat(1.0)\n    let h = a.lt(a).choose(f, f)\n}\n" "E0201" "`choose` picks between two `Simd`s of 4 lanes";
   errs "simd-mixed-lanes" "fn main(root: Root) {\n    let a: Simd[Int32, 4] = splat(1)\n    let b: Simd[Int, 4] = splat(1)\n    let c = a + b\n}\n" [ "E0201" ];
+  (* ---------- operators on a program's own types: their methods ---------- *)
+  out "user-operators" {|struct V {
+    x: Int,
+    y: Int,
+}
+
+fn add(self: V, o: V) -> V {
+    V { x: self.x + o.x, y: self.y + o.y }
+}
+
+fn sub(self: V, o: V) -> V {
+    V { x: self.x - o.x, y: self.y - o.y }
+}
+
+fn mul(self: V, k: Int) -> V {
+    V { x: self.x * k, y: self.y * k }
+}
+
+fn neg(self: V) -> V {
+    V { x: -self.x, y: -self.y }
+}
+
+fn len2(self: V) -> Int {
+    self.x * self.x + self.y * self.y
+}
+
+fn eq(self: V, o: V) -> Bool {
+    self.len2() == o.len2()
+}
+
+fn lt(self: V, o: V) -> Bool {
+    self.len2() < o.len2()
+}
+
+fn noisy(out: Stdout, tag: Str, v: V) -> V {
+    out.print(tag)
+    v
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let a = V { x: 1, y: 2 }
+    let b = V { x: 2, y: 1 }
+    let c = V { x: 3, y: 3 }
+    out.print("{a + b * 2 - -a} {a == b} {a != b} {a < b} {a <= b} {a > b} {a >= b} {[a] == [b]}")
+    out.print("{c > a} {c <= a} {a < c} {a >= c}")
+    out.print("{noisy(out, "l", c) > noisy(out, "r", a)} {noisy(out, "l", a) <= noisy(out, "r", c)}")
+    let n = bigint.from_int(1 << 40)
+    out.print("{(n * n + bigint.one() - n / bigint.from_int(3) % n).to_str()} {(-n).to_str()}")
+    let d = decimal.parse("1.10") ?? decimal.zero()
+    out.print("{(d * d - d + -d).to_str()}")
+}
+
+use bigint
+use decimal
+|}
+    "V { x: 6, y: 6 } true false false true false true false\ntrue false true false\nl\nr\nl\nr\ntrue true\n1208925819614262670830252 -1099511627776\n-0.99\n";
+  says "user-op-impure" "struct C {\n    out: Stdout,\n}\n\nfn add(self: C, o: C) -> C {\n    self\n}\n\nfn main(root: Root) {\n    let c = C { out: root.stdout }\n    let d = c + c\n}\n" "E0119" "is not pure: it holds capability `Stdout`";
+  says "user-op-mut" "struct W {\n    n: Int,\n}\n\nfn lt(mut self: W, o: W) -> Bool {\n    false\n}\n\nfn main(root: Root) {\n    let mut w = W { n: 1 }\n    let b = w > w\n}\n" "E0119" "has a `mut` parameter";
+  says "user-op-shape" "struct W {\n    n: Int,\n}\n\nfn eq(self: W, o: Int) -> Bool {\n    true\n}\n\nfn main(root: Root) {\n    let w = W { n: 1 }\n    let b = w != w\n}\n" "E0119" "does not take another `W` and give a `Bool`";
+  says "user-op-missing" "struct P {\n    n: Int,\n}\n\nfn main(root: Root) {\n    let p = P { n: 1 }\n    let q = p * p\n}\n" "E0201" "`fn mul(self: P, other: P) -> P` gives it `*`";
   says "int-mixed" "fn main(root: Root) {\n    let a: Int8 = 5\n    let n = 3\n    let c = a + n\n}\n" "E0201" "convert it with `.to_int8()`";
   says "int-mixed-signs" "fn f(x: Int16) {}\n\nfn main(root: Root) {\n    let b: UInt16 = 7\n    f(b)\n}\n" "E0201" "convert it with `.to_int16()`";
   says "int-to-int" "fn f(x: Int) {}\n\nfn main(root: Root) {\n    let b: Int32 = 7\n    f(b)\n}\n" "E0201" "convert it with `.to_int()`";

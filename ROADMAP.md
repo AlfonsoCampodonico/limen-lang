@@ -661,7 +661,14 @@ of it breaks code, so it can land in a 1.x.
   `-`, `==`, `<`), each the call of a method with a fixed name (`add`,
   `sub`, `mul`, `div`, `rem`, `neg`, `eq`, `lt`), and only when that
   method is pure, so `a + b` can never use a capability. No new symbols.
-  Not built yet.
+  Done: `a + b` is `a.add(b)`, `-a` is `a.neg()`, `!=` is `!a.eq(b)`, and
+  `>`, `<=` and `>=` go through `lt` (`b.lt(a)` with `a` still evaluated
+  first); a method of the wrong shape, or one that is not pure (it takes a
+  capability, a function, a channel or a `mut` parameter, or has an
+  interface bound), is E0119 at the operator. `==` and `<` with no method
+  stay structural, and with one, only the value itself uses it: lists,
+  `sort()` and map keys still compare field by field. `bigint` gets
+  `+ - * / %` and `-x`, `decimal` `+ - *` and `-x`.
 - `break` and `continue` out of an outer loop, by a label (done):
   `outer: for ...`, `break outer`, `continue outer`.
 - A command for the whole project. `limen test` takes one file and runs
