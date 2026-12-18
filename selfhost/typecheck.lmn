@@ -1545,6 +1545,7 @@ fn check_main(mut st: env.State, d: ast.FnDecl, s: env.Sig) {
 fn check_one(cx: env.Cx, mut st: env.State, mut ds: Decls, f: Fn) {
     let before = st.diags.len()
     check_fn(cx, mut st, mut ds, f.decl, f.sig)
+    checker.unfilled_templates(mut st, before)
     let c = match f.decl.table {
         Some(t) => t.cases,
         None => {

@@ -582,6 +582,9 @@ let rec expr env locals (e : expr) : expr =
         err "E0405" e.espan
           (Printf.sprintf "`%s` takes one argument, a string literal with the path, as in `%s(\"page.html\")`" name name);
         EStr [])
+    | ECall ({ edesc = EVar a; espan = asp; _ }, ([ { edesc = EMethod (_, "template$", _, []); _ } ] as args)) when is_module env locals a ->
+      (* `sql"..."` with `sql` a module calls its `tag` *)
+      (ex { e with edesc = EMethod (mk (EVar a) asp, "tag", asp, args) }).edesc
     | ECall (c, args) ->
       let args' = map_same ex args in
       let c' = ex c in

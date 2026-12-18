@@ -464,16 +464,18 @@ decided, and built, before it, though none breaks a program written today:
   refined type, `@derive(shape)` of a struct holding one, command-line
   flags, and the standard library's own signatures (ports, sizes,
   timeouts), which is why this is in 1.0.
-- Formatting inside interpolation: `"{total:.2}"`, `"{n:>8}"`,
-  `"{id:x}"`, the specs the `format` module's functions give today. In
-  1.0 because it fixes what `:` means inside a string's braces.
-- Tagged strings: a string literal handed to a function in pieces, the
-  text apart from the values, as JavaScript's tagged templates do, so
+- Formatting inside interpolation (done): `"{total:.2}"`, `"{n:>8}"`,
+  `"{id:x}"`, `"{n:,}"`, `"{r:.1%}"`, checked against the value's type at
+  compile time (E0150). In 1.0 because it fixes what `:` means inside a
+  string's braces. Not yet: widths from a variable, scientific notation.
+- Tagged strings (done): a string literal handed to a function in pieces,
+  the text apart from the values, as JavaScript's tagged templates do, so
   `sql"select * from users where id = {id}"` makes a statement with a
-  parameter and `html"<p>{name}</p>"` escapes `name`. Injection then
-  cannot be written by accident. In 1.0 because it takes a name before a
-  string as syntax, and `sql` and `http` would change their functions to
-  take one.
+  parameter and `html"<p>{name}</p>"` escapes `name` (the new `html`
+  module). The `sql` functions take only a `sql.Query`, from a tagged
+  string or from `sql.raw(text, params)` for SQL built at run time, so
+  injection cannot be written by accident. Not yet: the same for
+  `postgres`, which still takes the text and its parameters.
 
 ## Less to write, and what a service needs
 

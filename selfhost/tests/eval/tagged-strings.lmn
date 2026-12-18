@@ -1,0 +1,50 @@
+// Tagged strings: `html"..."`, and tags of a program's own.
+use html
+
+enum Arg {
+    Nothing,
+    Number(Int),
+    Text(Str),
+}
+
+struct Q {
+    text: Str,
+    args: List[Arg],
+}
+
+fn q(t: Template[Arg]) -> Q {
+    Q { text: t.parts.join("?"), args: t.values }
+}
+
+fn shout(t: Template[Str]) -> Str {
+    let mut out = t.parts[0]
+    for (i, v) in t.values.with_index() {
+        out = out + v.to_upper() + t.parts[i + 1]
+    }
+    out
+}
+
+struct Todo {
+    id: Int,
+    title: Str,
+    done: Bool,
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let id = 7
+    let name = "bo"
+    let none: Option[Int] = None
+    let some: Option[Str] = Some("x")
+    let r = q"id = {id} and name = {name} and a = {none} and b = {some} and c = {Arg.Nothing}"
+    out.print("{r.text} {r.args}")
+    out.print(shout"hi {name} n={id:>4} {[1, 2]}!")
+    out.print("{q"".text.len()} {q"plain".args}")
+
+    let todos = [Todo { id: 1, title: "it's\"; <b>", done: false }, Todo { id: 2, title: "two", done: true }]
+    let items = html.join(todos.map(|t| html"<li class=\"{if t.done { "done" } else { "open" }}\">{t.title}</li>"))
+    let title: Option[Str] = None
+    let page = html"<h1>{title}</h1><p>{todos.len()} items, {1.5} {true}, {3.14159:.2}</p><ul>{items}</ul>{html.trusted("<hr>")}"
+    out.print(page.to_str())
+    out.print(html.escape("a\"b'c<&>"))
+}
