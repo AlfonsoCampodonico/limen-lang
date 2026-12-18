@@ -4898,6 +4898,10 @@ bench "boom" {
     ok "cli-routed-usage-add" (code = 2 && String.starts_with ~prefix:"limen: add takes one NAME" e) e;
     let code, _, e = routed via [ "fmt"; "--check" ] in
     ok "cli-routed-usage-fmt" (code = 2 && String.starts_with ~prefix:"limen: fmt needs at least one FILE" e) e;
+    let code, _, e = routed via [ "fmt"; "--pub-fields"; "--write"; "a.lmn" ] in
+    ok "cli-routed-usage-fmt-pub-fields" (code = 2 && String.starts_with ~prefix:"limen: --pub-fields is gone since Limen 1.0" e) e;
+    let code, _, e = routed via [ "fmt"; "--bogus"; "a.lmn" ] in
+    ok "cli-routed-usage-fmt-option" (code = 2 && String.starts_with ~prefix:"limen: unknown fmt option --bogus" e) e;
     List.iter
       (fun (args, prefix) ->
         let code, _, e = routed via args in
@@ -14192,12 +14196,6 @@ fn main(root: Root) -> Result[(), IoError] {
    let got = try Fmt.format ~file:"fmt-pub-field.lmn" src with Diag.Fatal d -> "error: " ^ d.message in
    ok "fmt-pub-field" (got = want) (sprintf "got:\n%s\nwant:\n%s" got want);
    check_fmt "fmt-pub-field" src ());
-  (* `--pub-fields`: what a field without `pub` meant before 0.10 *)
-  (let src = "pub struct A {\n    x: Int,\n    @key(\"why\") y: Int,\n    User,\n}\n\npub struct B {\n    x: Int,\n    pub y: Int,\n}\n\nstruct C {\n    x: Int,\n}\n" in
-   let want = "pub struct A {\n    pub x: Int,\n    pub y: Int @key(\"why\"),\n    pub User,\n}\n\npub struct B {\n    x: Int,\n    pub y: Int,\n}\n\nstruct C {\n    x: Int,\n}\n" in
-   let got = try Fmt.format ~mark:true ~file:"fmt-pub-fields.lmn" src with Diag.Fatal d -> "error: " ^ d.message in
-   ok "fmt-pub-fields" (got = want) (sprintf "got:\n%s\nwant:\n%s" got want);
-   ok "fmt-pub-fields-again" (Fmt.format ~mark:true ~file:"fmt-pub-fields2.lmn" got = got) "not idempotent");
   ok "unknown-method-lists-methods"
     (let _, ds, _ = compile "unknown-method" (main_wrap "    let n = [1].size_of()") in
      List.exists (fun (d : Diag.t) -> List.exists (fun n -> String.starts_with ~prefix:"`List[Int]` has: " n) d.notes) ds)
@@ -19887,8 +19885,7 @@ main      Root
      check "unlisted-use" [ "E0401"; "cannot find module `color`"; "`table` brings a package `color`"; sprintf "color = { git = \"%s\", tag = \"v1.0.0\" }" (url "color") ];
      write "old/old.lmn" (says ~uses:[ "color" ] "old");
      app [ "old" ] [ "old = { path = \"../old\" }\n"; dep "color" "v1.0.0" ];
-     check ~code:0 "undeclared" [ "W0005"; "package `old` uses `color`, which its own limen.toml does not list"; "old/limen.toml"; "ok" ];
-     runs "undeclared-runs" "old color1.0.0\n";
+     check "undeclared" [ "E0401"; "package `old` uses `color`, which its own limen.toml does not list"; "add `color` to [dependencies] in"; "old/limen.toml" ];
      no_lock ();
      (* capabilities: only the program's limen.toml grants *)
      let net = "pub fn v() -> Str {\n    \"socket\"\n}\n\npub fn dial(net: Net) -> Bool {\n    util.is_up(net)\n}\n" in

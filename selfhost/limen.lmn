@@ -69,7 +69,7 @@ usage:
   limen derive FILE        (print what the `@derive`s of FILE's types write)
   limen explain CODE
   limen test [FILE] [--run TEXT] [--bench] [--bench-time 1s|100x] [--seed N] [--json]
-  limen fmt FILE... [--write | --check] [--pub-fields]
+  limen fmt FILE... [--write | --check]
   limen lint FILE... [--fix] [--all] [--json]  (what the checker does not ask for: unused names and results, a `match` that `?` says)
   limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]
   limen gen SCHEMA [-o OUT] [--version V]  (Limen types from a CustomResourceDefinition or an OpenAPI description)
@@ -258,11 +258,20 @@ fn main(root: Root) -> Int {
         },
         ["fmt", ..rest] => {
             let mode = if rest.contains("--write") { "write" } else if rest.contains("--check") { "check" } else { "print" }
-            let files = rest.filter(|a| a != "--write" && a != "--check" && a != "--pub-fields")
+            if rest.contains("--pub-fields") {
+                return die_usage(err, "--pub-fields is gone since Limen 1.0: limen check gives a fix that marks each field a use needs as pub")
+            }
+            match rest.find(|a| a.len() > 1 && a.starts_with("-") && a != "--write" && a != "--check") {
+                Some(a) => {
+                    return die_usage(err, "unknown fmt option " + a)
+                },
+                None => {},
+            }
+            let files = rest.filter(|a| a != "--write" && a != "--check")
             if files.is_empty() {
                 return die_usage(err, "fmt needs at least one FILE")
             }
-            fmt_cmd(cx, files, mode, rest.contains("--pub-fields"))
+            fmt_cmd(cx, files, mode)
         },
         ["lint", ..rest] => {
             let flags = rest.filter(|a| a.len() > 1 && a.starts_with("-"))
@@ -1201,7 +1210,7 @@ fn need_cc(err: Stderr, n: native.Setting, what: Str) -> Int {
 // stdout, written back (`write`), or with `check` the files it would change
 // listed on stderr, status 1. A file that does not parse stops it with its
 // error, status 1; one that cannot be read, with status 2.
-fn fmt_cmd(cx: Ctx, files: List[Str], mode: Str, mark: Bool) -> Int {
+fn fmt_cmd(cx: Ctx, files: List[Str], mode: Str) -> Int {
     let mut changed: List[Str] = []
     for file in files {
         let path = cx.place.locate(file)
@@ -1212,7 +1221,7 @@ fn fmt_cmd(cx: Ctx, files: List[Str], mode: Str, mark: Bool) -> Int {
                 return 2
             },
         }
-        let out = match fmt.format(file, src, mark) {
+        let out = match fmt.format(file, src) {
             Ok(o) => o,
             Err(d) => {
                 cx.err.write(d)

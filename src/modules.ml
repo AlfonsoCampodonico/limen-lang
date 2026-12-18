@@ -102,8 +102,8 @@ type found = {
 
 (* [pkg] is the package the file belongs to, None the program itself. A
    package uses the ones its own limen.toml lists, then the standard
-   library; one it does not list is found through the program's list, with a
-   warning (W0005), as every package was before they had their own. *)
+   library. One it does not list but the program does is still found, so
+   that the loader can refuse it with E0401 saying which line is missing. *)
 let find_module ~(deps : Package.dep list) ~pkg ~from ?(root = "") ?(rel = "") dir name =
   let file d = Filename.concat d (name ^ ".lmn") in
   (* a file never imports itself: `use http` in http.lmn means another http *)
@@ -1480,12 +1480,10 @@ let load ?cache:c ?(deps : Package.dep list = []) ?root ?roots path src : item l
                | Some pkg when undeclared && not (Hashtbl.mem warned (pkg, path)) ->
                  Hashtbl.replace warned (pkg, path) ();
                  let toml = Filename.concat (Option.value ~default:"" (List.assoc_opt pkg !dep_dirs)) "limen.toml" in
-                 load_warnings :=
-                   Diag.make ~severity:Diag.Warning "W0005" sp
-                     (Printf.sprintf "package `%s` uses `%s`, which its own limen.toml does not list" pkg path)
-                     ~notes:
-                       [ Printf.sprintf "it was found because the program lists it; that will be error E0401 in Limen 1.0: add `%s` to [dependencies] in %s" path toml ]
-                   :: !load_warnings
+                 err "E0401" sp
+                   (Printf.sprintf "package `%s` uses `%s`, which its own limen.toml does not list" pkg path)
+                   ~notes:
+                     [ Printf.sprintf "a package uses only what its own limen.toml lists, even when the program lists it too: add `%s` to [dependencies] in %s" path toml ]
                | _ -> ());
               let std = String.starts_with ~prefix:"<std>" p in
               let key = if std then std_key path else file_key p rel in

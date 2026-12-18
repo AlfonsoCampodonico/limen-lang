@@ -1715,33 +1715,10 @@ fn parse_migrating(src: Str) -> Result[(Str, ast.File), (Str, diag.Diag)] {
     Err((text, diag.error("E0000", diag.nowhere(), "unreachable")))
 }
 
-// `src`, which parses as `f`, with `pub` on every field of each `pub
-// struct`, which is what a field without one meant before fields could be
-// private. A struct that has a `pub` field already was written since, and
-// is left as it is.
-fn pub_fields(src: Str, f: ast.File) -> Str {
-    let at = f.items.flat_map(|it| match it {
-        IStruct(s) if s.public && !s.fields.any(|x| x.public) => s.fields.map(|x| x.span.lo),
-        _ => [],
-    }).sort()
-    let mut parts: List[Str] = []
-    let mut from = 0
-    for lo in at {
-        parts.push(src.slice(from, lo))
-        from = lo
-    }
-    parts.push(src.slice(from, src.len()))
-    parts.join("pub ")
-}
-
 // `src` formatted, or why it does not parse: the problem rendered as the
-// OCaml compiler's Diag.render writes it, naming `file`. `mark`: with
-// `pub_fields` first.
-pub fn format(file: Str, src: Str, mark: Bool = false) -> Result[Str, Str] {
-    let parsed = match parse_migrating(src) {
-        Ok((text, f)) if mark => parse_migrating(pub_fields(text, f)),
-        r => r,
-    }
+// OCaml compiler's Diag.render writes it, naming `file`.
+pub fn format(file: Str, src: Str) -> Result[Str, Str] {
+    let parsed = parse_migrating(src)
     let (text, f) = match parsed {
         Ok(r) => r,
         Err((text, d)) => {

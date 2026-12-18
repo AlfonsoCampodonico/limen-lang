@@ -443,12 +443,6 @@ fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
     }
     let itself = package.Dep { name, dir, caps: [], span: diag.nowhere(), git: None, listed: true, by: [], needs: [] }
     let x = examine(cx, [itself] + deps.filter(|d| d.name != name), name)?
-    match x.warnings.find(|d| d.code == "W0005") {
-        Some(d) => {
-            return Err(d.message + d.notes.map(|n| "\n" + n).join(""))
-        },
-        None => {},
-    }
     let cs = caps_used(x.modules_of(name), x.infos)?
     let out = cx.out
     out.print("[[package]]")

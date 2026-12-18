@@ -257,10 +257,7 @@ let entry dir =
     deps;
   let needs = List.filter_map (fun (d : Package.dep) -> if d.listed then Some d.dname else None) deps in
   let self = { Package.dname = name; dir; caps = []; dspan = Span.dummy; source = Package.Path; listed = true; by = []; needs } in
-  let _, infos, warnings = examine (self :: List.filter (fun (d : Package.dep) -> d.dname <> name) deps) name in
-  (match List.find_opt (fun (d : Diag.t) -> d.code = "W0005") warnings with
-   | Some d -> fail "%s%s" d.message (String.concat "" (List.map (fun n -> "\n" ^ n) d.notes))
-   | None -> ());
+  let _, infos, _ = examine (self :: List.filter (fun (d : Package.dep) -> d.dname <> name) deps) name in
   let caps = caps_used (modules_of name) infos in
   print_endline "[[package]]";
   printf "name = %s\n" (quote name);
