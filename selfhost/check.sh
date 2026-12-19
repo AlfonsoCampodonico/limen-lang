@@ -324,8 +324,9 @@ compare_run_cmd() {
     # a program that does not link names the objects the C compiler made,
     # and on Linux the temporary files and the piece it failed in, whose
     # directory is each build's own, or a unit's object in each one's cache
+    # (named by its key, which on macOS is not the same for both compilers)
     for f in want want.err got got.err; do
-      sed -E -e 's|/cache-[wg]/|/cache/|g' -e 's|[^ :]*/limen-units[0-9a-f]+/|units/|g' -e 's|[^ :]*\.units-[0-9A-Za-z-]+/|units/|g' -e 's/piece[0-9]+-[0-9a-f]+\.o/piece.o/g' -e 's|/tmp/cc[A-Za-z0-9]+\.o|/tmp/cc.o|g' -e 's|limen-build[0-9a-f]+|limen-build|g' -e 's|[^ :]*/(piece[0-9]+\.c)|\1|g' "$out/$f" > "$out/$f.t" && mv "$out/$f.t" "$out/$f"
+      sed -E -e 's|/cache-[wg]/|/cache/|g' -e 's/[0-9a-f]{32}\.o/unit.o/g' -e 's|[^ :]*/limen-units[0-9a-f]+/|units/|g' -e 's|[^ :]*\.units-[0-9A-Za-z-]+/|units/|g' -e 's/piece[0-9]+-[0-9a-f]+\.o/piece.o/g' -e 's|/tmp/cc[A-Za-z0-9]+\.o|/tmp/cc.o|g' -e 's|limen-build[0-9a-f]+|limen-build|g' -e 's|[^ :]*/(piece[0-9]+\.c)|\1|g' "$out/$f" > "$out/$f.t" && mv "$out/$f.t" "$out/$f"
     done
     same "$1/$2 (run, $time time)" || ok=1
   done
