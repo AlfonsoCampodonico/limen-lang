@@ -1,0 +1,57 @@
+interface Shape {
+    fn area(self) -> Float
+}
+
+struct C {
+    r: Float,
+}
+
+fn area(self: C) -> Float {
+    self.r
+}
+
+struct Bad {
+    n: Int,
+}
+
+struct Holder[T] {
+    x: T,
+}
+
+fn area[T](self: Holder[T]) -> Float {
+    1.0
+}
+
+struct Sq {
+    s: Float,
+}
+
+fn area(self: Sq) -> Float {
+    self.s * self.s
+}
+
+fn pick(n: Int) -> dyn Shape {
+    if n > 1 { C { r: 1.5 } } else { Sq { s: 2.0 } }
+}
+
+fn by_match(n: Int) -> dyn Shape {
+    match n {
+        0 => Sq { s: 3.0 },
+        _ => {
+            let r = 0.5
+            C { r }
+        },
+    }
+}
+
+fn main(root: Root) {
+    let big = false
+    let s: dyn Shape = if big { C { r: 2.0 } } else { Sq { s: 1.0 } }
+    let t: dyn Shape = match 3 {
+        1 => Sq { s: 1.5 },
+        _ => C { r: 7.0 },
+    }
+    let xs: List[dyn Shape] = [s, t, pick(0), pick(2), by_match(0), by_match(1)]
+    let ys: List[dyn Shape] = if big { [C { r: 1.0 }] } else { [Sq { s: 4.0 }, C { r: 9.0 }] }
+    root.stdout.print("{xs.map(|x| x.area())} {ys} {ys.map(|y| y.area())}")
+}

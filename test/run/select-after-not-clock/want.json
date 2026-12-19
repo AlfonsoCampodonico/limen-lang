@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "select-after-not-clock.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201"]
+}

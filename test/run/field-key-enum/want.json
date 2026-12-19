@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "field-key-enum.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[{\"Added\":{\"resourceVersion\":\"1\"}},{\"Moved\":[{\"resourceVersion\":\"2\"},3]},\"Gone\"]\ntrue\ntrue\nErr(\"`[0].Added.resourceVersion` is missing\")\n",
+  "stderr": "",
+  "exit": 0
+}

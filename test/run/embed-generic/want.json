@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "embed-generic.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "41 41 n s 42 1\n41 7\n",
+  "stderr": "",
+  "exit": 0
+}

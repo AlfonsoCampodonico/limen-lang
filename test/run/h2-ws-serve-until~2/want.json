@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "h2-ws-serve-until.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "ws: the server's socket ended after 1 messages\nserved Ok(())\nslow 200 hi /slow\nlate refused true, new connection refused true\ncut: served Ok(())\ncut: request failed true\nws: served Ok(())\nws: the client saw Ok(Ok([\"echo hi\", \"close 1001 going away\"]))\n",
+  "stderr": "",
+  "exit": 0
+}

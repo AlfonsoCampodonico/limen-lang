@@ -1,0 +1,8 @@
+fn twice(f: fn(Int), x: Int) {
+    f(x)
+    f(x)
+}
+
+fn main(root: Root) {
+    twice(|x| root.stdout.print("{x}"), 3)
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "bounds-annotation.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0111"]
+}

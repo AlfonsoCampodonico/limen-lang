@@ -1,0 +1,9 @@
+fn parse(s: Str) -> Result[Int, Str] { match s.parse_int() { Some(n) => Ok(n), None => Err("bad: " + s) } }
+fn main(root: Root) {
+    let out = root.stdout
+    let rs = ["1", "x", " 42 ", "-7", "0x10"].map(parse)
+    let oks = rs.filter(|r| r.is_ok()).map(|r| r ?? 0)
+    let errs = rs.filter(|r| r.is_err()).map(|r| r.map_error(|e| e.to_upper()))
+    let o = Some("hi").map(|s| s + "!")
+    out.print("{oks} {errs} {o} {None ?? 5}")
+}

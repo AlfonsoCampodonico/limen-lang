@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "growing-match-nested.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["queue"],
+  "codes": ["E0204"]
+}

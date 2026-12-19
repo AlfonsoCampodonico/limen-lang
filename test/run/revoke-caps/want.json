@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "revoke-caps.lmn",
+  "grants": ["net=localhost", "env=LIMEN_RV", "exec=sh", "fs=@FIXTURE@"],
+  "args": [],
+  "env": {"LIMEN_RV": "set"},
+  "stdout": "before: true Ok(\"hi\") true true false\n[\"task: Err(Denied(\\\"fs: revoked\\\")) Err(Denied(\\\"fs: revoked\\\")) false\", \"revoked\"]\nafter: Err(Denied(\"fs: revoked\")) false true Err(Denied(\"fs: revoked\")) Err(Denied(\"fs: revoked\")) true\nchild: true Err(Denied(\"fs: revoked\"))\nparent: true false false true\nparent: false true\nenv: true\nenv: None\nexec: Ok(\"hi\")\nexec: Err(Denied(\"exec: revoked\"))\nnet: Err(Denied(\"net: revoked\")) false\n",
+  "stderr": "",
+  "exit": 0
+}

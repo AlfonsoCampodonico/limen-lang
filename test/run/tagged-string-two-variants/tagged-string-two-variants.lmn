@@ -1,0 +1,12 @@
+enum Arg {
+    A(Int),
+    B(Int),
+}
+
+fn q(t: Template[Arg]) -> Int {
+    t.values.len()
+}
+
+fn main() {
+    let a = q"{1}"
+}

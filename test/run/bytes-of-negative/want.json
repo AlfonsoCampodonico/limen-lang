@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "bytes-of-negative.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: byte count -3 is negative\n",
+  "exit": 1
+}

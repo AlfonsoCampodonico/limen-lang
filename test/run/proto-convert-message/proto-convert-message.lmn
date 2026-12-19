@@ -1,0 +1,34 @@
+use hex
+use protobuf
+
+struct Inner {
+    @field(1) a: Int,
+}
+
+struct Outer {
+    a: Int,
+}
+
+@encode
+fn outer_inner(x: Outer) -> Inner {
+    Inner { a: x.a }
+}
+
+@decode
+fn outer_from(i: Inner) -> Result[Outer, Str] {
+    Ok(Outer { a: i.a })
+}
+
+struct H {
+    @field(1) o: Outer,
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(hex.encode(protobuf.encode(Outer { a: 150 })))
+    let back: Result[Outer, Str] = protobuf.decode(protobuf.encode(Outer { a: 150 }))
+    out.print("{back == Ok(Outer { a: 150 })}")
+    out.print(hex.encode(protobuf.encode(H { o: Outer { a: 0 } })))
+    let back: Result[H, Str] = protobuf.decode(protobuf.encode(H { o: Outer { a: 0 } }))
+    out.print("{back == Ok(H { o: Outer { a: 0 } })}")
+}

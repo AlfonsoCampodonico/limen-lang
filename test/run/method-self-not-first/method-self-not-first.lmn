@@ -1,0 +1,9 @@
+struct P {
+    a: Int,
+}
+
+fn f(x: Int, self: P) -> Int {
+    x
+}
+
+fn main() {}

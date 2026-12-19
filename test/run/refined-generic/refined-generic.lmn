@@ -1,0 +1,3 @@
+type S[T] = Int where 0..
+
+fn main() {}

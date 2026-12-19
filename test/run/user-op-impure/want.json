@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "user-op-impure.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0119",
+  "says": "is not pure: it holds capability `Stdout`"
+}

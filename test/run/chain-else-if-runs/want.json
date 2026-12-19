@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "chain-else-if-runs.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "777\n",
+  "stderr": "",
+  "exit": 0
+}

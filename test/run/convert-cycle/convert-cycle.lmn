@@ -1,0 +1,20 @@
+use json
+
+struct Id {
+    n: Int,
+}
+
+struct Box[T] {
+    x: T,
+}
+
+struct B {
+    id: Id,
+}
+
+@encode
+fn f(x: Id) -> List[B] {
+    []
+}
+
+fn main() {}

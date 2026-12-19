@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{("1" + bytes([0]).to_str()).parse_float()}")
+}

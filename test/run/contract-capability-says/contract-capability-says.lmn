@@ -1,0 +1,9 @@
+fn f(x: Int, out: Stdout, g: fn(Int) -> Bool, mut ys: List[Int]) -> Int
+    requires out.print("hi") == ()
+{
+    x
+}
+fn main(root: Root) {
+    let mut ys = [1]
+    let _ = f(1, root.stdout, |x| x > 0, mut ys)
+}

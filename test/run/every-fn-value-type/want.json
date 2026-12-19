@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "every-fn-value-type.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "expected `fn(Int) -> ()`, found `fn(mut Int) -> ()`"
+}

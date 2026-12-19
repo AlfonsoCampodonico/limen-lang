@@ -1,0 +1,71 @@
+use yaml
+
+fn show(n: yaml.Node) -> Str {
+    let text = yaml.stringify(n)
+    "{text}<{yaml.parse(text) == Ok(n)}>"
+}
+
+fn entry(s: Str) -> yaml.Node {
+    yaml.Map([yaml.Pair { key: yaml.Str("k"), value: yaml.Str(s) }])
+}
+
+fn via(s: Str) -> Str {
+    match yaml.parse(s) {
+        Ok(n) => show(n),
+        Err(e) => e,
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(via("? [a, b]\n: 1\n? \{c: d\}\n: [x]\n? !t k\n: v\n"))
+    out.print(via("!!set \{a, b\}"))
+    out.print(via("- !local x\n- !!binary aGk=\n- !<tag:example.com,2000:x> v\n- !t [a]\n- !t2 \{\}\n- !t3 \{a: b\}\n"))
+    let floats: List[Float] = [1.0, 1000.0, 0.1, 1.0e21, 5.0e-324, 123456789.123, 1.0e-7, 0.0 - 2.5, (0.0 - 1.0) * 0.0, 1.0 / 0.0, 0.0 - 1.0 / 0.0, 9007199254740993.0, 1.7976931348623157e308]
+    for f in floats {
+        let text = yaml.stringify(yaml.Float(f)).trim()
+        out.print("{text} {yaml.parse(text) == Ok(yaml.Float(f))}")
+    }
+    let nan = yaml.stringify(yaml.Float(0.0 / 0.0)).trim()
+    out.print("{nan} {yaml.parse(nan).map(|n| n.as_float() ?? 0.0).map(|x| x != x)}")
+    out.print(show(entry(" lead\nb")))
+    out.print(show(entry("a \nb")))
+    out.print(show(entry("a\tb\nc")))
+    out.print(show(entry("\n")))
+    out.print(show(entry("\n\nab\n")))
+    out.print(show(entry("a\r\nb")))
+    out.print(show(entry("x\n\n\ny")))
+    out.print(show(entry("end\n\n\n")))
+    out.print(show(entry("# not a comment\n- nor a seq\n---\n")))
+    out.print(show(entry(bytes([194, 133]).to_str())))
+    out.print(show(entry(bytes([127]).to_str() + "a")))
+    out.print(show(entry("a" + bytes([226, 128, 168]).to_str() + "b")))
+    out.print(show(entry(bytes([239, 187, 191]).to_str() + "b")))
+    out.print(show(entry("é\nü")))
+    let mut long = ""
+    for _ in 0..<1001 {
+        long = long + "k"
+    }
+    let text = yaml.stringify(yaml.Map([yaml.Pair { key: yaml.Str(long), value: yaml.Int(1) }]))
+    out.print("{text.starts_with("? kkk")} {text.len()} {yaml.parse(text) == Ok(yaml.Map([yaml.Pair { key: yaml.Str(long), value: yaml.Int(1) }]))}")
+    out.print("{yaml.stringify(yaml.Seq([]))}{yaml.stringify(yaml.Map([]))}{yaml.stringify(yaml.Null)}{yaml.stringify(yaml.Int(0 - 5))}{yaml.stringify(yaml.Str("a\nb"))}<end>")
+    let mut s = ""
+    let mut e = ""
+    let mut m = ""
+    let mut me = ""
+    for _ in 0..<512 {
+        s = s + "["
+        e = e + "]"
+        m = m + "\{a: "
+        me = me + "\}"
+    }
+    for src in [s + e, m + "1" + me] {
+        match yaml.parse(src) {
+            Ok(n) => {
+                let text = yaml.stringify(n)
+                out.print("{text.len()} {yaml.parse(text) == Ok(n)}")
+            },
+            Err(err) => out.print(err),
+        }
+    }
+}

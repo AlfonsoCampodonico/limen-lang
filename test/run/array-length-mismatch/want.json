@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "array-length-mismatch.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201"]
+}

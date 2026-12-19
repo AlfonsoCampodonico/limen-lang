@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "embed-ambiguous-unused.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "3 1\n",
+  "stderr": "",
+  "exit": 0
+}

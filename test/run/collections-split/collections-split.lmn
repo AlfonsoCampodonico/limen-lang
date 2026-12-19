@@ -1,0 +1,14 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let xs = [1, 2, 3, 4, 5, 6, 7]
+    let none: List[Int] = []
+    out.print("{xs.partition(|x| x % 2 == 0)} {none.partition(|x| true)} {xs.partition(|x| true).1}")
+    let halves = xs.partition(|x| x <= 3)
+    out.print("{halves.0.len()} {halves.1.sum()}")
+    out.print("{xs.chunks(3)} {xs.chunks(7)} {xs.chunks(10)} {xs.chunks(1).len()}")
+    out.print("{xs.chunks(0)} {xs.chunks(-2)} {none.chunks(2)}")
+    out.print("{xs.windows(3)} {xs.windows(7)} {xs.windows(8)} {xs.windows(0)} {none.windows(1)}")
+    out.print("{[1, 1, 2, 3, 3, 3, 1].chunk_by(|x| x)} {xs.chunk_by(|x| x <= 4)} {none.chunk_by(|x| x)} {[5].chunk_by(|x| x)}")
+    let words = ["apple", "avocado", "banana", "cherry", "cranberry", "apricot"]
+    out.print("{words.chunk_by(|w| w.slice(0, 1)).map(|run| "{run.len()}{run[0].slice(0, 1)}")}")
+}

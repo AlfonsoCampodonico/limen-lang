@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "named-builtin-fn.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0122"]
+}

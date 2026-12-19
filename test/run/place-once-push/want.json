@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "place-once-push.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "i\n[[1, 7], [2]]\n",
+  "stderr": "",
+  "exit": 0
+}

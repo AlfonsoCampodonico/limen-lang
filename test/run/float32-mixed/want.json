@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "float32-mixed.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "expected `Float32`, found `Float`"
+}

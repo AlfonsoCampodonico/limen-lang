@@ -1,0 +1,21 @@
+use sql
+
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let clock = root.clock
+    let holder = sql.open(fs, "busy.db")?
+    holder.exec(sql"CREATE TABLE IF NOT EXISTS t (x)")?
+    holder.exec(sql"BEGIN IMMEDIATE")?
+    let other = sql.open(fs, "busy.db")?
+    let start = clock.now_ms()
+    let r = group g until clock.after(50) {
+        g.go(|| other.exec(sql.raw("INSERT INTO t VALUES (?)", [sql.Int(1)])).is_ok())
+    }
+    let quick = clock.now_ms() - start < 2000
+    holder.exec(sql"COMMIT")?
+    let after = other.exec(sql.raw("INSERT INTO t VALUES (?)", [sql.Int(2)]))
+    root.stdout.print("{r} {quick} {after}")
+    other.close()?
+    holder.close()?
+    fs.remove("busy.db")
+}

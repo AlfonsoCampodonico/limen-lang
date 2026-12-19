@@ -1,0 +1,11 @@
+pub struct User {
+    pub name: Str,
+}
+
+pub fn greet(self: User) -> Str {
+    "hi {self.name}"
+}
+
+fn secret(self: User) -> Str {
+    "s"
+}

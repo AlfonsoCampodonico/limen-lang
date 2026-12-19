@@ -1,0 +1,26 @@
+use toml
+
+fn main(root: Root) {
+    let out = root.stdout
+    let docs = [
+        "a = 1\n[t]\nx = \"q\\\"\\\\\\n\\u0001\"\n\"odd key\" = 1.0\n\"\" = 1e300\n[t.u]\n[[t.list]]\nn = 1\n[[t.list]]\nn = 2\n[t.list.sub]\nm = 3\nb = [[1, 2], [\{ c = [] \}], []]\nc = \{\}\n",
+        "only.dotted.keys = 1\n",
+        "f = [0.1, 100.0, 1e22, -0.0, 1.0e-7, 123456789012345680.0, nan]\nd = [2000-01-01T00:00:00.120+05:30, 00:00:01]\n",
+    ]
+    for d in docs {
+        match toml.parse(d) {
+            Ok(v) => match toml.stringify(v) {
+                Ok(t) => {
+                    out.print(t)
+                    out.print("<{toml.parse(t).map(|w| toml.stringify(w)) == Ok(Ok(t))}>")
+                },
+                Err(e) => out.print(e),
+            },
+            Err(e) => out.print(e),
+        }
+    }
+    out.print("{toml.stringify(toml.Int(1))}")
+    out.print("{toml.stringify(toml.Table([]))}")
+    out.print("{toml.stringify(toml.Table([toml.Pair { key: "a", value: toml.Array([toml.Table([]), toml.Int(1)]) }]))}")
+    out.print(toml.quote("tab\there \u{7f}"))
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "every-run-panic.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "closure [1, 2]\npath [1, 2]\ndyn Buf { items: [0, 5] } Buf { items: [0] }\nErr(\"stop\") Err(\"stop\") Err(\"stop\")\n",
+  "stderr": "",
+  "exit": 0
+}

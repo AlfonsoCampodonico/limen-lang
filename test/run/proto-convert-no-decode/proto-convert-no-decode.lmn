@@ -1,0 +1,18 @@
+use protobuf
+
+struct B {
+    n: Int,
+}
+
+@encode
+fn b_text(x: B) -> Str {
+    ""
+}
+
+struct A {
+    @field(1) b: B,
+}
+
+fn main() {
+    let r: Result[A, Str] = protobuf.decode(bytes([]))
+}

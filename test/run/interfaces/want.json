@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "interfaces.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "15.0 9.0\nsquare of area 4.0\nbox of area 1.0, box of area 1.0\n500 true\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,15 @@
+@deprecated("a")
+pub fn f() {}
+@deprecated("b") struct S {
+    @deprecated("c") x: Int,
+}
+@deprecated("d")
+enum E {
+    @deprecated("e") A,
+    B,
+}
+@deprecated("f") interface I {
+    fn g(self)
+}
+@deprecated("g") type T = Int
+fn main() {}

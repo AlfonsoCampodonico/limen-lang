@@ -1,0 +1,12 @@
+fn main(root: Root) {
+    let x = root.exec
+    let codes = group g {
+        for i in [1, 2, 3, 4, 5, 6] {
+            g.go(|| match x.run("sh", ["-c", "echo task $0; exit $0", i.to_str()]) {
+                Ok(r) => r.code * 10 + r.stdout.len(),
+                Err(_) => -1,
+            })
+        }
+    }
+    root.stdout.print("{codes}")
+}

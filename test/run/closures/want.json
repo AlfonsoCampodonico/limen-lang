@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "closures.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[2, 4] 15 1-2-3-4-5\n",
+  "stderr": "",
+  "exit": 0
+}

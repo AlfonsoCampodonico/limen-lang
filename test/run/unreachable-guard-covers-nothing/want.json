@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "unreachable-guard-covers-nothing.lmn",
+  "grants": [],
+  "args": [],
+  "codes": []
+}

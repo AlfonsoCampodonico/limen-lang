@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "derive-shape-once.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0132", "E0132"]
+}

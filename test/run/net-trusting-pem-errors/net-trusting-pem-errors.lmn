@@ -1,0 +1,13 @@
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let net = root.net
+    let ca = root.fs.read("kube/ca.pem")?
+    let cut = ca.slice(0, ca.len() / 2)
+    for text in ["", "not pem", cut, ca + cut, "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", root.fs.read("kube/ca-key.pem")?] {
+        match net.trusting(text) {
+            Ok(_) => out.print("trusted"),
+            Err(e) => out.print("{e}"),
+        }
+    }
+    Ok(())
+}

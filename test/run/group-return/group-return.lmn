@@ -1,0 +1,3 @@
+fn f() -> Int { let r = group g { return 1 }
+ 0 }
+fn main(root: Root) {}

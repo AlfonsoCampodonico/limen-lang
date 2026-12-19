@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "select-stress.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "499000\n3890\n",
+  "stderr": "",
+  "exit": 0
+}

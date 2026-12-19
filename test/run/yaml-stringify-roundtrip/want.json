@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-stringify-roundtrip.lmn",
+  "grants": ["fs=@TEST@/yaml-suite:ro"],
+  "args": [],
+  "stdout": "306 cases, 332 documents, 0 not read back\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "result-ok-err.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Some(4) None None Some(\"3 is odd\")\n5 None Some(1)\n[Some(1), None, Some(3)] 1\nSome(\"a\") true\n",
+  "stderr": "",
+  "exit": 0
+}

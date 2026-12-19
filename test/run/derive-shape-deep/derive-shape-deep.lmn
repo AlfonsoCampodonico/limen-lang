@@ -1,0 +1,5 @@
+@derive(shape)
+struct A {
+    m: Map[Str, List[Option[Net]]],
+}
+fn main() {}

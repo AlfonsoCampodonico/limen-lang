@@ -1,0 +1,7 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let r = root.rand
+    let a = r.bytes(32)
+    let b = r.bytes(32)
+    out.print("{a.len()} {r.bytes(1000).len()} {a != b}")
+}

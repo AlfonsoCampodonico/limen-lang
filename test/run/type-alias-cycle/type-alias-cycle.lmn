@@ -1,0 +1,6 @@
+type A = List[B]
+type B = Option[A]
+
+fn main(root: Root) {
+    let x: A = []
+}

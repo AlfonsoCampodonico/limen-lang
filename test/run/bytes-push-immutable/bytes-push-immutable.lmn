@@ -1,0 +1,4 @@
+fn main() {
+    let b = bytes([1])
+    b.push(2)
+}

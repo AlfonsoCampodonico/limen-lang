@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "generic-eq-fn.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "`eq` compares values of `T`, and values of type `fn() -> Int` cannot be compared"
+}

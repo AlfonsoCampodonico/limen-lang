@@ -1,0 +1,21 @@
+use json
+use yaml
+
+enum Maybe {
+    Some(Int),
+    Nothing,
+}
+
+struct T {
+    a: Int,
+    b: Option[Int],
+}
+
+fn main(root: Root) {
+    let t = T { a: 1, b: None }
+    root.stdout.print(json.encode(t))
+    root.stdout.print(json.stringify(json.to_value(t)))
+    root.stdout.print(yaml.encode(t).trim())
+    let m = Some(2)
+    root.stdout.print("{m == Some(2)}")
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "tls-alpn.lmn",
+  "grants": ["net=127.0.0.1", "net=localhost", "listen=127.0.0.1:0", "fs=@TEST@/tls:ro"],
+  "args": [],
+  "stdout": "[\"h2\"]: h2 Ok(\"[h2].\")\n[\"http/1.1\", \"h2\"]: h2 Ok(\"[h2].\")\n[\"spdy/1\"]:  Ok(\"[].\")\n[]:  Ok(\"[].\")\ndefault:  Ok(\"[].\")\nno alpn on the server:  Ok(\"[].\")\noffering then trusting: h2 Ok(\"[h2].\")\ntrusting then offering: h2 Ok(\"[h2].\")\nget: 200 []\nhttp.get: 200 []\nErr(Failed(\"tls: a protocol name must be 1 to 255 bytes\"))\nErr(Failed(\"tls: a protocol name must be 1 to 255 bytes\"))\nErr(Failed(\"tls: the protocol names are longer than 65535 bytes in all\"))\nplain: []\nclosed: []\nErr(Denied(\"net: revoked\")) Err(Denied(\"listen: revoked\"))\n",
+  "stderr": "",
+  "exit": 0
+}

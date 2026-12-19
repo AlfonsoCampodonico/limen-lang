@@ -1,0 +1,13 @@
+struct P {
+    a: Int,
+}
+
+fn g(self: P) -> Int {
+    self.a
+}
+
+fn g(self: P) -> Int {
+    2
+}
+
+fn main() {}

@@ -1,0 +1,10 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let s = "héllo, world"
+    out.print(s.slice(0, 6) + "|" + s.slice(8, 100) + "|" + s.slice(5, 2) + "|" + s.slice(-3, 1))
+    out.print("{s.index_of("world") ?? -1} {s.index_of("xyz") ?? -1}")
+    out.print("{"Ab".bytes()} {"é".bytes().len()}")
+    out.print("{" 2.5e3 ".parse_float() ?? 0.0} {"-1".parse_float() ?? 0.0} {"nan".parse_float().is_none()} {"1x".parse_float().is_none()}")
+    out.print(65.to_char() + 233.to_char() + 8364.to_char() + 128512.to_char() + (-1).to_char().len().to_str())
+    out.print("{3.min(5)} {3.max(5)} {(-2).min(-7)}")
+}

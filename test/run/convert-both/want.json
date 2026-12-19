@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-both.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0126",
+  "says": "a function cannot be both `@encode` and `@decode`"
+}

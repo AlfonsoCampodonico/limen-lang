@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-no-decode-sql.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0212",
+  "says": "`db.all` cannot convert `Row`: it holds `Id`, which has no `@decode` function"
+}

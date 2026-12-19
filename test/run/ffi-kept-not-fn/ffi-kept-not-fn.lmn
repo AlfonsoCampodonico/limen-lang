@@ -1,0 +1,5 @@
+foreign "c" {
+    fn f(cb: Kept[Int])
+}
+
+fn main(root: Root) {}

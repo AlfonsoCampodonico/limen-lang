@@ -1,0 +1,66 @@
+fn echo(c: Conn) -> Int {
+    let mut total = 0
+    let mut more = true
+    while more {
+        match c.read() {
+            Ok(s) => {
+                if s.is_empty() {
+                    more = false
+                } else {
+                    total = total + s.len()
+                    c.write(s) ?? ()
+                }
+            },
+            Err(_) => { more = false },
+        }
+    }
+    c.close()
+    total
+}
+
+fn client(net: Net, port: Int, k: Int) -> Int {
+    match net.connect("127.0.0.1:{port}") {
+        Ok(c) => {
+            let msg = "hello {k}"
+            c.write(msg) ?? ()
+            let got = c.read() ?? "?"
+            c.close()
+            if got == msg { 1 } else { 0 }
+        },
+        Err(_) => 0,
+    }
+}
+fn main(root: Root) {
+    let out = root.stdout
+    match root.listen.on("127.0.0.1:0") {
+        Ok(l) => {
+            let port = l.port()
+            let net = root.net.only("127.0.0.1")
+            let n = 50
+            let rs = group g {
+                g.go(|| {
+                    let served = group h {
+                        let mut i = 0
+                        while i < n {
+                            match l.accept() {
+                                Ok(c) => h.go(|| echo(c)),
+                                Err(_) => {},
+                            }
+                            i = i + 1
+                        }
+                    }
+                    served.sum()
+                })
+                let mut k = 0
+                while k < n {
+                    let j = k
+                    g.go(|| client(net, port, j))
+                    k = k + 1
+                }
+            }
+            l.close()
+            out.print("bytes {rs[0]}, echoes {rs.skip(1).sum()}")
+        },
+        Err(e) => out.print("{e}"),
+    }
+}

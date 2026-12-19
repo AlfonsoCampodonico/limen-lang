@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "else-operator.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "1 -1 12\n42 1 0\nfallback\n4\n",
+  "stderr": "",
+  "exit": 0
+}

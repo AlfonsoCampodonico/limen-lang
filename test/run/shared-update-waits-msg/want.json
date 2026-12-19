@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "shared-update-waits-msg.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0312",
+  "says": "the function given to `update` must not wait: `recv` on `Chan[Int]` can wait"
+}

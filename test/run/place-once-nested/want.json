@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "place-once-nested.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[[1, 2], [5, 4]] 0\n",
+  "stderr": "",
+  "exit": 0
+}

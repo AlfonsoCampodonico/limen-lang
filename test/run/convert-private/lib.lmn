@@ -1,0 +1,8 @@
+pub struct Id {
+    pub n: Int,
+}
+
+@encode
+fn id_text(x: Id) -> Str {
+    "{x.n}"
+}

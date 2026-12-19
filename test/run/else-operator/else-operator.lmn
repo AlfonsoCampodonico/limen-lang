@@ -1,0 +1,25 @@
+fn find(xs: List[Int], x: Int) -> Option[Int] {
+    let mut i = 0
+    while i < xs.len() {
+        if xs[i] == x {
+            return Some(i)
+        }
+        i = i + 1
+    }
+    None
+}
+
+fn boom() -> Int {
+    panic("evaluated")
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let xs = [5, 6, 7]
+    out.print("{find(xs, 6) ?? -1} {find(xs, 9) ?? -1} {(find(xs, 7) ?? 0) + 10}")
+    out.print("{"42".parse_int() ?? 0} {"x".parse_int() ?? 0 + 1} {find(xs, 5) ?? boom()}")
+    let r: Result[Str, Str] = Err("no")
+    out.print(r ?? "fallback")
+    let nested: Option[Option[Int]] = Some(None)
+    out.print("{nested ?? Some(3) ?? 4}")
+}

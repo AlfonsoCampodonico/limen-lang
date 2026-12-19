@@ -1,0 +1,61 @@
+fn msg[T](r: Result[T, IoError]) -> Str {
+    match r {
+        Ok(_) => "ok",
+        Err(e) => "{e}",
+    }
+}
+
+// Answer each datagram with its own bytes, until the listener is closed.
+fn echo(l: UdpListener) -> Int {
+    let mut n = 0
+    let mut more = true
+    while more {
+        match l.recv() {
+            Ok((data, from)) => {
+                let _ = from.send(data)
+                n = n + 1
+            },
+            Err(_) => {
+                more = false
+            },
+        }
+    }
+    n
+}
+
+fn ask(c: UdpConn, n: Int) -> Result[Str, IoError] {
+    c.send(bytes_of(0, n))?
+    let b = c.recv()?
+    Ok("{n}={b.len()}")
+}
+
+fn talk(root: Root, host: Str) -> Result[Str, IoError] {
+    let l = root.listen.udp("{host}:0")?
+    let c = root.net.udp("{host}:{l.port()}")?
+    let parts = group g {
+        g.go(|| "{echo(l)} answered")
+        g.go(|| {
+            let mut out: List[Str] = []
+            for n in [0, 1, 1400, 9217, 65507] {
+                out.push(ask(c, n) ?? "failed")
+            }
+            let big = c.send(bytes_of(0, 70000)).is_err()
+            let late = msg(c.recv_within(root.clock, 30))
+            let still = ask(c, 5) ?? "failed"
+            c.close()
+            l.close()
+            out.push("{big} {late} {still} {msg(c.send(bytes([])))} {msg(c.recv())}")
+            out.join(" ")
+        })
+    }
+    Ok(parts.join("; "))
+}
+
+fn main(root: Root) {
+    for host in ["127.0.0.1", "[::1]"] {
+        match talk(root, host) {
+            Ok(s) => root.stdout.print(s),
+            Err(e) => root.stdout.print("{e}"),
+        }
+    }
+}

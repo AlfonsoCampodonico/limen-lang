@@ -1,0 +1,19 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let xs = [3, 1, 4, 1, 5, 9, 2, 6]
+    let none: List[Int] = []
+    out.print("{xs.flat_map(|x| [x, x * 10]).take(6)} {none.flat_map(|x| [x])} {xs.flat_map(|x| if x > 4 { [x] } else { [] })}")
+    out.print("{["a b", "c", ""].flat_map(|s| s.split(" "))}")
+    out.print("{xs.take_while(|x| x < 5)} {xs.take_while(|x| x < 100)} {xs.take_while(|x| x > 100)} {none.take_while(|x| true)}")
+    out.print("{xs.skip_while(|x| x < 5)} {xs.skip_while(|x| x < 100)} {xs.skip_while(|x| x > 100)} {none.skip_while(|x| true)}")
+    out.print("{["a", "b"].with_index()} {none.with_index()}")
+    for p in ["x", "y"].with_index() {
+        out.print("{p.0}={p.1}")
+    }
+    out.print("{xs.zip(["a", "b", "c"])} {["a"].zip(xs)} {none.zip(xs)} {xs.zip(none)}")
+    out.print("{xs.distinct()} {["b", "a", "b", "c", "a"].distinct()} {[(1, "x"), (1, "y"), (1, "x")].distinct()} {none.distinct()}")
+    out.print("{["apple", "avocado", "banana", "blueberry", "cherry"].distinct_by(|s| s.slice(0, 1))} {none.distinct_by(|x| x)}")
+    out.print("{xs.sort_by(|x| -x)} {["ccc", "a", "bb", "dd", "e"].sort_by(|s| s.len())} {none.sort_by(|x| x)}")
+    out.print("{[(2, "b"), (1, "z"), (2, "a"), (1, "y")].sort_by(|p| p.0)} {[1.5, -0.5, 0.0].sort_by(|x| x)}")
+    out.print("{xs.reverse()}")
+}

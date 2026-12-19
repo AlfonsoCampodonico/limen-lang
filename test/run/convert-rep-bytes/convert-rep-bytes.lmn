@@ -1,0 +1,14 @@
+use json
+
+struct B {
+    n: Int,
+}
+
+@encode
+fn b_bytes(x: B) -> Bytes {
+    "".to_bytes()
+}
+
+fn main() {
+    let _ = json.encode(B { n: 1 })
+}

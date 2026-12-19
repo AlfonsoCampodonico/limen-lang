@@ -1,0 +1,5 @@
+use geo
+
+fn main(root: Root) {
+    let v = geo.make(3).twice()
+}

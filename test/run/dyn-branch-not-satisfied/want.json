@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "dyn-branch-not-satisfied.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0111"]
+}

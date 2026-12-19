@@ -1,0 +1,6 @@
+use net
+
+fn main(root: Root) {
+    let p: net.Port = 22
+    root.stdout.print("{p.secret()}")
+}

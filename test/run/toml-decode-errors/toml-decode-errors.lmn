@@ -1,0 +1,64 @@
+use toml
+
+pub struct Todo {
+    pub id: Int,
+    pub title: Str,
+    pub done: Bool,
+}
+
+pub struct Todos {
+    pub todos: List[Todo],
+}
+
+pub enum Shape {
+    Point,
+    Circle(Float),
+    Rect(Float, Float),
+}
+
+pub struct Shapes {
+    pub shapes: List[Shape],
+}
+
+pub struct Item {
+    pub name: Str,
+    pub note: Option[Str],
+    pub count: Option[Int],
+    pub port: Option[UInt16],
+    pub at: Option[Str],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let list = "[[todos]]\nid = 1\ntitle = \"a\"\ndone = true\n[[todos]]\nid = 2\ntitle = \"b\"\ndone = false\n[[todos]]\nid = 3\ntitle = 7\ndone = false\n"
+    let r: Result[Todos, Str] = toml.decode(list)
+    out.print("{r}")
+    for bad in [
+        "todos = 1",
+        "id = \"2\"",
+        "id = 2",
+        "id = 2.5\ntitle = \"x\"\ndone = true",
+        "id = 2\ntitle = \"x\"\ndone = \"yes\"",
+        "id = 2\ntitle = [\"x\"",
+        "",
+    ] {
+        let t: Result[Todo, Str] = toml.decode(bad)
+        out.print("{t}")
+    }
+    let ok: Result[Todo, Str] = toml.decode("id = 0x10\ntitle = 1979-05-27T07:32:00Z\ndone = true\nextra = [1, 2]\n")
+    out.print("{ok}")
+    let shapes: Result[Shapes, Str] = toml.decode("shapes = [\"Point\", \{ Circle = 2 \}, \{ Rect = [1, 2] \}]")
+    out.print("{shapes}")
+    for bad in ["shapes = [\"Square\"]", "shapes = [\{ Rect = [1] \}]", "shapes = [[\"Point\"]]"] {
+        let s: Result[Shapes, Str] = toml.decode(bad)
+        out.print("{s}")
+    }
+    for s in ["name = \"a\"", "name = \"c\"\nnote = \"hi\"\ncount = 3\nport = 8080\nat = 07:00:00", "note = \"hi\"", "name = \"d\"\ncount = \"x\"", "name = \"e\"\nport = 65536"] {
+        let r: Result[Item, Str] = toml.decode(s)
+        out.print("{r}")
+    }
+    let m: Result[Map[Str, Map[Str, Int]], Str] = toml.decode("[a]\nx = 1\n[b]\ny = 2\n")
+    out.print("{m}")
+    let v: Result[toml.Value, Str] = toml.decode("x = 1")
+    out.print("{v}")
+}

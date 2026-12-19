@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "net-url-strict.lmn",
+  "grants": ["net=api.example.com"],
+  "args": [],
+  "stdout": "failed: URL host may only contain letters, digits, `.` and `-`\nfailed: URL host may only contain letters, digits, `.` and `-`\nfailed: URL host may only contain letters, digits, `.` and `-`\nfailed: bad port in URL\nfailed: bad port in URL\nfailed: URL host may only contain letters, digits, `.` and `-`\nfailed: URL contains spaces or non-ASCII characters\ndenied: net: evil.example:443 is not granted\n",
+  "stderr": "",
+  "exit": 0
+}

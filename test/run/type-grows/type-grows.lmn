@@ -1,0 +1,8 @@
+enum Nested[T] {
+    Leaf(T),
+    More(Option[Nested[List[T]]]),
+}
+
+fn main(root: Root) {
+    let n: Nested[Int] = Leaf(1)
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "ffi-blocking.lmn",
+  "grants": ["foreign=c"],
+  "args": [],
+  "stdout": "140 true 5 42 true  3\n[None, Some(2)] true\n",
+  "stderr": "",
+  "exit": 0
+}

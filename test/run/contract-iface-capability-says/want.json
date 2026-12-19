@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "contract-iface-capability-says.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0142",
+  "says": "`Loud` cannot be used for `Sized`"
+}

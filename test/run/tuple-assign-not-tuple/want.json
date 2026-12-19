@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "tuple-assign-not-tuple.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0211"]
+}

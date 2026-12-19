@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "held-contains-cap.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "`contains` compares values, and values of type `Net` cannot be compared"
+}

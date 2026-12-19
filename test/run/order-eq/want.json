@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "order-eq.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "false\n",
+  "stderr": "",
+  "exit": 0
+}

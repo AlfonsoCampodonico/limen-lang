@@ -1,0 +1,9 @@
+interface Show {
+    fn to_str(self) -> Str
+}
+
+@derive(default)
+struct O {
+    d: dyn Show,
+}
+fn main() {}

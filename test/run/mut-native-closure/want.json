@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "mut-native-closure.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[1, 7, 8] [1]\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,110 @@
+use toml
+
+pub struct Todo {
+    pub id: Int,
+    pub title: Str,
+    pub done: Bool,
+}
+
+pub enum Shape {
+    Point,
+    Circle(Float),
+    Rect(Float, Float),
+}
+
+pub struct Box {
+    pub name: Str @key("box-name"),
+    pub todos: List[Todo],
+    pub shapes: List[Shape],
+    pub counts: Map[Str, Int],
+    pub pair: (Int, Str),
+    pub note: Option[Str],
+    pub ratio: Float,
+    pub small: Int8,
+    pub big: UInt64,
+    pub when: Str,
+    pub raw: toml.Value,
+    pub result: Result[Int, Str],
+}
+
+pub struct Chain {
+    pub value: Int,
+    pub next: Option[Chain],
+}
+
+pub struct Id {
+    pub n: Int,
+}
+
+@encode
+pub fn id_text(x: Id) -> Str {
+    "id-{x.n}"
+}
+
+@decode
+pub fn id_from(s: Str) -> Result[Id, Str] {
+    match s.slice(3, s.len()).parse_int() {
+        Some(n) if s.starts_with("id-") => Ok(Id { n }),
+        _ => Err("expected id-N"),
+    }
+}
+
+pub struct Ids {
+    pub ids: List[Id],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let t = Todo { id: 1, title: "no", done: false }
+    let s = toml.encode(t) ?? ""
+    out.print(s)
+    let back: Result[Todo, Str] = toml.decode(s)
+    out.print("{back == Ok(t)}")
+    let mut counts: Map[Str, Int] = map()
+    counts["a"] = 1
+    counts["b c"] = 2
+    let b = Box {
+        name: "b",
+        todos: [t, Todo { id: 2, title: "two\nlines \"q\"", done: true }],
+        shapes: [Shape.Point, Shape.Circle(1.5), Shape.Rect(2.0, 3.0)],
+        counts,
+        pair: (7, "x"),
+        note: None,
+        ratio: 0.5,
+        small: -5,
+        big: (-1).to_uint64(),
+        when: "1979-05-27",
+        raw: toml.Array([toml.Int(1), toml.Str("s")]),
+        result: Err("no"),
+    }
+    let bs = toml.encode(b) ?? ""
+    out.print(bs)
+    let bb: Result[Box, Str] = toml.decode(bs)
+    out.print("{bb == Ok(b)}")
+    let mut c = Chain { value: 0, next: None }
+    for i in 1..<4 {
+        c = Chain { value: i, next: Some(c) }
+    }
+    let cs = toml.encode(c) ?? ""
+    out.print(cs)
+    let cb: Result[Chain, Str] = toml.decode(cs)
+    out.print("{cb == Ok(c)}")
+    let ids = Ids { ids: [Id { n: 1 }, Id { n: 2 }] }
+    let is = toml.encode(ids) ?? ""
+    out.print(is)
+    let ib: Result[Ids, Str] = toml.decode(is)
+    out.print("{ib == Ok(ids)} {ib}")
+    let bad: Result[Ids, Str] = toml.decode("ids = [\"id-1\", \"x\"]")
+    out.print("{bad}")
+    // what TOML cannot hold
+    out.print("{toml.encode(1)} {toml.encode([1, 2])} {toml.encode(Shape.Point)}")
+    out.print("{toml.encode(Shape.Circle(1.0))}")
+    let opts: List[Option[Int]] = [Some(1), None]
+    let mut m: Map[Str, List[Option[Int]]] = map()
+    m["xs"] = opts
+    out.print("{toml.encode(m)}")
+    let mut mo: Map[Str, Option[Int]] = map()
+    mo["a"] = Some(1)
+    mo["b"] = None
+    out.print("{toml.encode(mo)}")
+}

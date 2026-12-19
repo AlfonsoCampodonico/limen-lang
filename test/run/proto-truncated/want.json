@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "proto-truncated.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Err(\"truncated: a varint runs past the end\")\nErr(\"truncated: field 1 runs past the end\")\nErr(\"truncated: field 1 runs past the end\")\nErr(\"field 1 has wire type 7, which protobuf does not have\")\nErr(\"field number 0 is out of range\")\nErr(\"`s`: a string is not UTF-8 at byte 0\")\nErr(\"truncated: a varint runs past the end\")\nErr(\"a varint is longer than 64 bits\")\nErr(\"`t`: truncated: a varint runs past the end\")\nErr(\"`t.a`: expected a varint, found a fixed64\")\n",
+  "stderr": "",
+  "exit": 0
+}

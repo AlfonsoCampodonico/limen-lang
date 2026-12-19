@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "match-guard.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "big 42 negative small 3 none\nsquare rect circle 1.5\nguard a\nguard b\nb\ntext hi\nlong text hello\nempty batch\nstop in [\"go\", \"stop\"]\nbatch of 1\nlong hello\n",
+  "stderr": "",
+  "exit": 0
+}

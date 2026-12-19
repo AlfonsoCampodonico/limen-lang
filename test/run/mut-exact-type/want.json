@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "mut-exact-type.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "a `mut` argument must have exactly the parameter's type"
+}

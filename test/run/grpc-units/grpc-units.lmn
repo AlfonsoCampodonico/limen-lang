@@ -1,0 +1,28 @@
+use grpc
+
+fn main(root: Root) {
+    let out = root.stdout
+    let msg = "hi".to_bytes()
+    out.print("frame: {grpc.frame(msg)}")
+    out.print("frame 300: {grpc.frame(bytes((0..<300).map(|_| 7))).slice(0, 5)}")
+    out.print("unframe: {grpc.unframe(grpc.frame(msg))}")
+    out.print("unframe empty message: {grpc.unframe(grpc.frame(bytes([])))}")
+    for b in [bytes([]), bytes([0, 0, 0]), bytes([1, 0, 0, 0, 0]), bytes([2, 0, 0, 0, 0]), bytes([0, 0, 0, 0, 3, 1]), grpc.frame(msg) + grpc.frame(msg)] {
+        out.print("unframe {b}: {grpc.unframe(b)}")
+    }
+    for s in ["plain", "a%20b", "%C3%A9t%C3%A9", "100%", "%zz%2", "%4a%4A", "%"] {
+        out.print("decode {s}: {grpc.decode_message(s)}")
+    }
+    for s in ["plain text", "50% off", "été", "tab\there\n"] {
+        let e = grpc.encode_message(s)
+        out.print("encode: {e} back: {grpc.decode_message(e) == s}")
+    }
+    out.print("codes: {(0..<17).map(|n| grpc.code_of(n).name()).join(" ")}")
+    out.print("numbers: {(0..<17).map(|n| grpc.code_of(n).number()).all(|n| n >= 0)} {grpc.code_of(16).number()} {grpc.code_of(-1)} {grpc.code_of(17)}")
+    for ms in [0, 1500, 99999999, 100000000, 6000000000000, 400000000000000, 9223372036854775807] {
+        out.print("timeout {ms}: {grpc.timeout(ms)}")
+    }
+    let s = grpc.fail(grpc.NotFound, "gone")
+    let quiet = grpc.fail(grpc.Cancelled, "")
+    out.print("{s.message()} | {quiet.message()} | {s.code == grpc.NotFound}")
+}

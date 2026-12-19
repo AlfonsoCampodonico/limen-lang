@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "order-contains.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "false [1, 42]\n",
+  "stderr": "",
+  "exit": 0
+}

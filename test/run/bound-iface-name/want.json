@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "bound-iface-name.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0106"]
+}

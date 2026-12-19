@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "grpc-server.lmn",
+  "grants": ["net=127.0.0.1", "net=localhost", "listen=127.0.0.1:0", "fs=@TEST@/tls:ro"],
+  "args": [],
+  "stdout": "double: Ok(42)\nnegative: Err(\"INVALID_ARGUMENT negative: -1\")\nunknown: Err(\"UNIMPLEMENTED unknown method /t.S/Nope\")\ncount: [0, 1, 2, 3, 4]\nsum: [5050]\nshout: [\"ONE\", \"TWO\", \"THREE\"] end Ok(None) who Some(\"ada\")\nunknown stream: [] then UNIMPLEMENTED unknown method /t.S/Nope\ndeadline: [5000]\nslow: [] then DEADLINE_EXCEEDED the deadline of 100 ms passed\nno time: Err(\"DEADLINE_EXCEEDED the deadline of 0 ms passed before the call\")\nforever: [0, 1, 2] then the server saw CANCELLED\ndetails: Err(\"FAILED_PRECONDITION not now: 100% [why]\")\npanic: [] then UNAVAILABLE http2: the server reset the stream (INTERNAL_ERROR)\nbig: [] then RESOURCE_EXHAUSTED a message of 4194305 bytes is larger than the 4194304 allowed\nnot grpc: 415 not a gRPC request\ntyped count: [0, 1, 2]\ntyped sum: Some(55)\ntyped both: [2, 4, 6] Some(\"3 seen\") Ok(None)\ntyped junk: Err(\"INTERNAL the response does not decode: field 1 has wire type 7, which protobuf does not have\")\ntyped bad request: Err(\"INVALID_ARGUMENT the request does not decode: field 1 has wire type 7, which protobuf does not have\")\nconcurrent: [0] [0, 1] [0, 1, 2] [0, 1, 2, 3] [0, 1, 2, 3, 4] [0, 1, 2, 3, 4, 5] [0, 1, 2, 3, 4, 5, 6] [0, 1, 2, 3, 4, 5, 6, 7]\n",
+  "stderr": "http: POST /t.S/Panic: handler panicked: boom\n",
+  "exit": 0
+}

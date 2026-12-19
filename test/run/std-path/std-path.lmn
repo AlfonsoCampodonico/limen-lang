@@ -1,0 +1,17 @@
+use path
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    for p in ["", ".", "/", "//", "a", "a/", "/a/b/", "a//b/./../c/", "../../a", "/../a/..", "a/../..", "./x/./y/../z", "a/b/c.tar.gz", ".bashrc", "dir.d/file", "/x.y/"] {
+        out.print("{p} | clean={path.clean(p)} dir={path.dir(p)} base={path.base(p)} ext={path.ext(p)} stem={path.stem(p)} abs={path.is_absolute(p)} parts={path.parts(p)}")
+    }
+    out.print("{path.join("a/", "../b")} {path.join("data", "/x")} {path.join("", "")} {path.join("/", "etc")} {path.join_all(["a", "", "b", "c.txt"])} {path.with_ext("notes.md", ".html")} {path.with_ext("a/b", ".c")} {path.with_ext("x.tar.gz", "")}")
+    for (f, t) in [("a/b", "a/c/d"), ("a", "a"), ("/a/b/c", "/x"), ("a", "/b"), ("../a", "b"), ("a", "../b"), (".", "a/b"), ("a/b", ".")] {
+        out.print("{f} -> {t}: {path.relative(f, t)}")
+    }
+    for e in path.walk(root.fs, "")? {
+        out.print("{e.path} {e.is_dir}")
+    }
+    out.print("{path.walk(root.fs, "a").map(|es| es.len())} {path.walk(root.fs, "nope").is_err()}")
+    Ok(())
+}

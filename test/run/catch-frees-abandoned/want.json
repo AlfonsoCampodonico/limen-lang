@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "catch-frees-abandoned.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "5000 5000 true\n",
+  "stderr": "",
+  "exit": 0
+}

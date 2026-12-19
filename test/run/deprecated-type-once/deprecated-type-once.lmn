@@ -1,0 +1,5 @@
+use lib
+fn f(o: lib.Old) -> lib.Old {
+    o
+}
+fn main() {}

@@ -1,0 +1,30 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let r = root.rand
+    let mut m: Map[Int, Str] = map()
+    let mut sum = 0
+    let mut i = 0
+    while i < 20000 {
+        let k = r.int(0, 500)
+        let op = r.int(0, 3)
+        if op == 0 {
+            m[k] = "v{k}"
+        } else if op == 1 {
+            m.remove(k)
+        } else {
+            sum = sum + m.get(k).map(|s| s.len()) ?? 0
+        }
+        i = i + 1
+    }
+    out.print("{m.len()} {sum} {m.keys().take(8)} {m.values().take(3)}")
+    let copy = m
+    m.remove(m.keys()[0])
+    out.print("{copy.len()} {m.len()} {copy == m}")
+    // maps handed to concurrent tasks
+    let parts = group g {
+        for d in [0, 1, 2, 3] {
+            g.go(|| copy.keys().filter(|k| k % 4 == d).len())
+        }
+    }
+    out.print("{parts} {parts.sum() == copy.len()}")
+}

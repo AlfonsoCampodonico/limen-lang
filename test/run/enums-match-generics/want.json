@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "enums-match-generics.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[3, 3, 0] b\n",
+  "stderr": "",
+  "exit": 0
+}

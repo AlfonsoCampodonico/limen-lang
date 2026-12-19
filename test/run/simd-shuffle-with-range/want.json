@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "simd-shuffle-with-range.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: lane 4 is out of range for two Simds of 2 lanes\n",
+  "exit": 1
+}

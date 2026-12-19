@@ -1,0 +1,5 @@
+interface Str {
+    fn f(self) -> Int
+}
+
+fn main() {}

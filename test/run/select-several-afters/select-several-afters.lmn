@@ -1,0 +1,24 @@
+fn main(root: Root) {
+    let clock = root.clock
+    let quiet: Chan[Int] = channel(1)
+    // the earliest timeout wins, wherever it is written
+    let a = select {
+        v = quiet.recv() => "value",
+        clock.after(5000) => "late",
+        clock.after(20) => "early",
+    }
+    // on a tie the first written wins
+    let b = select {
+        v = quiet.recv() => "value",
+        clock.after(10) => "first",
+        clock.after(10) => "second",
+    }
+    // a guard turns one off
+    let on = false
+    let c = select {
+        v = quiet.recv() => "value",
+        clock.after(1) if on => "off",
+        clock.after(15) => "on",
+    }
+    root.stdout.print("{a} {b} {c}")
+}

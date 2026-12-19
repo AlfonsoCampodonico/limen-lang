@@ -1,0 +1,9 @@
+@derive(show)
+struct S {
+    a: Int,
+}
+
+fn to_str(self: S) -> Str {
+    "s"
+}
+fn main() {}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "field-key-yaml.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Ok(Config { current_context: \"prod\", ca: Some(\"abc\"), name: \"x\" })\n{\"current-context\":\"prod\",\"certificate-authority-data\":\"abc\",\"name\":\"x\"}\ntrue prod\nOk(Config { current_context: \"dev\", ca: None, name: \"y\" })\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "modules-private.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["geom"],
+  "codes": ["E0402"]
+}

@@ -1,0 +1,11 @@
+fn main(root: Root) {
+    let mut i = 0
+    let mut n = 0
+    while i < 3 {
+        if i > 0 {
+            n = n + "abcd".bytes().filter(|c| c > 97 + i).len()
+        }
+        i = i + 1
+    }
+    root.stdout.print("{n}")
+}

@@ -1,0 +1,5 @@
+@derive(eq)
+enum G {
+    H(Net),
+}
+fn main() {}

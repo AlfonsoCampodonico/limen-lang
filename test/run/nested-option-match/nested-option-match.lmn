@@ -1,0 +1,5 @@
+fn f(x: Option[Option[Int]]) -> Int { match x { Some(Some(n)) => n, Some(None) => -1, None => 0 } }
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{f(Some(Some(5)))} {f(Some(None))} {f(None)}")
+}

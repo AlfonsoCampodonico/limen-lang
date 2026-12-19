@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "simd-generic-unbounded.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0102",
+  "says": "needs a `Simd` of `N` lanes in the signature"
+}

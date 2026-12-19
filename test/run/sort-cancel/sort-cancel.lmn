@@ -1,0 +1,37 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let clock = root.clock
+    let mut xs: List[Int] = []
+    let mut i = 0
+    while i < 3000000 {
+        xs.push((i * 7919) % 3000017)
+        i = i + 1
+    }
+    let start = clock.now_ms()
+    let one = group g until clock.after(5) {
+        let mut done = false
+        defer { out.print("sort {done}") }
+        let ys = xs.sort()
+        done = true
+        g.go(|| ys.len())
+    }
+    let keyed = group g until clock.after(5) {
+        let mut done = false
+        defer { out.print("sort_by {done}") }
+        let ys = xs.sort_by(|x| 0 - x)
+        done = true
+        g.go(|| ys.len())
+    }
+    // sorts in a loop: it stops inside the first, not after it
+    let many = group g until clock.after(5) {
+        let mut k = 0
+        defer { out.print("sorts done {k}") }
+        let mut s = 0
+        while k < 100 {
+            s = s + xs.sort()[k]
+            k = k + 1
+        }
+        g.go(|| s)
+    }
+    out.print("{one} {keyed} {many} {clock.now_ms() - start < 10000}")
+}

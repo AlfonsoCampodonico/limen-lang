@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "held-contains-fn.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201"]
+}

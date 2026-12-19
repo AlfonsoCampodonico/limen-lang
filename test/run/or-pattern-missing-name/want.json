@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "or-pattern-missing-name.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0210"]
+}

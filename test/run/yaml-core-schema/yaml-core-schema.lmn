@@ -1,0 +1,16 @@
+use yaml
+
+fn show(out: Stdout, s: Str) {
+    let shown = s.replace("\n", "\\n")
+    match yaml.parse(s) {
+        Ok(n) => out.print("{shown} => {n}"),
+        Err(e) => out.print("{shown} error: {e}"),
+    }
+}
+
+fn main(root: Root) {
+    let cases = ["null", "Null", "NULL", "~", "", "nULL", "true", "True", "TRUE", "false", "False", "FALSE", "tRUE", "0o17", "0x1F", "0x1f", "+12", "-0", "007", "1.5", ".5", "1e3", "1.", "-1.5e-3", "+.5E+2", ".inf", ".Inf", "+.INF", "-.inf", ".nan", ".NaN", ".NAN", "yes", "no", "on", "off", "2024-01-01", "0b1", "1_000", "0x", "0o8", "+0x1F", "-0o7", "e3", ".", "'null'", "\"12\"", "|\n  true\n", "[null, ~, 1]"]
+    for s in cases {
+        show(root.stdout, s)
+    }
+}

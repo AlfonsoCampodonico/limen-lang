@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "if-let-else-stays.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0216"]
+}

@@ -1,0 +1,15 @@
+interface Named {
+    fn name(self) -> Str
+}
+
+struct Box[T] {
+    v: T,
+}
+
+fn name(self: Box[Shared[Int]]) -> Str {
+    "box"
+}
+
+fn main() {
+    let b: dyn Named = Box { v: shared(1) }
+}

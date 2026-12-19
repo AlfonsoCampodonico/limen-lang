@@ -1,0 +1,7 @@
+fn main(root: Root) {
+    let b: Int8 = 1
+    match b {
+        128 => (),
+        _ => (),
+    }
+}

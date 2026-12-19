@@ -1,0 +1,12 @@
+enum One {
+    Wrap(Int),
+}
+
+fn f(o: Option[Int], w: One, b: Bool) -> Int {
+    let Some(x) = o else {
+        if b { return 1 } else { panic("no") }
+    }
+    0
+}
+
+fn main() {}

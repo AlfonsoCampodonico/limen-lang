@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "uint-no-abs.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0105"]
+}

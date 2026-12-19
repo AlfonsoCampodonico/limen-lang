@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "convert-json.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "{\"name\":\"web\",\"target\":80,\"alt\":\"http\",\"all\":[1,\"x\"]}\ntrue\nErr(\"`target`: expected an integer or a string\")\nErr(\"`all[1]`: expected an integer or a string\")\nErr(\"`target` is missing\")\nErr(\"expected an integer or a string\")\nStr(\"v\")\n3\n",
+  "stderr": "",
+  "exit": 0
+}

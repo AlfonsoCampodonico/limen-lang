@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "contracts-requires-panic.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: requires failed: lo <= hi (lo = 5, hi = 3)\n",
+  "exit": 1
+}

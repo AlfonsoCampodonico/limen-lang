@@ -1,0 +1,5 @@
+@derive(default)
+struct O {
+    f: fn() -> Int,
+}
+fn main() {}

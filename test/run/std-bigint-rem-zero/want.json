@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "std-bigint-rem-zero.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: division by zero\n",
+  "exit": 1
+}

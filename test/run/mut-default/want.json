@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "mut-default.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0123",
+  "says": "`n` is `mut`, so it cannot have a default"
+}

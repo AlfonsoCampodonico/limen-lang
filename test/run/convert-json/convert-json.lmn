@@ -1,0 +1,48 @@
+use json
+
+enum IntOrString {
+    Int(Int),
+    Str(Str),
+}
+
+@encode
+fn ios_value(x: IntOrString) -> json.Value {
+    match x {
+        Int(n) => json.Int(n),
+        Str(s) => json.Str(s),
+    }
+}
+
+@decode
+fn ios_from(v: json.Value) -> Result[IntOrString, Str] {
+    match v {
+        json.Int(n) => Ok(Int(n)),
+        json.Str(s) => Ok(Str(s)),
+        _ => Err("expected an integer or a string"),
+    }
+}
+
+struct Port {
+    name: Str,
+    target: IntOrString,
+    alt: Option[IntOrString],
+    all: List[IntOrString],
+}
+
+fn main(root: Root) {
+    let p = Port { name: "web", target: Int(80), alt: Some(Str("http")), all: [Int(1), Str("x")] }
+    let s = json.encode(p)
+    root.stdout.print(s)
+    let back: Result[Port, Str] = json.decode(s)
+    root.stdout.print("{back == Ok(p)}")
+    let bad: Result[Port, Str] = json.decode("\{\"name\": \"a\", \"target\": true, \"all\": [1, 2.5]\}")
+    root.stdout.print("{bad}")
+    let deep: Result[Port, Str] = json.decode("\{\"name\": \"a\", \"target\": 1, \"all\": [1, 2.5]\}")
+    root.stdout.print("{deep}")
+    let miss: Result[Port, Str] = json.decode("\{\"name\": \"a\", \"all\": []\}")
+    root.stdout.print("{miss}")
+    let top: Result[IntOrString, Str] = json.decode("[]")
+    root.stdout.print("{top}")
+    root.stdout.print("{json.to_value(Str("v"))}")
+    root.stdout.print(json.encode(ios_value(Int(3))))
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "sql-db-link.lmn",
+  "grants": ["fs=@FIXTURE@"],
+  "args": [],
+  "stdout": "Err(Failed(\"sql: cannot open `@FIXTURE@/link.db`: unable to open database file\"))\n",
+  "stderr": "",
+  "exit": 0
+}

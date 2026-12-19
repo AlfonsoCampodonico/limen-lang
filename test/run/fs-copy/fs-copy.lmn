@@ -1,0 +1,18 @@
+fn runs(fs: Fs, ex: Exec, p: Str) -> Str {
+    match ex.run("ls", ["-l", fs.full_path(p) ?? ""]) {
+        Ok(o) => "{o.stdout.slice(3, 4)}{o.stdout.slice(6, 7)}{o.stdout.slice(9, 10)}",
+        Err(e) => "{e}",
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let fs = root.fs
+    let ex = root.exec
+    for p in ["y.sh", "b.txt", "big2.bin"] { let _ = fs.remove(p) }
+    out.print("{fs.copy("x.sh", "y.sh")} {fs.read("y.sh")} {runs(fs, ex, "x.sh")} {runs(fs, ex, "y.sh")}")
+    out.print("{fs.copy("a.txt", "b.txt")} {fs.read("b.txt")} {runs(fs, ex, "b.txt")}")
+    out.print("{fs.copy("big.bin", "big2.bin")} {(fs.read("big2.bin") ?? "x") == (fs.read("big.bin") ?? "y")} {fs.info("big2.bin").map(|i| i.size)}")
+    out.print("{fs.copy("nope", "c.txt")} {fs.copy("a.txt", "../c.txt")} {fs.copy("../a.txt", "c.txt")} {fs.copy("a.txt", "nodir/c.txt")}")
+    out.print("{fs.list("")}")
+}

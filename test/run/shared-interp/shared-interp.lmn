@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let a = atomic(1)
+    out.print("{a}")
+}

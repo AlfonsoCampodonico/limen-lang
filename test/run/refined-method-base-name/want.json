@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "refined-method-base-name.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0106"]
+}

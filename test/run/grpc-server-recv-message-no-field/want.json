@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "grpc-server-recv-message-no-field.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0212",
+  "says": "`grpc.ServerCall.recv_message` cannot convert `Bare`: field `id` of `Bare` has no `@field` number"
+}

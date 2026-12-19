@@ -1,0 +1,5 @@
+@derive(shape)
+struct A {
+    a: Array[Int, 3],
+}
+fn main() {}

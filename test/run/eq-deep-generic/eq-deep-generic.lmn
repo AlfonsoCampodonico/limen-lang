@@ -1,0 +1,7 @@
+fn same[U](a: U, b: U) -> Bool {
+    a == b
+}
+
+fn main() {
+    let x = same([atomic(1)], [atomic(1)])
+}

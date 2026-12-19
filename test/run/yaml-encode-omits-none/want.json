@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-encode-omits-none.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "{\"id\":1}\n{\"value\":1,\"next\":{\"value\":2}}\ntrue true\n",
+  "stderr": "",
+  "exit": 0
+}

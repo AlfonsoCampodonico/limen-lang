@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "trailing-not-closure-param.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0107"]
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "default-args.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0107",
+  "says": "`default` takes no arguments"
+}

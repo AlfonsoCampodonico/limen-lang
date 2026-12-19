@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "every-satisfy-builtin.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0111",
+  "says": "its `len` takes `self`, but `Size` declares `mut self`"
+}

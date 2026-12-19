@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "shape-of-fn.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0133",
+  "says": "`shape.of()` has no shape for `fn(Int) -> Int`"
+}

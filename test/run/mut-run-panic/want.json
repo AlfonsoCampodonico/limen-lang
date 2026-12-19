@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "mut-run-panic.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "callee [1, 2]\ncaller [1, 2]\ncallee [1, 2]\npath [1, 2]\n",
+  "stderr": "",
+  "exit": 0
+}

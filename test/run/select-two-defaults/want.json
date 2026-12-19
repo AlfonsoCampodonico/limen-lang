@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "select-two-defaults.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0106"]
+}

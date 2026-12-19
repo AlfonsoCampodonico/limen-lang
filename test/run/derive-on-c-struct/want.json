@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-on-c-struct.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0126",
+  "says": "not a C struct"
+}

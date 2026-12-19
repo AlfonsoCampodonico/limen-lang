@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "recursive-enum.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[1, 2, 3, 5, 8, 9] true\n",
+  "stderr": "",
+  "exit": 0
+}

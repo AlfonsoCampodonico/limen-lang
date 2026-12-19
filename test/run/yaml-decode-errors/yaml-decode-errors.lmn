@@ -1,0 +1,49 @@
+use yaml
+
+struct Todo {
+    id: Int,
+    title: Str,
+    done: Bool,
+}
+
+struct Todos {
+    todos: List[Todo],
+}
+
+enum Shape {
+    Point,
+    Circle(Float),
+    Rect(Float, Float),
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let list = "todos:\n  - \{id: 1, title: a, done: true\}\n  - id: 2\n    title: b\n    done: false\n  - id: 3\n    title: 7\n    done: false\n"
+    let r: Result[Todos, Str] = yaml.decode(list)
+    out.print("{r}")
+    for bad in [
+        "- 1\n",
+        "id: \"2\"\n",
+        "id: 2\n",
+        "id: 2.5\ntitle: x\ndone: true\n",
+        "id: 2\ntitle: x\ndone: yes\n",
+        "id: !x 2\ntitle: x\ndone: true\n",
+        "id: 2\ntitle: [x\n",
+        "",
+    ] {
+        let t: Result[Todo, Str] = yaml.decode(bad)
+        out.print("{t}")
+    }
+    let ok: Result[Todo, Str] = yaml.decode("id: 0x10\ntitle: x\ndone: true\nextra: [1, 2]\n")
+    out.print("{ok}")
+    let shapes: Result[List[Shape], Str] = yaml.decode("- Point\n- Circle: 2\n- Rect: [1, 2]\n")
+    out.print("{shapes}")
+    for bad in ["- Square\n", "- Rect: [1]\n", "- [Point]\n"] {
+        let s: Result[List[Shape], Str] = yaml.decode(bad)
+        out.print("{s}")
+    }
+    let keys: Result[Map[Str, Int], Str] = yaml.decode("a: 1\n2: 3\n")
+    out.print("{keys}")
+    let pair: Result[(Int, Str), Str] = yaml.decode("[1, 2]")
+    out.print("{pair}")
+}

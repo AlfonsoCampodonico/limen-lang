@@ -1,0 +1,19 @@
+foreign "c" {
+    fn frexp(x: Float, mut exp: Int32) -> Float
+    fn modf(x: Float, mut ip: Float) -> Float
+    fn strtol(s: Str, mut end: Handle, base: Int32) -> Int
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let c = root.foreign
+    let mut e: Int32 = 7
+    let m = frexp(c, 48.0, mut e)
+    let mut ip = 0.0
+    let f = modf(c, 3.25, mut ip)
+    let mut ps = [(0.0, 1)]
+    let g = modf(c, 2.5, mut ps[0].0)
+    let mut h = Handle { addr: 0 }
+    let n = strtol(c, "42xyz", mut h, 10)
+    out.print("{m} {e} {f} {ip} {g} {ps} {n} {c.copy(h, 3).to_str()}")
+}

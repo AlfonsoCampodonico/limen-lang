@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "if-let-uncovered.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0204",
+  "says": "does not cover `None`"
+}

@@ -1,0 +1,7 @@
+foreign "c" {
+    fn strlen(s: Str) -> Int
+}
+
+fn main(root: Root) {
+    root.stdout.print("{strlen(root.fs, "ab")}")
+}

@@ -1,0 +1,7 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let r = root.rand
+    for i in 0..<20 {
+        out.print("{r.int(-9223372036854775807 - 1, 9223372036854775807)} {r.int(0, 3)} {r.float()} {r.bytes(i)}")
+    }
+}

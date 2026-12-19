@@ -1,0 +1,26 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let mut pad = ""
+    let mut i = 0
+    while i < 600 {
+        pad = pad + "a"
+        i = i + 1
+    }
+    let urls = [
+        "https://api.example.com" + pad + "@evil.example/",
+        "https://user@api.example.com/",
+        "http://api.example.com:+80/",
+        "http://api.example.com:0x50/",
+        "http://api.example.com:70000/",
+        "http://api.example.com\\@evil.example/",
+        "http://api.example.com /",
+        "HTTPS://evil.example/",
+    ]
+    for u in urls {
+        match root.net.get(u) {
+            Ok(_) => out.print("ok?!"),
+            Err(Denied(m)) => out.print("denied: {m}"),
+            Err(Failed(m)) => out.print("failed: {m}"),
+        }
+    }
+}

@@ -1,0 +1,117 @@
+fn msg[T](r: Result[T, IoError]) -> Str {
+    match r {
+        Ok(_) => "ok",
+        Err(e) => "{e}",
+    }
+}
+
+fn run(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let clock = root.clock
+    // two receivers at once: one waits, the other is refused
+    let l = root.listen.udp("127.0.0.1:0")?
+    let at = "127.0.0.1:{l.port()}"
+    let two = group g {
+        g.go(|| msg(l.recv()))
+        g.go(|| msg(l.recv()))
+        g.go(|| {
+            clock.sleep(50)
+            match root.net.udp(at) {
+                Ok(c) => msg(c.send("x".to_bytes())),
+                Err(e) => "{e}",
+            }
+        })
+    }
+    out.print(two.sort().join(" / "))
+    // many tasks may send at once, each datagram whole
+    let c = root.net.udp(at)?
+    let many = group g {
+        g.go(|| {
+            let mut sum = 0
+            for _ in 0..<200 {
+                match l.recv_within(clock, 5000) {
+                    Ok((data, _)) => {
+                        sum = sum + data.len()
+                    },
+                    Err(_) => {},
+                }
+            }
+            sum
+        })
+        for t in 0..<8 {
+            g.go(|| {
+                let mut failed = 0
+                for _ in 0..<25 {
+                    if c.send(bytes_of(t, 10 + t)).is_err() {
+                        failed = failed + 1
+                    }
+                    clock.sleep(1)
+                }
+                failed
+            })
+        }
+    }
+    out.print("{many}")
+    // a peer is used from another task, and after its listener is closed
+    c.send("hi".to_bytes())?
+    let (data, from) = l.recv()?
+    let ch: Chan[UdpPeer] = channel(1)
+    ch.send(from)
+    let answered = group g {
+        g.go(|| match ch.recv() {
+            Some(p) => "{msg(p.send(data))} {p.address().starts_with("127.0.0.1:")}",
+            None => "none",
+        })
+        g.go(|| match c.recv() {
+            Ok(b) => b.to_str(),
+            Err(e) => "{e}",
+        })
+    }
+    out.print(answered.join(", "))
+    // close wakes the task that waits, and the peer's sends fail after it
+    let closed = group g {
+        g.go(|| msg(l.recv()))
+        g.go(|| {
+            clock.sleep(50)
+            l.close()
+            msg(from.send(data))
+        })
+    }
+    out.print(closed.join(", "))
+    // nobody listens there now: an error, and the socket still works
+    let _ = c.send(data)
+    out.print("{msg(c.recv_within(clock, 2000))} {msg(c.recv_within(clock, 20))}")
+    // revoking closes the sockets obtained through it
+    let (lis, loff) = root.listen.revocable()
+    let (net, noff) = root.net.revocable()
+    let l2 = lis.udp("127.0.0.1:0")?
+    let c2 = net.udp("127.0.0.1:{l2.port()}")?
+    let gone = group g {
+        g.go(|| msg(l2.recv()))
+        g.go(|| msg(c2.recv()))
+        g.go(|| {
+            clock.sleep(50)
+            loff.revoke()
+            noff.revoke()
+            "{msg(lis.udp("127.0.0.1:0"))} {msg(net.udp(at))}"
+        })
+    }
+    out.print(gone.join(", "))
+    // a deadline on the task itself stops a receive
+    let l3 = root.listen.udp("127.0.0.1:0")?
+    let got = group g until clock.after(30) {
+        g.go(|| msg(l3.recv()))
+    }
+    out.print("{got} {msg(l3.recv_within(clock, 0))}")
+    // a port is taken once
+    out.print("{root.listen.udp("127.0.0.1:{l3.port()}").is_err()}")
+    l3.close()
+    Ok(())
+}
+
+fn main(root: Root) {
+    match run(root) {
+        Ok(_) => {},
+        Err(e) => root.stdout.print("{e}"),
+    }
+}

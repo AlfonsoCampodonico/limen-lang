@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "signal-none.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[Some(1)]\n",
+  "stderr": "",
+  "exit": 0
+}

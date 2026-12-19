@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "method-arity.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0107"]
+}

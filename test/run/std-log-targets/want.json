@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-log-targets.lmn",
+  "grants": ["fs=@FIXTURE@"],
+  "args": [],
+  "stdout": "[\"INFO  to a function n=3\", \"{\\\"level\\\":\\\"warn\\\",\\\"msg\\\":\\\"json too\\\",\\\"ok\\\":true}\"]\nfalse Debug a record [\"s=a b/false\", \"f=0.5/true\"]\ntrue Info timed [\"s=a b/false\", \"f=0.5/true\"]\n{\"level\":\"debug\",\"msg\":\"a record\",\"s\":\"a b\",\"f\":0.5}\nDEBUG a record s=\"a b\" f=0.5\nINFO  shown and teed\n[\"shown and teed\", \"2:shown and teed\"]\n{\"time\":\"1970-01-01T00:00:00.005Z\",\"level\":\"error\",\"msg\":\"built\",\"k\":1,\"t\":\"x\"}\n{\"level\":\"info\",\"msg\":\"one\"}\n{\"level\":\"error\",\"msg\":\"two\",\"n\":2}\nfalse\n",
+  "stderr": "",
+  "exit": 0
+}

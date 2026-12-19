@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "simd.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "simd([1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5]) simd([2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0]) 18.0 4.0 8\nsimd([9, -5, -2147483648, 5]) simd([3, -2, 2147483647, 0]) simd([1, -2, 0, 0]) simd([28, -64, -2, 0]) simd([3, -4, 1073741823, 0]) simd([-7, 8, -2147483647, 0]) simd([-8, 7, -2147483648, -1]) simd([2, 0, 1, 0]) simd([2, -8, 1, 0]) 2147483647 2147483646\nsimd([true, false, true, false]) true false 2 simd([7, 3, 2147483647, 5]) simd([false, true, false, true]) true true\nsimd([4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4]) [238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238, 238]\nsimd([5, 6])\nsimd([0, 4]) simd([1, 0]) simd([1, 4, 9, 16]) simd([1.0, 2.0, 3.0, nan]) false simd([true, true, true, false]) simd([1.0, 2.0, 2.0, nan]) simd([-1.0, -4.0, -9.0, nan])\nsimd([true, false, true, true]) simd([true, true, true, true]) simd([false, true, false, false]) simd([true, false, true, true]) false [true, false, true, true]\n0 44 64\nP { v: simd([0.5, 1.0, 1.5, 2.0]), n: 1 } false true\n3 simd([3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000]) (simd([3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000]), 1) Some(simd([3000, 3000, 3000, 3000, 3000, 3000, 3000, 3000]))\nsimd([2147483648, 0, 2147483648, 0]) simd([4294967294, 4294967293, 4294967292, 4294967291]) [1, 2, 3, 4] simd([true, true, false, false])\n",
+  "stderr": "",
+  "exit": 0
+}

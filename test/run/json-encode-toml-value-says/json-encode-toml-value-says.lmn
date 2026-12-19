@@ -1,0 +1,6 @@
+use json
+use toml
+struct B { t: toml.Value }
+fn main(root: Root) {
+    root.stdout.print(json.encode(B { t: toml.Int(1) }))
+}

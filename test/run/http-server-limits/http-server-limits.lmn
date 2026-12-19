@@ -1,0 +1,54 @@
+use http
+
+// read until the peer closes
+fn read_all(c: Conn) -> Str {
+    let mut got = ""
+    while true {
+        let chunk = c.read() ?? ""
+        if chunk == "" {
+            return got
+        }
+        got = got + chunk
+    }
+    got
+}
+
+fn status(reply: Str) -> Str {
+    reply.slice(0, 12)
+}
+
+fn clients(net: Net, addr: Str) -> Result[Str, IoError] {
+        // slowloris: half a head, then nothing
+        let c = net.connect(addr)?
+        c.write("GET /slow HTTP/1.1\r\nHost: x\r\n")?
+        let head = status(read_all(c))
+        // a body that never comes
+        let d = net.connect(addr)?
+        d.write("POST /body HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc")?
+        let body = status(read_all(d))
+        // kept alive, then idle: answered, then closed without a reply
+        let e = net.connect(addr)?
+        e.write("GET /idle HTTP/1.1\r\nHost: x\r\n\r\n")?
+        let idle = read_all(e)
+        // a client that sends nothing at all
+        let f = net.connect(addr)?
+        let silent = read_all(f)
+        Ok("{head} | {body} | {idle.starts_with("HTTP/1.1 200")} {idle.contains("hi /idle")} | {silent.len()}")
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let clock = root.clock
+    let l = root.listen.on("127.0.0.1:0")?
+    let addr = "127.0.0.1:{l.port()}"
+    let net = root.net.only("127.0.0.1")
+    let s = { http.server(clock) with head_ms: 200, body_ms: 200, write_ms: 1000, idle_ms: 200, conn_ms: 3000, stop_ms: 1000 }
+    let start = clock.now_ms()
+    let results = group g {
+        g.go(|| "served {s.serve(l, 4, |r| http.text(200, "hi {r.path}"))}")
+        g.go(|| "{clients(net, addr)}")
+    }
+    out.print(results.join("\n"))
+    out.print("{clock.now_ms() - start < 2500}")
+    Ok(())
+}

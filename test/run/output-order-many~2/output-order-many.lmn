@@ -1,0 +1,24 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let clock = root.clock
+    let c: Chan[Int] = channel(4)
+    let _ = group g {
+        for i in 0..<40 {
+            g.go(|| {
+                for k in 0..<12 {
+                    out.print("t{i} {k}")
+                    if k % 4 == i % 4 {
+                        clock.sleep(i % 3)
+                    }
+                    c.send(k)
+                    let _ = c.recv()
+                }
+                let _ = group h {
+                    for j in 0..<3 {
+                        h.go(|| out.print("  t{i}.{j}"))
+                    }
+                }
+            })
+        }
+    }
+}

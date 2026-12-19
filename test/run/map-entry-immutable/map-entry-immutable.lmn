@@ -1,0 +1,8 @@
+struct P {
+    x: Int,
+}
+
+fn main() {
+    let m = map([(1, P { x: 1 })])
+    m[1].x = 2
+}

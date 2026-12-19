@@ -1,3 +1,7 @@
+; test/run: the program tests as files, for test/run.py (their fixtures
+; hold links that dune must not follow)
+(dirs :standard \ run)
+
 (test
  (name test_limen)
  (libraries limen unix)

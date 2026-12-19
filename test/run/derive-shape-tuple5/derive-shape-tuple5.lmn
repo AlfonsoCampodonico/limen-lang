@@ -1,0 +1,5 @@
+@derive(shape)
+struct A {
+    t: (Int, Int, Int, Int, Int),
+}
+fn main() {}

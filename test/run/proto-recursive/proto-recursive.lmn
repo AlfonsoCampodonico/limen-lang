@@ -1,0 +1,27 @@
+use hex
+use protobuf
+
+struct Tree {
+    @field(1) value: Int,
+    @field(2) kids: List[Tree],
+    @field(3) parent: Option[Tree],
+}
+
+fn deep(n: Int) -> Tree {
+    let mut t = Tree { value: 0, kids: [], parent: None }
+    for i in 0..<n {
+        t = Tree { value: i, kids: [t], parent: None }
+    }
+    t
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(hex.encode(protobuf.encode(Tree { value: 1, kids: [Tree { value: 2, kids: [], parent: None }], parent: Some(Tree { value: 0, kids: [], parent: None }) })))
+    let back: Result[Tree, Str] = protobuf.decode(protobuf.encode(Tree { value: 1, kids: [Tree { value: 2, kids: [], parent: None }], parent: Some(Tree { value: 0, kids: [], parent: None }) }))
+    out.print("{back == Ok(Tree { value: 1, kids: [Tree { value: 2, kids: [], parent: None }], parent: Some(Tree { value: 0, kids: [], parent: None }) })}")
+    let ok: Result[Tree, Str] = protobuf.decode(protobuf.encode(deep(99)))
+    out.print("{ok.is_ok()}")
+    let no: Result[Tree, Str] = protobuf.decode(protobuf.encode(deep(100)))
+    out.print("{no.map(|t| t.value)}")
+}

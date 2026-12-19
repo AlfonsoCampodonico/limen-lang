@@ -1,0 +1,5 @@
+use shapes
+
+fn main(root: Root) {
+    let s: shapes.Secret = 1
+}

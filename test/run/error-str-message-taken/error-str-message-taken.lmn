@@ -1,0 +1,5 @@
+fn message(self: Str) -> Str {
+    self
+}
+
+fn main() {}

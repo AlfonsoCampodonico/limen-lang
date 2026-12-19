@@ -1,0 +1,10 @@
+use auth
+
+struct Admin {
+    auth.User,
+}
+
+fn main(root: Root) {
+    let a = Admin { User: auth.User { name: "x" } }
+    root.stdout.print(a.secret())
+}

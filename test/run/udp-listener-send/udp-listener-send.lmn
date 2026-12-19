@@ -1,0 +1,5 @@
+fn f(l: UdpListener) -> Bool {
+    l.send("x".to_bytes()).is_ok()
+}
+
+fn main(root: Root) {}

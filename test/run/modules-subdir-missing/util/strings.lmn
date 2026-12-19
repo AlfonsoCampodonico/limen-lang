@@ -1,0 +1,6 @@
+use helpers
+use inner
+
+pub fn shout(x: Str) -> Str {
+    x.to_upper() + inner.bang() + helpers.twice(1).to_str()
+}

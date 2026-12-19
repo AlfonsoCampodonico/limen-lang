@@ -1,0 +1,7 @@
+fn f(xs: List[Bool]) -> Int {
+    match xs {
+        [] => 0,
+        [true, ..] => 1,
+    }
+}
+fn main() {}

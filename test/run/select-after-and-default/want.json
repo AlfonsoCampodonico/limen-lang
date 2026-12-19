@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "select-after-and-default.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0003"]
+}

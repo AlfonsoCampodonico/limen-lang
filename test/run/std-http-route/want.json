@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-http-route.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "GET /todos -> 200 list None\nGET /todos/?x=1 -> 200 list None\nPOST /todos -> 201 made None\nGET /todos/7 -> 200 todo Some(7) Some(\"7\") None\nGET /todos/a%20b -> 200 todo None Some(\"a b\") None\nPUT /todos/7 -> 405 method not allowed Some(\"GET, DELETE, HEAD\")\nPUT /todos -> 405 method not allowed Some(\"GET, POST, HEAD\")\nHEAD /todos -> 200 list None\nGET /users -> 404 not found None\nGET /todos/7/x -> 404 not found None\nPATCH /files/a/b%2Fc -> 200 file [a/b/c] PATCH None\nGET /files -> 200 file [] GET None\nGET /todos/%zz -> 400 bad request None\nErr(\"http.route: pattern `GET todos` has a path that does not start with `/`\")\n",
+  "stderr": "",
+  "exit": 0
+}

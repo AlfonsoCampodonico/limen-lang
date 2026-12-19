@@ -1,0 +1,32 @@
+use yaml
+
+fn nested(depth: Int, width: Int) -> Str {
+    let mut parts: List[Str] = []
+    for _ in 0..<depth {
+        parts.push("\{")
+    }
+    let mut items: List[Str] = []
+    for i in 0..<width {
+        items.push("{i}")
+    }
+    parts.push("[" + items.join(",") + "]")
+    for _ in 0..<depth {
+        parts.push(": a\}")
+    }
+    parts.join("")
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let clock = root.clock
+    let deep = nested(500, 20000)
+    let t0 = clock.now_ms()
+    out.print("{yaml.parse(deep).is_ok()}")
+    let t1 = clock.now_ms()
+    let shallow = nested(1, 20000)
+    out.print("{yaml.parse(shallow).is_ok()}")
+    let t2 = clock.now_ms()
+    // 500 levels cost about what one does, not 500 times as much (the
+    // bound leaves room for a slow, busy machine)
+    out.print("{t1 - t0 < 50 * (t2 - t1) + 1000}")
+}

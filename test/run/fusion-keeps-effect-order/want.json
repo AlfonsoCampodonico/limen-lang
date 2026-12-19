@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fusion-keeps-effect-order.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "m1 m2 f10 f20 [10, 20] 300\n",
+  "stderr": "",
+  "exit": 0
+}

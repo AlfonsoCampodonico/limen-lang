@@ -1,0 +1,27 @@
+use tok
+use json
+
+enum Val {
+    Num(Float),
+    Null,
+    Some(Int),
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let a = Num(1.5)
+    let b = tok.Num(2)
+    let c = json.Num(3.0)
+    let d = Word("w")
+    let e: Option[Int] = None
+    let f = Some(3)
+    let g = Option.Some(4)
+    out.print("{a} {tok.show(b)} {json.stringify(c)} {tok.show(d)} {tok.show(tok.first())} {e} {f} {g}")
+    let r = match a {
+        Num(x) => x,
+        Null => 0.0,
+        Some(_) => 1.0,
+    }
+    let fs = [Num, Val.Num].map(|k| k(1.0))
+    out.print("{r} {[Null, Num(2.0)]} {[End, tok.End].len()} {fs}")
+}

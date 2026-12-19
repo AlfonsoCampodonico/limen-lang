@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "convert-generic-tree.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "{\"n\":1,\"kids\":[{\"n\":2}]}\ntrue\n",
+  "stderr": "",
+  "exit": 0
+}

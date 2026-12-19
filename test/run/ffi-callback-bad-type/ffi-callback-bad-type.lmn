@@ -1,0 +1,7 @@
+foreign "c" {
+    fn f(cb: fn(Str) -> Str)
+    fn g(cb: fn(List[Int]) -> Int)
+    fn h() -> fn(Int) -> Int
+}
+
+fn main() {}

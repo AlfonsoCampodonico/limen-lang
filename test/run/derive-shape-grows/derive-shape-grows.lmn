@@ -1,0 +1,6 @@
+@derive(shape)
+enum Nested[T] {
+    Leaf(T),
+    More(Option[Nested[List[T]]]),
+}
+fn main() {}

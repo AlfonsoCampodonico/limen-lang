@@ -1,0 +1,59 @@
+use compress
+use http
+
+fn text() -> Bytes {
+    "a body that compresses well, a body that compresses well, again and again\n".to_bytes()
+}
+
+fn serve(l: Listener, n: Int) -> Str {
+    let mut seen: List[Str] = []
+    for i in 0..<n {
+        match l.accept() {
+            Ok(c) => {
+                let asked = match http.read_request(c) {
+                    Ok(r) => r.header("accept-encoding") ?? "-",
+                    Err(e) => "{e}",
+                }
+                seen.push(asked)
+                let (encoding, data) = match i {
+                    0 => ("gzip", compress.gzip(text(), 6)),
+                    1 => ("deflate", compress.zlib(text(), 6)),
+                    2 => ("deflate", compress.deflate(text(), 1)),
+                    3 => ("gzip", bytes([31, 139, 8, 0, 1, 2])),
+                    _ => ("", text()),
+                }
+                let head = if encoding == "" { "" } else { "Content-Encoding: {encoding}\r\n" }
+                let _ = c.write("HTTP/1.1 200 OK\r\nContent-Length: {data.len()}\r\n{head}\r\n" + data.to_str())
+                c.close()
+            },
+            Err(e) => seen.push("{e}"),
+        }
+    }
+    seen.join(" ")
+}
+
+fn client(net: Net, port: Int) -> Str {
+    let mut log: List[Str] = []
+    for i in 0..<5 {
+        let headers = if i == 4 { [http.Header { name: "Accept-Encoding", value: "identity" }] } else { [] }
+        match http.request(net, "GET", "http://127.0.0.1:{port}/", headers, "") {
+            Ok(r) => log.push("{r.status} {r.body.to_bytes() == text()} {r.header("content-encoding")} {r.header("content-length")}"),
+            Err(e) => log.push("{e}"),
+        }
+    }
+    log.join("\n")
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let port = l.port()
+    let net = root.net
+    let results = group g {
+        g.go(|| serve(l, 5))
+        g.go(|| client(net, port))
+    }
+    for r in results {
+        root.stdout.print(r)
+    }
+    Ok(())
+}

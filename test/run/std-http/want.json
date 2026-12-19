@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-http.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "served 4\n200 text/plain; charset=utf-8 hi GET\n500 text/plain; charset=utf-8 internal error\n404 text/plain; charset=utf-8 no /missing\n201 {\"got\":[1,{\"a\":true}]}\nchunked sent\n200 hello world\n",
+  "stderr": "http: GET /crash: handler panicked: index 0 is out of range for a list of length 0\n",
+  "exit": 0
+}

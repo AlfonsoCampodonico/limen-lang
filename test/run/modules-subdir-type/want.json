@@ -1,0 +1,9 @@
+{
+  "kind": "says",
+  "file": "modules-subdir-type.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["util/strings", "util/inner", "helpers", "a/b/deep"],
+  "code": "E0201",
+  "says": "a/b/deep.Level"
+}

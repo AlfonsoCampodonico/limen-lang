@@ -1,0 +1,4 @@
+struct A {
+    x: Int @tag(1),
+}
+fn main() {}

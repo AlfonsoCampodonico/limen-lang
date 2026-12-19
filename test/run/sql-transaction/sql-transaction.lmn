@@ -1,0 +1,35 @@
+use sql
+
+fn count(db: sql.Db) -> Int {
+    match db.query_one(sql"SELECT count(*) AS n FROM t") {
+        Ok(Some(r)) => r.int("n") ?? -1,
+        _ => -1,
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let db = sql.memory()?
+    db.exec(sql"CREATE TABLE t (x INTEGER NOT NULL)")?
+    let a = db.transaction(|| {
+        db.exec(sql.raw("INSERT INTO t VALUES (?)", [sql.Int(1)]))?
+        db.exec(sql.raw("INSERT INTO t VALUES (?)", [sql.Int(2)]))?
+        Ok("committed")
+    })
+    out.print("{a} {count(db)}")
+    let b = db.transaction(|| {
+        db.exec(sql.raw("INSERT INTO t VALUES (?)", [sql.Int(3)]))?
+        db.exec(sql.raw("INSERT INTO t VALUES (?)", [sql.Null]))?
+        Ok("not reached")
+    })
+    out.print("{b} {count(db)}")
+    let c = catch(|| db.transaction(|| {
+        db.exec(sql.raw("INSERT INTO t VALUES (?)", [sql.Int(4)]))?
+        if count(db) == 3 { panic("boom") }
+        Ok(0)
+    }))
+    out.print("{c} {count(db)}")
+    let d = db.transaction(|| db.transaction(|| Ok(1)))
+    out.print("{d} {count(db)}")
+    db.close()
+}

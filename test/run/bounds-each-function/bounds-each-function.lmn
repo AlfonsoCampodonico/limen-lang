@@ -1,0 +1,29 @@
+interface Shape {
+    fn area(self) -> Float
+}
+
+struct Box[T: Shape] {
+    item: T,
+}
+
+struct Sq {
+    s: Float,
+}
+
+fn area(self: Sq) -> Float {
+    self.s
+}
+
+struct Blob {
+    n: Int,
+}
+
+fn wrap[T](x: T) -> Box[T] {
+    Box { item: x }
+}
+
+fn wrap2[T](x: T) -> Box[T] {
+    Box { item: x }
+}
+
+fn main() {}

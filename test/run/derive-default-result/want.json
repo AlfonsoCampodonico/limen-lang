@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-default-result.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0132",
+  "says": "`Result[Int, Str]` has no default"
+}

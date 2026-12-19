@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "type-grows.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0117",
+  "says": "`Nested` holds itself with type arguments that grow: variant `More` holds `Nested[List[T]]`"
+}

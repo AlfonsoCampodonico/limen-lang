@@ -1,0 +1,22 @@
+use sql
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let fs = root.fs
+    fs.remove("notes.db")
+    let db = sql.open(fs, "notes.db")?
+    db.exec(sql"CREATE TABLE notes (body TEXT)")?
+    db.exec(sql.raw("INSERT INTO notes VALUES (?)", [sql.Text("saved")]))?
+    db.close()?
+    out.print("{fs.exists("notes.db")}")
+    let ro = sql.open(fs.read_only(), "notes.db")?
+    out.print("{ro.query(sql"SELECT body FROM notes")?[0].text("body")}")
+    out.print("{ro.exec(sql.raw("INSERT INTO notes VALUES (?)", [sql.Text("no")]))}")
+    ro.close()?
+    out.print("{sql.open(fs.read_only(), "missing.db").is_err()}")
+    out.print("{sql.open(fs, "../escape.db")}")
+    out.print("{sql.open(fs, "/tmp/abs.db")}")
+    out.print("{sql.open(fs, "no/such/dir.db")}")
+    fs.remove("notes.db")
+    Ok(())
+}

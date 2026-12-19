@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "toml-decode-errors.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Err(\"`todos[2].title`: expected a string, found an integer\")\nErr(\"`id` is missing\")\nErr(\"`id`: expected an integer, found a string\")\nErr(\"`title` is missing\")\nErr(\"`id`: expected an integer, found a float\")\nErr(\"`done`: expected true or false, found a string\")\nErr(\"line 2, column 13: expected `,` or `]` in an array\")\nErr(\"`id` is missing\")\nOk(Todo { id: 16, title: \"1979-05-27T07:32:00Z\", done: true })\nOk(Shapes { shapes: [Point, Circle(2.0), Rect(1.0, 2.0)] })\nErr(\"`shapes[0]`: no variant `Square`; expected one of `Point`, `Circle`, `Rect`\")\nErr(\"`shapes[0].Rect`: expected an array of 2 items, found an array\")\nErr(\"`shapes[0]`: expected a variant's name or a table with one key, found an array\")\nOk(Item { name: \"a\", note: None, count: None, port: None, at: None })\nOk(Item { name: \"c\", note: Some(\"hi\"), count: Some(3), port: Some(8080), at: Some(\"07:00:00\") })\nErr(\"`name` is missing\")\nErr(\"`count`: expected an integer, found a string\")\nErr(\"`port`: expected a whole number from 0 to 65535, found 65536\")\nOk({\"a\": {\"x\": 1}, \"b\": {\"y\": 2}})\nOk(Table([toml.Pair { key: \"x\", value: Int(1) }]))\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "select-arm-types.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201"]
+}

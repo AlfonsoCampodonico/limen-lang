@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "derive-modules.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["shapes"],
+  "stdout": "Win { size: shapes.Size { w: 0, h: 0 }, kind: Small, counts: {} }shapes.Size { w: 0, h: 0 }Small\n",
+  "stderr": "",
+  "exit": 0
+}

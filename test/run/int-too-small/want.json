@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "int-too-small.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "-32769 does not fit in an `Int16`, which holds -32768 to 32767"
+}

@@ -1,0 +1,25 @@
+struct Stats {
+    hits: Int,
+    names: List[Str],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut st: Map[Str, Stats] = map()
+    st["a"] = Stats { hits: 0, names: [] }
+    st["a"].hits = st["a"].hits + 5
+    st["a"].names.push("x")
+    st["a"].names.push("y")
+    st["a"].names[0] = "z"
+    let copy = st
+    st["a"].hits = 99
+    out.print("{st} {copy}")
+    let mut nested: Map[Str, Map[(Int, Bool), List[Int]]] = map()
+    nested["n"] = map()
+    nested["n"][(3, true)] = [1]
+    nested["n"][(3, true)].push(2)
+    nested["n"].remove((4, false))
+    let mut lists = [map([(1, Stats { hits: 1, names: [] })])]
+    lists[0][1].hits = 7
+    out.print("{nested} {lists}")
+}

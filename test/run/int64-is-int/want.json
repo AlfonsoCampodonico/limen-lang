@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "int64-is-int.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "42\n",
+  "stderr": "",
+  "exit": 0
+}

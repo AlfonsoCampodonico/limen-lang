@@ -1,0 +1,7 @@
+use lib
+fn f(s: lib.S) -> Int {
+    match s {
+        lib.S { x, .. } => x,
+    }
+}
+fn main() {}

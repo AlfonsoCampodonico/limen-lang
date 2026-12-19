@@ -1,0 +1,114 @@
+use http
+use http2
+use websocket
+
+// http2: a request under way finishes, one sent after the stop is refused,
+// a new connection is refused, and the server returns once it is done
+fn h2(root: Root) -> Result[List[Str], IoError] {
+    let clock = root.clock
+    let net = root.net
+    let l = root.listen.on("127.0.0.1:0")?
+    let addr = "127.0.0.1:{l.port()}"
+    let stop: Chan[()] = channel(0)
+    let entered: Chan[()] = channel(0)
+    let gate: Chan[()] = channel(0)
+    let c = http2.connect_plain(net, addr)?
+    let rs = group g {
+        g.go(|| {
+            let r = http2.server(clock).serve_until(l, stop, |r| {
+                if r.path == "/slow" {
+                    entered.send(())
+                    let _ = gate.recv()
+                }
+                http2.text(200, "hi {r.path}")
+            })
+            "served {r}"
+        })
+        g.go(|| match c.get("/slow") {
+            Ok(r) => "slow {r.status} {r.body.to_str()}",
+            Err(e) => "slow {e}",
+        })
+        g.go(|| {
+            entered.recv()
+            stop.close()
+            // the listener is closed, then the connection told
+            let mut fresh = false
+            while !fresh {
+                fresh = net.connect(addr).is_err()
+            }
+            clock.sleep(100)
+            let late = c.get("/late").is_err()
+            gate.close()
+            "late refused {late}, new connection refused {fresh}"
+        })
+    }
+    Ok(rs)
+}
+
+// http2: a handler that never ends is cut off after stop_ms
+fn h2_cut(root: Root) -> Result[List[Str], IoError] {
+    let clock = root.clock
+    let l = root.listen.on("127.0.0.1:0")?
+    let addr = "127.0.0.1:{l.port()}"
+    let stop: Chan[()] = channel(1)
+    let c = http2.connect_plain(root.net, addr)?
+    let s = { http2.server(clock) with stop_ms: 100 }
+    let rs = group g {
+        g.go(|| "cut: served {s.serve_until(l, stop, |r| {
+            stop.send(())
+            clock.sleep(600000)
+            http2.text(200, "late")
+        })}")
+        g.go(|| "cut: request failed {c.get("/").is_err()}")
+    }
+    Ok(rs)
+}
+
+// websocket: told to stop, the server says 1001 and the client answers
+fn ws(root: Root) -> Result[List[Str], IoError] {
+    let clock = root.clock
+    let l = root.listen.on("127.0.0.1:0")?
+    let port = l.port()
+    let stop: Chan[()] = channel(0)
+    let rs = group g {
+        g.go(|| "ws: served {http.server(clock).serve_stream_until(l, stop, |r, conn| {
+            let ws = websocket.accept(r, conn)?
+            let n = websocket.fold_messages_until(ws, stop, 0, |n, m| match m {
+                websocket.Text(t) => {
+                    let _ = ws.send("echo {t}")
+                    n + 1
+                },
+                _ => n,
+            })?
+            root.stdout.print("ws: the server's socket ended after {n} messages")
+            Ok(())
+        })}")
+        g.go(|| {
+            let r = catch(|| {
+                let ws = websocket.connect(root.net, root.rand, "ws://127.0.0.1:{port}/")?
+                ws.send("hi")?
+                websocket.fold_messages(ws, [], |seen, m| {
+                    let mut s = seen
+                    match m {
+                        websocket.Text(t) => {
+                            s.push(t)
+                            stop.close()
+                        },
+                        websocket.Close(code, reason) => s.push("close {code} {reason}"),
+                        _ => (),
+                    }
+                    s
+                })
+            })
+            "ws: the client saw {r}"
+        })
+    }
+    Ok(rs)
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    for line in h2(root)? + h2_cut(root)? + ws(root)? {
+        root.stdout.print(line)
+    }
+    Ok(())
+}

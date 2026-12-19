@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-on-foreign.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0126",
+  "says": "`@decode` goes on a function, not a foreign one"
+}

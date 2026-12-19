@@ -1,0 +1,6 @@
+fn f(t: (Int, Int)) -> Int {
+    match t {
+        (a, b, c, ..) => a,
+    }
+}
+fn main() {}

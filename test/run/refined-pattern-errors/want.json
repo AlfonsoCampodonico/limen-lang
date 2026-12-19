@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "refined-pattern-errors.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0141", "E0141", "E0141", "E0141", "E0140", "E0140", "E0140", "E0140", "E0140"]
+}

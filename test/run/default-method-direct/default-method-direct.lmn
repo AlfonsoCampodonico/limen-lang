@@ -1,0 +1,7 @@
+interface Shape {
+    fn area(self) -> Float
+    fn describe(self) -> Str { "x" }
+}
+struct Sq { s: Float }
+fn area(self: Sq) -> Float { self.s }
+fn main(root: Root) { root.stdout.print(Sq { s: 1.0 }.describe()) }

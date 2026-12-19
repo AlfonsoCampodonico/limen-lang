@@ -1,0 +1,32 @@
+use json
+use sql
+
+enum IntOrString {
+    Int(Int),
+    Str(Str),
+}
+
+@encode
+fn ios_value(x: IntOrString) -> json.Value {
+    match x {
+        Int(n) => json.Int(n),
+        Str(s) => json.Str(s),
+    }
+}
+
+@decode
+fn ios_from(v: json.Value) -> Result[IntOrString, Str] {
+    match v {
+        json.Int(n) => Ok(Int(n)),
+        json.Str(s) => Ok(Str(s)),
+        _ => Err("expected an integer or a string"),
+    }
+}
+
+struct Row {
+    p: IntOrString,
+}
+
+fn main() {
+    let _ = sql.values(Row { p: Int(1) })
+}

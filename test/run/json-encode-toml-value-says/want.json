@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "json-encode-toml-value-says.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0212",
+  "says": "`json.encode` cannot convert `B`: it holds `toml.Value`, which has no JSON form"
+}

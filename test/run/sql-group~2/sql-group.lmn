@@ -1,0 +1,22 @@
+use sql
+
+fn main(root: Root) -> Result[(), IoError] {
+    let db = sql.memory()?
+    db.exec(sql"CREATE TABLE t (task INTEGER, n INTEGER)")?
+    let done = group g {
+        for task in 0..<6 {
+            g.go(|| {
+                let mut ok = 0
+                for n in 0..<20 {
+                    if db.exec(sql.raw("INSERT INTO t VALUES (?, ?)", [sql.Int(task), sql.Int(n)])).is_ok() {
+                        ok = ok + 1
+                    }
+                }
+                ok
+            })
+        }
+    }
+    let r = db.query_one(sql"SELECT count(*) AS c, sum(n) AS s FROM t")?
+    root.stdout.print("{done} {r}")
+    db.close()
+}

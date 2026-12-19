@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "loops.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "1;3;5;\n",
+  "stderr": "",
+  "exit": 0
+}

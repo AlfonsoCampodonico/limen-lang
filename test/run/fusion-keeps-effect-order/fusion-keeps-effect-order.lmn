@@ -1,0 +1,9 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let xs = [1, 2]
+    let ys = xs.map(|x| { out.write("m{x} ")
+ x * 10 }).filter(|x| { out.write("f{x} ")
+ true })
+    let pure = xs.map(|x| x + 1).filter(|x| x > 2).map(|x| x * 100).fold(0, |a, b| a + b)
+    out.print("{ys} {pure}")
+}

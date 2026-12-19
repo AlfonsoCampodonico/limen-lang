@@ -1,0 +1,15 @@
+use yaml
+
+fn show(out: Stdout, s: Str) {
+    match yaml.events_text(s) {
+        Ok(t) => out.print(t),
+        Err(e) => out.print("error: " + e),
+    }
+}
+
+fn main(root: Root) {
+    show(root.stdout, "a: [1, 2\n")
+    show(root.stdout, "a:\n  b: [1,\n     2\nc: 3\n")
+    show(root.stdout, "x:\n  - a: [1,\n    2]\n")
+    show(root.stdout, "x: \"open\n")
+}

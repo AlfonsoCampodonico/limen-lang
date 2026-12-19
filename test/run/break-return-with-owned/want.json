@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "break-return-with-owned.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[\"xx\", \"yyyy\"] Some(\"BCD\") None\n",
+  "stderr": "",
+  "exit": 0
+}

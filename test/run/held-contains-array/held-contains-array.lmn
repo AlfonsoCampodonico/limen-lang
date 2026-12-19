@@ -1,0 +1,16 @@
+struct Client { net: Net, name: Str }
+struct App { client: Client, out: Stdout, count: Int }
+enum Sink { ToOut(Stdout), Nowhere }
+struct Node { val: Int, next: Option[Node], log: Stdout }
+struct Box[T] { item: T }
+interface Named {
+    fn label(self) -> Str
+}
+fn label(self: App) -> Str {
+    self.client.name
+}
+
+fn main(root: Root) {
+    let a: Array[Option[Sink], 1] = [None]
+    let b = a.contains(None)
+}

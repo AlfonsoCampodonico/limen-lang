@@ -1,0 +1,11 @@
+use yaml
+
+fn main(root: Root) {
+    let src = "\{\"name\": \"web\", \"replicas\": 3, \"ratio\": 0.5, \"on\": true, \"none\": null, \"empty\": [], \"map\": \{\},
+        \"ports\": [80, 443], \"spec\": \{\"containers\": [\{\"name\": \"app\", \"image\": \"nginx\", \"args\": [\"--v\", \"x\"]\}],
+        \"note\": \"two\\nlines\"\}, \"matrix\": [[1, 2], [3]], \"text\": \"a\\nb\\n\", \"keep\": \"a\\n\\n\", \"strip\": \"z\\ny\"\}"
+    match yaml.parse(src) {
+        Ok(n) => root.stdout.print("{yaml.stringify(n)}<end>"),
+        Err(e) => root.stdout.print(e),
+    }
+}

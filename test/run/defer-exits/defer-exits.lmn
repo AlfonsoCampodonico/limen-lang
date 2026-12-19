@@ -1,0 +1,82 @@
+fn early(out: Stdout, n: Int) -> Int {
+    defer out.print("early: deferred")
+    if n > 0 {
+        return n * 2
+    }
+    out.print("early: end")
+    0
+}
+
+fn parse(out: Stdout, s: Str) -> Result[Int, Str] {
+    defer out.print("parse {s}: done")
+    let n = s.parse_int() ?? -1
+    if n < 0 {
+        return Err("bad")
+    }
+    Ok(n)
+}
+
+fn chain(out: Stdout, s: Str) -> Result[Int, Str] {
+    defer out.print("chain: left")
+    let n = parse(out, s)?
+    Ok(n + 1)
+}
+
+fn risky(out: Stdout, n: Int) -> Int {
+    let mut log = "start"
+    defer out.print("risky: {log}")
+    log = "middle"
+    if n == 0 {
+        panic("zero")
+    }
+    log = "end"
+    10 / n
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{early(out, 2)} {early(out, 0)}")
+    out.print("{chain(out, "4")} {chain(out, "x")}")
+    // nested defers run in reverse
+    {
+        defer out.print("first")
+        defer {
+            out.print("second")
+        }
+        let x = 1
+        defer out.print("third x={x}")
+    }
+    // loops: each iteration, and break / continue
+    for i in 0..<4 {
+        defer out.print("iter {i} done")
+        if i == 1 {
+            continue
+        }
+        if i == 2 {
+            break
+        }
+        out.print("iter {i} body")
+    }
+    out.print("{catch(|| risky(out, 0))} {catch(|| risky(out, 5))}")
+    // a later let does not shadow what the defer sees
+    {
+        let y = "outer"
+        defer out.print("y={y}")
+        let y = "inner"
+        out.print("y now {y}")
+    }
+    let clock = root.clock
+    // the task says when its defer is in place, so the deadline cannot
+    // pass before it starts
+    let started: Chan[Int] = channel(1)
+    let r = group g until clock.after(50) {
+        g.go(|| {
+            defer out.print("cancelled task cleaned up")
+            started.send(1)
+            clock.sleep(5000)
+            1
+        })
+        started.recv()
+    }
+    out.print("{r}")
+}

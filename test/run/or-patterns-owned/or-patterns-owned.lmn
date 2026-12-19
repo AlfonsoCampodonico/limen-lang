@@ -1,0 +1,19 @@
+enum Node {
+    Leaf(Str),
+    Pair(Str, List[Str]),
+    Many(List[Str], Str),
+}
+
+fn label(n: Node) -> Str {
+    match n {
+        Leaf(s) | Pair(s, _) | Many(_, s) if s.len() > 1 => "long {s}",
+        Pair(_, xs) | Many(xs, _) => "list {xs}",
+        Leaf(s) => "short {s}",
+    }
+}
+
+fn main(root: Root) {
+    for n in [Leaf("a"), Leaf("abc"), Pair("p", ["x"]), Pair("pq", []), Many(["m", "n"], "z"), Many([], "zz")] {
+        root.stdout.print(label(n))
+    }
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fs-rw-flag.lmn",
+  "grants": ["fs=@FIXTURE@"],
+  "args": [],
+  "stdout": "false true\n",
+  "stderr": "",
+  "exit": 0
+}

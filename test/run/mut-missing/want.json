@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "mut-missing.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0213",
+  "says": "`bump` changes its parameter `n`, so the argument must be written with `mut`"
+}

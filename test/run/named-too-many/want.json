@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "named-too-many.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0107", "E0122"]
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "methods-on-builtins-not-imported.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["strs"],
+  "codes": ["E0105"]
+}

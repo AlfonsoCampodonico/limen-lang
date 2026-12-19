@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "every-iface-missing.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0213",
+  "says": "`count` changes its parameter `n`, so the argument must be written with `mut`"
+}

@@ -1,0 +1,7 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let c: Chan[Int] = channel(1)
+    let r: List[Int] = group g until c.recv() {
+        g.go(|| 1)
+    }
+}

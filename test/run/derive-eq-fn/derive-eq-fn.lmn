@@ -1,0 +1,5 @@
+@derive(eq)
+struct A {
+    f: fn() -> Int,
+}
+fn main() {}

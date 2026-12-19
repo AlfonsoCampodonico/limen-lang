@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "derive-default-generic.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Box { items: [], n: 0 } Fast\n",
+  "stderr": "",
+  "exit": 0
+}

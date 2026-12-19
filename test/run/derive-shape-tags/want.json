@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "derive-shape-tags.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "full-name [\"table.width=20\"] None Some(\"20\") None\nsecret [\"table.skip\", \"audit\"] Some(\"\") None None\nage [] None None None\n",
+  "stderr": "",
+  "exit": 0
+}

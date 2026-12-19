@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "kube-exec-fail.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:35863", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "exec=sh", "fs=@FIXTURE@"],
+  "args": ["@FIXTURE@"],
+  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "35863"},
+  "stdout": "Err(Failed(\"kube: the exec plugin `sh` exited with 3: error: no credentials\"))\nErr(Failed(\"kube: the exec plugin `sh` exited with 1\"))\nErr(Failed(\"kube: the exec plugin `sh` exited with 4: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...\"))\nErr(Denied(\"kube: the exec plugin `sh`: exec: `sh` is not granted\"))\nruns 0\nFailed(\"kube: the exec plugin `sh` exited with 2: error: the session has expired\")\nruns 2\n",
+  "stderr": "",
+  "exit": 0
+}

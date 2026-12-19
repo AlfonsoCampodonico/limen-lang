@@ -1,0 +1,4 @@
+fn main() {
+    let m: Map[Int, Int] = map()
+    let xs = [m].sort()
+}

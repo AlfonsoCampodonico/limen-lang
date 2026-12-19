@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-on-fn.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0126",
+  "says": "`@derive` goes on a struct or an enum"
+}

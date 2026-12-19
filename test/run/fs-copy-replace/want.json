@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fs-copy-replace.lmn",
+  "grants": ["fs=@FIXTURE@"],
+  "args": [],
+  "stdout": "Ok(()) Ok(\"new\")\nErr(Failed(\"fs: `missing` does not exist\")) Ok(\"kept\") Ok(()) Ok(\"kept\")\nOk([\"dst.txt\", \"src.txt\"])\n",
+  "stderr": "",
+  "exit": 0
+}

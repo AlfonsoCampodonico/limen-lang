@@ -1,0 +1,28 @@
+fn risky(n: Int) -> Int {
+    if n == 3 {
+        panic("three is bad")
+    }
+    [10, 20][n]
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{catch(|| risky(0))} {catch(|| risky(3))} {catch(|| risky(5))}")
+    out.print("{catch(|| 10 / (2 - 2))}")
+    // a panicking task ends only itself; the group passes the panic on
+    let r = catch(|| group g {
+        for n in [0, 3, 1] {
+            g.go(|| risky(n))
+        }
+    })
+    out.print("{r}")
+    let ok = group g {
+        for n in [0, 1] {
+            g.go(|| catch(|| risky(n + 2)) ?? -1)
+        }
+    }
+    out.print("{ok}")
+    // nested boundaries: the inner one handles its own panic
+    let nested = catch(|| (catch(|| risky(3)) ?? 7) + risky(1))
+    out.print("{nested}")
+}

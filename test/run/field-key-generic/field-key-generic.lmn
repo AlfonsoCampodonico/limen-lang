@@ -1,0 +1,18 @@
+use json
+
+struct Tagged[T] {
+    @key("the-value") the_value: T,
+    @key("tag-name") tag_name: Str,
+}
+
+fn main(root: Root) {
+    let a = Tagged { the_value: 1, tag_name: "n" }
+    let b = Tagged { the_value: [true], tag_name: "l" }
+    root.stdout.print(json.encode(a))
+    root.stdout.print(json.encode(b))
+    let ra: Result[Tagged[Int], Str] = json.decode(json.encode(a))
+    let rb: Result[Tagged[List[Bool]], Str] = json.decode(json.encode(b))
+    root.stdout.print("{ra == Ok(a)} {rb == Ok(b)}")
+    let bad: Result[Tagged[Int], Str] = json.decode("\{\"the-value\": \"x\", \"tag-name\": \"t\"\}")
+    root.stdout.print("{bad}")
+}

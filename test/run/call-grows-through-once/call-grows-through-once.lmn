@@ -1,0 +1,9 @@
+fn a[T](x: T, n: Int) -> Int {
+    if n == 0 { 0 } else { b([x], n - 1) }
+}
+
+fn b[U](y: U, n: Int) -> Int {
+    a(y, n)
+}
+
+fn main() {}

@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "error-quiet-not-error.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0111"]
+}

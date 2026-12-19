@@ -1,0 +1,19 @@
+interface Container[T] {
+    fn get(self, i: Int) -> Option[T]
+}
+
+struct Blob {
+    n: Int,
+}
+
+fn get(self: Blob, i: Int) -> Option[Str] {
+    None
+}
+
+fn first[C: Container[T], T](c: C) -> Option[T] {
+    c.get(0)
+}
+
+fn main() {
+    let n: Option[Int] = first(Blob { n: 1 })
+}

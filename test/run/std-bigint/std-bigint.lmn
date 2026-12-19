@@ -1,0 +1,67 @@
+use bigint
+
+fn b(s: Str) -> bigint.BigInt {
+    match bigint.parse(s) {
+        Ok(x) => x,
+        Err(e) => panic(e),
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    // known values
+    let mut f = bigint.one()
+    for i in 1..<31 {
+        f = f.mul(bigint.from_int(i))
+    }
+    out.print("30! = {f.to_str()}")
+    out.print("2^200 = {bigint.from_int(2).pow(200).to_str()}")
+    out.print("(-3)^101 = {bigint.from_int(-3).pow(101).to_str()}")
+    let mut fa = bigint.zero()
+    let mut fb = bigint.one()
+    for i in 0..<300 {
+        let next = fa.add(fb)
+        fa = fb
+        fb = next
+    }
+    out.print("fib(300) = {fa.to_str()}")
+    let a = b("123456789012345678901234567890")
+    let c = b("-987654321098765432109876543210987654321")
+    out.print("{a.add(c).to_str()} {a.sub(c).to_str()} {a.mul(c).to_str()}")
+    let (q, r) = c.div_rem(a)
+    out.print("{q.to_str()} {r.to_str()} {a.div(c).to_str()} {a.rem(c).to_str()}")
+    // the rounding of Int: toward zero, the remainder with the dividend's sign
+    for (x, y) in [(7, 2), (-7, 2), (7, -2), (-7, -2)] {
+        let (q, r) = bigint.from_int(x).div_rem(bigint.from_int(y))
+        out.print("{x} / {y} = {q.to_str()} rem {r.to_str()} ({x / y} rem {x % y})")
+    }
+    let big = b("-70000000000000000000000000000000000000000")
+    let (q2, r2) = big.div_rem(b("20000000000000000000000000000000000000001"))
+    out.print("{q2.to_str()} rem {r2.to_str()}")
+    // a guessed digit one too high, put back (Knuth's step D6)
+    let (q3, r3) = b("999999999000000000000000000000000000").div_rem(b("999999999000000001"))
+    out.print("{q3.to_str()} rem {r3.to_str()}")
+    let (q4, r4) = b("4000000000000000000000000002000000000000000000").div_rem(b("2000000000000000000000000003"))
+    out.print("{q4.to_str()} rem {r4.to_str()}")
+    out.print("10^40 / 10^20 = {bigint.pow10(40).div(bigint.pow10(20)).to_str()}, 10^0 = {bigint.pow10(0).to_str()}, 10^9 = {bigint.pow10(9).to_str()}")
+    // Int and back: out of range is refused, not wrapped
+    let lowest = -9223372036854775807 - 1
+    out.print("{bigint.from_int(lowest).to_str()} {bigint.from_int(lowest).to_int()} {bigint.from_int(9223372036854775807).to_int()}")
+    out.print("{b("9223372036854775808").to_int()} {b("-9223372036854775809").to_int()} {b("-9223372036854775808").to_int()} {b("1000000000000000000000000000").to_int()} {b("0").to_int()}")
+    out.print("{bigint.from_int(9223372036854775807).add(bigint.one()).to_str()} {bigint.from_int(lowest).neg().to_str()} {bigint.from_int(lowest).abs().mul(bigint.from_int(lowest)).to_str()}")
+    // reading
+    for s in ["0", "-0", "+17", "000123", "-000", "1000000000", "999999999", "", "-", "+", "12a", " 1", "1 ", "1_000", "1.0", "1e3", "--1", "0x10"] {
+        out.print("{s}: {bigint.parse(s).map(|x| x.to_str())}")
+    }
+    // one representation: equality, order and hashing go by value
+    out.print("{b("-0") == bigint.zero()} {b("0007") == bigint.from_int(7)} {a.sub(a) == bigint.zero()} {a.sub(a).is_zero()} {a.neg().neg() == a}")
+    let sorted = [b("5"), b("-3"), b("100000000000000000000"), b("-100000000000000000000"), b("0"), b("-4"), b("99999999999999999999"), b("-100000000000000000001"), b("1000000000"), b("999999999"), b("-1000000000")].sort()
+    out.print("{sorted.map(|x| x.to_str())}")
+    out.print("{a < c} {c < a} {a.cmp(c)} {c.cmp(a)} {a.cmp(a)} {[a, c].max().map(|x| x.to_str())}")
+    let mut seen: Map[bigint.BigInt, Str] = map()
+    seen[b("100000000000000000000")] = "first"
+    seen[bigint.pow10(20)] = "second"
+    seen[bigint.pow10(20).neg()] = "third"
+    out.print("{seen.len()} {seen.get(bigint.pow10(10).mul(bigint.pow10(10)))} {seen.get(bigint.zero().sub(bigint.pow10(20)))}")
+    out.print("{a.sign()} {c.sign()} {bigint.zero().sign()} {c.is_negative()} {c.abs().to_str()} {a.to_float()} {c.to_float()} {bigint.zero().to_float()}")
+}

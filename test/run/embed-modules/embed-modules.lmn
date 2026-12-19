@@ -1,0 +1,16 @@
+use auth
+
+interface Greeter {
+    fn greet(self) -> Str
+}
+
+struct Admin {
+    auth.User,
+    level: Int,
+}
+
+fn main(root: Root) {
+    let a = Admin { User: auth.User { name: "x" }, level: 1 }
+    let g: dyn Greeter = a
+    root.stdout.print("{a.greet()} {g.greet()} {a.User.name} {a.name}")
+}

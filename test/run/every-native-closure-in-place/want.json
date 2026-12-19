@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "every-native-closure-in-place.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "100000\n",
+  "stderr": "",
+  "exit": 0
+}

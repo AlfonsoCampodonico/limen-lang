@@ -1,0 +1,9 @@
+use strs
+
+fn shout(self: Str) -> Str {
+    self + "?"
+}
+
+fn main(root: Root) {
+    root.stdout.print("{"a".shout()} {strs.yell("b")}")
+}

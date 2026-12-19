@@ -1,0 +1,21 @@
+fn f(xs: List[Int]) -> Result[Int, Str] {
+    for x in xs {
+        defer {
+            if x > 1 {
+                break
+            }
+        }
+        defer {
+            for y in xs {
+                if y > 2 {
+                    break
+                }
+            }
+        }
+    }
+    defer return Err("no")
+    defer {
+        let n = "3".parse_int()?
+    }
+    Ok(1)
+}

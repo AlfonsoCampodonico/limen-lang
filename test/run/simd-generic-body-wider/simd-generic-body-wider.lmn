@@ -1,0 +1,7 @@
+fn f[N](v: Simd[Int8, N]) -> Simd[Int8, N] {
+    let w: Simd[Int, N] = splat(0)
+    v
+}
+
+fn main(root: Root) {
+}

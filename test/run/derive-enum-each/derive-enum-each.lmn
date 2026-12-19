@@ -1,0 +1,6 @@
+@derive(ord, hash)
+enum F {
+    P(Map[Str, Int]),
+    Q(Float),
+}
+fn main() {}

@@ -34,7 +34,7 @@ out=$(mktemp -d "$root/_build/wasmcheck.XXXXXX")
 trap 'rm -rf "$out"' EXIT
 
 book=${LIMEN_BOOK:-../limen-book}/examples
-files=$({ git ls-files '*.lmn'; ls selfhost/*.lmn; find selfhost/tests/load selfhost/tests/check selfhost/tests/ir selfhost/tests/c -name '*.lmn'; } | sort -u)
+files=$({ git ls-files '*.lmn' | grep -v '^test/run/'; ls selfhost/*.lmn; find selfhost/tests/load selfhost/tests/check selfhost/tests/ir selfhost/tests/c -name '*.lmn'; } | sort -u)
 programs=$(echo "$files" | grep -v '^selfhost/tests/load/' | grep -v '^selfhost/tests/check/' | grep -v '^selfhost/tests/ir/' | grep -v '^selfhost/tests/c/')
 c_cases=$(echo "$files" | grep '^selfhost/tests/c/')
 cases=$(printf '%s\n' $programs $c_cases $(ls selfhost/tests/*.lmn) | sort -u)

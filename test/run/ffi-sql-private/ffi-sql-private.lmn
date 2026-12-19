@@ -1,0 +1,5 @@
+use sql
+
+fn main() {
+    let x = sql.sqlite3_errstr(1)
+}

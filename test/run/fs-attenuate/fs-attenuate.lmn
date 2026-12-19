@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let sub = root.fs.under("sub").read_only()
+    out.print("{sub.read("b.txt")} {sub.exists("../a.txt")} {sub.write("x", "y").is_err()}")
+}

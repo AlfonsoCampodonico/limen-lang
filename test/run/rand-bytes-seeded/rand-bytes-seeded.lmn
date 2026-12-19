@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let r = root.rand
+    out.print("{r.bytes(10)} {r.bytes(0)} {r.int(0, 1000)} {r.bytes(3)}")
+}

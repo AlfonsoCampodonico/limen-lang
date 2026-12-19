@@ -1,0 +1,34 @@
+use coll
+
+type Strs = coll.Container[Str]
+type Pair = (Int, Int)
+
+fn total[C: coll.Ints](c: C) -> Int {
+    c.len()
+}
+
+fn firsts[C: Strs](c: C) -> Str {
+    c.get(0) ?? "-"
+}
+
+fn pairs[C: coll.Container[Pair]](c: C) -> Int {
+    c.len()
+}
+
+fn main(root: Root) {
+    let s: coll.Sorted[Int] = coll.Sorted { items: [1] }
+    let d: dyn coll.Container[Str] = Wrap { xs: ["q"] }
+    root.stdout.print("{coll.last([1, 2])} {total([1])} {firsts(["z"])} {pairs([(1, 2)])} {s.items} {d.get(0)}")
+}
+
+struct Wrap {
+    xs: List[Str],
+}
+
+fn get(self: Wrap, i: Int) -> Option[Str] {
+    self.xs.get(i)
+}
+
+fn len(self: Wrap) -> Int {
+    self.xs.len()
+}

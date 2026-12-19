@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "json-to-value-deep.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "true\nOk(599)\n",
+  "stderr": "",
+  "exit": 0
+}

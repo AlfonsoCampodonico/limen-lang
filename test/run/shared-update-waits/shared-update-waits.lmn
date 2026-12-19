@@ -1,0 +1,16 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let ch: Chan[Int] = channel(1)
+    let s = shared(0)
+    let t = shared(1)
+    s.update(|n| {
+        ch.send(n)
+        root.clock.sleep(1)
+        let k = t.get()
+        let r = group g {
+            g.go(|| 1)
+        }
+        n + k
+    })
+    let ok = s.update(|n| n + 1)
+}

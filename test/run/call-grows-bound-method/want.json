@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "call-grows-bound-method.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0118",
+  "says": "`Box.walk` calls itself with type arguments that grow: it calls `go` with `W` = `Box[Box[T]]`, which calls `Box.walk` again"
+}

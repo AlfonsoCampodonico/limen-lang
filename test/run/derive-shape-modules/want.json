@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "derive-shape-modules.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["models", "lib"],
+  "stdout": "4 0 Win\n",
+  "stderr": "",
+  "exit": 0
+}

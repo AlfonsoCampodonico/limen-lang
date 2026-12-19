@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "or-patterns.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "round 1.0\nround 2.0\nsquare\nother\nother\nsmall\nsmall\n?\nbig 200\nbig 300\n?\n3\n",
+  "stderr": "",
+  "exit": 0
+}

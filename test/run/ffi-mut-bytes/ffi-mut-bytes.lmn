@@ -1,0 +1,20 @@
+foreign "c" {
+    fn memset(mut b: Bytes, c: Int32, n: Int) -> Handle
+    fn snprintf(mut b: Bytes, n: Int, f: Str, ..., x: Int) -> Int32
+    blocking fn memcpy(mut dst: Bytes, src: Bytes, n: Int) -> Handle
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let c = root.foreign
+    let mut b = bytes_of(0, 6)
+    let keep = b
+    memset(c, mut b, 65, 3)
+    out.print("{b} {keep}")
+    let mut t = bytes_of(0, 16)
+    let n = snprintf(c, mut t, 16, "n=%lld", 42)
+    out.print("{n} {t.slice(0, n.to_int()).to_str()}")
+    let mut d = bytes_of(9, 4)
+    memcpy(c, mut d, bytes([1, 2, 3, 4]), 3)
+    out.print("{d}")
+}

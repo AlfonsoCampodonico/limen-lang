@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-nested-collection-keys.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "true\ntrue\ntrue\n",
+  "stderr": "",
+  "exit": 0
+}

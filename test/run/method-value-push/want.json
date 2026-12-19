@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "method-value-push.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0103"]
+}

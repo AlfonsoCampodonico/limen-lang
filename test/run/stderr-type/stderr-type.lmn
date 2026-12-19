@@ -1,0 +1,7 @@
+fn warn(err: Stderr, m: Str) {
+    err.print(m)
+}
+
+fn main(root: Root) {
+    warn(root.stderr, "x")
+}

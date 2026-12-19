@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "convert-not-own-module.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["lib"],
+  "codes": ["E0402", "E0129"]
+}

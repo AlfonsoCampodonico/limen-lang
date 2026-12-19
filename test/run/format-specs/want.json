@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "format-specs.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[3.14] [    42] [42    ] [  42  ] [**ab**] [2a] [FF] [00101010] [52]\n[-1,234,567.89] [1_234_567] [+42] [-0042] [45.7%] [ffffffffffffffff] [11001000] [2.500] [ true]\n",
+  "stderr": "",
+  "exit": 0
+}

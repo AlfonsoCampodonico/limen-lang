@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-eq-fn.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0132",
+  "says": "`@derive(eq)` on `A`: field `f` cannot be compared"
+}

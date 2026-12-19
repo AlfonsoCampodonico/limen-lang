@@ -1,0 +1,19 @@
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let r = root.rand
+    let xs = [r.int(1, 7), r.int(1, 7), r.int(1, 7), r.int(-5, -4), r.int(0, 1000000)]
+    out.print("{xs} {r.float() < 1.0}")
+    out.print("{root.args()} {root.env.get("LIMEN_TEST_VISIBLE")} {root.env.get("LIMEN_TEST_HIDDEN")}")
+    let fs = root.fs
+    fs.make_dir("d")?
+    fs.write("d/a.txt", "a")?
+    fs.append("d/a.txt", "b")?
+    fs.append("d/new.txt", "n")?
+    out.print("{fs.list("d")?} {fs.read("d/a.txt")?} {fs.is_dir("d")} {fs.is_dir("d/a.txt")}")
+    out.print("{fs.make_dir("d").is_err()} {fs.remove("d").is_err()} {fs.remove("").is_err()} {fs.list("d/a.txt").is_err()}")
+    fs.remove("d/a.txt")?
+    fs.remove("d/new.txt")?
+    fs.remove("d")?
+    out.print("{fs.exists("d")} {fs.read_only().append("x", "y")} {fs.remove("../x")}")
+    Ok(())
+}

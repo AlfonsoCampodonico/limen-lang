@@ -1,0 +1,19 @@
+struct G {
+    name: Str,
+}
+
+fn greet(self: G, word: Str = "hello", times: Int = 1) -> Str {
+    "{word} {self.name} {times}"
+}
+
+fn join(xs: List[Str], sep: Str = ", ", last: Option[Str] = None) -> Str {
+    xs.join(sep) + (last ?? "")
+}
+
+fn main(root: Root) {
+    let g = G { name: "Ada" }
+    root.stdout.print(g.greet())
+    root.stdout.print(g.greet(times: 2))
+    root.stdout.print(join(["a", "b"]))
+    root.stdout.print(join(["a", "b"], last: Some("!")))
+}

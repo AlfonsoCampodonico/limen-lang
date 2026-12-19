@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "private-field-promoted.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["queue"],
+  "codes": ["E0402"]
+}

@@ -1,0 +1,11 @@
+use json
+
+fn main(root: Root) {
+    let out = root.stdout
+    let big = 9007199254740993
+    let s = json.stringify(json.Obj([json.field("id", json.Int(big)), json.field("x", json.Num(1.5))]))
+    out.print(s)
+    let v = json.parse(s) ?? json.Null
+    out.print("{v.get("id").map(|x| x.as_int())} {v.get("id").map(|x| x.as_num())} {json.stringify(v) == s}")
+    out.print("{json.parse("[1, -0, 1.0, 1e2, 9223372036854775807, 9223372036854775808, -9223372036854775808]")}")
+}

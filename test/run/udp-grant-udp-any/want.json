@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "udp-grant-udp-any.lmn",
+  "grants": ["net=*/udp", "listen=*/udp"],
+  "args": [],
+  "stdout": "net: 127.0.0.1:1 is not granted; yes\nlisten: 127.0.0.1:0 is not granted; yes\nnet: 127.0.0.1:1 is not granted; yes\nnet: 127.0.0.1:1/udp is not granted; net: 127.0.0.1:1 is not granted\n",
+  "stderr": "",
+  "exit": 0
+}

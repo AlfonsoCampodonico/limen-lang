@@ -1,0 +1,30 @@
+use sql
+
+fn main(root: Root) {
+    let out = root.stdout
+    match sql.memory() {
+        Ok(db) => {
+            out.print("{db.exec(sql"CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT UNIQUE)")}")
+            out.print("{db.exec(sql.raw("INSERT INTO t (name) VALUES (?)", [sql.Text("a")]))}")
+            out.print("{db.exec(sql.raw("INSERT INTO t (name) VALUES (?)", [sql.Text("a")]))}")
+            out.print("{db.exec(sql"SELEC 1")}")
+            out.print("{db.query(sql"SELECT * FROM nowhere")}")
+            out.print("{db.query(sql"SELECT ?")}")
+            out.print("{db.query(sql.raw("SELECT ?", [sql.Int(1), sql.Int(2)]))}")
+            out.print("{db.exec(sql.raw("INSERT INTO t (name) VALUES (?); DELETE FROM t", [sql.Text("b")]))}")
+            out.print("{db.exec(sql.raw("  ", [sql.Int(1)]))}")
+            out.print("{db.exec(sql"ATTACH DATABASE '/tmp/limen-sql-attach.db' AS other")}")
+            out.print("{db.exec(sql"VACUUM INTO '/tmp/limen-sql-vacuum.db'")}")
+            match db.query(sql"SELECT name FROM t") {
+                Ok(rows) => {
+                    out.print("{rows}")
+                    out.print("{catch(|| rows[0].int("name"))}")
+                    out.print("{catch(|| rows[0].text("nope"))}")
+                },
+                Err(e) => out.print("{e}"),
+            }
+            out.print("{db.close()}")
+        },
+        Err(e) => out.print("{e}"),
+    }
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "group-until-not-chan.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201"]
+}

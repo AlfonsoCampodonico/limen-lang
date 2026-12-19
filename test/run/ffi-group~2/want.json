@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "ffi-group.lmn",
+  "grants": ["foreign=c"],
+  "args": [],
+  "stdout": "[0, 2, 4, 6, 8, 10, 12, 14]\n",
+  "stderr": "",
+  "exit": 0
+}

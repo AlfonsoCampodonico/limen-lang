@@ -1,0 +1,18 @@
+struct Holds[T] {
+    c: T,
+}
+
+fn message[T](self: Holds[T]) -> Str {
+    "h"
+}
+
+fn get(c: Clock) -> Result[Int, Holds[Clock]] {
+    Err(Holds { c: c })
+}
+
+fn f(c: Clock) -> Result[Int, dyn Error] {
+    let x = get(c)?
+    Ok(x)
+}
+
+fn main() {}

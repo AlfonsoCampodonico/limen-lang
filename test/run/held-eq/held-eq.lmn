@@ -1,0 +1,17 @@
+struct Client { net: Net, name: Str }
+struct App { client: Client, out: Stdout, count: Int }
+enum Sink { ToOut(Stdout), Nowhere }
+struct Node { val: Int, next: Option[Node], log: Stdout }
+struct Box[T] { item: T }
+interface Named {
+    fn label(self) -> Str
+}
+fn label(self: App) -> Str {
+    self.client.name
+}
+
+fn same(a: Client, b: Client) -> Bool {
+    a == b
+}
+
+fn main(root: Root) {}

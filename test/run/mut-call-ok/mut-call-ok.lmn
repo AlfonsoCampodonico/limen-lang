@@ -1,0 +1,29 @@
+struct Buf {
+    items: List[Int],
+}
+
+fn add(mut self: Buf, x: Int) {
+    self.items.push(x)
+}
+
+fn bump(mut n: Int) {
+    n = n + 1
+}
+
+fn plain(n: Int) -> Int {
+    n
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut k = 0
+    bump(mut k)
+    let mut b = Buf { items: [1] }
+    b.add(1)
+    let mut bs = [b]
+    bs[0].add(2)
+    bump(mut bs[0].items[0])
+    let mut m = map([("a", b)])
+    m["a"].add(3)
+    bump(mut m["a"].items[0])
+}

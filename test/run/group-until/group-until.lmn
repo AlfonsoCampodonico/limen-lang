@@ -1,0 +1,84 @@
+fn stuck(c: Chan[Int]) -> Int {
+    c.recv() ?? -1
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let clock = root.clock
+    let start = clock.now_ms()
+    let never: Chan[Int] = channel(1)
+    let full: Chan[Str] = channel(1)
+    full.send("x")
+    let r = group g until clock.after(100) {
+        g.go(|| 1)
+        g.go(|| stuck(never))
+        g.go(|| {
+            clock.sleep(10000)
+            2
+        })
+        g.go(|| {
+            let mut words = ["a", "b"]
+            words.push("c")
+            let r = catch(|| stuck(never))
+            words.len() + r.is_ok().to_str().len()
+        })
+        g.go(|| {
+            full.send("y {start}")
+            3
+        })
+        g.go(|| {
+            select {
+                full.send("z {start}") => 4,
+                v = never.recv() => 5,
+            }
+        })
+        g.go(|| {
+            let inner = group h {
+                h.go(|| stuck(never))
+                h.go(|| 6)
+            }
+            inner.len()
+        })
+        // computing without waiting: stopped at a checkpoint (a loop's next
+        // round), so it has no result either. The loop would run for 5 s,
+        // so only a missed cancellation, not a deadline seen late under
+        // load, gives it one (and makes the elapsed time below false)
+        g.go(|| {
+            let mut i = 0
+            while clock.now_ms() - start < 5000 {
+                i = i + 1
+            }
+            7
+        })
+    }
+    out.print("{r}")
+    let el = clock.now_ms() - start
+    out.print("{el < 2000}")
+    // a deadline already passed: no task runs
+    let z = group g until clock.after(0) {
+        g.go(|| {
+            out.print("ran")
+            1
+        })
+    }
+    out.print("{z}")
+    // the deadline stops the body at its sleep: the late task is never started
+    let late = group g until clock.after(30) {
+        g.go(|| 1)
+        clock.sleep(100)
+        g.go(|| {
+            out.print("ran late")
+            2
+        })
+    }
+    out.print("{late}")
+    // a panic still passes on, after the stuck task is cancelled
+    let p = catch(|| group g until clock.after(50) {
+        g.go(|| stuck(never))
+        g.go(|| {
+            panic("boom")
+            1
+        })
+    })
+    out.print("{p}")
+}

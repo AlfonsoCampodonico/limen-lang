@@ -1,0 +1,69 @@
+use http
+
+fn handler(clock: Clock, r: http.Request, c: Conn) -> Result[(), IoError] {
+    match r.path {
+        "/lines" => {
+            http.write_head(c, 200, [])?
+            for piece in ["a\nb", "\nc\r\n", "", "d"] {
+                http.write_chunk(c, piece)?
+                clock.sleep(2)
+            }
+            http.end_body(c)
+        },
+        "/endless" => {
+            http.write_head(c, 200, [])?
+            let mut i = 0
+            while true {
+                http.write_chunk(c, "tick {i}\n")?
+                i = i + 1
+                clock.sleep(5)
+            }
+            Ok(())
+        },
+        "/sized" => http.write_response(c, http.text(200, "one\ntwo\n")),
+        _ => http.write_response(c, http.text(404, "nope\n")),
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let port = l.port()
+    let net = root.net
+    let out = root.stdout
+    let clock = root.clock
+    let _ = group g {
+        // one connection at a time, as the client makes them
+        g.go(|| {
+            let mut i = 0
+            while i < 4 {
+                match l.accept() {
+                    Ok(c) => {
+                        let _ = http.serve_stream(c, |r, c| handler(clock, r, c))
+                    },
+                    Err(_) => (),
+                }
+                i = i + 1
+            }
+        })
+        g.go(|| {
+            let base = "http://127.0.0.1:{port}"
+            for path in ["/lines", "/sized", "/missing"] {
+                let r = http.request_lines(net, "GET", base + path, [], "", |line| {
+                    out.print("{path}: [{line}]")
+                    true
+                })
+                match r {
+                    Ok(resp) => out.print("{path} -> {resp.status} [{resp.body.trim()}]"),
+                    Err(e) => out.print("{path} -> {e}"),
+                }
+            }
+            // a stream that never ends, read until the third line
+            let r = http.request_lines(net, "GET", base + "/endless", [], "", |line| {
+                out.print(line)
+                line != "tick 2"
+            })
+            out.print("stopped: {r.map(|resp| resp.status)}")
+        })
+    }
+    Ok(())
+}

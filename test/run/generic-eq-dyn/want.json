@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "generic-eq-dyn.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "values of type `dyn Named` cannot be compared"
+}

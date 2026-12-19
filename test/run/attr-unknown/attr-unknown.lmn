@@ -1,0 +1,3 @@
+@depracated("x")
+fn f() {}
+fn main() {}

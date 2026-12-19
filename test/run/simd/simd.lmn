@@ -1,0 +1,52 @@
+struct P {
+    v: Simd[Float32, 4],
+    n: Int,
+}
+
+fn scale(p: P, k: Float32) -> P {
+    P { v: p.v * k, n: p.n }
+}
+
+fn dot(a: Simd[Float32, 8], b: Simd[Float32, 8]) -> Float32 {
+    (a * b).sum()
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let a: Simd[Float32, 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    let b: Simd[Float32, 8] = splat(0.5)
+    out.print("{a + b} {a * 2.0} {dot(a, b)} {a[3]} {a.len()}")
+    let x: Simd[Int32, 4] = [7, -8, 2147483647, 0]
+    let y: Simd[Int32, 4] = [2, 3, 1, 5]
+    out.print("{x + y} {x / y} {x % y} {x << y} {x >> 1} {-x} {~x} {x & y} {x.min(y)} {x.max_lane()} {x.sum()}")
+    let m = x.gt(y)
+    out.print("{m} {m.any()} {m.all()} {m.count()} {m.choose(x, y)} {m.not()} {x == x} {x != y}")
+    let u: Simd[UInt8, 16] = splat(250)
+    out.print("{u + splat(10)} {(u * 3).to_array()}")
+    let arr: Array[Int, 2] = [5, 6]
+    let v = simd(arr)
+    out.print("{v}")
+    let big: Simd[UInt64, 2] = [(-1).to_uint64(), 3]
+    let ints: Simd[Int, 4] = [1, 2, 3, 4]
+    let f: Simd[Float, 4] = [1.0, 4.0, 9.0, 0.0 / 0.0]
+    out.print("{big + splat(1)} {big >> 63} {ints * ints} {f.sqrt()} {f == f} {f.eq(f)} {f.min(splat(2.0))} {-f}")
+    let mb: Simd[Bool, 4] = [true, false, true, true]
+    let nb: Simd[Bool, 4] = splat(true)
+    out.print("{mb & nb} {mb | mb.not()} {mb ^ nb} {mb.eq(nb)} {mb[1]} {mb.to_array()}")
+    let s: Simd[Int8, 64] = splat(100)
+    out.print("{(s + s).sum()} {(s * splat(3)).max_lane()} {s.len()}")
+    let p = P { v: [1.0, 2.0, 3.0, 4.0], n: 1 }
+    let q = scale(p, 0.5)
+    out.print("{q} {p == q} {q == scale(p, 0.5)}")
+    let mut vs: List[Simd[Int16, 8]] = []
+    for i in 0..<3 {
+        vs.push(splat(i.to_int16()))
+    }
+    let mut acc: Simd[Int16, 8] = splat(0)
+    for w in vs {
+        acc = acc + w * 1000
+    }
+    out.print("{vs.len()} {acc} {(acc, 1)} {Some(acc)}")
+    let k: Simd[UInt32, 4] = [1, 2, 3, 4]
+    out.print("{k << 31} {~k} {k.to_array()} {k.lt(splat(3))}")
+}

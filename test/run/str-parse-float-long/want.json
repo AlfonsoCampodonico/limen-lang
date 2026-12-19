@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "str-parse-float-long.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Some(1.44444444444444) Some(0.00144444444444444) None Some(inf)\n",
+  "stderr": "",
+  "exit": 0
+}

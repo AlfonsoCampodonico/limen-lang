@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "derive-show-dyn.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Point { x: 1, y: 2 }; Fast; Holder { it: 1 }\n",
+  "stderr": "",
+  "exit": 0
+}

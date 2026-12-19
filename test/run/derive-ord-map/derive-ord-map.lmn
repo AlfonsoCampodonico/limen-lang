@@ -1,0 +1,5 @@
+@derive(ord)
+struct A {
+    m: Map[Str, Int],
+}
+fn main() {}

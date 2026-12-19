@@ -1,0 +1,12 @@
+use shape
+
+pub fn count[T](x: T, s: shape.Of[T]) -> Int {
+    leaves((s.to)(x))
+}
+
+fn leaves(v: shape.Value) -> Int {
+    match v {
+        shape.Items(vs) | shape.Fields(vs) | shape.Variant(_, vs) => vs.map(leaves).sum(),
+        _ => 1,
+    }
+}

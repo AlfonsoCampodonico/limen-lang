@@ -1,0 +1,9 @@
+use protobuf
+
+fn f[T](x: T) -> Bytes {
+    protobuf.encode(x)
+}
+
+fn main() {
+    let _ = f(1)
+}

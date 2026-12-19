@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let b = bytes([1, 2])
+    out.print("{b[5]}")
+}

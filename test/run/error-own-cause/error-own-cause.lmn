@@ -1,0 +1,48 @@
+struct ParseError {
+    line: Int,
+}
+
+fn message(self: ParseError) -> Str {
+    "bad line {self.line}"
+}
+
+struct ConfigError {
+    file: Str,
+    why: ParseError,
+}
+
+fn message(self: ConfigError) -> Str {
+    "in {self.file}"
+}
+
+fn cause(self: ConfigError) -> Option[dyn Error] {
+    Some(self.why)
+}
+
+fn show_all[E: Error](e: E) -> Str {
+    let tail = match e.cause() {
+        Some(c) => " <- {c.message()}",
+        None => "",
+    }
+    e.message() + tail
+}
+
+fn load() -> Result[(), ConfigError] {
+    Err(ConfigError { file: "app.toml", why: ParseError { line: 2 } })
+}
+
+fn run() -> Result[(), dyn Error] {
+    load()?
+    Ok(())
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(show_all(ConfigError { file: "a", why: ParseError { line: 1 } }))
+    out.print(show_all(ParseError { line: 9 }))
+    out.print(show_all("text"))
+    match run() {
+        Err(e) => out.print("{e.message()}; {e.cause().map(|c| c.message()) ?? "-"}"),
+        Ok(_) => out.print("ok"),
+    }
+}

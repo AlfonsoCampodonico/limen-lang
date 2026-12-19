@@ -1,0 +1,8 @@
+fn f(p: (Bool, Bool)) -> Int {
+    match p {
+        (true, _) => 1,
+        (false, true) => 2,
+    }
+}
+
+fn main() {}

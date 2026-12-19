@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fs-dotdot.lmn",
+  "grants": ["fs=@FIXTURE@:ro"],
+  "args": [],
+  "stdout": "Err(Denied(\"fs: path escapes the granted directory\"))\n",
+  "stderr": "",
+  "exit": 0
+}

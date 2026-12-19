@@ -1,0 +1,14 @@
+use hex
+use protobuf
+
+struct R {
+    @field(1) s: List[Str],
+    @field(2) b: List[Bytes],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(hex.encode(protobuf.encode(R { s: ["a", ""], b: [bytes([7])] })))
+    let back: Result[R, Str] = protobuf.decode(protobuf.encode(R { s: ["a", ""], b: [bytes([7])] }))
+    out.print("{back == Ok(R { s: ["a", ""], b: [bytes([7])] })}")
+}

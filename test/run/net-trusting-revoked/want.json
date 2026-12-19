@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "net-trusting-revoked.lmn",
+  "grants": ["net=127.0.0.1", "net=localhost", "listen=127.0.0.1:0", "fs=@TEST@/tls:ro"],
+  "args": [],
+  "stdout": "\nOk(\"kube.\")\nErr(Failed(\"connection is closed\"))\nDenied(\"net: revoked\")\nDenied(\"net: revoked\")\nDenied(\"net: revoked\")\ntrue\n",
+  "stderr": "",
+  "exit": 0
+}

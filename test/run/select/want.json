@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "select.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "nums done; words done; total 15 letters 3\nnothing ready | sent to c | sent to d | d Some(10)\nafter close: Some(7)\nErr(\"every arm of this `select` is turned off by its guard\")\n",
+  "stderr": "",
+  "exit": 0
+}

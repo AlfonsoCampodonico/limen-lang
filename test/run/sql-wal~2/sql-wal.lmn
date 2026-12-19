@@ -1,0 +1,47 @@
+use sql
+
+fn count(db: sql.Db) -> Int {
+    match db.query(sql"SELECT COUNT(*) AS n FROM t") {
+        Ok(rows) => rows[0].int("n") ?? -1,
+        Err(_) => -1,
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let fs = root.fs
+    for f in ["wal.db", "wal.db-wal", "wal.db-shm"] {
+        fs.remove(f)
+    }
+    let a = sql.open(fs, "wal.db")?
+    a.exec(sql"PRAGMA journal_mode = WAL")?
+    a.exec(sql"PRAGMA wal_autocheckpoint = 0")?
+    a.exec(sql"CREATE TABLE t (x)")?
+    a.exec(sql"CREATE TABLE big (b BLOB)")?
+    // more frames than the -shm's first 32 KB region indexes (4062)
+    a.exec(sql"INSERT INTO big SELECT zeroblob(3000) FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 4200) SELECT x FROM c)")?
+    a.exec(sql"INSERT INTO t VALUES (1)")?
+    let mode = a.query(sql"PRAGMA journal_mode")?[0].text("journal_mode") ?? "?"
+    let b = sql.open(fs, "wal.db")?
+    let blobs = b.query(sql"SELECT COUNT(*) AS n FROM big")?[0].int("n") ?? -1
+    // a reads from a snapshot while b writes: rollback mode would make b wait out the busy timeout
+    a.exec(sql"BEGIN")?
+    let before = count(a)
+    let wrote = b.exec(sql.raw("INSERT INTO t VALUES (?)", [sql.Int(2)]))
+    let during = count(a)
+    a.exec(sql"COMMIT")?
+    let after = count(a)
+    let ro = sql.open(fs.read_only(), "wal.db")?
+    out.print("{mode} {fs.exists("wal.db-wal")} {fs.exists("wal.db-shm")} {blobs} {before} {wrote} {during} {after} {count(ro)}")
+    ro.close()?
+    b.close()?
+    a.close()?
+    out.print("{fs.exists("wal.db-wal")} {fs.exists("wal.db-shm")}")
+    let cold = sql.open(fs.read_only(), "wal.db")?
+    out.print("{count(cold)}")
+    cold.close()?
+    for f in ["wal.db", "wal.db-wal", "wal.db-shm"] {
+        fs.remove(f)
+    }
+    Ok(())
+}

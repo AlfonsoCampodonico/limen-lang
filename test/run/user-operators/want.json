@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "user-operators.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "V { x: 6, y: 6 } true false false true false true false\ntrue false true false\nl\nr\nl\nr\ntrue true\n1208925819614262670830252 -1099511627776\n-0.99\n",
+  "stderr": "",
+  "exit": 0
+}

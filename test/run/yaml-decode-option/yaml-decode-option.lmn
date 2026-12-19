@@ -1,0 +1,15 @@
+use yaml
+
+struct Item {
+    name: Str,
+    note: Option[Str],
+    count: Option[Int],
+    tags: Option[List[Str]],
+}
+
+fn main(root: Root) {
+    for s in ["name: a\n", "name: b\nnote: null\ncount: ~\ntags:\n", "name: c\nnote: hi\ncount: 3\ntags: [x, y]\n", "note: hi\n", "name: d\ncount: x\n"] {
+        let r: Result[Item, Str] = yaml.decode(s)
+        root.stdout.print("{r}")
+    }
+}

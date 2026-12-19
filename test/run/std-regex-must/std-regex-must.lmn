@@ -1,0 +1,6 @@
+use regex
+
+fn main(root: Root) {
+    let r = regex.must("(a")
+    root.stdout.print("{r.matches("a")}")
+}

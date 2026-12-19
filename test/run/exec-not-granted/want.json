@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "exec-not-granted.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Err(Denied(\"exec: `sh` is not granted\"))\n",
+  "stderr": "",
+  "exit": 0
+}

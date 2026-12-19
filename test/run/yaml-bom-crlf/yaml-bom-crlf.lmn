@@ -1,0 +1,11 @@
+use yaml
+
+fn main(root: Root) {
+    let crlf = yaml.events_text("\u{feff}a: 1\r\nb:\r\n  - x\r\n  - \"y\r\n    z\"\r\n  - |\r\n    l1\r\n    l2\r\n")
+    let lf = yaml.events_text("a: 1\nb:\n  - x\n  - \"y\n    z\"\n  - |\n    l1\n    l2\n")
+    root.stdout.print("{crlf == lf}")
+    match lf {
+        Ok(t) => root.stdout.print(t),
+        Err(e) => root.stdout.print(e),
+    }
+}

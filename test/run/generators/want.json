@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "generators.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[1, 2, 3, 4]\n[0, 9, 36, 81]\n[(\"a\", 0), (\"b\", 1), (\"c\", 2)]\nn 0\nn 1\nn 2\nSome(0) Some(1) Some(2) Some(1)\n",
+  "stderr": "",
+  "exit": 0
+}

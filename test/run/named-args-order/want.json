@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "named-args-order.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "a\nb\nz:2 x1\nserver\nc\nd\np0 h:1\ne\nx:1 x3\n",
+  "stderr": "",
+  "exit": 0
+}

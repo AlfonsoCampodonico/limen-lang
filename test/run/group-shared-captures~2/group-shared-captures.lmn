@@ -1,0 +1,28 @@
+struct Item { name: Str, tags: List[Str] }
+enum Shape { Dot, Box(Float, Float) }
+fn area(s: Shape) -> Float { match s { Dot => 0.0, Box(w, h) => w * h } }
+fn main(root: Root) {
+    let out = root.stdout
+    let big = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let label = "item"
+    let item = Item { name: "x", tags: ["t1", "t2"] }
+    let scale = |x: Int| x * 3
+    let shapes = [Box(1.0, 2.0), Dot, Box(3.0, 0.5)]
+    let rs = group g {
+        let mut i = 0
+        while i < 2000 {
+            let k = i
+            g.go(|| {
+                let total = big.map(scale).fold(0, |a, b| a + b) + k
+                let names = item.tags.map(|t| label + "-" + t + "-" + item.name)
+                let a = shapes.map(area).fold(0.0, |x, y| x + y)
+                let mut tags = names.take(k % 3)
+                tags.push("{a}")
+                Item { name: "{total}", tags: tags }
+            })
+            i = i + 1
+        }
+    }
+    out.print("{rs.len()} {rs[0]} {rs[1999]}")
+    out.print("{item} {big.len()}")
+}

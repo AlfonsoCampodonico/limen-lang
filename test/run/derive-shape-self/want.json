@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "derive-shape-self.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Tree(name: Str, kids: List[^Tree])\nFields([Str(\"a\"), Items([Fields([Str(\"b\"), Items([])]), Fields([Str(\"c\"), Items([Fields([Str(\"d\"), Items([])])])])])])\ntrue Tree\nList[Tree(name: Str, kids: List[^Tree])]\n",
+  "stderr": "",
+  "exit": 0
+}

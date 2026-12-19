@@ -1,0 +1,10 @@
+use protobuf
+
+struct A {
+    @field(1) a: Int,
+    b: Int,
+}
+
+fn main() {
+    let _ = protobuf.encode(A { a: 1, b: 2 })
+}

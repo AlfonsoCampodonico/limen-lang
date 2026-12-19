@@ -1,0 +1,22 @@
+struct Log { out: Stdout, tag: Str }
+
+fn note(l: Log, n: Int) -> Int {
+    l.out.print("{l.tag} {n}")
+    n
+}
+
+fn tagged(l: Log) -> Str {
+    l.tag
+}
+
+fn main(root: Root) {
+    let l = Log { out: root.stdout, tag: "t" }
+    let a = note(l, 1) + note(l, 1)
+    let mut i = 0
+    while i < 2 {
+        let b = note(l, 2)
+        i = i + 1
+    }
+    let xs = [1, 2].map(|x| note(l, x)).filter(|x| x > 1)
+    root.stdout.print("{a} {xs} {tagged(l)} {tagged(l)}")
+}

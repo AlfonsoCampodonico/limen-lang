@@ -1,0 +1,6 @@
+fn f(result: Int) -> Int
+    ensures result > 0
+{
+    result
+}
+fn main(root: Root) {}

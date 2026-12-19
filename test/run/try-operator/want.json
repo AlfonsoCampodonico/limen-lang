@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "try-operator.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Ok(2) Err(\"odd: 3\")\n",
+  "stderr": "",
+  "exit": 0
+}

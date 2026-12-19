@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "time-zones.lmn",
+  "grants": ["fs=@TEST@/zoneinfo:ro"],
+  "args": [],
+  "stdout": "Europe/Madrid: 2026-07-01T14:00:00.000+02:00 CEST true | 2026-01-15T13:00:00.000+01:00 CET | 2080-07-01 14:00 CEST +0200 %Z\nAmerica/New_York: 2026-07-01T08:00:00.000-04:00 EDT true | 2026-01-15T07:00:00.000-05:00 EST | 2080-07-01 08:00 EDT -0400 %Z\nAustralia/Sydney: 2026-07-01T22:00:00.000+10:00 AEST false | 2026-01-15T23:00:00.000+11:00 AEDT | 2080-07-01 22:00 AEST +1000 %Z\nUTC: 2026-07-01T12:00:00.000+00:00 UTC false | 2026-01-15T12:00:00.000+00:00 UTC | 2080-07-01 12:00 UTC +0000 %Z\n60 120\n2026-03-29T01:30:00.000Z 2026-10-25T00:30:00.000Z 2026-06-01T07:00:00.000Z\n22 -240\nErr(Failed(\"time: `../etc/passwd` is not a zone name\"))\ntrue\nErr(\"time: `x` is not a TZif zone file\")\n",
+  "stderr": "",
+  "exit": 0
+}

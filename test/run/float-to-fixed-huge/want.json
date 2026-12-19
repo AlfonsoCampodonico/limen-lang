@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "float-to-fixed-huge.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "340 341 -179\n",
+  "stderr": "",
+  "exit": 0
+}

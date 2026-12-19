@@ -1,0 +1,6 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let s = "a,b,,c"
+    out.print(s.split(",").join("|"))
+    out.print(" x ".trim().to_upper() + "!")
+}

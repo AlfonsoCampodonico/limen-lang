@@ -1,0 +1,25 @@
+struct A {
+    x: Int,
+}
+
+fn id(self: A) -> Int { 1 }
+
+struct B {
+    x: Int,
+}
+
+fn id(self: B) -> Int { 2 }
+
+interface Ided {
+    fn id(self) -> Int
+}
+
+struct C {
+    A,
+    B,
+}
+
+fn main(root: Root) {
+    let c = C { A: A { x: 1 }, B: B { x: 2 } }
+    root.stdout.print("{c.A.x + c.B.x} {c.A.id()}")
+}

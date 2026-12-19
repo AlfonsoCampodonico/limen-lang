@@ -1,0 +1,21 @@
+use json
+use sql
+
+struct Id {
+    n: Int,
+}
+
+@encode
+fn id_text(x: Id) -> Str {
+    "{x.n}"
+}
+
+struct Row {
+    id: Id,
+}
+
+fn f(db: sql.Db) {
+    let x: Result[List[Row], IoError] = db.all(sql"")
+}
+
+fn main() {}

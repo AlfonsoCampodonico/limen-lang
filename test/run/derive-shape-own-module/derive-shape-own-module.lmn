@@ -1,0 +1,10 @@
+use shape
+
+@derive(shape)
+struct P {
+    x: Int,
+}
+
+fn main(root: Root) {
+    root.stdout.print("{shape.of()} {P { x: 1 }}")
+}

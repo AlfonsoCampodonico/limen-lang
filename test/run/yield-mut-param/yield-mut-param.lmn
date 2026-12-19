@@ -1,0 +1,6 @@
+fn f(mut xs: List[Int]) -> Iter[Int] {
+    xs.push(1)
+    yield 1
+}
+
+fn main() {}

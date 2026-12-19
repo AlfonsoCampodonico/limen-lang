@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{root.fs.read("/etc/passwd").is_err()}")
+}

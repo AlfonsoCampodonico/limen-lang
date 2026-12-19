@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "simd-generic-body-wider.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0102",
+  "says": "could be more than 64 bytes"
+}

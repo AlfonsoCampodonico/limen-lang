@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "mut-overlap-receiver.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0214"]
+}

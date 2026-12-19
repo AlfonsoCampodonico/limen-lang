@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "methods-private.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["geo"],
+  "codes": ["E0402"]
+}

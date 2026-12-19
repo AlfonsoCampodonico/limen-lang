@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "chan-many-tasks.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "499500\n",
+  "stderr": "",
+  "exit": 0
+}

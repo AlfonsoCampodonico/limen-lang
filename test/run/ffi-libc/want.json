@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "ffi-libc.lmn",
+  "grants": ["foreign=c"],
+  "args": [],
+  "stdout": "5 5 9000000000 2.5 12.0\n42 xyz\n125.0 !\nllo [] true false\ntrue\ntrue 0 0\n0 true false\n",
+  "stderr": "",
+  "exit": 0
+}

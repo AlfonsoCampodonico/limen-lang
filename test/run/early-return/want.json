@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "early-return.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "2 -1\n",
+  "stderr": "",
+  "exit": 0
+}

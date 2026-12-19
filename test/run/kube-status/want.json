@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "kube-status.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "PATCH /apis/limen.dev/v1/namespaces/default/staticsites/hello/status auth=- accept=application/json type=application/merge-patch+json body={\"status\":{\"message\":\"ok\"}}\n200 {\"kind\":\"StaticSite\"}\n",
+  "stderr": "",
+  "exit": 0
+}

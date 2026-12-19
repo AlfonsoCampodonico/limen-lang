@@ -1,0 +1,13 @@
+fn side[T](out: Stdout, s: Str, v: T) -> T {
+    out.print(s)
+    v
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut n = map([("a", 0)])
+    n[side(out, "k", "a")] = 1
+    let mut m = map([("a", map([("b", 0)]))])
+    m[side(out, "k", "a")]["b"] = 2
+    out.print("{n} {m}")
+}

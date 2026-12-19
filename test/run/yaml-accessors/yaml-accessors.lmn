@@ -1,0 +1,43 @@
+use json
+use yaml
+
+fn field(n: yaml.Node, k: Str) -> yaml.Node {
+    n.get(k) ?? yaml.Null
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    match yaml.parse("name: web\nreplicas: 3\nratio: 0.5\non: true\nports: [80, 443]\nmeta: ~\n") {
+        Ok(n) => {
+            out.print("{field(n, "name").as_str()} {field(n, "replicas").as_int()} {field(n, "replicas").as_float()}")
+            out.print("{field(n, "ratio").as_float()} {field(n, "ratio").as_int()} {field(n, "on").as_bool()} {field(n, "on").as_str()}")
+            out.print("{field(n, "ports").at(1)} {field(n, "ports").at(5)} {field(n, "ports").as_seq()}")
+            out.print("{n.get("missing")} {field(n, "meta")} {field(n, "meta").as_str()} {(n.pairs() ?? []).len()} {n.as_seq()} {n.at(0)}")
+            match yaml.to_json(n) {
+                Ok(v) => out.print(json.stringify(v)),
+                Err(e) => out.print(e),
+            }
+        },
+        Err(e) => out.print(e),
+    }
+    match yaml.parse("1: a\n2: b\n") {
+        Ok(n) => out.print("{n.get("1")} {yaml.to_json(n)}"),
+        Err(e) => out.print(e),
+    }
+    match yaml.parse("a: [!x 1]\n") {
+        Ok(n) => out.print("{yaml.to_json(n)}"),
+        Err(e) => out.print(e),
+    }
+    match yaml.parse("[.inf, -0.0, 7, \"x\", [], \{\}]") {
+        Ok(n) => out.print("{yaml.to_json(n)}"),
+        Err(e) => out.print(e),
+    }
+    match json.parse("\{\"a\": [1, 2.5, null, true, \"s\"], \"b\": \{\}\}") {
+        Ok(v) => {
+            let n = yaml.from_json(v)
+            out.print("{n}")
+            out.print("{yaml.to_json(n) == Ok(v)}")
+        },
+        Err(e) => out.print(e),
+    }
+}

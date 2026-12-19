@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "methods-on-builtins-per-module.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["strs"],
+  "stdout": "a? b!!\n",
+  "stderr": "",
+  "exit": 0
+}

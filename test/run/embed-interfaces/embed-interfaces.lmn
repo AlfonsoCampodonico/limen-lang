@@ -1,0 +1,57 @@
+struct Person {
+    name: Str,
+}
+
+fn greet(self: Person) -> Str {
+    "hi, {self.name}"
+}
+
+fn hello(self: Person, to: Str) -> Str {
+    "{self.name} says hello to {to}"
+}
+
+// calls greet on a Person: there is no overriding, so an outer struct's
+// greet is never picked here
+fn intro(self: Person) -> Str {
+    "intro: " + self.greet()
+}
+
+struct User {
+    Person,
+    email: Str,
+}
+
+struct Admin {
+    User,
+    level: Int,
+}
+
+fn greet(self: Admin) -> Str {
+    "admin {self.name} (level {self.level})"
+}
+
+interface Greeter {
+    fn greet(self) -> Str
+}
+
+interface Hello {
+    fn hello(self, to: Str) -> Str
+}
+
+fn welcome[T: Greeter](g: T) -> Str {
+    g.greet()
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let a = Admin { User: User { Person: Person { name: "ana" }, email: "a@x" }, level: 3 }
+    // User has greet only through Person; Admin has its own
+    out.print(welcome(a.User))
+    out.print(welcome(a))
+    let gs: List[dyn Greeter] = [a, a.User, a.Person]
+    for g in gs {
+        out.print(g.greet())
+    }
+    let h: dyn Hello = a
+    out.print(h.hello("bo"))
+}

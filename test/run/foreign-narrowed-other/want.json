@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "foreign-narrowed-other.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0333",
+  "says": "`getpid` calls C library `c`, but this Foreign grants only `m`"
+}

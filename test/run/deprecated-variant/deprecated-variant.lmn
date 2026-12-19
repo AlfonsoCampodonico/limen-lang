@@ -1,0 +1,10 @@
+use lib
+fn f(e: lib.E) -> Int {
+    match e {
+        lib.A => 1,
+        lib.B => 2,
+    }
+}
+fn main() {
+    let _ = f(lib.A)
+}

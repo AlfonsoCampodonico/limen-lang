@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "net-ipv6.lmn",
+  "grants": ["net=[::1]", "net=localhost", "listen=[::1]:0", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "[204, 1]\n[1, 1]\nErr(Failed(\"malformed IPv6 address in URL\"))\nErr(Failed(\"malformed IPv6 address in URL\"))\nErr(Denied(\"net: [::2]:9 is not granted\"))\n",
+  "stderr": "",
+  "exit": 0
+}

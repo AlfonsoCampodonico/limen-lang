@@ -1,0 +1,5 @@
+use b
+
+pub fn twice(n: Int) -> Int {
+    b.inc(b.inc(n))
+}

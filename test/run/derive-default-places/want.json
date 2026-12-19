@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "derive-default-places.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[Point { x: 0, y: 0 }, Point { x: 3, y: 0 }] Point { x: 0, y: 0 }\n",
+  "stderr": "",
+  "exit": 0
+}

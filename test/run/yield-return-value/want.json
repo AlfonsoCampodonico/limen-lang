@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "yield-return-value.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0134"]
+}

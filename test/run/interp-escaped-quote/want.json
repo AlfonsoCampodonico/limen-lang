@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "interp-escaped-quote.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0006"]
+}

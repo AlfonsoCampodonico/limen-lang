@@ -1,0 +1,53 @@
+use http
+use websocket
+
+fn main(root: Root) -> Result[(), IoError] {
+    root.stdout.print(websocket.accept_key("dGhlIHNhbXBsZSBub25jZQ=="))
+    let l = root.listen.on("127.0.0.1:0")?
+    let port = l.port()
+    let got = group g {
+        g.go(|| {
+            let c = l.accept()?
+            http.serve_stream(c, |r, conn| {
+                let ws = websocket.accept(r, conn)?
+                websocket.fold_messages(ws, (), |_, m| match m {
+                    Text(t) => {
+                        let _ = ws.send(t.to_upper())
+                    },
+                    Binary(b) => {
+                        let _ = ws.send_bytes(bytes(b.to_list().reverse()))
+                    },
+                    Close(_, _) => {},
+                })
+            })
+            Ok("")
+        })
+        g.go(|| {
+            let ws = websocket.connect(root.net, root.rand, "ws://127.0.0.1:{port}/")?
+            ws.send("hello")?
+            ws.send_bytes(bytes([1, 2, 3]))?
+            ws.send((0..<70_000).map(|_| "x").join(""))?
+            ws.ping()?
+            let seen = websocket.fold_messages(ws, [], |acc: List[Str], m| {
+                let line = match m {
+                    Text(t) => if t.len() > 10 { "{t.len()}" } else { t },
+                    Binary(b) => "{b}",
+                    Close(code, _) => "close {code}",
+                }
+                if acc.len() == 2 {
+                    let _ = ws.close()
+                }
+                acc + [line]
+            })?
+            Ok(seen.join("; "))
+        })
+    }
+    for r in got {
+        match r {
+            Ok(s) if s != "" => root.stdout.print(s),
+            Err(e) => root.stdout.print("{e}"),
+            _ => {},
+        }
+    }
+    Ok(())
+}

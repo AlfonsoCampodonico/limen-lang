@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "net-not-granted.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Err(Denied(\"net: example.com:443 is not granted\"))\n",
+  "stderr": "",
+  "exit": 0
+}

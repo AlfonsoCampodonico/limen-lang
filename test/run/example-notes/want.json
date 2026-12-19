@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "example-notes.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "1. The Left Hand of Darkness\n2. Robert'); DROP TABLE notes; --\n3. Paris, Texas ***\n3 notes\n",
+  "stderr": "",
+  "exit": 0
+}

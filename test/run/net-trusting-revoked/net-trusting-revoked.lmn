@@ -1,0 +1,79 @@
+// Read until a "." arrives, or the peer closes or fails.
+fn read_msg(c: Conn) -> Result[Str, IoError] {
+    let mut got = ""
+    while !got.ends_with(".") {
+        let s = c.read()?
+        if s == "" {
+            return Ok(got)
+        }
+        got = got + s
+    }
+    Ok(got)
+}
+
+// Answer n connections with "kube." once each has said its line.
+fn serve(l: Listener, n: Int) -> Str {
+    let mut i = 0
+    while i < n {
+        match l.accept() {
+            Ok(c) => {
+                match read_msg(c) {
+                    Ok(_) => { let _ = c.write("kube.") },
+                    Err(_) => {},
+                }
+                c.close()
+            },
+            Err(_) => {},
+        }
+        i = i + 1
+    }
+    ""
+}
+
+fn call(net: Net, addr: Str) -> Str {
+    match net.connect_tls(addr) {
+        Ok(c) => {
+            let r = match c.write("hi.") {
+                Ok(_) => "{c.read()}",
+                Err(e) => "{e}",
+            }
+            c.close()
+            r
+        },
+        Err(e) => "{e}",
+    }
+}
+
+fn via(net: Net, ca: Str, addr: Str) -> Str {
+    match net.trusting(ca) {
+        Ok(t) => call(t, addr),
+        Err(e) => "{e}",
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let ca = fs.read("kube/ca.pem")?
+    let l = root.listen.on_tls("127.0.0.1:0", fs.read("kube/server.pem")?, fs.read("kube/server-key.pem")?)?
+    let addr = "localhost:{l.port()}"
+    let (r, k) = root.net.revocable()
+    let t = r.trusting(ca)?
+    let got = group g {
+        g.go(|| serve(l, 2))
+        g.go(|| {
+            let before = call(t.only(addr), addr)
+            let open = match t.connect_tls(addr) {
+                Ok(c) => {
+                    k.revoke()
+                    let s = "{c.read()}"
+                    c.close()
+                    s
+                },
+                Err(e) => "{e}",
+            }
+            [before, open, call(t, addr), call(t.only(addr), addr), via(r, ca, addr), "{k.is_revoked()}"].join("\n")
+        })
+    }
+    root.stdout.print(got.join("\n"))
+    Ok(())
+}

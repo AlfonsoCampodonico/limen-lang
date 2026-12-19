@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "kube-follow.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "GET /p?labelSelector=x&limit=2 auth=- accept=application/json type=- body=\nGET /p?labelSelector=x&limit=2&continue=t1 auth=- accept=application/json type=- body=\nGET /p?labelSelector=x&watch=1&resourceVersion=10&allowWatchBookmarks=true auth=- accept=application/json type=- body=\nGET /p?labelSelector=x&watch=1&resourceVersion=13&allowWatchBookmarks=true auth=- accept=application/json type=- body=\nGET /p?labelSelector=x&limit=2 auth=- accept=application/json type=- body=\nGET /p?labelSelector=x&watch=1&resourceVersion=20&allowWatchBookmarks=true auth=- accept=application/json type=- body=\nGET /p?labelSelector=x&watch=1&resourceVersion=20&allowWatchBookmarks=true auth=- accept=application/json type=- body=\nGET /q?limit=1 auth=- accept=application/json type=- body=\nGET /q?limit=1&continue=t auth=- accept=application/json type=- body=\nGET /q?limit=1 auth=- accept=application/json type=- body=\nGET /q?limit=1&continue=t auth=- accept=application/json type=- body=\nGET /r?limit=500 auth=- accept=application/json type=- body=\nfirst: Err(Failed(\"kube: watch /p?labelSelector=x: 500 etcd is down\")) at 20\nsecond: Ok(()) at 22\nListed [\"a\", \"b\", \"c\"]\nAdded d\nListed [\"x\"]\nModified x\nDeleted y\n200 {\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"5\",\"continue\":\"\"},\"items\":[{\"kind\":\"Pod\",\"metadata\":{\"name\":\"q1\",\"resourceVersion\":\"1\"}},{\"kind\":\"Pod\",\"metadata\":{\"name\":\"q2\",\"resourceVersion\":\"1\"}}]}\n403 {\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"pods is forbidden\",\"reason\":\"Forbidden\",\"code\":403}\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "sql-fixed.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "-128 65535 -2147483648 18446744073709551615 None\nErr(Failed(\"sql: column `a` holds 128, but `R.a` is an `Int8`, from -128 to 127\"))\nErr(Failed(\"sql: column `e` holds text, but `R.e` is a `UInt8`\"))\n",
+  "stderr": "",
+  "exit": 0
+}

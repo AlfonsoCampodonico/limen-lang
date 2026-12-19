@@ -1,0 +1,9 @@
+interface S {
+    fn a(self) -> Int
+}
+
+struct B[T: S] {
+    x: T,
+}
+
+fn main() {}

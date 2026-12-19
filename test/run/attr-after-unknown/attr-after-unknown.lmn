@@ -1,0 +1,4 @@
+struct S {
+    x: Int @kye("a"),
+}
+fn main() {}

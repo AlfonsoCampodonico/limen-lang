@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-tags.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "!!str 12 => Str(\"12\")\n!custom x => Tagged(\"!custom\", Str(\"x\"))\n%TAG !e! tag:example.com,2000:app/\\n---\\n!e!foo bar\\n => Tagged(\"tag:example.com,2000:app/foo\", Str(\"bar\"))\n! 12 => Str(\"12\")\n!!int '12' => Int(12)\n!!int 0x1F => Int(31)\n!!float 1 => Float(1.0)\n!!float '.inf' => Float(inf)\n!!bool True => Bool(true)\n!!null '' => Null\n!!null => Null\n!!str => Str(\"\")\n!!seq [1] => Seq([Int(1)])\n!!map {a: 1} => Map([yaml.Pair { key: Str(\"a\"), value: Int(1) }])\n!x [1] => Tagged(\"!x\", Seq([Int(1)]))\n!!set {a: } => Tagged(\"tag:yaml.org,2002:set\", Map([yaml.Pair { key: Str(\"a\"), value: Null }]))\n!<tag:example.com:x> 1 => Tagged(\"tag:example.com:x\", Str(\"1\"))\n!!binary aGk= => Tagged(\"tag:yaml.org,2002:binary\", Str(\"aGk=\"))\n!!int x error: line 1, column 1: `x` does not match its tag !!int\n!!bool yes error: line 1, column 1: `yes` does not match its tag !!bool\n!!null 0 error: line 1, column 1: `0` does not match its tag !!null\n!!str [1] error: line 1, column 1: a sequence cannot have the tag !!str\n!!map [1] error: line 1, column 1: a sequence cannot have the tag !!map\n!!seq x error: line 1, column 1: a scalar cannot have the tag !!seq\na: !!int b\\n error: line 1, column 4: `b` does not match its tag !!int\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,19 @@
+fn clamp(x: Int, lo: Int, hi: Int) -> Int
+    requires lo <= hi
+    ensures lo <= result && result <= hi
+{
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+fn bad(x: Int) -> Int
+    ensures result > x
+{
+    x
+}
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{clamp(5, 1, 3)} {clamp(-2, 0, 9)}")
+    out.print("{catch { clamp(1, 5, 3) }}")
+    out.print("{catch { bad(2) }}")
+    let f = clamp
+    out.print("{catch { f(1, 2, 1) }}")
+}

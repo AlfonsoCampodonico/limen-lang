@@ -1,0 +1,17 @@
+interface Lookup[T] {
+    fn get(self, key: Str) -> Option[T]
+}
+
+fn find[L: Lookup[T], T](l: L, key: Str) -> Option[T] {
+    l.get(key)
+}
+
+fn again[L: Lookup[T], T](l: L, key: Str) -> Option[T] {
+    find(l, key)
+}
+
+fn main(root: Root) {
+    let m = map([("a", 1)])
+    let home = again(root.env, "HOME_NOT_SET_XYZ") ?? "unset"
+    root.stdout.print("{again(m, "a")} {find(m, "b")} {home}")
+}

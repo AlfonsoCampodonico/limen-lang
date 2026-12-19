@@ -1,0 +1,2 @@
+@deprecated("use Int")
+pub type Num = Int

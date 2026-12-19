@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "unicode-no-braces.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0006"]
+}

@@ -1,0 +1,24 @@
+fn slow(n: Int) -> Int {
+    let mut i = 0
+    let mut s = 0
+    while i < 20000 {
+        s = s + i % (n + 1)
+        i = i + 1
+    }
+    s
+}
+
+fn main(root: Root) {
+    let mut k = 0
+    let mut errs = 0
+    while k < 50 {
+        let r = catch(|| group g {
+            g.go(|| slow(1))
+            g.go(|| slow(2))
+            panic("boom {k}")
+        })
+        if r.is_err() { errs = errs + 1 }
+        k = k + 1
+    }
+    root.stdout.print("{errs}")
+}

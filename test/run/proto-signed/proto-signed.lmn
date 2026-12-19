@@ -1,0 +1,24 @@
+use hex
+use protobuf
+
+struct S {
+    @field(1) a: Int32,
+    @field(2) b: Int8,
+    @field(3) c: UInt16,
+    @field(4) m: Map[Int16, UInt8],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut m: Map[Int16, UInt8] = map()
+    m[-2] = 255
+    out.print(hex.encode(protobuf.encode(S { a: -1, b: -128, c: 65535, m })))
+    let back: Result[S, Str] = protobuf.decode(protobuf.encode(S { a: -1, b: -128, c: 65535, m }))
+    out.print("{back == Ok(S { a: -1, b: -128, c: 65535, m })}")
+    let r: Result[S, Str] = protobuf.decode(hex.decode("10c801") ?? bytes([]))
+    out.print("{r}")
+    let r: Result[S, Str] = protobuf.decode(hex.decode("18f0a204") ?? bytes([]))
+    out.print("{r}")
+    let r: Result[S, Str] = protobuf.decode(hex.decode("08ffffffff0f") ?? bytes([]))
+    out.print("{r}")
+}

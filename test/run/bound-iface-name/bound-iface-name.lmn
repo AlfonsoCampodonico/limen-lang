@@ -1,0 +1,6 @@
+interface Ordered {
+    fn k(self) -> Int
+}
+
+fn main() {
+}

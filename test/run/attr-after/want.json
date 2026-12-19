@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "attr-after.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "{\"resourceVersion\":\"7\",\"t\":[],\"n\":\"a\",\"b\":1,\"o\":2}\n[A, B(1), C]\n",
+  "stderr": "",
+  "exit": 0
+}

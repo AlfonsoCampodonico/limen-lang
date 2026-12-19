@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "kube-exec-expiry.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:44395", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "exec=sh", "fs=@FIXTURE@"],
+  "args": ["@FIXTURE@"],
+  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "44395"},
+  "stdout": "GET /api auth=Bearer a1 accept=application/json type=- body=\nGET /api auth=Bearer a1 accept=application/json type=- body=\nGET /api auth=Bearer b2 accept=application/json type=- body=\nGET /api auth=Bearer b2 accept=application/json type=- body=\nGET /api auth=Bearer c2 accept=application/json type=- body=\nGET /api auth=Bearer d1 accept=application/json type=- body=\nfar: 200 200 runs 1\npast: 200 runs 2\npast again: 200 runs 2\nin 30 s: 200 runs 2\nin 10 min: 200 runs 1\n",
+  "stderr": "",
+  "exit": 0
+}

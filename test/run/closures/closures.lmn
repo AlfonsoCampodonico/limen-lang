@@ -1,0 +1,6 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let xs = [1, 2, 3, 4, 5]
+    let evens = xs.filter(|x| x % 2 == 0)
+    out.print("{evens} {xs.fold(0, |a, b| a + b)} {xs.map(|x| x.to_str()).join("-")}")
+}

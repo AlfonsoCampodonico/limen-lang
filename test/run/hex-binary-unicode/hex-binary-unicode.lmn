@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{0xff} {0b1010} {0x7fff_ffff_ffff_ffff} {0xFF_00}")
+    out.print("caf\u{e9} \u{1F600}!")
+}

@@ -1,0 +1,15 @@
+use shape
+use models
+use lib
+
+@derive(shape)
+struct Win {
+    size: models.Size,
+    kinds: List[models.Kind],
+}
+
+fn main(root: Root) {
+    let w = Win { size: models.Size { w: 1, h: 2 }, kinds: [models.Small, models.Sized(models.Size { w: 3, h: 4 })] }
+    let s: shape.Of[Win] = shape.of()
+    root.stdout.print("{lib.count(w, shape.of())} {lib.count(models.Small, shape.of())} {shape.name(s.ty)}")
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "sort-unordered-field.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201"]
+}

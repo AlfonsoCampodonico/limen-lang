@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "closures-in-tuples.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "inc 3\nneg -2\n",
+  "stderr": "",
+  "exit": 0
+}

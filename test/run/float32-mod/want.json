@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "float32-mod.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201"]
+}

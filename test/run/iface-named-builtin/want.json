@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "iface-named-builtin.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0106",
+  "says": "`Str` is a built-in type; name the interface something else"
+}

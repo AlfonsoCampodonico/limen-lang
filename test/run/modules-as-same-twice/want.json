@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "modules-as-same-twice.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["geom"],
+  "codes": []
+}

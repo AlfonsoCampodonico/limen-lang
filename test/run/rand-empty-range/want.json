@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "rand-empty-range.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: rand.int: empty range 3..3\n",
+  "exit": 1
+}

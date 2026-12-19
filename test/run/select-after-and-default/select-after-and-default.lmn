@@ -1,0 +1,10 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let c: Chan[Int] = channel(1)
+    let clock = root.clock
+    let x = select {
+        v = c.recv() => 1,
+        clock.after(1) => 2,
+        _ => 3,
+    }
+}

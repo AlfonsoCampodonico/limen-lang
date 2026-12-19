@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let xs = [1, 0]
+    out.print("{xs.find(|x| 10 / x > 100)}")
+}

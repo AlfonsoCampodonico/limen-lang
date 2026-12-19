@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "held-not-pure.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "t 1\nt 1\nt 2\nt 2\nt 1\nt 2\n2 [2] t t\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,7 @@
+interface Named {
+    fn message(self) -> Str
+}
+
+fn main() {
+    let e: dyn Named = "x"
+}

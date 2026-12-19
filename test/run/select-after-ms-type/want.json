@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "select-after-ms-type.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201"]
+}

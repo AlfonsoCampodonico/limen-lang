@@ -1,0 +1,58 @@
+struct Log {
+    lines: List[Str],
+}
+
+fn work(out: Stdout, n: Int) -> Int {
+    let mut name = "start"
+    let mut xs = ["a"]
+    let mut log = Log { lines: [] }
+    defer {
+        out.print("work {n}: {name} {xs} {log.lines.len()}")
+        defer out.print("work {n}: inner defer")
+    }
+    name = "renamed {n}"
+    xs.push("b")
+    log.lines.push("one")
+    let tmp = "temp {n}"
+    if n % 2 == 0 {
+        panic("even {tmp}")
+    }
+    xs = ["c", "d", "e"]
+    name.len() + xs.len()
+}
+
+fn task(out: Stdout, i: Int) -> Int {
+    defer out.print("task done")
+    let mut total = 0
+    for k in 0..<1000 {
+        defer total = total + 1
+        if k == 500 && i == 3 {
+            panic("task {i} failed")
+        }
+    }
+    total
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut i = 0
+    while i < 30 {
+        let r = catch(|| work(out, i))
+        if i < 4 {
+            out.print("{r}")
+        }
+        i = i + 1
+    }
+    let f = |x: Int| {
+        defer out.print("closure {x}")
+        x * 3
+    }
+    out.print("{f(4)}")
+    let rs = catch(|| group g {
+        for i in 0..<4 {
+            g.go(|| task(out, i))
+        }
+    })
+    out.print("{rs}")
+    defer out.print("main: deferred before the uncaught panic")
+}

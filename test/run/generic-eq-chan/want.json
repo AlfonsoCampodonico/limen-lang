@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "generic-eq-chan.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "`ne` compares values of `T`"
+}

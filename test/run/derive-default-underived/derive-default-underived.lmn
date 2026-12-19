@@ -1,0 +1,9 @@
+struct Plain {
+    n: Int,
+}
+
+@derive(default)
+struct B {
+    p: Plain,
+}
+fn main() {}

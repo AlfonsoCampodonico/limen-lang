@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "embed-interfaces.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "hi, ana\nadmin ana (level 3)\nadmin ana (level 3)\nhi, ana\nhi, ana\nana says hello to bo\n",
+  "stderr": "",
+  "exit": 0
+}

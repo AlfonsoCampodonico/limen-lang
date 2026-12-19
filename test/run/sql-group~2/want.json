@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "sql-group.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[20, 20, 20, 20, 20, 20] Some(sql.Row { columns: [\"c\", \"s\"], values: [Int(120), Int(1140)] })\n",
+  "stderr": "",
+  "exit": 0
+}

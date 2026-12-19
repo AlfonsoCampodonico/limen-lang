@@ -1,0 +1,10 @@
+@derive(default)
+enum E {
+    X(Int),
+}
+
+@derive(default)
+struct O {
+    e: E,
+}
+fn main() {}

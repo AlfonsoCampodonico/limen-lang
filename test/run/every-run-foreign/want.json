@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "every-run-foreign.lmn",
+  "grants": ["foreign=c"],
+  "args": [],
+  "stdout": "0.75 6 0.25 3.0 0.5 [(2.0, 1)] 42 xyz\n",
+  "stderr": "",
+  "exit": 0
+}

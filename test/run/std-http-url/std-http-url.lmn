@@ -1,0 +1,37 @@
+use http
+
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let port = l.port()
+    let net = root.net
+    let out = root.stdout
+    let base = "127.0.0.1:{port}"
+    let urls = ["http://{base}/p?a=1#frag", "http://{base}?x=1", "http://{base}", "HTTP://{base}/up#", "http://{base}/a%20b?q=a+b", "http://ana:pw@{base}/auth"]
+    let _ = group g {
+        g.go(|| {
+            for _ in urls {
+                match l.accept() {
+                    Ok(c) => {
+                        let _ = http.serve_stream(c, |r, c| http.write_response(c, http.text(200, "{r.path} {http.find_header(r.headers, "host") ?? "-"}")))
+                    },
+                    Err(_) => (),
+                }
+            }
+        })
+        g.go(|| {
+            for u in urls {
+                match http.get(net, u) {
+                    Ok(r) => out.print(r.body),
+                    Err(e) => out.print("{e}"),
+                }
+            }
+            for u in ["http://127.0.0.1:99999/", "ftp://{base}/", "/relative", "http:///x"] {
+                match http.get(net, u) {
+                    Ok(r) => out.print("{r.status}"),
+                    Err(e) => out.print("{e}"),
+                }
+            }
+        })
+    }
+    Ok(())
+}

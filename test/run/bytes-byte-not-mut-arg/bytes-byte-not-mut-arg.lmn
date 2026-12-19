@@ -1,0 +1,8 @@
+fn bump(mut n: Int) {
+    n = n + 1
+}
+
+fn main() {
+    let mut b = bytes([1])
+    bump(mut b[0])
+}

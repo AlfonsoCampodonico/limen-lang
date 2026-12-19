@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "sql-rows.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "1 write false - 2.5\n2 ship true soon 3.0\nship\ntrue\nwrite\nship\nErr(Failed(\"sql: no column `done` for `Todo.done`; the row has id, title\"))\nErr(Failed(\"sql: column `title` is NULL, but `Todo.title` is not an Option\"))\nErr(Failed(\"sql: column `done` holds text, but `Todo.done` is a `Bool` (stored as 0 or 1)\"))\n",
+  "stderr": "",
+  "exit": 0
+}

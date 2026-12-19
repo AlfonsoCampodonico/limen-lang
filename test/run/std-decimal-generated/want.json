@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-decimal-generated.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "against Int: 2500 cases, 0 wrong []\nsum 12619467830668008155984.266725364283\n",
+  "stderr": "",
+  "exit": 0
+}

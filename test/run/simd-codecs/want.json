@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "simd-codecs.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[1.0, 2.0, 4.0, 6.0, 8.0] [1.0, 2.0, 3.0, 4.0, 5.0]\n[true, false, true, true] [[0, 0, 8, 9], [0, 7, 8, 0]]\n{\"name\":\"a\",\"gain\":0.1,\"third\":0.3333333432674408,\"pos\":[1,2.5,-3,1e+30],\"mask\":[true,false],\"raw\":[[1,2,3,255]],\"off\":[5,-6]}\n0.1 true simd([1.0, 2.5, -3.0, 1e+30]) simd([true, false]) [simd([1, 2, 3, 255])] Some(simd([5, -6]))\nname: a\ngain: 0.1\nthird: 0.3333333432674408\npos:\n  - 1.0\n  - 2.5\n  - -3.0\n  - 1e+30\nmask:\n  - true\n  - false\nraw:\n  - - 1\n    - 2\n    - 3\n    - 255\n\"off\":\n  - 5\n  - -6\n\nOk(simd([1.0, 2.5, -3.0, 1e+30])) Ok(true)\nname = \"a\"\ngain = 0.1\nthird = 0.3333333432674408\npos = [1.0, 2.5, -3.0, 1e+30]\nmask = [true, false]\nraw = [[1, 2, 3, 255]]\noff = [5, -6]\n\nOk(simd([1.0, 2.5, -3.0, 1e+30])) Ok(true)\nErr(\"`gain`: expected a number within Float32's range, found 1e+300\")\nErr(\"`pos`: expected an array of 4 items, found an array\")\nErr(\"`raw[0][3]`: expected a whole number from 0 to 255, found 256\")\nOk(inf)\n{\"Node\":[{\"Leaf\":[1,2]},{\"Node\":[{\"Leaf\":[3,4]}]}]} Ok(true)\n16777216 [0.333333,1e-07] - 0.333333\n- 1e-07\n",
+  "stderr": "",
+  "exit": 0
+}

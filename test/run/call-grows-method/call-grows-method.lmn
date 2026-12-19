@@ -1,0 +1,9 @@
+struct Box[T] {
+    v: T,
+}
+
+fn deep[T](self: Box[T], n: Int) -> Int {
+    if n == 0 { 0 } else { Box { v: self }.deep(n - 1) }
+}
+
+fn main() {}

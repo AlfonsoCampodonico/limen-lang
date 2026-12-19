@@ -1,0 +1,42 @@
+fn shout(self: Str) -> Str {
+    self.to_upper() + "!"
+}
+
+fn double(self: Int) -> Int {
+    self * 2
+}
+
+fn second[T](self: List[T]) -> Option[T] {
+    self.get(1)
+}
+
+fn or_zero(self: Option[Int]) -> Int {
+    self ?? 0
+}
+
+fn total[K](self: Map[K, Int]) -> Int {
+    self.values().sum()
+}
+
+fn describe(self: IoError) -> Str {
+    match self {
+        Denied(m) => "denied: " + m,
+        Failed(m) => "failed: " + m,
+    }
+}
+
+fn half(self: Float) -> Float {
+    self / 2.0
+}
+
+fn flip(self: Bool) -> Bool {
+    !self
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let f = "hi".shout
+    out.print("{"hey".shout()} {21.double().double()} {[1, 2, 3].second()} {["a"].second()} {f()}")
+    out.print("{Some(4).or_zero()} {None.or_zero()} {map([("a", 1), ("b", 2)]).total()} {Denied("x").describe()}")
+    out.print("{[1, 2].map(|x| x.double())} {3.0.half()} {true.flip()}")
+}

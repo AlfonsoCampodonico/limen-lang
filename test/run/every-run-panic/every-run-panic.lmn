@@ -1,0 +1,79 @@
+struct Acc {
+    sum: Int,
+}
+
+struct Buf {
+    items: List[Int],
+}
+
+interface Sink {
+    fn write(mut self, x: Int)
+    fn count(self, mut n: Int) -> Int
+}
+
+fn write(mut self: Buf, x: Int) {
+    self.items.push(x)
+}
+
+fn count(self: Buf, mut n: Int) -> Int {
+    n = n + self.items.len()
+    n
+}
+
+fn bump(mut n: Int) {
+    n = n + 1
+}
+
+fn add_to(mut a: Acc, x: Int) {
+    a.sum = a.sum + x
+}
+
+fn each(xs: List[Int], mut acc: Acc, f: fn(mut Acc, Int)) {
+    for x in xs {
+        f(mut acc, x)
+    }
+}
+
+fn fill[T: Sink](mut t: T, n: Int) {
+    for i in 0..<n {
+        t.write(i)
+    }
+}
+
+fn stop(mut self: Buf, x: Int) {
+    self.items.push(x)
+    panic("stop")
+}
+
+interface Stops {
+    fn stop(mut self, x: Int)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let fill2 = |mut xs: List[Int]| {
+        xs.push(1)
+        xs.push(2)
+        panic("stop")
+    }
+    let r = catch(|| {
+        let mut ys: List[Int] = []
+        defer out.print("closure {ys}")
+        fill2(mut ys)
+        0
+    })
+    let s = catch(|| {
+        let mut b = Buf { items: [] }
+        defer out.print("path {b.items}")
+        fill2(mut b.items)
+        0
+    })
+    let t = catch(|| {
+        let mut d: dyn Stops = Buf { items: [0] }
+        let e = d
+        defer out.print("dyn {d} {e}")
+        d.stop(5)
+        0
+    })
+    out.print("{r} {s} {t}")
+}

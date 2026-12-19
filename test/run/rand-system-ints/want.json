@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "rand-system-ints.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "0 true true true true 5\n",
+  "stderr": "",
+  "exit": 0
+}

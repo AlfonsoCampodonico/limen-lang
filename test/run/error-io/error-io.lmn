@@ -1,0 +1,13 @@
+fn load(fs: Fs) -> Result[Str, dyn Error] {
+    let text = fs.read("no-such-file.txt")?
+    Ok(text)
+}
+
+fn main(root: Root) {
+    match load(root.fs) {
+        Ok(t) => root.stdout.print(t),
+        Err(e) => root.stdout.print("failed: {e.message()}"),
+    }
+    let d: IoError = Denied("x")
+    root.stdout.print("{d.message()} {Failed("y").message()} {"z".message()}")
+}

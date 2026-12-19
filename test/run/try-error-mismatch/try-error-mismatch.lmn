@@ -1,0 +1,4 @@
+fn a() -> Result[Int, Str] { Ok(1) }
+fn b() -> Result[Int, IoError] { let x = a()?
+ Ok(x) }
+fn main(root: Root) {}

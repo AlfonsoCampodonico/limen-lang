@@ -1,0 +1,8 @@
+struct P {
+    x: Float,
+}
+
+fn main() {
+    let mut m = map()
+    m[P { x: 1.0 }] = 1
+}

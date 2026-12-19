@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "closure-capture-assign.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0205"]
+}

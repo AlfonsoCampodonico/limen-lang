@@ -1,0 +1,19 @@
+struct Quiet {
+    n: Int,
+}
+
+fn source() -> Result[Int, Quiet] {
+    Err(Quiet { n: 1 })
+}
+
+fn message(self: Quiet) -> Str {
+    "q"
+}
+
+fn cause(self: Quiet) -> Str {
+    "no"
+}
+
+fn main() {
+    let e: dyn Error = Quiet { n: 1 }
+}

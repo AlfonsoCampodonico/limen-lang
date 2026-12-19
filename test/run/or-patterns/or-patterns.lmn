@@ -1,0 +1,41 @@
+enum Shape {
+    Circle(Float),
+    Ring(Float, Float),
+    Rect(Float, Float),
+    Point,
+}
+
+fn kind(s: Shape) -> Str {
+    match s {
+        Circle(r) | Ring(r, _) => "round {r}",
+        Rect(w, h) if w == h => "square",
+        Rect(..) | Point => "other",
+    }
+}
+
+fn small(t: (Int, Option[Str])) -> Str {
+    match t {
+        (1 | 2, Some("a" | "b") | None) => "small",
+        (n, Some(_)) | (n, None) if n > 100 => "big {n}",
+        _ => "?",
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    for s in [Circle(1.0), Ring(2.0, 3.0), Rect(1.0, 1.0), Rect(1.0, 2.0), Point] {
+        out.print(kind(s))
+    }
+    for t in [(1, Some("a")), (2, None), (1, Some("c")), (200, Some("z")), (300, None), (3, None)] {
+        out.print(small(t))
+    }
+    let words = [Some("x"), None, Some("y")]
+    let mut n = 0
+    for w in words {
+        match w {
+            Some("x" | "y") | None => { n = n + 1 },
+            Some(_) => (),
+        }
+    }
+    out.print("{n}")
+}

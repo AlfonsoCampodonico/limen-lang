@@ -1,0 +1,15 @@
+interface Container[T] {
+    fn get(self, i: Int) -> Option[T]
+}
+
+struct Blob {
+    n: Int,
+}
+
+fn get(self: Blob, i: Int) -> Option[Str] {
+    None
+}
+
+fn f[C: Container[Int, Str]](c: C) {}
+
+fn main() {}

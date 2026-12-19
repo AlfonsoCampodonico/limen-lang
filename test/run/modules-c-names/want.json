@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "modules-c-names.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["a", "a_b"],
+  "stdout": "a.b_c a_b.c a_b_c\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "order-assign-list.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[1, 2] 5\n",
+  "stderr": "",
+  "exit": 0
+}

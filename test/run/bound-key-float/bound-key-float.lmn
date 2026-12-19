@@ -1,0 +1,7 @@
+fn f[K: Key](k: K) -> Map[K, Int] {
+    map([(k, 1)])
+}
+
+fn main() {
+    let m = f(1.5)
+}

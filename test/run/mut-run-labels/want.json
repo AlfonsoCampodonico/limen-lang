@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "mut-run-labels.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "v\ni\n[7]\n",
+  "stderr": "",
+  "exit": 0
+}

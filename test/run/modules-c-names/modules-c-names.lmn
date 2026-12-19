@@ -1,0 +1,10 @@
+use a
+use a_b
+
+fn a_b_c() -> Str {
+    "a_b_c"
+}
+
+fn main(root: Root) {
+    root.stdout.print("{a.b_c()} {a_b.c()} {a_b_c()}")
+}

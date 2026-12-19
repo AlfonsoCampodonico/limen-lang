@@ -1,0 +1,8 @@
+fn main(root: Root) {
+    let n = 42
+    let x = -1234567.891
+    let b: UInt8 = 200
+    let f: Float32 = 2.5
+    root.stdout.print("[{3.14159:.2}] [{n:>6}] [{n:<6}] [{n:^6}] [{"ab":*^6}] [{n:x}] [{255:X}] [{n:08b}] [{n:o}]")
+    root.stdout.print("[{x:,.2}] [{1234567:_}] [{n:+}] [{-42:05}] [{0.4567:.1%}] [{(-1).to_uint64():x}] [{b:b}] [{f:.3}] [{true:>5}]")
+}

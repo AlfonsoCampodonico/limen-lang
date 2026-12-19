@@ -1,0 +1,12 @@
+enum E {
+    P,
+}
+
+struct S[T] {
+    Int,
+    Option[Int],
+    E,
+    T,
+}
+
+fn main(root: Root) {}

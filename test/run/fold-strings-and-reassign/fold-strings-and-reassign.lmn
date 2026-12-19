@@ -1,0 +1,11 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let mut s = ""
+    let mut i = 0
+    while i < 5 {
+        s = s + i.to_str()
+        i = i + 1
+    }
+    let joined = ["a", "b", "c"].fold("", |acc, x| acc + x + ".")
+    out.print("{s} {joined}")
+}

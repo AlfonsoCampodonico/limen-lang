@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "private-fields.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["queue"],
+  "stdout": "a b 1 a <a>\nqueue.Queue { name: \"a\", items: [1, 2], Named: queue.Named { label: \"a\" }, Inner: queue.Inner { depth: 3 } }\nfalse true\nb\n1c\n3\ndebug warn 2 4\n{\"note\":\"n\",\"total\":5}\n[1,2]\n",
+  "stderr": "",
+  "exit": 0
+}

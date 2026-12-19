@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "mut-iface-bound.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0111",
+  "says": "its `name` takes `mut self`, but `Named` declares `self`"
+}

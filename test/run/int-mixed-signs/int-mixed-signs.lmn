@@ -1,0 +1,6 @@
+fn f(x: Int16) {}
+
+fn main(root: Root) {
+    let b: UInt16 = 7
+    f(b)
+}

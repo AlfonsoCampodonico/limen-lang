@@ -1,0 +1,54 @@
+use yaml
+
+// the node at a path of keys and indexes ("0" and so on for an index)
+fn dig(n: yaml.Node, path: List[Str]) -> yaml.Node {
+    let mut at = n
+    for p in path {
+        at = match p.parse_int() {
+            Some(i) => at.at(i) ?? yaml.Null,
+            None => at.get(p) ?? yaml.Null,
+        }
+    }
+    at
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let fs = root.fs
+    for f in (fs.list("")?).sort() {
+        if f.ends_with(".yaml") {
+            match yaml.parse_all(fs.read(f)?) {
+                Ok(docs) => {
+                    for d in docs {
+                        out.print("{f}: {dig(d, ["kind"]).as_str() ?? "?"} {dig(d, ["metadata", "name"]).as_str() ?? "?"}")
+                    }
+                },
+                Err(e) => out.print("{f}: {e}"),
+            }
+        }
+    }
+    match yaml.parse_all(fs.read("staticsite-crd.yaml")?) {
+        Ok(docs) => out.print("{dig(docs[0], ["spec", "versions", "0", "schema", "openAPIV3Schema", "properties", "spec", "properties", "replicas", "default"])} {dig(docs[0], ["spec", "names", "shortNames"])}"),
+        Err(e) => out.print(e),
+    }
+    match yaml.parse(fs.read("hello-site.yaml")?) {
+        Ok(d) => out.print("{(dig(d, ["spec", "html"]).as_str() ?? "").lines()}"),
+        Err(e) => out.print(e),
+    }
+    let kubeconfig = "apiVersion: v1\nkind: Config\nclusters:\n- cluster:\n    certificate-authority-data: LS0tLS1CRUdJTg==\n    server: https://127.0.0.1:6443\n  name: kind-dev\ncontexts:\n- context: \{cluster: kind-dev, user: admin, namespace: default\}\n  name: kind-dev\ncurrent-context: kind-dev\npreferences: \{\}\nusers:\n- name: admin\n  user:\n    token: abc.def\n"
+    match yaml.parse(kubeconfig) {
+        Ok(c) => out.print("{dig(c, ["current-context"]).as_str()} {dig(c, ["clusters", "0", "cluster", "server"]).as_str()} {dig(c, ["contexts", "0", "context", "user"]).as_str()} {dig(c, ["users", "0", "user", "token"]).as_str()}"),
+        Err(e) => out.print(e),
+    }
+    let manifest = "apiVersion: v1\nkind: Service\nmetadata:\n  name: web\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 2\n"
+    match yaml.parse_all(manifest) {
+        Ok(docs) => out.print("{docs.len()} {docs.map(|d| dig(d, ["kind"]).as_str() ?? "?")} {dig(docs[1], ["spec", "replicas"]).as_int()}"),
+        Err(e) => out.print(e),
+    }
+    match yaml.parse(manifest) {
+        Ok(_) => out.print("parsed"),
+        Err(e) => out.print(e),
+    }
+    out.print("{yaml.parse("")} {yaml.parse_all("")} {yaml.parse("# only a comment\n")}")
+    Ok(())
+}

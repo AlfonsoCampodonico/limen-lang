@@ -1,0 +1,39 @@
+use log
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    // lines to a function of the program's own
+    let lines: Shared[List[Str]] = shared([])
+    let l = log.to(|line| { let _ = lines.update(|ls| ls + [line]) })
+    l.int("n", 3).info("to a function")
+    l.debug("below the level")
+    l.json().bool("ok", true).warn("json too")
+    out.print("{lines.get()}")
+    // records: the parts apart, the typed fields marked
+    let recs: Shared[List[log.Record]] = shared([])
+    let r = log.to_records(|rec| { let _ = recs.update(|rs| rs + [rec]) }).level(log.Debug).field("s", "a b").float("f", 0.5)
+    r.debug("a record")
+    r.with_clock(root.clock).info("timed")
+    for rec in recs.get() {
+        out.print("{rec.time.is_some()} {rec.level} {rec.msg} {rec.fields.map(|f| "{f.key}={f.value}/{f.bare}")}")
+    }
+    out.print(recs.get()[0].line(log.Json))
+    out.print(recs.get()[0].line(log.Text))
+    // tee: written where the logger writes, and handed over too, at its level only
+    let teed: Shared[List[Str]] = shared([])
+    let t = log.to_stdout(out).tee(|rec| { let _ = teed.update(|ts| ts + [rec.msg]) }).tee(|rec| { let _ = teed.update(|ts| ts + ["2:" + rec.msg]) })
+    t.info("shown and teed")
+    t.debug("neither")
+    out.print("{teed.get()}")
+    out.print(log.to_stdout(out).int("k", 1).field("t", "x").record(Some(5), log.Error, "built").line(log.Json))
+    // a file, appended to a line at a time
+    let _ = root.fs.remove("app.log")
+    let f = log.to_file(root.fs, "app.log").json()
+    f.info("one")
+    f.int("n", 2).error("two")
+    out.print((root.fs.read("app.log")?).trim())
+    // a line that cannot be written is lost, and the program goes on
+    log.to_file(root.fs.read_only(), "nope.log").info("lost")
+    out.print("{root.fs.exists("nope.log")}")
+    Ok(())
+}

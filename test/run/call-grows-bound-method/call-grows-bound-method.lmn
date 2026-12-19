@@ -1,0 +1,25 @@
+interface Walk {
+    fn walk(self, n: Int) -> Int
+}
+
+struct Leaf {
+    x: Int,
+}
+
+fn walk(self: Leaf, n: Int) -> Int {
+    n
+}
+
+struct Box[T] {
+    v: T,
+}
+
+fn walk[T: Walk](self: Box[T], n: Int) -> Int {
+    go(Box { v: self }, n)
+}
+
+fn go[W: Walk](w: W, n: Int) -> Int {
+    if n == 0 { 0 } else { w.walk(n - 1) }
+}
+
+fn main() {}

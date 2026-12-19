@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let t = (1, 2)
+    let q = { t with x: 1 }
+}

@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let xs = [1, 2, 3]
+    let v: Simd[Int, 2] = simd(xs, -1)
+    root.stdout.print("{v}")
+}

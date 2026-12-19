@@ -1,0 +1,71 @@
+fn spin(n: Int) -> Int {
+    let mut i = 0
+    while i >= 0 {
+        i = i + 1
+    }
+    n
+}
+
+fn later(clock: Clock, n: Int) -> Int {
+    clock.sleep(1)
+    n + 1
+}
+
+fn bump(m: Map[Str, Int], k: Str) -> Map[Str, Int] {
+    let mut m2 = m
+    m2[k] = (m.get(k) ?? 0) + 1
+    m2
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let clock = root.clock
+    let hits = atomic(0)
+    let total = shared(0)
+    let seen: Shared[Map[Str, Int]] = shared(map())
+    let r = group g {
+        for t in 0..<16 {
+            g.go(|| {
+                let mut i = 0
+                while i < 500 {
+                    hits.add(1)
+                    total.update(|n| n + 1)
+                    i = i + 1
+                }
+                seen.update(|m| bump(m, "k{t % 4}"))
+                seen.update(|m| bump(m, "all"))
+                hits.get() >= 500
+            })
+        }
+    }
+    let m = seen.get()
+    out.print("{hits.get()} {total.get()} {r.all(|x| x)} {m.len()} {m.get("all") ?? 0} {m.get("k0") ?? 0} {m.get("k3") ?? 0}")
+    let a = atomic(5)
+    out.print("{a.add(2)} {a.swap(10)} {a.compare_and_set(10, 11)} {a.compare_and_set(10, 12)} {a.get()}")
+    a.set(-1)
+    out.print("{a.add(1)} {[a, a].len()}")
+    let s = shared([1, 2])
+    let before = s.get()
+    let after = s.update(|xs| {
+        let mut ys = xs
+        ys.push(3)
+        ys
+    })
+    s.set(after + [4])
+    out.print("{before} {after} {s.get()}")
+    let p = catch(|| s.update(|xs| {
+        if xs.len() > 0 {
+            panic("no")
+        }
+        xs
+    }))
+    out.print("{p} {s.get()}")
+    let w = catch(|| total.update(|n| later(clock, n)))
+    out.print("{w} {total.get()}")
+    let c = shared(1)
+    let d = group g until clock.after(30) {
+        g.go(|| c.update(|n| spin(n)))
+        g.go(|| c.update(|n| n + 10))
+    }
+    out.print("{d.len()} {c.get() == 1 || c.get() == 11}")
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "proto-enum.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "080312020002\ntrue\n\ntrue\nErr(\"`p`: `Phase` has no variant numbered 1\")\n",
+  "stderr": "",
+  "exit": 0
+}

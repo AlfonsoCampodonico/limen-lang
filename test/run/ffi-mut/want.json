@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "ffi-mut.lmn",
+  "grants": ["foreign=limentest"],
+  "args": [],
+  "stdout": "[Big { a: 4, b: 6, on: false, h: Handle { addr: 103 }, x: 3.0 }] -3\ncancelled 5\n[None] 5 2\n",
+  "stderr": "",
+  "exit": 0
+}

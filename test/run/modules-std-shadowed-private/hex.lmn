@@ -1,0 +1,11 @@
+pub struct Digest {
+    pub text: Str,
+}
+
+pub fn encode(b: Bytes) -> Str {
+    "mine:{b.len()}"
+}
+
+pub fn digit(b: Int) -> Int {
+    -7
+}

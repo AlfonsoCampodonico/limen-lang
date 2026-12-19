@@ -1,0 +1,9 @@
+foreign "c" {
+    fn pthread_create(thread: Out[Handle], attr: Handle, start: Kept[fn(Handle)], arg: Handle) -> Int32
+    fn pthread_join(thread: Handle, result: Handle) -> Int32
+}
+
+fn main(root: Root) {
+    let c: Chan[Int] = channel(1)
+    let _ = pthread_create(root.foreign, Handle { addr: 0 }, c, Handle { addr: 0 })
+}

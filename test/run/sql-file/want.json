@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "sql-file.lmn",
+  "grants": ["fs=@FIXTURE@"],
+  "args": [],
+  "stdout": "true\nSome(\"saved\")\nErr(Failed(\"sql: exec: attempt to write a readonly database\"))\ntrue\nErr(Denied(\"fs: path escapes the granted directory\"))\nErr(Denied(\"fs: absolute paths are not allowed; paths are relative to the granted directory\"))\nErr(Failed(\"fs: directory of `no/such/dir.db` does not exist\"))\n",
+  "stderr": "",
+  "exit": 0
+}

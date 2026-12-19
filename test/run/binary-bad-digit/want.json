@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "binary-bad-digit.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0005"]
+}

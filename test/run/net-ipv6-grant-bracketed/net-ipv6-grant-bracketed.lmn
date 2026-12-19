@@ -1,0 +1,38 @@
+fn try(n: Net, addr: Str) -> Str {
+    match n.connect(addr) {
+        Ok(c) => {
+            c.close()
+            "connected"
+        },
+        Err(e) => "{e}",
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let port = root.args()[0]
+    let l = root.listen.on("[::1]:{port}")?
+    let narrow = root.net.only("[::1]:{port}")
+    let bare = root.net.only("::1:{port}")
+    let other = root.net.only("[::1]:1")
+    let r = group g {
+        g.go(|| {
+            let mut on = true
+            while on {
+                match l.accept() {
+                    Ok(c) => c.close(),
+                    Err(_) => {
+                        on = false
+                    },
+                }
+            }
+            ""
+        })
+        g.go(|| {
+            let got = [try(narrow, "[::1]:{port}"), try(bare, "[::1]:{port}"), try(root.net, "[::1]:{port}"), try(other, "[::1]:1")].join(" ")
+            l.close()
+            got
+        })
+    }
+    root.stdout.print(r[1])
+    Ok(())
+}

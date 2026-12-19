@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "format-spec-kind.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0150",
+  "says": "format spec `x` needs an integer, but this value is `Str`"
+}

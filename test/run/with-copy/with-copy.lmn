@@ -1,0 +1,55 @@
+struct User {
+    name: Str,
+    tags: List[Str],
+    age: Int,
+}
+
+struct Pair[A, B] {
+    first: A,
+    second: B,
+}
+
+fn older(u: User) -> User { { u with age: u.age + 1 } }
+
+fn make(out: Stdout) -> User {
+    out.print("make")
+    User { name: "m", tags: [], age: 0 }
+}
+
+fn side(out: Stdout, n: Int) -> Int {
+    out.print("side {n}")
+    n
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let a = User { name: "ann", tags: ["x"], age: 30 }
+    let b = { a with name: "bob" }
+    out.print("{a} {b}")
+    // the original is used again, so this one is a copy
+    let mut c = older(b)
+    out.print("{b.age} {c.age}")
+    c = { c with tags: ["y", "z"], age: 1 }
+    let name = "cy"
+    out.print("{c} {{ c with name }}")
+    // generic structs, and a base that is not a variable: evaluated first
+    let p = Pair { first: 1, second: "one" }
+    out.print("{{ p with second: "uno" }} {{ make(out) with age: side(out, 7) }.age}")
+    // in a loop, and captured by a closure
+    let mut u = User { name: "loop", tags: [], age: 0 }
+    for i in 0..<3 {
+        let mut t = u.tags
+        t.push("t{i}")
+        u = { u with age: u.age + i, tags: t }
+    }
+    let rename = |n: Str| { u with name: n }
+    out.print("{u} {rename("other").name} {u.name}")
+    let users = [a, b].map(|x| { x with tags: [] })
+    out.print("{users}")
+    let multi = {
+        u with
+        name: "multi",
+        age: 99,
+    }
+    out.print("{multi.name} {multi.age}")
+}

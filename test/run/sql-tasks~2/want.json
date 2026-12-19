@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "sql-tasks.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[50, 50, 50, 50, 50, 50, 50, 50] true\n400 9800\n[None, None] 400 1 true\n",
+  "stderr": "",
+  "exit": 0
+}

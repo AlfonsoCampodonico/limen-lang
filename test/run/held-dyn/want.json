@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "held-dyn.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0112"]
+}

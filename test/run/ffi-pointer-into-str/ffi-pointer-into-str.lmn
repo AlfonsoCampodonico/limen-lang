@@ -1,0 +1,16 @@
+foreign "c" {
+    fn strtod(s: Str, end: Out[Handle]) -> Float
+    fn strnlen(p: Handle, max: Int) -> Int
+}
+
+fn main(root: Root) {
+    let c = root.foreign
+    let s = "3.25 kg".to_upper().to_lower()
+    let (x, end) = strtod(c, s)
+    let mut junk: List[Str] = []
+    for i in 0..<200000 {
+        junk.push("{i}")
+    }
+    let used = s.len() - strnlen(c, end, s.len())
+    root.stdout.print("{x} [{s.slice(used, s.len())}] {junk.len()}")
+}

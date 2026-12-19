@@ -1,0 +1,14 @@
+pub interface Container[T] {
+    fn get(self, i: Int) -> Option[T]
+    fn len(self) -> Int
+}
+
+pub struct Sorted[T: Ordered] {
+    pub items: List[T],
+}
+
+pub fn last[C: Container[T], T](c: C) -> Option[T] {
+    c.get(c.len() - 1)
+}
+
+pub type Ints = Container[Int]

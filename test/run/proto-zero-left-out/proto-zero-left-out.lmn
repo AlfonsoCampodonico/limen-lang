@@ -1,0 +1,18 @@
+use hex
+use protobuf
+
+struct Z {
+    @field(1) a: Int,
+    @field(2) b: Str,
+    @field(3) c: Bool,
+    @field(4) d: Float,
+    @field(5) e: Bytes,
+    @field(6) f: List[Int],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(hex.encode(protobuf.encode(Z { a: 0, b: "", c: false, d: 0.0, e: bytes([]), f: [] })))
+    let back: Result[Z, Str] = protobuf.decode(protobuf.encode(Z { a: 0, b: "", c: false, d: 0.0, e: bytes([]), f: [] }))
+    out.print("{back == Ok(Z { a: 0, b: "", c: false, d: 0.0, e: bytes([]), f: [] })}")
+}

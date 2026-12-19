@@ -1,0 +1,5 @@
+foreign "limen" {
+    fn limen_copy(p: Handle, n: Int) -> Bytes
+}
+
+fn main() {}
