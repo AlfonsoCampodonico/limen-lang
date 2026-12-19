@@ -222,7 +222,7 @@ fn main(root: Root) -> Int {
         // the language server is the OCaml compiler's, installed beside
         // limen as limen-lsp
         // the language server written in Limen, while it is tried
-        ["lsp"] if root.env.get("LIMEN_LSP") == Some("limen") => lsp.serve(lsp.Server { out: root.stdout, err, stdin: root.stdin, fs: root.fs, place, exec: root.exec, env: root.env, rand: root.rand }),
+        ["lsp"] if root.env.get("LIMEN_LSP") == Some("limen") => lsp.serve(lsp.Server { out: root.stdout, err, stdin: root.stdin, fs: root.fs, place, exec: root.exec, env: root.env, rand: root.rand, tm }),
         ["lsp"] => {
             let me = root.env.get("LIMEN_BIN") ?? ""
             let lsp = if me == "" { "limen-lsp" } else { paths.concat(paths.dirname(me), "limen-lsp") }

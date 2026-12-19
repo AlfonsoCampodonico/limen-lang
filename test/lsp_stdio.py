@@ -171,8 +171,8 @@ assert p.wait(timeout=5) == 0
 
 if os.environ.get("LIMEN_LSP") == "limen":
     # ---------- lints: the server written in Limen lints in process ----------
-    # They come with the checker's diagnostics, when the editor's text is
-    # the saved file's and the program checks.
+    # When the editor's text is the saved file's and the program checks,
+    # they are published after the checker's diagnostics.
     p = subprocess.Popen([exe, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=quiet)
     send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
     assert recv()["result"]["capabilities"]["textDocumentSync"] == {"openClose": True, "change": 1, "save": True}
@@ -195,6 +195,7 @@ if os.environ.get("LIMEN_LSP") == "limen":
     with open(lint_path, "w") as f:
         f.write(lint)
     did_open(luri, lint)
+    assert codes(recv(), luri) == []
     linted = recv()
     assert codes(linted, luri) == ["L0001"], linted
     warning = linted["params"]["diagnostics"][0]

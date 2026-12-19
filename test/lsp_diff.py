@@ -76,9 +76,17 @@ def strip_ids(msgs):
 def normal(method, msgs):
     # lints: the OCaml server has them from a `limen lint` it runs, which
     # it is not given here
+    # (the server written in Limen publishes them after the diagnostics: a
+    # publish that says nothing new once they are left out is dropped)
+    kept, seen = [], []
     for m in msgs:
         if m.get("method") == "textDocument/publishDiagnostics":
             m["params"]["diagnostics"] = [x for x in m["params"]["diagnostics"] if not x["code"].startswith("L")]
+            if m in seen:
+                continue
+            seen.append(m)
+        kept.append(m)
+    msgs[:] = kept
     if method == "textDocument/codeAction":
         for m in msgs:
             if isinstance(m.get("result"), list):

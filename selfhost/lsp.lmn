@@ -24,6 +24,7 @@ use lint
 use loader
 use mcp
 use parser
+use phases
 use paths
 use prelude
 use refs
@@ -40,6 +41,8 @@ pub struct Server {
     pub exec: Exec,
     pub env: Env,
     pub rand: Rand,
+    // says how long each check's phases take, when LIMEN_PHASES asks
+    pub tm: Option[phases.Timer],
 }
 
 // A program loaded and checked: its items and what the checker learned,
@@ -50,12 +53,18 @@ struct Analysis {
     program: Option[refs.Program],
     all: List[diag.Diag],
     files: List[diag.Source],
+    // what the next analysis may take again
+    cache: loader.Cache,
 }
 
-// A document as last checked. `diags` are those in the file itself;
-// `clean`, that the whole program checks, the modules it uses included;
-// `paths`, the files its program is made of. The reference index is built
-// on first use.
+// A document as last checked. `a` checks the bodies of the document's
+// own file only (typecheck.check_file), which is what its diagnostics,
+// hovers and tokens need, and is done on every change; `whole` checks the
+// whole program, for what reaches into the other files (references,
+// rename, lints), and is done when one asks. `diags` are those in the
+// file itself; `clean`, that its program has no error the quick check
+// sees; `paths`, the files its program is made of. The reference indexes
+// and the tokens are built on first use.
 struct Doc {
     uri: Str,
     path: Str,
@@ -69,10 +78,18 @@ struct Doc {
     lints: List[diag.Diag],
     occs: Option[List[refs.Occ]],
     sem: Option[List[Sem]],
+    whole: Option[Analysis],
+    whole_occs: Option[List[refs.Occ]],
 }
 
 struct State {
     docs: Map[Str, Doc],
+    // the modules parsed so far, by path and file number (loader.Parsed),
+    // and each document's other modules renamed, by its path
+    parses: Map[Str, loader.Parsed],
+    renamed: Map[Str, loader.Renamed],
+    // the documents to lint once the answers are out, by URI, in order
+    lint_queue: List[Str],
     shutdown: Bool,
     exit: Bool,
 }
@@ -192,17 +209,18 @@ fn slice(text: Str, sp: ast.Span) -> Str {
 
 // ---------- analysis ----------
 
-fn analyze(sv: Server, path: Str, text: Str, overlay: Map[Str, Str]) -> Analysis {
+fn analyze(sv: Server, st: State, path: Str, text: Str, overlay: Map[Str, Str], whole: Bool) -> Analysis {
     let std = sources.std()
     let methods = std.get("methods.lmn") ?? ""
     let var = |name: Str| sv.env.get(name) ?? ""
     // the packages come from limen.lock and the cache: nothing is fetched
     let git = gitdeps.Git { exec: sv.exec, rand: sv.rand, limen_cache: var("LIMEN_CACHE"), xdg_cache_home: var("XDG_CACHE_HOME"), home: var("HOME"), write_lock: false, offline: true }
-    let p = loader.load_overlay(sv.fs, std, sv.place, path, text, Some(git), overlay)
+    let p = loader.load_overlay(sv.fs, std, sv.place, path, text, Some(git), overlay, loader.Cache { parses: st.parses, renamed: st.renamed.get(path) }, sv.tm)
     if !p.diags.is_empty() {
-        return Analysis { loaded: None, checked: None, program: None, all: p.diags, files: p.files }
+        return Analysis { loaded: None, checked: None, program: None, all: p.diags, files: p.files, cache: p.cache }
     }
-    let c = typecheck.check_program(p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0))
+    let outside = p.packages.map(|x| x.0)
+    let c = if whole { typecheck.check_program(p.items, p.files, p.next_id, methods, p.forwarders, outside) } else { typecheck.check_file(sv.tm, p.items, p.files, p.next_id, methods, p.forwarders, outside, 0) }
     let files = p.files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }, diag.Source { path: "<std>/limen.toml", text: std.get("limen.toml") ?? "" }]
     // the methods struct embedding added are not the program's names
     let own = c.items.filter(|it| match it {
@@ -210,7 +228,18 @@ fn analyze(sv: Server, path: Str, text: Str, overlay: Map[Str, Str]) -> Analysis
         _ => true,
     })
     let program = refs.Program { files, state: c.state, items: own, alias_uses: p.alias_uses }
-    Analysis { loaded: Some(p), checked: Some(c), program: Some(program), all: p.warnings + c.diags, files }
+    Analysis { loaded: Some(p), checked: Some(c), program: Some(program), all: p.warnings + c.diags, files, cache: p.cache }
+}
+
+// What an analysis of the document at `path` leaves for the next.
+fn keep(mut st: State, path: Str, c: loader.Cache) {
+    st.parses = st.parses.merge(c.parses)
+    match c.renamed {
+        Some(r) => {
+            st.renamed[path] = r
+        },
+        None => {},
+    }
 }
 
 // The program's own items (struct embedding's methods left out).
@@ -282,8 +311,9 @@ fn under(sv: Server, dir: Str, path: Str) -> Bool {
     inside(dir, path) || inside(real(dir), real(path))
 }
 
-// The editor's text is the saved file's, the program checks, and the file
-// is the user's own: what is saved can be linted.
+// The editor's text is the saved file's, the program checks as far as
+// the quick check sees, and the file is the user's own: what is saved may
+// be linted, once the whole program checks.
 fn lintable(sv: Server, d: Doc) -> Bool {
     if !d.clean || under(sv, std_dir(sv), d.path) || under(sv, cache_dir(sv), d.path) {
         return false
@@ -294,11 +324,72 @@ fn lintable(sv: Server, d: Doc) -> Bool {
     }
 }
 
-// The lints of the document's own file.
-fn lints_of(d: Doc) -> List[diag.Diag] {
-    match (d.a.loaded, d.a.checked) {
-        (Some(p), Some(c)) => lint.program(p, c, d.a.files, false).filter(|g| g.code.starts_with("L") && g.span.file == 0),
+// The lints of the document's own file, when the whole program checks.
+fn lints_of(sv: Server, mut st: State, uri: Str) -> List[diag.Diag] {
+    let w = whole_of(sv, mut st, uri)
+    match (w.loaded, w.checked) {
+        (Some(p), Some(c)) if w.all.all(|g| g.warning) => lint.program(p, c, w.files, false).filter(|g| g.code.starts_with("L") && g.span.file == 0),
         _ => [],
+    }
+}
+
+fn want_lint(mut st: State, uri: Str) {
+    if !st.lint_queue.contains(uri) {
+        st.lint_queue.push(uri)
+    }
+}
+
+// Lint the documents put down for it, and publish the lints that are not
+// the ones already shown. They go out after the checker's diagnostics and
+// the answers, as `limen lint` takes longer than a check.
+fn run_lints(sv: Server, mut st: State) -> List[mcp.J] {
+    let mut out: List[mcp.J] = []
+    let todo = st.lint_queue
+    st.lint_queue = []
+    for u in todo {
+        match st.docs.get(u) {
+            Some(o) if lintable(sv, o) => {
+                let ls = lints_of(sv, mut st, u)
+                if ls != o.lints {
+                    let o2 = { st.docs[u] with lints: ls }
+                    st.docs[u] = o2
+                    out.push(publish(o2))
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+// The whole program checked, done now if it is not yet.
+fn whole_of(sv: Server, mut st: State, uri: Str) -> Analysis {
+    let d = st.docs[uri]
+    match d.whole {
+        Some(w) => w,
+        None => {
+            let w = analyze(sv, st, d.path, d.text, overlay(st, d.path), true)
+            keep(mut st, d.path, w.cache)
+            st.docs[uri] = { d with whole: Some(w) }
+            w
+        },
+    }
+}
+
+// The whole program's reference index, built now if it is not yet.
+fn whole_occs_of(sv: Server, mut st: State, uri: Str) -> List[refs.Occ] {
+    let w = whole_of(sv, mut st, uri)
+    let d = st.docs[uri]
+    match d.whole_occs {
+        Some(o) => o,
+        None => {
+            let o = match w.program {
+                Some(p) => refs.index(p),
+                None => [],
+            }
+            st.docs[uri] = { d with whole_occs: Some(o) }
+            o
+        },
     }
 }
 
@@ -311,7 +402,8 @@ fn lints_of(d: Doc) -> List[diag.Diag] {
 // the same; `lint` asks for them to be found again when it can be linted.
 fn open_doc(sv: Server, mut st: State, uri: Str, text: Str, dependents: Bool, lint: Bool) -> List[mcp.J] {
     let path = path_of_uri(uri)
-    let a = analyze(sv, path, text, overlay(st, path))
+    let a = analyze(sv, st, path, text, overlay(st, path), false)
+    keep(mut st, path, a.cache)
     let clean = a.checked.is_some() && a.all.all(|g| g.warning)
     let before = st.docs.get(uri)
     let kept = match before {
@@ -330,11 +422,11 @@ fn open_doc(sv: Server, mut st: State, uri: Str, text: Str, dependents: Bool, li
         (None, Some(d)) => d.known,
         (None, None) => [],
     }
-    let mut d = Doc { uri, path, text, a, diags: a.all.filter(|g| g.span.file == 0), paths: ps, known, clean, lints: kept, occs: None, sem: None }
-    if lint && lintable(sv, d) {
-        d = { d with lints: lints_of(d) }
-    }
+    let d = Doc { uri, path, text, a, diags: a.all.filter(|g| g.span.file == 0), paths: ps, known, clean, lints: kept, occs: None, sem: None, whole: None, whole_occs: None }
     st.docs[uri] = d
+    if lint {
+        want_lint(mut st, uri)
+    }
     let mut out = [publish(d)]
     if dependents {
         let others = st.docs.values().filter(|o| o.uri != uri && o.paths.contains(path)).map(|o| (o.uri, o.text)).sort_by(|x| x.0)
@@ -356,8 +448,13 @@ fn occs_of(mut st: State, uri: Str) -> List[refs.Occ] {
     match d.occs {
         Some(o) => o,
         None => {
+            // the other files' bodies were not checked: their names are
+            // taken from their declarations alone
             let o = match d.a.program {
-                Some(p) => refs.index(p),
+                Some(p) => refs.index({ p with items: p.items.map(|it| match it {
+                    IFn(f) if f.span.file != 0 => IFn({ f with body: { f.body with stmts: [], tail: None } }),
+                    _ => it,
+                }) }),
                 None => [],
             }
             st.docs[uri] = { d with occs: Some(o) }
@@ -531,14 +628,16 @@ fn actions(sv: Server, st: State, d: Doc, lo: Int, hi: Int) -> mcp.J {
 
 // ---------- rename ----------
 
-fn rename(sv: Server, st: State, d: Doc, off: Int, nw: Str) -> Result[mcp.J, Str] {
-    let (p, c) = match (d.a.program, d.a.checked) {
+fn rename(sv: Server, mut st: State, uri: Str, off: Int, nw: Str) -> Result[mcp.J, Str] {
+    let w = whole_of(sv, mut st, uri)
+    let d = st.docs[uri]
+    let (p, c) = match (w.program, w.checked) {
         (Some(p), Some(c)) => (p, c),
         _ => {
             return Err("the file has errors that stop it from loading")
         },
     }
-    let files = d.a.files
+    let files = w.files
     let base = overlay(st, d.path)
     let load = |changed: List[(Int, Str)]| {
         let mut ov = base
@@ -550,10 +649,10 @@ fn rename(sv: Server, st: State, d: Doc, off: Int, nw: Str) -> Result[mcp.J, Str
                 ov[path_of(files, f)] = t
             }
         }
-        let b = analyze(sv, d.path, main, ov)
+        let b = analyze(sv, st, d.path, main, ov, true)
         refs.Reloaded { program: b.program, diags: b.all }
     }
-    match refs.rename(p, c.prelude, d.a.all, load, 0, off, nw) {
+    match refs.rename(p, c.prelude, w.all, load, 0, off, nw) {
         Err(m) => Err(m),
         Ok(edits) => Ok(obj([("changes", JObj(edits.map(|fe| {
             let text = text_of(files, fe.0)
@@ -786,7 +885,7 @@ fn member_completions(sv: Server, st: State, d: Doc, off: Int) -> Option[List[mc
     }
     let ov = overlay(st, d.path)
     for patched in [text.slice(0, recv_end) + text.slice(eol, text.len()), text.slice(0, recv_end) + text.slice(stop, text.len())] {
-        let a = analyze(sv, d.path, patched, ov)
+        let a = analyze(sv, st, d.path, patched, ov, false)
         let (p, c) = match (a.program, a.checked) {
             (Some(p), Some(c)) => (p, c),
             _ => {
@@ -940,7 +1039,7 @@ fn label_completions(sv: Server, st: State, d: Doc, off: Int) -> List[mcp.J] {
             while eol < bs.len() && bs[eol] != 10 {
                 eol = eol + 1
             }
-            items_of(analyze(sv, d.path, text.slice(0, p) + "()" + text.slice(eol, text.len()), overlay(st, d.path)))
+            items_of(analyze(sv, st, d.path, text.slice(0, p) + "()" + text.slice(eol, text.len()), overlay(st, d.path), false))
         },
     }
     let fns = match items {
@@ -1459,22 +1558,11 @@ fn handle(sv: Server, mut st: State, msg: mcp.J) -> List[mcp.J] {
                     return []
                 },
             }
-            let mut out: List[mcp.J] = []
-            let users = st.docs.values().filter(|o| o.uri == doc_uri || o.paths.contains(d.path)).map(|o| o.uri).sort()
-            for u in users {
-                match st.docs.get(u) {
-                    Some(o) if lintable(sv, o) => {
-                        let ls = lints_of(o)
-                        if ls != o.lints {
-                            let o2 = { o with lints: ls }
-                            st.docs[u] = o2
-                            out.push(publish(o2))
-                        }
-                    },
-                    _ => {},
-                }
+            want_lint(mut st, doc_uri)
+            for u in st.docs.values().filter(|o| o.uri != doc_uri && o.paths.contains(d.path)).map(|o| o.uri).sort() {
+                want_lint(mut st, u)
             }
-            out
+            []
         },
         "textDocument/didClose" => {
             st.docs.remove(doc_uri)
@@ -1500,9 +1588,10 @@ fn handle(sv: Server, mut st: State, msg: mcp.J) -> List[mcp.J] {
                     JBool(false) => false,
                     _ => true,
                 }
-                let occs = occs_of(mut st, d.uri)
+                let occs = whole_occs_of(sv, mut st, d.uri)
+                let files = whole_of(sv, mut st, d.uri).files
                 match refs.at(occs, 0, off) {
-                    Some(o) => reply(JList(refs.references(occs, o.key).filter(|r| with_decl || !r.def).map(|r| location(sv, st, d.a.files, r.span)))),
+                    Some(o) => reply(JList(refs.references(occs, o.key).filter(|r| with_decl || !r.def).map(|r| location(sv, st, files, r.span)))),
                     None => reply(JNull),
                 }
             },
@@ -1516,7 +1605,7 @@ fn handle(sv: Server, mut st: State, msg: mcp.J) -> List[mcp.J] {
             None => reply(JNull),
         },
         "textDocument/rename" => match position(st, params) {
-            Some((d, off)) => match rename(sv, st, d, off, str_of(mcp.member("newName", params))) {
+            Some((d, off)) => match rename(sv, mut st, d.uri, off, str_of(mcp.member("newName", params))) {
                 Ok(r) => reply(r),
                 Err(m) => [error(id, -32803, m)],
             },
@@ -1593,7 +1682,7 @@ fn write_message(out: Stdout, j: mcp.J) {
 // Answer each message until `exit`, or the end of input: 0 after a
 // `shutdown`, 1 without one.
 pub fn serve(sv: Server) -> Int {
-    let mut st = State { docs: map(), shutdown: false, exit: false }
+    let mut st = State { docs: map(), parses: map(), renamed: map(), lint_queue: [], shutdown: false, exit: false }
     while !st.exit {
         let body = match read_message(sv.stdin) {
             Some(b) => b,
@@ -1604,6 +1693,9 @@ pub fn serve(sv: Server) -> Int {
         match mcp.parse(body) {
             Ok(msg) => {
                 for r in handle(sv, mut st, msg) {
+                    write_message(sv.out, r)
+                }
+                for r in run_lints(sv, mut st) {
                     write_message(sv.out, r)
                 }
             },
