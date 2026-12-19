@@ -1,0 +1,8 @@
+struct P {
+    x: Int,
+}
+
+fn main() {
+    let mut m = map([("a", P { x: 1 })])
+    m["b"].x = 2
+}

@@ -1,0 +1,10 @@
+struct Pair {
+    a: Int,
+    rest: Wrap,
+}
+
+struct Wrap {
+    p: Pair,
+}
+
+fn main() {}

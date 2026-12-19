@@ -1,0 +1,11 @@
+use json
+use kc
+use yaml
+
+fn main(root: Root) {
+    let c: Result[kc.Config, Str] = yaml.decode("current-context: prod\nname: x\n")
+    root.stdout.print("{c}")
+    let j: Result[kc.Config, Str] = json.decode("\{\"name\": \"y\"\}")
+    root.stdout.print("{j}")
+    root.stdout.print(json.encode(kc.Config { current_context: "a", name: "b" }))
+}

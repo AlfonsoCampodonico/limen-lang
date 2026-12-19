@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "panic-fn.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: boom\n",
+  "exit": 1
+}

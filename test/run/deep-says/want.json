@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "deep-says.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0010",
+  "says": "nested more than 256 deep"
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "held-assert-eq.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "`assert_eq` compares values, and `List[Client]` holds capability `Net` through `Client.net`"
+}

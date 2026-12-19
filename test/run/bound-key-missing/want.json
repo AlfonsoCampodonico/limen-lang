@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "bound-key-missing.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0113"]
+}

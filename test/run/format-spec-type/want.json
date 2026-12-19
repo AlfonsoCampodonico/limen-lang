@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "format-spec-type.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0150",
+  "says": "a precision in format spec `.2` needs a `Float` or a `Float32`, but this value is `Int`"
+}

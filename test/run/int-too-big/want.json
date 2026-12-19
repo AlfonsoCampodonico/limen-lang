@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "int-too-big.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "128 does not fit in an `Int8`, which holds -128 to 127"
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "contracts-foreign.lmn",
+  "grants": ["foreign=c"],
+  "args": [],
+  "stdout": "5\n0.5 4\n42\nErr(\"requires failed: 2 <= base.to_int() (base.to_int() = 1)\")\n3\nErr(\"ensures failed: result == n (result = 3, n = -3)\")\n",
+  "stderr": "",
+  "exit": 0
+}

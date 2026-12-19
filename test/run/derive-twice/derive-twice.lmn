@@ -1,0 +1,6 @@
+@derive(eq)
+@derive(ord)
+enum A {
+    X,
+}
+fn main() {}

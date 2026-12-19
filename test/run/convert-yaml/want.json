@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "convert-yaml.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "port: http\nid: id-4\nids: {}\n\ntrue\nErr(\"`ids.a`: expected `id-N`\")\n",
+  "stderr": "",
+  "exit": 0
+}

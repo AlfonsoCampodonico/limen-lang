@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "exec-env-filtered.lmn",
+  "grants": ["exec=sh"],
+  "args": [],
+  "stdout": "path none\n",
+  "stderr": "",
+  "exit": 0
+}

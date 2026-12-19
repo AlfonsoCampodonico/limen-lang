@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "field-key-generic.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "{\"the-value\":1,\"tag-name\":\"n\"}\n{\"the-value\":[true],\"tag-name\":\"l\"}\ntrue true\nErr(\"`the-value`: expected a whole number, found a string\")\n",
+  "stderr": "",
+  "exit": 0
+}

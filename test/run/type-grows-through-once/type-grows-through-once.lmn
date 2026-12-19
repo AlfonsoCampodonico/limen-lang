@@ -1,0 +1,9 @@
+struct A[T] {
+    b: Option[B[T]],
+}
+
+struct B[T] {
+    a: Option[A[List[T]]],
+}
+
+fn main() {}

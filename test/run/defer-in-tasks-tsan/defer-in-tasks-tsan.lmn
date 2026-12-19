@@ -1,0 +1,35 @@
+fn worker(c: Chan[Int], id: Int) -> Int {
+    let mut sent = 0
+    defer c.send(-1)
+    for k in 0..<200 {
+        defer sent = sent + 1
+        c.send(k)
+        if id == 2 && k == 100 {
+            panic("worker {id} stops")
+        }
+    }
+    sent
+}
+
+fn main(root: Root) {
+    let c: Chan[Int] = channel(8)
+    let r = catch(|| group g {
+        for id in 0..<4 {
+            g.go(|| worker(c, id))
+        }
+        g.go(|| {
+            let mut ends = 0
+            let mut sum = 0
+            while ends < 4 {
+                let v = c.recv() ?? -1
+                if v < 0 {
+                    ends = ends + 1
+                } else {
+                    sum = sum + v
+                }
+            }
+            sum
+        })
+    })
+    root.stdout.print("{r}")
+}

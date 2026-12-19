@@ -1,0 +1,16 @@
+@derive(shape)
+struct Tree[T] {
+    kids: List[Tree[Int]],
+}
+
+@derive(shape)
+struct A {
+    f: Fs,
+}
+
+@derive(shape)
+struct O {
+    t: Tree[Int],
+    a: A,
+}
+fn main() {}

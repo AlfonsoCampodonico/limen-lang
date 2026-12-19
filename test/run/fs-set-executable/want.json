@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fs-set-executable.lmn",
+  "grants": ["exec=ls", "fs=@FIXTURE@"],
+  "args": [],
+  "stdout": "--- Ok(()) xxx\nOk(()) --- Ok(\"echo hi\")\nOk(()) xxx Ok(()) --- Ok(\"s.sh\")\nErr(Denied(\"fs: path resolves outside the granted directory\")) ---\nErr(Failed(\"fs: `nope` does not exist\")) Err(Denied(\"fs: path escapes the granted directory\"))\n",
+  "stderr": "",
+  "exit": 0
+}

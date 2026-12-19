@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-decode-error-type.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0129",
+  "says": "a `@decode` function gives a struct or enum declared in its module: `fn d(v: R) -> Result[T, Str]`"
+}

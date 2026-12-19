@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "string-match.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "2\n",
+  "stderr": "",
+  "exit": 0
+}

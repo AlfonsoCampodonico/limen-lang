@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "hex-binary-unicode.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "255 10 9223372036854775807 65280\ncafé 😀!\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,22 @@
+use base64
+use hex
+
+fn main(root: Root) {
+    let out = root.stdout
+    // RFC 4648 section 10 vectors
+    for s in ["", "f", "fo", "foo", "foob", "fooba", "foobar"] {
+        let e = base64.encode_str(s)
+        out.print("{s}={e} {base64.decode_str(e)} {base64.encode_url(s.to_bytes())} {base64.decode_url(base64.encode_url(s.to_bytes())).map(|b| b.to_str())} {hex.encode_str(s)} {hex.decode_str(hex.encode_str(s))}")
+    }
+    let all = bytes((0..<256).map(|i| 255 - i))
+    let e = base64.encode(all)
+    out.print("{e.len()} {base64.decode(e) == Ok(all)} {base64.decode_url(base64.encode_url(all)) == Ok(all)} {hex.decode(hex.encode(all)) == Ok(all)} {hex.decode(hex.encode_upper(all)) == Ok(all)}")
+    out.print(base64.encode_with(bytes([251, 255]), url: true, pad: true) + " " + base64.encode(bytes([251, 255])) + " " + hex.encode_upper(bytes([1, 171, 255])))
+    out.print("{base64.decode_str("aGk")} {base64.decode_url("-_8")} {base64.decode("+/8=")}")
+    for bad in ["aGk==", "a", "aGk=x", "a=Gk", "aG k", "-_8=", "aGl=", "aR==", "aGkx====", "ab\tc"] {
+        out.print("{base64.decode(bad)}")
+    }
+    for bad in ["abc", "zz", "0g", "é"] {
+        out.print("{hex.decode(bad)}")
+    }
+}

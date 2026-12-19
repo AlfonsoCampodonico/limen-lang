@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "ffi-symbol-bad.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0330"]
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-shape-unit.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0132",
+  "says": "`()` has no shape"
+}

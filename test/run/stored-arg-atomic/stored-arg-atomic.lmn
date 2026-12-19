@@ -1,0 +1,7 @@
+struct Box[T] {
+    item: T,
+}
+
+fn main() {
+    let b = Box { item: atomic(0) }
+}

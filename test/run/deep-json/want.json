@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "deep-json.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "328895 {\"Cons\":[199 ]}]}]}]}]}]} | 448882 {\"value\":199 }}}}}}}}}}}} | 220000 {\"kids\":[{\"k ]}]}]}]}]}]} | Err(\"nested deeper than 512 at byte 3840\")\ntrue true true 2099 ns[1]`: no variant `Nope`; expected one of `Cons`, `Nil`\n",
+  "stderr": "",
+  "exit": 0
+}

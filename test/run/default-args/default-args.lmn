@@ -1,0 +1,9 @@
+@derive(default)
+struct P {
+    n: Int,
+}
+
+fn main(root: Root) {
+    let p: P = default(1)
+    root.stdout.print("{p}")
+}

@@ -1,0 +1,4 @@
+struct A {
+    x: Int @derive(eq),
+}
+fn main() {}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "kube-apply.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "PATCH /api/v1/namespaces/default/configmaps/x?fieldManager=limen-operator&force=true auth=- accept=application/json type=application/apply-patch+yaml body={\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"x\"},\"data\":{\"a\":\"1\"}}\nPATCH /api/v1/namespaces/default/configmaps/x?dryRun=All&fieldManager=my%20op&force=true auth=- accept=application/json type=application/apply-patch+yaml body={}\n200 {\"kind\":\"ConfigMap\",\"metadata\":{\"resourceVersion\":\"5\"}}\n200 {\"kind\":\"ConfigMap\",\"metadata\":{\"resourceVersion\":\"5\"}}\n",
+  "stderr": "",
+  "exit": 0
+}

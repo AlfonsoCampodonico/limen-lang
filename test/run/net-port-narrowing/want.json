@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "net-port-narrowing.lmn",
+  "grants": ["net=api.example.com:443"],
+  "args": [],
+  "stdout": "true\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "mut-param-note.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0205",
+  "says": "declare it `mut n` to change the caller's value"
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "mut-native-move.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[1, 3] [1, 3]\n",
+  "stderr": "",
+  "exit": 0
+}

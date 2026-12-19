@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-no-encode.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0212",
+  "says": "add an `@encode` function beside `Id`: `fn(Id) -> Int`"
+}

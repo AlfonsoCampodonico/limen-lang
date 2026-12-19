@@ -1,0 +1,35 @@
+struct S {
+    items: List[Int],
+}
+
+fn inner(mut xs: List[Int], i: Int) {
+    xs[i % xs.len()] = xs[i % xs.len()] + 1
+}
+
+fn grow(mut xs: List[Int]) {
+    xs.push(9)
+}
+
+fn twice(mut s: S) {
+    inner(mut s.items, 0)
+    inner(mut s.items, 0)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut s = S { items: [1, 2, 3] }
+    inner(mut s.items, 0)
+    let t = s
+    inner(mut s.items, 0)
+    grow(mut s.items)
+    let f = || s.items.len()
+    inner(mut s.items, 1)
+    twice(mut s)
+    let u = s
+    grow(mut s.items)
+    out.print("{t.items} {u.items} {s.items} {f()} {s == u}")
+    let mut rows = [[1], [2]]
+    rows.push([3])
+    grow(mut rows[2])
+    out.print("{rows}")
+}

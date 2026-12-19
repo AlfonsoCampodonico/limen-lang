@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "hpack-errors.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "index 0: hpack: index 0\npast the table: hpack: index 62 is not in the table\ninteger cut: hpack: an integer is cut short\ninteger too large: hpack: an integer is too large\nstring cut: hpack: a string is cut short\nstring missing: hpack: a string is missing\npadding not ones: hpack: bad padding at the end of a Huffman string\npadding too long: hpack: bad padding at the end of a Huffman string\nend-of-string: hpack: end-of-string inside a Huffman string\nupdate above limit: hpack: a table size update to 5000, above the limit of 4096\nupdate after a field: hpack: a table size update after a header field\nlist too large: hpack: the header list is larger than 50 bytes\nupdate to 0 empties: [(\"custom-key\", \"custom-header\")] size 55 max 4096\nthen 0: [] size 0 max 0\nresize: 203f454001610162 size 34 max 100\ndecoded [(\"a\", \"b\")] size 34 max 100\nall bytes: true in 6533 bytes\nwide: true in 135 bytes\n",
+  "stderr": "",
+  "exit": 0
+}

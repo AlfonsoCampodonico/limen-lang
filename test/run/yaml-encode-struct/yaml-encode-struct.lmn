@@ -1,0 +1,73 @@
+use json
+use yaml
+
+struct Todo {
+    id: Int,
+    title: Str,
+    done: Bool,
+}
+
+enum Shape {
+    Point,
+    Circle(Float),
+    Rect(Float, Float),
+}
+
+struct Box {
+    todos: List[Todo],
+    shapes: List[Shape],
+    counts: Map[Str, Int],
+    pair: (Int, Str),
+    note: Option[Str],
+    ratio: Float,
+    result: Result[Int, Str],
+}
+
+struct Chain {
+    value: Int,
+    next: Option[Chain],
+}
+
+fn shown(s: Str) -> Str {
+    match yaml.parse(s) {
+        Ok(n) => match yaml.to_json(n) {
+            Ok(v) => json.stringify(v),
+            Err(e) => e,
+        },
+        Err(e) => e,
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let t = Todo { id: 1, title: "no", done: false }
+    let s = yaml.encode(t)
+    let back: Result[Todo, Str] = yaml.decode(s)
+    out.print("{back == Ok(t)} {s.contains("title: \"no\"") || s.contains("title: 'no'")}")
+    out.print(shown(s))
+    let mut counts: Map[Str, Int] = map()
+    counts["a"] = 1
+    let titles = ["1e3", "null", "~", "- x", "a: b", "", "two\nlines", "0o17", "2024-01-01"]
+    let b = Box {
+        todos: [t] + titles.with_index().map(|p| Todo { id: p.0 + 2, title: p.1, done: true }),
+        shapes: [Shape.Point, Shape.Circle(1.5), Shape.Rect(2.0, 3.0)],
+        counts,
+        pair: (7, "x"),
+        note: None,
+        ratio: 0.5,
+        result: Err("no"),
+    }
+    let bs = yaml.encode(b)
+    let bb: Result[Box, Str] = yaml.decode(bs)
+    out.print("{bb == Ok(b)}")
+    out.print(shown(bs))
+    let mut c = Chain { value: 0, next: None }
+    for i in 1..<4 {
+        c = Chain { value: i, next: Some(c) }
+    }
+    let cs = yaml.encode(c)
+    let cb: Result[Chain, Str] = yaml.decode(cs)
+    out.print("{cb == Ok(c)}")
+    out.print(shown(cs))
+    out.print("{[1, 2].map(yaml.encode).map(|x| x.trim())}")
+}

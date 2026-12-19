@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "proto-signed.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "08ffffffffffffffffff011080ffffffffffffffff0118ffff03220e08feffffffffffffffff0110ff01\ntrue\nErr(\"`b`: expected an int32 from -128 to 127, found 200\")\nErr(\"`c`: expected a uint32 from 0 to 65535, found 70000\")\nOk(S { a: -1, b: 0, c: 0, m: {} })\n",
+  "stderr": "",
+  "exit": 0
+}

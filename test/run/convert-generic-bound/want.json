@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-generic-bound.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0129",
+  "says": "`c` converts every `Box[T]`, so its type parameters cannot have bounds"
+}

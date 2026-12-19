@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "tls-cut.lmn",
+  "grants": ["net=127.0.0.1"],
+  "args": ["33419"],
+  "stdout": "200 hello\nFailed(\"tls: the connection was closed without a TLS close message, so the data may be cut short\")\n30 Err(Failed(\"tls: the connection was closed without a TLS close message, so the data may be cut short\"))\n",
+  "stderr": "",
+  "exit": 0
+}

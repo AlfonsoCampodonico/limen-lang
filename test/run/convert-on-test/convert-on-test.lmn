@@ -1,0 +1,3 @@
+@encode
+test "t" {}
+fn main() {}

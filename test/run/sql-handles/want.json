@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "sql-handles.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Ok(()) Err(Failed(\"sql: the database is closed\")) Err(Failed(\"sql: the database is closed\")) Err(Failed(\"sql: the database is closed\")) Err(Failed(\"sql: the database is closed\"))\nfalse true\n",
+  "stderr": "",
+  "exit": 0
+}

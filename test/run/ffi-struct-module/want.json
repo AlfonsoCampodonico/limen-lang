@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "ffi-struct-module.lmn",
+  "grants": ["foreign=c"],
+  "args": [],
+  "modules": ["cdiv"],
+  "stdout": "3r1 2r1 cdiv.Div { quot: 1, rem: 0 }\n",
+  "stderr": "",
+  "exit": 0
+}

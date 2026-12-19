@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "map-entry-update.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "{\"a\": Stats { hits: 99, names: [\"z\", \"y\"] }} {\"a\": Stats { hits: 5, names: [\"z\", \"y\"] }}\n{\"n\": {(3, true): [1, 2]}} [{1: Stats { hits: 7, names: [] }}]\n",
+  "stderr": "",
+  "exit": 0
+}

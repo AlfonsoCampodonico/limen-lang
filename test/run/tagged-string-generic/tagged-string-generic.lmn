@@ -1,0 +1,7 @@
+fn g[V](t: Template[V]) -> Int {
+    t.values.len()
+}
+
+fn main() {
+    let b = g"{1}"
+}

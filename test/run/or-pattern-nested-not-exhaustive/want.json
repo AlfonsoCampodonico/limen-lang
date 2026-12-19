@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "or-pattern-nested-not-exhaustive.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0204"]
+}

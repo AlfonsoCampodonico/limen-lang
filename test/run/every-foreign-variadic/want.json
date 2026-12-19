@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "every-foreign-variadic.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0330",
+  "says": "a `mut` parameter goes before `...`"
+}

@@ -1,0 +1,5 @@
+struct Env {
+    x: Int,
+}
+
+fn main() {}

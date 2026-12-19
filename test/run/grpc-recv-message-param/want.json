@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "grpc-recv-message-param.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0212",
+  "says": "`grpc.Stream.recv_message` needs to know the type it converts here, and it is the type parameter `T`"
+}

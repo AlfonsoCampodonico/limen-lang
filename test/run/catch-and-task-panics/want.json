@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "catch-and-task-panics.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Ok(10) Err(\"three is bad\") Err(\"index 5 is out of range for a list of length 2\")\nErr(\"division by zero\")\nErr(\"three is bad\")\n[-1, -1]\nOk(27)\n",
+  "stderr": "",
+  "exit": 0
+}

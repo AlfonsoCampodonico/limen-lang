@@ -1,0 +1,9 @@
+use time
+
+fn main(root: Root) {
+    let out = root.stdout
+    // an offset moves these past what `iso` writes with four digits
+    out.print("{time.parse_iso("9999-12-31T23:59:59.999-00:01")} {time.parse_iso("0000-01-01T00:00+00:01")}")
+    let last = time.parse_iso("9999-12-31T23:59:59.999Z") ?? 0
+    out.print("{time.iso(last)} {time.parse_iso("0000-01-01T00:00Z")} {time.parse_iso("9999-12-31T23:59:59.999+01:00")}")
+}

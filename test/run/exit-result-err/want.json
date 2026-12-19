@@ -1,0 +1,8 @@
+{
+  "kind": "exits",
+  "file": "exit-result-err.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "exit": 1
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "eq-deep-note.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "`List[Atomic]` holds `Atomic`, which cannot be compared"
+}

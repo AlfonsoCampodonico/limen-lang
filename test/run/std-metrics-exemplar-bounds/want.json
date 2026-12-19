@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-metrics-exemplar-bounds.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Err(\"metrics: an exemplar's labels are 129 characters, and OpenMetrics allows 128\")\nErr(\"metrics: `bad-name` is not a label name for an exemplar (letters, digits and `_`, not starting with a digit)\")\n0\nErr(\"metrics: `c_total` is already registered\")\n",
+  "stderr": "",
+  "exit": 0
+}

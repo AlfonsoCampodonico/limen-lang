@@ -1,0 +1,8 @@
+struct P {
+    n: Int,
+}
+
+fn main(root: Root) {
+    let p = P { n: 1 }
+    let q = p * p
+}

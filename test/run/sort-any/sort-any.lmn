@@ -1,0 +1,27 @@
+struct P {
+    x: Int,
+    name: Str,
+}
+
+enum Tree {
+    Leaf,
+    Node(Tree, Int, Tree),
+}
+
+enum Size {
+    Small,
+    Big(Int),
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{[(2, "b"), (1, "z"), (2, "a"), (1, "a")].sort()}")
+    out.print("{[P { x: 2, name: "a" }, P { x: 1, name: "b" }, P { x: 1, name: "a" }].sort()}")
+    out.print("{[Big(3), Small, Big(1), Small].sort()} {Small < Big(0)} {Big(2) >= Big(2)}")
+    out.print("{[[3, 1], [2], [], [3]].sort()} {[true, false].sort()} {[["b"], ["a", "c"]].sort()}")
+    out.print("{[Some(2.5), None, Some(-1.0)].sort()} {(1, "b") < (1, "c")} {[(), ()].sort()}")
+    let t = Node(Leaf, 2, Leaf)
+    out.print("{[t, Leaf, Node(t, 1, Leaf), Node(Leaf, 1, t)].sort()}")
+    let a: Array[(Int, Str), 2] = [(2, "x"), (1, "y")]
+    out.print("{[a, [(1, "z"), (5, "q")]].sort()}")
+}

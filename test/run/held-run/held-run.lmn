@@ -1,0 +1,72 @@
+struct Client { net: Net, name: Str }
+struct App { client: Client, out: Stdout, count: Int }
+enum Sink { ToOut(Stdout), Nowhere }
+struct Node { val: Int, next: Option[Node], log: Stdout }
+struct Box[T] { item: T }
+interface Named {
+    fn label(self) -> Str
+}
+fn label(self: App) -> Str {
+    self.client.name
+}
+
+fn greet(app: App) {
+    app.out.print("hi {app.client.name} {app.count}")
+}
+
+fn emit(s: Sink, msg: Str) {
+    match s {
+        ToOut(o) => o.print(msg),
+        Nowhere => {},
+    }
+}
+
+fn walk(n: Node) -> Int {
+    n.log.print("at {n.val}")
+    match n.next {
+        Some(m) => n.val + walk(m),
+        None => n.val,
+    }
+}
+
+fn speak[T: Named](x: T, out: Stdout) {
+    out.print(x.label())
+}
+
+fn main(root: Root) {
+    let app = App { client: Client { net: root.net.only("example.com"), name: "x" }, out: root.stdout, count: 1 }
+    greet(app)
+    let app2 = { app with count: 2 }
+    let mut apps = [app, app2]
+    apps.push({ app2 with count: 3 })
+    apps[0].count = 10
+    for a in apps {
+        greet(a)
+    }
+    emit(ToOut(root.stdout), "sink")
+    emit(Nowhere, "none")
+    let sinks = [Some(Sink.ToOut(root.stdout)), None]
+    for s in sinks {
+        emit(s ?? Nowhere, "maybe")
+    }
+    let n = Node { val: 1, next: Some(Node { val: 2, next: None, log: root.stdout }), log: root.stdout }
+    root.stdout.print("{walk(n)}")
+    let b = Box { item: app }
+    b.item.out.print("boxed {b.item.count}")
+    speak(app, root.stdout)
+    let counts = group g {
+        for a in apps {
+            g.go(|| {
+                a.out.print("task {a.count}")
+                a.count
+            })
+        }
+    }
+    root.stdout.print("{counts}")
+    root.stdout.print("{app}")
+    root.stdout.print("{ToOut(root.stdout)} {b}")
+    match app.client.net.get("http://other.org/") {
+        Ok(_) => root.stdout.print("fetched"),
+        Err(e) => root.stdout.print("{e}"),
+    }
+}

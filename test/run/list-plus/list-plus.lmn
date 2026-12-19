@@ -1,0 +1,9 @@
+fn main(root: Root) {
+    let xs = [1, 2]
+    let ys = xs + [3] + []
+    let mut zs: List[Str] = []
+    zs = zs + ["a"]
+    zs = zs + zs
+    let nested = [[1]] + [[2, 3]]
+    root.stdout.print("{xs} {ys} {zs} {nested} {xs + xs == [1, 2, 1, 2]}")
+}

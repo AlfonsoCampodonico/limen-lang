@@ -1,0 +1,8 @@
+@derive(shape, show)
+struct P {
+    x: Int,
+}
+
+fn main(root: Root) {
+    root.stdout.print(P { x: 1 }.to_str())
+}

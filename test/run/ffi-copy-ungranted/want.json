@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "ffi-copy-ungranted.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: foreign: no library is granted, so C memory cannot be read\n",
+  "exit": 1
+}

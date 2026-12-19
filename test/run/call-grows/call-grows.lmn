@@ -1,0 +1,10 @@
+fn f[T](x: T, n: Int) -> Int {
+    if n == 0 {
+        return 0
+    }
+    f([x], n - 1)
+}
+
+fn main(root: Root) {
+    root.stdout.print("{f(1, 3)}")
+}

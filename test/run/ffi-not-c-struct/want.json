@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "ffi-not-c-struct.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0330"]
+}

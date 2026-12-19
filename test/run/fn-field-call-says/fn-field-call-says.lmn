@@ -1,0 +1,6 @@
+struct Route { run: fn() }
+struct App { routes: List[Route] }
+interface Named { fn name(self) -> Str }
+fn name(self: App) -> Str { "app" }
+fn main(root: Root) { let r = Route { run: || {} }
+ r.run() }

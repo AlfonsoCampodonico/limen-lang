@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "methods-on-builtins.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "HEY! 84 Some(2) None HI!\n4 0 3 denied: x\n[2, 4] 1.5 false\n",
+  "stderr": "",
+  "exit": 0
+}

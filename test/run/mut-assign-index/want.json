@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "mut-assign-index.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0214",
+  "says": "this assigns a variable that another index of the same `mut` place reads"
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "simd-too-wide.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0102",
+  "says": "more than the 64"
+}

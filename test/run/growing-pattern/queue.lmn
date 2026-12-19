@@ -1,0 +1,22 @@
+use json
+
+pub struct Named { pub label: Str }
+pub fn tag(self: Named) -> Str { "<{self.label}>" }
+pub struct Inner { pub depth: Int }
+pub fn deep(self: Inner) -> Int { self.depth }
+pub struct Queue { pub name: Str, items: List[Int], pub Named, Inner }
+pub struct Grows { pub a: Int, pub b: Str, .. }
+@derive(default)
+pub struct Options { pub retries: Int, .. }
+pub struct Money { cents: Int }
+pub enum Level { Debug, Warn(Int), .. }
+@encode
+pub fn cents(m: Money) -> Int { m.cents }
+@decode
+pub fn money(n: Int) -> Result[Money, Str] { Ok(Money { cents: n }) }
+pub fn new(name: Str) -> Queue { Queue { name, items: [1, 2], Named: Named { label: name }, Inner: Inner { depth: 3 } } }
+pub fn first(q: Queue) -> Int { q.items[0] }
+pub fn grows(a: Int) -> Grows { Grows { a, b: "b" } }
+pub fn level(n: Int) -> Level { if n == 0 { Debug } else { Warn(n) } }
+pub fn rank(l: Level) -> Int { match l { Debug => 0, Warn(n) => n } }
+pub fn saved(q: Queue) -> Str { json.encode(q.items) }

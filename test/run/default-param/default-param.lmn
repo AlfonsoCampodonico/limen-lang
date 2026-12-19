@@ -1,0 +1,4 @@
+fn gen[T]() -> T {
+    default()
+}
+fn main() {}

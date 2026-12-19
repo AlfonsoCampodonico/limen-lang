@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "collections-count-arity.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0107"]
+}

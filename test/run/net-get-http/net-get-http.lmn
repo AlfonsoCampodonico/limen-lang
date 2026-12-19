@@ -1,0 +1,72 @@
+fn serve(l: Listener, replies: List[Str]) -> Int {
+    let mut n = 0
+    for r in replies {
+        match l.accept() {
+            Ok(c) => {
+                let mut req = ""
+                while !req.contains("\r\n\r\n") {
+                    let chunk = c.read() ?? ""
+                    if chunk == "" {
+                        break
+                    }
+                    req = req + chunk
+                }
+                let reply = if r == "echo" { "HTTP/1.1 200 OK\r\nContent-Length: {req.len()}\r\n\r\n{req}" } else { r }
+                if c.write(reply).is_ok() {
+                    n = n + 1
+                }
+                c.close()
+            },
+            Err(_) => (),
+        }
+    }
+    n
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let l = root.listen.on("127.0.0.1:0")?
+    let port = l.port()
+    let net = root.net.only("127.0.0.1")
+    let mut many = ""
+    let mut big = ""
+    let mut i = 0
+    while i < 1001 {
+        many = many + "X-N: {i}\r\n"
+        big = big + "0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz"
+        i = i + 1
+    }
+    let replies = [
+        "echo",
+        "echo",
+        "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nX-A: 1\r\nx-a:  2 \r\nContent-Length: 5\r\n\r\nnope!extra",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n",
+        "HTTP/1.0 301 Moved\r\nLocation: http://elsewhere/\r\n\r\nuntil close",
+        "garbage",
+        "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort",
+        "HTTP/1.1 200 OK\r\nbad header\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+        "HTTP/1.1 200 OK\r\n" + many + "\r\nok",
+        "HTTP/1.1 200 OK\r\nX-Big: " + big + "\r\n\r\nok",
+    ]
+    let paths = ["/a/b?x=1#frag", "?q", "/", "/", "/", "/", "/", "/", "/", "/", "/"]
+    let served = group g {
+        g.go(|| serve(l, replies))
+        g.go(|| {
+            for p in paths {
+                match net.get("http://127.0.0.1:{port}" + p) {
+                    Ok(r) => {
+                        let first = r.body.lines().first() ?? ""
+                        out.print("{r.status} {r.headers.keys()} {r.headers.get("x-a")} {first}")
+                    },
+                    Err(e) => out.print("{e}"),
+                }
+            }
+            0
+        })
+    }
+    out.print("{served}")
+    l.close()
+    out.print("{net.get("https://127.0.0.1:{port}/")}")
+    Ok(())
+}

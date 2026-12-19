@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-int-range.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "9223372036854775807 => Int(9223372036854775807)\n-9223372036854775808 => Int(-9223372036854775808)\n9223372036854775808 error: line 1, column 1: the integer 9223372036854775808 does not fit in an Int\n-9223372036854775809 error: line 1, column 1: the integer -9223372036854775809 does not fit in an Int\n0x7FFFFFFFFFFFFFFF => Int(9223372036854775807)\n0x8000000000000000 error: line 1, column 1: the integer 0x8000000000000000 does not fit in an Int\n0o777777777777777777777 => Int(9223372036854775807)\n0o1000000000000000000000 error: line 1, column 1: the integer 0o1000000000000000000000 does not fit in an Int\n- 1\\n- 99999999999999999999999\\n error: line 2, column 3: the integer 99999999999999999999999 does not fit in an Int\n!!int 9223372036854775808 error: line 1, column 1: the integer 9223372036854775808 does not fit in an Int\n'9223372036854775808' => Str(\"9223372036854775808\")\n11111111111111111111111111111111111111111111111111 error: line 1, column 1: the integer 1111111111111111111111111111111111111111... does not fit in an Int\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,291 @@
+use time
+use base64
+use kube
+use json
+
+// A fake Kubernetes API server for the kube tests, pasted in front of each
+// test program (it has no main of its own). It answers `n` requests, one per
+// connection, from a table of routes, and returns a line for each request it
+// saw: the method, the path, the headers the client is expected to send and
+// the body.
+use http
+
+// An answer: to the first route whose method matches and whose path the
+// request's path starts with. A route with `uses` above 0 is used up after
+// that many requests.
+struct Route {
+    method: Str,
+    path: Str,
+    status: Int,
+    body: Str,
+    uses: Int,
+}
+
+fn route(method: Str, path: Str, status: Int, body: Str) -> Route {
+    Route { method, path, status, body, uses: 0 }
+}
+
+// The Status object the API server answers an error with.
+fn status_body(code: Int, reason: Str, message: Str) -> Str {
+    "\{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"{message}\",\"reason\":\"{reason}\",\"code\":{code}}"
+}
+
+fn seen(r: http.Request) -> Str {
+    let h = |name: Str| r.header(name) ?? "-"
+    "{r.method} {r.path} auth={h("Authorization")} accept={h("Accept")} type={h("Content-Type")} body={r.body}"
+}
+
+// Answer `n` requests on `l`. `before(i)` runs before the i-th answer (from
+// 0), so a test can change something the client will read next.
+fn fake(l: Listener, n: Int, routes: List[Route], before: fn(Int) -> ()) -> Str {
+    let mut table = routes
+    let mut log: List[Str] = []
+    let mut i = 0
+    while i < n {
+        match l.accept() {
+            Ok(c) => {
+                match http.read_request(c) {
+                    Ok(r) => {
+                        log.push(seen(r))
+                        before(i)
+                        let mut answer = http.json(404, status_body(404, "NotFound", "no route for {r.method} {r.path}"))
+                        let mut found = false
+                        let mut next: List[Route] = []
+                        for t in table {
+                            if !found && t.method == r.method && r.path.starts_with(t.path) {
+                                answer = http.json(t.status, t.body)
+                                found = true
+                                if t.uses != 1 {
+                                    next.push(if t.uses > 1 { { t with uses: t.uses - 1 } } else { t })
+                                }
+                            } else {
+                                next.push(t)
+                            }
+                        }
+                        table = next
+                        let _ = http.write_response(c, answer)
+                    },
+                    Err(e) => log.push("bad request: {e}"),
+                }
+                c.close()
+            },
+            Err(e) => log.push("accept: {e}"),
+        }
+        i = i + 1
+    }
+    log.join("\n")
+}
+
+fn none(_: Int) {}
+
+// The service account directory, as the kubelet mounts it, under sa/.
+fn account(fs: Fs, token: Str) -> Result[Fs, IoError] {
+    if !fs.is_dir("sa") {
+        fs.make_dir("sa")?
+    }
+    fs.write("sa/token", token + "\n")?
+    fs.write("sa/namespace", "limen-test\n")?
+    fs.write("sa/ca.crt", fs.read("ca.pem")?)?
+    Ok(fs.under("sa").read_only())
+}
+
+// The kubelet rotating the token: write it again until its modified time has moved on.
+fn rotate(fs: Fs, clock: Clock, token: Str) -> Result[(), IoError] {
+    rotate_at(fs, clock, "sa/token", token)
+}
+
+fn rotate_at(fs: Fs, clock: Clock, file: Str, token: Str) -> Result[(), IoError] {
+    let before = (fs.info(file)?).modified_ms
+    fs.write(file, token + "\n")?
+    while (fs.info(file)?).modified_ms <= before {
+        clock.sleep(5)
+        fs.write(file, token + "\n")?
+    }
+    Ok(())
+}
+
+fn show(r: Result[(Int, json.Value), IoError]) -> Str {
+    match r {
+        Ok((code, v)) => "{code} {json.stringify(v)}",
+        Err(e) => "{e}",
+    }
+}
+
+fn value(text: Str) -> json.Value {
+    json.parse(text) ?? json.Null
+}
+
+fn port(env: Env) -> Str {
+    env.get("KUBERNETES_SERVICE_PORT") ?? "0"
+}
+
+fn tls_on(root: Root) -> Result[Listener, IoError] {
+    root.listen.on_tls("127.0.0.1:{port(root.env)}", root.fs.read("server.pem")?, root.fs.read("server-key.pem")?)
+}
+
+fn b64(fs: Fs, name: Str) -> Result[Str, IoError] {
+    Ok(base64.encode_str(fs.read(name)?))
+}
+
+// A kubeconfig with one cluster `k`, one user `u` and one context `c`
+// (the current one), the cluster's and the user's lines given.
+fn kubeconfig(server: Str, cluster: List[Str], user: List[Str], ns: Str) -> Str {
+    let c = cluster.map(|l| "\n    {l}").join("")
+    let u = if user.len() == 0 { " \{}" } else { user.map(|l| "\n    {l}").join("") }
+    let n = if ns == "" { "" } else { "\n    namespace: {ns}" }
+    """
+    apiVersion: v1
+    kind: Config
+    current-context: c
+    clusters:
+    - name: k
+      cluster:
+        server: {server}{c}
+    users:
+    - name: u
+      user:{u}
+    contexts:
+    - name: c
+      context:
+        cluster: k
+        user: u{n}
+    preferences: \{}
+    """
+}
+
+fn server(root: Root) -> Str {
+    "https://127.0.0.1:{port(root.env)}"
+}
+
+// `s` in lines of `n` bytes.
+fn wrap(s: Str, n: Int) -> List[Str] {
+    let mut lines: List[Str] = []
+    let mut i = 0
+    while i < s.len() {
+        let j = if i + n < s.len() { i + n } else { s.len() }
+        lines.push(s.slice(i, j))
+        i = j
+    }
+    lines
+}
+
+fn ns_of(r: Result[kube.Client, IoError]) -> Str {
+    "{r.map(|k| k.namespace())}"
+}
+
+// The exec plugin: a shell script in the grant, run through `sh`. Run N
+// appends a line to `runs`, writes `err` (if there is one) to stderr,
+// prints `outN` (`out` past the last one) with `@N@` replaced by N, and
+// exits with what `code` holds (0 without one).
+fn plugin(fs: Fs, outs: List[Str]) -> Result[(), IoError] {
+    fs.write("plugin.sh", """
+        d=$(dirname "$0")
+        echo run >> "$d/runs"
+        n=$(wc -l < "$d/runs" | tr -d ' ')
+        if [ -f "$d/err" ]; then cat "$d/err" >&2; fi
+        f="$d/out$n"
+        if [ ! -f "$f" ]; then f="$d/out"; fi
+        sed "s/@N@/$n/g" "$f"
+        if [ -f "$d/code" ]; then exit "$(cat "$d/code")"; fi
+        exit 0
+        """)?
+    fs.write("runs", "")?
+    for f in ["err", "code", "out"] {
+        if fs.exists(f) {
+            fs.remove(f)?
+        }
+    }
+    let mut i = 1
+    while fs.exists("out{i}") {
+        fs.remove("out{i}")?
+        i = i + 1
+    }
+    i = 1
+    for o in outs {
+        fs.write("out{i}", o)?
+        i = i + 1
+    }
+    fs.write("out", outs[outs.len() - 1])
+}
+
+fn runs(fs: Fs) -> Int {
+    (fs.read("runs") ?? "").split("\n").filter(|l| l != "").len()
+}
+
+// An ExecCredential of client.authentication.k8s.io/`api` with a token;
+// `expiry` "" for none.
+fn cred(api: Str, token: Str, expiry: Str) -> Str {
+    let e = if expiry == "" { "" } else { ",\"expirationTimestamp\":\"{expiry}\"" }
+    "\{\"apiVersion\":\"client.authentication.k8s.io/{api}\",\"kind\":\"ExecCredential\",\"status\":\{\"token\":\"{token}\"{e}}}"
+}
+
+// One with a client certificate and key (PEM) and no token.
+fn cert_cred(api: Str, cert: Str, key: Str, expiry: Str) -> Str {
+    let e = if expiry == "" { "" } else { ",\"expirationTimestamp\":\"{expiry}\"" }
+    "\{\"apiVersion\":\"client.authentication.k8s.io/{api}\",\"kind\":\"ExecCredential\",\"status\":\{\"clientCertificateData\":{json.encode(cert)},\"clientKeyData\":{json.encode(key)}{e}}}"
+}
+
+// A kubeconfig user whose token comes from the plugin.
+fn exec_user(root: Root, api: Str) -> List[Str] {
+    let a = root.args()
+    ["exec:", "  apiVersion: client.authentication.k8s.io/{api}", "  command: sh", "  args:", "  - {a[a.len() - 1]}/plugin.sh"]
+}
+
+fn exec_client(root: Root, name: Str) -> Result[kube.ExecClient, IoError] {
+    kube.from_config_exec(root.fs, name, "", root.net, root.exec, root.clock)
+}
+
+fn exec_ns(r: Result[kube.ExecClient, IoError]) -> Str {
+    "{r.map(|k| k.namespace())}"
+}
+
+fn status(r: Result[(Int, json.Value), IoError]) -> Str {
+    match r {
+        Ok((code, _)) => "{code}",
+        Err(e) => "{e}",
+    }
+}
+
+fn served(l: Listener, r: Result[Str, IoError]) -> Str {
+    l.close()
+    match r {
+        Ok(s) => s,
+        Err(e) => "{e}",
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
+    fs.write("config", kubeconfig(server(root), [ca], exec_user(root, "v1beta1"), ""))?
+    let unauthorized = status_body(401, "Unauthorized", "Unauthorized")
+    let l = tls_on(root)?
+    let got = group g {
+        g.go(|| fake(l, 9, [
+            Route { method: "GET", path: "/once", status: 401, body: unauthorized, uses: 1 },
+            Route { method: "GET", path: "/w?", status: 401, body: unauthorized, uses: 1 },
+            route("GET", "/w?", 200, "\{\"type\":\"ADDED\",\"object\":\{\"kind\":\"Pod\"}}\n"),
+            route("GET", "/once", 200, "\{\"kind\":\"Namespace\"}"),
+            route("GET", "/ok", 200, "\{\"kind\":\"APIVersions\"}"),
+            route("GET", "/forbidden", 401, unauthorized),
+        ], none))
+        g.go(|| served(l, cases(root)))
+    }
+    root.stdout.print(got.join("\n"))
+    Ok(())
+}
+
+fn cases(root: Root) -> Result[Str, IoError] {
+    let fs = root.fs
+    let mut r: List[Str] = []
+    plugin(fs, [cred("v1beta1", "tok@N@", "")])?
+    let mut k = exec_client(root, "config")?
+    r.push("{status(k.get("/ok"))} {status(k.get("/ok"))} runs {runs(fs)}")
+    r.push("{status(k.get("/once"))} runs {runs(fs)}")
+    r.push("{status(k.get("/forbidden"))} runs {runs(fs)}")
+    r.push("{status(k.get("/ok"))} runs {runs(fs)}")
+    // a watch whose first request gets a 401 is started again once
+    let w = k.watch("/w", "", |line| line == "").map(|w| w.status)
+    r.push("watch {w} runs {runs(fs)}")
+    Ok(r.join("\n"))
+}

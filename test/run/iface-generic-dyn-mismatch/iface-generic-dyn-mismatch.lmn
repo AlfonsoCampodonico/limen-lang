@@ -1,0 +1,15 @@
+interface Container[T] {
+    fn get(self, i: Int) -> Option[T]
+}
+
+struct Blob {
+    n: Int,
+}
+
+fn get(self: Blob, i: Int) -> Option[Str] {
+    None
+}
+
+fn main() {
+    let c: dyn Container[Int] = Blob { n: 1 }
+}

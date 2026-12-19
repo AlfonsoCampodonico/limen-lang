@@ -1,0 +1,55 @@
+interface Show {
+    fn to_str(self) -> Str
+}
+
+@derive(eq, ord, hash, show, default)
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+@derive(eq, ord, hash, show, default)
+enum Mode {
+    Fast,
+    Slow(Int),
+}
+
+@derive(default, show)
+struct Config {
+    name: Str,
+    port: Int,
+    ratio: Float,
+    on: Bool,
+    raw: Bytes,
+    tags: List[Str],
+    env: Map[Str, Int],
+    limit: Option[Int],
+    pair: (Int, Str),
+    origin: Point,
+    mode: Mode,
+    unit: (),
+}
+
+@derive(eq, ord, show, default)
+struct Box[T: Ordered] {
+    items: List[T],
+    n: Int,
+}
+
+@derive(eq, show)
+struct Holder[T] {
+    it: T,
+}
+
+fn shown[T: Show](x: T) -> Str {
+    x.to_str()
+}
+
+fn make() -> Point {
+    default()
+}
+fn main(root: Root) {
+    let out = root.stdout
+    let c: Config = default()
+    out.print("{c}")
+}

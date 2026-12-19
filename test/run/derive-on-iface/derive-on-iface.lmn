@@ -1,0 +1,5 @@
+@derive(show)
+interface I {
+    fn f(self)
+}
+fn main() {}

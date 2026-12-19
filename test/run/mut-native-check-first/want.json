@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "mut-native-check-first.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: index 3 is out of range for a list of length 1\n",
+  "exit": 1
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "dyn-builtin.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0112"]
+}

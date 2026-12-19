@@ -1,0 +1,66 @@
+foreign "limentest" {
+    struct P2 { a: Int32, b: Int32 }
+    struct T3 { a: Int32, b: Int32, c: Int32 }
+    struct V2 { x: Float, y: Float }
+    struct V3 { x: Float, y: Float, z: Float }
+    struct V4 { a: Float, b: Float, c: Float, d: Float }
+    struct NX { n: Int, x: Float }
+    struct XK { x: Float, k: Int32 }
+    struct Big { a: Int32, b: Int, on: Bool, h: Handle, x: Float }
+
+    fn vt_p2_swap(p: P2) -> P2
+    fn vt_t3_rot(t: T3) -> T3
+    fn vt_v2_add(a: V2, b: V2) -> V2
+    fn vt_v3_scale(v: V3, k: Float) -> V3
+    fn vt_v4(x: Float) -> V4
+    fn vt_nx(a: NX, m: Int) -> NX
+    fn vt_xk(a: XK) -> XK
+    fn vt_big(b: Big, d: Int32) -> Big
+    fn vt_tight(a: Int, b: Int, c: Int, d: Int, e: Int, t: T3) -> Int
+    fn vt_spill(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, n: NX, z: Float) -> Float
+    fn vt_pack(a: Int, b: Int, c: Int, d: Int, p: XK, q: XK, h1: Int32, h2: Int32) -> Int
+    fn vt_bool(on: Bool) -> Int32
+    fn vt_apply(f: fn(Float, Int) -> Float, x: Float, n: Int) -> Float
+    fn vt_each(f: fn(Str, Int) -> Int, n: Int) -> Int
+    fn vt_call8(f: fn(Int, Int, Int, Int, Int, Int, Int, Int) -> Int) -> Int
+    fn vt_mixed(f: fn(Int32, Float, Int32, Float, Handle) -> Int) -> Int
+    fn vt_note(n: Int)
+    fn vt_noted() -> Int
+    fn vt_times(f: fn(Int) -> (), n: Int)
+}
+
+fn poly(x: Float, n: Int) -> Float {
+    if n > 2 { x * x } else { x }
+}
+
+fn nested(f: Foreign, x: Float, n: Int) -> Float {
+    vt_apply(f, poly, x, n)
+}
+
+fn weigh(name: Str, i: Int) -> Int {
+    name.len() * 10 + i
+}
+
+fn sum8(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int) -> Int {
+    a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h
+}
+
+fn mixed(a: Int32, x: Float, b: Int32, y: Float, h: Handle) -> Int {
+    a.to_int() * 100 + b.to_int() * 10 + h.addr + if x + y == 0.75 { 1000 } else { 0 }
+}
+
+fn note_square(f: Foreign, n: Int) {
+    vt_note(f, n * n)
+}
+
+fn crash(x: Float, n: Int) -> Float {
+    if n > 0 {
+        panic("boom")
+    }
+    x
+}
+
+fn main(root: Root) {
+    let f = root.foreign
+    root.stdout.print("{catch(|| vt_apply(f, crash, 1.0, 1))}")
+}

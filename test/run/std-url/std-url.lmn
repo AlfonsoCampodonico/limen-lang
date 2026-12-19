@@ -1,0 +1,23 @@
+use url
+
+fn show(s: Str) -> Str {
+    match url.parse(s) {
+        Ok(u) => "{u.scheme}|{u.user}|{u.password}|{u.host}|{u.port}|{u.path}|{u.query}|{u.fragment} => {u.to_str()}",
+        Err(e) => e,
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    for s in ["https://ana:s%40cret@Example.com:8443/docs/a%20b?q=1&q=2#top", "HTTP://[::1]:8080", "http://[fe80::1%25en0]/x", "/a/b?x=1#f", "//cdn.example.com/lib.js", "mailto:ada@example.com", "file:///etc/hosts", "urn:isbn:0451450523", "http://host?x", "http://h:80/p:q", "rel/path", "", "http://a:99999/", "http://a:8x/", "1http://x", "ht tp://x", "http://[::1/", "http://[::1]x/", "http://a b/", "http://x/\ty", "http://u%zz@h/"] {
+        out.print(show(s))
+    }
+    out.print("{url.encode("a b&c/d=é~")} {url.encode_path("/my files/a+b")} {url.decode("a%20b%2Fc+d")} {url.decode("100%")} {url.decode("%4")} {url.decode("%e2%82%AC")}")
+    let q = url.parse_query("q=a+b&tag=x&tag=y&&flag&e=%3D%26&=v") ?? []
+    out.print("{q}")
+    out.print("{url.param(q, "tag")} {url.param_all(q, "tag")} {url.param(q, "none")} {url.param(q, "flag")}")
+    out.print(url.build_query([("q", "a b"), ("n", "1"), ("k&=", "v/é")]))
+    out.print("{url.parse_query("a=%zz")} {url.parse_query("")}")
+    out.print("{(url.parse("http://x/?a=1&b=2") ?? url.Url { scheme: "", user: "", password: "", host: "", port: None, path: "", query: "", fragment: "" }).params()}")
+    out.print("{url.default_port("HTTPS")} {url.default_port("gopher")}")
+}

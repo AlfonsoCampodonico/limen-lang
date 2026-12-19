@@ -1,0 +1,82 @@
+fn stuck(c: Chan[Int]) -> Int {
+    c.recv() ?? -1
+}
+
+fn produce(c: Chan[Str]) -> Int {
+    let mut i = 0
+    while i < 1000000 {
+        c.send("v{i}")
+        i = i + 1
+    }
+    0
+}
+
+fn consume(c: Chan[Str], clock: Clock) -> Int {
+    let mut more = true
+    while more {
+        match c.recv() {
+            Some(_) => clock.sleep(1),
+            None => {
+                more = false
+            },
+        }
+    }
+    0
+}
+
+fn main(root: Root) {
+    let clock = root.clock
+    let never: Chan[Int] = channel(1)
+    let busy: Chan[Str] = channel(2)
+    let mut total = 0
+    let mut k = 0
+    while k < 15 {
+        let r = group g until clock.after(150) {
+            // the counted tasks go first, before the busy ones slow the body
+            let mut j = 0
+            while j < 10 {
+                g.go(|| 1)
+                j = j + 1
+            }
+            let mut i = 0
+            while i < 10 {
+                g.go(|| stuck(never))
+                g.go(|| {
+                    clock.sleep(5000)
+                    1
+                })
+                g.go(|| {
+                    let inner = group h {
+                        h.go(|| stuck(never))
+                        h.go(|| 1)
+                    }
+                    inner.len()
+                })
+                g.go(|| select {
+                    v = never.recv() => 1,
+                    clock.after(5000) => 2,
+                })
+                // racing with the deadline: counted as 0 either way
+                g.go(|| produce(busy))
+                g.go(|| consume(busy, clock))
+                g.go(|| {
+                    let mut n = 0
+                    while n < 100000 {
+                        select {
+                            busy.send("s{n}") => (),
+                            clock.after(1) => (),
+                        }
+                        n = n + 1
+                    }
+                    0
+                })
+                i = i + 1
+            }
+        }
+        for x in r {
+            total = total + (x ?? 0)
+        }
+        k = k + 1
+    }
+    root.stdout.print("{total}")
+}

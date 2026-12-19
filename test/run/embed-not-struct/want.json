@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "embed-not-struct.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0121", "E0121", "E0121", "E0121"]
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "deprecated-iface.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["lib"],
+  "codes": ["W0003", "W0003"]
+}

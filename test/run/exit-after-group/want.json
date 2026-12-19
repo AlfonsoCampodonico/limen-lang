@@ -1,0 +1,8 @@
+{
+  "kind": "exits",
+  "file": "exit-after-group.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "42\n",
+  "exit": 12
+}

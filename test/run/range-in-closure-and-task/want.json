@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "range-in-closure-and-task.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[0, 1, 3]\n",
+  "stderr": "",
+  "exit": 0
+}

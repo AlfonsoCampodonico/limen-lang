@@ -1,0 +1,12 @@
+struct Box[T] {
+    item: T,
+}
+
+fn wrap[T](x: T) -> Box[T] {
+    Box { item: x }
+}
+
+fn main() {
+    let b = wrap(atomic(1))
+    let ok = wrap(1)
+}

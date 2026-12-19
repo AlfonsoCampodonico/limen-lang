@@ -1,0 +1,8 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let fs = root.fs
+    out.print("{fs.write("nul.txt\0junk", "x")} {fs.read("a.txt\0zz")} {fs.append("a\0", "x")} {fs.exists("nul.txt")}")
+    out.print("{fs.under("sub").read("\0")} {fs.under("sub\0").read("b.txt")} {fs.exists("a.txt\0")} {fs.is_dir("sub\0")}")
+    out.print("{fs.list("sub\0")} {fs.info("a.txt\0")} {fs.remove("a.txt\0")} {fs.make_dir("n\0")} {fs.rename("a.txt\0", "q")} {fs.rename("a.txt", "q\0")}")
+    out.print("{fs.read("").is_err()} {fs.read("sub").is_err()} {fs.write("sub", "x").is_err()} {fs.read("a.txt")}")
+}

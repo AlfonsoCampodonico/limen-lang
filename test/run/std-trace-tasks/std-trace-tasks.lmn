@@ -1,0 +1,26 @@
+use trace
+
+fn main(root: Root) {
+    let tr = trace.testing(root.clock, "svc")
+    let s = tr.start("root")
+    // many tasks set attributes on one span, start spans under it and end
+    // them; the span ends once, from whichever task gets there first
+    let _ = group g {
+        for i in 0..<8 {
+            g.go(|| {
+                s.set_int("k{i}", i)
+                s.child("task {i}").end()
+            })
+        }
+    }
+    let _ = group g {
+        for i in 0..<8 {
+            g.go(|| s.end())
+        }
+    }
+    s.set("late", "ignored")
+    let spans = tr.take()
+    let root_span = spans.filter(|d| d.name == "root")
+    root.stdout.print("{spans.len()} {root_span.len()} {spans.filter(|d| d.parent_id == s.span_id()).len()} {tr.pending()}")
+    root.stdout.print(root_span[0].attributes.sort_by(|a| a.key).map(|a| "{a.key}={a.value.show()}").join(" "))
+}

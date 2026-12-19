@@ -1,0 +1,6 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let mut s = "1."
+    for _ in 0..<1000 { s = s + "4" }
+    out.print("{s.parse_float()} {(s + "e-3").parse_float()} {(s + "x").parse_float()} {("9" + s.slice(2, 1002)).parse_float()}")
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "every-run-dyn-shared.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Buf { items: [1, 2] } Buf { items: [1] } 2 3 3\n",
+  "stderr": "",
+  "exit": 0
+}

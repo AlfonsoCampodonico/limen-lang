@@ -1,0 +1,104 @@
+use http
+
+fn route(r: http.Request) -> http.Response {
+    if r.path == "/boom" {
+        let xs: List[Int] = []
+        http.text(200, "{xs[1]}")
+    } else {
+        http.text(200, "{r.method} {r.path} {r.version} body={r.body}")
+    }
+}
+
+fn stream(r: http.Request, c: Conn) -> Result[(), IoError] {
+    if r.path == "/fail" {
+        return Err(Failed("handler gave up"))
+    }
+    http.write_head(c, 200, [http.Header { name: "Content-Type", value: "text/plain" }])?
+    for w in ["one ", "two ", "", "three"] {
+        http.write_chunk(c, w)?
+    }
+    http.end_body(c)
+}
+
+// Send raw bytes, then read until the server closes the connection.
+fn raw(net: Net, port: Int, data: Str) -> Str {
+    match net.connect("127.0.0.1:{port}") {
+        Ok(c) => {
+            let _ = c.write(data)
+            let mut got = ""
+            let mut open = true
+            while open {
+                match c.read() {
+                    Ok(s) => if s == "" { open = false } else { got = got + s },
+                    Err(_) => { open = false },
+                }
+            }
+            c.close()
+            got.replace("\r\n", "|")
+        },
+        Err(e) => "{e}",
+    }
+}
+
+fn raw_client(net: Net, port: Int) -> Str {
+    let pipelined = "GET /a HTTP/1.1\r\nHost: x\r\n\r\nPOST /b HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;ext=1\r\nde\r\n0\r\nX-Trailer: 1\r\n\r\nGET /boom HTTP/1.1\r\n\r\nGET /c HTTP/1.1\r\nConnection: close\r\n\r\n"
+    [
+        raw(net, port, pipelined),
+        raw(net, port, "GET /old HTTP/1.0\r\n\r\n"),
+        raw(net, port, "HEAD /h HTTP/1.1\r\nConnection: close\r\n\r\n"),
+        raw(net, port, "BAD\r\n\r\n"),
+    ].join("\n")
+}
+
+fn fetch_client(net: Net, p2: Int, p3: Int) -> Str {
+    let mut log = []
+    match http.get(net, "http://127.0.0.1:{p2}/x") {
+        Ok(r) => log.push("{r.status} {r.header("connection") ?? "-"} {r.body}"),
+        Err(e) => log.push("{e}"),
+    }
+    match http.post(net, "http://127.0.0.1:{p2}/y", "text/plain", "hello") {
+        Ok(r) => log.push("{r.status} {r.body}"),
+        Err(e) => log.push("{e}"),
+    }
+    match http.request_fold(net, "GET", "http://127.0.0.1:{p3}/s", [], "", "", |a, s| a + s) {
+        Ok((r, body)) => log.push("{r.status} {r.header("transfer-encoding") ?? "-"} {body}"),
+        Err(e) => log.push("{e}"),
+    }
+    match http.request_fold(net, "GET", "http://127.0.0.1:{p3}/s", [], "", 0, |n, s| n + s.len()) {
+        Ok((_, n)) => log.push("{n} bytes"),
+        Err(e) => log.push("{e}"),
+    }
+    match http.get(net, "http://127.0.0.1:{p3}/fail") {
+        Ok(r) => log.push("{r.status}"),
+        Err(e) => log.push("{e}"),
+    }
+    log.join("\n")
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let net = root.net
+    let l = root.listen.on("127.0.0.1:0")?
+    let port = l.port()
+    let first = group g {
+        g.go(|| "served {http.serve(l, 4, route)}")
+        g.go(|| raw_client(net, port))
+    }
+    out.print(first.join("\n"))
+    let l2 = root.listen.on("127.0.0.1:0")?
+    let l3 = root.listen.on("127.0.0.1:0")?
+    let p2 = l2.port()
+    let p3 = l3.port()
+    let second = group g {
+        g.go(|| "forever: {http.serve_forever(l2, route)}")
+        g.go(|| "stream: {http.accept_forever(l3, |c| http.serve_stream(c, stream))}")
+        g.go(|| {
+            let log = fetch_client(net, p2, p3)
+            l2.close()
+            l3.close()
+            log
+        })
+    }
+    out.print(second.join("\n"))
+    Ok(())
+}

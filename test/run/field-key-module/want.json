@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "field-key-module.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["kc"],
+  "stdout": "Ok(kc.Config { current_context: \"prod\", name: \"x\" })\nErr(\"`current-context` is missing\")\n{\"current-context\":\"a\",\"name\":\"b\"}\n",
+  "stderr": "",
+  "exit": 0
+}

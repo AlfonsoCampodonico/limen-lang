@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "unreachable-after-wild.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["W0002"]
+}

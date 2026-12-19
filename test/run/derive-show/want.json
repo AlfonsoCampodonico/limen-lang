@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "derive-show.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Point { x: 1, y: 2 } Slow(2) Holder { it: \"a\" }\n",
+  "stderr": "",
+  "exit": 0
+}

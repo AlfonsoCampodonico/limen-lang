@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "named-args.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "a:1 x2\na:80 x3\nh:1 x2\nTO X:9\n007\n[1] two\n21\n11\n",
+  "stderr": "",
+  "exit": 0
+}

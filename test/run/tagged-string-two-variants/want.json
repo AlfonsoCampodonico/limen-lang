@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "tagged-string-two-variants.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0151",
+  "says": "this tag takes `Arg` values, but this value is `Int`"
+}

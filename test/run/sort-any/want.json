@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "sort-any.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[(1, \"a\"), (1, \"z\"), (2, \"a\"), (2, \"b\")]\n[P { x: 1, name: \"a\" }, P { x: 1, name: \"b\" }, P { x: 2, name: \"a\" }]\n[Small, Small, Big(1), Big(3)] true true\n[[], [2], [3], [3, 1]] [false, true] [[\"a\", \"c\"], [\"b\"]]\n[Some(-1.0), Some(2.5), None] true [(), ()]\n[Leaf, Node(Leaf, 1, Node(Leaf, 2, Leaf)), Node(Leaf, 2, Leaf), Node(Node(Leaf, 2, Leaf), 1, Leaf)]\n[[(1, \"z\"), (5, \"q\")], [(2, \"x\"), (1, \"y\")]]\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,63 @@
+use bigint
+use decimal
+
+fn d(s: Str) -> decimal.Decimal {
+    match decimal.parse(s) {
+        Ok(x) => x,
+        Err(e) => panic(e),
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    // reading and writing: every digit kept, zeros at the end not
+    for s in ["0", "-0", "0.00", "1", "-1", "1.50", "19.99", "-0.050", "000123.4500", ".5", "5.", "+7.25", "1e3", "1.5E-3", "-2.5e+2", "12345678901234567890.123456789012345678901234567890", "0.000000000000000000000000000001", "1e-10000", "9e10000"] {
+        let x = d(s)
+        let text = x.to_str()
+        out.print("{s} -> {if text.len() > 60 { "{text.slice(0, 12)}..({text.len()} bytes)" } else { text }} unscaled {if x.scale() > 99 { "-" } else { x.unscaled().to_str().slice(0, 40) }} scale {x.scale()} again {decimal.parse(text) == Ok(x)}")
+    }
+    for s in ["", "-", "+", ".", "-.", "1.2.3", "1,5", " 1", "1 ", "1_000", "abc", "1e", "1e+", "1e5x", "1e10001", "1e-10001", "1e999999999999999999999", "NaN", "Infinity", "-inf", "0x1p3", "1.5f", "--1", "1.-5"] {
+        out.print("{s}: {decimal.parse(s).map(|x| x.to_str())}")
+    }
+    // exact arithmetic
+    out.print("{d("0.1").add(d("0.2")).to_str()} {d("0.1").add(d("0.2")) == d("0.3")} {0.1 + 0.2 == 0.3}")
+    let mut total = decimal.zero()
+    for i in 0..<10 {
+        total = total.add(d("0.1"))
+    }
+    out.print("{total.to_str()} {total == decimal.from_int(1)}")
+    out.print("{d("19.99").mul(d("3")).to_str()} {d("1.15").mul(d("1.15")).to_str()} {d("-0.5").mul(d("0.5")).to_str()} {d("100").sub(d("99.99")).to_str()} {d("1e30").add(d("1e-30")).to_str()}")
+    out.print("{d("1e30").add(d("1e-30")).sub(d("1e30")).to_str()} {d("123.456").neg().to_str()} {d("-123.456").abs().to_str()} {d("5").sub(d("5")).to_str()} {d("2.50").mul(d("4")).to_str()} {d("250").mul(d("0.04")).to_str()}")
+    // the modes: each row is a number rounded to a whole one
+    let modes = [("half-even", decimal.HalfEven), ("half-up", decimal.HalfUp), ("half-down", decimal.HalfDown), ("down", decimal.Down), ("up", decimal.Up), ("floor", decimal.Floor), ("ceiling", decimal.Ceiling)]
+    out.print("        {modes.map(|m| m.0).join(" ")}")
+    for s in ["5.5", "2.5", "1.6", "1.1", "1.0", "-1.0", "-1.1", "-1.6", "-2.5", "-5.5", "0.5", "-0.5", "1.5", "0.4999", "2.5001", "-0.0001"] {
+        out.print("{s}: {modes.map(|m| d(s).round(0, m.1).to_str()).join(" ")}")
+    }
+    // to places, and to tens and hundreds
+    out.print("{d("2.345").round(2, decimal.HalfEven).to_str()} {d("2.355").round(2, decimal.HalfEven).to_str()} {d("2.345").round(2, decimal.HalfUp).to_str()} {d("2.3450001").round(2, decimal.HalfEven).to_str()} {d("1.005").round(2, decimal.HalfUp).to_str()} {d("2.3").round(5, decimal.Up).to_str()}")
+    out.print("{d("1250").round(-2, decimal.HalfEven).to_str()} {d("1350").round(-2, decimal.HalfEven).to_str()} {d("1250").round(-2, decimal.HalfUp).to_str()} {d("49").round(-2, decimal.HalfUp).to_str()} {d("-1251").round(-1, decimal.Floor).to_str()} {d("0.004").round(2, decimal.Up).to_str()}")
+    // dividing: the places and the mode are part of the question
+    out.print("{d("1").div(d("3"), 4, decimal.HalfEven).to_str()} {d("2").div(d("3"), 4, decimal.HalfEven).to_str()} {d("2").div(d("3"), 4, decimal.Down).to_str()} {d("-2").div(d("3"), 4, decimal.Floor).to_str()} {d("1").div(d("8"), 2, decimal.HalfEven).to_str()} {d("1").div(d("8"), 2, decimal.HalfUp).to_str()} {d("1").div(d("8"), 3, decimal.HalfUp).to_str()}")
+    out.print("{d("100").div(d("7"), 0, decimal.HalfUp).to_str()} {d("100").div(d("7"), 30, decimal.HalfUp).to_str()} {d("12345").div(d("0.01"), 2, decimal.HalfUp).to_str()} {d("0.01").div(d("12345"), 10, decimal.HalfEven).to_str()} {d("1e20").div(d("3e-5"), -3, decimal.HalfEven).to_str()} {d("0").div(d("7"), 2, decimal.Up).to_str()}")
+    // a bill split three ways, and the cent that is left
+    let bill = d("100.00")
+    let share = bill.div(decimal.from_int(3), 2, decimal.Down)
+    out.print("{share.to_fixed(2)} x 3 + {bill.sub(share.mul(decimal.from_int(3))).to_fixed(2)}")
+    // one representation: equality, order and hashing go by value, whatever the zeros
+    out.print("{d("1.0") == d("1.00")} {d("1.0") == d("1")} {d("-0") == d("0")} {d("1e2") == d("100.000")} {d("0.10") < d("0.2")} {d("-0.10") < d("-0.2")} {d("2") < d("10")} {d("1.5").cmp(d("1.50"))} {d("1.5").cmp(d("1.49"))} {d("-3").cmp(d("2"))}")
+    let sorted = [d("1.5"), d("-1.5"), d("-1.51"), d("0"), d("10"), d("9.99"), d("-0.001"), d("0.15"), d("0.151"), d("-20"), d("1e-7"), d("-1e-7"), d("1.50"), d("0.2"), d("-1.49"), d("100"), d("-0.15"), d("-0.150001")].sort()
+    out.print("{sorted.map(|x| x.to_str())}")
+    let mut seen: Map[decimal.Decimal, Str] = map()
+    seen[d("1.0")] = "first"
+    seen[d("1.00")] = "second"
+    seen[d("-1")] = "third"
+    out.print("{seen.len()} {seen.get(d("1"))} {seen.get(d("0.5").add(d("0.5")))} {seen.get(d("1.5").sub(d("2.5")))} {[d("3.0"), d("3"), d("3.00")].distinct().len()}")
+    // writing with a number of places
+    out.print("{d("1.5").to_fixed(2)} {d("5").to_fixed(2)} {d("5.555").to_fixed(2)} {d("5.565").to_fixed(2)} {d("-0.001").to_fixed(2)} {d("1234.5").to_fixed(0)} {d("0").to_fixed(3)} {d("-7").to_fixed(1)} {d("1e3").to_fixed(1)}")
+    // the parts, and other numbers
+    let price = d("19.99")
+    out.print("{price.unscaled().to_str()} {price.scale()} {decimal.from_unscaled(bigint.from_int(1999), 2) == price} {decimal.from_unscaled(bigint.from_int(-5), -3).to_str()} {decimal.from_int(-42).to_str()} {decimal.from_bigint(bigint.pow10(25)).to_str()}")
+    out.print("{d("1500").to_int()} {d("1.5").to_int()} {d("1e30").to_int()} {d("1e30").to_bigint().map(|b| b.to_str())} {d("-2.50").to_bigint().is_none()} {d("-7").sign()} {d("0.0").sign()} {d("0.0").is_zero()} {d("-0.1").is_negative()}")
+    out.print("{d("0.1").to_float()} {d("-12.5").to_float()} {d("1e300").to_float()} {d("123456789.125").to_float()} {decimal.from_float(0.1).map(|x| x.to_str())} {decimal.from_float(-2.5e-7).map(|x| x.to_str())} {decimal.from_float(1e21).map(|x| x.to_str())} {decimal.from_float(0.0 / 0.0).is_none()} {decimal.from_float(1.0 / 0.0).is_none()}")
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "main-returns-str.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0303"]
+}

@@ -1,0 +1,7 @@
+fn f(o: Option[Int]) -> Int {
+    match o {
+        Some(n) if n > 0 => n,
+        Some(_) => 0,
+        None => -1,
+    }
+}

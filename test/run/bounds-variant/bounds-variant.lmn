@@ -1,0 +1,7 @@
+enum E[K: Key] {
+    A(K),
+}
+
+fn main() {
+    let e = E.A(1.5)
+}

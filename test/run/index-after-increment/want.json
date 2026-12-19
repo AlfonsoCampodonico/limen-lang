@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "index-after-increment.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: index 3 is out of range for a list of length 3\n",
+  "exit": 1
+}

@@ -1,0 +1,13 @@
+use json
+
+struct Id {
+    n: Int,
+}
+
+@deprecated("use id_str")
+@encode
+fn id_text(x: Id) -> Str {
+    ""
+}
+
+fn main() {}

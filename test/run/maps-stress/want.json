@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "maps-stress.lmn",
+  "grants": [],
+  "args": [],
+  "seed": 7,
+  "stdout": "273 12086 [461, 206, 21, 361, 292, 414, 473, 199] [\"v461\", \"v206\", \"v21\"]\n273 272 false\n[76, 71, 63, 63] true\n",
+  "stderr": "",
+  "exit": 0
+}

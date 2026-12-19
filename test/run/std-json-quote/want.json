@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-json-quote.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "\"\"\n\"plain\"\n\"say \\\"hi\\\"\"\n\"a\\\\b\"\n\"line\\nnext\\r\\ttab\"\n\"\\u0001\\u001f\"\n\"é ✓ 😀\"\n\"\\\"\\\\\\\"\"\n{\"k\\\"ey\":\"v\\\\al\\n\"}\n",
+  "stderr": "",
+  "exit": 0
+}

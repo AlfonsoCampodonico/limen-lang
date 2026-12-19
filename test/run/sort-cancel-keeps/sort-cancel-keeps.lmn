@@ -1,0 +1,28 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let clock = root.clock
+    let mut xs: List[Int] = []
+    let mut i = 0
+    while i < 3000000 {
+        xs.push((i * 7919) % 3000017)
+        i = i + 1
+    }
+    out.print("{xs.take(3)} {xs.len()}")
+    let b = group g until clock.after(5) {
+        let mut ys = xs
+        let mut done = false
+        defer { out.print("deferred {done} {ys.take(3)} {ys.len()}") }
+        ys = ys.sort()
+        done = true
+        g.go(|| ys.len())
+    }
+    out.print("{b} {xs.take(3)} {xs.len()}")
+    let r = group g until clock.after(5) {
+        g.go(|| {
+            let mut ys = xs
+            ys = ys.sort()
+            ys.len()
+        })
+    }
+    out.print("{r} {xs.take(3)} {xs.len()}")
+}

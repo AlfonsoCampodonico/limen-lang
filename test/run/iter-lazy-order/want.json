@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "iter-lazy-order.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[10, 20] Some(10)\n1,3\n",
+  "stderr": "",
+  "exit": 0
+}

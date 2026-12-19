@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "bytes-truncate-over.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: cannot truncate bytes of length 2 to 3\n",
+  "exit": 1
+}

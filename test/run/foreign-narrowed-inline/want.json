@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "foreign-narrowed-inline.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0333"]
+}

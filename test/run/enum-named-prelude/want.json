@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "enum-named-prelude.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0106",
+  "says": "`Option` is a built-in type; name the enum something else"
+}

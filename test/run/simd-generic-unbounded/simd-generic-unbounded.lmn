@@ -1,0 +1,7 @@
+fn f[N](a: Array[Int, N]) -> Int {
+    let v: Simd[Int, N] = simd(a)
+    v.sum()
+}
+
+fn main(root: Root) {
+}

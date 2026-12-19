@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "exec-signal.lmn",
+  "grants": ["exec=sh"],
+  "args": [],
+  "stdout": "Ok(ProcessOutput { code: 137, stdout: \"\", stderr: \"\" })\n",
+  "stderr": "",
+  "exit": 0
+}

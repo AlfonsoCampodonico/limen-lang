@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-default-cap.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0132",
+  "says": "`Net` has no default"
+}

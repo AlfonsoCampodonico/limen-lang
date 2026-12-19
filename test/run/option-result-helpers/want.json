@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "option-result-helpers.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[1, 42, -7] [Err(\"BAD: X\"), Err(\"BAD: 0X10\")] Some(\"hi!\") 5\n",
+  "stderr": "",
+  "exit": 0
+}

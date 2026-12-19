@@ -1,0 +1,29 @@
+enum Stmt {
+    Let(Str, Int, Bool),
+    Expr(Int),
+    Loop(Int, Str, Str, Int),
+}
+
+fn name(s: Stmt) -> Str {
+    match s {
+        Let(n, ..) => "let {n}",
+        Loop(first, .., last) => "loop {first} {last}",
+        Expr(..) => "expr",
+    }
+}
+
+fn main(root: Root) {
+    for s in [Let("x", 1, true), Expr(3), Loop(1, "a", "b", 9)] {
+        root.stdout.print(name(s))
+    }
+    let t = (1, "two", 3.0, [4])
+    match t {
+        (1, ..) => root.stdout.print("starts with 1"),
+        (.., [4]) => root.stdout.print("ends with [4]"),
+        (..) => root.stdout.print("anything"),
+    }
+    match t {
+        (_, .., [n]) => root.stdout.print("last item {n}"),
+        _ => (),
+    }
+}

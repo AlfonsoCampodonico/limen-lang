@@ -1,0 +1,7 @@
+type Port = Int where 1..=65535
+
+fn f(p: Port) {}
+
+fn main() {
+    f(70000)
+}

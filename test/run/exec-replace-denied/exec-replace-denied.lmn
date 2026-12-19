@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{root.exec.replace("ls", [])}")
+    out.print("{root.exec.only_args("sh", ["-c"]).replace("sh", ["x"])}")
+}

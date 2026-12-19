@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "kube-errors.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "404 {\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"no route for GET /api/v1/namespaces/default/configmaps/missing\",\"reason\":\"NotFound\",\"code\":404}\n409 {\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"conflict\",\"reason\":\"Conflict\",\"code\":409}\nFailed(\"kube: GET /broken: the answer (502) is not JSON: <html>bad gateway</html>\")\n",
+  "stderr": "",
+  "exit": 0
+}

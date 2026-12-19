@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "ffi-callback-panic.lmn",
+  "grants": ["foreign=limentest"],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: in a callback from C: boom\n",
+  "exit": 1
+}

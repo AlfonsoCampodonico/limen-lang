@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "derive-shape-enum.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Items([Variant(0, []), Variant(1, [Str(\"rex\"), Int(2)]), Variant(2, [Fields([Str(\"ann\"), Int(3)])]), Variant(3, [Items([Fields([Fields([Str(\"ann\"), Int(3)]), Int(1)])])])])\ntrue\nPet(Cat[] | Dog[Str, Int] | Fish[User] | Many[List[Box]])\nOk(Only(Empty {  }))\n",
+  "stderr": "",
+  "exit": 0
+}

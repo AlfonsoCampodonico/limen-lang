@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "revoke-sockets.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1"],
+  "args": [],
+  "stdout": "[\"server read \", \"client: Err(Failed(\\\"connection is closed\\\")) Err(Failed(\\\"connection is closed\\\"))\"]\n[\"accept: Failed(\\\"listener is closed\\\")\", \"revoked\"] Err(Denied(\"listen: revoked\")) true\n",
+  "stderr": "",
+  "exit": 0
+}

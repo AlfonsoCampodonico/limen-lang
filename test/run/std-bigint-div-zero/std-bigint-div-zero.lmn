@@ -1,0 +1,6 @@
+use bigint
+
+fn main(root: Root) {
+    let a = bigint.pow10(30)
+    root.stdout.print(a.div(bigint.zero()).to_str())
+}

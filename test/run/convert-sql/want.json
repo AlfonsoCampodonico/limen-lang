@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "convert-sql.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[Row { id: Id { n: 7 }, other: None, name: \"a\" }, Row { id: Id { n: 8 }, other: Some(Id { n: 9 }), name: \"b\" }]\n[Text(\"id-9\")]\nErr(Failed(\"sql: column `id` for `Row.id`: expected `id-N`\"))\n",
+  "stderr": "",
+  "exit": 0
+}

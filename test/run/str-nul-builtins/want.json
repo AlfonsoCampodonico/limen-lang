@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "str-nul-builtins.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "None 1 [\"a\", \"b\"] 3 2\n",
+  "stderr": "",
+  "exit": 0
+}

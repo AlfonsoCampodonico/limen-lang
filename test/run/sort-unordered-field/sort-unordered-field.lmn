@@ -1,0 +1,7 @@
+struct H {
+    m: Map[Str, Int],
+}
+
+fn main() {
+    let xs = [H { m: map() }].sort()
+}

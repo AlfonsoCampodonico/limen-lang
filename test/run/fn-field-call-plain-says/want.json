@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "fn-field-call-plain-says.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0105",
+  "says": "`n` is a field; access it without parentheses"
+}

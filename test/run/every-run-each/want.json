@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "every-run-each.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "10 111\n",
+  "stderr": "",
+  "exit": 0
+}

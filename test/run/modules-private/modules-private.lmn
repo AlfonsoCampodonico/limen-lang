@@ -1,0 +1,5 @@
+use geom
+
+fn main(root: Root) {
+    root.stdout.print("{geom.sq(2)}")
+}

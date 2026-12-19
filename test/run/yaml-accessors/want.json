@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-accessors.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Some(\"web\") Some(3) Some(3.0)\nSome(0.5) None Some(true) None\nSome(Int(443)) None Some([Int(80), Int(443)])\nNone Null None 6 None None\n{\"name\":\"web\",\"replicas\":3,\"ratio\":0.5,\"on\":true,\"ports\":[80,443],\"meta\":null}\nNone Err(\"a map key that is not a string has no JSON form\")\nErr(\"a tagged node has no JSON form\")\nOk(Arr([Num(inf), Num(-0.0), Int(7), Str(\"x\"), Arr([]), Obj([])]))\nMap([yaml.Pair { key: Str(\"a\"), value: Seq([Int(1), Float(2.5), Null, Bool(true), Str(\"s\")]) }, yaml.Pair { key: Str(\"b\"), value: Map([]) }])\ntrue\n",
+  "stderr": "",
+  "exit": 0
+}

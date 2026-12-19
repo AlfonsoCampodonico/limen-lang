@@ -1,0 +1,5 @@
+@deprecated(eq)
+struct A {
+    x: Int,
+}
+fn main() {}

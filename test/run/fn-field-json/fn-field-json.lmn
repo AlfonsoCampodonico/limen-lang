@@ -1,0 +1,6 @@
+struct Route { run: fn() }
+struct App { routes: List[Route] }
+interface Named { fn name(self) -> Str }
+fn name(self: App) -> Str { "app" }
+use json
+fn main(root: Root) { let _ = json.encode(App { routes: [] }) }

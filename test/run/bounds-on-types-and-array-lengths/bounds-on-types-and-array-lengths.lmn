@@ -1,0 +1,78 @@
+struct Sorted[T: Ordered] {
+    items: List[T],
+}
+
+fn insert[T](self: Sorted[T], x: T) -> Sorted[T] {
+    let mut out: List[T] = []
+    let mut done = false
+    for y in self.items {
+        if !done && x < y {
+            out.push(x)
+            done = true
+        }
+        out.push(y)
+    }
+    if !done {
+        out.push(x)
+    }
+    Sorted { items: out }
+}
+
+enum Tree[K: Key, V] {
+    Leaf,
+    Node(K, V),
+}
+
+fn key[K, V](self: Tree[K, V]) -> Map[K, Int] {
+    match self {
+        Tree.Node(k, _) => map([(k, 1)]),
+        Tree.Leaf => map([]),
+    }
+}
+
+interface Shape {
+    fn area(self) -> Float
+}
+
+struct Sq {
+    s: Float,
+}
+
+fn area(self: Sq) -> Float {
+    self.s * self.s
+}
+
+struct Box[T: Shape] {
+    item: T,
+}
+
+fn double[T](self: Box[T]) -> Float {
+    self.item.area() * 2.0
+}
+
+fn sum[N](xs: Array[Int, N]) -> Int {
+    let mut t = 0
+    for x in xs {
+        t = t + x
+    }
+    t
+}
+
+fn first[T, N](xs: Array[T, N]) -> T {
+    xs[0]
+}
+
+fn size[N](xs: Array[Str, N]) -> Int {
+    xs.len()
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let s = Sorted { items: [1, 5] }.insert(3).insert(9)
+    out.print("{s.items}")
+    let t: Tree[Str, Int] = Tree.Node("a", 2)
+    out.print("{t.key()}")
+    out.print("{Box { item: Sq { s: 2.0 } }.double()}")
+    let a: Array[Int, 3] = [1, 2, 3]
+    out.print("{sum(a)} {sum([10, 20])} {first(a)} {first(["x", "y"])} {size(["a", "b", "c", "d"])}")
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-generic-itself.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0129",
+  "says": "`Box` is converted to another type, and `c` gives `Box` itself"
+}

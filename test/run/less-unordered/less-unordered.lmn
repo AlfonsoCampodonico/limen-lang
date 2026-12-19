@@ -1,0 +1,4 @@
+fn main() {
+    let a: Map[Int, Int] = map()
+    let b = a < a
+}

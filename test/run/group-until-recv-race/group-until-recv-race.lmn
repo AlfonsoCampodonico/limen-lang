@@ -1,0 +1,27 @@
+fn main(root: Root) {
+    let mut odd = 0
+    for i in 0..<3000 {
+        let stop: Chan[Str] = channel(1)
+        let held = [0]
+        group o {
+            o.go(|| {
+                if i % 2 == 0 {
+                    stop.close()
+                } else {
+                    stop.send("v{i}")
+                }
+            })
+            o.go(|| {
+                let r = group g until stop.recv() {
+                    g.go(|| held.len() + i)
+                    g.go(|| i)
+                }
+                assert(r.len() == 2)
+            })
+        }
+        if i % 2 == 1 {
+            odd = odd + 1
+        }
+    }
+    root.stdout.print("{odd}")
+}

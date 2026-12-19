@@ -1,0 +1,8 @@
+enum Slot[T] {
+    Full(T),
+    Empty,
+}
+
+fn main() {
+    let s = Full(shared(1))
+}

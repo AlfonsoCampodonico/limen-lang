@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "every-value-extra.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0213",
+  "says": "`f` does not change its second parameter, so the argument is written without `mut`"
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "proto-fs.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0212",
+  "says": "`protobuf.decode` cannot convert `A`: field `fs` of `A` holds `Fs`, which has no protobuf form"
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "embed-ambiguous-method.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0120"]
+}

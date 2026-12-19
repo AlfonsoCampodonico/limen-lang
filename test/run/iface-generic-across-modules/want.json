@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "iface-generic-across-modules.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["coll"],
+  "stdout": "Some(2) 1 z 1 [1] Some(\"q\")\n",
+  "stderr": "",
+  "exit": 0
+}

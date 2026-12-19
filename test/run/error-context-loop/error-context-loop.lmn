@@ -1,0 +1,24 @@
+fn get(i: Int) -> Result[Int, Str] {
+    if i % 3 == 0 { Err("bad {i}") } else { Ok(i) }
+}
+
+fn tally(n: Int) -> Result[Int, dyn Error] {
+    let mut sum = 0
+    for i in 1..<n {
+        sum = sum + get(i)? "item {i} of {n}"
+    }
+    Ok(sum)
+}
+
+fn main(root: Root) {
+    let mut errs = 0
+    for n in 0..<200 {
+        match tally(n) {
+            Ok(_) => {},
+            Err(e) => {
+                errs = errs + e.message().len()
+            },
+        }
+    }
+    root.stdout.print("{errs} {tally(3).is_ok()} {tally(4).is_err()}")
+}

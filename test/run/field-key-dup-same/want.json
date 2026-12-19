@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "field-key-dup-same.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0124",
+  "says": "fields `x` and `y` both have the key `k`"
+}

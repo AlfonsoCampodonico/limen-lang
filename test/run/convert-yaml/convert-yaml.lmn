@@ -1,0 +1,59 @@
+use json
+use yaml
+
+enum IntOrString {
+    Int(Int),
+    Str(Str),
+}
+
+@encode
+fn ios_value(x: IntOrString) -> json.Value {
+    match x {
+        Int(n) => json.Int(n),
+        Str(s) => json.Str(s),
+    }
+}
+
+@decode
+fn ios_from(v: json.Value) -> Result[IntOrString, Str] {
+    match v {
+        json.Int(n) => Ok(Int(n)),
+        json.Str(s) => Ok(Str(s)),
+        _ => Err("expected an integer or a string"),
+    }
+}
+struct Id {
+    n: Int,
+}
+
+@encode
+fn id_text(x: Id) -> Str {
+    "id-{x.n}"
+}
+
+@decode
+fn id_from(s: Str) -> Result[Id, Str] {
+    if !s.starts_with("id-") {
+        return Err("expected `id-N`")
+    }
+    match s.slice(3, s.len()).parse_int() {
+        Some(n) => Ok(Id { n }),
+        None => Err("expected `id-N`"),
+    }
+}
+
+struct Spec {
+    port: IntOrString,
+    id: Id,
+    ids: Map[Str, Id],
+}
+
+fn main(root: Root) {
+    let s = Spec { port: Str("http"), id: Id { n: 4 }, ids: map() }
+    let y = yaml.encode(s)
+    root.stdout.print(y)
+    let back: Result[Spec, Str] = yaml.decode(y)
+    root.stdout.print("{back == Ok(s)}")
+    let bad: Result[Spec, Str] = yaml.decode("port: 1\nid: id-1\nids:\n  a: x\n")
+    root.stdout.print("{bad}")
+}

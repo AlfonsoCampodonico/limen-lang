@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fs-swap-race.lmn",
+  "grants": ["fs=@FIXTURE@"],
+  "args": [],
+  "stdout": "leaks=0\n",
+  "stderr": "",
+  "exit": 0
+}

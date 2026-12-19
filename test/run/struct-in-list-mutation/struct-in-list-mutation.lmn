@@ -1,0 +1,11 @@
+struct C { name: Str, n: Int, tags: List[Str] }
+fn main(root: Root) {
+    let out = root.stdout
+    let mut cs = [C { name: "a", n: 1, tags: [] }, C { name: "b", n: 2, tags: ["x"] }]
+    let snap = cs
+    cs[1].n = cs[1].n + 40
+    cs[0].tags.push("new")
+    cs[0].name = cs[0].name + "!"
+    out.print("{cs}")
+    out.print("{snap[0]}")
+}

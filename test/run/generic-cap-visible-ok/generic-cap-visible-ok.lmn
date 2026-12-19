@@ -1,0 +1,3 @@
+struct Box[T] { v: T }
+fn f(b: Box[Net]) {}
+fn main(root: Root) {}

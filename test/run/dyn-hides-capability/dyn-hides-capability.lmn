@@ -1,0 +1,27 @@
+interface Shape {
+    fn area(self) -> Float
+}
+
+struct C {
+    r: Float,
+}
+
+fn area(self: C) -> Float {
+    self.r
+}
+
+struct Bad {
+    n: Int,
+}
+
+struct Holder[T] {
+    x: T,
+}
+
+fn area[T](self: Holder[T]) -> Float {
+    1.0
+}
+
+fn main(root: Root) {
+    let s: dyn Shape = Holder { x: root.clock }
+}

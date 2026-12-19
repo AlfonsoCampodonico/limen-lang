@@ -1,0 +1,6 @@
+fn f(n: Int) -> Int {
+    match n {
+        k if k > 0 => 1,
+        k if k <= 0 => 0,
+    }
+}

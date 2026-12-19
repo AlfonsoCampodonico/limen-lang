@@ -1,0 +1,9 @@
+struct Holder[A] {
+    x: A,
+}
+
+struct T {
+    h: Holder[(Int, T)],
+}
+
+fn main() {}

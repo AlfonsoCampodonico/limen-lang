@@ -1,0 +1,47 @@
+use yaml
+
+fn laughs(levels: Int) -> Str {
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"]
+    let mut lol: List[Str] = []
+    for _ in 0..<10 {
+        lol.push("lol")
+    }
+    let mut lines = ["a: &a [" + lol.join(", ") + "]"]
+    for k in 1..<levels {
+        let mut refs: List[Str] = []
+        for _ in 0..<10 {
+            refs.push("*" + names[k - 1])
+        }
+        lines.push(names[k] + ": &" + names[k] + " [" + refs.join(", ") + "]")
+    }
+    lines.join("\n") + "\n"
+}
+
+// a0 a scalar, and each a(k) a sequence holding an alias of a(k - 1)
+fn chain(n: Int) -> Str {
+    let mut lines = ["a0: &a0 x"]
+    for k in 1..<n + 1 {
+        lines.push("a{k}: &a{k} [*a{k - 1}]")
+    }
+    lines.join("\n") + "\n"
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let clock = root.clock
+    let t0 = clock.now_ms()
+    match yaml.parse(laughs(9)) {
+        Ok(_) => out.print("parsed"),
+        Err(e) => out.print(e),
+    }
+    out.print("{clock.now_ms() - t0 < 1000}")
+    match yaml.parse(laughs(5)) {
+        Ok(n) => out.print("{((n.get("e") ?? yaml.Null).as_seq() ?? []).len()}"),
+        Err(e) => out.print(e),
+    }
+    out.print("{yaml.parse(chain(100)).is_ok()}")
+    match yaml.parse(chain(101)) {
+        Ok(_) => out.print("parsed"),
+        Err(e) => out.print(e),
+    }
+}

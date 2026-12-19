@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "error-context-interp-type.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0101"]
+}

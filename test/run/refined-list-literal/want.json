@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "refined-list-literal.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0140"]
+}

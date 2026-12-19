@@ -1,0 +1,41 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let (l, loff) = root.listen.revocable()
+    let (n, noff) = root.net.revocable()
+    match l.on("127.0.0.1:0") {
+        Ok(lis) => {
+            let port = lis.port()
+            let res = group g {
+                g.go(|| match lis.accept() {
+                    Ok(conn) => match conn.read() {
+                        Ok(s) => "server read {s}",
+                        Err(e) => "server read: {e}",
+                    },
+                    Err(e) => "accept: {e}",
+                })
+                g.go(|| match n.connect("127.0.0.1:{port}") {
+                    Ok(conn) => {
+                        root.clock.sleep(50)
+                        noff.revoke()
+                        "client: {conn.write("x")} {conn.read()}"
+                    },
+                    Err(e) => "connect: {e}",
+                })
+            }
+            out.print("{res}")
+            let more = group g {
+                g.go(|| match lis.accept() {
+                    Ok(_) => "accepted",
+                    Err(e) => "accept: {e}",
+                })
+                g.go(|| {
+                    root.clock.sleep(50)
+                    loff.revoke()
+                    "revoked"
+                })
+            }
+            out.print("{more} {l.on("127.0.0.1:0").map(|x| x.port() > 0)} {lis.port() == port}")
+        },
+        Err(e) => out.print("{e}"),
+    }
+}

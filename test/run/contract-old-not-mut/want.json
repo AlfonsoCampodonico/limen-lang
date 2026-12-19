@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "contract-old-not-mut.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0143"]
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "exits",
+  "file": "exit-result-ok.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "exit": 2
+}

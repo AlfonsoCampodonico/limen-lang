@@ -1,0 +1,11 @@
+struct Inner {
+    n: Int,
+}
+struct Outer {
+    Inner,
+}
+fn whole(mut o: Outer, mut v: Int) {}
+fn main(root: Root) {
+    let mut o = Outer { Inner: Inner { n: 0 } }
+    whole(mut o, mut o.n)
+}

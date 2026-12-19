@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "raw-string-open-interp.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0002",
+  "says": "unterminated string literal"
+}

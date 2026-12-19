@@ -1,0 +1,47 @@
+use hex
+use http
+use log
+use trace
+
+fn main(root: Root) {
+    let out = root.stdout
+    let tr = trace.testing(root.clock, "svc")
+    // a consumer's span pointing at the spans of the messages it handled
+    let a = tr.start("produce a")
+    let b = tr.start("produce b")
+    let sent = trace.inject(b.context())
+    let s = tr.start_linked(trace.Consumer, "batch", [a.context()])
+    match trace.extract(sent) {
+        Some(ctx) => s.link(ctx, [trace.int("messages", 2)]),
+        None => {},
+    }
+    let kid = s.child("step")
+    kid.link(s.context())
+    kid.end()
+    a.end()
+    b.end()
+    // past max_links, links are dropped and counted
+    for i in 0..<130 {
+        s.link(a.context())
+    }
+    s.end()
+    s.link(a.context())
+    for d in tr.take().sort_by(|d| d.span_id) {
+        out.print("{d.name} links={d.links.map(|l| "{l.ctx.trace_id}/{l.ctx.span_id}/{l.ctx.sampled}{l.attributes.map(|x| " " + x.key + "=" + x.value.show()).join("")}").take(3)} n={d.links.len()} dropped={d.dropped_links}")
+    }
+    // a span's ids on a log line, and as an exemplar's labels
+    let lines: Shared[List[Str]] = shared([])
+    let l = s.logger(log.to(|line| { let _ = lines.update(|ls| ls + [line]) }))
+    l.info("handled")
+    l.json().info("handled")
+    out.print("{lines.get()}")
+    out.print("{s.exemplar()}")
+    let r = trace.tracer(root.clock, root.rand, "api", [trace.text("service.name", "ignored"), trace.text("k8s.pod.name", "p")])
+    out.print("{r.resource().map(|x| x.key + "=" + x.value.show())}")
+    // OTLP's bytes for a span with a link: field 13, and 14 for those dropped
+    let one = tr.start("one")
+    one.link(trace.SpanContext { trace_id: "0af7651916cd43dd8448eb211c80319c", span_id: "b7ad6b7169203331", sampled: true, state: "a=1" }, [trace.text("k", "v")])
+    one.end()
+    let d = tr.take()[0]
+    out.print(hex.encode(tr.encode([{ d with start_ns: 1767225600000000000, end_ns: 1767225600250000500, dropped_links: 3 }])))
+}

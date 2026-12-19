@@ -1,0 +1,35 @@
+use hex
+use protobuf
+
+struct T1 {
+    @field(1) a: Int,
+}
+
+struct S {
+    @field(1) s: Str,
+    @field(2) t: T1,
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let r: Result[T1, Str] = protobuf.decode(hex.decode("0896") ?? bytes([]))
+    out.print("{r}")
+    let r: Result[S, Str] = protobuf.decode(hex.decode("0a05616263") ?? bytes([]))
+    out.print("{r}")
+    let r: Result[S, Str] = protobuf.decode(hex.decode("09010203") ?? bytes([]))
+    out.print("{r}")
+    let r: Result[S, Str] = protobuf.decode(hex.decode("0f") ?? bytes([]))
+    out.print("{r}")
+    let r: Result[S, Str] = protobuf.decode(hex.decode("0001") ?? bytes([]))
+    out.print("{r}")
+    let r: Result[S, Str] = protobuf.decode(hex.decode("0a02c328") ?? bytes([]))
+    out.print("{r}")
+    let r: Result[S, Str] = protobuf.decode(hex.decode("12020801ff") ?? bytes([]))
+    out.print("{r}")
+    let r: Result[S, Str] = protobuf.decode(hex.decode("08ffffffffffffffffff02") ?? bytes([]))
+    out.print("{r}")
+    let r: Result[S, Str] = protobuf.decode(hex.decode("12020896") ?? bytes([]))
+    out.print("{r}")
+    let r: Result[S, Str] = protobuf.decode(hex.decode("1209090102030405060708") ?? bytes([]))
+    out.print("{r}")
+}

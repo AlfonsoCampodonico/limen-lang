@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "error-context-not-str.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0004"]
+}

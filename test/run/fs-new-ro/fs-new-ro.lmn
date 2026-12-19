@@ -1,0 +1,6 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let ro = root.fs.read_only()
+    out.print("{ro.copy("a.txt", "b.txt")} {ro.touch("a.txt")} {ro.set_executable("a.txt", true)}")
+    out.print("{ro.exists("b.txt")} {ro.read_link("l")}")
+}

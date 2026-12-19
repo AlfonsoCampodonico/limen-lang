@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "pure-reused-calls.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "2 2 3 1 3\n<x>! <x> <x>\n3 3\nguarded done\nw 3 6 6\n",
+  "stderr": "",
+  "exit": 0
+}

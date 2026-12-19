@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "attr-tag-fn.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0126",
+  "says": "`@tag` goes on a struct field"
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "bytes-alias-then-write.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "bytes([1, 2, 3]) bytes([]) bytes([9])\n",
+  "stderr": "",
+  "exit": 0
+}

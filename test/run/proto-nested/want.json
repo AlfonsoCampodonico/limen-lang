@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "proto-nested.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "1a03089601\ntrue\n1a00\ntrue\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "if-let-mut.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0003"]
+}

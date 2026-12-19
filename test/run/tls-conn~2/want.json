@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "tls-conn.lmn",
+  "grants": ["net=127.0.0.1", "net=localhost", "listen=127.0.0.1:0", "fs=@TEST@/tls:ro"],
+  "args": [],
+  "stdout": "\nhandshake failed\nhandshake failed\n\nOk(\"echo 6\")\nOk(\"echo 524289\")\nFailed(\"tls: certificate verify failed: self-signed certificate\")\nFailed(\"tls: certificate verify failed: IP address mismatch\")\nFailed(\"tls: the connection was closed during the handshake\")\n[\"[None]\"]\nErr(Failed(\"tls: no PEM certificate in the certificate text\"))\nErr(Failed(\"tls: the private key does not match the certificate\"))\nErr(Denied(\"listen: 127.0.0.1:1 is not granted\"))\nErr(Denied(\"net: example.com:443 is not granted\"))\nErr(Failed(\"address must be HOST:PORT\"))\n",
+  "stderr": "",
+  "exit": 0
+}

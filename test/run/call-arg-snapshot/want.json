@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "call-arg-snapshot.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "11 3 [1] 2 [1, 2] 12\n",
+  "stderr": "",
+  "exit": 0
+}

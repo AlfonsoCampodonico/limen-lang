@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "struct-recursive-indirect.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Node { v: 1, next: Some(Node { v: 2, next: None }) } 10\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -68,7 +68,7 @@ trap 'rm -rf "$out"' EXIT
 # The repository's files (the new ones in selfhost/ too, before they are
 # committed), and the loader's edge cases among them: each file of
 # selfhost/tests/load is loaded as a program.
-files=$({ git ls-files '*.lmn'; ls selfhost/*.lmn; find selfhost/tests/load selfhost/tests/check selfhost/tests/ir selfhost/tests/c -name '*.lmn'; } | sort -u)
+files=$({ git ls-files '*.lmn' | grep -v '^test/run/'; ls selfhost/*.lmn; find selfhost/tests/load selfhost/tests/check selfhost/tests/ir selfhost/tests/c -name '*.lmn'; } | sort -u)
 # The OCaml compiler is being retired: a new feature goes into the
 # compiler written in Limen only. A file that uses one says so with a line
 # `// limen-only` of its own, and is left out of every comparison with the

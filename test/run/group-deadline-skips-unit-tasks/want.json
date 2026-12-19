@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "group-deadline-skips-unit-tasks.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "side\n[Some(1), None, Some(4)]\na\n[7]\n",
+  "stderr": "",
+  "exit": 0
+}

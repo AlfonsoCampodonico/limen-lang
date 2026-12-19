@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "every-value-unnamed.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0213",
+  "says": "this function changes its first parameter, so the argument must be written with `mut`"
+}

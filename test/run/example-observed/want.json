@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "example-observed.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "{\"level\":\"info\",\"msg\":\"request\",\"method\":\"GET\",\"path\":\"/hello/ada\",\"status\":200,\"bytes\":11,\"ok\":true}\n{\"level\":\"info\",\"msg\":\"request\",\"method\":\"PUT\",\"path\":\"/log-level/loud\",\"status\":400,\"bytes\":55,\"ok\":false}\n{\"level\":\"info\",\"msg\":\"request\",\"method\":\"PUT\",\"path\":\"/log-level/debug\",\"status\":200,\"bytes\":16,\"ok\":true}\n{\"level\":\"debug\",\"msg\":\"handling\",\"method\":\"GET\",\"path\":\"/hello/grace\",\"headers\":4}\n{\"level\":\"info\",\"msg\":\"request\",\"method\":\"GET\",\"path\":\"/hello/grace\",\"status\":200,\"bytes\":13,\"ok\":true}\nGET /hello/ada -> 200 hello, ada\nPUT /log-level/loud -> 400 log: unknown level `loud` (debug, info, warn or error)\nPUT /log-level/debug -> 200 log level debug\nGET /hello/grace -> 200 hello, grace\nGET /metrics -> 200 text/plain; version=0.0.4; charset=utf-8\n# HELP greetings_total Greetings sent.\n# TYPE greetings_total counter\ngreetings_total 2\n# HELP http_requests_total HTTP requests answered, by method, route pattern and status.\n# TYPE http_requests_total counter\nhttp_requests_total{method=\"GET\",route=\"/hello/:name\",status=\"200\"} 2\nhttp_requests_total{method=\"PUT\",route=\"/log-level/:level\",status=\"200\"} 1\nhttp_requests_total{method=\"PUT\",route=\"/log-level/:level\",status=\"400\"} 1\n# HELP http_request_duration_seconds Time a request's handler took to answer, in seconds.\n# TYPE http_request_duration_seconds histogram\nhttp_request_duration_seconds_count{method=\"GET\",route=\"/hello/:name\"} 2\nhttp_request_duration_seconds_count{method=\"PUT\",route=\"/log-level/:level\"} 2\n# HELP http_requests_in_flight HTTP requests being answered now.\n# TYPE http_requests_in_flight gauge\nhttp_requests_in_flight 0\n",
+  "stderr": "",
+  "exit": 0
+}

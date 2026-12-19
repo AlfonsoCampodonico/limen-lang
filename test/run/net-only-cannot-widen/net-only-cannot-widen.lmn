@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let n = root.net.only("evil.example")
+    out.print("{n.get("https://evil.example/")}")
+}

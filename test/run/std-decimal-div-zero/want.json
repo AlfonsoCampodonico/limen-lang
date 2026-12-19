@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "std-decimal-div-zero.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: division by zero\n",
+  "exit": 1
+}

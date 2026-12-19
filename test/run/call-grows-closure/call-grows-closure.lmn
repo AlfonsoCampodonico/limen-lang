@@ -1,0 +1,6 @@
+fn f[T](x: T, n: Int) -> Int {
+    let k = |y: T| f((y, 1), n - 1)
+    if n == 0 { 0 } else { k(x) }
+}
+
+fn main() {}

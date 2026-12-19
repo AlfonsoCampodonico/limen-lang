@@ -1,0 +1,34 @@
+fn lowest[T: Ordered](xs: List[T]) -> Option[T] {
+    let mut best = None
+    for x in xs {
+        best = match best {
+            Some(b) => if x < b { Some(x) } else { Some(b) },
+            None => Some(x),
+        }
+    }
+    best
+}
+
+fn index[K: Key, V](xs: List[V], key: fn(V) -> K) -> Map[K, V] {
+    let mut m: Map[K, V] = map()
+    for x in xs {
+        m[key(x)] = x
+    }
+    m
+}
+
+fn biggest_key[K: Key, V](m: Map[K, V]) -> Option[K] {
+    m.keys().max()
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{lowest([3, 1, 2])} {lowest(["b", "a"])} {lowest([(2, "x"), (1, "y")])}")
+    let byname = index(["ann", "bob", "al"], |s| s.slice(0, 1))
+    out.print("{byname} {biggest_key(byname)}")
+    let any = [1, 2, 3].any
+    let tally = ["a", "b", "a"].tally
+    out.print("{any(|x| x > 2)} {tally()} {[[1, 2], [3]].map(|l| l.sum_by(|x| x * x))}")
+    let n = [1, 2, 3, 4, 5, 6].filter(|x| x > 1).map(|x| x * 10).count(|x| x > 30)
+    out.print("{n} {[1, 2, 3].map(|x| x + 1).zip([1, 2, 3].filter(|x| x > 1))}")
+}

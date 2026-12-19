@@ -1,0 +1,6 @@
+use assets
+
+fn main(root: Root) {
+    let files = assets.all()
+    root.stdout.print("{files.keys()} {files["css/a.css"].to_str()} {files.get(".env")}")
+}

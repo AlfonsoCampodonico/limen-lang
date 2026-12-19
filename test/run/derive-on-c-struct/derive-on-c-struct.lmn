@@ -1,0 +1,7 @@
+foreign "m" {
+    @derive(eq)
+    struct tm {
+        sec: Int,
+    }
+}
+fn main() {}

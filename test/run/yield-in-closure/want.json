@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "yield-in-closure.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0134"]
+}

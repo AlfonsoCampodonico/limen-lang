@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "ffi-callbacks.lmn",
+  "grants": ["foreign=limentest"],
+  "args": [],
+  "stdout": "13.0 18.0 156\n204 748 30\n",
+  "stderr": "",
+  "exit": 0
+}

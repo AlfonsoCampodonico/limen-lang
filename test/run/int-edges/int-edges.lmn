@@ -1,0 +1,6 @@
+fn main(root: Root) {
+    let a: Int32 = -2147483648
+    let b: Int16 = -32768
+    let c: Int8 = -128
+    root.stdout.print("{a} {b} {c}")
+}

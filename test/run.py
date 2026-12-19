@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""The program tests, run against a `limen` alone (no OCaml).
+
+Each case is a directory of test/run/: the program NAME.lmn, the modules it
+uses beside it, and want.json, what it must give:
+
+  kind    errs    `limen check` reports exactly these codes, in order
+          says    a problem with `code` whose message or notes contain `says`
+          out     built and run: this stdout and stderr, exit 0
+          exits   built and run: this stdout and exit status
+          panics  built and run: no stdout, exit 1, stderr starts with
+                  `stderr_prefix`
+          tsan    as out, under ThreadSanitizer (with --tsan only)
+          same    `limen eval` and the native build print the same
+  grants, args, seed, stdin_cmd, env   how the program runs
+
+What the test set up is in the case directory too (files a module embeds,
+and fixture/, the directory an fs grant names). Each case runs in a fresh
+copy of its directory, where @CASE@ and @FIXTURE@, in any file and in
+want.json, become that copy's path and its fixture/, and @TEST@ this
+directory (test/), for the repository's own test data.
+
+`out`, `exits` and `panics` are also run through `limen eval`, unless it
+refuses the program (tasks, C calls, capabilities the playground lacks).
+Natively, the leak check runs (LIMEN_LEAKCHECK=1) and must find nothing
+alive; --asan builds with AddressSanitizer and UBSan, as CI does.
+
+  python3 test/run.py [--limen PATH] [--asan] [--tsan] [-j N] [PREFIX...]
+"""
+
+import argparse
+import concurrent.futures
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LEAK_OK = "limen-leakcheck: 0 live\n"
+REFUSAL = "not available in the playground: "
+TIMEOUT = 120
+
+# Cases whose setup the OCaml suite did around the program and this runner
+# does not yet: they are reported as skipped, not run.
+NEEDS_SETUP = {
+    "fs-links": "links that point outside the granted directory",
+    "fs-touch": "a file outside the granted directory with a set time",
+    "net-presenting": "a TLS server asking for a client certificate",
+    "net-presenting-keeps-trust": "a TLS server asking for a client certificate",
+    "kube-config-presenting": "a TLS server asking for a client certificate",
+    "kube-exec-cert": "a TLS server asking for a client certificate",
+    "tls-cut": "a server that cuts TLS connections",
+}
+
+
+def cc_wrapper(tmp, flags):
+    """A C compiler that adds [flags] to every command, given to limen as CC
+    (which is part of its build cache's key)."""
+    path = os.path.join(tmp, "cc-" + str(abs(hash(tuple(flags)))))
+    with open(path, "w") as f:
+        real = os.environ.get("CC", "cc")
+        f.write('#!/bin/sh\nexec %s "$@" %s\n' % (real, " ".join(flags)))
+    os.chmod(path, 0o755)
+    return path
+
+
+class Runner:
+    def __init__(self, opts, tmp):
+        self.limen = opts.limen
+        self.tmp = tmp
+        self.opts = opts
+        self.env = dict(os.environ, LIMEN_STAMP="off")
+        # TLS programs trust only the test CA
+        self.env["SSL_CERT_FILE"] = os.path.join(HERE, "tls", "ca.pem")
+        # the C library the foreign function tests call (foreign "limentest")
+        lib = os.path.join(tmp, "lib")
+        os.makedirs(lib)
+        so = os.path.join(lib, "liblimentest.dylib" if sys.platform == "darwin" else "liblimentest.so")
+        argv = [os.environ.get("CC", "cc"), "-shared", "-fPIC", "-O1", "-o", so, os.path.join(HERE, "ffi_test.c")]
+        if sys.platform == "darwin":
+            argv += ["-install_name", so]
+        subprocess.run(argv, check=True)
+        for var in ("LIBRARY_PATH", "LD_LIBRARY_PATH"):
+            self.env[var] = lib + (":" + self.env[var] if self.env.get(var) else "")
+        self.env.setdefault("LIMEN_CACHE", os.path.join(tmp, "cache"))
+        self.native_env = dict(self.env)
+        if opts.asan:
+            self.native_env["CC"] = cc_wrapper(tmp, ["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
+        self.tsan_env = dict(self.env, CC=cc_wrapper(tmp, ["-O1", "-g", "-fsanitize=thread"]))
+
+    def sh(self, argv, cwd, env, stdin_cmd=None, timeout=TIMEOUT):
+        """Run argv in cwd: (exit status, stdout, stderr), stdin from the
+        shell command stdin_cmd or empty."""
+        stdin = subprocess.DEVNULL
+        feeder = None
+        if stdin_cmd is not None:
+            feeder = subprocess.Popen(["sh", "-c", stdin_cmd], cwd=cwd, stdout=subprocess.PIPE)
+            stdin = feeder.stdout
+        try:
+            p = subprocess.run(argv, cwd=cwd, env=env, stdin=stdin, capture_output=True, timeout=timeout)
+            code, out, err = p.returncode, p.stdout, p.stderr
+        except subprocess.TimeoutExpired:
+            code, out, err = -999, b"", b"timed out"
+        if feeder is not None:
+            feeder.stdout.close()
+            feeder.wait()
+        return code, out.decode("utf-8", "surrogateescape"), err.decode("utf-8", "surrogateescape")
+
+    def diagnostics(self, case, want):
+        code, out, err = self.sh([self.limen, "check", "--json", want["file"]], case, with_env(self.env, want))
+        try:
+            return json.loads(out)["diagnostics"], None
+        except (ValueError, KeyError):
+            return None, "check --json gave no JSON (exit %d): %s%s" % (code, out[:400], err[:400])
+
+    def build(self, case, want, env, tag):
+        exe = os.path.join(self.tmp, "%s.%s" % (os.path.basename(case), tag))
+        code, out, err = self.sh([self.limen, "build", want["file"], "-o", exe], case, env)
+        if code != 0:
+            return None, "build failed (exit %d): %s%s" % (code, out[:400], err[:800])
+        return exe, None
+
+    def run_native(self, case, want, env, tag, extra_env=None):
+        exe, problem = self.build(case, want, env, tag)
+        if problem:
+            return None, problem
+        argv = [exe] + grant_flags(want) + ["--"] + want.get("args", [])
+        renv = dict(with_env(env, want), LIMEN_LEAKCHECK="1", ASAN_OPTIONS="detect_leaks=0")
+        if extra_env:
+            renv.update(extra_env)
+        if "stdin_cmd" in want:
+            renv["LIMEN_THREADS"] = renv.get("LIMEN_THREADS", "1")
+        r = self.sh(argv, case, renv, want.get("stdin_cmd"))
+        try:
+            os.remove(exe)
+        except OSError:
+            pass
+        return r, None
+
+    def run_eval(self, case, want):
+        # an installed limen takes no runtime flags of its own, so a
+        # seeded program is checked natively only
+        if "seed" in want:
+            return None
+        argv = [self.limen, "eval", want["file"], "--"] + want.get("args", [])
+        code, out, err = self.sh(argv, case, with_env(self.env, want), want.get("stdin_cmd"), timeout=600)
+        if code == 2 and err.startswith("limen eval: ") and REFUSAL in err:
+            return None
+        return code, out, err
+
+    def case(self, src):
+        """The problems with one case, as strings (none: it passed)."""
+        case = os.path.join(self.tmp, "cases", os.path.basename(src))
+        shutil.copytree(src, case, symlinks=True)
+        try:
+            return self.case_in(case)
+        finally:
+            shutil.rmtree(case, ignore_errors=True)
+
+    def case_in(self, case):
+        fixture = os.path.join(case, "fixture")
+        for d, _, fs in os.walk(case):
+            for n in fs:
+                p = os.path.join(d, n)
+                if os.path.islink(p):
+                    continue
+                try:
+                    with open(p, "rb") as f:
+                        b = f.read()
+                except OSError:
+                    continue
+                if b"@CASE@" in b or b"@FIXTURE@" in b or b"@TEST@" in b:
+                    b = b.replace(b"@FIXTURE@", fixture.encode()).replace(b"@CASE@", case.encode()).replace(b"@TEST@", HERE.encode())
+                    with open(p, "wb") as f:
+                        f.write(b)
+        with open(os.path.join(case, "want.json"), "rb") as f:
+            want = json.loads(f.read().decode("utf-8", "surrogateescape"))
+        kind = want["kind"]
+        problems = []
+        if kind in ("errs", "says"):
+            ds, problem = self.diagnostics(case, want)
+            if problem:
+                return [problem]
+            if kind == "errs":
+                got = [d["code"] for d in ds]
+                if got != want["codes"]:
+                    problems.append("codes %s, want %s" % (got, want["codes"]))
+            else:
+                hit = any(d["code"] == want["code"] and want["says"] in "\n".join([d["message"]] + d["notes"]) for d in ds)
+                if not hit:
+                    problems.append("no %s saying %r in: %s" % (want["code"], want["says"], "; ".join(d["code"] + " " + d["message"] for d in ds)))
+            return problems
+        if kind == "tsan":
+            if not self.opts.tsan:
+                return []
+            r, problem = self.run_native(case, want, self.tsan_env, "tsan", {"TSAN_OPTIONS": "halt_on_error=1", "LIMEN_THREADS": "8"})
+            if problem:
+                return [problem]
+            code, out, err = r
+            if (code, out, err) != (0, want["stdout"], want["stderr"] + LEAK_OK):
+                problems.append("tsan: exit %d, stdout %r, stderr %r" % (code, out[:400], err[:800]))
+            return problems
+        # built and run natively, and (but for refusals) through eval
+        r, problem = self.run_native(case, want, self.native_env, "bin")
+        if problem:
+            return [problem]
+        ncode, nout, nerr = r
+        ev = self.run_eval(case, want) if not self.opts.no_eval else None
+        if kind == "same":
+            if ev is not None:
+                ecode, eout, eerr = ev
+                if (ecode, eerr) != (0, ""):
+                    problems.append("eval: exit %d, stderr %r" % (ecode, eerr[:400]))
+                elif eout != nout:
+                    problems.append("eval and native differ: %s" % first_diff(eout, nout))
+            if (ncode, nerr) != (0, LEAK_OK):
+                problems.append("native: exit %d, stderr %r" % (ncode, nerr[:800]))
+            return problems
+        if kind == "out":
+            if nout != want["stdout"]:
+                problems.append("native stdout %r, want %r (stderr %r)" % (nout[:400], want["stdout"][:400], nerr[:400]))
+            if (ncode, nerr) != (0, want["stderr"] + LEAK_OK):
+                problems.append("native exit %d, stderr %r" % (ncode, nerr[:800]))
+            if ev is not None and ev != (0, want["stdout"], want["stderr"]):
+                problems.append("eval exit %d, stdout %r, stderr %r" % (ev[0], ev[1][:400], ev[2][:400]))
+        elif kind == "exits":
+            if (nout, ncode) != (want["stdout"], want["exit"]) or not (nerr.endswith(LEAK_OK) or nerr.startswith("error: ")):
+                problems.append("native stdout %r exit %d stderr %r" % (nout[:400], ncode, nerr[:400]))
+            if ev is not None and (ev[1], ev[0]) != (want["stdout"], want["exit"]):
+                problems.append("eval stdout %r exit %d" % (ev[1][:400], ev[0]))
+        elif kind == "panics":
+            if nout != "" or not nerr.startswith(want["stderr_prefix"]):
+                problems.append("native stdout %r stderr %r" % (nout[:400], nerr[:400]))
+            if ev is not None and (ev[0] != 1 or ev[1] != "" or not ev[2].startswith(want["stderr_prefix"])):
+                problems.append("eval exit %d stdout %r stderr %r" % (ev[0], ev[1][:400], ev[2][:400]))
+        else:
+            problems.append("unknown kind " + kind)
+        return problems
+
+
+def with_env(env, want):
+    """env, with the variables the test had set for the program."""
+    return dict(env, **want.get("env", {})) if want.get("env") else env
+
+
+def grant_flags(want):
+    flags = []
+    for g in want.get("grants", []):
+        flags += ["--grant", g]
+    if "seed" in want:
+        flags += ["--seed", str(want["seed"])]
+    return flags
+
+
+def first_diff(a, b):
+    la, lb = a.split("\n"), b.split("\n")
+    for n, (x, y) in enumerate(zip(la, lb), 1):
+        if x != y:
+            return "line %d: eval %r, native %r" % (n, x, y)
+    return "line %d: one has more lines" % (min(len(la), len(lb)) + 1)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("prefixes", nargs="*", help="only the cases whose names start with one of these")
+    ap.add_argument("--limen", default=shutil.which("limen") or "limen")
+    ap.add_argument("--dir", default=os.path.join(HERE, "run"))
+    ap.add_argument("--asan", action="store_true", help="build with AddressSanitizer and UBSan")
+    ap.add_argument("--tsan", action="store_true", help="also run the ThreadSanitizer cases")
+    ap.add_argument("--no-eval", action="store_true", help="skip limen eval")
+    ap.add_argument("-j", type=int, default=os.cpu_count() or 4)
+    opts = ap.parse_args()
+    opts.limen = os.path.abspath(opts.limen) if os.sep in opts.limen else opts.limen
+    names = sorted(n for n in os.listdir(opts.dir) if os.path.isfile(os.path.join(opts.dir, n, "want.json")))
+    if opts.prefixes:
+        names = [n for n in names if any(n.startswith(p) for p in opts.prefixes)]
+    skipped = [n for n in names if n.split("~")[0] in NEEDS_SETUP]
+    names = [n for n in names if n not in skipped]
+    tmp = tempfile.mkdtemp(prefix="limen-run-")
+    try:
+        runner = Runner(opts, tmp)
+        failed = 0
+        with concurrent.futures.ThreadPoolExecutor(opts.j) as pool:
+            futures = {pool.submit(runner.case, os.path.join(opts.dir, n)): n for n in names}
+            for fut in concurrent.futures.as_completed(futures):
+                n = futures[fut]
+                try:
+                    problems = fut.result()
+                except Exception as e:  # a bug in a case or in this script
+                    problems = ["runner: %r" % e]
+                if problems:
+                    failed += 1
+                    print("FAIL %s: %s" % (n, "\n    ".join(problems)), flush=True)
+        print("%d cases, %d failed, %d skipped (setup not ported yet)" % (len(names), failed, len(skipped)))
+        sys.exit(1 if failed else 0)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,16 @@
+use json
+
+struct Id {
+    n: Int,
+}
+
+struct Box[T] {
+    x: T,
+}
+
+@encode
+fn f(mut x: Id) -> Str {
+    ""
+}
+
+fn main() {}

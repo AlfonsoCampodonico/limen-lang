@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "net-only-cannot-widen.lmn",
+  "grants": ["net=api.example.com"],
+  "args": [],
+  "stdout": "Err(Denied(\"net: evil.example:443 is not granted\"))\n",
+  "stderr": "",
+  "exit": 0
+}

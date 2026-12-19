@@ -1,0 +1,20 @@
+struct P {
+    name: Str,
+    age: Int,
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let xs = [3, 1, 4, 1, 5, 9, 2, 6]
+    let none: List[Int] = []
+    out.print("{xs.any(|x| x > 8)} {xs.any(|x| x > 9)} {none.any(|x| true)}")
+    out.print("{xs.all(|x| x > 0)} {xs.all(|x| x > 1)} {none.all(|x| false)}")
+    out.print("{xs.count(|x| x % 2 == 0)} {none.count(|x| true)}")
+    out.print("{xs.find(|x| x > 3)} {xs.find(|x| x > 30)} {none.find(|x| true)}")
+    out.print("{xs.sum_by(|x| x * 2)} {none.sum_by(|x| x)}")
+    out.print("{xs.min()} {xs.max()} {none.min()} {none.max()} {["pear", "fig", "apple"].min()} {[2.5, -1.0].max()}")
+    let ps = [P { name: "ann", age: 30 }, P { name: "bob", age: 25 }, P { name: "cy", age: 30 }, P { name: "di", age: 25 }]
+    out.print("{ps.min_by(|p| p.age).map(|p| p.name)} {ps.max_by(|p| p.age).map(|p| p.name)}")
+    out.print("{ps.min_by(|p| p.name.len())} {none.min_by(|x| x)} {none.max_by(|x| x)}")
+    out.print("{ps.max_by(|p| (p.age, p.name)).map(|p| p.name)}")
+}

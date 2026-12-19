@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "convert-encode-only.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[\"1\"]\n[Text(\"2\")]\n",
+  "stderr": "",
+  "exit": 0
+}

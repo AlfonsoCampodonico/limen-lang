@@ -1,0 +1,25 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let c: Chan[Int] = channel(2)
+    let done: Chan[Str] = channel(1)
+    let rs = group g {
+        g.go(|| {
+            let mut sum = 0
+            let mut more = true
+            while more {
+                match c.recv() {
+                    Some(v) => { sum = sum + v },
+                    None => { more = false },
+                }
+            }
+            done.send("consumer saw {sum}")
+            sum
+        })
+        g.go(|| {
+            for i in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] { c.send(i) }
+            c.close()
+            0
+        })
+    }
+    out.print("{rs} {done.recv()}")
+}

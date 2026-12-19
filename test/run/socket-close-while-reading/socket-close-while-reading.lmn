@@ -1,0 +1,38 @@
+fn main(root: Root) {
+    let out = root.stdout
+    match root.listen.on("127.0.0.1:0") {
+        Ok(l) => {
+            let port = l.port()
+            let net = root.net.only("127.0.0.1")
+            let rs = group g {
+                g.go(|| {
+                    match l.accept() {
+                        Ok(c) => {
+                            let done = group h {
+                                h.go(|| "{c.read()}")
+                                h.go(|| {
+                                    c.close()
+                                    "closed"
+                                })
+                            }
+                            done.join(", ")
+                        },
+                        Err(e) => "{e}",
+                    }
+                })
+                g.go(|| {
+                    match net.connect("127.0.0.1:{port}") {
+                        Ok(c) => {
+                            let r = "{c.read()}"
+                            c.close()
+                            r
+                        },
+                        Err(e) => "{e}",
+                    }
+                })
+            }
+            out.print(rs.join(" | "))
+        },
+        Err(e) => out.print("{e}"),
+    }
+}

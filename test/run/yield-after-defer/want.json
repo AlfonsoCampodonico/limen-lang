@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "yield-after-defer.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0134"]
+}

@@ -1,0 +1,20 @@
+use hex
+use protobuf
+
+struct T1 {
+    @field(1) a: Int,
+}
+
+struct T3 {
+    @field(3) c: T1,
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(hex.encode(protobuf.encode(T3 { c: T1 { a: 150 } })))
+    let back: Result[T3, Str] = protobuf.decode(protobuf.encode(T3 { c: T1 { a: 150 } }))
+    out.print("{back == Ok(T3 { c: T1 { a: 150 } })}")
+    out.print(hex.encode(protobuf.encode(T3 { c: T1 { a: 0 } })))
+    let back: Result[T3, Str] = protobuf.decode(protobuf.encode(T3 { c: T1 { a: 0 } }))
+    out.print("{back == Ok(T3 { c: T1 { a: 0 } })}")
+}

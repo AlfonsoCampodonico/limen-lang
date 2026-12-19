@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "bounds-struct-literal.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0111"]
+}

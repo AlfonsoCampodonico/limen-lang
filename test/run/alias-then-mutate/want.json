@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "alias-then-mutate.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[[1, 10, 11], [7]] [[1], [2]] [1, 10]\n",
+  "stderr": "",
+  "exit": 0
+}

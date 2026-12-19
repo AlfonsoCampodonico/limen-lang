@@ -1,0 +1,9 @@
+{
+  "kind": "says",
+  "file": "private-field-beside-a-method.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["meter"],
+  "code": "E0402",
+  "says": "field `total` of `meter.Meter` is private"
+}

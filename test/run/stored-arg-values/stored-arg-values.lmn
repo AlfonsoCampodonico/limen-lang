@@ -1,0 +1,7 @@
+fn main() {
+    let a = atomic(1)
+    let o = Some(a)
+    let r: Result[Chan[Int], Str] = Ok(channel(1))
+    let fs = [|| 1]
+    let t = (a, 1)
+}

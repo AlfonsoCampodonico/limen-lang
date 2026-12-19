@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "ffi-blocking-many.lmn",
+  "grants": ["foreign=limentest"],
+  "args": [],
+  "stdout": "100 2000 true true\n",
+  "stderr": "",
+  "exit": 0
+}

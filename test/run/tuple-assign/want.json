@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "tuple-assign.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Ok(60) Err(\"too big\")\ny x\n2 [\"p\", \"q\", \"R\"]\nann 7 z\n{\"k\": [\"v\", \"w\"]} 2\ns012 2\n",
+  "stderr": "",
+  "exit": 0
+}

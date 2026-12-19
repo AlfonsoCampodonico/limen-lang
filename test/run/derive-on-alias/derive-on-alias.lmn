@@ -1,0 +1,3 @@
+@derive(default)
+type T = Int
+fn main() {}

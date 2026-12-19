@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "time-zones-system.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "UTC UTC +05:30 -03:30\nFailed(\"time: `` is not a zone name\")\ntrue\nFailed(\"time: `../etc/passwd` is not a zone name\")\ntrue\nFailed(\"time: `/etc/passwd` is not a zone name\")\ntrue\nFailed(\"time: `Europe/../../../etc/passwd` is not a zone name\")\ntrue\nFailed(\"time: `zone.tab` is not a zone name\")\ntrue\nFailed(\"time: `Europe/Ma drid` is not a zone name\")\ntrue\nFailed(\"time: `+25:00` is not a zone name\")\ntrue\nFailed(\"time: no zone `Europe/Nowhere` in the system's zone database\")\nEurope/Madrid 2026-07-01T02:00:00.000+02:00 CET never 2026-03-29T01:30:00.000Z 2026-03-29T01:00:00.000Z twice 2026-10-25T00:30:00.000Z 2026-10-25T01:30:00.000Z\ntrue true\n",
+  "stderr": "",
+  "exit": 0
+}

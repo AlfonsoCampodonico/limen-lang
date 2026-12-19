@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let out = root.stdout
+    a: for i in [1] { let f = || { for j in [i] { continue a } } }
+}

@@ -1,0 +1,9 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let r = group g {
+        for i in 0..<3 {
+            g.go(|| (0..<i + 1).fold(0, |a, b| a + b))
+        }
+    }
+    out.print("{r}")
+}

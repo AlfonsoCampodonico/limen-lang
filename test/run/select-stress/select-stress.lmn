@@ -1,0 +1,107 @@
+fn produce(c: Chan[Int], n: Int) -> Int {
+    let mut i = 0
+    while i < n {
+        c.send(i)
+        i = i + 1
+    }
+    c.close()
+    0
+}
+
+// receive from all four until every one is closed
+fn consume(a: Chan[Int], b: Chan[Int], c: Chan[Int], d: Chan[Int]) -> Int {
+    let mut sum = 0
+    let mut on = [true, true, true, true]
+    while on[0] || on[1] || on[2] || on[3] {
+        select {
+            v = a.recv() if on[0] => match v {
+                Some(x) => {
+                    sum = sum + x
+                },
+                None => {
+                    on[0] = false
+                },
+            },
+            v = b.recv() if on[1] => match v {
+                Some(x) => {
+                    sum = sum + x
+                },
+                None => {
+                    on[1] = false
+                },
+            },
+            v = c.recv() if on[2] => match v {
+                Some(x) => {
+                    sum = sum + x
+                },
+                None => {
+                    on[2] = false
+                },
+            },
+            v = d.recv() if on[3] => match v {
+                Some(x) => {
+                    sum = sum + x
+                },
+                None => {
+                    on[3] = false
+                },
+            },
+        }
+    }
+    sum
+}
+
+fn drain(c: Chan[Str]) -> Int {
+    let mut n = 0
+    let mut more = true
+    while more {
+        match c.recv() {
+            Some(s) => {
+                n = n + s.len()
+            },
+            None => {
+                more = false
+            },
+        }
+    }
+    n
+}
+
+fn main(root: Root) {
+    let a: Chan[Int] = channel(1)
+    let b: Chan[Int] = channel(1)
+    let c: Chan[Int] = channel(2)
+    let d: Chan[Int] = channel(1)
+    let sums = group g {
+        g.go(|| produce(a, 500))
+        g.go(|| produce(b, 500))
+        g.go(|| produce(c, 500))
+        g.go(|| produce(d, 500))
+        g.go(|| consume(a, b, c, d))
+        g.go(|| consume(a, b, c, d))
+        g.go(|| consume(a, b, c, d))
+    }
+    root.stdout.print("{sums.sum()}")
+    // select between two sends: a dispatcher feeding two workers
+    let w1: Chan[Str] = channel(1)
+    let w2: Chan[Str] = channel(1)
+    let parts = group g {
+        g.go(|| {
+                let mut i = 0
+                while i < 1000 {
+                    let msg = "m{i}"
+                    select {
+                        w1.send(msg) => (),
+                        w2.send(msg) => (),
+                    }
+                    i = i + 1
+                }
+                w1.close()
+                w2.close()
+                0
+            })
+        g.go(|| drain(w1))
+        g.go(|| drain(w2))
+    }
+    root.stdout.print("{parts.sum()}")
+}

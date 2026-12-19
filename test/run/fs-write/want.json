@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fs-write.lmn",
+  "grants": ["fs=@FIXTURE@"],
+  "args": [],
+  "stdout": "Ok(()) Ok(\"gamma\")\n",
+  "stderr": "",
+  "exit": 0
+}

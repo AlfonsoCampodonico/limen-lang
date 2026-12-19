@@ -1,0 +1,17 @@
+fn main(root: Root) {
+    let clock = root.clock
+    let start = clock.now_ms()
+    let r = group g {
+        g.go(|| root.stdin.read_all())
+        g.go(|| {
+            let mut n = 0
+            while clock.now_ms() - start < 100 {
+                clock.sleep(10)
+                n = n + 1
+            }
+            "{n > 0}"
+        })
+    }
+    root.stdout.print("{r}")
+    root.stdout.print("{root.stdin.read_line()}")
+}

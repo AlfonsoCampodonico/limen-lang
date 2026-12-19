@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "grpc-units.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "frame: bytes([0, 0, 0, 0, 2, 104, 105])\nframe 300: bytes([0, 0, 0, 1, 44])\nunframe: Ok(bytes([104, 105]))\nunframe empty message: Ok(bytes([]))\nunframe bytes([]): Err(\"the response holds no message\")\nunframe bytes([0, 0, 0]): Err(\"the response's message is cut short: 3 bytes\")\nunframe bytes([1, 0, 0, 0, 0]): Err(\"the response's message is compressed, and no compression was asked for\")\nunframe bytes([2, 0, 0, 0, 0]): Err(\"the response's message has the flags 2\")\nunframe bytes([0, 0, 0, 0, 3, 1]): Err(\"the response's message is cut short: 1 of 3 bytes\")\nunframe bytes([0, 0, 0, 0, 2, 104, 105, 0, 0, 0, 0, 2, 104, 105]): Err(\"the response holds more than one message\")\ndecode plain: plain\ndecode a%20b: a b\ndecode %C3%A9t%C3%A9: été\ndecode 100%: 100%\ndecode %zz%2: %zz%2\ndecode %4a%4A: JJ\ndecode %: %\nencode: plain text back: true\nencode: 50%25 off back: true\nencode: %C3%A9t%C3%A9 back: true\nencode: tab%09here%0A back: true\ncodes: OK CANCELLED UNKNOWN INVALID_ARGUMENT DEADLINE_EXCEEDED NOT_FOUND ALREADY_EXISTS PERMISSION_DENIED RESOURCE_EXHAUSTED FAILED_PRECONDITION ABORTED OUT_OF_RANGE UNIMPLEMENTED INTERNAL UNAVAILABLE DATA_LOSS UNAUTHENTICATED\nnumbers: true 16 Unknown Unknown\ntimeout 0: 0m\ntimeout 1500: 1500m\ntimeout 99999999: 99999999m\ntimeout 100000000: 100000S\ntimeout 6000000000000: 1666667H\ntimeout 400000000000000: 99999999H\ntimeout 9223372036854775807: 99999999H\ngrpc: NOT_FOUND: gone | grpc: CANCELLED | true\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,29 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let name = "web"
+    let head = """
+        HTTP/1.1 200 OK
+        Server: {name}
+          "indented" \{braces\} tab:\t.
+
+        one \
+        line
+        """
+    out.print(head)
+    out.print("{head.replace("\n", "\r\n").len()} {head.len()}")
+    out.print("""
+    {["a", "b"].join("""
+        -
+        """)}
+    """)
+    let empty = """
+        """
+    out.print("[{empty}]")
+    match "a\nb" {
+        """
+        a
+        b
+        """ => out.print("pattern"),
+        _ => out.print("no"),
+    }
+}

@@ -1,0 +1,14 @@
+interface Sink {
+    fn write(mut self, s: Str)
+}
+
+struct B {
+    n: Int,
+}
+
+fn write(self: B, s: Str) {}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let d: dyn Sink = B { n: 1 }
+}

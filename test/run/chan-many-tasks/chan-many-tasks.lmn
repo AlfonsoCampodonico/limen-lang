@@ -1,0 +1,23 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let c: Chan[Int] = channel(1)
+    let total = group g {
+        g.go(|| {
+            let mut s = 0
+            let mut n = 0
+            while n < 1000 {
+                s = s + c.recv() ?? 0
+                n = n + 1
+            }
+            s
+        })
+        let mut i = 0
+        while i < 1000 {
+            let k = i
+            g.go(|| { c.send(k)
+ 0 })
+            i = i + 1
+        }
+    }
+    out.print("{total.sum()}")
+}

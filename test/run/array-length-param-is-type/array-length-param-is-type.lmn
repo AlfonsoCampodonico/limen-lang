@@ -1,0 +1,3 @@
+fn f[N](a: N, xs: Array[Int, N]) {}
+
+fn main() {}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "proto-convert-message.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "089601\ntrue\n0a00\ntrue\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "type-alias.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["shapes"],
+  "stdout": "{\"a\": 2, \"b\": 1} (2, 1) (\"y\", \"x\") HI 2 words true\nOk(12) Err(\"not a number: x\") 2\nclick\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,6 @@
+@derive(default)
+enum E {
+    X(Int),
+    Y,
+}
+fn main() {}

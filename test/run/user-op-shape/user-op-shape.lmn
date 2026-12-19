@@ -1,0 +1,12 @@
+struct W {
+    n: Int,
+}
+
+fn eq(self: W, o: Int) -> Bool {
+    true
+}
+
+fn main(root: Root) {
+    let w = W { n: 1 }
+    let b = w != w
+}

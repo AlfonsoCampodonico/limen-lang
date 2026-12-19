@@ -1,0 +1,37 @@
+use json
+use yaml
+
+fn nest(open: Str, close: Str, n: Int) -> Str {
+    let mut xs: List[Str] = []
+    for _ in 0..<n {
+        xs.push(open)
+    }
+    for _ in 0..<n {
+        xs.push(close)
+    }
+    xs.join("")
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{yaml.parse(nest("[", "]", 512)).is_ok()} {yaml.parse(nest("- ", "", 512) + "x").is_ok()}")
+    match yaml.parse(nest("[", "]", 513)) {
+        Ok(_) => out.print("parsed"),
+        Err(e) => out.print(e),
+    }
+    // an alias counts the levels of the node it names
+    let a = "a: &a " + nest("[", "]", 500) + "\n"
+    out.print("{yaml.parse(a + "b: " + nest("[", "]", 11).replace("[]", "[*a]") + "\n").is_ok()}")
+    match yaml.parse(a + "b: " + nest("[", "]", 12).replace("[]", "[*a]") + "\n") {
+        Ok(_) => out.print("parsed"),
+        Err(e) => out.print(e),
+    }
+    // and a deep node converts to JSON and back, without recursion
+    match yaml.parse(nest("[", "]", 512)) {
+        Ok(n) => match yaml.to_json(n) {
+            Ok(v) => out.print("{yaml.from_json(v) == n} {json.stringify(v).len()}"),
+            Err(e) => out.print(e),
+        },
+        Err(e) => out.print(e),
+    }
+}

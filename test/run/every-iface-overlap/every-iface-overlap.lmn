@@ -1,0 +1,10 @@
+interface Two {
+    fn two(self, mut a: Int, mut b: Int)
+}
+
+fn f(t: dyn Two) {
+    let mut k = 0
+    t.two(mut k, mut k)
+}
+
+fn main(root: Root) {}

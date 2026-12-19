@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let s = "a/b/c"
+    out.print("{s.last_index_of("/")} {s.index_of("/")} {s.last_index_of("x")} {s.last_index_of("")} {"".last_index_of("")} {"aaa".last_index_of("aa")} {s.last_index_of("a/b/c/")}")
+}

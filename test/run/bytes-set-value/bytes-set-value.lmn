@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let mut b = bytes([1, 2])
+    b[1] = -1
+}

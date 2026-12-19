@@ -1,0 +1,23 @@
+fn work(n: Int) -> Int {
+    if n % 3 == 0 {
+        panic("bad {n}")
+    }
+    n
+}
+
+fn main(root: Root) {
+    let mut i = 0
+    let mut caught = 0
+    while i < 50 {
+        let r = catch(|| group g {
+            for n in [i * 3 + 1, i * 3 + 2, i * 3 + 3] {
+                g.go(|| work(n))
+            }
+        })
+        if r.is_err() {
+            caught = caught + 1
+        }
+        i = i + 1
+    }
+    root.stdout.print("{caught}")
+}

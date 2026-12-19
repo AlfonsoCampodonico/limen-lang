@@ -1,0 +1,9 @@
+use regex
+
+fn main(root: Root) {
+    let out = root.stdout
+    let s = bytes([242, 65, 46, 98]).to_str()
+    let r = regex.compile("\\A" + regex.escape(s)) ?? regex.must("x")
+    out.print("{r.find(s + "x").map(|m| m.text == s)} {r.find(bytes([242, 65, 120, 98]).to_str()).is_some()}")
+    out.print("{regex.compile("(a" + bytes([203]).to_str() + ")").is_ok()} {regex.compile("[" + bytes([240]).to_str() + "]").map(|re| re.matches(bytes([240]).to_str()))}")
+}

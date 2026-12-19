@@ -1,0 +1,18 @@
+foreign "limentest" {
+    blocking fn vt_sleep_ms(ms: Int) -> Int
+    fn vt_sleepers_peak() -> Int
+}
+
+fn main(root: Root) {
+    let f = root.foreign
+    let clock = root.clock
+    let start = clock.now_ms()
+    let _ = vt_sleepers_peak(f)
+    let r = group g {
+        for i in 0..<100 {
+            g.go(|| vt_sleep_ms(f, 20))
+        }
+    }
+    let peak = vt_sleepers_peak(f)
+    root.stdout.print("{r.len()} {r.sum()} {clock.now_ms() - start < 2000} {peak > 16 && peak <= 64}")
+}

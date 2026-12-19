@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fs-copy.lmn",
+  "grants": ["exec=ls", "fs=@FIXTURE@"],
+  "args": [],
+  "stdout": "Ok(()) Ok(\"run me\") xxx xxx\nOk(()) Ok(\"alpha\") ---\nOk(()) true Ok(150000)\nErr(Failed(\"fs: `nope` does not exist\")) Err(Denied(\"fs: path escapes the granted directory\")) Err(Denied(\"fs: path escapes the granted directory\")) Err(Failed(\"fs: directory of `nodir/c.txt` does not exist\"))\nOk([\"a.txt\", \"b.txt\", \"big.bin\", \"big2.bin\", \"x.sh\", \"y.sh\"])\n",
+  "stderr": "",
+  "exit": 0
+}

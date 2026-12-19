@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fs-not-granted.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "true\n",
+  "stderr": "",
+  "exit": 0
+}

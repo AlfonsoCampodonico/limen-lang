@@ -1,0 +1,6 @@
+use pages
+
+fn main(root: Root) {
+    let b = embed_bytes("logo.bin")
+    root.stdout.print("{pages.page().trim()} {b.len()} {b.get(0)} {b.get(1)} {b.get(2)}")
+}

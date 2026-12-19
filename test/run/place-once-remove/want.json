@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "place-once-remove.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "i\nk\n[{\"b\": 2}]\n",
+  "stderr": "",
+  "exit": 0
+}

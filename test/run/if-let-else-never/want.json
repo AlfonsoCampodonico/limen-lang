@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "if-let-else-never.lmn",
+  "grants": [],
+  "args": [],
+  "code": "W0002",
+  "says": "the `else` never runs"
+}

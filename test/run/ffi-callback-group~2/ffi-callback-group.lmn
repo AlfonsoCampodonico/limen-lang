@@ -1,0 +1,32 @@
+foreign "c" {
+    fn malloc(n: Int) -> Handle
+    fn free(p: Handle)
+    fn memcpy(dst: Handle, src: Bytes, n: Int) -> Handle
+    fn qsort(base: Handle, n: Int, size: Int, cmp: fn(Handle, Handle) -> Int32)
+}
+
+fn by_byte(f: Foreign, a: Handle, b: Handle) -> Int32 {
+    (f.copy(a, 1)[0] - f.copy(b, 1)[0]).to_int32()
+}
+
+fn too_big(a: Handle, b: Handle) -> Int {
+    3000000000
+}
+
+fn main(root: Root) {
+    let f = root.foreign
+    let sorted = group g {
+        for i in 0..<8 {
+            g.go(|| {
+                let data = bytes([9, i, 4, 7 - i, 1])
+                let buf = malloc(f, 5)
+                memcpy(f, buf, data, 5)
+                qsort(f, buf, 5, 1, by_byte)
+                let r = f.copy(buf, 5)
+                free(f, buf)
+                r[0] + r[4] * 100
+            })
+        }
+    }
+    root.stdout.print("{sorted}")
+}

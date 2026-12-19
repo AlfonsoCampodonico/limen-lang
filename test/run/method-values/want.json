@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "method-values.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "11 [101, 102, 103] [6, 7] [-3]\n[3.0, 12.0, 27.0]\nsaid\nABC 1 Some(6) None [\"C\", \"ABC\"]\n",
+  "stderr": "",
+  "exit": 0
+}

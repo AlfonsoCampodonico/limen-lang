@@ -1,0 +1,12 @@
+struct W {
+    n: Int,
+}
+
+fn lt(mut self: W, o: W) -> Bool {
+    false
+}
+
+fn main(root: Root) {
+    let mut w = W { n: 1 }
+    let b = w > w
+}

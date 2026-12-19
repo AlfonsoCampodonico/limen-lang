@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "contracts-module.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["util"],
+  "stdout": "5 5\n2 1\nErr(\"requires failed: self.items.len() > 0 (self.items.len() = 0)\")\nErr(\"requires failed: n % 2 == 0 (n % 2 = 1)\")\n5\n",
+  "stderr": "",
+  "exit": 0
+}

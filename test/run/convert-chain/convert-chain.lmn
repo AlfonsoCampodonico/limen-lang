@@ -1,0 +1,49 @@
+use json
+
+struct C {
+    n: Int,
+}
+
+struct D {
+    n: Int,
+}
+
+@encode
+fn c_d(x: C) -> D {
+    D { n: x.n }
+}
+
+@decode
+fn c_from(x: D) -> Result[C, Str] {
+    if x.n < 0 { Err("negative") } else { Ok(C { n: x.n }) }
+}
+
+@encode
+fn d_text(x: D) -> Str {
+    "{x.n}"
+}
+
+@decode
+fn d_from(s: Str) -> Result[D, Str] {
+    match s.parse_int() {
+        Some(n) => Ok(D { n }),
+        None => Err("digits"),
+    }
+}
+
+enum Tree {
+    Leaf(C),
+    Node(List[Tree]),
+}
+
+fn main(root: Root) {
+    let t = Node([Leaf(C { n: 1 }), Node([Leaf(C { n: 2 })])])
+    let s = json.encode(t)
+    root.stdout.print(s)
+    let b: Result[Tree, Str] = json.decode(s)
+    root.stdout.print("{b == Ok(t)}")
+    let e: Result[Tree, Str] = json.decode("\{\"Node\": [\{\"Leaf\": \"x\"\}]\}")
+    root.stdout.print("{e}")
+    let n: Result[Tree, Str] = json.decode("\{\"Leaf\": \"-1\"\}")
+    root.stdout.print("{n}")
+}

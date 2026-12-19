@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "simd-load-unknown.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0207",
+  "says": "`simd(src, at)` reads the `Simd` expected here"
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-aliases.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Some(Seq([Int(1), Int(2)]))\n- &s hi\\n- *s\\n => Seq([Str(\"hi\"), Str(\"hi\")])\n- &a 1\\n- &a 2\\n- *a\\n => Seq([Int(1), Int(2), Int(2)])\n[&a [1], &b [*a, *a], *b] => Seq([Seq([Int(1)]), Seq([Seq([Int(1)]), Seq([Int(1)])]), Seq([Seq([Int(1)]), Seq([Int(1)])])])\nx: &v !!str 12\\ny: *v\\n => Map([yaml.Pair { key: Str(\"x\"), value: Str(\"12\") }, yaml.Pair { key: Str(\"y\"), value: Str(\"12\") }])\n- &t !custom 1\\n- *t\\n => Seq([Tagged(\"!custom\", Str(\"1\")), Tagged(\"!custom\", Str(\"1\"))])\n&a [*a] error: line 1, column 5: the alias *a is inside the node it names\n- &a x\\n- &a [*a]\\n error: line 2, column 7: the alias *a is inside the node it names\n*nope error: line 1, column 1: no anchor `nope` comes before this alias\n- &a [&a x, *a]\\n- *a\\n => Seq([Seq([Str(\"x\"), Str(\"x\")]), Seq([Str(\"x\"), Str(\"x\")])])\nline 3, column 1: no anchor `a` comes before this alias\n",
+  "stderr": "",
+  "exit": 0
+}

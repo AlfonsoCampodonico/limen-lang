@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "ffi-callback-int32.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201"]
+}

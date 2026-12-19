@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let n = 5
+    let x = n?.abs()
+}

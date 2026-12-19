@@ -1,0 +1,9 @@
+fn dot[N](a: Array[Int, N], b: Array[Int, N]) -> Int {
+    0
+}
+
+fn main() {
+    let x: Array[Int, 2] = [1, 2]
+    let y: Array[Int, 3] = [1, 2, 3]
+    let d = dot(x, y)
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "modules-not-value.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["geom"],
+  "codes": ["E0404"]
+}

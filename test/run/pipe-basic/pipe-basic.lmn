@@ -1,0 +1,45 @@
+use list
+
+struct Acc {
+    total: Int,
+}
+
+fn add(self: Acc, n: Int, k: Int) -> Acc { Acc { total: self.total + n * k } }
+
+fn double(x: Int) -> Int { x * 2 }
+
+fn plus(x: Int, y: Int) -> Int { x + y }
+
+fn evens(xs: List[Int]) -> List[Int] { xs.filter(|x| x % 2 == 0) }
+
+fn total(xs: List[Int]) -> Int { xs.fold(0, |a, b| a + b) }
+
+fn parse(s: Str) -> Result[Int, Str] {
+    if s == "" { Err("empty") } else { Ok(s.len()) }
+}
+
+fn twice(s: Str) -> Result[Int, Str] {
+    let n = s |> parse()?
+    Ok(n |> plus(n))
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{3 |> double |> plus(1)}")
+    let t = [1, 2, 3, 4, 5, 6]
+        |> evens
+        |> total
+    out.print("{t} {(t |> double) + 1} {1 + 2 |> double}")
+    out.print("{5 |> (|x| x * 10)}")
+    let words = ["pear", "fig", "apple"]
+        |> list.sort_by(|a, b| a.len() < b.len())
+    out.print("{words} {(words |> list.index_of("pear")) ?? -1}")
+    let acc = Acc { total: 0 }
+    out.print("{(4 |> acc.add(10)).total}")
+    out.print("{twice("abc")} {twice("")}")
+    // strings and lists move through the pipeline without leaking
+    let s = "a,b,c".split(",") |> evens_str
+    out.print(s)
+}
+
+fn evens_str(xs: List[Str]) -> Str { xs.join("+") }

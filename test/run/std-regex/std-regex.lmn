@@ -1,0 +1,52 @@
+use regex
+
+fn show(p: Str, s: Str) -> Str {
+    match regex.compile(p) {
+        Ok(r) => match r.find(s) {
+            Some(m) => "{p} on {s}: {m.text} at {m.start}..{m.end} {(0..<3).map(|i| m.capture(i))}",
+            None => "{p} on {s}: no match",
+        },
+        Err(e) => e,
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(show("a+b", "xaaab"))
+    out.print(show("(\\d+)-(\\d+)?", "tel 12- or 3-4"))
+    out.print(show("a|ab", "ab"))
+    out.print(show("(?i)hello", "say HeLLo"))
+    out.print(show("x*", "abc"))
+    out.print(show("é+.", "aééz"))
+    out.print(show("[^a]", "aé"))
+    out.print(show("\\bfoo\\b", "foobar foo"))
+    out.print(show("a\{2,3\}?", "aaaa"))
+    out.print(show("(a*)*b", "aaab"))
+    out.print(show("[", "x"))
+    out.print(show("a)", "x"))
+    out.print(show("(?=a)", "x"))
+    out.print(show("*a", "x"))
+    let r = regex.must("(?P<y>\\d\{4\})-(?P<m>\\d\\d)")
+    out.print("{r.matches("2026-11")} {r.matches("2026-11x")} {regex.must("a|ab").matches("ab")}")
+    let Some(m) = r.find("on 2026-11-11") else {
+        return
+    }
+    out.print("{m.named("y")} {m.named("m")} {m.named("z")} {m.capture(5)}")
+    out.print("{regex.must("\\d+").find_all("a1b22c333").map(|m| m.text)}")
+    out.print("{regex.must("a*").find_all("baaac").map(|m| "{m.start}:{m.text}")}")
+    out.print(r.replace("from 2026-11 to 2027-01", "$\{m\}/$y $$1"))
+    out.print(regex.must("o").replace_first("foo", "0"))
+    out.print(regex.must("\\w+").replace_with("hi there", |m| m.text.to_upper()))
+    out.print("{regex.must(",\\s*").split("a, b,c,")} {regex.must("").split("abc")} {regex.must("x").split("")}")
+    out.print(regex.escape("1+1=2? (yes)"))
+    out.print("{regex.must("(?m)^\\w+$").find_all("one\ntwo\n").map(|m| m.text)} {regex.must("^\\w+$").find_all("one\ntwo").len()}")
+    // no catastrophic backtracking
+    let evil = regex.must("(a+)+$")
+    let mut s = ""
+    let mut i = 0
+    while i < 30 {
+        s = s + "a"
+        i = i + 1
+    }
+    out.print("{evil.matches(s + "b")} {evil.find(s + "b").map(|m| m.end)}")
+}

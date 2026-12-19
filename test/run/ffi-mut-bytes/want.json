@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "ffi-mut-bytes.lmn",
+  "grants": ["foreign=c"],
+  "args": [],
+  "stdout": "bytes([65, 65, 65, 0, 0, 0]) bytes([0, 0, 0, 0, 0, 0])\n4 n=42\nbytes([1, 2, 3, 9])\n",
+  "stderr": "",
+  "exit": 0
+}

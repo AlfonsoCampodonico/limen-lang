@@ -1,0 +1,27 @@
+fn sum_lines(stdin: Stdin) -> Int {
+    let mut sum = 0
+    let mut more = true
+    while more {
+        match stdin.read_line() {
+            Some(l) => {
+                sum = sum + (l.parse_int() ?? 0)
+            },
+            None => {
+                more = false
+            },
+        }
+    }
+    sum
+}
+
+fn main(root: Root) {
+    let stdin = root.stdin
+    let sums = group g {
+        let mut i = 0
+        while i < 6 {
+            g.go(|| sum_lines(stdin))
+            i = i + 1
+        }
+    }
+    root.stdout.print("{sums.sum()}")
+}

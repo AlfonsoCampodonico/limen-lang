@@ -1,0 +1,3 @@
+@derive(eq)
+fn f() {}
+fn main() {}

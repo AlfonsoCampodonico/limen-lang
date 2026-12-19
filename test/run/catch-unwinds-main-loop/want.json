@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "catch-unwinds-main-loop.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "50\n",
+  "stderr": "",
+  "exit": 0
+}

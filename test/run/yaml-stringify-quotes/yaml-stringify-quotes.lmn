@@ -1,0 +1,16 @@
+use yaml
+
+fn main(root: Root) {
+    let out = root.stdout
+    let words = ["no", "1e3", "null", "0o17", "2024-01-01", "~", "-x", ":x", "yes", "true", "", " a", "a ",
+        "a: b", "a #b", "a#b", "- a", "a:", "a:b", "---", "...", "*a", "&a", "!t", "%x", "@x", "`x", "\{a", "[a",
+        "'a", "\"a", "|a", ">a", "plain text", "1_000", "0b1", "0x1F", ".5", ".inf", "1.", "+1", "tab\there",
+        "é ü", "3 apples", "1:30", "Off", "y", "<<", "yesterday", "nope", "null ", "Null", "NaN", "?x", "x, y", "a\\b",
+        "say \"hi\""]
+    for s in words {
+        let text = yaml.stringify(yaml.Str(s)).trim()
+        let alone = yaml.parse(text) == Ok(yaml.Str(s))
+        let listed = yaml.parse(yaml.stringify(yaml.Seq([yaml.Str(s)]))) == Ok(yaml.Seq([yaml.Str(s)]))
+        out.print("{text} {alone} {listed}")
+    }
+}

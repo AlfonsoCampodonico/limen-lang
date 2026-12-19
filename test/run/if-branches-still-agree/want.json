@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "if-branches-still-agree.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201"]
+}

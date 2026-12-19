@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "generic-instances.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Pair { a: \"one\", b: 1 } Pair { a: true, b: [1.5] } 81 abababab\n",
+  "stderr": "",
+  "exit": 0
+}

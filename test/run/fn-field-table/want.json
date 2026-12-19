@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fn-field-table.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "srv: /\nmissing /x [\"a\", \"b\"]\n20\ncalled\ncalled\ncalled\ncalled\ncalled\ncalled\ncalled\ncalled\ncalled\ncalled\ncalled\ncalled\n16\n",
+  "stderr": "",
+  "exit": 0
+}

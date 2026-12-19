@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "group-mixed-tasks.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[4, 9] Some(\"hello\")\na\na\n0 2 [1, 2]\nErr(\"first\")\n",
+  "stderr": "",
+  "exit": 0
+}

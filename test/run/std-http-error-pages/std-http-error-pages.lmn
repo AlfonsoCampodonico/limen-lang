@@ -1,0 +1,45 @@
+use http
+
+fn req(method: Str, path: Str, accept: Str) -> http.Request {
+    http.new_request(method, path, [http.Header { name: "accept", value: accept }])
+}
+
+fn show(out: Stdout, r: http.Response) {
+    let b = r.body
+    out.print("{r.status} {r.header("content-type") ?? "-"} {r.header("allow") ?? "-"} doctype={b.starts_with("<!doctype html>")} dark={b.contains("prefers-color-scheme: dark")} url={b.contains("url(")} script={b.contains("<script")}")
+    let start = b.index_of("<h1>") ?? 0
+    let end = b.index_of("</main>") ?? b.len()
+    out.print(b.slice(start, end).replace("\n", " ").trim())
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let routes = [
+        http.on("GET /todos", |r, p| http.text(200, "list")),
+        http.on("GET /boom", |r, p| panic("no")),
+    ]
+    let html = "text/html,application/xhtml+xml,*/*;q=0.8"
+    show(out, http.route(req("GET", "/<b>&x", html), routes))
+    show(out, http.route(req("DELETE", "/todos", "TEXT/HTML"), routes))
+    show(out, http.route(req("GET", "/nope", "application/json"), routes))
+    show(out, http.route(req("GET", "/nope", ""), routes))
+    show(out, http.error_page(403, "Sign in to see <this>."))
+    out.print("{http.accepts_html(req("GET", "/", html))} {http.accepts_html(http.new_request("GET", "/"))}")
+    let l = root.listen.on("127.0.0.1:0")?
+    let url = "http://127.0.0.1:{l.port()}/boom"
+    let net = root.net
+    let _ = group g {
+        g.go(|| {
+            let _ = http.serve(l, 2, |r| http.route(r, routes))
+        })
+        g.go(|| {
+            for accept in [html, "*/*"] {
+                match http.request(net, "GET", url, [http.Header { name: "Accept", value: accept }]) {
+                    Ok(r) => show(out, r),
+                    Err(e) => out.print("{e}"),
+                }
+            }
+        })
+    }
+    Ok(())
+}

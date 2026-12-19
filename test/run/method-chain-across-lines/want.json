@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "method-chain-across-lines.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "12\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "attr-tag-given-twice.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0127",
+  "says": "`@tag` is given twice"
+}

@@ -1,0 +1,28 @@
+foreign "c" {
+    fn strlen(s: Str) -> Int
+    fn abs(n: Int32) -> Int32
+    fn atof(s: Str) -> Float
+    fn ldexp(x: Float, e: Int32) -> Float
+    fn strtol(s: Str, end: Out[Handle], base: Int32) -> Int
+    fn strtod(s: Str, end: Out[Handle]) -> Float
+    fn strchr(s: Str, c: Int32) -> Str
+    fn isdigit(c: Int32) -> Bool
+    fn getenv(name: Str) -> Handle
+    fn memcmp(a: Bytes, b: Bytes, n: Int) -> Int32
+    fn labs(n: Int) -> Int
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let c = root.foreign
+    out.print("{strlen(c, "hello")} {abs(c, -5)} {labs(c, -9000000000)} {atof(c, "2.5")} {ldexp(c, 1.5, 3)}")
+    let (n, end) = strtol(c, "42xyz", 10)
+    out.print("{n} {c.copy(end, 3).to_str()}")
+    let (x, rest) = strtod(c, "1.25e2!")
+    out.print("{x} {c.copy(rest, 1).to_str()}")
+    out.print("{strchr(c, "hello", 108)} [{strchr(c, "hello", 122)}] {isdigit(c, 55)} {isdigit(c, 65)}")
+    out.print("{getenv(c, "LIMEN_NO_SUCH_VARIABLE").addr == 0}")
+    let b = bytes([1, 0, 7, 9])
+    out.print("{memcmp(c, b, bytes([1, 0, 7, 8]), 4) > 0} {memcmp(c, b, b, 4)} {c.copy(end, 0).len()}")
+    out.print("{strlen(c, "")} {c.allows("c")} {c.allows("sqlite3")}")
+}

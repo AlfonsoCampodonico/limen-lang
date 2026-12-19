@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{(0.0 / 0.0).to_str()} {0.0 / 0.0} {[0.0 / 0.0]} {-(0.0 / 0.0)}")
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "multiline-string.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "HTTP/1.1 200 OK\nServer: web\n  \"indented\" {braces} tab:\t.\n\none line\n70 66\na-b\n[]\npattern\n",
+  "stderr": "",
+  "exit": 0
+}

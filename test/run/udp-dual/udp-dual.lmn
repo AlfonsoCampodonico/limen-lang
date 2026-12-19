@@ -1,0 +1,11 @@
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.udp("[::]:0")?
+    for host in ["127.0.0.1", "[::1]"] {
+        let c = root.net.udp("{host}:{l.port()}")?
+        c.send("hi".to_bytes())?
+        let (data, peer) = l.recv()?
+        peer.send(data)?
+        root.stdout.print("{peer.address().starts_with("{host}:")} {(c.recv()?).to_str()}")
+    }
+    Ok(())
+}

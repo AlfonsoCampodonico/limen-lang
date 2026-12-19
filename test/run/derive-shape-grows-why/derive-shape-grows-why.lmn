@@ -1,0 +1,5 @@
+@derive(shape)
+struct N[T] {
+    n: List[N[Int]],
+}
+fn main() {}

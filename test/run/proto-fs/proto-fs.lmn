@@ -1,0 +1,9 @@
+use protobuf
+
+struct A {
+    @field(1) fs: Fs,
+}
+
+fn main() {
+    let r: Result[A, Str] = protobuf.decode(bytes([]))
+}

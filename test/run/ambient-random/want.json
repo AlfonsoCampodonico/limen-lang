@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "ambient-random.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0302"]
+}

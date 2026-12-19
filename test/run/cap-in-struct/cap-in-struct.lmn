@@ -1,0 +1,3 @@
+struct C { n: Net }
+enum E { A(Fs), B }
+fn main(root: Root) {}

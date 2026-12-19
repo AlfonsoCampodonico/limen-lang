@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "proto-negative-zero.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "090000000000000080\ntrue\n09000000000000f83f\ntrue\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-json-value.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "name: \"n\"\nextra:\n  a:\n    - 1\n    - 2.5\n    - x\n    - null\n    - true\n  b: {}\nmore:\n  - 7\nKids:\n  - Leaf:\n      a:\n        - 1\n        - 2.5\n        - x\n        - null\n        - true\n      b: {}\n  - Kids: []\ntrue\ntrue\nErr(\"`extra`: a tagged node has no JSON form\")\n",
+  "stderr": "",
+  "exit": 0
+}

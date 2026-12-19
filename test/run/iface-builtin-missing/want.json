@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "iface-builtin-missing.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0111"]
+}

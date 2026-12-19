@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "format-spec-syntax.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0150",
+  "says": "`.2f` is not a format spec"
+}

@@ -1,0 +1,73 @@
+struct Buf {
+    items: List[Int],
+}
+
+fn add(mut self: Buf, x: Int) {
+    self.items.push(x)
+}
+
+fn bump(mut n: Int) {
+    n = n + 1
+}
+
+fn keep(mut xs: List[Int]) -> List[Int] {
+    let ys = xs
+    xs.push(9)
+    ys
+}
+
+fn g(out: Stdout, mut x: Int, xs: List[Int]) {
+    x = 5
+    out.print("{xs}")
+}
+
+fn fill(out: Stdout, mut xs: List[Int]) {
+    defer out.print("callee {xs}")
+    xs.push(1)
+    xs.push(2)
+    panic("stop")
+}
+
+fn countdown(mut n: Int, mut log: List[Int]) {
+    if n > 0 {
+        log.push(n)
+        n = n - 1
+        countdown(mut n, mut log)
+    }
+}
+
+fn len_of(xs: List[Int]) -> Int {
+    xs.len()
+}
+
+fn grow(mut xs: List[Int]) {
+    xs.push(0)
+}
+
+fn side(out: Stdout, s: Str, v: Int) -> Int {
+    out.print(s)
+    v
+}
+
+fn setp(mut x: Int, v: Int) {
+    x = v
+}
+
+struct Two {
+    items: List[Int],
+    n: Int,
+}
+
+fn addn(mut xs: List[Int], n: Int) {
+    xs.push(n)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut t = Two { items: [], n: 0 }
+    addn(mut t.items, {
+        t.n = 4
+        1
+    })
+    out.print("{t.items} {t.n}")
+}

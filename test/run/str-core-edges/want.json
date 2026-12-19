@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "str-core-edges.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[] [\"\", \"a\"] [\"ab\"]\nSome(-9223372036854775808) None Some(5) None\n[239, 191, 189] [239, 191, 189]\n2 2 3 3\n",
+  "stderr": "",
+  "exit": 0
+}

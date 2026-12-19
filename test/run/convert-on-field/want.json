@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-on-field.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0126",
+  "says": "`@encode` goes on a function"
+}

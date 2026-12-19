@@ -1,0 +1,13 @@
+use hex
+use protobuf
+
+struct P {
+    @field(4) d: List[Int],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(hex.encode(protobuf.encode(P { d: [3, 270, 86942] })))
+    let back: Result[P, Str] = protobuf.decode(protobuf.encode(P { d: [3, 270, 86942] }))
+    out.print("{back == Ok(P { d: [3, 270, 86942] })}")
+}

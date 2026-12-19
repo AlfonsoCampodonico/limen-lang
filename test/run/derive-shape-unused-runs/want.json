@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "derive-shape-unused-runs.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "P { x: 1 }\n",
+  "stderr": "",
+  "exit": 0
+}

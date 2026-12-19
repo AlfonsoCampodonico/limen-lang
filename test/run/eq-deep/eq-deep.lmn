@@ -1,0 +1,10 @@
+fn main() {
+    let a = atomic(1)
+    let s = shared(1)
+    let fs = [|| 1]
+    let x = [a] == [a]
+    let y = Some(a) != Some(a)
+    let z = (s, 1) == (s, 1)
+    let w = fs == fs
+    assert_eq([s], [s])
+}

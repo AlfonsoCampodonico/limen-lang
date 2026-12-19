@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "kube-work.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "a: a#0 a#1 a#2 a#3\nb: b#0 b#0\nat least 70 ms: true\nc: 2 calls, at most 1 at once\nstopped: d finished\n",
+  "stderr": "",
+  "exit": 0
+}

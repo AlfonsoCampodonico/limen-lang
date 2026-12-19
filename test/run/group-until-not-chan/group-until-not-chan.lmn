@@ -1,0 +1,7 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let n = 5
+    let r = group g until n.recv() {
+        g.go(|| 1)
+    }
+}

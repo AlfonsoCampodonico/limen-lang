@@ -1,0 +1,5 @@
+fn half(n: Int) -> Result[Int, Str] { if n % 2 == 0 { Ok(n / 2) } else { Err("odd") } }
+fn main(root: Root) -> Result[Int, Str] {
+    let h = half(root.args().len() + 4)?
+    Ok(h)
+}

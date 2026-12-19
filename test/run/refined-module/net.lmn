@@ -1,0 +1,5 @@
+pub type Port = Int where 1..=65535
+
+pub fn show(p: Port) -> Str {
+    "port {p}"
+}

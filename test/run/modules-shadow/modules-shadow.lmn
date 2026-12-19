@@ -1,0 +1,6 @@
+use geom
+
+fn main(root: Root) {
+    let geom = [1, 2]
+    root.stdout.print("{geom.len()}")
+}

@@ -1,0 +1,19 @@
+// A json.Value inside a type yaml converts is the YAML of the same shape,
+// in a flat type and in one that holds itself.
+use json
+use yaml
+struct Item { name: Str, extra: json.Value, more: Option[List[json.Value]] }
+enum T { Leaf(json.Value), Kids(List[T]) }
+fn main(root: Root) {
+    let out = root.stdout
+    let v = json.parse("\{\"a\": [1, 2.5, \"x\", null, true], \"b\": \{\}\}") ?? json.Null
+    let it = Item { name: "n", extra: v, more: Some([json.Int(7)]) }
+    out.write(yaml.encode(it))
+    out.write(yaml.encode(T.Kids([T.Leaf(v), T.Kids([])])))
+    let back: Result[Item, Str] = yaml.decode(yaml.encode(it))
+    out.print("{back.is_ok()}")
+    let t: Result[T, Str] = yaml.decode("Kids:\n- Leaf: \{k: [1]\}\n")
+    out.print("{t.is_ok()}")
+    let bad: Result[Item, Str] = yaml.decode("name: n\nextra: !t x\n")
+    out.print("{bad}")
+}

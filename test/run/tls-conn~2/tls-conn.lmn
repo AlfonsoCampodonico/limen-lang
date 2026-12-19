@@ -1,0 +1,114 @@
+// Read until a "." arrives, or the peer closes or fails.
+fn read_msg(c: Conn) -> Result[Str, IoError] {
+    let mut got = ""
+    while !got.ends_with(".") {
+        let s = c.read()?
+        if s == "" {
+            return Ok(got)
+        }
+        got = got + s
+    }
+    Ok(got)
+}
+
+fn serve(l: Listener, n: Int) -> Str {
+    let mut log = []
+    let mut i = 0
+    while i < n {
+        match l.accept() {
+            Ok(c) => {
+                match read_msg(c) {
+                    Ok(s) => { let _ = c.write("echo {s.len()}") },
+                    Err(_) => log.push("handshake failed"),
+                }
+                c.close()
+            },
+            Err(e) => log.push("{e}"),
+        }
+        i = i + 1
+    }
+    log.join(", ")
+}
+
+fn big(n: Int) -> Str {
+    let mut s = "x"
+    while s.len() < n {
+        s = s + s
+    }
+    s + "."
+}
+
+fn call(net: Net, addr: Str, msg: Str) -> Str {
+    match net.connect_tls(addr) {
+        Ok(c) => {
+            let r = match c.write(msg) {
+                Ok(_) => "{c.read()}",
+                Err(e) => "{e}",
+            }
+            c.close()
+            r
+        },
+        Err(e) => "{e}",
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let fs = root.fs
+    let net = root.net
+    let l = root.listen.on_tls("127.0.0.1:0", fs.read("server.pem")?, fs.read("server-key.pem")?)?
+    let untrusted = root.listen.on_tls("127.0.0.1:0", fs.read("untrusted.pem")?, fs.read("untrusted-key.pem")?)?
+    let other = root.listen.on_tls("127.0.0.1:0", fs.read("other.pem")?, fs.read("other-key.pem")?)?
+    let plain = root.listen.on("127.0.0.1:0")?
+    let port = l.port()
+    let got = group g {
+        g.go(|| serve(l, 2))
+        g.go(|| serve(untrusted, 1))
+        g.go(|| serve(other, 1))
+        g.go(|| {
+            // read the client's hello first, so closing sends no reset
+            match plain.accept() {
+                Ok(c) => { let _ = c.read(); c.close() },
+                Err(_) => {},
+            }
+            ""
+        })
+        g.go(|| call(net, "127.0.0.1:{port}", "hello."))
+        g.go(|| call(net, "localhost:{port}", big(300000)))
+        g.go(|| call(net, "localhost:{untrusted.port()}", "x."))
+        g.go(|| call(net, "127.0.0.1:{other.port()}", "x."))
+        g.go(|| call(net, "127.0.0.1:{plain.port()}", "x."))
+    }
+    for r in got {
+        out.print(r)
+    }
+    // a read waiting on a TLS connection is cancelled by the group's deadline
+    let quiet = group g {
+        g.go(|| {
+            match l.accept() {
+                Ok(c) => { let _ = read_msg(c); c.close() },
+                Err(_) => {},
+            }
+        })
+        g.go(|| {
+            match net.connect_tls("127.0.0.1:{port}") {
+                Ok(c) => {
+                    let waited = group w until root.clock.after(50) {
+                        w.go(|| "{c.read()}")
+                    }
+                    c.close()
+                    "{waited}"
+                },
+                Err(e) => "{e}",
+            }
+        })
+    }
+    out.print("{quiet}")
+    out.print("{root.listen.on_tls("127.0.0.1:0", "not a certificate", "")}")
+    out.print("{root.listen.on_tls("127.0.0.1:0", fs.read("server.pem")?, fs.read("other-key.pem")?)}")
+    out.print("{root.listen.on_tls("127.0.0.1:1", fs.read("server.pem")?, fs.read("server-key.pem")?)}")
+    out.print("{net.connect_tls("example.com:443")}")
+    out.print("{net.connect_tls("nonsense")}")
+    l.close()
+    Ok(())
+}

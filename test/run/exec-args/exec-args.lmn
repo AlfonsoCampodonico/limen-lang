@@ -1,0 +1,30 @@
+fn show(out: Stdout, what: Str, r: Result[ProcessOutput, IoError]) {
+    match r {
+        Ok(p) => out.print("{what}: {p.code} {p.stdout.trim()}"),
+        Err(e) => out.print("{what}: {e}"),
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let x = root.exec
+    show(out, "config", x.run("git", ["config", "core.sshCommand", "evil"]))
+    show(out, "-c", x.run("git", ["-c", "x=y", "status"]))
+    show(out, "upload-pack", x.run("git", ["--upload-pack=evil", "status"]))
+    show(out, "bare", x.run("git", []))
+    show(out, "statusx", x.run("git", ["statusx"]))
+    show(out, "hi", x.run("echo", ["hi", "there"]))
+    show(out, "-n", x.run("echo", ["-n", "x"]))
+    show(out, "bye", x.run("echo", ["bye"]))
+    show(out, "only", x.only("git").run("git", ["config", "a"]))
+    let e = x.only_args("echo", ["hi   there", "bye"])
+    show(out, "args hi there", e.run("echo", ["hi", "there", "you"]))
+    show(out, "args hi", e.run("echo", ["hi"]))
+    show(out, "args bye", e.run("echo", ["bye"]))
+    show(out, "args -n", e.run("echo", ["-n"]))
+    show(out, "args other", x.only_args("ls", ["-l"]).run("ls", ["-l"]))
+    show(out, "args star", x.only_args("*", ["hi"]).run("echo", ["hi"]))
+    let s = root.exec.only_args("sh", ["-c"])
+    show(out, "sh -c", s.run("sh", ["-c", "echo ok"]))
+    show(out, "sh -e", s.run("sh", ["-e", "-c", "echo ok"]))
+}

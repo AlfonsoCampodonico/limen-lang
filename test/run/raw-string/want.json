@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "raw-string.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "{\"a\": \"b\\n\"} // x\n} 0\nraw\n",
+  "stderr": "",
+  "exit": 0
+}

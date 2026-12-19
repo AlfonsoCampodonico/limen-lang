@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let a: Simd[Int, 4] = splat(1)
+    let f: Simd[Float, 2] = splat(1.0)
+    let h = a.lt(a).choose(f, f)
+}

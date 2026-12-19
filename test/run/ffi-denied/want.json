@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "ffi-denied.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: foreign: library `c` is not granted (grant it with --grant foreign=c)\n",
+  "exit": 1
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "named-positional-after.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0122"]
+}

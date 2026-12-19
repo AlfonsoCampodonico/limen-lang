@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "ffi-pointer-into-str.lmn",
+  "grants": ["foreign=c"],
+  "args": [],
+  "stdout": "3.25 [ kg] 200000\n",
+  "stderr": "",
+  "exit": 0
+}

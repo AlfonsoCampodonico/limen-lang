@@ -1,0 +1,10 @@
+use shape
+
+@derive(shape)
+struct G[T] {
+    x: T,
+}
+
+fn main(root: Root) {
+    let s: shape.Of[G[Fs]] = shape.of()
+}

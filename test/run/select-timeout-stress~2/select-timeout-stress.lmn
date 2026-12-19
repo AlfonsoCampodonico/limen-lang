@@ -1,0 +1,45 @@
+fn produce(c: Chan[Int], clock: Clock) -> Int {
+    let mut i = 0
+    while i < 2000 {
+        c.send(i)
+        if i % 100 == 0 {
+            clock.sleep(2)
+        }
+        i = i + 1
+    }
+    c.close()
+    0
+}
+
+fn consume(c: Chan[Int], clock: Clock) -> Int {
+    let mut sum = 0
+    let mut more = true
+    while more {
+        select {
+            v = c.recv() => match v {
+                Some(x) => {
+                    sum = sum + x
+                },
+                None => {
+                    more = false
+                },
+            },
+            clock.after(1) => (),
+        }
+    }
+    sum
+}
+
+fn main(root: Root) {
+    let clock = root.clock
+    let c: Chan[Int] = channel(4)
+    let sums = group g {
+        g.go(|| produce(c, clock))
+        let mut k = 0
+        while k < 8 {
+            g.go(|| consume(c, clock))
+            k = k + 1
+        }
+    }
+    root.stdout.print("{sums.sum()}")
+}

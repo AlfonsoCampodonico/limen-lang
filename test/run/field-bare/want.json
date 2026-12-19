@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "field-bare.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0128",
+  "says": "`@field` takes an integer, and may say how protobuf writes a number: `@field(1)`, `@field(1, sint)`"
+}

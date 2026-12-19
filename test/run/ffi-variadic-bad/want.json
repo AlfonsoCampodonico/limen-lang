@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "ffi-variadic-bad.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0330", "E0330", "E0330", "E0330", "E0330"]
+}

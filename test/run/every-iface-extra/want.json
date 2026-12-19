@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "every-iface-extra.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0213",
+  "says": "`write` does not change its parameter `s`, so the argument is written without `mut`"
+}

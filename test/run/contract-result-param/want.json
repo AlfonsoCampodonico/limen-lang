@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "contract-result-param.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0143"]
+}

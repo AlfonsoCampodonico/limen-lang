@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "error-context.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "a = 20\nparsing b: bad line 4 [2]\nlooking up c: index 7 is out of range for a list of length 2 [2]\nno setting d [1]\nstarting\ncaused by: reading app.toml\ncaused by: denied: fs: not granted (run with --grant fs=DIR)\ndenied: fs: not granted (run with --grant fs=DIR)\nstarting / reading app.toml / denied: fs: not granted (run with --grant fs=DIR)\nouter: starting: reading app.toml: denied: fs: not granted (run with --grant fs=DIR)\nplain\n",
+  "stderr": "",
+  "exit": 0
+}

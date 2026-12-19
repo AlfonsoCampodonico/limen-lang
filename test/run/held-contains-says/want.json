@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "held-contains-says.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "`contains` compares values, and `Client` holds capability `Net` through `Client.net`"
+}

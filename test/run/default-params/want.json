@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "default-params.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "hello Ada 1\nhello Ada 2\na, b\na, b!\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,7 @@
+type Label = Str where len 1..=3
+
+fn main() {
+    let a: Label = "abcd"
+    let b: Label = ""
+    let c: Label = "abc"
+}

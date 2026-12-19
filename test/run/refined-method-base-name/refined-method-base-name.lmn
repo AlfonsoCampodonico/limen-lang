@@ -1,0 +1,7 @@
+type Port = Int where 1..=65535
+
+fn abs(self: Port) -> Port {
+    self
+}
+
+fn main() {}

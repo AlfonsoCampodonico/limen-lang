@@ -1,0 +1,12 @@
+struct C {
+    out: Stdout,
+}
+
+fn add(self: C, o: C) -> C {
+    self
+}
+
+fn main(root: Root) {
+    let c = C { out: root.stdout }
+    let d = c + c
+}

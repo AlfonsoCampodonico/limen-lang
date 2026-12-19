@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "kube-watch-version.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "GET /a?watch=1&resourceVersion=10&allowWatchBookmarks=true auth=- accept=application/json type=- body=\nGET /b?watch=1&resourceVersion=5&allowWatchBookmarks=true auth=- accept=application/json type=- body=\nGET /c?watch=1&resourceVersion=5&allowWatchBookmarks=true auth=- accept=application/json type=- body=\nGET /d?watch=1&allowWatchBookmarks=true auth=- accept=application/json type=- body=\nGET /e?watch=1&resourceVersion=1&allowWatchBookmarks=true auth=- accept=application/json type=- body=\nGET /e?watch=1&resourceVersion=2&allowWatchBookmarks=true auth=- accept=application/json type=- body=\nGET /e auth=- accept=application/json type=- body=\nGET /e?watch=1&resourceVersion=20&allowWatchBookmarks=true auth=- accept=application/json type=- body=\n410 rv=13 message=too old resource version: 10 (13)\n200 rv=6 message=\n410 rv=5 message=too old resource version: 5 (9)\n200 rv= message=\nwatch: 200 rv=2\nwatch: 410 rv=2\nlisted at 20\nwatch: 200 rv=22\n{\"type\":\"ADDED\",\"object\":{\"kind\":\"Pod\",\"metadata\":{\"name\":\"p1\",\"resourceVersion\":\"11\"}}}\n{\"type\":\"BOOKMARK\",\"object\":{\"kind\":\"Pod\",\"metadata\":{\"resourceVersion\":\"12\"}}}\n{\"type\":\"MODIFIED\",\"object\":{\"kind\":\"Pod\",\"metadata\":{\"name\":\"p1\",\"resourceVersion\":\"13\"}}}\n{\"type\":\"ADDED\",\"object\":{\"kind\":\"Pod\",\"metadata\":{\"name\":\"b1\",\"resourceVersion\":\"6\"}}}\nnot json\n{\"type\":\"ADDED\",\"object\":{\"kind\":\"Pod\"}}\n",
+  "stderr": "",
+  "exit": 0
+}

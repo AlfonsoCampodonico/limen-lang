@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "exec-nul.lmn",
+  "grants": ["exec=sh"],
+  "args": [],
+  "stdout": "Err(Failed(\"exec: an argument contains a NUL byte\"))\n",
+  "stderr": "",
+  "exit": 0
+}

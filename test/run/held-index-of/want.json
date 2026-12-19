@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "held-index-of.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "`list.index_of` compares values of `T`, and `Client` holds capability `Net` through `Client.net`"
+}

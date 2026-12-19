@@ -1,0 +1,20 @@
+use json
+
+struct Id {
+    n: Int,
+}
+
+struct Box[T] {
+    x: T,
+}
+
+interface Named {
+    fn name(self) -> Str
+}
+
+@encode
+fn c[T: Named](x: Box[T]) -> Str {
+    x.x.name()
+}
+
+fn main() {}

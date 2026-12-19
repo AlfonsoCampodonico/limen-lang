@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "range-for.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "9 [0, 1, 2, 3] [4, 9, 16, 25, 36] [] 0 [-2, -1, 0]\n0=a 1=b 12 2 true\n",
+  "stderr": "",
+  "exit": 0
+}

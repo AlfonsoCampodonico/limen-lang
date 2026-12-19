@@ -1,0 +1,10 @@
+fn f(n: Int) -> Iter[Int]
+    requires n > 0
+{
+    yield n
+}
+fn main(root: Root) {
+    for x in f(2) {
+        root.stdout.print("{x}")
+    }
+}

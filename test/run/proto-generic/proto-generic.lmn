@@ -1,0 +1,21 @@
+use hex
+use protobuf
+
+struct Page[T] {
+    @field(1) items: List[T],
+    @field(2) next: Option[Str],
+}
+
+struct Port {
+    @field(1) n: Int,
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(hex.encode(protobuf.encode(Page { items: [Port { n: 1 }], next: Some("x") })))
+    let back: Result[Page[Port], Str] = protobuf.decode(protobuf.encode(Page { items: [Port { n: 1 }], next: Some("x") }))
+    out.print("{back == Ok(Page { items: [Port { n: 1 }], next: Some("x") })}")
+    out.print(hex.encode(protobuf.encode(Page { items: [1, 2], next: None })))
+    let back: Result[Page[Int], Str] = protobuf.decode(protobuf.encode(Page { items: [1, 2], next: None }))
+    out.print("{back == Ok(Page { items: [1, 2], next: None })}")
+}

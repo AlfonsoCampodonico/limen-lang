@@ -1,0 +1,20 @@
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let ca = fs.read("kube/ca.pem")?
+    let cert = fs.read("kube/client.pem")?
+    let key = fs.read("kube/client-key.pem")?
+    let net = root.net
+    let mut kept = net.presenting(cert, key)?
+    let mut failed = 0
+    for i in 0..<500 {
+        let t = (net.trusting(ca)?).presenting(cert, key)?
+        if i % 2 == 0 {
+            kept = (t.trusting(ca)?).only("localhost")
+        }
+        if net.presenting(cert, "x").is_err() {
+            failed = failed + 1
+        }
+    }
+    root.stdout.print("{failed} {kept.connect("localhost:1").is_err()}")
+    Ok(())
+}

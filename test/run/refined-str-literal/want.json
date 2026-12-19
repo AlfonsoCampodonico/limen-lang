@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "refined-str-literal.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0140", "E0140"]
+}

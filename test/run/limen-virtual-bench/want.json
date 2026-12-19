@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "limen-virtual-bench.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0306"]
+}

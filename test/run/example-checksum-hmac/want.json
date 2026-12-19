@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "example-checksum-hmac.lmn",
+  "grants": [],
+  "args": ["-k", "key", "-a", "sha1", "-b", "-t", "The quick brown fox jumps over the lazy dog"],
+  "stdout": "3nybhbi3iqa8ino29wqQcBydtNk=  -\n",
+  "stderr": "",
+  "exit": 0
+}

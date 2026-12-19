@@ -1,0 +1,22 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let mut xs = [0, 0, 0, 0, 0, 0]
+    let mut m = 1
+    while m <= 5 {
+        xs[m] = xs[m] + m
+        m = m + 2
+    }
+    let mut ys = []
+    let mut i = 0
+    while i < 4 {
+        ys.push(7)
+        i = i + 1
+    }
+    let mut k = 0
+    let mut hits = 0
+    while k < 6 {
+        k = k + 1
+        if k < 6 { hits = hits + xs[k] }
+    }
+    out.print("{xs} {ys} {i} {hits}")
+}

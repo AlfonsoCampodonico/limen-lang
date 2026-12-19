@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "group-until-stalled.lmn",
+  "grants": ["foreign=c"],
+  "args": [],
+  "stdout": "[Some(1)] [None, None, Some(1)] [Some(2), Some(1)] [false, true]\n",
+  "stderr": "",
+  "exit": 0
+}

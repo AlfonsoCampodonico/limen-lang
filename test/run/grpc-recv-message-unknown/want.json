@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "grpc-recv-message-unknown.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0212",
+  "says": "say the type: `let m: Option[Note] = s.recv_message()?`"
+}

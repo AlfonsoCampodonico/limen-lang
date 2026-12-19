@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "fn-type-no-result-is-unit.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201"]
+}

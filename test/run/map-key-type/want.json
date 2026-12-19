@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "map-key-type.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0113"]
+}

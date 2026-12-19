@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "label-twice.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0208"]
+}

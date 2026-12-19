@@ -1,0 +1,6 @@
+fn f[T](xs: List[T]) -> Option[T] {
+    xs.max()
+}
+
+fn main() {
+}

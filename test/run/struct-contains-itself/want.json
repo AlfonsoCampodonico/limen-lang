@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "struct-contains-itself.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0114", "E0114"]
+}

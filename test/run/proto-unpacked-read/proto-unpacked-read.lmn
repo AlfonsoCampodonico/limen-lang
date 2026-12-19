@@ -1,0 +1,12 @@
+use hex
+use protobuf
+
+struct P {
+    @field(4) d: List[Int],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let r: Result[P, Str] = protobuf.decode(hex.decode("200120022203030405") ?? bytes([]))
+    out.print("{r}")
+}

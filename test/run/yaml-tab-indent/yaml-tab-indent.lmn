@@ -1,0 +1,14 @@
+use yaml
+
+fn show(out: Stdout, s: Str) {
+    match yaml.events_text(s) {
+        Ok(t) => out.print(t.replace("\n", " ")),
+        Err(e) => out.print("error: " + e),
+    }
+}
+
+fn main(root: Root) {
+    for s in ["a:\n\tb: 1\n", "- a\n\t- b\n", "a:\n\tb\n", "a:\n\t\"b\"\n", "a: b\n\tc\n", "a:\n  b: 1\n \t c: 2\n", "-\t- a\n", "a:\n \tb\n", "a: 1\n\t\nb: 2\n", "\t[a]\n", "-\t-1\n"] {
+        show(root.stdout, s)
+    }
+}

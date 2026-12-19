@@ -1,0 +1,10 @@
+struct Stats {
+    hits: Atomic,
+}
+
+enum State {
+    On(Shared[Int]),
+}
+
+fn main() {
+}

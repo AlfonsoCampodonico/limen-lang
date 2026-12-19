@@ -1,0 +1,16 @@
+use grpc
+
+struct Ping {
+    @field(1) id: Int,
+}
+
+struct Bare {
+    id: Int,
+}
+
+fn f(c: grpc.Client) -> Result[Bare, grpc.Status] {
+    c.call("/a.B/C", Ping { id: 1 })
+}
+
+fn main() {
+}

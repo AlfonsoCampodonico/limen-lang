@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fs-new-ro.lmn",
+  "grants": ["fs=@FIXTURE@"],
+  "args": [],
+  "stdout": "Err(Denied(\"fs: this capability is read-only\")) Err(Denied(\"fs: this capability is read-only\")) Err(Denied(\"fs: this capability is read-only\"))\nfalse Ok(\"a.txt\")\n",
+  "stderr": "",
+  "exit": 0
+}

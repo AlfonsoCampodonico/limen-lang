@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let a = atomic(1)
+    root.stdout.print("{Some(a)} {[channel(1)]}")
+}

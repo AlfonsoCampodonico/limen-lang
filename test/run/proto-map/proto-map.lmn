@@ -1,0 +1,20 @@
+use hex
+use protobuf
+
+struct M {
+    @field(1) m: Map[Str, Int],
+    @field(2) by: Map[Int, Str],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut m: Map[Str, Int] = map()
+    m["a"] = 1
+    let mut by: Map[Int, Str] = map()
+    by[0] = ""
+    out.print(hex.encode(protobuf.encode(M { m, by })))
+    let back: Result[M, Str] = protobuf.decode(protobuf.encode(M { m, by }))
+    out.print("{back == Ok(M { m, by })}")
+    let r: Result[M, Str] = protobuf.decode(hex.decode("0a0210020a030a01610a050a016110021200") ?? bytes([]))
+    out.print("{r}")
+}

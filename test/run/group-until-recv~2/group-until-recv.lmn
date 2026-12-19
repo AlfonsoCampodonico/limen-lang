@@ -1,0 +1,124 @@
+struct Job {
+    name: Str,
+}
+
+fn pick(out: Stdout, stop: Chan[()]) -> Chan[()] {
+    out.print("asked once")
+    stop
+}
+
+fn main(root: Root) {
+    let clock = root.clock
+    let out = root.stdout
+    // closing it cancels the tasks and the body
+    let stop: Chan[()] = channel(0)
+    let a = group g until pick(out, stop).recv() {
+        g.go(|| 1)
+        g.go(|| {
+            defer out.print("cleaned up")
+            clock.sleep(5000)
+            2
+        })
+        clock.sleep(20)
+        stop.close()
+        clock.sleep(5000)
+        out.print("never")
+    }
+    out.print("closed {a}")
+    // a closed channel stops a group before it starts
+    let b = group g until stop.recv() {
+        g.go(|| 3)
+        g.go(|| 4)
+    }
+    out.print("already {b}")
+    // a value does too, and the group takes it
+    let jobs: Chan[Job] = channel(3)
+    let c = group g until jobs.recv() {
+        g.go(|| {
+            clock.sleep(5000)
+            5
+        })
+        g.go(|| {
+            jobs.send(Job { name: "stop {1 + 1}" })
+            jobs.send(Job { name: "kept" })
+            6
+        })
+    }
+    out.print("value {c} {jobs.recv().map(|j| j.name)}")
+    jobs.send(Job { name: "waiting {3}" })
+    out.print("ready {group g until jobs.recv() { g.go(|| 7) }}")
+    // an unbuffered send meets the group as it meets a receiver
+    let meet: Chan[Str] = channel(0)
+    let d = group g until meet.recv() {
+        g.go(|| {
+            meet.send("now {4}")
+            8
+        })
+        g.go(|| {
+            clock.sleep(5000)
+            9
+        })
+    }
+    out.print("meet {d}")
+    // a group that ends first takes nothing
+    let left: Chan[Str] = channel(1)
+    let e = group g until left.recv() {
+        g.go(|| 10)
+    }
+    left.send("still here")
+    out.print("{e} {left.recv()}")
+    // it waits in line with the other receivers, and one close stops
+    // every group waiting on the channel
+    let all: Chan[()] = channel(0)
+    let f = group outer {
+        for i in 0..<3 {
+            outer.go(|| {
+                let r = group g until all.recv() {
+                    g.go(|| {
+                        clock.sleep(5000)
+                        i
+                    })
+                }
+                "{i}{r}"
+            })
+        }
+        outer.go(|| {
+            all.recv()
+            "recv"
+        })
+        clock.sleep(20)
+        all.close()
+    }
+    out.print("{f}")
+    // a deadline around it, and it around a deadline
+    let quiet: Chan[()] = channel(0)
+    let h = group g until clock.after(20) {
+        let i = group h until quiet.recv() {
+            h.go(|| {
+                clock.sleep(5000)
+                11
+            })
+        }
+        g.go(|| i.len())
+    }
+    let k = group g until quiet.recv() {
+        let i = group h until clock.after(20) {
+            h.go(|| {
+                clock.sleep(5000)
+                12
+            })
+        }
+        g.go(|| i.len())
+    }
+    out.print("nested {h} {k}")
+    // a panic in the body leaves the channel as it was
+    let m = catch(|| {
+        let x = group g until quiet.recv() {
+            g.go(|| 1)
+            panic("boom")
+        }
+        x.len()
+    })
+    quiet.close()
+    out.print("panic {m} {quiet.recv()}")
+}

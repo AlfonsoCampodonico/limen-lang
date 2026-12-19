@@ -1,0 +1,5 @@
+use shape
+
+fn main(root: Root) {
+    let s: shape.Of[fn(Int) -> Int] = shape.of()
+}

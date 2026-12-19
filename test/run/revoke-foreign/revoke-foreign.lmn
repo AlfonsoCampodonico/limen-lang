@@ -1,0 +1,11 @@
+foreign "c" {
+    fn abs(n: Int32) -> Int32
+}
+
+fn main(root: Root) {
+    let (f, off) = root.foreign.revocable()
+    let c = f.only("c")
+    root.stdout.print("{abs(c, -3)} {c.allows("c")}")
+    off.revoke()
+    root.stdout.print("{c.allows("c")} {catch(|| abs(c, -3))} {catch(|| f.copy(Handle { addr: 0 }, 0).len())}")
+}

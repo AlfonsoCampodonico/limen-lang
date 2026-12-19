@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "shared-types.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201", "E0201", "E0201"]
+}

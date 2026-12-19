@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "derive-default-own.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "3\n",
+  "stderr": "",
+  "exit": 0
+}

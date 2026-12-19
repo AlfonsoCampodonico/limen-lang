@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "kube-proxy.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "GET /api/v1/namespaces/default/configmaps/x auth=- accept=application/json type=- body=\nDELETE /api/v1/namespaces/default/configmaps/x auth=- accept=application/json type=- body=\ndefault\n200 {\"kind\":\"ConfigMap\"}\n200 {\"kind\":\"Status\",\"status\":\"Success\"}\n",
+  "stderr": "",
+  "exit": 0
+}

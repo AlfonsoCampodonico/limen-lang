@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "exec-replace-denied.lmn",
+  "grants": ["exec=sh"],
+  "args": [],
+  "stdout": "Err(Denied(\"exec: `ls` is not granted\"))\nErr(Denied(\"exec: `sh` is not granted with these arguments\"))\n",
+  "stderr": "",
+  "exit": 0
+}

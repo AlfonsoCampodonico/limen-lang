@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "private-field-pattern-rest.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["queue"],
+  "codes": ["E0206"]
+}

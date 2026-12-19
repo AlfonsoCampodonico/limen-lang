@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "default-not-constant.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0123"]
+}

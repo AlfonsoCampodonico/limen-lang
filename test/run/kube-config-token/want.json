@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "kube-config-token.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:54409", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "fs=@FIXTURE@"],
+  "args": [],
+  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "54409"},
+  "stdout": "GET /api auth=Bearer abc accept=application/json type=- body=\nGET /k8s/clusters/c1/api auth=Bearer def accept=application/json type=- body=\nGET /api auth=Bearer ghi accept=application/json type=- body=\nweb 200 {\"kind\":\"APIVersions\"}\ndefault 200 {\"kind\":\"APIVersions\"}\ndefault 200 {\"kind\":\"APIVersions\"}\n",
+  "stderr": "",
+  "exit": 0
+}

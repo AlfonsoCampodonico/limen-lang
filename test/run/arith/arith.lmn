@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{1 + 2 * 3} {7 / 2} {7 % 3} {2.5 * 2.0} {-(4)}")
+}

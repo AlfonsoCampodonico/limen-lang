@@ -1,0 +1,30 @@
+struct ParseError {
+    line: Int,
+}
+
+fn message(self: ParseError) -> Str {
+    "bad line {self.line}"
+}
+
+fn check(n: Int) -> Result[Int, dyn Error] {
+    if n < 0 {
+        return Err("negative")
+    }
+    if n > 9 {
+        Err(ParseError { line: n })
+    } else {
+        Ok(n)
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    for n in [-1, 12, 3] {
+        out.print(match check(n) {
+            Ok(v) => "ok {v}",
+            Err(e) => e.message(),
+        })
+    }
+    let maybe: Option[dyn Error] = Some(Failed("io"))
+    out.print(maybe.map(|e| e.message()) ?? "")
+}

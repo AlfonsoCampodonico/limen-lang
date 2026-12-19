@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "sql-rows-generic.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0212"]
+}

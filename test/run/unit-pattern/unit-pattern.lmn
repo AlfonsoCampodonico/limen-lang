@@ -1,0 +1,24 @@
+fn save(ok: Bool) -> Result[(), Str] {
+    if ok { Ok(()) } else { Err("disk full") }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    for b in [true, false] {
+        match save(b) {
+            Ok(()) => out.print("saved"),
+            Err(e) => out.print("not saved: {e}"),
+        }
+    }
+    let maybe: Option[()] = Some(())
+    match maybe {
+        Some(()) => out.print("some unit"),
+        None => out.print("none"),
+    }
+    match ((), 3) {
+        ((), n) => out.print("pair {n}"),
+    }
+    match () {
+        () => out.print("unit"),
+    }
+}

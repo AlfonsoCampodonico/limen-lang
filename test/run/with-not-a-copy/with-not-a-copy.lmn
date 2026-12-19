@@ -1,0 +1,6 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let with = 1
+    let x = { with }
+    out.print("{x}")
+}

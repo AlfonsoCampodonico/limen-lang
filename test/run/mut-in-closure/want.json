@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "mut-in-closure.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0205"]
+}

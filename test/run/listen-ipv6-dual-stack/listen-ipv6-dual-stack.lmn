@@ -1,0 +1,24 @@
+use http
+
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("[::]:0")?
+    let port = l.port()
+    let net = root.net
+    let rs = group g {
+        g.go(|| {
+            let _ = http.serve(l, 1, |r| http.text(200, "dual {r.path}"))
+        })
+        g.go(|| match http.get(net, "http://127.0.0.1:{port}/v4") {
+            Ok(r) => r.body,
+            Err(e) => "{e}",
+        })
+    }
+    root.stdout.print("{rs}")
+    for bad in ["[nope]:1", "[::1]", "[::1]:99999"] {
+        match root.listen.on(bad) {
+            Ok(_) => root.stdout.print("bound {bad}"),
+            Err(e) => root.stdout.print("{e}"),
+        }
+    }
+    Ok(())
+}

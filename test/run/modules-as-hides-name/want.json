@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "modules-as-hides-name.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["geom"],
+  "codes": ["E0101"]
+}

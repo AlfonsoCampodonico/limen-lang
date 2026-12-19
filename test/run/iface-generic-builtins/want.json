@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "iface-generic-builtins.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Some(1) None unset\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,21 @@
+interface Shape {
+    fn area(self) -> Float
+}
+
+struct Blob {
+    n: Int,
+}
+
+fn area(self: Blob) -> Int {
+    self.n
+}
+
+fn total[T: Shape](xs: List[T]) -> Float {
+    xs.map(|s| s.area()).fold(0.0, |a, b| a + b)
+}
+
+fn loose[T](x: T) -> Float {
+    x.area()
+}
+
+fn main() {}

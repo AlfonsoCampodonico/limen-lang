@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "proto-convert-top.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0212",
+  "says": "`protobuf.encode` cannot convert `B`: it is represented as `Str`, and only a struct whose fields have `@field` numbers is a message"
+}

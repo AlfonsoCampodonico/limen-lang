@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "call-grows-method.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0118",
+  "says": "`Box.deep` calls itself with type arguments that grow: it calls `Box.deep` with `T` = `Box[T]`"
+}

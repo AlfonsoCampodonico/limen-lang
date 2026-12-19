@@ -1,0 +1,7 @@
+use json
+struct H { out: Stdout, n: Int }
+fn g[T](x: T) -> json.Value { json.to_value(x) }
+fn main(root: Root) {
+    let v = json.to_value(H { out: root.stdout, n: 1 })
+    let r = json.from_value(json.Null)
+}

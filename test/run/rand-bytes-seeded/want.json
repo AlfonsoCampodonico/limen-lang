@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "rand-bytes-seeded.lmn",
+  "grants": [],
+  "args": [],
+  "seed": 7,
+  "stdout": "bytes([215, 13, 50, 89, 228, 225, 203, 99, 28, 102]) bytes([]) 346 bytes([203, 41, 62])\n",
+  "stderr": "",
+  "exit": 0
+}

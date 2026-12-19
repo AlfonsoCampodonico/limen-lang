@@ -1,0 +1,5 @@
+use a
+
+fn main(root: Root) {
+    root.stdout.print("{a.twice(1)}")
+}

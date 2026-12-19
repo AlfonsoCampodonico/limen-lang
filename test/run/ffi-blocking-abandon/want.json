@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "ffi-blocking-abandon.lmn",
+  "grants": ["foreign=c"],
+  "args": [],
+  "stdout": "20\n",
+  "stderr": "",
+  "exit": 0
+}

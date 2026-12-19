@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let a: Simd[Int32, 16] = splat(1)
+    let b = a.to_int()
+}

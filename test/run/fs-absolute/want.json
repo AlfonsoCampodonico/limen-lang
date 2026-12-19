@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fs-absolute.lmn",
+  "grants": ["fs=@FIXTURE@:ro"],
+  "args": [],
+  "stdout": "true\n",
+  "stderr": "",
+  "exit": 0
+}

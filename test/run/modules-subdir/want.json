@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "modules-subdir.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["util/strings", "util/inner", "helpers", "a/b/deep"],
+  "stdout": "HI!2 YO!2\nhigh abab\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,39 @@
+struct Pos {
+    x: Int,
+    y: Int,
+}
+
+enum Color {
+    Red,
+    Rgb(Int, Int, Int),
+}
+
+enum Path {
+    End,
+    Step(Str, Path),
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut grid: Map[Pos, Str] = map()
+    grid[Pos { x: 1, y: 2 }] = "a"
+    grid[Pos { x: 0, y: 0 }] = "b"
+    grid[Pos { x: 1, y: 2 }] = "c"
+    out.print("{grid} {grid.get(Pos { x: 0, y: 0 })} {grid.contains(Pos { x: 5, y: 5 })}")
+    let mut pairs = map([((1, "a"), 10), ((2, "b"), 20)])
+    pairs[(1, "a")] = pairs[(1, "a")] + 1
+    pairs.remove((2, "b"))
+    out.print("{pairs} {pairs.keys()}")
+    let mut colors = map([(Red, "red"), (Rgb(0, 0, 255), "blue")])
+    colors[Rgb(0, 255, 0)] = "green"
+    out.print("{colors[Rgb(0, 0, 255)]} {colors.entries()}")
+    let mut paths = map()
+    paths[Step("a", Step("b", End))] = 1
+    paths[Step("a", End)] = 2
+    out.print("{paths[Step("a", Step("b", End))]} {paths.get(End)} {paths == map([(Step("a", End), 2), (Step("a", Step("b", End)), 1)])}")
+    let mut big: Map[(Int, Int), Int] = map()
+    for i in 0..<1000 {
+        big[(i % 37, i % 11)] = i
+    }
+    out.print("{big.len()} {big[(5, 6)]}")
+}

@@ -1,0 +1,19 @@
+fn swap[A, B](x: A, y: B, n: Int) -> Int {
+    if n == 0 { 0 } else { 1 + swap(y, x, n - 1) }
+}
+
+fn fixed[T](x: T, n: Int) -> Int {
+    if n == 0 { 0 } else { 1 + fixed(1, n - 1) }
+}
+
+fn once[T](x: T) -> Int {
+    leaf([x, x])
+}
+
+fn leaf[T](xs: List[T]) -> Int {
+    xs.len()
+}
+
+fn main(root: Root) {
+    root.stdout.print("{swap(1, "a", 3)} {fixed("b", 2)} {once(true)}")
+}

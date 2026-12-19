@@ -1,0 +1,16 @@
+interface Sink {
+    fn count(self, mut n: Int)
+}
+
+struct B {
+    n: Int,
+}
+
+fn count(self: B, n: Int) {}
+
+fn f[T: Sink](t: T) {}
+
+fn main(root: Root) {
+    let out = root.stdout
+    f(B { n: 1 })
+}

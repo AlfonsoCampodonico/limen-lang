@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-tab-indent.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "error: line 2, column 1: tabs are not allowed in indentation\nerror: line 2, column 1: tabs are not allowed in indentation\nerror: line 2, column 1: tabs are not allowed in indentation\nerror: line 2, column 1: tabs are not allowed in indentation\nerror: line 2, column 1: tabs are not allowed in indentation\nerror: line 3, column 2: tabs are not allowed in indentation\nerror: line 1, column 3: tabs are not allowed in indentation\n+STR +DOC +MAP =VAL :a =VAL :b -MAP -DOC -STR \n+STR +DOC +MAP =VAL :a =VAL :1 =VAL :b =VAL :2 -MAP -DOC -STR \n+STR +DOC +SEQ [] =VAL :a -SEQ -DOC -STR \n+STR +DOC +SEQ =VAL :-1 -SEQ -DOC -STR \n",
+  "stderr": "",
+  "exit": 0
+}

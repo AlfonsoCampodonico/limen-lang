@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "error-own-cause.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "in a <- bad line 1\nbad line 9\ntext\nin app.toml; bad line 2\n",
+  "stderr": "",
+  "exit": 0
+}

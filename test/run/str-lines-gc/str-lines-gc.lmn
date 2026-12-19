@@ -1,0 +1,16 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let mut ok = 0
+    for i in 0..<300 {
+        let mut parts: List[Str] = []
+        for j in 0..<1000 {
+            parts.push("x")
+        }
+        let s = parts.join("\n")
+        let ls = s.lines()
+        if s.len() == 1999 && ls.len() == 1000 && ls.join("\n") == s {
+            ok = ok + 1
+        }
+    }
+    out.print("{ok}")
+}

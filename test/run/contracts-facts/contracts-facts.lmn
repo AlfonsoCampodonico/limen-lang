@@ -1,0 +1,25 @@
+fn get(xs: List[Int], i: Int) -> Int
+    requires 0 <= i && i < xs.len()
+{
+    xs[i]
+}
+
+fn sum(xs: List[Int]) -> Int {
+    let mut t = 0
+    for i in 0..<xs.len() {
+        t = t + get(xs, i)
+    }
+    t
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let xs = [1, 2, 3]
+    out.print("{sum(xs)}")
+    let mut i = 2
+    if i < xs.len() && i >= 0 {
+        i = 7
+        out.print("{catch { get(xs, i) }}")
+    }
+    out.print("{catch { get(xs, 5) }}")
+}

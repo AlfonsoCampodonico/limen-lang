@@ -1,0 +1,16 @@
+use grpc
+
+struct Ping {
+    @field(1) id: Int,
+}
+
+struct Bare {
+    id: Int,
+}
+
+fn f[T](mut c: grpc.ServerCall, x: T) -> Result[(), grpc.Status] {
+    c.send_message(x)
+}
+
+fn main() {
+}

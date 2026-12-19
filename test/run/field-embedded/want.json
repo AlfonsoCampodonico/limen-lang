@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "field-embedded.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0126",
+  "says": "give it a field name to number it, as in `u: U @field(1)`"
+}

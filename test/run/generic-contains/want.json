@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "generic-contains.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "`has` compares values of `T`, and values of type `Stdout` cannot be compared"
+}

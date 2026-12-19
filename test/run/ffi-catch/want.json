@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "ffi-catch.lmn",
+  "grants": ["foreign=c"],
+  "args": [],
+  "stdout": "Err(\"foreign: library `c` is not granted (grant it with --grant foreign=c)\") 6\n",
+  "stderr": "",
+  "exit": 0
+}

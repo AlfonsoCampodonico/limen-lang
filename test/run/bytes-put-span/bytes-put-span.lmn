@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let mut b = bytes_of(0, 8)
+    b.put_i64_le(1, 5)
+}

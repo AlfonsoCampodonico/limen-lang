@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "exec-ambient.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0302"]
+}

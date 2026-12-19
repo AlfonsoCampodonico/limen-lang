@@ -1,0 +1,5 @@
+struct Big[T] {
+    me: Big[(T, T)],
+}
+
+fn main() {}

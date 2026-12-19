@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "select-timeout.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "timed out, hello, not sent, again, zero, guarded\n3\n",
+  "stderr": "",
+  "exit": 0
+}

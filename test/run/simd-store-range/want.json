@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "simd-store-range.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: 4 bytes at offset 7 are out of range for bytes of length 10\n",
+  "exit": 1
+}

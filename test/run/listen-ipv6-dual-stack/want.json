@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "listen-ipv6-dual-stack.lmn",
+  "grants": ["net=127.0.0.1", "listen=[::]"],
+  "args": [],
+  "stdout": "[\"dual /v4\"]\nFailed(\"address must be HOST:PORT\")\nFailed(\"address must be HOST:PORT\")\nFailed(\"address must be HOST:PORT\")\n",
+  "stderr": "",
+  "exit": 0
+}

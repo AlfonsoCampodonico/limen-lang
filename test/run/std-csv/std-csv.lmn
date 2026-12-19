@@ -1,0 +1,21 @@
+use csv
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{csv.parse("a,b\n1,\"x, y\"\n")}")
+    out.print("{csv.parse("name,quote\r\nAda,\"said \"\"hi\"\"\r\nthen left\"\r\n\r\nBob,,\n,\n\"\"")}")
+    out.print("{csv.parse(bytes([239, 187, 191, 120]).to_str())} {csv.parse("")} {csv.parse("\n\n")} {csv.parse("a")} {csv.parse("a,")} {csv.parse(",")}")
+    out.print("{csv.parse_with("a\tb;c\n1\t2", "\t")} {csv.parse_with("a;b", ";")}")
+    out.print("{csv.parse_maps("id,name\n1,Ada\n2,\"Lin, B\"\n")}")
+    for bad in ["a,\"b\n\nc", "a,b\"c\n", "\"a\"b,c", "x\ny\n\"a\" ,b", "h,h\n1,2", "a,b\n1\n", "a,b\n1,2,3"] {
+        out.print("{csv.parse_maps(bad)}")
+    }
+    out.print("{csv.parse_with("a", "\"")} {csv.parse_with("a", ",,")}")
+    let rows = [["a", "b,c", "say \"hi\""], ["line\nbreak", "", "cr\r"], [""], []]
+    let text = csv.write(rows)
+    out.print(text)
+    out.print("{csv.parse(text)}")
+    out.print(csv.write_with([["a", "b\tc"], ["d;e", "f"]], "\t"))
+    out.print(csv.write_maps(["id", "name"], [map([("name", "Ada"), ("id", "1")]), map([("id", "2")])]))
+    out.print("{csv.escape("plain")} {csv.escape("a,b")} {csv.escape("\"")}")
+}

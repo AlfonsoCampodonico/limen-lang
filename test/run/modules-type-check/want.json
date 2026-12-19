@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "modules-type-check.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["geom"],
+  "codes": ["E0201"]
+}

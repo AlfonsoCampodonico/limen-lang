@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "limen-test-bad-cap.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0306", "E0306", "E0306"]
+}

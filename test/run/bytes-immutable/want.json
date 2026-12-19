@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "bytes-immutable.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0205"]
+}

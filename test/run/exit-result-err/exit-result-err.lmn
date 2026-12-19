@@ -1,0 +1,5 @@
+fn main(root: Root) -> Result[Int, Str] {
+    let words = ["a"]
+    if words.len() == 1 { return Err("no") }
+    Ok(4)
+}

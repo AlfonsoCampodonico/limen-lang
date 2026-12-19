@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let a: UInt32 = 5
+    let c = -a
+}

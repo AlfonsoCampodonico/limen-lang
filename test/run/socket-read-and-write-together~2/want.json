@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "socket-read-and-write-together.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1"],
+  "args": [],
+  "stdout": "[30, 30]\n",
+  "stderr": "",
+  "exit": 0
+}

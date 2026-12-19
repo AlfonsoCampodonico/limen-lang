@@ -1,0 +1,26 @@
+foreign "limentest" {
+    struct Big { a: Int32, b: Int, on: Bool, h: Handle, x: Float }
+    fn vt_big_bump(mut b: Big, mut d: Int32)
+    blocking fn vt_slow_inc(ms: Int, mut n: Int) -> Int
+}
+
+fn main(root: Root) {
+    let f = root.foreign
+    let clock = root.clock
+    let out = root.stdout
+    let mut bs = [Big { a: 1, b: 2, on: true, h: Handle { addr: 100 }, x: 9.0 }]
+    let mut d: Int32 = 3
+    vt_big_bump(f, mut bs[0], mut d)
+    out.print("{bs} {d}")
+    let r = group g until clock.after(300) {
+        g.go(|| {
+            let mut n = 5
+            defer out.print("cancelled {n}")
+            vt_slow_inc(f, 1500, mut n)
+        })
+    }
+    let mut n = 1
+    let k = vt_slow_inc(f, 5, mut n)
+    out.print("{r} {k} {n}")
+    clock.sleep(1500)
+}

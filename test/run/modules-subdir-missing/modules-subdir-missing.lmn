@@ -1,0 +1,3 @@
+use util/nowhere
+
+fn main(root: Root) {}

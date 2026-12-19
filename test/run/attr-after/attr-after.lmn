@@ -1,0 +1,18 @@
+use json
+
+struct M {
+    resource_version: Str @key("resourceVersion"),
+    tags: List[Str] @key("t") @deprecated("x")
+    @key("n") name: Str
+    @key("b") both: Int @deprecated("y"), one: Int @key("o") }
+
+enum E {
+    A @deprecated("x"),
+    B(Int) @deprecated("y")
+    @deprecated("z") C
+}
+
+fn main(root: Root) {
+    root.stdout.print(json.encode(M { resource_version: "7", tags: [], name: "a", both: 1, one: 2 }))
+    root.stdout.print("{[A, B(1), C]}")
+}

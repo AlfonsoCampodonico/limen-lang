@@ -1,0 +1,6 @@
+foreign "c" {
+    struct S { name: Str, n: Int }
+    struct E {}
+}
+
+fn main() {}

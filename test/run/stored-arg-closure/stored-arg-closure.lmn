@@ -1,0 +1,8 @@
+struct Box[T] {
+    item: T,
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let b = Box { item: || out.print("hi") }
+}

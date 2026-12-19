@@ -1,0 +1,5 @@
+use shape
+
+fn main(root: Root) {
+    let f = shape.of
+}

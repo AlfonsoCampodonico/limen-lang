@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let a: Int8 = 5
+    let n = 3
+    let c = a + n
+}

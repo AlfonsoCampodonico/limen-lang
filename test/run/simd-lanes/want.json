@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "simd-lanes.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0102",
+  "says": "2, 4, 8, 16, 32 or 64 lanes"
+}

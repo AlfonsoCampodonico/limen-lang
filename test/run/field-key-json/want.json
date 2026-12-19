@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "field-key-json.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "{\"resourceVersion\":\"42\",\"name\":\"a\"}\nOk(Meta { resource_version: \"42\", name: \"a\" })\n{\"the-value\":1,\"nextOne\":{\"the-value\":2}}\ntrue\nErr(\"`resourceVersion` is missing\")\n",
+  "stderr": "",
+  "exit": 0
+}

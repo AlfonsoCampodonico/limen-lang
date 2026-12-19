@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "keep.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "kept\n",
+  "stderr": "",
+  "exit": 0
+}

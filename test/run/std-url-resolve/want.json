@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-url-resolve.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "23/23\n19/19\nuser pw h Some(81) /y z f\nOk(\"http://example.com/a/b\") Ok(\"https://x.org/img/a.png\") Ok(\"http://x/a/b\")\nErr(\"url: the base `/relative` has no scheme\") Ok(\"http://a/%zz\") Ok(\"http://a/1x:y\")\n/a/g mid/6 a/ /\n",
+  "stderr": "",
+  "exit": 0
+}

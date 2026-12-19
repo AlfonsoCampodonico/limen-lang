@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "example-ffi.lmn",
+  "grants": ["foreign=c"],
+  "args": [],
+  "stdout": "3.25 kg: 3.25, then [ kg]\n-1e3: -1000.0, then []\n0x1p4!: 16.0, then [!]\nabc: not a number\n: not a number\n",
+  "stderr": "",
+  "exit": 0
+}

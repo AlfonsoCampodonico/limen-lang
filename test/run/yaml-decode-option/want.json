@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-decode-option.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Ok(Item { name: \"a\", note: None, count: None, tags: None })\nOk(Item { name: \"b\", note: None, count: None, tags: None })\nOk(Item { name: \"c\", note: Some(\"hi\"), count: Some(3), tags: Some([\"x\", \"y\"]) })\nErr(\"`name` is missing\")\nErr(\"`count`: expected an integer, found a string\")\n",
+  "stderr": "",
+  "exit": 0
+}

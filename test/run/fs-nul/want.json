@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fs-nul.lmn",
+  "grants": ["fs=@FIXTURE@"],
+  "args": [],
+  "stdout": "Err(Failed(\"fs: the path contains a NUL byte\")) Err(Failed(\"fs: the path contains a NUL byte\")) Err(Failed(\"fs: the path contains a NUL byte\")) false\nErr(Failed(\"fs: the path contains a NUL byte\")) Err(Denied(\"fs: not granted (run with --grant fs=DIR)\")) false false\nErr(Failed(\"fs: the path contains a NUL byte\")) Err(Failed(\"fs: the path contains a NUL byte\")) Err(Failed(\"fs: the path contains a NUL byte\")) Err(Failed(\"fs: the path contains a NUL byte\")) Err(Failed(\"fs: the path contains a NUL byte\")) Err(Failed(\"fs: the path contains a NUL byte\"))\ntrue true true Ok(\"alpha\")\n",
+  "stderr": "",
+  "exit": 0
+}

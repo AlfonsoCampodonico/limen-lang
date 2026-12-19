@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "every-trailing-needs-type.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0003",
+  "says": "a `mut` closure parameter needs its type"
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "collections-heap.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[[\"one\", \"two\", \"six\", \"ten\"], [\"three\", \"seven\", \"eight\"], [\"four\", \"five\", \"nine\"]]\n[[\"one\", \"two\", \"three\", \"four\"], [\"five\", \"six\", \"seven\", \"eight\"], [\"nine\", \"ten\"]] 2 [\"one\", \"two\"]\n[\"one\", \"ONE\", \"two\", \"TWO\"] [(\"one\", 3), (\"two\", 3), (\"three\", 5)]\n[\"one!\", \"three!\", \"five!\", \"seven!\", \"eight!\", \"nine!\", \"ten!\"]\n[\"eight!\", \"five!\", \"four!\"] Some([\"t\", \"h\", \"r\", \"e\", \"e\"])\nSome(\"eight!\") Some(\"three!\")\n[\"one\", \"three\", \"four\"] 7 10\n{3: [\"one!\", \"two!\", \"six!\", \"ten!\"], 5: [\"three!\", \"seven!\", \"eight!\"], 4: [\"four!\", \"five!\", \"nine!\"]} {3: [\"one!\", \"two!\", \"six!\", \"ten!\"], 5: [\"three!\", \"seven!\", \"eight!\"], 4: [\"four!\", \"five!\", \"nine!\"]}\n{3: [\"x\"], 5: [\"three!\", \"seven!\", \"eight!\"], 4: [\"four!\", \"five!\", \"nine!\"], 9: [\"y\"]}\n[\"one\", \"five\", \"nine\"] [\"one\", \"two\"] [\"eight\", \"nine\", \"ten\"]\n",
+  "stderr": "",
+  "exit": 0
+}

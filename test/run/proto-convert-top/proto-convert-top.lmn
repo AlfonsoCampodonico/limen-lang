@@ -1,0 +1,14 @@
+use protobuf
+
+struct B {
+    n: Int,
+}
+
+@encode
+fn b_text(x: B) -> Str {
+    ""
+}
+
+fn main() {
+    let _ = protobuf.encode(B { n: 1 })
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-base64.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "= Ok(\"\")  Ok(\"\")  Ok(\"\")\nf=Zg== Ok(\"f\") Zg Ok(\"f\") 66 Ok(\"f\")\nfo=Zm8= Ok(\"fo\") Zm8 Ok(\"fo\") 666f Ok(\"fo\")\nfoo=Zm9v Ok(\"foo\") Zm9v Ok(\"foo\") 666f6f Ok(\"foo\")\nfoob=Zm9vYg== Ok(\"foob\") Zm9vYg Ok(\"foob\") 666f6f62 Ok(\"foob\")\nfooba=Zm9vYmE= Ok(\"fooba\") Zm9vYmE Ok(\"fooba\") 666f6f6261 Ok(\"fooba\")\nfoobar=Zm9vYmFy Ok(\"foobar\") Zm9vYmFy Ok(\"foobar\") 666f6f626172 Ok(\"foobar\")\n344 true true true true\n-_8= +/8= 01ABFF\nOk(\"hi\") Ok(bytes([251, 255])) Ok(bytes([251, 255]))\nErr(\"base64: wrong padding at byte 3\")\nErr(\"base64: a lone character at the end, at byte 0\")\nErr(\"base64: `=` before the end at byte 3\")\nErr(\"base64: `=` before the end at byte 1\")\nErr(\"base64: a space is not a base64 character at byte 2\")\nErr(\"base64: `-` belongs to the URL-safe alphabet at byte 0\")\nErr(\"base64: the last character has bits left over at byte 2\")\nErr(\"base64: the last character has bits left over at byte 1\")\nErr(\"base64: wrong padding at byte 4\")\nErr(\"base64: byte value 9 is not a base64 character at byte 2\")\nErr(\"hex: an odd number of digits (3)\")\nErr(\"hex: not a hex digit at byte 0\")\nErr(\"hex: not a hex digit at byte 1\")\nErr(\"hex: not a hex digit at byte 0\")\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "list-pop-search.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "pop: Some(8) [1, 3, 3, 5] Some(5) [1, 3, 3] kept [1, 3, 3, 5, 8]\ntruncate: [4] kept [1, 3, 3, 5, 8]\nfield: Some(\"b\") [\"a\"] Some(\"a\") None []\nmut param: Some(8) [9]\nstack: 12497500 0\nsearch: [None, Some(0), Some(1), None, Some(4), None]\npoint: [0, 0, 1, 3, 4, 5]\nempty: None 0\nstrings: Some(1) None\nby key: 1 3\nagrees: true\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,24 @@
+use json
+use yaml
+
+struct Config {
+    @key("current-context") current_context: Str,
+}
+
+struct Meta {
+    @key("resourceVersion") resource_version: Str,
+}
+
+struct Obj {
+    spec: Meta,
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let a: Result[Config, Str] = yaml.decode("current_context: x\n")
+    out.print("{a}")
+    let b: Result[Obj, Str] = json.decode("\{\"spec\": \{\"resourceVersion\": 5\}\}")
+    out.print("{b}")
+    let c: Result[Obj, Str] = yaml.decode("spec:\n  resourceVersion: [1]\n")
+    out.print("{c}")
+}

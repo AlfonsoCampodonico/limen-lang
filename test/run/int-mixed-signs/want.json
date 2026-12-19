@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "int-mixed-signs.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "convert it with `.to_int16()`"
+}

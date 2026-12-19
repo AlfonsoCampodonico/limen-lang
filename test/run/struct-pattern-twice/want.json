@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "struct-pattern-twice.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0106"]
+}

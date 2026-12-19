@@ -1,0 +1,8 @@
+fn bad(x: Int) -> Int
+    ensures result > x
+{
+    x
+}
+fn main(root: Root) {
+    root.stdout.print("{bad(2)}")
+}

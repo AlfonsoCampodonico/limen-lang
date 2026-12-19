@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "std-uuid.lmn",
+  "grants": [],
+  "args": [],
+  "seed": 1,
+  "stdout": "c15c0289-ec2d-4a91-a7ec-8e65a18debbe 4 36 false true\n017f22e2-79b0-7cc3-98c4-dc0c0c07398f 7 Some(1645557742000) None\n7 7 true\nffffffff-ffff-4fff-bfff-ffffffffffff\nOk(\"f81d4fae-7dec-11d0-a765-00a0c91e6bf6\")\nOk(\"f81d4fae-7dec-11d0-a765-00a0c91e6bf6\")\nOk(\"f81d4fae-7dec-11d0-a765-00a0c91e6bf6\")\nOk(\"f81d4fae-7dec-11d0-a765-00a0c91e6bf6\")\nErr(\"uuid: expected `-` at byte 23\")\nErr(\"uuid: not a hex digit at byte 35\")\nErr(\"uuid: `nope` is not a UUID: 32 hex digits, usually as 8-4-4-4-12\")\nErr(\"uuid: not a hex digit at byte 44\")\n00000000-0000-0000-0000-000000000000 0 Err(\"uuid: 2 bytes, not 16\") Ok(0)\nSome(1) true\n",
+  "stderr": "",
+  "exit": 0
+}

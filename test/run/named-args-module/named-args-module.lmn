@@ -1,0 +1,2 @@
+use net2
+fn main(root: Root) { root.stdout.print(net2.dial(port: 8, host: "h")) }

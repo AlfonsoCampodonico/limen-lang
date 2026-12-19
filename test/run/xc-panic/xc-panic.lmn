@@ -1,0 +1,29 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let r = root.rand
+    let xs = [1, 2, 3]
+    let b = bytes([1, 2])
+    let mut ms: Map[Str, Int] = map()
+    ms["k"] = 1
+    let mut mi: Map[Int, Int] = map()
+    mi[1] = 1
+    let zero = xs.len() - 3
+    let neg = zero - 1
+    out.print("panic list -1 -> {catch(|| xs[neg])}")
+    out.print("panic list len -> {catch(|| xs[xs.len()])}")
+    out.print("panic list max -> {catch(|| xs[9223372036854775807])}")
+    out.print("panic bytes index -1 -> {catch(|| b[neg])}")
+    out.print("panic bytes index len -> {catch(|| b[b.len()])}")
+    out.print("panic map str -> {catch(|| ms["a\"b\n\0c"])}")
+    out.print("panic map int -> {catch(|| mi[-7])}")
+    out.print("panic bytes 256 -> {catch(|| bytes([1, 256]))}")
+    out.print("panic bytes -1 -> {catch(|| bytes([0, -1]))}")
+    out.print("panic int div -> {catch(|| 7 / zero)} {catch(|| 7 % zero)}")
+    out.print("panic int shift -> {catch(|| 7 << neg)} {catch(|| 7 >> neg)} {catch(|| 7.shift_right_unsigned(neg))}")
+    out.print("panic u8 div -> {catch(|| (7).to_uint8() / zero.to_uint8())} {catch(|| (7).to_uint8() % zero.to_uint8())}")
+    out.print("panic u16 div -> {catch(|| (7).to_uint16() / zero.to_uint16())} {catch(|| (7).to_uint16() % zero.to_uint16())}")
+    out.print("panic u32 div -> {catch(|| (7).to_uint32() / zero.to_uint32())} {catch(|| (7).to_uint32() % zero.to_uint32())}")
+    out.print("panic u64 div -> {catch(|| (7).to_uint64() / zero.to_uint64())} {catch(|| (7).to_uint64() % zero.to_uint64())}")
+    out.print("panic rand int -> {catch(|| r.int(3, 3))}")
+    out.print("panic rand bytes -> {catch(|| r.bytes(-1))}")
+}

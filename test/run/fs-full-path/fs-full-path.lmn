@@ -1,0 +1,7 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let fs = root.fs
+    out.print("{fs.full_path("sub/new.db") == Ok("@FIXTURE@" + "/sub/new.db")} {fs.full_path("./a.txt") == Ok("@FIXTURE@" + "/a.txt")} {fs.is_read_only()}")
+    out.print("{fs.full_path("../x")} {fs.full_path("nodir/x")} {fs.full_path("a" + 0.to_char())}")
+    out.print("{fs.under("sub").full_path("b.txt").is_ok()} {fs.under("..").full_path("a.txt")}")
+}

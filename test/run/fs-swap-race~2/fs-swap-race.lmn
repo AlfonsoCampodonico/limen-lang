@@ -1,0 +1,28 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let fs = root.fs.under("jail")
+    let done = atomic(0)
+    let leaks = atomic(0)
+    let _ = group g {
+        g.go(|| {
+            let mut i = 0
+            while i < 3000 && done.get() == 0 {
+                let _ = fs.rename("d", "d1")
+                let _ = fs.rename("d2", "d")
+                let _ = fs.rename("d", "d2")
+                let _ = fs.rename("d1", "d")
+                i = i + 1
+            }
+            done.set(1)
+        })
+        g.go(|| {
+            while done.get() == 0 {
+                match fs.read("d/x") {
+                    Ok(s) => if s == "secret" { leaks.add(1); done.set(1) },
+                    Err(_) => {},
+                }
+            }
+        })
+    }
+    out.print("leaks={leaks.get()}")
+}

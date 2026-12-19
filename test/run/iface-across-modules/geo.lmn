@@ -1,0 +1,7 @@
+pub interface Area {
+    fn area(self) -> Int
+}
+
+pub fn twice[T: Area](x: T) -> Int {
+    x.area() * 2
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "simd-shuffle-count.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "not 3"
+}

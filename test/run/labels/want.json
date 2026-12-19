@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "labels.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "0 0\n0 1\n1 0\n1 1\n2 0\n2 1\n1 1 1\n1 1 2\n1 3 1\n1 3 2\nleave 1\nleave 2\nleave 3\ndone 3\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,6 @@
+use json
+use lib
+
+fn main(root: Root) {
+    root.stdout.print(json.encode(lib.Id { n: 5 }))
+}

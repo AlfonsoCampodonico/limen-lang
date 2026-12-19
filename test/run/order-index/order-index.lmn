@@ -1,0 +1,33 @@
+struct P {
+    a: Int,
+    b: Int,
+}
+
+fn bump(mut n: Int) -> Int {
+    n = n + 1
+    n
+}
+
+fn addget(mut xs: List[Int]) -> Int {
+    xs.push(42)
+    42
+}
+
+fn pl(mut xs: List[Int]) -> Int {
+    xs.push(9)
+    0
+}
+
+fn setf(mut g: fn(Int) -> Int) -> Int {
+    g = |x: Int| x * 100
+    1
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let xs = [10, 20, 30]
+    let mut j = 0
+    let ys = [[1, 2], [3, 4]]
+    let mut i = 0
+    out.print("{xs[j] + bump(mut j)} {ys[i][bump(mut i)]}")
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "default-underived.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0133",
+  "says": "`Plain` has no `@derive(default)`"
+}

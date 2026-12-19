@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-generic-cycle.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0129",
+  "says": "the representation of `Box`, `List[Box[T]]`, holds `Box` again"
+}

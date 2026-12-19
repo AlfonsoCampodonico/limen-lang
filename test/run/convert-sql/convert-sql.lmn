@@ -1,0 +1,42 @@
+use sql
+
+struct Id {
+    n: Int,
+}
+
+@encode
+fn id_text(x: Id) -> Str {
+    "id-{x.n}"
+}
+
+@decode
+fn id_from(s: Str) -> Result[Id, Str] {
+    if !s.starts_with("id-") {
+        return Err("expected `id-N`")
+    }
+    match s.slice(3, s.len()).parse_int() {
+        Some(n) => Ok(Id { n }),
+        None => Err("expected `id-N`"),
+    }
+}
+
+struct Row {
+    id: Id,
+    other: Option[Id],
+    name: Str,
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let db = sql.memory()?
+    db.exec(sql"CREATE TABLE t (id TEXT, other TEXT, name TEXT)")?
+    db.exec(sql.raw("INSERT INTO t VALUES (?, ?, ?)", sql.values(Row { id: Id { n: 7 }, other: None, name: "a" })))?
+    db.exec(sql.raw("INSERT INTO t VALUES (?, ?, ?)", sql.values(Row { id: Id { n: 8 }, other: Some(Id { n: 9 }), name: "b" })))?
+    db.exec(sql"INSERT INTO t VALUES ('x', NULL, 'c')")?
+    let rows: List[Row] = db.all(sql"SELECT * FROM t WHERE name != 'c' ORDER BY name")?
+    root.stdout.print("{rows}")
+    let raw = db.query(sql"SELECT other FROM t WHERE name = 'b'")?
+    root.stdout.print("{raw[0].values}")
+    let bad: Result[Option[Row], IoError] = db.one(sql"SELECT * FROM t WHERE name = 'c'")
+    root.stdout.print("{bad}")
+    Ok(())
+}

@@ -1,0 +1,30 @@
+use time
+
+fn at(y: Int, mo: Int, d: Int, h: Int, mi: Int) -> time.DateTime {
+    time.DateTime { year: y, month: mo, day: d, hour: h, minute: mi, second: 0, ms: 0, weekday: 0, yday: 0 }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let madrid = time.load_zone(root.fs, "Europe/Madrid")?
+    let ny = time.load_zone(root.fs, "America/New_York")?
+    let sydney = time.load_zone(root.fs, "Australia/Sydney")?
+    let utc = time.load_zone(root.fs, "UTC")?
+    let summer = time.parse_iso("2026-07-01T12:00Z") ?? 0
+    let winter = time.parse_iso("2026-01-15T12:00Z") ?? 0
+    // 2080 is past the files' last listed change: the POSIX rule decides
+    let far = time.parse_iso("2080-07-01T12:00Z") ?? 0
+    for z in [madrid, ny, sydney, utc] {
+        out.print("{z.name}: {time.iso_in(summer, z)} {time.abbr_in(summer, z)} {time.is_dst_in(summer, z)} | {time.iso_in(winter, z)} {time.abbr_in(winter, z)} | {time.format_in(far, z, "%Y-%m-%d %H:%M %Z %z %%Z")}")
+    }
+    // the hour before and after Madrid's change on 2026-03-29 at 01:00 UTC
+    let change = time.parse_iso("2026-03-29T01:00Z") ?? 0
+    out.print("{time.offset_in(change - 1, madrid)} {time.offset_in(change, madrid)}")
+    // 02:30 is skipped when clocks go forward, and happens twice when they go back
+    out.print("{time.iso(time.from_parts_in(at(2026, 3, 29, 2, 30), madrid))} {time.iso(time.from_parts_in(at(2026, 10, 25, 2, 30), madrid))} {time.iso(time.from_parts_in(at(2026, 6, 1, 9, 0), madrid))}")
+    out.print("{time.parts_in(summer, sydney).hour} {time.offset_in(time.parse_iso("1950-07-01T00:00Z") ?? 0, ny)}")
+    out.print("{time.load_zone(root.fs, "../etc/passwd")}")
+    out.print("{time.load_zone(root.fs, "Europe/Nowhere").is_err()}")
+    out.print("{time.zone_from_tzif("x", "nope".to_bytes())}")
+    Ok(())
+}

@@ -1,0 +1,10 @@
+enum One {
+    Wrap(Int),
+}
+
+fn f(o: Option[Int], w: One, b: Bool) -> Int {
+    let Some(x) = o else { 1 }
+    0
+}
+
+fn main() {}

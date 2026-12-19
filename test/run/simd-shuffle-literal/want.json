@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "simd-shuffle-literal.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "lane 4 is out of range for a `Simd` of 4 lanes"
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "ffi-mut-bytes.lmn",
+  "grants": ["foreign=c"],
+  "args": [],
+  "stdout": "360 0\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,7 @@
+fn bump(mut self: Int) {
+    self = self + 1
+}
+fn main(root: Root) {
+    let mut k = 0
+    k.bump()
+}

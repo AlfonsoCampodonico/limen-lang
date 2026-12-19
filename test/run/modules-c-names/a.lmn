@@ -1,0 +1,3 @@
+pub fn b_c() -> Str {
+    "a.b_c"
+}

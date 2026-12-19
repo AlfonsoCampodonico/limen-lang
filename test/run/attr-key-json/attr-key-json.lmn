@@ -1,0 +1,10 @@
+use json
+
+struct M {
+    @key("resourceVersion") resource_version: Str,
+    name: Str,
+}
+
+fn main(root: Root) {
+    root.stdout.print(json.encode(M { resource_version: "7", name: "a" }))
+}

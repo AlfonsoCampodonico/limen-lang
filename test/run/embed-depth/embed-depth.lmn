@@ -1,0 +1,27 @@
+struct Deep {
+    n: Int,
+    d: Str,
+}
+
+fn which(self: Deep) -> Str { "deep" }
+
+struct Mid {
+    Deep,
+}
+
+struct Near {
+    n: Int,
+}
+
+fn which(self: Near) -> Str { "near" }
+
+// Near.n (depth 1) wins over Mid.Deep.n (depth 2); d is only at depth 2
+struct Top {
+    Near,
+    Mid,
+}
+
+fn main(root: Root) {
+    let t = Top { Near: Near { n: 1 }, Mid: Mid { Deep: Deep { n: 2, d: "x" } } }
+    root.stdout.print("{t.n} {t.d} {t.Mid.n} {t.which()} {t.Mid.which()}")
+}

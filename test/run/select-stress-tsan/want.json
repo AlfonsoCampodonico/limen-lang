@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "select-stress-tsan.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "499000\n3890\n",
+  "stderr": "",
+  "exit": 0
+}

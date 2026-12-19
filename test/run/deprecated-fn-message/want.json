@@ -1,0 +1,9 @@
+{
+  "kind": "says",
+  "file": "deprecated-fn-message.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["lib"],
+  "code": "W0003",
+  "says": "`load` is deprecated: use load_all"
+}

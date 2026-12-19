@@ -1,0 +1,15 @@
+foreign "c" {
+    fn malloc(n: Int) -> Handle
+    fn free(p: Handle)
+    fn snprintf(buf: Handle, size: Int, format: Str, ..., n: Int32, x: Float, s: Str, on: Bool) -> Int32
+    fn format_int(buf: Handle, size: Int, format: Str, ..., n: Int) -> Int32 = "snprintf"
+    fn format8(buf: Handle, size: Int, format: Str, ..., a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int) -> Int32 = "snprintf"
+    fn format_floats(buf: Handle, size: Int, format: Str, ..., a: Float, b: Float, c: Float, d: Float, e: Float, f: Float, g: Float, h: Float) -> Int32 = "snprintf"
+    fn format_none(buf: Handle, size: Int, format: Str, ...) -> Int32 = "snprintf"
+}
+
+fn main(root: Root) {
+    let f = root.foreign
+    let buf = malloc(f, 16)
+    snprintf(f, buf, 16, "%d", 5000000000, 1.0, "", false);
+}

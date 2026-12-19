@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "socket-denied.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "true true\nDenied(\"listen: 127.0.0.1:9 is not granted\")\nDenied(\"net: 127.0.0.1:9 is not granted\")\n",
+  "stderr": "",
+  "exit": 0
+}

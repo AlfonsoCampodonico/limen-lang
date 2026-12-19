@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "group-until-recv.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "asked once\ncleaned up\nclosed [Some(1), None]\nalready [None, None]\nvalue [None, Some(6)] Some(\"kept\")\nready [None]\nmeet [Some(8), None]\n[Some(10)] Some(\"still here\")\n[\"0[None]\", \"1[None]\", \"2[None]\", \"recv\"]\nnested [] [Some(1)]\npanic Err(\"boom\") None\n",
+  "stderr": "",
+  "exit": 0
+}

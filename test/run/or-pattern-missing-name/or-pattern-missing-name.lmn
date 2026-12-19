@@ -1,0 +1,8 @@
+enum E { A(Int), B(Int), C }
+fn f(e: E) -> Int {
+    match e {
+        A(x) | C => x,
+        B(_) => 0,
+    }
+}
+fn main() {}

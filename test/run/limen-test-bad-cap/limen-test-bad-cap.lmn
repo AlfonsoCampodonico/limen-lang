@@ -1,0 +1,3 @@
+test "x" (n: Net) {}
+test "y" (a: Fs, b: Fs) {}
+test "z" (c: Clock, d: Int) {}

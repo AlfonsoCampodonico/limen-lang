@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "mut-piped-not-place.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0213",
+  "says": "call `bump(mut x)`"
+}

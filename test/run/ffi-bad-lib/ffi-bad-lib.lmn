@@ -1,0 +1,5 @@
+foreign "-lfoo" {
+    fn f()
+}
+
+fn main() {}

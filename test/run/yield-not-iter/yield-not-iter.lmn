@@ -1,0 +1,6 @@
+fn f() -> Int {
+    yield 1
+    2
+}
+
+fn main() {}

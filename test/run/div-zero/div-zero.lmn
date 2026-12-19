@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let z = 0
+    out.print("{1 / z}")
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "defer-cannot-leave.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0115", "E0115", "E0115"]
+}

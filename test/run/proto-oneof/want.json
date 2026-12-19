@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "proto-oneof.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "bytes([10, 1, 97, 24, 4, 42, 0])\nOk(Person { name: \"a\", contact: Some(Email(\"\")), age: 4, pick: None })\nbytes([10, 1, 97, 16, 3, 24, 4, 72, 0])\nOk(Person { name: \"a\", contact: Some(Phone(-2)), age: 4, pick: Some(One(0)) })\nbytes([10, 1, 97, 58, 3, 10, 1, 115, 64, 0])\nOk(Person { name: \"a\", contact: Some(Home(Addr { street: \"s\" })), age: 0, pick: Some(Two(false)) })\nbytes([])\nOk(Person { name: \"\", contact: None, age: 0, pick: None })\nOk(Person { name: \"\", contact: Some(Phone(-2)), age: 0, pick: None })\nOk(Person { name: \"\", contact: Some(Email(\"x\")), age: 0, pick: None })\n",
+  "stderr": "",
+  "exit": 0
+}

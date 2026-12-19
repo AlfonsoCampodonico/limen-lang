@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "hoist-list-declared-in-loop.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "3\n",
+  "stderr": "",
+  "exit": 0
+}

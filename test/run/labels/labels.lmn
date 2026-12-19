@@ -1,0 +1,25 @@
+fn main(root: Root) {
+    let out = root.stdout
+    outer: for i in 0..<4 {
+        for j in 0..<4 {
+            if j == 2 { continue outer }
+            if i == 3 { break outer }
+            out.print("{i} {j}")
+        }
+        out.print("never")
+    }
+    let mut n = 0
+    rows: while n < 10 {
+        n = n + 1
+        defer out.print("leave {n}")
+        cols: for k in [1, 2, 3] {
+            for m in [1, 2] {
+                if k == 2 { continue cols }
+                if n == 2 { continue rows }
+                if n == 3 { break rows }
+                out.print("{n} {k} {m}")
+            }
+        }
+    }
+    out.print("done {n}")
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "embed-depth.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "1 x 2 near deep\n",
+  "stderr": "",
+  "exit": 0
+}

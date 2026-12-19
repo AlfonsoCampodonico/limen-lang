@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "trailing-in-while.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0003"]
+}

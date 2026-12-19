@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let a = [1.5].distinct()
+}
