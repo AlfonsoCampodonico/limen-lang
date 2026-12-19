@@ -1,0 +1,202 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "doc-mut",
+      "run": [
+        "limen",
+        "doc",
+        "m.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "fn bump(mut n: Int)"
+      ]
+    },
+    {
+      "name": "doc-mut-every",
+      "run": [
+        "limen",
+        "doc",
+        "m.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "fn write(mut self, s: Str)",
+        "fn count(self, mut n: Int) -> Int",
+        "fn apply(f: fn(mut Int), mut k: Int)",
+        "fn frexp(x: Float, mut exp: Int32) -> Float"
+      ],
+      "cwd": "every"
+    },
+    {
+      "name": "doc-deprecated",
+      "run": [
+        "limen",
+        "doc",
+        "d.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "@deprecated(\"use g\")\npub fn f()",
+        "x: Int @key(\"k\")",
+        "y: Int @key(\"why\")",
+        "A @deprecated(\"use B\")"
+      ]
+    },
+    {
+      "name": "doc-comment-above-attr",
+      "run": [
+        "limen",
+        "doc",
+        "da.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "Loads it."
+      ]
+    },
+    {
+      "name": "doc-markdown",
+      "run": [
+        "limen",
+        "doc",
+        "geom.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "# Module `geom`\n\nGeometry helpers.\n\nSecond paragraph.\n",
+        "### struct `Point`\n\n```limen\npub struct Point {\n    pub x: Float,\n    pub y: Float,\n}\n```\n\nA point.\n\n- `x`: Distance from the left.\n",
+        "#### Methods\n\n```limen\npub fn norm(self: Point) -> Float\n```\n\nHow far from the origin.\n",
+        "- `Circle`: A round one.\n",
+        "Things with an area.\n\n- `area`: The area, in square units.\n",
+        "## Methods on `Str`\n\n```limen\npub fn loud(self: Str) -> Str\n```\n\nShouts.\n",
+        "pub fn pick[T: Area](xs: List[T], i: Int) -> T\n"
+      ],
+      "stdout_lacks": [
+        "hidden",
+        "not a doc"
+      ]
+    },
+    {
+      "name": "doc-all",
+      "run": [
+        "limen",
+        "doc",
+        "geom.lmn",
+        "--all"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "fn hidden() -> Int\n```\n\nPrivate.\n"
+      ]
+    },
+    {
+      "name": "doc-private-fields",
+      "run": [
+        "limen",
+        "doc",
+        "q.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "pub struct Q {\n    pub n: Int,\n    // private fields\n    ..\n}\n",
+        "pub struct H {\n    // private fields\n}\n",
+        "pub enum L {\n    A,\n    ..\n}\n"
+      ],
+      "stdout_lacks": [
+        "Where it is"
+      ]
+    },
+    {
+      "name": "doc-private-fields-all",
+      "run": [
+        "limen",
+        "doc",
+        "q.lmn",
+        "--all"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "pub struct Q {\n    pub n: Int,\n    at: Int,\n    ..\n}\n"
+      ]
+    },
+    {
+      "name": "doc-html",
+      "run": [
+        "limen",
+        "doc",
+        "geom.lmn",
+        "--html"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "<!doctype html>",
+        "<p>How far from the origin.</p>",
+        "<h2>Methods on Str</h2>",
+        "id=\"geom-Point\"",
+        "<span class=\"f\">pick</span>[<span class=\"t\">T</span>: <span class=\"t\">Area</span>](xs: <span class=\"t\">List</span>[<span class=\"t\">T</span>], i: <span class=\"t\">Int</span>) -&gt; <span class=\"t\">T</span>",
+        "<p>Geometry helpers.</p>\n<p>Second paragraph.</p>",
+        "--code-bg:",
+        "prefers-color-scheme: dark",
+        "class=\"brand-mark\"><svg viewBox",
+        "<th scope=\"row\">x</th>"
+      ],
+      "stdout_lacks": [
+        "src=\"http",
+        "href=\"http",
+        "url(",
+        "@import",
+        "<script"
+      ]
+    },
+    {
+      "write": {
+        "hl.lmn": "pub fn get(net: Net, url: Str) -> Result[Str, IoError] { Ok(\"\") } // \"x\" < 1\n"
+      }
+    },
+    {
+      "name": "doc-html-highlight",
+      "run": [
+        "limen",
+        "doc",
+        "hl.lmn",
+        "--html"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "<span class=\"k\">pub</span> <span class=\"k\">fn</span> <span class=\"f\">get</span>(net: <span class=\"cap\">Net</span>, url: <span class=\"t\">Str</span>) -&gt; <span class=\"t\">Result</span>[<span class=\"t\">Str</span>, <span class=\"t\">IoError</span>]"
+      ]
+    },
+    {
+      "name": "doc-std",
+      "run": [
+        "limen",
+        "doc",
+        "--std"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "pub fn sort_by[T]"
+      ]
+    },
+    {
+      "write": {
+        "beside/json/.keep": ""
+      }
+    },
+    {
+      "name": "doc-std-beside-a-directory",
+      "run": [
+        "limen",
+        "doc",
+        "json"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "# Module `json`"
+      ],
+      "cwd": "beside"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+pub interface Sink {
+    fn write(mut self, s: Str)
+    fn count(self, mut n: Int) -> Int
+}
+
+pub fn apply(f: fn(mut Int), mut k: Int) {
+    f(mut k)
+}
+
+foreign "c" {
+    pub fn frexp(x: Float, mut exp: Int32) -> Float
+}

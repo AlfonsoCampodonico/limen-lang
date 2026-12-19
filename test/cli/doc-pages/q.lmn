@@ -1,0 +1,15 @@
+pub struct Q {
+    pub n: Int,
+    // Where it is.
+    at: Int,
+    ..
+}
+
+pub struct H {
+    at: Int,
+}
+
+pub enum L {
+    A,
+    ..
+}

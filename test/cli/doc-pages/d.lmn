@@ -1,0 +1,12 @@
+@deprecated("use g")
+pub fn f() {}
+
+pub struct S {
+    @key("k") pub x: Int,
+    pub y: Int @key("why"),
+}
+
+pub enum E {
+    @deprecated("use B") A,
+    B,
+}

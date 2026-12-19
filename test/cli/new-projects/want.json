@@ -1,0 +1,150 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "new-hello",
+      "run": [
+        "limen",
+        "new",
+        "hello"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "new-hello-test",
+      "run": [
+        "limen",
+        "test",
+        "hello/main.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "1 test, 0 failed"
+      ]
+    },
+    {
+      "name": "new-hello-test-native",
+      "run": [
+        "limen",
+        "test",
+        "--native",
+        "hello/main.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "1 test, 0 failed"
+      ]
+    },
+    {
+      "name": "new-hello-fmt",
+      "run": [
+        "limen",
+        "fmt",
+        "--check",
+        "hello/main.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "new-demo-site",
+      "run": [
+        "limen",
+        "new",
+        "demo-site",
+        "--web"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "new-demo-site-test",
+      "run": [
+        "limen",
+        "test",
+        "demo-site/main.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "3 tests, 0 failed"
+      ]
+    },
+    {
+      "name": "new-demo-site-test-native",
+      "run": [
+        "limen",
+        "test",
+        "--native",
+        "demo-site/main.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "3 tests, 0 failed"
+      ]
+    },
+    {
+      "name": "new-demo-site-fmt",
+      "run": [
+        "limen",
+        "fmt",
+        "--check",
+        "demo-site/main.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "new-web-files",
+      "run": [
+        "sh",
+        "-c",
+        "cat demo-site/limen.toml demo-site/pages/layout.html demo-site/assets/style.css && test -f demo-site/assets/fonts/JetBrainsMono-Regular.woff2 && echo FONT"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "name = \"demo-site\"",
+        "<title>$title \u00b7 demo-site</title>",
+        "url(\"/assets/fonts/Inter.woff2\")",
+        "--code-bg:",
+        "FONT"
+      ]
+    },
+    {
+      "name": "new-web-fetches-nothing",
+      "run": [
+        "cat",
+        "demo-site/pages/layout.html",
+        "demo-site/pages/index.html",
+        "demo-site/assets/style.css"
+      ],
+      "exit": 0,
+      "stdout_lacks": [
+        "src=\"http",
+        "url(http",
+        "@import"
+      ]
+    },
+    {
+      "name": "new-not-empty",
+      "run": [
+        "limen",
+        "new",
+        "demo-site",
+        "--web"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "is not empty"
+      ]
+    },
+    {
+      "name": "new-bad-name",
+      "run": [
+        "limen",
+        "new",
+        "no spaces"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "a project's name is"
+      ]
+    }
+  ]
+}
