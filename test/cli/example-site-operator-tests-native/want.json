@@ -1,0 +1,17 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "run": [
+        "limen",
+        "test",
+        "--native",
+        "@TEST@/../examples/site_operator.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "25 tests, 0 failed"
+      ]
+    }
+  ]
+}

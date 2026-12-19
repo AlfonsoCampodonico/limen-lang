@@ -1,0 +1,7 @@
+use stopper
+
+fn main(root: Root) {
+    let (fs, off) = root.fs.revocable()
+    stopper.stop(off)
+    root.stdout.print("{off.is_revoked()}")
+}

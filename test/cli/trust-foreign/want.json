@@ -1,0 +1,263 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "write": {
+        "capp/limen.toml": "[package]\nname = \"capp\"\n\n[dependencies]\ncdep = { path = \"../cdep\" }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "capp/main.lmn"
+      ],
+      "codes": [
+        "E0320",
+        "E0320"
+      ],
+      "name": "trust-required",
+      "diags_say": [
+        "[trust]"
+      ]
+    },
+    {
+      "write": {
+        "capp/limen.toml": "[package]\nname = \"capp\"\n\n[dependencies]\ncdep = { path = \"../cdep\", caps = [\"foreign\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "capp/main.lmn"
+      ],
+      "codes": [
+        "E0321"
+      ],
+      "name": "trust-not-caps"
+    },
+    {
+      "write": {
+        "capp/limen.toml": "[package]\nname = \"capp\"\n\n[dependencies]\ncdep = { path = \"../cdep\" }\n\n[trust]\nforeign = [\"other\"]\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "capp/main.lmn"
+      ],
+      "codes": [
+        "E0321"
+      ],
+      "name": "trust-unknown"
+    },
+    {
+      "write": {
+        "capp/limen.toml": "[package]\nname = \"capp\"\n\n[dependencies]\ncdep = { path = \"../cdep\" }\n\n[trust]\nforeign = [\"cdep\"]\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "capp/main.lmn"
+      ],
+      "codes": [],
+      "name": "trust-check-no-lock"
+    },
+    {
+      "name": "trust-check-no-lock/file",
+      "run": [
+        "test",
+        "!",
+        "-e",
+        "capp/limen.lock"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "trust-granted",
+      "run": [
+        "limen",
+        "build",
+        "capp/main.lmn",
+        "-o",
+        "capp/app"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "trust-locked",
+      "run": [
+        "cat",
+        "capp/limen.lock"
+      ],
+      "stdout_has": [
+        "foreign cdep c\n"
+      ]
+    },
+    {
+      "name": "trust-stable",
+      "run": [
+        "limen",
+        "build",
+        "capp/main.lmn",
+        "-o",
+        "capp/app"
+      ],
+      "exit": 0
+    },
+    {
+      "write": {
+        "cdep/cdep.lmn": "foreign \"c\" {\n    fn getpid() -> Int32\n}\n\nforeign \"z\" {\n    fn zlibVersion() -> Int32\n}\n\npub fn pid(f: Foreign) -> Int {\n    getpid(f).to_int()\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "capp/main.lmn"
+      ],
+      "codes": [
+        "E0324"
+      ],
+      "name": "trust-lock-changed",
+      "diags_say": [
+        "`z`"
+      ]
+    },
+    {
+      "write": {
+        "capp/limen.lock": "# reviewed\n"
+      }
+    },
+    {
+      "name": "trust-relock",
+      "run": [
+        "limen",
+        "build",
+        "capp/main.lmn",
+        "-o",
+        "capp/app"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "trust-relock/file",
+      "run": [
+        "cat",
+        "capp/limen.lock"
+      ],
+      "stdout_has": [
+        "foreign cdep c,z\n"
+      ]
+    },
+    {
+      "write": {
+        "cdep/cdep.lmn": "foreign \"c\" {\n    fn getpid() -> Int32\n}\n\npub fn pid(f: Foreign) -> Int {\n    getpid(f).to_int()\n}\n"
+      }
+    },
+    {
+      "remove": [
+        "capp/limen.lock"
+      ]
+    },
+    {
+      "write": {
+        "capp/limen.toml": "[package]\nname = \"capp\"\n\n[dependencies]\ncdep = { path = \"../cdep\", caps = [\"foreign=c\"] }\n\n[trust]\nforeign = [\"cdep\"]\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "capp/main.lmn"
+      ],
+      "codes": [],
+      "name": "trust-foreign-libs"
+    },
+    {
+      "write": {
+        "capp/limen.toml": "[package]\nname = \"capp\"\n\n[dependencies]\ncdep = { path = \"../cdep\", caps = [\"foreign=z,c\"] }\n\n[trust]\nforeign = [\"cdep\"]\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "capp/main.lmn"
+      ],
+      "codes": [],
+      "name": "trust-foreign-libs-list"
+    },
+    {
+      "write": {
+        "capp/limen.toml": "[package]\nname = \"capp\"\n\n[dependencies]\ncdep = { path = \"../cdep\", caps = [\"foreign=z\"] }\n\n[trust]\nforeign = [\"cdep\"]\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "capp/main.lmn"
+      ],
+      "codes": [
+        "E0320",
+        "E0320"
+      ],
+      "name": "trust-foreign-libs-refused",
+      "diags_say": [
+        "calls C library `c`"
+      ]
+    },
+    {
+      "write": {
+        "capp/limen.toml": "[package]\nname = \"capp\"\n\n[dependencies]\ncdep = { path = \"../cdep\", caps = [\"foreign=\"] }\n\n[trust]\nforeign = [\"cdep\"]\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "capp/main.lmn"
+      ],
+      "codes": [
+        "E0321"
+      ],
+      "name": "trust-foreign-libs-empty"
+    },
+    {
+      "write": {
+        "cdep/cdep.lmn": "foreign \"c\" {\n    fn getpid() -> Int32\n}\n\npub fn pid(f: Foreign) -> Int {\n    getpid(f).to_int()\n}\n\npub fn twice(f: Foreign) -> Int {\n    pid(f) * 2\n}\n"
+      }
+    },
+    {
+      "write": {
+        "capp/limen.toml": "[package]\nname = \"capp\"\n\n[dependencies]\ncdep = { path = \"../cdep\", caps = [\"foreign=z\"] }\n\n[trust]\nforeign = [\"cdep\"]\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "capp/main.lmn"
+      ],
+      "name": "trust-foreign-libs-reach",
+      "diags_say": [
+        "`cdep.twice` reaches `c`"
+      ]
+    }
+  ]
+}

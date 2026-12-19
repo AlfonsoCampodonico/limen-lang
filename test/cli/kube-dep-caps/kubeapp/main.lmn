@@ -1,0 +1,15 @@
+use kube
+use kubeops
+use kubeexec
+
+fn main(root: Root) {
+    let mut k = kube.proxy(root.net, "http://127.0.0.1:8001")
+    root.stdout.print(kubeops.ping(mut k))
+    match kube.from_config_exec(root.fs, "config", "", root.net, root.exec, root.clock) {
+        Ok(e) => {
+            let mut x = e
+            root.stdout.print(kubeexec.ping(mut x))
+        },
+        Err(_) => (),
+    }
+}

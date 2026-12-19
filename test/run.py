@@ -12,7 +12,26 @@ uses beside it, and want.json, what it must give:
                   `stderr_prefix`
           tsan    as out, under ThreadSanitizer (with --tsan only)
           same    `limen eval` and the native build print the same
+          steps   commands run one after another (below)
   grants, args, seed, stdin_cmd, env   how the program runs
+
+A `steps` case (test/cli/, written by hand, where test/run is exported) is
+a directory of files and a list of steps, each one of:
+
+  {"run": ["limen", ARGS...], "cwd": DIR, "env": {...}, "stdin_cmd": SH,
+   then any of: "exit", "stdout", "stderr" (exact), "stdout_has",
+   "stdout_lacks", "stderr_has", "stderr_lacks" (lists of substrings),
+   "codes" (the codes of the `--json` diagnostics on stdout, in order),
+   "diags_say" (substrings, each in some diagnostic's message or notes),
+   "json" (a list of [PATH, VALUE], PATH dotted, with list indexes)}
+  {"write": {PATH: TEXT, ...}}   {"remove": [PATH, ...]}
+  {"fix": FILE, "cwd": DIR, "codes_after": [...]}   apply the fixes
+      `limen check --json FILE` offers, then check again
+
+A command, and a shell command a step runs, finds this `limen` first on
+the PATH. A step may have a "name", used when it fails; "only" (a platform, as
+sys.platform starts: "linux", "darwin") and "when" (a shell command run in
+the case directory, which must succeed) skip it elsewhere.
 
 What the test set up is in the case directory too (files a module embeds,
 and fixture/, the directory an fs grant names). Each case runs in a fresh
@@ -91,6 +110,12 @@ class Runner:
         for var in ("LIBRARY_PATH", "LD_LIBRARY_PATH"):
             self.env[var] = lib + (":" + self.env[var] if self.env.get(var) else "")
         self.env.setdefault("LIMEN_CACHE", os.path.join(tmp, "cache"))
+        # steps run shell commands that say `limen`: this one
+        bindir = os.path.join(tmp, "bin")
+        os.makedirs(bindir)
+        target = shutil.which(opts.limen) or opts.limen
+        os.symlink(os.path.abspath(target), os.path.join(bindir, "limen"))
+        self.steps_env = dict(self.env, PATH=bindir + os.pathsep + self.env.get("PATH", ""))
         self.native_env = dict(self.env)
         if opts.asan:
             self.native_env["CC"] = cc_wrapper(tmp, ["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
@@ -156,6 +181,9 @@ class Runner:
             return None
         return code, out, err
 
+    def steps(self, case, want):
+        return steps_of(self, case, want)
+
     def case(self, src):
         """The problems with one case, as strings (none: it passed)."""
         case = os.path.join(self.tmp, "cases", os.path.basename(src))
@@ -185,6 +213,8 @@ class Runner:
             want = json.loads(f.read().decode("utf-8", "surrogateescape"))
         kind = want["kind"]
         problems = []
+        if kind == "steps":
+            return self.steps(case, want)
         if kind in ("errs", "says"):
             ds, problem = self.diagnostics(case, want)
             if problem:
@@ -246,6 +276,131 @@ class Runner:
         return problems
 
 
+def json_at(v, path):
+    for k in path.split(".") if path else []:
+        if isinstance(v, list):
+            v = v[int(k)]
+        else:
+            v = v[k]
+    return v
+
+
+def steps_of(runner, case, want):
+    problems = []
+    for i, st in enumerate(want["steps"], 1):
+        label = st.get("name", "step %d" % i)
+        if "only" in st and not sys.platform.startswith(st["only"]):
+            continue
+        if "when" in st and subprocess.run(["sh", "-c", st["when"]], cwd=case, capture_output=True).returncode != 0:
+            continue
+        if "write" in st:
+            for path, text in st["write"].items():
+                full = os.path.join(case, path)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w") as f:
+                    f.write(text)
+            continue
+        if "remove" in st:
+            for path in st["remove"]:
+                full = os.path.join(case, path)
+                if os.path.isdir(full) and not os.path.islink(full):
+                    shutil.rmtree(full)
+                elif os.path.lexists(full):
+                    os.remove(full)
+            continue
+        cwd = os.path.join(case, st.get("cwd", "."))
+        env = dict(runner.steps_env, **st.get("env", {}))
+        if "fix" in st:
+            before = fixes_applied(runner, cwd, env, st["fix"])
+            if before is None:
+                problems.append("%s: `limen check --json %s` gave no JSON" % (label, st["fix"]))
+                continue
+            if not before:
+                problems.append("%s: no fix offered" % label)
+                continue
+            code, out, err = runner.sh([runner.limen, "check", "--json", st["fix"]], cwd, env)
+            got = codes_of(out)
+            if got != st.get("codes_after", []):
+                problems.append("%s: after the fixes, codes %s, want %s" % (label, got, st.get("codes_after", [])))
+            continue
+        argv = [runner.limen if a == "limen" and n == 0 else a for n, a in enumerate(st["run"])]
+        code, out, err = runner.sh(argv, cwd, env, st.get("stdin_cmd"))
+        label += " (%s)" % " ".join(st["run"])
+        def bad(m):
+            problems.append("%s: %s\n      stdout %r\n      stderr %r" % (label, m, out[:600], err[:600]))
+        if "exit" in st and code != st["exit"]:
+            bad("exit %d, want %d" % (code, st["exit"]))
+        for stream, text in (("stdout", out), ("stderr", err)):
+            if stream in st and text != st[stream]:
+                bad("%s differs: %s" % (stream, first_line_diff(text, st[stream])))
+            for h in st.get(stream + "_has", []):
+                if h not in text:
+                    bad("%s lacks %r" % (stream, h))
+            for h in st.get(stream + "_lacks", []):
+                if h in text:
+                    bad("%s has %r" % (stream, h))
+        if "codes" in st and codes_of(out) != st["codes"]:
+            bad("codes %s, want %s" % (codes_of(out), st["codes"]))
+        if "diags_say" in st:
+            try:
+                texts = ["\n".join([d["message"]] + d["notes"]) for d in json.loads(out)["diagnostics"]]
+            except (ValueError, KeyError, TypeError):
+                texts = []
+            for h in st["diags_say"]:
+                if not any(h in t for t in texts):
+                    bad("no diagnostic says %r" % h)
+        if "json" in st:
+            try:
+                j = json.loads(out)
+            except ValueError:
+                bad("stdout is not JSON")
+                continue
+            for path, value in st["json"]:
+                try:
+                    got = json_at(j, path)
+                except (KeyError, IndexError, ValueError, TypeError):
+                    bad("no %s in the JSON" % path)
+                    continue
+                if got != value:
+                    bad("%s is %s, want %s" % (path, json.dumps(got)[:300], json.dumps(value)[:300]))
+    return problems
+
+
+def codes_of(out):
+    try:
+        return [d["code"] for d in json.loads(out)["diagnostics"]]
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def fixes_applied(runner, cwd, env, file):
+    """Apply the fixes `check --json` offers in file; the edits made, or
+    None with no JSON."""
+    code, out, err = runner.sh([runner.limen, "check", "--json", file], cwd, env)
+    try:
+        ds = json.loads(out)["diagnostics"]
+    except (ValueError, KeyError):
+        return None
+    edits = [e for d in ds if d.get("fix") for e in d["fix"]["edits"] if os.path.basename(e["span"]["file"]) == os.path.basename(file)]
+    path = os.path.join(cwd, file)
+    with open(path, "rb") as f:
+        b = f.read()
+    for e in sorted(edits, key=lambda e: -e["span"]["start"]["offset"]):
+        lo, hi = e["span"]["start"]["offset"], e["span"]["end"]["offset"]
+        b = b[:lo] + e["replacement"].encode() + b[hi:]
+    with open(path, "wb") as f:
+        f.write(b)
+    return edits
+
+
+def first_line_diff(got, want):
+    lg, lw = got.split("\n"), want.split("\n")
+    for n, (x, y) in enumerate(zip(lg, lw), 1):
+        if x != y:
+            return "line %d: %r, want %r" % (n, x, y)
+    return "%d lines, want %d" % (len(lg), len(lw))
+
+
 def with_env(env, want):
     """env, with the variables the test had set for the program."""
     return dict(env, **want.get("env", {})) if want.get("env") else env
@@ -272,14 +427,21 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("prefixes", nargs="*", help="only the cases whose names start with one of these")
     ap.add_argument("--limen", default=shutil.which("limen") or "limen")
-    ap.add_argument("--dir", default=os.path.join(HERE, "run"))
+    ap.add_argument("--dir", action="append", help="a directory of cases (default: test/run and test/cli)")
     ap.add_argument("--asan", action="store_true", help="build with AddressSanitizer and UBSan")
     ap.add_argument("--tsan", action="store_true", help="also run the ThreadSanitizer cases")
     ap.add_argument("--no-eval", action="store_true", help="skip limen eval")
     ap.add_argument("-j", type=int, default=os.cpu_count() or 4)
     opts = ap.parse_args()
     opts.limen = os.path.abspath(opts.limen) if os.sep in opts.limen else opts.limen
-    names = sorted(n for n in os.listdir(opts.dir) if os.path.isfile(os.path.join(opts.dir, n, "want.json")))
+    dirs = opts.dir or [os.path.join(HERE, "run"), os.path.join(HERE, "cli")]
+    where = {}
+    for d in dirs:
+        if os.path.isdir(d):
+            for n in os.listdir(d):
+                if os.path.isfile(os.path.join(d, n, "want.json")):
+                    where[n] = os.path.join(d, n)
+    names = sorted(where)
     if opts.prefixes:
         names = [n for n in names if any(n.startswith(p) for p in opts.prefixes)]
     skipped = [n for n in names if n.split("~")[0] in NEEDS_SETUP]
@@ -289,7 +451,7 @@ def main():
         runner = Runner(opts, tmp)
         failed = 0
         with concurrent.futures.ThreadPoolExecutor(opts.j) as pool:
-            futures = {pool.submit(runner.case, os.path.join(opts.dir, n)): n for n in names}
+            futures = {pool.submit(runner.case, where[n]): n for n in names}
             for fut in concurrent.futures.as_completed(futures):
                 n = futures[fut]
                 try:

@@ -1,0 +1,7 @@
+foreign "c" {
+    fn getpid() -> Int32
+}
+
+pub fn pid(f: Foreign) -> Int {
+    getpid(f).to_int()
+}

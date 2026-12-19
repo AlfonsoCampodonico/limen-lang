@@ -1,0 +1,8 @@
+use kube
+
+pub fn ping(mut k: kube.ExecClient) -> Str {
+    match k.get("/version") {
+        Ok((code, _)) => "{code}",
+        Err(e) => "{e}",
+    }
+}

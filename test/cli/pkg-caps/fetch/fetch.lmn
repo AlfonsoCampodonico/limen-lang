@@ -1,0 +1,8 @@
+use util
+
+pub fn get(net: Net, u: Str) -> Str {
+    match net.get(u) {
+        Ok(r) => util.first(r.body),
+        Err(_) => "none",
+    }
+}

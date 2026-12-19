@@ -1,0 +1,5 @@
+use cdep
+
+fn main(root: Root) {
+    root.stdout.print("{cdep.pid(root.foreign) > 0}")
+}

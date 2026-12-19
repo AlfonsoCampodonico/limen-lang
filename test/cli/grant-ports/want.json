@@ -1,0 +1,1792 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "main"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "grant-port-refused-native-net '-1'",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "net=127.0.0.1:-1"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-net '-1'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=127.0.0.1:-1"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-native-net '0x1bb'",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "net=127.0.0.1:0x1bb"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-net '0x1bb'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=127.0.0.1:0x1bb"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-native-net '0b1'",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "net=127.0.0.1:0b1"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-net '0b1'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=127.0.0.1:0b1"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-native-net '0o7'",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "net=127.0.0.1:0o7"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-net '0o7'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=127.0.0.1:0o7"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-native-net '1_000'",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "net=127.0.0.1:1_000"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-net '1_000'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=127.0.0.1:1_000"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-native-net ' 443'",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "net=127.0.0.1: 443"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-net ' 443'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=127.0.0.1: 443"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-native-net '+443'",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "net=127.0.0.1:+443"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-net '+443'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=127.0.0.1:+443"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-native-net '65536'",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "net=127.0.0.1:65536"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-net '65536'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=127.0.0.1:65536"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-native-net '100000'",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "net=127.0.0.1:100000"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-net '100000'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=127.0.0.1:100000"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-native-net ''",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "net=127.0.0.1:"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-net ''",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=127.0.0.1:"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-native-net '443 '",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "net=127.0.0.1:443 "
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-net '443 '",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=127.0.0.1:443 "
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-accepted-net=127.0.0.1:0",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=127.0.0.1:0"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-net=127.0.0.1:0",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=127.0.0.1:0"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-net=127.0.0.1:443",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=127.0.0.1:443"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-net=127.0.0.1:443",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=127.0.0.1:443"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-net=127.0.0.1:65535",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=127.0.0.1:65535"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-net=127.0.0.1:65535",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=127.0.0.1:65535"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-net=127.0.0.1",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=127.0.0.1"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-net=127.0.0.1",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=127.0.0.1"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-net=[::1]:443",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=[::1]:443"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-net=[::1]:443",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=[::1]:443"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-net=[::1]",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=[::1]"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-net=[::1]",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=[::1]"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-net=fd00::abcd",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=fd00::abcd"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-net=fd00::abcd",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=fd00::abcd"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-net=*",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=*"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-net=*",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=*"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-net=127.0.0.1:53/udp",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=127.0.0.1:53/udp"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-net=127.0.0.1:53/udp",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=127.0.0.1:53/udp"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-net=[::1]:53/udp",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=[::1]:53/udp"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-net=[::1]:53/udp",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=[::1]:53/udp"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-net=[::1]/udp",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=[::1]/udp"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-net=[::1]/udp",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=[::1]/udp"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-net=*/udp",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=*/udp"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-net=*/udp",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=*/udp"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-refused-native-listen '-1'",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "listen=127.0.0.1:-1"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-listen '-1'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=127.0.0.1:-1"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-native-listen '0x1bb'",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "listen=127.0.0.1:0x1bb"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-listen '0x1bb'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=127.0.0.1:0x1bb"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-native-listen '0b1'",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "listen=127.0.0.1:0b1"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-listen '0b1'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=127.0.0.1:0b1"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-native-listen '0o7'",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "listen=127.0.0.1:0o7"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-listen '0o7'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=127.0.0.1:0o7"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-native-listen '1_000'",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "listen=127.0.0.1:1_000"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-listen '1_000'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=127.0.0.1:1_000"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-native-listen ' 443'",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "listen=127.0.0.1: 443"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-listen ' 443'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=127.0.0.1: 443"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-native-listen '+443'",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "listen=127.0.0.1:+443"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-listen '+443'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=127.0.0.1:+443"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-native-listen '65536'",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "listen=127.0.0.1:65536"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-listen '65536'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=127.0.0.1:65536"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-native-listen '100000'",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "listen=127.0.0.1:100000"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-listen '100000'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=127.0.0.1:100000"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-native-listen ''",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "listen=127.0.0.1:"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-listen ''",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=127.0.0.1:"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-native-listen '443 '",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "main.lmn",
+        "--grant",
+        "listen=127.0.0.1:443 "
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-refused-binary-listen '443 '",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=127.0.0.1:443 "
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-port-accepted-listen=127.0.0.1:0",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "listen=127.0.0.1:0"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-listen=127.0.0.1:0",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=127.0.0.1:0"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-listen=127.0.0.1:443",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "listen=127.0.0.1:443"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-listen=127.0.0.1:443",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=127.0.0.1:443"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-listen=127.0.0.1:65535",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "listen=127.0.0.1:65535"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-listen=127.0.0.1:65535",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=127.0.0.1:65535"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-listen=127.0.0.1",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "listen=127.0.0.1"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-listen=127.0.0.1",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=127.0.0.1"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-listen=[::1]:443",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "listen=[::1]:443"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-listen=[::1]:443",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=[::1]:443"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-listen=[::1]",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "listen=[::1]"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-listen=[::1]",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=[::1]"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-listen=fd00::abcd",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "listen=fd00::abcd"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-listen=fd00::abcd",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=fd00::abcd"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-listen=127.0.0.1:53/udp",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "listen=127.0.0.1:53/udp"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-listen=127.0.0.1:53/udp",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=127.0.0.1:53/udp"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-listen=[::1]:53/udp",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "listen=[::1]:53/udp"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-listen=[::1]:53/udp",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=[::1]:53/udp"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-listen=[::1]/udp",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "listen=[::1]/udp"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-listen=[::1]/udp",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=[::1]/udp"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-listen=*/udp",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "listen=*/udp"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-port-accepted-binary-listen=*/udp",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=*/udp"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-protocol-cli 'net=h/tcp'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=h/tcp"
+      ],
+      "stderr_has": [
+        "grant `h/tcp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ],
+      "when": "true"
+    },
+    {
+      "name": "grant-protocol-binary 'net=h/tcp'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=h/tcp"
+      ],
+      "stderr_has": [
+        "grant `h/tcp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"h/tcp\"\n"
+      }
+    },
+    {
+      "name": "grant-protocol-toml 'net=h/tcp'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "stderr_has": [
+        "grant `h/tcp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ]
+    },
+    {
+      "name": "grant-protocol-cli 'listen=h/tcp'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "listen=h/tcp"
+      ],
+      "stderr_has": [
+        "grant `h/tcp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ],
+      "when": "true"
+    },
+    {
+      "name": "grant-protocol-binary 'listen=h/tcp'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=h/tcp"
+      ],
+      "stderr_has": [
+        "grant `h/tcp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nlisten = \"h/tcp\"\n"
+      }
+    },
+    {
+      "name": "grant-protocol-toml 'listen=h/tcp'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "stderr_has": [
+        "grant `h/tcp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ]
+    },
+    {
+      "name": "grant-protocol-cli 'net=h:53/tcp'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=h:53/tcp"
+      ],
+      "stderr_has": [
+        "grant `h:53/tcp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ],
+      "when": "true"
+    },
+    {
+      "name": "grant-protocol-binary 'net=h:53/tcp'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=h:53/tcp"
+      ],
+      "stderr_has": [
+        "grant `h:53/tcp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"h:53/tcp\"\n"
+      }
+    },
+    {
+      "name": "grant-protocol-toml 'net=h:53/tcp'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "stderr_has": [
+        "grant `h:53/tcp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ]
+    },
+    {
+      "name": "grant-protocol-cli 'listen=h:53/tcp'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "listen=h:53/tcp"
+      ],
+      "stderr_has": [
+        "grant `h:53/tcp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ],
+      "when": "true"
+    },
+    {
+      "name": "grant-protocol-binary 'listen=h:53/tcp'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=h:53/tcp"
+      ],
+      "stderr_has": [
+        "grant `h:53/tcp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nlisten = \"h:53/tcp\"\n"
+      }
+    },
+    {
+      "name": "grant-protocol-toml 'listen=h:53/tcp'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "stderr_has": [
+        "grant `h:53/tcp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ]
+    },
+    {
+      "name": "grant-protocol-cli 'net=h:53/udp/udp'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=h:53/udp/udp"
+      ],
+      "stderr_has": [
+        "grant `h:53/udp/udp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ],
+      "when": "true"
+    },
+    {
+      "name": "grant-protocol-binary 'net=h:53/udp/udp'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=h:53/udp/udp"
+      ],
+      "stderr_has": [
+        "grant `h:53/udp/udp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"h:53/udp/udp\"\n"
+      }
+    },
+    {
+      "name": "grant-protocol-toml 'net=h:53/udp/udp'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "stderr_has": [
+        "grant `h:53/udp/udp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ]
+    },
+    {
+      "name": "grant-protocol-cli 'listen=h:53/udp/udp'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "listen=h:53/udp/udp"
+      ],
+      "stderr_has": [
+        "grant `h:53/udp/udp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ],
+      "when": "true"
+    },
+    {
+      "name": "grant-protocol-binary 'listen=h:53/udp/udp'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=h:53/udp/udp"
+      ],
+      "stderr_has": [
+        "grant `h:53/udp/udp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nlisten = \"h:53/udp/udp\"\n"
+      }
+    },
+    {
+      "name": "grant-protocol-toml 'listen=h:53/udp/udp'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "stderr_has": [
+        "grant `h:53/udp/udp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ]
+    },
+    {
+      "name": "grant-protocol-cli 'net=/udp'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=/udp"
+      ],
+      "stderr_has": [
+        "grant `/udp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ],
+      "when": "true"
+    },
+    {
+      "name": "grant-protocol-binary 'net=/udp'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=/udp"
+      ],
+      "stderr_has": [
+        "grant `/udp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"/udp\"\n"
+      }
+    },
+    {
+      "name": "grant-protocol-toml 'net=/udp'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "stderr_has": [
+        "grant `/udp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ]
+    },
+    {
+      "name": "grant-protocol-cli 'listen=/udp'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "listen=/udp"
+      ],
+      "stderr_has": [
+        "grant `/udp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ],
+      "when": "true"
+    },
+    {
+      "name": "grant-protocol-binary 'listen=/udp'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=/udp"
+      ],
+      "stderr_has": [
+        "grant `/udp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nlisten = \"/udp\"\n"
+      }
+    },
+    {
+      "name": "grant-protocol-toml 'listen=/udp'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "stderr_has": [
+        "grant `/udp`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ]
+    },
+    {
+      "name": "grant-protocol-cli 'net=https://h/'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=https://h/"
+      ],
+      "stderr_has": [
+        "grant `https://h/`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ],
+      "when": "true"
+    },
+    {
+      "name": "grant-protocol-binary 'net=https://h/'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=https://h/"
+      ],
+      "stderr_has": [
+        "grant `https://h/`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"https://h/\"\n"
+      }
+    },
+    {
+      "name": "grant-protocol-toml 'net=https://h/'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "stderr_has": [
+        "grant `https://h/`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ]
+    },
+    {
+      "name": "grant-protocol-cli 'listen=https://h/'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "listen=https://h/"
+      ],
+      "stderr_has": [
+        "grant `https://h/`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ],
+      "when": "true"
+    },
+    {
+      "name": "grant-protocol-binary 'listen=https://h/'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=https://h/"
+      ],
+      "stderr_has": [
+        "grant `https://h/`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nlisten = \"https://h/\"\n"
+      }
+    },
+    {
+      "name": "grant-protocol-toml 'listen=https://h/'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "stderr_has": [
+        "grant `https://h/`: write HOST, HOST:PORT or *, with /udp after it for UDP"
+      ]
+    },
+    {
+      "name": "grant-protocol-cli 'net=h:/udp'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=h:/udp"
+      ],
+      "stderr_has": [
+        "grant `h:/udp`: a port is a decimal number from 0 to 65535"
+      ],
+      "when": "true"
+    },
+    {
+      "name": "grant-protocol-binary 'net=h:/udp'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=h:/udp"
+      ],
+      "stderr_has": [
+        "grant `h:/udp`: a port is a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"h:/udp\"\n"
+      }
+    },
+    {
+      "name": "grant-protocol-toml 'net=h:/udp'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "stderr_has": [
+        "grant `h:/udp`: a port is a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-protocol-cli 'listen=h:/udp'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "listen=h:/udp"
+      ],
+      "stderr_has": [
+        "grant `h:/udp`: a port is a decimal number from 0 to 65535"
+      ],
+      "when": "true"
+    },
+    {
+      "name": "grant-protocol-binary 'listen=h:/udp'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=h:/udp"
+      ],
+      "stderr_has": [
+        "grant `h:/udp`: a port is a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nlisten = \"h:/udp\"\n"
+      }
+    },
+    {
+      "name": "grant-protocol-toml 'listen=h:/udp'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "stderr_has": [
+        "grant `h:/udp`: a port is a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-protocol-cli 'net=h:x/udp'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=h:x/udp"
+      ],
+      "stderr_has": [
+        "grant `h:x/udp`: a port is a decimal number from 0 to 65535"
+      ],
+      "when": "true"
+    },
+    {
+      "name": "grant-protocol-binary 'net=h:x/udp'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=h:x/udp"
+      ],
+      "stderr_has": [
+        "grant `h:x/udp`: a port is a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"h:x/udp\"\n"
+      }
+    },
+    {
+      "name": "grant-protocol-toml 'net=h:x/udp'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "stderr_has": [
+        "grant `h:x/udp`: a port is a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-protocol-cli 'listen=h:x/udp'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "listen=h:x/udp"
+      ],
+      "stderr_has": [
+        "grant `h:x/udp`: a port is a decimal number from 0 to 65535"
+      ],
+      "when": "true"
+    },
+    {
+      "name": "grant-protocol-binary 'listen=h:x/udp'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=h:x/udp"
+      ],
+      "stderr_has": [
+        "grant `h:x/udp`: a port is a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nlisten = \"h:x/udp\"\n"
+      }
+    },
+    {
+      "name": "grant-protocol-toml 'listen=h:x/udp'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "stderr_has": [
+        "grant `h:x/udp`: a port is a decimal number from 0 to 65535"
+      ]
+    }
+  ]
+}

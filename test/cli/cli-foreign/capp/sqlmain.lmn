@@ -1,0 +1,9 @@
+use sql
+
+foreign "c" {
+    fn getpid() -> Int32
+}
+
+fn main(root: Root) {
+    root.stdout.print("{sql.memory().is_ok()} {getpid(root.foreign) > 0}")
+}
