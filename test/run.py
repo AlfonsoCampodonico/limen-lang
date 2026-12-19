@@ -26,6 +26,12 @@ Natively, the leak check runs (LIMEN_LEAKCHECK=1) and must find nothing
 alive; --asan builds with AddressSanitizer and UBSan, as CI does.
 
   python3 test/run.py [--limen PATH] [--asan] [--tsan] [-j N] [PREFIX...]
+
+Until the OCaml suite is gone, test/run is written from it: after a change
+to test/test_limen.ml,
+  rm -rf test/run && LIMEN_SKIP_NATIVE=1 LIMEN_EXPORT_DIR=$PWD/test/run \
+    ./_build/default/test/test_limen.exe
+(from the repository's root; nothing runs while it exports).
 """
 
 import argparse
