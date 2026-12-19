@@ -1,0 +1,98 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "run": [
+        "limen",
+        "build",
+        "cached.lmn",
+        "-o",
+        "cached1"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0
+    },
+    {
+      "name": "one entry",
+      "run": [
+        "sh",
+        "-c",
+        "ls own-cache | grep -v '[.]' | grep -vx programs | wc -l | tr -d ' '"
+      ],
+      "stdout": "1\n"
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "cached.lmn",
+        "-o",
+        "cached2"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0
+    },
+    {
+      "name": "still one entry, the same binary",
+      "run": [
+        "sh",
+        "-c",
+        "ls own-cache | grep -v '[.]' | grep -vx programs | wc -l | tr -d ' ' && cmp cached1 cached2 && ./cached2"
+      ],
+      "stdout": "1\ncached\n"
+    },
+    {
+      "write": {
+        "cached.lmn": "fn main(root: Root) {\n    root.stdout.print(\"changed\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "cached.lmn",
+        "-o",
+        "cached3"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0
+    },
+    {
+      "name": "two entries, the runtime's object and one piece",
+      "run": [
+        "sh",
+        "-c",
+        "ls own-cache | grep -v '[.]' | grep -vx programs | wc -l | tr -d ' ' && ls own-cache | grep '[.]o$' | wc -l | tr -d ' '"
+      ],
+      "stdout": "2\n2\n"
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "cached.lmn",
+        "-o",
+        "cached4"
+      ],
+      "env": {
+        "LIMEN_CACHE": "off"
+      },
+      "exit": 0
+    },
+    {
+      "name": "off touches nothing",
+      "run": [
+        "sh",
+        "-c",
+        "ls own-cache | grep -v '[.]' | grep -vx programs | wc -l | tr -d ' ' && ./cached4"
+      ],
+      "stdout": "2\nchanged\n"
+    }
+  ]
+}

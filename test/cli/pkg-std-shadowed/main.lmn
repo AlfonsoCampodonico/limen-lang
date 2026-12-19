@@ -1,0 +1,7 @@
+use hex
+use url
+
+fn main(root: Root) {
+    hex.shout(root.stdout)
+    root.stdout.print("{hex.encode("ab".to_bytes())} {url.decode("%41") ?? "?"}")
+}

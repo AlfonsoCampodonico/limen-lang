@@ -1,0 +1,515 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "remove": [
+        "app/empty/.keep"
+      ]
+    },
+    {
+      "run": [
+        "sh",
+        "-c",
+        "printf '\\377\\376' > app/bin.dat"
+      ]
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"note.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    let x = embed(\"data.txt\")\n    root.stdout.print(\"{embdep.text()} {x}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [],
+      "name": "embed-own-package"
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"../app/data.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    let x = 1\n    root.stdout.print(\"{embdep.text()} {x}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [
+        "E0405"
+      ],
+      "name": "embed-dep-escapes"
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"note.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    let x = embed(\"../embdep/note.txt\")\n    root.stdout.print(\"{embdep.text()} {x}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [
+        "E0405"
+      ],
+      "name": "embed-main-escapes"
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"note.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    let x = embed(\"/etc/hosts\")\n    root.stdout.print(\"{embdep.text()} {x}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [
+        "E0405"
+      ],
+      "name": "embed-absolute"
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"note.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    let x = embed(embdep.text())\n    root.stdout.print(\"{embdep.text()} {x}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [
+        "E0405"
+      ],
+      "name": "embed-not-literal"
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"nope.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    let x = 1\n    root.stdout.print(\"{embdep.text()} {x}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [
+        "E0405"
+      ],
+      "name": "embed-missing"
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"note.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    let x = embed(\"bin.dat\")\n    root.stdout.print(\"{embdep.text()} {x}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [
+        "E0405"
+      ],
+      "name": "embed-not-utf8"
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"note.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    let x = embed_bytes(\"bin.dat\").len()\n    root.stdout.print(\"{embdep.text()} {x}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [],
+      "name": "embed-bytes-binary"
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"note.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    let x = embed(\"data.txt\")\n    root.stdout.print(\"{embdep.text()} {x}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [],
+      "name": "embed-recorded"
+    },
+    {
+      "name": "embed-recorded/caps",
+      "run": [
+        "limen",
+        "caps",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "json": [
+        [
+          "embeds",
+          [
+            {
+              "module": "embdep",
+              "path": "note.txt",
+              "bytes": 10
+            },
+            {
+              "module": "",
+              "path": "data.txt",
+              "bytes": 8
+            }
+          ]
+        ]
+      ]
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"note.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    let x = embed_dir(\"pub\").len()\n    root.stdout.print(\"{embdep.text()} {x}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [],
+      "name": "embed-dir-recorded"
+    },
+    {
+      "name": "embed-dir-recorded/caps",
+      "run": [
+        "limen",
+        "caps",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "stdout_has": [
+        "{\"module\":\"\",\"path\":\"pub/x.txt\",\"bytes\":2}"
+      ]
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"note.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    let x = embed_dir(\"..\").len()\n    root.stdout.print(\"{embdep.text()} {x}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [
+        "E0405"
+      ],
+      "name": "embed-dir-escapes"
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"note.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    let x = embed_dir(\"data.txt\").len()\n    root.stdout.print(\"{embdep.text()} {x}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [
+        "E0405"
+      ],
+      "name": "embed-dir-file"
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"note.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    let x = embed_dir(\"empty\").len()\n    root.stdout.print(\"{embdep.text()} {x}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [
+        "E0405"
+      ],
+      "name": "embed-dir-empty"
+    },
+    {
+      "run": [
+        "ln",
+        "-s",
+        "../../embdep",
+        "app/pub/out"
+      ]
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"note.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    let x = embed_dir(\"pub\").len()\n    root.stdout.print(\"{embdep.text()} {x}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [
+        "E0405"
+      ],
+      "name": "embed-dir-symlink-out"
+    },
+    {
+      "remove": [
+        "app/pub/out"
+      ]
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"note.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn embed(s: Str) -> Str {\n    s\n}\n\nfn main(root: Root) {\n    root.stdout.print(embed(\"../anything\"))\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [],
+      "name": "embed-shadowed"
+    },
+    {
+      "write": {
+        "app/limen.toml": "[package]\nname = \"app\"\n[dependencies]\nembdep = { path = \"../embdep\" }\n[embed]\nroots = [\"../shared\"]\n"
+      }
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"note.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    let x = embed(\"../shared/s.txt\")\n    root.stdout.print(\"{embdep.text()} {x}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [],
+      "name": "embed-root"
+    },
+    {
+      "name": "embed-root/caps",
+      "run": [
+        "limen",
+        "caps",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "stdout_has": [
+        "{\"module\":\"\",\"path\":\"../shared/s.txt\",\"bytes\":7}"
+      ],
+      "json": [
+        [
+          "embed_roots.0",
+          "../shared"
+        ]
+      ]
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"note.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    let x = embed_dir(\"../shared\").len()\n    root.stdout.print(\"{embdep.text()} {x}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [],
+      "name": "embed-root-dir"
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"../shared/s.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    let x = 1\n    root.stdout.print(\"{embdep.text()} {x}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [
+        "E0405"
+      ],
+      "name": "embed-root-not-for-deps"
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"note.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    let x = embed(\"../embdep/note.txt\")\n    root.stdout.print(\"{embdep.text()} {x}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [
+        "E0405"
+      ],
+      "name": "embed-root-outside",
+      "diags_say": [
+        "embed roots"
+      ]
+    },
+    {
+      "write": {
+        "app/limen.toml": "[package]\nname = \"app\"\n[dependencies]\nembdep = { path = \"../embdep\" }\n[embed]\nroots = [\"../nowhere\"]\n"
+      }
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"note.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    let x = 1\n    root.stdout.print(\"{embdep.text()} {x}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [
+        "E0321"
+      ],
+      "name": "embed-root-missing"
+    },
+    {
+      "write": {
+        "app/limen.toml": "[package]\nname = \"app\"\n[dependencies]\nembdep = { path = \"../embdep\" }\n[embed]\nroots = []\n"
+      }
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"note.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    let x = 1\n    root.stdout.print(\"{embdep.text()} {x}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [
+        "E0321"
+      ],
+      "name": "embed-root-empty"
+    },
+    {
+      "write": {
+        "app/limen.toml": "[package]\nname = \"app\"\n[dependencies]\nembdep = { path = \"../embdep\" }\n[embed]\nroots = [\"../shared\"]\n",
+        "embdep/limen.toml": "[package]\nname = \"embdep\"\n\n[embed]\nroots = [\"../app\"]\n"
+      }
+    },
+    {
+      "write": {
+        "embdep/embdep.lmn": "pub fn text() -> Str {\n    embed(\"note.txt\")\n}\n",
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    let x = 1\n    root.stdout.print(\"{embdep.text()} {x}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/embmain.lmn"
+      ],
+      "codes": [
+        "E0321"
+      ],
+      "name": "embed-root-dep-toml",
+      "diags_say": [
+        "dependency `embdep` declares embed roots"
+      ]
+    },
+    {
+      "remove": [
+        "embdep/limen.toml"
+      ]
+    },
+    {
+      "write": {
+        "app/embmain.lmn": "use embdep\n\nfn main(root: Root) {\n    root.stdout.print(embed(\"../shared/s.txt\") + embdep.text())\n}\n"
+      }
+    },
+    {
+      "name": "embed-root-runs",
+      "run": [
+        "limen",
+        "run",
+        "app/embmain.lmn"
+      ],
+      "exit": 0,
+      "stdout": "shared!dep data!!\n"
+    }
+  ]
+}

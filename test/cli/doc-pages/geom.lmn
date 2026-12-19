@@ -1,0 +1,43 @@
+// Geometry helpers.
+//
+// Second paragraph.
+
+// A point.
+pub struct Point {
+    // Distance from the left.
+    pub x: Float,
+    pub y: Float,
+}
+
+// not a doc: a blank line follows
+
+// How far from the origin.
+pub fn norm(self: Point) -> Float {
+    self.x
+}
+
+pub enum Shape {
+    // A round one.
+    Circle(Float),
+    Dot,
+}
+
+// Things with an area.
+pub interface Area {
+    // The area, in square units.
+    fn area(self) -> Float
+}
+
+// Shouts.
+pub fn loud(self: Str) -> Str {
+    self.upper()
+}
+
+// Private.
+fn hidden() -> Int {
+    1
+}
+
+pub fn pick[T: Area](xs: List[T], i: Int) -> T {
+    xs[i]
+}

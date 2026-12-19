@@ -1,0 +1,11 @@
+use json
+use util
+
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+fn main(root: Root) {
+    root.stdout.print(json.encode(Point { x: util.twice(1), y: 2 }))
+}

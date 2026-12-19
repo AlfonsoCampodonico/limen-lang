@@ -1,0 +1,39 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "write": {
+        "kubeapp/limen.toml": "[package]\nname = \"kubeapp\"\n[dependencies]\nkubeops = { path = \"../kubeops\", caps = [\"net\", \"fs\", \"env\"] }\nkubeexec = { path = \"../kubeexec\", caps = [\"net\", \"fs\", \"env\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "kubeapp/main.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ],
+      "diags_say": [
+        "dependency `kubeexec`"
+      ]
+    },
+    {
+      "write": {
+        "kubeapp/limen.toml": "[package]\nname = \"kubeapp\"\n[dependencies]\nkubeops = { path = \"../kubeops\", caps = [\"net\", \"fs\", \"env\"] }\nkubeexec = { path = \"../kubeexec\", caps = [\"net\", \"fs\", \"env\", \"exec\", \"clock\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "kubeapp/main.lmn"
+      ],
+      "codes": [],
+      "name": "exec"
+    }
+  ]
+}

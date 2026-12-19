@@ -1,0 +1,8 @@
+fn fail() -> Result[Int, Str] {
+    Err("disk full")
+}
+
+fn main() -> Result[(), dyn Error] {
+    fail()?
+    Ok(())
+}

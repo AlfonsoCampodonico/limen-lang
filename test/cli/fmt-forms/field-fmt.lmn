@@ -1,0 +1,7 @@
+enum E {
+    @deprecated("x")   @field(3) A,
+}
+
+struct S {
+    @deprecated("y") @field(1)   @key("k") a: Int,
+}

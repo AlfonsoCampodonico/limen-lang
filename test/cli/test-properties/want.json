@@ -1,0 +1,146 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "cli-prop-shrinks",
+      "run": [
+        "limen",
+        "test",
+        "props.lmn"
+      ],
+      "exit": 1,
+      "stdout_has": [
+        "ok    reverse twice",
+        "FAIL  sort keeps length\n      property failed for xs = [0, 0] (case 24 of 100): assertion failed: 1 != 2\n      --> props.lmn:9:6\n",
+        "ok    seeded",
+        "3 tests, 1 failed"
+      ]
+    },
+    {
+      "name": "cli-prop-seed",
+      "run": [
+        "limen",
+        "test",
+        "--seed",
+        "5",
+        "props.lmn"
+      ],
+      "exit": 1,
+      "stdout_lacks": [
+        "(case 24 of 100)"
+      ]
+    },
+    {
+      "name": "cli-prop-seed-value",
+      "run": [
+        "limen",
+        "test",
+        "--seed",
+        "props.lmn"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "--seed needs an integer"
+      ]
+    },
+    {
+      "name": "cli-prop-bench",
+      "run": [
+        "limen",
+        "check",
+        "bench.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "a bench cannot be a property test"
+      ]
+    },
+    {
+      "name": "cli-prop-untyped",
+      "run": [
+        "limen",
+        "check",
+        "untyped.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0008",
+        "input `x` needs a type"
+      ]
+    },
+    {
+      "name": "cli-prop-no-shape",
+      "run": [
+        "limen",
+        "check",
+        "noshape.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "noshape.lmn:5:"
+      ]
+    },
+    {
+      "name": "cli-prop-fmt",
+      "run": [
+        "limen",
+        "fmt",
+        "--check",
+        "fmt.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "cli-doctest",
+      "run": [
+        "limen",
+        "test",
+        "doc.lmn"
+      ],
+      "exit": 1,
+      "stdout_has": [
+        "ok    example: join",
+        "FAIL  example: join 2\n      assertion failed: \"a\" != \"a-\"\n      --> doc.lmn:8:4\n",
+        "2 tests, 1 failed"
+      ]
+    },
+    {
+      "name": "cli-doctest-open",
+      "run": [
+        "limen",
+        "check",
+        "open.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "this example in a comment is not closed",
+        "open.lmn:1:4"
+      ]
+    },
+    {
+      "name": "cli-doctest-where",
+      "run": [
+        "limen",
+        "check",
+        "where.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "where.lmn:2:11"
+      ]
+    },
+    {
+      "name": "cli-doctest-html",
+      "run": [
+        "limen",
+        "doc",
+        "doc.lmn",
+        "--html"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "<pre><code>assert_eq(join([&quot;a&quot;, &quot;b&quot;], &quot;-&quot;), &quot;a-b&quot;)</code></pre>"
+      ]
+    }
+  ]
+}

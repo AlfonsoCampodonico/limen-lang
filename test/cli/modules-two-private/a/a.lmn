@@ -1,0 +1,6 @@
+use util
+use json
+
+pub fn who() -> Str {
+    util.name() + json.stringify(json.Int(1))
+}

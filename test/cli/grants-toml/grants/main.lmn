@@ -1,0 +1,6 @@
+fn main(root: Root) {
+    root.stdout.print(root.fs.read("a.txt") ?? "denied")
+    root.stdout.print(root.env.get("LIMEN_T_A") ?? "none")
+    root.stdout.print(root.env.get("LIMEN_T_B") ?? "none")
+    root.stdout.print("{root.fs.write("b.txt", "x").is_ok()}")
+}

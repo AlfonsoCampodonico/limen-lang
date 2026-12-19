@@ -149,7 +149,7 @@ test "tags compare as versions" for (a, b, want) in [("v1.10.0", "v1.2.0", 1), (
     assert_eq(compare_tags(b, a), -want)
 }
 
-test "a later version does while it is compatible" for (asked, got, want) in [("v1.2.0", "v1.9.0", true), ("v1.2.0", "v2.0.0", false), ("v1.2.0", "v1.1.0", false), ("v0.3.0", "v0.3.4", true), ("v0.3.0", "v0.4.0", false), ("stable", "stable", true), ("stable", "v1.0.0", false)] {
+test "a later version does while it is compatible" for (asked, got, want) in [("v1.2.0", "v1.9.0", true), ("v1.2.0", "v2.0.0", false), ("v1.2.0", "v1.1.0", false), ("v0.3.0", "v0.3.4", true), ("v0.3.0", "v0.4.0", false), ("stable", "stable", true), ("stable", "v1.0.0", false), ("v1.2.3.4", "v1.2.3.5", false)] {
     assert_eq(compatible(asked, got), want)
 }
 

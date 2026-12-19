@@ -1690,6 +1690,8 @@ W_RT int w_in_fill(void);
 W_RT void w_in_consume(int64_t n);
 W_RT WStr *Cap_stdin_line(bool *ok);
 W_RT WStr *Cap_stdin_all(void);
+W_RT WStr *Cap_stdin_read(int64_t n);
+W_RT bool Cap_stdin_ready(void);
 
 /* ---------- Foreign: calls into C libraries ----------
    The allowlist holds library names as granted (`sqlite3`) or `*`. Every

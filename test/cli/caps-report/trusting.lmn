@@ -1,0 +1,7 @@
+fn trust(net: Net, ca: Str) -> Result[Net, IoError] {
+    net.trusting(ca)
+}
+
+fn main(root: Root) {
+    let _ = trust(root.net, "")
+}

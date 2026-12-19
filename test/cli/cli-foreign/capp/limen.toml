@@ -1,0 +1,11 @@
+[package]
+name = "capp"
+
+[dependencies]
+cdep = { path = "../cdep" }
+
+[trust]
+foreign = ["cdep"]
+
+[grants]
+foreign = "c"

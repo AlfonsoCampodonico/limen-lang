@@ -1,0 +1,162 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "authority",
+      "run": [
+        "limen",
+        "caps",
+        "authority.lmn"
+      ],
+      "exit": 0,
+      "stdout": "pure  pure\nnet   Net\ncb    pure if f is\nmain  Root\n"
+    },
+    {
+      "name": "held-authority",
+      "run": [
+        "limen",
+        "caps",
+        "held-authority.lmn"
+      ],
+      "exit": 0,
+      "stdout": "App::label  Net (via App.client.net), Stdout (via App.out)\ngreet       Net (via App.client.net), Stdout (via App.out)\nemit        Stdout (via Sink.ToOut)\nwalk        Stdout (via Node.log)\nboxed       Net (via Client.net)\nboth        Net\nplain       pure\nmain        Root\n"
+    },
+    {
+      "name": "pure-if-caps",
+      "run": [
+        "limen",
+        "caps",
+        "pure-if-caps.lmn"
+      ],
+      "exit": 0,
+      "stdout": "my_map      pure if f is\ntwice       pure if g is\nboth        pure if f, g and h are\nrec         pure if f is\nkeeps       pure itself, runs callbacks\npasses_bad  pure itself, runs callbacks\ncaptures    pure itself, runs callbacks\nreturns     pure itself, runs callbacks\nsends       pure itself, runs callbacks\ntasks       pure itself, runs callbacks\nprinter     Stdout + callbacks\ndouble      pure\nmain        Root\n"
+    },
+    {
+      "name": "caps-shared-state",
+      "run": [
+        "limen",
+        "caps",
+        "caps-shared-state.lmn"
+      ],
+      "exit": 0,
+      "stdout": "take   shares state\nsay    Stdout\nbump   shares state\nlater  shares state, runs callbacks\nnet    Net\nmain   Root\n"
+    },
+    {
+      "name": "caps-bound-methods",
+      "run": [
+        "limen",
+        "caps",
+        "caps-bound-methods.lmn"
+      ],
+      "exit": 0,
+      "stdout": "via   Stdout (via Giver.give) + callbacks\nmain  Root\n"
+    },
+    {
+      "name": "caps-bound-bounds",
+      "run": [
+        "limen",
+        "caps",
+        "caps-bound-bounds.lmn"
+      ],
+      "exit": 0,
+      "stdout": "get_out  Stdout (via Outer.get, Inner.give) + callbacks\nmade     Fs (via Maker.make, Taker.take) + callbacks\nwalk     Net (via Node.leaf, Leaf.dial) + callbacks\nspin     pure itself, runs callbacks\ngrow     pure itself, runs callbacks\nwrapped  Net (via Wraps.wrap, Box.open, Leaf.dial) + callbacks\nhanded   Stdout (via Hands.hand) + callbacks\nboth     Stdout + callbacks\nmain     Root\n"
+    },
+    {
+      "name": "revoke-caps-info",
+      "run": [
+        "limen",
+        "caps",
+        "revoke-caps-info.lmn"
+      ],
+      "exit": 0,
+      "stdout": "stop   Revoker\nsplit  Fs\nmain   Root\n"
+    },
+    {
+      "name": "foreign-libs-caps",
+      "run": [
+        "limen",
+        "caps",
+        "foreign-libs-caps.lmn"
+      ],
+      "exit": 0,
+      "stdout": "getpid  Foreign (c)\nabs     Foreign (c)\ncbrt    Foreign (m)\npid     Foreign (c)\nboth    Foreign (c, m)\nraw     Foreign\nmain    Root\n"
+    },
+    {
+      "name": "collections-caps",
+      "run": [
+        "limen",
+        "caps",
+        "collections-caps.lmn"
+      ],
+      "exit": 0,
+      "stdout": "main  Root\n"
+    },
+    {
+      "name": "mut-pure",
+      "run": [
+        "limen",
+        "caps",
+        "mut-pure.lmn"
+      ],
+      "exit": 0,
+      "stdout": "two        pure\nput        pure\nput2       pure\npt         pure\nnext       pure\ntake       pure\nboth       pure\nBuf::grab  pure\nbump       pure\nswap_cb    pure itself, runs callbacks\nmain       Root\n"
+    },
+    {
+      "name": "mut-pure-calls",
+      "run": [
+        "limen",
+        "caps",
+        "mut-pure-calls.lmn"
+      ],
+      "exit": 0,
+      "stdout": "run   pure itself, runs callbacks\nmain  Root\n"
+    },
+    {
+      "name": "derive-shape-caps",
+      "run": [
+        "limen",
+        "caps",
+        "derive-shape-caps.lmn"
+      ],
+      "exit": 0,
+      "stdout": "round     pure itself, runs callbacks (via shape.Of.to)\ndescribe  pure\nmain      Root\n"
+    },
+    {
+      "name": "embed-caps",
+      "run": [
+        "limen",
+        "caps",
+        "--json",
+        "embed-caps.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "\"Admin::greet\""
+      ],
+      "stdout_lacks": [
+        "\"Admin::hello\"",
+        "\"User::greet\""
+      ]
+    },
+    {
+      "name": "mut-pure-if",
+      "run": [
+        "limen",
+        "caps",
+        "mut-pure-if.lmn"
+      ],
+      "exit": 0,
+      "stdout": "apply  pure if f is\nmain   Root\n"
+    },
+    {
+      "name": "caps-json-with-all",
+      "run": [
+        "sh",
+        "-c",
+        "limen caps held-authority.lmn --json > a.json && limen caps held-authority.lmn --all --json > b.json && cmp a.json b.json && echo same"
+      ],
+      "exit": 0,
+      "stdout": "same\n"
+    }
+  ]
+}

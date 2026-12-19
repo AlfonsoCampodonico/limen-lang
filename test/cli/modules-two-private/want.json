@@ -1,0 +1,70 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\na = { path = \"a\", caps = [\"stdout\"] }\nb = { path = \"b\", caps = [\"stdout\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "run",
+        "main.lmn"
+      ],
+      "exit": 0,
+      "stdout": "b/util.T { n: 1 } of b \na/util.T { n: 1 } of a 1 b/util.T { n: 1 } of b 1 my json\n"
+    },
+    {
+      "name": "names",
+      "run": [
+        "limen",
+        "caps",
+        "--json",
+        "main.lmn"
+      ],
+      "stdout_has": [
+        "\"a/util.name\"",
+        "\"b/util.name\"",
+        "\"json.mine\"",
+        "\"std/json.stringify\""
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\na = { path = \"a\", caps = [\"stdout\"] }\nb = { path = \"b\" }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "main.lmn"
+      ],
+      "codes": [
+        "E0320",
+        "E0320"
+      ],
+      "name": "caps",
+      "diags_say": [
+        "dependency `b`"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\none = { path = \"lib\" }\ntwo = { path = \"lib\" }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "shared.lmn"
+      ],
+      "codes": [],
+      "name": "modules-shared-dir"
+    }
+  ]
+}

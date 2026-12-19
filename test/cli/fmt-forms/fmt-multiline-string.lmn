@@ -1,0 +1,13 @@
+fn main(root: Root) {
+  let s = """   
+      a
+        b {1 +
+    2}
+   
+      """
+  if true {
+          root.stdout.print("""
+          x
+          """.replace("\n", "\r\n"))  // keep
+  }
+}

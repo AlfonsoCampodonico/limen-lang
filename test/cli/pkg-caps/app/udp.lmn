@@ -1,0 +1,3 @@
+use udpdep
+
+fn main(root: Root) {}

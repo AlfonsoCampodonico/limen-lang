@@ -1,0 +1,251 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "write": {
+        "app/limen.toml": "[package]\nname = \"app\"\n\n[dependencies]\nfetch = { path = \"../fetch\" }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/main.lmn"
+      ],
+      "codes": [
+        "E0320",
+        "E0320"
+      ],
+      "name": "pkg-denied"
+    },
+    {
+      "write": {
+        "app/limen.toml": "[package]\nname = \"app\"\n\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"net\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/main.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ],
+      "name": "pkg-partial"
+    },
+    {
+      "write": {
+        "app/limen.toml": "[package]\nname = \"app\"\n\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"net\", \"fs\"] }  # both\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/main.lmn"
+      ],
+      "codes": [],
+      "name": "pkg-granted"
+    },
+    {
+      "write": {
+        "app/limen.toml": "[package]\nname = \"app\"\n\n[dependencies]\nudpdep = { path = \"../udpdep\", caps = [\"net\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/udp.lmn"
+      ],
+      "codes": [
+        "E0320",
+        "E0320"
+      ],
+      "name": "pkg-udp/net"
+    },
+    {
+      "write": {
+        "app/limen.toml": "[package]\nname = \"app\"\n\n[dependencies]\nudpdep = { path = \"../udpdep\", caps = [\"listen\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/udp.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ],
+      "name": "pkg-udp/listen"
+    },
+    {
+      "write": {
+        "app/limen.toml": "[package]\nname = \"app\"\n\n[dependencies]\nudpdep = { path = \"../udpdep\", caps = [\"net\", \"listen\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/udp.lmn"
+      ],
+      "codes": [],
+      "name": "pkg-udp/both"
+    },
+    {
+      "write": {
+        "app/limen.toml": "[package]\nname = \"app\"\n\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"disk\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/main.lmn"
+      ],
+      "codes": [
+        "E0321"
+      ],
+      "name": "pkg-bad-toml"
+    },
+    {
+      "write": {
+        "app/limen.toml": "[package]\nname = \"app\"\nedition = \"2027\"\n\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"net\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/main.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ],
+      "name": "pkg-edition"
+    },
+    {
+      "write": {
+        "app/limen.toml": "[package]\nname = \"app\"\n\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"net\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/main.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ],
+      "name": "pkg-edition/none"
+    },
+    {
+      "write": {
+        "app/limen.toml": "[package]\nname = \"app\"\nedition = \"2031\"\n\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"net\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/main.lmn"
+      ],
+      "codes": [
+        "E0327"
+      ],
+      "name": "pkg-edition/later"
+    },
+    {
+      "write": {
+        "app/limen.toml": "[package]\nname = \"app\"\nedition = \"27\"\n\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"net\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/main.lmn"
+      ],
+      "codes": [
+        "E0321"
+      ],
+      "name": "pkg-edition/bad"
+    },
+    {
+      "write": {
+        "fetch/limen.toml": "[package]\nname = \"fetch\"\nedition = \"2031\"\n"
+      }
+    },
+    {
+      "write": {
+        "app/limen.toml": "[package]\nname = \"app\"\nedition = \"2027\"\n\n[dependencies]\nfetch = { path = \"../fetch\", caps = [\"net\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/main.lmn"
+      ],
+      "codes": [
+        "E0327"
+      ],
+      "name": "pkg-edition-dep"
+    },
+    {
+      "remove": [
+        "fetch/limen.toml"
+      ]
+    },
+    {
+      "write": {
+        "app/limen.toml": "[package]\nname = \"app\"\n\n[dependencies]\nother = { path = \"../nope\" }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/main.lmn"
+      ],
+      "codes": [
+        "E0401"
+      ],
+      "name": "pkg-missing-dir"
+    },
+    {
+      "write": {
+        "app/limen.toml": "[package]\nname = \"app\"\n\n[dependencies]\nstd = { path = \"../fetch\" }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/main.lmn"
+      ],
+      "codes": [
+        "E0321"
+      ],
+      "name": "pkg-named-std"
+    }
+  ]
+}

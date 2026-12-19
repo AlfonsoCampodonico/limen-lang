@@ -1,0 +1,51 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\nhex = { path = \"hex\", caps = [\"stdout\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "run",
+        "main.lmn"
+      ],
+      "exit": 0,
+      "stdout": "dep hex\ndep:2 A\n"
+    },
+    {
+      "name": "names",
+      "run": [
+        "limen",
+        "caps",
+        "--json",
+        "main.lmn"
+      ],
+      "stdout_has": [
+        "\"std/hex.digit\""
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\nhex = { path = \"hex\" }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "main.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ],
+      "name": "caps",
+      "diags_say": [
+        "dependency `hex`"
+      ]
+    }
+  ]
+}

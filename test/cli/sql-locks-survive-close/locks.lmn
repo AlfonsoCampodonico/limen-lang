@@ -1,0 +1,27 @@
+use sql
+
+foreign "limentest" {
+    fn vt_lock_held(path: Str, offset: Int) -> Int32
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let f = root.foreign
+    fs.remove("held.db")
+    let a = sql.open(fs, "held.db")?
+    a.exec(sql"CREATE TABLE t (x)")?
+    let path = fs.full_path("held.db")?
+    // SQLite's RESERVED byte, 0x40000001
+    let reserved = 1073741825
+    a.exec(sql"BEGIN IMMEDIATE")?
+    let before = vt_lock_held(f, path, reserved)
+    let b = sql.open(fs, "held.db")?
+    b.query(sql"SELECT COUNT(*) AS n FROM t")?
+    b.close()?
+    let after = vt_lock_held(f, path, reserved)
+    a.exec(sql"COMMIT")?
+    root.stdout.print("{before} {after} {vt_lock_held(f, path, reserved)}")
+    a.close()?
+    fs.remove("held.db")
+    Ok(())
+}

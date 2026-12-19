@@ -21,9 +21,9 @@ few file tools); `limen caps selfhost/limen.lmn` shows that checking,
 lowering and C generation are pure. Like the OCaml compiler, it has the
 standard library and the C runtime built in: `selfhost/limen.toml`
 declares `src/std` and `src/runtime` embed roots, and `sources.lmn` embeds
-them, so the binary reads nothing of its own when it runs. Only the
-language server (`limen lsp`, served by the OCaml compiler installed as
-`limen-lsp`) is still OCaml only.
+them, so the binary reads nothing of its own when it runs. The language
+server `limen lsp` is `lsp.lmn`; for one release `LIMEN_LSP=ocaml` hands
+it to the OCaml compiler's, installed as `limen-lsp`.
 
 What each file does, in pipeline order:
 
@@ -163,9 +163,10 @@ What each file does, in pipeline order:
   name), found in the loaded program with the checker's types, in the
   program's own files only, each with its fix when one is safe.
   `limen.lmn` applies the fixes for `--fix` and checks the program
-  again, and `mcp.lmn` answers `limen_lint` with it. The language server
-  (OCaml, `src/lsp.ml`) runs `limen lint --json` on a saved file and
-  publishes what it reports. `check.sh` holds
+  again, and `mcp.lmn` answers `limen_lint` with it. The OCaml language
+  server (`src/lsp.ml`) runs `limen lint --json` on a saved file and
+  publishes what it reports; `lsp.lmn` lints in process, when the
+  editor's text is the saved file's. `check.sh` holds
   it to the results written in `tests/lint/` (what it reports, as text
   and JSON, each file after `--fix`, and what the language server
   publishes); `LINT_ACCEPT=1 sh
@@ -282,7 +283,8 @@ be the C it was built from: the fixed point) and to check, build and run
 a program. A release ships the C as `limen-VERSION.c.gz` and `bin/limen`
 built from it on each platform (with `-DLIMEN_TOOL`: it reads every
 argument as its own and holds every file, variable and program), and the
-OCaml compiler beside it as `bin/limen-lsp`, which `limen lsp` starts. CI writes
+OCaml compiler beside it as `bin/limen-lsp`, which `limen lsp` starts only
+with `LIMEN_LSP=ocaml` (for one release). CI writes
 the C on Linux and builds and checks it on Linux and macOS machines with no
 OCaml (the `compiler-c` and `from-c` jobs). The C is not in the repository:
 it is a build product, like the binaries.

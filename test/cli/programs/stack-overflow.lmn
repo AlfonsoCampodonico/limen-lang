@@ -1,0 +1,9 @@
+fn depth(n: Int, s: Str) -> Str {
+    if n == 0 { s } else {
+        let r = depth(n - 1, s + "")
+        "{r.len() + n % 3}"
+    }
+}
+fn main(root: Root) {
+    root.stdout.print("{group g { g.go(|| depth(1000000, "")) }}")
+}

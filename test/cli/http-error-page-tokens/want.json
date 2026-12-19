@@ -1,0 +1,16 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "http-error-page-tokens",
+      "run": [
+        "python3",
+        "tokens.py",
+        "@TEST@/../src/std/http.lmn",
+        "@TEST@/../src/design/limen.css"
+      ],
+      "exit": 0,
+      "stdout": "same tokens\n"
+    }
+  ]
+}

@@ -57,6 +57,51 @@ pub struct Program {
     // what the load asked of the disk besides reading `files`, in order;
     // None when it stopped before that was all known
     pub inputs: Option[List[Input]],
+    // with `load_overlay`, what the next load may take again
+    pub cache: Cache,
+}
+
+// What the language server keeps between loads (`load_overlay`): the
+// modules parsed, by path and file number, and the modules other than the
+// main file renamed.
+pub struct Cache {
+    pub parses: Map[Str, Parsed],
+    pub renamed: Option[Renamed],
+}
+
+pub fn no_cache() -> Cache {
+    Cache { parses: map(), renamed: None }
+}
+
+// The modules other than the main file, renamed: which they were (their
+// key, file number, name and text, in the order renamed), the id renaming
+// started at, and what it gave. The main file is renamed last, so a load
+// whose other modules are these and start at that id renames them the
+// same way.
+pub struct Renamed {
+    mods: List[(Str, Int, Str, Str)],
+    start: Int,
+    // the warnings of loading, which `after` begins with
+    warned: Int,
+    items: List[ast.Item],
+    after: rename.State,
+    embeds: List[Input],
+}
+
+// A module's parse, kept by the language server between loads: the text,
+// the file, and the ids its nodes took, `first` up to `next`. A module is
+// parsed with ids from a block of its own (`block` times its file number),
+// so the same text and file number give the same parse whatever the files
+// before it say.
+pub struct Parsed {
+    pub text: Str,
+    pub parsed: ast.File,
+    pub first: Int,
+    pub next: Int,
+}
+
+fn block() -> Int {
+    16777216
 }
 
 // Something a load asked of the disk and what it was told, besides the
@@ -90,7 +135,7 @@ pub enum Input {
 }
 
 fn failed(files: List[diag.Source], diags: List[diag.Diag]) -> Program {
-    Program { items: [], diags, warnings: [], files, packages: [], std_modules: [], embedded: [], manifest: None, std_manifest: None, next_id: 0, forwarders: [], alias_uses: [], inputs: None }
+    Program { items: [], diags, warnings: [], files, packages: [], std_modules: [], embedded: [], manifest: None, std_manifest: None, next_id: 0, forwarders: [], alias_uses: [], inputs: None, cache: no_cache() }
 }
 
 // What finding modules needs, the same for the whole load.
@@ -104,6 +149,12 @@ struct Setup {
     root: Str,
     // says how long loading takes, when asked (selfhost/phases.lmn)
     tm: Option[phases.Timer],
+    // the text of files open in an editor, by path, read in place of what
+    // is saved (the language server's other open documents)
+    overlay: Map[Str, Str],
+    // the parses of an earlier load (`load_overlay`), which also gives each
+    // module its own block of ids; None for every other load
+    cache: Option[Cache],
 }
 
 // The modules found so far, the files read, the problems. Modules are
@@ -123,6 +174,7 @@ struct Loading {
     // what was asked of the disk (Program.inputs), and the files parsed
     inputs: List[Input],
     parsed: Int,
+    parses: Map[Str, Parsed],
 }
 
 // Load the program whose main file is `path`, a path relative to
@@ -136,7 +188,7 @@ pub fn load(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git: Optio
 // `load`, saying how long its phases took when there is a Timer.
 pub fn load_timed(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer]) -> Program {
     match fs.read(place.locate(path)) {
-        Ok(text) => loaded(fs, std, place, path, text, git, tm),
+        Ok(text) => loaded(fs, std, place, path, text, git, tm, map(), None, true),
         Err(e) => failed([], [diag.error("E0401", diag.nowhere(), "cannot read {path}: {e}")]),
     }
 }
@@ -145,7 +197,21 @@ pub fn load_timed(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git:
 // server's program, which is nowhere on disk. Its modules and limen.toml
 // are found from `path` all the same.
 pub fn load_text(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git]) -> Program {
-    loaded(fs, std, place, path, text, git, None)
+    loaded(fs, std, place, path, text, git, None, map(), None, true)
+}
+
+// `load_text`, with the modules in `overlay` (by path) read from there
+// rather than from the disk: the language server's open documents. The
+// modules whose parse `cache` holds (an earlier load's `parses`) are not
+// parsed again.
+pub fn load_overlay(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git], overlay: Map[Str, Str], cache: Cache, tm: Option[phases.Timer]) -> Program {
+    loaded(fs, std, place, path, text, git, tm, overlay, Some(cache), true)
+}
+
+// The program as if it had no limen.toml: the language server's, when its
+// packages cannot be had, to say so where a module of theirs is used.
+pub fn load_unpackaged(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, overlay: Map[Str, Str]) -> Program {
+    loaded(fs, std, place, path, text, None, None, overlay, None, false)
 }
 
 // Examples in comments, run by `limen test` as tests: a block of `//`
@@ -349,13 +415,13 @@ fn with_regex(items: List[ast.Item], uses: List[ast.Use]) -> List[ast.Use] {
     }
 }
 
-fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer]) -> Program {
+fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer], overlay: Map[Str, Str], cache: Option[Cache], packages: Bool) -> Program {
     let t0 = phases.now(tm)
     let mut files = [diag.Source { path, text }]
     // the package around the file, as a build loads it
     let mut manifest: Option[package.Manifest] = None
     let mut root = paths.dirname(path)
-    let found_toml = find_manifest(fs, place, path)
+    let found_toml = if packages { find_manifest(fs, place, path) } else { None }
     let mut inputs = [Toml(found_toml)]
     match found_toml {
         Some(toml) => {
@@ -419,7 +485,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
         None => None,
     }
     let trusted = std_manifest.map(|m| m.trust) ?? []
-    let setup = Setup { place, deps, std_names, root, tm }
+    let setup = Setup { place, deps, std_names, root, tm, overlay, cache }
     let (f, next_id) = match parser.parse_file(text, 0, 1) {
         Ok(parsed) => parsed,
         Err(e) => {
@@ -436,7 +502,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
     }
     let (main_root, main_dir) = main_place(fs, place, path, f.items)
     let main = rename.new_module("", path, 0, f.items, with_regex(f.items, property_uses(f)), main_root, main_dir, None, false)
-    let start = Loading { mods: map(), resolved: map(), files, next_id, errors: [], warnings: [], warned: [], inputs, parsed: 1 }
+    let start = Loading { mods: map(), resolved: map(), files, next_id, errors: [], warnings: [], warned: [], inputs, parsed: 1, parses: map() }
     let loading = match visit(fs, std, setup, start, main) {
         Ok(l) => l,
         Err((files, d)) => {
@@ -456,13 +522,33 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
     let order = others.reverse() + [main]
     let mut st = rename.State { errors: [], temps: 0, next_id: loading.next_id, cyclic: [], embedded: [], warnings: loading.warnings, alias_uses: [], loops: [] }
     let mut items: List[ast.Item] = []
-    for m in order {
+    // the other modules as an earlier load renamed them, when they are the
+    // same and renaming starts at the same id
+    let which = others.reverse().map(|m| (m.path, m.file, m.name, loading.files[m.file].text))
+    let reused = match setup.cache.flat_map(|c| c.renamed) {
+        Some(r) if r.start == loading.next_id && r.mods == which => {
+            st = { r.after with warnings: loading.warnings + r.after.warnings.skip(r.warned) }
+            items = r.items
+            inputs = inputs + r.embeds
+            true
+        },
+        _ => false,
+    }
+    let mut renamed: Option[Renamed] = None
+    let mut embeds_seen: List[Input] = []
+    for m in if reused { [main] } else { order } {
+        if m.file == 0 && !reused && st.errors.is_empty() {
+            renamed = Some(Renamed { mods: which, start: loading.next_id, warned: loading.warnings.len(), items, after: st, embeds: embeds_seen })
+        }
         st = check_aliases(st, m)
         let dirs = embed_dirs(m, deps, root, manifest)
         let src = loading.files[m.file].text
         let calls = embeds.calls(fs, place, m.path, dirs, src, m.items)
         for c in calls {
             inputs.push(Embed(m.path, dirs, c))
+            if m.file != 0 {
+                embeds_seen.push(Embed(m.path, dirs, c))
+            }
         }
         let cx = rename.Context { module: m, mods: view(m, named, loading.resolved), own: rename.own_items(m.items), gens: [], found: embeds.found(calls), trusted, olds: [] }
         for i in m.items {
@@ -485,7 +571,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
     let (promoted, next_id) = forwarders.forwarders(items, next_id)
     let names = promoted.map(rename.item_name)
     let _ = phases.mark(tm, "rename", t0)
-    Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, std_modules, embedded: st.embedded, manifest, std_manifest, next_id, forwarders: names, alias_uses: st.alias_uses, inputs: Some(inputs) }
+    Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, std_modules, embedded: st.embedded, manifest, std_manifest, next_id, forwarders: names, alias_uses: st.alias_uses, inputs: Some(inputs), cache: Cache { parses: loading.parses, renamed: if reused { setup.cache.flat_map(|c| c.renamed) } else { renamed } } }
 }
 
 // The modules found, by key, each with the name the program shows it by.
@@ -658,13 +744,13 @@ fn find_module(fs: Fs, std: Map[Str, Str], setup: Setup, pkg: Option[Str], from:
         let local = paths.concat(if root == "" { dir } else { root }, name + ".lmn")
         let here = beside(fs, place, local, from)
         inputs.push(Beside(local, from, here))
-        return if here { read_module(fs, place, local, name, false, false, mut inputs) } else { NotFound }
+        return if here { read_module(fs, setup, local, name, false, false, mut inputs) } else { NotFound }
     }
     let local = paths.concat(dir, name + ".lmn")
     let here = beside(fs, place, local, from)
     inputs.push(Beside(local, from, here))
     if here {
-        return read_module(fs, place, local, if rel == "" { name } else { rel + "/" + name }, false, false, mut inputs)
+        return read_module(fs, setup, local, if rel == "" { name } else { rel + "/" + name }, false, false, mut inputs)
     }
     // a file in a subdirectory finds the package's root modules too
     if root != "" && root != dir {
@@ -672,7 +758,7 @@ fn find_module(fs: Fs, std: Map[Str, Str], setup: Setup, pkg: Option[Str], from:
         let there = beside(fs, place, at_root, from)
         inputs.push(Beside(at_root, from, there))
         if there {
-            return read_module(fs, place, at_root, name, false, false, mut inputs)
+            return read_module(fs, setup, at_root, name, false, false, mut inputs)
         }
     }
     let (p, from_dep, undeclared) = {
@@ -689,11 +775,17 @@ fn find_module(fs: Fs, std: Map[Str, Str], setup: Setup, pkg: Option[Str], from:
             },
         }
     }
-    read_module(fs, place, p, name, from_dep, undeclared, mut inputs)
+    read_module(fs, setup, p, name, from_dep, undeclared, mut inputs)
 }
 
-fn read_module(fs: Fs, place: disk.Place, p: Str, rel: Str, from_dep: Bool, undeclared: Bool, mut inputs: List[Input]) -> Lookup {
-    match fs.read(place.locate(p)) {
+fn read_module(fs: Fs, setup: Setup, p: Str, rel: Str, from_dep: Bool, undeclared: Bool, mut inputs: List[Input]) -> Lookup {
+    match setup.overlay.get(p) {
+        Some(text) => {
+            return Found(p, rel, text, from_dep, undeclared)
+        },
+        None => {},
+    }
+    match fs.read(setup.place.locate(p)) {
         Ok(text) => Found(p, rel, text, from_dep, undeclared),
         Err(_) => {
             inputs.push(Read(p, None))
@@ -805,11 +897,26 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
                 }
                 let file = l.files.len()
                 l.files.push(diag.Source { path: p, text })
-                let (f, next_id) = match parser.parse_file(text, file, l.next_id) {
-                    Ok(parsed) => parsed,
-                    Err(e) => {
-                        return Err((l.files, from_parse(e)))
+                let first = if setup.cache.is_some() { file * block() } else { l.next_id }
+                let ck = p + "\0{file}"
+                let hit = match setup.cache.flat_map(|c| c.parses.get(ck)) {
+                    Some(x) if x.text == text && x.first == first => Some((x.parsed, x.next)),
+                    _ => None,
+                }
+                let (f, next_id) = match hit {
+                    Some(x) => x,
+                    None => match parser.parse_file(text, file, first) {
+                        Ok(parsed) => {
+                            l.parsed = l.parsed + 1
+                            parsed
+                        },
+                        Err(e) => {
+                            return Err((l.files, from_parse(e)))
+                        },
                     },
+                }
+                if setup.cache.is_some() {
+                    l.parses[ck] = Parsed { text, parsed: f, first, next: next_id }
                 }
                 // tests and main belong to the program being run, not its modules
                 let items = f.items.filter(|i| match i {
@@ -821,8 +928,7 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
                 let dir = if std_file || from_dep { "" } else { paths.dirname(rel) }
                 let module = rename.new_module(rel, p, file, items, with_regex(items, f.uses), root, if dir == "." { "" } else { dir }, package, from_dep)
                 l.mods[key] = module
-                l.next_id = next_id
-                l.parsed = l.parsed + 1
+                l.next_id = l.next_id.max(next_id)
                 l = visit(fs, std, setup, l, module)?
             },
         }

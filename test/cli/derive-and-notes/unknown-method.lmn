@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let n = [1].size_of()
+}

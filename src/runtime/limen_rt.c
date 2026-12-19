@@ -1018,7 +1018,8 @@ W_RT void w_usage(const char *m) {
    ships with Limen did when the OCaml `limen` started it, and finds the
    working directory in PWD, set here from getcwd. git never stops to ask
    for a password, and LIMEN_BIN names this executable, for `limen lsp`
-   (limen-lsp beside it) and the programs the MCP server runs. That server
+   with LIMEN_LSP=ocaml (limen-lsp beside it) and the programs the MCP
+   server runs. That server
    sets LIMEN_NEW_SESSION for them: a session of its own puts everything this
    process starts in one process group, which the time limit stops whole. */
 #ifdef __APPLE__
@@ -4662,6 +4663,37 @@ W_RT WStr *Cap_stdin_line(bool *ok) {
     from = w_in_len;
     if (w_in_fill() == -2) { w_in_release(); w_cancel_unwind(); }
   }
+}
+/* The next n bytes of input, or what is left at its end; nothing when n is
+   0 or less. */
+W_RT WStr *Cap_stdin_read(int64_t n) {
+  w_out_unhold();
+  if (n <= 0) return Str_from("", 0);
+  w_in_acquire();
+  while (w_in_len < n && !w_in_eof) if (w_in_fill() == -2) { w_in_release(); w_cancel_unwind(); }
+  int64_t k = w_in_len < n ? w_in_len : n;
+  WStr *s = Str_from(w_in_buf ? w_in_buf : "", k);
+  w_in_consume(k);
+  w_in_release();
+  return s;
+}
+/* Whether a read would not wait: input is buffered or waiting to be read, or
+   it has ended. Under WebAssembly there is no way to ask, and it says yes. */
+W_RT bool Cap_stdin_ready(void) {
+  w_in_acquire();
+  bool r = w_in_len > 0 || w_in_eof;
+#ifndef LIMEN_WASM
+  if (!r) {
+    struct pollfd p = { 0, POLLIN, 0 };
+    int k;
+    do k = poll(&p, 1, 0); while (k < 0 && errno == EINTR);
+    r = k != 0;
+  }
+#else
+  r = true;
+#endif
+  w_in_release();
+  return r;
 }
 W_RT WStr *Cap_stdin_all(void) {
   w_out_unhold();

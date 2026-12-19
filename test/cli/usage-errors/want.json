@@ -1,0 +1,129 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "usage: build",
+      "run": [
+        "limen",
+        "build"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "limen: build needs a FILE"
+      ]
+    },
+    {
+      "name": "usage: add a b",
+      "run": [
+        "limen",
+        "add",
+        "a",
+        "b"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "limen: add takes one NAME"
+      ]
+    },
+    {
+      "name": "usage: fmt --check",
+      "run": [
+        "limen",
+        "fmt",
+        "--check"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "limen: fmt needs at least one FILE"
+      ]
+    },
+    {
+      "name": "usage: fmt --pub-fields --write a.lmn",
+      "run": [
+        "limen",
+        "fmt",
+        "--pub-fields",
+        "--write",
+        "a.lmn"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "limen: --pub-fields is gone since Limen 1.0"
+      ]
+    },
+    {
+      "name": "usage: fmt --bogus a.lmn",
+      "run": [
+        "limen",
+        "fmt",
+        "--bogus",
+        "a.lmn"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "limen: unknown fmt option --bogus"
+      ]
+    },
+    {
+      "name": "usage: doc --all",
+      "run": [
+        "limen",
+        "doc",
+        "--all"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "limen: doc needs a FILE"
+      ]
+    },
+    {
+      "name": "usage: doc a.lmn -o",
+      "run": [
+        "limen",
+        "doc",
+        "a.lmn",
+        "-o"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "limen: -o needs a file"
+      ]
+    },
+    {
+      "name": "usage: doc --bogus a.lmn",
+      "run": [
+        "limen",
+        "doc",
+        "--bogus",
+        "a.lmn"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "limen: unknown doc option --bogus"
+      ]
+    },
+    {
+      "name": "usage: caps a.lmn --all --all",
+      "run": [
+        "limen",
+        "caps",
+        "a.lmn",
+        "--all",
+        "--all"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "limen: caps takes one FILE"
+      ]
+    }
+  ]
+}

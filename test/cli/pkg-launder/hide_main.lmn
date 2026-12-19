@@ -1,0 +1,16 @@
+use hide
+
+struct G {
+    o: Stdout,
+}
+
+fn give(self: G) -> Stdout {
+    self.o
+}
+
+fn main(root: Root) {
+    let c = channel(1)
+    c.send(root.stdout)
+    hide.via_chan(c)
+    hide.via_iface(G { o: root.stdout })
+}

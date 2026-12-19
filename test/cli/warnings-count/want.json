@@ -1,0 +1,63 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "run": [
+        "limen",
+        "check",
+        "warned.lmn"
+      ],
+      "exit": 0,
+      "stdout": "ok\n",
+      "stderr_has": [
+        "\n1 warning\n"
+      ]
+    },
+    {
+      "name": "warnings-not-in-dev-build",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "warned.lmn",
+        "-o",
+        "warned"
+      ],
+      "exit": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    {
+      "name": "warnings-in-build",
+      "run": [
+        "limen",
+        "build",
+        "--emit-c",
+        "warned.lmn",
+        "-o",
+        "warned"
+      ],
+      "exit": 0,
+      "stderr_has": [
+        "\n1 warning\n"
+      ]
+    },
+    {
+      "write": {
+        "warned.lmn": "fn main() {\n    let n = match 1 {\n        _ => 1,\n        2 => 2,\n    }\n    let s: Int = \"x\"\n}\n"
+      }
+    },
+    {
+      "name": "errors-and-warnings-count",
+      "run": [
+        "limen",
+        "check",
+        "warned.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "\n1 error, 1 warning\n"
+      ]
+    }
+  ]
+}

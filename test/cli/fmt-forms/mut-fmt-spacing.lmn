@@ -1,0 +1,3 @@
+fn f(mut   n: Int) {}
+fn main(root: Root) { let mut k = 0
+ f(mut    k) }

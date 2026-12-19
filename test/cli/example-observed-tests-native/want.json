@@ -1,0 +1,17 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "run": [
+        "limen",
+        "test",
+        "--native",
+        "@TEST@/../examples/observed.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "2 tests, 0 failed"
+      ]
+    }
+  ]
+}

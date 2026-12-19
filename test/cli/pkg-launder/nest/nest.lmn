@@ -1,0 +1,11 @@
+pub interface Inner {
+    fn give(self) -> Stdout
+}
+
+pub interface Outer {
+    fn get(self) -> dyn Inner
+}
+
+pub fn nested[T: Outer](x: T) {
+    x.get().give().print("nested")
+}

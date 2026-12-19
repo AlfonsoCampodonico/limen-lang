@@ -1,0 +1,15 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "built with -DLIMEN_TOOL, a program holds every argument, file and variable",
+      "run": [
+        "sh",
+        "-c",
+        "limen build --emit-c t.lmn -o t && ${CC:-cc} -w -DLIMEN_TOOL -o t t.c -lm -lpthread && env -u PWD ./t --grant fs=x -- y"
+      ],
+      "exit": 0,
+      "stdout": "[\"--grant\", \"fs=x\", \"--\", \"y\"] true 0 true\n"
+    }
+  ]
+}

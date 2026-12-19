@@ -13,7 +13,8 @@
 #                                         and builds and runs a program
 # The C is the same on every platform: the release writes it once
 # (limen-VERSION.c.gz) and builds each platform's limen from it, which
-# hands `lsp` to the OCaml compiler installed beside it as limen-lsp.
+# hands `lsp` to the OCaml compiler installed beside it as limen-lsp only
+# with LIMEN_LSP=ocaml (for one release).
 # `bin` and `check` need no OCaml, so a machine with only a C compiler can
 # build and check it. The flags are Native.command's (src/native.ml), so
 # but for -DLIMEN_TOOL the binary is the one `limen build selfhost/limen.lmn`
