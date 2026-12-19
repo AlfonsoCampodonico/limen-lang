@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "try-error-mismatch.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0202"]
+}

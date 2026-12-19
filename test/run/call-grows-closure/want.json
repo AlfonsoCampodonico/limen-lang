@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "call-grows-closure.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0118"]
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "call-grows.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0118",
+  "says": "`f` calls itself with type arguments that grow: it calls `f` with `T` = `List[T]`"
+}

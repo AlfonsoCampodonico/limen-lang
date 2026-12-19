@@ -1,0 +1,7 @@
+pub interface Area {
+    fn area(self) -> Int
+}
+
+pub fn sum(xs: List[dyn Area]) -> Int {
+    xs.map(|x| x.area()).sum()
+}

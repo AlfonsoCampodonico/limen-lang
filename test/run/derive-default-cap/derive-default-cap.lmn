@@ -1,0 +1,5 @@
+@derive(default)
+struct O {
+    h: Net,
+}
+fn main() {}

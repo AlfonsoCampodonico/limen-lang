@@ -1,0 +1,6 @@
+foreign "c" {
+    blocking fn qsort(base: Handle, n: Int, size: Int, compare: fn(Handle, Handle) -> Int32)
+}
+
+fn main() {
+}

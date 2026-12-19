@@ -1,0 +1,13 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let push = |mut xs: List[Int], x: Int| {
+        xs.push(x)
+    }
+    let mut ys: List[Int] = []
+    let mut i = 0
+    while i < 100000 {
+        push(mut ys, i)
+        i = i + 1
+    }
+    out.print("{ys.len()}")
+}

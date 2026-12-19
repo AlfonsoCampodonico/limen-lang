@@ -1,0 +1,6 @@
+use meter
+fn main(root: Root) {
+    let mut m = meter.new()
+    m.total = 1
+    root.stdout.print("{m.total()}")
+}

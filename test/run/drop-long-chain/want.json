@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "drop-long-chain.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[199999, 1, 200000] 299999\n",
+  "stderr": "",
+  "exit": 0
+}

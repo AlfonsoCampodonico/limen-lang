@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "place-rhs-var.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[0, 1] 0\n",
+  "stderr": "",
+  "exit": 0
+}

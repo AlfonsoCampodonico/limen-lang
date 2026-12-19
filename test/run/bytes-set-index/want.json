@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "bytes-set-index.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: index 2 is out of range for bytes of length 2\n",
+  "exit": 1
+}

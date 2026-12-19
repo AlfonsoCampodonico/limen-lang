@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "default-option.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0133",
+  "says": "`default()` has no value for `Option[Int]`"
+}

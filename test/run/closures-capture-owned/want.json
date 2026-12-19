@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "closures-capture-owned.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[1, 2, 3] [\"<a>\", \"<bb>\", \"<ccc>\"] [11, 12, 13] [\"a\", \"bb\", \"ccc\"]\n",
+  "stderr": "",
+  "exit": 0
+}

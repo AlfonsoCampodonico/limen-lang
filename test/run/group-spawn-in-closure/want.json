@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "group-spawn-in-closure.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0310"]
+}

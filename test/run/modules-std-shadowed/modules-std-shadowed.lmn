@@ -1,0 +1,7 @@
+use hex
+use url
+
+fn main(root: Root) {
+    let d = hex.Digest { text: "x" }
+    root.stdout.print("{hex.encode("ab".to_bytes())} {hex.digit(97)} {url.decode("%41%62") ?? "?"} {d}")
+}

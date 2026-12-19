@@ -1,0 +1,8 @@
+foreign "c" {
+    pub struct Div { pub quot: Int32, pub rem: Int32 }
+    pub fn div(a: Int32, b: Int32) -> Div
+}
+
+pub fn half(f: Foreign, n: Int) -> Div {
+    div(f, n.to_int32(), 2)
+}

@@ -1,0 +1,41 @@
+interface Container[T] {
+    fn get(self, i: Int) -> Option[T]
+    fn len(self) -> Int
+}
+
+struct Bag {
+    items: List[Str],
+}
+
+fn get(self: Bag, i: Int) -> Option[Str] {
+    self.items.get(i)
+}
+
+fn len(self: Bag) -> Int {
+    self.items.len()
+}
+
+fn first[C: Container[T], T](c: C) -> Option[T] {
+    c.get(0)
+}
+
+fn count[C: Container[Int]](c: C) -> Int {
+    let mut total = 0
+    for i in 0..<c.len() {
+        total = total + (c.get(i) ?? 0)
+    }
+    total
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let b = Bag { items: ["a", "b"] }
+    let f = first(b)
+    out.print("{f} {first([1, 2, 3])} {count([4, 5, 6])}")
+    let x = first(b) ?? "none"
+    out.print(x.to_upper())
+    let boxes: List[dyn Container[Str]] = [b, Bag { items: [] }]
+    for c in boxes {
+        out.print("{c.len()} {c.get(1)}")
+    }
+}

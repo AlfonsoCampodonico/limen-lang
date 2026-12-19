@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-time-tzif-negative-count.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Err(\"time: `x` is not a TZif zone file\")\nErr(\"time: `y` is not a TZif zone file\")\n",
+  "stderr": "",
+  "exit": 0
+}

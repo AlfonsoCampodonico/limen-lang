@@ -1,0 +1,32 @@
+struct P {
+    name: Str,
+    tags: List[Str],
+}
+
+fn people(n: Int) -> Iter[P] {
+    let mut tags: List[Str] = []
+    for i in 0..<n {
+        let name = "p{i}"
+        tags.push(name)
+        yield P { name: name.to_upper(), tags }
+    }
+}
+
+fn words(s: Str) -> Iter[Str] {
+    for w in s.split(" ") {
+        if w == "stop" {
+            return
+        }
+        yield w
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    for p in people(3) {
+        out.print("{p.name} {p.tags}")
+    }
+    let mut g = people(5)
+    let _ = g.next()
+    out.print("{words("a b stop c").to_list()} {words("x").to_list()}")
+}

@@ -1,0 +1,21 @@
+foreign "c" {
+    blocking fn usleep(us: Int32) -> Int32
+}
+
+fn main(root: Root) {
+    let f = root.foreign
+    let clock = root.clock
+    let mut k = 0
+    while k < 20 {
+        group g until clock.after(1) {
+            g.go(|| {
+                usleep(f, 20000)
+                1
+            })
+        }
+        clock.sleep(25)
+        k = k + 1
+    }
+    clock.sleep(100)
+    root.stdout.print("{k}")
+}

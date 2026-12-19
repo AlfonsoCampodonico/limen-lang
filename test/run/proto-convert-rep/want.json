@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "proto-convert-rep.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0212",
+  "says": "`protobuf.encode` cannot convert `A`: it holds `B`, represented as `List[Int]`, which has no protobuf form"
+}

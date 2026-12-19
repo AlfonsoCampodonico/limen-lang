@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "std-regex-must.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: regex: missing `)`\n",
+  "exit": 1
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "rand-bytes-negative.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: rand.bytes: negative length -1\n",
+  "exit": 1
+}

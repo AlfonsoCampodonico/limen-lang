@@ -1,0 +1,22 @@
+struct Item {
+    name: Str,
+    tags: List[Str],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let words = "one two three four five six seven eight nine ten".split(" ")
+    let items = words.map(|w| Item { name: w + "!", tags: w.chars() })
+    out.print("{words.group_by(|w| w.len()).values()}")
+    out.print("{words.chunks(4)} {words.windows(9).len()} {words.windows(2)[0]}")
+    out.print("{words.flat_map(|w| [w, w.to_upper()]).take(4)} {words.zip(items.map(|i| i.tags.len())).take(3)}")
+    out.print("{items.partition(|i| i.tags.contains("e")).0.map(|i| i.name)}")
+    out.print("{items.sort_by(|i| i.name).map(|i| i.name).take(3)} {items.max_by(|i| i.tags.len()).map(|i| i.tags)}")
+    out.print("{items.min_by(|i| i.name).map(|i| i.name)} {items.find(|i| i.tags.len() == 5).map(|i| i.name)}")
+    out.print("{words.distinct_by(|w| w.len())} {words.chunk_by(|w| w.len()).len()} {words.tally().len()}")
+    let groups = items.group_by(|i| i.tags.len())
+    let names = groups.map_values(|is| is.map(|i| i.name))
+    out.print("{names} {names.filter(|k, v| v.len() > 2)}")
+    out.print("{names.merge(map([(3, ["x"]), (9, ["y"])]))}")
+    out.print("{words.with_index().filter(|p| p.0 % 4 == 0).map(|p| p.1)} {words.take_while(|w| w.len() == 3)} {words.skip_while(|w| w != "eight")}")
+}

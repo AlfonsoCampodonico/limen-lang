@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "multiline-string-join-last.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0009"]
+}

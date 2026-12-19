@@ -1,0 +1,700 @@
+fn bits(x: Float) -> Str {
+    if x != x {
+        return "nan"
+    }
+    if x == 1.0 / 0.0 {
+        return "inf"
+    }
+    if x == -1.0 / 0.0 {
+        return "-inf"
+    }
+    if x == 0.0 {
+        return if 1.0 / x < 0.0 { "-0" } else { "0" }
+    }
+    let mut a = if x < 0.0 { -x } else { x }
+    let mut e = 0
+    let big = 18446744073709551616.0
+    while a >= big {
+        a = a / big
+        e = e + 64
+    }
+    while a >= 2.0 {
+        a = a / 2.0
+        e = e + 1
+    }
+    while a < 1.0 / big {
+        a = a * big
+        e = e - 64
+    }
+    while a < 1.0 {
+        a = a * 2.0
+        e = e - 1
+    }
+    let m = (a * 4503599627370496.0).to_int()
+    "{if x < 0.0 { "-" } else { "" }}{m}p{e - 52}"
+}
+
+fn digest(xs: List[Str]) -> Int {
+    let mut h = 7
+    for x in xs {
+        h = h * 1000003 + x.len()
+        for c in x.bytes() {
+            h = h * 31 + c
+        }
+    }
+    h
+}
+
+fn u8_one(out: Stdout, a: UInt8) {
+    out.print("u8 {a} -> {a.to_int()} {a.to_str()} {bits(a.to_float())} {a.to_float().to_fixed(0)} {~a} {a.to_uint8()} {a.to_uint16()} {a.to_uint32()} {a.to_uint64()} {[-1, 0, 1, 8, 9].map(|n| (a.rotate_left(n), a.rotate_right(n)))}")
+    // shift counts either side of the width
+    out.print("u8 {a} shift -> {[7, 8, 9].map(|n| (a << n.to_uint8(), a >> n.to_uint8()))}")
+}
+
+fn u8_pair(out: Stdout, a: UInt8, b: UInt8) {
+    let d = if b != (0).to_uint8() { "{a / b} {a % b}" } else { "-" }
+    out.print("u8 {a} {b} -> {a + b} {a - b} {a * b} {d} {a << b} {a >> b} {a & b} {a | b} {a ^ b} {a.min(b)} {a.max(b)} {a < b} {a <= b} {a > b} {a >= b} {a == b} {a != b}")
+}
+
+fn u8_ra_0() -> List[UInt8] {
+    [
+        (87).to_uint8(),
+        (111).to_uint8(),
+        (193).to_uint8(),
+        (47).to_uint8(),
+        (221).to_uint8(),
+        (199).to_uint8(),
+        (43).to_uint8(),
+        (52).to_uint8(),
+        (204).to_uint8(),
+        (25).to_uint8(),
+        (14).to_uint8(),
+        (145).to_uint8(),
+        (115).to_uint8(),
+        (244).to_uint8(),
+        (26).to_uint8(),
+        (212).to_uint8(),
+        (143).to_uint8(),
+        (19).to_uint8(),
+        (42).to_uint8(),
+        (227).to_uint8()
+    ]
+}
+
+fn u8_ra_1() -> List[UInt8] {
+    [
+        (235).to_uint8(),
+        (18).to_uint8(),
+        (141).to_uint8(),
+        (131).to_uint8(),
+        (206).to_uint8(),
+        (71).to_uint8(),
+        (128).to_uint8(),
+        (97).to_uint8(),
+        (190).to_uint8(),
+        (113).to_uint8(),
+        (71).to_uint8(),
+        (251).to_uint8(),
+        (53).to_uint8(),
+        (205).to_uint8(),
+        (120).to_uint8(),
+        (151).to_uint8(),
+        (137).to_uint8(),
+        (91).to_uint8(),
+        (40).to_uint8(),
+        (13).to_uint8()
+    ]
+}
+
+fn u8_ra_2() -> List[UInt8] {
+    [
+        (28).to_uint8(),
+        (120).to_uint8(),
+        (221).to_uint8(),
+        (176).to_uint8(),
+        (123).to_uint8(),
+        (97).to_uint8(),
+        (142).to_uint8(),
+        (102).to_uint8(),
+        (182).to_uint8(),
+        (204).to_uint8()
+    ]
+}
+
+fn u8_rb_0() -> List[UInt8] {
+    [
+        (4).to_uint8(),
+        (236).to_uint8(),
+        (9).to_uint8(),
+        (76).to_uint8(),
+        (9).to_uint8(),
+        (9).to_uint8(),
+        (173).to_uint8(),
+        (7).to_uint8(),
+        (2).to_uint8(),
+        (187).to_uint8(),
+        (146).to_uint8(),
+        (240).to_uint8(),
+        (19).to_uint8(),
+        (217).to_uint8(),
+        (165).to_uint8(),
+        (10).to_uint8(),
+        (2).to_uint8(),
+        (6).to_uint8(),
+        (214).to_uint8(),
+        (2).to_uint8()
+    ]
+}
+
+fn u8_rb_1() -> List[UInt8] {
+    [
+        (224).to_uint8(),
+        (5).to_uint8(),
+        (9).to_uint8(),
+        (10).to_uint8(),
+        (5).to_uint8(),
+        (241).to_uint8(),
+        (6).to_uint8(),
+        (8).to_uint8(),
+        (172).to_uint8(),
+        (152).to_uint8(),
+        (7).to_uint8(),
+        (5).to_uint8(),
+        (1).to_uint8(),
+        (5).to_uint8(),
+        (9).to_uint8(),
+        (0).to_uint8(),
+        (226).to_uint8(),
+        (9).to_uint8(),
+        (129).to_uint8(),
+        (247).to_uint8()
+    ]
+}
+
+fn u8_rb_2() -> List[UInt8] {
+    [
+        (3).to_uint8(),
+        (6).to_uint8(),
+        (25).to_uint8(),
+        (8).to_uint8(),
+        (243).to_uint8(),
+        (185).to_uint8(),
+        (28).to_uint8(),
+        (205).to_uint8(),
+        (113).to_uint8(),
+        (184).to_uint8()
+    ]
+}
+
+fn u16_one(out: Stdout, a: UInt16) {
+    out.print("u16 {a} -> {a.to_int()} {a.to_str()} {bits(a.to_float())} {a.to_float().to_fixed(0)} {~a} {a.to_uint8()} {a.to_uint16()} {a.to_uint32()} {a.to_uint64()} {[-1, 0, 1, 16, 17].map(|n| (a.rotate_left(n), a.rotate_right(n)))}")
+    // shift counts either side of the width
+    out.print("u16 {a} shift -> {[15, 16, 17].map(|n| (a << n.to_uint16(), a >> n.to_uint16()))}")
+}
+
+fn u16_pair(out: Stdout, a: UInt16, b: UInt16) {
+    let d = if b != (0).to_uint16() { "{a / b} {a % b}" } else { "-" }
+    out.print("u16 {a} {b} -> {a + b} {a - b} {a * b} {d} {a << b} {a >> b} {a & b} {a | b} {a ^ b} {a.min(b)} {a.max(b)} {a < b} {a <= b} {a > b} {a >= b} {a == b} {a != b}")
+}
+
+fn u16_ra_0() -> List[UInt16] {
+    [
+        (3074).to_uint16(),
+        (19312).to_uint16(),
+        (57597).to_uint16(),
+        (17654).to_uint16(),
+        (9806).to_uint16(),
+        (12752).to_uint16(),
+        (53405).to_uint16(),
+        (43065).to_uint16(),
+        (27000).to_uint16(),
+        (34391).to_uint16(),
+        (8386).to_uint16(),
+        (25705).to_uint16(),
+        (47850).to_uint16(),
+        (26179).to_uint16(),
+        (17326).to_uint16(),
+        (11172).to_uint16(),
+        (56182).to_uint16(),
+        (29810).to_uint16(),
+        (21417).to_uint16(),
+        (55918).to_uint16()
+    ]
+}
+
+fn u16_ra_1() -> List[UInt16] {
+    [
+        (36552).to_uint16(),
+        (29151).to_uint16(),
+        (41780).to_uint16(),
+        (52227).to_uint16(),
+        (19853).to_uint16(),
+        (15569).to_uint16(),
+        (51152).to_uint16(),
+        (45522).to_uint16(),
+        (2857).to_uint16(),
+        (14676).to_uint16(),
+        (44730).to_uint16(),
+        (64808).to_uint16(),
+        (24722).to_uint16(),
+        (51680).to_uint16(),
+        (30752).to_uint16(),
+        (43721).to_uint16(),
+        (33753).to_uint16(),
+        (12595).to_uint16(),
+        (24349).to_uint16(),
+        (62677).to_uint16()
+    ]
+}
+
+fn u16_ra_2() -> List[UInt16] {
+    [
+        (65268).to_uint16(),
+        (24465).to_uint16(),
+        (56961).to_uint16(),
+        (13170).to_uint16(),
+        (32323).to_uint16(),
+        (59374).to_uint16(),
+        (27578).to_uint16(),
+        (41406).to_uint16(),
+        (16088).to_uint16(),
+        (40531).to_uint16()
+    ]
+}
+
+fn u16_rb_0() -> List[UInt16] {
+    [
+        (11).to_uint16(),
+        (0).to_uint16(),
+        (15).to_uint16(),
+        (17).to_uint16(),
+        (52199).to_uint16(),
+        (41729).to_uint16(),
+        (4).to_uint16(),
+        (17).to_uint16(),
+        (18).to_uint16(),
+        (12524).to_uint16(),
+        (4745).to_uint16(),
+        (10).to_uint16(),
+        (6).to_uint16(),
+        (56318).to_uint16(),
+        (14).to_uint16(),
+        (4).to_uint16(),
+        (9).to_uint16(),
+        (10).to_uint16(),
+        (11).to_uint16(),
+        (17).to_uint16()
+    ]
+}
+
+fn u16_rb_1() -> List[UInt16] {
+    [
+        (15).to_uint16(),
+        (26277).to_uint16(),
+        (49603).to_uint16(),
+        (21226).to_uint16(),
+        (14).to_uint16(),
+        (60566).to_uint16(),
+        (41504).to_uint16(),
+        (14).to_uint16(),
+        (9).to_uint16(),
+        (18).to_uint16(),
+        (8).to_uint16(),
+        (27835).to_uint16(),
+        (32881).to_uint16(),
+        (33495).to_uint16(),
+        (4).to_uint16(),
+        (18).to_uint16(),
+        (17).to_uint16(),
+        (12).to_uint16(),
+        (9).to_uint16(),
+        (49).to_uint16()
+    ]
+}
+
+fn u16_rb_2() -> List[UInt16] {
+    [
+        (13).to_uint16(),
+        (60843).to_uint16(),
+        (3951).to_uint16(),
+        (60846).to_uint16(),
+        (26827).to_uint16(),
+        (20168).to_uint16(),
+        (55254).to_uint16(),
+        (3186).to_uint16(),
+        (8607).to_uint16(),
+        (2).to_uint16()
+    ]
+}
+
+fn u32_one(out: Stdout, a: UInt32) {
+    out.print("u32 {a} -> {a.to_int()} {a.to_str()} {bits(a.to_float())} {a.to_float().to_fixed(0)} {~a} {a.to_uint8()} {a.to_uint16()} {a.to_uint32()} {a.to_uint64()} {[-1, 0, 1, 32, 33].map(|n| (a.rotate_left(n), a.rotate_right(n)))}")
+    // shift counts either side of the width
+    out.print("u32 {a} shift -> {[31, 32, 33].map(|n| (a << n.to_uint32(), a >> n.to_uint32()))}")
+}
+
+fn u32_pair(out: Stdout, a: UInt32, b: UInt32) {
+    let d = if b != (0).to_uint32() { "{a / b} {a % b}" } else { "-" }
+    out.print("u32 {a} {b} -> {a + b} {a - b} {a * b} {d} {a << b} {a >> b} {a & b} {a | b} {a ^ b} {a.min(b)} {a.max(b)} {a < b} {a <= b} {a > b} {a >= b} {a == b} {a != b}")
+}
+
+fn u32_ra_0() -> List[UInt32] {
+    [
+        (1224550253).to_uint32(),
+        (3429515357).to_uint32(),
+        (480591918).to_uint32(),
+        (282825362).to_uint32(),
+        (3298479209).to_uint32(),
+        (4235782393).to_uint32(),
+        (3515642407).to_uint32(),
+        (3362327831).to_uint32(),
+        (70193484).to_uint32(),
+        (3339726691).to_uint32(),
+        (3337464568).to_uint32(),
+        (16115823).to_uint32(),
+        (1069731632).to_uint32(),
+        (3873532658).to_uint32(),
+        (210386218).to_uint32(),
+        (1835328461).to_uint32(),
+        (2048695976).to_uint32(),
+        (1393831141).to_uint32(),
+        (2492090462).to_uint32(),
+        (2616412989).to_uint32()
+    ]
+}
+
+fn u32_ra_1() -> List[UInt32] {
+    [
+        (1444878210).to_uint32(),
+        (395306360).to_uint32(),
+        (121474616).to_uint32(),
+        (1915351416).to_uint32(),
+        (1945405762).to_uint32(),
+        (837633158).to_uint32(),
+        (4255931147).to_uint32(),
+        (2891770394).to_uint32(),
+        (4163007374).to_uint32(),
+        (1574477133).to_uint32(),
+        (3672930099).to_uint32(),
+        (3862225863).to_uint32(),
+        (1631842034).to_uint32(),
+        (2856521635).to_uint32(),
+        (1289042248).to_uint32(),
+        (3666070306).to_uint32(),
+        (1022908669).to_uint32(),
+        (3770627521).to_uint32(),
+        (3853466728).to_uint32(),
+        (812264784).to_uint32()
+    ]
+}
+
+fn u32_ra_2() -> List[UInt32] {
+    [
+        (2867682597).to_uint32(),
+        (3356567631).to_uint32(),
+        (3458556589).to_uint32(),
+        (1014643443).to_uint32(),
+        (1784300992).to_uint32(),
+        (1959584460).to_uint32(),
+        (81409560).to_uint32(),
+        (1286132663).to_uint32(),
+        (2240116716).to_uint32(),
+        (2082755780).to_uint32()
+    ]
+}
+
+fn u32_rb_0() -> List[UInt32] {
+    [
+        (1703919504).to_uint32(),
+        (28).to_uint32(),
+        (532772354).to_uint32(),
+        (33).to_uint32(),
+        (3889691487).to_uint32(),
+        (3837907317).to_uint32(),
+        (3350999285).to_uint32(),
+        (1218315842).to_uint32(),
+        (20).to_uint32(),
+        (2884428413).to_uint32(),
+        (3638979511).to_uint32(),
+        (12).to_uint32(),
+        (6).to_uint32(),
+        (10).to_uint32(),
+        (1002036486).to_uint32(),
+        (2447217448).to_uint32(),
+        (8).to_uint32(),
+        (572650473).to_uint32(),
+        (3281038940).to_uint32(),
+        (4264461231).to_uint32()
+    ]
+}
+
+fn u32_rb_1() -> List[UInt32] {
+    [
+        (30).to_uint32(),
+        (26).to_uint32(),
+        (326225753).to_uint32(),
+        (26).to_uint32(),
+        (1911716341).to_uint32(),
+        (25).to_uint32(),
+        (32).to_uint32(),
+        (12).to_uint32(),
+        (1002339164).to_uint32(),
+        (17).to_uint32(),
+        (3407339607).to_uint32(),
+        (402411687).to_uint32(),
+        (29).to_uint32(),
+        (4003204936).to_uint32(),
+        (10).to_uint32(),
+        (3096864791).to_uint32(),
+        (3634467196).to_uint32(),
+        (15).to_uint32(),
+        (2574608394).to_uint32(),
+        (25).to_uint32()
+    ]
+}
+
+fn u32_rb_2() -> List[UInt32] {
+    [
+        (3172576876).to_uint32(),
+        (5).to_uint32(),
+        (4125020030).to_uint32(),
+        (682991899).to_uint32(),
+        (14).to_uint32(),
+        (3980316924).to_uint32(),
+        (11).to_uint32(),
+        (3742106003).to_uint32(),
+        (1725628477).to_uint32(),
+        (30).to_uint32()
+    ]
+}
+
+fn u64_one(out: Stdout, a: UInt64) {
+    out.print("u64 {a} -> {a.to_int()} {a.to_str()} {bits(a.to_float())} {a.to_float().to_fixed(0)} {~a} {a.to_uint8()} {a.to_uint16()} {a.to_uint32()} {a.to_uint64()} {[-1, 0, 1, 64, 65].map(|n| (a.rotate_left(n), a.rotate_right(n)))}")
+    // shift counts either side of the width
+    out.print("u64 {a} shift -> {[63, 64, 65].map(|n| (a << n.to_uint64(), a >> n.to_uint64()))}")
+}
+
+fn u64_pair(out: Stdout, a: UInt64, b: UInt64) {
+    let d = if b != (0).to_uint64() { "{a / b} {a % b}" } else { "-" }
+    out.print("u64 {a} {b} -> {a + b} {a - b} {a * b} {d} {a << b} {a >> b} {a & b} {a | b} {a ^ b} {a.min(b)} {a.max(b)} {a < b} {a <= b} {a > b} {a >= b} {a == b} {a != b}")
+}
+
+fn u64_ra_0() -> List[UInt64] {
+    [
+        (6316678624985074709).to_uint64(),
+        (5055071436458801809).to_uint64(),
+        (4796046613740524510).to_uint64(),
+        (-7388562579873183504).to_uint64(),
+        (6869224085228081695).to_uint64(),
+        (-4453047038589186672).to_uint64(),
+        (-3983892203321182893).to_uint64(),
+        (8301180150275423772).to_uint64(),
+        (7659905503246678976).to_uint64(),
+        (6067057347489992576).to_uint64(),
+        (-9126770869010565699).to_uint64(),
+        (5756531667106457070).to_uint64(),
+        (-448301240382317451).to_uint64(),
+        (1256061373832305152).to_uint64(),
+        (1575933966123873919).to_uint64(),
+        (1817663975044213480).to_uint64(),
+        (5502467695959459988).to_uint64(),
+        (7474818880857946188).to_uint64(),
+        (-4156784033134655692).to_uint64(),
+        (1992280020175336534).to_uint64()
+    ]
+}
+
+fn u64_ra_1() -> List[UInt64] {
+    [
+        (2671978877615791637).to_uint64(),
+        (-4777279563224241491).to_uint64(),
+        (5614658986101969500).to_uint64(),
+        (-7761126341962104643).to_uint64(),
+        (-8363328654862407732).to_uint64(),
+        (7713526067279313813).to_uint64(),
+        (7075962345618095048).to_uint64(),
+        (5000897957305299168).to_uint64(),
+        (-7133307156099908231).to_uint64(),
+        (6224961219368929981).to_uint64(),
+        (-5416441398192364892).to_uint64(),
+        (7791684141493678390).to_uint64(),
+        (-6405028277090277523).to_uint64(),
+        (5197603261417356403).to_uint64(),
+        (1297903676585133741).to_uint64(),
+        (-8174336767511833152).to_uint64(),
+        (8062753970775760452).to_uint64(),
+        (-7420221844039947811).to_uint64(),
+        (1615527285746393066).to_uint64(),
+        (3689875217631390650).to_uint64()
+    ]
+}
+
+fn u64_ra_2() -> List[UInt64] {
+    [
+        (-2938336909463955153).to_uint64(),
+        (-8586619536426905665).to_uint64(),
+        (-6325607773556991126).to_uint64(),
+        (-3095899524939224356).to_uint64(),
+        (2433440395340014293).to_uint64(),
+        (5624716621625857033).to_uint64(),
+        (5730667752711685569).to_uint64(),
+        (-5250345853567095338).to_uint64(),
+        (-8693994734035257224).to_uint64(),
+        (1195120824781727105).to_uint64()
+    ]
+}
+
+fn u64_rb_0() -> List[UInt64] {
+    [
+        (14).to_uint64(),
+        (256846239161176088).to_uint64(),
+        (40).to_uint64(),
+        (19).to_uint64(),
+        (37).to_uint64(),
+        (-4134107153453467285).to_uint64(),
+        (1).to_uint64(),
+        (50).to_uint64(),
+        (7756686028813154044).to_uint64(),
+        (1553657796869967938).to_uint64(),
+        (36).to_uint64(),
+        (30).to_uint64(),
+        (3954113581826390762).to_uint64(),
+        (18).to_uint64(),
+        (33).to_uint64(),
+        (5291936718080962742).to_uint64(),
+        (12).to_uint64(),
+        (879859984997332214).to_uint64(),
+        (11).to_uint64(),
+        (57).to_uint64()
+    ]
+}
+
+fn u64_rb_1() -> List[UInt64] {
+    [
+        (12).to_uint64(),
+        (21).to_uint64(),
+        (10).to_uint64(),
+        (8966719517839120706).to_uint64(),
+        (15).to_uint64(),
+        (-1661577773323199663).to_uint64(),
+        (65).to_uint64(),
+        (51).to_uint64(),
+        (1675973914257488686).to_uint64(),
+        (42).to_uint64(),
+        (32).to_uint64(),
+        (43).to_uint64(),
+        (1228948642564610627).to_uint64(),
+        (47).to_uint64(),
+        (42).to_uint64(),
+        (23).to_uint64(),
+        (8).to_uint64(),
+        (6956744532798716941).to_uint64(),
+        (-209149249890323288).to_uint64(),
+        (-3961869260065505514).to_uint64()
+    ]
+}
+
+fn u64_rb_2() -> List[UInt64] {
+    [
+        (6308269682483443223).to_uint64(),
+        (388494435425119215).to_uint64(),
+        (10).to_uint64(),
+        (43).to_uint64(),
+        (5089688160020717397).to_uint64(),
+        (-5057972575984817371).to_uint64(),
+        (-41680755885510840).to_uint64(),
+        (13).to_uint64(),
+        (58).to_uint64(),
+        (8).to_uint64()
+    ]
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let u8_es = [
+        (0).to_uint8(),
+        (1).to_uint8(),
+        (255).to_uint8(),
+        (254).to_uint8(),
+        (128).to_uint8()
+    ]
+    let u8_ra = u8_ra_0() + u8_ra_1() + u8_ra_2()
+    let u8_rb = u8_rb_0() + u8_rb_1() + u8_rb_2()
+    for a in u8_es + u8_ra {
+        u8_one(out, a)
+    }
+    for a in u8_es {
+        for b in u8_es {
+            u8_pair(out, a, b)
+        }
+    }
+    for i in 0..<u8_ra.len() {
+        u8_pair(out, u8_ra[i], u8_rb[i])
+    }
+    let u16_es = [
+        (0).to_uint16(),
+        (1).to_uint16(),
+        (65535).to_uint16(),
+        (65534).to_uint16(),
+        (32768).to_uint16()
+    ]
+    let u16_ra = u16_ra_0() + u16_ra_1() + u16_ra_2()
+    let u16_rb = u16_rb_0() + u16_rb_1() + u16_rb_2()
+    for a in u16_es + u16_ra {
+        u16_one(out, a)
+    }
+    for a in u16_es {
+        for b in u16_es {
+            u16_pair(out, a, b)
+        }
+    }
+    for i in 0..<u16_ra.len() {
+        u16_pair(out, u16_ra[i], u16_rb[i])
+    }
+    let u32_es = [
+        (0).to_uint32(),
+        (1).to_uint32(),
+        (4294967295).to_uint32(),
+        (4294967294).to_uint32(),
+        (2147483648).to_uint32()
+    ]
+    let u32_ra = u32_ra_0() + u32_ra_1() + u32_ra_2()
+    let u32_rb = u32_rb_0() + u32_rb_1() + u32_rb_2()
+    for a in u32_es + u32_ra {
+        u32_one(out, a)
+    }
+    for a in u32_es {
+        for b in u32_es {
+            u32_pair(out, a, b)
+        }
+    }
+    for i in 0..<u32_ra.len() {
+        u32_pair(out, u32_ra[i], u32_rb[i])
+    }
+    let u64_es = [
+        (0).to_uint64(),
+        (1).to_uint64(),
+        (-1).to_uint64(),
+        (-2).to_uint64(),
+        (-9223372036854775807 - 1).to_uint64(),
+        (9223372036854775807).to_uint64(),
+        (-9223372036854775807).to_uint64(),
+        (-9223372036854774785).to_uint64(),
+        (-9223372036854774784).to_uint64(),
+        (-9223372036854774783).to_uint64(),
+        (-1025).to_uint64()
+    ]
+    let u64_ra = u64_ra_0() + u64_ra_1() + u64_ra_2()
+    let u64_rb = u64_rb_0() + u64_rb_1() + u64_rb_2()
+    for a in u64_es + u64_ra {
+        u64_one(out, a)
+    }
+    for a in u64_es {
+        for b in u64_es {
+            u64_pair(out, a, b)
+        }
+    }
+    for i in 0..<u64_ra.len() {
+        u64_pair(out, u64_ra[i], u64_rb[i])
+    }
+}

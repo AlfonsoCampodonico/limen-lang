@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "select-timeout-stress.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "1999000\n",
+  "stderr": "",
+  "exit": 0
+}

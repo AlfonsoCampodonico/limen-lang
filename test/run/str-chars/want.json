@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "str-chars.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[h][é][l][l][o][,][ ][世][界][!]\n[1, 1, 1, 1, 4] [] [\"a\", \"b\"] true\n",
+  "stderr": "",
+  "exit": 0
+}

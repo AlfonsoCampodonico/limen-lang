@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "user-op-missing.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "`fn mul(self: P, other: P) -> P` gives it `*`"
+}

@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let mut n = 1
+    let f = || { n = 2 }
+}

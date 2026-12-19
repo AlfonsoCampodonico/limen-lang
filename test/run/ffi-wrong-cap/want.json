@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "ffi-wrong-cap.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201"]
+}

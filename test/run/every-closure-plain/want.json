@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "every-closure-plain.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "expected `fn(mut Acc, Int) -> ()`, found `fn(Acc, Int) -> ()`"
+}

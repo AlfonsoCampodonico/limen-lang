@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "every-foreign-kept.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0330",
+  "says": "a callback to C cannot take a `mut` parameter"
+}

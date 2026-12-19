@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "ffi-struct-libc.lmn",
+  "grants": ["foreign=c"],
+  "args": [],
+  "stdout": "Div { quot: -3, rem: 2 } -28 LongDiv { quot: 1285714285, rem: 5 }\n",
+  "stderr": "",
+  "exit": 0
+}

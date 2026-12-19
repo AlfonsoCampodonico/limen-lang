@@ -1,0 +1,19 @@
+struct Node {
+    v: Int,
+    next: Option[Node],
+}
+
+struct Tree {
+    v: Int,
+    kids: List[Tree],
+}
+
+fn sum(t: Tree) -> Int {
+    t.kids.fold(t.v, |a, k| a + sum(k))
+}
+
+fn main(root: Root) {
+    let n = Node { v: 1, next: Some(Node { v: 2, next: None }) }
+    let t = Tree { v: 1, kids: [Tree { v: 2, kids: [] }, Tree { v: 3, kids: [Tree { v: 4, kids: [] }] }] }
+    root.stdout.print("{n} {sum(t)}")
+}

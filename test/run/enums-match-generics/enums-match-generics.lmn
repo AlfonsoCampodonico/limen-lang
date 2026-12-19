@@ -1,0 +1,8 @@
+enum T { Leaf(Int), Pair(Int, Int), Empty }
+fn sum(t: T) -> Int { match t { Leaf(n) => n, Pair(a, b) => a + b, Empty => 0 } }
+fn pick[A](c: Bool, a: A, b: A) -> A { if c { a } else { b } }
+fn main(root: Root) {
+    let out = root.stdout
+    let ts = [Leaf(3), T.Pair(1, 2), Empty]
+    out.print("{ts.map(sum)} {pick(false, "a", "b")}")
+}

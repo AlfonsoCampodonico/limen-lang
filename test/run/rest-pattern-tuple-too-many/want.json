@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "rest-pattern-tuple-too-many.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0107"]
+}

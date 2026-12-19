@@ -1,0 +1,6 @@
+use shape
+
+fn gen[T](x: T) -> shape.Of[T] {
+    shape.of()
+}
+fn main() {}

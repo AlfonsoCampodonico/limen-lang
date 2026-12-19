@@ -1,0 +1,67 @@
+struct ParseError {
+    line: Int,
+}
+
+fn message(self: ParseError) -> Str {
+    "bad line {self.line}"
+}
+
+enum Problem {
+    Missing(Str),
+    Late,
+}
+
+fn message(self: Problem) -> Str {
+    match self {
+        Missing(what) => "missing {what}",
+        Late => "late",
+    }
+}
+
+fn parse(s: Str) -> Result[Int, ParseError] {
+    match s.parse_int() {
+        Some(n) => Ok(n),
+        None => Err(ParseError { line: 3 }),
+    }
+}
+
+fn risky() -> Result[Int, Str] {
+    Err("boom")
+}
+
+fn check(n: Int) -> Result[Int, Problem] {
+    if n > 10 {
+        Err(Late)
+    } else if n < 0 {
+        Err(Missing("sign"))
+    } else {
+        Ok(n)
+    }
+}
+
+fn step(s: Str, fail: Bool) -> Result[Int, dyn Error] {
+    let n = parse(s)?
+    let m = check(n)?
+    let r = if fail { risky()? } else { 0 }
+    let caught = catch(|| [1][m])?
+    Ok(m + r + caught)
+}
+
+fn describe(r: Result[Int, dyn Error]) -> Str {
+    match r {
+        Ok(n) => "ok {n}",
+        Err(e) => "err {e.message()} cause {e.cause().is_some()}",
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(describe(step("x", false)))
+    out.print(describe(step("20", false)))
+    out.print(describe(step("-1", false)))
+    out.print(describe(step("0", true)))
+    out.print(describe(step("2", false)))
+    out.print(describe(step("0", false)))
+    let errs: List[dyn Error] = ["plain", ParseError { line: 7 }, Denied("no")]
+    out.print(errs.map(|e| e.message()).join(" | "))
+}

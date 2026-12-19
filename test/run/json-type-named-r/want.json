@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "json-type-named-r.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "{\"v\":1,\"next\":{\"v\":2}} true\n{\"Cons\":[1,\"Nil\"]} true\n{\"Node\":[{\"Leaf\":{\"v\":1,\"next\":{\"v\":2}}},{\"Leaf\":{\"v\":3}}]} true\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,9 @@
+foreign "c" {
+    fn strlen(s: Str) -> Int
+}
+
+fn main(root: Root) {
+    let f = strlen
+    let g = |s: Str| strlen(root.foreign, s)
+    root.stdout.print("{g("ab")}")
+}

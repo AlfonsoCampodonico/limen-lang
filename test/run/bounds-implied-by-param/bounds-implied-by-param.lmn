@@ -1,0 +1,31 @@
+interface Shape {
+    fn area(self) -> Float
+}
+
+struct Box[T: Shape] {
+    item: T,
+}
+
+struct Sq {
+    s: Float,
+}
+
+fn area(self: Sq) -> Float {
+    self.s
+}
+
+struct Blob {
+    n: Int,
+}
+
+fn twice[T](b: Box[T]) -> Float {
+    b.item.area() * 2.0
+}
+
+fn wrap[T: Shape](x: T) -> Box[T] {
+    Box { item: x }
+}
+
+fn main() {
+    let a = twice(wrap(Sq { s: 1.0 }))
+}

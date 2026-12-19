@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "embed-modules.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["auth"],
+  "stdout": "hi x hi x x x\n",
+  "stderr": "",
+  "exit": 0
+}

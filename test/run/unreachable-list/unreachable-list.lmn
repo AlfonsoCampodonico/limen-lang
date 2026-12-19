@@ -1,0 +1,8 @@
+fn f(xs: List[Int]) -> Int {
+    match xs {
+        [] => 0,
+        [_, ..] => 1,
+        [a] => a,
+    }
+}
+fn main() {}

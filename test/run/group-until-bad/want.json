@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "group-until-bad.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0003"]
+}

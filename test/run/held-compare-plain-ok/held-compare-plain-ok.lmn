@@ -1,0 +1,21 @@
+use list
+
+struct Client { net: Net, name: Str }
+struct App { client: Client, out: Stdout, count: Int }
+enum Sink { ToOut(Stdout), Nowhere }
+struct Node { val: Int, next: Option[Node], log: Stdout }
+struct Box[T] { item: T }
+interface Named {
+    fn label(self) -> Str
+}
+fn label(self: App) -> Str {
+    self.client.name
+}
+
+fn main(root: Root) {
+    let xs = [Box { item: 1 }]
+    let b = xs.contains(xs[0])
+    let i = list.index_of(xs, xs[0])
+    let s = [1, 2].sort()
+    assert_eq(xs, xs)
+}

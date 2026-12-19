@@ -1,0 +1,3 @@
+test "t" (a: virtual Clock, b: Clock) {
+    assert(true)
+}

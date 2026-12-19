@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "group-until-sockets.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "[None, None] [None] [5, 0]\n",
+  "stderr": "",
+  "exit": 0
+}

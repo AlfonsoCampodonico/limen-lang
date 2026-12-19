@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "default-param.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0133",
+  "says": "it is the type parameter `T`"
+}

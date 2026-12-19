@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "derive-shape-self-generic.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Node(item: Str, next: Option[^Node])\nOk(Node { item: \"a\", next: Some(Node { item: \"b\", next: None }) })\n",
+  "stderr": "",
+  "exit": 0
+}

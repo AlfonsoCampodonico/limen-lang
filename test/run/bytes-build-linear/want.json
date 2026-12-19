@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "bytes-build-linear.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "3000000 382493856\n",
+  "stderr": "",
+  "exit": 0
+}

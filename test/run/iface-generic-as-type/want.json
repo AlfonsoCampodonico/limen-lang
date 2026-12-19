@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "iface-generic-as-type.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0102"]
+}

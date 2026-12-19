@@ -1,0 +1,21 @@
+use json
+
+struct Id {
+    n: Int,
+}
+
+struct Box[T] {
+    x: T,
+}
+
+@encode
+fn f(x: Id) -> Str {
+    ""
+}
+
+@decode
+fn h(s: Int) -> Result[Id, Str] {
+    Err("")
+}
+
+fn main() {}

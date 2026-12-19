@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let v: Simd[Int, 2] = [1, 2]
+    let k: Array[Int, 2] = [3, 4]
+    root.stdout.print("{v.shuffle_with(v, k)}")
+}

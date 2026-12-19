@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "ffi-struct-shapes.lmn",
+  "grants": ["foreign=limentest"],
+  "args": [],
+  "stdout": "P2 { a: -2, b: 1 } T3 { a: 2, b: 3, c: 1 }\nV2 { x: 1.75, y: 1.0 } V3 { x: 2.0, y: 4.0, z: 6.0 }\nV4 { a: 1.5, b: 3.0, c: 4.5, d: 6.0 } NX { n: 12, x: 2.0 } XK { x: 3.5, k: 42 }\nBig { a: 4, b: 6, on: false, h: Handle { addr: 103 }, x: 3.0 }\n87654321 30728.0\n807049 7 3\n",
+  "stderr": "",
+  "exit": 0
+}

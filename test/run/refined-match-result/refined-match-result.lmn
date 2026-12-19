@@ -1,0 +1,10 @@
+type Port = Int where 1..=65535
+
+fn pick(b: Bool) -> Port {
+    match b {
+        true => 0,
+        false => 80,
+    }
+}
+
+fn main() {}

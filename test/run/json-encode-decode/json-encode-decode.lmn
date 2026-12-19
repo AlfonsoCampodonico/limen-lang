@@ -1,0 +1,79 @@
+use json
+
+struct Todo {
+    id: Int,
+    title: Str,
+    done: Bool,
+    tags: List[Str],
+    note: Option[Str],
+}
+
+enum Shape {
+    Point,
+    Circle(Float),
+    Rect(Float, Float),
+}
+
+struct Pair[A, B] {
+    first: A,
+    second: B,
+}
+
+struct Node {
+    value: Int,
+    next: Option[Node],
+}
+
+struct Doc {
+    todos: List[Todo],
+    shapes: List[Shape],
+    counts: Map[Str, Int],
+    pair: (Int, Str),
+    raw: json.Value,
+    both: Pair[Int, Option[Shape]],
+    chain: Node,
+    result: Result[Int, Str],
+}
+
+fn read(s: Str) -> Result[Todo, Str] {
+    let t: Todo = json.decode(s)?
+    Ok(Todo { id: t.id + 1, title: t.title, done: t.done, tags: t.tags, note: t.note })
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let t = Todo { id: 1, title: "buy milk", done: false, tags: ["home"], note: None }
+    out.print(json.encode(t))
+    let mut counts: Map[Str, Int] = map()
+    counts["a"] = 1
+    let d = Doc {
+        todos: [t],
+        shapes: [Shape.Point, Shape.Circle(1.5), Shape.Rect(2.0, 3.0)],
+        counts,
+        pair: (7, "x"),
+        raw: json.Arr([json.Null, json.Int(1)]),
+        both: Pair { first: 1, second: Some(Shape.Point) },
+        chain: Node { value: 1, next: Some(Node { value: 2, next: None }) },
+        result: Err("no"),
+    }
+    let s = json.encode(d)
+    out.print(s)
+    let back: Result[Doc, Str] = json.decode(s)
+    out.print("round trip: {back == Ok(d)}")
+    out.print("{read("\{\"id\": 2, \"title\": \"x\", \"done\": true, \"tags\": [], \"extra\": 1\}")}")
+    for bad in [
+        "[1]",
+        "\{\"id\": \"2\"\}",
+        "\{\"id\": 2\}",
+        "\{\"id\": 2.5, \"title\": \"x\", \"done\": true, \"tags\": []\}",
+        "\{\"id\": 2, \"title\": \"x\", \"done\": true, \"tags\": [1]\}",
+        "\{\"id\": 2,",
+    ] {
+        out.print("{read(bad)}")
+    }
+    let shapes: Result[List[Shape], Str] = json.decode("[\"Point\", \{\"Circle\": 2\}, \{\"Rect\": [1]\}]")
+    out.print("{shapes}")
+    let other: Result[List[Shape], Str] = json.decode("[\"Square\"]")
+    out.print("{other}")
+    out.print([1, 2].map(json.encode).join(" "))
+}

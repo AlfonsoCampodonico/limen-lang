@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "as-pattern-wild.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0003"]
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-k8s.lmn",
+  "grants": ["fs=@FIXTURE@:ro"],
+  "args": [],
+  "stdout": "hello-site.yaml: StaticSite hello\noperator.yaml: Namespace limen-system\noperator.yaml: ServiceAccount site-operator\noperator.yaml: ClusterRole limen-site-operator\noperator.yaml: ClusterRoleBinding limen-site-operator\noperator.yaml: Role site-operator-lease\noperator.yaml: RoleBinding site-operator-lease\noperator.yaml: Deployment site-operator\nstaticsite-crd.yaml: CustomResourceDefinition staticsites.limen.dev\nInt(1) Seq([Str(\"site\")])\n[\"<!doctype html>\", \"<title>hello</title>\", \"<h1>Served by a Limen operator</h1>\"]\nSome(\"kind-dev\") Some(\"https://127.0.0.1:6443\") Some(\"admin\") Some(\"abc.def\")\n2 [\"Service\", \"Deployment\"] Some(2)\nline 5, column 1: a second document; parse reads one, parse_all reads a stream of several\nOk(Null) Ok([]) Ok(Null)\n",
+  "stderr": "",
+  "exit": 0
+}

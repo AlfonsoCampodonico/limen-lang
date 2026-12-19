@@ -1,0 +1,12 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let mut b = bytes([])
+    for i in 0..<3000000 {
+        b.push(i & 255)
+    }
+    let mut s = 0
+    for i in 0..<b.len() {
+        s = s + b[i]
+    }
+    out.print("{b.len()} {s}")
+}

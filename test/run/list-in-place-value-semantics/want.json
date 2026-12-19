@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "list-in-place-value-semantics.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[10, 2, 3, 4] [1, 2, 3]\n[1, 2, 3] [1, 2, 3, 5]\n[10, 2, 3, 4] [-1, 2, 3, 4, 99]\n2 3\n[1, 2] [0, 2, 3]\n[1, 2, 3, 10, 20, 30]\n[4, 1, 6, 4]\n[[9, 9], [2], [1]] [1]\n499500 1000 999 0 false true\nErr(\"index 5 is out of range for a list of length 2\")\n",
+  "stderr": "",
+  "exit": 0
+}

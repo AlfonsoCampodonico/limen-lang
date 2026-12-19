@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-hash-float.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0132",
+  "says": "`Float` cannot be a map key"
+}

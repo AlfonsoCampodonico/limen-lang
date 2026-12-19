@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "deprecated-type-generic.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["lib"],
+  "codes": ["W0003"]
+}

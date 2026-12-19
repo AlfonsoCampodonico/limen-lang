@@ -1,0 +1,16 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let base = bytes_of(1, 1000)
+    let r = group g {
+        for i in 0..<16 {
+            g.go(|| {
+                let mut c = base
+                c[0] = i
+                c.push(i)
+                c.push_all(base)
+                c[0] + c[1000] + c.len()
+            })
+        }
+    }
+    out.print("{r.sum()} {base[0]} {base.len()}")
+}

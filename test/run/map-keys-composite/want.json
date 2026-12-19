@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "map-keys-composite.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "{Pos { x: 1, y: 2 }: \"c\", Pos { x: 0, y: 0 }: \"b\"} Some(\"b\") false\n{(1, \"a\"): 11} [(1, \"a\")]\nblue [(Red, \"red\"), (Rgb(0, 0, 255), \"blue\"), (Rgb(0, 255, 0), \"green\")]\n1 None true\n407 930\n",
+  "stderr": "",
+  "exit": 0
+}

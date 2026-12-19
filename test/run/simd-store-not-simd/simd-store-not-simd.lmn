@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let mut b = bytes_of(0, 4)
+    b.put_simd(0, 3)
+}

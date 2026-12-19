@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "proto-unknown.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Ok(T1 { a: 150 })\n",
+  "stderr": "",
+  "exit": 0
+}

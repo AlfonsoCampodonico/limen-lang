@@ -1,0 +1,20 @@
+use shape
+
+@derive(shape)
+struct Row {
+    name: Str @key("full-name") @tag("table.width=20"),
+    secret: Str @tag("table.skip", "audit"),
+    age: Int,
+}
+
+fn main(root: Root) {
+    let s: shape.Of[Row] = shape.of()
+    match s.ty {
+        shape.Struct(_, fs) => {
+            for f in fs {
+                root.stdout.print("{f.key} {f.tags} {shape.tag(f, "table.skip")} {shape.tag(f, "table.width")} {shape.tag(f, "table")}")
+            }
+        },
+        _ => {},
+    }
+}

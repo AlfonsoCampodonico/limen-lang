@@ -1,0 +1,25 @@
+foreign "c" {
+    fn abs(n: Int32) -> Int32
+        requires n != -2147483648.to_int32()
+        ensures result >= 0.to_int32()
+    fn labs(n: Int) -> Int
+        ensures result == n
+    fn frexp(x: Float, mut exp: Int32) -> Float
+        ensures x == 0.0 || exp != old(exp)
+    fn strtol(s: Str, end: Out[Handle], base: Int32) -> Int
+        requires 2 <= base.to_int() && base.to_int() <= 36
+        ensures result.0 >= 0
+}
+
+fn main(root: Root) {
+    let f = root.foreign
+    root.stdout.print("{abs(f, -5.to_int32())}")
+    let mut e: Int32 = 0.to_int32()
+    let m = frexp(f, 8.0, mut e)
+    root.stdout.print("{m} {e}")
+    let (n, _) = strtol(f, "42", 10.to_int32())
+    root.stdout.print("{n}")
+    root.stdout.print("{catch { strtol(f, "42", 1.to_int32()) }}")
+    root.stdout.print("{labs(f, 3)}")
+    root.stdout.print("{catch { labs(f, -3) }}")
+}

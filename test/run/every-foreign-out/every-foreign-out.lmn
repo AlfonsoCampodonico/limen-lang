@@ -1,0 +1,5 @@
+foreign "c" {
+    fn bad(mut s: Out[Int])
+}
+
+fn main(root: Root) {}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "catch-in-task-frees-request.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[\"500\", \"500\", \"500\"]\n",
+  "stderr": "",
+  "exit": 0
+}

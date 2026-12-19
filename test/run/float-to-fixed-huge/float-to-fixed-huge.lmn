@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{1.7976931348623157e308.to_fixed(30).len()} {(-1.7976931348623157e308).to_fixed(30).len()} {(-1.7976931348623157e308).to_fixed(30).slice(0, 4)}")
+}

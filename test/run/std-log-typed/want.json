@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-log-typed.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "INFO  served path=\"/a b\" status=200 seconds=0.25 cached=false k=v n=-7\n{\"level\":\"info\",\"msg\":\"served\",\"path\":\"/a b\",\"status\":200,\"seconds\":0.25,\"cached\":false,\"k\":\"v\",\"n\":-7}\n{\"level\":\"warn\",\"msg\":\"floats\",\"whole\":3.0,\"big\":1.5e+21,\"small\":1e-07,\"nan\":\"nan\",\"inf\":\"inf\",\"ninf\":\"-inf\",\"min\":-9223372036854775808}\n{\"level\":\"error\",\"msg\":\"strings\",\"id\":\"42\",\"t\":\"true\",\"t2\":true}\n2025-11-11T18:22:05.123Z DEBUG not written, only built path=\"/a b\" status=200 seconds=0.25 cached=false k=v n=-7\n{\"level\":\"error\",\"msg\":\"x\\ny\",\"ok\":true}\n{\"level\":\"info\",\"msg\":\"plain\",\"n\":\"1\"}\nWarn Warn false Info\nWARN  shown svc=api task=1\nDebug Debug true false\nDEBUG working svc=api task=1 worker=1\nDEBUG working svc=api task=1 worker=2\nINFO  shown again svc=api task=1\nError Error Error Error Warn\n",
+  "stderr": "",
+  "exit": 0
+}

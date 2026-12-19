@@ -1,0 +1,17 @@
+use geo
+
+struct Sq {
+    s: Int,
+}
+
+fn area(self: Sq) -> Int {
+    self.s * self.s
+}
+
+fn show[T: geo.Area](x: T) -> Int {
+    geo.twice(x) + x.area()
+}
+
+fn main(root: Root) {
+    root.stdout.print("{show(Sq { s: 3 })}")
+}

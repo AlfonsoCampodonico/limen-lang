@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "list-truncate-negative.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: cannot truncate a list of length 2 to -1\n",
+  "exit": 1
+}

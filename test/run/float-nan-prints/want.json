@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "float-nan-prints.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "nan nan [nan] nan\n",
+  "stderr": "",
+  "exit": 0
+}

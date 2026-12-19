@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "contract-try.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0142"]
+}

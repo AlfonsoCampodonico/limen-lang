@@ -1,0 +1,10 @@
+use json
+
+fn main(root: Root) {
+    for s in ["\{\"a\": [1, 2.5e1, \"\\u0041\"]\}", "[1 2]", "\"\\x\""] {
+        match json.parse(s) {
+            Ok(v) => root.stdout.print(json.stringify(v)),
+            Err(e) => root.stdout.print(e),
+        }
+    }
+}

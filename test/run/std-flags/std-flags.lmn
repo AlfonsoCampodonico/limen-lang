@@ -1,0 +1,50 @@
+use flags
+
+fn grep_spec() -> flags.Spec {
+    flags.spec("grep", "Print the lines of FILE that match PATTERN.")
+        .flag("ignore-case", "i", "match without regard to case")
+        .flag("verbose", "v", "say more")
+        .option("max", "m", "stop after NUM matching lines").value_name("NUM").default("0")
+        .option("tag", "", "a tag to add")
+        .option("ratio", "r", "a ratio")
+        .option("out", "o", "where to write").required()
+        .positional("PATTERN", "what to look for")
+        .rest("FILE", "files to read")
+}
+
+fn show(args: List[Str]) -> Str {
+    match grep_spec().parse(args) {
+        Ok(p) => "ok help={p.help} i={p.bool("ignore-case")} v={p.count("verbose")} max={p.int("max")} tag={p.all("tag")} ratio={p.float("ratio")} out={p.str("out")} pattern={p.arg("PATTERN")} rest={p.rest()}",
+        Err(e) => e,
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    for args in [
+        ["-o", "x", "foo"],
+        ["foo", "a.txt", "-iv", "--max=3", "b.txt", "-o", "out.txt", "--tag", "a", "--tag=b", "-vv"],
+        ["-m5", "-ox", "-r", "0.5", "--", "-i", "--max"],
+        ["-o", "x", "-", "-5", "pat"],
+        ["--help"],
+        ["-h", "--max", "zz"],
+        ["-o", "x", "--max", "zz", "p"],
+        ["-o", "x", "-r", "half", "p"],
+        ["foo"],
+        ["-o", "x"],
+        ["-o"],
+        ["--out"],
+        ["--nope", "x"],
+        ["-x"],
+        ["-o", "x", "--verbose=yes", "p"],
+    ] {
+        out.print("{args} -> {show(args)}")
+    }
+    out.print(grep_spec().usage())
+    out.print(grep_spec().help())
+    let simple = flags.spec("hello", "").flag("loud", "", "").flag("help", "", "custom help")
+    out.print(simple.help())
+    out.print("{simple.parse(["a"])}")
+    out.print("{simple.parse(["-h"]).map(|p| p.help)} {simple.parse(["--help"]).map(|p| p.bool("help"))}")
+    out.print("{grep_spec().parse(root.args()).map(|p| "{p.arg("PATTERN")} {p.str("out")} {p.rest()}")}")
+}

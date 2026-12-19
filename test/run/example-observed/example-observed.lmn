@@ -1,0 +1,183 @@
+// A service that can be watched while it runs: structured logs with typed
+// fields, a log level that changes without a restart, and metrics in the
+// Prometheus format.
+//
+//   GET /hello/NAME          a greeting
+//   PUT /log-level/LEVEL     debug, info, warn or error, from now on
+//   GET /metrics             what a Prometheus server scrapes
+//
+// With no arguments it runs a demo: the server and a client in one program,
+// over loopback, with the log on stdout.
+//
+//   limen run examples/observed.lmn --grant listen=127.0.0.1:0 --grant net=127.0.0.1
+//
+// To serve for real, on 127.0.0.1:8080 (or `serve ADDRESS`), with the log
+// as JSON lines on stderr:
+//
+//   limen run examples/observed.lmn --grant listen=127.0.0.1:8080 -- serve
+//   curl localhost:8080/hello/ada
+//   curl -X PUT localhost:8080/log-level/debug
+//   curl localhost:8080/metrics
+//
+// The routes get a logger, the shared level and the registry, and nothing
+// else. The registry is no capability: it is served only because `main`
+// mounts its route on the listener it was granted.
+use http
+use log
+use metrics
+
+// ---------- routes ----------
+
+// What the service does, with no logging and nothing measured yet, so the
+// tests below can call it with neither.
+fn api(level: log.LevelVar, reg: metrics.Registry) -> List[http.Route] {
+    let greeted = reg.counter("greetings_total", "Greetings sent.")
+    [
+        http.on("GET /hello/:name", |r, p| {
+            greeted.inc()
+            http.text(200, "hello, {p.get("name") ?? ""}\n")
+        }),
+        http.on("PUT /log-level/:level", |r, p| set_level(level, p.get("level") ?? "")),
+    ]
+}
+
+// The level every logger made from `level` writes at, in every task, from
+// this request on. A real service would keep a route like this one on a
+// listener of its own, or check who is asking.
+fn set_level(level: log.LevelVar, name: Str) -> http.Response {
+    match log.parse_level(name) {
+        Ok(l) => {
+            level.set(l)
+            http.text(200, "log level {log.level_name(l)}\n")
+        },
+        Err(e) => http.text(400, e + "\n"),
+    }
+}
+
+// `routes`, each request logged with what was asked and what was answered:
+// the status and the size as numbers and the outcome as a boolean, so a log
+// pipeline can compare them without parsing text.
+fn logged(l: log.Logger, routes: List[http.Route]) -> List[http.Route] {
+    routes.map(|route| {
+        let (pattern, handler) = route
+        let wrapped: http.Route = (pattern, |r: http.Request, p: http.Params| {
+            let req = l.field("method", r.method).field("path", r.path)
+            // written only while the level is debug
+            req.int("headers", r.headers.len()).debug("handling")
+            let resp = handler(r, p)
+            req.int("status", resp.status).int("bytes", resp.body.len()).bool("ok", resp.status < 400).info("request")
+            resp
+        })
+        wrapped
+    })
+}
+
+// The service's routes, logged to `l` and measured into `reg`, and the
+// route that serves the metrics, which is neither: a scrape every few
+// seconds would only be noise in both.
+fn routes(l: log.Logger, level: log.LevelVar, reg: metrics.Registry, clock: Clock) -> List[http.Route] {
+    reg.instrument(clock, logged(l, api(level, reg))) + [reg.route()]
+}
+
+// ---------- the demo client ----------
+
+fn call(net: Net, base: Str, method: Str, path: Str) -> Str {
+    match http.request(net, method, base + path) {
+        Ok(r) => "{method} {path} -> {r.status} {r.body.trim()}",
+        Err(e) => "{method} {path} -> {e}",
+    }
+}
+
+// The metrics as served, without the lines that depend on how long the
+// requests took.
+fn scrape(net: Net, base: Str) -> List[Str] {
+    match http.get(net, base + "/metrics") {
+        Ok(r) => ["GET /metrics -> {r.status} {r.header("content-type") ?? ""}"] + r.body.lines().filter(|line| !line.contains("_bucket") && !line.contains("_sum")),
+        Err(e) => ["GET /metrics -> {e}"],
+    }
+}
+
+fn demo_client(net: Net, port: Int) -> List[Str] {
+    let base = "http://127.0.0.1:{port}"
+    [
+        call(net, base, "GET", "/hello/ada"),
+        call(net, base, "PUT", "/log-level/loud"),
+        call(net, base, "PUT", "/log-level/debug"),
+        call(net, base, "GET", "/hello/grace"),
+    ] + scrape(net, base)
+}
+
+fn demo(root: Root) -> Result[(), IoError] {
+    let level = log.level_var(log.Info)
+    // on stdout and without a clock, so the demo prints the same every run
+    let l = log.to_stdout(root.stdout).json().level_from(level)
+    let api = routes(l, level, metrics.registry(), root.clock)
+    let listener = root.listen.on("127.0.0.1:0")?
+    let port = listener.port()
+    let net = root.net
+    // the client closes the listener when it is done, which stops the server
+    let results = group g {
+        g.go(|| {
+            let _ = http.serve_forever(listener, |r| http.route(r, api))
+            []
+        })
+        g.go(|| {
+            let lines = demo_client(net, port)
+            listener.close()
+            lines
+        })
+    }
+    for lines in results {
+        for line in lines {
+            root.stdout.print(line)
+        }
+    }
+    Ok(())
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let args = root.args()
+    if args.is_empty() || args[0] != "serve" {
+        return demo(root)
+    }
+    // `serve` or `serve ADDRESS`; the listen grant must allow that address
+    let address = if args.len() > 1 { args[1] } else { "127.0.0.1:8080" }
+    let level = log.level_var(log.Info)
+    let l = log.to_stderr(root.stderr).json().with_clock(root.clock).level_from(level)
+    let api = routes(l, level, metrics.registry(), root.clock)
+    let listener = root.listen.on(address)?
+    l.field("address", address).int("routes", api.len()).info("serving")
+    // told to stop (Ctrl-C, or a SIGTERM from what runs it), it answers the
+    // requests under way and returns
+    http.server(root.clock).serve_until(listener, root.signals.stop_requested(), |r| http.route(r, api))
+}
+
+// ---------- tests ----------
+// They call the router directly with a Request: no network, no log, and a
+// clock on virtual time.
+
+fn send(api: List[http.Route], method: Str, path: Str) -> http.Response {
+    http.route(http.new_request(method, path), api)
+}
+
+test "requests are counted by route pattern and status" (clock: virtual Clock) {
+    let reg = metrics.registry()
+    let measured = reg.instrument(clock, api(log.level_var(log.Info), reg)) + [reg.route()]
+    assert_eq(send(measured, "GET", "/hello/ada").body, "hello, ada\n")
+    assert_eq(send(measured, "GET", "/hello/grace").status, 200)
+    assert_eq(send(measured, "PUT", "/log-level/loud").status, 400)
+    let text = send(measured, "GET", "/metrics").body
+    assert(text.contains("greetings_total 2\n"))
+    assert(text.contains("http_requests_total\{method=\"GET\",route=\"/hello/:name\",status=\"200\"\} 2\n"))
+    assert(text.contains("http_requests_total\{method=\"PUT\",route=\"/log-level/:level\",status=\"400\"\} 1\n"))
+    assert(text.contains("http_request_duration_seconds_count\{method=\"GET\",route=\"/hello/:name\"\} 2\n"))
+}
+
+test "the level route changes the shared level" {
+    let level = log.level_var(log.Info)
+    let unmeasured = api(level, metrics.registry())
+    assert_eq(send(unmeasured, "PUT", "/log-level/debug").body, "log level debug\n")
+    assert_eq(level.get(), log.Debug)
+    assert_eq(send(unmeasured, "PUT", "/log-level/loud").status, 400)
+    assert_eq(level.get(), log.Debug)
+}

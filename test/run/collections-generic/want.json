@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "collections-generic.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Some(1) Some(\"a\") Some((1, \"y\"))\n{\"a\": \"al\", \"b\": \"bob\"} Some(\"b\")\ntrue {\"a\": 2, \"b\": 1} [5, 9]\n3 [(2, 2), (3, 3)]\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,28 @@
+use http
+
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let l = root.listen.on_tls("127.0.0.1:0", fs.read("kube/server.pem")?, fs.read("kube/server-key.pem")?)?
+    let url = "https://localhost:{l.port()}/"
+    let t = root.net.trusting(fs.read("kube/ca.pem")?)?
+    let got = group g {
+        g.go(|| "served {http.serve(l, 3, |r| http.text(200, "{r.method} {r.path}"))}")
+        g.go(|| {
+            let a = match http.request(t, "GET", url) {
+                Ok(r) => "{r.status} {r.body}",
+                Err(e) => "{e}",
+            }
+            let b = match t.get(url) {
+                Ok(r) => "{r.status} {r.body}",
+                Err(e) => "{e}",
+            }
+            let c = match http.request(root.net, "GET", url) {
+                Ok(r) => "{r.status} {r.body}",
+                Err(e) => "{e}",
+            }
+            "{a}\n{b}\n{c}"
+        })
+    }
+    root.stdout.print(got.join("\n"))
+    Ok(())
+}

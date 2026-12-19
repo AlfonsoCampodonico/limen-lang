@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-stringify-odd-tags.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "!t 3\nreads back as !t \"3\"\n!t x\nreads back as !t x\n!t null\nreads back as !t \"null\"\n- !a\n  - true\nreads back as - !a\n  - true\n30003 960003 true\ntrue\n",
+  "stderr": "",
+  "exit": 0
+}

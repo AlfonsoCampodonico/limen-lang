@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-generic-type.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0129",
+  "says": "`Box` has type parameters, so `c` converts every `Box[T]`: `fn c[T](x: Box[T]) -> R`"
+}

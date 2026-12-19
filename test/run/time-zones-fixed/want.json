@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "time-zones-fixed.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "+05:30 -03:30 UTC true\n2026-07-01T17:30:00.000+05:30 2026-07-01T08:30:00.000-03:30 2026-07-01T12:00:00.000+00:00\n08:30 -0330 -03:30 | 12:00 +0000 UTC | +05:30 -210 false 30\nonce 2026-03-29T06:00:00.000Z 2026-03-28T21:00:00.000Z None\nOk(0) Ok(330) Ok(-210) Ok(840) Ok(0) Ok(0)\nErr(\"time: expected `Z` or an offset at byte 0\") Err(\"time: expected `Z` or an offset at byte 0\") Err(\"time: expected a two-digit offset hour at byte 1\") Err(\"time: offset 24:00 is out of range\") Err(\"time: offset 05:60 is out of range\") Err(\"time: expected end of input at byte 6\")\nOk((1782907200000, 330)) Ok((1782907200250, -210)) Ok((1782907200000, 0))\nErr(\"time: expected `Z` or an offset at byte 19\") Err(\"time: expected `Z` or an offset at byte 10\") Err(\"time: expected a two-digit offset hour at byte 20\") Err(\"time: `0000-01-01T00:00:00+01:00` is outside the years 0 to 9999 in UTC\")\ntrue true true\n2026-07-01T17:30: Ok(\"once 2026-07-01T12:00:00.000Z\")\n2026-07-01T17:30:00Z: Ok(\"once 2026-07-01T17:30:00.000Z\")\n2026-07-01T17:30:00-03:30: Ok(\"once 2026-07-01T21:00:00.000Z\")\n2026-07-01: Ok(\"once 2026-06-30T18:30:00.000Z\")\n2026-07-01T17: Err(\"time: expected `:` at byte 13\")\n",
+  "stderr": "",
+  "exit": 0
+}

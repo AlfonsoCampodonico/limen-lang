@@ -1,0 +1,4 @@
+use old
+fn main(root: Root) {
+    root.stdout.print("{old.one()}")
+}

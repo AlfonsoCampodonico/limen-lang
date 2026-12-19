@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "kube-create-delete.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "POST /api/v1/namespaces?fieldManager=my%20op auth=- accept=application/json type=application/json body={\"kind\":\"Namespace\"}\nPOST /api/v1/namespaces?dryRun=All&fieldManager=m auth=- accept=application/json type=application/json body={}\nDELETE /api/v1/namespaces/x auth=- accept=application/json type=- body=\nDELETE /api/v1/namespaces/x auth=- accept=application/json type=application/json body={\"apiVersion\":\"v1\",\"kind\":\"DeleteOptions\",\"preconditions\":{\"uid\":\"u-1\"}}\nDELETE /api/v1/namespaces/x auth=- accept=application/json type=application/json body={\"apiVersion\":\"v1\",\"kind\":\"DeleteOptions\",\"preconditions\":{\"uid\":\"u-\\\"2\"}}\nDELETE /api/v1/namespaces/x auth=- accept=application/json type=application/json body={\"apiVersion\":\"v1\",\"kind\":\"DeleteOptions\",\"preconditions\":{\"uid\":\"\"}}\n201 {\"kind\":\"Namespace\"}\n409 {\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"exists\",\"reason\":\"AlreadyExists\",\"code\":409}\n200 {\"kind\":\"Status\"}\n200 {\"kind\":\"Status\"}\n409 {\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"uid\",\"reason\":\"Conflict\",\"code\":409}\n409 {\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"uid\",\"reason\":\"Conflict\",\"code\":409}\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,26 @@
+use yaml
+
+fn show(out: Stdout, s: Str) {
+    let shown = s.replace("\n", "\\n")
+    match yaml.parse(s) {
+        Ok(n) => out.print("{shown} => {n}"),
+        Err(e) => out.print("{shown} error: {e}"),
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    match yaml.parse("a: &x [1, 2]\nb: *x\n") {
+        Ok(n) => out.print("{n.get("b")}"),
+        Err(e) => out.print(e),
+    }
+    let cases = ["- &s hi\n- *s\n", "- &a 1\n- &a 2\n- *a\n", "[&a [1], &b [*a, *a], *b]", "x: &v !!str 12\ny: *v\n", "- &t !custom 1\n- *t\n", "&a [*a]", "- &a x\n- &a [*a]\n", "*nope", "- &a [&a x, *a]\n- *a\n"]
+    for s in cases {
+        show(out, s)
+    }
+    // anchors belong to their document
+    match yaml.parse_all("&a x\n--- \n*a\n") {
+        Ok(ns) => out.print("{ns}"),
+        Err(e) => out.print(e),
+    }
+}

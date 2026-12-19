@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "chan-producer-consumer.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[55, 0] Some(\"consumer saw 55\")\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "named-args-module.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["net2"],
+  "stdout": "h:8\n",
+  "stderr": "",
+  "exit": 0
+}

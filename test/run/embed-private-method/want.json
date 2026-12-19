@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "embed-private-method.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["auth"],
+  "codes": ["E0402"]
+}

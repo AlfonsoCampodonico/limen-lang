@@ -1,0 +1,86 @@
+use metrics
+
+fn why[T](r: Result[T, Str]) -> Str {
+    match r {
+        Ok(_) => "accepted",
+        Err(e) => e,
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let reg = metrics.registry()
+    out.print("[{reg.render()}]")
+    let jobs = reg.counter("jobs_total", "Jobs finished.")
+    let failed = reg.counter_vec("jobs_failed_total", "Jobs that failed,\nby \\reason\\ and \"queue\".", ["reason", "queue"])
+    let depth = reg.gauge("queue_depth", "")
+    let temp = reg.gauge_vec("temperature_celsius", "Temperature.", ["room"])
+    let took = reg.histogram("job_duration_seconds", "How long a job ran.", [0.1, 0.5, 1.0])
+    let sizes = reg.histogram_vec("job:size_bytes", "Sizes.", ["kind"], metrics.exponential_buckets(1.0, 10.0, 3))
+    let idle = reg.counter_vec("idle_total", "Registered, never counted.", ["a"])
+    // before anything is counted: zeros for what has no labels, no series
+    // yet for what has
+    out.write(reg.render())
+    out.print("--")
+    // many tasks, one total
+    let _ = group g {
+        for t in 0..<8 {
+            g.go(|| {
+                let mine = failed.labels(["timeout", "q{t % 2}"])
+                for _ in 0..<500 {
+                    jobs.inc()
+                    took.observe(0.25)
+                    depth.add(0.5)
+                    mine.add(2)
+                    failed.labels(["time\"out\n\\", "b"]).inc()
+                }
+            })
+        }
+    }
+    jobs.add(0)
+    depth.dec()
+    depth.inc()
+    depth.add(-0.25)
+    temp.labels(["lab"]).set(-3.5)
+    temp.labels(["attic"]).set(1.0 / 0.0)
+    temp.labels(["cellar"]).set(1e21)
+    took.observe(0.1)
+    took.observe(0.05)
+    took.observe(7.0)
+    took.observe(-1.0)
+    sizes.labels(["b"]).observe(5.0)
+    sizes.labels(["a"]).observe(5000.0)
+    sizes.labels(["a"]).observe(0.0 / 0.0)
+    out.write(reg.render())
+    out.print("--")
+    out.print("{jobs.value()} {failed.labels(["timeout", "q1"]).value()} {depth.value()} {temp.labels(["lab"]).value()} {took.count()} {took.buckets()} {took.sum()} {sizes.labels(["b"]).buckets()}")
+    out.print("{metrics.default_buckets()} {metrics.linear_buckets(0.0, 2.5, 3)} {metrics.content_type()}")
+    // what a program gets wrong panics where it is wrong
+    for bad in [
+        why(catch(|| reg.counter("jobs_total", ""))),
+        why(catch(|| reg.gauge("job_duration_seconds_sum", ""))),
+        why(catch(|| reg.gauge("job_duration_seconds", ""))),
+        why(catch(|| reg.histogram("jobs", "", [1.0]))),
+        why(catch(|| reg.histogram("x", "", [1.0, 1.0]))),
+        why(catch(|| reg.histogram("x", "", [1.0, 0.0 / 0.0]))),
+        why(catch(|| reg.histogram_vec("x", "", ["le"], []))),
+        why(catch(|| reg.counter("9lives", ""))),
+        why(catch(|| reg.counter("", ""))),
+        why(catch(|| reg.counter_vec("x", "", ["a:b"]))),
+        why(catch(|| reg.counter_vec("x", "", ["__name"]))),
+        why(catch(|| reg.counter_vec("x", "", ["a", "a"]))),
+        why(catch(|| failed.labels(["timeout"]))),
+        why(catch(|| idle.labels([]))),
+        why(catch(|| reg.gauge_vec("plain", "", []).labels(["v"]))),
+        why(catch(|| jobs.add(-1))),
+    ] {
+        out.print(bad)
+    }
+    // a refused registration left nothing behind
+    out.print("{reg.render().contains("# TYPE x ")} {reg.render().contains("# TYPE jobs histogram")} {jobs.value()}")
+    // two registries are two registries: the same name in each is two counters
+    let other = metrics.registry()
+    let other_jobs = other.counter("jobs_total", "")
+    other_jobs.inc()
+    out.print("{other_jobs.value()} {jobs.value()} {other.render().lines()}")
+}

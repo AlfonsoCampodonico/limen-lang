@@ -1,0 +1,9 @@
+{
+  "kind": "says",
+  "file": "modules-subdir-missing.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["util/strings", "util/inner", "helpers", "a/b/deep"],
+  "code": "E0401",
+  "says": "cannot find module `util/nowhere`"
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "revoke-eq.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201"]
+}

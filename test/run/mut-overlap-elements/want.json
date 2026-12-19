@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "mut-overlap-elements.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0214"]
+}

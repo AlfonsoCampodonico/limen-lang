@@ -1,0 +1,5 @@
+@derive(hash)
+struct A {
+    x: Float,
+}
+fn main() {}

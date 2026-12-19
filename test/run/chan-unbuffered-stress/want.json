@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "chan-unbuffered-stress.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "1498500 1000\n",
+  "stderr": "",
+  "exit": 0
+}

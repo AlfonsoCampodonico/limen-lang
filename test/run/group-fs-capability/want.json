@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "group-fs-capability.lmn",
+  "grants": ["fs=@FIXTURE@:ro"],
+  "args": [],
+  "stdout": "[true, true, false]\n",
+  "stderr": "",
+  "exit": 0
+}

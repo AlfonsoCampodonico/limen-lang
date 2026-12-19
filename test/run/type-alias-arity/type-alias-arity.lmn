@@ -1,0 +1,6 @@
+type Pair[T] = (T, T)
+
+fn main(root: Root) {
+    let p: Pair = (1, 2)
+    let q: Pair[Int, Int] = (1, 2)
+}

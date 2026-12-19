@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-billion-laughs.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "line 6, column 36: these aliases expand past the limit of 1000000 nodes\ntrue\n10\ntrue\nline 102, column 14: aliases nested more than 100 deep\n",
+  "stderr": "",
+  "exit": 0
+}

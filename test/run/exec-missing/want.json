@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "exec-missing.lmn",
+  "grants": ["exec=*"],
+  "args": [],
+  "stdout": "Err(Failed(\"exec: cannot run `limen-no-such-program`: No such file or directory\"))\n",
+  "stderr": "",
+  "exit": 0
+}

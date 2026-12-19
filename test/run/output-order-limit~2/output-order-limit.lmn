@@ -1,0 +1,18 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let mut s = "x"
+    for _ in 0..<20 {
+        s = s + s
+    }
+    let c: Chan[Int] = channel(0)
+    let _ = group g {
+        g.go(|| out.print("got {c.recv() ?? 0}"))
+        g.go(|| {
+            for _ in 0..<5 {
+                out.print(s)
+            }
+            c.send(5)
+        })
+    }
+    out.print("end")
+}

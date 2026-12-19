@@ -1,0 +1,55 @@
+use hash
+
+fn rep(b: Int, n: Int) -> Bytes {
+    bytes((0..<n).map(|_| b))
+}
+
+fn fed(h: hash.Hasher, data: Bytes, sizes: List[Int]) -> hash.Hasher {
+    let mut out = h
+    let mut at = 0
+    let mut i = 0
+    while at < data.len() {
+        let n = sizes[i % sizes.len()]
+        out = out.update(data.slice(at, at + n))
+        at = at + n
+        i = i + 1
+    }
+    out
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let data = bytes((0..<700).map(|i| (i * 7 + i / 13) % 256))
+    let key = rep(170, 131)
+    let splits = [[1], [3, 61], [63], [64], [65], [7, 128, 0, 200], [700]]
+    let mut same = 0
+    let mut differ = 0
+    for n in [0, 1, 55, 56, 63, 64, 65, 119, 120, 127, 128, 129, 500, 700] {
+        let d = data.slice(0, n)
+        for sz in splits {
+            let got = [
+                fed(hash.sha256_new(), d, sz).finish() == hash.sha256(d),
+                fed(hash.sha1_new(), d, sz).finish() == hash.sha1(d),
+                fed(hash.md5_new(), d, sz).finish() == hash.md5(d),
+                fed(hash.hmac_sha256_new(key), d, sz).finish() == hash.hmac_sha256(key, d),
+                fed(hash.hmac_sha1_new(key), d, sz).finish() == hash.hmac_sha1(key, d),
+                fed(hash.new(hash.Sha256), d, sz).finish_hex() == hash.sha256_hex(d),
+            ]
+            same = same + got.count(|x| x)
+            differ = differ + got.count(|x| !x)
+        }
+    }
+    out.print("{same} {differ}")
+    out.print(hash.sha256_new().update("ab".to_bytes()).update("c".to_bytes()).finish_hex())
+    out.print(hash.sha1_new().update("a".to_bytes()).update(bytes([])).update("bc".to_bytes()).finish_hex())
+    out.print(hash.md5_new().update("message ".to_bytes()).update("digest".to_bytes()).finish_hex())
+    out.print(hash.hmac_sha256_new("Jefe".to_bytes()).update("what do ya want ".to_bytes()).update("for nothing?".to_bytes()).finish_hex())
+    let base = hash.sha256_new().update("ab".to_bytes())
+    let h = base.update("c".to_bytes())
+    out.print("{h.finish_hex() == hash.sha256_hex("abc".to_bytes())} {base.finish_hex() == hash.sha256_hex("ab".to_bytes())}")
+    let mut m = hash.sha256_new()
+    for _ in 0..<1000 {
+        m = m.update(rep(97, 1000))
+    }
+    out.print(m.finish_hex())
+}

@@ -1,0 +1,35 @@
+use json
+use yaml
+
+struct Config {
+    @key("current-context") current_context: Str,
+    @key("certificate-authority-data") ca: Option[Str],
+    name: Str,
+}
+
+fn shown(s: Str) -> Str {
+    match yaml.parse(s) {
+        Ok(n) => match yaml.to_json(n) {
+            Ok(v) => json.stringify(v),
+            Err(e) => e,
+        },
+        Err(e) => e,
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let r: Result[Config, Str] = yaml.decode("current-context: prod\ncertificate-authority-data: abc\nname: x\n")
+    out.print("{r}")
+    match r {
+        Ok(c) => {
+            let s = yaml.encode(c)
+            out.print(shown(s))
+            let back: Result[Config, Str] = yaml.decode(s)
+            out.print("{back == Ok(c)} {c.current_context}")
+        },
+        Err(e) => out.print(e),
+    }
+    let none: Result[Config, Str] = yaml.decode("current-context: dev\nname: y\nca: ignored\n")
+    out.print("{none}")
+}

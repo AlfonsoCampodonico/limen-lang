@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "defer-in-tasks-tsan.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Err(\"worker 2 stops\")\n",
+  "stderr": "",
+  "exit": 0
+}

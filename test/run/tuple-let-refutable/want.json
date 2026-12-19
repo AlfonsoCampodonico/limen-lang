@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "tuple-let-refutable.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0204"]
+}

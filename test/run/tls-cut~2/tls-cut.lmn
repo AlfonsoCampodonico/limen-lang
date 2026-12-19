@@ -1,0 +1,30 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let port = root.args()[0]
+    let net = root.net
+    match net.get("https://127.0.0.1:{port}/framed") {
+        Ok(r) => out.print("{r.status} {r.body}"),
+        Err(e) => out.print("{e}"),
+    }
+    match net.get("https://127.0.0.1:{port}/close") {
+        Ok(r) => out.print("{r.status} {r.body}"),
+        Err(e) => out.print("{e}"),
+    }
+    match net.connect_tls("127.0.0.1:{port}") {
+        Ok(c) => {
+            let _ = c.write("GET /raw HTTP/1.1\r\n\r\n")
+            let mut got = ""
+            let mut last = Ok("")
+            let mut open = true
+            while open {
+                match c.read() {
+                    Ok(s) => if s == "" { open = false } else { got = got + s },
+                    Err(e) => { last = Err(e); open = false },
+                }
+            }
+            c.close()
+            out.print("{got.len()} {last}")
+        },
+        Err(e) => out.print("{e}"),
+    }
+}

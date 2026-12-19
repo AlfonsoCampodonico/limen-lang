@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "contract-foreign-out.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0143", "E0142", "E0142"]
+}

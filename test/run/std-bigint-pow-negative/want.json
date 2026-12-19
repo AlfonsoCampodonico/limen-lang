@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "std-bigint-pow-negative.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: bigint: pow with a negative power (-1)\n",
+  "exit": 1
+}

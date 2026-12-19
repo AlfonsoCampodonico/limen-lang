@@ -1,0 +1,14 @@
+use sql
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let db = sql.memory()?
+    db.exec(sql"CREATE TABLE t (x)")?
+    let copy = db
+    out.print("{db.close()} {copy.exec(sql"SELECT 1")} {db.query(sql"SELECT 1")} {db.last_id()} {db.close()}")
+    let a = sql.memory()?
+    let b = sql.memory()?
+    a.close()?
+    out.print("{a.exec(sql"SELECT 1").is_ok()} {b.exec(sql"SELECT 1").is_ok()}")
+    b.close()
+}

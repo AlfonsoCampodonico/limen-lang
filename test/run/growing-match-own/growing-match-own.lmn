@@ -1,0 +1,3 @@
+enum L { A, B, .. }
+fn f(l: L) -> Int { match l { A => 0, B => 1 } }
+fn main(root: Root) {}

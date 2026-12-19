@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "field-zero.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0128",
+  "says": "a field number is 1 to 536870911, and not 19000 to 19999, which protobuf keeps for itself"
+}

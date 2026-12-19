@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-default-dyn.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0132",
+  "says": "`dyn Show` has no default"
+}

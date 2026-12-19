@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "iface-wrong-signature.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0111"]
+}

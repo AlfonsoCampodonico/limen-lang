@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "field-reserved.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0128",
+  "says": "a field number is 1 to 536870911"
+}

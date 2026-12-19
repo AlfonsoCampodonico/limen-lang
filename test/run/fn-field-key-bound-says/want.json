@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "fn-field-key-bound-says.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0111",
+  "says": "`App` (it holds a function through `App.routes.run`) cannot be a map key"
+}

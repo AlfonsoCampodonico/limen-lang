@@ -1,0 +1,5 @@
+foreign "c" {
+    fn cb(f: fn(mut Int))
+}
+
+fn main(root: Root) {}

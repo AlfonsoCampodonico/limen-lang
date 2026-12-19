@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "mut-run-snapshot.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[1, 2]\n[5, 2]\n",
+  "stderr": "",
+  "exit": 0
+}

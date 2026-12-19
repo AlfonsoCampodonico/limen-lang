@@ -1,0 +1,23 @@
+fn checksum(self: Bytes) -> Int {
+    self.to_list().fold(0, |a, b| (a + b) % 256)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let b = bytes([104, 105, 0, 255])
+    let s = "hé".to_bytes()
+    out.print("{b} {b.len()} {b[1]} {b.get(9)} {b.slice(1, 3)} {s} {s.to_str()} {b.is_empty()}")
+    let c = b + s
+    out.print("{c.len()} {c == b + s} {b < s} {[s, b].sort()} {c.checksum()}")
+    let mut seen: Map[Bytes, Int] = map()
+    seen[b] = 1
+    seen[bytes([1])] = 2
+    seen[b] = seen[b] + 10
+    let ch: Chan[Bytes] = channel(1)
+    let got = group g {
+        g.go(|| ch.send(bytes([7])))
+        g.go(|| ch.recv() ?? bytes([]))
+    }
+    out.print("{seen} {bytes([]).to_str() == ""} {got}")
+    out.print("{catch(|| bytes([1, 256]))} {catch(|| b[4])}")
+}

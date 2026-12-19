@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "pure-if-run.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "call 0\ncall 1\ncall 2\n18 [2] [4] 6 5\n",
+  "stderr": "",
+  "exit": 0
+}

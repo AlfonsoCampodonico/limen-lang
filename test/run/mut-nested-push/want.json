@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "mut-nested-push.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0214"]
+}

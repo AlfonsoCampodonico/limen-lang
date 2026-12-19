@@ -1,0 +1,5 @@
+@derive(hash)
+struct A[T] {
+    t: T,
+}
+fn main() {}

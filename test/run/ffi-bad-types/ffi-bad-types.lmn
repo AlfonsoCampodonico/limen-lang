@@ -1,0 +1,8 @@
+foreign "c" {
+    fn a(x: List[Int]) -> Int
+    fn b(x: Out[Str])
+    fn c2() -> Bytes
+    fn d(x: Int) -> Option[Int]
+}
+
+fn main() {}

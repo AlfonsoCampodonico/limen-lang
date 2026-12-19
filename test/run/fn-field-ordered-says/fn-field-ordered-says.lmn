@@ -1,0 +1,7 @@
+struct Route { run: fn() }
+struct App { routes: List[Route] }
+interface Named { fn name(self) -> Str }
+fn name(self: App) -> Str { "app" }
+fn ranked[T: Ordered](t: T) -> Int { 1 }
+fn main(root: Root) { let a = App { routes: [] }
+ let _ = ranked(a) }

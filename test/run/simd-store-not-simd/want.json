@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "simd-store-not-simd.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "`put_simd` writes a `Simd`"
+}

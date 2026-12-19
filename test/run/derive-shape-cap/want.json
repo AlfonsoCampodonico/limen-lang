@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-shape-cap.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0132",
+  "says": "`@derive(shape)` on `A`: field `f` has no shape"
+}

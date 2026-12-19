@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "collections.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "heap: peek Some(1) len 6 pops Some(1) Some(2) Some(3) rest [5, 8, 9] len 3\nheap_by: [\"banana\", \"apple\", \"kiwi\", \"fig\"]\ntasks: [\"test\", \"review\", \"ship\"]\ntuples: [(1, \"z\"), (2, \"a\"), (2, \"b\")]\nempty heap: None None true\none: Some(4) None\nheap sorts: true heap_of sorts: true\ndeque: [-1, 0, 1, 2, 3, 4] front Some(-1) back Some(4) get 2 Some(1) get 9 None\npops: Some(-1) Some(4) [0, 1, 2, 3] len 4\ndeque agrees with a list: true\nempty deque: None None None None\nset: [\"a\", \"c\", \"d\"] len 3 has a true has b false\nunion [\"a\", \"c\", \"d\", \"e\"] intersect [\"c\", \"d\"] difference [\"a\"]\nsubset true false empty true\ncopies: [1, 2, 3] [0, 1, 2, 3] [1, 2] [0, 1, 2] [1] [1, 2]\nkept: [0, 1, 2, 3, 4, 5, 6, 7] 28 now 100 8 128\n",
+  "stderr": "",
+  "exit": 0
+}

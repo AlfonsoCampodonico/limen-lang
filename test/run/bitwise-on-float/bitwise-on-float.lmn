@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let x = 1.5 & 2.0
+}

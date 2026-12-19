@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "struct-pattern-nested-not-covered.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0204",
+  "says": "does not cover `Some(_)`"
+}

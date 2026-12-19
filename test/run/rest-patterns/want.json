@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "rest-patterns.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "let x\nexpr\nloop 1 9\nstarts with 1\nlast item 4\n",
+  "stderr": "",
+  "exit": 0
+}

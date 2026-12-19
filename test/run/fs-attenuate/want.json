@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fs-attenuate.lmn",
+  "grants": ["fs=@FIXTURE@"],
+  "args": [],
+  "stdout": "Ok(\"beta\") false true\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "says",
+  "file": "modules-as-clash.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["geom"],
+  "code": "E0407",
+  "says": "`geom` already names module `geom`"
+}

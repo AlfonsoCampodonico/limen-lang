@@ -1,0 +1,6 @@
+fn f(x: Int) {}
+
+fn main(root: Root) {
+    let b: Int32 = 7
+    f(b)
+}

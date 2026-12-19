@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "type-alias-private.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["shapes"],
+  "codes": ["E0402"]
+}

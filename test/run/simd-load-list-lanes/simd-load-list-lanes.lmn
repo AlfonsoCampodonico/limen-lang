@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let xs = [1, 2]
+    let s: Simd[Int32, 2] = simd(xs, 0)
+}

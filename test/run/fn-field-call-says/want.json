@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "fn-field-call-says.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0105",
+  "says": "`run` is a field holding a function; call it as `(r.run)(...)`"
+}

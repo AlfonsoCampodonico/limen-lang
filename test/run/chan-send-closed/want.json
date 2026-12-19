@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "chan-send-closed.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: send on a closed channel\n",
+  "exit": 1
+}

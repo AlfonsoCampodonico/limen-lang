@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "every-map.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "found `fn(mut Int) -> ()`"
+}

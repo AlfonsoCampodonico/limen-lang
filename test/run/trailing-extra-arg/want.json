@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "trailing-extra-arg.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0107"]
+}

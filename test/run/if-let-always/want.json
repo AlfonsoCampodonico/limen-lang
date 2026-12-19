@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "if-let-always.lmn",
+  "grants": [],
+  "args": [],
+  "code": "W0002",
+  "says": "always matches"
+}

@@ -1,0 +1,14 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let input = root.stdin
+    let c: Chan[Str] = channel(1)
+    let _ = group g {
+        g.go(|| out.print("done: {c.recv() ?? ""}"))
+        g.go(|| {
+            out.write("name? ")
+            let name = input.read_line() ?? "nobody"
+            out.print("hello {name}")
+            c.send(name)
+        })
+    }
+}

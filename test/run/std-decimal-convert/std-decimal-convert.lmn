@@ -1,0 +1,77 @@
+use bigint
+use decimal
+use json
+use sql
+use toml
+use yaml
+
+struct Invoice {
+    id: Int,
+    total: decimal.Decimal,
+    tax: Option[decimal.Decimal],
+    units: bigint.BigInt,
+    lines: List[decimal.Decimal],
+}
+
+struct Account {
+    id: Int,
+    balance: decimal.Decimal,
+    atoms: bigint.BigInt,
+    limit: Option[decimal.Decimal] @key("credit-limit"),
+}
+
+fn d(s: Str) -> decimal.Decimal {
+    match decimal.parse(s) {
+        Ok(x) => x,
+        Err(e) => panic(e),
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let atoms = bigint.from_int(2).pow(200)
+    let inv = Invoice { id: 7, total: d("12345678901234567890.123456789"), tax: None, units: atoms.neg(), lines: [d("0.10"), d("-19.99"), d("1e3")] }
+    // json: both are strings, so no reader turns them into a Float
+    let text = json.encode(inv)
+    out.print(text)
+    let back: Result[Invoice, Str] = json.decode(text)
+    out.print("{back == Ok(inv)}")
+    let padded: Result[Invoice, Str] = json.decode("\{\"id\": 1, \"total\": \"1.50\", \"tax\": \"0.00\", \"units\": \"+0012\", \"lines\": [\"1E2\"]\}")
+    out.print("{padded.map(|i| "{i.total.to_str()} {i.tax.map(|t| t.to_str())} {i.units.to_str()} {i.lines.map(|l| l.to_str())}")}")
+    for bad in ["\{\"id\": 1, \"total\": 1.5, \"units\": \"1\", \"lines\": []\}", "\{\"id\": 1, \"total\": \"1,5\", \"units\": \"1\", \"lines\": []\}", "\{\"id\": 1, \"total\": \"1\", \"units\": \"1.5\", \"lines\": []\}", "\{\"id\": 1, \"total\": \"1\", \"units\": 12, \"lines\": []\}", "\{\"id\": 1, \"total\": \"1\", \"units\": \"1\", \"lines\": [\"2\", \"NaN\"]\}", "\{\"id\": 1, \"units\": \"1\", \"lines\": []\}"] {
+        let r: Result[Invoice, Str] = json.decode(bad)
+        out.print("{r.err()}")
+    }
+    let alone: Result[decimal.Decimal, Str] = json.decode("\"-0.5\"")
+    let keyed: Result[Map[Str, bigint.BigInt], Str] = json.decode("\{\"a\": \"340282366920938463463374607431768211456\"\}")
+    out.print("{alone.map(|x| x.to_str())} {keyed.map(|m| m["a"] == bigint.from_int(2).pow(128))} {json.encode([d("2.50"), d("-0")])} {json.to_value(atoms)}")
+    // yaml and toml: strings too
+    let y = yaml.encode(inv)
+    out.print(y)
+    let from_yaml: Result[Invoice, Str] = yaml.decode(y)
+    let yaml_number: Result[Invoice, Str] = yaml.decode("id: 1\ntotal: 1.5\nunits: '1'\nlines: []\n")
+    out.print("{from_yaml == Ok(inv)} {yaml_number.err()}")
+    let t = toml.encode(inv)
+    out.print("{t}")
+    let from_toml: Result[Invoice, Str] = toml.decode(t ?? "")
+    let toml_number: Result[Invoice, Str] = toml.decode("id = 1\ntotal = 1.5\nunits = \"1\"\nlines = []\n")
+    out.print("{from_toml == Ok(inv)} {toml_number.err()}")
+    // sql: text columns, read back as the same numbers
+    let db = sql.memory()?
+    db.exec(sql"CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance TEXT, atoms TEXT, \"credit-limit\" TEXT)")?
+    let rich = Account { id: 1, balance: d("1000000000000000000000.01"), atoms, limit: Some(d("500.00")) }
+    let poor = Account { id: 2, balance: d("-0.05"), atoms: bigint.zero(), limit: None }
+    db.exec(sql.raw("INSERT INTO accounts VALUES (?, ?, ?, ?)", sql.values(rich)))?
+    db.exec(sql.raw("INSERT INTO accounts VALUES (?, ?, ?, ?)", sql.values(poor)))?
+    let all: List[Account] = db.all(sql"SELECT * FROM accounts ORDER BY id")?
+    out.print("{all == [rich, poor]} {sql.values(rich)}")
+    db.exec(sql"INSERT INTO accounts VALUES (3, 'ten', '1', NULL)")?
+    db.exec(sql"INSERT INTO accounts VALUES (5, '1', '1.5', NULL)")?
+    for id in [3, 5] {
+        let one: Result[Option[Account], IoError] = db.one(sql.raw("SELECT * FROM accounts WHERE id = ?", [sql.Int(id)]))
+        out.print("{one.err()}")
+    }
+    let sum: List[Account] = db.all(sql"SELECT * FROM accounts WHERE id < 3 ORDER BY id")?
+    out.print("{sum.fold(decimal.zero(), |acc, a| acc.add(a.balance)).to_fixed(2)}")
+    Ok(())
+}

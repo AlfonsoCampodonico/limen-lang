@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "bytes-mutator-value.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0103",
+  "says": "`push` changes its receiver in place"
+}

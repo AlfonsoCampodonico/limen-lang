@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "hello.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "hi\n",
+  "stderr": "",
+  "exit": 0
+}

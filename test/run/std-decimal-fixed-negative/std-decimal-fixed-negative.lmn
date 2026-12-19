@@ -1,0 +1,5 @@
+use decimal
+
+fn main(root: Root) {
+    root.stdout.print(decimal.from_int(1).to_fixed(-1))
+}

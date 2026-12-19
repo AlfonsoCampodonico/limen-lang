@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "exec-cancel.lmn",
+  "grants": ["exec=sh", "fs=@FIXTURE@"],
+  "args": ["@FIXTURE@"],
+  "stdout": "in a defer: Ok(\"ran\\n\")\n[None, None, None, Some(true), None] true\na true\nc true\nb true\n",
+  "stderr": "",
+  "exit": 0
+}

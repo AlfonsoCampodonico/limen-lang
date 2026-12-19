@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fs-full-path.lmn",
+  "grants": ["fs=@FIXTURE@:ro"],
+  "args": [],
+  "stdout": "true true true\nErr(Denied(\"fs: path escapes the granted directory\")) Err(Failed(\"fs: directory of `nodir/x` does not exist\")) Err(Failed(\"fs: the path contains a NUL byte\"))\ntrue Err(Denied(\"fs: not granted (run with --grant fs=DIR)\"))\n",
+  "stderr": "",
+  "exit": 0
+}

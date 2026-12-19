@@ -1,0 +1,32 @@
+use sql
+
+foreign "limentest" {
+    fn vt_symlink(target: Str, link: Str) -> Int32
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let out = root.stdout
+    for f in ["swap.db", "swap.db-wal", "swap.db-shm", "swap-victim"] {
+        fs.remove(f)
+    }
+    let a = sql.open(fs, "swap.db")?
+    a.query(sql"PRAGMA journal_mode=WAL")?
+    a.exec(sql"CREATE TABLE t (x)")?
+    a.exec(sql"INSERT INTO t VALUES (1)")?
+    a.close()?
+    // macOS leaves these behind
+    fs.remove("swap.db-wal")
+    fs.remove("swap.db-shm")
+    fs.write("swap-victim", "known text")?
+    let db = sql.open(fs, "swap.db")?
+    let made = vt_symlink(root.foreign, "swap-victim", fs.full_path("swap.db-wal")?)
+    out.print("link {made}")
+    out.print("{db.exec(sql"INSERT INTO t VALUES (2)")}")
+    out.print(fs.read("swap-victim")?)
+    db.close()
+    for f in ["swap.db", "swap.db-wal", "swap.db-shm", "swap-victim"] {
+        fs.remove(f)
+    }
+    Ok(())
+}

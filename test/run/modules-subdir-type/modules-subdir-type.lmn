@@ -1,0 +1,5 @@
+use a/b/deep
+
+fn main(root: Root) {
+    let l: deep.Level = 1
+}

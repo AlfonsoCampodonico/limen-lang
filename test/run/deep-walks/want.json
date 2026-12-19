@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "deep-walks.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "true false true false true true false true 0012 0190\n2 3 2 None 4 None 5\n7000001 [[[[ ,null],null]\n",
+  "stderr": "",
+  "exit": 0
+}

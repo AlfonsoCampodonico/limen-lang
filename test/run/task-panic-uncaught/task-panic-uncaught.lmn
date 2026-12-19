@@ -1,0 +1,6 @@
+fn main(root: Root) {
+    let xs = group g {
+        g.go(|| 1)
+        g.go(|| [1][3])
+    }
+}

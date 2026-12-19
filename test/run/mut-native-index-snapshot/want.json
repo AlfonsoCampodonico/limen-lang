@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "mut-native-index-snapshot.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[5, 0] 1\n",
+  "stderr": "",
+  "exit": 0
+}

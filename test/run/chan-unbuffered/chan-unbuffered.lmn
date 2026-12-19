@@ -1,0 +1,79 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let clock = root.clock
+    let c: Chan[Int] = channel(0)
+    let log: Chan[Str] = channel(10)
+    // a send waits for the receiver
+    let r = group g {
+        g.go(|| {
+            c.send(1)
+            log.send("sent")
+            0
+        })
+        g.go(|| {
+            clock.sleep(100)
+            log.send("receiving")
+            c.recv() ?? 0
+        })
+    }
+    out.print("{r} {log.recv() ?? ""} then {log.recv() ?? ""}")
+    // nobody on the other side: neither arm is ready
+    let a = select {
+        c.send(1) => "sent",
+        _ => "nobody receiving",
+    }
+    let b = select {
+        v = c.recv() => "got",
+        _ => "nobody sending",
+    }
+    out.print("{a}, {b}")
+    // a select send meets a waiting receiver, and a select receive a waiting sender
+    let s = group g {
+        g.go(|| c.recv() ?? 0)
+        g.go(|| {
+            clock.sleep(50)
+            select {
+                c.send(5) => 1,
+                clock.after(5000) => 0,
+            }
+        })
+    }
+    let t = group g {
+        g.go(|| {
+            c.send(6)
+            0
+        })
+        g.go(|| {
+            clock.sleep(50)
+            select {
+                v = c.recv() => v ?? -1,
+                clock.after(5000) => -2,
+            }
+        })
+    }
+    out.print("{s} {t}")
+    // closing wakes a waiting receiver with None
+    let u = group g {
+        g.go(|| c.recv() ?? -1)
+        g.go(|| {
+            clock.sleep(50)
+            c.close()
+            0
+        })
+    }
+    out.print("{u}")
+    // and makes a waiting sender panic
+    let d: Chan[Str] = channel(0)
+    let p = catch(|| group g {
+        g.go(|| {
+            d.send("lost")
+            0
+        })
+        g.go(|| {
+            clock.sleep(50)
+            d.close()
+            0
+        })
+    })
+    out.print("{p}")
+}

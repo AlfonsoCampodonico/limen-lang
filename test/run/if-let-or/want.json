@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "if-let-or.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0003"]
+}

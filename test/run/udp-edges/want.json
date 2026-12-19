@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "udp-edges.lmn",
+  "grants": ["net=127.0.0.1/udp", "net=[::1]/udp", "listen=127.0.0.1/udp", "listen=[::1]/udp"],
+  "args": [],
+  "stdout": "Failed(\"another task is already receiving on this socket\") / ok / ok\n[2700, 0, 0, 0, 0, 0, 0, 0, 0]\nok true, hi\nFailed(\"socket is closed\"), Failed(\"socket is closed\")\nFailed(\"Connection refused\") Failed(\"timed out after 20 ms\")\nFailed(\"socket is closed\"), Failed(\"socket is closed\"), Denied(\"listen: revoked\") Denied(\"net: revoked\")\n[None] Failed(\"timed out after 0 ms\")\ntrue\n",
+  "stderr": "",
+  "exit": 0
+}

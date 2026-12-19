@@ -1,0 +1,22 @@
+use geo
+
+struct Sq {
+    s: Int,
+}
+
+struct Ln {
+    n: Int,
+}
+
+fn area(self: Sq) -> Int {
+    self.s * self.s
+}
+
+fn area(self: Ln) -> Int {
+    self.n
+}
+
+fn main(root: Root) {
+    let xs: List[dyn geo.Area] = [Sq { s: 3 }, Ln { n: 4 }]
+    root.stdout.print("{geo.sum(xs)} {geo.sum([Ln { n: 1 }])}")
+}

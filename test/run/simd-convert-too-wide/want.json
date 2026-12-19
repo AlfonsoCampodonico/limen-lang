@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "simd-convert-too-wide.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "`Simd[Int, 16]` is 128 bytes"
+}

@@ -1,0 +1,4 @@
+foreign "c" {
+    @decode fn abs(x: Int32) -> Int32
+}
+fn main() {}

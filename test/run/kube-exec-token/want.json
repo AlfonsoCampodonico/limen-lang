@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "kube-exec-token.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:57041", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "exec=sh", "fs=@FIXTURE@"],
+  "args": ["@FIXTURE@"],
+  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "57041"},
+  "stdout": "GET /api auth=Bearer tok1 accept=application/json type=- body=\nGET /api auth=Bearer tok1 accept=application/json type=- body=\nPOST /api?fieldManager=m auth=Bearer tok1 accept=application/json type=application/json body={}\nDELETE /api/x auth=Bearer tok1 accept=application/json type=application/json body={\"apiVersion\":\"v1\",\"kind\":\"DeleteOptions\",\"preconditions\":{\"uid\":\"u\"}}\nGET /api auth=Bearer one1 accept=application/json type=- body=\nGET /api auth=Bearer plain accept=application/json type=- body=\nops 200 {\"kind\":\"APIVersions\"} 200 {\"kind\":\"APIVersions\"} runs 1\n201 {} 200 {} runs 1\n200 {\"kind\":\"APIVersions\"} runs 1\n200 {\"kind\":\"APIVersions\"} runs 0\n",
+  "stderr": "",
+  "exit": 0
+}

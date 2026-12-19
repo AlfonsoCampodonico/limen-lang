@@ -1,0 +1,9 @@
+fn main(root: Root) {
+    let b: UInt8 = 255
+    let s = match b {
+        0 => "zero",
+        255 => "top",
+        _ => "other",
+    }
+    root.stdout.print(s)
+}

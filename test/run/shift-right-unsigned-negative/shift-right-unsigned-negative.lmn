@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let n = root.args().len() - 1
+    out.print("{8.shift_right_unsigned(n)}")
+}

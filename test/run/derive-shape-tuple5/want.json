@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-shape-tuple5.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0132",
+  "says": "field `t` has no shape"
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-compress.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "true true true\ntrue Ok(bytes([])) true\nErr(\"compress: the data is larger than the maximum of 5123 bytes\") true Err(\"compress: the data is larger than the maximum of 100 bytes\")\ngzip 0: 5147 d587bdfbc753f75c true\ngzip 1: 1510 ad6ed8a277066f5e true\ngzip 6: 1403 811e1ec02ef2b465 true\ngzip 9: 1403 13d47647f130d4b2 true\nzlib: 1391 1a27ffa6d9da2692 true\n42/42 0:2 1:3 24:6 1000:10 400:405 5124:1385 40000:633\n891568578 0 300286872 1\n1391/1391 prefixes refused\nErr(\"compress: not gzip data\")\nErr(\"compress: the data is cut off\")\nErr(\"compress: the gzip data's CRC-32 does not match\")\nErr(\"compress: the gzip data's length does not match\")\nErr(\"compress: bytes after the end of the gzip data, at byte 1391\")\nErr(\"compress: gzip compression method 9 is not deflate\")\nErr(\"compress: reserved gzip header flags are set\")\nErr(\"compress: not zlib data\")\nErr(\"compress: zlib data with a preset dictionary is not supported\")\nErr(\"compress: the zlib data's Adler-32 does not match\")\nErr(\"compress: a block of the reserved type 3\")\nErr(\"compress: a stored block's length does not match its complement\")\nErr(\"compress: bytes after the end of the deflate data, at byte 6\")\nErr(\"compress: bytes after the end of the deflate data, at byte 2\")\ntrue Err(\"compress: the data is larger than the maximum of 100000 bytes\")\n",
+  "stderr": "",
+  "exit": 0
+}

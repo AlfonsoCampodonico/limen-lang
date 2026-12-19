@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "modules-missing-member.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["geom"],
+  "codes": ["E0403"]
+}

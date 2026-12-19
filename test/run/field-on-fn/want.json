@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "field-on-fn.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0126",
+  "says": "`@field` goes on a struct field or an enum variant"
+}

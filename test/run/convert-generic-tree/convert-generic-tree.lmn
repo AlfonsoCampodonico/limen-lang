@@ -1,0 +1,28 @@
+use json
+
+struct Box[T] {
+    items: List[T],
+}
+
+@encode
+fn box_out[T](x: Box[T]) -> List[T] {
+    x.items
+}
+
+@decode
+fn box_in[A](v: List[A]) -> Result[Box[A], Str] {
+    if v.is_empty() { Err("empty") } else { Ok(Box { items: v }) }
+}
+
+struct Tree {
+    n: Int,
+    kids: Option[Box[Tree]],
+}
+
+fn main(root: Root) {
+    let t = Tree { n: 1, kids: Some(Box { items: [Tree { n: 2, kids: None }] }) }
+    let s = json.encode(t)
+    root.stdout.print(s)
+    let back: Result[Tree, Str] = json.decode(s)
+    root.stdout.print("{back == Ok(t)}")
+}

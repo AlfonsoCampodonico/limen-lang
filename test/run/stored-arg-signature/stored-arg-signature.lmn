@@ -1,0 +1,10 @@
+struct Box[T] {
+    item: T,
+}
+
+fn f(b: Box[List[Chan[Int]]]) -> Int {
+    0
+}
+
+fn main() {
+}

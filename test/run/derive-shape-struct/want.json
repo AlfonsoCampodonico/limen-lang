@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "derive-shape-struct.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Ok(User { name: \"ann\", age: Some(3) })\nFields([Str(\"ann\"), Int(3)])\nUser(name/name: Str, age/years: Option[Int])\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "int-switch-run.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "30 20 9\n",
+  "stderr": "",
+  "exit": 0
+}

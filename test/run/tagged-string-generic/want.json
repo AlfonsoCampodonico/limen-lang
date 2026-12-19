@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "tagged-string-generic.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0151",
+  "says": "a tagged string goes to a function that takes a `Template[V]` of a known `V`"
+}

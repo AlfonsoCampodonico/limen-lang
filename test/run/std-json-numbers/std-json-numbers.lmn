@@ -1,0 +1,22 @@
+use json
+fn main(root: Root) {
+    let out = root.stdout
+    for s in ["01", "-01", "1.", ".5", "+1", "-", "1e", "1e+", "1.e5", "0", "-0", "1.5e-3", "1E+2", "1e999", "-1e999", "1e-999", "[1e999]", "0.1", "[0.30000000000000004, 1e21, 1e-7, 123456789012345678901234567890, 1.7976931348623157e308, 5e-324, 2.2250738585072014e-308, 100, 1e16, 12345.678, -2.5]"] {
+        match json.parse(s) {
+            Ok(v) => out.print("{s} => {json.stringify(v)}"),
+            Err(e) => out.print("{s} => error: {e}"),
+        }
+    }
+    out.print(json.stringify(json.Arr([json.Num(1.0 / 0.0), json.Num(-1.0 / 0.0), json.Num(0.0 / 0.0), json.Num(0.1 + 0.2), json.Num(1.0 / 3.0), json.Num(-2.0 / 3.0)])))
+    let mut bad = 0
+    let mut x = 0.000001234567
+    for i in 0..<400 {
+        x = x * 1.37 + 0.1 / (i.to_float() + 3.0)
+        if x > 1e200 { x = x * 1e-250 }
+        for y in [x, 1.0 / x, 0.0 - x] {
+            let back = json.parse(json.stringify(json.Num(y))) ?? json.Null
+            if back.as_num() != Some(y) { bad = bad + 1 }
+        }
+    }
+    out.print("round-trip failures: {bad}")
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-url-brackets-and-slashes.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Err(\"url: `]` inside the host at byte 10\") Err(\"url: `[` inside the host at byte 8\") Ok(\"::1\")\nOk(\"http://[a[b]:8/\") Ok(true)\nOk(\"//:pw@\") Err(\"url: a space in the host at byte 9\")\ntrue //host/x ////host/x?y true\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,3 @@
+pub type Point = (Float, Float)
+pub type Path = List[Point]
+type Secret = Int

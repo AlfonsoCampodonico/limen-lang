@@ -1,0 +1,18 @@
+use hex
+use protobuf
+
+struct O {
+    @field(1) a: Option[Int],
+    @field(2) s: Option[Str],
+    @field(3) t: Option[O],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(hex.encode(protobuf.encode(O { a: Some(0), s: None, t: Some(O { a: None, s: Some(""), t: None }) })))
+    let back: Result[O, Str] = protobuf.decode(protobuf.encode(O { a: Some(0), s: None, t: Some(O { a: None, s: Some(""), t: None }) }))
+    out.print("{back == Ok(O { a: Some(0), s: None, t: Some(O { a: None, s: Some(""), t: None }) })}")
+    out.print(hex.encode(protobuf.encode(O { a: None, s: None, t: None })))
+    let back: Result[O, Str] = protobuf.decode(protobuf.encode(O { a: None, s: None, t: None }))
+    out.print("{back == Ok(O { a: None, s: None, t: None })}")
+}

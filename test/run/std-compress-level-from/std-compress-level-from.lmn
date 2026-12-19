@@ -1,0 +1,6 @@
+use compress
+
+fn main(root: Root) {
+    let n = 12
+    root.stdout.print("{compress.Level.from(n).map(|l| compress.gzip(bytes([]), l).len())} {compress.Level.from(1).map(|l| compress.gzip(bytes([]), l).len())}")
+}

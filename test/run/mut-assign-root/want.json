@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "mut-assign-root.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0214",
+  "says": "this assigns a value that the enclosing call also takes as `mut`"
+}

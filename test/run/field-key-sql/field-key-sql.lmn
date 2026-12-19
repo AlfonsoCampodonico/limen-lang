@@ -1,0 +1,32 @@
+use sql
+
+struct Row {
+    id: Int,
+    @key("full-name") full_name: Str,
+    @key("Note Text") note: Option[Str],
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let db = sql.memory()?
+    db.exec(sql"CREATE TABLE t (id INTEGER, \"full-name\" TEXT, \"Note Text\" TEXT)")?
+    db.exec(sql.raw("INSERT INTO t VALUES (?, ?, ?)", sql.values(Row { id: 1, full_name: "Ada", note: Some("n") })))?
+    let all: List[Row] = db.all(sql"SELECT * FROM t")?
+    for r in all {
+        root.stdout.print("{r.id} {r.full_name} {r.note ?? "-"}")
+    }
+    for row in db.query(sql"SELECT * FROM t")? {
+        let r: Row = sql.decode(row)?
+        root.stdout.print(r.full_name)
+    }
+    let bad: Result[List[Row], IoError] = db.all(sql"SELECT id FROM t")
+    root.stdout.print("{bad}")
+    let nul: Result[List[Row], IoError] = db.all(sql"SELECT id, NULL AS \"full-name\", NULL AS \"Note Text\" FROM t")
+    root.stdout.print("{nul}")
+    let wrong: Result[List[Row], IoError] = db.all(sql"SELECT id, 5 AS \"full-name\", 'x' AS \"Note Text\" FROM t")
+    root.stdout.print("{wrong}")
+    let one: Option[Row] = db.one(sql.raw("SELECT * FROM t WHERE id = ?", [sql.Int(1)]))?
+    root.stdout.print("{one.map(|r| r.full_name) ?? "none"}")
+    let none: Option[Row] = db.one(sql"SELECT * FROM t WHERE id = 9")?
+    root.stdout.print("{none.is_none()}")
+    Ok(())
+}

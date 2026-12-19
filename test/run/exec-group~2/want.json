@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "exec-group.lmn",
+  "grants": ["exec=sh"],
+  "args": [],
+  "stdout": "[17, 27, 37, 47, 57, 67]\n",
+  "stderr": "",
+  "exit": 0
+}

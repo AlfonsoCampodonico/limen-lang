@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "stdin-lines.lmn",
+  "grants": [],
+  "args": [],
+  "stdin_cmd": "sleep 0.3; printf 'one\\ntwo\\r\\n'; sleep 0.2; printf three",
+  "stdout": "[\"one|two|three\", \"ticked true\"]\n",
+  "stderr": "",
+  "exit": 0
+}

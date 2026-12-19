@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "embed-lowercase.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0003"]
+}

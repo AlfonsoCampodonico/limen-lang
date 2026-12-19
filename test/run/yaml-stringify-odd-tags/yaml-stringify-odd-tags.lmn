@@ -1,0 +1,29 @@
+use yaml
+
+fn main(root: Root) {
+    let out = root.stdout
+    for n in [yaml.Tagged("!t", yaml.Int(3)), yaml.Tagged("!t", yaml.Tagged("!u", yaml.Str("x"))), yaml.Tagged("!t", yaml.Null), yaml.Seq([yaml.Tagged("!a", yaml.Tagged("!b", yaml.Seq([yaml.Bool(true)])))])] {
+        let text = yaml.stringify(n)
+        out.write(text)
+        match yaml.parse(text) {
+            Ok(back) => out.write("reads back as " + yaml.stringify(back)),
+            Err(e) => out.print("  {e}"),
+        }
+    }
+    let clock = root.clock
+    let mut small: List[Str] = []
+    for _ in 0..<5000 {
+        small.push("\u{7f}")
+    }
+    let mut big: List[Str] = []
+    for _ in 0..<160000 {
+        big.push("\u{7f}")
+    }
+    let t0 = clock.now_ms()
+    let a = yaml.stringify(yaml.Str(small.join("")))
+    let t1 = clock.now_ms()
+    let b = yaml.stringify(yaml.Str(big.join("")))
+    let t2 = clock.now_ms()
+    out.print("{a.len()} {b.len()} {t2 - t1 < 60 * (t1 - t0) + 500}")
+    out.print("{yaml.parse(b) == Ok(yaml.Str(big.join("")))}")
+}

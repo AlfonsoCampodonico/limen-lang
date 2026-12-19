@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "float-parse-nul.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "None\n",
+  "stderr": "",
+  "exit": 0
+}

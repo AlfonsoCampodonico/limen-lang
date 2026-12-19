@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-encode-struct.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "true true\n{\"id\":1,\"title\":\"no\",\"done\":false}\ntrue\n{\"todos\":[{\"id\":1,\"title\":\"no\",\"done\":false},{\"id\":2,\"title\":\"1e3\",\"done\":true},{\"id\":3,\"title\":\"null\",\"done\":true},{\"id\":4,\"title\":\"~\",\"done\":true},{\"id\":5,\"title\":\"- x\",\"done\":true},{\"id\":6,\"title\":\"a: b\",\"done\":true},{\"id\":7,\"title\":\"\",\"done\":true},{\"id\":8,\"title\":\"two\\nlines\",\"done\":true},{\"id\":9,\"title\":\"0o17\",\"done\":true},{\"id\":10,\"title\":\"2024-01-01\",\"done\":true}],\"shapes\":[\"Point\",{\"Circle\":1.5},{\"Rect\":[2,3]}],\"counts\":{\"a\":1},\"pair\":[7,\"x\"],\"ratio\":0.5,\"result\":{\"Err\":\"no\"}}\ntrue\n{\"value\":3,\"next\":{\"value\":2,\"next\":{\"value\":1,\"next\":{\"value\":0}}}}\n[\"1\", \"2\"]\n",
+  "stderr": "",
+  "exit": 0
+}

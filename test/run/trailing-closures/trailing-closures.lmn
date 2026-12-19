@@ -1,0 +1,40 @@
+fn each_twice(xs: List[Int], f: fn(Int) -> ()) {
+    for x in xs {
+        f(x)
+        f(x)
+    }
+}
+fn apply(n: Int, times: Int, f: fn(Int) -> Int) -> Int {
+    let mut v = n
+    for i in 0..<times {
+        v = f(v)
+    }
+    v
+}
+struct P { x: Int }
+fn main(root: Root) {
+    let out = root.stdout
+    let xs = [1, 2, 3]
+    out.print("{xs.filter { |x| x > 1 }.map { |x| x * 10 }}")
+    each_twice([7]) { |x|
+        out.print("{x}")
+    }
+    out.print("{apply(1, times: 3) { |v| v * 2 }}")
+    out.print("{apply(f: |v| v + 1, n: 1, times: 2)}")
+    let r = catch { panic("boom") }
+    let ok = catch { 5 }
+    out.print("{r} {ok}")
+    out.print("{xs.fold(0) { |a: Int, b: Int| a + b }}")
+    if (xs.filter { |x| x > 2 }.len() > 0) {
+        out.print("in parens")
+    }
+    let p = P { x: 1 }
+    if p.x == 1 {
+        out.print("struct still fine")
+    }
+    let rs = group g {
+        g.go { out.print("side") }
+        g.go { 41 + 1 }
+    }
+    out.print("{rs}")
+}

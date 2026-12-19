@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "ffi-blocking-cancel.lmn",
+  "grants": ["foreign=limentest"],
+  "args": [],
+  "stdout": "[None, None, None, Some(5)]\n5 5 10 slow\n",
+  "stderr": "",
+  "exit": 0
+}

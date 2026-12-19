@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "int-edges.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "-2147483648 -32768 -128\n",
+  "stderr": "",
+  "exit": 0
+}

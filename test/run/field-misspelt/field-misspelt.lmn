@@ -1,0 +1,5 @@
+struct A {
+    @feild(1) a: Int,
+}
+
+fn main() {}

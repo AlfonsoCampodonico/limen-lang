@@ -1,0 +1,32 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let clock = root.clock
+    let stdin = root.stdin
+    let start = clock.now_ms()
+    // while one task waits for input, the others run
+    let r = group g {
+        g.go(|| {
+            let mut lines = []
+            let mut more = true
+            while more {
+                match stdin.read_line() {
+                    Some(l) => lines.push(l),
+                    None => {
+                        more = false
+                    },
+                }
+            }
+            lines.join("|")
+        })
+        g.go(|| {
+            let mut n = 0
+            while clock.now_ms() - start < 100 {
+                clock.sleep(10)
+                n = n + 1
+            }
+            // a reader that blocked every task would leave no time for one tick
+            "ticked {n > 0}"
+        })
+    }
+    out.print("{r}")
+}

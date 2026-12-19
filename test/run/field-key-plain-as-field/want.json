@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "field-key-plain-as-field.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "1 2\n",
+  "stderr": "",
+  "exit": 0
+}

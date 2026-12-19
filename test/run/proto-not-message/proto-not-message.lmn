@@ -1,0 +1,6 @@
+use protobuf
+
+
+fn main() {
+    let _ = protobuf.encode([1])
+}

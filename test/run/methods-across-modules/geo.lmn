@@ -1,0 +1,15 @@
+pub struct V {
+    pub x: Int,
+}
+
+pub fn len2(self: V) -> Int {
+    self.x * self.x
+}
+
+pub fn make(x: Int) -> V {
+    V { x }.twice()
+}
+
+fn twice(self: V) -> V {
+    V { x: self.x * 2 }
+}

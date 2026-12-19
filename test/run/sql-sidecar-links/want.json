@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "sql-sidecar-links.lmn",
+  "grants": ["fs=@FIXTURE@"],
+  "args": [],
+  "stdout": "true\ntrue\ntrue\ntrue\ntrue\nsql: refusing to open `evil.db`: `evil.db-journal`\nDenied(\"sql: refusing to open `fine.db`: `fine.db-shm` is a symbolic link\")\n",
+  "stderr": "",
+  "exit": 0
+}

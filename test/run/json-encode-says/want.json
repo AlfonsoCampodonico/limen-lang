@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "json-encode-says.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0212",
+  "says": "it holds `Stdout`"
+}

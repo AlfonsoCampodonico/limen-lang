@@ -1,0 +1,10 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let mut seen = ""
+    for c in "héllo, 世界!".chars() {
+        seen = seen + "[" + c + "]"
+    }
+    out.print(seen)
+    let broken = "é".slice(0, 1) + "x" + "世".slice(0, 2) + "😀"
+    out.print("{broken.chars().map(|c| c.len())} {"".chars()} {"ab".chars()} {broken.chars().join("") == broken}")
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "every-foreign-out.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0330",
+  "says": "a `mut` parameter of a foreign function is an integer, Float, Bool, Handle, Bytes or a C struct"
+}

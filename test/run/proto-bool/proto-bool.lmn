@@ -1,0 +1,16 @@
+use hex
+use protobuf
+
+struct B {
+    @field(1) b: Bool,
+    @field(2) bs: List[Bool],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(hex.encode(protobuf.encode(B { b: true, bs: [true, false] })))
+    let back: Result[B, Str] = protobuf.decode(protobuf.encode(B { b: true, bs: [true, false] }))
+    out.print("{back == Ok(B { b: true, bs: [true, false] })}")
+    let r: Result[B, Str] = protobuf.decode(hex.decode("0802") ?? bytes([]))
+    out.print("{r}")
+}

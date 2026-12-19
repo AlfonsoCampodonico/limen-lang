@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "tuples.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "3 2 (2, 1)\n(1, \"one\", 1.5) 1 one 1.5 (2, \"a\")\n4 ((1, 2), (3, (4, 5)))\n1 3 4 5\na1 b2 c3 \nyes zero yes no 7\ntrue false 6\n",
+  "stderr": "",
+  "exit": 0
+}

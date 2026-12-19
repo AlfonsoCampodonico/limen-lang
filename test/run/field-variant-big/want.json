@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "field-variant-big.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0128",
+  "says": "a variant's number is 0 to 2147483647"
+}

@@ -1,0 +1,12 @@
+use hex
+use protobuf
+
+struct T1 {
+    @field(1) a: Int,
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let r: Result[T1, Str] = protobuf.decode(hex.decode("0805100a190102030405060708220268692d0102030433083c0b0c34089601") ?? bytes([]))
+    out.print("{r}")
+}

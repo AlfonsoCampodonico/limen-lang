@@ -1,0 +1,39 @@
+// GET / from s_server -www: "page" for its status page, else the error.
+fn page(net: Net, addr: Str) -> Str {
+    match net.connect_tls(addr) {
+        Ok(c) => {
+            let mut got = ""
+            let mut last = ""
+            match c.write("GET / HTTP/1.0\r\n\r\n") {
+                Ok(_) => {
+                    let mut open = true
+                    while open {
+                        match c.read() {
+                            Ok(s) => if s == "" { open = false } else { got = got + s },
+                            Err(e) => { last = "{e}"; open = false },
+                        }
+                    }
+                },
+                Err(e) => { last = "{e}" },
+            }
+            c.close()
+            if got.starts_with("HTTP/1.0 200 ok") {
+                "page"
+            } else if last.starts_with("Failed(\"tls: ") {
+                "refused"
+            } else {
+                "{got} {last}"
+            }
+        },
+        Err(e) => "{e}",
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let addr = "127.0.0.1:{root.args()[0]}"
+    let t = root.net.trusting(fs.read("kube/ca.pem")?)?
+    let p = t.presenting(fs.read("kube/client.pem")?, fs.read("kube/client-key.pem")?)?
+    root.stdout.print([page(t, addr), page(p, addr), page(t, addr)].join("\n"))
+    Ok(())
+}

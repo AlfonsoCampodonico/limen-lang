@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "proto-no-number-note.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0212",
+  "says": "give every field a number: `id: Int @field(1)`"
+}

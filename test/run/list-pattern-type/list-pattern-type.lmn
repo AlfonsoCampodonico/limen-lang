@@ -1,0 +1,7 @@
+fn f(n: Int) -> Int {
+    match n {
+        [] => 0,
+        _ => 1,
+    }
+}
+fn main() {}

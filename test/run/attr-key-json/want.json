@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "attr-key-json.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "{\"resourceVersion\":\"7\",\"name\":\"a\"}\n",
+  "stderr": "",
+  "exit": 0
+}

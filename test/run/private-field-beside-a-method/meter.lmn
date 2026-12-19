@@ -1,0 +1,3 @@
+pub struct Meter { total: Int }
+pub fn new() -> Meter { Meter { total: 0 } }
+pub fn total(self: Meter) -> Int { self.total }

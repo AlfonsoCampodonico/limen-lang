@@ -1,0 +1,32 @@
+struct S[T] {
+    x: Option[S[Int]],
+    y: T,
+}
+
+enum Sw[A, B] {
+    Nil,
+    Cons(A, Sw[B, A]),
+}
+
+enum Tree[T] {
+    Leaf(T),
+    Node(List[Tree[T]]),
+}
+
+fn depth[A, B](s: Sw[A, B]) -> Int {
+    match s {
+        Nil => 0,
+        Cons(_, rest) => 1 + depth(rest),
+    }
+}
+
+fn main(root: Root) {
+    let s: S[Str] = S { x: Some(S { x: None, y: 2 }), y: "a" }
+    let t: Sw[Int, Str] = Cons(1, Cons("b", Cons(3, Nil)))
+    let r: Tree[Int] = Node([Leaf(1), Node([])])
+    let kids = match r {
+        Node(ks) => ks.len(),
+        Leaf(_) => 0,
+    }
+    root.stdout.print("{s.y} {depth(t)} {kids}")
+}

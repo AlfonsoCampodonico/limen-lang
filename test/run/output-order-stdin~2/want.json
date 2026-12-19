@@ -1,0 +1,10 @@
+{
+  "kind": "tsan",
+  "file": "output-order-stdin.lmn",
+  "grants": [],
+  "args": [],
+  "stdin_cmd": "echo ana",
+  "stdout": "name? hello ana\ndone: ana\n",
+  "stderr": "",
+  "exit": 0
+}

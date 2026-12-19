@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "yield-wrong-type.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201"]
+}

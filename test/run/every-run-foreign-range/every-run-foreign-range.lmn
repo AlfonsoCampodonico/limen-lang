@@ -1,0 +1,11 @@
+foreign "c" {
+    fn frexp(x: Float, mut exp: Int32) -> Float
+    fn modf(x: Float, mut ip: Float) -> Float
+    fn strtol(s: Str, mut end: Handle, base: Int32) -> Int
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut big = 5000000000
+    let m = frexp(root.foreign, 1.0, mut big)
+}

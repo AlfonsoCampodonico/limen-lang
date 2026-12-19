@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "deep-type.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0010"]
+}

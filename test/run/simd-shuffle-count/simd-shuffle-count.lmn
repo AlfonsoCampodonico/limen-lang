@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let a: Simd[Int32, 4] = splat(1)
+    let b = a.shuffle([0, 1, 2])
+}

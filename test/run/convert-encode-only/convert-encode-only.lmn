@@ -1,0 +1,20 @@
+use json
+use sql
+
+struct Id {
+    n: Int,
+}
+
+@encode
+fn id_text(x: Id) -> Str {
+    "{x.n}"
+}
+
+struct Row {
+    id: Id,
+}
+
+fn main(root: Root) {
+    root.stdout.print(json.encode([Id { n: 1 }]))
+    root.stdout.print("{sql.values(Row { id: Id { n: 2 } })}")
+}

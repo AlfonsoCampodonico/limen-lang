@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{root.exec.run("sh", ["-c", "kill -9 $$"]).map_error(|e| 0)}")
+}

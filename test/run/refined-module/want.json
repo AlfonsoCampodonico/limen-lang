@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "refined-module.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["net"],
+  "stdout": "port 22\nexpected a whole number from 1 to 65535, found 0\n",
+  "stderr": "",
+  "exit": 0
+}

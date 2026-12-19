@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "derive-shape-made.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Ok(Pair { both: {\"a\": 1}, x: (\"b\", 2), v: Err(\"no\"), f: 1.5 })\nOk(None) Ok((1, true, \"x\", 2.5))\nList[Pet]\n",
+  "stderr": "",
+  "exit": 0
+}

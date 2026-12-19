@@ -1,0 +1,9 @@
+use protobuf
+
+struct A {
+    @field(1) m: Map[Bool, Int],
+}
+
+fn main() {
+    let _ = protobuf.encode(A { m: map() })
+}

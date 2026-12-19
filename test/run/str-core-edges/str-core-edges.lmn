@@ -1,0 +1,8 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let long = "ab".split("abc")
+    out.print("{"".split("")} {"aaa".split("aa")} {long}")
+    out.print("{"-9223372036854775808".parse_int()} {"-9223372036854775809".parse_int()} {"+5".parse_int()} {"-".parse_int()}")
+    out.print("{55296.to_char().bytes()} {(-1).to_char().bytes()}")
+    out.print("{bytes([226, 130]).to_str().chars().len()} {bytes([192, 128]).to_str().chars().len()} {bytes([224, 128, 128]).to_str().chars().len()} {bytes([237, 160, 128]).to_str().chars().len()}")
+}

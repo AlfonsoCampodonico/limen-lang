@@ -1,0 +1,5 @@
+pub type Port = Int where 1..=65535
+
+fn secret(self: Port) -> Int {
+    self * 2
+}

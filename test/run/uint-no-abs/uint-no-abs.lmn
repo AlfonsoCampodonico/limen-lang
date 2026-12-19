@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let a: UInt8 = 5
+    let b = a.abs()
+}

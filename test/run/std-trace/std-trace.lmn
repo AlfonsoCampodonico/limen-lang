@@ -1,0 +1,102 @@
+use http
+use trace
+
+fn line(d: trace.SpanData) -> Str {
+    let attrs = d.attributes.sort_by(|a| a.key).map(|a| "{a.key}={a.value.show()}").join(" ")
+    let events = d.events.map(|e| "{e.name}({e.attributes.map(|a| a.key + "=" + a.value.show()).join(",")})").join(" ")
+    "{d.name} {d.kind} trace={d.trace_id} span={d.span_id} parent={d.parent_id} remote={d.remote_parent} state={d.state} {d.status} [{attrs}] [{events}] dropped={d.dropped_attributes}/{d.dropped_events}"
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let tr = trace.testing(root.clock, "svc")
+    // a trace: a root, a child set from many tasks, a run, an event
+    let s = tr.start("root")
+    s.set("a", "x")
+    s.set_int("n", 1)
+    s.set_int("n", 2)
+    s.set_float("f", 0.5)
+    s.set_bool("b", false)
+    s.attr(trace.text("t", "y"))
+    let kid = s.child_as(trace.Consumer, "kid")
+    let same = kid
+    same.set_int("k", 1)
+    kid.event("got", [trace.int("size", 3), trace.bool("ok", true)])
+    kid.rename("kid renamed")
+    kid.succeed()
+    kid.end()
+    let n = s.run("step", |c| {
+        c.fail("first")
+        c.succeed()
+        7
+    })
+    let caught = catch {
+        s.run("boom", |c| {
+            if n == 7 {
+                panic("no")
+            }
+            0
+        })
+    }
+    s.error("bad input")
+    s.end()
+    s.set("late", "ignored")
+    s.end()
+    out.print("{n} {caught} {s.recording()} {tr.pending()}")
+    let spans = tr.take()
+    for d in spans.sort_by(|d| d.span_id) {
+        out.print(line(d))
+    }
+    // headers, and a trace continued from them
+    let next = tr.start_from(s.headers() + [http.Header { name: "tracestate", value: "a=1" }], "remote")
+    out.print("{next.headers().map(|h| h.name + ": " + h.value)}")
+    next.end()
+    let unknown = tr.start_from([http.Header { name: "traceparent", value: "junk" }], "fresh")
+    unknown.end()
+    for d in tr.take() {
+        out.print(line(d))
+    }
+    // bounds: attributes and events past 128 are dropped and counted
+    let big = tr.start("big")
+    for i in 0..<130 {
+        big.set_int("k{i}", i)
+        big.event("e{i}")
+    }
+    big.set_int("k0", -1)
+    big.end()
+    let b = tr.take()[0]
+    out.print("{b.attributes.len()} {b.events.len()} {b.dropped_attributes} {b.dropped_events} {b.attributes.last().map(|a| a.key)}")
+    // a full tracer drops whole spans
+    let small = trace.testing(root.clock, max_pending: 2)
+    for i in 0..<5 {
+        small.start("s{i}").end()
+    }
+    out.print("{small.pending()} {small.dropped()} {small.take(1).map(|d| d.name)} {small.pending()}")
+    // sampling nothing: ids still go out, marked not sampled, and children follow
+    let none = trace.testing(root.clock).sample(0.0)
+    let u = none.start("u")
+    let uk = u.child("uk")
+    uk.set("a", "b")
+    uk.end()
+    u.end()
+    out.print("{u.headers()[0].value} {uk.headers()[0].value} {u.recording()} {none.pending()}")
+    let follow = trace.testing(root.clock).start_from([http.Header { name: "traceparent", value: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00" }], "f")
+    out.print("{follow.context().traceparent()} {follow.recording()}")
+    // traceparent as Trace Context reads it
+    for tp in [
+        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+        " 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-02 ",
+        "cc-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-what-comes-later",
+        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-later",
+        "ff-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+        "00-0AF7651916CD43DD8448EB211C80319C-b7ad6b7169203331-01",
+        "00-00000000000000000000000000000000-b7ad6b7169203331-01",
+        "00-0af7651916cd43dd8448eb211c80319c-0000000000000000-01",
+        "00-0af7651916cd43dd8448eb211c80319-b7ad6b7169203331-01",
+        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-1",
+        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-0g",
+        "",
+    ] {
+        out.print("{tp.trim()} -> {trace.parse_traceparent(tp).map(|c| "{c.trace_id} {c.span_id} {c.sampled}")}")
+    }
+}

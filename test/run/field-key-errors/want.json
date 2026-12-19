@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "field-key-errors.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Err(\"`current-context` is missing\")\nErr(\"`spec.resourceVersion`: expected a string, found a number\")\nErr(\"`spec.resourceVersion`: expected a string, found a sequence\")\n",
+  "stderr": "",
+  "exit": 0
+}

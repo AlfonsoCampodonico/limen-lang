@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "refined-types.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "8080 8081 8080 true true 16160\nexpected a whole number from 1 to 65535, found 70000\n443 web 3 WEB\nhttps\nSpec { name: \"web\", port: 80, replicas: 3, ports: [1, 2], small: None } {\"name\":\"web\",\"port\":80,\"replicas\":3,\"ports\":[1,2]}\n`port`: expected a whole number from 1 to 65535, found 0\n`name`: expected a length from 1 to 63, found 0\n`replicas`: expected a whole number of at least 0, found -1\n`ports[1]`: expected a whole number from 1 to 65535, found 70000\n`small`: expected a whole number of at most 99, found 150\nErr(\"`port`: expected a whole number from 1 to 65535, found 99999\")\n[80, 443] 523 Err(\"expected a whole number from 1 to 65535, found 0\")\n",
+  "stderr": "",
+  "exit": 0
+}

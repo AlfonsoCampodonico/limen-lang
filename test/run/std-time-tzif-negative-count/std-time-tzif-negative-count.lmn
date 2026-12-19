@@ -1,0 +1,12 @@
+use time
+
+fn main(root: Root) {
+    let out = root.stdout
+    // a TZif header whose count of transitions, read as signed, is negative
+    let header = "TZif".to_bytes() + bytes([0]) + bytes((0..<15).map(|_| 0))
+    let counts = bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0])
+    let rest = bytes((0..<40).map(|_| 0))
+    out.print("{time.zone_from_tzif("x", header + counts + rest)}")
+    let v2 = "TZif".to_bytes() + bytes([50]) + bytes((0..<15).map(|_| 0)) + bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]) + bytes((0..<6).map(|_| 0))
+    out.print("{time.zone_from_tzif("y", v2 + header.slice(0, 4) + bytes([50]) + bytes((0..<15).map(|_| 0)) + counts + rest)}")
+}

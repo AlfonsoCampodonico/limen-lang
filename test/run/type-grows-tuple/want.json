@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "type-grows-tuple.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0117",
+  "says": "variant `Two` holds `Pair[(T, Int)]`"
+}

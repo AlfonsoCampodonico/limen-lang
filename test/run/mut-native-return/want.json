@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "mut-native-return.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[1, 4, 6] [1, 4, 5]\n",
+  "stderr": "",
+  "exit": 0
+}

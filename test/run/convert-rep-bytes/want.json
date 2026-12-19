@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-rep-bytes.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0212",
+  "says": "it holds `Bytes` through the representation of `B`, which has no JSON form"
+}

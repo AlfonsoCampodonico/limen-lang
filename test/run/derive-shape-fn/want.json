@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-shape-fn.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0132",
+  "says": "`fn(Int) -> Int` has no shape"
+}

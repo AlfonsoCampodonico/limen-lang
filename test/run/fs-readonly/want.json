@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fs-readonly.lmn",
+  "grants": ["fs=@FIXTURE@:ro"],
+  "args": [],
+  "stdout": "Err(Denied(\"fs: this capability is read-only\"))\n",
+  "stderr": "",
+  "exit": 0
+}

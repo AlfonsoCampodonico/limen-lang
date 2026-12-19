@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{\"x\".len()}")
+    out.print("later")
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "every-foreign-missing.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0213",
+  "says": "`frexp` changes its parameter `exp`, so the argument must be written with `mut`"
+}

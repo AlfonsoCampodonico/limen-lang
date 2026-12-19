@@ -1,0 +1,11 @@
+struct A {
+    @field(1) a: Int,
+    @key("b") @field(2) @deprecated("use a") b: Int,
+}
+
+enum E {
+    A,
+    @field(7) B,
+}
+
+fn main() {}

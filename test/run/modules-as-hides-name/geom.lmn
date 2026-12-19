@@ -1,0 +1,33 @@
+// geometry
+pub struct Point {
+    pub x: Int,
+    pub y: Int,
+}
+
+pub enum Shape {
+    Dot(Point),
+    Box(Point, Point),
+}
+
+fn sq(n: Int) -> Int {
+    n * n
+}
+
+pub fn dist2(a: Point, b: Point) -> Int {
+    sq(a.x - b.x) + sq(a.y - b.y)
+}
+
+pub fn origin() -> Point {
+    Point { x: 0, y: 0 }
+}
+
+pub fn area(s: Shape) -> Int {
+    match s {
+        Shape.Dot(_) => 0,
+        Box(a, b) => (b.x - a.x) * (b.y - a.y),
+    }
+}
+
+test "ignored when imported" {
+    assert(false)
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "iter-collections.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "x=1\ny=2\n[4, 2, 3] [(2, 3), (4, 1)]\n",
+  "stderr": "",
+  "exit": 0
+}

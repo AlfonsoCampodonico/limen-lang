@@ -1,0 +1,23 @@
+struct Req {
+    path: Str,
+    hs: List[Str],
+}
+
+fn handler(r: Req) -> Str {
+    let e: List[Str] = []
+    r.path + e[0]
+}
+
+fn serve(n: Int) -> Str {
+    let req = Req { path: "/p{n}", hs: ["a{n}", "b"] }
+    catch(|| handler(req)) ?? "500"
+}
+
+fn main(root: Root) {
+    let rs = group g {
+        for n in [1, 2, 3] {
+            g.go(|| serve(n))
+        }
+    }
+    root.stdout.print("{rs}")
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "struct-in-list-mutation.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[C { name: \"a!\", n: 1, tags: [\"new\"] }, C { name: \"b\", n: 42, tags: [\"x\"] }]\nC { name: \"a\", n: 1, tags: [] }\n",
+  "stderr": "",
+  "exit": 0
+}

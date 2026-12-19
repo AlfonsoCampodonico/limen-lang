@@ -1,0 +1,19 @@
+fn each_twice(xs: List[Int], f: fn(Int) -> ()) {
+    for x in xs {
+        f(x)
+        f(x)
+    }
+}
+fn apply(n: Int, times: Int, f: fn(Int) -> Int) -> Int {
+    let mut v = n
+    for i in 0..<times {
+        v = f(v)
+    }
+    v
+}
+struct P { x: Int }
+fn main(root: Root) {
+    let out = root.stdout
+    let n = apply(times: 1, n: 2) { |v| v }
+    let m = apply(times: 1, |v| v, n: 2)
+}

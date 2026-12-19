@@ -1,0 +1,24 @@
+struct Client { net: Net, name: Str }
+struct App { client: Client, out: Stdout, count: Int }
+enum Sink { ToOut(Stdout), Nowhere }
+struct Node { val: Int, next: Option[Node], log: Stdout }
+struct Box[T] { item: T }
+interface Named {
+    fn label(self) -> Str
+}
+fn label(self: App) -> Str {
+    self.client.name
+}
+
+struct Bag[T] {
+    items: List[T],
+}
+
+fn has[T](self: Bag[T], x: T) -> Bool {
+    self.items.any(|y| y == x)
+}
+
+fn main(root: Root) {
+    let c = Client { net: root.net, name: "x" }
+    let b = Bag { items: [c] }.has(c)
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "derive-shape-generic.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Ok([Box { item: User { name: \"ann\", age: None }, n: 7 }])\nFields([Int(1), Int(2)]) Box(item/item: Int, n/n: Int32)\n",
+  "stderr": "",
+  "exit": 0
+}

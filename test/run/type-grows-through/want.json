@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "type-grows-through.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0117",
+  "says": "`B` holds itself with type arguments that grow: field `a` holds `A[List[T]]`, which holds `B` again"
+}

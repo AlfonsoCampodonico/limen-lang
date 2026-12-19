@@ -1,0 +1,5 @@
+use hex
+
+fn main(root: Root) {
+    let x = hex.decode("00")
+}

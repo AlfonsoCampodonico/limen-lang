@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "generic-method-eq.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201"]
+}

@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "modules-shadow.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["geom"],
+  "stdout": "2\n",
+  "stderr": "",
+  "exit": 0
+}

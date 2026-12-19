@@ -1,0 +1,14 @@
+use protobuf
+
+enum S {
+    Dot,
+    Circle(Float),
+}
+
+struct A {
+    @field(1) s: S,
+}
+
+fn main() {
+    let _ = protobuf.encode(A { s: S.Dot })
+}

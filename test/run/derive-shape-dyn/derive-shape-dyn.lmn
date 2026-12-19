@@ -1,0 +1,10 @@
+interface Show {
+    fn show(self) -> Str
+}
+
+@derive(shape)
+enum E {
+    X,
+    Y(Int, dyn Show),
+}
+fn main() {}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-stringify-shape.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "name: web\nreplicas: 3\nratio: 0.5\n\"on\": true\nnone: null\nempty: []\nmap: {}\nports:\n  - 80\n  - 443\nspec:\n  containers:\n    - name: app\n      image: nginx\n      args:\n        - \"--v\"\n        - x\n  note: |-\n    two\n    lines\nmatrix:\n  - - 1\n    - 2\n  - - 3\ntext: |\n  a\n  b\nkeep: |+\n  a\n\nstrip: |-\n  z\n  y\n<end>\n",
+  "stderr": "",
+  "exit": 0
+}

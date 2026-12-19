@@ -1,0 +1,8 @@
+fn default() -> Int {
+    3
+}
+
+fn main(root: Root) {
+    let n: Int = default()
+    root.stdout.print("{n}")
+}

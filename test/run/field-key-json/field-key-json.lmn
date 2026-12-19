@@ -1,0 +1,27 @@
+use json
+
+struct Meta {
+    @key("resourceVersion") resource_version: Str,
+    name: Str,
+}
+
+struct Chain {
+    @key("the-value") value: Int,
+    @key("nextOne") next_one: Option[Chain],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let m = Meta { resource_version: "42", name: "a" }
+    let s = json.encode(m)
+    out.print(s)
+    let back: Result[Meta, Str] = json.decode(s)
+    out.print("{back}")
+    let c = Chain { value: 1, next_one: Some(Chain { value: 2, next_one: None }) }
+    let cs = json.encode(c)
+    out.print(cs)
+    let cb: Result[Chain, Str] = json.decode(cs)
+    out.print("{cb == Ok(c)}")
+    let wrong: Result[Meta, Str] = json.decode("\{\"resource_version\": \"1\", \"name\": \"b\"\}")
+    out.print("{wrong}")
+}

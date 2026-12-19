@@ -1,0 +1,10 @@
+use net
+
+fn main(root: Root) {
+    let p: net.Port = 22
+    root.stdout.print(net.show(p))
+    match net.Port.from(0) {
+        Ok(q) => root.stdout.print("{q}"),
+        Err(e) => root.stdout.print(e),
+    }
+}

@@ -1,0 +1,41 @@
+fn work(n: Int) -> Int {
+    n * n
+}
+
+fn spawn_all[T](fs: List[fn() -> T]) -> List[T] {
+    group g {
+        for f in fs {
+            g.go(f)
+        }
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let c: Chan[Str] = channel(4)
+    let squares = group g {
+        g.go(|| work(2))
+        g.go(|| {
+            c.send("hello")
+            c.close()
+        })
+        g.go(|| work(3))
+        g.go(|| {
+            work(5);
+        })
+    }
+    out.print("{squares} {c.recv()}")
+    let none = group g {
+        g.go(|| out.print("a"))
+        g.go(|| out.print("a"))
+    }
+    out.print("{none.len()} {spawn_all([|| (), || ()]).len()} {spawn_all([|| 1, || 2])}")
+    let r = catch(|| group g {
+        g.go(|| {
+            let x: Int = panic("first")
+        })
+        g.go(|| panic("second"))
+        g.go(|| work(4))
+    })
+    out.print("{r}")
+}

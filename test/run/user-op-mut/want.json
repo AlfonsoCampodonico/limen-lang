@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "user-op-mut.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0119",
+  "says": "has a `mut` parameter"
+}

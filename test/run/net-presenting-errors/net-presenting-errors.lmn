@@ -1,0 +1,32 @@
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let fs = root.fs
+    let cert = fs.read("kube/client.pem")?
+    let key = fs.read("kube/client-key.pem")?
+    let (r, k) = root.net.revocable()
+    k.revoke()
+    let cases = [
+        (cert, key),
+        (cert + fs.read("kube/ca.pem")?, key),
+        (cert, fs.read("kube/server-key.pem")?),
+        ("", key),
+        ("not pem", key),
+        (cert.slice(0, cert.len() / 2), key),
+        (cert, ""),
+        (cert, "not pem"),
+        (cert, key.slice(0, key.len() / 2)),
+        (cert, fs.read("kube/client-key-encrypted.pem")?),
+        (key, cert),
+    ]
+    for (c, kk) in cases {
+        match root.net.presenting(c, kk) {
+            Ok(_) => out.print("presented"),
+            Err(e) => out.print("{e}"),
+        }
+    }
+    match r.presenting(cert, key) {
+        Ok(_) => out.print("presented"),
+        Err(e) => out.print("{e}"),
+    }
+    Ok(())
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "type-grows-unused.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0117"]
+}

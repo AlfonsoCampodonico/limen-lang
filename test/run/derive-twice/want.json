@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-twice.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0127",
+  "says": "`@derive` is given twice"
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "order-assign-binop.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "2 3\n",
+  "stderr": "",
+  "exit": 0
+}

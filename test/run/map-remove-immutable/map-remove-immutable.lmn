@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let m = map([(1, 2)])
+    m.remove(1)
+}

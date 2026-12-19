@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "proto-convert-no-decode.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0212",
+  "says": "`protobuf.decode` cannot convert `A`: it holds `B`, which has no `@decode` function"
+}

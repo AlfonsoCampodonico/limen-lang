@@ -1,0 +1,13 @@
+struct Sorted[T: Ordered] {
+    items: List[T],
+}
+
+fn lower[T](self: Sorted[T], x: T, y: T) -> Bool {
+    x < y
+}
+
+fn plain[T](x: T, y: T) -> Bool {
+    x < y
+}
+
+fn main() {}

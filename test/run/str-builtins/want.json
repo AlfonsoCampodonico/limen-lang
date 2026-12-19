@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "str-builtins.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "héllo|world||h\n8 -1\n[65, 98] 2\n2500.0 -1.0 true true\nAé€😀3\n3 5 -7\n",
+  "stderr": "",
+  "exit": 0
+}

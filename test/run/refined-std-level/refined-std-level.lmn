@@ -1,0 +1,9 @@
+// A literal given to the standard library's refined parameters is
+// checked, and any other value needs the type's `from`.
+use compress
+
+fn main() {
+    let d = compress.gzip("x".to_bytes(), 12)
+    let n = 3
+    let e = compress.zlib("x".to_bytes(), n)
+}

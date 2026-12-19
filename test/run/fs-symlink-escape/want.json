@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fs-symlink-escape.lmn",
+  "grants": ["fs=@FIXTURE@:ro"],
+  "args": [],
+  "stdout": "Err(Denied(\"fs: path resolves outside the granted directory\"))\n",
+  "stderr": "",
+  "exit": 0
+}

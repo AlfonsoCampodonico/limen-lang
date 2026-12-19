@@ -1,0 +1,9 @@
+struct S {
+    x: Int
+    as: Int
+}
+
+fn main(root: Root) {
+    let s = S { x: 1, as: 2 }
+    root.stdout.print("{s.x} {s.as}")
+}

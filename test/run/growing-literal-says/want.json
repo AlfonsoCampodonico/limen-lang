@@ -1,0 +1,9 @@
+{
+  "kind": "says",
+  "file": "growing-literal-says.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["queue"],
+  "code": "E0406",
+  "says": "`queue.grows(...)`"
+}

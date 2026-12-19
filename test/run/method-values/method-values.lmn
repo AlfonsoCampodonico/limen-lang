@@ -1,0 +1,61 @@
+interface Shape {
+    fn area(self) -> Float
+}
+
+struct Circle {
+    r: Float,
+}
+
+struct Counter {
+    n: Int,
+    name: Str,
+}
+
+enum Op {
+    Add(Int),
+    Neg,
+}
+
+fn area(self: Circle) -> Float {
+    3.0 * self.r * self.r
+}
+
+fn plus(self: Counter, k: Int) -> Int {
+    self.n + k
+}
+
+fn apply(self: Op, x: Int) -> Int {
+    match self {
+        Add(k) => x + k,
+        Neg => -x,
+    }
+}
+
+fn run_all(fs: List[fn() -> Float]) -> List[Float] {
+    fs.map(|f| f())
+}
+
+fn later[T: Shape](x: T) -> fn() -> Float {
+    x.area
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut c = Counter { n: 10, name: "c" }
+    let add = c.plus
+    c.n = 100
+    out.print("{add(1)} {[1, 2, 3].map(c.plus)} {[1, 2].map(Add(5).apply)} {[3].map(Neg.apply)}")
+    let a = Circle { r: 1.0 }.area
+    let d: dyn Shape = Circle { r: 2.0 }
+    out.print("{run_all([a, d.area, later(Circle { r: 3.0 })])}")
+    let say = out.print
+    say("said")
+    let up = "abc".to_upper
+    let n = c.name.len
+    let get = [5, 6].get
+    let tasks = group g {
+        g.go(c.name.to_upper)
+        g.go(up)
+    }
+    out.print("{up()} {n()} {get(1)} {get(7)} {tasks}")
+}

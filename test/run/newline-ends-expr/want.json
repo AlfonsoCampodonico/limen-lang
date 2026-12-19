@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "newline-ends-expr.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "1\n",
+  "stderr": "",
+  "exit": 0
+}

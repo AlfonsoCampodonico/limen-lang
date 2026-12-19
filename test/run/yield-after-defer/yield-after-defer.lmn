@@ -1,0 +1,8 @@
+fn f(root: Root) -> Iter[Int] {
+    defer {
+        root.stdout.print("x")
+    }
+    yield 1
+}
+
+fn main() {}

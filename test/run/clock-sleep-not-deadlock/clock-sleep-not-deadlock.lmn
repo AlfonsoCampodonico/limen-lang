@@ -1,0 +1,13 @@
+fn main(root: Root) {
+    let clock = root.clock
+    let c: Chan[Int] = channel(1)
+    let r = group g {
+        g.go(|| c.recv() ?? 0)
+        g.go(|| {
+            clock.sleep(400)
+            c.send(7)
+            0
+        })
+    }
+    root.stdout.print("{r}")
+}

@@ -1,0 +1,6 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let c: Chan[Int] = channel(1)
+    group g until c.close() {
+    }
+}

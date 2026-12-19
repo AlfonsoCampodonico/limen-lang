@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-bom-crlf.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "true\n+STR\n+DOC\n+MAP\n=VAL :a\n=VAL :1\n=VAL :b\n+SEQ\n=VAL :x\n=VAL \"y z\n=VAL |l1\\nl2\\n\n-SEQ\n-MAP\n-DOC\n-STR\n\n",
+  "stderr": "",
+  "exit": 0
+}

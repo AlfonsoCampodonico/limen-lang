@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "sql-close-race.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "9 0 Err(Failed(\"sql: the database is closed\"))\n",
+  "stderr": "",
+  "exit": 0
+}

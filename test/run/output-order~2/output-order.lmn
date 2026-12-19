@@ -1,0 +1,78 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let clock = root.clock
+    out.print("before")
+    // the later tasks finish first, and each runs a group of its own
+    let rs = group g {
+        for i in 0..<4 {
+            g.go(|| {
+                clock.sleep(30 - i * 10)
+                out.print("task {i} a")
+                let inner = group h {
+                    h.go(|| {
+                        clock.sleep(5)
+                        out.print("  inner {i}.0")
+                        0
+                    })
+                    h.go(|| {
+                        out.write("  inner {i}.1\n")
+                        1
+                    })
+                }
+                out.print("task {i} b {inner}")
+                i
+            })
+        }
+        out.print("body")
+    }
+    out.print("after {rs}")
+    // a task the deadline stops still has its output written in its turn
+    let t = group g until clock.after(50) {
+        g.go(|| {
+            out.print("slow starts")
+            clock.sleep(5000)
+            out.print("never")
+            1
+        })
+        g.go(|| {
+            out.print("fast")
+            2
+        })
+    }
+    out.print("deadline {t}")
+    // the panic is passed on after every task's output
+    let r = catch(|| group g {
+        g.go(|| {
+            clock.sleep(20)
+            out.print("first")
+            1
+        })
+        g.go(|| {
+            out.print("second, then panics")
+            panic("boom")
+        })
+        g.go(|| {
+            out.print("third")
+            3
+        })
+    })
+    out.print("{r}")
+    // the receiver was started first, so its output comes first
+    let c: Chan[Int] = channel(0)
+    let _ = group g {
+        g.go(|| out.print("got {c.recv() ?? 0}"))
+        g.go(|| {
+            out.print("sending")
+            c.send(7)
+        })
+    }
+    // interleaved: in the order it happens
+    let d: Chan[Int] = channel(0)
+    let _ = group g interleaved {
+        g.go(|| out.print("got {d.recv() ?? 0}"))
+        g.go(|| {
+            out.print("sending")
+            d.send(8)
+        })
+    }
+}

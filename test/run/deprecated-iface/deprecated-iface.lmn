@@ -1,0 +1,8 @@
+use lib
+fn f[T: lib.Shape](x: T) -> Int {
+    x.area()
+}
+fn g(d: dyn lib.Shape) -> Int {
+    d.area()
+}
+fn main() {}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "list-patterns.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "empty\none 7\npair of 3\nsame ends 1\nfirst 1 then [2, 3, 4]\nends after [\"a\"]\nends after []\nmid [\"x\", \"y\"] last z\nmid [] last z\nall 1\n10\nnested 1 3\nsome then none a\n",
+  "stderr": "",
+  "exit": 0
+}

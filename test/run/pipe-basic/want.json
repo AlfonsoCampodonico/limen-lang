@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "pipe-basic.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "7\n12 25 6\n50\n[\"fig\", \"pear\", \"apple\"] 1\n40\nOk(6) Err(\"empty\")\na+b+c\n",
+  "stderr": "",
+  "exit": 0
+}

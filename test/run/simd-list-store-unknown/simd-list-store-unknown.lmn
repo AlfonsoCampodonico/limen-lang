@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let mut xs = [1, 2, 3]
+    xs.put_simd(0, splat(1))
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "simd-list-store-unknown.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0207",
+  "says": "whose number of lanes is not known here"
+}

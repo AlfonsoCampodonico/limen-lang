@@ -1,0 +1,25 @@
+use hex
+use protobuf
+
+enum Phase {
+    Pending,
+    @field(3) Running,
+    Done,
+}
+
+struct E {
+    @field(1) p: Phase,
+    @field(2) ps: List[Phase],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(hex.encode(protobuf.encode(E { p: Phase.Running, ps: [Phase.Pending, Phase.Done] })))
+    let back: Result[E, Str] = protobuf.decode(protobuf.encode(E { p: Phase.Running, ps: [Phase.Pending, Phase.Done] }))
+    out.print("{back == Ok(E { p: Phase.Running, ps: [Phase.Pending, Phase.Done] })}")
+    out.print(hex.encode(protobuf.encode(E { p: Phase.Pending, ps: [] })))
+    let back: Result[E, Str] = protobuf.decode(protobuf.encode(E { p: Phase.Pending, ps: [] }))
+    out.print("{back == Ok(E { p: Phase.Pending, ps: [] })}")
+    let r: Result[E, Str] = protobuf.decode(hex.decode("0801") ?? bytes([]))
+    out.print("{r}")
+}

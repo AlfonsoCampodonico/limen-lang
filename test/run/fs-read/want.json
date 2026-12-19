@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fs-read.lmn",
+  "grants": ["fs=@FIXTURE@:ro"],
+  "args": [],
+  "stdout": "Ok(\"alpha\")\n",
+  "stderr": "",
+  "exit": 0
+}

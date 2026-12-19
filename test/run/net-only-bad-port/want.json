@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "net-only-bad-port.lmn",
+  "grants": ["net=*"],
+  "args": [],
+  "stdout": "127.0.0.1:-1: denied\n127.0.0.1:0x1: denied\n127.0.0.1: 1: denied\n127.0.0.1:+1: denied\n127.0.0.1:1_0: denied\n127.0.0.1:65536: denied\n127.0.0.1:: denied\n127.0.0.1:1: granted\n",
+  "stderr": "",
+  "exit": 0
+}

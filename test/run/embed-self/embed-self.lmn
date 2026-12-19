@@ -1,0 +1,5 @@
+struct S {
+    S,
+}
+
+fn main(root: Root) {}

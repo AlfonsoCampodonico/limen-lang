@@ -1,0 +1,12 @@
+struct P {
+    x: Int,
+}
+
+fn get(self: P) -> Int {
+    self.x
+}
+
+fn main() {
+    let mut p = P { x: 1 }
+    p.get = p.get
+}

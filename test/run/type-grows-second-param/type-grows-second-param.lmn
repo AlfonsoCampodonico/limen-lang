@@ -1,0 +1,6 @@
+enum P[A, B] {
+    End,
+    More(A, Option[P[B, List[A]]]),
+}
+
+fn main() {}

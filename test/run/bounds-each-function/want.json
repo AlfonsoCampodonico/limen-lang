@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "bounds-each-function.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0111", "E0111"]
+}

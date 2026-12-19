@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let r = group g { g.go(|| { g.go(|| 1)
+ 2 }) }
+}

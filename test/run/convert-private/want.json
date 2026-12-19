@@ -1,0 +1,9 @@
+{
+  "kind": "says",
+  "file": "convert-private.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["lib"],
+  "code": "E0402",
+  "says": "`id_text` is `@encode`, so it must be `pub`"
+}

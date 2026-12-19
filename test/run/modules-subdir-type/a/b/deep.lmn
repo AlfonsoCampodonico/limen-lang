@@ -1,0 +1,11 @@
+pub enum Level {
+    Low,
+    High,
+}
+
+pub fn name(l: Level) -> Str {
+    match l {
+        Low => "low",
+        High => "high",
+    }
+}

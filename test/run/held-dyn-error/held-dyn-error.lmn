@@ -1,0 +1,23 @@
+struct Client { net: Net, name: Str }
+struct App { client: Client, out: Stdout, count: Int }
+enum Sink { ToOut(Stdout), Nowhere }
+struct Node { val: Int, next: Option[Node], log: Stdout }
+struct Box[T] { item: T }
+interface Named {
+    fn label(self) -> Str
+}
+fn label(self: App) -> Str {
+    self.client.name
+}
+
+fn message(self: Client) -> Str {
+    self.name
+}
+
+fn f(c: Client) -> Result[Int, dyn Error] {
+    let r: Result[Int, Client] = Err(c)
+    let n = r?
+    Ok(n)
+}
+
+fn main(root: Root) {}

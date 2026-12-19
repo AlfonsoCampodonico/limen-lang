@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "contracts-mut.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[3, 4]\n3 a\n6\nErr(\"requires failed: i < xs.len() (i = 4, xs.len() = 1)\")\nErr(\"requires failed: x >= 0 (x = -1)\")\nErr(\"ensures failed: xs.len() == old(xs.len()) (xs.len() = 1, old(xs.len()) = 2)\")\n",
+  "stderr": "",
+  "exit": 0
+}

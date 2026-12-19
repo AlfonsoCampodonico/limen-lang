@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "contracts-refined.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "6 3\nErr(\"requires failed: i < 3 (i = 7)\")\n",
+  "stderr": "",
+  "exit": 0
+}

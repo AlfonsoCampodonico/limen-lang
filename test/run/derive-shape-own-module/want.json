@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "derive-shape-own-module.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["shape"],
+  "stdout": "7 P { x: 1 }\n",
+  "stderr": "",
+  "exit": 0
+}

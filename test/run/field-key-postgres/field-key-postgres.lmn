@@ -1,0 +1,15 @@
+use postgres
+
+struct Row {
+    id: Int,
+    @key("full-name") full_name: Str,
+}
+
+fn copy(pg: postgres.Db) -> Result[Int, IoError] {
+    let rows: List[Row] = pg.all("SELECT id, \"full-name\" FROM t")?
+    let one: Option[Row] = pg.one("SELECT * FROM t WHERE id = $1", [postgres.Int(1)])?
+    pg.exec("INSERT INTO t VALUES ($1, $2)", postgres.values(Row { id: 2, full_name: "b" }))?
+    Ok(rows.len() + (one.map(|r| r.id) ?? 0))
+}
+
+fn main(root: Root) {}

@@ -1,0 +1,24 @@
+interface Sink {
+    fn write(mut self, s: Str)
+    fn count(self, mut n: Int) -> Int
+}
+
+struct Buf {
+    items: List[Str],
+}
+
+fn write(mut self: Buf, s: Str) {
+    self.items.push(s)
+}
+
+fn count(self: Buf, mut n: Int) -> Int {
+    n = n + 1
+    n
+}
+
+fn use_dyn(d: dyn Sink) -> Int {
+    let k = 0
+    d.count(k)
+}
+
+fn main(root: Root) {}

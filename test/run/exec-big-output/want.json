@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "exec-big-output.lmn",
+  "grants": ["exec=sh"],
+  "args": [],
+  "stdout": "3000 3000 0\n",
+  "stderr": "",
+  "exit": 0
+}

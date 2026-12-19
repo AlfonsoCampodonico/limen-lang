@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "bytes.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "bytes([104, 105, 0, 255]) 4 105 None bytes([105, 0]) bytes([104, 195, 169]) hé false\n7 true true [bytes([104, 105, 0, 255]), bytes([104, 195, 169])] 164\n{bytes([104, 105, 0, 255]): 11, bytes([1]): 2} true [bytes([7])]\nErr(\"byte 256 is out of range 0 to 255\") Err(\"index 4 is out of range for bytes of length 4\")\n",
+  "stderr": "",
+  "exit": 0
+}

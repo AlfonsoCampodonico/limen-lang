@@ -1,0 +1,5 @@
+struct G {
+    cells: Array[G, 2],
+}
+
+fn main() {}

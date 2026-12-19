@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "contracts-iface-requires-panic.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: requires failed: n <= self.size() (n = 3, self.size() = 1)\n",
+  "exit": 1
+}

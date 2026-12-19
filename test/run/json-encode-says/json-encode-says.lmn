@@ -1,0 +1,5 @@
+use json
+struct H { out: Stdout, n: Int }
+fn main(root: Root) {
+    root.stdout.print(json.encode(H { out: root.stdout, n: 1 }))
+}

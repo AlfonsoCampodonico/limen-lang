@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-compress-level-from.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Err(\"expected a whole number from 0 to 9, found 12\") Ok(20)\n",
+  "stderr": "",
+  "exit": 0
+}

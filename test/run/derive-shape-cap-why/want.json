@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-shape-cap-why.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0132",
+  "says": "`Fs` has no shape: a shape is data"
+}

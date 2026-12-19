@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "pure-kept-calls.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "cond 10\np:3q:0 p:3q:1 p:3q:2 \n[0, 1, 4, 0]\n[0, 1, 4, 1]\n[0, 1, 4, 2]\nnested 96\nfind 2 -1\nk 3\nErr(\"index 7 is out of range for a list of length 3\") Ok(1)\nparts 32\ntasks 12\nmoved 12\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,9 @@
+struct Plain {
+    n: Int,
+}
+
+@derive(shape)
+struct A {
+    p: Plain,
+}
+fn main() {}

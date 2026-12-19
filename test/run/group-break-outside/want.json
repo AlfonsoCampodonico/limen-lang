@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "group-break-outside.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0208"]
+}

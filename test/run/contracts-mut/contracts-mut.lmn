@@ -1,0 +1,43 @@
+struct Buf {
+    items: List[Int],
+}
+
+fn add(mut self: Buf, x: Int)
+    requires x >= 0
+    ensures self.items.len() == old(self.items.len()) + 1
+{
+    self.items.push(x)
+}
+
+fn get[T](xs: List[T], i: Int = 0) -> T
+    requires 0 <= i && i < xs.len()
+{
+    xs[i]
+}
+
+fn bump(mut n: Int, by: Int)
+    ensures n == old(n) + by
+{
+    n = n + by
+}
+
+fn lose(mut xs: List[Int])
+    ensures xs.len() == old(xs.len())
+{
+    let _ = xs.pop()
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut b = Buf { items: [] }
+    b.add(3)
+    b.add(4)
+    out.print("{b.items}")
+    out.print("{get([1, 2, 3], 2)} {get(["a"])}")
+    let mut n = 1
+    bump(mut n, 5)
+    out.print("{n}")
+    out.print("{catch { get([1], 4) }}")
+    out.print("{catch { let mut c = Buf { items: [] }; c.add(-1) }}")
+    out.print("{catch { let mut xs = [1, 2]; lose(mut xs) }}")
+}

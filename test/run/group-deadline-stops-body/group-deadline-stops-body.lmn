@@ -1,0 +1,60 @@
+fn main(root: Root) {
+    let clock = root.clock
+    let out = root.stdout
+    let quiet: Chan[Int] = channel(1)
+    let mut seen = "start"
+    let r = group g until clock.after(400) {
+        g.go(|| { clock.sleep(5); 1 })
+        g.go(|| { clock.sleep(5000); 2 })
+        defer { out.print("defer ran") }
+        seen = "body waiting"
+        let v = quiet.recv()
+        seen = "never"
+        g.go(|| 3)
+    }
+    out.print("{seen} {r}")
+    // an inner group the body waits on is cancelled with it
+    let r2 = group g until clock.after(30) {
+        let inner = group h {
+            h.go(|| { clock.sleep(5000); 7 })
+        }
+        g.go(|| 9)
+        ()
+    }
+    out.print("inner {r2}")
+    // a body that finishes in time is not touched
+    let r3 = group g until clock.after(1000) {
+        g.go(|| 4)
+        clock.sleep(5)
+    }
+    out.print("fast {r3}")
+    // nested: the inner deadline stops the inner body only
+    let r4 = group g until clock.after(2000) {
+        let a = group h until clock.after(20) {
+            h.go(|| 5)
+            clock.sleep(5000)
+        }
+        g.go(|| a.len())
+    }
+    out.print("nested {r4}")
+    // a task its group cancels stops inside its own deadline body, and stays stopped
+    let r5 = group g until clock.after(20) {
+        g.go(|| {
+            let inner = group h until clock.after(5000) {
+                h.go(|| 1)
+                clock.sleep(5000)
+            }
+            inner.len()
+        })
+    }
+    out.print("task {r5}")
+    // a panic in a body still ends the program
+    let p = catch(|| {
+        let x = group g until clock.after(1000) {
+            g.go(|| 1)
+            panic("boom")
+        }
+        x.len()
+    })
+    out.print("panic {p}")
+}

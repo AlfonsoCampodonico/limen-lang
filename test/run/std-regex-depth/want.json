@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-regex-depth.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "true Err(\"regex: groups nested deeper than 250 at byte 750\")\n",
+  "stderr": "",
+  "exit": 0
+}

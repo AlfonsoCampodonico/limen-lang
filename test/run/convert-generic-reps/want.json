@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-generic-reps.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0129",
+  "says": "`f` gives `(A, B)`, but `g` takes `(B, A)`"
+}

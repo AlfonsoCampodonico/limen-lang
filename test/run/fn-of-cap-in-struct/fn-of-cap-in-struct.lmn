@@ -1,0 +1,2 @@
+struct C { f: fn(Net) }
+fn main(root: Root) {}

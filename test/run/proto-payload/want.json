@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "proto-payload.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0212",
+  "says": "`protobuf.encode` cannot convert `A`: variant `Circle` of `S` has a payload"
+}

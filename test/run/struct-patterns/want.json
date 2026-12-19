@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "struct-patterns.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "origin\non the y axis\non the x axis at 4\nat 1, 2\nfrom the y axis at 5 to 7 a point true none\n1 of 3\n",
+  "stderr": "",
+  "exit": 0
+}

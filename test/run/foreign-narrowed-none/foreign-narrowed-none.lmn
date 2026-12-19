@@ -1,0 +1,14 @@
+foreign "c" {
+    fn getpid() -> Int32
+    fn abs(n: Int32) -> Int32
+}
+
+foreign "m" {
+    fn cbrt(x: Float) -> Float
+}
+
+fn main(root: Root) {
+    let c = root.foreign.only("c")
+    let none = c.only("m")
+    let x = cbrt(none, 1.0)
+}

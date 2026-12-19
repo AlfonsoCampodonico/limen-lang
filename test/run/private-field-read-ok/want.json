@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "private-field-read-ok.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["queue"],
+  "codes": []
+}

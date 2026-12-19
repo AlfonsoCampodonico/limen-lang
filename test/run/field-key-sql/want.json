@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "field-key-sql.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "1 Ada n\nAda\nErr(Failed(\"sql: no column `full-name` for `Row.full_name`; the row has id\"))\nErr(Failed(\"sql: column `full-name` is NULL, but `Row.full_name` is not an Option\"))\nErr(Failed(\"sql: column `full-name` holds an integer, but `Row.full_name` is a `Str`\"))\nAda\ntrue\n",
+  "stderr": "",
+  "exit": 0
+}

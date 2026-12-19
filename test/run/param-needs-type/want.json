@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "param-needs-type.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0008"]
+}

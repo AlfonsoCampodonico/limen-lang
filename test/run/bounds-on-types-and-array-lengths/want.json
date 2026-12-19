@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "bounds-on-types-and-array-lengths.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[1, 3, 5, 9]\n{\"a\": 1}\n8.0\n6 30 1 x 4\n",
+  "stderr": "",
+  "exit": 0
+}

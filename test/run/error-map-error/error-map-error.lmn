@@ -1,0 +1,8 @@
+fn half(n: Int) -> Result[Int, Str] {
+    if n % 2 == 0 { Ok(n / 2) } else { Err("odd {n}") }
+}
+
+fn main(root: Root) {
+    let codes = [4, 5].map(|n| half(n).map_error(|e| e.len()))
+    root.stdout.print("{codes}")
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "multiline-string-blank-crlf.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "7 a|||  b\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,3 @@
+fn main(root: Root) {
+    let a: Simd[Str, 4] = splat("x")
+}

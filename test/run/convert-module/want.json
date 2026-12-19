@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "convert-module.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["lib"],
+  "stdout": "\"5\"\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "every-bound-not-place.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0205",
+  "says": "cannot modify parameter `t`"
+}

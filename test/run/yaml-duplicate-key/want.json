@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-duplicate-key.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "a: 1\\na: 2\\n error: line 2, column 1: duplicate key `a`\n&k a: 1\\n*k : 2\\n error: line 2, column 1: duplicate key `a`\n? [1, 2]\\n: x\\n? [1, 2]\\n: y\\n error: line 3, column 3: duplicate key\n1: a\\n0x1: b\\n error: line 2, column 1: duplicate key `1`\na: 1\\n'a': 2\\n error: line 2, column 1: duplicate key `a`\n{a: 1, a: 2} error: line 1, column 8: duplicate key `a`\n? &m {x: 1}\\n: 1\\n? *m\\n: 2\\n error: line 3, column 3: duplicate key\nnull: 1\\n~: 2\\n error: line 2, column 1: duplicate key `null`\ntrue: 1\\nTrue: 2\\n error: line 2, column 1: duplicate key `true`\n? !x a\\n: 1\\n? !x a\\n: 2\\n error: line 3, column 3: duplicate key\n1: a\\n'1': b\\n => 2 pairs\na: {a: 1}\\nb: {a: 1}\\n => 2 pairs\n? [1, 2]\\n: x\\n? [2, 1]\\n: y\\n => 2 pairs\n? !x a\\n: 1\\n? !y a\\n: 2\\n => 2 pairs\n1: a\\n1.0: b\\n => 2 pairs\n1.0000000000000002: a\\n1.0: b\\n => 2 pairs\n1.0: a\\n1e0: b\\n error: line 2, column 1: duplicate key `1.0`\n? [[1, [2]], {a: [3]}]\\n: x\\n? [[1, [2]], {a: [3]}]\\n: y\\n error: line 3, column 3: duplicate key\n? !t [1]\\n: x\\n? [1]\\n: y\\n => 2 pairs\n? !t [1]\\n: x\\n? !t [1]\\n: y\\n error: line 3, column 3: duplicate key\n? &s [1, {b: 2}]\\n: x\\n? [1, {b: 2}]\\n: y\\n error: line 3, column 3: duplicate key\na: &s [1, {b: 2}]\\n? *s\\n: y\\n? [1, {b: 2}]\\n: z\\n error: line 4, column 3: duplicate key\na: &s [1, {b: 2}]\\n? [1, {b: 2}]\\n: y\\n? *s\\n: z\\n error: line 4, column 3: duplicate key\n? []\\n: x\\n? {}\\n: y\\n => 2 pairs\n? [a]\\n: x\\n? ['a']\\n: y\\n error: line 3, column 3: duplicate key\n? [a, b]\\n: x\\n? [ab]\\n: y\\n => 2 pairs\n? {{a: 1}: 2}\\n: x\\n? {{a: 1}: 2}\\n: y\\n error: line 3, column 3: duplicate key\n? {{a: 1}: 2}\\n: x\\n? {{a: 1}: 3}\\n: y\\n => 2 pairs\nk: {[1]: a, [1]: b}\\n error: line 1, column 13: duplicate key\n",
+  "stderr": "",
+  "exit": 0
+}

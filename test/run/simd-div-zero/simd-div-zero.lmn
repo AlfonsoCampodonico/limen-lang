@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let a: Simd[Int, 4] = [1, 2, 3, 4]
+    let z: Simd[Int, 4] = [1, 0, 1, 1]
+    root.stdout.print("{a / z}")
+}

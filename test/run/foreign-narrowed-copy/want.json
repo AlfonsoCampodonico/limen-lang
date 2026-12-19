@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "foreign-narrowed-copy.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0333"]
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "ffi-callback-group.lmn",
+  "grants": ["foreign=c"],
+  "args": [],
+  "stdout": "[900, 901, 901, 901, 901, 901, 901, 900]\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,25 @@
+use compress
+use stream
+
+fn main(root: Root) -> Result[(), IoError] {
+    let mut text = ""
+    for i in 0..<5000 {
+        text = text + "line {i}" + (if i % 3 == 0 { "\r\n" } else { "\n" })
+    }
+    root.fs.write("plain.txt", text + "no newline at the end")?
+    // two gzip members, as `cat a.gz b.gz` makes
+    let half = text.len() / 2
+    let gz = compress.gzip(text.slice(0, half).to_bytes(), 6) + compress.gzip(text.slice(half, text.len()).to_bytes(), 1)
+    root.fs.write("text.gz", gz.to_str())?
+    let lines = stream.fold_lines(root.fs, "plain.txt", 0, |n, _| n + 1)?
+    let last = stream.fold_lines(root.fs, "plain.txt", "", |_, l| l)?
+    let crs = stream.fold_lines(root.fs, "plain.txt", 0, |n, l| if l.contains("\r") { n + 1 } else { n })?
+    let bytes_read = stream.fold_chunks(root.fs, "plain.txt", 0, |n, c| n + c.len(), size: 1000)?
+    let gz_lines = stream.fold_gzip_lines(root.fs, "text.gz", 0, |n, _| n + 1)?
+    let gz_sum = stream.fold_gzip_lines(root.fs, "text.gz", 0, |n, l| n + (l.slice(5, l.len()).parse_int() ?? 0))?
+    root.stdout.print("{lines} {last} {crs} {bytes_read == text.len() + 21} {gz_lines} {gz_sum}")
+    root.fs.write("bad.gz", "not gzip at all")?
+    root.stdout.print("{stream.fold_gzip_lines(root.fs, "bad.gz", 0, |n, _| n + 1)}")
+    root.stdout.print("{root.fs.read_at("plain.txt", 5, 4)} {root.fs.read_at("plain.txt", 999_999, 4)} {root.fs.read_at("plain.txt", -1, 4)}")
+    Ok(())
+}

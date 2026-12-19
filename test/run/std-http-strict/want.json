@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-http-strict.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "served 3\nHTTP/1.1 400 Bad Request\nHTTP/1.1 400 Bad Request\nHTTP/1.1 400 Bad Request\nHTTP/1.1 400 Bad Request\nHTTP/1.1 400 Bad Request\nHTTP/1.1 400 Bad Request\nHTTP/1.1 400 Bad Request\nHTTP/1.1 400 Bad Request\nHTTP/1.1 400 Bad Request\nHTTP/1.1 400 Bad Request\nHTTP/1.1 400 Bad Request\nHTTP/1.1 400 Bad Request\nHTTP/1.1 400 Bad Request\nHTTP/1.1 400 Bad Request\nHTTP/1.1 400 Bad Request\nHTTP/1.1 400 Bad Request\nHTTP/1.1 400 Bad Request\nHTTP/1.1 400 Bad Request\nHTTP/1.1 200 OK / POST /ok body=hello\nHTTP/1.1 200 OK / POST /ok body=hi\nHTTP/1.1 500 Internal Server Error\n1\nFailed(\"http: the value of header X-A holds a control character\")\nFailed(\"http: a header name is not a token\")\nFailed(\"http: the value of header X-Nul holds a control character\")\nFailed(\"http: bad Content-Length\")\nFailed(\"http: the status 2000 is not three digits\")\nFailed(\"http: the value of header X-A holds a control character\")\nFailed(\"http: write_head sets the framing itself: no Content-Length or Transfer-Encoding\")\nFailed(\"http: the value of header X-A holds a control character\")\nFailed(\"http: a header name is not a token\")\nFailed(\"http: a whole message cannot have a Transfer-Encoding header\")\nFailed(\"http: the method is not a token\")\nFailed(\"http: conflicting Content-Length headers\")\nFailed(\"http: both Transfer-Encoding and Content-Length\")\nFailed(\"http: folded header line\")\nFailed(\"http: bare LF in the headers\")\nFailed(\"http: malformed status line\")\n200 raw to the end\n200 abc\n",
+  "stderr": "",
+  "exit": 0
+}

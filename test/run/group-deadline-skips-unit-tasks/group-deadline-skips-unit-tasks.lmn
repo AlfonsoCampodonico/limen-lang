@@ -1,0 +1,19 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let clock = root.clock
+    let rs = group g until clock.after(200) {
+        g.go(|| 1)
+        g.go(|| out.print("side"))
+        g.go(|| {
+            clock.sleep(5000)
+            3
+        })
+        g.go(|| 4)
+    }
+    out.print("{rs}")
+    let plain = group g {
+        g.go(|| out.print("a"))
+        g.go(|| 7)
+    }
+    out.print("{plain}")
+}

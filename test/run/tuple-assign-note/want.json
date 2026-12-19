@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "tuple-assign-note.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0211",
+  "says": "`(a, b, c) = value` must be a tuple of 3 items"
+}

@@ -1,0 +1,7 @@
+fn main(root: Root) {
+    let out = root.stdout
+    match root.exec.run("sh", ["-c", "echo $\{HOME:+home\} $\{PATH:+path\} $\{LIMEN_SECRET_TEST:-none\}"]) {
+        Ok(r) => out.write(r.stdout),
+        Err(e) => out.print("{e}"),
+    }
+}

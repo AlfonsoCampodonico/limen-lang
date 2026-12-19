@@ -1,0 +1,25 @@
+foreign "c" {
+    fn malloc(n: Int) -> Handle
+    fn free(p: Handle)
+    fn snprintf(buf: Handle, size: Int, format: Str, ..., n: Int32, x: Float, s: Str, on: Bool) -> Int32
+    fn format_int(buf: Handle, size: Int, format: Str, ..., n: Int) -> Int32 = "snprintf"
+    fn format8(buf: Handle, size: Int, format: Str, ..., a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int) -> Int32 = "snprintf"
+    fn format_floats(buf: Handle, size: Int, format: Str, ..., a: Float, b: Float, c: Float, d: Float, e: Float, f: Float, g: Float, h: Float) -> Int32 = "snprintf"
+    fn format_none(buf: Handle, size: Int, format: Str, ...) -> Int32 = "snprintf"
+}
+
+fn main(root: Root) {
+    let f = root.foreign
+    let buf = malloc(f, 128)
+    let n = snprintf(f, buf, 128, "%d|%.3f|%s|%d", -42, 2.5, "text", true)
+    root.stdout.print("{n} {f.copy(buf, n.to_int()).to_str()}")
+    let m = format_int(f, buf, 128, "<%lld>", 9000000000)
+    root.stdout.print("{f.copy(buf, m.to_int()).to_str()}")
+    let k = format8(f, buf, 128, "%lld %lld %lld %lld %lld %lld %lld %lld", 1, 2, 3, 4, 5, 6, 7, -8)
+    root.stdout.print("{f.copy(buf, k.to_int()).to_str()}")
+    let j = format_floats(f, buf, 128, "%g %g %g %g %g %g %g %g", 0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, -7.5)
+    root.stdout.print("{f.copy(buf, j.to_int()).to_str()}")
+    let e = format_none(f, buf, 128, "plain")
+    root.stdout.print("{f.copy(buf, e.to_int()).to_str()}")
+    free(f, buf)
+}

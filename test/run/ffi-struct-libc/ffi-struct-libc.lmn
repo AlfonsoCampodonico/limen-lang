@@ -1,0 +1,13 @@
+foreign "c" {
+    struct Div { quot: Int32, rem: Int32 }
+    pub struct LongDiv { pub quot: Int, pub rem: Int }
+    fn div(a: Int32, b: Int32) -> Div
+    fn lldiv(a: Int, b: Int) -> LongDiv
+}
+
+fn main(root: Root) {
+    let f = root.foreign
+    let d = div(f, 17, -5)
+    let l = lldiv(f, 9000000000, 7)
+    root.stdout.print("{d} {d.quot * 10 + d.rem} {l}")
+}

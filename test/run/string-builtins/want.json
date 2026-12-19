@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "string-builtins.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[\"  Hello, World\", \"second line\", \"\", \"last\"] [\"Hello\", \"World\\r\\nsecond line\\n\\nlast\"] [\"a\", \"b\", \"c\"]\ntrue a--b--c q\"t [\"tab\\t\"]\n",
+  "stderr": "",
+  "exit": 0
+}

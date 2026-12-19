@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "modules-std-shadowed.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["hex"],
+  "stdout": "mine:2 -7 Ab hex.Digest { text: \"x\" }\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-twice.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0129",
+  "says": "`Id` has two `@encode` functions, `f` and `g`"
+}

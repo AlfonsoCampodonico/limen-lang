@@ -1,0 +1,12 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let mut zs: List[Str] = []
+    for i in 0..<10000 {
+        zs.push("0")
+    }
+    let z = zs.join("")
+    let a = ("1." + z.slice(0, 405)).parse_float()
+    let b = ("1." + z.slice(0, 406)).parse_float()
+    let c = ("1." + z.slice(0, 407)).parse_float()
+    out.print("{a} {b} {c} {(z + "2.5").parse_float()} {(z + "1e").parse_float()}")
+}

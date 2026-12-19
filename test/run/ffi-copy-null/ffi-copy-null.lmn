@@ -1,0 +1,17 @@
+foreign "c" {
+    fn strlen(s: Str) -> Int
+    fn abs(n: Int32) -> Int32
+    fn atof(s: Str) -> Float
+    fn ldexp(x: Float, e: Int32) -> Float
+    fn strtol(s: Str, end: Out[Handle], base: Int32) -> Int
+    fn strtod(s: Str, end: Out[Handle]) -> Float
+    fn strchr(s: Str, c: Int32) -> Str
+    fn isdigit(c: Int32) -> Bool
+    fn getenv(name: Str) -> Handle
+    fn memcmp(a: Bytes, b: Bytes, n: Int) -> Int32
+    fn labs(n: Int) -> Int
+}
+
+fn main(root: Root) {
+    root.stdout.print("{root.foreign.copy(Handle { addr: 0 }, 1)}")
+}

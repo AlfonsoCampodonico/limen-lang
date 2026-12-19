@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let out = root.stdout
+    a: for i in [1] { defer { while true { break a } } }
+}

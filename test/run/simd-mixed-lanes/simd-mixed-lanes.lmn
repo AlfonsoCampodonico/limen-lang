@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let a: Simd[Int32, 4] = splat(1)
+    let b: Simd[Int, 4] = splat(1)
+    let c = a + b
+}

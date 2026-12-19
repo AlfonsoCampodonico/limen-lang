@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let mut b = bytes_of(0, 10)
+    let v: Simd[UInt8, 4] = splat(1)
+    b.put_simd(7, v)
+}

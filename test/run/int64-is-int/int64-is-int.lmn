@@ -1,0 +1,9 @@
+fn twice(x: Int64) -> Int {
+    x * 2
+}
+
+fn main(root: Root) {
+    let a: Int = 21
+    let b: Int64 = twice(a)
+    root.stdout.print("{b}")
+}

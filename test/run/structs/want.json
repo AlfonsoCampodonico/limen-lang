@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "structs.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "P { x: 1, y: 2 } 11\n",
+  "stderr": "",
+  "exit": 0
+}

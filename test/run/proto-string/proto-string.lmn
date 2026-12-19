@@ -1,0 +1,13 @@
+use hex
+use protobuf
+
+struct T2 {
+    @field(2) b: Str,
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(hex.encode(protobuf.encode(T2 { b: "testing" })))
+    let back: Result[T2, Str] = protobuf.decode(protobuf.encode(T2 { b: "testing" }))
+    out.print("{back == Ok(T2 { b: "testing" })}")
+}

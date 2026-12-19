@@ -1,0 +1,9 @@
+{
+  "kind": "says",
+  "file": "growing-literal-default.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["queue"],
+  "code": "E0406",
+  "says": "`default()`"
+}

@@ -1,0 +1,66 @@
+enum Shape {
+    Circle(Float),
+    Rect(Float, Float),
+}
+
+enum Msg {
+    Text(Str),
+    Batch(List[Str]),
+}
+
+fn size(o: Option[Int]) -> Str {
+    match o {
+        Some(n) if n > 10 => "big {n}",
+        Some(n) if n < 0 => "negative",
+        Some(n) => "small {n}",
+        None => "none",
+    }
+}
+
+fn kind(s: Shape) -> Str {
+    match s {
+        Rect(w, h) if w == h => "square",
+        Rect(_, _) => "rect",
+        c if false => "never",
+        Circle(r) => "circle {r}",
+    }
+}
+
+fn seen(out: Stdout, tag: Str, ok: Bool) -> Bool {
+    out.print("guard {tag}")
+    ok
+}
+
+// heap payloads bound for a guard that fails are released
+fn describe(m: Msg) -> Str {
+    match m {
+        Text(s) if s.len() > 3 => "long text {s}",
+        Batch(xs) if xs.len() == 0 => "empty batch",
+        Batch(xs) if xs.contains("stop") => "stop in {xs}",
+        Text(s) => "text {s}",
+        Batch(xs) => "batch of {xs.len()}",
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{size(Some(42))} {size(Some(-1))} {size(Some(3))} {size(None)}")
+    out.print("{kind(Rect(2.0, 2.0))} {kind(Rect(1.0, 2.0))} {kind(Circle(1.5))}")
+    // guards run in order, only until an arm applies
+    let r = match 5 {
+        n if seen(out, "a", n > 7) => "a",
+        n if seen(out, "b", n > 3) => "b",
+        n if seen(out, "c", true) => "c",
+        _ => "none",
+    }
+    out.print(r)
+    for m in [Text("hi"), Text("hello"), Batch([]), Batch(["go", "stop"]), Batch(["x"])] {
+        out.print(describe(m))
+    }
+    let pair = ("hello", 3)
+    let t = match pair {
+        (s, k) if s.len() > k => "long {s}",
+        (s, _) => "short {s}",
+    }
+    out.print(t)
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-two-reps.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0129",
+  "says": "`f` gives `Str`, but `h` takes `Int`"
+}

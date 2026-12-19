@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "cancel-checkpoints.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "deferred 500 [2, 4, 6]\n[None, None, None, None, None, None, None, None, Some(3)]\n[Some(4)]\n[0, 1] 500 true\n",
+  "stderr": "",
+  "exit": 0
+}

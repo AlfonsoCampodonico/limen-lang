@@ -1,0 +1,7 @@
+enum E { A(Int) }
+fn f(e: E) -> Int {
+    match e {
+        A(x, y, ..) => x,
+    }
+}
+fn main() {}

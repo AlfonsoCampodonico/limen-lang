@@ -1,0 +1,7 @@
+fn main(root: Root) {
+    let b: UInt8 = 1
+    match b {
+        256 => (),
+        _ => (),
+    }
+}

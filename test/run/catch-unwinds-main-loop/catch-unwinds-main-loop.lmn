@@ -1,0 +1,23 @@
+struct Req { path: Str, tags: List[Str] }
+
+fn handle(r: Req) -> Int {
+    let n = r.tags.len()
+    if r.path == "/bad" {
+        panic("bad path")
+    }
+    n
+}
+
+fn main(root: Root) {
+    let mut i = 0
+    let mut errs = 0
+    while i < 100 {
+        let req = Req { path: if i % 2 == 0 { "/bad" } else { "/ok" }, tags: ["a{i}", "b"] }
+        match catch(|| handle(req)) {
+            Ok(_) => {},
+            Err(_) => { errs = errs + 1 },
+        }
+        i = i + 1
+    }
+    root.stdout.print("{errs}")
+}

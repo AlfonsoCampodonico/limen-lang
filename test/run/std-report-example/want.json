@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-report-example.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Mon 09 Nov café        1,234.50\nTue 10 Nov books          98.12\nWed 11 Nov rent    1,500,000.00\n                   1,501,332.62\norder #000042, id 0xbeef\ndue 2026-12-01T08:30:00.000Z, week 2026-305\nprinted in true\n",
+  "stderr": "",
+  "exit": 0
+}

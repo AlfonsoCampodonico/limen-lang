@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "simd-list-store-mut.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0205"]
+}

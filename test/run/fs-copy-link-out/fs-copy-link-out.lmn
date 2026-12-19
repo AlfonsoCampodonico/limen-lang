@@ -1,0 +1,6 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let fs = root.fs.under("jail")
+    out.print("{fs.copy("a.txt", "out")} {fs.copy("a.txt", "absout")} {fs.copy("out", "b.txt")} {fs.exists("b.txt")}")
+    out.print("{root.fs.read("outside.txt")} {fs.list("")}")
+}

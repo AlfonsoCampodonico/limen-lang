@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "str-split-gc.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "300\n",
+  "stderr": "",
+  "exit": 0
+}

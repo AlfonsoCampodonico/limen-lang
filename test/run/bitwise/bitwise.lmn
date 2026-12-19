@@ -1,0 +1,12 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let a = 12
+    let b = 10
+    out.print("{a & b} {a | b} {a ^ b} {~a} {~-1} {1 << 4} {-16 >> 2} {1 << 63} {1 << 64} {-1 >> 100} {5 >> 64} {7 >> 63}")
+    out.print("{(-1).shift_right_unsigned(60)} {(-1).shift_right_unsigned(64)} {(-8).shift_right_unsigned(0)} {(-8).shift_right_unsigned(1)}")
+    out.print("{a & 1 == 0} {1 + 2 << 3} {a | b ^ 3 & 1} {[1, 2, 3].map(|x| x | 8)}")
+    match 3 {
+        1 | 2 => out.print("small"),
+        _ => out.print("big"),
+    }
+}

@@ -1,0 +1,5 @@
+use yaml
+struct H { fs: Fs, n: Int }
+fn main(root: Root) {
+    root.stdout.print(yaml.encode(H { fs: root.fs, n: 1 }))
+}

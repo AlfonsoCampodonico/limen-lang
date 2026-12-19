@@ -1,0 +1,27 @@
+interface Walk {
+    fn walk(self, n: Int) -> Int
+}
+
+struct Leaf {
+    x: Int,
+}
+
+fn walk(self: Leaf, n: Int) -> Int {
+    n
+}
+
+struct Box[T] {
+    v: T,
+}
+
+fn walk[T: Walk](self: Box[T], n: Int) -> Int {
+    if n == 0 { 0 } else { 1 + go(self, n - 1) }
+}
+
+fn go[W: Walk](w: W, n: Int) -> Int {
+    if n == 0 { 0 } else { w.walk(n - 1) }
+}
+
+fn main(root: Root) {
+    root.stdout.print("{go(Box { v: Leaf { x: 1 } }, 4)}")
+}

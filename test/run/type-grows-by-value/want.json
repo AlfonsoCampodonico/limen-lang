@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "type-grows-by-value.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0114", "E0117"]
+}

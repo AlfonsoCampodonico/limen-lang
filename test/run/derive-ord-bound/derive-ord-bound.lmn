@@ -1,0 +1,5 @@
+@derive(ord, hash)
+struct A[T: Key] {
+    t: T,
+}
+fn main() {}

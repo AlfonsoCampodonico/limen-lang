@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "same-line.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0004"]
+}

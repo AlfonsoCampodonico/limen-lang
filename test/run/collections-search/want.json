@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "collections-search.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "true false false\ntrue false true\n3 0\nSome(4) None None\n62 0\nSome(1) Some(9) None None Some(\"apple\") Some(2.5)\nSome(\"bob\") Some(\"ann\")\nSome(P { name: \"cy\", age: 30 }) None None\nSome(\"cy\")\n",
+  "stderr": "",
+  "exit": 0
+}

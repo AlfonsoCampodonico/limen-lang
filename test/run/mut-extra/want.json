@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "mut-extra.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0213",
+  "says": "`plain` does not change its parameter `n`, so the argument is written without `mut`"
+}

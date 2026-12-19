@@ -1,0 +1,49 @@
+// GET / from s_server -www: "page" for its status page, else the error.
+fn page(net: Net, addr: Str) -> Str {
+    match net.connect_tls(addr) {
+        Ok(c) => {
+            let mut got = ""
+            let mut last = ""
+            match c.write("GET / HTTP/1.0\r\n\r\n") {
+                Ok(_) => {
+                    let mut open = true
+                    while open {
+                        match c.read() {
+                            Ok(s) => if s == "" { open = false } else { got = got + s },
+                            Err(e) => { last = "{e}"; open = false },
+                        }
+                    }
+                },
+                Err(e) => { last = "{e}" },
+            }
+            c.close()
+            if got.starts_with("HTTP/1.0 200 ok") {
+                "page"
+            } else if last.starts_with("Failed(\"tls: ") {
+                "refused"
+            } else {
+                "{got} {last}"
+            }
+        },
+        Err(e) => "{e}",
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let addr = "127.0.0.1:{root.args()[0]}"
+    let ca = fs.read("kube/ca.pem")?
+    let cert = fs.read("kube/client.pem")?
+    let key = fs.read("kube/client-key.pem")?
+    let net = root.net
+    let a = (net.presenting(cert, key)?).trusting(ca)?
+    let b = (net.trusting(ca)?).presenting(cert, key)?
+    let c = b.only("127.0.0.1")
+    let (r, _) = b.revocable()
+    let others = [net.presenting(cert, key)?, b.trusting(fs.read("kube/other-ca.pem")?)?]
+    root.stdout.print([page(a, addr), page(b, addr), page(c, addr), page(r, addr)].join("\n"))
+    for o in others {
+        root.stdout.print(page(o, addr))
+    }
+    Ok(())
+}

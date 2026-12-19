@@ -1,0 +1,23 @@
+use geom
+
+fn describe(s: geom.Shape) -> Str {
+    match s {
+        geom.Dot(p) => "dot at {p.x},{p.y}",
+        geom.Box(_, _) => "box of area {geom.area(s)}",
+    }
+}
+
+fn sq(s: Str) -> Str {
+    s + s
+}
+
+fn main(root: Root) {
+    let p = geom.Point { x: 3, y: 4 }
+    let o = geom.origin()
+    root.stdout.print("d2 = {geom.dist2(p, o)} {sq("ab")}")
+    for s in [geom.Dot(p), geom.Box(o, p)] {
+        root.stdout.print(describe(s))
+    }
+    let f = geom.dist2
+    root.stdout.print("{f(o, p)}")
+}

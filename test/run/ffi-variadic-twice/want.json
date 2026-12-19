@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "ffi-variadic-twice.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0003"]
+}

@@ -1,0 +1,54 @@
+struct V {
+    x: Int,
+    y: Int,
+}
+
+fn add(self: V, o: V) -> V {
+    V { x: self.x + o.x, y: self.y + o.y }
+}
+
+fn sub(self: V, o: V) -> V {
+    V { x: self.x - o.x, y: self.y - o.y }
+}
+
+fn mul(self: V, k: Int) -> V {
+    V { x: self.x * k, y: self.y * k }
+}
+
+fn neg(self: V) -> V {
+    V { x: -self.x, y: -self.y }
+}
+
+fn len2(self: V) -> Int {
+    self.x * self.x + self.y * self.y
+}
+
+fn eq(self: V, o: V) -> Bool {
+    self.len2() == o.len2()
+}
+
+fn lt(self: V, o: V) -> Bool {
+    self.len2() < o.len2()
+}
+
+fn noisy(out: Stdout, tag: Str, v: V) -> V {
+    out.print(tag)
+    v
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let a = V { x: 1, y: 2 }
+    let b = V { x: 2, y: 1 }
+    let c = V { x: 3, y: 3 }
+    out.print("{a + b * 2 - -a} {a == b} {a != b} {a < b} {a <= b} {a > b} {a >= b} {[a] == [b]}")
+    out.print("{c > a} {c <= a} {a < c} {a >= c}")
+    out.print("{noisy(out, "l", c) > noisy(out, "r", a)} {noisy(out, "l", a) <= noisy(out, "r", c)}")
+    let n = bigint.from_int(1 << 40)
+    out.print("{(n * n + bigint.one() - n / bigint.from_int(3) % n).to_str()} {(-n).to_str()}")
+    let d = decimal.parse("1.10") ?? decimal.zero()
+    out.print("{(d * d - d + -d).to_str()}")
+}
+
+use bigint
+use decimal

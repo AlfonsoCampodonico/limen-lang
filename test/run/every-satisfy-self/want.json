@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "every-satisfy-self.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0111",
+  "says": "its `write` takes `self`, but `Sink` declares `mut self`"
+}

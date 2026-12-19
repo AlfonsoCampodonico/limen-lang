@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "derive-shape-refuses.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Err(\"shape: expected fields, found an Int\")\nErr(\"shape: expected 2 fields, found 1\")\nErr(\"shape: expected an Int, found a Bool\")\nErr(\"shape: no variant 9, of 4\")\nErr(\"shape: variant 1 holds 2 values, found 1\")\nErr(\"shape: 300 does not fit in Int8\")\n",
+  "stderr": "",
+  "exit": 0
+}

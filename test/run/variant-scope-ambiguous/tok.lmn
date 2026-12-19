@@ -1,0 +1,17 @@
+pub enum Tok {
+    Num(Int),
+    Word(Str),
+    End,
+}
+
+pub fn first() -> Tok {
+    Num(7)
+}
+
+pub fn show(t: Tok) -> Str {
+    match t {
+        Num(n) => "num {n}",
+        Word(w) => "word {w}",
+        End => "end",
+    }
+}

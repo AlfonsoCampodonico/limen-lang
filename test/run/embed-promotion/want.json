@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "embed-promotion.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "ana a@x 3\nadmin ana (level 3)\nhi, ana\nhi, ana\nana says hello to bo\nintro: hi, ana\neva e@x\neva says hello to cy\nzed eva\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,13 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let mut xs = []
+    let mut i = 0
+    while true {
+        i = i + 1
+        if i > 6 { break }
+        if i % 2 == 0 { continue }
+        xs.push(i)
+    }
+    for x in xs { out.write("{x};") }
+    out.print("")
+}

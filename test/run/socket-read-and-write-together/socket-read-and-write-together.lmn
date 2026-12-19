@@ -1,0 +1,71 @@
+fn echo(c: Conn) -> Int {
+    let mut n = 0
+    let mut more = true
+    while more {
+        match c.read() {
+            Ok(s) => {
+                if s.is_empty() {
+                    more = false
+                } else {
+                    n = n + s.len()
+                    c.write(s) ?? ()
+                }
+            },
+            Err(_) => {
+                more = false
+            },
+        }
+    }
+    c.close()
+    n
+}
+fn main(root: Root) {
+    let out = root.stdout
+    match root.listen.on("127.0.0.1:0") {
+        Ok(l) => {
+            let port = l.port()
+            let net = root.net.only("127.0.0.1")
+            let rs = group g {
+                g.go(|| {
+                    match l.accept() {
+                        Ok(c) => echo(c),
+                        Err(_) => 0,
+                    }
+                })
+                g.go(|| {
+                    match net.connect("127.0.0.1:{port}") {
+                        Ok(c) => {
+                            let parts = group h {
+                                h.go(|| {
+                                    let mut got = 0
+                                    while got < 30 {
+                                        match c.read() {
+                                            Ok(s) => {
+                                                got = got + s.len()
+                                            },
+                                            Err(_) => {
+                                                got = 1000
+                                            },
+                                        }
+                                    }
+                                    got
+                                })
+                                h.go(|| {
+                                    for m in ["0123456789", "abcdefghij", "ABCDEFGHIJ"] {
+                                        c.write(m) ?? ()
+                                    }
+                                    0
+                                })
+                            }
+                            c.close()
+                            parts[0]
+                        },
+                        Err(_) => 0,
+                    }
+                })
+            }
+            out.print("{rs}")
+        },
+        Err(e) => out.print("{e}"),
+    }
+}

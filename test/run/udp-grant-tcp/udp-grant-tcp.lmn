@@ -1,0 +1,16 @@
+fn may[T](r: Result[T, IoError]) -> Str {
+    match r {
+        Err(Denied(why)) => why,
+        _ => "yes",
+    }
+}
+
+fn main(root: Root) {
+    let (net, listen) = (root.net, root.listen)
+    let at = "127.0.0.1:1"
+    root.stdout.print("{may(net.connect(at))}; {may(net.udp(at))}")
+    root.stdout.print("{may(listen.on("127.0.0.1:0"))}; {may(listen.udp("127.0.0.1:0"))}")
+    // narrowing keeps to the entry's protocol
+    root.stdout.print("{may(net.only(at).connect(at))}; {may(net.only("{at}/udp").udp(at))}")
+    root.stdout.print("{may(net.only(at).udp(at))}; {may(net.only("{at}/udp").connect(at))}")
+}

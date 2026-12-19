@@ -1,0 +1,8 @@
+use json
+use queue
+
+fn f(q: queue.Queue, g: queue.Grows, l: queue.Level) {
+match Some((l, 1)) { Some((Debug | Warn(_), _)) => {}, None => {} }
+}
+
+fn main(root: Root) {}

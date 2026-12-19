@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "json-encode-omits-none.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "{\"id\":1}\n{\"id\":2,\"note\":\"n\"}\n{}\n{\"x\":null}\n{}\n{\"xs\":[null,1],\"m\":{\"a\":null}}\n{\"value\":1,\"next\":{\"value\":2}}\n[null,{\"id\":1}]\ntrue true true\n",
+  "stderr": "",
+  "exit": 0
+}

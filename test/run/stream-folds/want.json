@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "stream-folds.lmn",
+  "grants": ["fs=@FIXTURE@"],
+  "args": [],
+  "stdout": "5001 no newline at the end 0 true 5000 12497500\nErr(Failed(\"stream: `bad.gz`: compress: not gzip data\"))\nOk(bytes([48, 13, 10, 108])) Ok(bytes([])) Err(Failed(\"fs: read_at needs an offset and a count of at least 0\"))\n",
+  "stderr": "",
+  "exit": 0
+}

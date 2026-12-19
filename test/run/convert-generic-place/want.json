@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "convert-generic-place.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Err(\"`[1]`: empty\")\n",
+  "stderr": "",
+  "exit": 0
+}

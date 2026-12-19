@@ -1,0 +1,3 @@
+type S = Int where 5..=1
+
+fn main() {}

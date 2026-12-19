@@ -1,0 +1,2 @@
+fn cases() -> List[Int] { [1] }
+test "t" for x in cases() {}

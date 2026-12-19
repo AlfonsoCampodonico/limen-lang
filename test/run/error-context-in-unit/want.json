@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "error-context-in-unit.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0202"]
+}

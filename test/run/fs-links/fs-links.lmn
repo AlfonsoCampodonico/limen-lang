@@ -1,0 +1,10 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let fs = root.fs.under("jail")
+    out.print("{fs.read("in/x")} {fs.read("abs/x")} {fs.read("in/../d/x")} {fs.read("via/x")}")
+    out.print("{fs.read("up/outside.txt")} {fs.read("d2/x")} {fs.exists("d2/x")} {fs.under("up").read("outside.txt")}")
+    out.print("{fs.list("in")} {fs.is_dir("abs")} {fs.under("in").read("x")} {fs.info("in").map(|i| i.is_dir)}")
+    out.print("{fs.rename("in", "in2")} {fs.is_dir("d")} {fs.read("in2/x")} {fs.rename("in2", "in")}")
+    out.print("{fs.rename("d", "d1")} {fs.rename("d2", "d")} {fs.read("d/x")} {fs.rename("d", "d2")} {fs.rename("d1", "d")}")
+    out.print("{fs.read("n/m/l")} {fs.read("n/m/up2/d/x")} {fs.read("n/m/out/outside.txt")}")
+}

@@ -1,0 +1,6 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let n = match 1 {
+        _ as _ => 1,
+    }
+}

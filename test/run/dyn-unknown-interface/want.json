@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "dyn-unknown-interface.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0102"]
+}

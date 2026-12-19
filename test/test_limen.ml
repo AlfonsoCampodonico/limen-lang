@@ -370,10 +370,92 @@ let check_native name ?grants ?modules ?feed ?asan ?env ?(err = "") src ~want_ou
             (sprintf "exit %d, stderr %S" code e)
         | Some p -> ok (name ^ "/native-panic") (String.starts_with ~prefix:p e) (sprintf "stderr %S" e)))
 
+(* ---------- exporting the suite (retiring the OCaml compiler) ----------
+
+   LIMEN_EXPORT_DIR=dir writes each program test that `out`, `errs`,
+   `says`, `panics`, `exits`, `check_tsan` and `same` make into
+   dir/NAME/: the program as NAME.lmn, its modules beside it, and
+   want.json with what it must give, so a runner can hold the compiler
+   written in Limen to the same expectations without OCaml. *)
+let export_dir = Sys.getenv_opt "LIMEN_EXPORT_DIR"
+let exported : (string, int) Hashtbl.t = Hashtbl.create 1024
+
+let jstr s =
+  let b = Buffer.create (String.length s + 2) in
+  Buffer.add_char b '"';
+  String.iter
+    (fun c ->
+      match c with
+      | '"' -> Buffer.add_string b "\\\""
+      | '\\' -> Buffer.add_string b "\\\\"
+      | '\n' -> Buffer.add_string b "\\n"
+      | '\r' -> Buffer.add_string b "\\r"
+      | '\t' -> Buffer.add_string b "\\t"
+      | c when Char.code c < 0x20 -> Buffer.add_string b (Printf.sprintf "\\u%04x" (Char.code c))
+      | c -> Buffer.add_char b c)
+    s;
+  Buffer.add_char b '"';
+  Buffer.contents b
+
+let jlist f xs = "[" ^ String.concat ", " (List.map f xs) ^ "]"
+
+let export kind name ?(grants = no_grants) ?(modules = []) ?feed src (fields : (string * string) list) =
+  match export_dir with
+  | None -> ()
+  | Some dir ->
+    let n = Option.value ~default:0 (Hashtbl.find_opt exported name) in
+    Hashtbl.replace exported name (n + 1);
+    let case = if n = 0 then name else sprintf "%s~%d" name (n + 1) in
+    let rec mkdirs d = if not (Sys.file_exists d) then (mkdirs (Filename.dirname d); try Unix.mkdir d 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ()) in
+    let cdir = Filename.concat dir case in
+    mkdirs cdir;
+    (* What the test set up for the program is copied beside it: the
+       directory its modules were written to (files they embed), and the
+       directory an fs grant names, as fixture/. Paths into either become
+       @CASE@ and @FIXTURE@, which the runner replaces with where its copy
+       of the case is. *)
+    let q = Filename.quote in
+    let mods_dir = Filename.concat (Filename.get_temp_dir_name ()) (sprintf "limen-mods-%d-%s" (Unix.getpid ()) name) in
+    if modules <> [] && Sys.file_exists mods_dir then ignore (Sys.command (sprintf "cp -R %s/. %s/ 2>/dev/null" (q mods_dir) (q cdir)));
+    let subst = ref [ (mods_dir, "@CASE@") ] in
+    (* the repository's own test data (test/...) is named, not copied *)
+    let test_src =
+      let c = Sys.getcwd () in
+      Unix.realpath (if Sys.file_exists (Filename.concat c "ffi_test.c") then c else Filename.concat c "test")
+    in
+    subst := (test_src, "@TEST@") :: !subst;
+    (match grants.fs with
+     | Some (d, _) when String.starts_with ~prefix:(test_src ^ "/") d || d = test_src -> ()
+     | Some (d, _) when Sys.file_exists d && Sys.is_directory d && d <> "/" ->
+       mkdirs (Filename.concat cdir "fixture");
+       ignore (Sys.command (sprintf "cp -R %s/. %s/fixture/ 2>/dev/null" (q d) (q cdir)));
+       subst := (d, "@FIXTURE@") :: !subst
+     | _ -> ());
+    (* the longest path first: a fixture inside the modules' directory *)
+    let subst = List.sort (fun (a, _) (b, _) -> compare (String.length b) (String.length a)) !subst in
+    let fix text = List.fold_left (fun t (a, b) -> replace_sub t a b) text subst in
+    put_file (Filename.concat cdir (name ^ ".lmn")) (fix src);
+    List.iter (fun (m, s) -> let p = Filename.concat cdir (m ^ ".lmn") in mkdirs (Filename.dirname p); put_file p (fix s)) modules;
+    let envs = List.filter_map (fun n -> if n = "*" then None else Option.map (fun v -> (n, v)) (Sys.getenv_opt n)) grants.env in
+    let fields = List.map (fun (k, v) -> (k, fix v)) fields in
+    let g =
+      [ ("kind", jstr kind); ("file", jstr (name ^ ".lmn"));
+        ("grants", jlist (fun g -> jstr (fix g)) (List.filter (fun a -> a <> "--grant") (grant_args { grants with seed = None })));
+        ("args", jlist (fun a -> jstr (fix a)) grants.args) ]
+      @ (if envs = [] then [] else [ ("env", "{" ^ String.concat ", " (List.map (fun (n, v) -> jstr n ^ ": " ^ jstr (fix v)) envs) ^ "}") ])
+      @ (match grants.seed with Some s -> [ ("seed", string_of_int s) ] | None -> [])
+      @ (match feed with Some f -> [ ("stdin_cmd", jstr (fix f)) ] | None -> [])
+      @ (if modules = [] then [] else [ ("modules", jlist (fun (m, _) -> jstr m) modules) ])
+      @ fields
+    in
+    put_file (Filename.concat cdir "want.json")
+      ("{\n" ^ String.concat ",\n" (List.map (fun (k, v) -> "  " ^ jstr k ^ ": " ^ v) g) ^ "\n}\n")
+
 (* Concurrency: the same program again under ThreadSanitizer. *)
 let tsan = [ "-O1"; "-g"; "-fsanitize=thread" ]
 
 let check_tsan name ?(grants = no_grants) ?feed ?(err = "") src want =
+  export "tsan" name ~grants ?feed src [ ("stdout", jstr want); ("stderr", jstr err); ("exit", "0") ];
   if native_for name && selected name then begin
     let items, ds, _ = compile name src in
     let exe = exe_path (name ^ "-tsan") in
@@ -448,7 +530,9 @@ let eval_count = ref 0
    `Failed (diagnostics). *)
 let eval_job ?(grants = no_grants) ?(modules = []) ?feed ~start name src k =
   let _, ds, _ = compile ~modules name src in
-  if Diag.errors ds <> [] then k (`Failed (diagnostics ds))
+  (* exporting (LIMEN_EXPORT_DIR) runs nothing *)
+  if export_dir <> None then k `Refused
+  else if Diag.errors ds <> [] then k (`Failed (diagnostics ds))
   else begin
     let exe = Lazy.force eval_exe in
     incr eval_count;
@@ -534,6 +618,7 @@ fn main(root: Root) {
 
 let out name ?grants ?modules ?feed ?(err = "") src want =
   if selected name then begin
+  export "out" name ?grants ?modules ?feed src [ ("stdout", jstr want); ("stderr", jstr err); ("exit", "0") ];
   check_eval ?grants ?modules ?feed name src (fun (code, got, e) ->
       ok name (got = want && code = 0 && e = err) (sprintf "got %S, want %S (exit %d, stderr %S)" got want code e));
   check_native name ?grants ?modules ?feed ~err src ~want_out:want ~want_err_prefix:None
@@ -556,6 +641,7 @@ let first_diff a b =
    `limen eval`'s and the native build's, which must agree line for line. *)
 let same name ?grants src =
   if selected name then
+    let () = export "same" name ?grants src [] in
     let native got =
       if native_for name then
         run_native ?grants name src (function
@@ -575,12 +661,14 @@ let same name ?grants src =
 
 let errs ?modules name src want =
   if selected name then
+  let () = export "errs" name ?modules src [ ("codes", jlist jstr want) ] in
   let _, ds, _ = compile ?modules name src in
   ok name (codes ds = want) (sprintf "got [%s], want [%s]" (String.concat " " (codes ds)) (String.concat " " want))
 
 (* A problem with [code] whose message or notes say [sub]. *)
 let says ?modules name src code sub =
   if selected name then
+  let () = export "says" name ?modules src [ ("code", jstr code); ("says", jstr sub) ] in
   let _, ds, _ = compile ?modules name src in
   let text (d : Diag.t) = String.concat "\n" (d.message :: d.notes) in
   ok name
@@ -589,6 +677,7 @@ let says ?modules name src code sub =
 
 let panics ?grants name src want =
   if selected name then begin
+  export "panics" name ?grants src [ ("stdout", jstr ""); ("stderr_prefix", jstr ("panic: " ^ want ^ "\n")); ("exit", "1") ];
   check_eval ?grants name src (fun (code, o, e) ->
       ok name (code = 1 && o = "" && String.starts_with ~prefix:("panic: " ^ want ^ "\n") e) (sprintf "exit %d, stdout %S, stderr %S" code o e));
   check_native name ?grants src ~want_out:"" ~want_err_prefix:(Some ("panic: " ^ want ^ "\n"))
@@ -597,6 +686,7 @@ let panics ?grants name src want =
 (* A program that chooses its exit status: the same stdout and status from
    both backends, and nothing leaked natively. *)
 let exits name ?grants ?feed src want_out want_code =
+  export "exits" name ?grants ?feed src [ ("stdout", jstr want_out); ("exit", string_of_int want_code) ];
   check_eval ?grants ?feed name src (fun (code, got, _) ->
       ok name (got = want_out && code = want_code) (sprintf "got %S exit %d, want %S exit %d" got code want_out want_code));
   if native_for name then

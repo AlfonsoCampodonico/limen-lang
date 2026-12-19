@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "net-trusting-pem-errors.lmn",
+  "grants": ["net=127.0.0.1", "net=localhost", "listen=127.0.0.1:0", "fs=@TEST@/tls:ro"],
+  "args": [],
+  "stdout": "Failed(\"tls: no PEM certificate in the CA text\")\nFailed(\"tls: no PEM certificate in the CA text\")\nFailed(\"tls: a PEM certificate in the CA text does not parse\")\nFailed(\"tls: a PEM certificate in the CA text does not parse\")\nFailed(\"tls: a PEM certificate in the CA text does not parse\")\nFailed(\"tls: no PEM certificate in the CA text\")\n",
+  "stderr": "",
+  "exit": 0
+}

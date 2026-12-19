@@ -1,0 +1,8 @@
+struct Plain {
+    n: Int,
+}
+
+fn main(root: Root) {
+    let p: Plain = default()
+    root.stdout.print("{p}")
+}

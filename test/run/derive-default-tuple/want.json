@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-default-tuple.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0132",
+  "says": "`Plain` has no `@derive(default)`"
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "chain-call-too-long.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0011"]
+}

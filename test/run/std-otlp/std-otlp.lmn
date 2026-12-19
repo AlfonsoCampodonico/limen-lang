@@ -1,0 +1,48 @@
+use hex
+use log
+use metrics
+use otlp
+use trace
+
+fn main(root: Root) {
+    let out = root.stdout
+    let res = otlp.resource("svc", [trace.text("service.name", "dropped"), trace.int("replicas", 3)])
+    // a registry's metrics in OTLP: a sum with an exemplar, a gauge, a histogram
+    let reg = metrics.registry()
+    reg.counter_vec("jobs_total", "Jobs.", ["kind"]).labels(["a"]).inc_exemplar([("trace_id", "0af7651916cd43dd8448eb211c80319c"), ("span_id", "b7ad6b7169203331"), ("route", "/x")])
+    reg.gauge("temp", "").set(1.5)
+    let h = reg.histogram("took_seconds", "How long.", [0.5])
+    h.observe(0.25)
+    h.observe(2.0)
+    reg.counter_fn("cpu_seconds_total", "", || 0.5)
+    out.print(hex.encode(otlp.encode_metrics(reg, res, 1767225600000000000, 1767225660000000000)))
+    // log records: severity, body, typed attributes, the span's ids apart
+    let rec = log.to_stdout(out).field("trace_id", "0af7651916cd43dd8448eb211c80319c").field("span_id", "b7ad6b7169203331").int("n", 7).float("f", 0.5).bool("ok", true).field("s", "x").record(Some(1767225600123), log.Warn, "slow")
+    let plain = log.to_stdout(out).field("trace_id", "not an id").record(None, log.Debug, "no time")
+    out.print(hex.encode(otlp.encode_logs(res, [otlp.LogData { record: rec, observed_ns: 1767225600200000000 }, otlp.LogData { record: plain, observed_ns: 5 }])))
+    out.print("{otlp.severity(log.Debug)} {otlp.severity(log.Error)} {otlp.grpc_path("traces")} {otlp.grpc_path("metrics")} {otlp.grpc_path("logs")}")
+    // a buffer: what a Logger tees to it, in batches, and what a full one drops
+    let sent: Shared[List[Str]] = shared([])
+    let ep = otlp.endpoint(|signal, body| {
+        let _ = sent.update(|l| l + ["{signal} {body.len() > 0}"])
+        Ok(())
+    })
+    let logs = otlp.logs(root.clock, max_pending: 600)
+    let l = log.to(|line| {}).level(log.Warn).tee(logs.sink())
+    for i in 0..<601 {
+        l.int("i", i).warn("w")
+    }
+    l.info("not written, not sent")
+    out.print("{logs.pending()} {logs.dropped()} {logs.take(1).map(|d| d.record.fields[0].value)} {logs.pending()}")
+    out.print("{logs.flush(ep, res)} {logs.pending()} {sent.get()}")
+    logs.logger().error("only here")
+    let failing = otlp.endpoint(|signal, body| Err(Failed("down")))
+    out.print("{logs.flush(failing, res)} {logs.pending()}")
+    // metrics pushed, and spans through the same endpoint
+    let m = otlp.metrics(reg, root.clock, res)
+    out.print("{m.push(ep)} {m.encode().len() > 0}")
+    let tr = trace.testing(root.clock, "svc")
+    tr.start("s").end()
+    out.print("{tr.flush(ep.traces())} {sent.get().last()}")
+    out.print("{otlp.resource_of(tr).service} {otlp.resource_of(trace.testing(root.clock, "t")).attributes.len()}")
+}

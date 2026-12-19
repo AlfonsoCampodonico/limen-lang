@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "let-for-struct-patterns.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "1 2 1 6\nx=1\nx=9\n",
+  "stderr": "",
+  "exit": 0
+}

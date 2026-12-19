@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "sql-no-fs.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Err(Denied(\"fs: not granted (run with --grant fs=DIR)\"))\n",
+  "stderr": "",
+  "exit": 0
+}

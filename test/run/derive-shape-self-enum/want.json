@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "derive-shape-self-enum.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Json<Null[] | Num[Float] | Arr[List[^Json]] | Obj[Map[Str, ^Json]]>\ntrue\nLoop<End[] | More[G(x: ^Loop)]>\nOk(More(G { x: More(G { x: End }) }))\n",
+  "stderr": "",
+  "exit": 0
+}

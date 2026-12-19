@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-mut.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0129",
+  "says": "takes one parameter"
+}

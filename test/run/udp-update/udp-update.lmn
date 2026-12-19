@@ -1,0 +1,5 @@
+fn f(s: Shared[Int], c: UdpConn) {
+    let _ = s.update(|n| if c.recv().is_ok() { n + 1 } else { n })
+}
+
+fn main(root: Root) {}

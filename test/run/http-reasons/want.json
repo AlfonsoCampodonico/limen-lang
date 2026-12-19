@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "http-reasons.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "OK|Bad Request|Not Found|Method Not Allowed|Request Timeout|Payload Too Large|Too Many Requests|Internal Server Error|Service Unavailable|Status\n",
+  "stderr": "",
+  "exit": 0
+}

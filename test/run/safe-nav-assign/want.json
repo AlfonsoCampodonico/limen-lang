@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "safe-nav-assign.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0209", "E0201"]
+}

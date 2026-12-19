@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "websocket-loopback.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1"],
+  "args": [],
+  "stdout": "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\nHELLO; bytes([3, 2, 1]); 70000; close 1000\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "clock-sleep-interface.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "4\n",
+  "stderr": "",
+  "exit": 0
+}

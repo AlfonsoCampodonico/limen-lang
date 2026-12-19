@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "unicode.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[97, 233, 8364, 128512]\ntrue FIX STRASSE αβγ\ntrue 3 [44033]\n[97, 807, 769] [225, 807] [4352, 4449, 4520]\ntrue Hé\n",
+  "stderr": "",
+  "exit": 0
+}

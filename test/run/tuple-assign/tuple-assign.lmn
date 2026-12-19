@@ -1,0 +1,44 @@
+fn step(n: Int) -> Result[(Int, Int), Str] {
+    if n > 5 { return Err("too big") }
+    Ok((n * 10, n + 1))
+}
+
+fn walk(limit: Int) -> Result[Int, Str] {
+    let mut x = 0
+    let mut p = 1
+    let mut total = 0
+    while p < limit {
+        (x, p) = step(p)?
+        total = total + x
+    }
+    Ok(total)
+}
+
+struct Best { name: Str, score: Int }
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{walk(4)} {walk(9)}")
+    let mut a = "x"
+    let mut b = "y"
+    (a, b) = (b, a)
+    out.print("{a} {b}")
+    let mut names = ["p", "q", "r"]
+    let mut best = Best { name: "none", score: 0 }
+    let mut i = 0
+    (i, names[i], _) = (2, "R", [1, 2])
+    out.print("{i} {names}")
+    ((best.name, best.score), a) = (("ann", 7), "z")
+    out.print("{best.name} {best.score} {a}")
+    let mut m: Map[Str, List[Str]] = map([("k", [])])
+    let mut count = 0
+    (m["k"], count) = (["v", "w"], 2)
+    out.print("{m} {count}")
+    let mut s = "s"
+    for k in 0..<3 {
+        let pair = ("{s}{k}", k)
+        (s, count) = pair
+    }
+    out.print("{s} {count}")
+    defer (a, b) = (b, a)
+}

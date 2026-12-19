@@ -1,0 +1,38 @@
+fn main(root: Root) {
+    let done: Chan[Int] = channel(1)
+    let a = group g interleaved {
+        for i in 0..<5000 {
+            g.go(|| {
+                let _ = done.send(i)
+            })
+            let _ = done.recv()
+        }
+        g.go(|| 7)
+        g.go(|| {
+            let _ = 1
+        })
+        g.go(|| 8)
+    }
+    let b = group g {
+        for i in 0..<5000 {
+            g.go(|| {
+                let _ = done.send(i)
+            })
+            let _ = done.recv()
+        }
+        g.go(|| 7)
+        g.go(|| 8)
+    }
+    root.stdout.print("{a}")
+    root.stdout.print("{b}")
+    let p = catch(|| group g interleaved {
+        for i in 0..<100 {
+            g.go(|| {
+                if i == 50 {
+                    panic("task {i}")
+                }
+            })
+        }
+    })
+    root.stdout.print("{p}")
+}

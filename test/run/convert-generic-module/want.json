@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "convert-generic-module.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["lib"],
+  "stdout": "{\"id\":5} true\n",
+  "stderr": "",
+  "exit": 0
+}

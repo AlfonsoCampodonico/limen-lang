@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "variant-scope-ambiguous.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["tok", "tok2"],
+  "codes": ["E0104"]
+}

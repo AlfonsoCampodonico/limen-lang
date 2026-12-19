@@ -1,0 +1,9 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let fs = root.fs
+    let _ = fs.write("dst.txt", "the old contents")
+    out.print("{fs.copy("src.txt", "dst.txt")} {fs.read("dst.txt")}")
+    let _ = fs.write("dst.txt", "kept")
+    out.print("{fs.copy("missing", "dst.txt")} {fs.read("dst.txt")} {fs.copy("dst.txt", "dst.txt")} {fs.read("dst.txt")}")
+    out.print("{fs.list("")}")
+}

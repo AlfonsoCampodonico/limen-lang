@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "refined-value-module.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["net"],
+  "stdout": "[Ok(80), Err(\"expected a whole number from 1 to 65535, found 0\")]\n",
+  "stderr": "",
+  "exit": 0
+}

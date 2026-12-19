@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "shared-state.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "8000 8000 true 5 16 4 4\n7 7 true false 11\n0 2\n[1, 2] [1, 2, 3] [1, 2, 3, 4]\nErr(\"no\") [1, 2, 3, 4]\nErr(\"update must not wait\") 8000\n2 true\n",
+  "stderr": "",
+  "exit": 0
+}

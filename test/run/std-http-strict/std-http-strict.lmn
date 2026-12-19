@@ -1,0 +1,153 @@
+use http
+
+fn route(r: http.Request) -> http.Response {
+    if r.path == "/split" {
+        return http.respond(200, [http.Header { name: "X-A", value: "1\r\nSet-Cookie: evil=1" }], "no")
+    }
+    http.text(200, "{r.method} {r.path} body={r.body}")
+}
+
+fn stream(r: http.Request, c: Conn) -> Result[(), IoError] {
+    let bad = [http.Header { name: "X-A", value: "1\r\nSet-Cookie: evil=1" }]
+    let mut log = []
+    for e in [
+        http.write_response(c, http.respond(200, bad, "")),
+        http.write_response(c, http.respond(200, [http.Header { name: "Bad Name", value: "1" }], "")),
+        http.write_response(c, http.respond(200, [http.Header { name: "X-Nul", value: "a" + 0.to_char() }], "")),
+        http.write_response(c, http.respond(200, [http.Header { name: "Content-Length", value: "1, 2" }], "")),
+        http.write_response(c, http.respond(2000, [], "")),
+        http.write_head(c, 200, bad),
+        http.write_head(c, 200, [http.Header { name: "Content-Length", value: "3" }]),
+    ] {
+        match e {
+            Ok(_) => log.push("written"),
+            Err(e) => log.push("{e}"),
+        }
+    }
+    http.write_response(c, http.text(200, log.join("\n")))
+}
+
+// Send raw bytes, then read until the server closes the connection; the
+// status line of each response.
+fn raw(net: Net, port: Int, data: Str) -> Str {
+    match net.connect("127.0.0.1:{port}") {
+        Ok(c) => {
+            let _ = c.write(data)
+            let mut got = ""
+            let mut open = true
+            while open {
+                match c.read() {
+                    Ok(s) => if s == "" { open = false } else { got = got + s },
+                    Err(_) => { open = false },
+                }
+            }
+            c.close()
+            got.split("\r\n").filter(|l| l.starts_with("HTTP/") || l.starts_with("POST") || l.starts_with("GET")).join(" / ")
+        },
+        Err(e) => "{e}",
+    }
+}
+
+fn requests() -> List[Str] {
+    let nul = 0.to_char()
+    [
+        "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\nContent-Length: 0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 0\r\n\r\nhello",
+        "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: +5\r\n\r\nhello",
+        "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 5, 5\r\n\r\nhello",
+        "POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\nContent-Length: 5\r\n\r\nhello",
+        "POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n0\r\n\r\n",
+        "POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: identity\r\n\r\n",
+        "POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+        "POST /a HTTP/1.0\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "GET /a HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n folded\r\n\r\n",
+        "GET /a HTTP/1.1\nHost: x\n\n",
+        "GET /a HTTP/1.1\r\nX-A: 1\nX-B: 2\r\n\r\n",
+        "GET /a HTTP/1.1\r\nX-A: 1\rX-B: 2\r\n\r\n",
+        "GET /a HTTP/1.1\r\nX-A: 1" + nul + "\r\n\r\n",
+        "GET /a HTTP/1.1\r\nX A: 1\r\n\r\n",
+        "GET /a HTTP/1.1\r\n: 1\r\n\r\n",
+        "GET /a HTTP/9.9\r\n\r\n",
+        "G(T /a HTTP/1.1\r\n\r\n",
+        "POST /ok HTTP/1.1\r\nContent-Length: 5\r\ncontent-length: 5\r\nConnection: close\r\n\r\nhello",
+        "POST /ok HTTP/1.1\r\nTransfer-Encoding: Chunked\r\nConnection: close\r\n\r\n2\r\nhi\r\n0\r\n\r\n",
+        "GET /split HTTP/1.1\r\nConnection: close\r\n\r\n",
+    ]
+}
+
+// A server that answers one request with `reply`, whatever it was.
+fn fake(l: Listener, reply: Str) {
+    match l.accept() {
+        Ok(c) => {
+            let mut got = ""
+            while !got.contains("\r\n\r\n") {
+                let s = c.read() ?? ""
+                if s == "" { got = "\r\n\r\n" } else { got = got + s }
+            }
+            let _ = c.write(reply)
+            c.close()
+        },
+        Err(_) => (),
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let net = root.net
+    let l = root.listen.on("127.0.0.1:0")?
+    let port = l.port()
+    let reqs = requests()
+    let first = group g {
+        g.go(|| "served {http.serve(l, reqs.len(), route)}")
+        g.go(|| reqs.map(|r| raw(net, port, r)).join("\n"))
+    }
+    out.print(first.join("\n"))
+    let l2 = root.listen.on("127.0.0.1:0")?
+    let p2 = l2.port()
+    let second = group g {
+        g.go(|| match l2.accept() { Ok(c) => "{http.serve_stream(c, stream)}", Err(e) => "{e}" })
+        g.go(|| match http.get(net, "http://127.0.0.1:{p2}/") {
+            Ok(r) => r.body,
+            Err(e) => "{e}",
+        })
+    }
+    out.print(second.join("\n"))
+    // the client refuses to send what would split its request
+    let u = "http://127.0.0.1:1/"
+    for h in [http.Header { name: "X-A", value: "1\r\nX-B: 2" }, http.Header { name: "X:A", value: "1" }, http.Header { name: "Transfer-Encoding", value: "chunked" }] {
+        match http.request(net, "GET", u, [h], "") {
+            Ok(r) => out.print("{r.status}"),
+            Err(e) => out.print("{e}"),
+        }
+    }
+    match http.request(net, "GE T", u, [], "") {
+        Ok(r) => out.print("{r.status}"),
+        Err(e) => out.print("{e}"),
+    }
+    // and reads responses as strictly as the server reads requests
+    let replies = [
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nabc",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nX-A: 1\r\n folded\r\nContent-Length: 3\r\n\r\nabc",
+        "HTTP/1.1 200 OK\r\nX-A: 1\nContent-Length: 3\r\n\r\nabc",
+        "HTTP/1.1 +20 OK\r\nContent-Length: 3\r\n\r\nabc",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nraw to the end",
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\ncontent-length: 3\r\n\r\nabc",
+    ]
+    for reply in replies {
+        let l3 = root.listen.on("127.0.0.1:0")?
+        let p3 = l3.port()
+        let got = group g {
+            g.go(|| {
+                fake(l3, reply)
+                ""
+            })
+            g.go(|| match http.request(net, "GET", "http://127.0.0.1:{p3}/", [http.Header { name: "Accept-Encoding", value: "identity" }], "") {
+                Ok(r) => "{r.status} {r.body}",
+                Err(e) => "{e}",
+            })
+        }
+        out.print(got[1])
+    }
+    Ok(())
+}

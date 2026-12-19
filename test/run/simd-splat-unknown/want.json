@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "simd-splat-unknown.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0207",
+  "says": "`splat` makes the `Simd` expected here"
+}

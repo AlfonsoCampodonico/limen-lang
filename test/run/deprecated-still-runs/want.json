@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "deprecated-still-runs.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["old"],
+  "stdout": "1\n",
+  "stderr": "",
+  "exit": 0
+}

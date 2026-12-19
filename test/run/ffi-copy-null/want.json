@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "ffi-copy-null.lmn",
+  "grants": ["foreign=c"],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: foreign.copy: null pointer\n",
+  "exit": 1
+}

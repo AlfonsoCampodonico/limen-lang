@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "ffi-callback-wait.lmn",
+  "grants": ["foreign=limentest"],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: a callback from C cannot wait (for a task, a channel, a timer or input)\n",
+  "exit": 1
+}

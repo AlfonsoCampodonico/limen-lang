@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let b = bytes_of(0, 10)
+    let v: Simd[UInt32, 4] = simd(b, 0)
+    root.stdout.print("{v}")
+}

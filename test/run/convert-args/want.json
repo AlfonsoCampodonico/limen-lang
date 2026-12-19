@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-args.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0128",
+  "says": "`@encode` takes no arguments"
+}

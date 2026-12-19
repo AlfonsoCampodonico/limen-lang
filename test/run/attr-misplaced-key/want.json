@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "attr-misplaced-key.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0126",
+  "says": "`@key` goes on a struct field"
+}

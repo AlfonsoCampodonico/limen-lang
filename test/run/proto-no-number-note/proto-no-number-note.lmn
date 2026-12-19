@@ -1,0 +1,9 @@
+use protobuf
+
+struct A {
+    b: Int,
+}
+
+fn main() {
+    let _ = protobuf.encode(A { b: 2 })
+}

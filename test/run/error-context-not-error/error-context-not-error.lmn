@@ -1,0 +1,14 @@
+struct Quiet {
+    n: Int,
+}
+
+fn source() -> Result[Int, Quiet] {
+    Err(Quiet { n: 1 })
+}
+
+fn f() -> Result[Int, dyn Error] {
+    let x = source()? "getting"
+    Ok(x)
+}
+
+fn main() {}

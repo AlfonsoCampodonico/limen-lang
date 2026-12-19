@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "iface-across-modules.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["geo"],
+  "stdout": "27\n",
+  "stderr": "",
+  "exit": 0
+}

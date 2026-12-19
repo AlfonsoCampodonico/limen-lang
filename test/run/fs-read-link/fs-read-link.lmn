@@ -1,0 +1,7 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let fs = root.fs
+    out.print("{fs.read_link("l")} {fs.read_link("sub/l2")} {fs.read_link("dangling")} {fs.read_link("up")}")
+    out.print("{fs.read_link("dl/l2")} {fs.read_only().read_link("l")} {fs.under("sub").read_link("l2")}")
+    out.print("{fs.read_link("a.txt")} {fs.read_link("sub")} {fs.read_link("nope")} {fs.read_link("../l")}")
+}

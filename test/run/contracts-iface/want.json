@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "contracts-iface.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "5.0 sq 4.0\n3.0\nErr(\"requires failed: k < 100.0 (k = 200.0)\")\n4 9\nErr(\"requires failed: i < self.size() (i = 0, self.size() = 0)\")\nErr(\"requires failed: k > 0.0 (k = -1.0)\")\nErr(\"ensures failed: result >= 0.0 (result = -1.0)\")\n-1.0\n",
+  "stderr": "",
+  "exit": 0
+}

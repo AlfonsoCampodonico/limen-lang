@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "mut-test-param.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0003",
+  "says": "a test's parameters cannot be `mut`"
+}

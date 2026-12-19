@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "match-guard-all-guarded.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0204"]
+}
