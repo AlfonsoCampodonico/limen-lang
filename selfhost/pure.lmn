@@ -425,7 +425,48 @@ fn mentions_any(killed: List[Int], e: (Key, ir.Var)) -> Bool {
 
 // `avail`: calls made earlier on every path to here, with the variable
 // holding each result, the latest first.
+//
+// An `else if` chain, or a match lowered to one (a std table of thousands
+// of cases), nests each test in the last statement of the `else` before:
+// that `else` is walked in a loop here, not by recursion, so the chain's
+// length takes no stack (a task's stack is 8 MB, and a frame per link ran
+// out of it).
 fn cse_block(pure: Map[Str, Info], clos: Map[Int, Str], avail: List[(Key, ir.Var)], ss: List[ir.Stmt]) -> List[ir.Stmt] {
+    let mut avail = avail
+    let mut ss = ss
+    // the links walked: the statements before each `if`, its test and its
+    // `then`
+    let mut links: List[(List[ir.Stmt], ir.Atom, List[ir.Stmt])] = []
+    let mut last: List[ir.Stmt] = []
+    while true {
+        let n = ss.len()
+        let tail = n > 0 && match ss[n - 1] {
+            If(..) => true,
+            _ => false,
+        }
+        if !tail {
+            last = cse_stmts(pure, clos, avail, ss).0
+            break
+        }
+        let (pre, after) = cse_stmts(pure, clos, avail, ss.take(n - 1))
+        match ss[n - 1] {
+            If(c, a, b) => {
+                links.push((pre, c, cse_block(pure, clos, after, a)))
+                avail = after
+                ss = b
+            },
+            _ => {},
+        }
+    }
+    let mut out = last
+    for l in links.reverse() {
+        out = l.0 + [If(l.1, l.2, out)]
+    }
+    out
+}
+
+// The statements of a block, with the calls available after them.
+fn cse_stmts(pure: Map[Str, Info], clos: Map[Int, Str], avail: List[(Key, ir.Var)], ss: List[ir.Stmt]) -> (List[ir.Stmt], List[(Key, ir.Var)]) {
     let mut avail = avail
     let mut out: List[ir.Stmt] = []
     for s in ss {
@@ -475,7 +516,7 @@ fn cse_block(pure: Map[Str, Info], clos: Map[Int, Str], avail: List[(Key, ir.Var
             },
         }
     }
-    out
+    (out, avail)
 }
 
 // `tasks` as in own.program.

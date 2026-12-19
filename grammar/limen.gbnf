@@ -30,10 +30,11 @@ top      ::= use | (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | al
 use      ::= "use" sp1 ident ("/" ident)* (sp1 "as" sp1 ident)?
 # another name for a type: `type Pair[T] = (T, T)`
 alias    ::= "type" sp1 ident sp generics? sp "=" sp type (sp "where" sp1 refine)?
-refine   ::= ("len" sp1)? (rbound sp (".." | "..=" sp rbound | "..<" sp rbound) | ("..=" | "..<") sp rbound) (sp "," sp "matches" sp1 string)? | "matches" sp1 string
+refine   ::= ("len" sp1)? (rbound sp (".." | "..=" sp rbound | "..<" sp rbound) | ("..=" | "..<") sp rbound) (sp "," sp "matches" sp1 plainstr)? | "matches" sp1 plainstr
 rbound   ::= ("-" sp)? int
 interface ::= "interface" sp1 ident sp generics? sp "{" ws (imethod (isep imethod)* (ws ",")?)? ws "}"
-imethod  ::= "fn" sp1 ident sp "(" ws ("mut" sp1)? "self" (isep mparam)* (ws ",")? ws ")" (sp "->" sp type)? contract*
+# a method with a body is a default: an implementation without the method gets it
+imethod  ::= "fn" sp1 ident sp "(" ws ("mut" sp1)? "self" (isep mparam)* (ws ",")? ws ")" (sp "->" sp type)? contract* (sp block | sp "\n" ws block)?
 # a parameter that may be `mut`, in an interface method or a foreign function
 # (after `...` too, which the checker refuses, E0330)
 mparam   ::= ("mut" sp1)? param
@@ -70,9 +71,9 @@ bound    ::= ident ("." ident)? (sp "[" ws typearg (isep typearg)* (ws ",")? ws 
 param    ::= ident sp ":" sp type
 # `..` at the end: the type may gain fields, or variants
 struct   ::= "struct" sp1 ident sp bgenerics? sp "{" ws (field (isep field)* (isep "..")? (ws ",")? | ".." (ws ",")?)? ws "}"
-field    ::= pfield akfd? | key sp1 pfield afd? | fnum sp1 pfield akd? | dep sp1 pfield akf? | lkf pfield ad? | lkd pfield af? | lfd pfield ak? | lkfd pfield | embed
+field    ::= pfield takfd? | key sp1 pfield tafd? | fnum sp1 pfield takd? | dep sp1 pfield takf? | lkf pfield tad? | lkd pfield taf? | lfd pfield tak? | lkfd pfield | embed
 # `pub`: other modules may name the field
-pfield   ::= ("pub" sp1)? ident sp ":" sp type
+pfield   ::= ("pub" sp1)? ident sp ":" sp type tg
 # a field's key outside Limen, for json, yaml and sql: a one-line plain
 # string that is not empty
 fkey     ::= "\"" (strchar | escape)+ "\"" | "`" [^`]+ "`"
@@ -84,7 +85,7 @@ vpay     ::= ident sp "(" ws type (isep type)* (ws ",")? ws ")"
 vone     ::= ident sp "(" ws type (ws ",")? ws ")"
 
 # ---------- attributes ----------
-# Only the six the compiler knows: `@deprecated("msg")` before a
+# Only the seven the compiler knows: `@deprecated("msg")` before a
 # declaration (on its line or the lines above), a field or a variant;
 # `@key("k")` before a field, each with one plain one-line
 # string; `@field(n)` before a field or a variant with at most one value,
@@ -92,7 +93,7 @@ vone     ::= ident sp "(" ws type (ws ",")? ws ")"
 # `@encode` or `@decode`, without arguments, before a function that is not a
 # method; `@derive(...)` before a struct or an enum, with the names of what
 # the compiler writes for it, each at most once (which a grammar does not
-# count). On a field or a variant they go before its name or after its type
+# count); `@tag(...)` after a field's type, with plain one-line strings. On a field or a variant they go before its name or after its type
 # or payload, on that line. Each at most once, in any order.
 dep      ::= "@deprecated(" fkey ")"
 key      ::= "@key(" fkey ")"
@@ -117,6 +118,17 @@ akd      ::= ak ad? | ad ak?
 afd      ::= af ad? | ad af?
 akfd     ::= ak afd? | af akd? | ad akf?
 vaf      ::= sp1 vnum
+# on a field, `@tag("word", ...)` may come after its type, or after any of
+# those, any number of times (which a grammar does not count)
+tag      ::= "@tag(" ws fkey (isep fkey)* (ws ",")? ws ")"
+tg       ::= (sp1 tag)*
+tak      ::= sp1 key tg
+taf      ::= sp1 fnum tg
+tad      ::= sp1 dep tg
+takf     ::= tak taf? | taf tak?
+takd     ::= tak tad? | tad tak?
+tafd     ::= taf tad? | tad taf?
+takfd    ::= tak tafd? | taf takd? | tad takf?
 vafd     ::= vaf ad? | ad vaf?
 conv     ::= "@encode" | "@decode"
 der      ::= "@derive(" ws dname (isep dname)* (ws ",")? ws ")"
@@ -131,9 +143,12 @@ typearg ::= type | int
 
 # ---------- blocks and statements ----------
 block ::= "{" ws (stmt (stsep stmt)* (sp ";")?)? ws "}"
-stmt  ::= let | return | while | for | defer | yield | "break" | "continue" | expr (sp "=" ws expr)?
+stmt  ::= let | return | label? while | label? for | defer | yield | leave | expr (sp "=" ws expr)?
+# a loop's label, `outer: for ...`, which `break outer` and `continue outer` name
+label ::= ident sp ":" sp
+leave ::= ("break" | "continue") (sp1 ident)?
 # `defer` takes a block, or one statement other than `let`
-defer  ::= "defer" sp1 (block | return | while | for | "break" | "continue" | expr (sp "=" ws expr)?)
+defer  ::= "defer" sp1 (block | return | label? while | label? for | leave | expr (sp "=" ws expr)?)
 let    ::= "let" sp1 ("mut" sp1)? (ident sp (":" sp type sp)? | upat sp | spat sp) "=" ws expr | letpat
 # any pattern, with an `else` that leaves when it does not match (which the
 # grammar does not check); `else` may start a new line

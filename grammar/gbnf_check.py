@@ -296,7 +296,8 @@ _nul = None
 def check_one(item):
     """None when the file is as expected, else the line to print."""
     path, must_reject = item
-    text = open(path).read()
+    # a test may hold bytes that are not UTF-8 in a string or comment
+    text = open(path, encoding="utf-8", errors="surrogateescape").read()
     ok, at = recognize(_g, text, _nul)
     if ok != must_reject:
         return None

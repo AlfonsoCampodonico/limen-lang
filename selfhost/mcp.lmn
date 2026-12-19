@@ -415,7 +415,8 @@ fn truncate(s: Str) -> Str {
 // process group stops with it: the compiler and the program it runs too (the
 // process alone if it has not started its session yet). A signal that ends
 // the shell, from the terminal say, does not reach another session, so the
-// shell stops the group first.
+// shell stops the group first. (`kill -9 -PGID`, without `--`, which dash's
+// kill takes for a process and refuses.)
 fn run_cli(sv: Server, args: List[Str], src: Str, timeout: Int) -> (Option[Int], Str, Str) {
     let tmp = sv.env.get("TMPDIR") ?? "/tmp"
     let dir = paths.concat(tmp, "limen-mcp-{sv.rand.int(1, 100000)}-{sv.rand.int(0, 1073741824)}")
@@ -430,7 +431,7 @@ fn run_cli(sv: Server, args: List[Str], src: Str, timeout: Int) -> (Option[Int],
     }
     let limen = sv.env.get("LIMEN_BIN") ?? "limen"
     let script = "t=$1 m=$2 o=$3 e=$4; shift 4
-stop() \{ kill -9 -- \"-$p\" 2>/dev/null || kill -9 \"$p\" 2>/dev/null; }
+stop() \{ kill -9 \"-$p\" 2>/dev/null || kill -9 \"$p\" 2>/dev/null; }
 LIMEN_NEW_SESSION=1 \"$@\" </dev/null >\"$o\" 2>\"$e\" &
 p=$!
 (z=; trap '[ -z \"$z\" ] || kill \"$z\"; exit' TERM
