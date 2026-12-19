@@ -366,6 +366,37 @@ ok("lsp-hover-fn-deprecated", '@deprecated("use g")\nfn f' in h, h)
 ok("lsp-unknown-method", "error" in st.ask("workspace/symbol", {})[0], "error")
 st.close()
 
+# ---------- embedded structs: the server sees through promotion ----------
+embed_base = 'struct Person {\n    name: Str,\n}\n\nfn greet(self: Person) -> Str {\n    "hi, {self.name}"\n}\n\nfn hello(self: Person, to: Str) -> Str {\n    "{self.name} says hello to {to}"\n}\n\n// calls greet on a Person: there is no overriding, so an outer struct\'s\n// greet is never picked here\nfn intro(self: Person) -> Str {\n    "intro: " + self.greet()\n}\n\nstruct User {\n    Person,\n    email: Str,\n}\n\nstruct Admin {\n    User,\n    level: Int,\n}\n\nfn greet(self: Admin) -> Str {\n    "admin {self.name} (level {self.level})"\n}\n'
+euri = "file:///tmp/lsp-embed.lmn"
+edoc = embed_base + """
+fn main(root: Root) {
+    let a = Admin { User: User { Person: Person { name: "ana" }, email: "a@x" }, level: 3 }
+    root.stdout.print(a.hello(a.name))
+}
+"""
+st = Server()
+st.result("initialize", {})
+st.open(euri, edoc)
+
+
+def edef(needle, k):
+    r = st.result("textDocument/definition", tdp(euri, edoc, needle, k))
+    r = r[0] if isinstance(r, list) and r else r
+    return (r["range"]["start"]["line"], r["range"]["start"]["character"]) if r else None
+
+
+ok("embed-lsp-def-method", edef("a.hello(", 3) == at(edoc, "hello(self", 0), "hello")
+ok("embed-lsp-def-field", edef("a.name)", 3) == at(edoc, "name: Str", 0), "name")
+h = hover_text(st.result("textDocument/hover", tdp(euri, edoc, "a.hello(", 3)))
+ok("embed-lsp-hover-method", "fn hello(self: Person, to: Str) -> Str" in h, h)
+etext = edoc.replace("    root.stdout.print(a.hello(a.name))", "    root.stdout.print(a.hello(a.name))\n    a.")
+st.change(euri, etext)
+r = st.result("textDocument/completion", tdp(euri, etext, "    a.\n", 6))
+ec = [i["label"] for i in (r["items"] if isinstance(r, dict) else r or [])]
+ok("embed-lsp-complete", all(x in ec for x in ["User", "level", "email", "name", "greet", "hello", "intro"]), ec)
+st.close()
+
 
 def write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
