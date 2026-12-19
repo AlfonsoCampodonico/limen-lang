@@ -675,7 +675,8 @@ chmod a-w "$out/lint/result.lmn"
   # check --strict: the checker's warnings and the lints fail the check
   for args in "--strict clean.lmn" "--strict result.lmn" "--strict --json caps.lmn" "--strict error.lmn" "--strict contract.lmn" "--strict clean.lmn result.lmn" "--zz --strict clean.lmn"; do
     echo "\$ limen check $args"
-    (routed check $args 2>&1; echo "exit $?") | sed -n '/^usage:/q;p'
+    # `&& ||`: under `set -e`, dash leaves the subshell at a failing command
+    (routed check $args 2>&1 && echo "exit 0" || echo "exit $?") | sed -n '/^usage:/q;p'
   done
   echo "\$ limen check --strict clean.lmn (LIMEN_COMPILER=ocaml)"
   "$limen_abs" check --strict clean.lmn 2>&1 | sed -n '/^usage:/q;p'
