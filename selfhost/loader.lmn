@@ -188,7 +188,7 @@ pub fn load(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git: Optio
 // `load`, saying how long its phases took when there is a Timer.
 pub fn load_timed(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer]) -> Program {
     match fs.read(place.locate(path)) {
-        Ok(text) => loaded(fs, std, place, path, text, git, tm, map(), None),
+        Ok(text) => loaded(fs, std, place, path, text, git, tm, map(), None, true),
         Err(e) => failed([], [diag.error("E0401", diag.nowhere(), "cannot read {path}: {e}")]),
     }
 }
@@ -197,7 +197,7 @@ pub fn load_timed(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git:
 // server's program, which is nowhere on disk. Its modules and limen.toml
 // are found from `path` all the same.
 pub fn load_text(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git]) -> Program {
-    loaded(fs, std, place, path, text, git, None, map(), None)
+    loaded(fs, std, place, path, text, git, None, map(), None, true)
 }
 
 // `load_text`, with the modules in `overlay` (by path) read from there
@@ -205,7 +205,13 @@ pub fn load_text(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text:
 // modules whose parse `cache` holds (an earlier load's `parses`) are not
 // parsed again.
 pub fn load_overlay(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git], overlay: Map[Str, Str], cache: Cache, tm: Option[phases.Timer]) -> Program {
-    loaded(fs, std, place, path, text, git, tm, overlay, Some(cache))
+    loaded(fs, std, place, path, text, git, tm, overlay, Some(cache), true)
+}
+
+// The program as if it had no limen.toml: the language server's, when its
+// packages cannot be had, to say so where a module of theirs is used.
+pub fn load_unpackaged(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, overlay: Map[Str, Str]) -> Program {
+    loaded(fs, std, place, path, text, None, None, overlay, None, false)
 }
 
 // Examples in comments, run by `limen test` as tests: a block of `//`
@@ -409,13 +415,13 @@ fn with_regex(items: List[ast.Item], uses: List[ast.Use]) -> List[ast.Use] {
     }
 }
 
-fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer], overlay: Map[Str, Str], cache: Option[Cache]) -> Program {
+fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer], overlay: Map[Str, Str], cache: Option[Cache], packages: Bool) -> Program {
     let t0 = phases.now(tm)
     let mut files = [diag.Source { path, text }]
     // the package around the file, as a build loads it
     let mut manifest: Option[package.Manifest] = None
     let mut root = paths.dirname(path)
-    let found_toml = find_manifest(fs, place, path)
+    let found_toml = if packages { find_manifest(fs, place, path) } else { None }
     let mut inputs = [Toml(found_toml)]
     match found_toml {
         Some(toml) => {

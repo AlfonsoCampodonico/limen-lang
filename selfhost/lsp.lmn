@@ -217,7 +217,17 @@ fn analyze(sv: Server, st: State, path: Str, text: Str, overlay: Map[Str, Str], 
     let git = gitdeps.Git { exec: sv.exec, rand: sv.rand, limen_cache: var("LIMEN_CACHE"), xdg_cache_home: var("XDG_CACHE_HOME"), home: var("HOME"), write_lock: false, offline: true }
     let p = loader.load_overlay(sv.fs, std, sv.place, path, text, Some(git), overlay, loader.Cache { parses: st.parses, renamed: st.renamed.get(path) }, sv.tm)
     if !p.diags.is_empty() {
-        return Analysis { loaded: None, checked: None, program: None, all: p.diags, files: p.files, cache: p.cache }
+        // packages that cannot be had (limen.toml, a fetch, limen.lock):
+        // said where a module that is then not found is used
+        let here = if p.diags.all(|d| d.span.file != 0) {
+            let bare = loader.load_unpackaged(sv.fs, std, sv.place, path, text, overlay).diags.filter(|d| d.span.file == 0)
+            if bare.any(|d| d.code == "E0401") {
+                bare.map(|d| if d.code == "E0401" { { p.diags[0] with span: d.span } } else { d })
+            } else { [] }
+        } else {
+            []
+        }
+        return Analysis { loaded: None, checked: None, program: None, all: p.diags + here, files: p.files, cache: p.cache }
     }
     let outside = p.packages.map(|x| x.0)
     let c = if whole { typecheck.check_program(p.items, p.files, p.next_id, methods, p.forwarders, outside) } else { typecheck.check_file(sv.tm, p.items, p.files, p.next_id, methods, p.forwarders, outside, 0) }
