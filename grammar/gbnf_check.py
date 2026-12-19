@@ -10,7 +10,9 @@ with an Earley recognizer over characters, which accepts exactly when some
 derivation of `root` produces the whole input, the same acceptance condition
 as llama.cpp's grammar matcher.
 """
+import os
 import sys
+from multiprocessing import Pool
 
 # ---------- GBNF parser ----------
 
@@ -287,6 +289,23 @@ def line_col(text, i):
     return line, col
 
 
+_g = None
+_nul = None
+
+
+def check_one(item):
+    """None when the file is as expected, else the line to print."""
+    path, must_reject = item
+    text = open(path).read()
+    ok, at = recognize(_g, text, _nul)
+    if ok != must_reject:
+        return None
+    if must_reject:
+        return f"FAIL {path}: accepted, but should be rejected"
+    l, c = line_col(text, at)
+    return f"FAIL {path}: rejected at {l}:{c}: {text[at:at + 30]!r}"
+
+
 def main():
     args = sys.argv[1:]
     if len(args) < 2:
@@ -302,16 +321,20 @@ def main():
             reject = True
         else:
             files.append((a, reject))
-    for path, must_reject in files:
-        text = open(path).read()
-        ok, at = recognize(g, text, nul)
-        if ok == must_reject:
+    # one file per task, on every core: the files are independent, and the
+    # recognizer is pure Python (a thousand files take minutes on one core)
+    global _g, _nul
+    _g, _nul = g, nul
+    jobs = int(os.environ.get("GBNF_JOBS") or os.cpu_count() or 1)
+    if jobs > 1 and len(files) > 1:
+        with Pool(min(jobs, len(files))) as pool:
+            results = pool.map(check_one, files, chunksize=1)
+    else:
+        results = [check_one(f) for f in files]
+    for msg in results:
+        if msg:
             failures += 1
-            if must_reject:
-                print(f"FAIL {path}: accepted, but should be rejected")
-            else:
-                l, c = line_col(text, at)
-                print(f"FAIL {path}: rejected at {l}:{c}: {text[at:at + 30]!r}")
+            print(msg)
     print(f"{len(files) - failures}/{len(files)} as expected")
     sys.exit(1 if failures else 0)
 

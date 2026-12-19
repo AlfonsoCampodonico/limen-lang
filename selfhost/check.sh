@@ -399,8 +399,11 @@ compare_eval() {
     cp "$1/$base.expected" "$out/want.err"
     : > "$out/want"
   else
-    rm -f "$out/ew"
-    (cd "$1" && "$limen_abs" build "$2" -o "$out/ew") > "$out/want" 2> "$out/want.err"
+    # eval_corpus has just built it
+    if [ -z "${ew_built:-}" ]; then
+      rm -f "$out/ew"
+      (cd "$1" && "$limen_abs" build "$2" -o "$out/ew") > "$out/want" 2> "$out/want.err"
+    fi
     (cd "$1" && "$out/ew" --seed "${eval_seed:-1}" -- $args) < "$input" > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want.err" || echo "exit $?" >> "$out/want.err"
   fi
   same "$1/$2 (eval)"
@@ -419,7 +422,9 @@ eval_corpus() {
     return 0
   fi
   ran=$((ran + 1))
-  compare_eval "$1" "$2"
+  ew_built=1
+  compare_eval "$1" "$2" || { ew_built=; return 1; }
+  ew_built=
 }
 
 # same FILE: the outputs compared, and the compilers' stderr where a
@@ -439,11 +444,13 @@ same() {
 }
 
 # check LABEL COMPARE [WANT_CMD GOT_PROGRAM] -- FILE...: compare on each
-# file and count. The files are dealt to $jobs workers (CHECK_JOBS, or one
-# per core) that run at once, each in a scratch directory of its own with
-# the compilers built above linked into it, so their want and got files
-# never meet; what each comparison prints is shown afterwards, in file
-# order, and the programs eval ran or refused are added up.
+# file and count. $jobs workers (CHECK_JOBS, or one per core) run at once,
+# each in a scratch directory of its own with the compilers built above
+# linked into it, so their want and got files never meet. A worker takes
+# the next file no other has taken (mkdir claims it), so one slow file
+# holds up one worker only; what each comparison prints is shown
+# afterwards, in file order, and the programs eval ran or refused are added
+# up.
 jobs=${CHECK_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 4)}
 check() {
   label=$1
@@ -456,6 +463,8 @@ check() {
   shift
   n=$#
   base=$out
+  rm -rf "$base/claim" "$base/res"
+  mkdir -p "$base/claim" "$base/res"
   k=0
   while [ "$k" -lt "$jobs" ]; do
     w="$base/w$k"
@@ -466,8 +475,8 @@ check() {
       out=$w
       ran0=$ran refused0=$refused i=0 bad=0
       for f in "$@"; do
-        if [ $((i % jobs)) -eq "$k" ]; then
-          $how "$(dirname "$f")" "$(basename "$f")" > "$w/r$i" 2>&1 || bad=$((bad + 1))
+        if mkdir "$base/claim/$i" 2> /dev/null; then
+          $how "$(dirname "$f")" "$(basename "$f")" > "$base/res/$i" 2>&1 || bad=$((bad + 1))
         fi
         i=$((i + 1))
       done
@@ -479,7 +488,7 @@ check() {
   out=$base
   i=0
   while [ "$i" -lt "$n" ]; do
-    cat "$base/w$((i % jobs))/r$i" 2>/dev/null || true
+    cat "$base/res/$i" 2>/dev/null || true
     i=$((i + 1))
   done
   bad=0 k=0
@@ -494,6 +503,7 @@ check() {
     rm -rf "$base/w$k"
     k=$((k + 1))
   done
+  rm -rf "$base/claim" "$base/res"
   echo "$((n - bad))/$n $label"
   [ "$bad" -eq 0 ] || failed=1
 }
