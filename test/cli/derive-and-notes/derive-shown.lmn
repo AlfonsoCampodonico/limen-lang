@@ -1,0 +1,12 @@
+@derive(eq, show, default)
+pub struct P[T: Ordered] {
+    pub xs: List[T],
+    pub n: Int,
+}
+
+@derive(ord)
+enum E {
+    A,
+}
+
+fn main(root: Root) {}
