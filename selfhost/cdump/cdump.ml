@@ -1,7 +1,9 @@
 (* Write to OUT.c the C of FILE's test binary, as `limen test --bench`
    compiles it (Native.c_source ~tests:true), after the same checks; with
    --dev after OUT as `limen test` does, with the Limen lines marked; with
-   `--coverage`, as `limen test --coverage` does. When
+   `--coverage`, as `limen test --coverage` does. A --dev or
+   --coverage build, a development build as `limen test` makes, says no
+   warnings. When
    the program does not load or check, print the problems as `limen
    build` does and exit 1. *)
 open Limen
@@ -15,7 +17,9 @@ let () =
      Cgen.coverage := true
    | _ -> ());
   let src = In_channel.with_open_bin file In_channel.input_all in
+  let dev = Array.length Sys.argv > 3 && (Sys.argv.(3) = "--dev" || Sys.argv.(3) = "--coverage") in
   let items, ds, _ = Modules.load_and_check file src in
+  let ds = if dev then Diag.errors ds else ds in
   List.iter (fun d -> prerr_string (Diag.render d); prerr_newline ()) (Diag.warnings ds);
   let count n what = Printf.sprintf "%d %s%s" n what (if n = 1 then "" else "s") in
   let w = List.length (Diag.warnings ds) in

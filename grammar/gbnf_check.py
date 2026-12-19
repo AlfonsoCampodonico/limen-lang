@@ -303,7 +303,8 @@ def main():
         else:
             files.append((a, reject))
     for path, must_reject in files:
-        text = open(path).read()
+        # a test may hold bytes that are not UTF-8 in a string or comment
+        text = open(path, encoding="utf-8", errors="surrogateescape").read()
         ok, at = recognize(g, text, nul)
         if ok == must_reject:
             failures += 1

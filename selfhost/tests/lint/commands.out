@@ -93,9 +93,9 @@ warning[L0006]: this `match` is what `if let` says
   = help: write `if let Some(x) = f { ... }`
 
 warning[L0006]: this `match` is what `if let` says
-  --> <std>/json.lmn:931:9
+  --> <std>/json.lmn:944:9
      |
- 931 |         match values[i] {
+ 944 |         match values[i] {
      |         ^^^^^
   = help: write `if let Some(v) = values[i] { ... }`
 
@@ -128,6 +128,7 @@ $ limen lint clean.lmn (LIMEN_COMPILER=ocaml)
 limen: lint needs the compiler written in Limen
 
 limen: a small language where I/O needs a capability
+
 $ limen check --strict clean.lmn
 ok (1 file)
 exit 0

@@ -64,8 +64,50 @@ fn no_exits() -> Exits {
 // everywhere, handlers included.
 // `pin`: variables a defer's handler reads; they stay live at every point
 // of its guarded statements, since a panic can leave them anywhere.
+//
+// An `else if` chain, or a match lowered to one (a std table of thousands
+// of cases), nests each test in the last statement of the `else` before:
+// that `else` is walked in a loop here, not by recursion, so the chain's
+// length takes no stack.
 fn live_block(refs: List[Int], pin: List[Int], stmts: List[ir.Stmt], out: List[Int], ex: Exits) -> ABlock {
-    let mut live = intset.union(out, pin)
+    // the links walked: the statements before each `if`, the `if`, and
+    // what is live after it
+    let mut links: List[(List[ir.Stmt], ir.Stmt, List[Int])] = []
+    let mut ss = stmts
+    let mut out = out
+    while !ss.is_empty() {
+        let n = ss.len()
+        match ss[n - 1] {
+            If(_, _, b) => {
+                let after = intset.union(intset.union(out, pin), pin)
+                links.push((ss.take(n - 1), ss[n - 1], after))
+                out = after
+                ss = b
+            },
+            _ => {
+                break
+            },
+        }
+    }
+    let mut blk = live_seq(refs, pin, ss, intset.union(out, pin), ex)
+    for l in links.reverse() {
+        match l.1 {
+            If(c, a, _) => {
+                let ba = live_block(refs, pin, a, l.2, ex)
+                let ann = Ann { s: l.1, out: l.2, sub: IfSub(ba, blk) }
+                let lin = intset.union(pin, intset.union(ids([c]), intset.union(ba.lin, blk.lin)))
+                let pre = live_seq(refs, pin, l.0, lin, ex)
+                blk = ABlock { stmts: pre.stmts + [ann], lin: pre.lin }
+            },
+            _ => {},
+        }
+    }
+    blk
+}
+
+// The statements of a block, backwards from what is live after them.
+fn live_seq(refs: List[Int], pin: List[Int], stmts: List[ir.Stmt], live: List[Int], ex: Exits) -> ABlock {
+    let mut live = live
     let mut anns: List[Ann] = []
     for s in stmts.reverse() {
         let (a, l) = live_stmt(refs, pin, s, live, ex)
@@ -258,15 +300,48 @@ fn rewrite_rhs(r: ir.Rhs, live_after: List[Int], mut owned: List[Int]) -> ir.Rhs
     }
 }
 
+//
+// An `else if` chain is walked in a loop, as in live_block: each link is
+// the statements before an `if` that ends its block, the `if`'s test, its
+// `then`, what that leaves owned, and what is live after the `if`.
 fn fwd_block(self: Fwd, b: ABlock, mut owned: List[Int], ex: Exits) -> List[ir.Stmt] {
-    let entry = intset.diff(owned, b.lin)
-    let mut acc = self.drops(entry)
-    owned = intset.diff(owned, entry)
-    for a in b.stmts {
-        let ss = self.fwd_stmt(a, mut owned, ex)
-        for s in ss {
-            acc.push(s)
+    let mut links: List[(List[ir.Stmt], ir.Atom, List[ir.Stmt], List[Int], List[Int])] = []
+    let mut b = b
+    let mut acc: List[ir.Stmt] = []
+    while true {
+        let entry = intset.diff(owned, b.lin)
+        acc = self.drops(entry)
+        owned = intset.diff(owned, entry)
+        let n = b.stmts.len()
+        let tail = n > 0 && match (b.stmts[n - 1].s, b.stmts[n - 1].sub) {
+            (If(..), IfSub(..)) => true,
+            _ => false,
         }
+        let body = if tail { b.stmts.take(n - 1) } else { b.stmts }
+        for a in body {
+            let ss = self.fwd_stmt(a, mut owned, ex)
+            for s in ss {
+                acc.push(s)
+            }
+        }
+        if !tail {
+            break
+        }
+        let last = b.stmts[n - 1]
+        match (last.s, last.sub) {
+            (If(c, _, _), IfSub(ba, bb)) => {
+                // both branches start from what is owned before the `if`
+                let mut oa = owned
+                let sa = self.fwd_block(ba, mut oa, ex)
+                links.push((acc, c, sa, oa, last.out))
+                b = bb
+            },
+            _ => {},
+        }
+    }
+    for l in links.reverse() {
+        owned = intset.inter(l.4, intset.union(l.3, owned))
+        acc = l.0 + [If(l.1, l.2, acc)]
     }
     acc
 }

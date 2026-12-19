@@ -28,6 +28,8 @@ let grammar_superset =
     "pattern-two-rests"; "pattern-tuple-named-rest"; "pattern-variant-named-rest"; "pattern-list-two-rests";
     (* a grammar does not count the names of a `@derive` *)
     "derive-name-twice";
+    (* nor a field's `@tag`s, or compare their words *)
+    "attr-tag-given-twice"; "attr-tag-twice";
     (* a grammar cannot compare a multi-line string's lines with its closing line *)
     "multiline-string-less-indented"; "multiline-string-less-says"; "multiline-string-join-last" ]
 
@@ -15763,7 +15765,9 @@ fn main(root: Root) {
     root.clock.sleep(60000)
 }
 |} in
-  signalled "signal-on-waits" on_waits "ready ready; kill -HUP $p; ready reloaded; kill -USR2 $p" ~want_code:140 ~want_out:"ready\nreloaded\n" ~want_err:"";
+  signalled "signal-on-waits" on_waits "ready ready; kill -HUP $p; ready reloaded; kill -USR2 $p"
+    (* killed by SIGUSR2: 128 + 12 on Linux, 128 + 31 on macOS *)
+    ~want_code:(if Sys.file_exists "/System/Library/CoreServices" then 159 else 140) ~want_out:"ready\nreloaded\n" ~want_err:"";
   (* started with SIGHUP ignored, as under nohup: still ignored *)
   let on_ignored = {|fn main(root: Root) {
     let hup = root.signals.on("SIGHUP")
@@ -19751,7 +19755,9 @@ fn main(root: Root) -> Result[(), Str] {
   (* `run --native` keeps its development build in the cache, a directory
      ending .run, and runs it there: the same program again starts the same
      file (not a new copy, which macOS checks before its first start), with
-     its debug information beside it on macOS; a changed program gets a
+     its debug information beside it on macOS when it is one program (made
+     of units, the default, it stays in the cached objects, and there is no
+     program.dSYM); a changed program gets a
      directory of its own; LIMEN_CACHE=off builds afresh and keeps nothing *)
   (let dir = Filename.concat pdir "run-cache" in
    let prog = Filename.concat pdir "runcached.lmn" in
@@ -19769,14 +19775,15 @@ fn main(root: Root) -> Result[(), Str] {
    let c2, o2 = run () in
    let i2 = ino () in
    let dsym = match runs () with [ r ] -> Sys.file_exists (Filename.concat dir (Filename.concat r "program.dSYM")) | _ -> false in
-   let macos = Sys.file_exists "/usr/bin/dsymutil" in
+   let macos = Sys.file_exists "/System/Library/CoreServices/SystemVersion.plist" && Sys.file_exists "/usr/bin/dsymutil" in
+   let units = Sys.getenv_opt "LIMEN_UNITS" <> Some "0" in
    write "fn main(root: Root) {\n    root.stdout.print(\"changed\")\n}\n";
    let c3, o3 = run () in
    let n3 = List.length (runs ()) in
    let c4, o4 = run ~cache:"off" () in
    let n4 = List.length (runs ()) in
    ok "run-native-cache"
-     (c1 = 0 && o1 = "kept\n" && c2 = 0 && o2 = "kept\n" && i1 > 0 && i1 = i2 && dsym = macos
+     (c1 = 0 && o1 = "kept\n" && c2 = 0 && o2 = "kept\n" && i1 > 0 && i1 = i2 && dsym = (macos && not units)
       && c3 = 0 && o3 = "changed\n" && n3 = 2 && c4 = 0 && o4 = "changed\n" && n4 = 2)
      (sprintf "codes %d %d %d %d, out %S %S %S %S, inode %d then %d, dSYM %b, runs %d %d" c1 c2 c3 c4 o1 o2 o3 o4 i1 i2 dsym n3 n4));
   (* the examples' own tests, in both backends: the CRUD API's call its
