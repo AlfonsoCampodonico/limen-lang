@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "stdin-ready.lmn",
+  "grants": [],
+  "args": [],
+  "stdin_cmd": "printf 'a\\nc\\n'; sleep 0.3; printf 'b\\n'",
+  "stdout": "a true c false b None true\n",
+  "stderr": "",
+  "exit": 0
+}

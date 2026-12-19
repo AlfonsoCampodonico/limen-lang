@@ -1,0 +1,10 @@
+fn main(root: Root) {
+    let input = root.stdin
+    let a = input.read_line() ?? "?"
+    let buffered = input.ready()
+    let c = input.read_line() ?? "?"
+    let waiting = input.ready()
+    let b = input.read_line() ?? "?"
+    let end = input.read_line()
+    root.stdout.print("{a} {buffered} {c} {waiting} {b} {end} {input.ready()}")
+}

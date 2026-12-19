@@ -17088,6 +17088,20 @@ fn main(root: Root) -> Result[(), IoError] {
     root.stdout.print("{input.read(100).to_str()} {input.read(5).len()} {input.read_line()}")
 }
 |} "Content-Length: 7 [] 7 {\"a\":1}\n0 0\ntail 0 None\n";
+  (* ready(): whether a read would not wait, as the language server asks
+     before it reads the edits already sent: yes with a line buffered, no
+     while the writer sleeps, yes at the end of input *)
+  out "stdin-ready" ~feed:"printf 'a\nc\n'; sleep 0.3; printf 'b\n'" {|fn main(root: Root) {
+    let input = root.stdin
+    let a = input.read_line() ?? "?"
+    let buffered = input.ready()
+    let c = input.read_line() ?? "?"
+    let waiting = input.ready()
+    let b = input.read_line() ?? "?"
+    let end = input.read_line()
+    root.stdout.print("{a} {buffered} {c} {waiting} {b} {end} {input.ready()}")
+}
+|} "a true c false b None true\n";
   (* a reader waiting for input is cancelled; the next read still gets the line *)
   out "stdin-cancel" ~feed:"sleep 0.6; echo late" {|fn main(root: Root) {
     let stdin = root.stdin

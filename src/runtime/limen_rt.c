@@ -4676,6 +4676,24 @@ W_RT WStr *Cap_stdin_read(int64_t n) {
   w_in_release();
   return s;
 }
+/* Whether a read would not wait: input is buffered or waiting to be read, or
+   it has ended. Under WebAssembly there is no way to ask, and it says yes. */
+W_RT bool Cap_stdin_ready(void) {
+  w_in_acquire();
+  bool r = w_in_len > 0 || w_in_eof;
+#ifndef LIMEN_WASM
+  if (!r) {
+    struct pollfd p = { 0, POLLIN, 0 };
+    int k;
+    do k = poll(&p, 1, 0); while (k < 0 && errno == EINTR);
+    r = k != 0;
+  }
+#else
+  r = true;
+#endif
+  w_in_release();
+  return r;
+}
 W_RT WStr *Cap_stdin_all(void) {
   w_out_unhold();
   w_in_acquire();
