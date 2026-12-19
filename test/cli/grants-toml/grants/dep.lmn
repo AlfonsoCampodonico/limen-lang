@@ -1,0 +1,5 @@
+use envy
+
+fn main(root: Root) {
+    root.stdout.print(envy.get(root.env))
+}

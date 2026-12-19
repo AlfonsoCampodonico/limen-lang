@@ -1,0 +1,3 @@
+pub fn stop(r: Revoker) {
+    r.revoke()
+}

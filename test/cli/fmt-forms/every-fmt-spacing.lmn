@@ -1,0 +1,7 @@
+interface I {
+    fn f(mut   self, mut  n: Int)
+}
+fn g(h: fn(mut   Int)) {}
+fn main(root: Root) {
+    let f = |mut   a: Int| a
+}

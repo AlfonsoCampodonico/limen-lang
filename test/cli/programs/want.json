@@ -1,0 +1,85 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "error-main",
+      "run": [
+        "limen",
+        "run",
+        "error-main.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "error: disk full\n"
+    },
+    {
+      "name": "error-main (eval)",
+      "run": [
+        "limen",
+        "eval",
+        "error-main.lmn"
+      ],
+      "exit": 1,
+      "stderr": "error: disk full\n"
+    },
+    {
+      "name": "error-context-main",
+      "run": [
+        "limen",
+        "run",
+        "error-context-main.lmn"
+      ],
+      "exit": 1,
+      "stderr": "error: saving: disk full\n"
+    },
+    {
+      "name": "stack-overflow",
+      "run": [
+        "limen",
+        "run",
+        "stack-overflow.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "panic: stack overflow\n  --> a task, whose stack is 8192 KB"
+      ]
+    },
+    {
+      "name": "exec-replace",
+      "run": [
+        "limen",
+        "run",
+        "--grant",
+        "exec=sh",
+        "exec-replace.lmn"
+      ],
+      "exit": 0,
+      "stdout": "before\nafter a b c\n",
+      "stderr": ""
+    },
+    {
+      "name": "exec-replace-code",
+      "run": [
+        "limen",
+        "run",
+        "--grant",
+        "exec=sh",
+        "exec-replace-code.lmn"
+      ],
+      "stdin_cmd": "echo line",
+      "exit": 3,
+      "stdout": "got line\n"
+    },
+    {
+      "name": "std-compress-system",
+      "run": [
+        "sh",
+        "-c",
+        "limen run compress-system.lmn > hex.txt && python3 - \"@TEST@/compressed/text.txt\" <<'PY'\nimport subprocess, sys, zlib\ntext = open(sys.argv[1], \"rb\").read()\nlines = [l for l in open(\"hex.txt\").read().split(\"\\n\") if l]\nassert len(lines) == 5, len(lines)\nfor l in lines[:4]:\n    assert subprocess.run([\"gzip\", \"-dc\"], input=bytes.fromhex(l), capture_output=True, check=True).stdout == text\nassert zlib.decompress(bytes.fromhex(lines[4])) == text\nprint(\"read back\")\nPY"
+      ],
+      "exit": 0,
+      "stdout": "read back\n"
+    }
+  ]
+}

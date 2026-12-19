@@ -1,0 +1,7 @@
+pub fn bang(s: Str) -> Str {
+    s + "!"
+}
+
+test "bang" {
+    assert_eq(bang("c"), "c!")
+}

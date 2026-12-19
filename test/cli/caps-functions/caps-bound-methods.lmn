@@ -1,0 +1,10 @@
+interface Giver {
+    fn give(self) -> Stdout
+}
+
+fn via[T: Giver](x: T) {
+    x.give().print("x")
+}
+
+fn main(root: Root) {
+}

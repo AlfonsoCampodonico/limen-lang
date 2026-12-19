@@ -64,7 +64,7 @@ pub fn bare(n: Str) -> Str {
 // name, otherwise the last segment of the dotted identifier at its start
 // that reads `name` (`json.Value[Int]` -> `Value`). None when the source
 // does not say `name` there, as for nodes the checker made up.
-fn name_span(texts: List[(Str, List[Int])], sp: ast.Span, name: Str) -> Option[ast.Span] {
+pub fn name_span(texts: List[(Str, List[Int])], sp: ast.Span, name: Str) -> Option[ast.Span] {
     let (t, bs) = match texts.get(sp.file) {
         Some(x) => x,
         None => {
@@ -737,7 +737,7 @@ pub fn references(occs: List[Occ], key: Str) -> List[Occ] {
     occs.filter(|o| o.key == key)
 }
 
-fn definition(occs: List[Occ], key: Str) -> Option[Occ] {
+pub fn definition(occs: List[Occ], key: Str) -> Option[Occ] {
     occs.find(|o| o.key == key && o.def)
 }
 

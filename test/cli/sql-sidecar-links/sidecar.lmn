@@ -1,0 +1,16 @@
+use sql
+
+fn main(root: Root) {
+    for name in ["evil.db", "broken.db", "fine.db", "walout.db", "shmout.db"] {
+        root.stdout.print("{sql.open(root.fs, name).is_err()}")
+    }
+    match sql.open(root.fs, "evil.db") {
+        Err(Denied(m)) => root.stdout.print(m.slice(0, 50)),
+        _ => root.stdout.print("opened"),
+    }
+    match sql.open(root.fs, "fine.db") {
+        Ok(db) => root.stdout.print("{db.exec(sql"CREATE TABLE IF NOT EXISTS t (x)")} {db.close()}"),
+        Err(e) => root.stdout.print("{e}"),
+    }
+    let gone = root.fs.remove("fine.db").is_ok()
+}

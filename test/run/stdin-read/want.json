@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "stdin-read.lmn",
+  "grants": [],
+  "args": [],
+  "stdin_cmd": "printf 'Content-Length: 7\r\n\r\n{\"a\"'; sleep 0.2; printf ':1}tail'",
+  "stdout": "Content-Length: 7 [] 7 {\"a\":1}\n0 0\ntail 0 None\n",
+  "stderr": "",
+  "exit": 0
+}

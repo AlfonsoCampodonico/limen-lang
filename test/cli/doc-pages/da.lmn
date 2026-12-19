@@ -1,0 +1,3 @@
+// Loads it.
+@deprecated("x")
+pub fn h() {}

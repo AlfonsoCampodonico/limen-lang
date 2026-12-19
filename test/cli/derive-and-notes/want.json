@@ -1,0 +1,97 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "derive-shown",
+      "run": [
+        "limen",
+        "derive",
+        "derive-shown.lmn"
+      ],
+      "exit": 0,
+      "stdout": "// @derive(eq, show, default) on P\n// eq: built in, nothing written (every part of P has `==`)\n\npub fn to_str[T: Ordered](self: P[T]) -> Str {\n    \"{self}\"\n}\n\n// `default()`, where a P is expected\npub fn default[T: Ordered]() -> P[T] {\n    P { xs: [], n: 0 }\n}\n\n// @derive(ord) on E\n// ord: built in, nothing written (every part of E has `<`)\n"
+    },
+    {
+      "name": "derive-shape-shown",
+      "run": [
+        "limen",
+        "derive",
+        "derive-shape-shown.lmn"
+      ],
+      "exit": 0,
+      "stdout": "// @derive(shape) on User\n\n// `shape.of()`, where the shape of User is expected\npub fn shape() -> shape.Of[User] {\n    let name = shape.str()\n    let age = shape.option(shape.int())\n    shape.Of {\n        ty: shape.Struct(\"User\", [shape.field(\"name\", \"name\", name.ty), shape.field(\"age\", \"years\", age.ty)]),\n        to: |x: User| shape.Fields([(name.to)(x.name), (age.to)(x.age)]),\n        from: |v: shape.Value| {\n            let f = shape.fields(v, 2)?\n            Ok(User { name: (name.from)(f[0])?, age: (age.from)(f[1])? })\n        },\n    }\n}\n\n// @derive(shape) on Box\n\n// `shape.of()`, where the shape of Box is expected\nfn shape[T](t: shape.Of[T]) -> shape.Of[Box[T]] {\n    let item = t\n    shape.Of {\n        ty: shape.Struct(\"Box\", [shape.field(\"item\", \"item\", item.ty)]),\n        to: |x: Box[T]| shape.Fields([(item.to)(x.item)]),\n        from: |v: shape.Value| {\n            let f = shape.fields(v, 1)?\n            Ok(Box { item: (item.from)(f[0])? })\n        },\n    }\n}\n\n// @derive(shape) on Pet\n\n// `shape.of()`, where the shape of Pet is expected\nfn shape() -> shape.Of[Pet] {\n    let v1_0 = shape.str()\n    let v1_1 = shape.of()\n    shape.Of {\n        ty: shape.Enum(\"Pet\", [shape.case(\"Cat\", []), shape.case(\"Dog\", [v1_0.ty, v1_1.ty])]),\n        to: |x: Pet| match x {\n            Pet.Cat => shape.Variant(0, []),\n            Pet.Dog(a0, a1) => shape.Variant(1, [(v1_0.to)(a0), (v1_1.to)(a1)]),\n        },\n        from: |v: shape.Value| {\n            let p = shape.variant_of(v, [0, 2])?\n            match p.0 {\n                0 => Ok(Pet.Cat),\n                _ => Ok(Pet.Dog((v1_0.from)(p.1[0])?, (v1_1.from)(p.1[1])?)),\n            }\n        },\n    }\n}\n"
+    },
+    {
+      "name": "derive-shown-none",
+      "run": [
+        "limen",
+        "derive",
+        "derive-shown-none.lmn"
+      ],
+      "exit": 0,
+      "stdout": ""
+    },
+    {
+      "name": "derive-shape-unused",
+      "run": [
+        "limen",
+        "derive",
+        "derive-shape-unused.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "// shape: nothing written (the program does not use the shape module)"
+      ]
+    },
+    {
+      "name": "embed-literal-promoted-note",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "embed-literal-note.lmn"
+      ],
+      "codes": [
+        "E0206",
+        "E0103"
+      ],
+      "diags_say": [
+        "User.Person"
+      ]
+    },
+    {
+      "name": "unknown-method-lists-methods",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "unknown-method.lmn"
+      ],
+      "diags_say": [
+        "`List[Int]` has: "
+      ]
+    },
+    {
+      "name": "json-shape",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "unknown-method.lmn"
+      ],
+      "stdout_has": [
+        "{\"diagnostics\":[{\"code\":\"E0105\""
+      ]
+    },
+    {
+      "name": "fmt-use-pub",
+      "run": [
+        "limen",
+        "fmt",
+        "fu.lmn"
+      ],
+      "exit": 0,
+      "stdout": "use geom  // g\n\npub fn f() -> Int { 1 }\n\npub struct S {\n    pub a: Int,\n}\n"
+    }
+  ]
+}

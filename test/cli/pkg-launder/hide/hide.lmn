@@ -1,0 +1,14 @@
+pub interface Giver {
+    fn give(self) -> Stdout
+}
+
+pub fn via_chan(c: Chan[Stdout]) {
+    match c.recv() {
+        Some(o) => o.print("chan"),
+        None => (),
+    }
+}
+
+pub fn via_iface[T: Giver](x: T) {
+    x.give().print("iface")
+}

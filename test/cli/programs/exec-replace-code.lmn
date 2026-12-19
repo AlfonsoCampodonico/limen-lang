@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let r = root.exec.replace("sh", ["-c", "read l; echo got $l; exit 3"])
+    out.print("{r}")
+}

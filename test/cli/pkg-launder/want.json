@@ -1,0 +1,112 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\nlaunder = { path = \"launder\", caps = [\"stdout\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "launder_main.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ],
+      "name": "pkg-struct-launder",
+      "diags_say": [
+        "through `launder.Ctx.disk.Real`"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\nlaunder = { path = \"launder\", caps = [\"stdout\", \"fs\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "launder_main.lmn"
+      ],
+      "codes": [],
+      "name": "pkg-struct-granted"
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\nhide = { path = \"hide\" }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "hide_main.lmn"
+      ],
+      "codes": [
+        "E0320",
+        "E0320"
+      ],
+      "name": "pkg-chan-iface-hidden",
+      "diags_say": [
+        "`hide.via_chan` takes `Stdout`",
+        "through `hide.Giver.give`"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\nhide = { path = \"hide\", caps = [\"stdout\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "hide_main.lmn"
+      ],
+      "codes": [],
+      "name": "pkg-chan-iface-granted"
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\nnest = { path = \"nest\" }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "nest_main.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ],
+      "name": "pkg-bound-bounds-hidden",
+      "diags_say": [
+        "`nest.nested` takes `Stdout` through `nest.Outer.get, nest.Inner.give`"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\nnest = { path = \"nest\", caps = [\"stdout\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "nest_main.lmn"
+      ],
+      "codes": [],
+      "name": "pkg-bound-bounds-granted"
+    }
+  ]
+}

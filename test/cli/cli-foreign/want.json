@@ -1,0 +1,56 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "cli-foreign-warning",
+      "run": [
+        "limen",
+        "run",
+        "capp/main.lmn"
+      ],
+      "exit": 0,
+      "stdout": "true\n",
+      "stderr": "limen: warning: --grant foreign=c is full access: C code can do anything this process can, past every other grant\n"
+    },
+    {
+      "name": "cli-check-calls-c",
+      "run": [
+        "limen",
+        "check",
+        "capp/main.lmn"
+      ],
+      "exit": 0,
+      "stdout": "ok\ncalls C: module `cdep` (dependency `cdep`, trusted in limen.toml [trust]): c\n"
+    },
+    {
+      "name": "cli-check-calls-c-std",
+      "run": [
+        "limen",
+        "check",
+        "capp/sqlmain.lmn"
+      ],
+      "exit": 0,
+      "stdout": "ok\ncalls C: the program itself (needs --grant foreign): c\ncalls C: module `sql` (standard library, trusted by src/std/limen.toml): sqlite3\n"
+    },
+    {
+      "remove": [
+        "capp/limen.toml"
+      ]
+    },
+    {
+      "name": "cli-no-foreign-no-warning",
+      "run": [
+        "limen",
+        "run",
+        "capp/sqlmain.lmn"
+      ],
+      "stdout": "",
+      "stderr_has": [
+        "panic: foreign: library `c` is not granted"
+      ],
+      "stderr_lacks": [
+        "warning"
+      ]
+    }
+  ]
+}

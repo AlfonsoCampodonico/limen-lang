@@ -1,0 +1,15 @@
+fn my_sort(xs: List[Int]) -> List[Int] {
+    xs.distinct().sort()
+}
+
+test "reverse twice" for all (xs: List[Int]) {
+    assert_eq(xs.reverse().reverse(), xs)
+}
+
+test "sort keeps length" for all (xs: List[Int]) {
+    assert_eq(my_sort(xs).len(), xs.len())
+}
+
+test "seeded" (rand: Rand) {
+    assert(rand.int(0, 10) < 10)
+}

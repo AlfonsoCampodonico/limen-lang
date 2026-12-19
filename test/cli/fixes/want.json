@@ -1,0 +1,306 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "fn-field-call-fix",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "fn-field-call-fix.lmn"
+      ],
+      "codes": [
+        "E0105"
+      ]
+    },
+    {
+      "name": "fn-field-call-fix (fixed)",
+      "fix": "fn-field-call-fix.lmn",
+      "codes_after": []
+    },
+    {
+      "name": "fn-field-call-fix (text)",
+      "run": [
+        "cat",
+        "fn-field-call-fix.lmn"
+      ],
+      "stdout_has": [
+        "(r.run)()"
+      ]
+    },
+    {
+      "name": "unwrap-or-fix",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "unwrap-or-fix.lmn"
+      ],
+      "codes": [
+        "E0105",
+        "E0105"
+      ]
+    },
+    {
+      "name": "unwrap-or-fix (fixed)",
+      "fix": "unwrap-or-fix.lmn",
+      "codes_after": []
+    },
+    {
+      "name": "unwrap-or-fix (text)",
+      "run": [
+        "cat",
+        "unwrap-or-fix.lmn"
+      ],
+      "stdout": "fn main(root: Root) {\n    let x = (\"4\".parse_int() ?? 0).to_str() + \"!\"\n    let y = \"4\".parse_int() ?? (1 + 2) * 2\n}\n"
+    },
+    {
+      "name": "and-then-fix",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "and-then-fix.lmn"
+      ],
+      "codes": [
+        "E0105",
+        "E0105"
+      ]
+    },
+    {
+      "name": "and-then-fix (fixed)",
+      "fix": "and-then-fix.lmn",
+      "codes_after": []
+    },
+    {
+      "name": "and-then-fix (text)",
+      "run": [
+        "cat",
+        "and-then-fix.lmn"
+      ],
+      "stdout_has": [
+        "r.flat_map("
+      ]
+    },
+    {
+      "name": "error-fix",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "error-fix.lmn"
+      ],
+      "codes": [
+        "E0202"
+      ]
+    },
+    {
+      "name": "error-fix (fixed)",
+      "fix": "error-fix.lmn",
+      "codes_after": []
+    },
+    {
+      "name": "error-fix (text)",
+      "run": [
+        "cat",
+        "error-fix.lmn"
+      ],
+      "stdout": "fn a() -> Result[Int, Str] {\n    Ok(1)\n}\n\nfn b() -> Result[Int, dyn Error] {\n    let x = a()?\n    Ok(x)\n}\n\nfn main() {}\n"
+    },
+    {
+      "name": "error-context-fix",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "error-context-fix.lmn"
+      ],
+      "codes": [
+        "E0202"
+      ]
+    },
+    {
+      "name": "error-context-fix (fixed)",
+      "fix": "error-context-fix.lmn",
+      "codes_after": []
+    },
+    {
+      "name": "error-context-fix (text)",
+      "run": [
+        "cat",
+        "error-context-fix.lmn"
+      ],
+      "stdout": "fn f(fs: Fs) -> Result[Str, dyn Error] {\n    let t = fs.read(\"a\")? \"reading\"\n    Ok(t)\n}\n\nfn main() {}\n"
+    },
+    {
+      "name": "error-map-err-warns",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "error-map-err-warns.lmn"
+      ],
+      "codes": [
+        "W0001"
+      ]
+    },
+    {
+      "name": "error-map-err-warns (fixed)",
+      "fix": "error-map-err-warns.lmn",
+      "codes_after": []
+    },
+    {
+      "name": "error-map-err-warns (text)",
+      "run": [
+        "cat",
+        "error-map-err-warns.lmn"
+      ],
+      "stdout": "fn half(n: Int) -> Result[Int, Str] {\n    if n % 2 == 0 { Ok(n / 2) } else { Err(\"odd {n}\") }\n}\n\nfn main(root: Root) {\n    let codes = [4, 5].map(|n| half(n).map_error(|e| e.len()))\n    root.stdout.print(\"{codes}\")\n}\n"
+    },
+    {
+      "name": "error-nofix: no fix when the error type is not an Error",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "error-nofix.lmn"
+      ],
+      "codes": [
+        "E0202"
+      ],
+      "stdout_lacks": [
+        "\"fix\":{"
+      ]
+    },
+    {
+      "name": "mut-no-fix-piped",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "mut-piped2.lmn"
+      ],
+      "codes": [
+        "E0213"
+      ],
+      "stdout_lacks": [
+        "\"fix\":{"
+      ]
+    },
+    {
+      "name": "match-guard-fix",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "match-guard-fix.lmn"
+      ],
+      "codes": [
+        "E0204"
+      ],
+      "diags_say": [
+        "`match` does not cover `Some(_)`"
+      ]
+    },
+    {
+      "name": "match-guard-fix (fixed)",
+      "fix": "match-guard-fix.lmn",
+      "codes_after": []
+    },
+    {
+      "name": "or-pattern-fix",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "or-pattern-fix.lmn"
+      ],
+      "codes": [
+        "E0204"
+      ]
+    },
+    {
+      "name": "or-pattern-fix (fixed)",
+      "fix": "or-pattern-fix.lmn",
+      "codes_after": []
+    },
+    {
+      "name": "list-pattern-fix",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "list-pattern-fix.lmn"
+      ],
+      "codes": [
+        "E0204"
+      ]
+    },
+    {
+      "name": "list-pattern-fix (fixed)",
+      "fix": "list-pattern-fix.lmn",
+      "codes_after": []
+    },
+    {
+      "name": "mut-nested-once",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "mut-nested-once.lmn"
+      ],
+      "codes": [
+        "E0214",
+        "E0214"
+      ]
+    },
+    {
+      "name": "mut-nested-once-labelled",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "mut-nested-once-labelled.lmn"
+      ],
+      "codes": [
+        "E0214",
+        "E0214"
+      ]
+    },
+    {
+      "name": "as-key-fix",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "as-key-fix.lmn"
+      ],
+      "codes": [
+        "E0130"
+      ]
+    },
+    {
+      "name": "as-key-fix (fixed)",
+      "fix": "as-key-fix.lmn",
+      "codes_after": [
+        "E0130"
+      ]
+    },
+    {
+      "name": "as-key-fix (fixed)",
+      "fix": "as-key-fix.lmn",
+      "codes_after": []
+    },
+    {
+      "name": "as-key-fix (text)",
+      "run": [
+        "cat",
+        "as-key-fix.lmn"
+      ],
+      "stdout_has": [
+        "x: Int @key(\"k-1\"),",
+        "y: List[Int] @key(\"q\\\"t\"),"
+      ]
+    }
+  ]
+}

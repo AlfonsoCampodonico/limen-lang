@@ -1,0 +1,107 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "net-trusting-caps",
+      "run": [
+        "limen",
+        "caps",
+        "trusting.lmn"
+      ],
+      "exit": 0,
+      "stdout": "trust  Net\nmain   Root\n"
+    },
+    {
+      "name": "fn-field-caps",
+      "run": [
+        "limen",
+        "caps",
+        "fnfield.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "shout           pure itself, runs callbacks (via Handlers.on_get)"
+      ]
+    },
+    {
+      "name": "fn-field-caps-json",
+      "run": [
+        "limen",
+        "caps",
+        "fnfield.lmn",
+        "--json"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "\"callbacks_via\":\"Handlers.on_get\""
+      ]
+    },
+    {
+      "name": "observability-caps",
+      "run": [
+        "limen",
+        "caps",
+        "observed.lmn"
+      ],
+      "exit": 0,
+      "stdout": "count     pure itself, runs callbacks (via metrics.Counter.bump)\ntext      pure itself, runs callbacks (via metrics.Registry.add.collect)\ntimer     pure itself, runs callbacks (via metrics.Registry.add.collect)\nmeasured  Clock + callbacks\nlouder    pure itself, runs callbacks (via log.LevelVar.read)\nsay       Stdout (via log.Logger.sink.ToStdout), Stderr (via log.Logger.sink.ToStderr), Clock (via log.Logger.clock) + callbacks\nmain      Root\n"
+    },
+    {
+      "name": "caps-own",
+      "run": [
+        "limen",
+        "caps",
+        "capsown/main.lmn"
+      ],
+      "exit": 0,
+      "stdout": "util.twice  pure\nmain        Root\n"
+    },
+    {
+      "name": "caps-all",
+      "run": [
+        "limen",
+        "caps",
+        "--all",
+        "capsown/main.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "\njson.encode ",
+        "util.twice "
+      ],
+      "stdout_lacks": [
+        "$"
+      ]
+    },
+    {
+      "name": "caps-json-all",
+      "run": [
+        "sh",
+        "-c",
+        "limen caps capsown/main.lmn --json > a.json && limen caps capsown/main.lmn --all --json > b.json && cmp a.json b.json && cat a.json"
+      ],
+      "env": {},
+      "exit": 0,
+      "stdout_has": [
+        "\"name\":\"json.encode\""
+      ],
+      "stdout_lacks": [
+        "$"
+      ]
+    },
+    {
+      "name": "caps-usage",
+      "run": [
+        "limen",
+        "caps",
+        "capsown/main.lmn",
+        "--all",
+        "--all"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "limen: caps takes one FILE"
+      ]
+    }
+  ]
+}

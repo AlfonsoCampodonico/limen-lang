@@ -1,0 +1,212 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "cli-test-run",
+      "run": [
+        "limen",
+        "test",
+        "table-tests.lmn",
+        "--run",
+        "add (2"
+      ],
+      "exit": 1,
+      "stdout_has": [
+        "ok    add (2, 2, 4)",
+        "FAIL  add (2, 2, 5)\n      assertion failed: 4 != 5\n      --> table-tests.lmn:7:5\n2 tests, 1 failed"
+      ],
+      "stdout_lacks": [
+        "add (1, 2, 3)"
+      ]
+    },
+    {
+      "name": "cli-test-run-none",
+      "run": [
+        "limen",
+        "test",
+        "table-tests.lmn",
+        "--run",
+        "nothing like this"
+      ],
+      "exit": 0,
+      "stdout": "no tests match\n"
+    },
+    {
+      "name": "cli-test-json",
+      "run": [
+        "limen",
+        "test",
+        "table-tests.lmn",
+        "--json",
+        "--run",
+        "one name"
+      ],
+      "exit": 0,
+      "json": [
+        [
+          "tests.0.name",
+          "one name \"a\""
+        ],
+        [
+          "tests.1.name",
+          "one name \"bb\""
+        ],
+        [
+          "failed",
+          0
+        ]
+      ]
+    },
+    {
+      "name": "cli-test-json-fail",
+      "run": [
+        "limen",
+        "test",
+        "table-tests.lmn",
+        "--json",
+        "--run",
+        "add (2, 2, 5)"
+      ],
+      "exit": 1,
+      "json": [
+        [
+          "tests.0.ok",
+          false
+        ],
+        [
+          "tests.0.message",
+          "assertion failed: 4 != 5"
+        ],
+        [
+          "tests.0.where",
+          "table-tests.lmn:7:5"
+        ]
+      ]
+    },
+    {
+      "name": "cli-test-bench",
+      "run": [
+        "limen",
+        "test",
+        "table-tests.lmn",
+        "--bench-time",
+        "3x"
+      ],
+      "exit": 1,
+      "stdout_has": [
+        "ok    one name \"bb\"",
+        "\nbench sum                3 ",
+        "0 allocs/op\n",
+        "\nbench strings ",
+        "FAIL  boom",
+        "7 tests, 3 benches, 2 failed"
+      ]
+    },
+    {
+      "name": "cli-test-bench-fail",
+      "run": [
+        "limen",
+        "test",
+        "table-tests.lmn",
+        "--bench-time",
+        "2x",
+        "--json",
+        "--run",
+        "boom"
+      ],
+      "exit": 1,
+      "json": [
+        [
+          "benches.0.ok",
+          false
+        ]
+      ],
+      "stdout_has": [
+        "\"message\":\"index 3"
+      ]
+    },
+    {
+      "name": "cli-test-bench-time-bad",
+      "run": [
+        "limen",
+        "test",
+        "table-tests.lmn",
+        "--bench-time",
+        "fast"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "limen: --bench-time"
+      ]
+    },
+    {
+      "name": "cli-run-default-native",
+      "run": [
+        "limen",
+        "run",
+        "default-native.lmn"
+      ],
+      "exit": 0,
+      "stdout": "hi\n",
+      "stderr": ""
+    },
+    {
+      "name": "cli-run-interp-gone",
+      "run": [
+        "limen",
+        "run",
+        "--interp",
+        "default-native.lmn"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr": "limen: --interp is gone: run and test build native programs (with no C compiler, run interprets the program as `limen eval` does)\n"
+    },
+    {
+      "name": "cli-test-interp-gone",
+      "run": [
+        "limen",
+        "test",
+        "default-native.lmn",
+        "--interp"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr": "limen: --interp is gone: run and test build native programs (with no C compiler, run interprets the program as `limen eval` does)\n"
+    },
+    {
+      "name": "cli-test-coverage",
+      "run": [
+        "limen",
+        "test",
+        "coverage.lmn",
+        "--coverage"
+      ],
+      "exit": 1,
+      "stdout_has": [
+        "FAIL  fails\n      too big\n",
+        "coverage: 66% of 6 lines ran\n",
+        "coverage.lmn: 66% (4 of 6); not run: 3, 12\n"
+      ],
+      "stdout_lacks": [
+        "limen-coverage"
+      ]
+    },
+    {
+      "name": "cli-test-coverage-json",
+      "run": [
+        "limen",
+        "test",
+        "coverage.lmn",
+        "--coverage",
+        "--json"
+      ],
+      "exit": 1,
+      "stdout_has": [
+        "\"coverage\":[{\"file\":",
+        "\"lines\":6,\"ran\":4,\"missed\":[3,12]}]",
+        "\"message\":\"too big\""
+      ]
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+foreign "c" {
+    fn getpid() -> Int32
+    fn abs(n: Int32) -> Int32
+}
+
+foreign "m" {
+    fn cbrt(x: Float) -> Float
+}
+
+fn pid(c: Foreign) -> Int {
+    getpid(c).to_int()
+}
+
+fn both(c: Foreign) -> Float {
+    cbrt(c, 8.0) + pid(c).to_float()
+}
+
+fn raw(c: Foreign) -> Bytes {
+    c.copy(Handle { addr: 0 }, 0)
+}
+
+fn main(root: Root) {}

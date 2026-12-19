@@ -1,0 +1,8 @@
+use json
+use a
+use b
+
+fn main(root: Root) {
+    b.tell(root.stdout)
+    root.stdout.print(a.who() + " " + b.who() + " " + json.mine())
+}

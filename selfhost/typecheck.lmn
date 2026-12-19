@@ -231,6 +231,18 @@ pub fn check_program(items: List[ast.Item], files: List[diag.Source], next_id: I
 // (selfhost/phases.lmn): `name` is `check`, or `recheck` for the second
 // check of a program.
 pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str]) -> Checked {
+    checking(tm, name, items, files, next_id, methods, forwarders, outside, None)
+}
+
+// `check_program` for the language server while the user types: every
+// declaration, and the bodies of file `only` alone, which is all its
+// diagnostics, hovers and tokens need. What a body's checking adds to the
+// whole program (the other files' problems, `Checked.infos`) is left out.
+pub fn check_file(tm: Option[phases.Timer], items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], only: Int) -> Checked {
+    checking(tm, "check", items, files, next_id, methods, forwarders, outside, Some(only))
+}
+
+fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], only: Option[Int]) -> Checked {
     let t0 = phases.now(tm)
     let prelude_file = files.len()
     let methods_file = prelude_file + 1
@@ -308,8 +320,12 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
     // the bodies; the built-in methods written in Limen only when called,
     // with those they call
     let builtin = |f: Fn| f.decl.span.file == methods_file
+    let wanted = |f: Fn| match only {
+        Some(k) => f.decl.span.file == k,
+        None => true,
+    }
     for f in sigs {
-        if f.decl.foreign.is_none() && !builtin(f) {
+        if f.decl.foreign.is_none() && !builtin(f) && wanted(f) {
             check_one(cx, mut st, mut ds, f)
         }
     }
@@ -333,7 +349,8 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
     // bound, its parameters holding a function are functions, it only calls
     // them or passes them on to such a function, until nothing changes
     let mut cond: Map[Str, (List[Str], List[(Str, Int)])] = map()
-    for f in sigs {
+    // (what `infos` says, which a check of one file leaves out)
+    for f in if only.is_some() { [] } else { sigs } {
         let fns = f.decl.params.zip(f.sig.params).flat_map(|x| match st.subst.repr(x.1) {
             TFn(..) => [x.0.name],
             _ => [],
@@ -380,7 +397,8 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
             _ => [],
         }
     }
-    let mut more_libs = true
+    // (what `infos` says, which a check of one file leaves out)
+    let mut more_libs = only.is_none()
     while more_libs {
         more_libs = false
         for f in sigs {
@@ -393,9 +411,14 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
             }
         }
     }
-    let infos = reported.map(|f| fn_info(cx, st, f, cond.get(f.decl.name).map(|c| c.0) ?? [], libs.get(f.decl.name) ?? []))
+    let infos = if only.is_some() { [] } else { reported.map(|f| fn_info(cx, st, f, cond.get(f.decl.name).map(|c| c.0) ?? [], libs.get(f.decl.name) ?? [])) }
     let rw = st.rewrites
-    let done = Checked { items: loaded.map(|i| rewritten_item(rw, i)), diags: in_order(cx, st.diags), state: st, infos, cx, prelude: pre.map(|i| rewritten_item(rw, i)) }
+    // a check of one file rewrote only its bodies
+    let rewrite = |i: ast.Item| match only {
+        Some(k) if item_file(i) != k => i,
+        _ => rewritten_item(rw, i),
+    }
+    let done = Checked { items: loaded.map(rewrite), diags: in_order(cx, st.diags), state: st, infos, cx, prelude: pre.map(|i| rewritten_item(rw, i)) }
     let _ = phases.mark(tm, name + ": summary", t0)
     done
 }

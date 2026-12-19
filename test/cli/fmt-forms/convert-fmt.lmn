@@ -1,0 +1,5 @@
+struct Id { n: Int }
+
+// before
+@encode   @deprecated("x") // after
+pub fn f(x: Id) -> Int { 1 }

@@ -1,0 +1,11 @@
+foreign "c" {
+    fn abs(n: Int32) -> Int32
+}
+
+foreign "m" {
+    fn sqrt(x: Float) -> Float
+}
+
+fn main(root: Root) {
+    root.stdout.print("{abs(root.foreign, -2)} {sqrt(root.foreign, 9.0)} {root.foreign.allows("z")}")
+}

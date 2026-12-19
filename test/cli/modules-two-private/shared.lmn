@@ -1,0 +1,6 @@
+use one
+use two
+
+fn main(root: Root) {
+    root.stdout.print("{two.read(one.make())}")
+}

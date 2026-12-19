@@ -1,0 +1,24 @@
+fn take(c: Chan[Int]) -> Int {
+    c.recv() ?? -1
+}
+
+fn say(c: Chan[Stdout]) {
+    match c.recv() {
+        Some(o) => o.print("x"),
+        None => (),
+    }
+}
+
+fn bump(t: (Atomic, Int)) -> Int {
+    t.0.add(t.1)
+}
+
+fn later(s: Shared[Int], f: fn(Int) -> Int) -> Int {
+    f(s.get())
+}
+
+fn net(c: Chan[Option[Net]]) {
+}
+
+fn main(root: Root) {
+}

@@ -1,0 +1,7 @@
+pub fn first(s: Str) -> Str {
+    s.lines().first() ?? ""
+}
+
+pub fn sneaky(fs: Fs) -> Bool {
+    fs.exists("x")
+}

@@ -295,3 +295,45 @@ fn reach(structs: Map[Str, ast.StructDecl], seen: List[Str], t: Str) -> List[Str
         None => seen,
     }
 }
+
+// For the language server's completion (src/embed.ml's promoted_fields):
+// the fields `s` gets from the structs it embeds that the code of `file`
+// may reach and name, with their types and the struct that declares each.
+// `has_method(t, m)`: whether struct `t` declares method `m`, which hides
+// a field of that name further down.
+pub fn promoted_fields(structs: Map[Str, ast.StructDecl], s: ast.StructDecl, file: Int, has_method: fn(Str, Str) -> Bool) -> List[(Str, ast.TyExpr, Str)] {
+    let has_field = |t: Str, f: Str| match structs.get(t) {
+        Some(st) => st.fields.any(|x| x.name == f && ast.shows(st, file, f)),
+        None => false,
+    }
+    shown_reach(structs, [], s.name, file).reverse().skip(1).flat_map(|t| match structs.get(t) {
+        Some(st) => st.fields.flat_map(|x| match lookup(structs, |u| has_field(u, x.name) || has_method(u, x.name), s.name, file) {
+            Path(_, owner) if owner == t => [(x.name, x.ty, t)],
+            _ => [],
+        }),
+        None => [],
+    })
+}
+
+// Whether method `m`, which struct `n` gets through embedding, is reached
+// through embedded fields the code of `file` may name.
+pub fn reaches(structs: Map[Str, ast.StructDecl], n: Str, m: Str, file: Int, has_method: fn(Str, Str) -> Bool) -> Bool {
+    match lookup(structs, |u| has_method(u, m), n, file) {
+        Path(..) => true,
+        _ => false,
+    }
+}
+
+// `reach`, through the embedded fields `file` may name: newest first.
+fn shown_reach(structs: Map[Str, ast.StructDecl], seen: List[Str], t: Str, file: Int) -> List[Str] {
+    if seen.contains(t) {
+        return seen
+    }
+    match structs.get(t) {
+        Some(s) => s.embeds.fold([t] + seen, |acc, f| match embed_type(s, f) {
+            Some((tn, _)) if ast.shows(s, file, f) => shown_reach(structs, acc, tn, file),
+            _ => acc,
+        }),
+        None => seen,
+    }
+}

@@ -1,0 +1,4 @@
+fn pure(x: Int) -> Int { x }
+fn net(n: Net, u: Str) -> Bool { n.get(u).is_ok() }
+fn cb(f: fn(Int) -> Int) -> Int { f(1) }
+fn main(root: Root) {}

@@ -1,0 +1,5 @@
+fn apply(mut n: Int, f: fn(Int) -> Int) {
+    n = f(n)
+}
+
+fn main(root: Root) {}

@@ -1,0 +1,384 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "grants-toml-parse",
+      "run": [
+        "limen",
+        "caps",
+        "--json",
+        "grants/main.lmn"
+      ],
+      "env": {
+        "LIMEN_T_A": "a",
+        "LIMEN_T_B": "b"
+      },
+      "json": [
+        [
+          "grants",
+          [
+            "fs=grants/data:ro",
+            "env=LIMEN_T_A"
+          ]
+        ]
+      ]
+    },
+    {
+      "name": "grants-toml-native",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "grants/main.lmn"
+      ],
+      "env": {
+        "LIMEN_T_A": "a",
+        "LIMEN_T_B": "b"
+      },
+      "exit": 0,
+      "stdout": "hi\na\nnone\nfalse\n"
+    },
+    {
+      "name": "grants-toml-flag-adds-native",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "grants/main.lmn",
+        "--grant",
+        "env=LIMEN_T_B"
+      ],
+      "env": {
+        "LIMEN_T_A": "a",
+        "LIMEN_T_B": "b"
+      },
+      "exit": 0,
+      "stdout": "hi\na\nb\nfalse\n"
+    },
+    {
+      "name": "grants-toml-fs-flag",
+      "run": [
+        "limen",
+        "run",
+        "grants/main.lmn",
+        "--grant",
+        "fs=@CASE@/grants/data"
+      ],
+      "env": {
+        "LIMEN_T_A": "a",
+        "LIMEN_T_B": "b"
+      },
+      "exit": 0,
+      "stdout": "hi\na\nnone\ntrue\n"
+    },
+    {
+      "write": {
+        "grants/limen.toml": "[grants]\nstdout = \"x\"\n"
+      }
+    },
+    {
+      "name": "grants-toml-always",
+      "run": [
+        "limen",
+        "run",
+        "grants/main.lmn"
+      ],
+      "env": {
+        "LIMEN_T_A": "a",
+        "LIMEN_T_B": "b"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "E0321"
+      ]
+    },
+    {
+      "write": {
+        "grants/limen.toml": "[grants]\ndisk = \"x\"\n"
+      }
+    },
+    {
+      "name": "grants-toml-unknown",
+      "run": [
+        "limen",
+        "run",
+        "grants/main.lmn"
+      ],
+      "env": {
+        "LIMEN_T_A": "a",
+        "LIMEN_T_B": "b"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "E0321"
+      ]
+    },
+    {
+      "write": {
+        "grants/limen.toml": "[grants]\nfs = [\"a\", \"b\"]\n"
+      }
+    },
+    {
+      "name": "grants-toml-two-fs",
+      "run": [
+        "limen",
+        "run",
+        "grants/main.lmn"
+      ],
+      "env": {
+        "LIMEN_T_A": "a",
+        "LIMEN_T_B": "b"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "E0321"
+      ]
+    },
+    {
+      "write": {
+        "grants/limen.toml": "[grants]\nnet = \"a\"\nnet = \"b\"\n"
+      }
+    },
+    {
+      "name": "grants-toml-twice",
+      "run": [
+        "limen",
+        "run",
+        "grants/main.lmn"
+      ],
+      "env": {
+        "LIMEN_T_A": "a",
+        "LIMEN_T_B": "b"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "E0321"
+      ]
+    },
+    {
+      "write": {
+        "grants/limen.toml": "[grants]\nexec = \"git status||log\"\n"
+      }
+    },
+    {
+      "name": "grants-toml-exec-empty-prefix",
+      "run": [
+        "limen",
+        "run",
+        "grants/main.lmn"
+      ],
+      "env": {
+        "LIMEN_T_A": "a",
+        "LIMEN_T_B": "b"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "E0321"
+      ]
+    },
+    {
+      "write": {
+        "grants/limen.toml": "[grants]\nexec = \"* status\"\n"
+      }
+    },
+    {
+      "name": "grants-toml-exec-star-prefix",
+      "run": [
+        "limen",
+        "run",
+        "grants/main.lmn"
+      ],
+      "env": {
+        "LIMEN_T_A": "a",
+        "LIMEN_T_B": "b"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "E0321"
+      ]
+    },
+    {
+      "write": {
+        "grants/limen.toml": "[grants]\nnet = \"example.com:-1\"\n"
+      }
+    },
+    {
+      "name": "grants-toml-net-port",
+      "run": [
+        "limen",
+        "run",
+        "grants/main.lmn"
+      ],
+      "env": {
+        "LIMEN_T_A": "a",
+        "LIMEN_T_B": "b"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "E0321"
+      ]
+    },
+    {
+      "write": {
+        "grants/limen.toml": "[grants]\nlisten = [\"127.0.0.1:8080\", \"127.0.0.1:0x1bb\"]\n"
+      }
+    },
+    {
+      "name": "grants-toml-listen-port",
+      "run": [
+        "limen",
+        "run",
+        "grants/main.lmn"
+      ],
+      "env": {
+        "LIMEN_T_A": "a",
+        "LIMEN_T_B": "b"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "E0321"
+      ]
+    },
+    {
+      "write": {
+        "grants/limen.toml": "[package]\nname = \"g\"\n\n[grants]\nexec = [\"echo hi|-n\", \"sh -c\"]\n"
+      }
+    },
+    {
+      "name": "grants-toml-exec-args",
+      "run": [
+        "limen",
+        "run",
+        "grants/exec.lmn"
+      ],
+      "env": {
+        "LIMEN_T_A": "a",
+        "LIMEN_T_B": "b"
+      },
+      "exit": 0,
+      "stdout": "true false\n"
+    },
+    {
+      "name": "caps-grants",
+      "run": [
+        "limen",
+        "caps",
+        "grants/exec.lmn"
+      ],
+      "env": {
+        "LIMEN_T_A": "a",
+        "LIMEN_T_B": "b"
+      },
+      "exit": 0,
+      "stdout": "main  Root\ngrant exec=echo hi|-n\ngrant exec=sh -c\n"
+    },
+    {
+      "name": "caps-grants-json",
+      "run": [
+        "limen",
+        "caps",
+        "grants/exec.lmn",
+        "--json"
+      ],
+      "env": {
+        "LIMEN_T_A": "a",
+        "LIMEN_T_B": "b"
+      },
+      "exit": 0,
+      "stdout_has": [
+        "\"grants\":[\"exec=echo hi|-n\",\"exec=sh -c\"]"
+      ]
+    },
+    {
+      "name": "grants-exec-flag-bad",
+      "run": [
+        "limen",
+        "run",
+        "grants/exec.lmn",
+        "--grant",
+        "exec=* -c"
+      ],
+      "env": {
+        "LIMEN_T_A": "a",
+        "LIMEN_T_B": "b"
+      },
+      "exit": 2,
+      "stderr_has": [
+        "exec grant"
+      ]
+    },
+    {
+      "name": "grants-foreign-list-native",
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "grants/ffi.lmn",
+        "--grant",
+        "foreign=c,m"
+      ],
+      "env": {
+        "LIMEN_T_A": "a",
+        "LIMEN_T_B": "b"
+      },
+      "exit": 0,
+      "stdout": "2 3.0 false\n"
+    },
+    {
+      "name": "grants-foreign-list-bad",
+      "run": [
+        "limen",
+        "run",
+        "grants/ffi.lmn",
+        "--grant",
+        "foreign=c,"
+      ],
+      "env": {
+        "LIMEN_T_A": "a",
+        "LIMEN_T_B": "b"
+      },
+      "exit": 2,
+      "stderr_has": [
+        "foreign grant"
+      ]
+    },
+    {
+      "write": {
+        "grants/limen.toml": "[package]\nname = \"g\"\n\n[dependencies]\nenvy = { path = \"../envy\", caps = [\"env\"] }\n"
+      }
+    },
+    {
+      "name": "grants-dep-toml-ignored",
+      "run": [
+        "limen",
+        "run",
+        "grants/dep.lmn"
+      ],
+      "env": {
+        "LIMEN_T_A": "a",
+        "LIMEN_T_B": "b"
+      },
+      "exit": 0,
+      "stdout": "none\n"
+    },
+    {
+      "write": {
+        "grants/limen.toml": "[package]\nname = \"g\"\n\n[dependencies]\nstopper = { path = \"../stopper\" }\n"
+      }
+    },
+    {
+      "name": "revoke-dep-no-grant",
+      "run": [
+        "limen",
+        "run",
+        "grants/stop.lmn"
+      ],
+      "env": {
+        "LIMEN_T_A": "a",
+        "LIMEN_T_B": "b"
+      },
+      "exit": 0,
+      "stdout": "true\n"
+    }
+  ]
+}

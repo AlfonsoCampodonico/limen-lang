@@ -1,0 +1,2 @@
+struct A { x: Int }
+struct S { A, auth.User,   Box[Int], n: Int }

@@ -1,0 +1,14 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "run": [
+        "sh",
+        "-c",
+        "set -e; cd @TEST@/../selfhost; for f in $(grep -l '^test \"' *.lmn); do limen test \"$f\" > /dev/null || { echo \"FAILED: $f\"; limen test \"$f\" | grep -v '^ok ' ; exit 1; }; done; echo done"
+      ],
+      "exit": 0,
+      "stdout": "done\n"
+    }
+  ]
+}

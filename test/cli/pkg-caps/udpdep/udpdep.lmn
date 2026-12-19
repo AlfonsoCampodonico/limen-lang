@@ -1,0 +1,11 @@
+pub fn ask(c: UdpConn) -> Bool {
+    c.send(bytes([])).is_ok()
+}
+
+pub fn hear(l: UdpListener) -> Bool {
+    l.recv().is_ok()
+}
+
+pub fn answer(p: UdpPeer) -> Str {
+    p.address()
+}

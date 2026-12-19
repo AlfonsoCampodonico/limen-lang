@@ -1,0 +1,27 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "every code the compiler gives is explained",
+      "run": [
+        "sh",
+        "-c",
+        "cd @TEST@/.. && for c in $(grep -ohE '\"[EWL][0-9]{4}\"' selfhost/*.lmn src/std/*.lmn | tr -d '\"' | sort -u | grep -v E0000); do limen explain $c > /dev/null 2>&1 || echo \"no explanation: $c\"; done"
+      ],
+      "exit": 0,
+      "stdout": ""
+    },
+    {
+      "name": "an unknown code",
+      "run": [
+        "limen",
+        "explain",
+        "E9999"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "unknown error code E9999"
+      ]
+    }
+  ]
+}

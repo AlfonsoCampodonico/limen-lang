@@ -17074,6 +17074,34 @@ fn main(root: Root) -> Result[(), IoError] {
     root.stdout.print("{root.stdin.read_line()}")
 }
 |} "[\"a\\nbc\\n\", \"true\"]\nNone\n";
+  (* read(n): exactly n bytes across writes, mixed with read_line as the
+     language server's framing does (a header, a blank line, a body), then
+     fewer at the end of input, and nothing after it or for n <= 0 *)
+  out "stdin-read" ~feed:"printf 'Content-Length: 7\r\n\r\n{\"a\"'; sleep 0.2; printf ':1}tail'" {|fn main(root: Root) {
+    let input = root.stdin
+    let header = input.read_line() ?? ""
+    let blank = input.read_line() ?? "?"
+    let n = header.slice(16, header.len()).parse_int() ?? 0
+    let body = input.read(n)
+    root.stdout.print("{header} [{blank}] {body.len()} {body.to_str()}")
+    root.stdout.print("{input.read(0).len()} {input.read(-1).len()}")
+    root.stdout.print("{input.read(100).to_str()} {input.read(5).len()} {input.read_line()}")
+}
+|} "Content-Length: 7 [] 7 {\"a\":1}\n0 0\ntail 0 None\n";
+  (* ready(): whether a read would not wait, as the language server asks
+     before it reads the edits already sent: yes with a line buffered, no
+     while the writer sleeps, yes at the end of input *)
+  out "stdin-ready" ~feed:"printf 'a\nc\n'; sleep 0.3; printf 'b\n'" {|fn main(root: Root) {
+    let input = root.stdin
+    let a = input.read_line() ?? "?"
+    let buffered = input.ready()
+    let c = input.read_line() ?? "?"
+    let waiting = input.ready()
+    let b = input.read_line() ?? "?"
+    let end = input.read_line()
+    root.stdout.print("{a} {buffered} {c} {waiting} {b} {end} {input.ready()}")
+}
+|} "a true c false b None true\n";
   (* a reader waiting for input is cancelled; the next read still gets the line *)
   out "stdin-cancel" ~feed:"sleep 0.6; echo late" {|fn main(root: Root) {
     let stdin = root.stdin

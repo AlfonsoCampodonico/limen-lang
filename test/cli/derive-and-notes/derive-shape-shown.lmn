@@ -1,0 +1,20 @@
+use shape
+
+@derive(shape)
+pub struct User {
+    pub name: Str,
+    pub age: Option[Int] @key("years"),
+}
+
+@derive(shape)
+struct Box[T] {
+    item: T,
+}
+
+@derive(shape)
+enum Pet {
+    Cat,
+    Dog(Str, Box[User]),
+}
+
+fn main(root: Root) {}

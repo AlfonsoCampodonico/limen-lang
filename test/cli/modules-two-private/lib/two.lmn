@@ -1,0 +1,5 @@
+use util
+
+pub fn read(t: util.T) -> Int {
+    t.n
+}

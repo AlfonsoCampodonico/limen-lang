@@ -1,0 +1,6 @@
+[package]
+name = "g"
+
+[grants]
+fs = "data:ro"   # read-only
+env = ["LIMEN_T_A"]

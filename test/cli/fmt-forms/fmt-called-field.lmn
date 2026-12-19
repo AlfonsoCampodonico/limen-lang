@@ -1,0 +1,12 @@
+struct H {
+    on_get: fn(Str) -> Str,
+}
+
+fn main(h: H, xs: List[H]) {
+    let a = (h.on_get)("/")
+    let b = (xs[0].on_get)("/")
+    let c = (a.b.c)(1)
+    let d = f(1)
+    let e = (|x| x)(1)
+    let g = f(1)(2)
+}

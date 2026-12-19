@@ -69,7 +69,7 @@ fn is_attr_line(l: Str) -> Bool {
 
 // The doc comment directly above the line holding offset `off`; an
 // attribute on its own line, `@deprecated("...")`, may stand between them.
-fn doc_above(text: Str, bs: List[Int], off: Int) -> Str {
+pub fn doc_above(text: Str, bs: List[Int], off: Int) -> Str {
     let mut acc: List[Str] = []
     let mut ls = line_start(bs, off)
     while ls > 0 {
@@ -133,7 +133,7 @@ fn param_sig(text: Str, p: ast.Param) -> Str {
     m + p.name + ": " + slice(text, p.ty.span) + d
 }
 
-fn fn_sig(text: Str, d: ast.FnDecl) -> Str {
+pub fn fn_sig(text: Str, d: ast.FnDecl) -> Str {
     let mut ps = d.params.map(|p| param_sig(text, p))
     match d.foreign {
         // a variadic foreign function's `...`

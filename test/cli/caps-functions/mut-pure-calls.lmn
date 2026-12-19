@@ -1,0 +1,5 @@
+fn run(mut f: fn() -> Int, g: fn() -> Int) -> Int {
+    f() + g()
+}
+
+fn main(root: Root) {}

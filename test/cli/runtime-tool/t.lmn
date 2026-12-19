@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let e = |n: Str| root.env.get(n) ?? "-"
+    root.stdout.print("{root.args()} {root.fs.exists(e("PWD").slice(1, e("PWD").len()) + "/t.lmn")} {e("GIT_TERMINAL_PROMPT")} {e("LIMEN_BIN").ends_with("/t")}")
+}

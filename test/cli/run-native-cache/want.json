@@ -1,0 +1,97 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "runcached.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/run-cache"
+      },
+      "exit": 0,
+      "stdout": "kept\n"
+    },
+    {
+      "name": "inode",
+      "run": [
+        "sh",
+        "-c",
+        "ls -i run-cache/*.run/program | cut -d' ' -f1 > ino1"
+      ]
+    },
+    {
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "runcached.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/run-cache"
+      },
+      "exit": 0,
+      "stdout": "kept\n"
+    },
+    {
+      "name": "the same file runs again",
+      "run": [
+        "sh",
+        "-c",
+        "ls -i run-cache/*.run/program | cut -d' ' -f1 | cmp - ino1 && ls run-cache | grep '[.]run$' | wc -l | tr -d ' '"
+      ],
+      "stdout": "1\n"
+    },
+    {
+      "write": {
+        "runcached.lmn": "fn main(root: Root) {\n    root.stdout.print(\"changed\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "runcached.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/run-cache"
+      },
+      "exit": 0,
+      "stdout": "changed\n"
+    },
+    {
+      "name": "a directory of its own",
+      "run": [
+        "sh",
+        "-c",
+        "ls run-cache | grep '[.]run$' | wc -l | tr -d ' '"
+      ],
+      "stdout": "2\n"
+    },
+    {
+      "run": [
+        "limen",
+        "run",
+        "--native",
+        "runcached.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "off"
+      },
+      "exit": 0,
+      "stdout": "changed\n"
+    },
+    {
+      "name": "off keeps nothing",
+      "run": [
+        "sh",
+        "-c",
+        "ls run-cache | grep '[.]run$' | wc -l | tr -d ' '"
+      ],
+      "stdout": "2\n"
+    }
+  ]
+}

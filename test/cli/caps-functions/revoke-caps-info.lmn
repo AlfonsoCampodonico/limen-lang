@@ -1,0 +1,9 @@
+fn stop(r: Revoker) {
+    r.revoke()
+}
+
+fn split(fs: Fs) -> (Fs, Revoker) {
+    fs.revocable()
+}
+
+fn main(root: Root) {}

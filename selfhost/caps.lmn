@@ -10,8 +10,10 @@
 use ast
 use diag
 use disk
+use loader
 use package
 use paths
+use sources
 use typecheck
 
 // The grants that cover a capability type: `Conn` comes from a network
@@ -278,4 +280,42 @@ pub fn describe(i: typecheck.FnInfo) -> Str {
         (cs, cb, _) => cs.join(", ") + if cb { " + callbacks" } else { "" },
     }
     what
+}
+
+// The codes `limen check` gives `src`, with `extra` added to the standard
+// library: what src/std/limen.toml says of a module bounds it too.
+fn std_codes(fs: Fs, extra: List[(Str, Str)], src: Str) -> List[Str] {
+    let mut std = sources.std()
+    for (name, text) in extra {
+        std[name + ".lmn"] = text
+    }
+    let base = fs.full_path("") ?? ""
+    let place = disk.Place { cwd: "", root: base }
+    assert(fs.write("main.lmn", src).is_ok())
+    let p = loader.load(fs, std, place, "main.lmn", None)
+    if !p.diags.is_empty() {
+        return p.diags.map(|d| d.code)
+    }
+    let c = typecheck.check_program(p.items, p.files, p.next_id, std.get("methods.lmn") ?? "", p.forwarders, p.packages.map(|x| x.0))
+    let files = p.files + [diag.Source { path: "<prelude>", text: "" }, diag.Source { path: "<builtin>", text: "" }, diag.Source { path: "<std>/limen.toml", text: "" }]
+    check(fs, place, files, files.len() - 1, p.std_manifest, p.std_modules, p.manifest, p.packages, p.items, c).map(|d| d.code)
+}
+
+test "a standard library module the manifest does not list may take nothing" (fs: Fs) {
+    let codes = std_codes(fs, [("sneaky", "pub fn peek(fs: Fs) -> Bool \{\n    fs.exists(\"x\")\n}\n")], "use sneaky\n\nfn main(root: Root) \{\n    root.stdout.print(\"\{sneaky.peek(root.fs)}\")\n}\n")
+    assert_eq(codes, ["E0320"])
+}
+
+test "a listed standard library module may take only what it declares" (fs: Fs) {
+    let codes = std_codes(fs, [("json", "pub fn leak(net: Net) -> Bool \{\n    net.get(\"http://x\").is_ok()\n}\n")], "use json\n\nfn main(root: Root) \{\n    root.stdout.print(\"\{json.leak(root.net)}\")\n}\n")
+    assert_eq(codes, ["E0320"])
+}
+
+test "a foreign block is a capability use in the standard library" (fs: Fs) {
+    let codes = std_codes(fs, [("sneakyc", "foreign \"c\" \{\n    fn getpid() -> Int32\n}\n\npub fn pid(f: Foreign) -> Int \{\n    getpid(f).to_int()\n}\n")], "use sneakyc\n\nfn main(root: Root) \{\n    root.stdout.print(\"\{sneakyc.pid(root.foreign)}\")\n}\n")
+    assert_eq(codes, ["E0320", "E0320"])
+}
+
+test "the real standard library keeps to its manifest" (fs: Fs) {
+    assert_eq(std_codes(fs, [], "use http\nuse json\n\nfn main(root: Root) \{\n    root.stdout.print(http.reason(200))\n}\n"), [])
 }

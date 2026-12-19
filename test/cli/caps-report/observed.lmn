@@ -1,0 +1,38 @@
+use http
+use log
+use metrics
+
+fn count(c: metrics.Counter) {
+    c.inc()
+}
+
+fn text(reg: metrics.Registry) -> Str {
+    reg.render()
+}
+
+fn timer(reg: metrics.Registry) -> metrics.Histogram {
+    reg.histogram("job_duration_seconds", "", metrics.default_buckets())
+}
+
+fn measured(reg: metrics.Registry, clock: Clock, routes: List[http.Route]) -> List[http.Route] {
+    reg.instrument(clock, routes)
+}
+
+fn louder(v: log.LevelVar) {
+    v.set(log.Debug)
+}
+
+fn say(l: log.Logger) {
+    l.int("n", 1).info("x")
+}
+
+fn main(root: Root) {
+    let reg = metrics.registry()
+    count(reg.counter("jobs_total", ""))
+    timer(reg).observe(1.0)
+    let v = log.level_var(log.Info)
+    louder(v)
+    say(log.to_stdout(root.stdout).level_from(v))
+    root.stdout.write(text(reg))
+    let _ = measured(reg, root.clock, [])
+}
