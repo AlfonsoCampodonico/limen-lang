@@ -329,9 +329,10 @@ compare_run_cmd() {
     (cd "$1" && LIMEN_CACHE="$out/cache-g" routed run "$2" --seed 1 -- a b) < /dev/null > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
     # a program that does not link names the objects the C compiler made,
     # and on Linux the temporary files and the piece it failed in, whose
-    # directory is each build's own
+    # directory is each build's own, or a unit's object in each one's cache
+    # (named by its key, which on macOS is not the same for both compilers)
     for f in want want.err got got.err; do
-      sed -E -e 's/piece[0-9]+-[0-9a-f]+\.o/piece.o/g' -e 's|/tmp/cc[A-Za-z0-9]+\.o|/tmp/cc.o|g' -e 's|limen-build[0-9a-f]+|limen-build|g' -e 's|[^ :]*/(piece[0-9]+\.c)|\1|g' "$out/$f" > "$out/$f.t" && mv "$out/$f.t" "$out/$f"
+      sed -E -e 's|/cache-[wg]/|/cache/|g' -e 's/[0-9a-f]{32}\.o/unit.o/g' -e 's|[^ :]*/limen-units[0-9a-f]+/|units/|g' -e 's|[^ :]*\.units-[0-9A-Za-z-]+/|units/|g' -e 's/piece[0-9]+-[0-9a-f]+\.o/piece.o/g' -e 's|/tmp/cc[A-Za-z0-9]+\.o|/tmp/cc.o|g' -e 's|limen-build[0-9a-f]+|limen-build|g' -e 's|[^ :]*/(piece[0-9]+\.c)|\1|g' "$out/$f" > "$out/$f.t" && mv "$out/$f.t" "$out/$f"
     done
     same "$1/$2 (run, $time time)" || ok=1
   done
@@ -681,7 +682,8 @@ chmod a-w "$out/lint/result.lmn"
   # check --strict: the checker's warnings and the lints fail the check
   for args in "--strict clean.lmn" "--strict result.lmn" "--strict --json caps.lmn" "--strict error.lmn" "--strict contract.lmn" "--strict clean.lmn result.lmn" "--zz --strict clean.lmn"; do
     echo "\$ limen check $args"
-    (routed check $args 2>&1; echo "exit $?") | sed -n '/^usage:/q;p'
+    # `&& ||`: under `set -e`, dash leaves the subshell at a failing command
+    (routed check $args 2>&1 && echo "exit 0" || echo "exit $?") | sed -n '/^usage:/q;p'
   done
   echo "\$ limen check --strict clean.lmn (LIMEN_COMPILER=ocaml)"
   "$limen_abs" check --strict clean.lmn 2>&1 | sed -n '/^usage:/q;p'

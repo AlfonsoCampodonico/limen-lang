@@ -1,0 +1,28 @@
+use shape
+
+interface Named {
+    fn name(self) -> Str
+    fn greeting(self) -> Str {
+        "hello {self.name()}"
+    }
+}
+
+@derive(shape)
+struct Row {
+    name: Str @key("full-name") @tag("table.width=20"),
+    pub secret: Str @tag("table.skip", "audit") @deprecated("gone"),
+    age: Int,
+}
+
+fn first_pair(xs: List[Int]) -> Int {
+    let mut found = 0
+    outer: for a in xs {
+        inner: while true {
+            if a > 3 { break outer }
+            if a < 0 { continue outer }
+            break inner
+        }
+        found = a
+    }
+    found
+}

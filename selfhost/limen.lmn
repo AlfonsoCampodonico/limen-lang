@@ -715,7 +715,9 @@ fn check_project(cx: Ctx, file: Option[Str], json: Bool, strict: Bool) -> Int {
             cx.out.print(l)
         }
     } else {
-        let said = if errors == 0 { count(warnings, "warning") } else { count(errors, "error") + (if warnings > 0 { ", " + count(warnings, "warning") } else { "" }) }
+        let said = if errors == 0 { count(warnings, "warning") } else {
+            count(errors, "error") + (if warnings > 0 { ", " + count(warnings, "warning") } else { "" })
+        }
         cx.err.print(said + " in {bad} of {count(files.len(), "file")}" + (if strict && warnings > 0 { " (--strict fails on warnings and lints)" } else { "" }))
     }
     if bad == 0 { 0 } else { 1 }

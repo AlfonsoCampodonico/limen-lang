@@ -46,7 +46,7 @@ jobs:
             ocaml: "5.5"
     runs-on: ${{ matrix.os }}
     # each step has its own limit, so a hang fails in minutes; this is the sum
-    timeout-minutes: 180
+    timeout-minutes: 200
     steps:
       - uses: actions/checkout@v7
 
@@ -97,8 +97,10 @@ jobs:
         timeout-minutes: 25
         run: opam exec -- bash grammar/check-suite.sh
 
+      # about 30 minutes on Linux, longer on macOS: each corpus program is
+      # interpreted, then built optimised to compare with
       - name: Self-hosted compiler check
-        timeout-minutes: 30
+        timeout-minutes: 50
         run: DUNE_ROOT=$PWD LIMEN_BOOK=none opam exec -- sh selfhost/check.sh
 
       - name: Bootstrap
