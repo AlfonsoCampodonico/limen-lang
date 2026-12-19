@@ -1,0 +1,6 @@
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("before")
+    let r = root.exec.replace("sh", ["-c", "echo after $0 $1", "a b", "c"])
+    out.print("not here {r}")
+}
