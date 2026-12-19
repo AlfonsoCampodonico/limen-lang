@@ -1,0 +1,4 @@
+pub struct S { pub a: Int, @key("b") pub b: Str,
+ c: Int // c
+, .. }
+pub enum E { A, B(Int), .. }

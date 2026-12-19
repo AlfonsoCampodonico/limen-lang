@@ -1,0 +1,74 @@
+fn my_map(xs: List[Int], f: fn(Int) -> Int) -> List[Int] {
+    let mut out: List[Int] = []
+    for x in xs {
+        out.push(f(x))
+    }
+    out
+}
+
+fn twice(xs: List[Int], g: fn(Int) -> Int) -> List[Int] {
+    my_map(my_map(xs, g), g)
+}
+
+fn both(f: fn(Int) -> Int, g: fn(Int) -> Int, h: fn() -> Int) -> Int {
+    f(1) + g(2) + h()
+}
+
+fn rec(n: Int, f: fn(Int) -> Int) -> Int {
+    if n == 0 { f(0) } else { rec(n - 1, f) }
+}
+
+fn keeps(f: fn(Int) -> Int) -> List[fn(Int) -> Int] {
+    [f]
+}
+
+fn passes_bad(f: fn(Int) -> Int) -> List[fn(Int) -> Int] {
+    keeps(f)
+}
+
+fn captures(xs: List[Int], f: fn(Int) -> Int) -> List[Int] {
+    xs.map(|x| f(x))
+}
+
+fn returns(f: fn(Int) -> Int) -> fn(Int) -> Int {
+    f
+}
+
+fn sends(f: fn() -> Int) -> Int {
+    let c: Chan[Int] = channel(1)
+    c.send(f())
+    let fs: Chan[fn() -> Int] = channel(1)
+    fs.send(f)
+    0
+}
+
+fn tasks(f: fn() -> Int) -> List[Int] {
+    group g {
+        g.go(f)
+    }
+}
+
+fn printer(out: Stdout, f: fn(Int) -> Int) {
+    out.print("{f(1)}")
+}
+
+fn double(x: Int) -> Int {
+    x * 2
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut seen = 0
+    for i in 0..<3 {
+        // pure arguments: made once, kept across the loop
+        let a = my_map([1, 2, 3], |x| x * 2)
+        let b = twice([1, 2], double)
+        // an argument that prints: made every time
+        let c = my_map([i], |x| {
+            out.print("call {x}")
+            x
+        })
+        seen = seen + a.len() + b.len() + c.len()
+    }
+    out.print("{seen} {my_map([1], |x| x + 1)} {twice([1], double)} {both(|x| x, |x| x, || 3)} {rec(2, |x| x + 5)}")
+}

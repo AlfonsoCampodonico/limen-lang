@@ -1,0 +1,4 @@
+struct S {
+    current_context: Str   as   "current-context",
+    b: Int as "a}b" // after
+    c: Int as "q\"t", d: Int }

@@ -1,0 +1,14 @@
+struct Quiet {
+    n: Int,
+}
+
+fn a() -> Result[Int, Quiet] {
+    Ok(1)
+}
+
+fn b() -> Result[Int, Str] {
+    let x = a()?
+    Ok(x)
+}
+
+fn main() {}

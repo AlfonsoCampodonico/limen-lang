@@ -1,0 +1,6 @@
+fn f(fs: Fs) -> Result[Str, IoError] {
+    let t = fs.read("a")? "reading"
+    Ok(t)
+}
+
+fn main() {}

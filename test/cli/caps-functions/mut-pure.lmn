@@ -1,0 +1,42 @@
+struct P {
+    x: Int,
+    y: Int,
+}
+
+fn two(mut a: Int, mut b: Int) {}
+
+fn put(mut a: Int, b: Int) {}
+
+fn put2(mut a: Int, b: Int) -> Int {
+    0
+}
+
+fn pt(mut p: P, mut v: Int) {}
+
+fn next(mut n: Int) -> Int {
+    n
+}
+
+fn take(mut xs: List[Int]) -> Int {
+    0
+}
+
+fn both(mut xs: List[Int], ys: List[Int]) -> Int {
+    0
+}
+
+struct Buf {
+    items: List[Int],
+}
+
+fn grab(mut self: Buf, mut more: List[Int]) {}
+
+fn bump(mut n: Int) {
+    n = n + 1
+}
+
+fn swap_cb(mut f: fn() -> Int) {
+    f = || 1
+}
+
+fn main(root: Root) {}

@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let x = "4".parse_int().unwrap_or(0).to_str() + "!"
+    let y = "4".parse_int().unwrap_or(1 + 2) * 2
+}

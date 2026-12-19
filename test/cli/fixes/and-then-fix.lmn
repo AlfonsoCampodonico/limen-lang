@@ -1,0 +1,6 @@
+fn main(root: Root) {
+    let r: Result[Int, Str] = Ok(1)
+    let o = Some(2)
+    let a = r.and_then(|x| Ok(x + 1))
+    let b = o.and_then(|x| Some(x))
+}

@@ -23,7 +23,8 @@ a directory of files and a list of steps, each one of:
    "stdout_lacks", "stderr_has", "stderr_lacks" (lists of substrings),
    "codes" (the codes of the `--json` diagnostics on stdout, in order),
    "diags_say" (substrings, each in some diagnostic's message or notes),
-   "json" (a list of [PATH, VALUE], PATH dotted, with list indexes)}
+   "json" (a list of [PATH, VALUE], PATH dotted, with list indexes,
+   or `FIELD=TEXT` for the item of a list whose FIELD is TEXT)}
   {"write": {PATH: TEXT, ...}}   {"remove": [PATH, ...]}
   {"fix": FILE, "cwd": DIR, "codes_after": [...]}   apply the fixes
       `limen check --json FILE` offers, then check again
@@ -278,7 +279,11 @@ class Runner:
 
 def json_at(v, path):
     for k in path.split(".") if path else []:
-        if isinstance(v, list):
+        if isinstance(v, list) and "=" in k:
+            # `name=main`: the item whose `name` is "main"
+            f, want = k.split("=", 1)
+            v = next(x for x in v if str(x.get(f)) == want)
+        elif isinstance(v, list):
             v = v[int(k)]
         else:
             v = v[k]
@@ -358,7 +363,7 @@ def steps_of(runner, case, want):
             for path, value in st["json"]:
                 try:
                     got = json_at(j, path)
-                except (KeyError, IndexError, ValueError, TypeError):
+                except (KeyError, IndexError, ValueError, TypeError, StopIteration):
                     bad("no %s in the JSON" % path)
                     continue
                 if got != value:

@@ -1,0 +1,23 @@
+fn f(t: (Int, Int), xs: List[Int], o: Option[Int]) -> Int {
+    let mut a = 0
+    let mut b = 0
+    (a, b) = t
+    ((a, _), b) = ((1, 2), 3)
+    let ys = xs + [a] + []
+    let k = "a/b".last_index_of("/") ?? 0
+    match o {
+        Some(1 | 2) | None => 0,
+        Some(_) => 1,
+    }
+    match t {
+        (1, ..) => 1,
+        (.., 2) => 2,
+        (..) => 3,
+    }
+    match ys {
+        [] => k,
+        [x] => x,
+        [first, .., last] => first + last,
+        [..rest] => rest.len(),
+    }
+}
