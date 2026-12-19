@@ -4663,6 +4663,19 @@ W_RT WStr *Cap_stdin_line(bool *ok) {
     if (w_in_fill() == -2) { w_in_release(); w_cancel_unwind(); }
   }
 }
+/* The next n bytes of input, or what is left at its end; nothing when n is
+   0 or less. */
+W_RT WStr *Cap_stdin_read(int64_t n) {
+  w_out_unhold();
+  if (n <= 0) return Str_from("", 0);
+  w_in_acquire();
+  while (w_in_len < n && !w_in_eof) if (w_in_fill() == -2) { w_in_release(); w_cancel_unwind(); }
+  int64_t k = w_in_len < n ? w_in_len : n;
+  WStr *s = Str_from(w_in_buf ? w_in_buf : "", k);
+  w_in_consume(k);
+  w_in_release();
+  return s;
+}
 W_RT WStr *Cap_stdin_all(void) {
   w_out_unhold();
   w_in_acquire();

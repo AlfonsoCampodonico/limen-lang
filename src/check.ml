@@ -1258,7 +1258,7 @@ let build_methods (t : ty) : (string * (unit -> ty list * ty)) list =
   | TCap (Stdout | Stderr) -> [ m "print" [ TStr ] TUnit; m "write" [ TStr ] TUnit ]
   | TCap Clock -> [ m "now_ms" [] TInt; m "now_ns" [] TInt; m "sleep" [ TInt ] TUnit; m "zone_name" [] TStr; m "zone_data" [ TStr ] (res TBytes io_err) ]
   | TCap Rand -> [ m "int" [ TInt; TInt ] TInt; m "float" [] TFloat; m "bytes" [ TInt ] TBytes ]
-  | TCap Stdin -> [ m "read_line" [] (opt TStr); m "read_all" [] TStr ]
+  | TCap Stdin -> [ m "read_line" [] (opt TStr); m "read_all" [] TStr; m "read" [ TInt ] TBytes ]
   | TCap Env -> [ m "get" [ TStr ] (opt TStr); revocable Env ]
   | TCap Exec ->
     [ m "run" [ TStr; TList TStr ] (res (TNamed ("ProcessOutput", [])) io_err); m "replace" [ TStr; TList TStr ] (res TUnit io_err);

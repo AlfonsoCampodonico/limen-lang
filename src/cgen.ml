@@ -1368,6 +1368,7 @@ let rhs_into c (out : Buffer.t) ind dst t (rhs : I.rhs) =
       line (sprintf "  %s = ok_ ? %s : %s;" dst (mk_enum c t 0 [ "s_" ]) (mk_enum c t 1 []));
       line "}"
     | "cap_read_all", TCap Stdin -> set "Cap_stdin_all()"
+    | "cap_read", TCap Stdin -> set (sprintf "Cap_stdin_read(%s)" (arg 1))
     | "cap_get", TCap Env ->
       line "{";
       line "  bool ok_;";

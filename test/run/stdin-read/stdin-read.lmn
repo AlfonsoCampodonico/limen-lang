@@ -1,0 +1,10 @@
+fn main(root: Root) {
+    let input = root.stdin
+    let header = input.read_line() ?? ""
+    let blank = input.read_line() ?? "?"
+    let n = header.slice(16, header.len()).parse_int() ?? 0
+    let body = input.read(n)
+    root.stdout.print("{header} [{blank}] {body.len()} {body.to_str()}")
+    root.stdout.print("{input.read(0).len()} {input.read(-1).len()}")
+    root.stdout.print("{input.read(100).to_str()} {input.read(5).len()} {input.read_line()}")
+}

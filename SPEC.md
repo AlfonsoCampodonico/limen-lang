@@ -1908,6 +1908,7 @@ fn main(root: Root) {
 | `Rand` | `bytes(n)` | `Bytes`: `n` random bytes, for keys, tokens and UUIDs; a negative `n` panics |
 | `Stdin` | `read_line()` | `Option[Str]`, without the newline (or `\r\n`); `None` at the end of input. Waiting for input parks the task; one task reads at a time, so tasks reading together each get whole lines |
 | `Stdin` | `read_all()` | `Str`, the rest of the input |
+| `Stdin` | `read(n)` | `Bytes`: the next `n` bytes of input, fewer only at its end (empty there, and when `n` is 0 or less). It waits as `read_line()` does, and shares its buffer, so the two can be mixed: a header line, then a body of a given length |
 | `Signals` | `stop_requested()` | `Chan[()]`, which closes at the first SIGTERM or SIGINT (section 10) |
 | `Signals` | `on(name: Str)` | `Chan[()]`, which gets a `()` at each SIGHUP, SIGUSR1 or SIGUSR2 named (section 10) |
 | `Env` | `get(name)` | `Option[Str]`; `None` if unset or not granted |
