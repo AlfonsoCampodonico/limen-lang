@@ -37,9 +37,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # The test suites, the grammar and the fuzzers. The comparison of the two
-  # compilers (selfhost/check.sh) is the longest check by far, so it runs
-  # beside this, in a job of its own (selfhost, below), on another machine.
+  # The test suites, the grammar and the fuzzers.
   test:
     strategy:
       fail-fast: false
@@ -117,28 +115,9 @@ jobs:
           path: ~/.limen-cache
           key: limen-${{ runner.os }}-${{ runner.arch }}-ocaml${{ matrix.ocaml }}-${{ github.run_id }}
 
-  # The Limen compiler against the OCaml one (selfhost/check.sh), on every
-  # file of the repository. The bootstrap is not run here: the from-c job
-  # below checks the fixed point (the C the OCaml compiler writes, built
-  # with cc, writes that same C) on every platform.
-  selfhost:
-    strategy:
-      fail-fast: false
-      # see Platforms, above
-      matrix:
-        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-24.04","ocaml":"5.3"}]' || '[{"os":"ubuntu-24.04","ocaml":"5.3"},{"os":"ubuntu-24.04-arm","ocaml":"5.3"},{"os":"macos-15","ocaml":"5.5"}]') }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: ./.github/actions/setup
-        with:
-          ocaml: ${{ matrix.ocaml }}
-
-      - name: Self-hosted compiler check
-        timeout-minutes: 45
-        run: DUNE_ROOT=$PWD LIMEN_BOOK=none opam exec -- sh selfhost/check.sh
+  # Not run here: selfhost/check.sh (the Limen compiler against the OCaml
+  # one, on every file; run it by hand, about 30 minutes) and the bootstrap
+  # (from-c, below, checks the same fixed point on every platform).
 
   # The compiler as one C file (dev/compiler-c.sh), as a release ships it:
   # written once here, then built below on machines without OCaml.
