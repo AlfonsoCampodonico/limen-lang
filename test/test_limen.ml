@@ -28,6 +28,8 @@ let grammar_superset =
     "pattern-two-rests"; "pattern-tuple-named-rest"; "pattern-variant-named-rest"; "pattern-list-two-rests";
     (* a grammar does not count the names of a `@derive` *)
     "derive-name-twice";
+    (* nor a field's `@tag`s, or compare their words *)
+    "attr-tag-given-twice"; "attr-tag-twice";
     (* a grammar cannot compare a multi-line string's lines with its closing line *)
     "multiline-string-less-indented"; "multiline-string-less-says"; "multiline-string-join-last" ]
 
