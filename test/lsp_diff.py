@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compare two language servers over stdio: the OCaml one (`limen-lsp lsp`)
-and the one written in Limen (`limen lsp` with LIMEN_LSP=limen). Each opens
+and the one written in Limen (`limen lsp` of the compiler written in Limen). Each opens
 the same documents and is asked the same things: hover, definition,
 references and prepareRename at every identifier, completion after every
 dot and in every call, symbols, semantic tokens and quick fixes. Every
@@ -59,9 +59,10 @@ class Server:
 base = dict(os.environ)
 base.pop("LIMEN_BIN", None)
 ocaml = Server(ocaml_exe, dict(base, LIMEN_COMPILER="ocaml"))
-limen = Server(limen_exe, dict(base, LIMEN_LSP="limen"))
+limen = Server(limen_exe, base)
 failures = []
 checked = [0]
+shown_ocaml, shown_limen = {}, {}
 
 
 def strip_ids(msgs):
@@ -73,18 +74,20 @@ def strip_ids(msgs):
     return msgs
 
 
-def normal(method, msgs):
+def normal(method, msgs, shown):
     # lints: the OCaml server has them from a `limen lint` it runs, which
     # it is not given here
-    # (the server written in Limen publishes them after the diagnostics: a
-    # publish that says nothing new once they are left out is dropped)
-    kept, seen = [], []
+    # (the server written in Limen publishes them after the diagnostics,
+    # when no message is waiting, so with the next answer: a publish that
+    # says nothing new about its file once they are left out is dropped)
+    kept = []
     for m in msgs:
         if m.get("method") == "textDocument/publishDiagnostics":
-            m["params"]["diagnostics"] = [x for x in m["params"]["diagnostics"] if not x["code"].startswith("L")]
-            if m in seen:
+            ds = [x for x in m["params"]["diagnostics"] if not x["code"].startswith("L")]
+            m["params"]["diagnostics"] = ds
+            if shown.get(m["params"]["uri"]) == ds:
                 continue
-            seen.append(m)
+            shown[m["params"]["uri"]] = ds
         kept.append(m)
     msgs[:] = kept
     if method == "textDocument/codeAction":
@@ -108,7 +111,7 @@ def both(what, method, params, note=False):
     except Exception as e:
         print(f"lsp diff: a server stopped answering at {what}: {e}")
         sys.exit(1)
-    a, b = normal(method, strip_ids(a)), normal(method, strip_ids(b))
+    a, b = normal(method, strip_ids(a), shown_ocaml), normal(method, strip_ids(b), shown_limen)
     if a != b:
         failures.append((what, a, b))
         if verbose:

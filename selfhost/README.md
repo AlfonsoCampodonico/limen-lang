@@ -22,9 +22,8 @@ lowering and C generation are pure. Like the OCaml compiler, it has the
 standard library and the C runtime built in: `selfhost/limen.toml`
 declares `src/std` and `src/runtime` embed roots, and `sources.lmn` embeds
 them, so the binary reads nothing of its own when it runs. The language
-server `limen lsp` is still the OCaml compiler's, installed as
-`limen-lsp`, while the one written in Limen (`lsp.lmn`, run with
-`LIMEN_LSP=limen`) is tried out.
+server `limen lsp` is `lsp.lmn`; for one release `LIMEN_LSP=ocaml` hands
+it to the OCaml compiler's, installed as `limen-lsp`.
 
 What each file does, in pipeline order:
 
@@ -284,7 +283,8 @@ be the C it was built from: the fixed point) and to check, build and run
 a program. A release ships the C as `limen-VERSION.c.gz` and `bin/limen`
 built from it on each platform (with `-DLIMEN_TOOL`: it reads every
 argument as its own and holds every file, variable and program), and the
-OCaml compiler beside it as `bin/limen-lsp`, which `limen lsp` starts. CI writes
+OCaml compiler beside it as `bin/limen-lsp`, which `limen lsp` starts only
+with `LIMEN_LSP=ocaml` (for one release). CI writes
 the C on Linux and builds and checks it on Linux and macOS machines with no
 OCaml (the `compiler-c` and `from-c` jobs). The C is not in the repository:
 it is a build product, like the binaries.

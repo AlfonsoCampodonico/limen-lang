@@ -339,27 +339,24 @@ fn want_lint(mut st: State, uri: Str) {
     }
 }
 
-// Lint the documents put down for it, and publish the lints that are not
-// the ones already shown. They go out after the checker's diagnostics and
-// the answers, as `limen lint` takes longer than a check.
-fn run_lints(sv: Server, mut st: State) -> List[mcp.J] {
-    let mut out: List[mcp.J] = []
-    let todo = st.lint_queue
-    st.lint_queue = []
-    for u in todo {
-        match st.docs.get(u) {
-            Some(o) if lintable(sv, o) => {
-                let ls = lints_of(sv, mut st, u)
-                if ls != o.lints {
-                    let o2 = { st.docs[u] with lints: ls }
-                    st.docs[u] = o2
-                    out.push(publish(o2))
-                }
-            },
-            _ => {},
-        }
+// Lint the next document put down for it, and publish its lints if they
+// are not the ones already shown. They go out after the checker's
+// diagnostics and the answers, as linting takes longer than a check.
+fn lint_next(sv: Server, mut st: State) -> List[mcp.J] {
+    let u = st.lint_queue[0]
+    st.lint_queue = st.lint_queue.skip(1)
+    match st.docs.get(u) {
+        Some(o) if lintable(sv, o) => {
+            let ls = lints_of(sv, mut st, u)
+            if ls != o.lints {
+                let o2 = { st.docs[u] with lints: ls }
+                st.docs[u] = o2
+                return [publish(o2)]
+            }
+            []
+        },
+        _ => [],
     }
-    out
 }
 
 // The whole program checked, done now if it is not yet.
@@ -1683,24 +1680,70 @@ fn write_message(out: Stdout, j: mcp.J) {
 // `shutdown`, 1 without one.
 pub fn serve(sv: Server) -> Int {
     let mut st = State { docs: map(), parses: map(), renamed: map(), lint_queue: [], shutdown: false, exit: false }
-    while !st.exit {
-        let body = match read_message(sv.stdin) {
+    let mut ended = false
+    while !st.exit && !ended {
+        let first = match read_message(sv.stdin) {
             Some(b) => b,
             None => {
                 break
             },
         }
-        match mcp.parse(body) {
-            Ok(msg) => {
-                for r in handle(sv, mut st, msg) {
-                    write_message(sv.out, r)
-                }
-                for r in run_lints(sv, mut st) {
-                    write_message(sv.out, r)
-                }
-            },
-            Err(m) => sv.err.print("limen lsp: bad JSON: " + m),
+        // While typing, edits arrive faster than a large program checks:
+        // of the messages already waiting, only the newest change of each
+        // document is checked.
+        let mut batch: List[Option[mcp.J]] = []
+        let mut body = first
+        while true {
+            match mcp.parse(body) {
+                Ok(msg) => batch.push(Some(msg)),
+                Err(m) => {
+                    sv.err.print("limen lsp: bad JSON: " + m)
+                    batch.push(None)
+                },
+            }
+            if !sv.stdin.ready() {
+                break
+            }
+            match read_message(sv.stdin) {
+                Some(b) => {
+                    body = b
+                },
+                None => {
+                    ended = true
+                    break
+                },
+            }
+        }
+        let changes = batch.map(change_uri)
+        for (i, m) in batch.with_index() {
+            let later = match changes[i] {
+                Some(u) => changes.skip(i + 1).filter(|c| c == Some(u)).len() > 0,
+                None => false,
+            }
+            match m {
+                Some(msg) if !later && !st.exit => {
+                    for r in handle(sv, mut st, msg) {
+                        write_message(sv.out, r)
+                    }
+                },
+                _ => {},
+            }
+        }
+        // Lints come after the answers, one file at a time, and only while
+        // no message is waiting.
+        while !st.exit && !st.lint_queue.is_empty() && !sv.stdin.ready() {
+            for r in lint_next(sv, mut st) {
+                write_message(sv.out, r)
+            }
         }
     }
     if st.shutdown { 0 } else { 1 }
+}
+
+// The document a change is to, for a didChange.
+fn change_uri(m: Option[mcp.J]) -> Option[Str] {
+    match m {
+        Some(msg) if str_of(mcp.member("method", msg)) == "textDocument/didChange" => Some(str_of(at_path(mcp.member("params", msg), ["textDocument", "uri"]))),
+        _ => None,
+    }
 }

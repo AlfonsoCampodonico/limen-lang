@@ -2,10 +2,14 @@
 """End-to-end check of `limen lsp` over stdio: framing, diagnostics, hover,
 completion, definitions, references and rename across modules, shutdown and
 exit; then lints, with a stand-in for the `limen` that has `lint`.
-Usage: python3 test/lsp_stdio.py LIMEN_EXE"""
+Usage: python3 test/lsp_stdio.py LIMEN_EXE [--limen]
+(--limen: the server is the one written in Limen, whose lints are its own)"""
 import json, os, subprocess, sys, tempfile
 
 exe = sys.argv[1]
+# the server written in Limen lints in process: `limen lsp` of the compiler
+# written in Limen, unless LIMEN_LSP=ocaml hands it to limen-lsp
+inprocess = sys.argv[2:] == ["--limen"]
 # no compiler written in Limen to lint with: the server reports no lints, and says nothing about it
 quiet = dict(os.environ, LIMEN_COMPILER="ocaml")
 quiet.pop("LIMEN_BIN", None)
@@ -53,6 +57,22 @@ labels = complete(3, 9, 3)   # root.|stdout
 assert "stdout" in labels and "net" in labels, labels
 labels = complete(3, 16, 5)  # root.stdout.|print
 assert labels == ["print", "write"], labels
+
+# changes sent faster than the server checks: of those already waiting,
+# only the newest is checked, so one publish, for the last text
+burst = b""
+for i in range(10):
+    t = text.replace('print("x")', 'print("x")\n' + "    let k = %d + true" % i if i < 9 else "")
+    body = json.dumps({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": uri, "version": 2 + i}, "contentChanges": [{"text": t}]}}).encode()
+    burst += b"Content-Length: %d\r\n\r\n" % len(body) + body
+body = json.dumps({"jsonrpc": "2.0", "id": 6, "method": "textDocument/hover", "params": {"textDocument": {"uri": uri}, "position": {"line": 1, "character": 8}}}).encode()
+p.stdin.write(burst + b"Content-Length: %d\r\n\r\n" % len(body) + body)
+p.stdin.flush()
+got = []
+while not got or got[-1].get("id") != 6:
+    got.append(recv())
+pubs = [m for m in got if m.get("method") == "textDocument/publishDiagnostics"]
+assert len(pubs) == 1 and pubs[0]["params"]["diagnostics"] == [], got
 
 # ---------- two modules on disk: definitions, hover, references, rename ----------
 d = tempfile.mkdtemp(prefix="limen-lsp-")
@@ -169,7 +189,7 @@ assert recv()["id"] == 4
 send({"jsonrpc": "2.0", "method": "exit"})
 assert p.wait(timeout=5) == 0
 
-if os.environ.get("LIMEN_LSP") == "limen":
+if inprocess:
     # ---------- lints: the server written in Limen lints in process ----------
     # When the editor's text is the saved file's and the program checks,
     # they are published after the checker's diagnostics.
