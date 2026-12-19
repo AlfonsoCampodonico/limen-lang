@@ -1,0 +1,116 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "cli-project-check",
+      "run": [
+        "limen",
+        "check"
+      ],
+      "cwd": "project",
+      "exit": 0,
+      "stdout": "ok (3 files)\n"
+    },
+    {
+      "name": "cli-project-check-below",
+      "run": [
+        "limen",
+        "check"
+      ],
+      "cwd": "project/util",
+      "exit": 0,
+      "stdout": "ok (3 files)\n"
+    },
+    {
+      "name": "cli-project-module-alone",
+      "run": [
+        "limen",
+        "check",
+        "strings.lmn"
+      ],
+      "cwd": "project/util",
+      "exit": 0,
+      "stdout": "ok\n"
+    },
+    {
+      "name": "cli-project-test",
+      "run": [
+        "limen",
+        "test"
+      ],
+      "cwd": "project",
+      "exit": 0,
+      "stdout_has": [
+        "ok    main.lmn: main",
+        "ok    util/more.lmn: bang",
+        "ok    util/strings.lmn: shout",
+        "3 tests in 3 files, 0 failed"
+      ]
+    },
+    {
+      "name": "cli-project-test-json",
+      "run": [
+        "limen",
+        "test",
+        "--run",
+        "ba",
+        "--json"
+      ],
+      "cwd": "project/util",
+      "exit": 0,
+      "json": [
+        [
+          "tests.0.file",
+          "../util/more.lmn"
+        ],
+        [
+          "errors",
+          []
+        ]
+      ]
+    },
+    {
+      "write": {
+        "project/util/broken.lmn": "fn f() -> Int {\n    \"no\"\n}\n"
+      }
+    },
+    {
+      "name": "cli-project-check-error",
+      "run": [
+        "limen",
+        "check"
+      ],
+      "cwd": "project",
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "1 error in 1 of 4 files\n"
+      ]
+    },
+    {
+      "name": "cli-project-test-error",
+      "run": [
+        "limen",
+        "test"
+      ],
+      "cwd": "project",
+      "exit": 1,
+      "stdout_has": [
+        "FAIL  util/broken.lmn\n      1 error\n",
+        "3 tests in 4 files, 1 failed"
+      ]
+    },
+    {
+      "name": "cli-project-none",
+      "run": [
+        "limen",
+        "test"
+      ],
+      "cwd": ".",
+      "exit": 2,
+      "stderr_has": [
+        "limen.toml in this directory or above it"
+      ]
+    }
+  ]
+}

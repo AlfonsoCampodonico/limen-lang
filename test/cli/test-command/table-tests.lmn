@@ -1,0 +1,35 @@
+fn add(a: Int, b: Int) -> Int {
+    a + b
+}
+
+test "add" for (a, b, want) in [(1, 2, 3), (2, 2, 4), (2, 2,
+        5)] {
+    assert_eq(add(a, b), want)
+}
+
+test "one name" for w in ["a", "bb"] {
+    assert(w.len() > 0)
+}
+
+test "with a dir" (fs: Fs, clock: Clock) for (name, (body, _)) in [("a.txt", ("x", 1)), ("b.txt", ("y", 2))] {
+    assert_eq(fs.list(""), Ok([]))
+    assert(fs.write(name, body).is_ok())
+    assert(clock.now_ms() > 0)
+}
+
+bench "sum" {
+    let mut t = 0
+    for i in 0..<100 {
+        t = t + i
+    }
+    t
+}
+
+bench "strings" (fs: Fs) {
+    keep(fs.read("missing").is_err())
+    "a" + "{40 + 2}"
+}
+
+bench "boom" {
+    [1][3]
+}

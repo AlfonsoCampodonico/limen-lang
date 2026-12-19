@@ -1,0 +1,9 @@
+use util/strings
+
+fn main(root: Root) {
+    root.stdout.print(strings.shout("hi"))
+}
+
+test "main" {
+    assert_eq(strings.shout("a"), "A!")
+}

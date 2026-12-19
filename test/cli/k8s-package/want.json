@@ -1,0 +1,26 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "k8s-package-checks",
+      "run": [
+        "limen",
+        "check",
+        "@TEST@/../packages/k8s/k8s.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "k8s-package-use",
+      "run": [
+        "limen",
+        "test",
+        "@TEST@/k8s/use.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "11 tests, 0 failed"
+      ]
+    }
+  ]
+}

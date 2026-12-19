@@ -1,0 +1,7 @@
+fn main(root: Root) {
+    root.stdout.print("hi")
+}
+
+test "one" {
+    assert_eq(1, 1)
+}

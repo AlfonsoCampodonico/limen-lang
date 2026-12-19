@@ -1,0 +1,16 @@
+// Joins the parts with `sep`:
+//
+// ```
+// assert_eq(join(["a", "b"], "-"), "a-b")
+// ```
+//
+// ```limen
+// assert_eq(join(["a"], "-"), "a-")
+// ```
+//
+// ```sh
+// not limen
+// ```
+pub fn join(parts: List[Str], sep: Str) -> Str {
+    parts.join(sep)
+}

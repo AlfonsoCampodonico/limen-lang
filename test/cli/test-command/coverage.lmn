@@ -1,0 +1,23 @@
+fn sign(x: Int) -> Str {
+    if x < 0 {
+        return "negative"
+    }
+    "not negative"
+}
+
+fn big(x: Int) -> Int {
+    if x > 1 {
+        panic("too big")
+    }
+    x
+}
+
+test "positive" {
+    assert(sign(3) == "not negative")
+}
+
+test "fails" {
+    assert(big(2) == 2)
+}
+
+fn main(root: Root) {}

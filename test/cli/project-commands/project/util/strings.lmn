@@ -1,0 +1,9 @@
+use util/more
+
+pub fn shout(s: Str) -> Str {
+    more.bang(s.to_upper())
+}
+
+test "shout" {
+    assert_eq(shout("b"), "B!")
+}
