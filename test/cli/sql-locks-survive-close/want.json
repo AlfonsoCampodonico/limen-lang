@@ -1,0 +1,20 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "sql-locks-survive-close (the lock is looked at from a forked process, which the sandbox forbids)",
+      "run": [
+        "limen",
+        "run",
+        "--no-sandbox",
+        "--grant",
+        "fs=db",
+        "--grant",
+        "foreign=limentest",
+        "locks.lmn"
+      ],
+      "exit": 0,
+      "stdout": "1 1 0\n"
+    }
+  ]
+}

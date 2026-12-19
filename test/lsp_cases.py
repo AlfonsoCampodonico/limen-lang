@@ -5,7 +5,10 @@ another module, publishes to the files that use a changed module, and lints.
 (These were the OCaml suite's Lsp.handle asserts; here they ask the server
 over stdio, so they hold for the server written in Limen.)
 Usage: python3 test/lsp_cases.py LIMEN_EXE"""
-import json, os, select, subprocess, sys, tempfile
+import os, sys, tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lsp_client import Server as Client  # noqa: E402
 
 exe = sys.argv[1]
 failed = []
@@ -20,73 +23,8 @@ def ok(name, cond, detail=""):
         print("FAIL %s: %s" % (name, detail))
 
 
-class Server:
-    def __init__(self, env=None):
-        self.p = subprocess.Popen([exe, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env or os.environ, bufsize=0)
-        self.buf = b""
-        self.next_id = 0
-
-    def send(self, msg):
-        body = json.dumps(msg).encode()
-        self.p.stdin.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
-        self.p.stdin.flush()
-
-    def read(self, timeout):
-        """The next message, or None after `timeout` seconds of nothing."""
-        while True:
-            head, sep, rest = self.buf.partition(b"\r\n\r\n")
-            if sep:
-                n = [int(l.split(b":")[1]) for l in head.split(b"\r\n") if l.lower().startswith(b"content-length")][0]
-                if len(rest) >= n:
-                    self.buf = rest[n:]
-                    return json.loads(rest[:n])
-            r, _, _ = select.select([self.p.stdout], [], [], timeout)
-            if not r:
-                return None
-            chunk = os.read(self.p.stdout.fileno(), 65536)
-            if not chunk:
-                return None
-            self.buf += chunk
-
-    def ask(self, method, params):
-        """A request's result, and what came before it."""
-        self.next_id += 1
-        rid = self.next_id
-        self.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
-        before = []
-        while True:
-            m = self.read(60)
-            assert m is not None, "no answer to " + method
-            if m.get("id") == rid:
-                return m, before
-            before.append(m)
-
-    def tell(self, method, params, settle=False):
-        """What a notification makes the server say. With settle, also what
-        comes once nothing is waiting (the lints)."""
-        self.send({"jsonrpc": "2.0", "method": method, "params": params})
-        _, said = self.ask("limen/nothing", {})
-        if settle:
-            while True:
-                m = self.read(3)
-                if m is None:
-                    break
-                said.append(m)
-        return said
-
-    def open(self, uri, text, settle=False):
-        return self.tell("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "limen", "version": 1, "text": text}}, settle)
-
-    def change(self, uri, text, settle=False):
-        return self.tell("textDocument/didChange", {"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": text}]}, settle)
-
-    def result(self, method, params):
-        return self.ask(method, params)[0].get("result")
-
-    def close(self):
-        self.ask("shutdown", None)
-        self.send({"jsonrpc": "2.0", "method": "exit"})
-        self.p.wait(10)
+def Server(env=None):
+    return Client(exe, env)
 
 
 def at(text, needle, k, nth=1):
@@ -363,6 +301,23 @@ h = hover("current_context: Str", 0, u=attr_uri, text=attr_doc)
 ok("lsp-hover-field-attr", h == '```limen\ncurrent_context: Str @key("current-context") @deprecated("use ctx")\n```', h)
 h = hover("f() {}", 0, u=attr_uri, text=attr_doc)
 ok("lsp-hover-fn-deprecated", '@deprecated("use g")\nfn f' in h, h)
+# ---------- positions count UTF-16 code units, as LSP has it ----------
+wide_uri = "file:///tmp/lsp-wide.lmn"
+wide_doc = 'fn main(root: Root) {\n    let s = "é😀" + "x"\n    let total = s.len()\n    root.stdout.print("é😀{total}")\n}\n'
+st.open(wide_uri, wide_doc)
+# `total` after "é😀{: é is 1 unit, 😀 is 2
+line = wide_doc.split("\n")[3]
+ch = len(line[:line.index("{total}") + 1].encode("utf-16-le")) // 2
+h = hover_text(st.result("textDocument/hover", {"textDocument": {"uri": wide_uri}, "position": {"line": 3, "character": ch}}))
+ok("lsp-utf16-hover", h == "```limen\nInt\n```", h)
+toks = st.result("textDocument/semanticTokens/full", {"textDocument": {"uri": wide_uri}})["data"]
+# the last token on line 3 is `total`, at that column, 5 units long
+starts, line_no, col = [], 0, 0
+for i in range(0, len(toks) - 4, 5):
+    line_no += toks[i]
+    col = col + toks[i + 1] if toks[i] == 0 else toks[i + 1]
+    starts.append((line_no, col, toks[i + 2]))
+ok("lsp-utf16-tokens", (3, ch, 5) in starts, starts)
 ok("lsp-unknown-method", "error" in st.ask("workspace/symbol", {})[0], "error")
 st.close()
 

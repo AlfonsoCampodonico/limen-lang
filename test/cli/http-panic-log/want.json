@@ -1,0 +1,20 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "std-http-panic-log",
+      "run": [
+        "limen",
+        "run",
+        "--grant",
+        "listen=127.0.0.1:0",
+        "--grant",
+        "net=127.0.0.1",
+        "panic-log.lmn"
+      ],
+      "exit": 0,
+      "stdout": "500 internal error\n200 fine /after\n500 internal error\n200 fine /after\nhttp: GET /a\\tb: handler panicked: x\\u001by\\r\n",
+      "stderr": "http: GET /boom/1: handler panicked: bad\\nthing at /boom/1\n"
+    }
+  ]
+}

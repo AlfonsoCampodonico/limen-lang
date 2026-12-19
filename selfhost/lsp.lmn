@@ -178,9 +178,56 @@ pub fn path_of_uri(uri: Str) -> Str {
     bytes(out).to_str()
 }
 
+// A position's character counts UTF-16 code units, as LSP has it: a
+// character of 4 bytes in UTF-8 is 2, any other 1.
+fn units(bs: List[Int], a: Int, b: Int) -> Int {
+    let mut n = 0
+    for i in a..<b.min(bs.len()) {
+        let x = bs[i]
+        if x < 128 || x >= 192 {
+            n = n + if x >= 240 { 2 } else { 1 }
+        }
+    }
+    n
+}
+
 fn pos(text: Str, off: Int) -> mcp.J {
-    let (l, c) = hover.pos_of(text, off)
-    obj([("line", jint(l)), ("character", jint(c))])
+    let bs = text.bytes()
+    let n = off.min(bs.len())
+    let mut line = 0
+    let mut start = 0
+    for i in 0..<n {
+        if bs[i] == 10 {
+            line = line + 1
+            start = i + 1
+        }
+    }
+    obj([("line", jint(line)), ("character", jint(units(bs, start, n)))])
+}
+
+// The offset of an LSP position in `text`, clamped to the line's end and
+// the text's.
+fn offset_at(text: Str, line: Int, ch: Int) -> Int {
+    let bs = text.bytes()
+    let n = bs.len()
+    let mut i = 0
+    let mut l = 0
+    while l != line && i < n {
+        if bs[i] == 10 {
+            l = l + 1
+        }
+        i = i + 1
+    }
+    let mut k = 0
+    while k < ch && i < n && bs[i] != 10 {
+        k = k + units(bs, i, i + 1)
+        i = i + 1
+        // the rest of the character
+        while i < n && bs[i] >= 128 && bs[i] < 192 {
+            i = i + 1
+        }
+    }
+    i
 }
 
 fn range(text: Str, lo: Int, hi: Int) -> mcp.J {
@@ -1436,7 +1483,7 @@ fn encode_tokens(text: Str, lo: Int, hi: Int, toks: List[Sem]) -> mcp.J {
             }
             scanned = scanned + 1
         }
-        let col = s.at - line_start
+        let col = units(bs, line_start, s.at)
         let dl = line - prev_line
         let dc = if dl == 0 { col - prev_col } else { col }
         let mut bits = 0
@@ -1450,7 +1497,7 @@ fn encode_tokens(text: Str, lo: Int, hi: Int, toks: List[Sem]) -> mcp.J {
         }
         out.push(jint(dl))
         out.push(jint(dc))
-        out.push(jint(s.len))
+        out.push(jint(units(bs, s.at, s.at + s.len)))
         out.push(jint(position_in(tt, s.kind) ?? -1))
         out.push(jint(bits))
         prev_line = line
@@ -1525,13 +1572,13 @@ fn error(id: mcp.J, code: Int, message: Str) -> mcp.J {
 fn position(st: State, params: mcp.J) -> Option[(Doc, Int)] {
     let uri = str_of(at_path(params, ["textDocument", "uri"]))
     match st.docs.get(uri) {
-        Some(d) => Some((d, hover.offset_of(d.text, int_of(at_path(params, ["position", "line"])), int_of(at_path(params, ["position", "character"]))))),
+        Some(d) => Some((d, offset_at(d.text, int_of(at_path(params, ["position", "line"])), int_of(at_path(params, ["position", "character"]))))),
         None => None,
     }
 }
 
 fn offset(text: Str, p: mcp.J) -> Int {
-    hover.offset_of(text, int_of(mcp.member("line", p)), int_of(mcp.member("character", p)))
+    offset_at(text, int_of(mcp.member("line", p)), int_of(mcp.member("character", p)))
 }
 
 // What to send for one message.

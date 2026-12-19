@@ -137,6 +137,26 @@
         "\"Admin::hello\"",
         "\"User::greet\""
       ]
+    },
+    {
+      "name": "mut-pure-if",
+      "run": [
+        "limen",
+        "caps",
+        "mut-pure-if.lmn"
+      ],
+      "exit": 0,
+      "stdout": "apply  pure if f is\nmain   Root\n"
+    },
+    {
+      "name": "caps-json-with-all",
+      "run": [
+        "sh",
+        "-c",
+        "limen caps held-authority.lmn --json > a.json && limen caps held-authority.lmn --all --json > b.json && cmp a.json b.json && echo same"
+      ],
+      "exit": 0,
+      "stdout": "same\n"
     }
   ]
 }
