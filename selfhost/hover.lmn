@@ -318,8 +318,9 @@ fn test_label(d: ast.FnDecl, n: Str) -> Str {
     (if d.bench { "bench" } else { "test" }) + " \"" + n + "\""
 }
 
-// The hover text of every span of `items` (those of file `file`, the
-// program's own), in the order Lsp.hover_items finds them. `st` holds what
+// The hover text of every span of `items` (those of file `file`), in the
+// order Lsp.hover_items finds them. A struct shows its private fields only
+// in its own file, where the hover is (file 0, the program's own). `st` holds what
 // the checker learned of each expression; `text` is the file's source.
 pub fn items(files: List[diag.Source], text: Str, file: Int, st: env.State, items: List[ast.Item]) -> List[(ast.Span, Str)] {
     let mut acc: List[(ast.Span, Str)] = []
@@ -387,7 +388,7 @@ pub fn items(files: List[diag.Source], text: Str, file: Int, st: env.State, item
                 }
             },
             IStruct(s) => {
-                acc.push((s.span, doc.struct_sig(text, s, true)))
+                acc.push((s.span, doc.struct_sig(text, s, s.span.file == 0)))
                 for f in s.fields {
                     acc.push((f.span, if s.embeds.contains(f.name) { "embedded " + lsp_slice(files, text, f.ty.span) } else { doc.field_sig(text, s, f) }))
                 }
