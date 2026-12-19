@@ -90,7 +90,7 @@ fn param_text(files: List[diag.Source], text: Str, p: ast.Param) -> Str {
 }
 
 // The signature as hover shows it: `fn area(self: Shape) -> Float`.
-fn fn_signature(files: List[diag.Source], text: Str, d: ast.FnDecl) -> Str {
+pub fn fn_signature(files: List[diag.Source], text: Str, d: ast.FnDecl) -> Str {
     let gens = generics(text, d.generics, d.bounds)
     let mut ps = d.params.map(|p| param_text(files, text, p))
     // a variadic foreign function's `...`

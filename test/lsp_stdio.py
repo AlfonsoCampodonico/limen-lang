@@ -169,6 +169,72 @@ assert recv()["id"] == 4
 send({"jsonrpc": "2.0", "method": "exit"})
 assert p.wait(timeout=5) == 0
 
+if os.environ.get("LIMEN_LSP") == "limen":
+    # ---------- lints: the server written in Limen lints in process ----------
+    # They come with the checker's diagnostics, when the editor's text is
+    # the saved file's and the program checks.
+    p = subprocess.Popen([exe, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=quiet)
+    send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    assert recv()["result"]["capabilities"]["textDocumentSync"] == {"openClose": True, "change": 1, "save": True}
+
+    def codes(msg, uri):
+        assert msg.get("method") == "textDocument/publishDiagnostics" and msg["params"]["uri"] == uri, msg
+        return [x["code"] for x in msg["params"]["diagnostics"]]
+
+    def answered(uri, rid):
+        send({"jsonrpc": "2.0", "id": rid, "method": "textDocument/documentSymbol", "params": {"textDocument": {"uri": uri}}})
+        r = recv()
+        assert r.get("id") == rid, r
+
+    def did_open(uri, text):
+        send({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "limen", "version": 1, "text": text}}})
+
+    lint_path = os.path.join(d, "lint.lmn")
+    luri = "file://" + lint_path
+    lint = 'fn main(root: Root) {\n    let spare = 1\n    root.stdout.print("x")\n}\n'
+    with open(lint_path, "w") as f:
+        f.write(lint)
+    did_open(luri, lint)
+    linted = recv()
+    assert codes(linted, luri) == ["L0001"], linted
+    warning = linted["params"]["diagnostics"][0]
+    assert warning["severity"] == 2 and warning["range"] == {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 13}}, warning
+    send({"jsonrpc": "2.0", "id": 2, "method": "textDocument/codeAction", "params": {"textDocument": {"uri": luri}, "range": warning["range"], "context": {"diagnostics": [warning]}}})
+    actions = recv()["result"]
+    assert len(actions) == 1 and actions[0]["edit"]["changes"][luri][0]["range"]["start"] == warning["range"]["start"], actions
+    # an edit withdraws the lints, and the text the editor alone holds is not linted
+    edited = lint + "// more\n"
+    send({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": luri, "version": 2}, "contentChanges": [{"text": edited}]}})
+    assert codes(recv(), luri) == []
+    answered(luri, 3)
+    # saved: linted again
+    with open(lint_path, "w") as f:
+        f.write(edited)
+    send({"jsonrpc": "2.0", "method": "textDocument/didSave", "params": {"textDocument": {"uri": luri}}})
+    assert codes(recv(), luri) == ["L0001"]
+    answered(luri, 4)
+    # saved again with nothing new to say: nothing is published
+    send({"jsonrpc": "2.0", "method": "textDocument/didSave", "params": {"textDocument": {"uri": luri}}})
+    answered(luri, 5)
+    unsaved_path = os.path.join(d, "unsaved.lmn")
+    with open(unsaved_path, "w") as f:
+        f.write(lint)
+    did_open("file://" + unsaved_path, lint + "// not saved\n")
+    assert codes(recv(), "file://" + unsaved_path) == []
+    # a program that does not check is not linted
+    broken_path = os.path.join(d, "broken.lmn")
+    broken = 'fn main(root: Root) {\n    let spare: Int = "no"\n}\n'
+    with open(broken_path, "w") as f:
+        f.write(broken)
+    did_open("file://" + broken_path, broken)
+    assert codes(recv(), "file://" + broken_path) == ["E0201"]
+    send({"jsonrpc": "2.0", "id": 6, "method": "shutdown"})
+    assert recv()["id"] == 6
+    send({"jsonrpc": "2.0", "method": "exit"})
+    assert p.wait(timeout=5) == 0
+    print("lsp stdio: ok")
+    sys.exit(0)
+
 # ---------- lints: `limen lint --json FILE`, run on the saved file ----------
 # The stand-in reports each `let spare` of the file as L0001 with its fix,
 # with a checker warning and another file's lint the server must leave out,

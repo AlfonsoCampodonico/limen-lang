@@ -1,0 +1,1614 @@
+// `limen lsp`: the language server, on stdin and stdout with LSP's
+// framing (a `Content-Length` header, a blank line, the JSON), as
+// src/lsp.ml has it: diagnostics, lints, hover (types and doc comments),
+// go to definition, find references, rename, completion, quick fixes from
+// the checker's fixes, document symbols and semantic tokens. Definitions,
+// references and rename work across the modules the open file uses
+// (selfhost/refs.lmn). Other open documents are read from the editor, not
+// from the disk. Positions: LSP lines and characters are mapped to byte
+// offsets, which is exact for ASCII source.
+// Lints are selfhost/lint.lmn's, run here when the editor's text is the
+// saved file's: on opening and saving. An edit withdraws them, since
+// their places would be wrong, until the next save.
+use ast
+use builtins
+use diag
+use disk
+use doc
+use env
+use forwarders
+use gitdeps
+use hover
+use lexer
+use lint
+use loader
+use mcp
+use parser
+use paths
+use prelude
+use refs
+use sources
+use typecheck
+use types
+
+pub struct Server {
+    pub out: Stdout,
+    pub err: Stderr,
+    pub stdin: Stdin,
+    pub fs: Fs,
+    pub place: disk.Place,
+    pub exec: Exec,
+    pub env: Env,
+    pub rand: Rand,
+}
+
+// A program loaded and checked: its items and what the checker learned,
+// or None when it did not load, and every diagnostic of every file.
+struct Analysis {
+    loaded: Option[loader.Program],
+    checked: Option[typecheck.Checked],
+    program: Option[refs.Program],
+    all: List[diag.Diag],
+    files: List[diag.Source],
+}
+
+// A document as last checked. `diags` are those in the file itself;
+// `clean`, that the whole program checks, the modules it uses included;
+// `paths`, the files its program is made of. The reference index is built
+// on first use.
+struct Doc {
+    uri: Str,
+    path: Str,
+    text: Str,
+    a: Analysis,
+    diags: List[diag.Diag],
+    paths: List[Str],
+    // the files of the program when it last loaded
+    known: List[diag.Source],
+    clean: Bool,
+    lints: List[diag.Diag],
+    occs: Option[List[refs.Occ]],
+    sem: Option[List[Sem]],
+}
+
+struct State {
+    docs: Map[Str, Doc],
+    shutdown: Bool,
+    exit: Bool,
+}
+
+// ---------- JSON ----------
+
+fn obj(fs: List[(Str, mcp.J)]) -> mcp.J {
+    JObj(fs)
+}
+
+fn jstr(s: Str) -> mcp.J {
+    JStr(s)
+}
+
+fn jint(k: Int) -> mcp.J {
+    JInt(k)
+}
+
+// `j` at the members `keys`, one inside the other
+fn at_path(j: mcp.J, keys: List[Str]) -> mcp.J {
+    let mut v = j
+    for k in keys {
+        v = mcp.member(k, v)
+    }
+    v
+}
+
+fn str_of(j: mcp.J) -> Str {
+    match j {
+        JStr(s) => s,
+        _ => "",
+    }
+}
+
+fn int_of(j: mcp.J) -> Int {
+    match j {
+        JInt(k) => k,
+        JFloat(f) => f.to_int(),
+        _ => 0,
+    }
+}
+
+fn is_null(j: mcp.J) -> Bool {
+    match j {
+        JNull => true,
+        _ => false,
+    }
+}
+
+// ---------- positions ----------
+
+fn hex_digit(c: Int) -> Option[Int] {
+    if c >= 48 && c <= 57 {
+        Some(c - 48)
+    } else if c >= 97 && c <= 102 {
+        Some(c - 87)
+    } else if c >= 65 && c <= 70 {
+        Some(c - 55)
+    } else {
+        None
+    }
+}
+
+// The path a `file://` URI names, with its `%XX` escapes undone.
+pub fn path_of_uri(uri: Str) -> Str {
+    let p = if uri.starts_with("file://") { uri.slice(7, uri.len()) } else { uri }
+    let bs = p.bytes()
+    let mut out: List[Int] = []
+    let mut i = 0
+    while i < bs.len() {
+        if bs[i] == 37 && i + 2 < bs.len() {
+            match (hex_digit(bs[i + 1]), hex_digit(bs[i + 2])) {
+                (Some(a), Some(b)) => out.push(a * 16 + b),
+                _ => {
+                    out.push(bs[i])
+                    out.push(bs[i + 1])
+                    out.push(bs[i + 2])
+                },
+            }
+            i = i + 3
+        } else {
+            out.push(bs[i])
+            i = i + 1
+        }
+    }
+    bytes(out).to_str()
+}
+
+fn pos(text: Str, off: Int) -> mcp.J {
+    let (l, c) = hover.pos_of(text, off)
+    obj([("line", jint(l)), ("character", jint(c))])
+}
+
+fn range(text: Str, lo: Int, hi: Int) -> mcp.J {
+    obj([("start", pos(text, lo)), ("end", pos(text, hi))])
+}
+
+fn srange(text: Str, sp: ast.Span) -> mcp.J {
+    range(text, sp.lo, sp.hi)
+}
+
+fn text_of(files: List[diag.Source], i: Int) -> Str {
+    files.get(i).map(|s| s.text) ?? ""
+}
+
+fn path_of(files: List[diag.Source], i: Int) -> Str {
+    files.get(i).map(|s| s.path) ?? ""
+}
+
+// The text of `sp`, read from `text`, clamped to it.
+fn slice(text: Str, sp: ast.Span) -> Str {
+    if sp.lo >= text.len() || sp.lo < 0 {
+        return ""
+    }
+    text.slice(sp.lo, sp.hi.min(text.len()).max(sp.lo))
+}
+
+// ---------- analysis ----------
+
+fn analyze(sv: Server, path: Str, text: Str, overlay: Map[Str, Str]) -> Analysis {
+    let std = sources.std()
+    let methods = std.get("methods.lmn") ?? ""
+    let var = |name: Str| sv.env.get(name) ?? ""
+    // the packages come from limen.lock and the cache: nothing is fetched
+    let git = gitdeps.Git { exec: sv.exec, rand: sv.rand, limen_cache: var("LIMEN_CACHE"), xdg_cache_home: var("XDG_CACHE_HOME"), home: var("HOME"), write_lock: false, offline: true }
+    let p = loader.load_overlay(sv.fs, std, sv.place, path, text, Some(git), overlay)
+    if !p.diags.is_empty() {
+        return Analysis { loaded: None, checked: None, program: None, all: p.diags, files: p.files }
+    }
+    let c = typecheck.check_program(p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0))
+    let files = p.files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }, diag.Source { path: "<std>/limen.toml", text: std.get("limen.toml") ?? "" }]
+    // the methods struct embedding added are not the program's names
+    let own = c.items.filter(|it| match it {
+        IFn(d) => !p.forwarders.contains(d.name),
+        _ => true,
+    })
+    let program = refs.Program { files, state: c.state, items: own, alias_uses: p.alias_uses }
+    Analysis { loaded: Some(p), checked: Some(c), program: Some(program), all: p.warnings + c.diags, files }
+}
+
+// The program's own items (struct embedding's methods left out).
+fn items_of(a: Analysis) -> Option[List[ast.Item]] {
+    a.program.map(|p| p.items)
+}
+
+fn item_file(it: ast.Item) -> Int {
+    match it {
+        IFn(d) => d.span.file,
+        IStruct(s) => s.span.file,
+        IEnum(e) => e.span.file,
+        IIface(i) => i.span.file,
+        IType(t) => t.span.file,
+    }
+}
+
+fn mine(file: Int, items: List[ast.Item]) -> List[ast.Item] {
+    items.filter(|it| item_file(it) == file)
+}
+
+fn diag_json(text: Str, d: diag.Diag) -> mcp.J {
+    let msg = ([d.message] + d.notes.map(|n| "note: " + n)).join("\n")
+    obj([("range", srange(text, d.span)), ("severity", jint(if d.warning { 2 } else { 1 })), ("code", jstr(d.code)), ("source", jstr("limen")), ("message", jstr(msg))])
+}
+
+fn notification(method: Str, params: mcp.J) -> mcp.J {
+    obj([("jsonrpc", jstr("2.0")), ("method", jstr(method)), ("params", params)])
+}
+
+fn publish(d: Doc) -> mcp.J {
+    notification("textDocument/publishDiagnostics", obj([("uri", jstr(d.uri)), ("diagnostics", JList((d.diags + d.lints).map(|g| diag_json(d.text, g))))]))
+}
+
+// The other open documents' text, by path: the program is read with them.
+fn overlay(st: State, path: Str) -> Map[Str, Str] {
+    let mut m: Map[Str, Str] = map()
+    for d in st.docs.values() {
+        if d.path != path {
+            m[d.path] = d.text
+        }
+    }
+    m
+}
+
+// ---------- lints ----------
+
+fn temp_dir(sv: Server) -> Str {
+    match sv.env.get("TMPDIR") {
+        Some(t) if t != "" => t,
+        _ => "/tmp",
+    }
+}
+
+// Where the standard library's modules are written for an editor to open.
+fn std_dir(sv: Server) -> Str {
+    paths.concat(temp_dir(sv), "limen-std")
+}
+
+fn cache_dir(sv: Server) -> Str {
+    let var = |name: Str| sv.env.get(name) ?? ""
+    let git = gitdeps.Git { exec: sv.exec, rand: sv.rand, limen_cache: var("LIMEN_CACHE"), xdg_cache_home: var("XDG_CACHE_HOME"), home: var("HOME"), write_lock: false, offline: true }
+    git.cache_dir()
+}
+
+fn under(sv: Server, dir: Str, path: Str) -> Bool {
+    let inside = |d: Str, p: Str| d != "" && p.starts_with(d + "/")
+    let real = |p: Str| sv.fs.full_path(sv.place.locate(p)) ?? p
+    inside(dir, path) || inside(real(dir), real(path))
+}
+
+// The editor's text is the saved file's, the program checks, and the file
+// is the user's own: what is saved can be linted.
+fn lintable(sv: Server, d: Doc) -> Bool {
+    if !d.clean || under(sv, std_dir(sv), d.path) || under(sv, cache_dir(sv), d.path) {
+        return false
+    }
+    match sv.fs.read(sv.place.locate(d.path)) {
+        Ok(t) => t == d.text,
+        Err(_) => false,
+    }
+}
+
+// The lints of the document's own file.
+fn lints_of(d: Doc) -> List[diag.Diag] {
+    match (d.a.loaded, d.a.checked) {
+        (Some(p), Some(c)) => lint.program(p, c, d.a.files, false).filter(|g| g.code.starts_with("L") && g.span.file == 0),
+        _ => [],
+    }
+}
+
+// ---------- documents ----------
+
+// Check the document and publish its diagnostics; then check again every
+// other open document whose program uses this file, since the change may
+// have broken (or fixed) what it calls, and publish theirs too. The
+// document keeps its lints while its text and its program's standing are
+// the same; `lint` asks for them to be found again when it can be linted.
+fn open_doc(sv: Server, mut st: State, uri: Str, text: Str, dependents: Bool, lint: Bool) -> List[mcp.J] {
+    let path = path_of_uri(uri)
+    let a = analyze(sv, path, text, overlay(st, path))
+    let clean = a.checked.is_some() && a.all.all(|g| g.warning)
+    let before = st.docs.get(uri)
+    let kept = match before {
+        Some(d) if d.text == text && clean => d.lints,
+        _ => [],
+    }
+    let ps = match a.checked {
+        Some(_) => a.files.map(|f| f.path),
+        None => match before {
+            Some(d) => d.paths,
+            None => [path],
+        },
+    }
+    let known = match (a.checked, before) {
+        (Some(_), _) => a.files,
+        (None, Some(d)) => d.known,
+        (None, None) => [],
+    }
+    let mut d = Doc { uri, path, text, a, diags: a.all.filter(|g| g.span.file == 0), paths: ps, known, clean, lints: kept, occs: None, sem: None }
+    if lint && lintable(sv, d) {
+        d = { d with lints: lints_of(d) }
+    }
+    st.docs[uri] = d
+    let mut out = [publish(d)]
+    if dependents {
+        let others = st.docs.values().filter(|o| o.uri != uri && o.paths.contains(path)).map(|o| (o.uri, o.text)).sort_by(|x| x.0)
+        for (u, t) in others {
+            out = out + open_doc(sv, mut st, u, t, false, false)
+        }
+    }
+    out
+}
+
+// The document's reference index, built now if it is not yet.
+fn occs_of(mut st: State, uri: Str) -> List[refs.Occ] {
+    let d = match st.docs.get(uri) {
+        Some(d) => d,
+        None => {
+            return []
+        },
+    }
+    match d.occs {
+        Some(o) => o,
+        None => {
+            let o = match d.a.program {
+                Some(p) => refs.index(p),
+                None => [],
+            }
+            st.docs[uri] = { d with occs: Some(o) }
+            o
+        },
+    }
+}
+
+// ---------- locations in any module ----------
+
+// A standard library module has no file: its text is written to a
+// temporary one, so an editor can open it.
+fn std_file(sv: Server, p: Str, text: Str) -> Str {
+    let name = p.slice(6, p.len())
+    let dir = std_dir(sv)
+    let _ = sv.fs.make_dir(sv.place.locate(dir))
+    let f = paths.concat(dir, name)
+    let same = match sv.fs.read(sv.place.locate(f)) {
+        Ok(t) => t == text,
+        Err(_) => false,
+    }
+    if !same {
+        let _ = sv.fs.write(sv.place.locate(f), text)
+    }
+    f
+}
+
+// The editor's own URI for an open file, so it matches what it sent.
+fn uri_for(sv: Server, st: State, path: Str, text: Str) -> Str {
+    match st.docs.values().find(|d| d.path == path) {
+        Some(d) => d.uri,
+        None => {
+            let p = if path.starts_with("<std>/") { std_file(sv, path, text) } else { path }
+            if p.starts_with("file://") { p } else { "file://" + p }
+        },
+    }
+}
+
+fn location(sv: Server, st: State, files: List[diag.Source], sp: ast.Span) -> mcp.J {
+    let text = text_of(files, sp.file)
+    obj([("uri", jstr(uri_for(sv, st, path_of(files, sp.file), text))), ("range", srange(text, sp))])
+}
+
+// ---------- hover ----------
+
+// Hover for a name defined elsewhere: its declaration and doc comment.
+fn symbol_hover(d: Doc, occs: List[refs.Occ], off: Int) -> Option[(ast.Span, Str, Str)] {
+    let o = match refs.at(occs, 0, off) {
+        Some(o) if !o.key.starts_with("l") => o,
+        _ => {
+            return None
+        },
+    }
+    let def = match refs.definition(occs, o.key) {
+        Some(def) => def,
+        None => {
+            return None
+        },
+    }
+    let (items, st) = match d.a.program {
+        Some(p) => (p.items, p.state),
+        None => {
+            return None
+        },
+    }
+    let text = text_of(d.a.files, def.span.file)
+    match hover.smallest_at(def.span.file, def.span.lo, hover.items(d.a.files, text, def.span.file, st, items)) {
+        Some(sg) => Some((o.span, sg, doc.doc_above(text, text.bytes(), def.span.lo))),
+        None => None,
+    }
+}
+
+fn hover_at(d: Doc, occs: List[refs.Occ], off: Int) -> mcp.J {
+    let shown = |sp: ast.Span, s: Str, dc: Str| obj([
+        ("contents", obj([("kind", jstr("markdown")), ("value", jstr("```limen\n" + s + "\n```" + if dc == "" { "" } else { "\n\n" + dc }))])),
+        ("range", srange(d.text, sp)),
+    ])
+    let p = match d.a.program {
+        Some(p) => p,
+        None => {
+            return JNull
+        },
+    }
+    match symbol_hover(d, occs, off) {
+        Some((sp, s, dc)) => shown(sp, s, dc),
+        None => {
+            let pairs = hover.items(d.a.files, d.text, 0, p.state, p.items)
+            match smallest_span_at(0, off, pairs) {
+                Some((sp, s)) => shown(sp, s, ""),
+                None => JNull,
+            }
+        },
+    }
+}
+
+// hover.smallest_at, with the span.
+fn smallest_span_at(file: Int, off: Int, pairs: List[(ast.Span, Str)]) -> Option[(ast.Span, Str)] {
+    let mut best: Option[(ast.Span, Str)] = None
+    for (sp, v) in pairs.reverse() {
+        if sp.file == file && sp.lo <= off && off < sp.hi.max(sp.lo + 1) {
+            best = match best {
+                Some((b, bv)) if b.hi - b.lo <= sp.hi - sp.lo => Some((b, bv)),
+                _ => Some((sp, v)),
+            }
+        }
+    }
+    best
+}
+
+// ---------- document symbols ----------
+
+fn test_label(d: ast.FnDecl, n: Str) -> Str {
+    (if d.bench { "bench" } else { "test" }) + " \"" + n + "\""
+}
+
+fn symbols(d: Doc) -> mcp.J {
+    let items = match items_of(d.a) {
+        Some(items) => mine(0, items),
+        None => {
+            return JList([])
+        },
+    }
+    let sym = |name: Str, kind: Int, sp: ast.Span, whole: ast.Span| obj([("name", jstr(name)), ("kind", jint(kind)), ("range", srange(d.text, whole)), ("selectionRange", srange(d.text, sp))])
+    JList(items.map(|it| match it {
+        IFn(f) => {
+            let name = match f.test {
+                Some(n) => test_label(f, n),
+                None => f.name,
+            }
+            // a table test's case selects its own text
+            let sel = match f.table {
+                Some(t) => t.cases.span,
+                None => f.span,
+            }
+            sym(name, 12, sel, ast.merge(f.span, f.body.span))
+        },
+        IStruct(s) => sym(s.name, 23, s.span, s.span),
+        IEnum(e) => sym(e.name, 10, e.span, e.span),
+        IIface(i) => sym(i.name, 11, i.span, i.span),
+        IType(t) => sym(t.name, 26, t.span, t.span),
+    }))
+}
+
+// ---------- code actions ----------
+
+fn actions(sv: Server, st: State, d: Doc, lo: Int, hi: Int) -> mcp.J {
+    let mut out: List[mcp.J] = []
+    for g in d.diags + d.lints {
+        let fx = match g.fix {
+            Some(fx) if g.span.lo <= hi && lo <= g.span.hi => fx,
+            _ => {
+                continue
+            },
+        }
+        // a fix may be in another file: the field to mark `pub`
+        let files = fx.edits.map(|e| e.at.file).distinct().sort()
+        let changes = files.map(|f| {
+            let (uri, text) = if f == 0 { (d.uri, d.text) } else { (uri_for(sv, st, path_of(d.a.files, f), text_of(d.a.files, f)), text_of(d.a.files, f)) }
+            (uri, JList(fx.edits.filter(|e| e.at.file == f).map(|e| obj([("range", srange(text, e.at)), ("newText", jstr(e.replacement))]))))
+        })
+        out.push(obj([
+            ("title", jstr(fx.message)),
+            ("kind", jstr("quickfix")),
+            ("diagnostics", JList([diag_json(d.text, g)])),
+            ("isPreferred", JBool(true)),
+            ("edit", obj([("changes", JObj(changes))])),
+        ]))
+    }
+    JList(out)
+}
+
+// ---------- rename ----------
+
+fn rename(sv: Server, st: State, d: Doc, off: Int, nw: Str) -> Result[mcp.J, Str] {
+    let (p, c) = match (d.a.program, d.a.checked) {
+        (Some(p), Some(c)) => (p, c),
+        _ => {
+            return Err("the file has errors that stop it from loading")
+        },
+    }
+    let files = d.a.files
+    let base = overlay(st, d.path)
+    let load = |changed: List[(Int, Str)]| {
+        let mut ov = base
+        let mut main = d.text
+        for (f, t) in changed {
+            if f == 0 {
+                main = t
+            } else {
+                ov[path_of(files, f)] = t
+            }
+        }
+        let b = analyze(sv, d.path, main, ov)
+        refs.Reloaded { program: b.program, diags: b.all }
+    }
+    match refs.rename(p, c.prelude, d.a.all, load, 0, off, nw) {
+        Err(m) => Err(m),
+        Ok(edits) => Ok(obj([("changes", JObj(edits.map(|fe| {
+            let text = text_of(files, fe.0)
+            (uri_for(sv, st, path_of(files, fe.0), text), JList(fe.1.map(|e| obj([("range", srange(text, e.at)), ("newText", jstr(e.replacement))]))))
+        })))])),
+    }
+}
+
+// ---------- completion ----------
+
+fn keywords() -> List[Str] {
+    ["fn", "let", "mut", "if", "else", "match", "for", "in", "while", "return", "struct", "enum", "true", "false", "group", "break", "continue"]
+}
+
+fn item(kind: Int, label: Str, detail: Str) -> mcp.J {
+    obj([("label", jstr(label)), ("kind", jint(kind)), ("detail", jstr(detail))])
+}
+
+fn general_completions(sv: Server, st: State, d: Doc, off: Int) -> List[mcp.J] {
+    let kws = keywords().map(|k| item(14, k, "keyword"))
+    let items = match items_of(d.a) {
+        Some(items) => mine(0, items),
+        None => {
+            return label_completions(sv, st, d, off) + kws
+        },
+    }
+    let es = d.a.program.map(|p| p.state)
+    let show = |e: ast.Expr| match es {
+        Some(s) => s.show(s.type_of(e)),
+        None => "",
+    }
+    let mut globals: List[mcp.J] = []
+    for it in items {
+        match it {
+            IFn(f) if f.test.is_none() && !f.name.contains(":") => globals.push(item(3, f.name, hover.fn_signature(d.a.files, d.text, f))),
+            IStruct(s) => globals.push(item(22, s.name, "struct")),
+            IEnum(e) => {
+                globals.push(item(13, e.name, "enum"))
+                for v in e.variants {
+                    globals.push(item(20, v.name, e.name))
+                }
+            },
+            _ => {},
+        }
+    }
+    // locals: what the enclosing function defines before the cursor
+    let mut locals: List[mcp.J] = []
+    for it in items {
+        if let IFn(f) = it && f.body.span.lo <= off && off <= f.body.span.hi {
+            let mut seen: List[Str] = []
+            for p in f.params {
+                seen.push(p.name)
+                locals.push(item(6, p.name, slice(d.text, p.ty.span)))
+            }
+            let mut blocks = [f.body]
+            for e in hover.exprs(f.body) {
+                match e.desc {
+                    EBlock(b) | EIf(_, b, _) | EGroup(_, _, _, b) => blocks.push(b),
+                    _ => {},
+                }
+            }
+            for b in blocks {
+                for (n, t) in lets(b, off, show) {
+                    if !seen.contains(n) {
+                        seen.push(n)
+                        locals.push(item(6, n, t))
+                    }
+                }
+            }
+        }
+    }
+    label_completions(sv, st, d, off) + locals + globals + kws + [
+        item(3, "panic", "panic(Str)"),
+        item(3, "assert", "assert(Bool)"),
+        item(3, "assert_eq", "assert_eq(T, T)"),
+        item(3, "keep", "keep(T)"),
+        item(3, "channel", "channel(Int) -> Chan[T]"),
+        item(3, "atomic", "atomic(Int) -> Atomic"),
+        item(3, "shared", "shared(T) -> Shared[T]"),
+        item(3, "default", "default() -> T, the default of a type with @derive(default)"),
+        item(3, "embed", "embed(\"path\") -> Str, read at compile time"),
+        item(3, "embed_bytes", "embed_bytes(\"path\") -> Bytes, read at compile time"),
+        item(3, "embed_dir", "embed_dir(\"path\") -> Map[Str, Bytes], every file under a directory, read at compile time"),
+    ]
+}
+
+fn is_ident_byte(c: Int) -> Bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+}
+
+// The modules the file names with `use`: the name it uses each by, and
+// its path (`use util/strings as s` is ("s", "util/strings")).
+fn use_paths(text: Str) -> List[(Str, Str)] {
+    let mut out: List[(Str, Str)] = []
+    for l in text.split("\n") {
+        let l = l.trim()
+        if !l.starts_with("use ") {
+            continue
+        }
+        let r = l.slice(4, l.len()).trim()
+        let bs = r.bytes()
+        let mut n = 0
+        while n < bs.len() && (is_ident_byte(bs[n]) || bs[n] == 47) {
+            n = n + 1
+        }
+        if n == 0 {
+            continue
+        }
+        let p = r.slice(0, n)
+        let words = r.slice(n, r.len()).trim().split(" ").filter(|w| w != "")
+        let alias = match words {
+            ["as", a, ..] if a.bytes().all(is_ident_byte) => Some(a),
+            _ => None,
+        }
+        out.push((ast.Use { path: p, alias, span: ast.Span { file: 0, lo: 0, hi: 0 } }.name(), p))
+    }
+    out
+}
+
+// After `json.`: the pub functions, types and variants of module json,
+// as the program read it.
+fn module_completions(sv: Server, st: State, d: Doc, name: Str) -> Option[List[mcp.J]] {
+    let mpath = match use_paths(d.text).find(|u| u.0 == name) {
+        Some(u) => u.1,
+        None => {
+            return None
+        },
+    }
+    let src = match module_text(sv, st, d, mpath) {
+        Some(t) => t,
+        None => {
+            return Some([])
+        },
+    }
+    let f = match parser.parse_file(src, 0, 1) {
+        Ok((f, _)) => f,
+        Err(_) => {
+            return Some([])
+        },
+    }
+    let documented = |kind: Int, label: Str, detail: Str, sp: ast.Span| {
+        let dc = doc.doc_above(src, src.bytes(), sp.lo)
+        let base = [("label", jstr(label)), ("kind", jint(kind)), ("detail", jstr(detail))]
+        obj(if dc == "" { base } else { base + [("documentation", obj([("kind", jstr("markdown")), ("value", jstr(dc))]))] })
+    }
+    let mut out: List[mcp.J] = []
+    for it in f.items {
+        match it {
+            IFn(x) if x.public && x.test.is_none() && !(x.params.first().map(|p| p.name == "self") ?? false) => out.push(documented(3, x.name, doc.fn_sig(src, x), x.span)),
+            IStruct(x) if x.public => out.push(documented(22, x.name, "struct", x.span)),
+            IIface(x) if x.public => out.push(documented(8, x.name, "interface", x.span)),
+            IType(x) if x.public => out.push(documented(25, x.name, "type", x.span)),
+            IEnum(x) if x.public => {
+                out.push(documented(13, x.name, "enum", x.span))
+                for v in x.variants {
+                    out.push(documented(20, v.name, x.name, v.span))
+                }
+            },
+            _ => {},
+        }
+    }
+    Some(out)
+}
+
+// The text of module `mpath` that the document uses: as the program last
+// loaded it, else beside the file or open in the editor, else the
+// standard library's.
+fn module_text(sv: Server, st: State, d: Doc, mpath: Str) -> Option[Str] {
+    let named = |f: diag.Source| f.path.ends_with("/" + mpath + ".lmn") || f.path == mpath + ".lmn"
+    match (d.a.files + d.known).find(named) {
+        Some(f) => {
+            return Some(f.text)
+        },
+        None => {},
+    }
+    let beside = paths.concat(paths.dirname(d.path), mpath + ".lmn")
+    match st.docs.values().find(|o| o.path == beside) {
+        Some(o) => {
+            return Some(o.text)
+        },
+        None => {},
+    }
+    match sv.fs.read(sv.place.locate(beside)) {
+        Ok(t) => Some(t),
+        Err(_) => sources.std().get(mpath + ".lmn"),
+    }
+}
+
+// The members after `recv.` or `recv.pre`; None when the cursor is not
+// after a dot.
+fn member_completions(sv: Server, st: State, d: Doc, off: Int) -> Option[List[mcp.J]] {
+    let text = d.text
+    let bs = text.bytes()
+    let off = off.min(bs.len())
+    let mut start = off
+    while start > 0 && is_ident_byte(bs[start - 1]) {
+        start = start - 1
+    }
+    if start == 0 || bs[start - 1] != 46 {
+        return None
+    }
+    let dot = start - 1
+    // after `recv?.`, the receiver ends before the `?` and the members are
+    // those of the value in the Option
+    let safe = dot > 0 && bs[dot - 1] == 63
+    let recv_end = if safe { dot - 1 } else { dot }
+    let mut w = dot
+    while w > 0 && is_ident_byte(bs[w - 1]) {
+        w = w - 1
+    }
+    let before = text.slice(w, dot)
+    if before != "" && (w == 0 || bs[w - 1] != 46) {
+        match module_completions(sv, st, d, before) {
+            Some(l) => {
+                return Some(l)
+            },
+            None => {},
+        }
+    }
+    // Two ways to turn the text into a program where the receiver ends at
+    // the dot: cut the rest of the line (`recv.|name(args)`), or drop just
+    // the word being completed (receivers spanning lines).
+    let mut stop = off
+    while stop < bs.len() && is_ident_byte(bs[stop]) {
+        stop = stop + 1
+    }
+    let mut eol = off
+    while eol < bs.len() && bs[eol] != 10 {
+        eol = eol + 1
+    }
+    let ov = overlay(st, d.path)
+    for patched in [text.slice(0, recv_end) + text.slice(eol, text.len()), text.slice(0, recv_end) + text.slice(stop, text.len())] {
+        let a = analyze(sv, d.path, patched, ov)
+        let (p, c) = match (a.program, a.checked) {
+            (Some(p), Some(c)) => (p, c),
+            _ => {
+                continue
+            },
+        }
+        let mut best: Option[ast.Expr] = None
+        for it in p.items {
+            if let IFn(f) = it {
+                for e in hover.exprs(f.body) {
+                    if e.span.hi == recv_end && e.span.file == 0 {
+                        best = match best {
+                            Some(b) if b.span.hi - b.span.lo <= e.span.hi - e.span.lo => Some(b),
+                            _ => Some(e),
+                        }
+                    }
+                }
+            }
+        }
+        match best {
+            Some(e) => {
+                return Some(members(a, p, c, e, safe))
+            },
+            None => {},
+        }
+    }
+    Some([])
+}
+
+fn members(a: Analysis, p: refs.Program, c: typecheck.Checked, e: ast.Expr, safe: Bool) -> List[mcp.J] {
+    let st = p.state
+    let t = match st.repr(st.type_of(e)) {
+        TNamed(n, [inner]) if safe && n == "Option" => st.repr(inner),
+        t => t,
+    }
+    let show = |x: types.Ty| st.show(x)
+    let sig = |m: builtins.Method| "{m.name}({m.params.map(show).join(", ")}) -> {show(m.result)}"
+    let builtin = builtins.methods(t, TVar(-1)).map(|m| item(2, m.name, sig(m)))
+    // what this file may name: the fields of its own structs, and the
+    // `pub` ones of others
+    let mut structs: Map[Str, ast.StructDecl] = map()
+    for it in c.items {
+        if let IStruct(s) = it {
+            structs[s.name] = s
+        }
+    }
+    let forwarded = a.loaded.map(|l| l.forwarders) ?? []
+    let fn_names = c.items.flat_map(|it| match it {
+        IFn(f) if !forwarded.contains(f.name) => [f.name],
+        _ => [],
+    })
+    let has_method = |u: Str, m: Str| fn_names.contains(u + "::" + m)
+    let fields = match t {
+        TCap(n) if n == "Root" => builtins.root_fields().map(|f| item(5, f.0, show(f.1))),
+        TNamed(n, _) => match structs.get(n) {
+            Some(s) => {
+                let declared = s.fields.filter(|f| ast.shows(s, 0, f.name)).map(|f| item(5, f.name, slice(text_of(a.files, f.ty.span.file), f.ty.span)))
+                declared + forwarders.promoted_fields(structs, s, 0, has_method).map(|x| item(5, x.0, show_te(x.1) + " (from " + x.2 + ")"))
+            },
+            None => [],
+        },
+        _ => [],
+    }
+    let methods = match t {
+        TGroup(r) => [item(2, "go", "go(fn() -> {show(r)}) -> ()")],
+        TNamed(n, _) => {
+            // methods declared with `self: n`, in this file or another
+            // module, those struct embedding promotes included
+            let pre = n + "::"
+            let reached = |m: Str| !forwarded.contains(pre + m) || forwarders.reaches(structs, n, m, 0, has_method)
+            let own = c.items.flat_map(|it| match it {
+                IFn(f) if f.name.starts_with(pre) && f.test.is_none() && reached(f.name.slice(pre.len(), f.name.len())) => [item(2, f.name.slice(pre.len(), f.name.len()), hover.fn_signature(a.files, text_of(a.files, f.span.file), f))],
+                _ => [],
+            })
+            own + builtin
+        },
+        _ => builtin,
+    }
+    // the built-in methods written in Limen (std/methods.lmn)
+    let limen_methods = match builtins.type_name(t) {
+        None => [],
+        Some(tn) => {
+            let pre = tn + "::"
+            c.prelude.flat_map(|it| match it {
+                IFn(f) if f.name.starts_with(pre) => [item(2, f.name.slice(pre.len(), f.name.len()), hover.fn_signature(a.files, text_of(a.files, f.span.file), f))],
+                _ => [],
+            })
+        },
+    }
+    fields + methods + limen_methods
+}
+
+// A type as written, its names as the program has them (Embed.show_ty).
+fn show_te(t: ast.TyExpr) -> Str {
+    match t.desc {
+        TyName(n, []) => n,
+        TyName(n, [i]) if n == "dyn" => "dyn " + show_te(i),
+        TyName(n, args) if n.starts_with("#tuple") => "(" + args.map(show_te).join(", ") + ")",
+        TyName(n, args) => n + "[" + args.map(show_te).join(", ") + "]",
+        TyUnit => "()",
+        TyFn(ps, r) => "fn(" + ps.map(show_te).join(", ") + ") -> " + show_te(r),
+        TyMut(x) => "mut " + show_te(x),
+        TyInt(k) => "{k}",
+    }
+}
+
+// Inside the parentheses of `f(` or `x.m(`: the parameter names of `f`
+// (or of the methods named `m`) as named-argument labels, `retries: `.
+// When the file does not load (the call is not closed yet), the call is
+// closed right after its `(` and the rest of the line dropped.
+fn label_completions(sv: Server, st: State, d: Doc, off: Int) -> List[mcp.J] {
+    let text = d.text
+    let bs = text.bytes()
+    let mut i = off.min(bs.len()) - 1
+    let mut depth = 0
+    let mut open: Option[Int] = None
+    while i >= 0 {
+        let c = bs[i]
+        if c == 41 || c == 93 || c == 125 {
+            depth = depth + 1
+        } else if c == 40 && depth == 0 {
+            open = Some(i)
+            break
+        } else if c == 40 || c == 91 || c == 123 {
+            if depth == 0 {
+                break
+            }
+            depth = depth - 1
+        }
+        i = i - 1
+    }
+    let p = match open {
+        Some(p) => p,
+        None => {
+            return []
+        },
+    }
+    let mut s = p
+    while s > 0 && is_ident_byte(bs[s - 1]) {
+        s = s - 1
+    }
+    let name = text.slice(s, p)
+    let is_method = s > 0 && bs[s - 1] == 46
+    if name == "" {
+        return []
+    }
+    let items = match items_of(d.a) {
+        Some(items) => Some(items),
+        None => {
+            let mut eol = p
+            while eol < bs.len() && bs[eol] != 10 {
+                eol = eol + 1
+            }
+            items_of(analyze(sv, d.path, text.slice(0, p) + "()" + text.slice(eol, text.len()), overlay(st, d.path)))
+        },
+    }
+    let fns = match items {
+        Some(items) => mine(0, items),
+        None => {
+            return []
+        },
+    }
+    fns.flat_map(|it| match it {
+        IFn(f) if f.test.is_none() && (if is_method { f.name.ends_with("::" + name) } else { f.name == name }) => f.params.filter(|x| x.name != "self").map(|x| obj([
+            ("label", jstr(x.name + ":")),
+            ("kind", jint(5)),
+            ("detail", jstr(slice(text, x.ty.span))),
+            ("insertText", jstr(x.name + ": ")),
+        ])),
+        _ => [],
+    })
+}
+
+// The names `let` and `for` bind in `b` (and the loops in it) before `off`.
+fn lets(b: ast.Block, off: Int, show: fn(ast.Expr) -> Str) -> List[(Str, Str)] {
+    let mut out: List[(Str, Str)] = []
+    for s in b.stmts {
+        match s.desc {
+            SLet(_, n, nsp, _, e) if nsp.lo < off && !n.starts_with("$") => out.push((n, show(e))),
+            SFor(n, nsp, _, body) => {
+                if nsp.lo < off {
+                    out.push((n, ""))
+                }
+                out = out + lets(body, off, show)
+            },
+            SWhile(_, body) => {
+                out = out + lets(body, off, show)
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+// ---------- semantic tokens ----------
+//
+// What the checker knows that a TextMate grammar cannot: whether `x` in
+// `x.f` is a module or a value, a parameter or a local, and which values
+// and types hold authority. `capability` is its own token type for the
+// built-in capabilities (`Net`, `Fs`, ...) and a modifier on everything
+// else whose type holds one: a struct that keeps a `Net`, a parameter of
+// that struct's type, a field holding an `Fs`.
+
+struct Sem {
+    at: Int,
+    len: Int,
+    kind: Str,
+    mods: List[Str],
+}
+
+fn te_holds(st: env.State, te: ast.TyExpr) -> Bool {
+    match te.desc {
+        TyName(n, args) => builtins.cap_names().contains(n) || st.subst.authority.contains(n) || args.any(|a| te_holds(st, a)),
+        TyFn(ps, r) => te_holds(st, r) || ps.any(|a| te_holds(st, a)),
+        TyMut(t) => te_holds(st, t),
+        _ => false,
+    }
+}
+
+// Every block of `b`: itself, and those inside it.
+fn blocks_in(b: ast.Block) -> List[ast.Block] {
+    let mut out: List[ast.Block] = []
+    let mut todo = [b]
+    for e in hover.exprs(b) {
+        match e.desc {
+            EBlock(x) | EIf(_, x, _) | EGroup(_, _, _, x) => todo.push(x),
+            _ => {},
+        }
+    }
+    while !todo.is_empty() {
+        let x = todo.pop() ?? b
+        out.push(x)
+        for s in x.stmts {
+            match s.desc {
+                SWhile(_, y) | SFor(_, _, _, y) | SForPat(_, _, y) | SDefer(y) => todo.push(y),
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+fn each_stmt(b: ast.Block) -> List[ast.Stmt] {
+    blocks_in(b).flat_map(|x| x.stmts)
+}
+
+// The tokens of the document's file, in order. The names refs.lmn found
+// decide most kinds; walking the bodies adds the built-in methods, fields
+// and functions, and the source's own tokens the module names (`use m`,
+// `m.f`).
+fn semantic_tokens(d: Doc, p: refs.Program, occs: List[refs.Occ]) -> List[Sem] {
+    let st = p.state
+    let texts = p.files.map(|f| (f.text, f.text.bytes()))
+    let caps = builtins.cap_names()
+    let holds = |t: types.Ty| !st.subst.caps_in(t, []).is_empty()
+    let mut params: Map[Str, Bool] = map()
+    let mut mutables: Map[Str, Bool] = map()
+    let mut capl: Map[Str, Bool] = map()
+    let mut ty_at: Map[Int, types.Ty] = map()
+    let mut field_caps: Map[Str, Bool] = map()
+    let mut kinds: Map[Str, Str] = map()
+    let mut extra: List[Sem] = []
+    let local = |sp: ast.Span| "l:{sp.file}#{sp.lo}"
+    let mut tes: List[ast.TyExpr] = []
+    let mut found: List[(ast.Span, Str, Str, List[Str])] = []
+    for it in p.items {
+        match it {
+            IStruct(s) => {
+                kinds[s.name] = "struct"
+                for f in s.fields {
+                    if te_holds(st, f.ty) {
+                        field_caps["d:" + s.name + "#" + f.name] = true
+                    }
+                }
+            },
+            IEnum(e) => {
+                kinds[e.name] = "enum"
+            },
+            IIface(i) => {
+                kinds[i.name] = "interface"
+            },
+            IType(a) => {
+                kinds[a.name] = "type"
+            },
+            IFn(_) => {},
+        }
+    }
+    for it in mine(0, p.items) {
+        match it {
+            IFn(f) => {
+                for x in f.params {
+                    params[local(x.span)] = true
+                    if x.mutable {
+                        mutables[local(x.span)] = true
+                    }
+                    if te_holds(st, x.ty) {
+                        capl[local(x.span)] = true
+                    }
+                    tes.push(x.ty)
+                }
+                match f.ret {
+                    Some(t) => tes.push(t),
+                    None => {},
+                }
+                for s in each_stmt(f.body) {
+                    match s.desc {
+                        SLet(m, _, nsp, t, e) => {
+                            ty_at[nsp.lo] = st.type_of(e)
+                            if m {
+                                mutables[local(nsp)] = true
+                            }
+                            match t {
+                                Some(t) => tes.push(t),
+                                None => {},
+                            }
+                        },
+                        SFor(_, nsp, e, _) => match st.repr(st.type_of(e)) {
+                            TList(t) | TArray(t, _) => {
+                                ty_at[nsp.lo] = t
+                            },
+                            _ => {},
+                        },
+                        _ => {},
+                    }
+                }
+                for e in hover.exprs(f.body) {
+                    match e.desc {
+                        EVar(n) => {
+                            ty_at[e.span.lo] = st.type_of(e)
+                            if n != "" && !n.contains(".") && !n.contains(":") && !n.contains("$") {
+                                let c = n.bytes()[0]
+                                if c >= 65 && c <= 90 {
+                                    found.push((e.span, n, "enumMember", ["defaultLibrary"]))
+                                } else {
+                                    match st.repr(st.type_of(e)) {
+                                        TFn(..) => found.push((e.span, n, "function", ["defaultLibrary"])),
+                                        _ => {},
+                                    }
+                                }
+                            }
+                        },
+                        EMethod(_, name, nsp, _) => found.push((nsp, name, "method", [])),
+                        EField(_, name, nsp) => found.push((nsp, name, "property", if holds(st.type_of(e)) { ["capability"] } else { [] })),
+                        EClosure(ps, _) => {
+                            let pts = match st.repr(st.type_of(e)) {
+                                TFn(pts, _) if pts.len() == ps.len() => pts,
+                                _ => [],
+                            }
+                            for (i, x) in ps.with_index() {
+                                params[local(x.span)] = true
+                                match x.ty {
+                                    Some(t) => {
+                                        match t.desc {
+                                            TyMut(_) => {
+                                                mutables[local(x.span)] = true
+                                            },
+                                            _ => {},
+                                        }
+                                        tes.push(t)
+                                    },
+                                    None => {},
+                                }
+                                match pts.get(i) {
+                                    Some(TMut(pt)) => {
+                                        ty_at[x.span.lo] = pt
+                                    },
+                                    Some(pt) => {
+                                        ty_at[x.span.lo] = pt
+                                    },
+                                    None => {},
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            IStruct(s) => {
+                for f in s.fields {
+                    tes.push(f.ty)
+                }
+            },
+            IEnum(e) => {
+                for v in e.variants {
+                    tes = tes + v.payload
+                }
+            },
+            IIface(i) => {
+                // an interface method's parameters have no uses, so no
+                // occurrence: the name is marked here
+                for m in i.methods {
+                    for x in m.params {
+                        found.push((x.span, x.name, "parameter", ["declaration", if x.mutable { "mutable" } else { "readonly" }]))
+                        tes.push(x.ty)
+                    }
+                    match m.ret {
+                        Some(t) => tes.push(t),
+                        None => {},
+                    }
+                }
+            },
+            IType(a) => tes.push(a.body),
+        }
+    }
+    // the built-in capabilities named in types
+    while !tes.is_empty() {
+        let te = tes.pop() ?? ast.TyExpr { desc: TyUnit, span: ast.Span { file: -1, lo: 0, hi: 0 } }
+        match te.desc {
+            TyName(n, args) => {
+                if caps.contains(n) {
+                    found.push((te.span, n, "capability", []))
+                }
+                tes = tes + args
+            },
+            TyFn(ps, r) => {
+                tes = tes + ps + [r]
+            },
+            TyMut(t) => tes.push(t),
+            _ => {},
+        }
+    }
+    for (sp, name, kind, mods) in found {
+        match refs.name_span(texts, sp, name) {
+            Some(x) if x.file == 0 => extra.push(Sem { at: x.lo, len: x.hi - x.lo, kind, mods }),
+            _ => {},
+        }
+    }
+    let occs = occs.filter(|o| o.span.file == 0 && o.name != "_")
+    // a local holds authority when a use or its definition has such a type
+    for o in occs {
+        if o.key.starts_with("l") {
+            match ty_at.get(o.span.lo) {
+                Some(t) if holds(t) => {
+                    capl[o.key] = true
+                },
+                _ => {},
+            }
+        }
+    }
+    let named = occs.map(|o| {
+        let name = o.key.slice(2, o.key.len())
+        let (kind, mods) = match o.key.slice(0, 1) {
+            "f" => (if name.contains("::") { "method" } else { "function" }, []),
+            "t" => (kinds.get(name) ?? "type", if st.subst.authority.contains(name) { ["capability"] } else { [] }),
+            "v" => ("enumMember", []),
+            "d" => ("property", if field_caps.contains(o.key) { ["capability"] } else { [] }),
+            "m" => ("method", []),
+            _ => (if params.contains(o.key) { "parameter" } else { "variable" }, (if mutables.contains(o.key) { ["mutable"] } else { ["readonly"] }) + if capl.contains(o.key) { ["capability"] } else { [] }),
+        }
+        // `S { name }` is a field and a local at once: the local wins
+        let rank = if o.key.starts_with("l") { 0 } else { 1 }
+        (o.span.lo, rank, Sem { at: o.span.lo, len: o.span.hi - o.span.lo, kind, mods: (if o.def { ["declaration"] } else { [] }) + mods })
+    }).sort_by(|x| (x.0, x.1)).map(|x| x.2)
+    // module names, from the source: `use m`, and `m.` before a name where
+    // m is a module this file uses
+    let uses = use_paths(d.text).map(|u| u.0)
+    let modules = module_tokens(d.text, 0, uses)
+    let mut seen: Map[Int, Bool] = map()
+    let mut all: List[Sem] = []
+    for s in named + modules + extra.reverse() {
+        if !seen.contains(s.at) {
+            seen[s.at] = true
+            all.push(s)
+        }
+    }
+    all.sort_by(|s| s.at)
+}
+
+fn module_tokens(src: Str, base: Int, uses: List[Str]) -> List[Sem] {
+    let toks = match lexer.lex_at(src, base) {
+        Ok(t) => t,
+        Err(_) => {
+            return []
+        },
+    }
+    let n = toks.len()
+    let kind = |k: Int| if k >= 0 && k < n { toks[k].kind } else { End }
+    let mut out: List[Sem] = []
+    let mut i = 0
+    while i < n {
+        match toks[i].kind {
+            Ident(m) => {
+                let after_use = match kind(i - 1) {
+                    Keyword(k) => k == "use",
+                    _ => false,
+                }
+                let dot_after = match kind(i + 1) {
+                    Symbol(sy) => sy == "." && toks[i].hi == toks[i + 1].lo,
+                    _ => false,
+                }
+                let name_next = match kind(i + 2) {
+                    Ident(_) => true,
+                    _ => false,
+                }
+                let dot_before = match kind(i - 1) {
+                    Symbol(sy) => sy == "." || sy == "?.",
+                    _ => false,
+                }
+                if after_use || (uses.contains(m) && dot_after && name_next && !dot_before) {
+                    out.push(Sem { at: toks[i].lo, len: m.len(), kind: "namespace", mods: [] })
+                }
+            },
+            StrLit(parts) => {
+                for part in parts {
+                    match part {
+                        Interp(code, off) => {
+                            out = out + module_tokens(code, off, uses)
+                        },
+                        Lit(_) => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+        i = i + 1
+    }
+    out
+}
+
+// LSP's encoding: each token as five numbers, its line and start relative
+// to the previous token's, its length, its type and its modifiers as bits.
+// Only the tokens starting in [lo, hi).
+fn encode_tokens(text: Str, lo: Int, hi: Int, toks: List[Sem]) -> mcp.J {
+    let bs = text.bytes()
+    let tt = token_types()
+    let tm = token_modifiers()
+    let mut line = 0
+    let mut line_start = 0
+    let mut scanned = 0
+    let mut prev_line = 0
+    let mut prev_col = 0
+    let mut out: List[mcp.J] = []
+    for s in toks {
+        if s.at < lo || s.at >= hi {
+            continue
+        }
+        while scanned < s.at && scanned < bs.len() {
+            if bs[scanned] == 10 {
+                line = line + 1
+                line_start = scanned + 1
+            }
+            scanned = scanned + 1
+        }
+        let col = s.at - line_start
+        let dl = line - prev_line
+        let dc = if dl == 0 { col - prev_col } else { col }
+        let mut bits = 0
+        for m in s.mods {
+            match position_in(tm, m) {
+                Some(i) => {
+                    bits = bits | (1 << i)
+                },
+                None => {},
+            }
+        }
+        out.push(jint(dl))
+        out.push(jint(dc))
+        out.push(jint(s.len))
+        out.push(jint(position_in(tt, s.kind) ?? -1))
+        out.push(jint(bits))
+        prev_line = line
+        prev_col = col
+    }
+    obj([("data", JList(out))])
+}
+
+fn position_in(xs: List[Str], x: Str) -> Option[Int] {
+    xs.with_index().find(|p| p.1 == x).map(|p| p.0)
+}
+
+// The document's tokens, worked out now if they are not yet.
+fn sem_of(mut st: State, uri: Str) -> List[Sem] {
+    let occs = occs_of(mut st, uri)
+    let d = match st.docs.get(uri) {
+        Some(d) => d,
+        None => {
+            return []
+        },
+    }
+    match d.sem {
+        Some(s) => s,
+        None => {
+            let s = match d.a.program {
+                Some(p) => semantic_tokens(d, p, occs),
+                None => [],
+            }
+            st.docs[uri] = { d with sem: Some(s) }
+            s
+        },
+    }
+}
+
+// ---------- the protocol ----------
+
+fn token_types() -> List[Str] {
+    ["namespace", "type", "struct", "enum", "interface", "enumMember", "function", "method", "parameter", "variable", "property", "capability"]
+}
+
+fn token_modifiers() -> List[Str] {
+    ["declaration", "readonly", "mutable", "capability", "defaultLibrary"]
+}
+
+fn capabilities() -> mcp.J {
+    obj([
+        ("textDocumentSync", obj([("openClose", JBool(true)), ("change", jint(1)), ("save", JBool(true))])),
+        ("hoverProvider", JBool(true)),
+        ("definitionProvider", JBool(true)),
+        ("completionProvider", obj([("triggerCharacters", JList([jstr(".")]))])),
+        ("codeActionProvider", JBool(true)),
+        ("documentSymbolProvider", JBool(true)),
+        ("referencesProvider", JBool(true)),
+        ("renameProvider", obj([("prepareProvider", JBool(true))])),
+        ("semanticTokensProvider", obj([
+            ("legend", obj([("tokenTypes", JList(token_types().map(jstr))), ("tokenModifiers", JList(token_modifiers().map(jstr)))])),
+            ("full", JBool(true)),
+            ("range", JBool(true)),
+        ])),
+    ])
+}
+
+fn response(id: mcp.J, result: mcp.J) -> mcp.J {
+    obj([("jsonrpc", jstr("2.0")), ("id", id), ("result", result)])
+}
+
+fn error(id: mcp.J, code: Int, message: Str) -> mcp.J {
+    obj([("jsonrpc", jstr("2.0")), ("id", id), ("error", obj([("code", jint(code)), ("message", jstr(message))]))])
+}
+
+// The document at params.textDocument, and the offset of params.position.
+fn position(st: State, params: mcp.J) -> Option[(Doc, Int)] {
+    let uri = str_of(at_path(params, ["textDocument", "uri"]))
+    match st.docs.get(uri) {
+        Some(d) => Some((d, hover.offset_of(d.text, int_of(at_path(params, ["position", "line"])), int_of(at_path(params, ["position", "character"]))))),
+        None => None,
+    }
+}
+
+fn offset(text: Str, p: mcp.J) -> Int {
+    hover.offset_of(text, int_of(mcp.member("line", p)), int_of(mcp.member("character", p)))
+}
+
+// What to send for one message.
+fn handle(sv: Server, mut st: State, msg: mcp.J) -> List[mcp.J] {
+    let id = mcp.member("id", msg)
+    let params = mcp.member("params", msg)
+    let reply = |r: mcp.J| if is_null(id) { [] } else { [response(id, r)] }
+    let doc_uri = str_of(at_path(params, ["textDocument", "uri"]))
+    match str_of(mcp.member("method", msg)) {
+        "initialize" => reply(obj([("capabilities", capabilities()), ("serverInfo", obj([("name", jstr("limen")), ("version", jstr("0.3"))]))])),
+        "initialized" => [],
+        "shutdown" => {
+            st.shutdown = true
+            reply(JNull)
+        },
+        "exit" => {
+            st.exit = true
+            []
+        },
+        "textDocument/didOpen" => open_doc(sv, mut st, doc_uri, str_of(at_path(params, ["textDocument", "text"])), true, true),
+        "textDocument/didChange" => match mcp.member("contentChanges", params) {
+            JList(changes) if !changes.is_empty() => open_doc(sv, mut st, doc_uri, str_of(mcp.member("text", changes[changes.len() - 1])), true, false),
+            _ => [],
+        },
+        "textDocument/didSave" => {
+            // what is saved can be linted: this document, and the open
+            // ones whose program uses it
+            let d = match st.docs.get(doc_uri) {
+                Some(d) => d,
+                None => {
+                    return []
+                },
+            }
+            let mut out: List[mcp.J] = []
+            let users = st.docs.values().filter(|o| o.uri == doc_uri || o.paths.contains(d.path)).map(|o| o.uri).sort()
+            for u in users {
+                match st.docs.get(u) {
+                    Some(o) if lintable(sv, o) => {
+                        let ls = lints_of(o)
+                        if ls != o.lints {
+                            let o2 = { o with lints: ls }
+                            st.docs[u] = o2
+                            out.push(publish(o2))
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            out
+        },
+        "textDocument/didClose" => {
+            st.docs.remove(doc_uri)
+            [notification("textDocument/publishDiagnostics", obj([("uri", jstr(doc_uri)), ("diagnostics", JList([]))]))]
+        },
+        "textDocument/hover" => match position(st, params) {
+            Some((d, off)) => reply(hover_at(d, occs_of(mut st, d.uri), off)),
+            None => reply(JNull),
+        },
+        "textDocument/definition" => match position(st, params) {
+            Some((d, off)) => {
+                let occs = occs_of(mut st, d.uri)
+                match refs.at(occs, 0, off).flat_map(|o| refs.definition(occs, o.key)) {
+                    Some(def) => reply(location(sv, st, d.a.files, def.span)),
+                    None => reply(JNull),
+                }
+            },
+            None => reply(JNull),
+        },
+        "textDocument/references" => match position(st, params) {
+            Some((d, off)) => {
+                let with_decl = match at_path(params, ["context", "includeDeclaration"]) {
+                    JBool(false) => false,
+                    _ => true,
+                }
+                let occs = occs_of(mut st, d.uri)
+                match refs.at(occs, 0, off) {
+                    Some(o) => reply(JList(refs.references(occs, o.key).filter(|r| with_decl || !r.def).map(|r| location(sv, st, d.a.files, r.span)))),
+                    None => reply(JNull),
+                }
+            },
+            None => reply(JNull),
+        },
+        "textDocument/prepareRename" => match position(st, params) {
+            Some((d, off)) => match refs.at(occs_of(mut st, d.uri), 0, off) {
+                Some(o) => reply(obj([("range", srange(d.text, o.span)), ("placeholder", jstr(o.name))])),
+                None => reply(JNull),
+            },
+            None => reply(JNull),
+        },
+        "textDocument/rename" => match position(st, params) {
+            Some((d, off)) => match rename(sv, st, d, off, str_of(mcp.member("newName", params))) {
+                Ok(r) => reply(r),
+                Err(m) => [error(id, -32803, m)],
+            },
+            None => reply(JNull),
+        },
+        "textDocument/completion" => match position(st, params) {
+            Some((d, off)) => reply(JList(member_completions(sv, st, d, off) ?? general_completions(sv, st, d, off))),
+            None => reply(JList([])),
+        },
+        "textDocument/codeAction" => match st.docs.get(doc_uri) {
+            Some(d) => {
+                let r = mcp.member("range", params)
+                reply(actions(sv, st, d, offset(d.text, mcp.member("start", r)), offset(d.text, mcp.member("end", r))))
+            },
+            None => reply(JList([])),
+        },
+        "textDocument/documentSymbol" => match st.docs.get(doc_uri) {
+            Some(d) => reply(symbols(d)),
+            None => reply(JList([])),
+        },
+        "textDocument/semanticTokens/full" => match st.docs.get(doc_uri) {
+            Some(d) => reply(encode_tokens(d.text, 0, d.text.len() + 1, sem_of(mut st, doc_uri))),
+            None => reply(JNull),
+        },
+        "textDocument/semanticTokens/range" => match st.docs.get(doc_uri) {
+            Some(d) => {
+                let r = mcp.member("range", params)
+                reply(encode_tokens(d.text, offset(d.text, mcp.member("start", r)), offset(d.text, mcp.member("end", r)), sem_of(mut st, doc_uri)))
+            },
+            None => reply(JNull),
+        },
+        m => if is_null(id) { [] } else { [error(id, -32601, "method not supported: " + m)] },
+    }
+}
+
+// ---------- stdio ----------
+
+// The next message's body, None at the end of input.
+fn read_message(stdin: Stdin) -> Option[Str] {
+    let mut len: Option[Int] = None
+    while true {
+        let line = match stdin.read_line() {
+            Some(l) => l.trim(),
+            None => {
+                return None
+            },
+        }
+        if line == "" {
+            if len.is_some() {
+                break
+            }
+            continue
+        }
+        match line.index_of(":") {
+            Some(i) if line.slice(0, i).trim().to_lower() == "content-length" => {
+                len = line.slice(i + 1, line.len()).parse_int()
+            },
+            _ => {},
+        }
+    }
+    let n = len ?? 0
+    let body = stdin.read(n)
+    if body.len() < n {
+        return None
+    }
+    Some(body.to_str())
+}
+
+fn write_message(out: Stdout, j: mcp.J) {
+    let s = mcp.to_string(j)
+    out.write("Content-Length: {s.len()}\r\n\r\n" + s)
+}
+
+// Answer each message until `exit`, or the end of input: 0 after a
+// `shutdown`, 1 without one.
+pub fn serve(sv: Server) -> Int {
+    let mut st = State { docs: map(), shutdown: false, exit: false }
+    while !st.exit {
+        let body = match read_message(sv.stdin) {
+            Some(b) => b,
+            None => {
+                break
+            },
+        }
+        match mcp.parse(body) {
+            Ok(msg) => {
+                for r in handle(sv, mut st, msg) {
+                    write_message(sv.out, r)
+                }
+            },
+            Err(m) => sv.err.print("limen lsp: bad JSON: " + m),
+        }
+    }
+    if st.shutdown { 0 } else { 1 }
+}

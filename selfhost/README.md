@@ -21,9 +21,10 @@ few file tools); `limen caps selfhost/limen.lmn` shows that checking,
 lowering and C generation are pure. Like the OCaml compiler, it has the
 standard library and the C runtime built in: `selfhost/limen.toml`
 declares `src/std` and `src/runtime` embed roots, and `sources.lmn` embeds
-them, so the binary reads nothing of its own when it runs. Only the
-language server (`limen lsp`, served by the OCaml compiler installed as
-`limen-lsp`) is still OCaml only.
+them, so the binary reads nothing of its own when it runs. The language
+server `limen lsp` is still the OCaml compiler's, installed as
+`limen-lsp`, while the one written in Limen (`lsp.lmn`, run with
+`LIMEN_LSP=limen`) is tried out.
 
 What each file does, in pipeline order:
 
@@ -163,9 +164,10 @@ What each file does, in pipeline order:
   name), found in the loaded program with the checker's types, in the
   program's own files only, each with its fix when one is safe.
   `limen.lmn` applies the fixes for `--fix` and checks the program
-  again, and `mcp.lmn` answers `limen_lint` with it. The language server
-  (OCaml, `src/lsp.ml`) runs `limen lint --json` on a saved file and
-  publishes what it reports. `check.sh` holds
+  again, and `mcp.lmn` answers `limen_lint` with it. The OCaml language
+  server (`src/lsp.ml`) runs `limen lint --json` on a saved file and
+  publishes what it reports; `lsp.lmn` lints in process, when the
+  editor's text is the saved file's. `check.sh` holds
   it to the results written in `tests/lint/` (what it reports, as text
   and JSON, each file after `--fix`, and what the language server
   publishes); `LINT_ACCEPT=1 sh

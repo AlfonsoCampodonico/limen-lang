@@ -104,6 +104,9 @@ struct Setup {
     root: Str,
     // says how long loading takes, when asked (selfhost/phases.lmn)
     tm: Option[phases.Timer],
+    // the text of files open in an editor, by path, read in place of what
+    // is saved (the language server's other open documents)
+    overlay: Map[Str, Str],
 }
 
 // The modules found so far, the files read, the problems. Modules are
@@ -136,7 +139,7 @@ pub fn load(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git: Optio
 // `load`, saying how long its phases took when there is a Timer.
 pub fn load_timed(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer]) -> Program {
     match fs.read(place.locate(path)) {
-        Ok(text) => loaded(fs, std, place, path, text, git, tm),
+        Ok(text) => loaded(fs, std, place, path, text, git, tm, map()),
         Err(e) => failed([], [diag.error("E0401", diag.nowhere(), "cannot read {path}: {e}")]),
     }
 }
@@ -145,7 +148,13 @@ pub fn load_timed(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git:
 // server's program, which is nowhere on disk. Its modules and limen.toml
 // are found from `path` all the same.
 pub fn load_text(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git]) -> Program {
-    loaded(fs, std, place, path, text, git, None)
+    loaded(fs, std, place, path, text, git, None, map())
+}
+
+// `load_text`, with the modules in `overlay` (by path) read from there
+// rather than from the disk: the language server's open documents.
+pub fn load_overlay(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git], overlay: Map[Str, Str]) -> Program {
+    loaded(fs, std, place, path, text, git, None, overlay)
 }
 
 // Examples in comments, run by `limen test` as tests: a block of `//`
@@ -349,7 +358,7 @@ fn with_regex(items: List[ast.Item], uses: List[ast.Use]) -> List[ast.Use] {
     }
 }
 
-fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer]) -> Program {
+fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer], overlay: Map[Str, Str]) -> Program {
     let t0 = phases.now(tm)
     let mut files = [diag.Source { path, text }]
     // the package around the file, as a build loads it
@@ -419,7 +428,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
         None => None,
     }
     let trusted = std_manifest.map(|m| m.trust) ?? []
-    let setup = Setup { place, deps, std_names, root, tm }
+    let setup = Setup { place, deps, std_names, root, tm, overlay }
     let (f, next_id) = match parser.parse_file(text, 0, 1) {
         Ok(parsed) => parsed,
         Err(e) => {
@@ -658,13 +667,13 @@ fn find_module(fs: Fs, std: Map[Str, Str], setup: Setup, pkg: Option[Str], from:
         let local = paths.concat(if root == "" { dir } else { root }, name + ".lmn")
         let here = beside(fs, place, local, from)
         inputs.push(Beside(local, from, here))
-        return if here { read_module(fs, place, local, name, false, false, mut inputs) } else { NotFound }
+        return if here { read_module(fs, setup, local, name, false, false, mut inputs) } else { NotFound }
     }
     let local = paths.concat(dir, name + ".lmn")
     let here = beside(fs, place, local, from)
     inputs.push(Beside(local, from, here))
     if here {
-        return read_module(fs, place, local, if rel == "" { name } else { rel + "/" + name }, false, false, mut inputs)
+        return read_module(fs, setup, local, if rel == "" { name } else { rel + "/" + name }, false, false, mut inputs)
     }
     // a file in a subdirectory finds the package's root modules too
     if root != "" && root != dir {
@@ -672,7 +681,7 @@ fn find_module(fs: Fs, std: Map[Str, Str], setup: Setup, pkg: Option[Str], from:
         let there = beside(fs, place, at_root, from)
         inputs.push(Beside(at_root, from, there))
         if there {
-            return read_module(fs, place, at_root, name, false, false, mut inputs)
+            return read_module(fs, setup, at_root, name, false, false, mut inputs)
         }
     }
     let (p, from_dep, undeclared) = {
@@ -689,11 +698,17 @@ fn find_module(fs: Fs, std: Map[Str, Str], setup: Setup, pkg: Option[Str], from:
             },
         }
     }
-    read_module(fs, place, p, name, from_dep, undeclared, mut inputs)
+    read_module(fs, setup, p, name, from_dep, undeclared, mut inputs)
 }
 
-fn read_module(fs: Fs, place: disk.Place, p: Str, rel: Str, from_dep: Bool, undeclared: Bool, mut inputs: List[Input]) -> Lookup {
-    match fs.read(place.locate(p)) {
+fn read_module(fs: Fs, setup: Setup, p: Str, rel: Str, from_dep: Bool, undeclared: Bool, mut inputs: List[Input]) -> Lookup {
+    match setup.overlay.get(p) {
+        Some(text) => {
+            return Found(p, rel, text, from_dep, undeclared)
+        },
+        None => {},
+    }
+    match fs.read(setup.place.locate(p)) {
         Ok(text) => Found(p, rel, text, from_dep, undeclared),
         Err(_) => {
             inputs.push(Read(p, None))
