@@ -1,0 +1,3 @@
+pub fn c() -> Str {
+    "a_b.c"
+}

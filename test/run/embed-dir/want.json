@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "embed-dir.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["assets"],
+  "stdout": "[\"css/a.css\", \"page.html\"] b{} None\n",
+  "stderr": "",
+  "exit": 0
+}

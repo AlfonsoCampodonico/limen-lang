@@ -1,0 +1,28 @@
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let clock = root.clock
+    let l = root.listen.on("127.0.0.1:0")?
+    let addr = "127.0.0.1:{l.port()}"
+    let net = root.net.only("127.0.0.1")
+    let r = group g {
+        g.go(|| {
+            let c = l.accept() ?? { return "no accept" }
+            let t = clock.now_ms()
+            let first = c.read_within(clock, 100)
+            let waited = clock.now_ms() - t
+            let second = c.read_within(clock, 1000)
+            c.close()
+            "{first} {waited >= 90 && waited < 600} {second}"
+        })
+        g.go(|| {
+            let c = net.connect(addr) ?? { return "no connect" }
+            clock.sleep(300)
+            let w = c.write_within(clock, 1000, "hello")
+            clock.sleep(100)
+            c.close()
+            "{w}"
+        })
+    }
+    out.print(r.join("\n"))
+    Ok(())
+}

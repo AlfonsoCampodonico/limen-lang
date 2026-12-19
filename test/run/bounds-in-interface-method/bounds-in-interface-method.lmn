@@ -1,0 +1,13 @@
+struct Blob {
+    f: Float,
+}
+
+struct Keyed[T: Key] {
+    items: List[T],
+}
+
+interface Maker {
+    fn make(self) -> Keyed[Blob]
+}
+
+fn main() {}

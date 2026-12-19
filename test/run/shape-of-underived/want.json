@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "shape-of-underived.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0133",
+  "says": "`shape.of()` has no shape for `List[Plain]`: `Plain` has no `@derive(shape)`"
+}

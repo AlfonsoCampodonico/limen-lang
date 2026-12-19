@@ -1,0 +1,16 @@
+use yaml
+
+fn show(out: Stdout, s: Str) {
+    let shown = s.replace("\n", "\\n")
+    match yaml.parse(s) {
+        Ok(n) => out.print("{shown} => {n}"),
+        Err(e) => out.print("{shown} error: {e}"),
+    }
+}
+
+fn main(root: Root) {
+    let cases = ["!!str 12", "!custom x", "%TAG !e! tag:example.com,2000:app/\n---\n!e!foo bar\n", "! 12", "!!int '12'", "!!int 0x1F", "!!float 1", "!!float '.inf'", "!!bool True", "!!null ''", "!!null", "!!str", "!!seq [1]", "!!map \{a: 1\}", "!x [1]", "!!set \{a: \}", "!<tag:example.com:x> 1", "!!binary aGk=", "!!int x", "!!bool yes", "!!null 0", "!!str [1]", "!!map [1]", "!!seq x", "a: !!int b\n"]
+    for s in cases {
+        show(root.stdout, s)
+    }
+}

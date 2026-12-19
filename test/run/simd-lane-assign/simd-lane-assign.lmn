@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let mut a: Simd[Int, 4] = splat(1)
+    a[0] = 3
+}

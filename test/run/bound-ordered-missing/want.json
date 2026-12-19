@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "bound-ordered-missing.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0111"]
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "simd-load-str.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "reads from `Bytes` or a `List`"
+}

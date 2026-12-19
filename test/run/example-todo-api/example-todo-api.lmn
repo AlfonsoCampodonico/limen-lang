@@ -1,0 +1,355 @@
+// A small CRUD API: todos over HTTP and JSON, stored in SQLite.
+//
+//   GET    /todos        list them
+//   POST   /todos        create one: {"title": "buy milk"}
+//   GET    /todos/ID     read one
+//   PATCH  /todos/ID     change title and/or done: {"done": true}
+//   DELETE /todos/ID     delete one
+//
+// With no arguments it runs a demo: the server and a client in one program,
+// over loopback, with the database in memory.
+//
+//   limen run examples/todo_api.lmn --grant listen=127.0.0.1:0 --grant net=127.0.0.1
+//
+// To serve for real, on 127.0.0.1:8080 (or `serve ADDRESS`, such as
+// `serve [::]:8080` for every interface) with the database in todos.db:
+//
+//   limen run examples/todo_api.lmn --grant listen=127.0.0.1:8080 --grant fs=. -- serve
+//   curl -X POST localhost:8080/todos -d '{"title": "buy milk"}'
+//   curl localhost:8080/todos
+//
+// The handlers get the database and a way to log failures to stderr, and
+// nothing else: they cannot reach the network or any file, whatever the
+// requests say.
+use http
+use json
+use sql
+
+struct Todo {
+    id: Int,
+    title: Str,
+    done: Bool,
+}
+
+// ---------- storage ----------
+
+fn setup(db: sql.Db) -> Result[(), IoError] {
+    db.exec(sql"CREATE TABLE IF NOT EXISTS todos (id INTEGER PRIMARY KEY, title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)")?
+    Ok(())
+}
+
+// `db.all` and `db.one` read each row into a Todo, field by field by
+// column name: the compiler writes the conversion.
+
+fn all(db: sql.Db) -> Result[List[Todo], IoError] {
+    db.all(sql"SELECT id, title, done FROM todos ORDER BY id")
+}
+
+fn find(db: sql.Db, id: Int) -> Result[Option[Todo], IoError] {
+    db.one(sql"SELECT id, title, done FROM todos WHERE id = {id}")
+}
+
+// RETURNING gives the new row's id from the insert itself, so two requests
+// at once cannot see each other's id
+fn create(db: sql.Db, title: Str) -> Result[Todo, IoError] {
+    match db.one(sql"INSERT INTO todos (title) VALUES ({title}) RETURNING id, title, done")? {
+        Some(t) => Ok(t),
+        None => Err(Failed("insert returned no row")),
+    }
+}
+
+// One statement, so two changes at once cannot undo each other: a field
+// left out (NULL) keeps the value the row has when the update runs.
+fn change(db: sql.Db, id: Int, c: Changes) -> Result[Option[Todo], IoError] {
+    // a field left out is `None`, which goes in as NULL
+    db.one(sql"UPDATE todos SET title = COALESCE({c.title}, title), done = COALESCE({c.done}, done) WHERE id = {id} RETURNING id, title, done")
+}
+
+fn remove(db: sql.Db, id: Int) -> Result[Bool, IoError] {
+    let changed = db.exec(sql"DELETE FROM todos WHERE id = {id}")?
+    Ok(changed > 0)
+}
+
+// ---------- JSON ----------
+
+// `json.encode` and `json.decode` convert these structs: the compiler
+// writes the conversions, field by field.
+
+struct Problem {
+    error: Str,
+}
+
+fn reply(status: Int, body: Str) -> http.Response {
+    http.json(status, body)
+}
+
+fn problem(status: Int, message: Str) -> http.Response {
+    reply(status, json.encode(Problem { error: message }))
+}
+
+// The fields a POST or PATCH body may set. Anything else in it is ignored.
+struct Changes {
+    title: Option[Str],
+    done: Option[Bool],
+}
+
+fn read_changes(body: Str) -> Result[Changes, Str] {
+    let c: Changes = json.decode(body)?
+    match c.title {
+        Some(t) if t.trim().is_empty() => Err("title is empty"),
+        Some(t) => Ok(Changes { title: Some(t.trim()), done: c.done }),
+        None => Ok(c),
+    }
+}
+
+// ---------- routes ----------
+
+fn routes(db: sql.Db, log: fn(Str)) -> List[http.Route] {
+    [
+        http.on("GET /todos", |r, p| served(log, r, list_todos(db))),
+        http.on("POST /todos", |r, p| served(log, r, create_todo(db, r.body))),
+        http.on("GET /todos/:id", |r, p| by_id(log, r, p, |id| get_todo(db, id))),
+        http.on("PATCH /todos/:id", |r, p| by_id(log, r, p, |id| update_todo(db, id, r.body))),
+        http.on("DELETE /todos/:id", |r, p| by_id(log, r, p, |id| delete_todo(db, id))),
+    ]
+}
+
+// A database failure is the server's fault, not the request's: it is logged
+// and answered with 500, without the details.
+fn served(log: fn(Str), r: http.Request, answer: Result[http.Response, IoError]) -> http.Response {
+    match answer {
+        Ok(resp) => resp,
+        Err(e) => {
+            log("{r.method} {r.path}: {e}")
+            problem(500, "the database failed")
+        },
+    }
+}
+
+fn by_id(log: fn(Str), r: http.Request, p: http.Params, f: fn(Int) -> Result[http.Response, IoError]) -> http.Response {
+    match p.int("id") {
+        Some(id) => served(log, r, f(id)),
+        None => problem(404, "no todo `{p.get("id") ?? ""}`"),
+    }
+}
+
+fn list_todos(db: sql.Db) -> Result[http.Response, IoError] {
+    let todos = all(db)?
+    Ok(reply(200, json.encode(todos)))
+}
+
+fn create_todo(db: sql.Db, body: Str) -> Result[http.Response, IoError] {
+    let changes = match read_changes(body) {
+        Ok(c) => c,
+        Err(e) => { return Ok(problem(400, e)) },
+    }
+    match changes.title {
+        None => Ok(problem(400, "a todo needs a title")),
+        Some(title) => {
+            let t = create(db, title)?
+            Ok(reply(201, json.encode(t)))
+        },
+    }
+}
+
+fn get_todo(db: sql.Db, id: Int) -> Result[http.Response, IoError] {
+    match find(db, id)? {
+        Some(t) => Ok(reply(200, json.encode(t))),
+        None => Ok(problem(404, "no todo {id}")),
+    }
+}
+
+fn update_todo(db: sql.Db, id: Int, body: Str) -> Result[http.Response, IoError] {
+    let changes = match read_changes(body) {
+        Ok(c) => c,
+        Err(e) => { return Ok(problem(400, e)) },
+    }
+    match change(db, id, changes)? {
+        Some(t) => Ok(reply(200, json.encode(t))),
+        None => Ok(problem(404, "no todo {id}")),
+    }
+}
+
+fn delete_todo(db: sql.Db, id: Int) -> Result[http.Response, IoError] {
+    if remove(db, id)? {
+        Ok(http.text(204, ""))
+    } else {
+        Ok(problem(404, "no todo {id}"))
+    }
+}
+
+// ---------- the demo client ----------
+
+fn call(net: Net, base: Str, method: Str, path: Str, body: Str) -> Str {
+    let line = "{method} {path}"
+    match http.request(net, method, base + path, [http.Header { name: "content-type", value: "application/json" }], body) {
+        Ok(r) if r.body.is_empty() => "{line} -> {r.status}",
+        Ok(r) => "{line} -> {r.status} {r.body.trim()}",
+        Err(e) => "{line} -> {e}",
+    }
+}
+
+fn titled(title: Str) -> Str {
+    json.encode(Changes { title: Some(title), done: None })
+}
+
+fn marked(done: Bool) -> Str {
+    json.encode(Changes { title: None, done: Some(done) })
+}
+
+// A body that is JSON but not one the API takes, built from fields so no
+// braces need escaping inside a string.
+fn body(fields: List[json.Field]) -> Str {
+    json.stringify(json.Obj(fields))
+}
+
+fn demo_client(net: Net, port: Int) -> List[Str] {
+    let base = "http://127.0.0.1:{port}"
+    [
+        call(net, base, "POST", "/todos", titled("buy milk")),
+        call(net, base, "POST", "/todos", titled("write the README")),
+        call(net, base, "POST", "/todos", marked(true)),
+        call(net, base, "GET", "/todos", ""),
+        call(net, base, "PATCH", "/todos/1", marked(true)),
+        call(net, base, "GET", "/todos/1", ""),
+        call(net, base, "PATCH", "/todos/2", body([json.field("title", json.Num(7.0))])),
+        call(net, base, "DELETE", "/todos/2", ""),
+        call(net, base, "DELETE", "/todos/2", ""),
+        call(net, base, "GET", "/todos", ""),
+        call(net, base, "GET", "/users", ""),
+    ]
+}
+
+fn demo(root: Root) -> Result[(), IoError] {
+    let db = sql.memory()?
+    setup(db)?
+    let l = root.listen.on("127.0.0.1:0")?
+    let port = l.port()
+    let net = root.net
+    let api = routes(db, |line| root.stderr.print(line))
+    // the client closes the listener when it is done, which stops the server
+    let results = group g {
+        g.go(|| {
+            let _ = http.serve_forever(l, |r| http.route(r, api))
+            []
+        })
+        g.go(|| {
+            let lines = demo_client(net, port)
+            l.close()
+            lines
+        })
+    }
+    for lines in results {
+        for line in lines {
+            root.stdout.print(line)
+        }
+    }
+    db.close()
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let args = root.args()
+    if args.is_empty() || args[0] != "serve" {
+        return demo(root)
+    }
+    // `serve` or `serve ADDRESS`; the listen grant must allow that address
+    let address = if args.len() > 1 { args[1] } else { "127.0.0.1:8080" }
+    let db = sql.open(root.fs, "todos.db")?
+    setup(db)?
+    let l = root.listen.on(address)?
+    root.stdout.print("serving todos on {address}")
+    let api = routes(db, |line| root.stderr.print(line))
+    // time limits per connection, so a slow client cannot hold a task forever
+    // told to stop (Ctrl-C, or a SIGTERM from what runs it), it answers the
+    // requests under way and returns
+    let served = http.server(root.clock).serve_until(l, root.signals.stop_requested(), |r| http.route(r, api))
+    db.close()
+    served
+}
+
+// ---------- tests ----------
+// They call the router directly with a Request, against a fresh in-memory
+// database: the whole API, with no network.
+
+fn fresh() -> sql.Db {
+    match sql.memory() {
+        Ok(db) => {
+            match setup(db) {
+                Ok(_) => db,
+                Err(e) => panic("setup: {e}"),
+            }
+        },
+        Err(e) => panic("no database: {e}"),
+    }
+}
+
+fn send(db: sql.Db, method: Str, path: Str, body: Str) -> http.Response {
+    let r = http.new_request(method, path, body: body)
+    http.route(r, routes(db, |line| {}))
+}
+
+fn todo(id: Int, title: Str, done: Bool) -> Result[Todo, Str] {
+    Ok(Todo { id, title, done })
+}
+
+test "create, then read it back" {
+    let db = fresh()
+    let made = send(db, "POST", "/todos", titled("  buy milk  "))
+    assert_eq(made.status, 201)
+    assert_eq(json.decode(made.body), todo(1, "buy milk", false))
+    assert_eq(send(db, "GET", "/todos/1", "").body, made.body)
+}
+
+test "list in creation order" {
+    let db = fresh()
+    send(db, "POST", "/todos", titled("a"))
+    send(db, "POST", "/todos", titled("b"))
+    let list = send(db, "GET", "/todos", "")
+    assert_eq(list.status, 200)
+    assert_eq(json.decode(list.body), Ok([Todo { id: 1, title: "a", done: false }, Todo { id: 2, title: "b", done: false }]))
+}
+
+test "update changes only the fields given" {
+    let db = fresh()
+    send(db, "POST", "/todos", titled("buy milk"))
+    let done = send(db, "PATCH", "/todos/1", marked(true))
+    assert_eq(json.decode(done.body), todo(1, "buy milk", true))
+    let renamed = send(db, "PATCH", "/todos/1", titled("buy oat milk"))
+    assert_eq(json.decode(renamed.body), todo(1, "buy oat milk", true))
+}
+
+test "delete, then it is gone" {
+    let db = fresh()
+    send(db, "POST", "/todos", titled("buy milk"))
+    assert_eq(send(db, "DELETE", "/todos/1", "").status, 204)
+    assert_eq(send(db, "GET", "/todos/1", "").status, 404)
+    assert_eq(send(db, "DELETE", "/todos/1", "").status, 404)
+}
+
+// one isolated run per case, each on an empty database
+test "refused" for (method, path, req, status) in [
+    ("POST", "/todos", "not json", 400),
+    ("POST", "/todos", marked(true), 400),
+    ("POST", "/todos", titled(""), 400),
+    ("PATCH", "/todos/1", body([json.field("done", json.Str("yes"))]), 400),
+    ("GET", "/todos/9", "", 404),
+    ("GET", "/todos/abc", "", 404),
+    ("GET", "/users", "", 404),
+    ("PUT", "/todos", "", 405),
+] {
+    assert_eq(send(fresh(), method, path, req).status, status)
+}
+
+test "a path with the wrong method lists the right ones" {
+    let r = send(fresh(), "PUT", "/todos/1", "")
+    assert_eq(r.status, 405)
+    assert_eq(r.header("allow"), Some("GET, PATCH, DELETE, HEAD"))
+}
+
+test "a database failure is a 500, without the details" {
+    let db = fresh()
+    let _ = db.close()
+    let r = send(db, "GET", "/todos", "")
+    assert_eq(r.status, 500)
+    assert_eq(json.decode(r.body), Ok(Problem { error: "the database failed" }))
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fs-rename-info.lmn",
+  "grants": ["fs=@FIXTURE@"],
+  "args": [],
+  "stdout": "Ok(()) Ok(()) false Ok(\"one\")\nErr(Failed(\"fs: `ren-missing` does not exist\")) Err(Denied(\"fs: path escapes the granted directory\")) Err(Failed(\"fs: directory of `nodir/x` does not exist\"))\nErr(Denied(\"fs: this capability is read-only\")) Err(Denied(\"fs: cannot rename the granted directory itself\")) Err(Denied(\"fs: cannot rename the granted directory itself\"))\nOk(3) Ok(true) Ok(false) Ok(true)\nOk(true) Err(Failed(\"fs: `nope` does not exist\")) Err(Denied(\"fs: path escapes the granted directory\")) true\nOk(())\n",
+  "stderr": "",
+  "exit": 0
+}

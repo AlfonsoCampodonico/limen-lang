@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "group-basic.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[2004, 4002, 6002, 0]\n",
+  "stderr": "",
+  "exit": 0
+}

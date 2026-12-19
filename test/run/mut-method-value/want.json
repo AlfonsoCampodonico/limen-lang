@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "mut-method-value.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0215",
+  "says": "`add` takes `mut self`, so it can only be called, not used as a value"
+}

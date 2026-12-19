@@ -1,0 +1,6 @@
+fn main(root: Root) {
+    keep(1 + 2)
+    keep("s" + "t")
+    keep([1, 2])
+    root.stdout.print("kept")
+}

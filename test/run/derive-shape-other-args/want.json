@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-shape-other-args.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0132",
+  "says": "`@derive(shape)` on `Nested`: variant `More` holds a `Nested` with other type arguments"
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "mut-native-key-first.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: key \"b\" is not in the map\n",
+  "exit": 1
+}

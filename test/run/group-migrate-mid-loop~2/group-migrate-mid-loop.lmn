@@ -1,0 +1,32 @@
+struct Key { first: Str, last: Str }
+fn main(root: Root) {
+    let out = root.stdout
+    let c: Chan[List[Str]] = channel(4)
+    let rs = group g {
+        let mut w = 0
+        while w < 8 {
+            let id = w
+            g.go(|| {
+                let mut good = 0
+                let mut seen: Map[Key, Int] = map()
+                let mut i = 0
+                while i < 400 {
+                    let xs = ["b{i % 5}", "a{id}", "c"]
+                    c.send(xs)
+                    match c.recv() {
+                        Some(ys) => {
+                            let zs = ys.sort()
+                            if zs.len() == 3 && zs != ys && "{zs}".len() > 10 { good = good + 1 }
+                            seen[Key { first: zs[0], last: zs[2] }] = i
+                        },
+                        None => (),
+                    }
+                    i = i + 1
+                }
+                good + seen.len() * 0
+            })
+            w = w + 1
+        }
+    }
+    out.print("{rs.fold(0, |a, b| a + b)}")
+}

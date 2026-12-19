@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "type-holds-itself-fine.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "a 3 2\n",
+  "stderr": "",
+  "exit": 0
+}

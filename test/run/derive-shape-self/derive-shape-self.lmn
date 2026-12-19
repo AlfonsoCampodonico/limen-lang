@@ -1,0 +1,71 @@
+use shape
+
+@derive(shape, eq)
+struct Tree {
+    name: Str,
+    kids: List[Tree],
+}
+
+@derive(shape, eq)
+enum Json {
+    Null,
+    Num(Float),
+    Arr(List[Json]),
+    Obj(Map[Str, Json]),
+}
+
+@derive(shape, eq)
+struct Node[T] {
+    item: T,
+    next: Option[Node[T]],
+}
+
+@derive(shape, eq)
+struct Dir {
+    name: Str,
+    files: List[File],
+}
+
+@derive(shape, eq)
+enum File {
+    Plain(Str),
+    Sub(Dir),
+}
+
+@derive(shape, eq)
+struct G[T] {
+    x: T,
+}
+
+@derive(shape, eq)
+enum Loop {
+    End,
+    More(G[Loop]),
+}
+
+fn round[T](x: T, s: shape.Of[T]) -> Result[T, Str] {
+    (s.from)((s.to)(x))
+}
+
+fn describe(t: shape.Type) -> Str {
+    match t {
+        shape.Struct(n, fs) => n + "(" + fs.map(|f| "{f.name}: {describe(f.ty)}").join(", ") + ")",
+        shape.Enum(n, cs) => n + "<" + cs.map(|c| c.name + "[" + c.payload.map(describe).join(", ") + "]").join(" | ") + ">",
+        shape.List(ts) => "List[" + ts.map(describe).join(", ") + "]",
+        shape.Option(ts) => "Option[" + ts.map(describe).join(", ") + "]",
+        shape.Map(ts) => "Map[" + ts.map(describe).join(", ") + "]",
+        shape.Again(n) => "^" + n,
+        _ => shape.name(t),
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let t = Tree { name: "a", kids: [Tree { name: "b", kids: [] }, Tree { name: "c", kids: [Tree { name: "d", kids: [] }] }] }
+    let s: shape.Of[Tree] = shape.of()
+    out.print(describe(s.ty))
+    out.print("{(s.to)(t)}")
+    out.print("{round(t, s) == Ok(t)} {shape.name(s.ty)}")
+    let ls: shape.Of[List[Tree]] = shape.of()
+    out.print(describe(ls.ty))
+}

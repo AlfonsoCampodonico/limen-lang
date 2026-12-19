@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "value-semantics.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "2 1 11\n",
+  "stderr": "",
+  "exit": 0
+}

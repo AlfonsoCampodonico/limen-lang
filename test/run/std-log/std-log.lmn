@@ -1,0 +1,20 @@
+use log
+
+fn main(root: Root) {
+    let out = root.stdout
+    let l = log.to_stdout(root.stdout)
+    l.debug("hidden")
+    l.info("started")
+    let req = l.field("request", "42").field("path", "/a b")
+    req.warn("slow")
+    req.level(log.Error).warn("hidden too")
+    l.level(log.Debug).fields([("k", ""), ("q", "say \"hi\""), ("eq", "a=b")]).debug("line\nbreak\ttab")
+    l.json().field("n", "1").error("failed: \"x\"\n")
+    l.json().text().log(log.Error, "back to text")
+    l.with_clock(root.clock).level(log.Error).info("not written")
+    out.print("{l.enabled(log.Debug)} {l.enabled(log.Warn)} {log.parse_level("WARNING")} {log.parse_level("loud")} {log.Warn > log.Info} {log.level_name(log.Error)}")
+    for ms in [0, 1762885325123, -1, 951782400000, 253402300799999] {
+        out.print(log.format_line(log.Text, Some(ms), log.Info, "t", []))
+    }
+    out.print(log.format_line(log.Json, Some(1762885325123), log.Debug, "m", [("a", "b"), ("tab", "x\ty")]))
+}

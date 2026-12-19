@@ -1,0 +1,2 @@
+struct C { n: Net, c: Chan[Int] }
+fn main(root: Root) {}

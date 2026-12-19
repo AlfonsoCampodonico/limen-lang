@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-stringify-quotes.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "\"no\" true true\n\"1e3\" true true\n\"null\" true true\n\"0o17\" true true\n\"2024-01-01\" true true\n\"~\" true true\n\"-x\" true true\n\":x\" true true\n\"yes\" true true\n\"true\" true true\n\"\" true true\n\" a\" true true\n\"a \" true true\n\"a: b\" true true\n\"a #b\" true true\na#b true true\n\"- a\" true true\n\"a:\" true true\na:b true true\n\"---\" true true\n\"...\" true true\n\"*a\" true true\n\"&a\" true true\n\"!t\" true true\n\"%x\" true true\n\"@x\" true true\n\"`x\" true true\n\"{a\" true true\n\"[a\" true true\n\"'a\" true true\n\"\\\"a\" true true\n\"|a\" true true\n\">a\" true true\nplain text true true\n\"1_000\" true true\n\"0b1\" true true\n\"0x1F\" true true\n\".5\" true true\n\".inf\" true true\n\"1.\" true true\n\"+1\" true true\n\"tab\\there\" true true\né ü true true\n3 apples true true\n\"1:30\" true true\n\"Off\" true true\n\"y\" true true\n\"<<\" true true\nyesterday true true\nnope true true\n\"null \" true true\n\"Null\" true true\nNaN true true\n\"?x\" true true\nx, y true true\na\\b true true\nsay \"hi\" true true\n",
+  "stderr": "",
+  "exit": 0
+}

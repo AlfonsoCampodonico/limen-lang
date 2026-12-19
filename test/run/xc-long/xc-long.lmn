@@ -1,0 +1,16 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let mut parts: List[Str] = []
+    for _ in 0..<20000 {
+        parts.push("a\r\n")
+    }
+    let s = parts.join("")
+    let ls = s.lines()
+    let sp = s.split("\r")
+    out.print("long len -> {s.len()}")
+    out.print("long lines -> {ls.len()} {ls.map(|l| l.len()).sum()} {ls.first()} {ls.last()}")
+    out.print("long split -> {sp.len()} {sp.map(|l| l.len()).sum()} {sp.first()} {sp.last()}")
+    out.print("long chars -> {s.chars().len()}")
+    out.print("long replace -> {s.replace("\r\n", "\n").len()}")
+    out.print("long trim -> {s.trim().len()}")
+}

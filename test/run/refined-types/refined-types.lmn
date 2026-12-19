@@ -1,0 +1,54 @@
+use json
+use yaml
+
+type Port = Int where 1..=65535
+type Replicas = Int where 0..
+type Label = Str where len 1..=63
+type Small = UInt8 where ..<100
+
+struct Spec {
+    name: Label,
+    port: Port,
+    replicas: Replicas,
+    ports: List[Port],
+    small: Option[Small],
+}
+
+fn next(p: Port) -> Int {
+    p + 1
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let p: Port = 8080
+    let n: Int = p
+    out.print("{p} {next(p)} {n} {p == 8080} {p < 9000} {p * 2}")
+    match Port.from(70000) {
+        Ok(q) => out.print("ok {q}"),
+        Err(e) => out.print(e),
+    }
+    let q = Port.from(443) ?? p
+    let l: Label = "web"
+    out.print("{q} {l} {l.len()} {l.to_upper()}")
+    match q {
+        443 => out.print("https"),
+        _ => out.print("other"),
+    }
+    let ok: Result[Spec, Str] = json.decode(`{"name": "web", "port": 80, "replicas": 3, "ports": [1, 2]}`)
+    match ok {
+        Ok(s) => out.print("{s} {json.encode(s)}"),
+        Err(e) => out.print(e),
+    }
+    for t in [`{"name": "web", "port": 0, "replicas": 3, "ports": []}`, `{"name": "", "port": 1, "replicas": 3, "ports": []}`, `{"name": "a", "port": 1, "replicas": -1, "ports": []}`, `{"name": "a", "port": 1, "replicas": 1, "ports": [5, 70000]}`, `{"name": "a", "port": 1, "replicas": 1, "ports": [], "small": 150}`] {
+        let r: Result[Spec, Str] = json.decode(t)
+        match r {
+            Ok(s) => out.print("ok {s}"),
+            Err(e) => out.print(e),
+        }
+    }
+    let y: Result[Spec, Str] = yaml.decode("name: web\nport: 99999\nreplicas: 1\nports: []\n")
+    out.print("{y}")
+    let xs: List[Port] = [80, 443]
+    let one: Result[Port, Str] = json.decode("0")
+    out.print("{xs} {xs.fold(0, |a, x| a + x)} {one}")
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "str-last-index-of.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Some(3) Some(1) None Some(5) Some(0) Some(1) None\n",
+  "stderr": "",
+  "exit": 0
+}

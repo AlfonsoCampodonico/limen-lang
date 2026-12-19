@@ -1,0 +1,16 @@
+use hex
+use protobuf
+
+struct D {
+    @field(1) d: Float,
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(hex.encode(protobuf.encode(D { d: -0.0 })))
+    let back: Result[D, Str] = protobuf.decode(protobuf.encode(D { d: -0.0 }))
+    out.print("{back == Ok(D { d: -0.0 })}")
+    out.print(hex.encode(protobuf.encode(D { d: 1.5 })))
+    let back: Result[D, Str] = protobuf.decode(protobuf.encode(D { d: 1.5 }))
+    out.print("{back == Ok(D { d: 1.5 })}")
+}

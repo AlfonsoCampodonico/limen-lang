@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "convert-chain.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "{\"Node\":[{\"Leaf\":\"1\"},{\"Node\":[{\"Leaf\":\"2\"}]}]}\ntrue\nErr(\"`Node[0].Leaf`: digits\")\nErr(\"`Leaf`: negative\")\n",
+  "stderr": "",
+  "exit": 0
+}

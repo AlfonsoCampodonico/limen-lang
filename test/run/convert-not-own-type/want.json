@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-not-own-type.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0129",
+  "says": "an `@encode` function takes a struct or enum declared in its module"
+}

@@ -1,0 +1,29 @@
+interface Sink {
+    fn write(mut self, s: Str)
+    fn count(self, mut n: Int) -> Int
+}
+
+struct Buf {
+    items: List[Str],
+}
+
+fn write(mut self: Buf, s: Str) {
+    self.items.push(s)
+}
+
+fn count(self: Buf, mut n: Int) -> Int {
+    n = n + 1
+    n
+}
+
+fn use_it[T: Sink](mut t: T) {
+    t.write("x")
+    let mut k = 0
+    let n = t.count(mut k)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut b = Buf { items: [] }
+    use_it(mut b)
+}

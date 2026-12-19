@@ -1,0 +1,6 @@
+enum E {
+    A,
+    @field(0) B,
+}
+
+fn main() {}

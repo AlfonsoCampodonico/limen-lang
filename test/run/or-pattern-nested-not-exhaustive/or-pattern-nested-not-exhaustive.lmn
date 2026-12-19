@@ -1,0 +1,6 @@
+fn f(o: Option[Bool]) -> Int {
+    match o {
+        Some(true) | None => 1,
+    }
+}
+fn main() {}

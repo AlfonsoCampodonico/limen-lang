@@ -1,0 +1,20 @@
+pub fn half(n: Int) -> Int
+    requires n % 2 == 0
+    ensures result * 2 == n
+{
+    n / 2
+}
+
+pub struct Stack[T] {
+    pub items: List[T],
+}
+
+pub fn pop[T](mut self: Stack[T]) -> T
+    requires self.items.len() > 0
+    ensures self.items.len() == old(self.items.len()) - 1
+{
+    match self.items.pop() {
+        Some(x) => x,
+        None => panic("empty"),
+    }
+}

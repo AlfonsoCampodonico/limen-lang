@@ -1,0 +1,5 @@
+@derive()
+struct A {
+    x: Int,
+}
+fn main() {}

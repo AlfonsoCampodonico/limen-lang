@@ -1,0 +1,8 @@
+struct P {
+    x: Int,
+}
+
+fn main(root: Root) {
+    let p = Some(P { x: 1 })
+    let y: Int = p?.x
+}

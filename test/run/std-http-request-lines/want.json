@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-http-request-lines.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "/lines: [a]\n/lines: [b]\n/lines: [c]\n/lines: [d]\n/lines -> 200 []\n/sized: [one]\n/sized: [two]\n/sized -> 200 []\n/missing -> 404 [nope]\ntick 0\ntick 1\ntick 2\nstopped: Ok(200)\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,5 @@
+struct P {
+    x
+}
+
+fn main(root: Root) {}

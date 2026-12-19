@@ -1,0 +1,7 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let n = match Some(1) {
+        (Some(1) as o) | None => 1,
+        _ => 2,
+    }
+}

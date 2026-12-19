@@ -1,0 +1,3 @@
+pub fn all() -> Map[Str, Bytes] {
+    embed_dir("site")
+}

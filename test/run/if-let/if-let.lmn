@@ -1,0 +1,114 @@
+enum Shape {
+    Circle(Float),
+    Rect(Float, Float),
+    Dot,
+}
+
+enum Mine {
+    Some(Int),
+    None,
+}
+
+enum One {
+    Wrap(Int, Str),
+}
+
+struct Bad {
+    n: Int,
+}
+
+fn message(self: Bad) -> Str {
+    "bad {self.n}"
+}
+
+fn one(s: Shape) -> Str {
+    if let Circle(r) = s {
+        return "circle {r}"
+    }
+    if let Rect(w, h) = s && w == h {
+        return "square {w}"
+    } else if let Rect(w, _) = s {
+        return "rect {w}"
+    }
+    "dot"
+}
+
+fn two(a: Option[Int], b: List[Int], on: Bool) -> Str {
+    if on && let Option.Some(x) = a && let [y, ..rest] = b && x < y {
+        "{x} {y} {rest}"
+    } else {
+        "no"
+    }
+}
+
+fn chain(a: Option[Int], b: Option[Int]) -> Result[Int, dyn Error] {
+    if let Option.Some(x) = a && let Option.Some(y) = b {
+        if x > y {
+            return Ok(1000)
+        }
+        Err(Bad { n: x + y })
+    } else {
+        Ok(0)
+    }
+}
+
+fn leave(s: Shape) -> Float {
+    let Rect(w, h) = s else {
+        return -1.0
+    }
+    let Wrap(n, name) = Wrap(3, "x")
+    w * h + n.to_float() + name.len().to_float()
+}
+
+fn many(xs: List[Int]) -> Int {
+    let [a, b, c, d, e, f, g, h, i, j, ..k] = xs else { return -1 }
+    a + b * 10 + c + d + e + f + g + h + i + j * 100 + k.len() * 1000
+}
+
+fn loops() -> List[Int] {
+    let mut xs = [1, 2, 3, 4, 5, 6]
+    let mut out: List[Int] = []
+    while let Option.Some(x) = xs.pop() {
+        if x == 4 {
+            continue
+        }
+        if x == 1 {
+            break
+        }
+        out.push(x)
+    }
+    let mut n = 0
+    while n < 10 && let Option.Some(y) = out.get(n) && y != 3 {
+        n = n + 1
+    }
+    out.push(n)
+    out
+}
+
+fn shadow(x: Option[Option[Int]]) -> Int {
+    if let Option.Some(x) = x && let Option.Some(x) = x { x } else { -5 }
+}
+
+fn mine(m: Mine) -> Int {
+    let Some(n) = m else { panic("none") }
+    n
+}
+
+fn unit(o: Option[Int], mut log: List[Str]) {
+    if let Option.Some(_) = o && let [x] = log {
+        log.push(x + "!")
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{one(Circle(1.5))} {one(Rect(2.0, 2.0))} {one(Rect(2.0, 3.0))} {one(Dot)}")
+    out.print("{two(Option.Some(1), [2, 3, 4], true)} {two(Option.Some(5), [2], true)} {two(Option.None, [2], true)} {two(Option.Some(1), [2], false)}")
+    out.print("{chain(Option.Some(1), Option.Some(2)).map_error(|e| e.message())} {chain(Option.Some(3), Option.Some(2)).map_error(|e| e.message())} {chain(Option.None, Option.Some(2)).map_error(|e| e.message())}")
+    out.print("{leave(Rect(2.0, 3.0))} {leave(Dot)}")
+    out.print("{many([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])} {many([1])}")
+    out.print("{loops()} {shadow(Option.Some(Option.Some(7)))} {shadow(Option.Some(Option.None))} {mine(Some(4))}")
+    let mut log = ["a"]
+    unit(Option.Some(1), mut log)
+    out.print("{log}")
+}

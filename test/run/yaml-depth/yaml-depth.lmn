@@ -1,0 +1,26 @@
+use yaml
+
+fn show(out: Stdout, s: Str) {
+    match yaml.events_text(s) {
+        Ok(t) => out.print(t),
+        Err(e) => out.print("error: " + e),
+    }
+}
+
+fn nest(open: Str, close: Str, n: Int) -> Str {
+    let mut xs: List[Str] = []
+    for _ in 0..<n {
+        xs.push(open)
+    }
+    for _ in 0..<n {
+        xs.push(close)
+    }
+    xs.join("")
+}
+
+fn main(root: Root) {
+    root.stdout.print("{yaml.events_text(nest("[", "]", 512)).is_ok()} {yaml.events_text(nest("- ", "", 512) + "x").is_ok()}")
+    show(root.stdout, nest("[", "]", 513))
+    show(root.stdout, nest("\{", "\}", 513))
+    show(root.stdout, nest("- ", "", 513) + "x\n")
+}

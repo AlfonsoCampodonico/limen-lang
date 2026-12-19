@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "shape-of-cap.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0133",
+  "says": "`shape.of()` has no shape for `G[Fs]`"
+}

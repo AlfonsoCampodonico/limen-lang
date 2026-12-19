@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "deprecated-field-pattern.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["lib"],
+  "codes": ["W0003"]
+}

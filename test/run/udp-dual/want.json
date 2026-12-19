@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "udp-dual.lmn",
+  "grants": ["net=*/udp", "listen=[::]/udp"],
+  "args": [],
+  "stdout": "true hi\ntrue hi\n",
+  "stderr": "",
+  "exit": 0
+}

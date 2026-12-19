@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "mut-run-copies.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[1, 9] [1]\n",
+  "stderr": "",
+  "exit": 0
+}

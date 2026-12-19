@@ -1,0 +1,17 @@
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+struct Line {
+    from: Point,
+    to: Point,
+}
+
+fn f(p: Point) -> Int {
+    match p {
+        Point { x } => x,
+    }
+}
+
+fn main() {}

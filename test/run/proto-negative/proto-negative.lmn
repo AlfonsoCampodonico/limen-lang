@@ -1,0 +1,13 @@
+use hex
+use protobuf
+
+struct N {
+    @field(2) n: Int,
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(hex.encode(protobuf.encode(N { n: -1 })))
+    let back: Result[N, Str] = protobuf.decode(protobuf.encode(N { n: -1 }))
+    out.print("{back == Ok(N { n: -1 })}")
+}

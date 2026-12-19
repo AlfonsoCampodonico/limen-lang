@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "mut-bytes.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0209"]
+}

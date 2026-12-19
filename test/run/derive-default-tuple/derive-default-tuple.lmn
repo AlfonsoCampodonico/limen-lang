@@ -1,0 +1,9 @@
+struct Plain {
+    n: Int,
+}
+
+@derive(default)
+struct O {
+    t: (Int, Plain),
+}
+fn main() {}

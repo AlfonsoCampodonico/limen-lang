@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "place-once-side.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "i\ni\nk\n[9, 0] [[0, 9], [0, 0]]\n",
+  "stderr": "",
+  "exit": 0
+}

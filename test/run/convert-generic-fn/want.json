@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-generic-fn.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0129",
+  "says": "`Id` has no type parameters, so `k` cannot have any"
+}

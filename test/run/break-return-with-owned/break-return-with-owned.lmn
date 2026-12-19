@@ -1,0 +1,17 @@
+fn first_long(ws: List[Str]) -> Option[Str] {
+    for w in ws {
+        let up = w.to_upper()
+        if up.len() > 2 { return Some(up) }
+    }
+    None
+}
+fn main(root: Root) {
+    let out = root.stdout
+    let mut acc = []
+    for w in ["x", "yy", "zzz", "w"] {
+        let s = w + w
+        if s.len() > 5 { break }
+        acc.push(s)
+    }
+    out.print("{acc} {first_long(["a", "bcd"])} {first_long([])}")
+}

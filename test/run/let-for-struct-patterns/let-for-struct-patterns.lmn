@@ -1,0 +1,19 @@
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+struct Line {
+    from: Point,
+    to: Point,
+}
+
+fn main(root: Root) {
+    let p = Point { x: 1, y: 2 }
+    let Point { x, y } = p
+    let Line { from: Point { x: a, .. }, to: Point { y: b, .. } } = Line { from: p, to: Point { x: 5, y: 6 } }
+    root.stdout.print("{x} {y} {a} {b}")
+    for Point { x, y: _ } in [p, Point { x: 9, y: 0 }] {
+        root.stdout.print("x={x}")
+    }
+}

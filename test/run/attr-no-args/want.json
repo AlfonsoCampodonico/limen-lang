@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "attr-no-args.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0128",
+  "says": "`@deprecated(\"message\")`"
+}

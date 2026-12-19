@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "user-op-shape.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0119",
+  "says": "does not take another `W` and give a `Bool`"
+}

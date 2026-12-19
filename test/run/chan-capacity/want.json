@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "chan-capacity.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: channel capacity cannot be negative\n",
+  "exit": 1
+}

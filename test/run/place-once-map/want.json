@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "place-once-map.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "k\nk\n{\"a\": 1} {\"a\": {\"b\": 2}}\n",
+  "stderr": "",
+  "exit": 0
+}

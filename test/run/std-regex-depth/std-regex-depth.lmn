@@ -1,0 +1,7 @@
+use regex
+use text
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{regex.compile(text.repeat("(", 250) + "a" + text.repeat(")", 250)).is_ok()} {regex.compile(text.repeat("(?:", 251) + "a" + text.repeat(")", 251))}")
+}

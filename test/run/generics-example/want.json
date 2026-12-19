@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "generics-example.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Some(\"Emma\") Some(3)\n2 Some(\"Dune\")\n0 None\n[1, 2, 5, 7]\n28 30\n",
+  "stderr": "",
+  "exit": 0
+}

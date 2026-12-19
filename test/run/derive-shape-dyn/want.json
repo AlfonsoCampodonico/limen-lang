@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-shape-dyn.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0132",
+  "says": "`@derive(shape)` on `E`: variant `Y` has no shape"
+}

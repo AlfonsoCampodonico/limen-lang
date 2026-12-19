@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "example-traced.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "GET /buy/apple -> 200 one apple, 2 left\nGET /buy/pear -> 409 no pear left\nGET /buy/kiwi -> 404 no kiwi here\ntrace a\n  shop GET /buy/:item (Server, span b) http.request.method=GET http.route=/buy/:item url.path=/buy/apple http.response.status_code=200\n    shop GET (Client, span c) http.request.method=GET http.response.status_code=200\n      stock GET /stock/:item (Server, span d) http.request.method=GET http.route=/stock/:item url.path=/stock/apple shop.item=apple http.response.status_code=200\n    shop reserve (Internal, span e) shop.left=2\ntrace f\n  shop GET /buy/:item (Server, span g) event: sold out http.request.method=GET http.route=/buy/:item url.path=/buy/pear http.response.status_code=409\n    shop GET (Client, span h) http.request.method=GET http.response.status_code=200\n      stock GET /stock/:item (Server, span i) http.request.method=GET http.route=/stock/:item url.path=/stock/pear shop.item=pear http.response.status_code=200\ntrace j\n  shop GET /buy/:item (Server, span k) http.request.method=GET http.route=/buy/:item url.path=/buy/kiwi http.response.status_code=404\n    shop GET (Client, span l) error: status 404 http.request.method=GET http.response.status_code=404\n      stock GET /stock/:item (Server, span m) http.request.method=GET http.route=/stock/:item url.path=/stock/kiwi shop.item=kiwi http.response.status_code=404\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,22 @@
+use http
+
+fn req(method: Str, path: Str) -> http.Request {
+    http.new_request(method, path)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let routes = [
+        http.on("GET /todos", |r, p| http.text(200, "list")),
+        http.on("POST /todos", |r, p| http.text(201, "made")),
+        http.on("GET /todos/:id", |r, p| http.text(200, "todo {p.int("id")} {p.get("id")}")),
+        http.on("DELETE /todos/:id", |r, p| http.text(204, "")),
+        http.on("/files/*rest", |r, p| http.text(200, "file [{p.get("rest") ?? "?"}] {r.method}")),
+    ]
+    for (m, path) in [("GET", "/todos"), ("GET", "/todos/?x=1"), ("POST", "/todos"), ("GET", "/todos/7"), ("GET", "/todos/a%20b"), ("PUT", "/todos/7"), ("PUT", "/todos"), ("HEAD", "/todos"), ("GET", "/users"), ("GET", "/todos/7/x"), ("PATCH", "/files/a/b%2Fc"), ("GET", "/files"), ("GET", "/todos/%zz")] {
+        let resp = http.route(req(m, path), routes)
+        out.print("{m} {path} -> {resp.status} {resp.body.trim()} {resp.header("allow")}")
+    }
+    let bad = catch(|| http.route(req("GET", "/"), [http.on("GET todos", |r, p| http.text(200, ""))]))
+    out.print("{bad}")
+}

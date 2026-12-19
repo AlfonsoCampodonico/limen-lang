@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "simd-choose-lanes.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "`choose` picks between two `Simd`s of 4 lanes"
+}

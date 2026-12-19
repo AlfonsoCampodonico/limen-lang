@@ -1,0 +1,16 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let fs = root.fs
+    let _ = fs.remove("new.txt")
+    out.print("{fs.touch("new.txt")} {fs.read("new.txt")} {fs.info("new.txt").map(|i| i.is_file)}")
+    let mtime = |p: Str| fs.info(p).map(|i| i.modified_ms) ?? 0
+    let before = mtime("old.txt")
+    let before_t = mtime("t.txt")
+    root.clock.sleep(30)
+    let t = fs.touch("old.txt")
+    let tl = fs.touch("tl")
+    out.print("{t} {mtime("old.txt") > before} {fs.read("old.txt")} {fs.touch("sub")}")
+    out.print("{tl} {mtime("t.txt") > before_t} {fs.read_link("tl")}")
+    out.print("{fs.under("in").touch("out")} {mtime("far.txt")}")
+    out.print("{fs.touch("../x")} {fs.touch("nodir/x")} {fs.touch("")}")
+}

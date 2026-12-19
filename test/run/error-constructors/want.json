@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "error-constructors.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "negative\nbad line 12\nok 3\nio\n",
+  "stderr": "",
+  "exit": 0
+}

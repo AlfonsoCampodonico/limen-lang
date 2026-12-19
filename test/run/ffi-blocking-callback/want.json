@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "ffi-blocking-callback.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0330"]
+}

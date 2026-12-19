@@ -1,0 +1,7 @@
+struct S {
+    x: Int as """
+        key
+        """,
+}
+
+fn main(root: Root) {}

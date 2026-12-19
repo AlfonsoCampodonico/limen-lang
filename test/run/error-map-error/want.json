@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "error-map-error.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[Ok(2), Err(5)]\n",
+  "stderr": "",
+  "exit": 0
+}

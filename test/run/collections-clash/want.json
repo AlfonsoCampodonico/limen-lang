@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "collections-clash.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0106"]
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "socket-echo.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1"],
+  "args": [],
+  "stdout": "bytes 390, echoes 50\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "simd-more.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "30.0 2.0\nbytes([0, 0, 1, 0, 0, 0, 2, 1, 0, 0, 0, 0, 1, 0, 255, 255, 254, 255, 44, 1])\nsimd([1, 258, 65536, 4294901759]) simd([1, 0, 258, 0, 0, 1, 65535, 65534]) simd([true, false, false, false]) simd([-2, 300])\nsimd([6, 7, 8, 9]) simd([9, 8, 7, 6]) simd([6, 6]) simd([6, 60, 7, 70, 8, 80, 9, 90]) simd([5, 9, 5, 13])\nsimd([7, 7, 9, 6]) simd([false, false, false, true]) simd([1, 2]) 44\nsimd([1, -2, 30000001024, 0]) simd([1, -2, -64770048, 0]) simd([1, 254, 0, 0]) simd([1.5, -2.5, 30000001024.0, nan]) simd([6.0, 7.0, 8.0, 9.0]) simd([6, 7, 8, 9])\nsimd([1.84467440737096e+19, 7.0]) simd([-1, 7]) simd([1.84467e+19, 7.0]) simd([65535, 2, 65533, 4]) simd([-1.0, 2.0, -3.0, 4.0])\nFrame\npos: Simd[Float32, 4], mask: Simd[Bool, 2], gain: Float32, raw: Simd[UInt8, 16]\nFrame { pos: simd([1.0, 2.5, -3.0, 0.1]), mask: simd([true, false]), gain: 0.1, raw: simd([7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]) } true\nshape: expected 4 lanes, found 1\n",
+  "stderr": "",
+  "exit": 0
+}

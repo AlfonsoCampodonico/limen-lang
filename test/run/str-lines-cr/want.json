@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "str-lines-cr.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[] [\"a\"] [\"a\", \"b\"] [] [\"\"] [\"a\", \"\"] [\"\"]\n",
+  "stderr": "",
+  "exit": 0
+}

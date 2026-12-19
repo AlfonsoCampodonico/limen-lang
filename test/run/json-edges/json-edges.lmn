@@ -1,0 +1,72 @@
+
+use json
+
+fn times(s: Str, n: Int) -> Str {
+    let mut out = ""
+    for _ in 0..<n {
+        out = out + s
+    }
+    out
+}
+
+fn nest(n: Int) -> Str {
+    times("[\{\"k\":", n / 2) + times("[", n % 2) + "1" + times("]", n % 2) + times("}]", n / 2)
+}
+
+struct Item {
+    id: Int,
+    name: Str,
+}
+
+fn show(out: Stdout, label: Str, s: Str) {
+    match json.parse(s) {
+        Ok(v) => {
+            let text = json.stringify(v)
+            if text.len() > 60 {
+                out.print("{label} => ok, {text.len()} bytes")
+            } else {
+                out.print("{label} => {text}")
+            }
+        },
+        Err(e) => out.print("{label} => error: {e}"),
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    for s in ["\"\\ud800\"", "\"a\\uD800b\"", "\"\\udc00\"", "\"\\ud800\\u0041\"", "\"\\ud800\\ud800\"", "\"\\ud800\\n\"", "\"\\ud83d\\ude00\"", "\{\"id\":1,\"id\":2}", "[\{\"a\":\{\"id\":1,\"x\":2,\"id\":3}}]", "\{\"id\":1,\"name\":2}", "\{\"\\u0069d\":1,\"id\":2}"] {
+        show(out, s, s)
+    }
+    let keys = (0..<20).map(|i| "\"k{i}\":{i}").join(",")
+    show(out, "20 keys", "\{" + keys + "}")
+    show(out, "20 keys, k3 again", "\{" + keys + ",\"k3\":0}")
+    show(out, "20 keys, k18 again", "\{" + keys + ",\"k18\":0}")
+    show(out, "two siblings of 20 keys", "[\{" + keys + "},\{" + keys + "}]")
+    show(out, "20 keys around 20 keys", "\{" + keys + ",\"c\":\{" + keys + "}}")
+    show(out, "k5 again after a child of 20 keys", "\{" + keys + ",\"c\":\{" + keys + "},\"k5\":0}")
+    show(out, "c again after a child of 20 keys", "\{\"c\":\{" + keys + "},\"c\":0}")
+    show(out, "lone surrogate in a key", "\{\"\\udc00\":1}")
+    show(out, "array depth 512", times("[", 512) + times("]", 512))
+    show(out, "array depth 513", times("[", 513) + times("]", 513))
+    show(out, "mixed depth 512", nest(512))
+    show(out, "mixed depth 513", nest(513))
+    show(out, "object depth 513", times("\{\"a\":", 513) + "1" + times("}", 513))
+    show(out, "400 characters", "-1." + times("0", 397))
+    show(out, "401 characters", "[-1." + times("0", 398) + "]")
+    show(out, "401 digits", times("9", 401))
+    let d: Result[Item, Str] = json.decode("\{\"id\":1,\"name\":\"a\",\"id\":2}")
+    out.print("decode duplicate: {d}")
+    let m: Result[Map[Str, Int], Str] = json.decode("\{\"a\":1,\"a\":2}")
+    out.print("decode map duplicate: {m}")
+    let ok: Result[Item, Str] = json.decode(json.encode(Item { id: 7, name: "b" }))
+    out.print("round trip: {ok}")
+    let deep: Result[List[Int], Str] = json.decode(times("[", 513) + times("]", 513))
+    out.print("decode deep: {deep}")
+    let rs = group g {
+        g.go(|| json.parse(times("[", 513) + times("]", 513)).is_ok())
+        g.go(|| json.parse(times("[", 512) + times("]", 512)).is_ok())
+        g.go(|| json.parse(nest(513)).is_ok())
+        g.go(|| json.parse(nest(512)).is_ok())
+    }
+    out.print("in a task: {rs}")
+}

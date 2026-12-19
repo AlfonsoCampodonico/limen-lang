@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-csv-bom-field.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[34, 239, 187, 191] true 6\n",
+  "stderr": "",
+  "exit": 0
+}

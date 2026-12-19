@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "mut-run-basic.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "2 [1, 2] [2, 2] {\"a\": 2}\n",
+  "stderr": "",
+  "exit": 0
+}

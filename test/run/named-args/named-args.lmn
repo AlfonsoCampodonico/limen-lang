@@ -1,0 +1,35 @@
+struct Server { host: Str, port: Int }
+fn connect(host: Str, port: Int, retries: Int) -> Str { "{host}:{port} x{retries}" }
+fn describe(self: Server, prefix: Str, upper: Bool) -> Str {
+    let s = "{prefix} {self.host}:{self.port}"
+    if upper { s.to_upper() } else { s }
+}
+fn pad(self: Str, width: Int, fill: Str) -> Str {
+    let mut s = self
+    while s.len() < width { s = fill + s }
+    s
+}
+fn noisy(out: Stdout, label: Str, v: Int) -> Int {
+    out.print(label)
+    v
+}
+fn pair[A, B](first: A, second: B) -> (A, B) { (first, second) }
+fn server(out: Stdout, host: Str) -> Server { out.print("server"); Server { host, port: 1 } }
+interface Scaler { fn scale(self, by: Int, plus: Int) -> Int }
+struct Num { v: Int }
+fn scale(self: Num, by: Int, plus: Int) -> Int { self.v * by + plus }
+fn run[T: Scaler](s: T) -> Int { s.scale(plus: 1, by: 10) }
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(connect("a", 1, 2))
+    out.print(connect("a", retries: 3, port: 80))
+    out.print(connect(port: 1, retries: 2, host: "h"))
+    let s = Server { host: "x", port: 9 }
+    out.print(s.describe(upper: true, prefix: "to"))
+    out.print("7".pad(fill: "0", width: 3))
+    let p = pair(second: "two", first: [1])
+    out.print("{p.0} {p.1}")
+    out.print("{run(Num { v: 2 })}")
+    let d: dyn Scaler = Num { v: 3 }
+    out.print("{d.scale(plus: 5, by: 2)}")
+}

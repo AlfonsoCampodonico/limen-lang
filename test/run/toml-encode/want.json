@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "toml-encode.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "id = 1\ntitle = \"no\"\ndone = false\n\ntrue\nbox-name = \"b\"\nshapes = [\"Point\", { Circle = 1.5 }, { Rect = [2.0, 3.0] }]\npair = [7, \"x\"]\nratio = 0.5\nsmall = -5\nbig = 18446744073709552000.0\nwhen = \"1979-05-27\"\nraw = [1, \"s\"]\n\n[[todos]]\nid = 1\ntitle = \"no\"\ndone = false\n\n[[todos]]\nid = 2\ntitle = \"two\\nlines \\\"q\\\"\"\ndone = true\n\n[counts]\na = 1\n\"b c\" = 2\n\n[result]\nErr = \"no\"\n\ntrue\nvalue = 3\n\n[next]\nvalue = 2\n\n[next.next]\nvalue = 1\n\n[next.next.next]\nvalue = 0\n\ntrue\nids = [\"id-1\", \"id-2\"]\n\ntrue Ok(Ids { ids: [Id { n: 1 }, Id { n: 2 }] })\nErr(\"`ids[1]`: expected id-N\")\nErr(\"a TOML document is a table, not an integer\") Err(\"a TOML document is a table, not an array\") Err(\"a TOML document is a table, not a string\")\nOk(\"Circle = 1.0\\n\")\nErr(\"`xs[1]`: TOML has no null, so a `None` can only be left out, as a field or map value\")\nOk(\"a = 1\\n\")\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,36 @@
+interface Getter {
+    fn get(self) -> Int
+}
+
+struct Box[T] {
+    item: T,
+}
+
+fn get[T](self: Box[T]) -> T {
+    self.item
+}
+
+fn apply[T, U](self: Box[T], f: fn(T) -> U) -> U {
+    f(self.item)
+}
+
+struct Labeled[T] {
+    Box[T],
+    label: Str,
+}
+
+struct Ints {
+    Box[Int],
+}
+
+fn read(g: dyn Getter) -> Int {
+    g.get()
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let l = Labeled { Box: Box { item: 41 }, label: "n" }
+    let s = Labeled { Box: Box { item: "s" }, label: "m" }
+    out.print("{l.get()} {l.item} {l.label} {s.get()} {l.apply(|x| x + 1)} {s.apply(|x| x.len())}")
+    out.print("{read(l)} {read(Ints { Box: Box { item: 7 } })}")
+}

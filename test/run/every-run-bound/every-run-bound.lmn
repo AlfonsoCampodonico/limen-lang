@@ -1,0 +1,52 @@
+struct Acc {
+    sum: Int,
+}
+
+struct Buf {
+    items: List[Int],
+}
+
+interface Sink {
+    fn write(mut self, x: Int)
+    fn count(self, mut n: Int) -> Int
+}
+
+fn write(mut self: Buf, x: Int) {
+    self.items.push(x)
+}
+
+fn count(self: Buf, mut n: Int) -> Int {
+    n = n + self.items.len()
+    n
+}
+
+fn bump(mut n: Int) {
+    n = n + 1
+}
+
+fn add_to(mut a: Acc, x: Int) {
+    a.sum = a.sum + x
+}
+
+fn each(xs: List[Int], mut acc: Acc, f: fn(mut Acc, Int)) {
+    for x in xs {
+        f(mut acc, x)
+    }
+}
+
+fn fill[T: Sink](mut t: T, n: Int) {
+    for i in 0..<n {
+        t.write(i)
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut b = Buf { items: [] }
+    fill(mut b, 3)
+    let mut d: dyn Sink = Buf { items: [7] }
+    fill(mut d, 2)
+    let mut k = 1
+    let n = d.count(mut k)
+    out.print("{b.items} {d} {n} {k}")
+}

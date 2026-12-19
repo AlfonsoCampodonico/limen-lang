@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "bytes-read-span.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: 4 bytes at offset 0 are out of range for bytes of length 3\n",
+  "exit": 1
+}

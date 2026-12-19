@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "json-yaml-node.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0212",
+  "says": "it holds `yaml.Node`, which has no JSON form"
+}

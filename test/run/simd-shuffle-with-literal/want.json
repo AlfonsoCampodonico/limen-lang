@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "simd-shuffle-with-literal.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "picks from 0 to 7"
+}

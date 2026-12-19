@@ -1,0 +1,9 @@
+use csv
+
+fn main(root: Root) {
+    let out = root.stdout
+    // a field starting with a byte order mark is quoted, or reading would skip the mark
+    let rows = [["\u{feff}a", "b"], ["\u{feff}"]]
+    let text = csv.write(rows)
+    out.print("{text.bytes().take(4)} {csv.parse(text) == Ok(rows)} {csv.escape("\u{feff}x").len()}")
+}

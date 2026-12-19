@@ -1,0 +1,65 @@
+struct S {
+    items: List[Str],
+    n: Int,
+}
+
+struct Task {
+    due: Int,
+    name: Str,
+}
+
+fn drop_last(mut xs: List[Int]) -> Option[Int] {
+    xs.pop()
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut xs = [1, 3, 3, 5, 8]
+    let keep = xs
+    out.print("pop: {xs.pop()} {xs} {xs.pop()} {xs} kept {keep}")
+    xs.truncate(1)
+    xs.push(7)
+    xs.truncate(2)
+    xs.truncate(0)
+    xs.push(4)
+    out.print("truncate: {xs} kept {keep}")
+    let mut s = S { items: ["a", "b", "c"], n: 0 }
+    s.items.truncate(2)
+    out.print("field: {s.items.pop()} {s.items} {s.items.pop()} {s.items.pop()} {s.items}")
+    let mut ys = [9, 8]
+    out.print("mut param: {drop_last(mut ys)} {ys}")
+    let mut stack: List[Int] = []
+    for i in 0..<5000 {
+        stack.push(i)
+    }
+    let mut total = 0
+    while true {
+        match stack.pop() {
+            Some(x) => {
+                total = total + x
+            },
+            None => {
+                break
+            },
+        }
+    }
+    out.print("stack: {total} {stack.len()}")
+    let sorted = [1, 3, 3, 5, 8]
+    out.print("search: {[0, 1, 3, 4, 8, 9].map(|x| sorted.binary_search(x))}")
+    out.print("point: {[0, 1, 3, 4, 8, 9].map(|x| sorted.partition_point(|y| y < x))}")
+    let empty: List[Int] = []
+    out.print("empty: {empty.binary_search(1)} {empty.partition_point(|y| y < 1)}")
+    out.print("strings: {["ant", "bee", "cat"].binary_search("bee")} {["ant", "bee", "cat"].binary_search("ape")}")
+    let tasks = [Task { due: 1, name: "a" }, Task { due: 3, name: "b" }, Task { due: 3, name: "c" }, Task { due: 7, name: "d" }]
+    out.print("by key: {tasks.partition_point(|t| t.due < 3)} {tasks.partition_point(|t| t.due <= 3)}")
+    // a pseudo-random sorted list, against a linear search
+    let mut seed = 7
+    let mut big: List[Int] = []
+    for _ in 0..<2000 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        big.push(seed % 500)
+    }
+    let big = big.sort()
+    let agree = (0..<510).all(|x| big.binary_search(x) == big.with_index().find(|p| p.1 == x).map(|p| p.0) && big.partition_point(|y| y < x) == big.count(|y| y < x))
+    out.print("agrees: {agree}")
+}

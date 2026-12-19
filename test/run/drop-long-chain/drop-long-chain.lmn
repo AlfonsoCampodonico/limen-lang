@@ -1,0 +1,38 @@
+struct Node { value: Int, next: Option[Node] }
+struct Tree { kids: List[Tree] }
+fn chain(n: Int) -> Int {
+    let mut head: Option[Node] = None
+    let mut i = 0
+    while i < n {
+        head = Some(Node { value: i, next: head })
+        i = i + 1
+    }
+    match head { Some(x) => x.value, None => 0 }
+}
+fn nest(n: Int) -> Int {
+    let mut t = Tree { kids: [] }
+    let mut i = 0
+    while i < n {
+        t = Tree { kids: [t] }
+        i = i + 1
+    }
+    t.kids.len()
+}
+fn closures(n: Int) -> Int {
+    let mut f = || 0
+    let mut i = 0
+    while i < n {
+        let g = f
+        f = || g() + 1
+        i = i + 1
+    }
+    n
+}
+fn main(root: Root) {
+    let r = group g {
+        g.go(|| chain(200000))
+        g.go(|| nest(200000))
+        g.go(|| closures(200000))
+    }
+    root.stdout.print("{r} {chain(300000)}")
+}

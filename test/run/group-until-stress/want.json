@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "group-until-stress.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "150\n",
+  "stderr": "",
+  "exit": 0
+}

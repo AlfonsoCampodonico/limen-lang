@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "refined-follow.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Some(80) Ok(443) [Some(1), None] Some(8080) (9000, \"web\")\ntrue 80 Some(81) None\nOk(Svc { name: \"web\", port: 80, alt: Some(8080), all: [1, 2] })\nErr(\"shape: expected a whole number from 1 to 65535, found 0\")\nErr(\"shape: expected a length from 1 to 3, found 5\")\nInt Err(\"shape: expected a whole number from 1 to 65535, found 70000\")\n",
+  "stderr": "",
+  "exit": 0
+}

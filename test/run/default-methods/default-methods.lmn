@@ -1,0 +1,29 @@
+interface Shape {
+    fn area(self) -> Float
+    fn describe(self) -> Str { "area {self.area()}" }
+}
+struct Sq { s: Float }
+fn area(self: Sq) -> Float { self.s * self.s }
+struct Odd { s: Float }
+fn area(self: Odd) -> Float { self.s }
+fn describe(self: Odd) -> Str { "odd" }
+interface Counter {
+    fn get(self) -> Int
+    fn set(mut self, n: Int)
+    fn bump(mut self) { self.set(self.get() + 1) }
+}
+struct T { n: Int }
+fn get(self: T) -> Int { self.n }
+fn set(mut self: T, n: Int) { self.n = n }
+fn show[S: Shape](s: S) -> Str { s.describe() }
+fn twice[C: Counter](mut c: C) { c.bump(); c.bump() }
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(show(Sq { s: 2.0 }))
+    out.print(show(Odd { s: 2.0 }))
+    let d: dyn Shape = Sq { s: 3.0 }
+    out.print(d.describe())
+    let mut t = T { n: 1 }
+    twice(mut t)
+    out.print("{t.n}")
+}

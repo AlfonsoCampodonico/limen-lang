@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let n = root.net.only("api.example.com")
+    out.print("{n.get("http://api.example.com:443/").is_err()}")
+}

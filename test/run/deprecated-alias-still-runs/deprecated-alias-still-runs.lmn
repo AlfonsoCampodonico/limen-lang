@@ -1,0 +1,5 @@
+use old
+fn main(root: Root) {
+    let n: old.Num = 4
+    root.stdout.print("{n}")
+}

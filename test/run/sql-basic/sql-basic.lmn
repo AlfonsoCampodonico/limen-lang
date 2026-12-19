@@ -1,0 +1,27 @@
+use sql
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let db = sql.memory()?
+    db.exec(sql"CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER, score REAL, photo BLOB)")?
+    let names = ["Ada", "Grace", "it's; DROP TABLE people; --", "é 😀"]
+    for i in 0..<names.len() {
+        let n = names[i]
+        let changed = db.exec(sql.raw("INSERT INTO people (name, age, score, photo) VALUES (?, ?, ?, ?)", [sql.Text(n), if i == 1 { sql.Null } else { sql.Int(30 + i) }, sql.Float(i.to_float() / 2.0), sql.Blob(bytes([i, 0, 255]))]))?
+        out.print("{changed} {db.last_id()?}")
+    }
+    for row in db.query(sql.raw("SELECT id, name, age, score, photo FROM people WHERE id >= ? ORDER BY id", [sql.Int(2)]))? {
+        out.print("{row.int("id") ?? -1} {row.text("name") ?? "?"} {row.int("age")} {row.float("score") ?? 0.0} {row.blob("photo")} {row.is_null("age")}")
+    }
+    let one = db.query_one(sql"SELECT count(*) AS n, sum(age) AS total, max(score) AS top FROM people")?
+    match one {
+        Some(r) => out.print("{r.int("n")} {r.int("total")} {r.float("top")} {r.float("n")} {r.columns}"),
+        None => out.print("none"),
+    }
+    out.print("{db.query_one(sql.raw("SELECT name FROM people WHERE name = ?", [sql.Text("nobody")]))?}")
+    out.print("{db.exec(sql"UPDATE people SET age = age + 1 WHERE age IS NOT NULL")?}")
+    out.print("{db.exec(sql"CREATE TABLE a (x); CREATE TABLE b (y); INSERT INTO a VALUES (1), (2)")?}")
+    let r = db.query(sql.raw("SELECT x, NULL AS missing, 'hi' || ? AS greeting FROM a", [sql.Text("!")]))?
+    out.print("{r[1].get("x")} {r[1].get("missing")} {r[1].get("greeting")} {r.len()}")
+    db.close()
+}

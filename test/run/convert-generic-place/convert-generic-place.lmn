@@ -1,0 +1,20 @@
+use json
+
+struct Box[T] {
+    items: List[T],
+}
+
+@encode
+fn box_out[T](x: Box[T]) -> List[T] {
+    x.items
+}
+
+@decode
+fn box_in[A](v: List[A]) -> Result[Box[A], Str] {
+    if v.is_empty() { Err("empty") } else { Ok(Box { items: v }) }
+}
+
+fn main(root: Root) {
+    let e: Result[Box[Box[Int]], Str] = json.decode("[[1],[]]")
+    root.stdout.print("{e}")
+}

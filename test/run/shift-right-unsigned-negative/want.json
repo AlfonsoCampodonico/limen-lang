@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "shift-right-unsigned-negative.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: negative shift count\n",
+  "exit": 1
+}

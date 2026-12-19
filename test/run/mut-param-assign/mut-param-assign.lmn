@@ -1,0 +1,6 @@
+fn f(mut xs: List[Int]) {
+    xs = [1]
+    xs[0] = 2
+    xs.push(3)
+}
+fn main(root: Root) {}

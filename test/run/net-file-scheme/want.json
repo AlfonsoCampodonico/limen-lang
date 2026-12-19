@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "net-file-scheme.lmn",
+  "grants": ["net=*"],
+  "args": [],
+  "stdout": "Err(Failed(\"scheme `file` is not allowed, only http and https\"))\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "stored-arg-generic-result.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0305"]
+}

@@ -1,0 +1,13 @@
+pub struct Id[T] {
+    pub n: Int,
+}
+
+@encode
+pub fn id_out[T](x: Id[T]) -> Int {
+    x.n
+}
+
+@decode
+pub fn id_in[T](n: Int) -> Result[Id[T], Str] {
+    Ok(Id { n })
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "refined-value.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Err(\"expected a whole number from 1 to 65535, found 0\") Ok(80) [Ok(\"a\"), Err(\"expected a string that matches `[a-z0-9-]+`\")]\nOk(8080) Ok(\"default\") Ok(\"web\")\nErr(\"flags: --port: expected a whole number from 1 to 65535, found 0\") Ok(\"default\") Ok(\"web\")\nOk(8080) Err(\"flags: --namespace: expected a string that matches `[a-z0-9-]+`\") Ok(\"web\")\nOk(443) Ok(\"default\") Err(\"flags: NAME: expected a string that matches `[a-z0-9-]+`\")\nOk(\"hello hello hello\") Err(\"expected a whole number from 0 to 9, found 10\")\nOk(Some(8080)) Some(443)\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "simd-list-store-range.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: 2 items at offset 2 are out of range for a list of length 3\n",
+  "exit": 1
+}

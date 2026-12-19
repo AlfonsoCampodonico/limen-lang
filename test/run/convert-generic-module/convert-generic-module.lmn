@@ -1,0 +1,13 @@
+use json
+use lib
+
+struct User {
+    id: lib.Id[User],
+}
+
+fn main(root: Root) {
+    let u = User { id: lib.Id { n: 5 } }
+    let s = json.encode(u)
+    let r: Result[User, Str] = json.decode(s)
+    root.stdout.print("{s} {r == Ok(u)}")
+}

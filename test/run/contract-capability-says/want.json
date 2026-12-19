@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "contract-capability-says.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0142",
+  "says": "a contract cannot read `out`"
+}

@@ -1,0 +1,26 @@
+use json
+
+struct Id {
+    n: Int,
+}
+
+struct Box[T] {
+    x: T,
+}
+
+struct Two[A, B] {
+    a: A,
+    b: B,
+}
+
+@encode
+fn f[A, B](x: Two[A, B]) -> (A, B) {
+    (x.a, x.b)
+}
+
+@decode
+fn g[X, Y](v: (Y, X)) -> Result[Two[X, Y], Str] {
+    Err("")
+}
+
+fn main() {}

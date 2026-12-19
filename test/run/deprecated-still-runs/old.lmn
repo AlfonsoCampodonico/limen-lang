@@ -1,0 +1,4 @@
+@deprecated("use two")
+pub fn one() -> Int {
+    1
+}

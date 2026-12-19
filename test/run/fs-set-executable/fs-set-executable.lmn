@@ -1,0 +1,18 @@
+fn runs(fs: Fs, ex: Exec, p: Str) -> Str {
+    match ex.run("ls", ["-l", fs.full_path(p) ?? ""]) {
+        Ok(o) => "{o.stdout.slice(3, 4)}{o.stdout.slice(6, 7)}{o.stdout.slice(9, 10)}",
+        Err(e) => "{e}",
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let fs = root.fs
+    let ex = root.exec
+    let _ = fs.write("s.sh", "echo hi")
+    out.print("{runs(fs, ex, "s.sh")} {fs.set_executable("s.sh", true)} {runs(fs, ex, "s.sh")}")
+    out.print("{fs.set_executable("s.sh", false)} {runs(fs, ex, "s.sh")} {fs.read("s.sh")}")
+    out.print("{fs.set_executable("sl", true)} {runs(fs, ex, "s.sh")} {fs.set_executable("sl", false)} {runs(fs, ex, "s.sh")} {fs.read_link("sl")}")
+    out.print("{fs.under("in").set_executable("out", true)} {runs(fs, ex, "far.sh")}")
+    out.print("{fs.set_executable("nope", true)} {fs.set_executable("../s.sh", true)}")
+}

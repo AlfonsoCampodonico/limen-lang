@@ -1,0 +1,11 @@
+fn halves(xs: List[Int]) -> List[Result[Int, Str]] {
+    xs.map(|x| {
+        let h = if x % 2 == 0 { Ok(x / 2) } else { Err("odd") }
+        let v = h?
+        Ok(v + 1)
+    })
+}
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{halves([2, 3, 8])}")
+}

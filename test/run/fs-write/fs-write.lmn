@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let w = root.fs.write("c.txt", "gamma")
+    out.print("{w} {root.fs.read("c.txt")}")
+}

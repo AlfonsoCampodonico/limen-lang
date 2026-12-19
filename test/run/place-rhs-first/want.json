@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "place-rhs-first.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "v\ni\n[5]\n",
+  "stderr": "",
+  "exit": 0
+}

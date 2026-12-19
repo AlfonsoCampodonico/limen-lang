@@ -1,0 +1,8 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let none = group g { }
+    let strs = group g { for w in ["x", "y"] { g.go(|| w + w) } }
+    let opts = group g { g.go(|| Some([1]))
+        g.go(|| None) }
+    out.print("{none.len()} {strs} {opts}")
+}

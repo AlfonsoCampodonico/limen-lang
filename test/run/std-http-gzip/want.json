@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-http-gzip.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "gzip gzip gzip gzip identity\n200 true None None\n200 true None None\n200 true None None\nFailed(\"http: the gzip body: compress: the data is cut off\")\n200 true None Some(\"74\")\n",
+  "stderr": "",
+  "exit": 0
+}

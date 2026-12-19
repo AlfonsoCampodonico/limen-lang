@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "field-payload.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0126",
+  "says": "`@field` goes on a variant with at most one value"
+}

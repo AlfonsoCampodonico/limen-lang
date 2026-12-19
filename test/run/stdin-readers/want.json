@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "stdin-readers.lmn",
+  "grants": [],
+  "args": [],
+  "stdin_cmd": "seq 1 1000; sleep 0.1; seq 1001 2000",
+  "stdout": "2001000\n",
+  "stderr": "",
+  "exit": 0
+}

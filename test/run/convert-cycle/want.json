@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-cycle.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0129",
+  "says": "the representation of `Id`, `List[B]`, holds `Id` again: converting it would never end"
+}

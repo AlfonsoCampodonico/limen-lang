@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "field-variant-zero.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0124",
+  "says": "variants `A` and `B` both have the number 0"
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "chan-fan-in.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[6, 9]\n",
+  "stderr": "",
+  "exit": 0
+}

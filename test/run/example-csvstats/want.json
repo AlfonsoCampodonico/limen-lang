@@ -1,0 +1,9 @@
+{
+  "kind": "exits",
+  "file": "example-csvstats.lmn",
+  "grants": [],
+  "args": ["--sum", "amount", "--by", "region", "--log-level", "error"],
+  "stdin_cmd": "printf 'region,amount\\nnorth,10.5\\nsouth,2\\nnorth,x\\n\"we,st\",1\\nnorth,1e1\\n'",
+  "stdout": "region,amount\nnorth,20.50\nsouth,2.00\n\"we,st\",1.00\n",
+  "exit": 0
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "contracts-facts.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "6\nErr(\"requires failed: i < xs.len() (i = 7, xs.len() = 3)\")\nErr(\"requires failed: i < xs.len() (i = 5, xs.len() = 3)\")\n",
+  "stderr": "",
+  "exit": 0
+}

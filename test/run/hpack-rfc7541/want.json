@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "hpack-rfc7541.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "C.1.1 2a C.1.2 3f9a0a\nC.1.2 decodes to 0 fields, max 1337\nC.2.1 encode ok decode ok table 55 same\nC.2.2 encode ok decode ok table 0 same\nC.2.3 encode - decode ok table 0 same\nC.2.4 encode ok decode ok table 0 same\nC.3.1 encode ok decode ok table 57 same\nC.3.2 encode ok decode ok table 110 same\nC.3.3 encode ok decode ok table 164 same\nC.4.1 encode ok decode ok table 57 same\nC.4.2 encode ok decode ok table 110 same\nC.4.3 encode ok decode ok table 164 same\nC.5.1 encode ok decode ok table 222 same\nC.5.2 encode ok decode ok table 222 same\nC.5.3 encode ok decode ok table 215 same\nC.6.1 encode ok decode ok table 222 same\nC.6.2 encode ok decode ok table 222 same\nC.6.3 encode ok decode ok table 215 same\n",
+  "stderr": "",
+  "exit": 0
+}

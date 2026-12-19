@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "json-to-value.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "true true true\n{\"value\":1,\"next\":{\"value\":2}}\ntrue true true\nErr(\"expected an object, found an array\")\nErr(\"`title` is missing\")\n",
+  "stderr": "",
+  "exit": 0
+}

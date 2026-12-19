@@ -1,0 +1,5 @@
+@derive(shape)
+struct H {
+    out: Stdout,
+}
+fn main() {}

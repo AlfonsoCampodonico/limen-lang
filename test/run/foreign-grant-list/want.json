@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "foreign-grant-list.lmn",
+  "grants": ["foreign=c", "foreign=m"],
+  "args": [],
+  "stdout": "true 2.0 true true false\n",
+  "stderr": "",
+  "exit": 0
+}

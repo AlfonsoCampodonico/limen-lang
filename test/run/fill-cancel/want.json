@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fill-cancel.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "false true\n[] true\n",
+  "stderr": "",
+  "exit": 0
+}

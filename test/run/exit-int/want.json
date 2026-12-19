@@ -1,0 +1,8 @@
+{
+  "kind": "exits",
+  "file": "exit-int.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "bye\n",
+  "exit": 3
+}

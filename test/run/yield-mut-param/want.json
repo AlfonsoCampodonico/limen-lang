@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "yield-mut-param.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0134"]
+}

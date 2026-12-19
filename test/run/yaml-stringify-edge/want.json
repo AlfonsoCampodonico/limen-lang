@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-stringify-edge.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "? - a\n  - b\n: 1\n? c: d\n: - x\n? !t k\n: v\n<true>\n!!set\na: null\nb: null\n<true>\n- !local x\n- !!binary aGk=\n- !<tag:example.com,2000:x> v\n- !t\n  - a\n- !t2 {}\n- !t3\n  a: b\n<true>\n1.0 true\n1000.0 true\n0.1 true\n1e+21 true\n4.94065645841247e-324 true\n123456789.123 true\n1e-07 true\n-2.5 true\n-0.0 true\n.inf true\n-.inf true\n9007199254740992.0 true\n1.7976931348623157e+308 true\n.nan Ok(true)\nk: \" lead\\nb\"\n<true>\nk: \"a \\nb\"\n<true>\nk: \"a\\tb\\nc\"\n<true>\nk: \"\\n\"\n<true>\nk: |\n\n\n  ab\n<true>\nk: \"a\\r\\nb\"\n<true>\nk: |-\n  x\n\n\n  y\n<true>\nk: |+\n  end\n\n\n<true>\nk: |\n  # not a comment\n  - nor a seq\n  ---\n<true>\nk: \"\\u0085\"\n<true>\nk: \"\\u007fa\"\n<true>\nk: \"a\\u2028b\"\n<true>\nk: \"\\ufeffb\"\n<true>\nk: |-\n  é\n  ü\n<true>\ntrue 1008 true\n[]\n{}\nnull\n-5\n|-\n  a\n  b\n<end>\n1025 true\n263170 true\n",
+  "stderr": "",
+  "exit": 0
+}

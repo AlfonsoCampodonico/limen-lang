@@ -1,0 +1,15 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let max = 9223372036854775807
+    let min = -max - 1
+    out.print("{max} {min} {max + 1} {min - 1} {max * 2} {min / -1} {min % -1}")
+    out.print("{min.abs()} {(-7) / 2} {(-7) % 2} {7 % -2}")
+    out.print("{4611686018427387904 * 2} {3037000500 * 3037000500}")
+    out.print("{1.0e19.to_int()} {(-1.0e19).to_int()} {9.0e18.to_int()} {(0.0 / 0.0).to_int()}")
+    out.print("{"9223372036854775807".parse_int()} {"-9223372036854775808".parse_int()} {"9223372036854775808".parse_int()}")
+    out.print("{max.to_float()} {[1, 2, 3].get(max)} {"abc".slice(-max, max)} {[max, max].sum()}")
+    match max {
+        9223372036854775807 => out.print("matched max"),
+        _ => out.print("no"),
+    }
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "exits",
+  "file": "exit-zero.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "exit": 0
+}

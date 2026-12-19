@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "mut-assign-index-plain.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[[0, 0], [5, 0]] 0\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "closure-with-try-not-inlined.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[Ok(2), Err(\"odd\"), Ok(5)]\n",
+  "stderr": "",
+  "exit": 0
+}

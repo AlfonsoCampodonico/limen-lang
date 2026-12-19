@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-ord-map.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0132",
+  "says": "`@derive(ord)` on `A`: field `m` has no order"
+}

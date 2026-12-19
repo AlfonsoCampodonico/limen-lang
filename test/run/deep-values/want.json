@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "deep-values.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "13888893 Cons(999999, Cons( 3400017 3688901 4200019\ntrue false true true false true\n[1000000, 1, 1, 4]\n4\n",
+  "stderr": "",
+  "exit": 0
+}

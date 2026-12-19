@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "ffi-only-print.lmn",
+  "grants": ["foreign=*"],
+  "args": [],
+  "stdout": "true false true true false 3\n",
+  "stderr": "",
+  "exit": 0
+}

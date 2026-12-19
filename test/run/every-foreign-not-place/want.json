@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "every-foreign-not-place.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0205",
+  "says": "cannot modify `e`, it is not declared `mut`"
+}

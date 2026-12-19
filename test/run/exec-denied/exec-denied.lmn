@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{root.exec.run("ls", [])}")
+    out.print("{root.exec.only("ls").run("sh", [])}")
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "signals-on-unknown.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: signals: `on` listens for SIGHUP, SIGUSR1 or SIGUSR2 (SIGTERM and SIGINT come through stop_requested)\n",
+  "exit": 1
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "result-map-flat-map.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Ok(21) Ok(10) Err(\"5 is odd\")\nErr(\"no\") Err(\"no\") Ok(\"#20\")\nSome([8]) None\nNone [1, 1, 2, 2]\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "method-on-builtin-pub.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0110"]
+}

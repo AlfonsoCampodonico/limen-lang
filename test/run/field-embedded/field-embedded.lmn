@@ -1,0 +1,9 @@
+struct U {
+    a: Int,
+}
+
+struct A {
+    @field(1) U,
+}
+
+fn main() {}

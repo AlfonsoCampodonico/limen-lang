@@ -1,0 +1,6 @@
+fn tally(self: List[Int]) -> Int {
+    0
+}
+
+fn main() {
+}

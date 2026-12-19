@@ -1,0 +1,66 @@
+fn bits(x: Float) -> Str {
+    if x != x {
+        return "nan"
+    }
+    if x == 1.0 / 0.0 {
+        return "inf"
+    }
+    if x == -1.0 / 0.0 {
+        return "-inf"
+    }
+    if x == 0.0 {
+        return if 1.0 / x < 0.0 { "-0" } else { "0" }
+    }
+    let mut a = if x < 0.0 { -x } else { x }
+    let mut e = 0
+    let big = 18446744073709551616.0
+    while a >= big {
+        a = a / big
+        e = e + 64
+    }
+    while a >= 2.0 {
+        a = a / 2.0
+        e = e + 1
+    }
+    while a < 1.0 / big {
+        a = a * big
+        e = e - 64
+    }
+    while a < 1.0 {
+        a = a * 2.0
+        e = e - 1
+    }
+    let m = (a * 4503599627370496.0).to_int()
+    "{if x < 0.0 { "-" } else { "" }}{m}p{e - 52}"
+}
+
+fn digest(xs: List[Str]) -> Int {
+    let mut h = 7
+    for x in xs {
+        h = h * 1000003 + x.len()
+        for c in x.bytes() {
+            h = h * 31 + c
+        }
+    }
+    h
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let r = root.rand
+    let spans = [(0, 1), (0, 2), (-5, 5), (0, 4611686018427387905), (-9223372036854775807 - 1, 9223372036854775807)]
+    for sp in spans {
+        for k in 0..<50 {
+            out.print("rand int {sp.0} {sp.1} {k} -> {r.int(sp.0, sp.1)}")
+        }
+    }
+    for k in 0..<50 {
+        let f = r.float()
+        out.print("rand float {k} -> {f} {bits(f)}")
+    }
+    for n in [0, 1, 7, 8, 9, 17] {
+        for k in 0..<50 {
+            out.print("rand bytes {n} {k} -> {r.bytes(n)}")
+        }
+    }
+}

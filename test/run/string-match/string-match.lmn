@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let r = match "b" { "a" => 1, "b" => 2, _ => 3 }
+    out.print("{r}")
+}

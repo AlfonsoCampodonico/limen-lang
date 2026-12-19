@@ -1,0 +1,3 @@
+struct P { x: Int, y: Int }
+fn f() -> P { P { x: 1 } }
+fn main(root: Root) {}

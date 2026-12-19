@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "trailing-after-labels-fills-last.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0122"]
+}

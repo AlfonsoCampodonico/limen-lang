@@ -68,7 +68,13 @@ trap 'rm -rf "$out"' EXIT
 # The repository's files (the new ones in selfhost/ too, before they are
 # committed), and the loader's edge cases among them: each file of
 # selfhost/tests/load is loaded as a program.
-files=$({ git ls-files '*.lmn'; ls selfhost/*.lmn; find selfhost/tests/load selfhost/tests/check selfhost/tests/ir selfhost/tests/c -name '*.lmn'; } | sort -u)
+files=$({ git ls-files '*.lmn' | grep -v '^test/run/'; ls selfhost/*.lmn; find selfhost/tests/load selfhost/tests/check selfhost/tests/ir selfhost/tests/c -name '*.lmn'; } | sort -u)
+# The OCaml compiler is being retired: a new feature goes into the
+# compiler written in Limen only. A file that uses one says so with a line
+# `// limen-only` of its own, and is left out of every comparison with the
+# OCaml compiler; the Limen compiler must check it without errors (below).
+limen_only=$(grep -l '^// limen-only' $files 2> /dev/null || true)
+files=$(echo "$files" | grep -vxF "$limen_only")
 load_cases=$(echo "$files" | grep '^selfhost/tests/load/')
 check_cases=$(echo "$files" | grep '^selfhost/tests/check/')
 ir_cases=$(echo "$files" | grep '^selfhost/tests/ir/')
@@ -748,6 +754,9 @@ else
 fi
 if [ -d "$book" ]; then
   examples=$(find "$book" -name '*.lmn' | sort)
+  book_only=$(grep -l '^// limen-only' $examples 2> /dev/null || true)
+  examples=$(echo "$examples" | grep -vxF "$book_only")
+  limen_only="$limen_only $book_only"
   check "book examples parse the same" compare "$astdump" parse -- $examples
   check "book examples load the same" compare_load -- $examples
   check "book examples check the same" compare_check -- $examples
@@ -1471,6 +1480,19 @@ rm -rf "$st" "$out/stamps" "$out/st.bin" "$out/st-cc"
 echo "$((st_n - st_bad))/$st_n front-end stamp cases are answered from the stamp only while nothing changed"
 [ "$st_bad" -eq 0 ] || failed=1
 fi
+# the files only the compiler written in Limen can compile (`// limen-only`,
+# above): it checks each without errors, in its own directory
+lo_n=0 lo_bad=0
+for f in $limen_only; do
+  lo_n=$((lo_n + 1))
+  if ! (cd "$(dirname "$f")" && routed check "$(basename "$f")") > "$out/got" 2>&1; then
+    echo "limen-only: $f does not check"
+    head -20 "$out/got"
+    lo_bad=$((lo_bad + 1))
+  fi
+done
+echo "$((lo_n - lo_bad))/$lo_n limen-only files check with the compiler written in Limen"
+[ "$lo_bad" -eq 0 ] || failed=1
 # the compiler built to WebAssembly, for the playground, against this one
 if sh dev/wasm/build.sh --probe; then
   if sh dev/wasm/build.sh && LIMEN_TSC="$out/tsc" sh dev/wasm/check.sh; then :; else failed=1; fi

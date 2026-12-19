@@ -1,0 +1,15 @@
+fn half(n: Int) -> Result[Int, Str] {
+    if n % 2 == 0 { Ok(n / 2) } else { Err("{n} is odd") }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let r: Result[Int, Str] = Ok(20)
+    out.print("{r.map(|x| x + 1)} {r.flat_map(half)} {r.flat_map(half).flat_map(half).flat_map(half)}")
+    let e: Result[Int, Str] = Err("no")
+    out.print("{e.map(|x| x * 2)} {e.flat_map(half)} {r.map(|x| "#{x}")}")
+    let o = Some(8)
+    out.print("{o.flat_map(|x| if x > 5 { Some([x]) } else { None })} {"7".parse_int().flat_map(|n| half(n).map(|h| Some(h)) ?? None)}")
+    let none: Option[Int] = None
+    out.print("{none.flat_map(|x| Some(x))} {[1, 2].flat_map(|x| [x, x])}")
+}

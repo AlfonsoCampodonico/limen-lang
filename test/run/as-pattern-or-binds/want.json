@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "as-pattern-or-binds.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0210"]
+}

@@ -1,0 +1,6 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let a: Atomic = atomic("x")
+    let s: Shared[Int] = shared("x")
+    let n: Str = a.add(1)
+}

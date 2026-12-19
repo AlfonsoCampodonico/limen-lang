@@ -1,0 +1,8 @@
+fn widen[N](v: Simd[Int8, N]) -> Simd[Int, N] {
+    v.to_int()
+}
+
+fn main(root: Root) {
+    let a: Simd[Int8, 16] = splat(1)
+    root.stdout.print("{widen(a)}")
+}

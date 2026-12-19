@@ -1,0 +1,8 @@
+struct P {
+    x: Int,
+}
+
+fn main(root: Root) {
+    let p = P { x: 1 }
+    let q = { p with y: 2 }
+}

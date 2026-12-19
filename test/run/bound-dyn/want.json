@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "bound-dyn.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0102"]
+}

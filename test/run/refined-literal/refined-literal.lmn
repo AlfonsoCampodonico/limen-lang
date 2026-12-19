@@ -1,0 +1,7 @@
+type Port = Int where 1..=65535
+
+fn main() {
+    let p: Port = 0
+    let q: Port = -1
+    let r: Port = 65536
+}

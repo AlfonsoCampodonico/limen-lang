@@ -1,0 +1,16 @@
+use shape
+
+@derive(shape, eq)
+struct Odd[X, V] {
+    x: X,
+    v: V,
+    f: Int,
+    t: Str,
+    shape: Bool,
+}
+
+fn main(root: Root) {
+    let o = Odd { x: 1, v: "v", f: 2, t: "t", shape: true }
+    let s: shape.Of[Odd[Int, Str]] = shape.of()
+    root.stdout.print("{(s.from)((s.to)(o)) == Ok(o)} {(s.to)(o)}")
+}

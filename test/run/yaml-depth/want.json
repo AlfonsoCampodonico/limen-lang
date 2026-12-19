@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-depth.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "true true\nerror: line 1, column 513: nested deeper than 512\nerror: line 1, column 513: nested deeper than 512\nerror: line 1, column 1025: nested deeper than 512\n",
+  "stderr": "",
+  "exit": 0
+}

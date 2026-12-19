@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "bounds-in-interface-method.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0111"]
+}

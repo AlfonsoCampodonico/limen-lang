@@ -1,0 +1,13 @@
+use shape
+
+@derive(shape, eq)
+pub struct Size {
+    pub w: Int,
+    pub h: Int,
+}
+
+@derive(shape, eq)
+pub enum Kind {
+    Small,
+    Sized(Size),
+}

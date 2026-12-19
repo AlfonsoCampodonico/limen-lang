@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "pattern-tuple-named-rest.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0003"]
+}

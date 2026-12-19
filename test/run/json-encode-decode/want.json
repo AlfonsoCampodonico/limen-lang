@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "json-encode-decode.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "{\"id\":1,\"title\":\"buy milk\",\"done\":false,\"tags\":[\"home\"]}\n{\"todos\":[{\"id\":1,\"title\":\"buy milk\",\"done\":false,\"tags\":[\"home\"]}],\"shapes\":[\"Point\",{\"Circle\":1.5},{\"Rect\":[2,3]}],\"counts\":{\"a\":1},\"pair\":[7,\"x\"],\"raw\":[null,1],\"both\":{\"first\":1,\"second\":\"Point\"},\"chain\":{\"value\":1,\"next\":{\"value\":2}},\"result\":{\"Err\":\"no\"}}\nround trip: true\nOk(Todo { id: 3, title: \"x\", done: true, tags: [], note: None })\nErr(\"expected an object, found an array\")\nErr(\"`id`: expected a whole number, found a string\")\nErr(\"`title` is missing\")\nErr(\"`id`: expected a whole number, found a number\")\nErr(\"`tags[0]`: expected a string, found a number\")\nErr(\"expected a string key at byte 9\")\nErr(\"`[2].Rect`: expected an array of 2 items, found an array\")\nErr(\"`[0]`: no variant `Square`; expected one of `Point`, `Circle`, `Rect`\")\n1 2\n",
+  "stderr": "",
+  "exit": 0
+}

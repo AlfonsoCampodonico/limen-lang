@@ -1,0 +1,55 @@
+struct Person {
+    name: Str,
+}
+
+fn greet(self: Person) -> Str {
+    "hi, {self.name}"
+}
+
+fn hello(self: Person, to: Str) -> Str {
+    "{self.name} says hello to {to}"
+}
+
+// calls greet on a Person: there is no overriding, so an outer struct's
+// greet is never picked here
+fn intro(self: Person) -> Str {
+    "intro: " + self.greet()
+}
+
+struct User {
+    Person,
+    email: Str,
+}
+
+struct Admin {
+    User,
+    level: Int,
+}
+
+fn greet(self: Admin) -> Str {
+    "admin {self.name} (level {self.level})"
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let u = User { Person: Person { name: "ana" }, email: "a@x" }
+    let mut a = Admin { User: u, level: 3 }
+    out.print("{a.name} {a.email} {a.level}")
+    // the outer method wins; the embedded one is still there by name
+    out.print(a.greet())
+    out.print(a.User.greet())
+    out.print(a.User.Person.greet())
+    out.print(a.hello("bo"))
+    out.print(a.intro())
+    // assignment through a promoted field changes the embedded value
+    a.name = "eva"
+    a.User.email = "e@x"
+    out.print("{a.User.Person.name} {a.email}")
+    // a promoted method as a value
+    let h = a.hello
+    out.print(h("cy"))
+    // the embedded value is an ordinary field: a copy
+    let mut p = a.Person
+    p.name = "zed"
+    out.print("{p.name} {a.name}")
+}

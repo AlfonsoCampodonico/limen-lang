@@ -1,0 +1,10 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let mut a = [1]
+    let b = a
+    a.push(2)
+    let mut n = 10
+    let f = || n + 1
+    n = 100
+    out.print("{a.len()} {b.len()} {f()}")
+}

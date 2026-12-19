@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "contracts-iface-module.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["shapes"],
+  "stdout": "1.0\n",
+  "stderr": "",
+  "exit": 0
+}

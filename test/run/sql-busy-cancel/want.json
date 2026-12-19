@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "sql-busy-cancel.lmn",
+  "grants": ["fs=@FIXTURE@"],
+  "args": [],
+  "stdout": "[None] true Ok(1)\n",
+  "stderr": "",
+  "exit": 0
+}

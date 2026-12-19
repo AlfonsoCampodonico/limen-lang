@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "safe-nav.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "ann Rome Some(3) - Some(\"Via Roma 1\")\nSome(40)\nbob unknown Some(3) - None\nNone\nnobody unknown None - None\nNone\nSome(\"x\") 1\nSome([2, 4, 6]) Some(2) Some(3) None\nSome(\"Rome\")\nRome ?\nOk(\"zed\") Err(\"empty\") Some([0, 1, 2]) Some([1, 2]) None\n",
+  "stderr": "",
+  "exit": 0
+}

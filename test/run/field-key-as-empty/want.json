@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "field-key-as-empty.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0130",
+  "says": "a field's key is written `@key(\"key\")` after its type"
+}

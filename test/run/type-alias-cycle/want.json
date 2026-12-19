@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "type-alias-cycle.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0116", "E0116"]
+}

@@ -1,0 +1,6 @@
+fn f() -> Iter[Int] {
+    yield 1
+    return 2
+}
+
+fn main() {}

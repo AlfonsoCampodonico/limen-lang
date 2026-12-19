@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "default-method-wrong-own.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0111"]
+}

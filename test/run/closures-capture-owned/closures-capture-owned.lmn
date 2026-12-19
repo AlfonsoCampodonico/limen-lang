@@ -1,0 +1,11 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let words = ["a", "bb", "ccc"]
+    let prefix = "<"
+    let wrap = |w: Str| prefix + w + ">"
+    let lens = words.map(|w| w.len())
+    let wrapped = words.map(wrap)
+    let adders = [1, 2, 3].map(|k| |x: Int| x + k)
+    let applied = adders.map(|f| f(10))
+    out.print("{lens} {wrapped} {applied} {words}")
+}

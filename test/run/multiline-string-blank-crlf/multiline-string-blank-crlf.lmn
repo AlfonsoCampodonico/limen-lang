@@ -1,0 +1,10 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let s = """
+        a
+
+  
+          b
+        """
+    out.print("{s.len()} {s.replace("\n", "|")}")
+}

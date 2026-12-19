@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "eq-deep-generic.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201"]
+}

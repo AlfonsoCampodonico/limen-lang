@@ -1,0 +1,20 @@
+fn sum_range(lo: Int, hi: Int) -> Int {
+    if hi - lo <= 1000 {
+        let mut s = 0
+        let mut i = lo
+        while i < hi { s = s + i
+ i = i + 1 }
+        s
+    } else {
+        let mid = (lo + hi) / 2
+        let parts = group g {
+            g.go(|| sum_range(lo, mid))
+            g.go(|| sum_range(mid, hi))
+        }
+        parts[0] + parts[1]
+    }
+}
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{sum_range(0, 200000)}")
+}

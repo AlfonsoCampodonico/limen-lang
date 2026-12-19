@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "kube-exec-cert.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:44693", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "exec=sh", "fs=@FIXTURE@"],
+  "args": ["45371", "@FIXTURE@"],
+  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "44693"},
+  "stdout": "page runs 1\nrefused runs 1\npage runs 2\nrefused runs 2\nErr(Failed(\"kube: the exec plugin `sh`'s client certificate: tls: the private key does not match the certificate\"))\n",
+  "stderr": "",
+  "exit": 0
+}

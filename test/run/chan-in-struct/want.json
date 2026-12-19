@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "chan-in-struct.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0305"]
+}

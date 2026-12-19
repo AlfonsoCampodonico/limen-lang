@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-json-errors.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "{\"a\":[1,25,\"A\"]}\nexpected `,` or `]` at byte 3\nexpected a valid escape at byte 1\n",
+  "stderr": "",
+  "exit": 0
+}

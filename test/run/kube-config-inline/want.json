@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "kube-config-inline.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:33665", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "fs=@FIXTURE@"],
+  "args": [],
+  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "33665"},
+  "stdout": "GET /api auth=- accept=application/json type=- body=\nGET /api auth=Bearer both accept=application/json type=- body=\nGET /api auth=Bearer wrapped accept=application/json type=- body=\nteam 200 {\"kind\":\"APIVersions\"}\ndefault 200 {\"kind\":\"APIVersions\"}\ndefault 200 {\"kind\":\"APIVersions\"}\nErr(Failed(\"kube: user `u`'s client certificate: tls: the private key does not match the certificate\"))\n",
+  "stderr": "",
+  "exit": 0
+}

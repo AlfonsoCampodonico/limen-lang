@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "closure-captures-borrowed-param.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "n0 greets x with [\"t0\", \"u\"]\nx!0\nn1 greets x with [\"t1\", \"u\"]\nx!1\nn2 greets x with [\"t2\", \"u\"]\nx!2\n3\nnone\np[1, 2]\nq\n",
+  "stderr": "",
+  "exit": 0
+}

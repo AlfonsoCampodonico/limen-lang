@@ -1,0 +1,9 @@
+use json
+use lib
+
+@encode
+fn t(x: lib.Id) -> Int {
+    x.n
+}
+
+fn main() {}

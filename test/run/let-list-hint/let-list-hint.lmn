@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let xs = [1, 2]
+    let [a, b] = xs
+}

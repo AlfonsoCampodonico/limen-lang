@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "error-io.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "failed: denied: fs: not granted (run with --grant fs=DIR)\ndenied: x y z\n",
+  "stderr": "",
+  "exit": 0
+}

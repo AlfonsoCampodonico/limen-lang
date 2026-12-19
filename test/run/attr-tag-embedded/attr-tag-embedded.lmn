@@ -1,0 +1,5 @@
+struct U {}
+struct A {
+    U @tag("a"),
+}
+fn main() {}

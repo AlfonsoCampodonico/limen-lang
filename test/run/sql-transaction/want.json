@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "sql-transaction.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Ok(\"committed\") 2\nErr(Failed(\"sql: exec: NOT NULL constraint failed: t.x\")) 2\nErr(\"boom\") 2\nErr(Failed(\"sql: a transaction is already open on this connection\")) 2\n",
+  "stderr": "",
+  "exit": 0
+}

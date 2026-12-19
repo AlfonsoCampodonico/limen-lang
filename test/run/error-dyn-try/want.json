@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "error-dyn-try.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "err bad line 3 cause false\nerr late cause false\nerr missing sign cause false\nerr boom cause false\nerr index 2 is out of range for a list of length 1 cause false\nok 1\nplain | bad line 7 | denied: no\n",
+  "stderr": "",
+  "exit": 0
+}

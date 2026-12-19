@@ -1,0 +1,8 @@
+use json
+use yaml
+use lib
+fn main() {
+    let _ = json.encode(lib.S { x: 1, y: 2 })
+    let r: Result[lib.S, Str] = yaml.decode("x: 1\ny: 2\n")
+    let _ = r
+}

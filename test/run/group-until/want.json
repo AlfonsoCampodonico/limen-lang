@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "group-until.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[Some(1), None, None, None, None, None, None, None]\ntrue\n[None]\n[Some(1)]\nErr(\"boom\")\n",
+  "stderr": "",
+  "exit": 0
+}

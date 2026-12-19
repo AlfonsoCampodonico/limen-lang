@@ -1,0 +1,2 @@
+enum Chain { Link(fn() -> Int, Chain), End }
+fn main(root: Root) { let c = Link(|| 1, End) }

@@ -1,0 +1,10 @@
+@derive(shape)
+struct G[T] {
+    x: T,
+}
+
+@derive(shape)
+struct A {
+    g: G[Net],
+}
+fn main() {}

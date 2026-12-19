@@ -1,0 +1,13 @@
+foreign "c" {
+    fn getpid() -> Int32
+    fn abs(n: Int32) -> Int32
+}
+
+foreign "m" {
+    fn cbrt(x: Float) -> Float
+}
+
+fn main(root: Root) {
+    let f = root.foreign
+    root.stdout.print("{getpid(f) > 0} {cbrt(f, 8.0)} {f.allows("c")} {f.allows("m")} {f.allows("z")}")
+}

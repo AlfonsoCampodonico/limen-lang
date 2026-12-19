@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{"\r".lines()} {"a\n\r".lines()} {"a\r\nb\r\n".lines()} {"".lines()} {"\n".lines()} {"a\n\n".lines()} {"\r\n\r".lines()}")
+}

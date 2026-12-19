@@ -1,0 +1,10 @@
+use cdiv
+
+fn show(d: cdiv.Div) -> Str {
+    "{d.quot}r{d.rem}"
+}
+
+fn main(root: Root) {
+    let f = root.foreign
+    root.stdout.print("{show(cdiv.half(f, 7))} {show(cdiv.div(f, 9, 4))} {cdiv.Div { quot: 1, rem: 0 }}")
+}

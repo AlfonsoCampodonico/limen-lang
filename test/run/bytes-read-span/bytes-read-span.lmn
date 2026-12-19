@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let b = bytes([1, 2, 3])
+    out.print("{b.u32_be(0)}")
+}

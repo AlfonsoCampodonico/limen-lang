@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "bytes-set-value.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: byte -1 is out of range 0 to 255\n",
+  "exit": 1
+}

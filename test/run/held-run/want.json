@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "held-run.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "hi x 1\nhi x 10\nhi x 2\nhi x 3\nsink\nmaybe\nat 1\nat 2\n3\nboxed 1\nx\ntask 10\ntask 2\ntask 3\n[10, 2, 3]\nApp { client: Client { net: <Net>, name: \"x\" }, out: <Stdout>, count: 1 }\nToOut(<Stdout>) Box { item: App { client: Client { net: <Net>, name: \"x\" }, out: <Stdout>, count: 1 } }\nDenied(\"net: other.org:80 is not granted\")\n",
+  "stderr": "",
+  "exit": 0
+}

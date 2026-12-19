@@ -1,0 +1,19 @@
+use json
+use sql
+
+struct Id {
+    n: Int,
+}
+
+@encode
+fn id_text(x: Id) -> Str {
+    "{x.n}"
+}
+
+struct Row {
+    id: Id,
+}
+
+fn main() {
+    let x: Result[Id, Str] = json.decode("1")
+}

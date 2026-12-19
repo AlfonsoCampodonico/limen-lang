@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fs-copy-link-out.lmn",
+  "grants": ["fs=@FIXTURE@"],
+  "args": [],
+  "stdout": "Err(Denied(\"fs: path resolves outside the granted directory\")) Err(Denied(\"fs: path resolves outside the granted directory\")) Err(Denied(\"fs: path resolves outside the granted directory\")) false\nOk(\"secret\") Ok([\"a.txt\", \"absout\", \"out\"])\n",
+  "stderr": "",
+  "exit": 0
+}

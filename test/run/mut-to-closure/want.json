@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "mut-to-closure.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0213",
+  "says": "`mut` is only for an argument whose parameter is declared `mut`"
+}

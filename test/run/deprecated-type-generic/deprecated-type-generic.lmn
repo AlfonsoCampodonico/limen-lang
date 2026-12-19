@@ -1,0 +1,10 @@
+use lib
+fn id[T](x: T) -> T {
+    x
+}
+fn f(o: lib.Old) -> Int {
+    let a = id(o)
+    let b = id(o)
+    a.a + b.a
+}
+fn main() {}

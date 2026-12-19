@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "tagged-strings.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "id = ? and name = ? and a = ? and b = ? and c = ? [Number(7), Text(\"bo\"), Nothing, Text(\"x\"), Nothing]\nhi BO n=   7 [1, 2]!\n0 []\n2 two\n[Todo { id: 1, title: \"it's\\\"; DROP TABLE todos; --\", done: false }, Todo { id: 2, title: \"two\", done: true }]\nit's\"; DROP TABLE todos; --\nx = ? and y = ? and z = ? and w = ? [Int(1), Float(2.5), Int(1), Text(\"t\")]\nOk(1)\n<h1></h1><p>2 items, 1.5 true, 3.14</p><ul><li class=\"open\">it&#39;s&quot;; DROP TABLE todos; --</li><li class=\"done\">two</li></ul><hr>\na&quot;b&#39;c&lt;&amp;&gt;\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,30 @@
+use time
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let clock = root.clock
+    let net = root.net
+    let l = root.listen.on("127.0.0.1:0")?
+    let port = l.port()
+    // the server accepts and never answers, so the read waits until the deadline
+    let r = group g {
+        g.go(|| match l.accept() {
+            Ok(c) => {
+                clock.sleep(1000)
+                c.close()
+            },
+            Err(_) => (),
+        })
+        g.go(|| {
+            let start = clock.now_ms()
+            let got = time.within(clock, 100, || net.get("http://127.0.0.1:{port}/").map(|r| r.status))
+            let took = clock.now_ms() - start
+            out.print("{got} {took >= 100 && took < 900}")
+        })
+    }
+    out.print("{time.within(clock, 1000, || Ok(7))}")
+    out.print("{time.within(clock, 1000, || Err(Failed("no")))}")
+    let late: Result[Int, IoError] = time.within(clock, 0, || Ok(1))
+    out.print("{late}")
+    Ok(())
+}

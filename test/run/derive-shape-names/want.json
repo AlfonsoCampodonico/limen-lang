@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "derive-shape-names.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "true Fields([Int(1), Str(\"v\"), Int(2), Str(\"t\"), Bool(true)])\n",
+  "stderr": "",
+  "exit": 0
+}

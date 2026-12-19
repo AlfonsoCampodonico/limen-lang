@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "refined-pattern.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "web-1 v12 Some(\"v3\")\nErr(\"expected a string that matches `[a-z0-9]([-a-z0-9]*[a-z0-9])?`\") Err(\"expected a length from 1 to 63, found 0\") Ok(\"ok\") Err(\"expected a string that matches `v[0-9]+`\")\nErr(\"`name`: expected a string that matches `[a-z0-9]([-a-z0-9]*[a-z0-9])?`\")\nErr(\"`tag`: expected a string that matches `v[0-9]+`\")\nOk(Spec { name: \"good\", tag: Some(\"v7\") })\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "held-dyn-says.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0112",
+  "says": "through `App.client.net`"
+}

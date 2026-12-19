@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "output-order.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "before\nbody\ntask 0 a\n  inner 0.0\n  inner 0.1\ntask 0 b [0, 1]\ntask 1 a\n  inner 1.0\n  inner 1.1\ntask 1 b [0, 1]\ntask 2 a\n  inner 2.0\n  inner 2.1\ntask 2 b [0, 1]\ntask 3 a\n  inner 3.0\n  inner 3.1\ntask 3 b [0, 1]\nafter [0, 1, 2, 3]\nslow starts\nfast\ndeadline [None, Some(2)]\nfirst\nsecond, then panics\nthird\nErr(\"boom\")\ngot 7\nsending\nsending\ngot 8\n",
+  "stderr": "",
+  "exit": 0
+}

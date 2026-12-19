@@ -1,0 +1,25 @@
+foreign "c" {
+    fn pthread_create(thread: Out[Handle], attr: Handle, start: Kept[fn(Handle)], arg: Handle) -> Int32
+    fn pthread_join(thread: Handle, result: Handle) -> Int32
+}
+
+fn main(root: Root) {
+    let f = root.foreign
+    let started: Chan[Handle] = channel(0)
+    let mut threads: List[Handle] = []
+    for i in 1..<6 {
+        let (rc, t) = pthread_create(f, Handle { addr: 0 }, started, Handle { addr: i * 10 })
+        threads.push(t)
+    }
+    let mut got: List[Int] = []
+    for _ in 1..<6 {
+        match started.recv() {
+            Some(h) => got.push(h.addr),
+            None => {},
+        }
+    }
+    for t in threads {
+        let _ = pthread_join(f, t, Handle { addr: 0 })
+    }
+    root.stdout.print("{got.sort()}")
+}

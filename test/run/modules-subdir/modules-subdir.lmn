@@ -1,0 +1,10 @@
+use util/strings
+use util/strings as s
+use a/b/deep as d
+use text as t
+
+fn main(root: Root) {
+    root.stdout.print(strings.shout("hi") + " " + s.shout("yo"))
+    let l: d.Level = d.High
+    root.stdout.print(d.name(l) + " " + t.repeat("ab", 2))
+}

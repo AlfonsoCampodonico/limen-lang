@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "trailing-closures.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[20, 30]\n7\n7\n8\n3\nErr(\"boom\") Ok(5)\n6\nin parens\nstruct still fine\nside\n[42]\n",
+  "stderr": "",
+  "exit": 0
+}

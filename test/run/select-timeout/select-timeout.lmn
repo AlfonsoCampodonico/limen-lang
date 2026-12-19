@@ -1,0 +1,83 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let clock = root.clock
+    let quiet: Chan[Str] = channel(1)
+    let busy: Chan[Str] = channel(1)
+    let full: Chan[Str] = channel(1)
+    full.send("taken")
+    let r = group g {
+        g.go(|| {
+            // nobody sends on quiet: the timeout fires
+            let a = select {
+                m = quiet.recv() => m ?? "closed",
+                clock.after(100) => "timed out",
+            }
+            // a value comes long before the timeout
+            let b = select {
+                m = busy.recv() => m ?? "closed",
+                clock.after(5000) => "timed out",
+            }
+            // full stays full: the value is not sent, and is freed
+            let c = select {
+                full.send("never {a}") => "sent",
+                clock.after(50) => "not sent",
+            }
+            // after(0) is ready at once, but an earlier ready arm wins
+            busy.send("again")
+            let d = select {
+                m = busy.recv() => m ?? "closed",
+                clock.after(0) => "zero",
+            }
+            let e = select {
+                m = quiet.recv() => m ?? "closed",
+                clock.after(-1) => "zero",
+            }
+            // a guard turns the timeout off
+            let on = false
+            busy.send("guarded")
+            let f = select {
+                m = busy.recv() => m ?? "closed",
+                clock.after(1) if on => "timed out",
+            }
+            "{a}, {b}, {c}, {d}, {e}, {f}"
+        })
+        g.go(|| {
+            clock.sleep(20)
+            busy.send("hello")
+            ""
+        })
+    }
+    out.print(r[0])
+    // gather until a deadline
+    let ticks: Chan[Int] = channel(1)
+    let got = group g {
+        g.go(|| {
+            let deadline = clock.now_ms() + 300
+            let mut n = 0
+            let mut more = true
+            while more {
+                select {
+                    t = ticks.recv() => match t {
+                        Some(_) => {
+                            n = n + 1
+                        },
+                        None => {
+                            more = false
+                        },
+                    },
+                    clock.after(deadline - clock.now_ms()) => {
+                        more = false
+                    },
+                }
+            }
+            n
+        })
+        g.go(|| {
+            ticks.send(1)
+            ticks.send(2)
+            ticks.send(3)
+            0
+        })
+    }
+    out.print("{got[0]}")
+}

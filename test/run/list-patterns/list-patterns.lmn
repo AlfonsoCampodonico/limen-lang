@@ -1,0 +1,46 @@
+fn describe(xs: List[Int]) -> Str {
+    match xs {
+        [] => "empty",
+        [x] => "one {x}",
+        [a, b] if a == b => "pair of {a}",
+        [first, .., last] if first == last => "same ends {first}",
+        [first, ..rest] => "first {first} then {rest}",
+    }
+}
+
+fn ends(ws: List[Str]) -> Str {
+    match ws {
+        [..init, "end"] => "ends after {init}",
+        ["start", ..mid, last] => "mid {mid} last {last}",
+        [..all] => "all {all.len()}",
+    }
+}
+
+fn sum(xs: List[Int]) -> Int {
+    match xs {
+        [] => 0,
+        [x, ..rest] => x + sum(rest),
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    for xs in [[], [7], [3, 3], [1, 2, 1], [1, 2, 3, 4]] {
+        out.print(describe(xs))
+    }
+    for ws in [["a", "end"], ["end"], ["start", "x", "y", "z"], ["start", "z"], ["q"]] {
+        out.print(ends(ws))
+    }
+    out.print("{sum([1, 2, 3, 4])}")
+    let nested = [[1, 2], [3]]
+    match nested {
+        [[a, ..], [b]] => out.print("nested {a} {b}"),
+        _ => out.print("no"),
+    }
+    let opts = [Some("a"), None]
+    match opts {
+        [Some(_) | None, ..] if false => out.print("never"),
+        [Some(s), None] => out.print("some then none {s}"),
+        _ => out.print("other"),
+    }
+}

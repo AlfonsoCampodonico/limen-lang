@@ -1,0 +1,6 @@
+enum Pair[T] {
+    End,
+    Two(Map[Str, Pair[(T, Int)]]),
+}
+
+fn main() {}

@@ -1,0 +1,4 @@
+struct A {
+    @encode x: Int,
+}
+fn main() {}

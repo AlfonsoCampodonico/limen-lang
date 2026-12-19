@@ -1,0 +1,27 @@
+use json
+use queue
+
+struct Bill { note: Str, total: queue.Money }
+
+fn show(l: queue.Level) -> Str { match l { Debug => "debug", Warn(n) => "warn {n}", _ => "other" } }
+
+fn main(root: Root) -> Result[(), Str] {
+    let out = root.stdout
+    let q = queue.new("a")
+    let renamed = { q with name: "b" }
+    out.print("{q.name} {renamed.name} {queue.first(renamed)} {q.label} {q.tag()}")
+    out.print("{q}")
+    out.print("{q == renamed} {q == queue.new("a")}")
+    let queue.Queue { name, .. } = renamed
+    out.print(name)
+    let g = { queue.grows(1) with b: "c" }
+    let queue.Grows { a, b, .. } = g
+    out.print("{a}{b}")
+    let o: queue.Options = { default() with retries: 3 }
+    out.print("{o.retries}")
+    out.print("{show(queue.level(0))} {show(queue.level(2))} {queue.rank(queue.level(4))}")
+    let b: Bill = json.decode("\{\"note\":\"n\",\"total\":5}")?
+    out.print(json.encode(b))
+    out.print(queue.saved(q))
+    Ok(())
+}

@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "exec-env-granted.lmn",
+  "grants": ["env=HOME", "env=LIMEN_SECRET_TEST", "exec=sh"],
+  "args": [],
+  "env": {"HOME": "/root", "LIMEN_SECRET_TEST": "s3cret"},
+  "stdout": "home path s3cret\n",
+  "stderr": "",
+  "exit": 0
+}

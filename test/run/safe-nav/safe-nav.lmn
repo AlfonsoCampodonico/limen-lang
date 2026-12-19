@@ -1,0 +1,67 @@
+struct Address {
+    city: Str,
+    zip: Option[Str],
+    lines: List[Str],
+}
+
+struct User {
+    name: Str,
+    address: Option[Address],
+}
+
+fn find(id: Int) -> Option[User] {
+    if id == 1 {
+        Some(User { name: "ann", address: Some(Address { city: "Rome", zip: None, lines: ["Via Roma 1"] }) })
+    } else if id == 2 {
+        Some(User { name: "bob", address: None })
+    } else {
+        None
+    }
+}
+
+fn shout(self: Str) -> Str { self.to_upper() }
+
+// `?` after a chain applies to the whole chain: None returns early
+fn city_len(id: Int) -> Option[Int] {
+    let n = find(id)?.address?.city.len()?
+    Some(n * 10)
+}
+
+fn parse(s: Str) -> Result[User, Str] {
+    if s == "" { Err("empty") } else { Ok(User { name: s, address: None }) }
+}
+
+// `(e?).name` is try-then-field; `e?.name` would be safe navigation
+fn name_of(s: Str) -> Result[Str, Str] {
+    Ok((parse(s)?).name)
+}
+
+fn upto(o: Option[Int]) -> Option[List[Int]] {
+    Some(0..<o?)
+}
+
+fn upto2(o: Option[Int]) -> Option[List[Int]] {
+    Some(o?..<3)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    for id in [1, 2, 3] {
+        let u = find(id)
+        out.print("{u?.name ?? "nobody"} {u?.address?.city ?? "unknown"} {u?.name.shout().len()} {u?.address?.zip ?? "-"} {u?.address?.lines.get(0)}")
+        out.print("{city_len(id)}")
+    }
+    let t: Option[(Int, Str)] = Some((1, "x"))
+    out.print("{t?.1} {t?.0 ?? 0}")
+    let xs: Option[List[Int]] = Some([1, 2, 3])
+    let none: Option[List[Int]] = None
+    // an Option result is not wrapped again
+    out.print("{xs?.map(|x| x * 2)} {xs?.get(1)} {xs?.len()} {none?.get(0)}")
+    let deep = find(1)
+        ?.address
+        ?.city
+    out.print("{deep}")
+    let get_city = |id: Int| find(id)?.address?.city ?? "?"
+    out.print("{get_city(1)} {get_city(2)}")
+    out.print("{name_of("zed")} {name_of("")} {upto(Some(3))} {upto2(Some(1))} {upto(None)}")
+}

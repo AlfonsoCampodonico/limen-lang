@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "interp-deep.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201", "E0201"]
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "refined-method-private.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["net"],
+  "codes": ["E0402"]
+}

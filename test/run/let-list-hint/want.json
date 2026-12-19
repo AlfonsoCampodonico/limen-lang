@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "let-list-hint.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0204",
+  "says": "a `let` whose pattern can fail needs an `else`"
+}

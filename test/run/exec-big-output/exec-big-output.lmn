@@ -1,0 +1,8 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let r = root.exec.run("sh", ["-c", "i=0; while [ $i -lt 3000 ]; do echo line $i; echo err $i >&2; i=$((i+1)); done"])
+    match r {
+        Ok(p) => out.print("{p.stdout.lines().len()} {p.stderr.lines().len()} {p.code}"),
+        Err(e) => out.print("{e}"),
+    }
+}

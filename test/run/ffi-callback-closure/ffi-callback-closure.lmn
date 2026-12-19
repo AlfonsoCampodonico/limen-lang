@@ -1,0 +1,14 @@
+foreign "c" {
+    fn qsort(base: Handle, n: Int, size: Int, cmp: fn(Handle, Handle) -> Int32)
+}
+
+fn cmp(a: Handle, b: Handle) -> Int32 {
+    0
+}
+
+fn main(root: Root) {
+    let k: Int32 = 1
+    let g = cmp
+    qsort(root.foreign, Handle { addr: 0 }, 0, 1, |a, b| k)
+    qsort(root.foreign, Handle { addr: 0 }, 0, 1, g)
+}

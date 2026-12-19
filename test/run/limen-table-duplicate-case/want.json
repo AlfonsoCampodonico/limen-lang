@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "limen-table-duplicate-case.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0106"]
+}

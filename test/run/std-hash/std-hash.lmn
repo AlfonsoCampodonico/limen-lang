@@ -1,0 +1,36 @@
+use hash
+use hex
+
+fn rep(b: Int, n: Int) -> Bytes {
+    bytes((0..<n).map(|_| b))
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let msgs = ["", "abc", "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu", "The quick brown fox jumps over the lazy dog"]
+    for m in msgs {
+        let b = m.to_bytes()
+        out.print("{hash.sha256_hex(b)} {hash.sha1_hex(b)} {hash.md5_hex(b)}")
+    }
+    for n in [55, 56, 63, 64, 65, 119, 120, 128] {
+        let b = rep(97, n)
+        out.print("{n} {hash.sha256_hex(b)} {hash.sha1_hex(b)} {hash.md5_hex(b)}")
+    }
+    let million = rep(97, 1000000)
+    out.print("{hash.sha256_hex(million)}")
+    // RFC 4231
+    let cases = [
+        (rep(11, 20), "Hi There".to_bytes()),
+        ("Jefe".to_bytes(), "what do ya want for nothing?".to_bytes()),
+        (rep(170, 20), rep(221, 50)),
+        (hex.decode("0102030405060708090a0b0c0d0e0f10111213141516171819") ?? bytes([]), rep(205, 50)),
+        (rep(12, 20), "Test With Truncation".to_bytes()),
+        (rep(170, 131), "Test Using Larger Than Block-Size Key - Hash Key First".to_bytes()),
+        (rep(170, 131), "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.".to_bytes()),
+    ]
+    for (k, d) in cases {
+        out.print("{hash.hmac_sha256_hex(k, d)} {hash.hex(hash.hmac_sha1(k, d))}")
+    }
+    let a = hash.sha256("x".to_bytes())
+    out.print("{hash.equal(a, hash.sha256("x".to_bytes()))} {hash.equal(a, hash.sha256("y".to_bytes()))} {hash.equal(a, a.slice(0, 31))} {hash.equal(bytes([]), bytes([]))} {hash.sha256(bytes([])).len()} {hash.md5(bytes([])).len()}")
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "chan-unbuffered.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[0, 1] receiving then sent\nnobody receiving, nobody sending\n[5, 1] [0, 6]\n[-1, 0]\nErr(\"send on a closed channel\")\n",
+  "stderr": "",
+  "exit": 0
+}

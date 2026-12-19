@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "call-bound-method-smaller.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "2\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "net-ipv6-grant-bracketed.lmn",
+  "grants": ["net=[::1]:0", "listen=[::1]:0"],
+  "args": ["0"],
+  "stdout": "connected connected connected Denied(\"net: [::1]:1 is not granted\")\n",
+  "stderr": "",
+  "exit": 0
+}

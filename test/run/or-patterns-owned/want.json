@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "or-patterns-owned.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "short a\nlong abc\nlist [\"x\"]\nlong pq\nlist [\"m\", \"n\"]\nlong zz\n",
+  "stderr": "",
+  "exit": 0
+}

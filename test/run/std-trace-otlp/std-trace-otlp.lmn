@@ -1,0 +1,43 @@
+use hex
+use trace
+
+fn main(root: Root) {
+    let out = root.stdout
+    // OTLP's bytes for a span written out in full
+    let d = trace.SpanData {
+        name: "GET /x",
+        kind: trace.Server,
+        trace_id: "0af7651916cd43dd8448eb211c80319c",
+        span_id: "00f067aa0ba902b7",
+        parent_id: "b7ad6b7169203331",
+        remote_parent: true,
+        state: "a=1",
+        start_ns: 1767225600000000000,
+        end_ns: 1767225600250000500,
+        attributes: [trace.text("s", "v"), trace.int("i", -1), trace.float("f", 0.25), trace.bool("b", true)],
+        events: [trace.Event { name: "e", time_ns: 1767225600100000000, attributes: [trace.int("n", 1)] }],
+        status: trace.Errored("bad"),
+        dropped_attributes: 1,
+        dropped_events: 0,
+        links: [],
+        dropped_links: 0,
+    }
+    let svc = trace.testing(root.clock, "svc")
+    out.print(hex.encode(svc.encode([d])))
+    out.print(hex.encode(svc.encode([{ d with parent_id: "", remote_parent: false, state: "", status: trace.Unset, attributes: [], events: [], dropped_attributes: 0, kind: trace.Internal }])))
+    // flush through an exporter of one's own: batches of 512
+    let sizes: Shared[List[Int]] = shared([])
+    let many = trace.testing(root.clock, max_pending: 2000)
+    for i in 0..<1100 {
+        many.start("s").end()
+    }
+    let exp = trace.exporter(|body| {
+        let _ = sizes.update(|l| l + [body.len()])
+        Ok(())
+    })
+    out.print("{many.flush(exp)} {sizes.get().len()} {many.pending()} {many.flush(exp)}")
+    let failing = trace.exporter(|body| Err(Failed("down")))
+    many.start("lost").end()
+    many.start("lost too").end()
+    out.print("{many.flush(failing)} {many.pending()}")
+}

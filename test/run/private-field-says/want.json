@@ -1,0 +1,9 @@
+{
+  "kind": "says",
+  "file": "private-field-says.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["queue"],
+  "code": "E0402",
+  "says": "field `items` of `queue.Queue` is private"
+}

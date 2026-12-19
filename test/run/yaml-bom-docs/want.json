@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-bom-docs.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "+STR +DOC =VAL :a -DOC ... +DOC =VAL :b -DOC -STR \n+STR +DOC =VAL :a -DOC +DOC --- =VAL :b -DOC -STR \n+STR +DOC --- =VAL :a -DOC ... +DOC --- =VAL :b -DOC -STR \nerror: line 2, column 1: a byte order mark inside a document\nerror: line 1, column 5: a byte order mark inside a document\nerror: line 1, column 3: a byte order mark inside a document\n+STR +DOC =VAL :a -DOC ... +DOC =VAL :b -DOC -STR \n",
+  "stderr": "",
+  "exit": 0
+}

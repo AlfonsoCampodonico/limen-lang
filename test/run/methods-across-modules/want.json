@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "methods-across-modules.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["geo"],
+  "stdout": "36\n",
+  "stderr": "",
+  "exit": 0
+}

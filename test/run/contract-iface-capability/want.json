@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "contract-iface-capability.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0142"]
+}

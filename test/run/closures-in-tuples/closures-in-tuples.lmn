@@ -1,0 +1,10 @@
+fn pick() -> List[(Str, fn(Int) -> Int)] {
+    [("inc", |x| x + 1), ("neg", |x| -x)]
+}
+
+fn main(root: Root) {
+    let t: (Str, fn(Str) -> Int) = ("len", |s| s.len())
+    for (n, f) in pick() {
+        root.stdout.print("{n} {f(t.1("ab"))}")
+    }
+}

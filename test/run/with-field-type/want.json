@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "with-field-type.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201"]
+}

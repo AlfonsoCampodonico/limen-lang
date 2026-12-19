@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "simd-generic-too-wide.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "16 of them are 128 bytes"
+}

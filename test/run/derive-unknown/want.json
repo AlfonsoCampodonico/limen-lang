@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-unknown.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0131",
+  "says": "did you mean `show`?"
+}

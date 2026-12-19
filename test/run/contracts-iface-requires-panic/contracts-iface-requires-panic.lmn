@@ -1,0 +1,12 @@
+interface Sized {
+    fn size(self) -> Int
+    fn take(self, n: Int) -> Int
+        requires n <= self.size()
+}
+struct B { n: Int }
+fn size(self: B) -> Int { self.n }
+fn take(self: B, n: Int) -> Int { n }
+fn pick[T: Sized](x: T, n: Int) -> Int { x.take(n) }
+fn main(root: Root) {
+    root.stdout.print("{pick(B { n: 1 }, 3)}")
+}

@@ -1,0 +1,47 @@
+use log
+
+fn worker(l: log.Logger, n: Int) {
+    l.int("worker", n).debug("working")
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let l = log.to_stdout(out)
+    // typed fields keep their place among the others, in text and in JSON
+    let req = l.field("path", "/a b").int("status", 200).float("seconds", 0.25).bool("cached", false).fields([("k", "v")]).int("n", -7)
+    req.info("served")
+    req.json().info("served")
+    l.json().float("whole", 3.0).float("big", 1.5e21).float("small", 0.0000001).float("nan", 0.0 / 0.0).float("inf", 1.0 / 0.0).float("ninf", -1.0 / 0.0).int("min", -9223372036854775807 - 1).warn("floats")
+    // a number as text stays a string, and text that looks like JSON is still text
+    l.json().field("id", "42").field("t", "true").bool("t2", true).error("strings")
+    out.print(req.render(Some(1762885325123), log.Debug, "not written, only built"))
+    out.print(l.json().bool("ok", true).render(None, log.Error, "x\ny"))
+    out.print(log.format_line(log.Json, None, log.Info, "plain", [("n", "1")]))
+
+    // a level shared between tasks: every logger made from it follows a set
+    let v = log.level_var(log.Warn)
+    let apart = log.level_var(log.Warn)
+    let shared_l = l.level_from(v).field("svc", "api")
+    let child = shared_l.int("task", 1)
+    out.print("{v.get()} {shared_l.min_level()} {shared_l.enabled(log.Info)} {l.min_level()}")
+    shared_l.info("hidden: the level is warn")
+    child.warn("shown")
+    let _ = group g {
+        g.go(|| v.set(log.Debug))
+    }
+    out.print("{v.get()} {shared_l.min_level()} {child.enabled(log.Debug)} {l.enabled(log.Debug)}")
+    let _ = group g {
+        for n in [1, 2] {
+            g.go(|| worker(child, n))
+        }
+    }
+    // a level of its own again; the shared one goes on without it
+    let fixed = child.level(log.Error)
+    v.set(log.Info)
+    fixed.warn("hidden: fixed at error")
+    child.debug("hidden: the shared level is info now")
+    child.info("shown again")
+    let copy = v
+    copy.set(log.Error)
+    out.print("{v.get()} {fixed.min_level()} {child.min_level()} {fixed.level_from(v).min_level()} {apart.get()}")
+}

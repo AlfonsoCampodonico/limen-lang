@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "defer-exits.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "early: deferred\nearly: end\nearly: deferred\n4 0\nparse 4: done\nchain: left\nparse x: done\nchain: left\nOk(5) Err(\"bad\")\nthird x=1\nsecond\nfirst\niter 0 body\niter 0 done\niter 1 done\niter 2 done\nrisky: middle\nrisky: end\nErr(\"zero\") Ok(2)\ny now inner\ny=outer\ncancelled task cleaned up\n[None]\n",
+  "stderr": "",
+  "exit": 0
+}

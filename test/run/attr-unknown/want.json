@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "attr-unknown.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0125",
+  "says": "did you mean `deprecated`?"
+}

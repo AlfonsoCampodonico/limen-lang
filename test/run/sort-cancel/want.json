@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "sort-cancel.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "sort false\nsort_by false\nsorts done 0\n[] [] [] true\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,17 @@
+use metrics
+
+fn main(root: Root) {
+    let reg = metrics.registry()
+    let c = reg.counter("c_total", "")
+    let mut long = ""
+    for _ in 0..<121 {
+        long = long + "x"
+    }
+    let r = catch { c.inc_exemplar([("trace_id", long)]) }
+    root.stdout.print("{r}")
+    let r2 = catch { c.inc_exemplar([("bad-name", "x")]) }
+    root.stdout.print("{r2}")
+    root.stdout.print("{c.value()}")
+    let r3 = catch { reg.gauge_fn("c_total", "", || 1.0) }
+    root.stdout.print("{r3}")
+}

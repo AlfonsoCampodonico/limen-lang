@@ -1,0 +1,7 @@
+fn f(n: Int) -> Iter[Int]
+    requires n > 0
+    ensures true
+{
+    yield n
+}
+fn main(root: Root) {}

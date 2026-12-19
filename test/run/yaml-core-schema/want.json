@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-core-schema.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "null => Null\nNull => Null\nNULL => Null\n~ => Null\n => Null\nnULL => Str(\"nULL\")\ntrue => Bool(true)\nTrue => Bool(true)\nTRUE => Bool(true)\nfalse => Bool(false)\nFalse => Bool(false)\nFALSE => Bool(false)\ntRUE => Str(\"tRUE\")\n0o17 => Int(15)\n0x1F => Int(31)\n0x1f => Int(31)\n+12 => Int(12)\n-0 => Int(0)\n007 => Int(7)\n1.5 => Float(1.5)\n.5 => Float(0.5)\n1e3 => Float(1000.0)\n1. => Float(1.0)\n-1.5e-3 => Float(-0.0015)\n+.5E+2 => Float(50.0)\n.inf => Float(inf)\n.Inf => Float(inf)\n+.INF => Float(inf)\n-.inf => Float(-inf)\n.nan => Float(nan)\n.NaN => Float(nan)\n.NAN => Float(nan)\nyes => Str(\"yes\")\nno => Str(\"no\")\non => Str(\"on\")\noff => Str(\"off\")\n2024-01-01 => Str(\"2024-01-01\")\n0b1 => Str(\"0b1\")\n1_000 => Str(\"1_000\")\n0x => Str(\"0x\")\n0o8 => Str(\"0o8\")\n+0x1F => Str(\"+0x1F\")\n-0o7 => Str(\"-0o7\")\ne3 => Str(\"e3\")\n. => Str(\".\")\n'null' => Str(\"null\")\n\"12\" => Str(\"12\")\n|\\n  true\\n => Str(\"true\\n\")\n[null, ~, 1] => Seq([Null, Null, Int(1)])\n",
+  "stderr": "",
+  "exit": 0
+}

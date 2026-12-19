@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "every-method-value-dyn.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0215",
+  "says": "`write` takes `mut self`, so it can only be called, not used as a value"
+}

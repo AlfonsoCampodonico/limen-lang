@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "sql-swap-wal.lmn",
+  "grants": ["foreign=limentest", "fs=@FIXTURE@"],
+  "args": [],
+  "stdout": "link 0\nErr(Failed(\"sql: unable to open database file\"))\nknown text\n",
+  "stderr": "",
+  "exit": 0
+}

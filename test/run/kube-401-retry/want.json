@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "kube-401-retry.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:40103", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "fs=@FIXTURE@"],
+  "args": [],
+  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "40103"},
+  "stdout": "GET /api/v1/namespaces/limen-test auth=Bearer t1 accept=application/json type=- body=\nGET /api/v1/namespaces/limen-test auth=Bearer t2 accept=application/json type=- body=\nGET /forbidden auth=Bearer t2 accept=application/json type=- body=\nGET /forbidden auth=Bearer t2 accept=application/json type=- body=\n200 {\"kind\":\"Namespace\"}\n401 {\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"Unauthorized\",\"reason\":\"Unauthorized\",\"code\":401}\n",
+  "stderr": "",
+  "exit": 0
+}

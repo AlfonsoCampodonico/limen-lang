@@ -1,0 +1,14 @@
+struct Inner {
+    n: Int,
+}
+fn bump(mut self: Inner) {
+    self.n = self.n + 1
+}
+struct Outer {
+    Inner,
+}
+fn main(root: Root) {
+    let mut o = Outer { Inner: Inner { n: 0 } }
+    o.bump()
+    root.stdout.print("{o.n}")
+}

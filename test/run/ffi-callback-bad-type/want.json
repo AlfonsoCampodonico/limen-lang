@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "ffi-callback-bad-type.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0330", "E0330", "E0330"]
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "map-missing-key.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: key \"b\" is not in the map\n",
+  "exit": 1
+}

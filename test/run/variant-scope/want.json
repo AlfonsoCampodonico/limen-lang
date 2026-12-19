@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "variant-scope.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["tok"],
+  "stdout": "Num(1.5) num 2 3 word w num 7 None Some(3) Some(4)\n1.5 [Null, Num(2.0)] 2 [Num(1.0), Num(1.0)]\n",
+  "stderr": "",
+  "exit": 0
+}

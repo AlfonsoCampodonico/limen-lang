@@ -1,0 +1,20 @@
+interface Sleeper {
+    fn sleep(self, ms: Int)
+}
+
+struct FakeClock {
+    t: Int,
+}
+
+fn sleep(self: FakeClock, ms: Int) {
+}
+
+fn nap[C: Sleeper](c: C) -> Int {
+    c.sleep(1)
+    c.sleep(1)
+    2
+}
+
+fn main(root: Root) {
+    root.stdout.print("{nap(root.clock) + nap(FakeClock { t: 0 })}")
+}

@@ -1,0 +1,24 @@
+struct Sale {
+    city: Str,
+    amount: Int,
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let none: List[Int] = []
+    let sales = [Sale { city: "Oslo", amount: 10 }, Sale { city: "Rome", amount: 5 }, Sale { city: "Oslo", amount: 7 }]
+    let by_city = sales.group_by(|s| s.city)
+    out.print("{by_city.keys()} {by_city["Oslo"].map(|s| s.amount)} {none.group_by(|x| x)}")
+    out.print("{[1, 2, 3, 4, 5, 6].group_by(|x| x % 3)}")
+    out.print("{[1, 2, 3, 4, 5, 6].group_by(|x| (x % 2 == 0, x > 3))}")
+    out.print("{["a", "bb", "cc", "d", "eee"].count_by(|s| s.len())} {none.count_by(|x| x)}")
+    out.print("{"mississippi".chars().tally()} {none.tally()} {[true, false, true].tally()}")
+    let totals = by_city.map_values(|ss| ss.sum_by(|s| s.amount))
+    out.print("{totals} {totals.map_values(|n| "{n}!")}")
+    let counts = "the cat and the hat and the bat".split(" ").tally()
+    out.print("{counts.filter(|w, n| n > 1)} {counts.filter(|w, n| w.len() > 5)} {counts.filter(|w, n| true).len()}")
+    let a = map([("x", 1), ("y", 2)])
+    let b = map([("y", 20), ("z", 30)])
+    let e: Map[Str, Int] = map()
+    out.print("{a.merge(b)} {b.merge(a)} {a.merge(e)} {e.merge(a)} {a}")
+}

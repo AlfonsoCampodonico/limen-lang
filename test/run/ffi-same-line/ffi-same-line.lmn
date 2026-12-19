@@ -1,0 +1,5 @@
+foreign "c" {
+    fn a() fn b()
+}
+
+fn main() {}

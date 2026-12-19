@@ -8,7 +8,10 @@ the same C, which is also exactly what the OCaml compiler emits for it
 checks that; it takes about three minutes, nearly all of it the C compiler.
 The OCaml compiler stays as the way to build from scratch, and as the
 reference: `sh selfhost/check.sh` requires both compilers to agree on every
-program, step by step.
+program, step by step. It is being retired, though: a new feature goes
+into this compiler only, and a file that uses one has a line
+`// limen-only` of its own, which keeps it out of the comparisons
+(`check.sh` then requires this compiler to check it without errors).
 
 `limen.lmn` is the compiler program: `check`, `caps` and `build` (with
 `--emit-c` and `--tests`), and the package index commands (`registry.lmn`), with the same output and exit codes as the OCaml
@@ -18,8 +21,9 @@ few file tools); `limen caps selfhost/limen.lmn` shows that checking,
 lowering and C generation are pure. Like the OCaml compiler, it has the
 standard library and the C runtime built in: `selfhost/limen.toml`
 declares `src/std` and `src/runtime` embed roots, and `sources.lmn` embeds
-them, so the binary reads nothing of its own when it runs. The interpreter, formatter, language
-server, `doc` and MCP server are still OCaml only.
+them, so the binary reads nothing of its own when it runs. Only the
+language server (`limen lsp`, served by the OCaml compiler installed as
+`limen-lsp`) is still OCaml only.
 
 What each file does, in pipeline order:
 

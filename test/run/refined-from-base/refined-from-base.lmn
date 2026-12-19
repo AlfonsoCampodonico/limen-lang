@@ -1,0 +1,6 @@
+type Port = Int where 1..=65535
+
+fn main() {
+    let n = 5
+    let p: Port = n
+}

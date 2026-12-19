@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "bytes-not-str.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201"]
+}

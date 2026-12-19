@@ -1,0 +1,10 @@
+foreign "c" {
+    struct S { x: Int }
+    fn a(...)
+    fn b(x: Float, ...)
+    fn c(s: Str, ..., p: S)
+    fn d(s: Str, ..., o: Out[Int])
+    fn e(s: Str, ...) -> S
+}
+
+fn main() {}

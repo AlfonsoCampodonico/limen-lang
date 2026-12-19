@@ -1,0 +1,21 @@
+foreign "c" {
+    fn malloc(n: Int) -> Handle
+    fn free(p: Handle)
+    fn memcpy(dst: Handle, src: Bytes, n: Int) -> Handle
+    fn qsort(base: Handle, n: Int, size: Int, cmp: fn(Handle, Handle) -> Int32)
+}
+
+fn by_byte(f: Foreign, a: Handle, b: Handle) -> Int32 {
+    (f.copy(a, 1)[0] - f.copy(b, 1)[0]).to_int32()
+}
+
+fn too_big(a: Handle, b: Handle) -> Int {
+    3000000000
+}
+
+fn main(root: Root) {
+    let f = root.foreign
+    let buf = malloc(f, 2)
+    memcpy(f, buf, bytes([2, 1]), 2)
+    qsort(f, buf, 2, 1, too_big)
+}

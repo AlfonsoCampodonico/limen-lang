@@ -1,0 +1,11 @@
+use shapes
+
+struct Sq {
+    s: Float,
+}
+
+fn area(self: Sq) -> Float { self.s * self.s }
+
+fn main(root: Root) {
+    root.stdout.print("{shapes.total([Sq { s: 1.0 }])}")
+}

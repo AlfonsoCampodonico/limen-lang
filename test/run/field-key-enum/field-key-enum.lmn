@@ -1,0 +1,24 @@
+use json
+use yaml
+
+struct Meta {
+    @key("resourceVersion") resource_version: Str,
+}
+
+enum Event {
+    Added(Meta),
+    Moved(Meta, Int),
+    Gone,
+}
+
+fn main(root: Root) {
+    let es = [Event.Added(Meta { resource_version: "1" }), Event.Moved(Meta { resource_version: "2" }, 3), Event.Gone]
+    let s = json.encode(es)
+    root.stdout.print(s)
+    let back: Result[List[Event], Str] = json.decode(s)
+    root.stdout.print("{back == Ok(es)}")
+    let y: Result[List[Event], Str] = yaml.decode(yaml.encode(es))
+    root.stdout.print("{y == Ok(es)}")
+    let bad: Result[List[Event], Str] = json.decode("[\{\"Added\": \{\"resource_version\": \"1\"\}\}]")
+    root.stdout.print("{bad}")
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "kube-watch.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "GET /apis/limen.dev/v1/staticsites?watch=1&resourceVersion=41&allowWatchBookmarks=true auth=- accept=application/json type=- body=\nGET /api/v1/configmaps?labelSelector=a%3Db&watch=1&resourceVersion=7&allowWatchBookmarks=true auth=- accept=application/json type=- body=\nGET /api/v1/services?watch=1&allowWatchBookmarks=true auth=- accept=application/json type=- body=\nOk(200) Ok(410) Ok(200)\n{\"type\":\"ADDED\",\"object\":{\"kind\":\"StaticSite\",\"metadata\":{\"name\":\"a\"}}}\n{\"type\":\"MODIFIED\",\"object\":{\"kind\":\"StaticSite\",\"metadata\":{\"name\":\"a\"}}}\n{\"type\":\"ADDED\",\"object\":{\"kind\":\"StaticSite\",\"metadata\":{\"name\":\"b\"}}}\n{\"type\":\"ADDED\",\"object\":{\"kind\":\"StaticSite\",\"metadata\":{\"name\":\"s\"}}}\n",
+  "stderr": "",
+  "exit": 0
+}

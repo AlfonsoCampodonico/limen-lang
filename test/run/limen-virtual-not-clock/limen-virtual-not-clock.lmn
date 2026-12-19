@@ -1,0 +1,3 @@
+test "t" (fs: virtual Fs) {
+    assert(true)
+}

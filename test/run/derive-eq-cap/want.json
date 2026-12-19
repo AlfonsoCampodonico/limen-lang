@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-eq-cap.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0132",
+  "says": "variant `H` cannot be compared"
+}

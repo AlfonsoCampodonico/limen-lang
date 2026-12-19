@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "net-presenting-errors.lmn",
+  "grants": ["net=127.0.0.1", "net=localhost", "listen=127.0.0.1:0", "fs=@TEST@/tls:ro"],
+  "args": [],
+  "stdout": "presented\npresented\nFailed(\"tls: the private key does not match the certificate\")\nFailed(\"tls: no PEM certificate in the certificate text\")\nFailed(\"tls: no PEM certificate in the certificate text\")\nFailed(\"tls: a PEM certificate in the certificate text does not parse\")\nFailed(\"tls: no unencrypted PEM private key in the key text\")\nFailed(\"tls: no unencrypted PEM private key in the key text\")\nFailed(\"tls: no unencrypted PEM private key in the key text\")\nFailed(\"tls: no unencrypted PEM private key in the key text\")\nFailed(\"tls: no PEM certificate in the certificate text\")\nDenied(\"net: revoked\")\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "modules-std-shadowed-private.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["hex"],
+  "codes": ["E0403"]
+}

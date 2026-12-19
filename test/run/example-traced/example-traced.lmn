@@ -1,0 +1,243 @@
+// Two services that trace the requests they answer and the requests they
+// make of each other, with OpenTelemetry's spans sent over OTLP.
+//
+//   shop:   GET /buy/ITEM     asks stock how many there are, then sells one
+//   stock:  GET /stock/ITEM   how many of ITEM are left
+//
+// With no arguments it runs a demo: both services and a client in one
+// program, over loopback, and then the spans each service recorded, as one
+// tree per request, the ids replaced by letters so it prints the same
+// every run.
+//
+//   limen run examples/traced.lmn --grant listen=127.0.0.1:0 --grant net=127.0.0.1
+//
+// To serve for real, shop on 127.0.0.1:8080 and stock on 127.0.0.1:8081,
+// sending the spans to an OpenTelemetry collector's OTLP/HTTP port:
+//
+//   limen run examples/traced.lmn --grant listen=127.0.0.1:8080 \
+//       --grant listen=127.0.0.1:8081 --grant net=127.0.0.1 \
+//       -- serve http://127.0.0.1:4318
+//   curl localhost:8080/buy/apple
+//
+// The handlers get the request's span and nothing else of the tracer: a
+// span reaches no collector and grants nothing. Only `main` sends spans,
+// on the Net it was granted.
+use http
+use trace
+
+// ---------- the services ----------
+
+fn stock_count(item: Str) -> Option[Int] {
+    match item {
+        "apple" => Some(3),
+        "pear" => Some(0),
+        _ => None,
+    }
+}
+
+// stock: how many of an item are left, 404 for an item it does not keep.
+fn stock(tr: trace.Tracer) -> List[http.Route] {
+    tr.routes([
+        trace.on("GET /stock/:item", |r, p, span| {
+            let item = p.get("item") ?? ""
+            span.set("shop.item", item)
+            match stock_count(item) {
+                Some(n) => http.text(200, n.to_str()),
+                None => http.text(404, "no {item} here\n"),
+            }
+        }),
+    ])
+}
+
+// shop: sells an item when stock says there is one, asking it over http
+// in a span under the request's, which carries the trace to stock.
+fn shop(tr: trace.Tracer, net: Net, stock_url: Str) -> List[http.Route] {
+    tr.routes([
+        trace.on("GET /buy/:item", |r, p, span| {
+            let item = p.get("item") ?? ""
+            let left = match span.request(net, "GET", "{stock_url}/stock/{item}") {
+                Ok(resp) if resp.status == 200 => resp.body.trim().parse_int() ?? 0,
+                Ok(resp) => {
+                    return http.text(resp.status, resp.body)
+                },
+                Err(e) => {
+                    span.error(e)
+                    return http.text(502, "stock is not answering\n")
+                },
+            }
+            if left == 0 {
+                span.event("sold out", [trace.text("shop.item", item)])
+                return http.text(409, "no {item} left\n")
+            }
+            // a step of its own, timed in a span of its own
+            span.run("reserve", |s| {
+                s.set_int("shop.left", left - 1)
+            })
+            http.text(200, "one {item}, {left - 1} left\n")
+        }),
+    ])
+}
+
+// ---------- printing spans ----------
+
+// Each distinct id as a letter, in the order the ids are first seen.
+fn letter(ids: List[Str], id: Str) -> Str {
+    let i = ids.with_index().find(|p| p.1 == id).map(|p| p.0) ?? 0
+    "abcdefghijklmnopqrstuvwxyz".slice(i, i + 1)
+}
+
+fn line(ids: List[Str], depth: Int, s: (Str, trace.SpanData)) -> Str {
+    let (service, d) = s
+    let attrs = d.attributes.filter(|a| a.key != "url.full").map(|a| "{a.key}={a.value.show()}")
+    let status = match d.status {
+        trace.Unset => "",
+        trace.Succeeded => " ok",
+        trace.Errored(m) => " error: {m}",
+    }
+    let events = d.events.map(|e| " event: {e.name}").join("")
+    let mut pad = ""
+    for _ in 0..<depth {
+        pad = pad + "  "
+    }
+    "{pad}{service} {d.name} ({d.kind}, span {letter(ids, d.span_id)}){status}{events} {attrs.join(" ")}"
+}
+
+// The spans under `parent`, each followed by its own, with their depth.
+fn walk(all: List[(Str, trace.SpanData)], parent: Str, depth: Int, mut out: List[(Int, (Str, trace.SpanData))]) {
+    for s in all.filter(|s| s.1.parent_id == parent) {
+        out.push((depth, s))
+        walk(all, s.1.span_id, depth + 1, mut out)
+    }
+}
+
+// The spans of every service as one tree per trace, each span under its
+// parent, whichever service recorded it, the traces in the order their
+// first spans are listed.
+fn trees(spans: List[(Str, trace.SpanData)]) -> List[Str] {
+    let mut order: List[(Int, (Str, trace.SpanData))] = []
+    walk(spans, "", 0, mut order)
+    let mut ids: List[Str] = []
+    for item in order {
+        for id in [item.1.1.trace_id, item.1.1.span_id] {
+            if !ids.contains(id) {
+                ids.push(id)
+            }
+        }
+    }
+    let mut out: List[Str] = []
+    for item in order {
+        let (depth, s) = item
+        if depth == 0 {
+            out.push("trace {letter(ids, s.1.trace_id)}")
+        }
+        out.push(line(ids, depth + 1, s))
+    }
+    out
+}
+
+// ---------- the demo ----------
+
+fn demo(root: Root) -> Result[(), IoError] {
+    let shop_tr = trace.tracer(root.clock, root.rand, "shop")
+    let stock_tr = trace.tracer(root.clock, root.rand, "stock")
+    let shop_l = root.listen.on("127.0.0.1:0")?
+    let stock_l = root.listen.on("127.0.0.1:0")?
+    let net = root.net
+    let stock_api = stock(stock_tr)
+    let shop_api = shop(shop_tr, net, "http://127.0.0.1:{stock_l.port()}")
+    let base = "http://127.0.0.1:{shop_l.port()}"
+    let results = group g {
+        g.go(|| {
+            let _ = http.serve_forever(stock_l, |r| http.route(r, stock_api))
+            []
+        })
+        g.go(|| {
+            let _ = http.serve_forever(shop_l, |r| http.route(r, shop_api))
+            []
+        })
+        g.go(|| {
+            let mut lines: List[Str] = []
+            for item in ["apple", "pear", "kiwi"] {
+                match http.get(net, "{base}/buy/{item}") {
+                    Ok(r) => lines.push("GET /buy/{item} -> {r.status} {r.body.trim()}"),
+                    Err(e) => lines.push("GET /buy/{item} -> {e}"),
+                }
+            }
+            shop_l.close()
+            stock_l.close()
+            lines
+        })
+    }
+    for lines in results {
+        for l in lines {
+            root.stdout.print(l)
+        }
+    }
+    let spans = shop_tr.take().map(|d| ("shop", d)) + stock_tr.take().map(|d| ("stock", d))
+    for l in trees(spans) {
+        root.stdout.print(l)
+    }
+    Ok(())
+}
+
+// ---------- serving ----------
+
+fn serve(root: Root, endpoint: Str) -> Result[(), IoError] {
+    let shop_tr = trace.tracer(root.clock, root.rand, "shop", [trace.text("service.version", "1.0.0")])
+    let stock_tr = trace.tracer(root.clock, root.rand, "stock", [trace.text("service.version", "1.0.0")])
+    let shop_l = root.listen.on("127.0.0.1:8080")?
+    let stock_l = root.listen.on("127.0.0.1:8081")?
+    let stop = root.signals.stop_requested()
+    let stock_api = stock(stock_tr)
+    let shop_api = shop(shop_tr, root.net, "http://127.0.0.1:8081")
+    let exporter = trace.otlp_http(root.net, endpoint)
+    let err = root.stderr
+    let server = http.server(root.clock)
+    let _ = group g {
+        g.go(|| server.serve_until(stock_l, stop, |r| http.route(r, stock_api)))
+        g.go(|| server.serve_until(shop_l, stop, |r| http.route(r, shop_api)))
+        // each tracer sends what has ended every five seconds, and once
+        // more when the program is told to stop
+        for tr in [shop_tr, stock_tr] {
+            g.go(|| {
+                tr.export_until(exporter, stop, |e| err.print("{tr.service()}: {e}"))
+                Ok(())
+            })
+        }
+    }
+    Ok(())
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let args = root.args()
+    if args.len() == 2 && args[0] == "serve" {
+        return serve(root, args[1])
+    }
+    demo(root)
+}
+
+// ---------- tests ----------
+// They call the routes directly, with a tracer whose ids are counted, and
+// look at the spans it kept.
+
+test "a request's span continues the trace it came with" (clock: virtual Clock) {
+    let tr = trace.testing(clock, "stock")
+    let parent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+    let r = http.new_request("GET", "/stock/apple", [http.Header { name: "traceparent", value: parent }])
+    assert_eq(http.route(r, stock(tr)).body, "3")
+    let spans = tr.take()
+    assert_eq(spans.len(), 1)
+    assert_eq(spans[0].name, "GET /stock/:item")
+    assert_eq(spans[0].trace_id, "0af7651916cd43dd8448eb211c80319c")
+    assert_eq(spans[0].parent_id, "b7ad6b7169203331")
+    assert(spans[0].remote_parent)
+}
+
+test "a request without a traceparent starts a trace" (clock: virtual Clock) {
+    let tr = trace.testing(clock, "stock")
+    assert_eq(http.route(http.new_request("GET", "/stock/kiwi"), stock(tr)).status, 404)
+    let spans = tr.take()
+    assert_eq(spans[0].parent_id, "")
+    assert_eq(spans[0].attributes.find(|a| a.key == "http.response.status_code").map(|a| a.value.show()), Some("404"))
+    assert_eq(spans[0].status, trace.Unset)
+}

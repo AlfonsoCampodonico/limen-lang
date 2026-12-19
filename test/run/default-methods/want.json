@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "default-methods.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "area 4.0\nodd\narea 9.0\n3\n",
+  "stderr": "",
+  "exit": 0
+}

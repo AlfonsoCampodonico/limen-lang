@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "for-over-str.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201"]
+}

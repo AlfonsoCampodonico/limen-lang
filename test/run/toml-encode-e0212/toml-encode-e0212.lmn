@@ -1,0 +1,15 @@
+use json
+use toml
+use yaml
+struct H { fs: Fs, n: Int }
+struct A { j: json.Value }
+struct B { t: toml.Value }
+fn g[T](x: T) -> Result[Str, Str] { toml.encode(x) }
+fn main(root: Root) {
+    let a = toml.encode(H { fs: root.fs, n: 1 })
+    let b = g(1)
+    let r = toml.decode("x = 1")
+    let c = toml.encode(A { j: json.Null })
+    let d = json.encode(B { t: toml.Int(1) })
+    let e = yaml.encode(B { t: toml.Int(1) })
+}

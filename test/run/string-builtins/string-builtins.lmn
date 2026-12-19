@@ -1,0 +1,6 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let s = "  Hello, World\r\nsecond line\n\nlast"
+    out.print("{s.lines()} {s.trim().split(", ")} {"abc".split("")}")
+    out.print("{s.contains("World")} {"aXbXc".replace("X", "--")} {"q\"t"} {["tab\t"]}")
+}

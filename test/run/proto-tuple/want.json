@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "proto-tuple.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0212",
+  "says": "it holds `(Int, Int)`, which has no protobuf form"
+}

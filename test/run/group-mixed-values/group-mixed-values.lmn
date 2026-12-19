@@ -1,0 +1,6 @@
+fn main() {
+    let r = group g {
+        g.go(|| 1)
+        g.go(|| "a")
+    }
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-trace-tasks.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "9 1 8 0\nk0=0 k1=1 k2=2 k3=3 k4=4 k5=5 k6=6 k7=7\n",
+  "stderr": "",
+  "exit": 0
+}

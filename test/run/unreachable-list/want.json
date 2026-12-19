@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "unreachable-list.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["W0002"]
+}

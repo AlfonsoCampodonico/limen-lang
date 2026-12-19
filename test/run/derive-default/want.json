@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "derive-default.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Config { name: \"\", port: 0, ratio: 0.0, on: false, raw: bytes([]), tags: [], env: {}, limit: None, pair: (0, \"\"), origin: Point { x: 0, y: 0 }, mode: Fast, unit: () }\n",
+  "stderr": "",
+  "exit": 0
+}

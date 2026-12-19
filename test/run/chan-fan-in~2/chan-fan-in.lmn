@@ -1,0 +1,30 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let c: Chan[List[Str]] = channel(1)
+    let rs = group g {
+        g.go(|| {
+            let parts = group h {
+                for k in [1, 2, 3] {
+                    h.go(|| {
+                        for i in [1, 2, 3] { c.send(["{k}", "{i}"]) }
+                        k
+                    })
+                }
+            }
+            c.close()
+            parts.sum()
+        })
+        g.go(|| {
+            let mut got = []
+            let mut more = true
+            while more {
+                match c.recv() {
+                    Some(pair) => { got.push(pair.join("-")) },
+                    None => { more = false },
+                }
+            }
+            got.len()
+        })
+    }
+    out.print("{rs}")
+}

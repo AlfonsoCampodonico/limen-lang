@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "or-pattern-type-differs.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0210"]
+}

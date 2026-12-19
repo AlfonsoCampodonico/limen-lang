@@ -1,0 +1,7 @@
+fn half(n: Int) -> Result[Int, Str] { if n % 2 == 0 { Ok(n / 2) } else { Err("odd: {n}") } }
+fn quarter(n: Int) -> Result[Int, Str] { let h = half(n)?
+ half(h) }
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{quarter(8)} {quarter(6)}")
+}

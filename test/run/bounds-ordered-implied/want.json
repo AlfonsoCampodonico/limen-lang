@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "bounds-ordered-implied.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0201"]
+}

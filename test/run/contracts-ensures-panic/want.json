@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "contracts-ensures-panic.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: ensures failed: result > x (result = 2, x = 2)\n",
+  "exit": 1
+}

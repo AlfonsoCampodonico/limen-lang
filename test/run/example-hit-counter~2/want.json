@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "example-hit-counter.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "15 requests: 9 answered, 6 limited\nada: 0 left, 2 refused\nbob: 0 left, 2 refused\ncy: 0 left, 2 refused\n",
+  "stderr": "",
+  "exit": 0
+}

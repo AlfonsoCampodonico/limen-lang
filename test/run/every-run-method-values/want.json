@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "every-run-method-values.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "2 2 24\n",
+  "stderr": "",
+  "exit": 0
+}

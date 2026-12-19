@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-no-decode.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0212",
+  "says": "`json.decode` cannot convert `Id`: it has no `@decode` function"
+}

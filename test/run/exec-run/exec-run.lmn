@@ -1,0 +1,7 @@
+fn main(root: Root) {
+    let out = root.stdout
+    match root.exec.run("sh", ["-c", "echo hi $0; echo oops >&2; exit 7", "a b; rm -rf x"]) {
+        Ok(r) => out.print("{r.code} {r.stdout.trim()} {r.stderr.trim()} {r}"),
+        Err(e) => out.print("{e}"),
+    }
+}

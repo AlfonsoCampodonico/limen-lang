@@ -1,0 +1,11 @@
+{
+  "kind": "out",
+  "file": "caps-rand-env-args-fs.lmn",
+  "grants": ["env=LIMEN_TEST_VISIBLE", "fs=@FIXTURE@"],
+  "args": ["one", "two"],
+  "env": {"LIMEN_TEST_VISIBLE": "yes"},
+  "seed": 42,
+  "stdout": "[2, 2, 1, -5, 963250] true\n[\"one\", \"two\"] Some(\"yes\") None\n[\"a.txt\", \"new.txt\"] ab true false\ntrue true true true\nfalse Err(Denied(\"fs: this capability is read-only\")) Err(Denied(\"fs: path escapes the granted directory\"))\n",
+  "stderr": "",
+  "exit": 0
+}

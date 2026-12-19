@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "format-spec-empty-code.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0007",
+  "says": "empty interpolation before the format spec"
+}

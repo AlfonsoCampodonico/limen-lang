@@ -1,0 +1,5 @@
+use compress
+
+fn main(root: Root) {
+    root.stdout.print("{compress.gzip(bytes([]), 10)}")
+}

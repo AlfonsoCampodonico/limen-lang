@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "unit-pattern.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "saved\nnot saved: disk full\nsome unit\npair 3\nunit\n",
+  "stderr": "",
+  "exit": 0
+}

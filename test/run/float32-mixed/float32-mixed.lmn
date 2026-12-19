@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let a: Float32 = 1.0
+    let b = 2.0
+    let c = a + b
+}

@@ -1,0 +1,10 @@
+enum T { Node(T, T), Leaf(Int) }
+fn f(t: T) -> Int {
+    match t {
+        Node(Leaf(a), _) => a,
+        Node(_, Leaf(b)) => b,
+        Node(Node(_, _), Node(_, _)) => 0,
+        Leaf(n) => n,
+    }
+}
+fn main() {}

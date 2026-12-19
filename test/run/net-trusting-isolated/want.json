@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "net-trusting-isolated.lmn",
+  "grants": ["net=127.0.0.1", "net=localhost", "listen=127.0.0.1:0", "fs=@TEST@/tls:ro"],
+  "args": [],
+  "stdout": "\n\nFailed(\"tls: certificate verify failed: unable to get local issuer certificate\")\nFailed(\"tls: certificate verify failed: unable to get local issuer certificate\")\nFailed(\"tls: certificate verify failed: unable to get local issuer certificate\")\nOk(\"kube.\")\nOk(\"kube.\")\n",
+  "stderr": "",
+  "exit": 0
+}

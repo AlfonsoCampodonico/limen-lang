@@ -1,0 +1,6 @@
+fn f(fs: Fs) -> Result[Str, dyn Error] {
+    let t = fs.read("a")? "reading {nope}"
+    Ok(t)
+}
+
+fn main() {}

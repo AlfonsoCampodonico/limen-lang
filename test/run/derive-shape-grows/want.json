@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "derive-shape-grows.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0117"]
+}

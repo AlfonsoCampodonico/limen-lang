@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-unknown-names.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0131",
+  "says": "`@derive` takes `eq`, `ord`, `hash`, `show`, `default` and `shape`"
+}

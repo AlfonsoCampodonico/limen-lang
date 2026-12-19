@@ -1,0 +1,8 @@
+use json
+use queue
+
+fn f(q: queue.Queue, g: queue.Grows, l: queue.Level) {
+let _ = json.encode(q)
+}
+
+fn main(root: Root) {}

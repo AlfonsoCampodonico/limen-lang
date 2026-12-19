@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "group-deadline-stops-body.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "defer ran\nbody waiting [Some(1), None]\ninner []\nfast [Some(4)]\nnested [Some(1)]\ntask [None]\npanic Err(\"boom\")\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,7 @@
+struct Pt { x: Int }
+
+foreign "c" {
+    fn f(p: Pt)
+}
+
+fn main() {}

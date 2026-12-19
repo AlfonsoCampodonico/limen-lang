@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "attr-after-twice.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0127",
+  "says": "`@key` is given twice"
+}

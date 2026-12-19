@@ -1,0 +1,78 @@
+use yaml
+
+fn cases(fs: Fs) -> Result[List[Str], IoError] {
+    let mut out: List[Str] = []
+    for id in fs.list("")? {
+        if fs.is_dir(id) {
+            if fs.exists(id + "/in.yaml") {
+                out.push(id)
+            } else {
+                for sub in fs.list(id)? {
+                    if fs.is_dir(id + "/" + sub) {
+                        out.push(id + "/" + sub)
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+// equal, but a NaN is equal to a NaN
+fn same(a: yaml.Node, b: yaml.Node) -> Bool {
+    match a {
+        Float(x) => match b {
+            Float(y) => x == y || (x != x && y != y),
+            _ => false,
+        },
+        Seq(xs) => match b {
+            Seq(ys) => xs.len() == ys.len() && xs.zip(ys).all(|p| same(p.0, p.1)),
+            _ => false,
+        },
+        Map(ps) => match b {
+            Map(qs) => ps.len() == qs.len() && ps.zip(qs).all(|p| same(p.0.key, p.1.key) && same(p.0.value, p.1.value)),
+            _ => false,
+        },
+        Tagged(t, x) => match b {
+            Tagged(u, y) => t == u && same(x, y),
+            _ => false,
+        },
+        _ => a == b,
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let mut checked = 0
+    let mut docs_checked = 0
+    let mut bad: List[Str] = []
+    for c in cases(fs)? {
+        if !fs.exists(c + "/error") {
+            match yaml.parse_all(fs.read(c + "/in.yaml")?) {
+                Err(_) => {},
+                Ok(docs) => {
+                    checked = checked + 1
+                    for d in docs {
+                        docs_checked = docs_checked + 1
+                        let text = yaml.stringify(d)
+                        match yaml.parse(text) {
+                            Ok(back) => {
+                                if !same(d, back) {
+                                    bad.push(c)
+                                }
+                            },
+                            Err(e) => {
+                                bad.push(c + ": " + e)
+                            },
+                        }
+                    }
+                },
+            }
+        }
+    }
+    root.stdout.print("{checked} cases, {docs_checked} documents, {bad.len()} not read back")
+    for b in bad {
+        root.stdout.print(b)
+    }
+    Ok(())
+}

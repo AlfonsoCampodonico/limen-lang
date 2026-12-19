@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "revoke-foreign.lmn",
+  "grants": ["foreign=c"],
+  "args": [],
+  "stdout": "3 true\nfalse Err(\"foreign: revoked\") Err(\"foreign: revoked\")\n",
+  "stderr": "",
+  "exit": 0
+}

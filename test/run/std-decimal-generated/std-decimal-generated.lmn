@@ -1,0 +1,122 @@
+use bigint
+use decimal
+
+struct Gen {
+    state: Int,
+}
+
+// 31 bits from a 64-bit linear congruential generator
+fn next(mut self: Gen) -> Int {
+    self.state = self.state * 6364136223846793005 + 1442695040888963407
+    self.state.shift_right_unsigned(33)
+}
+
+// an Int of up to `bits` bits, either sign, often ending in zeros or fives
+fn int(mut self: Gen, bits: Int) -> Int {
+    let width = 1 + self.next() % bits
+    let raw = (self.next() << 31 ^ self.next()) & ((1 << width) - 1)
+    let v = match self.next() % 6 {
+        0 => raw - raw % 1000,
+        1 => raw - raw % 10 + 5,
+        2 => raw - raw % 100 + 50,
+        _ => raw,
+    }
+    if self.next() % 2 == 0 { v } else { -v }
+}
+
+fn pow10(n: Int) -> Int {
+    let mut p = 1
+    for i in 0..<n {
+        p = p * 10
+    }
+    p
+}
+
+// `x` with its last `scale` digits after the point, written by hand
+fn written(x: Int, scale: Int) -> Str {
+    let p = pow10(scale)
+    let whole = (x / p).abs()
+    let part = (x % p).abs()
+    let lead = if x < 0 { "-" } else { "" }
+    if scale == 0 {
+        return "{lead}{whole}"
+    }
+    let digits = "{part}"
+    "{lead}{whole}.{bytes_of(48, scale - digits.len()).to_str()}{digits}"
+}
+
+// `n / d` rounded to a whole number by `mode`, in Int arithmetic
+fn rounded(n: Int, d: Int, mode: decimal.Rounding) -> Int {
+    let q = n / d
+    let r = n % d
+    if r == 0 {
+        return q
+    }
+    let neg = n < 0 != (d < 0)
+    let twice = 2 * r.abs()
+    let half = if twice < d.abs() { -1 } else if twice == d.abs() { 0 } else { 1 }
+    let away = match mode {
+        decimal.Down => false,
+        decimal.Up => true,
+        decimal.Floor => neg,
+        decimal.Ceiling => !neg,
+        decimal.HalfUp => half >= 0,
+        decimal.HalfDown => half > 0,
+        decimal.HalfEven => half > 0 || half == 0 && q % 2 != 0,
+        _ => panic("a rounding mode this test does not know"),
+    }
+    if !away {
+        q
+    } else if neg {
+        q - 1
+    } else {
+        q + 1
+    }
+}
+
+fn dec(x: Int, scale: Int) -> decimal.Decimal {
+    decimal.from_unscaled(bigint.from_int(x), scale)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let modes = [decimal.HalfEven, decimal.HalfUp, decimal.HalfDown, decimal.Down, decimal.Up, decimal.Floor, decimal.Ceiling]
+    let mut g = Gen { state: 19990101 }
+    let mut wrong: List[Str] = []
+    let mut sum = decimal.zero()
+    for round in 0..<2500 {
+        let x = g.int(40)
+        let y = g.int(40)
+        let s = g.next() % 7
+        let t = g.next() % 7
+        let a = dec(x, s)
+        let b = dec(y, t)
+        let m = s.max(t)
+        // both as counts of the same unit
+        let xa = x * pow10(m - s)
+        let ya = y * pow10(m - t)
+        let u = g.int(22)
+        let v = g.int(22)
+        let p = g.next() % 5
+        let mode = modes[g.next() % 7]
+        let c = dec(u, s % 4)
+        let e = dec(if v == 0 { 1 } else { v }, t % 4)
+        let cut = g.next() % (s + 1)
+        let ok = [
+            a.to_fixed(s) == written(x, s) && decimal.parse(written(x, s)) == Ok(a) && decimal.parse(a.to_str()) == Ok(a),
+            a.add(b) == dec(xa + ya, m) && a.sub(b) == dec(xa - ya, m) && a.add(b) == b.add(a),
+            c.mul(e) == dec(u * (if v == 0 { 1 } else { v }), s % 4 + t % 4) && c.mul(e) == e.mul(c),
+            (a < b) == (xa < ya) && (a == b) == (xa == ya) && a.cmp(b) == (if xa < ya { -1 } else if xa == ya { 0 } else { 1 }),
+            a.round(cut, mode) == dec(rounded(x, pow10(s - cut), mode), cut),
+            c.div(e, p, mode) == dec(rounded(u * pow10(t % 4 + p), (if v == 0 { 1 } else { v }) * pow10(s % 4), mode), p),
+            a.neg() == dec(-x, s) && a.abs() == dec(x.abs(), s) && a.sign() == (if x < 0 { -1 } else if x == 0 { 0 } else { 1 }),
+            a.unscaled().mul(bigint.pow10(s - a.scale())) == bigint.from_int(x) && a.scale() <= s,
+        ]
+        if !ok.all(|k| k) {
+            wrong.push("{x} {s} {y} {t} {u} {v} {p} {cut} {ok}")
+        }
+        sum = sum.add(a.mul(b)).sub(c.div(e, p, mode))
+    }
+    out.print("against Int: 2500 cases, {wrong.len()} wrong {wrong.take(3)}")
+    out.print("sum {sum.to_str()}")
+}

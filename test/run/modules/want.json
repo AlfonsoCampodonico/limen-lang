@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "modules.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["geom"],
+  "stdout": "d2 = 25 abab\ndot at 3,4\nbox of area 12\n25\n",
+  "stderr": "",
+  "exit": 0
+}

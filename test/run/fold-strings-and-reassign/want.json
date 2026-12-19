@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fold-strings-and-reassign.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "01234 a.b.c.\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,6 @@
+use tok
+use tok2
+
+fn main() {
+    let w = Word(1)
+}

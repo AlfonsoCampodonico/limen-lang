@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "chan-deadlock.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: all tasks are blocked (deadlock)\n",
+  "exit": 1
+}

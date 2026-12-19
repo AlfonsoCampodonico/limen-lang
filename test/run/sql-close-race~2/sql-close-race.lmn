@@ -1,0 +1,27 @@
+use sql
+
+fn main(root: Root) -> Result[(), IoError] {
+    let db = sql.memory()?
+    db.exec(sql"CREATE TABLE t (n INTEGER)")?
+    let results = group g {
+        for i in 0..<8 {
+            g.go(|| {
+                let mut ok = 0
+                for n in 0..<50 {
+                    if db.exec(sql.raw("INSERT INTO t VALUES (?)", [sql.Int(n)])).is_ok() {
+                        ok = ok + 1
+                    }
+                }
+                ok
+            })
+        }
+        g.go(|| {
+            match db.close() {
+                Ok(_) => 0,
+                Err(_) => -1,
+            }
+        })
+    }
+    root.stdout.print("{results.len()} {results[8]} {db.exec(sql"SELECT 1")}")
+    Ok(())
+}

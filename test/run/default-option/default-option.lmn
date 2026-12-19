@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let r: Option[Int] = default()
+    root.stdout.print("{r}")
+}

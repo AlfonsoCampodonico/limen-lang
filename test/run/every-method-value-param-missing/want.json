@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "every-method-value-param-missing.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0213"]
+}

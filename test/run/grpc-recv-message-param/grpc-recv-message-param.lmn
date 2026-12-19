@@ -1,0 +1,16 @@
+use grpc
+
+struct Ping {
+    @field(1) id: Int,
+}
+
+struct Bare {
+    id: Int,
+}
+
+fn f[T](mut s: grpc.Stream) -> Result[Option[T], grpc.Status] {
+    s.recv_message()
+}
+
+fn main() {
+}

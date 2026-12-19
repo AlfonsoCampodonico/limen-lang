@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-two-params.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0129",
+  "says": "an `@encode` function takes one parameter, the value it converts: `fn a(x: T) -> R`"
+}

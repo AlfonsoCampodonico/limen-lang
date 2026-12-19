@@ -1,0 +1,6 @@
+use decimal
+
+fn main(root: Root) {
+    let a = decimal.from_int(1)
+    root.stdout.print(a.div(decimal.zero(), 2, decimal.HalfEven).to_str())
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "group-shared-captures.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "2000 Item { name: \"165\", tags: [\"3.5\"] } Item { name: \"2164\", tags: [\"item-t1-x\", \"3.5\"] }\nItem { name: \"x\", tags: [\"t1\", \"t2\"] } 10\n",
+  "stderr": "",
+  "exit": 0
+}

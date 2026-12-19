@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "embed-field-named-like-embed.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0106"]
+}

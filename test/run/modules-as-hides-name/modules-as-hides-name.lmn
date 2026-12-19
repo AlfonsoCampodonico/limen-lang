@@ -1,0 +1,5 @@
+use geom as g
+
+fn main(root: Root) {
+    let p = geom.origin()
+}

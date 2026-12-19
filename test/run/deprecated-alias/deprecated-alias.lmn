@@ -1,0 +1,5 @@
+use lib
+fn f(n: lib.Num) -> Int {
+    n
+}
+fn main() {}

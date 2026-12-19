@@ -1,0 +1,14 @@
+use json
+
+struct Box[T] {
+    items: List[T],
+}
+
+@encode
+fn box_out[T](x: Box[T]) -> List[T] {
+    x.items
+}
+
+fn main() {
+    let x: Result[Box[Int], Str] = json.decode("1")
+}

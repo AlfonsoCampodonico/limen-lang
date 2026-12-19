@@ -1,0 +1,9 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let mut xs = [1, 2, 3]
+    let mut m = 0
+    while m < 3 {
+        m = m + 1
+        xs[m] = 0
+    }
+}

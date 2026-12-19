@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "simd-generic-count.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "3 is not 2, 4, 8, 16, 32 or 64"
+}

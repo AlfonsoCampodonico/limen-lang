@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "mut-run-loop.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "3 1 2\n",
+  "stderr": "",
+  "exit": 0
+}

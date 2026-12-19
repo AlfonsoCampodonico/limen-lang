@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "multiline-string-less-says.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0009",
+  "says": "less indented than the closing"
+}

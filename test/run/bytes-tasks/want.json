@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "bytes-tasks.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "32256 1 1000\n",
+  "stderr": "",
+  "exit": 0
+}

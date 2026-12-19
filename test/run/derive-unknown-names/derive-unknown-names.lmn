@@ -1,0 +1,5 @@
+@derive(clone)
+enum A {
+    X,
+}
+fn main() {}

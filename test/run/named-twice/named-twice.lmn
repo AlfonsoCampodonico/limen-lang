@@ -1,0 +1,25 @@
+struct Server { host: Str, port: Int }
+fn connect(host: Str, port: Int, retries: Int) -> Str { "{host}:{port} x{retries}" }
+fn describe(self: Server, prefix: Str, upper: Bool) -> Str {
+    let s = "{prefix} {self.host}:{self.port}"
+    if upper { s.to_upper() } else { s }
+}
+fn pad(self: Str, width: Int, fill: Str) -> Str {
+    let mut s = self
+    while s.len() < width { s = fill + s }
+    s
+}
+fn noisy(out: Stdout, label: Str, v: Int) -> Int {
+    out.print(label)
+    v
+}
+fn pair[A, B](first: A, second: B) -> (A, B) { (first, second) }
+fn server(out: Stdout, host: Str) -> Server { out.print("server"); Server { host, port: 1 } }
+interface Scaler { fn scale(self, by: Int, plus: Int) -> Int }
+struct Num { v: Int }
+fn scale(self: Num, by: Int, plus: Int) -> Int { self.v * by + plus }
+fn run[T: Scaler](s: T) -> Int { s.scale(plus: 1, by: 10) }
+fn main(root: Root) {
+    let out = root.stdout
+    let a = connect("a", host: "b", port: 1, retries: 2)
+}

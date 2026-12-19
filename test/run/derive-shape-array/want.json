@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-shape-array.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0132",
+  "says": "field `a` has no shape"
+}

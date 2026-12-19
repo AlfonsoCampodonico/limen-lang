@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "derive-show-own.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0106",
+  "says": "`@derive(show)` writes `to_str` for `S`, which already has a method `to_str`"
+}

@@ -1,0 +1,6 @@
+fn f[T](x: T, n: Int) -> Int {
+    let g = f
+    if n == 0 { 0 } else { g(Some(x), n - 1) }
+}
+
+fn main() {}

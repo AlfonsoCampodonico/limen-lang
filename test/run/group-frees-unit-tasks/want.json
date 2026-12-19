@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "group-frees-unit-tasks.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[7, 8]\n[7, 8]\nErr(\"task 50\")\n",
+  "stderr": "",
+  "exit": 0
+}

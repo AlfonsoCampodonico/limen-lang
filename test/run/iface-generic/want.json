@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "iface-generic.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Some(\"a\") Some(1) 15\nA\n2 Some(\"b\")\n0 None\n",
+  "stderr": "",
+  "exit": 0
+}

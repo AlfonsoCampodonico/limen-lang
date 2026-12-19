@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "exec-run.lmn",
+  "grants": ["exec=sh"],
+  "args": [],
+  "stdout": "7 hi a b; rm -rf x oops ProcessOutput { code: 7, stdout: \"hi a b; rm -rf x\\n\", stderr: \"oops\\n\" }\n",
+  "stderr": "",
+  "exit": 0
+}

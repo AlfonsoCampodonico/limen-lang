@@ -1,0 +1,13 @@
+fn side[T](out: Stdout, s: Str, v: T) -> T {
+    out.print(s)
+    v
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut xs = [0, 0]
+    xs[side(out, "i", 0)] = 9
+    let mut ys = [[0, 0], [0, 0]]
+    ys[side(out, "i", 0)][side(out, "k", 1)] = 9
+    out.print("{xs} {ys}")
+}

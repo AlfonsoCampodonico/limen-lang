@@ -1,0 +1,5 @@
+fn len(self: Str) -> Int {
+    0
+}
+
+fn main() {}

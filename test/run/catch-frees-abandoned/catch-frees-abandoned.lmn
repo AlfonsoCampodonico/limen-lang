@@ -1,0 +1,34 @@
+fn work(i: Int) -> Int {
+    let mut xs = []
+    let mut m: Map[Str, List[Int]] = map()
+    let mut k = 0
+    while k < 20 {
+        xs.push("item {k}")
+        m["k{k}"] = [k, k + 1]
+        k = k + 1
+    }
+    let f = |n: Int| xs.len() + n
+    if i % 2 == 0 {
+        panic("bad {i}")
+    }
+    f(m.len())
+}
+
+fn main(root: Root) {
+    let mut ok = 0
+    let mut bad = 0
+    let mut i = 0
+    while i < 10000 {
+        match catch(|| work(i)) {
+            Ok(_) => { ok = ok + 1 },
+            Err(_) => { bad = bad + 1 },
+        }
+        i = i + 1
+    }
+    let r = catch(|| group g {
+        for n in [1, 2, 3] {
+            g.go(|| work(n))
+        }
+    })
+    root.stdout.print("{ok} {bad} {r.is_err()}")
+}

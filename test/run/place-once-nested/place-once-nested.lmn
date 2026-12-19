@@ -1,0 +1,15 @@
+fn side[T](out: Stdout, s: Str, v: T) -> T {
+    out.print(s)
+    v
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut ys = [[1, 2], [3, 4]]
+    let mut j = 1
+    ys[j][{
+        j = 0
+        0
+    }] = 5
+    out.print("{ys} {j}")
+}

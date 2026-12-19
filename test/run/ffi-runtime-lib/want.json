@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "ffi-runtime-lib.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0330"]
+}

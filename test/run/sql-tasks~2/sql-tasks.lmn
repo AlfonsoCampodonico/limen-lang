@@ -1,0 +1,47 @@
+use sql
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let clock = root.clock
+    let start = clock.now_ms()
+    let shared = sql.memory()?
+    shared.exec(sql"CREATE TABLE t (task INTEGER, n INTEGER)")?
+    let counts = group g {
+        for task in 0..<8 {
+            g.go(|| {
+                let own = sql.memory()
+                let mut i = 0
+                while i < 50 {
+                    shared.exec(sql.raw("INSERT INTO t (task, n) VALUES (?, ?)", [sql.Int(task), sql.Int(i)]))
+                    i = i + 1
+                }
+                let mine = shared.query(sql.raw("SELECT COUNT(*) AS c FROM t WHERE task = ?", [sql.Int(task)]))
+                let squares = match own {
+                    Ok(db) => {
+                        let s = db.query(sql"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 20000) SELECT SUM(x * x) AS s FROM c")
+                        db.close()
+                        s.map(|rows| rows[0].int("s") ?? 0) ?? -1
+                    },
+                    Err(_) => -1,
+                }
+                (mine.map(|rows| rows[0].int("c") ?? 0) ?? -1, squares)
+            })
+        }
+    }
+    out.print("{counts.map(|p| p.0)} {counts.all(|p| p.1 == 2666866670000)}")
+    let total = shared.query(sql"SELECT COUNT(*) AS c, SUM(n) AS s FROM t")?
+    out.print("{total[0].int("c") ?? 0} {total[0].int("s") ?? 0}")
+    // one slow statement per connection: one waiting for the connection
+    // when cancelled would still run once it got it
+    let other = sql.memory()?
+    let slow = group g until clock.after(50) {
+        g.go(|| shared.query(sql"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000000) SELECT COUNT(*) AS n FROM c").is_ok())
+        g.go(|| other.exec(sql"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000000) SELECT COUNT(*) FROM c").is_ok())
+    }
+    let after = shared.query(sql"SELECT COUNT(*) AS c FROM t")?
+    let one = other.query(sql"SELECT 1 AS one")?
+    // a billion rows would take minutes: the cancelled queries stopped
+    out.print("{slow} {after[0].int("c") ?? 0} {one[0].int("one") ?? 0} {clock.now_ms() - start < 30000}")
+    other.close()?
+    shared.close()
+}

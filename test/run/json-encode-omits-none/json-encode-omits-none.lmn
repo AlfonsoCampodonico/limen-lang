@@ -1,0 +1,47 @@
+use json
+
+struct Todo {
+    id: Int,
+    note: Option[Str],
+}
+
+struct Empty {
+    a: Option[Int],
+    b: Option[List[Str]],
+}
+
+struct Twice {
+    x: Option[Option[Int]],
+}
+
+struct Holds {
+    xs: List[Option[Int]],
+    m: Map[Str, Option[Int]],
+}
+
+struct Chain {
+    value: Int,
+    next: Option[Chain],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let t = Todo { id: 1, note: None }
+    out.print(json.encode(t))
+    out.print(json.encode(Todo { id: 2, note: Some("n") }))
+    let e = Empty { a: None, b: None }
+    out.print(json.encode(e))
+    out.print(json.encode(Twice { x: Some(None) }))
+    out.print(json.encode(Twice { x: None }))
+    let mut m = map()
+    m["a"] = None
+    let h = Holds { xs: [None, Some(1)], m }
+    out.print(json.encode(h))
+    let c = Chain { value: 1, next: Some(Chain { value: 2, next: None }) }
+    out.print(json.encode(c))
+    out.print(json.encode([None, Some(t)]))
+    let t2: Result[Todo, Str] = json.decode(json.encode(t))
+    let e2: Result[Empty, Str] = json.decode(json.encode(e))
+    let c2: Result[Chain, Str] = json.decode(json.encode(c))
+    out.print("{t2 == Ok(t)} {e2 == Ok(e)} {c2 == Ok(c)}")
+}

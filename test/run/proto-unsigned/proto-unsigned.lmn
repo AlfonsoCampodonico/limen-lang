@@ -1,0 +1,16 @@
+use hex
+use protobuf
+
+struct U {
+    @field(1) a: UInt32,
+    @field(2) b: UInt64,
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(hex.encode(protobuf.encode(U { a: (-1).to_uint32(), b: (-1).to_uint64() })))
+    let back: Result[U, Str] = protobuf.decode(protobuf.encode(U { a: (-1).to_uint32(), b: (-1).to_uint64() }))
+    out.print("{back == Ok(U { a: (-1).to_uint32(), b: (-1).to_uint64() })}")
+    let r: Result[U, Str] = protobuf.decode(hex.decode("08ffffffffff01") ?? bytes([]))
+    out.print("{r}")
+}

@@ -1,0 +1,5 @@
+fn f[T](xs: List[T]) -> List[T] {
+    xs.sort()
+}
+
+fn main() {}

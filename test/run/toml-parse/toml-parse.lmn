@@ -1,0 +1,22 @@
+use toml
+
+fn main(root: Root) {
+    let out = root.stdout
+    let doc = "# a config\ntitle = \"x\\ty \\u00E9\\U0001F600\"\nlit = 'C:\\path'\nml = \"\"\"\none \\\n   two\"\"\"\"\nmll = '''\nraw ''\n'''\nints = [1_000, -0, +7, 0xDEAD_beef, 0o755, 0b1010, 9223372036854775807, -9223372036854775808]\nfloats = [1.5, -2e3, 6.626e-34, 1_0.0_1, inf, -inf, nan, -0.0]\nbools = [true, false]\ndates = [1979-05-27T07:32:00Z, 1979-05-27 00:32:00.999999-07:00, 1979-05-27T07:32:00, 1979-05-27, 07:32:00.5]\n\"quoted key\" = 1\na.b.\"c d\" = 2\ninline = \{ x = 1, y.z = [2, \{ w = 3 \}] \}\n\n[server]\nhost = \"h\"\n\n[server.tls]\non = true\n\n[[peer]]\nname = \"p1\"\n[peer.meta]\nk = 1\n[[peer]]\nname = \"p2\"\n"
+    match toml.parse(doc) {
+        Ok(v) => {
+            for p in v.pairs() ?? [] {
+                out.print("{p.key} = {p.value}")
+            }
+            out.print("{v.get("server").flat_map(|s| s.get("tls")).flat_map(|t| t.get("on")).flat_map(|b| b.as_bool())}")
+            out.print("{v.get("ints").flat_map(|a| a.at(3)).flat_map(|n| n.as_int())} {v.get("floats").flat_map(|a| a.at(0)).flat_map(|n| n.as_float())}")
+            out.print("{v.get("ints").flat_map(|a| a.at(0)).flat_map(|n| n.as_float())} {v.get("title").flat_map(|s| s.as_str())}")
+            for d in v.get("dates").flat_map(|a| a.as_array()) ?? [] {
+                let dt = d.as_datetime() ?? toml.Datetime { date: None, time: None, offset: None }
+                out.print("{toml.datetime_text(dt)} {dt.epoch_ms()}")
+            }
+        },
+        Err(e) => out.print(e),
+    }
+    out.print("{toml.parse("")} {toml.parse("\u{feff}a = 1\r\nb = 2 # c\r\n")}")
+}

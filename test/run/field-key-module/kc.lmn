@@ -1,0 +1,4 @@
+pub struct Config {
+    @key("current-context") pub current_context: Str,
+    pub name: Str,
+}

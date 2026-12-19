@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-decode-errors.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Err(\"`todos[2].title`: expected a string, found an integer\")\nErr(\"expected a mapping, found a sequence\")\nErr(\"`id`: expected an integer, found a string\")\nErr(\"`title` is missing\")\nErr(\"`id`: expected an integer, found a float\")\nErr(\"`done`: expected true or false, found a string\")\nErr(\"`id`: expected an integer, found a node tagged !x\")\nErr(\"line 2, column 8: this flow sequence is never closed\")\nErr(\"expected a mapping, found null\")\nOk(Todo { id: 16, title: \"x\", done: true })\nOk([Point, Circle(2.0), Rect(1.0, 2.0)])\nErr(\"`[0]`: no variant `Square`; expected one of `Point`, `Circle`, `Rect`\")\nErr(\"`[0].Rect`: expected a sequence of 2 items, found a sequence\")\nErr(\"`[0]`: expected a variant's name or a mapping with one key, found a sequence\")\nErr(\"expected a string key, found an integer\")\nErr(\"`[1]`: expected a string, found an integer\")\n",
+  "stderr": "",
+  "exit": 0
+}

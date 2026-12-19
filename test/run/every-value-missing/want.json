@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "every-value-missing.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0213",
+  "says": "`g` changes its first parameter, so the argument must be written with `mut`"
+}

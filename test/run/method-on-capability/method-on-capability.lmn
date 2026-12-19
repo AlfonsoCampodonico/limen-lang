@@ -1,0 +1,5 @@
+fn twice(self: Clock) -> Int {
+    self.now_ms() * 2
+}
+
+fn main() {}

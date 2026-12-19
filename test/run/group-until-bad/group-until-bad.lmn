@@ -1,0 +1,6 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let r = group g until root.clock.sleep(5) {
+        g.go(|| 1)
+    }
+}

@@ -1,0 +1,5 @@
+fn same(a: UdpPeer, b: UdpPeer) -> Bool {
+    a == b
+}
+
+fn main(root: Root) {}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "toml-stringify.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "a = 1\n\n[t]\nx = \"q\\\"\\\\\\n\\u0001\"\n\"odd key\" = 1.0\n\"\" = 1e+300\n\n[t.u]\n\n[[t.list]]\nn = 1\n\n[[t.list]]\nn = 2\n\n[t.list.sub]\nm = 3\nb = [[1, 2], [{ c = [] }], []]\n\n[t.list.sub.c]\n\n<true>\n[only.dotted]\nkeys = 1\n\n<true>\nf = [0.1, 100.0, 1e+22, -0.0, 1e-07, 123456789012345680.0, nan]\nd = [2000-01-01T00:00:00.12+05:30, 00:00:01]\n\n<true>\nErr(\"a TOML document is a table, not an integer\")\nOk(\"\")\nOk(\"a = [{}, 1]\\n\")\n\"tab\\there \\u007F\"\n",
+  "stderr": "",
+  "exit": 0
+}

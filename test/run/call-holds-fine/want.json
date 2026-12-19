@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "call-holds-fine.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "3 2 2\n",
+  "stderr": "",
+  "exit": 0
+}

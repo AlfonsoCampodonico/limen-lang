@@ -1,0 +1,5 @@
+type Port = Int where 1..=65535
+
+fn main() {
+    let p = Port.parse(1)
+}

@@ -1,0 +1,33 @@
+use json
+use yaml
+
+struct Todo {
+    id: Int,
+    note: Option[Str],
+}
+
+struct Chain {
+    value: Int,
+    next: Option[Chain],
+}
+
+fn shown(s: Str) -> Str {
+    match yaml.parse(s) {
+        Ok(n) => match yaml.to_json(n) {
+            Ok(v) => json.stringify(v),
+            Err(e) => e,
+        },
+        Err(e) => e,
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let t = Todo { id: 1, note: None }
+    out.print(shown(yaml.encode(t)))
+    let c = Chain { value: 1, next: Some(Chain { value: 2, next: None }) }
+    out.print(shown(yaml.encode(c)))
+    let t2: Result[Todo, Str] = yaml.decode(yaml.encode(t))
+    let c2: Result[Chain, Str] = yaml.decode(yaml.encode(c))
+    out.print("{t2 == Ok(t)} {c2 == Ok(c)}")
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "std-decimal-fixed-negative.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: decimal: to_fixed with a negative number of places (-1)\n",
+  "exit": 1
+}

@@ -1,0 +1,14 @@
+use json
+
+struct Id {
+    n: Int,
+}
+
+@decode
+fn id_from(n: Int) -> Result[Id, Str] {
+    Ok(Id { n })
+}
+
+fn main() {
+    let _ = json.encode(Id { n: 1 })
+}

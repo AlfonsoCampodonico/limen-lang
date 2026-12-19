@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-logscan-example.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "09:15:02 GET  /index.html 200     5,120\n09:15:09 GET  /missing    404         0\nskipped: not a log line\n09:01:44 POST /api/orders 201 1,048,576\ntotal 1,053,696 bytes\ndue 01/12/2026, paid 30/11/2026\n[\"a\", \"b\", \"c\", \"d\"]\n",
+  "stderr": "",
+  "exit": 0
+}

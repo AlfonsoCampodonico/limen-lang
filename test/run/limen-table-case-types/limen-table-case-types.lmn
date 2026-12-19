@@ -1,0 +1,3 @@
+test "t" for (a, b) in [(1, 2), ("x", 4)] {
+    assert(a + 1 > b)
+}

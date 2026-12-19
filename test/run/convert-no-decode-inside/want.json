@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-no-decode-inside.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0212",
+  "says": "it holds `Id`, which has no `@decode` function"
+}

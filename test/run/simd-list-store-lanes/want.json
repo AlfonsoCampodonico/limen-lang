@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "simd-list-store-lanes.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "expected `Simd[Int, 2]`, found `Simd[Int32, 2]`"
+}

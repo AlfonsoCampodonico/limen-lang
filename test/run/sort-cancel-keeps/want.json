@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "sort-cancel-keeps.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[0, 7919, 15838] 3000000\ndeferred false [0, 7919, 15838] 3000000\n[] [0, 7919, 15838] 3000000\n[None] [0, 7919, 15838] 3000000\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "json-edges.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "\"\\ud800\" => error: lone surrogate \\ud800 at byte 1\n\"a\\uD800b\" => error: lone surrogate \\uD800 at byte 2\n\"\\udc00\" => error: lone surrogate \\udc00 at byte 1\n\"\\ud800\\u0041\" => error: lone surrogate \\ud800 at byte 1\n\"\\ud800\\ud800\" => error: lone surrogate \\ud800 at byte 1\n\"\\ud800\\n\" => error: lone surrogate \\ud800 at byte 1\n\"\\ud83d\\ude00\" => \"😀\"\n{\"id\":1,\"id\":2} => error: duplicate key `id` at byte 8\n[{\"a\":{\"id\":1,\"x\":2,\"id\":3}}] => error: duplicate key `id` at byte 20\n{\"id\":1,\"name\":2} => {\"id\":1,\"name\":2}\n{\"\\u0069d\":1,\"id\":2} => error: duplicate key `id` at byte 13\n20 keys => ok, 161 bytes\n20 keys, k3 again => error: duplicate key `k3` at byte 161\n20 keys, k18 again => error: duplicate key `k18` at byte 161\ntwo siblings of 20 keys => ok, 325 bytes\n20 keys around 20 keys => ok, 327 bytes\nk5 again after a child of 20 keys => error: duplicate key `k5` at byte 327\nc again after a child of 20 keys => error: duplicate key `c` at byte 167\nlone surrogate in a key => error: lone surrogate \\udc00 at byte 2\narray depth 512 => ok, 1024 bytes\narray depth 513 => error: nested deeper than 512 at byte 512\nmixed depth 512 => ok, 2049 bytes\nmixed depth 513 => error: nested deeper than 512 at byte 1536\nobject depth 513 => error: nested deeper than 512 at byte 2560\n400 characters => -1\n401 characters => error: number longer than 400 characters at byte 1\n401 digits => error: number longer than 400 characters at byte 0\ndecode duplicate: Err(\"duplicate key `id` at byte 19\")\ndecode map duplicate: Err(\"duplicate key `a` at byte 7\")\nround trip: Ok(Item { id: 7, name: \"b\" })\ndecode deep: Err(\"nested deeper than 512 at byte 512\")\nin a task: [false, true, false, true]\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "proto-convert.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "0a0469642d37120301ac021a0469642d30\ntrue\nErr(\"`id`: expected `id-N`\")\nOk(Msg { id: Id { n: 1 }, cs: [Count { c: 1 }, Count { c: 2 }], o: None })\nErr(\"truncated: field 2 runs past the end\")\nErr(\"`cs[0]`: negative\")\nErr(\"`id`: expected `id-N`\")\n",
+  "stderr": "",
+  "exit": 0
+}

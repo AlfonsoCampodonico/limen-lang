@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-decode-kubeconfig.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "v1 Config Map([])\nkind-dev https://127.0.0.1:6443\nprod https://k8s.example.com\nadmin Some(\"abc.def\") None None\nops None Some(\"ops\") Some(\"secret\")\nkind-dev kind-dev admin Some(\"default\")\nprod prod ops None\n",
+  "stderr": "",
+  "exit": 0
+}

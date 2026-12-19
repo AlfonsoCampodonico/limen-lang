@@ -1,0 +1,24 @@
+foreign "limentest" {
+    blocking fn vt_slow_len(s: Str, ms: Int) -> Int
+    blocking fn vt_slow_out(ms: Int, out: Out[Int]) -> Int
+    blocking fn vt_slow_name(ms: Int) -> Str
+}
+
+fn main(root: Root) {
+    let f = root.foreign
+    let clock = root.clock
+    let out = root.stdout
+    let r = group g until clock.after(500) {
+        g.go(|| vt_slow_len(f, "abc" + "def", 1500))
+        g.go(|| {
+            let (_, o) = vt_slow_out(f, 1500)
+            o
+        })
+        g.go(|| vt_slow_name(f, 1500).len())
+        g.go(|| vt_slow_len(f, "quick", 1))
+    }
+    out.print("{r}")
+    let (a, b) = vt_slow_out(f, 5)
+    out.print("{vt_slow_len(f, "hel" + "lo", 5)} {a} {b} {vt_slow_name(f, 5)}")
+    clock.sleep(1500)
+}

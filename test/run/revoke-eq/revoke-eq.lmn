@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let (f, a) = root.fs.revocable()
+    let (g, b) = root.fs.revocable()
+    let same = a == b
+}

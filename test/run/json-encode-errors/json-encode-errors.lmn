@@ -1,0 +1,10 @@
+use json
+struct H { out: Stdout, n: Int }
+fn g[T](x: T) -> Str { json.encode(x) }
+fn main(root: Root) {
+    root.stdout.print(json.encode(H { out: root.stdout, n: 1 }))
+    root.stdout.print(g(1))
+    let r = json.decode("1")
+    let m: Map[Int, Str] = map()
+    root.stdout.print(json.encode(m))
+}

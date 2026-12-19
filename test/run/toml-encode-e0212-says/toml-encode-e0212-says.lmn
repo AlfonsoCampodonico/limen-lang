@@ -1,0 +1,6 @@
+use json
+use toml
+struct A { j: json.Value }
+fn main(root: Root) {
+    let c = toml.encode(A { j: json.Null })
+}

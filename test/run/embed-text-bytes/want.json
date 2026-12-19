@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "embed-text-bytes.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["pages"],
+  "stdout": "<p class=\"x\">{not interpolated} \\ é</p> 3 Some(0) Some(255) Some(65)\n",
+  "stderr": "",
+  "exit": 0
+}

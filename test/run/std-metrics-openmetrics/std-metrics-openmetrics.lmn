@@ -1,0 +1,55 @@
+use http
+use metrics
+
+fn main(root: Root) {
+    let out = root.stdout
+    let reg = metrics.registry()
+    let jobs = reg.counter_vec("jobs_total", "Jobs done, \"by\" kind.", ["kind"])
+    jobs.labels(["a"]).inc_exemplar([("trace_id", "0af7651916cd43dd8448eb211c80319c")])
+    jobs.labels(["a"]).add_exemplar(2, [])
+    jobs.labels(["b"]).add(5)
+    let plain = reg.counter("events", "")
+    plain.inc()
+    let took = reg.histogram("took_seconds", "How long.", [0.1, 1.0, 2.5])
+    took.observe_exemplar(0.05, [("trace_id", "1"), ("span_id", "2")])
+    took.observe(0.5)
+    took.observe_exemplar(7.0, [("id", "x")])
+    took.observe_exemplar(0.07, [("trace_id", "3")])
+    reg.gauge("temp", "Temperature.").set(-1.5)
+    let depth = shared(3)
+    reg.gauge_fn("queue_depth", "Jobs waiting.", || depth.get().to_float())
+    reg.counter_fn("cpu_seconds_total", "CPU time.", || 1.25)
+    let _ = depth.set(4)
+    out.print(reg.render_openmetrics())
+    out.print(reg.render())
+    out.print("{jobs.labels(["a"]).exemplar().map(|e| "{e.labels} {e.value}")} {plain.exemplar().is_none()} {took.exemplars().map(|e| e.map(|x| x.value))}")
+    // the format a scrape asks for
+    let om = reg.response_for([http.Header { name: "Accept", value: "application/openmetrics-text;version=1.0.0,text/plain;version=0.0.4;q=0.5" }])
+    let prom = reg.response_for([http.Header { name: "Accept", value: "text/plain" }])
+    out.print("{http.find_header(om.headers, "content-type")} {om.body.ends_with("# EOF\n")} {http.find_header(prom.headers, "content-type")} {prom.body == reg.render()}")
+    out.print("{metrics.openmetrics_content_type()} {metrics.max_exemplar_length()}")
+    // what read_by and collect give
+    for m in reg.collect() {
+        out.print("{m.name} {m.kind} {m.labels} {m.bounds} {m.samples.map(|s| "{s.labels} {s.point} {s.exemplars.len()}")}")
+    }
+    // an empty registry is only its end
+    out.print(metrics.registry().render_openmetrics())
+    // the program's own metrics: their names and kinds, and numbers that make sense
+    let rt = metrics.registry()
+    rt.runtime()
+    let _ = group g {
+        for i in 0..<3 {
+            g.go(|| i)
+        }
+    }
+    for m in rt.collect() {
+        let v = match m.samples[0].point {
+            metrics.Real(x) => x,
+            _ => -1.0,
+        }
+        let sane = if m.name == "limen_tasks" { v == 0.0 } else if m.name == "limen_tasks_started_total" { v == 3.0 } else if m.name == "process_start_time_seconds" { v > 1700000000.0 } else { v >= 0.0 }
+        out.print("{m.name} {m.kind} {sane}")
+    }
+    let s = rt.render_openmetrics()
+    out.print("{s.contains("# TYPE process_cpu_seconds counter")} {s.contains("process_cpu_seconds_total ")}")
+}

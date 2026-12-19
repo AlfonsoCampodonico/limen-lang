@@ -1,0 +1,8 @@
+use json
+fn main(root: Root) {
+    let out = root.stdout
+    for s in ["", "plain", "say \"hi\"", "a\\b", "line\nnext\r\ttab", "\u{1}\u{1f}", "é ✓ 😀", "\"\\\""] {
+        out.print(json.quote(s))
+    }
+    out.print(json.stringify(json.Obj([json.field("k\"ey", json.Str("v\\al\n"))])))
+}

@@ -1,0 +1,17 @@
+use json
+
+struct Chain {
+    value: Int,
+    next: Option[Chain],
+}
+
+fn main(root: Root) {
+    let mut c = Chain { value: 0, next: None }
+    for i in 1..<600 {
+        c = Chain { value: i, next: Some(c) }
+    }
+    let v = json.to_value(c)
+    root.stdout.print("{json.stringify(v) == json.encode(c)}")
+    let back: Result[Chain, Str] = json.from_value(v)
+    root.stdout.print("{back.map(|b| b.value)}")
+}

@@ -1,0 +1,6 @@
+fn f(xs: List[Int]) -> Option[Int] {
+    let x = xs.first()? "empty"
+    Some(x)
+}
+
+fn main() {}

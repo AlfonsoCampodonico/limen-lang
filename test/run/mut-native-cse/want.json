@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "mut-native-cse.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "6\n",
+  "stderr": "",
+  "exit": 0
+}

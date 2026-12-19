@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "simd-load-bytes-range.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: 16 bytes at offset 0 are out of range for bytes of length 10\n",
+  "exit": 1
+}

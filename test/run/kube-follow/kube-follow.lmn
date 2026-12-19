@@ -1,0 +1,195 @@
+use kube
+use json
+
+// A fake Kubernetes API server for the kube tests, pasted in front of each
+// test program (it has no main of its own). It answers `n` requests, one per
+// connection, from a table of routes, and returns a line for each request it
+// saw: the method, the path, the headers the client is expected to send and
+// the body.
+use http
+
+// An answer: to the first route whose method matches and whose path the
+// request's path starts with. A route with `uses` above 0 is used up after
+// that many requests.
+struct Route {
+    method: Str,
+    path: Str,
+    status: Int,
+    body: Str,
+    uses: Int,
+}
+
+fn route(method: Str, path: Str, status: Int, body: Str) -> Route {
+    Route { method, path, status, body, uses: 0 }
+}
+
+// The Status object the API server answers an error with.
+fn status_body(code: Int, reason: Str, message: Str) -> Str {
+    "\{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"{message}\",\"reason\":\"{reason}\",\"code\":{code}}"
+}
+
+fn seen(r: http.Request) -> Str {
+    let h = |name: Str| r.header(name) ?? "-"
+    "{r.method} {r.path} auth={h("Authorization")} accept={h("Accept")} type={h("Content-Type")} body={r.body}"
+}
+
+// Answer `n` requests on `l`. `before(i)` runs before the i-th answer (from
+// 0), so a test can change something the client will read next.
+fn fake(l: Listener, n: Int, routes: List[Route], before: fn(Int) -> ()) -> Str {
+    let mut table = routes
+    let mut log: List[Str] = []
+    let mut i = 0
+    while i < n {
+        match l.accept() {
+            Ok(c) => {
+                match http.read_request(c) {
+                    Ok(r) => {
+                        log.push(seen(r))
+                        before(i)
+                        let mut answer = http.json(404, status_body(404, "NotFound", "no route for {r.method} {r.path}"))
+                        let mut found = false
+                        let mut next: List[Route] = []
+                        for t in table {
+                            if !found && t.method == r.method && r.path.starts_with(t.path) {
+                                answer = http.json(t.status, t.body)
+                                found = true
+                                if t.uses != 1 {
+                                    next.push(if t.uses > 1 { { t with uses: t.uses - 1 } } else { t })
+                                }
+                            } else {
+                                next.push(t)
+                            }
+                        }
+                        table = next
+                        let _ = http.write_response(c, answer)
+                    },
+                    Err(e) => log.push("bad request: {e}"),
+                }
+                c.close()
+            },
+            Err(e) => log.push("accept: {e}"),
+        }
+        i = i + 1
+    }
+    log.join("\n")
+}
+
+fn none(_: Int) {}
+
+// The service account directory, as the kubelet mounts it, under sa/.
+fn account(fs: Fs, token: Str) -> Result[Fs, IoError] {
+    if !fs.is_dir("sa") {
+        fs.make_dir("sa")?
+    }
+    fs.write("sa/token", token + "\n")?
+    fs.write("sa/namespace", "limen-test\n")?
+    fs.write("sa/ca.crt", fs.read("ca.pem")?)?
+    Ok(fs.under("sa").read_only())
+}
+
+// The kubelet rotating the token: write it again until its modified time has moved on.
+fn rotate(fs: Fs, clock: Clock, token: Str) -> Result[(), IoError] {
+    rotate_at(fs, clock, "sa/token", token)
+}
+
+fn rotate_at(fs: Fs, clock: Clock, file: Str, token: Str) -> Result[(), IoError] {
+    let before = (fs.info(file)?).modified_ms
+    fs.write(file, token + "\n")?
+    while (fs.info(file)?).modified_ms <= before {
+        clock.sleep(5)
+        fs.write(file, token + "\n")?
+    }
+    Ok(())
+}
+
+fn show(r: Result[(Int, json.Value), IoError]) -> Str {
+    match r {
+        Ok((code, v)) => "{code} {json.stringify(v)}",
+        Err(e) => "{e}",
+    }
+}
+
+fn value(text: Str) -> json.Value {
+    json.parse(text) ?? json.Null
+}
+
+fn port(env: Env) -> Str {
+    env.get("KUBERNETES_SERVICE_PORT") ?? "0"
+}
+
+fn tls_on(root: Root) -> Result[Listener, IoError] {
+    root.listen.on_tls("127.0.0.1:{port(root.env)}", root.fs.read("server.pem")?, root.fs.read("server-key.pem")?)
+}
+
+fn pod(name: Str, version: Str) -> Str {
+    "\{\"kind\":\"Pod\",\"metadata\":\{\"name\":\"{name}\",\"resourceVersion\":\"{version}\"}}"
+}
+
+fn event(kind: Str, name: Str, version: Str) -> Str {
+    "\{\"type\":\"{kind}\",\"object\":{pod(name, version)}}"
+}
+
+fn page(names: List[Str], version: Str, token: Str) -> Str {
+    "\{\"kind\":\"PodList\",\"metadata\":\{\"resourceVersion\":\"{version}\",\"continue\":\"{token}\"},\"items\":[{names.map(|n| pod(n, "1")).join(",")}]}"
+}
+
+fn name_of(o: json.Value) -> Str {
+    o.get("metadata").flat_map(|m| m.get("name")).flat_map(|n| n.as_str()) ?? "?"
+}
+
+fn told(change: kube.Change) -> Str {
+    match change {
+        kube.Listed(items) => "Listed {items.map(name_of)}",
+        kube.Added(o) => "Added {name_of(o)}",
+        kube.Modified(o) => "Modified {name_of(o)}",
+        kube.Deleted(o) => "Deleted {name_of(o)}",
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let k = kube.proxy(root.net, "http://127.0.0.1:{l.port()}")
+    let once = |path: Str, status: Int, body: Str| { route("GET", path, status, body) with uses: 1 }
+    let watch = "/p?labelSelector=x&watch=1&resourceVersion="
+    let got = group g {
+        g.go(|| fake(l, 12, [
+            once("/p?labelSelector=x&limit=2&continue=t1", 200, page(["c"], "10", "")),
+            once("/p?labelSelector=x&limit=2", 200, page(["a", "b"], "10", "t1")),
+            once("/p?labelSelector=x&limit=2", 200, page(["x"], "20", "")),
+            once(watch + "10&", 200, [event("ADDED", "d", "11"), "\{\"type\":\"BOOKMARK\",\"object\":\{\"kind\":\"Pod\",\"metadata\":\{\"resourceVersion\":\"13\"}}}"].join("\n") + "\n"),
+            once(watch + "13&", 200, "\{\"type\":\"ERROR\",\"object\":{status_body(410, "Expired", "too old")}}\n"),
+            once(watch + "20&", 500, status_body(500, "InternalError", "etcd is down")),
+            once(watch + "20&", 200, [event("MODIFIED", "x", "21"), event("DELETED", "y", "22"), event("ADDED", "z", "23")].join("\n") + "\n"),
+            once("/q?limit=1&continue=t", 410, status_body(410, "Expired", "the continue token is too old")),
+            once("/q?limit=1&continue=t", 200, page(["q2"], "5", "")),
+            route("GET", "/q?limit=1", 200, page(["q1"], "5", "t")),
+            route("GET", "/r", 403, status_body(403, "Forbidden", "pods is forbidden")),
+        ], none))
+        g.go(|| {
+            let mut k = k
+            let seen = shared([])
+            let mut c = kube.cursor("/p?labelSelector=x", page: 2)
+            let f = |change: kube.Change| {
+                let _ = seen.update(|xs| xs + [told(change)])
+                match change {
+                    kube.Deleted(_) => false,
+                    _ => true,
+                }
+            }
+            let first = k.follow(mut c, f)
+            let at = c.version()
+            let second = k.follow(mut c, f)
+            let r = [
+                "first: {first} at {at}",
+                "second: {second} at {c.version()}",
+            ] + seen.get() + [
+                show(k.list_all("/q", page: 1)),
+                show(k.list_all("/r")),
+            ]
+            l.close()
+            r.join("\n")
+        })
+    }
+    root.stdout.print(got.join("\n"))
+    Ok(())
+}

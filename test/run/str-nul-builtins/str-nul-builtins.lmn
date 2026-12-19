@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let z = bytes([0]).to_str()
+    out.print("{("1" + z).parse_int()} {z.trim().len()} {("a" + z + "b").split(z)} {(z + "x" + z).chars().len()} {(" 7" + z).trim().len()}")
+}

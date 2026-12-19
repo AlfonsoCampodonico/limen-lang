@@ -1,0 +1,11 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let inc = |x: Int| x + 1
+    let shout = |x: Int| {
+        out.print("saw {x}")
+        x
+    }
+    let a = [1, 2, 3].map(|x| inc(x)).filter(|x| x > 2).map(|x| inc(x) * 10)
+    let b = [1, 2].map(|x| shout(x)).map(|x| x * 10)
+    out.print("{a} {b}")
+}

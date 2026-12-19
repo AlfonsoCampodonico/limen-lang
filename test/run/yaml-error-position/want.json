@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-error-position.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "error: line 1, column 4: this flow sequence is never closed\nerror: line 2, column 6: line 4 is not indented enough to be inside the flow sequence that opens here\nerror: line 2, column 8: line 3 is not indented enough to be inside the flow sequence that opens here\nerror: line 1, column 4: this quoted scalar is never closed\n",
+  "stderr": "",
+  "exit": 0
+}

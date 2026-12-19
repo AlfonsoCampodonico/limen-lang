@@ -1,0 +1,66 @@
+use grpc
+use http
+use http2
+use trace
+
+fn show(out: Stdout, tr: trace.Tracer) {
+    for d in tr.take() {
+        let attrs = d.attributes.filter(|a| a.key != "url.full").map(|a| "{a.key}={a.value.show()}").join(" ")
+        out.print("{tr.service()} {d.kind} {d.name} t={d.trace_id.slice(28, 32)} s={d.span_id.slice(12, 16)} p={d.parent_id} remote={d.remote_parent} {d.status} [{attrs}] events={d.events.map(|e| e.name)}")
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let back = trace.testing(root.clock, "back")
+    let front = trace.testing(root.clock, "front")
+    // http
+    let l = root.listen.on("127.0.0.1:0")?
+    let port = l.port()
+    let api = back.routes([
+        trace.on("GET /stock/:item", |r, p, span| {
+            span.set("item", p.get("item") ?? "")
+            http.text(200, "3")
+        }),
+    ]) + back.instrument([http.on("GET /boom", |r, p| panic("boom")), http.on("GET /teapot", |r, p| http.text(503, "no"))])
+    let gl = root.listen.on("127.0.0.1:0")?
+    let gport = gl.port()
+    let methods = [back.unary("/shop.Stock/Count", |req, md, span| {
+        span.set("n", req.len().to_str())
+        if req.len() == 0 { Err(grpc.fail(grpc.NotFound, "no item")) } else { Ok(req) }
+    })]
+    let net = root.net
+    let _ = group g {
+        g.go(|| {
+            let _ = http.serve_forever(l, |r| http.route(r, api))
+        })
+        g.go(|| {
+            let _ = grpc.serve_forever(http2.server(root.clock), gl, methods)
+        })
+        g.go(|| {
+            let s = front.start_as(trace.Server, "GET /buy")
+            let base = "http://127.0.0.1:{port}"
+            match s.request(net, "GET", base + "/stock/apple") {
+                Ok(r) => out.print("stock {r.status} {r.body}"),
+                Err(e) => out.print("stock {e}"),
+            }
+            let _ = s.request(net, "GET", base + "/boom")
+            let _ = s.request(net, "GET", base + "/teapot")
+            match grpc.connect_plain(net, "127.0.0.1:{gport}") {
+                Ok(c) => {
+                    out.print("grpc {s.call_bytes(c, "/shop.Stock/Count", "ab".to_bytes())}")
+                    out.print("grpc {s.call_bytes(c, "/shop.Stock/Count", bytes([]))}")
+                    c.close()
+                },
+                Err(e) => out.print("grpc connect {e}"),
+            }
+            s.end()
+            l.close()
+            gl.close()
+        })
+    }
+    show(out, back)
+    show(out, front)
+
+    Ok(())
+}

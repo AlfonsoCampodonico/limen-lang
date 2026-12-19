@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let xs = [1].map(|x| x)
+    xs.each { |mut x| x }
+}

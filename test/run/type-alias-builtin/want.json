@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "type-alias-builtin.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0106"]
+}

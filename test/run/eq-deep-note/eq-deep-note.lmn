@@ -1,0 +1,4 @@
+fn main() {
+    let a = atomic(1)
+    let x = [a] == [a]
+}

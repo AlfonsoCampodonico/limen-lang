@@ -1,0 +1,49 @@
+fn count(xs: List[Int], v: Int) -> Int {
+    let mut n = 0
+    for x in xs {
+        if x == v {
+            n = n + 1
+        }
+    }
+    n
+}
+
+fn tag(s: Str) -> Str {
+    "<{s}>"
+}
+
+fn guarded(out: Stdout, n: Int) -> Int {
+    defer out.print("guarded done")
+    let mut t = 0
+    for i in 0..<n {
+        t = t + count([1, 1, 2], 1)
+    }
+    t
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut xs = [1, 2, 1]
+    let a = count(xs, 1)
+    let b = count(xs, 1)
+    xs.push(1)
+    let c = count(xs, 1)
+    let mut v = 2
+    let d = count(xs, v)
+    v = 1
+    let e = count(xs, v)
+    out.print("{a} {b} {c} {d} {e}")
+    let mut s = tag("x")
+    let s2 = tag("x")
+    s = s + "!"
+    out.print("{s} {s2} {tag("x")}")
+    if a > 1 {
+        out.print("{count(xs, 1)} {count(xs, 1)}")
+    }
+    let mut w = 0
+    while w < 3 {
+        w = w + count(xs, 1) - count(xs, 1) + 1
+        xs.push(1)
+    }
+    out.print("w {w} {count(xs, 1)} {guarded(out, 3)}")
+}

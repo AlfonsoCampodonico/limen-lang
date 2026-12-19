@@ -1,0 +1,6 @@
+struct P { x: Int }
+@deprecated("use y")
+pub fn x2(self: P) -> Int {
+    self.x
+}
+fn main() {}

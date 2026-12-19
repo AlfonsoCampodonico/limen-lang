@@ -1,0 +1,11 @@
+enum E { A, B, C }
+fn f(e: E, b: Bool) -> Int {
+    let x = match e {
+        A | B => 1,
+        C => 2,
+    }
+    match b {
+        true | false => x,
+    }
+}
+fn main() {}

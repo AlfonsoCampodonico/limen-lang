@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "socket-one-at-a-time.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "Failed(\"another task is already reading this connection\") / read 2\nFailed(\"another task is already accepting on this listener\") / accepted\nFailed(\"another task is already writing this connection\") / wrote; peer got 4194304\n",
+  "stderr": "",
+  "exit": 0
+}

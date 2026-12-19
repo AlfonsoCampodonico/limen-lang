@@ -1,0 +1,55 @@
+use http
+use metrics
+
+fn req(method: Str, path: Str) -> http.Request {
+    http.new_request(method, path)
+}
+
+// The lines that do not depend on how long a handler took.
+fn steady(text: Str) -> Str {
+    text.lines().filter(|l| !l.contains("_bucket") && !l.contains("_sum")).join("\n")
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let reg = metrics.registry()
+    let in_flight: Chan[Str] = channel(1)
+    let routes = reg.instrument(root.clock, [
+        http.on("GET /todos", |r, p| http.text(200, "list")),
+        http.on("POST /todos", |r, p| http.text(201, "made")),
+        http.on("GET /todos/:id", |r, p| match p.int("id") {
+            Some(id) => http.text(200, "todo {id}"),
+            None => http.text(404, "no such todo"),
+        }),
+        http.on("GET /boom", |r, p| panic("boom")),
+        http.on("GET /busy", |r, p| {
+            // the metrics as a request sees them while it is being answered
+            in_flight.send(reg.render().lines().find(|l| l.starts_with("http_requests_in_flight")) ?? "")
+            http.text(200, "")
+        }),
+        http.on("/any/*rest", |r, p| http.text(204, "")),
+    ]) + [reg.route(), reg.route("/internal/metrics")]
+    for (method, path) in [
+        ("GET", "/todos"),
+        ("GET", "/todos?done=1"),
+        ("HEAD", "/todos"),
+        ("POST", "/todos"),
+        ("GET", "/todos/1"),
+        ("GET", "/todos/2"),
+        ("GET", "/todos/x"),
+        ("GET", "/busy"),
+        ("BREW", "/any/pot"),
+        ("PROPFIND", "/any/a/b"),
+        ("DELETE", "/any"),
+        ("GET", "/nothing/here"),
+        ("PUT", "/todos"),
+    ] {
+        out.print("{method} {path} -> {http.route(req(method, path), routes).status}")
+    }
+    out.print("GET /boom -> {catch(|| http.route(req("GET", "/boom"), routes).status)}")
+    out.print(in_flight.recv() ?? "")
+    let scraped = http.route(req("GET", "/metrics"), routes)
+    out.print("{scraped.status} {scraped.header("content-type")} {scraped.body == reg.render()} {http.route(req("GET", "/internal/metrics"), routes).body == scraped.body} {http.route(req("POST", "/metrics"), routes).status}")
+    out.print(steady(scraped.body))
+    out.print("{catch(|| { reg.instrument(root.clock, []) ; })}")
+}

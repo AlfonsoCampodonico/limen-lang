@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "modules-nested.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["a", "b"],
+  "stdout": "3\n",
+  "stderr": "",
+  "exit": 0
+}

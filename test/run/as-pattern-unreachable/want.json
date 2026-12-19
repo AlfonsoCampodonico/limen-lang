@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "as-pattern-unreachable.lmn",
+  "grants": [],
+  "args": [],
+  "code": "W0002",
+  "says": "can never match"
+}

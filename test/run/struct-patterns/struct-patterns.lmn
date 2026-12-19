@@ -1,0 +1,41 @@
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+struct Line {
+    from: Point,
+    to: Point,
+}
+
+fn describe(p: Point) -> Str {
+    match p {
+        Point { x: 0, y: 0 } => "origin",
+        Point { x: 0, .. } => "on the y axis",
+        Point { x, y: 0 } => "on the x axis at {x}",
+        Point { x: px, y } => "at {px}, {y}",
+    }
+}
+
+fn line(o: Option[Line]) -> Str {
+    match o {
+        Some(Line { from: Point { x: 0, .. } as start, to }) => "from the y axis at {start.y} to {to.x}",
+        Some(Line { from, .. } as l) if from == l.to => "a point",
+        Some(_) as s => "{s.is_some()}",
+        None => "none",
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    for p in [Point { x: 0, y: 0 }, Point { x: 0, y: 3 }, Point { x: 4, y: 0 }, Point { x: 1, y: 2 }] {
+        out.print(describe(p))
+    }
+    let a = Point { x: 0, y: 5 }
+    let b = Point { x: 7, y: 1 }
+    out.print("{line(Some(Line { from: a, to: b }))} {line(Some(Line { from: b, to: b }))} {line(Some(Line { from: b, to: a }))} {line(None)}")
+    match [1, 2, 3] {
+        [first, ..] as all => out.print("{first} of {all.len()}"),
+        [] => out.print("empty"),
+    }
+}

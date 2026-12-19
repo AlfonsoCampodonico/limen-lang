@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "derive-shape-mutual.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Dir(name: Str, files: List[File<Plain[Str] | Sub[^Dir]>])\nFile<Plain[Str] | Sub[Dir(name: Str, files: List[^File])]>\ntrue true\n",
+  "stderr": "",
+  "exit": 0
+}

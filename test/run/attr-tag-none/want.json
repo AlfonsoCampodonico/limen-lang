@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "attr-tag-none.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0128",
+  "says": "`@tag` takes one or more strings"
+}

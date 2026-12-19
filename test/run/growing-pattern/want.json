@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "growing-pattern.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["queue"],
+  "codes": ["E0206"]
+}

@@ -1,0 +1,6 @@
+fn f[K, V](k: K, v: V) -> Map[K, V] {
+    map([(k, v)])
+}
+
+fn main() {
+}

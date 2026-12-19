@@ -1,0 +1,5 @@
+@derive(shape)
+struct A {
+    f: fn(Int) -> Int,
+}
+fn main() {}

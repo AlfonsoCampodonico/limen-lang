@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "raw-string-open.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0002",
+  "says": "unterminated raw string; end it with a backtick"
+}

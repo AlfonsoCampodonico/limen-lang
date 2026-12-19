@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "field-key-dup.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0124"]
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-decimal-convert.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "{\"id\":7,\"total\":\"12345678901234567890.123456789\",\"units\":\"-1606938044258990275541962092341162602522202993782792835301376\",\"lines\":[\"0.1\",\"-19.99\",\"1000\"]}\ntrue\nOk(\"1.5 Some(\\\"0\\\") 12 [\\\"100\\\"]\")\nSome(\"`total`: expected a string, found a number\")\nSome(\"`total`: expected a decimal number as text, such as \\\"19.99\\\"\")\nSome(\"`units`: expected an integer as text, such as \\\"-12345678901234567890\\\"\")\nSome(\"`units`: expected a string, found a number\")\nSome(\"`lines[1]`: expected a decimal number as text, such as \\\"19.99\\\"\")\nSome(\"`total` is missing\")\nOk(\"-0.5\") Ok(true) [\"2.5\",\"0\"] Str(\"1606938044258990275541962092341162602522202993782792835301376\")\nid: 7\ntotal: \"12345678901234567890.123456789\"\nunits: \"-1606938044258990275541962092341162602522202993782792835301376\"\nlines:\n  - \"0.1\"\n  - \"-19.99\"\n  - \"1000\"\n\ntrue Some(\"`total`: expected a string, found a float\")\nOk(\"id = 7\\ntotal = \\\"12345678901234567890.123456789\\\"\\nunits = \\\"-1606938044258990275541962092341162602522202993782792835301376\\\"\\nlines = [\\\"0.1\\\", \\\"-19.99\\\", \\\"1000\\\"]\\n\")\ntrue Some(\"`total`: expected a string, found a float\")\ntrue [Int(1), Text(\"1000000000000000000000.01\"), Text(\"1606938044258990275541962092341162602522202993782792835301376\"), Text(\"500\")]\nSome(Failed(\"sql: column `balance` for `Account.balance`: expected a decimal number as text, such as \\\"19.99\\\"\"))\nSome(Failed(\"sql: column `atoms` for `Account.atoms`: expected an integer as text, such as \\\"-12345678901234567890\\\"\"))\n999999999999999999999.96\n",
+  "stderr": "",
+  "exit": 0
+}

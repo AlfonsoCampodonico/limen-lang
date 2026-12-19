@@ -1,0 +1,10 @@
+fn f[N](v: Simd[Int, N]) -> Simd[Int, N] {
+    v
+}
+
+fn g[M](v: Simd[Int8, M], w: Simd[Int16, M]) -> Int {
+    f(w.to_int()).sum()
+}
+
+fn main(root: Root) {
+}

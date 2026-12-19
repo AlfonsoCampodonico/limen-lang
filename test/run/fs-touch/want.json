@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fs-touch.lmn",
+  "grants": ["fs=@FIXTURE@"],
+  "args": [],
+  "stdout": "Ok(()) Ok(\"\") Ok(true)\nOk(()) true Ok(\"old\") Ok(())\nOk(()) true Ok(\"t.txt\")\nErr(Denied(\"fs: path resolves outside the granted directory\")) 1000000000000\nErr(Denied(\"fs: path escapes the granted directory\")) Err(Failed(\"fs: directory of `nodir/x` does not exist\")) Ok(())\n",
+  "stderr": "",
+  "exit": 0
+}

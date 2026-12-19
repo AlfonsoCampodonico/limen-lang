@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "convert-to-itself.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0129",
+  "says": "`Id` is converted to another type, and `e` gives `Id` itself"
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "http-serve-until.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "idle 200 open hi /idle\nthen []\nnew true\nlate 200 close hi /late\nhalf 200 close hi /half\nquiet []\nslow 200 close hi /slow\nserved Ok(())\n[\"Ok(()) Some(())\", \"[]\"]\n[\"Ok(())\", \"3|bye|0||\"]\ntrue\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,5 @@
+use bigint
+
+fn main(root: Root) {
+    root.stdout.print(bigint.from_int(7).pow(-1).to_str())
+}

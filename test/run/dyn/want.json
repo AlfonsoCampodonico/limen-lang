@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "dyn.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "3 5 triangle square\ncircle,square,triangle,circle,square\n41.0\ndemo: 5 Square { s: 2.0 }\n2.25 Square { s: 1.5 }\n[4.0, 2.0, 2.25] abcd\n",
+  "stderr": "",
+  "exit": 0
+}

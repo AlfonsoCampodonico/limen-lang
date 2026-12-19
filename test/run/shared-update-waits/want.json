@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "shared-update-waits.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0312", "E0312", "E0312", "E0312"]
+}

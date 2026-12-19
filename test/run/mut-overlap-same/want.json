@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "mut-overlap-same.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0214",
+  "says": "this `mut` argument overlaps another one of the same call"
+}

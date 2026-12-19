@@ -1,0 +1,8 @@
+{
+  "kind": "errs",
+  "file": "deprecated-own-file-silent.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["lib"],
+  "codes": []
+}

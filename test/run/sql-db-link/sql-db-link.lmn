@@ -1,0 +1,5 @@
+use sql
+
+fn main(root: Root) {
+    root.stdout.print("{sql.open(root.fs, "link.db")}")
+}

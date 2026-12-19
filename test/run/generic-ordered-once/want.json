@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "generic-ordered-once.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0111"]
+}

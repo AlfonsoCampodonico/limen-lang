@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-regex-stray-bytes.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Some(true) false\ntrue Ok(true)\n",
+  "stderr": "",
+  "exit": 0
+}

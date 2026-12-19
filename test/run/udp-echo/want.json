@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "udp-echo.lmn",
+  "grants": ["net=127.0.0.1/udp", "net=[::1]/udp", "listen=127.0.0.1/udp", "listen=[::1]/udp"],
+  "args": [],
+  "stdout": "6 answered; 0=0 1=1 1400=1400 9217=9217 65507=65507 true Failed(\"timed out after 30 ms\") 5=5 Failed(\"socket is closed\") Failed(\"socket is closed\")\n6 answered; 0=0 1=1 1400=1400 9217=9217 65507=65507 true Failed(\"timed out after 30 ms\") 5=5 Failed(\"socket is closed\") Failed(\"socket is closed\")\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "group-empty-and-results.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "0 [\"xx\", \"yy\"] [Some([1]), None]\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "limen-virtual-not-clock.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0003"]
+}

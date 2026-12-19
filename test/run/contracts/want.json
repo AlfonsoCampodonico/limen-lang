@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "contracts.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "3 0\nErr(\"requires failed: lo <= hi (lo = 5, hi = 3)\")\nErr(\"ensures failed: result > x (result = 2, x = 2)\")\nErr(\"requires failed: lo <= hi (lo = 2, hi = 1)\")\n",
+  "stderr": "",
+  "exit": 0
+}

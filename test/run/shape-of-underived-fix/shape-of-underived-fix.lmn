@@ -1,0 +1,9 @@
+use shape
+
+struct Plain {
+    n: Int,
+}
+
+fn main(root: Root) {
+    let s: shape.Of[Plain] = shape.of()
+}

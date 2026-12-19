@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "http-server-limits.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "served 1\nOk(\"HTTP/1.1 408 | HTTP/1.1 408 | true true | 0\")\ntrue\n",
+  "stderr": "",
+  "exit": 0
+}

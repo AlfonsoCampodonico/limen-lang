@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "every-closure-untyped.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "`a` is passed as `mut` here, so the closure declares it with its type: `mut a: Acc`"
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "conn-within.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "Err(Failed(\"timed out after 100 ms\")) true Ok(\"hello\")\nOk(())\n",
+  "stderr": "",
+  "exit": 0
+}

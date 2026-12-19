@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "exec-args.lmn",
+  "grants": ["exec=git status|log", "exec=echo hi|-n", "exec=sh"],
+  "args": [],
+  "stdout": "config: Denied(\"exec: `git` is not granted with these arguments\")\n-c: Denied(\"exec: `git` is not granted with these arguments\")\nupload-pack: Denied(\"exec: `git` is not granted with these arguments\")\nbare: Denied(\"exec: `git` is not granted with these arguments\")\nstatusx: Denied(\"exec: `git` is not granted with these arguments\")\nhi: 0 hi there\n-n: 0 x\nbye: Denied(\"exec: `echo` is not granted with these arguments\")\nonly: Denied(\"exec: `git` is not granted with these arguments\")\nargs hi there: 0 hi there you\nargs hi: Denied(\"exec: `echo` is not granted with these arguments\")\nargs bye: Denied(\"exec: `echo` is not granted with these arguments\")\nargs -n: Denied(\"exec: `echo` is not granted with these arguments\")\nargs other: Denied(\"exec: `ls` is not granted\")\nargs star: Denied(\"exec: `echo` is not granted\")\nsh -c: 0 ok\nsh -e: Denied(\"exec: `sh` is not granted with these arguments\")\n",
+  "stderr": "",
+  "exit": 0
+}

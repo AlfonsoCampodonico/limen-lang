@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "numbers.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "-3 -1 0.5 0.333333333333333 2 3 15.0 0.3\n",
+  "stderr": "",
+  "exit": 0
+}

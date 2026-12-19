@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "attr-tag-interp.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0128",
+  "says": "a tag must be a plain string"
+}

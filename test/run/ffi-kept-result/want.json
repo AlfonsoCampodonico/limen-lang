@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "ffi-kept-result.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0330"]
+}

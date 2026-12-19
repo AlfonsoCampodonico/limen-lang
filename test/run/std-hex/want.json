@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-hex.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "01abff 01ABFF 6869 \nOk(bytes([1, 171, 255])) Ok(\"hi\") true true 512\nErr(\"hex: an odd number of digits (3)\")\nErr(\"hex: not a hex digit at byte 0\")\nErr(\"hex: not a hex digit at byte 1\")\nErr(\"hex: not a hex digit at byte 0\")\n",
+  "stderr": "",
+  "exit": 0
+}

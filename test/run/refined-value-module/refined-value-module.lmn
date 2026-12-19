@@ -1,0 +1,6 @@
+use net
+
+fn main(root: Root) {
+    let check = net.Port.from
+    root.stdout.print("{[80, 0].map(check)}")
+}

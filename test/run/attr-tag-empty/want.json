@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "attr-tag-empty.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0128",
+  "says": "a tag cannot be empty"
+}
