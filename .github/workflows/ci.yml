@@ -1,6 +1,8 @@
 # Build and test Limen on real machines: x86-64 and arm64 Linux, and macOS
-# on Apple silicon. The same checks as before any change (see
-# ROADMAP.md), plus short fuzz runs of the HTTP server and JSON.
+# on Apple silicon. limen is built from the C seed with nothing but a C
+# compiler (bootstrap/build.sh), then tested with what it shows: the
+# program tests, the tools over stdio, the grammar, and short fuzz runs.
+# No OCaml.
 name: ci
 
 # A change to documents alone (Markdown other than SPEC.md, which `limen
@@ -14,6 +16,8 @@ on:
       - "SPEC.md"
       - "!docs/**"
       - "!LICENSE*"
+  # by hand, on any branch: every platform, as on main
+  workflow_dispatch:
   pull_request:
     paths:
       - "**"
@@ -25,10 +29,9 @@ on:
 # Platforms: a pull request runs on x86-64 Linux only, so a run takes one
 # machine per job and the queue keeps moving; every commit to main runs on
 # all three (x86-64 and arm64 Linux, macOS on Apple silicon), so a break on
-# one of the others shows on main's run. No Intel macOS: those runners are
-# being retired (see ROADMAP.md, 0.9). On macos-15 the tests use OCaml 5.5:
-# 5.3 dies at exit there ("Failed to reset signal stack (err 22)") after
-# every test has passed, and 5.5 is what development uses.
+# one of the others shows on main's run (and a run started by hand runs
+# them all too). No Intel macOS: those runners are being retired (see
+# ROADMAP.md, 0.9).
 #
 # A newer push to a pull request cancels its older run; every commit to
 # main gets a run of its own that nothing cancels.
@@ -37,41 +40,144 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # The test suites, the grammar and the fuzzers.
-  test:
+  # limen from the C seed (bootstrap/seed.txt) with only cc: the seed
+  # builds selfhost/, which must reproduce its own C (the fixed point). The
+  # seed and the last limen are cached; bootstrap/build.sh rebuilds only
+  # when selfhost/, the std or the runtime changed what limen emits.
+  build:
     strategy:
       fail-fast: false
-      # see Platforms, above
       matrix:
-        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-24.04","ocaml":"5.3"}]' || '[{"os":"ubuntu-24.04","ocaml":"5.3"},{"os":"ubuntu-24.04-arm","ocaml":"5.3"},{"os":"macos-15","ocaml":"5.5"}]') }}
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]') }}
     runs-on: ${{ matrix.os }}
-    # each step has its own limit, so a hang fails in minutes; this is the sum
-    timeout-minutes: 120
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            _build/seed
+            _build/limen
+            _build/limen.c
+          key: bootstrap-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: bootstrap-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Build limen from the seed
+        run: sh bootstrap/build.sh
+
+      - uses: actions/cache/save@v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: |
+            _build/seed
+            _build/limen
+            _build/limen.c
+          key: bootstrap-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: limen-${{ runner.os }}-${{ runner.arch }}
+          path: _build/limen
+          retention-days: 7
+
+  # The program tests (test/run, exported from the old suite, and test/cli,
+  # the commands' own): every program built under AddressSanitizer and
+  # UBSan (the concurrent ones under ThreadSanitizer too) and run through
+  # `limen eval` where it can; split three ways.
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]') }}
+        shard: [1, 2, 3]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
       - uses: ./.github/actions/setup
         with:
-          ocaml: ${{ matrix.ocaml }}
+          cache: test${{ matrix.shard }}
 
-      # the compiler's suite (test/test_limen.ml) and the other runtest
-      # checks (limen lsp and mcp over stdio, the grammar on the examples):
-      # the suite runs once, here, and writes every program it parses for
-      # the grammar suite below (LIMEN_DUMP_DIR)
-      - name: Runtest
-        timeout-minutes: 60
+      - name: Program tests
+        run: python3 test/run.py --limen _build/limen --asan --tsan --shard ${{ matrix.shard }}/3
+
+      - name: Keep what this run used
+        if: github.ref == 'refs/heads/main' && !cancelled()
         run: |
-          echo "GRAMMAR_DUMP=$RUNNER_TEMP/grammar-dump" >> "$GITHUB_ENV"
-          LIMEN_DUMP_DIR="$RUNNER_TEMP/grammar-dump" opam exec -- dune build --root . @runtest
+          find "$LIMEN_CACHE/test-native" -type f ! -newer "$HOME/.limen-cache-start" -delete 2>/dev/null || true
+          du -sh "$LIMEN_CACHE"
+
+      - uses: actions/cache/save@v4
+        if: github.ref == 'refs/heads/main' && !cancelled()
+        with:
+          path: ~/.limen-cache
+          key: limen-${{ runner.os }}-${{ runner.arch }}-test${{ matrix.shard }}-${{ github.run_id }}
+
+  # The tools over stdio (limen lsp, limen mcp), the sandbox, packages, and
+  # the grammar against every test program.
+  tools:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup
+        with:
+          cache: tools
+
+      - name: limen lsp
+        timeout-minutes: 15
+        run: |
+          L=$PWD/_build/limen
+          python3 test/lsp_stdio.py $L --limen
+          python3 test/lsp_cases.py $L
+          python3 test/lsp_rename.py $L
+
+      - name: limen mcp
+        timeout-minutes: 10
+        working-directory: test
+        run: |
+          python3 mcp_stdio.py $PWD/../_build/limen
+          python3 mcp_timeout.py $PWD/../_build/limen
+
+      - name: Sandbox and packages
+        timeout-minutes: 10
+        run: |
+          python3 test/sandbox.py _build/limen
+          python3 test/packages.py _build/limen
 
       - name: Grammar suite
-        timeout-minutes: 25
-        run: opam exec -- bash grammar/check-suite.sh "$GRAMMAR_DUMP"
+        timeout-minutes: 15
+        run: sh grammar/check-suite.sh
+
+  # Short fuzz runs: JSON, the HTTP server, the readers of outside data.
+  fuzz:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup
+        with:
+          cache: fuzz
 
       - name: Fuzz JSON and the HTTP server
         timeout-minutes: 15
         run: |
-          L=./_build/default/bin/main.exe
+          L=_build/limen
           $L build fuzz/json.lmn -o fj
           ./fj --seed ${{ github.run_number }} -- 300000 | tee fj.log
           grep -q ", 0 problems" fj.log
@@ -79,10 +185,10 @@ jobs:
           ./fh --grant listen=127.0.0.1:0 --grant net=127.0.0.1 --seed ${{ github.run_number }} -- 10000 | tee fh.log
           grep -q ", 0 problems" fh.log
 
-      - name: Fuzz the front end and the readers of outside data
-        timeout-minutes: 20
+      - name: Fuzz the readers of outside data
+        timeout-minutes: 15
         run: |
-          L=./_build/default/bin/main.exe
+          L=_build/limen
           $L build fuzz/formats.lmn -o ff
           ./ff --seed ${{ github.run_number }} -- 200000 | tee ff.log
           grep -q ", 0 problems" ff.log
@@ -98,76 +204,16 @@ jobs:
           $L build fuzz/ws/frames.lmn -o fw
           ./fw --grant listen=127.0.0.1:0 --grant net=127.0.0.1 --seed ${{ github.run_number }} -- 2000 | tee fw.log
           grep -q ", 0 problems" fw.log
-          $L build selfhost/limen.lmn -o tsc
-          ./_build/default/fuzz/front/fuzz_front.exe --seed ${{ github.run_number }} --count 2000 --selfhost $PWD/tsc --exact $PWD/$L \
-            examples selfhost/tests fuzz src/std bench | tee fz.log
-          grep -q ", 0 problems" fz.log
-
-      - name: Keep what this run used
-        if: github.ref == 'refs/heads/main' && !cancelled()
-        run: |
-          find "$LIMEN_CACHE/test-native" -type f ! -newer "$HOME/.limen-cache-start" -delete 2>/dev/null || true
-          du -sh "$LIMEN_CACHE"
 
       - uses: actions/cache/save@v4
         if: github.ref == 'refs/heads/main' && !cancelled()
         with:
           path: ~/.limen-cache
-          key: limen-${{ runner.os }}-${{ runner.arch }}-ocaml${{ matrix.ocaml }}-${{ github.run_id }}
+          key: limen-${{ runner.os }}-${{ runner.arch }}-fuzz-${{ github.run_id }}
 
   # Not run here: selfhost/check.sh (the Limen compiler against the OCaml
-  # one, on every file; run it by hand, about 30 minutes) and the bootstrap
-  # (from-c, below, checks the same fixed point on every platform).
-
-  # The compiler as one C file (dev/compiler-c.sh), as a release ships it:
-  # written once here, then built below on machines without OCaml.
-  compiler-c:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: ocaml/setup-ocaml@v3
-        with:
-          ocaml-compiler: "5.3"
-
-      - name: Dune
-        run: opam install -y dune
-
-      - name: Write the C
-        run: |
-          DUNE_ROOT=$PWD opam exec -- sh dev/compiler-c.sh c limen.c
-          gzip -9 -n limen.c
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: compiler-c
-          path: limen.c.gz
-          retention-days: 7
-
-  # Building Limen needs only a C compiler: the C from the test job, built
-  # with cc and nothing else into `limen`, must emit that same C from
-  # selfhost/ (the fixed point) and build and run a program.
-  from-c:
-    needs: compiler-c
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]') }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: compiler-c
-
-      - name: Build with only cc
-        run: sh dev/compiler-c.sh bin limen.c.gz limen
-
-      - name: Fixed point, check, build, run
-        run: sh dev/compiler-c.sh check limen limen.c.gz
+  # one) and fuzz/front (the front end against the OCaml one): both compare
+  # with the OCaml compiler, which is being retired.
 
   # The signed apt repository (dev/release/apt.sh), with a throwaway key and
   # made-up packages: published, pruned, signed, and read by apt itself,

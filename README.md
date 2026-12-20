@@ -150,7 +150,8 @@ dune exec ./test/test_limen.exe
 The tests run every program natively under AddressSanitizer (the concurrent
 ones under ThreadSanitizer too) and through `limen eval` where they can.
 `sh selfhost/check.sh` compares the two compilers at every stage,
-`sh selfhost/bootstrap.sh` builds the self-hosted compiler with itself, and
+`sh bootstrap/build.sh` builds the compiler from its C seed with only a C
+compiler (see [bootstrap/README.md](bootstrap/README.md)), and
 `dev/linux/run.sh` runs the whole suite in a Linux container. Releasing is
 described in [dev/release/README.md](dev/release/README.md).
 

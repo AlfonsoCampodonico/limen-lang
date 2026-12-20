@@ -45,7 +45,7 @@ refuses the program (tasks, C calls, capabilities the playground lacks).
 Natively, the leak check runs (LIMEN_LEAKCHECK=1) and must find nothing
 alive; --asan builds with AddressSanitizer and UBSan, as CI does.
 
-  python3 test/run.py [--limen PATH] [--asan] [--tsan] [-j N] [PREFIX...]
+  python3 test/run.py [--limen PATH] [--asan] [--tsan] [--shard K/N] [-j N] [PREFIX...]
 
 Until the OCaml suite is gone, test/run is written from it: after a change
 to test/test_limen.ml,
@@ -436,6 +436,7 @@ def main():
     ap.add_argument("--asan", action="store_true", help="build with AddressSanitizer and UBSan")
     ap.add_argument("--tsan", action="store_true", help="also run the ThreadSanitizer cases")
     ap.add_argument("--no-eval", action="store_true", help="skip limen eval")
+    ap.add_argument("--shard", help="K/N: only every Nth case, from the Kth (CI splits a run across machines)")
     ap.add_argument("-j", type=int, default=os.cpu_count() or 4)
     opts = ap.parse_args()
     opts.limen = os.path.abspath(opts.limen) if os.sep in opts.limen else opts.limen
@@ -449,6 +450,9 @@ def main():
     names = sorted(where)
     if opts.prefixes:
         names = [n for n in names if any(n.startswith(p) for p in opts.prefixes)]
+    if opts.shard:
+        k, n_ = (int(x) for x in opts.shard.split("/"))
+        names = names[k - 1 :: n_]
     skipped = [n for n in names if n.split("~")[0] in NEEDS_SETUP]
     names = [n for n in names if n not in skipped]
     tmp = tempfile.mkdtemp(prefix="limen-run-")
