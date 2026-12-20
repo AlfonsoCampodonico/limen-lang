@@ -29,6 +29,7 @@ use coverage
 use derive
 use deriving
 use diag
+use elf
 use disk
 use doc
 use eval
@@ -43,6 +44,7 @@ use lint
 use loader
 use lower
 use lsp
+use mc
 use mcp
 use native
 use own
@@ -1131,8 +1133,11 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         let t0 = phases.now(cx.tm)
         let nonce = "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}"
         let tmp = exe + ".units-" + nonce
-        let (units, program) = units_of(c, f.files, f.loaded, m.tests)
-        let objs = builder.unit_objects(units, program, |u, roots| Some(unit_c(c, f.files, m.tests && u == "", u, roots)), |requests| part_c(c, f.files, requests), tmp)
+        // LIMEN_BACKEND=native: the units' functions as machine code
+        // (selfhost/mc.lmn), Linux x86-64 only for now
+        let backend = if n.var("LIMEN_BACKEND") == "native" && native.host(exec) == "Linux x86_64" { "native" } else { "c" }
+        let (units, program) = units_of(c, f.files, f.loaded, m.tests, backend)
+        let objs = builder.unit_objects(units, program, |u, roots| Some(unit_c(c, f.files, m.tests && u == "", u, roots, backend == "native")), |requests| part_c(c, f.files, requests), tmp)
         gitdeps.remove_all(fs, cx.place.locate(tmp))
         let t0 = phases.mark(cx.tm, "units", t0)
         match objs {
@@ -1702,7 +1707,7 @@ fn unit_name(name: Str) -> Str {
 // program's interface, every file with the bodies of its functions without
 // type parameters left out (as interface_digest in src/native.ml), and the
 // other files the program read (embedded ones).
-fn units_of(c: typecheck.Checked, files: List[diag.Source], loaded: loader.Program, tests: Bool) -> (List[native.Unit], Str) {
+fn units_of(c: typecheck.Checked, files: List[diag.Source], loaded: loader.Program, tests: Bool, backend: Str) -> (List[native.Unit], Str) {
     let mut names: Map[Str, Bool] = map()
     if tests {
         names[""] = true
@@ -1754,7 +1759,7 @@ fn units_of(c: typecheck.Checked, files: List[diag.Source], loaded: loader.Progr
         Read(p, t) => [p + "\0" + (t ?? "")],
         _ => [],
     })
-    let context = hash.md5_hex(("limen unit 3\0" + identity.digest() + "\0" + parts.join("") + "\0" + read.join("\0") + "\0" + (if tests { "tests" } else { "" })).to_bytes())
+    let context = hash.md5_hex(("limen unit 3\0" + backend + "\0" + identity.digest() + "\0" + parts.join("") + "\0" + read.join("\0") + "\0" + (if tests { "tests" } else { "" })).to_bytes())
     // a library's unit: the standard library's, or a dependency's
     let lib = |u: Str| loaded.packages.any(|p| p.0 == u) || (own.get(u) ?? map()).keys().any(|k| k < files.len() && files[k].path.starts_with("<std>"))
     let units = names.keys().sort().map(|u| {
@@ -1768,7 +1773,7 @@ fn units_of(c: typecheck.Checked, files: List[diag.Source], loaded: loader.Progr
 // the other units' functions it calls declared, repeated pure calls
 // reused within it and ownership placed by the plain convention (every
 // parameter owned: borrowing is not known across units).
-fn unit_c(c: typecheck.Checked, files: List[diag.Source], tests: Bool, u: Str, roots: Option[List[Str]]) -> native.UnitC {
+fn unit_c(c: typecheck.Checked, files: List[diag.Source], tests: Bool, u: Str, roots: Option[List[Str]], machine: Bool) -> native.UnitC {
     let (prog, ro, uses) = lower.lower_unit(c.prelude, c.items, c.cx, c.state, tests, true, false, Some(u), roots)
     let mut exported: Map[Str, Bool] = map()
     for f in uses.externs {
@@ -1796,7 +1801,18 @@ fn unit_c(c: typecheck.Checked, files: List[diag.Source], tests: Bool, u: Str, r
     for r in uses.requests {
         requests[lower.encode_request(r)] = true
     }
-    native.UnitC { c: cgen.unit_program(ro, files, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: requests.keys().sort() }
+    if machine {
+        // the debug backend writes what it can; the rest is C beside it
+        let tag = "_" + hash.md5_hex(("unit\0" + u).to_bytes()).slice(0, 8)
+        let m = mc.unit(ro, files, prog.fns, exported, tag)
+        let mut beside = exported
+        for f in m.side + m.natives {
+            beside[f.fname] = true
+        }
+        let side = cgen.unit_program(ro, files, { prog with fns: m.side }, sources.runtime(), uses.externs + m.natives, beside)
+        return native.UnitC { c: side, calls: calls.keys().sort(), requests: requests.keys().sort(), obj: elf.write(elf.x86_64(), m.obj).to_str() }
+    }
+    native.UnitC { c: cgen.unit_program(ro, files, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: requests.keys().sort(), obj: "" }
 }
 
 // The shared part's C, as unit_c in src/native.ml makes it with `part`:
@@ -1820,7 +1836,7 @@ fn part_c(c: typecheck.Checked, files: List[diag.Source], requests: List[Str]) -
         calls[n] = true
     }
     let keep = part.map(|r| if r.2.is_empty() { lower.c_name(r.1) } else { lower.unit_instance_name(lower.c_name(r.1), r.0) })
-    Some(native.UnitC { c: cgen.unit_program(ro, files, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: keep })
+    Some(native.UnitC { c: cgen.unit_program(ro, files, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: keep, obj: "" })
 }
 
 // ---------- run, test, new: what bin/main.ml did ----------

@@ -1,0 +1,1121 @@
+// The debug backend: x86-64 machine code straight from the IR that
+// selfhost/cgen.lmn writes as C, for development builds. Nothing is
+// optimised. Every variable lives in a stack slot; each statement loads
+// what it needs into scratch registers and stores what it makes. Every
+// function follows the C calling convention, so native code and C call
+// each other freely.
+//
+// The backend writes the core itself: variables, control flow, calls,
+// moves, integer and float arithmetic. Every other right-hand side (a
+// built-in method, a field read, a list literal, a closure...) becomes a
+// thunk: a tiny IR function that does only that, which cgen writes as C,
+// called with the values it needs. Thunks are named by their text, which
+// leaves out variable names and source places (a place a panic reports is
+// an argument), so an edit to a function's body rarely makes a new one and
+// the C beside a unit stays as it was. A function the backend cannot
+// write yet (one with `defer`, a `select`, or a closure's body) is left to
+// cgen whole: a fallback.
+use ast
+use diag
+use hash
+use ir
+use layout
+use lower
+use obj
+use types
+use x64
+
+pub struct Unit {
+    pub obj: obj.Obj,
+    // thunks and fallbacks: IR functions for cgen to write as C
+    pub side: List[ir.Fn],
+    // the functions written here, which the side's C declares
+    pub natives: List[ir.Fn],
+}
+
+// Where a variable's value is: at rbp + off, or, for a `mut` parameter,
+// at the address stored there.
+struct Loc {
+    off: Int,
+    by_ref: Bool,
+}
+
+struct LoopAt {
+    top: Int,
+    breaks: List[Int],
+}
+
+struct Mc {
+    tag: Str,
+    files: List[diag.Source],
+    lay: layout.Layout,
+    o: obj.Obj,
+    side: List[ir.Fn],
+    // thunk text -> its name
+    thunks: Map[Str, Str],
+    // a string's symbol in .rodata (places for panics) or .data (Str
+    // literals), by its text
+    cstrs: Map[Str, Int],
+    lits: Map[Str, Int],
+    // the function being written
+    slots: Map[Int, Loc],
+    used: Int,
+    loops: List[LoopAt],
+    rets: List[Int],
+    sret: Int,
+    fret: types.Ty,
+}
+
+fn rax() -> Int { 0 }
+
+fn rcx() -> Int { 1 }
+
+fn rdx() -> Int { 2 }
+
+fn rbp() -> Int { 5 }
+
+fn rsp() -> Int { 4 }
+
+fn rdi() -> Int { 7 }
+
+fn r10() -> Int { 10 }
+
+fn r11() -> Int { 11 }
+
+fn round(x: Int, a: Int) -> Int {
+    (x + a - 1) / a * a
+}
+
+// ---------- what the backend writes itself ----------
+
+fn has_simd(t: types.Ty) -> Bool {
+    match t {
+        TSimd(..) => true,
+        _ => false,
+    }
+}
+
+// Whether a statement list holds something only cgen can write: a
+// panic boundary (`defer`, a group's deadline) or a `select`, whose two
+// halves share C locals.
+fn needs_c(ss: List[ir.Stmt]) -> Bool {
+    for s in ss {
+        let bad = match s {
+            Guard(..) | GuardEnd(_) | Scope(..) => true,
+            Let(_, r) | Init(_, r) | Set(_, r, _) => match r {
+                Select(..) | SelGot(..) => true,
+                _ => false,
+            },
+            If(_, a, b) => needs_c(a) || needs_c(b),
+            Loop(b) => needs_c(b),
+            _ => false,
+        }
+        if bad {
+            return true
+        }
+    }
+    false
+}
+
+// Whether a variable of the statements holds a vector, which C passes in
+// registers the backend does not use yet.
+fn simd_vars(ss: List[ir.Stmt]) -> Bool {
+    for s in ss {
+        let bad = match s {
+            Let(v, _) | Init(v, _) | Set(v, _, _) | Decl(v) => has_simd(v.ty),
+            If(_, a, b) => simd_vars(a) || simd_vars(b),
+            Loop(b) => simd_vars(b),
+            _ => false,
+        }
+        if bad {
+            return true
+        }
+    }
+    false
+}
+
+fn native_ok(f: ir.Fn) -> Bool {
+    !f.is_closure && f.captures.is_empty() && !has_simd(f.ret) && !f.params.any(|v| has_simd(v.ty)) && !needs_c(f.body) && !simd_vars(f.body)
+}
+
+// ---------- the unit ----------
+
+// The machine code of `fns`, the functions of one unit (or a whole
+// program), with the thunks and fallbacks cgen writes beside it. `exported`
+// names the functions other units call, which get global symbols.
+// `tag` makes the thunks' names the unit's own: two units' C may each
+// have a thunk of the same text.
+pub fn unit(ro: lower.Ro, files: List[diag.Source], fns: List[ir.Fn], exported: Map[Str, Bool], tag: Str) -> Unit {
+    let mut m = Mc {
+        tag,
+        files,
+        lay: layout.new(ro),
+        o: obj.new(),
+        side: [],
+        thunks: map(),
+        cstrs: map(),
+        lits: map(),
+        slots: map(),
+        used: 0,
+        loops: [],
+        rets: [],
+        sret: 0,
+        fret: TUnit,
+    }
+    let mut natives: List[ir.Fn] = []
+    for f in fns {
+        if native_ok(f) {
+            // global even when no other unit calls it: the C beside it may
+            m.function(f, true)
+            natives.push(f)
+        } else {
+            m.side.push(f)
+        }
+    }
+    Unit { obj: m.o, side: m.side, natives }
+}
+
+// ---------- slots ----------
+
+fn slot(mut self: Mc, t: types.Ty) -> Int {
+    let s = self.lay.shape(t)
+    // every slot is a whole number of eightbytes, so a register's worth
+    // can always be stored into it
+    let size = round(s.size, 8)
+    self.used = round(self.used + size, s.align.max(8))
+    -self.used
+}
+
+fn bind_var(mut self: Mc, v: ir.Var) -> Loc {
+    match self.slots.get(v.id) {
+        Some(l) => l,
+        None => {
+            let off = if v.by_ref { self.slot(TInt) } else { self.slot(v.ty) }
+            let l = Loc { off, by_ref: v.by_ref }
+            self.slots[v.id] = l
+            l
+        },
+    }
+}
+
+// The base register and offset of variable `v`'s value: through r11 (or
+// `scratch`) for a `mut` parameter, whose slot holds the address.
+fn place_of(mut self: Mc, v: ir.Var, scratch: Int) -> (Int, Int) {
+    let l = self.bind_var(v)
+    if l.by_ref {
+        x64.load(mut self.o.text, scratch, rbp(), l.off)
+        (scratch, 0)
+    } else {
+        (rbp(), l.off)
+    }
+}
+
+// Copy `size` bytes (a whole number of eightbytes in slots, or a value's
+// own size) from one place to another through rax.
+fn copy(mut self: Mc, db: Int, doff: Int, sb: Int, soff: Int, size: Int) {
+    let mut at = 0
+    while at < size {
+        let left = size - at
+        let n = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
+        x64.load_n(mut self.o.text, rax(), sb, soff + at, n, false)
+        x64.store_n(mut self.o.text, db, doff + at, rax(), n)
+        at = at + n
+    }
+}
+
+fn size_of(mut self: Mc, t: types.Ty) -> Int {
+    self.lay.shape(t).size
+}
+
+// ---------- constants ----------
+
+// The 64 bits of a Float, through a vector's memory (Limen has no other
+// way to see them).
+fn float_bits(x: Float) -> Int {
+    let v: Simd[Float, 2] = splat(x)
+    let mut b = bytes_of(0, 16)
+    b.put_simd(0, v)
+    b.i64_le(0)
+}
+
+fn float32_bits(x: Float) -> Int {
+    let v: Simd[Float32, 4] = splat(x.to_float32())
+    let mut b = bytes_of(0, 16)
+    b.put_simd(0, v)
+    b.u32_le(0).to_int()
+}
+
+// A C string in .rodata (a place for panics), once per text.
+fn cstr(mut self: Mc, s: Str) -> Int {
+    match self.cstrs.get(s) {
+        Some(i) => i,
+        None => {
+            let at = self.o.rodata.len()
+            self.o.rodata.push_all(s.to_bytes())
+            self.o.rodata.push(0)
+            let i = obj.define(mut self.o, ".Lc{self.cstrs.len()}", obj.rodata(), at, s.len() + 1, false, false)
+            self.cstrs[s] = i
+            i
+        },
+    }
+}
+
+// A Str literal: an immortal WStr { rc 0, len, data, cap } in .data.
+fn lit(mut self: Mc, s: Str) -> Int {
+    match self.lits.get(s) {
+        Some(i) => i,
+        None => {
+            let text = self.cstr(s)
+            obj.align(mut self.o.data, 8)
+            let at = self.o.data.len()
+            x64.u64(mut self.o.data, 0)
+            x64.u64(mut self.o.data, s.len())
+            let p = self.o.data.len()
+            x64.u64(mut self.o.data, 0)
+            obj.reloc(mut self.o, obj.data(), p, text, obj.abs64(), 0)
+            x64.u64(mut self.o.data, 0)
+            let i = obj.define(mut self.o, ".Ls{self.lits.len()}", obj.data(), at, 32, false, false)
+            self.lits[s] = i
+            i
+        },
+    }
+}
+
+// rax = the address of a local symbol.
+fn address(mut self: Mc, r: Int, sym: Int) {
+    let at = x64.lea_rip(mut self.o.text, r)
+    obj.reloc(mut self.o, obj.text(), at, sym, obj.pc32(), -4)
+}
+
+// `"file:line:col"`, as cgen.where writes it.
+fn where(mut self: Mc, sp: ast.Span) -> Int {
+    let (l, c) = diag.line_col(self.files, sp.file, sp.lo)
+    self.cstr("{diag.path_of(self.files, sp.file)}:{l}:{c}")
+}
+
+// ---------- atoms ----------
+
+// Store the value of atom `a`, of type `t`, at base + off.
+fn atom_to(mut self: Mc, a: ir.Atom, t: types.Ty, base: Int, off: Int) {
+    let size = self.size_of(t)
+    match a {
+        V(v) | VB(v) => {
+            let (sb, so) = self.place_of(v, r11())
+            self.copy(base, off, sb, so, size)
+        },
+        VDup(v) => if layout_scalar(v.ty) {
+            let (sb, so) = self.place_of(v, r11())
+            self.copy(base, off, sb, so, size)
+        } else {
+            // a thunk makes the new reference: t's dup
+            let p = param(1, v.ty, false)
+            let f = ir.Fn { fname: "", params: [p], captures: [], is_closure: false, borrowed: [1], ret: v.ty, body: [Let(result_var(2, v.ty), Use(VDup(p))), Return(V(result_var(2, v.ty)))] }
+            let name = self.thunk_named(f)
+            let tmp = self.slot(t)
+            self.call(name, [Val(V(v), v.ty)], v.ty, rbp(), tmp)
+            self.copy(base, off, rbp(), tmp, size)
+        },
+        AInt(n) => {
+            x64.mov_imm(mut self.o.text, rax(), n)
+            x64.store_n(mut self.o.text, base, off, rax(), size)
+        },
+        AFloat(x) => {
+            let bits = if t == TFloat32 { float32_bits(x) } else { float_bits(x) }
+            x64.mov_imm(mut self.o.text, rax(), bits)
+            x64.store_n(mut self.o.text, base, off, rax(), size)
+        },
+        ABool(b) => {
+            x64.mov_imm(mut self.o.text, rax(), if b { 1 } else { 0 })
+            x64.store_n(mut self.o.text, base, off, rax(), size)
+        },
+        AUnit => {
+            x64.mov_imm(mut self.o.text, rax(), 0)
+            x64.store_n(mut self.o.text, base, off, rax(), size)
+        },
+        AStr(s) => {
+            let i = self.lit(s)
+            self.address(rax(), i)
+            x64.store(mut self.o.text, base, off, rax())
+        },
+    }
+}
+
+fn layout_scalar(t: types.Ty) -> Bool {
+    match t {
+        TInt | TFloat | TFloat32 | TBool | TUnit | TFixed(_, _) | TSimd(_, _) => true,
+        _ => false,
+    }
+}
+
+// ---------- calls ----------
+
+// An argument: a value of a type, a place (its variable's address), or a
+// place a panic reports.
+enum Arg {
+    Val(ir.Atom, types.Ty),
+    Addr(ir.Var),
+    Where(ast.Span),
+}
+
+// Call the C function `name` with `args`, its result of type `rt` stored
+// at db + doff (System V AMD64).
+fn call(mut self: Mc, name: Str, args: List[Arg], rt: types.Ty, db: Int, doff: Int) {
+    // each argument in a slot of its own first, then classified
+    let mut placed: List[(Int, types.Ty, layout.Class)] = []
+    for a in args {
+        match a {
+            Val(x, t) => {
+                let s = self.slot(t)
+                self.atom_to(x, t, rbp(), s)
+                let c = self.lay.class(t)
+                placed.push((s, t, c))
+            },
+            Addr(v) => {
+                let s = self.slot(TInt)
+                let l = self.bind_var(v)
+                if l.by_ref {
+                    x64.load(mut self.o.text, rax(), rbp(), l.off)
+                } else {
+                    x64.lea(mut self.o.text, rax(), rbp(), l.off)
+                }
+                x64.store(mut self.o.text, rbp(), s, rax())
+                placed.push((s, TInt, Regs([false])))
+            },
+            Where(sp) => {
+                let s = self.slot(TInt)
+                let i = self.where(sp)
+                self.address(rax(), i)
+                x64.store(mut self.o.text, rbp(), s, rax())
+                placed.push((s, TInt, Regs([false])))
+            },
+        }
+    }
+    let ints = x64.int_args()
+    let rclass = self.lay.class(rt)
+    let sret = match rclass {
+        Memory => true,
+        _ => false,
+    }
+    let mut ni = if sret { 1 } else { 0 }
+    let mut nf = 0
+    // register or stack, in order
+    let mut in_regs: List[(Int, types.Ty, List[Bool])] = []
+    let mut on_stack: List[(Int, types.Ty)] = []
+    for (s, t, c) in placed {
+        match c {
+            Regs(cls) => {
+                let wi = cls.filter(|x| !x).len()
+                let wf = cls.filter(|x| x).len()
+                if ni + wi <= 6 && nf + wf <= 8 {
+                    in_regs.push((s, t, cls))
+                    ni = ni + wi
+                    nf = nf + wf
+                } else {
+                    on_stack.push((s, t))
+                }
+            },
+            Memory => on_stack.push((s, t)),
+        }
+    }
+    let mut area = 0
+    for (_, t) in on_stack {
+        area = area + round(self.size_of(t), 8)
+    }
+    let area = round(area, 16)
+    if area > 0 {
+        x64.sub_imm(mut self.o.text, rsp(), area)
+        let mut at = 0
+        for (s, t) in on_stack {
+            let n = round(self.size_of(t), 8)
+            self.copy(rsp(), at, rbp(), s, n)
+            at = at + n
+        }
+    }
+    let mut ri = if sret { 1 } else { 0 }
+    let mut rf = 0
+    for (s, t, cls) in in_regs {
+        if cls.len() == 1 && layout_scalar(t) {
+            // a scalar: extended to the whole register, as C expects
+            if t == TFloat32 {
+                x64.load_f32(mut self.o.text, rf, rbp(), s)
+                rf = rf + 1
+            } else if cls[0] {
+                x64.load_f64(mut self.o.text, rf, rbp(), s)
+                rf = rf + 1
+            } else {
+                let (n, signed) = int_kind(t)
+                x64.load_n(mut self.o.text, ints[ri], rbp(), s, n, signed)
+                ri = ri + 1
+            }
+        } else {
+            for (k, sse) in cls.with_index() {
+                if sse {
+                    x64.load_f64(mut self.o.text, rf, rbp(), s + 8 * k)
+                    rf = rf + 1
+                } else {
+                    x64.load(mut self.o.text, ints[ri], rbp(), s + 8 * k)
+                    ri = ri + 1
+                }
+            }
+        }
+    }
+    if sret {
+        // the result's address: a slot of our own, copied after
+        let tmp = self.slot(rt)
+        x64.lea(mut self.o.text, rdi(), rbp(), tmp)
+        self.emit_call(name)
+        let n_ = self.size_of(rt)
+        self.copy(db, doff, rbp(), tmp, n_)
+    } else {
+        self.emit_call(name)
+        if area > 0 {
+            x64.add_imm(mut self.o.text, rsp(), area)
+        }
+        self.store_result(rt, rclass, db, doff)
+        return
+    }
+    if area > 0 {
+        x64.add_imm(mut self.o.text, rsp(), area)
+    }
+}
+
+fn emit_call(mut self: Mc, name: Str) {
+    let s = obj.sym(mut self.o, name)
+    let at = x64.call_rel(mut self.o.text)
+    obj.reloc(mut self.o, obj.text(), at, s, obj.plt32(), -4)
+}
+
+// The size and signedness of an integer-like scalar.
+fn int_kind(t: types.Ty) -> (Int, Bool) {
+    match t {
+        TBool | TUnit => (1, false),
+        TFixed(sg, b) => (b / 8, sg),
+        _ => (8, true),
+    }
+}
+
+// Store a call's result, in rax/rdx and xmm0/xmm1, at base + off. The
+// registers are free again once this returns, so base must not be one of
+// them (it is rbp, or r10 loaded after the call).
+fn store_result(mut self: Mc, rt: types.Ty, c: layout.Class, base: Int, off: Int) {
+    match c {
+        Regs(cls) => {
+            if cls.len() == 1 && layout_scalar(rt) {
+                if rt == TFloat32 {
+                    x64.store_f32(mut self.o.text, base, off, 0)
+                } else if cls[0] {
+                    x64.store_f64(mut self.o.text, base, off, 0)
+                } else {
+                    x64.store_n(mut self.o.text, base, off, rax(), int_kind(rt).0)
+                }
+                return
+            }
+            let mut ri = 0
+            let mut rf = 0
+            let size = self.size_of(rt)
+            for (k, sse) in cls.with_index() {
+                // the last eightbyte may be a part one: only its bytes
+                let n = (size - 8 * k).min(8)
+                if sse {
+                    if n == 8 {
+                        x64.store_f64(mut self.o.text, base, off + 8 * k, rf)
+                    } else {
+                        x64.store_f32(mut self.o.text, base, off + 8 * k, rf)
+                    }
+                    rf = rf + 1
+                } else {
+                    let r = if ri == 0 { rax() } else { rdx() }
+                    self.store_part(base, off + 8 * k, r, n)
+                    ri = ri + 1
+                }
+            }
+        },
+        Memory => {},
+    }
+}
+
+// The low `n` bytes of register r at base + off, n from 1 to 8.
+fn store_part(mut self: Mc, base: Int, off: Int, r: Int, n: Int) {
+    let mut at = 0
+    while at < n {
+        let left = n - at
+        let k = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
+        x64.store_n(mut self.o.text, base, off + at, r, k)
+        if at + k < n {
+            // shift the next bytes down: r >>= 8k (logical)
+            x64.mov_imm(mut self.o.text, rcx(), 8 * k)
+            x64.shift_cl(mut self.o.text, 5, r)
+        }
+        at = at + k
+    }
+}
+
+// ---------- thunks ----------
+
+fn param(id: Int, t: types.Ty, by_ref: Bool) -> ir.Var {
+    ir.Var { id, name: "p", ty: t, by_ref }
+}
+
+fn result_var(id: Int, t: types.Ty) -> ir.Var {
+    ir.Var { id, name: "r", ty: t, by_ref: false }
+}
+
+// The name of a thunk: from its text, which has no variable names or
+// places in it.
+fn thunk_named(mut self: Mc, f: ir.Fn) -> Str {
+    let key = "{f.params}\0{f.borrowed}\0{f.ret}\0{f.body}"
+    match self.thunks.get(key) {
+        Some(n) => n,
+        None => {
+            let n = "wth_" + hash.md5_hex(key.to_bytes()).slice(0, 16) + self.tag
+            self.thunks[key] = n
+            self.side.push({ f with fname: n })
+            n
+        },
+    }
+}
+
+// What a thunk is being built from: its parameters so far and the
+// arguments to pass them.
+struct Th {
+    params: List[ir.Var],
+    borrowed: List[Int],
+    args: List[Arg],
+}
+
+fn new_th() -> Th {
+    Th { params: [], borrowed: [], args: [] }
+}
+
+// A parameter standing for variable `v`'s value (owned when consumed).
+fn th_val(mut th: Th, v: ir.Var, owned: Bool) -> ir.Var {
+    let p = param(th.params.len() + 1, v.ty, false)
+    th.params.push(p)
+    if !owned {
+        th.borrowed.push(p.id)
+    }
+    th.args.push(Val(V(v), v.ty))
+    p
+}
+
+// A `mut` parameter standing for variable `v`'s place.
+fn th_place(mut th: Th, v: ir.Var) -> ir.Var {
+    let p = param(th.params.len() + 1, v.ty, true)
+    th.params.push(p)
+    th.borrowed.push(p.id)
+    th.args.push(Addr(v))
+    p
+}
+
+// A parameter carrying a place a panic reports, and the span cgen writes
+// it as (cgen.where: a negative file names the parameter).
+fn th_span(mut th: Th, sp: ast.Span) -> ast.Span {
+    let id = th.params.len() + 1
+    th.params.push(ir.Var { id, name: "w", ty: TInt, by_ref: false })
+    th.borrowed.push(id)
+    th.args.push(Where(sp))
+    ast.Span { file: -1 - id, lo: 0, hi: 0 }
+}
+
+fn th_atom(mut th: Th, a: ir.Atom, owned: Bool) -> ir.Atom {
+    match a {
+        V(v) => V(th_val(mut th, v, owned)),
+        // a new reference is made in the thunk, from a borrowed value
+        VDup(v) => VDup(th_val(mut th, v, false)),
+        VB(v) => VB(th_val(mut th, v, false)),
+        _ => a,
+    }
+}
+
+fn th_atoms(mut th: Th, xs: List[ir.Atom], owned: Bool) -> List[ir.Atom] {
+    let mut out: List[ir.Atom] = []
+    for x in xs {
+        out.push(th_atom(mut th, x, owned))
+    }
+    out
+}
+
+fn th_steps(mut th: Th, ss: List[ir.Step]) -> List[ir.Step] {
+    let mut out: List[ir.Step] = []
+    for s in ss {
+        out.push(match s {
+            PField(i) => PField(i),
+            PIndex(a, sp) => {
+                let x = th_atom(mut th, a, false)
+                PIndex(x, th_span(mut th, sp))
+            },
+            PIndexU(a) => PIndexU(th_atom(mut th, a, false)),
+            PKey(a, sp) => {
+                let x = th_atom(mut th, a, false)
+                PKey(x, th_span(mut th, sp))
+            },
+        })
+    }
+    out
+}
+
+fn th_args(mut th: Th, xs: List[ir.Arg], owned: Bool) -> List[ir.Arg] {
+    let mut out: List[ir.Arg] = []
+    for x in xs {
+        out.push(match x {
+            ByValue(a) => ByValue(th_atom(mut th, a, owned)),
+            ByPlace(v, steps) => {
+                let p = th_place(mut th, v)
+                ByPlace(p, th_steps(mut th, steps))
+            },
+        })
+    }
+    out
+}
+
+// The right-hand side `r` with its variables and places replaced by
+// parameters, consumed ones owned and the rest borrowed (ir.consumed,
+// ir.borrowed).
+fn th_rhs(mut th: Th, r: ir.Rhs) -> ir.Rhs {
+    match r {
+        Use(a) => Use(th_atom(mut th, a, true)),
+        Bin(op, t, a, b, sp) => {
+            let x = th_atom(mut th, a, false)
+            let y = th_atom(mut th, b, false)
+            Bin(op, t, x, y, th_span(mut th, sp))
+        },
+        Negate(t, a) => Negate(t, th_atom(mut th, a, false)),
+        Flip(a) => Flip(th_atom(mut th, a, false)),
+        Call(f, xs) => Call(f, th_atoms(mut th, xs, true)),
+        CallMut(f, xs) => CallMut(f, th_args(mut th, xs, true)),
+        CallClo(c, xs) => {
+            let k = th_atom(mut th, c, false)
+            CallClo(k, th_args(mut th, xs, true))
+        },
+        Prim(n, t, xs, sp) => {
+            let ys = th_atoms(mut th, xs, false)
+            Prim(n, t, ys, th_span(mut th, sp))
+        },
+        MkStruct(t, xs) => MkStruct(t, th_atoms(mut th, xs, true)),
+        MkEnum(t, k, xs) => MkEnum(t, k, th_atoms(mut th, xs, true)),
+        MkList(t, xs) => MkList(t, th_atoms(mut th, xs, true)),
+        MkClosure(f, t, xs) => MkClosure(f, t, th_atoms(mut th, xs, true)),
+        Get(a, t, ss) => {
+            let x = th_atom(mut th, a, false)
+            Get(x, t, th_steps(mut th, ss))
+        },
+        Payload(a, t, k, i) => Payload(th_atom(mut th, a, false), t, k, i),
+        IsTag(a, t, k) => IsTag(th_atom(mut th, a, false), t, k),
+        PatTest(a, t, p) => PatTest(th_atom(mut th, a, false), t, p),
+        Format(ps) => {
+            let mut out: List[ir.IPart] = []
+            for p in ps {
+                out.push(match p {
+                    IStr(s) => IStr(s),
+                    IVal(a, t) => IVal(th_atom(mut th, a, false), t),
+                    IValQ(a, t) => IValQ(th_atom(mut th, a, false), t),
+                })
+            }
+            Format(out)
+        },
+        RootField(a, n) => RootField(th_atom(mut th, a, false), n),
+        Panic(a, sp) => {
+            let x = th_atom(mut th, a, false)
+            Panic(x, th_span(mut th, sp))
+        },
+        GroupNew(u, b) => GroupNew(match u {
+            Some(GAfter(c, ms)) => {
+                let x = th_atom(mut th, c, false)
+                Some(GAfter(x, th_atom(mut th, ms, false)))
+            },
+            Some(GRecv(ch)) => Some(GRecv(th_atom(mut th, ch, false))),
+            None => None,
+        }, b),
+        Spawn(g, c, t, b) => {
+            let x = th_atom(mut th, g, false)
+            Spawn(x, th_atom(mut th, c, true), t, b)
+        },
+        GroupJoin(g, t, b) => GroupJoin(th_atom(mut th, g, false), t, b),
+        ChanNew(t, cap, sp) => {
+            let x = th_atom(mut th, cap, false)
+            ChanNew(t, x, th_span(mut th, sp))
+        },
+        ChanSend(c, v, sp) => {
+            let x = th_atom(mut th, c, false)
+            let y = th_atom(mut th, v, true)
+            ChanSend(x, y, th_span(mut th, sp))
+        },
+        MkDyn(t, k, a, ms) => MkDyn(t, k, th_atom(mut th, a, true), ms),
+        Catch(c, t) => Catch(th_atom(mut th, c, false), t),
+        CallDyn(k, ps, rt, recv, xs) => {
+            let rv = th_args(mut th, [recv], false)[0]
+            CallDyn(k, ps, rt, rv, th_args(mut th, xs, true))
+        },
+        CallC(cs, xs, cbs, sp) => {
+            let ys = th_args(mut th, xs, false)
+            CallC(cs, ys, cbs, th_span(mut th, sp))
+        },
+        // never reaches a thunk: functions with them are fallbacks
+        Select(..) | SelGot(..) => r,
+    }
+}
+
+fn th_mutation(mut th: Th, m: ir.Mutation) -> ir.Mutation {
+    match m {
+        MSet(a) => MSet(th_atom(mut th, a, true)),
+        MPush(a) => MPush(th_atom(mut th, a, true)),
+        MPut(k, v) => {
+            let x = th_atom(mut th, k, true)
+            MPut(x, th_atom(mut th, v, true))
+        },
+        MRemove(k) => MRemove(th_atom(mut th, k, false)),
+        MBytes(n, xs, sp) => {
+            let ys = th_atoms(mut th, xs, false)
+            MBytes(n, ys, th_span(mut th, sp))
+        },
+        MTruncate(a, sp) => {
+            let x = th_atom(mut th, a, false)
+            MTruncate(x, th_span(mut th, sp))
+        },
+        MSimd(a, b, sp) => {
+            let x = th_atom(mut th, a, false)
+            let y = th_atom(mut th, b, false)
+            MSimd(x, y, th_span(mut th, sp))
+        },
+    }
+}
+
+// Run `r` through a thunk, its result of type `t` at base + off.
+fn rhs_thunk(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) {
+    let mut th = new_th()
+    let r2 = th_rhs(mut th, r)
+    let res = result_var(th.params.len() + 1, t)
+    let f = ir.Fn { fname: "", params: th.params, captures: [], is_closure: false, borrowed: th.borrowed, ret: t, body: [Let(res, r2), Return(V(res))] }
+    let name = self.thunk_named(f)
+    self.call(name, th.args, t, base, off)
+}
+
+// ---------- right-hand sides ----------
+
+fn int_like(t: types.Ty) -> Bool {
+    match t {
+        TInt | TBool => true,
+        _ => false,
+    }
+}
+
+// rax = the value of an atom of an integer type, Bool or Int.
+fn load_atom(mut self: Mc, a: ir.Atom, r: Int) {
+    match a {
+        V(v) | VB(v) | VDup(v) => {
+            let (b, o) = self.place_of(v, r11())
+            let (n, signed) = int_kind(v.ty)
+            x64.load_n(mut self.o.text, r, b, o, n, signed)
+        },
+        AInt(n) => x64.mov_imm(mut self.o.text, r, n),
+        ABool(b) => x64.mov_imm(mut self.o.text, r, if b { 1 } else { 0 }),
+        _ => x64.mov_imm(mut self.o.text, r, 0),
+    }
+}
+
+// The value of `r`, of type `t`, at base + off. The base is rbp, or r10
+// holding a `mut` parameter's address, which a call would clobber: such a
+// store goes through a slot first.
+fn rhs_to(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) {
+    match r {
+        Use(a) => self.atom_to(a, t, base, off),
+        Call(f, xs) => self.call(f, xs.map(|x| Val(x, ir.atom_ty(x))), t, base, off),
+        Bin(op, TInt, a, b, _) if native_bin(op) => {
+            self.load_atom(a, rax())
+            self.load_atom(b, rcx())
+            self.bin_int(op)
+            let n_ = self.size_of(t)
+            x64.store_n(mut self.o.text, base, off, rax(), n_)
+        },
+        Bin(op, TBool, a, b, _) if native_cmp(op) => {
+            self.load_atom(a, rax())
+            self.load_atom(b, rcx())
+            self.bin_int(op)
+            x64.store_n(mut self.o.text, base, off, rax(), 1)
+        },
+        Flip(a) => {
+            self.load_atom(a, rax())
+            x64.mov_imm(mut self.o.text, rcx(), 1)
+            x64.alu(mut self.o.text, x64.op_xor(), rax(), rcx())
+            x64.store_n(mut self.o.text, base, off, rax(), 1)
+        },
+        Negate(TInt, a) => {
+            self.load_atom(a, rax())
+            x64.neg(mut self.o.text, rax())
+            x64.store(mut self.o.text, base, off, rax())
+        },
+        _ => self.rhs_thunk(r, t, base, off),
+    }
+}
+
+fn native_bin(op: ast.BinOp) -> Bool {
+    match op {
+        Add | Sub | Mul | BitAnd | BitOr | BitXor => true,
+        _ => native_cmp(op),
+    }
+}
+
+fn native_cmp(op: ast.BinOp) -> Bool {
+    match op {
+        Eq | Ne | Lt | Le | Gt | Ge => true,
+        _ => false,
+    }
+}
+
+// rax = rax op rcx, wrapping, comparisons giving 0 or 1.
+fn bin_int(mut self: Mc, op: ast.BinOp) {
+    match op {
+        Add => x64.alu(mut self.o.text, x64.op_add(), rax(), rcx()),
+        Sub => x64.alu(mut self.o.text, x64.op_sub(), rax(), rcx()),
+        Mul => x64.imul(mut self.o.text, rax(), rcx()),
+        BitAnd => x64.alu(mut self.o.text, x64.op_and(), rax(), rcx()),
+        BitOr => x64.alu(mut self.o.text, x64.op_or(), rax(), rcx()),
+        BitXor => x64.alu(mut self.o.text, x64.op_xor(), rax(), rcx()),
+        _ => {
+            x64.alu(mut self.o.text, x64.op_cmp(), rax(), rcx())
+            let cc = match op {
+                Eq => x64.cc_e(),
+                Ne => x64.cc_ne(),
+                Lt => x64.cc_l(),
+                Le => x64.cc_le(),
+                Gt => x64.cc_g(),
+                _ => x64.cc_ge(),
+            }
+            x64.setcc(mut self.o.text, cc, rax())
+        },
+    }
+}
+
+// ---------- statements ----------
+
+// Let, Init: the value straight into the variable's slot (or through a
+// `mut` parameter's address, via a slot).
+fn assign(mut self: Mc, v: ir.Var, r: ir.Rhs) {
+    let l = self.bind_var(v)
+    if l.by_ref {
+        let tmp = self.slot(v.ty)
+        self.rhs_to(r, v.ty, rbp(), tmp)
+        x64.load(mut self.o.text, r10(), rbp(), l.off)
+        let n_ = self.size_of(v.ty)
+        self.copy(r10(), 0, rbp(), tmp, n_)
+    } else {
+        self.rhs_to(r, v.ty, rbp(), l.off)
+    }
+}
+
+fn drop_var(mut self: Mc, v: ir.Var) {
+    if layout_scalar(v.ty) {
+        return
+    }
+    let p = param(1, v.ty, false)
+    let f = ir.Fn { fname: "", params: [p], captures: [], is_closure: false, borrowed: [], ret: TUnit, body: [Drop(p), Return(AUnit)] }
+    let name = self.thunk_named(f)
+    let tmp = self.slot(TUnit)
+    self.call(name, [Val(V(v), v.ty)], TUnit, rbp(), tmp)
+}
+
+// The cancellation checkpoint (W_CHECK): when w_stopping is not 0, call
+// w_checkpoint.
+fn checkpoint(mut self: Mc) {
+    let s = obj.sym(mut self.o, "w_stopping")
+    let at = x64.load_rip(mut self.o.text, rax())
+    obj.reloc(mut self.o, obj.text(), at, s, obj.got32(), -4)
+    x64.load(mut self.o.text, rax(), rax(), 0)
+    x64.test(mut self.o.text, rax())
+    let skip = x64.jcc(mut self.o.text, x64.cc_e())
+    self.emit_call("w_checkpoint")
+    x64.bind(mut self.o.text, skip, self.o.text.len())
+}
+
+fn stmts(mut self: Mc, ss: List[ir.Stmt]) {
+    for s in ss {
+        self.stmt(s)
+    }
+}
+
+fn stmt(mut self: Mc, s: ir.Stmt) {
+    match s {
+        Let(v, r) | Init(v, r) => self.assign(v, r),
+        Decl(v) => {
+            let _ = self.bind_var(v)
+        },
+        Set(v, r, release) => {
+            let tmp = self.slot(v.ty)
+            self.rhs_to(r, v.ty, rbp(), tmp)
+            if release {
+                self.drop_var(v)
+            }
+            let (b, o) = self.place_of(v, r10())
+            let n_ = self.size_of(v.ty)
+            self.copy(b, o, rbp(), tmp, n_)
+        },
+        Mutate(v, steps, m) => {
+            let mut th = new_th()
+            let p = th_place(mut th, v)
+            let steps2 = th_steps(mut th, steps)
+            let m2 = th_mutation(mut th, m)
+            let f = ir.Fn { fname: "", params: th.params, captures: [], is_closure: false, borrowed: th.borrowed, ret: TUnit, body: [Mutate(p, steps2, m2), Return(AUnit)] }
+            let name = self.thunk_named(f)
+            let tmp = self.slot(TUnit)
+            self.call(name, th.args, TUnit, rbp(), tmp)
+        },
+        If(c, a, b) => {
+            self.load_atom(c, rax())
+            x64.test(mut self.o.text, rax())
+            let to_else = x64.jcc(mut self.o.text, x64.cc_e())
+            self.stmts(a)
+            if b.is_empty() {
+                x64.bind(mut self.o.text, to_else, self.o.text.len())
+            } else {
+                let to_end = x64.jmp(mut self.o.text)
+                x64.bind(mut self.o.text, to_else, self.o.text.len())
+                self.stmts(b)
+                x64.bind(mut self.o.text, to_end, self.o.text.len())
+            }
+        },
+        Loop(body) => {
+            let top = self.o.text.len()
+            self.loops.push(LoopAt { top, breaks: [] })
+            self.checkpoint()
+            self.stmts(body)
+            let back = x64.jmp(mut self.o.text)
+            x64.bind(mut self.o.text, back, top)
+            let l = self.loops[self.loops.len() - 1]
+            self.loops.truncate(self.loops.len() - 1)
+            for at in l.breaks {
+                x64.bind(mut self.o.text, at, self.o.text.len())
+            }
+        },
+        Break => {
+            let at = x64.jmp(mut self.o.text)
+            let k = self.loops.len() - 1
+            let mut l = self.loops[k]
+            l.breaks.push(at)
+            self.loops[k] = l
+        },
+        Continue => {
+            let at = x64.jmp(mut self.o.text)
+            x64.bind(mut self.o.text, at, self.loops[self.loops.len() - 1].top)
+        },
+        Return(a) => self.ret(a),
+        Drop(v) => self.drop_var(v),
+        Line(_) => {},
+        // fallbacks only (needs_c)
+        Guard(..) | GuardEnd(_) | Scope(..) => panic("mc: a boundary in a native function"),
+    }
+}
+
+// Return `a`: in registers, or copied through the caller's result
+// pointer.
+fn ret(mut self: Mc, a: ir.Atom) {
+    let t = self.fret
+    let c = self.lay.class(t)
+    let tmp = self.slot(t)
+    self.atom_to(a, t, rbp(), tmp)
+    match c {
+        Memory => {
+            x64.load(mut self.o.text, r10(), rbp(), self.sret)
+            let n_ = self.size_of(t)
+            self.copy(r10(), 0, rbp(), tmp, n_)
+            x64.load(mut self.o.text, rax(), rbp(), self.sret)
+        },
+        Regs(cls) => {
+            if cls.len() == 1 && layout_scalar(t) {
+                if t == TFloat32 {
+                    x64.load_f32(mut self.o.text, 0, rbp(), tmp)
+                } else if cls[0] {
+                    x64.load_f64(mut self.o.text, 0, rbp(), tmp)
+                } else {
+                    let (n, signed) = int_kind(t)
+                    x64.load_n(mut self.o.text, rax(), rbp(), tmp, n, signed)
+                }
+            } else {
+                let mut ri = 0
+                let mut rf = 0
+                for (k, sse) in cls.with_index() {
+                    if sse {
+                        x64.load_f64(mut self.o.text, rf, rbp(), tmp + 8 * k)
+                        rf = rf + 1
+                    } else {
+                        x64.load(mut self.o.text, if ri == 0 { rax() } else { rdx() }, rbp(), tmp + 8 * k)
+                        ri = ri + 1
+                    }
+                }
+            }
+        },
+    }
+    x64.epilogue(mut self.o.text)
+}
+
+// ---------- functions ----------
+
+fn function(mut self: Mc, f: ir.Fn, global: Bool) {
+    self.slots = map()
+    self.used = 0
+    self.loops = []
+    self.fret = f.ret
+    let start = self.o.text.len()
+    x64.prologue(mut self.o.text, 0)
+    let ints = x64.int_args()
+    let rclass = self.lay.class(f.ret)
+    let mut ni = 0
+    let mut nf = 0
+    match rclass {
+        Memory => {
+            self.sret = self.slot(TInt)
+            x64.store(mut self.o.text, rbp(), self.sret, rdi())
+            ni = 1
+        },
+        _ => {},
+    }
+    // parameters: from their registers into slots; those passed on the
+    // stack stay there, above the return address
+    let mut stack_at = 16
+    for v in f.params {
+        let t = if v.by_ref { TInt } else { v.ty }
+        let c = if v.by_ref { Regs([false]) } else { self.lay.class(t) }
+        let fits = match c {
+            Regs(cls) => ni + cls.filter(|x| !x).len() <= 6 && nf + cls.filter(|x| x).len() <= 8,
+            Memory => false,
+        }
+        match c {
+            Regs(cls) if fits => {
+                let off = self.slot(t)
+                self.slots[v.id] = Loc { off, by_ref: v.by_ref }
+                if cls.len() == 1 && layout_scalar(t) {
+                    if t == TFloat32 {
+                        x64.store_f32(mut self.o.text, rbp(), off, nf)
+                        nf = nf + 1
+                    } else if cls[0] {
+                        x64.store_f64(mut self.o.text, rbp(), off, nf)
+                        nf = nf + 1
+                    } else {
+                        x64.store(mut self.o.text, rbp(), off, ints[ni])
+                        ni = ni + 1
+                    }
+                } else {
+                    for (k, sse) in cls.with_index() {
+                        if sse {
+                            x64.store_f64(mut self.o.text, rbp(), off + 8 * k, nf)
+                            nf = nf + 1
+                        } else {
+                            x64.store(mut self.o.text, rbp(), off + 8 * k, ints[ni])
+                            ni = ni + 1
+                        }
+                    }
+                }
+            },
+            _ => {
+                self.slots[v.id] = Loc { off: stack_at, by_ref: v.by_ref }
+                stack_at = stack_at + round(self.size_of(t), 8)
+            },
+        }
+    }
+    self.checkpoint()
+    self.stmts(f.body)
+    x64.ud2(mut self.o.text)
+    // the frame's size, now known, into the prologue's `sub rsp`
+    x64.patch32(mut self.o.text, start + 7, round(self.used, 16))
+    let _ = obj.define(mut self.o, f.fname, obj.text(), start, self.o.text.len() - start, global, true)
+    self.o.codes.push(obj.Code { start, len: self.o.text.len() - start })
+}

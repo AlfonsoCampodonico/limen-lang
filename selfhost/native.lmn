@@ -39,7 +39,7 @@ pub struct Setting {
 }
 
 pub fn setting(env: Env, place: disk.Place) -> Setting {
-    let names = ["CC", "PATH", "LIMEN_CACHE", "XDG_CACHE_HOME", "HOME", "DEVELOPER_DIR", "LIMEN_OPENSSL", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "LIMEN_STAMP", "LIMEN_JOBS", "LIMEN_UNITS"]
+    let names = ["CC", "PATH", "LIMEN_CACHE", "XDG_CACHE_HOME", "HOME", "DEVELOPER_DIR", "LIMEN_OPENSSL", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "LIMEN_STAMP", "LIMEN_JOBS", "LIMEN_UNITS", "LIMEN_BACKEND"]
     let mut vars: Map[Str, Str] = map()
     for n in names {
         vars[n] = env.get(n) ?? ""
@@ -1385,6 +1385,9 @@ pub struct UnitC {
     pub c: Str,
     pub calls: List[Str],
     pub requests: List[Str],
+    // the debug backend's object for the unit's functions (selfhost/mc.lmn),
+    // or empty: `c` is then all of it
+    pub obj: Str,
 }
 
 // A unit or the shared part: its objects, from the cache (`texts` empty)
@@ -1393,6 +1396,8 @@ pub struct UnitC {
 struct Got {
     objs: List[Str],
     texts: List[(Str, Str)],
+    // objects made already (the debug backend's), each with its name
+    blobs: List[(Str, Str)],
     tls: Bool,
     entry: Str,
     line: Str,
@@ -1450,7 +1455,7 @@ fn unit_entry(self: Builder, dir: Str, entry: Str) -> Option[Got] {
             requests.push(l.slice(2, l.len()))
         }
     }
-    Some(Got { objs, texts: [], tls: words[0] == "tls", entry, line: "", calls, requests })
+    Some(Got { objs, texts: [], blobs: [], tls: words[0] == "tls", entry, line: "", calls, requests })
 }
 
 // A unit's C, or the part's split into pieces (keeping the functions its
@@ -1480,9 +1485,11 @@ fn unit_got(self: Builder, made: UnitC, entry: Str, split: Bool, decls: Str, ctx
         let text = decls + p
         (text, hash.md5_hex((text + "\0" + ctx).to_bytes()) + ".o")
     })
-    let objs = texts.map(|x| paths.concat(dir, x.1))
-    let line = unit_line(t, texts.map(|x| x.1), made.calls, if split { [] } else { made.requests })
-    Some(Got { objs, texts, tls: t, entry, line, calls: made.calls, requests: if split { [] } else { made.requests } })
+    let blobs = if made.obj == "" { [] } else { [(made.obj, hash.md5_hex(made.obj.to_bytes()) + ".o")] }
+    let names = texts.map(|x| x.1) + blobs.map(|x| x.1)
+    let objs = names.map(|k| paths.concat(dir, k))
+    let line = unit_line(t, names, made.calls, if split { [] } else { made.requests })
+    Some(Got { objs, texts, blobs, tls: t, entry, line, calls: made.calls, requests: if split { [] } else { made.requests } })
 }
 
 // The objects of a build made of `units`, the runtime's first, each from
@@ -1625,6 +1632,12 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
             tls = true
         }
         objs = objs + g.objs
+        for (o, key) in g.blobs {
+            let at = paths.concat(dir, key)
+            if !fs.exists(n.in_fs(at)) && !self.write(at, o) {
+                return None
+            }
+        }
         for (text, key) in g.texts {
             let at = paths.concat(dir, key)
             if fs.exists(n.in_fs(at)) {
@@ -1670,7 +1683,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
         }
     }
     for g in plan {
-        if !g.texts.is_empty() && !self.write(g.entry, g.line) {
+        if (!g.texts.is_empty() || !g.blobs.is_empty()) && !self.write(g.entry, g.line) {
             return None
         }
     }
@@ -1932,5 +1945,14 @@ fn prune_runs(self: Setting, fs: Fs, dir: Str) {
     }
     for name in names.sort_by(|x| 0 - time(x)).skip(run_keep()) {
         gitdeps.remove_all(fs, paths.concat(at, name))
+    }
+}
+
+// The machine the build runs on, as `uname -sm` names it ("Linux x86_64"),
+// or "" when uname fails.
+pub fn host(exec: Exec) -> Str {
+    match exec.run("uname", ["-sm"]) {
+        Ok(r) if r.code == 0 => r.stdout.trim(),
+        _ => "",
     }
 }

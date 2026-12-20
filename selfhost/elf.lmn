@@ -160,6 +160,9 @@ fn reloc_type(machine: Int, kind: Int) -> Int {
             2
         } else if kind == obj.plt32() {
             4
+        } else if kind == obj.got32() {
+            // R_X86_64_REX_GOTPCRELX
+            42
         } else {
             1
         }

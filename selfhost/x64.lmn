@@ -452,3 +452,14 @@ pub fn epilogue(mut b: Bytes) {
     u8(mut b, 201)
     u8(mut b, 195)
 }
+
+// dst = the 64 bits at a symbol's place: `mov dst, [rip + disp32]`, for a
+// GOT entry (R_X86_64_REX_GOTPCRELX, addend -4, at the returned place).
+pub fn load_rip(mut b: Bytes, dst: Int) -> Int {
+    rex(mut b, true, dst, 0, false)
+    u8(mut b, 139)
+    modrm(mut b, 0, dst, 5)
+    let at = b.len()
+    u32(mut b, 0)
+    at
+}

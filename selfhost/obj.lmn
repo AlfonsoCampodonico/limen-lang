@@ -22,6 +22,10 @@ pub fn plt32() -> Int { 2 }
 
 pub fn abs64() -> Int { 3 }
 
+// got32: the place of the symbol's GOT entry - the place, 32 bits, for a
+// load of an address the dynamic linker fills in (data of another object)
+pub fn got32() -> Int { 4 }
+
 pub struct Sym {
     pub name: Str,
     pub sect: Int,
