@@ -357,7 +357,9 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
     refuse_compared_params(cx, mut st)
     check_growing_calls(cx, mut st)
     // forwarders only pass their arguments on; the methods they call are reported
-    let reported = sigs.filter(|f| f.decl.test.is_none() && f.decl.span.file != methods_file && f.decl.span.file != prelude_file && !cx.forwarders.contains(f.decl.name))
+    // (a body left unchecked says nothing: its unit is the program's own,
+    // whose functions the package checks never look at)
+    let reported = sigs.filter(|f| f.decl.test.is_none() && f.decl.span.file != methods_file && f.decl.span.file != prelude_file && !cx.forwarders.contains(f.decl.name) && !skip.contains(f.decl.span.file))
     // pure if its function parameters are: it holds no capability and no
     // bound, its parameters holding a function are functions, it only calls
     // them or passes them on to such a function, until nothing changes
