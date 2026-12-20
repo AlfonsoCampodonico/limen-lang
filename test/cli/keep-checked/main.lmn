@@ -1,0 +1,6 @@
+use a
+use b
+
+fn main(root: Root) {
+    root.stdout.print("{b.twice(a.count())}")
+}
