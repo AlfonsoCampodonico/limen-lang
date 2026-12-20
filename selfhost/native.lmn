@@ -1253,8 +1253,14 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
     // the runtime, compiled once
     let rt_text = object_mode() + prefix + self.runtime
     let rt_key = self.cache_key(rt_text, obj_argv("prog.c", "prog.o")) + ".o"
+    // touched when used, as a piece is, so that pruning (the newest 1000
+    // objects stay) never takes the runtime every build links while builds
+    // that run beside this one write newer pieces
     let rt_cached = match dir {
-        Some(d) if fs.exists(n.in_fs(paths.concat(d, rt_key))) => Some(paths.concat(d, rt_key)),
+        Some(d) if fs.exists(n.in_fs(paths.concat(d, rt_key))) => {
+            let _ = fs.touch(n.in_fs(paths.concat(d, rt_key)))
+            Some(paths.concat(d, rt_key))
+        },
         _ => None,
     }
     // the declarations, precompiled where the compiler can
@@ -1641,6 +1647,10 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
     let rt_key = self.cache_key(rt_text, rt_argv("prog.c", "prog.o")) + ".o"
     let rt = paths.concat(dir, rt_key)
     let rt_made = !fs.exists(n.in_fs(rt))
+    if !rt_made {
+        // kept from pruning while other builds write newer objects
+        let _ = fs.touch(n.in_fs(rt))
+    }
     if rt_made {
         let c = paths.concat(tmp, "runtime.c")
         if !self.write(c, rt_text) {
