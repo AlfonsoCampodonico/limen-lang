@@ -1,0 +1,4 @@
+#!/bin/sh
+# limen-lsp, for one release: the language server is `limen lsp` now
+# (written in Limen); editors set up with limen-lsp still find it here.
+exec "$(dirname "$0")/limen" lsp
