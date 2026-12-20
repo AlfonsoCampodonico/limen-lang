@@ -1,0 +1,97 @@
+// Writes a small ELF object by hand with the debug backend's encoder and
+// object writer, for selfhost/tests/mc/smoke.sh to link against C:
+//
+//   limen run selfhost/mcsmoke.lmn --grant fs=DIR -- OUT.o
+use elf
+use obj
+use x64
+
+fn main(root: Root) -> Int {
+    let args = root.args()
+    let mut o = obj.new()
+    let rbp = x64.rbp()
+    let rax = x64.rax()
+    let rcx = x64.rcx()
+    let rdi = x64.rdi()
+    let rsi = x64.rsi()
+
+    // int64_t mc_add(int64_t a, int64_t b): through stack slots, as the
+    // backend does
+    let start = o.text.len()
+    x64.prologue(mut o.text, 16)
+    x64.store(mut o.text, rbp, -8, rdi)
+    x64.store(mut o.text, rbp, -16, rsi)
+    x64.load(mut o.text, rax, rbp, -8)
+    x64.load(mut o.text, rcx, rbp, -16)
+    x64.alu(mut o.text, x64.op_add(), rax, rcx)
+    x64.epilogue(mut o.text)
+    let _ = obj.define(mut o, "mc_add", obj.text(), start, o.text.len() - start, true, true)
+    o.codes.push(obj.Code { start, len: o.text.len() - start })
+
+    // int64_t mc_fib(int64_t n): n < 2 ? n : fib(n - 1) + fib(n - 2)
+    let start = o.text.len()
+    let fib = obj.define(mut o, "mc_fib", obj.text(), start, 0, true, true)
+    x64.prologue(mut o.text, 16)
+    x64.store(mut o.text, rbp, -8, rdi)
+    x64.cmp_imm(mut o.text, rdi, 2)
+    let big = x64.jcc(mut o.text, x64.cc_ge())
+    x64.mov(mut o.text, rax, rdi)
+    x64.epilogue(mut o.text)
+    x64.bind(mut o.text, big, o.text.len())
+    x64.load(mut o.text, rdi, rbp, -8)
+    x64.sub_imm(mut o.text, rdi, 1)
+    let at = x64.call_rel(mut o.text)
+    obj.reloc(mut o, obj.text(), at, fib, obj.plt32(), -4)
+    x64.store(mut o.text, rbp, -16, rax)
+    x64.load(mut o.text, rdi, rbp, -8)
+    x64.sub_imm(mut o.text, rdi, 2)
+    let at = x64.call_rel(mut o.text)
+    obj.reloc(mut o, obj.text(), at, fib, obj.plt32(), -4)
+    x64.load(mut o.text, rcx, rbp, -16)
+    x64.alu(mut o.text, x64.op_add(), rax, rcx)
+    x64.epilogue(mut o.text)
+    o.syms[fib] = obj.Sym { name: "mc_fib", sect: obj.text(), value: start, size: o.text.len() - start, global: true, func: true }
+    o.codes.push(obj.Code { start, len: o.text.len() - start })
+
+    // void mc_hello(void): puts(the string in .rodata)
+    let msg = o.rodata.len()
+    o.rodata.push_all("hello from native code".to_bytes())
+    o.rodata.push(0)
+    let lbl = obj.define(mut o, ".Lmsg", obj.rodata(), msg, 0, false, false)
+    let puts = obj.sym(mut o, "puts")
+    let start = o.text.len()
+    x64.prologue(mut o.text, 16)
+    let at = x64.lea_rip(mut o.text, rdi)
+    obj.reloc(mut o, obj.text(), at, lbl, obj.pc32(), -4)
+    let at = x64.call_rel(mut o.text)
+    obj.reloc(mut o, obj.text(), at, puts, obj.plt32(), -4)
+    x64.epilogue(mut o.text)
+    let _ = obj.define(mut o, "mc_hello", obj.text(), start, o.text.len() - start, true, true)
+    o.codes.push(obj.Code { start, len: o.text.len() - start })
+
+    // int64_t mc_through(int64_t (*f)(void)): calls f, so a backtrace or an
+    // unwind from inside f passes through this frame
+    let start = o.text.len()
+    x64.prologue(mut o.text, 16)
+    x64.call_reg(mut o.text, rdi)
+    x64.add_imm(mut o.text, rax, 1)
+    x64.epilogue(mut o.text)
+    let _ = obj.define(mut o, "mc_through", obj.text(), start, o.text.len() - start, true, true)
+    o.codes.push(obj.Code { start, len: o.text.len() - start })
+
+    // a pointer in data: mc_msg_ptr = &.Lmsg
+    obj.align(mut o.data, 8)
+    let p = o.data.len()
+    x64.u64(mut o.data, 0)
+    obj.reloc(mut o, obj.data(), p, lbl, obj.abs64(), 0)
+    let _ = obj.define(mut o, "mc_msg_ptr", obj.data(), p, 8, true, false)
+
+    let out = elf.write(elf.x86_64(), o)
+    match root.fs.write(args[0], out.to_str()) {
+        Ok(_) => 0,
+        Err(e) => {
+            root.stderr.print("mcsmoke: {e}")
+            1
+        },
+    }
+}

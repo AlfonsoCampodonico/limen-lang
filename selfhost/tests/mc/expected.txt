@@ -1,0 +1,6 @@
+add 42
+fib 6765
+hello from native code
+ptr hello from native code
+through 42
+unwinds through native frames

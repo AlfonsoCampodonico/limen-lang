@@ -1,0 +1,107 @@
+// Builds a whole program with the debug backend, for testing it before
+// units use it: the native object and the C beside it (thunks, fallbacks,
+// the runtime and `main`), for selfhost/tests/mc/run.sh to compile and
+// link.
+//
+//   limen run selfhost/mcbuild.lmn --grant fs=/:ro --grant fs=OUT -- CWD FILE
+//
+// writes OUT/native.o and OUT/side.c, or prints the program's errors.
+use caps
+use cgen
+use diag
+use disk
+use elf
+use ffi
+use ir
+use loader
+use lower
+use mc
+use own
+use pure
+use sources
+use typecheck
+
+fn main(root: Root) -> Int {
+    let out = root.stdout
+    let args = root.args()
+    if args.len() < 3 {
+        out.print("usage: mcbuild CWD FILE OUTDIR")
+        return 2
+    }
+    let fs = root.fs
+    let base = match fs.full_path("") {
+        Ok(p) => p,
+        Err(e) => {
+            out.print("no directory granted: {e}")
+            return 1
+        },
+    }
+    let std = sources.std()
+    let place = disk.Place { cwd: args[0], root: base }
+    let p = loader.load(fs, std, place, args[1], None)
+    if !p.diags.is_empty() {
+        for d in p.diags {
+            out.print("ERROR {d.code} {diag.path_of(p.files, d.span.file)} {d.span.lo} {d.span.hi}")
+        }
+        return 1
+    }
+    let methods = std.get("methods.lmn") ?? ""
+    let c = typecheck.check_program(p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0))
+    let files = p.files + [diag.Source { path: "<prelude>", text: "" }, diag.Source { path: "<builtin>", text: "" }, diag.Source { path: "<std>/limen.toml", text: "" }]
+    let errors = caps.check(fs, place, files, files.len() - 1, p.std_manifest, p.std_modules, p.manifest, p.packages, p.items, c).filter(|d| !d.warning)
+    if !errors.is_empty() {
+        for d in errors {
+            out.print("ERROR {d.code} {diag.path_of(files, d.span.file)} {d.span.lo} {d.span.hi}")
+        }
+        return 1
+    }
+    let (prog, ro) = lower.lower_program(c.prelude, c.items, c.cx, c.state, false, true)
+    let prog = own.program(pure.cse(prog))
+    let mut every: Map[Str, Bool] = map()
+    for f in prog.fns {
+        every[f.fname] = true
+    }
+    let u = mc.unit(ro, files, prog.fns, every, "")
+    let mut exported: Map[Str, Bool] = map()
+    for f in u.side + u.natives {
+        exported[f.fname] = true
+    }
+    let side = cgen.unit_program(ro, files, { prog with fns: u.side }, "#define W_RT\n" + sources.runtime(), u.natives, exported)
+    let dir = args[2]
+    let o = elf.write(elf.x86_64(), u.obj)
+    let w1 = fs.write(dir + "/native.o", o.to_str())
+    let w2 = fs.write(dir + "/side.c", side)
+    if w1.is_err() || w2.is_err() {
+        out.print("mcbuild: cannot write to {dir}")
+        return 1
+    }
+    out.print("native {u.natives.len()}, side {u.side.len()}")
+    if args.len() > 3 {
+        // what the thunks do, most common first
+        let mut kinds: Map[Str, Int] = map()
+        for f in u.side {
+            let k = if !f.fname.starts_with("wth_") { "fallback" } else {
+                match f.body {
+                    [Let(_, r), ..] => kind(r),
+                    [Mutate(_, _, m), ..] => "Mutate " + "{m}".split("(")[0],
+                    [Drop(_), ..] => "Drop",
+                    _ => "other",
+                }
+            }
+            kinds[k] = (kinds.get(k) ?? 0) + 1
+        }
+        for e in kinds.entries().sort_by(|e| -e.1) {
+            out.print("{e.1} {e.0}")
+        }
+    }
+    0
+}
+
+fn kind(r: ir.Rhs) -> Str {
+    match r {
+        Prim(n, t, _, _) => "Prim {n} {lower.show(t).split("[")[0]}",
+        Bin(op, t, ..) => "Bin {op} {lower.show(t).split("[")[0]}",
+        Get(_, _, ss) => "Get {ss.len()} steps {"{ss}".split("(")[0]}",
+        _ => "{r}".split("(")[0],
+    }
+}

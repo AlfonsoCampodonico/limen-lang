@@ -1,0 +1,307 @@
+// How values are laid out in memory, for the debug backend: the size and
+// alignment of every concrete type, and where each field and each
+// variant's payload sits. It must match the C structs selfhost/cgen.lmn
+// writes, since native code and C code share these values (cgen.type_defs:
+// a struct is its fields in order; an enum is `{ int32_t tag; union { struct
+// { payload } vK; } u; }`, or a pointer to `{ int64_t rc; ... }` when it
+// holds itself by value; an array is `{ T a[N]; }`).
+use lower
+use types
+
+pub struct Shape {
+    pub size: Int,
+    pub align: Int,
+}
+
+// Where a field is, and its type.
+pub struct Field {
+    pub offset: Int,
+    pub ty: types.Ty,
+}
+
+pub struct Layout {
+    ro: lower.Ro,
+    shapes: Map[Str, Shape],
+    boxed: Map[Str, Bool],
+}
+
+pub fn new(ro: lower.Ro) -> Layout {
+    Layout { ro, shapes: map(), boxed: map() }
+}
+
+fn round(x: Int, a: Int) -> Int {
+    (x + a - 1) / a * a
+}
+
+pub fn is_enum(self: Layout, t: types.Ty) -> Bool {
+    match t {
+        TNamed(n, _) => self.ro.enums.contains(n),
+        _ => false,
+    }
+}
+
+fn by_value(t: types.Ty) -> List[types.Ty] {
+    match t {
+        TNamed(..) | TArray(..) => [t],
+        _ => [],
+    }
+}
+
+fn contents(self: Layout, t: types.Ty) -> List[types.Ty] {
+    match t {
+        TNamed(..) => if self.is_enum(t) {
+            lower.variants(self.ro, t).flat_map(|v| v.1).flat_map(by_value)
+        } else {
+            lower.field_types(self.ro, t).map(|f| f.1).flat_map(by_value)
+        },
+        TArray(e, _) => by_value(e),
+        _ => [],
+    }
+}
+
+// An enum that holds itself by value is boxed: a pointer to a counted
+// object (cgen.compute_boxed).
+pub fn is_boxed(mut self: Layout, t: types.Ty) -> Bool {
+    if !self.is_enum(t) {
+        return false
+    }
+    let k = lower.show(t)
+    match self.boxed.get(k) {
+        Some(b) => {
+            return b
+        },
+        None => {},
+    }
+    let mut seen: List[types.Ty] = []
+    let mut todo = [t]
+    let mut found = false
+    while !todo.is_empty() && !found {
+        let u = todo[0]
+        todo = todo.skip(1)
+        let mut next: List[types.Ty] = []
+        for w in self.contents(u) {
+            if w == t {
+                found = true
+            }
+            if !seen.contains(w) {
+                seen.push(w)
+                next.push(w)
+            }
+        }
+        todo = next + todo
+    }
+    self.boxed[k] = found
+    found
+}
+
+fn lane_size(l: types.Ty) -> Int {
+    match l {
+        TInt | TFloat => 8,
+        TFloat32 => 4,
+        TFixed(_, b) => b / 8,
+        _ => 1,
+    }
+}
+
+// The size and alignment of a value of type `t`.
+pub fn shape(mut self: Layout, t: types.Ty) -> Shape {
+    match t {
+        TInt | TFloat => Shape { size: 8, align: 8 },
+        TFloat32 => Shape { size: 4, align: 4 },
+        TBool | TUnit => Shape { size: 1, align: 1 },
+        TFixed(_, b) => Shape { size: b / 8, align: b / 8 },
+        TSimd(l, TLen(n)) => Shape { size: n * lane_size(l), align: lane_size(l) },
+        TNamed(..) | TArray(..) => {
+            let k = lower.show(t)
+            match self.shapes.get(k) {
+                Some(s) => {
+                    return s
+                },
+                None => {},
+            }
+            let s = self.composite(t)
+            self.shapes[k] = s
+            s
+        },
+        // strings, bytes, lists, maps, closures, capabilities, `dyn`
+        // values, channels, groups, atomics, shared values, `mut`
+        // parameters: pointers
+        _ => Shape { size: 8, align: 8 },
+    }
+}
+
+// The fields of a C struct of these types, in order: their offsets, and
+// the struct's shape.
+fn place(mut self: Layout, tys: List[types.Ty]) -> (List[Int], Shape) {
+    let mut off = 0
+    let mut align = 1
+    let mut offs: List[Int] = []
+    for t in tys {
+        let s = self.shape(t)
+        off = round(off, s.align)
+        offs.push(off)
+        off = off + s.size
+        align = align.max(s.align)
+    }
+    // an empty struct is `char empty_;`
+    let size = if tys.is_empty() { 1 } else { round(off, align) }
+    (offs, Shape { size, align })
+}
+
+fn composite(mut self: Layout, t: types.Ty) -> Shape {
+    match t {
+        TArray(e, TLen(n)) => {
+            let s = self.shape(e)
+            Shape { size: s.size * n.max(1), align: s.align }
+        },
+        _ => if self.is_boxed(t) {
+            Shape { size: 8, align: 8 }
+        } else if self.is_enum(t) {
+            self.enum_body(t).1
+        } else {
+            let tys = lower.field_types(self.ro, t).map(|f| f.1)
+            self.place(tys).1
+        },
+    }
+}
+
+// An enum's body (boxed or not): where the union is, and the body's
+// shape.
+fn enum_body(mut self: Layout, t: types.Ty) -> (Int, Shape) {
+    let boxed = self.is_boxed(t)
+    let head = if boxed { 12 } else { 4 }
+    let head_align = if boxed { 8 } else { 4 }
+    let vs = lower.variants(self.ro, t)
+    if !vs.any(|v| !v.1.is_empty()) {
+        return (head, Shape { size: round(head, head_align), align: head_align })
+    }
+    let mut usize = 0
+    let mut ualign = 1
+    for v in vs {
+        if !v.1.is_empty() {
+            let s = self.place(v.1).1
+            usize = usize.max(s.size)
+            ualign = ualign.max(s.align)
+        }
+    }
+    let uoff = round(head, ualign)
+    let align = head_align.max(ualign)
+    (uoff, Shape { size: round(uoff + round(usize, ualign), align), align })
+}
+
+// The fields of a struct (or a tuple), in order.
+pub fn fields(mut self: Layout, t: types.Ty) -> List[Field] {
+    let tys = lower.field_types(self.ro, t).map(|f| f.1)
+    let (offs, _) = self.place(tys)
+    tys.with_index().map(|x| Field { offset: offs[x.0], ty: x.1 })
+}
+
+// The offset of an enum's tag: 0 in the value, or 8 in a boxed enum's
+// object (after its count).
+pub fn tag_offset(mut self: Layout, t: types.Ty) -> Int {
+    if self.is_boxed(t) { 8 } else { 0 }
+}
+
+// The payload of variant `k`, from the start of the enum's body (the
+// value, or a boxed enum's object).
+pub fn payload(mut self: Layout, t: types.Ty, k: Int) -> List[Field] {
+    let (uoff, _) = self.enum_body(t)
+    let tys = lower.variants(self.ro, t)[k].1
+    let (offs, _) = self.place(tys)
+    tys.with_index().map(|x| Field { offset: uoff + offs[x.0], ty: x.1 })
+}
+
+// The size of a boxed enum's object, for w_alloc_k.
+pub fn box_size(mut self: Layout, t: types.Ty) -> Int {
+    self.enum_body(t).1.size
+}
+
+// An array's element offset: `i` times the element's size.
+pub fn elem_size(mut self: Layout, t: types.Ty) -> Int {
+    match t {
+        TArray(e, _) | TList(e) => self.shape(e).size,
+        _ => panic("layout.elem_size"),
+    }
+}
+
+// ---------- the C calling convention: System V, x86-64 ----------
+
+// How a value is passed or returned: in integer registers, in SSE
+// registers (one class per eightbyte), or in memory.
+pub enum Class {
+    // one entry per eightbyte: true for SSE, false for INTEGER
+    Regs(List[Bool]),
+    Memory,
+}
+
+// Every scalar inside `t`, at its offset, with whether it is a float: what
+// the classification looks at. A union's members all count.
+fn scalars(mut self: Layout, t: types.Ty, base: Int, mut out: List[(Int, Bool)]) {
+    match t {
+        TFloat | TFloat32 => out.push((base, true)),
+        TSimd(l, TLen(n)) => {
+            let ls = lane_size(l)
+            let f = l == TFloat || l == TFloat32
+            for i in 0..<n {
+                out.push((base + i * ls, f))
+            }
+        },
+        TArray(e, TLen(n)) => {
+            let es = self.shape(e).size
+            for i in 0..<n {
+                self.scalars(e, base + i * es, mut out)
+            }
+        },
+        TNamed(..) if self.is_boxed(t) => out.push((base, false)),
+        TNamed(..) if self.is_enum(t) => {
+            out.push((base, false))
+            for (k, _) in lower.variants(self.ro, t).with_index() {
+                for f in self.payload(t, k) {
+                    self.scalars(f.ty, base + f.offset, mut out)
+                }
+            }
+        },
+        TNamed(..) => {
+            for f in self.fields(t) {
+                self.scalars(f.ty, base + f.offset, mut out)
+            }
+        },
+        _ => out.push((base, false)),
+    }
+}
+
+// The class of a value of type `t` (System V AMD64 ABI, 3.2.3). Scalars
+// are one INTEGER or SSE eightbyte; aggregates over 16 bytes go in memory;
+// smaller ones are classified eightbyte by eightbyte, SSE only when every
+// scalar in it is a float.
+pub fn class(mut self: Layout, t: types.Ty) -> Class {
+    let s = self.shape(t)
+    match t {
+        TFloat | TFloat32 => {
+            return Regs([true])
+        },
+        // vectors: the backend leaves functions that pass them to C
+        TSimd(..) => {
+            return Memory
+        },
+        TNamed(..) | TArray(..) => {},
+        _ => {
+            return Regs([false])
+        },
+    }
+    if self.is_boxed(t) {
+        return Regs([false])
+    }
+    if s.size > 16 {
+        return Memory
+    }
+    let mut xs: List[(Int, Bool)] = []
+    self.scalars(t, 0, mut xs)
+    let n = (s.size + 7) / 8
+    let mut cls: List[Bool] = []
+    for i in 0..<n {
+        let inside = xs.filter(|x| x.0 / 8 == i)
+        cls.push(!inside.is_empty() && inside.all(|x| x.1))
+    }
+    Regs(cls)
+}

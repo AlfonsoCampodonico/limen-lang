@@ -444,6 +444,11 @@ fn line_col(self: Cg, file: Int, off: Int) -> (Int, Int) {
 
 // `"file:line:col"`, the place a panic reports.
 fn where(self: Cg, sp: ast.Span) -> Str {
+    // the debug backend's thunks take the place as a parameter, so their
+    // C does not change when the code above them moves (mc.th_span)
+    if sp.file < 0 {
+        return "((const char*)(intptr_t)w_{-1 - sp.file})"
+    }
     let (l, col) = self.line_col(sp.file, sp.lo)
     c_string("{diag.path_of(self.files, sp.file)}:{l}:{col}")
 }
@@ -3431,8 +3436,12 @@ fn fn_body(mut self: Cg, f: ir.Fn) {
         },
         None => {},
     }
-    // a checkpoint on entry: deep recursion stops too
-    self.put("  W_CHECK();\n")
+    // a checkpoint on entry: deep recursion stops too (not in the debug
+    // backend's thunks, which stand for one step of the function calling
+    // them, where C has no checkpoint)
+    if !f.fname.starts_with("wth_") {
+        self.put("  W_CHECK();\n")
+    }
     self.stmts("  ", f.body)
     self.put("  w_unreachable();\n}\n\n")
     self.vols = []
@@ -4293,7 +4302,7 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime:
         slotted: [],
         scopes: 0,
         tls: false,
-        mut_self: prog.fns.filter(|f| match f.params {
+        mut_self: (prog.fns + extern_fns).filter(|f| match f.params {
             [v, ..] => v.by_ref,
             [] => false,
         }).map(|f| f.fname),

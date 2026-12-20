@@ -1,0 +1,471 @@
+// x86-64 machine code for the debug backend: an encoder for the small set
+// of instructions the backend uses, written into a byte buffer. Registers
+// are numbered as the hardware numbers them (rax 0 ... r15 15, xmm0 0 ...
+// xmm15 15). Memory operands are always a base register plus a 32-bit
+// displacement, so every load and store has one shape.
+//
+// The encoder knows nothing of symbols: an instruction that refers to one
+// (`call_rel`, `lea_rip`) returns where its 32-bit field is, and the
+// object writer records the relocation.
+
+pub fn rax() -> Int { 0 }
+
+pub fn rcx() -> Int { 1 }
+
+pub fn rdx() -> Int { 2 }
+
+pub fn rbx() -> Int { 3 }
+
+pub fn rsp() -> Int { 4 }
+
+pub fn rbp() -> Int { 5 }
+
+pub fn rsi() -> Int { 6 }
+
+pub fn rdi() -> Int { 7 }
+
+pub fn r8() -> Int { 8 }
+
+pub fn r9() -> Int { 9 }
+
+pub fn r10() -> Int { 10 }
+
+pub fn r11() -> Int { 11 }
+
+// The System V integer argument registers, in order.
+pub fn int_args() -> List[Int] {
+    [7, 6, 2, 1, 8, 9]
+}
+
+// Condition codes, as the low nibble of `jcc` and `setcc`.
+pub fn cc_o() -> Int { 0 }
+
+pub fn cc_no() -> Int { 1 }
+
+pub fn cc_b() -> Int { 2 }
+
+pub fn cc_ae() -> Int { 3 }
+
+pub fn cc_e() -> Int { 4 }
+
+pub fn cc_ne() -> Int { 5 }
+
+pub fn cc_be() -> Int { 6 }
+
+pub fn cc_a() -> Int { 7 }
+
+pub fn cc_p() -> Int { 10 }
+
+pub fn cc_np() -> Int { 11 }
+
+pub fn cc_l() -> Int { 12 }
+
+pub fn cc_ge() -> Int { 13 }
+
+pub fn cc_le() -> Int { 14 }
+
+pub fn cc_g() -> Int { 15 }
+
+// ---------- bytes ----------
+
+pub fn u8(mut b: Bytes, x: Int) {
+    b.push(x & 255)
+}
+
+pub fn u16(mut b: Bytes, x: Int) {
+    b.push(x & 255)
+    b.push((x >> 8) & 255)
+}
+
+pub fn u32(mut b: Bytes, x: Int) {
+    b.push(x & 255)
+    b.push((x >> 8) & 255)
+    b.push((x >> 16) & 255)
+    b.push((x >> 24) & 255)
+}
+
+pub fn u64(mut b: Bytes, x: Int) {
+    u32(mut b, x & 4294967295)
+    u32(mut b, (x >> 32) & 4294967295)
+}
+
+// Overwrite the 32 bits at `at` (a jump's displacement, once its target
+// is known).
+pub fn patch32(mut b: Bytes, at: Int, x: Int) {
+    b.put_u32_le(at, (x & 4294967295).to_uint32())
+}
+
+pub fn fits32(x: Int) -> Bool {
+    x >= -2147483648 && x <= 2147483647
+}
+
+// ---------- prefixes and operands ----------
+
+// REX: W for 64-bit operands, R extends ModRM.reg, B extends ModRM.rm.
+// `byte_regs`: an 8-bit operand in spl, bpl, sil or dil needs a REX even
+// when it is otherwise 0.
+fn rex(mut b: Bytes, w: Bool, reg: Int, rm: Int, byte_regs: Bool) {
+    let mut r = 0
+    if w {
+        r = r | 8
+    }
+    if reg >= 8 {
+        r = r | 4
+    }
+    if rm >= 8 {
+        r = r | 1
+    }
+    if r != 0 || (byte_regs && (reg >= 4 || rm >= 4)) {
+        u8(mut b, 64 | r)
+    }
+}
+
+fn modrm(mut b: Bytes, md: Int, reg: Int, rm: Int) {
+    u8(mut b, (md << 6) | ((reg & 7) << 3) | (rm & 7))
+}
+
+// [base + disp32]: mod 10, with a SIB byte when the base is rsp or r12.
+fn mem(mut b: Bytes, reg: Int, base: Int, disp: Int) {
+    modrm(mut b, 2, reg, base)
+    if (base & 7) == 4 {
+        u8(mut b, 36)
+    }
+    u32(mut b, disp)
+}
+
+fn ops(mut b: Bytes, xs: List[Int]) {
+    for x in xs {
+        u8(mut b, x)
+    }
+}
+
+// An instruction with a register and a memory operand.
+fn rm_mem(mut b: Bytes, prefix: List[Int], w: Bool, op: List[Int], reg: Int, base: Int, disp: Int, byte_regs: Bool) {
+    ops(mut b, prefix)
+    rex(mut b, w, reg, base, byte_regs)
+    ops(mut b, op)
+    mem(mut b, reg, base, disp)
+}
+
+// An instruction with two register operands.
+fn rm_reg(mut b: Bytes, prefix: List[Int], w: Bool, op: List[Int], reg: Int, rm: Int, byte_regs: Bool) {
+    ops(mut b, prefix)
+    rex(mut b, w, reg, rm, byte_regs)
+    ops(mut b, op)
+    modrm(mut b, 3, reg, rm)
+}
+
+// ---------- moves ----------
+
+// dst = 64 bits at [base + disp]
+pub fn load(mut b: Bytes, dst: Int, base: Int, disp: Int) {
+    rm_mem(mut b, [], true, [139], dst, base, disp, false)
+}
+
+// [base + disp] = 64 bits of src
+pub fn store(mut b: Bytes, base: Int, disp: Int, src: Int) {
+    rm_mem(mut b, [], true, [137], src, base, disp, false)
+}
+
+// dst = the `size` bytes at [base + disp], sign- or zero-extended to 64
+// bits.
+pub fn load_n(mut b: Bytes, dst: Int, base: Int, disp: Int, size: Int, signed: Bool) {
+    if size == 8 {
+        load(mut b, dst, base, disp)
+    } else if size == 4 {
+        if signed {
+            rm_mem(mut b, [], true, [99], dst, base, disp, false)
+        } else {
+            rm_mem(mut b, [], false, [139], dst, base, disp, false)
+        }
+    } else if size == 2 {
+        rm_mem(mut b, [], true, [15, if signed { 191 } else { 183 }], dst, base, disp, false)
+    } else {
+        rm_mem(mut b, [], true, [15, if signed { 190 } else { 182 }], dst, base, disp, false)
+    }
+}
+
+// The low `size` bytes of src to [base + disp].
+pub fn store_n(mut b: Bytes, base: Int, disp: Int, src: Int, size: Int) {
+    if size == 8 {
+        store(mut b, base, disp, src)
+    } else if size == 4 {
+        rm_mem(mut b, [], false, [137], src, base, disp, false)
+    } else if size == 2 {
+        rm_mem(mut b, [102], false, [137], src, base, disp, false)
+    } else {
+        rm_mem(mut b, [], false, [136], src, base, disp, true)
+    }
+}
+
+// dst = src
+pub fn mov(mut b: Bytes, dst: Int, src: Int) {
+    if dst != src {
+        rm_reg(mut b, [], true, [137], src, dst, false)
+    }
+}
+
+// dst = x
+pub fn mov_imm(mut b: Bytes, dst: Int, x: Int) {
+    if x >= 0 && x <= 4294967295 {
+        // mov r32, imm32 zero-extends
+        rex(mut b, false, 0, dst, false)
+        u8(mut b, 184 + (dst & 7))
+        u32(mut b, x)
+    } else if fits32(x) {
+        rex(mut b, true, 0, dst, false)
+        u8(mut b, 199)
+        modrm(mut b, 3, 0, dst)
+        u32(mut b, x)
+    } else {
+        rex(mut b, true, 0, dst, false)
+        u8(mut b, 184 + (dst & 7))
+        u64(mut b, x)
+    }
+}
+
+// dst = base + disp
+pub fn lea(mut b: Bytes, dst: Int, base: Int, disp: Int) {
+    rm_mem(mut b, [], true, [141], dst, base, disp, false)
+}
+
+// dst = the address of a symbol: `lea dst, [rip + disp32]`. Returns where
+// the displacement is, for an R_X86_64_PC32 relocation with addend -4.
+pub fn lea_rip(mut b: Bytes, dst: Int) -> Int {
+    rex(mut b, true, dst, 0, false)
+    u8(mut b, 141)
+    modrm(mut b, 0, dst, 5)
+    let at = b.len()
+    u32(mut b, 0)
+    at
+}
+
+// ---------- arithmetic ----------
+
+// The ALU operations taking `dst op= src`, by their opcode.
+pub fn op_add() -> Int { 1 }
+
+pub fn op_or() -> Int { 9 }
+
+pub fn op_and() -> Int { 33 }
+
+pub fn op_sub() -> Int { 41 }
+
+pub fn op_xor() -> Int { 49 }
+
+pub fn op_cmp() -> Int { 57 }
+
+pub fn alu(mut b: Bytes, op: Int, dst: Int, src: Int) {
+    rm_reg(mut b, [], true, [op], src, dst, false)
+}
+
+// The same on the low 32 bits (for UInt32 and smaller), zeroing the rest.
+pub fn alu32(mut b: Bytes, op: Int, dst: Int, src: Int) {
+    rm_reg(mut b, [], false, [op], src, dst, false)
+}
+
+// dst = dst + x, for a constant
+pub fn add_imm(mut b: Bytes, dst: Int, x: Int) {
+    rex(mut b, true, 0, dst, false)
+    u8(mut b, 129)
+    modrm(mut b, 3, 0, dst)
+    u32(mut b, x)
+}
+
+// dst = dst - x, for a constant
+pub fn sub_imm(mut b: Bytes, dst: Int, x: Int) {
+    rex(mut b, true, 0, dst, false)
+    u8(mut b, 129)
+    modrm(mut b, 3, 5, dst)
+    u32(mut b, x)
+}
+
+// compare dst with a constant
+pub fn cmp_imm(mut b: Bytes, dst: Int, x: Int) {
+    rex(mut b, true, 0, dst, false)
+    u8(mut b, 129)
+    modrm(mut b, 3, 7, dst)
+    u32(mut b, x)
+}
+
+// dst = dst * src (signed; OF set on overflow)
+pub fn imul(mut b: Bytes, dst: Int, src: Int) {
+    rm_reg(mut b, [], true, [15, 175], dst, src, false)
+}
+
+// rdx:rax = sign extension of rax
+pub fn cqo(mut b: Bytes) {
+    ops(mut b, [72, 153])
+}
+
+// rax = rdx:rax / src, rdx = the remainder; signed
+pub fn idiv(mut b: Bytes, src: Int) {
+    rm_reg(mut b, [], true, [247], 7, src, false)
+}
+
+// unsigned
+pub fn udiv(mut b: Bytes, src: Int) {
+    rm_reg(mut b, [], true, [247], 6, src, false)
+}
+
+pub fn neg(mut b: Bytes, dst: Int) {
+    rm_reg(mut b, [], true, [247], 3, dst, false)
+}
+
+pub fn bit_not(mut b: Bytes, dst: Int) {
+    rm_reg(mut b, [], true, [247], 2, dst, false)
+}
+
+// Shifts of dst by cl: 4 shl, 5 shr, 7 sar.
+pub fn shift_cl(mut b: Bytes, kind: Int, dst: Int) {
+    rm_reg(mut b, [], true, [211], kind, dst, false)
+}
+
+// dst = 1 if the condition holds, else 0 (all 64 bits)
+pub fn setcc(mut b: Bytes, cc: Int, dst: Int) {
+    rm_reg(mut b, [], false, [15, 144 + cc], 0, dst, true)
+    // movzx dst, dst8
+    rm_reg(mut b, [], false, [15, 182], dst, dst, true)
+}
+
+// test dst, dst
+pub fn test(mut b: Bytes, dst: Int) {
+    rm_reg(mut b, [], true, [133], dst, dst, false)
+}
+
+// lock xadd [base + disp], src: add src to the memory atomically, src =
+// the old value
+pub fn lock_xadd(mut b: Bytes, base: Int, disp: Int, src: Int) {
+    rm_mem(mut b, [240], true, [15, 193], src, base, disp, false)
+}
+
+// ---------- floats ----------
+
+// xmm = the double at [base + disp]
+pub fn load_f64(mut b: Bytes, x: Int, base: Int, disp: Int) {
+    rm_mem(mut b, [242], false, [15, 16], x, base, disp, false)
+}
+
+pub fn store_f64(mut b: Bytes, base: Int, disp: Int, x: Int) {
+    rm_mem(mut b, [242], false, [15, 17], x, base, disp, false)
+}
+
+pub fn load_f32(mut b: Bytes, x: Int, base: Int, disp: Int) {
+    rm_mem(mut b, [243], false, [15, 16], x, base, disp, false)
+}
+
+pub fn store_f32(mut b: Bytes, base: Int, disp: Int, x: Int) {
+    rm_mem(mut b, [243], false, [15, 17], x, base, disp, false)
+}
+
+// The scalar double operations `x op= y`: 88 add, 89 mul, 92 sub, 94 div.
+pub fn op_fadd() -> Int { 88 }
+
+pub fn op_fmul() -> Int { 89 }
+
+pub fn op_fsub() -> Int { 92 }
+
+pub fn op_fdiv() -> Int { 94 }
+
+pub fn fop(mut b: Bytes, op: Int, x: Int, y: Int) {
+    rm_reg(mut b, [242], false, [15, op], x, y, false)
+}
+
+// Compare two doubles, setting ZF, PF and CF (unordered: all three).
+pub fn ucomisd(mut b: Bytes, x: Int, y: Int) {
+    rm_reg(mut b, [102], false, [15, 46], x, y, false)
+}
+
+// xmm = the 64 bits of r
+pub fn movq_to_x(mut b: Bytes, x: Int, r: Int) {
+    rm_reg(mut b, [102], true, [15, 110], x, r, false)
+}
+
+// r = the 64 bits of xmm
+pub fn movq_from_x(mut b: Bytes, r: Int, x: Int) {
+    rm_reg(mut b, [102], true, [15, 126], x, r, false)
+}
+
+// xmm = (double) r
+pub fn cvtsi2sd(mut b: Bytes, x: Int, r: Int) {
+    rm_reg(mut b, [242], true, [15, 42], x, r, false)
+}
+
+// r = (int64) xmm, truncated
+pub fn cvttsd2si(mut b: Bytes, r: Int, x: Int) {
+    rm_reg(mut b, [242], true, [15, 44], r, x, false)
+}
+
+// ---------- control ----------
+
+// A jump or call with a 32-bit displacement: returns where the
+// displacement is. Relative to the end of the instruction, which is that
+// place plus 4.
+pub fn jmp(mut b: Bytes) -> Int {
+    u8(mut b, 233)
+    let at = b.len()
+    u32(mut b, 0)
+    at
+}
+
+pub fn jcc(mut b: Bytes, cc: Int) -> Int {
+    ops(mut b, [15, 128 + cc])
+    let at = b.len()
+    u32(mut b, 0)
+    at
+}
+
+// Point the displacement at `at` to `target`.
+pub fn bind(mut b: Bytes, at: Int, target: Int) {
+    patch32(mut b, at, target - (at + 4))
+}
+
+// call rel32: R_X86_64_PLT32 with addend -4 at the returned place.
+pub fn call_rel(mut b: Bytes) -> Int {
+    u8(mut b, 232)
+    let at = b.len()
+    u32(mut b, 0)
+    at
+}
+
+// call *r
+pub fn call_reg(mut b: Bytes, r: Int) {
+    rm_reg(mut b, [], false, [255], 2, r, false)
+}
+
+pub fn ret(mut b: Bytes) {
+    u8(mut b, 195)
+}
+
+pub fn ud2(mut b: Bytes) {
+    ops(mut b, [15, 11])
+}
+
+// The prologue every function starts with: push rbp; mov rbp, rsp; sub
+// rsp, frame. 1 + 3 + 7 bytes, which the unwind table's instructions
+// count on (elf.eh_frame).
+pub fn prologue(mut b: Bytes, frame: Int) {
+    u8(mut b, 85)
+    ops(mut b, [72, 137, 229])
+    rex(mut b, true, 0, 4, false)
+    u8(mut b, 129)
+    modrm(mut b, 3, 5, 4)
+    u32(mut b, frame)
+}
+
+// leave; ret
+pub fn epilogue(mut b: Bytes) {
+    u8(mut b, 201)
+    u8(mut b, 195)
+}
+
+// dst = the 64 bits at a symbol's place: `mov dst, [rip + disp32]`, for a
+// GOT entry (R_X86_64_REX_GOTPCRELX, addend -4, at the returned place).
+pub fn load_rip(mut b: Bytes, dst: Int) -> Int {
+    rex(mut b, true, dst, 0, false)
+    u8(mut b, 139)
+    modrm(mut b, 0, dst, 5)
+    let at = b.len()
+    u32(mut b, 0)
+    at
+}

@@ -1,0 +1,320 @@
+// An object (selfhost/obj.lmn) as an ELF relocatable file for Linux, on
+// x86-64 or arm64, with an `.eh_frame` so a panic can unwind through the
+// debug backend's functions as it does through C's.
+use obj
+
+pub fn x86_64() -> Int { 62 }
+
+pub fn aarch64() -> Int { 183 }
+
+fn u8(mut b: Bytes, x: Int) {
+    b.push(x & 255)
+}
+
+fn u16(mut b: Bytes, x: Int) {
+    u8(mut b, x)
+    u8(mut b, x >> 8)
+}
+
+fn u32(mut b: Bytes, x: Int) {
+    u16(mut b, x & 65535)
+    u16(mut b, (x >> 16) & 65535)
+}
+
+fn u64(mut b: Bytes, x: Int) {
+    u32(mut b, x & 4294967295)
+    u32(mut b, (x >> 32) & 4294967295)
+}
+
+// DWARF's variable-length numbers.
+pub fn uleb(mut b: Bytes, x: Int) {
+    let mut v = x
+    while true {
+        let byte = v & 127
+        v = v >> 7
+        if v == 0 {
+            u8(mut b, byte)
+            return
+        }
+        u8(mut b, byte | 128)
+    }
+}
+
+pub fn sleb(mut b: Bytes, x: Int) {
+    let mut v = x
+    while true {
+        let byte = v & 127
+        v = v >> 7
+        let done = (v == 0 && (byte & 64) == 0) || (v == -1 && (byte & 64) != 0)
+        if done {
+            u8(mut b, byte)
+            return
+        }
+        u8(mut b, byte | 128)
+    }
+}
+
+// ---------- unwind tables ----------
+
+// The call frame information of every function in `codes`, all of which
+// begin with the same prologue (x64.prologue): one CIE, then one FDE
+// each. The FDEs' first field after the CIE pointer is the function's
+// start, relative to that place (pcrel sdata4), which the returned
+// places get relocations for, against the code's section.
+fn eh_frame(machine: Int, codes: List[obj.Code]) -> (Bytes, List[(Int, Int)]) {
+    let mut b = bytes([])
+    let mut cie = bytes([])
+    u32(mut cie, 0)
+    u8(mut cie, 1)
+    // "zR"
+    u8(mut cie, 122)
+    u8(mut cie, 82)
+    u8(mut cie, 0)
+    uleb(mut cie, if machine == x86_64() { 1 } else { 4 })
+    sleb(mut cie, -8)
+    let ra = if machine == x86_64() { 16 } else { 30 }
+    uleb(mut cie, ra)
+    // augmentation data: the FDEs' pointers are pcrel sdata4
+    uleb(mut cie, 1)
+    u8(mut cie, 27)
+    if machine == x86_64() {
+        // CFA = rsp + 8; the return address at CFA - 8
+        u8(mut cie, 12)
+        uleb(mut cie, 7)
+        uleb(mut cie, 8)
+        u8(mut cie, 128 + 16)
+        uleb(mut cie, 1)
+    } else {
+        // CFA = sp + 0
+        u8(mut cie, 12)
+        uleb(mut cie, 31)
+        uleb(mut cie, 0)
+    }
+    while (cie.len() + 4) % 8 != 0 {
+        cie.push(0)
+    }
+    u32(mut b, cie.len())
+    b.push_all(cie)
+    let mut places: List[(Int, Int)] = []
+    for c in codes {
+        let start = b.len()
+        let mut f = bytes([])
+        // the CIE pointer: from this field back to the CIE
+        u32(mut f, start + 4)
+        places.push((start + 8, c.start))
+        u32(mut f, 0)
+        u32(mut f, c.len)
+        uleb(mut f, 0)
+        if machine == x86_64() {
+            // after push rbp: CFA = rsp + 16, rbp saved at CFA - 16
+            u8(mut f, 64 + 1)
+            u8(mut f, 14)
+            uleb(mut f, 16)
+            u8(mut f, 128 + 6)
+            uleb(mut f, 2)
+            // after mov rbp, rsp: CFA = rbp + 16
+            u8(mut f, 64 + 3)
+            u8(mut f, 13)
+            uleb(mut f, 6)
+        } else {
+            // stp x29, x30, [sp, -16]!; mov x29, sp: CFA = x29 + 16, x29 at
+            // CFA - 16, x30 at CFA - 8
+            u8(mut f, 64 + 1)
+            u8(mut f, 14)
+            uleb(mut f, 16)
+            u8(mut f, 128 + 29)
+            uleb(mut f, 2)
+            u8(mut f, 128 + 30)
+            uleb(mut f, 1)
+            u8(mut f, 64 + 1)
+            u8(mut f, 13)
+            uleb(mut f, 29)
+        }
+        while (f.len() + 4) % 8 != 0 {
+            f.push(0)
+        }
+        u32(mut b, f.len())
+        b.push_all(f)
+    }
+    // the terminator
+    u32(mut b, 0)
+    (b, places)
+}
+
+// ---------- the file ----------
+
+struct Section {
+    name: Str,
+    kind: Int,
+    flags: Int,
+    data: Bytes,
+    link: Int,
+    info: Int,
+    align: Int,
+    entsize: Int,
+}
+
+fn reloc_type(machine: Int, kind: Int) -> Int {
+    if machine == x86_64() {
+        if kind == obj.pc32() {
+            2
+        } else if kind == obj.plt32() {
+            4
+        } else if kind == obj.got32() {
+            // R_X86_64_REX_GOTPCRELX
+            42
+        } else {
+            1
+        }
+    } else {
+        // R_AARCH64_PREL32, R_AARCH64_CALL26, R_AARCH64_ABS64
+        if kind == obj.pc32() {
+            261
+        } else if kind == obj.plt32() {
+            283
+        } else {
+            257
+        }
+    }
+}
+
+fn rela(mut b: Bytes, at: Int, sym: Int, typ: Int, addend: Int) {
+    u64(mut b, at)
+    u64(mut b, (sym << 32) | typ)
+    u64(mut b, addend)
+}
+
+// The ELF file of `o` for `machine`.
+pub fn write(machine: Int, o: obj.Obj) -> Bytes {
+    let (eh, eh_places) = eh_frame(machine, o.codes)
+    // symbols: the null one, one per section that can be relocated
+    // against (.text, .rodata, .data), then the locals, then the globals
+    let mut strtab = bytes([0])
+    let mut syms = bytes([])
+    for _ in 0..<24 {
+        syms.push(0)
+    }
+    for s in [1, 2, 3] {
+        u32(mut syms, 0)
+        u8(mut syms, 3)
+        u8(mut syms, 0)
+        u16(mut syms, s)
+        u64(mut syms, 0)
+        u64(mut syms, 0)
+    }
+    let mut index: List[Int] = o.syms.map(|_| 0)
+    let mut next = 4
+    let mut first_global = 0
+    for pass in [false, true] {
+        if pass {
+            first_global = next
+        }
+        for (i, s) in o.syms.with_index() {
+            let global = s.global || s.sect == obj.undef()
+            if global != pass {
+                continue
+            }
+            index[i] = next
+            next = next + 1
+            u32(mut syms, strtab.len())
+            strtab.push_all(s.name.to_bytes())
+            strtab.push(0)
+            let typ = if s.func { 2 } else if s.sect == obj.undef() { 0 } else { 1 }
+            u8(mut syms, ((if global { 1 } else { 0 }) << 4) | typ)
+            u8(mut syms, 0)
+            u16(mut syms, s.sect)
+            u64(mut syms, s.value)
+            u64(mut syms, s.size)
+        }
+    }
+    let mut rtext = bytes([])
+    let mut rdata = bytes([])
+    for r in o.relocs {
+        let typ = reloc_type(machine, r.kind)
+        if r.sect == obj.text() {
+            rela(mut rtext, r.at, index[r.sym], typ, r.addend)
+        } else {
+            rela(mut rdata, r.at, index[r.sym], typ, r.addend)
+        }
+    }
+    let mut reh = bytes([])
+    for (at, start) in eh_places {
+        // pcrel to .text's section symbol (1) + the function's start
+        rela(mut reh, at, 1, reloc_type(machine, obj.pc32()), start)
+    }
+    // the sections, in order; their indexes are fixed: 1 .text, 2 .rodata,
+    // 3 .data, 4 .eh_frame, 5-7 the relocations, 8 .symtab, 9 .strtab,
+    // 10 .shstrtab, 11 .note.GNU-stack
+    let sections = [
+        Section { name: ".text", kind: 1, flags: 6, data: o.text, link: 0, info: 0, align: 16, entsize: 0 },
+        Section { name: ".rodata", kind: 1, flags: 2, data: o.rodata, link: 0, info: 0, align: 16, entsize: 0 },
+        Section { name: ".data", kind: 1, flags: 3, data: o.data, link: 0, info: 0, align: 16, entsize: 0 },
+        Section { name: ".eh_frame", kind: 1, flags: 2, data: eh, link: 0, info: 0, align: 8, entsize: 0 },
+        Section { name: ".rela.text", kind: 4, flags: 64, data: rtext, link: 8, info: 1, align: 8, entsize: 24 },
+        Section { name: ".rela.data", kind: 4, flags: 64, data: rdata, link: 8, info: 3, align: 8, entsize: 24 },
+        Section { name: ".rela.eh_frame", kind: 4, flags: 64, data: reh, link: 8, info: 4, align: 8, entsize: 24 },
+        Section { name: ".symtab", kind: 2, flags: 0, data: syms, link: 9, info: first_global, align: 8, entsize: 24 },
+        Section { name: ".strtab", kind: 3, flags: 0, data: strtab, link: 0, info: 0, align: 1, entsize: 0 },
+        Section { name: ".shstrtab", kind: 3, flags: 0, data: bytes([]), link: 0, info: 0, align: 1, entsize: 0 },
+        Section { name: ".note.GNU-stack", kind: 1, flags: 0, data: bytes([]), link: 0, info: 0, align: 1, entsize: 0 },
+    ]
+    let mut shstr = bytes([0])
+    let mut names: List[Int] = []
+    for s in sections {
+        names.push(shstr.len())
+        shstr.push_all(s.name.to_bytes())
+        shstr.push(0)
+    }
+    let mut out = bytes([127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    let shnum = sections.len() + 1
+    // the header is filled in once the sections' places are known
+    for _ in 16..<64 {
+        out.push(0)
+    }
+    let mut places: List[(Int, Int)] = []
+    for (i, s) in sections.with_index() {
+        let data = if s.name == ".shstrtab" { shstr } else { s.data }
+        obj.align(mut out, s.align)
+        places.push((out.len(), data.len()))
+        out.push_all(data)
+    }
+    obj.align(mut out, 8)
+    let shoff = out.len()
+    for _ in 0..<64 {
+        out.push(0)
+    }
+    for (i, s) in sections.with_index() {
+        u32(mut out, names[i])
+        u32(mut out, s.kind)
+        u64(mut out, s.flags)
+        u64(mut out, 0)
+        u64(mut out, places[i].0)
+        u64(mut out, places[i].1)
+        u32(mut out, s.link)
+        u32(mut out, s.info)
+        u64(mut out, s.align)
+        u64(mut out, s.entsize)
+    }
+    let mut h = bytes([])
+    // e_type REL, e_machine, e_version
+    u16(mut h, 1)
+    u16(mut h, machine)
+    u32(mut h, 1)
+    // e_entry, e_phoff, e_shoff
+    u64(mut h, 0)
+    u64(mut h, 0)
+    u64(mut h, shoff)
+    // e_flags, e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum,
+    // e_shstrndx
+    u32(mut h, 0)
+    u16(mut h, 64)
+    u16(mut h, 0)
+    u16(mut h, 0)
+    u16(mut h, 64)
+    u16(mut h, shnum)
+    u16(mut h, 10)
+    for (i, x) in h.to_list().with_index() {
+        out[16 + i] = x
+    }
+    out
+}
