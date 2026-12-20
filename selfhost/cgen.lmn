@@ -3436,8 +3436,12 @@ fn fn_body(mut self: Cg, f: ir.Fn) {
         },
         None => {},
     }
-    // a checkpoint on entry: deep recursion stops too
-    self.put("  W_CHECK();\n")
+    // a checkpoint on entry: deep recursion stops too (not in the debug
+    // backend's thunks, which stand for one step of the function calling
+    // them, where C has no checkpoint)
+    if !f.fname.starts_with("wth_") {
+        self.put("  W_CHECK();\n")
+    }
     self.stmts("  ", f.body)
     self.put("  w_unreachable();\n}\n\n")
     self.vols = []
