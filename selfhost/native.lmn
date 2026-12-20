@@ -1388,6 +1388,10 @@ pub struct UnitC {
     // the debug backend's object for the unit's functions (selfhost/mc.lmn),
     // or empty: `c` is then all of it
     pub obj: Str,
+    // the C of the thunks the object calls (any unit's object may have
+    // made the same ones), and their names
+    pub thunks: Str,
+    pub thunk_names: List[Str],
 }
 
 // A unit or the shared part: its objects, from the cache (`texts` empty)
@@ -1403,13 +1407,22 @@ struct Got {
     line: Str,
     calls: List[Str],
     requests: List[Str],
+    // the thunks its object calls, and their C when the unit was made now
+    thunks: List[Str],
+    thunk_c: Str,
 }
 
 // A unit's entry: `tls` or `-` and its objects, then the functions of
 // other units it calls (`c NAME`) and the instances it requests (`i
 // REQUEST`).
-fn unit_line(t: Bool, keys: List[Str], calls: List[Str], requests: List[Str]) -> Str {
-    ([(if t { "tls" } else { "-" }) + " " + keys.join(" ")] + calls.map(|c| "c " + c) + requests.map(|r| "i " + r)).join("\n")
+fn unit_line(t: Bool, keys: List[Str], calls: List[Str], requests: List[Str], thunks: List[Str]) -> Str {
+    ([(if t { "tls" } else { "-" }) + " " + keys.join(" ")] + calls.map(|c| "c " + c) + requests.map(|r| "i " + r) + thunks.map(|x| "t " + x)).join("\n")
+}
+
+// Where the cache says which object has a thunk (the debug backend's): a
+// line `tls KEY` or `- KEY`.
+fn thunk_entry(udir: Str, name: Str) -> Str {
+    paths.concat(udir, "thunk-" + name)
 }
 
 // The unit a function of the program belongs to: its module, "" for the
@@ -1448,14 +1461,29 @@ fn unit_entry(self: Builder, dir: Str, entry: Str) -> Option[Got] {
     }
     let mut calls: List[Str] = []
     let mut requests: List[Str] = []
+    let mut thunks: List[Str] = []
     for l in lines.skip(1) {
         if l.starts_with("c ") {
             calls.push(l.slice(2, l.len()))
         } else if l.starts_with("i ") {
             requests.push(l.slice(2, l.len()))
+        } else if l.starts_with("t ") {
+            thunks.push(l.slice(2, l.len()))
         }
     }
-    Some(Got { objs, texts: [], blobs: [], tls: words[0] == "tls", entry, line: "", calls, requests })
+    // its thunks' objects must be in the cache too
+    let udir = paths.concat(dir, "units")
+    for t in thunks {
+        let at = thunk_entry(udir, t)
+        let key = match fs.read(n.in_fs(at)) {
+            Ok(l) => l.split(" ").skip(1).join(""),
+            Err(_) => "",
+        }
+        if key == "" || !fs.exists(n.in_fs(paths.concat(dir, key))) {
+            return None
+        }
+    }
+    Some(Got { objs, texts: [], blobs: [], tls: words[0] == "tls", entry, line: "", calls, requests, thunks, thunk_c: "" })
 }
 
 // A unit's C, or the part's split into pieces (keeping the functions its
@@ -1468,8 +1496,8 @@ fn unit_got(self: Builder, made: UnitC, entry: Str, split: Bool, decls: Str, ctx
         // the debug backend's object alone
         let blobs = [(made.obj, hash.md5_hex(made.obj.to_bytes()) + ".o")]
         let names = blobs.map(|x| x.1)
-        let line = unit_line(false, names, made.calls, made.requests)
-        return Some(Got { objs: names.map(|k| paths.concat(dir, k)), texts: [], blobs, tls: false, entry, line, calls: made.calls, requests: made.requests })
+        let line = unit_line(false, names, made.calls, made.requests, made.thunk_names)
+        return Some(Got { objs: names.map(|k| paths.concat(dir, k)), texts: [], blobs, tls: false, entry, line, calls: made.calls, requests: made.requests, thunks: made.thunk_names, thunk_c: made.thunks })
     }
     let t = c.starts_with(tls_marker())
     let c = if t { c.slice(tls_marker().len(), c.len()) } else { c }
@@ -1495,8 +1523,8 @@ fn unit_got(self: Builder, made: UnitC, entry: Str, split: Bool, decls: Str, ctx
     let blobs = if made.obj == "" { [] } else { [(made.obj, hash.md5_hex(made.obj.to_bytes()) + ".o")] }
     let names = texts.map(|x| x.1) + blobs.map(|x| x.1)
     let objs = names.map(|k| paths.concat(dir, k))
-    let line = unit_line(t, names, made.calls, if split { [] } else { made.requests })
-    Some(Got { objs, texts, blobs, tls: t, entry, line, calls: made.calls, requests: if split { [] } else { made.requests } })
+    let line = unit_line(t, names, made.calls, if split { [] } else { made.requests }, made.thunk_names)
+    Some(Got { objs, texts, blobs, tls: t, entry, line, calls: made.calls, requests: if split { [] } else { made.requests }, thunks: made.thunk_names, thunk_c: made.thunks })
 }
 
 // The objects of a build made of `units`, the runtime's first, each from
@@ -1628,6 +1656,62 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
         Some(g) => plan.push(g),
         None => {},
     }
+    // the debug backend's thunks: each from the object the cache names, or
+    // compiled from the C of the first unit made now that has it
+    let mut covered: Map[Str, Str] = map()
+    let mut thunk_got = Got { objs: [], texts: [], blobs: [], tls: false, entry: "", line: "", calls: [], requests: [], thunks: [], thunk_c: "" }
+    let mut indexed: List[(Str, Str)] = []
+    for g in plan {
+        let mut missing = false
+        for t in g.thunks {
+            if covered.contains(t) {
+                continue
+            }
+            let at = thunk_entry(udir, t)
+            let line = match fs.read(n.in_fs(at)) {
+                Ok(l) => l,
+                Err(_) => "",
+            }
+            let key = line.split(" ").skip(1).join("")
+            if key != "" && fs.exists(n.in_fs(paths.concat(dir, key))) {
+                let _ = fs.touch(n.in_fs(at))
+                let _ = fs.touch(n.in_fs(paths.concat(dir, key)))
+                covered[t] = key
+                if line.starts_with("tls ") {
+                    thunk_got.tls = true
+                }
+            } else {
+                missing = true
+            }
+        }
+        if !missing {
+            continue
+        }
+        let c = g.thunk_c
+        let t = c.starts_with(tls_marker())
+        let c = if t { c.slice(tls_marker().len(), c.len()) } else { c }
+        if !c.starts_with(self.runtime) {
+            return None
+        }
+        let text = decls + c.slice(self.runtime.len(), c.len())
+        let key = hash.md5_hex((text + "\0" + ctx).to_bytes()) + ".o"
+        thunk_got.texts.push((text, key))
+        if t {
+            thunk_got.tls = true
+        }
+        for x in g.thunks {
+            if !covered.contains(x) {
+                covered[x] = key
+                indexed.push((x, (if t { "tls" } else { "-" }) + " " + key))
+            }
+        }
+    }
+    let mut thunk_objs: Map[Str, Bool] = map()
+    for k in covered.values() {
+        thunk_objs[k] = true
+    }
+    thunk_got.objs = thunk_objs.keys().sort().map(|k| paths.concat(dir, k))
+    plan.push(thunk_got)
     // what is not in the cache, compiled
     let mut objs: List[Str] = []
     let mut jobs: List[List[Str]] = []
@@ -1690,7 +1774,12 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
         }
     }
     for g in plan {
-        if (!g.texts.is_empty() || !g.blobs.is_empty()) && !self.write(g.entry, g.line) {
+        if g.entry != "" && (!g.texts.is_empty() || !g.blobs.is_empty()) && !self.write(g.entry, g.line) {
+            return None
+        }
+    }
+    for (t, line) in indexed {
+        if !self.write(thunk_entry(udir, t), line) {
             return None
         }
     }

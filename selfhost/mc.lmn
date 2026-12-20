@@ -150,8 +150,8 @@ fn native_ok(f: ir.Fn) -> Bool {
 // The machine code of `fns`, the functions of one unit (or a whole
 // program), with the thunks and fallbacks cgen writes beside it. `exported`
 // names the functions other units call, which get global symbols.
-// `tag` makes the thunks' names the unit's own: two units' C may each
-// have a thunk of the same text.
+// `tag` goes on the thunks' names: the same thunk text may make different
+// C in another program (its types, its `dyn` tables).
 pub fn unit(ro: lower.Ro, files: List[diag.Source], fns: List[ir.Fn], exported: Map[Str, Bool], tag: Str) -> Unit {
     let mut m = Mc {
         tag,

@@ -40,6 +40,7 @@ use gitdeps
 use ffi
 use hash
 use identity
+use ir
 use lint
 use loader
 use lower
@@ -1137,7 +1138,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         // (selfhost/mc.lmn), Linux x86-64 only for now
         let backend = if n.var("LIMEN_BACKEND") == "native" && native.host(exec) == "Linux x86_64" { "native" } else { "c" }
         let (units, program) = units_of(c, f.files, f.loaded, m.tests, backend)
-        let objs = builder.unit_objects(units, program, |u, roots| Some(unit_c(c, f.files, m.tests && u == "", u, roots, backend == "native")), |requests| part_c(c, f.files, requests), tmp)
+        let objs = builder.unit_objects(units, program, |u, roots| Some(unit_c(c, f.files, m.tests && u == "", u, roots, if backend == "native" { program } else { "" })), |requests| part_c(c, f.files, requests), tmp)
         gitdeps.remove_all(fs, cx.place.locate(tmp))
         let t0 = phases.mark(cx.tm, "units", t0)
         match objs {
@@ -1773,7 +1774,9 @@ fn units_of(c: typecheck.Checked, files: List[diag.Source], loaded: loader.Progr
 // the other units' functions it calls declared, repeated pure calls
 // reused within it and ownership placed by the plain convention (every
 // parameter owned: borrowing is not known across units).
-fn unit_c(c: typecheck.Checked, files: List[diag.Source], tests: Bool, u: Str, roots: Option[List[Str]], machine: Bool) -> native.UnitC {
+// `machine`: with the debug backend, the program's context (units_of),
+// which the thunks' names carry: their C depends on the program's types.
+fn unit_c(c: typecheck.Checked, files: List[diag.Source], tests: Bool, u: Str, roots: Option[List[Str]], machine: Str) -> native.UnitC {
     let (prog, ro, uses) = lower.lower_unit(c.prelude, c.items, c.cx, c.state, tests, true, false, Some(u), roots)
     let mut exported: Map[Str, Bool] = map()
     for f in uses.externs {
@@ -1801,21 +1804,41 @@ fn unit_c(c: typecheck.Checked, files: List[diag.Source], tests: Bool, u: Str, r
     for r in uses.requests {
         requests[lower.encode_request(r)] = true
     }
-    if machine {
-        // the debug backend writes what it can; the rest is C beside it
-        let tag = "_" + hash.md5_hex(("unit\0" + u).to_bytes()).slice(0, 8)
-        let m = mc.unit(ro, files, prog.fns, exported, tag)
+    if machine != "" {
+        // the debug backend writes what it can; the rest is C beside it:
+        // thunks, named by their text, which any unit may share, and the
+        // functions left to C whole
+        let m = mc.unit(ro, files, prog.fns, exported, "_" + hash.md5_hex(("thunks\0" + machine).to_bytes()).slice(0, 8))
+        // a thunk that makes a closure with captures stays with the
+        // closure's function, whose C defines the closure's environment
+        let shared = |f: ir.Fn| f.fname.starts_with("wth_") && !makes_env(f.body)
+        let thunks = m.side.filter(shared)
+        let whole = m.side.filter(|f| !shared(f))
         let mut beside = exported
         for f in m.side + m.natives {
             beside[f.fname] = true
         }
-        // with nothing left for C (no thunks, fallbacks or entry), the unit
-        // is its object alone
-        let alone = m.side.is_empty() && prog.main == "" && prog.tests.is_empty() && prog.benches.is_empty()
-        let side = if alone { "" } else { cgen.unit_program(ro, files, { prog with fns: m.side }, sources.runtime(), uses.externs + m.natives, beside) }
-        return native.UnitC { c: side, calls: calls.keys().sort(), requests: requests.keys().sort(), obj: elf.write(elf.x86_64(), m.obj).to_str() }
+        // with nothing left for C (no fallbacks or entry), the unit is its
+        // object alone
+        let alone = whole.is_empty() && prog.main == "" && prog.tests.is_empty() && prog.benches.is_empty()
+        let side = if alone { "" } else { cgen.unit_program(ro, files, { prog with fns: whole }, sources.runtime(), uses.externs + m.natives + thunks, beside) }
+        let tc = if thunks.is_empty() { "" } else { weak_thunks(cgen.unit_program(ro, files, { prog with fns: thunks, main: "", tests: [], benches: [] }, sources.runtime(), uses.externs + m.natives + whole, beside)) }
+        return native.UnitC { c: side, calls: calls.keys().sort(), requests: requests.keys().sort(), obj: elf.write(elf.x86_64(), m.obj).to_str(), thunks: tc, thunk_names: thunks.map(|f| f.fname).sort() }
     }
-    native.UnitC { c: cgen.unit_program(ro, files, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: requests.keys().sort(), obj: "" }
+    native.UnitC { c: cgen.unit_program(ro, files, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: requests.keys().sort(), obj: "", thunks: "", thunk_names: [] }
+}
+
+fn makes_env(ss: List[ir.Stmt]) -> Bool {
+    ss.any(|s| match s {
+        Let(_, MkClosure(_, _, xs)) | Init(_, MkClosure(_, _, xs)) | Set(_, MkClosure(_, _, xs), _) => !xs.is_empty(),
+        _ => false,
+    })
+}
+
+// The thunks' definitions made weak: two units' C may each have the same
+// thunk, and the link keeps one.
+fn weak_thunks(c: Str) -> Str {
+    c.split("\n").map(|l| if l.ends_with(") \{") && l.contains(" wth_") && !l.starts_with(" ") && !l.starts_with("static ") { "__attribute__((weak)) " + l } else { l }).join("\n")
 }
 
 // The shared part's C, as unit_c in src/native.ml makes it with `part`:
@@ -1839,7 +1862,7 @@ fn part_c(c: typecheck.Checked, files: List[diag.Source], requests: List[Str]) -
         calls[n] = true
     }
     let keep = part.map(|r| if r.2.is_empty() { lower.c_name(r.1) } else { lower.unit_instance_name(lower.c_name(r.1), r.0) })
-    Some(native.UnitC { c: cgen.unit_program(ro, files, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: keep, obj: "" })
+    Some(native.UnitC { c: cgen.unit_program(ro, files, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: keep, obj: "", thunks: "", thunk_names: [] })
 }
 
 // ---------- run, test, new: what bin/main.ml did ----------
