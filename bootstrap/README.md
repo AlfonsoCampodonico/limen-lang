@@ -10,8 +10,8 @@ the commit it was made from. A C compiler is all a build needs:
 sh bootstrap/build.sh          # _build/limen, and _build/limen.c, its C
 ```
 
-`build.sh` downloads the seed once (or takes `LIMEN_SEED=FILE`), checks its
-sha256, and builds it at `-O0` into `_build/seed/`. The seed then emits
+`build.sh` downloads the seed once (or takes `LIMEN_SEED=FILE`), checks the
+sha256 of its C, and builds it at `-O0` into `_build/seed/`. The seed then emits
 `selfhost/limen.lmn` as C. When that is the C it was built from, the
 compiler reproduces itself (the fixed point) and `_build/limen` is built
 from it at `-O3` with `-DLIMEN_TOOL` (`dev/compiler-c.sh bin`). When it is
@@ -34,11 +34,16 @@ thing:
 
 ```sh
 sh bootstrap/new-seed.sh       # _build/seed/limen-seed-N.c.gz, seed.txt
-gh release create seed-N --prerelease --latest=false \
-  --title "Bootstrap seed N" --notes "selfhost/ at COMMIT" \
-  _build/seed/limen-seed-N.c.gz
-rm -rf _build/seed _build/limen _build/limen.c && sh bootstrap/build.sh
 ```
 
-and commit `bootstrap/seed.txt`. A seed is never replaced or deleted: an
-old commit builds from the seed its own `seed.txt` names.
+and merge the change to `bootstrap/seed.txt`. On main, the seed workflow
+(`.github/workflows/seed.yml`) publishes it: it checks out the commit
+`from=` names, builds `limen` there from the seed that commit names (the
+first seed, from the OCaml compiler), checks the C against `sha256=` and
+attaches it to the release `seed-N` (a prerelease, never the latest). It
+does nothing when that release is out, and it can be started by hand from
+the Actions tab. The sha256 is the C's, not the `.gz`'s, so any gzip
+packs it.
+
+A seed is never replaced or deleted: an old commit builds from the seed
+its own `seed.txt` names.
