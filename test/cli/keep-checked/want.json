@@ -1,0 +1,181 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p1"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 0,
+      "stderr_has": [
+        "(0 units kept)"
+      ]
+    },
+    {
+      "name": "first build",
+      "run": [
+        "./p1"
+      ],
+      "stdout": "6\n"
+    },
+    {
+      "write": {
+        "b.lmn": "pub fn twice(n: Int) -> Int {\n    n * 3\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p2"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 0,
+      "stderr_has": [
+        "(2 modules unchanged)",
+        "(2 units kept)"
+      ]
+    },
+    {
+      "name": "b's body checked and lowered, main's and a's kept",
+      "run": [
+        "./p2"
+      ],
+      "stdout": "9\n"
+    },
+    {
+      "write": {
+        "b.lmn": "pub fn twice(n: Int) -> Int {\n    n * \"x\"\n}\n"
+      }
+    },
+    {
+      "name": "an error in b is found",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p3"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "b.lmn:2"
+      ]
+    },
+    {
+      "write": {
+        "b.lmn": "pub fn twice(n: Int, k: Int) -> Int {\n    n * k\n}\n",
+        "main.lmn": "use a\nuse b\n\nfn main(root: Root) {\n    root.stdout.print(\"{b.twice(a.count(), 4)}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p4"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 0,
+      "stderr_has": [
+        "(0 units kept)"
+      ]
+    },
+    {
+      "name": "a signature changed: everything checked",
+      "run": [
+        "./p4"
+      ],
+      "stdout": "12\n"
+    },
+    {
+      "name": "the objects are lost",
+      "run": [
+        "sh",
+        "-c",
+        "rm own-cache/*.o"
+      ]
+    },
+    {
+      "write": {
+        "b.lmn": "pub fn twice(n: Int, k: Int) -> Int {\n    n * k + 1\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p5"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 0,
+      "stderr_has": [
+        "(2 units kept)"
+      ]
+    },
+    {
+      "name": "a unit kept but lost: built again with everything checked",
+      "run": [
+        "./p5"
+      ],
+      "stdout": "13\n"
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p6"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_PHASES": "1",
+        "LIMEN_KEEP_CHECKED": "0"
+      },
+      "exit": 0,
+      "stderr_has": [],
+      "stderr_lacks": [
+        "units kept"
+      ]
+    },
+    {
+      "name": "LIMEN_KEEP_CHECKED=0",
+      "run": [
+        "./p6"
+      ],
+      "stdout": "13\n"
+    }
+  ]
+}

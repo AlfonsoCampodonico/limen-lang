@@ -37,8 +37,8 @@ fail() {
   exit 1
 }
 kind delete cluster --name "$cluster" >/dev/null 2>&1 || true
-dune build ./bin/main.exe
-limen=$PWD/_build/default/bin/main.exe
+sh bootstrap/build.sh
+limen=$PWD/_build/limen
 kind create cluster --name "$cluster" --wait 120s
 docker build -f examples/k8s/Dockerfile -t "$image" .
 kind load docker-image "$image" --name "$cluster"

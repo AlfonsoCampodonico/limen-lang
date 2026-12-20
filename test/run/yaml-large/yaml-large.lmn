@@ -1,0 +1,37 @@
+// A 1 MB plain scalar on one line, a 100,000-item sequence and a
+// 100,000-key mapping: parsing each must not be quadratic (the runner's
+// time limit catches that).
+use yaml
+
+fn main(root: Root) {
+    let out = root.stdout
+    let scale = (root.args().get(0) ?? "1").parse_int() ?? 1
+    let mut words: List[Str] = []
+    for _ in 0..<100000 / scale {
+        words.push("abcd efgh ")
+    }
+    let big = "x" + words.join("") + "z"
+    let mut items: List[Str] = []
+    let mut keys: List[Str] = []
+    for i in 0..<100000 / scale {
+        items.push("- {i}\n")
+        keys.push("k{i}: {i}\n")
+    }
+    let seq = items.join("")
+    let map = keys.join("")
+    let a = yaml.parse(big)
+    let b = yaml.parse(seq)
+    let c = yaml.parse(map)
+    match a {
+        Ok(n) => out.print("scalar {(n.as_str() ?? "").len()}"),
+        Err(e) => out.print(e),
+    }
+    match b {
+        Ok(n) => out.print("seq {(n.as_seq() ?? []).len()} {n.at(100000 / scale - 1)}"),
+        Err(e) => out.print(e),
+    }
+    match c {
+        Ok(n) => out.print("map {(n.pairs() ?? []).len()} {n.get("k7")}"),
+        Err(e) => out.print(e),
+    }
+}

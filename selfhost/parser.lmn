@@ -30,6 +30,9 @@ pub struct Parser {
     pub depth: Int,
     // the file's text, for a field's key
     pub src: Str,
+    // the bodies of functions without type parameters are skipped, not
+    // parsed (`parse_file_lazy`)
+    pub lazy: Bool,
 }
 
 // How deep expressions, types and patterns may nest, as in src/parser.ml:
@@ -767,7 +770,7 @@ fn interpolation(p: Parser, src: Str, at: Int) -> Parsed[ast.Expr] {
         },
     }
     // its own tokens, but the file's count of `?.`
-    let (e, sub) = parse_expr(Parser { toks, pos: 0, safes: p.safes, file: p.file, depth: p.depth, src: p.src })?
+    let (e, sub) = parse_expr(Parser { toks, pos: 0, safes: p.safes, file: p.file, depth: p.depth, src: p.src, lazy: false })?
     if !sub.at_end() {
         return Err(sub.expected(if found.is_none() { "`\}` to close the interpolation" } else { "`:` and a format spec, or `\}`" }))
     }
@@ -1299,6 +1302,30 @@ fn pattern_ahead(p: Parser) -> Bool {
 fn parse_block(p: Parser) -> Parsed[ast.Block] {
     let (open, p) = p.expect("\{")?
     parse_block_body(p, open)
+}
+
+// A block skipped: its braces matched, an empty block with its span.
+fn skip_block(p: Parser) -> Parsed[ast.Block] {
+    let (open, p) = p.expect("\{")?
+    let mut q = p
+    let mut depth = 1
+    while depth > 0 {
+        if q.at_end() {
+            return Err(q.expected("`\}`"))
+        }
+        match q.kind() {
+            Symbol("\{") => {
+                depth = depth + 1
+            },
+            Symbol("\}") => {
+                depth = depth - 1
+            },
+            _ => {},
+        }
+        q = q.skip()
+    }
+    let close = q.toks[q.pos - 1]
+    Ok((ast.Block { stmts: [], tail: None, span: merge(q.span_of(open), q.span_of(close)) }, q))
 }
 
 // The statements of a block whose `{` (`open`) has been read. The last
@@ -2293,7 +2320,7 @@ fn parse_fn(p: Parser) -> Parsed[ast.Item] {
     let (params, p) = comma_list(p.need("(")?, ")", parse_fn_param)?
     let (ret, p) = parse_ret(p)?
     let (contracts, p) = parse_contracts(p)?
-    let (body, p) = parse_block(p)?
+    let (body, p) = if p.lazy && gs.is_empty() { skip_block(p)? } else { parse_block(p)? }
     let d = ast.FnDecl {
         name: name.text,
         span: name.span,
@@ -2726,7 +2753,7 @@ pub fn parse_example(src: Str, base: Int, text: Str, file: Int) -> Result[ast.Bl
             return Err(lex_error(e, file))
         },
     }
-    let (b, p) = parse_block(Parser { toks, pos: 0, safes: 0, file, depth: 0, src })?
+    let (b, p) = parse_block(Parser { toks, pos: 0, safes: 0, file, depth: 0, src, lazy: false })?
     if !p.at_end() {
         return Err(p.expected("the end of the example"))
     }
@@ -2742,20 +2769,28 @@ pub fn parse(src: Str) -> Result[ast.File, ParseError] {
 // Parse file number `file` of a program, numbering its expressions from
 // `first_id` on; returns the tree and the next free id.
 pub fn parse_file(src: Str, file: Int, first_id: Int) -> Result[(ast.File, Int), ParseError] {
-    let f = parse_tokens(src, file)?
+    parse_file_lazy(src, file, first_id, false)
+}
+
+// `parse_file`, but with `lazy` the body of each function without type
+// parameters is skipped, its braces matched: an empty block where it is.
+// A development build parses so the modules whose bodies an earlier build
+// checked (selfhost/limen.lmn, `dev_load`).
+pub fn parse_file_lazy(src: Str, file: Int, first_id: Int, lazy: Bool) -> Result[(ast.File, Int), ParseError] {
+    let f = parse_tokens(src, file, lazy)?
     let mut next = first_id
     let f = ids.file(f, mut next)
     Ok((f, next))
 }
 
-fn parse_tokens(src: Str, file: Int) -> Result[ast.File, ParseError] {
+fn parse_tokens(src: Str, file: Int, lazy: Bool) -> Result[ast.File, ParseError] {
     let toks = match lexer.lex(src) {
         Ok(toks) => toks,
         Err(e) => {
             return Err(lex_error(e, file))
         },
     }
-    let mut p = Parser { toks, pos: 0, safes: 0, file, depth: 0, src }
+    let mut p = Parser { toks, pos: 0, safes: 0, file, depth: 0, src, lazy }
     let mut uses: List[ast.Use] = []
     let mut items: List[ast.Item] = []
     let mut tests = 0

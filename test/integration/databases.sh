@@ -8,8 +8,8 @@
 # 56380, 55434 and 56381 by default).
 set -e
 cd "$(dirname "$0")/../.."
-dune build ./bin/main.exe
-limen=$PWD/_build/default/bin/main.exe
+sh bootstrap/build.sh
+limen=$PWD/_build/limen
 pg=${PGPORT:-55433}
 rd=${REDISPORT:-56380}
 pgt=${PGTLSPORT:-55434}
