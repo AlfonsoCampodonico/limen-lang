@@ -396,7 +396,11 @@ kubeconfig.
   release builds `bin/limen` from the C, which holds every grant itself
   and since the language server moved to Limen, `selfhost/lsp.lmn`,
   hands `lsp` to the OCaml compiler beside it, `bin/limen-lsp`, only with
-  `LIMEN_LSP=ocaml`, for one release).
+  `LIMEN_LSP=ocaml`, for one release). Then the OCaml compiler retired:
+  `limen` builds from a C seed (`bootstrap/`), the tests run against it
+  alone, and `src/` keeps only the standard library, the runtime and the
+  design; `bin/limen-lsp` is a script that runs `limen lsp`, for one
+  release.
 - A playground and short videos beside the book. The playground is done
   (shipped early, in 0.8.1, at book.limen-lang.org/play): the self-hosted compiler builds to WebAssembly
   (`dev/wasm/build.sh`, about 1.6 MB gzipped) and runs in node and in a
@@ -922,6 +926,7 @@ compiler, and then in not handing it a C compiler at all for debug builds.
 
 ## Before any change
 
-`dune build`, `dune exec ./test/test_limen.exe`, `sh selfhost/check.sh` and
-`sh bootstrap/build.sh` must pass, and every change goes into both
-compilers (`src/` and `selfhost/`).
+`sh bootstrap/build.sh`, `python3 test/run.py --limen _build/limen` and
+`sh selfhost/check.sh` must pass, and CI with them (the language server,
+MCP, sandbox, package and grammar checks). There is one compiler,
+`selfhost/`; the OCaml one is retired.

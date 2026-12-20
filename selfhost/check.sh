@@ -1,100 +1,45 @@
 #!/bin/sh
-# Compare the Limen lexer, parser, module loader, type checker and
-# lowering (selfhost/*.lmn) with the OCaml ones (src/lexer.ml,
-# src/parser.ml, src/modules.ml, src/check.ml with the capability checks
-# of src/package.ml, and src/lower.ml with the IR passes Native.c_source
-# runs, through selfhost/tokdump, selfhost/astdump, selfhost/loaddump,
-# selfhost/checkdump and selfhost/irdump): same tokens, same trees, same
-# loaded programs, same types and rewrites, same capabilities per
-# function, same IR, same positions, same errors. Then the compilers
-# themselves: selfhost/limen.lmn and bin/main.ml give the same C for
-# `build --emit-c` (and for the test binary, against selfhost/cdump), with
-# the same output, the same diagnostics on stderr and the same exit status
-# when there is no C; and programs built
-# by the Limen compiler run as those the OCaml compiler builds. `fmt`
-# (selfhost/fmt.lmn against src/fmt.ml) prints, checks and writes the same,
-# `doc` (selfhost/doc.lmn against src/doc.ml) writes the same Markdown
-# and HTML, and the MCP servers (selfhost/mcp.lmn against src/mcp.ml)
-# answer the same requests (selfhost/tests/mcp/requests.py makes them) the
-# same.
+# The checks of the compiler written in Limen that are not program tests
+# (test/run.py has those): what it writes is held to what is written down
+# beside its cases, and what it runs to what it builds.
+#   - `eval` runs selfhost/tests/eval and every program of the repository
+#     with a `main` as the native build does, or refuses it, and knows every
+#     built-in C generation knows;
+#   - `lint` (selfhost/tests/lint): the text, the JSON and the fixes;
+#   - `gen` (selfhost/tests/gen): the files each schema gives;
+#   - `update`, `remove` and `deps` (selfhost/tests/pkgcmds);
+#   - with CHECK_STAMP=1, the front-end stamp (selfhost/stamp.lmn);
+#   - with a wasm32-wasip1 toolchain, the compiler built to WebAssembly
+#     gives the JSON this one does (dev/wasm/check.sh).
 #   sh selfhost/check.sh
-# They are compared on every .lmn file in the repository, on the edge cases
-# in selfhost/tests (the loader's in selfhost/tests/load, one directory
-# each, the checker's in selfhost/tests/check, the lowering's in
-# selfhost/tests/ir, C generation's in selfhost/tests/c, the formatter's
-# in selfhost/tests/fmt, the MCP server's in selfhost/tests/mcp), and on the
-# book's examples when the book is checked out next to this repository
-# (or at $LIMEN_BOOK). With the book there, it also checks that the design
-# copied from it into src/design (dev/design_sync.py) is still the same.
-# Then git dependencies, fetched from a local repository by both compilers,
-# and the package index commands (search, add, index entry) on a local index.
-# Last, with a wasm32-wasip1 toolchain, the compiler built to WebAssembly
-# (dev/wasm/build.sh) gives the JSON this one does (dev/wasm/check.sh).
+# limen is _build/limen, built from the C seed (bootstrap/build.sh).
 set -e
 cd "$(dirname "$0")/.."
-# the OCaml compiler is the reference: `limen` never hands its commands to
-# the compiler written in Limen here, unless `routed` says to
-LIMEN_COMPILER=ocaml
-export LIMEN_COMPILER
-# and the compiler written in Limen runs every command in full: its
-# front-end stamps (selfhost/stamp.lmn) are off, but where they are what is
-# checked (`stamped`, below)
+# the compiler runs every command in full: its front-end stamps
+# (selfhost/stamp.lmn) are off, but where they are what is checked
 LIMEN_STAMP=off
 export LIMEN_STAMP
-dune build ./bin/main.exe ./selfhost/tokdump/tokdump.exe ./selfhost/astdump/astdump.exe ./selfhost/loaddump/loaddump.exe ./selfhost/checkdump/checkdump.exe ./selfhost/irdump/irdump.exe ./selfhost/cdump/cdump.exe
-limen=_build/default/bin/main.exe
-tokdump=$PWD/_build/default/selfhost/tokdump/tokdump.exe
-astdump=$PWD/_build/default/selfhost/astdump/astdump.exe
-loaddump=$PWD/_build/default/selfhost/loaddump/loaddump.exe
-checkdump=$PWD/_build/default/selfhost/checkdump/checkdump.exe
-irdump=$PWD/_build/default/selfhost/irdump/irdump.exe
-cdump=$PWD/_build/default/selfhost/cdump/cdump.exe
-limen_abs=$PWD/$limen
+sh bootstrap/build.sh
+limen=$PWD/_build/limen
+limen_abs=$limen
 book=${LIMEN_BOOK:-../limen-book}/examples
 if [ -d "${LIMEN_BOOK:-../limen-book}/tools" ]; then
   python3 dev/design_sync.py --check "${LIMEN_BOOK:-../limen-book}"
 fi
-# in the repository, so the Limen compiler's grant (see tsc) holds it
+# in the repository, so the compiler's grant (see tsc) holds it
 mkdir -p _build
 out=$(mktemp -d "$PWD/_build/check.XXXXXX")
 trap 'rm -rf "$out"' EXIT
-"$limen" build selfhost/tokens.lmn -o "$out/tokens"
-"$limen" build selfhost/parse.lmn -o "$out/parse"
-"$limen" build selfhost/load.lmn -o "$out/load"
-"$limen" build selfhost/check.lmn -o "$out/check"
-"$limen" build selfhost/lowered.lmn -o "$out/lowered"
+# the compiler as a program built like any other, which runs with grants
 "$limen" build selfhost/limen.lmn -o "$out/tsc"
 
-# The repository's files (the new ones in selfhost/ too, before they are
-# committed), and the loader's edge cases among them: each file of
-# selfhost/tests/load is loaded as a program.
-files=$({ git ls-files '*.lmn' | grep -v '^test/run/'; ls selfhost/*.lmn; find selfhost/tests/load selfhost/tests/check selfhost/tests/ir selfhost/tests/c -name '*.lmn'; } | sort -u)
-# The OCaml compiler is being retired: a new feature goes into the
-# compiler written in Limen only. A file that uses one says so with a line
-# `// limen-only` of its own, and is left out of every comparison with the
-# OCaml compiler; the Limen compiler must check it without errors (below).
-limen_only=$(grep -l '^// limen-only' $files 2> /dev/null || true)
-files=$(echo "$files" | grep -vxF "$limen_only")
-load_cases=$(echo "$files" | grep '^selfhost/tests/load/')
-check_cases=$(echo "$files" | grep '^selfhost/tests/check/')
-ir_cases=$(echo "$files" | grep '^selfhost/tests/ir/')
-c_cases=$(echo "$files" | grep '^selfhost/tests/c/')
-fmt_cases=$(find selfhost/tests/fmt -name '*.lmn' | sort)
+files=$({ git ls-files '*.lmn' | grep -v '^test/run/'; ls selfhost/*.lmn; } | sort -u)
 programs=$(echo "$files" | grep -v '^selfhost/tests/load/' | grep -v '^selfhost/tests/check/' | grep -v '^selfhost/tests/ir/' | grep -v '^selfhost/tests/c/' | grep -v '^selfhost/tests/fmt/')
 failed=0
 
-# compare WANT_CMD GOT_PROGRAM DIR FILE: run both on DIR/FILE, the Limen
-# one with read access to DIR only
-compare() {
-  (cd "$3" && "$1" "$4") > "$out/want"
-  "$out/$2" --grant "fs=$(cd "$3" && pwd):ro" -- "$4" > "$out/got" || true
-  same "$3/$4"
-}
-
-# The loaders read more than the file's directory: the package around it,
+# The compiler reads more than the file's directory: the package around it,
 # its dependencies, the files it embeds. The Limen one is granted the
-# directory that holds this repository and the book, and runs in DIR as the
-# OCaml one does; both have the standard library built in.
+# directory that holds this repository and the book, and runs in DIR.
 grant=$(cd .. && pwd)
 if [ -d "$book" ]; then
   bookdir=$(cd "$book" && pwd)
@@ -102,33 +47,6 @@ if [ -d "$book" ]; then
     grant=$(dirname "$grant")
   done
 fi
-# inside DIR: a path in the granted directory
-inside() {
-  if [ "$grant" = / ]; then echo "${1#/}"; else echo "${1#"$grant"/}"; fi
-}
-
-# compare_load DIR FILE: load DIR/FILE with both loaders
-compare_load() {
-  (cd "$1" && "$loaddump" "$2") > "$out/want" 2>&1 || true
-  "$out/load" --grant "fs=$grant:ro" -- "$(inside "$(cd "$1" && pwd)")" "$2" > "$out/got" 2>&1 || true
-  same "$1/$2"
-}
-
-# compare_check DIR FILE: check DIR/FILE with both checkers, as
-# compare_load loads it
-compare_check() {
-  (cd "$1" && "$checkdump" "$2") > "$out/want" 2>&1 || true
-  "$out/check" --grant "fs=$grant:ro" -- "$(inside "$(cd "$1" && pwd)")" "$2" > "$out/got" 2>&1 || true
-  same "$1/$2"
-}
-
-# compare_ir DIR FILE: lower DIR/FILE with both backends, as compare_load
-# loads it
-compare_ir() {
-  (cd "$1" && "$irdump" "$2") > "$out/want" 2>&1 || true
-  "$out/lowered" --grant "fs=$grant:ro" -- "$(inside "$(cd "$1" && pwd)")" "$2" > "$out/got" 2>&1 || true
-  same "$1/$2"
-}
 
 # tsc ARGS...: the Limen compiler, in the current directory, granted
 # what it reads and writes: this repository (where $out is), or with the
@@ -154,241 +72,16 @@ tsc() {
     -- "$@"
 }
 
-# routed ARGS...: `limen` handing check, caps and build to the Limen
-# compiler, as an installed limen does (bin/main.ml's hand_off)
+
+# routed ARGS...: limen itself (the name stays from when `limen` handed
+# commands to the compiler written in Limen)
 routed() {
-  LIMEN_COMPILER="$out/tsc" "$limen_abs" "$@"
+  "$limen" "$@"
 }
+ln -s "$limen" "$out/limen-tsc"
 
-printf '#!/bin/sh\nLIMEN_COMPILER="%s" exec "%s" "$@"\n' "$out/tsc" "$limen_abs" > "$out/limen-tsc"
-chmod +x "$out/limen-tsc"
-
-# compare_c DIR FILE: `build --emit-c` with both compilers (the Limen one
-# through `limen`): the output, the
-# diagnostics on stderr and the exit status, then the C
-compare_c() {
-  rm -f "$out/cw.c" "$out/cg.c"
-  (cd "$1" && "$limen_abs" build "$2" --emit-c -o "$out/cw") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-  (cd "$1" && routed build "$2" --emit-c -o "$out/cg") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-  if [ -f "$out/cw.c" ]; then cat "$out/cw.c" >> "$out/want"; fi
-  if [ -f "$out/cg.c" ]; then cat "$out/cg.c" >> "$out/got"; fi
-  same "$1/$2"
-}
-
-# compare_json DIR FILE: `check --json` and `caps --json` with both
-# compilers (the Limen one through `limen`), in both argument orders,
-# `caps` as text, the program's own functions and with --all, and `derive`,
-# what the file's `@derive`s write: stdout and
-# exit status (the diagnostics a program prints without --json are on
-# stderr, and are compared with the other commands')
-compare_json() {
-  ok=0
-  for args in "check FILE --json" "check --json FILE" "caps FILE --json" "caps --json FILE" "caps FILE" "caps --all FILE" "derive FILE"; do
-    (cd "$1" && "$limen_abs" $(echo "$args" | sed "s|FILE|$2|")) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-    (cd "$1" && routed $(echo "$args" | sed "s|FILE|$2|")) > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-    same "$1/$2 ($args)" || ok=1
-  done
-  return $ok
-}
-
-# compare_fmt DIR FILE: `fmt` and `fmt --check` with both formatters (the
-# Limen one through `limen`): stdout, stderr and exit status
-compare_fmt() {
-  ok=0
-  for flag in "" --check; do
-    (cd "$1" && "$limen_abs" fmt $flag "$2") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-    (cd "$1" && routed fmt $flag "$2") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-    same "$1/$2 (fmt $flag)" || ok=1
-  done
-  return $ok
-}
-
-# compare_fmt_write DIR FILE: `fmt --write` on a copy each: the output,
-# then the file as written
-compare_fmt_write() {
-  for who in want got; do
-    rm -rf "$out/fw-$who"
-    mkdir -p "$out/fw-$who"
-    cp "$1/$2" "$out/fw-$who/$2"
-  done
-  (cd "$out/fw-want" && "$limen_abs" fmt --write "$2") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-  (cd "$out/fw-got" && routed fmt --write "$2") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-  cat "$out/fw-want/$2" >> "$out/want"
-  cat "$out/fw-got/$2" >> "$out/got"
-  same "$1/$2 (fmt --write)"
-}
-
-# compare_doc DIR FILE: `doc`, `doc --all` and `doc --html` with both
-# (the Limen one through `limen`): stdout, stderr and exit status
-compare_doc() {
-  ok=0
-  for flag in "" --all --html; do
-    (cd "$1" && "$limen_abs" doc $flag "$2") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-    (cd "$1" && routed doc $flag "$2") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-    same "$1/$2 (doc $flag)" || ok=1
-  done
-  return $ok
-}
-
-# compare_mcp DIR FILE: the requests requests.py makes of DIR/FILE (at
-# $mcp_names of its names, every one with 0), sent to both MCP servers (the
-# Limen one through `limen`) running in DIR: every answer, with the run
-# times and temporary paths of `limen_run` and `limen_test` left out
-mcp_requests=$PWD/selfhost/tests/mcp/requests.py
-mcp_names=8
-mcp_norm() {
-  sed -E 's/limen-mcp-[0-9]+-[0-9]+/limen-mcp-N/g; s/seconds\\":[0-9.e+-]+/seconds\\":S/g; s/\(([0-9]+)ms\)/(Nms)/g'
-}
-compare_mcp() {
-  python3 "$mcp_requests" "$mcp_names" "$1/$2" > "$out/mcp.jsonl"
-  (cd "$1" && "$limen_abs" mcp < "$out/mcp.jsonl" 2> "$out/want.err") | mcp_norm > "$out/want"
-  (cd "$1" && routed mcp < "$out/mcp.jsonl" 2> "$out/got.err") | mcp_norm > "$out/got"
-  same "$1/$2 (mcp)"
-}
-
-# compare_dev_c DIR FILE: the C of a development build, with its `#line`
-# directives
-compare_dev_c() {
-  rm -f "$out/cw.c" "$out/cg.c"
-  (cd "$1" && "$limen_abs" build "$2" --emit-c --dev -o "$out/cw") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-  (cd "$1" && tsc build "$2" --emit-c --dev -o "$out/cg") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-  if [ -f "$out/cw.c" ]; then cat "$out/cw.c" >> "$out/want"; fi
-  if [ -f "$out/cg.c" ]; then cat "$out/cg.c" >> "$out/got"; fi
-  same "$1/$2"
-}
-
-# compare_profile_c DIR FILE: the C of a build with --profile
-compare_profile_c() {
-  rm -f "$out/cw.c" "$out/cg.c"
-  (cd "$1" && "$limen_abs" build "$2" --emit-c --profile -o "$out/cw") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-  (cd "$1" && tsc build "$2" --emit-c --profile -o "$out/cg") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-  if [ -f "$out/cw.c" ]; then cat "$out/cw.c" >> "$out/want"; fi
-  if [ -f "$out/cg.c" ]; then cat "$out/cg.c" >> "$out/got"; fi
-  same "$1/$2"
-}
-
-# compare_test_c DIR FILE: the test binary's C, from selfhost/cdump and
-# from `build --emit-c --tests`
-compare_test_c() {
-  rm -f "$out/cw.c" "$out/cg.c"
-  (cd "$1" && "$cdump" "$2" "$out/cw") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-  (cd "$1" && tsc build "$2" --emit-c --tests -o "$out/cg") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-  if [ -f "$out/cw.c" ]; then cat "$out/cw.c" >> "$out/want"; fi
-  if [ -f "$out/cg.c" ]; then cat "$out/cg.c" >> "$out/got"; fi
-  same "$1/$2"
-}
-
-# compare_dev_test_c DIR FILE: the C of the test binary `limen test`
-# builds, a development build
-compare_dev_test_c() {
-  rm -f "$out/cw.c" "$out/cg.c"
-  (cd "$1" && "$cdump" "$2" "$out/cw" --dev) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-  (cd "$1" && tsc build "$2" --emit-c --tests --dev -o "$out/cg") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-  if [ -f "$out/cw.c" ]; then cat "$out/cw.c" >> "$out/want"; fi
-  if [ -f "$out/cg.c" ]; then cat "$out/cg.c" >> "$out/got"; fi
-  same "$1/$2"
-}
-
-# compare_dev_profile_c DIR FILE: the C `limen run --profile` builds
-compare_dev_profile_c() {
-  rm -f "$out/cw.c" "$out/cg.c"
-  (cd "$1" && "$limen_abs" build "$2" --emit-c --dev --profile -o "$out/cw") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-  (cd "$1" && tsc build "$2" --emit-c --dev --profile -o "$out/cg") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-  if [ -f "$out/cw.c" ]; then cat "$out/cw.c" >> "$out/want"; fi
-  if [ -f "$out/cg.c" ]; then cat "$out/cg.c" >> "$out/got"; fi
-  same "$1/$2"
-}
-
-# compare_test_cmd DIR FILE: `limen test` with the test binary built by
-# each compiler (the Limen one through `limen`, each with a cache of its
-# own), plain, with --json, with --run, and with benchmarks run three
-# times: stdout, stderr and exit status, the times left out
-times_out() {
-  sed -E -e 's/\([0-9.]+m?s\)/(T)/g' -e 's/"seconds":[0-9.e+-]+/"seconds":T/g' \
-    -e 's/ +[0-9.]+ ns\/op/ N ns\/op/' -e 's/"ns_per_op":[0-9.e+-]+/"ns_per_op":N/g' "$1" > "$1.t" && mv "$1.t" "$1"
-}
-compare_test_cmd() {
-  ok=0
-  for flags in "" --json "--run e" "--run zzz" "--bench --bench-time 3x" "--bench --bench-time 3x --json" --coverage "--coverage --json"; do
-    (cd "$1" && LIMEN_CACHE="$out/cache-w" "$limen_abs" test "$2" $flags) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-    (cd "$1" && LIMEN_CACHE="$out/cache-g" routed test "$2" $flags) > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-    times_out "$out/want"
-    times_out "$out/got"
-    same "$1/$2 (test $flags)" || ok=1
-  done
-  return $ok
-}
-
-# compare_run_cmd DIR FILE: `limen run` with the program built by each
-# compiler (the Limen one through `limen`, each with a cache of its own),
-# twice, the second run from the cache: stdout, stderr and exit status
-compare_run_cmd() {
-  ok=0
-  for time in first second; do
-    (cd "$1" && LIMEN_CACHE="$out/cache-w" "$limen_abs" run "$2" --seed 1 -- a b) < /dev/null > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-    (cd "$1" && LIMEN_CACHE="$out/cache-g" routed run "$2" --seed 1 -- a b) < /dev/null > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-    # a program that does not link names the objects the C compiler made,
-    # and on Linux the temporary files and the piece it failed in, whose
-    # directory is each build's own, or a unit's object in each one's cache
-    # (named by its key, which on macOS is not the same for both compilers)
-    for f in want want.err got got.err; do
-      sed -E -e 's|/cache-[wg]/|/cache/|g' -e 's/[0-9a-f]{32}\.o/unit.o/g' -e 's|[^ :]*/limen-units[0-9a-f]+/|units/|g' -e 's|[^ :]*\.units-[0-9A-Za-z-]+/|units/|g' -e 's/piece[0-9]+-[0-9a-f]+\.o/piece.o/g' -e 's|/tmp/cc[A-Za-z0-9]+\.o|/tmp/cc.o|g' -e 's|limen-build[0-9a-f]+|limen-build|g' -e 's|[^ :]*/(piece[0-9]+\.c)|\1|g' "$out/$f" > "$out/$f.t" && mv "$out/$f.t" "$out/$f"
-    done
-    same "$1/$2 (run, $time time)" || ok=1
-  done
-  return $ok
-}
-
-# compare_run DIR FILE [ARGS...]: build FILE with both compilers (the
-# Limen one through a cache of its own, so it runs the C compiler) and
-# run both binaries in DIR with ARGS; a fs=work grant gets a fresh
-# directory each. Same output, same exit status.
-compare_run() {
-  dir=$1 file=$2
-  shift 2
-  rm -rf "$out/rw" "$out/rg" "$out/work"
-  (cd "$dir" && "$limen_abs" build "$file" -o "$out/rw") > "$out/want" 2> "$out/want.err"
-  (cd "$dir" && export LIMEN_CACHE="$out/cache" && tsc build "$file" -o "$out/rg") > "$out/got" 2> "$out/got.err"
-  for bin in rw rg; do
-    mkdir -p "$out/work"
-    if [ "$bin" = rw ]; then into=want; else into=got; fi
-    (cd "$dir" && "$out/$bin" $(echo "$*" | sed "s|fs=work|fs=$out/work|")) >> "$out/$into" 2>&1 && echo "exit 0" >> "$out/$into" || echo "exit $?" >> "$out/$into"
-    (cd "$out/work" && find . -type f | sort) >> "$out/$into"
-    rm -rf "$out/work"
-  done
-  same "$dir/$file"
-}
-
-# compare_cov_c DIR FILE: the test binary's C as `test --coverage` builds
-# it, from `selfhost/cdump --coverage` and from `build --emit-c --coverage`
-compare_cov_c() {
-  rm -f "$out/cw.c" "$out/cg.c"
-  (cd "$1" && "$cdump" "$2" "$out/cw" --coverage) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-  (cd "$1" && tsc build "$2" --emit-c --coverage -o "$out/cg") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-  if [ -f "$out/cw.c" ]; then cat "$out/cw.c" >> "$out/want"; fi
-  if [ -f "$out/cg.c" ]; then cat "$out/cg.c" >> "$out/got"; fi
-  same "$1/$2"
-}
-
-# compare_tests DIR FILE: the test binary from both compilers (the OCaml
-# one's C compiled as Native.command does), each test run on its own:
-# same output, same exit status
-compare_tests() {
-  rm -f "$out/tw" "$out/tg"
-  (cd "$1" && "$cdump" "$2" "$out/tw" && ${CC:-cc} -O3 -fwrapv -ffp-contract=off -fstack-clash-protection -fexceptions -w -o "$out/tw" "$out/tw.c" -lm) > "$out/want" 2> "$out/want.err"
-  (cd "$1" && export LIMEN_CACHE="$out/cache" && tsc build "$2" --tests -o "$out/tg") > "$out/got" 2> "$out/got.err"
-  n=$(grep -c '^test ' "$1/$2")
-  i=0
-  while [ "$i" -lt "$n" ]; do
-    (cd "$1" && "$out/tw" "$i") >> "$out/want" 2>&1 && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-    (cd "$1" && "$out/tg" "$i") >> "$out/got" 2>&1 && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-    i=$((i + 1))
-  done
-  same "$1/$2"
-}
-
-# compare_eval DIR FILE: the program run natively (built by the OCaml
-# compiler) and by `eval`, both with --seed $eval_seed (1 unless set),
+# compare_eval DIR FILE: the program run natively (built by limen) and by
+# `eval`, both with --seed $eval_seed (1 unless set),
 # FILE.in beside it (or $eval_input) on stdin and FILE.args (if any)
 # after `--`: same stdout, same stderr, same exit status. With
 # FILE.expected beside it, `eval`'s stderr and status are compared with
@@ -429,6 +122,7 @@ eval_corpus() {
   compare_eval "$1" "$2"
 }
 
+
 # same FILE: the outputs compared, and the compilers' stderr where a
 # comparison keeps it apart (both compilers write their diagnostics there);
 # then it is cleared for the next comparison
@@ -468,7 +162,7 @@ check() {
     w="$base/w$k"
     rm -rf "$w"
     mkdir -p "$w"
-    for b in tokens parse load check lowered tsc; do ln -s "$base/$b" "$w/$b"; done
+    for b in tsc; do ln -s "$base/$b" "$w/$b"; done
     (
       out=$w
       ran0=$ran refused0=$refused i=0 bad=0
@@ -505,114 +199,6 @@ check() {
   [ "$bad" -eq 0 ] || failed=1
 }
 
-check "files lex the same" compare "$tokdump" tokens -- $files
-check "files parse the same" compare "$astdump" parse -- $files
-check "edge cases parse the same" compare "$astdump" parse -- selfhost/tests/*.lmn
-check "files load the same" compare_load -- $programs
-check "edge cases load the same" compare_load -- $load_cases
-check "files check the same" compare_check -- $programs
-check "edge cases check the same" compare_check -- $check_cases
-check "files lower the same" compare_ir -- $programs
-check "edge cases lower the same" compare_ir -- $ir_cases
-check "files compile to the same C" compare_c -- $programs
-check "edge cases compile to the same C" compare_c -- $c_cases
-check "files give the same JSON" compare_json -- $programs
-check "edge cases give the same JSON" compare_json -- $c_cases selfhost/tests/*.lmn
-check "files format the same" compare_fmt -- $files selfhost/tests/*.lmn
-check "edge cases format the same" compare_fmt -- $fmt_cases
-check "edge cases are written the same by fmt --write" compare_fmt_write -- $fmt_cases
-# several files at once, and files that cannot be read
-n=0 bad=0
-for args in "--check $fmt_cases" "$fmt_cases" "--write selfhost/tests/fmt/missing.lmn" "selfhost/tests/fmt" "selfhost/tests/fmt/comments.lmn selfhost/tests/fmt/parse-error.lmn selfhost/tests/fmt/as-key.lmn"; do
-  n=$((n + 1))
-  "$limen_abs" fmt $args > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-  routed fmt $args > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-  same "fmt $args" || bad=$((bad + 1))
-done
-echo "$((n - bad))/$n fmt command lines give the same results"
-[ "$bad" -eq 0 ] || failed=1
-check "files are documented the same" compare_doc -- $files selfhost/tests/*.lmn
-# the standard library, several modules at once, -o, and modules that
-# cannot be read or parsed
-n=0 bad=0
-for args in "--std" "--std --all" "--std --html" "json list --all --html" "selfhost/doc.lmn json -o $out/doc.out" "--html -o $out/doc.out selfhost/fmt.lmn" "json missing" "selfhost/tests/fmt" "examples/hello.lmn selfhost/tests/fmt/parse-error.lmn json"; do
-  n=$((n + 1))
-  rm -f "$out/doc.out"
-  "$limen_abs" doc $args > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-  if [ -f "$out/doc.out" ]; then cat "$out/doc.out" >> "$out/want"; rm "$out/doc.out"; fi
-  routed doc $args > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-  if [ -f "$out/doc.out" ]; then cat "$out/doc.out" >> "$out/got"; fi
-  same "doc $args" || bad=$((bad + 1))
-done
-echo "$((n - bad))/$n doc command lines give the same results"
-[ "$bad" -eq 0 ] || failed=1
-# spec, derive, explain, and run, test and new stopped by their arguments
-n=0 bad=0
-for args in "spec" "derive" "derive a b" "derive missing.lmn" "explain E0302" "explain E0132" "explain e0302" "explain X1" "run" "run a b" "run examples/hello.lmn --grant" "run examples/hello.lmn --grant net=h:99999" "run examples/hello.lmn --grant fs=missing" "run examples/hello.lmn --seed x" "run examples/hello.lmn --interp" "test" "test a b" "test a --zz" "test a --run" "test a --bench-time 0s" "test a --bench-time 5q" "test a --coverage --bench" "new" "new -x" "new a b"; do
-  n=$((n + 1))
-  "$limen_abs" $args > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-  routed $args > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-  same "$args" || bad=$((bad + 1))
-done
-# new: the files it writes, and a directory that is not empty
-for args in "new proj" "new --web proj/" "new proj" "new bad.name"; do
-  n=$((n + 1))
-  mkdir -p "$out/new-w" "$out/new-g"
-  (cd "$out/new-w" && "$limen_abs" $args) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-  (cd "$out/new-g" && routed $args) > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-  same "$args" || bad=$((bad + 1))
-  if ! diff -r "$out/new-w" "$out/new-g" > /dev/null; then
-    echo "FAIL $args: the files written differ"
-    bad=$((bad + 1))
-  fi
-  case "$args" in "new --web"*) rm -rf "$out/new-w" "$out/new-g" ;; esac
-done
-echo "$((n - bad))/$n spec, derive, explain, run, test and new command lines give the same results"
-[ "$bad" -eq 0 ] || failed=1
-# check and test with no FILE: every file under the limen.toml at or above
-# the working directory (selfhost/tests/project/app), from there and from
-# a subdirectory, the times left out
-n=0 bad=0
-for at in . util; do
-  for args in "check" "check --json" "test" "test --json" "test --run bang" "test --run zzz" "test --bench --bench-time 3x" "test --bench --bench-time 3x --json" "test --coverage"; do
-    n=$((n + 1))
-    (cd selfhost/tests/project/app/$at && LIMEN_CACHE="$out/cache-w" "$limen_abs" $args) > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-    (cd selfhost/tests/project/app/$at && LIMEN_CACHE="$out/cache-g" routed $args) > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-    times_out "$out/want"
-    times_out "$out/got"
-    same "$at: $args (the whole project)" || bad=$((bad + 1))
-  done
-done
-echo "$((n - bad))/$n project-wide check and test command lines give the same results"
-[ "$bad" -eq 0 ] || failed=1
-# every method, every tool, programs run and tested, every error code
-# explained, and lines that are not JSON, in one session
-python3 "$mcp_requests" --protocol > "$out/mcp.jsonl"
-"$limen_abs" mcp < "$out/mcp.jsonl" 2> "$out/want.err" | mcp_norm > "$out/want"
-routed mcp < "$out/mcp.jsonl" 2> "$out/got.err" | mcp_norm > "$out/got"
-if same "the MCP session"; then
-  echo "the MCP servers answer all $(wc -l < "$out/mcp.jsonl" | tr -d ' ') lines of the session the same"
-else
-  failed=1
-fi
-# neither leaves a process behind when a program runs out of time
-for compiler in ocaml "$out/tsc"; do
-  LIMEN_COMPILER=$compiler python3 test/mcp_timeout.py "$limen_abs" || { echo "FAIL the MCP server ($compiler) leaves processes behind"; failed=1; }
-done
-check "examples and edge cases get the same MCP answers" compare_mcp -- $(ls examples/*.lmn) selfhost/tests/*.lmn
-mcp_names=0
-check "MCP edge cases get the same answers at every name" compare_mcp -- $(ls selfhost/tests/mcp/*.lmn)
-mcp_names=8
-check "edge cases compile to the same development C" compare_dev_c -- $c_cases
-check "examples compile to the same development C" compare_dev_c -- $(ls examples/*.lmn)
-check "edge cases compile to the same profiled C" compare_profile_c -- $c_cases
-with_tests=$(grep -l '^test \|^bench ' $programs $c_cases)
-check "test binaries compile to the same C" compare_test_c -- $with_tests
-check "test binaries compile to the same development C" compare_dev_test_c -- $with_tests
-check "edge cases compile to the same profiled development C" compare_dev_profile_c -- $c_cases
-check "edge cases and examples test the same through limen" compare_test_cmd -- $(grep -l '^test \|^bench ' $c_cases examples/*.lmn) $(ls selfhost/tests/check/*.lmn | head -20)
-check "edge cases run the same through limen" compare_run_cmd -- $c_cases $(ls selfhost/tests/check/*.lmn | head -20)
-check "test binaries for coverage compile to the same C" compare_cov_c -- $with_tests
 check "programs run the same through eval" compare_eval -- $(ls selfhost/tests/eval/*.lmn)
 # lint: only the compiler written in Limen has it, so its cases
 # (selfhost/tests/lint, each top-level file and each directory's main.lmn)
@@ -677,25 +263,20 @@ chmod a-w "$out/lint/result.lmn"
     echo "\$ limen lint $args"
     routed lint $args 2>&1 | sed -n '/^usage:/q;p'
   done
-  echo "\$ limen lint clean.lmn (LIMEN_COMPILER=ocaml)"
-  "$limen_abs" lint clean.lmn 2>&1 | sed -n '/^usage:/q;p'
   # check --strict: the checker's warnings and the lints fail the check
   for args in "--strict clean.lmn" "--strict result.lmn" "--strict --json caps.lmn" "--strict error.lmn" "--strict contract.lmn" "--strict clean.lmn result.lmn" "--zz --strict clean.lmn"; do
     echo "\$ limen check $args"
     # `&& ||`: under `set -e`, dash leaves the subshell at a failing command
     (routed check $args 2>&1 && echo "exit 0" || echo "exit $?") | sed -n '/^usage:/q;p'
   done
-  echo "\$ limen check --strict clean.lmn (LIMEN_COMPILER=ocaml)"
-  "$limen_abs" check --strict clean.lmn 2>&1 | sed -n '/^usage:/q;p'
   cat result.lmn
 ) > "$out/got" 2>&1
 lint_same "command lines" "$out/got" "$lint_dir/commands.out"
 python3 "$lint_dir/requests.py" "$lint_dir/clean.lmn" "$lint_dir/result.lmn" "$lint_dir/shadow.lmn" > "$out/mcp.jsonl"
 routed mcp < "$out/mcp.jsonl" > "$out/got" 2>&1
 lint_same "limen_lint through the MCP server" "$out/got" "$lint_dir/mcp.out"
-# the language server (this compiler's `limen lsp`) asks the compiler written
-# in Limen for the lints of a saved file, as an installed limen-lsp does
-LIMEN_COMPILER="$out/tsc" python3 "$lint_dir/lsp.py" "$limen_abs" "$lint_dir/clean.lmn" "$lint_dir/error.lmn" "$lint_dir/modules/main.lmn" "$lint_dir/unused.lmn" > "$out/got" 2>&1 || echo "exit $?" >> "$out/got"
+# the language server (`limen lsp`) publishes the lints of a saved file
+python3 "$lint_dir/lsp.py" "$limen" "$lint_dir/clean.lmn" "$lint_dir/error.lmn" "$lint_dir/modules/main.lmn" "$lint_dir/unused.lmn" > "$out/got" 2>&1 || echo "exit $?" >> "$out/got"
 lint_same "lints through the language server" "$out/got" "$lint_dir/lsp.out"
 rm -rf "$out/lint"
 echo "$((lint_n - lint_bad))/$lint_n lint results are the ones written down"
@@ -752,425 +333,6 @@ if [ -n "$missing" ]; then
 else
   echo "eval knows all $(echo "$cg_prims" | wc -l | tr -d ' ') built-ins of C generation"
 fi
-if [ -d "$book" ]; then
-  examples=$(find "$book" -name '*.lmn' | sort)
-  book_only=$(grep -l '^// limen-only' $examples 2> /dev/null || true)
-  examples=$(echo "$examples" | grep -vxF "$book_only")
-  limen_only="$limen_only $book_only"
-  check "book examples parse the same" compare "$astdump" parse -- $examples
-  check "book examples load the same" compare_load -- $examples
-  check "book examples check the same" compare_check -- $examples
-  check "book examples lower the same" compare_ir -- $examples
-  # the examples the book runs with `limen run main.lmn`, a seed and a
-  # file on stdin at most, through eval with that seed and file
-  ran=0 refused=0 n=0 bad=0
-  for d in "$book"/*/; do
-    line=$(grep -m1 -E '^\$ limen run main\.lmn( --seed [0-9]+)?( < input\.txt)?$' "$d/commands" 2> /dev/null) || continue
-    eval_seed=$(echo "$line" | sed -n 's/.*--seed \([0-9]*\).*/\1/p')
-    eval_input=
-    case "$line" in *input.txt) eval_input="$d/input.txt" ;; esac
-    n=$((n + 1))
-    eval_corpus "${d%/}" main.lmn || bad=$((bad + 1))
-  done
-  eval_seed= eval_input=
-  echo "$((n - bad))/$n book examples run the same through eval (eval: $ran programs, $refused refused)"
-  [ "$bad" -eq 0 ] || failed=1
-  check "book examples compile to the same C" compare_c -- $examples
-  check "book examples give the same JSON" compare_json -- $examples
-  check "book examples format the same" compare_fmt -- $examples
-  check "book examples are written the same by fmt --write" compare_fmt_write -- $examples
-  check "book examples are documented the same" compare_doc -- $examples
-  check "book examples get the same MCP answers" compare_mcp -- $examples
-  book_tests=$(grep -l '^test \|^bench ' $examples)
-  check "book test binaries compile to the same C" compare_test_c -- $book_tests
-  # programs built by both compilers, run: concurrency, HTTP, TLS, JSON,
-  # SQL, C calls, embedded files, files, running programs, defer, catch,
-  # dyn, tests
-  runs=0 bad_runs=0
-  run() {
-    runs=$((runs + 1))
-    compare_run "$book/$1" "$2" $3 || bad_runs=$((bad_runs + 1))
-  }
-  run ch13-01-group main.lmn
-  run ch13-03-channels main.lmn
-  run ch13-04-select main.lmn
-  run ch13-05-deadline main.lmn
-  run ch14-01-files main.lmn "--grant fs=work"
-  run ch14-02-http main.lmn "--grant listen=127.0.0.1:0 --grant net=127.0.0.1"
-  run ch14-03-tls main.lmn
-  run ch14-04-json main.lmn
-  run ch14-05-sql main.lmn
-  run ch15-01-strtol main.lmn "--grant foreign=c"
-  run ch15-02-more-c main.lmn "--grant foreign=c"
-  run ch12-08-embed main.lmn
-  run ch12-06-exec main.lmn "--grant exec=echo --grant exec=ls"
-  run ch08-07-defer main.lmn
-  run ch08-06-catch main.lmn
-  run ch10-05-dyn main.lmn
-  for t in ch11-01-tests/slug.lmn ch11-02-failing/slug.lmn; do
-    runs=$((runs + 1))
-    compare_tests "$book/$(dirname "$t")" "$(basename "$t")" || bad_runs=$((bad_runs + 1))
-  done
-  echo "$((runs - bad_runs))/$runs programs run the same built by either compiler"
-  [ "$bad_runs" -eq 0 ] || failed=1
-else
-  echo "skipped the book's examples: no $book"
-fi
-# Git dependencies (selfhost/gitdeps.lmn against src/package.ml): a
-# package depending on a local repository, each compiler with a cache of its
-# own. Fetching by tag and by commit, the lock a build writes and later loads
-# reuse, a changed cached copy, a lost cache, a malformed lock, a missing tag
-# and a commit that is not there: same output, diagnostics, exit status and
-# limen.lock. The Limen compiler runs through `limen`, as installed.
-gw="$out/git"
-mkdir -p "$gw/repo"
-(cd "$gw/repo" && git init -q && printf 'pub fn hi() -> Str {\n    "hi"\n}\n' > lib.lmn && mkdir sub && echo x > sub/f \
-  && ln -s lib.lmn link && git add -A && git -c user.email=check@limen -c user.name=check commit -qm one && git tag v1)
-# git_app TABLE: the program, for both compilers, depending on the
-# repository as TABLE says (`tag = "v1"`)
-git_app() {
-  for who in want got; do
-    rm -rf "$gw/app-$who"
-    mkdir -p "$gw/app-$who"
-    printf '[package]\nname = "app"\n\n[dependencies]\nlib = { git = "file://%s/repo", %s }\n' "$gw" "$1" > "$gw/app-$who/limen.toml"
-    printf 'use lib\n\nfn main(root: Root) {\n    root.stdout.print(lib.hi())\n}\n' > "$gw/app-$who/main.lmn"
-  done
-}
-# compare_git LABEL ARGS...: both compilers on the program, then its lock;
-# each one's directories read the same in the output
-compare_git() {
-  label=$1
-  shift
-  (cd "$gw/app-want" && LIMEN_CACHE="$gw/cache-want" "$limen_abs" "$@") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-  (cd "$gw/app-got" && LIMEN_CACHE="$gw/cache-got" routed "$@") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-  for who in want got; do
-    if [ -f "$gw/app-$who/limen.lock" ]; then cat "$gw/app-$who/limen.lock" >> "$out/$who"; fi
-    sed -e "s|cache-$who|cache-X|g" -e "s|app-$who|app-X|g" "$out/$who" > "$out/$who.s" && mv "$out/$who.s" "$out/$who"
-    sed -e "s|cache-$who|cache-X|g" -e "s|app-$who|app-X|g" "$out/$who.err" > "$out/$who.s" && mv "$out/$who.s" "$out/$who.err"
-  done
-  same "git dependency: $label"
-}
-git_n=0 git_bad=0
-git_case() {
-  git_n=$((git_n + 1))
-  compare_git "$@" || git_bad=$((git_bad + 1))
-}
-git_app 'tag = "v1"'
-git_case "check, fetching" check main.lmn
-git_case "check --json" check --json main.lmn
-git_case "build writes the lock" build main.lmn --emit-c -o out
-git_case "build with the lock" build main.lmn --emit-c -o out
-git_case "caps" caps main.lmn
-for d in "$gw"/cache-want/git/*/*/ "$gw"/cache-got/git/*/*/; do echo changed >> "$d/lib.lmn"; done
-git_case "a changed cached copy" check main.lmn
-rm -rf "$gw/cache-want" "$gw/cache-got"
-git_case "the locked commit fetched again" check main.lmn
-for who in want got; do echo "not a lock line" >> "$gw/app-$who/limen.lock"; done
-git_case "a malformed lock" check main.lmn
-git_app 'tag = "v9"'
-git_case "a missing tag" build main.lmn --emit-c -o out
-commit=$(git -C "$gw/repo" rev-parse HEAD)
-git_app "commit = \"$(echo "$commit" | cut -c1-7)\""
-git_case "a short commit" build main.lmn --emit-c -o out
-git_app 'commit = "deadbee"'
-git_case "a commit not there" check main.lmn
-# Packages with dependencies of their own: three levels, the later of two
-# versions, conflicts, a circle, capabilities, C and an undeclared one.
-# pkg NAME TAG LIMEN.TOML USES...: NAME released at TAG in $gw/NAME, whose
-# v() says so and what those it uses say; @ in LIMEN.TOML is $gw
-pkg() {
-  n=$1 tag=$2 toml=$3
-  shift 3
-  [ -d "$gw/$n" ] || { mkdir -p "$gw/$n" && git -C "$gw/$n" init -q; }
-  printf "$toml" | sed "s|@|file://$gw|g" > "$gw/$n/limen.toml"
-  {
-    for u in "$@"; do echo "use $u"; done
-    printf '\npub fn v() -> Str {\n    "%s %s"' "$n" "$tag"
-    for u in "$@"; do printf ' + " " + %s.v()' "$u"; done
-    printf '\n}\n'
-    cat "$gw/extra" 2> /dev/null || true
-  } > "$gw/$n/$n.lmn"
-  rm -f "$gw/extra"
-  git -C "$gw/$n" add -A
-  git -C "$gw/$n" -c user.email=check@limen -c user.name=check commit -qm "$tag"
-  git -C "$gw/$n" tag "$tag"
-}
-# pkg_app LIMEN.TOML USES...: the program for both compilers; with no USES
-# the files it has stay, limen.lock too
-pkg_app() {
-  toml=$1
-  shift
-  for who in want got; do
-    [ "$#" -eq 0 ] || rm -rf "$gw/app-$who"
-    mkdir -p "$gw/app-$who"
-    printf "$toml" | sed "s|@|file://$gw|g" > "$gw/app-$who/limen.toml"
-    [ "$#" -eq 0 ] || {
-      for u in "$@"; do echo "use $u"; done
-      printf '\nfn main(root: Root) {\n'
-      for u in "$@"; do echo "    root.stdout.print($u.v())"; done
-      echo '}'
-    } > "$gw/app-$who/main.lmn"
-  done
-}
-at() { printf '%s' "$1 = { git = \"@/$1\", tag = \"$2\" }\n"; }
-D='[dependencies]\n'
-pkg color v1.0.0 ''
-pkg color v1.4.0 ''
-pkg color v2.0.0 ''
-pkg table v1.0.0 "$D$(at color v1.0.0)" color
-pkg table v1.1.0 "$D$(at color v1.4.0)" color
-pkg table v1.2.0 ''
-pkg report v1.0.0 "$D$(at table v1.0.0)\n[later]\nx = \"y\"\n" table
-printf '\npub fn dial(net: Net) -> Bool {\n    net.connect("localhost:1").is_ok()\n}\n' > "$gw/extra"
-pkg socket v1.0.0 ''
-pkg fetch v1.0.0 "$D"'socket = { git = "@/socket", tag = "v1.0.0", caps = ["net", "a later one"], later = "x" }\n[caps]\nsocket = ["net"]\n[trust]\nforeign = ["x"]\n' socket
-printf '\nforeign "c" {\n    fn getpid() -> Int32\n}\n\npub fn pid(f: Foreign) -> Int {\n    getpid(f).to_int()\n}\n' > "$gw/extra"
-pkg cfun v1.0.0 ''
-pkg wrap v1.0.0 "$D$(at cfun v1.0.0)" cfun
-pkg ringa v1 "$D$(at ringb v1)" ringb
-pkg ringb v1 "$D$(at ringa v1)" ringa
-pkg lean v1 '' color
-pkg away v1 "$D"'mine = { path = "../../../.." }\n' mine
-pkg roots v1 '[embed]\nroots = ["x"]\n'
-pkg torn v1 "$D"'mine = { tag = "v1" }\n'
-pkg same v1 "$D"'color = { git = "@/table", tag = "v1.0.0" }\n'
-pkg_app "$D$(at report v1.0.0)" report
-git_case "three levels, checked" check main.lmn
-git_case "three levels, built" build main.lmn --emit-c -o out
-git_case "three levels, with the lock" build main.lmn --emit-c -o out
-git_case "three levels, run" run main.lmn
-pkg_app "$D$(at report v1.0.0)$(at color v1.4.0)"
-git_case "a later version from the program" run main.lmn
-pkg_app "$D$(at report v1.0.0)$(at table v1.2.0)"
-git_case "a later version that needs less" run main.lmn
-git_case "caps of a tree" caps main.lmn
-git_case "caps --json of a tree" caps --json main.lmn
-pkg_app "$D$(at report v1.0.0)$(at color v2.0.0)"
-git_case "versions that do not fit" check main.lmn
-git_case "versions that do not fit, --json" check --json main.lmn
-pkg_app "$D$(at report v1.0.0)"'color = { git = "@/color", commit = "'"$(git -C "$gw/color" rev-parse v2.0.0)"'" }\n'
-git_case "the program's commit for everybody" run main.lmn
-pkg_app "$D$(at table v1.0.0)$(at same v1)" table same
-git_case "two packages of one name" check main.lmn
-pkg_app "$D$(at ringa v1)" ringa
-git_case "a circle" check main.lmn
-pkg_app "$D$(at table v1.0.0)" color
-git_case "using a package not listed" check main.lmn
-pkg_app "$D$(at lean v1)$(at color v1.0.0)" lean
-git_case "a package that does not list what it uses" check main.lmn
-for bad in away roots torn; do
-  pkg_app "$D$(at $bad v1)" $bad
-  git_case "a package's limen.toml: $bad" check main.lmn
-done
-pkg_app "$D"'fetch = { git = "@/fetch", tag = "v1.0.0", caps = ["net"] }\n' fetch
-git_case "a capability nobody granted" check main.lmn
-pkg_app "$D"'fetch = { git = "@/fetch", tag = "v1.0.0", caps = ["net"] }\n[caps]\nsocket = ["net"]\n'
-git_case "a capability granted" run main.lmn
-git_case "caps of what it brings" caps main.lmn
-for who in want got; do sed "s|file://$gw/socket|https://example.com/socket|" "$gw/app-$who/limen.lock" > "$gw/lock" && cp "$gw/lock" "$gw/app-$who/limen.lock"; done
-git_case "a package from another repository" check main.lmn
-for bad in 'old = ["net"]' 'fetch = []' 'socket = "net"' 'socket = ["foreign"]' 'socket = ["nett"]' 'socket = []\nsocket = []' 'socket = []\n[trust]\nforeign = ["old"]'; do
-  pkg_app "$D$(at fetch v1.0.0)[caps]\n$bad\n" fetch
-  git_case "[caps] $bad" check main.lmn
-done
-pkg_app "$D$(at wrap v1.0.0)" wrap
-git_case "C nobody trusted" check main.lmn
-pkg_app "$D$(at wrap v1.0.0)"'[trust]\nforeign = ["cfun"]\n'
-git_case "C trusted" run main.lmn
-git_case "caps with C" caps main.lmn
-pkg_app "$D$(at wrap v1.0.0)"'[caps]\ncfun = ["foreign=z"]\n[trust]\nforeign = ["cfun"]\n'
-git_case "C of another library" check main.lmn
-if [ -n "$(ls "$gw/cache-got/git" | grep '^tmp-')" ]; then
-  echo "git dependency: a failed fetch left $(ls "$gw/cache-got/git" | grep '^tmp-') in the cache"
-  git_bad=$((git_bad + 1))
-fi
-echo "$((git_n - git_bad))/$git_n git dependency cases give the same results"
-[ "$git_bad" -eq 0 ] || failed=1
-# The package index (selfhost/registry.lmn against src/registry.ml): an
-# index directory and git repositories made here. `index entry` on a
-# package with a limen.toml, a pure one, one with no remote, one that calls
-# C, one that does not check and the ones it refuses; `search` on a
-# directory, a file, a git repository and the hosted index (git's insteadOf
-# points it at the local one), with the errors; `add` with the latest and a
-# chosen version, into an existing limen.toml and a new one, and the ones it
-# refuses. Same output, errors, exit status, limen.toml and limen.lock; each
-# compiler has a cache and programs of its own.
-rw="$out/registry"
-mkdir -p "$rw/index" "$rw/plain"
-rg() {
-  r=$1
-  shift
-  git -C "$rw/$r" -c user.name=check -c user.email=check@limen "$@" > /dev/null 2>&1
-}
-# reg_case LABEL DIR ARGS...: both compilers in $rw/DIR, or in $rw/DIR-want
-# and $rw/DIR-got and then their limen.toml and limen.lock
-reg_case() {
-  label=$1 dir=$2
-  shift 2
-  for who in want got; do
-    d="$rw/$dir"
-    [ -d "$rw/$dir-$who" ] && d="$rw/$dir-$who"
-    if [ "$who" = want ]; then
-      (cd "$d" && LIMEN_CACHE="$rw/cache-want" "$limen_abs" "$@") > "$out/want" 2> "$out/want.err" && echo "exit 0" >> "$out/want" || echo "exit $?" >> "$out/want"
-    else
-      (cd "$d" && LIMEN_CACHE="$rw/cache-got" routed "$@") > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got" || echo "exit $?" >> "$out/got"
-    fi
-    for f in limen.toml limen.lock; do
-      if [ "$d" != "$rw/$dir" ] && [ -f "$d/$f" ]; then
-        echo "--- $f" >> "$out/$who"
-        cat "$d/$f" >> "$out/$who"
-      fi
-    done
-    for f in "$out/$who" "$out/$who.err"; do
-      sed -e "s|-$who|-X|g" "$f" > "$f.s" && mv "$f.s" "$f"
-    done
-  done
-  reg_n=$((reg_n + 1))
-  same "package index: $label" || reg_bad=$((reg_bad + 1))
-}
-# reg_app NAME [LIMEN.TOML]: a program for each compiler
-reg_app() {
-  for who in want got; do
-    rm -rf "$rw/$1-$who"
-    mkdir -p "$rw/$1-$who"
-    if [ -n "$2" ]; then printf "$2" > "$rw/$1-$who/limen.toml"; fi
-  done
-}
-reg_n=0 reg_bad=0
-for r in color peek mover cfun broken rooty; do
-  mkdir -p "$rw/$r"
-  rg "$r" init -q
-done
-printf '[package]\nname = "color"\ndescription = "Colors for terminal output"\n' > "$rw/color/limen.toml"
-printf 'pub fn name() -> Str {\n    "red"\n}\n' > "$rw/color/color.lmn"
-rg color add -A
-rg color commit -qm one
-rg color tag v1.2.0
-rg color remote add origin "file://$rw/color"
-printf 'pub fn name() -> Str {\n    "red"\n}\n\npub fn red(out: Stdout, s: Str) {\n    out.print(s)\n}\n' > "$rw/color/color.lmn"
-reg_case "entry with uncommitted changes" color index entry
-rg color commit -qam two
-reg_case "entry with no tag" color index entry
-rg color tag v1.10.0
-reg_case "entry" color index entry
-(cd "$rw/color" && "$limen_abs" index entry > "$rw/index/color-1.10.0.toml" 2> /dev/null)
-rg color checkout -q v1.2.0
-reg_case "entry, pure" color index entry
-(cd "$rw/color" && "$limen_abs" index entry > "$rw/index/color-1.2.0.toml" 2> /dev/null)
-printf 'pub fn peek(fs: Fs) -> Bool {\n    fs.exists("x")\n}\n' > "$rw/peek/peek.lmn"
-mkdir -p "$rw/peek/sub"
-rg peek add -A
-rg peek commit -qm one
-rg peek tag v1
-reg_case "entry with no remote" peek index entry
-reg_case "entry of another directory" color index entry ../peek
-reg_case "entry below the top" peek/sub index entry
-reg_case "entry outside a repository" plain index entry
-reg_case "entry of no directory" plain index entry nowhere
-printf 'foreign "c" {\n    fn getpid() -> Int32\n}\n\npub fn pid(f: Foreign) -> Int {\n    getpid(f).to_int()\n}\n' > "$rw/cfun/cfun.lmn"
-rg cfun add -A
-rg cfun commit -qm one
-rg cfun tag v0.1.0
-reg_case "entry, calls C" cfun index entry
-printf 'pub fn f() -> Int {\n    "no"\n}\n' > "$rw/broken/broken.lmn"
-rg broken add -A
-rg broken commit -qm one
-rg broken tag v1
-reg_case "entry that does not check" broken index entry
-printf 'pub fn f(root: Root) {\n    root.stdout.print("hi")\n}\n' > "$rw/rooty/rooty.lmn"
-rg rooty add -A
-rg rooty commit -qm one
-rg rooty tag v1
-reg_case "entry that takes Root" rooty index entry
-printf '[[package]]\nname = "%s"\ngit = "file://%s/%s"\ntag = "%s"\ncommit = "%s"\ndescription = "%s"\ncaps = [%s]\n' \
-  peek "$rw" peek v1 "$(git -C "$rw/peek" rev-parse v1)" "Looks for a file" "" > "$rw/index/peek.toml"
-printf 'pub fn hi() -> Str {\n    "one"\n}\n' > "$rw/mover/mover.lmn"
-rg mover add -A
-rg mover commit -qm one
-rg mover tag v1
-printf '[[package]]\nname = "mover"\ngit = "file://%s/mover"\ntag = "v1"\ncommit = "%s"\ndescription = "Says hi"\n' "$rw" "$(git -C "$rw/mover" rev-parse v1)" > "$rw/index/mover.toml"
-printf 'pub fn hi() -> Str {\n    "two"\n}\n' > "$rw/mover/mover.lmn"
-rg mover commit -qam two
-rg mover tag -f v1
-printf '[[package]]\nname = "cfun"\ngit = "file://%s/cfun"\ntag = "v0.1.0"\ncommit = "%s"\ndescription = "The process id, from C"\ncaps = ["foreign"]\n' "$rw" "$(git -C "$rw/cfun" rev-parse v0.1.0)" > "$rw/index/cfun.toml"
-export LIMEN_INDEX="$rw/index"
-reg_case "search" plain search
-reg_case "search for words" plain search terminal COLORS
-reg_case "search for nothing there" plain search nothing-like-this
-reg_app app '[package]\nname = "app"\n\n[dependencies]\n\n[grants]\nenv = ["HOME"]\n'
-reg_case "add" app add color
-reg_case "add twice" app add color
-reg_case "add beside one with a lock line" app add cfun
-reg_app new
-reg_case "add a version to a new limen.toml" new add color@1.2.0
-reg_case "add a version not there" new add color@v9
-reg_case "add a package not there" new add nosuch
-reg_case "add one that uses more than listed" new add peek
-reg_case "add one whose tag moved" new add mover
-reg_app lib '[package]\nname = "lib"\n[grants]\nenv = ["HOME"]'
-reg_case "add one that calls C" lib add cfun
-# packages that bring others: what they take goes to [caps], C is named, a
-# package listed now takes its [caps] along, and nothing is written when the
-# versions do not fit
-for r in socket fetch wrap out lean; do
-  mkdir -p "$rw/$r"
-  rg $r init -q
-  rg $r remote add origin "file://$rw/$r"
-done
-printf 'pub fn dial(net: Net) -> Bool {\n    net.connect("localhost:1").is_ok()\n}\n' > "$rw/socket/socket.lmn"
-printf 'use color\nuse socket\n\npub fn get(net: Net) -> Bool {\n    socket.dial(net) && color.name() == ""\n}\n' > "$rw/fetch/fetch.lmn"
-printf '[dependencies]\nsocket = { git = "file://%s/socket", tag = "v1.0.0", caps = ["net"] }\ncolor = { git = "file://%s/color", tag = "v1.2.0" }\n' "$rw" "$rw" > "$rw/fetch/limen.toml"
-printf 'use cfun\n\npub fn pid(f: Foreign) -> Int {\n    cfun.pid(f)\n}\n' > "$rw/wrap/wrap.lmn"
-printf '[dependencies]\ncfun = { git = "file://%s/cfun", tag = "v0.1.0" }\n[trust]\nforeign = ["cfun"]\n' "$rw" > "$rw/wrap/limen.toml"
-printf 'pub fn f() -> Int {\n    1\n}\n' > "$rw/out/out.lmn"
-printf '[dependencies]\ncolor = { path = "../color" }\n' > "$rw/out/limen.toml"
-mkdir -p "$rw/lean/old"
-printf 'use old\n\npub fn f() -> Str {\n    old.f()\n}\n' > "$rw/lean/lean.lmn"
-printf 'use color\n\npub fn f() -> Str {\n    color.name()\n}\n' > "$rw/lean/old/old.lmn"
-printf '[dependencies]\nold = { path = "old" }\ncolor = { git = "file://%s/color", tag = "v1.2.0" }\n' "$rw" > "$rw/lean/limen.toml"
-for r in socket fetch wrap out lean; do
-  rg $r add -A
-  rg $r commit -qm one
-  rg $r tag v1.0.0
-  reg_case "entry of $r" $r index entry
-  (cd "$rw/$r" && "$limen_abs" index entry > "$rw/index/$r.toml" 2> /dev/null && echo 'later = "a field of a later version"' >> "$rw/index/$r.toml") || rm -f "$rw/index/$r.toml"
-done
-reg_app brings
-reg_case "add one that brings others" brings add fetch
-reg_case "add one that brings C" brings add wrap
-reg_case "add what another brought" brings add socket
-reg_app fits '[dependencies]\ncolor = { git = "file://'"$rw"'/color", tag = "v0.9.0" }\n'
-rg color tag v0.9.0 v1.2.0
-reg_case "add one whose versions do not fit" fits add fetch
-printf '[[package]]\nname = "x"\ngit = "ftp://x"\ntag = "v1"\ncommit = "abcdef0"\n' > "$rw/bad.toml"
-for bad in '[package]\nname = "x"\n' '[[package]]\nname = "x"\ngit = "https://x"\ntag = "v1"\n' '[[package]]\nname = "x"\nhome = "y"\n' \
-  '[[package]]\nname = "X"\ngit = "https://x"\ntag = "v1"\ncommit = "abcdef0"\n' '[[package]]\nname = "x"\ngit = "https://x"\ntag = "v1"\ncommit = "abcdef0"\ncaps = ["root"]\n' \
-  '[[package]]\nname = "x"\ngit = "https://x"\ntag = "v1"\ncommit = "abcdef0"\n[[package]]\nname = "x"\ngit = "https://y"\ntag = "v1"\ncommit = "abcdef1"\n' '[[package]]\nname = 1\n'; do
-  printf "$bad" > "$rw/bad.toml"
-  LIMEN_INDEX="$rw/bad.toml"
-  reg_case "a malformed index: $(printf "$bad" | tr '\n' ' ')" plain search
-done
-LIMEN_INDEX="$rw/plain"
-reg_case "an index with no files" plain search
-LIMEN_INDEX="no such index"
-reg_case "an index that is not there" plain search
-LIMEN_INDEX="file://$rw/nowhere"
-reg_case "an unreachable index" plain search
-rg index init -q
-rg index add -A
-rg index commit -qm index
-LIMEN_INDEX="file://$rw/index"
-reg_case "a git index" plain search color
-reg_app hosted
-LIMEN_INDEX=
-GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$rw/index.insteadOf" GIT_CONFIG_VALUE_0="https://github.com/AlfonsoCampodonico/limen-index.git"
-export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
-reg_case "the hosted index" hosted add color
-GIT_CONFIG_KEY_0="url.file://$rw/nowhere.insteadOf"
-reg_case "the hosted index, unreachable" plain search
-unset LIMEN_INDEX GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
-echo "$((reg_n - reg_bad))/$reg_n package index cases give the same results"
-[ "$reg_bad" -eq 0 ] || failed=1
 # The commands that only the compiler written in Limen has for packages
 # (selfhost/pkgcmds.lmn): what they say and write is in expected.txt.
 pk=selfhost/tests/pkgcmds
@@ -1480,19 +642,6 @@ rm -rf "$st" "$out/stamps" "$out/st.bin" "$out/st-cc"
 echo "$((st_n - st_bad))/$st_n front-end stamp cases are answered from the stamp only while nothing changed"
 [ "$st_bad" -eq 0 ] || failed=1
 fi
-# the files only the compiler written in Limen can compile (`// limen-only`,
-# above): it checks each without errors, in its own directory
-lo_n=0 lo_bad=0
-for f in $limen_only; do
-  lo_n=$((lo_n + 1))
-  if ! (cd "$(dirname "$f")" && routed check "$(basename "$f")") > "$out/got" 2>&1; then
-    echo "limen-only: $f does not check"
-    head -20 "$out/got"
-    lo_bad=$((lo_bad + 1))
-  fi
-done
-echo "$((lo_n - lo_bad))/$lo_n limen-only files check with the compiler written in Limen"
-[ "$lo_bad" -eq 0 ] || failed=1
 # the compiler built to WebAssembly, for the playground, against this one
 if sh dev/wasm/build.sh --probe; then
   if sh dev/wasm/build.sh && LIMEN_TSC="$out/tsc" sh dev/wasm/check.sh; then :; else failed=1; fi

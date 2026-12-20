@@ -47,11 +47,8 @@ alive; --asan builds with AddressSanitizer and UBSan, as CI does.
 
   python3 test/run.py [--limen PATH] [--asan] [--tsan] [--shard K/N] [-j N] [PREFIX...]
 
-Until the OCaml suite is gone, test/run is written from it: after a change
-to test/test_limen.ml,
-  rm -rf test/run && LIMEN_SKIP_NATIVE=1 LIMEN_EXPORT_DIR=$PWD/test/run \
-    ./_build/default/test/test_limen.exe
-(from the repository's root; nothing runs while it exports).
+test/run was exported from the OCaml compiler's suite, which is gone: a
+new case is a new directory, written by hand like test/cli's.
 """
 
 import argparse

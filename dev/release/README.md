@@ -14,8 +14,8 @@ them and signs it (`SHA256SUMS.asc`), checks that the macOS binary runs and
 builds a program, creates the GitHub release on the Homebrew tap, pushes
 the formula bump and adds the `.deb`s to the signed apt repository
 (`apt.sh`). `--dry-run` stops before uploading or pushing and
-shows the formula change. It needs Docker running, `gh` signed in,
-Homebrew's `openssl@3`, the wasm toolchain (`dev/wasm/build.sh`), and the
+shows the formula change. It needs Docker running, a C compiler, `gh`
+signed in, the wasm toolchain (`dev/wasm/build.sh`), and the
 signing key in your GnuPG keyring with its fingerprint in `LIMEN_APT_KEY`.
 
 The key is made once, with `apt-key.sh`, which prints how to

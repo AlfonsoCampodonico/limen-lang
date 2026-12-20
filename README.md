@@ -135,31 +135,34 @@ tests and examples in doc comments), formats, lints, documents and serves a
 language server. `limen check` and `limen test` with no file cover the whole
 project.
 
-**Written in itself.** `selfhost/` is a Limen compiler in Limen that builds
-itself to the same C as the original compiler, byte for byte.
+**Written in itself.** The compiler is written in Limen (`selfhost/`), and
+builds from a C seed with nothing but a C compiler.
 
 ## Build from source
 
-You need OCaml 5 with dune, a C compiler and OpenSSL.
+You need a C compiler, and OpenSSL and SQLite for the programs that use
+them.
 
 ```bash
-dune build
-dune exec ./test/test_limen.exe
+sh bootstrap/build.sh                                  # _build/limen
+python3 test/run.py --limen _build/limen --asan --tsan
 ```
 
-The tests run every program natively under AddressSanitizer (the concurrent
-ones under ThreadSanitizer too) and through `limen eval` where they can.
-`sh selfhost/check.sh` compares the two compilers at every stage,
-`sh bootstrap/build.sh` builds the compiler from its C seed with only a C
-compiler (see [bootstrap/README.md](bootstrap/README.md)), and
-`dev/linux/run.sh` runs the whole suite in a Linux container. Releasing is
+`bootstrap/build.sh` builds the compiler from its C seed (see
+[bootstrap/README.md](bootstrap/README.md)). `test/run.py` runs every
+program test natively under AddressSanitizer (the concurrent ones under
+ThreadSanitizer too) and through `limen eval` where it can; CI also runs
+the language server, MCP, sandbox, package and grammar checks
+(`.github/workflows/ci.yml`). `sh selfhost/check.sh` holds `lint`, `gen`
+and `eval` to what is written down, and `dev/linux/run.sh` runs the tests
+in a Linux container. Releasing is
 described in [dev/release/README.md](dev/release/README.md).
 
 | Path | What's there |
 | --- | --- |
-| `src/` | the compiler in OCaml: lexer, parser, checker, C backend, runtime, language server |
-| `src/std/` | the standard library, written in Limen |
-| `selfhost/` | the compiler written in Limen |
+| `selfhost/` | the compiler, written in Limen |
+| `src/std/`, `src/runtime/` | the standard library, written in Limen, and the C runtime |
+| `bootstrap/` | the C seed the compiler is built from |
 | `editors/vscode/` | highlighting and the language server for VS Code |
 | `examples/`, `bench/` | programs to read, and the benchmarks |
 

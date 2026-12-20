@@ -20,7 +20,7 @@ The extension runs the first of:
 
 1. the `limen.path` setting, from your user settings only (a workspace's `.vscode/settings.json` cannot set it);
 2. `limen` on the PATH;
-3. in a folder you have trusted (VS Code's Workspace Trust), `_build/default/bin/main.exe` in that folder itself (not a folder above it, and not through a symlink leading out of it): this repository, after `dune build`.
+3. in a folder you have trusted (VS Code's Workspace Trust), `_build/limen` in that folder itself (not a folder above it, and not through a symlink leading out of it): this repository, after `sh bootstrap/build.sh`.
 
 So opening a folder you haven't trusted never runs a program that folder supplies. Highlighting works without any of them. Turn the language server off with `limen.languageServer.enabled`, and restart it with **Limen: Restart Language Server**.
 

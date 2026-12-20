@@ -124,11 +124,6 @@ $ limen lint --fix --json overlap.lmn modules/main.lmn clean.lmn
 {"diagnostics":[],"fixed":7}
 $ limen lint overlap.lmn modules/main.lmn
 ok
-$ limen lint clean.lmn (LIMEN_COMPILER=ocaml)
-limen: lint needs the compiler written in Limen
-
-limen: a small language where I/O needs a capability
-
 $ limen check --strict clean.lmn
 ok (1 file)
 exit 0
@@ -201,11 +196,6 @@ limen: a small language where I/O needs a capability
 
 $ limen check --zz --strict clean.lmn
 limen: unknown check option --zz
-
-limen: a small language where I/O needs a capability
-
-$ limen check --strict clean.lmn (LIMEN_COMPILER=ocaml)
-limen: check --strict needs the compiler written in Limen (it runs limen lint's rules)
 
 limen: a small language where I/O needs a capability
 

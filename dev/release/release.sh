@@ -6,8 +6,8 @@
 # Needs the tag v0.9.0 checked out with a clean tree, and the release notes
 # in dist-release/notes-0.9.0.md. It writes the self-hosted compiler as one
 # C file (dev/compiler-c.sh, limen-0.9.0.c.gz), builds Linux (linux.sh,
-# Docker), macOS (macos.sh), each with limen built from that C (and the
-# OCaml compiler beside it as limen-lsp, for `limen lsp`), and
+# Docker), macOS (macos.sh), each with limen built from that C (and, for
+# one release, limen-lsp beside it, a script that runs `limen lsp`), and
 # the playground's wasm (wasm.sh) into dist-release/, writes one
 # dist-release/SHA256SUMS over the eight built files, signed as
 # SHA256SUMS.asc, runs the macOS binaries, then creates the GitHub release
@@ -17,7 +17,7 @@
 # book rebuilt). With --dry-run it uploads and pushes nothing: it shows the
 # formula and book changes it would push.
 #
-# Needs docker (running), dune, brew's openssl@3, the wasm toolchain
+# Needs docker (running), a C compiler, the wasm toolchain
 # (dev/wasm/build.sh), python3, gh signed in, git push access to the tap,
 # the apt repository and the book, and LIMEN_APT_KEY: the fingerprint of the
 # signing key, in this machine's GnuPG keyring (dev/release/apt-key.sh).
@@ -34,9 +34,6 @@ out=dist-release
 notes="$out/notes-$v.md"
 assets="limen-$v-linux-amd64.tar.gz limen-$v-linux-arm64.tar.gz limen-$v-macos-arm64.tar.gz
 limen_${v}_amd64.deb limen_${v}_arm64.deb limen-$v.wasm.gz wasi-$v.mjs limen-$v.c.gz"
-# In a git worktree dune would otherwise pick the main checkout's root.
-DUNE_ROOT=.
-export DUNE_ROOT
 
 die() { echo "release.sh: $*" >&2; exit 1; }
 step() { printf '\n== %s\n' "$*"; }
@@ -47,7 +44,7 @@ git rev-parse -q --verify "refs/tags/$tag" >/dev/null || die "no tag $tag; tag t
   || die "HEAD is not $tag; run: git checkout $tag"
 git diff --quiet HEAD -- || die "the tree has uncommitted changes to tracked files"
 [ -s "$notes" ] || die "no release notes at $notes"
-for t in docker dune brew shasum gh git tar python3 make gpg gpgv; do
+for t in docker cc curl shasum gh git tar python3 make gpg gpgv; do
   command -v "$t" >/dev/null || die "$t is not installed"
 done
 docker info >/dev/null 2>&1 || die "docker is not running"

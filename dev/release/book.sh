@@ -11,15 +11,11 @@
 # wasm, build/server.c), and commits "0.9.0" on the book's main branch.
 # A version already in tools/releases.md is not added again.
 #
-# Needs this repository built (dune build), the wasm toolchain, python3,
-# and git push access to the book.
+# Needs a C compiler (limen is built from the seed: bootstrap/build.sh),
+# the wasm toolchain, python3, and git push access to the book.
 set -e
 cd "$(dirname "$0")/../.."
 repo=$PWD
-# make runs from the book, and in a git worktree dune would otherwise pick
-# the main checkout's root
-DUNE_ROOT=$repo
-export DUNE_ROOT
 
 dry=
 case "$1" in --dry-run|-n) dry=1; shift ;; esac
@@ -31,7 +27,7 @@ notes="$repo/dist-release/notes-$v.md"
 die() { echo "book.sh: $*" >&2; exit 1; }
 
 [ -s "$notes" ] || die "no release notes at $notes"
-[ -x "$repo/_build/default/bin/main.exe" ] || die "build this repository first (dune build)"
+sh "$repo/bootstrap/build.sh" || die "could not build limen (bootstrap/build.sh)"
 command -v python3 >/dev/null || die "python3 is not installed"
 
 d=$(mktemp -d)
@@ -67,7 +63,7 @@ grep -q ">Limen $v for macOS and Linux<" "$b/tools/home.html" \
 # everything generated from them, with this release's compiler; an example
 # whose output changed stops here (run make expected in the book, review
 # and push that, then run this again)
-make -C "$b" book c LIMEN_REPO="$repo" LIMEN="$repo/_build/default/bin/main.exe" \
+make -C "$b" book c LIMEN_REPO="$repo" LIMEN="$repo/_build/limen" \
   || die "the book does not build with $v; see above"
 
 if git -C "$b" diff --quiet && [ -z "$(git -C "$b" ls-files --others --exclude-standard)" ]; then

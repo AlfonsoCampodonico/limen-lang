@@ -211,9 +211,8 @@ jobs:
           path: ~/.limen-cache
           key: limen-${{ runner.os }}-${{ runner.arch }}-fuzz-${{ github.run_id }}
 
-  # Not run here: selfhost/check.sh (the Limen compiler against the OCaml
-  # one) and fuzz/front (the front end against the OCaml one): both compare
-  # with the OCaml compiler, which is being retired.
+  # Not run here: selfhost/check.sh (lint, gen and eval against what is
+  # written down, the stamp, the wasm build); run it by hand.
 
   # The signed apt repository (dev/release/apt.sh), with a throwaway key and
   # made-up packages: published, pruned, signed, and read by apt itself,
