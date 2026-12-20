@@ -1,0 +1,85 @@
+# Publish the C seed bootstrap/seed.txt names, when it is not out yet: the
+# release seed-N of this repository, a prerelease that is never the latest,
+# whose one asset is limen-seed-N.c.gz (bootstrap/README.md). It runs when
+# seed.txt changes on main, and by hand from the Actions tab.
+#
+# The C is made again from the commit `from=` names, with the seed that
+# commit's own seed.txt names (bootstrap/build.sh); the first seed's commit
+# has none, and its C comes from the OCaml compiler there. Either way it
+# must match `sha256=`, or nothing is published.
+name: seed
+
+on:
+  push:
+    branches: [main]
+    paths: [bootstrap/seed.txt]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: seed
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The seed seed.txt names
+        id: seed
+        run: |
+          for k in seed sha256 from; do
+            v=$(sed -n "s/^$k=//p" bootstrap/seed.txt)
+            [ -n "$v" ] || { echo "bootstrap/seed.txt has no $k=" >&2; exit 1; }
+            echo "$k=$v" >> "$GITHUB_OUTPUT"
+          done
+          if gh release view "seed-$(sed -n 's/^seed=//p' bootstrap/seed.txt)" > /dev/null 2>&1; then
+            echo "out=1" >> "$GITHUB_OUTPUT"
+            echo "seed-$(sed -n 's/^seed=//p' bootstrap/seed.txt) is out already"
+          fi
+
+      - uses: actions/checkout@v7
+        if: steps.seed.outputs.out != '1'
+        with:
+          ref: ${{ steps.seed.outputs.from }}
+          path: from
+
+      - uses: ocaml/setup-ocaml@v3
+        if: steps.seed.outputs.out != '1' && hashFiles('from/bootstrap/seed.txt') == ''
+        with:
+          ocaml-compiler: "5.3"
+
+      - name: The C, from the OCaml compiler (the first seed)
+        if: steps.seed.outputs.out != '1' && hashFiles('from/bootstrap/seed.txt') == ''
+        working-directory: from
+        run: |
+          opam install -y dune
+          opam exec -- dune build --root . ./bin/main.exe
+          ./_build/default/bin/main.exe build --emit-c selfhost/limen.lmn -o "$RUNNER_TEMP/seed" > /dev/null
+
+      - name: The C, from the seed before it
+        if: steps.seed.outputs.out != '1' && hashFiles('from/bootstrap/seed.txt') != ''
+        working-directory: from
+        run: |
+          sh bootstrap/build.sh
+          cp _build/limen.c "$RUNNER_TEMP/seed.c"
+
+      - name: Check and publish
+        if: steps.seed.outputs.out != '1'
+        run: |
+          n=${{ steps.seed.outputs.seed }}
+          got=$(sha256sum "$RUNNER_TEMP/seed.c" | cut -d' ' -f1)
+          if [ "$got" != "${{ steps.seed.outputs.sha256 }}" ]; then
+            echo "the C of ${{ steps.seed.outputs.from }} has sha256 $got, not ${{ steps.seed.outputs.sha256 }}" >&2
+            exit 1
+          fi
+          gzip -9 -n -c "$RUNNER_TEMP/seed.c" > "limen-seed-$n.c.gz"
+          gh release create "seed-$n" --target "${{ steps.seed.outputs.from }}" \
+            --prerelease --latest=false --title "Bootstrap seed $n" \
+            --notes "selfhost/limen.lmn at ${{ steps.seed.outputs.from }} as one C file: bootstrap/build.sh builds limen from it with only a C compiler (bootstrap/README.md)." \
+            "limen-seed-$n.c.gz"

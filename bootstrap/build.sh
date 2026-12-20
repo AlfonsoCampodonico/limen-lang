@@ -4,7 +4,7 @@
 #
 # The seed (bootstrap/seed.txt) is the self-hosted compiler
 # (selfhost/limen.lmn) as one C file, from an earlier commit. It is
-# downloaded once, checked against its sha256 and kept in _build/seed/, with
+# downloaded once, checked against its sha256 (the C's) and kept in _build/seed/, with
 # the seed built from it (quickly, -O0: it only runs a few times). Then:
 #   the newest compiler emits selfhost/limen.lmn as C; when that is the C it
 #   was built from, the compiler reproduces itself (the fixed point), and
@@ -18,7 +18,7 @@
 # and nothing is built.
 #
 #   LIMEN_SEED=FILE   use this copy of the seed (.c.gz) instead of
-#                     downloading it; its sha256 is checked all the same
+#                     downloading it; its C's sha256 is checked all the same
 #   CC                the C compiler (cc)
 set -e
 cd "$(dirname "$0")/.."
@@ -67,18 +67,20 @@ if [ ! -x "$bin" ]; then
     curl -fsSL --retry 3 -o "$gz.part" "$url"
     done_
   fi
-  got=$(sha256 "$gz.part")
+  # the sha256 is the C's, so the seed is the same whatever gzip packed it
+  gzip -dc "$gz.part" > "$bin.c.part"
+  got=$(sha256 "$bin.c.part")
   if [ "$got" != "$sum" ]; then
-    rm -f "$gz.part"
-    echo "bootstrap: the seed's sha256 is $got, not $sum (bootstrap/seed.txt)" >&2
+    rm -f "$gz.part" "$bin.c.part"
+    echo "bootstrap: the seed's C has sha256 $got, not $sum (bootstrap/seed.txt)" >&2
     exit 1
   fi
   mv "$gz.part" "$gz"
+  mv "$bin.c.part" "$bin.c"
   step "seed $seed: cc -O0"
-  OPT=-O0 sh dev/compiler-c.sh bin "$gz" "$bin.part" > /dev/null
+  OPT=-O0 sh dev/compiler-c.sh bin "$bin.c" "$bin.part" > /dev/null
   mv "$bin.part" "$bin"
   done_
-  gzip -dc "$gz" > "$bin.c"
 fi
 
 tmp=$(mktemp -d "$PWD/_build/bootstrap.XXXXXX")
