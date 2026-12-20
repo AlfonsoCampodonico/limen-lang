@@ -54,7 +54,7 @@
 // long as there is a cache the Fs reaches (LIMEN_CACHE=off turns the whole
 // cache off). Which build the compiler is, it knows from what it
 // was built from (selfhost/identity.lmn). selfhost/check.sh,
-// selfhost/bootstrap.sh and the OCaml tests set LIMEN_STAMP=off, since
+// bootstrap/build.sh and the OCaml tests set LIMEN_STAMP=off, since
 // they are there to run the compiler, not to hear what it said the last
 // time; a compiler started with grants sees the variable only when the
 // Env grants it.

@@ -1,0 +1,7 @@
+# The C seed `limen` is built from (bootstrap/build.sh, bootstrap/README.md):
+# the self-hosted compiler as one C file, attached to the GitHub release
+# seed-N of this repository. `from` is the commit whose selfhost/ it is.
+seed=1
+url=https://github.com/AlfonsoCampodonico/limen-lang/releases/download/seed-1/limen-seed-1.c.gz
+sha256=036103b6421342bc6003ddd7193987bcd4b3cc0e88fb30a97a4b4bd0cfbe018a
+from=6c0563820cf7fb9278ebd81b5633df0babbf83b3

@@ -1,12 +1,13 @@
 # Limen in Limen
 
-The Limen compiler, written in Limen. Limen is self-hosting: the
-OCaml compiler in `src/` builds this one (stage 1), stage 1 builds itself
-(stage 2), stage 2 builds itself again (stage 3), and stages 2 and 3 emit
-the same C, which is also exactly what the OCaml compiler emits for it
-(about 397,000 lines, the embedded standard library and runtime included). `sh selfhost/bootstrap.sh` runs all three stages and
-checks that; it takes about three minutes, nearly all of it the C compiler.
-The OCaml compiler stays as the way to build from scratch, and as the
+The Limen compiler, written in Limen. Limen is self-hosting: it is built
+from a C seed, this compiler as one C file from an earlier commit
+(`bootstrap/seed.txt`), and it emits exactly the C it was built from
+(about a million lines, the embedded standard library and runtime
+included). `sh bootstrap/build.sh` builds it into `_build/limen` with
+nothing but a C compiler and checks that fixed point; see
+[bootstrap/README.md](../bootstrap/README.md). The OCaml compiler in
+`src/` is no longer needed to build it, but stays for now as a
 reference: `sh selfhost/check.sh` requires both compilers to agree on every
 program, step by step. It is being retired, though: a new feature goes
 into this compiler only, and a file that uses one has a line
@@ -275,8 +276,8 @@ malformed lock, a missing tag and a missing commit.
 
 ## The compiler as one C file
 
-`dev/compiler-c.sh` writes this compiler as one C file (`c OUT.c`, from the
-OCaml compiler; about 19 MB) and builds it with nothing but a C compiler
+`dev/compiler-c.sh` writes this compiler as one C file (`c OUT.c`, from
+`_build/limen`; about 37 MB) and builds it with nothing but a C compiler
 and libm (`bin C_FILE EXE`, `.c` or `.c.gz`, about a minute). `check EXE
 C_FILE` asks the binary to emit its own C from `selfhost/` again (it must
 be the C it was built from: the fixed point) and to check, build and run
@@ -284,7 +285,7 @@ a program. A release ships the C as `limen-VERSION.c.gz` and `bin/limen`
 built from it on each platform (with `-DLIMEN_TOOL`: it reads every
 argument as its own and holds every file, variable and program), and the
 OCaml compiler beside it as `bin/limen-lsp`, which `limen lsp` starts only
-with `LIMEN_LSP=ocaml` (for one release). CI writes
-the C on Linux and builds and checks it on Linux and macOS machines with no
-OCaml (the `compiler-c` and `from-c` jobs). The C is not in the repository:
+with `LIMEN_LSP=ocaml` (for one release). CI builds
+`limen` from the seed and checks the fixed point on Linux and macOS
+machines with no OCaml. The C is not in the repository:
 it is a build product, like the binaries.

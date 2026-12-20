@@ -1,11 +1,11 @@
-# What every job that builds the compiler starts with: the system packages,
-# OCaml and dune, Limen's build cache from the newest run main saved, and
-# the build itself.
+# What every job that runs limen starts with: the system packages, and
+# Limen's build cache from the newest run main saved. No OCaml: limen comes
+# from the build job (bootstrap/build.sh, from the C seed).
 name: setup
-description: Packages, OCaml, dune, the Limen cache and the build
+description: Packages, the Limen cache and limen
 inputs:
-  ocaml:
-    description: OCaml version
+  cache:
+    description: which cache this job keeps (jobs that build different things keep apart)
     required: true
 runs:
   using: composite
@@ -22,18 +22,10 @@ runs:
       shell: bash
       run: sudo sysctl -w vm.mmap_rnd_bits=28
 
-    - uses: ocaml/setup-ocaml@v3
-      with:
-        ocaml-compiler: ${{ inputs.ocaml }}
-
-    - name: Dune
-      shell: bash
-      run: opam install -y dune
-
     # Limen's build cache (compiled tests, programs, the runtime object),
     # kept between runs: a run builds only what its changes changed. Every
-    # job starts from the newest one main saved; main's test job saves its
-    # own after dropping the tests' binaries the run didn't use.
+    # job starts from the newest one main saved for its kind of job; main's
+    # jobs save their own after dropping what the run didn't use.
     - name: Limen cache location
       shell: bash
       run: |
@@ -44,9 +36,17 @@ runs:
     - uses: actions/cache/restore@v4
       with:
         path: ~/.limen-cache
-        key: limen-${{ runner.os }}-${{ runner.arch }}-ocaml${{ inputs.ocaml }}-${{ github.run_id }}
-        restore-keys: limen-${{ runner.os }}-${{ runner.arch }}-ocaml${{ inputs.ocaml }}-
+        key: limen-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache }}-${{ github.run_id }}
+        restore-keys: limen-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache }}-
 
-    - name: Build
+    - name: limen
+      uses: actions/download-artifact@v4
+      with:
+        name: limen-${{ runner.os }}-${{ runner.arch }}
+        path: _build
+
+    - name: limen on the PATH
       shell: bash
-      run: opam exec -- dune build --root .
+      run: |
+        chmod +x _build/limen
+        echo "$PWD/_build" >> "$GITHUB_PATH"

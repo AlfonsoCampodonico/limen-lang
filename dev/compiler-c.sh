@@ -1,10 +1,11 @@
 #!/bin/sh
 # The self-hosted compiler (selfhost/limen.lmn) as one C file, and that file
 # built with nothing but a C compiler into `limen`, the command Limen ships.
-#   sh dev/compiler-c.sh c OUT.c          write the C (needs dune: the OCaml
-#                                         compiler emits it)
+#   sh dev/compiler-c.sh c OUT.c          write the C (limen emits it, built
+#                                         from the C seed: bootstrap/build.sh)
 #   sh dev/compiler-c.sh bin C_FILE EXE   build EXE from C_FILE (.c or .c.gz)
-#                                         with $CC (cc by default) and libm,
+#                                         with $CC (cc by default), $OPT
+#                                         (-O3 by default) and libm,
 #                                         as `limen` (-DLIMEN_TOOL: every
 #                                         argument is its own, and it holds
 #                                         every file, variable and program)
@@ -15,8 +16,8 @@
 # (limen-VERSION.c.gz) and builds each platform's limen from it, which
 # hands `lsp` to the OCaml compiler installed beside it as limen-lsp only
 # with LIMEN_LSP=ocaml (for one release).
-# `bin` and `check` need no OCaml, so a machine with only a C compiler can
-# build and check it. The flags are Native.command's (src/native.ml), so
+# None of it needs OCaml: a machine with only a C compiler can write, build
+# and check it. The flags are Native.command's (src/native.ml), so
 # but for -DLIMEN_TOOL the binary is the one `limen build selfhost/limen.lmn`
 # gives.
 set -e
@@ -38,9 +39,9 @@ case "$1" in
   c)
     [ $# -eq 2 ] || usage
     out=${2%.c}
-    dune build ./bin/main.exe
+    sh bootstrap/build.sh
     mkdir -p "$(dirname "$out")"
-    _build/default/bin/main.exe build --emit-c selfhost/limen.lmn -o "$out"
+    LIMEN_STAMP=off LIMEN_CACHE=off _build/limen build --emit-c selfhost/limen.lmn -o "$out" > /dev/null
     ls -la "$out.c"
     ;;
   bin)
@@ -55,7 +56,7 @@ case "$1" in
         ;;
     esac
     [ -s "$src" ] || { echo "compiler-c.sh: no C at $2" >&2; exit 1; }
-    ${CC:-cc} -O3 -fwrapv -ffp-contract=off -fstack-clash-protection -fexceptions -w -DLIMEN_TOOL -o "$3" "$src" -lm
+    ${CC:-cc} ${OPT:--O3} -fwrapv -ffp-contract=off -fstack-clash-protection -fexceptions -w -DLIMEN_TOOL -o "$3" "$src" -lm
     ls -la "$3"
     ;;
   check)
