@@ -2,3 +2,4 @@ _build/
 *.install
 dist-release/
 .superpowers/
+__pycache__/

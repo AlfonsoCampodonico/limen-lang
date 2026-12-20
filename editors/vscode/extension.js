@@ -29,7 +29,7 @@ function findLimen() {
     if (folder.uri.scheme !== "file") continue;
     try {
       const root = fs.realpathSync(folder.uri.fsPath);
-      const p = fs.realpathSync(path.join(root, "_build", "default", "bin", "main.exe"));
+      const p = fs.realpathSync(path.join(root, "_build", "limen"));
       if (p.startsWith(root + path.sep) && fs.statSync(p).isFile()) return p;
     } catch (_) {
       // no build in this folder

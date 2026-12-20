@@ -1,6 +1,6 @@
 #!/bin/sh
 # Check grammar/limen.gbnf with llama.cpp's real GBNF parser and matcher (not
-# part of `dune test`; it needs git, cmake, a C++ compiler and a network
+# part of CI; it needs git, cmake, a C++ compiler and a network
 # connection the first time).
 #
 # Fetches llama.cpp at a pinned release into a cache outside the repository
@@ -48,8 +48,8 @@ fi
 dump=$(mktemp -d)
 trap 'rm -rf "$dump"' EXIT
 cd "$root"
-dune build --root . 2>/dev/null
-LIMEN_SKIP_NATIVE=1 LIMEN_DUMP_DIR="$dump" ./_build/default/test/test_limen.exe >/dev/null || true
+sh bootstrap/build.sh > /dev/null
+python3 grammar/dump.py _build/limen "$dump" > /dev/null
 
 "$exe" grammar/limen.gbnf grammar/tests/accept/*.lmn examples/*.lmn bench/*.lmn "$dump"/accept/*.lmn \
   --reject grammar/tests/reject/*.lmn "$dump"/reject/*.lmn

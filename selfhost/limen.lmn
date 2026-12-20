@@ -219,20 +219,8 @@ fn main(root: Root) -> Int {
         ["run", ..rest] => run_cmd(cx, root, rest),
         ["test", ..rest] => test_args(cx, root, rest),
         ["new", ..rest] => new_cmd(cx, rest),
-        // the language server (selfhost/lsp.lmn); for one release the
-        // OCaml one, installed beside limen as limen-lsp, with LIMEN_LSP=ocaml
-        ["lsp"] if root.env.get("LIMEN_LSP") != Some("ocaml") => lsp.serve(lsp.Server { out: root.stdout, err, stdin: root.stdin, fs: root.fs, place, exec: root.exec, env: root.env, rand: root.rand, tm }),
-        ["lsp"] => {
-            let me = root.env.get("LIMEN_BIN") ?? ""
-            let lsp = if me == "" { "limen-lsp" } else { paths.concat(paths.dirname(me), "limen-lsp") }
-            match root.exec.replace(lsp, ["lsp"]) {
-                Ok(_) => 0,
-                Err(_) => {
-                    err.print("limen: the language server is limen-lsp, installed beside limen, and {lsp} cannot be started")
-                    2
-                },
-            }
-        },
+        // the language server (selfhost/lsp.lmn)
+        ["lsp"] => lsp.serve(lsp.Server { out: root.stdout, err, stdin: root.stdin, fs: root.fs, place, exec: root.exec, env: root.env, rand: root.rand, tm }),
         ["spec"] => {
             cx.out.write(sources.spec())
             0

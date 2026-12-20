@@ -1,6 +1,5 @@
-# What selfhost/check.sh asks the language server (the OCaml compiler's
-# `limen lsp`) about lints, which it gets from the compiler written in
-# Limen: every FILE is opened as saved, and what the server publishes for
+# What selfhost/check.sh asks the language server (`limen lsp`) about
+# lints: every FILE is opened as saved, and what the server publishes for
 # each is written down, the checker's diagnostics first and the lints when
 # they come; then the quick fixes of the last FILE, and what is left when
 # it is edited. The last FILE must have lints: its lints are the last thing

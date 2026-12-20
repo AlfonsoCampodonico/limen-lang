@@ -53,7 +53,7 @@
         "limen.path": {
           "type": "string",
           "default": "",
-          "markdownDescription": "Path to the `limen` executable, set in your user settings (a workspace cannot set it). When empty, `limen` on the PATH is used, or else, in a trusted folder only, the build in that folder (`_build/default/bin/main.exe`).",
+          "markdownDescription": "Path to the `limen` executable, set in your user settings (a workspace cannot set it). When empty, `limen` on the PATH is used, or else, in a trusted folder only, the build in that folder (`_build/limen`).",
           "scope": "machine"
         },
         "limen.languageServer.enabled": {
