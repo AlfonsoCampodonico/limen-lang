@@ -1,0 +1,96 @@
+// An object file as the debug backend builds it, before it is written as
+// ELF (selfhost/elf.lmn) or Mach-O: code, read-only data and data, the
+// symbols they define or use, and the relocations that point into them.
+// The writers only lay this out; they decide nothing.
+
+// The sections an object has. Undefined symbols are in none.
+pub fn undef() -> Int { 0 }
+
+pub fn text() -> Int { 1 }
+
+pub fn rodata() -> Int { 2 }
+
+pub fn data() -> Int { 3 }
+
+// What a relocation writes at its place:
+// pc32: the symbol + addend - the place, 32 bits (an address in code),
+// plt32: the same for a call, through the PLT when the symbol is in a
+// shared library, abs64: the symbol + addend, 64 bits (an address in data).
+pub fn pc32() -> Int { 1 }
+
+pub fn plt32() -> Int { 2 }
+
+pub fn abs64() -> Int { 3 }
+
+pub struct Sym {
+    pub name: Str,
+    pub sect: Int,
+    pub value: Int,
+    pub size: Int,
+    pub global: Bool,
+    pub func: Bool,
+}
+
+pub struct Reloc {
+    // the section the place is in: text or data
+    pub sect: Int,
+    pub at: Int,
+    // the symbol's index in `syms`
+    pub sym: Int,
+    pub kind: Int,
+    pub addend: Int,
+}
+
+// A function's code: where it starts in `text` and how long it is, for
+// its unwind table entry.
+pub struct Code {
+    pub start: Int,
+    pub len: Int,
+}
+
+pub struct Obj {
+    pub text: Bytes,
+    pub rodata: Bytes,
+    pub data: Bytes,
+    pub syms: List[Sym],
+    pub relocs: List[Reloc],
+    pub codes: List[Code],
+    // a symbol's index by its name
+    pub by_name: Map[Str, Int],
+}
+
+pub fn new() -> Obj {
+    Obj { text: bytes([]), rodata: bytes([]), data: bytes([]), syms: [], relocs: [], codes: [], by_name: map() }
+}
+
+// The index of the symbol `name`, added as undefined if it is new.
+pub fn sym(mut o: Obj, name: Str) -> Int {
+    match o.by_name.get(name) {
+        Some(i) => i,
+        None => {
+            let i = o.syms.len()
+            o.syms.push(Sym { name, sect: undef(), value: 0, size: 0, global: true, func: false })
+            o.by_name[name] = i
+            i
+        },
+    }
+}
+
+// Define `name` at `value` in `sect`. A symbol already used before (an
+// undefined one) becomes this definition.
+pub fn define(mut o: Obj, name: Str, sect: Int, value: Int, size: Int, global: Bool, func: Bool) -> Int {
+    let i = sym(mut o, name)
+    o.syms[i] = Sym { name, sect, value, size, global, func }
+    i
+}
+
+pub fn reloc(mut o: Obj, sect: Int, at: Int, sym: Int, kind: Int, addend: Int) {
+    o.relocs.push(Reloc { sect, at, sym, kind, addend })
+}
+
+// Pad `b` with zeros to a multiple of `n`.
+pub fn align(mut b: Bytes, n: Int) {
+    while b.len() % n != 0 {
+        b.push(0)
+    }
+}
