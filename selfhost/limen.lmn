@@ -1796,11 +1796,22 @@ fn units_of(items: List[ast.Item], files: List[diag.Source], loaded: loader.Prog
     }
     // what the embed calls found: the text of a module the program
     // embeds is no longer in the interface
+    // what the embed calls found, for the unit whose file made them (each
+    // file's own, or every unit's when the file is not one of the program's)
     let read = (loaded.inputs ?? []).flat_map(|i| match i {
         Read(p, t) => [p + "\0" + (t ?? "")],
-        Embed(file, _, call) => [file + "\0" + call.name + "\0" + call.path + "\0" + stamp.found_digest(call.found)],
+        Embed(file, _, call) if !files.any(|f| f.path == file) => [file + "\0" + call.name + "\0" + call.path + "\0" + stamp.found_digest(call.found)],
         _ => [],
     })
+    let mut embedded: Map[Str, List[Str]] = map()
+    for i in loaded.inputs ?? [] {
+        match i {
+            Embed(file, _, call) => {
+                embedded[file] = (embedded.get(file) ?? []) + [call.name + "\0" + call.path + "\0" + stamp.found_digest(call.found)]
+            },
+            _ => {},
+        }
+    }
     let around = identity.digest() + "\0" + read.join("\0") + "\0" + (if tests { "tests" } else { "" })
     let mut ids: List[Str] = []
     for f in files {
@@ -1812,7 +1823,7 @@ fn units_of(items: List[ast.Item], files: List[diag.Source], loaded: loader.Prog
     // a library's unit: the standard library's, or a dependency's
     let lib = |u: Str| loaded.packages.any(|p| p.0 == u) || (own.get(u) ?? map()).keys().any(|k| k < files.len() && files[k].path.starts_with("<std>"))
     let units = names.keys().sort().map(|u| {
-        let srcs = (own.get(u) ?? map()).keys().sort().map(|k| if k < files.len() { files[k].path + "\0" + ids[k] } else { "" })
+        let srcs = (own.get(u) ?? map()).keys().sort().map(|k| if k < files.len() { files[k].path + "\0" + ids[k] + "\0" + (embedded.get(files[k].path) ?? []).join("\0") } else { "" })
         native.Unit { name: u, key: context + "\0" + srcs.join("\0"), lib: lib(u) }
     })
     Units { units, part, own, ids }
@@ -1909,7 +1920,7 @@ struct Plan {
 }
 
 fn checked_magic() -> Str {
-    "limen checked 2"
+    "limen checked 3"
 }
 
 // `load_with` for a development build made of units: the program loaded,
@@ -1999,11 +2010,15 @@ fn dev_load(cx: Ctx, n: native.Setting, file: Str, git: gitdeps.Git, tests: Bool
     Ok((f, Some(Plan { record, skipped, used, memo, known })))
 }
 
-// Whether a module is parsed and checked in full even when unchanged: its
-// bodies embed files or yield (both the loader's), or use a module whose
-// conversions are written from the checked bodies, or say `default(`.
-fn lazy_refused(text: Str) -> Bool {
-    ["embed", "yield", "default(", "json.", "yaml.", "toml.", "protobuf.", "grpc.", "shape.", "sql.", "postgres."].any(|w| text.contains(w))
+// Whether name `w` then symbol `sym` makes a module's bodies parsed and
+// checked in full even when unchanged: an embed call (the loader reads
+// the files), a use of a module whose conversions are written from the
+// checked bodies, or `default()`.
+fn lazy_refused(w: Str, sym: Str) -> Bool {
+    match sym {
+        "(" => w == "embed" || w == "embed_bytes" || w == "embed_dir" || w == "default",
+        _ => ["json", "yaml", "toml", "protobuf", "grpc", "shape", "sql", "postgres"].contains(w),
+    }
 }
 
 // The units of `p` whose bodies an earlier build checked as they are
@@ -2101,7 +2116,6 @@ fn interface_digest(files: List[diag.Source], ids: List[Str], bodies: Map[Int, L
 // One file's part of `interface_digest`.
 fn file_digest(text: Str, bodies: List[(Int, Int)], placed: List[(Int, Int)], generic: List[(Int, Int)]) -> (Str, Str, Bool) {
     let n = text.len()
-    let refused = lazy_refused(text)
     let toks = match lexer.lex_comments(text) {
         Ok((ts, _)) => ts,
         Err(_) => {
@@ -2121,9 +2135,23 @@ fn file_digest(text: Str, bodies: List[(Int, Int)], placed: List[(Int, Int)], ge
     let mut gi = 0
     let mut line = 1
     let mut counted = 0
+    let mut refused = false
+    let mut prev = ""
     for t in toks {
         if t.lo >= n {
             continue
+        }
+        // a name that refuses (`lazy_refused`), then `(` or `.`
+        let sym = match t.kind {
+            Symbol(x) => x,
+            _ => "",
+        }
+        if (sym == "(" || sym == ".") && prev != "" && lazy_refused(prev, sym) {
+            refused = true
+        }
+        prev = match t.kind {
+            Ident(x) => x,
+            _ => "",
         }
         while si < spans.len() && spans[si].1 <= t.lo {
             si = si + 1
