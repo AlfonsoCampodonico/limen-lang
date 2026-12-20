@@ -1,0 +1,128 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p1"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0
+    },
+    {
+      "name": "one entry per unit and the shared part",
+      "run": [
+        "sh",
+        "-c",
+        "ls own-cache/units | wc -l | tr -d ' ' && ./p1"
+      ],
+      "exit": 1,
+      "stdout": "4\n6\n",
+      "stderr_has": [
+        "a.lmn:6:5"
+      ]
+    },
+    {
+      "write": {
+        "b.lmn": "// a comment, and a blank line\n\npub fn twice(n: Int) -> Int {\n    n * 2\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p2"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0
+    },
+    {
+      "name": "a comment re-lowers b alone",
+      "run": [
+        "sh",
+        "-c",
+        "ls own-cache/units | wc -l | tr -d ' ' && ./p2"
+      ],
+      "exit": 1,
+      "stdout": "5\n6\n",
+      "stderr_has": [
+        "a.lmn:6:5"
+      ]
+    },
+    {
+      "write": {
+        "a.lmn": "// a's lines move down\n\n\npub fn count() -> Int {\n    3\n}\n\npub fn pick[T](xs: List[T], i: Int) -> T {\n    xs[i]\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p3"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0
+    },
+    {
+      "name": "a, and the shared part that has pick's instance, with its new line",
+      "run": [
+        "sh",
+        "-c",
+        "ls own-cache/units | wc -l | tr -d ' ' && ./p3"
+      ],
+      "exit": 1,
+      "stdout": "7\n6\n",
+      "stderr_has": [
+        "a.lmn:9:5"
+      ]
+    },
+    {
+      "write": {
+        "b.lmn": "// a comment, and a blank line\n\npub fn twice(n: Int) -> Int {\n    n * 3\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p4"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0
+    },
+    {
+      "name": "a body re-lowers b alone",
+      "run": [
+        "sh",
+        "-c",
+        "ls own-cache/units | wc -l | tr -d ' ' && ./p4"
+      ],
+      "exit": 1,
+      "stdout": "8\n9\n",
+      "stderr_has": [
+        "a.lmn:9:5"
+      ]
+    }
+  ]
+}

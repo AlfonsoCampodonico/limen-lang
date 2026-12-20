@@ -231,7 +231,17 @@ pub fn check_program(items: List[ast.Item], files: List[diag.Source], next_id: I
 // (selfhost/phases.lmn): `name` is `check`, or `recheck` for the second
 // check of a program.
 pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str]) -> Checked {
-    checking(tm, name, items, files, next_id, methods, forwarders, outside, None)
+    checking(tm, name, items, files, next_id, methods, forwarders, outside, None, map(), [])
+}
+
+// `check_program_timed` for a development build that keeps what earlier
+// builds checked: the bodies of the functions without type parameters in
+// the files `skip` are not checked (an earlier build checked them as they
+// are, against the same declarations, and its objects stand for them), and
+// the built-in methods those bodies called, `used`, are checked as if
+// called.
+pub fn check_program_skipping(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], skip: Map[Int, Bool], used: List[Str]) -> Checked {
+    checking(tm, name, items, files, next_id, methods, forwarders, outside, None, skip, used)
 }
 
 // `check_program` for the language server while the user types: every
@@ -239,10 +249,10 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
 // diagnostics, hovers and tokens need. What a body's checking adds to the
 // whole program (the other files' problems, `Checked.infos`) is left out.
 pub fn check_file(tm: Option[phases.Timer], items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], only: Int) -> Checked {
-    checking(tm, "check", items, files, next_id, methods, forwarders, outside, Some(only))
+    checking(tm, "check", items, files, next_id, methods, forwarders, outside, Some(only), map(), [])
 }
 
-fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], only: Option[Int]) -> Checked {
+fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], only: Option[Int], skip: Map[Int, Bool], used: List[Str]) -> Checked {
     let t0 = phases.now(tm)
     let prelude_file = files.len()
     let methods_file = prelude_file + 1
@@ -322,12 +332,15 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
     let builtin = |f: Fn| f.decl.span.file == methods_file
     let wanted = |f: Fn| match only {
         Some(k) => f.decl.span.file == k,
-        None => true,
+        None => !(f.decl.generics.is_empty() && skip.contains(f.decl.span.file)),
     }
     for f in sigs {
         if f.decl.foreign.is_none() && !builtin(f) && wanted(f) {
             check_one(cx, mut st, mut ds, f)
         }
+    }
+    for u in used {
+        st.used[u] = true
     }
     let mut checked: List[Str] = []
     while true {
@@ -344,7 +357,9 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
     refuse_compared_params(cx, mut st)
     check_growing_calls(cx, mut st)
     // forwarders only pass their arguments on; the methods they call are reported
-    let reported = sigs.filter(|f| f.decl.test.is_none() && f.decl.span.file != methods_file && f.decl.span.file != prelude_file && !cx.forwarders.contains(f.decl.name))
+    // (a body left unchecked says nothing: its unit is the program's own,
+    // whose functions the package checks never look at)
+    let reported = sigs.filter(|f| f.decl.test.is_none() && f.decl.span.file != methods_file && f.decl.span.file != prelude_file && !cx.forwarders.contains(f.decl.name) && !skip.contains(f.decl.span.file))
     // pure if its function parameters are: it holds no capability and no
     // bound, its parameters holding a function are functions, it only calls
     // them or passes them on to such a function, until nothing changes

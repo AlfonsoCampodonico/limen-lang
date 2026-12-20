@@ -1,0 +1,7 @@
+use a
+use b
+
+fn main(root: Root) {
+    root.stdout.print("{b.twice(a.count())}")
+    root.stdout.print("{a.pick([1, 2, 3], 5)}")
+}

@@ -155,6 +155,9 @@ struct Setup {
     // the parses of an earlier load (`load_overlay`), which also gives each
     // module its own block of ids; None for every other load
     cache: Option[Cache],
+    // the modules (by path) whose bodies of functions without type
+    // parameters are skipped, not parsed (`load_lazy`)
+    lazy: Map[Str, Bool],
 }
 
 // The modules found so far, the files read, the problems. Modules are
@@ -188,7 +191,18 @@ pub fn load(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git: Optio
 // `load`, saying how long its phases took when there is a Timer.
 pub fn load_timed(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer]) -> Program {
     match fs.read(place.locate(path)) {
-        Ok(text) => loaded(fs, std, place, path, text, git, tm, map(), None, true),
+        Ok(text) => loaded(fs, std, place, path, text, git, tm, map(), None, true, map()),
+        Err(e) => failed([], [diag.error("E0401", diag.nowhere(), "cannot read {path}: {e}")]),
+    }
+}
+
+// `load_timed`, but the modules `lazy` names (by path, as the program's
+// files give it) are parsed without the bodies of their functions that
+// have no type parameters (parser.parse_file_lazy): a development build
+// whose earlier build checked them (selfhost/limen.lmn, `dev_load`).
+pub fn load_lazy(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer], lazy: Map[Str, Bool]) -> Program {
+    match fs.read(place.locate(path)) {
+        Ok(text) => loaded(fs, std, place, path, text, git, tm, map(), None, true, lazy),
         Err(e) => failed([], [diag.error("E0401", diag.nowhere(), "cannot read {path}: {e}")]),
     }
 }
@@ -197,7 +211,7 @@ pub fn load_timed(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git:
 // server's program, which is nowhere on disk. Its modules and limen.toml
 // are found from `path` all the same.
 pub fn load_text(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git]) -> Program {
-    loaded(fs, std, place, path, text, git, None, map(), None, true)
+    loaded(fs, std, place, path, text, git, None, map(), None, true, map())
 }
 
 // `load_text`, with the modules in `overlay` (by path) read from there
@@ -205,13 +219,13 @@ pub fn load_text(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text:
 // modules whose parse `cache` holds (an earlier load's `parses`) are not
 // parsed again.
 pub fn load_overlay(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git], overlay: Map[Str, Str], cache: Cache, tm: Option[phases.Timer]) -> Program {
-    loaded(fs, std, place, path, text, git, tm, overlay, Some(cache), true)
+    loaded(fs, std, place, path, text, git, tm, overlay, Some(cache), true, map())
 }
 
 // The program as if it had no limen.toml: the language server's, when its
 // packages cannot be had, to say so where a module of theirs is used.
 pub fn load_unpackaged(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, overlay: Map[Str, Str]) -> Program {
-    loaded(fs, std, place, path, text, None, None, overlay, None, false)
+    loaded(fs, std, place, path, text, None, None, overlay, None, false, map())
 }
 
 // Examples in comments, run by `limen test` as tests: a block of `//`
@@ -415,7 +429,7 @@ fn with_regex(items: List[ast.Item], uses: List[ast.Use]) -> List[ast.Use] {
     }
 }
 
-fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer], overlay: Map[Str, Str], cache: Option[Cache], packages: Bool) -> Program {
+fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer], overlay: Map[Str, Str], cache: Option[Cache], packages: Bool, lazy: Map[Str, Bool]) -> Program {
     let t0 = phases.now(tm)
     let mut files = [diag.Source { path, text }]
     // the package around the file, as a build loads it
@@ -485,7 +499,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
         None => None,
     }
     let trusted = std_manifest.map(|m| m.trust) ?? []
-    let setup = Setup { place, deps, std_names, root, tm, overlay, cache }
+    let setup = Setup { place, deps, std_names, root, tm, overlay, cache, lazy }
     let (f, next_id) = match parser.parse_file(text, 0, 1) {
         Ok(parsed) => parsed,
         Err(e) => {
@@ -905,7 +919,7 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
                 }
                 let (f, next_id) = match hit {
                     Some(x) => x,
-                    None => match parser.parse_file(text, file, first) {
+                    None => match parser.parse_file_lazy(text, file, first, setup.lazy.contains(p)) {
                         Ok(parsed) => {
                             l.parsed = l.parsed + 1
                             parsed

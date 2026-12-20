@@ -232,7 +232,7 @@ fn digest(text: Str) -> Str {
 }
 
 // A digest of what an embed call found.
-fn found_digest(f: embeds.Found) -> Str {
+pub fn found_digest(f: embeds.Found) -> Str {
     match f {
         Text(t) => "text " + digest(t),
         Files(found) => {
