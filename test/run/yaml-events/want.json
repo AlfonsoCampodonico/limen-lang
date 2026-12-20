@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-events.lmn",
+  "grants": ["fs=@TEST@/yaml-suite:ro"],
+  "args": [],
+  "stdout": "402 passed, 0 failed, 0 skipped\n",
+  "stderr": "",
+  "exit": 0
+}

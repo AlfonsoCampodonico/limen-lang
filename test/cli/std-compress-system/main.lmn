@@ -1,0 +1,14 @@
+use compress
+use hex
+
+// What this compressor writes, in hex, for check.py to read back with the
+// system's gzip and with zlib: gzip at levels 0, 1, 6 and 9, then zlib.
+fn main(root: Root) -> Result[(), IoError] {
+    let text = (root.fs.read("text.txt")?).to_bytes()
+    let levels: List[compress.Level] = [0, 1, 6, 9]
+    for level in levels {
+        root.stdout.print(hex.encode(compress.gzip(text, level)))
+    }
+    root.stdout.print(hex.encode(compress.zlib(text, 9)))
+    Ok(())
+}

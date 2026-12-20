@@ -1,0 +1,15 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "read back by gzip and zlib",
+      "run": [
+        "sh",
+        "-c",
+        "limen run --native main.lmn --grant fs=@TEST@/compressed:ro | python3 check.py @TEST@/compressed/text.txt"
+      ],
+      "exit": 0,
+      "stdout": "ok\n"
+    }
+  ]
+}

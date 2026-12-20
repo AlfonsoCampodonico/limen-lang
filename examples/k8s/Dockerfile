@@ -5,13 +5,12 @@
 #   docker build -f examples/k8s/Dockerfile -t limen-site-operator:dev .
 FROM debian:trixie AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ocaml-nox ocaml-dune ocaml-findlib gcc libc6-dev make \
-      libssl-dev libsqlite3-dev ca-certificates \
+      gcc libc6-dev make curl libssl-dev libsqlite3-dev ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
-RUN dune build ./bin/main.exe
-RUN LIMEN_CACHE=off ./_build/default/bin/main.exe build examples/site_operator.lmn -o /site-operator
+RUN sh bootstrap/build.sh
+RUN LIMEN_CACHE=off ./_build/limen build examples/site_operator.lmn -o /site-operator
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends libssl3 \

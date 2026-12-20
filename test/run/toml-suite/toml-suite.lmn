@@ -1,0 +1,134 @@
+// The TOML test suite (test/toml-suite), its TOML 1.0.0 files: valid
+// ones parse to their JSON and survive toml.stringify, invalid ones are
+// refused.
+use json
+use toml
+
+// Is the TOML value `v` the value toml-test's JSON `j` describes? A scalar
+// is an object with a `type` and a `value` string; a table is an object
+// and an array an array.
+fn same(v: toml.Value, j: json.Value) -> Bool {
+    match j {
+        json.Arr(ys) => match v {
+            toml.Array(xs) => xs.len() == ys.len() && xs.zip(ys).all(|p| same(p.0, p.1)),
+            _ => false,
+        },
+        json.Obj(fs) => {
+            match (j.get("type").flat_map(|t| t.as_str()), j.get("value").flat_map(|x| x.as_str())) {
+                (Some(t), Some(x)) if fs.len() == 2 => {
+                    return scalar(v, t, x)
+                },
+                _ => {},
+            }
+            match v {
+                toml.Table(ps) => ps.len() == fs.len() && fs.all(|f| match v.get(f.key) {
+                    Some(x) => same(x, f.value),
+                    None => false,
+                }),
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+fn scalar(v: toml.Value, t: Str, x: Str) -> Bool {
+    match v {
+        toml.Str(s) => t == "string" && s == x,
+        toml.Int(n) => t == "integer" && x.parse_int() == Some(n),
+        toml.Bool(b) => t == "bool" && x == b.to_str(),
+        toml.Float(f) => {
+            if t != "float" {
+                return false
+            }
+            if x == "nan" || x == "-nan" || x == "+nan" {
+                return f != f
+            }
+            if x == "inf" || x == "+inf" {
+                return f > 0.0 && f - f != 0.0
+            }
+            if x == "-inf" {
+                return f < 0.0 && f - f != 0.0
+            }
+            x.parse_float() == Some(f)
+        },
+        toml.Datetime(d) => {
+            let kind = match (d.date, d.time, d.offset) {
+                (Some(_), Some(_), Some(_)) => "datetime",
+                (Some(_), Some(_), None) => "datetime-local",
+                (Some(_), None, _) => "date-local",
+                _ => "time-local",
+            }
+            kind == t && toml.parse("x = {x}").map(|w| w.get("x") == Some(v)) == Ok(true)
+        },
+        _ => false,
+    }
+}
+
+fn verdict(fs: Fs, path: Str) -> Result[Str, IoError] {
+    let got = toml.parse(fs.read(path)?)
+    if path.starts_with("invalid/") {
+        return Ok(match got {
+            Err(_) => "pass",
+            Ok(_) => "fail",
+        })
+    }
+    let want = json.parse(fs.read(path.slice(0, path.len() - 5) + ".json")?)
+    Ok(match (got, want) {
+        (Ok(v), Ok(w)) => {
+            // what stringify writes reads back as the same value
+            let again = match toml.stringify(v) {
+                Ok(t) => match toml.parse(t) {
+                    Ok(x) => same(x, w),
+                    Err(_) => false,
+                },
+                Err(_) => false,
+            }
+            if same(v, w) && again { "pass" } else { "fail" }
+        },
+        _ => "fail",
+    })
+}
+
+// The cases expected to fail, each with why: the suite's verdict lines
+// are not printed, only the cases that disagree with this list and the
+// counts, which want.json pins.
+fn known() -> List[Str] {
+    []
+}
+
+fn listed(known: List[Str], c: Str) -> Bool {
+    for k in known {
+        if k == c {
+            return true
+        }
+    }
+    false
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let out = root.stdout
+    let known = known()
+    let mut pass = 0
+    let mut fail = 0
+    let mut skip = 0
+    for c in (fs.read("files-toml-1.0.0")?).split("\n").filter(|l| l.ends_with(".toml")) {
+        let v = verdict(fs, c)?
+        if v == "pass" {
+            pass = pass + 1
+        } else if v == "fail" {
+            fail = fail + 1
+        } else {
+            skip = skip + 1
+        }
+        if v == "fail" && !listed(known, c) {
+            out.print("unexpected failure: {c}")
+        }
+        if v != "fail" && listed(known, c) {
+            out.print("listed as failing, but {v}: {c}")
+        }
+    }
+    out.print("{pass} passed, {fail} failed, {skip} skipped")
+    Ok(())
+}
