@@ -14,6 +14,12 @@ uses beside it, and want.json, what it must give:
           same    `limen eval` and the native build print the same
           steps   commands run one after another (below)
   grants, args, seed, stdin_cmd, env   how the program runs
+  setup   a shell command run in the case directory first (links that
+          point outside fixture/, a file's time), which must succeed
+  native_only  true: not run through `limen eval` (too slow interpreted)
+  server  a shell command started in the case directory first and stopped
+          after: the first line it prints that ends in a port (`33419`,
+          `ACCEPT 127.0.0.1:33419`) gives @PORT@ in args and env
 
 A `steps` case (test/cli/, written by hand, where test/run is exported) is
 a directory of files and a list of steps, each one of:
@@ -58,24 +64,17 @@ import os
 import shutil
 import subprocess
 import sys
+import queue
+import re
 import tempfile
+import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LEAK_OK = "limen-leakcheck: 0 live\n"
 REFUSAL = "not available in the playground: "
 TIMEOUT = 120
 
-# Cases whose setup the OCaml suite did around the program and this runner
-# does not yet: they are reported as skipped, not run.
-NEEDS_SETUP = {
-    "fs-links": "links that point outside the granted directory",
-    "fs-touch": "a file outside the granted directory with a set time",
-    "net-presenting": "a TLS server asking for a client certificate",
-    "net-presenting-keeps-trust": "a TLS server asking for a client certificate",
-    "kube-config-presenting": "a TLS server asking for a client certificate",
-    "kube-exec-cert": "a TLS server asking for a client certificate",
-    "tls-cut": "a server that cuts TLS connections",
-}
+PORT_LINE = re.compile(r"(?:^|[\s:])(\d{2,5})\s*$")
 
 
 def cc_wrapper(tmp, flags):
@@ -171,7 +170,7 @@ class Runner:
     def run_eval(self, case, want):
         # an installed limen takes no runtime flags of its own, so a
         # seeded program is checked natively only
-        if "seed" in want:
+        if "seed" in want or want.get("native_only"):
             return None
         argv = [self.limen, "eval", want["file"], "--"] + want.get("args", [])
         code, out, err = self.sh(argv, case, with_env(self.env, want), want.get("stdin_cmd"), timeout=600)
@@ -193,6 +192,9 @@ class Runner:
 
     def case_in(self, case):
         fixture = os.path.join(case, "fixture")
+        # an empty fixture/ is not in git, but a grant may name it
+        if not os.path.lexists(fixture):
+            os.mkdir(fixture)
         for d, _, fs in os.walk(case):
             for n in fs:
                 p = os.path.join(d, n)
@@ -209,6 +211,28 @@ class Runner:
                         f.write(b)
         with open(os.path.join(case, "want.json"), "rb") as f:
             want = json.loads(f.read().decode("utf-8", "surrogateescape"))
+        if "setup" in want:
+            code, out, err = self.sh(["sh", "-c", want["setup"]], case, self.steps_env)
+            if code != 0:
+                return ["setup failed (exit %d): %s%s" % (code, out[:400], err[:400])]
+        if "server" not in want:
+            return self.case_run(case, want)
+        server = subprocess.Popen(["sh", "-c", want["server"]], cwd=case, env=self.steps_env,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            port, said = server_port(server)
+            if port is None:
+                return ["the server gave no port: %s" % said[:800]]
+            put = lambda v: v.replace("@PORT@", port)
+            want["args"] = [put(a) for a in want.get("args", [])]
+            if want.get("env"):
+                want["env"] = {k: put(v) for k, v in want["env"].items()}
+            return self.case_run(case, want)
+        finally:
+            server.kill()
+            server.wait()
+
+    def case_run(self, case, want):
         kind = want["kind"]
         problems = []
         if kind == "steps":
@@ -403,6 +427,32 @@ def first_line_diff(got, want):
     return "%d lines, want %d" % (len(lg), len(lw))
 
 
+def server_port(server, timeout=30):
+    """The port a server started for a case prints (None, and what it said,
+    when it prints none in time). Its output is drained to the end, so the
+    server never blocks on a full pipe."""
+    lines = queue.Queue()
+
+    def drain():
+        for raw in server.stdout:
+            lines.put(raw.decode("utf-8", "replace"))
+        lines.put(None)
+
+    threading.Thread(target=drain, daemon=True).start()
+    said = ""
+    while True:
+        try:
+            line = lines.get(timeout=timeout)
+        except queue.Empty:
+            return None, said
+        if line is None:
+            return None, said
+        said += line
+        m = PORT_LINE.search(line.rstrip("\n"))
+        if m:
+            return m.group(1), said
+
+
 def with_env(env, want):
     """env, with the variables the test had set for the program."""
     return dict(env, **want.get("env", {})) if want.get("env") else env
@@ -450,9 +500,9 @@ def main():
     if opts.shard:
         k, n_ = (int(x) for x in opts.shard.split("/"))
         names = names[k - 1 :: n_]
-    skipped = [n for n in names if n.split("~")[0] in NEEDS_SETUP]
-    names = [n for n in names if n not in skipped]
-    tmp = tempfile.mkdtemp(prefix="limen-run-")
+    # resolved: on macOS /var is a link to /private/var, and limen reports
+    # paths as the system resolves them
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="limen-run-"))
     try:
         runner = Runner(opts, tmp)
         failed = 0
@@ -467,7 +517,7 @@ def main():
                 if problems:
                     failed += 1
                     print("FAIL %s: %s" % (n, "\n    ".join(problems)), flush=True)
-        print("%d cases, %d failed, %d skipped (setup not ported yet)" % (len(names), failed, len(skipped)))
+        print("%d cases, %d failed" % (len(names), failed))
         sys.exit(1 if failed else 0)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

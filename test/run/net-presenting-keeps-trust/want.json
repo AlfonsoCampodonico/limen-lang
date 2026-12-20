@@ -1,8 +1,9 @@
 {
   "kind": "out",
   "file": "net-presenting-keeps-trust.lmn",
+  "server": "sh @TEST@/tls/s_server.sh",
   "grants": ["net=127.0.0.1", "net=localhost", "listen=127.0.0.1:0", "fs=@TEST@/tls:ro"],
-  "args": ["45371"],
+  "args": ["@PORT@"],
   "stdout": "page\npage\npage\npage\nFailed(\"tls: certificate verify failed: self-signed certificate in certificate chain\")\nFailed(\"tls: certificate verify failed: self-signed certificate in certificate chain\")\n",
   "stderr": "",
   "exit": 0
