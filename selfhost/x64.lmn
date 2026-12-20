@@ -333,6 +333,12 @@ pub fn test(mut b: Bytes, dst: Int) {
     rm_reg(mut b, [], true, [133], dst, dst, false)
 }
 
+// lock xadd [base + disp], src: add src to the memory atomically, src =
+// the old value
+pub fn lock_xadd(mut b: Bytes, base: Int, disp: Int, src: Int) {
+    rm_mem(mut b, [240], true, [15, 193], src, base, disp, false)
+}
+
 // ---------- floats ----------
 
 // xmm = the double at [base + disp]

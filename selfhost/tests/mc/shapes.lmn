@@ -1,0 +1,97 @@
+// The shapes the debug backend writes itself: patterns, enums, fields,
+// list literals and pushes, format strings, division.
+enum Tree {
+    Leaf,
+    Node(Tree, Int, Tree),
+}
+
+enum Tok {
+    Num(Int),
+    Word(Str),
+    Pair(Int, Str),
+    End,
+}
+
+struct Point {
+    x: Int,
+    y: Int,
+    label: Str,
+}
+
+fn insert(t: Tree, v: Int) -> Tree {
+    match t {
+        Leaf => Node(Leaf, v, Leaf),
+        Node(l, x, r) => if v < x { Node(insert(l, v), x, r) } else { Node(l, x, insert(r, v)) },
+    }
+}
+
+fn walk(t: Tree, mut out: List[Int]) {
+    match t {
+        Leaf => {},
+        Node(l, x, r) => {
+            walk(l, mut out)
+            out.push(x)
+            walk(r, mut out)
+        },
+    }
+}
+
+fn kind(t: Tok) -> Str {
+    match t {
+        Num(0) | Num(1) => "small",
+        Num(n) if n < 0 => "negative",
+        Num(_) => "number",
+        Word(w) => "word {w}",
+        Pair(3, s) => "three {s}",
+        Pair(..) => "pair",
+        End => "end",
+    }
+}
+
+fn shape(xs: List[Int]) -> Str {
+    match xs {
+        [] => "empty",
+        [a] => "one {a}",
+        [a, b] => "two {a} {b}",
+        [a, ..] => "many from {a}",
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut t = Leaf
+    for v in [5, 3, 8, 1, 4, 7, 9] {
+        t = insert(t, v)
+    }
+    let mut xs: List[Int] = []
+    walk(t, mut xs)
+    out.print("{xs}")
+    let shared = xs
+    xs.push(100)
+    out.print("{shared.len()} {xs.len()} {xs[7]}")
+    let toks = [Num(0), Num(-4), Num(12), Word("hi"), Pair(3, "x"), Pair(4, "y"), End]
+    for k in toks {
+        out.print(kind(k))
+    }
+    out.print("{shape([])} {shape([1])} {shape([1, 2])} {shape([5, 6, 7])}")
+    let p = Point { x: 3, y: -4, label: "p" + "1" }
+    let q = p
+    out.print("{q.x} {q.y} {q.label} {p.label}")
+    let mut words: List[Str] = []
+    for i in 0..<20 {
+        words.push("w{i}")
+    }
+    out.print("{words.len()} {words[19]}")
+    let small: Int8 = -5
+    let big: UInt32 = 4000000000
+    out.print("{small} {big} {1.5} {true} {()} {7 / 2} {-7 / 2} {-7 % 3} {7 % -1} {5 / -1}")
+    let mut pts: List[Point] = []
+    for i in 0..<5 {
+        pts.push(Point { x: i, y: i * i, label: "pt{i}" })
+    }
+    let copy = pts
+    pts.push(Point { x: 9, y: 9, label: "last" })
+    out.print("{copy.len()} {pts.len()} {pts[5].label} {copy[4].label}")
+    let z = xs.len() - xs.len()
+    out.print("{10 / z}")
+}

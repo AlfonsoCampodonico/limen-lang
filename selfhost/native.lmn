@@ -1464,6 +1464,13 @@ fn unit_got(self: Builder, made: UnitC, entry: Str, split: Bool, decls: Str, ctx
     // a unit's C is the same with TLS or without: the runtime has it,
     // and the program links OpenSSL (prepare)
     let c = made.c
+    if c == "" && made.obj != "" {
+        // the debug backend's object alone
+        let blobs = [(made.obj, hash.md5_hex(made.obj.to_bytes()) + ".o")]
+        let names = blobs.map(|x| x.1)
+        let line = unit_line(false, names, made.calls, made.requests)
+        return Some(Got { objs: names.map(|k| paths.concat(dir, k)), texts: [], blobs, tls: false, entry, line, calls: made.calls, requests: made.requests })
+    }
     let t = c.starts_with(tls_marker())
     let c = if t { c.slice(tls_marker().len(), c.len()) } else { c }
     if !c.starts_with(self.runtime) {

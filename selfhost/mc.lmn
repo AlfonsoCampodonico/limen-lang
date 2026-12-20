@@ -17,6 +17,7 @@
 // cgen whole: a fallback.
 use ast
 use diag
+use exhaust
 use hash
 use ir
 use layout
@@ -47,6 +48,7 @@ struct LoopAt {
 
 struct Mc {
     tag: Str,
+    ro: lower.Ro,
     files: List[diag.Source],
     lay: layout.Layout,
     o: obj.Obj,
@@ -64,6 +66,11 @@ struct Mc {
     rets: List[Int],
     sret: Int,
     fret: types.Ty,
+    // drop and dup glue: the helpers asked for (name -> type, whether it
+    // drops), those written, and whether a type has glue at all
+    glue: Map[Str, (types.Ty, Int)],
+    glue_done: Map[Str, Bool],
+    glue_able: Map[Str, Bool],
 }
 
 fn rax() -> Int { 0 }
@@ -148,6 +155,7 @@ fn native_ok(f: ir.Fn) -> Bool {
 pub fn unit(ro: lower.Ro, files: List[diag.Source], fns: List[ir.Fn], exported: Map[Str, Bool], tag: Str) -> Unit {
     let mut m = Mc {
         tag,
+        ro,
         files,
         lay: layout.new(ro),
         o: obj.new(),
@@ -161,6 +169,9 @@ pub fn unit(ro: lower.Ro, files: List[diag.Source], fns: List[ir.Fn], exported: 
         rets: [],
         sret: 0,
         fret: TUnit,
+        glue: map(),
+        glue_done: map(),
+        glue_able: map(),
     }
     let mut natives: List[ir.Fn] = []
     for f in fns {
@@ -172,6 +183,7 @@ pub fn unit(ro: lower.Ro, files: List[diag.Source], fns: List[ir.Fn], exported: 
             m.side.push(f)
         }
     }
+    m.write_glue()
     Unit { obj: m.o, side: m.side, natives }
 }
 
@@ -306,6 +318,11 @@ fn atom_to(mut self: Mc, a: ir.Atom, t: types.Ty, base: Int, off: Int) {
         VDup(v) => if layout_scalar(v.ty) {
             let (sb, so) = self.place_of(v, r11())
             self.copy(base, off, sb, so, size)
+        } else if self.glue_ok(v.ty) {
+            let (sb, so) = self.place_of(v, r11())
+            self.copy(base, off, sb, so, size)
+            x64.lea(mut self.o.text, rdi(), base, off)
+            self.glue_call(v.ty, false)
         } else {
             // a thunk makes the new reference: t's dup
             let p = param(1, v.ty, false)
@@ -833,6 +850,36 @@ fn rhs_to(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) {
             self.bin_int(op)
             x64.store_n(mut self.o.text, base, off, rax(), 1)
         },
+        Bin(op, TInt, a, b, sp) if op == Div || op == Mod => {
+            // w_div, w_mod: 0 panics, -1 can't overflow
+            self.load_atom(b, rcx())
+            x64.test(mut self.o.text, rcx())
+            let nonzero = x64.jcc(mut self.o.text, x64.cc_ne())
+            let msg = self.cstr("division by zero")
+            self.address(rdi(), msg)
+            let w = self.where(sp)
+            self.address(x64.rsi(), w)
+            self.emit_call("w_panic_c")
+            x64.bind(mut self.o.text, nonzero, self.o.text.len())
+            self.load_atom(b, rcx())
+            self.load_atom(a, rax())
+            x64.cmp_imm(mut self.o.text, rcx(), -1)
+            let plain = x64.jcc(mut self.o.text, x64.cc_ne())
+            if op == Div {
+                x64.neg(mut self.o.text, rax())
+            } else {
+                x64.mov_imm(mut self.o.text, rax(), 0)
+            }
+            let done = x64.jmp(mut self.o.text)
+            x64.bind(mut self.o.text, plain, self.o.text.len())
+            x64.cqo(mut self.o.text)
+            x64.idiv(mut self.o.text, rcx())
+            if op == Mod {
+                x64.mov(mut self.o.text, rax(), rdx())
+            }
+            x64.bind(mut self.o.text, done, self.o.text.len())
+            x64.store(mut self.o.text, base, off, rax())
+        },
         Flip(a) => {
             self.load_atom(a, rax())
             x64.mov_imm(mut self.o.text, rcx(), 1)
@@ -844,7 +891,9 @@ fn rhs_to(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) {
             x64.neg(mut self.o.text, rax())
             x64.store(mut self.o.text, base, off, rax())
         },
-        _ => self.rhs_thunk(r, t, base, off),
+        _ => if !self.shape_rhs(r, t, base, off) {
+            self.rhs_thunk(r, t, base, off)
+        },
     }
 }
 
@@ -907,6 +956,12 @@ fn drop_var(mut self: Mc, v: ir.Var) {
     if layout_scalar(v.ty) {
         return
     }
+    if self.glue_ok(v.ty) {
+        let (b, o) = self.place_of(v, r11())
+        x64.lea(mut self.o.text, rdi(), b, o)
+        self.glue_call(v.ty, true)
+        return
+    }
     let p = param(1, v.ty, false)
     let f = ir.Fn { fname: "", params: [p], captures: [], is_closure: false, borrowed: [], ret: TUnit, body: [Drop(p), Return(AUnit)] }
     let name = self.thunk_named(f)
@@ -950,6 +1005,9 @@ fn stmt(mut self: Mc, s: ir.Stmt) {
             self.copy(b, o, rbp(), tmp, n_)
         },
         Mutate(v, steps, m) => {
+            if self.native_push(v, steps, m) {
+                return
+            }
             let mut th = new_th()
             let p = th_place(mut th, v)
             let steps2 = th_steps(mut th, steps)
@@ -1118,4 +1176,984 @@ fn function(mut self: Mc, f: ir.Fn, global: Bool) {
     x64.patch32(mut self.o.text, start + 7, round(self.used, 16))
     let _ = obj.define(mut self.o, f.fname, obj.text(), start, self.o.text.len() - start, global, true)
     self.o.codes.push(obj.Code { start, len: self.o.text.len() - start })
+}
+
+// ---------- drop and dup glue ----------
+
+// The runtime function that frees a counted object of type `t` when its
+// count runs out, or "" when `t` is not a pointer to one. Every counted
+// object starts with its count.
+fn rc_free(mut self: Mc, t: types.Ty) -> Str {
+    match t {
+        TStr | TBytes => "w_free",
+        TList(_) | TMap(..) => "w_release",
+        TNamed(..) => {
+            let b = self.lay.is_boxed(t)
+            if b { "w_release" } else { "" }
+        },
+        _ => "",
+    }
+}
+
+// Whether the backend writes `t`'s drop and dup itself: scalars, counted
+// pointers, and structs, enums and short arrays of those.
+fn glue_ok(mut self: Mc, t: types.Ty) -> Bool {
+    if layout_scalar(t) {
+        return true
+    }
+    let f = self.rc_free(t)
+    if f != "" {
+        return true
+    }
+    let k = lower.show(t)
+    match self.glue_able.get(k) {
+        Some(b) => {
+            return b
+        },
+        None => {},
+    }
+    let ok = match t {
+        TNamed(..) => {
+            let e = self.lay.is_enum(t)
+            let mut tys: List[types.Ty] = []
+            if e {
+                for v in lower.variants(self.ro, t) {
+                    tys = tys + v.1
+                }
+            } else {
+                tys = lower.field_types(self.ro, t).map(|x| x.1)
+            }
+            let mut all = true
+            for u in tys {
+                if !self.glue_ok(u) {
+                    all = false
+                }
+            }
+            all
+        },
+        TArray(e, TLen(n)) if n <= 8 => self.glue_ok(e),
+        _ => false,
+    }
+    self.glue_able[k] = ok
+    ok
+}
+
+// Call the drop (or dup) glue of `t` on the value whose address is in
+// rdi; the glue is written with the unit's other code.
+fn glue_call(mut self: Mc, t: types.Ty, drop: Bool) {
+    let name = self.glue_name(t, if drop { 1 } else { 0 })
+    self.emit_call(name)
+}
+
+// The name of a glue helper of `t`: its dup (kind 0), its drop (1), or,
+// for a list type, the function that drops its items when a panic
+// abandons it (2).
+fn glue_name(mut self: Mc, t: types.Ty, kind: Int) -> Str {
+    let name = "mcg_" + ["u", "d", "k", "p", "c"][kind] + hash.md5_hex(lower.show(t).to_bytes()).slice(0, 16)
+    if !self.glue.contains(name) {
+        self.glue[name] = (t, kind)
+    }
+    name
+}
+
+// One more reference to the counted object whose address is in rdi: as
+// w_rc_inc, counts below 0 being shared ones (atomic) and 0 immortal.
+fn rc_inc(mut self: Mc) {
+    x64.load(mut self.o.text, rax(), rdi(), 0)
+    x64.test(mut self.o.text, rax())
+    let not_plain = x64.jcc(mut self.o.text, x64.cc_le())
+    x64.add_imm(mut self.o.text, rax(), 1)
+    x64.store(mut self.o.text, rdi(), 0, rax())
+    let done = x64.jmp(mut self.o.text)
+    x64.bind(mut self.o.text, not_plain, self.o.text.len())
+    let immortal = x64.jcc(mut self.o.text, x64.cc_e())
+    x64.mov_imm(mut self.o.text, rcx(), -1)
+    x64.lock_xadd(mut self.o.text, rdi(), 0, rcx())
+    let end = self.o.text.len()
+    x64.bind(mut self.o.text, done, end)
+    x64.bind(mut self.o.text, immortal, end)
+}
+
+// One reference fewer to the counted object whose address is in rdi,
+// freed by `free` when that was the last (w_rc_dec).
+fn rc_dec(mut self: Mc, free: Str) {
+    x64.load(mut self.o.text, rax(), rdi(), 0)
+    x64.test(mut self.o.text, rax())
+    let not_plain = x64.jcc(mut self.o.text, x64.cc_le())
+    x64.mov(mut self.o.text, rcx(), rax())
+    x64.sub_imm(mut self.o.text, rcx(), 1)
+    x64.store(mut self.o.text, rdi(), 0, rcx())
+    x64.cmp_imm(mut self.o.text, rax(), 1)
+    let kept = x64.jcc(mut self.o.text, x64.cc_ne())
+    let to_free = x64.jmp(mut self.o.text)
+    x64.bind(mut self.o.text, not_plain, self.o.text.len())
+    let immortal = x64.jcc(mut self.o.text, x64.cc_e())
+    x64.mov_imm(mut self.o.text, rcx(), 1)
+    x64.lock_xadd(mut self.o.text, rdi(), 0, rcx())
+    x64.cmp_imm(mut self.o.text, rcx(), -1)
+    let shared_kept = x64.jcc(mut self.o.text, x64.cc_ne())
+    x64.bind(mut self.o.text, to_free, self.o.text.len())
+    self.emit_call(free)
+    let end = self.o.text.len()
+    x64.bind(mut self.o.text, kept, end)
+    x64.bind(mut self.o.text, immortal, end)
+    x64.bind(mut self.o.text, shared_kept, end)
+}
+
+// Every glue helper asked for, each a local function taking the value's
+// address in rdi; writing one may ask for more.
+fn write_glue(mut self: Mc) {
+    while true {
+        let mut todo: List[Str] = []
+        for n in self.glue.keys().sort() {
+            if !self.glue_done.contains(n) {
+                todo.push(n)
+            }
+        }
+        if todo.is_empty() {
+            break
+        }
+        for n in todo {
+            self.glue_done[n] = true
+            let (t, kind) = self.glue[n]
+            if kind == 2 {
+                self.kids_fn(n, t)
+            } else if kind == 3 {
+                self.push_fn(n, t)
+            } else if kind == 4 {
+                self.copy_fn(n, t)
+            } else {
+                self.glue_fn(n, t, kind == 1)
+            }
+        }
+    }
+}
+
+fn glue_fn(mut self: Mc, name: Str, t: types.Ty, drop: Bool) {
+    let start = self.o.text.len()
+    x64.prologue(mut self.o.text, 16)
+    let free = self.rc_free(t)
+    if free != "" {
+        x64.load(mut self.o.text, rdi(), rdi(), 0)
+        if drop {
+            self.rc_dec(free)
+        } else {
+            self.rc_inc()
+        }
+    } else {
+        // the value's address, kept across the calls
+        x64.store(mut self.o.text, rbp(), -8, rdi())
+        let is_enum = self.lay.is_enum(t)
+        if is_enum {
+            let mut ends: List[Int] = []
+            for (k, v) in lower.variants(self.ro, t).with_index() {
+                let fs = self.lay.payload(t, k).filter(|f| !layout_scalar(f.ty))
+                if fs.is_empty() {
+                    continue
+                }
+                x64.load(mut self.o.text, rax(), rbp(), -8)
+                x64.load_n(mut self.o.text, rax(), rax(), 0, 4, true)
+                x64.cmp_imm(mut self.o.text, rax(), k)
+                let next = x64.jcc(mut self.o.text, x64.cc_ne())
+                for f in fs {
+                    x64.load(mut self.o.text, rax(), rbp(), -8)
+                    x64.lea(mut self.o.text, rdi(), rax(), f.offset)
+                    self.glue_call(f.ty, drop)
+                }
+                ends.push(x64.jmp(mut self.o.text))
+                x64.bind(mut self.o.text, next, self.o.text.len())
+                let _ = v
+            }
+            let end = self.o.text.len()
+            for at in ends {
+                x64.bind(mut self.o.text, at, end)
+            }
+        } else {
+            let fs = match t {
+                TArray(e, TLen(n)) => {
+                    let es = self.size_of(e)
+                    (0..<n).map(|i| layout.Field { offset: i * es, ty: e })
+                },
+                _ => self.lay.fields(t),
+            }
+            for f in fs {
+                if !layout_scalar(f.ty) {
+                    x64.load(mut self.o.text, rax(), rbp(), -8)
+                    x64.lea(mut self.o.text, rdi(), rax(), f.offset)
+                    self.glue_call(f.ty, drop)
+                }
+            }
+        }
+    }
+    x64.epilogue(mut self.o.text)
+    let _ = obj.define(mut self.o, name, obj.text(), start, self.o.text.len() - start, false, true)
+    self.o.codes.push(obj.Code { start, len: self.o.text.len() - start })
+}
+
+// A list's kids function (w_set_kids): drops each of its items.
+fn kids_fn(mut self: Mc, name: Str, t: types.Ty) {
+    let e = match t {
+        TList(e) => e,
+        _ => panic("mc.kids_fn"),
+    }
+    let start = self.o.text.len()
+    x64.prologue(mut self.o.text, 16)
+    if !layout_scalar(e) {
+        x64.store(mut self.o.text, rbp(), -8, rdi())
+        x64.mov_imm(mut self.o.text, rax(), 0)
+        x64.store(mut self.o.text, rbp(), -16, rax())
+        let top = self.o.text.len()
+        x64.load(mut self.o.text, rax(), rbp(), -8)
+        x64.load(mut self.o.text, rcx(), rbp(), -16)
+        x64.load(mut self.o.text, rdx(), rax(), 8)
+        x64.alu(mut self.o.text, x64.op_cmp(), rcx(), rdx())
+        let out = x64.jcc(mut self.o.text, x64.cc_ge())
+        x64.load(mut self.o.text, rax(), rax(), 24)
+        let es = self.size_of(e)
+        x64.mov_imm(mut self.o.text, rdx(), es)
+        x64.imul(mut self.o.text, rcx(), rdx())
+        x64.alu(mut self.o.text, x64.op_add(), rax(), rcx())
+        x64.mov(mut self.o.text, rdi(), rax())
+        self.glue_call(e, true)
+        x64.load(mut self.o.text, rcx(), rbp(), -16)
+        x64.add_imm(mut self.o.text, rcx(), 1)
+        x64.store(mut self.o.text, rbp(), -16, rcx())
+        let back = x64.jmp(mut self.o.text)
+        x64.bind(mut self.o.text, back, top)
+        x64.bind(mut self.o.text, out, self.o.text.len())
+    }
+    x64.epilogue(mut self.o.text)
+    let _ = obj.define(mut self.o, name, obj.text(), start, self.o.text.len() - start, false, true)
+    self.o.codes.push(obj.Code { start, len: self.o.text.len() - start })
+}
+
+// A list literal, as L_new and its pushes make it: the list object
+// (w_alloc_k, with its kids function), then its items (w_alloc).
+fn mk_list(mut self: Mc, t: types.Ty, xs: List[ir.Atom], base: Int, off: Int) {
+    let e = match t {
+        TList(e) => e,
+        _ => panic("mc.mk_list"),
+    }
+    let es = self.size_of(e)
+    let cap = xs.len().max(4)
+    let at = self.slot(TInt)
+    x64.mov_imm(mut self.o.text, rdi(), 32)
+    x64.mov_imm(mut self.o.text, x64.rsi(), 2)
+    self.emit_call("w_alloc_k")
+    x64.store(mut self.o.text, rbp(), at, rax())
+    let kids = self.glue_name(t, 2)
+    let ks = obj.sym(mut self.o, kids)
+    self.address(rcx(), ks)
+    x64.store(mut self.o.text, rax(), -8, rcx())
+    x64.mov_imm(mut self.o.text, rcx(), 1)
+    x64.store(mut self.o.text, rax(), 0, rcx())
+    x64.mov_imm(mut self.o.text, rcx(), 0)
+    x64.store(mut self.o.text, rax(), 8, rcx())
+    x64.mov_imm(mut self.o.text, rcx(), cap)
+    x64.store(mut self.o.text, rax(), 16, rcx())
+    x64.mov_imm(mut self.o.text, rdi(), cap * es)
+    self.emit_call("w_alloc")
+    x64.load(mut self.o.text, rcx(), rbp(), at)
+    x64.store(mut self.o.text, rcx(), 24, rax())
+    let tmp = self.slot(e)
+    for (i, x) in xs.with_index() {
+        self.atom_to(x, e, rbp(), tmp)
+        x64.load(mut self.o.text, r10(), rbp(), at)
+        x64.load(mut self.o.text, r10(), r10(), 24)
+        self.copy(r10(), i * es, rbp(), tmp, es)
+    }
+    x64.load(mut self.o.text, r10(), rbp(), at)
+    x64.mov_imm(mut self.o.text, rax(), xs.len())
+    x64.store(mut self.o.text, r10(), 8, rax())
+    x64.store(mut self.o.text, base, off, r10())
+}
+
+fn begin_fn(mut self: Mc, frame: Int) -> Int {
+    let start = self.o.text.len()
+    x64.prologue(mut self.o.text, frame)
+    start
+}
+
+fn end_fn(mut self: Mc, name: Str, start: Int) {
+    x64.epilogue(mut self.o.text)
+    let _ = obj.define(mut self.o, name, obj.text(), start, self.o.text.len() - start, false, true)
+    self.o.codes.push(obj.Code { start, len: self.o.text.len() - start })
+}
+
+fn elem_of(t: types.Ty) -> types.Ty {
+    match t {
+        TList(e) => e,
+        _ => panic("mc: a list type was expected"),
+    }
+}
+
+// rcx = rcx * the constant n (rdx too)
+fn times(mut self: Mc, r: Int, n: Int) {
+    if n != 1 {
+        x64.mov_imm(mut self.o.text, rdx(), n)
+        x64.imul(mut self.o.text, r, rdx())
+    }
+}
+
+// L_push: rdi = the list variable's address, rsi = the new item's (owned).
+// A shared list is copied first (L_unique); a full one grows (L_grow).
+fn push_fn(mut self: Mc, name: Str, t: types.Ty) {
+    let e = elem_of(t)
+    let es = self.size_of(e)
+    let start = self.begin_fn(16)
+    x64.store(mut self.o.text, rbp(), -8, rdi())
+    x64.store(mut self.o.text, rbp(), -16, x64.rsi())
+    x64.load(mut self.o.text, rax(), rdi(), 0)
+    x64.load(mut self.o.text, rcx(), rax(), 0)
+    x64.cmp_imm(mut self.o.text, rcx(), 1)
+    let unique = x64.jcc(mut self.o.text, x64.cc_e())
+    let copy = self.glue_name(t, 4)
+    self.emit_call(copy)
+    x64.bind(mut self.o.text, unique, self.o.text.len())
+    x64.load(mut self.o.text, rax(), rbp(), -8)
+    x64.load(mut self.o.text, rax(), rax(), 0)
+    x64.load(mut self.o.text, rcx(), rax(), 8)
+    x64.load(mut self.o.text, rdx(), rax(), 16)
+    x64.alu(mut self.o.text, x64.op_cmp(), rcx(), rdx())
+    let room = x64.jcc(mut self.o.text, x64.cc_ne())
+    // grow: twice the room
+    x64.alu(mut self.o.text, x64.op_add(), rdx(), rdx())
+    x64.store(mut self.o.text, rax(), 16, rdx())
+    x64.mov(mut self.o.text, x64.rsi(), rdx())
+    x64.mov_imm(mut self.o.text, rdx(), es)
+    x64.imul(mut self.o.text, x64.rsi(), rdx())
+    x64.load(mut self.o.text, rdi(), rax(), 24)
+    self.emit_call("w_brealloc")
+    x64.load(mut self.o.text, rcx(), rbp(), -8)
+    x64.load(mut self.o.text, rcx(), rcx(), 0)
+    x64.store(mut self.o.text, rcx(), 24, rax())
+    x64.bind(mut self.o.text, room, self.o.text.len())
+    x64.load(mut self.o.text, r11(), rbp(), -8)
+    x64.load(mut self.o.text, r11(), r11(), 0)
+    x64.load(mut self.o.text, rcx(), r11(), 8)
+    self.times(rcx(), es)
+    x64.load(mut self.o.text, r10(), r11(), 24)
+    x64.alu(mut self.o.text, x64.op_add(), r10(), rcx())
+    x64.load(mut self.o.text, r11(), rbp(), -16)
+    self.copy(r10(), 0, r11(), 0, es)
+    x64.load(mut self.o.text, r11(), rbp(), -8)
+    x64.load(mut self.o.text, r11(), r11(), 0)
+    x64.load(mut self.o.text, rax(), r11(), 8)
+    x64.add_imm(mut self.o.text, rax(), 1)
+    x64.store(mut self.o.text, r11(), 8, rax())
+    self.end_fn(name, start)
+}
+
+// L_copy: rdi = the list variable's address; the variable gets a list of
+// its own with the same items, and the old one loses a reference.
+fn copy_fn(mut self: Mc, name: Str, t: types.Ty) {
+    let e = elem_of(t)
+    let es = self.size_of(e)
+    let start = self.begin_fn(32)
+    x64.store(mut self.o.text, rbp(), -8, rdi())
+    x64.load(mut self.o.text, rax(), rdi(), 0)
+    x64.load(mut self.o.text, rax(), rax(), 8)
+    x64.cmp_imm(mut self.o.text, rax(), 4)
+    let big = x64.jcc(mut self.o.text, x64.cc_ge())
+    x64.mov_imm(mut self.o.text, rax(), 4)
+    x64.bind(mut self.o.text, big, self.o.text.len())
+    x64.store(mut self.o.text, rbp(), -16, rax())
+    x64.mov_imm(mut self.o.text, rdi(), 32)
+    x64.mov_imm(mut self.o.text, x64.rsi(), 2)
+    self.emit_call("w_alloc_k")
+    x64.store(mut self.o.text, rbp(), -24, rax())
+    let kids = self.glue_name(t, 2)
+    let ks = obj.sym(mut self.o, kids)
+    self.address(rcx(), ks)
+    x64.store(mut self.o.text, rax(), -8, rcx())
+    x64.mov_imm(mut self.o.text, rcx(), 1)
+    x64.store(mut self.o.text, rax(), 0, rcx())
+    x64.mov_imm(mut self.o.text, rcx(), 0)
+    x64.store(mut self.o.text, rax(), 8, rcx())
+    x64.load(mut self.o.text, rcx(), rbp(), -16)
+    x64.store(mut self.o.text, rax(), 16, rcx())
+    x64.load(mut self.o.text, rdi(), rbp(), -16)
+    self.times(rdi(), es)
+    self.emit_call("w_alloc")
+    x64.load(mut self.o.text, rcx(), rbp(), -24)
+    x64.store(mut self.o.text, rcx(), 24, rax())
+    // each item, with a reference of its own
+    x64.mov_imm(mut self.o.text, rax(), 0)
+    x64.store(mut self.o.text, rbp(), -32, rax())
+    let top = self.o.text.len()
+    x64.load(mut self.o.text, rax(), rbp(), -8)
+    x64.load(mut self.o.text, rax(), rax(), 0)
+    x64.load(mut self.o.text, rcx(), rbp(), -32)
+    x64.load(mut self.o.text, rdx(), rax(), 8)
+    x64.alu(mut self.o.text, x64.op_cmp(), rcx(), rdx())
+    let out = x64.jcc(mut self.o.text, x64.cc_ge())
+    self.times(rcx(), es)
+    x64.load(mut self.o.text, r11(), rax(), 24)
+    x64.alu(mut self.o.text, x64.op_add(), r11(), rcx())
+    x64.load(mut self.o.text, r10(), rbp(), -24)
+    x64.load(mut self.o.text, r10(), r10(), 24)
+    x64.alu(mut self.o.text, x64.op_add(), r10(), rcx())
+    self.copy(r10(), 0, r11(), 0, es)
+    if !layout_scalar(e) {
+        x64.mov(mut self.o.text, rdi(), r10())
+        self.glue_call(e, false)
+    }
+    x64.load(mut self.o.text, rcx(), rbp(), -32)
+    x64.add_imm(mut self.o.text, rcx(), 1)
+    x64.store(mut self.o.text, rbp(), -32, rcx())
+    let back = x64.jmp(mut self.o.text)
+    x64.bind(mut self.o.text, back, top)
+    x64.bind(mut self.o.text, out, self.o.text.len())
+    x64.load(mut self.o.text, r10(), rbp(), -24)
+    x64.store(mut self.o.text, r10(), 8, rdx())
+    // the old list: one reference fewer; the variable: the new one
+    x64.load(mut self.o.text, rdi(), rbp(), -8)
+    self.glue_call(t, true)
+    x64.load(mut self.o.text, rax(), rbp(), -24)
+    x64.load(mut self.o.text, rcx(), rbp(), -8)
+    x64.store(mut self.o.text, rcx(), 0, rax())
+    self.end_fn(name, start)
+}
+
+// `xs.push(x)` on a list variable: the item into a slot, then the push
+// glue. False when the backend leaves it to a thunk.
+fn native_push(mut self: Mc, v: ir.Var, steps: List[ir.Step], m: ir.Mutation) -> Bool {
+    let (a, e) = match (steps, m, v.ty) {
+        ([], MPush(a), TList(e)) => (a, e),
+        _ => {
+            return false
+        },
+    }
+    if has_simd(e) || !self.glue_ok(e) {
+        return false
+    }
+    let tmp = self.slot(e)
+    self.atom_to(a, e, rbp(), tmp)
+    let (b, o) = self.place_of(v, r11())
+    x64.lea(mut self.o.text, rdi(), b, o)
+    x64.lea(mut self.o.text, x64.rsi(), rbp(), tmp)
+    let name = self.glue_name(v.ty, 3)
+    self.emit_call(name)
+    true
+}
+
+// The runtime's show function for a scalar or a Str in a format string,
+// or "".
+fn show_fn(t: types.Ty) -> Str {
+    match t {
+        TInt => "Int_show",
+        TFixed(true, _) => "Int_show",
+        TFixed(false, _) => "UInt_show",
+        TFloat => "Float_show",
+        TFloat32 => "Float32_show",
+        TBool => "Bool_show",
+        TUnit => "Unit_show",
+        TStr => "Str_show",
+        _ => "",
+    }
+}
+
+// A format string into a buffer (buf_init, buf_putn, the values' show
+// functions, buf_take), when each value is a scalar or a Str.
+fn format(mut self: Mc, ps: List[ir.IPart], base: Int, off: Int) -> Bool {
+    for p in ps {
+        match p {
+            IVal(_, t) | IValQ(_, t) => if show_fn(t) == "" {
+                return false
+            },
+            _ => {},
+        }
+    }
+    // a WBuf: three eightbytes, the last slot the lowest
+    let _ = self.slot(TInt)
+    let _ = self.slot(TInt)
+    let buf = self.slot(TInt)
+    x64.lea(mut self.o.text, rdi(), rbp(), buf)
+    self.emit_call("buf_init")
+    for p in ps {
+        match p {
+            IStr(s) => {
+                let c = self.cstr(s)
+                x64.lea(mut self.o.text, rdi(), rbp(), buf)
+                self.address(x64.rsi(), c)
+                x64.mov_imm(mut self.o.text, rdx(), s.to_bytes().len())
+                self.emit_call("buf_putn")
+            },
+            IVal(a, t) | IValQ(a, t) => {
+                let top = match p {
+                    IVal(..) => 1,
+                    _ => 0,
+                }
+                // read, not consumed: the variable's own bytes
+                let a2 = match a {
+                    VDup(v) => V(v),
+                    _ => a,
+                }
+                let tmp = self.slot(t)
+                self.atom_to(a2, t, rbp(), tmp)
+                if t == TFloat {
+                    x64.load_f64(mut self.o.text, 0, rbp(), tmp)
+                } else if t == TFloat32 {
+                    x64.load_f32(mut self.o.text, 0, rbp(), tmp)
+                } else {
+                    let (n, signed) = int_kind(t)
+                    x64.load_n(mut self.o.text, x64.rsi(), rbp(), tmp, n, signed)
+                }
+                x64.lea(mut self.o.text, rdi(), rbp(), buf)
+                x64.mov_imm(mut self.o.text, if t == TFloat || t == TFloat32 { x64.rsi() } else { rdx() }, top)
+                self.emit_call(show_fn(t))
+            },
+        }
+    }
+    x64.lea(mut self.o.text, rdi(), rbp(), buf)
+    self.emit_call("buf_take")
+    x64.store(mut self.o.text, base, off, rax())
+    true
+}
+
+// ---------- values' shapes ----------
+
+// r11 = the address of variable `v`'s value.
+fn addr_of(mut self: Mc, v: ir.Var) {
+    let (b, o) = self.place_of(v, r11())
+    x64.lea(mut self.o.text, r11(), b, o)
+}
+
+fn atom_var(a: ir.Atom) -> Option[ir.Var] {
+    match a {
+        V(v) | VB(v) | VDup(v) => Some(v),
+        _ => None,
+    }
+}
+
+// After a field's bytes were copied to base + off: its own reference.
+fn dup_at(mut self: Mc, t: types.Ty, base: Int, off: Int) {
+    if !layout_scalar(t) {
+        x64.lea(mut self.o.text, rdi(), base, off)
+        self.glue_call(t, false)
+    }
+}
+
+// Where a path of steps leads (a field, or an element by an index known
+// to be in range), into r11, or false when the backend can't follow it.
+fn steps_ok(mut self: Mc, t: types.Ty, steps: List[ir.Step]) -> Bool {
+    let mut u = t
+    for s in steps {
+        match s {
+            PField(i) => {
+                let st = self.lay.is_enum(u)
+                if st {
+                    return false
+                }
+                match u {
+                    TNamed(..) => {
+                        u = lower.field_types(self.ro, u)[i].1
+                    },
+                    _ => {
+                        return false
+                    },
+                }
+            },
+            PIndexU(_) => match u {
+                TList(e) | TArray(e, TLen(_)) => {
+                    u = e
+                },
+                _ => {
+                    return false
+                },
+            },
+            _ => {
+                return false
+            },
+        }
+    }
+    true
+}
+
+// rax = the Int value of atom `a` (an index), with rcx for a `mut`
+// parameter's address.
+fn load_index(mut self: Mc, a: ir.Atom) {
+    match a {
+        V(v) | VB(v) | VDup(v) => {
+            let (b, o) = self.place_of(v, rcx())
+            x64.load(mut self.o.text, rax(), b, o)
+        },
+        AInt(n) => x64.mov_imm(mut self.o.text, rax(), n),
+        _ => x64.mov_imm(mut self.o.text, rax(), 0),
+    }
+}
+
+// r11 = the address the steps lead to from the value at r11; its type.
+fn walk(mut self: Mc, t: types.Ty, steps: List[ir.Step]) -> types.Ty {
+    let mut u = t
+    for s in steps {
+        match s {
+            PField(i) => {
+                let f = self.lay.fields(u)[i]
+                if f.offset != 0 {
+                    x64.add_imm(mut self.o.text, r11(), f.offset)
+                }
+                u = f.ty
+            },
+            PIndexU(a) => {
+                let (e, list) = match u {
+                    TList(e) => (e, true),
+                    TArray(e, _) => (e, false),
+                    _ => panic("mc.walk"),
+                }
+                if list {
+                    // the list's data
+                    x64.load(mut self.o.text, r11(), r11(), 0)
+                    x64.load(mut self.o.text, r11(), r11(), 24)
+                }
+                self.load_index(a)
+                let es = self.size_of(e)
+                x64.mov_imm(mut self.o.text, rcx(), es)
+                x64.imul(mut self.o.text, rax(), rcx())
+                x64.alu(mut self.o.text, x64.op_add(), r11(), rax())
+                u = e
+            },
+            _ => panic("mc.walk"),
+        }
+    }
+    u
+}
+
+// A path to a value inside another: offsets, and pointers followed.
+enum Hop {
+    Off(Int),
+    Deref,
+}
+
+// r11 = where the path from variable `v` leads.
+fn follow(mut self: Mc, v: ir.Var, path: List[Hop]) {
+    self.addr_of(v)
+    for h in path {
+        match h {
+            Off(n) => if n != 0 {
+                x64.add_imm(mut self.o.text, r11(), n)
+            },
+            Deref => x64.load(mut self.o.text, r11(), r11(), 0),
+        }
+    }
+}
+
+// Whether the backend tests pattern `p` on a value of type `t` itself.
+fn pat_ok(mut self: Mc, t: types.Ty, p: ast.Pat) -> Bool {
+    match p.desc {
+        PWild | PBind(_) | PRest(_) => true,
+        PInt(_) => match t {
+            TInt | TFixed(..) => true,
+            _ => false,
+        },
+        PBool(_) => t == TBool,
+        PStr(_) => false,
+        PVariant(_, vn, args) => {
+            let e = self.lay.is_enum(t)
+            if !e {
+                return false
+            }
+            let k = lower.tag_of(self.ro, t, vn)
+            let ptys = lower.variants(self.ro, t)[k].1
+            let mut ok = true
+            for (q, pt) in exhaust.fill_rest(args, ptys.len()).zip(ptys) {
+                if !self.pat_ok(pt, q) {
+                    ok = false
+                }
+            }
+            ok
+        },
+        PTuple([]) => true,
+        PTuple(ps) => {
+            let fts = lower.field_types(self.ro, t).map(|f| f.1)
+            let mut ok = true
+            for (q, ft) in exhaust.fill_rest(ps, fts.len()).zip(fts) {
+                if !self.pat_ok(ft, q) {
+                    ok = false
+                }
+            }
+            ok
+        },
+        PList(ps) => {
+            let el = match t {
+                TList(el) => el,
+                _ => {
+                    return false
+                },
+            }
+            let (before, _, after) = exhaust.list_parts(ps)
+            if !after.is_empty() {
+                return false
+            }
+            let mut ok = true
+            for q in before {
+                if !self.pat_ok(el, q) {
+                    ok = false
+                }
+            }
+            ok
+        },
+        PStruct(_, _, fields, _) => {
+            let fts = lower.field_types(self.ro, t)
+            let mut ok = true
+            for (q, ft) in exhaust.struct_items(fields, fts.map(|f| f.0), p.span).zip(fts.map(|f| f.1)) {
+                if !self.pat_ok(ft, q) {
+                    ok = false
+                }
+            }
+            ok
+        },
+        PAs(q, _, _) => self.pat_ok(t, q),
+        POr(alts) => {
+            let mut ok = true
+            for q in alts {
+                if !self.pat_ok(t, q) {
+                    ok = false
+                }
+            }
+            ok
+        },
+    }
+}
+
+// Test pattern `p` on the value of type `t` the path from `v` leads to:
+// a jump to one of `fails` when it doesn't match, on through when it
+// does.
+fn pat(mut self: Mc, v: ir.Var, path: List[Hop], t: types.Ty, p: ast.Pat, mut fails: List[Int]) {
+    match p.desc {
+        PWild | PBind(_) | PRest(_) | PTuple([]) => {},
+        PInt(n) => {
+            self.follow(v, path)
+            let (size, signed) = int_kind(t)
+            x64.load_n(mut self.o.text, rax(), r11(), 0, size, signed)
+            x64.mov_imm(mut self.o.text, rcx(), n)
+            x64.alu(mut self.o.text, x64.op_cmp(), rax(), rcx())
+            fails.push(x64.jcc(mut self.o.text, x64.cc_ne()))
+        },
+        PBool(b) => {
+            self.follow(v, path)
+            x64.load_n(mut self.o.text, rax(), r11(), 0, 1, false)
+            x64.cmp_imm(mut self.o.text, rax(), if b { 1 } else { 0 })
+            fails.push(x64.jcc(mut self.o.text, x64.cc_ne()))
+        },
+        PVariant(_, vn, args) => {
+            let k = lower.tag_of(self.ro, t, vn)
+            let boxed = self.lay.is_boxed(t)
+            let body = if boxed { path + [Deref] } else { path }
+            let toff = self.lay.tag_offset(t)
+            self.follow(v, body)
+            x64.load_n(mut self.o.text, rax(), r11(), toff, 4, true)
+            x64.cmp_imm(mut self.o.text, rax(), k)
+            fails.push(x64.jcc(mut self.o.text, x64.cc_ne()))
+            let fs = self.lay.payload(t, k)
+            for (q, f) in exhaust.fill_rest(args, fs.len()).zip(fs) {
+                self.pat(v, body + [Off(f.offset)], f.ty, q, mut fails)
+            }
+        },
+        PTuple(ps) => {
+            let fs = self.lay.fields(t)
+            for (q, f) in exhaust.fill_rest(ps, fs.len()).zip(fs) {
+                self.pat(v, path + [Off(f.offset)], f.ty, q, mut fails)
+            }
+        },
+        PStruct(_, _, fields, _) => {
+            let fs = self.lay.fields(t)
+            let names = lower.field_types(self.ro, t).map(|f| f.0)
+            for (q, f) in exhaust.struct_items(fields, names, p.span).zip(fs) {
+                self.pat(v, path + [Off(f.offset)], f.ty, q, mut fails)
+            }
+        },
+        PList(ps) => {
+            let el = match t {
+                TList(el) => el,
+                _ => panic("mc.pat: list"),
+            }
+            let (before, rest, _) = exhaust.list_parts(ps)
+            let k = before.len()
+            self.follow(v, path + [Deref])
+            x64.load(mut self.o.text, rax(), r11(), 8)
+            x64.cmp_imm(mut self.o.text, rax(), k)
+            fails.push(x64.jcc(mut self.o.text, if rest.is_none() { x64.cc_ne() } else { x64.cc_l() }))
+            let es = self.size_of(el)
+            for (i, q) in before.with_index() {
+                self.pat(v, path + [Deref, Off(24), Deref, Off(i * es)], el, q, mut fails)
+            }
+        },
+        PAs(q, _, _) => self.pat(v, path, t, q, mut fails),
+        POr(alts) => {
+            let mut oks: List[Int] = []
+            for (i, q) in alts.with_index() {
+                if i + 1 == alts.len() {
+                    self.pat(v, path, t, q, mut fails)
+                } else {
+                    let mut here: List[Int] = []
+                    self.pat(v, path, t, q, mut here)
+                    oks.push(x64.jmp(mut self.o.text))
+                    let at = self.o.text.len()
+                    for j in here {
+                        x64.bind(mut self.o.text, j, at)
+                    }
+                }
+            }
+            let at = self.o.text.len()
+            for j in oks {
+                x64.bind(mut self.o.text, j, at)
+            }
+        },
+        PStr(_) => panic("mc.pat: Str"),
+    }
+}
+
+// The right-hand sides about values' shapes the backend writes itself,
+// or false (a thunk then).
+fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool {
+    match r {
+        MkStruct(st, xs) => {
+            let e = self.lay.is_enum(st)
+            if e {
+                return false
+            }
+            match st {
+                TNamed(..) => {},
+                _ => {
+                    return false
+                },
+            }
+            if xs.is_empty() {
+                x64.mov_imm(mut self.o.text, rax(), 0)
+                x64.store_n(mut self.o.text, base, off, rax(), 1)
+                return true
+            }
+            let fs = self.lay.fields(st)
+            for (x, f) in xs.zip(fs) {
+                self.atom_to(x, f.ty, base, off + f.offset)
+            }
+            true
+        },
+        MkEnum(et, k, xs) => {
+            let boxed = self.lay.is_boxed(et)
+            if boxed {
+                return false
+            }
+            // zeroed first: the union's other bytes are never read, but
+            // the value then is the same every time
+            let size = round(self.size_of(et), 8)
+            x64.mov_imm(mut self.o.text, rax(), 0)
+            let mut at = 0
+            while at < size {
+                x64.store(mut self.o.text, base, off + at, rax())
+                at = at + 8
+            }
+            x64.mov_imm(mut self.o.text, rax(), k)
+            x64.store_n(mut self.o.text, base, off, rax(), 4)
+            let fs = self.lay.payload(et, k)
+            for (x, f) in xs.zip(fs) {
+                self.atom_to(x, f.ty, base, off + f.offset)
+            }
+            true
+        },
+        MkList(TList(e), xs) => {
+            if has_simd(e) || !self.glue_ok(e) {
+                return false
+            }
+            self.mk_list(TList(e), xs, base, off)
+            true
+        },
+        Format(ps) => self.format(ps, base, off),
+        IsTag(a, et, k) => {
+            let v = match atom_var(a) {
+                Some(v) => v,
+                None => {
+                    return false
+                },
+            }
+            let boxed = self.lay.is_boxed(et)
+            self.follow(v, if boxed { [Deref] } else { [] })
+            let toff = self.lay.tag_offset(et)
+            x64.load_n(mut self.o.text, rax(), r11(), toff, 4, true)
+            x64.cmp_imm(mut self.o.text, rax(), k)
+            x64.setcc(mut self.o.text, x64.cc_e(), rax())
+            x64.store_n(mut self.o.text, base, off, rax(), 1)
+            true
+        },
+        Payload(a, et, k, i) => {
+            let v = match atom_var(a) {
+                Some(v) => v,
+                None => {
+                    return false
+                },
+            }
+            let f = self.lay.payload(et, k)[i]
+            if !self.glue_ok(f.ty) {
+                return false
+            }
+            let boxed = self.lay.is_boxed(et)
+            self.follow(v, if boxed { [Deref, Off(f.offset)] } else { [Off(f.offset)] })
+            let n_ = self.size_of(f.ty)
+            self.copy(base, off, r11(), 0, n_)
+            self.dup_at(f.ty, base, off)
+            true
+        },
+        Get(root, rty, steps) => {
+            let v = match atom_var(root) {
+                Some(v) => v,
+                None => {
+                    return false
+                },
+            }
+            if !self.steps_ok(rty, steps) {
+                return false
+            }
+            if !self.glue_ok(t) {
+                return false
+            }
+            self.addr_of(v)
+            let ft = self.walk(rty, steps)
+            let n_ = self.size_of(ft)
+            self.copy(base, off, r11(), 0, n_)
+            self.dup_at(ft, base, off)
+            true
+        },
+        Prim("list_len" | "array_len", TArray(_, TLen(n)), _, _) => {
+            x64.mov_imm(mut self.o.text, rax(), n)
+            x64.store(mut self.o.text, base, off, rax())
+            true
+        },
+        Prim("list_len" | "str_len" | "bytes_len", _, [a], _) => {
+            let v = match atom_var(a) {
+                Some(v) => v,
+                None => {
+                    return false
+                },
+            }
+            self.follow(v, [Deref])
+            x64.load(mut self.o.text, rax(), r11(), 8)
+            x64.store(mut self.o.text, base, off, rax())
+            true
+        },
+        PatTest(a, pt, p) => {
+            let v = match atom_var(a) {
+                Some(v) => v,
+                None => {
+                    return false
+                },
+            }
+            if !self.pat_ok(pt, p) {
+                return false
+            }
+            let mut fails: List[Int] = []
+            self.pat(v, [], pt, p, mut fails)
+            x64.mov_imm(mut self.o.text, rax(), 1)
+            let done = x64.jmp(mut self.o.text)
+            let at = self.o.text.len()
+            for j in fails {
+                x64.bind(mut self.o.text, j, at)
+            }
+            x64.mov_imm(mut self.o.text, rax(), 0)
+            x64.bind(mut self.o.text, done, self.o.text.len())
+            x64.store_n(mut self.o.text, base, off, rax(), 1)
+            true
+        },
+        _ => false,
+    }
 }

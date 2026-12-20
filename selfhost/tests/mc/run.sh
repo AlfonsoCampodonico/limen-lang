@@ -20,6 +20,8 @@ echo "exit $?" >> "$dir/native.txt"
 "$limen" build --dev "$f" -o "$dir/c" > /dev/null 2>&1
 "$dir/c" "$@" > "$dir/c.txt" 2>&1
 echo "exit $?" >> "$dir/c.txt"
+# panics name the file as the build was given it
+sed "s|$(dirname "$f")/||g" "$dir/c.txt" > "$dir/c2.txt" && mv "$dir/c2.txt" "$dir/c.txt"
 set -e
 if cmp -s "$dir/native.txt" "$dir/c.txt"; then
   echo "mc: $(basename "$f"): same ($(cat "$dir/build.txt"))"

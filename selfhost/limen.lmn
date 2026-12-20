@@ -1809,7 +1809,10 @@ fn unit_c(c: typecheck.Checked, files: List[diag.Source], tests: Bool, u: Str, r
         for f in m.side + m.natives {
             beside[f.fname] = true
         }
-        let side = cgen.unit_program(ro, files, { prog with fns: m.side }, sources.runtime(), uses.externs + m.natives, beside)
+        // with nothing left for C (no thunks, fallbacks or entry), the unit
+        // is its object alone
+        let alone = m.side.is_empty() && prog.main == "" && prog.tests.is_empty() && prog.benches.is_empty()
+        let side = if alone { "" } else { cgen.unit_program(ro, files, { prog with fns: m.side }, sources.runtime(), uses.externs + m.natives, beside) }
         return native.UnitC { c: side, calls: calls.keys().sort(), requests: requests.keys().sort(), obj: elf.write(elf.x86_64(), m.obj).to_str() }
     }
     native.UnitC { c: cgen.unit_program(ro, files, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: requests.keys().sort(), obj: "" }
