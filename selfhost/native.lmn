@@ -1388,9 +1388,10 @@ pub struct UnitC {
     // the debug backend's object for the unit's functions (selfhost/mc.lmn),
     // or empty: `c` is then all of it
     pub obj: Str,
-    // the C of the thunks the object calls (any unit's object may have
+    // the C of the thunks the object calls, made only when the cache has
+    // none of them, (any unit's object may have
     // made the same ones), and their names
-    pub thunks: Str,
+    pub thunks: fn() -> Str,
     pub thunk_names: List[Str],
 }
 
@@ -1409,7 +1410,7 @@ struct Got {
     requests: List[Str],
     // the thunks its object calls, and their C when the unit was made now
     thunks: List[Str],
-    thunk_c: Str,
+    thunk_c: fn() -> Str,
 }
 
 // A unit's entry: `tls` or `-` and its objects, then the functions of
@@ -1483,7 +1484,7 @@ fn unit_entry(self: Builder, dir: Str, entry: Str) -> Option[Got] {
             return None
         }
     }
-    Some(Got { objs, texts: [], blobs: [], tls: words[0] == "tls", entry, line: "", calls, requests, thunks, thunk_c: "" })
+    Some(Got { objs, texts: [], blobs: [], tls: words[0] == "tls", entry, line: "", calls, requests, thunks, thunk_c: || "" })
 }
 
 // A unit's C, or the part's split into pieces (keeping the functions its
@@ -1659,7 +1660,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
     // the debug backend's thunks: each from the object the cache names, or
     // compiled from the C of the first unit made now that has it
     let mut covered: Map[Str, Str] = map()
-    let mut thunk_got = Got { objs: [], texts: [], blobs: [], tls: false, entry: "", line: "", calls: [], requests: [], thunks: [], thunk_c: "" }
+    let mut thunk_got = Got { objs: [], texts: [], blobs: [], tls: false, entry: "", line: "", calls: [], requests: [], thunks: [], thunk_c: || "" }
     let mut indexed: List[(Str, Str)] = []
     for g in plan {
         let mut missing = false
@@ -1687,7 +1688,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
         if !missing {
             continue
         }
-        let c = g.thunk_c
+        let c = (g.thunk_c)()
         let t = c.starts_with(tls_marker())
         let c = if t { c.slice(tls_marker().len(), c.len()) } else { c }
         if !c.starts_with(self.runtime) {

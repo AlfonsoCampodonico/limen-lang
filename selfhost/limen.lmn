@@ -1822,10 +1822,10 @@ fn unit_c(c: typecheck.Checked, files: List[diag.Source], tests: Bool, u: Str, r
         // object alone
         let alone = whole.is_empty() && prog.main == "" && prog.tests.is_empty() && prog.benches.is_empty()
         let side = if alone { "" } else { cgen.unit_program(ro, files, { prog with fns: whole }, sources.runtime(), uses.externs + m.natives + thunks, beside) }
-        let tc = if thunks.is_empty() { "" } else { weak_thunks(cgen.unit_program(ro, files, { prog with fns: thunks, main: "", tests: [], benches: [] }, sources.runtime(), uses.externs + m.natives + whole, beside)) }
+        let tc = || if thunks.is_empty() { "" } else { weak_thunks(cgen.unit_program(ro, files, { prog with fns: thunks, main: "", tests: [], benches: [] }, sources.runtime(), uses.externs + m.natives + whole, beside)) }
         return native.UnitC { c: side, calls: calls.keys().sort(), requests: requests.keys().sort(), obj: elf.write(elf.x86_64(), m.obj).to_str(), thunks: tc, thunk_names: thunks.map(|f| f.fname).sort() }
     }
-    native.UnitC { c: cgen.unit_program(ro, files, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: requests.keys().sort(), obj: "", thunks: "", thunk_names: [] }
+    native.UnitC { c: cgen.unit_program(ro, files, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: requests.keys().sort(), obj: "", thunks: || "", thunk_names: [] }
 }
 
 fn makes_env(ss: List[ir.Stmt]) -> Bool {
@@ -1862,7 +1862,7 @@ fn part_c(c: typecheck.Checked, files: List[diag.Source], requests: List[Str]) -
         calls[n] = true
     }
     let keep = part.map(|r| if r.2.is_empty() { lower.c_name(r.1) } else { lower.unit_instance_name(lower.c_name(r.1), r.0) })
-    Some(native.UnitC { c: cgen.unit_program(ro, files, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: keep, obj: "", thunks: "", thunk_names: [] })
+    Some(native.UnitC { c: cgen.unit_program(ro, files, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: keep, obj: "", thunks: || "", thunk_names: [] })
 }
 
 // ---------- run, test, new: what bin/main.ml did ----------
