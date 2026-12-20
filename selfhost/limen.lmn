@@ -427,12 +427,18 @@ fn front(fs: Fs, place: disk.Place, file: Str, git: gitdeps.Git, tm: Option[phas
 
 // The loaded program `p` checked, as `front` checks it.
 fn checked(fs: Fs, place: disk.Place, p: loader.Program, tm: Option[phases.Timer]) -> Front {
+    checked_with(fs, place, p, tm, map(), [])
+}
+
+// `checked`, but the bodies in the files `skip` stay unchecked
+// (typecheck.check_program_skipping).
+fn checked_with(fs: Fs, place: disk.Place, p: loader.Program, tm: Option[phases.Timer], skip: Map[Int, Bool], used: List[Str]) -> Front {
     let std = sources.std()
     let methods = std.get("methods.lmn") ?? ""
     if !p.diags.is_empty() {
         return Front { loaded: p, checked: None, files: p.files, errors: p.diags.filter(|d| !d.warning), warnings: p.diags.filter(|d| d.warning), all: p.diags }
     }
-    let c = typecheck.check_program_timed(tm, "check", p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0))
+    let c = typecheck.check_program_skipping(tm, "check", p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0), skip, used)
     let files = p.files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }, diag.Source { path: "<std>/limen.toml", text: std.get("limen.toml") ?? "" }]
     // `json.encode`, `json.decode`, `yaml.encode`, `yaml.decode`, toml's and the
     // sql module's row conversions get their conversions written once the
@@ -466,7 +472,7 @@ fn checked(fs: Fs, place: disk.Place, p: loader.Program, tm: Option[phases.Timer
             Some(x) => {
                 let _ = phases.mark(tm, "derive", t1)
                 let p = { p with items: x.items, next_id: x.next_id }
-                (p, typecheck.check_program_timed(tm, "recheck", p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0)))
+                (p, typecheck.check_program_skipping(tm, "recheck", p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0), skip, used))
             },
         },
         _ => (p, c),
@@ -1042,16 +1048,40 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
     // a development build (`build --dev`, `run`, `test`) skips what only
     // finds mistakes: the warnings are for `check`, `check --strict` and
     // the editor
-    let mut f = load_with(err, fs, cx.place, file, m.dev, git, cx.tm)?
+    let (loaded, plan) = if units_build(n, m) && env.get("LIMEN_KEEP_CHECKED") != Some("0") { dev_load(cx, n, file, git, m.tests)? } else { (load_with(err, fs, cx.place, file, m.dev, git, cx.tm)?, None) }
+    let mut f = loaded
     if m.dev {
         f.warnings = []
         f.all = f.errors
     }
-    built_front(cx, exec, env, rand, file, m, need, slot, f)
+    match built_front(cx, exec, env, rand, file, m, need, slot, f, plan) {
+        // a unit whose bodies went unchecked has to be lowered after all
+        // (its objects are gone from the cache): the whole program again
+        Err(code) if code == unchecked() => {
+            let mut f = load_with(err, fs, cx.place, file, m.dev, git, cx.tm)?
+            f.warnings = []
+            f.all = f.errors
+            built_front(cx, exec, env, rand, file, m, need, slot, f, None)
+        },
+        r => r,
+    }
+}
+
+// Whether a build is made of units (native.unit_objects): a development
+// build, unless it writes C, profiles or measures coverage, or
+// LIMEN_UNITS=0.
+fn units_build(n: native.Setting, m: Mode) -> Bool {
+    m.dev && !m.emit_c && !m.profile && !m.coverage && n.var("LIMEN_UNITS") != "0"
+}
+
+// What `built_front` says when a unit whose bodies were not checked has
+// to be lowered: build again, checking everything.
+fn unchecked() -> Int {
+    -1
 }
 
 // `built` once `file` is loaded and checked as `f`, its stamp `slot`.
-fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: Str, slot: stamp.Slot, f: Front) -> Result[Built, Int] {
+fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: Str, slot: stamp.Slot, f: Front, plan: Option[Plan]) -> Result[Built, Int] {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
     let n = native.setting(env, cx.place)
     let builder = native.Builder { setting: n, exec, fs, dev: m.dev, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls() }
@@ -1128,14 +1158,29 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
     }
     // a development build is made of units, one per module, each compiled
     // on its own and kept in the cache (native.unit_objects)
-    if m.dev && !m.emit_c && !m.profile && !m.coverage && n.var("LIMEN_UNITS") != "0" {
+    if units_build(n, m) {
         let t0 = phases.now(cx.tm)
         let nonce = "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}"
         let tmp = exe + ".units-" + nonce
-        let (units, program) = units_of(c, f.files, f.loaded, m.tests)
-        let objs = builder.unit_objects(units, program, |u, roots| Some(unit_c(c, f.files, m.tests && u == "", u, roots)), |requests| part_c(c, f.files, requests), tmp)
+        let mut memo = match plan {
+            Some(p) => p.memo,
+            None => map(),
+        }
+        let (units, program, own) = units_of(f.loaded.items, f.loaded.files, f.loaded, m.tests, mut memo)
+        let skipped = match plan {
+            Some(p) => p.skipped,
+            None => map(),
+        }
+        let objs = builder.unit_objects(units, program, |u, roots| if skipped.contains(u) { None } else { Some(unit_c(c, f.files, m.tests && u == "", u, roots)) }, |requests| part_c(c, f.files, requests), tmp)
         gitdeps.remove_all(fs, cx.place.locate(tmp))
         let t0 = phases.mark(cx.tm, "units", t0)
+        if objs.is_none() && !skipped.is_empty() {
+            return Err(unchecked())
+        }
+        match plan {
+            Some(p) if objs.is_some() => keep_checked(fs, n, p, units, own, f.loaded.files, c.state.used.keys(), memo),
+            _ => {},
+        }
         match objs {
             Some((objs, tls_libs)) => {
                 let made = if m.for_run { builder.run_units(objs, tls_libs, ffi.libs(c.items), exe, nonce) } else { builder.link_units(objs, tls_libs, ffi.libs(c.items), exe, !m.tests).map(|_| (exe, None)) }
@@ -1698,13 +1743,14 @@ fn unit_name(name: Str) -> Str {
     lower.unit_name(name)
 }
 
-// The units of a development build, each with what its C is made from
-// besides the compiler and its flags: the unit's own files, and the
+// The units of a development build (of the program's `items`), each with
+// what its C is made from besides the compiler and its flags: the unit's own files, and the
 // program's interface (`interface_digest`), and the other files the
 // program read (embedded ones). The second result is what the shared part
 // is made from besides its requests: the interface with where the generic
-// functions are, since the part has their instances.
-fn units_of(c: typecheck.Checked, files: List[diag.Source], loaded: loader.Program, tests: Bool) -> (List[native.Unit], Str) {
+// functions are, since the part has their instances. The third is each
+// unit's files.
+fn units_of(items: List[ast.Item], files: List[diag.Source], loaded: loader.Program, tests: Bool, mut memo: Map[Str, (Str, Str)]) -> (List[native.Unit], Str, Map[Str, Map[Int, Bool]]) {
     let mut names: Map[Str, Bool] = map()
     if tests {
         names[""] = true
@@ -1716,7 +1762,7 @@ fn units_of(c: typecheck.Checked, files: List[diag.Source], loaded: loader.Progr
     let mut placed: Map[Int, List[(Int, Int)]] = map()
     // and the generic functions, whose instances the shared part has
     let mut generic: Map[Int, List[(Int, Int)]] = map()
-    for i in c.prelude + c.items {
+    for i in items {
         match i {
             IFn(d) => {
                 let u = unit_name(d.name)
@@ -1737,7 +1783,7 @@ fn units_of(c: typecheck.Checked, files: List[diag.Source], loaded: loader.Progr
             _ => {},
         }
     }
-    for i in c.items {
+    for i in items {
         match i {
             IFn(d) if d.generics.is_empty() && d.test.is_none() => {
                 names[unit_name(d.name)] = true
@@ -1753,81 +1799,301 @@ fn units_of(c: typecheck.Checked, files: List[diag.Source], loaded: loader.Progr
         _ => [],
     })
     let around = identity.digest() + "\0" + read.join("\0") + "\0" + (if tests { "tests" } else { "" })
-    let context = hash.md5_hex(("limen unit 4\0" + around + "\0" + interface_digest(files, bodies, placed)).to_bytes())
-    let mut both = placed
-    for (k, xs) in generic.entries() {
-        both[k] = (both.get(k) ?? []) + xs
-    }
-    let part = hash.md5_hex(("limen part 1\0" + around + "\0" + interface_digest(files, bodies, both)).to_bytes())
+    let (ui, pi) = interface_digest(files, bodies, placed, generic, mut memo)
+    let context = hash.md5_hex(("limen unit 4\0" + around + "\0" + ui).to_bytes())
+    let part = hash.md5_hex(("limen part 1\0" + around + "\0" + pi).to_bytes())
     // a library's unit: the standard library's, or a dependency's
     let lib = |u: Str| loaded.packages.any(|p| p.0 == u) || (own.get(u) ?? map()).keys().any(|k| k < files.len() && files[k].path.starts_with("<std>"))
     let units = names.keys().sort().map(|u| {
         let srcs = (own.get(u) ?? map()).keys().sort().map(|k| if k < files.len() { files[k].path + "\0" + files[k].text } else { "" })
         native.Unit { name: u, key: context + "\0" + srcs.join("\0"), lib: lib(u) }
     })
-    (units, part)
+    (units, part, own)
 }
 
-// The program's interface as the units see it: every file's tokens, with
-// the bodies of the functions without type parameters (`bodies`, by file)
-// left out. A comment or a blank line changes nothing, so another unit's
-// C is the same; where a token is (its line) counts only inside `placed`,
-// the declarations whose places a unit's C can name. A file that does not
-// lex counts as its text.
-fn interface_digest(files: List[diag.Source], bodies: Map[Int, List[(Int, Int)]], placed: Map[Int, List[(Int, Int)]]) -> Str {
+// ---------- development builds keep what they checked ----------
+//
+// A build made of units writes down, in the cache, what it checked: each
+// unit by a digest of its key (its files and the program's interface, so
+// everything its bodies' checking depends on), and the built-in methods
+// the bodies called. The next development build of the program leaves the
+// bodies of a unit with the same key unchecked: the cache has its objects,
+// so nothing of them is lowered either. Not a library's unit (its objects
+// depend on which of its functions the others call), nor one whose files
+// name a module whose uses get conversions written once types are known
+// (json, yaml, toml, protobuf, shape, sql, postgres) or say `default(`;
+// with grpc, every unit is checked. A unit left unchecked that has to be
+// lowered after all (its objects are gone) builds the whole program again.
+// LIMEN_KEEP_CHECKED=0 checks every body.
+//
+//     $LIMEN_CACHE (or the default cache)
+//       checked/<digest of the compiler and the main file>
+struct Plan {
+    // where the record is, if there is a cache
+    record: Option[Str],
+    // the units whose bodies went unchecked
+    skipped: Map[Str, Bool],
+    // the built-in methods their bodies called
+    used: List[Str],
+    // each file's part of the interface (`interface_digest`)
+    memo: Map[Str, (Str, Str)],
+}
+
+fn checked_magic() -> Str {
+    "limen checked 1"
+}
+
+// `load_with` for a development build made of units: the program loaded,
+// then checked but for the bodies of the units it can leave unchecked.
+fn dev_load(cx: Ctx, n: native.Setting, file: Str, git: gitdeps.Git, tests: Bool) -> Result[(Front, Option[Plan]), Int] {
+    let (fs, place, tm) = (cx.fs, cx.place, cx.tm)
+    if !fs.exists(place.locate(file)) {
+        cx.err.print("limen: {file}: No such file or directory")
+        return Err(2)
+    }
+    let t0 = phases.now(tm)
+    let record = n.reached_cache(fs).map(|d| paths.concat(d, "checked/" + hash.md5_hex((checked_magic() + "\0" + identity.digest() + "\0" + place.locate(file) + "\0" + (if tests { "tests" } else { "" })).to_bytes())))
+    let mut kept: Map[Str, Str] = map()
+    let mut texts: Map[Str, Str] = map()
+    let mut used: List[Str] = []
+    let mut memo: Map[Str, (Str, Str)] = map()
+    match record {
+        Some(r) => match fs.read(n.in_fs(r)) {
+            Ok(t) => {
+                let lines = t.split("\n")
+                if !lines.is_empty() && lines[0] == checked_magic() {
+                    for l in lines.skip(1) {
+                        if l.starts_with("u ") {
+                            match l.index_of("\t") {
+                                Some(k) => {
+                                    kept[l.slice(2, k)] = l.slice(k + 1, l.len())
+                                },
+                                None => {},
+                            }
+                        } else if l.starts_with("b ") {
+                            used.push(l.slice(2, l.len()))
+                        } else if l.starts_with("d ") {
+                            let w = l.slice(2, l.len()).split("\t")
+                            if w.len() == 3 {
+                                memo[w[0]] = (w[1], w[2])
+                            }
+                        } else if l.starts_with("f ") {
+                            match l.index_of("\t") {
+                                Some(k) => {
+                                    texts[l.slice(2, k)] = l.slice(k + 1, l.len())
+                                },
+                                None => {},
+                            }
+                        }
+                    }
+                }
+            },
+            Err(_) => {},
+        },
+        None => {},
+    }
+    // the modules whose text is as it was are parsed without their bodies;
+    // if one of them turns out to be in a unit that is checked after all,
+    // the program is loaded again in full
+    let mut lazy: Map[Str, Bool] = map()
+    for (path, d) in texts.entries() {
+        match fs.read(place.locate(path)) {
+            Ok(t) if hash.md5_hex(t.to_bytes()) == d && !lazy_refused(t) => {
+                lazy[path] = true
+            },
+            _ => {},
+        }
+    }
+    let _ = phases.noted(tm, "plan", t0, "{lazy.len()} modules unchanged")
+    let p = loader.load_lazy(fs, sources.std(), place, file, Some(git), tm, lazy)
+    if !p.diags.is_empty() {
+        return Ok((checked(fs, place, if lazy.is_empty() { p } else { loader.load_timed(fs, sources.std(), place, file, Some(git), tm) }, tm), None))
+    }
+    let t0 = phases.now(tm)
+    let (skipped, skip) = plan_skips(p, tests, kept, mut memo)
+    let unparsed = p.files.with_index().filter(|x| lazy.contains(x.1.path) && !skip.contains(x.0))
+    let (p, skipped, skip) = if unparsed.is_empty() { (p, skipped, skip) } else {
+        let p = loader.load_timed(fs, sources.std(), place, file, Some(git), tm)
+        if !p.diags.is_empty() {
+            return Ok((checked(fs, place, p, tm), None))
+        }
+        let (a, b) = plan_skips(p, tests, kept, mut memo)
+        (p, a, b)
+    }
+    // the bodies left unchecked are left out, so nothing after the checker
+    // (the conversions json and the others write) looks at them
+    let items = if skip.is_empty() { p.items } else {
+        p.items.map(|i| match i {
+            IFn(d) if d.generics.is_empty() && skip.contains(d.span.file) => IFn({ d with body: ast.Block { stmts: [], tail: None, span: d.body.span } }),
+            _ => i,
+        })
+    }
+    let _ = phases.noted(tm, "plan", t0, "{skipped.len()} units kept")
+    let f = checked_with(fs, place, { p with items }, tm, skip, used)
+    Ok((f, Some(Plan { record, skipped, used, memo })))
+}
+
+// Whether a module is parsed in full even when unchanged: its bodies embed
+// files or yield (both the loader's), or its unit is checked anyway
+// (`plan_skips`).
+fn lazy_refused(text: Str) -> Bool {
+    ["embed", "yield", "default(", "json.", "yaml.", "toml.", "protobuf.", "grpc.", "shape.", "sql.", "postgres."].any(|w| text.contains(w))
+}
+
+// The units of `p` whose bodies an earlier build checked as they are
+// (`kept`: each unit's key digest), and their files.
+fn plan_skips(p: loader.Program, tests: Bool, kept: Map[Str, Str], mut memo: Map[Str, (Str, Str)]) -> (Map[Str, Bool], Map[Int, Bool]) {
+    let mut skipped: Map[Str, Bool] = map()
+    let mut skip: Map[Int, Bool] = map()
+    let mods = ["json", "yaml", "toml", "protobuf", "grpc", "shape", "sql", "postgres"]
+    let named = p.std_modules.filter(|x| mods.contains(x.1))
+    if !kept.is_empty() && !named.any(|x| x.1 == "grpc") {
+        let says = named.map(|x| x.0 + ".") + ["default("]
+        let (units, _, own) = units_of(p.items, p.files, p, tests, mut memo)
+        for u in units {
+            let files = (own.get(u.name) ?? map()).keys().filter(|k| k < p.files.len())
+            if !u.lib && kept.get(u.name) == Some(hash.md5_hex(u.key.to_bytes())) && !files.any(|k| says.any(|w| p.files[k].text.contains(w))) {
+                skipped[u.name] = true
+                for k in files {
+                    skip[k] = true
+                }
+            }
+        }
+    }
+    (skipped, skip)
+}
+
+// Write down what a build of `units` checked (`dev_load`): every unit,
+// since the build has no errors, and the built-in methods called.
+fn keep_checked(fs: Fs, n: native.Setting, p: Plan, units: List[native.Unit], own: Map[Str, Map[Int, Bool]], files: List[diag.Source], used: List[Str], memo: Map[Str, (Str, Str)]) {
+    let r = match p.record {
+        Some(r) => r,
+        None => {
+            return
+        },
+    }
+    if !n.make_dirs(fs, n.in_fs(paths.dirname(r))) {
+        return
+    }
+    let mut all: Map[Str, Bool] = map()
+    for u in used + p.used {
+        all[u] = true
+    }
+    let mut mods: List[Str] = []
+    for u in units {
+        if !u.lib {
+            for k in (own.get(u.name) ?? map()).keys().sort() {
+                if k < files.len() {
+                    mods.push("f {files[k].path}\t{hash.md5_hex(files[k].text.to_bytes())}")
+                }
+            }
+        }
+    }
+    // each file's part of the interface, for this build's files
+    let digests = files.flat_map(|f| {
+        let id = hash.md5_hex((f.path + "\0" + f.text).to_bytes())
+        match memo.get(id) {
+            Some((u, q)) => ["d {id}\t{u}\t{q}"],
+            None => [],
+        }
+    })
+    let lines = [checked_magic()] + units.map(|u| "u {u.name}\t{hash.md5_hex(u.key.to_bytes())}") + mods + digests + all.keys().sort().map(|u| "b " + u)
+    let _ = fs.write(n.in_fs(r), lines.join("\n") + "\n")
+}
+
+// The program's interface as the units see it, one digest per file: its
+// tokens, with the bodies of the functions without type parameters
+// (`bodies`, by file) left out. A comment or a blank line changes nothing,
+// so another unit's C is the same; where a token is (its line) counts only
+// inside `placed`, the declarations whose places a unit's C can name. The
+// second digest is the shared part's, where the lines inside `generic`
+// count too. A file that does not lex counts as its text. What a file
+// gives depends on its path and text alone, so `memo` (by a digest of
+// both) holds what earlier builds found, and gets what this one finds.
+fn interface_digest(files: List[diag.Source], bodies: Map[Int, List[(Int, Int)]], placed: Map[Int, List[(Int, Int)]], generic: Map[Int, List[(Int, Int)]], mut memo: Map[Str, (Str, Str)]) -> (Str, Str) {
+    let mut units: List[Str] = []
     let mut parts: List[Str] = []
     for (k, f) in files.with_index() {
-        let text = f.text
-        let n = text.len()
-        let toks = match lexer.lex_comments(text) {
-            Ok((ts, _)) => ts,
-            Err(_) => {
-                parts.push(f.path + "\0" + text + "\0")
-                continue
+        let id = hash.md5_hex((f.path + "\0" + f.text).to_bytes())
+        let (u, q) = match memo.get(id) {
+            Some(x) => x,
+            None => {
+                let x = file_digest(f.text, bodies.get(k) ?? [], placed.get(k) ?? [], generic.get(k) ?? [])
+                memo[id] = x
+                x
             },
         }
-        let spans = (bodies.get(k) ?? []).filter(|s| 0 <= s.0 && s.0 < s.1 && s.1 <= n).sort_by(|s| s.0)
-        let at_lines = (placed.get(k) ?? []).sort_by(|s| s.0)
-        let bs = if at_lines.is_empty() { [] } else { text.bytes() }
-        let mut b: List[Str] = [f.path, "\0"]
-        let mut si = 0
-        let mut pi = 0
-        let mut line = 1
-        let mut counted = 0
-        for t in toks {
-            if t.lo >= n {
-                continue
-            }
-            while si < spans.len() && spans[si].1 <= t.lo {
-                si = si + 1
-            }
-            if si < spans.len() && spans[si].0 <= t.lo {
-                // inside a body: its opening brace stands for it
-                if t.lo == spans[si].0 {
-                    b.push(" \{}")
-                }
-                continue
-            }
-            // (a comment before the file's first token is a newline)
-            b.push(if t.nl || b.len() == 2 { "\n" } else { " " })
-            b.push(text.slice(t.lo, t.hi))
-            while pi < at_lines.len() && at_lines[pi].1 <= t.lo {
-                pi = pi + 1
-            }
-            if pi < at_lines.len() && at_lines[pi].0 <= t.lo {
-                while counted < t.lo {
-                    if bs[counted] == 10 {
-                        line = line + 1
-                    }
-                    counted = counted + 1
-                }
-                b.push("@{line}")
-            }
-        }
-        b.push("\0")
-        parts.push(b.join(""))
+        units.push(f.path + "\0" + u)
+        parts.push(f.path + "\0" + q)
     }
-    parts.join("")
+    (units.join("\0"), parts.join("\0"))
+}
+
+// One file's part of `interface_digest`.
+fn file_digest(text: Str, bodies: List[(Int, Int)], placed: List[(Int, Int)], generic: List[(Int, Int)]) -> (Str, Str) {
+    let n = text.len()
+    let toks = match lexer.lex_comments(text) {
+        Ok((ts, _)) => ts,
+        Err(_) => {
+            let d = hash.md5_hex(text.to_bytes())
+            return (d, d)
+        },
+    }
+    let spans = bodies.filter(|s| 0 <= s.0 && s.0 < s.1 && s.1 <= n).sort_by(|s| s.0)
+    let placed = placed.sort_by(|s| s.0)
+    let generic = generic.sort_by(|s| s.0)
+    let bs = if placed.is_empty() && generic.is_empty() { [] } else { text.bytes() }
+    let mut u = hash.md5_new()
+    let mut q = hash.md5_new()
+    let mut first = true
+    let mut si = 0
+    let mut pi = 0
+    let mut gi = 0
+    let mut line = 1
+    let mut counted = 0
+    for t in toks {
+        if t.lo >= n {
+            continue
+        }
+        while si < spans.len() && spans[si].1 <= t.lo {
+            si = si + 1
+        }
+        if si < spans.len() && spans[si].0 <= t.lo {
+            // inside a body: its opening brace stands for it
+            if t.lo == spans[si].0 {
+                u = u.update(" \{}".to_bytes())
+                q = q.update(" \{}".to_bytes())
+            }
+            continue
+        }
+        // (a comment before the file's first token is a newline)
+        let tok = (if t.nl || first { "\n" } else { " " }) + text.slice(t.lo, t.hi)
+        first = false
+        u = u.update(tok.to_bytes())
+        q = q.update(tok.to_bytes())
+        while pi < placed.len() && placed[pi].1 <= t.lo {
+            pi = pi + 1
+        }
+        while gi < generic.len() && generic[gi].1 <= t.lo {
+            gi = gi + 1
+        }
+        let in_placed = pi < placed.len() && placed[pi].0 <= t.lo
+        let in_generic = gi < generic.len() && generic[gi].0 <= t.lo
+        if in_placed || in_generic {
+            while counted < t.lo {
+                if bs[counted] == 10 {
+                    line = line + 1
+                }
+                counted = counted + 1
+            }
+            let at = "@{line}".to_bytes()
+            if in_placed {
+                u = u.update(at)
+            }
+            q = q.update(at)
+        }
+    }
+    (u.finish_hex(), q.finish_hex())
 }
 
 // A unit's C, as unit_c in src/native.ml makes it: lowered alone, with
@@ -2252,7 +2518,7 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
             remove_tree(cx.fs, cx.place.locate(dir))
             continue
         }
-        let built = built_front({ cx with git }, root.exec, root.env, root.rand, file, m, "test", cx.stamps.no_slot(cx.fs, file), f)
+        let built = built_front({ cx with git }, root.exec, root.env, root.rand, file, m, "test", cx.stamps.no_slot(cx.fs, file), f, None)
         let code = match built {
             Ok(b) => {
                 let mut ran: Map[Str, Bool] = map()
