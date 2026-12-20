@@ -26,13 +26,4 @@ limen build fuzz/ws/frames.lmn -o /tmp/fw && /tmp/fw --grant listen=127.0.0.1:0 
 
 With `LIMEN_LEAKCHECK=1`, a native fuzzer also says at exit how many objects it left alive, which should be none.
 
-The front end, in OCaml: `front/fuzz_front.ml` mutates real programs (the `.lmn` files under the paths it is given) with byte flips, token deletion, duplication and swaps, names and literals swapped for others from the corpus, fragments of other programs spliced in, deep nesting, huge literals and odd Unicode. Each mutant goes through the lexer, the parser and the checker (with the module loader and the capability checks, as `limen check` runs them) in the same process: any exception other than the lexer's and parser's own diagnostics, a diagnostic code that is not E or W and four digits, or an input that takes longer than `--time` seconds (30) twice in a row is a problem. Each mutant is written into a copy of its program's directory, so the modules and files it uses are still there.
-
-With `--selfhost` naming the self-hosted compiler, each mutant also goes to its `check`: a crash, a hang, or a disagreement with the OCaml checker on whether the program has errors is a problem. With `--exact` naming `limen` as well, any difference between what the two compilers print (stdout, stderr and exit status) is a problem too. `--save DIR` keeps each problem's input, and `--replay` checks the files named, as they are.
-
-```bash
-dune build ./fuzz/front/fuzz_front.exe
-limen build selfhost/limen.lmn -o /tmp/tsc
-_build/default/fuzz/front/fuzz_front.exe --seed 1 --count 10000 --selfhost /tmp/tsc --exact _build/default/bin/main.exe \
-  examples selfhost/tests fuzz src/std bench ../limen-book/examples
-```
+The front end had a fuzzer of its own, in OCaml (`front/fuzz_front.ml`), that checked the self-hosted compiler against the OCaml one; it went with the OCaml compiler. `formats.lmn` still mutates the readers of outside data.

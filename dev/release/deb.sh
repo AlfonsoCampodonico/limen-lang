@@ -1,16 +1,15 @@
 #!/bin/sh
 # Inside the release container: package limen as a .deb (and a tarball)
 # for this architecture into /out: limen built from /out/limen-VERSION.c.gz
-# (the compiler written in Limen, as C) with only cc, and _build's OCaml
-# compiler as limen-lsp, which serves `limen lsp`.
+# (the compiler written in Limen, as C) with only cc, and, for one release,
+# limen-lsp: a script that runs `limen lsp`, for editors set up with it.
 # VERSION comes from the env.
 set -e
 arch=$(dpkg --print-architecture)
 v="${VERSION:?set VERSION}"
 root=/tmp/pkg
 rm -rf "$root" && mkdir -p "$root/DEBIAN" "$root/usr/bin" "$root/usr/share/doc/limen"
-install -m 0755 /src/_build/default/bin/main.exe "$root/usr/bin/limen-lsp"
-strip "$root/usr/bin/limen-lsp" || true
+install -m 0755 /src/dev/release/limen-lsp "$root/usr/bin/limen-lsp"
 sh /src/dev/compiler-c.sh bin "/out/limen-$v.c.gz" "$root/usr/bin/limen"
 strip "$root/usr/bin/limen" || true
 cat > "$root/usr/share/doc/limen/copyright" <<COPY

@@ -6,25 +6,20 @@ from a C seed, this compiler as one C file from an earlier commit
 (about a million lines, the embedded standard library and runtime
 included). `sh bootstrap/build.sh` builds it into `_build/limen` with
 nothing but a C compiler and checks that fixed point; see
-[bootstrap/README.md](../bootstrap/README.md). The OCaml compiler in
-`src/` is no longer needed to build it, but stays for now as a
-reference: `sh selfhost/check.sh` requires both compilers to agree on every
-program, step by step. It is being retired, though: a new feature goes
-into this compiler only, and a file that uses one has a line
-`// limen-only` of its own, which keeps it out of the comparisons
-(`check.sh` then requires this compiler to check it without errors).
+[bootstrap/README.md](../bootstrap/README.md). It began as a port of an
+earlier compiler written in OCaml, and was held to it, byte for byte, until
+it replaced it; where a note below says what the OCaml compiler did, that
+is why this one does the same.
 
 `limen.lmn` is the compiler program: `check`, `caps` and `build` (with
-`--emit-c` and `--tests`), and the package index commands (`registry.lmn`), with the same output and exit codes as the OCaml
-CLI. It holds only the authority it is granted: files, a fixed list of
+`--emit-c` and `--tests`), and the package index commands (`registry.lmn`), with the output and exit codes the CLI has always had. It holds only the authority it is granted: files, a fixed list of
 environment variables, and the programs a build runs (the C compiler and a
 few file tools); `limen caps selfhost/limen.lmn` shows that checking,
-lowering and C generation are pure. Like the OCaml compiler, it has the
+lowering and C generation are pure. It has the
 standard library and the C runtime built in: `selfhost/limen.toml`
 declares `src/std` and `src/runtime` embed roots, and `sources.lmn` embeds
 them, so the binary reads nothing of its own when it runs. The language
-server `limen lsp` is `lsp.lmn`; for one release `LIMEN_LSP=ocaml` hands
-it to the OCaml compiler's, installed as `limen-lsp`.
+server `limen lsp` is `lsp.lmn`.
 
 What each file does, in pipeline order:
 
@@ -142,37 +137,32 @@ What each file does, in pipeline order:
   frames of the evaluator's: in the WebAssembly build that stack is the
   engine's (about 1 MB), and `eval.max_depth` (1200 calls) stops a
   program before it. `check.sh` compares it with the native binary on
-  `tests/eval`, the repository's programs and the book's examples.
+  `tests/eval` and the repository's programs.
 - `../dev/wasm` builds this compiler to WebAssembly (`build.sh`: its C
-  from the OCaml compiler, clang for `wasm32-wasip1` with the runtime's
+  from `_build/limen`, clang for `wasm32-wasip1` with the runtime's
   `LIMEN_WASM` mode), runs it in node through the WASI shim the
   playground uses (`run.mjs`, `wasi.mjs`), and compares it with the
   native one (`check.sh`, which `selfhost/check.sh` runs when a toolchain
   is installed).
 - `limen.lmn` is the compiler: `check FILE`, `caps FILE`, `derive FILE` and `build FILE
-  [-o OUT] [--emit-c]` as `bin/main.ml` has them, plus `build --tests` for
-  the test binary of `limen test --native` (`cdump/` writes the OCaml
-  compiler's C of it). The standard library and the C runtime are built
-  into it (`sources.lmn`), as into the OCaml compiler. What
-  the OCaml compiler writes to stderr (the diagnostics and their count,
-  the usage) it writes to stderr too, and a build records the C libraries
-  of trusted dependencies in limen.lock as the OCaml one does (`check`
-  and `caps` only read it).
-- `lint.lmn` is `limen lint`, which only this compiler has: what the
+  [-o OUT] [--emit-c]`, every other command, and `build --tests` for
+  the test binary of `limen test --native`. The standard library and the
+  C runtime are built into it (`sources.lmn`). The diagnostics and their
+  count, and the usage, go to stderr, and a build records the C libraries
+  of trusted dependencies in limen.lock (`check` and `caps` only read it).
+- `lint.lmn` is `limen lint`: what the
   checker does not ask for (L0001 to L0005: a variable, a `Result` or a
   capability parameter never used, a `match` that `?` says, a shadowed
   name), found in the loaded program with the checker's types, in the
   program's own files only, each with its fix when one is safe.
   `limen.lmn` applies the fixes for `--fix` and checks the program
-  again, and `mcp.lmn` answers `limen_lint` with it. The OCaml language
-  server (`src/lsp.ml`) runs `limen lint --json` on a saved file and
-  publishes what it reports; `lsp.lmn` lints in process, when the
-  editor's text is the saved file's. `check.sh` holds
+  again, and `mcp.lmn` answers `limen_lint` with it; `lsp.lmn` lints in
+  process, when the editor's text is the saved file's. `check.sh` holds
   it to the results written in `tests/lint/` (what it reports, as text
   and JSON, each file after `--fix`, and what the language server
   publishes); `LINT_ACCEPT=1 sh
   selfhost/check.sh` writes them anew.
-- `schemagen.lmn` is `limen gen`, which only this compiler has: Limen
+- `schemagen.lmn` is `limen gen`: Limen
   types from a CustomResourceDefinition or an OpenAPI 3 or Swagger 2
   description (SPEC.md section 17), as text for the program to keep.
   `check.sh` holds it to the files written in `tests/gen/` (one per
@@ -202,7 +192,7 @@ What each file does, in pipeline order:
 The compiler's grants, in full:
 
 ```sh
-dune build && _build/default/bin/main.exe build selfhost/limen.lmn -o tsc
+_build/limen build selfhost/limen.lmn -o tsc
 ./tsc --grant fs=/ \
   --grant env=PWD --grant env=CC --grant env=PATH --grant env=HOME \
   --grant env=LIMEN_CACHE --grant env=LIMEN_STAMP --grant env=XDG_CACHE_HOME --grant env=DEVELOPER_DIR --grant env=LIMEN_OPENSSL \
@@ -215,47 +205,34 @@ dune build && _build/default/bin/main.exe build selfhost/limen.lmn -o tsc
   cache, and the C compiler for the cache key to match the OCaml
   compiler's; `fs=/` is the simple choice. The package index commands also read
   `LIMEN_INDEX` and `TMPDIR` (`limen` grants `env=*`).
-- `tokens.lmn` prints a file's tokens one per line; `tokdump/` prints the
-  OCaml lexer's in the same format.
+- `tokens.lmn` prints a file's tokens one per line.
 - `parse.lmn` prints a file's tree (with `ast_print.lmn`): the compiler's
-  position-free format from `src/astdump.ml`, then every span in the tree,
-  or the error. `astdump/` prints the OCaml parser's in the same format.
+  position-free format, then every span in the tree,
+  or the error.
 - `load.lmn` prints the loaded program (its items in the same format, then
   the C declarations, the embed roots, the embedded files and every span
   with its file), or
-  the loader's diagnostics in order. `loaddump/` prints the OCaml loader's.
+  the loader's diagnostics in order.
 - `check.lmn` prints what the checker makes of a program: its problems as
   `limen check` reports them (with notes and fixes, the capability
   checks included), what `limen caps` reports of each function, then
   each item as rewritten, with every expression's type and type arguments
-  in the order `walk.lmn` visits them. `checkdump/` prints the OCaml
-  checker's.
+  in the order `walk.lmn` visits them.
 - `lowered.lmn` prints the IR a program lowers to after every pass, as
   C generation gets it, with what C generation decides about it (the
   pure functions, the calls kept across loops, the loops it hoists,
   fills or versions), in `ir_print.lmn`'s format: as `limen build`
-  compiles it, and as `limen test` does when it has tests. `irdump/`
-  prints the OCaml backend's.
-- `check.sh` builds the programs and compares the lexers, the parsers,
-  the loaders, the checkers and the backends on every `.lmn` file in the repository, the
-  parsers also on the edge cases in `tests/` (constructs that are easy to
-  get wrong, and one file for each error the parser can report), the
-  loaders on those in `tests/load/` (one directory each, for each
-  diagnostic the loader can report and each expansion), the checkers on
-  those in `tests/check/` (every problem the checker and the capability
-  checks can report, and every rewrite), the backends on those in
-  `tests/ir/` (each construct the lowering and the passes treat on their
-  own), and all of them on the book's examples when `../limen-book`
-  (or `$LIMEN_BOOK`) is there. Then the compilers: the C of `build
-  --emit-c` (and of the test binary) on every program, the edge cases in
-  `tests/c/` and the book's examples, with the output, the diagnostics
-  on stderr (compared apart from the output) and the exit status where
-  there is no C; and a set of the book's programs (concurrency,
-  HTTP, TLS, JSON, SQL, C calls, embedded files, tests, ...) built by
-  both compilers and run. The edge cases are programs of their own:
-  `tests/limen.toml` keeps them out of the compiler's package (and its
-  embed roots), and the ones that embed files have a limen.toml in
-  their own directory, so their package is that directory:
+  compiles it, and as `limen test` does when it has tests.
+- `check.sh` holds what only this compiler checks against itself to what
+  is written down: `eval` against the native build on `tests/eval/` and
+  every program with a `main`, `lint`, `gen`, the package commands, the
+  front-end stamp (with `CHECK_STAMP=1`) and the WebAssembly build. The
+  edge cases in `tests/` (constructs that are easy to get wrong, one file
+  for each error the parser, the loader and the checker can report) are
+  programs of their own: `tests/limen.toml` keeps them out of the
+  compiler's package (and its embed roots), and the ones that embed files
+  have a limen.toml in their own directory, so their package is that
+  directory:
 
 ```sh
 sh selfhost/check.sh
@@ -283,9 +260,8 @@ C_FILE` asks the binary to emit its own C from `selfhost/` again (it must
 be the C it was built from: the fixed point) and to check, build and run
 a program. A release ships the C as `limen-VERSION.c.gz` and `bin/limen`
 built from it on each platform (with `-DLIMEN_TOOL`: it reads every
-argument as its own and holds every file, variable and program), and the
-OCaml compiler beside it as `bin/limen-lsp`, which `limen lsp` starts only
-with `LIMEN_LSP=ocaml` (for one release). CI builds
+argument as its own and holds every file, variable and program), and, for
+one release, `bin/limen-lsp`, a script that runs `limen lsp`. CI builds
 `limen` from the seed and checks the fixed point on Linux and macOS
-machines with no OCaml. The C is not in the repository:
+machines. The C is not in the repository:
 it is a build product, like the binaries.

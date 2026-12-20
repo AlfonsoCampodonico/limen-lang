@@ -1,4 +1,0 @@
-; How fast limen checks a program, by phase: dune exec bench/checkspeed/checkspeed.exe -- FILE
-(executable
- (name checkspeed)
- (libraries limen unix))

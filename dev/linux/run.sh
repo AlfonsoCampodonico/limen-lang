@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build Limen in a Linux container and run the full test suite there.
+# Build limen from the C seed in a Linux container and run the tests there.
 # Usage: dev/linux/run.sh [arm64|amd64] [command...]
 set -e
 cd "$(dirname "$0")/../.."
