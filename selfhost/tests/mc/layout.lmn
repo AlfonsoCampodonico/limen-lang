@@ -1,0 +1,55 @@
+// Types whose C layouts selfhost/tests/mc/layout.sh checks the debug
+// backend's against: padding, small fields, unions of payloads, enums
+// that hold themselves, arrays, vectors, tuples.
+struct Small {
+    a: Bool,
+    b: Int8,
+    c: UInt16,
+    d: Float32,
+}
+
+struct Mixed {
+    flag: Bool,
+    n: Int,
+    f: Float32,
+    s: Str,
+    small: Small,
+    pair: (Bool, Float),
+    arr: Array[UInt8, 3],
+    v: Simd[Float32, 4],
+}
+
+enum Shape {
+    Dot,
+    Circle(Float),
+    Rect(Float32, Bool, Int16),
+    Label(Str, Small),
+}
+
+enum Tree {
+    Leaf(Int),
+    Node(Tree, Tree),
+}
+
+enum Wide {
+    A(Simd[Int, 4]),
+    B(UInt8),
+}
+
+fn total(t: Tree) -> Int {
+    match t {
+        Leaf(n) => n,
+        Node(a, b) => total(a) + total(b),
+    }
+}
+
+fn main(root: Root) {
+    let s = Small { a: true, b: 1, c: 2, d: 3.0 }
+    let m = Mixed { flag: true, n: 1, f: 2.0, s: "x", small: s, pair: (true, 1.5), arr: [1, 2, 3], v: [1.0, 2.0, 3.0, 4.0] }
+    let shapes = [Dot, Circle(1.0), Rect(1.0, true, 2), Label("a", s)]
+    let w = [A(splat(1)), B(2)]
+    let one: Int8 = 1
+    let opt: Option[(Int8, Float)] = Some((one, 2.0))
+    let res: Result[Small, Str] = Ok(s)
+    root.stdout.print("{m.n} {shapes.len()} {w.len()} {total(Node(Leaf(1), Leaf(2)))} {opt.is_some()} {res.is_ok()}")
+}

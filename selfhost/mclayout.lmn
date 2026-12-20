@@ -1,0 +1,117 @@
+// Checks the debug backend's type layouts (selfhost/layout.lmn) against
+// the C compiler: prints a C static assertion of the size, alignment and
+// field offsets layout.lmn gives for every composite type a program's IR
+// uses, in cgen's names, to append to the program's C (`limen build
+// --emit-c`). selfhost/tests/mc/layout.sh compiles the two together.
+//
+//   limen run selfhost/mclayout.lmn --grant fs=..:ro -- CWD FILE
+use caps
+use diag
+use disk
+use hash
+use ir
+use layout
+use loader
+use lower
+use own
+use pure
+use sources
+use typecheck
+use types
+
+fn main(root: Root) -> Int {
+    let out = root.stdout
+    let args = root.args()
+    let fs = root.fs
+    let base = match fs.full_path("") {
+        Ok(p) => p,
+        Err(e) => {
+            out.print("no directory granted: {e}")
+            return 1
+        },
+    }
+    let std = sources.std()
+    let place = disk.Place { cwd: args[0], root: base }
+    let p = loader.load(fs, std, place, args[1], None)
+    if !p.diags.is_empty() {
+        out.print("// does not load")
+        return 1
+    }
+    let methods = std.get("methods.lmn") ?? ""
+    let c = typecheck.check_program(p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0))
+    let (prog, ro) = lower.lower_program(c.prelude, c.items, c.cx, c.state, false, false)
+    let prog = own.program(pure.cse(prog))
+    let mut tys: List[types.Ty] = []
+    let mut seen: Map[Str, Bool] = map()
+    for f in prog.fns {
+        for v in f.params + f.captures {
+            collect(v.ty, mut tys, mut seen)
+        }
+        collect(f.ret, mut tys, mut seen)
+        stmts(f.body, mut tys, mut seen)
+    }
+    let mut l = layout.new(ro)
+    out.print("#include <stddef.h>")
+    for t in tys {
+        let n = "T" + hash.md5_hex(lower.show(t).to_bytes()).slice(0, 10)
+        let s = l.shape(t)
+        let what = lower.show(t)
+        let check = |e: Str, v: Int| out.print("_Static_assert({e} == {v}, \"{what}: {e}\");")
+        if l.is_boxed(t) {
+            check("sizeof(struct {n}_box)", l.box_size(t))
+        } else {
+            check("sizeof({n})", s.size)
+            check("_Alignof({n})", s.align)
+        }
+        if l.is_enum(t) {
+            let st = if l.is_boxed(t) { "struct {n}_box" } else { "struct {n}" }
+            check("offsetof({st}, tag)", l.tag_offset(t))
+            for (k, v) in lower.variants(ro, t).with_index() {
+                for (i, f) in l.payload(t, k).with_index() {
+                    check("offsetof({st}, u.v{k}.f{i})", f.offset)
+                }
+            }
+        } else {
+            match t {
+                TNamed(..) => {
+                    for (i, f) in l.fields(t).with_index() {
+                        check("offsetof(struct {n}, f{i})", f.offset)
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    0
+}
+
+fn collect(t: types.Ty, mut tys: List[types.Ty], mut seen: Map[Str, Bool]) {
+    match t {
+        TNamed(..) | TArray(..) => {
+            let k = lower.show(t)
+            if !seen.contains(k) {
+                seen[k] = true
+                tys.push(t)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn stmts(ss: List[ir.Stmt], mut tys: List[types.Ty], mut seen: Map[Str, Bool]) {
+    for s in ss {
+        match s {
+            Let(v, _) | Decl(v) | Init(v, _) | Set(v, _, _) => collect(v.ty, mut tys, mut seen),
+            If(_, a, b) => {
+                stmts(a, mut tys, mut seen)
+                stmts(b, mut tys, mut seen)
+            },
+            Loop(b) | Scope(_, b) => stmts(b, mut tys, mut seen),
+            Guard(_, h, b) => {
+                stmts(h, mut tys, mut seen)
+                stmts(b, mut tys, mut seen)
+            },
+            _ => {},
+        }
+    }
+}
