@@ -1,8 +1,8 @@
 #!/bin/sh
 # Build the self-hosted compiler (selfhost/limen.lmn) to WebAssembly:
-# the OCaml compiler's C for it, compiled for wasm32-wasip1 with the
-# runtime's LIMEN_WASM mode, to _build/wasm/limen.wasm. It runs through
-# the WASI shim in dev/wasm/wasi.mjs (node: dev/wasm/run.mjs).
+# its C (from limen, which bootstrap/build.sh builds from the C seed),
+# compiled for wasm32-wasip1 with the runtime's LIMEN_WASM mode, to
+# _build/wasm/limen.wasm. It runs through the WASI shim in dev/wasm/wasi.mjs (node: dev/wasm/run.mjs).
 #   sh dev/wasm/build.sh          build, and print the size raw and gzipped
 #   sh dev/wasm/build.sh --probe  exit 0 when the toolchain is here, 1 if not
 #
@@ -51,9 +51,9 @@ if ! probe; then
   exit 1
 fi
 
-dune build ./bin/main.exe
+sh bootstrap/build.sh
 mkdir -p _build/wasm
-_build/default/bin/main.exe build selfhost/limen.lmn --emit-c -o _build/wasm/limen > /dev/null
+LIMEN_STAMP=off LIMEN_CACHE=off _build/limen build selfhost/limen.lmn --emit-c -o _build/wasm/limen > /dev/null
 # The flags: the native build's (-fwrapv -ffp-contract=off), wasm
 # exception handling for the runtime's setjmp/longjmp panics, WASI's
 # emulated signal, process clocks and getpid (the hash seed's fallback

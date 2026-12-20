@@ -24,9 +24,9 @@ if [ ! -f "$wasm" ]; then
   exit 1
 fi
 if [ -z "$LIMEN_TSC" ]; then
-  dune build ./bin/main.exe
+  sh bootstrap/build.sh
   mkdir -p _build/wasm
-  _build/default/bin/main.exe build selfhost/limen.lmn -o _build/wasm/limen-native > /dev/null
+  _build/limen build selfhost/limen.lmn -o _build/wasm/limen-native > /dev/null
   LIMEN_TSC=$root/_build/wasm/limen-native
 fi
 mkdir -p _build

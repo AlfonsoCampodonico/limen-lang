@@ -923,5 +923,5 @@ compiler, and then in not handing it a C compiler at all for debug builds.
 ## Before any change
 
 `dune build`, `dune exec ./test/test_limen.exe`, `sh selfhost/check.sh` and
-`sh selfhost/bootstrap.sh` must pass, and every change goes into both
+`sh bootstrap/build.sh` must pass, and every change goes into both
 compilers (`src/` and `selfhost/`).
