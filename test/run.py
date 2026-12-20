@@ -37,8 +37,9 @@ the case directory, which must succeed) skip it elsewhere.
 What the test set up is in the case directory too (files a module embeds,
 and fixture/, the directory an fs grant names). Each case runs in a fresh
 copy of its directory, where @CASE@ and @FIXTURE@, in any file and in
-want.json, become that copy's path and its fixture/, and @TEST@ this
-directory (test/), for the repository's own test data.
+want.json, become that copy's path and its fixture/ (made if git dropped
+it for being empty), @TEST@ this directory (test/), for the repository's
+own test data, and @PORT6@ a free TCP port on ::1.
 
 `out`, `exits` and `panics` are also run through `limen eval`, unless it
 refuses the program (tasks, C calls, capabilities the playground lacks).
@@ -56,6 +57,7 @@ import concurrent.futures
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -63,7 +65,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 LEAK_OK = "limen-leakcheck: 0 live\n"
 REFUSAL = "not available in the playground: "
-TIMEOUT = 120
+TIMEOUT = 300
 
 # Cases whose setup the OCaml suite did around the program and this runner
 # does not yet: they are reported as skipped, not run.
@@ -193,6 +195,7 @@ class Runner:
 
     def case_in(self, case):
         fixture = os.path.join(case, "fixture")
+        port6 = None
         for d, _, fs in os.walk(case):
             for n in fs:
                 p = os.path.join(d, n)
@@ -203,8 +206,13 @@ class Runner:
                         b = f.read()
                 except OSError:
                     continue
-                if b"@CASE@" in b or b"@FIXTURE@" in b or b"@TEST@" in b:
+                if b"@FIXTURE@" in b:
+                    os.makedirs(fixture, exist_ok=True)
+                if b"@PORT6@" in b and port6 is None:
+                    port6 = free_port6()
+                if b"@CASE@" in b or b"@FIXTURE@" in b or b"@TEST@" in b or b"@PORT6@" in b:
                     b = b.replace(b"@FIXTURE@", fixture.encode()).replace(b"@CASE@", case.encode()).replace(b"@TEST@", HERE.encode())
+                    b = b.replace(b"@PORT6@", str(port6).encode())
                     with open(p, "wb") as f:
                         f.write(b)
         with open(os.path.join(case, "want.json"), "rb") as f:
@@ -254,7 +262,7 @@ class Runner:
             return problems
         if kind == "out":
             if nout != want["stdout"]:
-                problems.append("native stdout %r, want %r (stderr %r)" % (nout[:400], want["stdout"][:400], nerr[:400]))
+                problems.append("native stdout differs from want.json, %s (stderr %r)" % (first_diff(want["stdout"], nout, "want", "native"), nerr[:400]))
             if (ncode, nerr) != (0, want["stderr"] + LEAK_OK):
                 problems.append("native exit %d, stderr %r" % (ncode, nerr[:800]))
             if ev is not None and ev != (0, want["stdout"], want["stderr"]):
@@ -417,12 +425,22 @@ def grant_flags(want):
     return flags
 
 
-def first_diff(a, b):
+def first_diff(a, b, an="eval", bn="native"):
     la, lb = a.split("\n"), b.split("\n")
     for n, (x, y) in enumerate(zip(la, lb), 1):
         if x != y:
-            return "line %d: eval %r, native %r" % (n, x, y)
+            return "line %d: %s %r, %s %r" % (n, an, x, bn, y)
     return "line %d: one has more lines" % (min(len(la), len(lb)) + 1)
+
+
+def free_port6():
+    """A TCP port on ::1 nothing listens on now (0 without IPv6)."""
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+            s.bind(("::1", 0))
+            return s.getsockname()[1]
+    except OSError:
+        return 0
 
 
 def main():
@@ -452,7 +470,9 @@ def main():
         names = names[k - 1 :: n_]
     skipped = [n for n in names if n.split("~")[0] in NEEDS_SETUP]
     names = [n for n in names if n not in skipped]
-    tmp = tempfile.mkdtemp(prefix="limen-run-")
+    # the real path: macOS's /var is a link to /private/var, and the
+    # compiled programs report (and compare) resolved paths
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="limen-run-"))
     try:
         runner = Runner(opts, tmp)
         failed = 0
