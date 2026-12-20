@@ -1,0 +1,7 @@
+pub fn count() -> Int {
+    3
+}
+
+pub fn pick[T](xs: List[T], i: Int) -> T {
+    xs[i]
+}
