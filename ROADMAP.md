@@ -387,9 +387,10 @@ kubeconfig.
   `interp.ml` goes (done: `test --coverage` runs native, the test binary
   marking each statement that starts and listing them at exit;
   `interp.ml` and `--interp` are gone, `--interp` now an error that says
-  what to use, and the tests compare `eval` with native builds); the language server stays in OCaml past 1.0, since it is
-  long-running and latency-bound and the self-hosted checker is about
-  4 times slower (0.44 s against 0.10 s on the compiler itself). When
+  what to use, and the tests compare `eval` with native builds); the language server was to stay in OCaml past 1.0,
+  since it is long-running and latency-bound and the self-hosted checker
+  is about 4 times slower (0.44 s against 0.10 s on the compiler itself),
+  but it moved too (below). When
   those have moved, the Limen binary becomes `limen` and the OCaml one
   only the language server (done: `run`, `test`, `new`, `spec` and
   `explain` moved, `run` becoming the program with `Exec.replace`; a
@@ -400,7 +401,13 @@ kubeconfig.
   `limen` builds from a C seed (`bootstrap/`), the tests run against it
   alone, and `src/` keeps only the standard library, the runtime and the
   design; `bin/limen-lsp` is a script that runs `limen lsp`, for one
-  release.
+  release. The program tests the export left out run again without
+  OCaml: the seven that needed something set up around them (links out
+  of the fixture, a file's time, a TLS server that asks for a client
+  certificate or cuts its connections) through want.json's `setup` and
+  `server`, and the checks the old suite made itself (the YAML and TOML
+  test suites, a 1 MB YAML document, gzip and zlib output read back by
+  the system's tools) as cases of test/run and test/cli.
 - A playground and short videos beside the book. The playground is done
   (shipped early, in 0.8.1, at book.limen-lang.org/play): the self-hosted compiler builds to WebAssembly
   (`dev/wasm/build.sh`, about 1.6 MB gzipped) and runs in node and in a
@@ -568,14 +575,15 @@ of it breaks code, so it can land in a 1.x.
   language, and the ownership pass decides what that costs), and copies
   that could be borrows, which only the ownership pass sees, in IR
   temporaries that have no place in the source to report. The language
-  server (OCaml) has no linter of its own: it runs `limen lint --json` on
+  server has no linter of its own: it runs `limen lint --json` on
   a file as it is saved, after the checker's diagnostics are out, and
   publishes the lints with them, their fixes as quick fixes. An edit
   withdraws a file's lints until it is saved again.
 - Incremental checking. `check`, `build` and the language server keep
   what they checked for each module, keyed by its source and the
   interfaces of what it uses, and check again only what changed. It
-  matters most for the language server, which stays in OCaml past 1.0.
+  matters most for the language server, which now runs the self-hosted
+  checker, about 4 times slower than the OCaml one was.
   Done, the first step: with `LIMEN_PHASES=1` both compilers say how long
   each phase of a command took (SPEC.md section 17); the times are not
   written down here yet. Done, the second: a front-end stamp on disk

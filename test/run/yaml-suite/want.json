@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "yaml-suite.lmn",
+  "grants": ["fs=@TEST@/yaml-suite:ro"],
+  "args": [],
+  "stdout": "373 passed, 2 failed, 27 skipped\n",
+  "stderr": "",
+  "exit": 0
+}

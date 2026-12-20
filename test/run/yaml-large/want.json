@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "yaml-large.lmn",
+  "native_only": true,
+  "grants": [],
+  "args": ["1"],
+  "stdout": "scalar 1000002\nseq 100000 Some(Int(99999))\nmap 100000 Some(Int(7))\n",
+  "stderr": "",
+  "exit": 0
+}

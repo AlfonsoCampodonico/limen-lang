@@ -1,6 +1,7 @@
 {
   "kind": "out",
   "file": "fs-links.lmn",
+  "setup": "ln -sfn \"$PWD/fixture/jail/d\" fixture/jail/abs",
   "grants": ["fs=@FIXTURE@"],
   "args": [],
   "stdout": "Ok(\"public\") Ok(\"public\") Ok(\"public\") Err(Denied(\"fs: path resolves outside the granted directory\"))\nErr(Denied(\"fs: path resolves outside the granted directory\")) Err(Denied(\"fs: path resolves outside the granted directory\")) false Err(Denied(\"fs: not granted (run with --grant fs=DIR)\"))\nOk([\"x\"]) true Ok(\"public\") Ok(true)\nOk(()) true Ok(\"public\") Ok(())\nOk(()) Ok(()) Err(Denied(\"fs: path resolves outside the granted directory\")) Ok(()) Ok(())\nOk(\"public\") Ok(\"public\") Err(Denied(\"fs: path resolves outside the granted directory\"))\n",
