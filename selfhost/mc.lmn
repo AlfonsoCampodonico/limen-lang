@@ -71,6 +71,12 @@ struct Mc {
     glue: Map[Str, (types.Ty, Int)],
     glue_done: Map[Str, Bool],
     glue_able: Map[Str, Bool],
+    // the function's owned locals: each one's flag (does it still own its
+    // value?) by variable id, in a slot of its own, and the variables in
+    // the order their flags were made. Normal code clears a flag before
+    // it moves or drops the value, so only the landing pad acts on one.
+    flag_at: Map[Int, Int],
+    flagged: List[ir.Var],
 }
 
 fn rax() -> Int { 0 }
@@ -172,6 +178,8 @@ pub fn unit(ro: lower.Ro, files: List[diag.Source], fns: List[ir.Fn], exported: 
         glue: map(),
         glue_done: map(),
         glue_able: map(),
+        flag_at: map(),
+        flagged: [],
     }
     let mut natives: List[ir.Fn] = []
     for f in fns {
@@ -990,11 +998,17 @@ fn stmts(mut self: Mc, ss: List[ir.Stmt]) {
 
 fn stmt(mut self: Mc, s: ir.Stmt) {
     match s {
-        Let(v, r) | Init(v, r) => self.assign(v, r),
+        Let(v, r) | Init(v, r) => {
+            self.release_moved(ir.consumed(r))
+            self.assign(v, r)
+            self.set_owned(v, true)
+        },
         Decl(v) => {
             let _ = self.bind_var(v)
+            self.set_owned(v, false)
         },
         Set(v, r, release) => {
+            self.release_moved(ir.consumed(r))
             let tmp = self.slot(v.ty)
             self.rhs_to(r, v.ty, rbp(), tmp)
             if release {
@@ -1003,8 +1017,10 @@ fn stmt(mut self: Mc, s: ir.Stmt) {
             let (b, o) = self.place_of(v, r10())
             let n_ = self.size_of(v.ty)
             self.copy(b, o, rbp(), tmp, n_)
+            self.set_owned(v, true)
         },
         Mutate(v, steps, m) => {
+            self.release_moved(ir.mut_atoms(m))
             if self.native_push(v, steps, m) {
                 return
             }
@@ -1055,8 +1071,14 @@ fn stmt(mut self: Mc, s: ir.Stmt) {
             let at = x64.jmp(mut self.o.text)
             x64.bind(mut self.o.text, at, self.loops[self.loops.len() - 1].top)
         },
-        Return(a) => self.ret(a),
-        Drop(v) => self.drop_var(v),
+        Return(a) => {
+            self.release_moved([a])
+            self.ret(a)
+        },
+        Drop(v) => {
+            self.set_owned(v, false)
+            self.drop_var(v)
+        },
         Line(_) => {},
         // fallbacks only (needs_c)
         Guard(..) | GuardEnd(_) | Scope(..) => panic("mc: a boundary in a native function"),
@@ -1111,6 +1133,8 @@ fn function(mut self: Mc, f: ir.Fn, global: Bool) {
     self.slots = map()
     self.used = 0
     self.loops = []
+    self.flag_at = map()
+    self.flagged = []
     self.fret = f.ret
     let start = self.o.text.len()
     x64.prologue(mut self.o.text, 0)
@@ -1169,13 +1193,146 @@ fn function(mut self: Mc, f: ir.Fn, global: Bool) {
             },
         }
     }
+    // every flag starts cleared (the code that does it comes last, once
+    // the flags are known), then the parameters the function owns are
+    // set (`mut` ones, and those it only borrows, the caller owns)
+    let to_init = x64.jmp(mut self.o.text)
+    let resume = self.o.text.len()
+    for v in f.params {
+        self.set_owned(v, !f.borrowed.contains(v.id))
+    }
     self.checkpoint()
     self.stmts(f.body)
     x64.ud2(mut self.o.text)
-    // the frame's size, now known, into the prologue's `sub rsp`
-    x64.patch32(mut self.o.text, start + 7, round(self.used, 16))
+    x64.bind(mut self.o.text, to_init, self.o.text.len())
+    let flags = self.flagged
+    for v in flags {
+        self.set_flag(v, false)
+    }
+    let back = x64.jmp(mut self.o.text)
+    x64.bind(mut self.o.text, back, resume)
+    let mut lsda = -1
+    let mut frame_at: List[Int] = [start + 7]
+    if !flags.is_empty() {
+        let body_end = self.o.text.len()
+        frame_at.push(self.landing_pad(flags))
+        lsda = self.lsda(resume - start, body_end - resume, body_end - start)
+    }
+    // the frame's size, now known, into the prologue's `sub rsp` (and the
+    // landing pad's)
+    for at in frame_at {
+        x64.patch32(mut self.o.text, at, round(self.used, 16))
+    }
     let _ = obj.define(mut self.o, f.fname, obj.text(), start, self.o.text.len() - start, global, true)
-    self.o.codes.push(obj.Code { start, len: self.o.text.len() - start })
+    self.o.codes.push(obj.Code { start, len: self.o.text.len() - start, lsda })
+}
+
+// ---------- owned locals: landing pads drop them after a panic ----------
+
+// Whether a local owns memory that unwinding must drop, as in cgen
+// (owns_memory): a value that is not a scalar and not a group (whose
+// tasks may still run; the boundary waits for them), and not a `mut`
+// parameter, which the caller's place owns.
+fn owns(v: ir.Var) -> Bool {
+    if v.by_ref {
+        return false
+    }
+    match v.ty {
+        TInt | TFloat | TFloat32 | TBool | TUnit | TFixed(_, _) | TSimd(_, _) | TGroup(_) => false,
+        _ => true,
+    }
+}
+
+fn set_flag(mut self: Mc, v: ir.Var, on: Bool) {
+    let at = match self.flag_at.get(v.id) {
+        Some(at) => at,
+        None => {
+            let at = self.slot(TBool)
+            self.flag_at[v.id] = at
+            self.flagged.push(v)
+            at
+        },
+    }
+    x64.mov_imm(mut self.o.text, rax(), if on { 1 } else { 0 })
+    x64.store_n(mut self.o.text, rbp(), at, rax(), 1)
+}
+
+fn set_owned(mut self: Mc, v: ir.Var, on: Bool) {
+    if owns(v) {
+        self.set_flag(v, on)
+    }
+}
+
+// Clear the flags of the variables an rhs moves out of, before it runs:
+// what it is passed is the callee's to drop.
+fn release_moved(mut self: Mc, xs: List[ir.Atom]) {
+    for x in xs {
+        match x {
+            V(v) => self.set_owned(v, false),
+            _ => {},
+        }
+    }
+}
+
+// The landing pad: unwinding enters it with the exception in rax and rsp
+// wherever the call left it. Drop each local whose flag is still set,
+// then go on unwinding. Returns the place of the frame size in its
+// `sub rsp`.
+fn landing_pad(mut self: Mc, flags: List[ir.Var]) -> Int {
+    x64.mov(mut self.o.text, rsp(), rbp())
+    let frame_at = x64.sub_rsp32(mut self.o.text)
+    let exc = self.slot(TInt)
+    x64.store(mut self.o.text, rbp(), exc, rax())
+    for v in flags {
+        let at = self.flag_at[v.id]
+        x64.load_n(mut self.o.text, rax(), rbp(), at, 1, false)
+        x64.test(mut self.o.text, rax())
+        let skip = x64.jcc(mut self.o.text, x64.cc_e())
+        self.set_flag(v, false)
+        self.drop_var(v)
+        x64.bind(mut self.o.text, skip, self.o.text.len())
+    }
+    x64.load(mut self.o.text, rdi(), rbp(), exc)
+    self.emit_call("_Unwind_Resume")
+    x64.ud2(mut self.o.text)
+    frame_at
+}
+
+// The language-specific data of a function whose calls in the
+// `len` bytes from `from` (offsets from its start) land at `pad`, for
+// __gcc_personality_v0: no landing pad base or type table, one call-site
+// entry (uleb128 fields) with no action, a cleanup. Returns its place in
+// .gcc_except_table.
+fn lsda(mut self: Mc, from: Int, len: Int, pad: Int) -> Int {
+    if self.o.pers < 0 {
+        obj.align(mut self.o.data, 8)
+        self.o.pers = self.o.data.len()
+        let s = obj.sym(mut self.o, "__gcc_personality_v0")
+        obj.reloc(mut self.o, obj.data(), self.o.pers, s, obj.abs64(), 0)
+        x64.u64(mut self.o.data, 0)
+    }
+    obj.align(mut self.o.except, 4)
+    let at = self.o.except.len()
+    let mut site = bytes([])
+    uleb(mut site, from)
+    uleb(mut site, len)
+    uleb(mut site, pad)
+    uleb(mut site, 0)
+    self.o.except.push(255)
+    self.o.except.push(255)
+    self.o.except.push(1)
+    uleb(mut self.o.except, site.len())
+    self.o.except.push_all(site)
+    at
+}
+
+fn uleb(mut b: Bytes, x: Int) {
+    let mut v = x
+    while v >= 128 {
+        b.push((v & 127) | 128)
+        v = v >> 7
+    }
+    b.push(v)
 }
 
 // ---------- drop and dup glue ----------
@@ -1387,7 +1544,7 @@ fn glue_fn(mut self: Mc, name: Str, t: types.Ty, drop: Bool) {
     }
     x64.epilogue(mut self.o.text)
     let _ = obj.define(mut self.o, name, obj.text(), start, self.o.text.len() - start, false, true)
-    self.o.codes.push(obj.Code { start, len: self.o.text.len() - start })
+    self.o.codes.push(obj.code(start, self.o.text.len() - start))
 }
 
 // A list's kids function (w_set_kids): drops each of its items.
@@ -1424,7 +1581,7 @@ fn kids_fn(mut self: Mc, name: Str, t: types.Ty) {
     }
     x64.epilogue(mut self.o.text)
     let _ = obj.define(mut self.o, name, obj.text(), start, self.o.text.len() - start, false, true)
-    self.o.codes.push(obj.Code { start, len: self.o.text.len() - start })
+    self.o.codes.push(obj.code(start, self.o.text.len() - start))
 }
 
 // A list literal, as L_new and its pushes make it: the list object
@@ -1477,7 +1634,7 @@ fn begin_fn(mut self: Mc, frame: Int) -> Int {
 fn end_fn(mut self: Mc, name: Str, start: Int) {
     x64.epilogue(mut self.o.text)
     let _ = obj.define(mut self.o, name, obj.text(), start, self.o.text.len() - start, false, true)
-    self.o.codes.push(obj.Code { start, len: self.o.text.len() - start })
+    self.o.codes.push(obj.code(start, self.o.text.len() - start))
 }
 
 fn elem_of(t: types.Ty) -> types.Ty {

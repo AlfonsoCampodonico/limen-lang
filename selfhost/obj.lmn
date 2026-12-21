@@ -46,10 +46,17 @@ pub struct Reloc {
 }
 
 // A function's code: where it starts in `text` and how long it is, for
-// its unwind table entry.
+// its unwind table entry, and where its language-specific data (the
+// landing pads, for the personality routine) starts in `except`, or -1
+// when it has none.
 pub struct Code {
     pub start: Int,
     pub len: Int,
+    pub lsda: Int,
+}
+
+pub fn code(start: Int, len: Int) -> Code {
+    Code { start, len, lsda: -1 }
 }
 
 pub struct Obj {
@@ -59,12 +66,17 @@ pub struct Obj {
     pub syms: List[Sym],
     pub relocs: List[Reloc],
     pub codes: List[Code],
+    // the codes' language-specific data (.gcc_except_table)
+    pub except: Bytes,
+    // where in `data` the address of the personality routine is, for the
+    // unwind tables of codes with landing pads; -1 when none has any
+    pub pers: Int,
     // a symbol's index by its name
     pub by_name: Map[Str, Int],
 }
 
 pub fn new() -> Obj {
-    Obj { text: bytes([]), rodata: bytes([]), data: bytes([]), syms: [], relocs: [], codes: [], by_name: map() }
+    Obj { text: bytes([]), rodata: bytes([]), data: bytes([]), syms: [], relocs: [], codes: [], except: bytes([]), pers: -1, by_name: map() }
 }
 
 // The index of the symbol `name`, added as undefined if it is new.
