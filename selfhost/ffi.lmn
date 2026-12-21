@@ -283,7 +283,7 @@ fn last_part(n: Str) -> Str {
 // the order src/ffi.ml finds them. `structs` are the program's structs by
 // (qualified) name.
 pub fn of_decl(d: ast.FnDecl, structs: Map[Str, ast.StructDecl]) -> Result[CSig, List[(ast.Span, Str)]] {
-    let f = d.foreign ?? ast.Foreign { lib: "", sym: "", variadic: None, trusted: false, blocking: false }
+    let f = d.foreign ?? ast.Foreign { lib: "", sym: "", variadic: None, trusted: false, blocking: false, block: [] }
     let mut errs: List[(ast.Span, Str)] = []
     // the boundary type a written type names, if it is a plain one
     let base = |errs: List[(ast.Span, Str)], te: ast.TyExpr| match te.desc {

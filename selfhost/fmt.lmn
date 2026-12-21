@@ -1601,6 +1601,20 @@ fn deprecated_of(it: ast.Item) -> Option[(Str, ast.Span)] {
 
 // The spans of an item's attributes, in the order they are written.
 fn attr_spans(it: ast.Item) -> List[ast.Span] {
+    let plat = match it {
+        IFn(d) => d.plat,
+        IStruct(s) => s.plat,
+        IEnum(e) => e.plat,
+        IIface(i) => i.plat,
+        IType(a) => a.plat,
+    }
+    match plat {
+        Some((_, sps)) if !sps.is_empty() => (sps + own_attr_spans(it)).sort_by(|s| s.lo),
+        _ => own_attr_spans(it),
+    }
+}
+
+fn own_attr_spans(it: ast.Item) -> List[ast.Span] {
     match it {
         IFn(d) => [d.deprecated.map(|x| x.1), d.convert.map(|x| x.1)].flat_map(|o| o.map(|s| [s]) ?? []).sort_by(|s| s.lo),
         IStruct(s) => [s.deprecated.map(|x| x.1), s.derive.map(|x| x.1)].flat_map(|o| o.map(|s| [s]) ?? []).sort_by(|s| s.lo),
@@ -1727,6 +1741,21 @@ fn foreign_lib(it: ast.Item) -> Option[Str] {
     }
 }
 
+// The `@os` and `@arch` on a foreign declaration's block, as written.
+fn block_attrs(it: ast.Item) -> List[ast.Span] {
+    match it {
+        IFn(d) => d.foreign.map(|f| f.block) ?? [],
+        IStruct(s) => s.foreign.map(|f| f.block) ?? [],
+        _ => [],
+    }
+}
+
+// A foreign block's key: its library and where its attributes are, so
+// declarations of one block stay in it.
+fn block_key(it: ast.Item) -> Option[Str] {
+    foreign_lib(it).map(|l| l + block_attrs(it).map(|s| " {s.lo}").join(""))
+}
+
 fn is_alias(it: ast.Item) -> Bool {
     match it {
         IType(_) => true,
@@ -1812,20 +1841,28 @@ pub fn format(file: Str, src: Str) -> Result[Str, Str] {
         g = g + 1
         match foreign_lib(it) {
             Some(lib) => {
+                let key = block_key(it)
                 let mut k = j + 1
-                while k < items.len() && foreign_lib(items[k]) == Some(lib) {
+                while k < items.len() && block_key(items[k]) == key {
                     k = k + 1
                 }
                 let ds = items.skip(j).take(k - j)
                 j = k
                 last_alias = false
-                let kw_lo = c.foreign_open(c.item_line(it, decl_lo(it)))
+                let battrs = block_attrs(it)
+                let kw_lo = if battrs.is_empty() { c.foreign_open(c.item_line(it, decl_lo(it))) } else { line_begin(c.bs, battrs[0].lo) }
                 if gi > 0 {
                     c.blank()
                 }
                 let after = c.leading(0, prev, kw_lo)
                 if after >= 0 && !c.texts.is_empty() && c.blank_between(after, kw_lo) {
                     c.blank()
+                }
+                // the block's `@os` and `@arch`, each on its line above it
+                for a in battrs {
+                    c.new_line(0)
+                    c.add(c.slice(a))
+                    c.trailing(a.hi)
                 }
                 prev = c.foreign_block(lib, ds)
             },

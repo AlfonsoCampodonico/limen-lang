@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "platform-build.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "true\n1\ntrue\ntrue\n",
+  "stderr": "",
+  "exit": 0
+}

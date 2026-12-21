@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "platform-word.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0128",
+  "says": "not a system `@os` knows"
+}

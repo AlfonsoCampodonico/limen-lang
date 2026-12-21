@@ -1,0 +1,100 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "built as linux on x86_64",
+      "run": [
+        "limen",
+        "run",
+        "plat.lmn"
+      ],
+      "env": {
+        "LIMEN_PLATFORM": "linux/x86_64"
+      },
+      "exit": 0,
+      "stdout": "linux code\n4096\n3\nx86_64\n"
+    },
+    {
+      "name": "built as macos on arm64: the linux code is left out",
+      "run": [
+        "limen",
+        "run",
+        "plat.lmn"
+      ],
+      "env": {
+        "LIMEN_PLATFORM": "macos/arm64"
+      },
+      "exit": 0,
+      "stdout": "mac code\n16384\nmac code\narm64\n"
+    },
+    {
+      "name": "eval builds the same way",
+      "run": [
+        "limen",
+        "eval",
+        "plat.lmn"
+      ],
+      "env": {
+        "LIMEN_PLATFORM": "macos/x86_64"
+      },
+      "exit": 0,
+      "stdout": "mac code\n16384\nmac code\nx86_64\n"
+    },
+    {
+      "name": "a test for another platform is skipped",
+      "run": [
+        "limen",
+        "test",
+        "plat.lmn"
+      ],
+      "env": {
+        "LIMEN_PLATFORM": "linux/arm64"
+      },
+      "exit": 0,
+      "stdout_has": [
+        "skip  mac only (for macos)",
+        "1 test, 0 failed, 1 skipped"
+      ]
+    },
+    {
+      "name": "and run on its own",
+      "run": [
+        "limen",
+        "test",
+        "plat.lmn"
+      ],
+      "env": {
+        "LIMEN_PLATFORM": "macos/arm64"
+      },
+      "exit": 0,
+      "stdout_has": [
+        "ok    mac only",
+        "2 tests, 0 failed"
+      ]
+    },
+    {
+      "name": "caps says which platforms",
+      "run": [
+        "limen",
+        "caps",
+        "plat.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "pure (linux only)",
+        "pure (macos only)",
+        "Epoll::wait  pure (linux only)"
+      ]
+    },
+    {
+      "name": "fmt keeps the attributes",
+      "run": [
+        "limen",
+        "fmt",
+        "--check",
+        "plat.lmn"
+      ],
+      "exit": 0
+    }
+  ]
+}

@@ -218,7 +218,7 @@ pub fn own_items(items: List[ast.Item]) -> Map[Str, ast.Item] {
             // and those of an interface method's contracts (loader.vias),
             // functions that do not exist yet: each stands for itself
             if let IIface(f) = i {
-                let stub = |name: Str| IFn(ast.FnDecl { name, span: f.span, generics: [], params: [], ret: None, body: ast.Block { stmts: [], tail: None, span: f.span }, test: None, bench: false, virtual: false, table: None, forall: [], contracts: [], public: f.public, bounds: [], foreign: None, deprecated: None, convert: None })
+                let stub = |name: Str| IFn(ast.FnDecl { name, span: f.span, generics: [], params: [], ret: None, body: ast.Block { stmts: [], tail: None, span: f.span }, test: None, bench: false, virtual: false, table: None, forall: [], contracts: [], public: f.public, bounds: [], foreign: None, deprecated: None, plat: None, convert: None })
                 for c in f.contracts {
                     let via = f.name + "$" + c.0 + "$via"
                     own[via] = stub(via)
@@ -957,6 +957,12 @@ fn field(mut st: State, cx: Context, locals: List[Str], e: ast.Expr, r: ast.Expr
                     },
                 },
             }
+        },
+        // `platform.os` and `platform.arch` (SPEC 4, Platforms): what the
+        // program is built for, a call of the prelude's `$platform_os`
+        EVar("platform") if (name == "os" || name == "arch") && !locals.contains("platform") => {
+            let f = st.node(EVar("$platform_" + name), r.span)
+            set(e, ECall(f, []))
         },
         EVar(en) if own_enum(cx, locals, en) => set(e, EField({ r with desc: EVar(qual(cx.module, en)) }, name, nsp)),
         _ => {

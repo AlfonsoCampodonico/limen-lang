@@ -15,6 +15,7 @@ use env
 use exhaust
 use ffi
 use phases
+use platforms
 use prelude
 use regex
 use release
@@ -65,6 +66,8 @@ pub struct FnInfo {
     // them on to a function that is pure if they are: it is pure when the
     // functions it is given are
     pub pure_if: List[Str],
+    // the platforms it is for, "" for every one ("linux", "macos on arm64")
+    pub platforms: Str,
 }
 
 // A function and its signature.
@@ -259,6 +262,8 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
     let methods_file = prelude_file + 1
     let files = files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }]
     let (pre, next_id) = prelude.items(prelude_file, methods, methods_file, next_id)
+    // a method is for its type's platforms, unless it says (SPEC 4, Platforms)
+    let items = platforms.inherit(items)
     let mut cx = env.empty_cx(files, prelude_file, methods_file, forwarders, outside)
     let builtin_items = pre.filter(|i| item_file(i) == methods_file)
     for tn in ["Int", "Float", "Bool", "Str", "Bytes", "List", "Map", "Option", "Result", "IoError", "Iter"] {
@@ -271,17 +276,23 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
             IFn(d) => deprecate(mut cx, d.name, d.deprecated),
             IStruct(s) => {
                 deprecate(mut cx, s.name, s.deprecated)
+                platformed(mut cx, s.name, s.plat)
                 for f in s.fields {
                     deprecate(mut cx, s.name + "." + f.name, f.deprecated)
                 }
             },
             IEnum(e) => {
                 deprecate(mut cx, e.name, e.deprecated)
+                platformed(mut cx, e.name, e.plat)
                 for v in e.variants {
                     deprecate(mut cx, e.name + "." + v.name, v.deprecated)
+                    platformed(mut cx, e.name + "." + v.name, e.plat)
                 }
             },
-            IIface(f) => deprecate(mut cx, f.name, f.deprecated),
+            IIface(f) => {
+                deprecate(mut cx, f.name, f.deprecated)
+                platformed(mut cx, f.name, f.plat)
+            },
             IType(_) => {},
         }
     }
@@ -816,7 +827,10 @@ fn fn_info(cx: env.Cx, st: env.State, f: Fn, pure_if: List[Str], libs: List[Str]
         Some(p) => [(h.0, p)],
         None => [],
     })
-    FnInfo { name: f.decl.name, span: f.decl.span, caps: held.map(|h| h.0), via, callbacks, callbacks_via, shares, libs, pure_if }
+    FnInfo { name: f.decl.name, span: f.decl.span, caps: held.map(|h| h.0), via, callbacks, callbacks_via, shares, libs, pure_if, platforms: match f.decl.plat {
+        Some((p, _)) if !ast.plat_is_any(p) => ast.plat_text(p),
+        _ => "",
+    } }
 }
 
 // 2d. `@derive` (SPEC 4): `eq`, `ord` and `hash` are promises about the
@@ -958,6 +972,17 @@ fn authority(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
     st.subst = st.subst.with_authority(names, fields)
 }
 
+// The platforms item `i` is for (SPEC 4, Platforms).
+fn item_plat(i: ast.Item) -> ast.Plat {
+    ast.plat_of(match i {
+        IFn(d) => d.plat,
+        IStruct(x) => x.plat,
+        IEnum(x) => x.plat,
+        IIface(x) => x.plat,
+        IType(x) => x.plat,
+    })
+}
+
 fn item_file(i: ast.Item) -> Int {
     match i {
         IFn(d) => d.span.file,
@@ -1068,6 +1093,15 @@ fn check_field_numbers(cx: env.Cx, mut st: env.State, variant: Bool, names: List
 }
 
 // `key` is deprecated with `d`'s message, declared in `d`'s file.
+fn platformed(mut cx: env.Cx, key: Str, p: Option[(ast.Plat, List[ast.Span])]) {
+    match p {
+        Some((plat, _)) => {
+            cx.plats[key] = [plat]
+        },
+        None => {},
+    }
+}
+
 fn deprecate(mut cx: env.Cx, key: Str, d: Option[(Str, ast.Span)]) {
     match d {
         Some((msg, at)) => {
@@ -1183,6 +1217,7 @@ fn take_pending(mut st: env.State, mut ds: Decls, bounds: List[env.Bounds]) {
 // interface methods, whose signatures can name those types
 fn type_bounds(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[ast.Item]) {
     for i in items {
+        st.plat = item_plat(i)
         let (name, gen, bounds) = match i {
             IStruct(s) if registered_struct(cx, s) && !s.bounds.is_empty() => (s.name, s.generics, s.bounds),
             IEnum(e) if registered_enum(cx, e) && !e.bounds.is_empty() => (e.name, e.generics, e.bounds),
@@ -1196,11 +1231,13 @@ fn type_bounds(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[ast
         }
         take_pending(mut st, mut ds, bs)
     }
+    st.plat = ast.plat_any()
 }
 
 // 1c. the methods of interfaces
 fn iface_methods(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[ast.Item]) {
     for i in items {
+        st.plat = item_plat(i)
         let f = match i {
             IIface(f) => f,
             _ => {
@@ -1240,12 +1277,14 @@ fn iface_methods(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[a
         })
         take_pending(mut st, mut ds, [])
     }
+    st.plat = ast.plat_any()
 }
 
 // 2. field and payload types; an alias's body, which every use already has
 // in its place, only to report a type that does not exist
 fn fields_and_variants(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[ast.Item]) {
     for i in items {
+        st.plat = item_plat(i)
         match i {
             IType(a) => {
                 st.kinds = map()
@@ -1354,6 +1393,7 @@ fn fields_and_variants(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: 
             _ => {},
         }
     }
+    st.plat = ast.plat_any()
 }
 
 fn own_bounds(cx: env.Cx, n: Str) -> List[env.Bounds] {
@@ -1593,8 +1633,11 @@ fn merge_bounds(a: List[env.Bounds], b: List[env.Bounds]) -> List[env.Bounds] {
 // checked whole)
 fn signatures(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[ast.Item]) -> List[Fn] {
     st.stored = []
+    // the platforms of each declaration of a function's name so far
+    let mut plat_decls: Map[Str, List[ast.Plat]] = map()
     let mut sigs: List[Fn] = []
     for i in items {
+        st.plat = item_plat(i)
         let d = match i {
             IFn(d) => d,
             _ => {
@@ -1687,14 +1730,30 @@ fn signatures(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[ast.
             cx.method_owner[d.name] = (d.public, d.span.file)
         }
         if cx.fns.contains(d.name) {
-            if !builtin_clash {
-                st.report(diag.error("E0106", d.span, "function `{d.name}` is defined more than once"))
+            let mine = ast.plat_of(d.plat)
+            let others = plat_decls.get(d.name) ?? [ast.plat_any()]
+            if d.plat.is_some() && others.all(|o| ast.plat_apart(o, mine)) {
+                // one declaration per platform (SPEC 4, Platforms): the same
+                // signature, so a call is checked against either
+                if !st.same_sig(cx.fns[d.name], s) {
+                    st.report(diag.error("E0161", d.span, "`{env.short(d.name)}` for {ast.plat_text(mine)} has another signature than its declaration for {ast.plats_text(others)}").note("the declarations of one name for different platforms take the same parameters and give the same result"))
+                }
+                plat_decls[d.name] = others + [mine]
+                cx.plats[d.name] = others + [mine]
+            } else if !builtin_clash {
+                let d0 = diag.error("E0106", d.span, "function `{d.name}` is defined more than once")
+                st.report(if d.plat.is_some() || plat_decls.contains(d.name) { d0.note("one name can have a declaration per platform only when their `@os` and `@arch` do not overlap") } else { d0 })
             }
         } else {
             cx.fns[d.name] = s
+            plat_decls[d.name] = [ast.plat_of(d.plat)]
+            if d.plat.is_some() {
+                cx.plats[d.name] = [ast.plat_of(d.plat)]
+            }
         }
         sigs.push(Fn { decl: d, sig: s })
     }
+    st.plat = ast.plat_any()
     for k in cx.fns.keys() {
         match k.index_of("::") {
             Some(i) => {
@@ -2017,6 +2076,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
     st.eq_types = []
     st.uses_here = []
     st.cur_fn = d.name
+    st.plat = ast.plat_of(d.plat)
     // a `mut` one is the caller's place: the function runs callbacks, pure if or not
     st.cb_params = d.params.zip(s.params).flat_map(|x| match st.subst.repr(x.1) {
         TFn(..) if !x.0.mutable => [(x.0.name, x.0.span)],
@@ -2151,10 +2211,13 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
 }
 
 fn out_of_fn(mut st: env.State) {
-    st.cb_uses[st.cur_fn] = (st.cb_escaped, st.cb_passes.reverse())
-    st.fn_refs[st.cur_fn] = st.refs_here.reverse()
+    // a function declared once per platform: what any of its bodies does
+    let (esc0, passes0) = st.cb_uses.get(st.cur_fn) ?? (false, [])
+    st.cb_uses[st.cur_fn] = (esc0 || st.cb_escaped, passes0 + st.cb_passes.reverse())
+    st.fn_refs[st.cur_fn] = (st.fn_refs.get(st.cur_fn) ?? []) + st.refs_here.reverse()
     st.cb_params = []
     st.cur_fn = ""
+    st.plat = ast.plat_any()
     st.lanes_frozen = false
 }
 
@@ -2326,6 +2389,11 @@ pub fn rewrite_items(st: env.State, items: List[ast.Item]) -> List[ast.Item] {
     // only the rewrites are passed down: a copy of the whole State for
     // each expression of the tree costs more than the rebuilding
     let rw = st.rewrites
+    items.map(|i| rewritten_item(rw, i))
+}
+
+// `items` with the expressions `rw` names given new forms.
+pub fn rewrite_with(rw: Map[Int, ast.ExprDesc], items: List[ast.Item]) -> List[ast.Item] {
     items.map(|i| rewritten_item(rw, i))
 }
 
