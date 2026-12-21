@@ -60,6 +60,7 @@ new case is a new directory, written by hand like test/cli's.
 """
 
 import argparse
+import hashlib
 import concurrent.futures
 import json
 import os
@@ -81,13 +82,22 @@ PORT_LINE = re.compile(r"(?:^|[\s:])(\d{2,5})\s*$")
 
 
 def cc_wrapper(tmp, flags):
-    """A C compiler that adds [flags] to every command, given to limen as CC
-    (which is part of its build cache's key)."""
-    path = os.path.join(tmp, "cc-" + str(abs(hash(tuple(flags)))))
-    with open(path, "w") as f:
-        real = os.environ.get("CC", "cc")
-        f.write('#!/bin/sh\nexec %s "$@" %s\n' % (real, " ".join(flags)))
-    os.chmod(path, 0o755)
+    """A C compiler that adds [flags] to every command, given to limen as CC.
+    limen's build cache keys on CC's path, size and time, so the wrapper
+    lives at a path named by its text and keeps a fixed time: a later run
+    (CI restores the cache) finds what an earlier one built."""
+    real = os.environ.get("CC", "cc")
+    text = '#!/bin/sh\nexec %s "$@" %s\n' % (real, " ".join(flags))
+    d = os.path.join(tempfile.gettempdir(), "limen-test-cc")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "cc-" + hashlib.sha256(text.encode()).hexdigest()[:16])
+    if not os.path.exists(path):
+        part = "%s.%d" % (path, os.getpid())
+        with open(part, "w") as f:
+            f.write(text)
+        os.chmod(part, 0o755)
+        os.utime(part, (0, 0))
+        os.replace(part, path)
     return path
 
 
@@ -148,7 +158,9 @@ class Runner:
 
     def build(self, case, want, env, tag):
         exe = os.path.join(self.tmp, "%s.%s" % (os.path.basename(case), tag))
-        code, out, err = self.sh([self.limen, "build", want["file"], "-o", exe], case, env)
+        # a build from a cold cache, sanitized, beside other cases, can
+        # take longer than a program may run
+        code, out, err = self.sh([self.limen, "build", want["file"], "-o", exe], case, env, timeout=3 * TIMEOUT)
         if code != 0:
             return None, "build failed (exit %d): %s%s" % (code, out[:400], err[:800])
         return exe, None
@@ -158,7 +170,11 @@ class Runner:
         if problem:
             return None, problem
         argv = [exe] + grant_flags(want) + ["--"] + want.get("args", [])
-        renv = dict(with_env(env, want), LIMEN_LEAKCHECK="1", ASAN_OPTIONS="detect_leaks=0")
+        # No fake stacks for use-after-return: tasks run on stacks of their
+        # own that ASan is not told about, and on arm64 Linux the fake
+        # stacks made deep programs 60 times slower (deep-walks: 224 s,
+        # 3.7 s without).
+        renv = dict(with_env(env, want), LIMEN_LEAKCHECK="1", ASAN_OPTIONS="detect_leaks=0:detect_stack_use_after_return=0")
         if extra_env:
             renv.update(extra_env)
         if "stdin_cmd" in want:
