@@ -13,7 +13,9 @@ runs:
     - name: System packages (Linux)
       if: runner.os == 'Linux'
       shell: bash
-      run: sudo apt-get update && sudo apt-get install -y libssl-dev libsqlite3-dev pkg-config clang
+      # a third-party source the runner image lists (packages.microsoft.com)
+      # failing to update must not stop Ubuntu's own packages installing
+      run: (sudo apt-get update || true) && sudo apt-get install -y libssl-dev libsqlite3-dev pkg-config clang
 
     # The runners' kernels randomise mmap with 32 bits, which ASan and TSan
     # can't map around: every sanitized binary crashes at start without this.
