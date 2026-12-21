@@ -20,6 +20,8 @@ uses beside it, and want.json, what it must give:
   server  a shell command started in the case directory first and stopped
           after: the first line it prints that ends in a port (`33419`,
           `ACCEPT 127.0.0.1:33419`) gives @PORT@ in args and env
+  @FREE6@ in grants and args: a port free on ::1, for a program that
+          must name its port before it listens (a grant can't say 0)
 
 A `steps` case (test/cli/, written by hand, where test/run is exported) is
 a directory of files and a list of steps, each one of:
@@ -62,6 +64,7 @@ import concurrent.futures
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import queue
@@ -211,6 +214,13 @@ class Runner:
                         f.write(b)
         with open(os.path.join(case, "want.json"), "rb") as f:
             want = json.loads(f.read().decode("utf-8", "surrogateescape"))
+        if any("@FREE6@" in v for v in want.get("grants", []) + want.get("args", [])):
+            try:
+                port = free_port_v6()
+            except OSError as e:
+                return ["no free port on ::1: %s" % e]
+            want["grants"] = [g.replace("@FREE6@", port) for g in want.get("grants", [])]
+            want["args"] = [a.replace("@FREE6@", port) for a in want.get("args", [])]
         if "setup" in want:
             code, out, err = self.sh(["sh", "-c", want["setup"]], case, self.steps_env)
             if code != 0:
@@ -278,7 +288,10 @@ class Runner:
             return problems
         if kind == "out":
             if nout != want["stdout"]:
-                problems.append("native stdout %r, want %r (stderr %r)" % (nout[:400], want["stdout"][:400], nerr[:400]))
+                if len(nout) > 400 or len(want["stdout"]) > 400:
+                    problems.append("native stdout differs: %s (stderr %r)" % (first_line_diff(nout, want["stdout"]), nerr[:400]))
+                else:
+                    problems.append("native stdout %r, want %r (stderr %r)" % (nout, want["stdout"], nerr[:400]))
             if (ncode, nerr) != (0, want["stderr"] + LEAK_OK):
                 problems.append("native exit %d, stderr %r" % (ncode, nerr[:800]))
             if ev is not None and ev != (0, want["stdout"], want["stderr"]):
@@ -451,6 +464,13 @@ def server_port(server, timeout=30):
         m = PORT_LINE.search(line.rstrip("\n"))
         if m:
             return m.group(1), said
+
+
+def free_port_v6():
+    """A port nothing listens on at ::1 now (the kernel picks it)."""
+    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+        s.bind(("::1", 0))
+        return str(s.getsockname()[1])
 
 
 def with_env(env, want):
