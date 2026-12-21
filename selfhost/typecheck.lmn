@@ -17,6 +17,7 @@ use ffi
 use phases
 use prelude
 use regex
+use release
 use types
 use walk
 
@@ -1754,8 +1755,22 @@ fn check_self(cx: env.Cx, mut st: env.State, d: ast.FnDecl, ps: List[types.Ty]) 
                 Some(i) => d.name.slice(i + 1, d.name.len()),
                 None => d.name,
             }
+            // `Str::own$shout`: the main file's, named apart (rename.item)
+            let name = if name.starts_with("own$") { name.slice(4, name.len()) } else { name }
             let tn = builtins.type_name(st.subst.repr(t)) ?? ""
-            if builtins.names(t).contains(name) || cx.builtin_methods(tn).contains(name) {
+            let clash = builtins.names(t).contains(name) || cx.builtin_methods(tn).contains(name)
+            // every file is in the first edition, the only one there is
+            let edition = (release.editions().get(0) ?? ("2027", "1.0")).0
+            let newer = if clash { release.newer_method(release.added_methods(), tn, name, edition) } else { None }
+            match newer {
+                Some(r) => {
+                    // a release after the file's edition added the method:
+                    // the file's own is the one called here
+                    st.report(diag.warning("W0006", d.span, "`{tn}` now has a method `{name}`; this file's own `{name}` hides it").note("Limen {r} added `{tn}.{name}`; under a later edition the name is the built-in method's (E0106), so rename this one and its calls"))
+                },
+                None => {},
+            }
+            if clash && newer.is_none() {
                 st.report(diag.error("E0106", d.span, "`{st.show(t)}` already has a built-in method `{name}`"))
             } else if d.public {
                 st.report(diag.error("E0110", d.span, "a method on built-in type `{st.show(t)}` cannot be `pub`: it is private to the file that defines it").note("export a plain function instead, as in `pub fn shout(s: Str) -> Str`"))

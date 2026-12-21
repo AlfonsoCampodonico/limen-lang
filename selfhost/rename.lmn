@@ -28,6 +28,7 @@
 use ast
 use diag
 use embeds
+use release
 use walk
 
 // A module of the program: the main file (named "") or one it uses.
@@ -1618,6 +1619,10 @@ pub fn item(mut st: State, cx: Context, i: ast.Item) -> ast.Item {
                 qual(cx.module, d.name)
             } else if is_method(i) {
                 match params[0].ty.desc {
+                    // the main file's own method named like a built-in method
+                    // a later release added (W0006) needs a name of its own
+                    // beside the built-in one's `Str::shout`: `Str::own$shout`
+                    TyName(t, _) if cx.module.name == "" && release.added_methods().any(|m| m.0 == t && m.1 == d.name) => t + "::own$" + d.name,
                     TyName(t, _) if builtin_method_types().contains(t) => qual(cx.module, t + "::" + d.name),
                     TyName(t, _) => t + "::" + d.name,
                     // the checker reports the bad `self`

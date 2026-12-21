@@ -2230,10 +2230,16 @@ fn builtin_method(mut st: env.State, cx: env.Cx, t: types.Ty, name: Str, file: I
         },
     }
     let suffix = tn + "::" + name
-    let own = (cx.by_suffix.get(suffix) ?? []).find(|k| match cx.method_owner.get(k) {
+    let mine = |k: Str| match cx.method_owner.get(k) {
         Some((_, f)) => f == file,
         None => false,
-    })
+    }
+    // the main file's own method that hides a newer built-in one (W0006)
+    // is `Str::own$shout` (rename.item)
+    let own = match (cx.by_suffix.get(suffix) ?? []).find(mine) {
+        Some(k) => Some(k),
+        None => [tn + "::own$" + name].find(|k| cx.fns.contains(k) && mine(k)),
+    }
     let in_methods_file = match cx.method_owner.get(suffix) {
         Some((_, f)) => f == cx.methods_file,
         None => false,
