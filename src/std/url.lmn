@@ -285,7 +285,7 @@ pub fn resolve_str(base: Str, ref: Str) -> Result[Str, Str] {
 // A relative path joined to the base's directory: everything up to its
 // last `/` (RFC 3986 section 5.2.3).
 fn merge(base: Url, path: Str) -> Str {
-    if base.path == "" && (base.host != "" || base.user != "" || base.port.is_some()) {
+    if base.path == "" && (base.host != "" || base.user != "" || base.password != "" || base.port.is_some()) {
         return "/" + path
     }
     match base.path.last_index_of("/") {
