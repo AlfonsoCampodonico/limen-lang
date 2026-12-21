@@ -293,6 +293,13 @@ _g = None
 _nul = None
 
 
+def init_worker(g, nul):
+    # macOS starts workers fresh (spawn), so they get the grammar here
+    # rather than from the parent's globals
+    global _g, _nul
+    _g, _nul = g, nul
+
+
 def check_one(item):
     """None when the file is as expected, else the line to print."""
     path, must_reject = item
@@ -328,7 +335,7 @@ def main():
     _g, _nul = g, nul
     jobs = int(os.environ.get("GBNF_JOBS") or os.cpu_count() or 1)
     if jobs > 1 and len(files) > 1:
-        with Pool(min(jobs, len(files))) as pool:
+        with Pool(min(jobs, len(files)), initializer=init_worker, initargs=(g, nul)) as pool:
             results = pool.map(check_one, files, chunksize=1)
     else:
         results = [check_one(f) for f in files]

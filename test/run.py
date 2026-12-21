@@ -158,7 +158,11 @@ class Runner:
         if problem:
             return None, problem
         argv = [exe] + grant_flags(want) + ["--"] + want.get("args", [])
-        renv = dict(with_env(env, want), LIMEN_LEAKCHECK="1", ASAN_OPTIONS="detect_leaks=0")
+        # No fake stacks for use-after-return: tasks run on stacks of their
+        # own that ASan is not told about, and on arm64 Linux the fake
+        # stacks made deep programs 60 times slower (deep-walks: 224 s,
+        # 3.7 s without).
+        renv = dict(with_env(env, want), LIMEN_LEAKCHECK="1", ASAN_OPTIONS="detect_leaks=0:detect_stack_use_after_return=0")
         if extra_env:
             renv.update(extra_env)
         if "stdin_cmd" in want:
