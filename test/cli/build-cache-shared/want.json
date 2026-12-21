@@ -1,0 +1,95 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "1100 objects other builds wrote just now",
+      "run": [
+        "sh",
+        "-c",
+        "python3 -c \"import os, sys\nos.makedirs('own-cache', exist_ok=True)\nt = None if sys.argv[1] == 'now' else 1000000000\nfor i in range(1100):\n    p = 'own-cache/%032x.o' % i\n    open(p, 'a').close()\n    os.utime(p, None if t is None else (t, t))\n\" now"
+      ],
+      "exit": 0
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "p1.lmn",
+        "-o",
+        "b1"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0
+    },
+    {
+      "name": "pruning keeps objects used within the last half hour, past the newest 1000",
+      "run": [
+        "sh",
+        "-c",
+        "ls own-cache | grep -c '^0000000000000000.*[.]o$' || true"
+      ],
+      "stdout": "1100\n"
+    },
+    {
+      "name": "the same objects, last used long ago",
+      "run": [
+        "sh",
+        "-c",
+        "python3 -c \"import os, sys\nos.makedirs('own-cache', exist_ok=True)\nt = None if sys.argv[1] == 'now' else 1000000000\nfor i in range(1100):\n    p = 'own-cache/%032x.o' % i\n    open(p, 'a').close()\n    os.utime(p, None if t is None else (t, t))\n\" old"
+      ],
+      "exit": 0
+    },
+    {
+      "write": {
+        "part.lmn": "pub fn value(n: Int) -> Int {\n    n * 100\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "p1.lmn",
+        "-o",
+        "b2"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0
+    },
+    {
+      "name": "now pruned down to the newest 1000, this build's own kept",
+      "run": [
+        "sh",
+        "-c",
+        "n=$(ls own-cache | grep -c '[.]o$'); test \"$n\" -le 1000 && echo ok; ./b2"
+      ],
+      "stdout": "ok\nprogram 1: 100\n"
+    },
+    {
+      "name": "builds beside each other on one cache, each finding the others' objects",
+      "run": [
+        "sh",
+        "-c",
+        "for round in 1 2 3; do for i in 1 2 3 4; do limen build --dev p$i.lmn -o q$i > log$i 2>&1 & done; wait; for i in 1 2 3 4; do ./q$i || { cat log$i; exit 1; }; done; done | sort -u"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "stdout": "program 1: 100\nprogram 2: 200\nprogram 3: 300\nprogram 4: 400\n"
+    },
+    {
+      "name": "no file left half written under a temporary name",
+      "run": [
+        "sh",
+        "-c",
+        "find own-cache -name '*.tmp*' | wc -l | tr -d ' '"
+      ],
+      "stdout": "0\n"
+    }
+  ]
+}

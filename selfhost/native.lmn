@@ -353,7 +353,21 @@ fn prune_objects(self: Setting, fs: Fs, dir: Str) {
     self.prune_by(fs, dir, |n| n.ends_with(".o") && n.index_of(".") == Some(n.len() - 2), 1000)
 }
 
-// Keep the newest `keep` entries of `dir` that `kind` picks.
+// How long an entry of the cache is safe from pruning after it was last
+// written or used, in milliseconds. Builds share the cache: one may have
+// found an object, and touched it, while another that runs beside it
+// writes enough newer ones to push it out of the newest `keep`, before the
+// first links it ("cannot find <hash>.o"). Within this time of the cache's
+// newest entry, nothing is removed, however many there are: the cache may
+// grow past `keep` for a while, and shrinks again at a later build.
+fn prune_grace_ms() -> Int {
+    30 * 60 * 1000
+}
+
+// Keep the newest `keep` entries of `dir` that `kind` picks, and every one
+// used within prune_grace_ms() of the newest. The newest entry stands for
+// the time now (the build pruning has just written or touched its own),
+// so that the file system's clock is the only one used.
 fn prune_by(self: Setting, fs: Fs, dir: Str, kind: fn(Str) -> Bool, keep: Int) {
     let at = self.in_fs(dir)
     let names = match fs.list(at) {
@@ -369,8 +383,11 @@ fn prune_by(self: Setting, fs: Fs, dir: Str, kind: fn(Str) -> Bool, keep: Int) {
         None => 0,
     }
     let newest_first = names.sort_by(|n| 0 - time(n))
+    let recent = time(newest_first[0]) - prune_grace_ms()
     for n in newest_first.skip(keep) {
-        let _ = fs.remove(paths.concat(at, n))
+        if time(n) < recent {
+            let _ = fs.remove(paths.concat(at, n))
+        }
     }
 }
 
@@ -1169,23 +1186,39 @@ fn run_all(self: Setting, exec: Exec, cmds: List[List[Str]]) -> Result[(), Str] 
 // `name` in the cache directory `dir`, made by `make` (given a path to
 // write) unless it is there already: its path, or None when it could not
 // be made. It is made under a temporary name and renamed into place.
-fn cached_file(self: Builder, dir: Str, name: Str, make: fn(Str) -> Bool) -> Option[Str] {
+fn cached_file(self: Builder, dir: Str, name: Str, tmp: Str, make: fn(Str) -> Bool) -> Option[Str] {
     let n = self.setting
     let path = paths.concat(dir, name)
     if self.fs.exists(n.in_fs(path)) {
         let _ = self.fs.touch(n.in_fs(path))
         return Some(path)
     }
-    let tmp = path + ".tmp" + hash.md5_hex(n.place.absolute(n.in_fs(path)).to_bytes()).slice(0, 8)
-    if make(tmp) && self.fs.rename(n.in_fs(tmp), n.in_fs(path)).is_ok() {
-        return Some(path)
-    }
-    let _ = self.fs.remove(n.in_fs(tmp))
-    None
+    if self.publish(path, tmp, make) { Some(path) } else { None }
 }
 
 fn write(self: Builder, path: Str, text: Str) -> Bool {
     self.fs.write(self.setting.in_fs(path), text).is_ok()
+}
+
+// Put the file `make` writes at `path` in the cache whole: it is written
+// under a name of this build's own (`tmp` is the build's directory for
+// its temporary files, so no other build has it) and renamed into place,
+// so a build that runs beside this one never finds it half written. The
+// name has a dot, which pruning leaves alone.
+fn publish(self: Builder, path: Str, tmp: Str, make: fn(Str) -> Bool) -> Bool {
+    let n = self.setting
+    let own = path + ".tmp" + hash.md5_hex(n.place.absolute(n.in_fs(tmp)).to_bytes()).slice(0, 12)
+    if make(own) && self.fs.rename(n.in_fs(own), n.in_fs(path)).is_ok() {
+        return true
+    }
+    let _ = self.fs.remove(n.in_fs(own))
+    false
+}
+
+// `publish` for `text`. (A copy needs none: Fs.copy writes under a name
+// of its own and renames it into place.)
+fn publish_text(self: Builder, path: Str, text: Str, tmp: Str) -> Bool {
+    self.publish(path, tmp, |own| self.write(own, text))
 }
 
 // In the keys of precompiled headers: 2 since pruning kept a .pch whose .h
@@ -1197,9 +1230,9 @@ fn pch_version() -> Str {
 // The header `k`.h in the cache `dir`, written with `text`. A .pch of the
 // same key is removed first: it recorded the old file's time, and clang
 // refuses it once the header is written again.
-fn header(self: Builder, dir: Str, k: Str, text: Str) -> Bool {
+fn header(self: Builder, dir: Str, k: Str, text: Str, tmp: Str) -> Bool {
     let _ = self.fs.remove(self.setting.in_fs(paths.concat(dir, k + ".pch")))
-    self.cached_file(dir, k + ".h", |out| self.write(out, text)).is_some()
+    self.cached_file(dir, k + ".h", tmp, |out| self.write(out, text)).is_some()
 }
 
 // The runtime's declarations precompiled, in the cache, where the C
@@ -1214,12 +1247,12 @@ fn precompiled(self: Builder, dir: Str, decls: Str, cflags: List[Str], tmp: Str)
         return None
     }
     let h = paths.concat(dir, k + ".h")
-    let made = n.make_dirs(self.fs, n.in_fs(dir)) && (self.fs.exists(n.in_fs(h)) || self.header(dir, k, decls))
+    let made = n.make_dirs(self.fs, n.in_fs(dir)) && (self.fs.exists(n.in_fs(h)) || self.header(dir, k, decls, tmp))
     let works = |out: Str| {
         let probe = paths.concat(tmp, "probe.c")
         self.write(probe, "int limen_probe;\n") && n.run_cc(exec, pch_argv(h, out)).is_ok() && n.run_cc(exec, [n.cc()] + self.opt() + ["-include-pch", out] + cflags + c_flags() + ["-fsyntax-only", probe]).is_ok()
     }
-    let pch = if made { self.cached_file(dir, k + ".pch", works) } else { None }
+    let pch = if made { self.cached_file(dir, k + ".pch", tmp, works) } else { None }
     if pch.is_none() {
         let _ = self.write(paths.concat(dir, k + ".nopch"), "")
     }
@@ -1234,10 +1267,10 @@ fn program_header(self: Builder, dir: Str, text: Str, cflags: List[Str], tmp: St
     let pch_argv = |h: Str, o: Str| [n.cc()] + self.opt() + cflags + c_flags() + ["-x", "c-header", "-o", o, h]
     let k = self.cache_key(text, pch_argv("program.h", "program.pch") + [pch_version()])
     let h = paths.concat(dir, k + ".h")
-    if !self.fs.exists(n.in_fs(h)) && !self.header(dir, k, text) {
+    if !self.fs.exists(n.in_fs(h)) && !self.header(dir, k, text, tmp) {
         return None
     }
-    self.cached_file(dir, k + ".pch", |out| n.run_cc(exec, pch_argv(h, out)).is_ok())
+    self.cached_file(dir, k + ".pch", tmp, |out| n.run_cc(exec, pch_argv(h, out)).is_ok())
 }
 
 // Build `exe` from the program's shared header and pieces, with the
@@ -1726,13 +1759,17 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
         objs = objs + g.objs
         for (o, key) in g.blobs {
             let at = paths.concat(dir, key)
-            if !fs.exists(n.in_fs(at)) && !self.write(at, o) {
+            if fs.exists(n.in_fs(at)) {
+                // used now, as unit_entry touches what it finds
+                let _ = fs.touch(n.in_fs(at))
+            } else if !self.publish_text(at, o, tmp) {
                 return None
             }
         }
         for (text, key) in g.texts {
             let at = paths.concat(dir, key)
             if fs.exists(n.in_fs(at)) {
+                let _ = fs.touch(n.in_fs(at))
                 continue
             }
             i = i + 1
@@ -1774,13 +1811,15 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
             return None
         }
     }
+    // the entries after their objects, each whole: a build that reads one
+    // finds every object it names
     for g in plan {
-        if g.entry != "" && (!g.texts.is_empty() || !g.blobs.is_empty()) && !self.write(g.entry, g.line) {
+        if g.entry != "" && (!g.texts.is_empty() || !g.blobs.is_empty()) && !self.publish_text(g.entry, g.line, tmp) {
             return None
         }
     }
     for (t, line) in indexed {
-        if !self.write(thunk_entry(udir, t), line) {
+        if !self.publish_text(thunk_entry(udir, t), line, tmp) {
             return None
         }
     }
@@ -2040,8 +2079,13 @@ fn prune_runs(self: Setting, fs: Fs, dir: Str) {
             },
         }
     }
-    for name in names.sort_by(|x| 0 - time(x)).skip(run_keep()) {
-        gitdeps.remove_all(fs, paths.concat(at, name))
+    let newest_first = names.sort_by(|x| 0 - time(x))
+    // as prune_by: a build another run has just found stays
+    let recent = time(newest_first[0]) - prune_grace_ms()
+    for name in newest_first.skip(run_keep()) {
+        if time(name) < recent {
+            gitdeps.remove_all(fs, paths.concat(at, name))
+        }
     }
 }
 

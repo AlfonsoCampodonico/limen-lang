@@ -1,0 +1,5 @@
+use part
+
+fn main(root: Root) {
+    root.stdout.print("program 3: {part.value(3)}")
+}
