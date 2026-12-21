@@ -1,0 +1,5 @@
+use kube
+
+fn main(root: Root) {
+    root.stdout.print(kube.name())
+}

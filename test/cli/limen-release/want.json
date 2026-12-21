@@ -1,0 +1,35 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "version",
+      "run": ["limen", "--version"],
+      "exit": 0,
+      "stdout_has": ["limen "]
+    },
+    {
+      "name": "a later release is refused",
+      "run": ["limen", "check", "--json", "old/main.lmn"],
+      "codes": ["E0327"],
+      "diags_say": ["this package needs Limen 99.1 or later; this is "]
+    },
+    {
+      "name": "a dependency's later release is refused",
+      "run": ["limen", "check", "--json", "dep/main.lmn"],
+      "codes": ["E0327"],
+      "diags_say": ["dependency `kube` needs Limen 99.1.2 or later"]
+    },
+    {
+      "name": "not a release",
+      "run": ["limen", "check", "--json", "bad/main.lmn"],
+      "codes": ["E0321"],
+      "diags_say": ["`limen = \"1.x\"` is not a release"]
+    },
+    {
+      "name": "an older release builds",
+      "run": ["limen", "run", "fine/main.lmn"],
+      "exit": 0,
+      "stdout": "hi\n"
+    }
+  ]
+}

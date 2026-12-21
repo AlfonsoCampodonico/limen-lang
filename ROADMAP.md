@@ -463,12 +463,14 @@ book and SPEC.md describe 1.0 exactly.
   two exceptions (soundness and security fixes), how long a deprecation
   lasts, and what an edition may and may not change. Both compilers read
   `edition = "2027"` in limen.toml, 1.0's and the default, a package's
-  own and a dependency's, and refuse a later one (E0327). Left, all small
-  and in both compilers: the built-in methods a release adds, so a file's
-  own method of that name hides a newer one (W0006) instead of clashing
-  (E0106); `limen = "1.2"` in limen.toml, which needs each compiler to
-  know its own version; and `limen fmt --edition`, once there is a second
-  edition to move to.
+  own and a dependency's, and refuse a later one (E0327). A package's
+  `limen = "1.2"` names the oldest release it builds with, and an older
+  compiler refuses it (E0327); `limen --version` prints the release, which
+  selfhost/release.lmn holds and release.sh checks against the tag. The
+  built-in methods a release adds go in that file's table, so a file's own
+  method of that name hides a newer one (W0006) instead of clashing
+  (E0106). Left: `limen fmt --edition`, once there is a second edition to
+  move to.
 
 The syntax and the meaning of types are fixed by the promise, so these are
 decided, and built, before it, though none breaks a program written today:
