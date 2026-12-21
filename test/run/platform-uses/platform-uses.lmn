@@ -1,0 +1,70 @@
+@os("linux")
+struct Ep {
+    fd: Int,
+}
+
+fn fd(self: Ep) -> Int {
+    self.fd
+}
+
+@os("macos")
+enum Kq {
+    One,
+    Two(Int),
+}
+
+@os("linux")
+interface Waits {
+    fn wait(self) -> Int
+}
+
+struct Holder {
+    e: Ep,
+}
+
+fn sig(e: Ep) -> Int {
+    e.fd
+}
+
+fn uses_variant() -> Int {
+    match Two(1) {
+        One => 0,
+        Two(n) => n,
+    }
+}
+
+fn bound[T: Waits](x: T) -> Int {
+    x.wait()
+}
+
+fn narrow_ok() -> Int {
+    if platform.os == Linux && platform.arch == Arm64 {
+        Ep { fd: 1 }.fd()
+    } else if platform.os != Linux {
+        match One {
+            One => 1,
+            Two(n) => n,
+        }
+    } else {
+        Ep { fd: 2 }.fd()
+    }
+}
+
+fn narrow_wild() -> Int {
+    match platform.os {
+        MacOS => 0,
+        _ => Ep { fd: 3 }.fd,
+    }
+}
+
+fn narrow_bad() -> Int {
+    if platform.os == Linux || true {
+        return Ep { fd: 4 }.fd
+    }
+    if !(platform.os == MacOS) {
+        return Ep { fd: 5 }.fd
+    }
+    0
+}
+
+fn main(root: Root) {}

@@ -17,6 +17,7 @@ use builtins
 use diag
 use fmtspec
 use env
+use platforms
 use exhaust
 use regex
 use types
@@ -378,14 +379,19 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
         ETry(x, context) => check_try(mut st, cx, fx, x, context, e.span),
         EIf(c, b, other) => {
             expect(mut st, cx, fx, c, TBool)
-            match other {
+            let (outer, n) = (st.plat, platforms.narrow(c))
+            st.plat = ast.plat_meet(outer, n.then)
+            let got = match other {
                 None => check_no_else(mut st, cx, fx, b),
                 Some(x) => {
                     let tt = check_block(mut st, cx, fx, b)
+                    st.plat = ast.plat_meet(outer, n.other ?? ast.plat_any())
                     expect(mut st, cx, fx, x, tt)
                     tt
                 },
             }
+            st.plat = outer
+            got
         },
         EMatch(s, arms) => check_match(mut st, cx, fx, s, arms, e.span, None),
         ESelect(arms) => {
@@ -592,8 +598,12 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
         // can become `dyn` one by one, and closures in them get their types
         (EIf(c, b, Some(other)), _) => {
             expect(mut st, cx, fx, c, TBool)
+            let (outer, n) = (st.plat, platforms.narrow(c))
+            st.plat = ast.plat_meet(outer, n.then)
             expect_block(mut st, cx, fx, b, want)
+            st.plat = ast.plat_meet(outer, n.other ?? ast.plat_any())
             expect(mut st, cx, fx, other, want)
+            st.plat = outer
             st.set_type(e, want)
         },
         (EMatch(s, arms), _) if match_form(arms) != Condition(true) => {
@@ -1152,6 +1162,7 @@ fn check_var(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, n: Str, sp:
         },
         Some(s) => {
             st.deprecated_use(cx, env.short(n), n, sp)
+            st.plat_use(cx, env.short(n), n, sp)
             let (inst, t) = instantiate(mut st, s)
             st.set_inst(e, inst)
             add_bounds(mut st, cx, n, inst, sp)
@@ -1164,6 +1175,7 @@ fn check_var(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, n: Str, sp:
         match variant_scope(cx, n, sp.file) {
             [en] => {
                 st.deprecated_use(cx, n, en + "." + n, sp)
+                st.plat_use(cx, n, en + "." + n, sp)
                 // name the enum when the variant name alone would be
                 // ambiguous to the backends
                 if (cx.owners.get(n) ?? []).len() > 1 {
@@ -2008,6 +2020,7 @@ fn check_field(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: ast
             let vs = cx.variants.get(en) ?? []
             if vs.any(|v| v.0 == name) {
                 st.deprecated_use(cx, name, en + "." + name, nsp)
+                st.plat_use(cx, name, en + "." + name, nsp)
                 return ctor_ty(mut st, cx, en, name, nsp)
             }
             st.did_you_mean(diag.error("E0104", nsp, "enum `{en}` has no variant `{name}`"), name, vs.map(|v| v.0))
@@ -2044,6 +2057,7 @@ fn field_of(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: ast.Ex
             match fs.find(|f| f.0 == name) {
                 Some(f) => {
                     st.deprecated_use(cx, name, n + "." + name, nsp)
+                    st.plat_use(cx, name, n + "." + name, nsp)
                     f.1
                 },
                 None => match arity {
@@ -2724,6 +2738,7 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
             match (own_refined, rt) {
                 (Some(_), TRefined(n, _)) => {
                     st.deprecated_use(cx, name, key, nsp)
+                    st.plat_use(cx, name, key, nsp)
                     match cx.method_owner.get(key) {
                         Some((false, file)) if file != nsp.file => {
                             st.report(diag.error("E0402", nsp, "method `{name}` is private to the module that defines `{n}`").note("mark it `pub fn` in {cx.path_of(file)} to use it here"))
@@ -2792,6 +2807,7 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
             // a method: `fn name(self: T, ...)`, called with the receiver first
             let key = n + "::" + name
             st.deprecated_use(cx, name, key, nsp)
+            st.plat_use(cx, name, key, nsp)
             let (inst, t) = instantiate(mut st, cx.fns.get(key) ?? env.Sig { gen: [], params: [], ret: TErr })
             st.set_inst(e, inst)
             add_bounds(mut st, cx, key, inst, nsp)
@@ -4376,6 +4392,7 @@ fn check_field_inits(mut st: env.State, cx: env.Cx, fx: env.Fx, name: Str, decl:
                     st.private_field(cx, None, name, f.name, f.span)
                 } else {
                     st.deprecated_use(cx, f.name, name + "." + f.name, f.span)
+                    st.plat_use(cx, f.name, name + "." + f.name, f.span)
                 }
                 expect(mut st, cx, fx, f.value, st.subst.subst(inst, ft))
             },
@@ -4405,6 +4422,7 @@ fn check_struct_lit(mut st: env.State, cx: env.Cx, fx: env.Fx, name: Str, nsp: a
         },
     }
     st.deprecated_use(cx, env.short(name), name, nsp)
+    st.plat_use(cx, env.short(name), name, nsp)
     let gen = cx.structs.get(name).map(|s| s.generics) ?? []
     let targs = st.fresh_list(gen.len())
     st.add_type_bounds(cx, name, targs, nsp)
@@ -4639,7 +4657,11 @@ fn check_match(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Expr, arms: Lis
         Some(w) => w,
         None => st.fresh(),
     }
-    for arm in arms {
+    // a `match platform.os`: each arm runs on the platforms it names
+    let outer = st.plat
+    let arm_plats = platforms.arms(s, arms) ?? arms.map(|_| ast.plat_any())
+    for (arm, ap) in arms.zip(arm_plats) {
+        st.plat = ast.plat_meet(outer, ap)
         let inside = check_pat(mut st, cx, fx.push(), scrutinee, arm.pat)
         match arm.guard {
             Some(g) => {
@@ -4649,6 +4671,7 @@ fn check_match(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Expr, arms: Lis
         }
         check_arm(mut st, cx, inside, form, arm, want, result)
     }
+    st.plat = outer
     // an arm, or an alternative in one, that the unguarded arms before it
     // already cover can never run (not looked for after an error in the
     // arms, whose patterns may then not fit their type)
@@ -4863,6 +4886,7 @@ fn check_struct_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: a
         },
     }
     st.deprecated_use(cx, env.short(name), name, nsp)
+    st.plat_use(cx, env.short(name), name, nsp)
     let gen = cx.structs.get(name).map(|s| s.generics) ?? []
     let targs = st.fresh_list(gen.len())
     st.unify_at(p.span, t, TNamed(name, targs))
@@ -4880,6 +4904,7 @@ fn check_struct_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: a
             Some((_, ft)) => {
                 if shown.any(|x| x.0 == f.name) {
                     st.deprecated_use(cx, f.name, name + "." + f.name, f.span)
+                    st.plat_use(cx, f.name, name + "." + f.name, f.span)
                 } else {
                     st.private_field(cx, None, name, f.name, f.span)
                 }
@@ -5022,6 +5047,7 @@ fn check_variant_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: 
         },
     }
     st.deprecated_use(cx, v, en + "." + v, p.span)
+    st.plat_use(cx, v, en + "." + v, p.span)
     let gen = cx.enums.get(en).map(|e| e.generics) ?? []
     let targs = st.fresh_list(gen.len())
     st.unify_at(p.span, t, TNamed(en, targs))

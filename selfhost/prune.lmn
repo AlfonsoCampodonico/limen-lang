@@ -1,0 +1,144 @@
+// A program as a build for one platform sees it (SPEC 4, Platforms): the
+// items for other platforms dropped, the branches of `if platform.os ==
+// ...` and `match platform.os` that cannot run there made into a panic
+// (the checker has seen they use nothing else), and `platform.os` and
+// `platform.arch` the platform's own variants. Every item left is for the
+// platform, so none keeps its `@os` or `@arch`.
+use ast
+use platforms
+use typecheck
+use walk
+
+// The machine the compiler runs on, from `uname -sm` ("Linux x86_64",
+// "Darwin arm64"), as `@os` and `@arch` name it. LIMEN_PLATFORM
+// ("macos/arm64") stands in for it, for tests of another platform's code.
+pub fn host(exec: Exec, env: Env) -> (Str, Str) {
+    match env.get("LIMEN_PLATFORM") {
+        Some(p) => match p.index_of("/") {
+            Some(i) => {
+                return (p.slice(0, i), p.slice(i + 1, p.len()))
+            },
+            None => {},
+        },
+        None => {},
+    }
+    match exec.run("uname", ["-sm"]) {
+        Ok(o) if o.code == 0 => {
+            let parts = o.stdout.trim().split(" ")
+            let os = if parts[0] == "Darwin" { "macos" } else { "linux" }
+            let m = if parts.len() > 1 { parts[1] } else { "" }
+            let arch = if m == "arm64" || m == "aarch64" { "arm64" } else { "x86_64" }
+            (os, arch)
+        },
+        _ => ("linux", "x86_64"),
+    }
+}
+
+pub struct Pruned {
+    pub items: List[ast.Item],
+    pub next_id: Int,
+    // the tests and benches left out, by name: they are for other platforms
+    pub tests: List[Str],
+}
+
+fn plat_of_item(i: ast.Item) -> Option[(ast.Plat, List[ast.Span])] {
+    match i {
+        IFn(d) => d.plat,
+        IStruct(s) => s.plat,
+        IEnum(e) => e.plat,
+        IIface(f) => f.plat,
+        IType(t) => t.plat,
+    }
+}
+
+fn unmarked(i: ast.Item) -> ast.Item {
+    match i {
+        IFn(d) => IFn({ d with plat: None }),
+        IStruct(s) => IStruct({ s with plat: None }),
+        IEnum(e) => IEnum({ e with plat: None }),
+        IIface(f) => IIface({ f with plat: None }),
+        IType(t) => IType({ t with plat: None }),
+    }
+}
+
+pub fn for_platform(items: List[ast.Item], os: Str, arch: Str, next_id: Int) -> Pruned {
+    let mut next = next_id
+    let mut tests: List[Str] = []
+    let mut kept: List[ast.Item] = []
+    for i in platforms.inherit(items) {
+        let here = match plat_of_item(i) {
+            Some((p, _)) => ast.plat_has(p, os, arch),
+            None => true,
+        }
+        if here {
+            kept.push(unmarked(i))
+        } else {
+            // a test for other platforms stays, doing nothing, so that
+            // `limen test` can say it was skipped: its name gets a tab and
+            // the platforms it is for
+            match i {
+                IFn(d) if d.test.is_some() && !d.bench => {
+                    let name = d.test ?? ""
+                    tests.push(name)
+                    let plat = ast.plat_text(ast.plat_of(d.plat))
+                    kept.push(IFn({ d with test: Some(name + "\t" + plat), body: ast.Block { stmts: [], tail: None, span: d.body.span }, table: None, forall: [], params: [], virtual: false, plat: None }))
+                },
+                _ => {},
+            }
+        }
+    }
+    let mut rw: Map[Int, ast.ExprDesc] = map()
+    for i in kept {
+        let mut stack = walk.roots(i)
+        while !stack.is_empty() {
+            let e = walk.next(mut stack)
+            match e.desc {
+                ECall(f, []) => match platforms.which(e) {
+                    Some(d) => {
+                        let w = if d == "os" { os } else { arch }
+                        let callee = ast.Expr { desc: EVar("$platform_" + d + "_" + w), span: f.span, id: next }
+                        next = next + 1
+                        rw[e.id] = ECall(callee, [])
+                    },
+                    None => {},
+                },
+                EIf(c, b, other) => {
+                    let n = platforms.narrow(c)
+                    if !ast.plat_has(n.then, os, arch) {
+                        let dead = elsewhere(mut next, b.span)
+                        rw[e.id] = EIf(c, ast.Block { stmts: [], tail: Some(dead), span: b.span }, other)
+                    } else {
+                        match (n.other, other) {
+                            (Some(o), Some(x)) if !ast.plat_has(o, os, arch) => {
+                                rw[e.id] = EIf(c, b, Some(elsewhere(mut next, x.span)))
+                            },
+                            _ => {},
+                        }
+                    }
+                },
+                EMatch(s, arms) => match platforms.arms(s, arms) {
+                    Some(ps) => {
+                        let mut out: List[ast.Arm] = []
+                        for (a, p) in arms.zip(ps) {
+                            out.push(if ast.plat_has(p, os, arch) { a } else { { a with body: elsewhere(mut next, a.body.span) } })
+                        }
+                        rw[e.id] = EMatch(s, out)
+                    },
+                    None => {},
+                },
+                _ => {},
+            }
+        }
+    }
+    let items = if rw.len() == 0 { kept } else { typecheck.rewrite_with(rw, kept) }
+    Pruned { items, next_id: next, tests }
+}
+
+// A call of the prelude's `$platform_elsewhere()`, which panics: the code
+// in place of a branch for another platform.
+fn elsewhere(mut next: Int, sp: ast.Span) -> ast.Expr {
+    let f = ast.Expr { desc: EVar("$platform_elsewhere"), span: sp, id: next }
+    let call = ast.Expr { desc: ECall(f, []), span: sp, id: next + 1 }
+    next = next + 2
+    call
+}

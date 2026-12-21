@@ -342,6 +342,8 @@ pub struct Foreign {
     pub trusted: Bool,
     // declared `blocking fn`: natively the call runs on the blocking-call pool
     pub blocking: Bool,
+    // the `@os(...)` and `@arch(...)` written on its block, for `limen fmt`
+    pub block: List[Span],
 }
 
 pub struct FnDecl {
@@ -369,6 +371,10 @@ pub struct FnDecl {
     pub foreign: Option[Foreign],
     // `@deprecated("msg")`: the message, and the attribute's span from `@` to `)`
     pub deprecated: Option[(Str, Span)],
+    // `@os(...)` and `@arch(...)`: the platforms it is for, and where the
+    // attributes are written (none for a foreign declaration that has its
+    // block's); None: every platform
+    pub plat: Option[(Plat, List[Span])],
     // `@encode` or `@decode`: which, and the attribute's span (SPEC 19, json)
     pub convert: Option[(Str, Span)],
 }
@@ -423,6 +429,10 @@ pub struct StructDecl {
     // declared in a `foreign "lib" { ... }` block: a C struct
     pub foreign: Option[ForeignStruct],
     pub deprecated: Option[(Str, Span)],
+    // `@os(...)` and `@arch(...)`: the platforms it is for, and where the
+    // attributes are written (none for a foreign declaration that has its
+    // block's); None: every platform
+    pub plat: Option[(Plat, List[Span])],
     // `@derive(eq, show)`: each name with where it is written, and the
     // attribute's span (SPEC 4)
     pub derive: Option[(List[(Str, Span)], Span)],
@@ -432,6 +442,8 @@ pub struct StructDecl {
 pub struct ForeignStruct {
     pub lib: Str,
     pub types: List[TyExpr],
+    // as Foreign's
+    pub block: List[Span],
 }
 
 pub struct Variant {
@@ -457,6 +469,10 @@ pub struct EnumDecl {
     // needs a `_`
     pub grows: Option[Span],
     pub deprecated: Option[(Str, Span)],
+    // `@os(...)` and `@arch(...)`: the platforms it is for, and where the
+    // attributes are written (none for a foreign declaration that has its
+    // block's); None: every platform
+    pub plat: Option[(Plat, List[Span])],
     // as StructDecl's
     pub derive: Option[(List[(Str, Span)], Span)],
 }
@@ -486,6 +502,10 @@ pub struct IfaceDecl {
     pub mut_self: List[Str],
     pub public: Bool,
     pub deprecated: Option[(Str, Span)],
+    // `@os(...)` and `@arch(...)`: the platforms it is for, and where the
+    // attributes are written (none for a foreign declaration that has its
+    // block's); None: every platform
+    pub plat: Option[(Plat, List[Span])],
     // the methods written with a body, `fn describe(self) -> Str { ... }`:
     // their default, which a type without its own uses. When modules load
     // each becomes a generic function, `Shape$describe`, and the interface
@@ -507,6 +527,10 @@ pub struct AliasDecl {
     pub body: TyExpr,
     pub public: Bool,
     pub deprecated: Option[(Str, Span)],
+    // `@os(...)` and `@arch(...)`: the platforms it is for, and where the
+    // attributes are written (none for a foreign declaration that has its
+    // block's); None: every platform
+    pub plat: Option[(Plat, List[Span])],
     // `type Port = Int where 1..=65535`: a refined type, a new type whose
     // values are the base's within the range; not expanded when modules
     // load, unlike an alias, and erased to its base by lowering
@@ -575,6 +599,133 @@ pub fn refine_text(r: Refine) -> Str {
         None => [],
     }
     (range + pat).join(", ")
+}
+
+// The platforms an item is for, from `@os("linux")` and `@arch("arm64")`
+// (SPEC 4, Platforms): the systems and the processors, each list empty
+// when the item is for any. Code is checked for every platform; a build
+// keeps what its own is for.
+pub struct Plat {
+    pub os: List[Str],
+    pub arch: List[Str],
+}
+
+// The systems and processors `@os` and `@arch` name, in the order they are
+// listed, with the variants of the prelude's `Os` and `Arch` that stand for
+// them.
+pub fn plat_oses() -> List[(Str, Str)] {
+    [("linux", "Linux"), ("macos", "MacOS")]
+}
+
+pub fn plat_arches() -> List[(Str, Str)] {
+    [("x86_64", "X86_64"), ("arm64", "Arm64")]
+}
+
+// Every platform: what an item without `@os` or `@arch` is for.
+pub fn plat_any() -> Plat {
+    Plat { os: [], arch: [] }
+}
+
+// What an item with `plat` is for, `@os` and `@arch` or neither.
+pub fn plat_of(plat: Option[(Plat, List[Span])]) -> Plat {
+    match plat {
+        Some((p, _)) => p,
+        None => plat_any(),
+    }
+}
+
+// The systems `p` is for, each named: all of them for an empty list.
+pub fn plat_os_list(p: Plat) -> List[Str] {
+    if p.os.is_empty() { plat_oses().map(|o| o.0) } else { p.os.filter(|o| o != "-") }
+}
+
+pub fn plat_arch_list(p: Plat) -> List[Str] {
+    if p.arch.is_empty() { plat_arches().map(|a| a.0) } else { p.arch.filter(|a| a != "-") }
+}
+
+// Whether every platform `a` is for is one `b` is for too.
+pub fn plat_within(a: Plat, b: Plat) -> Bool {
+    plat_os_list(a).all(|o| plat_os_list(b).contains(o)) && plat_arch_list(a).all(|x| plat_arch_list(b).contains(x))
+}
+
+// The platforms both `a` and `b` are for; a list left empty in the result
+// means any, so `plat_none` says when there is none.
+pub fn plat_meet(a: Plat, b: Plat) -> Plat {
+    let os = plat_os_list(a).filter(|o| plat_os_list(b).contains(o))
+    let arch = plat_arch_list(a).filter(|x| plat_arch_list(b).contains(x))
+    // none in common: "-", a word no platform has, since an empty list is all
+    let os = if os.is_empty() { ["-"] } else if os.len() == plat_oses().len() { [] } else { os }
+    let arch = if arch.is_empty() { ["-"] } else if arch.len() == plat_arches().len() { [] } else { arch }
+    Plat { os, arch }
+}
+
+// Whether `a` and `b` share no platform.
+pub fn plat_apart(a: Plat, b: Plat) -> Bool {
+    plat_os_list(a).all(|o| !plat_os_list(b).contains(o)) || plat_arch_list(a).all(|x| !plat_arch_list(b).contains(x))
+}
+
+pub fn plat_is_any(p: Plat) -> Bool {
+    p.os.is_empty() && p.arch.is_empty()
+}
+
+// Whether a build for system `os` on processor `arch` keeps what is for `p`.
+pub fn plat_has(p: Plat, os: Str, arch: Str) -> Bool {
+    plat_os_list(p).contains(os) && plat_arch_list(p).contains(arch)
+}
+
+// The platforms of `ctx` none of `ps` is for, as one Plat (the systems and
+// the processors of the pairs left over); None when `ps` cover all of `ctx`.
+pub fn plat_missing(ps: List[Plat], ctx: Plat) -> Option[Plat] {
+    let mut os: List[Str] = []
+    let mut arch: List[Str] = []
+    for o in plat_os_list(ctx) {
+        for a in plat_arch_list(ctx) {
+            if !ps.any(|p| plat_has(p, o, a)) {
+                if !os.contains(o) {
+                    os.push(o)
+                }
+                if !arch.contains(a) {
+                    arch.push(a)
+                }
+            }
+        }
+    }
+    if os.is_empty() {
+        return None
+    }
+    // say the processors only when a system is missing on some of them
+    let whole = os.all(|o| plat_arch_list(ctx).all(|a| !ps.any(|p| plat_has(p, o, a))))
+    let arch = if whole || arch.len() == plat_arches().len() { [] } else { arch }
+    let os = if os.len() == plat_oses().len() && !arch.is_empty() { [] } else { os }
+    Some(Plat { os, arch })
+}
+
+// Several declarations' platforms in words: "linux", "linux or macos on arm64".
+pub fn plats_text(ps: List[Plat]) -> Str {
+    let mut seen: List[Str] = []
+    for p in ps {
+        let t = plat_text(p)
+        if !seen.contains(t) {
+            seen.push(t)
+        }
+    }
+    seen.join(", or ")
+}
+
+// `p` in words, for messages: "linux", "linux on arm64", "arm64",
+// "linux or macos".
+pub fn plat_text(p: Plat) -> Str {
+    let os = p.os.join(" or ")
+    let arch = p.arch.join(" or ")
+    if p.os.is_empty() && p.arch.is_empty() {
+        "every platform"
+    } else if p.arch.is_empty() {
+        os
+    } else if p.os.is_empty() {
+        arch
+    } else {
+        os + " on " + arch
+    }
 }
 
 pub enum Item {

@@ -1,0 +1,17 @@
+@os("linux")
+fn page() -> Int {
+    4096
+}
+
+@os("macos")
+fn page() -> Str {
+    "16k"
+}
+
+@os("linux", "macos")
+fn twice() {}
+
+@os("linux")
+fn twice() {}
+
+fn main(root: Root) {}

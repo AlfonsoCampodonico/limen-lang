@@ -1,0 +1,53 @@
+// Code for one platform: whichever this is, its own declarations are the
+// ones built, and the branches for the other platform never run.
+@os("linux")
+fn page() -> Int {
+    4096
+}
+
+@os("macos")
+fn page() -> Int {
+    16384
+}
+
+@os("linux")
+foreign "c" {
+    fn epoll_create1(flags: Int32) -> Int32
+}
+
+@os("macos")
+foreign "c" {
+    fn kqueue() -> Int32
+}
+
+@os("linux")
+struct Linux1 {
+    n: Int,
+}
+
+fn n(self: Linux1) -> Int {
+    self.n
+}
+
+fn os_name() -> Str {
+    match platform.os {
+        Linux => "linux",
+        MacOS => "macos",
+    }
+}
+
+fn main(root: Root) {
+    let expected = if platform.os == Linux { 4096 } else { 16384 }
+    root.stdout.print("{page() == expected}")
+    if platform.os == Linux {
+        root.stdout.print("{Linux1 { n: 1 }.n()}")
+    } else {
+        root.stdout.print("1")
+    }
+    root.stdout.print("{os_name() == "linux" || os_name() == "macos"}")
+    let arch = match platform.arch {
+        X86_64 => "x86_64",
+        Arm64 => "arm64",
+    }
+    root.stdout.print("{arch.len() > 0}")
+}

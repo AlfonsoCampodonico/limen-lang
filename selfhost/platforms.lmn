@@ -1,0 +1,195 @@
+// Code for one platform (SPEC 4, Platforms): what `@os(...)` and
+// `@arch(...)` mean beyond the parser. The checker checks every
+// platform's code wherever it runs; a build keeps what its own platform
+// is for (selfhost/prune.lmn).
+//
+// `platform.os` and `platform.arch` are calls of the prelude's
+// `$platform_os` and `$platform_arch` once modules load. A condition made
+// of comparisons of them narrows the platforms of the code it guards:
+// `if platform.os == Linux { ... }`, `match platform.arch { ... }`.
+use ast
+use walk
+
+// A method is for its type's platforms when it does not say: `fn
+// wait(self: Epoll)` of an `@os("linux") struct Epoll` is for linux.
+pub fn inherit(items: List[ast.Item]) -> List[ast.Item] {
+    let mut of: Map[Str, (ast.Plat, List[ast.Span])] = map()
+    for i in items {
+        match i {
+            IStruct(s) if s.plat.is_some() => {
+                of[s.name] = s.plat ?? (ast.plat_any(), [])
+            },
+            IEnum(e) if e.plat.is_some() => {
+                of[e.name] = e.plat ?? (ast.plat_any(), [])
+            },
+            _ => {},
+        }
+    }
+    if of.len() == 0 {
+        return items
+    }
+    items.map(|i| match i {
+        IFn(d) if d.plat.is_none() => match d.params {
+            [p, ..] if p.name == "self" => match p.ty.desc {
+                TyName(n, _) if of.contains(n) => IFn({ d with plat: Some((of[n].0, [])) }),
+                _ => i,
+            },
+            _ => i,
+        },
+        _ => i,
+    })
+}
+
+// Whether a program says anything of platforms: an item for some of them,
+// or a use of `platform.os` or `platform.arch`. A build of one that does
+// not needs nothing dropped.
+pub fn mentioned(items: List[ast.Item]) -> Bool {
+    for i in items {
+        let p = match i {
+            IFn(d) => d.plat,
+            IStruct(s) => s.plat,
+            IEnum(e) => e.plat,
+            IIface(f) => f.plat,
+            IType(t) => t.plat,
+        }
+        if p.is_some() {
+            return true
+        }
+        let mut stack = walk.roots(i)
+        while !stack.is_empty() {
+            match walk.next(mut stack).desc {
+                EVar(n) if is_platform_fn(n) => {
+                    return true
+                },
+                _ => {},
+            }
+        }
+    }
+    false
+}
+
+pub fn is_platform_fn(n: Str) -> Bool {
+    n == "$platform_os" || n == "$platform_arch"
+}
+
+// "os" or "arch" for `platform.os` or `platform.arch`, as modules load
+// them.
+pub fn which(e: ast.Expr) -> Option[Str] {
+    match e.desc {
+        ECall(ast.Expr { desc: EVar(n), .. }, []) if is_platform_fn(n) => Some(n.slice("$platform_".len(), n.len())),
+        _ => None,
+    }
+}
+
+// The `@os` or `@arch` word of variant `v` of `Os` or `Arch`.
+pub fn word(dim: Str, v: Str) -> Option[Str] {
+    let table = if dim == "os" { ast.plat_oses() } else { ast.plat_arches() }
+    table.find(|x| x.1 == v).map(|x| x.0)
+}
+
+// The variant an expression names, `Linux` or `Os.Linux`, if it is one of
+// `Os` or `Arch`.
+fn variant_of(dim: Str, e: ast.Expr) -> Option[Str] {
+    let enum_name = if dim == "os" { "Os" } else { "Arch" }
+    match e.desc {
+        EVar(v) => word(dim, v),
+        EField(ast.Expr { desc: EVar(en), .. }, v, _) if en == enum_name => word(dim, v),
+        _ => None,
+    }
+}
+
+// The platforms where `dim` is one of `words`.
+pub fn only(dim: Str, words: List[Str]) -> ast.Plat {
+    if dim == "os" { ast.Plat { os: words, arch: [] } } else { ast.Plat { os: [], arch: words } }
+}
+
+// The platforms where `dim` is anything but `w`.
+fn but(dim: Str, w: Str) -> ast.Plat {
+    let all = if dim == "os" { ast.plat_oses() } else { ast.plat_arches() }
+    only(dim, all.map(|x| x.0).filter(|x| x != w))
+}
+
+// What a condition says of the platform: where its `then` branch runs (a
+// part of `&&` that is not about the platform says nothing), and, when the
+// whole condition is about the platform, where its `else` branch runs.
+pub struct Narrowed {
+    pub then: ast.Plat,
+    pub other: Option[ast.Plat],
+}
+
+pub fn narrow(c: ast.Expr) -> Narrowed {
+    match c.desc {
+        EBin(op, a, b) if op == Eq || op == Ne => {
+            let pair = match (which(a), which(b)) {
+                (Some(d), None) => variant_of(d, b).map(|w| (d, w)),
+                (None, Some(d)) => variant_of(d, a).map(|w| (d, w)),
+                _ => None,
+            }
+            match pair {
+                Some((d, w)) => {
+                    let yes = only(d, [w])
+                    let no = but(d, w)
+                    if op == Eq { Narrowed { then: yes, other: Some(no) } } else { Narrowed { then: no, other: Some(yes) } }
+                },
+                None => Narrowed { then: ast.plat_any(), other: None },
+            }
+        },
+        EBin(And, a, b) => {
+            let x = narrow(a)
+            let y = narrow(b)
+            // `else` runs where either part is false: when both parts are
+            // about the same one platform, it is everywhere but there
+            Narrowed { then: ast.plat_meet(x.then, y.then), other: None }
+        },
+        EUn(Not, a) => {
+            let x = narrow(a)
+            match x.other {
+                Some(o) => Narrowed { then: o, other: Some(x.then) },
+                None => Narrowed { then: ast.plat_any(), other: None },
+            }
+        },
+        _ => Narrowed { then: ast.plat_any(), other: None },
+    }
+}
+
+// The platforms each arm of a `match` on `platform.os` or `platform.arch`
+// runs on, in order: an arm's variants, or for `_` and a name what the
+// arms before it left. None when the scrutinee is not one of them.
+pub fn arms(scrutinee: ast.Expr, arms: List[ast.Arm]) -> Option[List[ast.Plat]] {
+    let d = which(scrutinee)?
+    let all = if d == "os" { ast.plat_oses() } else { ast.plat_arches() }.map(|x| x.0)
+    let mut left = all
+    let mut out: List[ast.Plat] = []
+    for a in arms {
+        let named = pattern_words(d, a.pat)
+        let words = match named {
+            Some(ws) => ws.filter(|w| left.contains(w)),
+            None => left,
+        }
+        // a guard may fail: the platforms stay for the arms after it
+        if a.guard.is_none() {
+            left = left.filter(|w| !words.contains(w))
+        }
+        out.push(only(d, words))
+    }
+    Some(out)
+}
+
+// The words a pattern of `Os` or `Arch` matches; None for one that matches
+// any (`_`, a name that is not a variant).
+fn pattern_words(d: Str, p: ast.Pat) -> Option[List[Str]] {
+    match p.desc {
+        PVariant(_, v, []) | PBind(v) => match word(d, v) {
+            Some(w) => Some([w]),
+            None => None,
+        },
+        POr(ps) => {
+            let mut out: List[Str] = []
+            for q in ps {
+                out = out + pattern_words(d, q)?
+            }
+            Some(out)
+        },
+        _ => None,
+    }
+}

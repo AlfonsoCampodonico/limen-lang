@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "platform-signature.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0161", "E0106"]
+}

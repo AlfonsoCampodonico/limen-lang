@@ -503,7 +503,7 @@ fn shape_item(t: Tables, q: Str, sp: ast.Span, n: Str, gen: List[Str], bounds: L
 }
 
 fn fn_item(name: Str, sp: ast.Span, generics: List[Str], bounds: List[ast.Bound], public: Bool, params: List[ast.Param], ret: ast.TyExpr, stmts: List[ast.Stmt], tail: ast.Expr) -> ast.Item {
-    IFn(ast.FnDecl { name, span: sp, generics, params, ret: Some(ret), body: ast.Block { stmts, tail: Some(tail), span: sp }, test: None, bench: false, virtual: false, table: None, forall: [], contracts: [], public, bounds, foreign: None, deprecated: None, convert: None })
+    IFn(ast.FnDecl { name, span: sp, generics, params, ret: Some(ret), body: ast.Block { stmts, tail: Some(tail), span: sp }, test: None, bench: false, virtual: false, table: None, forall: [], contracts: [], public, bounds, foreign: None, deprecated: None, plat: None, convert: None })
 }
 
 fn self_ty(n: Str, gen: List[Str], sp: ast.Span) -> ast.TyExpr {
@@ -558,10 +558,12 @@ pub fn written(items: List[ast.Item], next: Int, shape: Option[Str]) -> (List[as
                     Some(ex(sp, EStruct(s.name, sp, fields)))
                 }
                 for d in ast.derived(s.derive) {
-                    out = out + one(fns, s.name, s.generics, s.bounds, s.public, d, value)
+                    out = out + on_plat(one(fns, s.name, s.generics, s.bounds, s.public, d, value), s.plat)
                     // only where the program uses the shape module: nothing else calls it
                     match shape {
-                        Some(q) if d.0 == "shape" && shapeless_fields(t, s, [s.name], d.1).is_empty() => out.push(shape_item(t, q, d.1, s.name, s.generics, s.bounds, s.public, Some(s), None)),
+                        Some(q) if d.0 == "shape" && shapeless_fields(t, s, [s.name], d.1).is_empty() => {
+                            out = out + on_plat([shape_item(t, q, d.1, s.name, s.generics, s.bounds, s.public, Some(s), None)], s.plat)
+                        },
                         _ => {},
                     }
                 }
@@ -572,9 +574,11 @@ pub fn written(items: List[ast.Item], next: Int, shape: Option[Str]) -> (List[as
                     Err(_) => None,
                 }
                 for d in ast.derived(e.derive) {
-                    out = out + one(fns, e.name, e.generics, e.bounds, e.public, d, value)
+                    out = out + on_plat(one(fns, e.name, e.generics, e.bounds, e.public, d, value), e.plat)
                     match shape {
-                        Some(q) if d.0 == "shape" && !e.variants.is_empty() && shapeless_variants(t, e, [e.name], d.1).is_empty() => out.push(shape_item(t, q, d.1, e.name, e.generics, e.bounds, e.public, None, Some(e))),
+                        Some(q) if d.0 == "shape" && !e.variants.is_empty() && shapeless_variants(t, e, [e.name], d.1).is_empty() => {
+                            out = out + on_plat([shape_item(t, q, d.1, e.name, e.generics, e.bounds, e.public, None, Some(e))], e.plat)
+                        },
                         _ => {},
                     }
                 }
@@ -588,6 +592,14 @@ pub fn written(items: List[ast.Item], next: Int, shape: Option[Str]) -> (List[as
         numbered.push(ids.item(i, mut id))
     }
     (numbered, id)
+}
+
+// What the compiler writes for a type is for the type's platforms.
+fn on_plat(items: List[ast.Item], plat: Option[(ast.Plat, List[ast.Span])]) -> List[ast.Item] {
+    items.map(|i| match i {
+        IFn(d) => IFn({ d with plat }),
+        other => other,
+    })
 }
 
 // ---------- `limen derive FILE` ----------
