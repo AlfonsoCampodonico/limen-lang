@@ -410,11 +410,14 @@ if os.path.exists(libxcrun):
     outside = xrun(["--grant", "env=DEVELOPER_DIR", "--no-sandbox"], with_dev(dev)) if built == 0 else ""
     ok("sandbox-developer-dir", built == 0 and inside == outside and "sandbox" not in inside, "inside %r, outside %r" % (inside, outside))
     # a developer directory in no app bundle and not under /Library/Developer
-    # (a home directory, say) opens nothing
-    plain_dev = os.path.join(tmp, "fake-dev")
+    # (a home directory, say) opens nothing. Not under `tmp`: that is in
+    # the user's temporary directory, which the sandbox always allows.
+    home_tmp = os.path.realpath(tempfile.mkdtemp(prefix="limen-sandbox-", dir=os.path.expanduser("~")))
+    plain_dev = os.path.join(home_tmp, "fake-dev")
     os.makedirs(os.path.join(plain_dev, "usr/lib"), exist_ok=True)
     shutil.copy(libxcrun, os.path.join(plain_dev, "usr/lib/"))
     home = xrun(["--grant", "env=DEVELOPER_DIR"], with_dev(plain_dev))
+    shutil.rmtree(home_tmp, ignore_errors=True)
     ok("sandbox-developer-dir-elsewhere", built == 0 and "sandbox blocked" in home, repr(home))
     # without TMPDIR (as on GitHub's runners) xcrun keeps its cache in the
     # user's temporary directory, which the sandbox then allows; and with

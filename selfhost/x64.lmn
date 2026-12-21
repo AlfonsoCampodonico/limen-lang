@@ -453,6 +453,16 @@ pub fn prologue(mut b: Bytes, frame: Int) {
     u32(mut b, frame)
 }
 
+// sub rsp, imm32 (0 until patched): returns the imm32's place
+pub fn sub_rsp32(mut b: Bytes) -> Int {
+    rex(mut b, true, 0, 4, false)
+    u8(mut b, 129)
+    modrm(mut b, 3, 5, 4)
+    let at = b.len()
+    u32(mut b, 0)
+    at
+}
+
 // leave; ret
 pub fn epilogue(mut b: Bytes) {
     u8(mut b, 201)
