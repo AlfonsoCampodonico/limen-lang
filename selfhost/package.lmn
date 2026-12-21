@@ -5,6 +5,7 @@
 //     [package]
 //     name = "app"
 //     edition = "2027"
+//     limen = "1.2"
 //
 //     [grants]
 //     fs = "data:ro"
@@ -25,10 +26,11 @@
 // Only the subset of TOML a manifest needs is read: tables, strings,
 // string arrays and inline tables. Every problem is E0321, at the place in
 // the file, with the OCaml reader's message, except an edition newer than
-// this compiler knows (E0327).
+// this compiler knows, or a `limen` release later than this one (E0327).
 use ast
 use diag
 use paths
+use release
 
 pub struct Manifest {
     pub name: Str,
@@ -380,6 +382,10 @@ pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
                     check_edition(e, k.span)?
                     m
                 },
+                ("package", VStr(v)) if k.name == "limen" => {
+                    check_limen(v, k.span, "this package")?
+                    m
+                },
                 ("package", _) => {
                     return Err(bad(k.span, "unknown or malformed key in [package]"))
                 },
@@ -465,6 +471,7 @@ pub fn parse_package(name: Str, file: Int, path: Str, src: Str) -> Result[List[D
         for k in t.keys {
             match k.value {
                 VStr(e) if k.name == "edition" => check_edition(e, k.span)?,
+                VStr(v) if k.name == "limen" => check_limen(v, k.span, "dependency `{name}`")?,
                 _ => {},
             }
         }
@@ -485,7 +492,7 @@ pub fn parse_package(name: Str, file: Int, path: Str, src: Str) -> Result[List[D
 // The editions this compiler checks, oldest first (SPEC.md section 20). A
 // package that names none is in the first, 1.0's.
 pub fn editions() -> List[Str] {
-    ["2027"]
+    release.editions().map(|e| e.0)
 }
 
 // `edition = "..."` in [package]: one this compiler knows; a later year is
@@ -501,6 +508,21 @@ fn check_edition(e: Str, span: ast.Span) -> Result[(), diag.Diag] {
         return Err(diag.error("E0327", span, "edition `{e}` needs a newer Limen than this one, which knows {all}"))
     }
     Err(diag.error("E0321", span, "`{e}` is not an edition; this Limen knows {all}"))
+}
+
+// `limen = "1.2"` in [package]: the oldest release the package builds
+// with, which this compiler must not be older than (E0327); a version that
+// is not two or three numbers is a malformed limen.toml (E0321). `who` is
+// "this package" or "dependency `name`".
+fn check_limen(v: Str, span: ast.Span, who: Str) -> Result[(), diag.Diag] {
+    let this = release.version()
+    match release.parse(v) {
+        None => Err(diag.error("E0321", span, "`limen = \"{v}\"` is not a release; write the oldest Limen the package builds with, as \"1.2\" or \"1.2.3\"")),
+        Some(need) if release.before(release.parse(this) ?? [0, 0, 0], need) => {
+            Err(diag.error("E0327", span, "{who} needs Limen {v} or later; this is {this}").note("install a newer Limen"))
+        },
+        Some(_) => Ok(()),
+    }
 }
 
 // The capability words of a dependency's `caps`, or of a line of [caps].

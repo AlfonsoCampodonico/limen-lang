@@ -57,6 +57,7 @@ use pkgcmds
 use prelude
 use pure
 use registry
+use release
 use rename
 use scaffold
 use schemagen
@@ -92,7 +93,7 @@ fn usage(color: Bool) -> Str {
             _ => { out = out + "\n" + heading(line) + "\n" },
         }
     }
-    out + "\nRun " + help_style(color, "1", "limen COMMAND --help") + " for command options.\n"
+    out + "\nRun " + help_style(color, "1", "limen COMMAND --help") + " for command options, " + help_style(color, "1", "limen --version") + " for this release.\n"
 }
 
 fn command_help(color: Bool, name: Str) -> Option[Str] {
@@ -153,6 +154,10 @@ fn main(root: Root) -> Int {
     match args {
         [] | ["-h"] | ["--help"] | ["help"] => {
             root.stdout.write(usage(help_color(root.env)))
+            return 0
+        },
+        ["--version"] => {
+            root.stdout.print("limen " + release.version())
             return 0
         },
         _ => {},

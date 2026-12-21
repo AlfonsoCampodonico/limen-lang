@@ -1,0 +1,100 @@
+// This compiler's release, as `limen --version` prints it and limen.toml's
+// `limen = "1.2"` is held to (SPEC.md section 20). The commit a release is
+// tagged at sets it to the tag's version (dev/release/release.sh refuses a
+// tag it does not match), so between releases it is the last one out.
+pub fn version() -> Str {
+    "0.9.5"
+}
+
+// The editions this compiler checks, oldest first, each with the release
+// that brought it (SPEC.md section 20). A package that names none is in the
+// first, 1.0's.
+pub fn editions() -> List[(Str, Str)] {
+    [("2027", "1.0")]
+}
+
+// The built-in methods added after 1.0, as (type, method, release):
+// `("Str", "shout", "1.1")`, written here by the release that adds one. In
+// a file whose edition came before that release, the file's own method of
+// that name on that type hides the built-in one (W0006) instead of
+// clashing with it (E0106). The methods of 1.0 and before are every
+// edition's.
+pub fn added_methods() -> List[(Str, Str, Str)] {
+    []
+}
+
+// The release that added built-in method `name` of type `tn`, when it is
+// in `added` and later than the release that brought `edition`.
+pub fn newer_method(added: List[(Str, Str, Str)], tn: Str, name: Str, edition: Str) -> Option[Str] {
+    let brought = editions().find(|e| e.0 == edition).map(|e| e.1) ?? "1.0"
+    let since = parse(brought) ?? [1, 0, 0]
+    match added.find(|m| m.0 == tn && m.1 == name) {
+        Some((_, _, r)) if before(since, parse(r) ?? [0, 0, 0]) => Some(r),
+        _ => None,
+    }
+}
+
+// The numbers of a version, `"1.2"` as [1, 2, 0], `"1.2.3"` as [1, 2, 3],
+// and what comes after a `-` left out (`"1.0.0-rc1"` is [1, 0, 0]); `None`
+// for anything else: two or three whole numbers, separated by dots.
+pub fn parse(v: Str) -> Option[List[Int]] {
+    let core = match v.index_of("-") {
+        Some(i) => v.slice(0, i),
+        None => v,
+    }
+    let parts = core.split(".")
+    if parts.len() < 2 || parts.len() > 3 {
+        return None
+    }
+    let mut ns: List[Int] = []
+    for p in parts {
+        if p == "" || !p.bytes().all(|c| c >= 48 && c <= 57) || p.len() > 9 {
+            return None
+        }
+        ns.push(p.parse_int() ?? 0)
+    }
+    if ns.len() == 2 {
+        ns.push(0)
+    }
+    Some(ns)
+}
+
+// Whether release `a` comes before release `b`, both as `parse` gives them.
+pub fn before(a: List[Int], b: List[Int]) -> Bool {
+    for (i, x) in a.with_index() {
+        let y = b.get(i) ?? 0
+        if x != y {
+            return x < y
+        }
+    }
+    false
+}
+
+test "versions parse" {
+    assert_eq(parse("1.2"), Some([1, 2, 0]))
+    assert_eq(parse("1.2.3"), Some([1, 2, 3]))
+    assert_eq(parse("1.0.0-rc1"), Some([1, 0, 0]))
+    assert_eq(parse("1"), None)
+    assert_eq(parse("1.2.3.4"), None)
+    assert_eq(parse("1.x"), None)
+    assert_eq(parse("v1.2"), None)
+    assert_eq(parse("1..2"), None)
+    assert_eq(parse(version()).is_some(), true)
+}
+
+test "a method added after the file's edition is newer" {
+    let added = [("Str", "shout", "1.1"), ("List", "chunks", "1.0.2")]
+    assert_eq(newer_method(added, "Str", "shout", "2027"), Some("1.1"))
+    assert_eq(newer_method(added, "List", "chunks", "2027"), Some("1.0.2"))
+    assert_eq(newer_method(added, "Str", "chunks", "2027"), None)
+    assert_eq(newer_method(added, "Str", "len", "2027"), None)
+    assert_eq(newer_method([("Str", "trim", "1.0")], "Str", "trim", "2027"), None)
+}
+
+test "versions order" {
+    assert_eq(before([0, 9, 5], [1, 2, 0]), true)
+    assert_eq(before([1, 1, 9], [1, 2, 0]), true)
+    assert_eq(before([1, 2, 0], [1, 2, 0]), false)
+    assert_eq(before([1, 2, 1], [1, 2, 0]), false)
+    assert_eq(before([2, 0, 0], [1, 9, 9]), false)
+}

@@ -43,6 +43,9 @@ git rev-parse -q --verify "refs/tags/$tag" >/dev/null || die "no tag $tag; tag t
 [ "$(git rev-parse HEAD)" = "$(git rev-parse "$tag^{commit}")" ] \
   || die "HEAD is not $tag; run: git checkout $tag"
 git diff --quiet HEAD -- || die "the tree has uncommitted changes to tracked files"
+# `limen --version` and limen.toml's `limen = "1.2"` go by this
+own=$(sed -n 's/^    "\([0-9][0-9.a-z-]*\)"$/\1/p' selfhost/release.lmn | head -n 1)
+[ "$own" = "$v" ] || die "selfhost/release.lmn says $own; set version() to \"$v\" in the release commit"
 [ -s "$notes" ] || die "no release notes at $notes"
 for t in docker cc curl shasum gh git tar python3 make gpg gpgv; do
   command -v "$t" >/dev/null || die "$t is not installed"
