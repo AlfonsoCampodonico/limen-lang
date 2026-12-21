@@ -681,11 +681,16 @@ of it breaks code, so it can land in a 1.x.
   the files beside it, then the root's, with a plain `use`. And a name of
   one's own for a module, `use json as j`, where two `use` lines giving
   one name to two modules are E0407.
-- Code for one platform. Nothing in a program says that a function, a
-  foreign block or a test is for macOS or for Linux alone. Both
-  compilers have to check the code of every platform, not only the one
-  they run on, and a capability used on one only still shows in
-  `limen caps`. Cross-compilation makes this matter.
+- Code for one platform (done). `@os("linux")` and `@arch("arm64")` on a
+  function, type, interface, foreign block, test or bench; `platform.os`
+  and `platform.arch`, whose `if` and `match` narrow what the code inside
+  may use (E0160 otherwise); one function declared per platform with the
+  same signature (E0161). The compiler checks every platform's code
+  wherever it runs, `limen caps` and `limen doc` say which platforms an
+  item is for, a build keeps only its own platform's code, and `limen
+  test` reports the tests for other platforms as skipped. Next, with
+  cross-compilation: a `--target` that builds another platform's code
+  (LIMEN_PLATFORM already prunes for one, for tests).
 - Interfaces with default methods: a method written once over the others,
   which a type may still write for itself (done): an interface method with
   a body, reached through a bound or a `dyn` value.

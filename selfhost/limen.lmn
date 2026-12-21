@@ -54,7 +54,9 @@ use package
 use paths
 use phases
 use pkgcmds
+use platforms
 use prelude
+use prune
 use pure
 use registry
 use rename
@@ -850,7 +852,7 @@ fn caps_json(cx: Ctx, file: Str) -> Int {
         }
         let pure = i.caps.is_empty() && !i.callbacks && !i.shares
         let libs = if i.caps.contains("Foreign") { i.libs } else { [] }
-        "\{\"name\":{diag.jstr(i.name)},\"caps\":[{strs(i.caps)}],\"via\":\{{via}},\"callbacks\":{i.callbacks},{cb_via}\"shares\":{i.shares},\"pure\":{pure},\"pure_if\":[{strs(i.pure_if)}],\"libs\":[{strs(libs)}]}"
+        "\{\"name\":{diag.jstr(i.name)},\"caps\":[{strs(i.caps)}],\"via\":\{{via}},\"callbacks\":{i.callbacks},{cb_via}\"shares\":{i.shares},\"pure\":{pure},\"pure_if\":[{strs(i.pure_if)}],\"libs\":[{strs(libs)}]{if i.platforms == "" { "" } else { ",\"platforms\":" + diag.jstr(i.platforms) }}}"
     }
     let emb = |e: rename.Embedded| "\{\"module\":{diag.jstr(e.module)},\"path\":{diag.jstr(e.path)},\"bytes\":{e.size}}"
     let roots = (f.loaded.manifest.map(|m| m.embed_roots) ?? []).map(|r| diag.jstr(r.0))
@@ -883,7 +885,8 @@ fn caps_of(cx: Ctx, file: Str, all: Bool) -> Int {
     let width = infos.fold(0, |w, i| w.max(i.name.len()))
     for i in infos {
         let what = caps.describe(i)
-        out.print(i.name + spaces(width - i.name.len()) + "  " + what)
+        let only = if i.platforms == "" { "" } else { " ({i.platforms} only)" }
+        out.print(i.name + spaces(width - i.name.len()) + "  " + what + only)
     }
     // files read at compile time: changing one changes the program; the
     // directories outside the package they may come from first
@@ -1035,7 +1038,7 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
     let builder = native.Builder { setting: n, exec, fs, dev: m.dev, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls() }
     let exe = m.target ?? default_output(file)
     // an unchanged program's build is found by its stamp, without its C
-    let slot = if stamped(m) { cx.stamps.slot(fs, "build", stamp_flags(m), file) } else { cx.stamps.no_slot(fs, file) }
+    let slot = if stamped(m) { cx.stamps.slot(fs, "build", stamp_flags(m) + platform_flag(env), file) } else { cx.stamps.no_slot(fs, file) }
     match slot.read() {
         Some(e) => match again(cx, builder, e, exe) {
             Some(r) => {
@@ -1052,7 +1055,8 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
     // finds mistakes: the warnings are for `check`, `check --strict` and
     // the editor
     let (loaded, plan) = if units_build(n, m) && env.get("LIMEN_KEEP_CHECKED") != Some("0") { dev_load(cx, n, file, git, m.tests)? } else { (load_with(err, fs, cx.place, file, m.dev, git, cx.tm)?, None) }
-    let mut f = loaded
+    let (pf, plan) = on_platform(cx, exec, env, file, git, loaded, plan)
+    let mut f = pf
     if m.dev {
         f.warnings = []
         f.all = f.errors
@@ -1068,6 +1072,35 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
         },
         r => r,
     }
+}
+
+// Whether the program's text says anything of platforms (SPEC 4,
+// Platforms): `@os`, `@arch` or `platform.`. Only such a program needs
+// what `on_platform` does; the text is looked at, not the items, since a
+// development build may have left unchanged bodies out.
+fn says_platform(f: Front) -> Bool {
+    f.loaded.files.any(|s| s.text.contains("platform.") || s.text.contains("@os") || s.text.contains("@arch"))
+}
+
+// The program `f` (checked for every platform) as a build for this machine
+// sees it: loaded again in full, what other platforms are for left out
+// (selfhost/prune.lmn) and checked again. The warnings stay those of the
+// whole program.
+fn on_platform(cx: Ctx, exec: Exec, env: Env, file: Str, git: gitdeps.Git, f: Front, plan: Option[Plan]) -> (Front, Option[Plan]) {
+    if !f.errors.is_empty() || !says_platform(f) {
+        return (f, plan)
+    }
+    let p = loader.load_timed(cx.fs, sources.std(), cx.place, file, Some(git), cx.tm)
+    if !p.diags.is_empty() || !platforms.mentioned(p.items) {
+        return (if p.diags.is_empty() { checked(cx.fs, cx.place, p, cx.tm) } else { f }, None)
+    }
+    let (os, arch) = prune.host(exec, env)
+    let pr = prune.for_platform(p.items, os, arch, p.next_id)
+    let g = checked(cx.fs, cx.place, { p with items: pr.items, next_id: pr.next_id }, cx.tm)
+    if !g.errors.is_empty() {
+        return (g, None)
+    }
+    ({ g with warnings: f.warnings, all: g.errors + f.warnings }, None)
 }
 
 // Whether a build is made of units (native.unit_objects): a development
@@ -1136,7 +1169,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
     }
     // a build made before is found by what its C is made from, without
     // lowering the program or generating the C (selfhost/stamp.lmn)
-    let entry = if stamped(m) && !m.emit_c { cx.stamps.program_entry(fs, f.loaded, stamp_flags(m)) } else { None }
+    let entry = if stamped(m) && !m.emit_c { cx.stamps.program_entry(fs, f.loaded, stamp_flags(m) + platform_flag(env)) } else { None }
     let earlier = match entry {
         Some(e) => cx.stamps.program_read(fs, e),
         None => None,
@@ -1270,6 +1303,15 @@ fn stamp_flags(m: Mode) -> List[Str] {
     let on = |b: Bool, name: Str| if b { [name] } else { [] }
     on(m.dev, "dev") + on(m.tests, "tests") + on(m.profile, "profile") + on(m.for_run, "for-run") + on(m.for_test, "for-test") + on(m.bench, "bench") + on(m.json, "json") + match m.pattern {
         Some(t) => ["select", t],
+        None => [],
+    }
+}
+
+// LIMEN_PLATFORM, which builds another platform's code (prune.host): its
+// builds are not this machine's.
+fn platform_flag(env: Env) -> List[Str] {
+    match env.get("LIMEN_PLATFORM") {
+        Some(p) => ["platform", p],
         None => [],
     }
 }
@@ -1703,6 +1745,11 @@ fn eval_cmd(cx: Ctx, root: Root, file: Str, args: List[Str]) -> Int {
         for d in f.warnings {
             cx.err.write(d.render(f.files) + "\n")
         }
+        report(cx.err, f)
+        return 1
+    }
+    let (f, _) = on_platform(cx, root.exec, root.env, file, cx.git, f, None)
+    if !f.errors.is_empty() {
         report(cx.err, f)
         return 1
     }
@@ -2708,7 +2755,7 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
         if order.is_empty() {
             out.print(if o.pattern.is_none() { "no tests" } else { "no tests match" })
         } else {
-            out.write("{count_of(tests.len(), "test")}{if benches.is_empty() { "" } else { ", " + count_of(benches.len(), "bench") }} in {count(order.len(), "file")}, {failed} failed ({fmt_ms(total)})\n")
+            out.write("{count_of(tests.len() - tests.count(|t| skipped_test(t.1.0).is_some()), "test")}{if benches.is_empty() { "" } else { ", " + count_of(benches.len(), "bench") }} in {count(order.len(), "file")}, {failed} failed{skipped_note(tests.map(|t| t.1.0))} ({fmt_ms(total)})\n")
         }
     }
     if failed == 0 { 0 } else { 1 }
@@ -2798,7 +2845,7 @@ fn run_tests(cx: Ctx, root: Root, o: TestOpts, b: Built, start: Int) -> Int {
         for t in benches {
             say_bench(out, width, "", t)
         }
-        out.write("{count_of(tests.len(), "test")}{if benches.is_empty() { "" } else { ", " + count_of(benches.len(), "bench") }}, {failed} failed ({fmt_ms(total)})\n")
+        out.write("{count_of(tests.len() - tests.count(|t| skipped_test(t.0).is_some()), "test")}{if benches.is_empty() { "" } else { ", " + count_of(benches.len(), "bench") }}, {failed} failed{skipped_note(tests.map(|t| t.0))} ({fmt_ms(total)})\n")
         match report {
             Some(r) => out.write(coverage.to_text(r)),
             None => {},
@@ -2816,6 +2863,12 @@ fn count_of(n: Int, what: Str) -> Str {
 // project, else "".
 fn test_json(file: Str, t: (Str, Result[(), (Str, Str)], Int)) -> Str {
     let secs = |ms: Int| "{ms.to_float() / 1000.0}"
+    match skipped_test(t.0) {
+        Some((n, plat)) => {
+            return "\{" + file_field(file) + "\"name\":{diag.jstr(n)},\"ok\":true,\"skipped\":true,\"platforms\":{diag.jstr(plat)},\"seconds\":0}"
+        },
+        None => {},
+    }
     "\{" + file_field(file) + "\"name\":{diag.jstr(t.0)}" + match t.1 {
         Ok(_) => ",\"ok\":true",
         Err(e) => fail_json(e),
@@ -2839,9 +2892,28 @@ fn fail_json(e: (Str, Str)) -> Str {
 
 // A test's line of the report, its name after `file: ` in a run of the
 // whole project.
+// A test for other platforms, which a build keeps as one that does
+// nothing (prune.lmn): its name, then a tab and the platforms it is for.
+fn skipped_test(name: Str) -> Option[(Str, Str)] {
+    name.index_of("\t").map(|i| (name.slice(0, i), name.slice(i + 1, name.len())))
+}
+
+// ", 1 skipped" after the count of tests, when some were for other platforms.
+fn skipped_note(names: List[Str]) -> Str {
+    let n = names.count(|t| skipped_test(t).is_some())
+    if n == 0 { "" } else { ", {n} skipped" }
+}
+
 fn say_test(out: Stdout, file: Str, t: (Str, Result[(), (Str, Str)], Int)) {
     let (name, r, ms) = t
     let name = if file == "" { name } else { file + ": " + name }
+    match skipped_test(name) {
+        Some((n, plat)) => {
+            out.write("skip  {n} (for {plat})\n")
+            return
+        },
+        None => {},
+    }
     match r {
         Ok(_) => out.write("ok    {name} ({fmt_ms(ms)})\n"),
         Err(e) => say_fail(out, name, e),

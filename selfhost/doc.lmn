@@ -190,6 +190,21 @@ fn attr_line(text: Str, a: Option[(Str, ast.Span)]) -> Str {
     }
 }
 
+// The platforms an item is for, as `@os("linux")` and `@arch("arm64")`
+// on their own line; written out from what they mean, since a foreign
+// block's are on the block.
+fn plat_line(p: Option[(ast.Plat, List[ast.Span])]) -> Str {
+    match p {
+        Some((pl, _)) if !ast.plat_is_any(pl) => {
+            let words = |ws: List[Str]| ws.map(|w| "\"{w}\"").join(", ")
+            let os = if pl.os.is_empty() { [] } else { ["@os({words(pl.os)})"] }
+            let arch = if pl.arch.is_empty() { [] } else { ["@arch({words(pl.arch)})"] }
+            (os + arch).join("\n") + "\n"
+        },
+        _ => "",
+    }
+}
+
 // A function's attributes, `@deprecated(...)` and `@encode`, each on its
 // line, in the order they are written.
 fn fn_attrs(text: Str, d: ast.FnDecl) -> Str {
@@ -298,7 +313,7 @@ pub fn of_file(all: Bool, name: Str, text: Str, f: ast.File) -> ModuleDoc {
                 if d.test.is_some() || !shown(d.public) {
                     continue
                 }
-                let sig = fn_attrs(text, d) + fn_sig(text, d)
+                let sig = plat_line(d.plat) + fn_attrs(text, d) + fn_sig(text, d)
                 let doc = doc_above(text, bs, d.span.lo)
                 if is_method(d) {
                     methods.push((self_type(d), Member { name: d.name, sig, doc }))
@@ -311,14 +326,14 @@ pub fn of_file(all: Bool, name: Str, text: Str, f: ast.File) -> ModuleDoc {
                     continue
                 }
                 let fields = shown_fields(s, all).map(|fd| Member { name: fd.name, sig: field_sig(text, s, fd), doc: doc_above(text, bs, fd.span.lo) })
-                types.push(entry("struct", s.name, attr_line(text, s.deprecated) + struct_sig(text, s, all), doc_above(text, bs, s.span.lo), fields))
+                types.push(entry("struct", s.name, plat_line(s.plat) + attr_line(text, s.deprecated) + struct_sig(text, s, all), doc_above(text, bs, s.span.lo), fields))
             },
             IEnum(e) => {
                 if !shown(e.public) {
                     continue
                 }
                 let vs = e.variants.map(|v| Member { name: v.name, sig: variant_sig(text, v), doc: doc_above(text, bs, v.span.lo) })
-                types.push(entry("enum", e.name, attr_line(text, e.deprecated) + enum_sig(text, e), doc_above(text, bs, e.span.lo), vs))
+                types.push(entry("enum", e.name, plat_line(e.plat) + attr_line(text, e.deprecated) + enum_sig(text, e), doc_above(text, bs, e.span.lo), vs))
             },
             IIface(i) => {
                 if !shown(i.public) {
@@ -326,7 +341,7 @@ pub fn of_file(all: Bool, name: Str, text: Str, f: ast.File) -> ModuleDoc {
                 }
                 let ms = i.methods.map(|m| Member { name: m.name, sig: iface_method_sig(text, i.mut_self, m, i.contracts), doc: doc_above(text, bs, m.span.lo) })
                 let head = pub_kw(i.public) + "interface " + i.name + generics("", i.generics, [])
-                types.push(entry("interface", i.name, attr_line(text, i.deprecated) + block_sig(head, ms.map(|m| m.sig)), doc_above(text, bs, i.span.lo), ms))
+                types.push(entry("interface", i.name, plat_line(i.plat) + attr_line(text, i.deprecated) + block_sig(head, ms.map(|m| m.sig)), doc_above(text, bs, i.span.lo), ms))
             },
             IType(a) => {
                 if !shown(a.public) {

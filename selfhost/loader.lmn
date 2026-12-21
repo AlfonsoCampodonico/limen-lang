@@ -298,7 +298,7 @@ fn examples(src: Str, items: List[ast.Item], mut next: Int) -> Result[List[ast.I
                 },
             }
             let sp = ast.Span { file: 0, lo: tick, hi: tick + 3 }
-            let d = ast.FnDecl { name: "example#{out.len() + 1}", span: sp, generics: [], params: [], ret: None, body, test: Some(name), bench: false, virtual: false, table: None, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, convert: None }
+            let d = ast.FnDecl { name: "example#{out.len() + 1}", span: sp, generics: [], params: [], ret: None, body, test: Some(name), bench: false, virtual: false, table: None, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, plat: example_plat(bs, lines, j + 1, items), convert: None }
             out.push(ids.item(IFn(d), mut next))
         }
         k = j + 1
@@ -348,6 +348,37 @@ fn bytes_text(bs: List[Int], lo: Int, hi: Int) -> Str {
 
 // The item a comment ending before line `k` documents: the one on the
 // first line after it that is not a comment or an attribute.
+// The platforms of the item an example is about: its test is for them too.
+fn example_plat(bs: List[Int], lines: List[(Int, Int)], k: Int, items: List[ast.Item]) -> Option[(ast.Plat, List[ast.Span])] {
+    let mut k = k
+    while k < lines.len() && (comment_mark(bs, lines[k]).is_some() || bytes_text(bs, lines[k].0, lines[k].1).trim().starts_with("@")) {
+        k = k + 1
+    }
+    if k >= lines.len() {
+        return None
+    }
+    let (a, b) = lines[k]
+    let on = |sp: ast.Span| sp.lo >= a && sp.lo <= b
+    for i in items {
+        match i {
+            IFn(d) if on(d.span) => {
+                return d.plat.map(|p| (p.0, []))
+            },
+            IStruct(x) if on(x.span) => {
+                return x.plat.map(|p| (p.0, []))
+            },
+            IEnum(x) if on(x.span) => {
+                return x.plat.map(|p| (p.0, []))
+            },
+            IIface(x) if on(x.span) => {
+                return x.plat.map(|p| (p.0, []))
+            },
+            _ => {},
+        }
+    }
+    None
+}
+
 fn example_item(bs: List[Int], lines: List[(Int, Int)], k: Int, items: List[ast.Item]) -> Option[Str] {
     let mut k = k
     while k < lines.len() && (comment_mark(bs, lines[k]).is_some() || bytes_text(bs, lines[k].0, lines[k].1).trim().starts_with("@")) {
@@ -996,7 +1027,7 @@ fn defaults(f: ast.IfaceDecl) -> List[ast.Item] {
                 let named = |n: Str| ast.TyExpr { desc: TyName(n, []), span: m.span }
                 let this = ast.Param { name: "self", span: m.span, ty: named("Self"), default: None, mutable: f.mut_self.contains(m.name) }
                 let bound = ast.Bound { name: "Self", ifaces: [ast.TyExpr { desc: TyName(f.name, f.generics.map(named)), span: m.span }] }
-                out.push(IFn(ast.FnDecl { name: f.name + "$" + m.name, span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, virtual: false, table: None, forall: [], contracts: [], public: f.public, bounds: [bound], foreign: None, deprecated: None, convert: None }))
+                out.push(IFn(ast.FnDecl { name: f.name + "$" + m.name, span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, virtual: false, table: None, forall: [], contracts: [], public: f.public, bounds: [bound], foreign: None, deprecated: None, plat: f.plat, convert: None }))
             },
             None => {},
         }
@@ -1021,7 +1052,7 @@ fn vias(f: ast.IfaceDecl) -> List[ast.FnDecl] {
                 let bound = ast.Bound { name: "Self", ifaces: [ast.TyExpr { desc: TyName(f.name, f.generics.map(named)), span: m.span }] }
                 let args = m.params.map(|p| if p.mutable { e(EMut(e(EVar(p.name)))) } else { e(EVar(p.name)) })
                 let body = ast.Block { stmts: [], tail: Some(e(EMethod(e(EVar("self")), m.name, m.span, args))), span: m.span }
-                out.push(ast.FnDecl { name: f.name + "$" + m.name + "$via", span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, virtual: false, table: None, forall: [], contracts: cs.1, public: f.public, bounds: [bound], foreign: None, deprecated: None, convert: None })
+                out.push(ast.FnDecl { name: f.name + "$" + m.name + "$via", span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, virtual: false, table: None, forall: [], contracts: cs.1, public: f.public, bounds: [bound], foreign: None, deprecated: None, plat: f.plat, convert: None })
             },
             None => {},
         }
@@ -1093,6 +1124,7 @@ fn refined_fns(a: ast.AliasDecl, r: ast.Refine) -> List[ast.Item] {
         bounds: [],
         foreign: None,
         deprecated: None,
+        plat: None,
         convert: Some((conv, sp)),
         forall: [],
         contracts: [],

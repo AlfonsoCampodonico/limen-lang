@@ -1,0 +1,4 @@
+@os("darwin")
+fn f() {}
+
+fn main(root: Root) {}

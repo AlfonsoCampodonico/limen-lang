@@ -256,11 +256,43 @@ pub struct ObjectMeta {
 | `@tag("word", ...)` | a named struct field | a library's own words for the field, one or more plain strings, none empty and none twice (E0128). The compiler gives them no meaning: the field's shape carries them (Derive, below, and section 19, `shape`), where a library reads them. A library names its words after itself, `@tag("table.skip", "table.width=12")`, so that two libraries' do not meet |
 | `@field(n)`, `@field(n, kind)` | a named struct field, or an enum variant with at most one value | the field's or variant's number in protobuf (section 19, protobuf), and how it writes a number, `sint`, `fixed`, `sfixed` or `float`, not on a variant without a value: 1 to 536870911 and not 19000 to 19999 on a field or a variant with a value (a oneof's), 0 to 2147483647 on another variant (E0128 otherwise), unique within its struct or enum (E0124; a variant without one has its index) |
 | `@encode`, `@decode` | a function with a body that is not a method, at most one of the two | the function converts a type to (`@encode`) or from (`@decode`) its representation in json, yaml, sql and protobuf (section 19, json); no arguments |
+| `@os("linux", ...)`, `@arch("arm64", ...)` | a function or method, struct, enum, interface, test or bench, or a `foreign` block | the platforms the item is for: systems of `linux` and `macos`, processors of `x86_64` and `arm64`, each named at most once; another word is E0128 (Platforms, below) |
 | `@derive(name, ...)` | a struct or an enum, not a C struct | what the compiler checks or writes for the type (Derive, below): `eq`, `ord`, `hash`, `show`, `default`, `shape`, at least one, each at most once (E0128); another name is E0131 |
 
 A use of a deprecated item from another file than the one that declares it is warning W0003, "`load` is deprecated: use load_all", at the name as written: a call or a function used as a value, a type in a signature, a struct literal or pattern, a field read or set, a method call, a variant built or matched, an interface as a bound or `dyn`, an alias. Each written use is reported once. Uses inside the declaring file are not reported, so a module can keep using what it retires; `limen check --json` carries the warning like any other, and the program builds and runs the same.
 
 `limen fmt` puts an item's attributes on their own line above it, each on its own, and a field's or variant's on its line after it, `@key` first, then `@field`, then `@tag`, then `@deprecated`.
+
+### Platforms
+
+Most code runs anywhere Limen does. Some is for one system or processor: a foreign function only Linux's C library has, a struct with the layout of macOS's `struct stat`. `@os` and `@arch` say so:
+
+```
+@os("linux")
+foreign "c" {
+    fn epoll_create1(flags: Int32) -> Int32
+}
+
+@os("linux")
+fn page_size() -> Int { 4096 }
+
+@os("macos")
+fn page_size() -> Int { 16384 }
+
+fn backend() -> Str {
+    match platform.os {
+        Linux => "epoll",
+        MacOS => "kqueue",
+    }
+}
+```
+
+- `@os` names systems, `linux` and `macos`; `@arch` names processors, `x86_64` and `arm64`. An item with both is for those systems on those processors. An item with neither is for every platform. On a `foreign` block they apply to each declaration in it, which may narrow them with its own.
+- A method without its own is for the platforms of its receiver's type.
+- `platform.os` and `platform.arch` are the platform the program is built for, values of the prelude's `enum Os { Linux, MacOS }` and `enum Arch { X86_64, Arm64 }`. A local variable or module named `platform` hides them.
+- **Checking.** Every platform's code is checked, whatever machine the compiler runs on. An item is used (called, named as a type, built, matched, a method called) only in code that runs on no other platforms than it is for: an item marked the same or narrower, or a branch that only runs there. The branches that narrow are the `then` of an `if` whose condition is `platform.os == V` or `!=`, or `platform.arch` compared the same way, or such comparisons joined with `&&` (any other part of the `&&` changes nothing), with `!` before it swapping the two; the `else` of such an `if` when the whole condition is one comparison; and each arm of a `match platform.os` or `match platform.arch`, for the variants its pattern names (`_` and a name: those the arms before it left). Another use is E0160, at the use.
+- **One declaration per platform.** A function may be declared more than once when the declarations' platforms do not overlap. They have the same signature (E0161), so a call made where several of them can run is checked against any one; a call is fine where the platforms it runs on are all covered by one of them or another. Any other name declared twice is E0106 as before.
+- **Building.** A build keeps the items for the platform it is made for, the machine `limen` runs on, and leaves the rest out, as if they were not written; in a narrowed branch or arm that cannot run there, the code is left out too (it would panic, and never runs). So a program uses a foreign function that only one system's C library has without failing to link on the other. `limen run`, `test` and `eval` build the same way. `limen check`, the editor and `limen caps` see every platform's items; `limen caps` says which platforms a function is for. A test or bench for other platforms is not run, and `limen test` says it was skipped.
 
 ### Derive
 
@@ -2182,6 +2214,8 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0144 | an `ensures` on a generator |
 | E0150 | a format spec in an interpolation that does not parse, or asks the value for what its type does not have (`{n:.2}` on an `Int`, `{s:x}` on a `Str`) |
 | E0151 | a value in a tagged string that the tag does not take and that cannot be lifted into the type it takes, or a tag whose value type is not known |
+| E0160 | an item for fewer platforms than the code using it runs on, outside a branch narrowed to them (section 4, Platforms) |
+| E0161 | declarations of one function for different platforms with different signatures |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
