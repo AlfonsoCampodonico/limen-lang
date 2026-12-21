@@ -26,7 +26,7 @@ isep    ::= ws "," ws | sp "\n" ws
 stsep   ::= sp (";" | "\n") ws
 
 # ---------- items ----------
-top      ::= use | (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias) | (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum) | (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | test | bench | foreign
+top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias) | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum) | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (test | bench | foreign)
 use      ::= "use" sp1 ident ("/" ident)* (sp1 "as" sp1 ident)?
 # another name for a type: `type Pair[T] = (T, T)`
 alias    ::= "type" sp1 ident sp generics? sp "=" sp type (sp "where" sp1 refine)?
@@ -58,7 +58,7 @@ dvalue   ::= "-"? (float | int) | plainstr | "true" | "false" | "None" | "(" ws 
 # `...` makes a function variadic; `= "name"` names the C function;
 # `blocking fn` runs the call off the task's thread.
 foreign  ::= "foreign" sp1 plainstr sp "{" ws (fitem (stsep fitem)* stsep?)? ws "}"
-fitem    ::= (dep asep)? ("pub" sp1)? (("blocking" sp1)? ffn | fstruct)
+fitem    ::= plat (dep asep)? ("pub" sp1)? (("blocking" sp1)? ffn | fstruct)
 ffn      ::= "fn" sp1 ident sp "(" ws fparams? ws ")" (sp "->" sp type)? (sp "=" sp plainstr)? contract*
 fparams  ::= (mparam isep)* "..." (isep mparam)* (ws ",")? | mparam (isep mparam)* (ws ",")?
 fstruct  ::= "struct" sp1 ident sp "{" ws (cfield (isep cfield)* (ws ",")?)? ws "}"
@@ -85,7 +85,7 @@ vpay     ::= ident sp "(" ws type (isep type)* (ws ",")? ws ")"
 vone     ::= ident sp "(" ws type (ws ",")? ws ")"
 
 # ---------- attributes ----------
-# Only the seven the compiler knows: `@deprecated("msg")` before a
+# Only the nine the compiler knows: `@deprecated("msg")` before a
 # declaration (on its line or the lines above), a field or a variant;
 # `@key("k")` before a field, each with one plain one-line
 # string; `@field(n)` before a field or a variant with at most one value,
@@ -95,6 +95,13 @@ vone     ::= ident sp "(" ws type (ws ",")? ws ")"
 # the compiler writes for it, each at most once (which a grammar does not
 # count); `@tag(...)` after a field's type, with plain one-line strings. On a field or a variant they go before its name or after its type
 # or payload, on that line. Each at most once, in any order.
+# `@os(...)` and `@arch(...)` before an item (not a `use`) or a declaration
+# in a `foreign` block, on the lines above it, with the systems or the
+# processors it is for; each at most once (which a grammar does not count)
+plat     ::= (pattr asep)*
+pattr    ::= "@os(" ws osw (isep osw)* (ws ",")? ws ")" | "@arch(" ws archw (isep archw)* (ws ",")? ws ")"
+osw      ::= "\"linux\"" | "\"macos\""
+archw    ::= "\"x86_64\"" | "\"arm64\""
 dep      ::= "@deprecated(" fkey ")"
 key      ::= "@key(" fkey ")"
 fnum     ::= "@field(" ws int (isep kind)? (ws ",")? ws ")"
