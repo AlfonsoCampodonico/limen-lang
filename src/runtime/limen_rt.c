@@ -3991,6 +3991,11 @@ W_RT int w_parse_addr(WStr *a, char *host, size_t hn, int *port) {
   *port = p;
   return 1;
 }
+#if !defined(LIMEN_WASM) || defined(LIMEN_WASM_LIB)
+#define W_HAS_CONNS 1
+#else
+#define W_HAS_CONNS 0
+#endif
 #ifndef LIMEN_WASM /* the poller, sockets, TLS and waiting for stdin: the WebAssembly build has its own (end of this file) */
 int w_poll_fd = -1;
 pthread_once_t w_poll_once = PTHREAD_ONCE_INIT;
@@ -4125,6 +4130,8 @@ W_RT void w_sock_release_fd(int fd) {
   if (fd >= 0) close(fd);
 }
 
+#endif /* !LIMEN_WASM */
+#if W_HAS_CONNS   /* and in a WebAssembly library, whose connections are JavaScript's */
 /* Socket operations are bracketed by enter/leave. close() shuts the socket
    down at once (waking blocked tasks, which then see `closing`), but the
    descriptor is only released when no operation is in progress, so its
@@ -4147,12 +4154,18 @@ W_RT void Cap_sock_close(WCap *c) {
   if (__atomic_exchange_n(&c->closing, 1, __ATOMIC_SEQ_CST)) return;
   int fd = __atomic_load_n(&c->fd, __ATOMIC_SEQ_CST);
   if (fd >= 0) {
+#ifdef LIMEN_WASM
+    w_fd_wake_all(fd);
+#else
     if (c->tls && c->kind == CAP_CONN) w_tls_close_notify(c);
     shutdown(fd, SHUT_RDWR);
     if (fd < W_MAX_FD && __atomic_load_n(&w_poll_fd, __ATOMIC_ACQUIRE) >= 0) w_fd_wake_all(fd);
+#endif
   }
   if (__atomic_load_n(&c->inflight, __ATOMIC_SEQ_CST) == 0) w_sock_really_close(c);
 }
+#endif
+#ifndef LIMEN_WASM
 
 W_RT void w_nonblock(int fd) {
   fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
@@ -4297,6 +4310,8 @@ W_RT WIo Cap_listen_on(WCap *l, WStr *addr) {
   w_rv_inherit(c, l);
   return io_ok_ptr(c);
 }
+#endif /* !LIMEN_WASM */
+#if W_HAS_CONNS   /* and in a WebAssembly library, whose connections are JavaScript's */
 /* One task at a time may wait to read (or accept) and one to write: an
    operation takes the slot when it first has to wait and keeps it until it
    returns, and another that has to wait meanwhile fails. The interpreter
@@ -4309,6 +4324,8 @@ W_RT int w_sock_claim(int *slot, int *held) {
   return 1;
 }
 W_RT void w_sock_unclaim(int *slot, int held) { if (held) __atomic_store_n(slot, 0, __ATOMIC_RELEASE); }
+#endif
+#ifndef LIMEN_WASM
 W_RT WIo Cap_accept(WCap *l) {
   int fd = w_sock_enter(l);
   if (fd < 0) return io_err(2, "listener is closed");
@@ -4399,6 +4416,8 @@ W_RT ssize_t w_conn_step(WCap *c, int fd, int wr, char *buf, size_t n, int *dir,
     return -2;
   }
 }
+#endif /* !LIMEN_WASM */
+#if W_HAS_CONNS   /* and in a WebAssembly library, whose connections are JavaScript's */
 /* Park a connection's reader (or writer) until the socket is ready in
    direction dir: 0 when it is, -1 if another task holds that side, -2 if
    cancelled. When TLS has to wait on the other side, which that side's
@@ -4489,6 +4508,9 @@ W_RT WIo Cap_conn_write_until(WCap *c, WStr *s, int64_t at, int64_t ms) {
   if (cancelled) w_cancel_unwind();
   return r;
 }
+
+#endif
+#ifndef LIMEN_WASM
 
 /* ---------- UDP ---------- */
 
@@ -5189,7 +5211,9 @@ W_RT WStr *w_block_str(WBlock *b) {
   WStr *s = b->res;
   b->res = NULL;
   WCatch **slot = w_catch_slot();
-  if (slot && *slot) w_hdr_link(&(*slot)->objs, (WHdr *)s - 1);
+  WHdr *h = (WHdr *)s - 1;
+  /* a call that ran here rather than on the pool allocated it on the list */
+  if (slot && *slot && !h->prev) w_hdr_link(&(*slot)->objs, h);
   return s;
 }
 #ifndef LIMEN_WASM /* the blocking-call pool: the WebAssembly build has its own (end of this file) */
@@ -6778,17 +6802,104 @@ static WIo w_wasm_addr(WCap *c, WStr *addr, bool udp, const char *what) {
   snprintf(m, sizeof m, "%s: there are no sockets in WebAssembly", what);
   return io_err(2, m);
 }
-W_RT WIo Cap_listen_on(WCap *l, WStr *addr) { return w_wasm_addr(l, addr, false, "listen"); }
-W_RT WIo Cap_listen_on_tls(WCap *l, WStr *addr, WStr *cert, WStr *key) { (void)cert; (void)key; return w_wasm_addr(l, addr, false, "listen"); }
-W_RT WIo Cap_listen_udp(WCap *l, WStr *addr) { return w_wasm_addr(l, addr, true, "listen"); }
+#ifdef LIMEN_WASM_LIB
+/* A library's connections. A page has no sockets either, but it has fetch:
+   what is written to a connection is an HTTP/1.1 request, which JavaScript
+   (limen_wasm.js) reads and passes to fetch, and what is read from it is the
+   response, as the server would have written it. So `http` and everything
+   on it is the same code as in a native program. The connection's fd is a
+   number of JavaScript's. */
+#define W_JS(name) __attribute__((import_module("limen"), import_name(#name))) extern
+W_JS(open) int32_t w_js_open(const char *addr, int32_t n, int32_t tls);
+W_JS(write) int32_t w_js_write(int32_t id, const char *p, int32_t n);   /* n, or -2 for an error */
+W_JS(read) int32_t w_js_read(int32_t id, char *p, int32_t n);           /* how many bytes, 0 at the end, -1 when none are here yet, or -2 for an error */
+W_JS(error) int32_t w_js_error(int32_t id, char *p, int32_t n);         /* the error's text: its length */
+W_JS(close) void w_js_close(int32_t id);
+/* the tasks waiting to read, each on its own stack */
+typedef struct WJsWait { int32_t id; WFiber *f; WSel *tok; struct WJsWait *next; } WJsWait;
+static WJsWait *w_js_waits;
+W_RT void w_fd_wake_all(int id) {
+  for (WJsWait *w = w_js_waits; w; w = w->next)
+    if (w->id == id && w_tok_claim(w->tok, 0)) w_wake(w->f);
+}
+W_RT int w_wait_fd_until(int id, int write, int64_t at) {
+  (void)write;   /* a write never waits */
+  if (at && w_mono_ns() >= at) return -4;
+  WSel tok;
+  WTimer t;
+  if (!w_wait_begin(&tok)) return -2;
+  WJsWait me = { id, w_current(), &tok, w_js_waits };
+  w_js_waits = &me;
+  if (at) {
+    memset(&t, 0, sizeof t);
+    t.at = at; t.pos = -1; t.f = w_current(); t.sel = &tok; t.idx = 1;
+    w_tm_add(&t);
+  }
+  w_park_now();
+  w_wait_end();
+  if (at) w_tm_remove(&t);
+  for (WJsWait **p = &w_js_waits; *p; p = &(*p)->next) if (*p == &me) { *p = me.next; break; }
+  int fired = w_tok_fired(&tok);
+  return fired == W_CANCEL ? -2 : fired == 1 ? -4 : 0;
+}
+W_RT ssize_t w_conn_step(WCap *c, int id, int wr, char *buf, size_t n, int *dir, char *err, size_t en) {
+  (void)c;
+  int32_t k = wr ? w_js_write(id, buf, (int32_t)(n > INT32_MAX ? INT32_MAX : n)) : w_js_read(id, buf, (int32_t)n);
+  if (k == -1) *dir = 0;
+  else if (k < 0) { int32_t m = w_js_error(id, err, (int32_t)en - 1); err[m] = 0; }
+  return k;
+}
+W_RT void w_sock_release_fd(int id) { if (id >= 0) w_js_close(id); }
+static WIo w_js_connect(WCap *n, WStr *addr, int tls) {
+  if (w_revoked(n)) return io_err(1, "net: revoked");
+  char h[256], a[300]; int port;
+  if (!w_parse_addr(addr, h, sizeof h, &port)) return io_err(2, "address must be HOST:PORT");
+  if (!net_permits(n, h, port)) { char m[400]; snprintf(m, sizeof m, "net: %s:%d is not granted", h, port); return io_err(1, m); }
+  snprintf(a, sizeof a, "%s:%d", h, port);
+  WCap *c = cap_new(CAP_CONN);
+  c->fd = w_js_open(a, (int32_t)strlen(a), tls);
+  w_rv_inherit(c, n);
+  return io_ok_ptr(c);
+}
+W_RT WIo Cap_net_connect(WCap *n, WStr *addr) { return w_js_connect(n, addr, 0); }
+W_RT WIo Cap_net_connect_tls(WCap *n, WStr *addr) { return w_js_connect(n, addr, 1); }
+W_RT WIo w_net_connect_tls(WCap *n, WStr *addr, int offer) { (void)offer; return w_js_connect(n, addr, 1); }
+/* fetch chooses the protocol, and which certificates to trust and present */
+W_RT WIo Cap_net_offering(WCap *n, L_Str *protos) {
+  if (w_revoked(n)) return io_err(1, "net: revoked");
+  int wn; const char *why;
+  free(w_alpn_wire(protos, &wn, &why));
+  if (why) return io_err(2, why);
+  WCap *c = Cap_copy_kind(n);
+  w_rv_inherit(c, n);
+  return io_ok_ptr(c);
+}
+static WIo w_wasm_no_tls(WCap *n) { return w_revoked(n) ? io_err(1, "net: revoked") : io_err(2, "tls: in WebAssembly the certificates are the browser's"); }
+W_RT WStr *Cap_conn_protocol(WCap *c) { (void)c; return Str_from("", 0); }
+W_RT WIo Cap_conn_start_tls(WCap *c, WStr *host) { (void)c; (void)host; return io_err(2, "tls: a connection in WebAssembly cannot start TLS: use connect_tls"); }
+#else
 W_RT WIo Cap_net_connect(WCap *n, WStr *addr) { return w_wasm_addr(n, addr, false, "net"); }
 W_RT WIo Cap_net_connect_tls(WCap *n, WStr *addr) { return w_wasm_addr(n, addr, false, "net"); }
 W_RT WIo w_net_connect_tls(WCap *n, WStr *addr, int offer) { (void)offer; return w_wasm_addr(n, addr, false, "net"); }
-W_RT WIo Cap_net_udp(WCap *n, WStr *addr) { return w_wasm_addr(n, addr, true, "net"); }
 static WIo w_wasm_no_tls(WCap *n) { return w_revoked(n) ? io_err(1, "net: revoked") : io_err(2, "tls: there are no sockets in WebAssembly"); }
+W_RT WIo Cap_net_offering(WCap *n, L_Str *protos) { (void)protos; return w_wasm_no_tls(n); }
+W_WASM_REFUSE(WStr *, Cap_conn_protocol, (WCap *c))
+W_WASM_REFUSE(WIo, Cap_conn_start_tls, (WCap *c, WStr *host))
+W_WASM_REFUSE(WIo, Cap_conn_read, (WCap *c))
+W_WASM_REFUSE(WIo, Cap_conn_write, (WCap *c, WStr *s))
+W_WASM_REFUSE(WIo, Cap_conn_read_within, (WCap *c, WCap *clock, int64_t ms))
+W_WASM_REFUSE(WIo, Cap_conn_write_within, (WCap *c, WCap *clock, int64_t ms, WStr *s))
+W_WASM_REFUSE(WIo, Cap_conn_read_until, (WCap *c, int64_t at, int64_t ms))
+W_WASM_REFUSE(WIo, Cap_conn_write_until, (WCap *c, WStr *s, int64_t at, int64_t ms))
+W_WASM_REFUSE(void, Cap_sock_close, (WCap *c))
+W_WASM_REFUSE(void, w_sock_release_fd, (int fd))
+#endif
+W_RT WIo Cap_listen_on(WCap *l, WStr *addr) { return w_wasm_addr(l, addr, false, "listen"); }
+W_RT WIo Cap_listen_on_tls(WCap *l, WStr *addr, WStr *cert, WStr *key) { (void)cert; (void)key; return w_wasm_addr(l, addr, false, "listen"); }
+W_RT WIo Cap_listen_udp(WCap *l, WStr *addr) { return w_wasm_addr(l, addr, true, "listen"); }
+W_RT WIo Cap_net_udp(WCap *n, WStr *addr) { return w_wasm_addr(n, addr, true, "net"); }
 W_RT WIo Cap_net_trusting(WCap *n, WStr *pem) { (void)pem; return w_wasm_no_tls(n); }
 W_RT WIo Cap_net_presenting(WCap *n, WStr *cert, WStr *key) { (void)cert; (void)key; return w_wasm_no_tls(n); }
-W_RT WIo Cap_net_offering(WCap *n, L_Str *protos) { (void)protos; return w_wasm_no_tls(n); }
 W_RT void *w_tls_client_dup(void *v) { return v; }
 W_RT void w_tls_client_drop(void *v) { (void)v; }
 static WIo w_wasm_exec(WCap *x, WStr *prog_s, L_Str *args) {
@@ -6821,19 +6932,20 @@ W_WASM_REFUSE(WIo, Cap_udp_send, (WCap *c, WStr *s))
 W_WASM_REFUSE(WStr *, Cap_udp_address, (WCap *peer))
 W_WASM_REFUSE(void, w_udp_to_free, (void *to))
 W_WASM_REFUSE(WStr *, w_quic, (WCap *u, int64_t op, int64_t id, int64_t level, WStr *a, WStr *b, WStr *c))
-W_WASM_REFUSE(WStr *, Cap_conn_protocol, (WCap *c))
-W_WASM_REFUSE(WIo, Cap_conn_start_tls, (WCap *c, WStr *host))
-W_WASM_REFUSE(WIo, Cap_conn_read, (WCap *c))
-W_WASM_REFUSE(WIo, Cap_conn_write, (WCap *c, WStr *s))
-W_WASM_REFUSE(WIo, Cap_conn_read_within, (WCap *c, WCap *clock, int64_t ms))
-W_WASM_REFUSE(WIo, Cap_conn_write_within, (WCap *c, WCap *clock, int64_t ms, WStr *s))
-W_WASM_REFUSE(WIo, Cap_conn_read_until, (WCap *c, int64_t at, int64_t ms))
-W_WASM_REFUSE(WIo, Cap_conn_write_until, (WCap *c, WStr *s, int64_t at, int64_t ms))
-W_WASM_REFUSE(void, Cap_sock_close, (WCap *c))
-W_WASM_REFUSE(void, w_sock_release_fd, (int fd))
 W_WASM_REFUSE(void, w_tls_release, (WCap *c))
-/* a C call that blocks blocks the program: there is one thread */
-W_RT void w_block_wait(WBlock *b) { b->run(b); b->pooled = 0; }
+/* a C call that blocks blocks the program: there is one thread. One that can
+   be told to stop (an SQL statement) asks now and then whether to: the
+   timers that are due ring first, a deadline's among them. */
+static int w_wasm_stopped(void) {
+  if (w_tm_n > 0 && !w_virtual) (void)w_wasm_timers();
+  return !w_current()->unwinding && w_is_cancelled();
+}
+W_RT void w_block_wait(WBlock *b) {
+  WFiber *f = w_current();
+  if (!f->in_cb && !f->unwinding && (f->in_update || w_is_cancelled())) w_cancel_unwind();
+  b->run(b);
+  if (b->stop) w_cancel_unwind();
+}
 
 #ifdef LIMEN_WASM_LIB
 /* ---- a library: functions JavaScript calls ----
@@ -6905,7 +7017,14 @@ static void w_export_entry(void *p) {
   fflush(stdout);
 }
 #define W_EXPORT(name) __attribute__((export_name(#name))) name
-void W_EXPORT(limen_init)(void) { w_init(0, NULL); w_wasm_start(); }
+void W_EXPORT(limen_init)(void) {
+  w_init(0, NULL);
+  /* JavaScript's root.net is any host: the page's own rules hold, and
+     net.only narrows it */
+  g_hosts = (char **)w_raw(sizeof(char *));
+  g_hosts[g_nhosts++] = w_strdup("*");
+  w_wasm_start();
+}
 void *W_EXPORT(limen_alloc)(int32_t n) { return w_raw((size_t)n); }
 /* `in` is the call's from here on */
 WExport *W_EXPORT(limen_call)(int32_t fn, char *in, int32_t len) {
@@ -6918,11 +7037,13 @@ WExport *W_EXPORT(limen_call)(int32_t fn, char *in, int32_t len) {
 }
 /* Runs what can run, until x (if given) is over or about ms have passed
    (if not 0). Returns how many ms until something can run again, 0 when
-   it can now, or -1 when nothing will. */
+   it can now, -1 when nothing will, or -2 when only limen_ready can. */
 double W_EXPORT(limen_run)(const WExport *x, double ms) {
   int64_t d = w_wasm_run(x ? &x->state : NULL, ms > 0 ? w_mono_ns() + (int64_t)(ms * 1e6) : 0);
-  return d > 0 ? (double)d / 1e6 : (double)d;
+  return d > 0 ? (double)d / 1e6 : d < 0 && w_js_waits ? -2 : (double)d;
 }
+/* connection id has something to read, or an error */
+void W_EXPORT(limen_ready)(int32_t id) { w_fd_wake_all(id); }
 void W_EXPORT(limen_end)(WExport *x) { free(x->in); free(x->out); free(x); }
 /* for tests: how many objects are alive */
 double W_EXPORT(limen_live)(void) { return (double)w_live(); }

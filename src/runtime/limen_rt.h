@@ -1802,6 +1802,21 @@ W_RT bool Cap_stdin_ready(void);
 #define W_STR2_(x) #x
 #define W_STR_(x) W_STR2_(x)
 #define W_CSYM(s) W_STR_(__USER_LABEL_PREFIX__) s
+/* The foreign C function sym, which the program calls vf_SYM so that it
+   clashes with no header's declaration of it, called as what the foreign
+   block says it is. WebAssembly stops at a call whose types are not exactly
+   the function's (an Int for a pointer, which has 32 bits there), so there
+   it is declared as its header says and C converts. */
+#ifndef LIMEN_WASM
+#define W_FOREIGN(sym) void vf_##sym(void) __asm__(W_CSYM(#sym))
+#define W_FOREIGN_AS(proto, f) ((proto)f)
+#else
+#ifdef LIMEN_WASM_SQLITE
+#include "sqlite3.h"
+#endif
+#define W_FOREIGN(sym) __typeof__(sym) vf_##sym __asm__(#sym)
+#define W_FOREIGN_AS(proto, f) f
+#endif
 W_RT bool Cap_foreign_allows(WCap *x, WStr *lib_s);
 W_RT WCap *Cap_foreign_only(WCap *x, WStr *lib_s);
 W_RT void w_foreign_check(WCap *x, const char *lib, const char *where);

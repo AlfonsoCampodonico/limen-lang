@@ -904,8 +904,9 @@ frames can hang or crash the program, and the debug backend does better.
 
 - Windows. Fibers, the poller and the sandbox are macOS and Linux only.
 - WebAssembly: programs build with `--target wasi-wasm32`, with TypeScript
-  bindings for `@export` functions (SPEC 17). Left: functions passed from
-  JavaScript, a `fetch` for `Net`, and SQLite.
+  bindings for `@export` functions, HTTP through `fetch`, and SQLite (SPEC
+  17). Left: functions passed from JavaScript, WebSockets, and a database
+  that a page keeps between visits.
 - Limen inside iOS and Android apps, as the part under a native UI written
   in Swift or Kotlin (networking, storage, sync, protobuf and gRPC). The
   fibers already have arm64 code and the poller kqueue and epoll, so it

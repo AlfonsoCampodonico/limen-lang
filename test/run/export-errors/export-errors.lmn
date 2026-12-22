@@ -21,7 +21,7 @@ fn takes_fn(f: fn(Int) -> Int) -> Int {
 }
 
 @export
-fn takes_net(net: Net, fs: Fs) {}
+fn takes_listen(listen: Listen, fs: Fs) {}
 
 @export
 fn takes_port(p: Port) -> Port {

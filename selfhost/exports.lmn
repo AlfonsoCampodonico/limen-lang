@@ -36,7 +36,7 @@ fn module_of(name: Str) -> Str {
 
 // The capabilities JavaScript can hand a function: those a page has.
 fn grants() -> List[Str] {
-    ["Stdout", "Stderr", "Clock", "Rand"]
+    ["Stdout", "Stderr", "Clock", "Net", "Rand"]
 }
 
 // E0334: an `@export` function JavaScript could not call.
@@ -76,7 +76,7 @@ pub fn check(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
                     continue
                 },
                 TCap(c) => {
-                    st.report(refuse(p.ty.span, "`{name}` cannot be exported: JavaScript has no {c} to give it", "an exported function takes {grants().take(3).join(", ")} or Rand; what else it needs, take as values"))
+                    st.report(refuse(p.ty.span, "`{name}` cannot be exported: JavaScript has no {c} to give it", "an exported function takes {grants().take(4).join(", ")} or Rand; what else it needs, take as values"))
                     continue
                 },
                 _ => {},
@@ -216,7 +216,7 @@ fn writer(cx: env.Cx, st: env.State) -> Writer {
 // What a type's name must not hide: JavaScript's own the declarations use,
 // and those every module declares.
 fn builtin_names() -> List[Str] {
-    ["Map", "Array", "Promise", "Uint8Array", "Error", "URL", "Response", "ArrayBuffer", "WebAssembly", "Result", "Stdout", "Stderr", "Clock", "Rand", "Root", "Options", "App", "LimenPanic", "Object", "String", "Number", "Boolean", "Symbol", "Function", "Date", "RegExp", "BigInt", "Record", "Partial", "Readonly"]
+    ["Map", "Array", "Promise", "Uint8Array", "Error", "URL", "Response", "ArrayBuffer", "WebAssembly", "Result", "Stdout", "Stderr", "Clock", "Rand", "Net", "Root", "Options", "App", "LimenPanic", "Object", "String", "Number", "Boolean", "Symbol", "Function", "Date", "RegExp", "BigInt", "Record", "Partial", "Readonly"]
 }
 
 fn type_name(mut self: Writer, n: Str) -> Str {
@@ -557,12 +557,15 @@ export interface Stderr \{ readonly [capability]: \"Stderr\" }
 export interface Clock \{ readonly [capability]: \"Clock\" }
 /** Lets a function make random numbers. */
 export interface Rand \{ readonly [capability]: \"Rand\" }
+/** Lets a function make HTTP requests, to any host. */
+export interface Net \{ readonly [capability]: \"Net\" }
 
 export interface Root \{
   readonly stdout: Stdout;
   readonly stderr: Stderr;
   readonly clock: Clock;
   readonly rand: Rand;
+  readonly net: Net;
 }
 
 export interface Options \{
@@ -570,6 +573,8 @@ export interface Options \{
   stdout?: (line: string) => void;
   /** Gets each line of its errors; the console's error without it. */
   stderr?: (line: string) => void;
+  /** Makes the program's HTTP requests; the page's fetch, without its cookies, if there is none. */
+  fetch?: (url: string, init: RequestInit) => Promise<Response>;
 }
 
 /** A panic in the program: `where` is the place in its source. */
