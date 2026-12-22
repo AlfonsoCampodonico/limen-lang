@@ -230,10 +230,127 @@ const type = (name, make) => {
 
 // The capabilities: a function that takes one is called with the one here,
 // so what a call lets the program do shows where it is made.
-const root = Object.freeze(Object.fromEntries(["stdout", "stderr", "clock", "rand"].map((c) => [c, Object.freeze({ toString: () => `root.${c}` })])));
+const root = Object.freeze(Object.fromEntries(["stdout", "stderr", "clock", "rand", "net"].map((c) => [c, Object.freeze({ toString: () => `root.${c}` })])));
 const capabilities = new Map(Object.entries(root).map(([name, c]) => [c, name]));
 
 // ---- the program ----
+
+// What a Limen program writes to a connection is an HTTP/1.1 request, and
+// what it reads is the response: `http` is the same code as in a native
+// program. Between the two is fetch, so a connection is one request.
+// `ready` is called when a read has something to give.
+const latin1 = (bytes) => {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 4096) s += String.fromCharCode(...bytes.subarray(i, i + 4096));
+  return s;
+};
+const unlatin1 = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0));
+// fetch's own, or the connection's
+const hop = new Set(["host", "connection", "content-length", "accept-encoding"]);
+const refuse = (what) => new Error(`net: ${what}`);
+
+class Connection {
+  constructor(at, tls, fetch, ready) {
+    Object.assign(this, { at, scheme: tls ? "https" : "http", fetch, ready });
+    this.sent = new Uint8Array(0);   // what is written, until the request is whole
+    this.head = null;                // the request, once its headers are
+    this.wants = 0;                  // how many bytes of its body are to come
+    this.asked = false;
+    this.error = null;
+    this.got = null;                 // what the server sent and nobody read yet
+    this.body = null;                // the reader of the rest
+    this.reading = false;
+    this.ended = false;
+    this.abort = new AbortController();
+  }
+  write(b) {
+    if (this.error) throw this.error;
+    if (b.length === 0) return;
+    if (this.asked) throw refuse("a connection in WebAssembly carries one HTTP request");
+    const all = new Uint8Array(this.sent.length + b.length);
+    all.set(this.sent); all.set(b, this.sent.length);
+    this.sent = all;
+    if (!this.head) {
+      const text = latin1(all.subarray(0, 65536)), end = text.indexOf("\r\n\r\n");
+      const line = text.indexOf("\r\n");
+      if (line < 0 ? all.length > 16384 : !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+ \/[^ ]* HTTP\/1\.1$/.test(text.slice(0, line))) throw refuse("a connection in WebAssembly carries an HTTP/1.1 request, and this is not one");
+      if (end < 0) {
+        if (all.length > 65536) throw refuse("the request's headers are too long");
+        return;
+      }
+      this.head = this.parse(text.slice(0, end).split("\r\n"));
+      this.sent = all.subarray(end + 4);
+    }
+    if (this.sent.length < this.wants) return;
+    if (this.sent.length > this.wants) throw refuse("a connection in WebAssembly carries one HTTP request");
+    this.asked = true;
+    this.ask();
+  }
+  parse([first, ...lines]) {
+    const [method, target] = first.split(" ");
+    const headers = [];
+    for (const l of lines) {
+      const colon = l.indexOf(":"), name = l.slice(0, colon).toLowerCase(), value = l.slice(colon + 1).trim();
+      if (name === "content-length") this.wants = Number(value);
+      if (name === "transfer-encoding" || name === "upgrade") throw refuse(`fetch cannot send a request with ${name === "upgrade" ? "an Upgrade" : "a Transfer-Encoding"} header`);
+      if (!hop.has(name)) headers.push([name, value]);
+    }
+    // The program was granted the host it connected to, and a URL can say
+    // another one in many ways.
+    const url = new URL(`${this.scheme}://${this.at}${target}`);
+    if (`${url.hostname}:${url.port || (this.scheme === "https" ? 443 : 80)}` !== this.at) throw refuse(`write ${this.at} as ${url.host}`);
+    return { url: url.href, method, headers };
+  }
+  async ask() {
+    try {
+      await null;   // the program is running: fetch may be the page's own function
+      const { url, method, headers } = this.head;
+      const r = await this.fetch(url, { method, headers, body: this.wants > 0 ? this.sent : undefined, redirect: "manual", credentials: "omit", cache: "no-store", signal: this.abort.signal });
+      if (r.type === "opaqueredirect") throw refuse(`${url} redirects, and a browser does not say where to`);
+      // fetch has decoded the body, so its length is not the header's, and
+      // a browser may hide the header that would say so
+      const decoded = r.headers.has("content-encoding") || r.type === "cors";
+      let head = `HTTP/1.1 ${r.status} ${r.statusText}\r\n`;
+      for (const [name, value] of r.headers) {
+        if (name === "transfer-encoding" || (decoded && (name === "content-encoding" || name === "content-length"))) continue;
+        head += `${name}: ${value}\r\n`;
+      }
+      this.got = unlatin1(`${head}\r\n`);
+      this.body = r.body?.getReader() ?? null;
+      this.ended = this.body === null;
+    } catch (e) { this.fail(e); }
+    this.ready();
+  }
+  fail(e) {
+    const why = e?.cause?.message || e?.cause?.code || e?.message || String(e);
+    this.error = why.startsWith("net: ") ? e : refuse(why);
+  }
+  // up to n bytes; none at the end, null when there are none yet
+  read(n) {
+    if (this.got) {
+      const b = this.got.subarray(0, n);
+      this.got = b.length < this.got.length ? this.got.subarray(b.length) : null;
+      return b;
+    }
+    if (this.error) throw this.error;
+    if (this.ended) return new Uint8Array(0);
+    if (!this.asked) throw refuse("a connection in WebAssembly is read after its request is written");
+    if (this.body && !this.reading) this.more();
+    return null;
+  }
+  async more() {
+    this.reading = true;
+    try {
+      await null;
+      let r;
+      do r = await this.body.read(); while (!r.done && r.value.length === 0);
+      if (r.done) this.ended = true; else this.got = r.value;
+    } catch (e) { this.fail(e); }
+    this.reading = false;
+    this.ready();
+  }
+  close() { this.abort.abort(); }
+}
 
 const compile = async (source) => {
   if (source instanceof WebAssembly.Module) return source;
@@ -254,7 +371,7 @@ const compile = async (source) => {
   return WebAssembly.compile(source);
 };
 
-const start = async (source, { stdout = (l) => console.log(l), stderr = (l) => console.error(l) } = {}) => {
+const start = async (source, { stdout = (l) => console.log(l), stderr = (l) => console.error(l), fetch = (url, init) => globalThis.fetch(url, init) } = {}) => {
   const module = await compile(source);
   let wasm, memory;
   const view = () => new DataView(memory.buffer);
@@ -320,9 +437,36 @@ const start = async (source, { stdout = (l) => console.log(l), stderr = (l) => c
     sched_yield: () => SUCCESS,
     proc_exit(code) { throw new Error(`the program exited with status ${code}`); },
   };
+  const conns = new Map();
+  let opened = 0;
+  const conn = (id, f) => {
+    const c = conns.get(id);
+    try { return f(c); } catch (e) { c.error = e; return -2; }
+  };
+  const net = {
+    open(at, len, tls) {
+      const id = ++opened;
+      conns.set(id, new Connection(decoder.decode(new Uint8Array(memory.buffer, at, len)), tls !== 0, fetch, () => {
+        if (dead || !conns.has(id)) return;
+        try { under(() => wasm.limen_ready(id)); } catch { return; }
+        pump();
+      }));
+      return id;
+    },
+    write: (id, at, len) => conn(id, (c) => { c.write(new Uint8Array(memory.buffer, at, len)); return len; }),
+    read: (id, at, len) => conn(id, (c) => {
+      const b = c.read(len);
+      if (b === null) return -1;
+      new Uint8Array(memory.buffer, at, b.length).set(b);
+      return b.length;
+    }),
+    error: (id, at, len) => encoder.encodeInto(conns.get(id).error.message, new Uint8Array(memory.buffer, at, len)).written,
+    close(id) { conns.get(id)?.close(); conns.delete(id); },
+  };
+  const given = { wasi_snapshot_preview1: wasi, limen: net };
   const imports = {};
   for (const { module: from, name, kind } of WebAssembly.Module.imports(module)) {
-    if (kind === "function") (imports[from] ??= {})[name] = (from === "wasi_snapshot_preview1" && wasi[name]) || (() => NOSYS);
+    if (kind === "function") (imports[from] ??= {})[name] = given[from]?.[name] || (() => NOSYS);
   }
 
   // Once WebAssembly itself stops (it ran out of stack or memory), what the
@@ -339,6 +483,8 @@ const start = async (source, { stdout = (l) => console.log(l), stderr = (l) => c
       dead = err;
       for (const c of calls.values()) c.reject(err);
       calls.clear();
+      for (const c of conns.values()) c.close();
+      conns.clear();
       setTimeout(say, 0);
       throw err;
     }
@@ -400,7 +546,7 @@ const start = async (source, { stdout = (l) => console.log(l), stderr = (l) => c
     settle();
     if (calls.size > 0) {
       if (wait >= 0) timer = setTimeout(pump, Math.min(Math.ceil(wait), 0x7fffffff));
-      else {
+      else if (wait === -1) {   // and not waiting for fetch, which calls again
         for (const c of calls.values()) c.reject(blocked());
         calls.clear();
       }
