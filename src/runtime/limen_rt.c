@@ -1080,7 +1080,7 @@ W_RT void Cap_release(WCap *c) { if (c->rv) w_rv_release(c); for (int i = 0; i <
 W_RT void Cap_drop(WCap *c) { if (w_rc_dec(&c->rc)) Cap_release(c); }
 W_RT void Cap_show(WBuf *b, WCap *c, bool top) {
   (void)top;
-  static const char *names[] = { "<Root>", "<Net>", "<Fs>", "<Stdout>", "<Clock>", "<Listen>", "<Listener>", "<Conn>", "<Rand>", "<Stdin>", "<Env>", "<Exec>", "<Foreign>", "<Stderr>", "<Revoker>", "<Signals>", "<UdpConn>", "<UdpListener>", "<UdpPeer>" };
+  static const char *names[] = { "<Root>", "<Net>", "<Fs>", "<Stdout>", "<Clock>", "<Listen>", "<Listener>", "<Conn>", "<Rand>", "<Stdin>", "<Env>", "<Exec>", "<Foreign>", "<Stderr>", "<Revoker>", "<Signals>", "<UdpConn>", "<UdpListener>", "<UdpPeer>", "<Ui>" };
   buf_puts(b, names[c->kind]);
 }
 pthread_mutex_t w_rv_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1160,6 +1160,12 @@ W_RT void Cap_revoke(WCap *k) {
 char **g_hosts;
 int g_nhosts;
 char *g_fs_root;
+bool g_ui;
+const WUiHooks *w_ui_hooks;
+W_RT bool Cap_ui_allows(WCap *c, WStr *what) {
+  (void)c;
+  return g_ui && what->len == 6 && memcmp(what->data, "window", 6) == 0;
+}
 bool g_fs_ro;
 char **g_listen;
 int g_nlisten;
@@ -1337,11 +1343,16 @@ W_RT void w_init(int argc, char **argv) {
     } else if (strncmp(g, "listen=", 7) == 0) {
       g_listen = (char **)w_realloc(g_listen, sizeof(char *) * (size_t)(g_nlisten + 1));
       g_listen[g_nlisten++] = w_strdup(g + 7);
+    } else if (strcmp(g, "ui=window") == 0) {
+      g_ui = true;
+    } else if (strncmp(g, "ui=", 3) == 0) {
+      w_usage("ui grant: write ui=window");
     } else w_usage("unknown grant");
   }
   /* restrict the whole process to the grants (limen_sandbox.h), before any
      thread starts; --no-sandbox turns it off, for debugging */
 #ifndef LIMEN_WASM
+  if (g_ui && w_ui_hooks) w_ui_hooks->connect(!g_no_sandbox);   /* the display, which the sandbox puts out of reach */
   if (!g_no_sandbox) {
     int *out = (int *)w_raw(sizeof(int) * (size_t)(g_nhosts + g_nlisten + 1));
     int *in = out + g_nhosts;
@@ -1356,7 +1367,7 @@ W_RT void w_init(int argc, char **argv) {
       buf_putn(&pb, g_exec[i], nl ? (int64_t)(nl - g_exec[i]) : (int64_t)strlen(g_exec[i]));
     }
     buf_putn(&pb, "", 1);
-    WSandboxSpec sb = { g_fs_root, g_fs_root ? (int)g_fs_ro : 0, g_nhosts > 0 || g_nlisten > 0, g_nexec > 0, pb.p, udp_out, udp_in };
+    WSandboxSpec sb = { g_fs_root, g_fs_root ? (int)g_fs_ro : 0, g_nhosts > 0 || g_nlisten > 0, g_nexec > 0, pb.p, udp_out, udp_in, g_ui && w_ui_hooks };
     char err[512];
     if (w_sandbox_enter(&sb, err, sizeof err) < 0) {
       fprintf(stderr, "limen: %s (run with --no-sandbox to go without it)\n", err);
@@ -1408,6 +1419,7 @@ W_RT WCap *Cap_root_field(WCap *root, const char *f) {
   }
   if (strcmp(f, "rand") == 0) return cap_new(CAP_RAND);
   if (strcmp(f, "stdin") == 0) return cap_new(CAP_STDIN);
+  if (strcmp(f, "ui") == 0) return cap_new(CAP_UI);
   if (strcmp(f, "signals") == 0) return cap_new(CAP_SIGNALS);
   if (strcmp(f, "env") == 0) {
     WCap *c = cap_new(CAP_ENV);
@@ -2652,8 +2664,28 @@ void w_fiber_main(WFiber *f) {
   __builtin_unreachable();
 }
 
+static void w_run_here(void (*entry)(void *), void *arg);
+typedef struct { void (*entry)(void *); void *arg; } WRunArgs;
+static void *w_run_thread(void *p) {
+  WRunArgs *r = (WRunArgs *)p;
+  w_run_here(r->entry, r->arg);
+  w_ui_hooks->done();
+  return NULL;
+}
 /* Run [entry] as the main fiber; return when it finishes. */
 W_RT void w_run(void (*entry)(void *), void *arg) {
+  if (g_ui && w_ui_hooks) {
+    /* the first thread is the window's */
+    WRunArgs r = { entry, arg };
+    pthread_t th;
+    if (pthread_create(&th, NULL, w_run_thread, &r) != 0) { fprintf(stderr, "limen: cannot start a thread\n"); exit(1); }
+    w_ui_hooks->loop();
+    pthread_join(th, NULL);
+    return;
+  }
+  w_run_here(entry, arg);
+}
+static void w_run_here(void (*entry)(void *), void *arg) {
   const char *e = getenv("LIMEN_STACK_KB");
   if (e && atol(e) > 0) w_stack_size = (size_t)atol(e) * 1024;
   w_stack_fault_install();

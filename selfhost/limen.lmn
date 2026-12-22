@@ -1091,7 +1091,7 @@ struct Built {
 fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: Str) -> Result[Built, Int] {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
     let n = { native.setting(env, cx.place) with target: m.on }
-    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls() }
+    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), tests: m.for_test }
     let exe = m.target ?? default_output(file)
     // an unchanged program's build is found by its stamp, without its C
     let slot = if stamped(m) { cx.stamps.slot(fs, "build", stamp_flags(m) + target.key(m.on, env), file) } else { cx.stamps.no_slot(fs, file) }
@@ -1176,7 +1176,7 @@ fn unchecked() -> Int {
 fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: Str, slot: stamp.Slot, f: Front, plan: Option[Plan]) -> Result[Built, Int] {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
     let n = { native.setting(env, cx.place) with target: m.on }
-    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls() }
+    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), tests: m.for_test }
     let exe = m.target ?? default_output(file)
     if !f.errors.is_empty() {
         if m.json {
@@ -1229,6 +1229,15 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
             return Err(2)
         },
         _ => {},
+    }
+    if !m.emit_c && ffi.libs(c.items).contains(native.ui_lib()) {
+        match builder.ui_flags() {
+            Ok(_) => {},
+            Err(msg) => {
+                err.write(msg)
+                return Err(1)
+            },
+        }
     }
     // a build made before is found by what its C is made from, without
     // lowering the program or generating the C (selfhost/stamp.lmn)
@@ -2577,6 +2586,10 @@ fn check_grants(fs: Fs, place: disk.Place, gs: List[Str]) -> Result[List[Str], S
                 return Err("foreign grant: name C libraries, as in foreign=z or foreign=z,sqlite3")
             }
             foreign = foreign + libs
+        } else if kind == "ui" {
+            if v != "window" {
+                return Err("ui grant: write ui=window")
+            }
         } else if kind == "seed" {
             if v.parse_int().is_none() {
                 return Err("--seed needs an integer")

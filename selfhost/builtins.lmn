@@ -267,6 +267,7 @@ fn cap_methods(c: Str, io: types.Ty) -> List[Method] {
         "Foreign" => [m("only", [TStr], TCap("Foreign")), m("allows", [TStr], TBool), m("copy", [TNamed("Handle", []), TInt], TBytes), revocable],
         "Revoker" => [m("revoke", [], TUnit), m("is_revoked", [], TBool)],
         "Signals" => [m("stop_requested", [], TChan(TUnit)), m("on", [TStr], TChan(TUnit))],
+        "Ui" => [m("allows", [TStr], TBool)],
         "Root" => [m("args", [], TList(TStr))],
         _ => [],
     }
@@ -343,15 +344,15 @@ pub fn type_name(t: types.Ty) -> Option[Str] {
 }
 
 pub fn root_fields() -> List[(Str, types.Ty)] {
-    [("net", TCap("Net")), ("fs", TCap("Fs")), ("stdout", TCap("Stdout")), ("stderr", TCap("Stderr")), ("clock", TCap("Clock")), ("listen", TCap("Listen")), ("rand", TCap("Rand")), ("stdin", TCap("Stdin")), ("env", TCap("Env")), ("exec", TCap("Exec")), ("foreign", TCap("Foreign")), ("signals", TCap("Signals"))]
+    [("net", TCap("Net")), ("fs", TCap("Fs")), ("stdout", TCap("Stdout")), ("stderr", TCap("Stderr")), ("clock", TCap("Clock")), ("listen", TCap("Listen")), ("rand", TCap("Rand")), ("stdin", TCap("Stdin")), ("env", TCap("Env")), ("exec", TCap("Exec")), ("foreign", TCap("Foreign")), ("signals", TCap("Signals")), ("ui", TCap("Ui"))]
 }
 
 pub fn type_names() -> List[Str] {
-    ["Int", "Float", "Float32", "Bool", "Str", "Bytes", "List", "Array", "Simd", "Chan", "Atomic", "Shared", "Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Map"]
+    ["Int", "Float", "Float32", "Bool", "Str", "Bytes", "List", "Array", "Simd", "Chan", "Atomic", "Shared", "Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Ui", "Map"]
 }
 
 pub fn cap_names() -> List[Str] {
-    ["Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer"]
+    ["Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Ui"]
 }
 
 // Built-in bounds with no methods: `Ordered` (the type has `<`) and `Key`

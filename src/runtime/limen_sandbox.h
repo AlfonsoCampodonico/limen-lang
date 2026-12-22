@@ -83,6 +83,7 @@ typedef struct {
   const char *exec_progs; /* the programs it names, one per line (`*` for any), or NULL */
   WUdpPorts udp_out;   /* with net: the ports UDP may be sent to */
   WUdpPorts udp_in;    /* with net: the ports UDP may be bound to */
+  int ui;              /* the program shows windows (the ui module) */
 } WSandboxSpec;
 
 /* The programs Exec may start, as files: each granted name resolved as
@@ -814,6 +815,8 @@ static int w_landlock(const WSandboxSpec *s, char *err, size_t en) {
   bad |= w_ll_allow(rs, "/dev", W_LL_READ_FILE | W_LL_READ_DIR, handled);
   bad |= w_ll_allow(rs, "/dev/null", W_LL_READ_FILE | W_LL_WRITE_FILE | W_LL_TRUNCATE, handled);
   bad |= w_ll_allow(rs, "/dev/tty", W_LL_READ_FILE | W_LL_WRITE_FILE, handled);
+  /* the graphics card, which windows are drawn with */
+  if (s->ui) bad |= w_ll_allow(rs, "/dev/dri", W_LL_READ_FILE | W_LL_READ_DIR | W_LL_WRITE_FILE, handled);
   if (s->fs_root) bad |= w_ll_allow(rs, s->fs_root, s->fs_ro ? (W_LL_READ_FILE | W_LL_READ_DIR) : (handled & ~no_exec), handled);
   if (progs) for (char **p = progs; *p; p++) bad |= w_ll_allow(rs, *p, W_LL_READ_FILE | W_LL_EXECUTE, handled);
   w_sb_free_progs(progs);

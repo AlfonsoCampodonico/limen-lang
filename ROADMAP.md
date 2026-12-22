@@ -915,7 +915,13 @@ frames can hang or crash the program, and the debug backend does better.
     depends on its kernel. The capability checks stay as they are.
   - TLS on both: OpenSSL built for each target, or the platform's own
     (Security.framework on iOS).
-- A native UI written in Limen, after the item above: calling
+- Desktop windows: the std `ui` module (AppKit on macOS, GTK 4 on Linux
+  under Wayland) is in, experimental. Next for it: menus, file dialogs
+  that grant the file picked, images and drawing, more than one window,
+  screen readers and the desktop's settings on Linux (D-Bus inside the
+  sandbox needs Landlock's rules for Unix sockets), and a release out of
+  its experimental state.
+- A native UI for phones written in Limen, after Limen runs there: calling
   Objective-C and Swift (UIKit) and Java and Kotlin (JNI) without
   hand-written C, UI events through `Kept` callbacks, and capabilities
   for what a phone grants with a permission prompt (camera, location,
