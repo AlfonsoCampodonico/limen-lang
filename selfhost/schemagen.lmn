@@ -22,6 +22,8 @@
 //   integer with minimum / maximum     a refined type of its own,
 //                                      `type Replicas = Int where 1..=10`
 //   string with minLength / maxLength  `type Name = Str where len 1..=63`
+//   string with pattern                `type Tag = Str where matches "^v[0-9]+$"`,
+//                                      or both, `len ..=20, matches "..."`
 //   array                              List[T]
 //   object with properties             a struct: a field per property,
 //                                      `Option` unless it is required (and
@@ -37,10 +39,11 @@
 //
 // A description becomes the comment above its field or type, with the
 // constraints the type cannot hold (enum values, a number's minimum and
-// maximum, other lengths, pattern, default) on the comment's last line. In
-// a CRD, oneOf and anyOf beside a type only restrict it, so they are in
-// that line too.
+// maximum, other lengths, a pattern `regex` does not read, default) on the
+// comment's last line. In a CRD, oneOf and anyOf beside a type only restrict
+// it, so they are in that line too.
 use json
+use regex
 use yaml
 
 pub struct Opts {
@@ -1269,11 +1272,11 @@ fn describe(s: json.Value) -> List[Str] {
         (None, Some(b)) => Some("{what} at most {json.stringify(b)}."),
         (None, None) => None,
     }
-    let str_len = if held && type_of(s) == "string" { None } else { len_note("Length", "minLength", "maxLength") }
+    let str_len = if held && type_of(s) == "string" && len_range(s).is_some() { None } else { len_note("Length", "minLength", "maxLength") }
     for n in [str_len, len_note("Items", "minItems", "maxItems"), len_note("Keys", "minProperties", "maxProperties")] {
         if let Some(x) = n { notes.push(x) }
     }
-    if let Some(p) = s.get("pattern").flat_map(|p| p.as_str()) { notes.push("Pattern: " + p) }
+    if let Some(p) = s.get("pattern").flat_map(|p| p.as_str()) && !(held && whole_pattern(s).is_some()) { notes.push("Pattern: " + p) }
     if let Some(f) = s.get("format").flat_map(|p| p.as_str()) && f != "int-or-string" && f != "int32" && f != "int64" && f != "double" && f != "float" { notes.push("Format: " + f + ".") }
     if let Some(d) = s.get("default") { notes.push("Default: " + json.stringify(d) + ".") }
     if s.get("x-kubernetes-preserve-unknown-fields") == Some(json.Bool(true)) && props(s).is_empty() {
@@ -1286,10 +1289,11 @@ fn describe(s: json.Value) -> List[Str] {
 }
 
 // The refined type that holds an integer schema's minimum and maximum
-// (`Int where 1..=10`), or a string schema's minLength and maxLength
-// (`Str where len 1..=63`); None when it has neither, or bounds no refined
-// type can hold (one that is not a whole number, or a range with no value
-// in it). An exclusive bound is `exclusiveMinimum: true` beside it
+// (`Int where 1..=10`), or a string schema's minLength and maxLength and
+// its pattern (`Str where len 1..=63, matches "^[a-z]+$"`); None when it has
+// none of them, or none that a refined type can hold (a bound that is not a
+// whole number, a range with no value in it, a pattern `regex` does not
+// read). An exclusive bound is `exclusiveMinimum: true` beside it
 // (OpenAPI 3.0) or a number of its own (3.1, JSON Schema).
 fn refine(s: json.Value) -> Option[Str] {
     let t = type_of(s)
@@ -1302,13 +1306,134 @@ fn refine(s: json.Value) -> Option[Str] {
         return range_text(lo, hi).map(|r| "Int where " + r)
     }
     if t == "string" {
-        let lo = bound(s, "minLength", "", 1)?
-        let hi = bound(s, "maxLength", "", -1)?
-        // `len 0..` holds every string
-        let lo = if lo == Some(0) { None } else { lo }
-        return range_text(lo, hi).map(|r| "Str where len " + r)
+        return match (len_range(s), whole_pattern(s)) {
+            (Some(r), Some(p)) => Some("Str where len {r}, matches {pattern_text(p)}"),
+            (Some(r), None) => Some("Str where len {r}"),
+            (None, Some(p)) => Some("Str where matches {pattern_text(p)}"),
+            (None, None) => None,
+        }
     }
     None
+}
+
+// The range of a string schema's minLength and maxLength.
+fn len_range(s: json.Value) -> Option[Str] {
+    let lo = bound(s, "minLength", "", 1)?
+    let hi = bound(s, "maxLength", "", -1)?
+    // `len 0..` holds every string
+    range_text(if lo == Some(0) { None } else { lo }, hi)
+}
+
+// A schema's pattern as one the whole string matches, which is what a
+// refined type asks; a schema's may match anywhere in the string. One with
+// `^` and `$` around it says the same either way and stays as it is written,
+// and at an open end any text may follow. None when there is no pattern, it
+// matches every string, or it is not one `regex` reads as the schema's
+// author meant it: it stays in the comment then.
+fn whole_pattern(s: json.Value) -> Option[Str] {
+    let p = s.get("pattern")?.as_str()?
+    if p == "" || p == "^" || p == "$" || p == ".*" {
+        return None
+    }
+    let a = anchors(p)?
+    let any = "[\\s\\S]*"
+    let inner = if a.branches > 1 && !(a.start && a.end) { "(?:{p})" } else { p }
+    let whole = (if a.start { "" } else { any }) + inner + (if a.end { "" } else { any })
+    if regex.compile(whole).is_err() {
+        return None
+    }
+    Some(whole)
+}
+
+// Whether every branch of a pattern's outermost `|` starts with `^`, and
+// whether every one ends with `$`.
+struct Anchors {
+    start: Bool,
+    end: Bool,
+    branches: Int,
+}
+
+// None for what `regex` reads otherwise than ECMAScript (OpenAPI's patterns)
+// or Go (Kubernetes's) do: `[[:alpha:]]`, a class starting with `]`, and
+// flags inside a group, which `regex` keeps on after it.
+fn anchors(p: Str) -> Option[Anchors] {
+    let bs = p.bytes()
+    let mut a = Anchors { start: true, end: true, branches: 1 }
+    let mut multi = false      // `(?m)`: `^` and `$` are a line's
+    let mut depth = 0
+    let mut at_start = true    // nothing of the branch read yet
+    let mut dollar = false     // the last thing read is a `$`
+    let mut i = 0
+    while i < bs.len() {
+        let b = bs[i]
+        if b == 40 && bs.get(i + 1) == Some(63) && is_flag(bs.get(i + 2) ?? 0) {
+            if depth > 0 {
+                return None
+            }
+            while i < bs.len() && bs[i] != 41 {
+                multi = multi || bs[i] == 109
+                i = i + 1
+            }
+            i = i + 1
+            continue
+        }
+        if b == 124 && depth == 0 {
+            a.start = a.start && !at_start
+            a.end = a.end && dollar
+            a.branches = a.branches + 1
+            at_start = true
+            dollar = false
+            i = i + 1
+            continue
+        }
+        if at_start && b != 94 {
+            a.start = false
+        }
+        at_start = false
+        dollar = b == 36 && depth == 0
+        if b == 92 {
+            i = i + 2
+        } else if b == 91 {
+            i = class_end(bs, i)?
+        } else {
+            if b == 40 {
+                depth = depth + 1
+            } else if b == 41 {
+                depth = depth - 1
+            }
+            i = i + 1
+        }
+    }
+    a.start = a.start && !at_start && !multi
+    a.end = a.end && dollar && !multi
+    Some(a)
+}
+
+fn is_flag(b: Int) -> Bool {
+    b == 105 || b == 109 || b == 115
+}
+
+// The index after the class that starts at `from`; None for one that not
+// every kind of regular expression reads the same.
+fn class_end(bs: List[Int], from: Int) -> Option[Int] {
+    let mut i = if bs.get(from + 1) == Some(94) { from + 2 } else { from + 1 }
+    if bs.get(i) == Some(93) {
+        return None
+    }
+    while i < bs.len() && bs[i] != 93 {
+        if bs[i] == 91 && bs.get(i + 1) == Some(58) {
+            return None
+        }
+        i = if bs[i] == 92 { i + 2 } else { i + 1 }
+    }
+    Some(i + 1)
+}
+
+// A pattern as the literal in its type: raw when it has something to
+// escape and can be.
+fn pattern_text(p: Str) -> Str {
+    let raw = (p.contains("\\") || p.contains("\"") || p.contains("\{")) && !p.contains("`") && !p.contains("\n")
+    if raw { "`{p}`" } else { quote(p) }
 }
 
 // One end of a range: the bound at `key`, moved one step by `step` when it

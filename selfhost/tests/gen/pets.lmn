@@ -164,8 +164,41 @@ pub type Ratio = Float
 // Length at least 0.
 pub type Code = Str
 
-// Pattern: ^[a-z]+$
-pub type Short = Str where len ..=8
+pub type Short = Str where len ..=8, matches "^[a-z]+$"
+
+// A release's tag.
+pub type Tag = Str where matches "^v[0-9]+$"
+
+pub type Plan = Str where matches "^free$|^pro(-[a-z]+)?$"
+
+pub type Slug = Str where matches `[\s\S]*[a-z]{2}\d[\s\S]*`
+
+pub type Prefixed = Str where matches `^acme/[\s\S]*`
+
+pub type Suffixed = Str where matches `[\s\S]*(?:\.json$|\.yaml$)`
+
+pub type Loose = Str where matches `[\s\S]*(?:^a|b$)[\s\S]*`
+
+pub type Priced = Str where matches `^US\$[\s\S]*`
+
+pub type Folded = Str where matches "(?i)^yes$"
+
+pub type Quoted = Str where matches "^`\"[^\"|$]*\"$"
+
+// Pattern: .*
+pub type Any = Str
+
+// Pattern: ^(?=.*[0-9]).{8,}$
+pub type Password = Str where len 8..
+
+// Pattern: ^\p{L}+$
+pub type Letters = Str
+
+// Pattern: ^[[:alpha:]]+$
+pub type Posix = Str
+
+// One of "beta", "stable". Pattern: ^[a-z]+$
+pub type Channel = Str
 
 // One of 1, 2, 3. From 1 to 3.
 pub type Level = Int
