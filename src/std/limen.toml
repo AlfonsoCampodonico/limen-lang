@@ -37,6 +37,9 @@ kube = { path = ".", caps = ["net", "fs", "env", "exec", "clock"] }
 protobuf = { path = ".", caps = [] }
 hpack = { path = ".", caps = [] }
 http2 = { path = ".", caps = ["net", "listen", "clock"] }
+qpack = { path = ".", caps = [] }
+quic = { path = ".", caps = ["net", "listen", "clock", "rand"] }
+http3 = { path = ".", caps = ["net", "listen", "clock", "rand"] }
 grpc = { path = ".", caps = ["net", "listen", "clock"] }
 collections = { path = ".", caps = [] }
 toml = { path = ".", caps = [] }
@@ -54,4 +57,4 @@ ui = { path = ".", caps = ["ui", "foreign=limen_ui"] }
 # base: their C calls need no Foreign capability, so a program using them
 # only grants what the module's own functions take (sql: an Fs).
 [trust]
-foreign = ["sql", "crypto", "protobuf", "http", "http2", "metrics", "prop", "arena", "ui"]
+foreign = ["sql", "crypto", "protobuf", "http", "http2", "metrics", "prop", "arena", "ui", "quic", "http3"]

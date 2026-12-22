@@ -35,6 +35,8 @@ pub enum CTy {
     // a callback C may keep and call at any time, from any thread: each
     // call sends its arguments on a channel, and returns nothing
     Kept(List[CTy]),
+    // a capability, for the runtime's own helpers (`limen_quic_conn`)
+    Cap(Str),
 }
 
 pub struct CParam {
@@ -100,6 +102,7 @@ fn limen_ty(c: CTy) -> types.Ty {
         Struct(n, _) => TNamed(n, []),
         Fn(ps, r) => TFn(ps.map(limen_ty), limen_ty(r)),
         Kept(ps) => TChan(kept_elem(ps)),
+        Cap(n) => TCap(n),
     }
 }
 
@@ -126,6 +129,7 @@ pub fn c_name(c: CTy) -> Str {
         Bytes => "const void *",
         Handle => "void *",
         Unit => "void",
+        Cap(_) => "WCap *",
         Struct(..) | Fn(..) | Kept(..) => panic("ffi.c_name: a struct or callback is named by the backend"),
     }
 }
@@ -261,6 +265,8 @@ fn runtime_fns() -> List[(Str, List[CTy], CTy)] {
         ("limen_float_from_bits", [Int], Float),
         ("limen_runtime_stats", [], Bytes),
         ("limen_crypto", [Int, Bytes, Bytes, Bytes, Bytes], Bytes),
+        ("limen_quic_conn", [Cap("UdpConn"), Int, Int, Int, Bytes, Bytes, Bytes], Bytes),
+        ("limen_quic_listener", [Cap("UdpListener"), Int, Int, Int, Bytes, Bytes, Bytes], Bytes),
         ("limen_eprint", [Str], Unit),
         ("limen_arena_open", [], Unit),
         ("limen_arena_close", [], Unit),
@@ -298,6 +304,10 @@ pub fn of_decl(d: ast.FnDecl, structs: Map[Str, ast.StructDecl]) -> Result[CSig,
         TyName("Str", []) => (Some(Str), errs),
         TyName("Bytes", []) => (Some(Bytes), errs),
         TyName("Handle", []) => (Some(Handle), errs),
+        TyName("UdpConn" | "UdpListener", []) if f.lib == "limen" && f.trusted => match te.desc {
+            TyName(n, _) => (Some(Cap(n)), errs),
+            _ => (None, errs),
+        },
         TyName(n, []) => match structs.get(n) {
             // a bad field is reported at the struct
             Some(s) if s.foreign.is_some() => (Some(Struct(n, struct_fields(s) ?? [("0", Int)])), errs),

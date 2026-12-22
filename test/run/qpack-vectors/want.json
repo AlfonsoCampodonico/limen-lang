@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "qpack-vectors.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": ":path=/index.html\n99 7a47bff05fe2bc3f60b3eeb2d6d3281896db8e3fd73165e5b69001e97edfee87\n0000d1510b2f6120622fc3bc3f783d31ff065f0e01782cf2b545f10668c3a96c6c6f2ef2b169ad3ebf005503613d62\ntrue\n0000d1510b2f6120622fc3bc3f783d31ff065f0e017825782d6e65770668c3a96c6c6f2700782d656d707479005503613d62\ntrue\n\n: refused: qpack: the block is cut short\n00: refused: qpack: the block is cut short\n0000ff24: refused: qpack: index 99 is not in the static table\n000080: refused: qpack: the block uses a dynamic table\n000010: refused: qpack: the block uses a dynamic table\n0100d1: refused: qpack: the block uses a dynamic table\n00005105: refused: qpack: a string is cut short\n0000518aff: refused: qpack: a string is cut short\n000021: refused: qpack: a string is cut short\n0000ffffffffffffffffffff7f: refused: qpack: an integer is too large\n0000510b2f696e6465782e6874: refused: qpack: a string is cut short\nrefused: qpack: the header list is larger than 20 bytes\n",
+  "stderr": "",
+  "exit": 0
+}

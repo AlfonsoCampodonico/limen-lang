@@ -2756,7 +2756,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 
 | Module | May take |
 | --- | --- |
-| `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack`, `collections`, `toml`, `bigint`, `decimal`, `shape`, `prop` | nothing: pure |
+| `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack`, `qpack`, `collections`, `toml`, `bigint`, `decimal`, `shape`, `prop` | nothing: pure |
 | `arena` | nothing; trusted with the runtime's own helpers that open and close an arena, which change where values are kept and nothing a program can see |
 | `http` | `net` (Net, Conn) and `listen` (Listener, Conn); trusted with the runtime's own helper that writes a line to stderr, for a handler that panicked |
 | `time` | `clock` and `fs`, for `within` and `load_zone` alone |
@@ -2770,6 +2770,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `stream` | `fs` |
 | `websocket` | `net` and `rand` (a client's masking keys) |
 | `http2` | `net`, `listen` (the server) and `clock` (`request_within`'s deadline and `Server`'s limits); trusted with the same stderr helper as `http` |
+| `http3`, `quic` | `net`, `listen` (the server), `clock` (deadlines, and QUIC's own timers) and `rand` (connection ids); trusted with the runtime's own helpers that do QUIC's TLS handshake and packet encryption with OpenSSL, and with the stderr helper of `http` |
 | `grpc` | `net`, `listen` (`serve_forever`) and `clock` (deadlines) |
 | `crypto` | `rand` (keys and nonces); trusted with the runtime's own helper, which calls OpenSSL as TLS does |
 | `protobuf` | nothing: pure; trusted with the runtime's own helper for a `Float`'s bits |
@@ -3429,6 +3430,46 @@ HPACK, HTTP/2's header compression (RFC 7541), in Limen, as the `http2` module u
 - `hpack.decode(t, block, max_list = 262144) -> Result[(List[(Str, Str)], Table), Str]` decodes one header block: indexed fields, literals with and without indexing and never indexed, Huffman-coded strings, and table size updates (only at the start of a block, and never above the table's limit). A block that does not decode is an `Err` saying why (`"hpack: index 70 is not in the table"`, `"hpack: a string is cut short"`, `"hpack: bad padding at the end of a Huffman string"`, ...), as is a header list larger than `max_list` bytes counted as RFC 9113 counts them.
 - `hpack.encode(t, fields, huffman = true, index = true) -> (Bytes, Table)` encodes a block: a field the static table holds whole as its index, others as literals with a name index where one exists. With `index` they are added to the table; with `huffman` each string is Huffman-coded when that is no longer. It matches RFC 7541 Appendix C byte for byte.
 - `hpack.resize(t, max)` changes the table's size; the next `encode` starts with the size updates the peer needs.
+- `hpack.huffman(s) -> Bytes` and `hpack.unhuffman(raw) -> Result[Str, Str]` are the Huffman code of one string, which QPACK shares.
+
+### http3
+
+An HTTP/3 client and server (RFC 9114), written in Limen over QUIC (RFC 9000, 9001 and 9002), so over UDP and always encrypted. Requests and responses are `http2`'s types, so one handler can answer both protocols. The TLS handshake inside QUIC is OpenSSL's, which has what it takes since 3.5: a program linked with an older one builds, and `connect` and `listen` give `Err(Failed("quic: needs OpenSSL 3.5 or later, and this is ..."))`.
+
+```
+use http2
+use http3
+
+// client: --grant net=api.example.com:443/udp
+let c = http3.connect(root.net, root.clock, root.rand, "api.example.com:443")?
+let r = c.get("/v1/items")?
+root.stdout.print("{r.status} {r.body.to_str()}")
+c.close()
+
+// server: --grant listen=0.0.0.0:443/udp
+let l = http3.listen(root.listen, root.clock, root.rand, "0.0.0.0:443", cert, key)?
+let e = http3.server().serve_forever(l, |r| http2.text(200, "hello {r.path}"))
+```
+
+- `http3.connect(net, clock, rand, "host:port") -> Result[Client, IoError]` connects, with the certificate checked as for `connect_tls`, through `net`'s trust and with the certificate `net` presents. It gives up after 10 seconds.
+- `c.get(path, headers = [])`, `c.request(method, path, headers, body)` and `c.request_within(ms, ...)` are as in `http2`, and give an `http2.Response`; so are `c.open(method, path, headers)` and `c.open_within(ms, ...)`, whose `Exchange` has `send`, `close_send`, `head`, `read`, `trailers` and `end`. Any number of tasks may use one client at once, each request on a stream of its own, and a lost packet holds back only the streams it carried. `c.close()` ends the connection, and every request on it with an `Err`.
+- A connection on which nothing happens for 30 seconds ends, and the next request on it is an `Err`. While a request is under way the client keeps it open.
+- `http3.listen(listen, clock, rand, "host:port", cert, key) -> Result[Endpoint, IoError]` listens on a UDP port, with the certificate and key as `Listen.on_tls` takes them. `l.port()` is the port, and `l.close()` closes it, and with it every connection.
+- `http3.server() -> Server` holds the limits: `wait_ms` (30 s) for one wait on the client, `max_conns` (10,000) connections at once, `max_streams` (128) requests at once on each, `max_body` (64 MB) for a body read whole, `log_panics` and `stop_ms` (25 s) as in `http2`. Change them with `with`. `s.serve_forever(l, handler)` calls a `fn(http2.Request) -> http2.Response` for each request, in a task of its own, and returns the error that stopped it; `s.serve_calls_forever(l, handler)` takes a `fn(Call) -> Result[(), IoError]`, whose `Call` is used as `http2`'s is. `s.serve_until(l, stop, handler)` and `s.serve_calls_until(l, stop, handler)` stop cleanly: no new connection is taken, each client gets GOAWAY, requests under way finish, and what is left after `stop_ms` is cut off.
+- A browser asks over TCP first, and moves to HTTP/3 when a response says it can: `http3.alt_svc(port, max_age = 86400)` is the `alt-svc` header to add to the responses of the HTTP/1.1 or HTTP/2 server on the same port number.
+- What a client sends that HTTP/3 or QUIC does not allow ends the request or the connection, with the code the protocol gives it, and never panics. Until a client has shown that it receives at its address, the server sends it no more than three times what it sent.
+- Not supported: server push, priorities (ignored), CONNECT, 0-RTT, HTTP datagrams, and a client that moves to another address during a connection, which has to connect again.
+
+### qpack
+
+QPACK, HTTP/3's header compression (RFC 9204), as the `http3` module uses it: with the static table alone, so header blocks do not depend on each other and none waits for another. Pure.
+
+- `qpack.encode(fields, huffman = true) -> Bytes` encodes a header block: a field the static table holds whole as its index, others as literals, with a name index where one exists.
+- `qpack.decode(block, max_list = 262144) -> Result[List[(Str, Str)], Str]` decodes one. A block that does not decode, or that refers to a dynamic table, is an `Err` saying why, as is a header list larger than `max_list` bytes.
+
+### quic
+
+QUIC connections and their streams, as `http3` uses them. **Experimental**: it is outside the promise of section 20 and may change in any release. Its functions are described in the module itself (`src/std/quic.lmn`).
 
 ### grpc
 
@@ -4277,7 +4318,7 @@ Only the latest minor release gets patch releases, security fixes included. A fi
 - Performance: speed, memory use, binary size and build time. A release may be faster or slower, though a slower one is treated as a bug.
 - `limen eval` and the playground, which run a subset of the language and may change what they refuse.
 - Which platforms releases are built for (section 21).
-- What is marked experimental: the `ui` module and its capability `Ui` (section 19).
+- What is marked experimental: the `ui` module and its capability `Ui`, and the `quic` module (section 19).
 
 ### Exceptions
 

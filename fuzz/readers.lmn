@@ -1,5 +1,5 @@
 // Fuzz tests for readers of bytes and text from strangers that have no
-// program of their own here: TOML, HPACK, protobuf and gRPC's percent
+// program of their own here: TOML, HPACK, QPACK, protobuf and gRPC's percent
 // encoding. None may panic or take long, and what one accepts must print
 // back to something it reads as the same value.
 //
@@ -7,6 +7,7 @@
 use grpc
 use hpack
 use protobuf
+use qpack
 use toml
 
 fn must[T](r: Result[T, Str]) -> T {
@@ -85,4 +86,13 @@ fuzz "protobuf writes what it read" for all (b: Bytes) from [bytes([0x08, 0x01, 
 fuzz "grpc messages survive percent encoding" for all (s: Str) from ["not found: 50%", "é\n"] {
     assert_eq(grpc.decode_message(grpc.encode_message(s)), s)
     let _ = grpc.decode_message(s)
+}
+
+fuzz "qpack prints what it read" for all (block: Bytes) from [
+    bytes([0x00, 0x00, 0x51, 0x0b, 0x2f, 0x69, 0x6e, 0x64, 0x65, 0x78, 0x2e, 0x68, 0x74, 0x6d, 0x6c]),
+    bytes([0x00, 0x00, 0xd1, 0xff, 0x06, 0x2a, 0xf2, 0xb1, 0x69, 0xad, 0x3e, 0xbf, 0x00]),
+] {
+    if let Ok(fields) = qpack.decode(block) {
+        assert_eq(must(qpack.decode(qpack.encode(fields))), fields)
+    }
 }

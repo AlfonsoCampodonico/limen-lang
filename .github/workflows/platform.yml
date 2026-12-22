@@ -170,6 +170,42 @@ jobs:
         timeout-minutes: 15
         run: sh grammar/check-suite.sh
 
+  # HTTP/3 needs OpenSSL 3.5, which Ubuntu 24.04 does not have and Debian 13
+  # does: the tests that use OpenSSL, on that one, and the http3 module
+  # against aioquic (from PyPI). Privileged to set what the sanitizers need
+  # (see .github/actions/setup).
+  http3:
+    if: inputs.os == 'ubuntu-24.04'
+    needs: build
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:13
+      options: --privileged
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: limen-Linux-X64
+          path: _build
+
+      - name: Packages
+        run: |
+          apt-get update
+          apt-get install -y gcc libc6-dev libssl-dev libsqlite3-dev openssl pkg-config procps python3-venv
+          sysctl -w vm.mmap_rnd_bits=28
+          chmod +x _build/limen
+          python3 -m venv /tmp/aioquic
+          /tmp/aioquic/bin/pip install -q aioquic==1.10.0
+
+      - name: Programs that use OpenSSL
+        run: python3 test/run.py --limen _build/limen --asan --tsan quic http3 qpack tls crypto http2 udp
+
+      - name: The http3 module against aioquic
+        timeout-minutes: 5
+        run: /tmp/aioquic/bin/python test/http3/interop.py _build/limen
+
   # Short fuzz runs: JSON, the HTTP server, the readers of outside data.
   fuzz:
     needs: build

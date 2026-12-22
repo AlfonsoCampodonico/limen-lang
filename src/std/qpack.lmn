@@ -1,0 +1,271 @@
+// QPACK (RFC 9204), the header compression of HTTP/3, written in Limen: the
+// static table, literals and Huffman coding. It keeps no dynamic table, as
+// an end may choose to (its size, SETTINGS_QPACK_MAX_TABLE_CAPACITY, is 0
+// unless an end says otherwise), so a block stands alone: no state goes
+// from one to the next, and no request waits for another's.
+//
+//   let block = qpack.encode([(":method", "GET"), (":path", "/")])
+//   let fields = qpack.decode(block)?
+//
+// Header fields are (name, value) pairs of byte strings.
+use hpack
+
+// The header fields of one block. A list larger than `max_list` bytes
+// (counting name, value and 32 for each field) is refused, so a small block
+// cannot unfold into a large one, as is a block that uses a dynamic table.
+pub fn decode(block: Bytes, max_list: Int = 262144) -> Result[List[(Str, Str)], Str] {
+    let st = static_table()
+    let mut fields: List[(Str, Str)] = []
+    let mut total = 0
+    let (inserts, p0) = int_at(block, 0, 8)?
+    if inserts != 0 {
+        return Err("qpack: the block uses a dynamic table")
+    }
+    let (_, p1) = int_at(block, p0, 7)?
+    let mut at = p1
+    while at < block.len() {
+        let b = block[at]
+        let field = if b & 192 == 192 {
+            // a field of the static table
+            let (i, p) = int_at(block, at, 6)?
+            at = p
+            static_at(st, i)?
+        } else if b & 208 == 80 {
+            // a value for a name of the static table
+            let (i, p) = int_at(block, at, 4)?
+            let (value, p2) = str_at(block, p, 7)?
+            at = p2
+            ((static_at(st, i)?).0, value)
+        } else if b & 224 == 32 {
+            // a name and a value
+            let (name, p) = str_at(block, at, 3)?
+            let (value, p2) = str_at(block, p, 7)?
+            at = p2
+            (name, value)
+        } else {
+            return Err("qpack: the block uses a dynamic table")
+        }
+        total = total + field.0.len() + field.1.len() + 32
+        if total > max_list {
+            return Err("qpack: the header list is larger than {max_list} bytes")
+        }
+        fields.push(field)
+    }
+    Ok(fields)
+}
+
+// The block for `fields`. A field the static table holds whole is sent as
+// its index; any other as a literal, its name by index when the table has
+// it. With `huffman`, each string is Huffman coded unless that is longer.
+// Names go as they are given: HTTP/3 wants them in lower case.
+pub fn encode(fields: List[(Str, Str)], huffman: Bool = true) -> Bytes {
+    let st = static_table()
+    let mut out = bytes([0, 0])
+    for (name, value) in fields {
+        let mut named = -1
+        let mut whole = -1
+        for i in 0..<st.len() {
+            if whole < 0 && st[i].0 == name {
+                if named < 0 {
+                    named = i
+                }
+                if st[i].1 == value {
+                    whole = i
+                }
+            }
+        }
+        if whole >= 0 {
+            put_int(mut out, 192, 6, whole)
+        } else if named >= 0 {
+            put_int(mut out, 80, 4, named)
+            put_str(mut out, 0, 7, value, huffman)
+        } else {
+            put_str(mut out, 32, 3, name, huffman)
+            put_str(mut out, 0, 7, value, huffman)
+        }
+    }
+    out
+}
+
+fn static_at(st: List[(Str, Str)], i: Int) -> Result[(Str, Str), Str] {
+    match st.get(i) {
+        Some(f) => Ok(f),
+        None => Err("qpack: index {i} is not in the static table"),
+    }
+}
+
+// An integer whose first byte, at `at`, holds its low `prefix` bits, and
+// where what follows it starts.
+fn int_at(b: Bytes, at: Int, prefix: Int) -> Result[(Int, Int), Str] {
+    if at >= b.len() {
+        return Err("qpack: the block is cut short")
+    }
+    let mask = (1 << prefix) - 1
+    let mut v = b[at] & mask
+    let mut p = at + 1
+    if v < mask {
+        return Ok((v, p))
+    }
+    let mut shift = 0
+    while p < b.len() && shift <= 28 {
+        let x = b[p]
+        p = p + 1
+        v = v + ((x & 127) << shift)
+        shift = shift + 7
+        if x & 128 == 0 {
+            return Ok((v, p))
+        }
+    }
+    Err(if p < b.len() { "qpack: an integer is too large" } else { "qpack: the block is cut short" })
+}
+
+// A string whose length starts in the low `prefix` bits of the byte at
+// `at`, under the bit that says whether it is Huffman coded.
+fn str_at(b: Bytes, at: Int, prefix: Int) -> Result[(Str, Int), Str] {
+    let (n, p) = int_at(b, at, prefix)?
+    if n > b.len() - p {
+        return Err("qpack: a string is cut short")
+    }
+    let raw = b.slice(p, p + n)
+    if b[at] >> prefix & 1 == 0 {
+        return Ok((raw.to_str(), p + n))
+    }
+    match hpack.unhuffman(raw) {
+        Ok(s) => Ok((s, p + n)),
+        Err(_) => Err("qpack: a string's Huffman code is malformed"),
+    }
+}
+
+fn put_int(mut out: Bytes, flags: Int, prefix: Int, n: Int) {
+    let mask = (1 << prefix) - 1
+    if n < mask {
+        out.push(flags | n)
+        return
+    }
+    out.push(flags | mask)
+    let mut rest = n - mask
+    while rest >= 128 {
+        out.push(rest & 127 | 128)
+        rest = rest >> 7
+    }
+    out.push(rest)
+}
+
+fn put_str(mut out: Bytes, flags: Int, prefix: Int, s: Str, huffman: Bool) {
+    let raw = s.to_bytes()
+    let coded = if huffman { hpack.huffman(s) } else { raw }
+    if huffman && coded.len() < raw.len() {
+        put_int(mut out, flags | 1 << prefix, prefix, coded.len())
+        out.push_all(coded)
+    } else {
+        put_int(mut out, flags, prefix, raw.len())
+        out.push_all(raw)
+    }
+}
+
+// ---------- the static table (RFC 9204, appendix A) ----------
+
+@const
+fn static_table() -> List[(Str, Str)] {
+    [
+        (":authority", ""),
+        (":path", "/"),
+        ("age", "0"),
+        ("content-disposition", ""),
+        ("content-length", "0"),
+        ("cookie", ""),
+        ("date", ""),
+        ("etag", ""),
+        ("if-modified-since", ""),
+        ("if-none-match", ""),
+        ("last-modified", ""),
+        ("link", ""),
+        ("location", ""),
+        ("referer", ""),
+        ("set-cookie", ""),
+        (":method", "CONNECT"),
+        (":method", "DELETE"),
+        (":method", "GET"),
+        (":method", "HEAD"),
+        (":method", "OPTIONS"),
+        (":method", "POST"),
+        (":method", "PUT"),
+        (":scheme", "http"),
+        (":scheme", "https"),
+        (":status", "103"),
+        (":status", "200"),
+        (":status", "304"),
+        (":status", "404"),
+        (":status", "503"),
+        ("accept", "*/*"),
+        ("accept", "application/dns-message"),
+        ("accept-encoding", "gzip, deflate, br"),
+        ("accept-ranges", "bytes"),
+        ("access-control-allow-headers", "cache-control"),
+        ("access-control-allow-headers", "content-type"),
+        ("access-control-allow-origin", "*"),
+        ("cache-control", "max-age=0"),
+        ("cache-control", "max-age=2592000"),
+        ("cache-control", "max-age=604800"),
+        ("cache-control", "no-cache"),
+        ("cache-control", "no-store"),
+        ("cache-control", "public, max-age=31536000"),
+        ("content-encoding", "br"),
+        ("content-encoding", "gzip"),
+        ("content-type", "application/dns-message"),
+        ("content-type", "application/javascript"),
+        ("content-type", "application/json"),
+        ("content-type", "application/x-www-form-urlencoded"),
+        ("content-type", "image/gif"),
+        ("content-type", "image/jpeg"),
+        ("content-type", "image/png"),
+        ("content-type", "text/css"),
+        ("content-type", "text/html; charset=utf-8"),
+        ("content-type", "text/plain"),
+        ("content-type", "text/plain;charset=utf-8"),
+        ("range", "bytes=0-"),
+        ("strict-transport-security", "max-age=31536000"),
+        ("strict-transport-security", "max-age=31536000; includesubdomains"),
+        ("strict-transport-security", "max-age=31536000; includesubdomains; preload"),
+        ("vary", "accept-encoding"),
+        ("vary", "origin"),
+        ("x-content-type-options", "nosniff"),
+        ("x-xss-protection", "1; mode=block"),
+        (":status", "100"),
+        (":status", "204"),
+        (":status", "206"),
+        (":status", "302"),
+        (":status", "400"),
+        (":status", "403"),
+        (":status", "421"),
+        (":status", "425"),
+        (":status", "500"),
+        ("accept-language", ""),
+        ("access-control-allow-credentials", "FALSE"),
+        ("access-control-allow-credentials", "TRUE"),
+        ("access-control-allow-headers", "*"),
+        ("access-control-allow-methods", "get"),
+        ("access-control-allow-methods", "get, post, options"),
+        ("access-control-allow-methods", "options"),
+        ("access-control-expose-headers", "content-length"),
+        ("access-control-request-headers", "content-type"),
+        ("access-control-request-method", "get"),
+        ("access-control-request-method", "post"),
+        ("alt-svc", "clear"),
+        ("authorization", ""),
+        ("content-security-policy", "script-src 'none'; object-src 'none'; base-uri 'none'"),
+        ("early-data", "1"),
+        ("expect-ct", ""),
+        ("forwarded", ""),
+        ("if-range", ""),
+        ("origin", ""),
+        ("purpose", "prefetch"),
+        ("server", ""),
+        ("timing-allow-origin", "*"),
+        ("upgrade-insecure-requests", "1"),
+        ("user-agent", ""),
+        ("x-forwarded-for", ""),
+        ("x-frame-options", "deny"),
+        ("x-frame-options", "sameorigin"),
+    ]
+}

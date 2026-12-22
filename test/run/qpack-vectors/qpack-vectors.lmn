@@ -1,0 +1,40 @@
+use hash
+use hex
+use qpack
+
+// QPACK blocks: the example of RFC 9204 (B.1), blocks another encoder
+// (pylsqpack) made, each static entry, and blocks that must be refused.
+fn show(r: Result[List[(Str, Str)], Str]) -> Str {
+    match r {
+        Ok(fs) => fs.map(|f| "{f.0}={f.1}").join("; "),
+        Err(e) => "refused: {e}",
+    }
+}
+
+fn main(root: Root) {
+    let say = |s: Str| root.stdout.print(s)
+    let read = |h: Str| show(qpack.decode(hex.decode(h) ?? bytes([])))
+    say(read("0000510b2f696e6465782e68746d6c"))
+    // the whole static table, as one block and as a digest of its text
+    let mut all = bytes([0, 0])
+    for i in 0..<99 {
+        if i < 63 {
+            all.push(192 | i)
+        } else {
+            all.push_all(bytes([255, i - 63]))
+        }
+    }
+    let table = qpack.decode(all) ?? []
+    say("{table.len()} {hash.sha256_hex(show(Ok(table)).to_bytes())}")
+    let fields = [(":method", "GET"), (":path", "/a b/ü?x=1"), (":status", "421"), ("accept", "x"), ("x-new", "héllo"), ("x-empty", ""), ("cookie", "a=b")]
+    for huffman in [true, false] {
+        let b = qpack.encode(fields, huffman)
+        say(hex.encode(b))
+        say("{qpack.decode(b) == Ok(fields)}")
+    }
+    say(show(qpack.decode(qpack.encode([]))))
+    for h in ["", "00", "0000ff24", "000080", "000010", "0100d1", "00005105", "0000518aff", "000021", "0000ffffffffffffffffffff7f", "0000510b2f696e6465782e6874"] {
+        say("{h}: {read(h)}")
+    }
+    say(show(qpack.decode(qpack.encode([("a", "0123456789")]), max_list: 20)))
+}

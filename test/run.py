@@ -20,6 +20,8 @@ uses beside it, and want.json, what it must give:
   server  a shell command started in the case directory first and stopped
           after: the first line it prints that ends in a port (`33419`,
           `ACCEPT 127.0.0.1:33419`) gives @PORT@ in args and env
+  openssl a version the case needs, `>=3.5` or `<3.5`; it is left out when
+          programs here are linked with another
   @FREE6@ in grants and args: a port free on ::1, for a program that
           must name its port before it listens (a grant can't say 0)
 
@@ -110,12 +112,30 @@ def cc_wrapper(tmp, flags):
     return path
 
 
+def openssl_version():
+    """The version (major, minor) of the OpenSSL limen links programs with
+    (see `openssl` in selfhost/native.lmn), or None if there is none."""
+    prefix = os.environ.get("LIMEN_OPENSSL")
+    try:
+        if prefix:
+            with open(os.path.join(prefix, "include", "openssl", "opensslv.h")) as f:
+                text = f.read()
+            return tuple(int(re.search(r"define\s+OPENSSL_VERSION_%s\s+(\d+)" % p, text).group(1)) for p in ("MAJOR", "MINOR"))
+        search = ["--with-path=%s/lib/pkgconfig" % p for p in ("/opt/homebrew/opt/openssl@3", "/usr/local/opt/openssl@3", "/opt/homebrew/opt/openssl", "/usr/local/opt/openssl")]
+        said = subprocess.run(["pkg-config"] + search + ["--modversion", "openssl"], capture_output=True, text=True, check=True).stdout
+        return tuple(int(x) for x in said.split(".")[:2])
+    except (OSError, AttributeError, ValueError, subprocess.CalledProcessError):
+        return None
+
+
 class Runner:
     def __init__(self, opts, tmp):
         self.limen = opts.limen
         self.tmp = tmp
         self.opts = opts
         self.left_out = 0
+        self.wrong_openssl = 0
+        self.openssl = None if opts.target else openssl_version()
         self.env = dict(os.environ, LIMEN_STAMP="off")
         # TLS programs trust only the test CA
         self.env["SSL_CERT_FILE"] = os.path.join(HERE, "tls", "ca.pem")
@@ -223,6 +243,12 @@ class Runner:
             return None
         return code, out, err
 
+    def openssl_is(self, want):
+        if self.openssl is None:
+            return False
+        version = tuple(int(x) for x in want.lstrip("<>=").split("."))
+        return self.openssl < version if want.startswith("<") else self.openssl >= version
+
     def steps(self, case, want):
         return steps_of(self, case, want)
 
@@ -256,6 +282,9 @@ class Runner:
                         f.write(b)
         with open(os.path.join(case, "want.json"), "rb") as f:
             want = json.loads(f.read().decode("utf-8", "surrogateescape"))
+        if "openssl" in want and not self.openssl_is(want["openssl"]):
+            self.wrong_openssl += 1
+            return []
         if any("@FREE6@" in v for v in want.get("grants", []) + want.get("args", [])):
             try:
                 port = free_port_v6()
@@ -608,7 +637,7 @@ def main():
                 if problems:
                     failed += 1
                     print("FAIL %s: %s" % (n, "\n    ".join(problems)), flush=True)
-        print("%d cases, %d failed" % (len(names), failed) + (", %d left out (they link libraries)" % runner.left_out if runner.left_out else ""))
+        print("%d cases, %d failed" % (len(names), failed) + (", %d left out (they link libraries)" % runner.left_out if runner.left_out else "") + (", %d for another OpenSSL" % runner.wrong_openssl if runner.wrong_openssl else ""))
         sys.exit(1 if failed else 0)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
