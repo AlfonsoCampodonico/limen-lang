@@ -25,6 +25,7 @@
 use ast
 use caps
 use cgen
+use consts
 use coverage
 use derive
 use deriving
@@ -136,6 +137,9 @@ struct Ctx {
     tm: Option[phases.Timer],
     // where the front-end stamps are kept (selfhost/stamp.lmn)
     stamps: stamp.Config,
+    // what is built for, or with None this machine, as `@os` and `@arch`
+    // name it (selfhost/target.lmn)
+    platform: fn(Option[target.Target]) -> (Str, Str),
 }
 
 // The program after the loader, the checker and the capability checks.
@@ -149,6 +153,10 @@ struct Front {
     warnings: List[diag.Diag],
     // every diagnostic in the order the OCaml compiler lists them, for --json
     all: List[diag.Diag],
+    // the `@const` functions the compiler ran, a digest of each one's value,
+    // and the files of what ran (selfhost/consts.lmn)
+    consts: Map[Str, Str],
+    reached: List[Int],
 }
 
 fn main(root: Root) -> Int {
@@ -184,7 +192,7 @@ fn main(root: Root) -> Int {
     let var = |name: Str| root.env.get(name) ?? ""
     let git = gitdeps.Git { exec: root.exec, rand: root.rand, limen_cache: var("LIMEN_CACHE"), xdg_cache_home: var("XDG_CACHE_HOME"), home: var("HOME"), write_lock: false, offline: false }
     let tm = phases.timer(root.env, err, root.clock)
-    let cx = Ctx { out: root.stdout, err, fs: root.fs, place, git, tm, stamps: stamp.config(root.env, place, tm) }
+    let cx = Ctx { out: root.stdout, err, fs: root.fs, place, git, tm, stamps: stamp.config(root.env, place, tm), platform: |on| target.platform(on, root.exec, root.env) }
     match args {
         ["check"] => check_project(cx, None, false, false),
         ["check", "--json"] => check_project(cx, None, true, false),
@@ -459,7 +467,7 @@ fn checked_with(fs: Fs, place: disk.Place, p: loader.Program, tm: Option[phases.
     let std = sources.std()
     let methods = std.get("methods.lmn") ?? ""
     if !p.diags.is_empty() {
-        return Front { loaded: p, checked: None, files: p.files, errors: p.diags.filter(|d| !d.warning), warnings: p.diags.filter(|d| d.warning), all: p.diags }
+        return Front { loaded: p, checked: None, files: p.files, errors: p.diags.filter(|d| !d.warning), warnings: p.diags.filter(|d| d.warning), all: p.diags, consts: map(), reached: [] }
     }
     let c = typecheck.check_program_skipping(tm, "check", p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0), skip, used)
     let files = p.files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }, diag.Source { path: "<std>/limen.toml", text: std.get("limen.toml") ?? "" }]
@@ -479,7 +487,7 @@ fn checked_with(fs: Fs, place: disk.Place, p: loader.Program, tm: Option[phases.
     let conv = derive.conversions(p.items, c)
     if c.diags.all(|d| d.warning) && !conv.diags.is_empty() {
         let diags = conv.diags.filter(|d| !d.warning) + p.warnings + conv.diags.filter(|d| d.warning) + c.diags.filter(|d| d.warning)
-        return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags }
+        return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags, consts: map(), reached: [] }
     }
     let (p, c) = match json {
         _ if c.diags.all(|d| d.warning) => match derive.expand(json, yaml, toml, rows, proto, grpc, shape, p.items, c, conv.convs) {
@@ -490,7 +498,7 @@ fn checked_with(fs: Fs, place: disk.Place, p: loader.Program, tm: Option[phases.
             Some(x) if !x.diags.is_empty() => {
                 let diags = x.diags.filter(|d| !d.warning) + p.warnings + x.diags.filter(|d| d.warning) + c.diags.filter(|d| d.warning)
                 let p = { p with items: x.items }
-                return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags }
+                return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags, consts: map(), reached: [] }
             },
             Some(x) => {
                 let _ = phases.mark(tm, "derive", t1)
@@ -505,7 +513,30 @@ fn checked_with(fs: Fs, place: disk.Place, p: loader.Program, tm: Option[phases.
     let _ = phases.mark(tm, "caps", t2)
     // the errors, then the loading warnings, then the checker's
     let diags = found.filter(|d| !d.warning) + p.warnings + found.filter(|d| d.warning)
-    Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags }
+    // a program that is right has its `@const` functions run. One that says
+    // something of platforms is run as it is for one of them, once
+    // `on_platform` has made it so.
+    let decls = consts.of(c.items, skip)
+    if decls.is_empty() || diags.any(|d| !d.warning) || platforms.mentioned(p.items) {
+        return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags, consts: map(), reached: [] }
+    }
+    let t3 = phases.now(tm)
+    let made = consts.run(c, files, decls)
+    let _ = phases.mark(tm, "consts", t3)
+    let mut c = c
+    c.state.consts = made.values
+    Front { loaded: p, checked: Some(c), files, errors: made.diags, warnings: diags, all: made.diags + diags, consts: made.digests, reached: made.files }
+}
+
+// `f` for a command that only reports: a program with `@const` functions
+// that says something of platforms was checked for all of them, and what
+// those functions give on this machine is said too.
+fn with_consts(cx: Ctx, file: Str, f: Front) -> Front {
+    if !f.errors.is_empty() || consts.of(f.loaded.items, map()).is_empty() || !says_platform(f) {
+        return f
+    }
+    let (g, _) = on_platform(cx, None, file, cx.git, f, None)
+    { f with errors: g.errors, all: g.errors + f.all }
 }
 
 // What the package index commands work with (selfhost/registry.lmn). A
@@ -588,7 +619,7 @@ fn check(cx: Ctx, file: Str) -> Int {
         None => {},
     }
     let f = match load(cx.err, cx.fs, cx.place, file, cx.git, cx.tm) {
-        Ok(f) => f,
+        Ok(f) => with_consts(cx, file, f),
         Err(code) => {
             return code
         },
@@ -689,7 +720,7 @@ fn check_project(cx: Ctx, file: Option[Str], json: Bool, strict: Bool) -> Int {
             cx.err.print("limen: {file}: No such file or directory")
             return 2
         }
-        let f = front(cx.fs, cx.place, file, cx.git, cx.tm)
+        let f = with_consts(cx, file, front(cx.fs, cx.place, file, cx.git, cx.tm))
         let lints = if strict && f.errors.is_empty() { lints_of(f, false) } else { [] }
         if !f.errors.is_empty() || strict && !(f.warnings + lints).is_empty() {
             bad = bad + 1
@@ -770,7 +801,7 @@ fn check_json(cx: Ctx, file: Str) -> Int {
         None => {},
     }
     let f = match load_with(cx.err, cx.fs, cx.place, file, true, cx.git, cx.tm) {
-        Ok(f) => f,
+        Ok(f) => with_consts(cx, file, f),
         Err(code) => {
             return code
         },
@@ -1079,7 +1110,7 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
     // finds mistakes: the warnings are for `check`, `check --strict` and
     // the editor
     let (loaded, plan) = if units_build(n, m) && env.get("LIMEN_KEEP_CHECKED") != Some("0") { dev_load(cx, n, file, git, m.tests)? } else { (load_with(err, fs, cx.place, file, m.dev, git, cx.tm)?, None) }
-    let (pf, plan) = on_platform(cx, exec, env, m.on, file, git, loaded, plan)
+    let (pf, plan) = on_platform(cx, m.on, file, git, loaded, plan)
     let mut f = pf
     if m.dev {
         f.warnings = []
@@ -1110,7 +1141,7 @@ fn says_platform(f: Front) -> Bool {
 // sees it: loaded again in full, what other platforms are for left out
 // (selfhost/prune.lmn) and checked again. The warnings stay those of the
 // whole program.
-fn on_platform(cx: Ctx, exec: Exec, env: Env, on: Option[target.Target], file: Str, git: gitdeps.Git, f: Front, plan: Option[Plan]) -> (Front, Option[Plan]) {
+fn on_platform(cx: Ctx, on: Option[target.Target], file: Str, git: gitdeps.Git, f: Front, plan: Option[Plan]) -> (Front, Option[Plan]) {
     if !f.errors.is_empty() || !says_platform(f) {
         return (f, plan)
     }
@@ -1118,7 +1149,7 @@ fn on_platform(cx: Ctx, exec: Exec, env: Env, on: Option[target.Target], file: S
     if !p.diags.is_empty() || !platforms.mentioned(p.items) {
         return (if p.diags.is_empty() { checked(cx.fs, cx.place, p, cx.tm) } else { f }, None)
     }
-    let (os, arch) = target.platform(on, exec, env)
+    let (os, arch) = (cx.platform)(on)
     let pr = prune.for_platform(p.items, os, arch, p.next_id)
     let g = checked(cx.fs, cx.place, { p with items: pr.items, next_id: pr.next_id }, cx.tm)
     if !g.errors.is_empty() {
@@ -1238,7 +1269,11 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         }
         let mut memo = m0
         let mut known = k0
-        let us = units_of(f.loaded.items, f.loaded.files, f.loaded, m.tests, mut memo, mut known)
+        let kept_values = match plan {
+            Some(p) => p.ran.values,
+            None => map(),
+        }
+        let us = units_of(f.loaded.items, f.loaded.files, f.loaded, m.tests, kept_values.merge(unit_values(f.consts)), mut memo, mut known)
         // a unit's object depends on the backend that made it (the keys
         // checking is skipped by stay as they are)
         let units = if backend == "native" { us.units.map(|u| { u with key: "native\0" + u.key }) } else { us.units }
@@ -1255,7 +1290,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
             return Err(unchecked())
         }
         match plan {
-            Some(p) if objs.is_some() => keep_checked(fs, n, p, us, f.loaded.files, c.state.used.keys(), memo),
+            Some(p) if objs.is_some() => keep_checked(fs, n, p, us, f, c.state.used.keys(), memo),
             _ => {},
         }
         match objs {
@@ -1780,7 +1815,7 @@ fn eval_cmd(cx: Ctx, root: Root, file: Str, args: List[Str]) -> Int {
         report(cx.err, f)
         return 1
     }
-    let (f, _) = on_platform(cx, root.exec, root.env, None, file, cx.git, f, None)
+    let (f, _) = on_platform(cx, None, file, cx.git, f, None)
     if !f.errors.is_empty() {
         report(cx.err, f)
         return 1
@@ -1840,7 +1875,10 @@ fn unit_name(name: Str) -> Str {
 // is made from besides its requests: the interface with where the generic
 // functions are, since the part has their instances. The third is each
 // unit's files.
-fn units_of(items: List[ast.Item], files: List[diag.Source], loaded: loader.Program, tests: Bool, mut memo: Map[Str, (Str, Str, Bool)], mut known: Map[Str, (Str, Str)]) -> Units {
+//
+// `values`: a digest of the values of each unit's `@const` functions, by
+// unit, since what they are is in its C.
+fn units_of(items: List[ast.Item], files: List[diag.Source], loaded: loader.Program, tests: Bool, values: Map[Str, Str], mut memo: Map[Str, (Str, Str, Bool)], mut known: Map[Str, (Str, Str)]) -> Units {
     let mut names: Map[Str, Bool] = map()
     if tests {
         names[""] = true
@@ -1911,9 +1949,23 @@ fn units_of(items: List[ast.Item], files: List[diag.Source], loaded: loader.Prog
     let lib = |u: Str| loaded.packages.any(|p| p.0 == u) || (own.get(u) ?? map()).keys().any(|k| k < files.len() && files[k].path.starts_with("<std>"))
     let units = names.keys().sort().map(|u| {
         let srcs = (own.get(u) ?? map()).keys().sort().map(|k| if k < files.len() { files[k].path + "\0" + ids[k] + "\0" + (embedded.get(files[k].path) ?? []).join("\0") } else { "" })
-        native.Unit { name: u, key: context + "\0" + srcs.join("\0"), lib: lib(u) }
+        let given = match values.get(u) {
+            Some(d) => "\0const " + d,
+            None => "",
+        }
+        native.Unit { name: u, key: context + "\0" + srcs.join("\0") + given, lib: lib(u) }
     })
-    Units { units, part, own, ids }
+    Units { units, part, own, ids, context }
+}
+
+// The digests of `@const` functions' values (Front.consts), one per unit.
+fn unit_values(consts: Map[Str, Str]) -> Map[Str, Str] {
+    let mut out: Map[Str, Str] = map()
+    for (name, d) in consts.entries().sort_by(|e| e.0) {
+        let u = unit_name(name)
+        out[u] = (out.get(u) ?? "") + name + " " + d + " "
+    }
+    out
 }
 
 // A development build's units (`units_of`): each with its key, what the
@@ -1924,6 +1976,8 @@ struct Units {
     part: Str,
     own: Map[Str, Map[Int, Bool]],
     ids: List[Str],
+    // the program's interface, as every unit's key has it
+    context: Str,
 }
 
 // What stands for a file's path and text in keys: a digest of both, as
@@ -1988,7 +2042,10 @@ fn hex64(h: Int) -> Str {
 // depend on which of its functions the others call), nor one whose files
 // name a module whose uses get conversions written once types are known
 // (json, yaml, toml, protobuf, shape, sql, postgres) or say `default(`;
-// with grpc, every unit is checked. A unit left unchecked that has to be
+// with grpc, every unit is checked. The program's own `@const` functions
+// need not run when nothing their values come from changed and every unit
+// with one is left unchecked (`run_again`); when they do run, every body is
+// checked, as what they call may be anywhere. A unit left unchecked that has to be
 // lowered after all (its objects are gone) builds the whole program again.
 // LIMEN_KEEP_CHECKED=0 checks every body.
 //
@@ -2004,10 +2061,22 @@ struct Plan {
     // what is known of each file (`units_of`)
     memo: Map[Str, (Str, Str, Bool)],
     known: Map[Str, (Str, Str)],
+    // what is known of the `@const` functions that did not run again
+    ran: Ran,
+}
+
+// What an earlier build's `@const` functions gave: a digest of the values
+// of each unit's (`unit_values`), and what they come from, the program's
+// interface and the files of what ran (path to id). While those are the
+// same, so are the values.
+struct Ran {
+    context: Str,
+    values: Map[Str, Str],
+    files: Map[Str, Str],
 }
 
 fn checked_magic() -> Str {
-    "limen checked 3"
+    "limen checked 4"
 }
 
 // `load_with` for a development build made of units: the program loaded,
@@ -2021,10 +2090,12 @@ fn dev_load(cx: Ctx, n: native.Setting, file: Str, git: gitdeps.Git, tests: Bool
     let t0 = phases.now(tm)
     let record = n.reached_cache(fs).map(|d| paths.concat(d, "checked/" + hash.md5_hex((checked_magic() + "\0" + identity.digest() + "\0" + place.locate(file) + "\0" + (if tests { "tests" } else { "" })).to_bytes())))
     // the record: `u UNIT\tDIGEST`, `f PATH\tID`, `d ID\tUNIT\tPART\tREFUSED`
-    // (`interface_digest`), `b METHOD`
+    // (`interface_digest`), `b METHOD`, and of the `@const` functions
+    // `c CONTEXT`, `v UNIT\tDIGEST`, `r PATH\tID` (`Ran`)
     let mut kept: Map[Str, Str] = map()
     let mut ids: Map[Str, Str] = map()
     let mut used: List[Str] = []
+    let mut ran = Ran { context: "", values: map(), files: map() }
     let mut memo: Map[Str, (Str, Str, Bool)] = map()
     let text = match record {
         Some(r) => fs.read(n.in_fs(r)) ?? "",
@@ -2045,6 +2116,15 @@ fn dev_load(cx: Ctx, n: native.Setting, file: Str, git: gitdeps.Git, tests: Bool
                     memo[id] = (u, q, r == "1")
                 },
                 ("b ", [m]) => used.push(m),
+                ("c ", [d]) => {
+                    ran.context = d
+                },
+                ("v ", [u, d]) => {
+                    ran.values[u] = d
+                },
+                ("r ", [path, id]) => {
+                    ran.files[path] = id
+                },
                 _ => {},
             }
         }
@@ -2074,14 +2154,14 @@ fn dev_load(cx: Ctx, n: native.Setting, file: Str, git: gitdeps.Git, tests: Bool
         return Ok((checked(fs, place, if lazy.is_empty() { p } else { loader.load_timed(fs, sources.std(), place, file, Some(git), tm) }, tm), None))
     }
     let t0 = phases.now(tm)
-    let (skipped, skip) = plan_skips(p, tests, kept, mut memo, mut known)
+    let (skipped, skip) = plan_skips(p, tests, kept, ran, mut memo, mut known)
     let unparsed = p.files.with_index().filter(|x| lazy.contains(x.1.path) && !skip.contains(x.0))
     let (p, skipped, skip) = if unparsed.is_empty() { (p, skipped, skip) } else {
         let p = loader.load_timed(fs, sources.std(), place, file, Some(git), tm)
         if !p.diags.is_empty() {
             return Ok((checked(fs, place, p, tm), None))
         }
-        let (a, b) = plan_skips(p, tests, kept, mut memo, mut known)
+        let (a, b) = plan_skips(p, tests, kept, ran, mut memo, mut known)
         (p, a, b)
     }
     // the bodies left unchecked are left out, so nothing after the checker
@@ -2094,7 +2174,9 @@ fn dev_load(cx: Ctx, n: native.Setting, file: Str, git: gitdeps.Git, tests: Bool
     }
     let _ = phases.noted(tm, "plan", t0, "{skipped.len()} units kept")
     let f = checked_with(fs, place, { p with items }, tm, skip, used)
-    Ok((f, Some(Plan { record, skipped, used, memo, known })))
+    // with nothing left unchecked, all of them ran
+    let ran = if skipped.is_empty() { Ran { context: "", values: map(), files: map() } } else { ran }
+    Ok((f, Some(Plan { record, skipped, used, memo, known, ran })))
 }
 
 // Whether name `w` then symbol `sym` makes a module's bodies parsed and
@@ -2110,7 +2192,7 @@ fn lazy_refused(w: Str, sym: Str) -> Bool {
 
 // The units of `p` whose bodies an earlier build checked as they are
 // (`kept`: each unit's key digest), and their files.
-fn plan_skips(p: loader.Program, tests: Bool, kept: Map[Str, Str], mut memo: Map[Str, (Str, Str, Bool)], mut known: Map[Str, (Str, Str)]) -> (Map[Str, Bool], Map[Int, Bool]) {
+fn plan_skips(p: loader.Program, tests: Bool, kept: Map[Str, Str], ran: Ran, mut memo: Map[Str, (Str, Str, Bool)], mut known: Map[Str, (Str, Str)]) -> (Map[Str, Bool], Map[Int, Bool]) {
     let mut skipped: Map[Str, Bool] = map()
     let mut skip: Map[Int, Bool] = map()
     let mods = ["json", "yaml", "toml", "protobuf", "grpc", "shape", "sql", "postgres"]
@@ -2119,7 +2201,7 @@ fn plan_skips(p: loader.Program, tests: Bool, kept: Map[Str, Str], mut memo: Map
     if kept.is_empty() || named.any(|x| x.1 == "grpc" || x.0 != x.1) {
         return (skipped, skip)
     }
-    let us = units_of(p.items, p.files, p, tests, mut memo, mut known)
+    let us = units_of(p.items, p.files, p, tests, ran.values, mut memo, mut known)
     for u in us.units {
         let files = (us.own.get(u.name) ?? map()).keys().filter(|k| k < p.files.len())
         let refused = files.any(|k| match memo.get(us.ids[k]) {
@@ -2133,12 +2215,34 @@ fn plan_skips(p: loader.Program, tests: Bool, kept: Map[Str, Str], mut memo: Map
             }
         }
     }
-    (skipped, skip)
+    if run_again(p, us, ran, skipped, memo) { (map(), map()) } else { (skipped, skip) }
+}
+
+// Whether the program's own `@const` functions have to run (`Ran`), a
+// library's aside: those always do, and what they call is a library's.
+fn run_again(p: loader.Program, us: Units, ran: Ran, skipped: Map[Str, Bool], memo: Map[Str, (Str, Str, Bool)]) -> Bool {
+    let mut lib: Map[Str, Bool] = map()
+    for u in us.units {
+        lib[u.name] = u.lib
+    }
+    let own = consts.of(p.items, map()).map(|d| unit_name(d.name)).filter(|u| lib.get(u) != Some(true))
+    if own.is_empty() {
+        return false
+    }
+    let mut ids: Map[Str, Str] = map()
+    for (k, f) in p.files.with_index() {
+        ids[f.path] = us.ids[k]
+    }
+    ran.context != us.context || own.any(|u| !skipped.contains(u)) || ran.files.entries().any(|e| {
+        // (a file that may embed others is the same text whatever they say)
+        let embeds = !e.0.starts_with("<std>") && (memo.get(e.1).map(|m| m.2) ?? false)
+        embeds || ids.get(e.0) != Some(e.1)
+    })
 }
 
 // Write down what a build of `us` checked (`dev_load`): every unit, since
 // the build has no errors, and the built-in methods called.
-fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, files: List[diag.Source], used: List[Str], memo: Map[Str, (Str, Str, Bool)]) {
+fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: List[Str], memo: Map[Str, (Str, Str, Bool)]) {
     let r = match p.record {
         Some(r) => r,
         None => {
@@ -2148,6 +2252,7 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, files: List[diag.
     if !n.make_dirs(fs, n.in_fs(paths.dirname(r))) {
         return
     }
+    let files = f.loaded.files
     let mut all: Map[Str, Bool] = map()
     for u in used + p.used {
         all[u] = true
@@ -2166,7 +2271,15 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, files: List[diag.
         Some((u, q, r)) => ["d {id}\t{u}\t{q}\t{if r { "1" } else { "0" }}"],
         None => [],
     })
-    let lines = [checked_magic()] + us.units.map(|u| "u {u.name}\t{hash.md5_hex(u.key.to_bytes())}") + mods + digests + all.keys().sort().map(|u| "b " + u)
+    let mut from = p.ran.files
+    for k in f.reached {
+        if k < files.len() {
+            from[files[k].path] = us.ids[k]
+        }
+    }
+    let values = p.ran.values.merge(unit_values(f.consts))
+    let ran = if values.is_empty() { [] } else { ["c " + us.context] + values.entries().map(|e| "v {e.0}\t{e.1}") + from.entries().map(|e| "r {e.0}\t{e.1}") }
+    let lines = [checked_magic()] + us.units.map(|u| "u {u.name}\t{hash.md5_hex(u.key.to_bytes())}") + mods + digests + all.keys().sort().map(|u| "b " + u) + ran
     let _ = fs.write(n.in_fs(r), lines.join("\n") + "\n")
 }
 

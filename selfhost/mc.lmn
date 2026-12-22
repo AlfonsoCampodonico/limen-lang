@@ -109,14 +109,14 @@ fn has_simd(t: types.Ty) -> Bool {
 }
 
 // Whether a statement list holds something only cgen can write: a
-// panic boundary (`defer`, a group's deadline) or a `select`, whose two
-// halves share C locals.
+// panic boundary (`defer`, a group's deadline), a `select`, whose two
+// halves share C locals, or a `@const` function's value, C data.
 fn needs_c(ss: List[ir.Stmt]) -> Bool {
     for s in ss {
         let bad = match s {
             Guard(..) | GuardEnd(_) | Scope(..) => true,
             Let(_, r) | Init(_, r) | Set(_, r, _) => match r {
-                Select(..) | SelGot(..) => true,
+                Select(..) | SelGot(..) | Static(..) => true,
                 _ => false,
             },
             If(_, a, b) => needs_c(a) || needs_c(b),
@@ -776,7 +776,7 @@ fn th_rhs(mut th: Th, r: ir.Rhs) -> ir.Rhs {
             CallC(cs, ys, cbs, th_span(mut th, sp))
         },
         // never reaches a thunk: functions with them are fallbacks
-        Select(..) | SelGot(..) => r,
+        Select(..) | SelGot(..) | Static(..) => r,
     }
 }
 

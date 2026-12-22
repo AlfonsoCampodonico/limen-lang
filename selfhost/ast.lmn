@@ -381,6 +381,9 @@ pub struct FnDecl {
     pub plat: Option[(Plat, List[Span])],
     // `@encode` or `@decode`: which, and the attribute's span (SPEC 19, json)
     pub convert: Option[(Str, Span)],
+    // `@const`: the compiler runs it, and calls get the value it worked
+    // out (selfhost/consts.lmn); the attribute's span
+    pub konst: Option[Span],
 }
 
 pub struct Field {

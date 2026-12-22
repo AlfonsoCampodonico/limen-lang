@@ -178,7 +178,7 @@ pub fn bytes_change(b: Bytes, name: Str, args: List[eval_value.Value]) -> Bytes 
 
 // The built-in `name` on receiver type `rt`, with its arguments (the
 // receiver first).
-pub fn call(name: Str, rt: types.Ty, args: List[eval_value.Value], io: eval_value.Io) -> Result[eval_value.Value, Str] {
+pub fn call(name: Str, rt: types.Ty, args: List[eval_value.Value], io: Option[eval_value.Io]) -> Result[eval_value.Value, Str] {
     let a = |i: Int| args[i]
     match name {
         "list_len" | "array_len" => Ok(VInt(eval_value.list_of(a(0)).len())),
@@ -326,6 +326,18 @@ pub fn call(name: Str, rt: types.Ty, args: List[eval_value.Value], io: eval_valu
         "float32_to_float" => Ok(VFloat(eval_value.float32_of(a(0)).to_float())),
         "float32_abs" => Ok(VFloat32(eval_value.float32_of(a(0)).abs())),
         "float32_sqrt" => Ok(VFloat32(eval_value.float32_of(a(0)).sqrt())),
+        n if n.starts_with("cap_") => match io {
+            Some(io) => cap_call(name, rt, args, io),
+            None => panic("eval: a capability where there is none"),
+        },
+        _ => panic("eval: unknown primitive " + name),
+    }
+}
+
+// `call`, for the methods of the capabilities.
+fn cap_call(name: Str, rt: types.Ty, args: List[eval_value.Value], io: eval_value.Io) -> Result[eval_value.Value, Str] {
+    let a = |i: Int| args[i]
+    match name {
         "cap_print" | "cap_write" => {
             let s = eval_value.str_of(a(1))
             let nl = name == "cap_print"

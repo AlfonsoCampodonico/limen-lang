@@ -26,7 +26,7 @@ isep    ::= ws "," ws | sp "\n" ws
 stsep   ::= sp (";" | "\n") ws
 
 # ---------- items ----------
-top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias) | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum) | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (test | fuzz | bench | foreign)
+top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias) | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum) | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
 use      ::= "use" sp1 ident ("/" ident)* (sp1 "as" sp1 ident)?
 # another name for a type: `type Pair[T] = (T, T)`
 alias    ::= "type" sp1 ident sp generics? sp "=" sp type (sp "where" sp1 refine)?
@@ -49,6 +49,10 @@ tparam   ::= param | ident sp ":" sp "virtual" sp1 "Clock"
 fn       ::= "fn" sp1 ident sp bgenerics? sp "(" ws (dparam (isep dparam)* (ws ",")?)? ws ")" (sp "->" sp type)? contract* (sp block | sp "\n" ws block)
 # `requires c` and `ensures c`, on the signature's line or one a line after it
 contract ::= (sp1 | sp "\n" ws) ("requires" | "ensures") sp1 expr
+# a function marked `@const`, not a method either; it takes no parameters,
+# which the checker says (E0162)
+const    ::= "@const"
+constfn  ::= "fn" sp1 ident sp bgenerics? sp "(" ws (nsparam (isep dparam)* (ws ",")?)? ws ")" (sp "->" sp type)? contract* (sp block | sp "\n" ws block)
 # a parameter with a default value, a constant: `sep: Str = ", "`
 # a function marked `@encode` or `@decode`, which is not a method: its first
 # parameter is not `self`
@@ -94,7 +98,7 @@ vone     ::= ident sp "(" ws type (ws ",")? ws ")"
 # string; `@field(n)` before a field or a variant with at most one value,
 # with one integer and, except on a variant without a value, a kind;
 # `@encode` or `@decode`, without arguments, before a function that is not a
-# method; `@derive(...)` before a struct or an enum, with the names of what
+# method; `@const`, without arguments, before a function that is not one either; `@derive(...)` before a struct or an enum, with the names of what
 # the compiler writes for it, each at most once (which a grammar does not
 # count); `@tag(...)` after a field's type, with plain one-line strings. On a field or a variant they go before its name or after its type
 # or payload, on that line. Each at most once, in any order.

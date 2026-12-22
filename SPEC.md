@@ -256,6 +256,7 @@ pub struct ObjectMeta {
 | `@tag("word", ...)` | a named struct field | a library's own words for the field, one or more plain strings, none empty and none twice (E0128). The compiler gives them no meaning: the field's shape carries them (Derive, below, and section 19, `shape`), where a library reads them. A library names its words after itself, `@tag("table.skip", "table.width=12")`, so that two libraries' do not meet |
 | `@field(n)`, `@field(n, kind)` | a named struct field, or an enum variant with at most one value | the field's or variant's number in protobuf (section 19, protobuf), and how it writes a number, `sint`, `fixed`, `sfixed` or `float`, not on a variant without a value: 1 to 536870911 and not 19000 to 19999 on a field or a variant with a value (a oneof's), 0 to 2147483647 on another variant (E0128 otherwise), unique within its struct or enum (E0124; a variant without one has its index) |
 | `@encode`, `@decode` | a function with a body that is not a method, at most one of the two | the function converts a type to (`@encode`) or from (`@decode`) its representation in json, yaml, sql and protobuf (section 19, json); no arguments |
+| `@const` | a function with a body, no parameters and no type parameters, that is not `main` | the compiler runs it, and a call gives the value it had (section 14); no arguments |
 | `@os("linux", ...)`, `@arch("arm64", ...)` | a function or method, struct, enum, interface, test, bench or fuzz test, or a `foreign` block | the platforms the item is for: systems of `linux` and `macos`, processors of `x86_64` and `arm64`, each named at most once; another word is E0128 (Platforms, below) |
 | `@derive(name, ...)` | a struct or an enum, not a C struct | what the compiler checks or writes for the type (Derive, below): `eq`, `ord`, `hash`, `show`, `default`, `shape`, at least one, each at most once (E0128); another name is E0131 |
 
@@ -2190,7 +2191,42 @@ Other uses of purity change nothing a program can observe. A pure call (to a pur
 
 A call with a `mut` argument (section 4) writes to the caller's place, so it is never reused or kept, in a loop or a block, whatever the function, and it counts as a change of that place for the calls around it.
 
-Pure calls on constants are not evaluated at compile time, beyond what the C compiler does itself, and results are never remembered across calls: write a cache yourself, as a `Map` you pass along, where one is worth it.
+Results are never remembered across calls: write a cache yourself, as a `Map` you pass along, where one is worth it. Nor is a call run while the program compiles, beyond what the C compiler does itself, unless its function says so.
+
+### Functions the compiler runs
+
+`@const` on a function asks the compiler to run it, once, while the program compiles. Its value is part of the program, as a string literal is, and a call gives that value:
+
+```
+@const
+fn squares() -> List[Int] {
+    (0..<256).map(|n| n * n)
+}
+
+fn load() -> Result[Config, Str] {
+    json.decode(embed("config.json"))
+}
+
+@const
+fn config() -> Config {
+    match load() {
+        Ok(c) => c,
+        Err(e) => panic("config.json: {e}"),
+    }
+}
+```
+
+The first is a table that costs nothing when the program runs. The second is a file read with `embed` and checked while the program compiles: a wrong one is a build that fails, not a program that does.
+
+- **What may be marked.** A function with no parameters and no type parameters, other than `main`, whose result is data: a function, a capability, a channel, an `Atomic`, a `Shared` or a `dyn` value anywhere in its type is E0162. With no parameter it has no capability (section 9), so nothing it does can be seen or can depend on when or where it runs. A result of `()` is fine: such a function only checks, with `assert`.
+- **What it may do.** Anything a pure function may, calling any function and any module, but tasks, channels, `select` and C (E0163 when it comes to one of them).
+- **The value** is the one a call would have given had the program run the function, bit for bit. It is shared, not built again: a call takes the same time however large the value is, and a copy that is then changed leaves it as it was, as with any value (section 5).
+- **A panic is an error** (E0163), with its message and where it happened. It is one even if nothing calls the function: every `@const` function of the program and its modules is run, by `limen check` as well as by a build. The editor runs them when a file is saved.
+- **One may call another**, which is run first; a value that depends on itself is E0163.
+- **Limits.** A count, not a time or an amount of memory, so that a program compiles on every machine or on none: each function has 5,000,000 steps, where a step is about one operation, and one on a whole text, list or map counts by its size, and 1200 calls inside one another; and its value may have 1,000,000 parts (numbers, texts, structs, entries) and 16 MiB of text. Past one of them is E0163. A later release may raise a limit, and never lowers one.
+- **Platforms.** It is run as part of the program for the platform it is built for, so `platform.os` in it is that platform, also when `--target` names another one than this machine. `limen check` runs it as for this machine.
+
+Without `@const` the same function gives the same value when it is called; the attribute changes only when the work is done, and when a panic is found.
 
 ## 15. Errors
 
@@ -2246,6 +2282,8 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0151 | a value in a tagged string that the tag does not take and that cannot be lifted into the type it takes, or a tag whose value type is not known |
 | E0160 | an item for fewer platforms than the code using it runs on, outside a branch narrowed to them (section 4, Platforms) |
 | E0161 | declarations of one function for different platforms with different signatures |
+| E0162 | `@const` on a function that takes parameters or type parameters, on `main`, or on one whose result is not data (section 14) |
+| E0163 | a `@const` function that gave the compiler no value: it panicked, went past a limit, used tasks, channels or C, or depends on itself (section 14) |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |

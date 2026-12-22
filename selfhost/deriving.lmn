@@ -503,7 +503,7 @@ fn shape_item(t: Tables, q: Str, sp: ast.Span, n: Str, gen: List[Str], bounds: L
 }
 
 fn fn_item(name: Str, sp: ast.Span, generics: List[Str], bounds: List[ast.Bound], public: Bool, params: List[ast.Param], ret: ast.TyExpr, stmts: List[ast.Stmt], tail: ast.Expr) -> ast.Item {
-    IFn(ast.FnDecl { name, span: sp, generics, params, ret: Some(ret), body: ast.Block { stmts, tail: Some(tail), span: sp }, test: None, bench: false, fuzz: None, virtual: false, table: None, forall: [], contracts: [], public, bounds, foreign: None, deprecated: None, plat: None, convert: None })
+    IFn(ast.FnDecl { name, span: sp, generics, params, ret: Some(ret), body: ast.Block { stmts, tail: Some(tail), span: sp }, test: None, bench: false, fuzz: None, virtual: false, table: None, forall: [], contracts: [], public, bounds, foreign: None, deprecated: None, plat: None, convert: None, konst: None })
 }
 
 fn self_ty(n: Str, gen: List[Str], sp: ast.Span) -> ast.TyExpr {

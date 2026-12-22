@@ -12,6 +12,7 @@
 // their places would be wrong, until the next save.
 use ast
 use builtins
+use consts
 use diag
 use disk
 use doc
@@ -385,7 +386,12 @@ fn lintable(sv: Server, d: Doc) -> Bool {
 fn lints_of(sv: Server, mut st: State, uri: Str) -> List[diag.Diag] {
     let w = whole_of(sv, mut st, uri)
     match (w.loaded, w.checked) {
-        (Some(p), Some(c)) if w.all.all(|g| g.warning) => lint.program(p, c, w.files, false).filter(|g| g.code.starts_with("L") && g.span.file == 0),
+        (Some(p), Some(c)) if w.all.all(|g| g.warning) => {
+            // what the compiler finds when it runs the `@const` functions
+            // comes with the lints, as it takes longer than a check too
+            let found = consts.problems(p, c, w.files) + lint.program(p, c, w.files, false).filter(|g| g.code.starts_with("L"))
+            found.filter(|g| g.span.file == 0)
+        },
         _ => [],
     }
 }

@@ -1,0 +1,6 @@
+use helper
+
+@const
+pub fn value() -> Int {
+    helper.table() + 1
+}

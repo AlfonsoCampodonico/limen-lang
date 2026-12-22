@@ -1,0 +1,10 @@
+struct S {
+    x: Int,
+}
+
+@const
+fn twice(self: S) -> Int {
+    self.x * 2
+}
+
+fn main() {}
