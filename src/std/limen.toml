@@ -27,6 +27,7 @@ path = { path = ".", caps = ["fs"] }
 uuid = { path = ".", caps = ["rand", "clock"] }
 compress = { path = ".", caps = [] }
 postgres = { path = ".", caps = ["net", "rand"] }
+mysql = { path = ".", caps = ["net", "rand"] }
 redis = { path = ".", caps = ["net"] }
 stream = { path = ".", caps = ["fs"] }
 websocket = { path = ".", caps = ["net", "rand"] }

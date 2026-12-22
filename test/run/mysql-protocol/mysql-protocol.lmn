@@ -1,0 +1,58 @@
+// The `mysql` module against a scripted server (server.py): logins, both
+// kinds of row, several results, errors, and answers a server should not
+// give. test/integration/databases.sh runs it against real ones.
+use mysql
+
+struct Odd {
+    n: Int,
+    big: UInt64 @key("u"),
+    t: Str,
+}
+
+fn login(root: Root, user: Str, rest: Str, weak: Bool = false) -> Str {
+    match mysql.connect(root.net, root.rand, "mysql://{user}:p%40ss@127.0.0.1:{root.args()[0]}/{rest}", weak_login: weak) {
+        Ok(db) => {
+            db.close()
+            "ok"
+        },
+        Err(e) => "{e}",
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let plain = "app?ssl-mode=disabled"
+    out.print("sha2: {login(root, "app", plain)}")
+    out.print("cold: {login(root, "cold", plain)}")
+    out.print("native refused: {login(root, "switched", plain)}")
+    out.print("native: {login(root, "switched", plain, weak: true)}")
+    out.print("unknown: {login(root, "unknown", plain, weak: true)}")
+    out.print("no tls: {login(root, "app", "app")}")
+    out.print("mode: {login(root, "app", "app?ssl-mode=maybe")}")
+    out.print("postgres's name: {login(root, "app", "app?sslmode=disable")}")
+
+    let address = "mysql://app:p%40ss@127.0.0.1:{root.args()[0]}/{plain}"
+    let db = mysql.connect(root.net, root.rand, address)?
+    let rows = db.query(mysql"rows")?
+    out.print("{rows[0].columns} {rows[0].int("n")} {rows[0].get("u")} {rows[0].text("t").map(|t| t.len())} {rows[0].blob("b")}")
+    out.print("{rows[1].values}")
+    let odd: Result[Odd, IoError] = mysql.decode(rows[0])
+    out.print("{odd.map(|o| (o.n, o.big))}")
+    let none: Result[Odd, IoError] = mysql.decode(rows[1])
+    out.print("{none.map(|o| o.n)}")
+    out.print("two results: {db.exec(mysql"two")?}, last id {db.last_id()}")
+    out.print("{db.exec(mysql"what")}")
+    let nothing: Option[Int] = None
+    let big = mysql.Unsigned((-1).to_uint64())
+    let some = db.query(mysql"{-2} {nothing} {big} {0.25} {"hi"} {bytes([0])}")?
+    out.print("{some.map(|r| r.values)}")
+    out.print("{db.query(mysql"it's '?', {1}").map(|r| r.len())}")
+
+    // what leaves a connection unusable, and a pool that replaces it
+    out.print("{db.exec(mysql"file")}")
+    out.print("{db.exec(mysql"rows")}")
+    let pool = mysql.pool(root.net, root.rand, address, 1)?
+    out.print("{mysql.using(pool, |c| c.exec(mysql"cut"))}")
+    out.print("{mysql.using(pool, |c| c.exec(mysql"two"))}")
+    Ok(())
+}

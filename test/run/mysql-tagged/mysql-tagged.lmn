@@ -1,0 +1,24 @@
+// `mysql"..."`: values become `?` and parameters, and a query inside another
+// brings its text and its parameters along.
+use mysql
+
+fn show(root: Root, q: mysql.Query) {
+    root.stdout.print("{q.text} {q.params}")
+}
+
+fn main(root: Root) {
+    let name = "it's; DROP TABLE t; --"
+    let none: Option[Int] = None
+    let some: Option[Str] = Some("s")
+    show(root, mysql"SELECT 1")
+    show(root, mysql"a = {1} AND b = {2.5} AND c = {name} AND d = {true} AND e = {bytes([0, 255])}")
+    show(root, mysql"a = {none} AND b = {some} AND c = {mysql.Text("t")} AND d = {mysql.Null}")
+    show(root, mysql"id = {mysql.Unsigned((-1).to_uint64())}")
+
+    // pieces: tagged, raw, and nested twice
+    let cond = mysql"x = {1} AND y = {2}"
+    show(root, mysql"SELECT * FROM t WHERE z = {0} AND {cond} AND w = {3}")
+    show(root, mysql"{cond} OR {mysql"n = {9} AND {cond}"}")
+    show(root, mysql"a = {0} AND {mysql.raw("b = ? AND c = ?", [mysql.Int(1), mysql.Int(2)])}")
+    show(root, mysql"SELECT * FROM {mysql.ident("odd `name`")} WHERE a = {1}")
+}

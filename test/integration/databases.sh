@@ -1,11 +1,12 @@
 #!/bin/sh
-# The postgres and redis modules against real servers: Postgres 17 (with
-# SCRAM-SHA-256, MD5 and cleartext logins) and Redis 7, in Docker, plain
-# and over TLS (a throwaway CA, trusted through SSL_CERT_FILE).
+# The postgres, mysql and redis modules against real servers: Postgres 17
+# (with SCRAM-SHA-256, MD5 and cleartext logins), MySQL 8.4, MariaDB 11.4
+# and Redis 7, in Docker, plain and over TLS (a throwaway CA, trusted
+# through SSL_CERT_FILE).
 #   sh test/integration/databases.sh
 # The containers listen on 127.0.0.1 only and are removed at the end.
-# PGPORT, REDISPORT, PGTLSPORT and REDISTLSPORT choose the ports (55433,
-# 56380, 55434 and 56381 by default).
+# PGPORT, REDISPORT, PGTLSPORT, REDISTLSPORT, MYSQLPORT and MARIAPORT choose
+# the ports (55433, 56380, 55434, 56381, 53306 and 53307 by default).
 set -e
 cd "$(dirname "$0")/../.."
 sh bootstrap/build.sh
@@ -14,15 +15,19 @@ pg=${PGPORT:-55433}
 rd=${REDISPORT:-56380}
 pgt=${PGTLSPORT:-55434}
 rdt=${REDISTLSPORT:-56381}
+my=${MYSQLPORT:-53306}
+maria=${MARIAPORT:-53307}
 out=$(mktemp -d)
-all="limen-it-pg limen-it-redis limen-it-pg-tls limen-it-redis-tls"
+all="limen-it-pg limen-it-redis limen-it-pg-tls limen-it-redis-tls limen-it-mysql limen-it-mariadb"
 cleanup() {
   docker rm -f $all >/dev/null 2>&1 || true
   rm -rf "$out"
 }
 trap cleanup EXIT
 docker rm -f $all >/dev/null 2>&1 || true
-# a CA and a certificate for localhost
+# a CA and a certificate for localhost, which the servers read as users of
+# their own
+chmod 755 "$out"
 (cd "$out" &&
   openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 1 -subj "/CN=limen test ca" 2>/dev/null &&
   openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost" 2>/dev/null &&
@@ -35,11 +40,27 @@ docker run -d --name limen-it-pg-tls -e POSTGRES_USER=app -e POSTGRES_PASSWORD=s
   sh -c 'cp /certs/server.crt /certs/server.key /tmp/ && chown postgres /tmp/server.* && chmod 600 /tmp/server.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key' >/dev/null
 docker run -d --name limen-it-redis-tls -v "$out:/certs:ro" -p "127.0.0.1:$rdt:6380" redis:7 \
   redis-server --port 0 --tls-port 6380 --tls-cert-file /certs/server.crt --tls-key-file /certs/server.key --tls-ca-cert-file /certs/ca.pem --tls-auth-clients no >/dev/null
+# started with room for a statement of more than one packet (16 MB)
+mysql() {
+  docker run -d --name "$1" -e MYSQL_ROOT_PASSWORD=root -e MYSQL_USER=app -e MYSQL_PASSWORD=secret -e MYSQL_DATABASE=app -v "$out:/certs:ro" -p "127.0.0.1:$2:3306" "$3" \
+    --ssl-ca=/certs/ca.pem --ssl-cert=/certs/server.crt --ssl-key=/certs/server.key --max-allowed-packet=64M >/dev/null
+}
+mysql limen-it-mysql "$my" mysql:8.4
+mysql limen-it-mariadb "$maria" mariadb:11.4
 for c in limen-it-pg limen-it-pg-tls; do
   i=0
   until docker exec $c pg_isready -U app -h 127.0.0.1 >/dev/null 2>&1; do
     i=$((i + 1))
     [ $i -lt 60 ] || { echo "$c did not start"; exit 1; }
+    sleep 1
+  done
+done
+# while they set themselves up they listen on no port
+for c in "limen-it-mysql mysql" "limen-it-mariadb mariadb"; do
+  i=0
+  until docker exec ${c% *} ${c#* } -h 127.0.0.1 -uapp -psecret -e "SELECT 1" app >/dev/null 2>&1; do
+    i=$((i + 1))
+    [ $i -lt 90 ] || { echo "${c% *} did not start"; exit 1; }
     sleep 1
   done
 done
@@ -56,7 +77,7 @@ run() {
   # each in a directory of its own, so `use postgres` finds the standard
   # library, not a test named postgres.lmn next to it
   mkdir -p "$out/$name"
-  sed -e "s/PGTLSPORT/$pgt/g" -e "s/REDISTLSPORT/$rdt/g" -e "s/PGPORT/$pg/g" -e "s/REDISPORT/$rd/g" "test/integration/$name.lmn" > "$out/$name/main.lmn"
+  sed -e "s/PGTLSPORT/$pgt/g" -e "s/REDISTLSPORT/$rdt/g" -e "s/PGPORT/$pg/g" -e "s/REDISPORT/$rd/g" -e "s/MYSQLPORT/$my/g" -e "s/MARIAPORT/$maria/g" "test/integration/$name.lmn" > "$out/$name/main.lmn"
   if [ -n "$extra" ]; then cp "$out/$extra" "$out/$name/"; fi
   (cd "$out/$name" && "$limen" build main.lmn -o test && SSL_CERT_FILE="$out/ca.pem" ./test --grant "net=$host" --grant fs=.) > "$out/$name.got" 2>&1 || true
   if diff -u "test/integration/$name.expected" "$out/$name.got"; then
@@ -67,6 +88,7 @@ run() {
   fi
 }
 run postgres 127.0.0.1
+run mysql localhost
 run redis 127.0.0.1
 run tls localhost
 # 0.7's test: a gzipped log, read line by line, written to Postgres (over
