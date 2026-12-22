@@ -1,0 +1,88 @@
+// Fuzz tests for readers of bytes and text from strangers that have no
+// program of their own here: TOML, HPACK, protobuf and gRPC's percent
+// encoding. None may panic or take long, and what one accepts must print
+// back to something it reads as the same value.
+//
+//   limen test fuzz/readers.lmn --fuzz --fuzz-time 1m
+use grpc
+use hpack
+use protobuf
+use toml
+
+fn must[T](r: Result[T, Str]) -> T {
+    match r {
+        Ok(x) => x,
+        Err(e) => panic(e),
+    }
+}
+
+@derive(shape)
+enum Kind {
+    Off @field(0),
+    On @field(1),
+}
+
+@derive(shape)
+struct Part {
+    id: Int @field(1),
+    name: Str @field(2),
+    parts: List[Part] @field(3),
+    sizes: List[Int] @field(4),
+    labels: Map[Str, Int] @field(5),
+    data: Bytes @field(6),
+    ratio: Float @field(7),
+    kind: Kind @field(8),
+    note: Option[Str] @field(9),
+}
+
+fuzz "toml prints what it read" for all (s: Str) from [
+    "a = 1\nb = 1.5\nc = \"x\\n\"\nd = 'y'\n",
+    "[t.u]\nk = [1, 2]\n[[list]]\nx = \{ y = true }\n[[list]]\n",
+    "when = 1979-05-27T07:32:00.5-07:00\nday = 1979-05-27\nat = 07:32:00\n",
+    "s = \"\"\"\nmany \\\n  lines\"\"\"\nh = 0xff\ni = inf\n",
+] {
+    let v = match toml.parse(s) {
+        Ok(v) => v,
+        Err(_) => {
+            return
+        },
+    }
+    // tables move after keys the first time (SPEC 19), not again
+    let text = must(toml.stringify(v))
+    assert_eq(must(toml.stringify(must(toml.parse(text)))), text)
+}
+
+fuzz "hpack never panics" for all (block: Bytes) from [
+    bytes([0x82, 0x86, 0x84, 0x41, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff]),
+    bytes([0x40, 0x0a, 0x63, 0x75, 0x73, 0x74, 0x6f, 0x6d, 0x2d, 0x6b, 0x65, 0x79, 0x01, 0x61]),
+] {
+    let _ = hpack.decode(hpack.table(4096), block)
+}
+
+fn part(b: Bytes) -> Result[Part, Str] {
+    protobuf.decode(b)
+}
+
+fuzz "protobuf reads what it wrote" for all (p: Part) {
+    let b = protobuf.encode(p)
+    match part(b) {
+        Ok(q) => assert_eq(protobuf.encode(q), b),
+        // a string must be UTF-8 to be read, and need not be to be written
+        Err(e) => assert(e.contains("UTF-8")),
+    }
+}
+
+fuzz "protobuf writes what it read" for all (b: Bytes) from [bytes([0x08, 0x01, 0x12, 0x01, 0x61, 0x22, 0x02, 0x01, 0x02])] {
+    match part(b) {
+        Ok(p) => {
+            let again = protobuf.encode(p)
+            assert_eq(part(again).map(protobuf.encode), Ok(again))
+        },
+        Err(_) => {},
+    }
+}
+
+fuzz "grpc messages survive percent encoding" for all (s: Str) from ["not found: 50%", "é\n"] {
+    assert_eq(grpc.decode_message(grpc.encode_message(s)), s)
+    let _ = grpc.decode_message(s)
+}

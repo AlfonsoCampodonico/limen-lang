@@ -353,9 +353,13 @@ pub struct FnDecl {
     pub params: List[Param],
     pub ret: Option[TyExpr],
     pub body: Block,
-    // Some(name): a `test "name" { ... }` or `bench "name" { ... }` block
+    // Some(name): a `test`, `bench` or `fuzz "name" { ... }` block
     pub test: Option[Str],
     pub bench: Bool,
+    // a `fuzz "name" for all (...) from [...]` test: the inputs it starts
+    // from, a list (empty when none is written, and after the loader, which
+    // moves them into the body)
+    pub fuzz: Option[Expr],
     // a test that takes `clock: virtual Clock`
     pub virtual: Bool,
     pub table: Option[Table],
@@ -828,4 +832,9 @@ fn add_name(n: Str, span: Span, mut out: List[(Str, Span)]) {
 // Interface [i]'s default body for method [m], if it has one.
 pub fn default_body(i: IfaceDecl, m: Str) -> Option[Block] {
     i.bodies.find(|b| b.0 == m).map(|b| b.1)
+}
+
+// The word a test is written with.
+pub fn test_word(d: FnDecl) -> Str {
+    if d.bench { "bench" } else if d.fuzz.is_some() { "fuzz" } else { "test" }
 }

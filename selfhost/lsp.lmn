@@ -621,7 +621,7 @@ fn smallest_span_at(file: Int, off: Int, pairs: List[(ast.Span, Str)]) -> Option
 // ---------- document symbols ----------
 
 fn test_label(d: ast.FnDecl, n: Str) -> Str {
-    (if d.bench { "bench" } else { "test" }) + " \"" + n + "\""
+    ast.test_word(d) + " \"" + n + "\""
 }
 
 fn symbols(d: Doc) -> mcp.J {

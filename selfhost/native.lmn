@@ -408,6 +408,8 @@ pub struct Builder {
     pub exec: Exec,
     pub fs: Fs,
     pub dev: Bool,
+    // for `limen test --fuzz`: the program says which of its code ran
+    pub fuzz: Bool,
     pub runtime: Str,
     pub header: Str,
     pub tls_text: Str,
@@ -423,6 +425,13 @@ fn c_flags() -> List[Str] {
 // lines.
 fn opt(self: Builder) -> List[Str] {
     if self.dev { ["-O0", "-g"] } else { ["-O3"] }
+}
+
+// What `limen test --fuzz` compiles the program's C with (the runtime's own
+// code is not of interest): the C compiler, gcc or clang, puts a call in
+// each block of it and at each comparison (limen_rt.c, fuzz tests).
+fn fuzz_flags(self: Builder) -> List[Str] {
+    if self.fuzz { ["-fsanitize-coverage=trace-pc,trace-cmp"] } else { [] }
 }
 
 // ---------- split builds ----------
@@ -1327,7 +1336,7 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
         if !self.write(f, head + pieces[0]) {
             return Err("limen: cannot write {f}\n")
         }
-        return n.run_cc(exec, [n.cc()] + self.opt() + use_pch + cflags + c_flags() + ["-o", exe, f, rt_cached ?? ""] + libs + ["-lm"])
+        return n.run_cc(exec, [n.cc()] + self.opt() + use_pch + cflags + c_flags() + self.fuzz_flags() + ["-o", exe, f, rt_cached ?? ""] + libs + ["-lm"])
     }
     let mut jobs: List[List[Str]] = []
     let rt_obj = match rt_cached {
@@ -1344,7 +1353,7 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
     // each piece's object, kept in the cache by its text, the header's and
     // the command that compiles it: a change to one function compiles its
     // piece again, and the others come from the cache
-    let piece_argv = |c: Str, o: Str| [n.cc()] + self.opt() + use_pch + cflags + c_flags() + ["-c", "-o", o, c]
+    let piece_argv = |c: Str, o: Str| [n.cc()] + self.opt() + use_pch + cflags + c_flags() + self.fuzz_flags() + ["-c", "-o", o, c]
     let mut objs: List[Str] = []
     // the objects compiled here, and where the cache keeps each
     let mut made: List[(Str, Str)] = []
@@ -1903,7 +1912,7 @@ fn compile(self: Builder, c_text: Str, text: Str, cflags: List[Str], all_libs: L
     let parts = match if body.starts_with(self.runtime) {
         split_program(body.slice(self.runtime.len(), body.len()), if self.dev { dev_piece_lines() } else { piece_lines_max() })
     } else { None } {
-        Some((_, pieces)) if pieces.len() == 1 && self.usable_cache().is_none() => None,
+        Some((_, pieces)) if pieces.len() == 1 && !self.fuzz && self.usable_cache().is_none() => None,
         p => p,
     }
     match parts {
@@ -1940,7 +1949,9 @@ fn compile(self: Builder, c_text: Str, text: Str, cflags: List[Str], all_libs: L
 // binary as, None when it does not keep it.
 fn compile_c(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Result[Option[Kept], Str] {
     let (n, exec, fs) = (self.setting, self.exec, self.fs)
-    let (text, cflags, tls_libs) = n.prepare(exec, c_text, self.tls_text)
+    let (text, tls_flags, tls_libs) = n.prepare(exec, c_text, self.tls_text)
+    // (LIMEN_FUZZ says which runtime, and is in the cache's keys)
+    let cflags = tls_flags + if self.fuzz { ["-DLIMEN_FUZZ"] } else { [] }
     let all_libs = tls_libs + link_flags(libs)
     let dir = match n.cache_dir(fs) {
         // only a cache the Fs reaches: outside it, every build compiles

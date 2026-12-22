@@ -29,7 +29,7 @@ fn parse_names(body: Str) -> List[Str] {   // no capabilities: cannot do I/O
 - **Comments:** `//` to the end of the line. There are no block comments.
 - **Doc comments:** the `//` lines directly above an item, a struct field, an enum variant or an interface method, with no blank line in between, document it. The comment block at the very top of a file, followed by a blank line, documents the module. `limen doc` reads them; there is no special marker.
 - **Identifiers:** `[A-Za-z_][A-Za-z0-9_]*`. By convention types and enum variants start with an uppercase letter, everything else lowercase. Patterns rely on this (section 7).
-- **Keywords:** `fn let mut if else match for in while return struct enum true false group break continue pub use interface dyn select defer`. `type`, `test`, `bench`, `foreign`, `until`, `interleaved` and `with` are words only where they start their construct, so they stay usable as names: a field can be called `type`.
+- **Keywords:** `fn let mut if else match for in while return struct enum true false group break continue pub use interface dyn select defer`. `type`, `test`, `bench`, `fuzz`, `foreign`, `until`, `interleaved` and `with` are words only where they start their construct, so they stay usable as names: a field can be called `type`.
 - **Integers:** decimal digits, `_` allowed as a separator (`1_000_000`); hex after `0x` (`0xff`, `0xFF_00`) and binary after `0b` (`0b1010`), with `_` too. A literal must fit in an `Int`: up to `9223372036854775807`, or `0x7fff_ffff_ffff_ffff` (E0005). A hex or binary literal with no digits, or a digit its base does not have (`0b102`), is E0005 too.
 - **Floats:** digits with a fraction (`1.5`), an exponent (`1e9`, `2.5E-3`), or both. `_` is allowed. There is no leading-dot form (`.5`).
 - **Strings:** `"..."`, may span lines. Escapes: `\n \t \r \\ \" \{ \} \0`, and `\u{...}` with 1 to 6 hex digits for a Unicode character, written as its UTF-8 bytes (`"caf\u{e9}"` is `"café"`). A code point past `10ffff`, or from `d800` to `dfff` (reserved for UTF-16), is not a character. Any other escape is error E0006.
@@ -256,7 +256,7 @@ pub struct ObjectMeta {
 | `@tag("word", ...)` | a named struct field | a library's own words for the field, one or more plain strings, none empty and none twice (E0128). The compiler gives them no meaning: the field's shape carries them (Derive, below, and section 19, `shape`), where a library reads them. A library names its words after itself, `@tag("table.skip", "table.width=12")`, so that two libraries' do not meet |
 | `@field(n)`, `@field(n, kind)` | a named struct field, or an enum variant with at most one value | the field's or variant's number in protobuf (section 19, protobuf), and how it writes a number, `sint`, `fixed`, `sfixed` or `float`, not on a variant without a value: 1 to 536870911 and not 19000 to 19999 on a field or a variant with a value (a oneof's), 0 to 2147483647 on another variant (E0128 otherwise), unique within its struct or enum (E0124; a variant without one has its index) |
 | `@encode`, `@decode` | a function with a body that is not a method, at most one of the two | the function converts a type to (`@encode`) or from (`@decode`) its representation in json, yaml, sql and protobuf (section 19, json); no arguments |
-| `@os("linux", ...)`, `@arch("arm64", ...)` | a function or method, struct, enum, interface, test or bench, or a `foreign` block | the platforms the item is for: systems of `linux` and `macos`, processors of `x86_64` and `arm64`, each named at most once; another word is E0128 (Platforms, below) |
+| `@os("linux", ...)`, `@arch("arm64", ...)` | a function or method, struct, enum, interface, test, bench or fuzz test, or a `foreign` block | the platforms the item is for: systems of `linux` and `macos`, processors of `x86_64` and `arm64`, each named at most once; another word is E0128 (Platforms, below) |
 | `@derive(name, ...)` | a struct or an enum, not a C struct | what the compiler checks or writes for the type (Derive, below): `eq`, `ord`, `hash`, `show`, `default`, `shape`, at least one, each at most once (E0128); another name is E0131 |
 
 A use of a deprecated item from another file than the one that declares it is warning W0003, "`load` is deprecated: use load_all", at the name as written: a call or a function used as a value, a type in a signature, a struct literal or pattern, a field read or set, a method call, a variant built or matched, an interface as a bound or `dyn`, an alias. Each written use is reported once. Uses inside the declaring file are not reported, so a module can keep using what it retires; `limen check --json` carries the warning like any other, and the program builds and runs the same.
@@ -2094,6 +2094,36 @@ test "points" (fs: Fs) for all (p: Point, name: Str) {
 - The inputs come from a seed, so a run repeats: the same inputs, the same failure. The seed is 0 unless `limen test --seed N` gives another, which also seeds every test's `rand: Rand`.
 - A property test is built as a test that takes `rand: Rand` (unless it takes one) and calls the standard library's `prop.check` (section 19), so a file with one uses `prop` and `shape` without writing it.
 
+### Fuzz tests
+
+A property test tries values at random. A fuzz test also learns from its runs: it keeps the inputs that reach new code and changes those again, which finds what 100 random values do not, such as the one header that makes a parser panic.
+
+```
+fuzz "parse" for all (s: Str) from ["a=1", "a = \"b\""] {
+    if let Ok(doc) = parse(s) {
+        assert_eq(parse(doc.to_str()), Ok(doc))
+    }
+}
+```
+
+- `fuzz "name" (caps) for all (name: Type, ...) from [seed, ...] { ... }` is a top-level item like `test`. The capabilities and the inputs are a property test's, with the same rules; `for all` is required. `from` is optional and lists inputs to start from, in place: values of the input's type, or a tuple with one part for each input when there are several. Anything else is E0003, or a type error at the seed.
+- **`limen test`** runs a fuzz test as a test: on the inputs `from` lists, then on the inputs saved beside the file (below), then on 100 inputs as a property test. That is about as quick as a property test, and repeats.
+- **`limen test --fuzz`** runs the tests, then fuzzes each fuzz test that passed, for 10 seconds each. `--fuzz-time 1m` gives another time, and `--fuzz-time 1000x` a count of inputs; either implies `--fuzz`. `--run TEXT` picks the tests. It works on one core per worker, on as many as the machine has (`LIMEN_JOBS=N` for N); with a count it uses one worker, so with `--seed N` it repeats. Without `--seed`, each run takes a new seed. `--bench` and `--coverage` are refused beside it.
+- **How it looks.** The program is built optimised, and its C says which branches run and which numbers and texts it compares (the C compiler's `-fsanitize-coverage`, in gcc and clang). The program's own code and the standard library's Limen code are followed, the C runtime is not. An input that ran a branch no other had, or ran one more often, is kept, and the next inputs are made by changing kept ones: a value changed a little, a part taken from another input, or a number or text the program compared put in. Inputs change as values of their types, so every one is well formed. The kept inputs, the corpus, are written to the build cache, and the next run starts from them.
+- **What fails.** A failed `assert`, any panic, a stack overflow, a crash, and an input that takes more than 10 seconds. A panic's input is made smaller while it still fails, as a property test's is. The input is then saved in `testdata/fuzz/FILE/NAME/` beside the program, where FILE is the file's name without `.lmn` and NAME the test's, with `_` for a space and `%XX` for other characters but letters, digits, `-` and `_`. From then on `limen test` tries it first; commit it with the fix.
+
+  ```
+  FAIL  behind a word
+        fuzz test failed for s = "magicabc=" (input 5120): boom
+        --> conf.lmn:10:6
+        saved in testdata/fuzz/conf/behind_a_word/0a59755119c894cf: `limen test` tries it from now on
+  ```
+
+- **Saved inputs** are files to read and to write by hand, under any name. When the test has one input and it is `Str` or `Bytes`, the file is that text or those bytes. Otherwise each line is an input, `xs = [0, 0]`, in the order the test names them, as Limen writes the value. A file that is not one of the test's inputs, because the inputs have changed since, fails the test, which says so.
+- Every input runs in the same process, so a fuzz test that takes `fs: Fs` sees the files earlier inputs left, and its virtual clock goes on.
+- A passing test's line says how many inputs it ran, how many a second, and how many were new: `fuzz  parse   412345 inputs   41234/s   87 new (10.0s)`. Progress goes to stderr every 3 seconds. With `--json`, `--fuzz` adds `"fuzz": [{"name", "ok", "inputs", "new", "seconds"} or {"name", "ok", "message", "where", "saved"?}]`.
+- A fuzz test counts as a test, so its name must be unique among tests (E0106).
+
 ### Examples in comments
 
 A fenced block in a `//` comment is an example, and `limen test` runs it as a test:
@@ -2282,7 +2312,7 @@ A panic unwinds the stack up to the boundary: everything the abandoned code owne
 EBNF. `NL` is a newline, as described in section 2. `UPPER` is an `IDENT` that starts with a capital letter. A character-level version for constrained decoding, with the newline rules spelled out, is in [grammar/limen.gbnf](grammar/limen.gbnf). `{ x }` means zero or more, and `[ x ]` means optional.
 
 ```
-program    = { "use" IDENT | { attr } [ "pub" ] ( fn | struct | enum | interface | alias ) | test | bench | foreign } ;
+program    = { "use" IDENT | { attr } [ "pub" ] ( fn | struct | enum | interface | alias ) | test | bench | fuzz | foreign } ;
 attr       = "@" IDENT "(" literal { "," literal } ")" ;   (* no space after "@"; section 4 lists the set *)
            | "@derive" "(" IDENT { "," IDENT } [ "," ] ")" ;   (* before a struct or an enum *)
 literal    = STRING | INT | "true" | "false" ;  (* a STRING on one line, without interpolation *)
@@ -2292,7 +2322,9 @@ range      = bound ( ".." | "..=" bound | "..<" bound ) | ( "..=" | "..<" ) boun
 bound      = [ "-" ] INT ;
 foreign    = "foreign" STRING "{" { { attr } [ "pub" ] [ "blocking" ] "fn" IDENT "(" [ fnparams ] ")" [ "->" type ] ( NL | ";" ) } "}" ;
 interface  = "interface" IDENT [ generics ] "{" { "fn" IDENT "(" [ "mut" ] "self" { "," fnparam } ")" [ "->" type ] ( "," | NL ) } "}" ;
-test       = "test" STRING [ "(" [ tparams ] ")" ] [ "for" ( IDENT | tuplepat ) "in" "[" expr { "," expr } [ "," ] "]" ] block ;
+test       = "test" STRING [ "(" [ tparams ] ")" ] [ "for" ( IDENT | tuplepat ) "in" "[" expr { "," expr } [ "," ] "]" | forall ] block ;
+forall     = "for" "all" "(" param { "," param } [ "," ] ")" ;
+fuzz       = "fuzz" STRING [ "(" [ tparams ] ")" ] forall [ "from" "[" expr { "," expr } [ "," ] "]" ] block ;
 bench      = "bench" STRING [ "(" [ params ] ")" ] block ;
 fn         = "fn" IDENT [ bgenerics ] "(" [ fnparams ] ")" [ "->" type ] { ( "requires" | "ensures" ) expr_ns } block ;
 bgenerics  = "[" IDENT [ ":" bound { "+" bound } ] { "," IDENT [ ":" bound { "+" bound } ] } "]" ;
@@ -3984,15 +4016,17 @@ pub fn write[T](rows: List[T], s: shape.Of[T]) -> Result[Str, Str] {
 
 ### prop
 
-What a property test (section 12) runs. A test with `for all` calls it; a program can too.
+What a property test and a fuzz test (section 12) run. A test with `for all` calls it; a program can too.
 
 | Item | Meaning |
 | --- | --- |
 | `check[T](seed: Int, names: List[Str], s: shape.Of[T], body: fn(T)) -> Str` | runs `body` on `cases()` values of `T` made up from `seed`, growing in size, and on a failure (a panic, caught) makes the value smaller while it still fails. Returns `""`, or what failed: `property failed for xs = [0, 0] (case 24 of 100): assertion failed: 1 != 2`, where `names` name the parts of the value (`T` is nested pairs `(A, (B, C))` for several) |
+| `fuzz[T](seed: Int, names: List[Str], s: shape.Of[T], body: fn(T), seeds: List[T]) -> Str` | what a fuzz test runs: `body` on `seeds`, then as `check` does, with the message `fuzz test failed for ...`. It looks further only under `limen test --fuzz`; anywhere else it does no more than this |
 | `cases() -> Int` | how many values `check` tries: 100 |
 | `written(t: shape.Type, v: shape.Value) -> Str` | a value as Limen writes it, `Point { x: 1, y: 0 }`, `Some("a")`, `map([("k", true)])` |
+| `read(t: shape.Type, text: Str) -> Option[shape.Value]` | the value of type `t` that `text` writes as `written` does, or `None` |
 
-- A value is made from a list of choices, each a number below some bound, drawn from the seed. Making it smaller works on the choices: deleting runs of them and lowering each toward 0, keeping a change when the value it makes still fails, so the smallest failing value is found for any type with a shape.
+- A value is made from a list of choices, each a number below some bound, drawn from the seed. Making it smaller works on the choices: deleting runs of them and lowering each toward 0, keeping a change when the value it makes still fails, so the smallest failing value is found for any type with a shape. A type that holds itself (`struct Part { parts: List[Part] }`) is made a few levels deep.
 
 ## 20. Stability and editions
 
@@ -4085,7 +4119,7 @@ The core language is close to complete; what is missing is mostly around it.
 
 - Platforms: no Windows (fibers, the poller and the sandbox are macOS and Linux only); no cross-compilation, and no WebAssembly target for programs (the compiler itself is built to WebAssembly, for the playground).
 - Standard library: no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`; no compression or connection balancing in `grpc`.
-- Tooling: `limen test` has no fuzzing that keeps a corpus (property tests are section 12), and `limen fmt --edition` waits for a second edition to move to.
+- Tooling: `limen fmt --edition` waits for a second edition to move to.
 - Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (a signed apt repository, `.deb`s and tarballs).
 - Language: conversions the compiler writes only for JSON, YAML, TOML, protobuf and SQL rows; a library writes any other over a type's shape (`@derive(shape)`), with its own words on fields (`@tag`).
 - A backend other than C: `LIMEN_BACKEND=native` makes a development build's functions machine code directly, on Linux x86-64 only, without line information for a debugger. It is experimental and off by default. Release builds are C, compiled by the system's compiler.

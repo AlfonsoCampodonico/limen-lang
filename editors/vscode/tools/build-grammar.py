@@ -77,9 +77,9 @@ grammar = {
             "endCaptures": {"0": {"name": "punctuation.section.braces.end.limen"}},
             "patterns": [{"include": "#braces"}, {"include": "#code"}],
         },
-        # `test "name"` and `bench "name"`: contextual words, keywords only before a string
+        # `test "name"`, `bench "name"` and `fuzz "name"`: contextual words, keywords only before a string
         "test-block": {
-            "match": r"^\s*\b(test|bench)\b(?=\s+\")",
+            "match": r"^\s*\b(test|bench|fuzz)\b(?=\s+\")",
             "captures": {"1": {"name": "keyword.other.test.limen"}},
         },
         "foreign-block": {

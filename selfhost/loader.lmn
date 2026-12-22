@@ -298,7 +298,7 @@ fn examples(src: Str, items: List[ast.Item], mut next: Int) -> Result[List[ast.I
                 },
             }
             let sp = ast.Span { file: 0, lo: tick, hi: tick + 3 }
-            let d = ast.FnDecl { name: "example#{out.len() + 1}", span: sp, generics: [], params: [], ret: None, body, test: Some(name), bench: false, virtual: false, table: None, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, plat: example_plat(bs, lines, j + 1, items), convert: None }
+            let d = ast.FnDecl { name: "example#{out.len() + 1}", span: sp, generics: [], params: [], ret: None, body, test: Some(name), bench: false, fuzz: None, virtual: false, table: None, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, plat: example_plat(bs, lines, j + 1, items), convert: None }
             out.push(ids.item(IFn(d), mut next))
         }
         k = j + 1
@@ -1027,7 +1027,7 @@ fn defaults(f: ast.IfaceDecl) -> List[ast.Item] {
                 let named = |n: Str| ast.TyExpr { desc: TyName(n, []), span: m.span }
                 let this = ast.Param { name: "self", span: m.span, ty: named("Self"), default: None, mutable: f.mut_self.contains(m.name) }
                 let bound = ast.Bound { name: "Self", ifaces: [ast.TyExpr { desc: TyName(f.name, f.generics.map(named)), span: m.span }] }
-                out.push(IFn(ast.FnDecl { name: f.name + "$" + m.name, span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, virtual: false, table: None, forall: [], contracts: [], public: f.public, bounds: [bound], foreign: None, deprecated: None, plat: f.plat, convert: None }))
+                out.push(IFn(ast.FnDecl { name: f.name + "$" + m.name, span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, fuzz: None, virtual: false, table: None, forall: [], contracts: [], public: f.public, bounds: [bound], foreign: None, deprecated: None, plat: f.plat, convert: None }))
             },
             None => {},
         }
@@ -1052,7 +1052,7 @@ fn vias(f: ast.IfaceDecl) -> List[ast.FnDecl] {
                 let bound = ast.Bound { name: "Self", ifaces: [ast.TyExpr { desc: TyName(f.name, f.generics.map(named)), span: m.span }] }
                 let args = m.params.map(|p| if p.mutable { e(EMut(e(EVar(p.name)))) } else { e(EVar(p.name)) })
                 let body = ast.Block { stmts: [], tail: Some(e(EMethod(e(EVar("self")), m.name, m.span, args))), span: m.span }
-                out.push(ast.FnDecl { name: f.name + "$" + m.name + "$via", span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, virtual: false, table: None, forall: [], contracts: cs.1, public: f.public, bounds: [bound], foreign: None, deprecated: None, plat: f.plat, convert: None })
+                out.push(ast.FnDecl { name: f.name + "$" + m.name + "$via", span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, fuzz: None, virtual: false, table: None, forall: [], contracts: cs.1, public: f.public, bounds: [bound], foreign: None, deprecated: None, plat: f.plat, convert: None })
             },
             None => {},
         }
@@ -1118,6 +1118,7 @@ fn refined_fns(a: ast.AliasDecl, r: ast.Refine) -> List[ast.Item] {
         body: b,
         test: None,
         bench: false,
+        fuzz: None,
         virtual: false,
         table: None,
         public: true,
@@ -1141,7 +1142,8 @@ fn refined_fns(a: ast.AliasDecl, r: ast.Refine) -> List[ast.Item] {
 // (src/std/prop.lmn): with a seed from that Rand, the inputs' names, their
 // shape (`shape.of()`; one input's type, or nested pairs `(A, (B, C))` for
 // several) and the body as a function of them. When `check` says something
-// failed, the test panics with what it said, at the test's name. `loaded`
+// failed, the test panics with what it said, at the test's name. A fuzz
+// test calls `prop.fuzz` the same way. `loaded`
 // makes a file with a property test use `prop` and `shape`. As
 // src/modules.ml's `property` does; the caller numbers the new expressions.
 fn property(d: ast.FnDecl) -> ast.FnDecl {
@@ -1183,12 +1185,39 @@ fn property(d: ast.FnDecl) -> ast.FnDecl {
     }
     let shape_of = made(EMethod(made(EVar("shape"), shape_sp), "of", shape_sp, []), shape_sp)
     let closure = made(EClosure([ast.ClosureParam { name: input, ty: Some(t), span: sp }], made(EBlock(body), sp)), sp)
-    let check = made(EMethod(made(EVar("prop"), sp), "check", sp, [seed, made(EList(names), sp), shape_of, closure]), sp)
+    // a fuzz test calls `prop.fuzz`, with the inputs it starts from too
+    let (what, starts) = match d.fuzz {
+        Some(f) => ("fuzz", [seeds(f, inputs.len())]),
+        None => ("check", []),
+    }
+    let check = made(EMethod(made(EVar("prop"), sp), what, sp, [seed, made(EList(names), sp), shape_of] + [closure] + starts), sp)
     let panic = made(ECall(made(EVar("panic"), sp), [made(EVar(said), sp)]), sp)
     let fail = ast.Block { stmts: [ast.Stmt { desc: SExpr(panic), span: sp }], tail: None, span: sp }
     let differs = made(EBin(Ne, made(EVar(said), sp), made(EStr([]), sp)), sp)
     let run = [ast.Stmt { desc: SLet(false, said, sp, None, check), span: sp }, ast.Stmt { desc: SExpr(made(EIf(differs, fail, None), sp)), span: sp }]
-    { d with params, forall: [], contracts: [], body: ast.Block { stmts: run, tail: None, span: b.span } }
+    let fuzz = d.fuzz.map(|f| made(EList([]), f.span))
+    { d with params, forall: [], fuzz, contracts: [], body: ast.Block { stmts: run, tail: None, span: b.span } }
+}
+
+// The inputs a fuzz test starts from, `n` parts each: a tuple of three is
+// written `(a, b, c)` and is `(a, (b, c))` to `prop.fuzz`, as `nested` has it.
+fn seeds(e: ast.Expr, n: Int) -> ast.Expr {
+    let pair = |x: ast.Expr| match x.desc {
+        EStruct(_, _, fields) if n > 2 => {
+            let parts = fields.map(|f| f.value)
+            let mut acc = parts[n - 1]
+            for i in 1..<n {
+                let part = |k: Str, v: ast.Expr| ast.FieldInit { name: k, span: v.span, value: v }
+                acc = made(EStruct(ast.tuple_name(2), x.span, [part("0", parts[n - 1 - i]), part("1", acc)]), x.span)
+            }
+            acc
+        },
+        _ => x,
+    }
+    match e.desc {
+        EList(xs) => { e with desc: EList(xs.map(pair)) },
+        _ => e,
+    }
 }
 
 fn is_rand(t: ast.TyExpr) -> Bool {

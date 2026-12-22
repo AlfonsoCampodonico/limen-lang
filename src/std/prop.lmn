@@ -23,7 +23,19 @@
 // fixed-size integers, lists, options, maps, tuples, results, and structs
 // and enums with `@derive(shape)`. Numbers stay finite: no NaN and no
 // infinity.
+//
+// `fuzz` is what a fuzz test calls (`fuzz "parse" for all (s: Str) from
+// [...]`). It tries the inputs written in the test, the ones saved from
+// earlier failures and what `check` would; and under `limen test --fuzz` it
+// goes on for as long as it was given, changing inputs that ran code no
+// other input had. What it knows of the runner, the corpus and the code an
+// input ran comes from the runtime (`limen_fuzz`, in limen_rt.c).
 use shape
+
+foreign "limen" {
+    fn limen_fuzz(what: Int, b: Bytes) -> Int
+    fn limen_fuzz_bytes(what: Int, i: Int) -> Bytes
+}
 
 // How many inputs a property is tried with.
 pub fn cases() -> Int {
@@ -83,8 +95,13 @@ fn int_of(mut src: Source, size: Int) -> Int {
     zigzag(draw(mut src, 2 * bound + 1))
 }
 
-// A fixed-size integer type's values, as an `Int`: `bits` wide, signed or not.
+// A fixed-size integer type's values, as an `Int`.
 fn fixed_of(mut src: Source, name: Str, size: Int) -> Int {
+    wrapped(name, int_of(mut src, size))
+}
+
+// `n` as a value of the fixed-size integer type `name`.
+fn wrapped(name: Str, n: Int) -> Int {
     let (bits, signed) = match name {
         "Int8" => (8, true),
         "Int16" => (16, true),
@@ -94,7 +111,6 @@ fn fixed_of(mut src: Source, name: Str, size: Int) -> Int {
         "UInt32" => (32, false),
         _ => (64, false),
     }
-    let n = int_of(mut src, size)
     if bits == 64 {
         return n.abs()
     }
@@ -169,8 +185,9 @@ fn value_of(mut src: Source, t: shape.Type, size: Int) -> shape.Value {
         shape.StrType => shape.Str(str_of(mut src, size)),
         shape.BytesType => shape.Bytes(bytes_from(mut src, size)),
         shape.Fixed(name) => shape.Int(fixed_of(mut src, name, size)),
+        // (a small list of a type that holds the list is empty, so that it ends)
         shape.List(ts) => {
-            let n = draw(mut src, size + 1)
+            let n = if size > 1 || !repeats(ts[0]) { draw(mut src, size + 1) } else { 0 }
             let mut items: List[shape.Value] = []
             for _ in 0..<n {
                 items.push(value_of(mut src, ts[0], inner))
@@ -184,7 +201,7 @@ fn value_of(mut src: Source, t: shape.Type, size: Int) -> shape.Value {
             }
             shape.Items(lanes)
         },
-        shape.Option(ts) => if draw(mut src, 4) == 0 { shape.Null } else { value_of(mut src, ts[0], size) },
+        shape.Option(ts) => if (size <= 1 && repeats(ts[0])) || draw(mut src, 4) == 0 { shape.Null } else { value_of(mut src, ts[0], size) },
         shape.Map(ts) => {
             let n = draw(mut src, size + 1)
             let mut items: List[shape.Value] = []
@@ -196,15 +213,53 @@ fn value_of(mut src: Source, t: shape.Type, size: Int) -> shape.Value {
             shape.Items(items)
         },
         shape.Tuple(ts) => shape.Fields(values_of(mut src, ts, size)),
-        shape.Struct(_, fields) => shape.Fields(values_of(mut src, fields.map(|f| f.ty), inner)),
+        shape.Struct(_, fields) => shape.Fields(values_of(mut src, opened(t, fields.map(|f| f.ty)), inner)),
         shape.Enum(_, cases) => {
             if cases.is_empty() {
                 return shape.Variant(0, [])
             }
-            let i = draw(mut src, cases.len())
-            shape.Variant(i, values_of(mut src, cases[i].payload, inner))
+            // a small value of a type that holds itself is one of its
+            // variants that do not, where it has one, so that it ends
+            let plain = if size > 1 { [] } else { cases.with_index().filter(|c| !c.1.payload.any(repeats)).map(|c| c.0) }
+            let i = if plain.is_empty() { draw(mut src, cases.len()) } else { plain[draw(mut src, plain.len())] }
+            shape.Variant(i, values_of(mut src, opened(t, cases[i].payload), inner))
         },
         _ => shape.Null,
+    }
+}
+
+// Whether `t` says `Again`: it is part of a type that holds itself.
+fn repeats(t: shape.Type) -> Bool {
+    match t {
+        shape.Again(_) => true,
+        shape.List(ts) | shape.Option(ts) | shape.Map(ts) | shape.Tuple(ts) | shape.Simd(ts, _) => ts.any(repeats),
+        shape.Struct(_, fields) => fields.any(|f| repeats(f.ty)),
+        shape.Enum(_, cases) => cases.any(|c| c.payload.any(repeats)),
+        _ => false,
+    }
+}
+
+// `parts` of the struct or enum `t`, with `t` itself where they say
+// `Again` of it: a description of a type that holds itself, opened once.
+fn opened(t: shape.Type, parts: List[shape.Type]) -> List[shape.Type] {
+    match t {
+        shape.Struct(name, _) | shape.Enum(name, _) => if parts.any(repeats) { parts.map(|p| put_in(p, name, t)) } else { parts },
+        _ => parts,
+    }
+}
+
+fn put_in(p: shape.Type, name: Str, t: shape.Type) -> shape.Type {
+    let each = |ts: List[shape.Type]| ts.map(|x| put_in(x, name, t))
+    match p {
+        shape.Again(n) if n == name => t,
+        shape.List(ts) => shape.List(each(ts)),
+        shape.Option(ts) => shape.Option(each(ts)),
+        shape.Map(ts) => shape.Map(each(ts)),
+        shape.Tuple(ts) => shape.Tuple(each(ts)),
+        // a type of the same name inside is `t` again already
+        shape.Struct(n, fields) if n != name => shape.Struct(n, fields.map(|f| { f with ty: put_in(f.ty, name, t) })),
+        shape.Enum(n, cases) if n != name => shape.Enum(n, cases.map(|c| { c with payload: each(c.payload) })),
+        _ => p,
     }
 }
 
@@ -356,7 +411,7 @@ pub fn written(t: shape.Type, v: shape.Value) -> Str {
         (shape.Option(_), shape.Null) => "None",
         (shape.Option(ts), _) => "Some({written(ts[0], v)})",
         (_, shape.Int(n)) => "{n}",
-        (_, shape.Float(x)) => "{x}",
+        (_, shape.Float(x)) => float_text(x),
         (_, shape.Bool(b)) => "{b}",
         (_, shape.Str(s)) => {
             // a string inside a list prints quoted and escaped
@@ -370,18 +425,819 @@ pub fn written(t: shape.Type, v: shape.Value) -> Str {
             }
             "bytes({xs})"
         },
-        (shape.List(ts), shape.Items(xs)) => "[" + xs.map(|x| written(ts[0], x)).join(", ") + "]",
+        (shape.List(ts) | shape.Simd(ts, _), shape.Items(xs)) => "[" + xs.map(|x| written(ts[0], x)).join(", ") + "]",
         (shape.Map(ts), shape.Items(xs)) => "map([" + xs.map(|kv| match kv {
             shape.Items([k, x]) => "(" + written(ts[0], k) + ", " + written(ts[1], x) + ")",
             _ => "?",
         }).join(", ") + "])",
         (shape.Tuple(ts), shape.Fields(xs)) => "(" + ts.zip(xs).map(|p| written(p.0, p.1)).join(", ") + ")",
-        (shape.Struct(name, fields), shape.Fields(xs)) => name + " \{ " + fields.zip(xs).map(|p| p.0.name + ": " + written(p.0.ty, p.1)).join(", ") + " }",
+        (shape.Struct(name, fields), shape.Fields(xs)) => name + " \{ " + fields.zip(opened(t, fields.map(|f| f.ty)).zip(xs)).map(|p| p.0.name + ": " + written(p.1.0, p.1.1)).join(", ") + " }",
         (shape.Enum(_, cases), shape.Variant(i, xs)) => match cases.get(i) {
             Some(c) if xs.is_empty() => c.name,
-            Some(c) => c.name + "(" + c.payload.zip(xs).map(|p| written(p.0, p.1)).join(", ") + ")",
+            Some(c) => c.name + "(" + opened(t, c.payload).zip(xs).map(|p| written(p.0, p.1)).join(", ") + ")",
             None => "?",
         },
         _ => "?",
+    }
+}
+
+// A Float as an expression that gives it back exactly: its text, or, when
+// it has more digits than that shows, its text and what is left.
+fn float_text(x: Float) -> Str {
+    let s = "{x}"
+    match s.parse_float() {
+        Some(y) if y != x => "{s} + {x - y}",
+        _ => s,
+    }
+}
+
+// ---------- reading what `written` wrote ----------
+
+struct Reader {
+    text: Str,
+    at: Int,
+}
+
+// The value of type `t` that `text` writes, as `written` does, or None.
+pub fn read(t: shape.Type, text: Str) -> Option[shape.Value] {
+    let mut r = Reader { text, at: 0 }
+    let v = value(mut r, t)?
+    spaces(mut r)
+    if r.at == text.len() { Some(v) } else { None }
+}
+
+fn peek(r: Reader) -> Int {
+    r.text.slice(r.at, r.at + 1).to_bytes().get(0) ?? -1
+}
+
+fn spaces(mut r: Reader) {
+    while [32, 9, 10, 13].contains(peek(r)) {
+        r.at = r.at + 1
+    }
+}
+
+// Whether `word` comes next, past spaces; it is taken when it does.
+fn takes(mut r: Reader, word: Str) -> Bool {
+    spaces(mut r)
+    let ok = r.text.slice(r.at, r.at + word.len()) == word
+    if ok {
+        r.at = r.at + word.len()
+    }
+    ok
+}
+
+fn need(mut r: Reader, word: Str) -> Option[()] {
+    if takes(mut r, word) { Some(()) } else { None }
+}
+
+fn name_byte(b: Int) -> Bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+}
+
+fn word(mut r: Reader) -> Str {
+    spaces(mut r)
+    let from = r.at
+    while name_byte(peek(r)) {
+        r.at = r.at + 1
+    }
+    r.text.slice(from, r.at)
+}
+
+fn number(mut r: Reader) -> Str {
+    spaces(mut r)
+    let from = r.at
+    while r.at < r.text.len() {
+        let b = peek(r)
+        let exp = (b == 43 || b == 45) && r.at > from && ["e", "E"].contains(r.text.slice(r.at - 1, r.at))
+        if !(name_byte(b) || b == 46 || exp || (b == 45 && r.at == from)) {
+            break
+        }
+        r.at = r.at + 1
+    }
+    r.text.slice(from, r.at)
+}
+
+fn float(mut r: Reader) -> Option[Float] {
+    match number(mut r) {
+        "nan" => Some(0.0 / 0.0),
+        "inf" => Some(1.0 / 0.0),
+        "-inf" => Some(-1.0 / 0.0),
+        s => s.parse_float(),
+    }
+}
+
+fn quoted(mut r: Reader) -> Option[Str] {
+    need(mut r, "\"")?
+    let mut out = bytes([])
+    while true {
+        let b = peek(r)
+        r.at = r.at + 1
+        if b == 34 {
+            break
+        } else if b == 92 {
+            let e = peek(r)
+            r.at = r.at + 1
+            match e {
+                110 => out.push(10),
+                116 => out.push(9),
+                114 => out.push(13),
+                98 => out.push(8),
+                34 | 92 | 123 | 125 => out.push(e),
+                _ => {
+                    let n = r.text.slice(r.at - 1, r.at + 2).parse_int()?
+                    if n < 0 || n > 255 {
+                        return None
+                    }
+                    r.at = r.at + 2
+                    out.push(n)
+                },
+            }
+        } else if b < 0 {
+            return None
+        } else {
+            out.push(b)
+        }
+    }
+    Some(out.to_str())
+}
+
+// `item, item, ...` up to `close`.
+fn items(mut r: Reader, t: shape.Type, close: Str) -> Option[List[shape.Value]] {
+    let mut out: List[shape.Value] = []
+    while !takes(mut r, close) {
+        if !out.is_empty() {
+            need(mut r, ",")?
+        }
+        out.push(value(mut r, t)?)
+    }
+    Some(out)
+}
+
+// One item of each type, commas between.
+fn each(mut r: Reader, ts: List[shape.Type]) -> Option[List[shape.Value]] {
+    let mut out: List[shape.Value] = []
+    for (i, t) in ts.with_index() {
+        if i > 0 {
+            need(mut r, ",")?
+        }
+        out.push(value(mut r, t)?)
+    }
+    Some(out)
+}
+
+fn value(mut r: Reader, t: shape.Type) -> Option[shape.Value] {
+    match t {
+        shape.IntType | shape.Fixed(_) => Some(shape.Int(number(mut r).parse_int()?)),
+        shape.FloatType | shape.Float32Type => {
+            let x = float(mut r)?
+            Some(shape.Float(if takes(mut r, "+") { x + float(mut r)? } else { x }))
+        },
+        shape.BoolType => match word(mut r) {
+            "true" => Some(shape.Bool(true)),
+            "false" => Some(shape.Bool(false)),
+            _ => None,
+        },
+        shape.StrType => Some(shape.Str(quoted(mut r)?)),
+        shape.BytesType => {
+            need(mut r, "bytes([")?
+            let mut b = bytes([])
+            while !takes(mut r, "])") {
+                if b.len() > 0 {
+                    need(mut r, ",")?
+                }
+                let n = number(mut r).parse_int()?
+                if n < 0 || n > 255 {
+                    return None
+                }
+                b.push(n)
+            }
+            Some(shape.Bytes(b))
+        },
+        shape.List(ts) | shape.Simd(ts, _) => {
+            need(mut r, "[")?
+            Some(shape.Items(items(mut r, ts[0], "]")?))
+        },
+        shape.Option(ts) => match word(mut r) {
+            "None" => Some(shape.Null),
+            "Some" => {
+                need(mut r, "(")?
+                let v = value(mut r, ts[0])?
+                need(mut r, ")")?
+                Some(v)
+            },
+            _ => None,
+        },
+        shape.Map(ts) => {
+            need(mut r, "map([")?
+            let pairs = items(mut r, shape.Tuple(ts), "])")?
+            Some(shape.Items(pairs.map(|p| match p {
+                shape.Fields(kv) => shape.Items(kv),
+                _ => p,
+            })))
+        },
+        shape.Tuple(ts) => {
+            need(mut r, "(")?
+            let xs = each(mut r, ts)?
+            need(mut r, ")")?
+            Some(shape.Fields(xs))
+        },
+        shape.Struct(name, fields) => {
+            need(mut r, name)?
+            need(mut r, "\{")?
+            let mut xs: List[shape.Value] = []
+            for (i, ft) in opened(t, fields.map(|f| f.ty)).with_index() {
+                if i > 0 {
+                    need(mut r, ",")?
+                }
+                need(mut r, fields[i].name)?
+                need(mut r, ":")?
+                xs.push(value(mut r, ft)?)
+            }
+            need(mut r, "}")?
+            Some(shape.Fields(xs))
+        },
+        shape.Enum(_, cases) => {
+            let name = word(mut r)
+            let (i, c) = cases.with_index().find(|c| c.1.name == name)?
+            if c.payload.is_empty() {
+                return Some(shape.Variant(i, []))
+            }
+            need(mut r, "(")?
+            let xs = each(mut r, opened(t, c.payload))?
+            need(mut r, ")")?
+            Some(shape.Variant(i, xs))
+        },
+        _ => None,
+    }
+}
+
+// ---------- fuzzing ----------
+
+// What `limen_fuzz` is asked, by its first argument (limen_rt.c).
+fn ask(what: Int) -> Int {
+    limen_fuzz(what, bytes([]))
+}
+
+// Whether the runner wants fuzzing, not only the test.
+fn fuzzing() -> Bool {
+    ask(0) == 1
+}
+
+// Whether there is time and count left, and no other worker has failed.
+fn time_left() -> Bool {
+    ask(1) == 1
+}
+
+// An input as the corpus keeps it. One `Str` or `Bytes` is kept as it is,
+// so any file can be an input; the rest is `written`, one input a line.
+fn packed(names: List[Str], t: shape.Type, v: shape.Value) -> Bytes {
+    match (t, v) {
+        (_, shape.Str(s)) => s.to_bytes(),
+        (_, shape.Bytes(b)) => b,
+        _ => lines_of(names, t, v).to_bytes(),
+    }
+}
+
+fn lines_of(names: List[Str], t: shape.Type, v: shape.Value) -> Str {
+    match (t, v) {
+        (shape.Tuple([a, b]), shape.Fields([x, y])) if names.len() > 1 => "{names[0]} = {written(a, x)}\n" + lines_of(names.skip(1), b, y),
+        _ => "{names.get(0) ?? "input"} = {written(t, v)}\n",
+    }
+}
+
+fn unpacked(names: List[Str], t: shape.Type, b: Bytes) -> Option[shape.Value] {
+    match t {
+        shape.StrType => Some(shape.Str(b.to_str())),
+        shape.BytesType => Some(shape.Bytes(b)),
+        _ => {
+            let mut r = Reader { text: b.to_str(), at: 0 }
+            let v = unlined(mut r, names, t)?
+            spaces(mut r)
+            if r.at == r.text.len() { Some(v) } else { None }
+        },
+    }
+}
+
+fn unlined(mut r: Reader, names: List[Str], t: shape.Type) -> Option[shape.Value] {
+    need(mut r, names.get(0) ?? "input")?
+    need(mut r, "=")?
+    match t {
+        shape.Tuple([a, b]) if names.len() > 1 => {
+            let x = value(mut r, a)?
+            Some(shape.Fields([x, unlined(mut r, names.skip(1), b)?]))
+        },
+        _ => value(mut r, t),
+    }
+}
+
+// The input under test, told to the runtime: should the body end the
+// process, or never end, the runner finds it there. Gives the panic's
+// message, or None.
+fn attempt[T](s: shape.Of[T], names: List[Str], body: fn(T), v: shape.Value) -> Option[Str] {
+    match (s.from)(v) {
+        Ok(x) => {
+            let _ = limen_fuzz(2, packed(names, s.ty, v))
+            let r = catch(|| body(x))
+            let _ = ask(3)
+            match r {
+                Ok(_) => None,
+                Err(m) => Some(m),
+            }
+        },
+        // an input the type refuses is not a failure
+        Err(_) => None,
+    }
+}
+
+// What a fuzz test runs: `body` on `seeds`, the test's own, on the inputs
+// saved beside the program, and as `check` does; then, under `limen test
+// --fuzz`, on inputs changed from those that ran something new. Returns
+// what `check` returns: "", or what failed.
+pub fn fuzz[T](seed: Int, names: List[Str], s: shape.Of[T], body: fn(T), seeds: List[T]) -> Str {
+    let mut start: List[shape.Value] = []
+    for (i, x) in seeds.with_index() {
+        let v = (s.to)(x)
+        match attempt(s, names, body, v) {
+            Some(m) => {
+                return "fuzz test failed for {described(names, s.ty, v)} (input {i + 1} of its `from`): {m}"
+            },
+            None => start.push(v),
+        }
+    }
+    for i in 0..<ask(4) {
+        let file = limen_fuzz_bytes(0, 2 * i).to_str()
+        match unpacked(names, s.ty, limen_fuzz_bytes(0, 2 * i + 1)) {
+            Some(v) => match attempt(s, names, body, v) {
+                Some(m) => {
+                    return "fuzz test failed for {described(names, s.ty, v)} (saved in {file}): {m}"
+                },
+                None => start.push(v),
+            },
+            None => {
+                return "the input saved in {file} is not one of this test's: remove it, or write it as `{described(names, s.ty, smallest(s.ty))}` is"
+            },
+        }
+    }
+    if !fuzzing() {
+        return check(seed, names, s, body).replace("property failed for ", "fuzz test failed for ")
+    }
+    explore(seed, names, s, start, body)
+}
+
+// The value every choice of 0 makes.
+fn smallest(t: shape.Type) -> shape.Value {
+    let mut src = Source { replay: Some([]), state: 0, made: [] }
+    value_of(mut src, t, 1)
+}
+
+fn explore[T](seed: Int, names: List[Str], s: shape.Of[T], start: List[shape.Value], body: fn(T)) -> Str {
+    let t = s.ty
+    let mut src = Source { replay: None, state: mix(seed), made: [] }
+    // the inputs worth changing: the first to run some code, or to run it a
+    // new number of times
+    let mut pool: List[shape.Value] = []
+    let mut largest = 4096
+    // the test's own again (what ran before was not measured), then what
+    // earlier runs kept
+    let kept = ask(5)
+    let mut useful = 0
+    for i in 0..<start.len() + 1 + kept {
+        let from_cache = i > start.len()
+        let v = if from_cache {
+            match unpacked(names, t, limen_fuzz_bytes(1, i - start.len() - 1)) {
+                Some(v) => v,
+                None => {
+                    continue
+                },
+            }
+        } else if i < start.len() { start[i] } else { smallest(t) }
+        match attempt(s, names, body, v) {
+            Some(m) => {
+                return failure(names, s, body, v, m)
+            },
+            None => {},
+        }
+        if ask(6) > 0 || !from_cache {
+            pool.push(v)
+            largest = largest.max(2 * packed(names, t, v).len())
+            if from_cache {
+                useful = useful + 1
+            }
+        }
+        if !time_left() {
+            return ""
+        }
+    }
+    // most of what earlier runs kept runs nothing the rest does not: the
+    // program changed, or several workers found the same. Write it again.
+    if kept > 2 * useful + 1000 && ask(7) == 1 {
+        for v in pool.skip(start.len() + 1) {
+            let _ = limen_fuzz(8, packed(names, t, v))
+        }
+    }
+    while time_left() {
+        src.made = []
+        let v = if draw(mut src, 32) == 0 {
+            let size = 1 + draw(mut src, 30)
+            value_of(mut src, t, size)
+        } else {
+            // the later ones got further: half the time one of the last
+            let n = pool.len()
+            let near = if draw(mut src, 2) == 0 { n } else { n.min(16) }
+            let mut v = pool[n - 1 - draw(mut src, near)]
+            for _ in 0..<1 << draw(mut src, 4) {
+                let other = pool[draw(mut src, n)]
+                v = changed(mut src, t, v, other)
+            }
+            v
+        }
+        if packed(names, t, v).len() > largest {
+            continue
+        }
+        match attempt(s, names, body, v) {
+            Some(m) => {
+                return failure(names, s, body, v, m)
+            },
+            None => {},
+        }
+        if ask(6) > 0 {
+            pool.push(v)
+            let _ = limen_fuzz(8, packed(names, t, v))
+        }
+    }
+    ""
+}
+
+// A failing input made smaller, told to the runner to save, and what to say.
+fn failure[T](names: List[Str], s: shape.Of[T], body: fn(T), v: shape.Value, message: Str) -> Str {
+    let count = ask(9)
+    let tries = atomic(0)
+    let end = ask(10) + 10000
+    let fails = |x: shape.Value| {
+        if tries.add(1) > 20000 || ask(10) > end {
+            return false
+        }
+        attempt(s, names, body, x).is_some()
+    }
+    let mut best = v
+    for _ in 0..<8 {
+        let next = reduced(s.ty, best, fails)
+        if next == best {
+            break
+        }
+        best = next
+    }
+    let m = attempt(s, names, body, best) ?? message
+    let _ = limen_fuzz(11, packed(names, s.ty, best))
+    "fuzz test failed for {described(names, s.ty, best)} (input {count}): {m}"
+}
+
+// ---------- changing an input ----------
+
+fn pick[A](mut src: Source, xs: List[A]) -> A {
+    xs[draw(mut src, xs.len())]
+}
+
+fn interesting() -> List[Int] {
+    [0, 1, -1, 2, 7, 8, 9, 10, 16, 31, 32, 63, 64, 65, 100, 127, 128, 129, 255, 256, 257, 999, 1000, 1024, 4096, 32767, 32768, 65535, 65536, 2147483647, 2147483648, 4294967295, 4294967296, 9223372036854775807, -128, -129, -32768, -2147483648, -9223372036854775807 - 1]
+}
+
+// Two integers the body compared and found different, if it did.
+fn compared_ints(mut src: Source) -> Option[(Int, Int)] {
+    let b = limen_fuzz_bytes(2, draw(mut src, 256))
+    if b.len() < 16 { None } else { Some((b.i64_le(0), b.i64_le(8))) }
+}
+
+fn changed_int(mut src: Source, n: Int) -> Int {
+    match draw(mut src, 7) {
+        0 => n + 1 + draw(mut src, 16),
+        1 => n - 1 - draw(mut src, 16),
+        2 => n ^ (1 << draw(mut src, 64)),
+        3 => 0 - n,
+        4 => pick(mut src, interesting()),
+        5 => int_of(mut src, 100),
+        _ => match compared_ints(mut src) {
+            Some((a, b)) => (if n == a { b } else { a }) + draw(mut src, 3) - 1,
+            None => n * 2,
+        },
+    }
+}
+
+// A finite one, as `float_of` makes them.
+fn changed_float(mut src: Source, x: Float) -> Float {
+    let y = match draw(mut src, 6) {
+        0 => x + 1.0,
+        1 => 0.0 - x,
+        2 => x * 2.0,
+        3 => x / 3.0,
+        4 => pick(mut src, interesting()).to_float(),
+        _ => float_of(mut src, 100),
+    }
+    if y - y == 0.0 { y } else { x }
+}
+
+// The characters text formats give a meaning.
+fn marks() -> Str {
+    "\"'`\\/:;,.=&?%#@!|<>()[]\{}+-*_~^$ \t\n\r0123456789aeEnrtuxTZ"
+}
+
+fn byte_text(n: Int) -> Str {
+    bytes([n]).to_str()
+}
+
+fn swap(s: Str, at: Int, len: Int, with_: Str) -> Str {
+    s.slice(0, at) + with_ + s.slice(at + len, s.len())
+}
+
+// How much of `most` to take: mostly little.
+fn some(mut src: Source, most: Int) -> Int {
+    let cap = if draw(mut src, 4) == 0 { most } else { most.min(8) }
+    if most <= 0 { 0 } else { 1 + draw(mut src, cap) }
+}
+
+// `s` with one change; `other` is another input's string.
+fn changed_text(mut src: Source, s: Str, other: Str) -> Str {
+    let n = s.len()
+    let at = draw(mut src, n + 1)
+    match draw(mut src, 13) {
+        0 | 1 => {
+            let k = some(mut src, n - at)
+            swap(s, at, k, "")
+        },
+        2 => swap(s, at, 0, byte_text(draw(mut src, 256))),
+        3 | 4 => {
+            let m = marks()
+            let k = draw(mut src, m.len())
+            swap(s, at, draw(mut src, 2), m.slice(k, k + 1))
+        },
+        5 => swap(s, at, 1, byte_text(draw(mut src, 256))),
+        6 if at < n => {
+            let b = s.slice(at, at + 1).to_bytes()[0]
+            swap(s, at, 1, byte_text(b ^ (1 << draw(mut src, 8))))
+        },
+        7 => {
+            // a piece of it again, somewhere else
+            let k = some(mut src, n - at)
+            swap(s, draw(mut src, n + 1), 0, s.slice(at, at + k))
+        },
+        8 => {
+            // a piece of the other input
+            let from = draw(mut src, other.len() + 1)
+            let k = some(mut src, other.len() - from)
+            swap(s, at, draw(mut src, 2) * k, other.slice(from, from + k))
+        },
+        9 => swap(s, at, 0, pick(mut src, interesting()).to_str()),
+        10 => {
+            // a piece many times
+            let k = some(mut src, (n - at).min(8))
+            let piece = s.slice(at, at + k)
+            swap(s, at, 0, repeated(piece, 1 << draw(mut src, 8)))
+        },
+        11 => match compared_ints(mut src) {
+            Some((a, b)) if a >= 0 && a < 256 && b >= 0 && b < 256 => replaced(mut src, s, at, byte_text(a), byte_text(b)),
+            Some((a, b)) => replaced(mut src, s, at, a.to_str(), b.to_str()),
+            None => s,
+        },
+        _ => {
+            let b = limen_fuzz_bytes(3, draw(mut src, 64))
+            if b.is_empty() {
+                return s
+            }
+            let k = b[0]
+            replaced(mut src, s, at, b.slice(1, 1 + k).to_str(), b.slice(1 + k, b.len()).to_str())
+        },
+    }
+}
+
+fn repeated(s: Str, n: Int) -> Str {
+    let mut out: List[Str] = []
+    for _ in 0..<n {
+        out.push(s)
+    }
+    out.join("")
+}
+
+// Two texts the body compared and found different: where one stands in
+// `s`, the other instead, else one of them put in at `at`.
+fn replaced(mut src: Source, s: Str, at: Int, a: Str, b: Str) -> Str {
+    let (x, y) = if draw(mut src, 2) == 0 { (a, b) } else { (b, a) }
+    let from = match s.slice(at, s.len()).index_of(x) {
+        Some(i) => Some(at + i),
+        None => s.index_of(x),
+    }
+    match from {
+        Some(i) if !x.is_empty() => swap(s, i, x.len(), y),
+        _ => swap(s, at, 0, y),
+    }
+}
+
+// `xs`, items of type `t`, with one change; `other` is another input's.
+fn changed_items(mut src: Source, t: shape.Type, xs: List[shape.Value], other: List[shape.Value]) -> List[shape.Value] {
+    let n = xs.len()
+    let at = draw(mut src, n + 1)
+    match draw(mut src, 8) {
+        0 if n > 0 => {
+            let k = 1 + draw(mut src, (n - at).max(1))
+            xs.take(at) + xs.skip(at + k)
+        },
+        1 => {
+            let v = value_of(mut src, t, 4)
+            xs.take(at) + [v] + xs.skip(at)
+        },
+        2 if n > 0 => {
+            let k = 1 + draw(mut src, (n - at).max(1).min(8))
+            let to = draw(mut src, n + 1)
+            xs.take(to) + xs.skip(at).take(k) + xs.skip(to)
+        },
+        3 if !other.is_empty() => xs.take(at) + [pick(mut src, other)] + xs.skip(at),
+        4 if n > 1 => {
+            let mut ys = xs
+            let (i, j) = (draw(mut src, n), draw(mut src, n))
+            ys[i] = xs[j]
+            ys[j] = xs[i]
+            ys
+        },
+        _ if n > 0 => {
+            let i = draw(mut src, n)
+            let o = if other.is_empty() { xs[i] } else { pick(mut src, other) }
+            let v = changed(mut src, t, xs[i], o)
+            let mut ys = xs
+            ys[i] = v
+            ys
+        },
+        _ => {
+            let v = value_of(mut src, t, 4)
+            [v]
+        },
+    }
+}
+
+fn changed_part(mut src: Source, ts: List[shape.Type], xs: List[shape.Value], other: List[shape.Value]) -> List[shape.Value] {
+    if xs.is_empty() {
+        return xs
+    }
+    let i = draw(mut src, xs.len())
+    let mut ys = xs
+    ys[i] = changed(mut src, ts[i], xs[i], other.get(i) ?? xs[i])
+    ys
+}
+
+// `v`, a value of type `t`, with one change somewhere in it. `other` is
+// another input's value of the type, to take pieces from.
+fn changed(mut src: Source, t: shape.Type, v: shape.Value, other: shape.Value) -> shape.Value {
+    // (an Option's None is a Null, whatever it may hold)
+    match (t, v, other) {
+        (shape.Fixed(name), shape.Int(n), _) => shape.Int(wrapped(name, changed_int(mut src, n))),
+        (_, shape.Int(n), _) => shape.Int(changed_int(mut src, n)),
+        (_, shape.Float(x), _) => shape.Float(changed_float(mut src, x)),
+        (shape.BoolType, shape.Bool(b), _) => shape.Bool(!b),
+        (shape.StrType, shape.Str(s), shape.Str(o)) => shape.Str(changed_text(mut src, s, o)),
+        (shape.BytesType, shape.Bytes(b), shape.Bytes(o)) => shape.Bytes(changed_text(mut src, b.to_str(), o.to_str()).to_bytes()),
+        (shape.Option(ts), shape.Null, _) => value_of(mut src, ts[0], 4),
+        (shape.Option(ts), x, o) => if draw(mut src, 8) == 0 { shape.Null } else {
+            changed(mut src, ts[0], x, if o == shape.Null { x } else { o })
+        },
+        (shape.List(ts), shape.Items(xs), shape.Items(os)) => shape.Items(changed_items(mut src, ts[0], xs, os)),
+        (shape.Map(ts), shape.Items(xs), shape.Items(os)) => shape.Items(changed_items(mut src, shape.Tuple(ts), xs.map(item_pair), os.map(item_pair)).map(pair_items)),
+        (shape.Simd(ts, _), shape.Items(xs), _) => shape.Items(changed_part(mut src, xs.map(|_| ts[0]), xs, xs)),
+        (shape.Tuple(ts), shape.Fields(xs), shape.Fields(os)) => shape.Fields(changed_part(mut src, ts, xs, os)),
+        (shape.Struct(_, fields), shape.Fields(xs), shape.Fields(os)) => shape.Fields(changed_part(mut src, opened(t, fields.map(|f| f.ty)), xs, os)),
+        (shape.Enum(_, cases), shape.Variant(i, xs), shape.Variant(j, os)) => if xs.is_empty() || draw(mut src, 8) == 0 {
+            if draw(mut src, 2) == 0 { other } else { value_of(mut src, t, 4) }
+        } else {
+            shape.Variant(i, changed_part(mut src, opened(t, cases[i].payload), xs, if i == j { os } else { xs }))
+        },
+        _ => value_of(mut src, t, 4),
+    }
+}
+
+// ---------- making a failing input smaller ----------
+
+// `xs` with as many items left out as `fails` allows: runs of half of
+// them, then shorter ones.
+fn fewer(xs: List[shape.Value], fails: fn(List[shape.Value]) -> Bool) -> List[shape.Value] {
+    let mut best = xs
+    let mut k = xs.len()
+    while k > 0 {
+        let mut i = 0
+        while i < best.len() {
+            let c = best.take(i) + best.skip(i + k)
+            if fails(c) { best = c } else { i = i + k }
+        }
+        k = k / 2
+    }
+    best
+}
+
+fn shorter(s: Str, fails: fn(Str) -> Bool) -> Str {
+    let mut best = s
+    let mut k = s.len()
+    while k > 0 {
+        let mut i = 0
+        while i < best.len() {
+            let c = swap(best, i, k, "")
+            if fails(c) { best = c } else { i = i + k }
+        }
+        k = k / 2
+    }
+    // then plainer: `a`s and `0`s where any byte does
+    for i in 0..<best.len() {
+        let was = best.slice(i, i + 1)
+        for x in ["a", "0", " "] {
+            if was == x {
+                break
+            }
+            let c = swap(best, i, 1, x)
+            if fails(c) {
+                best = c
+                break
+            }
+        }
+    }
+    best
+}
+
+fn nearer(n: Int, fails: fn(Int) -> Bool) -> Int {
+    if n == 0 || fails(0) {
+        return 0
+    }
+    let mut hi = if n < 0 && n != 0 - n && fails(0 - n) { 0 - n } else { n }
+    // the nearest to 0 that fails, between one that does not and `hi`
+    let mut lo = 0
+    while hi - lo > 1 || lo - hi > 1 {
+        let mid = lo + (hi - lo) / 2
+        if fails(mid) { hi = mid } else { lo = mid }
+    }
+    hi
+}
+
+fn with_part(xs: List[shape.Value], i: Int, v: shape.Value) -> List[shape.Value] {
+    xs.take(i) + [v] + xs.skip(i + 1)
+}
+
+fn reduced_parts(ts: List[shape.Type], xs: List[shape.Value], fails: fn(List[shape.Value]) -> Bool) -> List[shape.Value] {
+    let mut best = xs
+    for i in 0..<xs.len() {
+        let now = best
+        best = with_part(now, i, reduced(ts[i], now[i], |x| fails(with_part(now, i, x))))
+    }
+    best
+}
+
+// `v`, a value of type `t` for which `fails` holds, made smaller while it
+// still does.
+fn reduced(t: shape.Type, v: shape.Value, fails: fn(shape.Value) -> Bool) -> shape.Value {
+    match (t, v) {
+        (_, shape.Int(n)) => shape.Int(nearer(n, |x| fails(shape.Int(x)))),
+        (_, shape.Bool(true)) => shape.Bool(!fails(shape.Bool(false))),
+        (_, shape.Float(x)) => {
+            for y in [0.0, 1.0, x.to_int().to_float()] {
+                if y.abs() < x.abs() && fails(shape.Float(y)) {
+                    return shape.Float(y)
+                }
+            }
+            v
+        },
+        (_, shape.Str(s)) => shape.Str(shorter(s, |x| fails(shape.Str(x)))),
+        (_, shape.Bytes(b)) => shape.Bytes(shorter(b.to_str(), |x| fails(shape.Bytes(x.to_bytes()))).to_bytes()),
+        (shape.Option(ts), x) => if x == shape.Null || fails(shape.Null) { shape.Null } else { reduced(ts[0], x, fails) },
+        (shape.List(ts), shape.Items(xs)) => {
+            let ys = fewer(xs, |c| fails(shape.Items(c)))
+            shape.Items(reduced_parts(ys.map(|_| ts[0]), ys, |c| fails(shape.Items(c))))
+        },
+        (shape.Map(ts), shape.Items(xs)) => {
+            let ys = fewer(xs, |c| fails(shape.Items(c)))
+            shape.Items(reduced_parts(ys.map(|_| shape.Tuple(ts)), ys.map(item_pair), |c| fails(shape.Items(c.map(pair_items)))).map(pair_items))
+        },
+        (shape.Simd(ts, _), shape.Items(xs)) => shape.Items(reduced_parts(xs.map(|_| ts[0]), xs, |c| fails(shape.Items(c)))),
+        (shape.Tuple(ts), shape.Fields(xs)) => shape.Fields(reduced_parts(ts, xs, |c| fails(shape.Fields(c)))),
+        (shape.Struct(_, fields), shape.Fields(xs)) => shape.Fields(reduced_parts(opened(t, fields.map(|f| f.ty)), xs, |c| fails(shape.Fields(c)))),
+        (shape.Enum(_, cases), shape.Variant(i, xs)) => {
+            for (j, c) in cases.with_index() {
+                if j >= i {
+                    break
+                }
+                if c.payload.is_empty() && fails(shape.Variant(j, [])) {
+                    return shape.Variant(j, [])
+                }
+            }
+            shape.Variant(i, reduced_parts(opened(t, cases[i].payload), xs, |c| fails(shape.Variant(i, c))))
+        },
+        _ => v,
+    }
+}
+
+// A map's pair as the tuple it is, and back.
+fn item_pair(p: shape.Value) -> shape.Value {
+    match p {
+        shape.Items(kv) => shape.Fields(kv),
+        _ => p,
+    }
+}
+
+fn pair_items(p: shape.Value) -> shape.Value {
+    match p {
+        shape.Fields(kv) => shape.Items(kv),
+        _ => p,
     }
 }

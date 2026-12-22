@@ -5,7 +5,7 @@ build	Compile a program to an executable or C.	FILE [-o OUT] [--dev] [--emit-c]
 eval	Run a program in the interpreter.	FILE [-- ARGS...]
 Check and test
 check	Check a file or the current project.	[FILE] [--strict] [--json]
-test	Run tests or benchmarks.	[FILE] [--run TEXT] [--bench] [--bench-time 1s|100x]\       [--coverage] [--seed N] [--json]
+test	Run tests, benchmarks or fuzz tests.	[FILE] [--run TEXT] [--bench] [--bench-time 1s|100x]\       [--fuzz] [--fuzz-time 10s|1000x] [--coverage] [--seed N] [--json]
 fmt	Format source files.	FILE... [--write | --check]
 lint	Find or fix lint issues.	FILE... [--fix] [--all] [--json]
 caps	Inspect the capabilities a program uses.	FILE [--all] [--json]

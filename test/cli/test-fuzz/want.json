@@ -1,0 +1,121 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "cli-fuzz-plain",
+      "run": ["limen", "test", "finds.lmn"],
+      "exit": 0,
+      "stdout_has": ["ok    behind a word", "4 tests, 0 failed"],
+      "stdout_lacks": ["fuzzed"]
+    },
+    {
+      "name": "cli-fuzz-finds",
+      "run": ["limen", "test", "finds.lmn", "--fuzz-time", "200000x", "--seed", "1"],
+      "exit": 1,
+      "stdout_has": [
+        "FAIL  behind a word\n      fuzz test failed for s = \"magicabc=\" (input ",
+        "): boom\n      --> finds.lmn:10:6\n      saved in testdata/fuzz/finds/behind_a_word/0a59755119c894cf: `limen test` tries it from now on\n",
+        "FAIL  a list, a number\n      fuzz test failed for xs = [0, 0, 12345, 0], n = 70001 (input ",
+        "      saved in testdata/fuzz/finds/a_list%2C_a_number/",
+        "fuzz  json never panics",
+        "4 tests, 3 fuzzed, 2 failed"
+      ]
+    },
+    {
+      "name": "cli-fuzz-saved",
+      "run": ["limen", "test", "finds.lmn", "--fuzz-time", "100x"],
+      "exit": 1,
+      "stdout_has": [
+        "FAIL  behind a word\n      fuzz test failed for s = \"magicabc=\" (saved in testdata/fuzz/finds/behind_a_word/0a59755119c894cf): boom\n",
+        "4 tests, 1 fuzzed, 2 failed"
+      ]
+    },
+    {
+      "name": "cli-fuzz-forms",
+      "run": ["limen", "test", "forms.lmn", "--fuzz-time", "300x", "--json"],
+      "exit": 1,
+      "json": [
+        ["tests.0.ok", true],
+        ["tests.1.ok", false],
+        ["tests.2.ok", false],
+        ["fuzz.0.name", "caps"],
+        ["fuzz.0.ok", true],
+        ["fuzz.0.inputs", 300],
+        ["failed", 2]
+      ]
+    },
+    {
+      "name": "cli-fuzz-stack",
+      "run": ["limen", "test", "deep.lmn", "--fuzz-time", "200000x"],
+      "exit": 1,
+      "stdout_has": ["FAIL  stack\n      fuzz test failed: stack overflow\n", "saved in testdata/fuzz/deep/stack/"]
+    },
+    {
+      "name": "cli-fuzz-stack-saved",
+      "run": ["limen", "test", "deep.lmn"],
+      "exit": 1,
+      "stdout_has": ["FAIL  stack\n      stack overflow (with the input saved in testdata/fuzz/deep/stack/"]
+    },
+    {
+      "name": "cli-fuzz-hang",
+      "run": ["limen", "test", "hang.lmn", "--fuzz-time", "30s", "--json"],
+      "exit": 1,
+      "json": [
+        ["tests.0.ok", true],
+        ["fuzz.0.ok", false],
+        ["fuzz.0.message", "fuzz test failed: the test did not finish in 10 seconds"]
+      ]
+    },
+    {
+      "name": "cli-fuzz-files",
+      "run": ["limen", "test", "saved.lmn"],
+      "exit": 1,
+      "stdout_has": [
+        "fuzz test failed for n = 123456789, s = \"\\195\\169\\n\" (saved in testdata/fuzz/saved/two_inputs/one): assertion failed",
+        "fuzz test failed for b = bytes([255, 97, 98, 99, 100]) (saved in testdata/fuzz/saved/raw/one)",
+        "the input saved in testdata/fuzz/saved/stale/one is not one of this test's: remove it, or write it as `n = 0` is"
+      ]
+    },
+    {
+      "name": "cli-fuzz-no-inputs",
+      "run": ["limen", "check", "e1.lmn"],
+      "exit": 1,
+      "stderr_has": ["a fuzz test names the inputs the runner makes up"]
+    },
+    {
+      "name": "cli-fuzz-from-not-a-list",
+      "run": ["limen", "check", "e2.lmn"],
+      "exit": 1,
+      "stderr_has": ["a fuzz test lists the inputs it starts from in place"]
+    },
+    {
+      "name": "cli-fuzz-from-not-a-tuple",
+      "run": ["limen", "check", "e3.lmn"],
+      "exit": 1,
+      "stderr_has": ["a starting input here is a tuple of 2, one part for each of `x`, `y`", "e3.lmn:1:41"]
+    },
+    {
+      "name": "cli-fuzz-from-type",
+      "run": ["limen", "check", "e4.lmn"],
+      "exit": 1,
+      "stderr_has": ["expected `List[Int]`, found `List[Str]`", "e4.lmn:1:32"]
+    },
+    {
+      "name": "cli-fuzz-with-bench",
+      "run": ["limen", "test", "finds.lmn", "--fuzz", "--bench"],
+      "exit": 2,
+      "stderr_has": ["leave out --bench"]
+    },
+    {
+      "name": "cli-fuzz-time",
+      "run": ["limen", "test", "finds.lmn", "--fuzz-time", "soon"],
+      "exit": 2,
+      "stderr_has": ["--fuzz-time takes a duration such as 1s or 200ms, or a count such as 100x, not soon"]
+    },
+    {
+      "name": "cli-fuzz-fmt",
+      "run": ["limen", "fmt", "--check", "finds.lmn", "forms.lmn", "deep.lmn", "hang.lmn", "saved.lmn"],
+      "exit": 0
+    }
+  ]
+}

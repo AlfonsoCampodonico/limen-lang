@@ -204,6 +204,7 @@ jobs:
           $L build fuzz/ws/frames.lmn -o fw
           ./fw --grant listen=127.0.0.1:0 --grant net=127.0.0.1 --seed ${{ github.run_number }} -- 2000 | tee fw.log
           grep -q ", 0 problems" fw.log
+          $L test fuzz/readers.lmn --fuzz --fuzz-time 5s
 
       - uses: actions/cache/save@v4
         if: github.ref == 'refs/heads/main' && !cancelled()

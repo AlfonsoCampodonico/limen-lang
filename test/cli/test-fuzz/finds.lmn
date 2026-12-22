@@ -1,0 +1,24 @@
+use json
+
+fn open(s: Str) -> Int {
+    if s.starts_with("magic") && s.contains("=") && s.slice(5, 8) == "abc" {
+        panic("boom")
+    }
+    s.len()
+}
+
+fuzz "behind a word" for all (s: Str) from ["hello", "a=b"] {
+    let _ = open(s)
+}
+
+fuzz "a list, a number" for all (xs: List[Int], n: Int) from [([1, 2], 3)] {
+    assert(!(xs.len() > 3 && xs[2] == 12345 && n > 70000))
+}
+
+fuzz "json never panics" for all (s: Str) from [`{"a": [1, true]}`] {
+    let _ = json.parse(s)
+}
+
+test "plain" {
+    assert(true)
+}

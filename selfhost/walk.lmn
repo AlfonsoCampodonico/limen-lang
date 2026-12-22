@@ -6,7 +6,7 @@ use ast
 // The expressions of an item: a table test's cases and a function's body.
 pub fn item(i: ast.Item) -> List[ast.Expr] {
     match i {
-        IFn(d) => from(maybe(d.table.map(|t| t.cases)) + block_kids(d.body)),
+        IFn(d) => from(maybe(d.table.map(|t| t.cases)) + maybe(d.fuzz) + block_kids(d.body)),
         IStruct(_) | IEnum(_) | IIface(_) | IType(_) => [],
     }
 }
@@ -37,7 +37,7 @@ fn from(tops: List[ast.Expr]) -> List[ast.Expr] {
 // stack that gives them in order with `next`, until it is empty.
 pub fn roots(i: ast.Item) -> List[ast.Expr] {
     match i {
-        IFn(d) => (maybe(d.table.map(|t| t.cases)) + block_kids(d.body)).reverse(),
+        IFn(d) => (maybe(d.table.map(|t| t.cases)) + maybe(d.fuzz) + block_kids(d.body)).reverse(),
         IStruct(_) | IEnum(_) | IIface(_) | IType(_) => [],
     }
 }
